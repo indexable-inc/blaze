@@ -1,6 +1,7 @@
-//! The x86-64 `asm!` template reader: the template's text, its placeholders already rendered as
-//! register names (asm.rs), read as Rust's x86 `asm!` reads it, Intel syntax without `%`
-//! prefixes (LLVM's `.intel_syntax noprefix`), and each statement assembled.
+//! The x86-64 `asm!` / `naked_asm!` template reader: the template's text, its placeholders
+//! already rendered as register names or `$symN` (asm.rs), read as Rust's x86 `asm!` reads it,
+//! Intel syntax without `%` prefixes (LLVM's `.intel_syntax noprefix`), and each statement
+//! assembled.
 //!
 //! Comments (LLVM's X86 MCAsmInfo comment string `#`, and its AsmLexer's `//` and `/* .. */`):
 //! `#` and `//` run to the end of the line; `/* .. */` anywhere, also across lines, an
@@ -8,18 +9,22 @@
 //! strings are joined with `\n`) or at `;`, the separator. A statement left blank once its
 //! comments are gone assembles to nothing.
 //!
-//! The instructions are the ones the `asm!` std and core reach on x86-64 Linux use (stdarch's
-//! `__cpuid_count`: `mov r64, rbx`, `cpuid`, `xchg r64, rbx`), and blaze-sys's (its raw
-//! `syscall`, its backtrace's `mov r64, rbp` / `mov r64, rsp`):
-//! - `cpuid`, `syscall`;
-//! - `mov` and `xchg` of two general registers of one width, 64 or 32 bits.
+//! Supported forms (covering `std`/`core`, `blaze-sys`, `blaze-trace`, and `blaze-launch-rt`):
+//! - zero-operand: `cpuid`, `syscall`, `rdtsc`, `ret`, `ud2`, `nop`, `pause`;
+//! - unary 64-bit GPR: `push r64`, `pop r64`;
+//! - `mov` (reg-reg 64/32, reg-imm 64/32, `r64, qword ptr fs:[0]`, load/store `[base (+|-) disp]`);
+//! - `xchg` (reg-reg 64/32), `test` (reg-reg 64/32), `lea r64/r32, [base (+|-) disp]`;
+//! - ALU `add`, `or`, `and`, `sub`, `xor`, `cmp` (reg-reg 64/32, reg-imm32 64/32);
+//! - 128-bit XMM unaligned load/store: `movups`, `movdqu`;
+//! - local numeric labels (`2:`) with forward (`2f`) and backward (`2b`) `jmp`/`jcc`;
+//! - `call`/`jmp` to `$symN` (emitting direct `rel32` or RIP-relative GOT per `got_mode`),
+//!   `[qword ptr] [base (+|-) disp]`, or `r64`.
 //!
-//! Anything else (another mnemonic, a directive, a label, a memory or immediate operand, a
-//! 16- or 8-bit register) is refused by name, never guessed.
+//! Anything else is refused by name, never guessed.
 
 use blaze_own::{Alloc, Vec};
 
-use super::super::super::enc_x64::{self as x64, XReg};
+use super::super::super::enc_x64::{self as x64, Cc, XReg};
 
 /// The most bytes one statement holds once its comments are gone.
 const STATEMENT_MOST: usize = 256;
@@ -29,6 +34,30 @@ const STATEMENT_MOST: usize = 256;
 pub(super) struct Gpr {
     pub(super) reg: XReg,
     pub(super) bits: u32,
+}
+
+/// One `sym` call/jump relocation site recorded while assembling a template.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) struct SymSite {
+    pub(super) disp_at: u32,
+    pub(super) sym: u32,
+}
+
+/// Optional Intel memory-operand size prefix.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum MemSize {
+    Dword,
+    Qword,
+    Xmmword,
+}
+
+/// A parsed Intel memory operand.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum MemOp {
+    /// `fs:[0]` (System V AMD64 ELF thread pointer).
+    FsZero,
+    /// `[base + disp]` with 64-bit base GPR.
+    BaseDisp { base: XReg, disp: i32, size: Option<MemSize> },
 }
 
 /// The general registers' names by number, 64-, 32-, 16- and 8-bit (low byte).
@@ -76,8 +105,241 @@ pub(super) fn gpr(token: &[u8]) -> Option<Gpr> {
     })
 }
 
-/// Assembles template `text` (placeholders rendered) onto `code`.
-pub(super) fn assemble(text: &[u8], code: &mut Vec<u8, Alloc<'_>>) -> Result<(), &'static str> {
+/// The XMM register `xmm0`..`xmm15` named `token` (any case).
+fn xmm(token: &[u8]) -> Option<XReg> {
+    let prefix = token.get(..3)?;
+    if !prefix.eq_ignore_ascii_case(b"xmm") {
+        return None;
+    }
+    let digits = token.get(3..)?;
+    let n = match digits {
+        [d] if d.is_ascii_digit() => d - b'0',
+        [a, b] if a.is_ascii_digit() && b.is_ascii_digit() && *a != b'0' => (a - b'0') * 10 + (b - b'0'),
+        _ => return None,
+    };
+    (n < 16).then_some(n)
+}
+
+/// Parses a signed decimal or `0x` hexadecimal integer literal.
+fn parse_int(token: &[u8]) -> Option<i128> {
+    let token = token.trim_ascii();
+    if token.is_empty() {
+        return None;
+    }
+    let (neg, rest) = match token.first() {
+        Some(&b'-') => (true, token.get(1..)?),
+        Some(&b'+') => (false, token.get(1..)?),
+        _ => (false, token),
+    };
+    if rest.is_empty() {
+        return None;
+    }
+    let (radix, digits) = if rest.len() > 2 && (rest.starts_with(b"0x") || rest.starts_with(b"0X")) {
+        (16u32, rest.get(2..)?)
+    } else {
+        (10u32, rest)
+    };
+    let s = core::str::from_utf8(digits).ok()?;
+    let mag = u128::from_str_radix(s, radix).ok()?;
+    if neg {
+        if mag == i128::MIN.unsigned_abs() {
+            Some(i128::MIN)
+        } else {
+            i128::try_from(mag).ok().map(|v| -v)
+        }
+    } else {
+        i128::try_from(mag).ok()
+    }
+}
+
+/// Parses a `$symN` placeholder rendered by `asm.rs`.
+fn parse_sym_ref(token: &[u8]) -> Option<u32> {
+    let digits = token.strip_prefix(b"$sym")?;
+    if digits.is_empty() {
+        return None;
+    }
+    core::str::from_utf8(digits).ok()?.parse::<u32>().ok()
+}
+
+/// Parses a local numeric label reference (`2f` -> `(2, true)`, `2b` -> `(2, false)`).
+fn parse_local_label_ref(token: &[u8]) -> Option<(u32, bool)> {
+    let (&last, digits) = token.split_last()?;
+    if digits.is_empty() || !digits.iter().all(u8::is_ascii_digit) {
+        return None;
+    }
+    let forward = match last {
+        b'f' | b'F' => true,
+        b'b' | b'B' => false,
+        _ => return None,
+    };
+    let num = core::str::from_utf8(digits).ok()?.parse::<u32>().ok()?;
+    Some((num, forward))
+}
+
+/// Strips an optional Intel size qualifier (`qword ptr`, `dword ptr`, `xmmword ptr`).
+fn strip_size_ptr(mut s: &[u8]) -> Result<(Option<MemSize>, &[u8]), &'static str> {
+    s = s.trim_ascii();
+    let split = s.iter().position(u8::is_ascii_whitespace).unwrap_or(s.len());
+    let (first, tail) = s.split_at(split);
+    let size = if first.eq_ignore_ascii_case(b"qword") {
+        Some(MemSize::Qword)
+    } else if first.eq_ignore_ascii_case(b"dword") {
+        Some(MemSize::Dword)
+    } else if first.eq_ignore_ascii_case(b"xmmword") {
+        Some(MemSize::Xmmword)
+    } else {
+        None
+    };
+    let Some(size) = size else {
+        return Ok((None, s));
+    };
+    let tail = tail.trim_ascii_start();
+    let split2 = tail.iter().position(u8::is_ascii_whitespace).unwrap_or(tail.len());
+    let (kw, rest) = tail.split_at(split2);
+    if !kw.eq_ignore_ascii_case(b"ptr") {
+        return Err("an x86-64 `asm!` memory size qualifier without `ptr`");
+    }
+    Ok((Some(size), rest.trim_ascii_start()))
+}
+
+/// Parses `[qword|dword|xmmword ptr] fs:[0]` or `[qword|dword|xmmword ptr] [base (+|-) disp]`.
+fn parse_mem(token: &[u8]) -> Result<MemOp, &'static str> {
+    let (size, rest) = strip_size_ptr(token)?;
+    if rest.len() >= 3 && rest[..2].eq_ignore_ascii_case(b"fs") && rest[2] == b':' {
+        if size.is_some() && size != Some(MemSize::Qword) {
+            return Err("an `fs:[0]` operand of other than `qword ptr` width in an x86-64 `asm!` template");
+        }
+        let inner = rest
+            .get(3..)
+            .and_then(|r| r.trim_ascii().strip_prefix(b"["))
+            .and_then(|r| r.strip_suffix(b"]"))
+            .map(u8_trim)
+            .ok_or("an unsupported `fs:` memory operand in an x86-64 `asm!` template (only `fs:[0]` is supported)")?;
+        if parse_int(inner) == Some(0) {
+            return Ok(MemOp::FsZero);
+        }
+        return Err("an unsupported `fs:` offset in an x86-64 `asm!` template (only `fs:[0]` is supported)");
+    }
+    let inner = rest
+        .strip_prefix(b"[")
+        .and_then(|r| r.strip_suffix(b"]"))
+        .map(u8_trim)
+        .ok_or("a malformed memory operand in an x86-64 `asm!` template")?;
+    if inner.contains(&b'*') {
+        return Err("a scaled-index memory operand in an x86-64 `asm!` template");
+    }
+    // Split `[base]` vs `[base + disp]` / `[base - disp]`.
+    if let Some(op_pos) = inner.iter().position(|&b| b == b'+' || b == b'-') {
+        let base_tok = inner[..op_pos].trim_ascii();
+        let sign = inner[op_pos];
+        let disp_tok = inner[op_pos + 1..].trim_ascii();
+        let base = gpr(base_tok).ok_or("a memory base that is not a 64-bit general register in an x86-64 `asm!` template")?;
+        if base.bits != 64 {
+            return Err("a non-64-bit base register in an x86-64 `asm!` memory operand");
+        }
+        let raw = parse_int(disp_tok).ok_or("a non-integer memory displacement in an x86-64 `asm!` template")?;
+        let signed = if sign == b'-' {
+            raw.checked_neg().ok_or("a memory displacement overflow in an x86-64 `asm!` template")?
+        } else {
+            raw
+        };
+        let disp = i32::try_from(signed).map_err(|_| "a memory displacement outside i32 range in an x86-64 `asm!` template")?;
+        Ok(MemOp::BaseDisp { base: base.reg, disp, size })
+    } else {
+        let base = gpr(inner).ok_or("a memory base that is not a 64-bit general register in an x86-64 `asm!` template")?;
+        if base.bits != 64 {
+            return Err("a non-64-bit base register in an x86-64 `asm!` memory operand");
+        }
+        Ok(MemOp::BaseDisp { base: base.reg, disp: 0, size })
+    }
+}
+
+fn u8_trim(s: &[u8]) -> &[u8] {
+    s.trim_ascii()
+}
+
+/// Assembler state across all statements of one template (for local numeric labels & `sym` sites).
+struct State<'a> {
+    got_mode: bool,
+    code: &'a mut Vec<u8, Alloc<'a>>,
+    sym_sites: &'a mut Vec<SymSite, Alloc<'a>>,
+    /// Defined local numeric labels in order: `(label_num, byte_offset)`.
+    defs: Vec<(u32, usize), Alloc<'a>>,
+    /// Unresolved forward local numeric label references: `(label_num, disp32_offset)`.
+    forward: Vec<(u32, usize), Alloc<'a>>,
+}
+
+impl<'a> State<'a> {
+    fn patch_rel32(&mut self, disp_at: usize, target: usize) -> Result<(), &'static str> {
+        let next_ip = disp_at.checked_add(4).ok_or("an x86-64 `asm!` branch offset overflow")?;
+        let delta = isize::try_from(target)
+            .ok()
+            .zip(isize::try_from(next_ip).ok())
+            .and_then(|(t, n)| t.checked_sub(n))
+            .and_then(|d| i32::try_from(d).ok())
+            .ok_or("an x86-64 `asm!` local label branch out of 32-bit relative range")?;
+        let slot = self
+            .code
+            .get_mut(disp_at..next_ip)
+            .ok_or("an x86-64 `asm!` branch patch past emitted code")?;
+        slot.copy_from_slice(&delta.to_le_bytes());
+        Ok(())
+    }
+
+    fn define_label(&mut self, num: u32) -> Result<(), &'static str> {
+        let here = self.code.len();
+        let mut i = 0usize;
+        while i < self.forward.len() {
+            if self.forward[i].0 == num {
+                let disp_at = self.forward[i].1;
+                self.forward.swap_remove(i);
+                self.patch_rel32(disp_at, here)?;
+            } else {
+                i += 1;
+            }
+        }
+        self.defs.push((num, here));
+        Ok(())
+    }
+
+    fn branch_local(&mut self, disp_at: usize, num: u32, forward: bool) -> Result<(), &'static str> {
+        if forward {
+            self.forward.push((num, disp_at));
+            Ok(())
+        } else {
+            let target = self
+                .defs
+                .iter()
+                .rev()
+                .find_map(|&(n, off)| (n == num).then_some(off))
+                .ok_or("an undefined backward local label in an x86-64 `asm!` template")?;
+            self.patch_rel32(disp_at, target)
+        }
+    }
+
+    fn record_sym(&mut self, disp_at: usize, sym: u32) -> Result<(), &'static str> {
+        let disp_at = u32::try_from(disp_at).map_err(|_| "an x86-64 `asm!` code offset past u32")?;
+        self.sym_sites.push(SymSite { disp_at, sym });
+        Ok(())
+    }
+}
+
+/// Assembles template `text` (placeholders rendered) onto `code`, recording any `$symN`
+/// call/jump relocation sites into `sym_sites`.
+pub(super) fn assemble<'a>(
+    text: &[u8],
+    got_mode: bool,
+    code: &'a mut Vec<u8, Alloc<'a>>,
+    sym_sites: &'a mut Vec<SymSite, Alloc<'a>>,
+    alloc: Alloc<'a>,
+) -> Result<(), &'static str> {
+    let mut st = State {
+        got_mode,
+        code,
+        sym_sites,
+        defs: Vec::new_in(alloc),
+        forward: Vec::new_in(alloc),
+    };
     let mut stmt = [0u8; STATEMENT_MOST];
     let mut len = 0usize;
     let mut i = 0usize;
@@ -100,14 +362,18 @@ pub(super) fn assemble(text: &[u8], code: &mut Vec<u8, Alloc<'_>>) -> Result<(),
                 continue;
             }
             (b'\n' | b';', _) => {
-                statement(&stmt[..len], code)?;
+                statement(&stmt[..len], &mut st)?;
                 len = 0;
             }
             _ => push(&mut stmt, &mut len, byte)?,
         }
         i += 1;
     }
-    statement(&stmt[..len], code)
+    statement(&stmt[..len], &mut st)?;
+    if !st.forward.is_empty() {
+        return Err("an undefined forward local label in an x86-64 `asm!` template");
+    }
+    Ok(())
 }
 
 fn push(stmt: &mut [u8; STATEMENT_MOST], len: &mut usize, byte: u8) -> Result<(), &'static str> {
@@ -117,81 +383,374 @@ fn push(stmt: &mut [u8; STATEMENT_MOST], len: &mut usize, byte: u8) -> Result<()
     Ok(())
 }
 
-/// One statement, its comments gone.
-fn statement(stmt: &[u8], code: &mut Vec<u8, Alloc<'_>>) -> Result<(), &'static str> {
-    let stmt = stmt.trim_ascii();
-    if stmt.is_empty() {
-        return Ok(());
+/// Condition code for a conditional jump mnemonic (`jz`, `jnz`, `jl`, etc.).
+fn jcc_cond(mnemonic: &[u8]) -> Option<Cc> {
+    let is = |name: &str| mnemonic.eq_ignore_ascii_case(name.as_bytes());
+    if is("je") || is("jz") {
+        Some(Cc::E)
+    } else if is("jne") || is("jnz") {
+        Some(Cc::Ne)
+    } else if is("jl") || is("jnge") {
+        Some(Cc::L)
+    } else if is("jle") || is("jng") {
+        Some(Cc::Le)
+    } else if is("jg") || is("jnle") {
+        Some(Cc::G)
+    } else if is("jge") || is("jnl") {
+        Some(Cc::Ge)
+    } else if is("jb") || is("jc") || is("jnae") {
+        Some(Cc::B)
+    } else if is("jbe") || is("jna") {
+        Some(Cc::Be)
+    } else if is("ja") || is("jnbe") {
+        Some(Cc::A)
+    } else if is("jae") || is("jnc") || is("jnb") {
+        Some(Cc::Ae)
+    } else if is("js") {
+        Some(Cc::S)
+    } else if is("jns") {
+        Some(Cc::Ns)
+    } else if is("jo") {
+        Some(Cc::O)
+    } else if is("jno") {
+        Some(Cc::No)
+    } else {
+        None
     }
+}
+
+/// ALU binary mnemonic `(rr_opcode, ri_modrm_ext)`.
+fn alu_op(mnemonic: &[u8]) -> Option<(u8, u8)> {
+    let is = |name: &str| mnemonic.eq_ignore_ascii_case(name.as_bytes());
+    if is("add") {
+        Some((0x01, 0))
+    } else if is("or") {
+        Some((0x09, 1))
+    } else if is("and") {
+        Some((0x21, 4))
+    } else if is("sub") {
+        Some((0x29, 5))
+    } else if is("xor") {
+        Some((0x31, 6))
+    } else if is("cmp") {
+        Some((0x39, 7))
+    } else {
+        None
+    }
+}
+
+/// Splits a two-operand argument list `a, b`.
+fn two_ops(rest: &[u8]) -> Result<(&[u8], &[u8]), &'static str> {
+    let mut parts = rest.split(|&b| b == b',');
+    let (Some(a), Some(b), None) = (parts.next(), parts.next(), parts.next()) else {
+        return Err("an x86-64 `asm!` instruction of other than two operands");
+    };
+    Ok((a.trim_ascii(), b.trim_ascii()))
+}
+
+/// Checks a GPR token is 64- or 32-bit.
+fn gpr_32_64(token: &[u8]) -> Result<Gpr, &'static str> {
+    match gpr(token) {
+        Some(g) if g.bits == 64 || g.bits == 32 => Ok(g),
+        Some(_) => Err("a 16- or 8-bit register in an x86-64 `asm!` template (the assembler takes 64- and 32-bit ones)"),
+        None => Err("an x86-64 `asm!` operand that is no general register"),
+    }
+}
+
+/// One statement, its comments gone.
+fn statement(mut stmt: &[u8], st: &mut State<'_>) -> Result<(), &'static str> {
+    // Peel zero or more leading local numeric labels (`2:` or `2: <stmt>`).
+    loop {
+        stmt = stmt.trim_ascii();
+        if stmt.is_empty() {
+            return Ok(());
+        }
+        let split = stmt.iter().position(u8::is_ascii_whitespace).unwrap_or(stmt.len());
+        let (first, tail) = stmt.split_at(split);
+        if let Some(label_tok) = first.strip_suffix(b":") {
+            if !label_tok.is_empty() && label_tok.iter().all(u8::is_ascii_digit) {
+                let num = core::str::from_utf8(label_tok)
+                    .ok()
+                    .and_then(|s| s.parse::<u32>().ok())
+                    .ok_or("a numeric label out of u32 range in an x86-64 `asm!` template")?;
+                st.define_label(num)?;
+                stmt = tail;
+                continue;
+            }
+            return Err("a non-numeric label in an x86-64 `asm!` template");
+        }
+        if let Some(after_colon) = tail.trim_ascii_start().strip_prefix(b":") {
+            if !first.is_empty() && first.iter().all(u8::is_ascii_digit) {
+                let num = core::str::from_utf8(first)
+                    .ok()
+                    .and_then(|s| s.parse::<u32>().ok())
+                    .ok_or("a numeric label out of u32 range in an x86-64 `asm!` template")?;
+                st.define_label(num)?;
+                stmt = after_colon;
+                continue;
+            }
+            return Err("a non-numeric label in an x86-64 `asm!` template");
+        }
+        break;
+    }
+
     if stmt.first() == Some(&b'.') {
         return Err("an assembler directive in an x86-64 `asm!` template");
     }
     let split = stmt.iter().position(u8::is_ascii_whitespace).unwrap_or(stmt.len());
     let (mnemonic, rest) = stmt.split_at(split);
-    if mnemonic.last() == Some(&b':') || rest.trim_ascii_start().first() == Some(&b':') {
-        return Err("a label in an x86-64 `asm!` template");
-    }
     let rest = rest.trim_ascii();
     let is = |name: &str| mnemonic.eq_ignore_ascii_case(name.as_bytes());
-    if is("cpuid") || is("syscall") {
-        if !rest.is_empty() {
-            return Err("`cpuid` or `syscall` with an operand in an x86-64 `asm!` template");
-        }
-        match is("cpuid") {
-            true => x64::cpuid(code),
-            false => x64::syscall(code),
-        }
-        return Ok(());
-    }
-    if is("mov") || is("xchg") {
-        let (a, b) = two_gprs(rest)?;
-        let w64 = a.bits == 64;
-        match is("mov") {
-            true => x64::mov_rr(code, w64, a.reg, b.reg),
-            false => x64::xchg_rr(code, w64, a.reg, b.reg),
-        }
-        return Ok(());
-    }
-    Err("an x86-64 `asm!` mnemonic the assembler has not (it takes `mov` and `xchg` of two general registers, `cpuid` and `syscall`)")
-}
 
-/// The two register operands `a, b` of one width (64 or 32 bits).
-fn two_gprs(rest: &[u8]) -> Result<(Gpr, Gpr), &'static str> {
-    if rest.contains(&b'[') {
-        return Err("a memory operand in an x86-64 `asm!` template (the assembler takes register operands only)");
-    }
-    let mut parts = rest.split(|&b| b == b',');
-    let (Some(a), Some(b), None) = (parts.next(), parts.next(), parts.next()) else {
-        return Err("an x86-64 `asm!` `mov`/`xchg` of other than two operands");
-    };
-    let operand = |token: &[u8]| -> Result<Gpr, &'static str> {
-        let token = token.trim_ascii();
-        match gpr(token) {
-            Some(g) if g.bits == 64 || g.bits == 32 => Ok(g),
-            Some(_) => Err("a 16- or 8-bit register in an x86-64 `asm!` template (the assembler takes 64- and 32-bit ones)"),
-            None if token.first().is_some_and(|c| c.is_ascii_digit() || *c == b'-') => {
-                Err("an immediate operand in an x86-64 `asm!` template (the assembler takes register operands only)")
-            }
-            None => Err("an x86-64 `asm!` operand that is no general register"),
+    // Zero-operand instructions.
+    if is("cpuid") || is("syscall") || is("rdtsc") || is("ret") || is("ud2") || is("nop") || is("pause") {
+        if !rest.is_empty() {
+            return Err("a zero-operand x86-64 `asm!` instruction given an operand");
         }
-    };
-    let (a, b) = (operand(a)?, operand(b)?);
-    if a.bits != b.bits {
-        return Err("an x86-64 `asm!` `mov`/`xchg` of registers of two widths");
+        if is("cpuid") {
+            x64::cpuid(st.code);
+        } else if is("syscall") {
+            x64::syscall(st.code);
+        } else if is("rdtsc") {
+            x64::rdtsc(st.code);
+        } else if is("ret") {
+            x64::ret(st.code);
+        } else if is("ud2") {
+            x64::ud2(st.code);
+        } else if is("nop") {
+            x64::nop(st.code);
+        } else {
+            x64::pause(st.code);
+        }
+        return Ok(());
     }
-    Ok((a, b))
+
+    // `push r64` / `pop r64`.
+    if is("push") || is("pop") {
+        let g = gpr(rest).ok_or("`push`/`pop` with an operand other than a 64-bit general register in an x86-64 `asm!` template")?;
+        if g.bits != 64 {
+            return Err("`push`/`pop` of a non-64-bit register in an x86-64 `asm!` template");
+        }
+        if is("push") {
+            x64::push_r64(st.code, g.reg);
+        } else {
+            x64::pop_r64(st.code, g.reg);
+        }
+        return Ok(());
+    }
+
+    // Conditional branches to local numeric labels (`jz 2f`, `jne 1b`, ...).
+    if let Some(cc) = jcc_cond(mnemonic) {
+        let (num, forward) = parse_local_label_ref(rest)
+            .ok_or("a conditional jump target other than a local numeric label (`Nf`/`Nb`) in an x86-64 `asm!` template")?;
+        let disp_at = x64::jcc_rel32(st.code, cc);
+        st.branch_local(disp_at, num, forward)?;
+        return Ok(());
+    }
+
+    // `call` and `jmp` (`$symN`, local label for `jmp`, indirect memory `[base + disp]`, or `r64`).
+    if is("call") || is("jmp") {
+        let is_call = is("call");
+        if let Some(sym) = parse_sym_ref(rest) {
+            let disp_at = match (is_call, st.got_mode) {
+                (true, true) => x64::call_rip_got(st.code),
+                (true, false) => x64::call_rel32(st.code),
+                (false, true) => x64::jmp_rip_got(st.code),
+                (false, false) => x64::jmp_rel32(st.code),
+            };
+            st.record_sym(disp_at, sym)?;
+            return Ok(());
+        }
+        if !is_call && let Some((num, forward)) = parse_local_label_ref(rest) {
+            let disp_at = x64::jmp_rel32(st.code);
+            st.branch_local(disp_at, num, forward)?;
+            return Ok(());
+        }
+        if rest.contains(&b'[') {
+            match parse_mem(rest)? {
+                MemOp::BaseDisp { base, disp, size } if size.is_none() || size == Some(MemSize::Qword) => {
+                    if is_call {
+                        x64::call_mem_disp(st.code, base, disp);
+                    } else {
+                        x64::jmp_mem_disp(st.code, base, disp);
+                    }
+                    return Ok(());
+                }
+                _ => return Err("an indirect `call`/`jmp` memory operand other than `qword ptr [base + disp]`"),
+            }
+        }
+        if let Some(g) = gpr(rest) {
+            if g.bits != 64 {
+                return Err("an indirect `call`/`jmp` through a non-64-bit register");
+            }
+            if is_call {
+                x64::call_r64(st.code, g.reg);
+            } else {
+                x64::jmp_r64(st.code, g.reg);
+            }
+            return Ok(());
+        }
+        return Err("a `call`/`jmp` target the x86-64 `asm!` assembler does not support");
+    }
+
+    // `mov`: reg-reg, reg-imm, `r64, qword ptr fs:[0]`, reg-mem load, mem-reg store.
+    if is("mov") {
+        let (a, b) = two_ops(rest)?;
+        if a.contains(&b'[') {
+            let src = gpr_32_64(b)?;
+            match parse_mem(a)? {
+                MemOp::BaseDisp { base, disp, size } => {
+                    let bytes = match (src.bits, size) {
+                        (64, None | Some(MemSize::Qword)) => 8,
+                        (32, None | Some(MemSize::Dword)) => 4,
+                        _ => return Err("a `mov` store whose memory size does not match its source register"),
+                    };
+                    x64::store_disp(st.code, bytes, src.reg, base, disp);
+                    return Ok(());
+                }
+                MemOp::FsZero => return Err("a store to `fs:[0]` in an x86-64 `asm!` template"),
+            }
+        }
+        let dst = gpr_32_64(a)?;
+        if b.contains(&b'[') {
+            match parse_mem(b)? {
+                MemOp::FsZero => {
+                    if dst.bits != 64 {
+                        return Err("`mov` from `fs:[0]` into a non-64-bit register in an x86-64 `asm!` template");
+                    }
+                    x64::mov_fs_zero(st.code, dst.reg);
+                    return Ok(());
+                }
+                MemOp::BaseDisp { base, disp, size } => {
+                    let bytes = match (dst.bits, size) {
+                        (64, None | Some(MemSize::Qword)) => 8,
+                        (32, None | Some(MemSize::Dword)) => 4,
+                        _ => return Err("a `mov` load whose memory size does not match its destination register"),
+                    };
+                    x64::load_disp(st.code, bytes, dst.reg, base, disp);
+                    return Ok(());
+                }
+            }
+        }
+        if let Some(imm) = parse_int(b) {
+            x64::mov_imm_exact(st.code, dst.bits == 64, dst.reg, imm)?;
+            return Ok(());
+        }
+        let src = gpr_32_64(b)?;
+        if dst.bits != src.bits {
+            return Err("an x86-64 `asm!` `mov` of registers of two widths");
+        }
+        x64::mov_rr(st.code, dst.bits == 64, dst.reg, src.reg);
+        return Ok(());
+    }
+
+    // `xchg r, r` (64 or 32).
+    if is("xchg") {
+        let (a, b) = two_ops(rest)?;
+        let (a, b) = (gpr_32_64(a)?, gpr_32_64(b)?);
+        if a.bits != b.bits {
+            return Err("an x86-64 `asm!` `xchg` of registers of two widths");
+        }
+        x64::xchg_rr(st.code, a.bits == 64, a.reg, b.reg);
+        return Ok(());
+    }
+
+    // `test r, r` (64 or 32).
+    if is("test") {
+        let (a, b) = two_ops(rest)?;
+        let (a, b) = (gpr_32_64(a)?, gpr_32_64(b)?);
+        if a.bits != b.bits {
+            return Err("an x86-64 `asm!` `test` of registers of two widths");
+        }
+        x64::test_rr(st.code, a.bits == 64, a.reg, b.reg);
+        return Ok(());
+    }
+
+    // `lea r64/r32, [base + disp]`.
+    if is("lea") {
+        let (a, b) = two_ops(rest)?;
+        let dst = gpr_32_64(a)?;
+        match parse_mem(b)? {
+            MemOp::BaseDisp { base, disp, size: None } => {
+                x64::lea_base_disp(st.code, dst.bits == 64, dst.reg, base, disp);
+                return Ok(());
+            }
+            _ => return Err("a `lea` source operand other than `[base (+|-) disp]` in an x86-64 `asm!` template"),
+        }
+    }
+
+    // ALU `add`, `or`, `and`, `sub`, `xor`, `cmp`: `r, r` or `r, imm32`.
+    if let Some((rr_opc, ri_ext)) = alu_op(mnemonic) {
+        let (a, b) = two_ops(rest)?;
+        let dst = gpr_32_64(a)?;
+        if let Some(imm) = parse_int(b) {
+            let imm32 = i32::try_from(imm).map_err(|_| "an x86-64 `asm!` ALU immediate outside i32 range")?;
+            x64::alu_ri(st.code, dst.bits == 64, ri_ext, dst.reg, imm32);
+            return Ok(());
+        }
+        let src = gpr_32_64(b)?;
+        if dst.bits != src.bits {
+            return Err("an x86-64 `asm!` ALU instruction of registers of two widths");
+        }
+        x64::alu_rr(st.code, dst.bits == 64, rr_opc, dst.reg, src.reg);
+        return Ok(());
+    }
+
+    // 128-bit XMM unaligned load/store: `movups` / `movdqu`.
+    if is("movups") || is("movdqu") {
+        let is_ups = is("movups");
+        let (a, b) = two_ops(rest)?;
+        if a.contains(&b'[') {
+            let src = xmm(b).ok_or("a `movups`/`movdqu` store source that is not an `xmm0`..`xmm15` register")?;
+            match parse_mem(a)? {
+                MemOp::BaseDisp { base, disp, size } if size.is_none() || size == Some(MemSize::Xmmword) => {
+                    if is_ups {
+                        x64::movups_store(st.code, src, base, disp);
+                    } else {
+                        x64::movdqu_store(st.code, src, base, disp);
+                    }
+                    return Ok(());
+                }
+                _ => return Err("a `movups`/`movdqu` store memory operand other than `[xmmword ptr] [base + disp]`"),
+            }
+        }
+        let dst = xmm(a).ok_or("a `movups`/`movdqu` load destination that is not an `xmm0`..`xmm15` register")?;
+        match parse_mem(b)? {
+            MemOp::BaseDisp { base, disp, size } if size.is_none() || size == Some(MemSize::Xmmword) => {
+                if is_ups {
+                    x64::movups_load(st.code, dst, base, disp);
+                } else {
+                    x64::movdqu_load(st.code, dst, base, disp);
+                }
+                return Ok(());
+            }
+            _ => return Err("a `movups`/`movdqu` load memory operand other than `[xmmword ptr] [base + disp]`"),
+        }
+    }
+
+    Err("an x86-64 `asm!` mnemonic the assembler has not")
 }
 
 #[cfg(test)]
 mod tests {
     use blaze_own::{AVec, Vec};
 
-    use super::assemble;
+    use super::{SymSite, assemble};
 
     fn bytes(text: &str) -> Result<AVec<'static, u8>, &'static str> {
-        let mut code: AVec<'static, u8> = Vec::new_in(blaze_own::testing::heap().alloc());
-        assemble(text.as_bytes(), &mut code)?;
+        let alloc = blaze_own::testing::heap().alloc();
+        let mut code: AVec<'static, u8> = Vec::new_in(alloc);
+        let mut syms: AVec<'static, SymSite> = Vec::new_in(alloc);
+        assemble(text.as_bytes(), false, &mut code, &mut syms, alloc)?;
         Ok(code)
+    }
+
+    fn bytes_with_syms(text: &str, got_mode: bool) -> Result<(AVec<'static, u8>, AVec<'static, SymSite>), &'static str> {
+        let alloc = blaze_own::testing::heap().alloc();
+        let mut code: AVec<'static, u8> = Vec::new_in(alloc);
+        let mut syms: AVec<'static, SymSite> = Vec::new_in(alloc);
+        assemble(text.as_bytes(), got_mode, &mut code, &mut syms, alloc)?;
+        Ok((code, syms))
     }
 
     /// The bytes LLVM's assembler gives (`llvm-mc -x86-asm-syntax=intel`).
@@ -203,16 +762,94 @@ mod tests {
         assert_eq!(bytes("  # only a comment\n/* a\nblock */ // and a line\n").unwrap().as_slice(), &[]);
         assert_eq!(bytes("cpuid /* x */ # y").unwrap().as_slice(), &[0x0f, 0xa2]);
         assert_eq!(bytes("syscall\nmov rdx, rbp\nmov r8, rsp").unwrap().as_slice(), &[0x0f, 0x05, 0x48, 0x89, 0xea, 0x49, 0x89, 0xe0]);
+        assert_eq!(bytes("rdtsc").unwrap().as_slice(), &[0x0f, 0x31]);
+        assert_eq!(bytes("mov rax, qword ptr fs:[0]").unwrap().as_slice(), &[0x64, 0x48, 0x8b, 0x04, 0x25, 0x00, 0x00, 0x00, 0x00]);
+    }
+
+    /// Exact machine code for `blaze-sys::linux::vfork::vfork_call` and `signal::restore_rt`.
+    #[test]
+    fn assembles_vfork_call_and_restore_rt() {
+        let vfork = bytes(
+            "mov rax, r9\n\
+             mov r10, rcx\n\
+             syscall\n\
+             test rax, rax\n\
+             jz 2f\n\
+             ret\n\
+             2:\n\
+             xor ebp, ebp\n\
+             lea rdi, [rsp + 16]\n\
+             call qword ptr [rsp]\n\
+             mov edi, eax\n\
+             mov eax, 231\n\
+             syscall\n\
+             ud2",
+        )
+        .unwrap();
+        assert_eq!(
+            vfork.as_slice(),
+            &[
+                0x4c, 0x89, 0xc8, // mov rax, r9
+                0x49, 0x89, 0xca, // mov r10, rcx
+                0x0f, 0x05, // syscall
+                0x48, 0x85, 0xc0, // test rax, rax
+                0x0f, 0x84, 0x01, 0x00, 0x00, 0x00, // jz +1 (skips `ret`)
+                0xc3, // ret
+                0x31, 0xed, // xor ebp, ebp
+                0x48, 0x8d, 0x7c, 0x24, 0x10, // lea rdi, [rsp + 16]
+                0xff, 0x14, 0x24, // call qword ptr [rsp]
+                0x89, 0xc7, // mov edi, eax
+                0xb8, 0xe7, 0x00, 0x00, 0x00, // mov eax, 231
+                0x0f, 0x05, // syscall
+                0x0f, 0x0b, // ud2
+            ]
+        );
+        let rt = bytes("mov rax, 15\nsyscall").unwrap();
+        assert_eq!(rt.as_slice(), &[0x48, 0xc7, 0xc0, 0x0f, 0x00, 0x00, 0x00, 0x0f, 0x05]);
+    }
+
+    /// Exact machine code for `blaze-launch-rt::arch::resolver` (Unix x86-64) in DirectBl and GotSlot modes.
+    #[test]
+    fn assembles_launcher_resolver_with_sym() {
+        let tpl = "\
+            push rdi\npush rsi\npush rdx\npush rcx\npush r8\npush r9\npush rax\npush r10\n\
+            sub rsp, 128\n\
+            movups xmmword ptr [rsp], xmm0\n\
+            movups xmmword ptr [rsp + 16], xmm1\n\
+            movups xmmword ptr [rsp + 112], xmm7\n\
+            mov rdi, r11\n\
+            mov rsi, qword ptr [rsp + 192]\n\
+            call $sym0\n\
+            mov r11, rax\n\
+            movups xmm7, xmmword ptr [rsp + 112]\n\
+            movups xmm0, xmmword ptr [rsp]\n\
+            add rsp, 128\n\
+            pop r10\npop rax\npop r9\npop r8\npop rcx\npop rdx\npop rsi\npop rdi\n\
+            add rsp, 8\n\
+            jmp qword ptr [r11]";
+        let (direct_code, direct_syms) = bytes_with_syms(tpl, false).unwrap();
+        assert_eq!(direct_syms.len(), 1);
+        assert_eq!(direct_syms[0].sym, 0);
+        let d_off = usize::try_from(direct_syms[0].disp_at).unwrap();
+        assert_eq!(direct_code[d_off - 1], 0xe8); // `call rel32`
+        assert_eq!(&direct_code[direct_code.len() - 3..], &[0x41, 0xff, 0x23]); // `jmp qword ptr [r11]`
+
+        let (got_code, got_syms) = bytes_with_syms(tpl, true).unwrap();
+        assert_eq!(got_syms.len(), 1);
+        assert_eq!(got_syms[0].sym, 0);
+        let g_off = usize::try_from(got_syms[0].disp_at).unwrap();
+        assert_eq!(&got_code[g_off - 2..g_off], &[0xff, 0x15]); // `call qword ptr [rip + disp32]`
+        assert_eq!(got_code.len(), direct_code.len() + 1);
     }
 
     #[test]
     fn refuses_by_name() {
-        assert!(bytes("rdtsc").unwrap_err().contains("mnemonic"));
-        assert!(bytes("mov rax, [rbx]").unwrap_err().contains("memory operand"));
-        assert!(bytes("mov rax, 1").unwrap_err().contains("immediate"));
+        assert!(bytes("wbinvd").unwrap_err().contains("mnemonic"));
         assert!(bytes("mov rax, ecx").unwrap_err().contains("two widths"));
         assert!(bytes("mov ax, cx").unwrap_err().contains("16- or 8-bit"));
-        assert!(bytes("1: cpuid").unwrap_err().contains("label"));
+        assert!(bytes("foo: cpuid").unwrap_err().contains("non-numeric label"));
+        assert!(bytes("jz 9f").unwrap_err().contains("undefined forward local label"));
+        assert!(bytes("jz 9b").unwrap_err().contains("undefined backward local label"));
         assert!(bytes(".byte 0x90").unwrap_err().contains("directive"));
         assert!(bytes("cpuid /* open").unwrap_err().contains("unterminated"));
     }

@@ -29,21 +29,28 @@
 //!    value's own, two or more to one spill slot each (the value's `AsmSpill` slots, a member
 //!    per slot), which each `project` reads.
 //!
-//! Refused by name: AT&T syntax, `may_unwind`, a naked block, `sym` and `label` operands
-//! (`asm_br`), vector and mask register classes and `xmm` registers, a placeholder naming an
+//! Refused by name: AT&T syntax, `may_unwind`, `label` operands (`asm_br`), vector and mask
+//! register classes and `xmm` registers as `asm!` operands, a placeholder naming an
 //! explicit-register operand, the `h` modifier, and any instruction the assembler has not.
+//! `#[unsafe(naked)]` functions with `naked_asm!` (including `const` and `sym` operands) are
+//! lowered directly by [`emit_naked`] with zero prologue/epilogue.
 
 mod assemble;
 
+use blaze_code::record::Space;
 use blaze_lir::{
     Op, Ty, View,
-    func::{AsmOperandKind, AsmPieceRec, AsmRec},
+    func::{AsmOperandKind, AsmPieceRec, AsmRec, RefId, RefKind},
 };
 use blaze_own::{Alloc, Vec};
-use blaze_tier::TierError;
+use blaze_tier::{Emitted, Names, Outside, Reloc, RelocKind, TierError};
 
+use super::super::CallMode;
 use super::super::enc_x64::{self as x64, R8, R9, R10, R11, R12, R15, RAX, RBP, RBX, RCX, RDI, RDX, RSI, RSP, XReg};
-use super::{TIER, X64EmitCtx, X64Loc, at_loc, at_u32, is_fp_ty, is_supported_x64_scalar, spill_off, to_idx, ty_at, u32_of};
+use super::{
+    TIER, X64EmitCtx, X64Loc, at_loc, at_u32, is_fp_ty, is_supported_x64_scalar, resolve_x64_outside, spill_off,
+    to_idx, ty_at, u32_of,
+};
 
 /// The most operands one block may have here: one general register each.
 const OPERANDS_MOST: usize = 16;
@@ -66,8 +73,10 @@ enum Class {
 #[derive(Clone, Copy, Debug)]
 struct Placed {
     reg: XReg,
-    /// A class operand's class (a placeholder may name it); `None` for an explicit register.
+    /// A class operand's class (a placeholder may name it); `None` for an explicit register or `sym`.
     class: Option<Class>,
+    /// Index into `Block::syms` for a `sym` operand; `None` for register operands.
+    sym: Option<u32>,
     /// The value it takes in, for `in`, `inout` and `inlateout`.
     input: Option<u32>,
     /// Its member of the result, for `out`, `lateout`, `inout` and `inlateout`.
@@ -77,6 +86,8 @@ struct Placed {
 /// A block's operands, placed, in operand order, and how many outputs it has.
 struct Block {
     placed: [Option<Placed>; OPERANDS_MOST],
+    syms: [Option<RefId>; OPERANDS_MOST],
+    sym_count: u32,
     outputs: u32,
 }
 
@@ -124,7 +135,7 @@ fn fits_gpr(ty: Ty) -> bool {
 }
 
 /// Places `asm` instruction `inst`'s operands (step 1), checking its options and types.
-fn place(view: &View<'_>, inst: usize) -> Result<Block, &'static str> {
+fn place(view: &View<'_>, inst: usize, allow_naked: bool) -> Result<Block, &'static str> {
     let mut o = view.operands(inst);
     let id = o.asm();
     let inputs = o.values();
@@ -135,21 +146,43 @@ fn place(view: &View<'_>, inst: usize) -> Result<Block, &'static str> {
     if rec.options & AsmRec::MAY_UNWIND != 0 {
         return Err("an x86-64 `asm!` with `options(may_unwind)` (the block gets no unwind row)");
     }
-    if rec.options & AsmRec::NAKED != 0 {
-        return Err("a naked x86-64 `asm!` (`naked_asm!`; the x86-64 emitter writes a prologue)");
+    if rec.options & AsmRec::NAKED != 0 && !allow_naked {
+        return Err("a naked x86-64 `asm!` outside a `#[unsafe(naked)]` function");
     }
     let operands = view.asm_operands_of(id);
     if operands.len() > OPERANDS_MOST {
         return Err("an x86-64 `asm!` block of more than 16 operands");
     }
-    let mut block = Block { placed: [None; OPERANDS_MOST], outputs: 0 };
+    let mut block = Block {
+        placed: [None; OPERANDS_MOST],
+        syms: [None; OPERANDS_MOST],
+        sym_count: 0,
+        outputs: 0,
+    };
     let (mut in_used, mut out_used) = (0u32, 0u32);
     let mut next_input = 0usize;
     for (i, rec) in operands.iter().enumerate() {
         let kind = AsmOperandKind::from_byte(rec.kind).ok_or("an `asm!` operand of no known kind")?;
         match kind {
-            AsmOperandKind::Sym => return Err("a `sym` operand of an x86-64 `asm!`"),
+            AsmOperandKind::Sym => {
+                let ref_id = RefId(rec.aux);
+                let ref_rec = view.refs.get(ref_id.index()).ok_or("a `sym` operand past the function's references")?;
+                if RefKind::from_byte(ref_rec.kind) != Some(RefKind::Func) {
+                    return Err("a non-function `sym` operand of an x86-64 `asm!`");
+                }
+                let sym_idx = block.sym_count;
+                let sym_slot = block
+                    .syms
+                    .get_mut(to_idx(sym_idx))
+                    .ok_or("too many `sym` operands in an x86-64 `asm!` block")?;
+                *sym_slot = Some(ref_id);
+                block.sym_count += 1;
+                let slot = block.placed.get_mut(i).ok_or("an `asm!` operand past the block's operands")?;
+                *slot = Some(Placed { reg: u8::MAX, class: None, sym: Some(sym_idx), input: None, member: None });
+                continue;
+            }
             AsmOperandKind::Label => return Err("a `label` operand of an x86-64 `asm!`"),
+            _ if allow_naked => return Err("a register operand in a naked x86-64 `asm!`"),
             _ => {}
         }
         let input = match kind.takes() {
@@ -173,7 +206,7 @@ fn place(view: &View<'_>, inst: usize) -> Result<Block, &'static str> {
         let name = view.asm_str(rec.reg_first, rec.reg_len);
         let slot = block.placed.get_mut(i).ok_or("an `asm!` operand past the block's operands")?;
         if rec.class != 0 {
-            *slot = Some(Placed { reg: u8::MAX, class: Some(class(name)?), input, member });
+            *slot = Some(Placed { reg: u8::MAX, class: Some(class(name)?), sym: None, input, member });
             continue;
         }
         let reg = explicit(name)?;
@@ -189,7 +222,7 @@ fn place(view: &View<'_>, inst: usize) -> Result<Block, &'static str> {
         }
         in_used |= ins;
         out_used |= outs;
-        *slot = Some(Placed { reg, class: None, input, member });
+        *slot = Some(Placed { reg, class: None, sym: None, input, member });
     }
     if next_input != inputs.len() {
         return Err("an `asm` with more inputs than its block's input operands");
@@ -241,7 +274,7 @@ fn refused(inst: usize, what: &'static str) -> TierError {
 /// `project` of one; `None` for any other instruction.
 pub(super) fn check(view: &View<'_>, inst: usize) -> Option<Result<(), TierError>> {
     match view.op(inst) {
-        Op::Asm => Some(place(view, inst).map(|_| ()).map_err(|why| refused(inst, why))),
+        Op::Asm => Some(place(view, inst, false).map(|_| ()).map_err(|why| refused(inst, why))),
         Op::Project => {
             let at = to_idx(at_u32(view.data, inst));
             let src = to_idx(at_u32(view.extra, at));
@@ -277,8 +310,105 @@ pub(super) fn member_slots(view: &View<'_>, inst: usize, end: usize, num_spills:
     Some(at)
 }
 
+/// Renders an `asm!` template into `text` (substituting register names and `$symN` placeholders)
+/// and assembles it onto `code`, emitting relocations into `out` for any `sym` call/jump sites.
+fn render_and_assemble<'a>(
+    view: &View<'_>,
+    names: &dyn Names,
+    call_mode: CallMode,
+    out: &mut Emitted<'a>,
+    code: &mut Vec<u8, Alloc<'a>>,
+    inst: usize,
+    block: &Block,
+    alloc: Alloc<'a>,
+) -> Result<(), TierError> {
+    let mut text: Vec<u8, Alloc<'a>> = Vec::new_in(alloc);
+    let id = view.operands(inst).asm();
+    for piece in view.asm_pieces_of(id) {
+        match piece.kind {
+            AsmPieceRec::TEXT => text.extend_from_slice(view.asm_str(piece.a, piece.b)),
+            AsmPieceRec::OPERAND => {
+                let p = block
+                    .placed
+                    .get(to_idx(piece.a))
+                    .copied()
+                    .flatten()
+                    .ok_or(refused(inst, "an `asm!` placeholder past its operands"))?;
+                if let Some(sym_idx) = p.sym {
+                    if piece.b != 0 {
+                        return Err(refused(inst, "a template modifier on a `sym` operand of an x86-64 `asm!`"));
+                    }
+                    text.extend_from_slice(b"$sym");
+                    let mut digits = [0u8; 10];
+                    let mut nd = 0usize;
+                    let mut v = sym_idx;
+                    loop {
+                        if let (Ok(d), Some(slot)) = (u8::try_from(v % 10), digits.get_mut(nd)) {
+                            *slot = b'0' + d;
+                            nd += 1;
+                        }
+                        v /= 10;
+                        if v == 0 {
+                            break;
+                        }
+                    }
+                    if let Some(written) = digits.get(..nd) {
+                        for &d in written.iter().rev() {
+                            text.push(d);
+                        }
+                    }
+                    continue;
+                }
+                text.extend_from_slice(render(p, piece.b).map_err(|why| refused(inst, why))?.as_bytes());
+            }
+            _ => return Err(refused(inst, "an `asm!` template piece of no known kind")),
+        }
+    }
+    let got_mode = call_mode == CallMode::GotSlot;
+    let mut sym_sites: Vec<assemble::SymSite, Alloc<'a>> = Vec::new_in(alloc);
+    assemble::assemble(&text, got_mode, code, &mut sym_sites, alloc).map_err(|why| refused(inst, why))?;
+    let reloc_kind = if got_mode { RelocKind::GotPc32 } else { RelocKind::Pc32 };
+    for site in sym_sites.iter() {
+        let ref_id = block
+            .syms
+            .get(to_idx(site.sym))
+            .copied()
+            .flatten()
+            .ok_or(refused(inst, "a `$sym` reference past the `asm!` block's `sym` operands"))?;
+        let rec = view.reference(ref_id);
+        let target = resolve_x64_outside(names, Outside::Func(rec.place), Space::Func, true, out, inst)?;
+        out.relocs.push(Reloc {
+            at: site.disp_at,
+            in_relro: false,
+            kind: reloc_kind,
+            target,
+            addend: -4,
+        });
+    }
+    Ok(())
+}
+
+/// Emits one `naked_asm!` instruction inside a `#[unsafe(naked)]` x86-64 function (zero prologue/epilogue).
+pub(super) fn emit_naked<'a>(
+    view: &View<'_>,
+    names: &dyn Names,
+    call_mode: CallMode,
+    out: &mut Emitted<'a>,
+    code: &mut Vec<u8, Alloc<'a>>,
+    inst: usize,
+    alloc: Alloc<'a>,
+) -> Result<(), TierError> {
+    let block = place(view, inst, true).map_err(|why| refused(inst, why))?;
+    render_and_assemble(view, names, call_mode, out, code, inst, &block, alloc)
+}
+
 /// Emits `asm` instruction `inst`, or a `project` of one: `true` when `inst` was one of them.
-pub(super) fn emit<'a>(ctx: &X64EmitCtx<'_, 'a>, code: &mut Vec<u8, Alloc<'a>>, inst: usize) -> Result<bool, TierError> {
+pub(super) fn emit<'a>(
+    ctx: &X64EmitCtx<'_, 'a>,
+    out: &mut Emitted<'a>,
+    code: &mut Vec<u8, Alloc<'a>>,
+    inst: usize,
+) -> Result<bool, TierError> {
     let view = &ctx.view;
     match view.op(inst) {
         Op::Asm => {}
@@ -293,7 +423,7 @@ pub(super) fn emit<'a>(ctx: &X64EmitCtx<'_, 'a>, code: &mut Vec<u8, Alloc<'a>>, 
         }
         _ => return Ok(false),
     }
-    let block = place(view, inst).map_err(|why| refused(inst, why))?;
+    let block = place(view, inst, false).map_err(|why| refused(inst, why))?;
 
     // 2. Inputs: general registers as one parallel move, then the rest.
     let mut moves = [(0u8, 0u8); OPERANDS_MOST];
@@ -318,19 +448,7 @@ pub(super) fn emit<'a>(ctx: &X64EmitCtx<'_, 'a>, code: &mut Vec<u8, Alloc<'a>>, 
     }
 
     // 3. The template.
-    let mut text: Vec<u8, Alloc<'a>> = Vec::new_in(ctx.alloc);
-    let id = view.operands(inst).asm();
-    for piece in view.asm_pieces_of(id) {
-        match piece.kind {
-            AsmPieceRec::TEXT => text.extend_from_slice(view.asm_str(piece.a, piece.b)),
-            AsmPieceRec::OPERAND => {
-                let p = block.placed.get(to_idx(piece.a)).copied().flatten().ok_or(refused(inst, "an `asm!` placeholder past its operands"))?;
-                text.extend_from_slice(render(p, piece.b).map_err(|why| refused(inst, why))?.as_bytes());
-            }
-            _ => return Err(refused(inst, "an `asm!` template piece of no known kind")),
-        }
-    }
-    assemble::assemble(&text, code).map_err(|why| refused(inst, why))?;
+    render_and_assemble(view, ctx.names, ctx.call_mode, out, code, inst, &block, ctx.alloc)?;
 
     // 4. Outputs.
     let loc = at_loc(ctx.loc_of, inst);

@@ -1310,3 +1310,100 @@ fn x64_crc32_and_pshufb_match_hardware_oracle() {
         assert_eq!(out, want, "avx2 pshufb mismatch");
     }
 }
+
+/// Hardware oracle for x86-64 `#[unsafe(naked)]` (`naked_asm!` with local numeric label `jz 2f`,
+/// `lea`, `xor`, `ret`), `rdtsc`, and `mov {}, qword ptr fs:[0]`.
+#[test]
+fn x64_naked_asm_and_rdtsc_and_fs_zero_match_hardware() {
+    use blaze_lir::builder::{AsmOperand, AsmPiece, RegKind};
+    use blaze_lir::func::{AsmOperandKind, AsmRec, FnAttrs};
+
+    let alloc = test_alloc();
+
+    // 1. Naked function: if `rdi == 0` return `0xdead`, else return `rdi + 16`.
+    {
+        let mut b = Builder::<Alloc<'static>, Full>::new_in(64, alloc);
+        b.set_attrs(FnAttrs(FnAttrs::NAKED));
+        let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::I64)], &[Param::of(Ty::I64)]);
+        b.set_signature(sig);
+        let asm_id = b.asm_block(
+            &[AsmPiece::Text(
+                "test rdi, rdi\njz 2f\nlea rax, [rdi + 16]\nret\n2:\nmov eax, 0xdead\nret",
+            )],
+            &[],
+            AsmRec::NAKED | AsmRec::NORETURN,
+            "",
+        );
+        let entry = b.create_block(BlockKind::Normal);
+        b.begin(entry);
+        let _p0 = b.param(Ty::I64);
+        b.asm(asm_id, Ty::NONE, &[]);
+        b.unreachable();
+        let f = b.finish_checked().unwrap();
+        let emitted = Optimizer::standalone().emit(verify(f.view()).unwrap(), &NoNames, LINUX_X64, alloc).unwrap();
+        let exec = place_x64(&emitted).unwrap();
+        assert_eq!(call(&exec, [0, 0, 0, 0]), 0xdead);
+        assert_eq!(call(&exec, [100, 0, 0, 0]), 116);
+    }
+
+    // 2. `rdtsc`: two consecutive calls are monotonic (t2 >= t1 and t1 > 0).
+    {
+        let mut b = Builder::<Alloc<'static>, Full>::new_in(64, alloc);
+        let sig = b.sig(Conv::C, Variadic::No, &[], &[Param::of(Ty::I64)]);
+        b.set_signature(sig);
+        let pair = b.compound(&[Ty::I32, Ty::I32]);
+        let asm_id = b.asm_block(
+            &[AsmPiece::Text("rdtsc")],
+            &[
+                AsmOperand { kind: AsmOperandKind::Out, reg: "eax", reg_kind: RegKind::Explicit, aux: 0 },
+                AsmOperand { kind: AsmOperandKind::Out, reg: "edx", reg_kind: RegKind::Explicit, aux: 0 },
+            ],
+            AsmRec::NOMEM | AsmRec::NOSTACK | AsmRec::PRESERVES_FLAGS,
+            "",
+        );
+        let entry = b.create_block(BlockKind::Normal);
+        b.begin(entry);
+        let out = b.asm(asm_id, pair, &[]);
+        let lo = b.convert(Op::Zext, Flags::NONE, Ty::I64, b.project(out, 0));
+        let hi = b.convert(Op::Zext, Flags::NONE, Ty::I64, b.project(out, 1));
+        let sh = b.iconst(Ty::I64, 32);
+        let hi_sh = b.binary(Op::Shl, Flags::NONE, hi, sh);
+        let ts = b.binary(Op::Or, Flags::NONE, lo, hi_sh);
+        b.ret(&[ts]);
+        let f = b.finish_checked().unwrap();
+        let emitted = Optimizer::standalone().emit(verify(f.view()).unwrap(), &NoNames, LINUX_X64, alloc).unwrap();
+        let exec = place_x64(&emitted).unwrap();
+        let t1 = call(&exec, [0, 0, 0, 0]);
+        let t2 = call(&exec, [0, 0, 0, 0]);
+        assert!(t1 > 0 && t2 >= t1, "rdtsc must be non-zero and monotonic: t1={t1} t2={t2}");
+    }
+
+    // 3. `mov {}, qword ptr fs:[0]` matches native host TLS pointer.
+    {
+        let mut b = Builder::<Alloc<'static>, Full>::new_in(64, alloc);
+        let sig = b.sig(Conv::C, Variadic::No, &[], &[Param::of(Ty::I64)]);
+        b.set_signature(sig);
+        let asm_id = b.asm_block(
+            &[
+                AsmPiece::Text("mov "),
+                AsmPiece::Operand { index: 0, modifier: None },
+                AsmPiece::Text(", qword ptr fs:[0]"),
+            ],
+            &[AsmOperand { kind: AsmOperandKind::Out, reg: "reg", reg_kind: RegKind::Class, aux: 0 }],
+            AsmRec::NOSTACK | AsmRec::PRESERVES_FLAGS,
+            "",
+        );
+        let entry = b.create_block(BlockKind::Normal);
+        b.begin(entry);
+        let tp = b.asm(asm_id, Ty::I64, &[]);
+        b.ret(&[tp]);
+        let f = b.finish_checked().unwrap();
+        let emitted = Optimizer::standalone().emit(verify(f.view()).unwrap(), &NoNames, LINUX_X64, alloc).unwrap();
+        let exec = place_x64(&emitted).unwrap();
+        let got = call(&exec, [0, 0, 0, 0]);
+        let want: u64;
+        // SAFETY: reading `fs:[0]` on x86-64 Linux returns the current thread's TCB self-pointer.
+        unsafe { core::arch::asm!("mov {}, qword ptr fs:[0]", out(reg) want, options(nostack, preserves_flags, readonly)) };
+        assert_eq!(got, want, "fs:[0] thread pointer mismatch");
+    }
+}

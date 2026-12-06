@@ -1609,6 +1609,84 @@ pub(crate) fn syscall<A: Allocator>(buf: &mut Vec<u8, A>) {
     buf.extend_from_slice(&[0x0f, 0x05]);
 }
 
+/// `rdtsc`: reads the 64-bit time-stamp counter into `edx:eax`.
+pub(crate) fn rdtsc<A: Allocator>(buf: &mut Vec<u8, A>) {
+    buf.extend_from_slice(&[0x0f, 0x31]);
+}
+
+/// Single-byte `nop` (`90`).
+pub(crate) fn nop<A: Allocator>(buf: &mut Vec<u8, A>) {
+    buf.push(0x90);
+}
+
+/// Spin-wait `pause` (`F3 90`).
+pub(crate) fn pause<A: Allocator>(buf: &mut Vec<u8, A>) {
+    buf.extend_from_slice(&[0xf3, 0x90]);
+}
+
+/// Exact `mov dst, imm` that NEVER substitutes `xor` (preserving flags in inline `asm!`).
+pub(crate) fn mov_imm_exact<A: Allocator>(buf: &mut Vec<u8, A>, w64: bool, dst: XReg, val: i128) -> Result<(), &'static str> {
+    if !w64 {
+        let v32 = if let Ok(u) = u32::try_from(val) {
+            u
+        } else if let Ok(s) = i32::try_from(val) {
+            s.cast_unsigned()
+        } else {
+            return Err("a 32-bit `mov` immediate outside 32-bit range in an x86-64 `asm!` template");
+        };
+        emit_rex(buf, false, 0, 0, dst);
+        buf.push(0xb8 | (dst & 7));
+        buf.extend_from_slice(&v32.to_le_bytes());
+        return Ok(());
+    }
+    if let Ok(s32) = i32::try_from(val) {
+        buf.push(rex(true, 0, 0, dst));
+        buf.push(0xc7);
+        buf.push(modrm(3, 0, dst));
+        buf.extend_from_slice(&s32.to_le_bytes());
+        return Ok(());
+    }
+    let v64 = if let Ok(u) = u64::try_from(val) {
+        u
+    } else if let Ok(s) = i64::try_from(val) {
+        s.cast_unsigned()
+    } else {
+        return Err("a 64-bit `mov` immediate outside 64-bit range in an x86-64 `asm!` template");
+    };
+    buf.push(rex(true, 0, 0, dst));
+    buf.push(0xb8 | (dst & 7));
+    buf.extend_from_slice(&v64.to_le_bytes());
+    Ok(())
+}
+
+/// Indirect `call qword ptr [base + disp]` (`[REX.B] FF /2`).
+pub(crate) fn call_mem_disp<A: Allocator>(buf: &mut Vec<u8, A>, base: XReg, disp: i32) {
+    emit_rex(buf, false, 0, 0, base);
+    buf.push(0xff);
+    emit_mem_base_disp(buf, 2, base, disp);
+}
+
+/// Indirect `jmp qword ptr [base + disp]` (`[REX.B] FF /4`).
+pub(crate) fn jmp_mem_disp<A: Allocator>(buf: &mut Vec<u8, A>, base: XReg, disp: i32) {
+    emit_rex(buf, false, 0, 0, base);
+    buf.push(0xff);
+    emit_mem_base_disp(buf, 4, base, disp);
+}
+
+/// `movups xmm, xmmword ptr [base + disp]` (unaligned 128-bit load: `[REX] 0F 10 /r`).
+pub(crate) fn movups_load<A: Allocator>(buf: &mut Vec<u8, A>, dst: XReg, base: XReg, disp: i32) {
+    emit_rex(buf, false, dst, 0, base);
+    buf.extend_from_slice(&[0x0f, 0x10]);
+    emit_mem_base_disp(buf, dst, base, disp);
+}
+
+/// `movups xmmword ptr [base + disp], xmm` (unaligned 128-bit store: `[REX] 0F 11 /r`).
+pub(crate) fn movups_store<A: Allocator>(buf: &mut Vec<u8, A>, src: XReg, base: XReg, disp: i32) {
+    emit_rex(buf, false, src, 0, base);
+    buf.extend_from_slice(&[0x0f, 0x11]);
+    emit_mem_base_disp(buf, src, base, disp);
+}
+
 #[cfg(test)]
 mod tests {
     use blaze_own::{Alloc, Vec};
