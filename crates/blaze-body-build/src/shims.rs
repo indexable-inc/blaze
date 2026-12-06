@@ -962,11 +962,12 @@ impl<'a, 'g, 't, A: Allocator + Copy> ShimCx<'a, 'g, 't, A> {
                     let slice = self.subst.ground.view().list(el).map_err(|_| self.malformed("a closure env past the ground table"))?;
                     field_tys.extend_from_slice(slice);
                 }
-                let env_off = self
+                let raw_env_off = self
                     .layouts
                     .field_offset(lay, 0)
-                    .and_then(|o| i32::try_from(o).ok())
-                    .ok_or(self.malformed("a closure environment offset past i32"))?;
+                    .ok_or(self.malformed("a closure environment offset missing"))?;
+                let env_off = i32::try_from(raw_env_off)
+                    .map_err(|_| self.malformed("a closure environment offset past i32"))?;
                 let env_lay = self.layout(env)?;
                 closure_env = Some((env_off, env_lay));
             }

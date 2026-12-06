@@ -588,32 +588,32 @@ impl<'f, F: DropFacts, A: Allocator + Copy> Elab<'_, 'f, F, A> {
     /// cleanup blocks are omitted from `blaze-body-flow`) are provably `DropState::Uninit`.
     fn compute_cfg_dead_drops(&mut self) {
         let v = self.v;
-        let n_stmts = v.stmts() as usize;
+        let Ok(n_stmts) = usize::try_from(v.stmts()) else { return };
         self.unreachable_stmt.resize(n_stmts, false);
         self.cfg_uninit_drop.resize(n_stmts, false);
         if self.plant != Plant::None {
             return;
         }
-        let n_blocks = v.blocks() as usize;
+        let Ok(n_blocks) = usize::try_from(v.blocks()) else { return };
         if n_blocks == 0 {
             return;
         }
-        let n_locals = v.locals() as usize;
+        let Ok(n_locals) = usize::try_from(v.locals()) else { return };
         let words = n_locals.div_ceil(64).max(1);
 
         let set_bit = |bits: &mut [u64], l: Local| {
-            let i = l.0 as usize;
+            let Ok(i) = usize::try_from(l.0) else { return };
             if let Some(w) = bits.get_mut(i / 64) {
                 *w |= 1u64 << (i % 64);
             }
         };
         let mut raw_addr_taken: Vec<u64, A> = Vec::with_capacity_in(words, self.alloc);
         raw_addr_taken.resize(words, 0);
-        for bi in 0..n_blocks {
-            let blk = v.block(Block(bi as u32));
+        for bi in 0..v.blocks() {
+            let blk = v.block(Block(bi));
             for si in blk.stmts.start..blk.stmts.end {
                 if let StmtKind::Assign { value: Value::RawAddr { place, .. }, .. } = v.stmt(Stmt(si)).kind {
-                    let i = v.place(place).local.0 as usize;
+                    let Ok(i) = usize::try_from(v.place(place).local.0) else { continue };
                     if let Some(w) = raw_addr_taken.get_mut(i / 64) {
                         *w |= 1u64 << (i % 64);
                     }
@@ -621,11 +621,11 @@ impl<'f, F: DropFacts, A: Allocator + Copy> Elab<'_, 'f, F, A> {
             }
         }
         let is_raw_addr = |l: Local| -> bool {
-            let i = l.0 as usize;
+            let Ok(i) = usize::try_from(l.0) else { return false };
             raw_addr_taken.get(i / 64).is_some_and(|&w| (w & (1u64 << (i % 64))) != 0)
         };
         let clear_bit = |bits: &mut [u64], l: Local| {
-            let i = l.0 as usize;
+            let Ok(i) = usize::try_from(l.0) else { return };
             if let Some(w) = bits.get_mut(i / 64) {
                 *w &= !(1u64 << (i % 64));
             }
@@ -636,7 +636,7 @@ impl<'f, F: DropFacts, A: Allocator + Copy> Elab<'_, 'f, F, A> {
             }
         };
         let has_bit = |bits: &[u64], l: Local| -> bool {
-            let i = l.0 as usize;
+            let Ok(i) = usize::try_from(l.0) else { return false };
             bits.get(i / 64).is_some_and(|&w| (w & (1u64 << (i % 64))) != 0)
         };
         let apply_move = |bits: &mut [u64], o: Operand| {
@@ -685,11 +685,15 @@ impl<'f, F: DropFacts, A: Allocator + Copy> Elab<'_, 'f, F, A> {
         cur.resize(words, 0);
         let mut work: Vec<u32, A> = Vec::new_in(self.alloc);
 
-        reachable[0] = true;
-        for li in 0..v.locals() {
-            let l = Local(li);
-            if matches!(v.local(l).kind, LocalKind::Arg(_)) {
-                set_bit(&mut in_bits[..words], l);
+        if let Some(slot) = reachable.get_mut(0) {
+            *slot = true;
+        }
+        if let Some(entry_bits) = in_bits.get_mut(..words) {
+            for li in 0..v.locals() {
+                let l = Local(li);
+                if matches!(v.local(l).kind, LocalKind::Arg(_)) {
+                    set_bit(entry_bits, l);
+                }
             }
         }
         work.push(0);
@@ -699,18 +703,16 @@ impl<'f, F: DropFacts, A: Allocator + Copy> Elab<'_, 'f, F, A> {
                          reachable: &mut [bool],
                          in_bits: &mut [u64],
                          work: &mut Vec<u32, A>| {
-            let ti = target.0 as usize;
-            if ti >= n_blocks {
-                return;
-            }
-            let base = ti * words;
-            let mut changed = !reachable[ti];
-            reachable[ti] = true;
-            for w in 0..words {
-                let prev = in_bits[base + w];
-                let next = prev | src[w];
-                if next != prev {
-                    in_bits[base + w] = next;
+            let Ok(ti) = usize::try_from(target.0) else { return };
+            let Some(reach_slot) = reachable.get_mut(ti) else { return };
+            let Some(base) = ti.checked_mul(words) else { return };
+            let Some(dst) = in_bits.get_mut(base..base + words) else { return };
+            let mut changed = !*reach_slot;
+            *reach_slot = true;
+            for (d, &s) in dst.iter_mut().zip(src.iter()) {
+                let next = *d | s;
+                if next != *d {
+                    *d = next;
                     changed = true;
                 }
             }
@@ -720,8 +722,10 @@ impl<'f, F: DropFacts, A: Allocator + Copy> Elab<'_, 'f, F, A> {
         };
 
         while let Some(bi) = work.pop() {
-            let base = (bi as usize) * words;
-            cur.as_mut_slice().copy_from_slice(&in_bits[base..base + words]);
+            let Ok(bi_ix) = usize::try_from(bi) else { continue };
+            let Some(base) = bi_ix.checked_mul(words) else { continue };
+            let Some(src) = in_bits.get(base..base + words) else { continue };
+            cur.as_mut_slice().copy_from_slice(src);
             let blk = v.block(Block(bi));
             for si in blk.stmts.start..blk.stmts.end {
                 match v.stmt(Stmt(si)).kind {
@@ -839,21 +843,24 @@ impl<'f, F: DropFacts, A: Allocator + Copy> Elab<'_, 'f, F, A> {
         }
 
         // Record unreachable statements and provably-uninit whole-local `StmtKind::Drop` rows.
-        for bi in 0..n_blocks {
-            let blk = v.block(Block(bi as u32));
-            if !reachable[bi] {
+        for bi_u32 in 0..v.blocks() {
+            let Ok(bi) = usize::try_from(bi_u32) else { break };
+            let blk = v.block(Block(bi_u32));
+            if !reachable.get(bi).copied().unwrap_or(false) {
                 for si in blk.stmts.start..blk.stmts.end {
-                    if let Some(slot) = self.unreachable_stmt.get_mut(si as usize) {
+                    let Ok(si_ix) = usize::try_from(si) else { continue };
+                    if let Some(slot) = self.unreachable_stmt.get_mut(si_ix) {
                         *slot = true;
                     }
-                    if let Some(slot) = self.cfg_uninit_drop.get_mut(si as usize) {
+                    if let Some(slot) = self.cfg_uninit_drop.get_mut(si_ix) {
                         *slot = true;
                     }
                 }
                 continue;
             }
-            let base = bi * words;
-            cur.as_mut_slice().copy_from_slice(&in_bits[base..base + words]);
+            let Some(base) = bi.checked_mul(words) else { continue };
+            let Some(src) = in_bits.get(base..base + words) else { continue };
+            cur.as_mut_slice().copy_from_slice(src);
             for si in blk.stmts.start..blk.stmts.end {
                 match v.stmt(Stmt(si)).kind {
                     StmtKind::Assign { dest, value } => {
@@ -877,8 +884,10 @@ impl<'f, F: DropFacts, A: Allocator + Copy> Elab<'_, 'f, F, A> {
                     }
                     StmtKind::Drop { place, .. } => {
                         let row = v.place(place);
-                        if row.depth == 0 && !has_bit(cur.as_slice(), row.local)
-                            && let Some(slot) = self.cfg_uninit_drop.get_mut(si as usize)
+                        if row.depth == 0
+                            && !has_bit(cur.as_slice(), row.local)
+                            && let Ok(si_ix) = usize::try_from(si)
+                            && let Some(slot) = self.cfg_uninit_drop.get_mut(si_ix)
                         {
                             *slot = true;
                         }
@@ -893,7 +902,9 @@ impl<'f, F: DropFacts, A: Allocator + Copy> Elab<'_, 'f, F, A> {
     /// answers (such as cleanup blocks omitted from `blaze-body-flow`) to `DropState::Uninit` when
     /// exact CFG reachability / may-init analysis proves the dropped local cannot be initialized.
     fn effective_at(&self, stmt: Stmt) -> DropState<'f> {
-        let ix = stmt.0 as usize;
+        let Ok(ix) = usize::try_from(stmt.0) else {
+            return self.facts.at(stmt);
+        };
         if self.unreachable_stmt.get(ix).copied().unwrap_or(false) {
             return DropState::Uninit;
         }

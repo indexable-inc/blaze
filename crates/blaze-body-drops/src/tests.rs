@@ -55,7 +55,7 @@ impl DropFacts for Facts {
     }
 }
 
-fn print(b: &Body<Global>) -> String {
+fn print<A: core::alloc::Allocator + Copy>(b: &Body<A>) -> String {
     let mut out = String::new();
     blaze_body::print(&b.view(), &mut out).expect("a built body prints");
     out
@@ -2146,7 +2146,7 @@ fn drop_with_structural_array_loop_512_lifo_with_unwind_cleanup() {
 /// `ElabError::DropWithMissingContext` while still refusing when `lin` IS live on unwind.
 #[test]
 fn drop_with_cleanup_provably_uninit_avoids_spurious_missing_context_with_live_control() {
-    let a = Global;
+    let a = blaze_own::testing::heap().alloc();
     let f_make = ItemKey(0x101);
     let f_consume = ItemKey(0x102);
     let f_may_panic = ItemKey(0x103);

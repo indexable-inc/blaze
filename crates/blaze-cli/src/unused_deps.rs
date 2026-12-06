@@ -1375,11 +1375,11 @@ pub(crate) fn collect(
         // Build deduplicated target prefix lists for code (Normal + Dev) and build (Build) crates.
         let mut code_targets: Vec<[u8; 8], &Frame> = Vec::new_in(frame);
         let mut build_targets: Vec<[u8; 8], &Frame> = Vec::new_in(frame);
-        for (i, dep) in member.deps.iter().enumerate() {
-            if dep_unmapped[i] {
+        for (dep, (&unmapped, prefixes)) in member.deps.iter().zip(dep_unmapped.iter().zip(dep_prefixes.iter())) {
+            if unmapped {
                 continue;
             }
-            for &prefix in dep_prefixes[i].iter() {
+            for &prefix in prefixes.iter() {
                 match dep.kind {
                     layout::DepKind::Normal | layout::DepKind::Dev => {
                         if !code_targets.contains(&prefix) {
@@ -1479,7 +1479,8 @@ pub(crate) fn collect(
                     continue;
                 };
                 let shown_from = list.shown_from(r);
-                for file_idx in 0..u32::try_from(items.files()).unwrap_or(u32::MAX) {
+                for file_idx in 0..items.files() {
+                    let Ok(file_idx) = u32::try_from(file_idx) else { break };
                     let Ok(Some(row)) = items.file_surface(file_idx) else {
                         *complete = false;
                         continue;
@@ -1580,13 +1581,18 @@ pub(crate) fn collect(
 
         // 3. Emit findings for unused dependencies in deterministic manifest order, respecting
         //    `[workspace.lints]`, member `[lints]`, and crate-root `#![allow|warn|deny|forbid(...)]`.
-        for (i, dep) in member.deps.iter().enumerate() {
-            if dep_unmapped[i] {
+        for ((dep, &unmapped), (prefixes, rows)) in member
+            .deps
+            .iter()
+            .zip(dep_unmapped.iter())
+            .zip(dep_prefixes.iter().zip(dep_rows.iter()))
+        {
+            if unmapped {
                 continue;
             }
             let (is_used, complete) = match dep.kind {
                 layout::DepKind::Normal | layout::DepKind::Dev => {
-                    let any_used = dep_prefixes[i].iter().any(|p| {
+                    let any_used = prefixes.iter().any(|p| {
                         code_targets
                             .iter()
                             .position(|t| t == p)
@@ -1598,7 +1604,7 @@ pub(crate) fn collect(
                     if !member.has_build_script {
                         (false, true)
                     } else {
-                        let any_used = dep_prefixes[i].iter().any(|p| {
+                        let any_used = prefixes.iter().any(|p| {
                             build_targets
                                 .iter()
                                 .position(|t| t == p)
@@ -1613,7 +1619,7 @@ pub(crate) fn collect(
             }
 
             let mut exempt = false;
-            for &dep_row in dep_rows[i].iter() {
+            for &dep_row in rows.iter() {
                 if dep_is_link_or_runtime_provider(cx, store, names, finished, dep_row, frame)? {
                     exempt = true;
                     break;

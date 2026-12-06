@@ -57,15 +57,17 @@ pub(super) enum Time {
 }
 
 /// Lock-free gate beside the world's lock for [`crate::trace::Trace`]: once `most` is reached
-/// (or 0), `Cx::span` and `Cx::event` never contend on the world's lock.
+/// (or 0), `Cx::span` and `Cx::event` never contend on the world's lock. Also co-locates the
+/// native cross-thread [`PollWake`] handoff state in the same single per-world allocation.
 pub(super) struct TraceGate {
     open: AtomicBool,
     dropped: AtomicU64,
+    pub(super) poll_wake: Option<PollWake>,
 }
 
 impl TraceGate {
-    fn new(most: usize) -> TraceGate {
-        TraceGate { open: AtomicBool::new(most > 0), dropped: AtomicU64::new(0) }
+    fn new(most: usize, poll_wake: Option<PollWake>) -> TraceGate {
+        TraceGate { open: AtomicBool::new(most > 0), dropped: AtomicU64::new(0), poll_wake }
     }
 
     #[inline]
@@ -168,13 +170,11 @@ pub(super) struct Beside {
     /// `openat(O_PATH)` + `statx` on the calling worker thread.
     #[cfg(target_os = "linux")]
     linux_root: Option<SharedLinuxRoot>,
-    /// Cross-thread wakeup state for native worlds (`None` for `Sim` and `Guest` so DST stays
-    /// deterministic and lock-free of real wakers).
-    pub(super) poll_wake: Option<Arc<PollWake>>,
     /// Whether this world has a simulated disk ledger (`false` on native worlds so
     /// `waited_for_device` / `names_synced` take no lock).
     pub(super) has_disk: bool,
-    /// Lock-free gate for trace recording so full or disabled traces never lock the world.
+    /// Lock-free gate for trace recording (and native `PollWake`) so full/disabled traces and
+    /// cross-thread poll handoffs share one per-world allocation and never lock the world.
     pub(super) trace: Arc<TraceGate>,
     /// Whether a test called `Io::record()` (always `false` outside tests, letting read-only
     /// inline file calls bypass the global `world` lock completely).
@@ -214,8 +214,7 @@ impl Beside {
             Backend::Native(native) => (
                 Time::Native(native.clock()),
                 native.inline_files(),
-                // alloc: once per native world, cross-thread poll handoff state.
-                Some(Arc::new(PollWake::new(native.waker()))),
+                Some(PollWake::new(native.waker())),
                 false,
             ),
             Backend::Sim(_) => (Time::Locked, None, None, true),
@@ -231,10 +230,9 @@ impl Beside {
             files,
             #[cfg(target_os = "linux")]
             linux_root,
-            poll_wake,
             has_disk,
-            // alloc: once per world, the lock-free trace gate.
-            trace: Arc::new(TraceGate::new(trace_most)),
+            // alloc: once per world, the lock-free trace gate and native poll-wake state.
+            trace: Arc::new(TraceGate::new(trace_most, poll_wake)),
             #[cfg(test)]
             // alloc: once per world, test recording flag.
             recording: Arc::new(AtomicBool::new(false)),

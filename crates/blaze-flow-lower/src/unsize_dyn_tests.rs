@@ -1788,8 +1788,6 @@ fn closure_sig_and_owner_proj_bound_seed_param_origins() {
 ///   passed to `for<'_> FnOnce(R::Answer<'_>)` MUST refuse `ClosureSigUnaligned { part: 0, why: BinderHidden }`.
 #[test]
 fn closure_sig_gat_alias_normalized_by_owner_hrtb_ex_proj_and_soundness_controls() {
-    use std::format;
-    use std::string::String;
     use crate::{ClosureSigWhy, Form};
 
     #[derive(Clone, Copy)]
@@ -1800,7 +1798,7 @@ fn closure_sig_gat_alias_normalized_by_owner_hrtb_ex_proj_and_soundness_controls
         NonHrtbOwnerClause,
     }
 
-    let run_case = |case: Case| -> Result<(vec::Vec<String>, Result<vec::Vec<String>, crate::Refusal>), crate::Refusal> {
+    let run_case = |case: Case| -> Result<(usize, Result<usize, crate::Refusal>), crate::Refusal> {
         let mut fx = Fx::new();
         let sized = fx.tr("Sized", 1, vec![], &[]);
         fx.lang(LangItem::Sized, sized);
@@ -1943,39 +1941,33 @@ fn closure_sig_gat_alias_normalized_by_owner_hrtb_ex_proj_and_soundness_controls
         // Check the closure body directly (as front2/borrows_nested.rs does).
         let cl_lowered = crate::lower_closure_external(&view, &ck, cl, &with, a)?;
         let cl_check = blaze_flow::check(&cl_lowered.lowered.flow, a).expect("bounded");
-        let mut cl_lines = vec::Vec::new();
-        for m in cl_check.moves.iter() {
-            cl_lines.push(format!("move {:?} at {:?}", m.kind, m.at));
-        }
-        for f in cl_check.borrows.iter() {
-            cl_lines.push(format!("borrow {f:?}"));
-        }
+        let cl_count = cl_check.moves.len() + cl_check.borrows.len();
         let cl_res = if let Some(coarse) = cl_lowered.lowered.coarse
             && !cl_check.borrows.is_empty()
         {
             Err(coarse)
         } else {
-            Ok(cl_lines)
+            Ok(cl_count)
         };
 
         // Also check the enclosing owner body.
         let owner_res = region_fixture::lower(&fx, &view, &mut ck, &facts, &decls, Plant::None)?;
-        Ok((owner_res.lines, cl_res))
+        Ok((owner_res.lines.len(), cl_res))
     };
 
     let (owner_ok, cl_ok) = run_case(Case::OwnedAnswer).expect("POSITIVE 1 (Cx::run): must lower without BinderHidden");
-    assert!(owner_ok.is_empty(), "POSITIVE 1 owner must pass borrowck: {owner_ok:?}");
-    assert_eq!(cl_ok.expect("POSITIVE 1 closure checks"), vec::Vec::<String>::new());
+    assert_eq!(owner_ok, 0, "POSITIVE 1 owner must pass borrowck");
+    assert_eq!(cl_ok.expect("POSITIVE 1 closure checks"), 0);
 
     let (owner_rd, cl_rd) = run_case(Case::BorrowedAnswerRead).expect("POSITIVE 2 (GAT &'s u8 read): must lower");
-    assert!(owner_rd.is_empty(), "POSITIVE 2 owner must pass borrowck: {owner_rd:?}");
-    assert_eq!(cl_rd.expect("POSITIVE 2 closure checks"), vec::Vec::<String>::new());
+    assert_eq!(owner_rd, 0, "POSITIVE 2 owner must pass borrowck");
+    assert_eq!(cl_rd.expect("POSITIVE 2 closure checks"), 0);
 
     // NEGATIVE 1: `|ans: &'s u8| -> &'static u8 { ans }` MUST fail closure borrowck (cannot escape `'s` as `'static`!).
     let (_, cl_esc) = run_case(Case::BorrowedAnswerEscape).expect("NEGATIVE 1 lowers with Late GAT region preserved");
-    let esc_lines = cl_esc.expect("NEGATIVE 1 produces real borrow finding, not coarse refusal");
+    let esc_count = cl_esc.expect("NEGATIVE 1 produces real borrow finding, not coarse refusal");
     assert!(
-        !esc_lines.is_empty(),
+        esc_count > 0,
         "NEGATIVE 1 (soundness control): returning `for<'s> R::Answer<'s> = &'s u8` as `&'static u8` MUST fail borrowck",
     );
 

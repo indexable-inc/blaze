@@ -2025,7 +2025,7 @@ impl Io {
 
     fn poll_wake(&self) -> Option<&fast::PollWake> {
         match &self.reach {
-            Reach::Shared { beside, .. } => beside.poll_wake.as_deref(),
+            Reach::Shared { beside, .. } => beside.trace.poll_wake.as_ref(),
             Reach::Hosted => None,
         }
     }
@@ -2094,7 +2094,7 @@ impl Io {
                 || (include_pollers && pw.poll_waiters.load(Ordering::SeqCst) > 0);
             if still_waiting && pw.acquires.load(Ordering::SeqCst) == before {
                 let cap = Deadline::after(blaze_core::wait::Clock::now(clock), Duration::from_millis(2)).min(until);
-                let low = u32::try_from(before & u64::from(u32::MAX)).unwrap_or(0);
+                let low = blaze_int::Int::truncate_to::<u32>(before);
                 if blaze_core::wait::wait_shared("bstd.io.world.handoff", &pw.acquires, low, cap, clock).is_err() {
                     yield_thread();
                 }
@@ -2107,13 +2107,13 @@ impl Io {
     fn poll_matching<T>(
         &self,
         until: Deadline,
-        mut find: impl FnMut(&mut Vec<Completion>) -> Option<T>,
-    ) -> Result<T, usize> {
+        mut find: impl FnMut(&mut World) -> Option<T>,
+    ) -> PollStep<T> {
         let mut got_yields = 0u32;
         loop {
             let mut world = self.lock_for_poll(until);
-            if let Some(found) = find(&mut world.got) {
-                return Ok(found);
+            if let Some(found) = find(&mut world) {
+                return PollStep::Found(found);
             }
             if let Some(pw) = self.poll_wake() {
                 let yield_for_urgent = pw.urgent_waiters.load(Ordering::Acquire) > 0;
@@ -2127,14 +2127,14 @@ impl Io {
                     drop(world);
                     self.handoff_to_waiters(pw, until, yield_for_got);
                     if until.passed(self.now()) {
-                        return Err(0);
+                        return PollStep::Polled(0);
                     }
                     continue;
                 }
                 // `Beside::of` requested a waker from the native driver (`waker_given = true`),
                 // so preserve the `in_flight == 0` non-blocking contract here.
                 if world.driver.in_flight() == 0 {
-                    return Err(0);
+                    return PollStep::Polled(0);
                 }
                 let waiter_cap = pw.min_waiter_ns.swap(u64::MAX, Ordering::AcqRel);
                 let poll_until = if waiter_cap < deadline_ns(until) {
@@ -2149,7 +2149,7 @@ impl Io {
                     drop(world);
                     self.handoff_to_waiters(pw, until, false);
                     if until.passed(self.now()) {
-                        return Err(0);
+                        return PollStep::Polled(0);
                     }
                     continue;
                 }
@@ -2162,7 +2162,7 @@ impl Io {
                     }
                     keep(got, abandoned, completion);
                 }
-                let found = find(&mut world.got);
+                let found = find(&mut world);
                 let wake_others = moved > 0 || !world.got.is_empty();
                 drop(world);
                 if pw.urgent_waiters.load(Ordering::Acquire) > 0
@@ -2171,8 +2171,8 @@ impl Io {
                     self.handoff_to_waiters(pw, until, wake_others);
                 }
                 return match found {
-                    Some(hit) => Ok(hit),
-                    None => Err(moved),
+                    Some(hit) => PollStep::Found(hit),
+                    None => PollStep::Polled(moved),
                 };
             }
             let World { driver, polled, got, abandoned, disk, .. } = &mut *world;
@@ -2186,9 +2186,9 @@ impl Io {
             if moved == 0 {
                 driver.idle_until(until);
             }
-            return match find(&mut world.got) {
-                Some(hit) => Ok(hit),
-                None => Err(moved),
+            return match find(&mut world) {
+                Some(hit) => PollStep::Found(hit),
+                None => PollStep::Polled(moved),
             };
         }
     }
@@ -2220,20 +2220,20 @@ impl Io {
     /// Checks for an already-polled completion of `tag` and, only if none is waiting, runs one
     /// poll of the driver under the same world lock — preventing a multi-thread lost-wakeup where
     /// another task reaps `tag` between `take` and `poll`.
-    pub(crate) fn take_or_poll(&self, tag: Tag, until: Deadline) -> Result<Done, usize> {
-        self.poll_matching(until, |got| {
-            let at = got.iter().position(|it| it.tag == tag)?;
-            Some(got.remove(at).done)
+    pub(crate) fn take_or_poll(&self, tag: Tag, until: Deadline) -> PollStep<Done> {
+        self.poll_matching(until, |world| {
+            let at = world.got.iter().position(|it| it.tag == tag)?;
+            Some(world.got.remove(at).done)
         })
     }
 
     /// Checks for an already-polled completion matching any tag in `tags` and, only if none is
     /// waiting, runs one poll of the driver under the same world lock.
-    pub(crate) fn take_any_or_poll(&self, tags: &[Tag], until: Deadline) -> Result<(usize, Done), usize> {
-        self.poll_matching(until, |got| {
-            for (pos, item) in got.iter().enumerate() {
+    pub(crate) fn take_any_or_poll(&self, tags: &[Tag], until: Deadline) -> PollStep<(usize, Done)> {
+        self.poll_matching(until, |world| {
+            for (pos, item) in world.got.iter().enumerate() {
                 if let Some(idx) = tags.iter().position(|&t| t == item.tag) {
-                    let done = got.remove(pos).done;
+                    let done = world.got.remove(pos).done;
                     return Some((idx, done));
                 }
             }
@@ -2247,10 +2247,18 @@ impl Io {
     /// step of [`Cx::wait`], the one wait.
     pub(crate) fn poll(&self, until: Deadline) -> usize {
         match self.poll_matching::<()>(until, |_| None) {
-            Ok(()) => 0,
-            Err(moved) => moved,
+            PollStep::Found(()) => 0,
+            PollStep::Polled(moved) => moved,
         }
     }
+}
+
+/// Outcome of one atomic check-or-poll step on an [`Io`] world.
+pub(crate) enum PollStep<T> {
+    /// A matching completion was already queued or arrived during this poll.
+    Found(T),
+    /// No matching completion arrived; this many completions moved across the driver.
+    Polled(usize),
 }
 
 struct DecWaiter<'a>(&'a AtomicU32);
@@ -2277,7 +2285,7 @@ fn yield_thread() {
 fn deadline_ns(until: Deadline) -> u64 {
     until
         .finite()
-        .map_or(u64::MAX, |d| u64::try_from(d.get().as_nanos()).unwrap_or(u64::MAX))
+        .map_or(u64::MAX, |d| blaze_int::Int::saturate::<u64>(d.get().as_nanos()))
 }
 
 /// `completion` kept for its waiter, or dropped when its waiter stopped.

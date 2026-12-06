@@ -1000,7 +1000,10 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: crate::one_call::CallRule> Lower<
             }
         };
 
-        let Some(base_origin_start) = usize::try_from(base_start).ok().and_then(|s| s.checked_add(1)) else {
+        let Ok(base_start_usize) = usize::try_from(base_start) else {
+            return Ok(());
+        };
+        let Some(base_origin_start) = base_start_usize.checked_add(1) else {
             return Ok(());
         };
         let Ok(idx_origin_start) = usize::try_from(idx_start) else {
@@ -1081,8 +1084,10 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: crate::one_call::CallRule> Lower<
                     continue;
                 }
                 for k in 0..b_len {
-                    let Some(b_pos) = b_off.checked_add(k).and_then(|v| usize::try_from(v).ok()) else { continue };
-                    let Some(i_pos) = i_off.checked_add(k).and_then(|v| usize::try_from(v).ok()) else { continue };
+                    let Some(b_pos_u32) = b_off.checked_add(k) else { continue };
+                    let Some(i_pos_u32) = i_off.checked_add(k) else { continue };
+                    let Ok(b_pos) = usize::try_from(b_pos_u32) else { continue };
+                    let Ok(i_pos) = usize::try_from(i_pos_u32) else { continue };
                     let (Some(b_at), Some(i_at)) = (base_origin_start.checked_add(b_pos), idx_origin_start.checked_add(i_pos)) else {
                         continue;
                     };
@@ -1146,7 +1151,8 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: crate::one_call::CallRule> Lower<
                 (PNode::Tuple(_), PNode::Tuple(al)) => {
                     let Ok(dkids) = blaze_borrow::RegionTypes::kids(heads, decl) else { return Ok(false) };
                     let alist = self.list(al, e)?;
-                    if usize::try_from(dkids.len()).ok() != Some(alist.len()) {
+                    let Ok(dkids_len) = usize::try_from(dkids.len()) else { return Ok(false) };
+                    if dkids_len != alist.len() {
                         return Ok(false);
                     }
                     let mut doff = 0usize;
@@ -1178,7 +1184,8 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: crate::one_call::CallRule> Lower<
                     }
                     let Ok(dkids) = blaze_borrow::RegionTypes::kids(heads, decl) else { return Ok(false) };
                     let alist = self.list(al, e)?;
-                    if usize::try_from(dkids.len()).ok() != Some(alist.len()) {
+                    let Ok(dkids_len) = usize::try_from(dkids.len()) else { return Ok(false) };
+                    if dkids_len != alist.len() {
                         return Ok(false);
                     }
                     let mut doff = lts;
@@ -1261,7 +1268,8 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: crate::one_call::CallRule> Lower<
                 (PNode::Tuple(_), PNode::Tuple(al)) => {
                     let Ok(dkids) = blaze_borrow::RegionTypes::kids(heads, decl) else { return Ok(false) };
                     let alist = self.list(al, e)?;
-                    if usize::try_from(dkids.len()).ok() != Some(alist.len()) {
+                    let Ok(dkids_len) = usize::try_from(dkids.len()) else { return Ok(false) };
+                    if dkids_len != alist.len() {
                         return Ok(false);
                     }
                     let mut doff = 0usize;
@@ -1295,7 +1303,8 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: crate::one_call::CallRule> Lower<
                     }
                     let Ok(dkids) = blaze_borrow::RegionTypes::kids(heads, decl) else { return Ok(false) };
                     let alist = self.list(al, e)?;
-                    if usize::try_from(dkids.len()).ok() != Some(alist.len()) {
+                    let Ok(dkids_len) = usize::try_from(dkids.len()) else { return Ok(false) };
+                    if dkids_len != alist.len() {
                         return Ok(false);
                     }
                     let mut doff = lts;

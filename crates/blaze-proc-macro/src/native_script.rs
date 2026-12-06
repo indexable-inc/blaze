@@ -1005,18 +1005,18 @@ mod stored_tests {
         let alloc = blaze_own::testing::heap().alloc();
         let script_root = crate::script_sandbox::ScriptRoot::member("crates/blaze-std").expect("member root");
         let c = CInputs {
-            shelf: Shelf { dir: "/home/u/.blaze/toolchain/clang/abc", clang_major: "23" },
+            shelf: Shelf { dir: "/home/u/shelf/clang/abc", clang_major: "23" },
             sysroot_kind: Sysroot::LinuxHost,
             sysroot: "/usr",
             sysroot_extra_reads: &[],
             linux_clang_cfg: None,
-            out_dir: "/home/u/.blaze/native-work/check/out/run-1",
+            out_dir: "/home/u/work/check/out/run-1",
             package: "/repo/crates/blaze-std",
             seen: script_root.seen(),
             macos_min: "14.0",
         };
         let render = |run_key: &str| {
-            let folder = format!("/home/u/.blaze/native-work/check/facts/{run_key}");
+            let folder = format!("/home/u/work/check/facts/{run_key}");
             let rustc = format!("{folder}/bin/rustc");
             let cargo = format!("{folder}/bin/cargo");
             let raw = format!(
@@ -1035,15 +1035,16 @@ mod stored_tests {
                 "/workspace/crates/blaze-std",
                 alloc,
             );
-            let mapped = map_paths(raw.as_bytes(), &pairs, alloc);
-            std::string::String::from_utf8(mapped.as_slice().to_vec()).expect("utf8")
+            map_paths(raw.as_bytes(), &pairs, alloc)
         };
 
         let first_run = render("deadbeef-1001-1");
         let cert_run = render("deadbeef-cert-1001-2");
-        assert_eq!(first_run, cert_run, "first run and confined certification run must emit byte-identical stdout");
+        let first_str = core::str::from_utf8(first_run.as_slice()).expect("utf8");
+        let cert_str = core::str::from_utf8(cert_run.as_slice()).expect("utf8");
+        assert_eq!(first_str, cert_str, "first run and confined certification run must emit byte-identical stdout");
         assert_eq!(
-            first_run,
+            first_str,
             "cargo::rustc-env=BSTD_RUSTC=rustc\ncargo::rustc-env=TOOL_CARGO=cargo\ncargo::rustc-env=FACTS_DIR=/blaze/facts/log\ncargo::rerun-if-changed=build.rs\n"
         );
     }

@@ -147,7 +147,7 @@ pub enum SigSlot {
 
 /// How `PNode::Param(p)` inside a declared head-table type in `lay_sig_typed` / `normalize_sig_alias`
 /// maps into `self.body.owner`'s type table (`self.tys`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum SigEnv {
     /// No type-parameter environment available.
     None,
@@ -4061,9 +4061,16 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: crate::one_call::CallRule> Lower<
             // lifetime or Self type argument).
             let mut param_map: Vec<(u32, Region), A> = Vec::new_in(self.alloc);
             let mut param_conflict = false;
-            if let Ok((self_col, trait_col)) = facts.regions().impl_header(imp) {
+            let header = match facts.regions().impl_header(imp) {
+                Ok(h) => Some(h),
+                Err(_missing) => None,
+            };
+            if let Some((self_col, trait_col)) = header {
                 let self_under = under.get(to_usize(own)..).unwrap_or(&[]);
-                let d_self_cnt = heads.count(d_self).ok().map(|c| c.len()).unwrap_or(0);
+                let d_self_cnt = match heads.count(d_self) {
+                    Ok(c) => c.len(),
+                    Err(_missing) => 0,
+                };
                 if let Some(self_slice) = self_under.get(..d_self_cnt)
                     && self_col.as_slice().len() == d_self_cnt
                 {
@@ -4251,10 +4258,8 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: crate::one_call::CallRule> Lower<
                 return Ok(false);
             }
             let xn = if x_in_heads {
-                match heads.node(x) {
-                    Ok(n) => n,
-                    Err(_) => return Ok(false),
-                }
+                let Ok(n) = heads.node(x) else { return Ok(false) };
+                n
             } else {
                 self.node(x, e)?
             };
@@ -4358,10 +4363,8 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: crate::one_call::CallRule> Lower<
                 return Ok(false);
             }
             let xn = if x_in_heads {
-                match heads.node(x) {
-                    Ok(n) => n,
-                    Err(_) => return Ok(false),
-                }
+                let Ok(n) = heads.node(x) else { return Ok(false) };
+                n
             } else {
                 self.node(x, e)?
             };
@@ -4709,9 +4712,12 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: crate::one_call::CallRule> Lower<
         }
         match self.expr_def(expr) {
             Some(blaze_typeck::Def::Fn(k)) => {
-                let g = match self.expr_ty(expr).ok().and_then(|t| self.node(t, e).ok()) {
-                    Some(PNode::FnDef(_, args)) => Some(args),
-                    _ => None,
+                let g = if let Ok(t) = self.expr_ty(expr)
+                    && let Ok(PNode::FnDef(_, args)) = self.node(t, e)
+                {
+                    Some(args)
+                } else {
+                    None
                 };
                 Ok((k, g))
             }
