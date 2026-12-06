@@ -1656,3 +1656,84 @@ pub extern \"C-unwind\" fn main() -> i32 {
     );
     assert_eq!(run_whole(text), 3);
 }
+
+/// Regression for cold cached-`Typed` lazy runs where const evaluation reifies a trait method
+/// function pointer (`T::fmt` / `Debug::fmt` inside `const { ... }` or a `const fn`, e.g.
+/// `core::fmt::rt::Argument::new_debug::<&u32>`): on a cold cached-`Typed` run `callee_row`
+/// loads `Want::Members(trait_)` (populating `store.fns` and `keys.origin`) without loading
+/// `Want::Head(trait_)` (`store.trait_defs`), so `ConstsWorld::trait_fn` must recognize trait
+/// containers via `NamesSource` just like `trait_const` instead of returning the unresolved
+/// bodiless trait method.
+#[test]
+fn cold_typed_record_trait_fn_reified_in_const() {
+    use blaze_ladder::run::make_one::{FromRecord, Twin};
+
+    let text = "#![feature(no_core, lang_items)]
+#![no_core]
+#![no_main]
+
+#[lang = \"sized\"]
+trait Sized {}
+
+#[lang = \"copy\"]
+trait Copy {}
+
+impl Copy for i32 {}
+impl<T> Copy for &T {}
+
+trait Show {
+    fn show(&self) -> i32;
+}
+
+impl Show for i32 {
+    fn show(&self) -> i32 {
+        *self
+    }
+}
+
+impl<T: Show> Show for &T {
+    fn show(&self) -> i32 {
+        (**self).show()
+    }
+}
+
+const fn reify_show<T: Show>() -> fn(&T) -> i32 {
+    T::show
+}
+
+#[inline(never)]
+fn call_const_reify<T: Show>(x: &T) -> i32 {
+    let f: fn(&T) -> i32 = const { reify_show::<T>() };
+    let g: fn(&T) -> i32 = const { T::show as fn(&T) -> i32 };
+    f(x) + g(x)
+}
+
+#[unsafe(no_mangle)]
+pub extern \"C-unwind\" fn main() -> i32 {
+    let v: i32 = 21;
+    let r: &i32 = &v;
+    call_const_reify::<&i32>(&r)
+}
+";
+
+    let f = fixture(text);
+    let b = builder();
+    let main_key = fn_named(&f, "main");
+    let names = reader(&f);
+    let checking = Maker::new(names, Some(main_key), &b, alloc());
+    let typing = FromRecord::rechecked(names, Some(main_key), alloc()).expect("rechecked double");
+    let reading = Maker::typed(names, Some(main_key), typing, &b, alloc());
+    let mut twin = Twin::new(checking, reading, alloc());
+    let mut store = MemoryStore::new_in(alloc());
+    let (_, counts) = walk_records(main_key, &EveryItem, &mut store, &b, &producer(), &mut twin, alloc())
+        .unwrap_or_else(|e| panic!("cold typed-record trait fn reified in const walk failed: {e}; log={:?}", logged(names.records)));
+    assert!(logged(names.records).is_empty(), "records log must be empty: {:?}", logged(names.records));
+    assert!(counts.made > 0, "expected makes in walk: {counts}");
+    assert_eq!(twin.compared, counts.make_calls(), "every entry must match byte-for-byte");
+    assert_eq!(
+        twin.reading.program().expect("reading program").counts().checked,
+        0,
+        "cold reading maker must not run check_body"
+    );
+    assert_eq!(run_whole(text), 42);
+}

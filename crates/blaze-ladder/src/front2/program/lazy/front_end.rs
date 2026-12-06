@@ -418,7 +418,9 @@ impl<'n, S: PositionSource<'n>> FrontEnd for LazyProgram<'n, S> {
                 }
                 _ => {}
             },
-            _ => return Ok((item, args)),
+            Some(crate::front2::keys::Origin::Item(_)) => return Ok((item, args)),
+            None if self.front.keys.library_in(self.front.names, item).is_some() => return Ok((item, args)),
+            None => {}
         }
         let r = self.in_world(i, |w| resolve_instance(w, item, args, ground, alloc))??;
         Ok((r.item, r.args))
