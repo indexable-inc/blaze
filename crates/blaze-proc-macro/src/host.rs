@@ -1,3 +1,4 @@
+#![blaze::host_glue]
 //! Direct in-process native ARM64/host proc-macro execution: `blaze-sys` `dlopen` + `dlsym`
 //! once per module key, invoking `blaze_proc_macro_expand` directly on the calling worker thread
 //! with [`BlazePmHostCallbacks`] (~2 ns call overhead, zero Wasmtime, zero Cranelift, zero child
@@ -22,13 +23,15 @@
 //! module's slot with a deadline ([`LOAD_DEADLINE`]) and a tracing span naming the module; past
 //! it the wait is [`RuntimeError::Wait`].
 
+#[cfg(unix)]
+use std::os::unix::{ffi::OsStrExt as _, fs::MetadataExt as _};
+#[cfg(windows)]
+use std::os::windows::ffi::OsStrExt as _;
 use std::{
     ffi::{CStr, CString, c_void},
     fs::{self, File},
     hash::{Hash as _, Hasher as _},
-    io::Read as _,
-    os::unix::ffi::OsStrExt as _,
-    os::unix::fs::MetadataExt as _,
+    io::{self, Read as _},
     panic::{AssertUnwindSafe, catch_unwind},
     path::{Path, PathBuf},
     sync::{
@@ -249,13 +252,15 @@ impl Slot {
     }
 }
 
-/// Owned handle returned by `dlopen`, closed once when the [`Loaded`] module is dropped.
-struct NativeLib {
+/// Owned handle returned by `dlopen` (Unix) or `LoadLibraryW` (Windows), closed once when
+/// dropped. Shared by proc-macro loading (`host.rs`) and in-process build scripts
+/// (`comptime_script.rs`, rule 30).
+pub(crate) struct NativeLib {
     handle: *mut c_void,
 }
 
-// SAFETY: A `dlopen` handle is an opaque OS dynamic-loader handle that is never mutated by Rust
-// code after open and is only closed in `Drop` once every `Arc<Loaded>` reference is gone.
+// SAFETY: A dynamic-loader handle (`dlopen` / `HMODULE`) is an opaque OS handle that is never
+// mutated by Rust code after open and is only closed in `Drop` once every reference is gone.
 unsafe impl Send for NativeLib {}
 // SAFETY: Shared references to `NativeLib` never mutate or close `handle`; symbol addresses
 // resolved from it are immutable for the lifetime of the loaded library.
@@ -264,11 +269,14 @@ unsafe impl Sync for NativeLib {}
 impl Drop for NativeLib {
     fn drop(&mut self) {
         if !self.handle.is_null() {
-            // SAFETY: `self.handle` was returned non-null by `dlopen` in `load_now` and
-            // `Drop` runs exclusively once the last `Arc<Loaded>` owning this handle is gone.
+            #[cfg(unix)]
+            // SAFETY: `self.handle` was returned non-null by `dlopen` in `NativeLib::open`.
             unsafe {
                 blaze_sys::posix::thread::dlclose(self.handle);
             }
+            #[cfg(windows)]
+            // SAFETY: `self.handle` was returned non-null by `LoadLibraryW` in `NativeLib::open`.
+            if unsafe { blaze_sys::windows::system::free_library(self.handle) }.is_err() {}
         }
     }
 }
@@ -284,6 +292,101 @@ const fn dlopen_flags() -> core::ffi::c_int {
 #[cfg(target_os = "linux")]
 const fn dlopen_flags() -> core::ffi::c_int {
     blaze_sys::posix::thread::RTLD_LOCAL | blaze_sys::posix::thread::RTLD_NOW
+}
+
+impl NativeLib {
+    /// Opens a verified native shared library (`dlopen` on Unix, `LoadLibraryW` on Windows),
+    /// mapping any loader failure via `on_err`.
+    ///
+    /// # Safety
+    ///
+    /// Loading a shared library runs its module initializers inside this process; callers must
+    /// verify the file before calling.
+    pub(crate) unsafe fn open<E>(path: &Path, on_err: impl FnOnce(&str) -> E) -> Result<NativeLib, E> {
+        #[cfg(unix)]
+        {
+            let c_path = match CString::new(path.as_os_str().as_bytes()) {
+                Ok(c) => c,
+                Err(_err) => return Err(on_err(&format!("{}: path contains interior NUL byte", path.display()))),
+            };
+            // SAFETY: Clear stale `dlerror` and open the verified shared library.
+            let prev = unsafe { blaze_sys::posix::thread::dlerror() };
+            drop(prev);
+            let handle = unsafe { blaze_sys::posix::thread::dlopen(c_path.as_ptr(), dlopen_flags()) };
+            if handle.is_null() {
+                return Err(on_err(&format!("dlopen({}) failed: {}", path.display(), last_dlerror())));
+            }
+            Ok(NativeLib { handle })
+        }
+        #[cfg(windows)]
+        {
+            let mut wide = [0u16; 4096];
+            let mut len = 0usize;
+            for unit in path.as_os_str().encode_wide() {
+                if unit == 0 {
+                    return Err(on_err("path contains interior NUL"));
+                }
+                let Some(slot) = wide.get_mut(len) else {
+                    return Err(on_err("path exceeds 4095 UTF-16 code units"));
+                };
+                *slot = unit;
+                len += 1;
+            }
+            let Some(nul) = wide.get_mut(len) else {
+                return Err(on_err("path exceeds 4095 UTF-16 code units"));
+            };
+            *nul = 0;
+            // SAFETY: Verified shared library path, NUL-terminated UTF-16.
+            let handle = match unsafe { blaze_sys::windows::system::load_library_w(&wide[..=len]) } {
+                Ok(h) => h,
+                Err(win) => return Err(on_err(&format!("LoadLibraryW({}) failed: Win32 error {}", path.display(), win.code()))),
+            };
+            Ok(NativeLib { handle })
+        }
+    }
+
+    /// Resolves a symbol address (`dlsym` on Unix, `GetProcAddress` on Windows), returning `None`
+    /// when absent.
+    pub(crate) fn lookup(&self, name: &CStr) -> Option<*mut c_void> {
+        #[cfg(unix)]
+        {
+            // SAFETY: `self.handle` is a live `dlopen` handle and `name` is NUL-terminated.
+            let prev = unsafe { blaze_sys::posix::thread::dlerror() };
+            drop(prev);
+            let sym = unsafe { blaze_sys::posix::thread::dlsym(self.handle, name.as_ptr()) };
+            if sym.is_null() { None } else { Some(sym) }
+        }
+        #[cfg(windows)]
+        {
+            // SAFETY: `self.handle` is a live `HMODULE` and `name` is NUL-terminated ASCII.
+            let sym = unsafe {
+                blaze_sys::windows::system::GetProcAddress(self.handle, name.as_ptr().cast::<u8>())
+            }?;
+            // SAFETY: `GetProcAddress` returns the raw symbol address.
+            Some(unsafe { core::mem::transmute::<unsafe extern "system" fn() -> isize, *mut c_void>(sym) })
+        }
+    }
+
+    /// Resolves a required symbol address or maps the OS loader error via `on_err`.
+    pub(crate) fn require<E>(&self, path: &Path, sym_name: &str, c_name: &CStr, on_err: impl FnOnce(&str) -> E) -> Result<*mut c_void, E> {
+        match self.lookup(c_name) {
+            Some(sym) => Ok(sym),
+            None => {
+                #[cfg(unix)]
+                {
+                    Err(on_err(&format!("dlsym({sym_name}) in {} failed: {}", path.display(), last_dlerror())))
+                }
+                #[cfg(windows)]
+                {
+                    Err(on_err(&format!(
+                        "GetProcAddress({sym_name}) in {} failed: Win32 error {}",
+                        path.display(),
+                        blaze_sys::windows::WinError::last().code()
+                    )))
+                }
+            }
+        }
+    }
 }
 
 /// Execution backend backing a [`Loaded`] proc-macro module.
@@ -596,9 +699,12 @@ impl Runtime {
         if !meta.is_file() {
             return Err(compile(format!("{} is not a regular file", path.display())));
         }
+        #[cfg(unix)]
         if meta.mode() & 0o022 != 0 || meta.uid() != owner {
             return Err(RuntimeError::OpenStore { dir: path, mode: meta.mode() & 0o7777 });
         }
+        #[cfg(not(unix))]
+        let _ = owner;
         let code_bytes = meta.len();
 
         // Stream the library file once to verify its SHA-256 against `module.wasm_sha256` before
@@ -641,48 +747,14 @@ impl Runtime {
 
         let backend = match tier {
             ProcMacroExecTier::InProcVerifiedSafe => {
-                let c_path = CString::new(path.as_os_str().as_bytes())
-                    .map_err(|_| compile(format!("{}: path contains interior NUL byte", path.display())))?;
-                let c_expand = CString::new("blaze_proc_macro_expand")
-                    .map_err(|_| compile("invalid expand symbol name".to_owned()))?;
-
-                // SAFETY: Clear any stale thread-local `dlerror`, then call `dlopen` on a
-                // NUL-terminated verified zero-`unsafe` shared library path with `RTLD_LOCAL | RTLD_NOW`.
-                let handle = unsafe {
-                    let _ = blaze_sys::posix::thread::dlerror();
-                    blaze_sys::posix::thread::dlopen(c_path.as_ptr(), dlopen_flags())
-                };
-                if handle.is_null() {
-                    let err = last_dlerror();
-                    return Err(compile(format!("dlopen({}) failed: {err}", path.display())));
-                }
-                let lib = NativeLib { handle };
-
-                // SAFETY: `lib.handle` is a live `dlopen` handle and `c_expand` is NUL-terminated.
-                let expand_sym = unsafe {
-                    let _ = blaze_sys::posix::thread::dlerror();
-                    blaze_sys::posix::thread::dlsym(lib.handle, c_expand.as_ptr())
-                };
-                if expand_sym.is_null() {
-                    let err = last_dlerror();
-                    return Err(compile(format!("dlsym(blaze_proc_macro_expand) in {} failed: {err}", path.display())));
-                }
-
-                // SAFETY: `lib.handle` is a live `dlopen` handle and `c_decls` is NUL-terminated.
-                let decls_sym = unsafe {
-                    let _ = blaze_sys::posix::thread::dlerror();
-                    blaze_sys::posix::thread::dlsym(lib.handle, c_decls.as_ptr())
-                };
-                if decls_sym.is_null() {
-                    let err = last_dlerror();
-                    return Err(compile(format!("dlsym({decls_name}) in {} failed: {err}", path.display())));
-                }
-
-                // SAFETY: `dlsym` returned a non-null symbol address for `blaze_proc_macro_expand`
-                // from the verified native proc-macro shared library compiled against `NativeExpandFn`.
+                let compile_str = |why: &str| compile(why.to_owned());
+                // SAFETY: `path` was SHA-256 verified above before opening.
+                let lib = unsafe { NativeLib::open(&path, compile_str) }?;
+                let expand_sym = lib.require(&path, "blaze_proc_macro_expand", c"blaze_proc_macro_expand", compile_str)?;
+                let decls_sym = lib.require(&path, decls_name, &c_decls, compile_str)?;
+                // SAFETY: `expand_sym` was resolved from the verified native proc-macro library.
                 let expand: NativeExpandFn = unsafe { core::mem::transmute::<*mut c_void, NativeExpandFn>(expand_sym) };
-                let decls_ptr: *const c_void = decls_sym.cast_const();
-                LoadedBackend::InProcVerifiedSafe { _lib: lib, expand, decls_ptr }
+                LoadedBackend::InProcVerifiedSafe { _lib: lib, expand, decls_ptr: decls_sym.cast_const() }
             }
             ProcMacroExecTier::InProcSfiVerified => LoadedBackend::InProcSfiVerified,
             ProcMacroExecTier::ConfinedWorker => {
@@ -718,6 +790,7 @@ impl Runtime {
 }
 
 /// Reads the thread-local error message from `dlerror()`.
+#[cfg(unix)]
 fn last_dlerror() -> String {
     // SAFETY: `dlerror()` returns either null or a valid thread-local NUL-terminated string
     // valid until the next `dl*` call on this thread; we copy it immediately to an owned `String`.
@@ -733,38 +806,51 @@ fn last_dlerror() -> String {
 /// (`ACL_TYPE_EXTENDED`, issue #1617) is attached.
 fn private_dir(dir: &Path) -> Result<u32, RuntimeError> {
     let meta = fs::metadata(dir).map_err(|error| RuntimeError::Io { path: dir.to_owned(), error })?;
-    if meta.mode() & 0o022 != 0 {
-        return Err(RuntimeError::OpenStore { dir: dir.to_owned(), mode: meta.mode() & 0o7777 });
-    }
-    #[cfg(target_os = "macos")]
+    #[cfg(not(unix))]
     {
-        let cpath = std::ffi::CString::new(dir.as_os_str().as_encoded_bytes()).map_err(|_| RuntimeError::Io {
-            path: dir.to_owned(),
-            error: std::io::Error::new(std::io::ErrorKind::InvalidInput, "path contains NUL"),
-        })?;
-        match blaze_sys::macos::has_extended_acl(&cpath) {
-            Ok(false) => {}
-            Ok(true) => {
-                return Err(RuntimeError::Io {
-                    path: dir.to_owned(),
-                    error: std::io::Error::new(
-                        std::io::ErrorKind::PermissionDenied,
-                        format!(
-                            "has a macOS extended ACL that may grant access beyond 0700 (remove it with `chmod -N {}`)",
-                            dir.display()
+        if !meta.is_dir() {
+            return Err(RuntimeError::Io {
+                path: dir.to_owned(),
+                error: io::Error::new(io::ErrorKind::NotADirectory, "not a directory"),
+            });
+        }
+        return Ok(0);
+    }
+    #[cfg(unix)]
+    {
+        if meta.mode() & 0o022 != 0 {
+            return Err(RuntimeError::OpenStore { dir: dir.to_owned(), mode: meta.mode() & 0o7777 });
+        }
+        #[cfg(target_os = "macos")]
+        {
+            let cpath = CString::new(dir.as_os_str().as_encoded_bytes()).map_err(|_| RuntimeError::Io {
+                path: dir.to_owned(),
+                error: io::Error::new(io::ErrorKind::InvalidInput, "path contains NUL"),
+            })?;
+            match blaze_sys::macos::has_extended_acl(&cpath) {
+                Ok(false) => {}
+                Ok(true) => {
+                    return Err(RuntimeError::Io {
+                        path: dir.to_owned(),
+                        error: io::Error::new(
+                            io::ErrorKind::PermissionDenied,
+                            format!(
+                                "has a macOS extended ACL that may grant access beyond 0700 (remove it with `chmod -N {}`)",
+                                dir.display()
+                            ),
                         ),
-                    ),
-                });
-            }
-            Err(errno) => {
-                return Err(RuntimeError::Io {
-                    path: dir.to_owned(),
-                    error: std::io::Error::from_raw_os_error(i32::from(errno.raw())),
-                });
+                    });
+                }
+                Err(errno) => {
+                    return Err(RuntimeError::Io {
+                        path: dir.to_owned(),
+                        error: io::Error::from_raw_os_error(i32::from(errno.raw())),
+                    });
+                }
             }
         }
+        Ok(meta.uid())
     }
-    Ok(meta.uid())
 }
 
 /// Stack-local state referenced by [`BlazePmHostCallbacks::ctx`] during one in-process expansion

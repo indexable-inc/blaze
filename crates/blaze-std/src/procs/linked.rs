@@ -30,8 +30,8 @@ use crate::{
     Stopped,
     cx::Cx,
     hosted::Refused,
-    io::{Io, Missing},
-    procs::{ProcId, ProcsError, ProcsOp},
+    io::Io,
+    procs::{ProcId, ProcsError, ProcsOp, Spawner},
 };
 
 #[cfg(test)]
@@ -63,12 +63,6 @@ pub struct LinkedSpec<'a> {
     pub own_group: bool,
 }
 
-/// The authority to start child processes: from [`crate::host::Host::spawner`].
-#[derive(Clone)]
-pub struct Spawner {
-    io: Io,
-}
-
 /// A started child, running while this value lives: a wait that sees its end, and its group's
 /// kill, take it. Dropped before that, its group is killed and it is reaped (blaze-core's
 /// `LinkedChild`). Its output and error pipes are held, unread, as long as it is.
@@ -88,14 +82,6 @@ impl blaze_core::wait::Clock for DriverClock<'_> {
 }
 
 impl Spawner {
-    /// The native world's spawner; the simulation's is missing.
-    pub(crate) fn of(io: &Io) -> Result<Spawner, Missing> {
-        match io.is_sim() {
-            true => Err(Missing { capability: "spawner" }),
-            false => Ok(Spawner { io: io.clone() }),
-        }
-    }
-
     /// `spec` started: its descriptors given, its group its own where asked. Refused before it
     /// starts when the task's deadline has passed.
     pub fn start_linked(&self, cx: &Cx, spec: &LinkedSpec<'_>) -> Result<Linked, ProcsError> {
@@ -165,11 +151,5 @@ fn refused(error: &LinkError) -> Refused {
 impl core::fmt::Debug for Linked {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         write!(f, "Linked({})", self.piped.child.pid())
-    }
-}
-
-impl core::fmt::Debug for Spawner {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        f.write_str("Spawner")
     }
 }

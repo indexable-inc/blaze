@@ -1,3 +1,4 @@
+#![blaze::host_glue]
 //! D65/D69: one native build script run end to end, confined: its environment (cargo's, with
 //! the real folders in place of the key's, and the pinned C toolchain's from
 //! [`blaze_build_script::toolchain::c_env`]), the run a hermetic one (bstd `procs::hermetic`,
@@ -216,6 +217,7 @@ impl core::fmt::Display for NativeScriptError {
 impl core::error::Error for NativeScriptError {}
 
 /// The name of `signal` on this host, for a killed script's message.
+#[cfg(unix)]
 fn signal_name(signal: i32) -> &'static str {
     use blaze_sys::posix::signal::{SIGABRT, SIGBUS, SIGILL, SIGKILL, SIGPIPE, SIGSEGV, SIGSYS, SIGTERM, SIGTRAP, SIGXCPU};
     match signal {
@@ -231,6 +233,12 @@ fn signal_name(signal: i32) -> &'static str {
         SIGPIPE => "SIGPIPE",
         _ => "another signal",
     }
+}
+
+/// The name of `signal` on non-Unix hosts.
+#[cfg(not(unix))]
+fn signal_name(_signal: i32) -> &'static str {
+    "signal"
 }
 
 /// The primary sysroot directory granted read-only to the sandbox: on `Sysroot::LinuxHost` this

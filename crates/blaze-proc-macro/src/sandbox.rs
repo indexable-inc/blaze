@@ -14,20 +14,86 @@
 //!   tree (by `..` or a link) stops the run with [`ProcLimit::Paths`], naming the path.
 //! - Standard output and error are dropped.
 
+#[cfg(unix)]
+use std::os::unix::ffi::OsStrExt;
 use std::{
     ffi::{OsStr, OsString},
     fs,
     io::{Error, ErrorKind},
-    os::unix::ffi::OsStrExt,
     path::{Component, Path, PathBuf},
     sync::Arc,
 };
 
-use blaze_expand::ProcLimit;
+use blaze_expand::{
+    ProcLimit,
+    seen::{MemberDirError, RepoDirError, SeenRoot},
+};
 use blaze_ids::ContentId;
 use crate::vfs::{Answer, Dirent, Errno, Fdstat, Filestat, Filetype, Open, ROOT_FD, Stop, System};
 
 use crate::package_env::{EnvAnswer, EnvRefused, PackageEnv};
+
+/// What a script or proc macro sees as its package's root (decisions D96, D230): a registry
+/// dependency's package is the tree, served at `/package`; a git dependency's repository is the
+/// tree, served at `/repo`, the package at its dir in it; a member's workspace is the tree, served
+/// at `/workspace`, the member at its dir in it. Read only through [`ScriptRoot::seen`], so the
+/// mount points keep one home (`blaze_expand::seen`, rule 30).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ScriptRoot {
+    at: RootAt,
+}
+
+/// Where [`ScriptRoot`]'s tree is: each dir checked by `SeenRoot::git` or `SeenRoot::member`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum RootAt {
+    Package,
+    Git(Arc<str>),
+    Member(Arc<str>),
+}
+
+impl blaze_own::Share for ScriptRoot {}
+
+impl ScriptRoot {
+    /// A registry or toolchain dependency's script: it sees `/package`.
+    pub const fn package() -> ScriptRoot {
+        ScriptRoot { at: RootAt::Package }
+    }
+
+    /// A git dependency's script, its package at `dir` in its repository (`""`: at its root):
+    /// it sees `/repo/<dir>` with the repository at `/repo` (D230); a `dir` that is not a
+    /// plain path under it is refused by name.
+    pub fn git(dir: &str) -> Result<ScriptRoot, RepoDirError<'_>> {
+        SeenRoot::git(dir)?;
+        Ok(ScriptRoot { at: RootAt::Git(Arc::from(dir)) })
+    }
+
+    /// A workspace member's script at `dir` under the workspace (`""`: its root package); a
+    /// `dir` that is not a plain path under it is refused by name.
+    pub fn member(dir: &str) -> Result<ScriptRoot, MemberDirError<'_>> {
+        SeenRoot::member(dir)?;
+        Ok(ScriptRoot { at: RootAt::Member(Arc::from(dir)) })
+    }
+
+    pub fn seen(&self) -> SeenRoot<'_> {
+        match &self.at {
+            RootAt::Package => SeenRoot::Package,
+            RootAt::Git(dir) => SeenRoot::Git { dir },
+            RootAt::Member(dir) => SeenRoot::Member { dir },
+        }
+    }
+}
+
+/// Converts raw path component bytes into an `OsString` (lossless on Unix, UTF-8 on non-Unix).
+fn bytes_to_os_string(bytes: &[u8]) -> OsString {
+    #[cfg(unix)]
+    {
+        OsStr::from_bytes(bytes).to_os_string()
+    }
+    #[cfg(not(unix))]
+    {
+        OsString::from(String::from_utf8_lossy(bytes).into_owned())
+    }
+}
 
 /// WASI preview 1 `RIGHTS_PATH_OPEN` (bit 13).
 const RIGHT_PATH_OPEN: u64 = 1 << 13;
@@ -111,10 +177,10 @@ pub enum Files {
     /// repository's root, sorted by path, each once, served at `/repo` with the package at
     /// `root`'s dir in it: the root its crate's `CARGO_MANIFEST_DIR` and its build script
     /// (`script_sandbox::fetched_tree`) see, as Cargo's checkout of the repository gives it.
-    Repo { files: Arc<[(String, ListedBytes)]>, root: crate::script_sandbox::ScriptRoot },
+    Repo { files: Arc<[(String, ListedBytes)]>, root: ScriptRoot },
     /// A workspace member's (D96 (3)): its workspace's folder on disk, served at `/workspace`
     /// with the member at `root`'s dir in it; paths are from the workspace's folder.
-    Member { workspace: PathBuf, root: crate::script_sandbox::ScriptRoot },
+    Member { workspace: PathBuf, root: ScriptRoot },
 }
 
 impl core::fmt::Debug for Files {
@@ -503,7 +569,17 @@ fn decode_hex_path(hex: &str) -> Option<PathBuf> {
     for i in (0..hex.len()).step_by(2) {
         bytes.push(u8::from_str_radix(hex.get(i..i + 2)?, 16).ok()?);
     }
-    Some(PathBuf::from(OsStr::from_bytes(&bytes)))
+    #[cfg(unix)]
+    {
+        Some(PathBuf::from(OsStr::from_bytes(&bytes)))
+    }
+    #[cfg(not(unix))]
+    {
+        match core::str::from_utf8(&bytes) {
+            Ok(s) => Some(PathBuf::from(s)),
+            Err(_err) => None,
+        }
+    }
 }
 
 /// Canonical in-tree normalization of a symlink `target` relative to `top`: absolute targets
@@ -835,7 +911,7 @@ impl Sandbox {
                 return Ok(Err(Errno::NOTCAPABLE));
             }
             if path.starts_with(b"/") {
-                let shown = OsStr::from_bytes(path).to_string_lossy();
+                let shown = String::from_utf8_lossy(path);
                 return Err(self.refuse(format!("named absolute path {shown} from a directory descriptor, outside {mount}, the tree the macro is served")));
             }
             if path.is_empty() {
@@ -849,11 +925,11 @@ impl Sandbox {
             }
             for part in path.split(|&b| b == b'/').rev() {
                 if !part.is_empty() {
-                    pending.push(OsStr::from_bytes(part).to_os_string());
+                    pending.push(bytes_to_os_string(part));
                 }
             }
             let shown_dir = folder.to_string_lossy();
-            let shown_path = OsStr::from_bytes(path).to_string_lossy();
+            let shown_path = String::from_utf8_lossy(path);
             let sep = if shown_dir.is_empty() { "" } else { "/" };
             let shown = format!("{mount}/{shown_dir}{sep}{shown_path}");
             (rights_inheriting, true, shown)
@@ -903,9 +979,9 @@ impl Sandbox {
                                 if is_abs {
                                     parts.truncate(1);
                                 }
-                                for part in norm.as_os_str().as_encoded_bytes().split(|&b| b == b'/').rev() {
+                                for part in norm.as_os_str().as_encoded_bytes().split(|&b| b == b'/' || b == b'\\').rev() {
                                     if !part.is_empty() {
-                                        pending.push(OsStr::from_bytes(part).to_os_string());
+                                        pending.push(bytes_to_os_string(part));
                                     }
                                 }
                             } else if !meta.file_type().is_dir() {

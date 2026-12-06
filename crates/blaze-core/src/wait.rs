@@ -324,7 +324,8 @@ pub(crate) fn word_wake(word: &crate::atomic::AtomicU32, all: bool) {
 ///   absolute time without `FUTEX_PRIVATE_FLAG`. Either keys the wait by the mapped page.
 /// - macOS: `os_sync_wait_on_address_with_deadline` with `OS_SYNC_WAIT_ON_ADDRESS_SHARED`, to an
 ///   absolute Mach time (`wait/macos.rs`): keyed by the shared mapping's object.
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+/// - Windows: `WaitOnAddress` (`wait/windows.rs`) on the low 32 bits with recomputed deadlines.
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 pub fn wait_shared(
     what: &'static str,
     word: &core::sync::atomic::AtomicU64,
@@ -339,17 +340,22 @@ pub fn wait_shared(
     };
     #[cfg(target_os = "macos")]
     return macos::wait_shared(what, word, expected, deadline, clock);
+    #[cfg(windows)]
+    return windows::wait_shared(what, word, expected, deadline, clock);
 }
 
 /// Wakes every thread of every process sleeping in [`wait_shared`] on `word`. One
 /// `futex(FUTEX_WAKE)` without `FUTEX_PRIVATE_FLAG` on Linux (from either driver: a wake does
-/// not block), `os_sync_wake_by_address_all` with `OS_SYNC_WAKE_BY_ADDRESS_SHARED` on macOS.
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+/// not block), `os_sync_wake_by_address_all` with `OS_SYNC_WAKE_BY_ADDRESS_SHARED` on macOS,
+/// `WakeByAddressAll` on Windows.
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 pub fn wake_shared(word: &core::sync::atomic::AtomicU64) {
     #[cfg(target_os = "linux")]
     direct::wake_shared(word);
     #[cfg(target_os = "macos")]
     macos::wake_shared(word);
+    #[cfg(windows)]
+    windows::wake_shared(word);
 }
 
 /// One thread's park, woken from any thread: a token, as std's `thread::park` is (an unpark
@@ -546,9 +552,10 @@ impl parking::Futex for ThreadPark<'_> {
             if word.load(core::sync::atomic::Ordering::Acquire) != expected {
                 return Ok(Once::Ready(()));
             }
+            use std::thread;
             match left {
-                Some(left) => std::thread::park_timeout(left),
-                None => std::thread::park(),
+                Some(left) => thread::park_timeout(left),
+                None => thread::park(),
             }
             Ok(Once::Ready(()))
         })

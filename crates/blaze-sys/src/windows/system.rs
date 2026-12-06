@@ -109,6 +109,18 @@ unsafe extern "system" {
     /// replaces windows_sys::Win32::System::LibraryLoader::GetModuleHandleW
     pub fn GetModuleHandleW(lpmodulename: PCWSTR) -> HMODULE;
 
+    /// `LoadLibraryW` (libloaderapi.h): maps a DLL module into the calling process and increments
+    /// its reference count; returns null on failure (`GetLastError`).
+    ///
+    /// replaces windows_sys::Win32::System::LibraryLoader::LoadLibraryW
+    pub fn LoadLibraryW(lplibfilename: PCWSTR) -> HMODULE;
+
+    /// `FreeLibrary` (libloaderapi.h): decrements the reference count of a module loaded via
+    /// `LoadLibraryW`, unmapping it when the count reaches zero.
+    ///
+    /// replaces windows_sys::Win32::System::LibraryLoader::FreeLibrary
+    pub fn FreeLibrary(hlibmodule: HMODULE) -> Bool;
+
     /// `GetProcAddress` (libloaderapi.h): the export `lpprocname` of `hmodule`, forwarders
     /// followed; `None` when it exports no such name.
     ///
@@ -181,6 +193,44 @@ pub fn get_system_info() -> SYSTEM_INFO {
     // and keeps no pointer to it.
     unsafe { GetSystemInfo(&raw mut info) };
     info
+}
+
+/// `LoadLibraryW`: loads a DLL from a NUL-terminated UTF-16 path.
+///
+/// # Safety
+///
+/// Loading a native DLL executes its `DllMain` inside the calling process; callers must verify
+/// the target file before calling.
+#[blaze::noalloc]
+#[blaze::nopanic]
+pub unsafe fn load_library_w(path_wide_nul: &[u16]) -> Result<HMODULE, WinError> {
+    if !matches!(path_wide_nul.last(), Some(&0)) {
+        return Err(WinError(super::foundation::ERROR_INVALID_PARAMETER));
+    }
+    // SAFETY: `path_wide_nul` is NUL-terminated and live for the duration of `LoadLibraryW`;
+    // the caller guarantees the DLL image has been verified.
+    let module = unsafe { LoadLibraryW(path_wide_nul.as_ptr()) };
+    if module.is_null() {
+        return Err(WinError::last());
+    }
+    Ok(module)
+}
+
+/// `FreeLibrary`: releases one reference to a loaded `HMODULE`.
+///
+/// # Safety
+///
+/// `module` must be a live handle returned by [`load_library_w`] with no remaining live references
+/// or code pointers into the module once its reference count reaches zero.
+#[blaze::noalloc]
+#[blaze::nopanic]
+pub unsafe fn free_library(module: HMODULE) -> Result<(), WinError> {
+    // SAFETY: guaranteed by caller.
+    if unsafe { FreeLibrary(module) }.is_true() {
+        Ok(())
+    } else {
+        Err(WinError::last())
+    }
 }
 
 /// `QueryPerformanceCounter`: current monotonic counter ticks.

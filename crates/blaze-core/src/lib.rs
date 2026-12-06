@@ -51,6 +51,7 @@ pub mod chan;
 /// read/wait driver stack reached by hermetic verification, hashed into content-addressed runner
 /// keys (AGENTS.md rule 69).
 pub const SPAWN_SOURCE: &[&[u8]] = &[
+    include_bytes!("linked_types.rs"),
     include_bytes!("process.rs"),
     include_bytes!("process/linked.rs"),
     include_bytes!("process/linked/channel.rs"),
@@ -119,12 +120,22 @@ mod locks;
 #[cfg(unix)]
 #[allow(unsafe_code, reason = "sockets: descriptors owned from raw and the calls std lacks")]
 mod net;
+mod linked_types;
 #[cfg(unix)]
 mod process;
 /// A process started linked to its parent: descriptors given, a group of its own, a wait by a
 /// deadline and a kill of the whole group ([`linked::start_linked`]).
 #[cfg(unix)]
 pub use crate::process::linked;
+/// Platform-independent linked-child and channel types on non-Unix targets (one home:
+/// `linked_types.rs`).
+#[cfg(not(unix))]
+pub mod linked {
+    pub use crate::linked_types::{Exit, LinkError, LinkOp, OsError, Waited};
+    pub mod channel {
+        pub use crate::linked_types::{ChannelError, ChannelOp};
+    }
+}
 /// The children the drivers started and have not reaped, for a stall report to name
 /// ([`children::unreaped`]).
 #[cfg(unix)]

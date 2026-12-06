@@ -50,62 +50,7 @@ const READ_MOST: usize = 64 << 10;
 /// past `kern.ipc.maxsockbuf`, 8 MiB by default.)
 const SOCKET_BUF: c_int = 256 << 10;
 
-/// What a channel step was, for its error.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum ChannelOp {
-    /// `socketpair`.
-    Pair,
-    /// Setting close-on-exec, non-blocking or `SO_NOSIGPIPE` on an end.
-    Flags,
-    /// Setting an end's `SO_SNDBUF` or `SO_RCVBUF` to [`SOCKET_BUF`].
-    Buffers,
-    /// Waiting for an end to be readable or writable (`poll`).
-    Wait,
-    Read,
-    Write,
-}
-
-/// Why a channel step failed.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum ChannelError {
-    /// The system refused `op` with this error number.
-    Os { op: ChannelOp, os: i32 },
-    /// The peer closed its end inside a message: `have` of its `want` bytes came.
-    Torn { have: usize, want: usize },
-    /// A message's length is past the `most` its reader takes.
-    TooLong { len: u32, most: u32 },
-    /// The peer's end is closed: what was being written cannot arrive.
-    Hangup,
-    /// The deadline passed with `sent` of `of` bytes written: the peer reads a torn stream from
-    /// here on, so the caller ends the child.
-    WriteDeadline { sent: usize, of: usize },
-    /// Bytes given to [`Channel::send`] that are not whole messages: `at` is where the last
-    /// whole one ends.
-    NotWhole { at: usize, of: usize },
-}
-
-impl core::fmt::Display for ChannelError {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        match *self {
-            ChannelError::Os { op, os } => write!(f, "the channel's {op:?}: {}", io::Error::from_raw_os_error(os)),
-            ChannelError::Torn { have, want } => {
-                write!(f, "the child closed its channel inside a message ({have} of {want} bytes)")
-            }
-            ChannelError::TooLong { len, most } => {
-                write!(f, "a channel message of {len} bytes, past the {most} its reader takes")
-            }
-            ChannelError::Hangup => f.write_str("the child's end of the channel is closed"),
-            ChannelError::WriteDeadline { sent, of } => {
-                write!(f, "the deadline passed with {sent} of {of} bytes written to the child's channel")
-            }
-            ChannelError::NotWhole { at, of } => {
-                write!(f, "{of} bytes to send are not whole channel messages (the last whole one ends at {at})")
-            }
-        }
-    }
-}
-
-impl core::error::Error for ChannelError {}
+pub use crate::linked_types::{ChannelError, ChannelOp};
 
 /// How a read by deadline went.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]

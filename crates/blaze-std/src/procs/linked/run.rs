@@ -119,54 +119,7 @@ pub struct DetachedSpec<'a> {
     pub dir: &'a str,
 }
 
-/// What a step on a run child was.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum RunStep {
-    Start,
-    Recv,
-    Send,
-    Wait,
-    Kill,
-    /// SIGTERM sent to it ([`RunChild::terminate`]).
-    Terminate,
-    ReadOutput,
-}
-
-/// How a step on a run child failed.
-#[derive(Clone, PartialEq, Eq, Debug)] // clone: an error
-pub enum RunFault {
-    /// blaze-core refused or failed it, saying `what`, with raw OS errno `os` (0 when none).
-    Host { what: &'static str, os: i32 },
-    /// The channel: torn, too long, hung up, a write past its deadline, a system error.
-    Channel(ChannelError),
-    /// The task's deadline passed first, or the task was cancelled.
-    Stopped(Stopped),
-}
-
-/// A step on a run child that failed: the step, the child (none before it started) and how.
-#[derive(Clone, PartialEq, Eq, Debug)] // clone: an error
-pub struct RunError {
-    pub step: RunStep,
-    pub proc: Option<ProcId>,
-    pub fault: RunFault,
-}
-
-impl fmt::Display for RunError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self.proc {
-            Some(proc) => write!(f, "bstd::procs run child {proc}, {:?}: ", self.step)?,
-            None => write!(f, "bstd::procs run child, {:?}: ", self.step)?,
-        }
-        match &self.fault {
-            RunFault::Host { what, os: 0 } => write!(f, "the host refused: {what}"),
-            RunFault::Host { what, os } => write!(f, "the host refused: {what}: {}", blaze_core::linked::OsError(*os)),
-            RunFault::Channel(error) => write!(f, "{error}"),
-            RunFault::Stopped(stopped) => write!(f, "{stopped}"),
-        }
-    }
-}
-
-impl core::error::Error for RunError {}
+pub use crate::procs::{RunError, RunFault, RunStep};
 
 /// A child's end: how it ended, and what is left of it ([`RunChild::Left`]: a served child's
 /// channel end, still read for what it wrote before its end; nothing for a simulation's).

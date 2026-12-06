@@ -1,3 +1,4 @@
+#![blaze::host_glue]
 //! Host-side `blaze-comptime` traced build-script runner for `VerifiedSafe` native build scripts.
 //!
 //! Spawns a `VerifiedSafe` `script.bin` (linked with `blaze-comptime-sys`'s C interceptor and
@@ -11,15 +12,20 @@
 //! `certify_member_reads`, and without ever falling back to hashing the whole workspace.
 
 use core::fmt;
+#[cfg(unix)]
 use std::{
-    ffi::{CStr, CString, OsString, c_void},
-    fs,
+    ffi::OsString,
     os::{
         fd::{AsFd as _, AsRawFd as _, FromRawFd as _, OwnedFd},
-        unix::{ffi::OsStrExt as _, fs::MetadataExt as _},
+        unix::fs::MetadataExt as _,
     },
+    path::PathBuf,
+};
+use std::{
+    ffi::c_void,
+    fs,
     panic::{AssertUnwindSafe, catch_unwind},
-    path::{Path, PathBuf},
+    path::Path,
     time::{Duration, Instant},
 };
 
@@ -33,12 +39,15 @@ use blaze_build_script::{
     probe::{self, Row, Table},
     probe_ask::{self, Ask, Snippet, Verdict},
 };
+#[cfg(unix)]
+use blaze_comptime::HostState;
 use blaze_comptime::{
     BuildScriptOpts, Call, CallKey, Crash, Deadline as ComptimeDeadline, Done, Effect, Ended, EnvGrant, EnvValue,
-    Event, FactKind, Found, Fuel, Grants, GrantsError, Host, HostError, HostOpts, HostState, Nanos, OutputCaps, Spawns,
+    Event, FactKind, Found, Fuel, Grants, GrantsError, Host, HostError, HostOpts, Nanos, OutputCaps, Spawns,
     WireError, WireLimits, Words,
     wire::{split_frame, write_call},
 };
+#[cfg(unix)]
 use blaze_core::{
     linked::run::{ParentDeath, RunLink, Streams, start_run},
     wait::Clock as _,
@@ -67,7 +76,13 @@ pub const COMPTIME_FD: u32 = 4;
 
 /// Shared library filename beside `script.bin` when a `VerifiedSafe` build script is built for
 /// direct in-process execution via `InprocTransport` (`dlopen` + `dlsym`, zero `fork`/`exec`).
-pub const INPROC_SCRIPT_LIB_FILE: &str = if cfg!(target_os = "macos") { "script.dylib" } else { "script.so" };
+pub const INPROC_SCRIPT_LIB_FILE: &str = if cfg!(target_os = "macos") {
+    "script.dylib"
+} else if cfg!(windows) {
+    "script.dll"
+} else {
+    "script.so"
+};
 
 /// C-ABI entry symbol exported by an in-process `VerifiedSafe` build-script shared library.
 pub const INPROC_SCRIPT_ENTRY_SYMBOL: &str = "blaze_script_main";
@@ -108,16 +123,19 @@ pub const FIRST_DEP_ROOT: u8 = 2;
 
 /// Bounded poll slice while driving the child socketpair so deadline & fuel metering stay
 /// responsive without busy-spinning (Rule 18).
+#[cfg(unix)]
 const POLL_SLICE: Duration = Duration::from_millis(10);
 
 /// Bounded grace period waiting for a finished child to exit after `HostState::Finished` before
 /// force-killing its process group (Rule 18).
+#[cfg(unix)]
 const FINISH_WAIT: Duration = Duration::from_secs(2);
 
 /// Maximum bytes drained from the child's raw stderr/stdout pipes for crash diagnostics.
 const STDERR_CAP: usize = 64 << 10;
 
 /// Maximum non-blocking read iterations per poll tick on raw stderr/stdout pipes (Rule 18).
+#[cfg(unix)]
 const MOST_PIPE_READS: usize = 32;
 
 /// Planted bugs for DST controls (`comptime_script_tests.rs`, Rule 43).
@@ -1001,6 +1019,7 @@ pub fn map_ended(package: &str, ended: Ended<'_>, stderr: String) -> ComptimeScr
 /// Runs a compiled `VerifiedSafe` native build script under zero ambient filesystem roots with
 /// every OS call intercepted over inherited Unix `socketpair` FD 4 and served by
 /// [`blaze_comptime::Host`].
+#[cfg(unix)]
 pub fn run_traced<'a>(script: &TracedScript<'_>, alloc: Alloc<'a>) -> Result<ScriptRun<'a>, ComptimeScriptError> {
     let shown_out = script
         .env
@@ -1228,6 +1247,16 @@ pub fn run_traced<'a>(script: &TracedScript<'_>, alloc: Alloc<'a>) -> Result<Scr
     driver.finish_done(done, script.key, shown_out, script.limits, alloc)
 }
 
+/// Refuses child-process traced build-script execution loudly on non-Unix OSes lacking Seatbelt or
+/// Landlock+seccomp confinement (Rule 3: never silently fall back to unconfined execution).
+#[cfg(not(unix))]
+pub fn run_traced<'a>(script: &TracedScript<'_>, _alloc: Alloc<'a>) -> Result<ScriptRun<'a>, ComptimeScriptError> {
+    Err(ComptimeScriptError::Confinement {
+        package: script.package.to_owned(),
+        why: "traced build-script confinement is supported on macOS and Linux only; refusing unconfined execution".to_owned(),
+    })
+}
+
 // ---- in-process `InprocTransport` fast path for `VerifiedSafe` build scripts ---------------
 
 trait InprocFrameHandler {
@@ -1357,44 +1386,6 @@ impl Drop for InprocClearGuard {
             unsafe { clear() };
         }
     }
-}
-
-/// Owned `dlopen` handle closed on drop when an in-process build-script invocation finishes.
-struct InprocLibGuard {
-    handle: *mut c_void,
-}
-
-impl Drop for InprocLibGuard {
-    fn drop(&mut self) {
-        if !self.handle.is_null() {
-            // SAFETY: `self.handle` was returned non-null by `dlopen` in `run_traced_inproc`.
-            unsafe {
-                blaze_sys::posix::thread::dlclose(self.handle);
-            }
-        }
-    }
-}
-
-#[cfg(target_os = "macos")]
-const fn inproc_dlopen_flags() -> core::ffi::c_int {
-    use blaze_sys::posix::thread::RtldFlags;
-    RtldFlags::LOCAL.with(RtldFlags::NOW).bits()
-}
-
-#[cfg(target_os = "linux")]
-const fn inproc_dlopen_flags() -> core::ffi::c_int {
-    blaze_sys::posix::thread::RTLD_LOCAL | blaze_sys::posix::thread::RTLD_NOW
-}
-
-fn last_dlerror() -> String {
-    // SAFETY: `dlerror()` returns null or a valid thread-local NUL-terminated string valid until
-    // the next `dl*` call on this thread; we copy it immediately into an owned `String`.
-    let ptr = unsafe { blaze_sys::posix::thread::dlerror() };
-    if ptr.is_null() {
-        return "unknown dynamic loader error".to_owned();
-    }
-    // SAFETY: Checked non-null above; `dlerror` guarantees NUL termination.
-    unsafe { CStr::from_ptr(ptr) }.to_string_lossy().into_owned()
 }
 
 fn panic_payload_text(payload: &(dyn core::any::Any + Send)) -> String {
@@ -1562,6 +1553,7 @@ pub fn run_traced_inproc<'a>(
     let path = Path::new(dylib_path);
     let parent = path.parent().ok_or_else(|| fail(format!("{dylib_path}: has no parent directory")))?;
     let dir_meta = fs::metadata(parent).map_err(|e| fail(format!("{}: {e}", parent.display())))?;
+    #[cfg(unix)]
     if dir_meta.mode() & 0o022 != 0 {
         return Err(fail(format!(
             "{}: mode {:o} lets group or others write it; refusing in-process dlopen",
@@ -1569,10 +1561,15 @@ pub fn run_traced_inproc<'a>(
             dir_meta.mode() & 0o7777
         )));
     }
+    #[cfg(not(unix))]
+    if !dir_meta.is_dir() {
+        return Err(fail(String::from("parent is not a directory")));
+    }
     let meta = fs::metadata(path).map_err(|e| fail(format!("{dylib_path}: {e}")))?;
     if !meta.is_file() {
         return Err(fail(format!("{dylib_path}: is not a regular file")));
     }
+    #[cfg(unix)]
     if meta.mode() & 0o022 != 0 || meta.uid() != dir_meta.uid() {
         return Err(fail(format!(
             "{dylib_path}: untrusted permissions (mode {:o}, uid {} != dir uid {})",
@@ -1582,60 +1579,21 @@ pub fn run_traced_inproc<'a>(
         )));
     }
 
-    let c_path = CString::new(path.as_os_str().as_bytes())
-        .map_err(|_| fail(format!("{dylib_path}: path contains interior NUL byte")))?;
-    let c_install = CString::new(INPROC_INSTALL_SYMBOL)
-        .map_err(|_| fail("invalid install symbol name".to_owned()))?;
-    let c_entry = CString::new(INPROC_SCRIPT_ENTRY_SYMBOL)
-        .map_err(|_| fail("invalid entry symbol name".to_owned()))?;
-    let c_clear = CString::new(INPROC_CLEAR_SYMBOL)
-        .map_err(|_| fail("invalid clear symbol name".to_owned()))?;
+    let fail_str = |why: &str| fail(why.to_owned());
+    // SAFETY: Opening verified `VerifiedSafe` build-script shared library via the shared loader.
+    let lib = unsafe { crate::host::NativeLib::open(path, fail_str) }?;
+    let install_sym = lib.require(path, INPROC_INSTALL_SYMBOL, c"__blaze_comptime_install_inproc", fail_str)?;
+    let entry_sym = lib.require(path, INPROC_SCRIPT_ENTRY_SYMBOL, c"blaze_script_main", fail_str)?;
+    let clear_sym = lib.lookup(c"__blaze_comptime_clear_inproc");
 
-    // SAFETY: Clear stale `dlerror` and open the verified shared library with `RTLD_LOCAL | RTLD_NOW`.
-    let handle = unsafe {
-        let _ = blaze_sys::posix::thread::dlerror();
-        blaze_sys::posix::thread::dlopen(c_path.as_ptr(), inproc_dlopen_flags())
-    };
-    if handle.is_null() {
-        return Err(fail(format!("dlopen({dylib_path}) failed: {}", last_dlerror())));
-    }
-    let lib = InprocLibGuard { handle };
-
-    // SAFETY: `lib.handle` is a live `dlopen` handle and `c_install` is NUL-terminated.
-    let install_sym = unsafe {
-        let _ = blaze_sys::posix::thread::dlerror();
-        blaze_sys::posix::thread::dlsym(lib.handle, c_install.as_ptr())
-    };
-    if install_sym.is_null() {
-        return Err(fail(format!("dlsym({INPROC_INSTALL_SYMBOL}) in {dylib_path} failed: {}", last_dlerror())));
-    }
-
-    // SAFETY: `lib.handle` is a live `dlopen` handle and `c_entry` is NUL-terminated.
-    let entry_sym = unsafe {
-        let _ = blaze_sys::posix::thread::dlerror();
-        blaze_sys::posix::thread::dlsym(lib.handle, c_entry.as_ptr())
-    };
-    if entry_sym.is_null() {
-        return Err(fail(format!("dlsym({INPROC_SCRIPT_ENTRY_SYMBOL}) in {dylib_path} failed: {}", last_dlerror())));
-    }
-
-    // SAFETY: `lib.handle` is a live `dlopen` handle and `c_clear` is NUL-terminated (optional).
-    let clear_sym = unsafe {
-        let _ = blaze_sys::posix::thread::dlerror();
-        blaze_sys::posix::thread::dlsym(lib.handle, c_clear.as_ptr())
-    };
-
-    // SAFETY: `dlsym` returned non-null symbols matching the C-ABI signatures exported by
-    // `blaze-comptime-sys` and the compiled `VerifiedSafe` build-script shared library.
+    // SAFETY: Symbols resolved from the verified `VerifiedSafe` build-script shared library.
     let install: InprocInstallFn = unsafe { core::mem::transmute::<*mut c_void, InprocInstallFn>(install_sym) };
     // SAFETY: As above.
     let entry: InprocScriptMainFn = unsafe { core::mem::transmute::<*mut c_void, InprocScriptMainFn>(entry_sym) };
-    let clear: Option<InprocClearFn> = if clear_sym.is_null() {
-        None
-    } else {
+    let clear: Option<InprocClearFn> = clear_sym.map(|sym| {
         // SAFETY: As above.
-        Some(unsafe { core::mem::transmute::<*mut c_void, InprocClearFn>(clear_sym) })
-    };
+        unsafe { core::mem::transmute::<*mut c_void, InprocClearFn>(sym) }
+    });
 
     // SAFETY: `lib` remains alive across the entire call and symbols were resolved from it.
     let result = unsafe { run_traced_inproc_fn(script, install, entry, clear, alloc) };
@@ -1643,6 +1601,7 @@ pub fn run_traced_inproc<'a>(
     result
 }
 
+#[cfg(unix)]
 #[allow(clippy::too_many_arguments)]
 fn process_buffered_frames(
     incoming: &mut AVec<'_, u8>,
@@ -1689,6 +1648,7 @@ fn ticks_to_ns(ticks: u64, (numer, denom): (u32, u32)) -> u64 {
     u64::try_from(scaled).unwrap_or(u64::MAX)
 }
 
+#[cfg(unix)]
 fn write_all_nonblocking(
     fd: blaze_sys::Fd,
     mut bytes: &[u8],
@@ -1729,6 +1689,7 @@ fn write_all_nonblocking(
     Ok(())
 }
 
+#[cfg(unix)]
 fn drain_raw_pipe(fd: &OwnedFd, take: &mut dyn FnMut(&[u8])) {
     let mut buf = [0u8; 4096];
     let raw = blaze_sys::Fd::new(fd.as_raw_fd());
@@ -1746,6 +1707,7 @@ fn drain_raw_pipe(fd: &OwnedFd, take: &mut dyn FnMut(&[u8])) {
     }
 }
 
+#[cfg(unix)]
 fn push_tail(tail: &mut Vec<u8>, chunk: &[u8]) {
     tail.extend_from_slice(chunk);
     if tail.len() > STDERR_CAP {
@@ -1919,7 +1881,7 @@ fn spawn_confined_child(
     })
 }
 
-#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+#[cfg(all(unix, not(any(target_os = "macos", target_os = "linux"))))]
 fn spawn_confined_child(
     package: &str,
     _program: &str,

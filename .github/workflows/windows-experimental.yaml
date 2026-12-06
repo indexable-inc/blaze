@@ -19,6 +19,7 @@ on:
       - 'crates/blaze-launch-rt/**'
       - 'crates/blaze-ladder/**'
       - 'crates/blaze-launcher/**'
+      - 'crates/blaze-proc-macro/**'
       - 'crates/blaze-cli/src/launcher_stub.rs'
       - 'crates/blaze-cli/src/graph.rs'
       - 'crates/blaze-cli/src/main.rs'
@@ -134,11 +135,13 @@ jobs:
         uses: Swatinem/rust-cache@v2
         with:
           key: windows-check
-      - name: Compile-check Windows OS, paths, world, core, export, launch-rt, ladder, and launcher crates
+      - name: Compile-check Windows OS, paths, world, core, export, launch-rt, ladder, proc-macro, and launcher crates
         shell: pwsh
         timeout-minutes: 15
         run: |
           cargo "+$env:PINNED_TC" check --locked -p blaze-sys -p blaze-paths -p blaze-world -p blaze-launcher -p blaze-export -p blaze-core -p blaze-cas -p blaze-scope -p blaze-sim -p blaze-std -p blaze-launch-rt -p blaze-ladder
+          cargo "+$env:PINNED_TC" check --locked -p blaze-proc-macro --no-default-features
+          cargo "+$env:PINNED_TC" check --locked -p blaze-proc-macro --no-default-features --features runtime
           cargo "+$env:PINNED_TC" test --locked -p blaze-sys -p blaze-paths -p blaze-world -p blaze-export -p blaze-launch-rt --lib
 
   build-experimental-release:

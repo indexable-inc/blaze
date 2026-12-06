@@ -46,6 +46,7 @@
 use core::fmt;
 use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use core::time::Duration;
+#[cfg(unix)]
 use std::os::unix::fs::{PermissionsExt as _, symlink};
 use std::path::Path;
 
@@ -802,8 +803,11 @@ fn lay_tree<'a>(entries: &[(&str, Option<&[u8]>)], folder: &str, alloc: Alloc<'a
                 write_tree_file(&path, bytes, failed)?;
                 let file = std::fs::File::options().write(true).open(&path).map_err(|e| failed(&e))?;
                 file.set_modified(laid_at).map_err(|e| failed(&e))?;
-                let mode = if bytes.starts_with(b"#!") { 0o755 } else { 0o644 };
-                file.set_permissions(std::fs::Permissions::from_mode(mode)).map_err(|e| failed(&e))?;
+                #[cfg(unix)]
+                {
+                    let mode = if bytes.starts_with(b"#!") { 0o755 } else { 0o644 };
+                    file.set_permissions(std::fs::Permissions::from_mode(mode)).map_err(|e| failed(&e))?;
+                }
             }
         }
     }
@@ -1008,7 +1012,11 @@ impl TreeRunner for ShelfTree<'_> {
             } else {
                 let shelf_lld = joined(&[shelf, "/bin/lld"], alloc);
                 let staged_ld = joined(&[linux_cfg_stage_dir.as_str(), "/ld.lld"], alloc);
+                #[cfg(unix)]
                 symlink(shelf_lld.as_str(), staged_ld.as_str())
+                    .map_err(|_| fail(&[staged_ld.as_str(), ": could not link ld.lld to shelf lld"]))?;
+                #[cfg(not(unix))]
+                std::fs::hard_link(shelf_lld.as_str(), staged_ld.as_str())
                     .map_err(|_| fail(&[staged_ld.as_str(), ": could not link ld.lld to shelf lld"]))?;
                 held.push(String::from_str_in(staged_ld.as_str(), alloc));
                 Some(staged_ld)

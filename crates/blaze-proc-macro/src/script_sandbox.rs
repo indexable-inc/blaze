@@ -20,21 +20,30 @@
 //!   blaze (`blaze_build_script::probe`), a C toolchain program by the C mode, anything else is
 //!   refused. A refusal stops the script: it never returns an error the script could swallow.
 
-use std::borrow::Cow;
-use std::collections::BTreeMap;
-use std::path::{Path, PathBuf};
-use std::sync::Arc;
+#[cfg(not(unix))]
+use std::{
+    io::{self, ErrorKind},
+    time::{SystemTime, UNIX_EPOCH},
+};
+#[cfg(windows)]
+use std::os::windows::fs::FileExt as _;
+use std::{
+    borrow::Cow,
+    collections::BTreeMap,
+    path::{Path, PathBuf},
+    sync::Arc,
+};
 
 use blaze_build_script::key::{CMode, RunLimits};
 use blaze_build_script::git::{self, GitFiles};
 use blaze_build_script::probe::{self, Row, Table};
 use blaze_build_script::probe_ask::{self, Ask, Snippet, Verdict};
-use blaze_expand::seen::{MemberDirError, RepoDirError, SeenRoot};
+use blaze_expand::seen::RepoDirError;
 use blaze_ids::ContentId;
 use blaze_own::Alloc;
 use crate::vfs::{Answer, Dirent, Errno, Filestat, Filetype, Open, ROOT_FD, Stop, System};
 
-pub use crate::sandbox::Read;
+pub use crate::sandbox::{Read, ScriptRoot};
 
 /// The overflow observation names the first subject past this bound.
 pub const READS_CAP: usize = 1 << 16;
@@ -42,58 +51,6 @@ pub const READS_CAP: usize = 1 << 16;
 /// A script's read-only view of its `links` dependencies' files (brief S1).
 pub mod dep_mount;
 use dep_mount::DepViews;
-
-/// What a script sees as its package's root (decisions D96, D230), owned for [`Script`]: a
-/// registry dependency's package is the tree, served at `/package`; a git dependency's
-/// repository is the tree, served at `/repo`, the package at its dir in it; a member's
-/// workspace is the tree, served at `/workspace`, the member at its dir in it. Read only
-/// through [`ScriptRoot::seen`], so the mount points keep one home (`blaze_expand::seen`, rule
-/// 30) and a dependency is never mistaken for a workspace's root package (both had the folder
-/// `""`; rule 76).
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ScriptRoot {
-    at: RootAt,
-}
-
-/// Where [`ScriptRoot`]'s tree is: each dir checked by `SeenRoot::git` or `SeenRoot::member`.
-#[derive(Clone, Debug, PartialEq, Eq)]
-enum RootAt {
-    Package,
-    Git(Arc<str>),
-    Member(Arc<str>),
-}
-
-impl blaze_own::Share for ScriptRoot {}
-
-impl ScriptRoot {
-    /// A registry or toolchain dependency's script: it sees `/package`.
-    pub const fn package() -> ScriptRoot {
-        ScriptRoot { at: RootAt::Package }
-    }
-
-    /// A git dependency's script, its package at `dir` in its repository (`""`: at its root):
-    /// it sees `/repo/<dir>` with the repository at `/repo` (D230); a `dir` that is not a
-    /// plain path under it is refused by name.
-    pub fn git(dir: &str) -> Result<ScriptRoot, RepoDirError<'_>> {
-        SeenRoot::git(dir)?;
-        Ok(ScriptRoot { at: RootAt::Git(Arc::from(dir)) })
-    }
-
-    /// A workspace member's script at `dir` under the workspace (`""`: its root package); a
-    /// `dir` that is not a plain path under it is refused by name.
-    pub fn member(dir: &str) -> Result<ScriptRoot, MemberDirError<'_>> {
-        SeenRoot::member(dir)?;
-        Ok(ScriptRoot { at: RootAt::Member(Arc::from(dir)) })
-    }
-
-    pub fn seen(&self) -> SeenRoot<'_> {
-        match &self.at {
-            RootAt::Package => SeenRoot::Package,
-            RootAt::Git(dir) => SeenRoot::Git { dir },
-            RootAt::Member(dir) => SeenRoot::Member { dir },
-        }
-    }
-}
 
 /// Why a fetched package's record gives its script no tree ([`fetched_tree`]).
 #[derive(Debug)]
@@ -1867,7 +1824,6 @@ impl GitFiles for GitView<'_> {
         let tree: &Tree = self.tree;
         match tree {
             Tree::Dir(root) => {
-                use std::os::unix::fs::FileExt;
                 let Some(path) = self.inside(root, rel) else { return false };
                 // The last part is not followed either: a link here is not a file.
                 if !std::fs::symlink_metadata(&path).is_ok_and(|meta| meta.file_type().is_file()) {
@@ -1879,7 +1835,52 @@ impl GitFiles for GitView<'_> {
                     return false;
                 }
                 into.resize(start + len, 0);
-                if file.read_exact_at(&mut into[start..], at).is_err() {
+                #[cfg(unix)]
+                let read_ok = {
+                    use std::os::unix::fs::FileExt;
+                    match into.get_mut(start..) {
+                        Some(dst) => file.read_exact_at(dst, at).is_ok(),
+                        None => false,
+                    }
+                };
+                #[cfg(windows)]
+                let read_ok = {
+                    let mut filled = 0usize;
+                    let mut ok = true;
+                    while filled < len {
+                        let off = match u64::try_from(filled) {
+                            Ok(n) => match at.checked_add(n) {
+                                Some(off) => off,
+                                None => {
+                                    ok = false;
+                                    break;
+                                }
+                            },
+                            Err(_err) => {
+                                ok = false;
+                                break;
+                            }
+                        };
+                        let Some(dst) = into.get_mut(start + filled..) else {
+                            ok = false;
+                            break;
+                        };
+                        match file.seek_read(dst, off) {
+                            Ok(0) => {
+                                ok = false;
+                                break;
+                            }
+                            Ok(n) => filled += n,
+                            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                            Err(_err) => {
+                                ok = false;
+                                break;
+                            }
+                        }
+                    }
+                    ok
+                };
+                if !read_ok {
                     into.truncate(start);
                     return false;
                 }
@@ -1898,7 +1899,6 @@ impl GitFiles for GitView<'_> {
         let tree: &Tree = self.tree;
         match tree {
             Tree::Dir(root) => {
-                use std::os::unix::fs::{MetadataExt, PermissionsExt};
                 let meta = match std::fs::symlink_metadata(self.inside(root, rel)?) {
                     Ok(meta) => meta,
                     Err(error) if missing(&error) => return None,
@@ -1913,16 +1913,55 @@ impl GitFiles for GitView<'_> {
                     t if t.is_file() => git::FileKind::File,
                     _ => git::FileKind::Other,
                 };
-                Some(git::FileStat {
-                    kind,
-                    size: meta.len(),
-                    mtime: (meta.mtime(), meta.mtime_nsec() as u32),
-                    ctime: (meta.ctime(), meta.ctime_nsec() as u32),
-                    ino: meta.ino(),
-                    uid: meta.uid(),
-                    gid: meta.gid(),
-                    executable: meta.permissions().mode() & 0o100 != 0,
-                })
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+                    Some(git::FileStat {
+                        kind,
+                        size: meta.len(),
+                        mtime: (meta.mtime(), meta.mtime_nsec() as u32),
+                        ctime: (meta.ctime(), meta.ctime_nsec() as u32),
+                        ino: meta.ino(),
+                        uid: meta.uid(),
+                        gid: meta.gid(),
+                        executable: meta.permissions().mode() & 0o100 != 0,
+                    })
+                }
+                #[cfg(not(unix))]
+                {
+                    let to_unix = |t: io::Result<SystemTime>| -> (i64, u32) {
+                        match t {
+                            Ok(st) => match st.duration_since(UNIX_EPOCH) {
+                                Ok(d) => {
+                                    let secs = match i64::try_from(d.as_secs()) {
+                                        Ok(s) => s,
+                                        Err(_err) => i64::MAX,
+                                    };
+                                    (secs, d.subsec_nanos())
+                                }
+                                Err(e) => {
+                                    let d = e.duration();
+                                    let secs = match i64::try_from(d.as_secs()) {
+                                        Ok(s) => s,
+                                        Err(_err) => i64::MAX,
+                                    };
+                                    (-secs, d.subsec_nanos())
+                                }
+                            },
+                            Err(_err) => (0, 0),
+                        }
+                    };
+                    Some(git::FileStat {
+                        kind,
+                        size: meta.len(),
+                        mtime: to_unix(meta.modified()),
+                        ctime: to_unix(meta.created()),
+                        ino: 0,
+                        uid: 0,
+                        gid: 0,
+                        executable: false,
+                    })
+                }
             }
             Tree::Mem { .. } => match self.tree.node(rel) {
                 Ok(Some(Node::File(bytes))) => Some(git::FileStat { kind: git::FileKind::File, size: bytes.len() as u64, mtime: (0, 0), ctime: (0, 0), ino: 0, uid: 0, gid: 0, executable: false }),
