@@ -1,8 +1,12 @@
-//! Tree-level RVSDG combinator fusion pass (`Map ∘ Filter ∘ Map ∘ Reduce`/`Scan`/`Zip`).
+//! Tree-level RVSDG combinator fusion pass (`Map ∘ Filter ∘ Map ∘ Reduce`/`Scan`/`Zip`)
+//! guided by a Welder `SetConnect`/`Propagate` multi-level tile-traffic cost model (OSDI '23)
+//! and MPK SM-level task-graph capacity bounds (OSDI '26).
 //!
 //! Collapses multi-stage functional stream pipelines into a single zero-allocation
-//! [`NodeKind::FusedPipeline`] loop, eliminates intermediate stream nodes, preserves linear RVSDG
-//! state edges, and re-verifies the resulting module.
+//! [`NodeKind::FusedPipeline`] loop whenever fusion strictly reduces memory traffic and fits
+//! target register / TMEM / shared-memory capacity, eliminates intermediate stream nodes,
+//! preserves linear RVSDG state edges and Cypress [`crate::ir::EventArray`] edges, and
+//! re-verifies the resulting module.
 
 use core::alloc::Allocator;
 use core::fmt;
@@ -10,13 +14,514 @@ use core::fmt;
 use blaze_own::{BrandedAlloc, LinearGuard, UnmanagedVec};
 
 use crate::ir::{
-    EffectMask, FusedSink, FusedStage, HlirModule, HlirTy, NodeId, NodeKind, RangeU32, RegionId,
-    ScalarTy, Uniformity, ValDef, ValId,
+    EffectMask, EventOp, FusedSink, FusedStage, HlirModule, HlirTy, NodeId, NodeKind, RangeU32,
+    RegionId, ScalarTy, Uniformity, ValDef, ValId,
 };
 use crate::verify::{HlirVerifyError, VerifiedHlir, verify_module};
 
 /// Maximum number of combinator stages fused into one [`NodeKind::FusedPipeline`].
 pub const MAX_FUSED_STAGES: usize = 32;
+
+/// Maximum producer-consumer edges tracked in one Welder [`TileTrafficPlan`].
+pub const MAX_TILE_EDGES: usize = 64;
+
+/// Memory hierarchy level connecting a producer-consumer edge in Welder's tile-graph
+/// (`SetConnect(edge, MemLevel)`).
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
+#[repr(u8)]
+pub enum MemLevel {
+    /// Thread/warp-private registers (zero SRAM/HBM traffic, highest bandwidth).
+    Register = 0,
+    /// Blackwell SM100 Tensor Memory (dedicated 256 KiB MMA accumulator SRAM per SM).
+    Tmem = 1,
+    /// Shared Memory / Metal Threadgroup Memory / CPU L1-L2 tile scratchpad.
+    Smem = 2,
+    /// Global High-Bandwidth Memory / Unified DRAM (unfused materialization).
+    Hbm = 3,
+}
+
+/// Hardware memory-hierarchy capacity and bandwidth profile for Welder tile-traffic scoring
+/// and MPK SM-level task-graph fusion decisions.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct TargetMemHierarchy {
+    /// Human-readable hardware profile name.
+    pub name: &'static str,
+    /// Per-SM / per-core register file capacity in bytes.
+    pub reg_bytes_per_sm: u64,
+    /// Per-SM dedicated Tensor Memory capacity in bytes (`0` on non-Blackwell targets).
+    pub tmem_bytes_per_sm: u64,
+    /// Per-SM shared memory / Metal threadgroup memory / CPU L1d tile scratchpad capacity in bytes.
+    pub smem_bytes_per_sm: u64,
+    /// Aggregate register file bandwidth in GB/s.
+    pub reg_bw_gbps: u64,
+    /// Aggregate TMEM bandwidth in GB/s (`0` if unsupported).
+    pub tmem_bw_gbps: u64,
+    /// Aggregate SMEM / threadgroup / L1 bandwidth in GB/s.
+    pub smem_bw_gbps: u64,
+    /// Aggregate HBM / unified DRAM bandwidth in GB/s.
+    pub hbm_bw_gbps: u64,
+    /// Unfused kernel-launch / loop-boundary overhead expressed in equivalent HBM bytes.
+    pub launch_overhead_bytes: u64,
+}
+
+impl TargetMemHierarchy {
+    /// Apple M4 GPU core profile (32 KiB threadgroup memory, 64 KiB regs/core, 273 GB/s unified RAM).
+    pub const fn apple_m4() -> Self {
+        Self {
+            name: "apple-m4",
+            reg_bytes_per_sm: 64 * 1024,
+            tmem_bytes_per_sm: 0,
+            smem_bytes_per_sm: 32 * 1024,
+            reg_bw_gbps: 32_000,
+            tmem_bw_gbps: 0,
+            smem_bw_gbps: 6_400,
+            hbm_bw_gbps: 273,
+            launch_overhead_bytes: 4_096,
+        }
+    }
+
+    /// Apple M5 GPU core profile (64 KiB threadgroup memory, 128 KiB regs/core, 546 GB/s unified RAM).
+    pub const fn apple_m5() -> Self {
+        Self {
+            name: "apple-m5",
+            reg_bytes_per_sm: 128 * 1024,
+            tmem_bytes_per_sm: 0,
+            smem_bytes_per_sm: 64 * 1024,
+            reg_bw_gbps: 64_000,
+            tmem_bw_gbps: 0,
+            smem_bw_gbps: 12_800,
+            hbm_bw_gbps: 546,
+            launch_overhead_bytes: 4_096,
+        }
+    }
+
+    /// NVIDIA Hopper SM90 (H100 SXM5: 228 KiB SMEM, 256 KiB regs/SM, 3.35 TB/s HBM3, no TMEM).
+    pub const fn hopper_sm90() -> Self {
+        Self {
+            name: "hopper-sm90",
+            reg_bytes_per_sm: 256 * 1024,
+            tmem_bytes_per_sm: 0,
+            smem_bytes_per_sm: 228 * 1024,
+            reg_bw_gbps: 120_000,
+            tmem_bw_gbps: 0,
+            smem_bw_gbps: 33_000,
+            hbm_bw_gbps: 3_350,
+            launch_overhead_bytes: 4_096,
+        }
+    }
+
+    /// NVIDIA Blackwell SM100 (B200: 228 KiB SMEM, 256 KiB TMEM, 256 KiB regs/SM, 8.0 TB/s HBM3e).
+    pub const fn blackwell_sm100() -> Self {
+        Self {
+            name: "blackwell-sm100",
+            reg_bytes_per_sm: 256 * 1024,
+            tmem_bytes_per_sm: 256 * 1024,
+            smem_bytes_per_sm: 228 * 1024,
+            reg_bw_gbps: 180_000,
+            tmem_bw_gbps: 90_000,
+            smem_bw_gbps: 45_000,
+            hbm_bw_gbps: 8_000,
+            launch_overhead_bytes: 4_096,
+        }
+    }
+
+    /// Modern CPU core hierarchy (4 KiB vector regs, 64 KiB L1d/L2 scratchpad, 120 GB/s DRAM).
+    pub const fn cpu_l1_l2_ram() -> Self {
+        Self {
+            name: "cpu-l1-l2-ram",
+            reg_bytes_per_sm: 4 * 1024,
+            tmem_bytes_per_sm: 0,
+            smem_bytes_per_sm: 64 * 1024,
+            reg_bw_gbps: 8_000,
+            tmem_bw_gbps: 0,
+            smem_bw_gbps: 1_600,
+            hbm_bw_gbps: 120,
+            launch_overhead_bytes: 256,
+        }
+    }
+
+    /// Per-SM / per-core byte capacity of `level` (`u64::MAX` for unbounded global HBM/RAM).
+    #[inline]
+    pub const fn capacity_bytes(&self, level: MemLevel) -> u64 {
+        match level {
+            MemLevel::Register => self.reg_bytes_per_sm,
+            MemLevel::Tmem => self.tmem_bytes_per_sm,
+            MemLevel::Smem => self.smem_bytes_per_sm,
+            MemLevel::Hbm => u64::MAX,
+        }
+    }
+
+    /// Aggregate bandwidth of `level` in GB/s.
+    #[inline]
+    pub const fn bandwidth_gbps(&self, level: MemLevel) -> u64 {
+        match level {
+            MemLevel::Register => self.reg_bw_gbps,
+            MemLevel::Tmem => self.tmem_bw_gbps,
+            MemLevel::Smem => self.smem_bw_gbps,
+            MemLevel::Hbm => self.hbm_bw_gbps,
+        }
+    }
+
+    /// Returns `true` iff this hardware target provides non-zero capacity & bandwidth at `level`.
+    #[inline]
+    pub const fn supports_level(&self, level: MemLevel) -> bool {
+        self.capacity_bytes(level) > 0 && self.bandwidth_gbps(level) > 0
+    }
+}
+
+/// One producer-consumer edge in a Welder tile-graph.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct TileEdge {
+    /// Producer RVSDG node ID.
+    pub producer: NodeId,
+    /// Consumer RVSDG node ID.
+    pub consumer: NodeId,
+    /// Assigned memory hierarchy level connecting producer and consumer.
+    pub level: MemLevel,
+    /// Scalar element width in bytes (e.g. `4` for `f32`, `8` for `f64`).
+    pub elem_bytes: u32,
+    /// Total logical elements crossing this edge across the full dispatch.
+    pub total_elems: u64,
+    /// Propagated per-SM / per-CTA tile shape `[m, n, k]`.
+    pub tile_dims: [u32; 3],
+    /// Multi-buffering pipeline stage multiplier (`1` single-buffered, `2` double-buffered TMA).
+    pub stages: u8,
+    /// If `true`, requires cross-lane tile exchange (`Smem`/`Tmem`) and cannot live purely in registers.
+    pub requires_shared_tile: bool,
+}
+
+impl TileEdge {
+    const EMPTY: Self = Self {
+        producer: NodeId(0),
+        consumer: NodeId(0),
+        level: MemLevel::Hbm,
+        elem_bytes: 4,
+        total_elems: 0,
+        tile_dims: [1, 1, 1],
+        stages: 1,
+        requires_shared_tile: false,
+    };
+
+    /// Constructs a new tile-graph edge initially unconnected (`MemLevel::Hbm`).
+    #[inline]
+    pub const fn new(
+        producer: NodeId,
+        consumer: NodeId,
+        elem_bytes: u32,
+        total_elems: u64,
+        stages: u8,
+        requires_shared_tile: bool,
+    ) -> Self {
+        Self {
+            producer,
+            consumer,
+            level: MemLevel::Hbm,
+            elem_bytes,
+            total_elems,
+            tile_dims: [0, 0, 0],
+            stages,
+            requires_shared_tile,
+        }
+    }
+
+    /// On-chip per-SM byte footprint required to stage this edge's propagated tile.
+    #[inline]
+    pub const fn tile_footprint_bytes(&self) -> u64 {
+        let m = if self.tile_dims[0] == 0 { 1 } else { self.tile_dims[0] as u64 };
+        let n = if self.tile_dims[1] == 0 { 1 } else { self.tile_dims[1] as u64 };
+        let k = if self.tile_dims[2] == 0 { 1 } else { self.tile_dims[2] as u64 };
+        let st = if self.stages == 0 { 1 } else { self.stages as u64 };
+        m.saturating_mul(n)
+            .saturating_mul(k)
+            .saturating_mul(self.elem_bytes as u64)
+            .saturating_mul(st)
+    }
+
+    /// Global HBM/DRAM traffic incurred if this edge is NOT fused (producer write + consumer read).
+    #[inline]
+    pub const fn unfused_hbm_bytes(&self) -> u64 {
+        self.total_elems.saturating_mul(self.elem_bytes as u64).saturating_mul(2)
+    }
+}
+
+/// Deterministic fixed-point Welder traffic & capacity evaluation result.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+#[must_use]
+pub struct TrafficScore {
+    /// Baseline HBM/DRAM bytes moved if every edge were materialized unfused.
+    pub unfused_hbm_bytes: u64,
+    /// Remaining HBM/DRAM bytes moved under the plan's `MemLevel` assignments.
+    pub fused_hbm_bytes: u64,
+    /// Net HBM/DRAM bytes eliminated by fusion (`unfused_hbm_bytes - fused_hbm_bytes`).
+    pub hbm_bytes_saved: u64,
+    /// Concurrent per-SM register bytes required by `MemLevel::Register` edges.
+    pub reg_bytes_used: u64,
+    /// Concurrent per-SM TMEM bytes required by `MemLevel::Tmem` edges.
+    pub tmem_bytes_used: u64,
+    /// Concurrent per-SM shared-memory / threadgroup / L1 bytes required by `MemLevel::Smem` edges.
+    pub smem_bytes_used: u64,
+    /// Bandwidth-weighted memory time cost of the unfused baseline (femtoseconds).
+    pub unfused_cost_fs: u64,
+    /// Bandwidth-weighted memory time cost of the fused plan (femtoseconds).
+    pub fused_cost_fs: u64,
+    /// `true` iff every tier fits within `target`'s hardware capacities and legal levels.
+    pub fits_capacity: bool,
+    /// `true` iff `fits_capacity`, `hbm_bytes_saved > 0`, and `fused_cost_fs < unfused_cost_fs`.
+    pub profitable: bool,
+}
+
+/// Welder `SetConnect` / `Propagate` tile-graph plan for a candidate fusion group.
+#[derive(Clone, Copy, Debug)]
+pub struct TileTrafficPlan {
+    edges: [TileEdge; MAX_TILE_EDGES],
+    edge_count: usize,
+    /// Output tile dimensions `[m, n, k]` seeded at the sink before [`Self::propagate_tile_sizes`].
+    pub root_tile: [u32; 3],
+    /// `true` once [`Self::propagate_tile_sizes`] has run after the latest mutation.
+    pub propagated: bool,
+}
+
+impl TileTrafficPlan {
+    /// Creates an empty Welder tile-traffic plan seeded with sink tile dimensions `root_tile`.
+    #[inline]
+    pub const fn new(root_tile: [u32; 3]) -> Self {
+        Self {
+            edges: [TileEdge::EMPTY; MAX_TILE_EDGES],
+            edge_count: 0,
+            root_tile,
+            propagated: false,
+        }
+    }
+
+    /// Number of edges currently recorded in the tile-graph plan.
+    #[inline]
+    pub const fn edge_count(&self) -> usize {
+        self.edge_count
+    }
+
+    /// Read-only slice of edges in topological (producer -> consumer) order.
+    #[inline]
+    pub fn edges(&self) -> &[TileEdge] {
+        &self.edges[..self.edge_count]
+    }
+
+    /// Appends a producer-consumer [`TileEdge`] and returns its dense edge index.
+    #[inline]
+    pub fn add_edge(&mut self, edge: TileEdge) -> Option<usize> {
+        if self.edge_count >= MAX_TILE_EDGES {
+            return None;
+        }
+        let idx = self.edge_count;
+        self.edges[idx] = edge;
+        self.edge_count += 1;
+        self.propagated = false;
+        Some(idx)
+    }
+
+    /// Welder `SetConnect(edge, level)`: assigns `level` to edge index `edge`.
+    #[inline]
+    pub fn set_connect(&mut self, edge: usize, level: MemLevel) -> bool {
+        if edge >= self.edge_count {
+            return false;
+        }
+        self.edges[edge].level = level;
+        self.propagated = false;
+        true
+    }
+
+    /// Welder `Propagate`: propagates consumer tile footprints backward across connected edges.
+    pub fn propagate_tile_sizes(&mut self) {
+        let rm = self.root_tile[0].max(1);
+        let rn = self.root_tile[1].max(1);
+        let rk = self.root_tile[2].max(1);
+        let root = [rm, rn, rk];
+
+        let mut i = self.edge_count;
+        while i > 0 {
+            i -= 1;
+            let consumer = self.edges[i].consumer;
+            let level = self.edges[i].level;
+            let requires_shared = self.edges[i].requires_shared_tile;
+
+            let mut demanded = [0u32; 3];
+            let mut has_downstream = false;
+            let mut j = i + 1;
+            while j < self.edge_count {
+                let down = self.edges[j];
+                if down.producer == consumer && down.level != MemLevel::Hbm {
+                    demanded[0] = demanded[0].max(down.tile_dims[0]);
+                    demanded[1] = demanded[1].max(down.tile_dims[1]);
+                    demanded[2] = demanded[2].max(down.tile_dims[2]);
+                    has_downstream = true;
+                }
+                j += 1;
+            }
+
+            let base = if has_downstream {
+                [demanded[0].max(1), demanded[1].max(1), demanded[2].max(1)]
+            } else {
+                root
+            };
+
+            self.edges[i].tile_dims = match level {
+                MemLevel::Register => {
+                    if requires_shared {
+                        [base[0], base[1], 1]
+                    } else {
+                        [1, 1, 1]
+                    }
+                }
+                MemLevel::Tmem => [base[0], base[1], 1],
+                MemLevel::Smem => [base[0], base[1], base[2].max(rk)],
+                MemLevel::Hbm => base,
+            };
+        }
+        self.propagated = true;
+    }
+
+    /// Scores inter-layer HBM/SMEM/TMEM/Register traffic reduction and hardware capacity bounds.
+    pub fn score_fusion_traffic(&self, target: &TargetMemHierarchy) -> TrafficScore {
+        let mut unfused_hbm_bytes = 0u64;
+        let mut fused_hbm_bytes = 0u64;
+        let mut reg_bytes_used = 0u64;
+        let mut tmem_bytes_used = 0u64;
+        let mut smem_bytes_used = 0u64;
+        let mut unfused_cost_fs = 0u64;
+        let mut fused_cost_fs = 0u64;
+        let mut fits_capacity = true;
+
+        for edge in self.edges() {
+            let raw_bytes = edge.unfused_hbm_bytes();
+            let unfused_eff = raw_bytes.saturating_add(target.launch_overhead_bytes);
+            unfused_hbm_bytes = unfused_hbm_bytes.saturating_add(raw_bytes);
+            unfused_cost_fs =
+                unfused_cost_fs.saturating_add(bytes_to_fs(unfused_eff, target.hbm_bw_gbps));
+
+            let footprint = edge.tile_footprint_bytes();
+            match edge.level {
+                MemLevel::Register => {
+                    if edge.requires_shared_tile || !target.supports_level(MemLevel::Register) {
+                        fits_capacity = false;
+                    }
+                    reg_bytes_used = reg_bytes_used.saturating_add(footprint);
+                    fused_cost_fs =
+                        fused_cost_fs.saturating_add(bytes_to_fs(raw_bytes, target.reg_bw_gbps));
+                }
+                MemLevel::Tmem => {
+                    if !target.supports_level(MemLevel::Tmem) {
+                        fits_capacity = false;
+                    }
+                    tmem_bytes_used = tmem_bytes_used.saturating_add(footprint);
+                    fused_cost_fs =
+                        fused_cost_fs.saturating_add(bytes_to_fs(raw_bytes, target.tmem_bw_gbps));
+                }
+                MemLevel::Smem => {
+                    if !target.supports_level(MemLevel::Smem) {
+                        fits_capacity = false;
+                    }
+                    smem_bytes_used = smem_bytes_used.saturating_add(footprint);
+                    fused_cost_fs =
+                        fused_cost_fs.saturating_add(bytes_to_fs(raw_bytes, target.smem_bw_gbps));
+                }
+                MemLevel::Hbm => {
+                    fused_hbm_bytes = fused_hbm_bytes.saturating_add(raw_bytes);
+                    fused_cost_fs =
+                        fused_cost_fs.saturating_add(bytes_to_fs(unfused_eff, target.hbm_bw_gbps));
+                }
+            }
+        }
+
+        if reg_bytes_used > target.reg_bytes_per_sm
+            || tmem_bytes_used > target.tmem_bytes_per_sm
+            || smem_bytes_used > target.smem_bytes_per_sm
+        {
+            fits_capacity = false;
+        }
+
+        let hbm_bytes_saved = unfused_hbm_bytes.saturating_sub(fused_hbm_bytes);
+        let profitable = fits_capacity && hbm_bytes_saved > 0 && fused_cost_fs < unfused_cost_fs;
+
+        TrafficScore {
+            unfused_hbm_bytes,
+            fused_hbm_bytes,
+            hbm_bytes_saved,
+            reg_bytes_used,
+            tmem_bytes_used,
+            smem_bytes_used,
+            unfused_cost_fs,
+            fused_cost_fs,
+            fits_capacity,
+            profitable,
+        }
+    }
+}
+
+/// Welder `SetConnect(edge, level)` free-function entry point.
+#[inline]
+pub fn set_connect(plan: &mut TileTrafficPlan, edge: usize, level: MemLevel) -> bool {
+    plan.set_connect(edge, level)
+}
+
+/// Welder `Propagate` free-function entry point.
+#[inline]
+pub fn propagate_tile_sizes(plan: &mut TileTrafficPlan) {
+    plan.propagate_tile_sizes();
+}
+
+/// Welder tile-traffic & capacity scoring free-function entry point.
+#[inline]
+pub fn score_fusion_traffic(plan: &TileTrafficPlan, target: &TargetMemHierarchy) -> TrafficScore {
+    plan.score_fusion_traffic(target)
+}
+
+/// Selects the highest-bandwidth legal [`MemLevel`] (`Register` -> `Tmem` -> `Smem` -> `Hbm`)
+/// for all edges in `plan` that fits `target` capacities and strictly reduces memory traffic.
+pub fn select_best_mem_level(
+    plan: &mut TileTrafficPlan,
+    target: &TargetMemHierarchy,
+) -> (MemLevel, TrafficScore) {
+    let mut best_level = MemLevel::Hbm;
+    let mut best_score = TrafficScore::default();
+    let mut found = false;
+
+    for cand in [MemLevel::Register, MemLevel::Tmem, MemLevel::Smem] {
+        for idx in 0..plan.edge_count() {
+            set_connect(plan, idx, cand);
+        }
+        propagate_tile_sizes(plan);
+        let score = score_fusion_traffic(plan, target);
+        if score.profitable && (!found || score.fused_cost_fs < best_score.fused_cost_fs) {
+            best_level = cand;
+            best_score = score;
+            found = true;
+        }
+    }
+
+    for idx in 0..plan.edge_count() {
+        set_connect(plan, idx, best_level);
+    }
+    propagate_tile_sizes(plan);
+    let final_score = score_fusion_traffic(plan, target);
+    (best_level, final_score)
+}
+
+#[inline]
+const fn bytes_to_fs(bytes: u64, bw_gbps: u64) -> u64 {
+    if bytes == 0 {
+        return 0;
+    }
+    if bw_gbps == 0 {
+        return u64::MAX;
+    }
+    let fs = ((bytes as u128).saturating_mul(1_000_000)) / (bw_gbps as u128);
+    if fs > u64::MAX as u128 {
+        u64::MAX
+    } else if fs == 0 {
+        1
+    } else {
+        fs as u64
+    }
+}
 
 /// Telemetry returned by [`fuse_module`] proving causal fusion occurred (Rule 23).
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
@@ -30,6 +535,13 @@ pub struct FusionStats {
     pub pipelines_created: u32,
     /// Number of dead intermediate stream nodes removed from region node lists.
     pub dead_nodes_eliminated: u32,
+    /// Net HBM/DRAM traffic bytes eliminated across all fused chains per Welder's cost model.
+    pub hbm_bytes_saved: u64,
+    /// Number of candidate chains refused because fusion exceeded target SRAM/TMEM/Reg capacity
+    /// or failed to strictly reduce traffic.
+    pub fusions_rejected_by_cost: u32,
+    /// Memory hierarchy level selected for the most recently fused chain.
+    pub last_selected_level: Option<MemLevel>,
 }
 
 /// Typed error returned by [`fuse_module`].
@@ -53,8 +565,6 @@ impl core::error::Error for FuseError {}
 #[derive(Clone, Copy)]
 struct FusibleChain {
     sink_node: NodeId,
-    source_node: NodeId,
-    rhs_source_node: Option<NodeId>,
     source_buf: ValId,
     rhs_buf: Option<ValId>,
     len: u32,
@@ -69,13 +579,34 @@ struct FusibleChain {
     /// Intermediate nodes eliminated when this chain fuses (`Source`, `Zip`, `Map`, `Filter`).
     dead_nodes: [NodeId; MAX_FUSED_STAGES + 3],
     dead_count: usize,
+    /// Topological producer-consumer edges `(producer, consumer, elem_bytes)` for Welder scoring.
+    edges: [(NodeId, NodeId, u32); MAX_FUSED_STAGES + 3],
+    edge_count: usize,
+    /// Welder-selected memory hierarchy level & bytes saved once scored.
+    selected_level: MemLevel,
+    hbm_bytes_saved: u64,
 }
 
-/// Performs tree-level combinator fusion across every region of `module`, returning a freshly
-/// verified fused [`HlirModule`] alongside its [`VerifiedHlir`] proof token and [`FusionStats`].
+/// Performs tree-level combinator fusion across every region of `module` using the default
+/// [`TargetMemHierarchy::apple_m4`] cost model, returning a freshly verified fused [`HlirModule`]
+/// alongside its [`VerifiedHlir`] proof token and [`FusionStats`].
 pub fn fuse_module<'id, A: Allocator>(
     module: &HlirModule<'id>,
+    verified: &VerifiedHlir,
+    alloc: &BrandedAlloc<'id, A>,
+) -> Result<(HlirModule<'id>, VerifiedHlir, FusionStats), FuseError> {
+    fuse_module_for_target(module, verified, &TargetMemHierarchy::apple_m4(), alloc)
+}
+
+/// Performs Welder traffic-guided tree-level combinator fusion across every region of `module`
+/// for a specific [`TargetMemHierarchy`].
+///
+/// Only fuses producer-consumer chains whose [`TileTrafficPlan`] fits `target`'s register / TMEM /
+/// SMEM capacity bounds and strictly reduces memory traffic.
+pub fn fuse_module_for_target<'id, A: Allocator>(
+    module: &HlirModule<'id>,
     _verified: &VerifiedHlir,
+    target: &TargetMemHierarchy,
     alloc: &BrandedAlloc<'id, A>,
 ) -> Result<(HlirModule<'id>, VerifiedHlir, FusionStats), FuseError> {
     // Clone the existing module tables into a fresh mutable module (zero stored allocators).
@@ -84,41 +615,79 @@ pub fn fuse_module<'id, A: Allocator>(
 
     let n_count = out.node_count();
     let v_count = out.val_count();
+    let r_count = out.region_count();
 
     // Count value uses across the entire module so we only fuse single-consumer streams.
-    let mut use_counts = LinearGuard::new(UnmanagedVec::new(), |v: UnmanagedVec<'id, u32>| v.free(alloc));
+    let mut use_counts =
+        LinearGuard::new(UnmanagedVec::new(), |v: UnmanagedVec<'id, u32>| v.free(alloc));
     use_counts.resize(alloc, v_count, 0);
     count_value_uses(&out, use_counts.as_mut_slice());
 
-    // Track per-value remappings (`old_val -> new_val`) created when replacing chains.
-    let mut val_remap = LinearGuard::new(UnmanagedVec::new(), |v: UnmanagedVec<'id, ValId>| v.free(alloc));
+    // Record enclosing `NodeKind::Tile` dimensions per region for Welder tile-traffic scoring.
+    let mut region_tiles =
+        LinearGuard::new(UnmanagedVec::new(), |v: UnmanagedVec<'id, [u32; 3]>| v.free(alloc));
+    region_tiles.resize(alloc, r_count, [1, 1, 1]);
+    for &kind in out.node_kinds() {
+        if let NodeKind::Tile { tile_m, tile_n, tile_k, body_region, .. } = kind
+            && let Some(slot) = region_tiles.as_mut_slice().get_mut(body_region.index())
+        {
+            *slot = [
+                u32::from(tile_m).max(1),
+                u32::from(tile_n).max(1),
+                u32::from(tile_k).max(1),
+            ];
+        }
+    }
+
+    // Track per-value and per-node remappings created when replacing chains.
+    let mut val_remap =
+        LinearGuard::new(UnmanagedVec::new(), |v: UnmanagedVec<'id, ValId>| v.free(alloc));
     val_remap.resize(alloc, v_count, ValId(u32::MAX));
 
+    let mut node_remap =
+        LinearGuard::new(UnmanagedVec::new(), |v: UnmanagedVec<'id, NodeId>| v.free(alloc));
+    node_remap.resize(alloc, n_count, NodeId(u32::MAX));
+
     // Track nodes eliminated from region node lists.
-    let mut node_dead = LinearGuard::new(UnmanagedVec::new(), |v: UnmanagedVec<'id, bool>| v.free(alloc));
+    let mut node_dead =
+        LinearGuard::new(UnmanagedVec::new(), |v: UnmanagedVec<'id, bool>| v.free(alloc));
     node_dead.resize(alloc, n_count, false);
 
     // Process every region in the module.
-    let r_count = out.region_count();
     for r_idx in 0..r_count {
         let rid = RegionId(r_idx as u32);
         let region_nodes_range = out.region_node_ranges()[r_idx];
-        let mut new_nodes = LinearGuard::new(UnmanagedVec::new(), |v: UnmanagedVec<'id, NodeId>| v.free(alloc));
+        let region_tile = region_tiles.as_slice()[r_idx];
+        let mut new_nodes =
+            LinearGuard::new(UnmanagedVec::new(), |v: UnmanagedVec<'id, NodeId>| v.free(alloc));
         let mut region_changed = false;
 
-        // First scan: detect fusible chains terminating at `Reduce` or `Scan` inside `rid`.
-        let mut chains = LinearGuard::new(UnmanagedVec::new(), |v: UnmanagedVec<'id, FusibleChain>| v.free(alloc));
+        // First scan: detect fusible chains terminating at `Reduce` or `Scan` inside `rid`,
+        // and gate each chain with Welder's `SetConnect`/`Propagate` tile-traffic cost model.
+        let mut chains =
+            LinearGuard::new(UnmanagedVec::new(), |v: UnmanagedVec<'id, FusibleChain>| v.free(alloc));
         let node_len = region_nodes_range.len as usize;
         for pos in 0..node_len {
             let nid = out.node_pool.as_slice()[region_nodes_range.start as usize + pos];
             if node_dead.as_slice()[nid.index()] {
                 continue;
             }
-            if let Some(chain) =
+            if let Some(mut chain) =
                 try_match_chain(&out, rid, pos, nid, use_counts.as_slice(), node_dead.as_slice())
             {
-                for d in 0..chain.dead_count {
-                    node_dead.as_mut_slice()[chain.dead_nodes[d].index()] = true;
+                if chain_crosses_internal_event(&out, &chain) {
+                    continue;
+                }
+                let mut plan = build_chain_traffic_plan(&chain, region_tile);
+                let (selected_level, score) = select_best_mem_level(&mut plan, target);
+                if selected_level == MemLevel::Hbm || !score.profitable {
+                    stats.fusions_rejected_by_cost = stats.fusions_rejected_by_cost.saturating_add(1);
+                    continue;
+                }
+                chain.selected_level = selected_level;
+                chain.hbm_bytes_saved = score.hbm_bytes_saved;
+                for &dead_n in &chain.dead_nodes[..chain.dead_count] {
+                    node_dead.as_mut_slice()[dead_n.index()] = true;
                 }
                 chains.push(alloc, chain);
                 region_changed = true;
@@ -137,8 +706,9 @@ pub fn fuse_module<'id, A: Allocator>(
                 stats.dead_nodes_eliminated += 1;
                 continue;
             }
-            let matched = chains.as_slice().iter().find(|c| c.sink_node == nid).copied();
-            if let Some(chain) = matched {
+            let matched_idx = chains.as_slice().iter().position(|c| c.sink_node == nid);
+            if let Some(c_idx) = matched_idx {
+                let chain = chains.as_slice()[c_idx];
                 let stage_range =
                     out.push_fused_stages(alloc, &chain.stages[..chain.stage_count]);
                 let old_sink_out = out.node_outputs(nid)[0];
@@ -174,18 +744,27 @@ pub fn fuse_module<'id, A: Allocator>(
                 let new_val = fused_outs[0];
                 let new_state = fused_outs[1];
 
-                // Extend remap table to cover newly created values if needed.
+                // Extend remap tables to cover newly created values & nodes.
                 while val_remap.len() < out.val_count() {
                     val_remap.push(alloc, ValId(u32::MAX));
                 }
+                while node_remap.len() < out.node_count() {
+                    node_remap.push(alloc, NodeId(u32::MAX));
+                }
                 val_remap.as_mut_slice()[old_sink_out.index()] = new_val;
                 val_remap.as_mut_slice()[chain.out_state_old.index()] = new_state;
+                node_remap.as_mut_slice()[chain.sink_node.index()] = fused_nid;
+                for &dead_n in &chain.dead_nodes[..chain.dead_count] {
+                    node_remap.as_mut_slice()[dead_n.index()] = fused_nid;
+                }
 
                 // Total stages = upstream combinators (Map/Filter) + terminal sink (Reduce/Scan).
                 let total_stages = (chain.stage_count as u32) + 1;
                 stats.fused_stages += total_stages;
                 stats.loops_eliminated += total_stages.saturating_sub(1);
                 stats.pipelines_created += 1;
+                stats.hbm_bytes_saved = stats.hbm_bytes_saved.saturating_add(chain.hbm_bytes_saved);
+                stats.last_selected_level = Some(chain.selected_level);
 
                 new_nodes.push(alloc, fused_nid);
             } else {
@@ -197,13 +776,60 @@ pub fn fuse_module<'id, A: Allocator>(
         out.regions.column_mut::<2>()[r_idx] = new_range;
     }
 
-    // Apply value remappings across all nodes and region results if any fusion occurred.
+    // Apply value & event node remappings across all nodes and region results if any fusion occurred.
     if stats.pipelines_created > 0 {
         apply_val_remaps(&mut out, val_remap.as_slice());
+        apply_event_node_remaps(&mut out, node_remap.as_slice());
     }
 
     let verified = verify_module(&out, alloc).map_err(FuseError::Verify)?;
     Ok((LinearGuard::dismiss(out), verified, stats))
+}
+
+fn build_chain_traffic_plan(chain: &FusibleChain, region_tile: [u32; 3]) -> TileTrafficPlan {
+    let requires_shared = region_tile[0] > 1 || region_tile[1] > 1 || region_tile[2] > 1;
+    let stages = if region_tile[2] > 1 { 2u8 } else { 1u8 };
+    let mut plan = TileTrafficPlan::new(region_tile);
+    let total_elems = u64::from(chain.len);
+    for &(prod, cons, elem_bytes) in &chain.edges[..chain.edge_count] {
+        let _ = plan.add_edge(TileEdge::new(
+            prod,
+            cons,
+            elem_bytes,
+            total_elems,
+            stages,
+            requires_shared,
+        ));
+    }
+    plan
+}
+
+/// Returns `true` if any Cypress [`EventOp`] connects two nodes that both lie inside `chain`
+/// (preserving explicit cross-engine async synchronization boundaries).
+fn chain_crosses_internal_event(module: &HlirModule<'_>, chain: &FusibleChain) -> bool {
+    let ops = module.events.as_slice();
+    if ops.is_empty() {
+        return false;
+    }
+    let in_chain = |nid: NodeId| -> bool {
+        nid == chain.sink_node || chain.dead_nodes[..chain.dead_count].contains(&nid)
+    };
+    for &sig_op in ops {
+        if let EventOp::Signal { event, producer_node, .. } = sig_op {
+            if !in_chain(producer_node) {
+                continue;
+            }
+            for &wait_op in ops {
+                if let EventOp::Wait { event: we, consumer_node, .. } = wait_op
+                    && we == event
+                    && in_chain(consumer_node)
+                {
+                    return true;
+                }
+            }
+        }
+    }
+    false
 }
 
 fn try_match_chain(
@@ -227,6 +853,9 @@ fn try_match_chain(
     let mut rev_count = 0usize;
     let mut dead_nodes = [NodeId(0); MAX_FUSED_STAGES + 3];
     let mut dead_count = 0usize;
+    let mut rev_edges = [(NodeId(0), NodeId(0), 4u32); MAX_FUSED_STAGES + 3];
+    let mut rev_edge_count = 0usize;
+    let mut consumer_nid = sink_node;
 
     let region_nodes = module.region_nodes(region);
 
@@ -245,6 +874,11 @@ fn try_match_chain(
         }
         let prod_pos = region_nodes[..sink_pos].iter().position(|&n| n == prod_nid)?;
         let prod_kind = module.node_kind(prod_nid)?;
+        let stream_elem_bytes = match module.val_ty(cur_stream) {
+            Some(HlirTy::Stream { elem, .. }) => elem.byte_width(),
+            Some(HlirTy::ZippedStream { lhs, rhs, .. }) => lhs.byte_width() + rhs.byte_width(),
+            _ => 4,
+        };
 
         match prod_kind {
             NodeKind::Map { input, body_region } => {
@@ -261,6 +895,9 @@ fn try_match_chain(
                 rev_count += 1;
                 dead_nodes[dead_count] = prod_nid;
                 dead_count += 1;
+                rev_edges[rev_edge_count] = (prod_nid, consumer_nid, stream_elem_bytes);
+                rev_edge_count += 1;
+                consumer_nid = prod_nid;
                 cur_stream = input;
             }
             NodeKind::Filter { input, pred_region } => {
@@ -271,6 +908,9 @@ fn try_match_chain(
                 rev_count += 1;
                 dead_nodes[dead_count] = prod_nid;
                 dead_count += 1;
+                rev_edges[rev_edge_count] = (prod_nid, consumer_nid, stream_elem_bytes);
+                rev_edge_count += 1;
+                consumer_nid = prod_nid;
                 cur_stream = input;
             }
             NodeKind::Zip { lhs, rhs } => {
@@ -297,7 +937,7 @@ fn try_match_chain(
                 else {
                     return None;
                 };
-                let NodeKind::Source { buf: buf_b, len: len_b, state: s_b, .. } =
+                let NodeKind::Source { buf: buf_b, len: len_b, elem: elem_b, state: s_b } =
                     module.node_kind(rhs_n)?
                 else {
                     return None;
@@ -327,14 +967,23 @@ fn try_match_chain(
                 dead_nodes[dead_count] = rhs_n;
                 dead_count += 1;
 
+                rev_edges[rev_edge_count] = (prod_nid, consumer_nid, stream_elem_bytes);
+                rev_edge_count += 1;
+                rev_edges[rev_edge_count] = (lhs_n, prod_nid, elem_a.byte_width());
+                rev_edge_count += 1;
+                rev_edges[rev_edge_count] = (rhs_n, prod_nid, elem_b.byte_width());
+                rev_edge_count += 1;
+
                 let mut stages = [FusedStage::Map { region: RegionId(0) }; MAX_FUSED_STAGES];
-                for i in 0..rev_count {
-                    stages[i] = rev_stages[rev_count - 1 - i];
+                for (i, slot) in stages.iter_mut().take(rev_count).enumerate() {
+                    *slot = rev_stages[rev_count - 1 - i];
+                }
+                let mut edges = [(NodeId(0), NodeId(0), 4u32); MAX_FUSED_STAGES + 3];
+                for (i, slot) in edges.iter_mut().take(rev_edge_count).enumerate() {
+                    *slot = rev_edges[rev_edge_count - 1 - i];
                 }
                 return Some(FusibleChain {
                     sink_node,
-                    source_node: lhs_n,
-                    rhs_source_node: Some(rhs_n),
                     source_buf: buf_a,
                     rhs_buf: Some(buf_b),
                     len: len_a,
@@ -346,6 +995,10 @@ fn try_match_chain(
                     sink,
                     dead_nodes,
                     dead_count,
+                    edges,
+                    edge_count: rev_edge_count,
+                    selected_level: MemLevel::Hbm,
+                    hbm_bytes_saved: 0,
                 });
             }
             NodeKind::Source { buf, len, elem, state } => {
@@ -357,15 +1010,19 @@ fn try_match_chain(
                 }
                 dead_nodes[dead_count] = prod_nid;
                 dead_count += 1;
+                rev_edges[rev_edge_count] = (prod_nid, consumer_nid, elem.byte_width());
+                rev_edge_count += 1;
 
                 let mut stages = [FusedStage::Map { region: RegionId(0) }; MAX_FUSED_STAGES];
-                for i in 0..rev_count {
-                    stages[i] = rev_stages[rev_count - 1 - i];
+                for (i, slot) in stages.iter_mut().take(rev_count).enumerate() {
+                    *slot = rev_stages[rev_count - 1 - i];
+                }
+                let mut edges = [(NodeId(0), NodeId(0), 4u32); MAX_FUSED_STAGES + 3];
+                for (i, slot) in edges.iter_mut().take(rev_edge_count).enumerate() {
+                    *slot = rev_edges[rev_edge_count - 1 - i];
                 }
                 return Some(FusibleChain {
                     sink_node,
-                    source_node: prod_nid,
-                    rhs_source_node: None,
                     source_buf: buf,
                     rhs_buf: None,
                     len,
@@ -377,6 +1034,10 @@ fn try_match_chain(
                     sink,
                     dead_nodes,
                     dead_count,
+                    edges,
+                    edge_count: rev_edge_count,
+                    selected_level: MemLevel::Hbm,
+                    hbm_bytes_saved: 0,
                 });
             }
             _ => return None,
@@ -395,7 +1056,7 @@ fn state_used_between(
     for &nid in &region_nodes[from..to] {
         if let Some(kind) = module.node_kind(nid) {
             let mut found = false;
-            for_each_node_val(module, kind, |v| {
+            module.for_each_node_val(kind, |v| {
                 if v == state {
                     found = true;
                 }
@@ -410,7 +1071,7 @@ fn state_used_between(
 
 fn count_value_uses(module: &HlirModule<'_>, counts: &mut [u32]) {
     for &kind in module.node_kinds() {
-        for_each_node_val(module, kind, |v| {
+        module.for_each_node_val(kind, |v| {
             if let Some(c) = counts.get_mut(v.index()) {
                 *c = c.saturating_add(1);
             }
@@ -420,100 +1081,6 @@ fn count_value_uses(module: &HlirModule<'_>, counts: &mut [u32]) {
         for &rv in module.region_results(RegionId(r_idx as u32)) {
             if let Some(c) = counts.get_mut(rv.index()) {
                 *c = c.saturating_add(1);
-            }
-        }
-    }
-}
-
-fn for_each_node_val(module: &HlirModule<'_>, kind: NodeKind, mut f: impl FnMut(ValId)) {
-    match kind {
-        NodeKind::ConstI32(_)
-        | NodeKind::ConstU32(_)
-        | NodeKind::ConstI64(_)
-        | NodeKind::ConstF32(_)
-        | NodeKind::ConstBool(_)
-        | NodeKind::GpuThreadId { .. }
-        | NodeKind::GpuBuiltin { .. } => {}
-        NodeKind::Unary { arg, .. } => f(arg),
-        NodeKind::Binary { lhs, rhs, .. } => {
-            f(lhs);
-            f(rhs);
-        }
-        NodeKind::Select { cond, if_true, if_false } => {
-            f(cond);
-            f(if_true);
-            f(if_false);
-        }
-        NodeKind::Load { buf, idx, state } | NodeKind::SoaField { base: buf, idx, state, .. } => {
-            f(buf);
-            f(idx);
-            f(state);
-        }
-        NodeKind::Store { buf, idx, val, state } => {
-            f(buf);
-            f(idx);
-            f(val);
-            f(state);
-        }
-        NodeKind::Barrier { state } => f(state),
-        NodeKind::If { cond, inputs, .. } => {
-            f(cond);
-            for &v in module.val_slice(inputs) {
-                f(v);
-            }
-        }
-        NodeKind::Switch { scrutinee, inputs, .. } => {
-            f(scrutinee);
-            for &v in module.val_slice(inputs) {
-                f(v);
-            }
-        }
-        NodeKind::For { start, end, step, init_vals, .. } => {
-            f(start);
-            f(end);
-            f(step);
-            for &v in module.val_slice(init_vals) {
-                f(v);
-            }
-        }
-        NodeKind::While { init_vals, .. } => {
-            for &v in module.val_slice(init_vals) {
-                f(v);
-            }
-        }
-        NodeKind::Source { buf, state, .. } => {
-            f(buf);
-            f(state);
-        }
-        NodeKind::Map { input, .. }
-        | NodeKind::Filter { input, .. }
-        | NodeKind::Tile { input, .. } => f(input),
-        NodeKind::Zip { lhs, rhs } => {
-            f(lhs);
-            f(rhs);
-        }
-        NodeKind::Reduce { input, init, .. } => {
-            f(input);
-            f(init);
-        }
-        NodeKind::Scan { input, init, out_buf, .. } => {
-            f(input);
-            f(init);
-            f(out_buf);
-        }
-        NodeKind::FusedPipeline { source_buf, rhs_buf, state, sink, .. } => {
-            f(source_buf);
-            if let Some(rb) = rhs_buf {
-                f(rb);
-            }
-            f(state);
-            match sink {
-                FusedSink::Reduce { init, .. } => f(init),
-                FusedSink::Scan { init, out_buf, .. } => {
-                    f(init);
-                    f(out_buf);
-                }
-                FusedSink::Store { out_buf } => f(out_buf),
             }
         }
     }
@@ -650,6 +1217,33 @@ fn remap_val_pool_range(pool: &mut UnmanagedVec<'_, ValId>, range: RangeU32, rem
     }
 }
 
+#[inline]
+fn resolve_node(remap: &[NodeId], mut n: NodeId) -> NodeId {
+    for _ in 0..8 {
+        let Some(&next) = remap.get(n.index()) else {
+            break;
+        };
+        if next.0 == u32::MAX || next == n {
+            break;
+        }
+        n = next;
+    }
+    n
+}
+
+fn apply_event_node_remaps(module: &mut HlirModule<'_>, remap: &[NodeId]) {
+    for op in module.events.as_mut_slice() {
+        match op {
+            EventOp::Signal { producer_node, .. } => {
+                *producer_node = resolve_node(remap, *producer_node);
+            }
+            EventOp::Wait { consumer_node, .. } => {
+                *consumer_node = resolve_node(remap, *consumer_node);
+            }
+        }
+    }
+}
+
 fn clone_module<'id, A: Allocator>(
     src: &HlirModule<'id>,
     alloc: &BrandedAlloc<'id, A>,
@@ -680,5 +1274,9 @@ fn clone_module<'id, A: Allocator>(
     for &s in src.fused_stages.as_slice() {
         dst.fused_stages.push(alloc, s);
     }
+    for &ev in src.events.as_slice() {
+        dst.events.ops.push(alloc, ev);
+    }
+    dst.events.next_event = src.events.next_event;
     LinearGuard::dismiss(dst)
 }

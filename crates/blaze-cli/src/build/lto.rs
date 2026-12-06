@@ -1337,6 +1337,98 @@ pub(super) fn persist_public_toolchain_opt_record<D: blaze_core::Driver>(
     Ok(true)
 }
 
+/// Borrow-preserving wrapper for resolved export `BPG1` bytes (zero-copy pass-through when no
+/// stale remapping was needed, or re-encoded `BPG1` bytes when 2-tier stale matching remapped
+/// edited functions).
+pub(super) enum ResolvedBpg1<'pgo, 'a> {
+    Original(AVec<'pgo, u8>),
+    Resolved(AVec<'a, u8>),
+}
+
+impl ResolvedBpg1<'_, '_> {
+    #[inline]
+    pub(super) fn as_slice(&self) -> &[u8] {
+        match self {
+            ResolvedBpg1::Original(bytes) => bytes.as_slice(),
+            ResolvedBpg1::Resolved(bytes) => bytes.as_slice(),
+        }
+    }
+}
+
+/// Export PGO inputs resolved prior to whole-program ThinLTO:
+/// - `bpg1`: validated `BPG1` bytes (with 2-tier stale matching applied when stale hits occurred).
+/// - `stale_stats`: causal hit/miss counters from 2-tier stale resolution (Rule 23).
+/// - `bpg2_loaded`: whether a verified `BPG2` branch-entropy / value-specialization sidecar was
+///   loaded from CAS and rooted in `dep_typed_program`.
+pub(super) struct PreparedExportPgo<'pgo, 'a> {
+    pub(super) bpg1: Option<ResolvedBpg1<'pgo, 'a>>,
+    pub(super) stale_stats: blaze_lir::pgo::StaleMatchStats,
+    pub(super) bpg2_loaded: bool,
+}
+
+/// Loads and strictly validates any persisted `BPG2` sidecar alongside `BPG1` under `build_shape`
+/// (rooting its CAS keys in `dep_typed_program` and refusing corrupt bytes loudly, Rule 3), and
+/// applies 2-tier Wax/BOLT-style stale-profile matching to `persisted_pgo` against
+/// `current_identities`.
+pub(super) fn prepare_export_pgo<'pgo, 'a, D: blaze_core::Driver>(
+    lent: &blaze_cas::plain::Lent<D, crate::store::plain_place::StoreAlloc>,
+    build_shape: blaze_ids::ContentId,
+    persisted_pgo: Option<AVec<'pgo, u8>>,
+    current_identities: &[blaze_lir::pgo::BodyIdentity],
+    dep_typed_program: &mut AVec<'_, blaze_cas::Key>,
+    alloc: Alloc<'a>,
+    heap: &'static blaze_own::Heap,
+) -> Result<PreparedExportPgo<'pgo, 'a>, CliError> {
+    let bpg2_ptr = crate::pgo_store::bpg2_ptr_key(build_shape);
+    let bpg2_loaded = match crate::pgo_store::load_bpg2(lent, &bpg2_ptr, alloc) {
+        Ok(Some((bpg2_rec_key, _bpg2_bytes))) => {
+            dep_typed_program.push(bpg2_ptr);
+            dep_typed_program.push(bpg2_rec_key);
+            true
+        }
+        Ok(None) => false,
+        Err(why) => return Err(box_err(ExportCliError::Pgo(why), heap)),
+    };
+
+    let mut stale_stats = blaze_lir::pgo::StaleMatchStats::ZERO;
+    let bpg1 = match persisted_pgo {
+        Some(raw_bytes) => {
+            if current_identities.is_empty() {
+                let _ = blaze_lir::pgo::PgoSiteTable::decode(raw_bytes.as_slice(), alloc)
+                    .map_err(|why| {
+                        box_err(
+                            ExportCliError::Pgo(crate::pgo_store::PgoStoreError::Decode(why)),
+                            heap,
+                        )
+                    })?;
+                Some(ResolvedBpg1::Original(raw_bytes))
+            } else {
+                let (resolved_bytes, stats) = crate::pgo_store::resolve_bpg1_with_stale(
+                    raw_bytes.as_slice(),
+                    current_identities,
+                    blaze_lir::pgo::StaleMatchPolicy::DEFAULT,
+                    alloc,
+                )
+                .map_err(|why| {
+                    box_err(
+                        ExportCliError::Pgo(crate::pgo_store::PgoStoreError::Decode(why)),
+                        heap,
+                    )
+                })?;
+                stale_stats = stats;
+                if stats.total_stale_hits() > 0 {
+                    Some(ResolvedBpg1::Resolved(resolved_bytes))
+                } else {
+                    Some(ResolvedBpg1::Original(raw_bytes))
+                }
+            }
+        }
+        None => None,
+    };
+
+    Ok(PreparedExportPgo { bpg1, stale_stats, bpg2_loaded })
+}
+
 /// Outputs of whole-program all-crate ThinLTO + post-LTO extra walk ([`run_export_lto_phase`]).
 pub(super) struct ExportLtoPhaseOut {
     pub(super) lto_times: ExportLtoTimes,
@@ -1458,11 +1550,36 @@ pub(super) fn run_export_lto_phase<'a, 'f, 'p, 'n, 'uh, 'ut, D: blaze_core::Driv
         };
         row_call_sources.push(call_src);
     }
+    let mut current_pgo_identities: AVec<'_, blaze_lir::pgo::BodyIdentity> = Vec::with_capacity_in(
+        if persisted_pgo.is_some() { eligible_rows.len() } else { 0 },
+        heap.alloc(),
+    );
+    if persisted_pgo.is_some() {
+        for &row in eligible_rows.as_slice() {
+            let sym = walk.symbol(row).0;
+            current_pgo_identities.push(blaze_lir::pgo::BodyIdentity {
+                body: blaze_lir::body::BodyId(sym),
+                item_path_hash: sym,
+                cfg_shape_digest: [0u8; 32],
+            });
+        }
+    }
+    let prepared_pgo = prepare_export_pgo(
+        lent,
+        build_shape,
+        persisted_pgo,
+        current_pgo_identities.as_slice(),
+        dep_typed_program,
+        heap.alloc(),
+        heap,
+    )?;
+    drop(current_pgo_identities);
+    let _ = (prepared_pgo.stale_stats.total_stale_hits(), prepared_pgo.bpg2_loaded);
     let mut lto_opts = blaze_ladder::run::make_one::export_lto::ExportLtoOpts::for_export(isa);
-    lto_opts.tier_policy = select_export_tier_policy(opt_all, persisted_pgo.is_some());
+    lto_opts.tier_policy = select_export_tier_policy(opt_all, prepared_pgo.bpg1.is_some());
     lto_opts.machine = export_lto_machine(isa);
     let lto_machine_features = lto_opts.machine.features;
-    lto_opts.pgo_bytes = persisted_pgo.as_deref();
+    lto_opts.pgo_bytes = prepared_pgo.bpg1.as_ref().map(ResolvedBpg1::as_slice);
     let lto_runner = CliLtoRunner { cx, workers };
     let lto_progress = CliLtoProgress::new(
         watch,
@@ -1554,7 +1671,7 @@ pub(super) fn run_export_lto_phase<'a, 'f, 'p, 'n, 'uh, 'ut, D: blaze_core::Driv
     crate::check_cancelled()?;
     drop(row_call_sources);
     drop(eligible_rows);
-    drop(persisted_pgo);
+    drop(prepared_pgo);
     if let Some(cache_err) = lto_cache.take_error() {
         return Err(box_err(ExportCliError::LtoCache(cache_err), heap));
     }
@@ -1855,5 +1972,141 @@ mod tests {
         );
         bstd::test::assert_eq!(select_export_tier_policy(true, false), AotTierPolicy::OptAll);
         bstd::test::assert_eq!(select_export_tier_policy(true, true), AotTierPolicy::OptAll);
+    }
+
+    #[test]
+    fn prepare_export_pgo_resolves_stale_bpg1_loads_bpg2_and_refuses_corrupt() {
+        use blaze_cas::plain::{Liveness, Namespace, Settings as StoreSettings};
+        use blaze_core::FileName;
+        use blaze_core::sim::{Faults, Sim};
+        use blaze_emit::opt::bolt::BranchEntropyEntry;
+        use blaze_ids::ContentId;
+        use blaze_keyed::kind::ReservedTag;
+        use blaze_lir::body::BodyId;
+        use blaze_lir::pgo::{BodyIdentity, BodyWeight, PgoSiteTable};
+
+        use crate::store::plain_place::{Facts, config, open};
+
+        let heap = blaze_own::testing::heap();
+        let alloc = heap.alloc();
+        let sim = Sim::new(55, Faults::default());
+        let mut cfg = config(
+            FileName::new("store").expect("dir"),
+            &StoreSettings::default(),
+            Facts { boot: Some(1), nonce: 5 },
+            alloc,
+        );
+        cfg.liveness = Liveness::Reached;
+        let Ok(lent) = open(sim, cfg, alloc) else {
+            panic!("open store");
+        };
+
+        let shape = ContentId::of("lto prepare export pgo", b"demo");
+        let bpg2_ptr = crate::pgo_store::bpg2_ptr_key(shape);
+        let foo_v1 = BodyId([0x10; 32]);
+        let foo_v2 = BodyId([0x11; 32]);
+        let bar_exact = BodyId([0x20; 32]);
+        let sym_foo = [0xA1; 32];
+        let sym_bar = [0xB2; 32];
+        let shape_foo = [0x51; 32];
+        let shape_bar = [0x52; 32];
+
+        let Ok(Some((_, bpg2_rec))) = crate::pgo_store::save_bpg2(
+            &lent,
+            &bpg2_ptr,
+            &[BranchEntropyEntry {
+                body: foo_v2.0,
+                br_inst: 3,
+                taken: 500,
+                not_taken: 500,
+                mispredicts: 100,
+            }],
+            &[],
+            alloc,
+        ) else {
+            panic!("save bpg2");
+        };
+
+        let bpg1_table = PgoSiteTable::new_with_identities_in(
+            &[],
+            &[
+                BodyWeight { body: foo_v1, weight: 1000 },
+                BodyWeight { body: bar_exact, weight: 250 },
+            ],
+            &[],
+            &[
+                BodyIdentity {
+                    body: foo_v1,
+                    item_path_hash: sym_foo,
+                    cfg_shape_digest: shape_foo,
+                },
+                BodyIdentity {
+                    body: bar_exact,
+                    item_path_hash: sym_bar,
+                    cfg_shape_digest: shape_bar,
+                },
+            ],
+            1,
+            alloc,
+        );
+        let bpg1_bytes = bpg1_table.encode(alloc);
+
+        let current_ids = [
+            BodyIdentity {
+                body: foo_v2,
+                item_path_hash: sym_foo,
+                cfg_shape_digest: shape_foo,
+            },
+            BodyIdentity {
+                body: bar_exact,
+                item_path_hash: sym_bar,
+                cfg_shape_digest: shape_bar,
+            },
+        ];
+        let mut rooted: AVec<'_, blaze_cas::Key> = Vec::new_in(alloc);
+        let Ok(prepared) = prepare_export_pgo(
+            &lent,
+            shape,
+            Some(bpg1_bytes),
+            &current_ids,
+            &mut rooted,
+            alloc,
+            heap,
+        ) else {
+            panic!("prepare export pgo");
+        };
+
+        assert!(prepared.bpg2_loaded, "valid BPG2 sidecar must be loaded");
+        assert_eq!(rooted.as_slice(), &[bpg2_ptr, bpg2_rec]);
+        assert_eq!(prepared.stale_stats.exact_hits, 1);
+        assert_eq!(prepared.stale_stats.stale_shape_hits, 1);
+        let resolved_slice = prepared.bpg1.as_ref().expect("bpg1 present").as_slice();
+        let resolved_table = PgoSiteTable::decode(resolved_slice, alloc).expect("decode resolved");
+        assert_eq!(resolved_table.body_weight(foo_v2), 750, "edited foo decays to 75%");
+        assert_eq!(resolved_table.body_weight(bar_exact), 250, "exact bar stays 100%");
+
+        // Corrupt BPG1 must fail loudly.
+        let mut bad_bpg1 = Vec::new_in(alloc);
+        bad_bpg1.extend_from_slice(b"NOPE_CORRUPT");
+        assert!(
+            prepare_export_pgo(&lent, shape, Some(bad_bpg1), &current_ids, &mut rooted, alloc, heap)
+                .is_err(),
+            "corrupt BPG1 must fail loudly"
+        );
+
+        // Corrupt BPG2 sidecar in CAS must fail loudly rather than being silently ignored.
+        let corrupt_bpg2 = b"BPG2_CORRUPT_SIDECAR_BYTES_INVALID_DIGEST_0000000000000000";
+        let corrupt_key = blaze_cas::Key(ContentId::of("corrupt bpg2 lto test", corrupt_bpg2));
+        let tag = ReservedTag::Drive.tag();
+        let Ok(_) = lent.put(&corrupt_key, Namespace::LOCAL, tag, corrupt_bpg2) else {
+            panic!("put corrupt");
+        };
+        let Ok(_) = lent.point(tag, &bpg2_ptr, &corrupt_key) else {
+            panic!("point corrupt");
+        };
+        assert!(
+            prepare_export_pgo(&lent, shape, None, &current_ids, &mut rooted, alloc, heap).is_err(),
+            "corrupt BPG2 sidecar must fail loudly"
+        );
     }
 }

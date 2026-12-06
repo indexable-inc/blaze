@@ -2280,3 +2280,403 @@ fn vessel_blueprint_invariants_cpu_and_shader_ir() {
         assert!(wgsl_src.contains(sym), "vessel blueprint WGSL missing `{sym}`");
     }
 }
+
+#[test]
+fn dex_index_set_dps_out_and_dispatch_indexed_e2e() {
+    use crate::compute::{DpsOut, IndexSet, IxSlice, ProdIx, RangeIx, TiledIx};
+    use crate::cpu::{dispatch_indexed, dispatch_indexed_ix};
+
+    // 1. Bijective ordinal round-trip for RangeIx, ProdIx, and TiledIx.
+    type Outer = RangeIx<4>;
+    type Inner = ProdIx<RangeIx<2>, RangeIx<3>>;
+    type Space = TiledIx<Outer, Inner>;
+    assert_eq!(Outer::LEN, 4);
+    assert_eq!(Inner::LEN, 6);
+    assert_eq!(Space::LEN, 24);
+    assert_eq!(Outer::new(4), None);
+    assert_eq!(Space::from_ordinal(24), None);
+
+    for ord in 0..Space::LEN {
+        let ix = Space::from_ordinal(ord).expect("in-bounds ordinal");
+        assert_eq!(ix.to_ordinal(), ord);
+        assert_eq!(ix.flat_ordinal(), ord);
+    }
+
+    // 2. Undersized slice refused once at construction for both IxSlice and DpsOut.
+    let mut short = [0u32; 23];
+    assert!(IxSlice::<Space, u32>::new(&short).is_none());
+    assert!(DpsOut::<Space, u32>::new(&mut short).is_none());
+
+    // 3. `dispatch_indexed` fills write-once DpsOut and returns sealed read-only slice.
+    let mut backing = [0u32; 24];
+    let dps = DpsOut::<Space, u32>::new(&mut backing).expect("DpsOut fits");
+    let sealed = dispatch_indexed(dps, |ix| {
+        (ix.outer.get() as u32) * 100 + (ix.inner.first().get() as u32) * 10 + (ix.inner.second().get() as u32)
+    });
+    assert_eq!(sealed.len(), 24);
+    let view = IxSlice::<Space, u32>::new(sealed).expect("IxSlice wraps sealed DPS");
+    let probe = TiledIx::new(
+        RangeIx::<4>::new(2).unwrap(),
+        ProdIx::new(RangeIx::<2>::new(1).unwrap(), RangeIx::<3>::new(2).unwrap()),
+    );
+    assert_eq!(*view.get(probe), 212);
+    assert_eq!(view.get_copy(probe), 212);
+
+    // 4. `dispatch_indexed_ix` chains directly into a typed IxSlice.
+    let mut doubled = [0u32; 24];
+    let dps2 = DpsOut::<Space, u32>::new(&mut doubled).expect("DpsOut 2 fits");
+    let doubled_view = dispatch_indexed_ix(dps2, |ix| view.get_copy(ix) * 2);
+    assert_eq!(doubled_view.get_copy(probe), 424);
+}
+
+#[test]
+fn exo_rewrites_helion_bind_config_and_scheduled_gemm_bit_exact_e2e() {
+    use blaze_hw_probe::{HardwareProfile, MatrixUnit, MemKind, MemLevel, ProblemSpec, SynthGoal, synthesize_schedule};
+    use crate::cpu::execute_scheduled_gemm;
+    use crate::layout::{Layout, SpaceKind, Swizzle};
+    use crate::schedule::{
+        AxisBinding, ConfigSpace, LateConfig, LoopCursor, LoopNest, OptGoal, RewriteError,
+        Schedule, TargetModel, bind_config, verify_schedule,
+    };
+
+    // 1. Exo 2 LoopNest rewrites: split, valid reorder, loop-carried reorder refusal, fuse,
+    //    vectorize, bind, and bank-conflict / SRAM-checked stage_mem.
+    let mut nest = LoopNest::matmul_canonical(64, 64, 32).expect("canonical GEMM nest");
+    assert_eq!(nest.num_loops, 3);
+    let m_cur = nest.cursor_by_name("m").expect("m");
+    let n_cur = nest.cursor_by_name("n").expect("n");
+    let k_cur = nest.cursor_by_name("k").expect("k");
+
+    // Non-divisible split refused loudly.
+    assert_eq!(
+        nest.split(m_cur, 12, "m_o", "m_i"),
+        Err(RewriteError::NonDivisibleSplit { extent: 64, factor: 12 })
+    );
+
+    // Loop-carried dependency swaps across `k` refused loudly!
+    assert_eq!(
+        nest.reorder(n_cur, k_cur),
+        Err(RewriteError::LoopCarriedDependency { outer: n_cur, inner: k_cur })
+    );
+    assert_eq!(
+        nest.vectorize(k_cur, 4),
+        Err(RewriteError::LoopCarriedDependency { outer: k_cur, inner: k_cur })
+    );
+    assert_eq!(
+        nest.bind(k_cur, AxisBinding::BlockX),
+        Err(RewriteError::LoopCarriedDependency { outer: k_cur, inner: k_cur })
+    );
+
+    // Swapping independent parallel axes `m` and `n` succeeds cleanly.
+    nest.reorder(m_cur, n_cur).expect("independent m/n reorder succeeds");
+    assert_eq!(nest.get(LoopCursor(0)).unwrap().name, "n");
+    assert_eq!(nest.get(LoopCursor(1)).unwrap().name, "m");
+    nest.reorder(LoopCursor(0), LoopCursor(1)).expect("restore m/n order");
+
+    // Split `m` -> (`m_blk`, `m_thr`), bind hardware axes, vectorize inner axis, and fuse/unfuse.
+    let (m_blk, m_thr) = nest.split(LoopCursor(0), 32, "m_blk", "m_thr").expect("split m");
+    nest.bind(m_blk, AxisBinding::GridX).expect("bind GridX");
+    nest.bind(m_thr, AxisBinding::BlockX).expect("bind BlockX");
+    assert_eq!(
+        nest.bind(LoopCursor(2), AxisBinding::GridX),
+        Err(RewriteError::DuplicateAxisBinding(AxisBinding::GridX))
+    );
+    nest.vectorize(m_thr, 4).expect("vectorize m_thr by 4");
+
+    let n_idx = nest.cursor_by_name("n").expect("n after split");
+    let (n_blk, n_thr) = nest.split(n_idx, 32, "n_blk", "n_thr").expect("split n");
+    assert_eq!(
+        nest.fuse(m_blk, n_thr, "bad_non_adj"),
+        Err(RewriteError::NonAdjacentFuse { first: m_blk, second: n_thr })
+    );
+    let n_refused = nest.fuse(n_blk, n_thr, "n_fused").expect("fuse adjacent n_blk/n_thr");
+    assert_eq!(nest.get(n_refused).unwrap().extent, 64);
+
+    // stage_mem refuses bank-conflicting naive 32x32 shared tile and accepts XOR-swizzled tile.
+    let naive_a = Layout::row_major(32, 32).to_cute();
+    assert!(matches!(
+        nest.stage_mem("bad_a", SpaceKind::Shared, naive_a, 4, 1, &TargetModel::APPLE_M4),
+        Err(RewriteError::BankConflict(_))
+    ));
+    let swizzled_a = Layout::row_major(32, 32).with_swizzle(Swizzle::xor(5, 0, 5)).to_cute();
+    nest.stage_mem("tile_a", SpaceKind::Shared, swizzled_a, 4, 2, &TargetModel::APPLE_M4)
+        .expect("swizzled tile_a fits M4 SRAM without bank conflicts");
+    assert!(matches!(
+        nest.stage_mem("too_big", SpaceKind::Shared, swizzled_a, 4, 10, &TargetModel::APPLE_M4),
+        Err(RewriteError::SharedMemExceeded { .. })
+    ));
+
+    // 2. VerifiedSchedule CuTe + TvLayout + TileLang layout graph integration.
+    let sched = Schedule {
+        tile_m: 32,
+        tile_n: 32,
+        tile_k: 32,
+        elem_bytes: 4,
+        pipeline_stages: 2,
+        async_copy: false,
+        producer_warpgroups: 0,
+        consumer_warpgroups: 2,
+        vector_width: 4,
+        swizzle: Swizzle::xor(5, 0, 5),
+        goal: OptGoal::MaxThroughput,
+    };
+    let verified = verify_schedule(sched, &TargetModel::APPLE_M4).expect("verify_schedule M4");
+    assert_eq!(verified.tile_a_cute(), swizzled_a);
+    let tv = verified.tv_layout().expect("tv_layout");
+    assert_eq!(tv.num_threads() * tv.vals_per_thread(), 32 * 32);
+    let sol = verified.infer_tile_graph(&TargetModel::APPLE_M4).expect("infer_tile_graph");
+    assert_eq!(sol.layout(0), Some(swizzled_a));
+
+    // 3. Helion ConfigSpace::enumerate_valid + LateConfig::from_synthesized + bind_config.
+    let space = ConfigSpace::enumerate_valid(64, 64, 32, 4, OptGoal::MaxThroughput, &TargetModel::APPLE_M4);
+    assert!(!space.is_empty(), "M4 config space must contain valid schedules");
+    let best_cfg = space.best().expect("best config");
+    let bound = bind_config(&nest, best_cfg, &TargetModel::APPLE_M4).expect("bind_config M4");
+
+    // Verify `LateConfig::from_synthesized` directly bridges `blaze_hw_probe::synthesize_schedule`.
+    let mut prof = HardwareProfile {
+        levels: [None; blaze_hw_probe::MAX_MEM_LEVELS],
+        level_count: 0,
+        warp_lanes: 32,
+        max_threads_per_group: 1024,
+        max_regs_per_thread: 128,
+        has_async_dma: false,
+        has_warp_spec: false,
+        unified_memory: true,
+        launch_overhead_ns: 4_000,
+        matrix_unit: Some(MatrixUnit { tile_m: 8, tile_n: 8, tile_k: 8, peak_tflops: 16 }),
+        scalar_peak_gflops: 10_000,
+    };
+    prof.push_level(MemLevel {
+        kind: MemKind::SharedSram,
+        capacity_bytes: 32 * 1024,
+        bandwidth_gb_s: 2000,
+        latency_ns: 12,
+        bank_count: 32,
+        word_bytes: 4,
+        coalescing_bytes: 16,
+    })
+    .unwrap();
+    prof.push_level(MemLevel {
+        kind: MemKind::UnifiedDram,
+        capacity_bytes: 16 * 1024 * 1024 * 1024,
+        bandwidth_gb_s: 400,
+        latency_ns: 110,
+        bank_count: 0,
+        word_bytes: 4,
+        coalescing_bytes: 128,
+    })
+    .unwrap();
+    let synth = synthesize_schedule(
+        ProblemSpec { m: 128, n: 128, k: 64, elem_bytes: 4, goal: SynthGoal::MaxThroughput },
+        &prof,
+    )
+    .expect("synthesize_schedule on synthetic M4 profile");
+    let late_from_synth = LateConfig::from_synthesized(&synth, 4, OptGoal::MaxThroughput);
+    let bound_synth = bind_config(&nest, late_from_synth, &TargetModel::APPLE_M4)
+        .expect("bind_config accepts LateConfig::from_synthesized");
+
+    // 4. `execute_scheduled_gemm` matches reference `(i, j, k)` matmul BIT-FOR-BIT across both
+    //    tile-aligned (32x32x32) and odd non-multiple (19x23x37) dimensions!
+    for &(m, n, k, kernel_ref) in &[(32usize, 32usize, 32usize, &bound), (19, 23, 37, &bound_synth)] {
+        let mut a = Vec::with_capacity(m * k);
+        let mut b = Vec::with_capacity(k * n);
+        for idx in 0..(m * k) {
+            a.push(((idx * 17 + 3) % 29) as f32 * 0.125 - 1.5);
+        }
+        for idx in 0..(k * n) {
+            b.push(((idx * 13 + 7) % 23) as f32 * 0.25 - 2.0);
+        }
+        let mut c_ref = vec![0.0_f32; m * n];
+        for i in 0..m {
+            for j in 0..n {
+                let mut acc = 0.0_f32;
+                for kk in 0..k {
+                    acc += a[i * k + kk] * b[kk * n + j];
+                }
+                c_ref[i * n + j] = acc;
+            }
+        }
+        let mut c_sched = vec![0.0_f32; m * n];
+        execute_scheduled_gemm(kernel_ref, &a, &b, &mut c_sched, m, n, k)
+            .expect("execute_scheduled_gemm succeeds");
+        for idx in 0..(m * n) {
+            assert_eq!(
+                c_sched[idx].to_bits(),
+                c_ref[idx].to_bits(),
+                "bit-exact GEMM mismatch at ({m}x{n}x{k}) idx={idx}: got {} vs ref {}",
+                c_sched[idx],
+                c_ref[idx]
+            );
+        }
+    }
+}
+
+#[test]
+fn futhark_incremental_flattening_selection_and_oracle_parity_e2e() {
+    use crate::cpu::execute_flattened_reduce;
+    use crate::schedule::{FlattenVersion, FlattenedKernelSet, ScheduleError, TargetModel};
+    use crate::worklist::{AddF32, AddU32, MaxF32, MinF32};
+
+    let set = FlattenedKernelSet::build(4096, 8192, 4, &TargetModel::APPLE_M4)
+        .expect("FlattenedKernelSet::build M4");
+
+    // 1. Verify all 3 distinct Futhark flattening versions are selected for their exact regimes.
+    assert_eq!(
+        set.select_version(16, 256, &TargetModel::APPLE_M4),
+        Ok(FlattenVersion::IntraGroupShared)
+    );
+    assert_eq!(
+        set.select_version(2048, 16, &TargetModel::APPLE_M4),
+        Ok(FlattenVersion::SequentialInner)
+    );
+    assert_eq!(
+        set.select_version(8, 4096, &TargetModel::APPLE_M4),
+        Ok(FlattenVersion::FlatSegmented)
+    );
+    assert_eq!(
+        set.select_version(0, 64, &TargetModel::APPLE_M4),
+        Err(ScheduleError::ZeroTileDim)
+    );
+
+    // 2. Verify `execute_flattened_reduce` produces bit-exact identical results across all 3
+    //    versions for AddU32, MaxF32, MinF32, and exact integer-valued AddF32.
+    let (outer, inner) = (11usize, 37usize);
+    let mut in_u32 = Vec::with_capacity(outer * inner);
+    let mut in_max = Vec::with_capacity(outer * inner);
+    let mut in_min = Vec::with_capacity(outer * inner);
+    let mut in_f32 = Vec::with_capacity(outer * inner);
+    for o in 0..outer {
+        for i in 0..inner {
+            let v = ((o * 31 + i * 17 + 5) % 97) as u32;
+            in_u32.push(AddU32(v));
+            let fv = (v as f32) - 48.0;
+            in_max.push(MaxF32(fv));
+            in_min.push(MinF32(fv));
+            in_f32.push(AddF32(fv));
+        }
+    }
+
+    let versions = [
+        FlattenVersion::IntraGroupShared,
+        FlattenVersion::SequentialInner,
+        FlattenVersion::FlatSegmented,
+    ];
+    let mut out_u32 = [vec![AddU32(0); outer], vec![AddU32(0); outer], vec![AddU32(0); outer]];
+    let mut out_max = [vec![MaxF32(0.0); outer], vec![MaxF32(0.0); outer], vec![MaxF32(0.0); outer]];
+    let mut out_min = [vec![MinF32(0.0); outer], vec![MinF32(0.0); outer], vec![MinF32(0.0); outer]];
+    let mut out_f32 = [vec![AddF32(0.0); outer], vec![AddF32(0.0); outer], vec![AddF32(0.0); outer]];
+
+    for (vi, &ver) in versions.iter().enumerate() {
+        execute_flattened_reduce(ver, outer, inner, &in_u32, &mut out_u32[vi]).unwrap();
+        execute_flattened_reduce(ver, outer, inner, &in_max, &mut out_max[vi]).unwrap();
+        execute_flattened_reduce(ver, outer, inner, &in_min, &mut out_min[vi]).unwrap();
+        execute_flattened_reduce(ver, outer, inner, &in_f32, &mut out_f32[vi]).unwrap();
+    }
+
+    for vi in 1..3 {
+        assert_eq!(out_u32[vi], out_u32[0], "AddU32 mismatch for {:?}", versions[vi]);
+        assert_eq!(out_max[vi], out_max[0], "MaxF32 mismatch for {:?}", versions[vi]);
+        assert_eq!(out_min[vi], out_min[0], "MinF32 mismatch for {:?}", versions[vi]);
+        assert_eq!(out_f32[vi], out_f32[0], "AddF32 mismatch for {:?}", versions[vi]);
+    }
+}
+
+#[test]
+fn emit_lir_bound_kernel_verified_msl41_wgsl_spirv16_e2e() {
+    use blaze_gpu_emit::{SPIRV_MAGIC, SPIRV_VERSION_1_6};
+    use blaze_own::{BrandedAlloc, Inline, with_brand};
+    use crate::emit_lir::{GpuBackendTarget, compile_bound_kernel_verified};
+    use crate::layout::{Layout, SpaceKind, Swizzle};
+    use crate::schedule::{
+        AxisBinding, LateConfig, LoopNest, OptGoal, Schedule, TargetModel, bind_config,
+    };
+
+    let swizzle = Swizzle::xor(5, 0, 5);
+    let sched = Schedule {
+        tile_m: 32,
+        tile_n: 32,
+        tile_k: 32,
+        elem_bytes: 4,
+        pipeline_stages: 2,
+        async_copy: false,
+        producer_warpgroups: 0,
+        consumer_warpgroups: 1,
+        vector_width: 4,
+        swizzle,
+        goal: OptGoal::MaxThroughput,
+    };
+
+    let mut nest = LoopNest::matmul_canonical(64, 64, 32).expect("matmul nest");
+    let m_cur = nest.cursor_by_name("m").unwrap();
+    let (m_blk, m_thr) = nest.split(m_cur, 32, "m_blk", "m_thr").unwrap();
+    nest.bind(m_blk, AxisBinding::GridX).unwrap();
+    nest.bind(m_thr, AxisBinding::BlockX).unwrap();
+    let tile_a = Layout::row_major(32, 32).with_swizzle(swizzle).to_cute();
+    nest.stage_mem("tile_a", SpaceKind::Shared, tile_a, 4, 2, &TargetModel::APPLE_M4)
+        .unwrap();
+    let bound = bind_config(&nest, LateConfig::from_schedule(sched), &TargetModel::APPLE_M4)
+        .expect("bind_config");
+
+    // Compile twice with zero-heap `Inline` allocator to prove deterministic `GpuSafetyCert`
+    // and valid MSL 4.1 + WGSL + structurally validated SPIR-V 1.6 output!
+    let inline1 = Inline::<262_144>::new();
+    let cert1 = with_brand(|brand| {
+        let alloc = BrandedAlloc::new(&inline1, brand);
+        let compiled = compile_bound_kernel_verified(
+            &bound,
+            "blaze_tiled_gemm",
+            GpuBackendTarget::All,
+            &alloc,
+            &inline1,
+        )
+        .expect("compile_bound_kernel_verified(All) succeeds");
+
+        let cert = compiled.safety_cert;
+        assert_eq!(cert.uniform_barriers, 2, "both workgroup barriers verified uniform");
+        assert_eq!(cert.statically_bounded_loops, 1, "K-loop statically proven finite");
+        assert_eq!(cert.fuel_instrumented_loops, 0, "0% loop-fuel overhead");
+        assert!(cert.shared_memory_bytes >= 2048, "workgroup-shared A+B tiles accounted in cert");
+        assert_ne!(cert.digest, [0u8; 32], "BLAKE3 safety cert digest must be non-zero");
+
+        let msl = compiled.msl_str().expect("MSL present");
+        assert!(msl.contains("kernel void blaze_tiled_gemm("), "MSL missing entry:\n{msl}");
+        assert!(msl.contains("threadgroup_barrier("), "MSL missing workgroup barrier:\n{msl}");
+
+        let wgsl = compiled.wgsl_str().expect("WGSL present");
+        assert!(wgsl.contains("@compute @workgroup_size(128, 1, 1)"), "WGSL missing wg size:\n{wgsl}");
+        assert!(wgsl.contains("fn blaze_tiled_gemm("), "WGSL missing entry:\n{wgsl}");
+        assert!(wgsl.contains("workgroupBarrier();"), "WGSL missing barrier:\n{wgsl}");
+
+        let spv = compiled.spirv_words().expect("SPIR-V 1.6 words present");
+        assert!(spv.len() >= 5);
+        assert_eq!(spv[0], SPIRV_MAGIC);
+        assert_eq!(spv[1], SPIRV_VERSION_1_6);
+        let stats = compiled.spirv_stats.expect("SPIR-V structural/dominance stats present");
+        assert!(stats.function_count >= 1 && stats.loop_merges >= 1);
+
+        let ptx = compiled.ptx_str().expect("PTX 8.7 present");
+        assert!(ptx.contains(".entry blaze_tiled_gemm"), "PTX missing entry:\n{ptx}");
+
+        compiled.free(&alloc);
+        cert
+    });
+
+    let inline2 = Inline::<262_144>::new();
+    let cert2 = with_brand(|brand| {
+        let alloc = BrandedAlloc::new(&inline2, brand);
+        let compiled = compile_bound_kernel_verified(
+            &bound,
+            "blaze_tiled_gemm",
+            GpuBackendTarget::Msl41,
+            &alloc,
+            &inline2,
+        )
+        .expect("second compile succeeds");
+        let cert = compiled.safety_cert;
+        compiled.free(&alloc);
+        cert
+    });
+
+    assert_eq!(cert1, cert2, "GpuSafetyCert must be 100% deterministic across runs");
+}

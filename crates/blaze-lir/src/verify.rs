@@ -967,7 +967,7 @@ fn verify_gpu_convergence<A: Allocator>(
         }
     }
 
-    // Bounded monotone fixpoint (Rule 18): each value/block can rise at most twice (0 -> 1 -> 2).
+    // Bounded monotone RPO fixpoint (Rule 18): each value/block can rise at most twice (0 -> 1 -> 2).
     let max_rounds = (n_blocks + n_insts).saturating_mul(2).saturating_add(4);
     let mut work: Vec<u32, &A> = Vec::new_in(alloc);
     let mut visited: Vec<u32, &A> = Vec::with_capacity_in(n_blocks, alloc);
@@ -977,12 +977,9 @@ fn verify_gpu_convergence<A: Allocator>(
     for _ in 0..max_rounds {
         let mut changed = false;
 
-        // 1. Propagate value uniformities along SSA defs and CFG edge arguments.
-        for b in 0..n_blocks {
-            let b_u32 = b as u32;
-            if !cfg.is_reachable(b_u32) {
-                continue;
-            }
+        // 1. Propagate value uniformities along SSA defs and CFG edge arguments in RPO order.
+        for &b_u32 in &cfg.rpo {
+            let b = b_u32 as usize;
             let range = view.block(Block(b_u32));
             for at in range.start..range.end {
                 let op = view.op(at);
@@ -1030,13 +1027,23 @@ fn verify_gpu_convergence<A: Allocator>(
                 }
             }
             // Propagate edge argument uniformities into target block parameters.
+            // For `Br` / `Switch`, join with `branch_lvl` (not just `b_lvl`) so direct divergent
+            // branches to merge blocks taint target block parameters.
             let term = view.terminator(Block(b_u32));
+            let term_op = view.op(term);
             let b_lvl = blk_level[b];
+            let branch_lvl = if matches!(term_op, Op::Br | Op::Switch) {
+                let mut o = view.operands(term);
+                let cond = o.value();
+                val_level[cond.index()].max(b_lvl)
+            } else {
+                b_lvl
+            };
             edges(view, term, |edge| {
                 if let EdgeKind::Plain(args) = edge.kind {
                     let params = view.params(edge.to);
                     for (arg, param_at) in args.iter().zip(params) {
-                        let next = val_level[arg.index()].max(b_lvl);
+                        let next = val_level[arg.index()].max(branch_lvl);
                         if next > val_level[param_at] {
                             val_level[param_at] = next;
                             changed = true;
@@ -1045,44 +1052,45 @@ fn verify_gpu_convergence<A: Allocator>(
                 }
             });
             // 2. Propagate control-dependence divergence from non-uniform Br / Switch using postdom.
-            let term_op = view.op(term);
-            if matches!(term_op, Op::Br | Op::Switch) {
-                let mut o = view.operands(term);
-                let cond = o.value();
-                let branch_lvl = val_level[cond.index()].max(b_lvl);
-                if branch_lvl > UNIFORM {
-                    let ipdom = postdom.idom(b_u32);
-                    stamp = stamp.wrapping_add(1);
-                    if stamp == 0 {
-                        visited.fill(0);
-                        stamp = 1;
+            if matches!(term_op, Op::Br | Op::Switch) && branch_lvl > UNIFORM {
+                // If `b` itself or ANY successor of `b` cannot reach `virtual_exit` (exit-less
+                // loop/SCC), `postdom.idom(b)` ignores the non-terminating arm and would falsely
+                // treat the other branch as post-dominating `b`. Treat reconvergence as `NONE` so
+                // every block reachable from any successor is tainted with `branch_lvl`.
+                let has_non_terminating_succ = !postdom.is_reachable(b_u32)
+                    || cfg.succs(b_u32).iter().any(|&s| !postdom.is_reachable(s));
+                let ipdom = if has_non_terminating_succ { NONE } else { postdom.idom(b_u32) };
+
+                stamp = stamp.wrapping_add(1);
+                if stamp == 0 {
+                    visited.fill(0);
+                    stamp = 1;
+                }
+                work.clear();
+                for &succ in cfg.succs(b_u32) {
+                    if succ != ipdom && (succ as usize) < n_blocks && visited[succ as usize] != stamp {
+                        visited[succ as usize] = stamp;
+                        work.push(succ);
                     }
-                    work.clear();
-                    for &succ in cfg.succs(b_u32) {
-                        if succ != ipdom && (succ as usize) < n_blocks && visited[succ as usize] != stamp {
-                            visited[succ as usize] = stamp;
-                            work.push(succ);
+                }
+                while let Some(c) = work.pop() {
+                    if branch_lvl > blk_level[c as usize] {
+                        blk_level[c as usize] = branch_lvl;
+                        changed = true;
+                    }
+                    for &s in cfg.succs(c) {
+                        if s != ipdom && (s as usize) < n_blocks && visited[s as usize] != stamp {
+                            visited[s as usize] = stamp;
+                            work.push(s);
                         }
                     }
-                    while let Some(c) = work.pop() {
-                        if branch_lvl > blk_level[c as usize] {
-                            blk_level[c as usize] = branch_lvl;
+                }
+                // Block parameters at the reconvergence merge receive divergent values.
+                if (ipdom as usize) < n_blocks {
+                    for p in view.params(Block(ipdom)) {
+                        if branch_lvl > val_level[p] {
+                            val_level[p] = branch_lvl;
                             changed = true;
-                        }
-                        for &s in cfg.succs(c) {
-                            if s != ipdom && (s as usize) < n_blocks && visited[s as usize] != stamp {
-                                visited[s as usize] = stamp;
-                                work.push(s);
-                            }
-                        }
-                    }
-                    // Block parameters at the reconvergence merge receive divergent values.
-                    if (ipdom as usize) < n_blocks {
-                        for p in view.params(Block(ipdom)) {
-                            if branch_lvl > val_level[p] {
-                                val_level[p] = branch_lvl;
-                                changed = true;
-                            }
                         }
                     }
                 }

@@ -5,9 +5,11 @@
 //!   shading helper, and all three pipelined compute kernels (`rt_trace_restir_pass`,
 //!   `svgf_denoise_pass`, `xdr_present_pass`) are written ONCE in real, type-checked Rust
 //!   (`#[derive(gpu::Pod, gpu::ShaderStruct)]`, `#[gpu::helper]`, `#[gpu::kernel(threads = (8, 8), ir)]`).
-//! - `gpu::emit::emit_msl` compiles the Rust Shader IR directly to Metal 3.2 MSL, and
-//!   `gpu::diff::emit_msl_symbolic_grad` synthesizes exact GPU symbolic derivative functions
-//!   (`d_fresnel_scalar_d_cos_t`, `d_ggx_ndf_d_rough`, `grad_torus_field_sdf_p`) automatically.
+//! - `gpu::emit::emit_msl` compiles the Rust Shader IR directly to Metal 3.2 MSL,
+//!   `gpu::diff::emit_msl_symbolic_grad` synthesizes exact forward-mode derivatives
+//!   (`d_fresnel_scalar_d_cos_t`), and `gpu::diff::emit_msl_bwd_diff` synthesizes exact
+//!   reverse-mode VJP functions (`bwd_fresnel_scalar`, `bwd_fresnel_schlick`, `bwd_ggx_ndf`,
+//!   `bwd_torus_field_sdf`) automatically.
 //! - Compacted hardware BLASes (`build_compacted_triangle_blas`), 16-byte octahedral-normal vertices,
 //!   64-byte quaternion-rotated instances, triple-buffered zero-bubble per-frame rings, ReSTIR-style
 //!   Weighted Reservoir Sampling over 16 dynamic orbiting area lights, Cauchy RGB diamond dispersion,
@@ -31,7 +33,9 @@ use blaze_silicon::{
     MtlInstanceDescriptor, RtComputePass,
 };
 use core::f32::consts::{PI, TAU};
-use gpu::diff::{EvalVal, emit_msl_symbolic_grad, eval_symbolic_grad_fn};
+use gpu::diff::{
+    EvalVal, emit_msl_bwd_diff, emit_msl_symbolic_grad, eval_bwd_diff_fn, eval_symbolic_grad_fn,
+};
 use gpu::emit::{IrEntry, IrTy, ShaderModule, emit_msl};
 use gpu::prelude::*;
 use std::env;
@@ -392,8 +396,22 @@ pub fn linear_srgb_to_p3(c: Vec3) -> Vec3 {
 }
 
 // =============================================================================
-// 2b. CPU-Side Symbolic Derivative Wrappers (GPU side synthesized via emit_msl_symbolic_grad!)
+// 2b. CPU-Side Symbolic + Reverse-Mode AD Wrappers (GPU side synthesized via gpu::diff!)
 // =============================================================================
+
+#[allow(non_camel_case_types)]
+#[derive(Copy, Clone, Debug)]
+struct BwdGrad_ggx_ndf {
+    #[allow(dead_code)]
+    d_ndh: f32,
+    d_rough: f32,
+}
+
+#[allow(non_camel_case_types)]
+#[derive(Copy, Clone, Debug)]
+struct BwdGrad_torus_field_sdf {
+    d_p: Vec3,
+}
 
 fn d_fresnel_scalar_d_cos_t(cos_t: f32, f0: f32) -> f32 {
     eval_symbolic_grad_fn(
@@ -406,22 +424,30 @@ fn d_fresnel_scalar_d_cos_t(cos_t: f32, f0: f32) -> f32 {
     .unwrap_or(0.0)
 }
 
-fn d_ggx_ndf_d_rough(ndh: f32, rough: f32) -> f32 {
-    eval_symbolic_grad_fn(
+fn bwd_ggx_ndf(ndh: f32, rough: f32, d_out: f32) -> BwdGrad_ggx_ndf {
+    let grads = eval_bwd_diff_fn(
         &ggx_ndf::IR,
-        "rough",
         &[("ndh", EvalVal::F32(ndh)), ("rough", EvalVal::F32(rough))],
-    )
-    .ok()
-    .and_then(EvalVal::as_f32)
-    .unwrap_or(0.0)
+        EvalVal::F32(d_out),
+    );
+    match grads {
+        Ok(g) => BwdGrad_ggx_ndf {
+            d_ndh: g.get("ndh").and_then(EvalVal::as_f32).unwrap_or(0.0),
+            d_rough: g.get("rough").and_then(EvalVal::as_f32).unwrap_or(0.0),
+        },
+        Err(_) => BwdGrad_ggx_ndf { d_ndh: 0.0, d_rough: 0.0 },
+    }
 }
 
-fn grad_torus_field_sdf_p(p: Vec3) -> Vec3 {
-    eval_symbolic_grad_fn(&torus_field_sdf::IR, "p", &[("p", EvalVal::Vec3(p))])
-        .ok()
-        .and_then(EvalVal::as_vec3)
-        .unwrap_or(Vec3::splat(0.0))
+fn bwd_torus_field_sdf(p: Vec3, d_out: f32) -> BwdGrad_torus_field_sdf {
+    let grads =
+        eval_bwd_diff_fn(&torus_field_sdf::IR, &[("p", EvalVal::Vec3(p))], EvalVal::F32(d_out));
+    match grads {
+        Ok(g) => BwdGrad_torus_field_sdf {
+            d_p: g.get("p").and_then(EvalVal::as_vec3).unwrap_or(Vec3::splat(0.0)),
+        },
+        Err(_) => BwdGrad_torus_field_sdf { d_p: Vec3::splat(0.0) },
+    }
 }
 
 // =============================================================================
@@ -597,8 +623,8 @@ pub fn rt_trace_restir_pass(
                 let ndh_d: f32 = dot(n, h_d).clamp(0.0, 1.0);
                 let f0_s: f32 = (f0.x + f0.y + f0.z) * 0.33333334;
                 let df_dc: f32 = d_fresnel_scalar_d_cos_t(ndv_d, f0_s);
-                let dd_dr: f32 = d_ggx_ndf_d_rough(ndh_d, rough);
-                let sdf_g: Vec3 = grad_torus_field_sdf_p(p);
+                let dd_dr: f32 = bwd_ggx_ndf(ndh_d, rough, 1.0).d_rough;
+                let sdf_g: Vec3 = bwd_torus_field_sdf(p, 1.0).d_p;
                 let sdf_v: f32 = torus_field_sdf(p);
                 radiance += throughput * diff_vis_color(df_dc, dd_dr, sdf_g, sdf_v, mat_kind);
             }
@@ -1207,16 +1233,30 @@ fn run() -> Result<(), String> {
     emit_msl(&RT_SHADER_MODULE, &mut msl_src)
         .map_err(|e| format!("Rust -> MSL emission failed: {e}"))?;
 
-    let mut diff_msl = String::with_capacity(4 * 1024);
+    let mut diff_msl = String::with_capacity(8 * 1024);
     emit_msl_symbolic_grad(&fresnel_scalar::IR, "cos_t", &mut diff_msl)
         .map_err(|e| format!("emit_msl_symbolic_grad(fresnel_scalar) failed: {e}"))?;
     diff_msl.push('\n');
-    emit_msl_symbolic_grad(&ggx_ndf::IR, "rough", &mut diff_msl)
-        .map_err(|e| format!("emit_msl_symbolic_grad(ggx_ndf) failed: {e}"))?;
+    emit_msl_bwd_diff(&fresnel_scalar::IR, &mut diff_msl)
+        .map_err(|e| format!("emit_msl_bwd_diff(fresnel_scalar) failed: {e}"))?;
     diff_msl.push('\n');
-    emit_msl_symbolic_grad(&torus_field_sdf::IR, "p", &mut diff_msl)
-        .map_err(|e| format!("emit_msl_symbolic_grad(torus_field_sdf) failed: {e}"))?;
+    emit_msl_bwd_diff(&fresnel_schlick::IR, &mut diff_msl)
+        .map_err(|e| format!("emit_msl_bwd_diff(fresnel_schlick) failed: {e}"))?;
     diff_msl.push('\n');
+    emit_msl_bwd_diff(&ggx_ndf::IR, &mut diff_msl)
+        .map_err(|e| format!("emit_msl_bwd_diff(ggx_ndf) failed: {e}"))?;
+    diff_msl.push('\n');
+    emit_msl_bwd_diff(&torus_field_sdf::IR, &mut diff_msl)
+        .map_err(|e| format!("emit_msl_bwd_diff(torus_field_sdf) failed: {e}"))?;
+    diff_msl.push('\n');
+
+    // Verify CPU reverse-mode AD evaluator live against the multi-parameter PBR Fresnel shader IR.
+    let _fresnel_bwd_probe = eval_bwd_diff_fn(
+        &fresnel_schlick::IR,
+        &[("cos_t", EvalVal::F32(0.5)), ("f0", EvalVal::Vec3(vec3(0.98, 0.76, 0.34)))],
+        EvalVal::Vec3(vec3(0.2126, 0.7152, 0.0722)),
+    )
+    .map_err(|e| format!("eval_bwd_diff_fn(fresnel_schlick) failed: {e}"))?;
 
     let insert_at = msl_src
         .find("// workgroup_size")
@@ -1682,25 +1722,24 @@ fn run() -> Result<(), String> {
         }
 
         // Live 120 Hz inverse-rendering gradient descent on hero gold torus roughness
-        // using the exact symbolic derivative of `ggx_ndf` (`gpu::diff::eval_symbolic_grad_fn`)!
+        // using reverse-mode AD (`gpu::diff::eval_bwd_diff_fn` + `BwdGrads::accum_into_f32`)!
         if opt_active {
             let ndh_probe = 0.96_f32;
             let target_ndf = 2.65_f32;
             let cur_ndf = ggx_ndf(ndh_probe, hero_roughness);
             let err = cur_ndf - target_ndf;
             opt_loss = 0.5 * err * err;
-            let d_ndf_d_r = eval_symbolic_grad_fn(
+            let mut grad_loss = 0.0_f32;
+            if let Ok(grads) = eval_bwd_diff_fn(
                 &ggx_ndf::IR,
-                "rough",
                 &[
                     ("ndh", EvalVal::F32(ndh_probe)),
                     ("rough", EvalVal::F32(hero_roughness)),
                 ],
-            )
-            .ok()
-            .and_then(EvalVal::as_f32)
-            .unwrap_or(0.0);
-            let grad_loss = err * d_ndf_d_r;
+                EvalVal::F32(err),
+            ) {
+                grads.accum_into_f32("rough", &mut grad_loss);
+            }
             let step = (grad_loss * 0.0018).clamp(-0.0035, 0.0035);
             hero_roughness = (hero_roughness - step).clamp(0.048, 0.45);
         }
