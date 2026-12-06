@@ -1030,6 +1030,464 @@ fn paths_that_end_the_wrong_way_are_refused() {
     assert_eq!(split(body(false).view(), shape, TestHeap).err(), Some(CoroutineError::CancelledOnResume { block: 1 }));
 }
 
+/// Drives a split coroutine (`poll` + `drop`) end-to-end inside `crate::eval::run_calls_in` over
+/// a stack-allocated state slot of exact `(layout.size, layout.align)`, polling once for each
+/// `cx` in `contexts`, then calling `drop(state)`, and returning every poll's `(tag, val)` pair.
+fn eval_split_polls(split: &Split<TestHeap>, upvars: [u64; 2], contexts: &[u64]) -> Vec<(u64, u64)> {
+    use crate::eval::{Bodies, BodyId, Outcome, Val as EvalVal, run_calls_in};
+
+    const DRIVER_ID: BodyId = BodyId([0xd1; 32]);
+    const POLL_ID: BodyId = BodyId([0xd2; 32]);
+    const DROP_ID: BodyId = BodyId([0xd3; 32]);
+
+    struct SplitBodies<'a> {
+        poll: View<'a>,
+        drop: View<'a>,
+    }
+
+    impl Bodies for SplitBodies<'_> {
+        fn callee(&self, from: BodyId, reference: RefId) -> Option<(BodyId, View<'_>)> {
+            match (from, reference) {
+                (DRIVER_ID, RefId(0)) => Some((POLL_ID, self.poll)),
+                (DRIVER_ID, RefId(1)) => Some((DROP_ID, self.drop)),
+                _ => None,
+            }
+        }
+    }
+
+    let layout = &split.layout;
+    let mut b = Builder::<TestHeap, Full>::new_in(64, TestHeap);
+    let ret_params = vec![Param::of(Ty::I64); contexts.len() * 2];
+    let driver_sig = b.sig(Conv::C, Variadic::No, &[], &ret_params);
+    b.set_signature(driver_sig);
+    let poll_sig = b.sig(
+        Conv::C,
+        Variadic::No,
+        &[Param::of(Ty::PTR), Param::of(Ty::I64)],
+        &[Param::of(Ty::I64), Param::of(Ty::I64)],
+    );
+    let drop_sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::PTR)], &[]);
+    let poll_ref = b.reference(RefKind::Func, 0);
+    let drop_ref = b.reference(RefKind::Func, 1);
+    let state_slot = b.slot(layout.size, layout.align, SlotKind::Temp);
+    let entry = b.create_block(BlockKind::Normal);
+    b.begin(entry);
+    let state = b.slot_addr(state_slot);
+    let u0 = b.iconst(Ty::I64, u128::from(upvars[0]));
+    let u1 = b.iconst(Ty::I64, u128::from(upvars[1]));
+    b.store(Flags::NONE, u0, state, 0, MemAttrs::default());
+    b.store(Flags::NONE, u1, state, 8, MemAttrs::default());
+    let zero_tag = b.iconst(layout.tag_ty, 0);
+    b.store(Flags::NONE, zero_tag, state, layout.tag_offset as i32, MemAttrs::default());
+
+    let mut outs = Vec::with_capacity(contexts.len() * 2);
+    for &cx_val in contexts {
+        let cx = b.iconst(Ty::I64, u128::from(cx_val));
+        let res = b.call(Flags::NONE, poll_ref, poll_sig, &[state, cx]);
+        outs.push(b.project(res, 0));
+        outs.push(b.project(res, 1));
+    }
+    b.call(Flags::NONE, drop_ref, drop_sig, &[state]);
+    b.ret(&outs);
+
+    let driver = b.finish_checked().expect("eval driver is valid LIR");
+    let bodies = SplitBodies { poll: split.poll.view(), drop: split.drop.view() };
+    let outcome = run_calls_in(driver.view(), DRIVER_ID, &[], FUEL, &bodies, TestHeap)
+        .expect("blaze_lir::eval must run split poll/drop");
+    match outcome {
+        Outcome::Returned(vals) => {
+            assert_eq!(vals.len(), contexts.len() * 2);
+            vals.chunks_exact(2)
+                .map(|pair| match (pair[0], pair[1]) {
+                    (EvalVal::Int(tag), EvalVal::Int(val)) => (tag as u64, val as u64),
+                    other => panic!("expected (Int, Int) from poll, got {other:?}"),
+                })
+                .collect()
+        }
+        other => panic!("expected Outcome::Returned from split coroutine eval, got {other:?}"),
+    }
+}
+
+/// Returns the `(offset, offset + size)` byte range of saved SSA value `value` in `split.layout`.
+fn value_range_of(split: &Split<TestHeap>, value: Value) -> (u32, u32) {
+    let field = split
+        .layout
+        .fields
+        .iter()
+        .find(|f| f.what == Saved::Value(value))
+        .unwrap_or_else(|| panic!("{value} is not saved in StateLayout: {:?}", split.layout.fields));
+    assert_eq!(
+        field.offset % (1u32 << field.align),
+        0,
+        "{value} offset {} is misaligned for 2^{}",
+        field.offset,
+        field.align
+    );
+    (field.offset, field.offset + field.size)
+}
+
+/// Rule 23 causal test: a multi-suspend coroutine with 3 disjoint cross-suspend SSA values
+/// (`v0` across suspend 0, `v1` across suspend 1, `v2` across suspend 2) overlaps all three
+/// onto a single 8-byte state slot (`StateLayout.size == 32`), strictly smaller than naive
+/// uncolored packing (`Plant::NoOverlap`, `size == 48`), and evaluates bit-identically across
+/// every suspend/resume transition under `crate::eval`.
+#[test]
+fn disjoint_cross_suspend_values_share_frame_slot_and_eval_bit_exact() {
+    let mut b = Builder::<TestHeap, Full>::new_in(64, TestHeap);
+    own_sig(&mut b);
+    let [entry, r0, c0, r1, c1, r2, c2, unresumed] = [(); 8].map(|_| b.create_block(BlockKind::Normal));
+    b.begin(entry);
+    let (state, cx) = (b.param(Ty::PTR), b.param(Ty::I64));
+    let u0 = b.load(Ty::I64, Flags::NONE, state, 0, MemAttrs::default());
+    let v0 = b.binary(Op::Add, Flags::NONE, u0, cx);
+    let pending = b.iconst(Ty::I64, u128::from(PENDING));
+    b.suspend(0, r0, c0, &[pending, v0]);
+
+    b.begin(r0);
+    let k10 = b.iconst(Ty::I64, 10);
+    let t0 = b.binary(Op::Add, Flags::NONE, v0, k10);
+    let v1 = b.binary(Op::Add, Flags::NONE, t0, cx);
+    b.suspend(1, r1, c1, &[pending, v1]);
+
+    b.begin(r1);
+    let k100 = b.iconst(Ty::I64, 100);
+    let t1 = b.binary(Op::Add, Flags::NONE, v1, k100);
+    let v2 = b.binary(Op::Add, Flags::NONE, t1, cx);
+    b.suspend(2, r2, c2, &[pending, v2]);
+
+    b.begin(r2);
+    let u1 = b.load(Ty::I64, Flags::NONE, state, 8, MemAttrs::default());
+    let s0 = b.binary(Op::Add, Flags::NONE, v2, u1);
+    let out = b.binary(Op::Add, Flags::NONE, s0, cx);
+    let ready = b.iconst(Ty::I64, u128::from(READY));
+    b.ret(&[ready, out]);
+
+    b.begin(c0);
+    b.cancelled();
+    b.begin(c1);
+    b.cancelled();
+    b.begin(c2);
+    b.cancelled();
+    b.begin(unresumed);
+    b.cancelled();
+
+    let func = b.finish_checked().expect("disjoint multi-suspend coroutine is valid LIR");
+    let unresumed_blk = Block(func.block_starts.len() as u32 - 1);
+    let shape = Shape { state_param: STATE as u32, prefix_size: PREFIX, prefix_align: 3, unresumed: unresumed_blk };
+
+    let colored = split(func.view(), shape, TestHeap).expect("colored split succeeds");
+    let naive = split_planted(func.view(), shape, Plant::NoOverlap, TestHeap).expect("naive split succeeds");
+
+    // Causal assertion: graph coloring packs all 3 disjoint `i64` values into offset 16
+    // (16 prefix + 8 shared + 1 tag -> 32 bytes), strictly smaller than naive (16 + 24 + 1 -> 48).
+    assert_eq!(colored.layout.size, 32, "colored layout must pack 3 disjoint i64s into 32 bytes");
+    assert_eq!(naive.layout.size, 48, "naive uncolored layout must take 48 bytes");
+    assert!(
+        colored.layout.size < naive.layout.size,
+        "colored StateLayout.size ({}) must be strictly smaller than naive ({})",
+        colored.layout.size,
+        naive.layout.size
+    );
+    assert_eq!(value_range_of(&colored, v0), (16, 24));
+    assert_eq!(value_range_of(&colored, v1), (16, 24));
+    assert_eq!(value_range_of(&colored, v2), (16, 24));
+    assert_eq!((colored.layout.align, colored.layout.tag_offset, colored.layout.tag_ty), (3, 24, Ty::I8));
+
+    // End-to-end execution under `blaze_lir::eval` across all suspend/resume transitions + drop:
+    //   upvars = [5, 7], contexts = [1, 2, 3, 4]
+    //   poll 1: v0 = 5 + 1 = 6             -> (PENDING, 6)
+    //   poll 2: v1 = (6 + 10) + 2 = 18     -> (PENDING, 18)
+    //   poll 3: v2 = (18 + 100) + 3 = 121  -> (PENDING, 121)
+    //   poll 4: out = (121 + 7) + 4 = 132  -> (READY, 132)
+    let expected = vec![(PENDING, 6), (PENDING, 18), (PENDING, 121), (READY, 132)];
+    let got_colored = eval_split_polls(&colored, [5, 7], &[1, 2, 3, 4]);
+    let got_naive = eval_split_polls(&naive, [5, 7], &[1, 2, 3, 4]);
+    assert_eq!(got_colored, expected, "colored split must evaluate bit-identically across all polls");
+    assert_eq!(got_colored, got_naive, "colored and naive splits must agree under blaze_lir::eval");
+
+    if let Err(broke) = agree(func.view(), shape, &colored, [5, 7]) {
+        panic!("{broke}");
+    }
+}
+
+/// Interfering cross-suspend SSA values simultaneously live across the same suspend point
+/// NEVER alias the same byte range, while a non-interfering value in a later phase still reuses
+/// the dead value's offset cleanly.
+#[test]
+fn interfering_cross_suspend_values_never_alias_same_offset() {
+    let mut b = Builder::<TestHeap, Full>::new_in(64, TestHeap);
+    own_sig(&mut b);
+    let [entry, r0, c0, r1, c1, unresumed] = [(); 6].map(|_| b.create_block(BlockKind::Normal));
+    b.begin(entry);
+    let (state, cx) = (b.param(Ty::PTR), b.param(Ty::I64));
+    let u0 = b.load(Ty::I64, Flags::NONE, state, 0, MemAttrs::default());
+    let u1 = b.load(Ty::I64, Flags::NONE, state, 8, MemAttrs::default());
+    let v0 = b.binary(Op::Add, Flags::NONE, u0, cx);
+    let v1 = b.binary(Op::Add, Flags::NONE, u1, cx);
+    let pending = b.iconst(Ty::I64, u128::from(PENDING));
+    // Both `v0` and `v1` are live across suspend 0.
+    b.suspend(0, r0, c0, &[pending, v0]);
+
+    b.begin(r0);
+    // `v1`'s last use is here; `v0` stays live across suspend 1 alongside `v2`.
+    let sum01 = b.binary(Op::Add, Flags::NONE, v0, v1);
+    let v2 = b.binary(Op::Add, Flags::NONE, sum01, cx);
+    b.suspend(1, r1, c1, &[pending, v2]);
+
+    b.begin(r1);
+    let sum02 = b.binary(Op::Add, Flags::NONE, v0, v2);
+    let out = b.binary(Op::Add, Flags::NONE, sum02, cx);
+    let ready = b.iconst(Ty::I64, u128::from(READY));
+    b.ret(&[ready, out]);
+
+    b.begin(c0);
+    b.cancelled();
+    b.begin(c1);
+    b.cancelled();
+    b.begin(unresumed);
+    b.cancelled();
+
+    let func = b.finish_checked().expect("interfering coroutine is valid LIR");
+    let unresumed_blk = Block(func.block_starts.len() as u32 - 1);
+    let shape = Shape { state_param: STATE as u32, prefix_size: PREFIX, prefix_align: 3, unresumed: unresumed_blk };
+
+    let colored = split(func.view(), shape, TestHeap).expect("colored split succeeds");
+    let naive = split_planted(func.view(), shape, Plant::NoOverlap, TestHeap).expect("naive split succeeds");
+
+    let r_v0 = value_range_of(&colored, v0);
+    let r_v1 = value_range_of(&colored, v1);
+    let r_v2 = value_range_of(&colored, v2);
+    assert!(
+        r_v0.1 <= r_v1.0 || r_v1.1 <= r_v0.0,
+        "simultaneously live v0 {r_v0:?} and v1 {r_v1:?} across suspend 0 must not overlap"
+    );
+    assert!(
+        r_v0.1 <= r_v2.0 || r_v2.1 <= r_v0.0,
+        "simultaneously live v0 {r_v0:?} and v2 {r_v2:?} across suspend 1 must not overlap"
+    );
+    assert_eq!(r_v1, r_v2, "disjoint v1 and v2 should share a slot while avoiding live v0");
+    assert_eq!(colored.layout.size, 40, "16 prefix + 8 (v0) + 8 (v1/v2) + tag -> 40 bytes");
+    assert_eq!(naive.layout.size, 48, "naive uncolored layout takes 48 bytes");
+    assert!(colored.layout.size < naive.layout.size);
+
+    // upvars = [10, 20], contexts = [1, 2, 3]:
+    //   poll 1: v0 = 11, v1 = 21             -> (PENDING, 11)
+    //   poll 2: v2 = (11 + 21) + 2 = 34      -> (PENDING, 34)
+    //   poll 3: out = (11 + 34) + 3 = 48     -> (READY, 48)
+    let expected = vec![(PENDING, 11), (PENDING, 34), (READY, 48)];
+    let got_colored = eval_split_polls(&colored, [10, 20], &[1, 2, 3]);
+    let got_naive = eval_split_polls(&naive, [10, 20], &[1, 2, 3]);
+    assert_eq!(got_colored, expected);
+    assert_eq!(got_colored, got_naive);
+
+    if let Err(broke) = agree(func.view(), shape, &colored, [10, 20]) {
+        panic!("{broke}");
+    }
+}
+
+/// Edge-case soundness test for spill-at-def / reload-at-first-use interference:
+/// 1. Two values both spilled in `entry` before branching to disjoint suspend arms never alias.
+/// 2. A value `v1` defined in a resume block BEFORE `v0`'s first reload in that block never
+///    aliases `v0`, even though `v0` and `v1` are never live across the same suspend point.
+#[test]
+fn same_block_and_def_before_use_values_never_clobber_each_other() {
+    // Part 1: branch split from entry.
+    let mut b = Builder::<TestHeap, Full>::new_in(64, TestHeap);
+    own_sig(&mut b);
+    let [entry, left, r_left, c_left, right, r_right, c_right, unresumed] =
+        [(); 8].map(|_| b.create_block(BlockKind::Normal));
+    b.begin(entry);
+    let (state, cx) = (b.param(Ty::PTR), b.param(Ty::I64));
+    let u0 = b.load(Ty::I64, Flags::NONE, state, 0, MemAttrs::default());
+    let u1 = b.load(Ty::I64, Flags::NONE, state, 8, MemAttrs::default());
+    let k100 = b.iconst(Ty::I64, 100);
+    let v0 = b.binary(Op::Add, Flags::NONE, u1, cx);
+    let v1 = b.binary(Op::Add, Flags::NONE, u1, k100);
+    let zero = b.iconst(Ty::I64, 0);
+    let pending = b.iconst(Ty::I64, u128::from(PENDING));
+    let is_zero = b.icmp(IntCond::Eq, u0, zero);
+    b.br(Flags::NONE, is_zero, (left, &[]), (right, &[]));
+
+    b.begin(left);
+    b.suspend(0, r_left, c_left, &[pending, v0]);
+    b.begin(r_left);
+    let out_l = b.binary(Op::Add, Flags::NONE, v0, cx);
+    let ready_l = b.iconst(Ty::I64, u128::from(READY));
+    b.ret(&[ready_l, out_l]);
+    b.begin(c_left);
+    b.cancelled();
+
+    b.begin(right);
+    b.suspend(1, r_right, c_right, &[pending, v1]);
+    b.begin(r_right);
+    let out_r = b.binary(Op::Add, Flags::NONE, v1, cx);
+    let ready_r = b.iconst(Ty::I64, u128::from(READY));
+    b.ret(&[ready_r, out_r]);
+    b.begin(c_right);
+    b.cancelled();
+
+    b.begin(unresumed);
+    b.cancelled();
+
+    let func = b.finish_checked().expect("branch-split coroutine is valid LIR");
+    let shape = Shape {
+        state_param: STATE as u32,
+        prefix_size: PREFIX,
+        prefix_align: 3,
+        unresumed: Block(func.block_starts.len() as u32 - 1),
+    };
+    let split_branch = split(func.view(), shape, TestHeap).expect("branch-split splits");
+    let r_v0 = value_range_of(&split_branch, v0);
+    let r_v1 = value_range_of(&split_branch, v1);
+    assert!(
+        r_v0.1 <= r_v1.0 || r_v1.1 <= r_v0.0,
+        "entry-spilled v0 {r_v0:?} and v1 {r_v1:?} must not alias across branch arms"
+    );
+    assert_eq!(eval_split_polls(&split_branch, [0, 7], &[10, 20]), vec![(PENDING, 17), (READY, 37)]);
+    assert_eq!(eval_split_polls(&split_branch, [1, 7], &[10, 20]), vec![(PENDING, 107), (READY, 127)]);
+    if let Err(broke) = agree(func.view(), shape, &split_branch, [0, 7]) {
+        panic!("{broke}");
+    }
+    if let Err(broke) = agree(func.view(), shape, &split_branch, [1, 7]) {
+        panic!("{broke}");
+    }
+
+    // Part 2: `v1` defined in `r0` before `v0`'s first reload in `r0`.
+    let mut b2 = Builder::<TestHeap, Full>::new_in(64, TestHeap);
+    own_sig(&mut b2);
+    let [e2, r0, c0, r1, c1, un2] = [(); 6].map(|_| b2.create_block(BlockKind::Normal));
+    b2.begin(e2);
+    let (s2, cx2) = (b2.param(Ty::PTR), b2.param(Ty::I64));
+    let u0_2 = b2.load(Ty::I64, Flags::NONE, s2, 0, MemAttrs::default());
+    let w0 = b2.binary(Op::Add, Flags::NONE, u0_2, cx2);
+    let p2 = b2.iconst(Ty::I64, u128::from(PENDING));
+    b2.suspend(0, r0, c0, &[p2, w0]);
+
+    b2.begin(r0);
+    let k100_2 = b2.iconst(Ty::I64, 100);
+    let w1 = b2.binary(Op::Add, Flags::NONE, cx2, k100_2);
+    let sum = b2.binary(Op::Add, Flags::NONE, w0, w1);
+    b2.suspend(1, r1, c1, &[p2, sum]);
+
+    b2.begin(r1);
+    let out2 = b2.binary(Op::Add, Flags::NONE, w1, cx2);
+    let rdy2 = b2.iconst(Ty::I64, u128::from(READY));
+    b2.ret(&[rdy2, out2]);
+
+    b2.begin(c0);
+    b2.cancelled();
+    b2.begin(c1);
+    b2.cancelled();
+    b2.begin(un2);
+    b2.cancelled();
+
+    let func2 = b2.finish_checked().expect("def-before-use coroutine is valid LIR");
+    let shape2 = Shape {
+        state_param: STATE as u32,
+        prefix_size: PREFIX,
+        prefix_align: 3,
+        unresumed: Block(func2.block_starts.len() as u32 - 1),
+    };
+    let split2 = split(func2.view(), shape2, TestHeap).expect("def-before-use splits");
+    let r_w0 = value_range_of(&split2, w0);
+    let r_w1 = value_range_of(&split2, w1);
+    assert!(
+        r_w0.1 <= r_w1.0 || r_w1.1 <= r_w0.0,
+        "w1 {r_w1:?} spilled before w0 {r_w0:?} is first reloaded in r0 must not alias w0"
+    );
+    // upvars = [5, 0], contexts = [1, 2, 3]:
+    //   poll 1: w0 = 5 + 1 = 6             -> (PENDING, 6)
+    //   poll 2: w1 = 2 + 100 = 102, sum = 6 + 102 = 108 -> (PENDING, 108)
+    //   poll 3: out = 102 + 3 = 105        -> (READY, 105)
+    assert_eq!(
+        eval_split_polls(&split2, [5, 0], &[1, 2, 3]),
+        vec![(PENDING, 6), (PENDING, 108), (READY, 105)]
+    );
+    if let Err(broke) = agree(func2.view(), shape2, &split2, [5, 0]) {
+        panic!("{broke}");
+    }
+}
+
+/// Mixed-type disjoint cross-suspend values (`i64`, then `i32` + `i1`, then `i64`) reuse the same
+/// aligned 8-byte window, preserve alignment and type safety, shrink `StateLayout.size` strictly
+/// below naive uncolored packing, and evaluate bit-identically under `crate::eval`.
+#[test]
+fn mixed_type_disjoint_values_preserve_alignment_and_eval_bit_exact() {
+    let mut b = Builder::<TestHeap, Full>::new_in(64, TestHeap);
+    own_sig(&mut b);
+    let [entry, r0, c0, r1, c1, r2, c2, unresumed] = [(); 8].map(|_| b.create_block(BlockKind::Normal));
+    b.begin(entry);
+    let (state, cx) = (b.param(Ty::PTR), b.param(Ty::I64));
+    let u0 = b.load(Ty::I64, Flags::NONE, state, 0, MemAttrs::default());
+    let v_i64 = b.binary(Op::Add, Flags::NONE, u0, cx);
+    let pending = b.iconst(Ty::I64, u128::from(PENDING));
+    b.suspend(0, r0, c0, &[pending, v_i64]);
+
+    b.begin(r0);
+    let v_i32 = b.convert(Op::Trunc, Flags::NONE, Ty::I32, v_i64);
+    let k2 = b.iconst(Ty::I64, 2);
+    let v_i1 = b.icmp(IntCond::Eq, cx, k2);
+    let shown = b.convert(Op::Zext, Flags::NONE, Ty::I64, v_i32);
+    b.suspend(1, r1, c1, &[pending, shown]);
+
+    b.begin(r1);
+    let ext32 = b.convert(Op::Zext, Flags::NONE, Ty::I64, v_i32);
+    let ext1 = b.convert(Op::Zext, Flags::NONE, Ty::I64, v_i1);
+    let sum = b.binary(Op::Add, Flags::NONE, ext32, ext1);
+    let v_i64_b = b.binary(Op::Add, Flags::NONE, sum, cx);
+    b.suspend(2, r2, c2, &[pending, v_i64_b]);
+
+    b.begin(r2);
+    let out = b.binary(Op::Add, Flags::NONE, v_i64_b, cx);
+    let ready = b.iconst(Ty::I64, u128::from(READY));
+    b.ret(&[ready, out]);
+
+    b.begin(c0);
+    b.cancelled();
+    b.begin(c1);
+    b.cancelled();
+    b.begin(c2);
+    b.cancelled();
+    b.begin(unresumed);
+    b.cancelled();
+
+    let func = b.finish_checked().expect("mixed-type coroutine is valid LIR");
+    let shape = Shape {
+        state_param: STATE as u32,
+        prefix_size: PREFIX,
+        prefix_align: 3,
+        unresumed: Block(func.block_starts.len() as u32 - 1),
+    };
+    let colored = split(func.view(), shape, TestHeap).expect("mixed-type colored split succeeds");
+    let naive = split_planted(func.view(), shape, Plant::NoOverlap, TestHeap).expect("mixed-type naive split succeeds");
+
+    let r_a = value_range_of(&colored, v_i64);
+    let r_32 = value_range_of(&colored, v_i32);
+    let r_1 = value_range_of(&colored, v_i1);
+    let r_b = value_range_of(&colored, v_i64_b);
+    assert_eq!(r_a, (16, 24));
+    assert_eq!(r_b, (16, 24));
+    assert_eq!(r_32, (16, 20));
+    assert_eq!(r_1, (20, 21));
+    assert_eq!(colored.layout.size, 32);
+    assert_eq!(naive.layout.size, 40);
+    assert!(colored.layout.size < naive.layout.size);
+
+    // upvars = [100, 0], contexts = [1, 2, 3, 4]:
+    //   poll 1: v_i64 = 101                           -> (PENDING, 101)
+    //   poll 2: v_i32 = 101, v_i1 = (2 == 2) = 1      -> (PENDING, 101)
+    //   poll 3: v_i64_b = (101 + 1) + 3 = 105         -> (PENDING, 105)
+    //   poll 4: out = 105 + 4 = 109                   -> (READY, 109)
+    let expected = vec![(PENDING, 101), (PENDING, 101), (PENDING, 105), (READY, 109)];
+    let got_colored = eval_split_polls(&colored, [100, 0], &[1, 2, 3, 4]);
+    let got_naive = eval_split_polls(&naive, [100, 0], &[1, 2, 3, 4]);
+    assert_eq!(got_colored, expected);
+    assert_eq!(got_colored, got_naive);
+    if let Err(broke) = agree(func.view(), shape, &colored, [100, 0]) {
+        panic!("{broke}");
+    }
+}
+
 /// A panic inside a poll (ASYNC.md D-A5), on this file's interpreter.
 #[path = "coroutine_unwind_tests.rs"]
 mod unwind;

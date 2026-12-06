@@ -221,7 +221,7 @@ pub use opt::{
     emit_opt_record_for_machine_with_abi, emit_opt_record_measured, emit_opt_record_measured_routed,
     emit_opt_record_routed, emit_opt_record_with_profile, emit_sota_sfi_a64,
 };
-pub use tier::Reference;
+pub use tier::{FastTier, Reference};
 pub use asm::AsmToken;
 
 pub use record::{Named, Names, Outside, RecordEmitError, emit_record};

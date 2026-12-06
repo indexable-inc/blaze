@@ -39,6 +39,12 @@ use blaze_silicon::ane::{
 use blaze_silicon::fp16::{f16_to_f32, f32_to_f16};
 use blaze_silicon::metal::MetalDevice;
 use blaze_silicon::probe_live::{LiveMetalProbeReport, probe_metal_gpu};
+use gpu::layout::{
+    LayoutConstraintKind, LayoutEdgeKind, LayoutGraph, LayoutNode, SpaceKind, infer_tile_layouts,
+};
+use gpu::schedule::{
+    FlattenedKernelSet, LateConfig, LoopNest, OptGoal, TargetModel, bind_config,
+};
 use std::io::Write as _;
 use std::process::ExitCode;
 use std::time::Instant;
@@ -2294,6 +2300,66 @@ fn run_all() -> Result<(), String> {
         .map_err(|e| format!("synthesize_schedule(4096x4096x4096 FP16) failed: {e}"))?;
     let has_na_unit = probe.profile.neural_accelerator().is_some();
 
+    // Wire Helion LateConfig + TileLang infer_tile_layouts + bind_config + Futhark FlattenedKernelSet
+    // directly over the live-probed Metal `SynthesizedSchedule`.
+    let live_target = TargetModel {
+        shared_mem_bytes: (dev.max_threadgroup_memory_bytes as u32)
+            .max(na_4096_sched.shared_bytes_used.min(u64::from(u32::MAX)) as u32)
+            .max(TargetModel::APPLE_M4.shared_mem_bytes),
+        max_threads_per_group: (dev.max_threads_per_threadgroup as u32)
+            .max(TargetModel::APPLE_M4.max_threads_per_group),
+        ..TargetModel::APPLE_M4
+    };
+    let late_cfg_4096 = LateConfig::from_synthesized(&na_4096_sched, 2, OptGoal::MaxThroughput);
+    let gemm_nest_4096 = LoopNest::matmul_canonical(4096, 4096, 4096)
+        .map_err(|e| format!("LoopNest::matmul_canonical(4096) failed: {e:?}"))?;
+    let bound_4096 = bind_config(&gemm_nest_4096, late_cfg_4096, &live_target)
+        .map_err(|e| format!("Helion bind_config(4096) failed: {e:?}"))?;
+    let mut layout_graph_4096 = LayoutGraph::new();
+    let n_a = layout_graph_4096
+        .add_node(LayoutNode {
+            rows: late_cfg_4096.tile_m,
+            cols: late_cfg_4096.tile_k,
+            elem_bytes: 2,
+            space: SpaceKind::Shared,
+            constraint: LayoutConstraintKind::Strict(bound_4096.tile_a()),
+        })
+        .map_err(|e| format!("LayoutGraph add_node A failed: {e:?}"))?;
+    let n_b = layout_graph_4096
+        .add_node(LayoutNode {
+            rows: late_cfg_4096.tile_n,
+            cols: late_cfg_4096.tile_k,
+            elem_bytes: 2,
+            space: SpaceKind::Shared,
+            constraint: LayoutConstraintKind::Strict(bound_4096.tile_b()),
+        })
+        .map_err(|e| format!("LayoutGraph add_node B failed: {e:?}"))?;
+    let n_c = layout_graph_4096
+        .add_node(LayoutNode {
+            rows: late_cfg_4096.tile_m,
+            cols: late_cfg_4096.tile_n,
+            elem_bytes: 2,
+            space: SpaceKind::Global,
+            constraint: LayoutConstraintKind::Free,
+        })
+        .map_err(|e| format!("LayoutGraph add_node C failed: {e:?}"))?;
+    layout_graph_4096
+        .add_edge(n_a, n_c, LayoutEdgeKind::MatMulA)
+        .map_err(|e| format!("LayoutGraph add_edge A failed: {e:?}"))?;
+    layout_graph_4096
+        .add_edge(n_b, n_c, LayoutEdgeKind::MatMulB)
+        .map_err(|e| format!("LayoutGraph add_edge B failed: {e:?}"))?;
+    let inferred_4096 = infer_tile_layouts(&layout_graph_4096, &live_target)
+        .map_err(|e| format!("TileLang infer_tile_layouts(4096) failed: {e:?}"))?;
+    let flat_set_4096 = FlattenedKernelSet::build(4096, 4096, 2, &live_target)
+        .map_err(|e| format!("FlattenedKernelSet::build(4096) failed: {e:?}"))?;
+    let flat_fa_ver = flat_set_4096
+        .select_version(16, 4096, &live_target)
+        .map_err(|e| format!("FlattenedKernelSet::select_version(16, 4096) failed: {e:?}"))?;
+    let flat_small_ver = flat_set_4096
+        .select_version(2048, 16, &live_target)
+        .map_err(|e| format!("FlattenedKernelSet::select_version(2048, 16) failed: {e:?}"))?;
+
     {
         let mut out = std::io::stdout().lock();
         drop(writeln!(
@@ -2332,6 +2398,17 @@ fn run_all() -> Result<(), String> {
             na_4096_sched.l2_swizzle_group_m,
             na_4096_sched.use_neural_accelerator,
             has_na_unit,
+        ));
+        drop(writeln!(
+            out,
+            "Unified PL Bind: bound_wg={:?} sram={} B tv={}x{} | TileLang_nodes={} | Futhark(FA={:?}, decode={:?})",
+            bound_4096.workgroup_size(),
+            bound_4096.shared_bytes_used(),
+            bound_4096.tv_layout().num_threads(),
+            bound_4096.tv_layout().vals_per_thread(),
+            inferred_4096.num_nodes,
+            flat_fa_ver,
+            flat_small_ver,
         ));
         drop(writeln!(
             out,

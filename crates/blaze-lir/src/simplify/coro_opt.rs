@@ -9,8 +9,11 @@
 //!      (non-void, non-entry-parameter, non-rematerializable constant) is live across suspend `s`
 //!      iff its definition dominates `s`'s block and some use of it is reachable from `s`'s resume
 //!      or cancel target without re-entering its defining block.
-//!    - Constructs the exact interference graph between cross-suspend values (edge `(u, v)` iff
-//!      some suspend `s` has both `u` and `v` simultaneously live across `s`).
+//!    - Constructs the exact spill-slot interference graph between cross-suspend values matching
+//!      [`crate::coroutine`]'s spill-at-def / reload-at-first-use lowering: edge `(u, v)` whenever
+//!      both share a defining block, one is live-out of the other's defining block (which strictly
+//!      subsumes simultaneous liveness across any `Op::Suspend`), or one is spilled in a block
+//!      before the other's first reload in that block.
 //!    - Greedily packs non-conflicting values into overlapping byte ranges ordered by descending
 //!      `(align, size)` then ascending instruction index (deterministic, Rule 25), reporting both
 //!      `naive_bytes` and `colored_bytes`.
@@ -253,8 +256,407 @@ fn reachable_from<A: Allocator + Copy>(
     seen
 }
 
-/// Computes exact per-`Op::Suspend` liveness, builds the cross-suspend interference graph, and
-/// greedily packs non-conflicting values into overlapping frame byte offsets.
+/// Whether `op`'s cross-suspend spill is emitted at the head of its defining block (before any
+/// non-param instruction in that block) rather than immediately after the instruction itself.
+#[inline]
+fn is_head_spilled(op: Op) -> bool {
+    matches!(op, Op::Param | Op::Invoke | Op::InvokeIndirect | Op::AsmBr)
+}
+
+/// Records a symmetric interference edge between saved-value ordinals `a` and `b`.
+#[inline]
+fn set_conflict(conflicts: &mut [u64], rw: usize, a: usize, b: usize) {
+    if a == b {
+        return;
+    }
+    if let Some(w) = conflicts.get_mut(a * rw + b / 64) {
+        *w |= 1u64 << (b % 64);
+    }
+    if let Some(w) = conflicts.get_mut(b * rw + a / 64) {
+        *w |= 1u64 << (a % 64);
+    }
+}
+
+/// Shared exact spill-slot interference coloring engine for a set of cross-suspend SSA values
+/// `saved_insts`.
+///
+/// Models the exact store/load positions emitted by [`crate::coroutine`]:
+/// - A saved value `u` is spilled once at its definition point (`head` of `def_block(u)` for
+///   `Param`/`Invoke`/`InvokeIndirect`/`AsmBr`, else immediately after `u`) and is always live-out
+///   of `def_block(u)`.
+/// - `u` is reloaded once per non-defining block `b != def_block(u)` that uses `u`, immediately
+///   before the FIRST instruction in `b` that uses `u`.
+///
+/// Therefore two distinct saved values `u` and `v` interfere iff:
+/// 1. `def_block(u) == def_block(v)` (both live-out of their defining block when spilled), OR
+/// 2. `u` is live-out of `def_block(v)` (reaches a non-def-block use without re-entering
+///    `def_block(u)`), OR
+/// 3. `u` has its first use in `b = def_block(v)` AFTER `v`'s spill point (`v` is head-spilled in
+///    `b`, or `v_inst < first_use_inst(u, b)`), OR symmetrically with `u` and `v` swapped.
+///
+/// This strictly subsumes simultaneous liveness across any `Op::Suspend` AND prevents clobbering
+/// between def and first reload across branches or within a block, while still allowing sequential
+/// suspend phases (e.g. `v1 = v0 + k` where `fetch(v0)` precedes `spill(v1)`) to share one slot.
+#[allow(clippy::too_many_arguments)]
+fn color_saved_values<A: Allocator + Copy>(
+    view: &View<'_>,
+    dom: &CfgAnalysis<A>,
+    block_of: &[u32],
+    saved_insts: &[u32],
+    prefix_bytes: u32,
+    prefix_align: u32,
+    can_sync_complete: bool,
+    alloc: A,
+) -> Result<CoroFramePlan<A>, SimplifyError> {
+    if prefix_align != 0 && !prefix_align.is_power_of_two() {
+        return Err(SimplifyError::Refused {
+            inst: 0,
+            what: "coroutine prefix alignment is not a power of two",
+        });
+    }
+    let base_align = prefix_align.max(1);
+    let blocks = view.blocks();
+    let len = view.len();
+
+    let mut unique_saved: Vec<u32, A> = Vec::with_capacity_in(saved_insts.len(), alloc);
+    let mut saved_ord = filled(len, NONE, &alloc);
+    for &inst in saved_insts {
+        let inst_idx = to_idx(inst);
+        if inst_idx >= len {
+            return Err(SimplifyError::Refused {
+                inst: inst_idx,
+                what: "saved coroutine value index out of bounds",
+            });
+        }
+        if at_u32(&saved_ord, inst_idx) == NONE {
+            set_at(&mut saved_ord, inst_idx, to_u32(unique_saved.len()));
+            unique_saved.push(inst);
+        }
+    }
+
+    let n = unique_saved.len();
+    if n == 0 {
+        let total = u32::try_from(align_up(u64::from(prefix_bytes), base_align)).map_err(|_| {
+            SimplifyError::Refused { inst: 0, what: "coroutine frame size overflows u32" }
+        })?;
+        return Ok(CoroFramePlan {
+            slots: Vec::new_in(alloc),
+            total_bytes: total,
+            total_align: base_align,
+            stats: CoroFrameStats {
+                saved_values: 0,
+                naive_bytes: total,
+                colored_bytes: total,
+                can_sync_complete,
+            },
+        });
+    }
+
+    let mut sizes: Vec<(u32, u32), A> = Vec::with_capacity_in(n, alloc);
+    let mut def_blks: Vec<u32, A> = Vec::with_capacity_in(n, alloc);
+    let mut total_align = base_align;
+    for &inst in &unique_saved {
+        let inst_idx = to_idx(inst);
+        let ty = Ty(at_u16(view.tys, inst_idx));
+        let Some((size, align)) = spill_size_align(ty, view.head.ptr_bits) else {
+            return Err(SimplifyError::Refused {
+                inst: inst_idx,
+                what: "compound or scalable value live across coroutine suspend",
+            });
+        };
+        sizes.push((size, align));
+        def_blks.push(def_block_of(view, block_of, inst_idx));
+        total_align = total_align.max(align);
+    }
+
+    // Group saved value ordinals by defining block in a flat CSR.
+    let mut def_off = filled(blocks + 1, 0u32, &alloc);
+    for &db in &def_blks {
+        let dbi = to_idx(db);
+        if dbi < blocks
+            && let Some(c) = def_off.get_mut(dbi + 1)
+        {
+            *c += 1;
+        }
+    }
+    for b in 0..blocks {
+        let prev = at_u32(&def_off, b);
+        if let Some(cur) = def_off.get_mut(b + 1) {
+            *cur += prev;
+        }
+    }
+    let mut def_cur = filled(blocks, 0u32, &alloc);
+    for b in 0..blocks {
+        set_at(&mut def_cur, b, at_u32(&def_off, b));
+    }
+    let mut def_ords = filled(n, 0u32, &alloc);
+    for (ord, &db) in def_blks.iter().enumerate() {
+        let dbi = to_idx(db);
+        if dbi < blocks {
+            let pos = to_idx(at_u32(&def_cur, dbi));
+            set_at(&mut def_ords, pos, to_u32(ord));
+            set_at(&mut def_cur, dbi, to_u32(pos + 1));
+        }
+    }
+
+    // Build exact spill-slot interference bit matrix over saved values.
+    let rw = n.div_ceil(64);
+    let mut conflicts = filled(n * rw, 0u64, &alloc);
+
+    // 1. Saved values defined in the same block always interfere (both are live-out when spilled).
+    for b in 0..blocks {
+        let start = to_idx(at_u32(&def_off, b));
+        let end = to_idx(at_u32(&def_off, b + 1));
+        for a_i in start..end {
+            let oa = to_idx(at_u32(&def_ords, a_i));
+            for b_i in (a_i + 1)..end {
+                let ob = to_idx(at_u32(&def_ords, b_i));
+                set_conflict(&mut conflicts, rw, oa, ob);
+            }
+        }
+    }
+
+    // Guard: if a saved value is defined in a block not reachable from entry block 0 (e.g., an
+    // unusual finished-state block), conservatively mark it conflicting with all other values.
+    for (ord, &db) in def_blks.iter().enumerate() {
+        if !dom.is_reachable(db) {
+            for other in 0..n {
+                set_conflict(&mut conflicts, rw, ord, other);
+            }
+        }
+    }
+
+    // 2. Same-block def-before-first-use conflicts and non-defining use-block collection.
+    let mut seen_blk = filled(n, NONE, &alloc);
+    let mut use_pairs: Vec<(u32, u32), A> = Vec::new_in(alloc);
+    for b in 0..blocks {
+        let b_u32 = to_u32(b);
+        if !dom.is_reachable(b_u32) {
+            continue;
+        }
+        let defs_start = to_idx(at_u32(&def_off, b));
+        let defs_end = to_idx(at_u32(&def_off, b + 1));
+        for inst in view.block(Block(b_u32)) {
+            for_each_use(view, inst, |used_v| {
+                let ord_u32 = at_u32_or(&saved_ord, to_idx(used_v), NONE);
+                if ord_u32 == NONE {
+                    return;
+                }
+                let ord = to_idx(ord_u32);
+                if at_u32(&def_blks, ord) == b_u32 {
+                    return;
+                }
+                if at_u32(&seen_blk, ord) == b_u32 {
+                    return;
+                }
+                set_at(&mut seen_blk, ord, b_u32);
+                use_pairs.push((ord_u32, b_u32));
+
+                for di in defs_start..defs_end {
+                    let v_ord = to_idx(at_u32(&def_ords, di));
+                    let v_inst = to_idx(at_u32(&unique_saved, v_ord));
+                    if is_head_spilled(view.op(v_inst)) || v_inst < inst {
+                        set_conflict(&mut conflicts, rw, ord, v_ord);
+                    }
+                }
+            });
+        }
+    }
+
+    // 3. Backward live-out walk per saved value: if `ord` is live-out of `pred`, it conflicts
+    //    with every saved value defined in `pred`.
+    use_pairs.sort_unstable();
+    let mut live_in_seen = filled(blocks, NONE, &alloc);
+    let mut live_out_seen = filled(blocks, NONE, &alloc);
+    let mut work: Vec<u32, A> = Vec::with_capacity_in(blocks, alloc);
+    let mut pi = 0usize;
+    while pi < use_pairs.len() {
+        let ord_u32 = at_pair(&use_pairs, pi).0;
+        let ord = to_idx(ord_u32);
+        let def_blk = at_u32(&def_blks, ord);
+        work.clear();
+        while pi < use_pairs.len() && at_pair(&use_pairs, pi).0 == ord_u32 {
+            let ub = at_pair(&use_pairs, pi).1;
+            pi += 1;
+            let ubi = to_idx(ub);
+            if ub != def_blk && at_u32(&live_in_seen, ubi) != ord_u32 {
+                set_at(&mut live_in_seen, ubi, ord_u32);
+                work.push(ub);
+            }
+        }
+        while let Some(cur_b) = work.pop() {
+            for &pred in dom.preds(cur_b) {
+                let pred_i = to_idx(pred);
+                if at_u32(&live_out_seen, pred_i) != ord_u32 {
+                    set_at(&mut live_out_seen, pred_i, ord_u32);
+                    let ds = to_idx(at_u32(&def_off, pred_i));
+                    let de = to_idx(at_u32(&def_off, pred_i + 1));
+                    for di in ds..de {
+                        let v_ord = to_idx(at_u32(&def_ords, di));
+                        set_conflict(&mut conflicts, rw, ord, v_ord);
+                    }
+                }
+                if pred != def_blk && at_u32(&live_in_seen, pred_i) != ord_u32 {
+                    set_at(&mut live_in_seen, pred_i, ord_u32);
+                    work.push(pred);
+                }
+            }
+        }
+    }
+
+    // Deterministic ordering by descending `(align, size)` then ascending `inst` (Rule 25).
+    let mut order: Vec<usize, A> = Vec::with_capacity_in(n, alloc);
+    for i in 0..n {
+        order.push(i);
+    }
+    order.sort_unstable_by_key(|&i| {
+        let (sz, al) = at_pair(&sizes, i);
+        (Reverse(al), Reverse(sz), at_u32(&unique_saved, i))
+    });
+
+    // Naive sequential layout: distinct non-overlapping offset for every saved value.
+    let mut naive_at = u64::from(prefix_bytes);
+    for &i in &order {
+        let (size, align) = at_pair(&sizes, i);
+        naive_at = align_up(naive_at, align) + u64::from(size);
+    }
+    let naive_bytes = u32::try_from(align_up(naive_at, total_align)).map_err(|_| {
+        SimplifyError::Refused { inst: 0, what: "naive coroutine frame size overflows u32" }
+    })?;
+
+    // Graph-colored interval packing: share byte ranges among non-conflicting cross-suspend values.
+    let mut offsets = filled(n, 0u32, &alloc);
+    let mut placed = filled(n, false, &alloc);
+    let mut taken: Vec<(u64, u64), A> = Vec::with_capacity_in(n, alloc);
+    let mut colored_end = u64::from(prefix_bytes);
+
+    for &i in &order {
+        let (size, align) = at_pair(&sizes, i);
+        taken.clear();
+        for j in 0..n {
+            let bit = conflicts.get(i * rw + j / 64).copied().unwrap_or(0) & (1u64 << (j % 64));
+            if j != i && at_bool(&placed, j) && bit != 0 {
+                let start = u64::from(at_u32(&offsets, j));
+                let j_size = at_pair(&sizes, j).0;
+                taken.push((start, start + u64::from(j_size)));
+            }
+        }
+        taken.sort_unstable();
+        let mut at = align_up(u64::from(prefix_bytes), align);
+        for &(first, end) in &taken {
+            if end <= at {
+                continue;
+            }
+            if first >= at + u64::from(size) {
+                break;
+            }
+            at = align_up(end, align);
+        }
+        let end = at + u64::from(size);
+        let _end_u32 = u32::try_from(end).map_err(|_| SimplifyError::Refused {
+            inst: to_idx(at_u32(&unique_saved, i)),
+            what: "colored coroutine frame offset overflows u32",
+        })?;
+        let off = u32::try_from(at).map_err(|_| SimplifyError::Refused {
+            inst: to_idx(at_u32(&unique_saved, i)),
+            what: "colored coroutine frame offset overflows u32",
+        })?;
+        set_at(&mut offsets, i, off);
+        set_at(&mut placed, i, true);
+        colored_end = colored_end.max(end);
+    }
+
+    let total_bytes = u32::try_from(align_up(colored_end, total_align)).map_err(|_| {
+        SimplifyError::Refused { inst: 0, what: "colored coroutine frame size overflows u32" }
+    })?;
+
+    let mut slots: Vec<CoroFrameSlot, A> = Vec::with_capacity_in(n, alloc);
+    for i in 0..n {
+        let (size, align) = at_pair(&sizes, i);
+        slots.push(CoroFrameSlot {
+            inst: at_u32(&unique_saved, i),
+            offset: at_u32(&offsets, i),
+            size,
+            align,
+        });
+    }
+    slots.sort_unstable_by_key(|s| (s.offset, s.inst));
+
+    Ok(CoroFramePlan {
+        slots,
+        total_bytes,
+        total_align,
+        stats: CoroFrameStats {
+            saved_values: to_u32(n),
+            naive_bytes,
+            colored_bytes: total_bytes,
+            can_sync_complete,
+        },
+    })
+}
+
+/// Graph-colors a caller-supplied list of cross-suspend SSA values `saved_insts` starting at byte
+/// offset `prefix_bytes` (with alignment `prefix_align` in bytes, power of two or `0`).
+///
+/// Used by [`crate::coroutine`] so rematerializable values (e.g., kept `slot_addr`s and pure
+/// address DAGs) excluded by `can_remat` are not allocated frame bytes while all spilled SSA
+/// values share slots whenever their spill-to-reload live ranges do not interfere.
+pub(crate) fn pack_coroutine_frame_colored_for<A: Allocator + Copy>(
+    view: View<'_>,
+    saved_insts: &[u32],
+    prefix_bytes: u32,
+    prefix_align: u32,
+    alloc: A,
+) -> Result<CoroFramePlan<A>, SimplifyError> {
+    if prefix_align != 0 && !prefix_align.is_power_of_two() {
+        return Err(SimplifyError::Refused {
+            inst: 0,
+            what: "coroutine prefix alignment is not a power of two",
+        });
+    }
+    let base_align = prefix_align.max(1);
+    let blocks = view.blocks();
+    let len = view.len();
+    if blocks == 0 || len == 0 || saved_insts.is_empty() {
+        let total = u32::try_from(align_up(u64::from(prefix_bytes), base_align)).map_err(|_| {
+            SimplifyError::Refused { inst: 0, what: "coroutine frame size overflows u32" }
+        })?;
+        return Ok(CoroFramePlan {
+            slots: Vec::new_in(alloc),
+            total_bytes: total,
+            total_align: base_align,
+            stats: CoroFrameStats {
+                saved_values: 0,
+                naive_bytes: total,
+                colored_bytes: total,
+                can_sync_complete: false,
+            },
+        });
+    }
+
+    let dom = CfgAnalysis::build(&view, alloc);
+    let mut block_of = filled(len, 0u32, &alloc);
+    for b in 0..blocks {
+        let b_u32 = to_u32(b);
+        for inst in view.block(Block(b_u32)) {
+            set_at(&mut block_of, inst, b_u32);
+        }
+    }
+
+    color_saved_values(
+        &view,
+        &dom,
+        &block_of,
+        saved_insts,
+        prefix_bytes,
+        prefix_align,
+        false,
+        alloc,
+    )
+}
+
+/// Computes exact per-`Op::Suspend` liveness, builds the cross-suspend spill-slot interference
+/// graph, and greedily packs non-conflicting values into overlapping frame byte offsets.
 pub fn pack_coroutine_frame_colored<A: Allocator + Copy>(
     view: View<'_>,
     prefix_bytes: u32,
@@ -366,8 +768,7 @@ pub fn pack_coroutine_frame_colored<A: Allocator + Copy>(
         candidates.push(to_u32(v));
     }
 
-    // 3. Collect all reachable `Op::Suspend` points and compute exact liveness across each.
-    let mut live_at_suspend: Vec<Vec<u32, A>, A> = Vec::new_in(alloc);
+    // 3. Collect all reachable `Op::Suspend` points and mark every value live across at least one.
     let mut is_saved = filled(len, false, &alloc);
 
     for sb in 0..blocks {
@@ -385,7 +786,6 @@ pub fn pack_coroutine_frame_colored<A: Allocator + Copy>(
         let roots = [resume_blk, cancel_blk];
         let post_all = reachable_from(&dom, &roots, NONE, &alloc);
 
-        let mut live_here: Vec<u32, A> = Vec::new_in(alloc);
         for &v in &candidates {
             let vi = to_idx(v);
             let def_blk = def_block_of(&view, &block_of, vi);
@@ -405,162 +805,29 @@ pub fn pack_coroutine_frame_colored<A: Allocator + Copy>(
                 ub_list.iter().any(|&ub| at_bool(&post_without_def, to_idx(ub)))
             };
             if live_across {
-                live_here.push(v);
                 set_at(&mut is_saved, vi, true);
             }
         }
-        live_at_suspend.push(live_here);
     }
 
-    // 4. Number saved values deterministically in ascending instruction order.
+    // 4. Number saved values deterministically in ascending instruction order and color.
     let mut saved_insts: Vec<u32, A> = Vec::new_in(alloc);
-    let mut saved_ord = filled(len, NONE, &alloc);
     for (v, &keep) in is_saved.iter().enumerate() {
         if keep {
-            set_at(&mut saved_ord, v, to_u32(saved_insts.len()));
             saved_insts.push(to_u32(v));
         }
     }
 
-    let n = saved_insts.len();
-    if n == 0 {
-        let total = u32::try_from(align_up(u64::from(prefix_bytes), base_align)).map_err(|_| {
-            SimplifyError::Refused { inst: 0, what: "coroutine frame size overflows u32" }
-        })?;
-        return Ok(CoroFramePlan {
-            slots: Vec::new_in(alloc),
-            total_bytes: total,
-            total_align: base_align,
-            stats: CoroFrameStats {
-                saved_values: 0,
-                naive_bytes: total,
-                colored_bytes: total,
-                can_sync_complete,
-            },
-        });
-    }
-
-    let mut sizes: Vec<(u32, u32), A> = Vec::with_capacity_in(n, alloc);
-    let mut total_align = base_align;
-    for &inst in &saved_insts {
-        let inst_idx = to_idx(inst);
-        let ty = Ty(at_u16(view.tys, inst_idx));
-        let Some((size, align)) = spill_size_align(ty, view.head.ptr_bits) else {
-            return Err(SimplifyError::Refused {
-                inst: inst_idx,
-                what: "compound or scalable value live across coroutine suspend",
-            });
-        };
-        sizes.push((size, align));
-        total_align = total_align.max(align);
-    }
-
-    // 5. Build exact interference bit matrix over saved values.
-    let rw = n.div_ceil(64);
-    let mut conflicts = filled(n * rw, 0u64, &alloc);
-    for live_set in &live_at_suspend {
-        let m = live_set.len();
-        for a_idx in 0..m {
-            let va = at_u32(live_set, a_idx);
-            let oa = to_idx(at_u32(&saved_ord, to_idx(va)));
-            for b_idx in (a_idx + 1)..m {
-                let vb = at_u32(live_set, b_idx);
-                let ob = to_idx(at_u32(&saved_ord, to_idx(vb)));
-                if let Some(w) = conflicts.get_mut(oa * rw + ob / 64) {
-                    *w |= 1u64 << (ob % 64);
-                }
-                if let Some(w) = conflicts.get_mut(ob * rw + oa / 64) {
-                    *w |= 1u64 << (oa % 64);
-                }
-            }
-        }
-    }
-
-    // 6. Deterministic ordering by descending `(align, size)` then ascending `inst` (Rule 25).
-    let mut order: Vec<usize, A> = Vec::with_capacity_in(n, alloc);
-    for i in 0..n {
-        order.push(i);
-    }
-    order.sort_unstable_by_key(|&i| {
-        let (sz, al) = at_pair(&sizes, i);
-        (Reverse(al), Reverse(sz), at_u32(&saved_insts, i))
-    });
-
-    // Naive sequential layout: distinct non-overlapping offset for every saved value.
-    let mut naive_at = u64::from(prefix_bytes);
-    for &i in &order {
-        let (size, align) = at_pair(&sizes, i);
-        naive_at = align_up(naive_at, align) + u64::from(size);
-    }
-    let naive_bytes = u32::try_from(align_up(naive_at, total_align)).map_err(|_| {
-        SimplifyError::Refused { inst: 0, what: "naive coroutine frame size overflows u32" }
-    })?;
-
-    // Graph-colored interval packing: share byte ranges among non-conflicting cross-suspend values.
-    let mut offsets = filled(n, 0u32, &alloc);
-    let mut placed = filled(n, false, &alloc);
-    let mut taken: Vec<(u64, u64), A> = Vec::with_capacity_in(n, alloc);
-    let mut colored_end = u64::from(prefix_bytes);
-
-    for &i in &order {
-        let (size, align) = at_pair(&sizes, i);
-        taken.clear();
-        for j in 0..n {
-            let bit = conflicts.get(i * rw + j / 64).copied().unwrap_or(0) & (1u64 << (j % 64));
-            if j != i && at_bool(&placed, j) && bit != 0 {
-                let start = u64::from(at_u32(&offsets, j));
-                let j_size = at_pair(&sizes, j).0;
-                taken.push((start, start + u64::from(j_size)));
-            }
-        }
-        taken.sort_unstable();
-        let mut at = align_up(u64::from(prefix_bytes), align);
-        for &(first, end) in &taken {
-            if end <= at {
-                continue;
-            }
-            if first >= at + u64::from(size) {
-                break;
-            }
-            at = align_up(end, align);
-        }
-        let end = at + u64::from(size);
-        let off = u32::try_from(at).map_err(|_| SimplifyError::Refused {
-            inst: to_idx(at_u32(&saved_insts, i)),
-            what: "colored coroutine frame offset overflows u32",
-        })?;
-        set_at(&mut offsets, i, off);
-        set_at(&mut placed, i, true);
-        colored_end = colored_end.max(end);
-    }
-
-    let total_bytes = u32::try_from(align_up(colored_end, total_align)).map_err(|_| {
-        SimplifyError::Refused { inst: 0, what: "colored coroutine frame size overflows u32" }
-    })?;
-
-    let mut slots: Vec<CoroFrameSlot, A> = Vec::with_capacity_in(n, alloc);
-    for i in 0..n {
-        let (size, align) = at_pair(&sizes, i);
-        slots.push(CoroFrameSlot {
-            inst: at_u32(&saved_insts, i),
-            offset: at_u32(&offsets, i),
-            size,
-            align,
-        });
-    }
-    slots.sort_unstable_by_key(|s| (s.offset, s.inst));
-
-    Ok(CoroFramePlan {
-        slots,
-        total_bytes,
-        total_align,
-        stats: CoroFrameStats {
-            saved_values: to_u32(n),
-            naive_bytes,
-            colored_bytes: total_bytes,
-            can_sync_complete,
-        },
-    })
+    color_saved_values(
+        &view,
+        &dom,
+        &block_of,
+        &saved_insts,
+        prefix_bytes,
+        prefix_align,
+        can_sync_complete,
+        alloc,
+    )
 }
 
 /// Remaps an optional `0 | (1 + row)` table index by `offset`.
@@ -1885,5 +2152,91 @@ mod tests {
         let plan = pack_coroutine_frame_colored(fv, 0, 8, TestHeap).unwrap();
         assert!(!plan.stats.can_sync_complete);
         assert!(plan.stats.colored_bytes < plan.stats.naive_bytes, "fused sequential awaits must share frame slots");
+    }
+
+    #[test]
+    fn spill_slot_interference_prevents_same_block_and_def_before_use_clobber() {
+        // Case 1: `v0` and `v1` are BOTH defined in entry before branching to disjoint suspends.
+        // Even though no single suspend has both live, `entry` spills `v1` right after `v0` before
+        // the branch, so `v0` and `v1` MUST NOT alias the same offset.
+        let mut b = Builder::<TestHeap, Full>::new_in(64, TestHeap);
+        let sig = b.sig(
+            Conv::C,
+            Variadic::No,
+            &[Param::of(Ty::PTR), Param::of(Ty::I64)],
+            &[Param::of(Ty::I64)],
+        );
+        b.set_signature(sig);
+        let [entry, left, r_left, right, r_right, cancel] =
+            [(); 6].map(|_| b.create_block(BlockKind::Normal));
+        b.begin(entry);
+        let _state = b.param(Ty::PTR);
+        let x = b.param(Ty::I64);
+        let k0 = b.iconst(Ty::I64, 0);
+        let k1 = b.iconst(Ty::I64, 1);
+        let k2 = b.iconst(Ty::I64, 2);
+        let v0 = b.binary(Op::Add, Flags::NONE, x, k1);
+        let v1 = b.binary(Op::Add, Flags::NONE, x, k2);
+        let cond = b.icmp(IntCond::Eq, x, k0);
+        b.br(Flags::NONE, cond, (left, &[]), (right, &[]));
+        b.begin(left);
+        b.suspend(0, r_left, cancel, &[k0]);
+        b.begin(r_left);
+        b.ret(&[v0]);
+        b.begin(right);
+        b.suspend(1, r_right, cancel, &[k0]);
+        b.begin(r_right);
+        b.ret(&[v1]);
+        b.begin(cancel);
+        b.cancelled();
+        let branch_coro = b.finish_checked().unwrap();
+
+        let plan = pack_coroutine_frame_colored(branch_coro.view(), 16, 8, TestHeap).unwrap();
+        assert_eq!(plan.stats.saved_values, 2);
+        assert_eq!(plan.slots.len(), 2);
+        assert_ne!(
+            plan.slots[0].offset, plan.slots[1].offset,
+            "values spilled in the same entry block before disjoint suspend arms must not alias"
+        );
+        assert_eq!(plan.total_bytes, 32);
+
+        // Case 2: `v0` is live across suspend 0; in resume 0, `v1` is defined BEFORE `v0`'s first
+        // use in resume 0 and lives across suspend 1. Because `spill(v1)` executes before
+        // `fetch(v0)`, `v0` and `v1` MUST NOT alias the same offset.
+        let mut b2 = Builder::<TestHeap, Full>::new_in(64, TestHeap);
+        let sig2 = b2.sig(
+            Conv::C,
+            Variadic::No,
+            &[Param::of(Ty::PTR), Param::of(Ty::I64)],
+            &[Param::of(Ty::I64)],
+        );
+        b2.set_signature(sig2);
+        let [e2, r0, r1, c2] = [(); 4].map(|_| b2.create_block(BlockKind::Normal));
+        b2.begin(e2);
+        let _s2 = b2.param(Ty::PTR);
+        let x2 = b2.param(Ty::I64);
+        let z2 = b2.iconst(Ty::I64, 0);
+        let one = b2.iconst(Ty::I64, 1);
+        let two = b2.iconst(Ty::I64, 2);
+        let u0 = b2.binary(Op::Add, Flags::NONE, x2, one);
+        b2.suspend(0, r0, c2, &[z2]);
+        b2.begin(r0);
+        let u1 = b2.binary(Op::Add, Flags::NONE, x2, two);
+        let sum = b2.binary(Op::Add, Flags::NONE, u0, u1);
+        b2.suspend(1, r1, c2, &[sum]);
+        b2.begin(r1);
+        b2.ret(&[u1]);
+        b2.begin(c2);
+        b2.cancelled();
+        let def_before_use = b2.finish_checked().unwrap();
+
+        let plan2 = pack_coroutine_frame_colored(def_before_use.view(), 16, 8, TestHeap).unwrap();
+        assert_eq!(plan2.stats.saved_values, 2);
+        assert_eq!(plan2.slots.len(), 2);
+        assert_ne!(
+            plan2.slots[0].offset, plan2.slots[1].offset,
+            "v1 spilled before v0's first reload in r0 must not alias v0"
+        );
+        assert_eq!(plan2.total_bytes, 32);
     }
 }

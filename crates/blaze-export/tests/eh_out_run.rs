@@ -53,6 +53,7 @@ fn push_got(r: &mut Emitted<'_>, at: u32, target: u32) {
 }
 
 fn seal_rec(mut r: Emitted<'static>, declares: &dyn Declares) -> AVec<'static, u8> {
+    r.relocs.sort_by_key(|rel| (rel.in_relro, rel.at));
     declare(&mut r, declares).unwrap();
     let mut out = Vec::new_in(blaze_own::testing::heap().alloc());
     encode(&seal(r).unwrap(), &mut out);

@@ -41,7 +41,8 @@
 //!
 //! The state ([`StateLayout`]): the upvars' bytes first, then the kept slots, two of them
 //! sharing bytes when no point of the body has both storage-live (coroutine_overlap.rs; the
-//! design's D8), then the kept values, one field each, by falling alignment (each by its id),
+//! design's D8), then the kept values, two of them sharing bytes when their spill-to-reload
+//! live ranges do not interfere (`simplify::coro_opt::pack_coroutine_frame_colored_for`),
 //! then the tag: `Unresumed` 0, `Returned` 1, `Panicked` 2, point `k` is `3 + k`, in the
 //! narrowest of `i8`, `i16`, `i32`.
 //!
@@ -328,7 +329,8 @@ pub enum Plant {
     ResumeNext,
     /// A `resume` without `Panicked` stored at the tag first.
     NoPoisonOnUnwind,
-    /// Every pair of kept slots taken as conflicting: no two share bytes (overlap off).
+    /// Every pair of kept slots and cross-suspend values taken as conflicting: no two share bytes
+    /// (overlap off).
     NoOverlap,
     /// No pair of kept slots taken as conflicting: every one at the first offset.
     OverlapConflicting,
@@ -514,7 +516,16 @@ fn split_inner<A: Allocator + Clone>(
         }
     };
     let crossing = crossing_values(&body, &scratch);
-    let plan = plan(&body, &kept, &conflicts, &crossing, at.as_ref().map(|(r, at)| (*r, &at[..])), &scratch, alloc.clone())?;
+    let plan = plan(
+        &body,
+        &kept,
+        &conflicts,
+        &crossing,
+        at.as_ref().map(|(r, at)| (*r, &at[..])),
+        plant,
+        &scratch,
+        alloc.clone(),
+    )?;
     let poll = emit(&body, &plan, Which::Poll, plant, &scratch, alloc.clone())?;
     let drop = emit(&body, &plan, Which::Drop, plant, &scratch, alloc.clone())?;
     Ok(Split { poll, drop, layout: plan.layout })
@@ -956,6 +967,7 @@ fn plan<S: Allocator + Copy, A: Allocator + Clone>(
     conflicts: &[u64],
     crossing: &[bool],
     region: Option<(Region, &[u32])>,
+    plant: Plant,
     alloc: &S,
     out_alloc: A,
 ) -> Result<Plan<S, A>, CoroutineError> {
@@ -1026,22 +1038,62 @@ fn plan<S: Allocator + Copy, A: Allocator + Clone>(
         let align = (size.next_power_of_two().trailing_zeros() as u8).min(4);
         fields.push(StateField { what: Saved::Value(Value(value as u32)), offset: 0, size, align, ty });
     }
-    // The values past the slots, one field each, by falling alignment then value. The key is
-    // total, so the order is the same on any machine.
-    fields[slots..].sort_unstable_by_key(|it| {
-        let id = match it.what {
-            Saved::Slot(slot) => slot.0,
-            Saved::Value(value) => value.0,
-        };
-        (u8::MAX - it.align, id)
-    });
-    for field in fields[slots..].iter_mut() {
-        at = align_up(at, field.align);
-        field.offset = u32::try_from(at).map_err(|_| CoroutineError::TooLarge)?;
-        at += u64::from(field.size);
-        align = align.max(field.align);
-        if let Saved::Value(value) = field.what {
-            home[value.index()] = field.offset;
+    let value_fields = fields.len() - slots;
+    if region.is_none() && value_fields > 1 && !(cfg!(test) && plant == Plant::NoOverlap) {
+        // Graph-color non-interfering cross-suspend SSA values so values with disjoint
+        // spill-to-reload live ranges reuse the same physical state bytes while preserving
+        // exact alignment and `StateLayout` invariants.
+        let mut saved_insts = Vec::with_capacity_in(value_fields, *alloc);
+        for field in &fields[slots..] {
+            if let Saved::Value(value) = field.what {
+                saved_insts.push(value.0);
+            }
+        }
+        let start_at = u32::try_from(at).map_err(|_| CoroutineError::TooLarge)?;
+        let start_align = 1u32 << align;
+        let colored = crate::simplify::coro_opt::pack_coroutine_frame_colored_for(
+            *view,
+            &saved_insts,
+            start_at,
+            start_align,
+            *alloc,
+        )
+        .map_err(|_| CoroutineError::TooLarge)?;
+        for slot in colored.slots.iter() {
+            if u64::from(slot.offset) + u64::from(slot.size) > i32::MAX as u64 {
+                return Err(CoroutineError::TooLarge);
+            }
+            home[slot.inst as usize] = slot.offset;
+        }
+        for field in fields[slots..].iter_mut() {
+            if let Saved::Value(value) = field.what {
+                let offset = home[value.index()];
+                debug_assert!(offset != DIRECT && offset != REMADE);
+                debug_assert!(offset >= start_at && offset % (1u32 << field.align) == 0);
+                field.offset = offset;
+                at = at.max(u64::from(offset) + u64::from(field.size));
+                align = align.max(field.align);
+            }
+        }
+    } else {
+        // Zero or one value field (or `Plant::NoOverlap` in tests): sequential placement by
+        // falling alignment then value id. The key is total, so the order is the same on any
+        // machine.
+        fields[slots..].sort_unstable_by_key(|it| {
+            let id = match it.what {
+                Saved::Slot(slot) => slot.0,
+                Saved::Value(value) => value.0,
+            };
+            (u8::MAX - it.align, id)
+        });
+        for field in fields[slots..].iter_mut() {
+            at = align_up(at, field.align);
+            field.offset = u32::try_from(at).map_err(|_| CoroutineError::TooLarge)?;
+            at += u64::from(field.size);
+            align = align.max(field.align);
+            if let Saved::Value(value) = field.what {
+                home[value.index()] = field.offset;
+            }
         }
     }
     // `StateLayout::fields` is in offset order; slots sharing an offset, then a slot before a

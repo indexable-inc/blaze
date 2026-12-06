@@ -51,6 +51,7 @@ use crate::{
     inline::{InlinePolicy, NoWeights, TRIVIAL},
     lto::{ModuleBody, lto_optimize_module},
     op::Op,
+    pre::{PreOpts, eliminate_partial_redundancies, eliminate_partial_redundancies_with_opts},
     print,
     random::{self, Callees, LOG_REF, PURE_REF},
     verify,
@@ -556,6 +557,21 @@ fn aegraph_passes_are_sound() {
 }
 
 #[test]
+fn eliminate_partial_redundancies_is_sound() {
+    pass_is_sound("eliminate_partial_redundancies", FIRES, |v, _| {
+        eliminate_partial_redundancies(v, TestHeap).map(|(func, _)| func)
+    });
+    pass_is_sound("eliminate_partial_redundancies(verify_output=false)", RUNS, |v, _| {
+        eliminate_partial_redundancies_with_opts(
+            v,
+            PreOpts { verify_output: false, ..PreOpts::default() },
+            TestHeap,
+        )
+        .map(|(func, _)| func)
+    });
+}
+
+#[test]
 fn memory_passes_are_sound() {
     pass_is_sound("optimize_memory", RUNS, |v, _| optimize_memory(v, TestHeap).map(|out| out.func));
     pass_is_sound("optimize_memssa", RUNS, |v, _| optimize_memssa(v, TestHeap).map(|out| out.func));
@@ -902,8 +918,9 @@ fn non_rpo_layout_survives_full_opt_pipeline() {
         }
     }
 
-    let outputs: [(&str, Func<TestHeap>); 16] = [
+    let outputs: [(&str, Func<TestHeap>); 17] = [
         ("opt_optimize_fixpoint", opt_optimize_fixpoint(v, RegBudget::AARCH64, 2, |_| 1, TestHeap).expect("opt").func),
+        ("eliminate_partial_redundancies", eliminate_partial_redundancies(v, TestHeap).expect("pre").0),
         ("schedule_dag", schedule_dag(v, TestHeap).expect("schedule_dag").func),
         ("optimize_mach_egraph", optimize_mach_egraph(v, MachEGraphOpts::apple_m5(), None, TestHeap).expect("mach_egraph").func),
         ("superopt_a64", superopt_a64(v, SuperoptOpts::apple_silicon(), |_| true, TestHeap).expect("superopt_a64").func),

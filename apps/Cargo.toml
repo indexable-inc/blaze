@@ -79,7 +79,6 @@ members = [
     "../crates/intern",
     "../crates/syntax",
     "../crates/syntax-tree",
-    "../site/explore/wasm",
     "../site/v0.2/shaders",
     "../tools/astlog/cli",
     "../tools/astlog/core",
@@ -102,7 +101,6 @@ std-allow-rust = [
     "bgit",
     "blaze-bstd-convert",
     "blaze-ctx",
-    "blaze-explore-wasm",
     "blaze-fmt",
     "blaze-pg",
     "blaze-shell",
@@ -290,15 +288,16 @@ blaze-diag-parse = { path = "../crates/blaze-diag-parse" }
 blaze-dust = { path = "../crates/blaze-dust" }
 blaze-ecs = { path = "../crates/blaze-ecs" }
 blaze-ecs-wasm = { path = "../crates/blaze-ecs-wasm" }
-blaze-explore-wasm = { path = "../site/explore/wasm" }
 blaze-fmt = { path = "../crates/blaze-fmt" }
 blaze-git = { path = "../crates/blaze-git" }
 blaze-git-fetch = { path = "../crates/blaze-git-fetch" }
 blaze-git-meta = { path = "../crates/blaze-git-meta" }
 blaze-glob = { path = "../crates/blaze-glob" }
+blaze-gpu-emit = { path = "../crates/blaze-gpu-emit", default-features = false }
 blaze-h2 = { path = "../crates/blaze-h2" }
 blaze-hash = { path = "../crates/blaze-hash", features = ["shared"] }
 blaze-hex = { path = "../crates/blaze-hex" }
+blaze-hlir = { path = "../crates/blaze-hlir", default-features = false }
 blaze-html = { path = "../crates/blaze-html" }
 blaze-hw-probe = { path = "../crates/blaze-hw-probe" }
 blaze-ids = { path = "../crates/blaze-ids" }
