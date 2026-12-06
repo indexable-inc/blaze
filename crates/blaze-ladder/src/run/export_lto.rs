@@ -538,9 +538,11 @@ pub trait ExportLtoCache {
     fn lir_size_hint(&self, _row: usize) -> Option<usize> {
         None
     }
-    /// Producer identity digest hashed into every post-LTO emit cache key so compiler/emitter
-    /// changes invalidate cached host-ISA LTO records (Rule 21). `None` disables emit caching.
-    fn producer_digest(&self) -> Option<[u8; 32]> {
+    /// Canonical compiler producer + ABI/format identity hashed into every `BLZOLT01` post-LTO
+    /// emit cache key so different `blaze` versions or emitter/driver builds sharing
+    /// `~/.blaze/store` can never collide on one key (Rule 21, Rule 54). `None` disables emit
+    /// caching.
+    fn producer_digest(&self) -> Option<LtoProducerId> {
         None
     }
     /// Optional lock-free `Sync` read-only snapshot view for parallel worker reads (`BLZOLT01`
@@ -590,14 +592,87 @@ pub trait ExportLtoCache {
 /// binaries or incremental rebuilds).
 pub const BUILT_LIR_CACHE_MAGIC: &[u8; 8] = b"BLZLIR02";
 pub use all_crates::LTO_SCC_CACHE_MAGIC;
-/// Hash domain for cached pre-LTO [`BuiltLir`] keys (Rule 21).
-const EXPORT_LTO_BUILT_LIR_KEY_DOMAIN: &str = "blaze v2 export lto built lir 1";
+/// Hash domain for canonical [`LtoProducerId`] derivation (Rule 21, Rule 54).
+const LTO_PRODUCER_ID_DOMAIN: &str = "blaze v2 lto producer id 1";
+/// Hash domain for cached pre-LTO [`BuiltLir`] keys (Rule 21, Rule 54; v2 binds strongly-typed
+/// [`LtoProducerId`] and `blaze_tier::record::MAGIC` so cross-version `HomeLtoCache` records can
+/// never collide).
+const EXPORT_LTO_BUILT_LIR_KEY_DOMAIN: &str = "blaze v2 export lto built lir 2";
+
+/// Strongly-typed compiler producer + ABI/format version identity for `HomeLtoCache` (`BLZLIR02`
+/// and `BLZOLT01`) keys (Rule 21, Rule 54).
+///
+/// By construction, [`LtoProducerId::derive`] binds together:
+/// - the `Builder`'s codegen identity (`ProducerId<CodeBuilder>`, ISA/LSE, tier,
+///   overflow/debug/panic settings, toolchain id, package edition, `ENTRY_FORM`, `bzcent01`),
+/// - the sealed code-record & LTO binary format identities (`blaze_tier::record::MAGIC`
+///   `bzcode10`, `BUILT_LIR_CACHE_MAGIC` `BLZLIR02`, `LTO_SCC_CACHE_MAGIC` `BLZOLT01`,
+///   `blaze_lir::persist::SCHEMA`), and
+/// - the caller's LTO driver source closure (`driver_identity`) and compiler package version
+///   (`compiler_version`).
+///
+/// Because [`built_lir_cache_key`] and [`ExportLtoCache::producer_digest`] require an
+/// `LtoProducerId` rather than a raw `[u8; 32]`, two different `blaze` versions sharing
+/// `~/.blaze/store` derive strictly disjoint `HomeLtoCache` keys by construction.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub struct LtoProducerId([u8; 32]);
+
+impl LtoProducerId {
+    /// Derives the canonical [`LtoProducerId`] from a codegen [`Builder`], the caller's LTO
+    /// driver source digest, and the compiler's version string.
+    pub fn derive(
+        builder: &crate::code_records::Builder,
+        driver_identity: &[u8],
+        compiler_version: &[u8],
+    ) -> Self {
+        let builder_key = crate::code_records::code_key(
+            &crate::code_records::KeyParts {
+                symbol: Symbol([0u8; 32]),
+                body: blaze_ids::ContentId([0u8; 32]),
+                ground: blaze_ids::ContentId([0u8; 32]),
+            },
+            builder,
+        );
+        Self::from_parts(builder_key.0.0, driver_identity, compiler_version)
+    }
+
+    /// Derives an [`LtoProducerId`] from an explicit builder/codegen digest, driver identity, and
+    /// compiler version, always mixing in the binary ABI/format version magics.
+    pub fn from_parts(
+        builder_digest: [u8; 32],
+        driver_identity: &[u8],
+        compiler_version: &[u8],
+    ) -> Self {
+        let mut h = blaze_ids::Hasher::new(LTO_PRODUCER_ID_DOMAIN);
+        h.part(&builder_digest);
+        h.part(&blaze_tier::record::MAGIC);
+        h.part(BUILT_LIR_CACHE_MAGIC);
+        h.part(LTO_SCC_CACHE_MAGIC);
+        h.part(&blaze_lir::persist::SCHEMA.0.0);
+        h.part(driver_identity);
+        h.part(compiler_version);
+        Self(h.finish().0)
+    }
+
+    /// Deterministic test constructor binding `label` with all binary ABI/format version magics.
+    pub fn for_tests(label: &[u8]) -> Self {
+        let seed = blaze_ids::ContentId::of("blaze v2 lto producer test seed 1", label).0;
+        Self::from_parts(seed, b"test-driver", b"0.0.0-test")
+    }
+
+    /// Returns the 32-byte digest of this producer identity.
+    #[inline]
+    pub const fn as_bytes(&self) -> &[u8; 32] {
+        &self.0
+    }
+}
 
 /// Computes a deterministic, input-complete content-addressed cache key for one pre-LTO lowered
-/// [`BuiltLir`] body (Rule 21), covering `producer`, host `machine`, `blaze_lir::persist::SCHEMA`,
-/// `symbol`, verified `content_key`, and the body's `BodyId` (`body_key` + `reads`).
+/// [`BuiltLir`] body (Rule 21, Rule 54), covering canonical `producer` ([`LtoProducerId`]),
+/// `blaze_tier::record::MAGIC`, host `machine`, `blaze_lir::persist::SCHEMA`, `symbol`, verified
+/// `content_key`, and the body's `BodyId` (`body_key` + `reads`).
 pub fn built_lir_cache_key(
-    producer: [u8; 32],
+    producer: LtoProducerId,
     machine: Machine,
     symbol: Symbol,
     content_key: [u8; 32],
@@ -606,8 +681,9 @@ pub fn built_lir_cache_key(
 ) -> [u8; 32] {
     let mut h = blaze_ids::Hasher::new(EXPORT_LTO_BUILT_LIR_KEY_DOMAIN);
     h.update(BUILT_LIR_CACHE_MAGIC);
+    h.update(&blaze_tier::record::MAGIC);
     h.update(&blaze_lir::persist::SCHEMA.0.0);
-    h.update(&producer);
+    h.update(producer.as_bytes());
     let arch_byte: u8 = match machine.arch {
         Arch::Arm64 => 1,
         Arch::X86_64 => 2,

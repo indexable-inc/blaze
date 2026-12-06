@@ -465,7 +465,7 @@ fn merge_replayed_reads<'n, S: NamesSource<'n>>(
             }
             Question::TraitDef(t) => {
                 if let Some(lib) = r.keys.library_in(r.names, t) {
-                    if let (Some(head), Some(_)) = (r.store.maps.traits.get(&lib), r.store.trait_defs.get(&t)) {
+                    if let (Some(head), Some(_)) = (r.store.maps.traits.get(&lib), r.store.trait_defs.probe(t).loaded()) {
                         if r.store.from_trait.get().is_none()
                             && head.generics == 2
                             && r.index.lang_name_of(lib).and_then(super::langs::trait_lang).is_none()
@@ -1698,7 +1698,7 @@ pub(super) fn ty_shown<'n, S: NamesSource<'n>>(r: &Records<'_, 'n, S>, tys: tc::
 /// The associated item `name` of `trait_` by its declared name, from the trait's members as
 /// filed (rule 19: never its hash alone).
 fn assoc_shown<'n, S: NamesSource<'n>>(r: &Records<'_, 'n, S>, trait_: ItemKey, name: Name) -> String {
-    if let Some(a) = r.store.trait_defs.get(&trait_).and_then(|t| t.assoc.iter().find(|a| a.name == name)) {
+    if let Some(a) = r.store.trait_defs.probe(trait_).loaded().and_then(|t| t.assoc.iter().find(|a| a.name == name)) {
         return item_shown(r, a.item);
     }
     // A synthetic associated type (rpitit.rs `name_of`): the `impl Trait` of a trait fn's
@@ -3030,7 +3030,7 @@ pub(super) fn make_all<'n, S: NamesSource<'n>, A: core::alloc::Allocator>(r: &mu
 /// refused: the question then stays a gap, so the back half's asking it refuses by name.
 pub fn answer_impls<'n, S: NamesSource<'n>>(r: &mut Records<'_, 'n, S>,trait_: ItemKey, shape: tc::Shape) -> Option<blaze_own::Vec<ItemKey, blaze_own::Alloc<'static>>> {
     // Selection reads the trait's head too (`TraitDef`): made with its answer.
-    if !r.store.trait_defs.contains_key(&trait_) {
+    if matches!(r.store.trait_defs.probe(trait_), super::heads::CacheHit::Unknown) {
         let want = super::fill::want_of_key(r.names, r.keys, trait_).ok()?;
         make(r, Fill::Store(want)).ok()?;
     }

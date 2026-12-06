@@ -659,7 +659,7 @@ fn find<'n, S: NamesSource<'n>>(r: &mut Records<'_, 'n, S>, e: Entry) -> Result<
         if th.generics != 1 {
             continue;
         }
-        let Some(declared) = r.store.trait_defs.get(&tr_ck).and_then(|d| d.consts.iter().find(|(n, _)| *n == e.name).map(|&(_, k)| k)) else {
+        let Some(declared) = r.store.trait_defs.probe(tr_ck).loaded().and_then(|d| d.consts.iter().find(|(n, _)| *n == e.name).map(|&(_, k)| k)) else {
             continue;
         };
         if let Err(error) = make_for(r, Fill::Impls(tr_ck, shape, super::buckets::Seen::Program), checker_of(e.need)) {

@@ -1772,7 +1772,7 @@ pub(crate) fn lower_body_with_text<'n, S: NamesSource<'n>>(
         }
     }
     if let Some(c) = container
-        && !store.trait_defs.contains_key(&c)
+        && matches!(store.trait_defs.probe(c), super::heads::CacheHit::Unknown)
         && store.impl_or_provisional(c).is_none()
         && let Some(lib) = keys.library_in(names, c)
     {
@@ -1785,7 +1785,7 @@ pub(crate) fn lower_body_with_text<'n, S: NamesSource<'n>>(
             store.ensure(names, keys, parent_want).map_err(|error| BodyError::Head { item: lib, error })?;
         }
     }
-    if let Some(own) = super::own_trait::of_member(store, container).map_err(|e| BodyError::NoHead(e.0))? {
+    if let Some(own) = super::own_trait::of_member(names, keys, store, container).map_err(|e| BodyError::NoHead(e.0))? {
         if let Err(at) = body.traits.binary_search(&own) {
             body.traits.insert_shift(at, own);
             body.blocks.add(own, store.work_alloc());
@@ -1917,7 +1917,7 @@ fn lower_member_into<'n, S: NamesSource<'n>>(names: S, prepared: &Prepares<'n>, 
     // The body's own trait is in scope in it, imported or not (own_trait.rs: `impl
     // core::hash::Hash for X { .. self.field.hash(state) .. }`); `traits` stays sorted.
     if let Some(c) = container
-        && !store.trait_defs.contains_key(&c)
+        && matches!(store.trait_defs.probe(c), super::heads::CacheHit::Unknown)
         && store.impl_or_provisional(c).is_none()
         && let Some(lib) = keys.library_in(names, c)
     {
@@ -1930,7 +1930,7 @@ fn lower_member_into<'n, S: NamesSource<'n>>(names: S, prepared: &Prepares<'n>, 
             store.ensure(names, keys, parent_want).map_err(|error| BodyError::Head { item: lib, error })?;
         }
     }
-    if let Some(own) = super::own_trait::of_member(store, container).map_err(|e| BodyError::NoHead(e.0))? {
+    if let Some(own) = super::own_trait::of_member(names, keys, store, container).map_err(|e| BodyError::NoHead(e.0))? {
         if let Err(at) = body.traits.binary_search(&own) {
             body.traits.insert_shift(at, own);
             body.blocks.add(own, store.work_alloc());

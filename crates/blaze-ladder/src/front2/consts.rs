@@ -646,13 +646,7 @@ pub(super) fn written_name<'n, S: NamesSource<'n>>(names: S, lib: LibKey) -> Opt
     names.name_of(lib)
 }
 
-/// Whether `container` is a trait: already filed in `store.trait_defs`, or a library trait whose
-/// `Want::Members` has not been loaded yet (e.g. a cold cached-`Typed` run reading `T::CONST`
-/// before any body check touched the trait).
-fn is_trait_container<'n, S: NamesSource<'n>>(names: S, keys: &Keys, store: &Store<'_>, container: ItemKey) -> bool {
-    store.trait_defs.contains_key(&container)
-        || keys.library_in(names, container).is_some_and(|lib| names.kind_of_item(lib) == Some(blaze_surface::ItemKind::Trait))
-}
+use super::heads::is_trait_container;
 
 impl<'n, S: NamesSource<'n>> ConstsWorld<'_, '_, 'n, S> {
     /// `item` as an associated constant DECLARED by a trait (`Specifier::BITS`): the trait and

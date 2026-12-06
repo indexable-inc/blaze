@@ -581,7 +581,7 @@ fn lir_only_code_store_intercepts_stubs_and_forwards_real_entries() {
     let lir_payload = b"BLZLIR02synthetic-payload";
     let reads = [Read { fact: [0x11; 32], digest: [0x22; 32] }];
     let ctx = LirKeyCtx {
-        producer_digest: [0x33; 32],
+        producer_digest: blaze_ladder::run::make_one::export_lto::LtoProducerId::for_tests(b"lir-only-store-test"),
         machine: export_lto_machine(Isa { arch: blaze_emit::Arch::Arm64, os: Os::MacOs, lse: true }),
         symbol: CodeSymbol::of_name("stub_fn"),
         body_key: [0x44; 32],
@@ -2009,7 +2009,7 @@ fn lir_stub_write_before_publish_crash_resume_and_gc_dst() {
     let heap = blaze_own::testing::heap();
     let alloc = heap.alloc();
     let machine = export_lto_machine(Isa { arch: blaze_emit::Arch::Arm64, os: Os::MacOs, lse: true });
-    let producer = [0xA5u8; 32];
+    let producer = blaze_ladder::run::make_one::export_lto::LtoProducerId::for_tests(b"dst-lir-stub-test");
     let reads = [Read { fact: [0x17; 32], digest: [0x29; 32] }];
 
     macro_rules! dst_try {
@@ -2842,7 +2842,7 @@ fn export_walk_blzlir02_survives_mid_walk_concurrent_gc_without_missing_built_li
     let heap = blaze_own::testing::heap();
     let alloc = heap.alloc();
     let machine = export_lto_machine(Isa { arch: blaze_emit::Arch::Arm64, os: Os::MacOs, lse: true });
-    let producer = [0x5Au8; 32];
+    let producer = blaze_ladder::run::make_one::export_lto::LtoProducerId::for_tests(b"dst-export-walk-lir-test");
     let reads = [Read { fact: [0x11; 32], digest: [0x22; 32] }];
 
     macro_rules! dst_try {

@@ -1858,7 +1858,7 @@ pub fn gather_facts_planted<'n, 'a, S: NamesSource<'n>>(
                         continue;
                     }
                     visited.push((t, t_lo, t_len));
-                    if !r.store.trait_defs.contains_key(&t) {
+                    if matches!(r.store.trait_defs.probe(t), super::heads::CacheHit::Unknown) {
                         const WHAT: &str = "a parameter's trait, for its `Copy` and outlives supertraits";
                         match r.keys.library_in(r.names, t) {
                             Some(lib) => {
@@ -1867,7 +1867,7 @@ pub fn gather_facts_planted<'n, 'a, S: NamesSource<'n>>(
                             None => note_unread(&mut g.unread, FactUnread::Unmade { item: t, why: AdtUnmade::NoLibraryKey, what: WHAT }),
                         }
                     }
-                    if let Some(def) = r.store.trait_defs.get(&t) {
+                    if let Some(def) = r.store.trait_defs.probe(t).loaded() {
                         let tys = r.store.tys.view();
                         trait_self_supers(def, tys, &mut direct, &mut self_outlives);
                         if recorded.scan_for(&t).is_none() {
@@ -2085,7 +2085,7 @@ pub fn gather_facts_planted<'n, 'a, S: NamesSource<'n>>(
                 if seen.len() >= 32 {
                     break;
                 }
-                if !r.store.trait_defs.contains_key(&cur) {
+                if matches!(r.store.trait_defs.probe(cur), super::heads::CacheHit::Unknown) {
                     const WHAT: &str = "the enclosing impl's trait or a supertrait of it";
                     match r.keys.library_in(r.names, cur) {
                         Some(lib) => {
@@ -2095,7 +2095,7 @@ pub fn gather_facts_planted<'n, 'a, S: NamesSource<'n>>(
                     }
                 }
                 let mut sups: AVec<'a, tc::ItemKey> = AVec::new_in(alloc);
-                if let Some(def) = r.store.trait_defs.get(&cur) {
+                if let Some(def) = r.store.trait_defs.probe(cur).loaded() {
                     let tys = r.store.tys.view();
                     for sc in def.supertraits.iter() {
                         if let tc::PClause::Trait { trait_: sup, args } = *sc
@@ -2295,7 +2295,7 @@ pub fn gather_facts_planted<'n, 'a, S: NamesSource<'n>>(
                     push_clause_traits(stys, cl, &mut clause_st, &mut clause_seen, &mut traits, &mut opaques);
                 }
             }
-            if let Some(def) = r.store.trait_defs.get(&tk) {
+            if let Some(def) = r.store.trait_defs.probe(tk).loaded() {
                 for sc in def.supertraits.iter() {
                     push_clause_traits(stys, sc, &mut clause_st, &mut clause_seen, &mut traits, &mut opaques);
                 }
@@ -2344,7 +2344,7 @@ pub fn gather_facts_planted<'n, 'a, S: NamesSource<'n>>(
                 visited.push(t);
                 // The trait's members not made is the body's refusal (before, a dropped `bool`
                 // and the trait read as reaching no `Copy`).
-                if !r.store.trait_defs.contains_key(&t) {
+                if matches!(r.store.trait_defs.probe(t), super::heads::CacheHit::Unknown) {
                     const WHAT: &str = "a trait bounding an alias, for whether it reaches `Copy`";
                     match r.keys.library_in(r.names, t) {
                         Some(lib) => {
@@ -2353,7 +2353,7 @@ pub fn gather_facts_planted<'n, 'a, S: NamesSource<'n>>(
                         None => note_unread(unread, FactUnread::Unmade { item: t, why: AdtUnmade::NoLibraryKey, what: WHAT }),
                     }
                 }
-                if let Some(def) = r.store.trait_defs.get(&t) {
+                if let Some(def) = r.store.trait_defs.probe(t).loaded() {
                     let tys = r.store.tys.view();
                     trait_self_supers(def, tys, &mut direct, &mut self_outlives);
                     if recorded.scan_for(&t).is_none() {
@@ -3349,7 +3349,7 @@ pub fn gather_facts_planted<'n, 'a, S: NamesSource<'n>>(
                         walker.walk_ty(cv.col.ty(), &mut g.trait_counts, &mut g.alias_counts);
                     }
                 }
-                if let Some(def) = r.store.trait_defs.get(&ik) {
+                if let Some(def) = r.store.trait_defs.probe(ik).loaded() {
                     for cl in def.supertraits.iter() {
                         walker.walk_clause(cl, &mut g.trait_counts, &mut g.alias_counts);
                     }
@@ -3575,7 +3575,7 @@ fn ensure_rpitit_trait_rows<'n, S: NamesSource<'n>>(r: &mut Records<'_, 'n, S>, 
                 note_unread(unread, FactUnread::Unmade { item: trait_, why: AdtUnmade::NoRow, what: "a trait's head, for its `impl Trait` return rows" });
                 return;
             };
-            let Some(extra) = r.store.trait_defs.get(&trait_) else {
+            let Some(extra) = r.store.trait_defs.probe(trait_).loaded() else {
                 note_unread(unread, FactUnread::Unmade { item: trait_, why: AdtUnmade::NoRow, what: "a trait's members, for its `impl Trait` return rows" });
                 return;
             };

@@ -334,7 +334,7 @@ pub(super) fn ctor_world<'n, S: NamesSource<'n>, T>(
     let at = match store.ctors.get(&ctor) {
         Some(c) => c.adt,
         None => match keys.origin(ctor) {
-            Some(super::keys::Origin::Member { container, .. }) if store.trait_defs.contains_key(container) => *container,
+            Some(super::keys::Origin::Member { container, .. }) if super::heads::is_trait_container(names, keys, store, *container) => *container,
             // An impl's fn: the impl's module, as its library item.
             Some(super::keys::Origin::Member { container, .. }) if store.fns.contains_key(&ctor) => *container,
             _ if store.fns.contains_key(&ctor) => ctor,
@@ -1088,7 +1088,7 @@ impl<'n, S: NamesSource<'n>> BodyWorld<'_, 'n, S> {
             return Ok(None);
         }
         let Some(lib) = self.keys.library_in(self.names, container) else { return Ok(None) };
-        let (Some(t), Some(extra)) = (self.store.maps.traits.get(&lib), self.store.trait_defs.get(&container)) else {
+        let (Some(t), Some(extra)) = (self.store.maps.traits.get(&lib), self.store.trait_defs.probe(container).loaded()) else {
             return match self.resolver().detail(lib) {
                 // Its head is made only when one of its members has this name: method
                 // resolution asks every trait in scope, and a trait that declares no such item
@@ -1419,7 +1419,7 @@ impl<'n, S: NamesSource<'n>> BodyWorld<'_, 'n, S> {
 
     fn trait_def_once(&self, trait_: ItemKey) -> Fetch<Option<TraitDef<'_>>> {
         let Some(lib) = self.keys.library_in(self.names, trait_) else { return Ok(None) };
-        let (Some(t), Some(extra)) = (self.store.maps.traits.get(&lib), self.store.trait_defs.get(&trait_)) else {
+        let (Some(t), Some(extra)) = (self.store.maps.traits.get(&lib), self.store.trait_defs.probe(trait_).loaded()) else {
             return match self.resolver().detail(lib) {
                 Some(ItemDetail::Trait) => self.want(trait_),
                 _ => Ok(None),
@@ -1543,7 +1543,7 @@ impl<'n, S: NamesSource<'n>> BodyWorld<'_, 'n, S> {
         if !super::rpitit::may_have_rows(t) {
             return Ok(None);
         }
-        let Some(extra) = self.store.trait_defs.get(&trait_) else { return self.want(trait_) };
+        let Some(extra) = self.store.trait_defs.probe(trait_).loaded() else { return self.want(trait_) };
         self.rpitit_retry(trait_, || super::rpitit::trait_rows(self.store, trait_, t, &extra.assoc))
     }
 

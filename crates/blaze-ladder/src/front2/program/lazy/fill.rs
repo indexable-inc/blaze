@@ -1736,7 +1736,7 @@ impl<'n, S: PositionSource<'n>> LazyProgram<'n, S> {
         if !self.store.maps.traits.contains_key(&lib) {
             self.make_want(Want::Head(lib), trait_ck, "ensure_rpitit_for_member (trait head)")?;
         }
-        if !self.store.trait_defs.contains_key(&trait_ck) {
+        if matches!(self.store.trait_defs.probe(trait_ck), crate::front2::heads::CacheHit::Unknown) {
             self.make_want(Want::Members(lib), trait_ck, "ensure_rpitit_for_member (trait members)")?;
         }
         if !self.store.maps.traits.get(&lib).is_some_and(crate::front2::rpitit::may_have_rows) {
@@ -1745,7 +1745,7 @@ impl<'n, S: PositionSource<'n>> LazyProgram<'n, S> {
         for _ in 0..256 {
             let step = {
                 let Some(t) = self.store.maps.traits.get(&lib) else { return Ok(()) };
-                let Some(extra) = self.store.trait_defs.get(&trait_ck) else { return Ok(()) };
+                let Some(extra) = self.store.trait_defs.probe(trait_ck).loaded() else { return Ok(()) };
                 match crate::front2::rpitit::trait_rows(&self.store, trait_ck, t, &extra.assoc) {
                     Ok(_) => None,
                     Err(crate::front2::rpitit::Need::Fn(need_fk)) => Some(need_fk),

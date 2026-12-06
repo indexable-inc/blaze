@@ -1305,7 +1305,8 @@ impl<'n, S: PositionSource<'n>> FrontEnd for LazyProgram<'n, S> {
             if hit != item {
                 let is_trait_assoc = matches!(
                     self.front.keys.origin(item),
-                    Some(crate::front2::keys::Origin::Member { container, .. }) if self.store.trait_defs.contains_key(container)
+                    Some(crate::front2::keys::Origin::Member { container, .. })
+                        if crate::front2::heads::is_trait_container(self.front.names, &self.front.keys, &self.store, *container)
                 );
                 if !is_trait_assoc {
                     return false;

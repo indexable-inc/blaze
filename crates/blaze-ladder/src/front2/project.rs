@@ -382,7 +382,7 @@ impl<'n, S: BodySource<'n>> ProjectWorld<'n, S> {
     /// checker key, in the store's order (callers sort): what a body's own store made for it.
     pub fn each_held_head(&self, f: &mut dyn FnMut(u128)) {
         let s = &self.store;
-        s.fns.keys().chain(s.adts.keys()).chain(s.impls.keys()).chain(s.trait_defs.keys()).chain(s.ctors.keys()).for_each(|k| f(k.0));
+        s.fns.keys().chain(s.adts.keys()).chain(s.impls.keys()).chain(s.trait_defs.loaded_keys()).chain(s.ctors.keys()).for_each(|k| f(k.0));
     }
 
     /// Each library item directly referenced by the own-crate items in `own` (their supertraits,
