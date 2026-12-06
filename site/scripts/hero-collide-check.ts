@@ -65,7 +65,7 @@
 import { writeFileSync } from 'node:fs';
 import '../client/lib/hero/engine';
 import { type RouteWalker, routeLegs, routeStarts, walkRoutes } from '../client/lib/hero/routes';
-import { CRUMB, DT, OPENING, ROBOT_ACTS, SPELL, type Rehearsed, SPOTS, Sim, type SimInput, type Starts, askedScenes } from '../client/lib/hero/behave';
+import { DT, OPENING, SPOTS, Sim, type SimInput, askedScenes } from '../client/lib/hero/behave';
 import { Hull, WHO_HULL } from '../client/lib/hero/hull';
 import { type Give, drawnSolids } from '../client/lib/hero/body';
 import { type M4, type V3, rng } from '../client/lib/hero/math';
@@ -74,6 +74,9 @@ import { weatherAt } from '../client/lib/hero/sky';
 import { layWorld } from '../client/lib/hero/scene';
 import { SOLIDS, SURFACES, WALK, drawnGroundAt } from '../client/lib/hero/world';
 import { heavyProcess } from './heavy';
+import { WORKS_ACTS, worksBalls } from '../client/lib/hero/projects';
+import { type Part, foxHeld, robotActParts, robotHeld, sceneParts, spellPart, worksParts } from './hero-rehearsal';
+import { solidDist3 } from '../client/lib/hero/body';
 
 // One of the Mac's heavy slots while this runs (none more when a run that holds one started it): scripts/heavy.ts.
 await heavyProcess('hero-collide-check');
@@ -238,6 +241,10 @@ const actOf = (sim: Sim, who: number) => {
 	const act = w.act || (w.mover.still ? 'idle' : walkingLeg && walkingLeg[0] === who ? `walking ${walkingLeg[1]()}` : 'walking');
 	return who === WHO_HULL.robot ? `robot ${act}` : `fox ${sim.fox.posture} ${act}`;
 };
+/** The robot's forearms, its hands at their ends: they hold what it builds (projects.ts). */
+const FORE = new Set<number>([ABONE.robotForeL, ABONE.robotForeR]);
+/** What the robot builds, by part (the `works` breaches' parts). */
+const WORKS_PART = ['post', 'tray', 'tin'];
 /** The soles: the robot's shoes and legs, the fox's lower legs and paws (they stand on the ground: hero-nav-check). */
 const SOLE = new Set<number>([ABONE.robotFootL, ABONE.robotFootR, ABONE.foxLFl, ABONE.foxRFl, ABONE.foxLHl, ABONE.foxRHl]);
 /**
@@ -312,13 +319,6 @@ const FOX_DOES = {
 	lie: [['yawn', 1.8], ['shiver', 0.9], ['sleepyLook', 1.6]],
 	curl: [],
 } as const;
-/**
- * A part of the rehearsal: which, how long at most, where the two stand at its first step (`at`, built for its act:
- * the fox made standing at the place it plays at, and settling from there, the robot at its act's; never walked there
- * from the opening, so a change to the opening moves only the parts played there), and its start on a fresh `Sim(1)`
- * made so (and when it is over).
- */
-type Part = { name: string; secs: number; at: Starts; start: (sim: Sim) => () => boolean };
 /** The routes' legs in parts of `LEGS_A_PART`. */
 const routeParts = (who: RouteWalker): Part[] => {
 	const all = routeLegs(who);
@@ -337,72 +337,9 @@ const routeParts = (who: RouteWalker): Part[] => {
 		};
 	});
 };
-/** The robot held at its keys reading, the fire story kept off (`Sim.rehearsing`): what the fox's parts are played beside. */
-const robotHeld = (sim: Sim) => sim.rehearse([{ act: 'read', dur: 1e6 }]);
-/** The fox sat where it starts, beside the robot, for as long as the robot's part lasts. */
-const foxHeld = (sim: Sim) => {
-	const fox = sim.fox;
-	fox.interrupt(
-		(function* () {
-			yield* fox.goTo(SPOTS.beside.x, SPOTS.beside.z, SPOTS.beside.face, 0.6);
-			yield* fox.settle('sit');
-			for (;;) yield;
-		})(),
-	);
-};
-/**
- * The robot's quiet spells (behave.ts `Robot.spellPart`), each for its longest, asked for directly with the story kept
- * off (`Sim.rehearsing`), once the fox is curled up in its nest and held there: far enough off that a bird comes to
- * the robot (the robin to its aerial, the grey tit to the crumb on its palm, `Sim.stepTrust`). Asked for in the
- * ordinary way (`still@1`) a spell waits for the fox to be far off or asleep, which its own wandering decides.
- */
-const spellPart = (kind: 'still' | 'palm'): Part => ({
-	name: `spell ${kind}`,
-	secs: 90,
-	at: { ...OPENING, fox: SPOTS.nest, foxPosture: 'stand' },
-	start: (sim) => {
-		sim.rehearsing = true;
-		const { fox, robot } = sim;
-		const n = SPOTS.nest;
-		let there = false;
-		fox.interrupt(
-			(function* () {
-				yield* fox.goTo(n.x, n.z, n.face, 0.6);
-				yield* fox.settle('curl');
-				there = true;
-				for (;;) yield;
-			})(),
-		);
-		let on = false;
-		let off = Infinity;
-		robot.interrupt(
-			(function* () {
-				while (!there) yield;
-				sim.spellAsked = { kind, at: sim.time };
-				yield* robot.spellPart({ kind, dur: (kind === 'palm' ? CRUMB.hold : SPELL.hold)[1], step: kind === 'palm' });
-				for (;;) yield;
-			})(),
-		);
-		return () => {
-			if (sim.robotSpell) on = true;
-			else if (on && off === Infinity) off = sim.time + 2;
-			return sim.time > off;
-		};
-	},
-});
 const REHEARSAL: Part[] = [
 	// Each of the robot's acts, at its place or as it stands at its keys, the fox sat beside it.
-	...Object.entries(ROBOT_ACTS).map(([act, a]): Part => ({
-		name: `robot ${act}`,
-		secs: 40,
-		at: { ...OPENING, robot: a.spot ? SPOTS[a.spot] : OPENING.robot },
-		start: (sim) => {
-			foxHeld(sim);
-			const part: Rehearsed = { act, dur: a.dur, ...(a.spot ? { spot: SPOTS[a.spot] } : {}) };
-			sim.rehearse([part, { act, dur: a.dur }]);
-			return () => !sim.rehearsing;
-		},
-	})),
+	...robotActParts(),
 	// The fox at each of its places, in each posture, its acts in it played one after another.
 	...FOX_SPOTS.flatMap((spot) =>
 		(['stand', 'sit', 'lie', 'curl'] as const).map((posture): Part => ({
@@ -434,22 +371,9 @@ const REHEARSAL: Part[] = [
 	// machine's roof, asked for from the first second; over a few seconds after it is.
 	spellPart('still'),
 	spellPart('palm'),
-	...(['pet', 'comfort', 'greet', 'sleep', 'tailFire', 'bird', 'roof'] as const).map((name): Part => ({
-		name: `scene ${name}`,
-		secs: name === 'roof' ? 240 : 90,
-		at: OPENING,
-		start: (sim) => {
-			sim.asked = askedScenes(`${name}@1`);
-			let on = false;
-			let off = Infinity;
-			return () => {
-				const now = !!sim.scene.name || sim.birdHold > sim.time || !!sim.robotSpell || sim.fox.mover.level !== 0 || !!sim.fox.mover.flight;
-				if (now) on = true;
-				else if (on && off === Infinity) off = sim.time + 3;
-				return sim.time > off;
-			};
-		},
-	})),
+	...sceneParts(['pet', 'comfort', 'greet', 'sleep', 'tailFire', 'bird', 'roof']),
+	// What the robot builds (projects.ts), from its start to its end.
+	...worksParts(),
 ];
 /** The rehearsal's part `n` (in the order of `REHEARSAL`): from a fresh start, in fair weather, nobody touching anything. */
 function rehearsed(n: number): { sim: Sim; drive: Drive } {
@@ -522,13 +446,34 @@ function run(sim: Sim, drive: Drive) {
 		// (Up on the machine, its floor is that place's top: world.ts `SURFACES`.)
 		const lv = g.depth > 0 ? hull.levelAt(g.p[0], g.p[1], g.p[2]) : 0;
 		if (g.depth > 0) found.push({ a: g.a, into: lv ? `the ${SURFACES[lv].name}'s top` : 'the ground', acts: actOf(sim, hull.pieces[g.a].who), depth: g.depth, p: g.p });
+		// What the robot builds, carried, laid out or fitted (projects.ts `worksBalls`): into neither body (but the
+		// robot's forearms, which end in its hands, on a part it holds or in an act of the works, whose script puts
+		// them on what it handles), nor into the world's solids but its own (`works-feeder`), nor into the ground.
+		const handling = sim.robot.act in WORKS_ACTS;
+		for (const b of worksBalls(sim)) {
+			const [x, y, z] = b.p;
+			for (let pi = 0; pi < hull.pieces.length; pi++) {
+				const pc = hull.pieces[pi];
+				if (pc.who !== WHO_HULL.robot && pc.who !== WHO_HULL.fox) continue;
+				if (pc.who === WHO_HULL.robot && FORE.has(pc.bone) && (b.held || handling)) continue;
+				const d = hull.depthIn(pi, x, y, z) + b.r;
+				if (d > 0) found.push({ a: -1 - WORKS_PART.indexOf(b.part), into: `${WHO[pc.who]} ${pc.part}`, acts: actOf(sim, WHO_HULL.robot), depth: d, p: b.p });
+			}
+			for (const k of kettleOn ? solids : solidsBare)
+				if (k.name !== 'works-feeder') {
+					const d = b.r - solidDist3(k, b.p);
+					if (d > 0) found.push({ a: -1 - WORKS_PART.indexOf(b.part), into: k.name, acts: actOf(sim, WHO_HULL.robot), depth: d, p: b.p });
+				}
+			const dg = drawnGroundAt(x, z) - (y - b.r);
+			if (dg > 0) found.push({ a: -1 - WORKS_PART.indexOf(b.part), into: 'the ground', acts: actOf(sim, WHO_HULL.robot), depth: dg, p: b.p });
+		}
 		const doing = () => `robot "${sim.robot.act}" ${sim.robot.mover.still ? 'still' : 'walking'} at (${sim.robot.mover.x.toFixed(2)}, ${sim.robot.mover.z.toFixed(2)}); fox ${sim.fox.posture} "${sim.fox.act}" ${sim.fox.mover.still ? 'still' : 'walking'} at (${sim.fox.mover.x.toFixed(2)}, ${sim.fox.mover.z.toFixed(2)}); story ${sim.story.phase}`;
 		for (const c of contacts) if (c.depth > -0.02) near++;
 		const when = () => `${seed}, ${sim.time.toFixed(2)} s${WHY ? ` [${doing()}]` : ''}`;
 		for (const c of found)
 			if (c.depth > LIMIT) {
-				const pc = hull.pieces[c.a];
-				breach({ kind: 'into', who: WHO[pc.who], part: pc.part, into: c.into, worst: c.depth }, c.acts, `(${c.p.map((v) => v.toFixed(2)).join(', ')}), ${when()}`);
+				const pc = c.a >= 0 ? hull.pieces[c.a] : { who: -1, part: WORKS_PART[-1 - c.a] };
+				breach({ kind: 'into', who: pc.who < 0 ? 'works' : WHO[pc.who], part: pc.part, into: c.into, worst: c.depth }, c.acts, `(${c.p.map((v) => v.toFixed(2)).join(', ')}), ${when()}`);
 			}
 		// Smoothness: what the resolution does to each part's motion.
 		SMOOTH.forEach((w, n) => {

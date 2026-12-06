@@ -106,6 +106,44 @@ export const REAR = { dur: 3.5, springs: [0.45, 2.0], load: 0.4, lunge: 0.26, to
 /** Back on all fours, one more hopeful look up at it, the head cocked this way and that. */
 export const HOPEFUL = { dur: 1.7 } as const;
 
+// ---- a bird on the ground (behave.ts `Fox.stalkPart`): its acts and its moments (`FoxAct`) ----
+/**
+ * The stalk of a bird on the ground (birds.ts `groundBirds`): begun `far` metres off at most, `room` seconds before
+ * the story, `gap` seconds after the last, `odds` a chance each time `Sim.direct` asks. Low on bent legs, the head level
+ * and thrust at it, the tail low and straight but for its tip twitching (`stalk`), it creeps at `creep` m/s while the
+ * bird's head is down (`headUp` under `freezeAt`) or it is behind the bird (more than `view` radians off the way it
+ * faces), and freezes mid-step, a fore paw held up (`freeze`), while it is up and looking its way.
+ * At `margin` metres outside the bird's flight distance as it is (birds.ts `birdFid`, nearer with its head down) it stops: the haunches
+ * up and wiggling for `wiggle` seconds (a range), then the dash, bounds of `bound` metres `boundAir` seconds in the air
+ * each (`dash`, told at each), to where the bird was. The bird goes as the dash begins (it is the Sim's to flush it:
+ * `Sim.stepBirds`); within `snapReach` of the fox's head, still low, it snaps and swipes up at it (`snap`, `snap` s);
+ * then it skids (`skid` s), stands looking up after it, and huffs (`huff` s) or sits and stares while the bird scolds.
+ * A bird that looks up while it is inside its alert flight distance goes early; one that leaves on its own business
+ * leaves it stood looking.
+ */
+export const STALK = {
+	far: 6.5,
+	room: 16,
+	gap: 90,
+	odds: 0.6,
+	creep: 0.55,
+	freezeAt: 0.7,
+	view: 1.9,
+	margin: 0.15,
+	low: 0.55,
+	inOdds: 0.4,
+	wiggle: [0.7, 1.3],
+	wiggleIn: [0.3, 0.55],
+	bound: 0.6,
+	bend: 0.6,
+	boundAir: 0.17,
+	burst: 4.2,
+	snapReach: 1.1,
+	snap: 0.5,
+	skid: 0.5,
+	huff: 0.8,
+} as const;
+
 // ---- a night visitor (behave.ts `SceneName` 'visitor', `Sim.visitor`): a coyote's eyes at the meadow's edge ----
 /**
  * Hackles up at something in the dark: stood stiff and still, square to it, ears forward, the fur along its back and

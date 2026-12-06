@@ -196,6 +196,13 @@ const FAMILY_OF: Record<SoundKind, Family> = {
 	hackles: 'life',
 	growl: 'life',
 	bark: 'life',
+	// (The stalk of a bird on the ground, behave.ts `Fox.stalkPart`: its moments.)
+	stalk: 'life',
+	freeze: 'life',
+	wiggle: 'life',
+	dash: 'life',
+	snap: 'life',
+	huff: 'life',
 	hop: 'life',
 	jump: 'life',
 	alert: 'life',

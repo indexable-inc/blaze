@@ -509,8 +509,9 @@ struct PIn {
 // sheen: how far the wind has turned it over to show its pale side, 0..1 (the travelling silver of a gust in the
 // grass and the crowns). col: its colour (sRGB). seen: how much of it is drawn, 0..1 (a falling leaf before it lets
 // go and as it crumbles). rest: a fallen leaf's middle (xyz) and how settled it is (w, 0 in the air to 1 lying):
-// hero-wind-check asks that one lying is on the ground, not over it.
-struct Plant { pos: vec3f, nrm: vec3f, tip: f32, load: f32, sheen: f32, col: vec3f, seen: f32, rest: vec4f };
+// hero-wind-check asks that one lying is on the ground, not over it. side: a rooted plant's vertex's way across its
+// middle line as drawn (across the blade, or round a flower's middle: what trample keeps level as it bends the rest).
+struct Plant { pos: vec3f, nrm: vec3f, tip: f32, load: f32, sheen: f32, col: vec3f, seen: f32, rest: vec4f, side: vec3f };
 // A hung wire (material 14) swings most at its middle: uv.x is the way along it, aux.z its length in decimetres.
 // The gust takes it as it takes the crowns, each stretch as the front reaches it; in the lull it hangs nearly still.
 fn hung(v: SIn) -> vec3f {
@@ -576,6 +577,12 @@ fn plant(v: vec4f, i0: vec4f, i1: vec4f, i2: vec4f, nod: f32) -> Plant {
     let lean = i1.y * (1.0 + 0.45 * strike(key, expo));
     let k = v.w * v.w * i0.w * 0.55;
     var p = vec3f(lp.x * cy + lp.z * sy, lp.y, -lp.x * sy + lp.z * cy);
+    // What is across it as drawn, which trample keeps level as it bends the rest: a blade's width, a head's petals
+    // round its middle as drawn in when it shuts (taken as the open spread, the difference was bent as a lean, and a
+    // shut bud's petals on the far side stood up off a flower pressed flat, into the foot on it). A frond's z is its
+    // middle line's arch, bent with the rest.
+    let across = vec2f(lp.x, bloom * lp.z);
+    o.side = vec3f(across.x * cy + across.y * sy, 0.0, -across.x * sy + across.y * cy);
     // Rain beats it down: it leans further the way it leans already, and stands lower.
     let beat = g.wx.x * (0.25 + 0.75 * expo);
     let push = vec2f(sy, cy) * lean * (1.0 + 1.4 * beat) + w;
@@ -736,7 +743,7 @@ ${PLANT_VS_IO}
   return g.sunProj * (g.bones[v.aux.x] * vec4f(v.pos + hung(v), 1.0));
 }
 @vertex fn plantV(@location(0) v: vec4f, @location(1) i0: vec4f, @location(2) i1: vec4f, @location(3) i2: vec4f, @builtin(instance_index) ix: u32) -> @builtin(position) vec4f {
-  let p = trample(plant(v, i0, i1, i2, 0.0), v, i0, i1, ix);
+  let p = trample(plant(v, i0, i1, i2, 0.0), i0, i1, ix);
   return g.sunProj * vec4f(p.pos, 1.0);
 }
 `;
@@ -1790,7 +1797,7 @@ struct POut {
 };
 @vertex fn plantV(@location(0) v: vec4f, @location(1) i0: vec4f, @location(2) i1: vec4f, @location(3) i2: vec4f, @builtin(instance_index) ix: u32) -> POut {
   // (Bent out of the bodies that go through it: trample.ts.)
-  let p = trample(plant(v, i0, i1, i2, 1.0), v, i0, i1, ix);
+  let p = trample(plant(v, i0, i1, i2, 1.0), i0, i1, ix);
   var o: POut;
   o.wpos = p.pos;
   o.nrm = p.nrm;

@@ -90,7 +90,7 @@ bun scripts/heavy-check.ts       # proves the slots and the tree lock (six at on
 
 **Heavy runs queue: at most three at once on this Mac.** commit-check (one slot for its whole run), site-ship (one for
 its build and checks), `pictures.ts --render`, hero-shot, og-video and the hero checks (hero-nav-check,
-hero-collide-check, hero-trample-check, hero-bird-check, hero-palm-check) each take one of three Mac-wide slots (`scripts/heavy.ts`,
+hero-collide-check, hero-reach-check, hero-trample-check, hero-bird-check, hero-palm-check) each take one of three Mac-wide slots (`scripts/heavy.ts`,
 lock files under `~/.cache/blaze-site-heavy`), across every lane and checkout; with all three held, a run waits and
 says every 30 s `waiting for slot (held by: <label> [pid], ...)`. So a check may sit for minutes before it starts:
 that is the queue, not a hang. What a holder runs (commit-check's `check:hero`, pictures.ts's hero-shot) uses its
@@ -608,6 +608,18 @@ and a throttled phone, cold and warm), holds budgets, the causes and the swap's 
     are `fox` events (`excited`; `rear` and `hop` at each spring), the bird's a `bird` event (`hop` or
     `flutter`); the timings are foxacts.ts `EXCITED`, `BIRD_CREEP`, `REAR`, `HOPEFUL`. `--scene bird@600`
     (hero-timeline, hero-shot, hero-collide-check) asks for one at the first moment it fits from that second on.
+  - A bird on the ground (`Fox.stalkPart`, chosen by `Sim.direct` twice a second like a scene, `Fox.stalkWanted`:
+    by day, the fox free and awake, no scene or quiet spell, a robin or tit on its feet on the ground, birds.ts
+    `groundBirds`, at most `STALK.far` metres off, `STALK.gap` seconds after the last; its own draws, `Sim.stalkR`):
+    round to it and down low (`stalk`: bent legs, the head level and thrust at it, the tail low but for its twitching
+    tip), creeping while the bird's head is down or it is behind the bird, frozen mid-step with a fore paw up
+    (`freeze`) while it looks up its way. At the edge of the bird's flight distance (`birdFid`, shorter for a fox low
+    and stalking, `Fox.seen`) the haunches wiggle (`wiggle`), then the dash (`dash`, bounds `STALK.bound` long at up
+    to `STALK.burst` m/s, a `MoverCfg.burst`); the Sim flushes the bird, and still near it the fox snaps up after it
+    (`snap`), skids (`skid`), and huffs (`huff`) or sits staring up. A bird that looks up while the fox is too near goes
+    early; one that goes about its own business leaves it stood looking. Nothing else starts while it stalks
+    (`Fox.stalkOn`), and no palm is held out. The timings are foxacts.ts `STALK`; `--scene forage@300,stalk@300`
+    brings the robin down to the lawn and asks for a stalk from that second on (the robin must be at home).
   - The robot's quiet spells (`Robot.spellPart`, chosen by `Sim.direct` like a scene, `Robot.spellWanted`; about
     two an hour, at least ten minutes apart, `SPELL`): `still`, it settles where it stands and holds still, its
     breath and the sway of its weight slower and smaller (`stillK`, its sway's clock held back by `calmLag`, so nothing jumps);
@@ -707,6 +719,7 @@ bun scripts/hero-shot.ts --burst 50,1,60 --follow robot --zoom 0,0,3 --ink --str
 bun scripts/hero-shot.ts --out a.png --rehearse "stretch:1.5@edge:2.36;wave:1.4@edge" --times 15,16 --follow robot --zoom 0,0,6 --sheet 2   # the robot's acts, at a spot and facing, from second 0
 bun scripts/hero-nav-check.ts [--minutes 30] [--seeds 1,2,3,4] [--map nav.png] [--why] [--weather storm] [--fair] [--plant desk|tail|narrow|self] [--trace seed:from:to[:n]]   # the two never walk through anything
 bun scripts/hero-collide-check.ts [--ratchet [--shrink]] [--rehearsal [--only robot|fox|spell|scene]] [--quick] [--minutes 10] [--seeds 1,2,3,4] [--plant tail] [--why]   # the meshes as drawn: no part of either body into the other, a solid or the ground, no pop or shake from the giving way; check:hero runs --ratchet
+bun scripts/hero-reach-check.ts [--ratchet [--shrink]] [--plant reach] [--at thornPull [--part 'scene thorn'] [--every 0.25]] [--seed 2] [--all]   # the robot's hands as drawn against where each act asked for them: p50, p95, the longest run over 5 cm, per act and hand; the ratchet fails on a p95 1 cm worse or a new miss (scripts/hero-reach-baseline.json)
 bun scripts/hero-timeline.ts [--from 40] [--to 62] [--who fox] [--only trot] [--weather rain] [--near x,z,r] [--rehearse "..."]   # when each does what: the seconds to give --times (and hero-shot's --rehearse)
 bun scripts/hero-timeline.ts --strikes --weather storm --to 1100 [--seed 1] [--near-m 1200] [--bolt]   # the lightning: each stroke's second, hour, distance, return strokes, ahead/side/behind the eye, and bolt (where across) / sheet / light only; hand --times <second + 0.01>:storm
 bun scripts/hero-timeline.ts --sparks --weather storm --to 600 [--seed 1] [--double]   # the splice's fizzes: second, hour, cracks, size, rain and wetness, the nearest stroke; hand --times <s + 0.02>:storm
@@ -797,11 +810,16 @@ may pass over a low thing, not through a tall one). What keeps the parts out, in
 - What still meets something gives way (`body.ts` `Give`: the tail's, the neck's and the arms' angles are the
   unknowns, a damped least-squares step puts each point out of what it is in, no point goes further in a step than a
   limb can; squeezed with every bend tried, the joints give past their limits rather than go into the wall, and
-  another way to hold itself is looked for).
+  another way to hold itself is looked for). At the thorn's paw, an arm it leaves hanging off its pose for a moment, clear of
+  everything, is led back by its places, the elbow swung round the barrel (`Robot.giveWay`, `ARM_LIFT_OFF`, `LEADS`,
+  `Give.take`): by its angles the way back may run up into its own barrel's shoulder, which held both hands 0.2 m
+  under the paw.
 - Feet (`gait.ts` `Stepper`, `behave.ts` `Footing`, `landing`): a foot chooses its landing place when it lifts, on
   level ground (not astride a slab's edge, not on a lump), and its sole comes to that ground's height by the time it
   lands; a foot left too far from its hip takes a quick step after the body, and one whose place has gone out of
-  reach (the body pulled up) reaches on instead of coming down there; the body sinks to its planted paws
+  reach (the body pulled up) reaches on instead of coming down there; the robot standing, a foot where a step to a
+  resting place astride a slab's edge would come down is home, not stepped in place for ever (`landIsHome`; not yet
+  the fox, whose lie on the roof starts from those paws); the body sinks to its planted paws
   (`rig.ts` `foxBones`).
 - A body going one way at speed pulls up before it goes another (`Mover.step`), and steps backward or sideways at no
   more than a careful pace: nobody runs backward.

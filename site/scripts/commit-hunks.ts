@@ -3,6 +3,7 @@
  * file that contain any of its markers, or that touch its line ranges (new-file numbering), through a private index
  * so whatever other lanes have staged stays staged and out of the commit.
  *
+ * (`-F <file>` reads the message from a file.)
  *   bun scripts/commit-hunks.ts -m "message" client/lib/hero/shaders.wgsl.ts:'let led =':'flies head first' \
  *                               client/lib/hero/actors.ts@175-331 client/lib/hero/story.ts
  *
@@ -33,9 +34,11 @@ import { describe, lost } from './tree-lost';
 
 const args = Bun.argv.slice(2);
 const dry = args.includes('--dry');
-const mi = args.indexOf('-m');
-if (!dry && (mi < 0 || !args[mi + 1])) throw new Error('commit-hunks: -m "message" is required (or --dry)');
-const message = mi >= 0 ? args[mi + 1] : '';
+// `-m "message"`, or `-F <file>` to read a long message from a file.
+const fi = args.indexOf('-F');
+const mi = fi >= 0 ? fi : args.indexOf('-m');
+if (!dry && (mi < 0 || !args[mi + 1])) throw new Error('commit-hunks: -m "message" or -F <file> is required (or --dry)');
+const message = mi < 0 ? '' : fi >= 0 ? (await Bun.file(args[fi + 1]).text()).trim() : args[mi + 1];
 const oi = args.indexOf('--on');
 const on = oi >= 0 ? args[oi + 1] : undefined;
 // `--drop <rev>` (repeatable): this commit deliberately removes all of <rev>'s change from a file, which tree-lost.ts would

@@ -144,7 +144,7 @@ fn trDeep(p: vec3f) -> f32 {
     var q: array<vec3f, 3>;
     for (var j = 0u; j < 3u; j++) {
       let v = cards[${vb}u + u32(m.y) + t + j];
-      q[j] = trample(plant(v, i0, i1, i2, 1.0), v, i0, i1, ix).pos;
+      q[j] = trample(plant(v, i0, i1, i2, 1.0), i0, i1, ix).pos;
     }
     // (The three corners, the edges' middles, the middle.)
     for (var s = 0u; s < 7u; s++) {

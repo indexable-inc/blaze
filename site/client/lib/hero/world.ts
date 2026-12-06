@@ -26,9 +26,12 @@ export const BONE = {
 	birdBArmL: 54, birdBHandL: 55, birdBArmR: 56, birdBHandR: 57, birdBTail: 58, birdBFeet: 59,
 	// The thorn (behave.ts scene `thorn`): the sliver, the strip wound on the paw, and the strip loose (story.ts poses them).
 	thornSliver: 60, thornBand: 61, thornStrip: 62,
+	// What the robot builds (projects.ts), each part on its own bone wherever it is (on the scrap heap, in its hands,
+	// laid out at its place, fitted): the bird feeder's post, tray, seed tin and seeds; 76.. the later works.
+	feederPost: 72, feederTray: 73, feederTin: 74, feederSeeds: 75,
 } as const;
 /** How many bones a frame has (engine.ts uploads them, shaders.wgsl.ts reads them): `BONE`, `WORLD_BONE` and rig.ts `ABONE` all fit under it. */
-export const BONES = 64;
+export const BONES = 88;
 
 /** Bones the world moves itself (sky.ts), not the story: from 24 up. */
 export const WORLD_BONE = { shade: 24, dial: 25 } as const;
@@ -238,6 +241,16 @@ const DRUMS = [{ x: 1.7, z: -0.7, col: '#4f7fa3', tilt: 0 }, { x: 2.4, z: -0.9, 
 const LOGS = [[-6.6, 4.6, 0.3, 2.2], [-6.4, 4.95, 0.34, 1.7], [4.3, 3.2, -0.7, 2.0]] as const;
 /** Dead hardware on the quiet side: a tipped terminal, a cabinet half sunk. */
 const HUSKS = { terminal: [3.4, 1.2] as const, cabinet: [5.2, -0.6] as const };
+/**
+ * What the robot builds (projects.ts says when each part is where): the bird feeder, a pipe planted on the open stone
+ * out before the tape cabinets under the ivy, left of the desk, with a plank tray on top (`post` its foot, `len` its length, `r` its
+ * radius and its foot plate's; the tray's half sizes and thickness, the seed tin's radius and height); and the scrap
+ * heap the parts come from, among the stones left of the broken slabs, clear of the crates on the picture.
+ */
+export const WORKS = {
+	feeder: { x: -0.84, z: 0.34, len: 0.64, r: 0.022, foot: 0.04, tray: { hx: 0.16, hz: 0.11, t: 0.024 }, tin: { r: 0.042, h: 0.085 } },
+	heap: { x: -5.0, z: 0.3, r: 0.3, h: 0.3 },
+} as const;
 /** A signboard fallen off its post, its face blank. */
 const SIGN = { x: -4.9, z: 3.35, yaw: 0.5 };
 /** The wood: x, z, height, crown spread. Nothing tall stands toward the afternoon sun (the lower left). */
@@ -368,6 +381,10 @@ export const SOLIDS: Solid[] = [
 	...DRUMS.map((d) => (d.tilt > 1 ? boxed('drum-lying', d.x - 0.46, d.z, 0.48, 0.33, 0, 0.64) : round('drum', d.x, d.z, 0.33, 0.92))),
 	round('stove', STOVE[0], STOVE[2], 0.25, 0.75),
 	round('post', POST[0], POST[2], 0.22, 3.4),
+	// The robot's works (`WORKS`): the feeder's post by its foot plate (from the first, so no way is ever planned
+	// through where it will stand), and the scrap heap.
+	round('works-feeder', WORKS.feeder.x, WORKS.feeder.z, WORKS.feeder.foot, FLOOR + WORKS.feeder.len + WORKS.feeder.tray.t),
+	round('heap', WORKS.heap.x, WORKS.heap.z, WORKS.heap.r, heightAt(WORKS.heap.x, WORKS.heap.z) + WORKS.heap.h),
 	...LOGS.map(([x, z, yaw, len]) => boxed('pipe-lying', x + (Math.cos(yaw) * len) / 2, z - (Math.sin(yaw) * len) / 2, len / 2, 0.18, yaw, 0.34)),
 	round('husk-terminal', HUSKS.terminal[0], HUSKS.terminal[1], 0.5, 0.7),
 	round('husk-cabinet', HUSKS.cabinet[0], HUSKS.cabinet[1], 0.6, 0.9),
@@ -1180,6 +1197,7 @@ function props(mb: Mesh, r: Rng) {
 	// the paw, and loose a long broad rag.)
 	mb.with({ bone: BONE.thornBand }, () => mb.lathe([[0.036, -0.15], [0.043, -0.142], [0.045, -0.11], [0.043, -0.075], [0.036, -0.068]], 10, { col: C.cream, caps: true }));
 	mb.with({ bone: BONE.thornStrip }, () => mb.tube([[-0.1, 0, 0], [-0.05, 0.007, 0.011], [0, 0, -0.006], [0.05, 0.006, 0.009], [0.1, 0, 0]], 0.024, 6, { col: C.cream, flat: 0.22 }));
+	worksMesh(mb);
 	// A dead terminal, tipped over in the ferns on the quiet side, and a cabinet half sunk.
 	mb.at(chain(translate(HUSKS.terminal[0], heightAt(HUSKS.terminal[0], HUSKS.terminal[1]) + 0.2, HUSKS.terminal[1]), rotY(0.5), rotZ(0.28)), () => {
 		mb.at(translate(0, -0.204, 0.136), () => monitor(mb, true));
@@ -1719,4 +1737,39 @@ export function buildWorld(mb: Mesh, r: Rng): { crowns: Crown[]; ivy: IvyPlan } 
 	const plan = ivy(rng(IVY_SEED));
 	for (const c of plan.creepers) mb.tube(c.pts, IVY_STEM, 3, { col: C.bark, mat: MAT.wood, thin: true, noline: true });
 	return { crowns, ivy: plan };
+}
+
+/**
+ * The robot's works as drawn (`WORKS`): the scrap heap where it stands, and each part of what it builds on its own
+ * bone, in the part's own frame (projects.ts places the bone; a part not there yet is shrunk to nothing). Few big soft
+ * shapes, each detail once: the post a rusted pipe on a foot plate with a flange on top; the tray a plank with one
+ * rail along its back; the tin a can with a red band; the seeds a low mound.
+ */
+function worksMesh(mb: Mesh) {
+	const f = WORKS.feeder;
+	mb.with({ bone: BONE.feederPost }, () => {
+		mb.lathe([[f.foot, 0], [f.foot, 0.012], [f.r + 0.006, 0.02], [f.r, 0.03], [f.r, f.len - 0.012], [f.r + 0.014, f.len - 0.01], [f.r + 0.014, f.len], [0, f.len]], 10, { col: C.rust, mat: MAT.iron, param: 180 });
+	});
+	mb.with({ bone: BONE.feederTray }, () => {
+		const t = f.tray;
+		mb.box([0, t.t / 2, 0], [2 * t.hx, t.t, 2 * t.hz], { col: C.wood, mat: MAT.wood });
+		mb.box([0, t.t + 0.012, -t.hz + 0.01], [2 * t.hx, 0.024, 0.02], { col: C.woodDark, mat: MAT.wood });
+	});
+	mb.with({ bone: BONE.feederTin }, () => {
+		const n = f.tin;
+		mb.lathe([[0, 0], [n.r, 0], [n.r, n.h], [n.r - 0.005, n.h], [n.r - 0.005, 0.01], [0, 0.01]], 12, { col: C.ironPale, mat: MAT.iron, param: 60 });
+		mb.lathe([[n.r + 0.002, 0.025], [n.r + 0.002, 0.06]], 12, { col: C.verm, noline: true });
+	});
+	mb.with({ bone: BONE.feederSeeds }, () => {
+		mb.blob([0.07, 0.016, 0.045], (d) => 1 + 0.15 * noise2(d[0] * 9, d[2] * 9), { col: C.beigeDark, sit: true, rings: 4, seg: 10 });
+	});
+	// The heap: a low mound of earth and moss with a pipe end, a wheel stood on edge, a plank and an old tin in it.
+	const h = WORKS.heap;
+	mb.at(translate(h.x, heightAt(h.x, h.z), h.z), () => {
+		mb.blob([h.r, h.h * 0.55, h.r * 0.85], (d) => 1 + 0.12 * noise2(d[0] * 5, d[2] * 5), { col: C.bark, mat: MAT.ground, sit: true });
+		mb.at(chain(translate(-0.05, 0.12, -0.08), rotY(0.6), rotZ(-1.25)), () => mb.lathe([[0.07, 0], [0.07, 0.5], [0.055, 0.5], [0.055, 0]], 10, { col: C.rustDark, mat: MAT.iron, param: 220 }));
+		mb.at(chain(translate(0.1, 0.2, 0.05), rotY(-0.4), rotX(Math.PI / 2 - 0.25)), () => mb.lathe([[0.15, -0.03], [0.17, 0], [0.15, 0.03], [0.1, 0.03], [0.1, -0.03]], 14, { col: C.ironDark, mat: MAT.iron, param: 120 }));
+		mb.at(chain(translate(-0.12, 0.13, 0.12), rotY(0.3), rotZ(0.35)), () => mb.box([0, 0, 0], [0.42, 0.025, 0.1], { col: C.woodDark, mat: MAT.wood }));
+		mb.at(chain(translate(0.16, 0.1, -0.12), rotX(0.4)), () => mb.lathe([[0, 0], [0.045, 0], [0.045, 0.09], [0.04, 0.09], [0.04, 0.01], [0, 0.01]], 10, { col: C.rust, mat: MAT.iron, param: 200 }));
+	});
 }

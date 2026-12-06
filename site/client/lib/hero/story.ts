@@ -22,6 +22,7 @@
  */
 import { Math } from './dmath';
 import { birdBones, wormCards } from './birds';
+import { worksBones } from './projects';
 import { BURNS, DT, KETTLE_MOUTH, S, STORY_AT, Sim, type SimEvent, TERMINAL_FRONT, THORN_PAD, askedScenes, groundAt, rehearsal } from './behave';
 import type { Frame, LightSpec } from './engine';
 import { type M4, type V3, about, add, chain, clamp, hex, ident, lerp3, mul, rotY, rotZ, scale, smooth, translate, xform } from './math';
@@ -353,6 +354,8 @@ export function frameOf(w: Sim, time: number, input: Input): Frame {
 	// on the smooth clock, so the wingbeat is drawn at the screen's rate.
 	const birdMoves = w.birdMoves.slice();
 	birdBones(bones, time, (input.weather ?? CLEAR).wetAt, birdMoves);
+	// What the robot builds (projects.ts): each part where it is, on the heap, in its hands, laid out or fitted.
+	worksBones(w, bones);
 	for (let i = 0; i < BONES; i++) if (!bones[i]) bones[i] = IDENT;
 
 	// ---- cards: the flame on the fox's tail, its sparks, the butterfly, a splash, the spark on the cable ----
