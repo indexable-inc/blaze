@@ -526,6 +526,10 @@ pub enum Rule {
     /// with single-expression bodies and no early exits, where `.map(...)` / `.and_then(...)` belongs:
     /// `blaze::manual_option_result_combinator`, rules/manual_option_result_combinator.rs.
     ManualOptionResultCombinator = 97,
+    /// `#[allow(...)]` / `#![allow(...)]` and `#[expect(...)]` missing `reason = "..."` in
+    /// first-party code (deny-by-default): `blaze::prefer_expect_over_allow`,
+    /// rules/prefer_expect_over_allow.rs.
+    PreferExpectOverAllow = 98,
 }
 
 impl Rule {
@@ -1100,6 +1104,7 @@ pub enum Template {
     TempVecBetweenLoops = 1095,
     ImpureCombinatorCapture = 1096,
     ManualOptionResultCombinator = 1097,
+    PreferExpectOverAllow = 1098,
 }
 
 impl Template {
@@ -1977,7 +1982,7 @@ impl Step {
         Rule::ManualOptionResultCombinator,
     ];
     /// The rules of [`Step::Edition`].
-    pub const EDITION: [Rule; 35] = [
+    pub const EDITION: [Rule; 36] = [
         Rule::UnsafeComment,
         Rule::Untyped,
         Rule::Recursion,
@@ -2013,6 +2018,7 @@ impl Step {
         Rule::ManualStateMachine,
         Rule::ManualCapThreading,
         Rule::NonLinearTransfer,
+        Rule::PreferExpectOverAllow,
     ];
 
     /// The step as configuration writes it (`rust`, `suggest`, `edition`, `strict`).
@@ -2063,7 +2069,8 @@ impl Step {
                 .with(Rule::ManualFoldReduce)
                 .with(Rule::TempVecBetweenLoops)
                 .with(Rule::ImpureCombinatorCapture)
-                .with(Rule::ManualOptionResultCombinator),
+                .with(Rule::ManualOptionResultCombinator)
+                .with(Rule::PreferExpectOverAllow),
         }
     }
 
@@ -2094,6 +2101,7 @@ impl Step {
             .with(Rule::ManualStateMachine, Level::Error)
             .with(Rule::ManualCapThreading, Level::Error)
             .with(Rule::NonLinearTransfer, Level::Error)
+            .with(Rule::PreferExpectOverAllow, Level::Error)
     }
 }
 
