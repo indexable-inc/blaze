@@ -953,6 +953,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "blaze-fact-shim"
+version = "0.0.0"
+dependencies = [
+ "blaze-build-script",
+ "blaze-core",
+ "blaze-hex",
+ "blaze-ids",
+ "blaze-own",
+ "blaze-sys",
+]
+
+[[package]]
 name = "blaze-fetch"
 version = "0.0.0"
 dependencies = [
@@ -1643,6 +1655,7 @@ dependencies = [
  "blaze-comptime-sys",
  "blaze-core",
  "blaze-expand",
+ "blaze-fact-shim",
  "blaze-fetch",
  "blaze-file-items",
  "blaze-format",

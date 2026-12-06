@@ -1,0 +1,30 @@
+[package]
+name = "blaze-fact-shim"
+description = "Multi-call fact shim (`cargo`, `pkg-config`, `pkgconf`, `rustc`, `sw_vers`) for confined native build scripts: answers from pinned facts, static probe tables, or parent probe RPC without pulling in `blaze-cli` or TLS"
+publish = false
+
+version.workspace = true
+authors.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+
+[lib]
+doctest = false
+
+[[bin]]
+name = "blaze-fact-shim"
+path = "src/main.rs"
+doctest = false
+
+[dependencies]
+blaze-build-script.workspace = true
+blaze-core.workspace = true
+blaze-hex.workspace = true
+blaze-ids.workspace = true
+blaze-own = { workspace = true, features = ["std"] }
+blaze-sys.workspace = true
+
+[lints]
+workspace = true

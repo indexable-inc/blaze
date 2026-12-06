@@ -39,69 +39,39 @@ use std::{
 
 use blaze_build_script::{
     fact_shim::{
-        self, BIN_DIR, FOLDER_VAR, LOG_DIR, LOG_FILE, PINS_FILE, PROBES_FILE, PROGRAMS,
+        self, BIN_DIR, LOG_DIR, LOG_FILE, PINS_FILE, PROBES_FILE, PROGRAMS,
         REFUSED_CODE, RPC_DIR, RPC_READY_FILE, RUSTC_PROBE_PREFIX, SHIM_NAME, RpcReady,
     },
     probe::Table,
-    probe_ask::{self, Ask, Snippet},
 };
 #[cfg(unix)]
 use blaze_build_script::{
     fact_shim::{
-        DOORBELL_QUIT, MAX_PROBE_RPCS, MAX_RPC_ENV, MAX_RPC_REQ_BYTES, MAX_RPC_RES_BYTES,
+        DOORBELL_QUIT, MAX_PROBE_RPCS, MAX_RPC_REQ_BYTES,
         ProbeRpcResponse, RPC_REQ_FIFO, RPC_TOKEN_LEN, RpcDoorbell,
     },
-    probe_check,
 };
 #[cfg(unix)]
 use blaze_core::wait::{Clock as _, Deadline, Monotonic, Waited, readable};
+use blaze_fact_shim::{REPLY_V1, format_rustc_subject, pkg_config, reply_digest};
+#[cfg(unix)]
+use blaze_fact_shim::{make_fifo_path, open_fifo_rw_nonblock, read_file_capped};
+pub use blaze_fact_shim::{load_rpc_ready, rpc_ask_rustc_probe, shim_main};
 use blaze_ids::ContentId;
 use blaze_own::{AString, Alloc, Heap, String, Vec};
 #[cfg(unix)]
 use blaze_sys::{
     Fd,
-    posix::{
-        io::{OpenFlags, PollEvents, PollFd},
-        proc::{make_fifo, stat_fd},
-    },
+    posix::io::{OpenFlags, PollEvents, PollFd},
 };
 
-const MAX_PROBE_SNIPPET_BYTES: u64 = 4 * 1024 * 1024;
 #[cfg(unix)]
 const MAX_RPC_DOORBELL_BUF: usize = 64 * 1024;
 #[cfg(unix)]
 const RPC_POLL_SLICE: Duration = Duration::from_millis(250);
-#[cfg(unix)]
-const RPC_DEFAULT_TIMEOUT: Duration = Duration::from_secs(120);
-
-fn read_file_bounded<'a>(path: &Path, alloc: Alloc<'a>) -> io::Result<blaze_own::AVec<'a, u8>> {
-    let file = std::fs::File::open(path)?;
-    if !file.metadata()?.is_file() {
-        return Err(io::Error::from(io::ErrorKind::InvalidInput));
-    }
-    read_bounded(file, alloc)
-}
 
 fn write_file(path: &str, bytes: &[u8]) -> io::Result<()> {
     std::fs::write(path, bytes)
-}
-
-fn read_bounded<'a>(mut reader: impl io::Read, alloc: Alloc<'a>) -> io::Result<blaze_own::AVec<'a, u8>> {
-    let mut out = Vec::new_in(alloc);
-    let mut buf = [0u8; 8192];
-    loop {
-        let n = reader.read(&mut buf)?;
-        if n == 0 {
-            break;
-        }
-        if let Some(chunk) = buf.get(..n) {
-            out.extend_from_slice(chunk);
-        }
-        if u64::try_from(out.len()).unwrap_or(u64::MAX) > MAX_PROBE_SNIPPET_BYTES {
-            return Err(io::Error::from(io::ErrorKind::InvalidData));
-        }
-    }
-    Ok(out)
 }
 
 fn join_parts<'a>(parts: &[&str], alloc: Alloc<'a>) -> AString<'a> {
@@ -118,7 +88,7 @@ use crate::{
     fact_pins::{FactNow, fact_now},
     script_probes::ScriptProbes,
     script_sandbox::{Read, file_answer},
-    spawn_route::{FactPins, reply_digest},
+    spawn_route::FactPins,
 };
 
 /// Where the shim is placed under a command's native work folder.
@@ -141,8 +111,6 @@ pub fn pins_digest(pins: Option<&FactPins>, alloc: Alloc<'_>) -> ContentId {
 pub fn image_digest(path: &Path) -> std::io::Result<ContentId> {
     Ok(file_answer(&std::fs::read(path)?))
 }
-
-const REPLY_V1: &str = "pkg-config-reply-v1\n";
 
 /// Why the fact shim cannot be placed, prepared or read; each names the path.
 #[derive(Debug)]
@@ -340,57 +308,6 @@ fn rpc_token_for(folder: &str, checker_id: &ContentId) -> [u8; RPC_TOKEN_LEN] {
     let mut token = [0u8; RPC_TOKEN_LEN];
     token.copy_from_slice(&digest.0[..RPC_TOKEN_LEN]);
     token
-}
-
-#[cfg(unix)]
-fn make_fifo_path(path: &str) -> io::Result<()> {
-    let cstr = std::ffi::CString::new(path.as_bytes()).map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
-    make_fifo(blaze_sys::Path::new(&cstr), 0o600)
-        .map_err(|errno| io::Error::from_raw_os_error(i32::from(errno.raw())))?;
-    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
-}
-
-#[cfg(unix)]
-fn open_fifo_rw_nonblock(path: &str) -> io::Result<std::fs::File> {
-    let nonblock = OpenFlags::NONBLOCK.bits() as core::ffi::c_int;
-    std::fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .custom_flags(nonblock)
-        .open(path)
-}
-
-#[cfg(unix)]
-fn read_file_capped<'a>(path: &Path, cap: usize, alloc: Alloc<'a>) -> io::Result<blaze_own::AVec<'a, u8>> {
-    let file = std::fs::File::open(path)?;
-    if !file.metadata()?.is_file() {
-        return Err(io::Error::from(io::ErrorKind::InvalidInput));
-    }
-    let mut out = Vec::new_in(alloc);
-    let mut reader = file;
-    let mut buf = [0u8; 8192];
-    loop {
-        let n = reader.read(&mut buf)?;
-        if n == 0 {
-            break;
-        }
-        if out.len().saturating_add(n) > cap {
-            return Err(io::Error::from(io::ErrorKind::InvalidData));
-        }
-        if let Some(chunk) = buf.get(..n) {
-            out.extend_from_slice(chunk);
-        }
-    }
-    Ok(out)
-}
-
-fn format_rustc_subject(args: &[&str]) -> std::string::String {
-    let mut subject = std::string::String::from("rustc");
-    for arg in args {
-        subject.push('\n');
-        subject.push_str(arg);
-    }
-    subject
 }
 
 #[cfg(unix)]
@@ -748,10 +665,6 @@ pub struct Asked {
     pub probes: std::vec::Vec<ProbeRpcReceipt>,
 }
 
-fn pkg_config(subject: &str) -> bool {
-    subject.split('\n').next() == Some("pkg-config")
-}
-
 fn receipt(text: &str) -> Option<(&str, ContentId)> {
     let (hex, subject) = text.split_once('\n')?;
     if !pkg_config(subject) {
@@ -833,402 +746,6 @@ pub fn reads_with_rpc(
     asked.refused.sort();
     asked.refused.dedup();
     Ok(asked)
-}
-
-#[cfg(unix)]
-fn stdout_is_read() -> bool {
-    const S_IFMT: u32 = 0o170000;
-    const S_IFCHR: u32 = 0o020000;
-    match stat_fd(Fd::new(1)) {
-        Ok(st) => (u32::from(st.st_mode) & S_IFMT) != S_IFCHR,
-        Err(_) => true,
-    }
-}
-
-/// Reads and decodes `<folder>/rpc/ready` written by [`ProbeRpcServer::start`], returning
-/// `Ok(None)` when dynamic probe RPC is not enabled for this run.
-pub fn load_rpc_ready(folder: &Path) -> Result<Option<RpcReady>, std::string::String> {
-    let path = folder.join(RPC_DIR).join(RPC_READY_FILE);
-    match std::fs::read(&path) {
-        Ok(bytes) => fact_shim::decode_rpc_ready(&bytes)
-            .map(Some)
-            .map_err(|e| format!("{}: {e}", path.display())),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
-        Err(e) => Err(format!("{}: {e}", path.display())),
-    }
-}
-
-#[cfg(unix)]
-fn collect_probe_env<'a>(
-    snippet: &[u8],
-    alloc: Alloc<'a>,
-) -> blaze_own::AVec<'a, (AString<'a>, AString<'a>)> {
-    let mut env_pairs: blaze_own::AVec<'a, (AString<'a>, AString<'a>)> = Vec::new_in(alloc);
-    if let Ok(bootstrap) = std::env::var("RUSTC_BOOTSTRAP") {
-        env_pairs.push((
-            String::from_str_in("RUSTC_BOOTSTRAP", alloc),
-            String::from_str_in(&bootstrap, alloc),
-        ));
-    }
-    if !snippet.is_empty()
-        && let Some(names) = probe_check::needed_env_names(snippet, alloc)
-    {
-        for &name in names.iter() {
-            if name == "RUSTC_BOOTSTRAP" || env_pairs.len() >= MAX_RPC_ENV {
-                continue;
-            }
-            if let Ok(val) = std::env::var(name) {
-                env_pairs.push((String::from_str_in(name, alloc), String::from_str_in(&val, alloc)));
-            }
-        }
-    }
-    env_pairs.sort_by(|a, b| a.0.as_str().cmp(b.0.as_str()));
-    env_pairs
-}
-
-/// Sends one `rustc` probe request from a confined `blaze-fact-shim` child to the parent
-/// [`ProbeRpcServer`] over `<folder>/rpc/` with bounded `blaze_core::wait::readable` waits.
-#[cfg(unix)]
-pub fn rpc_ask_rustc_probe<'a>(
-    folder: &Path,
-    ready: &RpcReady,
-    args: &[&str],
-    snippet: &[u8],
-    alloc: Alloc<'a>,
-) -> fact_shim::Reply<'a> {
-    let raw_subject = String::from_str_in(&format_rustc_subject(args), alloc);
-    let fail = |why: &str| -> fact_shim::Reply<'a> {
-        let stderr = blaze_own::format_in!(
-            alloc,
-            "{SHIM_NAME}: `{}` probe RPC failed (rule 3): {why}\n",
-            raw_subject.as_str().replace('\n', " ")
-        );
-        fact_shim::Reply {
-            code: REFUSED_CODE,
-            stdout: String::new_in(alloc),
-            stderr,
-            answered: false,
-            subject: String::from_str_in(raw_subject.as_str(), alloc),
-        }
-    };
-
-    let rpc_dir = folder.join(RPC_DIR);
-    let env_owned = collect_probe_env(snippet, alloc);
-    let mut env_refs: blaze_own::AVec<'_, (&str, &str)> = Vec::with_capacity_in(env_owned.len(), alloc);
-    for (k, v) in env_owned.iter() {
-        env_refs.push((k.as_str(), v.as_str()));
-    }
-    let mut req_bytes = Vec::new_in(alloc);
-    if let Err(e) = fact_shim::encode_probe_rpc_request(
-        &ready.token,
-        stdout_is_read(),
-        args,
-        env_refs.as_slice(),
-        snippet,
-        &mut req_bytes,
-    ) {
-        return fail(&format!("encoding request: {e}"));
-    }
-
-    // Reserve a unique request id via O_CREAT|O_EXCL so concurrent shims never collide.
-    let pid = std::process::id();
-    let mut chosen_id: Option<std::string::String> = None;
-    let mut req_path = std::path::PathBuf::new();
-    for seq in 0u32..64 {
-        let candidate = format!("{pid}-{seq}");
-        let path = rpc_dir.join(format!("q-{candidate}.req"));
-        match std::fs::OpenOptions::new().write(true).create_new(true).open(&path) {
-            Ok(mut f) => {
-                if let Err(e) = f.write_all(req_bytes.as_slice()) {
-                    let _ = std::fs::remove_file(&path);
-                    return fail(&format!("writing {}: {e}", path.display()));
-                }
-                req_path = path;
-                chosen_id = Some(candidate);
-                break;
-            }
-            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
-            Err(e) => return fail(&format!("creating {}: {e}", path.display())),
-        }
-    }
-    let Some(id) = chosen_id else {
-        return fail("exhausted unique probe RPC request slots");
-    };
-
-    let reply_fifo_path = rpc_dir.join(format!("r-{id}.fifo"));
-    let reply_fifo_str = match reply_fifo_path.to_str() {
-        Some(s) => s,
-        None => {
-            let _ = std::fs::remove_file(&req_path);
-            return fail("reply FIFO path is not UTF-8");
-        }
-    };
-    if let Err(e) = make_fifo_path(reply_fifo_str) {
-        let _ = std::fs::remove_file(&req_path);
-        return fail(&format!("creating reply FIFO {reply_fifo_str}: {e}"));
-    }
-    // Open reply FIFO O_RDWR|O_NONBLOCK BEFORE ringing the parent doorbell so:
-    // (1) parent's O_WRONLY|O_NONBLOCK open never races with ENXIO, and
-    // (2) macOS/BSD poll(POLLIN) never returns spurious POLLHUP while waiting for the parent.
-    let mut reply_fifo = match open_fifo_rw_nonblock(reply_fifo_str) {
-        Ok(f) => f,
-        Err(e) => {
-            let _ = std::fs::remove_file(&reply_fifo_path);
-            let _ = std::fs::remove_file(&req_path);
-            return fail(&format!("opening reply FIFO {reply_fifo_str}: {e}"));
-        }
-    };
-
-    let mut doorbell = Vec::new_in(alloc);
-    if let Err(e) = fact_shim::encode_rpc_doorbell(&ready.token, &id, &mut doorbell) {
-        let _ = std::fs::remove_file(&reply_fifo_path);
-        let _ = std::fs::remove_file(&req_path);
-        return fail(&format!("encoding doorbell: {e}"));
-    }
-    let req_fifo_path = rpc_dir.join(RPC_REQ_FIFO);
-    let nonblock = OpenFlags::NONBLOCK.bits() as core::ffi::c_int;
-    let ring = std::fs::OpenOptions::new()
-        .write(true)
-        .custom_flags(nonblock)
-        .open(&req_fifo_path)
-        .and_then(|mut f| f.write(doorbell.as_slice()));
-    match ring {
-        Ok(n) if n == doorbell.len() => {}
-        Ok(_) => {
-            let _ = std::fs::remove_file(&reply_fifo_path);
-            let _ = std::fs::remove_file(&req_path);
-            return fail("short write to probe RPC doorbell FIFO");
-        }
-        Err(e) => {
-            let _ = std::fs::remove_file(&reply_fifo_path);
-            let _ = std::fs::remove_file(&req_path);
-            return fail(&format!("ringing {}: {e}", req_fifo_path.display()));
-        }
-    }
-
-    let timeout = Duration::from_millis(ready.timeout_ms).min(RPC_DEFAULT_TIMEOUT);
-    let clock = Monotonic::new();
-    let deadline = Deadline::after(clock.now(), timeout);
-    let mut wake_byte = [0u8; 1];
-    loop {
-        match reply_fifo.read(&mut wake_byte) {
-            Ok(n) if n >= 1 => break,
-            Ok(_) => {}
-            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
-            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-            Err(e) => {
-                let _ = std::fs::remove_file(&reply_fifo_path);
-                let _ = std::fs::remove_file(&req_path);
-                return fail(&format!("reading reply FIFO: {e}"));
-            }
-        }
-        let mut fds = [PollFd::new(Fd::new(reply_fifo.as_raw_fd()), PollEvents::IN)];
-        match readable("blaze-fact-shim waiting for parent probe RPC reply", &mut fds, Some(deadline), &clock) {
-            Ok(Waited::Ready(_)) => continue,
-            Ok(Waited::Deadline) => {
-                let _ = std::fs::remove_file(&reply_fifo_path);
-                let _ = std::fs::remove_file(&req_path);
-                return fail(&format!("timed out after {} ms waiting for parent ProbeChecker", timeout.as_millis()));
-            }
-            Err(e) => {
-                let _ = std::fs::remove_file(&reply_fifo_path);
-                let _ = std::fs::remove_file(&req_path);
-                return fail(&format!("waiting on reply FIFO: {e}"));
-            }
-        }
-    }
-    drop(reply_fifo);
-    let _ = std::fs::remove_file(&reply_fifo_path);
-
-    let res_path = rpc_dir.join(format!("a-{id}.res"));
-    let res_bytes = match read_file_capped(&res_path, MAX_RPC_RES_BYTES, alloc) {
-        Ok(bytes) => {
-            let _ = std::fs::remove_file(&res_path);
-            bytes
-        }
-        Err(e) => {
-            let _ = std::fs::remove_file(&res_path);
-            return fail(&format!("reading {}: {e}", res_path.display()));
-        }
-    };
-    let resp = match fact_shim::decode_probe_rpc_response(res_bytes.as_slice()) {
-        Ok(resp) => resp,
-        Err(e) => return fail(&format!("decoding response: {e}")),
-    };
-    let stdout = match core::str::from_utf8(resp.stdout) {
-        Ok(s) => String::from_str_in(s, alloc),
-        Err(_) => String::from_str_in(&std::string::String::from_utf8_lossy(resp.stdout), alloc),
-    };
-    let stderr = match core::str::from_utf8(resp.stderr) {
-        Ok(s) => String::from_str_in(s, alloc),
-        Err(_) => String::from_str_in(&std::string::String::from_utf8_lossy(resp.stderr), alloc),
-    };
-    let subject = if resp.answered {
-        let mut key_hex_buf = [0u8; 64];
-        let mut dig_hex_buf = [0u8; 64];
-        let key_hex = blaze_hex::encode_array_str(&resp.probe_key, &mut key_hex_buf);
-        let dig_hex = blaze_hex::encode_array_str(&resp.digest, &mut dig_hex_buf);
-        join_parts(&[RUSTC_PROBE_PREFIX, key_hex, "\n", dig_hex], alloc)
-    } else {
-        raw_subject
-    };
-    fact_shim::Reply { code: resp.code, stdout, stderr, answered: resp.answered, subject }
-}
-
-/// Refuses dynamic probe RPC loudly on non-Unix OSes where POSIX FIFOs are unavailable (rule 3).
-#[cfg(not(unix))]
-pub fn rpc_ask_rustc_probe<'a>(
-    _folder: &Path,
-    _ready: &RpcReady,
-    args: &[&str],
-    _snippet: &[u8],
-    alloc: Alloc<'a>,
-) -> fact_shim::Reply<'a> {
-    let raw_subject = String::from_str_in(&format_rustc_subject(args), alloc);
-    let stderr = blaze_own::format_in!(
-        alloc,
-        "{SHIM_NAME}: `{}` probe RPC failed (rule 3): POSIX FIFO probe RPC is not supported on this OS\n",
-        raw_subject.as_str().replace('\n', " ")
-    );
-    fact_shim::Reply {
-        code: REFUSED_CODE,
-        stdout: String::new_in(alloc),
-        stderr,
-        answered: false,
-        subject: raw_subject,
-    }
-}
-
-/// The shim binary's body: answer `argv` from the run's pins file (the folder in
-/// [`FOLDER_VAR`]), probe table, or parent [`ProbeRpcServer`], log the question, print, and
-/// return the exit code. Every failure is a refusal with [`REFUSED_CODE`] naming the program
-/// and why; it never runs the machine's tool.
-pub fn shim_main(heap: &Heap) -> i32 {
-    let alloc = heap.alloc();
-    let argv: std::vec::Vec<std::string::String> = match std::env::args_os().map(|a| a.into_string()).collect::<Result<_, _>>() {
-        Ok(argv) => argv,
-        Err(_) => return say_refused("an argument is not UTF-8"),
-    };
-    let Some((argv0, rest)) = argv.split_first() else { return say_refused("no argv[0]") };
-    let mut args = blaze_own::Vec::new_in(alloc);
-    for a in rest {
-        args.push(a.as_str());
-    }
-    let Some(folder) = std::env::var_os(FOLDER_VAR) else {
-        return say_refused(&format!("`{argv0}`: no {FOLDER_VAR}: started outside blaze's native runner"));
-    };
-    let folder = std::path::PathBuf::from(folder);
-    let say_err = |label: &str, msg: &str| -> i32 {
-        let text = if label.is_empty() {
-            join_parts(&["`", argv0, "`: ", msg], alloc)
-        } else {
-            join_parts(&["`", argv0, "`: ", label, ": ", msg], alloc)
-        };
-        say_refused(text.as_str())
-    };
-    let pins_path = folder.join(PINS_FILE);
-    let pins_bytes = match std::fs::read(&pins_path) {
-        Ok(bytes) => bytes,
-        Err(e) => return say_err(&pins_path.to_string_lossy(), &e.to_string()),
-    };
-    let text = match core::str::from_utf8(&pins_bytes) {
-        Ok(text) => text,
-        Err(e) => return say_err(&pins_path.to_string_lossy(), &e.to_string()),
-    };
-    let pins = match fact_shim::decode_pins(text) {
-        Ok(pins) => pins,
-        Err(e) => return say_err("", &e.to_string()),
-    };
-    let mut reply = if fact_shim::program_name(argv0) == "rustc" {
-        match probe_ask::classify(&args, alloc) {
-            Ok(Ask::Compile(compile)) => {
-                let probes_path = folder.join(PROBES_FILE);
-                let probes_bytes = match std::fs::read(&probes_path) {
-                    Ok(bytes) => bytes,
-                    Err(e) => return say_err(&probes_path.to_string_lossy(), &e.to_string()),
-                };
-                let (probe_host, probe_rows) = match fact_shim::decode_probes(&probes_bytes, alloc) {
-                    Ok(decoded) => decoded,
-                    Err(e) => return say_err("", &e.to_string()),
-                };
-                let snippet = match compile.input {
-                    Snippet::Stdin => match read_bounded(io::stdin().lock(), alloc) {
-                        Ok(bytes) => bytes,
-                        Err(e) => return say_err("reading probe stdin", &e.to_string()),
-                    },
-                    Snippet::File(path) => match read_file_bounded(Path::new(path), alloc) {
-                        Ok(bytes) => bytes,
-                        Err(e) => return say_err(path, &e.to_string()),
-                    },
-                };
-                let rpc_ready = match load_rpc_ready(&folder) {
-                    Ok(ready) => ready,
-                    Err(msg) => return say_err("", &msg),
-                };
-                let bootstrap_gated = std::env::var_os("RUSTC_BOOTSTRAP").is_some_and(|v| v == "-1");
-                if bootstrap_gated && let Some(ready) = rpc_ready {
-                    rpc_ask_rustc_probe(&folder, &ready, &args, snippet.as_slice(), alloc)
-                } else {
-                    let static_reply = fact_shim::ask_rustc_probe(
-                        &args,
-                        snippet.as_slice(),
-                        probe_host,
-                        &Table { rows: probe_rows.as_slice() },
-                        alloc,
-                    );
-                    if static_reply.answered {
-                        static_reply
-                    } else if let Some(ready) = rpc_ready {
-                        rpc_ask_rustc_probe(&folder, &ready, &args, snippet.as_slice(), alloc)
-                    } else {
-                        static_reply
-                    }
-                }
-            }
-            Ok(Ask::Print { .. }) => match load_rpc_ready(&folder) {
-                Ok(Some(ready)) => rpc_ask_rustc_probe(&folder, &ready, &args, b"", alloc),
-                Ok(None) => fact_shim::ask(argv0, &args, pins.as_ref(), alloc),
-                Err(msg) => return say_err("", &msg),
-            },
-            Ok(Ask::Version { .. }) | Err(_) => fact_shim::ask(argv0, &args, pins.as_ref(), alloc),
-        }
-    } else {
-        fact_shim::ask(argv0, &args, pins.as_ref(), alloc)
-    };
-    let printed = (|| -> io::Result<()> {
-        let mut stdout = io::stdout().lock();
-        stdout.write_all(reply.stdout.as_bytes())?;
-        stdout.flush()?;
-        let mut stderr = io::stderr().lock();
-        stderr.write_all(reply.stderr.as_bytes())?;
-        stderr.flush()
-    })();
-    if printed.is_err() {
-        reply.answered = false;
-    } else if reply.answered && pkg_config(reply.subject.as_str()) {
-        let digest = reply_digest(reply.code, reply.stdout.as_bytes(), reply.stderr.as_bytes());
-        reply.subject = blaze_own::format_in!(alloc, "{REPLY_V1}{digest:x}\n{}", reply.subject.as_str());
-    }
-    let mut entry = Vec::new_in(alloc);
-    fact_shim::log_entry(&reply, &mut entry);
-    let log = folder.join(LOG_DIR).join(LOG_FILE);
-    // One write of a whole entry with O_APPEND: entries of concurrent questions never mix.
-    let logged = std::fs::OpenOptions::new().append(true).open(&log).and_then(|mut file| file.write(&entry));
-    if matches!(logged, Ok(written) if written != entry.len()) {
-        return say_refused("short write to the native fact receipt log");
-    }
-    if let Err(e) = logged {
-        return say_refused(&format!("`{argv0}`: its log {}: {e}", log.display()));
-    }
-    if printed.is_err() {
-        return REFUSED_CODE;
-    }
-    reply.code
-}
-
-fn say_refused(why: &str) -> i32 {
-    let _ = writeln!(std::io::stderr(), "{SHIM_NAME}: refused (D112 interim, rule 3): {why}");
-    REFUSED_CODE
 }
 
 #[cfg(test)]

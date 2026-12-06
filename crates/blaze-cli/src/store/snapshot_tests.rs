@@ -39,7 +39,7 @@ fn a_snapshot_after_a_phase_commit_reads_its_records_from_eight_threads() {
     let fs = io.need_fs().expect("files");
     let err = io.need_err().expect("err");
     let clock = io.need_clock().expect("a clock");
-    let home = Home::of(&cx, &fs, Some(HOME)).expect("the home");
+    let home = Home::of(&cx, &fs, Some(crate::store::HomeRoot::UserHome(HOME))).expect("the home");
     let heap = blaze_own::testing::heap();
     let lent = home.open_store(&Settings::default(), Facts { boot: Some(1), nonce: 31 }, heap.alloc()).expect("the store opens");
     let frame = cx.frame();

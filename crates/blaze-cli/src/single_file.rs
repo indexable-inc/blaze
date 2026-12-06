@@ -208,7 +208,7 @@ fn read_absolute(cx: &Cx, fs: &Fs, raw: &str, out: &mut Bytes<'_>) -> Result<(),
 pub(crate) fn prepare<'f>(
     cx: &Cx,
     fs: &Fs,
-    home_var: Option<&str>,
+    home_root: Option<crate::store::HomeRoot<'_>>,
     raw: &str,
     frame: &'f Frame,
 ) -> Result<Located<'f>, CliError> {
@@ -244,13 +244,13 @@ pub(crate) fn prepare<'f>(
     let manifest_rel = bstd::mem::format_in!(frame, "{}/Cargo.toml", rel_ws.as_str());
     let main_rel = bstd::mem::format_in!(frame, "{}/src/main.rs", rel_ws.as_str());
 
-    let home = Home::of(cx, fs, home_var)?;
+    let home = Home::of(cx, fs, home_root)?;
     write_if_changed(cx, home.dir(), manifest_rel.as_str(), synth.manifest.as_bytes(), frame)?;
     write_if_changed(cx, home.dir(), main_rel.as_str(), synth.source.as_bytes(), frame)?;
     let ws_dir = home.dir().subdir(&Path::new(rel_ws.as_str())?);
 
-    let abs_at = match home_var {
-        Some(h) => bstd::mem::format_in!(frame, "{}/.blaze/{}", h.trim_end_matches('/'), rel_ws.as_str()),
+    let abs_at = match home_root {
+        Some(root) => root.format_subpath(rel_ws.as_str(), frame),
         None => bstd::mem::format_in!(frame, ".blaze/{}", rel_ws.as_str()),
     };
     let at = crate::work::held_str(abs_at.as_str(), frame);

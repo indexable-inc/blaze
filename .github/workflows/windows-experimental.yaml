@@ -142,8 +142,9 @@ jobs:
           cargo "+$env:PINNED_TC" check --locked -p blaze-proc-macro --no-default-features
           cargo "+$env:PINNED_TC" check --locked -p blaze-proc-macro --no-default-features --features runtime
           cargo "+$env:PINNED_TC" check --locked -p blaze-cli --bin blaze --no-default-features
-          cargo "+$env:PINNED_TC" check --locked -p blaze-cli --bin blaze --bin blaze-fact-shim --no-default-features --features sandbox
-          cargo "+$env:PINNED_TC" check --locked -p blaze-cli --bin blaze --bin blaze-fact-shim
+          cargo "+$env:PINNED_TC" check --locked -p blaze-cli --bin blaze --no-default-features --features sandbox
+          cargo "+$env:PINNED_TC" check --locked -p blaze-cli --bin blaze
+          cargo "+$env:PINNED_TC" check --locked -p blaze-fact-shim --bin blaze-fact-shim
           cargo "+$env:PINNED_TC" test --locked -p blaze-sys -p blaze-paths -p blaze-world -p blaze-export -p blaze-launch-rt --lib
 
   build-experimental-release:
@@ -204,7 +205,8 @@ jobs:
         run: |
           $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
           [System.IO.File]::WriteAllText((Resolve-Path 'crates/blaze-cli/RELEASE').Path, "$($env:BLAZE_RELEASE)`n", $utf8NoBom)
-          cargo "+$env:PINNED_TC" build --locked --release -p blaze-cli --bin blaze --bin blaze-fact-shim
+          cargo "+$env:PINNED_TC" build --locked --release -p blaze-cli --bin blaze
+          cargo "+$env:PINNED_TC" build --locked --release -p blaze-fact-shim --bin blaze-fact-shim
           cargo "+$env:PINNED_TC" build --locked --release -p blaze-launcher --bin blaze-launcher
       - name: Package experimental ZIP and SHA-256 checksum
         shell: pwsh

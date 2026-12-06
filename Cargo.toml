@@ -101,6 +101,7 @@ std-allow-rust = [
     "blaze-data",
     "blaze-emit",
     "blaze-export",
+    "blaze-fact-shim",
     "blaze-fetch",
     "blaze-file-items",
     "blaze-fixed",
@@ -414,6 +415,7 @@ blaze-engine = { path = "crates/blaze-engine" }
 blaze-env = { path = "crates/blaze-env" }
 blaze-expand = { path = "crates/blaze-expand" }
 blaze-export = { path = "crates/blaze-export" }
+blaze-fact-shim = { path = "crates/blaze-fact-shim" }
 blaze-fetch = { path = "crates/blaze-fetch" }
 blaze-file-items = { path = "crates/blaze-file-items" }
 blaze-fixed = { path = "crates/blaze-fixed" }

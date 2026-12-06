@@ -3028,7 +3028,7 @@ mod section_tests {
         let cx = io.cx(BUDGET, TASK_FRAME).expect("root context");
         let fs = io.need_fs().expect("filesystem");
         let root = fs.root();
-        let home = crate::store::Home::of(&cx, &fs, Some("/h")).expect("home");
+        let home = crate::store::Home::of(&cx, &fs, Some(crate::store::HomeRoot::UserHome("/h"))).expect("home");
         let clock = io.need_clock().expect("clock");
         let out = io.need_out().expect("stdout");
         let err = io.need_err().expect("stderr");
