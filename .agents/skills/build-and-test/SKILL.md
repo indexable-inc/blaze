@@ -35,7 +35,11 @@ one-time bootstrapping / release-hop bottlenecks (jumping past a slow unoptimize
 publishing an already-built optimized local release binary, cross-compiling a bootstrap artifact
 from a faster host, or seeding an empty initial cache), take the fastest clean bootstrap shortcut —
 **never** take shortcuts in architecture, protocols, types, soundness, or long-term design
-(`sota-first` still governs 100% of code).
+(`sota-first` still governs 100% of code). **Mechanical tripwire on unavoidable stopgaps:** any
+unavoidable one-release bootstrap stopgap (across CI/release scripts, compiler/toolchain flags,
+runtime/protocol pins, or migrations) MUST be mechanically trip-wired to the exact broken version,
+pin, or condition (`if pin != "<broken>" { fail("delete stopgap") }`) so advancing the pin forces
+immediate loud deletion — never leave an undated or unbounded workaround that silently calcifies.
 
 See [docs/contributing.md](../../../docs/contributing.md).
 

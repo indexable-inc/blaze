@@ -24,8 +24,8 @@ Apple Silicon Macs, Windows & bare metal for shortest edit-to-result time & hard
   (`.iter().map/filter/fold`, `zip_exact`, `reduce`, `machine`, `#[repr(wire)]`) -> 0-cost
   (`defunc`/inline/SROA/`PURE`/`stream_fusion`/`bce_hoist`/TCO). (3) **Optimizer** owns silicon
   (regalloc, `NEON/SVE/SME2/AVX`/GPU, unroll, sched; cheap auto-SoA/heap->stack: crates.io only).
-- **Bootstrap hops only (never arch):** Fastest hop ONLY for one-time stage-0, prebuilt release,
-  cross-host compile, or empty cache — NEVER arch, protocols, types, soundness (`62. sota-first`).
+- **Bootstrap hops only (never arch):** Fast hop ONLY for stage-0/release/cross-host/cold cache,
+  NEVER arch/protocols/types (`62`); trip-wire stopgaps to exact broken pin (`pin != X => fail`).
 - **Tradeoff order:** incremental + lints (huge crates, post-reboot, tests) > remote/P2P (R2/LAN,
   cross-worktree) > memory > cold > non-blocking GC > disk. NEVER cache/alloc/invalidate per crate.
 - **Architecture ([bottom.md](docs/plan/design/bottom.md)):** content-addressed item records written
@@ -122,7 +122,7 @@ For Codex code review on pull requests. They add to the harnesses and a maintain
   Refusing rustc soundness holes by name is right; opt-in extensions leave unused code unchanged.
 - **Fallbacks & scaffolding.** Flag fallbacks, stubs/stub callbacks (always-`NotFound`), unit-tested
   islands (`blaze::test_only`), dropped decisions/sessions, shims, legacy sidecars/wrappers/OS
-  compile runners, or retries. Safe path: absorb into core, delete legacy, or fail loud.
+  compile runners, retries, or untripwired stopgaps. Safe path: absorb, delete, or fail loud.
 - **Keys.** Flag keys missing any input (text, name resolutions, cfg, features, target, toolchain,
   layout, late `env!`) or holding machine state (path, host, time, address).
 - **Unsafe.** Flag unsafe code (loader, patcher, launcher) whose assumption no comment states.
