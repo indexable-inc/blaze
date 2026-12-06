@@ -659,7 +659,9 @@ fn ensure_sme2_epilogue_intrinsic<A: Allocator>(func: &mut Func<A>, name: &str) 
 }
 
 /// Copies `outer_preheader`'s terminator (`Op::Jump` or `Op::Br`), redirecting the edge targeting
-/// `old_header` to `(dispatch_blk, [])` while keeping any other arm unchanged.
+/// `old_header` to `(dispatch_blk, [])` while keeping any other arm unchanged, and returns its
+/// emitted instruction index in `func`.
+#[must_use]
 fn copy_redirected_preheader_term<A: Allocator>(
     view: &View<'_>,
     term: usize,
@@ -668,11 +670,11 @@ fn copy_redirected_preheader_term<A: Allocator>(
     val_map: &[u32],
     func: &mut Func<A>,
     fixups: &mut Vec<ValFixup, A>,
-) {
+) -> u32 {
     let op = view.op(term);
     if op == Op::Jump {
         push_jump(func, dispatch_blk, &[]);
-        return;
+        return to_u32(func.ops.len().saturating_sub(1));
     }
     if op == Op::Br {
         let src = to_idx(at(view.data, term));
@@ -729,9 +731,9 @@ fn copy_redirected_preheader_term<A: Allocator>(
         }
 
         push_inst(func, Op::Br, Flags(at(view.flags, term)), Ty::NONE, dst, 0);
-        return;
+        return to_u32(func.ops.len().saturating_sub(1));
     }
-    let _ = copy_remapped_with_fixups(view, term, val_map, None, func, fixups);
+    copy_remapped_with_fixups(view, term, val_map, None, func, fixups)
 }
 
 // ---------------------------------------------------------------------------
@@ -4292,8 +4294,16 @@ pub fn optimize_gemm_loops<A: Allocator + Copy>(
         let redir = at(&preheader_redirect, b);
         if redir != NONE {
             let old_h = at(&preheader_old_header, b);
-            copy_redirected_preheader_term(&view, term, old_h, redir, &val_map, &mut func, &mut fixups);
-            set_at(&mut val_map, term, to_u32(func.ops.len().saturating_sub(1)));
+            let nv = copy_redirected_preheader_term(
+                &view,
+                term,
+                old_h,
+                redir,
+                &val_map,
+                &mut func,
+                &mut fixups,
+            );
+            set_at(&mut val_map, term, nv);
         } else {
             let nv = copy_remapped_with_fixups(&view, term, &val_map, None, &mut func, &mut fixups);
             set_at(&mut val_map, term, nv);

@@ -406,6 +406,32 @@ fn for_each_key_operand(key: ExprKey, mut f: impl FnMut(u32)) {
     }
 }
 
+/// Returns the block where value `opnd` becomes defined in SSA dominance order.
+///
+/// Value-producing terminators (`Invoke`, `InvokeIndirect`, `AsmBr`) define their result at the
+/// entry of their normal-return target block rather than before the terminator of their own block
+/// (matching [`crate::verify`]).
+fn value_def_block(view: &View<'_>, inst_block: &[u32], opnd: u32) -> u32 {
+    let idx = to_idx(opnd);
+    if idx >= view.len() {
+        return NONE;
+    }
+    let op = view.op(idx);
+    if matches!(op, Op::Invoke | Op::InvokeIndirect | Op::AsmBr) {
+        let mut operands = view.operands(idx);
+        operands.word();
+        if op != Op::AsmBr {
+            operands.sig();
+        }
+        let normal = operands.block().0;
+        if to_idx(normal) < view.blocks() {
+            return normal;
+        }
+        return NONE;
+    }
+    at(inst_block, idx, NONE)
+}
+
 /// Runs GVN-PRE / Knoop-Rüthing-Steffen Lazy Code Motion with default options (`PreOpts::default()`).
 pub fn eliminate_partial_redundancies<A: Allocator + Copy>(
     view: View<'_>,
@@ -845,7 +871,7 @@ fn pre_round<A: Allocator + Copy>(
             let mut root_depth = 0u32;
             let mut valid = true;
             for_each_key_operand(key, |opnd| {
-                let db = at(&inst_block, to_idx(opnd), NONE);
+                let db = value_def_block(&view, &inst_block, opnd);
                 if db == NONE || !cfg.is_reachable(db) {
                     valid = false;
                     return;
@@ -859,7 +885,7 @@ fn pre_round<A: Allocator + Copy>(
             // Confirm `root` is dominated by every operand's defining block.
             if valid {
                 for_each_key_operand(key, |opnd| {
-                    let db = at(&inst_block, to_idx(opnd), NONE);
+                    let db = value_def_block(&view, &inst_block, opnd);
                     if !cfg.dominates(db, root) {
                         valid = false;
                     }
@@ -1771,20 +1797,25 @@ fn pre_round<A: Allocator + Copy>(
 
         // 9e. Emit `b`'s terminator, retargeting split edges to materialized virtual blocks and
         //     appending extra block arguments for unsplit targets that gained new `Op::Param`s!
-        emit_terminator_with_pre(
-            &view,
-            b_u32,
-            term,
-            num_nodes,
-            num_active,
-            &act_phi_live,
-            &act_val_out,
-            &find_mat_virt,
-            &val_map,
-            &mut func,
-            &mut val_fixups,
-            &mut pre_fixups,
-        );
+        //     Record `val_map[term]` so value-producing terminators (`Invoke`, `InvokeIndirect`,
+        //     `AsmBr`) resolve all downstream `ValFixup`s cleanly!
+        if !range.is_empty() {
+            let mapped_term = emit_terminator_with_pre(
+                &view,
+                b_u32,
+                term,
+                num_nodes,
+                num_active,
+                &act_phi_live,
+                &act_val_out,
+                &find_mat_virt,
+                &val_map,
+                &mut func,
+                &mut val_fixups,
+                &mut pre_fixups,
+            );
+            set_at(&mut val_map, term, mapped_term);
+        }
     }
 
     // 9f. Emit materialized critical-edge trampoline blocks `blocks..blocks + mat_virt_list.len()`.
@@ -1885,6 +1916,20 @@ fn pre_round<A: Allocator + Copy>(
         }
     }
 
+    // Post-rebuild completeness invariant: every original instruction (including value-producing
+    // terminators `Invoke`/`InvokeIndirect`/`AsmBr` and every replaced expression) must have a
+    // valid concrete mapping in `func` before `apply_val_fixups` runs.
+    let emitted_len = u32_of(func.ops.len());
+    for (inst, &mapped) in val_map.iter().enumerate() {
+        debug_assert!(
+            mapped != NONE && mapped < emitted_len,
+            "PRE left instruction {inst} unmapped (mapped={mapped}, emitted_len={emitted_len})"
+        );
+        if mapped == NONE || mapped >= emitted_len {
+            return Err(SimplifyError::Refused { inst, what: "an unmapped PRE instruction" });
+        }
+    }
+
     apply_val_fixups(&mut func, &val_map, &val_fixups, "an unresolved PRE value fixup")?;
 
     // 11. Verify the transformed LIR function before returning (always in debug; opt-out in
@@ -1905,8 +1950,13 @@ fn pre_round<A: Allocator + Copy>(
 }
 
 /// Copies a block's terminator into `func`, retargeting split critical edges to their materialized
-/// trampoline blocks and appending extra phi arguments for unsplit target edges.
-#[allow(clippy::too_many_arguments)]
+/// trampoline blocks and appending extra phi arguments for unsplit target edges, and returns the
+/// newly emitted terminator's instruction index in `func`.
+#[must_use]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "terminator emission threads PRE tables, remapping state, and fixup buffers"
+)]
 fn emit_terminator_with_pre<A: Allocator>(
     view: &View<'_>,
     src_blk: u32,
@@ -1920,18 +1970,16 @@ fn emit_terminator_with_pre<A: Allocator>(
     func: &mut Func<A>,
     val_fixups: &mut Vec<ValFixup, A>,
     pre_fixups: &mut Vec<PreFixup, A>,
-) {
+) -> u32 {
     let op = view.op(term);
     if !matches!(op, Op::Jump | Op::Br | Op::Switch) {
-        let _ = copy_remapped_with_fixups(view, term, val_map, None, func, val_fixups);
-        return;
+        return copy_remapped_with_fixups(view, term, val_map, None, func, val_fixups);
     }
 
     let fields = match op.info().layout {
         Layout::Extra(fields) => fields,
         _ => {
-            let _ = copy_remapped_with_fixups(view, term, val_map, None, func, val_fixups);
-            return;
+            return copy_remapped_with_fixups(view, term, val_map, None, func, val_fixups);
         }
     };
 
@@ -2020,12 +2068,14 @@ fn emit_terminator_with_pre<A: Allocator>(
         }
     }
 
+    let mapped = u32_of(func.ops.len());
     func.ops.push(op.to_byte());
     func.flags.push(at(view.flags, term, 0));
     func.tys.push(at(view.tys, term, 0));
     func.data.push(extra_start);
     func.attrs.push(at(view.attrs, term, 0));
     func.locs.push(at(view.locs, term, 0));
+    mapped
 }
 
 #[cfg(test)]
@@ -2476,5 +2526,136 @@ mod tests {
             }
             Ok(())
         });
+    }
+
+    /// Regression test: value-producing terminators (`Op::Invoke` and `Op::InvokeIndirect`)
+    /// MUST record their remapped instruction index in `val_map`; otherwise any downstream use
+    /// (whether in a regular op or a PRE-transformed expression) leaves an unresolved `ValFixup`
+    /// and fails with `"an unresolved PRE value fixup"`.
+    #[test]
+    fn pre_preserves_invoke_and_invoke_indirect_result_mappings() {
+        let alloc = TestHeap;
+        let mut b = Builder::<TestHeap, Full>::new_in(64, alloc);
+        let sig = b.sig(
+            Conv::C,
+            Variadic::No,
+            &[Param::of(Ty::I1), Param::of(Ty::PTR), Param::of(Ty::I64), Param::of(Ty::I64)],
+            &[Param::of(Ty::I64)],
+        );
+        b.set_signature(sig);
+        let callee_sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::I64)], &[Param::of(Ty::I64)]);
+        let callee_ref = b.reference(crate::func::RefKind::Func, 0);
+
+        let entry = b.create_block(BlockKind::Normal);
+        let after_inv = b.create_block(BlockKind::Normal);
+        let after_ind = b.create_block(BlockKind::Normal);
+        let lpad = b.create_block(BlockKind::Cleanup);
+        let blk_a = b.create_block(BlockKind::Normal);
+        let blk_b = b.create_block(BlockKind::Normal);
+        let merge = b.create_block(BlockKind::Normal);
+
+        b.begin(entry);
+        let cond = b.param(Ty::I1);
+        let fptr = b.param(Ty::PTR);
+        let x = b.param(Ty::I64);
+        let y = b.param(Ty::I64);
+        let v = b.invoke(Flags::NONE, callee_ref, callee_sig, &[x], after_inv, lpad);
+
+        b.begin(after_inv);
+        let v2 = b.invoke_indirect(Flags::NONE, fptr, callee_sig, &[v], after_ind, lpad);
+
+        b.begin(lpad);
+        let exn = b.param(Ty::PTR);
+        b.resume(exn);
+
+        b.begin(after_ind);
+        b.br(Flags::NONE, cond, (blk_a, &[]), (blk_b, &[]));
+
+        b.begin(blk_a);
+        let m1 = b.binary(Op::Add, Flags::NONE, x, y);
+        let t1 = b.binary(Op::Xor, Flags::NONE, v, v2);
+        b.jump((merge, &[m1, t1]));
+
+        b.begin(blk_b);
+        b.jump((merge, &[x, v2]));
+
+        b.begin(merge);
+        let acc = b.param(Ty::I64);
+        let carry = b.param(Ty::I64);
+        let m2 = b.binary(Op::Add, Flags::NONE, x, y);
+        let r1 = b.binary(Op::Add, Flags::NONE, acc, m2);
+        let r2 = b.binary(Op::Xor, Flags::NONE, r1, carry);
+        let r3 = b.binary(Op::Add, Flags::NONE, r2, v);
+        b.ret(&[r3]);
+
+        let orig = b.finish_checked().unwrap();
+        let (opt, stats) = eliminate_partial_redundancies(orig.view(), alloc)
+            .expect("PRE must resolve Invoke and InvokeIndirect result mappings");
+        assert!(stats.redundancies_eliminated >= 1);
+        assert_eq!(count_op(opt.view(), Op::Invoke), 1);
+        assert_eq!(count_op(opt.view(), Op::InvokeIndirect), 1);
+    }
+
+    /// Regression test: an `Op::Invoke` result is defined at the head of its `normal` target
+    /// block, NOT before `entry`'s terminator. PRE MUST clamp `expr_dom_root` to `normal` so
+    /// an expression using the invoke result is hoisted into `normal` (never into `entry` before
+    /// the invoke!).
+    #[test]
+    fn pre_never_hoists_expr_using_invoke_result_before_invoke() {
+        let alloc = TestHeap;
+        let mut b = Builder::<TestHeap, Full>::new_in(64, alloc);
+        let sig = b.sig(
+            Conv::C,
+            Variadic::No,
+            &[Param::of(Ty::I1), Param::of(Ty::I64), Param::of(Ty::I64)],
+            &[Param::of(Ty::I64)],
+        );
+        b.set_signature(sig);
+        let callee_sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::I64)], &[Param::of(Ty::I64)]);
+        let callee_ref = b.reference(crate::func::RefKind::Func, 0);
+
+        let entry = b.create_block(BlockKind::Normal);
+        let norm = b.create_block(BlockKind::Normal);
+        let lpad = b.create_block(BlockKind::Cleanup);
+        let blk_a = b.create_block(BlockKind::Normal);
+        let blk_b = b.create_block(BlockKind::Normal);
+        let merge = b.create_block(BlockKind::Normal);
+
+        b.begin(entry);
+        let cond = b.param(Ty::I1);
+        let x = b.param(Ty::I64);
+        let y = b.param(Ty::I64);
+        let v = b.invoke(Flags::NONE, callee_ref, callee_sig, &[x], norm, lpad);
+
+        b.begin(lpad);
+        let exn = b.param(Ty::PTR);
+        b.resume(exn);
+
+        b.begin(norm);
+        b.br(Flags::NONE, cond, (blk_a, &[]), (blk_b, &[]));
+
+        b.begin(blk_a);
+        let m1 = b.binary(Op::Mul, Flags::NONE, v, y);
+        b.jump((merge, &[m1]));
+
+        b.begin(blk_b);
+        let m2 = b.binary(Op::Mul, Flags::NONE, v, y);
+        b.jump((merge, &[m2]));
+
+        b.begin(merge);
+        let acc = b.param(Ty::I64);
+        let m3 = b.binary(Op::Mul, Flags::NONE, v, y);
+        let out = b.binary(Op::Add, Flags::NONE, acc, m3);
+        b.ret(&[out]);
+
+        let orig = b.finish_checked().unwrap();
+        let (opt, stats) = eliminate_partial_redundancies(orig.view(), alloc)
+            .expect("PRE must respect Invoke normal-target dominance and verify cleanly");
+        assert!(stats.redundancies_eliminated >= 1);
+        // `entry` MUST still contain 0 `Op::Mul` (never hoisted before the `invoke`!).
+        let opt_v = opt.view();
+        assert_eq!(opt_v.block(entry).filter(|&i| opt_v.op(i) == Op::Mul).count(), 0);
+        // `norm` (or its children) holds the single hoisted `Op::Mul`, and `merge` has 0!
+        assert_eq!(opt_v.block(merge).filter(|&i| opt_v.op(i) == Op::Mul).count(), 0);
     }
 }
