@@ -10,6 +10,7 @@
  *
  * Also here: the two-bone leg (`leg2`) and the small springs that give tails, ears and aerials their lag.
  */
+import { Math } from './dmath';
 import { type M4, type V3, clamp, cross, dot, norm, sub } from './math';
 import type { P2 } from './nav';
 
@@ -55,6 +56,17 @@ export type Gait = { offsets: number[]; duty: number; stride: number; lift: numb
 export type BodyAt = { x: number; z: number; h: number; vx: number; vz: number; omega: number };
 
 const frac = (x: number) => x - Math.floor(x);
+/** A foot up off the ground out of its turn, from where it is: a step to catch the body up (`Foot.late`). */
+function catchUp(f: Foot): void {
+	f.planted = false;
+	f.late = 1e-4;
+	f.c0 = 0;
+	f.lx = f.x;
+	f.lz = f.z;
+	f.lyaw = f.yaw;
+	f.swing = 0;
+	f.gx = f.gz = f.ox = f.oz = 0;
+}
 /** How long a step out of turn takes, seconds. */
 const CATCH = 0.1;
 
@@ -79,6 +91,20 @@ export class Stepper {
 	}
 
 	/**
+	 * Picks foot `i` up now, out of its turn, to come down again under the body as it is (a quick step, `CATCH`),
+	 * the body moving or standing still: for a planted foot its leg no longer reaches (the body sat up from lying with
+	 * that paw down off a slab's edge). Not one within `tol` of its resting place, which would come down where it
+	 * is. Whether it was picked up.
+	 */
+	replant(i: number, tol: number): boolean {
+		const f = this.feet[i];
+		if (!f.planted || Math.hypot(f.x - this.homes[i][0], f.z - this.homes[i][1]) <= tol) return false;
+		catchUp(f);
+		this.settled = false;
+		return true;
+	}
+
+	/**
 	 * A step of `dt` seconds. `homes`: each foot's resting place now, as [forward, right] of the body (they move when
 	 * the body sits or lies). `reach`: how far the feet are from the body's middle, for the ground they cover in a turn.
 	 * `land`: a place to put a foot down near (x, z), stepping along (ux, uz): where the ground is level under the
@@ -86,20 +112,34 @@ export class Stepper {
 	 * way through its swing, so the ground it is coming down on is known before it gets there. `stretch`: the furthest
 	 * a planted foot may be left from its resting place: beyond it (the body bolting from a stand, faster than the
 	 * gait's clock had planned for) the foot comes up out of its turn and takes a quick step to catch up, where it
-	 * would have been left behind at the end of a leg that cannot reach it.
+	 * would have been left behind at the end of a leg that cannot reach it. `landIsHome`: standing, a foot where a step
+	 * to its resting place would come down (`land`, a resting place astride a slab's edge) is home, and does not step
+	 * in place for ever (the robot, whose hand rocked 5 cm with it under a perched tit). Not yet the fox: its lie and
+	 * curl on the roof start from where its paws stood, and settled there a foreleg goes 2 mm further into the roof
+	 * (hero-collide-check's roof scene).
 	 */
-	update(dt: number, at: BodyAt, gait: Gait, homes?: P2[], reach = 0.3, settleRate = 1.5, tol = 0.035, land?: (x: number, z: number, ux: number, uz: number) => P2, stretch?: number): void {
+	update(dt: number, at: BodyAt, gait: Gait, homes?: P2[], reach = 0.3, settleRate = 1.5, tol = 0.035, land?: (x: number, z: number, ux: number, uz: number) => P2, stretch?: number, landIsHome = false): void {
 		const n = this.feet.length;
 		const speed = Math.hypot(at.vx, at.vz);
 		const travel = speed + Math.abs(at.omega) * reach;
 		this.homes = this.defs.map((d, i) => place(at, homes ? homes[i][0] : d.fwd, homes ? homes[i][1] : d.side));
+		const moving = travel > 0.03;
+		// How far each foot is from home: from its resting place, or, the body standing, from where a step from it to
+		// there comes down (`land`, stepping along as below: a resting place astride a slab's edge is stepped to off
+		// it, level, and a foot there is home; else, standing, it would step in place for ever, twice a second, the body
+		// rocking with it).
+		const offHome = (i: number) => {
+			const f = this.feet[i];
+			const [hx, hz] = this.homes[i];
+			const d = Math.hypot(f.x - hx, f.z - hz);
+			if (!landIsHome || moving || d <= tol * 0.6 || !land || !f.planted) return d;
+			const [px, pz] = land(hx, hz, d > 0.02 ? (hx - f.x) / d : Math.cos(at.h), d > 0.02 ? (hz - f.z) / d : -Math.sin(at.h));
+			return Math.min(d, Math.hypot(f.x - px, f.z - pz));
+		};
+		const off = this.feet.map((_, i) => offHome(i));
 		// Is every foot down and near enough to home? Then, standing still, the cycle rests.
 		let settled = true;
-		for (let i = 0; i < n; i++) {
-			const f = this.feet[i];
-			if (!f.planted || Math.hypot(f.x - this.homes[i][0], f.z - this.homes[i][1]) > tol) settled = false;
-		}
-		const moving = travel > 0.03;
+		for (let i = 0; i < n; i++) if (!this.feet[i].planted || off[i] > tol) settled = false;
 		let rate = travel / gait.stride;
 		if (!settled) rate = Math.max(rate, settleRate);
 		else if (!moving) rate = 0;
@@ -114,18 +154,10 @@ export class Stepper {
 			const far = f.planted && stretch !== undefined && Math.hypot(f.x - this.homes[i][0], f.z - this.homes[i][1]) > stretch;
 			// (Too late in its turn to make a step of it: less than a twentieth of a second of it left, or under half.)
 			const tooLate = swingFrac - cyc < Math.max(0.08, Math.min(0.05 * rate, swingFrac * 0.5));
-			if (far && (!inSwing || tooLate)) {
-				f.planted = false;
-				f.late = 1e-4;
-				f.c0 = 0;
-				f.lx = f.x;
-				f.lz = f.z;
-				f.lyaw = f.yaw;
-				f.gx = f.gz = f.ox = f.oz = 0;
-			}
+			if (far && (!inSwing || tooLate)) catchUp(f);
 			if (inSwing && f.planted) {
 				// A foot already home has no reason to lift when the body is only settling.
-				if (!moving && Math.hypot(f.x - this.homes[i][0], f.z - this.homes[i][1]) <= tol * 0.6) continue;
+				if (!moving && off[i] <= tol * 0.6) continue;
 				// Too late in its turn to make a step of it: it waits for the next.
 				if (tooLate) continue;
 				f.planted = false;
@@ -146,13 +178,7 @@ export class Stepper {
 						// than the leg will go: it does not come down there, but reaches on for a place under the body
 						// as it is.
 						f.again++;
-						f.late = 1e-4;
-						f.c0 = 0;
-						f.lx = f.x;
-						f.lz = f.z;
-						f.lyaw = f.yaw;
-						f.swing = 0;
-						f.gx = f.gz = f.ox = f.oz = 0;
+						catchUp(f);
 						continue;
 					}
 					f.again = 0;
@@ -199,7 +225,7 @@ export class Stepper {
 				f.tz = f.rz + f.gz;
 				f.x = f.lx + (tx - f.lx) * e;
 				f.z = f.lz + (tz - f.lz) * e;
-				f.y = gait.lift * clamp(step / 0.12, 0.35, 1) * Math.sin(Math.PI * u) ** 0.8;
+				f.y = gait.lift * clamp(step / 0.12, 0.35, 1) * Math.pow(Math.sin(Math.PI * u), 0.8);
 				f.yaw = f.lyaw + Math.atan2(Math.sin(at.h + turn - f.lyaw), Math.cos(at.h + turn - f.lyaw)) * e;
 				f.swing = u;
 			}

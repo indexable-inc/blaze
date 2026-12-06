@@ -74,9 +74,11 @@ bun run check    # tsc over worker/, client/, gen/ and content/
 bun run check:wgsl  # every film shader module and pipeline compiled in headless Chrome (the Mac; about 4 s)
 bun scripts/hero-nav-check.ts   # the home scene's robot and fox: 30 simulated minutes x 4 seeds, about 50 s
 bun scripts/commit-hunks.ts -m "msg" <file>[:marker...|@from-to,...|=target]  # commit only your hunks in a tree other lanes edit (--dry lists; =target needs --on <rev it was made on>)
+bun scripts/tree-lost.ts [--commits n] [file...]  # committed work the shared working files have lost (a stale whole-file write); commit-hunks refuses such a file; restore with git merge-file
 git config merge.collide-baseline.driver "bun site/scripts/collide-baseline-merge.ts %O %A %B"  # once per clone: scripts/hero-collide-baseline.json then merges entry by entry (site/.gitattributes) in rebases, merges and commit-hunks
 bun scripts/pictures.ts          # fails naming each picture from the scene that is stale (site-ship re-renders them)
-bun scripts/commit-check.ts --commit <rev> --hero  # build, check, check:hero on an archive of one commit, past other lanes' edits
+bun scripts/commit-check.ts --commit <rev> --hero  # build, check, check:hero on an archive of one commit, past other lanes' edits (--all: every check:hero step, timed, failures listed at the end)
+bun scripts/hero-palm-check.ts [1-5] [1800]  # the robot's first crumb on each seed, whether the tit takes it, and why none came earlier (Robot.palmNo; about 30 s; in check:hero)
 bun scripts/igniter-bank.ts      # static/sound/igniter.wav, the scene's gas igniter, cut from two CC0 recordings (static/sound/igniter-LICENSE.txt)
 bun scripts/thorn-bank.ts        # static/sound/thorn.wav, the fox's yelp and whimper in the thorn scene, cut from two CC0 fox recordings (static/sound/thorn-LICENSE.txt)
 bun scripts/igniter-measure.ts --fetch  # twenty CC0 recordings of real igniters re-fetched and measured: the range hero-sound-render.ts holds the scene's to
@@ -88,7 +90,7 @@ bun scripts/heavy-check.ts       # proves the slots and the tree lock (six at on
 
 **Heavy runs queue: at most three at once on this Mac.** commit-check (one slot for its whole run), site-ship (one for
 its build and checks), `pictures.ts --render`, hero-shot, og-video and the hero checks (hero-nav-check,
-hero-collide-check, hero-trample-check, hero-bird-check) each take one of three Mac-wide slots (`scripts/heavy.ts`,
+hero-collide-check, hero-trample-check, hero-bird-check, hero-palm-check) each take one of three Mac-wide slots (`scripts/heavy.ts`,
 lock files under `~/.cache/blaze-site-heavy`), across every lane and checkout; with all three held, a run waits and
 says every 30 s `waiting for slot (held by: <label> [pid], ...)`. So a check may sit for minutes before it starts:
 that is the queue, not a hang. What a holder runs (commit-check's `check:hero`, pictures.ts's hero-shot) uses its
@@ -613,20 +615,28 @@ and a throttled phone, cold and warm), holds budgets, the causes and the swap's 
     if it is at it, or if the tit's way down is not clear there the nearest open spot within `CRUMB.near` metres
     from which it is), the head turned to it and tipped, the palm a pale cup rolled in toward it with the crumb in it (world.ts
     `BONE.crumb`, from `Robot.crumb`). The crumb only when the tit could come (`Robot.palmAt`, the one home for it):
-    the fox asleep, roaming or `CRUMB.fox` past the tit's flight distance at ease, and at some second once it has
-    walked there (by the way round) and settled with the crumb out, the tit about (birds.ts `birdAbout`: sat, not
+    at a spot clear of the fox (`SPELL.clear` from where it is and where its way ends; awake and not roaming,
+    `CRUMB.fox` past the tit's flight distance at ease, the fox keeping back that far from the robot while it walks there
+    and holds the crumb out instead of following it, `Sim.palmKeep`; from a fox asleep it steps away), and at some second once it has walked there (by the way round) and settled with the crumb out, the tit about (birds.ts `birdAbout`: sat, not
     off on its daily trip, which the visit gives up) and its way down clear (birds.ts `robotVisitFlight`) to about
-    where the crumb will be (`CRUMB.reach`, as measured, with `CRUMB.arm` room for the arm); such moments are few
+    where the crumb will be (`CRUMB.reach`, as measured on the untwisted body, turned by the twist that shows the palm to the eye, `showTwist`; with
+    `CRUMB.arm` room for the arm); such moments are few
     and short (a few an hour), so it is held out in every one from `CRUMB.first` seconds in and `SPELL.gap` past
     the last crumb held out (a still spell does not put it off; a walk to it cut short waits `CRUMB.retry`), and
     held at least till the tit could have come. Nothing else starts while it walks and turns to it
     (`Robot.spellComing`). It turns to face the tit's perch first (the palm out to its side, on the eye's side), and the
-    tit comes to every crumb it may. Only by day, dry, free of the story and scenes, with time for the shortest before the gathering
+    tit comes to every crumb it may. Only by day, dry, free of the story and scenes (but for the fox's lie-in after a
+    night's sleep, once the robot is up: `Sim.direct` asks then, the mornings being short), with time for the shortest before the gathering
     (the spell cut short to fit), with the fox not after
-    a bird (`Fox.stalking`) and over `SPELL.clear` metres off; the fox within `SPELL.stay` calls it off, the arm lowered as
+    a bird (`Fox.stalking`) and (a still spell) over `SPELL.clear` metres off; the fox within `SPELL.stay` calls it off, the arm lowered as
     slowly as at its end. Planned whole as it begins (`Sim.robotSpell`): birds read `Sim.robotStill(t)` (settled,
     `{from, to}`) and `Sim.palmOut(t)` (also `perch`, the top of the hand as drawn, hull.ts `Hull.perch`, each
     step). `--scene still@300` or `palm@300` asks for one, and no scene starts while it waits.
+    `bun scripts/hero-palm-check.ts` times the first crumb of a natural run on seeds 1-5, whether the tit takes it, and
+    the seconds before it by why none came (`Robot.palmNo`, typed `PalmNo`: busy, night, rain, fox, late, gap, tit,
+    way; or a walk cut short, or held by `Sim.direct`), and while the crumb is out and not taken, why the tit does not
+    come (`Sim.trustNo`, typed `TrustNo`: fox, perch, way, late, wings, flushed); it fails without a first palm before 600 s on all seeds but
+    one, and is part of `check:hero`.
   - The birds (birds.ts) are a closed form of time with no state: `birdLegs`, `birdPose`, `birdBones(i, time, wetAt,
     moves)`, where `wetAt` is how wet it is as a function of time (sky.ts `Weather.wetAt`) and `moves` what the Sim did
     to them (`BirdMove`). After rain the worms come up (worms.ts, more the wetter; an eaten one stays gone) and the

@@ -14,6 +14,7 @@
  * The shader functions (`WIND_WGSL`, put into shaders.wgsl.ts COMMON) and the TypeScript ones below are written from
  * the same numbers. ear.ts still carries its own copy of `gustWide` (the sound lane's file): it matches these numbers.
  */
+import { Math } from './dmath';
 import { clamp, smooth } from './math';
 
 /** The gust fronts: their speed downwind (m/s), the distance between them (m), how far a front wanders across, and how fast its trailing edge dies. */

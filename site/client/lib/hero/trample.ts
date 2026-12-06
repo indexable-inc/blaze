@@ -12,6 +12,7 @@
  * is out of a leg however thin the leg and however the blade stands, and its memory is its own (`Engine` keeps two
  * vec4s a rooted plant, 112k of them in the wide picture: 3.6 MB). scripts/hero-trample-check.ts holds it to that.
  */
+import { Math } from './dmath';
 import { HULL_WHO, hullFit } from './hull';
 import { type M4 } from './math';
 

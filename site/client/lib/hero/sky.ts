@@ -12,6 +12,7 @@
  * again in the dark of the moment. The direction moves every frame: at this day's pace a long shadow's tip crosses
  * about half an art pixel a frame, which reads as gliding; moved in steps it jumped (it was tried at 0.5 s).
  */
+import { Math } from './dmath';
 import { type Frame, SUN } from './engine';
 import { type V3, about, clamp, lerp, lerp3, norm, rotZ, smooth } from './math';
 import { WORM_CARD, birdBones, wormCards } from './birds';
@@ -346,12 +347,12 @@ function cell(seed: number, n: number, start: number, len: number, peak: number,
 			at,
 			// (It comes over from one side and leaves by the other.)
 			bearing: from + 0.02 * (t - peak) + 1.2 * (hash(seed + 13, n * 31 + k) - 0.5),
-			distance: clamp(Math.max(least, 300 + 6000 * far ** 1.25 * (0.7 + 0.6 * j) + 500 * j * (1 - far)), 300, 6000),
+			distance: clamp(Math.max(least, 300 + 6000 * Math.pow(far, 1.25) * (0.7 + 0.6 * j) + 500 * j * (1 - far)), 300, 6000),
 			strength: 0.55 + 0.45 * hash(seed + 19, n * 31 + k),
 			strokes: strokesOf(seed, n * 31 + k),
 		});
 		const run = hash(seed + 29, n * 31 + k) < 0.22;
-		t += run ? GAP + 1.5 * hash(seed + 31, n * 31 + k) : 8 + 17 * hash(seed + 17, n * 31 + k) ** 1.4 * (0.35 + 0.65 * far);
+		t += run ? GAP + 1.5 * hash(seed + 31, n * 31 + k) : 8 + 17 * Math.pow(hash(seed + 17, n * 31 + k), 1.4) * (0.35 + 0.65 * far);
 	}
 	return out;
 }
@@ -390,7 +391,7 @@ export function lightOf(s: Strike, since: number): number {
 	}
 	const end = s.strokes.at(-1)!;
 	const after = since - end.at - end.hold;
-	return Math.max(v, after < 0 ? 0.12 : 0.3 * (1 - smooth(0, 0.32, after)) ** 1.5);
+	return Math.max(v, after < 0 ? 0.12 : 0.3 * Math.pow(1 - smooth(0, 0.32, after), 1.5));
 }
 /** A stroke's brightness now, its channel's (the bolt, near ones only), or under reduced motion the hush in their place. */
 function flashOf(s: Strike | null, time: number, spell: Spell): { flash: number; bolt: number; hush: number; pour: number; sinceFlash: number } {
@@ -398,7 +399,7 @@ function flashOf(s: Strike | null, time: number, spell: Spell): { flash: number;
 	const since = time - s.at;
 	const pour = pourOf(s, since);
 	if (spell.calm) return { flash: 0, bolt: 0, hush: 0.1 * groundOf(s) * smooth(0, 0.6, since) * (1 - smooth(1.2, 3, since)), pour, sinceFlash: since };
-	const power = (0.45 + 0.55 * s.strength) * Math.min(1, (300 / s.distance) ** 0.55);
+	const power = (0.45 + 0.55 * s.strength) * Math.min(1, Math.pow(300 / s.distance, 0.55));
 	const v = lightOf(s, since);
 	return { flash: power * v, bolt: s.distance < BOLT_FAR ? v * (0.6 + 0.4 * s.strength) : 0, hush: 0, pour, sinceFlash: since };
 }
@@ -431,7 +432,7 @@ export function sunAt(d: number): V3 {
 	const toNoon = wrap(NOON - DAWN);
 	const toDusk = wrap(DUSK - DAWN);
 	if (since < toNoon) return norm(lerp3(RISE, SUN, smooth(0, 1, since / toNoon) * 0.5 + (since / toNoon) * 0.5));
-	return norm(lerp3(SUN, SET, ((since - toNoon) / (toDusk - toNoon)) ** 1.6));
+	return norm(lerp3(SUN, SET, Math.pow((since - toNoon) / (toDusk - toNoon), 1.6)));
 }
 
 /** The light at second `time` under weather `w` (fair when none is given, as the stills are). */

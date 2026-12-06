@@ -8,6 +8,7 @@
  * (scripts/hero-nav-check.ts). A few dozen solids and some thirty parts: every part is tested against every solid,
  * with one bounds test first.
  */
+import { Math } from './dmath';
 import { type M4, type V3, xform } from './math';
 import { solidDist } from './nav';
 import { ABONE, FX, type FoxPoints, RB, type Reach, type RobotPoints, TAIL_LINK, TAIL_RS, elbowAt } from './rig';

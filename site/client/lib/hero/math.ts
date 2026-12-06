@@ -3,6 +3,7 @@
  * the fire keeper diorama (client/lib/hero/). Everything here is pure and deterministic: the same seed builds the
  * same model on every machine, so a still can be rendered again.
  */
+import { Math } from './dmath';
 export type V3 = [number, number, number];
 export type M4 = Float32Array;
 

@@ -20,6 +20,7 @@
  * post, 9 daylight (dust, butterflies), 10 the stove, 11 the fox's tail, 12 the robot's eyes, 13 night (fireflies),
  * 14 sparks adrift, 15 power in the cabinets.
  */
+import { Math } from './dmath';
 import { birdBones, wormCards } from './birds';
 import { BURNS, DT, KETTLE_MOUTH, S, STORY_AT, Sim, type SimEvent, TERMINAL_FRONT, THORN_PAD, askedScenes, groundAt, rehearsal } from './behave';
 import type { Frame, LightSpec } from './engine';
@@ -343,7 +344,7 @@ export function frameOf(w: Sim, time: number, input: Input): Frame {
 		bones[BONE.thornStrip] = wrapping
 			? chain(translate(...(w.robot.leadR ? robot.handL : robot.handR)), rotY(rp.h + Math.PI / 2), scale(Math.max(0.05, 1 - th.wrap), 1, 1))
 			: th.mouth
-				? chain(translate(...fox.nose), rotY(w.fox.mover.h + 1.3), rotZ(-0.9), translate(0.065, 0, 0))
+				? chain(translate(...fox.nose), rotY(w.fox.mover.h + 1.3), rotZ(-0.9), translate(0.095, 0, 0))
 				: lying
 					? chain(translate(lying.x, groundAt(lying.x, lying.z) + 0.006, lying.z), rotY(lying.yaw))
 					: none;
