@@ -23,9 +23,9 @@ So nothing here is a new design. Each part is a switch to complete and a list of
   (D157 `TaskKind` driver and stored answers), and `crates/blaze-scope/src/cells` (D158 module-grain
   name cells).
 - **Not built:** finishing the live switches tracked in `tools/switches.txt` and deleting the
-  old paths (`crates/blaze-cli/src/engine_check.rs`'s seven-way `checking`, `pages.rs` /
-  `answers.rs`, `CrateScope` in `crates/blaze-scope/src/resolve.rs`, and the old server in
-  `crates/blaze-proc-macro/src/server.rs`), plus aspect-grained item digests.
+  old paths (`crates/blaze-cli/src/engine_check.rs`'s seven-way `checking`,
+  `crates/blaze-engine/src/pages.rs`, `CrateScope` in `crates/blaze-scope/src/resolve.rs`,
+  and the old server in `crates/blaze-proc-macro/src/server.rs`), plus aspect-grained item digests.
 
 ## The rules of this work
 

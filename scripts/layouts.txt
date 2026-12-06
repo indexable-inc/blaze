@@ -114,7 +114,7 @@ crates/blaze-code-db/src/store.rs	WAL_TX_MAGIC	none
 crates/blaze-code-db/src/sync.rs	SIGNED_REF_MAGIC	none
 crates/blaze-code-db/src/sync.rs	SYNC_MSG_MAGIC	not persisted: decentralized sync wire protocol message magic
 crates/blaze-cunit/src/index.rs	INDEX_MAGIC	none
-crates/blaze-drive/src/lib.rs	FORMATS	test previous_drive_formats_are_not_listed
+crates/blaze-drive/src/lib.rs	FORMATS	test earlier_answer_formats_are_rejected
 crates/blaze-drive/src/record.rs	MAGIC	none
 crates/blaze-emit/src/opt/bolt.rs	BPG2_MAGIC	none
 crates/blaze-emit/src/opt/bolt.rs	BPG2_VERSION	none

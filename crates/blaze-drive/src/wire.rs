@@ -7,13 +7,13 @@ use core::fmt;
 use blaze_id::ContentId;
 use blaze_own::{AVec, Alloc, Vec};
 
-use crate::condition::{Condition, Var};
+use crate::condition::Var;
 use crate::key::{Key, Kind, Name};
 
 /// Why bytes are not a record of the drive's.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub struct WireError {
-    /// Which record form was being read (`"answer page"`, `"certificate"`).
+    /// Which record form was being read (for example, `"drive record"`).
     pub what: &'static str,
     /// The byte where it stopped.
     pub at: u32,
@@ -114,15 +114,6 @@ impl<'a> Writer<'a> {
         self.bytes
     }
 
-    /// A condition: its atom count, then each (variable, value), sorted.
-    pub(crate) fn condition(&mut self, condition: &Condition) {
-        self.u8(condition.atoms().len() as u8);
-        for (var, value) in condition.atoms() {
-            self.u16(*var);
-            self.u16(*value);
-        }
-    }
-
     /// A split variable or none: `u32::MAX` for none.
     pub(crate) fn split(&mut self, split: Option<Var>) {
         self.u32(split.map_or(u32::MAX, u32::from));
@@ -198,10 +189,6 @@ impl<'a> Reader<'a> {
         Ok(ContentId(id))
     }
 
-    pub(crate) fn key(&mut self) -> Result<Key, WireError> {
-        Ok(Key(self.id()?))
-    }
-
     pub(crate) fn name(&mut self) -> Result<Name, WireError> {
         let byte = self.u8()?;
         let kind = Kind::from_u8(byte).ok_or(self.error(WireWhy::Kind(byte)))?;
@@ -226,26 +213,6 @@ impl<'a> Reader<'a> {
             }
         }
         Ok(())
-    }
-
-    /// A condition [`Writer::condition`] wrote: sorted, no variable twice, at most
-    /// [`MOST_ATOMS`](crate::condition::MOST_ATOMS) atoms, or refused (one encoding).
-    pub(crate) fn condition(&mut self) -> Result<Condition, WireError> {
-        let n = self.u8()?;
-        let mut condition = Condition::ANY;
-        let mut last: Option<Var> = None;
-        for _ in 0..n {
-            let (var, value) = (self.u16()?, self.u16()?);
-            if last.is_some_and(|l| l >= var) {
-                return Err(self.error(WireWhy::Unsorted));
-            }
-            last = Some(var);
-            condition = match condition.with(var, value) {
-                Ok(Some(next)) => next,
-                _ => return Err(self.error(WireWhy::Count(u32::from(n)))),
-            };
-        }
-        Ok(condition)
     }
 
     pub(crate) fn split(&mut self) -> Result<Option<Var>, WireError> {

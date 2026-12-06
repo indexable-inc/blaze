@@ -54,7 +54,7 @@ crates/blaze-consteval	0	crates/blaze-build,crates/blaze-hash,crates/blaze-ids,c
 crates/blaze-core	0	crates/blaze-base64,crates/blaze-check,crates/blaze-hash,crates/blaze-hex,crates/blaze-machine,crates/blaze-mem,crates/blaze-meter,crates/blaze-own,crates/blaze-paths,crates/blaze-queue,crates/blaze-radix,crates/blaze-rng,crates/blaze-spin,crates/blaze-sys
 crates/blaze-data	0	crates/blaze-hex,crates/blaze-own
 crates/blaze-deflate	0	crates/blaze-own
-crates/blaze-drive	0	crates/blaze-fetch,crates/blaze-hash,crates/blaze-hex,crates/blaze-id,crates/blaze-ids,crates/blaze-manifest,crates/blaze-own,crates/blaze-paths,crates/blaze-text,crates/blaze-unit-graph
+crates/blaze-drive	0	crates/blaze-fetch,crates/blaze-hash,crates/blaze-hex,crates/blaze-id,crates/blaze-ids,crates/blaze-manifest,crates/blaze-own,crates/blaze-text,crates/blaze-unit-graph
 crates/blaze-ecs	0	crates/blaze-data,crates/blaze-hex,crates/blaze-int,crates/blaze-json,crates/blaze-math,crates/blaze-own,crates/blaze-tab
 crates/blaze-ed25519	0	crates/blaze-int,crates/blaze-own
 crates/blaze-effects	0	crates/blaze-body,crates/blaze-cap,crates/blaze-int,crates/blaze-own,crates/blaze-ty

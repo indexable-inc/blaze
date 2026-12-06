@@ -1559,7 +1559,7 @@ impl<'b> VerifiedPage<'b> {
         if page_flags & !bep7::PAGE_FLAG_COMPACT != 0 {
             return Err(r.tag(page_flags));
         }
-        if bits == 0 || bits > blaze_drive::answers::MOST_BITS || page >= (1u32 << bits) {
+        if bits == 0 || bits > MOST_BITS || page >= (1u32 << bits) {
             return Err(PagesError::Count { page, count: u32::from(bits) });
         }
         let names_count = usize::try_from(r.u32()?).unwrap_or(usize::MAX);

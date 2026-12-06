@@ -830,7 +830,6 @@ dependencies = [
  "blaze-ids",
  "blaze-manifest",
  "blaze-own",
- "blaze-paths",
  "blaze-sim",
  "blaze-text",
  "blaze-unit-graph",
