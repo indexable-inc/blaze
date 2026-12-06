@@ -33,6 +33,8 @@
  * 1440x900 is `--size 1440x900 --art 2`).
  * --where grass|fern|stem|flower|crown|ivy|falling|dripper|ivy-dripper [--near x,y,z] [--time t] prints the six
  * plants of that kind nearest the point (for drippers also the second each next dumps), to aim `--at` with.
+ * --prints adds to each still's JSON line the footprints its frame holds that are under twenty seconds old (who,
+ * x, z, age), newest first: where to point --at to see them.
  * --leaf-dump x,y,z [--time t] prints the dripping leaf nearest that point and the second it next dumps its water
  * (`at`), from the CPU twin of the shader's leaf clock: then `--at` its place with `--times` round that second.
  * --burst from,seconds,fps draws consecutive frames from second `from` and counts, in each named part of the picture
@@ -303,6 +305,8 @@ try {
 				(globalThis as { __heroRehearse?: string }).__heroRehearse = rehearse;
 				const err = await m.still(canvas, o);
 				if (err) return { err: err as string };
+				// (A tree from before --prints, as --rev may build, has none to give.)
+				const prints = (m.stillPrints?.() ?? []) as { who: string; x: number; z: number; age: number }[];
 				// The canvas holds the frame only until it is presented: read it now.
 				const blob = await new Promise<Blob | null>((r) => canvas.toBlob(r, type, quality));
 				await m.stillDone();
@@ -310,7 +314,7 @@ try {
 				const bytes = new Uint8Array(await blob.arrayBuffer());
 				let bin = '';
 				for (let i = 0; i < bytes.length; i += 0x8000) bin += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
-				return { b64: btoa(bin), ms: performance.now() - t0 };
+				return { b64: btoa(bin), ms: performance.now() - t0, prints };
 			},
 			[{ phone: s.phone, time: s.time, width: s.width, height: s.height, zoom: s.zoom ?? (lookAt ? [0, 0, 6] : undefined), follow, at: lookAt, noWalkers: has('no-walkers'), fire: has('fire'), mirror: has('mirror'), ...(arg('hdr') ? { hdr: arg('hdr') } : {}), ...(arg('art') ? { art: Number(arg('art')) } : {}), hover, weather: s.weather ?? weather }, type, s.quality, arg('rehearse') ?? ''] as const,
 		);
@@ -318,7 +322,7 @@ try {
 		if ('err' in data) throw new Error(`${s.out}: ${data.err}; ${errors.join('; ')}`);
 		const bytes = Buffer.from(data.b64, 'base64');
 		await Bun.write(s.out, bytes);
-		console.log(JSON.stringify({ file: s.out, bytes: bytes.length, size: [s.width, s.height], time: s.time, phone: s.phone, ms: Math.round(performance.now() - t0), errors: errors.splice(0) }));
+		console.log(JSON.stringify({ file: s.out, bytes: bytes.length, size: [s.width, s.height], time: s.time, phone: s.phone, ms: Math.round(performance.now() - t0), ...(has('prints') ? { prints: data.prints } : {}), errors: errors.splice(0) }));
 	}
 	if (has('sheet') && shots.length > 1) {
 		// --sheet n: the frames joined into one picture, n to a row, at half size, to judge a day or a weather at a glance.

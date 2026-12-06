@@ -18,7 +18,7 @@
 import { EYE, REEL } from './motion';
 import { AIR_WGSL } from './flow';
 import { GUST, WIND_WGSL } from './wind';
-import { CATWALK, FLOOR, GLASS, GLASS_KINDS, MUD, PAD, PLACES, POOLS, ROOF, SLAB, SOLIDS, SPILLS } from './world';
+import { CATWALK, FLOOR, GLASS, GLASS_KINDS, MUD, PAD, PLACES, POOLS, PRINTS, ROOF, SLAB, SOLIDS, SPILLS } from './world';
 
 /** The big things that stand in the firebox's light and throw a shadow in it (world.ts SOLIDS, as boxes). */
 const BLOCKS = SOLIDS.filter((s) => ['machine', 'cabinets', 'socket', 'desk', 'crate', 'drum', 'drum-lying', 'stove', 'post', 'husk-terminal'].includes(s.name));
@@ -59,6 +59,7 @@ struct G {
   spin: array<vec4f, 2>,   // the tape unit's reels (motion.ts): angle, speed (radians a second), the tape's radius on it
   hdr: vec4f,        // x: how far above white the hottest pixel is lifted, times white, less one (0: not at all); y: 1 shows where, 2 the dimmed look; z: the peak; w: a near flash, 0..1
   mood: vec4f,       // the weather felt (engine.ts): x a storm's cold and weight, y the relief of clearing, z fog's hush, w the dark of the hour, 0..1
+  prints: array<vec4f, ${PRINTS}>,  // footprints, newest first (behave.ts Sim.print): x, z, when (the smooth clock), code
 };
 @group(0) @binding(0) var<uniform> g: G;
 
@@ -322,6 +323,58 @@ fn mudDeep(p: vec2f) -> f32 {
   let rim = dot(q, q) * (1.0 + 0.35 * sin(q.x * 4.3 + 1.0) * sin(q.y * 3.7 + 0.4)) + (vnoise(p * 9.0) - 0.5) * 0.28 + (vnoise(p * 2.6 + 7.0) - 0.5) * 0.5;
   return max(${f(MUD.base)}, clamp(g.wx.z * 1.5, 0.0, 1.0)) - rim;
 }
+// The footprints on the ground at p (g.prints: behave.ts Sim.print packs each): how much of a print is there, 0..1,
+// as one clean step (the dither keeps an edge, not a gradient). A shoe is a sole with a pointed toe and a separate
+// heel, mirrored for the right foot; a paw a pad and four toes. Each lasts about eight seconds (fourteen where it is
+// wet, sooner while rain falls on it), fading from its end of the trail; each walker keeps only its newest dozen.
+fn printsAt(p: vec2f) -> f32 {
+  let t = g.sunDir.w;
+  let wet = smoothstep(0.1, 0.7, g.wx.y);
+  let life = (8.0 + 6.0 * wet) / (1.0 + 1.5 * smoothstep(0.02, 0.3, g.wx.x));
+  var dark = 0.0;
+  var seen = vec2f(0.0);
+  for (var k = 0u; k < ${PRINTS}u; k++) {
+    let e = g.prints[k];
+    let age = t - e.z;
+    if (age < 0.0 || age > life) { continue; }
+    let code = u32(e.w);
+    let fox = (code & 1u) == 1u;
+    // (Newest first: the count is how many of this walker's prints are newer.)
+    let n = select(seen.x, seen.y, fox);
+    seen += select(vec2f(1.0, 0.0), vec2f(0.0, 1.0), fox);
+    let d = p - e.xy;
+    if (dot(d, d) > 0.03 || n >= 12.0) { continue; }
+    let take = f32((code >> 1u) & 7u) / 7.0;
+    let yaw = f32((code >> 4u) & 255u) * ${f((2 * Math.PI) / 256)};
+    let side = select(-1.0, 1.0, (code & 4096u) != 0u);
+    let q = vec2f(dot(d, vec2f(cos(yaw), -sin(yaw))), side * dot(d, vec2f(sin(yaw), cos(yaw))));
+    var m = 0.0;
+    if (!fox) {
+      // (q.y > 0 is the inner side: the sole is straighter there and its toe points that way.)
+      let x = q.x - 0.04;
+      let w = 0.05 * clamp(1.0 - max(x - 0.03, 0.0) / 0.07, 0.0, 1.0) * clamp(1.0 + min(x, 0.0) * 4.0, 0.6, 1.0);
+      let y = q.y - 0.012 * clamp(x / 0.08, 0.0, 1.0);
+      let sole = step(abs(x - 0.025), 0.075) * step(abs(y), w);
+      let hv = (q - vec2f(-0.085, 0.004)) / vec2f(0.036, 0.034);
+      m = max(sole, step(dot(hv, hv), 1.0));
+    } else {
+      let pad = (q + vec2f(0.006, 0.0)) / vec2f(0.022, 0.026);
+      m = step(dot(pad, pad), 1.0);
+      for (var j = 0; j < 4; j++) {
+        let toe = q - vec2f(select(0.026, 0.034, j == 1 || j == 2), (f32(j) - 1.5) * 0.017);
+        m = max(m, step(dot(toe, toe), 0.0001));
+      }
+    }
+    // (Fading in steps of a third, so a print goes paler as a whole, never a soft blur.)
+    let fade = min(1.0 - smoothstep(0.4 * life, life, age), clamp((12.0 - n) / 3.0, 0.0, 1.0));
+    dark = max(dark, m * take * ceil(fade * 3.0) / 3.0);
+  }
+  return dark * mix(0.8, 0.95, wet);
+}
+// Ground with a print pressed in (amount from printsAt): its own colour, darker and a little greyer.
+fn printed(c: vec3f, a: f32) -> vec3f {
+  return mix(c, vec3f(dot(c, vec3f(0.3, 0.55, 0.15))), 0.5 * a) * (1.0 - 0.62 * a);
+}
 // Whether a place is under the catwalk's deck, out of the rain (water.ts shelterAt knows the trees and the machine
 // too; the shader needs only this, for the stone).
 fn underDeck(p: vec3f) -> f32 {
@@ -364,17 +417,21 @@ fn leafLoad(key: f32, expo: f32) -> vec4f {
   // One leaf in five is a heavy one (plants.ts lets the drops go from these): it hangs low as it fills, lets go
   // and swings well up past where it started before it settles. The rest do the same, slightly.
   let heavy = mix(0.35, 1.0, step(fract(key * 0.618), 0.2));
-  return vec4f(a * v * v, a * heavy * (0.85 * v * v * v + 0.75 * exp(-s * 2.6) * cos(s * 9.0)), s, a);
+  // (It lets go from where it hung: the swing starts at the sag it had, so the leaf never jumps.)
+  return vec4f(a * v * v, a * heavy * 0.85 * (v * v * v + exp(-s * 2.6) * cos(s * 9.0)), s, a);
 }
 // A raindrop striking a leaf or a blade: a quick dip and recover. The clock of possible strikes is the leaf's own and
-// fixed (one every 0.9 to 2.6 s); how many of them are strikes follows the rain. 0 between strikes.
+// fixed (one every 0.9 to 2.6 s); how many of them are strikes follows the rain. 0 between strikes. The dip starts
+// from rest, is deepest a fifth of a second in and is over in 0.4 s (one that began at full speed, or turned in a
+// few frames, made every blade twitch in rain).
 fn strike(key: f32, expo: f32) -> f32 {
   if (g.wx.x < 0.002) { return 0.0; }
   let every = 0.9 + 1.7 * hash11(key * 3.7);
   let c = g.sunDir.w / every + hash11(key * 5.1);
   let since = fract(c) * every;
   let hit = step(hash11(floor(c) * 1.37 + key * 9.1), g.wx.x * expo * 0.85);
-  return hit * exp(-since * 7.0) * sin(since * 19.0);
+  let k = sin(3.14159 * min(since / 0.4, 1.0));
+  return hit * k * k;
 }
 // Every rate here is fixed and slow, and neighbours share most of their phase (phase, 0..TAU, counts for a fifth):
 // the blades move as a field the eye can follow, and a gust changes how far they lean, never how fast they beat.
@@ -413,8 +470,10 @@ struct PIn {
   @location(3) i2: vec4f,   // colour (sRGB), wind amount
 };
 // sheen: how far the wind has turned it over to show its pale side, 0..1 (the travelling silver of a gust in the
-// grass and the crowns).
-struct Plant { pos: vec3f, nrm: vec3f, tip: f32, load: f32, sheen: f32 };
+// grass and the crowns). col: its colour (sRGB). seen: how much of it is drawn, 0..1 (a falling leaf before it lets
+// go and as it crumbles). rest: a fallen leaf's middle (xyz) and how settled it is (w, 0 in the air to 1 lying):
+// hero-wind-check asks that one lying is on the ground, not over it.
+struct Plant { pos: vec3f, nrm: vec3f, tip: f32, load: f32, sheen: f32, col: vec3f, seen: f32, rest: vec4f };
 // A hung wire (material 14) swings most at its middle: uv.x is the way along it, aux.z its length in decimetres.
 // The gust takes it as it takes the crowns, each stretch as the front reaches it; in the lull it hangs nearly still.
 fn hung(v: SIn) -> vec3f {
@@ -433,15 +492,21 @@ fn plant(v: vec4f, i0: vec4f, i1: vec4f, i2: vec4f, nod: f32) -> Plant {
   var o: Plant;
   o.tip = v.w;
   o.load = 0.0;
+  o.col = i2.rgb;
+  o.seen = 1.0;
   // (The kind's fraction is how open to the sky the thing is, in steps of 0.4: plants.ts lays it there.)
   let expo = clamp(fract(i1.w) * 2.5, 0.0, 1.0);
   if (kind < 0.5) {
-    // A flower head (its number is past 50: plants.ts adds sixteen turns to its stem's) shuts in rain, its petals
-    // drawn in to the stem, and opens again as the rain goes.
+    // A flower head (its number is past 50: plants.ts adds sixteen turns to its stem's): five petals round a centre
+    // of another colour (gold, or brown in a yellow flower). It shuts in rain and as night comes, its petals folding
+    // up into a bud, and opens again as the rain goes or the day comes.
     let bloom = step(50.0, i1.z);
     let key = i1.z - bloom * 100.530965;
-    let shut = bloom * clamp(g.wx.x * 1.8, 0.0, 1.0);
-    let lp = vec3f(v.x * (1.0 - 0.6 * shut), 1.0 + (v.y - 1.0) * (1.0 - 0.4 * shut), v.z * (1.0 - 0.6 * shut)) * i0.w;
+    let shut = bloom * clamp(max(g.wx.x * 1.8, smoothstep(0.45, 0.85, g.mood.w)), 0.0, 1.0);
+    let r = length(v.xz);
+    let lp = vec3f(v.x * (1.0 - 0.6 * shut), 1.0 + (v.y - 1.0) * (1.0 - 0.4 * shut) + shut * 0.8 * r, v.z * (1.0 - 0.6 * shut)) * i0.w;
+    let warm = step(0.8, i2.r) * step(i2.b, 0.4);
+    o.col = mix(i2.rgb, mix(vec3f(0.95, 0.76, 0.23), vec3f(0.45, 0.27, 0.11), warm), bloom * (1.0 - smoothstep(0.0, 0.04, r)));
     // (In the lee of what stands upwind the grass hardly moves.)
     let lee = 1.0 - 0.75 * shelterAt(i0.xyz);
     let w = windAt(i0.xyz, key) * i2.w * (1.0 - 0.7 * quietAt(i0.xyz)) * lee;
@@ -461,23 +526,90 @@ fn plant(v: vec4f, i0: vec4f, i1: vec4f, i2: vec4f, nod: f32) -> Plant {
   var base = i0.xyz;
   var pitch = i1.y;
   var yawc = cy; var yaws = sy;
-  var roll = 0.0;
   var size = i0.w;
+  var wid = 1.0;
+  var len = 1.0;
+  var curl = 0.0;
   if (kind > 1.5) {
-    let drop = i1.y;
-    let u = fract(t * 0.045 * (0.7 + hash11(i1.z)) + hash11(i1.z * 3.7));
-    let fall = smoothstep(0.05, 0.9, u);
-    base.y -= drop * fall;
-    let a = t * 1.3 + i1.z * 6.0;
-    // (Carried as far as the gust was hard when it let go: a gust strips a run of them and throws them far.)
-    let rate = 0.045 * (0.7 + hash11(i1.z));
-    // (Round what stands in its way, and lying on what it lands on: the air's carry and keepOut.)
-    let reach = fall * g.wind.z * (0.7 + 2.2 * gustWide(i0.xyz, 0.7 + u / rate, 0.22));
-    base = carry(base, reach) + vec3f(sin(a) * 0.35 * fall, 0.0, cos(a * 0.8) * 0.3 * fall);
-    base = keepOut(base).xyz;
-    pitch = 1.2 + sin(a * 1.7) * 0.9 * (1.0 - smoothstep(0.88, 0.92, u));
-    roll = a * 0.9 * (1.0 - smoothstep(0.88, 0.92, u));
-    size *= smoothstep(0.0, 0.04, u) * (1.0 - smoothstep(0.97, 1.0, u));
+    // A leaf of the great tree's. It lets go from its twig, comes down tumbling (carried as far as the gust was hard
+    // when it let go, round what stands), and comes to lie: sunk between the blades of the grass, tilted against
+    // them and darker under their tips, or flat on a slab or a crate. There it browns and curls for the rest of its
+    // life (a minute or two), a strong front now and then lifting it and tumbling it a step downwind, and at the end
+    // it crumbles into the ground; then the next lets go from the same twig. Its spin and flutter die away as it
+    // lands: the spin is the sum of what it has turned so far, so it slows to a stop and never unwinds.
+    let key = i1.z;
+    let life = 70.0 + 50.0 * hash11(key * 1.9);
+    // (ts: seconds since it let go; tLet: the second it let go, worked out from which life it is in so it is the same
+    // number every frame: t - ts wobbles in the last digits, and the count of fronts since it lay down with it.)
+    let lives = t / life + hash11(key * 3.7);
+    let ts = fract(lives) * life;
+    let tLet = (floor(lives) - hash11(key * 3.7)) * life;
+    let fallS = 6.0 + 1.6 * i1.y;
+    let fall = smoothstep(0.0, fallS, ts);
+    let a0 = fallS - 2.5;
+    let land = smoothstep(a0, fallS, ts);
+    let lay = max(ts - fallS, 0.0);
+    let a = t * 1.3 + key * 6.0;
+    // Its kind (the tree it came from): broad, narrow and long, or round.
+    let sp = fract(key * 0.37);
+    wid = select(select(1.3, 0.6, sp < 0.66), 1.0, sp < 0.33);
+    len = select(select(0.85, 1.25, sp < 0.66), 1.0, sp < 0.33);
+    // (Carried downwind as the wind blew when it let go, as far as the gust then was hard: a gust strips a run of them
+    // and throws them far. Nothing it asks changes after, so a lying leaf lies still, whatever the wind does since.)
+    let dLet = windDirAt(tLet);
+    let reach = fall * (0.4 + 0.6 * hash11(key * 4.1)) * (1.0 + 3.0 * gustWideDir(i0.xyz, tLet - 0.7, dLet, 0.22));
+    let side = (hash11(key * 8.3) - 0.5) * 0.8 * fall;
+    var p = vec3f(i0.x + dLet.x * reach - dLet.y * side, 0.0, i0.z + dLet.y * reach + dLet.x * side) + vec3f(sin(a) * 0.35, 0.0, cos(a * 0.8) * 0.3) * fall * (1.0 - land);
+    // A strong front lifts some of the lying leaves and tumbles them a step downwind (each front that has passed since
+    // it came to rest, the last one now). Whether a front lifts this leaf is yes or no, from how strong that front is
+    // across the wind where the leaf lay and the leaf's own number, never from the wind now: a somersault then always
+    // ends a whole turn round, and a hop made long ago is never undone.
+    let dir = g.wind.xy;
+    let along = dot(p.xz, dir);
+    let across = dot(p.xz, vec2f(-dir.y, dir.x));
+    let sNow = frontS(along, across, t);
+    let latest = floor(sNow);
+    // (Which front it lay down under is asked of the wind as it blew then, so the count only changes as fronts pass.)
+    let tLay = tLet + fallS;
+    let dLay = windDirAt(tLay);
+    let sLay = select(frontS(dot(p.xz, dLay), dot(p.xz, vec2f(-dLay.y, dLay.x)), tLay), sNow, lay <= 0.0);
+    let passed = i32(clamp(floor(sLay) - latest, 0.0, 16.0));
+    let prog = smoothstep(0.0, 1.4, frontAt(p).x);
+    var hop = 0.0;
+    var arc = 0.0;
+    var flip = 0.0;
+    var turn = 0.0;
+    for (var k = 0; k < passed; k++) {
+      let m = latest + f32(k);
+      let lift = step(0.55, vnoise(vec2f(dot(p.xz, vec2f(-dLay.y, dLay.x)) * 0.35, m))) * step(hash11(m * 1.37 + key * 7.1), 0.45);
+      let l = lift * (0.25 + 0.45 * hash11(m * 2.1 + key));
+      let sg = sign(hash11(m * 3.3 + key) - 0.5);
+      let f = select(1.0, prog, k == 0);
+      hop += l * f;
+      turn += lift * sg * 3.14159 * f;
+      if (k == 0) {
+        arc = 0.35 * l * sin(3.14159 * prog);
+        flip = lift * sg * 6.28318 * prog;
+      }
+    }
+    p += vec3f(dir.x, 0.0, dir.y) * hop;
+    // (It comes down onto the ground where it is now, in the grass just on the ground among the blades' roots, on a
+    // slab just on it, and is kept out of what stands by leafOut, smoothly.)
+    let end = smoothstep(life - 9.0, life, ts);
+    let out = leafOut(vec3f(p.x, mix(i0.y, groundAt(p.xz).x, fall) + arc, p.z));
+    let gr = groundAt(out.xz);
+    base = vec3f(out.x, mix(i0.y, gr.x + 0.004 + 0.008 * gr.y - 0.05 * end, fall) + arc, out.z);
+    let aging = smoothstep(fallS, life * 0.85, ts);
+    curl = 0.25 * land + 0.75 * aging;
+    o.col = mix(i2.rgb, vec3f(0.44, 0.29, 0.14) * (0.8 + 0.4 * hash11(key * 5.3)), 0.75 * aging) * (1.0 - 0.35 * gr.y * land);
+    o.rest = vec4f(base, land * (1.0 - step(0.001, arc)));
+    // Lying, it is tilted against the blades in the grass, near flat on a slab.
+    let tilt = 1.5708 + (hash11(key * 2.9) - 0.5) * mix(0.15, 0.8, gr.y);
+    pitch = mix(1.2 + sin(a * 1.7) * 0.9, tilt, land) + flip;
+    let x = clamp((ts - a0) / 2.5, 0.0, 1.0);
+    let roll = 1.17 * (min(ts, a0) + 2.5 * (x - x * x * x + 0.5 * x * x * x * x)) + turn;
+    o.seen = smoothstep(0.0, 0.6, ts) * (1.0 - end) * out.w;
+    size *= o.seen;
     let ya = i1.x + roll;
     yawc = cos(ya); yaws = sin(ya);
   } else {
@@ -502,7 +634,8 @@ fn plant(v: vec4f, i0: vec4f, i1: vec4f, i2: vec4f, nod: f32) -> Plant {
     o.sheen = 0.6 * min(gl * amt, 1.0) * nod * (1.0 - 0.7 * quietAt(i0.xyz));
   }
   let cp = cos(pitch); let sp = sin(pitch);
-  let lp = v.xyz * size;
+  // (A fallen leaf of its own shape, curling as it dries: its sides rise off its middle.)
+  let lp = vec3f(v.x * wid, v.y * len, v.z + curl * abs(v.x) * 0.8) * size;
   // The leaf lies in its local xy plane, stem at the origin: pitch about x, then yaw about y.
   let q = vec3f(lp.x, lp.y * cp - lp.z * sp, lp.y * sp + lp.z * cp);
   o.pos = base + vec3f(q.x * yawc + q.z * yaws, q.y, -q.x * yaws + q.z * yawc);
@@ -1112,13 +1245,15 @@ fn glassAt(at: GlassAt, wpos: vec3f, n0: vec3f, behind: vec3f, runs: bool) -> Gl
     alb *= 1.0 - 0.16 * line * (0.4 + 0.6 * vnoise(vec2f(i.uv.x * 5.0, floor(gy)))) - 0.12 * (streak - 0.5);
   } else if (mat == 7u) {
     let s = vnoise(i.wpos.xz * 9.0) * 0.6 + vnoise(i.wpos.xz * 31.0) * 0.4;
-    alb *= 0.9 + 0.2 * s;
+    alb = printed(alb * (0.9 + 0.2 * s), printsAt(i.wpos.xz));
   } else if (mat == 8u) {
     let s = vnoise(i.lpos.xz * 23.0 + i.lpos.y * 17.0);
     let pit = smoothstep(0.72, 0.8, vnoise(i.lpos.xy * 61.0 + i.lpos.z * 43.0));
     alb *= 0.9 + 0.18 * s - 0.14 * pit;
     let moss = smoothstep(0.35, 0.8, n.y) * smoothstep(0.38, 0.62, vnoise(i.wpos.xz * 3.1 + i.wpos.y * 2.0) + f32(i.aux.z) / 255.0 - 0.3);
     alb = mix(alb, toLinear(vec3f(0.42, 0.5, 0.27)) * (0.8 + 0.4 * vnoise(i.wpos.xz * 40.0)), moss * 0.85);
+    // (The slabs' tops take a print in their dust, or a wet one after rain.)
+    if (n.y > 0.8 && abs(i.wpos.y - ${f(FLOOR)}) < 0.06) { alb = printed(alb, printsAt(i.wpos.xz)); }
   } else if (mat == 6u) {
     // The cut side of the slice: turf, dark soil, then rock in uneven bands with a few stones showing.
     let depth = i.uv.y;
@@ -1498,7 +1633,7 @@ struct POut {
   o.nrm = p.nrm;
   // The wind seen in the grass and the crowns: where a gust is, they turn over and show their pale side, a band of
   // light that runs across the clearing with the front (the grass first, the crowns a beat after).
-  o.col = vec4f(i2.rgb * (1.0 + 0.5 * p.sheen) + vec3f(0.11, 0.12, 0.07) * p.sheen, i1.w);
+  o.col = vec4f(p.col * (1.0 + 0.5 * p.sheen) + vec3f(0.11, 0.12, 0.07) * p.sheen, i1.w);
   o.tip = p.tip;
   o.load = p.load;
   o.clip = clipOf(p.pos);

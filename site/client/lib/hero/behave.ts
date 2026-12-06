@@ -33,7 +33,7 @@ import { CLEAR, DAY, type Weather } from './sky';
 import { windHere } from './wind';
 import { fillOf, inWater, shelterAt } from './water';
 import { ARM_RS, type Around, BARREL_R, type Ball, FOX_FEET, FOX_SPINE, Give, HEAD_AT, HEAD_HALF, HEAD_RS, armClear, armRoom, bodySolids, foxRoom, pushOut, selfPush, solidDist3, toLocal } from './body';
-import { DESK, DESK_YAW, FLOOR, FOX, M, PLACES, POOLS, ROBOT, SCREEN, SOLIDS, STOVE, type Solid, heightAt, onDesk, slabAt } from './world';
+import { DESK, DESK_YAW, FLOOR, FOX, M, PLACES, POOLS, PRINTS, ROBOT, SCREEN, SOLIDS, STOVE, type Solid, heightAt, onDesk, printTake, slabAt } from './world';
 
 export const DT = 1 / 60;
 /** The fire story's beats, in seconds of its own clock. */
@@ -1239,6 +1239,8 @@ export class Robot extends Walker {
 				const wet = inWater(f.x, f.z, this.sim.wx.pool);
 				this.sim.emit({ kind: wet ? 'splash' : 'step', x: f.x, z: f.z, time: this.sim.time, strength: wet ? 0.4 + 0.6 * this.sim.wx.pool : clamp(0.4 + m.v) });
 				if (wet) this.count('splash');
+				// (A print where it walks; not for each shuffle of its feet as it stands and turns.)
+				else if (m.v > 0.1) this.sim.print(0, f.x, f.z, f.yaw, this.stepper.defs[i].side > 0);
 			}
 			this.wasDown[i] = f.planted;
 		});
@@ -3262,7 +3264,11 @@ export class Fox extends Walker {
 			if (this.wake.length > 5) this.wake.pop();
 		}
 		this.stepper.feet.forEach((f, i) => {
-			if (f.planted && !this.wasDown[i] && (m.v > 0.05 || this.airborne)) sim.emit({ kind: 'paw', x: f.x, z: f.z, time: sim.time, strength: clamp(0.3 + 0.4 * m.v) });
+			if (f.planted && !this.wasDown[i] && (m.v > 0.05 || this.airborne)) {
+				sim.emit({ kind: 'paw', x: f.x, z: f.z, time: sim.time, strength: clamp(0.3 + 0.4 * m.v) });
+				// (A print from the fore paws only: a fox's hind paw comes down in the fore paw's print.)
+				if (i < 2 && !inWater(f.x, f.z, sim.wx.pool)) sim.print(1, f.x, f.z, f.yaw, this.stepper.defs[i].side > 0);
+			}
 			this.wasDown[i] = f.planted;
 		});
 		this.pose = this.makePose(dt);
@@ -3870,6 +3876,32 @@ export class Sim {
 	emit(e: SimEvent) {
 		this.events.push(e);
 		if (this.events.length > 24) this.events.shift();
+	}
+	/** The footprints on the ground, `PRINTS` of them in a ring, each x, z, when (seconds) and its code (`print`). */
+	private prints = new Float32Array(PRINTS * 4).fill(-1e9);
+	private printNext = 0;
+	/**
+	 * A foot or paw set down at (x, z) facing `yaw` leaves a print, where the ground takes one (world.ts `printTake`):
+	 * `kind` 0 the robot's shoe, 1 the fox's paw. The code packs the kind (bit 0), how well the ground took it (bits
+	 * 1..3, eighths), the heading (bits 4..11, of a turn) and the foot (bit 12: the right one, its print mirrored). The
+	 * shader draws them (`printsAt`).
+	 */
+	print(kind: 0 | 1, x: number, z: number, yaw: number, right: boolean) {
+		const take = printTake(x, z);
+		if (take <= 0) return;
+		const turn = Math.round((((yaw / (2 * Math.PI)) % 1) + 1) % 1 * 256) % 256;
+		this.prints.set([x, z, this.time, kind + 2 * Math.max(1, Math.round(take * 7)) + 16 * turn + (right ? 4096 : 0)], this.printNext * 4);
+		this.printNext = (this.printNext + 1) % PRINTS;
+	}
+	private printsOut = new Float32Array(PRINTS * 4);
+	/** The prints, newest first (`Frame.prints`): one array, filled again each call (the engine copies it out). */
+	printsNow(): Float32Array {
+		const out = this.printsOut;
+		for (let k = 0; k < PRINTS; k++) {
+			const i = (this.printNext - 1 - k + 2 * PRINTS) % PRINTS;
+			out.set(this.prints.subarray(i * 4, i * 4 + 4), k * 4);
+		}
+		return out;
 	}
 	private seen = { pressed: -1e9, poked: [-1e9, -1e9] as [number, number], sent: -1e9, copied: -1e9 };
 	/** When the fire was last stirred by a Copy it could not answer with a story: it flickers up (story.ts). */

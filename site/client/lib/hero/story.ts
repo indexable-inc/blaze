@@ -241,5 +241,5 @@ export function at(time: number, input: Input): Frame {
 		lights.push({ pos: add(p, [0, 0.25, 0]), radius: 1.8, col: [2.6, 1.4, 0.4] });
 	}
 	if (touch > 0.3) card(TERMINAL_FRONT, 0.2 * touch, 4, 0, 12, 0, C.yellow, 0);
-	return { time, bones, lights, lit, fire, scroll: w.screen.lines - 1 + smooth(0, 0.25, w.time - w.screen.at), typed: w.screen.typed, wind: input.wind, pointer: input.pointer, push: input.push, cards: new Float32Array(cards) };
+	return { time, bones, lights, lit, fire, scroll: w.screen.lines - 1 + smooth(0, 0.25, w.time - w.screen.at), typed: w.screen.typed, prints: w.printsNow(), wind: input.wind, pointer: input.pointer, push: input.push, cards: new Float32Array(cards) };
 }
