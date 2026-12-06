@@ -2774,10 +2774,15 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, '_, A> {
     // Drops (lib.rs, "Drops").
 
     /// Whether ground type `g` needs drop.
-    fn needs_drop(&mut self, g: PTy) -> Result<bool, TyErr> {
-        // A trait object's concrete destructor is only known at run time (drop_facts.rs).
-        if matches!(self.ground_node(g)?, PNode::Dynamic(_)) {
-            return Ok(true);
+    fn needs_drop(&mut self, mut g: PTy) -> Result<bool, TyErr> {
+        // A trait object's concrete destructor is only known at run time; a coroutine's drop is
+        // its pass's `drop` reading the state tag; a slice `[U]` drops iff `U` drops (drop_facts.rs).
+        for _ in 0..64 {
+            match self.ground_node(g)? {
+                PNode::Dynamic(_) | PNode::Coroutine { .. } => return Ok(true),
+                PNode::Slice(elem) => g = elem,
+                _ => break,
+            }
         }
         if !self.is_agg(g)? {
             return Ok(false);
@@ -2798,8 +2803,15 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, '_, A> {
 
     /// Calls the drop glue of ground type `g` on the value at `at`: `drop_in_place::<g>`.
     /// Drop glue (`Kind::DropGlue`) always takes the plain one-pointer ABI `(ptr) -> ()`
-    /// with no hidden `Location` parameter.
+    /// with no hidden `Location` parameter. Elides the call statically when `!needs_drop::<g>()`.
     fn drop_at(&mut self, g: PTy, at: (Value, i32)) -> Result<(), BuildError> {
+        if !self.needs_drop(g).map_err(|error| match error {
+            TyErr::Unsupported(what) => BuildError::UnsupportedSig { what },
+            TyErr::Malformed(what) => malformed(what),
+            TyErr::Other(error) => error,
+        })? {
+            return Ok(());
+        }
         let item = self.adts.lang_fn(DROP_FN).ok_or(BuildError::NoLangFn { expr: None, name: DROP_FN })?;
         let args = self.ground.intern_list(&[g]).map_err(|_| malformed("the ground table is full"))?;
         let p = self.address(at);
@@ -7978,6 +7990,20 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, '_, A> {
             return self.dyn_call(e, instance, &list, slot, spread, by_value);
         }
         let item = instance.item;
+        // Direct call to `drop_glue::<T>` / `drop_in_place::<T>` when `!needs_drop::<T>()`:
+        // elide statically (zero LIR call instructions, zero `built.refs` entries). The pointer
+        // argument was already evaluated onto `self.vals` (preserving any side effects in the
+        // pointer expression); pop it and yield `()`.
+        if self.adts.lang_fn(DROP_FN) == Some(item)
+            && list.len() == 1
+            && self.checked.call_using_args_of(e).is_empty()
+            && let Ok(&[g]) = self.ground.view().list(instance.args)
+            && !self.needs_drop(g).map_err(|error| Self::ty_err(e, error))?
+        {
+            self.pop_val();
+            self.push_val(V::None, None);
+            return Ok(());
+        }
         let abi = self.adts.abi(item).ok_or(BuildError::NoAbi { item })?;
         let n = list.len();
         let mut reprs = blaze_own::Vec::with_capacity_in(n, self.alloc);

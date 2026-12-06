@@ -14,11 +14,21 @@
  *   bun scripts/hero-timeline.ts --who fox               # one of them
  *   bun scripts/hero-timeline.ts --rehearse "stretch:1.5@edge:2.36;wave:1.4@edge" --who robot --to 40
  *                                                        # the seconds of hero-shot's `--rehearse` acts, the same text
+ *
+ * `--strikes` lists the lightning instead (sky.ts `strikesAt`), one line a stroke: the second, the hour (seconds into
+ * the 72 s day, and how much night), the distance, the return strokes (ms after the first), whether the stroke is in
+ * front of the eye (`ahead`, `side`, `behind`: engine.ts `boltPlace`), and what the picture shows: `bolt` (its
+ * brightness a few ms in, and where across the picture), `sheet` (too far for a bolt) or `light` (behind the eye).
+ *   bun scripts/hero-timeline.ts --strikes --weather storm --to 600 [--seed 1] [--near-m 1200] [--bolt]
+ *                                                        # a held storm (hero-shot's `t:storm`); without --weather a
+ *                                                        # visit's own weather; --near-m: only strokes nearer; --bolt:
+ *                                                        # only those that draw one. Hand `--times <second + 0.01>:storm`.
  */
-import '../client/lib/hero/engine';
+import { boltPlace } from '../client/lib/hero/engine';
 import { DT, Sim, rehearsal } from '../client/lib/hero/behave';
+import { PITCH, YAW } from '../client/lib/hero/mount';
 import { layWorld } from '../client/lib/hero/scene';
-import { type Spell, weatherAt } from '../client/lib/hero/sky';
+import { BOLT_FAR, DAY, type Spell, type Strike, hour, strikesAt, weatherAt } from '../client/lib/hero/sky';
 import { REST } from '../client/lib/hero/story';
 
 const arg = (name: string) => {
@@ -31,6 +41,30 @@ const only = arg('only');
 const who = arg('who');
 const near = arg('near')?.split(',').map(Number);
 const force = arg('weather') as Spell['force'];
+
+if (process.argv.includes('--strikes')) {
+	const spell: Spell = { seed: Number(arg('seed') ?? 1), origin: 0, force };
+	const nearM = Number(arg('near-m') ?? Number.POSITIVE_INFINITY);
+	const seen = new Map<number, Strike>();
+	// (strikesAt gives the cell `time` falls in; a step under any cell's length finds every one.)
+	for (let t = Math.max(0, from - 64); t < to; t += 2) for (const st of strikesAt(t, spell)) seen.set(st.at, st);
+	let n = 0;
+	for (const st of [...seen.values()].sort((a, b) => a.at - b.at)) {
+		if (st.at < from || st.at >= to || st.distance >= nearM) continue;
+		const place = boltPlace(st.bearing, YAW, PITCH);
+		// A few ms in: the first return stroke at its full (as hero-shot's frames of it).
+		const bolt = weatherAt(st.at + 0.008, spell).bolt * place.face;
+		if (process.argv.includes('--bolt') && bolt <= 0) continue;
+		const d = ((st.at % DAY) + DAY) % DAY;
+		const facing = place.face >= 1 ? 'ahead' : place.face > 0 ? 'side' : 'behind';
+		const shows = bolt > 0 ? `bolt ${bolt.toFixed(2)} at x ${place.x.toFixed(2)}` : st.distance >= BOLT_FAR ? 'sheet' : 'light';
+		const strokes = st.strokes.map((k) => Math.round(k.at * 1000)).join(',');
+		console.log(`${st.at.toFixed(3).padStart(9)}  day ${d.toFixed(1).padStart(4)} night ${hour(d).night.toFixed(2)}  ${String(Math.round(st.distance)).padStart(5)} m  ${st.strokes.length} strokes (${strokes} ms)  ${facing.padEnd(6)}  ${shows}`);
+		n++;
+	}
+	console.log(`${n} strokes from ${from} to ${to} s (seed ${spell.seed}, ${force ?? "a visit's own weather"})`);
+	process.exit(0);
+}
 
 // The clearing as the page lays it: the crowns give the shelter the two look for in rain.
 layWorld();
