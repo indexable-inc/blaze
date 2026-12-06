@@ -42,7 +42,7 @@ pub use blaze_keyed::store::Statement;
 use blaze_hex::Hex;
 use blaze_own::{Alloc, BTreeMap, BTreeSet, Vec};
 #[cfg(feature = "sign")]
-use ring::signature::{Ed25519KeyPair, KeyPair};
+use blaze_pqc::ed25519_sign::Ed25519SigningKey;
 
 use crate::{
     name::{BadName, ObjectName, Toolchain},
@@ -90,7 +90,7 @@ impl fmt::Debug for PublicKey {
 /// A signing key: an Ed25519 seed held only in memory. Its Debug shows the public key alone.
 #[cfg(feature = "sign")]
 pub struct Signer {
-    pair: Ed25519KeyPair,
+    key: Ed25519SigningKey,
     public: PublicKey,
 }
 
@@ -105,9 +105,9 @@ impl fmt::Debug for Signer {
 impl Signer {
     /// The signer of a 32-byte seed.
     pub fn from_seed(seed: &[u8; 32]) -> Signer {
-        let pair = Ed25519KeyPair::from_seed_unchecked(seed).expect("every 32-byte seed is an Ed25519 key");
-        let public = PublicKey(pair.public_key().as_ref().try_into().expect("32 bytes"));
-        Signer { pair, public }
+        let key = Ed25519SigningKey::from_seed(seed);
+        let public = PublicKey(*key.public_key());
+        Signer { key, public }
     }
 
     /// The signer of a seed in hex (64 digits), `what` naming where it came from. The error
@@ -123,20 +123,16 @@ impl Signer {
     }
 
     /// Its signature over `domain || 0x00 || body`, the form every object of this crate but a
-    /// statement is signed in; the message is put together in `alloc` (`ring` signs one slice).
-    pub fn sign(&self, domain: &str, body: &[u8], alloc: Alloc<'_>) -> [u8; 64] {
-        let mut message = Vec::with_capacity_in(domain.len() + 1 + body.len(), alloc);
-        message.extend_from_slice(domain.as_bytes());
-        message.push(0);
-        message.extend_from_slice(body);
-        self.pair.sign(&message).as_ref().try_into().expect("64 bytes")
+    /// statement is signed in.
+    pub fn sign(&self, domain: &str, body: &[u8], _alloc: Alloc<'_>) -> [u8; 64] {
+        self.key.sign_parts(&[domain.as_bytes(), &[0], body])
     }
 
     /// Signs `statement` as this builder: its signer becomes this key, its signature the one over
     /// [`Statement::body`].
     pub fn sign_statement(&self, statement: &mut Statement) {
         statement.signer = self.public.0;
-        statement.signature = self.pair.sign(&statement.body()).as_ref().try_into().expect("64 bytes");
+        statement.signature = self.key.sign(&statement.body());
     }
 }
 

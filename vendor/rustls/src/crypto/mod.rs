@@ -29,6 +29,10 @@ pub mod ring;
 #[cfg(feature = "aws_lc_rs")]
 pub mod aws_lc_rs;
 
+/// blaze: pure-Rust post-quantum, hybrid, and classical CryptoProvider built on `blaze-pqc`.
+#[cfg(all(feature = "blaze-pqc", feature = "tls12"))]
+pub mod blaze_pqc;
+
 /// TLS message encryption/decryption interfaces.
 pub mod cipher;
 
