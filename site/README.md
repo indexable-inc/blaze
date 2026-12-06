@@ -77,38 +77,38 @@ bun run dev      # wrangler dev: rebuilds on change
 bun run deploy   # build + wrangler deploy
 ```
 
-## Two versions (the redesign is opt-in)
+## Two versions (the redesign is the default)
 
 Since 2026-12-05 two workers answer https://ix.dev/blaze (`worker/versions.ts` has the rule, `wrangler.jsonc` the
 routes):
 
 - `ra-jit`: the site as it was deployed that morning (version b6d233d1-1e55-4766-9010-af9e0749c071). It keeps the
   old hosts. **Do not redeploy it**: it was built from work that was never committed, so that deployment is the only
-  copy of that site. It is what a visitor gets by default.
+  copy of that site. It was the default until 2026-12-05 17:30 PST; now a visitor gets it only by asking for it.
 - `blaze-site`: this tree, on the zone route `ix.dev/blaze*` (moved from `ra-jit` with `scripts/site-route.ts`). It
-  passes a visitor who has not opted in to `ra-jit` through the `V1` service binding, unchanged but for one thing:
+  passes a visitor who asked for the previous site (`?site=v1`) to `ra-jit` through the `V1` service binding, unchanged but for one thing:
   the film's entry ("Watch blaze work") is taken out of that site's home page on the way (`v1` in `worker/index.ts`).
 
 | Address | What it does |
 |---|---|
-| `https://ix.dev/blaze/?site=next` | sets the cookie `bz_site=next` (30 days) and shows this tree from then on |
-| `https://ix.dev/blaze/?site=v1` | clears the cookie: back to the default |
+| `https://ix.dev/blaze/?site=v1` | sets the cookie `bz_site=v1` (30 days) and shows the previous site from then on |
+| `https://ix.dev/blaze/?site=next` | clears the cookie: back to the default, this tree |
 
 `bun run deploy` deploys `blaze-site` only. Check it after a deploy:
 
 ```
 bun scripts/versions-check.ts                                  # the rule, without a worker
-curl -s -H 'Accept: text/html' https://ix.dev/blaze/ | rg -o '<title>[^<]*'                              # the default site's title
-curl -s -H 'Accept: text/html' -H 'Cookie: bz_site=next' https://ix.dev/blaze/ | rg -o '<title>[^<]*'   # this tree's
-curl -fsSL https://ix.dev/blaze | head -3                      # the installer, from ra-jit
+curl -s -H 'Accept: text/html' https://ix.dev/blaze/ | rg -o '<title>[^<]*'                              # the default: this tree's title
+curl -s -H 'Accept: text/html' -H 'Cookie: bz_site=v1' https://ix.dev/blaze/ | rg -o '<title>[^<]*'     # the previous site's
+curl -fsSL https://ix.dev/blaze | head -3                      # the installer, from this tree
 bun scripts/site-route.ts                                      # which worker the route is on
 ```
 
 Putting every visitor back on `ra-jit` alone, in one call: `bun scripts/site-route.ts ra-jit` (and `blaze-site` to
-come back). Never `wrangler delete` the worker that holds the route. Making the redesign the default: `DEFAULT` in `worker/versions.ts`. To try the switch locally, run a
+come back). Never `wrangler delete` the worker that holds the route. Making the previous site the default again: `DEFAULT = 'v1'` in `worker/versions.ts`, then `bun run deploy`. To try the switch locally, run a
 stand-in worker named `ra-jit` under `wrangler dev` and this one with `--local-upstream ix.dev`.
 
-The rest of this section describes `ra-jit`'s routes, which `blaze-site` takes over when the opt-in ends.
+The rest of this section describes `ra-jit`'s routes, which `blaze-site` takes over when the two versions end.
 
 ## Hosting (ix.dev/blaze)
 
@@ -323,6 +323,13 @@ WebGPU (no `prefers-reduced-motion` gate).
   by what stands before them, none under the roof map `ROOF` or across glowing glass) and `landing` draws what
   each does where it ends: crown, rebound drop and rings on water, specks on stone, a spatter on iron and wood.
   Wet stone and the pools are in `solidF`; the pools mirror the scene (`compose`, off on phones).
+  Glass is one material with a level per kind (world.ts `GLASS`, `GLASS_KINDS`; the shader's `glassHere` and
+  `glassAt`): the firebox door (thick, sooted at the top, the fire set back behind the frame's shadow, two fixed
+  highlight streaks and a pale rim), the gauges (domed covers: a dot and an arc over the needle), the terminal's
+  tube, the lamps (frosted), the tape unit's window, the robot's visor and the dead hardware (dusty). Each reflects
+  at most `reflect` (0.15), weighted to grazing looks, of what the pools see: the sky, the ground, the lamps, the
+  fire in front of it, and the robot or the fox standing close. In rain all of it beads; the door and the
+  `MAT.glass` panes also run.
   `?hero-weather=rain|drizzle|storm|clearing|fog|clear`, `?hero-seed=n`, `?hero-t=seconds` and `?hero-fire=1`
   (the firebox lit from the start) hold a state on the page; `hero-shot.ts --fire` does the last for a still.
 - Above white (HDR): on a screen that matches `(dynamic-range: high)` the canvas is configured `rgba16float` with
