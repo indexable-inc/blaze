@@ -9,7 +9,7 @@ site {
 
     Lede lede("One line, on macOS on Apple silicon or Linux, with or without Rust installed:")
     Command curl("curl -fsSL https://ix.dev/blaze | sh")
-    P then("Then, in a project of yours, `blaze run`. Change a function and run it again: the `Finished` line now says `[blaze]` (blaze's engine), which means blaze built it, not cargo. The commands you'll use day to day are in [the first lesson](/start).")
+    P then("Then, in a project of yours, `blaze run`. Change a function and run it again: the `Finished` line now says `[blaze]` (blaze's engine), which means blaze built it, not cargo.")
     Code first(lang: "bash", text: "blaze run")
 
     Section needs(title: "What you need") {
@@ -17,20 +17,20 @@ site {
         Li platform("**macOS on Apple silicon, or Linux on x86-64 or ARM64.** Intel Macs are not supported, and neither is Windows yet ([platforms](https://github.com/indexable-inc/blaze/blob/main/docs/platforms.md#windows-x86-64-msvc)).")
         Li glibc("**On Linux, glibc 2.34 or newer:** RHEL 9, Debian 12, Ubuntu 22.04 and anything newer. Alpine and other musl systems are not supported; the installer says so.")
         Li cc("**A C compiler for linking:** `gcc` or `cc` on Linux, Apple's command line tools on macOS (`xcode-select --install`).")
-        Li container("**User namespaces or Landlock.** Build scripts and proc macros run in a sandbox, and Linux uses `io_uring`. In Docker, pass the minimal [seccomp-blaze.json](https://github.com/indexable-inc/blaze/blob/main/examples/docker/seccomp-blaze.json) profile (see the [Docker guide](https://github.com/indexable-inc/blaze/blob/main/docs/docker.md) for a multi-stage BuildKit Dockerfile), or `--security-opt seccomp=unconfined` where custom profiles are unavailable. The error says so.")
+        Li container("**User namespaces or Landlock.** Build scripts and proc macros run in a sandbox. In a container whose seccomp profile refuses both, run it with `--security-opt seccomp=unconfined`, or set `BLAZE_SANDBOX=off` to run them unsandboxed, as cargo does. The error says so.")
       }
       P rust("You do not need Rust or rustup. blaze is its own toolchain: it downloads its pinned nightly once into `~/.blaze` (rustc, cargo, the standard library and its source, about 100 to 130 MB), or uses rustup's copy of that nightly when it has one. It builds your project with that nightly whatever its `rust-toolchain.toml` says, so stable code and `#![feature(...)]` code both build ([why](https://github.com/indexable-inc/blaze/blob/main/docs/toolchain.md)).")
     }
 
     Section installer(title: "What the installer does") {
-      P what("It downloads the build for your machine from the [releases](https://github.com/indexable-inc/blaze/releases), checks it against the published checksums, puts `blaze` and the programs it runs in `~/.blaze/bin` (or `\$BLAZE_HOME/bin`, printing `PATH` setup for zsh, bash, fish, and nushell if needed), and has blaze download its Rust. It asks nothing. Run it again to upgrade.")
-      P versions("Public `stable` releases use `MAJOR.MINOR[.PATCH]` milestones (`0.1`, `0.2`, `1.0`), while daily `canary` builds stay dated (`0.YYYYMMDD.N`). End the line with `| sh -s -- --channel canary` for the newest canary, or `| sh -s -- --version 0.2` for a given release; `--help` says what else it takes.")
+      P what("It downloads the build for your machine from the [releases](https://github.com/indexable-inc/blaze/releases), checks it against the published checksums, puts `blaze` and the programs it runs in `~/.cargo/bin`, and has blaze download its Rust. It asks nothing. Run it again to upgrade.")
+      P versions("Releases are dated, `0.YYYYMMDD.N`. A canary is published whenever main has changed and main's build of it passes; a canary whose commit then passes main's unit tests on every platform and the heavy tests (building and testing bun, servo, cargo, zed and others, and beating cargo on them) becomes the stable release, which the installer installs. End the line with `| sh -s -- --channel canary` for the newest canary, or `| sh -s -- --version 0.YYYYMMDD.N` for a given release; `--help` says what else it takes.")
     }
 
     Section nix(title: "With Nix") {
       Code profile(lang: "bash", text: `nix profile install github:indexable-inc/blaze
         nix run github:indexable-inc/blaze -- build   # try it without installing`)
-      Dim cache("The flake wraps the published release, the same binaries the installer downloads, for macOS on Apple silicon and Linux on ARM64; nothing is compiled. In a flake, take `blaze.packages.\$\{system}.blaze` from the input `github:indexable-inc/blaze`.")
+      Dim cache("Nix compiles blaze from source; there is no binary cache yet. In a flake, take `blaze.packages.\$\{system}.blaze` from the input `github:indexable-inc/blaze`.")
     }
 
     Section from_source(title: "Building blaze itself") {

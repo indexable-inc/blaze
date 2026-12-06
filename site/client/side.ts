@@ -23,7 +23,6 @@
 import { PAGE, onPage } from './lib/page';
 import { tipOn } from './lib/tip';
 import { SIDE, handle } from './lib/resize';
-import { CHANGED, KEY as PROGRESS, fresh, load, roll, stateOf, stateWords } from './lib/progress';
 
 type Entry = { u: string; t: string; h: string; x: string };
 
@@ -380,31 +379,3 @@ shutter();
 document.querySelector('.side')?.append(handle(SIDE));
 
 onPage(spy);
-
-/** Each lesson row's mark: not started, started, finished, or every question right the first time. What's new's
- * count: the updates new to the reader. */
-function marks(signal: AbortSignal) {
-	const paint = () => {
-		let saved = load();
-		const log = document.querySelector<HTMLAnchorElement>('.navlist .row[data-updates]');
-		if (log) {
-			saved = roll(saved, (log.dataset.updates ?? '').split(' ').filter(Boolean));
-			const n = fresh(saved).length;
-			const count = log.querySelector<HTMLElement>('.count');
-			if (count) {
-				count.textContent = String(n);
-				count.hidden = n === 0;
-			}
-			log.setAttribute('aria-label', n ? `${log.title}, ${n} new` : log.title);
-		}
-		for (const row of document.querySelectorAll<HTMLAnchorElement>('.navlist .row[data-lesson]')) {
-			const state = stateOf(saved.lessons[row.dataset.lesson!], (row.dataset.quizzes ?? '').split(' ').filter(Boolean));
-			row.dataset.state = state;
-			row.setAttribute('aria-label', `${row.title}, ${stateWords[state]}`);
-		}
-	};
-	paint();
-	addEventListener('storage', (e) => e.key === PROGRESS && paint(), { signal });
-	addEventListener(CHANGED, paint, { signal });
-}
-onPage(marks);

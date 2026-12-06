@@ -8,6 +8,7 @@
   "scripts": {
     "build": "bun gen/build.ts",
     "check": "tsc -p tsconfig.json && tsc -p client/tsconfig.json && tsc -p gen/tsconfig.json && tsc -p graph/tsconfig.json && tsc -p explore/tsconfig.json && tsc -p content --runExternalCode",
+    "check:wgsl": "bun scripts/film-wgsl-check.ts",
     "dev": "wrangler dev",
     "deploy": "bun gen/build.ts && wrangler deploy"
   },
@@ -17,6 +18,7 @@
     "@types/bun": "^1.4.4",
     "flecs-content-mapper": "workspace:*",
     "highlight.js": "^11.12.0",
+    "playwright-core": "^1.65.2",
     "typescript": "7.1.0-beta",
     "wrangler": "^4"
   }

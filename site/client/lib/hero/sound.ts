@@ -1,0 +1,1364 @@
+/**
+ * The sound of "First fire": a quiet clearing, made in Web Audio from noise (no samples, no network, no worklet).
+ *
+ * The rule is restraint. A listener should hear a place, never a synthesizer, and never smile at a sound effect:
+ * - Everything is noise. No oscillator, no resonator that rings, no band-pass with a Q that gives a pitch. A one-shot
+ *   is a fresh slice of a long noise buffer (a random offset each time, so nothing repeats), shaped by a soft
+ *   envelope (a few milliseconds of attack at least: nothing starts abruptly) and gentle filters (Q at most 0.7).
+ * - What could only be done as a pitched toy is left out: no bird calls, no insects, no crickets, no frogs, no fly,
+ *   no robot servos or beeps, no CRT whine, no lamp buzz, no steam, no fox voice.
+ * - The bed sits low; events sit only a little above it; the random processes are sparse, so the silence between
+ *   them is part of the place. Rain is the most soothing state, not the busiest: a dense even bed, and the events in
+ *   it thinned out.
+ *
+ * The sound is driven by the simulation, never a loop on its own: ear.ts turns each rendered frame into a
+ * `SoundFrame` (plain numbers: the hour, the wind's gust field where the grass is bending, each fire's level and
+ * place on the screen, the machine's power, where the robot and the fox are, the weather) and the instants between
+ * two frames into `event`s (a foot down, a key pressed, the firebox catching, a needle ticking, a bird leaving its
+ * wire). `frame` eases every running voice toward those numbers; `event` plays a one-shot at the place it names.
+ * Random processes (the fire's crackle, leaves touching, drops) run at rates the frame sets, a few milliseconds ahead
+ * on the audio clock.
+ *
+ * Place: every source sits on the screen. Its x (-1 left edge .. 1 right edge) pans it; its depth (metres behind
+ * the robot along the view, negative in front) lowers and darkens it and sends more of it to a short outdoor
+ * reverb (early reflections off the machine, a 0.4 s tail, no hall). Fog takes the top off what is far.
+ *
+ * Families, each its own set of voices, so a render can solo one (`only`):
+ * - wind: broadband air in three bands across the picture whose energy follows the gust field, the grass's hiss at
+ *   the listener's feet, the pointer brushing through it, the canopy's rustle (answering later than the grass), now
+ *   and then a leaf touching a leaf; brighter as the air clears after rain;
+ * - fire: the firebox's low breath and a soft crackle (its rate and size from the flame's level), embers' ticks, a
+ *   soft rush as it catches, the stack's puff, the camp stove's and the tail flame's soft rush;
+ * - machine: a low thrum felt more than heard while it runs, soft key clicks, dull knocks (a gauge's needle, a lamp
+ *   clunking on, the kettle's lid), the iron's ticks as it warms and cools, the kettle's simmer;
+ * - life: footfalls (soft thuds: on stone with a little grit, in grass with a crush of blades), the fox's paws;
+ * - wild: wing beats when a bird leaves or lands (no call), a drip into the puddle when it is wet;
+ * - weather: rain as a dense, even bed whose level and brightness follow the rain rate (far air, the canopy's
+ *   patter, a fine spatter at the listener's feet; denser and closer in a dark storm), separate drops on stone as soft
+ *   unpitched ticks, a dull low drumming on the cabinets, soft plops in the puddles as they fill, and drips after it
+ *   eases that slow over a minute. Gusts follow the weather's wind and rise with a storm cell.
+ * - thunder, all filtered noise, distance / 343 s after its flash: near, a short tearing crack toward the bearing (a
+ *   few bursts, a softened attack, an echo off the machine and trees) running into a wide roll of 6 to 12 s that swells
+ *   unevenly and sinks lower as it decays, the rain ducked 2 to 3 dB for a second and a faint tick from the iron; mid,
+ *   a dull thump then the roll; far, only a long soft darker roll. The first stroke of a cell is always far.
+ *
+ * The master: everything through a high-pass at 22 Hz, a gentle glue compressor and a limiter, then the level (in
+ * from silence over 1.5 s on start; scripts/hero-sound-render.ts measures it), then the reader's presence (`presence`:
+ * leaving the scene is walking away from a place: the level falls on a dB curve, a low-pass closes so the highs go
+ * first and the fire's breath and far thunder linger, the picture narrows, the one-shots drop out before the beds,
+ * the reverb's share grows; coming back reverses it), then the button's and the hidden tab's own soft fades. The
+ * clock stops only once nothing could be heard for a while, and wakes ahead of the scene coming back.
+ *
+ * Thunder comes from the world's lightning strokes (`SoundFrame.strike`), distance / 343 s after the flash.
+ *
+ * `createHeroSound()` makes its own AudioContext, so call it inside a user gesture; scripts pass an
+ * OfflineAudioContext. Buffers are made in slices with yields between (`ready`), so a click never blocks a frame.
+ */
+import { mulberry32 } from '../film-voices';
+import type { Strike, Weather } from './sky';
+
+export type Family = 'wind' | 'fire' | 'machine' | 'life' | 'wild' | 'weather';
+export const FAMILIES: readonly Family[] = ['wind', 'fire', 'machine', 'life', 'wild', 'weather'];
+
+/** Where a source is: x across the screen (-1..1), depth in metres behind the robot along the view. */
+export type Spot = { x: number; depth: number };
+
+export type SoundFrame = {
+	/** The scene's clock, seconds. */
+	time: number;
+	/** The hour, 0..1 of the day, and how much of each time of day it is (0..1 each). */
+	hour: number;
+	night: number;
+	dawn: number;
+	noon: number;
+	dusk: number;
+	/** The wind's strength, 1 a breeze. */
+	wind: number;
+	/** The gust field where the grass is: the mean (0..1), the gust front's screen x, and the mean in the left, middle and right thirds. */
+	gust: number;
+	gustX: number;
+	gusts: [number, number, number];
+	/** The gust in the grass in front of the robot (the listener's feet). */
+	near: number;
+	/** The gust in the tree's crown, and where the crown is. */
+	canopy: number;
+	canopyAt: Spot;
+	/** The pointer moving through the grass: how hard (0..1) and where. */
+	brush: number;
+	brushAt: Spot;
+	/** The fires: the firebox, the camp stove, the fox's tail. Level 0 out to 1 burning (the firebox flares past 1). */
+	fires: [Spot & { level: number }, Spot & { level: number }, Spot & { level: number }];
+	/** The glow left in the grate when the fire is out. */
+	embers: number;
+	/** The spark running down the cable, while it runs. */
+	spark: Spot & { level: number };
+	/** The machine's power (0 cold .. 1 running) and the reels' turn rate, radians a second. */
+	power: number;
+	reels: number;
+	/** The post lamp, 0 off .. 1 on (it dips). */
+	lamp: number;
+	robot: Spot & { move: number };
+	fox: Spot & { move: number };
+	/** The two birds: where, and whether on their perch. */
+	birds: [Spot & { here: number }, Spot & { here: number }];
+	/** Fixed things, where they are on the screen this frame. */
+	at: {
+		screen: Spot;
+		reels: Spot;
+		panel: Spot;
+		post: Spot;
+		kettle: Spot;
+		door: Spot;
+		machine: Spot;
+		puddle: Spot;
+		pond: Spot;
+	};
+	weather: Weather;
+	/** The lightning stroke now (null between strokes), with `x`, where its bearing sits across the screen (-1..1). */
+	strike: (Strike & { x: number }) | null;
+};
+
+/**
+ * The instants. `step-stone`/`step-grass`: a robot foot down. `paw`: a fox paw down (a hop's landing). `yawn`,
+ * `shake`: the fox. `key`: a key pressed. `press`: the terminal or the firebox pressed by the visitor; `poke-fox`,
+ * `poke-robot`: one of them pressed. `spark`: the tail touches the terminal and the spark leaves. `ignite`: the
+ * firebox catches. `puff`: the first puff from the stack. `gauge`: a needle ticks. `tap`: a knuckle on a gauge's
+ * glass. `lamp`: a machine lamp switched (strength 1 on, small off). `relay`: a panel lamp flips. `lid`: the kettle's
+ * lid drops back. `takeoff`, `land`: a bird leaves or comes back; `to` is the far end of its flight, screen x.
+ * `drip`: a drop into the puddle. Some are heard as nothing at all (`yawn`, `shake`, `poke-robot`, `relay`): no
+ * synthesized voice for them passed as real.
+ */
+export type SoundKind =
+	| 'step-stone'
+	| 'step-grass'
+	| 'paw'
+	| 'yawn'
+	| 'shake'
+	| 'key'
+	| 'press'
+	| 'poke-fox'
+	| 'poke-robot'
+	| 'spark'
+	| 'ignite'
+	| 'puff'
+	| 'gauge'
+	| 'tap'
+	| 'lamp'
+	| 'relay'
+	| 'lid'
+	| 'takeoff'
+	| 'land'
+	| 'drip';
+
+const FAMILY_OF: Record<SoundKind, Family> = {
+	'step-stone': 'life',
+	'step-grass': 'life',
+	paw: 'life',
+	yawn: 'life',
+	shake: 'life',
+	'poke-fox': 'life',
+	'poke-robot': 'life',
+	key: 'machine',
+	press: 'machine',
+	gauge: 'machine',
+	tap: 'machine',
+	lamp: 'machine',
+	relay: 'machine',
+	lid: 'machine',
+	spark: 'fire',
+	ignite: 'fire',
+	puff: 'fire',
+	takeoff: 'wild',
+	land: 'wild',
+	drip: 'wild',
+};
+
+/** What is sounding: each running voice's gain now, and how many one-shots of each kind have played. */
+export type SoundDebug = { loops: Record<string, number>; hits: Record<string, number>; weather: Weather | null; presence: number; state: string };
+
+export type HeroSound = {
+	readonly ctx: BaseAudioContext;
+	/** Resolves when every buffer is made; frames and events before then are dropped. */
+	readonly ready: Promise<void>;
+	/** Starts the context and fades in from silence over 1.5 s. Call from a user gesture. */
+	start(): Promise<void>;
+	/**
+	 * Where the reader is, the one input for leaving and coming back to the place: `p` 0..1, how much of the scene is
+	 * on the screen (eased), smoothed here over about 1.5 s; `near`, the scene is close to the screen (the clock wakes
+	 * ahead of the fade-in). Presence sets the level on a dB curve, closes a low-pass (the highs go first), narrows the
+	 * picture, drops the one-shots before the beds and leans toward the reverb. Nothing for 3 s stops the clock.
+	 */
+	presence(p: number, near: boolean): void;
+	/** The speaker button: out over 0.4 s, in over 0.8 s. */
+	setMuted(muted: boolean): void;
+	/** The tab hidden: out over 0.3 s, in over 1 s on return. */
+	setHidden(hidden: boolean): void;
+	/** The clock runs and frames are heard (false while it sleeps: the ear forgets, so no burst of events on return). */
+	readonly awake: boolean;
+	frame(s: SoundFrame): void;
+	event(kind: SoundKind, x: number, depth: number, strength: number, to?: number): void;
+	/** What is sounding (for `?hero-sound-debug` and the render script). */
+	debug(): SoundDebug;
+	/** Stops everything and closes a context it made. */
+	close(): void;
+};
+
+export type SoundOpts = {
+	/** A context to play into (an OfflineAudioContext for a render); by default a new AudioContext. */
+	ctx?: BaseAudioContext;
+	/** Only these families (a render's solo); all by default. */
+	only?: readonly Family[];
+	seed?: number;
+};
+
+/** The whole place's level after the limiter: the one knob for how loud the page is. */
+const MASTER = 0.36;
+/** How far ahead of the audio clock frame-driven events are scheduled, seconds. */
+const LEAD = 0.012;
+/** Seconds: the first start's fade in; the speaker button out and in; the tab hidden and back; presence's smoothing. */
+const START_IN = 1.5;
+const MUTE_OUT = 0.4;
+const MUTE_IN = 0.8;
+const HIDE_OUT = 0.3;
+const HIDE_IN = 1;
+/**
+ * Presence is smoothed by two stages of this time constant (critically damped: it starts and ends gently, is halfway
+ * in about 1.8 s, and even a jump of the whole page moves the level about 1 dB per 50 ms at most).
+ */
+const PRESENCE_TAU = 1.1;
+/** Presence this close to 0 for this long stops the clock. */
+const ASLEEP_AFTER = 3;
+
+const clamp = (x: number, a = 0, b = 1) => (x < a ? a : x > b ? b : x);
+const TAU = Math.PI * 2;
+
+// ---------------------------------------------------------------------------------------------------------------
+// Making buffers. Everything here is plain arithmetic into Float32Arrays; nothing touches the audio graph.
+
+type Rand = () => number;
+
+/** An RBJ low- or high-pass run over `x` in place (Q at most 0.7 here: no peak, no pitch). */
+function biquad(x: Float32Array, type: 'lp' | 'hp', f: number, q: number, sr: number): Float32Array {
+	const w = (TAU * Math.min(f, sr * 0.45)) / sr;
+	const c = Math.cos(w);
+	const a = Math.sin(w) / (2 * q);
+	const [b0, b1, b2] = type === 'lp' ? [(1 - c) / 2, 1 - c, (1 - c) / 2] : [(1 + c) / 2, -(1 + c), (1 + c) / 2];
+	const a0 = 1 + a;
+	const a1 = -2 * c;
+	const a2 = 1 - a;
+	let x1 = 0;
+	let x2 = 0;
+	let y1 = 0;
+	let y2 = 0;
+	for (let i = 0; i < x.length; i++) {
+		const x0 = x[i];
+		const y0 = (b0 * x0 + b1 * x1 + b2 * x2 - a1 * y1 - a2 * y2) / a0;
+		x2 = x1;
+		x1 = x0;
+		y2 = y1;
+		y1 = y0;
+		x[i] = y0;
+	}
+	return x;
+}
+
+const white = (n: number, r: Rand) => {
+	const x = new Float32Array(n);
+	for (let i = 0; i < n; i++) x[i] = r() * 2 - 1;
+	return x;
+};
+/** Brownish noise: integrated white, leaking so it stays centred. */
+function brown(n: number, r: Rand): Float32Array {
+	const x = new Float32Array(n);
+	let b = 0;
+	for (let i = 0; i < n; i++) {
+		b = (b + 0.04 * (r() * 2 - 1)) * 0.996;
+		x[i] = b * 6;
+	}
+	return x;
+}
+/** Pink-ish noise (Paul Kellet's three-pole filter on white): the even, natural spectrum of a far, wide source. */
+function pink(n: number, r: Rand): Float32Array {
+	const x = new Float32Array(n);
+	let b0 = 0;
+	let b1 = 0;
+	let b2 = 0;
+	for (let i = 0; i < n; i++) {
+		const w = r() * 2 - 1;
+		b0 = 0.99765 * b0 + w * 0.099046;
+		b1 = 0.963 * b1 + w * 0.2965164;
+		b2 = 0.57 * b2 + w * 1.0526913;
+		x[i] = (b0 + b1 + b2 + w * 0.1848) * 0.25;
+	}
+	return x;
+}
+/** A slow random wobble, 0..1, about `hz` turns a second (smoothed held values). */
+function wobble(n: number, sr: number, hz: number, r: Rand): Float32Array {
+	const x = new Float32Array(n);
+	const hold = Math.max(1, Math.floor(sr / hz));
+	let v = r();
+	let target = r();
+	const k = 1 - Math.exp(-3 / hold);
+	for (let i = 0; i < n; i++) {
+		if (i % hold === 0) target = r();
+		v += (target - v) * k;
+		x[i] = v;
+	}
+	return x;
+}
+/** Makes a buffer loop without a seam: `x` is `n + fade` long; the tail is cross-faded into the head. */
+function seamless(x: Float32Array, n: number, fade: number): Float32Array {
+	const out = x.slice(0, n);
+	for (let i = 0; i < fade; i++) {
+		const k = i / fade;
+		out[i] = x[i] * Math.sqrt(k) + x[n + i] * Math.sqrt(1 - k);
+	}
+	return out;
+}
+const peakOf = (x: Float32Array) => {
+	let p = 0;
+	for (let i = 0; i < x.length; i++) p = Math.max(p, Math.abs(x[i]));
+	return p;
+};
+const rmsOf = (x: Float32Array) => {
+	let e = 0;
+	for (let i = 0; i < x.length; i++) e += x[i] * x[i];
+	return Math.sqrt(e / Math.max(1, x.length));
+};
+function scaleTo(x: Float32Array, k: number): Float32Array {
+	for (let i = 0; i < x.length; i++) x[i] *= k;
+	return x;
+}
+const toPeak = (x: Float32Array, p = 1) => scaleTo(x, p / (peakOf(x) || 1));
+const toRms = (x: Float32Array, r: number) => scaleTo(x, r / (rmsOf(x) || 1));
+/** Pareto-ish sizes: mostly small, now and then bigger, at most `cap`. */
+const size = (r: Rand, k = 0.8, cap = 6) => Math.min(cap, (1 - r()) ** -k);
+/**
+ * A field of tiny noise grains (each a burst of `dur` seconds with a soft 0.3 ms attack), `perSec` of them, sized
+ * Pareto up to `cap`, spread across the two ears: leaves touching, rain on many surfaces. Dense and small, so no
+ * single grain is heard and the loop has nothing to recognise.
+ */
+function grains(n: number, sr: number, r: Rand, perSec: number, dur: [number, number], ch: number, cap: number): Float32Array {
+	const x = new Float32Array(n);
+	const count = Math.floor((n / sr) * perSec);
+	for (let k = 0; k < count; k++) {
+		const at = Math.floor(r() * n);
+		const side = r();
+		const g = (ch === 0 ? Math.cos(side * Math.PI * 0.5) : Math.sin(side * Math.PI * 0.5)) * size(r, 0.6, cap);
+		const d = dur[0] + r() * (dur[1] - dur[0]);
+		const len = Math.min(n - at, Math.floor(sr * d * 5));
+		for (let i = 0; i < len; i++) {
+			const t = i / sr;
+			x[at + i] += g * (r() * 2 - 1) * Math.exp(-t / d) * Math.min(1, t / 0.0003);
+		}
+	}
+	return x;
+}
+
+type Bufs = {
+	/** White noise to cut one-shots from. */
+	noise: AudioBuffer;
+	wind: AudioBuffer;
+	rustle: AudioBuffer;
+	grass: AudioBuffer;
+	breath: AudioBuffer;
+	hiss: AudioBuffer;
+	rainFar: AudioBuffer;
+	rainNear: AudioBuffer;
+	patter: AudioBuffer;
+	flutter: AudioBuffer;
+	roll: AudioBuffer;
+	room: AudioBuffer;
+};
+
+/** Every buffer, made a few at a time with a yield between, so the page keeps its frames. */
+async function makeBufs(ctx: BaseAudioContext, r: Rand, yieldNow: () => Promise<void>): Promise<Bufs> {
+	const sr = ctx.sampleRate;
+	const S = (s: number) => Math.floor(sr * s);
+	const mono = (x: Float32Array) => {
+		const b = ctx.createBuffer(1, x.length, sr);
+		b.getChannelData(0).set(x);
+		return b;
+	};
+	const stereo = (l: Float32Array, rr: Float32Array) => {
+		const b = ctx.createBuffer(2, l.length, sr);
+		b.getChannelData(0).set(l);
+		b.getChannelData(1).set(rr);
+		return b;
+	};
+	const loop2 = (seconds: number, make: (n: number, ch: number) => Float32Array) => {
+		const n = S(seconds);
+		const fade = S(0.4);
+		return stereo(seamless(make(n + fade, 0), n, fade), seamless(make(n + fade, 1), n, fade));
+	};
+
+	const noise = mono(white(S(6), r));
+	// Air: brown noise with some pink in it; the bands' low-passes shape it live.
+	const wind = loop2(11, (n) => {
+		const b = brown(n, r);
+		const p = pink(n, r);
+		for (let i = 0; i < n; i++) b[i] = b[i] * 0.8 + p[i] * 0.35;
+		return toRms(b, 0.25);
+	});
+	await yieldNow();
+	// The canopy: leaves brushing leaves, many tiny grains, nothing tonal.
+	const rustle = loop2(9, (n, ch) => toRms(biquad(biquad(grains(n, sr, r, 260, [0.002, 0.01], ch, 3), 'hp', 500, 0.6, sr), 'lp', 5000, 0.6, sr), 0.2));
+	await yieldNow();
+	// Grass blades at the listener's feet: finer, higher.
+	const grass = loop2(7, (n, ch) => {
+		const x = grains(n, sr, r, 500, [0.0006, 0.003], ch, 2.5);
+		const h = pink(n, r);
+		for (let i = 0; i < n; i++) x[i] += h[i] * 0.3;
+		return toRms(biquad(biquad(x, 'hp', 1800, 0.6, sr), 'lp', 8000, 0.6, sr), 0.18);
+	});
+	await yieldNow();
+	// Fire: a low breath that rises and falls slowly, and a soft rush of hot air.
+	const breath = loop2(8, (n) => {
+		const b = biquad(brown(n, r), 'lp', 380, 0.6, sr);
+		const m = wobble(n, sr, 2.2, r);
+		const m2 = wobble(n, sr, 0.4, r);
+		for (let i = 0; i < n; i++) b[i] *= 0.45 + 0.35 * m[i] + 0.2 * m2[i];
+		return toRms(b, 0.25);
+	});
+	const hiss = loop2(6, (n) => toRms(biquad(biquad(pink(n, r), 'hp', 900, 0.6, sr), 'lp', 5000, 0.6, sr), 0.2));
+	await yieldNow();
+
+	// Rain far off: pink air with a dense field of tiny grains in it, no grain ever big enough to stand out. The live
+	// low-pass sets how bright it is (rain at a distance rolls off above a few kHz).
+	const rainFar = loop2(13, (n, ch) => {
+		const x = grains(n, sr, r, 3200, [0.0003, 0.0015], ch, 1.6);
+		const p = pink(n, r);
+		for (let i = 0; i < n; i++) x[i] = x[i] * 0.55 + p[i] * 0.9;
+		return toRms(biquad(x, 'hp', 220, 0.6, sr), 0.2);
+	});
+	await yieldNow();
+	// Rain near: a fine spatter on the slabs at the listener's feet.
+	const rainNear = loop2(11, (n, ch) => toRms(biquad(biquad(grains(n, sr, r, 900, [0.0002, 0.001], ch, 2), 'hp', 1400, 0.6, sr), 'lp', 7000, 0.6, sr), 0.2));
+	await yieldNow();
+	// Rain in the canopy: softer, rounder taps on leaves.
+	const patter = loop2(9, (n, ch) => toRms(biquad(biquad(grains(n, sr, r, 1100, [0.0008, 0.003], ch, 2), 'hp', 700, 0.6, sr), 'lp', 4500, 0.6, sr), 0.2));
+	await yieldNow();
+	// Wing beats: a burst of soft flaps, slowing as the bird climbs away.
+	const flutter = (() => {
+		const x = new Float32Array(S(1.4));
+		const w = white(x.length, r);
+		let t = 0;
+		while (t < 1.25) {
+			const at = S(t);
+			const a = Math.exp(-t / 0.5) * (0.6 + 0.4 * r());
+			for (let i = 0; i < S(0.05) && at + i < x.length; i++) {
+				const u = i / sr;
+				x[at + i] += a * w[at + i] * Math.min(1, u / 0.006) * Math.exp(-u / 0.012);
+			}
+			t += 1 / (16 - 6 * (t / 1.3)) + r() * 0.006;
+		}
+		biquad(x, 'hp', 250, 0.6, sr);
+		biquad(x, 'lp', 2200, 0.6, sr);
+		return mono(toPeak(x, 1));
+	})();
+	// Thunder's roll: long dark noise, the two ears apart (wide, not phasey). Each stroke shapes its own from it.
+	const roll = loop2(16, (n) => {
+		const b = brown(n, r);
+		const p = pink(n, r);
+		for (let i = 0; i < n; i++) b[i] = b[i] * 0.85 + p[i] * 0.4;
+		return toRms(b, 0.25);
+	});
+	await yieldNow();
+
+	// The place's reverb: early reflections off the machine's iron and the cabinets (alternating ears, darker as they
+	// come later), then a short diffuse tail, 0.4 s, no hall.
+	const room = (() => {
+		const n = S(0.6);
+		const L = new Float32Array(n);
+		const R = new Float32Array(n);
+		const taps = [0.009, 0.013, 0.019, 0.026, 0.034, 0.045, 0.058, 0.072];
+		taps.forEach((t, j) => {
+			const g = 0.6 * Math.exp(-j * 0.28);
+			const pan = j % 2 ? 0.75 : 0.35;
+			const a = biquad(white(S(0.004), r), 'lp', 6000 - j * 500, 0.6, sr);
+			for (let i = 0; i < a.length; i++) {
+				if (S(t) + i >= n) break;
+				const e = g * Math.exp(-i / (sr * 0.0007));
+				L[S(t) + i] += a[i] * e * (1 - pan);
+				R[S(t) + i] += a[i] * e * pan;
+			}
+		});
+		for (const [c, ch] of [L, R].entries()) {
+			const w = biquad(white(n, r), 'lp', 4200 - c * 300, 0.6, sr);
+			for (let i = S(0.02); i < n; i++) {
+				const t = i / sr - 0.02;
+				ch[i] += w[i] * 0.12 * Math.min(1, t / 0.02) * Math.exp(-t / 0.075);
+			}
+		}
+		let e = 0;
+		for (let i = 0; i < n; i++) e += L[i] * L[i] + R[i] * R[i];
+		const k = 1 / Math.sqrt(e / 2 || 1);
+		return stereo(scaleTo(L, k), scaleTo(R, k));
+	})();
+
+	return { noise, wind, rustle, grass, breath, hiss, rainFar, rainNear, patter, flutter, roll, room };
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// The graph.
+
+const panOf = (x: number) => clamp(x * 0.78, -0.92, 0.92);
+/** Nearer is louder; past the screen's edges a source fades. */
+const gainOf = (x: number, depth: number) => (1 / (1 + 0.075 * Math.max(0, depth + 2.5))) * Math.exp(-Math.max(0, Math.abs(x) - 1) * 1.6);
+const lpOf = (depth: number) => clamp(14000 * 0.86 ** Math.max(0, depth), 1600, 14000);
+const sendOf = (depth: number) => clamp(0.14 + 0.025 * depth, 0.06, 0.45);
+
+/** A place on the screen: what goes into `input` comes out panned, darkened and lowered by distance, and sent to the reverb. */
+class Place {
+	readonly input: GainNode;
+	private readonly pan: StereoPannerNode;
+	private readonly lp: BiquadFilterNode;
+	private readonly out: GainNode;
+	private readonly send: GainNode;
+	private readonly ceiling: number;
+	lastUse = -1e9;
+	constructor(
+		ctx: BaseAudioContext,
+		dry: AudioNode,
+		wet: AudioNode,
+		private readonly air: { fog: number },
+		private readonly wetK = 1,
+		ceiling = 14000,
+	) {
+		this.input = ctx.createGain();
+		this.pan = ctx.createStereoPanner();
+		this.lp = ctx.createBiquadFilter();
+		this.lp.type = 'lowpass';
+		this.lp.Q.value = 0.5;
+		this.lp.frequency.value = ceiling;
+		this.ceiling = ceiling;
+		this.out = ctx.createGain();
+		this.send = ctx.createGain();
+		this.input.connect(this.lp).connect(this.pan).connect(this.out).connect(dry);
+		this.out.connect(this.send).connect(wet);
+	}
+	/** Eases toward a place (a moving source). */
+	at(s: Spot, t: number, tau = 0.06) {
+		this.pan.pan.setTargetAtTime(panOf(s.x), t, tau);
+		// Fog takes the top off what is far, and some of its level.
+		const far = clamp(s.depth / 12) * this.air.fog;
+		this.lp.frequency.setTargetAtTime(Math.min(this.ceiling, lpOf(s.depth)) * (1 - 0.6 * far), t, tau);
+		this.out.gain.setTargetAtTime(gainOf(s.x, s.depth) * (1 - 0.45 * far), t, tau);
+		this.send.gain.setTargetAtTime(sendOf(s.depth) * this.wetK, t, tau);
+	}
+	/** Moves there at `t` (a one-shot's place), quickly enough not to click whatever still rings. */
+	jump(s: Spot, t: number) {
+		this.at(s, t, 0.004);
+	}
+	/** Pans from where it is to `x` over `dur` seconds from `t`. */
+	sweep(from: number, to: number, t: number, dur: number) {
+		const p = this.pan.pan;
+		p.cancelScheduledValues(t);
+		p.setValueAtTime(panOf(from), t);
+		p.linearRampToValueAtTime(panOf(to), t + dur);
+	}
+}
+
+/**
+ * Events at a rate that changes every frame (per second, constant within one window `from..until`): each wait is an
+ * exponential amount of "rate × time" (time rescaling), spent at whatever the rate is, so a process that starts at a
+ * trickle speeds up the moment its rate does (drawing a wait in seconds at the first, tiny rate parked the next event
+ * minutes ahead).
+ */
+class Poisson {
+	private left: number;
+	constructor(private readonly rand: Rand) {
+		this.left = this.draw();
+	}
+	private draw() {
+		return -Math.log(1 - this.rand());
+	}
+	run(rate: number, from: number, until: number, fire: (t: number) => void) {
+		if (!(rate > 1e-4) || !(until > from)) return;
+		let t = from;
+		while (t + this.left / rate < until) {
+			t += this.left / rate;
+			fire(t);
+			this.left = this.draw();
+		}
+		this.left -= rate * (until - t);
+	}
+}
+
+const smoothTo = (p: AudioParam, v: number, t: number, tau: number) => p.setTargetAtTime(Number.isFinite(v) ? v : 0, t, tau);
+
+/**
+ * One soft noise one-shot: `dur` is the decay's time constant (seconds), `attack` the rise (at least 1 ms), `lp`/`hp`
+ * gentle filters (Hz), `lpTo` a low-pass that closes toward this over the decay (a rush that darkens), `gain` the
+ * level as if the band were full (the filters' loss is made up, so a low thud and a high tick at one gain sound alike
+ * in loudness).
+ */
+type Hit = { dur: number; attack?: number; lp?: number; hp?: number; lpTo?: number; gain: number };
+
+export function createHeroSound(o: SoundOpts = {}): HeroSound {
+	const own = !o.ctx;
+	const ctx: BaseAudioContext = o.ctx ?? new AudioContext({ latencyHint: 'interactive' });
+	const rand = mulberry32(o.seed ?? 0x5eed);
+	const on = (f: Family) => !o.only || o.only.includes(f);
+
+	// The master: dry and wet through a floor, a gentle glue, a limiter, and the one level that fades.
+	const dry = ctx.createGain();
+	const wet = ctx.createConvolver();
+	wet.normalize = false;
+	const wetOut = ctx.createGain();
+	wetOut.gain.value = 0.8;
+	const glue = ctx.createDynamicsCompressor();
+	glue.threshold.value = -20;
+	glue.knee.value = 12;
+	glue.ratio.value = 2;
+	glue.attack.value = 0.03;
+	glue.release.value = 0.5;
+	const limit = ctx.createDynamicsCompressor();
+	limit.threshold.value = -6;
+	limit.knee.value = 0;
+	limit.ratio.value = 20;
+	limit.attack.value = 0.002;
+	limit.release.value = 0.25;
+	const level = ctx.createGain();
+	level.gain.value = 0;
+	// A high-pass under everything: no DC, no rumble under 20 Hz that a laptop cannot play anyway.
+	const floor = ctx.createBiquadFilter();
+	floor.type = 'highpass';
+	floor.frequency.value = 22;
+	floor.Q.value = 0.6;
+	dry.connect(floor);
+	wet.connect(wetOut).connect(floor);
+	floor.connect(glue);
+	// After the level, the reader's presence: a low-pass that closes as the place is left, the picture narrowing
+	// (mid/side by a 2x2 matrix of gains), then its gain; then the button's and the hidden tab's gains.
+	const presLp = ctx.createBiquadFilter();
+	presLp.type = 'lowpass';
+	presLp.frequency.value = 20000;
+	presLp.Q.value = 0.5;
+	const split = ctx.createChannelSplitter(2);
+	const merge = ctx.createChannelMerger(2);
+	const mx = [0, 1, 2, 3].map(() => ctx.createGain());
+	// mx[0] L->L, mx[1] R->L, mx[2] L->R, mx[3] R->R.
+	split.connect(mx[0], 0).connect(merge, 0, 0);
+	split.connect(mx[1], 1).connect(merge, 0, 0);
+	split.connect(mx[2], 0).connect(merge, 0, 1);
+	split.connect(mx[3], 1).connect(merge, 0, 1);
+	const presG = ctx.createGain();
+	const muteG = ctx.createGain();
+	const hideG = ctx.createGain();
+	glue.connect(limit).connect(level).connect(presLp).connect(split);
+	merge.connect(presG).connect(muteG).connect(hideG).connect(ctx.destination);
+	/** The reader's presence: its target, the two smoothing stages (`p` is what is heard), and when it last moved. */
+	const pres = { target: 1, mid: 1, p: 1, at: 0, near: true, zeroSince: Number.NaN };
+	const presNow = () => {
+		const t = performance.now() / 1000;
+		const dt = Math.min(1, Math.max(0, t - pres.at));
+		pres.at = t;
+		const k = 1 - Math.exp(-dt / PRESENCE_TAU);
+		// Both stages advanced from their values at the step's start (the exact update of two one-poles, near enough at 50 ms).
+		const mid0 = pres.mid;
+		pres.mid += (pres.target - pres.mid) * k;
+		pres.p += ((mid0 + pres.mid) / 2 - pres.p) * k;
+		return pres.p;
+	};
+	/** How much of the one-shots is heard: they go before the beds as the reader leaves, and come back last. */
+	let eventsK = 1;
+	const applyPresence = (p: number, tau: number) => {
+		const t = ctx.currentTime;
+		smoothTo(presG.gain, p < 5e-4 ? 0 : 10 ** ((-32 * (1 - p)) / 20) * Math.min(1, p * 12), t, tau);
+		smoothTo(presLp.frequency, 400 * 50 ** (p ** 0.5), t, tau);
+		const w = 0.25 + 0.75 * p;
+		smoothTo(mx[0].gain, (1 + w) / 2, t, tau);
+		smoothTo(mx[3].gain, (1 + w) / 2, t, tau);
+		smoothTo(mx[1].gain, (1 - w) / 2, t, tau);
+		smoothTo(mx[2].gain, (1 - w) / 2, t, tau);
+		smoothTo(wetOut.gain, 0.8 * (1 + 1.5 * (1 - p)), t, tau);
+		smoothTo(dry.gain, 1 - 0.35 * (1 - p), t, tau);
+		eventsK = clamp((p - 0.3) / 0.5) ** 1.5;
+	};
+	applyPresence(1, 0.001);
+
+	let muted = false;
+	let hidden = false;
+	let started = false;
+	/** When the button's or the tab's fade-out ends (the clock may stop then). */
+	let quietAt = Number.POSITIVE_INFINITY;
+	let bufs: Bufs | null = null;
+	const yieldNow = () => (own ? new Promise<void>((res) => setTimeout(res, 0)) : Promise.resolve());
+	const nodes: AudioScheduledSourceNode[] = [];
+
+	const air = { fog: 0 };
+	const place = (wetK = 1, ceiling = 14000) => new Place(ctx, dry, wet, air, wetK, ceiling);
+	const P = {
+		windL: place(0.6),
+		windC: place(0.6),
+		windR: place(0.6),
+		near: place(0.3),
+		brush: place(0.3),
+		tree: place(1),
+		fire: place(1, 6000),
+		stove: place(0.8, 6000),
+		tail: place(0.6, 6000),
+		machine: place(1.2, 5000),
+		screen: place(0.8, 7000),
+		kettle: place(0.8, 6000),
+		robot: place(0.8, 8000),
+		fox: place(0.7, 8000),
+		puddle: place(1, 6000),
+		pond: place(1.3, 6000),
+		rainAir: place(0.5),
+		bolt: place(1.4),
+		roll: place(0.7),
+	};
+	/** Places for one-shots that have none of their own, used in turn. */
+	const pool = Array.from({ length: 10 }, () => place(1.1, 8000));
+	const free = (t: number) => {
+		let best = pool[0];
+		for (const p of pool) if (p.lastUse < best.lastUse) best = p;
+		best.lastUse = t;
+		return best;
+	};
+	const placeAt = (s: Spot, t: number) => {
+		const p = free(t);
+		p.jump(s, t - 0.005);
+		return p.input;
+	};
+
+	const hits: Record<string, number> = {};
+	const count = (what: string) => {
+		hits[what] = (hits[what] ?? 0) + 1;
+	};
+	/** One soft noise one-shot at `t` into `to` (see `Hit`). */
+	const hit = (to: AudioNode, t: number, h: Hit) => {
+		if (!bufs || !(h.gain * eventsK > 1e-5)) return;
+		const s = ctx.createBufferSource();
+		s.buffer = bufs.noise;
+		const attack = Math.max(0.001, h.attack ?? 0.001);
+		const lo = h.hp ?? 20;
+		const hi = Math.min(h.lp ?? 16000, 16000);
+		// Make up the band's loss against full-band white noise, so gains mean loudness.
+		const g = ctx.createGain();
+		const peak = h.gain * eventsK * Math.sqrt(16000 / Math.max(60, hi - lo));
+		g.gain.setValueAtTime(0, t);
+		g.gain.linearRampToValueAtTime(peak, t + attack);
+		g.gain.setTargetAtTime(0, t + attack, h.dur);
+		let head: AudioNode = s;
+		if (h.hp) {
+			const f = ctx.createBiquadFilter();
+			f.type = 'highpass';
+			f.frequency.value = h.hp;
+			f.Q.value = 0.6;
+			head = head.connect(f);
+		}
+		if (h.lp) {
+			const f = ctx.createBiquadFilter();
+			f.type = 'lowpass';
+			f.frequency.value = h.lp;
+			f.Q.value = 0.6;
+			if (h.lpTo) f.frequency.setTargetAtTime(h.lpTo, t + attack, h.dur * 0.7);
+			head = head.connect(f);
+		}
+		head.connect(g).connect(to);
+		const end = t + attack + h.dur * 7 + 0.01;
+		s.start(t, rand() * (bufs.noise.duration - (end - t) - 0.01));
+		s.stop(end);
+		s.onended = () => g.disconnect();
+	};
+	/** Plays a buffer into a place at `t`, rising over a few milliseconds. */
+	const play = (b: AudioBuffer, to: AudioNode, t: number, gain0: number, rate = 1, offset = 0) => {
+		const gain = gain0 * eventsK;
+		if (!(gain > 1e-5)) return;
+		const s = ctx.createBufferSource();
+		s.buffer = b;
+		s.playbackRate.value = rate;
+		const g = ctx.createGain();
+		g.gain.setValueAtTime(0, t);
+		g.gain.linearRampToValueAtTime(gain, t + 0.004);
+		s.connect(g).connect(to);
+		s.start(t, offset);
+		s.onended = () => g.disconnect();
+	};
+	/** A looping source started now at a random point, with its own gain (silent until a frame sets it). */
+	const loops: Record<string, GainNode> = {};
+	const loop = (name: string, b: AudioBuffer, rate = 1) => {
+		const s = ctx.createBufferSource();
+		s.buffer = b;
+		s.loop = true;
+		s.playbackRate.value = rate;
+		const g = ctx.createGain();
+		g.gain.value = 0;
+		s.connect(g);
+		s.start(ctx.currentTime, rand() * b.duration);
+		nodes.push(s);
+		loops[name] = g;
+		return { s, g };
+	};
+	const filter = (type: 'lowpass' | 'highpass', f: number) => {
+		const b = ctx.createBiquadFilter();
+		b.type = type;
+		b.frequency.value = f;
+		b.Q.value = 0.5;
+		return b;
+	};
+
+	// ---- the one-shots, each a few soft noise hits ----
+	/** A foot or paw down: a soft low thud, on stone a little grit, in grass a crush of blades. */
+	const footfall = (to: AudioNode, t: number, k: number, on: 'stone' | 'grass' | 'paw', wet: number) => {
+		const v = 0.85 + rand() * 0.3;
+		if (on === 'paw') {
+			hit(to, t, { dur: 0.01, attack: 0.004, lp: 280, gain: 0.025 * k * v });
+			if (rand() < 0.4) hit(to, t + rand() * 0.03, { dur: 0.002, attack: 0.001, hp: 2200, lp: 6000, gain: 0.004 * k * rand() });
+		} else {
+			hit(to, t, { dur: 0.02, attack: 0.004, lp: on === 'stone' ? 260 : 200, gain: 0.12 * k * v });
+			hit(to, t + 0.012 + rand() * 0.012, { dur: 0.014, attack: 0.003, lp: 300, gain: 0.06 * k * v });
+			if (on === 'stone') hit(to, t + 0.002, { dur: 0.004, attack: 0.001, hp: 1500, lp: 5000, gain: 0.014 * k * v });
+			else for (let i = 0; i < 6; i++) hit(to, t + rand() ** 1.5 * 0.1, { dur: 0.002 + rand() * 0.003, attack: 0.001, hp: 2000, lp: 7000, gain: 0.014 * k * rand() });
+		}
+		// On wet ground, a small soft splash.
+		if (wet > 0.2) hit(to, t + 0.004, { dur: 0.01, attack: 0.002, hp: 700, lp: 4000, gain: 0.012 * wet * k });
+	};
+	/** A key of the old terminal: a soft click and the key's body bottoming out. */
+	const keyClick = (to: AudioNode, t: number, k: number) => {
+		hit(to, t, { dur: 0.0015, attack: 0.001, hp: 1500, lp: 5000, gain: 0.012 * k });
+		hit(to, t + 0.005 + rand() * 0.004, { dur: 0.008, attack: 0.0015, hp: 150, lp: 700, gain: 0.03 * k });
+	};
+	/** A dull knock on iron or glass: no ring. */
+	const knock = (to: AudioNode, t: number, k: number, body = 600) => {
+		hit(to, t, { dur: 0.003, attack: 0.001, hp: 400, lp: 2500, gain: 0.015 * k });
+		hit(to, t + 0.001, { dur: 0.012, attack: 0.002, lp: body, gain: 0.03 * k });
+	};
+	/** A crackle: a sharp little click of a cell bursting, now and then two or three in a row, sometimes a soft pop under it. */
+	const crackle = (to: AudioNode, t: number, k: number) => {
+		const lp = 2500 + rand() * 4500;
+		hit(to, t, { dur: 0.0004 + rand() * 0.0012, attack: 0.001, hp: 600, lp, gain: 0.02 * k });
+		if (rand() < 0.3) for (let i = 1; i <= 1 + Math.floor(rand() * 3); i++) hit(to, t + i * (0.006 + rand() * 0.02), { dur: 0.0005, attack: 0.001, hp: 800, lp, gain: 0.008 * k * rand() });
+		if (rand() < 0.25) hit(to, t, { dur: 0.006, attack: 0.0015, lp: 380, gain: 0.025 * k });
+	};
+	/** A soft plop into water: a rounded tap and a hint of splash, no bubble's pitch. */
+	const plop = (to: AudioNode, t: number, k: number) => {
+		hit(to, t, { dur: 0.008 + rand() * 0.006, attack: 0.002, hp: 150, lp: 900 + rand() * 500, gain: 0.03 * k });
+		hit(to, t + 0.006, { dur: 0.004, attack: 0.002, hp: 1500, lp: 5000, gain: 0.004 * k });
+	};
+
+	type Voices = ReturnType<typeof build>;
+	let v: Voices | null = null;
+	function build(B: Bufs) {
+		wet.buffer = B.room;
+		const windBands = [P.windL, P.windC, P.windR].map((p, i) => {
+			const src = loop(`wind${i}`, B.wind, 0.92 + i * 0.05);
+			const lp = filter('lowpass', 400);
+			src.g.connect(lp).connect(p.input);
+			return { ...src, lp };
+		});
+		const grass = loop('grass', B.grass);
+		grass.g.connect(P.near.input);
+		const brush = loop('brush', B.grass, 0.85);
+		brush.g.connect(P.brush.input);
+		const canopy = loop('canopy', B.rustle);
+		const canopyLp = filter('lowpass', 3000);
+		canopy.g.connect(canopyLp).connect(P.tree.input);
+
+		const breath = loop('breath', B.breath);
+		const breathLp = filter('lowpass', 300);
+		breath.g.connect(breathLp).connect(P.fire.input);
+		const fireAir = loop('fireAir', B.hiss);
+		fireAir.g.connect(P.fire.input);
+		const burner = loop('burner', B.hiss, 0.7);
+		burner.g.connect(filter('lowpass', 1800)).connect(P.stove.input);
+		const tail = loop('tail', B.breath, 1.8);
+		tail.g.connect(P.tail.input);
+
+		const thrum = loop('thrum', B.wind, 0.5);
+		thrum.g.connect(filter('lowpass', 90)).connect(P.machine.input);
+		const simmer = loop('simmer', B.patter, 0.8);
+		simmer.g.connect(filter('lowpass', 2500)).connect(P.kettle.input);
+
+		// The rain's three layers each pass a duck, which a near crack pulls down for a moment (the rain seems to hush).
+		const duck = [ctx.createGain(), ctx.createGain(), ctx.createGain()];
+		const rainFar = loop('rainFar', B.rainFar);
+		const rainLp = filter('lowpass', 2000);
+		rainFar.g.connect(duck[0]).connect(rainLp).connect(P.rainAir.input);
+		const patter = loop('patter', B.patter);
+		patter.g.connect(duck[1]).connect(P.tree.input);
+		const spatter = loop('spatter', B.rainNear);
+		spatter.g.connect(duck[2]).connect(P.near.input);
+		return { windBands, grass, brush, canopy, canopyLp, breath, breathLp, fireAir, burner, tail, thrum, simmer, rainFar, rainLp, patter, spatter, duck };
+	}
+
+	const ready = (async () => {
+		bufs = await makeBufs(ctx, rand, yieldNow);
+		v = build(bufs);
+	})();
+
+	// What the frames carry between them.
+	const pois = {
+		crackle: new Poisson(rand),
+		embers: new Poisson(rand),
+		tailCrackle: new Poisson(rand),
+		leaves: new Poisson(rand),
+		thermal: new Poisson(rand),
+		drops: new Poisson(rand),
+		drums: new Poisson(rand),
+		plops: new Poisson(rand),
+		after: new Poisson(rand),
+	};
+	let horizon = 0;
+	let lastParams = -1;
+	let temp = 0;
+	let lastFrameAt = -1;
+	let canopy = 0;
+	/** What the rain has left: 1 while it rains, then dying away over about a minute (the drips after). */
+	let soak = 0;
+	// Thunder: the stroke last heard (by its `at`), when on the audio clock, and the storm cell's gust (rises with
+	// each stroke, falls over half a minute).
+	let strikeAt = Number.NaN;
+	let lastThunder = -1e9;
+	let cell = 0;
+	const last: { s: SoundFrame | null } = { s: null };
+
+	// A page's clock asleep hears nothing (a render's context suspends itself each frame on purpose).
+	const live = () => v && bufs && started && (!own || ctx.state === 'running');
+
+	function frame(s: SoundFrame) {
+		if (!live() || !v || !bufs) return;
+		const now = ctx.currentTime;
+		const dt = lastFrameAt < 0 ? 0 : clamp(now - lastFrameAt, 0, 0.1);
+		lastFrameAt = now;
+		last.s = s;
+		const from = Math.max(horizon, now + LEAD);
+		const until = now + LEAD + Math.max(dt, 0.02) * 1.5;
+		horizon = until;
+		const W = s.weather;
+		const rain = clamp(W.rain);
+		const cloud = clamp(W.cloud);
+		const fog = clamp(W.fog);
+		air.fog = fog;
+		soak = Math.max(rain, soak * Math.exp(-dt / 25));
+		const clearing = clamp(Math.max(clamp(soak * 2), W.mist, W.kind === 'clearing' ? 1 : 0)) * (1 - clamp(rain * 6)) * (1 - cloud);
+		const storm = clamp(W.wind - 1, 0, 2);
+		// A dark storm (the world's gloom while it rains): the rain denser and closer, the wind gustier.
+		const dark = clamp(W.gloom) * clamp(rain * 1.5);
+		cell *= Math.exp(-dt / 30);
+		// The night is stiller; fog stiller still; and while it rains the rain covers what the wind would say.
+		const calm = (1 - 0.45 * s.night * (1 - s.dawn)) * (1 - 0.35 * fog) * (1 - 0.35 * rain);
+		/** The events thin out under rain: one drop among thousands is not heard. */
+		const sparse = 1 - 0.6 * rain;
+		canopy += (s.canopy - canopy) * (1 - Math.exp(-dt / 0.7));
+
+		// ---- the voices that run all the time, eased toward this frame's numbers (about 30 times a second) ----
+		if (now - lastParams >= 0.03) {
+			lastParams = now;
+			const t = now;
+			if (on('wind')) {
+				const w = clamp(s.wind * W.wind, 0, 3) * calm * (1 + 0.3 * cell);
+				v.windBands.forEach((b, i) => {
+					const g = 0.15 + 0.85 * s.gusts[i];
+					// 0.13 (was 0.34, about 8 dB down): the air sat over the steps, the fire and the machine.
+					smoothTo(b.g.gain, 0.13 * w * g ** (1.3 + 0.8 * dark), t, 0.5);
+					smoothTo(b.lp.frequency, (220 + 1100 * g ** 1.5) * (1 + 0.2 * storm + 0.25 * clearing), t, 0.6);
+				});
+				P.windL.at({ x: -0.75, depth: 3 }, t);
+				P.windC.at({ x: 0, depth: 2 }, t);
+				P.windR.at({ x: 0.75, depth: 3 }, t);
+				smoothTo(v.grass.g.gain, 0.055 * w * (0.08 + 0.92 * s.near) ** 1.5, t, 0.3);
+				P.near.at({ x: clamp(s.gustX, -0.6, 0.6), depth: -1.5 }, t, 0.4);
+				smoothTo(v.brush.g.gain, 0.22 * s.brush, t, 0.06);
+				P.brush.at(s.brushAt, t, 0.03);
+				smoothTo(v.canopy.g.gain, 0.12 * w * (0.08 + 0.92 * canopy) ** 1.5 * (1 + 0.4 * storm), t, 0.4);
+				smoothTo(v.canopyLp.frequency, 1500 + 3500 * canopy, t, 0.4);
+				P.tree.at(s.canopyAt, t);
+			}
+			if (on('fire')) {
+				const [box, stove, fox] = s.fires;
+				const L = clamp(box.level, 0, 1.5);
+				smoothTo(v.breath.g.gain, 0.16 * L ** 1.3, t, 0.3);
+				smoothTo(v.breathLp.frequency, 150 + 350 * L, t, 0.3);
+				smoothTo(v.fireAir.g.gain, 0.008 * L + 0.002 * s.embers, t, 0.3);
+				P.fire.at(box, t);
+				smoothTo(v.burner.g.gain, 0.02 * clamp(stove.level), t, 0.2);
+				P.stove.at(stove, t);
+				smoothTo(v.tail.g.gain, 0.03 * clamp(fox.level, 0, 2), t, 0.1);
+				P.tail.at(fox, t, 0.03);
+			}
+			if (on('machine')) {
+				smoothTo(v.thrum.g.gain, 0.08 * clamp(s.power, 0, 1.3), t, 0.6);
+				P.machine.at(s.at.machine, t);
+				P.screen.at(s.at.screen, t);
+				smoothTo(v.simmer.g.gain, 0.02 * clamp(s.fires[1].level), t, 0.6);
+				P.kettle.at(s.at.kettle, t);
+			}
+			if (on('life')) {
+				P.robot.at(s.robot, t, 0.03);
+				P.fox.at(s.fox, t, 0.03);
+			}
+			if (on('wild') || on('weather')) {
+				P.puddle.at(s.at.puddle, t);
+				P.pond.at(s.at.pond, t);
+			}
+			if (on('weather')) {
+				// Rain: an even bed. Light rain is soft and dark; harder rain brighter and fuller, never sharp.
+				smoothTo(v.rainFar.g.gain, 0.1 * rain ** 0.5, t, 0.8);
+				smoothTo(v.rainLp.frequency, 1100 + 3000 * rain ** 0.8 + 800 * dark, t, 0.8);
+				P.rainAir.at({ x: 0, depth: 4 }, t);
+				smoothTo(v.patter.g.gain, 0.06 * rain ** 1.2 * (1 + 0.25 * dark), t, 0.8);
+				P.tree.at(s.canopyAt, t);
+				smoothTo(v.spatter.g.gain, 0.026 * rain ** 1.5 * (1 + 0.3 * dark), t, 0.8);
+				P.near.at({ x: clamp(s.gustX, -0.6, 0.6), depth: -1.5 }, t, 0.4);
+				P.machine.at(s.at.machine, t);
+			}
+		}
+
+		// ---- random processes, at the rates this frame sets ----
+		if (on('fire')) {
+			const L = clamp(s.fires[0].level, 0, 1.5);
+			pois.crackle.run(L > 0.02 ? (1.5 + 8 * L) * sparse : 0, from, until, (t) => {
+				count('crackle');
+				crackle(P.fire.input, t, size(rand, 0.6, 4) * (0.4 + 0.6 * L));
+			});
+			pois.embers.run(L < 0.05 ? 0.4 * s.embers : 0, from, until, (t) => {
+				count('ember');
+				crackle(P.fire.input, t, 0.4 * size(rand, 0.6, 2));
+			});
+			pois.tailCrackle.run(0.4 * clamp(s.fires[2].level, 0, 2), from, until, (t) => {
+				count('crackle');
+				crackle(P.tail.input, t, 0.35 * size(rand, 0.6, 2));
+			});
+		}
+		if (on('wind')) {
+			const w = clamp(s.wind * W.wind, 0, 3) * calm;
+			// Now and then a leaf touches a leaf in a gust: a soft, unpitched flick.
+			pois.leaves.run(w * (1.6 * canopy ** 2 + 1.2 * s.gust ** 2) * sparse, from, until, (t) => {
+				count('leaf');
+				const inTree = rand() < canopy / (canopy + s.gust + 1e-3);
+				const p = inTree ? P.tree : [P.windL, P.windC, P.windR][Math.min(2, Math.floor(rand() * 3))];
+				hit(p.input, t, { dur: 0.002 + rand() * 0.004, attack: 0.0015, hp: 1200, lp: 5000, gain: 0.008 * size(rand, 0.6, 3) });
+			});
+		}
+		if (on('machine')) {
+			// The iron ticks as it warms and as it cools: the rate follows how far it is from the fire's heat.
+			temp += (clamp(s.power) - temp) * (1 - Math.exp(-dt / 7));
+			pois.thermal.run((0.01 + 2.5 * Math.abs(clamp(s.power) - temp)) * sparse, from, until, (t) => {
+				count('thermal');
+				hit(P.machine.input, t, { dur: 0.0008, attack: 0.001, hp: 700, lp: 3000, gain: 0.01 * size(rand, 0.5, 2) });
+			});
+		}
+		if (on('weather')) weather(s, from, until, rain, dark);
+	}
+
+	/** The rain's one-shots: drops on stone and metal, plops in the puddles, the drips after, a far rumble. */
+	function weather(s: SoundFrame, from: number, until: number, rain: number, dark: number) {
+		const pool = clamp(s.weather.pool);
+		const wetG = clamp(s.weather.wet);
+		// First separate drops, then a few more: soft unpitched ticks on the slabs near the front. In a shower the bed
+		// carries the rain and only now and then one stands out.
+		pois.drops.run(rain > 0.001 ? (1 + 5 * rain) * (1 + dark) : 0, from, until, (t) => {
+			count('drop');
+			hit(placeAt({ x: rand() * 2.2 - 1.1, depth: -1.5 + rand() * 5 }, t), t, { dur: 0.0015 + rand() * 0.002, attack: 0.001, hp: 900, lp: 4500, gain: 0.012 * (0.5 + rand()) });
+		});
+		// On the cabinets and the catwalk: dull, low, short.
+		pois.drums.run(3 * rain, from, until, (t) => {
+			count('drum');
+			hit(P.machine.input, t, { dur: 0.01 + rand() * 0.01, attack: 0.002, hp: 120, lp: 450, gain: 0.03 * (0.5 + rand()) });
+		});
+		// Soft plops in the puddles as they fill.
+		pois.plops.run(2.5 * rain * pool, from, until, (t) => {
+			count('plop');
+			plop(rand() < 0.7 ? P.puddle.input : P.pond.input, t, 0.6 + 0.6 * rand());
+		});
+		// After it eases: drips off the leaves and the machine's edges, rare and slowing as it dries.
+		const after = Math.max(0.6 * wetG, soak) * (1 - clamp(rain * 4));
+		pois.after.run(1.2 * after, from, until, (t) => {
+			count('drip');
+			const u = rand();
+			if (u < 0.5) plop(P.puddle.input, t, 0.5 + 0.5 * rand());
+			else hit(rand() < 0.5 ? P.tree.input : P.machine.input, t, { dur: 0.003, attack: 0.0015, hp: 600, lp: 3000, gain: 0.01 * (0.5 + rand()) });
+		});
+		// Thunder, from the world's stroke: a new `at` is a new stroke.
+		const st = s.strike;
+		if (st && st.at !== strikeAt) {
+			strikeAt = st.at;
+			// The first stroke of a cell (none for 90 s) is heard as a far one, whatever the world says: nobody is startled.
+			const first = ctx.currentTime - lastThunder > 90;
+			lastThunder = ctx.currentTime;
+			const distance = first ? Math.max(st.distance, 3000) : st.distance;
+			// Sound takes distance / 343 s from the flash; the flash was `time - at` ago (at most a frame or two).
+			const late = clamp(s.time - st.at, 0, 1);
+			thunder(st.x, distance, clamp(st.strength, 0.2, 1), Math.max(from, ctx.currentTime + LEAD + clamp(distance, 300, 6000) / 343 - late));
+		}
+	}
+
+	/**
+	 * A stroke's thunder, all from filtered noise, shaped by its distance: near, a short tearing crack (a few close
+	 * bursts as the channel's segments arrive, softened onsets) running into a roll; at mid distance a dull thump and
+	 * the roll; far, only a long, soft, low roll (the air has taken the highs). The roll lasts 6 to 12 s, swells
+	 * irregularly (echoes off the channel's parts and the hills) and sinks lower as it fades. The crack comes from the
+	 * stroke's bearing, the roll spreads wide; a faint echo of the crack comes back off the machine and the trees.
+	 */
+	function thunder(x: number, distance: number, k: number, t0: number) {
+		if (!bufs || !v) return;
+		count('thunder');
+		const d = clamp(distance, 300, 6000);
+		// 1 at 300 m, 0 at 6 km, by the logarithm of the distance.
+		const n = clamp(1 - Math.log(d / 300) / Math.log(20));
+		const crack = clamp((1600 - d) / 1200);
+		const thump = clamp((3500 - d) / 2000) * (1 - 0.6 * crack);
+		cell = Math.min(1, cell + 0.3 + 0.4 * n);
+
+		// The roll.
+		const dur = (6 + 6 * (1 - n)) * (0.85 + 0.3 * rand());
+		const rise = crack > 0 ? 0.08 + 0.1 * rand() : 0.5 + 2.2 * (1 - n) * (0.6 + 0.4 * rand());
+		const swells = Array.from({ length: 4 + Math.floor(rand() * 4) }, (_, j) => ({
+			at: rise + rand() ** 1.4 * dur * 0.7,
+			a: (0.5 + 0.5 * rand()) * 0.85 ** j,
+			w: 0.35 + rand() * 1.1,
+		}));
+		const N = 512;
+		const curve = new Float32Array(N);
+		let peak = 0;
+		for (let i = 0; i < N; i++) {
+			const t = (i / (N - 1)) * dur;
+			let e = 0.45 * Math.exp(-t / (dur * 0.3));
+			for (const sw of swells) e += sw.a * Math.exp(-(((t - sw.at) / sw.w) ** 2));
+			e *= Math.min(1, t / rise) ** 1.5 * Math.min(1, (dur - t) / 2.5);
+			curve[i] = e;
+			peak = Math.max(peak, e);
+		}
+		const level = k * (0.09 + 0.42 * n ** 1.3);
+		for (let i = 0; i < N; i++) curve[i] = (curve[i] / (peak || 1)) * level;
+		curve[0] = 0;
+		curve[N - 1] = 0;
+		const src = ctx.createBufferSource();
+		src.buffer = bufs.roll;
+		src.playbackRate.value = 0.9 + 0.2 * rand();
+		const lp1 = filter('lowpass', 1000);
+		const lp2 = filter('lowpass', 1000);
+		// The highs go first; far thunder never had them.
+		const f0 = 160 + 1300 * n ** 1.5;
+		const f1 = 65 + 45 * n;
+		for (const f of [lp1, lp2]) {
+			f.frequency.setValueAtTime(f0, t0);
+			f.frequency.exponentialRampToValueAtTime(f1, t0 + dur);
+		}
+		const g = ctx.createGain();
+		g.gain.value = 0;
+		g.gain.setValueCurveAtTime(curve, t0, dur);
+		P.roll.jump({ x: 0.3 * x, depth: 0 }, t0 - 0.01);
+		src.connect(lp1).connect(lp2).connect(g).connect(P.roll.input);
+		src.start(t0, rand() * (bufs.roll.duration - dur / src.playbackRate.value - 0.1));
+		src.stop(t0 + dur + 0.05);
+		src.onended = () => g.disconnect();
+
+		// The thump at mid distance: a dull low push before the roll.
+		if (thump > 0.02) hit(P.roll.input, t0, { dur: 0.12, attack: 0.025, lp: 160, gain: 0.2 * thump * k });
+
+		// The crack: a few close bursts, broadband, each with a few milliseconds of rise, then a tear that darkens.
+		if (crack > 0.02) {
+			count('crack');
+			P.bolt.jump({ x, depth: 6 }, t0 - 0.01);
+			const lp = 1800 + 6000 * crack;
+			const bursts = 3 + Math.floor(rand() * 4);
+			const echo = free(t0);
+			echo.jump({ x: -0.6 * x, depth: 8 }, t0 - 0.01);
+			for (let j = 0; j < bursts; j++) {
+				const t = t0 + (j === 0 ? 0 : rand() ** 0.8 * 0.22);
+				const a = (j === 0 ? 1 : 0.4 + 0.5 * rand()) * crack * k;
+				hit(P.bolt.input, t, { dur: 0.008 + rand() * 0.025, attack: 0.004, hp: 120, lp, gain: 0.7 * a });
+				// Back off the machine and the trees, later, darker, fainter.
+				hit(echo.input, t + 0.07 + rand() * 0.05, { dur: 0.02, attack: 0.006, hp: 120, lp: lp * 0.4, gain: 0.1 * a });
+			}
+			hit(P.bolt.input, t0 + 0.01, { dur: 0.14, attack: 0.006, hp: 90, lp, lpTo: 350, gain: 0.3 * crack * k });
+
+			// The world answers: the rain seems to hush for a second, and the furnace's iron ticks faintly.
+			const down = 10 ** (-(2 + crack) / 20);
+			for (const dk of v.duck) {
+				dk.gain.setTargetAtTime(down, t0, 0.06);
+				dk.gain.setTargetAtTime(1, t0 + 0.9, 0.45);
+			}
+			if (crack > 0.3 && on('machine')) {
+				for (const dt of [0.15 + 0.1 * rand(), 0.45 + 0.3 * rand()]) {
+					count('thermal');
+					hit(P.machine.input, t0 + dt, { dur: 0.0008, attack: 0.001, hp: 700, lp: 3000, gain: 0.006 * crack });
+				}
+			}
+		}
+	}
+
+	function event(kind: SoundKind, x: number, depth: number, strength: number, to?: number) {
+		if (!live() || !bufs || !on(FAMILY_OF[kind])) return;
+		const B = bufs;
+		const t = ctx.currentTime + LEAD;
+		const k = clamp(strength, 0, 1.5);
+		const here: Spot = { x, depth };
+		const wetNow = clamp(last.s?.weather.wet ?? 0);
+		count(kind);
+		switch (kind) {
+			case 'step-stone':
+				footfall(P.robot.input, t, k, 'stone', wetNow);
+				break;
+			case 'step-grass':
+				footfall(P.robot.input, t, k, 'grass', wetNow);
+				break;
+			case 'paw':
+				footfall(P.fox.input, t, k, 'paw', wetNow);
+				break;
+			case 'poke-fox':
+				// The fox shifts its feet.
+				footfall(P.fox.input, t, 0.6, 'paw', wetNow);
+				footfall(P.fox.input, t + 0.12 + rand() * 0.06, 0.4, 'paw', wetNow);
+				break;
+			case 'key':
+				keyClick(P.screen.input, t, k);
+				break;
+			case 'press':
+				keyClick(placeAt(here, t), t, 1.3 * k);
+				break;
+			case 'spark': {
+				// A few dry crackles where the tail touches the terminal.
+				const p = placeAt(here, t);
+				for (let i = 0; i < 5; i++) crackle(p, t + rand() * 0.35, 0.5 * size(rand, 0.6, 2));
+				break;
+			}
+			case 'ignite': {
+				// The firebox takes: a soft rush of air that darkens, and the first crackles.
+				hit(P.fire.input, t, { dur: 0.5, attack: 0.08, hp: 80, lp: 1600, lpTo: 300, gain: 0.05 * k });
+				for (let i = 0; i < 10; i++) crackle(P.fire.input, t + 0.1 + rand() ** 1.5 * 1.8, size(rand, 0.6, 3));
+				break;
+			}
+			case 'puff':
+				hit(placeAt(here, t), t, { dur: 0.18, attack: 0.04, hp: 100, lp: 900, lpTo: 300, gain: 0.03 * k });
+				break;
+			case 'gauge':
+				hit(placeAt(here, t), t, { dur: 0.001, attack: 0.001, hp: 800, lp: 3000, gain: 0.006 * k });
+				break;
+			case 'tap':
+				knock(placeAt(here, t), t, k, 900);
+				break;
+			case 'lamp':
+				knock(placeAt(here, t), t, 0.8 * k, 450);
+				break;
+			case 'lid': {
+				const p = P.kettle.input;
+				// It rattles often while the kettle simmers: kept small and dull, a second touch only now and then.
+				knock(p, t, 0.25 * k * (0.6 + 0.4 * rand()), 500);
+				if (rand() < 0.35) knock(p, t + 0.03 + rand() * 0.02, 0.12 * k, 500);
+				break;
+			}
+			case 'takeoff': {
+				const p = free(t);
+				p.jump(here, t - 0.005);
+				p.sweep(x, to ?? x, t, 1.2);
+				play(B.flutter, p.input, t, 0.05 * k, 0.95 + rand() * 0.1);
+				break;
+			}
+			case 'land': {
+				const p = free(t);
+				p.jump({ x: to ?? x, depth }, t - 0.005);
+				p.sweep(to ?? x, x, t, 0.8);
+				play(B.flutter, p.input, t, 0.03 * k, 1.05, 0.5);
+				break;
+			}
+			case 'drip':
+				plop(placeAt(here, t), t, k);
+				break;
+			// No voice passed as real for these: the fox's yawn and shake, the robot's response, the panel's relays.
+			case 'yawn':
+			case 'shake':
+			case 'poke-robot':
+			case 'relay':
+				break;
+		}
+	}
+
+	const fade = (g: GainNode, to: number, seconds: number) => {
+		const t = ctx.currentTime;
+		g.gain.cancelScheduledValues(t);
+		g.gain.setValueAtTime(g.gain.value, t);
+		g.gain.setTargetAtTime(to, t, seconds / 3);
+	};
+	/** The clock runs only while something could be heard: wakes it, or stops it once every fade has ended. */
+	const asleep = () => ctx.state !== 'running';
+	let waking = false;
+	const govern = () => {
+		if (!own || !(ctx instanceof AudioContext) || !started || ctx.state === 'closed') return;
+		const wall = performance.now() / 1000;
+		const p = presNow();
+		applyPresence(p, 0.05);
+		if (p < 5e-4) {
+			if (Number.isNaN(pres.zeroSince)) pres.zeroSince = wall;
+		} else pres.zeroSince = Number.NaN;
+		const want = !muted && !hidden && (pres.target > 0 || pres.near || p >= 5e-4);
+		if (want && asleep() && !waking) {
+			waking = true;
+			void ctx.resume().then(() => {
+				waking = false;
+				// Nothing queued from before: the frames and the random processes start from now.
+				horizon = ctx.currentTime;
+				lastFrameAt = -1;
+			});
+		} else if (!want && !asleep()) {
+			const presenceGone = !Number.isNaN(pres.zeroSince) && wall - pres.zeroSince > ASLEEP_AFTER;
+			if (wall > quietAt || presenceGone) void ctx.suspend();
+		}
+	};
+	const governor = own ? setInterval(govern, 50) : undefined;
+
+	return {
+		ctx,
+		ready,
+		async start() {
+			if (ctx instanceof AudioContext && ctx.state !== 'running') await ctx.resume();
+			await ready;
+			horizon = ctx.currentTime;
+			lastFrameAt = -1;
+			if (!started) fade(level, MASTER, START_IN);
+			started = true;
+		},
+		presence(p: number, near: boolean) {
+			const target = clamp(p);
+			if (own) presNow();
+			pres.target = target;
+			pres.near = near || target > 0;
+			if (!own) {
+				pres.mid = pres.p = target;
+				applyPresence(target, 0.001);
+			}
+			govern();
+		},
+		setMuted(b: boolean) {
+			if (b === muted) return;
+			muted = b;
+			fade(muteG, b ? 0 : 1, b ? MUTE_OUT : MUTE_IN);
+			quietAt = b ? performance.now() / 1000 + MUTE_OUT + 0.1 : Number.POSITIVE_INFINITY;
+			govern();
+		},
+		setHidden(b: boolean) {
+			if (b === hidden) return;
+			hidden = b;
+			fade(hideG, b ? 0 : 1, b ? HIDE_OUT : HIDE_IN);
+			quietAt = b ? performance.now() / 1000 + HIDE_OUT + 0.1 : muted ? quietAt : Number.POSITIVE_INFINITY;
+			govern();
+		},
+		get awake() {
+			return started && !asleep() && !waking;
+		},
+		frame,
+		event,
+		debug() {
+			const now: Record<string, number> = {};
+			for (const [name, g] of Object.entries(loops)) now[name] = +g.gain.value.toFixed(4);
+			return { loops: now, hits: { ...hits }, weather: last.s?.weather ?? null, presence: +pres.p.toFixed(3), state: ctx.state };
+		},
+		close() {
+			started = false;
+			if (governor) clearInterval(governor);
+			for (const n of nodes) {
+				try {
+					n.stop();
+				} catch {
+					// already stopped
+				}
+			}
+			if (own && ctx instanceof AudioContext) void ctx.close();
+		},
+	};
+}

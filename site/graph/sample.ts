@@ -133,16 +133,16 @@ const CRATES: Crate[] = [
 		},
 	},
 	{
-		name: 'blaze-comptime',
+		name: 'blaze-wasi',
 		deps: ['blaze-vfs', 'blaze-hash'],
 		modules: {
-			host: ['S:Host=step,grants,reads', 'S:Grants', 'S:Call', 'F:answer', 'F:check_read'],
-			wire: ['T:Codec', 'S:Wire=encode,decode', 'F:handshake'],
+			calls: ['S:Fibers=spawn,join', 'S:Filestat', 'S:Errno', 'F:path_open', 'F:fd_read'],
+			seed: ['T:Embed', 'T:EmbedSeed', 'F:seed'],
 		},
 	},
 	{
 		name: 'blaze-macro-eval',
-		deps: ['blaze-comptime', 'blaze-items', 'blaze-query'],
+		deps: ['blaze-wasi', 'blaze-items', 'blaze-query'],
 		modules: {
 			lib: ['S:MacroHost=expand,instantiate', 'E:MacroKind', 'F:expand_derive'],
 			sandbox: ['S:Sandbox=limits,run'],

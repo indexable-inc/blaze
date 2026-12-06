@@ -35,8 +35,8 @@ content/*.flecs ─┬─ gen/tree.ts (flecs-doc.wasm) ── bake: highlight.js
   `(InGroup, nav.x)`; `renderer/core/src/side.rs` draws the sidebar, crumb, pager and outline from them, in the ix
   docs' layout.
 - `client/`: browser scripts (the sidebar's folds, drawer, search over `dist/search.json`, outline and the top line's
-  button that shuts it in `side.ts`; the course and its player, the charts' tooltips, copy buttons; the intro at `/`,
-  `intro.ts`: the wordmark drawn live on a canvas, and its soundtrack, synthesised in a worker, `soundtrack.ts`). `nav.ts` is the client router: a click on a link to
+  button that shuts it in `side.ts`; the course and its player, the charts' tooltips, copy buttons; `home.ts` for `/` and `charter.ts` for
+  `/charter`, the two pages `gen/home.ts` writes, see "Home page and charter"). `nav.ts` is the client router: a click on a link to
   another page fetches it (fetched ahead on hover) and swaps only the page column, the head's tags and the sidebar's
   open row, without a load, as the ix docs move between pages; anything unexpected falls back to a plain load. Each
   page script sets itself up through `client/lib/page.ts` `onPage`, again after every swap and undone before the
@@ -71,9 +71,44 @@ bun install
 uv run --script renderer/fetch.py   # once, and again when renderer/ changes
 bun run build    # dist/ and .gen/ in about 150 ms
 bun run check    # tsc over worker/, client/, gen/ and content/
+bun run check:wgsl  # every film shader module and pipeline compiled in headless Chrome (the Mac; about 4 s)
+bun scripts/hero-nav-check.ts   # the home scene's robot and fox: 30 simulated minutes x 4 seeds, about 50 s
 bun run dev      # wrangler dev: rebuilds on change
 bun run deploy   # build + wrangler deploy
 ```
+
+## Two versions (the redesign is opt-in)
+
+Since 2026-12-05 two workers answer https://ix.dev/blaze (`worker/versions.ts` has the rule, `wrangler.jsonc` the
+routes):
+
+- `ra-jit`: the site as it was deployed that morning (version b6d233d1-1e55-4766-9010-af9e0749c071). It keeps the
+  old hosts. **Do not redeploy it**: it was built from work that was never committed, so that deployment is the only
+  copy of that site. It is what a visitor gets by default.
+- `blaze-site`: this tree, on the zone route `ix.dev/blaze*` (moved from `ra-jit` with `scripts/site-route.ts`). It
+  passes a visitor who has not opted in to `ra-jit` through the `V1` service binding, unchanged but for one thing:
+  the film's entry ("Watch blaze work") is taken out of that site's home page on the way (`v1` in `worker/index.ts`).
+
+| Address | What it does |
+|---|---|
+| `https://ix.dev/blaze/?site=next` | sets the cookie `bz_site=next` (30 days) and shows this tree from then on |
+| `https://ix.dev/blaze/?site=v1` | clears the cookie: back to the default |
+
+`bun run deploy` deploys `blaze-site` only. Check it after a deploy:
+
+```
+bun scripts/versions-check.ts                                  # the rule, without a worker
+curl -s -H 'Accept: text/html' https://ix.dev/blaze/ | rg -o '<title>[^<]*'                              # the default site's title
+curl -s -H 'Accept: text/html' -H 'Cookie: bz_site=next' https://ix.dev/blaze/ | rg -o '<title>[^<]*'   # this tree's
+curl -fsSL https://ix.dev/blaze | head -3                      # the installer, from ra-jit
+bun scripts/site-route.ts                                      # which worker the route is on
+```
+
+Putting every visitor back on `ra-jit` alone, in one call: `bun scripts/site-route.ts ra-jit` (and `blaze-site` to
+come back). Never `wrangler delete` the worker that holds the route. Making the redesign the default: `DEFAULT` in `worker/versions.ts`. To try the switch locally, run a
+stand-in worker named `ra-jit` under `wrangler dev` and this one with `--local-upstream ix.dev`.
+
+The rest of this section describes `ra-jit`'s routes, which `blaze-site` takes over when the opt-in ends.
 
 ## Hosting (ix.dev/blaze)
 
@@ -136,6 +171,478 @@ bun gen/build.ts
 bunx wrangler dev
 bunx tsc --noEmit -p tsconfig.json                         # type-checks worker/ only
 ```
+
+Run one `wrangler dev` per checkout. Each one rebuilds `dist/` on every change, so two of them watching the same tree
+write it at once and a build fails (`No such file or directory: writing chunk`) or serves a half-written script. A
+second agent or script points at the running one (`--url http://localhost:<port>/blaze/`).
+
+## Home page and charter (`/`, `/charter`)
+
+Both are written by `gen/home.ts` (`renderHomeHtml`, `renderCharterHtml`), not by the renderer, and load one sheet,
+`dist/blaze-home.css` (`styles/fonts.css` then `styles/home.css`). They are the manual and menus of an isometric
+pixel-art game about an overgrown world of old machines: English only; a title screen in the scene, a scoreboard, a
+manual with pieces of the world as its art, and an ending in the scene's night. Type: Inter at weight 800, tight, for
+the page's headlines and titles; Departure Mono (one subset file, `styles/fonts.css` has the subset command; set it
+only at whole multiples of 11 px) for the logo, numbers and HUD labels only; Inter for running text, Berkeley Mono for
+code; and over the scene Jersey 10 and Jersey 15 (SIL OFL, `static/fonts/Jersey-LICENSE.txt`), pixel faces set on the
+scene's pixel grid (next point).
+
+- **Two themes, no switch:** the page below the opening follows `prefers-color-scheme` with CSS alone. Every colour
+  is a token on `:root` (the head of `styles/home.css`): light is the warm off-white of an old terminal's casing with
+  a green-black ink; dark is the clearing at night (`--page` is the scene's `--night`, `#121713`, so the opening runs
+  into the page without an edge), cream ink, the plates as lit panels, the fire colours as accents. The class
+  `.machine` (the opening, the scoreboard's screen, the ending, the home footer) re-declares the light tokens on
+  itself: those are objects in the world and look the same in both themes. A new colour goes in as a token with both
+  values, never as a literal in a rule. `/`'s root is `--night` in both themes (a rubber-band scroll past either end
+  shows the dark it meets); the charter's root is its page colour.
+- **`/` from the top:** the scene `figure.print[data-hero]` edge to edge (a still, `static/brand/first-fire*.webp`,
+  and over it the hero lane's WebGPU canvas: `client/home.ts` imports the module `data-hero` names once the figure is
+  on screen and the browser has WebGPU, and calls its default export `mount(figure)`; a failure leaves the still and
+  one console warning) as the game's **title screen**, the words real HTML in the scene with no scrim: the logo top
+  left with a plate saying who is behind it, the links as chips top right, and a column at the right with the title
+  card at its top (the `h1` and the sentence) and the dock at its foot (the install console and the three ways in).
+  - **The words are made of the scene's pixels.** `--art` on `.hero` is the scene's art pixel in CSS px (what
+    `artPxFor` in `client/lib/hero/mount.ts` gives: media queries repeat it for the usual screen densities; 1 px in
+    the phone frame). The headline is Jersey 10 with one of its pixels `--k` art pixels (`--title-px`; font size
+    56/3 of that, lines 16 title pixels apart); the sentence and the menu are Jersey 10 with one font pixel to the art
+    pixel (28 px at 2x) or, at 1x and on phones, Jersey 15 at 27 px (one font pixel to the device pixel). Set these
+    faces at no other sizes. Each letter has a ring one art pixel wide and a hard drop (`--title-cast`,
+    `--text-cast`) in place of a scrim; the scene lane keeps the forest behind the words dark at every hour
+    (`FRAMES[..].quiet` in mount.ts). In the narrower frames (1100 px and under) brighter things come behind the
+    words, and a soft shade no larger than them is added (`--veil`).
+  - **The words sit in the scene's light:** mount.ts writes `--scene-light` (0..1) and `--scene-warm` (0..1) on
+    `.hero`; `--title-ink` and `--title-shade` mix from them (cooler and dimmer at night and in a storm, warm by the
+    fire, a lift in a flash). Both have defaults in the sheet for the still.
+  - **The console** (`renderConsole`, also in the ending) is the scene's terminal brought forward: a beige bezel, the
+    glass with the command in phosphor green and a block cursor, Copy as a key beside it, and on the bezel's foot one
+    link with the power light, the repository and a counter window with its stars (`.gh-card`). Pressing the
+    opening's Copy also dispatches `hero-copy` (a `CustomEvent`, not bubbling, no detail) on `figure.print`: the
+    scene's robot types the line and the fire catches.
+  - **The menu** (`nav.paths`): the cursor (`path-on`) stands at one choice; pointing or focusing moves it, Up and
+    Down move it while the focus is in the menu, Enter follows the link.
+  - **Sound:** no plate on the scene. `button.print-sound` (`soundKey`; the hero lane's `ear.ts` binds every one on
+    the page and writes `aria-pressed`) stands twice: the last key of the side rail (1180 px and wider) and a chip in
+    the top row (narrower); the sheet shows one, and only while the scene is live. Icon only, with the page's tooltip
+    (`data-tip="sound"`). The first click or tap on the scene still starts the sound.
+  - At 820 px and under the headline lies over the scene's top and the sentence, console and menu stand on the dark
+    below it.
+
+  Then, in `div.page`:
+  - **the scoreboard** (`section#proof`, `renderScoreboard`): the edit-and-rebuild measurements (`SPEED_ROWS`,
+    `SPEED_NOTE` in `gen/home.ts`; measured numbers only), read in three steps. Largest, the claim across all
+    projects: the smallest and largest multiple among the rows, computed at build time ("19× to 83× faster rebuilds
+    than cargo"; never typed in). Then the projects as equal rows (`button[data-pick]`, each carrying its numbers as
+    data attributes): name, what it is, both bars on the board's one scale (the track is the longest build), cargo's
+    time, blaze's time as the row's large figure, the multiple. No row is marked in the markup. Last the replay:
+    pressing a row marks it and replays its rebuild inside it, and "Run it" (`button[data-run]`, in the strip under
+    the rows) replays the marked row; `client/home.ts` grows each bar at a constant rate from the clock for exactly
+    as long as that build took and ends on the strings the page was built with. `SPEED_FIRST` (the best-known
+    project) replays once on its own when the rows come into view (`AUTO_RUN` in `client/home.ts`); under reduced
+    motion a press only marks the row and "Run it" is hidden; without the script the board is the finished state.
+    Footnote 1 (`#note-1`, marked on the board's label) is directly under it;
+  - **what people are saying** (`section.community`): one row of cards that drifts; arrows (`button[data-mq]`), a
+    mouse's drag, a finger or the wheel move it;
+  - **the manual**: its contents (`#views`, seven keys in a dark tray) and five entries on one grid (words in five
+    columns, figure in seven): `instant`, `drop-in`, `why`, `disk`, `opt-in`, each headed by its number, a HUD
+    label and seven pips, with its figure as a pixel-bordered `figure.plate` set into the foot of a piece of the
+    world (`renderArt`: `static/brand/world/<name>-day.webp`, and `-night.webp` in the dark theme through
+    `<picture media>`);
+  - **coming next** (`section#next`): `verified` and `gpu` as two dashed cards with half-drawn art and a
+    today/next list, marked "Not ready";
+  - the film's entry, off for now: `FILM_ENTRY` in `gen/home.ts` is `false`, which leaves the entry in the page
+    with `hidden` (the player, the film JSON and `#watch` keep working); `true` shows it again.
+  Then **the ending** (`section.ending#install`): the scene lane's night still
+  (`static/brand/first-fire-night*.webp`) edge to edge carrying "Install blaze", the same console and the founder's
+  note (`#sign`), and the footer on the same night.
+- **Pictures from the scene:** `bun scripts/world-art.ts [--only tapes,og] [--sheet <dir>]` renders the manual's art
+  (each a closer look at one thing in the scene, by day and by firelight, through `scripts/hero-shot.ts`; its `ARTS`
+  table holds each one's point and zoom) and `static/og.png`, the 1200x630 link preview (the night still, the logo
+  and the headline in the page's faces; keep its `HEADLINE` the same as the page's). Re-run it whenever the scene
+  changes, so the opening and these pictures show the same world.
+- **Parts drawn once:** the pixel drawings (flame, check, cross, sprout, play, star) are symbols and the dither three
+  patterns in one hidden `<svg>` (`renderDefs`), each written as rows of characters, one per pixel (`pixelPaths`);
+  borders, bevels, keys and rules are CSS. No inline style or script (strict CSP).
+- **Motion** is in steps and off under reduced motion: the prompt's cursor blinks, the flame cycles its colours;
+  `client/home.ts` puts `live` on `<html>` and `in` on each `[data-reveal]` element when it scrolls into view (a
+  rule steps in); the scoreboard's replay and the quotes' drift are described above. Without the script, or with
+  reduced motion, everything is simply there. The scene itself plays under reduced motion too (see the next section).
+
+`bun scripts/page-shot.ts [--path /charter] [--sizes desktop,wide,tablet,phone] [--out <dir>] [--tiles] [--scale 1]
+[--scheme light|dark] [--reduced] [--no-gpu] [--arm a] [--clip '<selector>'] [--contrast '<selector>'] [--cast]
+[--flash] [--jpeg]`
+shoots a page in headless Chrome at 1440x900, 1920x1080, 1024x768 and 390x844 (or any window, `--sizes 768x1024,320x640`): the first viewport
+(`<name>-<size>-top`), the full page after a walk down it (`-full`) and, with `--tiles`, every viewport as it looks
+scrolled there (`-tile-NN`; a tile or a `--clip` is shot once the animations that end have ended, so a rule or bar
+is never caught halfway). It prints, per size, console errors, `overflowX` and the elements that stick out sideways,
+`smallTargets` (links and buttons under 44 px in a touch window), `heroLive` and the fonts that loaded. `--scheme`
+asks for that colour scheme and puts it in the file names (`home-desktop-dark-full`): shoot both. With
+`--contrast '.page'` it also walks that element a screen at a time and measures every text in it against the pixels
+really behind it (a picture, a scrim, a plate), marking any under 4.5:1 (expect only the cards cut by the quotes'
+faded edges, text for screen readers, and the half-drawn numerals of "Coming next"); run it for `.page` and
+`.ending` in both schemes. The opening changes with its hour and weather, so measure `.hero` at noon, at night, in
+a storm and under lightning: `--path '/?hero-t=8'`, `'/?hero-t=45'`, `'/?hero-t=8&hero-weather=storm'`, and
+`--flash --path '/?hero-weather=storm&hero-seed=1&hero-t=19'` (`--flash` stops every animation frame the moment the
+scene's light jumps, so the picture and the measure are of the stroke; that seed has a near one at second 24). The
+measure takes a text's own `text-shadow` off, so the title screen's ringed letters are judged against the bare scene;
+`--cast` keeps it. When another lane's half-edited hero is built into the shared `dist/`, the page
+stays a still and the numbers are the still's: the tool then prints a WARNING line on stderr before the summary
+(`heroStill: true`, `heroLive: false`). It needs
+the site served (`bunx wrangler dev --port 8799 --local`, or `--url`) and Google Chrome. Run it after any change to
+`gen/home.ts`, `styles/home.css` or `client/home.ts`, and look at every size.
+
+## Opening scene: "First fire" (`client/hero.ts`)
+
+The picture at the top of `/` is a small WebGPU rasteriser of its own (no film renderer, no Flecs), finished as pixel
+art. `client/hero.ts` default-exports `mount(figure): { stop() }`; `client/home.ts` imports it for
+`figure.print[data-hero]`, and it draws on `canvas.print-live` over the still, sets `data-live` on the figure after the
+first frame, pauses off screen and in a hidden tab, and stops quietly on device loss. It plays for everyone with
+WebGPU (no `prefers-reduced-motion` gate).
+
+- `client/lib/hero/world.ts`: the clearing as procedural meshes (slabs, the furnace-engine, cabinets, catwalk,
+  terminal, props, cables, trees); `actors.ts`: the robot, the fox, two birds, on bones; `plants.ts`: instanced grass,
+  ferns, flowers, leaves, ivy, and the cards (fire, sparks, moths, dust, steam); `scene.ts` joins them into one model
+  from one seed.
+- `world.ts` is also the one place solid things are placed: `SOLIDS` (every footprint a walker goes round), `WALK`,
+  `solidAt`, `PUDDLES`. The meshes are built from the same lists, so the two cannot drift; say so in the shared log
+  when one moves.
+- `sky.ts`: the hour and the weather, whoever is in the scene. `envAt(t)`: where the sun or the moon stands (it moves
+  every frame, and the shadow map is fitted again each frame), its colour, the sky's, the shafts through the canopy,
+  the hung wire's sway; `ambient(frame, t)`: the bones the world owns (`WORLD_BONE`, 24 and 25).
+- Weather (`sky.ts`): `weatherAt(t, spell)` gives one `Weather` (cloud, rain, wet, pool, wind, fog, mist, gloom,
+  strike, flash) that the light (`envAt`), the shaders (uniforms `wx`, `wx2`), the story (`input.weather`) and the
+  sound (`frame.weather`) all read. A visit starts fair (as the still is) and its seed picks patterns of `SPELL`
+  seconds: fair, breezy, or a shower that builds, falls, eases and dries. `gloom` is how dark the weather makes it on
+  top of the hour: nothing in drizzle and light rain, a third in a shower, all of it in a storm (one shower in seven),
+  which by day is a deep blue-grey and by night near black, so that the firebox, the lamps and the screen do the
+  lighting (`lightOn`: the firebox's light is shadowed by the big boxes and the two walkers, `fireShade`).
+  Lightning is an event: `Strike { at, bearing, distance, strength }` on `Weather.strike` (`strikesAt` lists a
+  storm cell's strokes ahead); the light, the thunder (distance / 343 s late) and whoever flinches read the same one.
+  Its light is two peaks and an afterglow, 8 s or more apart, and stays far under the flash-safety limits.
+  Rain is drawn from one set of drops (COMMON, "The rain's drops"): each falls at 5 to 9 m/s plus the wind of the
+  gust field the grass uses, in columns scattered through eight slabs of depth; `compose` draws the streaks (hidden
+  by what stands before them, none under the roof map `ROOF` or across glowing glass) and `landing` draws what
+  each does where it ends: crown, rebound drop and rings on water, specks on stone, a spatter on iron and wood.
+  Wet stone and the pools are in `solidF`; the pools mirror the scene (`compose`, off on phones).
+  `?hero-weather=rain|drizzle|storm|clearing|fog|clear`, `?hero-seed=n`, `?hero-t=seconds` and `?hero-fire=1`
+  (the firebox lit from the start) hold a state on the page; `hero-shot.ts --fire` does the last for a still.
+- Judging it on the page (a built site served somewhere, `HERO_PAGE=<its home url>`): `bun scripts/hero-page-shots.ts
+  <outdir> <name> '<query>' <click x,y or -> <seconds...>` screenshots the page at 1440x900 at those seconds after the
+  scene went live (with the walkers, optionally after a click); `bun scripts/hero-page-burst.ts <outdir> <name>
+  '<query>' <from> <to>` lists every drawn frame's mean luminance (whole, left, right) and the page's `--scene-light`
+  and `--scene-warm` between two seconds: a lightning flash's shape and the flash-safety margin are read from it.
+- The quiet side (`FRAMES[..].quiet`, `View.quiet`, the shader's `quietAt`): where the page's words lie over the
+  picture (right of 57% of the wide one, the top of the tall one) the wood stands in deep shade: little light, no
+  bright thing, no flying card, less sway. The page reads the scene's light from `--scene-light` and `--scene-warm`
+  (0..1), which `mount.ts` sets on the nearest `.hero` a few times a second.
+- Water (`world.ts` `POOLS`, `water.ts`): the pad's hollows are one list, drawn by the shader (`poolDeep`) and known
+  to everything else through `water.ts`: `poolAt(x, z, pool)` (depth, more than 0 is under water), `inWater`, `fillOf`
+  (two hollows never dry, the rest fill in `order` as `Weather.pool` rises), `shelterAt(x, y, z)` and
+  `rainAt(x, y, z, weather)` (the rain that reaches a place under the catwalk, the machine and the crowns), `landAt`
+  (what a falling drop hits). Standing water is a true mirror: the engine draws the scene a second time turned over
+  about `FLOOR` (`clipOf`, `sunk`; grass left out; scissored to the water's box) into `mirCol`, and compose reads it
+  at the same pixel, pushed whole art pixels by rain rings, the walkers' rings (`Frame.rings`, from `wade` in
+  `mount.ts`) and the wind's chop; wet stone gets a faint smear of it. Phones skip the second pass and show sky and
+  lamps only (`Model.mirror`).
+- Rain on things: each plant instance carries how open to the sky it is (the fraction of its kind, baked from
+  `shelterAt`); a leaf's water is a hash of its own number on the GPU, not kept state (`leafLoad`: it fills, hangs
+  lower and darker with a bead at its tip, dumps and springs back; `strike`: a quick dip when a drop hits). Card kinds
+  7, 8, 9 are a drop, its splash (a ring on water, a crown on stone) and a petal (it falls as `Weather.petals` rises,
+  lies on the stone, floats in the hollows). Upright faces get running drops (`solidF`), flagstones a sparkle of
+  bursting drops, the joints glints running to the nearest hollow (`runTo`). `gustWide` in `sky.ts` is the CPU twin
+  of the shader's gust.
+- Finding things to look at: `scripts/hero-shot.ts --where flower --near x,y,z` prints the nearest plants of a kind
+  (grass, fern, stem, flower, crown, ivy, falling, dripper, ivy-dripper).
+- Looking closely (`scripts/hero-shot.ts`): `--no-walkers` leaves the robot and the fox out of a still, and
+  `--size 1440x900 --art 2` is the page's scale. Also: `--at x,y,z` centres `--zoom` on a point of the world; `--leaf-dump x,y,z`
+  names the dripping leaf nearest a point and the second it next dumps (`water.ts` `leafDump`, the twin of the
+  shader's leaf clock, which is plain arithmetic on the leaf's number so that the two agree).
+- The day dial: the leftmost gauge on the firebox (`DAY_DIAL`) has a pale face with a sun mark, a dark part with a
+  moon mark, and a needle on the world's bone that goes once round in a day (noon straight up). No clock on the page.
+- The camera glides: `viewFor` moves the camera by whole art pixels (the scene is always drawn on the world's
+  art-pixel grid, one art pixel larger than the canvas, and the dither is laid on that grid), and `present` slides
+  the picture by the rest in whole device pixels.
+- Wind (shaders): every rate is fixed and slow and neighbours share their phase; a gust (`gustWide`, a front crossing
+  the clearing) changes how far things lean, never how fast they beat. A rate that follows the gust makes phases
+  race: that was the leaves "shaking like crazy". `ear.ts` keeps a TypeScript twin of the gust for the sound.
+- `story.ts`: the frame (every bone, light and card) at a second, `at(t, input)`: a thin shell over the simulation in
+  `behave.ts`, which it steps to that second (60 steps a second; a clock that goes backwards starts it again, so a
+  still is the same on every machine). Two clocks: the day (`DAY`, 72 s) and the fire story (`S`, 16 s: the robot's
+  key, the fox's tail on the terminal, the spark down the cable, the firebox, arms up, the tail fluffed), which
+  starts each dusk (`STORY_AT`, once both stand on their marks) and on a press of the terminal or the fox.
+  `STILL_TIME` is the second the stills show, and where the live picture starts. `cues(from, to)` gives the sound its
+  footfalls, keys, yawns, shakes and splashes.
+- The two who live there (`nav.ts`, `gait.ts`, `rig.ts`, `behave.ts`, `actors.ts`):
+  - `nav.ts`: where a body can go. A 10 cm grid over `WALK` with every footprint of `SOLIDS` grown by the walker's
+    radius; A* on it, then the path pulled straight; `clear()` is the exact test the mover asks before every step, so
+    a walker never stands in anything whatever the grid thought. The other walker is a disc to plan round; the
+    hollows that hold water now (`POOLS`, `fillOf`) are discs the fox prefers to go round. `Grid.reachable` gives the
+    nearest open cell to a point that can be walked to (open is not reachable: there are pockets among the crates),
+    `Grid.refuge` the nearest cell that satisfies a test.
+  - `gait.ts`: feet. A foot is planted at a place in the world and stays there until its turn to step (`Stepper`);
+    the step's phase advances with the ground covered, so feet match the ground at any speed. The robot waddles
+    (`WADDLE`); the fox walks in four beats and trots in diagonal pairs (`foxGait`). `Spring` gives everything that
+    follows (head, ears, tail, aerial, arms) its lag and settle.
+  - `rig.ts`: the bones (`ABONE`) from a pose: two-bone legs to the planted feet (folded flat when it lies), chest
+    and hips that tip separately over the leg that carries them, a neck that keeps the head level, a tail of three
+    lengths with a short link round each joint (`TAIL_LINK`) so that it curves. `tailTo` bends the tail so its tip
+    lands on a point (the terminal's button).
+  - `behave.ts`: what they do. `Mover` follows a path with turning arcs, slowing for corners and stopping short of
+    anything in the way; each of the two runs a routine (a generator, one step a tick) that a press, the weather or
+    the story can interrupt. Places are named in `SPOTS`, each with a way to face. The robot types, checks the gauge
+    at dawn, lifts the kettle's lid (its hand on it: `ARM_LID`), steps back from the terminal when the spark leaves
+    it, and powers down left of the firebox door at night; before a walk its head goes first and it gathers itself
+    (`windUp`), and it rocks once on stopping. The fox follows it, sits by it, watches the butterfly (and once in a
+    while pounces), noses about, makes way when the robot's path crosses it, and sleeps curled before the fire (by
+    the stove if that place is taken or wet). Where each waits out a shower is found, not named: `Sim.dryPlace` asks
+    the world's `shelterAt` for the best-sheltered stone it can reach that is not in a hollow and does not hide the
+    fire's mirror image (`hidesFire`: from this camera a reflection lies straight below its source, so a body in the
+    door's column covers it). Under heavy cloud the post's lamp comes on as at dusk (`Sim.gloom`, on above 0.66 cover,
+    off below 0.5). Wind leans ears, tail and aerial. The pointer draws their eyes; a press
+    on either gets a reaction; a press on open ground sends the fox to look.
+  - The desk: the keyboard lies squarely before the screen and the whole desk is turned (`DESK_YAW` in `world.ts`,
+    points given in its frame by `onDesk`), so the robot types with its back part turned to the eye, both hands on
+    the key tops (`ARM_KEYS`, by search over the rig). Its face shows in the pauses: `glance` turns its head to the
+    fox (at its right hand, `SPOTS.beside`), toward the eye, to the fire or the kettle, tipped, and back to the
+    screen. The typing place covers the fire's image in the pool, so while the fire burns over standing water
+    (`Sim.mirror`) it keeps a step back (`SPOTS.back`); `Walker.open` refuses any place in the image then, and one
+    caught standing in it moves out (`clearMirror`).
+  - Storms (`Sim.storm`: hard rain and a gale): with the fire lit both go to it (`stormPart`: the robot left of the
+    door, the fox down at the door's near side on stone the full pool leaves dry, `SPOTS.hearthDry`), the fox
+    shivers, the robot wipes its face plate (`ARM_WIPE`), both look up at a flash; a fire that would die down in a
+    storm is kept in, and an unlit one is a reason to light it (the story starts once). In plain rain they keep the
+    tree's shelter, with the same shiver and wipe now and then.
+  - The page's Copy button dispatches `hero-copy` on the figure (`mount.ts`): `SimInput.copied` starts the fire story
+    as a press on the terminal does; with a story running or the fire burning the fire flickers up (`Sim.stoked`)
+    and the robot looks toward the reader and nods (`ack`).
+  - To add a behaviour: a spot in `SPOTS` (the nav check refuses one that is not clear or not reachable), a routine
+    that walks there with `goTo` and plays named acts, and a `case` for each act in `makePose`. Then run the check.
+- `engine.ts` + `shaders.wgsl.ts`: four passes: a sun shadow map; the scene at art resolution into colour, outline
+  marks and depth; `compose` (outlines, lit creases, haze, 4x4 ordered dither, nearest colour of `PALETTE`); `present`
+  (each art pixel enlarged to whole device pixels, unfiltered). `mesh.ts` and `math.ts` are the mesh builder and
+  vector helpers.
+- `mount.ts`: the two frames (`FRAMES`: wide 2400x1350, phone 1200x1500), the camera worked out from where the browser
+  put the still, the art-pixel size (3 device pixels at 2x on a desk), whole-pixel pan after the pointer and a slow
+  drift. Bones move at 12 steps a second, like sprites; the wind in the grass and leaves, the flames, smoke, insects
+  and cloud shadows run in the shaders on the smooth clock, so a frame is drawn every display frame while on screen.
+
+Stills and measurements come from the same renderer, in a headless Chrome on Metal (no dev server needed):
+
+```sh
+bun scripts/hero-shot.ts --brand                 # static/brand/first-fire.webp and first-fire-phone.webp (lossless)
+bun scripts/hero-shot.ts --out shot.png [--phone] [--time 37.9] [--size 2400x1350] [--zoom u,v,k]
+bun scripts/hero-shot.ts --out f.png --times 2,10,21,29   # f-00.png ...: one frame per second named, to judge motion
+bun scripts/hero-shot.ts --bench [--phone] [--size 2880x1800] [--dpr 2]   # GPU ms per drawn frame
+bun scripts/hero-shot.ts --burst 20,2,60 --out flips.png   # motion check: 2 s of frames at 60 a second from second 20
+bun scripts/hero-nav-check.ts [--minutes 30] [--seeds 1,2,3,4] [--map nav.png] [--why] [--weather storm] [--fair] [--plant desk|tail|narrow] [--trace seed:from:to[:n]]   # the two never walk through anything
+bun scripts/hero-timeline.ts [--from 40] [--to 62] [--who fox] [--only trot] [--weather rain] [--near x,z,r]   # when each does what: the seconds to give --times
+```
+
+`hero-nav-check` runs the behaviour headless (no browser) with weather, presses and pokes thrown at it, and fails if
+at any step a body overlaps a footprint or the other body, leaves `WALK`, moves faster than its top speed, a planted
+foot drifts more than 12 mm, a bone jumps, a fire story is abandoned, either gives up more than one walk in half an
+hour (`--why` lists each with its cause), or either stands in the way of the fire's mirror image while the fire burns
+over standing water. It lays the world first (`scene.ts` `layWorld`), so the shelter under the crowns is the page's. `--plant desk` leaves that footprint out of
+what the walkers know: the check must then fail (run it once after changing the check). `--map` draws the grid, the
+footprints, the spots and the paths walked from above. Run it after any change to `SOLIDS`, `WALK`, `SPOTS` or the
+behaviour.
+
+Collision is about the whole body, not a circle at the root, and the bar is 5 mm: no part of either body further
+than that into a solid, the ground or the other one in any step, and no planted foot further than that off the ground
+under it. The check holds every run to it (4 seeds x 30 min pass in the visit's weather, in a storm and in none, and 8
+seeds in the first two); there is no table of allowances. `client/lib/hero/body.ts` gives each walker its parts as
+spheres on its bones (`foxParts`, `robotParts`) and the solids with their heights (`bodySolids`, `solidDist3`: a tail
+may pass over a low thing, not through a tall one). What keeps the parts out, in `behave.ts`, by cause:
+
+- The fox is never asked to stand where its length does not fit. Routes, goals and standing places are searched for
+  the whole body at its heading (`nav.ts` `poseSearch`, a lattice of place and heading over a distance field,
+  `Field`; `Fox.free` is the same test before every step, with its real head as posed). It stops a head's reach
+  short of the robot, the stove and the machine and looks from there.
+- Its tail is carried where there is room (`tailHold`): straight behind, swung round to a side from the root, or up
+  over its back, by the room a tail lying each way would have, and only a way it can sweep round to with room all
+  the way (not through a cabinet's corner). Sat or lain down it keeps the side it carried it on (`fitSide`,
+  `curlTail`). It does not turn where it stands, or step back, onto a squeezed tail.
+- What still meets something gives way (`body.ts` `Give`: the tail's, the neck's and the arms' angles are the
+  unknowns, a damped least-squares step puts each point out of what it is in, no point goes further in a step than a
+  limb can; squeezed with every bend tried, the joints give past their limits rather than go into the wall, and
+  another way to hold itself is looked for).
+- Feet (`gait.ts` `Stepper`, `behave.ts` `Footing`, `landing`): a foot chooses its landing place when it lifts, on
+  level ground (not astride a slab's edge, not on a lump), and its sole comes to that ground's height by the time it
+  lands; a foot left too far from its hip takes a quick step after the body, and one whose place has gone out of
+  reach (the body pulled up) reaches on instead of coming down there; the body sinks to its planted paws
+  (`rig.ts` `foxBones`).
+- A body going one way at speed pulls up before it goes another (`Mover.step`), and steps backward or sideways at no
+  more than a careful pace: nobody runs backward.
+- The robot carries a hanging arm forward where it would be pinched between its barrel and a crate (`CARRY`), and
+  waits for a fox's squeezed tail rather than walk onto it.
+
+The simulation costs 77 us a step with all of it (13 us with the tail's collision off). `--plant desk` leaves a
+footprint out of what the walkers know, `--plant tail` makes the tail ignore solids and `--plant narrow` plans routes,
+goals and standing places for a circle as they once were: each must fail, the last on every seed. `--weather storm`
+runs it in a storm, `--fair` in no weather. `--why` adds what each was doing at a breach; `--trace seed:from:to[:n]`
+prints one stretch of one seed for looking into a moment (the script's header lists what each `n` shows: the tail's
+solver, an arm's, the head's, the feet, or who refuses whom when the two stand in each other's way).
+
+`--burst` counts, per part of the picture, the pixels that change each frame, the pixels that flip A, B, A (something
+shaking between two places: crowns and ivy stay under 3 per thousand) and the mean brightness (a shadow crossing moves
+it one way, evenly); `--out` gets a map of where pixels flipped. Run it after any change to wind, light or shadows.
+`--burst ... --drift 1 --art 3` moves the view as the page does and reports `viewMoved`: the whole picture must never
+move more than one pixel a frame. `--weather rain|storm|clearing|fog` holds a weather for stills, bursts and the bench.
+`--times 0,12,42:rain,60:fog --sheet 4` renders a frame per second named (each may name its weather) and joins them
+into one sheet, four to a row.
+`--zoom 0,0,8 --follow fox|robot` keeps the closer look on that one at each frame's second, so a sheet of a walk stays
+on the walker (how the character sheets are made). `--hover terminal|fox|robot|firebox` draws the pointer's outline; `--src <dir>` bundles a pinned copy of `client/`.
+
+Re-render the stills after any change to the scene, the story's `STILL_TIME` or `FRAMES`, or the page shows one picture
+and then another. `static/brand/fox-sit.svg` and `fox-sleep.svg` are hand-drawn pixel grids (paths of unit squares,
+`shape-rendering: crispEdges`).
+
+## Film screenshots
+
+`bun scripts/film-shots.ts [--chapters 0,3,10] [--at 2.6,5,10] [--sizes desktop,phone] [--scheme light] [--out <dir>]`
+opens each chapter of the home page film by its `#watch-N` link in headless Chrome (WebGPU on Metal), shoots it at
+1440x900 and 390x844 at the given seconds, writes `<size>-<chapter>-<t>s.jpg` and one contact sheet per size, and
+prints the files and each chapter's console errors and failed requests as JSON. It needs the site served (`bunx
+wrangler dev --port 8799 --local`, or `--url`) and Google Chrome installed. Run it after any change to
+`client/lib/film-*.ts` or the film's CSS and look at every shot.
+
+- `--pointer x,y` (fractions of the viewport from its left and top) puts the mouse there when a chapter opens and
+  again 1.2 s before each shot, so the film's look (the pointer turns the camera a few degrees, `Look` in
+  `client/lib/film-player.ts`) has settled. Two runs, `--pointer 0.15,0.3` and `--pointer 0.85,0.7`, each with its own
+  `--out`, show the view shift.
+- `--render [--sub 1] [--scale 1]` shoots the chapters through the deterministic film renderer (`?film-render=1`,
+  the trailer's path) by seeking its clock instead of playing: `--at` then counts seconds after the chapter lands
+  (negative: inside the flight in), and the same tree gives the same frame byte for byte, so two trees compare with
+  `cmp` and a composition change is judged without the live player's timing noise. `--sub N` blends N sub-frames per
+  shot (motion blur), `--scale S` renders at S times the size; `--pointer` and `--frames` do not apply, and
+  `--transition` takes its place. This is the camera pass's tool: shoot every chapter of a scene you changed, in film order, and keep a before
+  sheet (`bun scripts/film-shots.ts --render --sizes desktop --chapters 0,1,2,3,4,5,6,7 --at 0.5,2.5,4.5,6.5,8.5,11`).
+- `--poster [--hover 1.5]` shoots the home page's hero instead of the chapters: `<size>-poster-rest.jpg`, then
+  `<size>-poster-hover.jpg` after that many seconds under the mouse (at `--pointer` as fractions of the poster;
+  0.3,0.35 when absent). At the phone size nothing hovers, so that shot is the poster under the keyboard's focus. The
+  summary gives `live` (the poster was showing the film's first place drawn live, `.fp-on`), `by` (`hover` or
+  `focus`) and `gpu` (the live picture's GPU ms per frame and render scale).
+- **The score.** `bun scripts/film-audio-render.ts [--wav <file>] [--json] [--score <file.ts>] [--until <s>]` renders
+  the film's sound (`client/lib/film-audio.ts`, all Web Audio, nothing fetched) offline in headless Chrome in about
+  20 s, with the scenes' cues the story needs (the keystrokes of `hello, world`, the storm, the peaks waking), and
+  prints each chapter's loudness, limiter reduction and the notes each voice played, then its checks (the motif in every
+  chapter, the storm's lantern going out to silence, the end loudest, the opening quiet, the peak under -1 dBFS, and
+  the rest in the script's header). `--json` adds `momentary` and `limiter` every 0.25 s, to find where a level comes
+  from; `--score` renders another copy of the score for an A/B. Run it after any change to the score and listen to the
+  WAV. A scene types with the cue `key` (one per keystroke; each plays, however close); the cursor's tick is the
+  score's own (`tick` notes in the dawn and the end).
+- **The instruments.** `client/lib/film-voices.ts` holds the score's instruments as reusable voices on any audio
+  context: shakuhachi, koto (a Karplus-Strong string computed per note), sho, felt piano (additive, computed per
+  note), low hummed choir, taiko (o-daiko, shime, kotsuzumi, the BOOM), sub drone, the drop (its note, A5, is the
+  theme's first), drips and the shishi-odoshi (trickle, fill, knock). `bun scripts/film-audio-render.ts --voices <dir>`
+  renders each alone, plus an `ensemble` sketch, to `<dir>/<name>.wav` and prints their levels, so a voice can be
+  judged by ear and its level set before it goes into the score.
+
+## Film renderer modules
+
+The film's renderer lives in `client/lib/film/`, one concern per file; `client/lib/film-gpu.ts` only re-exports it.
+
+- `renderer.ts`: the device, pipelines, passes, uniform packing (`Gpu.draw`) and the quality knob; `shaderSources()`
+  lists every shader module by its label.
+- `common.wgsl.ts`: the uniform block `u` with **the table of its slots** (`u.v[n]`) and the blocks reserved per
+  module, hashes, the camera ray, the sky lookups, the fullscreen vertex stage, the noise bakes.
+- `sky.wgsl.ts` (atmosphere, sun, stars, aurora, fog, rain, the ground from orbit), `clouds.wgsl.ts`,
+  `terrain.wgsl.ts` (bake and shading), `water.wgsl.ts` (rivers, lakes, the storm ocean), `objects.wgsl.ts` (the
+  Batch's lights and glows, the SDF forms and their materials), `post.wgsl.ts` (composite, the temporal resolve,
+  shafts, streak, bloom, upscale, tone map and grade, present, accumulation).
+- `waves.ts`: the storm sea's wave bands, one table read twice: `water.wgsl.ts` unrolls it into the ocean's height
+  function, and a scene calls `ride(x, z, t, waves)` for the sea under a hull (and sets `World.waveTime` to that `t`),
+  so a ship heaves and leans on the hills the shader draws.
+- `grade.ts`: the look of each region after the tone map (`LOOK`: split toning, black point, the accent kept,
+  optional letterbox), set per scene as `World.grade`; `mixGrade` crosses two as the light changes.
+- `land.ts`: the land's bake (`Land`). A scene's `Terrain` is drawn by its kind and weathered on the GPU (streams
+  cut, slopes slide, soil creeps; coarse to fine) into a height texture and a companion (open sky, water gathered,
+  what was cut or laid down); the land to come is baked a little a frame ahead (`Gpu.prepare`), two stay baked.
+  `land-view.ts` draws one from above for `scripts/film-land.ts`.
+- `scene.wgsl.ts` assembles the scene pass from the modules' chunks; `world.ts` is what scenes hand the renderer
+  (World, Terrain, Batch); `math.ts` the vectors, matrices and camera.
+
+`bun run check:wgsl` (`scripts/film-wgsl-check.ts`) bundles the renderer, compiles every module in both variants of
+the scene (with and without filterable float textures) and builds every pipeline in headless Chrome, with no server.
+Each error prints its module, line and message, the line itself and the file and line under `client/lib/film/` that
+holds it. `--dump <dir>` writes each assembled module's source, to compare two trees. It needs Chrome with WebGPU, so
+it is not part of `bun run check` (CI's Linux runner has none); run it after any shader change.
+
+`bun scripts/film-land.ts [--land 0] [--size 2048] [--map 0..3] [--window x,z,span] [--px 2048] [--probe "x,z;x,z"]
+[--out <file.png>]` bakes one of the film's lands (`LANDS` in `client/lib/film-scenes.ts`: 0 coast, 1 glacier valley,
+2 alpine range, 3 archipelago) in headless Chrome, with no server, and writes it seen from above: relief, water and
+cut, open sky, masks (all four, or `--map` one over a `--window` in metres). It prints the bake's time, the lowest and
+highest ground, and the ground's height at each `--probe` point: use it after changing a land's form, its weather
+(`WEATHER` in `land.ts`) or a `Terrain`, to see the landforms and to check that every camera, lantern and pad still
+clears or meets the ground, before shooting the film.
+
+`bun scripts/film-poke.ts --chapter N --to x,y [--down] [--wait 9] [--url ...] [--out <dir>]` checks a chapter's
+pointer interaction: it opens `#watch-N`, waits for the chapter to land, glides the mouse to `x,y` (fractions of the
+picture), screenshots it, and prints the reticle's class changes, the hint and the `film_interact` events the page
+sent. Scenes report an interaction with `Env.interact(kind)` (client/lib/film-scenes.ts).
+
+## Film as a video
+
+`bun scripts/film-render.ts [--size 3840x2160] [--fps 60] [--chapters 0,1] [--captions on|off] [--out <dir>]` renders
+the film offline, frame by frame, to `<out>/film.mp4` (H.264) and `<out>/film.webm` (AV1; `--webm vp9` for VP9), with
+the score muxed in. The file's header lists every option (`--sub`, `--shutter`, `--scale`, `--ui`, `--crf`, `--name`,
+`--no-audio`, `--frame`). It needs the site served, Google Chrome and ffmpeg, and prints a JSON summary: files, sizes,
+frames, ms per frame, whether the score was muxed, the page's errors.
+
+- **How.** The page is opened with `?film-render` (plus `fps`, `sub`, `shutter`, `scale`, `ui`, `captions`). The
+  player (`FilmRender` in `client/lib/film-player.ts`) then opens the film at once, silent, sends no analytics, and
+  never moves by itself: `await window.__film.seek(chapter, seconds)` steps the film's own clock to that frame
+  (seconds from where the chapter's flight begins), draws it at the renderer's offline quality, and resolves when it
+  is on screen. `window.__film.plan` is the timeline: each chapter's `go`, `land` and `end` in seconds. Caption
+  animations run on the same clock. The script screenshots each frame as PNG and pipes it to both encoders.
+- **Sound.** The timeline is the one `scripts/film-audio-render.ts` renders the score to (first landing at 0.5 s,
+  later ones 1.25 s after the chapter before ends), so the script runs it and muxes its WAV when the chapters are the
+  whole film or its first few in order. Any other choice of chapters gives silent video.
+- **The poster.** `bun scripts/film-render.ts --frame 0,<s> --size 1600x900 --captions off --sub 16` writes one frame
+  as PNG. The home page's live poster starts 1.5 s before the first chapter's end (`PREVIEW_BACK`), so with a first
+  chapter of N seconds the matching still is `--frame 0,<N - 1>`. Convert it to `static/film/poster.jpg`
+  (`sips -s format jpeg -s formatOptions 82 <png> --out static/film/poster.jpg`).
+- **Without WebGPU.** When `static/film/trailer.mp4` exists (and, beside it, `trailer.webm`), the build names it on the
+  poster (`data-video`, `data-video-webm`; `gen/home.ts`). A browser without WebGPU then keeps the poster and plays
+  that video full screen when it is pressed (`playVideo` in `client/home.ts`), and the film offers "Watch it as a
+  video" when it cannot start. Without the file such a browser gets no poster, as before. Keep the file under about
+  12 MB: render at 1920x1080 and raise `--crf` or lower `--fps` until it is.
+
+## Analytics and experiments
+
+First-party only: no third-party script, the CSP stays `'self'`. A browser sending Global Privacy Control or Do Not
+Track sends nothing.
+
+- **Collected** (`client/lib/track.ts`, started by the page's script with `startTracking({ endpoint: '/blaze/e' })`):
+  `view` (path, viewport, dpr, color scheme, reduced motion, WebGPU, language, time zone, touch), `section` (first time
+  a `section[id]` or `[data-track-view]` element is 40% in view), `click` (elements with `data-track="<id>"`, links to
+  other hosts), `scroll` (25/50/75/100%), `engaged` (ms visible with input in the last 30 s), and whatever a page adds
+  with `track(name, props)` (the film's `film.play`, `film.chapter` with a numeric `index`, `film.end`; `film.video` and `film.video_close` when
+  the film is played as a video instead, with `why` and the seconds watched; `poster_hover`
+  once per page view when the film's poster is first hovered or focused, with `by`; `film_look` once per film view
+  when the pointer, a finger's drag or the phone's tilt first turns the camera, with `by` and the chapter). Each batch
+  carries random ids (visitor `bz.vid` in localStorage, session `bz.sid` per tab, page load), the first touch
+  (`bz.src`: referrer host, `utm_*`, `ref`, landing path, date) and this load's, and the served A/B meta tag.
+- **Stored** (`worker/events.ts`): `POST /e` takes at most 60 batches a minute per client (the `EVENTS_LIMIT` rate
+  limit binding, keyed by IP address, which is not stored; 429 past it), checks each batch strictly and writes one object to the R2 bucket
+  `blaze-site-events` (binding `EVENTS`), key `v1/YYYY-MM-DD/HH/<sid>-<seq>-<pv>.json` (UTC), with the time, the
+  country and colo, and a coarse browser/OS/mobile reading of the User-Agent. No IP address, no full User-Agent.
+- **Read**: `bun scripts/events.ts --day 2026-12-05 [--hour 14] [--raw]` fetches `GET /e/export` (the worker secret
+  `EVENTS_TOKEN` as a bearer token, kept in `/Volumes/Projects/api/blaze-site-events-token`, or `$EVENTS_TOKEN`) and
+  prints a markdown digest made to paste to an LLM: per audience and per arm the sessions, median engaged time,
+  sections reached, clicks, the film and the copy buttons, then sources, countries, devices and one line per session.
+  `--raw` prints the batches as ndjson. `--origin http://127.0.0.1:8787/blaze` reads a `wrangler dev`.
+- **Experiments** (`worker/experiments.ts`, applied by `worker/ab.ts`): for an HTML request of `/` the worker picks the
+  audience (`utm_source` or `ref`, else the Referer: `rust`, `x`, `hn`, `github`, `search`, `direct`, `other`; a
+  request from the site itself keeps the cookie's), keeps each experiment's arm in the first-party cookie `bz_ab`
+  (`hero=b&aud=rust`, 90 days, the only cookie), and rewrites the page with HTMLRewriter before it is sent, so nothing
+  flickers: an element `data-ab="<slot>"` gets the arm's HTML for that audience, and the head gets
+  `<meta name="bz-ab" content="hero=b;aud=rust">`. `/` is then `private, no-cache` with `Vary: Accept, Cookie` and an
+  ETag per variant. To add an experiment, add an entry (arms with weights, slots with each arm's HTML, a string or a
+  map by audience with `default`) and mark the element with `data-ab`. Reddit sends only its origin as the Referer,
+  so link to the site from r/rust with `?ref=rust` for those visitors to count as `rust`.
+
+The bucket was made once with `bunx wrangler r2 bucket create blaze-site-events`, the token with
+`printf %s "$TOKEN" | bunx wrangler secret put EVENTS_TOKEN`.
 
 ## Retired: comments, sign-in, presence and chat
 

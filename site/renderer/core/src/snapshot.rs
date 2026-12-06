@@ -20,21 +20,22 @@
 
 use std::collections::HashMap;
 
-use crate::cbor::{self, Cbor};
+use ipld_core::ipld::Ipld;
+
 use crate::world::{Entity, Scalar, Value, World};
 
 const BUILTIN: &str = "flecs.core.";
 
-fn field<'a>(m: &'a Cbor, k: &str) -> Option<&'a Cbor> {
+fn field<'a>(m: &'a Ipld, k: &str) -> Option<&'a Ipld> {
     match m {
-        Cbor::Map(m) => m.get(k),
+        Ipld::Map(m) => m.get(k),
         _ => None,
     }
 }
 
 /// `m` is a map whose keys are all in `allowed` (SPEC.md, "Versioning": readers are strict).
-fn keys(m: &Cbor, allowed: &[&str], what: &str) -> Result<(), String> {
-    let Cbor::Map(m) = m else { return Err(format!("snapshot: {what} is not a map")) };
+fn keys(m: &Ipld, allowed: &[&str], what: &str) -> Result<(), String> {
+    let Ipld::Map(m) = m else { return Err(format!("snapshot: {what} is not a map")) };
     match m.keys().find(|k| !allowed.contains(&k.as_str())) {
         Some(k) => Err(format!("snapshot: {what}: unknown key {k:?}")),
         None => Ok(()),
@@ -46,16 +47,16 @@ const ENTITY_KEYS: &[&str] =
     &["id", "name", "tags", "pairs", "components", "isa", "inherited", "path", "parent"];
 const COMPONENT_KEYS: &[&str] = &["hash", "value"];
 
-fn list(v: Option<&Cbor>) -> &[Cbor] {
+fn list(v: Option<&Ipld>) -> &[Ipld] {
     match v {
-        Some(Cbor::List(l)) => l,
+        Some(Ipld::List(l)) => l,
         _ => &[],
     }
 }
 
-fn string(v: Option<&Cbor>) -> Option<&str> {
+fn string(v: Option<&Ipld>) -> Option<&str> {
     match v {
-        Some(Cbor::String(s)) => Some(s),
+        Some(Ipld::String(s)) => Some(s),
         _ => None,
     }
 }
@@ -99,25 +100,25 @@ fn last_segment(path: &str) -> &str {
     path
 }
 
-fn scalar(v: &Cbor, at: &str) -> Result<Scalar, String> {
+fn scalar(v: &Ipld, at: &str) -> Result<Scalar, String> {
     Ok(match v {
-        Cbor::Null => Scalar::Null,
-        Cbor::Bool(b) => Scalar::Bool(*b),
-        Cbor::Integer(i) => Scalar::Int(
+        Ipld::Null => Scalar::Null,
+        Ipld::Bool(b) => Scalar::Bool(*b),
+        Ipld::Integer(i) => Scalar::Int(
             i64::try_from(*i).map_err(|_| format!("{at}: integer {i} does not fit i64"))?,
         ),
-        Cbor::Float(f) => Scalar::Float(*f),
-        Cbor::String(s) => Scalar::Str(s.clone()),
-        Cbor::Bytes(_) | Cbor::Tag(42, _) => {
+        Ipld::Float(f) => Scalar::Float(*f),
+        Ipld::String(s) => Scalar::Str(s.clone()),
+        Ipld::Bytes(_) | Ipld::Link(_) => {
             return Err(format!("{at}: bytes and blobs are not read by the renderer"));
         }
         _ => return Err(format!("{at}: only scalar fields are supported")),
     })
 }
 
-fn value(v: &Cbor, at: &str) -> Result<Value, String> {
+fn value(v: &Ipld, at: &str) -> Result<Value, String> {
     match v {
-        Cbor::Map(m) => {
+        Ipld::Map(m) => {
             m.iter().map(|(k, f)| Ok((k.clone(), scalar(f, &format!("{at}.{k}"))?))).collect()
         }
         _ => Err(format!("{at}: a component value is a struct")),
@@ -142,13 +143,14 @@ fn plain_path(path: &str) -> String {
 
 /// The world in a snapshot document (DAG-CBOR bytes).
 pub fn load(bytes: &[u8]) -> Result<World, String> {
-    let doc = cbor::decode(bytes).map_err(|e| format!("snapshot: not DAG-CBOR: {e}"))?;
+    let doc: Ipld = serde_ipld_dagcbor::from_slice(bytes)
+        .map_err(|e| format!("snapshot: not DAG-CBOR: {e}"))?;
     from_document(&doc)
 }
 
-pub fn from_document(doc: &Cbor) -> Result<World, String> {
+pub fn from_document(doc: &Ipld) -> Result<World, String> {
     match field(doc, "version") {
-        Some(Cbor::Integer(1)) => {}
+        Some(Ipld::Integer(1)) => {}
         v => return Err(format!("snapshot: version {v:?}, expected 1")),
     }
     keys(doc, DOCUMENT_KEYS, "the document")?;
@@ -162,14 +164,14 @@ pub fn from_document(doc: &Cbor) -> Result<World, String> {
         let p =
             string(field(e, "path")).ok_or_else(|| format!("snapshot: entity {i} has no path"))?;
         let p = plain_path(p);
-        if let Some(Cbor::Bytes(id)) = field(e, "id") {
+        if let Some(Ipld::Bytes(id)) = field(e, "id") {
             by_id.insert(id, p.clone());
         }
         order.insert(p.clone(), i);
         paths.push(p);
     }
-    let resolve = |r: &Cbor| -> Result<String, String> {
-        if let Some(Cbor::Bytes(id)) = field(r, "id") {
+    let resolve = |r: &Ipld| -> Result<String, String> {
+        if let Some(Ipld::Bytes(id)) = field(r, "id") {
             return by_id.get(id.as_slice()).cloned().ok_or_else(|| {
                 "refers to an entity outside the snapshot (pass every root)".into()
             });
@@ -182,7 +184,7 @@ pub fn from_document(doc: &Cbor) -> Result<World, String> {
         let path = &paths[i];
         let at = |m: String| format!("snapshot: {path}: {m}");
         let parent = match field(e, "parent") {
-            Some(Cbor::Integer(p)) => Some(
+            Some(Ipld::Integer(p)) => Some(
                 usize::try_from(*p)
                     .ok()
                     .filter(|p| *p < i)
@@ -214,7 +216,7 @@ pub fn from_document(doc: &Cbor) -> Result<World, String> {
         for (_, ts) in &mut ent.pairs {
             ts.sort_by_key(|t| order.get(t).copied().unwrap_or(usize::MAX));
         }
-        if let Some(Cbor::Map(cs)) = field(e, "components") {
+        if let Some(Ipld::Map(cs)) = field(e, "components") {
             for (k, c) in cs {
                 keys(c, COMPONENT_KEYS, &format!("{path}: component {k}"))?;
                 let v =

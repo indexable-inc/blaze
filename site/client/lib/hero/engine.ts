@@ -1,0 +1,587 @@
+/**
+ * The fire keeper's renderer: a small WebGPU rasteriser of its own (the film's is another thing, client/lib/film/).
+ *
+ * A frame is four passes: the sun's shadow map (depth only), the scene (the built mesh, the instanced plants, the
+ * fire cards; two colour targets and depth), `compose` (ink lines and ambient occlusion) and `present` (tilt-shift,
+ * paper grain, the shadow on the page, down to the canvas). The scene is drawn at `internal` size, up to twice the
+ * canvas each way, so edges and ink lines are filtered down and never stair-step. The background stays transparent:
+ * the model floats on the page.
+ *
+ * What moves is given per frame as a `Frame` (story.ts makes it): bone matrices, the fires' lights, which fires are
+ * lit. The model itself (`Model`, scene.ts) is uploaded once.
+ */
+import { type M4, type V3, cross, norm, ortho } from './math';
+import { STRIDE } from './mesh';
+import { COMPOSE, PRESENT, SCENE, SHADOW } from './shaders.wgsl';
+import type { Env, Weather } from './sky';
+
+/** A draw of one plant shape over a run of instances. */
+/** `low`: grass and stems, which are left out of the mirror image the water shows (they are too low to be in it). */
+export type PlantDraw = { first: number; count: number; inst: number; n: number; shadow: boolean; hidden?: boolean; low?: boolean; name?: string };
+export type Model = {
+	vertices: Uint8Array;
+	indices: Uint32Array;
+	/** Plant shapes: 4 floats a vertex (x, y, z, root-to-tip). */
+	plantVerts: Float32Array;
+	/** 12 floats an instance: position, scale; yaw, pitch, phase, kind; colour, wind. */
+	plantInst: Float32Array;
+	plantDraws: PlantDraw[];
+	/** Cards that never change (12 floats each, as `CIn` in the shader). */
+	cards: Float32Array;
+	/** The picture atlas, drawn once. */
+	atlas: HTMLCanvasElement | OffscreenCanvas;
+	/** What the sun's shadow map must cover. */
+	centre: V3;
+	radius: number;
+	/** The roof map (world.ts ROOF): a height for each cell, 0 under open sky. Rain in the air is not drawn under a roof. */
+	roof?: Float32Array;
+	/** The firebox door: the air above it shimmers when the fire is up. */
+	fire: V3;
+	/** Whether standing water mirrors the scene (off on phones): the scene is then drawn a second time, turned over. */
+	mirror: boolean;
+	/** The leaves whose dumped water is followed as a drop (plants.ts): for scripts that want to look at one. */
+	drippers?: { p: [number, number, number]; key: number; open: number; ivy?: boolean }[];
+	/** The height standing water lies at (the flagstones' top): the plane the mirror image is taken about. */
+	water: number;
+	/** Places on that plane (x, z) round all that can show the mirror image now, given how full the hollows are and whether the stone is wet: the image is drawn only inside their box on the picture. */
+	mirrored: (pool: number, wet: number) => [number, number][];
+};
+export type LightSpec = { pos: V3; radius: number; col: V3 };
+export type Frame = {
+	time: number;
+	/** Superseded by `Env` (sky.ts), which the engine reads: story.ts may stop filling it. */
+	sky?: { sun: V3; up: V3; down: V3 };
+	bones: M4[];
+	lights: LightSpec[];
+	/** Up to 16 fires and lamps, 0 dark to 1 burning. */
+	lit: number[];
+	/** Where something has stepped in standing water, at most six: x, z, when (the smooth clock, seconds), how hard (0..1). Rings spread from each. */
+	rings?: [number, number, number, number][];
+	/** The two who walk about, for the shadows they throw in the firebox's light: x, z, half their width, their top (y). At most two. */
+	walkers?: [number, number, number, number][];
+	/** The terminal: lines scrolled so far, and how much of the last line is typed (0..1). */
+	scroll: number;
+	typed: number;
+	/** Wind strength (1 is a breeze) and the pointer on the ground with its push. */
+	wind: number;
+	pointer: V3;
+	push: number;
+	/** Cards that move this frame (the spark on the cable), 12 floats each. */
+	cards: Float32Array;
+	/** The weather of this frame (sky.ts): mount.ts sets it after the story has made the frame, for whoever reads frames. */
+	weather?: Weather;
+};
+/** The view: an orthographic camera looking at `centre` from `yaw` and `pitch`, `halfH` world units to the top. */
+export type View = {
+	/**
+	 * The quiet side, where the page's words lie over the picture: it is 1 where `a * u + b * v` (u, v: the place on the
+	 * picture, 0..1 from its left and top) is past `to`, 0 before `from`: [a, b, from, to]. There the wood stands in deep
+	 * shade, nothing is bright and little moves.
+	 */
+	quiet?: [number, number, number, number];
+	centre: V3;
+	halfH: number;
+	yaw: number;
+	pitch: number;
+	/** The side of an art pixel in device pixels; then how far the finished picture is slid left and up when it is enlarged, in device pixels (the part of the camera's move that is less than an art pixel). */
+	shadow: [number, number, number, number];
+	/** Where the camera stands on the world's art-pixel grid, right and down, each mod 4: the dither is laid by it, so it stays on the things and not on the glass. */
+	grid?: [number, number];
+};
+
+const U = { viewProj: 0, sunProj: 16, camRight: 32, camUp: 36, camFwd: 40, camPos: 44, sunDir: 48, sunCol: 52, skyCol: 56, gndCol: 60, wind: 64, ptr: 68, res: 72, misc: 76, shade: 80, hover: 84, hoverR: 88, fire: 92, wx: 96, wx2: 100, lit: 104, lights: 120, rings: 216, walk: 240, bones: 248, roof: 1016, quiet: 1544 } as const;
+const U_FLOATS = 1548;
+const MAX_BONES = 48;
+const MAX_LIGHTS = 12;
+const SHADOW_SIZE = 2048;
+const MAX_DYN_CARDS = 64;
+const DEPTH_RANGE = 40;
+
+/** To the sun: low, from the front left, so the faces toward the left of the picture are in gold. */
+/** Where the sun stands in the afternoon: what the wood's unseen crowns and the leaves' baked shading are laid out for. */
+export const SUN: V3 = norm([-0.62, 0.66, 0.42]);
+
+export function cameraAxes(yaw: number, pitch: number): { right: V3; up: V3; fwd: V3 } {
+	const fwd: V3 = [-Math.cos(pitch) * Math.sin(yaw), -Math.sin(pitch), -Math.cos(pitch) * Math.cos(yaw)];
+	const right = norm(cross(fwd, [0, 1, 0]));
+	const up = cross(right, fwd);
+	return { right, up, fwd };
+}
+
+export class Engine {
+	private uni = new Float32Array(U_FLOATS);
+	private uBuf: GPUBuffer;
+	/** The same block with the mirror's flag set, for the pass that draws the scene as the water mirrors it. */
+	private uBufM: GPUBuffer;
+	private g0M: GPUBindGroup;
+	private mirCol: GPUTexture | null = null;
+	private mirMark: GPUTexture | null = null;
+	private mirDepth: GPUTexture | null = null;
+	private vBuf: GPUBuffer;
+	private iBuf: GPUBuffer;
+	private pvBuf: GPUBuffer;
+	private piBuf: GPUBuffer;
+	private quadBuf: GPUBuffer;
+	private cardBuf: GPUBuffer;
+	private dynBuf: GPUBuffer;
+	private nCards: number;
+	private shadowTex: GPUTexture;
+	private atlasTex: GPUTexture;
+	private col: GPUTexture | null = null;
+	private mark: GPUTexture | null = null;
+	private depth: GPUTexture | null = null;
+	private comp: GPUTexture | null = null;
+	private g0: GPUBindGroup;
+	private gScene: GPUBindGroup;
+	private gCompose: GPUBindGroup | null = null;
+	private gPresent: GPUBindGroup | null = null;
+	private iw = 0;
+	private ih = 0;
+	private sunProj: M4;
+	private query: GPUQuerySet | null = null;
+	private queryBuf: GPUBuffer | null = null;
+	private queryRead: GPUBuffer | null = null;
+	private reading = false;
+	/** GPU milliseconds of the last frames measured (only where the browser gives timestamps). */
+	gpuMs: number[] = [];
+	lost = false;
+
+	private constructor(
+		private device: GPUDevice,
+		private ctx: GPUCanvasContext,
+		private model: Model,
+		private pipes: Pipes,
+		timing: boolean,
+	) {
+		const d = device;
+		const B = GPUBufferUsage;
+		this.uBuf = d.createBuffer({ size: U_FLOATS * 4, usage: B.UNIFORM | B.COPY_DST });
+		this.uBufM = d.createBuffer({ size: U_FLOATS * 4, usage: B.UNIFORM | B.COPY_DST });
+		const mk = (data: ArrayBufferView, usage: number) => {
+			const b = d.createBuffer({ size: Math.max(16, Math.ceil(data.byteLength / 4) * 4), usage: usage | B.COPY_DST });
+			d.queue.writeBuffer(b, 0, data.buffer, data.byteOffset, data.byteLength);
+			return b;
+		};
+		this.vBuf = mk(model.vertices, B.VERTEX);
+		this.iBuf = mk(model.indices, B.INDEX);
+		this.pvBuf = mk(model.plantVerts, B.VERTEX);
+		this.piBuf = mk(model.plantInst, B.VERTEX);
+		this.quadBuf = mk(new Float32Array([-1, -1, 1, -1, 1, 1, -1, -1, 1, 1, -1, 1]), B.VERTEX);
+		this.cardBuf = mk(model.cards, B.VERTEX);
+		this.nCards = model.cards.length / 12;
+		this.dynBuf = d.createBuffer({ size: MAX_DYN_CARDS * 48, usage: B.VERTEX | B.COPY_DST });
+		const T = GPUTextureUsage;
+		this.shadowTex = d.createTexture({ size: [SHADOW_SIZE, SHADOW_SIZE], format: 'depth32float', usage: T.RENDER_ATTACHMENT | T.TEXTURE_BINDING });
+		const aw = model.atlas.width;
+		const ah = model.atlas.height;
+		this.atlasTex = d.createTexture({ size: [aw, ah], format: 'rgba8unorm', usage: T.TEXTURE_BINDING | T.COPY_DST | T.RENDER_ATTACHMENT });
+		d.queue.copyExternalImageToTexture({ source: model.atlas }, { texture: this.atlasTex }, [aw, ah]);
+		this.g0 = d.createBindGroup({ layout: pipes.l0, entries: [{ binding: 0, resource: { buffer: this.uBuf } }] });
+		this.g0M = d.createBindGroup({ layout: pipes.l0, entries: [{ binding: 0, resource: { buffer: this.uBufM } }] });
+		this.gScene = d.createBindGroup({
+			layout: pipes.lScene,
+			entries: [
+				{ binding: 0, resource: this.shadowTex.createView() },
+				{ binding: 1, resource: d.createSampler({ compare: 'less', magFilter: 'linear', minFilter: 'linear' }) },
+				{ binding: 2, resource: this.atlasTex.createView() },
+				{ binding: 3, resource: d.createSampler({ magFilter: 'linear', minFilter: 'linear' }) },
+			],
+		});
+		this.sunProj = this.fitSun(SUN);
+		if (timing && d.features.has('timestamp-query')) {
+			this.query = d.createQuerySet({ type: 'timestamp', count: 2 });
+			this.queryBuf = d.createBuffer({ size: 16, usage: B.QUERY_RESOLVE | B.COPY_SRC });
+			this.queryRead = d.createBuffer({ size: 16, usage: B.MAP_READ | B.COPY_DST });
+		}
+		device.lost.then(() => {
+			this.lost = true;
+		});
+	}
+
+	/** A renderer on `canvas` for `model`, or the reason there is none. */
+	static async create(canvas: HTMLCanvasElement, model: Model, timing = false): Promise<Engine | string> {
+		if (!('gpu' in navigator) || !navigator.gpu) return 'no WebGPU';
+		const adapter = await navigator.gpu.requestAdapter({ powerPreference: 'high-performance' }).catch(() => null);
+		if (!adapter) return 'no WebGPU adapter';
+		const wantTime = timing && adapter.features.has('timestamp-query');
+		const device = await adapter.requestDevice({ requiredFeatures: wantTime ? ['timestamp-query'] : [] }).catch(() => null);
+		if (!device) return 'no WebGPU device';
+		const ctx = canvas.getContext('webgpu');
+		if (!ctx) return 'no WebGPU canvas';
+		const format = navigator.gpu.getPreferredCanvasFormat();
+		ctx.configure({ device, format, alphaMode: 'premultiplied' });
+		device.pushErrorScope('validation');
+		const pipes = await pipelines(device, format);
+		const engine = new Engine(device, ctx, model, pipes, timing);
+		const err = await device.popErrorScope();
+		if (err) {
+			console.error('hero: pipeline error', err.message);
+			device.destroy();
+			return `WebGPU error: ${err.message}`;
+		}
+		return engine;
+	}
+
+	/** The internal targets, at `w` x `h`. */
+	private targets(w: number, h: number) {
+		if (w === this.iw && h === this.ih) return;
+		const d = this.device;
+		for (const t of [this.col, this.mark, this.depth, this.comp, this.mirCol, this.mirMark, this.mirDepth]) t?.destroy();
+		const T = GPUTextureUsage;
+		const mk = (format: GPUTextureFormat) => d.createTexture({ size: [w, h], format, usage: T.RENDER_ATTACHMENT | T.TEXTURE_BINDING });
+		this.col = mk('rgba8unorm');
+		this.mark = mk('rgba8unorm');
+		this.depth = mk('depth32float');
+		this.comp = mk('rgba8unorm');
+		// The mirror image: the same size, so a pixel of it is a pixel of the water.
+		this.mirCol = mk('rgba8unorm');
+		this.mirMark = mk('rgba8unorm');
+		this.mirDepth = mk('depth32float');
+		this.iw = w;
+		this.ih = h;
+		this.gCompose = d.createBindGroup({
+			layout: this.pipes.lCompose,
+			entries: [
+				{ binding: 0, resource: this.col.createView() },
+				{ binding: 1, resource: this.mark.createView() },
+				{ binding: 2, resource: this.depth.createView() },
+				{ binding: 3, resource: this.mirCol.createView() },
+			],
+		});
+		this.gPresent = d.createBindGroup({
+			layout: this.pipes.lPresent,
+			entries: [
+				{ binding: 0, resource: this.comp.createView() },
+				{ binding: 1, resource: d.createSampler({ magFilter: 'nearest', minFilter: 'nearest' }) },
+			],
+		});
+	}
+
+	/** The light's view of the model, for the shadow map: worked out again only when the light has moved. */
+	private fitSun(sun: V3): M4 {
+		const sf: V3 = [-sun[0], -sun[1], -sun[2]];
+		const sr = norm(cross(sf, [0, 1, 0]));
+		const su = cross(sr, sf);
+		const { centre, radius } = this.model;
+		return ortho(centre, sr, su, sf, radius, radius, radius * 1.6);
+	}
+
+	/**
+	 * Draws one frame into the canvas at its current size. `f` is what the story moves, `env` the hour and weather. `internal`: the size the scene is drawn at before it is
+	 * filtered down (the canvas's own size, or more).
+	 */
+	render(view: View, f: Frame, env: Env, internal: [number, number]) {
+		if (this.lost) return;
+		const d = this.device;
+		const [iw, ih] = internal;
+		this.targets(iw, ih);
+		const u = this.uni;
+		const { right, up, fwd } = cameraAxes(view.yaw, view.pitch);
+		const halfW = (view.halfH * iw) / ih;
+		u.set(ortho(view.centre, right, up, fwd, halfW, view.halfH, DEPTH_RANGE), U.viewProj);
+		this.sunProj = this.fitSun(env.sun);
+		u.set(this.sunProj, U.sunProj);
+		u.set([...right, (2 * view.halfH) / ih], U.camRight);
+		u.set([...up, view.grid?.[0] ?? 0], U.camUp);
+		u.set([...fwd, DEPTH_RANGE], U.camFwd);
+		u.set([...view.centre, view.grid?.[1] ?? 0], U.camPos);
+		u.set([...env.sun, f.time], U.sunDir);
+		u.set([...env.sunCol, 0], U.sunCol);
+		u.set([...env.up, 0], U.skyCol);
+		u.set([...env.down, this.model.water], U.gndCol);
+		const w = env.weather;
+		u.set([w.windDir[0], w.windDir[1], f.wind * w.wind, env.sway], U.wind);
+		u.set([w.rain, w.wet, w.pool, Math.min(1, w.fog + 0.5 * w.mist)], U.wx);
+		// (Two of the pad's hollows never dry, so there is always water to mirror in.)
+		// The mirror image costs a second pass: it is drawn only while the stone is wet, and eased in (wx2.w) from the
+		// plain water (sky and lamps) the two hollows that never dry show in fair weather.
+		const wetness = Math.max(w.wet, w.pool, w.rain);
+		const fade = this.model.mirror ? Math.min(1, Math.max(0, (wetness - 0.02) / 0.25)) : 0;
+		const mirror = fade > 0;
+		u.set([w.mist, env.cloudTravel, w.cloud, fade], U.wx2);
+		u.set([f.pointer[0], f.pointer[1], f.pointer[2], f.push], U.ptr);
+		u.set([iw, ih, 1 / iw, 1 / ih], U.res);
+		u.set(view.quiet ?? [0, 0, 1, 2], U.quiet);
+		u.set([f.scroll, f.typed, (2 * this.model.radius) / SHADOW_SIZE, 0.5], U.misc);
+		u.set([view.shadow[0], env.shafts, view.shadow[1], view.shadow[2]], U.shade);
+		const h = env.hover;
+		u.set(h ? [...h.at, 1] : [0, 0, 0, 0], U.hover);
+		u.set(h ? [...h.half, 0] : [0, 0, 0, 0], U.hoverR);
+		u[U.hoverR + 3] = w.petals;
+		u.set([...this.model.fire, 0], U.fire);
+		if (this.model.roof) u.set(this.model.roof, U.roof);
+		for (let i = 0; i < 16; i++) u[U.lit + i] = f.lit[i] ?? 0;
+		for (let i = 0; i < 6; i++) u.set(f.rings?.[i] ?? [0, 0, 0, 0], U.rings + i * 4);
+		for (let i = 0; i < 2; i++) u.set(f.walkers?.[i] ?? [0, 0, 0, -100], U.walk + i * 4);
+		for (let i = 0; i < MAX_LIGHTS; i++) {
+			const L = f.lights[i];
+			const o = U.lights + i * 8;
+			if (L) {
+				u.set([L.pos[0], L.pos[1], L.pos[2], L.radius, L.col[0], L.col[1], L.col[2], 0], o);
+			} else u.set([0, -100, 0, 0.001, 0, 0, 0, 0], o);
+		}
+		for (let i = 0; i < MAX_BONES; i++) {
+			const b = f.bones[i];
+			if (b) u.set(b, U.bones + i * 16);
+			else u.set([1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1], U.bones + i * 16);
+		}
+		d.queue.writeBuffer(this.uBuf, 0, u);
+		if (mirror) {
+			u[U.fire + 3] = 1;
+			d.queue.writeBuffer(this.uBufM, 0, u);
+			u[U.fire + 3] = 0;
+		}
+		const nDyn = Math.min(MAX_DYN_CARDS, f.cards.length / 12);
+		if (nDyn > 0) d.queue.writeBuffer(this.dynBuf, 0, f.cards.buffer, f.cards.byteOffset, nDyn * 48);
+
+		const enc = d.createCommandEncoder();
+		const p = this.pipes;
+		const m = this.model;
+		const timed = this.query && !this.reading;
+		{
+			const pass = enc.beginRenderPass({
+				colorAttachments: [],
+				depthStencilAttachment: { view: this.shadowTex.createView(), depthClearValue: 1, depthLoadOp: 'clear', depthStoreOp: 'store' },
+				...(timed ? { timestampWrites: { querySet: this.query!, beginningOfPassWriteIndex: 0 } } : {}),
+			});
+			pass.setBindGroup(0, this.g0);
+			pass.setPipeline(p.shadowSolid);
+			pass.setVertexBuffer(0, this.vBuf);
+			pass.setIndexBuffer(this.iBuf, 'uint32');
+			pass.drawIndexed(m.indices.length);
+			pass.setPipeline(p.shadowPlant);
+			pass.setVertexBuffer(0, this.pvBuf);
+			pass.setVertexBuffer(1, this.piBuf);
+			for (const dr of m.plantDraws) if (dr.shadow && dr.n > 0) pass.draw(dr.count, dr.n, dr.first, dr.inst);
+			pass.end();
+		}
+		if (mirror) {
+			// The scene as the water mirrors it: the same draws with the world turned over about the water's plane
+			// (the shaders do it, `clipOf`), into its own targets. No grass; the shadow map is the one just drawn.
+			// Only the part of the picture where water or wet stone can show it is drawn.
+			let x0 = iw, y0 = ih, x1 = 0, y1 = 0;
+			const vp = u.subarray(U.viewProj, U.viewProj + 16);
+			for (const [x, z] of m.mirrored(w.pool, w.wet)) {
+				const cx = vp[0] * x + vp[4] * m.water + vp[8] * z + vp[12];
+				const cy = vp[1] * x + vp[5] * m.water + vp[9] * z + vp[13];
+				const px = (cx * 0.5 + 0.5) * iw;
+				const py = (0.5 - cy * 0.5) * ih;
+				x0 = Math.min(x0, px); x1 = Math.max(x1, px); y0 = Math.min(y0, py); y1 = Math.max(y1, py);
+			}
+			x0 = Math.max(0, Math.floor(x0) - 6); y0 = Math.max(0, Math.floor(y0) - 6);
+			x1 = Math.min(iw, Math.ceil(x1) + 6); y1 = Math.min(ih, Math.ceil(y1) + 6);
+			const pass = enc.beginRenderPass({
+				colorAttachments: [
+					{ view: this.mirCol!.createView(), clearValue: [0, 0, 0, 0], loadOp: 'clear', storeOp: 'store' },
+					{ view: this.mirMark!.createView(), clearValue: [0.5, 0.5, 0, 0], loadOp: 'clear', storeOp: 'discard' },
+				],
+				depthStencilAttachment: { view: this.mirDepth!.createView(), depthClearValue: 1, depthLoadOp: 'clear', depthStoreOp: 'discard' },
+			});
+			pass.setScissorRect(x0, y0, Math.max(1, x1 - x0), Math.max(1, y1 - y0));
+			pass.setBindGroup(0, this.g0M);
+			pass.setBindGroup(1, this.gScene);
+			pass.setPipeline(p.solid);
+			pass.setVertexBuffer(0, this.vBuf);
+			pass.setIndexBuffer(this.iBuf, 'uint32');
+			pass.drawIndexed(m.indices.length);
+			pass.setPipeline(p.plant);
+			pass.setVertexBuffer(0, this.pvBuf);
+			pass.setVertexBuffer(1, this.piBuf);
+			for (const dr of m.plantDraws) if (dr.n > 0 && !dr.hidden && !dr.low) pass.draw(dr.count, dr.n, dr.first, dr.inst);
+			pass.setPipeline(p.card);
+			pass.setVertexBuffer(0, this.quadBuf);
+			if (this.nCards > 0) {
+				pass.setVertexBuffer(1, this.cardBuf);
+				pass.draw(6, this.nCards);
+			}
+			if (nDyn > 0) {
+				pass.setVertexBuffer(1, this.dynBuf);
+				pass.draw(6, nDyn);
+			}
+			pass.end();
+		}
+		{
+			const pass = enc.beginRenderPass({
+				colorAttachments: [
+					{ view: this.col!.createView(), clearValue: [0.09, 0.19, 0.17, 1], loadOp: 'clear', storeOp: 'store' },
+					{ view: this.mark!.createView(), clearValue: [0.5, 0.5, 0, 0], loadOp: 'clear', storeOp: 'store' },
+				],
+				depthStencilAttachment: { view: this.depth!.createView(), depthClearValue: 1, depthLoadOp: 'clear', depthStoreOp: 'store' },
+			});
+			pass.setBindGroup(0, this.g0);
+			pass.setBindGroup(1, this.gScene);
+			pass.setPipeline(p.solid);
+			pass.setVertexBuffer(0, this.vBuf);
+			pass.setIndexBuffer(this.iBuf, 'uint32');
+			pass.drawIndexed(m.indices.length);
+			pass.setPipeline(p.plant);
+			pass.setVertexBuffer(0, this.pvBuf);
+			pass.setVertexBuffer(1, this.piBuf);
+			for (const dr of m.plantDraws) if (dr.n > 0 && !dr.hidden) pass.draw(dr.count, dr.n, dr.first, dr.inst);
+			pass.setPipeline(p.card);
+			pass.setVertexBuffer(0, this.quadBuf);
+			if (this.nCards > 0) {
+				pass.setVertexBuffer(1, this.cardBuf);
+				pass.draw(6, this.nCards);
+			}
+			if (nDyn > 0) {
+				pass.setVertexBuffer(1, this.dynBuf);
+				pass.draw(6, nDyn);
+			}
+			pass.end();
+		}
+		{
+			const pass = enc.beginRenderPass({ colorAttachments: [{ view: this.comp!.createView(), clearValue: [0, 0, 0, 0], loadOp: 'clear', storeOp: 'store' }] });
+			pass.setPipeline(p.compose);
+			pass.setBindGroup(0, this.g0);
+			pass.setBindGroup(1, this.gCompose!);
+			pass.draw(3);
+			pass.end();
+		}
+		{
+			const pass = enc.beginRenderPass({
+				colorAttachments: [{ view: this.ctx.getCurrentTexture().createView(), clearValue: [0, 0, 0, 0], loadOp: 'clear', storeOp: 'store' }],
+				...(timed ? { timestampWrites: { querySet: this.query!, endOfPassWriteIndex: 1 } } : {}),
+			});
+			pass.setPipeline(p.present);
+			pass.setBindGroup(0, this.g0);
+			pass.setBindGroup(1, this.gPresent!);
+			pass.draw(3);
+			pass.end();
+		}
+		if (timed) {
+			enc.resolveQuerySet(this.query!, 0, 2, this.queryBuf!, 0);
+			enc.copyBufferToBuffer(this.queryBuf!, 0, this.queryRead!, 0, 16);
+		}
+		d.queue.submit([enc.finish()]);
+		if (timed) {
+			this.reading = true;
+			const rb = this.queryRead!;
+			rb.mapAsync(GPUMapMode.READ).then(
+				() => {
+					const t = new BigInt64Array(rb.getMappedRange());
+					const ms = Number(t[1] - t[0]) / 1e6;
+					rb.unmap();
+					if (ms > 0 && ms < 1000) {
+						this.gpuMs.push(ms);
+						if (this.gpuMs.length > 240) this.gpuMs.shift();
+					}
+					this.reading = false;
+				},
+				() => {
+					this.reading = false;
+				},
+			);
+		}
+	}
+
+	/** Resolves when everything submitted so far has been drawn. */
+	async done(): Promise<void> {
+		await this.device.queue.onSubmittedWorkDone();
+	}
+
+	destroy() {
+		this.lost = true;
+		for (const t of [this.col, this.mark, this.depth, this.comp, this.shadowTex, this.atlasTex]) t?.destroy();
+		this.device.destroy();
+	}
+}
+
+type Pipes = Awaited<ReturnType<typeof pipelines>>;
+
+async function pipelines(d: GPUDevice, format: GPUTextureFormat) {
+	const VF = GPUShaderStage.VERTEX | GPUShaderStage.FRAGMENT;
+	const l0 = d.createBindGroupLayout({ entries: [{ binding: 0, visibility: VF, buffer: { type: 'uniform' } }] });
+	const lScene = d.createBindGroupLayout({
+		entries: [
+			{ binding: 0, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: 'depth' } },
+			{ binding: 1, visibility: GPUShaderStage.FRAGMENT, sampler: { type: 'comparison' } },
+			{ binding: 2, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: 'float' } },
+			{ binding: 3, visibility: GPUShaderStage.FRAGMENT, sampler: { type: 'filtering' } },
+		],
+	});
+	const lCompose = d.createBindGroupLayout({
+		entries: [
+			{ binding: 0, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: 'float' } },
+			{ binding: 1, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: 'float' } },
+			{ binding: 2, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: 'depth' } },
+			{ binding: 3, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: 'float' } },
+		],
+	});
+	const lPresent = d.createBindGroupLayout({
+		entries: [
+			{ binding: 0, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: 'float' } },
+			{ binding: 1, visibility: GPUShaderStage.FRAGMENT, sampler: { type: 'filtering' } },
+		],
+	});
+	const mod = async (label: string, code: string) => {
+		const m = d.createShaderModule({ label, code });
+		const info = await m.getCompilationInfo();
+		for (const msg of info.messages) if (msg.type === 'error') console.error(`hero: ${label}:${msg.lineNum}:${msg.linePos} ${msg.message}`);
+		return m;
+	};
+	const [shadow, scene, compose, present] = await Promise.all([mod('shadow', SHADOW), mod('scene', SCENE), mod('compose', COMPOSE), mod('present', PRESENT)]);
+	const solidBuf: GPUVertexBufferLayout = {
+		arrayStride: STRIDE,
+		attributes: [
+			{ shaderLocation: 0, offset: 0, format: 'float32x3' },
+			{ shaderLocation: 1, offset: 12, format: 'snorm8x4' },
+			{ shaderLocation: 2, offset: 16, format: 'unorm8x4' },
+			{ shaderLocation: 3, offset: 20, format: 'uint8x4' },
+			{ shaderLocation: 4, offset: 24, format: 'float32x2' },
+		],
+	};
+	const inst = (first: number): GPUVertexBufferLayout => ({
+		arrayStride: 48,
+		stepMode: 'instance',
+		attributes: [
+			{ shaderLocation: first, offset: 0, format: 'float32x4' },
+			{ shaderLocation: first + 1, offset: 16, format: 'float32x4' },
+			{ shaderLocation: first + 2, offset: 32, format: 'float32x4' },
+		],
+	});
+	const plantBufs: GPUVertexBufferLayout[] = [{ arrayStride: 16, attributes: [{ shaderLocation: 0, offset: 0, format: 'float32x4' }] }, inst(1)];
+	const cardBufs: GPUVertexBufferLayout[] = [{ arrayStride: 8, attributes: [{ shaderLocation: 0, offset: 0, format: 'float32x2' }] }, inst(1)];
+	const shadowLayout = d.createPipelineLayout({ bindGroupLayouts: [l0] });
+	const sceneLayout = d.createPipelineLayout({ bindGroupLayouts: [l0, lScene] });
+	const depthShadow: GPUDepthStencilState = { format: 'depth32float', depthWriteEnabled: true, depthCompare: 'less', depthBias: 2, depthBiasSlopeScale: 2 };
+	const depthScene: GPUDepthStencilState = { format: 'depth32float', depthWriteEnabled: true, depthCompare: 'less' };
+	const targets: GPUColorTargetState[] = [{ format: 'rgba8unorm' }, { format: 'rgba8unorm' }];
+	const make = (desc: GPURenderPipelineDescriptor) => d.createRenderPipelineAsync(desc);
+	const [shadowSolid, shadowPlant, solid, plant, card, composeP, presentP] = await Promise.all([
+		make({ layout: shadowLayout, vertex: { module: shadow, entryPoint: 'solid', buffers: [solidBuf] }, primitive: { cullMode: 'none' }, depthStencil: depthShadow }),
+		make({ layout: shadowLayout, vertex: { module: shadow, entryPoint: 'plantV', buffers: plantBufs }, primitive: { cullMode: 'none' }, depthStencil: depthShadow }),
+		make({
+			layout: sceneLayout,
+			vertex: { module: scene, entryPoint: 'solidV', buffers: [solidBuf] },
+			fragment: { module: scene, entryPoint: 'solidF', targets },
+			primitive: { cullMode: 'none' },
+			depthStencil: depthScene,
+		}),
+		make({
+			layout: sceneLayout,
+			vertex: { module: scene, entryPoint: 'plantV', buffers: plantBufs },
+			fragment: { module: scene, entryPoint: 'plantF', targets },
+			primitive: { cullMode: 'none' },
+			depthStencil: depthScene,
+		}),
+		make({
+			layout: sceneLayout,
+			vertex: { module: scene, entryPoint: 'cardV', buffers: cardBufs },
+			fragment: { module: scene, entryPoint: 'cardF', targets },
+			primitive: { cullMode: 'none' },
+			depthStencil: depthScene,
+		}),
+		make({
+			layout: d.createPipelineLayout({ bindGroupLayouts: [l0, lCompose] }),
+			vertex: { module: compose, entryPoint: 'fullV' },
+			fragment: { module: compose, entryPoint: 'composeF', targets: [{ format: 'rgba8unorm' }] },
+		}),
+		make({
+			layout: d.createPipelineLayout({ bindGroupLayouts: [l0, lPresent] }),
+			vertex: { module: present, entryPoint: 'fullV' },
+			fragment: { module: present, entryPoint: 'presentF', targets: [{ format }] },
+		}),
+	]);
+	return { l0, lScene, lCompose, lPresent, shadowSolid, shadowPlant, solid, plant, card, compose: composeP, present: presentP };
+}
