@@ -3,16 +3,22 @@
  * takes it, and why no palm came earlier. Seeds in parallel (worker threads), one heavy slot.
  *
  *   bun scripts/hero-palm-check.ts [seeds=1-5] [to=1800]
+ *   bun scripts/hero-palm-check.ts --why <seed> [to=1800]
  *
  * Each seed prints its first palm and the crumb taken, then the seconds from `CRUMB.first` to that palm by the reason
  * the robot gives (`Robot.palmNo`, behave.ts `PalmNo`: busy, night, rain, fox, late, gap, tit, way), or `walk` (a
  * walk to a palm cut short, and the `CRUMB.retry` after it), or `held` (it would, and `Sim.direct` did not ask: a
  * beat of the works, say). Fails if a seed has no palm by `to`, or none before `soon` seconds on all but one, or
- * the crumb was taken on fewer than all but one, or not on the first seed.
+ * the crumb was not taken on any seed (the tit comes to every crumb it may: `Sim.palmTitBy`).
+ *
+ * `--why <seed>`: that seed's first palm, the plan (`RobotSpell.plan`: where `Robot.palmAt` planned the crumb and when
+ * the tit could come) beside what the tit's check sees every half second while it is out (`Sim.trustNo`, the palm as it
+ * is, `Sim.palmVisit`, how far from the plan, the tit about, its way down there, `robotVisitFlight`, and the spell's end).
  */
 // (engine.ts first: world.ts and shaders.wgsl.ts import each other through it.)
 import '../client/lib/hero/engine';
 import { CRUMB, type PalmNo, Sim, type TrustNo } from '../client/lib/hero/behave';
+import { birdAbout, robotVisitFlight } from '../client/lib/hero/birds';
 import { layWorld } from '../client/lib/hero/scene';
 import { weatherAt } from '../client/lib/hero/sky';
 import { REST } from '../client/lib/hero/story';
@@ -64,6 +70,46 @@ function firstPalm(seed: number, to: number): Row {
 	return row;
 }
 
+/** `--why`: the first palm on `seed`, its plan, then what the tit's check sees each half second till it is taken or put away. */
+function whyPalm(seed: number, to: number) {
+	layWorld();
+	const sim = new Sim(seed);
+	const f = (v: readonly number[]) => `(${v.map((x) => x.toFixed(2)).join(', ')})`;
+	let next = 0;
+	let begun = false;
+	while (sim.time < to) {
+		sim.step({ ...REST, weather: weatherAt(sim.time, { seed, origin: 0 }) });
+		const s = sim.robotSpell;
+		if (s?.kind !== 'palm') {
+			if (begun) break;
+			continue;
+		}
+		const t = sim.time;
+		if (!begun) {
+			begun = true;
+			const m = sim.robot.mover;
+			console.log(`seed ${seed}: palm at ${t.toFixed(1)} s, the robot at ${f([m.x, m.z])}; out ${s.from.toFixed(1)} to ${s.to.toFixed(1)} s`);
+			console.log(s.plan ? `  plan: the crumb at ${f(s.plan.at)}, the tit could come at ${s.plan.tit.toFixed(1)} s` : '  plan: none (asked for)');
+		}
+		if (t < next) continue;
+		next = t + 0.5;
+		const v = sim.palmVisit();
+		const way = v ? robotVisitFlight(1, t, sim.wx.wetAt, sim.birdMoves, v.at, v.yaw, (p, room) => sim.visitRoom(p, room, true)) : null;
+		const off = v && s.plan ? Math.hypot(v.at[0] - s.plan.at[0], v.at[1] - s.plan.at[1], v.at[2] - s.plan.at[2]).toFixed(2) + ' m off plan' : '';
+		const said = sim.crumbTaken === s ? 'taken' : sim.trust ? 'coming' : (sim.trustNo ?? '-');
+		console.log(`  ${t.toFixed(1)}  tit: ${said.padEnd(7)} palm ${v ? f(v.at) + ' ' + off : 'not out'}  about ${birdAbout(1, t, 0, sim.wx.wetAt, sim.birdMoves) ? 'yes' : 'no '}  way down ${way === null ? 'none' : way.toFixed(2) + ' s'}  out to ${s.to.toFixed(1)}`);
+		if (sim.crumbTaken === s) break;
+	}
+	if (!begun) console.log(`seed ${seed}: no palm by ${to} s`);
+}
+
+const whyAt = process.argv.indexOf('--why');
+if (isMainThread && whyAt >= 0) {
+	await heavyProcess('hero-palm-check');
+	whyPalm(Number(process.argv[whyAt + 1] ?? 1), Number(process.argv[whyAt + 2] ?? 1800));
+	process.exit(0);
+}
+
 if (!isMainThread) {
 	parentPort?.on('message', (j: { seed: number; to: number }) => parentPort?.postMessage(firstPalm(j.seed, j.to)));
 	await new Promise<never>(() => {});
@@ -91,6 +137,6 @@ for (const o of rows) {
 const none = rows.filter((o) => o.palm === null).length;
 const soon = rows.filter((o) => o.palm !== null && o.palm < SOON).length;
 const taken = rows.filter((o) => o.taken !== null).length;
-const fail = none > 0 || soon < rows.length - 1 || taken < rows.length - 1 || rows[0]?.taken === null;
-console.log(`${fail ? 'FAIL' : 'ok'}: first palms ${rows.length - none}/${rows.length} by ${to} s, ${soon} before ${SOON} s, crumb taken in ${taken} (all but one wanted for both, and seed ${a})`);
+const fail = none > 0 || soon < rows.length - 1 || taken < rows.length;
+console.log(`${fail ? 'FAIL' : 'ok'}: first palms ${rows.length - none}/${rows.length} by ${to} s, ${soon} before ${SOON} s, crumb taken in ${taken} (all but one wanted before ${SOON} s, all taken)`);
 process.exit(fail ? 1 : 0);

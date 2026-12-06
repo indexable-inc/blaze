@@ -17,6 +17,7 @@ import { type Frame, type Hdr, type Peak, type View, cameraAxes, Engine } from '
 import { type V3, add, clamp, mulS } from './math';
 import { heroEar } from './ear';
 import { BIRD_NAMES, type BirdName, birdEye } from './birds';
+import { squirrelEye } from './squirrel';
 import { WHO, type Who } from './mesh';
 import type { ModelOff } from './modelstart';
 import { buildModel, layWorld, withPage } from './scene';
@@ -519,7 +520,7 @@ export type StillOpts = {
 	/** Look closer: the frame point (0..1 from its left and top) to centre on, and how many times larger. */
 	zoom?: [number, number, number];
 	/** Centre the closer look on the fox, the robot or a bird (its eye), where it is at `time`, instead of on `zoom`'s point. */
-	follow?: 'fox' | 'robot' | BirdName;
+	follow?: 'fox' | 'robot' | 'squirrel' | BirdName;
 	/** Centre `zoom`'s look on this point of the world (x, y, z). */
 	at?: V3;
 	/** Draw the water's mirror image in the phone's frame too. */
@@ -564,7 +565,8 @@ function rectOf(o: StillOpts, name: FrameName, t: number): ReturnType<typeof ful
 		const { right, up } = cameraAxes(whole.yaw, whole.pitch);
 		// (A bird is followed on the smooth clock, at the second itself: it moves a wingbeat's keys within a step.)
 		const bird = BIRD_NAMES.indexOf(o.follow as BirdName);
-		const aim = o.at ?? (bird >= 0 ? birdEye(bird, t, wx.wetAt, f.birdMoves) : spots().find((c) => c.who === o.follow)?.at);
+		// (The squirrel too, at its eye: squirrel.ts.)
+		const aim = o.at ?? (bird >= 0 ? birdEye(bird, t, wx.wetAt, f.birdMoves) : o.follow === 'squirrel' ? (squirrelEye(f.squirrel ?? [], t) ?? undefined) : spots().find((c) => c.who === o.follow)?.at);
 		if (aim) {
 			const d: V3 = [aim[0] - whole.centre[0], aim[1] - whole.centre[1], aim[2] - whole.centre[2]];
 			u = 0.5 + (d[0] * right[0] + d[1] * right[1] + d[2] * right[2]) / whole.upp / o.width;

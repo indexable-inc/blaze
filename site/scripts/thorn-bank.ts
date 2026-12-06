@@ -38,11 +38,11 @@ export async function readThornBank(): Promise<string> {
 	return Buffer.from(await Bun.file(BANK).arrayBuffer()).toString('base64');
 }
 
-/** Fetches a source (licence and sha256 checked) and decodes it at 48 kHz mono. */
-async function load(id: string, sources: Source[]): Promise<Float32Array> {
+/** Fetches a source (licence and sha256 checked) and decodes it at 48 kHz mono. squirrel-bank.ts's too. */
+export async function load(id: string, sources: Source[]): Promise<Float32Array> {
 	const src = sources.find((s) => s.id === id);
-	if (!src) throw new Error(`thorn-bank: thorn-reference.json has no source ${id}`);
-	const dir = mkdtempSync(join(tmpdir(), 'thorn-bank-'));
+	if (!src) throw new Error(`thorn-bank: no source ${id} in the reference's sources`);
+	const dir = mkdtempSync(join(tmpdir(), 'bank-'));
 	try {
 		const mp3 = join(dir, `${id}.mp3`);
 		await Bun.write(mp3, await fetchSource(src, 240));
@@ -70,24 +70,32 @@ function biquad(x: Float32Array, sr: number, f: number, high: boolean) {
 	}
 }
 
-/** The call in `x` cut as `c` says, `len` seconds, band-passed, faded and at a peak of 0.9; and where it was cut from. */
-function cutCall(x: Float32Array, sr: number, c: (typeof CUTS)[keyof typeof CUTS], len: number): { y: Float32Array; at: number } {
-	// The band-pass over the window and a second either side, so the filters have settled where the cut starts.
-	const a = Math.round((c.from - 1) * sr);
-	const w = x.slice(a, Math.round((c.to + len + 1) * sr));
-	biquad(w, sr, 600, true);
-	biquad(w, sr, 600, true);
-	biquad(w, sr, 7000, false);
+/** How a call is found in its recording (`from`..`to`, s) and cut; `band` its band-pass, Hz (600 to 7000 by default). */
+export type Cut = { id: string; from: number; to: number; pre: number; fadeIn: number; fadeOut: number; band?: readonly [number, number] };
+
+/**
+ * The call in `x` cut as `c` says, `len` seconds, band-passed, faded and at a peak of 0.9; and where it was cut from.
+ * squirrel-bank.ts cuts its calls by it too.
+ */
+export function cutCall(x: Float32Array, sr: number, c: Cut, len: number): { y: Float32Array; at: number } {
+	// The band-pass over the window and a second either side (or from the recording's start), so the filters have
+	// settled where the cut starts.
+	const a0 = Math.max(0, c.from - 1);
+	const w = x.slice(Math.round(a0 * sr), Math.round((c.to + len + 1) * sr));
+	const [lo, hi] = c.band ?? [600, 7000];
+	biquad(w, sr, lo, true);
+	biquad(w, sr, lo, true);
+	biquad(w, sr, hi, false);
 	const h = Math.round(0.002 * sr);
 	const rms: number[] = [];
-	for (let i = sr; i + h <= Math.round((c.to - c.from + 1) * sr); i += h) {
+	for (let i = Math.round((c.from - a0) * sr); i + h <= Math.round((c.to - a0) * sr); i += h) {
 		let s = 0;
 		for (let j = i; j < i + h; j++) s += w[j] ** 2;
 		rms.push(Math.sqrt(s / h));
 	}
 	const loud = Math.max(...rms);
 	const onset = c.from + (rms.findIndex((r) => r > loud / 10) * h) / sr;
-	const o = Math.round((onset - c.pre - (c.from - 1)) * sr);
+	const o = Math.round((onset - c.pre - a0) * sr);
 	const n = Math.round(len * sr);
 	const ramp = (u: number) => 0.5 - 0.5 * Math.cos(Math.PI * Math.min(1, Math.max(0, u)));
 	const y = new Float32Array(n);
@@ -112,6 +120,12 @@ async function cut() {
 		out.set(y, Math.round(B[k].at * sr));
 		said.push(`${k} from ${CUTS[k].id} at ${at.toFixed(3)} s`);
 	}
+	await writeMono(BANK, out, sr);
+	console.log(`${BANK}: ${said.join(', ')}; ${(44 + 2 * out.length) / 1000} kB`);
+}
+
+/** `out` (-1..1) written to `path` as a 16-bit mono WAV at `sr`. */
+export async function writeMono(path: string, out: Float32Array, sr: number) {
 	const pcm = new Int16Array(out.length);
 	for (let i = 0; i < out.length; i++) pcm[i] = Math.round(out[i] * 32767);
 	const head = new DataView(new ArrayBuffer(44));
@@ -129,8 +143,7 @@ async function cut() {
 	head.setUint16(34, 16, true);
 	tag(36, 'data');
 	head.setUint32(40, pcm.byteLength, true);
-	await Bun.write(BANK, new Blob([head, pcm]));
-	console.log(`${BANK}: ${said.join(', ')}; ${(44 + pcm.byteLength) / 1000} kB`);
+	await Bun.write(path, new Blob([head, pcm]));
 }
 
 if (import.meta.main) await cut();

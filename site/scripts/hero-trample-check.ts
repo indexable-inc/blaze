@@ -18,8 +18,12 @@
  *   bun scripts/hero-trample-check.ts            the three runs (about 70 s of the story)
  *   bun scripts/hero-trample-check.ts --runs routes   every route of each walker (17 runs)
  *   bun scripts/hero-trample-check.ts --quick    shorter runs
- *   bun scripts/hero-trample-check.ts --plant nosolve|nopush|stuck|snap   a planted bug in the engine's shaders
- *                                                (trampleprobe.ts TRAMPLE_PLANTS): must FAIL
+ *   bun scripts/hero-trample-check.ts --plant nosolve|nopush|stuck|snap|openside   a planted bug in the engine's
+ *                                                shaders (trampleprobe.ts TRAMPLE_PLANTS): must FAIL
+ *   bun scripts/hero-trample-check.ts --why      after each run's `in` line, why its deepest plant is in a body
+ *                                                (trampleprobe.ts `TrampleWhy`: what the plant is, open or shut, its
+ *                                                bend, the worst triangle's corners as bent and as drawn, what the
+ *                                                push did to each, how deep each is both ways)
  *   --src <dir>  measures <dir>/client;  --runs nap,robot,routes;  --json
  *
  * Needs Google Chrome with WebGPU (the Mac).
@@ -43,6 +47,7 @@ const src = clientDir();
 const plant = arg('plant');
 const quick = process.argv.includes('--quick');
 const json = process.argv.includes('--json');
+const why = process.argv.includes('--why');
 const only = arg('runs')?.split(',');
 const t0 = performance.now();
 
@@ -68,7 +73,9 @@ const runs: TrampleRun[] = (
 			return Array.from({ length: n }, (_, c): TrampleRun => ({ name: `${who} routes ${c + 1}/${n}`, kind: 'routes', who, legs: [c * LEGS_A_RUN, (c + 1) * LEGS_A_RUN], from: 0, seconds: 40 * LEGS_A_RUN, plant }));
 		}),
 	] as TrampleRun[]
-).filter((r) => (only ? only.includes(r.name) || (only.includes('routes') && r.kind === 'routes') : r.kind !== 'routes'));
+)
+	.filter((r) => (only ? only.includes(r.name) || (only.includes('routes') && r.kind === 'routes') : r.kind !== 'routes'))
+	.map((r) => ({ ...r, why }));
 
 const entry = `import '${join(src, 'lib/hero/engine.ts')}';
 import { trampleProbe } from '${join(src, 'lib/hero/trampleprobe.ts')}';
@@ -92,6 +99,11 @@ await inChrome<TrampleRun, TrampleResult>('hero-trample-check', entry, runs, (ru
 	const ms = Object.entries(r.ms).map(([k, v]) => `${k} ${(v / 1000).toFixed(1)}`).join(', ');
 	console.log(`${run.name}: ${r.frames} frames, ${r.plants} plants within a body's reach, up to ${r.pressed} pressed at once (s: ${ms})`);
 	line(r.deepest > LIMITS.skin, `in: the deepest any is drawn into a body is ${r.deepest > 0 ? cm(r.deepest) : `${cm(-r.deepest)} clear`}${at(r.deepestAt, r)}, ${r.framesIn} frames over ${cm(LIMITS.skin)} (at most ${cm(LIMITS.skin)})`);
+	const tri = r.deepestAt?.tri;
+	if (tri) {
+		console.log(`     why: ${tri.plant}, bent ${tri.bend.angle} rad toward ${tri.bend.way.join(',')} (fold ${tri.bend.fold}), instance ${tri.inst.join(' ')}; the worst triangle's corners (cm):`);
+		for (const v of tri.verts) console.log(`       card ${v.card.join(',')}: bent ${v.bent.join(',')} in ${v.inBent} > ${v.push} > drawn ${v.drawn.join(',')} in ${v.inDrawn}, ${v.over} over the ground; across ${v.side.join(',')}`);
+	}
 	line(r.slowest > LIMITS.backS, `back: ${r.letGo} let go, ${r.timed} timed: the slowest stood again in ${r.slowest.toFixed(2)} s${at(r.slowestAt, r)}, 95% in ${r.p95.toFixed(2)} s (at most ${LIMITS.backS} s)`);
 	if (run.kind === 'nap') line(r.nests < LIMITS.nestMin || r.nestHeld < LIMITS.nestHeld, `nest: ${r.nests} plants held down ${'≥'} 3 s (the longest ${r.dwell.toFixed(1)} s${at(r.dwellAt, r)}); ${NEST(r)} (at least ${LIMITS.nestMin}, holding ${LIMITS.nestHeld})`);
 	line(r.popFree > LIMITS.pop, `pops: let go, the worst is ${r.popFree.toFixed(4)} rad/frame²${at(r.popFreeAt, r)} (at most ${LIMITS.pop}); held, ${r.popHeld.toFixed(3)} (where the body puts it: not limited)`);

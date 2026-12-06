@@ -11,6 +11,7 @@
  * lit. The model itself (`Model`, scene.ts) is uploaded once.
  */
 import type { BirdMove } from './birds';
+import type { SqLeg } from './squirrel';
 import { AIR_N, type Air, SOLID_N, TURN, leePoint, shelterFor, solveAir } from './flow';
 import { type Collider, type RopePlant, Ropes, type Strand } from './ivy';
 import { type M4, type V3, cross, norm, ortho } from './math';
@@ -61,6 +62,8 @@ export type Frame = {
 	time: number;
 	/** What the Sim asked of the birds lately (behave.ts `Sim.birdMoves`): birds.ts `birdBones` poses them from it on either clock. */
 	birdMoves?: BirdMove[];
+	/** The squirrel's legs (behave.ts `Sim.squirrel`): squirrel.ts `squirrelBones` poses it from them on either clock. */
+	squirrel?: SqLeg[];
 	/** Superseded by `Env` (sky.ts), which the engine reads: story.ts may stop filling it. */
 	sky?: { sun: V3; up: V3; down: V3 };
 	bones: M4[];
