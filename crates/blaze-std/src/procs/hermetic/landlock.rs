@@ -238,7 +238,7 @@ pub fn feed_nix_runtime_closure_with(
     let mut opt_feed = Some(feed);
     // `HermeticClangProbe` always launches the verified binary via anonymous sealed `memfd`
     // (`execveat(..., AT_EMPTY_PATH)`), so model the exact memfd `$ORIGIN` (`"/"`).
-    walk_nix_elf_closure(Some(reader), record_io, Some(cx), Some(alloc), None, cstr, None, true, None, false, &mut opt_feed)
+    walk_nix_elf_closure(Some(reader), record_io, Some(cx), Some(alloc), None, cstr, &[], None, true, None, false, &mut opt_feed)
 }
 
 fn now_sec_for_cx(cx: Option<&Cx>) -> i64 {
@@ -316,14 +316,71 @@ impl RpathChain {
     }
 }
 
-/// On NixOS hosts where an ELF program's `PT_INTERP` (e.g. `/lib/ld-linux-aarch64.so.1`) symlinks
-/// into `/nix/store/...` (`nix-ld`), walks the full transitive ELF64 dependency closure
-/// (`DT_NEEDED`, ordered inherited `DT_RPATH` vs non-transitive `DT_RUNPATH` with `$ORIGIN`
-/// expansion, `/run/current-system/sw/share/nix-ld/lib`, and `ld.so`'s resolved glibc `lib/`
-/// directory) and grants Landlock single-file `READ_FILE | EXECUTE` ONLY on the loader and
-/// `READ_FILE` ONLY on resolved shared library files — never on `/nix/store` as a directory and
-/// never granting `EXECUTE` to shared libraries. Does nothing on non-NixOS hosts or non-ELF
-/// scripts.
+/// Target executable and dynamically loaded shared objects (`dlopen`) whose transitive ELF64
+/// runtime closure should be admitted into a Linux Landlock ruleset via
+/// [`grant_elf_closure_rules`].
+#[derive(Clone, Copy)]
+pub struct ElfClosureTarget<'a> {
+    /// Primary ELF executable path (provides `PT_INTERP` and process-level `DT_RPATH`).
+    pub program: &'a str,
+    /// Additional shared libraries (`ET_DYN`, lacking `PT_INTERP`) loaded at runtime via
+    /// `dlopen` inside `program`'s dynamic linker environment.
+    pub extra_dsos: &'a [&'a str],
+}
+
+/// Grants minimal Landlock single-file rules on `ruleset` for the transitive ELF64 runtime
+/// closure of `target.program` and `target.extra_dsos`:
+/// - On NixOS (both `nix-ld` symlink `PT_INTERP` and direct regular-file `/nix/store/...`
+///   `PT_INTERP`), grants `READ_FILE | EXECUTE` ONLY on the exact loader path(s) and
+///   `READ_FILE` ONLY on resolved transitive shared libraries — never on `/nix/store` as a
+///   directory and never granting `EXECUTE` to shared libraries.
+/// - On non-Nix FHS Linux, resolves `/etc/ld.so.cache` entries (including custom dirs and
+///   `glibc-hwcaps`) and grants single-file `READ_FILE` on resolved libraries.
+/// - Refuses any dependency resolving outside authorized roots (`/nix/store/`, `nix-ld` lib
+///   dir, standard FHS system dirs, or `/etc/ld.so.cache`).
+pub fn grant_elf_closure_rules(
+    ruleset: Fd,
+    target: ElfClosureTarget<'_>,
+    alloc: Alloc<'_>,
+) -> Result<(), Fault> {
+    let bytes = target.program.as_bytes();
+    if bytes.is_empty() || bytes.contains(&0) || bytes.len() >= 4096 {
+        return Err(Fault::Host { call: "landlock (invalid ELF closure program path)", code: 22 });
+    }
+    let mut name = [0u8; 4096];
+    if let Some(dst) = name.get_mut(..bytes.len()) {
+        dst.copy_from_slice(bytes);
+    }
+    let Ok(cstr) = CStr::from_bytes_until_nul(name.get(..=bytes.len()).unwrap_or(&[0])) else {
+        return Err(Fault::Host { call: "landlock (invalid ELF closure program path)", code: 22 });
+    };
+    let mut no_feed: Option<&mut dyn FnMut(&[u8])> = None;
+    let _ = walk_nix_elf_closure(
+        None,
+        None,
+        None,
+        Some(alloc),
+        Some(ruleset),
+        cstr,
+        target.extra_dsos,
+        None,
+        false,
+        None,
+        false,
+        &mut no_feed,
+    )?;
+    Ok(())
+}
+
+/// On NixOS hosts where an ELF program's `PT_INTERP` points into `/nix/store/...` (either via a
+/// `nix-ld` symlink such as `/lib/ld-linux-aarch64.so.1` or directly as a regular file
+/// `/nix/store/<hash>-glibc-.../lib/ld-linux-*.so.*`), walks the full transitive ELF64 dependency
+/// closure (`DT_NEEDED`, ordered inherited `DT_RPATH` vs non-transitive `DT_RUNPATH` with
+/// `$ORIGIN` expansion, `/run/current-system/sw/share/nix-ld/lib` for `nix-ld`, and `ld.so`'s
+/// resolved glibc `lib/` directory) and grants Landlock single-file `READ_FILE | EXECUTE` ONLY on
+/// the loader and `READ_FILE` ONLY on resolved shared library files — never on `/nix/store` as a
+/// directory and never granting `EXECUTE` to shared libraries. Does nothing on non-NixOS hosts or
+/// non-ELF scripts.
 fn grant_nix_elf_closure(
     ruleset: Fd,
     program: &CStr,
@@ -334,7 +391,7 @@ fn grant_nix_elf_closure(
 ) -> Result<(), Fault> {
     let mut no_feed: Option<&mut dyn FnMut(&[u8])> = None;
     let memfd_origin = verified_exec_fd.is_some();
-    let _ = walk_nix_elf_closure(None, None, None, alloc, Some(ruleset), program, verified_exec_fd, memfd_origin, Some(plan), has_helper_folder, &mut no_feed)?;
+    let _ = walk_nix_elf_closure(None, None, None, alloc, Some(ruleset), program, &[], verified_exec_fd, memfd_origin, Some(plan), has_helper_folder, &mut no_feed)?;
     Ok(())
 }
 
@@ -366,6 +423,70 @@ pub fn validate_rpath_entry(
     Ok(expanded_len)
 }
 
+/// Classification of an ELF64 executable's `PT_INTERP` dynamic loader path.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum NixInterpKind {
+    /// Standard non-Nix FHS dynamic loader (e.g. `/lib64/ld-linux-x86-64.so.2`).
+    NonNix,
+    /// Direct `/nix/store/...` dynamic loader (regular file or symlink resolving into `/nix/store/`).
+    DirectNixStore,
+    /// NixOS `nix-ld` shim loader (`/nix/store/...nix-ld...`), which delegates to
+    /// `/run/current-system/sw/share/nix-ld/lib/ld.so`.
+    NixLd,
+}
+
+impl NixInterpKind {
+    const fn is_nix(self) -> bool {
+        !matches!(self, Self::NonNix)
+    }
+
+    const fn is_nix_ld(self) -> bool {
+        matches!(self, Self::NixLd)
+    }
+}
+
+fn is_clean_nix_store_path(path: &[u8]) -> bool {
+    path.starts_with(b"/nix/store/") && !path.split(|&b| b == b'/').any(|seg| seg == b"..")
+}
+
+/// Classifies an ELF `PT_INTERP` path from its own bytes and optional `readlinkat` symlink target
+/// (`None` when `readlinkat` returned `EINVAL` for a regular file).
+fn classify_nix_interp(interp_path: &[u8], symlink_target: Option<&[u8]>) -> NixInterpKind {
+    let (effective, check_interp_for_nix_ld) = match symlink_target {
+        Some(target) if target.starts_with(b"/") => {
+            if is_clean_nix_store_path(target) {
+                (target, false)
+            } else {
+                return NixInterpKind::NonNix;
+            }
+        }
+        Some(target) => {
+            if is_clean_nix_store_path(interp_path)
+                && !target.is_empty()
+                && !target.split(|&b| b == b'/').any(|seg| seg == b"..")
+            {
+                (target, true)
+            } else {
+                return NixInterpKind::NonNix;
+            }
+        }
+        None => {
+            if is_clean_nix_store_path(interp_path) {
+                (interp_path, false)
+            } else {
+                return NixInterpKind::NonNix;
+            }
+        }
+    };
+    if effective.windows(6).any(|w| w == b"nix-ld")
+        || (check_interp_for_nix_ld && interp_path.windows(6).any(|w| w == b"nix-ld"))
+    {
+        NixInterpKind::NixLd
+    } else {
+        NixInterpKind::DirectNixStore
+    }
+}
+
 #[expect(clippy::too_many_arguments, reason = "internal ELF closure walker shared between Landlock admission and strategy hashing")]
 fn walk_nix_elf_closure(
     reader: Option<&super::RootReader>,
@@ -374,6 +495,7 @@ fn walk_nix_elf_closure(
     alloc: Option<Alloc<'_>>,
     ruleset: Option<Fd>,
     program: &CStr,
+    extra_dsos: &[&str],
     verified_exec_fd: Option<Fd>,
     memfd_origin: bool,
     plan: Option<&Plan<'_>>,
@@ -421,21 +543,20 @@ fn walk_nix_elf_closure(
     let Ok(interp_cstr) = CStr::from_bytes_until_nul(&interp_c) else {
         return Ok(false);
     };
-    // Check whether the ELF interpreter symlinks into `/nix/store/` (NixOS).
-    // Propagate filesystem/permission errors on `readlinkat` rather than treating them as
-    // non-NixOS (only `EINVAL`, a regular non-symlink interpreter file, means non-symlink).
+    // Check whether the ELF interpreter is in `/nix/store/` — either as a symlink (e.g.
+    // `/lib/ld-linux-aarch64.so.1 -> /nix/store/.../nix-ld`) OR directly as a regular file
+    // (`/nix/store/<hash>-glibc-.../lib/ld-linux-*.so.*`, where `readlinkat` returns `EINVAL`).
+    // Propagate all other filesystem/permission errors on `readlinkat` loudly (rule 3).
     let mut link_buf = [0u8; 512];
-    let (is_nix, is_nix_ld) = match readlinkat(CWD, blaze_sys::Path::new(interp_cstr), &mut link_buf) {
-        Ok(target) => {
-            let nix = target.starts_with(b"/nix/store/");
-            let nix_ld = nix && target.windows(6).any(|w| w == b"nix-ld");
-            (nix, nix_ld)
-        }
-        Err(blaze_sys::Errno::Inval) => (false, false),
+    let interp_kind = match readlinkat(CWD, blaze_sys::Path::new(interp_cstr), &mut link_buf) {
+        Ok(target) => classify_nix_interp(interp_cstr.to_bytes(), Some(target)),
+        Err(blaze_sys::Errno::Inval) => classify_nix_interp(interp_cstr.to_bytes(), None),
         Err(errno) => {
             return Err(Fault::Host { call: "readlinkat (nix ELF PT_INTERP)", code: errno.raw() });
         }
     };
+    let is_nix = interp_kind.is_nix();
+    let is_nix_ld = interp_kind.is_nix_ld();
     // Generated helpers inside `Why::HelperFolder` do not exist pre-exec so their transitive
     // Nix-store `DT_NEEDED` closure cannot be computed upfront; refuse explicitly rather than
     // granting `/nix/store` or letting generated helpers fail mid-run (rule 3).
@@ -537,12 +658,19 @@ fn walk_nix_elf_closure(
         }
     }
 
-    // Resolve `ld.so`'s target (`/nix/store/<hash>-glibc-.../lib/ld-linux-*.so.*`) when using
-    // `nix-ld` so `DT_NEEDED` names from the ELF closure can resolve glibc libs without granting
-    // any library not actually referenced by the ELF graph.
+    // Resolve the glibc `lib/` directory (`/nix/store/<hash>-glibc-.../lib/`) both when using
+    // `nix-ld` (via `NIX_LD_SO`) and when `PT_INTERP` directly points to `/nix/store/.../ld-linux-*`
+    // so `DT_NEEDED` names from the ELF closure can resolve glibc's default library directory
+    // without granting any library not actually referenced by the ELF graph.
     let mut glibc_buf = [0u8; PATH_CAP];
     let glibc_dir: Option<&[u8]> = if is_nix_ld {
         resolve_symlink_path(NIX_LD_SO.to_bytes(), &mut glibc_buf).and_then(|len| {
+            let resolved = glibc_buf.get(..len)?;
+            let slash = resolved.iter().rposition(|&b| b == b'/')?;
+            resolved.get(..=slash)
+        })
+    } else if is_nix {
+        resolve_symlink_path(interp_cstr.to_bytes(), &mut glibc_buf).and_then(|len| {
             let resolved = glibc_buf.get(..len)?;
             let slash = resolved.iter().rposition(|&b| b == b'/')?;
             resolved.get(..=slash)
@@ -621,6 +749,15 @@ fn walk_nix_elf_closure(
             None => &prog_elf,
         };
         if !elf.has_dyn {
+            if cur_idx == 0 {
+                for &dso in extra_dsos {
+                    let bytes = dso.as_bytes();
+                    if bytes.is_empty() || bytes.contains(&0) || bytes.len() >= PATH_CAP {
+                        return Err(Fault::Host { call: "landlock (invalid ELF closure extra DSO path)", code: 22 });
+                    }
+                    enqueue_nix_resolved_path(bytes, RpathChain::EMPTY, &mut queue, &mut q_len)?;
+                }
+            }
             continue;
         }
 
@@ -687,6 +824,18 @@ fn walk_nix_elf_closure(
             eff_chain
         };
 
+        if cur_idx == 0 {
+            // Dynamically loaded shared objects (`dlopen`) inherit the main executable's
+            // `DT_RPATH` chain (if any) and run under its `PT_INTERP` dynamic linker context.
+            for &dso in extra_dsos {
+                let bytes = dso.as_bytes();
+                if bytes.is_empty() || bytes.contains(&0) || bytes.len() >= PATH_CAP {
+                    return Err(Fault::Host { call: "landlock (invalid ELF closure extra DSO path)", code: 22 });
+                }
+                enqueue_nix_resolved_path(bytes, child_chain, &mut queue, &mut q_len)?;
+            }
+        }
+
         for soname in elf.needed_blob.as_slice().split(|&b| b == 0).filter(|s| !s.is_empty()) {
             if soname.contains(&b'/') {
                 let mut expanded = [0u8; PATH_CAP];
@@ -738,6 +887,7 @@ fn walk_nix_elf_closure(
                     NIX_LD_DIR,
                     glibc_dir,
                     is_nix,
+                    is_nix_ld,
                     ld_cache_raw.as_ref().map(OwnVec::as_slice),
                     &host_ld_caps,
                     plan,
@@ -1170,10 +1320,40 @@ fn resolve_symlink_path(path: &[u8], out: &mut [u8; 320]) -> Option<usize> {
     Some(cur_len)
 }
 
+fn path_is_clean_abs(path: &[u8]) -> bool {
+    path.first() == Some(&b'/') && !path.split(|&b| b == b'/').any(|seg| seg == b"..")
+}
+
+fn path_under_root(path: &[u8], root: &[u8]) -> bool {
+    if path == root {
+        return true;
+    }
+    path.starts_with(root) && (root.ends_with(b"/") || path.get(root.len()) == Some(&b'/'))
+}
+
+/// Whether resolved path `path` is within an explicitly authorized system/Nix root
+/// (`/nix/store/`, `nix_ld_dir`, or standard Linux FHS library directories) and contains no `..`
+/// traversal components. Used when admitting ELF closures into standalone Landlock rulesets
+/// without a full [`Plan`] (e.g. confined proc-macro workers).
+fn is_authorized_system_dep_path(path: &[u8], nix_ld_dir: &[u8]) -> bool {
+    if !path_is_clean_abs(path) {
+        return false;
+    }
+    if path.starts_with(b"/nix/store/") || path.starts_with(nix_ld_dir) {
+        return true;
+    }
+    for sys in SYSTEM {
+        if path_under_root(path, sys.as_bytes()) {
+            return true;
+        }
+    }
+    path_under_root(path, b"/usr/lib64")
+}
+
 /// Whether resolved path `path` is within an explicitly authorized root (`/nix/store/`,
 /// `nix_ld_dir`, or a declared `plan` rule) and contains no `..` traversal components.
 fn is_authorized_nix_dep_path(path: &[u8], nix_ld_dir: &[u8], plan: &Plan<'_>) -> bool {
-    if path.first() != Some(&b'/') || path.split(|&b| b == b'/').any(|seg| seg == b"..") {
+    if !path_is_clean_abs(path) {
         return false;
     }
     if path.starts_with(b"/nix/store/") || path.starts_with(nix_ld_dir) {
@@ -1184,10 +1364,8 @@ fn is_authorized_nix_dep_path(path: &[u8], nix_ld_dir: &[u8], plan: &Plan<'_>) -
         if path == root {
             return true;
         }
-        if rule.subtree && path.starts_with(root) {
-            if root.ends_with(b"/") || path.get(root.len()) == Some(&b'/') {
-                return true;
-            }
+        if rule.subtree && path_under_root(path, root) {
+            return true;
         }
     }
     false
@@ -1601,6 +1779,7 @@ fn enqueue_nix_soname<const N: usize>(
     nix_ld_dir: &[u8],
     glibc_dir: Option<&[u8]>,
     is_nix: bool,
+    is_nix_ld: bool,
     ld_cache: Option<&[u8]>,
     host_caps: &HostLdCaps,
     plan: Option<&Plan<'_>>,
@@ -1615,7 +1794,9 @@ fn enqueue_nix_soname<const N: usize>(
         }
     }
     if is_nix {
-        if try_grant_and_enqueue_lib(reader, record_io, cx, now_sec, ruleset, nix_ld_dir, soname, child_chain, nix_ld_dir, is_nix, false, plan, queue, q_len, feed)? {
+        if is_nix_ld
+            && try_grant_and_enqueue_lib(reader, record_io, cx, now_sec, ruleset, nix_ld_dir, soname, child_chain, nix_ld_dir, is_nix, false, plan, queue, q_len, feed)?
+        {
             return Ok(());
         }
         if let Some(dir) = glibc_dir {
@@ -1840,14 +2021,16 @@ fn try_grant_and_enqueue_lib<const N: usize>(
     let mut resolved = [0u8; 320];
     let res_len = readlink_fd_path(fd.fd(), &mut resolved)?;
     let res_slice = resolved.get(..res_len).unwrap_or(&[]);
-    if let Some(p) = plan {
+    if ruleset.is_some() || plan.is_some() {
         let authorized = if !is_nix && from_ld_cache {
             // System-configured `/etc/ld.so.cache` targets (e.g. `/opt/vendor` or `glibc-hwcaps`)
             // are authorized for single-file `READ_FILE` (never `EXECUTE`) as long as the resolved
             // path is absolute and traversal-free.
-            res_slice.first() == Some(&b'/') && !res_slice.split(|&b| b == b'/').any(|seg| seg == b"..")
-        } else {
+            path_is_clean_abs(res_slice)
+        } else if let Some(p) = plan {
             is_authorized_nix_dep_path(res_slice, nix_ld_dir, p)
+        } else {
+            is_authorized_system_dep_path(res_slice, nix_ld_dir)
         };
         if !authorized {
             return Err(Fault::Host {
@@ -2109,7 +2292,88 @@ impl Confiner for Landlock {
 mod nix_closure_tests {
     use alloc::vec::Vec;
 
-    use super::{Fault, HostLdCaps, RpathChain, enqueue_nix_resolved_path, parse_ld_so_cache_match};
+    use super::{
+        Fault, HostLdCaps, NixInterpKind, RpathChain, classify_nix_interp, enqueue_nix_resolved_path,
+        is_authorized_system_dep_path, parse_ld_so_cache_match,
+    };
+
+    #[test]
+    fn classify_nix_interp_handles_regular_file_and_symlink_loaders() {
+        // NixOS regular-file PT_INTERP (`readlinkat` returns `EINVAL` -> `symlink_target = None`).
+        assert!(
+            classify_nix_interp(
+                b"/nix/store/nhphqkv18x8fpf3flz0bsm1h554pawn7-glibc-2.44-57/lib/ld-linux-aarch64.so.1",
+                None,
+            ) == NixInterpKind::DirectNixStore
+        );
+        assert!(
+            classify_nix_interp(
+                b"/nix/store/0123456789abcdef0123456789abcdef-glibc-2.40/lib/ld-linux-x86-64.so.2",
+                None,
+            ) == NixInterpKind::DirectNixStore
+        );
+        // Standard FHS regular-file PT_INTERP stays NonNix.
+        assert!(
+            classify_nix_interp(b"/lib/x86_64-linux-gnu/ld-linux-x86-64.so.2", None) == NixInterpKind::NonNix
+        );
+        assert!(classify_nix_interp(b"/lib64/ld-linux-x86-64.so.2", None) == NixInterpKind::NonNix);
+        // NixOS `nix-ld` symlink PT_INTERP.
+        assert!(
+            classify_nix_interp(
+                b"/lib/ld-linux-aarch64.so.1",
+                Some(b"/nix/store/17nva6fqa339m1fi9ighhrnir1cyjja0-nix-ld-2.0.7/libexec/nix-ld"),
+            ) == NixInterpKind::NixLd
+        );
+        // Direct symlink into `/nix/store/` glibc (not `nix-ld`).
+        assert!(
+            classify_nix_interp(
+                b"/lib/ld-linux-aarch64.so.1",
+                Some(b"/nix/store/nhphqkv18x8fpf3flz0bsm1h554pawn7-glibc-2.44-57/lib/ld-linux-aarch64.so.1"),
+            ) == NixInterpKind::DirectNixStore
+        );
+        // Relative symlink inside `/nix/store/` glibc dir.
+        assert!(
+            classify_nix_interp(
+                b"/nix/store/0123456789abcdef0123456789abcdef-glibc-2.40/lib/ld-linux-x86-64.so.2",
+                Some(b"ld-2.40.so"),
+            ) == NixInterpKind::DirectNixStore
+        );
+        // Path traversal (`..`) in either regular PT_INTERP or symlink target is refused as NonNix.
+        assert!(classify_nix_interp(b"/nix/store/foo/../../etc/evil", None) == NixInterpKind::NonNix);
+        assert!(
+            classify_nix_interp(
+                b"/nix/store/foo-glibc/lib/ld-linux-aarch64.so.1",
+                Some(b"../../../../etc/evil"),
+            ) == NixInterpKind::NonNix
+        );
+        assert!(
+            classify_nix_interp(
+                b"/lib64/ld-linux-x86-64.so.2",
+                Some(b"/lib/x86_64-linux-gnu/ld-linux-x86-64.so.2"),
+            ) == NixInterpKind::NonNix
+        );
+    }
+
+    #[test]
+    fn authorized_system_dep_path_enforces_nix_and_fhs_roots_only() {
+        let nix_ld = b"/run/current-system/sw/share/nix-ld/lib/";
+        assert!(is_authorized_system_dep_path(
+            b"/nix/store/nhphqkv18x8fpf3flz0bsm1h554pawn7-glibc-2.44-57/lib/libc.so.6",
+            nix_ld,
+        ));
+        assert!(is_authorized_system_dep_path(
+            b"/run/current-system/sw/share/nix-ld/lib/libz.so.1",
+            nix_ld,
+        ));
+        assert!(is_authorized_system_dep_path(b"/usr/lib/aarch64-linux-gnu/libc.so.6", nix_ld));
+        assert!(is_authorized_system_dep_path(b"/usr/lib64/libc.so.6", nix_ld));
+        assert!(is_authorized_system_dep_path(b"/lib/libc.so.6", nix_ld));
+        assert!(!is_authorized_system_dep_path(b"/tmp/evil.so", nix_ld));
+        assert!(!is_authorized_system_dep_path(b"/etc/passwd", nix_ld));
+        assert!(!is_authorized_system_dep_path(b"/nix/store/../tmp/evil.so", nix_ld));
+        assert!(!is_authorized_system_dep_path(b"/usr/libexec/foo.so", nix_ld));
+        assert!(!is_authorized_system_dep_path(b"relative/libc.so.6", nix_ld));
+    }
 
     #[test]
     fn nix_elf_closure_queue_cap_refuses_instead_of_truncating() {

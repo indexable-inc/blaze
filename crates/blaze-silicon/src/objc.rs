@@ -22,7 +22,7 @@ pub(crate) type IOSurfaceRef = *mut c_void;
 
 /// `MTLSize` (`{ NSUInteger width, height, depth }`) passed by value to Metal APIs.
 #[repr(C)]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) struct MtlSize {
     pub(crate) width: usize,
     pub(crate) height: usize,
@@ -31,7 +31,7 @@ pub(crate) struct MtlSize {
 
 /// `mach_timebase_info_data_t` from `<mach/mach_time.h>`.
 #[repr(C)]
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy)]
 pub(crate) struct MachTimebaseInfo {
     pub(crate) numer: u32,
     pub(crate) denom: u32,

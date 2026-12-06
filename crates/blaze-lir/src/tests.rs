@@ -609,11 +609,11 @@ fn a_record_reads_back_as_the_function() {
     blaze_sim::check(Config::DEFAULT, |tape| {
         let func = generated(&plan(tape));
         let view = func.view();
-        let bytes = persist::to_bytes(&view);
+        let bytes = persist::to_bytes_in(&view, TestHeap);
         let aligned = Aligned::copy_from(&bytes);
         let read = persist::read(&aligned).expect("a record written reads");
         assert_eq!(read, view);
-        assert_eq!(persist::to_bytes(&read), bytes, "a record read and written again is the same bytes");
+        assert_eq!(persist::to_bytes_in(&read, TestHeap), bytes, "a record read and written again is the same bytes");
         verify(read).expect("a record read is the function verified");
     });
 }
@@ -653,7 +653,7 @@ fn the_walk_requests_what_the_function_refers_to() {
 fn corrupted_bytes_are_refused_without_a_panic() {
     blaze_sim::check(Config::DEFAULT, |tape| {
         let func = generated(&plan(tape));
-        let mut bytes = persist::to_bytes(&func.view());
+        let mut bytes = persist::to_bytes_in(&func.view(), TestHeap);
         let flips = tape.vec(1..=4, "flips", |tape| (tape.int::<u32>("flip at"), tape.int::<u8>("flip bits")));
         for (at, byte) in flips {
             let at = at as usize % bytes.len();

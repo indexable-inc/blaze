@@ -5671,7 +5671,11 @@ fn is_pure_field_proj_expr(
         pos += 2;
         field_steps += 1;
     }
-    if field_steps == 0 {
+    // Single-hop field projection only (`field_steps == 1`): multi-hop chains like
+    // `&self.lock.data` (e.g. `ReentrantLockGuard<'_, T>::deref`) can auto-deref through an
+    // `&Inner<T>` field whose `AdtParamUse` is `ByValue` into `Inner<T>`'s field offset, which
+    // requires `layout_of(T)` and fails loudly (`Refusal::NoSize`) under `OpaqueThin`.
+    if field_steps != 1 {
         return false;
     }
     // Optional safe cast suffix (`as *const T`, `as *mut T`, `as _`, `as usize`, etc.).
@@ -11723,6 +11727,29 @@ mod tests {
             &mut g,
         );
         assert_eq!(uniq_odrop, 2, "Option<DropA>::discard vs Option<DropB>::discard MUST stay distinct");
+
+        // (f) Multi-hop field projection (`&self.lock.data`, e.g. `ReentrantLockGuard<'_, T>::deref`)
+        // on an `OpaquePtr` wrapper MUST stay Concrete (auto-deref through `&Inner<T>` computes
+        // `Inner<T>`'s field offset and fails with `Refusal::NoSize` under `OpaqueThin`):
+        let s_multi_hop = mk_sig(t_view, 1, 0, true, &in_ref_vec, ptr_const_p0);
+        let WitnessFreePlan::Usage { usage: u_mhop, can_canon: c_mhop, .. } = analyze_witness_free_plan(
+            &s_multi_hop,
+            Abi::Rust,
+            true,
+            "fn deref(&self) -> &T { &self.lock.data }",
+            Some("impl<T: ?Sized> ReentrantLockGuard<'_, T>"),
+            &facts,
+            alloc,
+            alloc,
+        )
+        .unwrap()
+        else {
+            panic!("multi-hop field projection must yield Usage");
+        };
+        assert!(
+            !c_mhop && u_mhop[0].level() == CanonLevel::Concrete,
+            "multi-hop `&self.lock.data` MUST stay Concrete (never OpaqueThin)"
+        );
     }
 
     /// Regression for `<impl<T: ?Sized> Deref for ReentrantLockGuard<'_, T>>::deref`:

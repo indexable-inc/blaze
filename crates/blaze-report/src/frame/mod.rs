@@ -397,7 +397,9 @@ pub(crate) fn render_planted(
     match caps.form {
         Form::Lines => {
             for &at in order.iter() {
-                let finding = &input.findings[at as usize];
+                let Some(finding) = input.findings.get(at as usize) else {
+                    continue;
+                };
                 lines_into(out, input, finding);
                 // The id where a fix can be applied by it (D70), on its own line.
                 if input.fixes == Fixes::Command

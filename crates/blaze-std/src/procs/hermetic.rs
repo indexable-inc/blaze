@@ -877,9 +877,10 @@ pub use inode_record::{
 };
 #[cfg(target_os = "linux")]
 pub use landlock::{
-    HostLdCaps, PreloadScanner, dl_dst_lib_token, dl_dst_platform_token, expand_rpath_tokens,
-    feed_nix_runtime_closure, feed_nix_runtime_closure_with, parse_ld_so_cache_match,
-    validate_rpath_entry, x86_64_fhs_hwcap_subdirs,
+    ElfClosureTarget, HostLdCaps, LEAST_ABI as LANDLOCK_LEAST_ABI, PreloadScanner,
+    SYSTEM as LANDLOCK_SYSTEM, dl_dst_lib_token, dl_dst_platform_token, expand_rpath_tokens,
+    feed_nix_runtime_closure, feed_nix_runtime_closure_with, grant_elf_closure_rules,
+    parse_ld_so_cache_match, validate_rpath_entry, x86_64_fhs_hwcap_subdirs,
 };
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub use crate::rt::{

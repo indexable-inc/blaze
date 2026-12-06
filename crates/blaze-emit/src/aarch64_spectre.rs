@@ -89,7 +89,7 @@ pub const COND_LO: u8 = 0b0011;
 ///   `and rm, rn, x25` address mask before `[x26, rm]` (power-of-2 slices).
 /// - [`SpectreMitigationMode::Uxtw4GiB`]: LFI / LFI-XL (ASPLOS '24) zero-instruction
 ///   `ldr/str [x26, wN, uxtw]` (`option = 0b010`, `S = 0`) over a 4 GiB guarded slice.
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
 #[repr(u8)]
 pub enum SpectreMitigationMode {
     /// 4-word `cmp; b.hs; csel; csdb` Speculative Load Hardening (arbitrary slice lengths).
@@ -125,7 +125,7 @@ impl SpectreMitigationMode {
 }
 
 /// Memory access width for zero-instruction `Uxtw4GiB` register-offset loads and stores.
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
 #[repr(u8)]
 pub enum UxtwAccessWidth {
     /// 8-bit (`ldrb` / `strb`, `size = 0b00`).
@@ -138,6 +138,23 @@ pub enum UxtwAccessWidth {
     B64 = 3,
 }
 
+impl UxtwAccessWidth {
+    #[inline]
+    const fn size_bits(self) -> u32 {
+        match self {
+            Self::B8 => 0,
+            Self::B16 => 1,
+            Self::B32 => 2,
+            Self::B64 => 3,
+        }
+    }
+}
+
+#[inline]
+const fn u32_of(v: u8) -> u32 {
+    u32::from_le_bytes([v, 0, 0, 0])
+}
+
 /// Encodes an unscaled LFI `Uxtw4GiB` register-offset load `ldr{b,h,,} Rt, [x26, Wm, uxtw]`
 /// (`Rn = x26`, `option = 0b010` (`UXTW`), `S = 0`).
 ///
@@ -146,10 +163,10 @@ pub enum UxtwAccessWidth {
 #[inline]
 pub const fn encode_ldr_uxtw_base_sized(width: UxtwAccessWidth, rt: u8, rm: u8) -> u32 {
     0x3860_4800
-        | ((width as u32) << 30)
-        | (((rm as u32) & 0x1f) << 16)
-        | ((SFI_SLICE_BASE_REG as u32) << 5)
-        | ((rt as u32) & 0x1f)
+        | (width.size_bits() << 30)
+        | ((u32_of(rm) & 0x1f) << 16)
+        | (u32_of(SFI_SLICE_BASE_REG) << 5)
+        | (u32_of(rt) & 0x1f)
 }
 
 /// Encodes an unscaled LFI `Uxtw4GiB` register-offset store `str{b,h,,} Rt, [x26, Wm, uxtw]`
@@ -157,10 +174,10 @@ pub const fn encode_ldr_uxtw_base_sized(width: UxtwAccessWidth, rt: u8, rm: u8) 
 #[inline]
 pub const fn encode_str_uxtw_base_sized(width: UxtwAccessWidth, rt: u8, rm: u8) -> u32 {
     0x3820_4800
-        | ((width as u32) << 30)
-        | (((rm as u32) & 0x1f) << 16)
-        | ((SFI_SLICE_BASE_REG as u32) << 5)
-        | ((rt as u32) & 0x1f)
+        | (width.size_bits() << 30)
+        | ((u32_of(rm) & 0x1f) << 16)
+        | (u32_of(SFI_SLICE_BASE_REG) << 5)
+        | (u32_of(rt) & 0x1f)
 }
 
 /// Encodes a 64-bit LFI `Uxtw4GiB` load `ldr Xt, [x26, Wm, uxtw]` (`option = 0b010`, `S = 0`).
@@ -181,45 +198,45 @@ pub const fn encode_str_uxtw_base(rt: u8, rm: u8) -> u32 {
 #[inline]
 pub const fn encode_ldur_base(rt: u8, imm8: u8) -> u32 {
     0xF840_0000
-        | ((imm8 as u32) << 12)
-        | ((SFI_SLICE_BASE_REG as u32) << 5)
-        | ((rt as u32) & 0x1f)
+        | (u32_of(imm8) << 12)
+        | (u32_of(SFI_SLICE_BASE_REG) << 5)
+        | (u32_of(rt) & 0x1f)
 }
 
 /// Encodes a non-negative 64-bit unscaled-immediate store `stur Xt, [x26, #imm8]` (`0 <= imm8 <= 255`).
 #[inline]
 pub const fn encode_stur_base(rt: u8, imm8: u8) -> u32 {
     0xF800_0000
-        | ((imm8 as u32) << 12)
-        | ((SFI_SLICE_BASE_REG as u32) << 5)
-        | ((rt as u32) & 0x1f)
+        | (u32_of(imm8) << 12)
+        | (u32_of(SFI_SLICE_BASE_REG) << 5)
+        | (u32_of(rt) & 0x1f)
 }
 
 /// Encodes Monocle `AndMaskPht` data-flow index mask `and Xd, Xn, x25` (64-bit, `LSL #0`).
 #[inline]
 pub const fn encode_and_mask_x(rd: u8, rn: u8) -> u32 {
     0x8A00_0000
-        | ((SFI_SLICE_MASK_REG as u32) << 16)
-        | (((rn as u32) & 0x1f) << 5)
-        | ((rd as u32) & 0x1f)
+        | (u32_of(SFI_SLICE_MASK_REG) << 16)
+        | ((u32_of(rn) & 0x1f) << 5)
+        | (u32_of(rd) & 0x1f)
 }
 
 /// Encodes a 64-bit tenant slice register-offset load `ldr Xt, [x26, Xm]` (`option = 0b011` LSL, `S = 0`).
 #[inline]
 pub const fn encode_ldr_reg64_base(rt: u8, rm: u8) -> u32 {
     0xF860_6800
-        | (((rm as u32) & 0x1f) << 16)
-        | ((SFI_SLICE_BASE_REG as u32) << 5)
-        | ((rt as u32) & 0x1f)
+        | ((u32_of(rm) & 0x1f) << 16)
+        | (u32_of(SFI_SLICE_BASE_REG) << 5)
+        | (u32_of(rt) & 0x1f)
 }
 
 /// Encodes a 64-bit tenant slice register-offset store `str Xt, [x26, Xm]` (`option = 0b011` LSL, `S = 0`).
 #[inline]
 pub const fn encode_str_reg64_base(rt: u8, rm: u8) -> u32 {
     0xF820_6800
-        | (((rm as u32) & 0x1f) << 16)
-        | ((SFI_SLICE_BASE_REG as u32) << 5)
-        | ((rt as u32) & 0x1f)
+        | ((u32_of(rm) & 0x1f) << 16)
+        | (u32_of(SFI_SLICE_BASE_REG) << 5)
+        | (u32_of(rt) & 0x1f)
 }
 
 /// Encodes a Monocle (ASIA CCS '25) 2-word Spectre-PHT masked load:
@@ -246,15 +263,15 @@ pub const fn encode_and_mask_pht_store(rt: u8, masked_reg: u8, idx_reg: u8) -> [
 #[inline]
 pub const fn encode_cmp_slice_len(rn: u8) -> u32 {
     0xEB00_0000
-        | ((SFI_SLICE_LEN_REG as u32) << 16)
-        | (((rn as u32) & 0x1f) << 5)
+        | (u32_of(SFI_SLICE_LEN_REG) << 16)
+        | ((u32_of(rn) & 0x1f) << 5)
         | 31
 }
 
 /// Encodes conditional branch `b.<cond> #imm19` (PC-relative word delta in `-262144..=262143`).
 #[inline]
 pub const fn encode_b_cond(cond: u8, imm19: i32) -> u32 {
-    0x5400_0000 | ((imm19.cast_unsigned() & 0x7_FFFF) << 5) | ((cond as u32) & 0x0f)
+    0x5400_0000 | ((imm19.cast_unsigned() & 0x7_FFFF) << 5) | (u32_of(cond) & 0x0f)
 }
 
 /// Encodes a 64-bit ARM64 `CSEL Xd, Xn, Xm, cond` instruction (`sf=1`, ARM ARM C6.2.68).
@@ -264,10 +281,10 @@ pub const fn encode_b_cond(cond: u8, imm19: i32) -> u32 {
 #[inline]
 pub const fn encode_csel_x(rd: u8, rn: u8, rm: u8, cond: u8) -> u32 {
     0x9A80_0000
-        | (((rm as u32) & 0x1f) << 16)
-        | (((cond as u32) & 0x0f) << 12)
-        | (((rn as u32) & 0x1f) << 5)
-        | ((rd as u32) & 0x1f)
+        | ((u32_of(rm) & 0x1f) << 16)
+        | ((u32_of(cond) & 0x0f) << 12)
+        | ((u32_of(rn) & 0x1f) << 5)
+        | (u32_of(rd) & 0x1f)
 }
 
 /// Appends one 32-bit ARM64 instruction word in little-endian order into `code`.

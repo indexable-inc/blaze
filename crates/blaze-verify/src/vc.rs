@@ -140,10 +140,10 @@ impl TheorySlice {
 }
 
 /// Read-only view of an obligation after Verus-style unreachable-context pruning and sound
-/// theory isolation (allocates only temporary scratch vectors in `scratch`, zero IR mutation).
-pub struct PrunedObligation<'alloc> {
+/// theory isolation (zero stored allocators).
+pub struct PrunedObligation<'id> {
     /// Kept hypothesis conjuncts in deterministic original order.
-    pub kept_assumptions: OwnVec<PredId, Alloc<'alloc>>,
+    pub kept_assumptions: UnmanagedVec<'id, PredId>,
     /// Goal formula after stripping top-level implication premises.
     pub goal: PredId,
     /// Exact kept/pruned assumption counts.
@@ -152,18 +152,49 @@ pub struct PrunedObligation<'alloc> {
     pub slice: TheorySlice,
 }
 
-/// Partition of verification obligations into isolated [`TheorySlice`] buckets (Verus SOSP '24).
-pub struct TheoryPartition<'alloc> {
-    pub linear_int: OwnVec<VcObligation, Alloc<'alloc>>,
-    pub bit_vector: OwnVec<VcObligation, Alloc<'alloc>>,
-    pub nonlinear_arith: OwnVec<VcObligation, Alloc<'alloc>>,
+impl<'id> PrunedObligation<'id> {
+    /// Releases the backing vector explicitly.
+    #[inline]
+    pub fn free(self, alloc: &BrandedAlloc<'id, Alloc<'_>>) {
+        self.kept_assumptions.free(alloc);
+    }
 }
 
-impl<'alloc> TheoryPartition<'alloc> {
+impl<'id> DropWith<&BrandedAlloc<'id, Alloc<'_>>> for PrunedObligation<'id> {
+    #[inline]
+    fn drop_with(self, alloc: &BrandedAlloc<'id, Alloc<'_>>) {
+        self.free(alloc);
+    }
+}
+
+/// Partition of verification obligations into isolated [`TheorySlice`] buckets (Verus SOSP '24,
+/// zero stored allocators).
+pub struct TheoryPartition<'id> {
+    pub linear_int: UnmanagedVec<'id, VcObligation>,
+    pub bit_vector: UnmanagedVec<'id, VcObligation>,
+    pub nonlinear_arith: UnmanagedVec<'id, VcObligation>,
+}
+
+impl<'id> TheoryPartition<'id> {
     /// Total number of obligations across all three theory slices.
     #[inline]
     pub fn total_len(&self) -> usize {
         self.linear_int.len() + self.bit_vector.len() + self.nonlinear_arith.len()
+    }
+
+    /// Releases all three bucket vectors explicitly.
+    #[inline]
+    pub fn free(self, alloc: &BrandedAlloc<'id, Alloc<'_>>) {
+        self.linear_int.free(alloc);
+        self.bit_vector.free(alloc);
+        self.nonlinear_arith.free(alloc);
+    }
+}
+
+impl<'id> DropWith<&BrandedAlloc<'id, Alloc<'_>>> for TheoryPartition<'id> {
+    #[inline]
+    fn drop_with(self, alloc: &BrandedAlloc<'id, Alloc<'_>>) {
+        self.free(alloc);
     }
 }
 
@@ -293,13 +324,10 @@ pub fn generate_vcs_planted<'id>(
     }
     out.try_reserve(alloc, after.len()).map_err(|_| VerifyError::AllocFailure)?;
 
-    let mut i = 0;
-    while i < after.len() {
-        let ob = after[i];
+    for (i, &ob) in after.iter().enumerate() {
         let guarded = vc_gen.ir.implies(contract.requires, ob.pred, alloc)?;
         out.try_push(alloc, VcObligation { id: VcId(i as u32), kind: ob.kind, pred: guarded })
             .map_err(|_| VerifyError::AllocFailure)?;
-        i += 1;
     }
 
     let obligations = LinearGuard::dismiss(out);
@@ -769,26 +797,57 @@ pub(crate) fn is_bitvector_func_name(name: &str) -> bool {
         || name.starts_with("bv_")
 }
 
+/// Fixed stack capacity for zero-allocation iterative AST traversals (`SHIPPED.max_depth == 128`).
+const ITER_STACK_CAP: usize = 512;
+
+#[inline]
+fn stack_push<T: Copy>(
+    buf: &mut [T; ITER_STACK_CAP],
+    sp: &mut usize,
+    item: T,
+    depth: u32,
+    max_depth: u32,
+) -> Result<(), VerifyError> {
+    let Some(slot) = buf.get_mut(*sp) else {
+        return Err(VerifyError::DepthExceeded { depth, limit: max_depth });
+    };
+    *slot = item;
+    *sp += 1;
+    Ok(())
+}
+
 /// Returns `true` iff `expr` evaluates solely from integer constants (no variables, lengths, or
 /// function calls), so multiplying by it remains strictly linear.
 pub(crate) fn is_const_expr(
     ir: &VerifyIr<'_>,
     expr: ExprId,
-    depth: u32,
+    initial_depth: u32,
     max_depth: u32,
 ) -> Result<bool, VerifyError> {
-    if depth > max_depth {
-        return Err(VerifyError::DepthExceeded { depth, limit: max_depth });
-    }
-    match ir.expr(expr)? {
-        Expr::Const(_) => Ok(true),
-        Expr::Neg(a) => is_const_expr(ir, a, depth + 1, max_depth),
-        Expr::Add(a, b) | Expr::Sub(a, b) | Expr::Mul(a, b) => {
-            Ok(is_const_expr(ir, a, depth + 1, max_depth)?
-                && is_const_expr(ir, b, depth + 1, max_depth)?)
+    let mut stack = [(expr, initial_depth); ITER_STACK_CAP];
+    let mut sp = 1usize;
+    while sp > 0 {
+        sp -= 1;
+        let Some(&(cur, depth)) = stack.get(sp) else {
+            break;
+        };
+        if depth > max_depth {
+            return Err(VerifyError::DepthExceeded { depth, limit: max_depth });
         }
-        Expr::Var(_) | Expr::Len(_) | Expr::App { .. } | Expr::App2 { .. } => Ok(false),
+        let next = depth + 1;
+        match ir.expr(cur)? {
+            Expr::Const(_) => {}
+            Expr::Neg(a) => stack_push(&mut stack, &mut sp, (a, next), next, max_depth)?,
+            Expr::Add(a, b) | Expr::Sub(a, b) | Expr::Mul(a, b) => {
+                stack_push(&mut stack, &mut sp, (b, next), next, max_depth)?;
+                stack_push(&mut stack, &mut sp, (a, next), next, max_depth)?;
+            }
+            Expr::Var(_) | Expr::Len(_) | Expr::App { .. } | Expr::App2 { .. } => {
+                return Ok(false);
+            }
+        }
     }
+    Ok(true)
 }
 
 /// Classifies `pred` into its minimal required [`TheorySlice`].
@@ -809,69 +868,89 @@ pub fn classify_pred_theory(ir: &VerifyIr<'_>, pred: PredId) -> Result<TheorySli
 fn scan_pred_theory(
     ir: &VerifyIr<'_>,
     pred: PredId,
-    depth: u32,
+    initial_depth: u32,
     max_depth: u32,
     has_nonlinear: &mut bool,
     has_bv: &mut bool,
 ) -> Result<(), VerifyError> {
-    if depth > max_depth {
-        return Err(VerifyError::DepthExceeded { depth, limit: max_depth });
-    }
-    match ir.pred(pred)? {
-        Pred::True | Pred::False => Ok(()),
-        Pred::Cmp { lhs, rhs, .. } => {
-            scan_expr_theory(ir, lhs, depth + 1, max_depth, has_nonlinear, has_bv)?;
-            scan_expr_theory(ir, rhs, depth + 1, max_depth, has_nonlinear, has_bv)
+    let mut stack = [(pred, initial_depth); ITER_STACK_CAP];
+    let mut sp = 1usize;
+    while sp > 0 {
+        sp -= 1;
+        let Some(&(cur, depth)) = stack.get(sp) else {
+            break;
+        };
+        if depth > max_depth {
+            return Err(VerifyError::DepthExceeded { depth, limit: max_depth });
         }
-        Pred::Not(p) => scan_pred_theory(ir, p, depth + 1, max_depth, has_nonlinear, has_bv),
-        Pred::And(a, b) | Pred::Or(a, b) | Pred::Implies(a, b) => {
-            scan_pred_theory(ir, a, depth + 1, max_depth, has_nonlinear, has_bv)?;
-            scan_pred_theory(ir, b, depth + 1, max_depth, has_nonlinear, has_bv)
+        let next = depth + 1;
+        match ir.pred(cur)? {
+            Pred::True | Pred::False => {}
+            Pred::Cmp { lhs, rhs, .. } => {
+                scan_expr_theory(ir, lhs, next, max_depth, has_nonlinear, has_bv)?;
+                scan_expr_theory(ir, rhs, next, max_depth, has_nonlinear, has_bv)?;
+            }
+            Pred::Not(p) => stack_push(&mut stack, &mut sp, (p, next), next, max_depth)?,
+            Pred::And(a, b) | Pred::Or(a, b) | Pred::Implies(a, b) => {
+                stack_push(&mut stack, &mut sp, (b, next), next, max_depth)?;
+                stack_push(&mut stack, &mut sp, (a, next), next, max_depth)?;
+            }
         }
     }
+    Ok(())
 }
 
 fn scan_expr_theory(
     ir: &VerifyIr<'_>,
     expr: ExprId,
-    depth: u32,
+    initial_depth: u32,
     max_depth: u32,
     has_nonlinear: &mut bool,
     has_bv: &mut bool,
 ) -> Result<(), VerifyError> {
-    if depth > max_depth {
-        return Err(VerifyError::DepthExceeded { depth, limit: max_depth });
+    let mut stack = [(expr, initial_depth); ITER_STACK_CAP];
+    let mut sp = 1usize;
+    while sp > 0 {
+        sp -= 1;
+        let Some(&(cur, depth)) = stack.get(sp) else {
+            break;
+        };
+        if depth > max_depth {
+            return Err(VerifyError::DepthExceeded { depth, limit: max_depth });
+        }
+        let next = depth + 1;
+        match ir.expr(cur)? {
+            Expr::Const(_) | Expr::Var(_) | Expr::Len(_) => {}
+            Expr::Neg(a) => stack_push(&mut stack, &mut sp, (a, next), next, max_depth)?,
+            Expr::Add(a, b) | Expr::Sub(a, b) => {
+                stack_push(&mut stack, &mut sp, (b, next), next, max_depth)?;
+                stack_push(&mut stack, &mut sp, (a, next), next, max_depth)?;
+            }
+            Expr::Mul(a, b) => {
+                let a_const = is_const_expr(ir, a, next, max_depth)?;
+                let b_const = is_const_expr(ir, b, next, max_depth)?;
+                if !a_const && !b_const {
+                    *has_nonlinear = true;
+                }
+                stack_push(&mut stack, &mut sp, (b, next), next, max_depth)?;
+                stack_push(&mut stack, &mut sp, (a, next), next, max_depth)?;
+            }
+            Expr::App { func, arg } => {
+                if is_bitvector_func_name(ir.func_name(func)) {
+                    *has_bv = true;
+                }
+                stack_push(&mut stack, &mut sp, (arg, next), next, max_depth)?;
+            }
+            Expr::App2 { func, lhs, rhs } => {
+                if is_bitvector_func_name(ir.func_name(func)) {
+                    *has_bv = true;
+                }
+                stack_push(&mut stack, &mut sp, (rhs, next), next, max_depth)?;
+                stack_push(&mut stack, &mut sp, (lhs, next), next, max_depth)?;
+            }
+        }
     }
-    match ir.expr(expr)? {
-        Expr::Const(_) | Expr::Var(_) | Expr::Len(_) => Ok(()),
-        Expr::Neg(a) => scan_expr_theory(ir, a, depth + 1, max_depth, has_nonlinear, has_bv),
-        Expr::Add(a, b) | Expr::Sub(a, b) => {
-            scan_expr_theory(ir, a, depth + 1, max_depth, has_nonlinear, has_bv)?;
-            scan_expr_theory(ir, b, depth + 1, max_depth, has_nonlinear, has_bv)
-        }
-        Expr::Mul(a, b) => {
-            let a_const = is_const_expr(ir, a, depth + 1, max_depth)?;
-            let b_const = is_const_expr(ir, b, depth + 1, max_depth)?;
-            if !a_const && !b_const {
-                *has_nonlinear = true;
-            }
-            scan_expr_theory(ir, a, depth + 1, max_depth, has_nonlinear, has_bv)?;
-            scan_expr_theory(ir, b, depth + 1, max_depth, has_nonlinear, has_bv)
-        }
-        Expr::App { func, arg } => {
-            if is_bitvector_func_name(ir.func_name(func)) {
-                *has_bv = true;
-            }
-            scan_expr_theory(ir, arg, depth + 1, max_depth, has_nonlinear, has_bv)
-        }
-        Expr::App2 { func, lhs, rhs } => {
-            if is_bitvector_func_name(ir.func_name(func)) {
-                *has_bv = true;
-            }
-            scan_expr_theory(ir, lhs, depth + 1, max_depth, has_nonlinear, has_bv)?;
-            scan_expr_theory(ir, rhs, depth + 1, max_depth, has_nonlinear, has_bv)
-        }
-    }
+    Ok(())
 }
 
 #[inline]
@@ -900,7 +979,7 @@ pub(crate) fn unwrap_goal(ir: &VerifyIr<'_>, pred: PredId) -> Result<PredId, Ver
     Ok(cur)
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum ReachSym {
     Var(VarId),
     Func(FuncSymId),
@@ -911,19 +990,21 @@ fn push_unique_sym_from(
     start: usize,
     sym: ReachSym,
 ) -> Result<(), VerifyError> {
-    if !syms.as_slice()[start..].contains(&sym) {
+    let tail = match syms.as_slice().get(start..) {
+        Some(s) => s,
+        None => &[],
+    };
+    if !tail.contains(&sym) {
         syms.try_push(sym).map_err(|_| VerifyError::AllocFailure)?;
     }
     Ok(())
 }
 
 fn shares_any_sym(a: &[ReachSym], b: &[ReachSym]) -> bool {
-    let mut i = 0;
-    while i < a.len() {
-        if b.contains(&a[i]) {
+    for sym in a {
+        if b.contains(sym) {
             return true;
         }
-        i += 1;
     }
     false
 }
@@ -932,20 +1013,26 @@ fn flatten_and_conjuncts(
     ir: &VerifyIr<'_>,
     pred: PredId,
     out: &mut OwnVec<PredId, Alloc<'_>>,
-    depth: u32,
+    initial_depth: u32,
     max_depth: u32,
 ) -> Result<(), VerifyError> {
-    if depth > max_depth {
-        return Err(VerifyError::DepthExceeded { depth, limit: max_depth });
-    }
-    match ir.pred(pred)? {
-        Pred::True => Ok(()),
-        Pred::And(a, b) => {
-            flatten_and_conjuncts(ir, a, out, depth + 1, max_depth)?;
-            flatten_and_conjuncts(ir, b, out, depth + 1, max_depth)
+    let scratch = *out.allocator();
+    let mut stack: OwnVec<(PredId, u32), Alloc<'_>> = OwnVec::new_in(scratch);
+    stack.try_push((pred, initial_depth)).map_err(|_| VerifyError::AllocFailure)?;
+    while let Some((cur, depth)) = stack.pop() {
+        if depth > max_depth {
+            return Err(VerifyError::DepthExceeded { depth, limit: max_depth });
         }
-        _ => out.try_push(pred).map_err(|_| VerifyError::AllocFailure),
+        match ir.pred(cur)? {
+            Pred::True => {}
+            Pred::And(a, b) => {
+                stack.try_push((b, depth + 1)).map_err(|_| VerifyError::AllocFailure)?;
+                stack.try_push((a, depth + 1)).map_err(|_| VerifyError::AllocFailure)?;
+            }
+            _ => out.try_push(cur).map_err(|_| VerifyError::AllocFailure)?,
+        }
     }
+    Ok(())
 }
 
 fn collect_pred_syms(
@@ -953,24 +1040,33 @@ fn collect_pred_syms(
     pred: PredId,
     out: &mut OwnVec<ReachSym, Alloc<'_>>,
     start: usize,
-    depth: u32,
+    initial_depth: u32,
     max_depth: u32,
 ) -> Result<(), VerifyError> {
-    if depth > max_depth {
-        return Err(VerifyError::DepthExceeded { depth, limit: max_depth });
-    }
-    match ir.pred(pred)? {
-        Pred::True | Pred::False => Ok(()),
-        Pred::Cmp { lhs, rhs, .. } => {
-            collect_expr_syms(ir, lhs, out, start, depth + 1, max_depth)?;
-            collect_expr_syms(ir, rhs, out, start, depth + 1, max_depth)
+    let scratch = *out.allocator();
+    let mut stack: OwnVec<(PredId, u32), Alloc<'_>> = OwnVec::new_in(scratch);
+    stack.try_push((pred, initial_depth)).map_err(|_| VerifyError::AllocFailure)?;
+    while let Some((cur, depth)) = stack.pop() {
+        if depth > max_depth {
+            return Err(VerifyError::DepthExceeded { depth, limit: max_depth });
         }
-        Pred::Not(p) => collect_pred_syms(ir, p, out, start, depth + 1, max_depth),
-        Pred::And(a, b) | Pred::Or(a, b) | Pred::Implies(a, b) => {
-            collect_pred_syms(ir, a, out, start, depth + 1, max_depth)?;
-            collect_pred_syms(ir, b, out, start, depth + 1, max_depth)
+        let next = depth + 1;
+        match ir.pred(cur)? {
+            Pred::True | Pred::False => {}
+            Pred::Cmp { lhs, rhs, .. } => {
+                collect_expr_syms(ir, lhs, out, start, next, max_depth)?;
+                collect_expr_syms(ir, rhs, out, start, next, max_depth)?;
+            }
+            Pred::Not(p) => {
+                stack.try_push((p, next)).map_err(|_| VerifyError::AllocFailure)?;
+            }
+            Pred::And(a, b) | Pred::Or(a, b) | Pred::Implies(a, b) => {
+                stack.try_push((b, next)).map_err(|_| VerifyError::AllocFailure)?;
+                stack.try_push((a, next)).map_err(|_| VerifyError::AllocFailure)?;
+            }
         }
     }
+    Ok(())
 }
 
 fn collect_expr_syms(
@@ -978,55 +1074,65 @@ fn collect_expr_syms(
     expr: ExprId,
     out: &mut OwnVec<ReachSym, Alloc<'_>>,
     start: usize,
-    depth: u32,
+    initial_depth: u32,
     max_depth: u32,
 ) -> Result<(), VerifyError> {
-    if depth > max_depth {
-        return Err(VerifyError::DepthExceeded { depth, limit: max_depth });
+    let scratch = *out.allocator();
+    let mut stack: OwnVec<(ExprId, u32), Alloc<'_>> = OwnVec::new_in(scratch);
+    stack.try_push((expr, initial_depth)).map_err(|_| VerifyError::AllocFailure)?;
+    while let Some((cur, depth)) = stack.pop() {
+        if depth > max_depth {
+            return Err(VerifyError::DepthExceeded { depth, limit: max_depth });
+        }
+        let next = depth + 1;
+        match ir.expr(cur)? {
+            Expr::Const(_) => {}
+            Expr::Var(v) | Expr::Len(v) => push_unique_sym_from(out, start, ReachSym::Var(v))?,
+            Expr::Neg(a) => {
+                stack.try_push((a, next)).map_err(|_| VerifyError::AllocFailure)?;
+            }
+            Expr::Add(a, b) | Expr::Sub(a, b) | Expr::Mul(a, b) => {
+                stack.try_push((b, next)).map_err(|_| VerifyError::AllocFailure)?;
+                stack.try_push((a, next)).map_err(|_| VerifyError::AllocFailure)?;
+            }
+            Expr::App { func, arg } => {
+                push_unique_sym_from(out, start, ReachSym::Func(func))?;
+                stack.try_push((arg, next)).map_err(|_| VerifyError::AllocFailure)?;
+            }
+            Expr::App2 { func, lhs, rhs } => {
+                push_unique_sym_from(out, start, ReachSym::Func(func))?;
+                stack.try_push((rhs, next)).map_err(|_| VerifyError::AllocFailure)?;
+                stack.try_push((lhs, next)).map_err(|_| VerifyError::AllocFailure)?;
+            }
+        }
     }
-    match ir.expr(expr)? {
-        Expr::Const(_) => Ok(()),
-        Expr::Var(v) | Expr::Len(v) => push_unique_sym_from(out, start, ReachSym::Var(v)),
-        Expr::Neg(a) => collect_expr_syms(ir, a, out, start, depth + 1, max_depth),
-        Expr::Add(a, b) | Expr::Sub(a, b) | Expr::Mul(a, b) => {
-            collect_expr_syms(ir, a, out, start, depth + 1, max_depth)?;
-            collect_expr_syms(ir, b, out, start, depth + 1, max_depth)
-        }
-        Expr::App { func, arg } => {
-            push_unique_sym_from(out, start, ReachSym::Func(func))?;
-            collect_expr_syms(ir, arg, out, start, depth + 1, max_depth)
-        }
-        Expr::App2 { func, lhs, rhs } => {
-            push_unique_sym_from(out, start, ReachSym::Func(func))?;
-            collect_expr_syms(ir, lhs, out, start, depth + 1, max_depth)?;
-            collect_expr_syms(ir, rhs, out, start, depth + 1, max_depth)
-        }
-    }
+    Ok(())
 }
 
 /// Decomposes `pred` into `(assumptions ==> goal)`, classifies `goal`'s [`TheorySlice`],
 /// prunes all unreachable and out-of-slice assumptions by transitive variable/function
 /// reachability (Verus SOSP '24), and returns the isolated [`PrunedObligation`].
-pub fn prune_and_isolate_context<'alloc>(
+pub fn prune_and_isolate_context<'id>(
     ir: &VerifyIr<'_>,
     pred: PredId,
-    scratch: Alloc<'alloc>,
-) -> Result<PrunedObligation<'alloc>, VerifyError> {
+    alloc: &BrandedAlloc<'id, Alloc<'_>>,
+) -> Result<PrunedObligation<'id>, VerifyError> {
     let goal = unwrap_goal(ir, pred)?;
     let slice = classify_pred_theory(ir, goal)?;
-    prune_context_for_slice(ir, pred, slice, scratch)
+    prune_context_for_slice(ir, pred, slice, alloc)
 }
 
 /// Decomposes `pred` into `(assumptions ==> goal)` and prunes all assumptions unreachable from
 /// `goal` or incompatible with `target_slice` (Verus SOSP '24).
-pub fn prune_context_for_slice<'alloc>(
+pub fn prune_context_for_slice<'id>(
     ir: &VerifyIr<'_>,
     pred: PredId,
     target_slice: TheorySlice,
-    scratch: Alloc<'alloc>,
-) -> Result<PrunedObligation<'alloc>, VerifyError> {
+    alloc: &BrandedAlloc<'id, Alloc<'_>>,
+) -> Result<PrunedObligation<'id>, VerifyError> {
     let max_depth = ir.limits().max_depth;
-    let mut all_assumptions: OwnVec<PredId, Alloc<'alloc>> = OwnVec::new_in(scratch);
+    let scratch = *alloc.alloc();
+    let mut all_assumptions: OwnVec<PredId, Alloc<'_>> = OwnVec::new_in(scratch);
 
     let mut cur = pred;
     let mut depth = 0u32;
@@ -1043,7 +1149,7 @@ pub fn prune_context_for_slice<'alloc>(
     let m = all_assumptions.len();
     if m == 0 {
         return Ok(PrunedObligation {
-            kept_assumptions: OwnVec::new_in(scratch),
+            kept_assumptions: UnmanagedVec::new(),
             goal,
             stats: PruneStats::ZERO,
             slice: target_slice,
@@ -1051,22 +1157,20 @@ pub fn prune_context_for_slice<'alloc>(
     }
 
     // Seed reachable symbols from the goal formula.
-    let mut reachable: OwnVec<ReachSym, Alloc<'alloc>> = OwnVec::new_in(scratch);
+    let mut reachable: OwnVec<ReachSym, Alloc<'_>> = OwnVec::new_in(scratch);
     collect_pred_syms(ir, goal, &mut reachable, 0, 0, max_depth)?;
     let goal_is_ground = reachable.is_empty();
 
     // Collect symbol spans and theory eligibility for every assumption conjunct.
-    let mut hyp_syms: OwnVec<ReachSym, Alloc<'alloc>> = OwnVec::new_in(scratch);
-    let mut hyp_spans: OwnVec<(usize, usize), Alloc<'alloc>> = OwnVec::new_in(scratch);
-    let mut eligible: OwnVec<u8, Alloc<'alloc>> = OwnVec::new_in(scratch);
-    let mut kept_flags: OwnVec<u8, Alloc<'alloc>> = OwnVec::new_in(scratch);
+    let mut hyp_syms: OwnVec<ReachSym, Alloc<'_>> = OwnVec::new_in(scratch);
+    let mut hyp_spans: OwnVec<(usize, usize), Alloc<'_>> = OwnVec::new_in(scratch);
+    let mut eligible: OwnVec<u8, Alloc<'_>> = OwnVec::new_in(scratch);
+    let mut kept_flags: OwnVec<u8, Alloc<'_>> = OwnVec::new_in(scratch);
     hyp_spans.try_reserve(m).map_err(|_| VerifyError::AllocFailure)?;
     eligible.try_reserve(m).map_err(|_| VerifyError::AllocFailure)?;
     kept_flags.try_reserve(m).map_err(|_| VerifyError::AllocFailure)?;
 
-    let mut i = 0;
-    while i < m {
-        let h = all_assumptions[i];
+    for &h in all_assumptions.as_slice() {
         let h_slice = classify_pred_theory(ir, h)?;
         let is_ok = hypothesis_compatible_with_slice(h_slice, target_slice);
         eligible.try_push(if is_ok { 1 } else { 0 }).map_err(|_| VerifyError::AllocFailure)?;
@@ -1082,7 +1186,6 @@ pub fn prune_context_for_slice<'alloc>(
         kept_flags
             .try_push(if keep_init { 1 } else { 0 })
             .map_err(|_| VerifyError::AllocFailure)?;
-        i += 1;
     }
 
     // Transitive variable/predicate reachability fixpoint from `goal`.
@@ -1090,44 +1193,46 @@ pub fn prune_context_for_slice<'alloc>(
         let mut changed = true;
         while changed {
             changed = false;
-            let mut idx = 0;
-            while idx < m {
-                if eligible[idx] != 0 && kept_flags[idx] == 0 {
-                    let (start, len) = hyp_spans[idx];
-                    let slice_syms = &hyp_syms.as_slice()[start..start + len];
+            for ((&elig, kept_slot), &(start, len)) in eligible
+                .as_slice()
+                .iter()
+                .zip(kept_flags.as_mut_slice().iter_mut())
+                .zip(hyp_spans.as_slice().iter())
+            {
+                if elig != 0 && *kept_slot == 0 {
+                    let slice_syms = match hyp_syms.as_slice().get(start..start + len) {
+                        Some(s) => s,
+                        None => &[],
+                    };
                     if shares_any_sym(slice_syms, reachable.as_slice()) {
-                        kept_flags[idx] = 1;
-                        let mut s = 0;
-                        while s < len {
-                            push_unique_sym_from(&mut reachable, 0, hyp_syms[start + s])?;
-                            s += 1;
+                        *kept_slot = 1;
+                        for &sym in slice_syms {
+                            push_unique_sym_from(&mut reachable, 0, sym)?;
                         }
                         changed = true;
                     }
                 }
-                idx += 1;
             }
         }
     }
 
-    let mut kept_assumptions: OwnVec<PredId, Alloc<'alloc>> = OwnVec::new_in(scratch);
+    let mut kept_guard = LinearGuard::new(
+        UnmanagedVec::new(),
+        move |v: UnmanagedVec<'id, PredId>| v.free(alloc),
+    );
     let mut kept_count = 0u32;
     let mut pruned_count = 0u32;
-    let mut k = 0;
-    while k < m {
-        if kept_flags[k] != 0 {
-            kept_assumptions
-                .try_push(all_assumptions[k])
-                .map_err(|_| VerifyError::AllocFailure)?;
+    for (&flag, &hyp) in kept_flags.as_slice().iter().zip(all_assumptions.as_slice().iter()) {
+        if flag != 0 {
+            kept_guard.try_push(alloc, hyp).map_err(|_| VerifyError::AllocFailure)?;
             kept_count = kept_count.saturating_add(1);
         } else {
             pruned_count = pruned_count.saturating_add(1);
         }
-        k += 1;
     }
 
     Ok(PrunedObligation {
-        kept_assumptions,
+        kept_assumptions: LinearGuard::dismiss(kept_guard),
         goal,
         stats: PruneStats { kept_assumptions: kept_count, pruned_assumptions: pruned_count },
         slice: target_slice,
@@ -1136,35 +1241,35 @@ pub fn prune_context_for_slice<'alloc>(
 
 /// Partitions `obligations` into isolated [`TheorySlice`] buckets based on each obligation's
 /// goal formula (ignoring unrelated/out-of-slice outer hypotheses).
-pub fn partition_obligations_by_theory<'alloc>(
+pub fn partition_obligations_by_theory<'id>(
     ir: &VerifyIr<'_>,
     obligations: &[VcObligation],
-    scratch: Alloc<'alloc>,
-) -> Result<TheoryPartition<'alloc>, VerifyError> {
-    let mut part = TheoryPartition {
-        linear_int: OwnVec::new_in(scratch),
-        bit_vector: OwnVec::new_in(scratch),
-        nonlinear_arith: OwnVec::new_in(scratch),
-    };
-    let mut i = 0;
-    while i < obligations.len() {
-        let ob = obligations[i];
+    alloc: &BrandedAlloc<'id, Alloc<'_>>,
+) -> Result<TheoryPartition<'id>, VerifyError> {
+    let mut part = LinearGuard::new(
+        TheoryPartition {
+            linear_int: UnmanagedVec::new(),
+            bit_vector: UnmanagedVec::new(),
+            nonlinear_arith: UnmanagedVec::new(),
+        },
+        move |p: TheoryPartition<'id>| p.free(alloc),
+    );
+    for &ob in obligations {
         let goal = unwrap_goal(ir, ob.pred)?;
         let slice = classify_pred_theory(ir, goal)?;
         match slice {
             TheorySlice::LinearInt => {
-                part.linear_int.try_push(ob).map_err(|_| VerifyError::AllocFailure)?;
+                part.linear_int.try_push(alloc, ob).map_err(|_| VerifyError::AllocFailure)?;
             }
             TheorySlice::BitVector => {
-                part.bit_vector.try_push(ob).map_err(|_| VerifyError::AllocFailure)?;
+                part.bit_vector.try_push(alloc, ob).map_err(|_| VerifyError::AllocFailure)?;
             }
             TheorySlice::NonlinearArith => {
-                part.nonlinear_arith.try_push(ob).map_err(|_| VerifyError::AllocFailure)?;
+                part.nonlinear_arith.try_push(alloc, ob).map_err(|_| VerifyError::AllocFailure)?;
             }
         }
-        i += 1;
     }
-    Ok(part)
+    Ok(LinearGuard::dismiss(part))
 }
 
 // ============================================================================
@@ -1232,10 +1337,7 @@ pub fn propagate_prophecy_bindings<'id>(
     let mut budget = StepBudget::new(limits.max_steps);
     let mut vc_gen = VcGen { ir, budget: &mut budget, plant_drop_inductive: false };
     let mut cur_pred = post_pred;
-    let mut i = bindings.len();
-    while i > 0 {
-        i -= 1;
-        let b = bindings[i];
+    for &b in bindings.iter().rev() {
         let proph_e = vc_gen.ir.var(b.prophecy, alloc)?;
         let owner_e = vc_gen.ir.var(b.owner, alloc)?;
         let renamed_post = vc_gen.subst_var_in_pred(cur_pred, b.owner, proph_e, 0, alloc)?;

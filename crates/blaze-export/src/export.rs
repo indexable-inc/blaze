@@ -9,7 +9,7 @@ use blaze_hash::{FixedState, Map, MapOpts};
 use blaze_ids::Hasher;
 use blaze_native::Platform as NativePlatform;
 use blaze_native::image::{FixTo as NativeFixTo, Region as NativeRegion, TlsReloc as NativeTlsReloc};
-use blaze_own::{AString, AVec, Alloc, String, Vec};
+use blaze_own::{AString, AVec, Alloc, BrandedAlloc, LinearGuard, String, Vec, with_brand};
 use blaze_tier::record::{
     FormError, RecordView, encode, read as read_record, seal, seal_x86_64,
 };
@@ -459,6 +459,8 @@ fn export_records_par_inner<'a, R: ExportRunner>(
     let t_eh_room = runner.now_ns();
     let room = eh_room_with_par(&members, program.personality, platform, program.natives, alloc, runner)?;
     times.eh_room_ns = runner.now_ns().saturating_sub(t_eh_room);
+    with_brand(|brand| {
+    let balloc = BrandedAlloc::new(alloc, brand);
     let (laid, text_plan) = lay_out_plan_par(
         &members,
         program.data,
@@ -470,9 +472,11 @@ fn export_records_par_inner<'a, R: ExportRunner>(
         init_plan,
         platform.is_x86_64(),
         alloc,
+        &balloc,
         runner,
         &mut times,
     )?;
+    let text_plan = LinearGuard::new(text_plan, |p| p.free(&balloc));
     let seed = program.profile.map_or([0u8; 32], |p| p.digest);
     let (eh, identity, bound, slots) = match platform {
         Platform::MacosArm64 => {
@@ -592,6 +596,7 @@ fn export_records_par_inner<'a, R: ExportRunner>(
     };
     let exported = summarize_exported(program.panic, program.profile, platform, &laid, eh.functions, bound, out.len(), identity)?;
     Ok((exported, times, slots))
+    })
 }
 
 /// Exports `program` (`bzcode10`) as a native shared library (`MH_DYLIB` on macOS arm64, ad-hoc
@@ -720,6 +725,8 @@ pub fn export_records_dylib_par_with_sections<'a, R: ExportRunner>(
     let t_eh_room = runner.now_ns();
     let room = eh_room_with_par(&members, program.personality, platform, program.natives, alloc, runner)?;
     times.eh_room_ns = runner.now_ns().saturating_sub(t_eh_room);
+    with_brand(|brand| {
+    let balloc = BrandedAlloc::new(alloc, brand);
     let (laid, text_plan) = lay_out_plan_par(
         &members,
         program.data,
@@ -731,9 +738,11 @@ pub fn export_records_dylib_par_with_sections<'a, R: ExportRunner>(
         init_plan,
         platform.is_x86_64(),
         alloc,
+        &balloc,
         runner,
         &mut times,
     )?;
+    let text_plan = LinearGuard::new(text_plan, |p| p.free(&balloc));
 
     // Resolve every requested `(c_name, Symbol)` to its placed function or static/vtable address.
     let mut fn_homes: Map<Symbol, Option<u64>, FixedState, Alloc<'a>> =
@@ -869,6 +878,7 @@ pub fn export_records_dylib_par_with_sections<'a, R: ExportRunner>(
     };
     let exported = summarize_exported(program.panic, program.profile, platform, &laid, eh.functions, bound, out.len(), identity)?;
     Ok((exported, times))
+    })
 }
 
 #[allow(clippy::too_many_arguments)]

@@ -236,7 +236,7 @@ fn view_iconst_u64(view: &View<'_>, v: Value) -> Option<u64> {
 // -----------------------------------------------------------------------------
 
 /// Options configuring [`emit_mfunc_ssa_a64`] (Rule 83).
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy)]
 pub struct MIseOpts<'a> {
     pub machine: Machine,
     pub call_mode: CallMode,

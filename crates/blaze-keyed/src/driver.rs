@@ -1882,7 +1882,7 @@ impl<'s, 'm, M: Memo, X: Executor, A: Allocator + Copy, W: Walker> Driver<'s, 'm
         for p in 0..self.progs.len() {
             payload.extend_from_slice(&self.progs.kept_key(p).map_or(ZERO, |key| key.id()).0);
         }
-        let value = outside::write_value(&settled.address, &[], &payload);
+        let value = outside::write_value(&settled.address, &[], &payload, self.alloc);
         if let Some(found) = self.audit_cert.take() {
             let ran = self.ran;
             return match *found == value[..] {
@@ -1920,7 +1920,7 @@ impl<'s, 'm, M: Memo, X: Executor, A: Allocator + Copy, W: Walker> Driver<'s, 'm
             Want::ReadShape(_) => self.ready.push_back(Work::FileRead),
             Want::PutShape(at) => {
                 let shape = self.cert_shape.as_deref().unwrap_or(&[]);
-                self.cert_shape_record = Some(Aligned::copy_from(&outside::write_shape(&at, shape)));
+                self.cert_shape_record = Some(Aligned::copy_from(&outside::write_shape(&at, shape, self.alloc)));
                 self.ready.push_back(Work::FilePut);
             }
             Want::PutValue(_) => self.ready.push_back(Work::FilePut),
@@ -2863,7 +2863,7 @@ impl<'s, 'm, M: Memo, X: Executor, A: Allocator + Copy, W: Walker> Driver<'s, 'm
             Some(node) => {
                 let mut ids = Vec::with_capacity_in(reads.len(), alloc);
                 ids.extend(reads.iter().map(|read| read.id));
-                slot.node_bytes = Some(Aligned::copy_from(&record::write_shape(&node, &ids)));
+                slot.node_bytes = Some(Aligned::copy_from(&record::write_shape(&node, &ids, alloc)));
                 self.ready.push_back(Work::PutNode(u, s));
             }
             None => self.ready.push_back(Work::PutRecord(u, s)),
@@ -3525,7 +3525,7 @@ impl<'s, 'm, M: Memo, X: Executor, A: Allocator + Copy, W: Walker> Driver<'s, 'm
         };
         let universe = record::universe(surface_result, made_digest, &deps_uds);
         let mark = unit.mark;
-        let mark_bytes = record::write_mark(&mark, manifest.id(), surface, universe);
+        let mark_bytes = record::write_mark(&mark, manifest.id(), surface, universe, alloc);
         if let Some(found) = unit.audit_mark.take()
             && *found != mark_bytes[..]
         {
@@ -3900,7 +3900,7 @@ struct NewEntry<A: Allocator> {
 
 /// A chunk of `entries`: its dictionary of every id the entries' shapes ask, their shapes as
 /// ordinals, and the postings. Floor: one sort of the ids, one pass.
-fn build_chunk<A: Allocator + Copy>(unit: ContentId, file: ContentId, entries: &mut [NewEntry<A>], alloc: A) -> (Key<UnitChunk>, Vec<u8>) {
+fn build_chunk<A: Allocator + Copy>(unit: ContentId, file: ContentId, entries: &mut [NewEntry<A>], alloc: A) -> (Key<UnitChunk>, Vec<u8, A>) {
     let mut dictionary = Vec::new_in(alloc);
     for entry in entries.iter() {
         dictionary.extend_from_slice(&entry.shape);
@@ -3937,7 +3937,7 @@ fn build_chunk<A: Allocator + Copy>(unit: ContentId, file: ContentId, entries: &
         }
     }
     posting_at.push(postings.len() as u32);
-    record::write_chunk(&ChunkParts { unit, file, entries: &rows, shapes: &shapes, dictionary: &dictionary, postings: &postings, posting_at: &posting_at })
+    record::write_chunk(&ChunkParts { unit, file, entries: &rows, shapes: &shapes, dictionary: &dictionary, postings: &postings, posting_at: &posting_at }, alloc)
 }
 
 /// The digest now of fact `id` as a kept item read it: its row of the last dictionary.
@@ -3948,7 +3948,7 @@ fn kept_digest<A: Allocator>(unit: &Unit<'_, A>, id: &ContentId) -> Option<Conte
 
 /// The unit's chunks (each reused when nothing in its file moved, else rebuilt) and its root:
 /// `unit.chunk_out` is filled, and the root's address and bytes returned.
-fn build_manifest<A: Allocator + Copy>(u: u32, unit: &mut Unit<'_, A>, alloc: A) -> Result<(Key<UnitManifest>, Vec<u8>), Failure> {
+fn build_manifest<A: Allocator + Copy>(u: u32, unit: &mut Unit<'_, A>, alloc: A) -> Result<(Key<UnitManifest>, Vec<u8, A>), Failure> {
     let n = unit.files.len();
     let unit_id = unit.text.id();
     let mut files = Vec::with_capacity_in(n, alloc);
@@ -4098,7 +4098,7 @@ fn build_manifest<A: Allocator + Copy>(u: u32, unit: &mut Unit<'_, A>, alloc: A)
         made: &unit.made,
         makers: &unit.makers,
     };
-    Ok(record::write_manifest(&parts))
+    Ok(record::write_manifest(&parts, alloc))
 }
 
 #[cfg(test)]

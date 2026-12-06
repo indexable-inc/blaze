@@ -227,7 +227,7 @@ pub enum CallMode {
 /// Opt-in configuration for Lean-4-verified AArch64 Software Fault Isolation (SFI) + Spectre +
 /// fuel emission in `crates/blaze-emit/src/opt/` (`None` by default so normal non-SFI emission
 /// is 100% untouched).
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub struct SfiEmitConfig {
     /// Hardware Spectre hardening policy (`Off`, `Slh`, `Strict`).
     pub policy: blaze_lir::tenant_cert::SpectrePolicy,

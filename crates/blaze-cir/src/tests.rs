@@ -2282,6 +2282,7 @@ fn cir_graph_roundtrips_through_unified_hlir_to_lir_msl_and_wgsl() {
 
 #[test]
 fn finch_looplet_algebra_zero_collapse_folding_and_closed_form_sum() {
+    use blaze_own::{BrandedAlloc, DropWith, with_brand};
     use crate::ir::{IndexSpace, LoopletKind, LoopletProgram};
 
     let alloc = test_alloc();
@@ -2299,144 +2300,167 @@ fn finch_looplet_algebra_zero_collapse_folding_and_closed_form_sum() {
     assert_eq!((sparse_lp.lo, sparse_lp.hi), (0, 256));
     assert!(matches!(sparse_lp.kind, LoopletKind::Jumper { nnz: 16, stride_hint: 16, .. }));
 
-    // 2. Algebraic zero-collapse: `Run(0) * x -> Run(0)` and `Scale(0)(x) -> Run(0)`.
-    let mut prog = LoopletProgram::new(alloc);
-    let zero_run = prog.run(0, 64, 0.0);
-    let dense_in = prog.lookup(0, 64, 0, 1, 0);
-    let mul_zero_l = prog.thunk_binary(0, 64, ElemOp::Mul, zero_run, dense_in);
-    let mul_zero_r = prog.thunk_binary(0, 64, ElemOp::Mul, dense_in, zero_run);
-    let scale_zero = prog.thunk_unary(0, 64, ElemOp::scale(0.0), dense_in);
+    with_brand(|brand| {
+        let b_alloc = BrandedAlloc::new(alloc, brand);
 
-    let s_l = prog.simplify(mul_zero_l);
-    let s_r = prog.simplify(mul_zero_r);
-    let s_sc = prog.simplify(scale_zero);
-    assert!(prog.node(s_l).unwrap().kind.is_zero_run());
-    assert!(prog.node(s_r).unwrap().kind.is_zero_run());
-    assert!(prog.node(s_sc).unwrap().kind.is_zero_run());
-    assert_eq!(prog.stats().zero_collapses, 3);
+        // 2. Algebraic zero-collapse: `Run(0) * x -> Run(0)` and `Scale(0)(x) -> Run(0)`.
+        let mut prog = LoopletProgram::new();
+        let zero_run = prog.run(0, 64, 0.0, &b_alloc);
+        let dense_in = prog.lookup(0, 64, 0, 1, 0, &b_alloc);
+        let mul_zero_l = prog.thunk_binary(0, 64, ElemOp::Mul, zero_run, dense_in, &b_alloc);
+        let mul_zero_r = prog.thunk_binary(0, 64, ElemOp::Mul, dense_in, zero_run, &b_alloc);
+        let scale_zero = prog.thunk_unary(0, 64, ElemOp::scale(0.0), dense_in, &b_alloc);
 
-    // 3. Constant-run folding: `Run(c) + Run(d) -> Run(c + d)` & `sum_{lo..hi} Run(c) -> c * (hi - lo)`.
-    let r_a = prog.run(10, 30, 2.25);
-    let r_b = prog.run(10, 30, 1.25);
-    let r_sum = prog.thunk_binary(10, 30, ElemOp::Add, r_a, r_b);
-    let s_sum = prog.simplify(r_sum);
-    assert_eq!(prog.node(s_sum).unwrap().kind.run_value(), Some(3.5));
-    assert_eq!(prog.reduce_sum(s_sum), Some(70.0)); // 3.5 * (30 - 10) == 70.0
+        let s_l = prog.simplify(mul_zero_l, &b_alloc);
+        let s_r = prog.simplify(mul_zero_r, &b_alloc);
+        let s_sc = prog.simplify(scale_zero, &b_alloc);
+        assert!(prog.node(s_l).unwrap().kind.is_zero_run());
+        assert!(prog.node(s_r).unwrap().kind.is_zero_run());
+        assert!(prog.node(s_sc).unwrap().kind.is_zero_run());
+        assert_eq!(prog.stats().zero_collapses, 3);
 
-    // 4. Closed-form Spike and Sequence summations.
-    let body = prog.run(0, 9, 2.0);
-    let spike = prog.spike(0, 10, body, 5.0);
-    assert_eq!(prog.reduce_sum(spike), Some(23.0)); // 2.0 * 9 + 5.0
+        // 3. Constant-run folding: `Run(c) + Run(d) -> Run(c + d)` & `sum_{lo..hi} Run(c) -> c * (hi - lo)`.
+        let r_a = prog.run(10, 30, 2.25, &b_alloc);
+        let r_b = prog.run(10, 30, 1.25, &b_alloc);
+        let r_sum = prog.thunk_binary(10, 30, ElemOp::Add, r_a, r_b, &b_alloc);
+        let s_sum = prog.simplify(r_sum, &b_alloc);
+        assert_eq!(prog.node(s_sum).unwrap().kind.run_value(), Some(3.5));
+        assert_eq!(prog.reduce_sum(s_sum, &b_alloc), Some(70.0)); // 3.5 * (30 - 10) == 70.0
 
-    let p1 = prog.run(0, 5, 1.0);
-    let p2 = prog.run(5, 8, 4.0);
-    let seq = prog.sequence(0, 8, 5, p1, p2);
-    assert_eq!(prog.reduce_sum(seq), Some(17.0)); // 1.0 * 5 + 4.0 * 3
+        // 4. Closed-form Spike and Sequence summations.
+        let body = prog.run(0, 9, 2.0, &b_alloc);
+        let spike = prog.spike(0, 10, body, 5.0, &b_alloc);
+        assert_eq!(prog.reduce_sum(spike, &b_alloc), Some(23.0)); // 2.0 * 9 + 5.0
 
-    // 5. Sequence co-iteration with Run(0) collapses the zero half and preserves the live half.
-    let zero_half = prog.run(0, 4, 0.0);
-    let live_half = prog.lookup(4, 8, 0, 1, 0);
-    let piecewise = prog.sequence(0, 8, 4, zero_half, live_half);
-    let full_dense = prog.lookup(0, 8, 1, 1, 0);
-    let coit = prog.coiterate(piecewise, full_dense, ElemOp::Mul);
-    match prog.node(coit).unwrap().kind {
-        LoopletKind::Sequence { split: 4, first, second } => {
-            assert!(prog.node(first).unwrap().kind.is_zero_run(), "first half must zero-collapse");
-            assert!(matches!(
-                prog.node(second).unwrap().kind,
-                LoopletKind::Thunk { expr_op: ElemOp::Mul, .. }
-            ));
+        let p1 = prog.run(0, 5, 1.0, &b_alloc);
+        let p2 = prog.run(5, 8, 4.0, &b_alloc);
+        let seq = prog.sequence(0, 8, 5, p1, p2, &b_alloc);
+        assert_eq!(prog.reduce_sum(seq, &b_alloc), Some(17.0)); // 1.0 * 5 + 4.0 * 3
+
+        // 5. Sequence co-iteration with Run(0) collapses the zero half and preserves the live half.
+        let zero_half = prog.run(0, 4, 0.0, &b_alloc);
+        let live_half = prog.lookup(4, 8, 0, 1, 0, &b_alloc);
+        let piecewise = prog.sequence(0, 8, 4, zero_half, live_half, &b_alloc);
+        let full_dense = prog.lookup(0, 8, 1, 1, 0, &b_alloc);
+        let coit = prog.coiterate(piecewise, full_dense, ElemOp::Mul, &b_alloc);
+        match prog.node(coit).unwrap().kind {
+            LoopletKind::Sequence { split: 4, first, second } => {
+                assert!(
+                    prog.node(first).unwrap().kind.is_zero_run(),
+                    "first half must zero-collapse"
+                );
+                assert!(matches!(
+                    prog.node(second).unwrap().kind,
+                    LoopletKind::Thunk { expr_op: ElemOp::Mul, .. }
+                ));
+            }
+            other => {
+                panic!("expected Sequence after piecewise co-iteration, got {}", other.kind_name())
+            }
         }
-        other => panic!("expected Sequence after piecewise co-iteration, got {other:?}"),
-    }
+        prog.drop_with(&b_alloc);
+    });
 }
 
 #[test]
 fn finch_looplet_coiteration_jumper_demotion_and_cpu_gpu_lowering() {
+    use blaze_own::{BrandedAlloc, DropWith, with_brand};
     use crate::ir::{IndexSpace, LoopletKind, LoopletProgram};
     use crate::lower_gpu::{emit_looplet_msl, emit_looplet_wgsl};
     use crate::lower_lir::lower_looplet_program_to_lir;
 
     let alloc = test_alloc();
 
-    // 1. Two Jumpers co-iterating: smaller-stride Jumper (stride=4) demotes to Stepper while
-    //    larger-stride Jumper (stride=64) stays Jumper!
-    let mut prog = LoopletProgram::new(alloc);
-    let dense_jumper = prog.jumper(0, 256, 0, 1, 0, 64, 4);
-    let sparse_jumper = prog.jumper(0, 256, 2, 3, 0, 4, 64);
-    let inter = prog.coiterate(dense_jumper, sparse_jumper, ElemOp::Mul);
-    prog.set_root(inter);
+    with_brand(|brand| {
+        let b_alloc = BrandedAlloc::new(alloc, brand);
 
-    assert_eq!(prog.stats().jumper_demotions, 1);
-    match prog.node(inter).unwrap().kind {
-        LoopletKind::Thunk { expr_op: ElemOp::Mul, lhs, rhs: Some(rhs) } => {
-            assert!(
-                matches!(prog.node(lhs).unwrap().kind, LoopletKind::Stepper { stride_hint: 4, .. }),
-                "smaller-stride Jumper must demote to Stepper"
-            );
-            assert!(
-                matches!(prog.node(rhs).unwrap().kind, LoopletKind::Jumper { stride_hint: 64, .. }),
-                "larger-stride Jumper must stay Jumper"
-            );
+        // 1. Two Jumpers co-iterating: smaller-stride Jumper (stride=4) demotes to Stepper while
+        //    larger-stride Jumper (stride=64) stays Jumper!
+        let mut prog = LoopletProgram::new();
+        let dense_jumper = prog.jumper(0, 256, 0, 1, 0, 64, 4, &b_alloc);
+        let sparse_jumper = prog.jumper(0, 256, 2, 3, 0, 4, 64, &b_alloc);
+        let inter = prog.coiterate(dense_jumper, sparse_jumper, ElemOp::Mul, &b_alloc);
+        prog.set_root(inter);
+
+        assert_eq!(prog.stats().jumper_demotions, 1);
+        match prog.node(inter).unwrap().kind {
+            LoopletKind::Thunk { expr_op: ElemOp::Mul, lhs, rhs: Some(rhs) } => {
+                assert!(
+                    matches!(prog.node(lhs).unwrap().kind, LoopletKind::Stepper { stride_hint: 4, .. }),
+                    "smaller-stride Jumper must demote to Stepper"
+                );
+                assert!(
+                    matches!(prog.node(rhs).unwrap().kind, LoopletKind::Jumper { stride_hint: 64, .. }),
+                    "larger-stride Jumper must stay Jumper"
+                );
+            }
+            other => panic!("expected co-iteration Thunk(Mul), got {}", other.kind_name()),
         }
-        other => panic!("expected co-iteration Thunk(Mul), got {other:?}"),
-    }
 
-    // Reversed argument order still demotes the smaller-stride Jumper (rhs).
-    let inter_rev = prog.coiterate(sparse_jumper, dense_jumper, ElemOp::Mul);
-    assert_eq!(prog.stats().jumper_demotions, 2);
-    match prog.node(inter_rev).unwrap().kind {
-        LoopletKind::Thunk { expr_op: ElemOp::Mul, lhs, rhs: Some(rhs) } => {
-            assert!(matches!(prog.node(lhs).unwrap().kind, LoopletKind::Jumper { stride_hint: 64, .. }));
-            assert!(matches!(prog.node(rhs).unwrap().kind, LoopletKind::Stepper { stride_hint: 4, .. }));
+        // Reversed argument order still demotes the smaller-stride Jumper (rhs).
+        let inter_rev = prog.coiterate(sparse_jumper, dense_jumper, ElemOp::Mul, &b_alloc);
+        assert_eq!(prog.stats().jumper_demotions, 2);
+        match prog.node(inter_rev).unwrap().kind {
+            LoopletKind::Thunk { expr_op: ElemOp::Mul, lhs, rhs: Some(rhs) } => {
+                assert!(matches!(
+                    prog.node(lhs).unwrap().kind,
+                    LoopletKind::Jumper { stride_hint: 64, .. }
+                ));
+                assert!(matches!(
+                    prog.node(rhs).unwrap().kind,
+                    LoopletKind::Stepper { stride_hint: 4, .. }
+                ));
+            }
+            other => panic!("expected reversed co-iteration Thunk(Mul), got {}", other.kind_name()),
         }
-        other => panic!("expected reversed co-iteration Thunk(Mul), got {other:?}"),
-    }
 
-    // 2. Lower Stepper x Jumper co-iteration to verified CPU LIR + MSL + WGSL!
-    let lir = lower_looplet_program_to_lir(&prog, NumericPolicy::STRICT, alloc)
-        .expect("Looplet co-iteration CPU LIR lowering must succeed");
-    verify_in(lir.func.view(), alloc).expect("Looplet LIR must verify");
-    assert_eq!(verify_float_contract(&lir.func.view(), NumericContractMask::STRICT), Ok(()));
+        // 2. Lower Stepper x Jumper co-iteration to verified CPU LIR + MSL + WGSL!
+        let lir = lower_looplet_program_to_lir(&prog, NumericPolicy::STRICT, alloc)
+            .expect("Looplet co-iteration CPU LIR lowering must succeed");
+        verify_in(lir.func.view(), alloc).expect("Looplet LIR must verify");
+        assert_eq!(verify_float_contract(&lir.func.view(), NumericContractMask::STRICT), Ok(()));
 
-    let mut msl = AString::new_in(alloc);
-    emit_looplet_msl(&prog, "sparse_inter", &mut msl).expect("Looplet MSL emit");
-    assert!(msl.contains("const device SparseInterRoot* root [[buffer(0)]]"), "{msl}");
-    assert!(msl.contains("sparse co-iteration intersection (Stepper x Jumper)"), "{msl}");
-    assert!(msl.contains("pb += 64u"), "MSL Jumper gallop stride missing:\n{msl}");
+        let mut msl = AString::new_in(alloc);
+        emit_looplet_msl(&prog, "sparse_inter", &mut msl).expect("Looplet MSL emit");
+        assert!(msl.contains("const device SparseInterRoot* root [[buffer(0)]]"), "{msl}");
+        assert!(msl.contains("sparse co-iteration intersection (Stepper x Jumper)"), "{msl}");
+        assert!(msl.contains("pb += 64u"), "MSL Jumper gallop stride missing:\n{msl}");
 
-    let mut wgsl = AString::new_in(alloc);
-    emit_looplet_wgsl(&prog, "sparse_inter", &mut wgsl).expect("Looplet WGSL emit");
-    assert!(wgsl.contains("@compute @workgroup_size(64, 1, 1)"), "{wgsl}");
-    assert!(wgsl.contains("sparse co-iteration intersection (Stepper x Jumper)"), "{wgsl}");
-    assert!(wgsl.contains("pb = pb + 64u"), "WGSL Jumper gallop stride missing:\n{wgsl}");
+        let mut wgsl = AString::new_in(alloc);
+        emit_looplet_wgsl(&prog, "sparse_inter", &mut wgsl).expect("Looplet WGSL emit");
+        assert!(wgsl.contains("@compute @workgroup_size(64, 1, 1)"), "{wgsl}");
+        assert!(wgsl.contains("sparse co-iteration intersection (Stepper x Jumper)"), "{wgsl}");
+        assert!(wgsl.contains("pb = pb + 64u"), "WGSL Jumper gallop stride missing:\n{wgsl}");
+        prog.drop_with(&b_alloc);
 
-    // 3. Lower a compound program exercising Switch + Sequence + Spike + Lookup + Run.
-    let mut full_prog = LoopletProgram::new(alloc);
-    let lk = full_prog.lookup(0, 16, 0, 1, 0);
-    let sp_body = full_prog.run(16, 31, 1.5);
-    let sp = full_prog.spike(16, 32, sp_body, 9.0);
-    let seq = full_prog.sequence(0, 32, 16, lk, sp);
-    let fallback_run = full_prog.run(0, 32, 0.0);
-    let sw = full_prog.switch(0, 32, 1, 10, seq, fallback_run);
-    full_prog.set_root(sw);
+        // 3. Lower a compound program exercising Switch + Sequence + Spike + Lookup + Run.
+        let mut full_prog = LoopletProgram::new();
+        let lk = full_prog.lookup(0, 16, 0, 1, 0, &b_alloc);
+        let sp_body = full_prog.run(16, 31, 1.5, &b_alloc);
+        let sp = full_prog.spike(16, 32, sp_body, 9.0, &b_alloc);
+        let seq = full_prog.sequence(0, 32, 16, lk, sp, &b_alloc);
+        let fallback_run = full_prog.run(0, 32, 0.0, &b_alloc);
+        let sw = full_prog.switch(0, 32, 1, 10, seq, fallback_run, &b_alloc);
+        full_prog.set_root(sw);
 
-    let full_lir = lower_looplet_program_to_lir(&full_prog, NumericPolicy::FLASH_F32, alloc)
-        .expect("compound 8-Looplet LIR lowering must succeed");
-    verify_in(full_lir.func.view(), alloc).expect("compound Looplet LIR must verify");
+        let full_lir = lower_looplet_program_to_lir(&full_prog, NumericPolicy::FLASH_F32, alloc)
+            .expect("compound 8-Looplet LIR lowering must succeed");
+        verify_in(full_lir.func.view(), alloc).expect("compound Looplet LIR must verify");
 
-    let mut full_msl = AString::new_in(alloc);
-    emit_looplet_msl(&full_prog, "compound_lp", &mut full_msl).expect("compound MSL emit");
-    assert!(full_msl.contains("Looplet::Switch"));
-    assert!(full_msl.contains("Looplet::Sequence"));
-    assert!(full_msl.contains("Looplet::Spike"));
-    assert!(full_msl.contains("Looplet::Lookup"));
+        let mut full_msl = AString::new_in(alloc);
+        emit_looplet_msl(&full_prog, "compound_lp", &mut full_msl).expect("compound MSL emit");
+        assert!(full_msl.contains("Looplet::Switch"));
+        assert!(full_msl.contains("Looplet::Sequence"));
+        assert!(full_msl.contains("Looplet::Spike"));
+        assert!(full_msl.contains("Looplet::Lookup"));
 
-    let mut full_wgsl = AString::new_in(alloc);
-    emit_looplet_wgsl(&full_prog, "compound_lp", &mut full_wgsl).expect("compound WGSL emit");
-    assert!(full_wgsl.contains("Looplet::Switch"));
-    assert!(full_wgsl.contains("Looplet::Sequence"));
-    assert!(full_wgsl.contains("Looplet::Spike"));
+        let mut full_wgsl = AString::new_in(alloc);
+        emit_looplet_wgsl(&full_prog, "compound_lp", &mut full_wgsl).expect("compound WGSL emit");
+        assert!(full_wgsl.contains("Looplet::Switch"));
+        assert!(full_wgsl.contains("Looplet::Sequence"));
+        assert!(full_wgsl.contains("Looplet::Spike"));
+        full_prog.drop_with(&b_alloc);
+    });
 
     // 4. Sparse IndexSpace inside ComputeOp::Map lowers cleanly to LIR, MSL, and WGSL.
     let mut sp_graph = ComputeGraph::new(alloc);
@@ -2462,6 +2486,7 @@ fn finch_looplet_coiteration_jumper_demotion_and_cpu_gpu_lowering() {
 
 #[test]
 fn mirage_lax_field_verifier_accepts_equiv_and_rejects_non_equiv() {
+    use blaze_own::{BrandedAlloc, DropWith, with_brand};
     use crate::egraph::{
         AbstractExprPool, DEFAULT_LAX_TRIALS, LAX_FIELD_P, LAX_FIELD_Q, LAX_OMEGA, LaxFieldEval,
         LaxVal, LaxVerifyResult, lax_mod_pow,
@@ -2499,7 +2524,7 @@ fn mirage_lax_field_verifier_accepts_equiv_and_rejects_non_equiv() {
     exp_rhs.set_output(eout_r);
 
     let exp_res = LaxFieldEval::verify_equivalent(&exp_lhs, &exp_rhs, DEFAULT_LAX_TRIALS, 101, alloc);
-    assert_eq!(exp_res, LaxVerifyResult::Equivalent { trials_passed: DEFAULT_LAX_TRIALS });
+    assert!(exp_res == LaxVerifyResult::Equivalent { trials_passed: DEFAULT_LAX_TRIALS });
 
     // 3. ACCEPT: Distributive MatMul `A @ (X + Y)` == `A @ X + A @ Y`.
     let mut dist_l = ComputeGraph::new(alloc);
@@ -2525,32 +2550,51 @@ fn mirage_lax_field_verifier_accepts_equiv_and_rejects_non_equiv() {
     );
 
     // 4. ACCEPT: LoRA Concatenation `W @ X + B @ (A @ X)` == `Concat(W, B, 1) @ Concat(X, A @ X, 0)`.
-    let mut pool = AbstractExprPool::new(alloc);
-    let w = pool.var(0);
-    let x = pool.var(1);
-    let a = pool.var(2);
-    let b = pool.var(3);
-    let wx = pool.matmul(w, x, false);
-    let ax = pool.matmul(a, x, false);
-    let bax = pool.matmul(b, ax, false);
-    let lora_std = pool.add(wx, bax);
+    with_brand(|brand| {
+        let b_alloc = BrandedAlloc::new(alloc, brand);
+        let mut pool = AbstractExprPool::new();
+        let w = pool.var(0, &b_alloc);
+        let x = pool.var(1, &b_alloc);
+        let a = pool.var(2, &b_alloc);
+        let b = pool.var(3, &b_alloc);
+        let wx = pool.matmul(w, x, false, &b_alloc);
+        let ax = pool.matmul(a, x, false, &b_alloc);
+        let bax = pool.matmul(b, ax, false, &b_alloc);
+        let lora_std = pool.add(wx, bax, &b_alloc);
 
-    let wb = pool.concat(w, b, 1);
-    let x_ax = pool.concat(x, ax, 0);
-    let lora_concat = pool.matmul(wb, x_ax, false);
+        let wb = pool.concat(w, b, 1, &b_alloc);
+        let x_ax = pool.concat(x, ax, 0, &b_alloc);
+        let lora_concat = pool.matmul(wb, x_ax, false, &b_alloc);
 
-    // W:[4, 6], X:[6, 3], A:[2, 6], B:[4, 2]
-    let lora_shapes = [Shape::d2(4, 6), Shape::d2(6, 3), Shape::d2(2, 6), Shape::d2(4, 2)];
-    let lora_res = LaxFieldEval::verify_abstract_equiv(
-        &pool,
-        lora_std,
-        lora_concat,
-        &lora_shapes,
-        DEFAULT_LAX_TRIALS,
-        303,
-        alloc,
-    );
-    assert_eq!(lora_res, LaxVerifyResult::Equivalent { trials_passed: DEFAULT_LAX_TRIALS });
+        // W:[4, 6], X:[6, 3], A:[2, 6], B:[4, 2]
+        let lora_shapes = [Shape::d2(4, 6), Shape::d2(6, 3), Shape::d2(2, 6), Shape::d2(4, 2)];
+        let lora_res = LaxFieldEval::verify_abstract_equiv(
+            &pool,
+            lora_std,
+            lora_concat,
+            &lora_shapes,
+            DEFAULT_LAX_TRIALS,
+            303,
+            alloc,
+        );
+        assert!(lora_res == LaxVerifyResult::Equivalent { trials_passed: DEFAULT_LAX_TRIALS });
+
+        // (d) Subtly broken LoRA sign error: `W @ X - B @ (A @ X)` vs `Concat(W, B) @ Concat(X, A @ X)`.
+        let lora_wrong_sign = pool.sub(wx, bax, &b_alloc);
+        assert!(matches!(
+            LaxFieldEval::verify_abstract_equiv(
+                &pool,
+                lora_wrong_sign,
+                lora_concat,
+                &lora_shapes,
+                DEFAULT_LAX_TRIALS,
+                707,
+                alloc,
+            ),
+            LaxVerifyResult::NotEquivalent { .. }
+        ));
+        pool.drop_with(&b_alloc);
+    });
 
     // 5. REJECT subtly non-equivalent graphs:
     // (a) `exp(a + b)` vs `exp(a) + exp(b)`
@@ -2594,98 +2638,92 @@ fn mirage_lax_field_verifier_accepts_equiv_and_rejects_non_equiv() {
         LaxFieldEval::verify_equivalent(&mm_ab, &mm_ba, DEFAULT_LAX_TRIALS, 606, alloc),
         LaxVerifyResult::NotEquivalent { .. }
     ));
-
-    // (d) Subtly broken LoRA sign error: `W @ X - B @ (A @ X)` vs `Concat(W, B) @ Concat(X, A @ X)`.
-    let lora_wrong_sign = pool.sub(wx, bax);
-    assert!(matches!(
-        LaxFieldEval::verify_abstract_equiv(
-            &pool,
-            lora_wrong_sign,
-            lora_concat,
-            &lora_shapes,
-            DEFAULT_LAX_TRIALS,
-            707,
-            alloc,
-        ),
-        LaxVerifyResult::NotEquivalent { .. }
-    ));
 }
 
 #[test]
 fn mirage_abstract_expr_prefix_pruner_for_lora_rmsnorm_and_gated_mlp() {
+    use blaze_own::{BrandedAlloc, DropWith, with_brand};
     use crate::egraph::{
         AbstractExprPool, FusionPattern, PrefixPruner, PruneDecision, PruneReason,
         discover_fusion_pattern,
     };
 
     let alloc = test_alloc();
-    let mut pool = AbstractExprPool::new(alloc);
+    with_brand(|brand| {
+        let b_alloc = BrandedAlloc::new(alloc, brand);
+        let mut pool = AbstractExprPool::new();
 
-    // 1. LoRA target: `W @ X + B @ (A @ X)` -> discovers FusionPattern::Lora.
-    let w = pool.var(0);
-    let x = pool.var(1);
-    let a = pool.var(2);
-    let b = pool.var(3);
-    let wx = pool.matmul(w, x, false);
-    let ax = pool.matmul(a, x, false);
-    let bax = pool.matmul(b, ax, false);
-    let lora = pool.add(wx, bax);
+        // 1. LoRA target: `W @ X + B @ (A @ X)` -> discovers FusionPattern::Lora.
+        let w = pool.var(0, &b_alloc);
+        let x = pool.var(1, &b_alloc);
+        let a = pool.var(2, &b_alloc);
+        let b = pool.var(3, &b_alloc);
+        let wx = pool.matmul(w, x, false, &b_alloc);
+        let ax = pool.matmul(a, x, false, &b_alloc);
+        let bax = pool.matmul(b, ax, false, &b_alloc);
+        let lora = pool.add(wx, bax, &b_alloc);
 
-    assert_eq!(discover_fusion_pattern(&pool, lora), Some(FusionPattern::Lora { w, x, a, b }));
-    let pruner = PrefixPruner::new(&pool, lora);
-    assert_eq!(pruner.pattern(), Some(FusionPattern::Lora { w, x, a, b }));
+        assert!(discover_fusion_pattern(&pool, lora) == Some(FusionPattern::Lora { w, x, a, b }));
+        let pruner = PrefixPruner::new(&pool, lora, &b_alloc);
+        assert!(pruner.pattern() == Some(FusionPattern::Lora { w, x, a, b }));
 
-    // Productive prefix with sufficient budget is kept.
-    assert!(pruner.check_prefix(&pool, &[w, x, a, b, ax], 3).is_kept());
+        // Productive prefix with sufficient budget is kept.
+        assert!(pruner.check_prefix(&pool, &[w, x, a, b, ax], 3, &b_alloc).is_kept());
 
-    // LoRA Concat prefix `[W, X, A, B, A@X, Concat(W, B)]` is kept with budget 2, and completed
-    // LoRA Concat expression matches with budget 0!
-    let wb = pool.concat(w, b, 1);
-    let x_ax = pool.concat(x, ax, 0);
-    let lora_concat = pool.matmul(wb, x_ax, false);
-    assert!(pruner.check_prefix(&pool, &[w, x, a, b, ax, wb], 2).is_kept());
-    assert_eq!(
-        pruner.check_prefix(&pool, &[w, x, a, b, lora_concat], 0),
-        PruneDecision::Keep { matched_subexprs: 4, min_ops_needed: 0 }
-    );
+        // LoRA Concat prefix `[W, X, A, B, A@X, Concat(W, B)]` is kept with budget 2, and completed
+        // LoRA Concat expression matches with budget 0!
+        let wb = pool.concat(w, b, 1, &b_alloc);
+        let x_ax = pool.concat(x, ax, 0, &b_alloc);
+        let lora_concat = pool.matmul(wb, x_ax, false, &b_alloc);
+        assert!(pruner.check_prefix(&pool, &[w, x, a, b, ax, wb], 2, &b_alloc).is_kept());
+        assert!(
+            pruner.check_prefix(&pool, &[w, x, a, b, lora_concat], 0, &b_alloc)
+                == PruneDecision::Keep { matched_subexprs: 4, min_ops_needed: 0 }
+        );
 
-    // Missing input `B` is pruned immediately.
-    assert!(matches!(
-        pruner.check_prefix(&pool, &[w, x, a, ax], 8),
-        PruneDecision::Prune(PruneReason::MissingRequiredInputs { missing_mask }) if missing_mask == (1 << 3)
-    ));
+        // Missing input `B` is pruned immediately.
+        assert!(matches!(
+            pruner.check_prefix(&pool, &[w, x, a, ax], 8, &b_alloc),
+            PruneDecision::Prune(PruneReason::MissingRequiredInputs { missing_mask }) if missing_mask == (1 << 3)
+        ));
 
-    // Insufficient operator budget is pruned immediately.
-    assert!(matches!(
-        pruner.check_prefix(&pool, &[w, x, a, b, ax], 1),
-        PruneDecision::Prune(PruneReason::InsufficientOpBudget { min_ops_needed: 3, remaining_ops: 1 })
-    ));
+        // Insufficient operator budget is pruned immediately.
+        assert!(matches!(
+            pruner.check_prefix(&pool, &[w, x, a, b, ax], 1, &b_alloc),
+            PruneDecision::Prune(PruneReason::InsufficientOpBudget { min_ops_needed: 3, remaining_ops: 1 })
+        ));
 
-    // Unreachable operator family (`Exp` inside pure linear LoRA) is pruned immediately.
-    let bogus_exp = pool.exp(x);
-    assert!(matches!(
-        pruner.check_prefix(&pool, &[w, x, a, b, bogus_exp], 8),
-        PruneDecision::Prune(PruneReason::UnreachableOpFamily { .. })
-    ));
+        // Unreachable operator family (`Exp` inside pure linear LoRA) is pruned immediately.
+        let bogus_exp = pool.exp(x, &b_alloc);
+        assert!(matches!(
+            pruner.check_prefix(&pool, &[w, x, a, b, bogus_exp], 8, &b_alloc),
+            PruneDecision::Prune(PruneReason::UnreachableOpFamily { .. })
+        ));
 
-    // 2. RMSNorm + MatMul pattern discovery.
-    let rn_x = pool.rms_norm(x);
-    let rms_mm = pool.matmul(rn_x, w, false);
-    assert_eq!(discover_fusion_pattern(&pool, rms_mm), Some(FusionPattern::RmsNormMatMul { x, w }));
+        // 2. RMSNorm + MatMul pattern discovery.
+        let rn_x = pool.rms_norm(x, &b_alloc);
+        let rms_mm = pool.matmul(rn_x, w, false, &b_alloc);
+        assert!(
+            discover_fusion_pattern(&pool, rms_mm) == Some(FusionPattern::RmsNormMatMul { x, w })
+        );
 
-    // 3. GatedMLP (SwiGLU) pattern discovery.
-    let wg = pool.var(4);
-    let wu = pool.var(5);
-    let wd = pool.var(6);
-    let x_wg = pool.matmul(x, wg, false);
-    let gate = pool.silu(x_wg);
-    let up = pool.matmul(x, wu, false);
-    let gated = pool.mul(gate, up);
-    let mlp = pool.matmul(gated, wd, false);
-    assert_eq!(
-        discover_fusion_pattern(&pool, mlp),
-        Some(FusionPattern::GatedMlp { x, w_gate: wg, w_up: wu, w_down: wd })
-    );
+        // 3. GatedMLP (SwiGLU) pattern discovery.
+        let wg = pool.var(4, &b_alloc);
+        let wu = pool.var(5, &b_alloc);
+        let wd = pool.var(6, &b_alloc);
+        let x_wg = pool.matmul(x, wg, false, &b_alloc);
+        let gate = pool.silu(x_wg, &b_alloc);
+        let up = pool.matmul(x, wu, false, &b_alloc);
+        let gated = pool.mul(gate, up, &b_alloc);
+        let mlp = pool.matmul(gated, wd, false, &b_alloc);
+        assert!(
+            discover_fusion_pattern(&pool, mlp)
+                == Some(FusionPattern::GatedMlp { x, w_gate: wg, w_up: wu, w_down: wd })
+        );
+
+        pruner.drop_with(&b_alloc);
+        pool.drop_with(&b_alloc);
+    });
 }
 
 #[test]
@@ -2741,7 +2779,7 @@ fn galley_sparsity_cardinality_and_mosaic_hw_capabilities() {
 
     let small_match = match_hw_capability(&small_mm, &apple_caps, PlacementGoal::MinLatency)
         .expect("small MatMul must match Sme2Gemm");
-    assert_eq!(small_match.cap, HwKernelCap::Sme2Gemm);
+    assert!(small_match.cap == HwKernelCap::Sme2Gemm);
     assert_eq!(small_match.placement, Placement::Cpu);
 
     // (b) Large 1024x1024 FP16 MatMul: Metal4CoopMatmul wins MinLatency on Apple Silicon.
@@ -2753,7 +2791,7 @@ fn galley_sparsity_cardinality_and_mosaic_hw_capabilities() {
 
     let large_lat = match_hw_capability(&large_mm, &apple_caps, PlacementGoal::MinLatency)
         .expect("large FP16 MatMul must match Metal4CoopMatmul");
-    assert_eq!(large_lat.cap, HwKernelCap::Metal4CoopMatmul);
+    assert!(large_lat.cap == HwKernelCap::Metal4CoopMatmul);
     assert_eq!(large_lat.placement, Placement::Gpu);
 
     // (c) 256x256 FP16 MatMul under MinEnergy: 4.5 W AneMil wins on energy!
@@ -2765,7 +2803,7 @@ fn galley_sparsity_cardinality_and_mosaic_hw_capabilities() {
 
     let med_energy = match_hw_capability(&med_mm, &apple_caps, PlacementGoal::MinEnergy)
         .expect("medium FP16 MatMul must match AneMil on MinEnergy");
-    assert_eq!(med_energy.cap, HwKernelCap::AneMil);
+    assert!(med_energy.cap == HwKernelCap::AneMil);
     assert_eq!(med_energy.placement, Placement::Npu);
 
     // (d) Blackwell PtxTcgen05 with Galley 2:4 structured sparsity gets 2x effective speedup!
@@ -2788,8 +2826,8 @@ fn galley_sparsity_cardinality_and_mosaic_hw_capabilities() {
         PlacementGoal::MinLatency,
     )
     .expect("2:4 sparse MatMul matches PtxTcgen05");
-    assert_eq!(bw_dense.cap, HwKernelCap::PtxTcgen05);
-    assert_eq!(bw_sparse.cap, HwKernelCap::PtxTcgen05);
+    assert!(bw_dense.cap == HwKernelCap::PtxTcgen05);
+    assert!(bw_sparse.cap == HwKernelCap::PtxTcgen05);
     assert_eq!(bw_sparse.sparsity_speedup_x100, 200);
     assert_eq!(bw_sparse.effective_gflops, bw_dense.effective_gflops * 2);
 
@@ -2804,7 +2842,7 @@ fn galley_sparsity_cardinality_and_mosaic_hw_capabilities() {
         PlacementGoal::MinLatency,
     );
     assert_eq!(dec.chosen, Placement::Gpu);
-    assert_eq!(cap_opt.map(|c| c.cap), Some(HwKernelCap::Metal4CoopMatmul));
+    assert!(cap_opt.map(|c| c.cap) == Some(HwKernelCap::Metal4CoopMatmul));
 }
 
 #[test]

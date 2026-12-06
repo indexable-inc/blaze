@@ -275,10 +275,15 @@ impl Fx {
         self.hidden_members.push((container, Name::of(name)));
     }
 
-    /// Answers `q` with `Missing` (only `Question::Attrs` and `Question::Predicates` read
-    /// this list): the world has not computed it yet, so the checker must ask and come back.
+    /// Answers `q` with `Missing` (`Question::Attrs`, `Question::Predicates`, and `Question::Adt`
+    /// read this list): the world has not computed it yet, so the checker must ask and come back.
     pub fn withhold(&mut self, q: crate::world::Question) {
         self.withheld.push(q);
+    }
+
+    /// Clears all withheld questions so subsequent rounds answer them normally.
+    pub fn clear_withheld(&mut self) {
+        self.withheld.clear();
     }
 
     /// Gives fn `f` `#[rustc_legacy_const_generics(at..)]`: its own const parameters may be
@@ -604,6 +609,24 @@ impl Fx {
         self.adts.push(AdtRow { key, kind: AdtKind::Struct, generics, variants: std::vec![v], fields });
         self.paths.push((std::vec![Name::of(name)], Def::Adt(key)));
         key
+    }
+
+    /// Replaces the fields of a previously created struct (enabling self-referential / recursive
+    /// struct fixtures such as `struct Node<'a> { next: &'a Node<'a> }`).
+    pub fn set_struct_fields(&mut self, key: ItemKey, fields: &[(&str, PTy)]) {
+        if let Some(row) = self.adts.iter_mut().find(|a| a.key == key) {
+            let mut len = 0u32;
+            row.fields = fields
+                .iter()
+                .map(|&(n, ty)| {
+                    len = len.saturating_add(1);
+                    Field { name: Name::of(n), ty }
+                })
+                .collect();
+            if let Some(v) = row.variants.first_mut() {
+                v.fields = List { start: 0, len };
+            }
+        }
     }
 
     /// A unit struct (`fields` empty) or a tuple struct (generics `generics`); NO path is put
@@ -1211,6 +1234,9 @@ impl World for Fx {
     }
 
     fn adt(&self, _: Seal, item: ItemKey) -> Fetch<Option<Adt<'_>>> {
+        if self.withheld.contains(&crate::world::Question::Adt(item)) {
+            return Err(Missing);
+        }
         Ok(self.adt_row(item).map(|a| Adt {
             kind: a.kind,
             generics: a.generics,

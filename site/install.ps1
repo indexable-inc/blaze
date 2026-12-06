@@ -359,13 +359,13 @@ try {
         }
     }
 
-    # Determine BLAZE_HOME (%BLAZE_HOME%, else %USERPROFILE%\.blaze, else %LOCALAPPDATA%\blaze).
+    # Determine BLAZE_HOME (%BLAZE_HOME%, else %USERPROFILE%\.blaze, else %LOCALAPPDATA%\.blaze).
     if ($env:BLAZE_HOME) {
         $BlazeHome = $env:BLAZE_HOME
     } elseif ($env:USERPROFILE) {
         $BlazeHome = Join-Path $env:USERPROFILE '.blaze'
     } elseif ($env:LOCALAPPDATA) {
-        $BlazeHome = Join-Path $env:LOCALAPPDATA 'blaze'
+        $BlazeHome = Join-Path $env:LOCALAPPDATA '.blaze'
     } else {
         Fail 'could not determine installation directory: BLAZE_HOME, USERPROFILE, and LOCALAPPDATA are all unset.'
     }

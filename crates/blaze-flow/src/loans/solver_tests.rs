@@ -516,7 +516,7 @@ fn nested_chain_origins_scale_without_n5_blowup_and_stay_sound() {
     let mut graph = super::components::Components::new(crate::test_alloc());
     let l_count = 64u32;
     let d_count = 128u32;
-    let mut edges = std::vec::Vec::new();
+    let mut edges = blaze_own::Vec::new_in(crate::test_alloc());
     for i in 0..l_count {
         edges.push((crate::flow::Origin(i), crate::flow::Origin(l_count)));
     }
@@ -690,7 +690,7 @@ fn polonius_alpha_lazy_traversal_skips_unreachable_dead_region_point_pairs() {
     let o_active = b.origin(false);
     b.mentions(2, o_active);
 
-    let mut dead_origins = std::vec::Vec::with_capacity(DEAD_ORIGINS as usize);
+    let mut dead_origins = blaze_own::Vec::with_capacity_in(DEAD_ORIGINS as usize, crate::test_alloc());
     for i in 0..DEAD_ORIGINS {
         let od = b.origin(false);
         b.mentions(4 + i, od);
@@ -699,7 +699,7 @@ fn polonius_alpha_lazy_traversal_skips_unreachable_dead_region_point_pairs() {
 
     let entry = b.block();
     let active_blk = b.block();
-    let mut dead_blks = std::vec::Vec::with_capacity(DEAD_BLOCKS);
+    let mut dead_blks = blaze_own::Vec::with_capacity_in(DEAD_BLOCKS, crate::test_alloc());
     for _ in 0..DEAD_BLOCKS {
         dead_blks.push(b.block());
     }
