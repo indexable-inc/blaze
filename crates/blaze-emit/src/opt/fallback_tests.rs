@@ -100,7 +100,7 @@ fn emit(
     plant: Plant,
     alloc: Alloc<'_>,
 ) -> Result<(), RecordEmitError> {
-    emit_opt_record_planted(func.verified(), &NoNames, &RoutinePlaces::NONE, opts, &[], plant, alloc).map(|_| ())
+    emit_opt_record_planted(func.verified(), &NoNames, &RoutinePlaces::NONE, opts, opts.emit_profile(), &[], plant, alloc).map(|_| ())
 }
 
 /// Which tier made `func`'s record and why ([`RecordTier`]), with `names` naming its references.
@@ -111,7 +111,7 @@ fn made(
     plant: Plant,
     alloc: Alloc<'_>,
 ) -> Result<RecordTier, RecordEmitError> {
-    emit_opt_record_planted(func.verified(), names, &RoutinePlaces::NONE, opts, &[], plant, alloc).map(|m| m.tier)
+    emit_opt_record_planted(func.verified(), names, &RoutinePlaces::NONE, opts, opts.emit_profile(), &[], plant, alloc).map(|m| m.tier)
 }
 
 /// A mid-end pass that fails stops the emit with `EmitError::Pass` naming that pass. It does

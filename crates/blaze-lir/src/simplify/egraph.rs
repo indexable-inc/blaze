@@ -7059,11 +7059,10 @@ pub fn hoist_loop_invariants<A: Allocator + Copy>(
     Ok((func, total_hoisted))
 }
 
-/// Runs the core iterative optimization fixpoint:
-/// `[aegraph (GVN + identities + const-fold)] -> [strength reduction] -> [LICM hoist] ->
-/// [propagate] -> [dead]` up to `max_rounds` until fixed point, without computing discarded
-/// chordal-SSA regalloc or opportunistic inlining plans.
-pub fn opt_optimize_fixpoint_core<A: Allocator + Copy>(
+/// Test-only legacy iterative optimization fixpoint (deleted from production builds in favor of
+/// single-pass `aegraph_optimize` + `hoist_loop_invariants`).
+#[cfg(test)]
+pub(crate) fn opt_optimize_fixpoint_core<A: Allocator + Copy>(
     view: View<'_>,
     budget: RegBudget,
     max_rounds: u32,
@@ -7120,11 +7119,10 @@ pub fn opt_optimize_fixpoint_core<A: Allocator + Copy>(
     Ok((cur, total_stats, rounds_run))
 }
 
-/// Runs the iterative optimization feedback loop:
-/// `[aegraph (GVN + identities + const-fold)] -> [strength reduction] -> [LICM hoist] ->
-/// [propagate] -> [dead]` up to `max_rounds` until fixed point, then computes chordal-SSA register
-/// pressure and feeds that back into PGO + loop-guided opportunistic JIT inlining decisions.
-pub fn opt_optimize_fixpoint<A: Allocator + Copy>(
+/// Test-only legacy iterative optimization feedback loop (deleted from production builds in favor
+/// of single-pass `aegraph_optimize` + `hoist_loop_invariants`).
+#[cfg(test)]
+pub(crate) fn opt_optimize_fixpoint<A: Allocator + Copy>(
     view: View<'_>,
     budget: RegBudget,
     max_rounds: u32,
