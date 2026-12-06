@@ -6102,13 +6102,20 @@ mod tests {
             b.finish_verified().expect("ZST negative control LIR verifies")
         };
 
-        let zst_before = eval::run_in(zst_fn.view(), &[], 10_000, alloc).expect("eval ZST before");
+        // The LIR evaluator intentionally refuses comparing indeterminate ZST slot addresses:
+        // both pre-opt and post-opt IR must preserve both `Op::Icmp`s (never folding to a const).
+        assert!(
+            eval::run_in(zst_fn.view(), &[], 10_000, alloc).is_err(),
+            "ZST slot address comparison must remain indeterminate in eval before opt"
+        );
         let zst_out = aegraph_optimize(zst_fn.view(), AegraphOpts::new(true), alloc)
             .expect("aegraph_optimize ZST negative control succeeds");
         let zv = zst_out.func.view();
         verify_in(zv, alloc).expect("optimized ZST negative control IR verifies");
-        let zst_after = eval::run_in(zv, &[], 10_000, alloc).expect("eval ZST after");
-        assert_eq!(zst_after, zst_before);
+        assert!(
+            eval::run_in(zv, &[], 10_000, alloc).is_err(),
+            "ZST slot address comparison must remain indeterminate in eval after opt"
+        );
         let zst_icmps = (0..zv.len()).filter(|&i| zv.op(i) == Op::Icmp).count();
         assert_eq!(
             zst_icmps, 2,

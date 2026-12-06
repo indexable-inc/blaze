@@ -16192,7 +16192,6 @@ fn lower_sfi_mfunc<'a>(
                 MOp::MovImm { dst, imm, wide } => {
                     let rd = match dst {
                         MReg::P(p) => sfi_preg_gpr_num(p),
-                        MReg::XZR => 31,
                         _ => 17,
                     };
                     let val = if wide { imm } else { imm & 0xffff_ffff };
@@ -22998,22 +22997,22 @@ mod tests {
         let nfunc = bn.finish_checked().expect("narrow sfi fn builds");
         let nver = verify(nfunc.view()).expect("narrow sfi fn verifies");
 
-        for (cfg, pol) in [
-            (crate::SfiEmitConfig::uxtw_4gib(), SfiVerifyPolicy::Uxtw4GiB),
-            (crate::SfiEmitConfig::and_mask_pht(), SfiVerifyPolicy::AndMaskPht),
+        for (label, cfg, pol) in [
+            ("uxtw_4gib", crate::SfiEmitConfig::uxtw_4gib(), SfiVerifyPolicy::Uxtw4GiB),
+            ("and_mask_pht", crate::SfiEmitConfig::and_mask_pht(), SfiVerifyPolicy::AndMaskPht),
         ] {
             let (em, _, _) = crate::emit_sota_sfi_a64(nver, &NoNames, MAC_ARM64, cfg, alloc)
                 .expect("narrow SFI emit succeeds");
             let ws = collect_words(&em.code);
             let proof = verify_aarch64_blob(ws.as_slice(), pol).unwrap_or_else(|e| {
                 panic!(
-                    "narrow SFI ({pol:?}) failed verifier at word {} (0x{:08x}): {}",
+                    "narrow SFI ({label}) failed verifier at word {} (0x{:08x}): {}",
                     e.word_index(),
                     e.word(),
                     e.reason()
                 )
             });
-            assert!(proof.tenant_mem_count() >= 4, "narrow SFI ({pol:?}) must verify all 4 accesses");
+            assert!(proof.tenant_mem_count() >= 4, "narrow SFI ({label}) must verify all 4 accesses");
         }
     }
 

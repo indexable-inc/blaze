@@ -3498,8 +3498,8 @@ mod tests {
         fx.lang(LangItem::Index, index_tr);
 
         let vec_k = fx.strukt("Vec", 1, &[]);
-        let vec_t = fx.adt(vec_k, &[p0]);
-        let vec_u32 = fx.adt(vec_k, &[u32_]);
+        let vec_t = crate::fixture::Fx::adt(&mut fx, vec_k, &[p0]);
+        let vec_u32 = crate::fixture::Fx::adt(&mut fx, vec_k, &[u32_]);
         let vec_imp = fx.imp(
             "impl<T, I> Index<I> for Vec<T>",
             2,

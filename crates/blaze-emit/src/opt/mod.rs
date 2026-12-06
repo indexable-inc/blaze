@@ -102,7 +102,7 @@ use blaze_lir::{
     simplify::{SimplifyError, dead_strip_assumes},
 };
 use blaze_own::Alloc;
-use blaze_tier::{Arch, CallClobbers, Emitted, Machine, Names, RelocKind, Tier, TierError, TierName};
+use blaze_tier::{Arch, CallClobbers, Emitted, Machine, Names, Tier, TierError, TierName};
 
 use crate::{BULK_INLINE_MOST, Called, EmitError, Isa, RecordEmitError, RoutinePlaces, record::emit_record_sourced};
 
@@ -1086,8 +1086,11 @@ fn run_opt_loop_and_late_passes_with_loops<'a>(
     // Stage 1a-ii: Post-SROA/threading algebraic stream canonicalization (`fuse_streams`) +
     // semantic proofs (`apply_semantic_proofs_auto`) so `Option`-tagged iterator loops and pure
     // filter diamonds collapse into canonical `HeaderBody`/`SingleBlock` loops BEFORE BCE
-    // hoisting, loop fusion, and auto-vectorization inspect the CFG!
-    if has_loops || st.view().blocks() >= 3 || st.plants(MidendPass::StreamFusion) {
+    // hoisting, loop fusion, and auto-vectorization inspect the CFG.
+    // When `BPG2` carries branch-entropy measurements for this body, defer pure-diamond
+    // flattening to entropy-gated `if_convert_with_opts` below so predictable branches stay intact.
+    let has_bpg2_branches = bpg2.is_some_and(|(prof, key)| !prof.body_branches(key).is_empty());
+    if (!has_bpg2_branches && (has_loops || st.view().blocks() >= 3)) || st.plants(MidendPass::StreamFusion) {
         let sf = st.ran(MidendPass::StreamFusion, fuse_streams(st.view(), alloc))?;
         if sf.stats.tag_checks_folded > 0
             || sf.stats.branches_canonicalized > 0
@@ -1724,7 +1727,8 @@ fn optimize_opt_midend_inner<'i, 'a>(
         return Ok(st);
     }
 
-    if st.view().blocks() >= 3 || st.plants(MidendPass::StreamFusion) {
+    let has_bpg2_branches = bpg2.is_some_and(|(prof, key)| !prof.body_branches(key).is_empty());
+    if (!has_bpg2_branches && st.view().blocks() >= 3) || st.plants(MidendPass::StreamFusion) {
         let sf = st.ran(MidendPass::StreamFusion, fuse_streams(st.view(), alloc))?;
         if sf.stats.tag_checks_folded > 0
             || sf.stats.branches_canonicalized > 0

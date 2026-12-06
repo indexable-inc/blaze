@@ -33,8 +33,6 @@ use blaze_lir::{
     superopt::SuperoptOpts,
     verify_in,
 };
-#[cfg(test)]
-use blaze_lir::verify;
 use blaze_own::{Alloc, Vec};
 use blaze_tier::{
     Arch, CallClobbers, Emitted, Machine, Named, Names, Outside, Reg, RegSet, RoutinePlaces,

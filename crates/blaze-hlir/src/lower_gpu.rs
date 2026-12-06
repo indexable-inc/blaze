@@ -218,7 +218,10 @@ impl HlirCoopMatmulChain {
 #[inline]
 fn extract_elem_scalar(ty: HlirTy) -> Option<ScalarTy> {
     match ty {
-        HlirTy::Scalar(s) | HlirTy::Ptr { elem: s, .. } | HlirTy::Stream { elem: s, .. } => Some(s),
+        HlirTy::Scalar(s)
+        | HlirTy::Ptr { elem: s, .. }
+        | HlirTy::Stream { elem: s, .. }
+        | HlirTy::Tile { elem: s, .. } => Some(s),
         HlirTy::ZippedStream { lhs, .. } => Some(lhs),
         HlirTy::State => None,
     }
@@ -467,7 +470,7 @@ pub fn emit_hlir_msl41_coop_chain<'id, A: Allocator>(
 
     out.push_str(
         alloc,
-        "// Generated directly by blaze-hlir (RVSDG -> Metal 4.1 cooperative_tensor chain, -std=metal4.1, zero threadgroup spills)\n",
+        "// Generated directly by blaze-hlir (RVSDG -> Metal 4.1 cooperative_tensor chain, -std=metal4.1, zero shared-memory spills)\n",
     );
     out.push_str(alloc, "#include <metal_stdlib>\n");
     out.push_str(alloc, "#include <metal_tensor>\n");
@@ -667,7 +670,7 @@ pub fn emit_hlir_msl41_coop_chain<'id, A: Allocator>(
     out.push_str(alloc, ".store(t_out);\n");
     out.push_str(alloc, "}\n");
 
-    Ok(out.into_inner())
+    Ok(LinearGuard::dismiss(out))
 }
 
 /// Emits clean structured Metal Shading Language (**MSL**) directly from verified RVSDG `module`.
