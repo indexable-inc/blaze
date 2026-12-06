@@ -43,9 +43,9 @@ permissions:
 
 jobs:
   check-windows:
-    name: check windows crates & install.ps1 (x86_64-pc-windows-msvc)
+    name: check windows crates & live blaze.exe E2E (x86_64-pc-windows-msvc)
     runs-on: windows-latest
-    timeout-minutes: 30
+    timeout-minutes: 45
     env:
       RUSTFLAGS: "--cfg blaze_stage0_rustc"
     steps:
@@ -80,6 +80,7 @@ jobs:
           $pinned = (Get-Content -Raw 'crates/blaze-toolchain/PINNED').Trim()
           Set-Content -Path (Join-Path $stageDir 'blaze.exe') -Value 'mock-blaze-v1' -Encoding ascii
           Set-Content -Path (Join-Path $stageDir 'blaze-launcher.exe') -Value 'mock-launcher-v1' -Encoding ascii
+          Set-Content -Path (Join-Path $stageDir 'blaze-fact-shim.exe') -Value 'mock-fact-shim-v1' -Encoding ascii
           Set-Content -Path (Join-Path $stageTc $pinned) -Value 'mock-toolchain-manifest' -Encoding ascii
           $zipPath = Join-Path $smokeRoot 'blaze-v0.2-x86_64-pc-windows-msvc.zip'
           tar.exe -a -cf $zipPath -C $smokeRoot 'blaze-v0.2-x86_64-pc-windows-msvc'
@@ -101,6 +102,7 @@ jobs:
           foreach ($expected in @(
             (Join-Path $blazeHome 'bin\blaze.exe'),
             (Join-Path $blazeHome 'bin\blaze-launcher.exe'),
+            (Join-Path $blazeHome 'bin\blaze-fact-shim.exe'),
             (Join-Path $blazeHome "toolchain\$pinned"),
             (Join-Path $blazeHome 'config.toml')
           )) {
@@ -150,6 +152,125 @@ jobs:
           cargo "+$env:PINNED_TC" test --locked -p blaze-core --lib trust::
           cargo "+$env:PINNED_TC" test --locked -p blaze-core --lib win_linked::
           cargo "+$env:PINNED_TC" test --locked -p blaze-std --features testing --test windows_procs
+      - name: Build & execute live blaze.exe E2E smoke (dev-fast + install.ps1)
+        shell: pwsh
+        timeout-minutes: 20
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          cargo "+$env:PINNED_TC" build --locked --profile dev-fast -p blaze-cli --bin blaze --bin blaze-fact-shim
+          cargo "+$env:PINNED_TC" build --locked --profile dev-fast -p blaze-launcher --bin blaze-launcher
+
+          $smokeId = [System.Guid]::NewGuid().ToString('N')
+          $smokeRoot = Join-Path $env:RUNNER_TEMP "live-blaze-e2e-$smokeId"
+          $smokeHome = Join-Path $env:USERPROFILE ".blaze-ci-smoke-$smokeId"
+          $blazeHome = Join-Path $smokeHome '.blaze'
+          $stageName = 'blaze-v0.2-dev-x86_64-pc-windows-msvc'
+          $stageDir = Join-Path $smokeRoot $stageName
+          $helloDir = Join-Path $smokeRoot 'hello-nocore'
+          $helloSrc = Join-Path $helloDir 'src'
+          $zipPath = Join-Path $smokeRoot "$stageName.zip"
+          $prevHome = $env:HOME
+          $prevUserProfile = $env:USERPROFILE
+          $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+
+          try {
+            New-Item -ItemType Directory -Path $stageDir, $smokeHome, $helloSrc -Force | Out-Null
+            Copy-Item 'target/dev-fast/blaze.exe' -Destination $stageDir
+            Copy-Item 'target/dev-fast/blaze-launcher.exe' -Destination $stageDir
+            Copy-Item 'target/dev-fast/blaze-fact-shim.exe' -Destination $stageDir
+            tar.exe -a -cf $zipPath -C $smokeRoot $stageName
+
+            # Install real built executables through site/install.ps1 (including live `blaze.exe toolchain` check).
+            $env:BLAZE_ARCHIVE = $zipPath
+            $env:BLAZE_HOME = $blazeHome
+            & pwsh -NoProfile -File ./site/install.ps1 -NoPathUpdate -NoCompletions
+            # Atomic re-install over existing real binaries.
+            & pwsh -NoProfile -File ./site/install.ps1 -NoPathUpdate -NoCompletions
+            Remove-Item Env:BLAZE_ARCHIVE -ErrorAction SilentlyContinue
+            Remove-Item Env:BLAZE_HOME -ErrorAction SilentlyContinue
+
+            foreach ($bin in @('blaze.exe', 'blaze-launcher.exe', 'blaze-fact-shim.exe')) {
+              $binPath = Join-Path $blazeHome "bin\$bin"
+              if (-not (Test-Path -LiteralPath $binPath -PathType Leaf)) {
+                Write-Error "live install.ps1 smoke missing expected binary: $binPath"
+                exit 1
+              }
+            }
+
+            $installedBlaze = Join-Path $blazeHome 'bin\blaze.exe'
+            $verOut = (& $installedBlaze --version | Out-String).Trim()
+            Write-Host "blaze.exe --version => $verOut"
+            if ($verOut -notmatch '^blaze ' -or -not $verOut.Contains($env:PINNED_TC)) {
+              Write-Error "unexpected blaze.exe --version output: $verOut"
+              exit 1
+            }
+
+            $tcOut = (& $installedBlaze toolchain 2>&1 | Out-String).Trim()
+            Write-Host "blaze.exe toolchain => $tcOut"
+            $wantTc = "Rust $($env:PINNED_TC)"
+            if ($tcOut -ne $wantTc) {
+              Write-Error "unexpected blaze.exe toolchain output: got '$tcOut', want '$wantTc'"
+              exit 1
+            }
+
+            & $installedBlaze explain 0 | Out-Null
+            & $installedBlaze --help | Out-Null
+
+            # Execute live `blaze.exe check --offline --no-verify` on a minimal real `#![no_core]` crate.
+            [System.IO.File]::WriteAllText(
+              (Join-Path $helloDir 'Cargo.toml'),
+              "[package]`nname = `"hello_win`"`nversion = `"0.1.0`"`nedition = `"2024`"`n",
+              $utf8NoBom
+            )
+            [System.IO.File]::WriteAllText(
+              (Join-Path $helloSrc 'main.rs'),
+              "#![no_core]`nfn main() {}`n",
+              $utf8NoBom
+            )
+            $outFile = Join-Path $smokeRoot 'check.stdout.txt'
+            $errFile = Join-Path $smokeRoot 'check.stderr.txt'
+            $env:HOME = $smokeHome
+            $env:USERPROFILE = $smokeHome
+            $proc = Start-Process -FilePath $installedBlaze `
+              -ArgumentList @('check', '--offline', '--no-verify') `
+              -WorkingDirectory $helloDir `
+              -RedirectStandardOutput $outFile `
+              -RedirectStandardError $errFile `
+              -NoNewWindow -Wait -PassThru
+            $checkOut = if (Test-Path -LiteralPath $outFile) { Get-Content -LiteralPath $outFile -Raw } else { '' }
+            $checkErr = if (Test-Path -LiteralPath $errFile) { Get-Content -LiteralPath $errFile -Raw } else { '' }
+            Write-Host "blaze.exe check --offline --no-verify exit=$($proc.ExitCode)"
+            if ($checkOut) { Write-Host "stdout:`n$checkOut" }
+            if ($checkErr) { Write-Host "stderr:`n$checkErr" }
+
+            if ($proc.ExitCode -notin @(0, 1)) {
+              Write-Error "blaze.exe check crashed with unexpected exit code $($proc.ExitCode)"
+              exit 1
+            }
+            if ($checkErr -match 'panicked at') {
+              Write-Error "blaze.exe check panicked on Windows"
+              exit 1
+            }
+            if ($checkErr -notmatch 'note: Windows support is experimental in v0\.2') {
+              Write-Error "blaze.exe check missing expected Windows experimental banner on stderr"
+              exit 1
+            }
+            if ($proc.ExitCode -eq 1) {
+              $combined = "$checkOut`n$checkErr"
+              if ($combined -notmatch "(no linker build id|env-secret|toolchain's shelf|pinned toolchain)") {
+                Write-Error "blaze.exe check failed with unexpected non-tracked error:`n$combined"
+                exit 1
+              }
+            }
+            Write-Host "Live Windows blaze.exe E2E smoke (--version, toolchain, explain, --help, check, install.ps1) passed."
+          } finally {
+            Remove-Item Env:BLAZE_ARCHIVE -ErrorAction SilentlyContinue
+            Remove-Item Env:BLAZE_HOME -ErrorAction SilentlyContinue
+            if ($null -eq $prevHome) { Remove-Item Env:HOME -ErrorAction SilentlyContinue } else { $env:HOME = $prevHome }
+            if ($null -eq $prevUserProfile) { Remove-Item Env:USERPROFILE -ErrorAction SilentlyContinue } else { $env:USERPROFILE = $prevUserProfile }
+            Remove-Item -LiteralPath $smokeRoot -Recurse -Force -ErrorAction SilentlyContinue
+            Remove-Item -LiteralPath $smokeHome -Recurse -Force -ErrorAction SilentlyContinue
+          }
 
   build-experimental-release:
     name: build experimental Windows archive (x86_64-pc-windows-msvc)
@@ -259,9 +380,18 @@ jobs:
           $env:BLAZE_ARCHIVE = $zipPath
           $env:BLAZE_HOME = $verifyHome
           try {
-            & pwsh -NoProfile -File ./site/install.ps1 -NoToolchain -NoPathUpdate -NoCompletions
+            & pwsh -NoProfile -File ./site/install.ps1 -NoPathUpdate -NoCompletions
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            foreach ($bin in @('blaze.exe', 'blaze-launcher.exe', 'blaze-fact-shim.exe')) {
+              $binPath = Join-Path $verifyHome "bin\$bin"
+              if (-not (Test-Path -LiteralPath $binPath -PathType Leaf)) {
+                Write-Error "release install.ps1 verify missing expected binary: $binPath"
+                exit 1
+              }
+            }
             & (Join-Path $verifyHome 'bin\blaze.exe') --version
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            & (Join-Path $verifyHome 'bin\blaze.exe') toolchain
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           } finally {
             Remove-Item Env:BLAZE_ARCHIVE -ErrorAction SilentlyContinue

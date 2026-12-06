@@ -412,4 +412,50 @@ mod std_script_cfg_tests {
         assert_eq!(std_script_cfg("x86_64-unknown-linux-gnu").expect("x86_64 linux"), &["backtrace_in_libstd"]);
         assert!(std_script_cfg("wasm32-unknown-unknown").is_err());
     }
+
+    #[test]
+    fn windows_toolchain_opens_std_with_script_cfg() {
+        use std::string::String as StdString;
+        use std::vec::Vec as StdVec;
+
+        struct MemShelf(StdVec<(StdString, StdVec<u8>)>);
+        impl blaze_toolchain::Shelf for MemShelf {
+            type Error = &'static str;
+            type Bytes = StdVec<u8>;
+            fn at(&self) -> blaze_toolchain::shelf::ShelfAt {
+                blaze_toolchain::shelf::ShelfAt::Elsewhere
+            }
+            fn size(&mut self, name: &str) -> Result<Option<u64>, Self::Error> {
+                Ok(self.0.iter().find(|(n, _)| n == name).map(|(_, b)| b.len() as u64))
+            }
+            fn read(&mut self, name: &str, _size: u64) -> Result<Self::Bytes, Self::Error> {
+                self.0.iter().find(|(n, _)| n == name).map(|(_, b)| b.clone()).ok_or("missing")
+            }
+        }
+
+        const WIN_CFG: &[(&str, Option<&str>)] = &[
+            ("target_arch", Some("x86_64")),
+            ("target_env", Some("msvc")),
+            ("target_family", Some("windows")),
+            ("target_os", Some("windows")),
+            ("windows", None),
+        ];
+        let heap = blaze_own::testing::heap();
+        let (id, files) = crate::fixture::shelf("x86_64-pc-windows-msvc", crate::fixture::STD, WIN_CFG, heap.alloc());
+        let mut shelf = MemShelf(files);
+        let bump = blaze_own::testing::bump();
+        let tc = super::Toolchain::open(
+            &mut shelf,
+            id,
+            "x86_64-pc-windows-msvc",
+            super::Needs { std: true, bstd: false, proc_macro: false, test: false },
+            bump,
+        )
+        .expect("open x86_64-pc-windows-msvc toolchain");
+        let std_idx = tc.std().expect("std crate present");
+        let std_crate = &tc.crates()[std_idx];
+        assert!(std_crate.cfg.contains(&("backtrace_in_libstd", None)));
+        assert!(std_crate.cfg.contains(&("target_os", Some("windows"))));
+        assert!(std_crate.cfg.contains(&("target_env", Some("msvc"))));
+    }
 }

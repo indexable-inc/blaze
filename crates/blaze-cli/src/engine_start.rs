@@ -702,7 +702,7 @@ fn checking_target<'f>(
         (None, None) => {}
     }
     if let Some(dir) = flags.dir {
-        let trimmed = dir.trim_end_matches('/');
+        let trimmed = dir.trim_end_matches(['/', '\\']);
         if !trimmed.is_empty() && trimmed != "." {
             return bstd::mem::format_in!(frame, "{trimmed}");
         }
@@ -711,8 +711,8 @@ fn checking_target<'f>(
         && let Ok(name) = bstd::env::VarName::new("PWD")
         && let Ok(Some(pwd)) = env.get(&name)
     {
-        let trimmed = pwd.trim_end_matches('/');
-        if let Some(base) = trimmed.rsplit('/').next().filter(|s| !s.is_empty()) {
+        let trimmed = pwd.trim_end_matches(['/', '\\']);
+        if let Some(base) = trimmed.rsplit(['/', '\\']).next().filter(|s| !s.is_empty()) {
             return bstd::mem::format_in!(frame, "{base}");
         }
     }
@@ -1944,7 +1944,7 @@ fn checkout_c_pkg_digest(checkout_root: &str, shown_from: &str, frame: &bstd::me
     let mut total_bytes = 0u64;
     for rel_path in files.iter() {
         host_buf.clear();
-        host_buf.push_str(real_pkg_str);
+        host_buf.push_str(real_pkg_str.trim_end_matches(['/', '\\']));
         host_buf.push('/');
         host_buf.push_str(rel_path.as_str());
         let mut file = std::fs::File::open(host_buf.as_str()).ok()?;
@@ -3932,5 +3932,20 @@ mod tests {
                 other => panic!("expected PgoProfile round-trip, got {other:?}"),
             }
         });
+    }
+
+    #[test]
+    fn checking_target_handles_windows_backslash_paths() {
+        let frame = bstd::mem::Frame::with_reserve(1 << 16, bstd::mem::Tag::Other).expect("frame");
+        let mut flags = crate::Flags::empty();
+        flags.dir = Some(r".\hello\");
+        assert_eq!(super::checking_target(&flags, None, &frame).as_str(), r".\hello");
+
+        let mut world = bstd::io::SimWorld::new(1, bstd::io::Limits::USUAL);
+        world.env = std::vec![("PWD".into(), r"C:\Users\runneradmin\hello\".into())];
+        let io = bstd::io::Io::simulated(world);
+        let env = io.env();
+        let empty = crate::Flags::empty();
+        assert_eq!(super::checking_target(&empty, env.as_ref(), &frame).as_str(), "hello");
     }
 }
