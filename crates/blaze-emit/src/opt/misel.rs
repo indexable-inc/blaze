@@ -31,8 +31,8 @@ use blaze_lir::{
 };
 use blaze_own::{Alloc, Vec};
 use blaze_tier::{
-    Arch, CallClobbers, Emitted, Machine, Named, Names, Os, Outside, RegSet, Reloc, RelocKind,
-    TierError, TierName,
+    Arch, CallClobbers, Emitted, Live, LoopHeader, Machine, Named, Names, Os, Outside, Place,
+    Poll, RegSet, Reloc, RelocKind, TierError, TierName,
 };
 
 use crate::enc::{self, Barrier};
@@ -78,6 +78,12 @@ const INLINE_BULK_MAX: u64 = 256;
 
 /// Maximum byte length for overlap-safe inline `Memmove` (up to 8× Q128 loads before stores).
 const INLINE_MEMMOVE_MAX: u64 = 128;
+
+/// Runtime symbol bound by `blaze-launch-rt` to the protected OSR poll page.
+const OSR_POLL_SYMBOL: &str = "blaze_poll_page";
+
+/// Maximum live values recorded per OSR loop header (matches `blaze_launch_rt::poll::MAX_WORDS`).
+const OSR_MAX_LIVE: usize = 128;
 
 /// Sentinel `u32` meaning "none / unset".
 const NONE_U32: u32 = u32::MAX;
@@ -277,6 +283,14 @@ enum MiselBranchPgo<'p> {
     Bpg2(Bpg2View<'p>, Bpg2BodyKey),
 }
 
+/// Default OSR back-edge poll policy: enabled automatically in JIT fast-tier mode
+/// (`fast_mode && CallMode::GotSlot && sfi.is_none()`) so hot loops can OSR mid-loop
+/// into compiled `Opt` loop-entry variants without altering non-OSR/AOT/SFI output.
+#[inline]
+const fn default_emit_osr_polls(opts: MIseOpts<'_>) -> bool {
+    opts.fast_mode && matches!(opts.call_mode, CallMode::GotSlot) && opts.sfi.is_none()
+}
+
 /// Compiles verified LIR through the full V3 pure-SSA `MFunc` pipeline into native AArch64 code:
 /// `check_misel_subset -> select_mfunc_ssa -> [debug mverify] -> mopt (pre-RA) -> [debug mverify] ->
 ///  msched (pre-RA) -> [debug mverify] -> mra -> prologue/epilogue -> mopt (post-RA) ->
@@ -293,6 +307,26 @@ pub fn emit_mfunc_ssa_a64<'a>(
         opts,
         MiselBranchPgo::None,
         cfg!(debug_assertions),
+        default_emit_osr_polls(opts),
+        alloc,
+    )
+}
+
+/// Like [`emit_mfunc_ssa_a64`], with explicit control over back-edge OSR poll + loop-map emission.
+pub fn emit_mfunc_ssa_a64_osr<'a>(
+    verified: Verified<'_>,
+    names: &dyn Names,
+    opts: MIseOpts<'_>,
+    emit_osr_polls: bool,
+    alloc: Alloc<'a>,
+) -> Result<(Emitted<'a>, CallClobbers, MIseStats), TierError> {
+    emit_mfunc_ssa_a64_inner(
+        verified,
+        names,
+        opts,
+        MiselBranchPgo::None,
+        cfg!(debug_assertions),
+        emit_osr_polls && opts.sfi.is_none(),
         alloc,
     )
 }
@@ -311,7 +345,15 @@ pub fn emit_mfunc_ssa_a64_with_pgo<'a>(
         Some(cb) => MiselBranchPgo::Callback(cb),
         None => MiselBranchPgo::None,
     };
-    emit_mfunc_ssa_a64_inner(verified, names, opts, pgo, cfg!(debug_assertions), alloc)
+    emit_mfunc_ssa_a64_inner(
+        verified,
+        names,
+        opts,
+        pgo,
+        cfg!(debug_assertions),
+        default_emit_osr_polls(opts),
+        alloc,
+    )
 }
 
 /// Compiles verified LIR through the full V3 pure-SSA `MFunc` pipeline using an optional persisted
@@ -328,7 +370,15 @@ pub fn emit_mfunc_ssa_a64_with_bpg2<'a>(
         Some((profile, body)) => MiselBranchPgo::Bpg2(profile, body),
         None => MiselBranchPgo::None,
     };
-    emit_mfunc_ssa_a64_inner(verified, names, opts, pgo, cfg!(debug_assertions), alloc)
+    emit_mfunc_ssa_a64_inner(
+        verified,
+        names,
+        opts,
+        pgo,
+        cfg!(debug_assertions),
+        default_emit_osr_polls(opts),
+        alloc,
+    )
 }
 
 /// Inner V3 pipeline driver with explicit `verify_intermediate` control so release builds skip
@@ -347,6 +397,7 @@ pub(crate) fn emit_mfunc_ssa_a64_with_verify<'a>(
         opts,
         MiselBranchPgo::None,
         verify_intermediate,
+        default_emit_osr_polls(opts),
         alloc,
     )
 }
@@ -357,6 +408,7 @@ fn emit_mfunc_ssa_a64_inner<'a>(
     opts: MIseOpts<'_>,
     pgo: MiselBranchPgo<'_>,
     verify_intermediate: bool,
+    emit_osr_polls: bool,
     alloc: Alloc<'a>,
 ) -> Result<(Emitted<'a>, CallClobbers, MIseStats), TierError> {
     let view = verified.view();
@@ -382,7 +434,8 @@ fn emit_mfunc_ssa_a64_inner<'a>(
     };
 
     // 3. Pure SSA VReg + explicit VFlag + ParallelCopy instruction selection.
-    let mut sel = select_mfunc_ssa(&view, names, &layout, opts, alloc)?;
+    let mut sel = select_mfunc_ssa(&view, names, &layout, opts, emit_osr_polls, alloc)?;
+    let has_osr_loops = !sel.osr_headers.is_empty();
 
     // 4 & 5. Pre-RA SSA optimization & loop-recurrence scheduling (skipped in fast/SFI mode;
     // unwind CFG edges are still wired before `allocate_mfunc`).
@@ -421,7 +474,7 @@ fn emit_mfunc_ssa_a64_inner<'a>(
     // 7. Linear-time SSA register allocation (fast single-pass bitmask scan in fast/SFI mode;
     // remat, cold-exit split, coalescing, IPRA, X29 leaf, ParallelCopy in full opt mode).
     let mra_opts = MRaOpts {
-        allow_x29_leaf: opts.sfi.is_none() && !sel.has_calls && !sel.uses_fp,
+        allow_x29_leaf: opts.sfi.is_none() && !sel.has_calls && !sel.uses_fp && !has_osr_loops,
         scratch_gpr_order: opts.scratch_gpr_order,
         block_weights: if fast_or_sfi { &[] } else { &sel.block_weights },
         call_clobbers: &mfunc_call_clobbers,
@@ -452,6 +505,7 @@ fn emit_mfunc_ssa_a64_inner<'a>(
         sel.spill_base_off,
         sel.most_slot_align,
         sel.has_calls && opts.sfi.is_none(),
+        has_osr_loops,
         opts.preserve_all_cold && !sel.has_landing_blocks && opts.sfi.is_none(),
         sel.ret_gpr_mask,
         sel.ret_fp_mask,
@@ -482,6 +536,7 @@ fn emit_mfunc_ssa_a64_inner<'a>(
 
     // 11. Assemble final `Emitted<'a>` code record directly from `EncodedMFunc` + side tables.
     let emitted = build_emitted(
+        &sel.mfunc,
         &encoded,
         frame_info.unwind_frame,
         frame_info.frame_bytes,
@@ -489,6 +544,12 @@ fn emit_mfunc_ssa_a64_inner<'a>(
         sel.relro,
         &sel.trap_kinds,
         &sel.unwind_entries,
+        &sel.osr_headers,
+        &sel.osr_live_keys,
+        &sel.osr_cell_off,
+        &sel.slot_off,
+        sel.osr_poll_target,
+        view.len(),
         alloc,
     )?;
 
@@ -2975,11 +3036,29 @@ struct LiveCmp {
 }
 
 #[derive(Clone, Copy)]
+pub(super) struct OsrHeaderSpec {
+    lir_blk: u32,
+    mblk: MBlock,
+    live_start: u32,
+    live_len: u32,
+}
+
+#[derive(Clone, Copy)]
+struct DeferredOsrStore {
+    cell_off: u32,
+    src: MReg,
+    ty: Ty,
+}
+
+#[derive(Clone, Copy)]
 struct DeferredEdgeSplit {
     split_blk: MBlock,
     target_blk: MBlock,
     copy_start: u32,
     copy_len: u16,
+    osr_store_start: u32,
+    osr_store_len: u16,
+    emit_osr_poll: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -2999,6 +3078,11 @@ struct SelectOut<'a> {
     unwind_entries: Vec<Option<(MBlock, blaze_code::unwind::Action)>, Alloc<'a>>,
     block_weights: Vec<u32, Alloc<'a>>,
     incoming_stack_params: Vec<IncomingStackParam, Alloc<'a>>,
+    slot_off: Vec<u32, Alloc<'a>>,
+    osr_headers: Vec<OsrHeaderSpec, Alloc<'a>>,
+    osr_live_keys: Vec<u32, Alloc<'a>>,
+    osr_cell_off: Vec<u32, Alloc<'a>>,
+    osr_poll_target: Option<u32>,
     spill_base_off: u32,
     most_slot_align: u32,
     has_calls: bool,
@@ -3033,6 +3117,11 @@ impl SelInstFlags {
     fn set(&mut self, bit: u8) {
         self.0 |= bit;
     }
+
+    #[inline]
+    fn clear(&mut self, bit: u8) {
+        self.0 &= !bit;
+    }
 }
 
 #[inline]
@@ -3044,6 +3133,13 @@ fn flag_at(flags: &[SelInstFlags], i: usize, bit: u8, default: bool) -> bool {
 fn set_flag(flags: &mut [SelInstFlags], i: usize, bit: u8) {
     if let Some(f) = flags.get_mut(i) {
         f.set(bit);
+    }
+}
+
+#[inline]
+fn clear_flag(flags: &mut [SelInstFlags], i: usize, bit: u8) {
+    if let Some(f) = flags.get_mut(i) {
+        f.clear(bit);
     }
 }
 
@@ -3973,6 +4069,16 @@ struct Selector<'a, 'v, 's, 'id> {
     deferred_splits: Vec<DeferredEdgeSplit, Alloc<'a>>,
     /// Scratch storage for deferred split copy pairs.
     deferred_pairs: Vec<(MReg, MReg), Alloc<'a>>,
+    /// Scratch storage for deferred OSR back-edge param cell stores.
+    deferred_osr_stores: Vec<DeferredOsrStore, Alloc<'a>>,
+    /// Per LIR block: index in `reachable_order` (`NONE_U32` if unreachable), for back-edge checks.
+    ord_pos: Vec<u32, Alloc<'a>>,
+    /// Per LIR block: `true` if the block is an OSR-polled loop header.
+    is_osr_hdr: Vec<bool, Alloc<'a>>,
+    /// Per LIR instruction: `SP`-relative byte offset of its 8-byte OSR cell (`NONE_U32` if none).
+    osr_cell_off: Vec<u32, Alloc<'a>>,
+    /// Interned `Space::Outside` target index for `blaze_poll_page`, once any poll is emitted.
+    osr_poll_target: Option<u32>,
     /// Lazily created cold trap block for div-by-zero.
     div_zero_trap_blk: Option<MBlock>,
     /// Lazily created cold trap block for signed div overflow (`MIN / -1`).
@@ -4013,6 +4119,108 @@ impl<'a, 'v, 's, 'id> Selector<'a, 'v, 's, 'id> {
         let blk = self.mfunc.new_block(align16);
         self.block_weights.push(weight);
         blk
+    }
+
+    #[inline]
+    fn is_osr_back_edge(&self, target_lir_blk: Block) -> bool {
+        let tgt = target_lir_blk.index();
+        if !at(&self.is_osr_hdr, tgt, false) {
+            return false;
+        }
+        let cur_p = at(&self.ord_pos, to_idx(self.cur_lir_blk), NONE_U32);
+        let tgt_p = at(&self.ord_pos, tgt, NONE_U32);
+        cur_p != NONE_U32 && tgt_p != NONE_U32 && tgt_p <= cur_p
+    }
+
+    /// Stores a single OSR-passable value into its zero-extended 8-byte stack cell `[SP + cell_off]`.
+    fn emit_store_osr_cell(&mut self, cell_off: u32, src: MReg, ty: Ty) {
+        if ty == Ty::F64 {
+            let addr = self.addr_sp_off(cell_off, MemSize::D64);
+            self.push_op(
+                MOp::Str { src, addr, size: MemSize::D64 },
+                MInstFlags::MEM_WRITE.union(MInstFlags::PINNED),
+            );
+        } else if ty == Ty::F32 {
+            let addr_lo = self.addr_sp_off(cell_off, MemSize::S32);
+            self.push_op(
+                MOp::Str { src, addr: addr_lo, size: MemSize::S32 },
+                MInstFlags::MEM_WRITE.union(MInstFlags::PINNED),
+            );
+            let addr_hi = self.addr_sp_off(cell_off.saturating_add(4), MemSize::W32);
+            self.push_op(
+                MOp::Str { src: MReg::XZR, addr: addr_hi, size: MemSize::W32 },
+                MInstFlags::MEM_WRITE.union(MInstFlags::PINNED),
+            );
+        } else if int_bits(ty) == 64 {
+            let addr = self.addr_sp_off(cell_off, MemSize::X64);
+            self.push_op(
+                MOp::Str { src, addr, size: MemSize::X64 },
+                MInstFlags::MEM_WRITE.union(MInstFlags::PINNED),
+            );
+        } else {
+            let addr_lo = self.addr_sp_off(cell_off, MemSize::W32);
+            self.push_op(
+                MOp::Str { src, addr: addr_lo, size: MemSize::W32 },
+                MInstFlags::MEM_WRITE.union(MInstFlags::PINNED),
+            );
+            let addr_hi = self.addr_sp_off(cell_off.saturating_add(4), MemSize::W32);
+            self.push_op(
+                MOp::Str { src: MReg::XZR, addr: addr_hi, size: MemSize::W32 },
+                MInstFlags::MEM_WRITE.union(MInstFlags::PINNED),
+            );
+        }
+    }
+
+    /// Collects the OSR back-edge param stores for an edge entering `target_lir_blk` with `args`.
+    /// Must be called while the dominating source block is open so lazy constants dominate!
+    fn collect_osr_edge_stores(
+        &mut self,
+        target_lir_blk: Block,
+        args: blaze_lir::op::Values<'_>,
+        out: &mut Vec<DeferredOsrStore, Alloc<'a>>,
+    ) {
+        out.clear();
+        for (param_inst, arg_val) in self.view.params(target_lir_blk).zip(args.iter()) {
+            let cell_off = at(&self.osr_cell_off, param_inst, NONE_U32);
+            if cell_off == NONE_U32 {
+                continue;
+            }
+            let ty = ty_at(self.view, param_inst);
+            let src = self.get_val(arg_val, !is_scalar_fp(ty));
+            out.push(DeferredOsrStore { cell_off, src, ty });
+        }
+    }
+
+    /// Emits the 2-instruction AArch64 back-edge OSR poll:
+    /// `adrp x16, blaze_poll_page@PAGE; ldr xzr, [x16, blaze_poll_page@PAGEOFF]`.
+    fn emit_osr_poll(&mut self) -> Result<(), TierError> {
+        let tid = match self.osr_poll_target {
+            Some(t) => t,
+            None => {
+                let t = self.targets.intern_c_name(OSR_POLL_SYMBOL)?;
+                self.osr_poll_target = Some(t);
+                t
+            }
+        };
+        let adrp = self.push_op(MOp::Adrp { dst: MReg::p(PReg::X16) }, MInstFlags::PINNED);
+        self.mfunc.attach_note(
+            adrp,
+            MNoteKind::Reloc { kind: RelocKind::Page21, target: tid, addend: 0 },
+        );
+        let ldr = self.push_op(
+            MOp::Ldr {
+                dst: MReg::XZR,
+                addr: AddrMode::BaseOff { base: MReg::p(PReg::X16), off: 0 },
+                size: MemSize::X64,
+                signed: false,
+            },
+            MInstFlags::MEM_READ.union(MInstFlags::PINNED),
+        );
+        self.mfunc.attach_note(
+            ldr,
+            MNoteKind::Reloc { kind: RelocKind::PageOff12 { scale: 3 }, target: tid, addend: 0 },
+        );
+        Ok(())
     }
 
     /// Emits a fresh `VReg` holding integer constant `imm` (`wide` = 64-bit) with `REMATERIALIZABLE`.
@@ -5554,9 +5762,20 @@ impl<'a, 'v, 's, 'id> Selector<'a, 'v, 's, 'id> {
         }
         if resolved.is_empty() {
             let def_mblk = at(self.block_sel.mblocks(), default_tgt.block.index(), MBlock(0));
+            let is_poll = self.is_osr_back_edge(default_tgt.block);
+            if is_poll {
+                let mut osr_stores: Vec<DeferredOsrStore, Alloc<'a>> = Vec::new_in(self.alloc);
+                self.collect_osr_edge_stores(default_tgt.block, default_tgt.args, &mut osr_stores);
+                for &st in osr_stores.iter() {
+                    self.emit_store_osr_cell(st.cell_off, st.src, st.ty);
+                }
+            }
             self.build_edge_copy_pairs(default_tgt.block, default_tgt.args, scratch_pairs);
             if !scratch_pairs.is_empty() {
                 self.mfunc.push_parallel_copy(scratch_pairs, MInstFlags::NONE);
+            }
+            if is_poll {
+                let _ = self.emit_osr_poll();
             }
             self.push_op(MOp::B { target: def_mblk }, MInstFlags::TERMINATOR);
             return;
@@ -6070,64 +6289,96 @@ impl<'a, 'v, 's, 'id> Selector<'a, 'v, 's, 'id> {
     }
 
     /// Emits `Op::Br(cond, then_tgt, else_tgt)` with `Tbz`/`Tbnz`, `Cbz`/`Cbnz`, fused `Cmp+BCond`,
-    /// and clean SSA `ParallelCopy` edge splitting.
+    /// clean SSA `ParallelCopy` edge splitting, and OSR back-edge poll splitting.
     fn lower_br(
         &mut self,
         cond_val: Value,
         then_tgt: blaze_lir::op::Target<'_>,
         else_tgt: blaze_lir::op::Target<'_>,
         next_lir_blk: Option<usize>,
-    ) {
+    ) -> Result<(), TierError> {
         let then_orig = at(self.block_sel.mblocks(), then_tgt.block.index(), MBlock(0));
         let else_orig = at(self.block_sel.mblocks(), else_tgt.block.index(), MBlock(0));
+        let then_poll = self.is_osr_back_edge(then_tgt.block);
+        let else_poll = self.is_osr_back_edge(else_tgt.block);
 
         let mut then_pairs: Vec<(MReg, MReg), Alloc<'a>> = Vec::new_in(self.alloc);
         let mut else_pairs: Vec<(MReg, MReg), Alloc<'a>> = Vec::new_in(self.alloc);
+        let mut then_stores: Vec<DeferredOsrStore, Alloc<'a>> = Vec::new_in(self.alloc);
+        let mut else_stores: Vec<DeferredOsrStore, Alloc<'a>> = Vec::new_in(self.alloc);
+        if then_poll {
+            self.collect_osr_edge_stores(then_tgt.block, then_tgt.args, &mut then_stores);
+        }
+        if else_poll {
+            self.collect_osr_edge_stores(else_tgt.block, else_tgt.args, &mut else_stores);
+        }
         self.build_edge_copy_pairs(then_tgt.block, then_tgt.args, &mut then_pairs);
         self.build_edge_copy_pairs(else_tgt.block, else_tgt.args, &mut else_pairs);
 
         // Decide whether an inline fallthrough split block should be placed right after `cur_blk`.
-        let mut inline_split: Option<(MBlock, MBlock, Vec<(MReg, MReg), Alloc<'a>>)> = None;
+        let mut inline_split: Option<(
+            MBlock,
+            MBlock,
+            Vec<(MReg, MReg), Alloc<'a>>,
+            Vec<DeferredOsrStore, Alloc<'a>>,
+            bool,
+        )> = None;
 
-        let then_eff = if then_pairs.is_empty() {
+        let then_eff = if then_pairs.is_empty() && !then_poll {
             then_orig
         } else {
             let split = self.new_mblock(false, self.cur_weight);
             if next_lir_blk == Some(then_tgt.block.index()) && inline_split.is_none() {
-                inline_split = Some((split, then_orig, then_pairs));
+                inline_split = Some((split, then_orig, then_pairs, then_stores, then_poll));
             } else {
                 let start = u32_of(self.deferred_pairs.len()).unwrap_or(u32::MAX);
                 let len = u16::try_from(then_pairs.len()).unwrap_or(u16::MAX);
                 for &p in then_pairs.iter().take(usize::from(len)) {
                     self.deferred_pairs.push(p);
                 }
+                let osr_start = u32_of(self.deferred_osr_stores.len()).unwrap_or(u32::MAX);
+                let osr_len = u16::try_from(then_stores.len()).unwrap_or(u16::MAX);
+                for &st in then_stores.iter().take(usize::from(osr_len)) {
+                    self.deferred_osr_stores.push(st);
+                }
                 self.deferred_splits.push(DeferredEdgeSplit {
                     split_blk: split,
                     target_blk: then_orig,
                     copy_start: start,
                     copy_len: len,
+                    osr_store_start: osr_start,
+                    osr_store_len: osr_len,
+                    emit_osr_poll: then_poll,
                 });
             }
             split
         };
 
-        let else_eff = if else_pairs.is_empty() {
+        let else_eff = if else_pairs.is_empty() && !else_poll {
             else_orig
         } else {
             let split = self.new_mblock(false, self.cur_weight);
             if next_lir_blk == Some(else_tgt.block.index()) && inline_split.is_none() {
-                inline_split = Some((split, else_orig, else_pairs));
+                inline_split = Some((split, else_orig, else_pairs, else_stores, else_poll));
             } else {
                 let start = u32_of(self.deferred_pairs.len()).unwrap_or(u32::MAX);
                 let len = u16::try_from(else_pairs.len()).unwrap_or(u16::MAX);
                 for &p in else_pairs.iter().take(usize::from(len)) {
                     self.deferred_pairs.push(p);
                 }
+                let osr_start = u32_of(self.deferred_osr_stores.len()).unwrap_or(u32::MAX);
+                let osr_len = u16::try_from(else_stores.len()).unwrap_or(u16::MAX);
+                for &st in else_stores.iter().take(usize::from(osr_len)) {
+                    self.deferred_osr_stores.push(st);
+                }
                 self.deferred_splits.push(DeferredEdgeSplit {
                     split_blk: split,
                     target_blk: else_orig,
                     copy_start: start,
                     copy_len: len,
+                    osr_store_start: osr_start,
+                    osr_store_len: osr_len,
+                    emit_osr_poll: else_poll,
                 });
             }
             split
@@ -6139,16 +6390,23 @@ impl<'a, 'v, 's, 'id> Selector<'a, 'v, 's, 'id> {
 
         // If we chose an inline fallthrough split block, emit it right now so `cur_blk` falls
         // directly into the `ParallelCopy` and then straight into its target block!
-        if let Some((split_blk, target_blk, pairs)) = inline_split {
+        if let Some((split_blk, target_blk, pairs, stores, do_poll)) = inline_split {
             self.mfunc.end_block(self.cur_blk);
             self.mfunc.begin_block(split_blk);
             self.cur_blk = split_blk;
             self.live_cmp = None;
+            for &st in stores.iter() {
+                self.emit_store_osr_cell(st.cell_off, st.src, st.ty);
+            }
             if !pairs.is_empty() {
                 self.mfunc.push_parallel_copy(&pairs, MInstFlags::NONE);
             }
+            if do_poll {
+                self.emit_osr_poll()?;
+            }
             self.push_op(MOp::B { target: target_blk }, MInstFlags::TERMINATOR);
         }
+        Ok(())
     }
 
     fn emit_br_terminator(&mut self, cond_val: Value, then_blk: MBlock, else_blk: MBlock) {
@@ -8761,9 +9019,20 @@ impl<'a, 'v, 's, 'id> Selector<'a, 'v, 's, 'id> {
             Op::Jump => {
                 let tgt = o.target();
                 let dst_mblk = at(self.block_sel.mblocks(), tgt.block.index(), MBlock(0));
+                let is_poll = self.is_osr_back_edge(tgt.block);
+                if is_poll {
+                    let mut osr_stores: Vec<DeferredOsrStore, Alloc<'a>> = Vec::new_in(self.alloc);
+                    self.collect_osr_edge_stores(tgt.block, tgt.args, &mut osr_stores);
+                    for &st in osr_stores.iter() {
+                        self.emit_store_osr_cell(st.cell_off, st.src, st.ty);
+                    }
+                }
                 self.build_edge_copy_pairs(tgt.block, tgt.args, scratch_pairs);
                 if !scratch_pairs.is_empty() {
                     self.mfunc.push_parallel_copy(scratch_pairs, MInstFlags::NONE);
+                }
+                if is_poll {
+                    self.emit_osr_poll()?;
                 }
                 self.push_op(MOp::B { target: dst_mblk }, MInstFlags::TERMINATOR);
             }
@@ -8772,7 +9041,7 @@ impl<'a, 'v, 's, 'id> Selector<'a, 'v, 's, 'id> {
                 let cond_val = o.value();
                 let then_tgt = o.target();
                 let else_tgt = o.target();
-                self.lower_br(cond_val, then_tgt, else_tgt, next_lir_blk);
+                self.lower_br(cond_val, then_tgt, else_tgt, next_lir_blk)?;
             }
 
             Op::Switch => {
@@ -10580,8 +10849,13 @@ impl<'a, 'v, 's, 'id> Selector<'a, 'v, 's, 'id> {
         scratch_pairs: &mut Vec<(MReg, MReg), Alloc<'a>>,
     ) -> MBlock {
         let orig = at(self.block_sel.mblocks(), target_lir_blk.index(), MBlock(0));
+        let is_poll = self.is_osr_back_edge(target_lir_blk);
+        let mut osr_stores: Vec<DeferredOsrStore, Alloc<'a>> = Vec::new_in(self.alloc);
+        if is_poll {
+            self.collect_osr_edge_stores(target_lir_blk, args, &mut osr_stores);
+        }
         self.build_edge_copy_pairs(target_lir_blk, args, scratch_pairs);
-        if scratch_pairs.is_empty() {
+        if scratch_pairs.is_empty() && !is_poll {
             return orig;
         }
         let split = self.new_mblock(false, self.cur_weight);
@@ -10590,11 +10864,19 @@ impl<'a, 'v, 's, 'id> Selector<'a, 'v, 's, 'id> {
         for &p in scratch_pairs.iter().take(usize::from(len)) {
             self.deferred_pairs.push(p);
         }
+        let osr_start = u32_of(self.deferred_osr_stores.len()).unwrap_or(u32::MAX);
+        let osr_len = u16::try_from(osr_stores.len()).unwrap_or(u16::MAX);
+        for &st in osr_stores.iter().take(usize::from(osr_len)) {
+            self.deferred_osr_stores.push(st);
+        }
         self.deferred_splits.push(DeferredEdgeSplit {
             split_blk: split,
             target_blk: orig,
             copy_start: start,
             copy_len: len,
+            osr_store_start: osr_start,
+            osr_store_len: osr_len,
+            emit_osr_poll: is_poll,
         });
         split
     }
@@ -10676,9 +10958,20 @@ impl<'a, 'v, 's, 'id> Selector<'a, 'v, 's, 'id> {
                 }
             }
             let dst_mblk = at(self.block_sel.mblocks(), chosen.block.index(), MBlock(0));
+            let is_poll = self.is_osr_back_edge(chosen.block);
+            if is_poll {
+                let mut osr_stores: Vec<DeferredOsrStore, Alloc<'a>> = Vec::new_in(self.alloc);
+                self.collect_osr_edge_stores(chosen.block, chosen.args, &mut osr_stores);
+                for &st in osr_stores.iter() {
+                    self.emit_store_osr_cell(st.cell_off, st.src, st.ty);
+                }
+            }
             self.build_edge_copy_pairs(chosen.block, chosen.args, scratch_pairs);
             if !scratch_pairs.is_empty() {
                 self.mfunc.push_parallel_copy(scratch_pairs, MInstFlags::NONE);
+            }
+            if is_poll {
+                let _ = self.emit_osr_poll();
             }
             self.push_op(MOp::B { target: dst_mblk }, MInstFlags::TERMINATOR);
             return;
@@ -10699,9 +10992,20 @@ impl<'a, 'v, 's, 'id> Selector<'a, 'v, 's, 'id> {
 
         if resolved.is_empty() {
             let def_mblk = at(self.block_sel.mblocks(), default_tgt.block.index(), MBlock(0));
+            let is_poll = self.is_osr_back_edge(default_tgt.block);
+            if is_poll {
+                let mut osr_stores: Vec<DeferredOsrStore, Alloc<'a>> = Vec::new_in(self.alloc);
+                self.collect_osr_edge_stores(default_tgt.block, default_tgt.args, &mut osr_stores);
+                for &st in osr_stores.iter() {
+                    self.emit_store_osr_cell(st.cell_off, st.src, st.ty);
+                }
+            }
             self.build_edge_copy_pairs(default_tgt.block, default_tgt.args, scratch_pairs);
             if !scratch_pairs.is_empty() {
                 self.mfunc.push_parallel_copy(scratch_pairs, MInstFlags::NONE);
+            }
+            if is_poll {
+                let _ = self.emit_osr_poll();
             }
             self.push_op(MOp::B { target: def_mblk }, MInstFlags::TERMINATOR);
             return;
@@ -13842,6 +14146,412 @@ fn match_ext_operand(
     }
 }
 
+/// Returns `true` when a LIR value type fits in one 64-bit word under `loop_entry`'s OSR convention.
+#[inline]
+fn is_osr_passable_ty(ty: Ty) -> bool {
+    is_scalar_int_or_ptr(ty) || is_scalar_fp(ty)
+}
+
+/// Calls `visit` for every `Value` operand referenced by LIR instruction `inst`.
+fn for_each_lir_value_operand(view: &View<'_>, inst: usize, mut visit: impl FnMut(Value)) {
+    let mut o = view.operands(inst);
+    match view.op(inst) {
+        Op::Neg
+        | Op::Not
+        | Op::Clz
+        | Op::Ctz
+        | Op::Popcnt
+        | Op::Bswap
+        | Op::Bitrev
+        | Op::Trunc
+        | Op::Zext
+        | Op::Sext
+        | Op::Fneg
+        | Op::Fabs
+        | Op::Sqrt
+        | Op::Floor
+        | Op::Ceil
+        | Op::Ftrunc
+        | Op::Nearest
+        | Op::Fround
+        | Op::Fpext
+        | Op::Fptrunc
+        | Op::UitoFp
+        | Op::SitoFp
+        | Op::FptoUi
+        | Op::FptoSi
+        | Op::Bitcast
+        | Op::Freeze
+        | Op::Splat
+        | Op::Extract
+        | Op::Bitmask
+        | Op::ReduceAdd
+        | Op::ReduceAnd
+        | Op::ReduceOr
+        | Op::ReduceXor
+        | Op::ReduceUmin
+        | Op::ReduceUmax
+        | Op::ReduceSmin
+        | Op::ReduceSmax
+        | Op::Assume
+        | Op::AtomicLoad
+        | Op::Resume
+        | Op::Project
+        | Op::PtrAddr
+        | Op::FromExposed => visit(o.value()),
+        Op::Add
+        | Op::Sub
+        | Op::Mul
+        | Op::Udiv
+        | Op::Sdiv
+        | Op::Urem
+        | Op::Srem
+        | Op::Umulhi
+        | Op::Smulhi
+        | Op::And
+        | Op::Or
+        | Op::Xor
+        | Op::Shl
+        | Op::Lshr
+        | Op::Ashr
+        | Op::Rotl
+        | Op::Rotr
+        | Op::Umin
+        | Op::Umax
+        | Op::Smin
+        | Op::Smax
+        | Op::UaddSat
+        | Op::UsubSat
+        | Op::SaddSat
+        | Op::SsubSat
+        | Op::UaddOverflow
+        | Op::UsubOverflow
+        | Op::SaddOverflow
+        | Op::SsubOverflow
+        | Op::UmulOverflow
+        | Op::SmulOverflow
+        | Op::Fadd
+        | Op::Fsub
+        | Op::Fmul
+        | Op::Fdiv
+        | Op::Frem
+        | Op::FminNum
+        | Op::FmaxNum
+        | Op::Fminimum
+        | Op::Fmaximum
+        | Op::PtrAdd
+        | Op::Insert
+        | Op::Shuffle
+        | Op::ReduceFadd => {
+            visit(o.value());
+            visit(o.value());
+        }
+        Op::Icmp => {
+            let _ = o.int_cond();
+            visit(o.value());
+            visit(o.value());
+        }
+        Op::Fcmp => {
+            let _ = o.float_cond();
+            visit(o.value());
+            visit(o.value());
+        }
+        Op::AtomicRmw => {
+            let _ = o.rmw();
+            visit(o.value());
+            visit(o.value());
+        }
+        Op::Select
+        | Op::Memcpy
+        | Op::Memmove
+        | Op::Memset
+        | Op::Memcmp
+        | Op::Cmpxchg
+        | Op::Fma
+        | Op::Fmuladd => {
+            visit(o.value());
+            visit(o.value());
+            visit(o.value());
+        }
+        Op::Load => visit(o.value()),
+        Op::Store | Op::AtomicStore => {
+            visit(o.value());
+            visit(o.value());
+        }
+        Op::Call | Op::TailCall => {
+            let _ = o.reference();
+            let _ = o.sig();
+            for a in o.values().iter() {
+                visit(a);
+            }
+        }
+        Op::CallIndirect | Op::TailCallIndirect => {
+            visit(o.value());
+            let _ = o.sig();
+            for a in o.values().iter() {
+                visit(a);
+            }
+        }
+        Op::Invoke => {
+            let _ = o.reference();
+            let _ = o.sig();
+            let _ = o.block();
+            let _ = o.block();
+            for a in o.values().iter() {
+                visit(a);
+            }
+        }
+        Op::InvokeIndirect => {
+            visit(o.value());
+            let _ = o.sig();
+            let _ = o.block();
+            let _ = o.block();
+            for a in o.values().iter() {
+                visit(a);
+            }
+        }
+        Op::TargetIntrinsic => {
+            let _ = o.intrinsic();
+            for a in o.values().iter() {
+                visit(a);
+            }
+        }
+        Op::Jump => {
+            for a in o.target().args.iter() {
+                visit(a);
+            }
+        }
+        Op::Br => {
+            visit(o.value());
+            for a in o.target().args.iter() {
+                visit(a);
+            }
+            for a in o.target().args.iter() {
+                visit(a);
+            }
+        }
+        Op::Switch => {
+            let scrut = o.value();
+            visit(scrut);
+            for a in o.target().args.iter() {
+                visit(a);
+            }
+            for (_, case_tgt) in o.cases(scrut) {
+                for a in case_tgt.args.iter() {
+                    visit(a);
+                }
+            }
+        }
+        Op::Return => {
+            for v in o.values().iter() {
+                visit(v);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Calls `visit` for every CFG successor block of `blk`.
+fn for_each_lir_succ(view: &View<'_>, blk: Block, mut visit: impl FnMut(Block)) {
+    let term = view.terminator(blk);
+    let mut o = view.operands(term);
+    match view.op(term) {
+        Op::Jump => visit(o.target().block),
+        Op::Br => {
+            let _ = o.value();
+            visit(o.target().block);
+            visit(o.target().block);
+        }
+        Op::Switch => {
+            let scrut = o.value();
+            visit(o.target().block);
+            for (_, tgt) in o.cases(scrut) {
+                visit(tgt.block);
+            }
+        }
+        Op::Invoke => {
+            let _ = o.reference();
+            let _ = o.sig();
+            visit(o.block());
+            visit(o.block());
+        }
+        Op::InvokeIndirect => {
+            let _ = o.value();
+            let _ = o.sig();
+            visit(o.block());
+            visit(o.block());
+        }
+        _ => {}
+    }
+}
+
+/// Identifies OSR-eligible loop headers and allocates 8-byte stack cells for every live value
+/// required at each header, advancing `cursor` and returning `(osr_headers, osr_live_keys,
+/// is_osr_hdr, osr_cell_off)`.
+#[expect(clippy::too_many_arguments, reason = "internal OSR loop planner passes flat slices directly")]
+fn plan_osr_loops<'a>(
+    view: &View<'_>,
+    reachable_order: &[usize],
+    ord_pos: &[u32],
+    inst_block: &[u32],
+    cursor: &mut u32,
+    alloc: Alloc<'a>,
+) -> Result<(Vec<OsrHeaderSpec, Alloc<'a>>, Vec<u32, Alloc<'a>>, Vec<bool, Alloc<'a>>, Vec<u32, Alloc<'a>>), TierError> {
+    let n_blocks = view.blocks();
+    let n_insts = view.len();
+    let mut osr_headers: Vec<OsrHeaderSpec, Alloc<'a>> = Vec::new_in(alloc);
+    let mut osr_live_keys: Vec<u32, Alloc<'a>> = Vec::new_in(alloc);
+    let mut is_osr_hdr: Vec<bool, Alloc<'a>> = vec_filled(n_blocks, false, alloc);
+    let mut osr_cell_off: Vec<u32, Alloc<'a>> = vec_filled(n_insts, NONE_U32, alloc);
+
+    let fn_sig = view.sig(SigId(view.head.sig));
+    if (fn_sig.bits & SigRec::VARIADIC) != 0 || n_blocks <= 1 {
+        return Ok((osr_headers, osr_live_keys, is_osr_hdr, osr_cell_off));
+    }
+
+    let mut has_back_edge: Vec<bool, Alloc<'a>> = vec_filled(n_blocks, false, alloc);
+    for &src_b in reachable_order.iter() {
+        let src_p = at(ord_pos, src_b, NONE_U32);
+        let blk = Block(u32_of(src_b).unwrap_or(0));
+        for_each_lir_succ(view, blk, |dst| {
+            let db = dst.index();
+            let dst_p = at(ord_pos, db, NONE_U32);
+            if db != 0 && src_p != NONE_U32 && dst_p != NONE_U32 && dst_p <= src_p {
+                set(&mut has_back_edge, db, true);
+            }
+        });
+    }
+
+    let mut in_loop: Vec<bool, Alloc<'a>> = vec_filled(n_blocks, false, alloc);
+    let mut work: Vec<usize, Alloc<'a>> = Vec::with_capacity_in(n_blocks.min(128), alloc);
+    let mut keys: Vec<u32, Alloc<'a>> = Vec::new_in(alloc);
+    let Some(n_insts_u32) = u32_of(n_insts) else {
+        return Ok((osr_headers, osr_live_keys, is_osr_hdr, osr_cell_off));
+    };
+
+    for &hdr_b in reachable_order.iter() {
+        if !at(&has_back_edge, hdr_b, false) {
+            continue;
+        }
+        in_loop.fill(false);
+        work.clear();
+        set(&mut in_loop, hdr_b, true);
+        work.push(hdr_b);
+        while let Some(b) = work.pop() {
+            for_each_lir_succ(view, Block(u32_of(b).unwrap_or(0)), |dst| {
+                let db = dst.index();
+                if db < n_blocks && !at(&in_loop, db, true) {
+                    set(&mut in_loop, db, true);
+                    work.push(db);
+                }
+            });
+        }
+        // Entry block 0 reachable from header is refused by `loop_entry::entry_variant`.
+        if at(&in_loop, 0, false) {
+            continue;
+        }
+
+        keys.clear();
+        let hdr_u32 = u32_of(hdr_b).unwrap_or(0);
+        let hdr_pos = at(ord_pos, hdr_b, NONE_U32);
+        let hdr_params = view.params(Block(hdr_u32));
+        let mut eligible = true;
+
+        for b in 0..n_blocks {
+            if !at(&in_loop, b, false) {
+                continue;
+            }
+            let blk = Block(u32_of(b).unwrap_or(0));
+            for inst in view.block(blk) {
+                if view.op(inst) == Op::SlotAddr {
+                    let slot = view.operands(inst).slot();
+                    if let Some(sk) = n_insts_u32.checked_add(slot.0) {
+                        keys.push(sk);
+                    } else {
+                        eligible = false;
+                    }
+                    continue;
+                }
+                for_each_lir_value_operand(view, inst, |v| {
+                    let vi = v.index();
+                    if vi >= n_insts {
+                        return;
+                    }
+                    let def_b = to_idx(at(inst_block, vi, 0));
+                    let is_hdr_param = def_b == hdr_b && hdr_params.contains(&vi);
+                    let def_pos = at(ord_pos, def_b, NONE_U32);
+                    let outside_or_enclosing =
+                        !at(&in_loop, def_b, false) || (def_b != hdr_b && def_pos < hdr_pos);
+                    if is_hdr_param || outside_or_enclosing {
+                        keys.push(v.0);
+                    }
+                });
+            }
+        }
+        if !eligible {
+            continue;
+        }
+
+        keys.sort_unstable();
+        keys.dedup();
+        if keys.len() > OSR_MAX_LIVE {
+            continue;
+        }
+        for &k in keys.iter() {
+            if k < n_insts_u32 && !is_osr_passable_ty(ty_at(view, to_idx(k))) {
+                eligible = false;
+                break;
+            }
+        }
+        if !eligible {
+            continue;
+        }
+
+        // Allocate 8-byte aligned OSR cells for every live value key of this eligible header.
+        let mut next_cursor = *cursor;
+        let mut cell_ok = true;
+        for &k in keys.iter() {
+            if k < n_insts_u32 && at(&osr_cell_off, to_idx(k), NONE_U32) == NONE_U32 {
+                let Some(aligned) = align_up_u32(next_cursor, 8) else {
+                    cell_ok = false;
+                    break;
+                };
+                let Some(end) = aligned.checked_add(8) else {
+                    cell_ok = false;
+                    break;
+                };
+                set(&mut osr_cell_off, to_idx(k), aligned);
+                next_cursor = end;
+            }
+        }
+        if !cell_ok {
+            continue;
+        }
+        *cursor = next_cursor;
+
+        let live_start = u32_of(osr_live_keys.len()).ok_or(TierError::TooLarge {
+            tier: TIER,
+            what: "osr live map",
+        })?;
+        let live_len = u32_of(keys.len()).ok_or(TierError::TooLarge {
+            tier: TIER,
+            what: "osr live map",
+        })?;
+        for &k in keys.iter() {
+            osr_live_keys.push(k);
+        }
+        set(&mut is_osr_hdr, hdr_b, true);
+        osr_headers.push(OsrHeaderSpec {
+            lir_blk: hdr_u32,
+            mblk: MBlock(0),
+            live_start,
+            live_len,
+        });
+    }
+
+    Ok((osr_headers, osr_live_keys, is_osr_hdr, osr_cell_off))
+}
+
 /// Lowers verified LIR into a complete SSA [`MFunc`] with `VReg`s, explicit `VFlag`s,
 /// `ParallelCopy` edge moves, and attached `MNote` metadata.
 fn select_mfunc_ssa<'a>(
@@ -13849,6 +14559,7 @@ fn select_mfunc_ssa<'a>(
     names: &dyn Names,
     layout: &BlockLayout<'_>,
     opts: MIseOpts<'_>,
+    emit_osr_polls: bool,
     alloc: Alloc<'a>,
 ) -> Result<SelectOut<'a>, TierError> {
     let n_insts = view.len();
@@ -13942,7 +14653,7 @@ fn select_mfunc_ssa<'a>(
             what: "outgoing byval copies",
         })?;
     let raw_slot_bytes: u64 = view.slots.iter().map(|s| u64::from(s.size)).sum();
-    let (slot_off, cursor, most_slot_align) = if view.slots.len() > 1 && raw_slot_bytes > 1024 {
+    let (slot_off, mut cursor, most_slot_align) = if view.slots.len() > 1 && raw_slot_bytes > 1024 {
         let packed = crate::pass::frame::pack_slots(
             *view,
             u64::from(byval_end),
@@ -13983,12 +14694,7 @@ fn select_mfunc_ssa<'a>(
         }
         (slot_off, cursor, most_slot_align)
     };
-    let spill_base_off = align_up_u32(cursor, 16).ok_or(TierError::TooLarge {
-        tier: TIER,
-        what: "stack frame",
-    })?;
-    // No cap on the frame below `u32`: every `SP`-relative address and adjustment takes
-    // `super::FrameOffForm`, which reaches any `u32` offset.
+    // `spill_base_off` is finalized after `plan_osr_loops` reserves any OSR live-value cells.
 
     blaze_own::with_brand(|brand| -> Result<SelectOut<'a>, TierError> {
     let balloc = blaze_own::BrandedAlloc::new(alloc, brand);
@@ -14357,6 +15063,56 @@ fn select_mfunc_ssa<'a>(
         }
     }
 
+    let mut reachable_order: Vec<usize, Alloc<'a>> = Vec::with_capacity_in(layout.order.len(), alloc);
+    let mut ord_pos: Vec<u32, Alloc<'a>> = vec_filled(n_blocks, NONE_U32, alloc);
+    for &b in layout.order.iter() {
+        if at(&reachable_blk, b, false) {
+            let pos = u32_of(reachable_order.len()).unwrap_or(NONE_U32);
+            set(&mut ord_pos, b, pos);
+            reachable_order.push(b);
+        }
+    }
+
+    let (mut osr_headers, osr_live_keys, is_osr_hdr, osr_cell_off) = if emit_osr_polls {
+        plan_osr_loops(
+            view,
+            &reachable_order,
+            &ord_pos,
+            inst_sel.inst_blocks(),
+            &mut cursor,
+            alloc,
+        )?
+    } else {
+        (
+            Vec::new_in(alloc),
+            Vec::new_in(alloc),
+            vec_filled(n_blocks, false, alloc),
+            vec_filled(n_insts, NONE_U32, alloc),
+        )
+    };
+
+    // Un-skip any non-constant instruction (e.g. folded `Op::SlotAddr`) whose value must be
+    // materialized into an OSR cell so `val_vreg[inst]` is always defined before storing.
+    if !osr_headers.is_empty() {
+        let (_, const_u64, _, flags, _) = inst_sel.columns_mut();
+        let const_fp = inst_lower.const_fp_bits();
+        for inst in 0..n_insts {
+            if at(&osr_cell_off, inst, NONE_U32) != NONE_U32
+                && flag_at(flags, inst, SelInstFlags::SKIP, false)
+                && at(const_u64, inst, None).is_none()
+                && at(const_fp, inst, None).is_none()
+                && view.op(inst) != Op::Uninit
+            {
+                clear_flag(flags, inst, SelInstFlags::SKIP);
+            }
+        }
+    }
+
+    let spill_base_off = align_up_u32(cursor, 16).ok_or(TierError::TooLarge {
+        tier: TIER,
+        what: "stack frame",
+    })?;
+
     let mut sel = Selector {
         view,
         names,
@@ -14386,6 +15142,11 @@ fn select_mfunc_ssa<'a>(
         live_cmp: None,
         deferred_splits: Vec::new_in(alloc),
         deferred_pairs: Vec::new_in(alloc),
+        deferred_osr_stores: Vec::new_in(alloc),
+        ord_pos,
+        is_osr_hdr,
+        osr_cell_off,
+        osr_poll_target: None,
         div_zero_trap_blk: None,
         div_ovf_trap_blk: None,
         has_calls: has_landing_blocks,
@@ -14396,7 +15157,8 @@ fn select_mfunc_ssa<'a>(
         if !at(&reachable_blk, b, false) {
             continue;
         }
-        let align16 = layout.is_loop_hdr.get(b).copied().unwrap_or(false);
+        let align16 = layout.is_loop_hdr.get(b).copied().unwrap_or(false)
+            || at(&sel.is_osr_hdr, b, false);
         let weight = mra_weight_for_lir_block(layout, b);
         let mblk = sel.new_mblock(align16, weight);
         set(sel.block_sel.mblocks_mut(), b, mblk);
@@ -14413,13 +15175,11 @@ fn select_mfunc_ssa<'a>(
         }
     }
 
-    // 5. Lower every reachable LIR block in Ext-TSP `layout.order`.
-    let mut reachable_order: Vec<usize, Alloc<'a>> = Vec::with_capacity_in(layout.order.len(), alloc);
-    for &b in layout.order.iter() {
-        if at(&reachable_blk, b, false) {
-            reachable_order.push(b);
-        }
+    for hdr in osr_headers.iter_mut() {
+        hdr.mblk = at(sel.block_sel.mblocks(), to_idx(hdr.lir_blk), MBlock(0));
     }
+
+    // 5. Lower every reachable LIR block in Ext-TSP `layout.order`.
     let mut scratch_pairs: Vec<(MReg, MReg), Alloc<'a>> = Vec::new_in(alloc);
     let n_ord = reachable_order.len();
     for ord_idx in 0..n_ord {
@@ -14552,11 +15312,34 @@ fn select_mfunc_ssa<'a>(
             }
         }
 
+        // Record block-parameter OSR cells at block entry (covers entry params and outer-loop
+        // header params live into inner loops).
+        if !osr_headers.is_empty() {
+            for p_inst in view.params(Block(b_u32)) {
+                let cell_off = at(&sel.osr_cell_off, p_inst, NONE_U32);
+                if cell_off != NONE_U32 {
+                    let v = at(sel.inst_lower.val_vregs(), p_inst, NONE_U32);
+                    if v != NONE_U32 && at(sel.inst_sel.use_counts(), p_inst, 0) > 0 {
+                        let ty = ty_at(view, p_inst);
+                        sel.emit_store_osr_cell(cell_off, MReg::V(VReg(v)), ty);
+                    }
+                }
+            }
+        }
+
         let range = view.block(Block(b_u32));
         let start_inst = view.params(Block(b_u32)).end;
         for inst in start_inst..range.end {
             sel.origin.mark(sel.mfunc.ops.len(), u32_of(inst).unwrap_or(NONE_U32));
             sel.lower_inst(inst, next_lir, &mut scratch_pairs)?;
+            if !osr_headers.is_empty() {
+                let cell_off = at(&sel.osr_cell_off, inst, NONE_U32);
+                if cell_off != NONE_U32 {
+                    let ty = ty_at(view, inst);
+                    let sr = sel.get_val(Value(u32_of(inst).unwrap_or(0)), !is_scalar_fp(ty));
+                    sel.emit_store_osr_cell(cell_off, sr, ty);
+                }
+            }
         }
 
         sel.mfunc.end_block(sel.cur_blk);
@@ -14586,6 +15369,15 @@ fn select_mfunc_ssa<'a>(
             continue;
         };
         sel.mfunc.begin_block(sp.split_blk);
+        sel.cur_blk = sp.split_blk;
+        sel.live_cmp = None;
+        let os = to_idx(sp.osr_store_start);
+        let oe = os.saturating_add(usize::from(sp.osr_store_len)).min(sel.deferred_osr_stores.len());
+        for k in os..oe {
+            if let Some(&st) = sel.deferred_osr_stores.get(k) {
+                sel.emit_store_osr_cell(st.cell_off, st.src, st.ty);
+            }
+        }
         let ps = to_idx(sp.copy_start);
         let pe = ps.saturating_add(usize::from(sp.copy_len)).min(sel.deferred_pairs.len());
         if ps < pe {
@@ -14601,6 +15393,9 @@ fn select_mfunc_ssa<'a>(
                 }
             }
             sel.mfunc.push_inst(MOp::ParallelCopy { start, len }, MInstFlags::NONE);
+        }
+        if sp.emit_osr_poll {
+            sel.emit_osr_poll()?;
         }
         sel.mfunc.push_inst(MOp::B { target: sp.target_blk }, MInstFlags::TERMINATOR);
         sel.mfunc.end_block(sp.split_blk);
@@ -14640,6 +15435,11 @@ fn select_mfunc_ssa<'a>(
         unwind_entries: sel.unwind_entries,
         block_weights: sel.block_weights,
         incoming_stack_params: sel.incoming_stack_params,
+        slot_off: sel.slot_off,
+        osr_headers,
+        osr_live_keys,
+        osr_cell_off: sel.osr_cell_off,
+        osr_poll_target: sel.osr_poll_target,
         spill_base_off,
         most_slot_align,
         has_calls: sel.has_calls,
@@ -15195,6 +15995,7 @@ pub(super) fn insert_prologue_epilogue<'a>(
     spill_base_off: u32,
     most_slot_align: u32,
     has_calls: bool,
+    has_osr_loops: bool,
     preserve_all_cold: bool,
     ret_gpr_mask: u32,
     ret_fp_mask: u32,
@@ -15320,19 +16121,17 @@ pub(super) fn insert_prologue_epilogue<'a>(
         clobbered: RegSet(mra_out.clobbers.clobbered.0 & !saved_full_mask),
     };
 
-    // Fast path: frameless leaf with zero incoming stack params and <=16B stack align -> nothing to rewrite!
-    if frame_size == 0 && incoming_stack_params.is_empty() && !needs_dynamic_align {
+    // Fast path: frameless leaf with zero incoming stack params, <=16B stack align, and no OSR polls.
+    if frame_size == 0 && incoming_stack_params.is_empty() && !needs_dynamic_align && !has_osr_loops {
         return Ok(FrameOut { unwind_frame: None, frame_bytes: 0, final_clobbers });
     }
 
-    // For calling functions (`has_calls`) or over-aligned frames (`most_slot_align > 16`), emit
-    // Apple/LLVM canonical ARM64 compact-unwind FP-anchored frame:
+    // For calling functions (`has_calls`), over-aligned frames (`most_slot_align > 16`), or
+    // OSR-polled fast-tier functions (`has_osr_loops`, which `poll.rs::loop_exit` unwinds through
+    // the canonical FP-anchored frame record!), emit the canonical ARM64 compact-unwind frame:
     // `stp x29, x30, [sp, #-16]!`; `add x29, sp, #0`; `stp x(20+2k), x(19+2k), [sp, #-16]!`;
-    // `stp d(9+2k), d(8+2k), [sp, #-16]!`; `sub sp, sp, #local_and_cold_bytes`; and if
-    // `most_slot_align > 16`, dynamically align `sp` down (`mov x16, sp; and sp, x16, #-align`),
-    // load incoming stacked params via `[x29, #(16 + caller_off)]`, and restore `sp` from `x29`
-    // in the epilogue (`mov sp, x29` / `sub sp, x29, #saved_below_fp`).
-    if has_calls || needs_dynamic_align {
+    // `stp d(9+2k), d(8+2k), [sp, #-16]!`; `sub sp, sp, #local_and_cold_bytes`.
+    if has_calls || needs_dynamic_align || has_osr_loops {
         let mut x_pairs: u8 = 0;
         let mut d_pairs: u8 = 0;
         let mut canonical_saved_gpr_mask: u32 = (1u32 << 29) | (1u32 << 30);
@@ -17040,7 +17839,9 @@ fn lower_sfi_mfunc<'a>(
 // Stage 6: Convert `EncodedMFunc` -> `Emitted<'a>`
 // -----------------------------------------------------------------------------
 
+#[expect(clippy::too_many_arguments, reason = "build_emitted assembles Emitted from flat pipeline outputs")]
 pub(super) fn build_emitted<'a>(
+    mfunc: &MFunc<'_>,
     encoded: &EncodedMFunc<'a>,
     unwind_frame: Option<blaze_code::unwind::Frame>,
     frame_bytes: u32,
@@ -17048,6 +17849,12 @@ pub(super) fn build_emitted<'a>(
     relro: RelroData<'a>,
     trap_kinds: &[(TrapKind, Option<u32>, Held)],
     unwind_entries: &[Option<(MBlock, blaze_code::unwind::Action)>],
+    osr_headers: &[OsrHeaderSpec],
+    osr_live_keys: &[u32],
+    osr_cell_off: &[u32],
+    slot_off: &[u32],
+    osr_poll_target: Option<u32>,
+    view_len: usize,
     alloc: Alloc<'a>,
 ) -> Result<Emitted<'a>, TierError> {
     let mut out = Emitted::new_in(alloc);
@@ -17143,6 +17950,103 @@ pub(super) fn build_emitted<'a>(
         for &row in out.unwind.iter() {
             out.pads.push(row.pad());
         }
+    }
+
+    if let Some(poll_tid) = osr_poll_target
+        && !osr_headers.is_empty()
+    {
+        let code_len = u32_of(out.code.len()).unwrap_or(u32::MAX);
+        let view_len_u32 = u32_of(view_len).unwrap_or(u32::MAX);
+
+        // 1. Resolve each OSR loop header's code byte offset and sort strictly ascending by `at`.
+        let mut resolved_hdrs: Vec<(u32, usize), Alloc<'a>> =
+            Vec::with_capacity_in(osr_headers.len(), alloc);
+        for (idx, hdr) in osr_headers.iter().enumerate() {
+            if let Some(&word_off) = encoded.block_word_off.get(to_idx(hdr.mblk.0))
+                && let Some(byte_off) = word_off.checked_mul(4)
+                && byte_off < code_len
+            {
+                resolved_hdrs.push((byte_off, idx));
+            }
+        }
+        resolved_hdrs.sort_unstable_by_key(|&(at_off, _)| at_off);
+
+        let mut hdr_mblks: Vec<(MBlock, u32), Alloc<'a>> =
+            Vec::with_capacity_in(resolved_hdrs.len(), alloc);
+        let mut prev_at: Option<u32> = None;
+        for &(at_off, orig_idx) in resolved_hdrs.iter() {
+            if prev_at == Some(at_off) {
+                continue;
+            }
+            prev_at = Some(at_off);
+            let hdr = osr_headers[orig_idx];
+            let first = u32_of(out.live.len()).ok_or(TierError::TooLarge {
+                tier: TIER,
+                what: "osr live rows",
+            })?;
+            let ls = to_idx(hdr.live_start);
+            let le = ls.saturating_add(to_idx(hdr.live_len)).min(osr_live_keys.len());
+            for &key in osr_live_keys.get(ls..le).unwrap_or(&[]) {
+                if key < view_len_u32 {
+                    let sp_offset = at(osr_cell_off, to_idx(key), NONE_U32);
+                    if sp_offset != NONE_U32 {
+                        out.live.push(Live { value: key, place: Place::Cell { sp_offset } });
+                    }
+                } else {
+                    let slot_idx = to_idx(key - view_len_u32);
+                    if let Some(&sp_offset) = slot_off.get(slot_idx) {
+                        out.live.push(Live { value: key, place: Place::Slot { sp_offset } });
+                    }
+                }
+            }
+            let count = u32_of(out.live.len()).unwrap_or(first).saturating_sub(first);
+            let loop_idx = u32_of(out.loops.len()).ok_or(TierError::TooLarge {
+                tier: TIER,
+                what: "osr loop headers",
+            })?;
+            out.loops.push(LoopHeader { at: at_off, first, count });
+            hdr_mblks.push((hdr.mblk, loop_idx));
+        }
+
+        // 2. Map each `RelocKind::Page21` targeting `blaze_poll_page` back to its containing
+        //    `MBlock`'s branch target header index (`Poll { at, header }`).
+        let mut block_spans: Vec<(u32, usize, MBlock), Alloc<'a>> =
+            Vec::with_capacity_in(mfunc.block_order.len(), alloc);
+        for (ord_i, &blk) in mfunc.block_order.iter().enumerate() {
+            if let Some(&word_off) = encoded.block_word_off.get(to_idx(blk.0))
+                && let Some(byte_off) = word_off.checked_mul(4)
+            {
+                block_spans.push((byte_off, ord_i, blk));
+            }
+        }
+        block_spans.sort_unstable_by_key(|&(start, ord_i, _)| (start, ord_i));
+
+        for &r in encoded.reloc_byte_offs.iter() {
+            if r.kind != RelocKind::Page21 || r.target != poll_tid || r.byte_off + 8 > code_len {
+                continue;
+            }
+            let pos = block_spans.partition_point(|&(start, _, _)| start <= r.byte_off);
+            let Some(&(_, ord_i, blk)) = pos.checked_sub(1).and_then(|i| block_spans.get(i)) else {
+                continue;
+            };
+            let range = mfunc.block_inst_range(blk);
+            let mut target_mblk: Option<MBlock> = None;
+            for mi in range.rev() {
+                if let Some(&MOp::B { target }) = mfunc.ops.get(mi) {
+                    target_mblk = Some(target);
+                    break;
+                }
+            }
+            if target_mblk.is_none() {
+                target_mblk = mfunc.block_order.get(ord_i + 1).copied();
+            }
+            if let Some(t_mblk) = target_mblk
+                && let Some(&(_, hdr_idx)) = hdr_mblks.iter().find(|&&(m, _)| m == t_mblk)
+            {
+                out.polls.push(Poll { at: r.byte_off, header: hdr_idx });
+            }
+        }
+        out.polls.sort_unstable_by_key(|p| p.at);
     }
 
     Ok(out)
@@ -18542,7 +19446,7 @@ mod tests {
         layout.order.push(1); // b_def
         layout.order.push(3); // b_alt
 
-        let mut sel = super::select_mfunc_ssa(&view, &NoNames, &layout, default_opts(), alloc)
+        let mut sel = super::select_mfunc_ssa(&view, &NoNames, &layout, default_opts(), false, alloc)
             .expect("select_mfunc_ssa with dominated-before-dominator order must succeed");
         super::mverify(&sel.mfunc).expect("pre-mopt mverify must succeed");
 
@@ -18575,6 +19479,7 @@ mod tests {
             sel.most_slot_align,
             sel.has_calls,
             false,
+            false,
             sel.ret_gpr_mask,
             sel.ret_fp_mask,
             &sel.incoming_stack_params,
@@ -18587,6 +19492,7 @@ mod tests {
         super::mverify(&sel.mfunc).expect("post-RA mverify must succeed");
         let encoded = super::mencode(&sel.mfunc, alloc).expect("mencode must succeed");
         let emitted = super::build_emitted(
+            &sel.mfunc,
             &encoded,
             frame_info.unwind_frame,
             frame_info.frame_bytes,
@@ -18594,6 +19500,12 @@ mod tests {
             sel.relro,
             &sel.trap_kinds,
             &sel.unwind_entries,
+            &[],
+            &[],
+            &[],
+            &[],
+            None,
+            view.len(),
             alloc,
         )
         .expect("build_emitted must succeed");
@@ -18872,7 +19784,7 @@ mod tests {
             let verified = verify(func.view()).expect("shl+and63 LIR verifies");
             let view = verified.view();
             let layout = super::compute_block_layout(&view, alloc);
-            let sel = super::select_mfunc_ssa(&view, &NoNames, &layout, default_opts(), alloc)
+            let sel = super::select_mfunc_ssa(&view, &NoNames, &layout, default_opts(), false, alloc)
                 .expect("select_mfunc_ssa must succeed");
             let and_count = sel
                 .mfunc
@@ -18938,7 +19850,7 @@ mod tests {
             let verified = verify(func.view()).expect("lshr+zext+and63 LIR verifies");
             let view = verified.view();
             let layout = super::compute_block_layout(&view, alloc);
-            let sel = super::select_mfunc_ssa(&view, &NoNames, &layout, default_opts(), alloc)
+            let sel = super::select_mfunc_ssa(&view, &NoNames, &layout, default_opts(), false, alloc)
                 .expect("select_mfunc_ssa must succeed");
             let and_count = sel
                 .mfunc
@@ -19002,7 +19914,7 @@ mod tests {
             let verified = verify(func.view()).expect("shl+and31 LIR verifies");
             let view = verified.view();
             let layout = super::compute_block_layout(&view, alloc);
-            let sel = super::select_mfunc_ssa(&view, &NoNames, &layout, default_opts(), alloc)
+            let sel = super::select_mfunc_ssa(&view, &NoNames, &layout, default_opts(), false, alloc)
                 .expect("select_mfunc_ssa must succeed");
             let and_count = sel
                 .mfunc
@@ -19070,7 +19982,7 @@ mod tests {
             let verified = verify(func.view()).expect("shared-icmp select LIR verifies");
             let view = verified.view();
             let layout = super::compute_block_layout(&view, alloc);
-            let sel = super::select_mfunc_ssa(&view, &NoNames, &layout, default_opts(), alloc)
+            let sel = super::select_mfunc_ssa(&view, &NoNames, &layout, default_opts(), false, alloc)
                 .expect("select_mfunc_ssa must succeed");
             let cmp_count = sel
                 .mfunc
@@ -19129,7 +20041,7 @@ mod tests {
             let verified = verify(func.view()).expect("sibling-icmp LIR verifies");
             let view = verified.view();
             let layout = super::compute_block_layout(&view, alloc);
-            let sel = super::select_mfunc_ssa(&view, &NoNames, &layout, default_opts(), alloc)
+            let sel = super::select_mfunc_ssa(&view, &NoNames, &layout, default_opts(), false, alloc)
                 .expect("select_mfunc_ssa must succeed");
             let cmp_count = sel
                 .mfunc
@@ -19208,7 +20120,7 @@ mod tests {
             let verified = verify(func.view()).expect("br+load+icmp LIR verifies");
             let view = verified.view();
             let layout = super::compute_block_layout(&view, alloc);
-            let sel = super::select_mfunc_ssa(&view, &NoNames, &layout, default_opts(), alloc)
+            let sel = super::select_mfunc_ssa(&view, &NoNames, &layout, default_opts(), false, alloc)
                 .expect("select_mfunc_ssa must succeed");
 
             let csinc_count = sel
@@ -19294,7 +20206,7 @@ mod tests {
         // Verify ZERO incoming stack params and ZERO `Ldr` instructions in the `InternalFast` callee!
         let callee_view = callee_verified.view();
         let callee_layout = super::compute_block_layout(&callee_view, alloc);
-        let callee_sel = super::select_mfunc_ssa(&callee_view, &NoNames, &callee_layout, callee_opts, alloc)
+        let callee_sel = super::select_mfunc_ssa(&callee_view, &NoNames, &callee_layout, callee_opts, false, alloc)
             .expect("InternalFast callee select_mfunc_ssa must succeed");
         assert!(
             callee_sel.incoming_stack_params.is_empty(),
@@ -19405,6 +20317,7 @@ mod tests {
             &InternalCalleeNames,
             &caller_layout,
             caller_opts,
+            false,
             alloc,
         )
         .expect("InternalFast caller select_mfunc_ssa must succeed");
@@ -19518,7 +20431,7 @@ mod tests {
             let verified = verify(func.view()).expect("multi-use scaled-idx LIR verifies");
             let view = verified.view();
             let layout = super::compute_block_layout(&view, alloc);
-            let sel = super::select_mfunc_ssa(&view, &NoNames, &layout, default_opts(), alloc)
+            let sel = super::select_mfunc_ssa(&view, &NoNames, &layout, default_opts(), false, alloc)
                 .expect("select_mfunc_ssa must succeed");
 
             let add_count = sel
@@ -19619,7 +20532,7 @@ mod tests {
             let verified = verify(func.view()).expect("multi-use base-off LIR verifies");
             let view = verified.view();
             let layout = super::compute_block_layout(&view, alloc);
-            let sel = super::select_mfunc_ssa(&view, &NoNames, &layout, default_opts(), alloc)
+            let sel = super::select_mfunc_ssa(&view, &NoNames, &layout, default_opts(), false, alloc)
                 .expect("select_mfunc_ssa must succeed");
 
             let add_count = sel
@@ -19776,7 +20689,7 @@ mod tests {
             let verified = verify(func.view()).expect("and-mask-zero branch LIR verifies");
             let view = verified.view();
             let layout = super::compute_block_layout(&view, alloc);
-            let sel = super::select_mfunc_ssa(&view, &NoNames, &layout, default_opts(), alloc)
+            let sel = super::select_mfunc_ssa(&view, &NoNames, &layout, default_opts(), false, alloc)
                 .expect("select_mfunc_ssa must succeed");
 
             let logical_imm_count = sel
@@ -21751,7 +22664,7 @@ mod tests {
         {
             let layout = super::compute_block_layout(&verified.view(), alloc);
             let mut sel_out =
-                super::select_mfunc_ssa(&verified.view(), &TwoCalleeNames, &layout, opts, alloc)
+                super::select_mfunc_ssa(&verified.view(), &TwoCalleeNames, &layout, opts, false, alloc)
                     .expect("select_mfunc_ssa must succeed");
             let collect_call_reloc_targets = |mf: &crate::opt::mfunc::MFunc<'_>| -> [u32; 2] {
                 let mut out = [u32::MAX; 2];
@@ -23404,5 +24317,99 @@ mod tests {
                 "4-vector FMAX ReLU presence must match with_relu={with_relu}"
             );
         }
+    }
+
+    #[test]
+    fn misel_fast_jit_emits_osr_backedge_poll_and_loop_live_map_and_seals() {
+        let alloc = test_alloc();
+        let mut b: Builder<_, Full> = Builder::new_in(64, alloc);
+        let sig = b.sig(
+            Conv::C,
+            Variadic::No,
+            &[Param::of(Ty::I64), Param::of(Ty::I64)],
+            &[Param::of(Ty::I64)],
+        );
+        b.set_signature(sig);
+        let slot = b.slot(16, 3, SlotKind::Temp);
+
+        let entry = b.create_block(BlockKind::Normal);
+        let header = b.create_block(BlockKind::Normal);
+        let body = b.create_block(BlockKind::Normal);
+        let exit = b.create_block(BlockKind::Normal);
+
+        b.begin(entry);
+        let n = b.param(Ty::I64);
+        let seed = b.param(Ty::I64);
+        let sp = b.slot_addr(slot);
+        b.store(Flags::NONE, seed, sp, 0, MemAttrs::aligned(3));
+        let k0 = b.iconst(Ty::I64, 0);
+        b.jump((header, &[k0, seed]));
+
+        b.begin(header);
+        let i = b.param(Ty::I64);
+        let acc = b.param(Ty::I64);
+        let cond = b.icmp(IntCond::Ult, i, n);
+        b.br(Flags::NONE, cond, (body, &[]), (exit, &[]));
+
+        b.begin(body);
+        let k1 = b.iconst(Ty::I64, 1);
+        let sp_body = b.slot_addr(slot);
+        let cur = b.load(Ty::I64, Flags::NONE, sp_body, 0, MemAttrs::aligned(3));
+        let next_acc = b.binary(Op::Add, Flags::NONE, acc, cur);
+        b.store(Flags::NONE, next_acc, sp_body, 0, MemAttrs::aligned(3));
+        let next_i = b.binary(Op::Add, Flags::NONE, i, k1);
+        b.jump((header, &[next_i, next_acc]));
+
+        b.begin(exit);
+        b.ret(&[acc]);
+
+        let func = b.finish_checked().expect("osr loop LIR builds");
+        let verified = verify(func.view()).expect("osr loop LIR verifies");
+
+        // 1. Default non-OSR (`fast_mode: false, DirectBl`) emits 0 polls and 0 loop headers.
+        let (non_osr, _, _) =
+            emit_mfunc_ssa_a64(verified, &NoNames, default_opts(), alloc).expect("non-osr emit");
+        assert!(non_osr.polls.is_empty(), "non-OSR opt mode must emit 0 polls");
+        assert!(non_osr.loops.is_empty(), "non-OSR opt mode must emit 0 loop headers");
+
+        // 2. JIT fast mode (`fast_mode: true, CallMode::GotSlot`) emits back-edge poll,
+        //    canonical FP unwind frame, loop header, and sorted live map (Cell + Slot), and seals!
+        let mut jit_fast = default_opts();
+        jit_fast.fast_mode = true;
+        jit_fast.call_mode = CallMode::GotSlot;
+        let (emitted, _, stats) =
+            emit_mfunc_ssa_a64(verified, &NoNames, jit_fast, alloc).expect("jit fast osr emit");
+        assert!(stats.fast_path_hit);
+        assert!(emitted.unwind_frame.is_some(), "OSR fast record must carry canonical FP unwind frame");
+        assert_eq!(emitted.loops.len(), 1, "single loop must emit 1 LoopHeader");
+        assert_eq!(emitted.polls.len(), 1, "single back-edge must emit 1 Poll");
+        let poll = emitted.polls[0];
+        assert_eq!(poll.header, 0);
+        let hdr = emitted.loops[0];
+        assert!(hdr.count >= 4, "loop header must list n, i, acc, and slot live rows");
+        let has_cell = emitted.live.iter().any(|l| matches!(l.place, blaze_tier::Place::Cell { .. }));
+        let has_slot = emitted.live.iter().any(|l| matches!(l.place, blaze_tier::Place::Slot { .. }));
+        assert!(has_cell, "loop live map must contain Place::Cell entries");
+        assert!(has_slot, "loop live map must contain Place::Slot entry for stack slot");
+
+        // Poll site has Page21 at `poll.at` and PageOff12(scale=3) at `poll.at + 4` for `blaze_poll_page`.
+        let has_p21 = emitted
+            .relocs
+            .iter()
+            .any(|r| r.at == poll.at && r.kind == RelocKind::Page21);
+        let has_po12 = emitted
+            .relocs
+            .iter()
+            .any(|r| r.at == poll.at + 4 && r.kind == RelocKind::PageOff12 { scale: 3 });
+        assert!(has_p21, "poll must have Page21 reloc at poll.at");
+        assert!(has_po12, "poll must have PageOff12(scale=3) reloc at poll.at + 4");
+
+        // Must pass `blaze_tier::record::seal` + `encode` + `read` with zero FormErrors!
+        let sealed = blaze_tier::record::seal(emitted).expect("OSR emitted record must seal cleanly");
+        let mut bytes = Vec::new_in(alloc);
+        blaze_tier::record::encode(&sealed, &mut bytes);
+        let view = blaze_tier::record::read(&bytes).expect("encoded OSR record must read cleanly");
+        assert_eq!(view.polls(), 1);
+        assert_eq!(view.loops(), 1);
     }
 }

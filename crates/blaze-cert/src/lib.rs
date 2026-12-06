@@ -37,6 +37,7 @@ pub mod lang_safety;
 pub mod lean_auto;
 pub mod lean_kernel;
 pub mod memory_and_array_proofs;
+pub mod opt_gate;
 pub mod pcc;
 pub mod questions;
 

@@ -2545,6 +2545,7 @@ impl<'a, A: Allocator + Clone> LirSink<A> for DirectFastIselSink<'a> {
             spill_base_off,
             self.most_slot_align,
             self.has_calls,
+            false,
             self.opts.preserve_all_cold,
             self.ret_gpr_mask,
             self.ret_fp_mask,
@@ -2567,6 +2568,7 @@ impl<'a, A: Allocator + Clone> LirSink<A> for DirectFastIselSink<'a> {
 
         // 5. Assemble final `Emitted<'a>` code record.
         let emitted = match build_emitted(
+            &self.mfunc,
             &encoded,
             frame_info.unwind_frame,
             frame_info.frame_bytes,
@@ -2574,6 +2576,12 @@ impl<'a, A: Allocator + Clone> LirSink<A> for DirectFastIselSink<'a> {
             self.relro,
             &self.trap_kinds,
             &[],
+            &[],
+            &[],
+            &[],
+            &[],
+            None,
+            0,
             self.alloc,
         ) {
             Ok(em) => em,

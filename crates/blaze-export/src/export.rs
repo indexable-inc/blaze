@@ -22,8 +22,9 @@ use crate::input::{
 };
 use crate::layout::{
     DeltaPlan, DeltaSlotRelocError, InitPlan, Laid, Member, PatchOutcome, PatchSkipReason, PatchedSlot,
-    SlotExportContext, SlotTable, TlsPlan, hash_raw_record, hash_record_unwind, lay_out_plan_par,
-    parse_link_section, record_has_lsda, relocate_delta_slot_bytes,
+    SlotExportContext, SlotTable, TlsPlan, count_shared_stencils as layout_count_shared_stencils,
+    hash_raw_record, hash_record_unwind, lay_out_plan_par, parse_link_section, record_has_lsda,
+    relocate_delta_slot_bytes,
 };
 use crate::native_merge::{self, MergeError};
 use crate::par::{ExportLinkTimes, ExportRunner, SequentialExportRunner};
@@ -1088,6 +1089,20 @@ fn native_region_tag(region: NativeRegion) -> u8 {
         NativeRegion::ThreadZero => 10,
         NativeRegion::Zero => 11,
     }
+}
+
+/// Counts how many functions in `functions` share an identical [`blaze_tier::record::StencilDigest`]
+/// with an earlier function (`functions.len() - unique_stencils`), recognizing identical-stencil
+/// generic monomorphizations (e.g. `Vec<*const A>` vs `Vec<*const B>`) eligible for stencil sharing.
+pub fn count_shared_stencils(functions: &[RecordFunction<'_>], alloc: Alloc<'_>) -> usize {
+    if functions.len() < 2 {
+        return 0;
+    }
+    let mut members: AVec<'_, Member<'_>> = Vec::with_capacity_in(functions.len(), alloc);
+    for f in functions {
+        members.push(Member { symbol: f.symbol, record: f.record, tier: Some(f.tier) });
+    }
+    layout_count_shared_stencils(members.as_slice(), alloc)
 }
 
 /// Deterministic BLAKE3 digest of a raw `RecordView::bytes()` record for `O(1)` delta diffing

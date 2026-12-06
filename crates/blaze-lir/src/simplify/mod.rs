@@ -127,8 +127,7 @@ pub use soa::{
     rewrite_local_aos_to_soa,
 };
 pub use speculate::{
-    OsrPlan, SpeculateOutput, SpeculateStats, ValueSpecHint, guard_alias_for_simd, specialize_guarded_value,
-    synthesize_osr_entry,
+    SpeculateOutput, SpeculateStats, ValueSpecHint, guard_alias_for_simd, specialize_guarded_value,
 };
 pub use sroa::scalar_replace;
 pub use stage::{simplify, simplify_linear};

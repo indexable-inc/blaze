@@ -219,6 +219,7 @@ fn run(bind: bool) -> Seen {
             }
             Act::Wake { .. } => {}
             Act::Promote { .. } => panic!("the personality tests publish no optimized record"),
+            Act::InstallOsr { .. } => panic!("the personality tests install no OSR entry"),
             Act::Stop(stop) => panic!("the run stopped: {stop:?}"),
             Act::Native { record } => panic!("the personality tests send no native library: {record:?}"),
             Act::Statics => panic!("the personality tests send no static"),

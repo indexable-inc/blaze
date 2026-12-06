@@ -876,6 +876,7 @@ mod tests {
             native_inits_at: None,
             has_tls: false,
             tls_count: 0,
+            veneers: 0,
         }
     }
 

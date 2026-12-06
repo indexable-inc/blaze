@@ -52,6 +52,7 @@ mod relate;
 pub mod context_ty;
 pub mod effect_ty;
 pub mod inline_closure;
+pub mod mode_ty;
 pub mod numeric_contract;
 pub mod out_ref_ty;
 pub mod pat_ty;
@@ -80,6 +81,11 @@ pub use fold::{AllInvariant, BoundTo, VarianceOf};
 pub use ids::{
     Arg, ArgKind, Const, Def, FloatTy, InferTy, IntTy, List, Mutability, Node, Pred, Region, Ty, UintTy, Universe,
     VarKind, Variance,
+};
+pub use mode_ty::{
+    Aliasing, Contention, FieldModality, Linearity, Locality, ModalKind, Mode, ModeCrossBlockReason,
+    ModeCrossVerdict, Portability, can_cross_actor_spawn, can_escape_region,
+    can_project_field_escape_region,
 };
 pub use numeric_contract::{
     AccumTy, MonoidKind, NumericContract, NumericContractError, NumericFlags, NumericProof, check_numeric_refinement,
