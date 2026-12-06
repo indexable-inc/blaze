@@ -757,8 +757,10 @@ fn prepare_jit_launcher_geometry(
     let blaze_exe = host.exe().map_err(|why| {
         LauncherPrefetchError::jit(format_args!("current blaze executable path unavailable: {why}"), frame, shared)
     })?;
-    let launcher_path = crate::own_process::launcher_beside(&blaze_exe, frame)
-        .map_err(|_| LauncherPrefetchError::RecomputeLauncherBeside(String::from_str_in(&blaze_exe, shared)))?;
+    let launcher_path = crate::own_process::launcher_beside(&blaze_exe, frame).map_err(|why| {
+        bstd::error::ignored(why, Ignore::RecomputeOnCoordinator);
+        LauncherPrefetchError::RecomputeLauncherBeside(String::from_str_in(&blaze_exe, shared))
+    })?;
     let (mtime_ns, size) = crate::launcher_stub::stat_file(launcher_path.as_str()).map_err(|why| {
         LauncherPrefetchError::jit(format_args!("stat `{}` failed: {why}", launcher_path.as_str()), frame, shared)
     })?;

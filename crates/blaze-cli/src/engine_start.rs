@@ -51,6 +51,9 @@ enum Ignore {
     /// Optional warm-reuse probe (home `.blzpgo` or cached lazy table) failed; execution proceeds
     /// cleanly via the standard start path.
     OptionalWarmReuse,
+    /// A non-`Send` `CliError` inside an overlapped startup prefetch worker is recomputed verbatim
+    /// on the coordinator thread upon join.
+    RecomputeOnCoordinator,
 }
 
 impl bstd::error::Why for Ignore {
@@ -61,6 +64,7 @@ impl bstd::error::Why for Ignore {
             Ignore::AfterFirstRead => "after-first-read: a decode's store reads already failed once and that first error is returned when the decode ends; a later read's failure comes after the decode is already refused",
             Ignore::KeptAsWords => "kept-as-words: the start's refusal holds the error's words, which are returned: the error borrows the start's frame or crate list (`RunIdsError<'_>`, `NativeError<'r>`) and the command's error outlives both, or its holder is words by design (run_parent.rs `ParentError::Names`)",
             Ignore::OptionalWarmReuse => "optional-warm-reuse: probing an optional warm-reuse cache record or home .blzpgo profile failed; execution proceeds cleanly via the standard start path",
+            Ignore::RecomputeOnCoordinator => "recompute-on-coordinator: non-Send startup prefetch CliError is discarded here and recomputed verbatim on the coordinator thread",
         }
     }
 }
@@ -2263,7 +2267,10 @@ impl StartupPrefetchError {
             CliError::PgoProfile(e) => Self::PgoProfile(e),
             CliError::GrantSpec(e) => Self::GrantSpec(e),
             CliError::Usage(u) => Self::Usage(u),
-            _ => Self::RecomputeOnCoordinator,
+            other => {
+                bstd::error::ignored(other, Ignore::RecomputeOnCoordinator);
+                Self::RecomputeOnCoordinator
+            }
         }
     }
 
