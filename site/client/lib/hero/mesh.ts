@@ -7,6 +7,7 @@
  * uv (2 x f32). What the fields mean to the shader is in shaders.wgsl.ts. The outline id is what the ink pass draws lines between: each part gets its own
  * (1..127 a full line, 128..254 a thin one, 0 none), so two planks side by side are two drawn planks.
  */
+import { Math } from './dmath';
 import { type M4, type V3, TAU, add, cross, ident, mul, mulS, norm, sub, xdir, xform } from './math';
 
 export const STRIDE = 32;

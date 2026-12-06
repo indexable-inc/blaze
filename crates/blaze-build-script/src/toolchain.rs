@@ -750,6 +750,13 @@ pub fn format_pinned_cross_clang_cfg<'a>(
     sysroot_arg.push_str(linux_sysroot_prefix(verified.path()));
     push_cfg_quoted(&mut cfg, sysroot_arg.as_str());
 
+    if verified.target().contains("-linux-") {
+        cfg.push_str("-idirafter\n");
+        let mut inc = String::from_str_in(verified.path().trim_end_matches('/'), alloc);
+        inc.push_str("/include");
+        push_cfg_quoted(&mut cfg, inc.as_str());
+    }
+
     for (guest, host) in shown.iter() {
         let mut map = String::from_str_in("-ffile-prefix-map=", alloc);
         map.push_str(host);

@@ -26,6 +26,7 @@
  * `MACHINE_AIR`, `TRUNKS_AIR`).
  * scripts/hero-air-check.ts proves that nothing the wind carries is drawn inside one.
  */
+import { Math } from './dmath';
 import { bodySolids } from './body';
 import { solidDist } from './nav';
 import { FLOOR, MACHINE_AIR, PAD, SLAB, SOLIDS, type Solid, TRUNKS_AIR, grows, heightAt, slabAt } from './world';

@@ -636,6 +636,13 @@ jobs:
           pinned="$(tr -d '[:space:]' < crates/blaze-toolchain/PINNED)"
           mkdir -p "$SRC"
 
+          # Ensure x86-64 glibc cross-headers are present on the ARM64 Linux builder so C/asm
+          # build scripts (e.g. `ring`, `blake3`) cross-compile against x86-64 glibc headers.
+          if [ ! -f /usr/x86_64-linux-gnu/include/features.h ]; then
+            sudo apt-get update -qq && sudo apt-get install -y -qq --no-install-recommends libc6-dev-amd64-cross
+          fi
+          export BLAZE_SYSROOT_X86_64_UNKNOWN_LINUX_GNU="/usr/x86_64-linux-gnu"
+
           echo "::group::Cross-compile ${TARGET}"
           run_bounded 12000 blaze build --aot-experimental --target "$TARGET" -p blaze-cli --bin blaze -o "$SRC/blaze"
           run_bounded 3600 blaze build --aot-experimental --target "$TARGET" -p blaze-launcher --bin blaze-launcher -o "$SRC/blaze-launcher"

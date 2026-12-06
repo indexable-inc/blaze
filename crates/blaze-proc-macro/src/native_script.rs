@@ -559,7 +559,7 @@ fn build_stdout_pairs<'a>(
     {
         pairs.push((folder, "/blaze/facts"));
     }
-    if c.sysroot_kind == Sysroot::LinuxHost {
+    if matches!(c.sysroot_kind, Sysroot::LinuxHost | Sysroot::Pinned { .. }) {
         let mut host_pairs: AVec<'a, (&'a str, &'a str)> = Vec::new_in(alloc);
         if let Some(cfg_dir) = linux_cfg_dir
             && !cfg_dir.is_empty()
@@ -588,7 +588,7 @@ fn build_stdout_pairs<'a>(
 /// sysroot paths (Rule 25).
 fn build_forbidden_hosts<'a>(c: &CInputs<'a>, linux_cfg_dir: Option<&'a str>, alloc: Alloc<'a>) -> AVec<'a, &'a str> {
     let mut forbidden_hosts: AVec<'a, &'a str> = Vec::new_in(alloc);
-    if c.sysroot_kind == Sysroot::LinuxHost {
+    if matches!(c.sysroot_kind, Sysroot::LinuxHost | Sysroot::Pinned { .. }) {
         if !c.shelf.dir.is_empty() {
             forbidden_hosts.push(c.shelf.dir);
         }

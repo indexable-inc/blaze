@@ -1,0 +1,96 @@
+/**
+ * When the robot first holds a crumb out (`Robot.palmAt`, a natural run with the sky's own weather), whether the tit
+ * takes it, and why no palm came earlier. Seeds in parallel (worker threads), one heavy slot.
+ *
+ *   bun scripts/hero-palm-check.ts [seeds=1-5] [to=1800]
+ *
+ * Each seed prints its first palm and the crumb taken, then the seconds from `CRUMB.first` to that palm by the reason
+ * the robot gives (`Robot.palmNo`, behave.ts `PalmNo`: busy, night, rain, fox, late, gap, tit, way), or `walk` (a
+ * walk to a palm cut short, and the `CRUMB.retry` after it), or `held` (it would, and `Sim.direct` did not ask: a
+ * beat of the works, say). Fails if a seed has no palm by `to`, or none before `soon` seconds on all but one, or
+ * the crumb was taken on fewer than all but one, or not on the first seed.
+ */
+// (engine.ts first: world.ts and shaders.wgsl.ts import each other through it.)
+import '../client/lib/hero/engine';
+import { CRUMB, type PalmNo, Sim, type TrustNo } from '../client/lib/hero/behave';
+import { layWorld } from '../client/lib/hero/scene';
+import { weatherAt } from '../client/lib/hero/sky';
+import { REST } from '../client/lib/hero/story';
+import { heavyProcess } from './heavy';
+import { Worker, isMainThread, parentPort } from 'node:worker_threads';
+
+type Why = PalmNo | 'walk' | 'held';
+/** The first palm wanted by this many seconds in, on all seeds but one. */
+const SOON = 600;
+/** Why the tit had not taken the crumb, each half second it was out (`Sim.trustNo`; `none`: not refused, not yet asked or on its way). */
+type Wait = TrustNo | 'none';
+type Row = { seed: number; palm: number | null; taken: number | null; why: Partial<Record<Why, number>>; wait: Partial<Record<Wait, number>>; cut: number };
+
+function firstPalm(seed: number, to: number): Row {
+	layWorld();
+	const sim = new Sim(seed);
+	const r = sim.robot;
+	const row: Row = { seed, palm: null, taken: null, why: {}, wait: {}, cut: 0 };
+	let walkFrom = -1;
+	let cutAt = Number.NEGATIVE_INFINITY;
+	let next = CRUMB.first;
+	const why = (): Why => (sim.time - cutAt < CRUMB.retry ? 'walk' : (r.palmNo() ?? 'held'));
+	while (sim.time < to) {
+		sim.step({ ...REST, weather: weatherAt(sim.time, { seed, origin: 0 }) });
+		const s = sim.robotSpell;
+		if (row.palm === null) {
+			if (s?.kind === 'palm') row.palm = +sim.time.toFixed(1);
+			else if (r.spellComing && walkFrom < 0) walkFrom = sim.time;
+			else if (!r.spellComing && walkFrom >= 0) {
+				// (Its walk to a spell over and no spell begun: cut short.)
+				if (!s) {
+					row.cut++;
+					cutAt = sim.time;
+				}
+				walkFrom = -1;
+			}
+			if (row.palm === null && sim.time >= next) {
+				const w = why();
+				row.why[w] = (row.why[w] ?? 0) + 1;
+				next += 1;
+			}
+		} else if (sim.crumbTaken && row.taken === null) row.taken = +sim.time.toFixed(1);
+		else if (row.taken === null && s?.kind === 'palm' && sim.tick % 30 === 0) {
+			const w: Wait = sim.trustNo ?? 'none';
+			row.wait[w] = (row.wait[w] ?? 0) + 0.5;
+		}
+		if (row.palm !== null && (row.taken !== null || sim.time > row.palm + 30)) break;
+	}
+	return row;
+}
+
+if (!isMainThread) {
+	parentPort?.on('message', (j: { seed: number; to: number }) => parentPort?.postMessage(firstPalm(j.seed, j.to)));
+	await new Promise<never>(() => {});
+}
+
+await heavyProcess('hero-palm-check');
+const [a, b] = (process.argv[2] ?? '1-5').split('-').map(Number);
+const to = Number(process.argv[3] ?? 1800);
+const seeds = Array.from({ length: (b ?? a) - a + 1 }, (_, i) => a + i);
+const rows = await Promise.all(
+	seeds.map(
+		(seed) =>
+			new Promise<Row>((res) => {
+				const w = new Worker(new URL(import.meta.url));
+				w.once('message', (row: Row) => (w.terminate(), res(row)));
+				w.postMessage({ seed, to });
+			}),
+	),
+);
+for (const o of rows) {
+	const why = Object.entries(o.why).sort((x, y) => y[1] - x[1]).map(([k, n]) => `${k} ${n}s`).join(', ');
+	const wait = Object.entries(o.wait).sort((x, y) => y[1] - x[1]).map(([k, n]) => `${k} ${n}s`).join(', ');
+	console.log(`seed ${o.seed}: palm ${o.palm ?? 'none'}${o.palm === null ? '' : o.taken === null ? `, crumb not taken (the tit: ${wait || '-'})` : `, taken ${o.taken}`}; before it from ${CRUMB.first} s: ${why || '-'}${o.cut ? `; walks cut ${o.cut}` : ''}`);
+}
+const none = rows.filter((o) => o.palm === null).length;
+const soon = rows.filter((o) => o.palm !== null && o.palm < SOON).length;
+const taken = rows.filter((o) => o.taken !== null).length;
+const fail = none > 0 || soon < rows.length - 1 || taken < rows.length - 1 || rows[0]?.taken === null;
+console.log(`${fail ? 'FAIL' : 'ok'}: first palms ${rows.length - none}/${rows.length} by ${to} s, ${soon} before ${SOON} s, crumb taken in ${taken} (all but one wanted for both, and seed ${a})`);
+process.exit(fail ? 1 : 0);

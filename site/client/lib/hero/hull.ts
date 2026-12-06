@@ -18,6 +18,7 @@
  * narrowphase is exact: segment against segment, and a segment against a solid's signed distance (convex along a
  * line, so its least is found by golden section).
  */
+import { Math } from './dmath';
 import { RIG, buildActors } from './actors';
 import { type Room, solidDist3 } from './body';
 import { type M4, type V3 } from './math';

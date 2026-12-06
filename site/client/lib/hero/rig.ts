@@ -10,6 +10,7 @@
  * No DOM and no GPU here: scripts/hero-nav-check.ts reads the soles' places from these functions to see that a
  * planted foot stays where it was planted.
  */
+import { Math } from './dmath';
 import { hang, leg2, type Foot } from './gait';
 import { type M4, type V3, chain, clamp, lerp, lerp3, mul, rotX, rotY, rotZ, scale, smooth, translate, xform } from './math';
 
@@ -240,8 +241,13 @@ export const TAIL_THICK = {
 	linkA: (t: number) => 0.095 + 0.005 * t,
 	two: (t: number) => 0.1 + 0.012 * Math.sin(t * Math.PI),
 	linkB: (_t: number) => 0.1,
-	three: (t: number) => 0.1 * (1 - t) ** 0.7 + 0.014,
+	three: (t: number) => 0.1 * Math.pow(1 - t, 0.7) + 0.014,
 };
+/**
+ * The brush's cross-section (actors.ts) against `TAIL_THICK`: its height (up and down the tail's own frame, the way it
+ * lies on the ground) and its width.
+ */
+export const TAIL_SECTION = { height: 1.14, width: 1.04 };
 /**
  * The radius of a ball at each of `tailPoints`' seven places that stays inside the drawn tail (on the last length,
  * which tapers, a ball as wide as the tail there would stick out past its point: those are the balls that fit).
