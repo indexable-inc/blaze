@@ -11580,7 +11580,10 @@ mod tests {
             assert_eq!(em.relocs[0].kind, want_kind);
             assert_eq!(em.relocs[0].addend, -4);
             assert_eq!(em.targets.len(), 1);
-            assert_eq!(em.targets[0], Target { space: Space::Func, symbol: Symbol([0x42; 32]) });
+            assert_eq!(
+                em.targets[0],
+                blaze_code::record::Target { space: blaze_code::record::Space::Func, symbol: Symbol([0x42; 32]) }
+            );
 
             let em_c = emit_opt_x64(func.view(), &OneCName("blaze_naked_callee"), mode, Machine::X64_LEVEL, alloc)
                 .expect("naked x86-64 fn with C sym emits");
