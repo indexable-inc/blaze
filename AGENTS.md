@@ -13,12 +13,12 @@ Apple Silicon Macs, Windows & bare metal for shortest edit-to-result time & hard
   probes, multi-RTT handshakes, or barriers. Replace clean-slate: single-flight streams, Bloom/batch
   deltas, speculative racing + cancel, BDP stealing, Kahn wake DAGs, 0-copy wire — even if alien.
   Overlap net, disk, CPU, build & agent waves so idle cores & RTTs -> 0.
-- **Subtraction-first (2040 SOTA; 0 backcompat):** Scaffolding (runners, scripts, workflows, dead
-  crates, wrappers, dual pipelines) is mutable surface — absorb into `blaze`/`bstd` & delete legacy
-  in 1 port (negative net LOC). Dogfood Blaze (0 Python), break APIs/formats/CLI anytime, lock
-  optimal paths in types (`using`, `machine`, `#[blaze::linear]`, `#[repr(wire)]`, `#[repr(soa)]`,
-  proofs) + deny lints. Never pause: parallel subagents fix ALL SOTA gaps & merge. 5-Whys ->
-  **lang/`inline for`/`bstd` -> type -> lint -> rule**; show `Effort`/`Impact` bars.
+- **Subtraction-first (2040 SOTA; 0 backcompat):** Scaffolding (runners/scripts/workflows/dead
+  crates/wrappers/dual pipelines) is mutable — absorb into `blaze`/`bstd` & delete legacy in 1 port
+  (<0 LOC). Dogfood Blaze (0 Python), break anytime, lock optimal paths in types
+  (`using`/`machine`/`#[blaze::linear]`/`#[repr(wire)]`/`#[repr(soa)]`/proofs) + deny lints;
+  parallel subagents fix ALL gaps & merge. **On any failure print `🤔`:** ask why & prevent the class
+  (**code/type/PL/`bstd`/lint**, no patch); show `Effort`/`Impact` bars.
 - **Author/lints vs optimizer:** (1) **Author+lints** own layout (`#[repr(soa)]`), effects
   (`#[blaze::pure]`, `using`), alloc & algos (check-time/PGO, no heuristics). (2) **Functional**
   (`.iter().map/filter/fold`, `zip_exact`, `reduce`, `machine`, `#[repr(wire)]`) -> 0-cost
@@ -35,25 +35,24 @@ Apple Silicon Macs, Windows & bare metal for shortest edit-to-result time & hard
   queries, `blaze-tab`/Parquet, `mcp`/`rpc` (0 SDKs); non-terminal+terminal (`cd`/`ls`/pipes/TUIs)
   front ends (1 core, never nerf LLM); use `blaze query`/`inspect`/`codemod`/`prof`.
 - **Scope, stack & FV:** `reth`/`tempo`/`blaze`; `check/build/run/test`; `#![no_std]` sans-IO `bstd`
-  + `using alloc`; **not now:** `blaze watch`, Buck/Bazel, remote runs. `blaze` builds/checks/tests
-  everything (no `cargo`/`rustc`; bootstrap seed only for fresh-machine recovery); Tier 0
-  `reflect`/`inline for`/`soa`; Tier 1 Lean-4 AArch64 SFI `x26`/`x23` `pal::ix` (live-migratable,
-  `.do` V1->V2); Tier 2 `hvbox`/KVM/WHPX `DeterministicSentry`. **FV:** 99% types; 1%
-  `requires/ensures` (`blaze-verify`/`Op::Assume`); 0.01% Lean4 checkers.
-- **Before work & responses:** **Sync `origin/main` first** (fetch+ff/branch; no stale HEAD).
-  **Root:** ONLY `invoke_subagent`/`send_message`; queue via `scripts --bin tasks`. **Subagents:**
-  read `must_read_blaze` & `agents/LIVE_REALITY.md`; log gaps (`agents/feature-requests.md`,
+  + `using alloc`; **not now:** `watch`, Buck/Bazel, remote runs. `blaze` builds/checks/tests all (0
+  `cargo`/`rustc`; seed=recovery only); T0 `reflect`/`inline for`/`soa`; T1 Lean4 AArch64 SFI
+  `x26`/`x23` `pal::ix` (migratable, `.do` V1->V2); T2 `hvbox`/KVM/WHPX `DeterministicSentry`.
+  **FV:** 99% types; 1% `requires/ensures` (`blaze-verify`/`Op::Assume`); 0.01% Lean4 checkers.
+- **Before work & responses:** **Sync `origin/main` first** (fetch+ff; no stale HEAD). **Root:**
+  ONLY `invoke_subagent`/`send_message`; queue `scripts --bin tasks`. **Subagents:** read
+  `must_read_blaze` & `agents/LIVE_REALITY.md`; log gaps (`agents/feature-requests.md`,
   `docs/philosophy.md`); `docs/README.md`. **Fail-fast by cost (`88`) & >2m pre-mortem:**
-  cheapest-first (µs/ms -> ms -> s -> min; never gate cheap checks on slow stages); audit
+  cheapest-first (µs/ms->ms->s->min; never gate cheap on slow); audit
   callers/wire/auth/flags/pins/timeouts. **Responses:** answer first; plain English (rounded
-  `~10m`/`~300k`; no raw IDs/SHAs/PR lists/`594.8s` unless asked); tag observed facts `🦬` ONLY,
-  estimates `%` + intervals (`80%`, `95% within X–Y`); teach conversationally (model->jargon; "not
-  X, Y"; example->why->rule; 1 idea/turn, 1-2 line updates, offer depth); HTML via `generative_ui`
-  (`<agent-embed src="file:///..."></agent-embed>`, inline CSS/`var(--*)`, no CDN/`path`/`height`).
+  `~10m`/`~300k`; no raw IDs/SHAs/PRs/`594.8s` unasked); observed `🦬` ONLY, estimates `%`+intervals
+  (`80%`, `95% X–Y`); teach conversationally (model->jargon; "not X, Y"; example->why->rule; 1
+  idea/turn, 1-2 line updates, offer depth); HTML via `generative_ui` (`<agent-embed
+  src="file:///..."></agent-embed>`, inline CSS/`var(--*)`, no CDN/`path`/`height`).
 
 ## Core Rules
 
-The 37 rules below apply to every task; all 91 live in `.agents/skills/<skill>/SKILL.md` (+
+The 38 rules below apply to every task; all 91 live in `.agents/skills/<skill>/SKILL.md` (+
 `releasing`). Stable ids run to 104 (13 merged). Edit `scripts/src/bin/rules.rs` & run `write`.
 
 ### Memory and data (skill `memory-and-data`)
@@ -92,6 +91,7 @@ The 37 rules below apply to every task; all 91 live in `.agents/skills/<skill>/S
 ### Design and changing code (skill `changing-code`)
 - **24. whole-ports**: Subtraction-first (0 backcompat): absorb & delete shims/aliases/wrappers/scaffolding in 1 port.
 - **30. one-concept-one-home**: DRY: one home/enum/table per concept/vocab/helper; zero aliases; absorb wrappers/glue into core.
+- **54. guard-the-cause**: On any failure, print 🤔: why + what code/type/PL/bstd/lint prevents the class; build & sweep it.
 - **62. sota-first**: 2040 HW/SOL floor: rethink arch/infra clean-slate; delete scaffolding; <=10% floor; 2-fix stop.
 - **72. edit-rust-by-syntax**: Use edit tools, `blaze codemod`, astlog or `ast-grep`; never heredocs, `sed` or ad-hoc scripts.
 - **78. strategy-is-a-type-parameter**: <T> generics for layout/value types/comptime/plants; using/&dyn for runtime capabilities/IO seams.
