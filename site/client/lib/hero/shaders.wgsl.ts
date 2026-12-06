@@ -681,13 +681,13 @@ fn waterLook(wpos: vec3f, n: vec3f) -> Water {
   return o;
 }
 
-// The fire behind the firebox door's glass is a fire in a box, seen through the glass: logs on a grate in a bed of
-// coals, tongues of flame standing up off the logs at their own depths, and the box's firebrick round it all, lit by
-// the fire. Places are metres from the glass's middle (x right, y up) and s, how far behind the glass; the look
-// through a point d0 of the glass runs d0 + run * s (run: the step across the glass for each metre into the box).
-// All of it is in the palette's flat steps. level is the fire's brightness now (lit 0: story.ts, motion.ts flicker):
-// the flames stand as high as that and the box is lit by it, so its light on the stone, its image in the water and
-// its sound all move with it. rgb: the colour (already encoded), a: 1; heat: how far above white.
+// The fire behind the firebox door's glass is a fire in a box, seen through the glass: two split logs crossed on a
+// grate in a bed of coals, one fire standing up off them, and the box's firebrick round it all, bathed in its light.
+// Places are metres from the glass's middle (x right, y up) and s, how far behind the glass; the look through a
+// point d0 of the glass runs (d0 + run * s, s). All of it is in the palette's flat steps. level is the fire's
+// brightness now (lit 0: story.ts, motion.ts flicker): the fire stands as high as that and the box is lit by it, so
+// its light on the stone, its image in the water and its sound all move with it. rgb: the colour (already
+// encoded), a: 1; heat: how far above white.
 struct Flame { col: vec4f, heat: f32 };
 // How deep the bore through the firebox door's iron is, that the fire is seen through behind the glass (metres).
 const DOOR_BORE = 0.1;
@@ -696,199 +696,195 @@ const DOOR_BORE = 0.1;
 const BOX_BED = -0.72;
 const BOX_BACK = 0.95;
 const BOX_LEFT = -1.15;
-const BOX_CORE = vec3f(-0.5, -0.5, 0.52);
-// The fire's ramp, cut into the palette's steps: temp 0 is nothing, 1 is white hot.
-fn fireStep(temp: f32) -> Flame {
-  var o: Flame;
-  if (temp <= 0.03) { return o; }
-  var c = vec3f(0.4784, 0.1216, 0.102);
-  if (temp > 0.09) { c = vec3f(0.702, 0.1961, 0.1137); }
-  if (temp > 0.17) { c = vec3f(0.8392, 0.251, 0.1098); }
-  if (temp > 0.27) { c = vec3f(0.9333, 0.4784, 0.1686); o.heat = 0.04; }
-  if (temp > 0.38) { c = vec3f(0.9647, 0.6471, 0.2275); o.heat = 0.12; }
-  if (temp > 0.5) { c = vec3f(0.9647, 0.7725, 0.3529); o.heat = 0.28; }
-  if (temp > 0.66) { c = vec3f(0.9843, 0.898, 0.6039); o.heat = 0.52; }
-  if (temp > 0.84) { c = vec3f(1.0, 0.9647, 0.8471); o.heat = 0.85; }
-  o.col = vec4f(c, 1.0);
-  return o;
-}
-// One tongue of flame, p metres from its root on a log: w its half-width there, h its height, ph its own beat. Hot
-// at its foot and middle, cooling up and out; it sways and licks on its own beat, and near its tip it tears, and
-// pieces come away above it. A gust lays it over downwind and presses it down; after the gust it stands taller.
-fn tongue(p: vec2f, w: f32, h: f32, ph: f32) -> f32 {
+const BOX_CORE = vec3f(-0.5, -0.45, 0.5);
+// The fire's four steps: red at its edge, orange, yellow, and a white heart.
+const FIRE_RED = vec3f(0.8392, 0.251, 0.1098);
+const FIRE_ORANGE = vec3f(0.9333, 0.4784, 0.1686);
+const FIRE_YELLOW = vec3f(0.9647, 0.7725, 0.3529);
+const FIRE_WHITE = vec3f(1.0, 0.9647, 0.8471);
+// One fire, drawn as a flat shape on a plane through it (p: metres from the middle of its foot; half: its half-width
+// there; H: its height). One body, wide on the logs, narrowing up into three tips that each stand taller and lower
+// on a slow beat of its own; licks run up it (the shape is pushed sideways by a wave that travels upward, and eaten
+// into by noise that rises), so what the eye follows goes up, and what comes away at a tip rises on and is gone.
+// Returns how far inside it the point is: 0 at its edge, 1 at the middle of its foot (below 0: outside).
+fn fireShape(p: vec2f, half: f32, H: f32, ph: f32) -> f32 {
   let t = g.sunDir.w;
   let dr = draught();
-  let H = max(h * (1.0 - 0.4 * dr.x + 0.3 * dr.y), 0.01);
-  let u = p.y / H;
-  if (u < -0.15 || u > 1.6) { return 0.0; }
-  let uu = max(u, 0.0);
-  let lean = dr.x * 0.55 * g.wind.x * H;
-  let sway = (vnoise(vec2f(ph * 5.0, uu * 1.2 - t * 0.8)) - 0.5) * 1.1 * w * uu;
-  let x = (p.x - lean * uu * uu - sway) / w;
-  // (One speed whatever the level: a speed that followed the level would jump the pattern each time it moved.)
-  let rise = t * 0.95;
-  let n1 = vnoise(vec2f(x * 1.5 + ph * 11.0, uu * 2.3 - rise * 1.6));
-  let n2 = vnoise(vec2f(x * 3.2 + ph * 3.0, uu * 4.8 - rise * 2.8 + n1));
-  let half = pow(max(1.0 - 0.8 * uu, 0.0), 0.7) * (0.8 + 0.35 * n1);
-  let body = max(1.0 - abs(x) / max(half, 0.02), -1.0);
-  let flame = body * max(1.0 - 0.7 * uu, 0.05) + (0.6 * n1 + 0.4 * n2 - 0.5) * (0.18 + 0.85 * uu);
-  let torn = (n2 - 0.68) * 1.6 * (1.0 - smoothstep(0.95, 1.25, uu)) * step(abs(x), 0.7) * step(0.75, uu);
-  return max(flame, torn);
+  let h = max(H * (1.0 - 0.4 * dr.x + 0.3 * dr.y), 0.02);
+  let y = p.y / h;
+  if (y < -0.1 || y > 1.7) { return -1.0; }
+  let yy = max(y, 0.0);
+  let rise = t * 1.6;
+  // (A gust lays it over downwind; the wave that runs up it is what makes it lick.)
+  let lean = dr.x * 0.5 * g.wind.x * h * yy * yy;
+  let wave = (vnoise(vec2f(ph * 3.0, yy * 2.2 - rise)) - 0.5) * 0.5 * half * yy;
+  let x = (p.x - lean - wave) / half;
+  // The tips: three, the middle one tallest.
+  let a = 0.5 + 0.5 * sin(t * 1.7 + ph);
+  let b = 0.5 + 0.5 * sin(t * 2.3 + ph * 2.1 + 1.0);
+  let c = 0.5 + 0.5 * sin(t * 1.9 + ph * 1.3 + 2.0);
+  var top = 0.8 + 0.2 * b;
+  top = max(top * exp(-x * x / 0.18), (0.55 + 0.25 * a) * exp(-(x + 0.5) * (x + 0.5) / 0.06));
+  top = max(top, (0.5 + 0.25 * c) * exp(-(x - 0.48) * (x - 0.48) / 0.05));
+  let foot = sqrt(max(1.0 - x * x, 0.0));
+  let n = vnoise(vec2f(x * 2.0 + ph * 7.0, yy * 3.0 - rise * 1.3));
+  let inside = (top * foot - yy) / max(top * foot, 0.05) - (n - 0.45) * 0.55 * yy;
+  // (Above the body, what came away: a piece where the rising noise is strong, only near a tip.)
+  let torn = (n - 0.72) * 2.0 * step(0.75, yy) * (1.0 - smoothstep(1.0, 1.35, yy - top * foot + 0.75));
+  return max(inside, torn);
 }
-// Where the look through d0 first meets a log lying across the box (its axis at y c.x, s c.y; radius r; from x xs.x
-// to xs.y): (s, 0 on its bark, 1 on the cut end the eye sees, -1 a miss).
-fn logAcross(d0: vec2f, run: vec2f, c: vec2f, r: f32, xs: vec2f) -> vec2f {
-  let oy = d0.y - c.x;
-  let a = run.y * run.y + 1.0;
-  let b = 2.0 * (run.y * oy - c.y);
-  let k = oy * oy + c.y * c.y - r * r;
-  let D = b * b - 4.0 * a * k;
-  if (D < 0.0) { return vec2f(1e9, -1.0); }
-  let s = (-b - sqrt(D)) / (2.0 * a);
-  let x = d0.x + run.x * s;
-  if (x >= xs.x && x <= xs.y) { return vec2f(s, 0.0); }
-  let xe = select(xs.x, xs.y, run.x < 0.0);
-  let se = (xe - d0.x) / run.x;
-  let e = vec2f(d0.y + run.y * se - c.x, se - c.y);
-  if (se > 0.0 && dot(e, e) < r * r) { return vec2f(se, 1.0); }
-  return vec2f(1e9, -1.0);
+// Where the look (from o, along D) first meets a split log lying from c along ax (a unit, flat or tilted) for half
+// metres each way, r thick: a block of five faces round its length (a flat underside, two sides, the split face and
+// the bark), cut square at its ends. (s, its face's normal) or s 1e9.
+fn logHit(o: vec3f, D: vec3f, c: vec3f, ax: vec3f, half: f32, r: f32) -> vec4f {
+  let side = normalize(cross(ax, vec3f(0.0, 1.0, 0.0)));
+  let up = cross(side, ax);
+  var s0 = 0.0;
+  var s1 = 1e9;
+  var nIn = vec3f(0.0);
+  for (var k = 0; k < 7; k++) {
+    var n = ax;
+    var d = half;
+    if (k == 0) { n = -up; d = 0.6 * r; }
+    if (k == 1) { n = -side; d = 0.85 * r; }
+    if (k == 2) { n = side; d = r; }
+    if (k == 3) { n = normalize(-0.6 * side + 0.8 * up); d = 0.7 * r; }
+    if (k == 4) { n = normalize(0.55 * side + 0.84 * up); d = 0.9 * r; }
+    if (k == 6) { n = -ax; }
+    let no = dot(n, o - c);
+    let nd = dot(n, D);
+    if (abs(nd) < 1e-5) { if (no > d) { return vec4f(1e9, 0.0, 0.0, 0.0); } continue; }
+    let sk = (d - no) / nd;
+    if (nd < 0.0) { if (sk > s0) { s0 = sk; nIn = n; } } else { s1 = min(s1, sk); }
+  }
+  if (s0 > s1 || s0 <= 0.0) { return vec4f(1e9, 0.0, 0.0, 0.0); }
+  return vec4f(s0, nIn);
 }
-// The same for a log lying back into the box (its axis at x c.x, y c.y; from s ss.x to ss.y): its near end is cut.
-fn logBack(d0: vec2f, run: vec2f, c: vec2f, r: f32, ss: vec2f) -> vec2f {
-  let o = d0 - c;
-  let a = dot(run, run);
-  let b = 2.0 * dot(o, run);
-  let k = dot(o, o) - r * r;
-  let D = b * b - 4.0 * a * k;
-  if (D < 0.0) { return vec2f(1e9, -1.0); }
-  let s = (-b - sqrt(D)) / (2.0 * a);
-  if (s >= ss.x && s <= ss.y) { return vec2f(s, 0.0); }
-  let e = d0 + run * ss.x - c;
-  if (dot(e, e) < r * r) { return vec2f(ss.x, 1.0); }
-  return vec2f(1e9, -1.0);
-}
+const LOG_A = vec3f(-0.42, BOX_BED + 0.05, 0.32);
+const LOG_A_AX = vec3f(1.0, 0.0, 0.0);
+const LOG_B = vec3f(-0.62, BOX_BED + 0.11, 0.55);
+const LOG_B_AX = vec3f(0.6, 0.15, -0.78);
 fn fireBox(d0: vec2f, run: vec2f, level: f32) -> Flame {
   var o: Flame;
   let lv = clamp(level, 0.0, 1.4);
   let t = g.sunDir.w;
   let mpp = g.camRight.w;
   let dr = draught();
+  let O = vec3f(d0, 0.0);
+  let D = vec3f(run, 1.0);
   // The first solid thing the look meets: the back wall, the left wall or the bed, then a log in front of those.
   var s = BOX_BACK;
   var what = 0;
-  if (run.x < 0.0) { let sl = (BOX_LEFT - d0.x) / run.x; if (sl < s) { s = sl; what = 1; } }
-  if (run.y < 0.0) { let sb = (BOX_BED - d0.y) / run.y; if (sb < s) { s = sb; what = 2; } }
-  var cut = 0.0;
-  // Three split logs: one across the front, one across the back, one laid over both, back into the fire.
-  let l0 = logAcross(d0, run, vec2f(BOX_BED + 0.08, 0.3), 0.1, vec2f(-1.0, 0.1));
-  if (l0.y >= 0.0 && l0.x < s) { s = l0.x; what = 3; cut = l0.y; }
-  let l1 = logAcross(d0, run, vec2f(BOX_BED + 0.09, 0.74), 0.11, vec2f(-1.12, -0.05));
-  if (l1.y >= 0.0 && l1.x < s) { s = l1.x; what = 4; cut = l1.y; }
-  let l2 = logBack(d0, run, vec2f(-0.62, BOX_BED + 0.25), 0.085, vec2f(0.2, 0.86));
-  if (l2.y >= 0.0 && l2.x < s) { s = l2.x; what = 5; cut = l2.y; }
-  // The tongues, front to back: each stands on a plane through its log, so the log hides its foot; the back ones
-  // small and dark red, the front ones bright and white at the foot. (x, y of the root; s; w; h; beat; heat.)
-  let flick = 0.9 + 0.1 * vnoise(vec2f(t * 1.3, 4.0));
-  let tall = 0.55 + 0.6 * lv;
-  let warm = (0.6 + 0.4 * min(lv, 1.0)) * (1.0 + 0.25 * dr.y);
-  for (var j = 0; j < 5; j++) {
-    var T = array<vec4f, 2>(vec4f(-0.4, BOX_BED + 0.12, 0.3, 0.16), vec4f(0.5, 0.9, 0.1, 1.1));
-    if (j == 1) { T = array<vec4f, 2>(vec4f(-0.8, BOX_BED + 0.12, 0.3, 0.11), vec4f(0.36, 2.3, 0.3, 1.0)); }
-    if (j == 2) { T = array<vec4f, 2>(vec4f(-0.62, BOX_BED + 0.3, 0.5, 0.17), vec4f(0.7, 4.1, 0.5, 0.9)); }
-    if (j == 3) { T = array<vec4f, 2>(vec4f(-1.0, BOX_BED + 0.15, 0.74, 0.14), vec4f(0.5, 6.7, 0.7, 0.65)); }
-    if (j == 4) { T = array<vec4f, 2>(vec4f(-0.35, BOX_BED + 0.16, 0.74, 0.15), vec4f(0.6, 8.9, 0.9, 0.6)); }
-    let ts = T[0].z;
-    if (ts >= s) { continue; }
-    let q = d0 + run * ts - T[0].xy;
-    let temp = tongue(q, T[0].w, T[1].x * tall, T[1].y) * T[1].w * warm;
-    let f = fireStep(temp);
-    if (f.col.a > 0.0) { return f; }
+  var N = vec3f(0.0, 0.0, -1.0);
+  if (run.x < 0.0) { let sl = (BOX_LEFT - d0.x) / run.x; if (sl < s) { s = sl; what = 1; N = vec3f(1.0, 0.0, 0.0); } }
+  if (run.y < 0.0) { let sb = (BOX_BED - d0.y) / run.y; if (sb < s) { s = sb; what = 2; N = vec3f(0.0, 1.0, 0.0); } }
+  // Two split logs, crossed: one across the front, one laid over it back into the fire.
+  let la = logHit(O, D, LOG_A, LOG_A_AX, 0.42, 0.085);
+  if (la.x < s) { s = la.x; what = 3; N = la.yzw; }
+  let lb = logHit(O, D, LOG_B, normalize(LOG_B_AX), 0.42, 0.08);
+  if (lb.x < s) { s = lb.x; what = 4; N = lb.yzw; }
+  // The fire: its body on a plane through the logs' crossing, and behind it a second, wider and darker, a little
+  // later on the same clock, so the two read as one fire with depth. Whatever is nearer hides it (the front log
+  // its foot).
+  let tall = (0.45 + 0.55 * min(lv, 1.0)) * (1.0 + 0.25 * dr.y);
+  let heat = clamp(0.55 + 0.45 * lv, 0.0, 1.0);
+  for (var j = 0; j < 2; j++) {
+    let fs = select(0.5, 0.7, j == 1);
+    if (fs >= s) { continue; }
+    let root = select(vec2f(-0.5, BOX_BED + 0.16), vec2f(-0.64, BOX_BED + 0.12), j == 1);
+    let q = d0 + run * fs - root;
+    let half = select(0.34, 0.4, j == 1);
+    let H = select(0.78, 0.84, j == 1) * tall;
+    let ph = select(0.0, 2.6, j == 1);
+    let v = fireShape(q, half, H, ph);
+    if (v <= 0.0) { continue; }
+    // The bands are the same fire again, smaller, on the same foot and the same licks: each a clean shape inside
+    // the last, the hottest low in the middle (fewer in the fire behind, and in a low fire).
+    var band = 0;
+    if (j == 0) {
+      if (fireShape(q, 0.8 * half, 0.8 * H, ph) > 0.0) { band = 1; }
+      if (band == 1 && fireShape(q, 0.55 * half, 0.5 * H, ph) > 0.0) { band = 2; }
+      if (band == 2 && heat > 0.7 && fireShape(q, 0.3 * half, 0.26 * H, ph) > 0.0) { band = 3; }
+    }
+    if (heat < 0.62) { band = min(band, 1); }
+    var c = FIRE_RED;
+    if (j == 1 && v < 0.2) { c = vec3f(0.702, 0.1961, 0.1137); }
+    if (band == 1) { c = FIRE_ORANGE; o.heat = 0.06; }
+    if (band == 2) { c = FIRE_YELLOW; o.heat = 0.3; }
+    if (band == 3) { c = FIRE_WHITE; o.heat = 0.8; }
+    o.col = vec4f(c, 1.0);
+    return o;
   }
-  // Sparks off the bed: each rises in its own column on a plane through the fire, one art pixel, cooling as it goes.
+  // Sparks off the fire: each rises in its own column on its plane, one art pixel, cooling as it goes.
   {
-    let q = d0 + run * 0.5 - BOX_CORE.xy;
+    let q = d0 + run * 0.5 - vec2f(-0.5, BOX_BED + 0.16);
     let cx = floor(q.x * 14.0);
     let h1 = hash11(cx * 7.3 + 1.0);
     let cyc = t * (0.45 + 0.5 * h1) + h1 * 9.0;
     let life = fract(cyc);
     let sx = (cx + 0.5) / 14.0 + 0.02 * sin(life * 9.0 + h1 * 30.0);
-    let sy = 0.25 + life * (0.3 + 0.55 * tall);
-    if (abs(sx + 0.05) < 0.3 && hash11(floor(cyc) * 3.1 + cx) > 0.7 - 0.3 * dr.x && abs(q.x - sx) < 0.75 * mpp && abs(q.y - sy) < 0.62 * mpp) {
-      var f = fireStep(0.7);
-      if (life > 0.35) { f = fireStep(0.45); }
-      if (life > 0.7) { f = fireStep(0.2); }
-      return f;
+    let sy = 0.5 * tall + life * (0.3 + 0.4 * tall);
+    if (abs(sx) < 0.25 && hash11(floor(cyc) * 3.1 + cx) > 0.72 - 0.3 * dr.x && abs(q.x - sx) < 0.75 * mpp && abs(q.y - sy) < 0.62 * mpp) {
+      o.col = vec4f(select(select(FIRE_YELLOW, FIRE_ORANGE, life > 0.35), FIRE_RED, life > 0.7), 1.0);
+      o.heat = select(0.0, 0.3, life < 0.35);
+      return o;
     }
   }
-  // What the look met, lit by the fire: in four flat steps, as the fire is now, darker the farther from its heart
-  // and darker in the box's corners, and softly unsteady with the flames (never a flash).
-  let P = vec3f(d0 + run * s, s);
-  var N = vec3f(0.0, 0.0, -1.0);
-  if (what == 1) { N = vec3f(1.0, 0.0, 0.0); }
-  if (what == 2) { N = vec3f(0.0, 1.0, 0.0); }
-  if (what == 3 || what == 4) { N = select(normalize(vec3f(0.0, P.y - select(BOX_BED + 0.08, BOX_BED + 0.09, what == 4), s - select(0.3, 0.74, what == 4))), vec3f(1.0, 0.0, 0.0), cut > 0.5); }
-  if (what == 5) { N = select(normalize(vec3f(P.x + 0.62, P.y - BOX_BED - 0.25, 0.0)), vec3f(0.0, 0.0, -1.0), cut > 0.5); }
-  let L = BOX_CORE + vec3f(0.0, 0.3, 0.0) - P;
+  // What the look met, in the fire's light: in flat steps, as the fire is now, brightest near it, darker in the
+  // box's corners, and softly unsteady with it (never a flash).
+  let P = O + D * s;
+  let L = BOX_CORE + vec3f(0.0, 0.25, 0.0) - P;
   let dl = length(L);
-  let face = 0.35 + 0.65 * max(dot(N, L / dl), 0.0);
-  // (How near the look's point is to where two of the box's faces meet: the face it is on is left out.)
+  let face = 0.4 + 0.6 * max(dot(N, L / dl), 0.0);
   let e3 = vec3f(P.x - BOX_LEFT, P.y - BOX_BED, BOX_BACK - P.z);
   var edge = min(e3.y, e3.z);
   if (what == 0) { edge = min(e3.x, e3.y); }
   if (what == 2) { edge = min(e3.x, e3.z); }
-  let corner = select(0.35 + 0.65 * smoothstep(0.0, 0.3, edge), 1.0, what > 2);
-  let light = lv * flick * face * corner / (1.0 + 1.8 * dl * dl);
-  let lit = floor(clamp(light * 4.5, 0.0, 1.0) * 4.0) / 4.0;
+  let corner = select(0.4 + 0.6 * smoothstep(0.0, 0.3, edge), 1.0, what > 2);
+  let flick = 0.92 + 0.08 * vnoise(vec2f(t * 1.3, 4.0));
+  let light = clamp(lv * 1.6, 0.0, 1.0) * flick * face * corner / (1.0 + 1.2 * dl * dl);
+  let lit = floor(clamp(light * 2.2, 0.0, 1.0) * 3.0 + 0.5) / 3.0;
   var c = vec3f(0.0);
   if (what < 2) {
-    // Firebrick, sooted black up high and in the corners: courses 7 cm high, bricks 21 cm, the joints a step darker
-    // where they are wide enough to see.
+    // Firebrick, its courses 7 cm high and bricks 21 cm, the joints a step darker where they are wide enough to see:
+    // warm orange near the fire, dark red farther, sooted black in the corners.
     let along = select(P.x, P.z, what == 1);
     let row = floor((P.y - BOX_BED) / 0.07);
     let bx = fract(along / 0.21 + 0.5 * fract(row * 0.5));
     let by = fract((P.y - BOX_BED) / 0.07);
     let joint = (step(bx, 0.06) + step(by, 0.14)) * step(mpp, 0.01);
-    let brick = mix(vec3f(0.14, 0.066, 0.055), vec3f(0.702, 0.1961, 0.1137), lit);
-    c = mix(brick, vec3f(0.8392, 0.251, 0.1098), step(0.99, lit)) * (1.0 - 0.3 * min(joint, 1.0));
+    c = vec3f(0.16, 0.07, 0.06);
+    if (lit > 0.2) { c = vec3f(0.478, 0.1216, 0.102); }
+    if (lit > 0.5) { c = FIRE_RED; }
+    if (lit > 0.8) { c = FIRE_ORANGE; }
+    c *= 1.0 - 0.25 * min(joint, 1.0);
   } else if (what == 2) {
-    // The bed: coals between the grate's bars, hottest under the fire, each lump on its own slow beat (they flare a
-    // little in a gust); grey ash where the bed is cool, the bars dark iron.
+    // The bed: coals between the grate's bars, glowing under the fire (each lump on its own slow beat, flaring a
+    // little in a gust), grey ash where it is cool, the bars dark iron.
     let q = vec2f(P.x, P.z);
-    let lump = vnoise(q * 17.0 + 3.0);
-    let cell = floor(q * 8.0);
-    let beat = 0.5 + 0.5 * sin(t * (0.5 + 0.8 * hash21(cell)) + hash21(cell + 7.0) * 6.28);
-    let near = 1.0 - clamp(length((q - BOX_CORE.xz) * vec2f(1.0, 1.3)) / 0.65, 0.0, 1.0);
-    let coal = lump * near * (0.55 + 0.45 * beat) * (0.4 + 0.6 * min(lv, 1.0)) * (1.0 + 0.5 * dr.x);
-    let bar = step(abs(fract(P.x / 0.13) - 0.5), 0.12) * step(P.z, 0.62);
-    c = mix(vec3f(0.11, 0.075, 0.075), vec3f(0.36, 0.14, 0.09), lit);
-    if (near < 0.35 && vnoise(q * 31.0) > 0.55) { c = mix(vec3f(0.24, 0.22, 0.22), vec3f(0.5, 0.4, 0.34), lit); }
-    let f = fireStep(coal * 1.15);
-    if (coal > 0.12) { c = f.col.rgb; o.heat = f.heat * 0.5; }
-    if (bar > 0.5) { c = mix(vec3f(0.07, 0.05, 0.06), vec3f(0.3, 0.12, 0.08), lit); o.heat = 0.0; }
+    let lump = vnoise(q * 15.0 + 3.0);
+    let cell = floor(q * 7.0);
+    let beat = 0.5 + 0.5 * sin(t * (0.5 + 0.7 * hash21(cell)) + hash21(cell + 7.0) * 6.28);
+    let near = 1.0 - clamp(length((q - BOX_CORE.xz) * vec2f(1.0, 1.3)) / 0.7, 0.0, 1.0);
+    let coal = lump * near * (0.6 + 0.4 * beat) * (0.4 + 0.6 * min(lv, 1.0)) * (1.0 + 0.4 * dr.x);
+    c = select(vec3f(0.11, 0.075, 0.075), vec3f(0.36, 0.14, 0.09), lit > 0.5);
+    if (near < 0.3 && vnoise(q * 31.0) > 0.55) { c = select(vec3f(0.24, 0.22, 0.22), vec3f(0.45, 0.36, 0.31), lit > 0.5); }
+    if (coal > 0.12) { c = FIRE_RED; }
+    if (coal > 0.28) { c = FIRE_ORANGE; o.heat = 0.06; }
+    if (coal > 0.45) { c = FIRE_YELLOW; o.heat = 0.25; }
+    if (step(abs(fract(P.x / 0.13) - 0.5), 0.12) * step(P.z, 0.62) > 0.5) { c = select(vec3f(0.07, 0.05, 0.06), vec3f(0.3, 0.12, 0.08), lit > 0.5); o.heat = 0.0; }
   } else {
-    // The logs: charred black bark lit orange on the side to the fire, its checks glowing where they face the heat
-    // or the coals, each on its own slow beat; the cut ends pale wood ringed with char.
-    var along = P.x;
-    var ang = atan2(P.y - BOX_BED, P.z);
-    if (what == 5) { along = P.z; ang = atan2(P.y - BOX_BED, P.x); }
-    c = mix(vec3f(0.086, 0.063, 0.063), vec3f(0.48, 0.19, 0.1), lit);
-    if (cut > 0.5) {
-      var e = length(vec2f(P.y - select(BOX_BED + 0.08, BOX_BED + 0.09, what == 4), P.z - select(0.3, 0.74, what == 4)));
-      var r = select(0.1, 0.11, what == 4);
-      if (what == 5) { e = length(vec2f(P.x + 0.62, P.y - BOX_BED - 0.25)); r = 0.085; }
-      let ring = e / r;
-      c = mix(vec3f(0.2, 0.12, 0.09), vec3f(0.5, 0.3, 0.17), lit);
-      if (fract(ring * 2.0) < 0.25) { c *= 0.75; }
-      if (ring > 0.8) { c = mix(vec3f(0.086, 0.063, 0.063), vec3f(0.48, 0.19, 0.1), lit); }
-    } else {
-      let ck = vnoise(vec2f(along * 13.0 + f32(what) * 5.0, ang * 2.5));
-      let glow = (0.5 + 0.5 * sin(t * 0.9 + along * 7.0 + f32(what))) * clamp(light * 2.5 + max(-N.y, 0.0) * lv, 0.0, 1.0);
-      if (abs(ck - 0.5) < 0.04) {
-        let f = fireStep(0.15 + 0.4 * glow);
-        c = select(vec3f(0.05, 0.035, 0.04), f.col.rgb, f.col.a > 0.0);
-        o.heat = f.heat * 0.5;
-      }
-    }
+    // The logs: charred black, the faces to the fire dark red; burning orange along their undersides on the coals,
+    // and along the cracks across them on the side to the fire, each crack on its own slow beat.
+    let ax = select(LOG_A_AX, normalize(LOG_B_AX), what == 4);
+    let a = dot(P - select(LOG_A, LOG_B, what == 4), ax);
+    c = vec3f(0.075, 0.055, 0.06);
+    if (lit > 0.8) { c = vec3f(0.26, 0.09, 0.075); }
+    let under = (1.0 - smoothstep(0.03, 0.07, P.y - BOX_BED)) * step(N.y, 0.3);
+    let crack = step(abs(fract(a * 4.5 + f32(what) * 0.37) - 0.5), 0.035) * step(0.25, dot(N, L / dl));
+    let glow = max(under * (0.7 + 0.3 * sin(t * 0.8 + a * 5.0)), crack * (0.5 + 0.5 * sin(t * 0.9 + floor(a * 4.5) * 2.0))) * clamp(lv * 2.0, 0.0, 1.0);
+    if (glow > 0.3) { c = FIRE_RED; }
+    if (glow > 0.65) { c = FIRE_ORANGE; o.heat = 0.06; }
   }
   o.col = vec4f(c, 1.0);
   return o;

@@ -328,10 +328,12 @@ WebGPU (no `prefers-reduced-motion` gate).
   Wet stone and the pools are in `solidF`; the pools mirror the scene (`compose`, off on phones).
   Glass is one material with a level per kind (world.ts `GLASS`, `GLASS_KINDS`; the shader's `glassHere` and
   `glassAt`): the firebox door (thick, sooted at the top, two fixed highlight streaks and a pale rim; behind it
-  is a fire in a box, `fireBox`, traced along the eye's look: three split logs on a grate in a bed of coals that
-  beat slowly (ash where it is cool), five tongues of flame on planes through the logs at their own depths (the
-  back ones small and dark red, the front ones white at the foot; each sways, tears and is laid over by a gust on
-  its own beat), and the box's firebrick back and left walls lit by the fire in four steps, darker at the corners;
+  is a fire in a box, `fireBox`, traced along the eye's look: two crossed split logs (angular charred blocks,
+  burning orange along their undersides and cracks) on a grate in a bed of coals that beat slowly (ash where it
+  is cool), one fire standing up off them (`fireShape`: a body narrowing into three tips, licks that travel up it
+  and pieces that come away at the tips; its bands are the same shape again smaller on the same foot, red, orange,
+  yellow and a white heart low in the middle; a darker, wider copy behind it for depth), and the box's firebrick
+  back and left walls bathed in its light in three steps, warm orange near it, darker at the corners;
   the level `lit 0` sets the flames' height and the light, so a fire that is out shows only the glass. It is seen
   through a bore `DOOR_BORE` deep in the door's iron, so the bore's wall cuts it on the low left and the box past the bore's edge is in shadow; the glass's surface goes over it: under a streak or the rim less of the fire comes through;
   the fire's light leaves by the glass, so the door's ring, its bolts and the face round it get little of it), the gauges (domed covers: a dot and an arc over the needle), the terminal's
