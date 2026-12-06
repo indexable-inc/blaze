@@ -46,6 +46,11 @@ pub const DUPLICATE_CLOSE_SOURCE: DUPLICATE_HANDLE_OPTIONS = 1u32;
 ///
 /// replaces windows_sys::Win32::Foundation::DUPLICATE_SAME_ACCESS
 pub const DUPLICATE_SAME_ACCESS: DUPLICATE_HANDLE_OPTIONS = 2u32;
+/// `HANDLE_FLAG_INHERIT` (`0x00000001`, handleapi.h): a child process inherits the handle when
+/// `CreateProcessW` is called with `bInheritHandles = TRUE`.
+///
+/// replaces windows_sys::Win32::Foundation::HANDLE_FLAG_INHERIT
+pub const HANDLE_FLAG_INHERIT: u32 = 1u32;
 
 /// `GENERIC_READ`.
 ///
@@ -394,6 +399,11 @@ unsafe extern "system" {
     ///
     /// replaces windows_sys::Win32::Foundation::LocalFree
     pub fn LocalFree(hmem: HLOCAL) -> HLOCAL;
+    /// `SetHandleInformation` (handleapi.h): sets or clears properties (such as
+    /// [`HANDLE_FLAG_INHERIT`]) on a kernel handle.
+    ///
+    /// replaces windows_sys::Win32::Foundation::SetHandleInformation
+    pub fn SetHandleInformation(hobject: Handle, dwmask: u32, dwflags: u32) -> Bool;
     /// `SetLastError` (errhandlingapi.h): sets the calling thread's last error.
     ///
     /// replaces windows_sys::Win32::Foundation::SetLastError
@@ -443,6 +453,39 @@ pub unsafe fn close_handle(handle: Handle) -> Result<(), WinError> {
     // SAFETY: the caller owns `handle` (this function's contract); the call takes a number and
     // reads no memory of ours.
     unsafe { CloseHandle(handle) }.ok()
+}
+
+/// `SetHandleInformation` for [`HANDLE_FLAG_INHERIT`]: enables or disables child inheritance on
+/// `handle`.
+#[blaze::noalloc]
+#[blaze::nopanic]
+pub fn set_handle_inherit(handle: Handle, inherit: bool) -> Result<(), WinError> {
+    let flags = if inherit { HANDLE_FLAG_INHERIT } else { 0 };
+    // SAFETY: `SetHandleInformation` takes only a kernel handle and integer bitmasks.
+    check_bool(unsafe { SetHandleInformation(handle, HANDLE_FLAG_INHERIT, flags) })
+}
+
+/// Duplicates `source` in the current process with `DUPLICATE_SAME_ACCESS` and `bInheritHandle`
+/// set to `true`, returning an owned inheritable [`super::OwnedHandle`].
+#[blaze::noalloc]
+#[blaze::nopanic]
+pub fn duplicate_inheritable(source: Handle) -> Result<super::OwnedHandle, WinError> {
+    let current = super::threading::get_current_process();
+    let mut dup = Handle::NULL;
+    // SAFETY: `current` is the current-process pseudo-handle, `dup` is a live out `Handle`.
+    check_bool(unsafe {
+        DuplicateHandle(
+            current,
+            source,
+            current,
+            &raw mut dup,
+            0,
+            Bool::TRUE,
+            DUPLICATE_SAME_ACCESS,
+        )
+    })?;
+    // SAFETY: `DuplicateHandle` just created a fresh kernel handle owned uniquely by this caller.
+    Ok(unsafe { super::OwnedHandle::from_raw(dup) })
 }
 
 #[cfg(test)]

@@ -123,13 +123,35 @@ mod net;
 mod linked_types;
 #[cfg(unix)]
 mod process;
+#[cfg(windows)]
+#[path = "process/win_linked.rs"]
+mod win_linked;
 /// A process started linked to its parent: descriptors given, a group of its own, a wait by a
 /// deadline and a kill of the whole group ([`linked::start_linked`]).
 #[cfg(unix)]
 pub use crate::process::linked;
-/// Platform-independent linked-child and channel types on non-Unix targets (one home:
+/// Native Windows linked and detached child processes (`CreateProcessW` + `CreatePipe` +
+/// `JobObject(KILL_ON_JOB_CLOSE)`), sharing the cross-platform value/error types from
+/// `linked_types.rs`.
+#[cfg(windows)]
+pub mod linked {
+    pub use crate::linked_types::{Exit, LinkError, LinkOp, OsError, Waited};
+    pub use crate::win_linked::{LinkedChild, Started};
+    pub mod channel {
+        pub use crate::linked_types::{
+            CHILD_FD, ChannelError, ChannelOp, ChannelReady, Message, PREFIX, PollReady, Read,
+            WakePipe, Write, whole_messages,
+        };
+        pub use crate::win_linked::DeadlinePipe;
+    }
+    pub mod run {
+        pub use crate::linked_types::{Input, Output, ParentDeath, Streams};
+        pub use crate::win_linked::{RunLink, start_detached, start_run};
+    }
+}
+/// Platform-independent linked-child and channel types on non-Unix, non-Windows targets (one home:
 /// `linked_types.rs`).
-#[cfg(not(unix))]
+#[cfg(not(any(unix, windows)))]
 pub mod linked {
     pub use crate::linked_types::{Exit, LinkError, LinkOp, OsError, Waited};
     pub mod channel {

@@ -1308,3 +1308,42 @@ pub fn duplicate_extents(
         )
     })
 }
+
+/// Opens the Windows null device (`NUL`) for reading (`writable = false`) or writing
+/// (`writable = true`), optionally inheritable by child processes.
+#[blaze::noalloc]
+#[blaze::nopanic]
+pub fn open_null_device(writable: bool, inheritable: bool) -> Result<super::OwnedHandle, WinError> {
+    let nul_w: [u16; 4] = [u16::from(b'N'), u16::from(b'U'), u16::from(b'L'), 0];
+    let sa_len = match u32::try_from(size_of::<SECURITY_ATTRIBUTES>()) {
+        Ok(n) => n,
+        Err(_) => return Err(WinError(super::foundation::ERROR_INVALID_PARAMETER)),
+    };
+    let sa = SECURITY_ATTRIBUTES {
+        nLength: sa_len,
+        lpSecurityDescriptor: core::ptr::null_mut(),
+        bInheritHandle: Bool::from(inheritable),
+    };
+    let access = if writable {
+        super::foundation::GENERIC_WRITE
+    } else {
+        super::foundation::GENERIC_READ
+    };
+    // SAFETY: `nul_w` is a NUL-terminated UTF-16 device name and `sa` is live for the call.
+    let handle = unsafe {
+        CreateFileW(
+            nul_w.as_ptr(),
+            access,
+            FILE_SHARE_READ | FILE_SHARE_WRITE,
+            &raw const sa,
+            OPEN_EXISTING,
+            0,
+            Handle::NULL,
+        )
+    };
+    if handle.is_invalid() {
+        return Err(WinError::last());
+    }
+    // SAFETY: `CreateFileW` just returned a newly opened kernel handle uniquely owned here.
+    Ok(unsafe { super::OwnedHandle::from_raw(handle) })
+}

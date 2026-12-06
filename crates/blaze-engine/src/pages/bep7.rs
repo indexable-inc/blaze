@@ -1,27 +1,29 @@
-//! `BEP7` compact Structure-of-Arrays (SoA) stored answer page codec.
+//! `BEP8` compact Structure-of-Arrays (SoA) stored answer page codec.
 //!
-//! Replaces `BEP6` whole-port (Rule 24). Supports two unified wire profiles under `PAGE_MAGIC = b"BEP7"`:
-//! 1. **Compact `TaskTable` SoA mode (`PAGE_FLAG_COMPACT = PAGE_FLAG_TASK_TABLE | PAGE_FLAG_GEN_READS | PAGE_FLAG_CELL_PREFIX16`)**:
-//!    - `names_dict` is EMPTY (`names_count == 0`): 100% elimination of 33-byte `Name` duplication
-//!      across all content & `READERS` pages via global chunked [`TaskTable`] `TaskId(u32)`.
-//!    - Generation-checked `ROWS.reads`: canonically sorted `cell_idx: u32` (4 B/read), dropping
-//!      per-read 32-byte `digest_idx` AND dropping `by_cell` (4 B/read), plus optional sparse
-//!      `bloom_runs: [(read_idx: u16, bloom: u128)]` ONLY for `ModNames`/`ModExports` reads.
-//!    - `CELLS`: 16-byte BLAKE3 digest prefix inline + `moved_at: Gen(u64)` (28 B, zero `ids_dict`
-//!      bloat for cell digests).
-//!    - Contiguous SoA `READERS`: `cell_idx | count | flags | pad[3] | count x TaskId(u32)` (4 B/edge)
-//!      + optional parallel `count x u128` Bloom column ONLY when a cell has Bloom readers.
+//! Replaces `BEP7` whole-port (Rule 24). Supports two unified wire profiles under `PAGE_MAGIC = b"BEP8"`:
+//! 1. **Compact `TaskTable` + global `CellTable` delta-varint mode (`PAGE_FLAG_COMPACT`)**:
+//!    - `names_dict` is EMPTY (`names_count == 0`) AND `cells_dict` is EMPTY (`cells_count == 0`):
+//!      100% elimination of BOTH 33-byte `Name` AND 20-byte `(TaskId, Cell)` per-page duplication
+//!      via global chunked `BEX2` [`TaskTable`] (`TaskId(u32)` + `CellNo(u32)`).
+//!    - Inline `ROWS.defines`: `defs x (cell: [u8; 16], digest_idx: u32)` (20 B, sorted by `Cell`),
+//!      so `StoredRow::defines()` and `define_of()` remain zero-`TaskTable`, zero-alloc, and 8 B
+//!      smaller than `BEP7`.
+//!    - Delta-varint generation-checked `ROWS.reads`: `reads_byte_len: u32` + LEB128 delta-1 varint
+//!      over strictly ascending global `CellNo(u32)` (~1.1–1.5 B/read instead of 24 B/read in `BEP7`!)
+//!      + optional sparse `bloom_runs: [(read_idx: u16, bloom: u128)]`.
+//!    - `CELLS`: global `CellNo(u32)` + 16-byte BLAKE3 digest prefix inline + `moved_at: Gen(u64)` (28 B).
+//!    - Delta-varint SoA `READERS`: `cell_no: u32 | count: u32 | rflags: u8 | pad[3] | ids_byte_len: u32`
+//!      + LEB128 delta-1 varint over strictly ascending global `TaskId(u32)` (~1.1 B/edge) +
+//!      automatic sparse `(reader_idx: u32, bloom: u128)` vs dense `count x u128` `ModBloom` column.
 //! 2. **Self-contained mode (`page_flags == 0`)**:
-//!    - Keeps per-page `names_dict` and full seen digests so standalone `VerifiedPage::open(sealed, page, bits)`
-//!      without a `TaskTable` continues working with zero breakage for existing callers, while
-//!      using the same `BEP7` header, sparse `CAUSES`, and SoA `READERS` (with optional `u128` Blooms).
+//!    - Keeps per-page `names_dict`, `cells_dict`, and full seen digests so standalone
+//!      `VerifiedPage::open(sealed, page, bits)` without a `TaskTable` works with zero breakage.
 //!
 //! Every page is read in place with zero allocations and zero `unsafe`, and two builders of the
 //! same page always emit bit-identical bytes (Rule 25).
 
 use core::alloc::Allocator;
 
-use blaze_drive::cells::Cell;
 use blaze_drive::key::{Key, Kind, Name};
 use blaze_hash::{DigestKey, DigestState, Map, MapOpts, digest_word, fold_part};
 use blaze_id::ContentId;
@@ -41,20 +43,30 @@ pub(super) const IDX: usize = 4;
 
 /// Page header flag: page uses global `TaskTable` `TaskId(u32)` (empty `names_dict`).
 pub const PAGE_FLAG_TASK_TABLE: u8 = 1;
-/// Page header flag: `ROWS.reads` are generation-checked & canonically sorted (`cell_idx: u32`
-/// only, no per-read `digest_idx`, no `by_cell`).
+/// Page header flag: `ROWS.reads` are generation-checked & canonically sorted (no per-read
+/// `digest_idx`, no `by_cell`).
 pub const PAGE_FLAG_GEN_READS: u8 = 2;
 /// Page header flag: `CELLS` stores 16-byte BLAKE3 digest prefix inline (`[u8; 16]`) + `u64` gen.
 pub const PAGE_FLAG_CELL_PREFIX16: u8 = 4;
-/// Combined compact Pillar #4 `BEP7` page flags.
-pub const PAGE_FLAG_COMPACT: u8 = PAGE_FLAG_TASK_TABLE | PAGE_FLAG_GEN_READS | PAGE_FLAG_CELL_PREFIX16;
+/// Page header flag: page uses global `CellNo(u32)` (empty `cells_dict`), inline 20-byte
+/// `ROWS.defines`, and LEB128 delta-1 varint encoding for `ROWS.reads` and `READERS`.
+pub const PAGE_FLAG_GLOBAL_CELLS_DELTA: u8 = 8;
+/// Combined compact `BEP8` page flags.
+pub const PAGE_FLAG_COMPACT: u8 =
+    PAGE_FLAG_TASK_TABLE | PAGE_FLAG_GEN_READS | PAGE_FLAG_CELL_PREFIX16 | PAGE_FLAG_GLOBAL_CELLS_DELTA;
 
 /// Row flag bit 3: row carries trailing `bloom_count: u16 | bloom_count x (read_idx: u16, bloom: u128)`.
 pub(super) const HAS_BLOOMS: u8 = 8;
-/// `READERS` entry flag bit 0: entry carries a parallel `count x u128` Bloom column after `count x u32`.
+/// `READERS` entry flag bit 0: entry carries a dense parallel `count x u128` Bloom column.
 pub(super) const READER_FLAG_BLOOMS: u8 = 1;
-/// Fixed header before a `BEP7` `READERS` entry's SoA columns: `cell_idx u32 | count u32 | flags u8 | pad [3]`.
+/// `READERS` entry flag bit 1: entry carries a sparse `bloom_count: u32 | bloom_count x (reader_idx: u32, bloom: u128)` Bloom column.
+pub(super) const READER_FLAG_SPARSE_BLOOMS: u8 = 2;
+/// Fixed header before a self-contained `READERS` entry's SoA columns: `cell_idx u32 | count u32 | flags u8 | pad [3]`.
 pub(super) const READER_HEAD_V7: usize = IDX + 4 + 1 + 3;
+/// Fixed header before a compact delta-varint `READERS` entry: `cell_no u32 | count u32 | flags u8 | pad [3] | ids_byte_len u32`.
+pub(super) const READER_HEAD_V8_DELTA: usize = READER_HEAD_V7 + 4;
+/// One sparse reader bloom entry: `reader_idx u32 | bloom u128`.
+pub(super) const SPARSE_BLOOM_ENTRY: usize = 4 + 16;
 /// One sparse row bloom run: `read_idx u16 | bloom u128`.
 pub(super) const BLOOM_RUN_V7: usize = 2 + 16;
 /// Truncated BLAKE3 cell digest prefix stored in compact `CELLS` entries.
@@ -63,32 +75,34 @@ pub(super) const CELL_PREFIX_LEN: usize = 16;
 /// Fixed header before the `(n + 1)` start table:
 /// `magic [4] | bits [1] | index [4] | page_flags [1] | names_count [4] | cells_count [4] | ids_count [4] | 8 x count [32]`.
 pub(super) const HEAD_V7: usize = 4 + 1 + 4 + 1 + 4 * 3 + 4 * SECTIONS;
-/// One `cells_dict` entry: `of_id_or_idx u32 | cell [16]`.
+/// One `cells_dict` entry (self-contained mode): `of_idx u32 | cell [16]`.
 pub(super) const DICT_CELL: usize = IDX + CELL;
-/// Fixed prefix of a `BEP7` row (44 bytes):
+/// Fixed prefix of a `BEP8` row (44 bytes):
 /// `name_or_id | key_idx | phase [3] | file_or_id | source_idx | out_idx | serial u64 | findings u32 | flags u8 | defines u32 | reads u32`.
 pub(super) const ROW_FIXED_V7: usize = IDX + IDX + 3 + IDX + IDX + IDX + 8 + 4 + 1 + 4 + 4;
-/// One `BEP7` row define entry: `cell_idx u32 | digest_idx u32`.
+/// One self-contained `BEP8` row define entry: `cell_idx u32 | digest_idx u32`.
 pub(super) const DEFINE_V7: usize = IDX + IDX;
-/// One self-contained `BEP7` row read entry: `cell_idx u32 | digest_idx u32`.
+/// One compact `BEP8` inline row define entry: `cell [16] | digest_idx u32`.
+pub(super) const DEFINE_V8_COMPACT: usize = CELL + IDX;
+/// One self-contained `BEP8` row read entry: `cell_idx u32 | digest_idx u32`.
 pub(super) const READ_V7_FULL: usize = IDX + IDX;
-/// One generation-checked compact `BEP7` row read entry: `cell_idx u32` (canonically sorted).
+/// One fixed generation-checked row read entry (legacy non-delta): `cell_idx u32`.
 pub(super) const READ_V7_GEN: usize = IDX;
-/// One self-contained `BEP7` `CELLS` entry: `cell_idx u32 | digest_idx u32 | gen u64`.
+/// One self-contained `BEP8` `CELLS` entry: `cell_idx u32 | digest_idx u32 | gen u64`.
 pub(super) const CELL_ENTRY_V7_FULL: usize = IDX + IDX + 8;
-/// One compact `BEP7` `CELLS` entry: `cell_idx u32 | digest_prefix [16] | gen u64`.
+/// One compact `BEP8` `CELLS` entry: `cell_no u32 | digest_prefix [16] | gen u64`.
 pub(super) const CELL_ENTRY_V7_COMPACT: usize = IDX + CELL_PREFIX_LEN + 8;
-/// One `BEP7` `OWED_CELLS` entry: `cell_idx u32 | gen u64`.
+/// One `BEP8` `OWED_CELLS` entry: `cell_no_or_idx u32 | gen u64`.
 pub(super) const OWED_CELL_V7: usize = IDX + 8;
-/// One `BEP7` `OWED_TASKS` entry: `name_or_id u32 | phase [3] | source_idx u32 | file_or_id u32`.
+/// One `BEP8` `OWED_TASKS` entry: `name_or_id u32 | phase [3] | source_idx u32 | file_or_id u32`.
 pub(super) const OWED_TASK_V7: usize = IDX + 3 + IDX + IDX;
-/// One `BEP7` `FILES` member entry: `name_or_id u32 | standing u8 | key_idx u32 | phase [3] | source_idx u32`.
+/// One `BEP8` `FILES` member entry: `name_or_id u32 | standing u8 | key_idx u32 | phase [3] | source_idx u32`.
 pub(super) const FILE_MEMBER_V7: usize = IDX + 1 + IDX + 3 + IDX;
-/// Short `BEP7` `CAUSES` entry (`New`, `KeyMoved`, `Owed`, `Inline`): `name_or_id u32 | gen u64 | tag u8`.
+/// Short `BEP8` `CAUSES` entry (`New`, `KeyMoved`, `Owed`, `Inline`): `name_or_id u32 | gen u64 | tag u8`.
 pub(super) const CAUSE_SHORT_V7: usize = IDX + 8 + 1;
-/// Full `BEP7` `CAUSES` entry (`ReadMoved`): short prefix + `cell_idx u32 | was_idx u32 | now_idx u32`.
+/// Full `BEP8` `CAUSES` entry (`ReadMoved`): short prefix + `cell_no_or_idx u32 | was_idx u32 | now_idx u32`.
 pub(super) const CAUSE_READ_MOVED_V7: usize = CAUSE_SHORT_V7 + IDX + IDX + IDX;
-/// One `BEP7` `RECORDS` entry: `name_or_id u32 | key_idx u32`.
+/// One `BEP8` `RECORDS` entry: `name_or_id u32 | key_idx u32`.
 pub(super) const RECORD_V7: usize = IDX + IDX;
 
 #[inline(always)]
@@ -124,6 +138,128 @@ pub fn digest_prefix16(digest: &ContentId) -> [u8; CELL_PREFIX_LEN] {
     digest.0.first_chunk::<CELL_PREFIX_LEN>().copied().unwrap_or([0u8; CELL_PREFIX_LEN])
 }
 
+/// Encodes unsigned `v` as LEB128 into `out` (1 byte for `0..128`, 2 bytes for `128..16384`).
+#[inline(always)]
+pub(super) fn put_varint<A: Allocator>(out: &mut Vec<u8, A>, mut v: u32) {
+    if v < 0x80 {
+        out.push(v.to_le_bytes()[0]);
+        return;
+    }
+    while v >= 0x80 {
+        out.push(v.to_le_bytes()[0] | 0x80);
+        v >>= 7;
+    }
+    out.push(v.to_le_bytes()[0]);
+}
+
+/// Saturating `usize -> u32` without `as` casts.
+#[inline(always)]
+pub(crate) fn sat_u32(n: usize) -> u32 {
+    match u32::try_from(n) {
+        Ok(v) => v,
+        Err(overflow) => {
+            let _ = overflow;
+            u32::MAX
+        }
+    }
+}
+
+/// Saturating `usize -> u16` without `as` casts.
+#[inline(always)]
+pub(crate) fn sat_u16(n: usize) -> u16 {
+    match u16::try_from(n) {
+        Ok(v) => v,
+        Err(overflow) => {
+            let _ = overflow;
+            u16::MAX
+        }
+    }
+}
+
+/// Saturating `usize -> u64` without `as` casts.
+#[inline(always)]
+pub(crate) fn sat_u64(n: usize) -> u64 {
+    match u64::try_from(n) {
+        Ok(v) => v,
+        Err(overflow) => {
+            let _ = overflow;
+            u64::MAX
+        }
+    }
+}
+
+/// Saturating `u32 -> usize` without `as` casts.
+#[inline(always)]
+pub(crate) fn sat_usize(n: u32) -> usize {
+    match usize::try_from(n) {
+        Ok(v) => v,
+        Err(overflow) => {
+            let _ = overflow;
+            usize::MAX
+        }
+    }
+}
+
+/// Checked `usize -> u32`, returning `None` on overflow.
+#[inline(always)]
+pub(crate) fn opt_u32(n: usize) -> Option<u32> {
+    match u32::try_from(n) {
+        Ok(v) => Some(v),
+        Err(overflow) => {
+            let _ = overflow;
+            None
+        }
+    }
+}
+
+/// Decodes one unsigned LEB128 `u32` from `bytes`, advancing the slice. Fast-paths 1-byte deltas.
+#[inline(always)]
+pub(super) fn decode_varint(bytes: &mut &[u8]) -> Option<u32> {
+    let b0 = *bytes.first()?;
+    if b0 < 0x80 {
+        *bytes = bytes.get(1..).unwrap_or(&[]);
+        return Some(u32::from(b0));
+    }
+    decode_varint_slow(bytes)
+}
+
+#[cold]
+#[inline(never)]
+fn decode_varint_slow(bytes: &mut &[u8]) -> Option<u32> {
+    let mut val = 0u32;
+    let mut shift = 0u32;
+    for i in 0..5usize {
+        let b = *bytes.get(i)?;
+        if i == 4 && (b & 0xF0) != 0 {
+            return None;
+        }
+        val |= u32::from(b & 0x7F) << shift;
+        if b < 0x80 {
+            *bytes = bytes.get(i + 1..).unwrap_or(&[]);
+            return Some(val);
+        }
+        shift += 7;
+    }
+    None
+}
+
+/// Encodes a strictly ascending slice of `u32` IDs as LEB128 delta-1 varints into `out`.
+/// Returns `(start, end)` range inside `out`.
+#[inline]
+fn encode_delta_u32<A: Allocator>(ids: &[u32], out: &mut Vec<u8, A>) -> (usize, usize) {
+    let start = out.len();
+    let mut iter = ids.iter().copied();
+    if let Some(mut prev) = iter.next() {
+        put_varint(out, prev);
+        for cur in iter {
+            let delta = cur.saturating_sub(prev).saturating_sub(1);
+            put_varint(out, delta);
+            prev = cur;
+        }
+    }
+    (start, out.len())
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct NameKey(Name);
 
@@ -148,22 +284,6 @@ impl DigestKey for CellKey {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-struct CompactCellKey {
-    of: u32,
-    cell: Cell,
-}
-
-impl DigestKey for CompactCellKey {
-    #[inline(always)]
-    fn digest_word(&self) -> u64 {
-        let (chunks, _) = self.cell.0.as_chunks::<8>();
-        let c0 = chunks.first().copied().map_or(0, u64::from_le_bytes);
-        let c1 = chunks.get(1).copied().map_or(0, u64::from_le_bytes);
-        fold_part(fold_part(u64::from(self.of), c0), c1)
-    }
-}
-
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct IdKey(ContentId);
 
@@ -174,21 +294,19 @@ impl DigestKey for IdKey {
     }
 }
 
-/// Deterministic dictionary builder for `BEP7` pages.
+/// Deterministic dictionary builder for `BEP8` pages.
 ///
+/// - When `tasks` is `Some` (compact `TaskTable` + global `CellTable` mode): BOTH `names` AND
+///   `cells` stay completely EMPTY (`0` bytes on page, zero per-page `name_map`/`cell_map`
+///   allocations!). Only `ids` (`ContentId`s referenced on this page) is built.
 /// - When `tasks` is `None` (self-contained mode): collects unique `Name`, `CellId`, `ContentId`,
 ///   sorts each strictly ascending, and assigns canonical `0..len` indices.
-/// - When `tasks` is `Some` (compact `TaskTable` mode): `names` stays empty (`0` bytes on page!),
-///   `name_idx` returns the task's global `TaskId.0`, and `cells` stores sorted unique
-///   `(TaskId, Cell)` pairs so zero 33-byte `Name`s are ever duplicated on the page!
 pub(super) struct DictBuilder<'r, 't, A: Allocator + Copy> {
     tasks: Option<&'r TaskTable<'t>>,
     names: Vec<Name, A>,
     name_map: Map<NameKey, u32, DigestState, A>,
     cells: Vec<CellId, A>,
     cell_map: Map<CellKey, u32, DigestState, A>,
-    compact_cells: Vec<CompactCellKey, A>,
-    compact_cell_map: Map<CompactCellKey, u32, DigestState, A>,
     ids: Vec<ContentId, A>,
     id_map: Map<IdKey, u32, DigestState, A>,
 }
@@ -201,8 +319,6 @@ impl<'r, 't, A: Allocator + Copy> DictBuilder<'r, 't, A> {
             name_map: Map::new(MapOpts { hasher: DigestState, alloc, capacity: None }),
             cells: Vec::new_in(alloc),
             cell_map: Map::new(MapOpts { hasher: DigestState, alloc, capacity: None }),
-            compact_cells: Vec::new_in(alloc),
-            compact_cell_map: Map::new(MapOpts { hasher: DigestState, alloc, capacity: None }),
             ids: Vec::new_in(alloc),
             id_map: Map::new(MapOpts { hasher: DigestState, alloc, capacity: None }),
         }
@@ -227,9 +343,7 @@ impl<'r, 't, A: Allocator + Copy> DictBuilder<'r, 't, A> {
 
     #[inline]
     pub(super) fn add_cell(&mut self, cell: CellId) {
-        if let Some(tasks) = self.tasks {
-            let of = tasks.id_of(cell.of).map_or(0, |id| id.0);
-            self.add_compact_cell(of, cell.cell);
+        if self.tasks.is_some() {
             return;
         }
         self.add_name(cell.of);
@@ -237,15 +351,6 @@ impl<'r, 't, A: Allocator + Copy> DictBuilder<'r, 't, A> {
         if self.cell_map.get(&key).is_none() {
             self.cell_map.insert(key, 0);
             self.cells.push(cell);
-        }
-    }
-
-    #[inline]
-    pub(super) fn add_compact_cell(&mut self, of_task_id: u32, cell: Cell) {
-        let key = CompactCellKey { of: of_task_id, cell };
-        if self.compact_cell_map.get(&key).is_none() {
-            self.compact_cell_map.insert(key, 0);
-            self.compact_cells.push(key);
         }
     }
 
@@ -259,12 +364,7 @@ impl<'r, 't, A: Allocator + Copy> DictBuilder<'r, 't, A> {
     }
 
     pub(super) fn finalize(&mut self) {
-        if self.tasks.is_some() {
-            self.compact_cells.sort_unstable();
-            for (i, &c) in self.compact_cells.iter().enumerate() {
-                self.compact_cell_map.insert(c, u32::try_from(i).unwrap_or(u32::MAX));
-            }
-        } else {
+        if self.tasks.is_none() {
             self.names.sort_unstable();
             for (i, &n) in self.names.iter().enumerate() {
                 self.name_map.insert(NameKey(n), u32::try_from(i).unwrap_or(u32::MAX));
@@ -285,11 +385,7 @@ impl<'r, 't, A: Allocator + Copy> DictBuilder<'r, 't, A> {
     }
 
     pub(super) fn cells_len(&self) -> usize {
-        if self.tasks.is_some() {
-            self.compact_cells.len()
-        } else {
-            self.cells.len()
-        }
+        self.cells.len()
     }
 
     pub(super) fn ids_len(&self) -> usize {
@@ -307,20 +403,9 @@ impl<'r, 't, A: Allocator + Copy> DictBuilder<'r, 't, A> {
     #[inline]
     pub(super) fn cell_idx(&self, cell: &CellId) -> u32 {
         match self.tasks {
-            Some(tasks) => {
-                let of = tasks.id_of(cell.of).map_or(0, |id| id.0);
-                self.compact_cell_idx(of, cell.cell)
-            }
+            Some(tasks) => tasks.cell_no_of(cell).map_or(0, |cno| cno.0),
             None => self.cell_map.get(&CellKey(*cell)).copied().unwrap_or(0),
         }
-    }
-
-    #[inline]
-    pub(super) fn compact_cell_idx(&self, of_task_id: u32, cell: Cell) -> u32 {
-        self.compact_cell_map
-            .get(&CompactCellKey { of: of_task_id, cell })
-            .copied()
-            .unwrap_or(0)
     }
 
     #[inline]
@@ -329,12 +414,7 @@ impl<'r, 't, A: Allocator + Copy> DictBuilder<'r, 't, A> {
     }
 
     pub(super) fn write_dicts(&self, out: &mut SVec<'_, u8>) {
-        if self.tasks.is_some() {
-            for c in self.compact_cells.iter() {
-                out.extend_from_slice(&c.of.to_le_bytes());
-                out.extend_from_slice(&c.cell.0);
-            }
-        } else {
+        if self.tasks.is_none() {
             for &n in self.names.iter() {
                 put_name(out, n);
             }
@@ -349,7 +429,7 @@ impl<'r, 't, A: Allocator + Copy> DictBuilder<'r, 't, A> {
     }
 }
 
-/// Byte offset where the first section entry begins in a `BEP7` page.
+/// Byte offset where the first section entry begins in a `BEP8` page.
 pub(super) fn body_start_v7(entries: usize, names: usize, cells: usize, ids: usize) -> Option<usize> {
     let starts = entries.checked_add(1)?.checked_mul(IDX)?;
     let n_bytes = names.checked_mul(NAME)?;
@@ -389,10 +469,38 @@ pub(super) fn row_len_v7(
 }
 
 #[inline]
+pub(super) fn row_len_v8_compact(defines: usize, reads_varint_bytes: usize, bloom_runs: usize) -> usize {
+    let bloom_bytes = if bloom_runs > 0 {
+        2usize.saturating_add(BLOOM_RUN_V7.saturating_mul(bloom_runs))
+    } else {
+        0
+    };
+    ROW_FIXED_V7
+        .saturating_add(DEFINE_V8_COMPACT.saturating_mul(defines))
+        .saturating_add(4)
+        .saturating_add(reads_varint_bytes)
+        .saturating_add(bloom_bytes)
+}
+
+#[inline]
 pub(super) fn readers_len_v7(count: usize, has_blooms: bool) -> usize {
     let ids = IDX.saturating_mul(count);
     let blooms = if has_blooms { 16usize.saturating_mul(count) } else { 0 };
     READER_HEAD_V7.saturating_add(ids).saturating_add(blooms)
+}
+
+#[inline]
+pub(super) fn readers_bloom_layout(count: usize, non_all_blooms: usize) -> (u8, usize) {
+    if non_all_blooms == 0 {
+        return (0, 0);
+    }
+    let sparse_bytes = 4usize.saturating_add(non_all_blooms.saturating_mul(SPARSE_BLOOM_ENTRY));
+    let dense_bytes = count.saturating_mul(16);
+    if sparse_bytes < dense_bytes {
+        (READER_FLAG_SPARSE_BLOOMS, sparse_bytes)
+    } else {
+        (READER_FLAG_BLOOMS, dense_bytes)
+    }
 }
 
 #[inline]
@@ -428,12 +536,14 @@ pub(super) fn put_idx(out: &mut SVec<'_, u8>, idx: u32) {
     out.extend_from_slice(&idx.to_le_bytes());
 }
 
-/// Borrowed view over row-level `ModBloom` masks during either whole-answer encoding (`Full`) or
-/// incremental `PageJob` merging (`Delta`), avoiding intermediate map conversions.
+/// Borrowed view over row-level `ModBloom` masks during either whole-answer encoding (`ByReader` /
+/// `Full`) or incremental `PageJob` merging (`Delta`), avoiding O(|edges| log |blooms|) B-tree probes.
 #[derive(Clone, Copy)]
 pub(super) enum RowBlooms<'r, 'm> {
     None,
-    Full(&'r SMap<'m, (CellId, Name), ModBloom>),
+    /// Pre-sorted `(reader, cell, bloom)` slice built once per whole-answer encode so each row
+    /// probes ONCE via binary search instead of once per read edge.
+    ByReader(&'r [(Name, CellId, ModBloom)]),
     Delta(&'r SMap<'m, (CellId, Name), Option<ModBloom>>),
 }
 
@@ -442,16 +552,35 @@ impl<'r, 'm> RowBlooms<'r, 'm> {
     pub(super) fn is_empty(self) -> bool {
         match self {
             Self::None => true,
-            Self::Full(m) => m.is_empty(),
+            Self::ByReader(s) => s.is_empty(),
             Self::Delta(m) => m.is_empty(),
         }
+    }
+
+    /// Returns the subslice of `(reader, cell, bloom)` entries for `reader` when `ByReader` is
+    /// active, or `None` if `reader` has zero blooms (O(log B) once per row!).
+    #[inline]
+    pub(super) fn slice_for_reader(self, reader: Name) -> Option<&'r [(Name, CellId, ModBloom)]> {
+        let Self::ByReader(s) = self else { return None };
+        let start = s.partition_point(|&(r, _, _)| r < reader);
+        let mut end = start;
+        while s.get(end).is_some_and(|&(r, _, _)| r == reader) {
+            end += 1;
+        }
+        (end > start).then(|| s.get(start..end).unwrap_or(&[]))
     }
 
     #[inline]
     pub(super) fn get(self, id: CellId, reader: Name) -> Option<ModBloom> {
         match self {
             Self::None => None,
-            Self::Full(m) => m.get(&(id, reader)).copied(),
+            Self::ByReader(_) => {
+                let slice = self.slice_for_reader(reader)?;
+                slice
+                    .binary_search_by_key(&id, |&(_, cid, _)| cid)
+                    .ok()
+                    .and_then(|i| slice.get(i).map(|&(_, _, b)| b))
+            }
             Self::Delta(m) => m.get(&(id, reader)).copied().flatten(),
         }
     }
@@ -471,156 +600,28 @@ pub(super) fn count_row_blooms(name: Name, row: &Row<'_>, blooms: RowBlooms<'_, 
     count
 }
 
-pub(super) fn collect_row_v7<A: Allocator + Copy>(
-    name: Name,
-    row: &Row<'_>,
-    indexed: bool,
-    gen_reads: bool,
-    blooms: RowBlooms<'_, '_>,
-    dicts: &mut DictBuilder<'_, '_, A>,
-) -> usize {
-    dicts.add_name(name);
-    dicts.add_id(row.key.0);
-    dicts.add_name(row.file);
-    dicts.add_id(row.source);
-    dicts.add_id(row.out);
-    for &(cell, digest) in row.defines.iter() {
-        dicts.add_cell(CellId { of: name, cell });
-        dicts.add_id(digest);
-    }
-    for &(id, digest) in row.reads.iter() {
-        dicts.add_cell(id);
-        if !gen_reads {
-            dicts.add_id(digest);
-        }
-    }
-    let bloom_runs = count_row_blooms(name, row, blooms);
-    row_len_v7(row.defines.len(), row.reads.len(), indexed && !gen_reads, gen_reads, bloom_runs)
+/// Pre-encoded scratch payload produced during Pass 1 (`collect_entry_v8`) for delta-varint
+/// `ROWS` and `READERS` entries so Pass 2 (`write_entry_v8`) copies them in one `memcpy` with
+/// zero re-sorting, zero duplicate `TaskTable` lookups, and zero double varint encoding.
+#[derive(Clone, Copy)]
+enum PreEncoded {
+    None,
+    RowReads {
+        varint_start: usize,
+        varint_end: usize,
+        bloom_start: usize,
+        bloom_count: u16,
+    },
+    Readers {
+        varint_start: usize,
+        varint_end: usize,
+        rflags: u8,
+        bloom_start: usize,
+        bloom_end: usize,
+    },
 }
 
-#[expect(clippy::too_many_arguments, reason = "BEP7 row encoder: each argument one encoding parameter or scratch")]
-pub(super) fn write_row_v7<A: Allocator + Copy>(
-    out: &mut SVec<'_, u8>,
-    name: Name,
-    row: &Row<'_>,
-    indexed: bool,
-    gen_reads: bool,
-    blooms: RowBlooms<'_, '_>,
-    dicts: &DictBuilder<'_, '_, A>,
-    scratch: A,
-) {
-    let bloom_runs_count = count_row_blooms(name, row, blooms);
-    let eff_indexed = indexed && !gen_reads;
-    put_idx(out, dicts.name_idx(name));
-    put_idx(out, dicts.id_idx(&row.key.0));
-    put_phase(out, row.phase);
-    put_idx(out, dicts.name_idx(row.file));
-    put_idx(out, dicts.id_idx(&row.source));
-    put_idx(out, dicts.id_idx(&row.out));
-    out.extend_from_slice(&row.serial.0.to_le_bytes());
-    out.extend_from_slice(&row.findings.to_le_bytes());
-    let flags = u8::from(row.inline) * INLINE
-        | u8::from(row.failed) * FAILED
-        | u8::from(eff_indexed) * INDEXED
-        | u8::from(bloom_runs_count > 0) * HAS_BLOOMS;
-    out.push(flags);
-    put_u32(out, row.defines.len());
-    put_u32(out, row.reads.len());
-    for &(cell, digest) in row.defines.iter() {
-        put_idx(out, dicts.cell_idx(&CellId { of: name, cell }));
-        put_idx(out, dicts.id_idx(&digest));
-    }
-    if gen_reads {
-        // Canonically sort reads strictly ascending by `cell_idx: u32` (zero `digest_idx`,
-        // zero `by_cell`!) and attach sparse `bloom_runs` at the sorted indices.
-        let mut sorted: Vec<(u32, Option<ModBloom>), A> = Vec::with_capacity_in(row.reads.len(), scratch);
-        for &(id, _) in row.reads.iter() {
-            let bloom = blooms.get(id, name);
-            sorted.push((dicts.cell_idx(&id), bloom));
-        }
-        sorted.sort_unstable_by_key(|&(cidx, _)| cidx);
-        for &(cidx, _) in sorted.iter() {
-            put_idx(out, cidx);
-        }
-        if bloom_runs_count > 0 {
-            let bc_u16 = u16::try_from(bloom_runs_count).unwrap_or(u16::MAX);
-            out.extend_from_slice(&bc_u16.to_le_bytes());
-            for (idx, &(_, bloom)) in sorted.iter().enumerate() {
-                if let Some(b) = bloom
-                    && let Ok(idx_u16) = u16::try_from(idx)
-                {
-                    out.extend_from_slice(&idx_u16.to_le_bytes());
-                    out.extend_from_slice(&b.0.to_le_bytes());
-                }
-            }
-        }
-    } else {
-        for &(id, digest) in row.reads.iter() {
-            put_idx(out, dicts.cell_idx(&id));
-            put_idx(out, dicts.id_idx(&digest));
-        }
-        if eff_indexed {
-            for at in row.by_cell.iter() {
-                out.extend_from_slice(&at.to_le_bytes());
-            }
-        }
-        if bloom_runs_count > 0 {
-            let bc_u16 = u16::try_from(bloom_runs_count).unwrap_or(u16::MAX);
-            out.extend_from_slice(&bc_u16.to_le_bytes());
-            for (idx, &(id, _)) in row.reads.iter().enumerate() {
-                if let Some(b) = blooms.get(id, name)
-                    && let Ok(idx_u16) = u16::try_from(idx)
-                {
-                    out.extend_from_slice(&idx_u16.to_le_bytes());
-                    out.extend_from_slice(&b.0.to_le_bytes());
-                }
-            }
-        }
-    }
-}
-
-pub(super) fn collect_cause_v7<A: Allocator + Copy>(
-    name: Name,
-    cause: Cause,
-    dicts: &mut DictBuilder<'_, '_, A>,
-) -> usize {
-    dicts.add_name(name);
-    if let Cause::ReadMoved { read, was, now } = cause {
-        dicts.add_cell(read);
-        dicts.add_id(was);
-        dicts.add_id(now);
-    }
-    cause_len_v7(cause)
-}
-
-pub(super) fn write_cause_v7<A: Allocator + Copy>(
-    out: &mut SVec<'_, u8>,
-    name: Name,
-    serial: Gen,
-    cause: Cause,
-    dicts: &DictBuilder<'_, '_, A>,
-) {
-    put_idx(out, dicts.name_idx(name));
-    out.extend_from_slice(&serial.0.to_le_bytes());
-    match cause {
-        Cause::New => out.push(0),
-        Cause::KeyMoved => out.push(1),
-        Cause::ReadMoved { read, was, now } => {
-            out.push(2);
-            put_idx(out, dicts.cell_idx(&read));
-            put_idx(out, dicts.id_idx(&was));
-            put_idx(out, dicts.id_idx(&now));
-        }
-        Cause::Owed => out.push(3),
-        Cause::Inline => out.push(4),
-    }
-}
-
-/// Source of one section entry when encoding, merging, or re-paging into a `BEP7` page.
-///
-/// Borrowed variants (`RowRef`, `CellVal`, `OwedCellVal`, `OwedTaskVal`, `CauseVal`, `RecordVal`,
-/// `ReadersNames`) eliminate intermediate per-entry flat `SVec<u8>` heap allocations on the main
-/// thread so `PageJob::run_in` performs 100% of serialization in parallel inside worker scratch.
+/// Source of one section entry when encoding, merging, or re-paging into a `BEP8` page.
 #[derive(Clone, Copy)]
 pub(super) enum EntrySource<'p, 'm> {
     /// Directly borrowed `Row` (zero flat staging buffer).
@@ -670,7 +671,7 @@ pub(super) enum EntrySource<'p, 'm> {
         ids: &'p [TaskId],
         blooms: Option<&'p [ModBloom]>,
     },
-    /// Existing `BEP7` entry borrowed zero-copy from a previous `VerifiedPage`.
+    /// Existing `BEP8` entry borrowed zero-copy from a previous `VerifiedPage`.
     Existing {
         dicts: PageDicts<'p>,
         page_flags: u8,
@@ -688,38 +689,356 @@ impl<'p, 'm> EntrySource<'p, 'm> {
     }
 }
 
-/// Intern every dictionary reference in `src` and return its exact `BEP7` encoded byte length.
-pub(super) fn collect_entry_v7<A: Allocator + Copy>(
+#[expect(clippy::too_many_arguments, reason = "pre-encode scratch buffers passed as refs to stay zero-stored-alloc")]
+fn pre_encode_compact_row<A: Allocator + Copy>(
+    name: Name,
+    row: &Row<'_>,
+    blooms: RowBlooms<'_, '_>,
+    tasks: &TaskTable<'_>,
+    varint_arena: &mut Vec<u8, A>,
+    bloom_arena: &mut Vec<u8, A>,
+    u32_buf: &mut Vec<u32, A>,
+    pair_buf: &mut Vec<(u32, Option<ModBloom>), A>,
+) -> (usize, PreEncoded) {
+    let reader_slice = match blooms {
+        RowBlooms::ByReader(_) => blooms.slice_for_reader(name),
+        _ => None,
+    };
+    let has_any_bloom = match blooms {
+        RowBlooms::None => false,
+        RowBlooms::ByReader(_) => reader_slice.is_some(),
+        RowBlooms::Delta(m) => !m.is_empty(),
+    };
+    let mut last_of: Option<(Name, TaskId)> = None;
+    let mut lookup_cno = |cid: &CellId| -> u32 {
+        let of = match last_of {
+            Some((pn, ptid)) if pn == cid.of => ptid,
+            _ => match tasks.id_of(cid.of) {
+                Some(tid) => {
+                    last_of = Some((cid.of, tid));
+                    tid
+                }
+                None => return 0,
+            },
+        };
+        tasks.cell_no_of_parts(of, cid.cell).map_or(0, |c| c.0)
+    };
+    let (v_start, v_end, b_start, b_count) = if !has_any_bloom {
+        u32_buf.clear();
+        u32_buf.reserve(row.reads.len());
+        let mut sorted = true;
+        let mut prev = 0u32;
+        for (i, &(cid, _)) in row.reads.iter().enumerate() {
+            let cno = lookup_cno(&cid);
+            if i > 0 && cno < prev {
+                sorted = false;
+            }
+            prev = cno;
+            u32_buf.push(cno);
+        }
+        if !sorted {
+            u32_buf.sort_unstable();
+        }
+        let (vs, ve) = encode_delta_u32(u32_buf, varint_arena);
+        (vs, ve, 0usize, 0u16)
+    } else {
+        pair_buf.clear();
+        pair_buf.reserve(row.reads.len());
+        let mut bc = 0usize;
+        let mut sorted = true;
+        let mut prev = 0u32;
+        for (i, &(cid, _)) in row.reads.iter().enumerate() {
+            let cno = lookup_cno(&cid);
+            if i > 0 && cno < prev {
+                sorted = false;
+            }
+            prev = cno;
+            let b = match reader_slice {
+                Some(rs) => rs
+                    .binary_search_by_key(&cid, |&(_, c, _)| c)
+                    .ok()
+                    .and_then(|idx| rs.get(idx).map(|&(_, _, bm)| bm)),
+                None => blooms.get(cid, name),
+            };
+            if b.is_some() {
+                bc = bc.saturating_add(1);
+            }
+            pair_buf.push((cno, b));
+        }
+        if !sorted {
+            pair_buf.sort_unstable_by_key(|&(cno, _)| cno);
+        }
+        let vs = varint_arena.len();
+        let mut prev_opt: Option<u32> = None;
+        for &(cno, _) in pair_buf.iter() {
+            match prev_opt {
+                None => put_varint(varint_arena, cno),
+                Some(prev) => put_varint(varint_arena, cno.saturating_sub(prev).saturating_sub(1)),
+            }
+            prev_opt = Some(cno);
+        }
+        let ve = varint_arena.len();
+        if bc == 0 {
+            (vs, ve, 0usize, 0u16)
+        } else {
+            let bs = bloom_arena.len();
+            let mut emitted = 0u16;
+            for (idx, &(_, b)) in pair_buf.iter().enumerate() {
+                if let Some(bloom) = b {
+                    match u16::try_from(idx) {
+                        Ok(idx_u16) => {
+                            bloom_arena.extend_from_slice(&idx_u16.to_le_bytes());
+                            bloom_arena.extend_from_slice(&bloom.0.to_le_bytes());
+                            emitted = emitted.saturating_add(1);
+                        }
+                        Err(overflow) => {
+                            let _ = overflow;
+                        }
+                    }
+                }
+            }
+            (vs, ve, bs, emitted)
+        }
+    };
+    let len = row_len_v8_compact(row.defines.len(), v_end - v_start, usize::from(b_count));
+    (
+        len,
+        PreEncoded::RowReads {
+            varint_start: v_start,
+            varint_end: v_end,
+            bloom_start: b_start,
+            bloom_count: b_count,
+        },
+    )
+}
+
+#[expect(clippy::too_many_arguments, reason = "pre-encode scratch buffers passed as refs to stay zero-stored-alloc")]
+fn pre_encode_compact_readers_names<A: Allocator + Copy>(
+    names: &[Name],
+    blooms: Option<&[ModBloom]>,
+    tasks: &TaskTable<'_>,
+    varint_arena: &mut Vec<u8, A>,
+    bloom_arena: &mut Vec<u8, A>,
+    u32_buf: &mut Vec<u32, A>,
+    pair_buf: &mut Vec<(u32, Option<ModBloom>), A>,
+) -> (usize, PreEncoded) {
+    let count = names.len();
+    let (v_start, v_end, rflags, b_start, b_end) = match blooms {
+        None => {
+            u32_buf.clear();
+            u32_buf.reserve(count);
+            let mut sorted = true;
+            let mut prev = 0u32;
+            for (i, &name) in names.iter().enumerate() {
+                let tid = tasks.id_of(name).map_or(0, |id| id.0);
+                if i > 0 && tid < prev {
+                    sorted = false;
+                }
+                prev = tid;
+                u32_buf.push(tid);
+            }
+            if !sorted {
+                u32_buf.sort_unstable();
+            }
+            let (vs, ve) = encode_delta_u32(u32_buf, varint_arena);
+            (vs, ve, 0u8, 0usize, 0usize)
+        }
+        Some(bs) => {
+            pair_buf.clear();
+            pair_buf.reserve(count);
+            let mut non_all = 0usize;
+            let mut sorted = true;
+            let mut prev = 0u32;
+            for (i, &name) in names.iter().enumerate() {
+                let tid = tasks.id_of(name).map_or(0, |id| id.0);
+                if i > 0 && tid < prev {
+                    sorted = false;
+                }
+                prev = tid;
+                let b = bs.get(i).copied().unwrap_or(ModBloom::ALL);
+                let opt = if b != ModBloom::ALL {
+                    non_all = non_all.saturating_add(1);
+                    Some(b)
+                } else {
+                    None
+                };
+                pair_buf.push((tid, opt));
+            }
+            if !sorted {
+                pair_buf.sort_unstable_by_key(|&(tid, _)| tid);
+            }
+            let vs = varint_arena.len();
+            let mut prev_opt: Option<u32> = None;
+            for &(tid, _) in pair_buf.iter() {
+                match prev_opt {
+                    None => put_varint(varint_arena, tid),
+                    Some(prev) => put_varint(varint_arena, tid.saturating_sub(prev).saturating_sub(1)),
+                }
+                prev_opt = Some(tid);
+            }
+            let ve = varint_arena.len();
+            let (rflags, _) = readers_bloom_layout(count, non_all);
+            let bs_off = bloom_arena.len();
+            if rflags == READER_FLAG_SPARSE_BLOOMS {
+                bloom_arena.extend_from_slice(&sat_u32(non_all).to_le_bytes());
+                for (i, &(_, b_opt)) in pair_buf.iter().enumerate() {
+                    if let Some(b) = b_opt {
+                        bloom_arena.extend_from_slice(&sat_u32(i).to_le_bytes());
+                        bloom_arena.extend_from_slice(&b.0.to_le_bytes());
+                    }
+                }
+            } else if rflags == READER_FLAG_BLOOMS {
+                for &(_, b_opt) in pair_buf.iter() {
+                    let b = b_opt.unwrap_or(ModBloom::ALL);
+                    bloom_arena.extend_from_slice(&b.0.to_le_bytes());
+                }
+            }
+            (vs, ve, rflags, bs_off, bloom_arena.len())
+        }
+    };
+    let len = READER_HEAD_V8_DELTA
+        .saturating_add(v_end - v_start)
+        .saturating_add(b_end - b_start);
+    (
+        len,
+        PreEncoded::Readers {
+            varint_start: v_start,
+            varint_end: v_end,
+            rflags,
+            bloom_start: b_start,
+            bloom_end: b_end,
+        },
+    )
+}
+
+fn pre_encode_compact_readers_ids<A: Allocator + Copy>(
+    ids: &[TaskId],
+    blooms: Option<&[ModBloom]>,
+    varint_arena: &mut Vec<u8, A>,
+    bloom_arena: &mut Vec<u8, A>,
+) -> (usize, PreEncoded) {
+    let count = ids.len();
+    let vs = varint_arena.len();
+    let mut prev_opt: Option<u32> = None;
+    for &tid in ids.iter() {
+        match prev_opt {
+            None => put_varint(varint_arena, tid.0),
+            Some(prev) => put_varint(varint_arena, tid.0.saturating_sub(prev).saturating_sub(1)),
+        }
+        prev_opt = Some(tid.0);
+    }
+    let ve = varint_arena.len();
+    let (rflags, b_start, b_end) = match blooms {
+        None => (0u8, 0usize, 0usize),
+        Some(bs) => {
+            let non_all = bs.iter().filter(|&&b| b != ModBloom::ALL).count();
+            let (rf, _) = readers_bloom_layout(count, non_all);
+            let bs_off = bloom_arena.len();
+            if rf == READER_FLAG_SPARSE_BLOOMS {
+                bloom_arena.extend_from_slice(&sat_u32(non_all).to_le_bytes());
+                for (i, &b) in bs.iter().enumerate() {
+                    if b != ModBloom::ALL {
+                        bloom_arena.extend_from_slice(&sat_u32(i).to_le_bytes());
+                        bloom_arena.extend_from_slice(&b.0.to_le_bytes());
+                    }
+                }
+            } else if rf == READER_FLAG_BLOOMS {
+                for &b in bs.iter() {
+                    bloom_arena.extend_from_slice(&b.0.to_le_bytes());
+                }
+            }
+            (rf, bs_off, bloom_arena.len())
+        }
+    };
+    let len = READER_HEAD_V8_DELTA
+        .saturating_add(ve - vs)
+        .saturating_add(b_end - b_start);
+    (
+        len,
+        PreEncoded::Readers {
+            varint_start: vs,
+            varint_end: ve,
+            rflags,
+            bloom_start: b_start,
+            bloom_end: b_end,
+        },
+    )
+}
+
+/// Intern every dictionary reference in `src` and return `(exact_encoded_len, PreEncoded)`.
+#[expect(clippy::too_many_arguments, reason = "BEP8 Pass 1 collector takes scratch buffers by ref to avoid stored-alloc structs")]
+fn collect_entry_v8<A: Allocator + Copy>(
     section: usize,
     src: EntrySource<'_, '_>,
     page_flags: u8,
+    tasks: Option<&TaskTable<'_>>,
     dicts: &mut DictBuilder<'_, '_, A>,
-) -> usize {
+    varint_arena: &mut Vec<u8, A>,
+    bloom_arena: &mut Vec<u8, A>,
+    u32_buf: &mut Vec<u32, A>,
+    pair_buf: &mut Vec<(u32, Option<ModBloom>), A>,
+) -> (usize, PreEncoded) {
+    let global_delta = (page_flags & PAGE_FLAG_GLOBAL_CELLS_DELTA) != 0;
     let gen_reads = (page_flags & PAGE_FLAG_GEN_READS) != 0;
     let cell_prefix16 = (page_flags & PAGE_FLAG_CELL_PREFIX16) != 0;
     match src {
         EntrySource::RowRef { name, row, blooms } => {
+            dicts.add_name(name);
+            dicts.add_id(row.key.0);
+            dicts.add_name(row.file);
+            dicts.add_id(row.source);
+            dicts.add_id(row.out);
+            for &(cell, digest) in row.defines.iter() {
+                if !global_delta {
+                    dicts.add_cell(CellId { of: name, cell });
+                }
+                dicts.add_id(digest);
+            }
+            if global_delta
+                && let Some(t) = tasks
+            {
+                return pre_encode_compact_row(
+                    name,
+                    row,
+                    blooms,
+                    t,
+                    varint_arena,
+                    bloom_arena,
+                    u32_buf,
+                    pair_buf,
+                );
+            }
+            for &(id, digest) in row.reads.iter() {
+                dicts.add_cell(id);
+                if !gen_reads {
+                    dicts.add_id(digest);
+                }
+            }
+            let bloom_runs = count_row_blooms(name, row, blooms);
             let indexed = super::row_is_indexed(row);
-            collect_row_v7(name, row, indexed, gen_reads, blooms, dicts)
+            (
+                row_len_v7(row.defines.len(), row.reads.len(), indexed && !gen_reads, gen_reads, bloom_runs),
+                PreEncoded::None,
+            )
         }
         EntrySource::CellVal { id, digest, .. } => {
             dicts.add_cell(id);
             if cell_prefix16 {
-                CELL_ENTRY_V7_COMPACT
+                (CELL_ENTRY_V7_COMPACT, PreEncoded::None)
             } else {
                 dicts.add_id(digest);
-                CELL_ENTRY_V7_FULL
+                (CELL_ENTRY_V7_FULL, PreEncoded::None)
             }
         }
         EntrySource::OwedCellVal { id, .. } => {
             dicts.add_cell(id);
-            OWED_CELL_V7
+            (OWED_CELL_V7, PreEncoded::None)
         }
         EntrySource::OwedTaskVal { planned } => {
             dicts.add_name(planned.name);
             dicts.add_id(planned.source);
             dicts.add_name(planned.file);
-            OWED_TASK_V7
+            (OWED_TASK_V7, PreEncoded::None)
         }
         EntrySource::FileFlat(b) => {
             dicts.add_name(view::name(b));
@@ -733,48 +1052,106 @@ pub(super) fn collect_entry_v7<A: Allocator + Copy>(
                     dicts.add_id(view::id(m.get(NAME + 1 + ID + 3..).unwrap_or(&[])));
                 }
             }
-            IDX + 4 + count * FILE_MEMBER_V7
+            (IDX + 4 + count * FILE_MEMBER_V7, PreEncoded::None)
         }
-        EntrySource::CauseVal { name, cause, .. } => collect_cause_v7(name, cause, dicts),
+        EntrySource::CauseVal { name, cause, .. } => {
+            dicts.add_name(name);
+            if let Cause::ReadMoved { read, was, now } = cause {
+                dicts.add_cell(read);
+                dicts.add_id(was);
+                dicts.add_id(now);
+            }
+            (cause_len_v7(cause), PreEncoded::None)
+        }
         EntrySource::RecordVal { name, key } => {
             dicts.add_name(name);
             dicts.add_id(key.0);
-            RECORD_V7
+            (RECORD_V7, PreEncoded::None)
         }
         EntrySource::ReadersNames { id, names, blooms } => {
+            if global_delta
+                && let Some(t) = tasks
+            {
+                return pre_encode_compact_readers_names(
+                    names,
+                    blooms,
+                    t,
+                    varint_arena,
+                    bloom_arena,
+                    u32_buf,
+                    pair_buf,
+                );
+            }
             dicts.add_cell(id);
             for &name in names.iter() {
                 dicts.add_name(name);
             }
-            readers_len_v7(names.len(), blooms.is_some())
+            (readers_len_v7(names.len(), blooms.is_some()), PreEncoded::None)
         }
         EntrySource::ReadersIds { id, ids, blooms } => {
+            if global_delta {
+                return pre_encode_compact_readers_ids(ids, blooms, varint_arena, bloom_arena);
+            }
             dicts.add_cell(id);
-            readers_len_v7(ids.len(), blooms.is_some())
+            (readers_len_v7(ids.len(), blooms.is_some()), PreEncoded::None)
         }
         EntrySource::Existing { dicts: old, page_flags: old_flags, bytes: b } => {
-            collect_existing_entry(section, old, old_flags, b, page_flags, dicts)
+            (collect_existing_entry(section, old, old_flags, b, page_flags, dicts), PreEncoded::None)
         }
     }
 }
 
-/// Encode `src` into `out` using finalized `dicts`. For `RECORDS`, returns `(Name, Key)` (when
-/// `tasks` is `Some` or self-contained `Name` is known).
-pub(super) fn write_entry_v7<A: Allocator + Copy>(
+#[expect(clippy::too_many_arguments, reason = "BEP8 entry writer: section, source, pre-encoded handle, dicts, and output")]
+fn write_entry_v8<A: Allocator + Copy>(
     section: usize,
     src: EntrySource<'_, '_>,
+    pre: PreEncoded,
     page_flags: u8,
     dicts: &DictBuilder<'_, '_, A>,
     tasks: Option<&TaskTable<'_>>,
+    varint_arena: &[u8],
+    bloom_arena: &[u8],
     out: &mut SVec<'_, u8>,
     scratch: A,
 ) -> Option<(Name, Key)> {
+    let global_delta = (page_flags & PAGE_FLAG_GLOBAL_CELLS_DELTA) != 0;
     let gen_reads = (page_flags & PAGE_FLAG_GEN_READS) != 0;
     let cell_prefix16 = (page_flags & PAGE_FLAG_CELL_PREFIX16) != 0;
     match src {
         EntrySource::RowRef { name, row, blooms } => {
+            if global_delta
+                && let PreEncoded::RowReads { varint_start, varint_end, bloom_start, bloom_count } = pre
+            {
+                put_idx(out, dicts.name_idx(name));
+                put_idx(out, dicts.id_idx(&row.key.0));
+                put_phase(out, row.phase);
+                put_idx(out, dicts.name_idx(row.file));
+                put_idx(out, dicts.id_idx(&row.source));
+                put_idx(out, dicts.id_idx(&row.out));
+                out.extend_from_slice(&row.serial.0.to_le_bytes());
+                out.extend_from_slice(&row.findings.to_le_bytes());
+                let flags = u8::from(row.inline) * INLINE
+                    | u8::from(row.failed) * FAILED
+                    | u8::from(bloom_count > 0) * HAS_BLOOMS;
+                out.push(flags);
+                put_u32(out, row.defines.len());
+                put_u32(out, row.reads.len());
+                for &(cell, digest) in row.defines.iter() {
+                    out.extend_from_slice(&cell.0);
+                    put_idx(out, dicts.id_idx(&digest));
+                }
+                let vslice = varint_arena.get(varint_start..varint_end).unwrap_or(&[]);
+                put_u32(out, vslice.len());
+                out.extend_from_slice(vslice);
+                if bloom_count > 0 {
+                    out.extend_from_slice(&bloom_count.to_le_bytes());
+                    let bend = bloom_start.saturating_add(usize::from(bloom_count).saturating_mul(BLOOM_RUN_V7));
+                    out.extend_from_slice(bloom_arena.get(bloom_start..bend).unwrap_or(&[]));
+                }
+                return None;
+            }
             let indexed = super::row_is_indexed(row);
-            write_row_v7(out, name, row, indexed, gen_reads, blooms, dicts, scratch);
+            write_row_self_contained(out, name, row, indexed, gen_reads, blooms, dicts);
             None
         }
         EntrySource::CellVal { id, digest, moved } => {
@@ -804,7 +1181,6 @@ pub(super) fn write_entry_v7<A: Allocator + Copy>(
             let members = b.get(NAME + 4..).unwrap_or(&[]);
             put_u32(out, members.len() / FILE_MEMBER);
             if dicts.is_task_table() {
-                // Sort file members by TaskId in compact TaskTable mode so binary search by TaskId holds.
                 let mut rows: Vec<(u32, &[u8]), A> = Vec::with_capacity_in(members.len() / FILE_MEMBER, scratch);
                 for m in members.chunks_exact(FILE_MEMBER) {
                     rows.push((dicts.name_idx(view::name(m)), m));
@@ -839,7 +1215,20 @@ pub(super) fn write_entry_v7<A: Allocator + Copy>(
             None
         }
         EntrySource::CauseVal { name, serial, cause } => {
-            write_cause_v7(out, name, serial, cause, dicts);
+            put_idx(out, dicts.name_idx(name));
+            out.extend_from_slice(&serial.0.to_le_bytes());
+            match cause {
+                Cause::New => out.push(0),
+                Cause::KeyMoved => out.push(1),
+                Cause::ReadMoved { read, was, now } => {
+                    out.push(2);
+                    put_idx(out, dicts.cell_idx(&read));
+                    put_idx(out, dicts.id_idx(&was));
+                    put_idx(out, dicts.id_idx(&now));
+                }
+                Cause::Owed => out.push(3),
+                Cause::Inline => out.push(4),
+            }
             None
         }
         EntrySource::RecordVal { name, key } => {
@@ -848,39 +1237,48 @@ pub(super) fn write_entry_v7<A: Allocator + Copy>(
             Some((name, key))
         }
         EntrySource::ReadersNames { id, names, blooms } => {
+            if global_delta
+                && let PreEncoded::Readers { varint_start, varint_end, rflags, bloom_start, bloom_end } = pre
+            {
+                put_idx(out, dicts.cell_idx(&id));
+                put_u32(out, names.len());
+                out.push(rflags);
+                out.extend_from_slice(&[0u8; 3]);
+                let vslice = varint_arena.get(varint_start..varint_end).unwrap_or(&[]);
+                put_u32(out, vslice.len());
+                out.extend_from_slice(vslice);
+                out.extend_from_slice(bloom_arena.get(bloom_start..bloom_end).unwrap_or(&[]));
+                return None;
+            }
             put_idx(out, dicts.cell_idx(&id));
             put_u32(out, names.len());
             let has_blooms = blooms.is_some();
             out.push(u8::from(has_blooms) * READER_FLAG_BLOOMS);
             out.extend_from_slice(&[0u8; 3]);
-            if dicts.is_task_table() {
-                let mut pairs: Vec<(u32, ModBloom), A> = Vec::with_capacity_in(names.len(), scratch);
-                for (i, &name) in names.iter().enumerate() {
-                    let b = blooms.and_then(|bs| bs.get(i).copied()).unwrap_or(ModBloom::ALL);
-                    pairs.push((dicts.name_idx(name), b));
-                }
-                pairs.sort_unstable_by_key(|&(tid, _)| tid);
-                for &(tid, _) in pairs.iter() {
-                    put_idx(out, tid);
-                }
-                if has_blooms {
-                    for &(_, b) in pairs.iter() {
-                        out.extend_from_slice(&b.0.to_le_bytes());
-                    }
-                }
-            } else {
-                for &name in names.iter() {
-                    put_idx(out, dicts.name_idx(name));
-                }
-                if let Some(bs) = blooms {
-                    for &b in bs.iter() {
-                        out.extend_from_slice(&b.0.to_le_bytes());
-                    }
+            for &name in names.iter() {
+                put_idx(out, dicts.name_idx(name));
+            }
+            if let Some(bs) = blooms {
+                for &b in bs.iter() {
+                    out.extend_from_slice(&b.0.to_le_bytes());
                 }
             }
             None
         }
         EntrySource::ReadersIds { id, ids, blooms } => {
+            if global_delta
+                && let PreEncoded::Readers { varint_start, varint_end, rflags, bloom_start, bloom_end } = pre
+            {
+                put_idx(out, dicts.cell_idx(&id));
+                put_u32(out, ids.len());
+                out.push(rflags);
+                out.extend_from_slice(&[0u8; 3]);
+                let vslice = varint_arena.get(varint_start..varint_end).unwrap_or(&[]);
+                put_u32(out, vslice.len());
+                out.extend_from_slice(vslice);
+                out.extend_from_slice(bloom_arena.get(bloom_start..bloom_end).unwrap_or(&[]));
+                return None;
+            }
             put_idx(out, dicts.cell_idx(&id));
             put_u32(out, ids.len());
             let has_blooms = blooms.is_some();
@@ -902,6 +1300,66 @@ pub(super) fn write_entry_v7<A: Allocator + Copy>(
     }
 }
 
+fn write_row_self_contained<A: Allocator + Copy>(
+    out: &mut SVec<'_, u8>,
+    name: Name,
+    row: &Row<'_>,
+    indexed: bool,
+    gen_reads: bool,
+    blooms: RowBlooms<'_, '_>,
+    dicts: &DictBuilder<'_, '_, A>,
+) {
+    let bloom_runs_count = count_row_blooms(name, row, blooms);
+    let eff_indexed = indexed && !gen_reads;
+    put_idx(out, dicts.name_idx(name));
+    put_idx(out, dicts.id_idx(&row.key.0));
+    put_phase(out, row.phase);
+    put_idx(out, dicts.name_idx(row.file));
+    put_idx(out, dicts.id_idx(&row.source));
+    put_idx(out, dicts.id_idx(&row.out));
+    out.extend_from_slice(&row.serial.0.to_le_bytes());
+    out.extend_from_slice(&row.findings.to_le_bytes());
+    let flags = u8::from(row.inline) * INLINE
+        | u8::from(row.failed) * FAILED
+        | u8::from(eff_indexed) * INDEXED
+        | u8::from(bloom_runs_count > 0) * HAS_BLOOMS;
+    out.push(flags);
+    put_u32(out, row.defines.len());
+    put_u32(out, row.reads.len());
+    for &(cell, digest) in row.defines.iter() {
+        put_idx(out, dicts.cell_idx(&CellId { of: name, cell }));
+        put_idx(out, dicts.id_idx(&digest));
+    }
+    for &(id, digest) in row.reads.iter() {
+        put_idx(out, dicts.cell_idx(&id));
+        if !gen_reads {
+            put_idx(out, dicts.id_idx(&digest));
+        }
+    }
+    if eff_indexed {
+        for at in row.by_cell.iter() {
+            out.extend_from_slice(&at.to_le_bytes());
+        }
+    }
+    if bloom_runs_count > 0 {
+        let bc_u16 = sat_u16(bloom_runs_count);
+        out.extend_from_slice(&bc_u16.to_le_bytes());
+        for (idx, &(id, _)) in row.reads.iter().enumerate() {
+            if let Some(b) = blooms.get(id, name) {
+                match u16::try_from(idx) {
+                    Ok(idx_u16) => {
+                        out.extend_from_slice(&idx_u16.to_le_bytes());
+                        out.extend_from_slice(&b.0.to_le_bytes());
+                    }
+                    Err(overflow) => {
+                        let _ = overflow;
+                    }
+                }
+            }
+        }
+    }
+}
+
 fn collect_existing_entry<A: Allocator + Copy>(
     section: usize,
     old: PageDicts<'_>,
@@ -910,29 +1368,67 @@ fn collect_existing_entry<A: Allocator + Copy>(
     new_flags: u8,
     dicts: &mut DictBuilder<'_, '_, A>,
 ) -> usize {
-    let old_task_table = (old_flags & PAGE_FLAG_TASK_TABLE) != 0;
+    let old_global = (old_flags & PAGE_FLAG_GLOBAL_CELLS_DELTA) != 0;
+    let new_global = (new_flags & PAGE_FLAG_GLOBAL_CELLS_DELTA) != 0;
     let old_gen_reads = (old_flags & PAGE_FLAG_GEN_READS) != 0;
     let old_prefix16 = (old_flags & PAGE_FLAG_CELL_PREFIX16) != 0;
     let new_gen_reads = (new_flags & PAGE_FLAG_GEN_READS) != 0;
     let new_prefix16 = (new_flags & PAGE_FLAG_CELL_PREFIX16) != 0;
-    let add_cell_from_old = |cidx: u32, dicts: &mut DictBuilder<'_, '_, A>| {
-        if old_task_table {
-            let (of_id, cell) = old.cell_of_idx(cidx);
-            dicts.add_compact_cell(of_id, cell);
-        } else {
-            dicts.add_cell(old.cell_id(cidx));
+
+    // Fast path: compact `BEP8` -> compact `BEP8` (both TaskId and CellNo are global, so
+    // `ROWS.reads` and `READERS` delta-varint bytes copy verbatim with ZERO decoding!).
+    if old_global && new_global {
+        match section {
+            ROWS => {
+                dicts.add_id(old.id(view::word(b.get(4..).unwrap_or(&[]))));
+                dicts.add_id(old.id(view::word(b.get(15..).unwrap_or(&[]))));
+                dicts.add_id(old.id(view::word(b.get(19..).unwrap_or(&[]))));
+                let defs = sat_usize(view::word(b.get(ROW_FIXED_V7 - 8..).unwrap_or(&[])));
+                let def_bytes = b.get(ROW_FIXED_V7..ROW_FIXED_V7 + defs * DEFINE_V8_COMPACT).unwrap_or(&[]);
+                for chunk in def_bytes.chunks_exact(DEFINE_V8_COMPACT) {
+                    dicts.add_id(old.id(view::word(chunk.get(CELL..).unwrap_or(&[]))));
+                }
+                return b.len();
+            }
+            CELLS => return CELL_ENTRY_V7_COMPACT,
+            OWED_CELLS => return OWED_CELL_V7,
+            OWED_TASKS => {
+                dicts.add_id(old.id(view::word(b.get(7..).unwrap_or(&[]))));
+                return OWED_TASK_V7;
+            }
+            FILES => {
+                let members = b.get(8..).unwrap_or(&[]);
+                for m in members.chunks_exact(FILE_MEMBER_V7) {
+                    if m.get(4).copied() == Some(1) {
+                        dicts.add_id(old.id(view::word(m.get(5..).unwrap_or(&[]))));
+                        dicts.add_id(old.id(view::word(m.get(12..).unwrap_or(&[]))));
+                    }
+                }
+                return b.len();
+            }
+            CAUSES => {
+                if b.get(12).copied() == Some(2) {
+                    dicts.add_id(old.id(view::word(b.get(17..).unwrap_or(&[]))));
+                    dicts.add_id(old.id(view::word(b.get(21..).unwrap_or(&[]))));
+                    return CAUSE_READ_MOVED_V7;
+                }
+                return CAUSE_SHORT_V7;
+            }
+            RECORDS => {
+                dicts.add_id(old.id(view::word(b.get(4..).unwrap_or(&[]))));
+                return RECORD_V7;
+            }
+            READERS => return b.len(),
+            _ => return 0,
         }
-    };
-    let add_name_from_old = |nidx: u32, dicts: &mut DictBuilder<'_, '_, A>| {
-        if !old_task_table {
-            dicts.add_name(old.name(nidx));
-        }
-    };
+    }
+
+    // Self-contained `BEP8` -> self-contained `BEP8`.
     match section {
         ROWS => {
-            add_name_from_old(view::word(b), dicts);
+            dicts.add_name(old.name(view::word(b)));
             dicts.add_id(old.id(view::word(b.get(4..).unwrap_or(&[]))));
-            add_name_from_old(view::word(b.get(11..).unwrap_or(&[])), dicts);
+            dicts.add_name(old.name(view::word(b.get(11..).unwrap_or(&[]))));
             dicts.add_id(old.id(view::word(b.get(15..).unwrap_or(&[]))));
             dicts.add_id(old.id(view::word(b.get(19..).unwrap_or(&[]))));
             let flags = b.get(ROW_FIXED_V7 - 9).copied().unwrap_or(0);
@@ -940,14 +1436,14 @@ fn collect_existing_entry<A: Allocator + Copy>(
             let reads = usize::try_from(view::word(b.get(ROW_FIXED_V7 - 4..).unwrap_or(&[]))).unwrap_or(0);
             let def_bytes = b.get(ROW_FIXED_V7..ROW_FIXED_V7 + defs * DEFINE_V7).unwrap_or(&[]);
             for chunk in def_bytes.chunks_exact(DEFINE_V7) {
-                add_cell_from_old(view::word(chunk), dicts);
+                dicts.add_cell(old.cell_id(view::word(chunk)));
                 dicts.add_id(old.id(view::word(chunk.get(4..).unwrap_or(&[]))));
             }
             let read_off = ROW_FIXED_V7 + defs * DEFINE_V7;
             let read_stride = if old_gen_reads { READ_V7_GEN } else { READ_V7_FULL };
             let read_bytes = b.get(read_off..read_off + reads * read_stride).unwrap_or(&[]);
             for chunk in read_bytes.chunks_exact(read_stride) {
-                add_cell_from_old(view::word(chunk), dicts);
+                dicts.add_cell(old.cell_id(view::word(chunk)));
                 if !old_gen_reads && !new_gen_reads {
                     dicts.add_id(old.id(view::word(chunk.get(4..).unwrap_or(&[]))));
                 }
@@ -964,7 +1460,7 @@ fn collect_existing_entry<A: Allocator + Copy>(
             row_len_v7(defs, reads, (flags & INDEXED) != 0 && !new_gen_reads, new_gen_reads, bloom_runs)
         }
         CELLS => {
-            add_cell_from_old(view::word(b), dicts);
+            dicts.add_cell(old.cell_id(view::word(b)));
             if new_prefix16 {
                 CELL_ENTRY_V7_COMPACT
             } else {
@@ -975,22 +1471,22 @@ fn collect_existing_entry<A: Allocator + Copy>(
             }
         }
         OWED_CELLS => {
-            add_cell_from_old(view::word(b), dicts);
+            dicts.add_cell(old.cell_id(view::word(b)));
             OWED_CELL_V7
         }
         OWED_TASKS => {
-            add_name_from_old(view::word(b), dicts);
+            dicts.add_name(old.name(view::word(b)));
             dicts.add_id(old.id(view::word(b.get(7..).unwrap_or(&[]))));
-            add_name_from_old(view::word(b.get(11..).unwrap_or(&[])), dicts);
+            dicts.add_name(old.name(view::word(b.get(11..).unwrap_or(&[]))));
             OWED_TASK_V7
         }
         FILES => {
-            add_name_from_old(view::word(b), dicts);
+            dicts.add_name(old.name(view::word(b)));
             let members = b.get(8..).unwrap_or(&[]);
             let mut count = 0usize;
             for m in members.chunks_exact(FILE_MEMBER_V7) {
                 count = count.saturating_add(1);
-                add_name_from_old(view::word(m), dicts);
+                dicts.add_name(old.name(view::word(m)));
                 if m.get(4).copied() == Some(1) {
                     dicts.add_id(old.id(view::word(m.get(5..).unwrap_or(&[]))));
                     dicts.add_id(old.id(view::word(m.get(12..).unwrap_or(&[]))));
@@ -999,10 +1495,10 @@ fn collect_existing_entry<A: Allocator + Copy>(
             IDX + 4 + count * FILE_MEMBER_V7
         }
         CAUSES => {
-            add_name_from_old(view::word(b), dicts);
+            dicts.add_name(old.name(view::word(b)));
             let tag = b.get(12).copied().unwrap_or(0);
             if tag == 2 {
-                add_cell_from_old(view::word(b.get(13..).unwrap_or(&[])), dicts);
+                dicts.add_cell(old.cell_id(view::word(b.get(13..).unwrap_or(&[]))));
                 dicts.add_id(old.id(view::word(b.get(17..).unwrap_or(&[]))));
                 dicts.add_id(old.id(view::word(b.get(21..).unwrap_or(&[]))));
                 CAUSE_READ_MOVED_V7
@@ -1011,20 +1507,18 @@ fn collect_existing_entry<A: Allocator + Copy>(
             }
         }
         RECORDS => {
-            add_name_from_old(view::word(b), dicts);
+            dicts.add_name(old.name(view::word(b)));
             dicts.add_id(old.id(view::word(b.get(4..).unwrap_or(&[]))));
             RECORD_V7
         }
         READERS => {
-            add_cell_from_old(view::word(b), dicts);
+            dicts.add_cell(old.cell_id(view::word(b)));
             let count = usize::try_from(view::word(b.get(4..).unwrap_or(&[]))).unwrap_or(0);
             let rflags = b.get(8).copied().unwrap_or(0);
             let has_blooms = (rflags & READER_FLAG_BLOOMS) != 0;
-            if !old_task_table {
-                let ids_bytes = b.get(READER_HEAD_V7..READER_HEAD_V7 + count * IDX).unwrap_or(&[]);
-                for chunk in ids_bytes.chunks_exact(IDX) {
-                    dicts.add_name(old.name(view::word(chunk)));
-                }
+            let ids_bytes = b.get(READER_HEAD_V7..READER_HEAD_V7 + count * IDX).unwrap_or(&[]);
+            for chunk in ids_bytes.chunks_exact(IDX) {
+                dicts.add_name(old.name(view::word(chunk)));
             }
             readers_len_v7(count, has_blooms)
         }
@@ -1032,7 +1526,7 @@ fn collect_existing_entry<A: Allocator + Copy>(
     }
 }
 
-#[expect(clippy::too_many_arguments, reason = "BEP7 existing-entry transcode: old/new page descriptors and output")]
+#[expect(clippy::too_many_arguments, reason = "BEP8 existing-entry transcode: old/new page descriptors and output")]
 fn write_existing_entry<A: Allocator + Copy>(
     section: usize,
     old: PageDicts<'_>,
@@ -1043,32 +1537,88 @@ fn write_existing_entry<A: Allocator + Copy>(
     tasks: Option<&TaskTable<'_>>,
     out: &mut SVec<'_, u8>,
 ) -> Option<(Name, Key)> {
-    let old_task_table = (old_flags & PAGE_FLAG_TASK_TABLE) != 0;
+    let old_global = (old_flags & PAGE_FLAG_GLOBAL_CELLS_DELTA) != 0;
+    let new_global = (new_flags & PAGE_FLAG_GLOBAL_CELLS_DELTA) != 0;
     let old_gen_reads = (old_flags & PAGE_FLAG_GEN_READS) != 0;
     let old_prefix16 = (old_flags & PAGE_FLAG_CELL_PREFIX16) != 0;
     let new_gen_reads = (new_flags & PAGE_FLAG_GEN_READS) != 0;
     let new_prefix16 = (new_flags & PAGE_FLAG_CELL_PREFIX16) != 0;
-    let map_name = |nidx: u32| -> u32 {
-        if old_task_table {
-            nidx
-        } else {
-            dicts.name_idx(old.name(nidx))
+
+    // Fast path: compact `BEP8` -> compact `BEP8` (zero TaskId/CellNo remapping!).
+    if old_global && new_global {
+        match section {
+            ROWS => {
+                put_idx(out, view::word(b));
+                put_idx(out, dicts.id_idx(&old.id(view::word(b.get(4..).unwrap_or(&[])))));
+                out.extend_from_slice(b.get(8..15).unwrap_or(&[0; 7]));
+                put_idx(out, dicts.id_idx(&old.id(view::word(b.get(15..).unwrap_or(&[])))));
+                put_idx(out, dicts.id_idx(&old.id(view::word(b.get(19..).unwrap_or(&[])))));
+                out.extend_from_slice(b.get(23..ROW_FIXED_V7).unwrap_or(&[]));
+                let defs = sat_usize(view::word(b.get(ROW_FIXED_V7 - 8..).unwrap_or(&[])));
+                let def_end = ROW_FIXED_V7 + defs * DEFINE_V8_COMPACT;
+                let def_bytes = b.get(ROW_FIXED_V7..def_end).unwrap_or(&[]);
+                for chunk in def_bytes.chunks_exact(DEFINE_V8_COMPACT) {
+                    out.extend_from_slice(chunk.get(..CELL).unwrap_or(&[0; CELL]));
+                    put_idx(out, dicts.id_idx(&old.id(view::word(chunk.get(CELL..).unwrap_or(&[])))));
+                }
+                // Copy `reads_byte_len | reads_delta_varint | optional bloom_runs` verbatim!
+                out.extend_from_slice(b.get(def_end..).unwrap_or(&[]));
+                return None;
+            }
+            CELLS | OWED_CELLS | READERS => {
+                out.extend_from_slice(b);
+                return None;
+            }
+            OWED_TASKS => {
+                out.extend_from_slice(b.get(0..7).unwrap_or(&[0; 7]));
+                put_idx(out, dicts.id_idx(&old.id(view::word(b.get(7..).unwrap_or(&[])))));
+                out.extend_from_slice(b.get(11..15).unwrap_or(&[0; 4]));
+                return None;
+            }
+            FILES => {
+                out.extend_from_slice(b.get(0..8).unwrap_or(&[0; 8]));
+                let members = b.get(8..).unwrap_or(&[]);
+                for m in members.chunks_exact(FILE_MEMBER_V7) {
+                    out.extend_from_slice(m.get(0..4).unwrap_or(&[0; 4]));
+                    let standing = m.get(4).copied().unwrap_or(0);
+                    out.push(standing);
+                    if standing == 1 {
+                        put_idx(out, dicts.id_idx(&old.id(view::word(m.get(5..).unwrap_or(&[])))));
+                        out.extend_from_slice(m.get(9..12).unwrap_or(&[0; 3]));
+                        put_idx(out, dicts.id_idx(&old.id(view::word(m.get(12..).unwrap_or(&[])))));
+                    } else {
+                        out.extend_from_slice(&[0u8; IDX + 3 + IDX]);
+                    }
+                }
+                return None;
+            }
+            CAUSES => {
+                out.extend_from_slice(b.get(0..13).unwrap_or(&[0; 13]));
+                if b.get(12).copied() == Some(2) {
+                    out.extend_from_slice(b.get(13..17).unwrap_or(&[0; 4]));
+                    put_idx(out, dicts.id_idx(&old.id(view::word(b.get(17..).unwrap_or(&[])))));
+                    put_idx(out, dicts.id_idx(&old.id(view::word(b.get(21..).unwrap_or(&[])))));
+                }
+                return None;
+            }
+            RECORDS => {
+                let raw_id = view::word(b);
+                let rec_id = old.id(view::word(b.get(4..).unwrap_or(&[])));
+                put_idx(out, raw_id);
+                put_idx(out, dicts.id_idx(&rec_id));
+                return tasks.and_then(|t| t.name_of(TaskId(raw_id))).map(|n| (n, Key(rec_id)));
+            }
+            _ => return None,
         }
-    };
-    let map_cell = |cidx: u32| -> u32 {
-        if old_task_table {
-            let (of_id, cell) = old.cell_of_idx(cidx);
-            dicts.compact_cell_idx(of_id, cell)
-        } else {
-            dicts.cell_idx(&old.cell_id(cidx))
-        }
-    };
+    }
+
+    // Self-contained `BEP8` -> self-contained `BEP8`.
     match section {
         ROWS => {
-            put_idx(out, map_name(view::word(b)));
+            put_idx(out, dicts.name_idx(old.name(view::word(b))));
             put_idx(out, dicts.id_idx(&old.id(view::word(b.get(4..).unwrap_or(&[])))));
             out.extend_from_slice(b.get(8..11).unwrap_or(&[0; 3]));
-            put_idx(out, map_name(view::word(b.get(11..).unwrap_or(&[]))));
+            put_idx(out, dicts.name_idx(old.name(view::word(b.get(11..).unwrap_or(&[])))));
             put_idx(out, dicts.id_idx(&old.id(view::word(b.get(15..).unwrap_or(&[])))));
             put_idx(out, dicts.id_idx(&old.id(view::word(b.get(19..).unwrap_or(&[])))));
             out.extend_from_slice(b.get(23..ROW_FIXED_V7).unwrap_or(&[]));
@@ -1077,14 +1627,14 @@ fn write_existing_entry<A: Allocator + Copy>(
             let reads = usize::try_from(view::word(b.get(ROW_FIXED_V7 - 4..).unwrap_or(&[]))).unwrap_or(0);
             let def_bytes = b.get(ROW_FIXED_V7..ROW_FIXED_V7 + defs * DEFINE_V7).unwrap_or(&[]);
             for chunk in def_bytes.chunks_exact(DEFINE_V7) {
-                put_idx(out, map_cell(view::word(chunk)));
+                put_idx(out, dicts.cell_idx(&old.cell_id(view::word(chunk))));
                 put_idx(out, dicts.id_idx(&old.id(view::word(chunk.get(4..).unwrap_or(&[])))));
             }
             let read_off = ROW_FIXED_V7 + defs * DEFINE_V7;
             let read_stride = if old_gen_reads { READ_V7_GEN } else { READ_V7_FULL };
             let read_bytes = b.get(read_off..read_off + reads * read_stride).unwrap_or(&[]);
             for chunk in read_bytes.chunks_exact(read_stride) {
-                put_idx(out, map_cell(view::word(chunk)));
+                put_idx(out, dicts.cell_idx(&old.cell_id(view::word(chunk))));
                 if !old_gen_reads && !new_gen_reads {
                     put_idx(out, dicts.id_idx(&old.id(view::word(chunk.get(4..).unwrap_or(&[])))));
                 }
@@ -1106,7 +1656,7 @@ fn write_existing_entry<A: Allocator + Copy>(
             None
         }
         CELLS => {
-            put_idx(out, map_cell(view::word(b)));
+            put_idx(out, dicts.cell_idx(&old.cell_id(view::word(b))));
             if new_prefix16 {
                 if old_prefix16 {
                     out.extend_from_slice(b.get(4..4 + CELL_PREFIX_LEN + 8).unwrap_or(&[0; CELL_PREFIX_LEN + 8]));
@@ -1122,23 +1672,23 @@ fn write_existing_entry<A: Allocator + Copy>(
             None
         }
         OWED_CELLS => {
-            put_idx(out, map_cell(view::word(b)));
+            put_idx(out, dicts.cell_idx(&old.cell_id(view::word(b))));
             out.extend_from_slice(b.get(4..12).unwrap_or(&[0; 8]));
             None
         }
         OWED_TASKS => {
-            put_idx(out, map_name(view::word(b)));
+            put_idx(out, dicts.name_idx(old.name(view::word(b))));
             out.extend_from_slice(b.get(4..7).unwrap_or(&[0; 3]));
             put_idx(out, dicts.id_idx(&old.id(view::word(b.get(7..).unwrap_or(&[])))));
-            put_idx(out, map_name(view::word(b.get(11..).unwrap_or(&[]))));
+            put_idx(out, dicts.name_idx(old.name(view::word(b.get(11..).unwrap_or(&[])))));
             None
         }
         FILES => {
-            put_idx(out, map_name(view::word(b)));
+            put_idx(out, dicts.name_idx(old.name(view::word(b))));
             let members = b.get(8..).unwrap_or(&[]);
             put_u32(out, members.len() / FILE_MEMBER_V7);
             for m in members.chunks_exact(FILE_MEMBER_V7) {
-                put_idx(out, map_name(view::word(m)));
+                put_idx(out, dicts.name_idx(old.name(view::word(m))));
                 let standing = m.get(4).copied().unwrap_or(0);
                 out.push(standing);
                 if standing == 1 {
@@ -1152,31 +1702,26 @@ fn write_existing_entry<A: Allocator + Copy>(
             None
         }
         CAUSES => {
-            put_idx(out, map_name(view::word(b)));
+            put_idx(out, dicts.name_idx(old.name(view::word(b))));
             out.extend_from_slice(b.get(4..12).unwrap_or(&[0; 8]));
             let tag = b.get(12).copied().unwrap_or(0);
             out.push(tag);
             if tag == 2 {
-                put_idx(out, map_cell(view::word(b.get(13..).unwrap_or(&[]))));
+                put_idx(out, dicts.cell_idx(&old.cell_id(view::word(b.get(13..).unwrap_or(&[])))));
                 put_idx(out, dicts.id_idx(&old.id(view::word(b.get(17..).unwrap_or(&[])))));
                 put_idx(out, dicts.id_idx(&old.id(view::word(b.get(21..).unwrap_or(&[])))));
             }
             None
         }
         RECORDS => {
-            let raw_id = view::word(b);
+            let n = old.name(view::word(b));
             let rec_id = old.id(view::word(b.get(4..).unwrap_or(&[])));
-            put_idx(out, map_name(raw_id));
+            put_idx(out, dicts.name_idx(n));
             put_idx(out, dicts.id_idx(&rec_id));
-            let resolved_name = if old_task_table {
-                tasks.and_then(|t| t.name_of(TaskId(raw_id)))
-            } else {
-                Some(old.name(raw_id))
-            };
-            resolved_name.map(|n| (n, Key(rec_id)))
+            Some((n, Key(rec_id)))
         }
         READERS => {
-            put_idx(out, map_cell(view::word(b)));
+            put_idx(out, dicts.cell_idx(&old.cell_id(view::word(b))));
             let count = usize::try_from(view::word(b.get(4..).unwrap_or(&[]))).unwrap_or(0);
             let rflags = b.get(8).copied().unwrap_or(0);
             put_u32(out, count);
@@ -1184,12 +1729,8 @@ fn write_existing_entry<A: Allocator + Copy>(
             out.extend_from_slice(&[0u8; 3]);
             let ids_end = READER_HEAD_V7 + count * IDX;
             let ids_bytes = b.get(READER_HEAD_V7..ids_end).unwrap_or(&[]);
-            if old_task_table {
-                out.extend_from_slice(ids_bytes);
-            } else {
-                for chunk in ids_bytes.chunks_exact(IDX) {
-                    put_idx(out, dicts.name_idx(old.name(view::word(chunk))));
-                }
+            for chunk in ids_bytes.chunks_exact(IDX) {
+                put_idx(out, dicts.name_idx(old.name(view::word(chunk))));
             }
             if (rflags & READER_FLAG_BLOOMS) != 0
                 && let Some(bloom_bytes) = b.get(ids_end..ids_end + count * 16)
@@ -1202,7 +1743,7 @@ fn write_existing_entry<A: Allocator + Copy>(
     }
 }
 
-/// Write a staging flat `FILE_MEMBER` (101 bytes) from a decoded `BEP7` file member slice.
+/// Write a staging flat `FILE_MEMBER` (101 bytes) from a decoded `BEP8` file member slice.
 pub(super) fn write_flat_file_member_from_v7(
     dicts: PageDicts<'_>,
     tasks: Option<&TaskTable<'_>>,
@@ -1228,22 +1769,20 @@ pub(super) fn write_flat_file_member_from_v7(
     }
 }
 
-/// Approximate `BEP7` page weight for sizing `bits_kept_partitioned`.
+/// Approximate `BEP8` page weight for sizing paging bits.
 pub(super) fn estimate_row_v7(defines: usize, reads: usize, compact: bool) -> u64 {
     if compact {
-        // Compact BEP7: 0 bytes names_dict, 4 B/read (generation-checked), 8 B/define.
+        // Compact BEP8: 0 bytes names_dict, 0 bytes cells_dict, ~1.5-2 B/read delta-varint, 20 B/define + 32 B digest.
         let base = ROW_FIXED_V7 + 3 * ID;
-        u64::try_from(base.saturating_add(defines.saturating_mul(12)).saturating_add(reads.saturating_mul(5)))
-            .unwrap_or(u64::MAX)
+        sat_u64(base.saturating_add(defines.saturating_mul(24)).saturating_add(reads.saturating_mul(2)))
     } else {
         let base = ROW_FIXED_V7 + NAME + 3 * ID;
-        u64::try_from(base.saturating_add(defines.saturating_mul(16)).saturating_add(reads.saturating_mul(12)))
-            .unwrap_or(u64::MAX)
+        sat_u64(base.saturating_add(defines.saturating_mul(16)).saturating_add(reads.saturating_mul(12)))
     }
 }
 
-/// Write a complete `BEP7` page from eight sections of `EntrySource` items (self-contained or
-/// compact `TaskTable` mode).
+/// Write a complete `BEP8` page from eight sections of `EntrySource` items (self-contained or
+/// compact `TaskTable` + global `CellTable` delta-varint mode).
 pub(super) fn encode_page_from_sources<'a, A: Allocator + Copy>(
     bits: u8,
     index: u32,
@@ -1259,12 +1798,28 @@ pub(super) fn encode_page_from_sources<'a, A: Allocator + Copy>(
         return (SVec::new_in(out_alloc), SVec::new_in(out_alloc));
     }
     let mut dicts = DictBuilder::new_with_tasks_in(tasks, scratch);
+    let mut varint_arena: Vec<u8, A> = Vec::new_in(scratch);
+    let mut bloom_arena: Vec<u8, A> = Vec::new_in(scratch);
+    let mut u32_buf: Vec<u32, A> = Vec::new_in(scratch);
+    let mut pair_buf: Vec<(u32, Option<ModBloom>), A> = Vec::new_in(scratch);
     let mut lengths: Vec<usize, A> = Vec::with_capacity_in(entries, scratch);
+    let mut pre_encoded: Vec<PreEncoded, A> = Vec::with_capacity_in(entries, scratch);
     let mut body_len = 0usize;
     for (section, items) in sections.iter().enumerate() {
         for &src in items.iter() {
-            let len = collect_entry_v7(section, src, page_flags, &mut dicts);
+            let (len, pre) = collect_entry_v8(
+                section,
+                src,
+                page_flags,
+                tasks,
+                &mut dicts,
+                &mut varint_arena,
+                &mut bloom_arena,
+                &mut u32_buf,
+                &mut pair_buf,
+            );
             lengths.push(len);
+            pre_encoded.push(pre);
             body_len = body_len.saturating_add(len);
         }
     }
@@ -1282,13 +1837,27 @@ pub(super) fn encode_page_from_sources<'a, A: Allocator + Copy>(
     dicts.write_dicts(&mut page);
     let mut records: SVec<'a, (Name, Key)> =
         Vec::with_capacity_in(counts.get(RECORDS).copied().unwrap_or(0), out_alloc);
+    let mut entry_idx = 0usize;
     for (section, items) in sections.iter().enumerate() {
         for &src in items.iter() {
-            if let Some(rec) = write_entry_v7(section, src, page_flags, &dicts, tasks, &mut page, scratch) {
+            let pre = pre_encoded.get(entry_idx).copied().unwrap_or(PreEncoded::None);
+            entry_idx += 1;
+            if let Some(rec) = write_entry_v8(
+                section,
+                src,
+                pre,
+                page_flags,
+                &dicts,
+                tasks,
+                &varint_arena,
+                &bloom_arena,
+                &mut page,
+                scratch,
+            ) {
                 records.push(rec);
             }
         }
     }
-    debug_assert_eq!(page.len(), total_len, "a BEP7 page's start table ends at its length");
+    debug_assert_eq!(page.len(), total_len, "a BEP8 page's start table ends at its length");
     (page, records)
 }

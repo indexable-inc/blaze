@@ -52,6 +52,7 @@ use core::sync::atomic::AtomicU32;
 
 pub mod confine;
 pub mod console;
+pub mod crypto;
 pub mod diagnostics;
 pub mod foundation;
 pub mod fs;
@@ -434,7 +435,7 @@ pub use diagnostics::{
 
 #[blaze::noalloc]
 #[blaze::nopanic]
-const fn u32_to_usize(v: u32) -> usize {
+pub const fn u32_to_usize(v: u32) -> usize {
     let [b0, b1, b2, b3] = v.to_le_bytes();
     #[cfg(target_pointer_width = "64")]
     {

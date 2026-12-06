@@ -90,7 +90,7 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, '_, A> {
                     return Err(BuildError::Target { target: t, expr: Some(e), why: "a call of `xgetbv` with other than one `u32` argument" });
                 };
                 let base = self.vals.len().checked_sub(1).ok_or(malformed("an intrinsic's arguments missing from the value stack (a build bug)"))?;
-                let v = self.vals[base];
+                let v = *self.vals.get(base).ok_or(malformed("an intrinsic's arguments missing from the value stack (a build bug)"))?;
                 self.truncate_vals(base);
                 if !self.live {
                     self.push_val(V::None, None);
@@ -114,7 +114,7 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, '_, A> {
                     return Err(BuildError::Target { target: t, expr: Some(e), why: "a call of other than its one immediate argument" });
                 };
                 let base = self.vals.len().checked_sub(1).ok_or(malformed("an intrinsic's arguments missing from the value stack (a build bug)"))?;
-                let v = self.vals[base];
+                let v = *self.vals.get(base).ok_or(malformed("an intrinsic's arguments missing from the value stack (a build bug)"))?;
                 self.truncate_vals(base);
                 // After a diverging argument the call is unreachable: nothing to build.
                 if self.live {

@@ -186,7 +186,7 @@ impl Host {
     }
 
     /// The authority to start child processes linked to this one ([`crate::procs::Spawner`]):
-    /// a native world's on Linux and macOS; the simulation and non-Unix targets refuse it by name.
+    /// a native world's on Linux, macOS, and Windows; the simulation and other targets refuse it by name.
     pub fn spawner(&self) -> Result<crate::procs::Spawner, Missing> {
         crate::procs::Spawner::of(&self.io)
     }
