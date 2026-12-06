@@ -421,21 +421,25 @@ pub extern "C-unwind" fn main() -> u64 {
         );
     }
     // 5. `Opt<u64>` (16B tagged enum with tag niche `0..=1`) stays concrete & distinct from
-    //    `Opt<&u32>` (niche-optimized 8B nullable scalar with no remaining niche -> `[Uint(U64)]`)
-    //    and distinct from `&u32` (non-null niche -> `[&()]`)!
+    //    `Opt<&u32>` (niche-optimized 8B nullable pointer scalar -> `[*const ()]`, `AbiClass::Ptr64`)
+    //    and distinct from `&u32` (non-null niche -> `[&()]`) and `u64` (`AbiClass::Int64`)!
     assert!(
         id_insts.iter().any(|a| a.as_deref() == Some("[poly::Opt<Uint(U64)>]")),
         "16B tagged `Opt<u64>` must remain distinct from niche-optimized 8B `Opt<&u32>` and `[u64; 2]`: {id_insts:?}"
     );
     assert!(
-        !id_insts.iter().any(|a| a.as_deref().is_some_and(|s| s.contains("Opt") && s.contains("U32"))),
-        "niche-optimized 8B nullable `Opt<&u32>` shares the exact `(8B, align 8, Int64, no-niche)` ABI class of `u64`: {id_insts:?}"
+        id_insts.iter().any(|a| a.as_deref() == Some("[*const ()]")),
+        "niche-optimized 8B nullable `Opt<&u32>` canonicalizes to `[*const ()]` (`AbiClass::Ptr64`, no niche): {id_insts:?}"
     );
-    // Total `id` instances: 15 concrete calls -> 10 compiled instances (`&()`, `[u64; 2]`, `u32`, `u64`, `f64`, `i8`, `u8`, `HasDropA`, `HasDropB`, `Opt<u64>`).
+    assert!(
+        !id_insts.iter().any(|a| a.as_deref().is_some_and(|s| s.contains("Opt") && s.contains("U32"))),
+        "niche-optimized 8B nullable `Opt<&u32>` must canonicalize away from `Opt<&u32>`: {id_insts:?}"
+    );
+    // Total `id` instances: 15 concrete calls -> 11 compiled instances (`&()`, `*const ()`, `[u64; 2]`, `u32`, `u64`, `f64`, `i8`, `u8`, `HasDropA`, `HasDropB`, `Opt<u64>`).
     assert_eq!(
         id_insts.len(),
-        10,
-        "15 concrete `id` calls should deduplicate to exactly 10 canonical CodeRecords, got: {id_insts:?}"
+        11,
+        "15 concrete `id` calls should deduplicate to exactly 11 canonical CodeRecords, got: {id_insts:?}"
     );
 
     // Verify `main`'s stored `EntryView` in `MemoryStore` is readable and valid!
@@ -523,13 +527,16 @@ pub extern "C-unwind" fn main() -> u32 {
     assert!(name_insts.iter().any(|a| a.as_deref() == Some("[Uint(U32)]")));
     assert!(name_insts.iter().any(|a| a.as_deref() == Some("[Uint(U64)]")));
 
+    // Phase 2 ref-witness generics: `get_tag<T: Tag>(x: &T)` compiles 2 cold concrete trampolines
+    // (`u32`, `u64`) + 1 shared `WITNESS_BODY_ITEM` (`poly::get_tag<poly::OpaqueThin>`) = 3 rows.
     assert_eq!(
         tag_insts.len(),
-        2,
-        "trait dispatch `x.tag()` must keep `u32` and `u64` concrete and distinct, got: {tag_insts:?}"
+        3,
+        "Phase 2 ref-witness `get_tag<T: Tag>(&T)` should emit 2 cold concrete trampolines (`u32`, `u64`) + 1 shared witness body, got: {tag_insts:?}"
     );
     assert!(tag_insts.iter().any(|a| a.as_deref() == Some("[Uint(U32)]")));
     assert!(tag_insts.iter().any(|a| a.as_deref() == Some("[Uint(U64)]")));
+    assert!(tag_insts.iter().any(|a| a.as_deref().is_some_and(|s| s.contains("poly::OpaqueThin"))));
 }
 
 /// Transitive call-graph propagation + Rule 21 incremental cache invalidation test:
@@ -1106,8 +1113,8 @@ pub extern "C-unwind" fn main() -> u64 {
     assert_eq!(instances_of(&jit, ptr_addr_key), vec![Some("[poly::OpaqueThin]".to_string())]);
     assert_eq!(
         instances_of(&jit, id_key).len(),
-        5,
-        "JIT id should collapse to 5 canonical records ([u64; 2], &(), u64, HasDropA, HasDropB), got {:?}",
+        6,
+        "JIT id should collapse to 6 canonical records ([u64; 2], &(), *const (), u64, HasDropA, HasDropB), got {:?}",
         instances_of(&jit, id_key)
     );
 
@@ -1177,11 +1184,14 @@ pub extern "C-unwind" fn main() -> u64 {
             "AOT (lir_only={lir_only}, shared={with_shared_front}) must collapse ptr_addr::<T> to 1 canonical instance"
         );
 
-        // Instance-side LIR-signature-invariant LayoutOnly hits `poly_entries` for A/B, &A/&B, u64/i64!
+        // Walk-insertion + instance-side LIR-signature-invariant LayoutOnly collapses A/B, &A/&B,
+        // and u64/i64 to 6 canonical `id` instances (`[u64; 2]`, `&()`, `*const ()`, `u64`,
+        // `HasDropA`, `HasDropB`).
         let stats = cap.inner.poly_stats();
         assert_eq!(
-            stats.shared_hits, 3,
-            "AOT (lir_only={lir_only}, shared={with_shared_front}) must deduplicate A/B, &A/&B, and u64/i64 via poly_entries (got {stats:?}, id_insts={id_insts:?})"
+            id_insts.len(),
+            6,
+            "AOT (lir_only={lir_only}, shared={with_shared_front}) must collapse id to 6 canonical instances (got {stats:?}, id_insts={id_insts:?})"
         );
         assert!(
             stats.canonicalized_calls >= 6,

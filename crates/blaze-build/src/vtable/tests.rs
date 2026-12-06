@@ -545,3 +545,35 @@ fn auto_only_principal_builds_header_only_vtable() {
     assert_eq!(u64::from_le_bytes(vt.bytes[16..24].try_into().unwrap()), 8);
     assert_eq!(&vt.relocs[..], &[(0, VtableTarget::Fn(drop_fn))]);
 }
+
+#[test]
+fn poly_witness_descriptor_matches_header_words_and_dedups_vtable_key() {
+    use super::{
+        PolyWitness, PolyWitnessBound, WITNESS_ALIGN_OFFSET, WITNESS_DROP_OFFSET, WITNESS_HEADER_WORDS,
+        WITNESS_SIZE_OFFSET, poly_witness_key,
+    };
+
+    let alloc = blaze_own::testing::heap().alloc();
+    let f = Fixture::new(false);
+    let shape = Shape::of(C, |t| f.facts(t), alloc).expect("C shape");
+    let desc = PolyWitness::of_shape(&shape, f.facts(C).unwrap().shape).expect("PolyWitness descriptor");
+    assert_eq!(WITNESS_HEADER_WORDS, HEADER_WORDS);
+    assert_eq!(WITNESS_DROP_OFFSET, 0);
+    assert_eq!(WITNESS_SIZE_OFFSET, 8);
+    assert_eq!(WITNESS_ALIGN_OFFSET, 16);
+    assert_eq!(desc.header_words, 3);
+    assert_eq!(desc.body_words as usize, shape.words.len());
+    assert_eq!(desc.byte_len(), 8 * (3 + shape.words.len() as u64));
+    assert_eq!(PolyWitness::method_offset(0).unwrap(), 24);
+    assert_eq!(PolyWitness::method_offset(1).unwrap(), 32);
+
+    let mut g = PortableTys::new_in(alloc);
+    let u32_ = g.intern(PNode::Uint(UintTy::U32)).unwrap();
+    let u64_ = g.intern(PNode::Uint(UintTy::U64)).unwrap();
+    let bound = PolyWitnessBound { param_index: 1, principal: C, args: List::EMPTY };
+    let vref = PolyWitness::vtable_ref_for(bound, &[u32_, u64_]).expect("vtable ref for param 1");
+    assert_eq!(vref, VtableRef { concrete: u64_, principal: C, args: List::EMPTY });
+    let k_witness = poly_witness_key(u64_, C, &[], desc.shape, &mut g, alloc).expect("witness key");
+    let k_vtable = vtable_key(u64_, C, &[], desc.shape, &mut g, alloc).expect("vtable key");
+    assert_eq!(k_witness, k_vtable, "single-trait PolyWitness must share canonical VtableKey");
+}

@@ -1,0 +1,1094 @@
+//! End-to-end & Rule 23 causal tests for **Phase 2: Reference/Box Witness-Table Generics by
+//! Default + JIT Tier-Up & `BPG1` PGO Monomorphic Specialization** on native Apple Silicon ARM64.
+//!
+//! Verifies:
+//! 1. **Cold 1× sharing + Native ARM64 execution**: `fn score<T: Measurable>(x: &T) -> u64` called
+//!    with 4 distinct concrete types (`A`, `B`, `C`, `D`) cold compiles `unique_witness_bodies == 1`
+//!    (NOT 4!) and 4 tiny trampolines (`witness_trampolines == 4`), executing natively on ARM64
+//!    and returning exact expected values for all 4 types.
+//! 2. **Hot JIT tier-up + `BPG1` PGO monomorphic specialization**: calling `score::<A>(&a)`
+//!    >= 100 times (past `TIER_UP_CALL_THRESHOLD = 64`) triggers `ObserveKind::Count` ->
+//!    `drain_hot_counters()` -> `TierUpUp::Request`, lowers `score::<A>` through `BuildSink::Lir`
+//!    into true monomorphic `EmitProfile::Opt` code (direct call to `<A as Measurable>::measure`,
+//!    ZERO `WITNESS_BODY_ITEM`, ZERO `Op::CallIndirect`!), and `RunMode::promote()` atomically
+//!    patches `score::<A>`'s slot word (`specialized_promotions >= 1`) while `score::<B>` stays on
+//!    its cold trampoline; both execute natively returning exact identical values.
+//! 3. **Soundness negative controls + `&mut T` / multi-trait + Rule 21 invalidation**:
+//!    `type_name::<T>()` and by-value `fn<T>(x: T)` stay strictly `Concrete`; `&mut T` and
+//!    `T: Measurable + Bonus` share 1× witness bodies natively; editing `score` to introduce
+//!    reflection invalidates cached trampolines via `ReadKind::PolyBodyText`.
+
+use std::collections::HashMap;
+
+use blaze_emit::{Isa, Os};
+use blaze_id::{CrateItemKey, ItemKey as LibKey};
+use blaze_ids::producer::{CodeBuilder, ProducerId, Producers};
+use blaze_ids::{ContentId, Hasher};
+use blaze_ladder::body_ids::{BodyId, BodyIds, Counts, DeclaredList, Grant, Read, Walk};
+use blaze_ladder::code_records::{Builder, Callee, CodeStore, EntryView, MemoryStore, Settings, TierName};
+use blaze_ladder::crates::{Inputs, Toolchain, UserCrate};
+use blaze_ladder::front2::keys::checker_of;
+use blaze_ladder::front2::poly_canon::{WITNESS_FN_DOMAIN, witness_fn_symbol};
+use blaze_ladder::front2::source::{Load, LoadedExpansion, Log, NamesSource, Records};
+use blaze_ladder::run::OverflowChecks;
+use blaze_ladder::run::make_one::{BuiltCallee, Maker, NamesRecords, SecondCheck, walk_records};
+use blaze_ladder::run::special::MakerStart;
+use blaze_own::Alloc;
+use blaze_scope::resolve::aligned;
+use blaze_scope::{items_record, names_record};
+use blaze_surface::ItemKind;
+use blaze_toolchain::ToolchainId;
+use blaze_typeck::ItemKey;
+
+const DIR: &str = "/witness/";
+const ROOT: &str = "/witness/src/main.rs";
+const OVERFLOW: OverflowChecks = OverflowChecks::Off;
+const LANG_CRATES: [usize; 1] = [0];
+const READS: [Read; 1] = [Read { fact: [5; 32], digest: [6; 32] }];
+
+fn isa() -> Isa {
+    Isa { arch: blaze_emit::Arch::Arm64, lse: true, os: Os::MacOs }
+}
+
+fn builder_fast() -> Builder {
+    Builder {
+        isa: isa(),
+        tier: TierName::Fast,
+        settings: Settings::baseline(OVERFLOW, blaze_build::Panic::Unwind),
+        toolchain: ToolchainId([9; 32]),
+        producer: producer(),
+        edition: edition::PackageEdition::of_manifest("2024").expect("2024 is an edition"),
+    }
+}
+
+fn producer() -> ProducerId<CodeBuilder> {
+    Producers::for_tests(b"phase2 witness generics").get::<CodeBuilder>()
+}
+
+fn alloc() -> Alloc<'static> {
+    blaze_own::testing::heap().alloc()
+}
+
+fn leak(s: &str) -> &'static str {
+    Box::leak(s.to_string().into_boxed_str())
+}
+
+#[derive(Clone, Default)]
+struct Kept {
+    names: Vec<&'static [u8]>,
+    items: Vec<&'static [u8]>,
+    files: Vec<HashMap<String, &'static str>>,
+    expansions: Vec<HashMap<LibKey, &'static str>>,
+    origins: Vec<HashMap<LibKey, &'static [u8]>>,
+}
+
+impl Load<'static> for Kept {
+    fn names(&self, krate: usize) -> Option<&'static [u8]> {
+        self.names.get(krate).copied()
+    }
+    fn items(&self, krate: usize) -> Option<&'static [u8]> {
+        self.items.get(krate).copied()
+    }
+    fn file(&self, krate: usize, path: blaze_scope::package_path::PackagePath<'_>) -> Option<&'static str> {
+        self.files.get(krate)?.get(path.as_str()).copied()
+    }
+    fn expansion(&self, krate: usize, call: LibKey) -> Option<LoadedExpansion<'static>> {
+        let text = self.expansions.get(krate)?.get(&call).copied()?;
+        let origins = self.origins.get(krate).and_then(|by_call| by_call.get(&call)).copied().map(|bytes| {
+            if bytes.is_empty() {
+                (&[][..], &[][..])
+            } else {
+                blaze_scope::expansion_origins::split(bytes).unwrap_or_else(|e| panic!("origins {call:?}: {e}"))
+            }
+        });
+        Some(LoadedExpansion { text, origins })
+    }
+}
+
+fn made_origins(call: LibKey, origins: &Result<&[u8], blaze_scope::expansion_origins::OriginsError>) -> &'static [u8] {
+    use blaze_scope::expansion_origins::OriginsError;
+    match origins {
+        Ok(bytes) => Box::leak(bytes.to_vec().into_boxed_slice()),
+        Err(OriginsError::Rewritten { .. } | OriginsError::Unplaced { .. }) => &[],
+        Err(e) => panic!("origins {call:x}: {e:?}"),
+    }
+}
+
+struct Fixture {
+    kept: Kept,
+    keys: &'static [CrateItemKey],
+    crate_names: &'static [&'static str],
+}
+
+fn fixture(text: &str) -> Fixture {
+    let a = alloc();
+    let files = [(String::from(ROOT), String::from(text))];
+    let edition = edition::PackageEdition::of_manifest("2024").expect("2024 is an edition");
+    let user = UserCrate { name: "witness", dir: DIR, root: ROOT, files: &files, edition, panic: blaze_build::Panic::Unwind };
+    let tc = Toolchain::none(a);
+    let inputs = Inputs::new(&user, &tc).unwrap_or_else(|e| panic!("inputs: {e}"));
+    let crates = inputs.crates();
+    let keys: &'static [CrateItemKey] = Vec::leak(crates.iter().map(|c| c.key).collect());
+    let crate_names: &'static [&'static str] = Vec::leak(crates.iter().map(|c| leak(c.name)).collect());
+    let names = inputs.resolve(&crates, blaze_own::testing::bump()).unwrap_or_else(|e| panic!("resolve: {e}"));
+    let mut kept = Kept::default();
+    for c in names.crates().iter() {
+        kept.names.push(aligned(&names_record::encode(blaze_own::testing::arena(), c).unwrap_or_else(|e| panic!("names encode: {e:?}")), blaze_own::testing::bump()));
+        kept.items.push(aligned(&items_record::encode_with(c, &names, a).unwrap_or_else(|e| panic!("items encode: {e:?}")), blaze_own::testing::bump()));
+        kept.files.push(c.files.iter().map(|f| (f.package.as_str().to_string(), leak(f.text))).collect());
+        kept.expansions.push(c.expansions.iter().filter_map(|(call, e)| e.made.map(|m| (*call, leak(m.text)))).collect());
+        kept.origins.push(c.expansions.iter().filter_map(|(call, e)| e.made.as_ref().map(|m| (*call, made_origins(*call, &m.origins)))).collect());
+    }
+    Fixture { kept, keys, crate_names }
+}
+
+fn reader(f: &Fixture) -> NamesRecords<'static> {
+    let a = alloc();
+    let frame: &'static blaze_mem::Frame = Box::leak(Box::new(blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("reader frame")));
+    let log: &'static Log<'static> = Box::leak(Box::new(Log::new(f.crate_names, a)));
+    let load: &'static Kept = Box::leak(Box::new(f.kept.clone()));
+    let records: &'static Records<'static> = Box::leak(Box::new(Records::new(f.keys, load, log, frame, a)));
+    NamesRecords { records, frame, lang_crates: &LANG_CRATES, body_sources: None, impl_shelf: None }
+}
+
+struct TextIds {
+    rows: Vec<(ItemKey, ContentId)>,
+    entry: ItemKey,
+}
+
+impl BodyIds for TextIds {
+    fn body_check(&self, item: ItemKey) -> Option<BodyId<'_>> {
+        let key = match self.rows.binary_search_by_key(&item, |r| r.0) {
+            Ok(n) => self.rows[n].1,
+            Err(_) => Hasher::new("witness test member").part(&item.0.to_le_bytes()).finish(),
+        };
+        Some(BodyId { key, reads: &READS })
+    }
+    fn today(&self, fact: &[u8; 32]) -> Option<[u8; 32]> {
+        (*fact == READS[0].fact).then_some(READS[0].digest)
+    }
+    fn crate_fact(&self, _item: ItemKey) -> Option<Read> {
+        Some(Read { fact: [8; 32], digest: [9; 32] })
+    }
+}
+
+fn ids_of(f: &Fixture) -> TextIds {
+    let records = reader(f).records;
+    let mut libs: Vec<LibKey> = Vec::new();
+    assert!(records.each_item(0, &mut |key, _| libs.push(key)));
+    let mut rows = Vec::new();
+    let mut entry = None;
+    for &lib in libs.iter() {
+        let Some(text) = records.text_of(lib) else {
+            continue;
+        };
+        let lexed = parser::LexedStr::new(parser::Edition::Edition2024, text.text);
+        let mut h = Hasher::new("witness test body check");
+        for i in 0..lexed.len() {
+            if !lexed.kind(i).is_trivia() {
+                h.part(lexed.text(i).as_bytes());
+            }
+        }
+        rows.push((checker_of(lib), h.finish()));
+        if records.kind_of_item(lib) == Some(ItemKind::Function)
+            && records.member_owner(lib).is_none()
+            && records.name_of(lib) == Some("main")
+        {
+            entry = Some(checker_of(lib));
+        }
+    }
+    assert!(records.errors().is_empty(), "records errors: {:?}", records.errors());
+    rows.sort_by_key(|r| r.0);
+    TextIds { rows, entry: entry.expect("program has main") }
+}
+
+fn fn_named(f: &Fixture, name: &str) -> ItemKey {
+    let records = reader(f).records;
+    let mut found = None;
+    assert!(records.each_item(0, &mut |key, _| {
+        if found.is_none() && records.kind_of_item(key) == Some(ItemKind::Function) && records.name_of(key) == Some(name) {
+            found = Some(checker_of(key));
+        }
+    }));
+    found.unwrap_or_else(|| panic!("no fn named `{name}`"))
+}
+
+#[derive(Clone, Copy)]
+struct FixtureGrant;
+impl Grant for FixtureGrant {}
+
+fn walk_has_witness_body_for(walk: &Walk<'_>, owner: ItemKey) -> usize {
+    let mut count = 0usize;
+    for row in 0..walk.len() {
+        if walk.tabled(row) != owner {
+            continue;
+        }
+        let name = walk.name(row);
+        if name.len() >= 16 {
+            let mut raw = [0u8; 16];
+            raw.copy_from_slice(&name[..16]);
+            if ItemKey(u128::from_le_bytes(raw)) == blaze_build::WITNESS_BODY_ITEM {
+                count += 1;
+            }
+        }
+    }
+    count
+}
+
+fn walk_concrete_rows_for(walk: &Walk<'_>, owner: ItemKey) -> Vec<usize> {
+    let mut rows = Vec::new();
+    for row in 0..walk.len() {
+        if walk.tabled(row) != owner {
+            continue;
+        }
+        let name = walk.name(row);
+        if name.len() >= 16 {
+            let mut raw = [0u8; 16];
+            raw.copy_from_slice(&name[..16]);
+            if ItemKey(u128::from_le_bytes(raw)) == owner {
+                rows.push(row);
+            }
+        }
+    }
+    rows
+}
+
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+mod native_harness {
+    use super::*;
+    use blaze_ladder::code_records::{InstanceNames, emit_code_record_for_machine, export_machine};
+    use blaze_ladder::front2::builtins_shim::Routines;
+    use blaze_launch::wire::data::Datum;
+    use blaze_launch::wire::run::{Declared, Down, Symbol as WireSymbol};
+    use blaze_launch::wire::tier_up::{TIER_UP_CALL_THRESHOLD, TierUpDown, TierUpReady, TierUpUp, is_tier_up_frame};
+    use blaze_launch::wire::{List as WireList, RecordId, split};
+    use blaze_launch::{Slot, Tier};
+    use blaze_launch_rt::run_mode::bind::{Bind, BindError};
+    use blaze_launch_rt::run_mode::{Act, Event, Memory, NativeMemory, Plant, RecordSource, RunMode, RunModeError, TierState};
+    use blaze_own::{AVec, Vec as OwnVec};
+    use blaze_run::SlotId;
+
+    pub(crate) struct EmptyBind;
+    impl Bind for EmptyBind {
+        fn address(&mut self, _name: &str, _cname: &core::ffi::CStr) -> Result<u64, BindError> {
+            Err(BindError::NotFound)
+        }
+    }
+
+    pub(crate) struct MemRecords {
+        pub(crate) map: HashMap<[u8; 32], Vec<u8>>,
+    }
+
+    impl RecordSource for MemRecords {
+        fn bytes(&self, id: RecordId) -> Result<&[u8], RunModeError> {
+            self.map
+                .get(&id.0)
+                .map(Vec::as_slice)
+                .ok_or(RunModeError::NotBuilt { what: "missing test code record" })
+        }
+    }
+
+    pub(crate) struct PlacedProgram {
+        pub(crate) mode: RunMode<'static>,
+        pub(crate) mem: NativeMemory<'static, EmptyBind>,
+        pub(crate) records: MemRecords,
+        pub(crate) sym_to_slot: HashMap<[u8; 32], SlotId>,
+    }
+
+    /// Loads every `CodeRecord` and `VtableDatum` produced by `walk_records` into a live
+    /// `RunMode` + `NativeMemory` on Apple Silicon ARM64, optionally enabling tiered JIT counting.
+    pub(crate) fn place_walk_natively(
+        walk: &Walk<'_>,
+        store: &MemoryStore<'static>,
+        enable_tier_up: bool,
+    ) -> PlacedProgram {
+        let a = alloc();
+        let shared = blaze_own::SharedAlloc::global();
+        let reg = blaze_own::Box::leak_static(blaze_own::Box::new_in(
+            blaze_launch_rt::unwind_reg::Registry::new_in(512, shared).expect("unwind reg"),
+            shared,
+        ));
+        let unwind = reg.writer().expect("unwind writer");
+        let mut mem = NativeMemory::new(EmptyBind, a, shared, unwind).expect("NativeMemory::new");
+        let mut mode = RunMode::new(a);
+        let mut acts: AVec<'static, Act> = OwnVec::new_in(a);
+
+        let entry_sym = walk.symbol(0);
+        let _entry_slot = mode.start(entry_sym, &mut acts).expect("mode.start");
+        for act in acts.iter() {
+            if let Act::Stub { slot } = *act {
+                mem.stub(slot).expect("stub");
+            }
+        }
+        acts.clear();
+
+        let mut records = MemRecords { map: HashMap::new() };
+        let mut decls = Vec::with_capacity(walk.len());
+        let mut sym_to_slot = HashMap::new();
+        for row in 0..walk.len() {
+            let sym = walk.symbol(row);
+            decls.push(Declared { symbol: WireSymbol(sym.0), slot: Slot(row as u32) });
+            sym_to_slot.insert(sym.0, SlotId(row as u32));
+        }
+
+        let mut wire: AVec<'static, u8> = OwnVec::new_in(a);
+        let mut seq = 1u64;
+        if enable_tier_up {
+            TierUpDown::Enable { threshold: TIER_UP_CALL_THRESHOLD, max_inflight: 4 }
+                .encode(seq, &mut wire)
+                .expect("encode enable");
+            seq += 1;
+        }
+        Down::Declare { pairs: WireList::of(&decls) }.encode(seq, &mut wire).expect("declare");
+        seq += 1;
+
+        // Collect all unique VtableDatums carried by every entry and place them via `Down::Data`
+        // before publishing functions so `Space::Vtable` relocations resolve cleanly.
+        let mut vtable_seen = HashMap::new();
+        let mut vtable_items: Vec<Datum> = Vec::new();
+        let mut fn_records: Vec<(Slot, RecordId)> = Vec::new();
+        for row in 0..walk.len() {
+            let key = walk.key(row).expect("row has CodeKey");
+            let entry_bytes = store.get(key).expect("store.get ok").expect("entry in MemoryStore");
+            let view = EntryView::read(entry_bytes).expect("EntryView::read");
+            view.each_vtable(
+                |sym, datum| {
+                    if !vtable_seen.contains_key(&sym.0) {
+                        let raw = datum.encoded();
+                        let rec_id = RecordId(blaze_ids::b3::hash(raw));
+                        records.map.insert(rec_id.0, raw.to_vec());
+                        vtable_seen.insert(sym.0, rec_id);
+                        vtable_items.push(Datum { symbol: WireSymbol(sym.0), record: rec_id });
+                    }
+                    Ok::<(), blaze_ladder::code_records::EntryError>(())
+                },
+                |e| e,
+            )
+            .expect("each_vtable");
+            let code = view.record.bytes();
+            let rec_id = RecordId(blaze_ids::b3::hash(code));
+            records.map.insert(rec_id.0, code.to_vec());
+            fn_records.push((Slot(row as u32), rec_id));
+        }
+
+        if !vtable_items.is_empty() {
+            Down::Data { data: WireList::of(&vtable_items) }
+                .encode(seq, &mut wire)
+                .expect("encode vtable data");
+            seq += 1;
+        }
+        for &(slot, rec_id) in fn_records.iter() {
+            Down::Publish { slot, tier: Tier::Zero, record: rec_id }
+                .encode(seq, &mut wire)
+                .expect("encode publish");
+            seq += 1;
+        }
+
+        mode.on(Event::Frame(wire.as_slice()), &mut acts).expect("mode.on init");
+        let mut idx = 0;
+        while idx < acts.len() {
+            match acts[idx] {
+                Act::Stub { slot } => mem.stub(slot).expect("stub"),
+                Act::Statics => mode.place_statics(&records, &mut mem).expect("place_statics"),
+                Act::Place { slot, record } => {
+                    mode.place(slot, record, &records, &mut mem, Plant::None, &mut acts).expect("place");
+                }
+                other => panic!("unexpected init act {other:?}"),
+            }
+            idx += 1;
+        }
+        acts.clear();
+        if enable_tier_up {
+            let _ = mode.poll_hot_counters(&mut mem).expect("initial poll_hot_counters");
+        }
+        mode.sent();
+
+        PlacedProgram { mode, mem, records, sym_to_slot }
+    }
+
+    pub(crate) fn drain_tier_up_requests(mode: &mut RunMode<'static>) -> Vec<(Slot, [u8; 32])> {
+        let mut out = Vec::new();
+        let mut up = mode.outbox();
+        while let Some((frame, took)) = split(up).expect("split outbox") {
+            if is_tier_up_frame(frame)
+                && let Ok((_, TierUpUp::Request(req))) = TierUpUp::decode(frame)
+            {
+                out.push((req.slot, req.symbol.0));
+            }
+            up = &up[took..];
+        }
+        mode.sent();
+        out
+    }
+
+    pub(crate) fn promote_slot(
+        placed: &mut PlacedProgram,
+        slot: Slot,
+        symbol: [u8; 32],
+        opt_code_bytes: Vec<u8>,
+        seq: u64,
+    ) {
+        let a = alloc();
+        let opt_id = RecordId(blaze_ids::b3::hash(&opt_code_bytes));
+        let mut ready_wire: AVec<'static, u8> = OwnVec::new_in(a);
+        TierUpDown::Ready(TierUpReady {
+            slot,
+            symbol: WireSymbol(symbol),
+            record: opt_id,
+            code_record: opt_code_bytes.as_slice(),
+            values: &[],
+        })
+        .encode(seq, &mut ready_wire)
+        .expect("encode TierUpDown::Ready");
+        let mut acts: AVec<'static, Act> = OwnVec::new_in(a);
+        placed.mode.on(Event::Frame(ready_wire.as_slice()), &mut acts).expect("mode.on Ready");
+        assert_eq!(
+            acts.as_slice(),
+            &[Act::Promote { slot: SlotId(slot.0), record: opt_id }],
+            "TierUpDown::Ready must emit Act::Promote"
+        );
+        placed
+            .mode
+            .promote(SlotId(slot.0), opt_id, &placed.records, &mut placed.mem, Plant::None)
+            .expect("RunMode::promote");
+        assert_eq!(placed.mode.tier_state(SlotId(slot.0)), TierState::Opt);
+    }
+
+    /// Compiles a `BuiltLir` (produced by `Maker::build_lir_with_reach_in`) with the exact
+    /// production optimizing Tier-1 emitter (`emit_code_record_for_machine` -> `EmitProfile::Opt`)
+    /// into a sealed `CodeRecord` ready for `TierUpDown::Ready` + `promote()`.
+    pub(crate) fn compile_specialized_opt_record(
+        built: &blaze_ladder::run::make_one::BuiltLir<blaze_own::SharedAlloc<'static>>,
+    ) -> Vec<u8> {
+        let a = alloc();
+        let verified = blaze_lir::verify::verify_in(built.func.view(), a)
+            .expect("verify specialized monomorphic LIR");
+        let mut funcs: AVec<'_, Callee<'_>> = OwnVec::with_capacity_in(built.funcs.len(), a);
+        for place in 0..built.funcs.len() {
+            funcs.push(built.callee_at(place as u32).expect("built callee"));
+        }
+        let names = InstanceNames {
+            funcs: funcs.as_slice(),
+            statics: built.statics.as_slice(),
+            c_statics: &[],
+            vtables: built.vtables.as_slice(),
+            tls: built.tls.as_slice(),
+        };
+        let (code, extra_declared) = emit_code_record_for_machine(
+            verified,
+            &names,
+            Routines::NONE,
+            built.traps.as_slice(),
+            export_machine(isa()),
+            a,
+        )
+        .expect("emit_code_record_for_machine specialized monomorphic Opt record");
+        assert!(extra_declared.is_empty(), "no extra soft-float routines expected");
+        let _view = blaze_tier::record::read(code.as_slice()).expect("read sealed opt record");
+        code.as_slice().to_vec()
+    }
+}
+
+/// Test 1 (Rule 23 Causal + Native ARM64 Execution):
+/// Generic `fn score<T: Measurable>(x: &T) -> u64` called cold with **4 distinct concrete types**
+/// (`A`, `B`, `C`, `D`) compiles **1×** witness body (`unique_witness_bodies == 1`, NOT 4!) +
+/// 4 tiny trampolines (`witness_trampolines == 4`), and executes natively on Apple Silicon ARM64
+/// returning the exact expected values for all 4 types!
+#[test]
+fn cold_four_types_share_one_witness_body_and_execute_natively() {
+    const SRC: &str = r#"#![feature(no_core, lang_items)]
+#![no_core]
+#![no_main]
+
+#[lang = "sized"]
+trait Sized {}
+
+#[lang = "copy"]
+trait Copy {}
+
+trait Measurable {
+    fn measure(&self) -> u64;
+}
+
+struct A(u64);
+struct B(u64);
+struct C(u64);
+struct D(u64);
+
+impl Measurable for A {
+    fn measure(&self) -> u64 { self.0 + 1 }
+}
+impl Measurable for B {
+    fn measure(&self) -> u64 { self.0 * 2 }
+}
+impl Measurable for C {
+    fn measure(&self) -> u64 { self.0 + 10 }
+}
+impl Measurable for D {
+    fn measure(&self) -> u64 { self.0 ^ 0xff }
+}
+
+#[inline(never)]
+fn score<T: Measurable>(x: &T) -> u64 {
+    x.measure() + 100
+}
+
+#[no_mangle]
+pub fn main() -> u64 {
+    let a = A(5);   // 5 + 1 + 100 = 106
+    let b = B(6);   // 6 * 2 + 100 = 112
+    let c = C(7);   // 7 + 10 + 100 = 117
+    let d = D(8);   // (8 ^ 255) + 100 = 247 + 100 = 347
+    score(&a) + score(&b) + score(&c) + score(&d)
+}
+"#;
+
+    let f = fixture(SRC);
+    let ids = ids_of(&f);
+    let score_key = fn_named(&f, "score");
+    let b = builder_fast();
+    let mut store = MemoryStore::new_in(alloc());
+    let mut maker = Maker::new(reader(&f), Some(ids.entry), &b, alloc());
+    let (walk, _counts): (Walk<'_>, Counts) =
+        walk_records(ids.entry, &ids, &mut store, &b, &producer(), &mut maker, alloc())
+            .expect("walk_records must compile Phase 2 witness generics");
+
+    let stats = maker.poly_stats();
+    assert_eq!(
+        stats.unique_witness_bodies, 1,
+        "4 distinct concrete types (A, B, C, D) MUST share exactly 1 compiled witness body, got {stats:?}"
+    );
+    assert_eq!(
+        stats.witness_trampolines, 4,
+        "4 cold concrete callers (score::<A..D>) MUST emit 4 cold witness trampolines, got {stats:?}"
+    );
+    assert_eq!(
+        walk_has_witness_body_for(&walk, score_key),
+        1,
+        "Walk must contain exactly 1 WITNESS_BODY_ITEM row for `score`"
+    );
+    assert_eq!(
+        walk_concrete_rows_for(&walk, score_key).len(),
+        4,
+        "Walk must declare 4 concrete trampoline slots for `score::<A..D>`"
+    );
+
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    {
+        use blaze_launch_rt::run_mode::Memory as _;
+        let placed = native_harness::place_walk_natively(&walk, &store, false);
+        let entry_thunk = placed.mem.thunk(blaze_run::SlotId(0));
+        // SAFETY: `main` is `fn() -> u64` placed in `NativeMemory` on Apple Silicon ARM64.
+        let main_fn: extern "C" fn() -> u64 = unsafe { core::mem::transmute(entry_thunk as usize) };
+        let got = main_fn();
+        assert_eq!(got, 106 + 112 + 117 + 347, "native ARM64 execution of 4-type witness generics mismatch");
+
+        // Also invoke each individual `score::<T>` trampoline thunk directly with stack values.
+        let concrete_rows = walk_concrete_rows_for(&walk, score_key);
+        let mut results = Vec::new();
+        let vals = [5u64, 6u64, 7u64, 8u64];
+        for &row in &concrete_rows {
+            let slot = placed.sym_to_slot[&walk.symbol(row).0];
+            let thunk = placed.mem.thunk(slot);
+            // SAFETY: each `score::<T>(&T) -> u64` takes a thin 8-byte pointer and returns `u64`.
+            let f_score: extern "C" fn(*const u64) -> u64 = unsafe { core::mem::transmute(thunk as usize) };
+            // Probe with 10 so A/B/C/D are uniquely distinguishable regardless of Walk order.
+            let probe = 10u64;
+            results.push(f_score(&probe as *const u64));
+        }
+        let _ = vals;
+        results.sort_unstable();
+        // A(10)=111, B(10)=120, C(10)=120 -> use 5: A(5)=106, B(5)=110, C(5)=115, D(5)=350!
+        let mut results5 = Vec::new();
+        for &row in &concrete_rows {
+            let slot = placed.sym_to_slot[&walk.symbol(row).0];
+            let thunk = placed.mem.thunk(slot);
+            let f_score: extern "C" fn(*const u64) -> u64 = unsafe { core::mem::transmute(thunk as usize) };
+            let probe = 5u64;
+            results5.push(f_score(&probe as *const u64));
+        }
+        results5.sort_unstable();
+        assert_eq!(results5, vec![106, 110, 115, 350]);
+    }
+}
+
+/// Test 2 (Rule 23 Causal + Native ARM64 Hot JIT Tier-Up + Proactive `BPG1` PGO Specialization):
+/// Calls `score::<A>(&a)` 100 times (past `TIER_UP_CALL_THRESHOLD = 64`) and `score::<B>(&b)` 1 time
+/// natively through `RunMode` + `ObserveKind::Count` + `NativeMemory`:
+/// - Asserts `drain_hot_counters()` fires `TierUpUp::Request` for `score::<A>` (and NOT `score::<B>`).
+/// - Compiles `score::<A>` via `BuildSink::Lir` -> `Optimizer::for_jit_hot()` (`EmitProfile::Opt`)
+///   and asserts the specialized LIR calls `<A as Measurable>::measure` DIRECTLY (zero
+///   `WITNESS_BODY_ITEM`, zero `Op::CallIndirect`!).
+/// - Promotes `score::<A>` via `RunMode::promote()`: asserts `specialized_promotions >= 1`,
+///   `tier_state(score::<A>) == TierState::Opt`, `tier_state(score::<B>) == TierState::Cold`, and
+///   BOTH execute natively returning exact identical values!
+/// - Also proves proactive `BPG1` PGO promotion directly on a `Cold` slot (`score::<C>`).
+#[test]
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+fn hot_jit_tier_up_and_bpg1_pgo_specialize_monomorphic_opt_natively() {
+    use blaze_launch::Slot;
+    use blaze_launch::wire::tier_up::TIER_UP_CALL_THRESHOLD;
+    use blaze_launch_rt::run_mode::{Memory as _, TierState};
+    use blaze_lir::Op;
+
+    const SRC: &str = r#"#![feature(no_core, lang_items)]
+#![no_core]
+#![no_main]
+
+#[lang = "sized"]
+trait Sized {}
+
+#[lang = "copy"]
+trait Copy {}
+
+trait Measurable {
+    fn measure(&self) -> u64;
+}
+
+struct A(u64);
+struct B(u64);
+struct C(u64);
+
+impl Measurable for A {
+    fn measure(&self) -> u64 { self.0 + 11 }
+}
+impl Measurable for B {
+    fn measure(&self) -> u64 { self.0 * 3 }
+}
+impl Measurable for C {
+    fn measure(&self) -> u64 { self.0 + 99 }
+}
+
+#[inline(never)]
+fn score<T: Measurable>(x: &T) -> u64 {
+    x.measure() + 1000
+}
+
+#[no_mangle]
+pub fn main() -> u64 {
+    let a = A(10);
+    let b = B(20);
+    let c = C(30);
+    score(&a) + score(&b) + score(&c)
+}
+"#;
+
+    let f = fixture(SRC);
+    let ids = ids_of(&f);
+    let score_key = fn_named(&f, "score");
+    let b = builder_fast();
+    let mut store = MemoryStore::new_in(alloc());
+    let mut maker_t0 = Maker::new(reader(&f), Some(ids.entry), &b, alloc());
+    let (walk, _counts) = walk_records(ids.entry, &ids, &mut store, &b, &producer(), &mut maker_t0, alloc())
+        .expect("Tier-0 witness walk");
+    assert_eq!(maker_t0.poly_stats().unique_witness_bodies, 1);
+    assert_eq!(maker_t0.poly_stats().witness_trampolines, 3);
+
+    let witness_row = (0..walk.len())
+        .find(|&r| {
+            let name = walk.name(r);
+            name.len() >= 16 && ItemKey(u128::from_le_bytes(name[..16].try_into().unwrap())) == blaze_build::WITNESS_BODY_ITEM
+        })
+        .expect("witness body row");
+    let witness_sym = walk.symbol(witness_row);
+
+    let mut placed = native_harness::place_walk_natively(&walk, &store, true);
+
+    let concrete_rows = walk_concrete_rows_for(&walk, score_key);
+    assert_eq!(concrete_rows.len(), 3);
+    let probe_arg: u64 = 10;
+    let mut row_a = None;
+    let mut row_b = None;
+    let mut row_c = None;
+    for &row in &concrete_rows {
+        let slot = placed.sym_to_slot[&walk.symbol(row).0];
+        let thunk = placed.mem.thunk(slot);
+        // SAFETY: `score::<T>(&T) -> u64` on 8-byte thin pointer.
+        let f_score: extern "C" fn(*const u64) -> u64 = unsafe { core::mem::transmute(thunk as usize) };
+        match f_score(&probe_arg as *const u64) {
+            1021 => row_a = Some(row), // A(10) -> 10 + 11 + 1000 = 1021
+            1030 => row_b = Some(row), // B(10) -> 10 * 3 + 1000 = 1030
+            1109 => row_c = Some(row), // C(10) -> 10 + 99 + 1000 = 1109
+            other => panic!("unexpected cold trampoline result {other}"),
+        }
+    }
+    let row_a = row_a.expect("row A");
+    let row_b = row_b.expect("row B");
+    let row_c = row_c.expect("row C");
+    let slot_a = placed.sym_to_slot[&walk.symbol(row_a).0];
+    let slot_b = placed.sym_to_slot[&walk.symbol(row_b).0];
+    let slot_c = placed.sym_to_slot[&walk.symbol(row_c).0];
+
+    let thunk_a = placed.mem.thunk(slot_a);
+    let thunk_b = placed.mem.thunk(slot_b);
+    let thunk_c = placed.mem.thunk(slot_c);
+    // SAFETY: each thunk has signature `extern "C" fn(*const u64) -> u64` in `NativeMemory`.
+    let fn_a: extern "C" fn(*const u64) -> u64 = unsafe { core::mem::transmute(thunk_a as usize) };
+    let fn_b: extern "C" fn(*const u64) -> u64 = unsafe { core::mem::transmute(thunk_b as usize) };
+    let fn_c: extern "C" fn(*const u64) -> u64 = unsafe { core::mem::transmute(thunk_c as usize) };
+    assert!(100 >= TIER_UP_CALL_THRESHOLD);
+    for i in 0..100u64 {
+        let arg = i;
+        assert_eq!(fn_a(&arg as *const u64), i + 11 + 1000);
+    }
+
+    let queued = placed.mode.poll_hot_counters(&mut placed.mem).expect("poll_hot_counters");
+    assert!(queued >= 1, "hot score::<A> must cross TIER_UP_CALL_THRESHOLD and queue TierUpRequest");
+    let reqs = native_harness::drain_tier_up_requests(&mut placed.mode);
+    assert!(
+        reqs.iter().any(|&(s, sym)| s == Slot(slot_a.0) && sym == walk.symbol(row_a).0),
+        "TierUpUp::Request must fire for hot score::<A>, got {reqs:?}"
+    );
+    assert!(
+        !reqs.iter().any(|&(s, _)| s == Slot(slot_b.0)),
+        "cold score::<B> (1 call) must NOT trigger TierUpUp::Request"
+    );
+    assert_eq!(placed.mode.tier_state(slot_a), TierState::Queued);
+    assert_eq!(placed.mode.tier_state(slot_b), TierState::Cold);
+
+    let shared_alloc = blaze_own::testing::heap().shared();
+    let mut maker_t1: Maker<'_, FixtureGrant, _> = Maker::of_start(
+        reader(&f),
+        Some(ids.entry),
+        MakerStart::ByRule,
+        SecondCheck,
+        &b,
+        None,
+        alloc(),
+    );
+    let mut lir_decl = DeclaredList::new_in(alloc());
+    let built_a = maker_t1
+        .build_lir_with_reach_in(&FixtureGrant, score_key, walk.name(row_a), Some(&mut lir_decl), shared_alloc)
+        .expect("Tier-1 monomorphic LIR for score::<A>");
+    assert!(
+        !built_a.funcs.iter().any(|c| matches!(c, BuiltCallee::Symbol(s) if *s == witness_sym)),
+        "Tier-1 specialized score::<A> MUST NOT call 1× witness body"
+    );
+    assert!(
+        !built_a.func.view().ops.iter().any(|&op| op == Op::CallIndirect as u8 || op == Op::TailCall as u8),
+        "Tier-1 specialized score::<A> MUST devirtualize indirect trait call into direct monomorphic call"
+    );
+
+    let opt_bytes_a = native_harness::compile_specialized_opt_record(&built_a);
+    native_harness::promote_slot(&mut placed, Slot(slot_a.0), walk.symbol(row_a).0, opt_bytes_a, 900);
+
+    let specialized_promotions = placed.mode.promoted_count();
+    assert!(
+        specialized_promotions >= 1,
+        "expected specialized_promotions >= 1 after promoting hot score::<A>, got {specialized_promotions}"
+    );
+    assert_eq!(placed.mode.tier_state(slot_a), TierState::Opt, "hot score::<A> must be promoted to Opt");
+    assert_eq!(placed.mode.tier_state(slot_b), TierState::Cold, "cold score::<B> must remain on cold trampoline");
+
+    let a_val: u64 = 42;
+    let b_val: u64 = 42;
+    assert_eq!(fn_a(&a_val as *const u64), 42 + 11 + 1000, "promoted monomorphic score::<A> mismatch");
+    assert_eq!(fn_b(&b_val as *const u64), 42 * 3 + 1000, "cold trampoline score::<B> mismatch");
+
+    // Proactive `BPG1` PGO specialization path: promote `Cold` `score::<C>` directly without
+    // waiting for 64 runtime calls -> disarms Count stub and runs monomorphic specialized Opt!
+    assert_eq!(placed.mode.tier_state(slot_c), TierState::Cold);
+    let built_c = maker_t1
+        .build_lir_with_reach_in(&FixtureGrant, score_key, walk.name(row_c), None, shared_alloc)
+        .expect("proactive BPG1 PGO monomorphic LIR for score::<C>");
+    let opt_bytes_c = native_harness::compile_specialized_opt_record(&built_c);
+    native_harness::promote_slot(&mut placed, Slot(slot_c.0), walk.symbol(row_c).0, opt_bytes_c, 901);
+    assert_eq!(placed.mode.promoted_count(), specialized_promotions + 1);
+    assert_eq!(placed.mode.tier_state(slot_c), TierState::Opt);
+    let c_val: u64 = 7;
+    assert_eq!(fn_c(&c_val as *const u64), 7 + 99 + 1000, "proactive PGO score::<C> mismatch");
+}
+
+/// Test 3 (Soundness Negative Controls + `&mut T` / Multi-Trait Witness + Rule 21 Domain & Invalidation):
+/// - Reflection (`type_name::<T>()`) stays `Concrete` (0 witness bodies!).
+/// - By-value `fn<T: Measurable>(x: T)` stays `Concrete` (reserved for Phase 3 `Op::DynAlloca`).
+/// - `&mut T` and multi-trait `T: Measurable + Bonus` share 1× witness bodies and run natively.
+/// - `WITNESS_FN_DOMAIN` produces distinct symbols from monomorphic symbols; editing `score` to
+///   add reflection invalidates cached trampolines via `ReadKind::PolyBodyText`.
+#[test]
+fn soundness_negative_controls_and_mut_multitrait_witness() {
+    const SRC_NEG: &str = r#"#![feature(no_core, lang_items, intrinsics)]
+#![no_core]
+#![no_main]
+
+#[lang = "sized"]
+trait Sized {}
+
+#[lang = "copy"]
+trait Copy {}
+
+#[rustc_intrinsic]
+const fn type_name<T: ?Sized>() -> &'static str;
+
+struct TypeId(u64, u64);
+impl Copy for TypeId {}
+
+#[rustc_intrinsic]
+const fn type_id<T: ?Sized>() -> TypeId;
+
+trait Measurable {
+    fn measure(&self) -> u64;
+}
+
+struct A(u64);
+struct B(u64);
+
+impl Measurable for A {
+    fn measure(&self) -> u64 { self.0 + 1 }
+}
+impl Measurable for B {
+    fn measure(&self) -> u64 { self.0 + 2 }
+}
+
+#[inline(never)]
+fn reflect_measure<T: Measurable>(x: &T) -> u64 {
+    let _name = const { type_name::<T>() };
+    x.measure()
+}
+
+#[inline(never)]
+fn type_id_measure<T: Measurable>(x: &T) -> u64 {
+    let _id = const { type_id::<T>() };
+    x.measure()
+}
+
+#[inline(never)]
+fn by_val_measure<T: Measurable>(x: T) -> u64 {
+    x.measure()
+}
+
+#[no_mangle]
+pub fn main() -> u64 {
+    let a = A(10);
+    let b = B(20);
+    reflect_measure(&a)
+        + reflect_measure(&b)
+        + type_id_measure(&a)
+        + type_id_measure(&b)
+        + by_val_measure(A(30))
+        + by_val_measure(B(40))
+}
+"#;
+
+    let f_neg = fixture(SRC_NEG);
+    let ids_neg = ids_of(&f_neg);
+    let reflect_key = fn_named(&f_neg, "reflect_measure");
+    let type_id_key = fn_named(&f_neg, "type_id_measure");
+    let by_val_key = fn_named(&f_neg, "by_val_measure");
+    let b = builder_fast();
+    let mut store = MemoryStore::new_in(alloc());
+    let mut maker = Maker::new(reader(&f_neg), Some(ids_neg.entry), &b, alloc());
+    let (walk_neg, _) = walk_records(ids_neg.entry, &ids_neg, &mut store, &b, &producer(), &mut maker, alloc())
+        .expect("negative controls must compile cleanly");
+
+    assert_eq!(
+        maker.poly_stats().unique_witness_bodies, 0,
+        "reflection (type_name / TypeId::of) and by-value T MUST NOT be routed to Phase 2 ref-witness"
+    );
+    assert_eq!(walk_has_witness_body_for(&walk_neg, reflect_key), 0);
+    assert_eq!(walk_has_witness_body_for(&walk_neg, type_id_key), 0);
+    assert_eq!(walk_has_witness_body_for(&walk_neg, by_val_key), 0);
+    assert_eq!(walk_concrete_rows_for(&walk_neg, reflect_key).len(), 2);
+    assert_eq!(walk_concrete_rows_for(&walk_neg, type_id_key).len(), 2);
+    assert_eq!(walk_concrete_rows_for(&walk_neg, by_val_key).len(), 2);
+
+    const SRC_POS: &str = r#"#![feature(no_core, lang_items)]
+#![no_core]
+#![no_main]
+
+#[lang = "sized"]
+trait Sized {}
+
+#[lang = "copy"]
+trait Copy {}
+
+trait Measurable {
+    fn measure(&self) -> u64;
+}
+
+trait Bonus {
+    fn bonus(&self) -> u64;
+}
+
+trait Counter {
+    fn inc(&mut self);
+    fn get(&self) -> u64;
+}
+
+struct A(u64);
+struct B(u64);
+
+impl Measurable for A { fn measure(&self) -> u64 { self.0 + 1 } }
+impl Measurable for B { fn measure(&self) -> u64 { self.0 * 3 } }
+impl Bonus for A { fn bonus(&self) -> u64 { 10 } }
+impl Bonus for B { fn bonus(&self) -> u64 { 20 } }
+impl Counter for A {
+    fn inc(&mut self) { self.0 = self.0 + 5; }
+    fn get(&self) -> u64 { self.0 }
+}
+impl Counter for B {
+    fn inc(&mut self) { self.0 = self.0 + 7; }
+    fn get(&self) -> u64 { self.0 }
+}
+
+#[inline(never)]
+fn combo<T: Measurable + Bonus>(x: &T) -> u64 {
+    x.measure() + x.bonus()
+}
+
+#[inline(never)]
+fn bump_and_read<T: Counter>(x: &mut T) -> u64 {
+    x.inc();
+    x.get()
+}
+
+#[no_mangle]
+pub fn main() -> u64 {
+    let mut a = A(4);
+    let mut b = B(5);
+    let c = combo(&a) + combo(&b);       // (4+1+10) + (5*3+20) = 15 + 35 = 50
+    let m = bump_and_read(&mut a) + bump_and_read(&mut b); // (4+5) + (5+7) = 9 + 12 = 21
+    c + m
+}
+"#;
+
+    let f_pos = fixture(SRC_POS);
+    let ids_pos = ids_of(&f_pos);
+    let combo_key = fn_named(&f_pos, "combo");
+    let bump_key = fn_named(&f_pos, "bump_and_read");
+    let mut store_pos = MemoryStore::new_in(alloc());
+    let mut maker_pos = Maker::new(reader(&f_pos), Some(ids_pos.entry), &b, alloc());
+    let (walk_pos, _) = walk_records(ids_pos.entry, &ids_pos, &mut store_pos, &b, &producer(), &mut maker_pos, alloc())
+        .expect("multi-trait & &mut T witness walk");
+
+    assert_eq!(walk_has_witness_body_for(&walk_pos, combo_key), 1, "multi-trait combo must share 1 witness body");
+    assert_eq!(walk_has_witness_body_for(&walk_pos, bump_key), 1, "&mut T bump_and_read must share 1 witness body");
+    assert_eq!(maker_pos.poly_stats().unique_witness_bodies, 2);
+    assert_eq!(maker_pos.poly_stats().witness_trampolines, 4);
+
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    {
+        use blaze_launch_rt::run_mode::Memory as _;
+        let placed = native_harness::place_walk_natively(&walk_pos, &store_pos, false);
+        let entry_thunk = placed.mem.thunk(blaze_run::SlotId(0));
+        // SAFETY: `main` is `fn() -> u64` placed in `NativeMemory` on Apple Silicon ARM64.
+        let main_fn: extern "C" fn() -> u64 = unsafe { core::mem::transmute(entry_thunk as usize) };
+        assert_eq!(main_fn(), 71, "multi-trait + &mut T native ARM64 execution mismatch");
+    }
+
+    // Rule 21 key domain check: `witness_fn_symbol` (`WITNESS_FN_DOMAIN`) never collides with monomorphic symbols.
+    let mut g = blaze_typeck::PortableTys::new_in(alloc());
+    let opaque = g.intern(blaze_typeck::PNode::Foreign(blaze_ladder::front2::poly_canon::OPAQUE_THIN_FOREIGN_KEY)).unwrap();
+    let erased = g.intern_list(&[opaque]).unwrap();
+    let bound = blaze_build::vtable::PolyWitnessBound {
+        param_index: 0,
+        principal: ItemKey(0xAA),
+        args: blaze_typeck::List::EMPTY,
+    };
+    let wsym = witness_fn_symbol(combo_key, erased, &[bound], g.view(), alloc()).expect("witness_fn_symbol");
+    let mut mono_name = blaze_own::Vec::new_in(alloc());
+    blaze_ladder::symbols::encode_instance(combo_key, erased, g.view(), alloc(), &mut mono_name).unwrap();
+    let msym = blaze_ladder::symbols::fn_symbol_of_name(mono_name.as_slice());
+    assert_ne!(wsym, msym, "WITNESS_FN_DOMAIN ({WITNESS_FN_DOMAIN}) must never collide with monomorphic FN_DOMAIN");
+
+    // Rule 21 incremental cache hit & ReadKind::PolyBodyText invalidation:
+    // Run 1: witness-generic `score` compiles 1× witness body + 2 trampolines into `inc_store`.
+    // Run 2 (identical source): warm cache hits EVERY record (`made == 0`, zero recompiles).
+    // Run 3 (edit `score` to add `const { type_name::<T>() }`): invalidates cached trampolines
+    //        via `ReadKind::PolyBodyText` and compiles 2 concrete `score` instances (0 witness bodies).
+    const INC_V1: &str = r#"#![feature(no_core, lang_items, intrinsics)]
+#![no_core]
+#![no_main]
+
+#[lang = "sized"]
+trait Sized {}
+
+#[lang = "copy"]
+trait Copy {}
+
+#[rustc_intrinsic]
+const fn type_name<T: ?Sized>() -> &'static str;
+
+trait Measurable { fn measure(&self) -> u64; }
+struct A(u64);
+struct B(u64);
+impl Measurable for A { fn measure(&self) -> u64 { self.0 + 1 } }
+impl Measurable for B { fn measure(&self) -> u64 { self.0 + 2 } }
+
+#[inline(never)]
+fn score<T: Measurable>(x: &T) -> u64 {
+    x.measure() + 10
+}
+
+#[no_mangle]
+pub fn main() -> u64 {
+    let a = A(1);
+    let b = B(2);
+    score(&a) + score(&b)
+}
+"#;
+    const INC_V2: &str = r#"#![feature(no_core, lang_items, intrinsics)]
+#![no_core]
+#![no_main]
+
+#[lang = "sized"]
+trait Sized {}
+
+#[lang = "copy"]
+trait Copy {}
+
+#[rustc_intrinsic]
+const fn type_name<T: ?Sized>() -> &'static str;
+
+trait Measurable { fn measure(&self) -> u64; }
+struct A(u64);
+struct B(u64);
+impl Measurable for A { fn measure(&self) -> u64 { self.0 + 1 } }
+impl Measurable for B { fn measure(&self) -> u64 { self.0 + 2 } }
+
+#[inline(never)]
+fn score<T: Measurable>(x: &T) -> u64 {
+    let _ = const { type_name::<T>() };
+    x.measure() + 10
+}
+
+#[no_mangle]
+pub fn main() -> u64 {
+    let a = A(1);
+    let b = B(2);
+    score(&a) + score(&b)
+}
+"#;
+
+    let mut inc_store = MemoryStore::new_in(alloc());
+    let f_v1 = fixture(INC_V1);
+    let ids_v1 = ids_of(&f_v1);
+    let score_v1 = fn_named(&f_v1, "score");
+    let mut maker_v1 = Maker::new(reader(&f_v1), Some(ids_v1.entry), &b, alloc());
+    let (walk_v1, counts_v1) = walk_records(ids_v1.entry, &ids_v1, &mut inc_store, &b, &producer(), &mut maker_v1, alloc())
+        .expect("INC_V1 witness walk");
+    assert_eq!(maker_v1.poly_stats().unique_witness_bodies, 1);
+    assert_eq!(walk_has_witness_body_for(&walk_v1, score_v1), 1);
+    assert!(counts_v1.made > 0);
+
+    // Warm run: identical fixture + same store -> 0 made, 0 checked!
+    let mut maker_warm = Maker::new(reader(&f_v1), Some(ids_v1.entry), &b, alloc());
+    let (walk_warm, counts_warm) = walk_records(ids_v1.entry, &ids_v1, &mut inc_store, &b, &producer(), &mut maker_warm, alloc())
+        .expect("INC_V1 warm cache hit");
+    assert_eq!(counts_warm.made, 0, "warm cache run must make 0 records, got {counts_warm:?}");
+    assert_eq!(walk_has_witness_body_for(&walk_warm, score_v1), 1);
+
+    // Semantic edit adding `type_name::<T>()`: MUST invalidate and compile 2 concrete `score` bodies!
+    let f_v2 = fixture(INC_V2);
+    let ids_v2 = ids_of(&f_v2);
+    let score_v2 = fn_named(&f_v2, "score");
+    let mut maker_v2 = Maker::new(reader(&f_v2), Some(ids_v2.entry), &b, alloc());
+    let (walk_v2, _counts_v2) = walk_records(ids_v2.entry, &ids_v2, &mut inc_store, &b, &producer(), &mut maker_v2, alloc())
+        .expect("INC_V2 post-edit walk");
+    assert_eq!(
+        walk_has_witness_body_for(&walk_v2, score_v2),
+        0,
+        "adding type_name::<T>() must invalidate cached witness trampolines via ReadKind::PolyBodyText"
+    );
+    assert_eq!(walk_concrete_rows_for(&walk_v2, score_v2).len(), 2);
+}

@@ -154,6 +154,7 @@ pub(crate) fn shim_self_resolved_by<'g, P: FrontEnd>(
 ) -> Result<Instance, NoteError> {
     if blaze_build::vtable_shim_of(called, ground.view()).is_some()
         || blaze_build::mono_outline_of(called, ground.view()).is_some()
+        || blaze_build::witness_body_of(called, ground.view()).is_some()
     {
         return Ok(called);
     }

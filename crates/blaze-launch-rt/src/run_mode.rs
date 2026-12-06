@@ -837,6 +837,7 @@ struct TierUpTracker<'a> {
     max_inflight: usize,
     inflight: usize,
     counted: usize,
+    promoted_count: usize,
     states: AVec<'a, AtomicU8>,
     pending: ADeque<'a, SlotId>,
 }
@@ -850,6 +851,7 @@ impl<'a> TierUpTracker<'a> {
             max_inflight: MAX_INFLIGHT_TIERUP,
             inflight: 0,
             counted: 0,
+            promoted_count: 0,
             states: Vec::new_in(alloc),
             pending: VecDeque::new_in(alloc),
         }
@@ -918,6 +920,9 @@ impl<'a> TierUpTracker<'a> {
         let prev = TierState::from_u8(cell.swap(TierState::Opt.as_u8(), Ordering::AcqRel));
         if prev == TierState::Queued {
             self.inflight = self.inflight.saturating_sub(1);
+        }
+        if prev != TierState::Opt {
+            self.promoted_count = self.promoted_count.saturating_add(1);
         }
         prev
     }
@@ -1166,6 +1171,12 @@ impl<'a> RunMode<'a> {
     /// Number of currently in-flight background opt tier-up requests.
     pub fn inflight_tierup(&self) -> usize {
         self.tier_up.inflight
+    }
+
+    /// Total distinct slots promoted from cold tier (`Fast` / witness trampoline) into optimized
+    /// hot-region code via [`RunMode::promote`] (both runtime `TierUp` and proactive `BPG1` PGO).
+    pub fn promoted_count(&self) -> usize {
+        self.tier_up.promoted_count
     }
 
     /// Enables tiered JIT-on-call with the given call threshold and inflight cap.
@@ -2908,7 +2919,7 @@ impl Layout {
 
 /// The process's run memory: one `sys::Code` mapping laid out as [`Layout`] says, its C names
 /// bound by strategy `B` (run_mode/bind.rs).
-struct NativeMemory<'a, B: Bind> {
+pub struct NativeMemory<'a, B: Bind> {
     /// How a C name the program does not define is bound: [`Dlsym`] or [`Table`].
     bind: B,
     code: crate::sys::Code,
@@ -2972,7 +2983,7 @@ fn map_data() -> Result<u64, RunModeError> {
 impl<'a, B: Bind> NativeMemory<'a, B> {
     /// `queue` is the allocator of the control thread's queue (`table::Shared`), which crosses
     /// threads and lives for the process; `alloc` holds this thread's own tables.
-    fn new(
+    pub fn new(
         bind: B,
         alloc: Alloc<'a>,
         queue: blaze_own::SharedAlloc<'static>,

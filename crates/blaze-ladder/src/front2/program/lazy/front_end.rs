@@ -974,6 +974,19 @@ impl<'n, S: PositionSource<'n>> FrontEnd for LazyProgram<'n, S> {
         Some(blaze_build::vtable::ObjectTrait { supers: &o.supers, tys, methods: &o.methods, shape: o.shape })
     }
 
+    fn trait_of_method(&self, method: ItemKey) -> Option<ItemKey> {
+        let row = self.fn_index(method)?;
+        if !matches!(self.function(row).kind, FnKind::Trait(_)) {
+            return None;
+        }
+        match self.front.keys.origin(method) {
+            Some(crate::front2::keys::Origin::Member { container, kind: crate::front2::keys::MemberKind::Fn, .. }) => {
+                Some(*container)
+            }
+            _ => None,
+        }
+    }
+
     /// fill.rs `object_asked`: `t`'s table from its head and its supertraits' heads, so an
     /// instance's vtable never waits on another body's check (D194).
     fn object_table(&mut self, t: ItemKey) -> Result<bool, crate::run::RunError> {
