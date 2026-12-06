@@ -985,6 +985,7 @@ fn high_perf_warn_by_default_lints_are_registered_in_general() {
     for short in [
         "shared_lock",
         "alloc_in_loop",
+        "collect_then_iter",
         "pointer_chasing_collection",
         "clone_in_loop",
         "indexed_slice_loop",

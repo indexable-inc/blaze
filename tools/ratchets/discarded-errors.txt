@@ -89,7 +89,7 @@ blaze-item-merkle	5
 blaze-js	31
 blaze-keyed	13
 blaze-kit	27
-blaze-ladder	1590
+blaze-ladder	1589
 blaze-launch	11
 blaze-launch-rt	199
 blaze-launcher	26

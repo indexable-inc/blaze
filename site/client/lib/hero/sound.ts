@@ -60,7 +60,7 @@
  */
 import { mulberry32 } from '../film-voices';
 import type { FoxAct } from './behave';
-import { BARK, GROWL, HAPPY, SHAKE, SHIVER, SNEEZE, SNIFF, YAWN } from './foxacts';
+import { BARK, GROWL, HAPPY, JUMP, SHAKE, SHIVER, SNEEZE, SNIFF, YAWN } from './foxacts';
 import type { V3 } from './math';
 import type { Strike, Weather } from './sky';
 import { Bed, type BedAt, type EarLaw, type Head, type Spot, Voice, dirSpot, lateral, spotOf, strikeDir } from './space';
@@ -187,6 +187,7 @@ const FAMILY_OF: Record<SoundKind, Family> = {
 	growl: 'life',
 	bark: 'life',
 	hop: 'life',
+	jump: 'life',
 	alert: 'life',
 	happy: 'life',
 	sleepyLook: 'life',
@@ -2172,6 +2173,14 @@ export function createHeroSound(o: SoundOpts = {}): HeroSound {
 			case 'sneeze':
 				// (A stand-in until it has its own: a sharp huff as the head snaps down.)
 				voice(huffOf(sr, fr, true), FOX_LEVEL.huff, t0 + SNEEZE.at);
+				break;
+			case 'jump':
+				// Up or down the machine: the claws' scuff as the hind legs push off; `dur` on, the four paws down on the
+				// metal in a soft thump (the fore and then the hind), a claw's tick after.
+				hit(P.fox.input, t0, { dur: 0.014, attack: 0.004, hp: 1400, lp: 5500, gain: 0.007 * k }, fr);
+				hit(P.fox.input, t0 + dur, { dur: 0.018, attack: 0.003, lp: 360, gain: 0.03 * k }, fr);
+				hit(P.fox.input, t0 + dur + JUMP.tuck, { dur: 0.014, attack: 0.003, lp: 320, gain: 0.02 * k }, fr);
+				hit(P.fox.input, t0 + dur + 0.006, { dur: 0.0007, attack: 0.001, hp: 2600, lp: 7500, gain: 0.007 * k }, fr);
 				break;
 			case 'happy':
 				// Little whines on some of the bounces.

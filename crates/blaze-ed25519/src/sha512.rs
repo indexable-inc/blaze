@@ -219,9 +219,62 @@ impl Sha512 {
     }
 }
 
+/// Bytes of a SHA-384 digest.
+pub const SHA384_DIGEST_LEN: usize = 48;
+
+/// The initial value for SHA-384, FIPS 180-4 section 5.3.4: the first 64 bits of the fractional
+/// parts of the square roots of the 9th through 16th primes (23..=53).
+pub const IV_384: [u64; 8] = [
+    0xcbbb_9d5d_c105_9ed8,
+    0x629a_292a_367c_d507,
+    0x9159_015a_3070_dd17,
+    0x152f_ecd8_f70e_5939,
+    0x6733_2667_ffc0_0b31,
+    0x8eb4_4a87_6858_1511,
+    0xdb0c_2e0d_64f9_8fa7,
+    0x47b5_481d_befa_4fa4,
+];
+
 /// SHA-512 of `input`, in one call.
 pub fn hash(input: &[u8]) -> [u8; DIGEST_LEN] {
     let mut hasher = Sha512::new();
+    hasher.update(input);
+    hasher.finalize()
+}
+
+/// A SHA-384 computation (FIPS 180-4, section 6.5) fed in pieces: SHA-512's compression function
+/// initialized with [`IV_384`] and truncated to the first 48 bytes.
+#[derive(Clone)]
+pub struct Sha384 {
+    inner: Sha512,
+}
+
+impl Default for Sha384 {
+    fn default() -> Sha384 {
+        Sha384::new()
+    }
+}
+
+impl Sha384 {
+    pub const fn new() -> Sha384 {
+        Sha384 { inner: Sha512 { state: IV_384, buffer: [0; BLOCK_LEN], buffered: 0, fed: 0 } }
+    }
+
+    pub fn update(&mut self, input: &[u8]) {
+        self.inner.update(input);
+    }
+
+    pub fn finalize(self) -> [u8; SHA384_DIGEST_LEN] {
+        let full = self.inner.finalize();
+        let mut out = [0u8; SHA384_DIGEST_LEN];
+        out.copy_from_slice(&full[..SHA384_DIGEST_LEN]);
+        out
+    }
+}
+
+/// SHA-384 of `input`, in one call.
+pub fn hash_384(input: &[u8]) -> [u8; SHA384_DIGEST_LEN] {
+    let mut hasher = Sha384::new();
     hasher.update(input);
     hasher.finalize()
 }

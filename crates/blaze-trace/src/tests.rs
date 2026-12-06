@@ -237,13 +237,15 @@ fn counted_sites(count: &AtomicU64) -> bool {
     span.is_none()
 }
 
+fn on_thread<R: Send + 'static>(f: impl FnOnce() -> R + Send + 'static) -> std::thread::JoinHandle<R> { std::thread::spawn(f) }
+
 /// The invariant: a site no sink wants evaluates none of its fields and formats nothing, with
 /// no sink at all or with a sink that wants nothing; its span is none.
 #[test]
 fn no_sink_evaluates_no_field() {
     static COUNT: AtomicU64 = AtomicU64::new(0);
     // Nothing in this test binary installs an entry sink.
-    std::thread::spawn(|| {
+    on_thread(|| {
         assert!(crate::current().is_none());
         assert!(counted_sites(&COUNT), "no sink: no span");
         assert!(crate::with_thread_sink(&Off, || counted_sites(&COUNT)), "a sink that wants nothing: no span");
@@ -259,7 +261,7 @@ fn no_sink_evaluates_no_field() {
 fn the_oracle_catches_fields_evaluated_for_a_sink() {
     static COUNT: AtomicU64 = AtomicU64::new(0);
     let capture = capture();
-    std::thread::spawn(move || {
+    on_thread(move || {
         assert!(!crate::with_thread_sink(capture, || counted_sites(&COUNT)));
         assert_eq!(COUNT.load(Ordering::Relaxed), 4);
     })
@@ -328,7 +330,7 @@ fn the_rings_hold_each_edge_and_field_as_written() {
         limits: crate::TraceLimits::SHIPPED,
     })
     .unwrap();
-    std::thread::spawn(move || {
+    on_thread(move || {
         let outer = crate::info_span!(target: RING_TARGET, "outer").entered();
         {
             let _inner = crate::info_span!(target: RING_TARGET, "inner", n = 7u64, name = %"a text").entered();
@@ -394,4 +396,77 @@ fn the_oracle_catches_edges_left_out_of_order() {
     assert!(edges_nest(&crossed).is_err());
     assert!(edges_nest(&crossed[..2]).is_err());
     assert!(edges_nest(&[crossed[0], Exit { site: 1, depth: 0, tick: 5, span: 10 }]).is_ok());
+}
+
+/// Multi-threaded lock-free capture test: 8 concurrent threads open, enter, record, clone,
+/// and close nested spans + events across multiple chunks (`> CHUNK_CAP`), verifying zero lost
+/// records, exact nesting, field updates, enter counts, and clean teardown.
+#[test]
+fn per_thread_lock_free_buffers_merge_concurrent_threads_without_loss() {
+    const THREADS: usize = 8;
+    const ITERS: usize = 128;
+
+    let alloc = heap();
+    let cap: &'static Capture<Counter, blaze_own::SharedAlloc<'static>> =
+        blaze_own::Box::leak_static(blaze_own::Box::new_in(Capture::new(Counter::new(), alloc), alloc));
+
+    let mut handles = blaze_own::Vec::with_capacity_in(THREADS, alloc);
+    for tid in 0..THREADS {
+        handles.push(on_thread(move || {
+            crate::with_thread_sink(cap, || {
+                for iter in 0..ITERS {
+                    let outer = crate::info_span!(
+                        "worker_outer",
+                        tid = tid as u64,
+                        iter = iter as u64,
+                        later = crate::field::Empty
+                    );
+                    let _g1 = outer.enter();
+                    outer.record("later", (tid * 1000 + iter) as u64);
+                    {
+                        let inner = crate::info_span!("worker_inner", iter = iter as u64).entered();
+                        crate::info!("inside");
+                        let _cloned = inner.clone();
+                    }
+                }
+            });
+        }));
+    }
+    for h in handles {
+        h.join().expect("trace worker");
+    }
+
+    let records = cap.records();
+    // Each iteration creates: 1 outer span + 1 inner span + 1 event = 3 records.
+    assert_eq!(records.len(), THREADS * ITERS * 3);
+
+    let mut outer_count = 0usize;
+    let mut inner_count = 0usize;
+    let mut event_count = 0usize;
+    for rec in records.iter() {
+        match rec.name {
+            "worker_outer" => {
+                outer_count += 1;
+                assert_eq!(rec.parent, None);
+                assert_eq!(rec.entered, 1);
+                assert!(rec.end.is_some());
+                assert!(rec.field("later").is_some());
+            }
+            "worker_inner" => {
+                inner_count += 1;
+                assert!(rec.parent.is_some());
+                assert_eq!(rec.entered, 1);
+                assert!(rec.end.is_some());
+            }
+            _ if rec.event => {
+                event_count += 1;
+                assert!(rec.parent.is_some());
+                assert_eq!(rec.end, Some(rec.start));
+            }
+            other => panic!("unexpected record {other}"),
+        }
+    }
+    assert_eq!(outer_count, THREADS * ITERS);
+    assert_eq!(inner_count, THREADS * ITERS);
+    assert_eq!(event_count, THREADS * ITERS);
 }

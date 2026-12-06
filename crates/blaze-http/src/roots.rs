@@ -15,7 +15,7 @@ use crate::tls::Tls;
 
 /// Where [`system`] looks on Linux, from the caller's environment (rule 75).
 pub use blaze_core::trust::Places;
-pub use blaze_pqc::rustls_provider::TlsPolicy;
+pub use rustls::crypto::blaze_pqc::TlsPolicy;
 
 /// Why the client's TLS can't be set up.
 #[derive(Debug)]
@@ -85,7 +85,7 @@ pub fn empty_roots() -> rustls::RootCertStore {
 /// certificate and no ALPN. rustls's provider and config are in its heap (the third party's,
 /// std's `Arc`), made once per client.
 pub fn with_roots(roots: rustls::RootCertStore) -> Result<Tls, TlsSetup> {
-    let provider = std::sync::Arc::new(blaze_pqc::rustls_provider::default_provider());
+    let provider = std::sync::Arc::new(rustls::crypto::blaze_pqc::default_provider());
     let config = rustls::ClientConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
         .map_err(TlsSetup::Versions)?
@@ -99,9 +99,9 @@ pub fn with_roots(roots: rustls::RootCertStore) -> Result<Tls, TlsSetup> {
 /// no client certificate and no ALPN.
 pub fn with_roots_policy(
     roots: rustls::RootCertStore,
-    policy: blaze_pqc::rustls_provider::TlsPolicy,
+    policy: rustls::crypto::blaze_pqc::TlsPolicy,
 ) -> Result<Tls, TlsSetup> {
-    let provider = std::sync::Arc::new(blaze_pqc::rustls_provider::provider_with_policy(policy));
+    let provider = std::sync::Arc::new(rustls::crypto::blaze_pqc::provider_with_policy(policy));
     let builder = rustls::ClientConfig::builder_with_provider(provider);
     let builder = if matches!(
         policy,

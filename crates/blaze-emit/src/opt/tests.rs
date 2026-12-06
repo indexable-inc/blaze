@@ -2582,6 +2582,7 @@ mod std_readiness_tests {
             &NoNames,
             crate::opt::CallMode::DirectBl,
             0,
+            true,
             alloc,
         )
         .expect("x86-64 emits packed disjoint slots");
@@ -3893,5 +3894,291 @@ block4 normal:
             assert_eq!(f_br(0, 50), 50);
             assert_eq!(f_br(9, 50), 51);
         }
+    }
+
+    /// Rule 23 causal proof & benchmark for `EmitProfile::MidOpt` vs `EmitProfile::Opt`:
+    /// - `MidOpt` runs ONLY lean linear mid-end (`aegraph` + LICM + BCE) + coalescing `mra`,
+    ///   skipping redundant pre-`aegraph` SROA when already clean AND skipping GEMM, AoS->SoA,
+    ///   AMAC, SMS, 1024-enode `mach_egraph`, `superopt_a64`, and 8-round `auto_vectorize` /
+    ///   `unroll` / `rotate`.
+    /// - Preserves 100% identical `blaze_lir::eval` and native ARM64 execution semantics across
+    ///   all 3 profiles (`Fast`, `MidOpt`, `Opt`).
+    /// - Compiles substantially faster than full `Opt` on a loop-bearing function.
+    #[test]
+    fn midopt_skips_heavy_passes_and_beats_opt_on_loop_fn() {
+        let alloc = test_alloc();
+
+        // Build a slot-free, loop-bearing function with:
+        // - a loop-invariant computation (`(a * 7) ^ (k + 13)`) for LICM,
+        // - redundant CSE + strength-reducible arithmetic (`i * 8`, `x + 0`) for `aegraph`,
+        // - a multi-block loop CFG so BCE runs and heavy Opt passes (GEMM, AMAC, auto-vec,
+        //   unroll, rotate, mach_egraph, superopt) all inspect the loop under `Opt`.
+        let mut b: Builder<_, Full> = Builder::new_in(64, alloc);
+        let sig = b.sig(
+            Conv::C,
+            Variadic::No,
+            &[Param::of(Ty::I64), Param::of(Ty::I64), Param::of(Ty::I64)],
+            &[Param::of(Ty::I64)],
+        );
+        b.set_signature(sig);
+        let [entry, header, body, exit] = [(); 4].map(|_| b.create_block(BlockKind::Normal));
+
+        b.begin(entry);
+        let n = b.param(Ty::I64);
+        let a = b.param(Ty::I64);
+        let k = b.param(Ty::I64);
+        let zero = b.iconst(Ty::I64, 0);
+        let one = b.iconst(Ty::I64, 1);
+        let seven = b.iconst(Ty::I64, 7);
+        let eight = b.iconst(Ty::I64, 8);
+        let thirteen = b.iconst(Ty::I64, 13);
+        b.jump((header, &[zero, zero]));
+
+        b.begin(header);
+        let i = b.param(Ty::I64);
+        let acc = b.param(Ty::I64);
+        let cond = b.icmp(IntCond::Slt, i, n);
+        b.br(Flags::NONE, cond, (body, &[]), (exit, &[acc]));
+
+        b.begin(body);
+        // Loop-invariant subexpression (candidate for LICM) + duplicated CSE subexpression.
+        let inv1 = b.binary(Op::Mul, Flags::NONE, a, seven);
+        let inv2 = b.binary(Op::Add, Flags::NONE, k, thirteen);
+        let inv_mix = b.binary(Op::Xor, Flags::NONE, inv1, inv2);
+        let inv1_dup = b.binary(Op::Mul, Flags::NONE, a, seven);
+        let inv2_dup = b.binary(Op::Add, Flags::NONE, k, thirteen);
+        let inv_mix_dup = b.binary(Op::Xor, Flags::NONE, inv1_dup, inv2_dup);
+        // Strength reduction (`i * 8 -> i << 3`) + identity (`+ 0`).
+        let scaled = b.binary(Op::Mul, Flags::NONE, i, eight);
+        let with_zero = b.binary(Op::Add, Flags::NONE, scaled, zero);
+        let t1 = b.binary(Op::Add, Flags::NONE, acc, inv_mix);
+        let t2 = b.binary(Op::Xor, Flags::NONE, t1, inv_mix_dup);
+        let next_acc = b.binary(Op::Add, Flags::NONE, t2, with_zero);
+        let next_i = b.binary(Op::Add, Flags::NONE, i, one);
+        b.jump((header, &[next_i, next_acc]));
+
+        b.begin(exit);
+        let out = b.param(Ty::I64);
+        b.ret(&[out]);
+
+        let func = b.finish_verified().expect("loop LIR verifies");
+        assert!(func.view().slots.is_empty(), "clean SSA loop has zero stack slots");
+
+        // 1. Causal counter check: `MidOpt` vs `Opt` (release-mode single final verify).
+        let mid_staged = crate::opt::optimize_midopt_midend_with_verify(
+            func.verified(),
+            MAC_ARM64,
+            crate::opt::Plant::None,
+            false,
+            alloc,
+        )
+        .expect("MidOpt midend must succeed");
+        let opt_staged = crate::opt::optimize_opt_midend_with_verify(
+            func.verified(),
+            Some(&NoNames),
+            MAC_ARM64,
+            3,
+            true,
+            Some(blaze_lir::superopt::SuperoptOpts::apple_silicon()),
+            crate::opt::Plant::None,
+            false,
+            alloc,
+        )
+        .expect("Opt midend must succeed");
+
+        let mc = mid_staged.counters();
+        assert_eq!(mc.pre_sroa_runs, 0, "MidOpt must skip redundant pre-aegraph SROA when slot-free");
+        assert_eq!(mc.aegraph_runs, 1, "MidOpt must run single-pass aegraph");
+        assert_eq!(mc.licm_runs, 1, "MidOpt must run LICM on loop-bearing function");
+        assert_eq!(mc.bce_runs, 1, "MidOpt must run linear BCE on multi-block function");
+        assert_eq!(mc.bce_hoist_runs, 0, "MidOpt must skip loop-versioning BCE hoisting");
+        assert_eq!(mc.gemm_runs, 0, "MidOpt must skip optimize_gemm_loops");
+        assert_eq!(mc.aos_to_soa_runs, 0, "MidOpt must skip rewrite_local_aos_to_soa");
+        assert_eq!(mc.amac_runs, 0, "MidOpt must skip interleave_amac_loops");
+        assert_eq!(mc.auto_vectorize_runs, 0, "MidOpt must skip auto_vectorize");
+        assert_eq!(mc.unroll_runs, 0, "MidOpt must skip unroll_scalar_loops");
+        assert_eq!(mc.rotate_runs, 0, "MidOpt must skip rotate_loops");
+        assert_eq!(mc.sms_runs, 0, "MidOpt must skip swing_modulo_schedule");
+        assert_eq!(mc.mach_egraph_runs, 0, "MidOpt must skip 1024-enode optimize_mach_egraph_hot");
+        assert_eq!(mc.superopt_runs, 0, "MidOpt must skip superopt_a64");
+
+        let oc = opt_staged.counters();
+        assert_eq!(oc.pre_sroa_runs, 1, "Opt runs full pre-aegraph SROA/cleanup");
+        assert!(oc.aegraph_runs >= 1, "Opt runs aegraph");
+        assert_eq!(oc.licm_runs, 1, "Opt runs LICM");
+        assert!(oc.gemm_runs >= 1, "Opt runs GEMM recognition on loop");
+        assert!(oc.amac_runs >= 1, "Opt runs AMAC analysis on loop");
+        assert!(oc.auto_vectorize_runs >= 1, "Opt runs auto-vectorize on loop");
+        assert_eq!(oc.mach_egraph_runs, 1, "Opt runs 1024-enode mach_egraph on loop");
+        assert_eq!(oc.superopt_runs, 1, "Opt runs superopt_a64 on loop");
+
+        // 2. Exact Reference-eval semantic equivalence across original, MidOpt, and Opt IR!
+        for &(nv, av, kv) in &[(0i64, 5i64, 9i64), (1, 10, 20), (7, -3, 42), (32, 1234, -999)] {
+            let args = [
+                Val::Int(nv as u64 as u128),
+                Val::Int(av as u64 as u128),
+                Val::Int(kv as u64 as u128),
+            ];
+            let r_orig = eval::run_in(func.view(), &args, 100_000, alloc).unwrap();
+            let r_mid = eval::run_in(mid_staged.view(), &args, 100_000, alloc).unwrap();
+            let r_opt = eval::run_in(opt_staged.view(), &args, 100_000, alloc).unwrap();
+            assert_eq!(r_mid, r_orig, "MidOpt IR diverged from Reference eval on ({nv}, {av}, {kv})");
+            assert_eq!(r_opt, r_orig, "Opt IR diverged from Reference eval on ({nv}, {av}, {kv})");
+        }
+
+        // 3. All 3 `EmitProfile`s seal valid `CodeRecord`s and execute identically on native ARM64!
+        let (rec_fast, _, _) = crate::emit_opt_record_with_profile(
+            func.verified(),
+            &NoNames,
+            &RoutinePlaces::NONE,
+            MAC_ARM64,
+            crate::EmitProfile::Fast,
+            &[],
+            alloc,
+        )
+        .expect("EmitProfile::Fast record emit must succeed");
+        let (rec_mid, _, _) = crate::emit_opt_record_with_profile(
+            func.verified(),
+            &NoNames,
+            &RoutinePlaces::NONE,
+            MAC_ARM64,
+            crate::EmitProfile::MidOpt,
+            &[],
+            alloc,
+        )
+        .expect("EmitProfile::MidOpt record emit must succeed");
+        let (rec_opt, _, _) = crate::emit_opt_record_with_profile(
+            func.verified(),
+            &NoNames,
+            &RoutinePlaces::NONE,
+            MAC_ARM64,
+            crate::EmitProfile::Opt,
+            &[],
+            alloc,
+        )
+        .expect("EmitProfile::Opt record emit must succeed");
+        assert!(blaze_tier::record::seal(rec_fast).is_ok());
+        assert!(blaze_tier::record::seal(rec_mid).is_ok());
+        assert!(blaze_tier::record::seal(rec_opt).is_ok());
+
+        #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+        {
+            let em_fast = Optimizer::fast().emit(func.verified(), &NoNames, MAC_ARM64, alloc).unwrap();
+            let em_mid = Optimizer::mid_opt().emit(func.verified(), &NoNames, MAC_ARM64, alloc).unwrap();
+            let em_opt = Optimizer::for_jit_hot().emit(func.verified(), &NoNames, MAC_ARM64, alloc).unwrap();
+            let (ex_fast, _) = load_exec(em_fast);
+            let (ex_mid, _) = load_exec(em_mid);
+            let (ex_opt, _) = load_exec(em_opt);
+            let f_fast: extern "C" fn(i64, i64, i64) -> i64 = unsafe { ex_fast.as_fn() };
+            let f_mid: extern "C" fn(i64, i64, i64) -> i64 = unsafe { ex_mid.as_fn() };
+            let f_opt: extern "C" fn(i64, i64, i64) -> i64 = unsafe { ex_opt.as_fn() };
+            for &(nv, av, kv) in &[(0i64, 5i64, 9i64), (1, 10, 20), (7, -3, 42), (32, 1234, -999)] {
+                let args = [
+                    Val::Int(nv as u64 as u128),
+                    Val::Int(av as u64 as u128),
+                    Val::Int(kv as u64 as u128),
+                ];
+                let Outcome::Returned(vals) = eval::run_in(func.view(), &args, 100_000, alloc).unwrap() else {
+                    panic!("expected Returned");
+                };
+                let Val::Int(want) = vals[0] else {
+                    panic!("expected Int");
+                };
+                let expected = want as u64 as i64;
+                assert_eq!(f_fast(nv, av, kv), expected, "Fast ARM64 mismatch on ({nv}, {av}, {kv})");
+                assert_eq!(f_mid(nv, av, kv), expected, "MidOpt ARM64 mismatch on ({nv}, {av}, {kv})");
+                assert_eq!(f_opt(nv, av, kv), expected, "Opt ARM64 mismatch on ({nv}, {av}, {kv})");
+            }
+        }
+
+        // 4. Wall-clock speedup benchmark: `MidOpt` vs full `Opt` (both mid-end-only and end-to-end)!
+        // Warm up BOTH mid-end and end-to-end paths first so lazy JIT compilation is excluded.
+        const ITERS: usize = 16;
+        let _ = crate::opt::optimize_midopt_midend_with_verify(
+            func.verified(),
+            MAC_ARM64,
+            crate::opt::Plant::None,
+            false,
+            alloc,
+        )
+        .unwrap();
+        let _ = crate::opt::optimize_opt_midend_with_verify(
+            func.verified(),
+            Some(&NoNames),
+            MAC_ARM64,
+            3,
+            true,
+            Some(blaze_lir::superopt::SuperoptOpts::apple_silicon()),
+            crate::opt::Plant::None,
+            false,
+            alloc,
+        )
+        .unwrap();
+        let _ = Optimizer::mid_opt().emit(func.verified(), &NoNames, MAC_ARM64, alloc).unwrap();
+        let _ = Optimizer::for_jit_hot().emit(func.verified(), &NoNames, MAC_ARM64, alloc).unwrap();
+
+        let t_mid_me = std::time::Instant::now();
+        for _ in 0..ITERS {
+            let _ = std::hint::black_box(
+                crate::opt::optimize_midopt_midend_with_verify(
+                    func.verified(),
+                    MAC_ARM64,
+                    crate::opt::Plant::None,
+                    false,
+                    alloc,
+                )
+                .unwrap(),
+            );
+        }
+        let mid_me_us = t_mid_me.elapsed().as_micros();
+
+        let t_opt_me = std::time::Instant::now();
+        for _ in 0..ITERS {
+            let _ = std::hint::black_box(
+                crate::opt::optimize_opt_midend_with_verify(
+                    func.verified(),
+                    Some(&NoNames),
+                    MAC_ARM64,
+                    3,
+                    true,
+                    Some(blaze_lir::superopt::SuperoptOpts::apple_silicon()),
+                    crate::opt::Plant::None,
+                    false,
+                    alloc,
+                )
+                .unwrap(),
+            );
+        }
+        let opt_me_us = t_opt_me.elapsed().as_micros();
+
+        let t_mid_e2e = std::time::Instant::now();
+        for _ in 0..ITERS {
+            let _ = std::hint::black_box(
+                Optimizer::mid_opt().emit(func.verified(), &NoNames, MAC_ARM64, alloc).unwrap(),
+            );
+        }
+        let mid_e2e_us = t_mid_e2e.elapsed().as_micros();
+
+        let t_opt_e2e = std::time::Instant::now();
+        for _ in 0..ITERS {
+            let _ = std::hint::black_box(
+                Optimizer::for_jit_hot().emit(func.verified(), &NoNames, MAC_ARM64, alloc).unwrap(),
+            );
+        }
+        let opt_e2e_us = t_opt_e2e.elapsed().as_micros();
+
+        let me_speedup = (opt_me_us as f64) / (mid_me_us.max(1) as f64);
+        let e2e_speedup = (opt_e2e_us as f64) / (mid_e2e_us.max(1) as f64);
+        std::eprintln!(
+            "[bench:midopt_vs_opt] iters={ITERS} midend(opt={opt_me_us}us,midopt={mid_me_us}us,speedup={me_speedup:.2}x) e2e(opt={opt_e2e_us}us,midopt={mid_e2e_us}us,speedup={e2e_speedup:.2}x)"
+        );
+        assert!(
+            mid_me_us < opt_me_us,
+            "MidOpt mid-end ({mid_me_us}us) must be strictly faster than full Opt ({opt_me_us}us)"
+        );
+        assert!(
+            mid_e2e_us < opt_e2e_us,
+            "MidOpt end-to-end ({mid_e2e_us}us) must be strictly faster than full Opt ({opt_e2e_us}us)"
+        );
     }
 }

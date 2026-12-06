@@ -3991,7 +3991,6 @@ mod tests {
     use blaze_lir::{
         Flags, IntCond, Op, Ty, VerifiedFunc,
         builder::{Builder, Full, MemAttrs, Param, Variadic},
-        egraph::{RegBudget, opt_optimize_fixpoint_core},
         eval::{self, Outcome, Val},
         func::{BlockKind, Conv, SlotKind},
         verify::verify,
@@ -4161,8 +4160,7 @@ mod tests {
     }
 
     /// Builds a loop-bearing benchmark workload with redundant arithmetic, CSE, strength reduction,
-    /// and constant reassociation so we can measure single-pass `aegraph_optimize` vs legacy
-    /// multi-round `opt_optimize_fixpoint_core`.
+    /// and constant reassociation for single-pass `aegraph_optimize` testing and timing.
     fn build_bench_fn(alloc: Alloc<'_>, chain_len: usize) -> VerifiedFunc<Alloc<'_>> {
         let mut b: Builder<_, Full> = Builder::new_in(64, alloc);
         let sig = b.sig(
@@ -4438,14 +4436,12 @@ mod tests {
     }
 
     #[test]
-    fn aegraph_benchmark_vs_legacy_multi_round_fixpoint() {
+    fn aegraph_single_pass_benchmark() {
         let heap = blaze_own::testing::heap();
         let alloc = heap.alloc();
         let func = build_bench_fn(alloc, 12);
 
-        // Verify semantic equivalence between legacy multi-round fixpoint and single-pass aegraph!
-        let (legacy_fn, legacy_stats, legacy_rounds) =
-            opt_optimize_fixpoint_core(func.view(), RegBudget::AARCH64, 3, alloc).unwrap();
+        // Verify semantic equivalence and causal telemetry of single-pass `aegraph_optimize`!
         let single_out = aegraph_optimize(func.view(), AegraphOpts::new(true), alloc).unwrap();
         assert!(single_out.stats.cse_hits > 0);
         assert!(single_out.stats.strength_reductions > 0);
@@ -4458,9 +4454,7 @@ mod tests {
                 Val::Int(k as u64 as u128),
             ];
             let r_ref = eval::run_in(func.view(), &args, 100_000, alloc).unwrap();
-            let r_leg = eval::run_in(legacy_fn.view(), &args, 100_000, alloc).unwrap();
             let r_new = eval::run_in(single_out.func.view(), &args, 100_000, alloc).unwrap();
-            assert_eq!(r_ref, r_leg);
             assert_eq!(r_ref, r_new);
         }
 
@@ -4488,21 +4482,8 @@ mod tests {
             assert_eq!(f_opt(17, -3, 42), f_ref(17, -3, 42));
         }
 
-        // Apples-to-apples wall-time micro-benchmark:
-        // Legacy multi-round `opt_optimize_fixpoint_core(max_rounds=3)` vs single-pass `aegraph_optimize`.
         const ITERS: usize = 64;
-        // Warmup
-        let _ = opt_optimize_fixpoint_core(func.view(), RegBudget::AARCH64, 3, alloc).unwrap();
         let _ = aegraph_optimize(func.view(), AegraphOpts::new(true), alloc).unwrap();
-
-        let t_legacy = std::time::Instant::now();
-        for _ in 0..ITERS {
-            let _ = std::hint::black_box(
-                opt_optimize_fixpoint_core(func.view(), RegBudget::AARCH64, 3, alloc).unwrap(),
-            );
-        }
-        let legacy_us = t_legacy.elapsed().as_micros();
-
         let t_aegraph = std::time::Instant::now();
         for _ in 0..ITERS {
             let _ = std::hint::black_box(
@@ -4510,12 +4491,9 @@ mod tests {
             );
         }
         let aegraph_us = t_aegraph.elapsed().as_micros();
-
-        let speedup = (legacy_us as f64) / (aegraph_us.max(1) as f64);
         std::eprintln!(
-            "[bench:sota_aegraph] iters={ITERS} legacy_fixpoint(rounds={legacy_rounds},before={},after={})={legacy_us}us single_pass_aegraph(after={},cse={},rewrites={},sr={},dead={})={aegraph_us}us speedup={speedup:.2}x",
-            legacy_stats.insts_before,
-            legacy_stats.insts_after,
+            "[bench:sota_aegraph] iters={ITERS} single_pass_aegraph(before={},after={},cse={},rewrites={},sr={},dead={})={aegraph_us}us",
+            single_out.stats.insts_before,
             single_out.stats.insts_after,
             single_out.stats.cse_hits,
             single_out.stats.rewrites,

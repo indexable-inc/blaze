@@ -11,6 +11,7 @@ import { type Collider, ROPE, type Strand, colliderDist, nearest } from './ivy';
 import { type Rng, type V3, TAU, add, chain, clamp, cross, dot, fbm2, hex, lerp, lerp3, mulS, noise2, norm, rng, rotX, rotY, rotZ, smooth, spline, sub, translate } from './math';
 import { SUN } from './engine';
 import { MAT, type Mesh, WHO } from './mesh';
+import type { Bounds } from './nav';
 
 export const BONE = {
 	robotBody: 1, robotHead: 2, robotArmL: 3, robotArmR: 4, robotKey: 5,
@@ -430,6 +431,125 @@ export const findClearing = (x: number, z: number): number => {
 	for (const f of Object.values(FINDS)) k = Math.min(k, 0.18 + 0.82 * smooth(0.35, 0.95, Math.hypot(x - f.x, z - f.z)));
 	return k;
 };
+/** How the top of a place to stand lies: the `ground` (the slabs and the earth: `groundAt`), or `flat` at height `y`. */
+export type Top = { kind: 'ground' } | { kind: 'flat'; y: number };
+/**
+ * A place a walker can stand, one level of the walkable world: the ground is level 0 (`WALK`, `SOLIDS`); the rest
+ * are the raised places on the machine the fox climbs to on its outing up there (behave.ts `Fox.roofOuting`). `at`:
+ * its footprint (nav.ts `Bounds`: where a body's middle may be); `top`: the height under a foot anywhere over it;
+ * `solids`: what stands on it, as `SOLIDS` (tops as heights in the world, not above the level); `warm`: metal the
+ * fire under it warms (it suns there); `spots`: what the fox goes to there (behave.ts `Fox.roofOuting`), facing
+ * `face` (a heading). Ways from one level to another are `HOPS`; a walker is on one level at a time (behave.ts
+ * `Mover.level`), and paths, the room it has and the ground under its feet are that level's.
+ */
+export type Surface = {
+	name: string;
+	at: Bounds;
+	top: Top;
+	solids: readonly Solid[];
+	warm: boolean;
+	spots: readonly { name: 'edge' | 'chimney' | 'vents' | 'moss'; x: number; z: number; face: number }[];
+};
+/** The drum the fox gets up on first: the green one's lid, inside its rim (the lathe's lid lies 0.879 above its foot, `props`). */
+const STEP_DRUM = DRUMS[0];
+const DRUM_LID = heightAt(STEP_DRUM.x, STEP_DRUM.z) + 0.02 + 0.879;
+/** The catwalk's deck: the slats' tops (`cabinets`). */
+const DECK = CATWALK.y + 0.05;
+/** The firebox's roof, round the stack: moss over iron plate. */
+const ROOF_Y = FIREBOX.y1;
+export const SURFACES = [
+	{ name: 'ground', at: WALK, top: { kind: 'ground' }, solids: SOLIDS, warm: false, spots: [] },
+	{ name: 'drum', at: { x0: STEP_DRUM.x - 0.22, x1: STEP_DRUM.x + 0.22, z0: STEP_DRUM.z - 0.22, z1: STEP_DRUM.z + 0.22 }, top: { kind: 'flat', y: DRUM_LID }, solids: [], warm: false, spots: [] },
+	{
+		name: 'catwalk',
+		at: { x0: CATWALK.x0 + 0.06, x1: CATWALK.x1 - 0.02, z0: CATWALK.z0 + 0.02, z1: CATWALK.z1 - 0.03 },
+		top: { kind: 'flat', y: DECK },
+		// The rail's posts along the front edge (`cabinets`).
+		solids: [0, 1, 2, 3, 4].map((k) => round('rail-post', CATWALK.x0 + (k * (CATWALK.x1 - CATWALK.x0)) / 4, CATWALK.z1, 0.04, DECK + 1.0)),
+		warm: false,
+		spots: [],
+	},
+	{
+		name: 'roof',
+		at: { x0: FIREBOX.x0 + 0.05, x1: FIREBOX.x1 - 0.03, z0: FIREBOX.z0 + 0.05, z1: -2.08, out: [{ x0: FIREBOX.x0, x1: CHEST.at[0] + CHEST.size[0] / 2 + 0.08, z0: FIREBOX.z0, z1: CHEST.at[2] + CHEST.size[2] / 2 + 0.05 }] },
+		top: { kind: 'flat', y: ROOF_Y },
+		// The stack, and its foot's flange (paws keep off it; a head goes over it); the steam chest; the pipe from the dome
+		// where it comes down onto the roof; the pipe along the front edge.
+		solids: [
+			round('stack', STACK[0], STACK[2], 0.64, STACK[1] + 1.95),
+			round('stack foot', STACK[0], STACK[2], 0.8, STACK[1] + 0.14),
+			boxed('steam-chest', CHEST.at[0], CHEST.at[2], CHEST.size[0] / 2 + 0.05, CHEST.size[2] / 2 + 0.05, 0, CHEST.at[1] + CHEST.size[1] / 2 + 0.06),
+			round('pipe', -3.1, -3.9, 0.15, 3.6),
+			boxed('pipe', (FIREBOX.x0 + 0.3 + FIREBOX.x1) / 2, -1.93, (FIREBOX.x1 - FIREBOX.x0 - 0.3) / 2, 0.1, 0, ROOF_Y + 0.4),
+			// (The boiler's end, where it meets the roof: a wall where its round side stands a head's height over the roof.)
+			boxed('boiler', (BOILER.x0 + BOILER.x1) / 2, BOILER.z - 0.2, (BOILER.x1 - BOILER.x0) / 2, 0.85, 0, BOILER.y + BOILER.r),
+		],
+		warm: true,
+		// (Each where the fox fits facing it, whole, on the roof: the moss by the front pipe, the stack's warm side, the
+		// steam chest, and the front edge by the landing, facing out over it toward where the robot keeps.)
+		spots: [
+			{ name: 'moss', x: -2.75, z: -2.7, face: Math.PI * 0.8 },
+			{ name: 'chimney', x: -2.7, z: -2.5, face: Math.PI * 0.92 },
+			{ name: 'vents', x: -3.1, z: -2.7, face: Math.PI * 0.75 },
+			{ name: 'edge', x: -3.05, z: -2.85, face: Math.PI * 1.75 },
+		],
+	},
+] as const satisfies readonly Surface[];
+/**
+ * How thick a raised place's top is taken to be (a lid, a deck, a plate): a part of a body over it and further under
+ * it than this is under it, not in it (behave.ts `Fox.floorAt`, hero-nav-check's `flight`).
+ */
+export const TOP_DEPTH = 0.15;
+/** A level: which of `SURFACES` a walker stands on. 0 is the ground. */
+export type Level = number;
+/** The level of the place named `name` in `SURFACES`. */
+export const levelOf = (name: (typeof SURFACES)[number]['name']): Level => SURFACES.findIndex((s) => s.name === name);
+/** A place the fox goes to up on the machine (`Surface.spots`). */
+export type PerchSpot = Surface['spots'][number];
+/**
+ * A way between two levels: a jump from `a` on level `from` to `b` on level `to`, heading from one to the other (and
+ * back the same way, `hopsFrom`). Every one is a scripted jump (behave.ts `Fox.jump`), never a path's step. The rise
+ * is the tops' difference at the two ends; up or down is its sign. `clear`: how high over the higher end the arc's top
+ * is (what it must get over on the way: the drum's rim, the deck's edge, the pipe along the front of the roof).
+ */
+export type Hop = { from: Level; to: Level; a: readonly [number, number]; b: readonly [number, number]; clear: number };
+export const HOPS: readonly Hop[] = [
+	{ from: 0, to: 1, a: [1.95, 0.5], b: [STEP_DRUM.x, STEP_DRUM.z], clear: 0.18 },
+	{ from: 1, to: 2, a: [STEP_DRUM.x, STEP_DRUM.z], b: [0.15, -1.5], clear: 0.2 },
+	{ from: 2, to: 3, a: [-1.7, -1.5], b: [-2.95, -2.75], clear: 0.55 },
+];
+/** The height of level `level`'s top at (x, z), for a level that is not the ground (`groundAt` is that). */
+export function topAt(level: Level, x: number, z: number): number {
+	const t: Top = SURFACES[level].top;
+	if (t.kind === 'flat') return t.y;
+	throw new Error(`topAt: level ${level} (${SURFACES[level].name}) is the ground: ask groundAt`);
+}
+/** The jumps off level `level`, each as from it: `a` where it springs from, `b` where it lands on level `to`. */
+export function hopsFrom(level: Level): Leap[] {
+	return HOPS.flatMap((h) => (h.from === level ? [{ to: h.to, a: h.a, b: h.b, clear: h.clear }] : h.to === level ? [{ to: h.from, a: h.b, b: h.a, clear: h.clear }] : []));
+}
+/** One jump as it is taken, from where a walker stands: from `a` to `b` on level `to` (a `Hop`, either way). */
+export type Leap = { to: Level; a: readonly [number, number]; b: readonly [number, number]; clear: number };
+/** The jumps from level `from` to level `to`, in order (the fewest: `HOPS` searched breadth first); none if they are one. */
+export function hopRoute(from: Level, to: Level): Leap[] {
+	const via = new Map<Level, { from: Level; leap: Leap }>();
+	const q: Level[] = [from];
+	for (let i = 0; i < q.length && !via.has(to); i++)
+		for (const l of hopsFrom(q[i]))
+			if (l.to !== from && !via.has(l.to)) {
+				via.set(l.to, { from: q[i], leap: l });
+				q.push(l.to);
+			}
+	if (from !== to && !via.has(to)) throw new Error(`hopRoute: no way from ${SURFACES[from].name} to ${SURFACES[to].name} in HOPS`);
+	const out: Leap[] = [];
+	for (let at = to; at !== from; ) {
+		const v = via.get(at);
+		if (!v) throw new Error(`hopRoute: lost the way back at ${SURFACES[at].name}`);
+		out.unshift(v.leap);
+		at = v.from;
+	}
+	return out;
+}
 /** The solid thing at (x, z), if any, counting a walker `margin` wide and stepping over anything up to `step` high. */
 export function solidAt(x: number, z: number, margin = 0, step = 0): Solid | undefined {
 	for (const s of SOLIDS) {
@@ -460,8 +580,11 @@ export function heightAt(x: number, z: number): number {
 	const base = 0.02 + far * (0.55 * (fbm2(x * 0.16 + 3, z * 0.16 + 9) - 0.45) + 0.12 * (noise2(x * 0.9, z * 0.9) - 0.5));
 	return Math.max(base, -0.05) + 0.03 * (noise2(x * 2.3 + 5, z * 2.3) - 0.5);
 }
-/** The ground's height under a walker's foot: the slabs' top (to 6 cm past their edge: a paw half on it is on it), or the earth (behave.ts's walkers). */
-export const groundAt = (x: number, z: number) => (slabAt(x, z, -0.06) ? FLOOR : Math.max(heightAt(x, z), -0.02));
+/**
+ * The ground's height under a walker's foot: the slabs' top (to 6 cm past their edge: a paw half on it is on it), or the
+ * earth (behave.ts's walkers); on a raised `level` (`SURFACES`), its top.
+ */
+export const groundAt = (x: number, z: number, level: Level = 0) => (level ? topAt(level, x, z) : slabAt(x, z, -0.06) ? FLOOR : Math.max(heightAt(x, z), -0.02));
 /**
  * The ground as drawn, for small things on it (birds.ts's birds, worms.ts's worms): the slabs' top to within 3 cm of
  * an edge with no slab beyond (between two slabs there is no step), as the shader's `onSlab` draws it, else the earth.

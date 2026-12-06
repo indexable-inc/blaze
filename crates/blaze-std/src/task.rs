@@ -97,7 +97,7 @@ mod seat;
 #[expect(unsafe_code, reason = "type-erased tasks shared with the pool's workers: each `unsafe` states its invariant")]
 pub(crate) mod threads;
 #[cfg(all(test, not(blaze_check)))]
-mod tests;
+pub(crate) mod tests;
 /// Which worker a task runs on, and its thread's name.
 mod worker;
 #[cfg(all(test, not(blaze_check)))]

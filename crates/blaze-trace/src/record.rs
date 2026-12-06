@@ -188,6 +188,11 @@ pub struct Profile {
     pub(crate) thread_sinks: AtomicU32,
     /// Entries not recorded because their thread found every lane held.
     unrecorded: AtomicU64,
+    /// Process-wide unique id assigned lazily to each [`crate::capture::Capture`] instance so the
+    /// thread-local lane cache never aliases a dropped & reused `Capture` address.
+    pub(crate) next_capture_id: AtomicU64,
+    /// Process-wide unique id assigned once to each thread touching a [`crate::capture::Capture`].
+    pub(crate) next_thread_id: AtomicU64,
 }
 
 impl Profile {
@@ -201,6 +206,8 @@ impl Profile {
             generation: AtomicU32::new(0),
             thread_sinks: AtomicU32::new(0),
             unrecorded: AtomicU64::new(0),
+            next_capture_id: AtomicU64::new(1),
+            next_thread_id: AtomicU64::new(1),
         }
     }
 }
@@ -472,13 +479,23 @@ pub(crate) struct Thread {
     producer: UnsafeCell<Option<Producer<'static, RingsAlloc, SLOT>>>,
     claim: Cell<Claim>,
     depth: Cell<u16>,
+    /// Lazy per-thread id for [`crate::capture::Capture`] lanes.
+    pub(crate) capture_tid: Cell<u64>,
+    /// 1-entry cache `(capture_id, lane_ptr)` for O(1), 0-atomic [`crate::capture::Capture`] lookup.
+    pub(crate) capture_lane: Cell<(u64, *const ())>,
 }
 
 /// The calling thread's half of [`PROFILE`]: capped by the rings' lanes (a thread past them
 /// holds no producer and counts what it would have recorded, [`unrecorded`]).
 #[thread_local]
-pub(crate) static THREAD: Thread =
-    Thread { sink: Cell::new(None), producer: UnsafeCell::new(None), claim: Cell::new(Claim::Open), depth: Cell::new(0) };
+pub(crate) static THREAD: Thread = Thread {
+    sink: Cell::new(None),
+    producer: UnsafeCell::new(None),
+    claim: Cell::new(Claim::Open),
+    depth: Cell::new(0),
+    capture_tid: Cell::new(0),
+    capture_lane: Cell::new((0, ptr::null())),
+};
 
 /// Entries not recorded because their thread found every lane held.
 pub fn unrecorded() -> u64 {

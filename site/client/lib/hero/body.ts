@@ -503,31 +503,35 @@ export class Give {
  * The barrel and its neck are a lathe (with the sash and the ring of rivets), the dial stands out of its chest, the
  * head is its dome with the glass band, the ears are short pegs on the head's sides, the aerial a wire with a ball.
  */
-const BARREL_PROFILE: readonly (readonly [number, number])[] = [[0.2, 0], [0.3, 0.06], [0.343, 0.2], [0.35, 0.22], [0.348, 0.3], [0.338, 0.32], [0.341, 0.404], [0.341, 0.436], [0.31, 0.5], [0.2, 0.6], [0.13, 0.62], [0.1, 0.66], [0.1, 0.7]];
-const EAR_PROFILE: readonly (readonly [number, number])[] = [[0.09, 0.3], [0.09, 0.4], [0.05, 0.43]];
+const BARREL_PROFILE = closed([[0.2, 0], [0.3, 0.06], [0.343, 0.2], [0.35, 0.22], [0.348, 0.3], [0.338, 0.32], [0.341, 0.404], [0.341, 0.436], [0.31, 0.5], [0.2, 0.6], [0.13, 0.62], [0.1, 0.66], [0.1, 0.7]]);
+const EAR_PROFILE = closed([[0.09, 0.3], [0.09, 0.4], [0.05, 0.43]]);
 /** The head's dome about its middle (the head bone's [0, 0.22, 0]): half its length, height and width, the glass band taken in. */
 export const HEAD_AT: V3 = [0, 0.22, 0];
 export const HEAD_HALF: V3 = [0.34, 0.3, 0.366];
 
 /** The signed distance from the point (`rho` from the axis, `y` along it) to a lathe's profile closed on its axis: negative inside. */
-function latheDist(profile: readonly (readonly [number, number])[], rho: number, y: number): number {
-	const n = profile.length;
+function latheDist(poly: Float64Array, rho: number, y: number): number {
+	const m = poly.length / 2;
 	let best = Infinity;
 	let inside = false;
-	// (The polygon: the profile, then down the axis from its last height to its first.)
-	for (let i = 0; i < n + 2; i++) {
-		const a = i < n ? profile[i] : i === n ? [0, profile[n - 1][1]] : [0, profile[0][1]];
-		const k = (i + 1) % (n + 2);
-		const b = k < n ? profile[k] : k === n ? [0, profile[n - 1][1]] : [0, profile[0][1]];
-		const ex = b[0] - a[0];
-		const ey = b[1] - a[1];
-		const wx = rho - a[0];
-		const wy = y - a[1];
+	for (let i = 0; i < m; i++) {
+		const k = i + 1 < m ? i + 1 : 0;
+		const ax = poly[2 * i];
+		const ay = poly[2 * i + 1];
+		const ex = poly[2 * k] - ax;
+		const ey = poly[2 * k + 1] - ay;
+		const wx = rho - ax;
+		const wy = y - ay;
 		const t = Math.min(1, Math.max(0, (wx * ex + wy * ey) / (ex * ex + ey * ey || 1)));
 		best = Math.min(best, Math.hypot(wx - ex * t, wy - ey * t));
-		if (a[1] > y !== b[1] > y && rho < a[0] + ((y - a[1]) / (b[1] - a[1])) * ex) inside = !inside;
+		if (ay > y !== poly[2 * k + 1] > y && rho < ax + ((y - ay) / (poly[2 * k + 1] - ay)) * ex) inside = !inside;
 	}
 	return inside ? -best : best;
+}
+/** A lathe's profile closed into its polygon, flat (x, y pairs): the profile, then down the axis from its last height to its first. Made once: `latheDist` runs inside the robot's arm solve, thousands of times a second of story. */
+function closed(profile: readonly (readonly [number, number])[]): Float64Array {
+	const pts = [...profile, [0, profile[profile.length - 1][1]], [0, profile[0][1]]];
+	return Float64Array.from(pts.flat());
 }
 /** A point of the world in a bone's own frame (the bone turns and moves, and does not scale). */
 export function toLocal(m: M4, p: V3): V3 {

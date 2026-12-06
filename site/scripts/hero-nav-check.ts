@@ -23,8 +23,17 @@
  *              clearing, `MEADOW`) for more than `ROAM` seconds at a time, nor while the fire story plays
  *   sent       the fox sent off exploring to each of the places worth finding (world.ts `FINDS`) in turn, of a dry
  *              morning (behave.ts `Fox.explore`), from wherever it is then, nobody touching anything: it gets there,
- *              and every check above holds on the way there and home, and through the fire story after
+ *              and every check above holds on the way there and home, and through the fire story after; and sent up
+ *              onto the machine's top (`Fox.roofOuting`, jump by jump, world.ts `HOPS`): it gets up there and is
+ *              back down on the ground by the run's end
+ *   flight     in the air between two levels (behave.ts `Mover.hop`) every part of the fox keeps out of what stands
+ *              on the level it lands on as on the one it left, and out of the top of each (the ground, the drum's
+ *              lid, the catwalk's deck, the roof's plate: world.ts `TOP_DEPTH` thick); the checks above that see it from above
+ *              (overlap, bounds) wait till it lands
+ *   edge       a planted paw up on the machine is on the place it stands on (world.ts `SURFACES`), not over its edge
  *   finds      over the run of seeds (10 minutes each or more), the fox went exploring of its own accord at all
+ *   climbed    up on the machine (behave.ts `Fox.roofOuting`) it is down again within `UP` seconds and before the
+ *              fire story plays; over the run of seeds (10 minutes each or more), it went up of its own accord at all
  *   meadow     before anything walks, the way to every find from every fox spot keeps `MEADOW_ROOM` beyond the
  *              fox's body: nothing set down up the meadow may narrow it to a squeeze
  * and it fails (exit 1) if any seed breaks any of them, printing for each kind of breach how many steps broke it and
@@ -54,13 +63,15 @@
  *                                                          the robot dark, for the fox lighter), the footprints, the
  *                                                          puddles, the named spots with their facings, and the first
  *                                                          minutes of both walkers' tracks (needs ImageMagick)
+ *   bun scripts/hero-nav-check.ts --send roof              only the sent outings named (finds, or roof), each on its
+ *                                                          own seed as in the full run: the short loop for one of them
  *   --fair   no weather;  --quiet   one line a seed
  */
 // (engine.ts first: world.ts and shaders.wgsl.ts import each other through it, and entered at world.ts the shader
 // module runs before `POOLS` exists.)
 import '../client/lib/hero/engine';
 import { cameraAxes } from '../client/lib/hero/engine';
-import { DT, Fox, ROBOT_ACTS, type Rehearsed, type Robot, S, SPOTS, STORY_AT, Sim, type SimInput, groundAt, hidesFire, seenTurned } from '../client/lib/hero/behave';
+import { DT, Fox, ROBOT_ACTS, type Rehearsed, type Robot, S, SPOTS, STORY_AT, Sim, type SimInput, arcY, groundAt, hidesFire, seenTurned } from '../client/lib/hero/behave';
 import { type M4, type V3, rng } from '../client/lib/hero/math';
 import { CELL, Grid, nearest, pathLength, within } from '../client/lib/hero/nav';
 import { ABONE, FX, RB, foxBones, robotBones } from '../client/lib/hero/rig';
@@ -68,7 +79,7 @@ import { DAY, type Spell, weatherAt } from '../client/lib/hero/sky';
 import { BARREL_R, FOX_FEET, FOX_TRUNK, bodySolids, foxParts, foxRoom as spineRoom, handShown, robotParts, robotSelf, solidDist3 } from '../client/lib/hero/body';
 import { layWorld } from '../client/lib/hero/scene';
 import { fillOf } from '../client/lib/hero/water';
-import { FINDS, type FindName, POOLS, SOLIDS, WALK } from '../client/lib/hero/world';
+import { FINDS, type FindName, type Level, POOLS, SOLIDS, SURFACES, TOP_DEPTH, WALK, topAt } from '../client/lib/hero/world';
 
 const arg = (name: string): string | undefined => {
 	const i = process.argv.indexOf(`--${name}`);
@@ -86,6 +97,8 @@ const PIERCE = 0.005;
 /** --weather storm (or rain, fog...): that weather the whole run. */
 const FORCE = arg('weather') as Spell['force'];
 const QUIET = has('quiet');
+/** --send roof,log: only those sent outings (the `sent` check), nothing else. */
+const SEND_ONLY = arg('send')?.split(',');
 
 /** A planted foot may drift this far from where it was put down (the leg's reach pulling it), and no further. */
 /** Walks either may give up in half an hour (no way, or stopped four times on the way) before the check fails. */
@@ -122,16 +135,26 @@ const MEADOW_ROOM = 0.1;
 const FOUND = new Map<string, number>(Object.keys(FINDS).map((k) => [k, 0]));
 /** The fox's outings up the meadow over all the seeds. */
 let TRIPS = 0;
+/** The longest the fox may be up on the machine at a time (up, its round of the roof, down), seconds. */
+const UP = 60;
+/** The fox's outings up the machine over all the seeds, and how often it got to the roof, peered down, sunned. */
+const CLIMBS = { climb: 0, roof: 0, peer: 0, sun: 0 };
 /**
  * A sent outing (the `sent` check): from the first moment after `SEND_AT` that both are awake and out of the story, of
- * a dry morning, light (`Sim.night` under 0.2, as `Fox.mayRoam` asks), with the time for it before the gathering, the robot about its machine (within 3 m of its keys). A
+ * a dry morning, light (`Sim.night` under 0.2, as `Fox.mayRoam` asks), with the time for it before the gathering, the
+ * robot about its machine (within 3 m of its keys; anywhere, for the roof, as the fox goes up of its own accord). A
  * night scene still running on past dawn is called off by it (both interrupted: `Sim.direct` then ends it), so the send
  * does not hang on how long other lanes' scenes last. The robot stands where it is meanwhile (`Robot.idle`, `SEND_IDLE`
  * seconds), so that what is checked is the fox's own way there and back (the two meeting on the way is the seeds'
- * part); the run lasts `SEND_MINUTES`, through the fire story after.
+ * part); the run lasts `SEND_MINUTES`, and `SEND_AFTER` seconds past the send at least, through the fire story after.
  */
 const SEND_AT = 60;
 const SEND_MINUTES = 5;
+const SEND_AFTER = 150;
+/** Where the fox is sent: a find, or up onto the machine's top. */
+type Target = FindName | 'roof';
+/** How much of the day must be left to send it (seconds before the gathering): the machine's top asks for more. */
+const SEND_LEFT = { find: 22, roof: 26 };
 /** The seeds the outings are sent on, by turns (fixed: the moment each is sent is part of what is checked). */
 const SEND_SEEDS = [1, 2];
 const SEND_IDLE = 40;
@@ -142,7 +165,7 @@ layWorld();
 type Fail = { seed: number; time: number; who: string; what: string; detail: string; steps: number };
 type Track = { robot: [number, number][]; fox: [number, number][] };
 
-function run(seed: number, track: Track | null, send: FindName | null = null): { fails: Fail[]; stats: Record<string, number | string> } {
+function run(seed: number, track: Track | null, send: Target | null = null): { fails: Fail[]; stats: Record<string, number | string> } {
 	const FAULT = PLANT === 'tail' || PLANT === 'narrow' || PLANT === 'self' ? PLANT : null;
 	const known = PLANT && !FAULT ? SOLIDS.filter((s) => s.name !== PLANT) : SOLIDS;
 	if (PLANT && !FAULT && known.length === SOLIDS.length) throw new Error(`no footprint is named ${PLANT}: ${[...new Set(SOLIDS.map((s) => s.name))].join(', ')}`);
@@ -151,6 +174,8 @@ function run(seed: number, track: Track | null, send: FindName | null = null): {
 	const solids3 = bodySolids();
 	const walls3 = solids3.filter((s) => s.h > 0.2);
 	const lows3 = solids3.filter((s) => s.h <= 0.2);
+	/** What a body on a level meets (world.ts `SURFACES`): the ground's solids, or that raised place's, and which stand as high as a fox's body above its top. */
+	const decks = SURFACES.map((s, l) => (l ? { solids: s.solids, walls: s.solids.filter((k) => k.h > topAt(l, k.x, k.z) + 0.2), lows: s.solids.filter((k) => k.h <= topAt(l, k.x, k.z) + 0.2), at: s.at } : { solids: solids3, walls: walls3, lows: lows3, at: WALK }));
 	const pierce = new Map<string, { depth: number; text: string }>();
 	const insideFor = new Map<string, number>();
 	let foxRoom = { d: Infinity, at: '' };
@@ -173,13 +198,15 @@ function run(seed: number, track: Track | null, send: FindName | null = null): {
 	let ptrFrom = send ? Infinity : 10;
 	let sentAt = -1;
 	const ptr: V3 = [0, 0.1, 2];
-	const steps = Math.round(((send ? SEND_MINUTES : MINUTES) * 60) / DT);
+	let steps = Math.round(((send ? SEND_MINUTES : MINUTES) * 60) / DT);
 	const who = [
 		{ name: 'robot', w: sim.robot as Robot | Fox, r: RB.radius, top: sim.robot.cfg.top },
 		{ name: 'fox', w: sim.fox as Robot | Fox, r: FX.radius, top: sim.fox.cfg.top },
 	];
 	const last = who.map((a) => [a.w.mover.x, a.w.mover.z]);
 	const inMirror = [0, 0];
+	/** The height of the fox's middle last step: in the air, its arc's (`arcY`); else 0 (only a jump's rise is taken off a bone's move, `snap`). */
+	let foxY = 0;
 	const bones: M4[] = [];
 	let prevBones: M4[] = [];
 	const ROBOT_BONES: number[] = [ABONE.robotBody, ABONE.robotHead, ABONE.robotForeL, ABONE.robotForeR];
@@ -197,14 +224,17 @@ function run(seed: number, track: Track | null, send: FindName | null = null): {
 	let phase = sim.story.phase;
 	/** The fox up the meadow: whether now, for how long this time, the longest, how many times it went, in all. */
 	const roam = { on: false, for: 0, most: 0, trips: 0, total: 0 };
+	/** The fox up on the machine: for how long this time, the longest. */
+	const up = { for: 0, most: 0 };
 	for (let k = 0; k < steps; k++) {
 		const t = (k + 1) * DT;
 		// ---- what a visitor might do ----
 		if (!FAIR && !send) input.weather = weatherAt(t, { seed, origin: 0, force: FORCE });
-		if (send && sentAt < 0 && t > SEND_AT && sim.night < 0.2 && sim.untilGather > 22 && sim.story.phase === 'none' && sim.robot.awake && !sim.robot.down && Math.hypot(sim.robot.mover.x - SPOTS.terminal.x, sim.robot.mover.z - SPOTS.terminal.z) < 3 && sim.fox.awake && !sim.fox.asleep) {
+		if (send && sentAt < 0 && t > SEND_AT && sim.night < 0.2 && sim.untilGather > SEND_LEFT[send === 'roof' ? 'roof' : 'find'] && sim.story.phase === 'none' && sim.robot.awake && !sim.robot.down && (send === 'roof' || Math.hypot(sim.robot.mover.x - SPOTS.terminal.x, sim.robot.mover.z - SPOTS.terminal.z) < 3) && sim.fox.awake && !sim.fox.asleep) {
 			sim.robot.interrupt(sim.robot.idle(SEND_IDLE));
-			sim.fox.interrupt(sim.fox.explore([send]));
+			sim.fox.interrupt(send === 'roof' ? sim.fox.roofOuting() : sim.fox.explore([send]));
 			sentAt = t;
+			steps = Math.max(steps, Math.round((t + SEND_AFTER) / DT));
 		}
 		if (t > nextPress) {
 			input.pressed = t;
@@ -253,16 +283,21 @@ function run(seed: number, track: Track | null, send: FindName | null = null): {
 			inMirror[i] = mirror && m.still && hidesFire(m.x, m.z, i ? FX.radius : RB.radius, i ? 0.6 : 1.05) ? inMirror[i] + DT : 0;
 			if (inMirror[i] > 3) bad(i ? 'fox' : 'robot', 'mirror', `stands in the way of the fire's mirror image at (${m.x.toFixed(2)}, ${m.z.toFixed(2)})`);
 		});
-		const stepOf: [number, number][] = [];
+		const stepOf: [number, number, number][] = [];
+		// (In the air the fox's middle rises and falls on its arc: that is taken off its bones' moves, as its step is.)
+		const fl = sim.fox.mover.flight;
+		const foxYNow = fl ? arcY(fl, fl.t / fl.dur) : 0;
+		const foxRise = fl || foxY ? (fl ? foxYNow : groundAt(sim.fox.mover.x, sim.fox.mover.z, sim.fox.mover.level)) - (foxY || groundAt(last[1][0], last[1][1], sim.fox.mover.level)) : 0;
 		who.forEach((a, i) => {
 			const m = a.w.mover;
-			stepOf.push([m.x - last[i][0], m.z - last[i][1]]);
+			stepOf.push([m.x - last[i][0], m.z - last[i][1], i ? foxRise : 0]);
 			if (!Number.isFinite(m.x) || !Number.isFinite(m.z) || !Number.isFinite(m.h)) return bad(a.name, 'nan', `${m.x}, ${m.z}, ${m.h}`);
-			const n = nearest(m.x, m.z);
+			const lv: Level = m.level;
+			const n = nearest(m.x, m.z, lv ? SURFACES[lv].solids : SOLIDS);
 			// (The fox on its way somewhere, outside the fire story whose marks are set: a route planned for its
 			// whole length keeps off things; one planned for a circle brushes them.)
 			if (a.name === 'fox' && !m.still && m.left > 0.5 && sim.story.phase === 'none' && n.d - a.r < foxRoom.d) foxRoom = { d: n.d - a.r, at: `(${m.x.toFixed(2)}, ${m.z.toFixed(2)}), ${sim.time.toFixed(1)} s, by ${n.s?.name}` };
-			if (n.d - a.r < st.clear) {
+			if (!(i && fl) && n.d - a.r < st.clear) {
 				st.clear = n.d - a.r;
 				st.clearAt = `${a.name} at (${m.x.toFixed(2)}, ${m.z.toFixed(2)}), ${sim.time.toFixed(1)} s, by ${n.s?.name}`;
 			}
@@ -271,19 +306,22 @@ function run(seed: number, track: Track | null, send: FindName | null = null): {
 			// Its whole length keeps out of what stands as high as its body; its feet, under its chest and hips, off the
 			// footprints of the low things its head and tail pass over.)
 			if (a.name === 'fox') {
-				const room = Math.min(spineRoom(m.x, m.z, m.h, walls3, [], []), spineRoom(m.x, m.z, m.h, lows3, [], [], FOX_FEET));
-				if (room < -EPS) {
-					const which = solids3.find((s) => spineRoom(m.x, m.z, m.h, [s], [], [], s.h > 0.2 ? undefined : FOX_FEET) < -EPS);
+				const dk = decks[lv];
+				const room = Math.min(spineRoom(m.x, m.z, m.h, dk.walls, [], []), spineRoom(m.x, m.z, m.h, dk.lows, [], [], FOX_FEET));
+				if (room < -EPS && !fl) {
+					const which = dk.solids.find((s) => spineRoom(m.x, m.z, m.h, [s], [], [], dk.walls.includes(s) ? undefined : FOX_FEET) < -EPS);
 					bad(a.name, 'overlap', `its body's line is ${(-room).toFixed(3)} m inside the footprint of ${which?.name}, at (${m.x.toFixed(2)}, ${m.z.toFixed(2)}) heading ${m.h.toFixed(2)}; ${sim.fox.posture} "${sim.fox.act}"; ${sim.fox.walkState}`);
 				}
 			} else if (n.d < a.r - EPS) bad(a.name, 'overlap', `inside ${n.s?.name} by ${(a.r - n.d).toFixed(3)} m at (${m.x.toFixed(2)}, ${m.z.toFixed(2)})`);
 			const edge = a.name === 'fox' ? 0.12 : a.r;
-			if (!within(WALK, m.x, m.z, edge - EPS)) bad(a.name, 'bounds', `(${m.x.toFixed(2)}, ${m.z.toFixed(2)})`);
+			if (!(i && fl) && !within(decks[lv].at, m.x, m.z, edge - EPS)) bad(a.name, 'bounds', `(${m.x.toFixed(2)}, ${m.z.toFixed(2)})${lv ? ` up on the ${SURFACES[lv].name}` : ''}`);
 			const moved = Math.hypot(m.x - last[i][0], m.z - last[i][1]);
 			const v = moved / DT;
 			if (i === 0) st.speedR = Math.max(st.speedR, v);
-			else st.speedF = Math.max(st.speedF, v);
-			if (v > a.top + 1e-3) bad(a.name, 'teleport', `${v.toFixed(2)} m/s, its top speed is ${a.top}`);
+			else if (!fl && !foxY) st.speedF = Math.max(st.speedF, v);
+			// (In the air, `Mover.hop`: no faster than twice the jump's length over its time, the arc's own top speed.)
+			const top = i && fl ? (2 * Math.hypot(fl.bx - fl.ax, fl.bz - fl.az)) / fl.dur : i && foxY ? Infinity : a.top;
+			if (v > top + 1e-3) bad(a.name, 'teleport', `${v.toFixed(2)} m/s, its top speed is ${top.toFixed(2)}`);
 			if (i === 0) {
 				st.walkedR += moved;
 				if (v > 0.05) st.movingR += DT;
@@ -298,8 +336,8 @@ function run(seed: number, track: Track | null, send: FindName | null = null): {
 		// (The robot's barrel and the fox's trunk, neck to rump: its head it turns and ducks, and is held to account
 		// for as a part, below.)
 		const gap = spineRoom(fm.x, fm.z, fm.h, [], [{ x: rm.x, z: rm.z, r: BARREL_R, top: 2 }], [], FOX_TRUNK);
-		st.apart = Math.min(st.apart, gap);
-		if (gap < -EPS) bad('both', 'apart', `the two overlap by ${(-gap).toFixed(3)} m at (${fm.x.toFixed(2)}, ${fm.z.toFixed(2)})`);
+		if (fm.level === rm.level) st.apart = Math.min(st.apart, gap);
+		if (gap < -EPS && fm.level === rm.level) bad('both', 'apart', `the two overlap by ${(-gap).toFixed(3)} m at (${fm.x.toFixed(2)}, ${fm.z.toFixed(2)})`);
 		// Feet, from the skeletons the picture uses.
 		const rb = robotBones(sim.robot.pose, bones);
 		const fb = foxBones(sim.fox.pose, bones);
@@ -319,7 +357,7 @@ function run(seed: number, track: Track | null, send: FindName | null = null): {
 			}
 			// (`:5`: its feet: where each is, planted or how far through its swing, and how far its sole is off the ground.)
 			// (`:7`: the same, every step.)
-			if (TRACE?.[3] === 5 || TRACE?.[3] === 7) console.log(`         feet ${sim.fox.pose.feet.map((f, i) => `(${f.x.toFixed(2)}, ${f.z.toFixed(2)}) ${f.planted ? 'down' : `swing ${f.swing.toFixed(2)}`} to (${f.tx.toFixed(2)}, ${f.tz.toFixed(2)}) ground there ${(groundAt(f.tx, f.tz) * 1000).toFixed(0)} here ${(groundAt(f.x, f.z) * 1000).toFixed(0)}, sole ${((fb.soles[i][1] - groundAt(fb.soles[i][0], fb.soles[i][2])) * 1000).toFixed(0)} mm`).join(' | ')}; speed ${Math.hypot(sim.fox.mover.vx, sim.fox.mover.vz).toFixed(2)}`);
+			if (TRACE?.[3] === 5 || TRACE?.[3] === 7) console.log(`         feet ${sim.fox.pose.feet.map((f, i) => `(${f.x.toFixed(2)}, ${f.z.toFixed(2)}) ${f.planted ? 'down' : `swing ${f.swing.toFixed(2)}`} to (${f.tx.toFixed(2)}, ${f.tz.toFixed(2)}) ground there ${(groundAt(f.tx, f.tz, fm.level) * 1000).toFixed(0)} here ${(groundAt(f.x, f.z, fm.level) * 1000).toFixed(0)}, sole ${((fb.soles[i][1] - groundAt(fb.soles[i][0], fb.soles[i][2], fm.level)) * 1000).toFixed(0)} mm`).join(' | ')}; speed ${Math.hypot(sim.fox.mover.vx, sim.fox.mover.vz).toFixed(2)}`);
 		}
 		const hit = (who: string, part: string, depth: number, into: string, p: V3) => {
 			const key = `${who} ${part}`;
@@ -340,7 +378,7 @@ function run(seed: number, track: Track | null, send: FindName | null = null): {
 			const who = w ? 'fox' : 'robot';
 			const walking = !(w ? sim.fox : sim.robot).mover.still;
 			for (const p of ps)
-				for (const s of solids3) {
+				for (const s of decks[(w ? sim.fox : sim.robot).mover.level].solids) {
 					const far = s.hx + s.hz + 0.6;
 					if (Math.abs(p.p[0] - s.x) > far || Math.abs(p.p[2] - s.z) > far) continue;
 					if (!w && (p.name.startsWith('hand') || p.name.startsWith('elbow') || p.name.startsWith('forearm')) && (s.name === 'stove' || s.name === 'machine')) continue;
@@ -352,6 +390,21 @@ function run(seed: number, track: Track | null, send: FindName | null = null): {
 					}
 				}
 		});
+		// ---- in the air between two levels: clear of what stands where it lands, and above every top it is over ----
+		if (fl)
+			for (const p of parts[1]) {
+				for (const s of decks[fl.to].solids) {
+					const d = solidDist3(s, p.p) - p.r;
+					if (d < -PIERCE) bad('fox', 'flight', `its ${p.name} ${(-d * 1000).toFixed(0)} mm into ${s.name} on the ${SURFACES[fl.to].name} at (${p.p[0].toFixed(2)}, ${p.p[1].toFixed(2)}, ${p.p[2].toFixed(2)}), jumping from the ${SURFACES[fm.level].name}`);
+				}
+				for (const lv of [fm.level, fl.to]) {
+					if (lv && !within(decks[lv].at, p.p[0], p.p[2], 0)) continue;
+					const top = lv ? topAt(lv, p.p[0], p.p[2]) : groundAt(p.p[0], p.p[2]);
+					const into = top - (p.p[1] - p.r);
+					if (into > PIERCE && (!lv || p.p[1] + p.r > top - TOP_DEPTH)) bad('fox', 'flight', `its ${p.name} ${(into * 1000).toFixed(0)} mm into the top of the ${SURFACES[lv].name} at (${p.p[0].toFixed(2)}, ${p.p[1].toFixed(2)}, ${p.p[2].toFixed(2)}), jumping from the ${SURFACES[fm.level].name} to the ${SURFACES[fl.to].name}`);
+				}
+			}
+		foxY = foxYNow;
 		for (const a of parts[0])
 			for (const b of parts[1]) {
 				const d = Math.hypot(a.p[0] - b.p[0], a.p[1] - b.p[1], a.p[2] - b.p[2]) - a.r - b.r;
@@ -364,9 +417,12 @@ function run(seed: number, track: Track | null, send: FindName | null = null): {
 			if (s.room < 0) hit('robot', `${s.part} in itself`, -s.room, `its own ${s.against}`, [rm.x, sim.robot.pose.ground[0], rm.z]);
 		}
 		// Planted feet rest on the ground under them.
+		// (Each on the top of the level it stands on, world.ts `SURFACES`.)
+		const under = (p: V3, i: number) => groundAt(p[0], p[2], i < 2 ? rm.level : fm.level);
 		soles.forEach((p, i) => {
 			if (!(i < 2 ? sim.robot.pose.feet[i].planted : fb.planted[i - 2])) return;
-			const off = Math.abs(p[1] - groundAt(p[0], p[2]));
+			if (i >= 2 && fm.level && !within(decks[fm.level].at, p[0], p[2], 0)) bad('fox', `paw ${i - 2} over the edge`, `planted at (${p[0].toFixed(2)}, ${p[2].toFixed(2)}), off the ${SURFACES[fm.level].name}; fox ${sim.fox.posture} "${sim.fox.act}"`);
+			const off = Math.abs(p[1] - under(p, i));
 			offGround = Math.max(offGround, off);
 			if (off > PIERCE) {
 				const k = `${i < 2 ? 'robot' : `fox ${sim.fox.posture}`} "${(i < 2 ? sim.robot : sim.fox).act}" ${(i < 2 ? rm : fm).still ? 'still' : 'walking'}`;
@@ -374,11 +430,11 @@ function run(seed: number, track: Track | null, send: FindName | null = null): {
 				w.n++;
 				if (off > w.worst) {
 					w.worst = off;
-					w.at = `foot ${i < 2 ? i : i - 2} ${(off * 1000).toFixed(0)} mm ${p[1] > groundAt(p[0], p[2]) ? 'above' : 'in'} at (${p[0].toFixed(2)}, ${p[2].toFixed(2)}), ${sim.time.toFixed(1)} s`;
+					w.at = `foot ${i < 2 ? i : i - 2} ${(off * 1000).toFixed(0)} mm ${p[1] > under(p, i) ? 'above' : 'in'} at (${p[0].toFixed(2)}, ${p[2].toFixed(2)}), ${sim.time.toFixed(1)} s`;
 				}
 				feetOff.set(k, w);
 			}
-			if (off > PIERCE) bad(i < 2 ? 'robot' : 'fox', `foot ${i < 2 ? i : i - 2} off the ground`, `${(off * 1000).toFixed(0)} mm ${p[1] > groundAt(p[0], p[2]) ? 'above' : 'in'} the ground at (${p[0].toFixed(2)}, ${p[2].toFixed(2)}); ${i < 2 ? '' : `fox ${sim.fox.posture} "${sim.fox.act}"`}`);
+			if (off > PIERCE) bad(i < 2 ? 'robot' : 'fox', `foot ${i < 2 ? i : i - 2} off the ground`, `${(off * 1000).toFixed(0)} mm ${p[1] > under(p, i) ? 'above' : 'in'} the ground at (${p[0].toFixed(2)}, ${p[2].toFixed(2)}); ${i < 2 ? '' : `fox ${sim.fox.posture} "${sim.fox.act}"`}`);
 		});
 		const planted = sim.robot.pose.feet.map((f) => f.planted).concat(fb.planted);
 		soles.forEach((p, i) => {
@@ -402,14 +458,14 @@ function run(seed: number, track: Track | null, send: FindName | null = null): {
 				const a = bones[b];
 				const q = prevBones[b];
 				const mine = stepOf[ROBOT_BONES.includes(b) ? 0 : 1];
-				const jump = Math.hypot(a[12] - q[12] - mine[0], a[13] - q[13], a[14] - q[14] - mine[1]);
+				const jump = Math.hypot(a[12] - q[12] - mine[0], a[13] - q[13] - mine[2], a[14] - q[14] - mine[1]);
 				if (!ENDS.includes(b)) st.snap = Math.max(st.snap, jump);
 				else st.whip = Math.max(st.whip, jump);
 				if (jump > (ENDS.includes(b) ? 2 * SNAP : SNAP)) bad(ROBOT_BONES.includes(b) ? 'robot' : 'fox', 'snap', `bone ${b} jumped ${(jump * 100).toFixed(1)} cm in one step, ${((a[12] - q[12] - mine[0]) * 100).toFixed(1)} / ${((a[13] - q[13]) * 100).toFixed(1)} / ${((a[14] - q[14] - mine[1]) * 100).toFixed(1)} cm in x / y / z (acts "${sim.robot.act}", "${sim.fox.act}", fox ${sim.fox.posture}; fox at (${fm.x.toFixed(2)}, ${fm.z.toFixed(2)}), the ground under its feet ${sim.fox.pose.ground.map((v) => (v * 100).toFixed(1)).join(' ')} cm, head ${sim.fox.head.ang ? `solved, ${(sim.fox.head.deep * 1000).toFixed(0)} mm in` : 'as posed'})`);
 			}
 		prevBones = bones.slice();
 		// Out exploring: up the meadow, and back.
-		if (fm.x < MEADOW.x || fm.z < MEADOW.z) {
+		if (fm.level === 0 && (fm.x < MEADOW.x || fm.z < MEADOW.z)) {
 			if (!roam.on) roam.trips++;
 			roam.on = true;
 			roam.for += DT;
@@ -421,6 +477,13 @@ function run(seed: number, track: Track | null, send: FindName | null = null): {
 			roam.on = false;
 			roam.for = 0;
 		}
+		// Up on the machine: down again in time.
+		if (fm.level || fm.flight) {
+			up.for += DT;
+			up.most = Math.max(up.most, up.for);
+			if (up.for > UP) bad('fox', 'climbed', `up on the machine more than ${UP} s at a time, on the ${SURFACES[fm.level].name} at (${fm.x.toFixed(2)}, ${fm.z.toFixed(2)}): ${sim.fox.posture} "${sim.fox.act}"; ${sim.fox.walkState}`);
+			if (sim.story.phase === 'run') bad('fox', 'climbed', `up on the ${SURFACES[fm.level].name} while the fire story plays, at (${fm.x.toFixed(2)}, ${fm.z.toFixed(2)})`);
+		} else up.for = 0;
 		// The story.
 		if (sim.story.phase !== phase) {
 			if (phase === 'gather' && sim.story.phase === 'none') {
@@ -438,10 +501,12 @@ function run(seed: number, track: Track | null, send: FindName | null = null): {
 	}
 	if (send) {
 		if (sentAt < 0) bad('fox', 'sent', `never free to send to the ${send} after ${SEND_AT} s`);
-		else if (!sim.fox.done[`find ${send}`]) bad('fox', 'sent', `sent to the ${send} at ${sentAt.toFixed(1)} s, never got there`);
+		else if (!sim.fox.done[send === 'roof' ? 'roof' : `find ${send}`]) bad('fox', 'sent', `sent to the ${send} at ${sentAt.toFixed(1)} s, never got there`);
+		else if (sim.fox.mover.level) bad('fox', 'sent', `still up on the ${SURFACES[sim.fox.mover.level].name} at the run's end`);
 	} else {
 		for (const name of Object.keys(FINDS)) FOUND.set(name, (FOUND.get(name) ?? 0) + (sim.fox.done[`find ${name}`] ?? 0));
 		TRIPS += roam.trips;
+		for (const k of Object.keys(CLIMBS) as (keyof typeof CLIMBS)[]) CLIMBS[k] += sim.fox.done[k] ?? 0;
 	}
 	const did = (w: Robot | Fox) =>
 		Object.entries(w.done)
@@ -478,6 +543,7 @@ function run(seed: number, track: Track | null, send: FindName | null = null): {
 			"the story's clock at the still's second": st.storyAtStill.toFixed(2),
 			'walks given up (no way), robot / fox': `${sim.robot.failed} / ${sim.fox.failed}`,
 			'the fox up the meadow: times, in all (s), longest at a time (s)': `${roam.trips}, ${roam.total.toFixed(0)}, ${roam.most.toFixed(1)}`,
+			'the fox up the machine: times, to the roof, longest at a time (s)': `${sim.fox.done.climb ?? 0}, ${sim.fox.done.roof ?? 0}, ${up.most.toFixed(1)}`,
 			'robot did': did(sim.robot),
 			'fox did': did(sim.fox),
 		},
@@ -652,7 +718,7 @@ function selfSweep(): { fails: string[]; stats: Record<string, string> } {
 const t0 = performance.now();
 let failed = false;
 // The robot's arms against its own body, every act after every other, and the acting hands from the eye.
-if (!PLANT || PLANT === 'self') {
+if (!SEND_ONLY && (!PLANT || PLANT === 'self')) {
 	const t = performance.now();
 	const { fails, stats } = selfSweep();
 	if (fails.length) failed = true;
@@ -693,7 +759,7 @@ if (!PLANT || PLANT === 'self') {
 	console.log(`${shut.length ? 'FAIL' : 'ok  '} meadow: every find reached from every fox spot with ${MEADOW_ROOM * 100} cm to spare${shut.length ? `; not: ${shut.join(', ')}` : ''}`);
 }
 const track: Track = { robot: [], fox: [] };
-for (const [i, seed] of SEEDS.entries()) {
+for (const [i, seed] of (SEND_ONLY ? [] : SEEDS).entries()) {
 	const { fails, stats } = run(seed, MAP && i === 0 ? track : null);
 	if (fails.length) failed = true;
 	else console.log(`ok   seed ${seed}: ${MINUTES} simulated minutes, ${Math.round((MINUTES * 60) / DT)} steps`);
@@ -703,18 +769,23 @@ for (const [i, seed] of SEEDS.entries()) {
 // The fox sent to each place worth finding in turn (seed by seed), of a dry morning; and over the seeds it went
 // exploring of its own accord (when they run long enough to give it its mornings).
 if (!PLANT) {
-	const names = Object.keys(FINDS) as FindName[];
+	const names: Target[] = [...(Object.keys(FINDS) as FindName[]), 'roof'];
+	const unknown = SEND_ONLY?.filter((n) => !(names as string[]).includes(n));
+	if (unknown?.length) throw new Error(`--send: no outing is named ${unknown.join(', ')}: ${names.join(', ')}`);
 	for (const [i, name] of names.entries()) {
+		if (SEND_ONLY && !SEND_ONLY.includes(name)) continue;
 		const seed = SEND_SEEDS[i % SEND_SEEDS.length];
 		const { fails, stats } = run(seed, null, name);
 		if (fails.length) failed = true;
-		else console.log(`ok   sent: seed ${seed}, to the ${name} and home, ${SEND_MINUTES} simulated minutes`);
+		else console.log(`ok   sent: seed ${seed}, ${name === 'roof' ? `up onto the machine's top (${stats['fox did']?.toString().match(/jump \d+/)?.[0] ?? 'no jumps'})` : `to the ${name}`} and home, ${SEND_MINUTES} simulated minutes`);
 		for (const f of fails) console.log(`FAIL sent to the ${name}, seed ${seed}: ${f.who}: ${f.what} in ${f.steps} step(s), first at ${f.time.toFixed(2)} s: ${f.detail}`);
 		if (!QUIET) console.log(`       fox did: ${stats['fox did']}`);
 	}
-	if (MINUTES >= 10) {
+	if (MINUTES >= 10 && !SEND_ONLY) {
 		if (!TRIPS) failed = true;
 		console.log(`${TRIPS ? 'ok  ' : 'FAIL'} finds: of its own accord ${TRIPS} outing(s) up the meadow; reached ${[...FOUND].map(([k, n]) => `${k} ${n}`).join(', ')}`);
+		if (!CLIMBS.climb) failed = true;
+		console.log(`${CLIMBS.climb ? 'ok  ' : 'FAIL'} climbed: of its own accord ${CLIMBS.climb} outing(s) up the machine; on the roof ${CLIMBS.roof}, peered down ${CLIMBS.peer}, sunned ${CLIMBS.sun}`);
 	}
 }
 if (MAP) await draw(MAP, track);

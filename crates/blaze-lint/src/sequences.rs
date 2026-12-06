@@ -653,6 +653,7 @@ pub(crate) const W_BOX: u16 = word("Box");
 pub(crate) const W_FORMAT: u16 = word("format");
 pub(crate) const W_TO_STRING: u16 = word("to_string");
 pub(crate) const W_TO_OWNED: u16 = word("to_owned");
+pub(crate) const W_TO_VEC: u16 = word("to_vec");
 pub(crate) const W_NEW: u16 = word("new");
 pub(crate) const W_NEW_IN: u16 = word("new_in");
 pub(crate) const W_WITH_CAPACITY: u16 = word("with_capacity");
@@ -721,7 +722,10 @@ pub(crate) const WORD_CLASS: [u64; WORDS.len()] = {
     );
     mark_all(
         &mut table,
-        &["Vec", "String", "HashMap", "BTreeMap", "HashSet", "BTreeSet", "VecDeque", "format", "to_string", "to_owned"],
+        &[
+            "Vec", "String", "HashMap", "BTreeMap", "HashSet", "BTreeSet", "VecDeque",
+            "format", "to_string", "to_owned", "to_vec",
+        ],
         WC_MOD_ALLOC_LOOP,
     );
     mark_all(&mut table, &["LinkedList", "Box"], WC_MOD_PTR_CHASE);
