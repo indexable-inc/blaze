@@ -216,6 +216,23 @@ impl<T: PlainKey> KeyHash<[T]> for FixedState {
     }
 }
 
+// Keep `Borrow<[T]>` hash parity for owned slice containers under `FixedState`: `Map<Vec<u8, A>, V>`
+// and `Map<Box<[u8], A>, V>` queried with `&[u8]` must hash the stored key by the exact same
+// `hash_bytes(bytes_of_slice(..), T::UNIFORM)` path that `KeyHash<[T]>` uses for the probe.
+impl<T: PlainKey, A: core::alloc::Allocator> KeyHash<blaze_own::Vec<T, A>> for FixedState {
+    #[inline(always)]
+    fn hash_key(&self, key: &blaze_own::Vec<T, A>) -> u64 {
+        hash_bytes(bytes_of_slice(key.as_slice()), T::UNIFORM)
+    }
+}
+
+impl<T: PlainKey, A: core::alloc::Allocator> KeyHash<blaze_own::Box<[T], A>> for FixedState {
+    #[inline(always)]
+    fn hash_key(&self, key: &blaze_own::Box<[T], A>) -> u64 {
+        hash_bytes(bytes_of_slice(key.as_ref()), T::UNIFORM)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::{alloc::Global, collections::BTreeMap, vec::Vec};
@@ -252,6 +269,30 @@ mod tests {
         assert_eq!(KeyHash::<u32>::hash_key(&sip, &7), BuildHasher::hash_one(&sip, 7u32));
         let by_hash = BuildKeyHasher::default();
         assert_eq!(KeyHash::<u64>::hash_key(&by_hash, &7), by_hash.hash_one(7u64));
+    }
+
+    /// `Borrow<[T]>` hash parity under `FixedState`: `blaze_own::Vec<u8, _>` and
+    /// `blaze_own::Box<[u8], _>` keys must hash identically to `&[u8]` probes (short and long).
+    #[test]
+    fn owned_slice_keys_match_slice_probes_under_fixed_state() {
+        let alloc = blaze_own::testing::heap().alloc();
+        let mut vec_map: HashMap<blaze_own::Vec<u8, _>, u32, _> = HashMap::new_in(alloc);
+        let mut box_map: HashMap<blaze_own::Box<[u8], _>, u32, _> = HashMap::new_in(alloc);
+        for (idx, bytes) in [&b""[..], &b"abc"[..], &b"eight_b!"[..], &b"longer_canonical_query_key_0123456789"[..]]
+            .into_iter()
+            .enumerate()
+        {
+            let mut v = blaze_own::Vec::new_in(alloc);
+            v.extend_from_slice(bytes);
+            assert_eq!(KeyHash::<blaze_own::Vec<u8, _>>::hash_key(&FixedState, &v), KeyHash::<[u8]>::hash_key(&FixedState, bytes));
+            vec_map.insert(v, idx as u32);
+            assert_eq!(vec_map.get(bytes), Some(&(idx as u32)), "Vec<u8> slice probe must hit for len {}", bytes.len());
+
+            let b = blaze_own::Box::from_slice_in(bytes, alloc);
+            assert_eq!(KeyHash::<blaze_own::Box<[u8], _>>::hash_key(&FixedState, &b), KeyHash::<[u8]>::hash_key(&FixedState, bytes));
+            box_map.insert(b, idx as u32);
+            assert_eq!(box_map.get(bytes), Some(&(idx as u32)), "Box<[u8]> slice probe must hit for len {}", bytes.len());
+        }
     }
 
     /// A digest-like key, uniform, as `blaze_ids::ContentId` is.

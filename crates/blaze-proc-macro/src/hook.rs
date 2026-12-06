@@ -931,7 +931,7 @@ impl<C: ExpandCx> ExpandCx for ProcCx<'_, '_, C> {
 mod exports_tests {
     #[test]
     fn exports_distinguishes_loaded_empty_from_missing_or_unregistered() {
-        use std::{env, path::PathBuf};
+        use std::path::PathBuf;
 
         use blaze_expand::ProcKind;
         use blaze_id::{ContentId, CrateItemKey};
@@ -942,8 +942,9 @@ mod exports_tests {
 
         let heap = blaze_own::testing::heap();
         let runtime = Runtime::new(heap).expect("runtime");
-        let tmp = env::temp_dir();
-        let store = DirStore::new(tmp.as_path());
+        let sim_io = bstd::io::Io::sim(1);
+        let sim_root = sim_io.need_fs().expect("sim fs").root();
+        let store = DirStore::expansions(sim_io.spawner(), sim_io.boot().ok(), &sim_root);
         let mut procs = super::ProcMacros::new(super::ProcMacrosOpts { runtime: &runtime, store: &store, limits: Limits::STANDARD, comptime_patch: super::ComptimePatch::Off });
 
         let key_with = CrateItemKey(ContentId([1; 32]));

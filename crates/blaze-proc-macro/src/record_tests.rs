@@ -652,3 +652,209 @@ fn c_probe_repair_preserves_both_op_and_unlock_errors() {
         Err(FilesError::Stopped { .. })
     ));
 }
+
+/// Scans Rust source `text` (outside `#[cfg(test)]` items and comments) and returns the first line
+/// number containing a forbidden ambient `native_world` / `Io::native` / `NativeWorld` call.
+fn first_prod_native_world_line(text: &str) -> Option<usize> {
+    let mut cfg_test_pending = false;
+    let mut cfg_test_depth: usize = 0;
+    let mut in_block_comment = false;
+    for (idx, raw_line) in text.lines().enumerate() {
+        let mut line = raw_line.trim();
+        if in_block_comment {
+            if let Some((_, after)) = line.split_once("*/") {
+                in_block_comment = false;
+                line = after.trim();
+            } else {
+                continue;
+            }
+        }
+        if let Some((before, _)) = line.split_once("//") {
+            line = before.trim();
+        }
+        if let Some((before, rest)) = line.split_once("/*") {
+            if !rest.contains("*/") {
+                in_block_comment = true;
+            }
+            line = before.trim();
+        }
+        if line.is_empty() {
+            continue;
+        }
+        if cfg_test_depth > 0 {
+            for b in line.bytes() {
+                if b == b'{' {
+                    cfg_test_depth += 1;
+                } else if b == b'}' {
+                    cfg_test_depth -= 1;
+                }
+            }
+            continue;
+        }
+        if line.starts_with("#[cfg(test)]") {
+            cfg_test_pending = true;
+            continue;
+        }
+        if cfg_test_pending {
+            if line.starts_with("#[") {
+                continue;
+            }
+            if line.contains('{') {
+                let opens = line.bytes().filter(|&b| b == b'{').count();
+                let closes = line.bytes().filter(|&b| b == b'}').count();
+                cfg_test_depth = opens.saturating_sub(closes);
+                cfg_test_pending = false;
+                continue;
+            }
+            if line.ends_with(';') {
+                cfg_test_pending = false;
+                continue;
+            }
+            continue;
+        }
+        if line.contains("native_world(") || line.contains("Io::native(") || line.contains("NativeWorld") {
+            return Some(idx + 1);
+        }
+    }
+    None
+}
+
+/// Causal regression gate (Rule 23 + Rule 75): verifies zero production `native_world(` /
+/// `Io::native(` / `NativeWorld` sites remain anywhere under `crates/blaze-proc-macro/src/`, so
+/// parallel build scripts can never exhaust Linux `RLIMIT_MEMLOCK` with `io_uring_setup ENOMEM`.
+/// Includes a planted-bug control proving the scanner catches a synthetic production call.
+#[test]
+fn zero_production_native_world_or_io_native_in_proc_macro_src() {
+    // Planted-bug controls (Rule 23): scanner must flag production calls and ignore #[cfg(test)].
+    bstd::test::assert_eq!(
+        first_prod_native_world_line("fn prod() { let _ = native_world(p); }\n"),
+        Some(1),
+        "scanner must catch production native_world("
+    );
+    bstd::test::assert_eq!(
+        first_prod_native_world_line("fn prod() {\n    let _ = Io::native(w);\n}\n"),
+        Some(2),
+        "scanner must catch production Io::native("
+    );
+    bstd::test::assert_eq!(
+        first_prod_native_world_line("#[cfg(test)]\nfn helper() {\n    let _ = native_world(p);\n}\n"),
+        None,
+        "scanner must allow #[cfg(test)] helpers"
+    );
+
+    let (src_io, manifest_root) = super::native_world(super::Path::new(env!("CARGO_MANIFEST_DIR"))).expect("manifest dir world");
+    let src_root = manifest_root.subdir(&bstd::path::Path::new("src").expect("src"));
+    let cx = src_io.cx(core::time::Duration::from_secs(60), bstd::mem::TASK_FRAME).expect("cx");
+    let alloc = blaze_own::testing::heap().alloc();
+    let mut files = blaze_own::Vec::new_in(alloc);
+    let limits = bstd::fs::WalkLimits { folders: 256, entries: 4096, depth: 16 };
+    src_root
+        .walk(&cx, None, limits, cx.frame(), |entries, enter| {
+            for i in 0..entries.len() {
+                if entries.kind(i) == bstd::fs::EntryKind::Dir {
+                    enter.enter(i);
+                    continue;
+                }
+                let name = entries.name(i);
+                if name.ends_with(".rs") && name != "tests.rs" && !name.ends_with("_tests.rs") {
+                    let rel = entries.path(i).expect("walk rel path");
+                    files.push(rel);
+                }
+            }
+            Ok::<_, bstd::fs::FsError>(())
+        })
+        .expect("walk src");
+    let scanned = files.len();
+    for bpath in files.iter() {
+        let mut bytes = bstd::mem::Bytes::new_in(cx.frame(), "proc-macro src scan");
+        src_root.read_all(&cx, bpath, &mut bytes).expect("read src file");
+        let text = core::str::from_utf8(bytes.as_slice()).expect("utf8 src file");
+        if let Some(line) = first_prod_native_world_line(text) {
+            panic!(
+                "production native_world/Io::native call forbidden in crates/blaze-proc-macro/src/{}:{line} (exhausts Linux RLIMIT_MEMLOCK)",
+                bpath.as_str()
+            );
+        }
+    }
+    assert!(scanned >= 15, "expected to scan >= 15 production .rs files, scanned {scanned}");
+}
+
+/// Causal capability-reuse test (Rule 23 + Rule 75 + Rule 102): proves `record::open_fs_root`,
+/// `record::subdir_for_abs`, `DirStore::expansions`, `native_script::{listed_under, walk_tree,
+/// store_out_dir, remove}`, and `native_unit::{fresh_folder, RunWorkGuard}` all reuse a single
+/// caller-provided `Sim` `Io` capability with zero real OS/io_uring worlds opened.
+#[test]
+fn proc_macro_reuses_caller_sim_io_without_opening_native_worlds() {
+    use blaze_own::Share as _;
+    use bstd::{fs::Durable, mem::TASK_FRAME, path::Path as BPath};
+
+    let sim_io = Io::sim(42);
+    let fs = sim_io.need_fs().expect("sim fs");
+    let cx = sim_io.cx(core::time::Duration::from_secs(60), TASK_FRAME).expect("sim cx");
+
+    let fs_root = super::open_fs_root(&cx, &fs, "/work/run").expect("open_fs_root on Sim");
+    assert!(
+        fs_root.world().shares_world(&sim_io),
+        "open_fs_root must reuse caller's Sim Io world without spawning a second world"
+    );
+
+    let store_dir = super::subdir_for_abs(&fs_root, "/store").expect("subdir_for_abs /store");
+    assert!(store_dir.world().shares_world(&sim_io), "subdir_for_abs must share caller Io");
+    let dir_store = DirStore::expansions(sim_io.spawner(), sim_io.boot().ok(), &store_dir);
+    let _ = dir_store.replaced();
+
+    #[cfg(feature = "runtime")]
+    {
+        let alloc = blaze_own::testing::heap().alloc();
+        let work_dir = super::subdir_for_abs(&fs_root, "/work").expect("subdir_for_abs /work");
+        assert!(work_dir.world().shares_world(&sim_io));
+
+        // 1. `native_unit::fresh_folder` + `RunWorkGuard` operate purely on caller's Sim Dir.
+        let mut guard = crate::native_unit::RunWorkGuard::with_world(&fs_root, work_dir.share(), alloc);
+        let out_folder = crate::native_unit::fresh_folder(
+            &work_dir,
+            "/work",
+            "out/k1",
+            &[],
+            "sim-pkg 0.1.0",
+            alloc,
+        )
+        .expect("fresh_folder on Sim");
+        bstd::test::assert_eq!(out_folder.as_str(), "/work/out/k1");
+        guard.push_dir(blaze_own::AString::from_str_in("out/k1", alloc));
+
+        // Write a file under `/work/out/k1/gen.h` through the same Sim Dir.
+        let out_dir = super::subdir_for_abs(&fs_root, "/work/out/k1").expect("out dir");
+        let f = out_dir.create(&cx, &BPath::new("gen.h").expect("rel")).expect("create gen.h");
+        f.write_at(&cx, 0, b"#define SIM_OK 1\n", Durable::No).expect("write gen.h");
+        f.close(&cx, Durable::No).expect("close gen.h");
+
+        // 2. `native_script::listed_under` + `walk_tree` + `store_out_dir` reuse Sim Dir.
+        let listed = crate::native_script::listed_under(&out_dir, "/work/out/k1").expect("listed_under on Sim");
+        bstd::test::assert_eq!(listed.len(), 1);
+        bstd::test::assert_eq!(listed[0].name.as_str(), "gen.h");
+
+        let (_dirs, files) = crate::native_script::walk_tree(&out_dir, alloc).expect("walk_tree on Sim");
+        bstd::test::assert_eq!(files.len(), 1);
+        bstd::test::assert_eq!(files[0].as_str(), "gen.h");
+
+        let mut outputs = blaze_build_script::Outputs::new_in("/target/out", alloc);
+        let stored = crate::native_script::store_out_dir(
+            &fs_root,
+            "/work/out/k1",
+            "/work/files",
+            &listed,
+            &mut outputs,
+            blaze_build_script::outputs::FileLimits::DEFAULT,
+            alloc,
+        )
+        .expect("store_out_dir on Sim");
+        bstd::test::assert_eq!(stored.files, 1);
+        assert!(outputs.stored_file("gen.h").is_some(), "stored file recorded under Sim");
+
+        // 3. Drop `RunWorkGuard`: cleans up `/work/out/k1` purely through Sim Dir (zero native_world).
+        drop(guard);
+        let after_drop = crate::native_script::listed_under(&out_dir, "/work/out/k1").expect("listed after drop");
+        bstd::test::assert_eq!(after_drop.len(), 0);
+    }
+}

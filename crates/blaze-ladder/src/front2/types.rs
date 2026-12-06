@@ -1871,12 +1871,18 @@ impl<'b, 'n, H: Heads, S: NamesSource<'n>> Builder<'b, H, S> {
                                         merged.push((btext, bnm, bty));
                                     }
                                 }
-                            } else {
+                            } else if matches!(
+                                tv.get(kid_ty),
+                                Some(PNode::Param(_) | PNode::Infer | PNode::Alias { .. })
+                            ) {
                                 if row_tail.is_some() {
                                     let spread_r = place(v, v.type_range(f.ty)).unwrap_or(r);
                                     return Err(Why::Unsupported("record type cannot have more than one open row tail (`..R`)", spread_r));
                                 }
                                 row_tail = Some(kid_ty);
+                            } else {
+                                let spread_r = place(v, v.type_range(f.ty)).unwrap_or(r);
+                                return Err(Why::Unsupported("record type spread target must be a record type or row parameter", spread_r));
                             }
                         }
                     }

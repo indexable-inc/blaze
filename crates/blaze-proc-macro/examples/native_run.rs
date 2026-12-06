@@ -7,7 +7,7 @@
 //! SDK folder resolved once outside. Prints the key, what the record holds, the headers read,
 //! the wall time, and whether the two records are equal.
 
-use std::{path::Path, process::ExitCode, time::Duration};
+use std::time::Duration;
 
 use blaze_build_script::{
     env::{Given, PackageFacts},
@@ -19,39 +19,45 @@ use blaze_build_script::{
 use blaze_own::{AVec, Alloc, Vec};
 use blaze_proc_macro::{
     native_script::{NativeScript, run_script},
-    record::native_world,
+    record::subdir_for_abs,
 };
 use bstd::{mem::Bytes, mem::TASK_FRAME, path::Path as BPath};
 
 const TARGET: &str = "aarch64-apple-darwin";
 
 /// A file's bytes through the effect layer.
-fn read(folder: &str, name: &str) -> std::vec::Vec<u8> {
-    let (io, root) = native_world(Path::new(folder)).unwrap_or_else(|e| panic!("{folder}: {e}"));
+fn read(fs_root: &bstd::fs::Dir<bstd::fs::ReadWrite>, folder: &str, name: &str) -> std::vec::Vec<u8> {
+    let io = fs_root.world();
+    let root = subdir_for_abs(fs_root, folder).unwrap_or_else(|e| panic!("{folder}: {e}"));
     let cx = io.cx(Duration::from_secs(60), TASK_FRAME).unwrap_or_else(|_| panic!("{folder}: the world stopped"));
     let mut bytes = Bytes::new_in(cx.frame(), "native_run's input");
     root.read_all(&cx, &BPath::new(name).expect("a relative path"), &mut bytes).unwrap_or_else(|e| panic!("{folder}/{name}: {e}"));
     bytes.as_slice().to_vec()
 }
 
-fn main() -> ExitCode {
+fn main() -> bstd::entry::Exit {
+    bstd::entry::run_with(bstd::entry::Os::process(), run_native)
+}
+
+fn run_native(cx: &bstd::cx::Cx, io: bstd::io::Io) -> Result<bstd::entry::Status, bstd::fs::HomeError> {
     let args: std::vec::Vec<std::string::String> = std::env::args().collect();
     let [_, script, pkg_a, out_a, pkg_b, out_b, shelf, sdk, name, version, rest @ ..] = args.as_slice() else {
         eprintln!("usage: native_run <script> <package A> <out A> <package B> <out B> <shelf> <sdk> <name> <version> [links]");
-        return ExitCode::from(2);
+        return Ok(bstd::entry::Status(2));
     };
+    let fs_root = blaze_proc_macro::record::open_fs_root_from_io(cx, &io, "/")?;
     // An entry that takes no grant yet (a plain `fn main`): the run's memory is one frame
     // taken from the OS here and handed down.
     let frame = blaze_mem::Frame::with_reserve(1 << 36, blaze_mem::Tag::Usercode).expect("the entry's frame");
     let erased = blaze_own::Erased::new(&frame);
     let alloc: Alloc<'_> = erased.handle();
-    let settings = std::string::String::from_utf8(read(sdk, "SDKSettings.json")).expect("a UTF-8 SDKSettings.json");
+    let settings = std::string::String::from_utf8(read(&fs_root, sdk, "SDKSettings.json")).expect("a UTF-8 SDKSettings.json");
     let sdk_version = blaze_proc_macro::native_unit::sdk_version(&settings).expect("SDKSettings.json's Version");
     let sysroot_key = format!("macos-sdk {sdk_version}");
     let (script_dir, script_name) = script.rsplit_once('/').expect("an absolute script path");
     let module = {
         let mut sha = blaze_sha256::Sha256::new();
-        sha.update(&read(script_dir, script_name));
+        sha.update(&read(&fs_root, script_dir, script_name));
         sha.finish()
     };
     let compiler: [u8; 32] = {
@@ -115,7 +121,7 @@ fn main() -> ExitCode {
         .map(|(name, program, tool)| {
             let (dir, file) = program.rsplit_once('/').expect("an absolute tool path");
             let mut sha = blaze_sha256::Sha256::new();
-            sha.update(&read(if dir.is_empty() { "/" } else { dir }, file));
+            sha.update(&read(&fs_root, if dir.is_empty() { "/" } else { dir }, file));
             HostToolKey::of(tool, name.as_str(), sha.finish())
         })
         .collect();
@@ -153,13 +159,13 @@ fn main() -> ExitCode {
         let area = format!("{}/files", out_dir.rsplit_once('/').map_or("", |(parent, _)| parent));
         std::fs::create_dir_all(&area).unwrap_or_else(|e| panic!("{area}: {e}"));
         // An example's run: no record is kept, so any key names its trees.
-        let script = NativeScript { key: blaze_ids::ContentId([7; 32]), program: script, c, env: &env, reads: &[], shown: &[], host_tools: &tools, facts: None, jobs: None, confined: None, limits: RunLimits::STANDARD, deadline: Duration::from_secs(600), files: &area };
+        let script = NativeScript { key: blaze_ids::ContentId([7; 32]), program: script, c, env: &env, reads: &[], shown: &[], host_tools: &tools, facts: None, jobs: None, confined: None, limits: RunLimits::STANDARD, deadline: Duration::from_secs(600), files: &area, fs_root: &fs_root };
         let ran = match run_script(&script, alloc) {
             Ok(ran) => ran,
             Err(error) => {
                 // Standard output: the runner keeps standard error for its timing.
                 println!("run {pass}: {error}");
-                return ExitCode::FAILURE;
+                return Ok(bstd::entry::Status::FAILED);
             }
         };
         let o = &ran.outputs;
@@ -196,5 +202,5 @@ fn main() -> ExitCode {
     }
     let equal = records[0] == records[1];
     println!("two runs from two folders: records {}", if equal { "byte-equal" } else { "DIFFER" });
-    if equal { ExitCode::SUCCESS } else { ExitCode::FAILURE }
+    Ok(if equal { bstd::entry::Status::OK } else { bstd::entry::Status::FAILED })
 }

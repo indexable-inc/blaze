@@ -58,7 +58,7 @@ blaze-native	1
 blaze-new	7
 blaze-own	65
 blaze-pg	2
-blaze-proc-macro	135
+blaze-proc-macro	134
 blaze-producers	13
 blaze-radix	5
 blaze-remote	45
