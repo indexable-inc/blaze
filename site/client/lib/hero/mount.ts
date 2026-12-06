@@ -516,6 +516,7 @@ export async function still(canvas: HTMLCanvasElement, o: StillOpts): Promise<st
 		// (The animator's bones: 1..11 and 26..47. The world's own are 24 and 25.)
 		for (let i = 1; i < f.bones.length; i++) if (i <= 11 || i >= 26) f.bones[i] = f.bones[i].map(() => 0) as typeof f.bones[number];
 		f.rings = [];
+		f.prints = undefined;
 	}
 	const env = envAt(t, weather);
 	if (o.hover) env.hover = WHO[o.hover];
@@ -524,8 +525,18 @@ export async function still(canvas: HTMLCanvasElement, o: StillOpts): Promise<st
 	engine.render(view, f, env, view.internal);
 	stillEngine = engine;
 	shown = { engine, view, picked };
+	// (The footprints this frame holds that have not faded (twenty seconds), for scripts/hero-shot.ts --prints.)
+	printsShown = [];
+	const p = f.prints;
+	for (let k = 0; p && k < p.length / 4; k++) {
+		const age = t - p[k * 4 + 2];
+		if (age >= 0 && age < 20) printsShown.push({ who: p[k * 4 + 3] % 2 ? 'fox' : 'robot', x: +p[k * 4].toFixed(2), z: +p[k * 4 + 1].toFixed(2), age: +age.toFixed(1) });
+	}
 	return null;
 }
+let printsShown: { who: 'robot' | 'fox'; x: number; z: number; age: number }[] = [];
+/** After `still`: the footprints on its ground younger than twenty seconds, newest first (where to look for them). */
+export const stillPrints = () => printsShown;
 let stillEngine: Engine | null = null;
 let shown: { engine: Engine; view: View; picked: Promise<number> | null } | null = null;
 /** After `still`: its engine (to read its targets), its view (where an art pixel lands) and its `pick`'s answer. For the checks. */

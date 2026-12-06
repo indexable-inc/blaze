@@ -1052,6 +1052,21 @@ export const grows = (x: number, z: number): boolean => {
 	for (const [kx, kz, kr] of KEEP) if ((x - kx) ** 2 + (z - kz) ** 2 < kr * kr) return false;
 	return true;
 };
+/** How many footprints the ground keeps at once (behave.ts `Sim.print`, the shader's `printsAt`): the oldest goes. */
+export const PRINTS = 64;
+/**
+ * How well the ground at (x, z) takes a footprint, 0..1: the mud and the bare earth round it best, the trodden way as
+ * far as it is bare, bare ground where nothing grows, the slabs a little (the dust on them); not the grass. Wet or
+ * dry is the shader's to say, at the moment it is seen.
+ */
+export function printTake(x: number, z: number): number {
+	if (inMachine(x, z, 0.05)) return 0;
+	if (slabAt(x, z, 0.02)) return 0.55;
+	if (inMud(x, z, 1.3)) return 1;
+	if (!grows(x, z)) return 0.8;
+	const p = pathAt(x, z);
+	return p > 0.35 ? p : 0;
+}
 
 export function buildWorld(mb: Mesh, r: Rng): { crowns: Crown[]; ivy: Ivy[] } {
 	const crowns: Crown[] = [];

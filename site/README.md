@@ -415,6 +415,15 @@ WebGPU (no `prefers-reduced-motion` gate).
   starts each dusk (`STORY_AT`, once both stand on their marks) and on a press of the terminal or the fox.
   `STILL_TIME` is the second the stills show, and where the live picture starts. `cues(from, to)` gives the sound its
   footfalls, keys, yawns, shakes and splashes.
+- Footprints: `Sim.print` (`behave.ts`) keeps the last `PRINTS` (64, `world.ts`) in a ring, one each time the robot
+  sets a shoe down while walking and the fox a fore paw (x, z, when, and a code of kind, how well the ground took it,
+  the heading and the foot). `printTake` says how well: the mud and bare earth best, the trodden way as far as it is bare, the
+  slabs a little (their dust), never grass, machines or water. The frame carries them (`Frame.prints`, uniform
+  `prints`) and the shader presses them into the ground and slab tops (`printsAt`, `printed`: the ground's own
+  colour a little darker and greyer, darker when wet, one clean step so the dither keeps an edge). A shoe is a sole
+  with a pointed toe and a separate heel, mirrored for the right foot (code bit 12); a paw a pad and four toes. Each
+  lasts about 8 s dry, 14 s wet, sooner while rain falls, fading in thirds from the trail's end; only each walker's
+  newest dozen are drawn. No sound or puff of their own.
 - The two who live there (`nav.ts`, `gait.ts`, `rig.ts`, `behave.ts`, `actors.ts`):
   - `nav.ts`: where a body can go. A 10 cm grid over `WALK` with every footprint of `SOLIDS` grown by the walker's
     radius; A* on it, then the path pulled straight; `clear()` is the exact test the mover asks before every step, so
@@ -498,13 +507,15 @@ bun scripts/hero-shot.ts --bench [--phone] [--size 2880x1800] [--dpr 2]   # GPU 
 bun scripts/hero-shot.ts --burst 20,2,60 --out flips.png   # motion check: 2 s of frames at 60 a second from second 20
 bun scripts/hero-shot.ts --rev HEAD --out before.png --time 40 --fire --at -3.55,1.6,-1.6 --zoom 0,0,4   # the same shot of the client at a commit: the before of a change (or past half-written files)
 bun scripts/hero-shot.ts --beside HEAD --out cmp.png --times 40,58 --fire --at -3.55,1.6,-1.6 --zoom 0,0,10   # each still at that commit | now, side by side (cmp-00.png ...)
+bun scripts/hero-shot.ts --prints --out p.png --times 270 --weather clearing   # adds the fresh footprints (who, x, z, age) to each JSON line: where to point --at
 bun scripts/hero-shot.ts --burst 50,1,60 --follow robot --zoom 0,0,3 --ink --strip 12 --out w.png   # the ink on a walker: held close-up, inkFlicker (lines on-off-on where nothing moved), w-strip-00.png ...
 bun scripts/hero-shot.ts --out a.png --rehearse "stretch:1.5@edge:2.36;wave:1.4@edge" --times 15,16 --follow robot --zoom 0,0,6 --sheet 2   # the robot's acts, at a spot and facing, from second 0
 bun scripts/hero-nav-check.ts [--minutes 30] [--seeds 1,2,3,4] [--map nav.png] [--why] [--weather storm] [--fair] [--plant desk|tail|narrow|self] [--trace seed:from:to[:n]]   # the two never walk through anything
 bun scripts/hero-timeline.ts [--from 40] [--to 62] [--who fox] [--only trot] [--weather rain] [--near x,z,r] [--rehearse "..."]   # when each does what: the seconds to give --times (and hero-shot's --rehearse)
-bun run check:hero   # the three checks below, --quick (headless Chrome with WebGPU, the Mac; seconds)
+bun run check:hero   # the four checks below, --quick (headless Chrome with WebGPU, the Mac; seconds)
 bun scripts/hero-rain-check.ts [--quick] [--plant]   # no drop ever moves up, at 30/60/120 fps, through onsets, storms and held switches
 bun scripts/hero-air-check.ts [--quick] [--plant] [--plant-door]   # nothing the wind carries is drawn inside a solid, nothing of the fire over the door's glass, a day of fair and of storm
+bun scripts/hero-wind-check.ts [--quick] [--plant carry|rate|hover] [--brief] [--trace <class>] [--try 'find=>replace']   # what the wind moves moves smoothly (shake, turns, pops per class at 60 fps), the same at 30/60/120 fps, and a fallen leaf lies on the ground, never over it
 bun scripts/hero-select-check.ts [--quick] [--plant] # the pointer's line goes round exactly the thing hovered, closed, and a pick names it
 ```
 

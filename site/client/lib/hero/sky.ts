@@ -15,7 +15,7 @@
 import { type Frame, SUN } from './engine';
 import { type V3, about, clamp, lerp, lerp3, norm, rotZ, smooth } from './math';
 import { flicker, reelsAt } from './motion';
-import { ANSWER, gustWide } from './wind';
+import { ANSWER, WIND_TURN, gustWide } from './wind';
 import { DAY_DIAL, PLACES, WORLD_BONE } from './world';
 
 export const DAY = 72;
@@ -68,6 +68,8 @@ export type Weather = {
 	/** Wind strength (1 is the usual breeze) and the way it blows: a unit vector in world x, z. */
 	wind: number;
 	windDir: [number, number];
+	/** The phase of the wind's slow swing (wind.ts `WIND_TURN`), so the shaders can ask which way it blew a minute ago; absent when it holds still. */
+	windTurn?: number;
 	/** Fog lying in the clearing, 0..1 (a dawn now and then). */
 	fog: number;
 	/** Mist lifting off wet ground when the sun is back on it, 0..1. */
@@ -109,7 +111,7 @@ export type Strike = {
 };
 export type Spell = { seed: number; origin: number; force?: 'clear' | 'rain' | 'storm' | 'clearing' | 'fog' | 'drizzle' };
 
-const WIND0 = Math.atan2(-0.6, 0.8);
+const WIND0 = WIND_TURN.base;
 const dirOf = (a: number): [number, number] => [Math.cos(a), Math.sin(a)];
 export const CLEAR: Weather = { kind: 'clear', cloud: 0, rain: 0, wet: 0, pool: 0, wind: 1, windDir: dirOf(WIND0), fog: 0, mist: 0, gloom: 0, strike: null, flash: 0, sinceFlash: 1e6, petals: 0 };
 /** A pattern of weather lasts this long, start to end; each begins and ends fair. */
@@ -133,16 +135,17 @@ const RAIN1 = 0.72;
 
 /** The weather at second `time` of the clock. A function of the time and the spell alone. */
 export function weatherAt(time: number, spell: Spell): Weather {
-	const windDir = dirOf(WIND0 + 0.3 * Math.sin(time * 0.011 + spell.seed * 6.3));
+	const windTurn = spell.seed * 6.3;
+	const windDir = dirOf(WIND0 + WIND_TURN.swing * Math.sin(time * WIND_TURN.rate + windTurn));
 	if (spell.force === 'clear') return CLEAR;
 	if (spell.force === 'rain' || spell.force === 'storm') {
 		const storm = spell.force === 'storm';
 		const strike = storm ? lastOf(strikesAt(time, spell), time) : null;
-		return { kind: 'rain', cloud: 1, rain: storm ? 1 : 0.75, wet: 1, pool: 1, wind: storm ? 1.7 : 1.3, windDir, fog: 0, mist: 0, gloom: storm ? 1 : 0.3, strike, ...flashOf(strike, time), petals: 0.7 };
+		return { kind: 'rain', cloud: 1, rain: storm ? 1 : 0.75, wet: 1, pool: 1, wind: storm ? 1.7 : 1.3, windDir, windTurn, fog: 0, mist: 0, gloom: storm ? 1 : 0.3, strike, ...flashOf(strike, time), petals: 0.7 };
 	}
-	if (spell.force === 'drizzle') return { ...CLEAR, kind: 'rain', cloud: 0.85, rain: 0.28, wet: 1, pool: 0.9, wind: 0.9, windDir, petals: 0.4 };
-	if (spell.force === 'clearing') return { ...CLEAR, kind: 'clearing', cloud: 0.15, wet: 0.8, pool: 0.9, mist: 0.8, windDir, petals: 0.7 };
-	if (spell.force === 'fog') return { ...CLEAR, kind: 'fog', fog: 0.85, wet: 0.25, wind: 0.6, windDir };
+	if (spell.force === 'drizzle') return { ...CLEAR, kind: 'rain', cloud: 0.85, rain: 0.28, wet: 1, pool: 0.9, wind: 0.9, windDir, windTurn, petals: 0.4 };
+	if (spell.force === 'clearing') return { ...CLEAR, kind: 'clearing', cloud: 0.15, wet: 0.8, pool: 0.9, mist: 0.8, windDir, windTurn, petals: 0.7 };
+	if (spell.force === 'fog') return { ...CLEAR, kind: 'fog', fog: 0.85, wet: 0.25, wind: 0.6, windDir, windTurn };
 	const at = time - spell.origin;
 	const i = Math.floor(at / SPELL);
 	const p = at / SPELL - i;
@@ -189,7 +192,7 @@ export function weatherAt(time: number, spell: Spell): Weather {
 	const night = hour(d).night;
 	const mist = clamp(wet * 1.4 - 0.2) * (1 - clamp(rain * 4)) * (1 - cloud) * (1 - night);
 	const kind: Weather['kind'] = rain > 0.02 ? 'rain' : fog > 0.3 ? 'fog' : wet > 0.25 ? 'clearing' : cloud > 0.55 ? 'overcast' : wind > 1.3 ? 'breezy' : 'clear';
-	return { kind, cloud, rain, wet, pool, wind: wind * (1 - 0.4 * fog), windDir, fog, mist, gloom, strike, ...flashOf(strike, time), petals: Math.min(1, petals) };
+	return { kind, cloud, rain, wet, pool, wind: wind * (1 - 0.4 * fog), windDir, windTurn, fog, mist, gloom, strike, ...flashOf(strike, time), petals: Math.min(1, petals) };
 }
 /**
  * The strokes of the storm that `time` falls in, in order (none when it is not a storm). A storm is a cell that comes

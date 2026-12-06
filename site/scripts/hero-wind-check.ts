@@ -7,12 +7,14 @@
  *   shake  the RMS of what is left once a 0.25 s moving mean is taken away: motion faster than about 4 a second;
  *   turns  how often a second it goes back by more than half an art pixel (a sway at 0.3 Hz turns 1.2 times, x and y);
  *   pops   frames whose second difference is more than 0.75 art pixel: a jump, or a start or stop with no easing.
- * It fails (exit 1) if a class's limit (LIMITS below) is passed, and if the same seconds drawn at 30, 60 and 120
- * frames a second put anything in different places (more than 0.05 art pixel).
+ * It fails (exit 1) if a class's limit (LIMITS below) is passed; if a fallen leaf lying is more than HOVER over the
+ * ground under it (flow.ts `groundHeight`, the true ground: a leaf lies among the grass's roots, never on its tips);
+ * and if the same second drawn at 30, 60 and 120 frames a second puts anything in a different place at the same
+ * moment (more than FPS_PX art pixel).
  *
  *   bun scripts/hero-wind-check.ts             fair, a breezy visit, a storm: 20 s each at 60 fps (about a minute)
  *   bun scripts/hero-wind-check.ts --quick     8 s each
- *   bun scripts/hero-wind-check.ts --plant rate   puts one cause of shaking back (probe.ts WIND_PLANTS): must FAIL
+ *   bun scripts/hero-wind-check.ts --plant carry  puts one cause back (probe.ts WIND_PLANTS: carry, rate, hover): must FAIL
  *   bun scripts/hero-wind-check.ts --src <dir> measures <dir>/client instead (a pinned copy: the before of a change)
  *   bun scripts/hero-wind-check.ts --json      the stats as JSON too (--out <file>: into a file, with --trace <class>
  *                                                the frames of a few of that class that popped)
@@ -45,14 +47,44 @@ const tries = process.argv.flatMap((a, i) => (a === '--try' ? [process.argv[i + 
 const only = arg('runs')?.split(',');
 const classes = arg('classes')?.split(',') as WindClass[] | undefined;
 
-/** Per class: the most shake (art px, worst thing), turns a second (95th percentile thing) and pops (all things) allowed. */
-const LIMITS: Partial<Record<WindClass, { shake: number; turns: number; pops: number }>> = {};
+/**
+ * Per class: the most shake (art px, worst thing), turns a second (95th percentile thing) and pops a second (all
+ * things) allowed: about half again what each did at its worst over the three runs on 2026-12-05. Everything rooted
+ * pops under 0.07 a second (it was up to 0.7: a fern in a storm); the carried cards still pop (a torn leaf about 8 a
+ * second, from 13), so theirs only keep them from getting worse. The fire's embers and smoke are the fire's, and
+ * have none here.
+ */
+const LIMITS: Partial<Record<WindClass, { shake: number; turns: number; pops: number }>> = {
+	grass: { shake: 1.6, turns: 5, pops: 0.15 },
+	stem: { shake: 1.1, turns: 5, pops: 0.15 },
+	flower: { shake: 1.2, turns: 5, pops: 0.15 },
+	fern: { shake: 2.5, turns: 5, pops: 0.15 },
+	crown: { shake: 1, turns: 5, pops: 0.15 },
+	ivy: { shake: 1.3, turns: 5, pops: 0.15 },
+	falling: { shake: 7, turns: 2.5, pops: 0.15 },
+	wire: { shake: 0.1, turns: 2, pops: 0.05 },
+	'torn leaf': { shake: 15, turns: 45, pops: 12 },
+	seed: { shake: 6.5, turns: 12, pops: 3.2 },
+	'wind line': { shake: 1.5, turns: 3.2, pops: 1 },
+	mote: { shake: 3.5, turns: 5.5, pops: 0.75 },
+	dust: { shake: 0.8, turns: 2.1, pops: 0.1 },
+	butterfly: { shake: 1.3, turns: 3.5, pops: 0.5 },
+	petal: { shake: 2.5, turns: 0.8, pops: 0.15 },
+};
+/** The most a fallen leaf lying may be over the ground (metres): its own thickness and a blade's root. */
+const HOVER = 0.04;
+/** The most two frame rates may disagree on where a thing is at the same moment (art px). */
+const FPS_PX = 0.05;
 
 const runs: WindRun[] = ([
 	{ name: 'fair', sky: { seed: 1, held: [[0, 'clear']] }, from, seconds, fps: 60, plant },
 	{ name: 'breezy', sky: { seed: 3 }, from: from + 40, seconds, fps: 60, plant },
 	{ name: 'storm', sky: { seed: 1, held: [[0, 'storm']] }, from, seconds, fps: 60, plant },
 ] as WindRun[]).filter((r) => !only || only.includes(r.name ?? '')).map((r) => ({ ...r, tries, ...(classes ? { classes } : {}), ...(arg('trace') ? { trace: arg('trace') as WindClass } : {}) }));
+// The frame rates: one second of the storm at 30, 60 and 120 frames a second, each thing compared at every 30th of a second.
+const rates = only || plant ? [] : [30, 60, 120];
+const fpsRuns: WindRun[] = rates.map((fps) => ({ name: `fps${fps}`, sky: { seed: 1, held: [[0, 'storm']] }, from: from + 3, seconds: 1, fps, per: 40, raw: true, tries }));
+const raws: Record<number, number[][]> = {};
 const entry = `import '${join(src, 'lib/hero/engine.ts')}';
 import { windProbe } from '${join(src, 'lib/hero/probe.ts')}';
 window.__run = (run) => windProbe(run);`;
@@ -60,24 +92,45 @@ window.__run = (run) => windProbe(run);`;
 let bad = 0;
 const all: Record<string, WindResult> = {};
 const pad = (s: string | number, n: number) => String(s).padStart(n);
-await inChrome<WindRun, WindResult>('hero-wind-check', entry, runs, (run, r) => {
+await inChrome<WindRun, WindResult>('hero-wind-check', entry, [...runs, ...fpsRuns], (run, r) => {
+	if (run.raw) {
+		raws[run.fps] = r.raw!;
+		return;
+	}
 	all[run.name ?? ''] = r;
+	const high = r.lying && r.hover! > HOVER;
+	if (high) bad++;
+	const lie = r.lying ? `${high ? 'FAIL' : 'ok  '} lying leaves: ${r.lying} frames, the highest ${(r.hover! * 100).toFixed(1)} cm over the ground (at ${r.hoverAt!.join(',')}; at most ${HOVER * 100} cm)` : 'no fallen leaf lay in sight';
 	if (brief) {
 		console.log(`${run.name}: ${Object.entries(r.stats).map(([c, s]) => `${c} ${s.shake[2].toFixed(2)}/${s.turns[1].toFixed(1)}/${s.popRate.toFixed(2)}`).join('  ')}`);
+		console.log(`  ${lie}`);
 		for (const [c, s] of Object.entries(r.stats)) {
 			const lim = LIMITS[c as WindClass];
-			if (lim && (s.shake[2] > lim.shake || s.turns[1] > lim.turns || s.pops > lim.pops)) bad++;
+			if (lim && (s.shake[2] > lim.shake || s.turns[1] > lim.turns || s.popRate > lim.pops)) bad++;
 		}
 		return;
 	}
+	console.log(`  ${lie}`);
 	console.log(`${run.name} (${r.frames} frames at ${r.fps} fps)      things  seen s  speed   shake p50/p95/max    turns/s p50/p95/max   pops (per s)`);
 	for (const [c, s] of Object.entries(r.stats)) {
 		const lim = LIMITS[c as WindClass];
-		const over = lim && (s.shake[2] > lim.shake || s.turns[1] > lim.turns || s.pops > lim.pops);
+		const over = lim && (s.shake[2] > lim.shake || s.turns[1] > lim.turns || s.popRate > lim.pops);
 		if (over) bad++;
 		console.log(`${over ? 'FAIL' : 'ok  '} ${c.padEnd(12)} ${pad(s.things, 6)} ${pad(s.seen, 7)} ${pad(s.speed.toFixed(1), 6)}   ${s.shake.map((v) => v.toFixed(3)).join(' / ').padStart(20)}   ${s.turns.map((v) => v.toFixed(2)).join(' / ').padStart(18)}   ${s.pops} (${s.popRate})${s.firstPop ? `  first t ${s.firstPop.t.toFixed(3)} #${s.firstPop.index} d2 ${s.firstPop.d2} at ${s.firstPop.at.join(',')}` : ''}`);
 	}
 });
+if (rates.length) {
+	const got = raws;
+	let worst = 0;
+	for (const fps of [60, 120]) {
+		const k = fps / 30;
+		for (let t = 0; t < got[30].length; t++)
+			for (let f = 0; f <= 30; f++) worst = Math.max(worst, Math.hypot(got[30][t][f * 2] - got[fps][t][f * k * 2], got[30][t][f * 2 + 1] - got[fps][t][f * k * 2 + 1]));
+	}
+	const off = worst > FPS_PX;
+	if (off) bad++;
+	console.log(`${off ? 'FAIL' : 'ok  '} frame rates: at 30, 60 and 120 fps the same moment puts each of ${got[30].length} things within ${worst.toFixed(3)} art px (at most ${FPS_PX})`);
+}
 if (json) console.log(JSON.stringify(all));
 if (arg("out")) await Bun.write(arg("out")!, JSON.stringify(all));
 console.log(`hero-wind-check${plant ? ` --plant ${plant}` : ''}: ${bad ? `${bad} classes over their limits` : 'everything the wind moves moved smoothly'} over ${runs.length} runs (${Math.round((performance.now() - t0) / 1000)} s)`);

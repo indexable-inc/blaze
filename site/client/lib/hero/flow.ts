@@ -7,14 +7,16 @@
  *      free wind along +x and one along +z: any wind is the sum of the two (the flow is linear in it). Air goes
  *      round the sides, faster at the corners, and stands still at a face it meets square on. Above a thing it
  *      blends back to the free wind (`tall`).
- *   B  what is solid. Every solid stands from the ground to its top, so what is solid is a height field: `stands`,
+ *   B  what is solid (and in its g channel how far each place is from the nearest footprint: `footDist`, which keeps
+ *      a fallen leaf out, `leafOut`). Every solid stands from the ground to its top, so what is solid is a height field: `stands`,
  *      per texel the highest top of anything that reaches into the texel at all, rounded up, read unfiltered. A point
  *      higher than that is outside every solid, exactly (no blur across a face, no stacking a plinth hides). Then
  *      `rise`, the low things' tops blurred outward (what is carried low rides up over a crate), and `tall`, the
  *      tall things' tops blurred outward (how high the flow round them reaches).
  *   C  the lee, for the wind's direction now (`shelter`): how sheltered a place on the ground is by what stands
  *      upwind of it, and how tall that is. Recomputed when the wind turns more than `TURN` (every few seconds at
- *      most: the wind's direction drifts slowly, sky.ts).
+ *      most: the wind's direction drifts slowly, sky.ts). Its other two channels never change: the ground's height
+ *      and how much grass grows there (`groundAt`: where a leaf comes to lie, and how deep in the grass).
  *
  * The solids are the walkers' (`bodySolids`) with the machine and the trees as the air knows them (world.ts
  * `MACHINE_AIR`, `TRUNKS_AIR`).
@@ -22,7 +24,7 @@
  */
 import { bodySolids } from './body';
 import { solidDist } from './nav';
-import { FLOOR, MACHINE_AIR, SOLIDS, type Solid, TRUNKS_AIR, heightAt, slabAt } from './world';
+import { FLOOR, MACHINE_AIR, PAD, SLAB, SOLIDS, type Solid, TRUNKS_AIR, grows, heightAt, slabAt } from './world';
 
 /** The ground the air is solved over, metres (outside it the wind is free and nothing stands). */
 export const AIR = { x0: -16, z0: -15, size: 30 } as const;
@@ -37,6 +39,20 @@ export const TALL = 1;
 export const TURN = 0.02;
 /** How far from a surface what the wind carries keeps, metres (the textures' error is well under it). */
 export const AIR_GAP = 0.07;
+/** The distances to a footprint B holds (metres, either way). */
+export const FOOT = 1.6;
+/** How far from every footprint a thing lying on the ground keeps (metres): more than B's texel reaches past one, so `standsAt` agrees it is out. */
+export const LAY = 0.19;
+/** The ground's heights C holds (metres): the meadow lies well inside them. */
+export const GROUND_RANGE = { lo: -0.3, hi: 0.9 } as const;
+/** The pad's slabs that are there, a bit each (row by row from PAD's corner): the shader's `groundAt` knows the pad exactly. */
+export const SLAB_MASK = (() => {
+	let m = 0;
+	for (let j = 0; j < PAD.nz; j++) for (let i = 0; i < PAD.nx; i++) if (slabAt(PAD.x0 + (i + 0.5) * SLAB, PAD.z0 + (j + 0.5) * SLAB)) m |= 1 << (j * PAD.nx + i);
+	return m >>> 0;
+})();
+/** Where on the ground a leaf lies (metres above y 0): on a slab its top, else the meadow. The CPU twin of the shader's `groundAt` (to within C's texel). */
+export const groundHeight = (x: number, z: number): number => (slabAt(x, z) ? FLOOR : heightAt(x, z));
 /** Over-relaxation sweeps for the flow (it starts from the free wind, exact far from anything). */
 const ITERATIONS = 300;
 
@@ -59,8 +75,10 @@ const smooth = (a: number, b: number, x: number) => {
 export type Air = {
 	/** A: AIR_N x AIR_N, rgba8: the flow for a free wind along +x (r, g: its x and z) and along +z (b, a). */
 	flow: Uint8Array;
-	/** B: SOLID_N x SOLID_N, rgba8: stands (rounded up), spare, rise, tall. */
+	/** B: SOLID_N x SOLID_N, rgba8: stands (rounded up), the distance to the nearest footprint (FOOT, negative inside), rise, tall. */
 	solid: Uint8Array;
+	/** C's two fixed channels, per texel: the meadow's height and how much grass grows there (b, a). */
+	ground: Uint8Array;
 	/** B's distance and top as numbers (the lee reads them). */
 	dist: Float32Array;
 	top: Float32Array;
@@ -105,6 +123,7 @@ export function solveAir(solids: Solid[] = airSolids()): Air {
 		// (Where things overlap, the highest of them; outside, the nearest one's top.)
 		if (topIn[k] > 0) top[k] = topIn[k];
 		solid[k * 4] = Math.min(255, Math.ceil((stands[k] / AIR_RANGE.height) * 255 - 1e-6));
+		solid[k * 4 + 1] = byte(dist[k], -FOOT, FOOT);
 		solid[k * 4 + 2] = byte(rise[k], 0, AIR_RANGE.height);
 		solid[k * 4 + 3] = byte(tall[k], 0, AIR_RANGE.height);
 	}
@@ -173,7 +192,17 @@ export function solveAir(solids: Solid[] = airSolids()): Air {
 			const v = wall[k] ? [0, 0, 0, 0] : edge ? [1, 0, 0, 1] : [grad(px, k, 1), grad(px, k, m), grad(pz, k, 1), grad(pz, k, m)];
 			for (let c = 0; c < 4; c++) flow[k * 4 + c] = byte(v[c], -AIR_RANGE.flow, AIR_RANGE.flow);
 		}
-	return { flow, solid, dist, top, residual: residual / g };
+	// ---- C's fixed half: the meadow (its height at the texel's middle; the grass, the share of four points it grows at) ----
+	const ground = new Uint8Array(m * m * 2);
+	for (let j = 0; j < m; j++)
+		for (let i = 0; i < m; i++) {
+			const x = AIR.x0 + (i + 0.5) * g, z = AIR.z0 + (j + 0.5) * g;
+			let grass = 0;
+			for (const [a, b] of [[-0.25, -0.25], [0.25, -0.25], [-0.25, 0.25], [0.25, 0.25]]) grass += grows(x + a * g, z + b * g) ? 0.25 : 0;
+			ground[(j * m + i) * 2] = byte(heightAt(x, z), GROUND_RANGE.lo, GROUND_RANGE.hi);
+			ground[(j * m + i) * 2 + 1] = byte(grass, 0, 1);
+		}
+	return { flow, solid, ground, dist, top, residual: residual / g };
 }
 
 /**
@@ -210,6 +239,8 @@ export function shelterFor(air: Air, dir: [number, number]): Uint8Array {
 			const k = (j * m + i) * 4;
 			out[k] = byte(best, 0, 1);
 			out[k + 1] = byte(by, 0, AIR_RANGE.height);
+			out[k + 2] = air.ground[(j * m + i) * 2];
+			out[k + 3] = air.ground[(j * m + i) * 2 + 1];
 		}
 	return out;
 }
@@ -236,6 +267,11 @@ fn riseAt(p: vec2f) -> vec2f {
   return textureSampleLevel(airSolid, airSamp, airUv(p), 0.0).zw * ${w(AIR_RANGE.height)};
 }
 // How sheltered p is from the wind now (0..1): by what stands upwind of it, if that is taller than p is high.
+// How far p is from the nearest solid's footprint (metres, negative inside, within FOOT), filtered: it changes
+// smoothly as p moves.
+fn footDist(p: vec2f) -> f32 {
+  return textureSampleLevel(airSolid, airSamp, airUv(p), 0.0).y * ${w(2 * FOOT)} - ${w(FOOT)};
+}
 fn shelterAt(p: vec3f) -> f32 {
   let c = textureSampleLevel(airLee, airSamp, airUv(p.xz), 0.0);
   let hs = c.y * ${w(AIR_RANGE.height)};
@@ -254,17 +290,84 @@ fn airAt(p: vec3f) -> vec2f {
   return v * (1.0 - 0.6 * s) + vec2f(-dir.y, dir.x) * s * 0.45 * sin(g.sunDir.w * 1.3 + p.x * 1.7 + p.z * 1.1);
 }
 // Where the air takes what it carries from p0 over a run of dist metres of free wind: along the flow, round what
-// stands in its way (midpoint steps of at most 0.4 m).
+// stands in its way. Midpoint steps of a fixed 20 cm, so the run goes through the same points every frame, and its
+// end slides along the last step on a curve that leaves and meets each point at the air's own speed (steps that
+// followed dist, in count or in length, moved every point of the run each frame, and what was carried shook; a
+// straight part-step turned it a little at each point). Past 48 steps (9.6 m) the steps lengthen.
 fn carry(p0: vec3f, dist: f32) -> vec3f {
-  let n = i32(clamp(ceil(abs(dist) / 0.4), 0.0, 16.0));
   var p = p0;
-  let h = dist / max(f32(n), 1.0);
-  for (var i = 0; i < n; i++) {
-    let v1 = airAt(p);
+  let h = max(0.2, dist / 48.0);
+  let n = min(floor(dist / h), 47.0);
+  var v1 = airAt(p);
+  for (var i = 0; i < 48; i++) {
+    if (f32(i) >= n) { break; }
     let v2 = airAt(p + vec3f(v1.x, 0.0, v1.y) * (0.5 * h));
     p += vec3f(v2.x, 0.0, v2.y) * h;
+    v1 = airAt(p);
   }
-  return p;
+  let u = clamp(dist / h - n, 0.0, 1.0);
+  let v2 = airAt(p + vec3f(v1.x, 0.0, v1.y) * (0.5 * h));
+  let q = p + vec3f(v2.x, 0.0, v2.y) * h;
+  let v3 = airAt(q);
+  let u2 = u * u;
+  let u3 = u2 * u;
+  return p * (2.0 * u3 - 3.0 * u2 + 1.0) + q * (3.0 * u2 - 2.0 * u3) + vec3f(v1.x, 0.0, v1.y) * (h * (u3 - 2.0 * u2 + u)) + vec3f(v3.x, 0.0, v3.y) * (h * (u3 - u2));
+}
+// The ground under p: x how high it is (on the pad, a slab's top), y how much grass grows there (0..1). The pad is
+// exact (SLAB_MASK); a leaf bridges the few centimetres between two slabs, so only an edge with no slab beyond it is
+// one. The meadow is C's, to within its texel (a centimetre or two).
+fn slabIs(ij: vec2f) -> f32 {
+  if (ij.x < 0.0 || ij.y < 0.0 || ij.x >= ${w(PAD.nx)} || ij.y >= ${w(PAD.nz)}) { return 0.0; }
+  return f32((${SLAB_MASK}u >> u32(ij.y * ${w(PAD.nx)} + ij.x)) & 1u);
+}
+fn onSlab(p: vec2f) -> f32 {
+  let u = (p - vec2f(${w(PAD.x0)}, ${w(PAD.z0)})) / ${w(SLAB)};
+  let ij = floor(u);
+  if (slabIs(ij) < 0.5) { return 0.0; }
+  let f = (u - ij) * ${w(SLAB)};
+  let open = vec4f(1.0) - vec4f(slabIs(ij - vec2f(1.0, 0.0)), slabIs(ij + vec2f(1.0, 0.0)), slabIs(ij - vec2f(0.0, 1.0)), slabIs(ij + vec2f(0.0, 1.0)));
+  let far = 9.0 * (vec4f(1.0) - open);
+  let e = min(min(f.x + far.x, ${w(SLAB)} - f.x + far.y), min(f.y + far.z, ${w(SLAB)} - f.y + far.w));
+  return smoothstep(0.02, 0.04, e);
+}
+fn groundAt(p: vec2f) -> vec2f {
+  let c = textureSampleLevel(airLee, airSamp, airUv(p), 0.0);
+  let slab = onSlab(p);
+  return vec2f(mix(c.z * ${w(GROUND_RANGE.hi - GROUND_RANGE.lo)} + ${w(GROUND_RANGE.lo)}, ${w(FLOOR)}, slab), c.w * (1.0 - slab));
+}
+// A leaf (on its way down or lying) at p, kept out of what stands: below a solid's top it is put out of the
+// footprint by LAY the nearest way, along the distance's slope, so it moves smoothly as p moves (keepOut's escapes,
+// a ring of tries and a jump to the top, made it hop); within a quarter metre of the top it is put out only
+// partly, so one coming down onto a crate slides off its edge as it settles. w: how much of it shows: deep in a
+// footprint, and where the nearest way out is not one way (its middle), it is hidden, as it would hop from side to
+// side there (one carried into a tree's trunk goes out of sight in it, as it would behind it).
+fn leafOut(p: vec3f) -> vec4f {
+  let d = footDist(p.xz);
+  if (d >= ${w(LAY)}) { return vec4f(p, 1.0); }
+  let r = riseAt(p.xz);
+  let top = max(r.x, r.y);
+  // (From 15 cm over: the top read here is blurred outward and rounded to 4 cm, and reads up to a tenth low at an edge.)
+  let k = 1.0 - smoothstep(top + 0.15, top + 0.4, p.y);
+  if (k <= 0.0) { return vec4f(p, 1.0); }
+  // (Up to three steps down the slope: where solids overlap (the machine on its plinth) the distance is the deepest
+  // one's, and one step out of it can end inside the next.)
+  let e = 0.05;
+  var q = p.xz;
+  var dq = d;
+  var gl0 = -1.0;
+  for (var i = 0; i < 3; i++) {
+    if (dq >= ${w(LAY)}) { break; }
+    let gr = vec2f(footDist(q + vec2f(e, 0.0)) - footDist(q - vec2f(e, 0.0)), footDist(q + vec2f(0.0, e)) - footDist(q - vec2f(0.0, e)));
+    let gl = length(gr);
+    if (gl0 < 0.0) { gl0 = gl; }
+    q += gr / max(gl, 1e-5) * (${w(LAY)} - dq);
+    dq = footDist(q);
+  }
+  // (Not clear of it after them, by the 6 cm the filtered distance can be off at a small thing's corner, it is
+  // hidden, fading as it moves: one on a narrow thing's middle line (a log), where the slope points nowhere, is out
+  // of sight in it anyway.)
+  let o = mix(p.xz, q, k);
+  return vec4f(o.x, p.y, o.y, mix(1.0, smoothstep(0.35, 0.75, gl0 / (2.0 * e)) * (1.0 - smoothstep(0.2, 0.4, -d)) * smoothstep(0.0, 0.06, dq), k));
 }
 // Nothing the wind carries is inside a solid: what is low it rides over (rise), and out of anything else it is put
 // the shorter way, up onto the top or out to the nearest open place beside it at its own height (looked for within

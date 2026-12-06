@@ -5,7 +5,7 @@
  */
 import { solidDist3 } from './body';
 import { Engine, type Frame, cameraAxes } from './engine';
-import { airSolids } from './flow';
+import { airSolids, groundHeight } from './flow';
 import { frameView } from './mount';
 import { buildModel } from './scene';
 import { type Spell, type Weather, envAt, weatherAt } from './sky';
@@ -240,7 +240,8 @@ const airKernel = (cards: number, leaves: number) => /* wgsl */ `
     }
   } else {
     let p = plant(vec4f(0.0), i0, i1, i2, 1.0);
-    out[base] = vec4f(p.pos, 1.0);
+    // (Only while it is drawn: under a centimetre, before it lets go, crumbled or hidden deep in a solid, it is not.)
+    out[base] = vec4f(p.pos, select(0.0, 1.0, p.seen * i0.w >= 0.01));
     out[base + 1u] = vec4f(-1.0, 1.0, 0.0, 0.0);
   }
 }
@@ -382,7 +383,7 @@ function plantAir(scene: string): string {
  * wire. One invocation a thing: where the page's own shader puts it (`plant`, `carried`, `hung`) and, through the
  * view, where on the picture, in its art pixels.
  */
-export const WIND_CLASSES = ['grass', 'stem', 'flower', 'fern', 'crown', 'ivy', 'falling', 'resting', 'mote', 'smoke', 'ember', 'butterfly', 'torn leaf', 'seed', 'petal', 'wind line', 'dust', 'wire'] as const;
+export const WIND_CLASSES = ['grass', 'stem', 'flower', 'fern', 'crown', 'ivy', 'falling', 'mote', 'smoke', 'ember', 'butterfly', 'torn leaf', 'seed', 'petal', 'wind line', 'dust', 'wire'] as const;
 export type WindClass = (typeof WIND_CLASSES)[number];
 const windKernel = (n: number) => /* wgsl */ `
 @compute @workgroup_size(64) fn probe(@builtin(global_invocation_id) id: vec3u) {
@@ -394,13 +395,15 @@ const windKernel = (n: number) => /* wgsl */ `
   let m = cards[i * 4u + 3u];
   var p = vec3f(0.0);
   var size = 1.0;
+  var rest = vec4f(0.0);
   if (m.x < 0.5) {
-    p = plant(vec4f(m.yzw, 1.0), i0, i1, i2, 1.0).pos;
-    // (A falling leaf is drawn only between letting go and lying: plant's own clock.)
-    if (i1.w > 1.5) {
-      let u = fract(g.sunDir.w * 0.045 * (0.7 + hash11(i1.z)) + hash11(i1.z * 3.7));
-      size = smoothstep(0.0, 0.04, u) * (1.0 - smoothstep(0.97, 1.0, u));
-    }
+    let pl = plant(vec4f(m.yzw, 1.0), i0, i1, i2, 1.0);
+    p = pl.pos;
+    // (How big it is drawn, in metres, as a card's size is: a falling leaf is drawn from when it lets go until it has
+    // crumbled, and hidden in a solid. Under a centimetre, a third of an art pixel, nothing of it is seen.)
+    size = pl.seen * i0.w;
+    if (size < 0.01) { size = 0.0; }
+    rest = pl.rest;
   } else if (m.x < 1.5) {
     let c = carried(i0, i1, i2);
     p = c.pos;
@@ -413,8 +416,9 @@ const windKernel = (n: number) => /* wgsl */ `
     p = i0.xyz + hung(v);
   }
   let c = clipOf(p);
-  out[i * 2u] = vec4f(c.xy / c.w, size, 0.0);
-  out[i * 2u + 1u] = vec4f(p, 0.0);
+  out[i * 3u] = vec4f(c.xy / c.w, size, 0.0);
+  out[i * 3u + 1u] = vec4f(p, rest.w);
+  out[i * 3u + 2u] = rest;
 }
 `;
 /** How smoothly one class moved: per thing, then the median, the 95th percentile and the worst over its things. */
@@ -434,8 +438,10 @@ export type WindStat = {
 	firstPop?: { t: number; index: number; d2: number; at: [number, number, number] };
 };
 /** `tries`: edits to the probe's copy of the scene's shader ([find, replace], each found once): to take a suspected cause out and watch its effect. */
-export type WindRun = { name?: string; sky: Sky; from: number; seconds: number; fps: number; per?: number; plant?: string; classes?: WindClass[]; tries?: [string, string][]; trace?: WindClass };
-export type WindResult = { frames: number; fps: number; artPx: number; stats: Partial<Record<WindClass, WindStat>>; tracks?: Record<string, number[][]> };
+/** raw: every thing's place on the picture at every frame too (x, y art px, interleaved): to compare frame rates. */
+export type WindRun = { name?: string; sky: Sky; from: number; seconds: number; fps: number; per?: number; plant?: string; classes?: WindClass[]; tries?: [string, string][]; trace?: WindClass; raw?: boolean };
+/** lying: frames of fallen leaves lying (settled, drawn); hover: the most any was over the ground (`groundHeight`, metres) and where. */
+export type WindResult = { frames: number; fps: number; artPx: number; stats: Partial<Record<WindClass, WindStat>>; lying: number; hover?: number; hoverAt?: [number, number, number]; tracks?: Record<string, number[][]>; raw?: number[][] };
 export const TURN_PX = 0.5;
 export const POP_PX = 0.75;
 
@@ -451,14 +457,13 @@ function windThings(model: ReturnType<Engine['modelOf']>, want: readonly WindCla
 			cls.push(c);
 		}
 	};
-	const tip: Record<string, [number, number, number]> = { grass: [0, 1, 0], stem: [0, 1, 0], flower: [0, 1.2, 0], fern: [0, 1, 0.55], crown: [0, 1, 0], ivy: [0, 1, 0], falling: [0, 1, 0] };
+	const tip: Record<string, [number, number, number]> = { grass: [0, 1, 0], stem: [0, 1, 0], flower: [0.12, 1.03, 0], fern: [0, 1, 0.55], crown: [0, 1, 0], ivy: [0, 1, 0], falling: [0, 1, 0] };
 	for (const d of model.plantDraws) {
 		const name = d.name ?? '';
 		const inst = (j: number) => Array.from(model.plantInst.subarray((d.inst + j) * 12, (d.inst + j + 1) * 12));
 		const all = Array.from({ length: d.n }, (_, j) => inst(j));
 		if (name === 'falling') {
-			take('falling', all.filter((r) => r[7] > 1.5).map((r) => [...r, 0, 0, 1, 0]));
-			take('resting', all.filter((r) => r[7] < 1.5).map((r) => [...r, 0, 0, 1, 0]));
+			take('falling', all.map((r) => [...r, 0, 0, 1, 0]));
 		} else if (name in tip) take(name as WindClass, all.map((r) => [...r, 0, ...tip[name]]));
 	}
 	const byKind: Record<number, WindClass> = { 1: 'mote', 2: 'smoke', 3: 'ember', 5: 'butterfly', 9: 'petal', 10: 'wind line', 11: 'dust' };
@@ -488,11 +493,11 @@ export async function windProbe(run: WindRun): Promise<WindResult> {
 	const view = frameView('wide', 2400, 1350);
 	// (First the candidates, many of each class, asked once: only what is in the picture is kept, `per` of each.)
 	const cand = windThings(e.modelOf(), want, 6000);
-	const pc = Math.ceil((cand.cls.length * 2) / 16) * 16;
+	const pc = Math.ceil((cand.cls.length * 3) / 16) * 16;
 	const once = await e.probe([{ view, f: still(run.from, 1), env: envAt(run.from, skyAt(run.sky, run.from)), internal: view.internal }], windKernel(cand.cls.length), [Math.ceil(cand.cls.length / 64), 1, 1], pc, undefined, cand.input);
 	const keep: number[] = [];
 	const counts: Partial<Record<WindClass, number>> = {};
-	const inView = (k: number) => Math.abs(once[k * 8]) < 0.95 && Math.abs(once[k * 8 + 1]) < 0.95;
+	const inView = (k: number) => Math.abs(once[k * 12]) < 0.95 && Math.abs(once[k * 12 + 1]) < 0.95;
 	const pool: Partial<Record<WindClass, number[]>> = {};
 	for (let k = 0; k < cand.cls.length; k++) if (inView(k) || cand.cls[k] === 'falling' || (cand.input[k * 16 + 12] > 0.5 && cand.input[k * 16 + 12] < 1.5)) (pool[cand.cls[k]] ??= []).push(k);
 	for (const [c, list] of Object.entries(pool)) {
@@ -506,12 +511,20 @@ export async function windProbe(run: WindRun): Promise<WindResult> {
 	keep.forEach((k, j) => input.set(cand.input.subarray(k * 16, k * 16 + 16), j * 16));
 	const cls = keep.map((k) => cand.cls[k]);
 	const nt = cls.length;
-	const per = Math.ceil((nt * 2) / 16) * 16;
+	const per = Math.ceil((nt * 3) / 16) * 16;
 	const n = Math.round(run.seconds * run.fps) + 1;
 	const xs = Array.from({ length: nt }, () => new Float32Array(n));
+	const raw: number[][] = Array.from({ length: nt }, () => []);
 	const ys = Array.from({ length: nt }, () => new Float32Array(n));
 	const vis = Array.from({ length: nt }, () => new Uint8Array(n));
 	const wp = Array.from({ length: nt }, () => new Float32Array(n * 3));
+	const rests = Array.from({ length: nt }, () => new Float32Array(n));
+	// (A fallen leaf lying: how far its middle is over the ground under it, the most of each, metres. The ground under
+	// it is the highest within 6 cm, about its half-length: one lying across the gap between two slabs is on them.)
+	const under = (x: number, z: number) => Math.max(groundHeight(x, z), groundHeight(x + 0.06, z), groundHeight(x - 0.06, z), groundHeight(x, z + 0.06), groundHeight(x, z - 0.06));
+	let hover = -Infinity;
+	let hoverAt: [number, number, number] | undefined;
+	let lying = 0;
 	const CHUNK = 120;
 	for (let c0 = 0; c0 < n; c0 += CHUNK) {
 		const frames = [];
@@ -523,11 +536,21 @@ export async function windProbe(run: WindRun): Promise<WindResult> {
 		for (let fi = 0; fi < frames.length; fi++) {
 			const i = c0 + fi;
 			for (let k = 0; k < nt; k++) {
-				const b = (fi * per + k * 2) * 4;
+				const b = (fi * per + k * 3) * 4;
 				xs[k][i] = (got[b] * view.internal[0]) / 2;
 				ys[k][i] = (-got[b + 1] * view.internal[1]) / 2;
 				vis[k][i] = got[b + 2] > 0.002 && Math.abs(got[b]) < 1 && Math.abs(got[b + 1]) < 1 ? 1 : 0;
 				wp[k].set([got[b + 4], got[b + 5], got[b + 6]], i * 3);
+				rests[k][i] = got[b + 7];
+				if (got[b + 11] > 0.99 && got[b + 2] > 0) {
+					const h = got[b + 9] - under(got[b + 8], got[b + 10]);
+					lying++;
+					if (h > hover) {
+						hover = h;
+						hoverAt = [got[b + 8], got[b + 9], got[b + 10]].map((v) => Math.round(v * 1000) / 1000) as [number, number, number];
+					}
+				}
+				if (run.raw) raw[k].push(Math.round(xs[k][i] * 1000) / 1000, Math.round(ys[k][i] * 1000) / 1000);
 			}
 		}
 	}
@@ -610,17 +633,20 @@ export async function windProbe(run: WindRun): Promise<WindResult> {
 		if (!a.turns.length) continue;
 		stats[c as WindClass] = { things: a.turns.length, seen: Math.round(a.seen), speed: q(a.speed, 0.5), shake: [q(a.shake, 0.5), q(a.shake, 0.95), q(a.shake, 1)], turns: [q(a.turns, 0.5), q(a.turns, 0.95), q(a.turns, 1)], pops: a.pops, popRate: Math.round((a.pops / Math.max(a.seen, 1e-9)) * 1000) / 1000, ...(a.firstPop ? { firstPop: a.firstPop } : {}) };
 	}
-	// `trace`: the first few things of that class that pop, frame by frame: [second, x, y (art px), world x, y, z, seen].
+	// `trace`: the four things of that class that pop worst, frame by frame: [second, x, y (art px), world x, y, z, seen,
+	// rest (a fallen leaf's `Plant.rest`; a --try can put anything there to watch it)].
 	const tracks: Record<string, number[][]> = {};
 	if (run.trace) {
-		for (let k = 0; k < nt && Object.keys(tracks).length < 4; k++) {
+		const worstOf: [number, number][] = [];
+		for (let k = 0; k < nt; k++) {
 			if (cls[k] !== run.trace) continue;
 			let worst = 0;
 			for (let f = 1; f + 1 < n; f++) if (vis[k][f - 1] && vis[k][f] && vis[k][f + 1]) worst = Math.max(worst, Math.hypot(xs[k][f + 1] - 2 * xs[k][f] + xs[k][f - 1], ys[k][f + 1] - 2 * ys[k][f] + ys[k][f - 1]));
-			if (worst > POP_PX) tracks[k] = Array.from({ length: n }, (_, f) => [run.from + f / run.fps, xs[k][f], ys[k][f], wp[k][f * 3], wp[k][f * 3 + 1], wp[k][f * 3 + 2], vis[k][f]].map((v) => Math.round(v * 1000) / 1000));
+			if (worst > POP_PX) worstOf.push([worst, k]);
 		}
+		for (const [, k] of worstOf.sort((a, b) => b[0] - a[0]).slice(0, 4)) tracks[k] = Array.from({ length: n }, (_, f) => [run.from + f / run.fps, xs[k][f], ys[k][f], wp[k][f * 3], wp[k][f * 3 + 1], wp[k][f * 3 + 2], vis[k][f], rests[k][f]].map((v) => Math.round(v * 1000) / 1000));
 	}
-	return { frames: n, fps: run.fps, artPx: 3, stats, ...(run.trace ? { tracks } : {}) };
+	return { frames: n, fps: run.fps, artPx: 3, stats, lying, ...(lying ? { hover, hoverAt } : {}), ...(run.trace ? { tracks } : {}), ...(run.raw ? { raw } : {}) };
 }
 
 function patchOf(run: WindRun): ((scene: string) => string) | undefined {
@@ -635,13 +661,21 @@ function patchOf(run: WindRun): ((scene: string) => string) | undefined {
 	};
 }
 /** The planted bugs for hero-wind-check `--plant`: each puts one cause of shaking back, and the check must fail. */
-export const WIND_PLANTS = ['rate'] as const;
+export const WIND_PLANTS = ['carry', 'rate', 'hover'] as const;
+const PLANTED: Record<(typeof WIND_PLANTS)[number], [string, string]> = {
+	// carry: the air's run as it was, its step count following how far it goes: every point of the run moved each
+	// frame the count changed, and what the air carries shook.
+	carry: ['  let h = max(0.2, dist / 48.0);\n  let n = min(floor(dist / h), 47.0);', '  let h = dist / clamp(ceil(dist / 0.4), 1.0, 16.0);\n  let n = clamp(ceil(dist / 0.4), 1.0, 16.0) - 1.0;'],
+	// rate: the grass's beat follows the gust (a rate that rises with it): each blade's phase races as the gust rises and falls.
+	rate: ['  let sway = sin(t * 1.5 + ph + along * 0.9) * 0.5', '  let sway = sin(t * (1.5 + 6.0 * gust) + ph + along * 0.9) * 0.5'],
+	// hover: a fallen leaf lying 10 cm up, on the grass's tips (as leaves once lay, over the ground).
+	hover: ['gr.x + 0.004 + 0.008 * gr.y - 0.05 * end', 'gr.x + 0.104 + 0.008 * gr.y - 0.05 * end'],
+};
 function plantWind(which: string): (scene: string) => string {
 	return (scene) => {
-		// rate: the grass's beat follows the gust (a rate that rises with it): each blade's phase races as the gust rises and falls.
-		const a = '  let sway = sin(t * 1.5 + ph + along * 0.9) * 0.5';
-		if (which !== 'rate') throw new Error(`plant: no such planted bug "${which}" (${WIND_PLANTS.join(', ')})`);
-		if (!scene.includes(a)) throw new Error('plant: the grass is not as the check knows it (probe.ts plantWind)');
-		return scene.replace(a, '  let sway = sin(t * (1.5 + 6.0 * gust) + ph + along * 0.9) * 0.5');
+		const p = PLANTED[which as (typeof WIND_PLANTS)[number]];
+		if (!p) throw new Error(`plant: no such planted bug "${which}" (${WIND_PLANTS.join(', ')})`);
+		if (scene.split(p[0]).length !== 2) throw new Error(`plant: the scene is not as the check knows it (probe.ts PLANTED.${which})`);
+		return scene.replace(p[0], p[1]);
 	};
 }

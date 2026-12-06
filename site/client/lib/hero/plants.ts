@@ -46,12 +46,20 @@ function shapes(): { data: number[]; ranges: Record<string, [number, number]> } 
 		}
 		put('frond', t);
 	}
-	// A flower head: a small square of petals on the tip of a stem.
+	// A flower head on the tip of a stem: five petals round its centre, cupped a little (the shader gives the centre
+	// its own colour and folds the petals up into a bud at night and in rain).
 	{
 		const t: number[] = [];
-		const s = 0.2;
-		t.push(-s, 1, -s, 1, s, 1, -s, 1, s, 1.06, s, 1, -s, 1, -s, 1, s, 1.06, s, 1, -s, 1.06, s, 1);
-		t.push(-s, 0.94, 0, 1, s, 0.94, 0, 1, s, 1.2, 0, 1, -s, 0.94, 0, 1, s, 1.2, 0, 1, -s, 1.2, 0, 1);
+		const R = 0.12;
+		for (let k = 0; k < 5; k++) {
+			const a = (k / 5) * TAU;
+			const at = (r: number, da: number, y: number) => [r * Math.cos(a + da), y, r * Math.sin(a + da), 1];
+			const c = [0, 1, 0, 1];
+			const l = at(R * 0.5, -0.5, 1.012);
+			const tip = at(R, 0, 1.03);
+			const rr = at(R * 0.5, 0.5, 1.012);
+			t.push(...c, ...l, ...tip, ...c, ...tip, ...rr);
+		}
 		put('flower', t);
 	}
 	// A leaf: a pointed oval, a little folded.
@@ -245,18 +253,23 @@ export function buildPlants(r: Rng, crowns: Crown[], ivy: Ivy[], phone: boolean)
 	}
 	flush('leaf', iv, false, 'ivy');
 
-	// Leaves on their way down from the great tree, and a few already on the slabs.
+	// Leaves from the trees: each lets go from its twig, comes down, lies in the grass or on the slabs for a minute or
+	// two, browning, and crumbles (the shader's `plant`, kind 2): at any moment most of them are lying. Three kinds of
+	// tree, by the leaf's number (the shader reads the same fraction for its shape): broad (the great tree's),
+	// narrow and long, round.
 	const falling = new Inst();
-	for (let i = 0; i < Math.round(130 * k); i++) {
+	const LEAF_KINDS = [
+		[CROWN[4], CROWN[5], hex('#c9ab45'), hex('#d48a45')],
+		[hex('#b8b04a'), hex('#9aa84a'), hex('#d6b85a')],
+		[hex('#d07a3a'), hex('#b5502e'), hex('#e0a040')],
+	];
+	for (let i = 0; i < Math.round(350 * k); i++) {
 		const x = -1 + r.s() * 8;
 		const z = r.s() * 6;
 		const y = r.in(4.0, 7.5);
-		falling.push([x, y, z], r.in(0.14, 0.2), r() * TAU, Math.max(0.6, y - heightAt(x, z) - 0.1), r() * 10, 2, r.pick([CROWN[4], CROWN[5], hex('#c9ab45'), hex('#d48a45')]), 1);
-	}
-	for (let i = 0; i < Math.round(220 * k); i++) {
-		const x = -1.5 + r.s() * 5;
-		const z = 1 + r.s() * 3;
-		falling.push([x, (slabAt(x, z) ? 0.1 : heightAt(x, z)) + 0.02, z], r.in(0.12, 0.17), r() * TAU, Math.PI / 2 + r.s() * 0.1, r(), 1, r.pick([CROWN[4], hex('#c9ab45'), hex('#d48a45'), hex('#b56b32')]), 0);
+		const key = r() * 10;
+		const sp = (key * 0.37) % 1;
+		falling.push([x, y, z], r.in(0.12, 0.2), r() * TAU, Math.max(0.6, y - heightAt(x, z)), key, 2, r.pick(LEAF_KINDS[sp < 0.33 ? 0 : sp < 0.66 ? 1 : 2]), 1);
 	}
 	flush('leaf', falling, false, 'falling');
 
