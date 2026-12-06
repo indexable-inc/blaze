@@ -669,9 +669,21 @@ impl<'n, S: NamesSource<'n>> ConstsWorld<'_, '_, 'n, S> {
     }
 
     /// The trait that declares fn `item`, when it is a trait's member (its call or its fn
-    /// pointer is selected at the instance).
+    /// pointer is selected at the instance). Recognizes trait containers via `NamesSource` as
+    /// well as `store.trait_defs`, matching [`Self::trait_const`] so cold cached-`Typed` runs
+    /// where `Want::Members(trait_)` populated `store.fns` without `Want::Head(trait_)` never
+    /// emit an unresolved bodiless trait method (e.g. `core::fmt::Debug::fmt<&u32>`).
     fn trait_fn(&self, item: ItemKey) -> Option<ItemKey> {
-        self.store.fns.get(&item).and_then(|f| f.container).filter(|c| self.store.trait_defs.contains_key(c))
+        if let Some(super::keys::Origin::Member { container, kind: super::keys::MemberKind::Fn, .. }) = self.keys.origin(item)
+            && is_trait_container(self.names, self.keys, self.store, *container)
+        {
+            return Some(*container);
+        }
+        self.store
+            .fns
+            .get(&item)
+            .and_then(|f| f.container)
+            .filter(|c| is_trait_container(self.names, self.keys, self.store, *c))
     }
 
     /// Source text of an `Origin::Member` (an impl's or trait's fn or const) whose head is not
