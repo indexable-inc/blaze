@@ -11,6 +11,8 @@
 //! - Zero-dependency pure-Rust RGB24 PNG encoder outputting a 640×360 ACES-tonemapped render.
 //! - Clean-slate MSL 2.4 & WGSL shader emission via `gpu::emit_abi`.
 
+use blaze_gpu_emit::HlirGpuSafetyCert;
+use blaze_own::{BrandedAlloc, Inline, with_brand};
 use blaze_silicon::metal::MetalDevice;
 use core::f32::consts::PI;
 use gpu::abi::{
@@ -18,18 +20,28 @@ use gpu::abi::{
     GpuAddr, GpuFrameAlloc, HazardFlags, PipelineKey, PixelFormat, RasterState, RootPtr, ScissorRect, StageFlags,
     StageReadKind, StageWriteKind, TexDesc256, TexId, ThinRasterDesc, UnifiedCmdBuf, Viewport,
 };
+use gpu::compute::{DpsOut, IndexSet, ProdIx, RangeIx};
 use gpu::emit::StackWriter;
 use gpu::emit_abi::{
     RootField, RootFieldTy, UnifiedKernelDesc, UnifiedKernelKind, emit_unified_msl, emit_unified_wgsl,
 };
-use gpu::layout::{AccessAxis, BankConfig, ConflictFreeProof, Layout, Swizzle, check_bank_conflicts};
+use gpu::emit_lir::{GpuBackendTarget, compile_bound_kernel_verified};
+use gpu::layout::{
+    AccessAxis, BankConfig, ConflictFreeProof, CuteLayout, Layout, LayoutConstraintKind,
+    LayoutEdgeKind, LayoutGraph, LayoutNode, Mode, SpaceKind, Swizzle, TvLayout,
+    check_bank_conflicts, infer_tile_layouts,
+};
 use gpu::math::{
     abs, cos, cross, dot, exp, floor, fract, lerp, normalize, pow, reflect, saturate, sin, smoothstep, sqrt,
 };
 use gpu::ray::{Candidate, Hit, ProceduralAabb, Ray, RayFlags, RayQuery, Tlas, Triangle};
-use gpu::schedule::{OptGoal, Schedule, TargetModel, VerifiedSchedule, verify_schedule};
+use gpu::schedule::{
+    AxisBinding, FlattenVersion, FlattenedKernelSet, LateConfig, LoopNest, OptGoal, Schedule,
+    TargetModel, VerifiedSchedule, bind_config, verify_schedule,
+};
+use gpu::spmd::{Uniform, Varying as SpmdVarying};
 use gpu::vec::{Vec3, Vec4, vec3};
-use gpu::worklist::{WorklistStats, run_worklist};
+use gpu::worklist::{AddU32, WorklistStats, run_worklist};
 use std::env;
 use std::fs;
 use std::io::Write as _;
@@ -142,13 +154,23 @@ struct AbiFrameReport {
     zero_budget_refused: bool,
 }
 
-/// Summary of static layout & multi-vendor schedule proofs.
+/// Summary of static layout, unified CPU+GPU PL stack & multi-vendor schedule proofs.
 struct VerificationReport {
     apple_row_proof: ConflictFreeProof,
     apple_col_proof: ConflictFreeProof,
     nvidia_row_proof: ConflictFreeProof,
     nvidia_col_proof: ConflictFreeProof,
     m4_schedule: VerifiedSchedule,
+    tv_threads: u32,
+    tv_vals_per_thread: u32,
+    cpu_aosoa_rank: u8,
+    cpu_sme_za_rank: u8,
+    spmd_subgroup_sum: u32,
+    exo_loops_after_split: u8,
+    flatten_version: FlattenVersion,
+    dps_checksum: u32,
+    lir_msl_bytes: usize,
+    lir_safety_cert: HlirGpuSafetyCert,
 }
 
 /// Summary of emitted clean-slate MSL 2.4 & WGSL shaders.
@@ -333,12 +355,121 @@ fn verify_layouts_and_schedule() -> VerificationReport {
     };
     let m4_schedule = verify_schedule(tile_schedule, &TargetModel::APPLE_M4).expect("schedule valid for Apple M4");
 
+    // CuTe hierarchical logical_divide + Thread-Value partition.
+    let tile_a_cute = m4_schedule.tile_a_cute();
+    let tiler = CuteLayout::new(&[Mode::new(8, 1), Mode::new(8, 32)]).expect("8x8 CuTe tiler");
+    let (cute_tile, cute_rest) = Layout::row_major(32, 32)
+        .to_cute()
+        .logical_divide(&tiler)
+        .expect("CuTe logical_divide");
+    assert_eq!(cute_tile.size() * cute_rest.size(), 32 * 32);
+    let tv_layout: TvLayout = m4_schedule.tv_layout().expect("TV layout");
+    assert_eq!(tv_layout.num_threads() * tv_layout.vals_per_thread(), 32 * 32);
+
+    // TileLang 3-stage layout inference for BOTH Apple GPU and CPU NEON/SME targets.
+    let m4_inferred = m4_schedule
+        .infer_tile_graph(&TargetModel::APPLE_M4)
+        .expect("Apple M4 TileLang layout inference");
+    assert!(m4_inferred.layout(0).is_some());
+    let mut cpu_graph = LayoutGraph::new();
+    let cpu_a = cpu_graph
+        .add_node(LayoutNode {
+            rows: 32,
+            cols: 32,
+            elem_bytes: 4,
+            space: SpaceKind::Shared,
+            constraint: LayoutConstraintKind::Free,
+        })
+        .expect("cpu_a node");
+    let cpu_za = cpu_graph
+        .add_node(LayoutNode {
+            rows: 32,
+            cols: 32,
+            elem_bytes: 4,
+            space: SpaceKind::TensorMem,
+            constraint: LayoutConstraintKind::Free,
+        })
+        .expect("cpu_za node");
+    cpu_graph.add_edge(cpu_a, cpu_za, LayoutEdgeKind::MatMulA).expect("cpu edge");
+    let cpu_inferred =
+        infer_tile_layouts(&cpu_graph, &TargetModel::CPU_NEON_SME).expect("CPU NEON/SME layout inference");
+    let cpu_aosoa_rank = cpu_inferred.layout(cpu_a).expect("CPU AoSoA layout").rank;
+    let cpu_sme_za_rank = cpu_inferred.layout(cpu_za).expect("CPU SME2 ZA layout").rank;
+
+    // SPMD Uniform / Varying collective re-uniformization.
+    let u_tile = Uniform::new(TILE_DIM as u32);
+    let varying_lanes = [
+        SpmdVarying::new(AddU32(u_tile.into_inner())),
+        SpmdVarying::new(AddU32(u_tile.into_inner())),
+    ];
+    let spmd_subgroup_sum = SpmdVarying::subgroup_reduce_lanes(&varying_lanes).into_inner().0;
+    assert_eq!(spmd_subgroup_sum, (TILE_DIM as u32) * 2);
+
+    // Exo 2 LoopNest rewrites (`split`, `stage_mem`, `bind`) + Helion `bind_config`.
+    let mut nest = LoopNest::matmul_canonical(64, 64, 32).expect("canonical GEMM LoopNest");
+    let m_cur = nest.cursor_by_name("m").expect("m loop");
+    let (m_out, m_in) = nest.split(m_cur, 32, "m_blk", "m_thr").expect("Exo split m");
+    nest.bind(m_out, AxisBinding::GridX).expect("bind GridX");
+    nest.bind(m_in, AxisBinding::BlockX).expect("bind BlockX");
+    nest.stage_mem("tile_a", SpaceKind::Shared, tile_a_cute, 4, 2, &TargetModel::APPLE_M4)
+        .expect("Exo stage_mem tile_a");
+    let bound = bind_config(&nest, LateConfig::from_schedule(tile_schedule), &TargetModel::APPLE_M4)
+        .expect("Helion bind_config");
+
+    // Futhark incremental flattening selection.
+    let flat_set = FlattenedKernelSet::build(2048, 4096, 4, &TargetModel::APPLE_M4)
+        .expect("Futhark FlattenedKernelSet");
+    let flatten_version = flat_set
+        .select_version(16, 256, &TargetModel::APPLE_M4)
+        .expect("Futhark select_version");
+    assert_eq!(flatten_version, FlattenVersion::IntraGroupShared);
+
+    // Dex typed IndexSet + write-once Destination-Passing Style (`DpsOut`).
+    type TileIx = ProdIx<RangeIx<4>, RangeIx<4>>;
+    let mut tile_weights = [0u32; TileIx::LEN];
+    let dps = DpsOut::<TileIx, u32>::new(&mut tile_weights).expect("DpsOut");
+    let sealed = gpu::cpu::dispatch_indexed(dps, |ix| (ix.first().get() * 4 + ix.second().get()) as u32);
+    let dps_checksum: u32 = sealed.iter().copied().sum();
+    assert_eq!(dps_checksum, 120);
+
+    // Real `BoundKernel -> blaze_lir::Func -> blaze_gpu_emit -> MSL 4.1 + GpuSafetyCert`.
+    let inline = Inline::<262_144>::new();
+    let (lir_msl_bytes, lir_safety_cert) = with_brand(|brand| {
+        let alloc = BrandedAlloc::new(&inline, brand);
+        let compiled = compile_bound_kernel_verified(
+            &bound,
+            "poc_2040_tiled_gemm",
+            GpuBackendTarget::Msl41,
+            &alloc,
+            &inline,
+        )
+        .expect("compile_bound_kernel_verified MSL 4.1");
+        let msl_src = compiled.msl_str().expect("MSL 4.1 emitted");
+        assert!(msl_src.contains("poc_2040_tiled_gemm"));
+        assert!(msl_src.contains("threadgroup_barrier("));
+        let bytes = msl_src.len();
+        let cert = compiled.safety_cert;
+        compiled.free(&alloc);
+        (bytes, cert)
+    });
+    assert!(lir_safety_cert.uniform_barriers >= 1);
+
     VerificationReport {
         apple_row_proof,
         apple_col_proof,
         nvidia_row_proof,
         nvidia_col_proof,
         m4_schedule,
+        tv_threads: tv_layout.num_threads(),
+        tv_vals_per_thread: tv_layout.vals_per_thread(),
+        cpu_aosoa_rank,
+        cpu_sme_za_rank,
+        spmd_subgroup_sum,
+        exo_loops_after_split: nest.num_loops,
+        flatten_version,
+        dps_checksum,
+        lir_msl_bytes,
+        lir_safety_cert,
     }
 }
 
@@ -1345,6 +1476,21 @@ fn write_report(
         verify_report.m4_schedule.target(),
         verify_report.m4_schedule.shared_bytes_used(),
         verify_report.m4_schedule.total_threads()
+    )?;
+    writeln!(
+        out,
+        "Unified PL Stack : TV={}x{} | CPU_ranks=(AoSoA={}, SME2_ZA={}) | SPMD_sum={} | Exo_loops={} | Futhark={:?} | DPS_sum={} | LIR_MSL41={} B (barriers={}, static_loops={})",
+        verify_report.tv_threads,
+        verify_report.tv_vals_per_thread,
+        verify_report.cpu_aosoa_rank,
+        verify_report.cpu_sme_za_rank,
+        verify_report.spmd_subgroup_sum,
+        verify_report.exo_loops_after_split,
+        verify_report.flatten_version,
+        verify_report.dps_checksum,
+        verify_report.lir_msl_bytes,
+        verify_report.lir_safety_cert.uniform_barriers,
+        verify_report.lir_safety_cert.statically_bounded_loops,
     )?;
     writeln!(
         out,
@@ -2781,6 +2927,21 @@ fn write_metal_report(
         verify_report.m4_schedule.target(),
         verify_report.m4_schedule.shared_bytes_used(),
         verify_report.m4_schedule.total_threads()
+    )?;
+    writeln!(
+        out,
+        "Unified PL Stack : TV={}x{} | CPU_ranks=(AoSoA={}, SME2_ZA={}) | SPMD_sum={} | Exo_loops={} | Futhark={:?} | DPS_sum={} | LIR_MSL41={} B (barriers={}, static_loops={})",
+        verify_report.tv_threads,
+        verify_report.tv_vals_per_thread,
+        verify_report.cpu_aosoa_rank,
+        verify_report.cpu_sme_za_rank,
+        verify_report.spmd_subgroup_sum,
+        verify_report.exo_loops_after_split,
+        verify_report.flatten_version,
+        verify_report.dps_checksum,
+        verify_report.lir_msl_bytes,
+        verify_report.lir_safety_cert.uniform_barriers,
+        verify_report.lir_safety_cert.statically_bounded_loops,
     )?;
     writeln!(
         out,

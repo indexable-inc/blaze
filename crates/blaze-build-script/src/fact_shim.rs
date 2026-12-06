@@ -9,7 +9,7 @@
 //! `bin/<program>` for each of [`PROGRAMS`] (links to the one shim binary, first on the
 //! script's `PATH`), the [`PINS_FILE`] it writes from the command's pins ([`encode_pins`]),
 //! and a writable `log/` where the shim appends each question ([`log_entry`]). The shim
-//! (blaze-cli's `blaze-fact-shim` binary, its IO in blaze-proc-macro's `native_facts::shim_main`)
+//! (`blaze-fact-shim` crate, re-exported in blaze-proc-macro's `native_facts::shim_main`)
 //! dispatches on its `argv[0]`, answers ONLY
 //! from that pins file, and exits [`REFUSED_CODE`] naming the program and its arguments on
 //! standard error for anything else: it never falls through to the machine's tool. The runner

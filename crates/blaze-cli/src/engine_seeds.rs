@@ -1871,7 +1871,7 @@ mod renew_tests {
     fn merge_with_no_new_heads_renews_root_with_zero_probes() {
         let io = Io::simulated(SimWorld::new(47, Limits::USUAL));
         let cx = io.cx(BUDGET, TASK_FRAME).expect("root context");
-        let home = crate::store::Home::of(&cx, &io.need_fs().expect("filesystem"), Some("/h")).expect("home");
+        let home = crate::store::Home::of(&cx, &io.need_fs().expect("filesystem"), Some(crate::store::HomeRoot::UserHome("/h"))).expect("home");
         let heap = blaze_own::testing::heap();
         let frame = cx.frame();
         let erased = blaze_own::Erased::new(frame);

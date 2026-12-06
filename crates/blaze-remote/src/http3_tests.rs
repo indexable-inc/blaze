@@ -109,15 +109,12 @@ fn utc_time(unix_s: u64) -> Vec<u8, Alloc<'static>> {
 
 /// A self-signed ECDSA P-256 certificate for `localhost`, valid from a minute ago for
 /// [`VALID`] (rustls checks it against the wall clock), and its SHA-256 to pin. Made with
-/// `ring`, this crate's own signer, as rcgen is not in its graph.
+/// pure-Rust `blaze-pqc` (RFC 6979 deterministic ECDSA P-256), with zero `ring`.
 fn identity() -> (Identity, [u8; 32]) {
-    use ring::{
-        rand::SystemRandom,
-        signature::{ECDSA_P256_SHA256_ASN1_SIGNING, EcdsaKeyPair, KeyPair},
-    };
-    let rng = SystemRandom::new();
-    let pkcs8 = EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, &rng).unwrap();
-    let key = EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, pkcs8.as_ref(), &rng).unwrap();
+    let seed = blaze_sha256::digest(b"blaze-remote-http3-test-p256-identity");
+    let scalar = blaze_pqc::nist_ecc::p256_scalar_from_random(seed);
+    let key = blaze_pqc::nist_ecc::P256SigningKey::from_scalar_be(&scalar).unwrap();
+    let pkcs8 = key.to_pkcs8_der();
     let now = wall_unix_s();
     let ecdsa_sha256 = tlv(0x06, &[0x2a, 0x86, 0x48, 0xce, 0x3d, 0x04, 0x03, 0x02]);
     let algorithm = seq(&[&ecdsa_sha256]);
@@ -128,18 +125,18 @@ fn identity() -> (Identity, [u8; 32]) {
     let p256 = tlv(0x06, &[0x2a, 0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07]);
     // A BIT STRING: no unused bits, then the bits.
     let mut point = vec_in![alloc(); 0u8];
-    point.extend_from_slice(key.public_key().as_ref());
+    point.extend_from_slice(key.public_key_uncompressed());
     let spki = seq(&[&seq(&[&ec_public_key, &p256]), &tlv(0x03, &point)]);
     let version = tlv(0xa0, &tlv(0x02, &[2]));
     let serial = tlv(0x02, &[1]);
     let tbs = seq(&[&version, &serial, &algorithm, &name, &validity, &name, &spki]);
-    let signed = key.sign(&rng, &tbs).unwrap();
+    let (sig_buf, sig_len) = key.sign_sha256_der(&tbs);
     let mut signature = vec_in![alloc(); 0u8];
-    signature.extend_from_slice(signed.as_ref());
+    signature.extend_from_slice(&sig_buf[..sig_len]);
     let cert = seq(&[&tbs, &algorithm, &tlv(0x03, &signature)]);
     let pin = blaze_sha256::digest(&cert);
     // Third-party boundary: an `Identity` is rustls's DER, in std vectors.
-    let identity = Identity { cert_der: std::vec::Vec::from(cert.as_slice()), key_der: std::vec::Vec::from(pkcs8.as_ref()) };
+    let identity = Identity { cert_der: std::vec::Vec::from(cert.as_slice()), key_der: std::vec::Vec::from(pkcs8.as_slice()) };
     (identity, pin)
 }
 

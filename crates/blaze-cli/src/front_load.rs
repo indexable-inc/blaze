@@ -2130,7 +2130,7 @@ mod tests {
         let io = Io::simulated(SimWorld::new(31, Limits::USUAL));
         let cx = io.cx(bstd::test::BUDGET, bstd::mem::TASK_FRAME).expect("a root context");
         let err = io.need_err().expect("stderr");
-        let home = Home::of(&cx, &io.need_fs().expect("files"), Some("/h")).expect("the test home");
+        let home = Home::of(&cx, &io.need_fs().expect("files"), Some(crate::store::HomeRoot::UserHome("/h"))).expect("the test home");
         let alloc = blaze_own::testing::heap().alloc();
         let lent = home.open_store(&blaze_cas::plain::Settings::default(), Facts { boot: Some(1), nonce: 31 }, alloc).expect("the store");
         let mut store = CommandStore::new(&cx, &lent, false, 0, None, io.need_clock().expect("clock"), &err, alloc).expect("the command store");
@@ -2510,7 +2510,7 @@ mod tests {
         let io = Io::simulated(SimWorld::new(71, Limits::USUAL));
         let cx = io.cx(bstd::test::BUDGET, bstd::mem::TASK_FRAME).expect("root context");
         let err = io.need_err().expect("stderr");
-        let home = Home::of(&cx, &io.need_fs().expect("files"), Some("/h")).expect("test home");
+        let home = Home::of(&cx, &io.need_fs().expect("files"), Some(crate::store::HomeRoot::UserHome("/h"))).expect("test home");
         let lent = home.open_store(&blaze_cas::plain::Settings::default(), Facts { boot: Some(1), nonce: 71 }, alloc).expect("store");
         let mut store = CommandStore::new(&cx, &lent, false, 0, None, io.need_clock().expect("clock"), &err, alloc).expect("command store");
         store.put(&cx, k2021, &encoded_a).expect("put cached pack FileItems");
@@ -2592,7 +2592,7 @@ mod tests {
         let io = Io::simulated(SimWorld::new(72, Limits::USUAL));
         let cx = io.cx(bstd::test::BUDGET, bstd::mem::TASK_FRAME).expect("root context");
         let err = io.need_err().expect("stderr");
-        let home = Home::of(&cx, &io.need_fs().expect("files"), Some("/h-pos")).expect("test home");
+        let home = Home::of(&cx, &io.need_fs().expect("files"), Some(crate::store::HomeRoot::UserHome("/h-pos"))).expect("test home");
         let lent = home.open_store(&blaze_cas::plain::Settings::default(), Facts { boot: Some(1), nonce: 72 }, alloc).expect("store");
         let mut store = CommandStore::new(&cx, &lent, false, 0, None, io.need_clock().expect("clock"), &err, alloc).expect("command store");
         let stale_old_bytes = encode_with_surface(stale_key, stale_surface);
@@ -2615,7 +2615,7 @@ mod tests {
         let io_neg = Io::simulated(SimWorld::new(73, Limits::USUAL));
         let cx_neg = io_neg.cx(bstd::test::BUDGET, bstd::mem::TASK_FRAME).expect("root context");
         let err_neg = io_neg.need_err().expect("stderr");
-        let home_neg = Home::of(&cx_neg, &io_neg.need_fs().expect("files"), Some("/h-neg")).expect("test home");
+        let home_neg = Home::of(&cx_neg, &io_neg.need_fs().expect("files"), Some(crate::store::HomeRoot::UserHome("/h-neg"))).expect("test home");
         let lent_neg = home_neg.open_store(&blaze_cas::plain::Settings::default(), Facts { boot: Some(1), nonce: 73 }, alloc).expect("store");
         let mut store_neg = CommandStore::new(&cx_neg, &lent_neg, false, 0, None, io_neg.need_clock().expect("clock"), &err_neg, alloc).expect("command store");
         let stale_cur_bytes = encode_with_surface(current_key, stale_surface);
@@ -2752,7 +2752,7 @@ mod tests {
         let io = Io::simulated(SimWorld::new(79, Limits::USUAL));
         let cx = io.cx(bstd::test::BUDGET, bstd::mem::TASK_FRAME).expect("root context");
         let err = io.need_err().expect("stderr");
-        let home = Home::of(&cx, &io.need_fs().expect("files"), Some("/h")).expect("test home");
+        let home = Home::of(&cx, &io.need_fs().expect("files"), Some(crate::store::HomeRoot::UserHome("/h"))).expect("test home");
         let lent = home.open_store(&blaze_cas::plain::Settings::default(), Facts { boot: Some(1), nonce: 79 }, alloc).expect("store");
         let mut store = CommandStore::new(&cx, &lent, false, 0, None, io.need_clock().expect("clock"), &err, alloc).expect("command store");
 
@@ -2778,7 +2778,7 @@ mod tests {
         // must return `Some(Ok(CurrentFile { surface: real_surface, .. }))` directly (never `None`,
         // avoiding a second outline via `CurrentFile::from_text`), while leaving the shared cell
         // empty so a matching caller still populates the cell cleanly.
-        let home_cold = Home::of(&cx, &io.need_fs().expect("files"), Some("/h-cold")).expect("test home cold");
+        let home_cold = Home::of(&cx, &io.need_fs().expect("files"), Some(crate::store::HomeRoot::UserHome("/h-cold"))).expect("test home cold");
         let lent_cold = home_cold.open_store(&blaze_cas::plain::Settings::default(), Facts { boot: Some(1), nonce: 81 }, alloc).expect("store cold");
         let mut store_cold = CommandStore::new(&cx, &lent_cold, false, 0, None, io.need_clock().expect("clock"), &err, alloc).expect("command store cold");
         let empty_snap = store_cold.commit_for_body_reads().expect("empty snapshot");
@@ -2800,7 +2800,7 @@ mod tests {
         assert_eq!(cold_match.surface, real_surface);
 
         // Positive control: a fresh store holds a matching `real_surface` record and serves it directly.
-        let home2 = Home::of(&cx, &io.need_fs().expect("files"), Some("/h2")).expect("test home 2");
+        let home2 = Home::of(&cx, &io.need_fs().expect("files"), Some(crate::store::HomeRoot::UserHome("/h2"))).expect("test home 2");
         let lent2 = home2.open_store(&blaze_cas::plain::Settings::default(), Facts { boot: Some(1), nonce: 80 }, alloc).expect("store 2");
         let mut store2 = CommandStore::new(&cx, &lent2, false, 0, None, io.need_clock().expect("clock"), &err, alloc).expect("command store 2");
         store2.put(&cx, cas_key, &make_record(real_surface)).expect("put fresh record");
@@ -2843,7 +2843,7 @@ mod tests {
         let io = Io::simulated(SimWorld::new(91, Limits::USUAL));
         let cx = io.cx(bstd::test::BUDGET, bstd::mem::TASK_FRAME).expect("root context");
         let err = io.need_err().expect("stderr");
-        let home = Home::of(&cx, &io.need_fs().expect("files"), Some("/h-sf")).expect("test home");
+        let home = Home::of(&cx, &io.need_fs().expect("files"), Some(crate::store::HomeRoot::UserHome("/h-sf"))).expect("test home");
         let lent = home
             .open_store(&blaze_cas::plain::Settings::default(), Facts { boot: Some(1), nonce: 91 }, alloc)
             .expect("store");
@@ -2978,7 +2978,7 @@ mod tests {
         let io = Io::simulated(SimWorld::new(92, Limits::USUAL));
         let cx = io.cx(bstd::test::BUDGET, bstd::mem::TASK_FRAME).expect("root context");
         let err = io.need_err().expect("stderr");
-        let home = Home::of(&cx, &io.need_fs().expect("files"), Some("/h-panic")).expect("test home");
+        let home = Home::of(&cx, &io.need_fs().expect("files"), Some(crate::store::HomeRoot::UserHome("/h-panic"))).expect("test home");
         let lent = home
             .open_store(&blaze_cas::plain::Settings::default(), Facts { boot: Some(1), nonce: 92 }, alloc)
             .expect("store");

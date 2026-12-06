@@ -221,31 +221,48 @@ pub(crate) enum BgGc {
     Detached {
         spawner: bstd::procs::Spawner,
         exe: blaze_own::String<StoreAlloc>,
-        home: blaze_own::String<StoreAlloc>,
+        home_env_key: &'static str,
+        home_env_val: blaze_own::String<StoreAlloc>,
         max_store_bytes: Option<u64>,
     },
 }
 
 impl BgGc {
     /// Captures the detached spawner when running on a real native Unix host with a known
-    /// executable and `HOME`; returns [`BgGc::None`] in tests or simulated worlds.
+    /// executable and `BLAZE_HOME`/`HOME`; returns [`BgGc::None`] in tests or simulated worlds.
     #[cfg(unix)]
-    pub(crate) fn detached(cx: &Cx, host: &Host, home: Option<&str>, max_store_bytes: Option<u64>, alloc: StoreAlloc) -> BgGc {
+    pub(crate) fn detached(
+        cx: &Cx,
+        host: &Host,
+        home: Option<crate::store::HomeRoot<'_>>,
+        max_store_bytes: Option<u64>,
+        alloc: StoreAlloc,
+    ) -> BgGc {
         if cfg!(test) || cx.is_simulated() {
             return BgGc::None;
         }
-        let (Ok(spawner), Ok(exe_path), Some(home_path)) = (host.spawner(), host.exe(), home) else {
+        let (Ok(spawner), Ok(exe_path), Some(home_root)) = (host.spawner(), host.exe(), home) else {
             return BgGc::None;
         };
         let mut exe = blaze_own::String::new_in(alloc);
         exe.push_str(&exe_path);
-        let mut home_str = blaze_own::String::new_in(alloc);
-        home_str.push_str(home_path);
-        BgGc::Detached { spawner, exe, home: home_str, max_store_bytes }
+        let (home_env_key, raw_val) = match home_root {
+            crate::store::HomeRoot::BlazeHome(bh) => (blaze_paths::env_vars::BLAZE_HOME, bh),
+            crate::store::HomeRoot::UserHome(uh) => (blaze_paths::env_vars::HOME, uh),
+        };
+        let mut home_env_val = blaze_own::String::new_in(alloc);
+        home_env_val.push_str(raw_val);
+        BgGc::Detached { spawner, exe, home_env_key, home_env_val, max_store_bytes }
     }
 
     #[cfg(not(unix))]
-    pub(crate) fn detached(_cx: &Cx, _host: &Host, _home: Option<&str>, _max_store_bytes: Option<u64>, _alloc: StoreAlloc) -> BgGc {
+    pub(crate) fn detached(
+        _cx: &Cx,
+        _host: &Host,
+        _home: Option<crate::store::HomeRoot<'_>>,
+        _max_store_bytes: Option<u64>,
+        _alloc: StoreAlloc,
+    ) -> BgGc {
         BgGc::None
     }
 
@@ -261,7 +278,7 @@ impl BgGc {
         match self {
             BgGc::None => false,
             #[cfg(unix)]
-            BgGc::Detached { spawner, exe, home, max_store_bytes } => {
+            BgGc::Detached { spawner, exe, home_env_key, home_env_val, max_store_bytes } => {
                 // Fast non-blocking probe of `gc.lock`: skip spawning a duplicate `blaze gc`
                 // process on every rapid edit while an existing background GC is already running.
                 match gc_lock_is_free(cx, blaze_dir) {
@@ -275,13 +292,13 @@ impl BgGc {
                 }
                 let frame = cx.frame();
                 let budget_text = max_store_bytes.map(|b| bstd::mem::format_in!(frame, "{b}"));
-                let two_vars = budget_text.as_ref().map(|val| [("HOME", home.as_str()), (ENV_MAX_BYTES, val.as_str())]);
-                let one_var = [("HOME", home.as_str())];
+                let two_vars = budget_text.as_ref().map(|val| [(*home_env_key, home_env_val.as_str()), (ENV_MAX_BYTES, val.as_str())]);
+                let one_var = [(*home_env_key, home_env_val.as_str())];
                 let env: &[(&str, &str)] = match &two_vars {
                     Some(pair) => pair.as_slice(),
                     None => one_var.as_slice(),
                 };
-                let spec = bstd::procs::DetachedSpec { program: exe.as_str(), args: &BG_GC_ARGS, env, dir: home.as_str() };
+                let spec = bstd::procs::DetachedSpec { program: exe.as_str(), args: &BG_GC_ARGS, env, dir: home_env_val.as_str() };
                 if let Err(error) = spawner.start_detached(cx, &spec) {
                     let said = err.line(cx, format_args!("blaze: warning: failed to start detached background gc: {error}"));
                     warned(error, said);
@@ -330,12 +347,12 @@ pub(crate) fn run(
     if opts.max_store_bytes.is_none() {
         opts.max_store_bytes = budget_from_env(env)?;
     }
-    let home_str = crate::user_home(env)?;
-    let _summary = run_with(cx, fs, host, clock, rng, home_str, opts, out, err, heap)?;
+    let home_root = crate::store::HomeRoot::from_env(env)?;
+    let _summary = run_with(cx, fs, host, clock, rng, home_root, opts, out, err, heap)?;
     Ok(Status::OK)
 }
 
-/// Core `blaze gc` execution, parameterized by `home_str` and `opts` for direct testing on both
+/// Core `blaze gc` execution, parameterized by `home_root` and `opts` for direct testing on both
 /// native and simulated worlds.
 #[expect(clippy::too_many_arguments, reason = "gc runner edge: each argument one specific capability")]
 pub(crate) fn run_with(
@@ -344,7 +361,7 @@ pub(crate) fn run_with(
     host: &Host,
     clock: &Clock,
     rng: &mut Rng,
-    home_str: Option<&str>,
+    home_root: Option<crate::store::HomeRoot<'_>>,
     opts: GcOpts,
     out: &Out,
     err: &Out,
@@ -367,7 +384,7 @@ pub(crate) fn run_with(
             .map_err(|errno| CliError::Gc(GcError::Priority { call: "ioprio_set(IOPRIO_CLASS_IDLE)", errno }))?;
     }
 
-    let home = Home::of(cx, fs, home_str)?;
+    let home = Home::of(cx, fs, home_root)?;
     let settings = Settings {
         max_store_bytes: opts.max_store_bytes,
         trusted_writer: TRUSTED_BUILDER,
@@ -397,19 +414,17 @@ pub(crate) fn run_with(
     let boot = crate::store::boot_or_said(cx, host, err)?;
     let facts = Facts { boot, nonce: nonce(rng) };
 
+    let user_home_str = home_root.and_then(crate::store::HomeRoot::user_home_dir);
     if opts.dry_run {
-        return run_dry(cx, &home, home_str, &settings, facts, store_exists, now_ns, opts.all_formats, out, heap);
+        return run_dry(cx, &home, user_home_str, &settings, facts, store_exists, now_ns, opts.all_formats, out, heap);
     }
 
     let mut summary = GcSummary { cap_bytes, ..GcSummary::default() };
 
     if store_exists {
         #[cfg(target_os = "macos")]
-        if !cx.is_simulated()
-            && let Some(home_abs) = home_str
-        {
-            let store_root_abs = std::path::Path::new(home_abs).join(blaze_paths::home::STORE);
-            crate::store::plain_place::exclude_store_from_backup(&store_root_abs)?;
+        if let Some(store_root_abs) = home.host_store_root() {
+            crate::store::plain_place::exclude_store_from_backup(store_root_abs)?;
         }
         let mut remaining_slices = GC_SLICES_MOST;
         let mut totals = Sliced::default();
@@ -525,7 +540,7 @@ pub(crate) fn run_with(
     // budget is unlimited (`BLAZE_STORE_MAX_GB=0` / `--max-gb 0`), auxiliary caches are swept by
     // age only (no byte-cap eviction of live `build-script/files` outputs).
     let probe = OsPidProbe;
-    let aux = sweep_aux_for_budget_in_home(cx, home.dir(), home_str, now_ns, summary.cap_bytes, &probe, false, AuxSweepPlant::None);
+    let aux = sweep_aux_for_budget_in_home(cx, home.dir(), user_home_str, now_ns, summary.cap_bytes, &probe, false, AuxSweepPlant::None);
     summary.aux_files_removed = aux.files;
     summary.aux_bytes_freed = aux.bytes;
     summary.aux_unread = aux.unread;
@@ -2381,7 +2396,7 @@ mod unified_gc_tests {
         let cx = io.cx(BUDGET, TASK_FRAME).expect("root cx");
         let fs = io.need_fs().expect("fs");
         let clock = io.need_clock().expect("clock");
-        let home = match Home::of(&cx, &fs, Some("/h")) {
+        let home = match Home::of(&cx, &fs, Some(crate::store::HomeRoot::UserHome("/h"))) {
             Ok(home) => home,
             Err(why) => panic!("home failed: {why}"),
         };
@@ -2487,7 +2502,7 @@ mod unified_gc_tests {
         let cx = io.cx(BUDGET, TASK_FRAME).expect("root cx");
         let fs = io.need_fs().expect("fs");
         let clock = io.need_clock().expect("clock");
-        let home = match Home::of(&cx, &fs, Some("/h")) {
+        let home = match Home::of(&cx, &fs, Some(crate::store::HomeRoot::UserHome("/h"))) {
             Ok(home) => home,
             Err(why) => panic!("home failed: {why}"),
         };
@@ -2530,7 +2545,7 @@ mod unified_gc_tests {
         let cx = io.cx(BUDGET, TASK_FRAME).expect("root cx");
         let fs = io.need_fs().expect("fs");
         let clock = io.need_clock().expect("clock");
-        let home = match Home::of(&cx, &fs, Some("/h")) {
+        let home = match Home::of(&cx, &fs, Some(crate::store::HomeRoot::UserHome("/h"))) {
             Ok(home) => home,
             Err(why) => panic!("home failed: {why}"),
         };

@@ -219,6 +219,14 @@ pub(crate) fn env_var<'e>(env: Option<&'e bstd::env::Env>, name: &str) -> Result
     env.get(&key).map_err(CliError::EnvNotAllowed)
 }
 
+/// Resolves the explicit `BLAZE_HOME` override from the command's environment (rule 75, rule 30):
+/// `Some(path)` when set and non-empty (used directly as the `.blaze` root directory, matching
+/// `docs/plan/design/caches.md` and `site/install.sh`), else `None` (callers fall back to
+/// `<user_home>/.blaze`).
+pub(crate) fn blaze_home<'e>(env: Option<&'e bstd::env::Env>) -> Result<Option<&'e str>, CliError> {
+    Ok(env_var(env, blaze_paths::env_vars::BLAZE_HOME)?.filter(|val| !val.is_empty()))
+}
+
 /// Resolves the user's home root from the command's environment:
 /// - Unix: `HOME` (exact existing behavior).
 /// - Windows: `HOME` (if set and non-empty), else `USERPROFILE` (`%USERPROFILE%\.blaze`),

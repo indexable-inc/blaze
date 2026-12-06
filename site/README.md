@@ -331,6 +331,16 @@ first frame, pauses off screen and in a hidden tab, and stops quietly on device 
 WebGPU (no `prefers-reduced-motion` gate; under it the weather is calm, `Spell.calm`: no lightning flash and no bolt,
 the scene only darkens a little after a stroke, and the thunder still sounds; `?hero-calm=1` shows it).
 
+Start-up: the still is the page's first picture (`gen/home.ts` `stillFirst`: preloaded at high priority, the phone's
+or the wide one by the `<picture>`'s own media query) and hero.js is preloaded with the page (`modulepreload`). The
+live scene then starts three things at once (`mount.ts`): the model's meshes and the air's solve in a worker running
+hero.js itself (`modelwork.ts`, the buffers moved back), the GPU's adapter, device and pipelines (`Engine.create`
+takes the model as a promise and waits for it last), and the story walked to the still's second on the page's thread
+in 25 ms slices (`story.ts` `walk`). Its first frame is the still's second and step (`Math.round`, as the still), the
+wind's slow swing starts from the still's way (`sky.ts` `Spell.turn`), and the still is enlarged unsmoothed
+(`image-rendering: pixelated`, as the live picture's art pixels are), so the swap shows nothing. `scripts/hero-startup-check.ts` measures it (first hero paint, first frame, moving; desktop
+and a throttled phone, cold and warm), holds budgets, the causes and the swap's pixel diff, and fails on its plants.
+
 - `client/lib/hero/world.ts`: the clearing as procedural meshes (slabs, the furnace-engine, cabinets, catwalk,
   terminal, props, cables, trees); `actors.ts`: the robot, the fox, two birds, on bones; `plants.ts`: instanced grass,
   ferns, flowers, leaves, ivy, and the cards (fire, sparks, moths, dust, steam); `scene.ts` joins them into one model
@@ -590,6 +600,18 @@ the scene only darkens a little after a stroke, and the thunder still sounds; `?
     slowly as at its end. Planned whole as it begins (`Sim.robotSpell`): birds read `Sim.robotStill(t)` (settled,
     `{from, to}`) and `Sim.palmOut(t)` (also `perch`, the top of the hand as drawn, hull.ts `Hull.perch`, each
     step). `--scene still@300` or `palm@300` asks for one, and no scene starts while it waits.
+  - The birds (birds.ts) are a closed form of time with no state: `birdLegs`, `birdPose`, `birdBones(i, time, wetAt,
+    moves)`, where `wetAt` is how wet it is as a function of time (sky.ts `Weather.wetAt`) and `moves` what the Sim did
+    to them (`BirdMove`). After rain the worms come up (worms.ts, more the wetter; an eaten one stays gone) and the
+    robin works the lawn in bouts (`boutSpan`: runs, dead stops, stabs, a worm tugged and gulped); the grey tit picks
+    along the ivy of the catwalk posts. `groundBirds` lists the birds on their feet on the ground; the Sim puts one up
+    when the fox comes inside its flight distance (`birdFid`) or the robot walks near. In a quiet spell the birds trust
+    the robot (`Sim.stepTrust`, `TRUST`): the robin sits on its aerial's tip, and now and then (the fox far off, the tit
+    not away on its round) the tit takes the crumb off its palm; the bird rides the bone it stands on and is put up when the robot moves
+    or the fox comes near. A visit goes only if its flights keep clear of what stands and its body and wing tips, as
+    drawn, keep off the robot (`robotVisitFlight`, `robotVisitClear`). Not its head (the aerial is within a wingspan of
+    every place there) nor its key (it turns). On the page's Sim, `--scene still@30` brings the robin at 72.7 s.
+    `bun scripts/hero-bird-check.ts` proves all of it (about 55 s; each `--plant-*` must fail).
   - To add a behaviour: a spot in `SPOTS` (the nav check refuses one that is not clear or not reachable), a routine
     that walks there with `goTo` and plays named acts, and a `case` for each act in `makePose`. Then run the check.
 - `engine.ts` + `shaders.wgsl.ts`: four passes: a sun shadow map; the scene at art resolution into colour, outline
@@ -647,7 +669,7 @@ bun scripts/hero-shot.ts --prints --out p.png --times 270 --weather clearing   #
 bun scripts/hero-shot.ts --burst 50,1,60 --follow robot --zoom 0,0,3 --ink --strip 12 --out w.png   # the ink on a walker: held close-up, inkFlicker (lines on-off-on where nothing moved), w-strip-00.png ...
 bun scripts/hero-shot.ts --out a.png --rehearse "stretch:1.5@edge:2.36;wave:1.4@edge" --times 15,16 --follow robot --zoom 0,0,6 --sheet 2   # the robot's acts, at a spot and facing, from second 0
 bun scripts/hero-nav-check.ts [--minutes 30] [--seeds 1,2,3,4] [--map nav.png] [--why] [--weather storm] [--fair] [--plant desk|tail|narrow|self] [--trace seed:from:to[:n]]   # the two never walk through anything
-bun scripts/hero-collide-check.ts [--ratchet [--shrink]] [--quick] [--minutes 10] [--seeds 1,2,3,4] [--plant tail] [--why]   # the meshes as drawn: no part of either body into the other, a solid or the ground, no pop or shake from the giving way; check:hero runs --ratchet
+bun scripts/hero-collide-check.ts [--ratchet [--shrink]] [--rehearsal [--only robot|fox|spell|scene]] [--quick] [--minutes 10] [--seeds 1,2,3,4] [--plant tail] [--why]   # the meshes as drawn: no part of either body into the other, a solid or the ground, no pop or shake from the giving way; check:hero runs --ratchet
 bun scripts/hero-timeline.ts [--from 40] [--to 62] [--who fox] [--only trot] [--weather rain] [--near x,z,r] [--rehearse "..."]   # when each does what: the seconds to give --times (and hero-shot's --rehearse)
 bun scripts/hero-timeline.ts --strikes --weather storm --to 1100 [--seed 1] [--near-m 1200] [--bolt]   # the lightning: each stroke's second, hour, distance, return strokes, ahead/side/behind the eye, and bolt (where across) / sheet / light only; hand --times <second + 0.01>:storm
 bun scripts/hero-timeline.ts --sparks --weather storm --to 600 [--seed 1] [--double]   # the splice's fizzes: second, hour, cracks, size, rain and wetness, the nearest stroke; hand --times <s + 0.02>:storm
@@ -657,11 +679,12 @@ bun run check:hero   # the checks below, --quick (headless Chrome with WebGPU, t
 bun scripts/hero-rain-check.ts [--quick] [--plant]   # no drop ever moves up, at 30/60/120 fps, through onsets, storms and held switches
 bun scripts/hero-air-check.ts [--quick] [--plant] [--plant-door]   # nothing the wind carries is drawn inside a solid, nothing of the fire over the door's glass, a day of fair and of storm
 bun scripts/hero-wind-check.ts [--quick] [--plant carry|rate|hover] [--brief] [--trace <class>] [--try 'find=>replace']   # what the wind moves moves smoothly (shake, turns, pops per class at 60 fps), the same at 30/60/120 fps, and a fallen leaf lies on the ground, never over it
-bun scripts/hero-trample-check.ts [--quick] [--plant nosolve|nopush|stuck|snap] [--runs nap,meadow,robot]   # the grass gives way to the fox and the robot: no blade drawn into a body's capsule (above the last 1.5 cm), let go it stands again within 1.6 s with no pop, a nap leaves a nest
+bun scripts/hero-trample-check.ts [--quick] [--plant nosolve|nopush|stuck|snap] [--runs nap,meadow,robot,routes]   # the grass gives way to the fox and the robot: no blade drawn into a body's capsule (above the last 1.5 cm), let go it stands again within 1.6 s with no pop, a nap leaves a nest
 bun scripts/hero-select-check.ts [--quick] [--plant] # the pointer's line goes round exactly the thing hovered, closed, and a pick names it
 bun scripts/hero-flash-check.ts [--quick] [--plant] [--json] [--trace]   # lightning: at most 3 flashes in any second, whole frame and every 341x256 box, at 60 fps through a storm minute; none under reduced motion
 bun scripts/hero-hdr-check.ts [--plant]   # the bolt's frame goes past the fire's lift, an ordinary frame does not, range off stays at white (reads the canvas back)
 bun scripts/hero-drops-check.ts [--plant]   # rain's first drops (shaders.wgsl.ts DROPS) are round drops on every height and the dome, never blocks, and grow with the wet
+bun scripts/hero-startup-check.ts [--measure [--swap]] [--url URL] [--dir DIR] [--film DIR] [--trace DIR] [--plant nopreload|serial|floor]   # the opening scene's start: the still at first paint, live and moving in budget, hero.js and the GPU not waiting, the swap invisible
 bun scripts/hero-space-check.ts [--out DIR] [--plant swap|open]   # the sound's head (client/lib/hero/space.ts): a voice's ear differences left/right/behind/hidden, and walk.wav, zoom.wav, thunder-left.wav measured (listen on headphones)
 bun scripts/hero-shot.ts --out s.png --times 25.28:storm --seed 1 [--calm]   # a stroke (seed 1's held storm); --calm as under reduced motion
 ```
@@ -703,11 +726,19 @@ fitted round its mesh (`client/lib/hero/hull.ts` `Hull`, posed each step as `Sim
 capsule of the robot, the fox and the birds, the one place a lane that pushes on them, the grass, reads them), then
 the meshes themselves where the capsules meet. A breach is a part of one into a part of the other, a solid or the
 ground by more than 2 mm, or a pop or a shake the giving way adds to a part's pose; each is reported with how bad,
-where and every act it happened in. Today's bodies still have breaches, so check:hero runs it as a ratchet:
-`scripts/hero-collide-baseline.json` lists the breaches of 3 minutes of seeds 1 and 2 when it was set, and the check
-fails on a part into something it was never into, on one deeper than its entry by more than a tenth (any change to
-what the two do sends their minutes another way), and on an entry that no longer happens: take it out with
-`--ratchet --shrink`, which never adds one. Fix an entry where it comes from (the act's pose keys, timing or
+where and every act it happened in. What it holds is a rehearsal, not random minutes: every act of the robot's, the
+fox standing, sitting, lying and curled with its acts at each of its places, the robot's quiet spells with a bird come to it, each scene asked for (the fox's outing up
+onto the machine's roof among them), and every route each walks between its places (`client/lib/hero/routes.ts` `routeLegs`: each ordered pair once, the other held
+still), each part from a fresh start by direct asks. So every part meets what its acts bring it to by construction,
+and a change elsewhere in the behaviour (the odds of the fox's wandering, a draw moved to its own stream) does not
+send it another way: a breach on a path the random minutes happen not to take today is still caught. Seeded minutes
+follow, listed and not held. Up on the machine a body is on what it stands on (world.ts `SURFACES`, `Hull.setWorld`):
+over a raised place and above its plate its top is the floor and its own solids (the stack, the steam chest, the
+pipes) what there is to go into, and the machine's tall stand-in block is, above its lowest place, the firebox under
+the roof. Today's bodies still have breaches, so check:hero runs it as a ratchet:
+`scripts/hero-collide-baseline.json` lists the rehearsal's breaches when it was set, and the check fails on a part
+into something it was never into, or on one deeper than its entry by more than a tenth; an entry that no longer
+happens is good news, reported with "run --ratchet --shrink" (which takes it out and never adds one). Fix an entry where it comes from (the act's pose keys, timing or
 approach), one a commit, and shrink the file in the same commit. `--plant tail` (the tail blind to the solids,
 `Sim.fault('tail')`) must fail it. Without `--ratchet` it fails on any breach at all.
 

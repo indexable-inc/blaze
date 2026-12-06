@@ -493,7 +493,7 @@ pub(crate) fn run_with_store<'w>(
                         None => None,
                     };
                     if let Some(checkout_key) = checkout_key {
-                        let store_home = crate::store::Home::of(cx, fs, home)?;
+                        let store_home = crate::store::Home::of(cx, fs, home.map(crate::store::HomeRoot::UserHome))?;
                         let boot = crate::store::boot_or_said(cx, sc.host, out)?;
                         let facts = crate::store::Facts { boot, nonce: crate::store::nonce(sc.rng) };
                         let lent = store_home.open_store(&blaze_cas::plain::Settings::default(), facts, sc.heap.alloc())?;

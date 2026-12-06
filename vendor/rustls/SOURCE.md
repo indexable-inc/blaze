@@ -38,6 +38,12 @@ All additive; no existing behaviour changes. Each new item's doc starts `blaze:`
 2. `src/client/client_conn.rs`: `ClientConfig::tls13_ticket_from_bytes` calls `from_bytes`
    with the config's own cipher suites, verifier and client credentials, so a ticket read back
    is `compatible_config` with exactly that config.
+3. `src/crypto/blaze_pqc.rs` (feature `blaze-pqc`): 100% pure-Rust `CryptoProvider` built on
+   `blaze-pqc`, `blaze-sha256`, `blaze-ed25519`, and `blaze-sys` (zero `ring`, zero C/asm
+   crates), supporting TLS 1.3 (+ RFC 9001 QUIC), TLS 1.2, post-quantum/hybrid KX
+   (`X25519MLKEM768`, `BLAZE_QUAD_HYBRID`, `SECP256R1MLKEM768`, `MLKEM768`, `MLKEM1024`),
+   classical KX (`X25519`, `SECP256R1`, `SECP384R1`), WebPKI verification (ECDSA P-256/P-384,
+   Ed25519, RSA-PSS, RSA-PKCS1), and `KeyProvider`.
 
 What a resumption does with the ticket (its age check, whether the server takes early data, the
 transport parameters QUIC validates against the 1-RTT ones) is upstream's, unchanged.

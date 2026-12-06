@@ -433,7 +433,6 @@ pub fn compile_module_a64_with_profiles<'a, 'f>(
     }
     let lto_opts = OptLtoOpts {
         reg_budget: RegBudget::AARCH64,
-        max_aegraph_rounds: opts.max_rounds.min(1),
         min_devirt_hit_percent: opts.min_devirt_hit_percent,
         auto_vectorize: false,
         scalar_unroll: false,

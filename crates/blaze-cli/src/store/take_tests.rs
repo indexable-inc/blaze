@@ -414,7 +414,7 @@ fn interrupted(tape: &Tape, root_each_segment: bool, map_after_prefix: bool) -> 
     {
         let cx = world.cx();
         let fs = world.io.need_fs().map_err(|e| harness("files", e))?;
-        let home = super::super::Home::of(&cx, &fs, Some("/b")).map_err(|e| harness("the home", e))?;
+        let home = super::super::Home::of(&cx, &fs, Some(super::super::HomeRoot::UserHome("/b"))).map_err(|e| harness("the home", e))?;
         let boot = super::super::boot_fact(&world.io.boot().map_err(|e| harness("the simulation's boot", e))?);
         let durable = blaze_cas::plain::Settings { durable: true, ..blaze_cas::plain::Settings::default() };
 

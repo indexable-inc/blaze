@@ -42,7 +42,11 @@ use crate::pass::variadic::{self, VarLoc};
 use crate::pass::{BRK_DIV_OVERFLOW, BRK_DIV_ZERO, BRK_UNREACHABLE, Loc, Regs};
 
 use super::CallMode;
-use super::layout::{BlockLayout, compute_block_layout, compute_fast_block_layout};
+use super::bolt::{Bpg2BodyKey, Bpg2View};
+use super::layout::{
+    BlockLayout, compute_block_layout, compute_block_layout_with_bpg2,
+    compute_block_layout_with_pgo, compute_fast_block_layout,
+};
 use super::mfunc::{
     AddrMode, DEFAULT_RET_LIVE_GPRS, EncodedMFunc, FpAluOp, LocalStubKind, LogicalKind, MBlock,
     MCond, MEncodeError, MExt, MFunc, MFuncOpts, MInst, MInstFlags, MLseOp, MNoteKind, MOp, MReg,
@@ -230,6 +234,13 @@ pub struct MIseStats {
     pub fast_path_hit: bool,
 }
 
+/// Optional branch-weight PGO source threaded into `layout::compute_block_layout_with_pgo`.
+enum MiselBranchPgo<'p> {
+    None,
+    Callback(&'p dyn Fn(usize, usize) -> Option<(u64, u64)>),
+    Bpg2(Bpg2View<'p>, Bpg2BodyKey),
+}
+
 /// Compiles verified LIR through the full V3 pure-SSA `MFunc` pipeline into native AArch64 code:
 /// `check_misel_subset -> select_mfunc_ssa -> [debug mverify] -> mopt (pre-RA) -> [debug mverify] ->
 ///  msched (pre-RA) -> [debug mverify] -> mra -> prologue/epilogue -> mopt (post-RA) ->
@@ -240,7 +251,48 @@ pub fn emit_mfunc_ssa_a64<'a>(
     opts: MIseOpts<'_>,
     alloc: Alloc<'a>,
 ) -> Result<(Emitted<'a>, CallClobbers, MIseStats), TierError> {
-    emit_mfunc_ssa_a64_with_verify(verified, names, opts, cfg!(debug_assertions), alloc)
+    emit_mfunc_ssa_a64_inner(
+        verified,
+        names,
+        opts,
+        MiselBranchPgo::None,
+        cfg!(debug_assertions),
+        alloc,
+    )
+}
+
+/// Compiles verified LIR through the full V3 pure-SSA `MFunc` pipeline using optional PGO branch
+/// weights `branch_weights(src_block, then_target) -> Option<(taken, not_taken)>` to drive
+/// `Ext-TSP` basic-block layout (`compute_block_layout_with_pgo`).
+pub fn emit_mfunc_ssa_a64_with_pgo<'a>(
+    verified: Verified<'_>,
+    names: &dyn Names,
+    opts: MIseOpts<'_>,
+    branch_weights: Option<&dyn Fn(usize, usize) -> Option<(u64, u64)>>,
+    alloc: Alloc<'a>,
+) -> Result<(Emitted<'a>, CallClobbers, MIseStats), TierError> {
+    let pgo = match branch_weights {
+        Some(cb) => MiselBranchPgo::Callback(cb),
+        None => MiselBranchPgo::None,
+    };
+    emit_mfunc_ssa_a64_inner(verified, names, opts, pgo, cfg!(debug_assertions), alloc)
+}
+
+/// Compiles verified LIR through the full V3 pure-SSA `MFunc` pipeline using an optional persisted
+/// `BPG2` profile (`Bpg2View`, `Bpg2BodyKey`) to drive `Ext-TSP` basic-block layout
+/// (`compute_block_layout_with_bpg2`).
+pub fn emit_mfunc_ssa_a64_with_bpg2<'a>(
+    verified: Verified<'_>,
+    names: &dyn Names,
+    opts: MIseOpts<'_>,
+    bpg2: Option<(Bpg2View<'_>, Bpg2BodyKey)>,
+    alloc: Alloc<'a>,
+) -> Result<(Emitted<'a>, CallClobbers, MIseStats), TierError> {
+    let pgo = match bpg2 {
+        Some((profile, body)) => MiselBranchPgo::Bpg2(profile, body),
+        None => MiselBranchPgo::None,
+    };
+    emit_mfunc_ssa_a64_inner(verified, names, opts, pgo, cfg!(debug_assertions), alloc)
 }
 
 /// Inner V3 pipeline driver with explicit `verify_intermediate` control so release builds skip
@@ -253,6 +305,24 @@ pub(crate) fn emit_mfunc_ssa_a64_with_verify<'a>(
     verify_intermediate: bool,
     alloc: Alloc<'a>,
 ) -> Result<(Emitted<'a>, CallClobbers, MIseStats), TierError> {
+    emit_mfunc_ssa_a64_inner(
+        verified,
+        names,
+        opts,
+        MiselBranchPgo::None,
+        verify_intermediate,
+        alloc,
+    )
+}
+
+fn emit_mfunc_ssa_a64_inner<'a>(
+    verified: Verified<'_>,
+    names: &dyn Names,
+    opts: MIseOpts<'_>,
+    pgo: MiselBranchPgo<'_>,
+    verify_intermediate: bool,
+    alloc: Alloc<'a>,
+) -> Result<(Emitted<'a>, CallClobbers, MIseStats), TierError> {
     let view = verified.view();
 
     // 1. Strict upfront subset validation (zero silent fallbacks, Rules 3 & 4).
@@ -261,11 +331,18 @@ pub(crate) fn emit_mfunc_ssa_a64_with_verify<'a>(
     let fast_or_sfi = opts.fast_mode || opts.sfi.is_some();
     let mut mverify_runs: u32 = 0;
 
-    // 2. Block layout: O(V + E) RPO in fast/SFI mode; Ext-TSP + BlockFreq in full opt mode.
+    // 2. Block layout: O(V + E) RPO in fast/SFI mode; Ext-TSP + BlockFreq (+ optional PGO/BPG2
+    //    branch weights) in full opt mode.
     let layout = if fast_or_sfi {
         compute_fast_block_layout(&view, alloc)
     } else {
-        compute_block_layout(&view, alloc)
+        match pgo {
+            MiselBranchPgo::None => compute_block_layout(&view, alloc),
+            MiselBranchPgo::Callback(cb) => compute_block_layout_with_pgo(&view, Some(cb), alloc),
+            MiselBranchPgo::Bpg2(profile, body) => {
+                compute_block_layout_with_bpg2(&view, profile, body, alloc)
+            }
+        }
     };
 
     // 3. Pure SSA VReg + explicit VFlag + ParallelCopy instruction selection.
@@ -22303,6 +22380,160 @@ mod tests {
                     )
                 });
             assert!(!emitted.code.is_empty());
+        }
+    }
+
+    #[test]
+    fn misel_bpg2_branch_weights_flip_emitted_a64_block_order() {
+        use blaze_own::testing::TestHeap;
+
+        use super::{emit_mfunc_ssa_a64_with_bpg2, emit_mfunc_ssa_a64_with_pgo};
+        use super::super::bolt::{Bpg2BodyKey, Bpg2Profile, BranchEntropyEntry};
+
+        // Symmetric side-effecting diamond with distinct non-foldable 16-bit immediates
+        // (`0x1357` in `arm_a` storing to `[ptr + 0]` vs `0x2469` in `arm_b` storing to `[ptr + 8]`):
+        // flipping `BPG2` branch weights on `entry`'s `Op::Br` must flip which arm is laid out
+        // first in the emitted AArch64 machine code (Rule 23: test the cause directly).
+        let alloc = test_alloc();
+        let mut b: Builder<_, Full> = Builder::new_in(64, alloc);
+        let sig = b.sig(
+            Conv::C,
+            Variadic::No,
+            &[Param::of(Ty::I64), Param::of(Ty::I64), Param::of(Ty::PTR)],
+            &[Param::of(Ty::I64)],
+        );
+        b.set_signature(sig);
+        let entry = b.create_block(BlockKind::Normal);
+        let arm_a = b.create_block(BlockKind::Normal);
+        let arm_b = b.create_block(BlockKind::Normal);
+        let merge = b.create_block(BlockKind::Normal);
+
+        b.begin(entry);
+        let cond_x = b.param(Ty::I64);
+        let y = b.param(Ty::I64);
+        let ptr = b.param(Ty::PTR);
+        let c0 = b.iconst(Ty::I64, 0);
+        let is_zero = b.icmp(IntCond::Eq, cond_x, c0);
+        b.br(Flags::NONE, is_zero, (arm_a, &[]), (arm_b, &[]));
+
+        b.begin(arm_a);
+        let k_a = b.iconst(Ty::I64, 0x1357);
+        let a1 = b.binary(Op::Add, Flags::NONE, y, k_a);
+        b.store(Flags::NONE, a1, ptr, 0, MemAttrs::aligned(3));
+        let a2 = b.binary(Op::Xor, Flags::NONE, a1, k_a);
+        b.jump((merge, &[a2]));
+
+        b.begin(arm_b);
+        let k_b = b.iconst(Ty::I64, 0x2469);
+        let b1 = b.binary(Op::Add, Flags::NONE, y, k_b);
+        b.store(Flags::NONE, b1, ptr, 8, MemAttrs::aligned(3));
+        let b2 = b.binary(Op::Xor, Flags::NONE, b1, k_b);
+        b.jump((merge, &[b2]));
+
+        b.begin(merge);
+        let out = b.param(Ty::I64);
+        b.ret(&[out]);
+
+        let func = b.finish_checked().expect("bpg2 a64 diamond LIR builds");
+        let verified = verify(func.view()).expect("bpg2 a64 diamond LIR verifies");
+        let view = verified.view();
+        let entry_br = u32::try_from(view.terminator(entry)).expect("entry br fits u32");
+        let sym = Symbol::of_name("misel::bpg2_diamond");
+
+        let prof_favor_a = Bpg2Profile::new_in(
+            &[BranchEntropyEntry {
+                body: sym.0,
+                br_inst: entry_br,
+                taken: 9_950,
+                not_taken: 50,
+                mispredicts: 10,
+            }],
+            &[],
+            TestHeap,
+        );
+        let prof_favor_b = Bpg2Profile::new_in(
+            &[BranchEntropyEntry {
+                body: sym.0,
+                br_inst: entry_br,
+                taken: 50,
+                not_taken: 9_950,
+                mispredicts: 10,
+            }],
+            &[],
+            TestHeap,
+        );
+
+        let (em_a, _, _) = emit_mfunc_ssa_a64_with_bpg2(
+            verified,
+            &NoNames,
+            default_opts(),
+            Some((prof_favor_a.as_view(), Bpg2BodyKey::from(sym))),
+            alloc,
+        )
+        .expect("misel emit favoring arm_a succeeds");
+        let (em_b, _, _) = emit_mfunc_ssa_a64_with_bpg2(
+            verified,
+            &NoNames,
+            default_opts(),
+            Some((prof_favor_b.as_view(), Bpg2BodyKey::from(sym))),
+            alloc,
+        )
+        .expect("misel emit favoring arm_b succeeds");
+
+        let find_movz_imm = |code: &[u8], imm16: u32| -> usize {
+            code.chunks_exact(4)
+                .position(|ch| {
+                    let w = u32::from_le_bytes([ch[0], ch[1], ch[2], ch[3]]);
+                    (w & 0x7fe0_0000) == 0x5280_0000 && ((w >> 5) & 0xffff) == imm16
+                })
+                .unwrap_or_else(|| panic!("missing AArch64 MOVZ #{imm16:#x} in emitted code"))
+        };
+
+        let a_pos_a = find_movz_imm(&em_a.code, 0x1357);
+        let a_pos_b = find_movz_imm(&em_a.code, 0x2469);
+        assert!(
+            a_pos_a < a_pos_b,
+            "BPG2 favoring then-arm must emit arm_a (word {a_pos_a}) before arm_b (word {a_pos_b})"
+        );
+
+        let b_pos_a = find_movz_imm(&em_b.code, 0x1357);
+        let b_pos_b = find_movz_imm(&em_b.code, 0x2469);
+        assert!(
+            b_pos_b < b_pos_a,
+            "BPG2 favoring else-arm must emit arm_b (word {b_pos_b}) before arm_a (word {b_pos_a})"
+        );
+        assert_ne!(em_a.code.as_slice(), em_b.code.as_slice());
+
+        // Callback entry point produces identical bytes to BPG2 entry point.
+        let cb_favor_b = |src: usize, then_tgt: usize| -> Option<(u64, u64)> {
+            if src == 0 && then_tgt == 1 { Some((50, 9_950)) } else { None }
+        };
+        let (em_cb, _, _) = emit_mfunc_ssa_a64_with_pgo(
+            verified,
+            &NoNames,
+            default_opts(),
+            Some(&cb_favor_b),
+            alloc,
+        )
+        .expect("misel emit_with_pgo succeeds");
+        assert_eq!(em_cb.code.as_slice(), em_b.code.as_slice());
+
+        #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+        {
+            let exec_a = blaze_launch_rt::exec::Executable::new(&em_a.code, 0).expect("exec_a map");
+            let exec_b = blaze_launch_rt::exec::Executable::new(&em_b.code, 0).expect("exec_b map");
+            // SAFETY: Valid AAPCS64 function matching `(u64, u64, *mut u64) -> u64`.
+            let fa: extern "C" fn(u64, u64, *mut u64) -> u64 = unsafe { exec_a.as_fn() };
+            // SAFETY: Valid AAPCS64 function matching `(u64, u64, *mut u64) -> u64`.
+            let fb: extern "C" fn(u64, u64, *mut u64) -> u64 = unsafe { exec_b.as_fn() };
+            for &(cx, yv) in &[(0u64, 42u64), (1, 42), (0, 0x1234), (9, 0xabcd)] {
+                let mut buf_a = [0u64; 2];
+                let mut buf_b = [0u64; 2];
+                let ra = fa(cx, yv, buf_a.as_mut_ptr());
+                let rb = fb(cx, yv, buf_b.as_mut_ptr());
+                assert_eq!(ra, rb, "flipped layout must preserve exact return value for ({cx}, {yv})");
+                assert_eq!(buf_a, buf_b, "flipped layout must preserve exact memory writes");
+            }
         }
     }
 }

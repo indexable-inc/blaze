@@ -414,6 +414,7 @@ pub(crate) fn command(
     let prebuilt_origin = crate::env_var(env, crate::prebuilt_run::BLAZE_PREBUILT_ORIGIN_VAR)?;
     let ix_registry_url = crate::env_var(env, crate::prebuilt_run::BLAZE_IX_REGISTRY_URL_VAR)?;
     let prebuilt_home = crate::user_home(env)?;
+    let prebuilt_home_root = crate::store::HomeRoot::from_env(env)?;
     let mut configured_peers: blaze_own::Vec<crate::prebuilt_run::ConfiguredSwarmPeer, &bstd::mem::Frame> =
         blaze_own::Vec::new_in(cx.frame());
     let mut prebuilt_resolved_early = false;
@@ -441,8 +442,8 @@ pub(crate) fn command(
         }
         if flags.dir.is_some_and(blaze_fetch::github::is_remote_spec) {
             let mut transport = crate::prebuilt_run::HttpStreamTransport::new(clock, heap);
-            let early_store = if let Some(home_dir) = prebuilt_home {
-                let home = crate::store::Home::of(cx, fs, Some(home_dir))?;
+            let early_store = if let Some(home_root) = prebuilt_home_root {
+                let home = crate::store::Home::of(cx, fs, Some(home_root))?;
                 let boot = crate::store::boot_or_said(cx, host, err)?;
                 let nonce = crate::store::nonce(rng);
                 let settings = blaze_cas::plain::Settings::default();

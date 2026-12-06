@@ -27,6 +27,8 @@ use core::alloc::Allocator;
 use core::fmt;
 
 use blaze_blake3::Hasher;
+use blaze_code::record::Symbol;
+use blaze_lir::{Block, Op, View, body::BodyId};
 use blaze_own::Vec;
 
 /// Magic bytes for persisted `BPG2` branch-entropy & value-specialization profile records.
@@ -153,6 +155,27 @@ impl BranchEntropyEntry {
         u32::try_from(pm).unwrap_or(1_000)
     }
 
+    /// Observed branch-taken probability in permille (`0..=1000`: `taken * 1000 / total`).
+    #[inline]
+    pub fn taken_permille(&self) -> u32 {
+        let total = self.total();
+        if total == 0 {
+            return 0;
+        }
+        let pm = (u128::from(self.taken) * 1_000) / u128::from(total);
+        u32::try_from(pm).unwrap_or(1_000)
+    }
+
+    /// Returns `Some((taken, not_taken))` when at least one dynamic branch outcome was observed.
+    #[inline]
+    pub const fn counts(&self) -> Option<(u64, u64)> {
+        if self.total() > 0 {
+            Some((self.taken, self.not_taken))
+        } else {
+            None
+        }
+    }
+
     /// Returns `true` when this branch should be if-converted (`csel` / SIMD mask) instead of
     /// kept as a speculative conditional branch (`mispredict_permille >= threshold_permille`).
     #[inline]
@@ -191,11 +214,347 @@ impl ValueProfileEntry {
     }
 }
 
+/// 32-byte function identity key accepted by [`Bpg2Profile`] and [`Bpg2View`] lookup helpers
+/// (`[u8; 32]`, [`BodyId`], or [`Symbol`]).
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
+pub struct Bpg2BodyKey(pub [u8; 32]);
+
+impl From<[u8; 32]> for Bpg2BodyKey {
+    #[inline]
+    fn from(bytes: [u8; 32]) -> Self {
+        Self(bytes)
+    }
+}
+
+impl From<BodyId> for Bpg2BodyKey {
+    #[inline]
+    fn from(id: BodyId) -> Self {
+        Self(id.0)
+    }
+}
+
+impl From<Symbol> for Bpg2BodyKey {
+    #[inline]
+    fn from(sym: Symbol) -> Self {
+        Self(sym.0)
+    }
+}
+
+/// Allocator-agnostic borrowed view over a sorted, coalesced [`Bpg2Profile`].
+///
+/// Allows `layout`, `misel`, `x86_64`, and `opt/mod.rs` to query branch-taken ratios, if-conversion
+/// entropy gates, and value-specialization hints with zero duplication and zero `<A: Allocator>`
+/// generic plumbing.
+#[derive(Clone, Copy, Debug)]
+pub struct Bpg2View<'a> {
+    branches: &'a [BranchEntropyEntry],
+    values: &'a [ValueProfileEntry],
+}
+
+impl<'a> Bpg2View<'a> {
+    /// Empty borrowed `BPG2` view with zero branch or value entries.
+    #[inline]
+    pub const fn empty() -> Self {
+        Self { branches: &[], values: &[] }
+    }
+
+    #[inline]
+    pub const fn branches(self) -> &'a [BranchEntropyEntry] {
+        self.branches
+    }
+
+    #[inline]
+    pub const fn values(self) -> &'a [ValueProfileEntry] {
+        self.values
+    }
+
+    /// Returns the sorted slice of [`BranchEntropyEntry`] rows recorded for `body`.
+    pub fn body_branches(self, body: impl Into<Bpg2BodyKey>) -> &'a [BranchEntropyEntry] {
+        let key = body.into().0;
+        let start = self.branches.partition_point(|e| e.body < key);
+        let end = self.branches.partition_point(|e| e.body <= key);
+        self.branches.get(start..end).unwrap_or(&[])
+    }
+
+    /// Looks up the branch-entropy entry for `Op::Br` instruction `br_inst` in `body`.
+    pub fn branch_policy(
+        self,
+        body: impl Into<Bpg2BodyKey>,
+        br_inst: u32,
+    ) -> Option<BranchEntropyEntry> {
+        let key = body.into().0;
+        let idx = self
+            .branches
+            .binary_search_by(|e| e.body.cmp(&key).then_with(|| e.br_inst.cmp(&br_inst)))
+            .ok()?;
+        self.branches.get(idx).copied()
+    }
+
+    /// Returns observed `(taken, not_taken)` counts for `br_inst` in `body` when `total() > 0`.
+    #[inline]
+    pub fn branch_counts(self, body: impl Into<Bpg2BodyKey>, br_inst: u32) -> Option<(u64, u64)> {
+        self.branch_policy(body, br_inst).and_then(|e| e.counts())
+    }
+
+    /// Returns observed branch-taken probability in permille (`0..=1000`) for `br_inst` in `body`.
+    #[inline]
+    pub fn branch_taken_permille(self, body: impl Into<Bpg2BodyKey>, br_inst: u32) -> Option<u32> {
+        self.branch_policy(body, br_inst)
+            .filter(|e| e.total() > 0)
+            .map(|e| e.taken_permille())
+    }
+
+    /// Resolves basic block `block` in `view` to its `Op::Br` terminator and looks up its
+    /// [`BranchEntropyEntry`] in `body`. Returns `None` if `block` is out of bounds, does not
+    /// terminate in `Op::Br`, or has no recorded entry.
+    pub fn block_branch_policy(
+        self,
+        view: &View<'_>,
+        body: impl Into<Bpg2BodyKey>,
+        block: usize,
+    ) -> Option<BranchEntropyEntry> {
+        if block >= view.blocks() {
+            return None;
+        }
+        let term = view.terminator(Block(to_u32(block)));
+        if view.op(term) != Op::Br {
+            return None;
+        }
+        self.branch_policy(body, to_u32(term))
+    }
+
+    /// Returns observed `(taken, not_taken)` counts for basic block `block`'s `Op::Br` terminator.
+    #[inline]
+    pub fn block_branch_counts(
+        self,
+        view: &View<'_>,
+        body: impl Into<Bpg2BodyKey>,
+        block: usize,
+    ) -> Option<(u64, u64)> {
+        self.block_branch_policy(view, body, block).and_then(|e| e.counts())
+    }
+
+    /// Returns observed branch-taken probability in permille (`0..=1000`) for `block`'s `Op::Br`.
+    #[inline]
+    pub fn block_taken_permille(
+        self,
+        view: &View<'_>,
+        body: impl Into<Bpg2BodyKey>,
+        block: usize,
+    ) -> Option<u32> {
+        self.block_branch_policy(view, body, block)
+            .filter(|e| e.total() > 0)
+            .map(|e| e.taken_permille())
+    }
+
+    /// Returns `true` when `br_inst` in `body` should be if-converted at `threshold_permille`.
+    #[inline]
+    pub fn should_if_convert(
+        self,
+        body: impl Into<Bpg2BodyKey>,
+        br_inst: u32,
+        threshold_permille: u32,
+    ) -> bool {
+        self.branch_policy(body, br_inst)
+            .is_some_and(|e| e.should_if_convert(threshold_permille))
+    }
+
+    /// Returns `true` when `block`'s `Op::Br` terminator in `body` should be if-converted at
+    /// `threshold_permille`.
+    #[inline]
+    pub fn should_if_convert_block(
+        self,
+        view: &View<'_>,
+        body: impl Into<Bpg2BodyKey>,
+        block: usize,
+        threshold_permille: u32,
+    ) -> bool {
+        self.block_branch_policy(view, body, block)
+            .is_some_and(|e| e.should_if_convert(threshold_permille))
+    }
+
+    /// Returns the sorted slice of value-specialization hints recorded for `body`.
+    pub fn hot_value_hints(self, body: impl Into<Bpg2BodyKey>) -> &'a [ValueProfileEntry] {
+        let key = body.into().0;
+        let start = self.values.partition_point(|e| e.body < key);
+        let end = self.values.partition_point(|e| e.body <= key);
+        self.values.get(start..end).unwrap_or(&[])
+    }
+
+    /// Returns the dominant [`ValueProfileEntry`] for `(body, param_idx)` iff its hit rate meets
+    /// `min_permille` (e.g. [`DEFAULT_VALUE_SPEC_PERMILLE`] = 800‰). When multiple candidate values
+    /// exist for `(body, param_idx)`, selects the highest-hit entry deterministically (breaking
+    /// ties by smallest `hot_value`).
+    pub fn should_specialize(
+        self,
+        body: impl Into<Bpg2BodyKey>,
+        param_idx: u16,
+        min_permille: u32,
+    ) -> Option<ValueProfileEntry> {
+        let key = body.into().0;
+        let start = self
+            .values
+            .partition_point(|e| e.body < key || (e.body == key && e.param_idx < param_idx));
+        let end = self
+            .values
+            .partition_point(|e| e.body < key || (e.body == key && e.param_idx <= param_idx));
+        let mut best: Option<ValueProfileEntry> = None;
+        for &e in self.values.get(start..end).unwrap_or(&[]) {
+            if !e.should_specialize(min_permille) {
+                continue;
+            }
+            let take = match best {
+                None => true,
+                Some(prev) => {
+                    e.hits > prev.hits
+                        || (e.hits == prev.hits && e.hit_rate_permille() > prev.hit_rate_permille())
+                }
+            };
+            if take {
+                best = Some(e);
+            }
+        }
+        best
+    }
+}
+
 /// Sorted, deterministic, BLAKE3-sealed `BPG2` branch-entropy & value-specialization profile.
 #[derive(Debug)]
 pub struct Bpg2Profile<A: Allocator> {
     branches: Vec<BranchEntropyEntry, A>,
     values: Vec<ValueProfileEntry, A>,
+}
+
+impl<A: Allocator> Bpg2Profile<A> {
+    /// Returns a zero-copy allocator-agnostic [`Bpg2View`] over this profile.
+    #[inline]
+    pub fn as_view(&self) -> Bpg2View<'_> {
+        Bpg2View {
+            branches: self.branches.as_slice(),
+            values: self.values.as_slice(),
+        }
+    }
+
+    #[inline]
+    pub fn branches(&self) -> &[BranchEntropyEntry] {
+        self.branches.as_slice()
+    }
+
+    #[inline]
+    pub fn values(&self) -> &[ValueProfileEntry] {
+        self.values.as_slice()
+    }
+
+    /// Returns the sorted slice of [`BranchEntropyEntry`] rows recorded for `body`
+    /// (`[u8; 32]`, [`BodyId`], or [`Symbol`]).
+    #[inline]
+    pub fn body_branches(&self, body: impl Into<Bpg2BodyKey>) -> &[BranchEntropyEntry] {
+        self.as_view().body_branches(body)
+    }
+
+    /// Looks up the branch-entropy entry for instruction `br_inst` in `body`.
+    #[inline]
+    pub fn branch_policy(&self, body: [u8; 32], br_inst: u32) -> Option<BranchEntropyEntry> {
+        self.as_view().branch_policy(body, br_inst)
+    }
+
+    /// Looks up the branch-entropy entry for `br_inst` in `body` (`[u8; 32]`, [`BodyId`], or [`Symbol`]).
+    #[inline]
+    pub fn branch_policy_for(
+        &self,
+        body: impl Into<Bpg2BodyKey>,
+        br_inst: u32,
+    ) -> Option<BranchEntropyEntry> {
+        self.as_view().branch_policy(body, br_inst)
+    }
+
+    /// Returns observed `(taken, not_taken)` counts for `br_inst` in `body` when `total() > 0`.
+    #[inline]
+    pub fn branch_counts(&self, body: impl Into<Bpg2BodyKey>, br_inst: u32) -> Option<(u64, u64)> {
+        self.as_view().branch_counts(body, br_inst)
+    }
+
+    /// Returns observed branch-taken probability in permille (`0..=1000`) for `br_inst` in `body`.
+    #[inline]
+    pub fn branch_taken_permille(&self, body: impl Into<Bpg2BodyKey>, br_inst: u32) -> Option<u32> {
+        self.as_view().branch_taken_permille(body, br_inst)
+    }
+
+    /// Looks up the [`BranchEntropyEntry`] for basic block `block`'s `Op::Br` terminator in `view`.
+    #[inline]
+    pub fn block_branch_policy(
+        &self,
+        view: &View<'_>,
+        body: impl Into<Bpg2BodyKey>,
+        block: usize,
+    ) -> Option<BranchEntropyEntry> {
+        self.as_view().block_branch_policy(view, body, block)
+    }
+
+    /// Returns observed `(taken, not_taken)` counts for `block`'s `Op::Br` terminator in `view`.
+    #[inline]
+    pub fn block_branch_counts(
+        &self,
+        view: &View<'_>,
+        body: impl Into<Bpg2BodyKey>,
+        block: usize,
+    ) -> Option<(u64, u64)> {
+        self.as_view().block_branch_counts(view, body, block)
+    }
+
+    /// Returns observed branch-taken probability in permille (`0..=1000`) for `block`'s `Op::Br`.
+    #[inline]
+    pub fn block_taken_permille(
+        &self,
+        view: &View<'_>,
+        body: impl Into<Bpg2BodyKey>,
+        block: usize,
+    ) -> Option<u32> {
+        self.as_view().block_taken_permille(view, body, block)
+    }
+
+    /// Returns `true` when `br_inst` in `body` should be if-converted at `threshold_permille`.
+    #[inline]
+    pub fn should_if_convert(
+        &self,
+        body: impl Into<Bpg2BodyKey>,
+        br_inst: u32,
+        threshold_permille: u32,
+    ) -> bool {
+        self.as_view().should_if_convert(body, br_inst, threshold_permille)
+    }
+
+    /// Returns `true` when `block`'s `Op::Br` terminator in `body` should be if-converted at
+    /// `threshold_permille`.
+    #[inline]
+    pub fn should_if_convert_block(
+        &self,
+        view: &View<'_>,
+        body: impl Into<Bpg2BodyKey>,
+        block: usize,
+        threshold_permille: u32,
+    ) -> bool {
+        self.as_view()
+            .should_if_convert_block(view, body, block, threshold_permille)
+    }
+
+    /// Returns the sorted slice of value-specialization hints recorded for `body`.
+    #[inline]
+    pub fn hot_value_hints(&self, body: [u8; 32]) -> &[ValueProfileEntry] {
+        self.as_view().hot_value_hints(body)
+    }
+
+    /// Returns the dominant [`ValueProfileEntry`] for `(body, param_idx)` iff its hit rate meets
+    /// `min_permille` (e.g. [`DEFAULT_VALUE_SPEC_PERMILLE`] = 800‰).
+    #[inline]
+    pub fn should_specialize(
+        &self,
+        body: impl Into<Bpg2BodyKey>,
+        param_idx: u16,
+        min_permille: u32,
+    ) -> Option<ValueProfileEntry> {
+        self.as_view().should_specialize(body, param_idx, min_permille)
+    }
 }
 
 fn read_bytes32(bytes: &[u8], off: usize) -> Option<[u8; 32]> {
@@ -289,32 +648,6 @@ impl<A: Allocator + Copy> Bpg2Profile<A> {
         values.truncate(vw);
 
         Self { branches, values }
-    }
-
-    #[inline]
-    pub fn branches(&self) -> &[BranchEntropyEntry] {
-        self.branches.as_slice()
-    }
-
-    #[inline]
-    pub fn values(&self) -> &[ValueProfileEntry] {
-        self.values.as_slice()
-    }
-
-    /// Looks up the branch-entropy entry for instruction `br_inst` in `body`.
-    pub fn branch_policy(&self, body: [u8; 32], br_inst: u32) -> Option<BranchEntropyEntry> {
-        let idx = self
-            .branches
-            .binary_search_by(|e| e.body.cmp(&body).then_with(|| e.br_inst.cmp(&br_inst)))
-            .ok()?;
-        self.branches.get(idx).copied()
-    }
-
-    /// Returns the sorted slice of value-specialization hints recorded for `body`.
-    pub fn hot_value_hints(&self, body: [u8; 32]) -> &[ValueProfileEntry] {
-        let start = self.values.partition_point(|e| e.body < body);
-        let end = self.values.partition_point(|e| e.body <= body);
-        self.values.get(start..end).unwrap_or(&[])
     }
 
     /// Cross-run exponential moving decay merge (`old * decay_num / decay_den + fresh`),
@@ -1127,5 +1460,108 @@ mod tests {
         assert_eq!(plan.hot_order[1].byte_offset, u64::from(APPLE_PAGE_BYTES));
         assert_eq!(plan.hot_order[1].page_index, 1);
         assert_eq!(plan.hot_order[1].align_padding, 4_096);
+    }
+
+    #[test]
+    fn bpg2_lookup_helpers_by_body_id_symbol_and_block() {
+        use blaze_lir::{
+            Flags, IntCond, Ty,
+            builder::{Builder, Full, Param, Variadic},
+            func::{BlockKind, Conv},
+        };
+
+        let mut b = Builder::<TestHeap, Full>::new_in(64, TestHeap);
+        let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::I64)], &[Param::of(Ty::I64)]);
+        b.set_signature(sig);
+        let entry = b.create_block(BlockKind::Normal);
+        let arm_a = b.create_block(BlockKind::Normal);
+        let arm_b = b.create_block(BlockKind::Normal);
+        b.begin(entry);
+        let x = b.param(Ty::I64);
+        let zero = b.iconst(Ty::I64, 0);
+        let cmp = b.icmp(IntCond::Eq, x, zero);
+        b.br(Flags::NONE, cmp, (arm_a, &[]), (arm_b, &[]));
+        b.begin(arm_a);
+        let c1 = b.iconst(Ty::I64, 1);
+        b.ret(&[c1]);
+        b.begin(arm_b);
+        let c2 = b.iconst(Ty::I64, 2);
+        b.ret(&[c2]);
+        let func = b.finish_checked().expect("diamond LIR builds");
+        let view = func.view();
+        let entry_br = u32::try_from(view.terminator(Block(0))).expect("br_inst fits u32");
+
+        let sym = Symbol::of_name("demo::branch_fn");
+        let bid = BodyId(sym.0);
+        let prof = Bpg2Profile::new_in(
+            &[
+                BranchEntropyEntry {
+                    body: sym.0,
+                    br_inst: entry_br,
+                    taken: 250,
+                    not_taken: 750,
+                    mispredicts: 120,
+                },
+                BranchEntropyEntry {
+                    body: sym.0,
+                    br_inst: entry_br + 100,
+                    taken: 0,
+                    not_taken: 0,
+                    mispredicts: 0,
+                },
+            ],
+            &[
+                ValueProfileEntry {
+                    body: sym.0,
+                    param_idx: 0,
+                    hot_value: 1,
+                    hits: 850,
+                    total: 1_000,
+                },
+                ValueProfileEntry {
+                    body: sym.0,
+                    param_idx: 0,
+                    hot_value: 2,
+                    hits: 900,
+                    total: 1_000,
+                },
+                ValueProfileEntry {
+                    body: sym.0,
+                    param_idx: 1,
+                    hot_value: 7,
+                    hits: 500,
+                    total: 1_000,
+                },
+            ],
+            TestHeap,
+        );
+
+        // Queries work uniformly across `[u8; 32]`, `BodyId`, and `Symbol`.
+        assert_eq!(prof.branch_counts(sym, entry_br), Some((250, 750)));
+        assert_eq!(prof.branch_counts(bid, entry_br), Some((250, 750)));
+        assert_eq!(prof.branch_taken_permille(sym, entry_br), Some(250));
+        assert_eq!(prof.branch_counts(sym, entry_br + 100), None);
+        assert_eq!(prof.branch_taken_permille(sym, entry_br + 100), None);
+
+        // Block-indexed lookup resolves block 0's `Op::Br`, and returns `None` for non-`Op::Br` blocks.
+        assert_eq!(prof.block_branch_counts(&view, bid, 0), Some((250, 750)));
+        assert_eq!(prof.block_taken_permille(&view, sym, 0), Some(250));
+        assert_eq!(prof.block_branch_counts(&view, bid, 1), None);
+        assert_eq!(prof.block_branch_counts(&view, bid, 99), None);
+
+        // Entropy-guided if-conversion check (120 / 1000 = 120‰ >= 30‰).
+        assert!(prof.should_if_convert(sym, entry_br, DEFAULT_IF_CONVERT_PERMILLE));
+        assert!(prof.should_if_convert_block(&view, bid, 0, DEFAULT_IF_CONVERT_PERMILLE));
+        assert!(!prof.should_if_convert_block(&view, bid, 0, 200));
+        assert!(!prof.should_if_convert_block(&view, bid, 1, DEFAULT_IF_CONVERT_PERMILLE));
+
+        // Value specialization selects the highest-hit dominant candidate for `param_idx = 0`.
+        let spec0 = prof
+            .should_specialize(sym, 0, DEFAULT_VALUE_SPEC_PERMILLE)
+            .expect("param 0 qualifies for specialization");
+        assert_eq!(spec0.hot_value, 2);
+        assert_eq!(spec0.hits, 900);
+        assert!(prof.should_specialize(bid, 1, DEFAULT_VALUE_SPEC_PERMILLE).is_none());
+        assert!(prof.should_specialize(bid, 2, DEFAULT_VALUE_SPEC_PERMILLE).is_none());
     }
 }

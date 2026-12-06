@@ -156,11 +156,11 @@ impl Settings {
     }
 }
 
-/// The tier whose emitter makes every entry: [`make_entry`] calls the Reference emitter
-/// (`blaze_emit::emit_record_measured`) and no other, so this is the one tier a [`Builder`]
-/// may name; a run whose builder names another is refused before its first entry is made
-/// ([`Builder::emits`]).
-pub const EMITTING: TierName = TierName::Reference;
+/// The default cold-JIT tier whose emitter makes entries (`make_entry_with_vtables` ->
+/// `EmitProfile::Fast` / `FastTier`). [`Builder::emits`] accepts both [`TierName::Fast`] and
+/// [`TierName::Reference`] (the baseline oracle tier) and refuses optimizing tiers whose records
+/// must never be stored under baseline code keys.
+pub const EMITTING: TierName = TierName::Fast;
 
 /// What every record of one run is built for.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -194,9 +194,14 @@ impl fmt::Display for NotEmitting {
 }
 
 impl Builder {
-    /// The builder, refused when its tier is not the one whose emitter makes entries.
+    /// The builder, refused when its tier is not one of the baseline/fast emitting tiers
+    /// (`TierName::Fast` or `TierName::Reference`).
     pub fn emits(self) -> Result<Builder, NotEmitting> {
-        if self.tier == EMITTING { Ok(self) } else { Err(NotEmitting { named: self.tier }) }
+        if matches!(self.tier, TierName::Fast | TierName::Reference) {
+            Ok(self)
+        } else {
+            Err(NotEmitting { named: self.tier })
+        }
     }
 }
 

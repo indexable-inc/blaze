@@ -21,7 +21,7 @@ doctest = false
 # Running a module: the native host, the bridge server, the hook and confined native build scripts.
 # Without it: a module's identity and key, the module store's lookup and the expansion records'
 # key and lookup (what a command that expands nothing asks).
-runtime = ["dep:blaze-unit-graph", "dep:blaze-format", "dep:blaze-id", "dep:blaze-base-tools", "dep:blaze-comptime"]
+runtime = ["dep:blaze-unit-graph", "dep:blaze-format", "dep:blaze-id", "dep:blaze-base-tools", "dep:blaze-comptime", "dep:blaze-fact-shim"]
 # On-demand HTTPS fetch of the pinned clang toolchain archive (`clang_shelf.rs`).
 clang-fetch = ["dep:blaze-http"]
 default = ["runtime", "clang-fetch"]
@@ -81,6 +81,8 @@ blaze-roots.workspace = true
 # `comptime_script.rs`, `host.rs`: host-side `blaze_comptime::Host` traced build-script and
 # in-process proc-macro execution over `blaze-roots` grants.
 blaze-comptime = { workspace = true, optional = true }
+# Multi-call native fact shim (`shim_main`, `rpc_ask_rustc_probe`, `load_rpc_ready`).
+blaze-fact-shim = { workspace = true, optional = true }
 # `host.rs`, `jobserver.rs`, `fact_pins.rs`, `native_script.rs`, `sandbox.rs`, `spawn_hvbox.rs`,
 # `comptime_script.rs`: OS syscalls, dynamic loader, signals, sockets, fifos and poll.
 blaze-sys.workspace = true

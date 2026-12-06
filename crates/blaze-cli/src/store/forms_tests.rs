@@ -107,7 +107,7 @@ fn command(io: &Io, nonce: u64) -> u32 {
     let cx = io.cx(BUDGET, TASK_FRAME).expect("a root context");
     let fs = io.need_fs().expect("files");
     let err = io.need_err().expect("err");
-    let home = Home::of(&cx, &fs, Some(HOME)).expect("the home");
+    let home = Home::of(&cx, &fs, Some(crate::store::HomeRoot::UserHome(HOME))).expect("the home");
     let lent = home.open_store(&Settings::default(), Facts { boot: Some(1), nonce }, blaze_own::testing::heap().alloc()).expect("the store opens beside the other forms");
     let said = note_once(&cx, &home.dir, &lent, &err).expect("the note");
     after_answer(&cx, &lent, 0).expect("the commit after the answer");
@@ -158,7 +158,7 @@ fn a_home_of_this_form_alone_says_nothing() {
     assert_eq!(command(&io, 2), 0);
     assert_eq!(stderr(&io), "", "something was said of a home with no other form");
     let cx = io.cx(BUDGET, TASK_FRAME).expect("a root context");
-    let home = Home::of(&cx, &io.need_fs().expect("files"), Some(HOME)).expect("the home");
+    let home = Home::of(&cx, &io.need_fs().expect("files"), Some(crate::store::HomeRoot::UserHome(HOME))).expect("the home");
     let lent = home.open_store(&Settings::default(), Facts { boot: Some(1), nonce: 3 }, blaze_own::testing::heap().alloc()).expect("the store opens");
     assert!(lent.roots().iter().any(|(name, _)| name == OTHER_FORMS_LOOKED), "the look is not recorded");
 }
@@ -186,7 +186,7 @@ struct Before {
 
 fn before(io: &Io, own_files: &[std::string::String], forms: &[&[(&str, &[u8])]], now_ns: u64) -> Before {
     let cx = io.cx(BUDGET, TASK_FRAME).expect("a root context");
-    let home = Home::of(&cx, &io.need_fs().expect("files"), Some(HOME)).expect("the home");
+    let home = Home::of(&cx, &io.need_fs().expect("files"), Some(crate::store::HomeRoot::UserHome(HOME))).expect("the home");
     let listed = list(&cx, &home.dir, &root().expect("the root")).expect("the listing");
     let mut others = std::vec::Vec::new();
     let store_prefix = format!("{}/", HOME_STORE_PATH.as_str());
@@ -230,7 +230,7 @@ fn oracle(io: &Io, before: &Before) -> Result<(), std::string::String> {
 /// The last use of the legacy layout, as the sweep reads it.
 fn legacy_used(io: &Io) -> u64 {
     let cx = io.cx(BUDGET, TASK_FRAME).expect("a root context");
-    let home = Home::of(&cx, &io.need_fs().expect("files"), Some(HOME)).expect("the home");
+    let home = Home::of(&cx, &io.need_fs().expect("files"), Some(crate::store::HomeRoot::UserHome(HOME))).expect("the home");
     let listed = list(&cx, &home.dir, &root().expect("the root")).expect("the listing");
     listed.iter().find(|it| it.kind == FormKind::Legacy).expect("the legacy layout").used_ns
 }
@@ -249,7 +249,7 @@ fn sweep_once(seed: u64, days: u64, plant: SweepPlant) -> Result<u32, std::strin
     // that takes it reaches the oracle.
     command(&io, 1);
     let cx = io.cx(BUDGET, TASK_FRAME).expect("a root context");
-    let home = Home::of(&cx, &io.need_fs().expect("files"), Some(HOME)).expect("the home");
+    let home = Home::of(&cx, &io.need_fs().expect("files"), Some(crate::store::HomeRoot::UserHome(HOME))).expect("the home");
     let own_files: std::vec::Vec<std::string::String> = {
         let at = Path::new(STORE_DIR).expect("a path");
         let entries = home.dir.entries(&cx, &at).expect("a listing").expect("this blaze's folder");

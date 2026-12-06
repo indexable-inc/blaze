@@ -38,6 +38,15 @@
  *   --plant-worm     worms listed by how wet it is alone (`wormOut`), as if none were ever eaten
  *   --plant-wet      worms listed as if it were always wet
  *   --plant-bout     the bouts after rain looked for in dry weather
+ *   --plant-perch    a bird on the robot stood 3 cm lower than the Sim puts it (into what it stands on)
+ *
+ * And the birds on the robot (behave.ts `Sim.stepTrust`), in quiet spells asked for (`TRUST_RUNS`, Sims in clear
+ * weather whose seeds bring one): the robin on its aerial's tip, the grey tit at the crumb on its palm. Every step
+ * while one stands on it, its feet are on the robot as drawn (the top of its meshes under the feet, hull.ts
+ * `Hull.perch`), between `LIMIT` in and `TOUCH` over; every step of the run its body and wing tips keep out of the
+ * robot's and the fox's meshes (`Hull.room`) and out of what stands; the crumb is gone from the palm once the tit has
+ * it; and a spell called off (the robot moves) with the robin on it puts it up at once, off the robot within `OFF_S`
+ * seconds.
  *
  * --render instead holds a flying bird to its own colours. Each bird's flight is drawn close, followed frame by frame
  * (hero-shot --burst --follow --track, `RENDER_S` seconds a sixtieth apart), once as it is and once with the birds
@@ -54,14 +63,15 @@
 // (engine.ts first: world.ts and shaders.wgsl.ts import each other through it.)
 import '../client/lib/hero/engine';
 import { BIRD_BONES, BIRD_KINDS, type BirdMove, SAFE, WING_TIP, birdBones, birdLegs, birdPose, wormsAt } from '../client/lib/hero/birds';
-import { DT, Sim } from '../client/lib/hero/behave';
+import { DT, Sim, askedScenes } from '../client/lib/hero/behave';
 import { BIRD_PALETTE } from '../client/lib/hero/shaders.wgsl';
 import { type Part, foxParts, robotParts, solidDist3 } from '../client/lib/hero/body';
 import { airSolids } from '../client/lib/hero/flow';
 import { colliderDist } from '../client/lib/hero/ivy';
 import { type M4, type V3, chain, ident, rotY, translate, xform } from '../client/lib/hero/math';
 import { layWorld } from '../client/lib/hero/scene';
-import { foxBones, robotBones } from '../client/lib/hero/rig';
+import { WHO_HULL } from '../client/lib/hero/hull';
+import { ABONE, foxBones, robotBones } from '../client/lib/hero/rig';
 import { weatherAt } from '../client/lib/hero/sky';
 import { REST } from '../client/lib/hero/story';
 import { PLACES, type Solid, ivySolids, soilAt } from '../client/lib/hero/world';
@@ -79,7 +89,8 @@ const plantStance = process.argv.includes('--plant-stance');
 const plantWorm = process.argv.includes('--plant-worm');
 const plantWet = process.argv.includes('--plant-wet');
 const plantBout = process.argv.includes('--plant-bout');
-const planted = plant || plantStance || plantWorm || plantWet || plantBout;
+const plantPerch = process.argv.includes('--plant-perch');
+const planted = plant || plantStance || plantWorm || plantWet || plantBout || plantPerch;
 
 /** --render: each bird's flight, from these seconds (its daily trip out, in the air). */
 const FLIGHTS: [string, number][] = [['robin', 21.0], ['tit', 2.0]];
@@ -446,11 +457,103 @@ while (sim.time < SIM_S) {
 }
 simFlush = sim.birdMoves.filter((m) => m.kind === 'flush').length;
 console.log(`${bodyBad ? 'FAIL' : 'ok  '} fox and robot: ${Math.round(SIM_S / DT)} steps of a Sim in rain, ${bodyBad} bird parts more than ${LIMIT} m into the fox or the robot; nearest ${nearBody.toFixed(3)} m (${worstBody}); ${simFlush} flushes kept`);
+// ---- the birds on the robot ----
+/** Quiet spells asked for, in seeds where a bird comes (the robin to the aerial, the tit to the palm); `off`: called off with the robin on it. */
+const TRUST_RUNS: { scene: string; seed: number; bird: 0 | 1; off: boolean }[] = [
+	{ scene: 'still@1', seed: 11, bird: 0, off: false },
+	{ scene: 'still@1', seed: 16, bird: 0, off: false },
+	{ scene: 'still@1', seed: 17, bird: 0, off: false },
+	{ scene: 'still@1', seed: 21, bird: 0, off: false },
+	{ scene: 'still@1', seed: 25, bird: 0, off: false },
+	{ scene: 'palm@1', seed: 9, bird: 1, off: false },
+	{ scene: 'still@1', seed: 24, bird: 0, off: true },
+];
+/** How soon a bird put up off the robot must be off it (its crouch and first beat), s. */
+const OFF_S = 0.6;
+const ROBOT_BONES = [ABONE.robotBody, ABONE.robotHead, ABONE.robotArmL, ABONE.robotArmR, ABONE.robotKey, ABONE.robotFootL, ABONE.robotFootR, ABONE.robotForeL, ABONE.robotForeR, ABONE.robotAerial, ABONE.robotEyes];
+let trustBad = 0;
+const trustRows: string[] = [];
+for (const run of TRUST_RUNS) {
+	const ts = new Sim(run.seed);
+	ts.asked = askedScenes(run.scene);
+	const sky = (s: number) => weatherAt(s, { seed: run.seed, origin: 0, force: 'clear' });
+	let on = 0;
+	let lo = Infinity;
+	let hi = -Infinity;
+	let into = 0;
+	let near = Infinity;
+	let nearWhat = '';
+	let crumbAfter = 0;
+	let tookAt = -1;
+	let calledOff = -1;
+	let offAfter = -1;
+	let spellSeen = false;
+	let issue = '';
+	while (ts.time < 160) {
+		ts.step({ ...REST, weather: sky(ts.time) });
+		const spell = ts.robotSpell;
+		spellSeen ||= !!spell;
+		if (spellSeen && !spell && !ts.birdMoves.some((m) => m.on === 'robot' && m.at > ts.time - 8)) break;
+		const m = [...ts.birdMoves].reverse().find((x) => x.on === 'robot' && x.bird === run.bird);
+		if (plantPerch && m?.to) m.to = [m.to[0], m.to[1] - 0.03, m.to[2]];
+		if (!m?.to) continue;
+		const wet = ts.wx.wetAt;
+		const bp = birdPose(run.bird, ts.time, wet, ts.birdMoves);
+		const standing = bp.onGround && Math.hypot(...([0, 1, 2] as const).map((k) => bp.at[k] - (m.to as V3)[k])) < 0.01;
+		if (standing) {
+			on++;
+			// (The top of the robot's meshes under its feet, as drawn: what it stands on.)
+			let top = -Infinity;
+			for (const b of ROBOT_BONES) top = Math.max(top, ts.hull.perch(b, bp.at[0], bp.at[2], 0.015)?.at[1] ?? -Infinity);
+			const h = bp.at[1] - bp.lift - top;
+			lo = Math.min(lo, h);
+			hi = Math.max(hi, h);
+			if (h < -LIMIT || h > TOUCH) {
+				trustBad++;
+				if (!issue) issue = `feet ${h < 0 ? `${(-h).toFixed(3)} m into` : `${h.toFixed(3)} m over`} the robot at t ${ts.time.toFixed(2)}`;
+			}
+			if (run.off && calledOff < 0 && on > 90) {
+				calledOff = ts.time;
+				ts.robot.interrupt();
+			}
+		}
+		if (calledOff >= 0 && offAfter < 0 && !standing) offAfter = ts.time - calledOff;
+		// (The crumb goes from the palm the step after the tit has it: the robot places it before the birds move.)
+		if (ts.crumbTaken && tookAt < 0) tookAt = ts.time;
+		if (tookAt >= 0 && ts.time > tookAt + DT * 1.5 && ts.robot.crumb) crumbAfter++;
+		const { at: hAt, yaw: hYaw } = PLACES.perches[run.bird];
+		const built = chain(translate(hAt[0], hAt[1], hAt[2]), rotY(hYaw));
+		birdBones(bones, ts.time, wet, ts.birdMoves);
+		const B = BIRD_BONES[run.bird];
+		const balls: [V3, number, string][] = [[xform(bp.body, MID), R, 'body'], ...([-1, 1] as const).map((s): [V3, number, string] => [xform(bones[s < 0 ? B.handL : B.handR], xform(built, WING_TIP(s))), TIP_R, `${s < 0 ? 'left' : 'right'} wing tip`])];
+		for (const [q, r, what] of balls) {
+			// (Against the robot's and the fox's meshes as posed this step, hull.ts `Hull.room`: a bird on the robot is
+			// closer to it than the coarse balls of the section before allow.)
+			for (const [who, name] of [[WHO_HULL.robot, 'robot'], [WHO_HULL.fox, 'fox']] as const) {
+				const d = ts.hull.room(who, q[0], q[1], q[2], r);
+				if (d < near) [near, nearWhat] = [d, `${what} and the ${name} at t ${ts.time.toFixed(2)}`];
+				if (d < -LIMIT) into++;
+			}
+			probe(q, r, ts.time, run.bird, `on the robot, ${run.scene} seed ${run.seed}`);
+		}
+	}
+	const okOn = on > 60 && lo >= -LIMIT && hi <= TOUCH;
+	const okOff = !run.off || (calledOff >= 0 && offAfter >= 0 && offAfter <= OFF_S);
+	const okCrumb = run.bird === 0 || (ts.crumbTaken !== null && crumbAfter === 0);
+	if (!okOn && !issue) issue = on <= 60 ? `it stood on the robot only ${on} steps` : 'feet off the robot';
+	if (!okOff) issue ||= calledOff < 0 ? 'never called off' : `still on the robot ${offAfter < 0 ? 'to the end' : `${offAfter.toFixed(2)} s`} after the robot moved`;
+	if (!okCrumb) issue ||= ts.crumbTaken === null ? 'the crumb never taken' : `the crumb still drawn ${crumbAfter} steps after it was taken`;
+	if (into) issue ||= `${into} bird parts more than ${LIMIT} m into the robot or the fox`;
+	if (!okOn || !okOff || !okCrumb) trustBad++;
+	trustBad += into;
+	trustRows.push(`${issue ? 'FAIL' : 'ok  '} on the robot (${run.scene} seed ${run.seed}, ${run.bird ? 'tit' : 'robin'}${run.off ? ', called off' : ''}): ${on} steps stood on it, feet ${lo.toFixed(3)}..${hi.toFixed(3)} m over it; nearest ${near.toFixed(3)} m (${nearWhat})${run.off ? `; off it ${offAfter.toFixed(2)} s after it moved` : ''}${run.bird ? `; crumb ${ts.crumbTaken ? 'taken' : 'not taken'}` : ''}${issue ? `: ${issue}` : ''}`);
+}
+for (const row of trustRows) console.log(row);
 console.log(`${feet ? 'FAIL' : 'ok  '} feet: ${still} poses not flying; on the ground ${feetRange.ground.map((v) => v.toFixed(3)).join('..')} m over it, clinging ${feetRange.cling.map((v) => v.toFixed(3)).join('..')} m off the part; ${feet} outside -${LIMIT}..${TOUCH}`);
 
 const w = worst as Hit | null;
 console.log(`${breaches ? 'FAIL' : 'ok  '} bodies: ${samples} poses in the air and ${still} not, body and wing tips (bird kinds ${BIRD_KINDS.length}), ${breaches} more than ${LIMIT} m into anything; nearest a surface ${f(closest)} m`);
 if (w) console.log(`       deepest: ${f(w.depth)} m into ${w.what}, bird ${w.bird} at t ${f(w.t)} (${w.case}) at (${w.at.map(f).join(', ')})`);
-const bad = breaches + badPerch + feet + wormBad + boutBad + bodyBad;
-console.log(`hero-bird-check${planted ? ' (planted)' : ''}: ${bad ? `${bad} breaches` : 'the birds fly clear, stand on what they stand on, keep out of the fox, the worms come with the wet and stay eaten, and the robin works the lawn after rain'} (${Math.round(performance.now() - t0)} ms)`);
+const bad = breaches + badPerch + feet + wormBad + boutBad + bodyBad + trustBad;
+console.log(`hero-bird-check${planted ? ' (planted)' : ''}: ${bad ? `${bad} breaches` : 'the birds fly clear, stand on what they stand on, keep out of the fox, the worms come with the wet and stay eaten, the robin works the lawn after rain, and they stand on the robot, not in it'} (${Math.round(performance.now() - t0)} ms)`);
 process.exit(bad ? 1 : 0);

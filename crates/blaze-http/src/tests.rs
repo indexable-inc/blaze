@@ -502,7 +502,7 @@ fn tls_exchange_trusting(url: &str, trusted: bool) -> (Vec<Event<'static>, A>, V
     let other = throwaway_root().1;
     let root: &[u8] = if trusted { &der } else { &other };
     let mut client = Client::new(config(crate::roots::with_der([root].into_iter()).unwrap()));
-    let provider = std::sync::Arc::new(blaze_pqc::rustls_provider::default_provider());
+    let provider = std::sync::Arc::new(rustls::crypto::blaze_pqc::default_provider());
     let config = rustls::ServerConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
         .unwrap()
@@ -885,7 +885,7 @@ fn tls_defaults_negotiate_x25519_mlkem768_and_256bit_cipher_suite() {
     roots.add(der.clone()).unwrap();
 
     let client_cfg = crate::roots::with_roots(roots).unwrap();
-    let server_provider = std::sync::Arc::new(blaze_pqc::rustls_provider::default_provider());
+    let server_provider = std::sync::Arc::new(rustls::crypto::blaze_pqc::default_provider());
     let server_cfg = std::sync::Arc::new(
         rustls::ServerConfig::builder_with_provider(server_provider)
             .with_safe_default_protocol_versions()
@@ -932,7 +932,7 @@ fn post_quantum_required_refuses_classical_only_server() {
 
     let client_cfg =
         crate::roots::with_roots_policy(roots, crate::TlsPolicy::PostQuantumRequired).unwrap();
-    let classical_provider = std::sync::Arc::new(rustls::crypto::ring::default_provider());
+    let classical_provider = std::sync::Arc::new(rustls::crypto::blaze_pqc::classical_provider());
     let server_cfg = std::sync::Arc::new(
         rustls::ServerConfig::builder_with_provider(classical_provider)
             .with_safe_default_protocol_versions()
@@ -966,7 +966,7 @@ fn blaze_client_and_blaze_server_upgrade_to_quad_hybrid_0xfe01() {
     roots.add(der.clone()).unwrap();
 
     let client_cfg = crate::roots::with_roots(roots).unwrap();
-    let server_provider = std::sync::Arc::new(blaze_pqc::rustls_provider::default_server_provider());
+    let server_provider = std::sync::Arc::new(rustls::crypto::blaze_pqc::default_server_provider());
     let mut server_cfg_raw = rustls::ServerConfig::builder_with_provider(server_provider)
         .with_safe_default_protocol_versions()
         .unwrap()
@@ -987,11 +987,11 @@ fn blaze_client_and_blaze_server_upgrade_to_quad_hybrid_0xfe01() {
     assert_eq!(client.protocol_version(), Some(rustls::ProtocolVersion::TLSv1_3));
     assert_eq!(
         client.negotiated_key_exchange_group().map(|g| g.name()),
-        Some(blaze_pqc::rustls_provider::BLAZE_QUAD_HYBRID_GROUP)
+        Some(rustls::crypto::blaze_pqc::BLAZE_QUAD_HYBRID_GROUP)
     );
     assert_eq!(
         server.negotiated_key_exchange_group().map(|g| g.name()),
-        Some(blaze_pqc::rustls_provider::BLAZE_QUAD_HYBRID_GROUP)
+        Some(rustls::crypto::blaze_pqc::BLAZE_QUAD_HYBRID_GROUP)
     );
     let suite = client.negotiated_cipher_suite().expect("cipher suite").suite();
     assert!(

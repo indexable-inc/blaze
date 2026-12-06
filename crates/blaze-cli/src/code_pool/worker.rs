@@ -23,7 +23,7 @@
 use core::alloc::Allocator;
 use core::cell::Cell;
 use core::fmt::{self, Write as _};
-use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use core::time::Duration;
 
 use blaze_code::record::Symbol as CodeSymbol;
@@ -55,6 +55,7 @@ use bstd::cx::Cx;
 use bstd::fs::{Dir, ReadWrite};
 use bstd::mem::Frame;
 use bstd::procs::WakePipe;
+use bstd::sync::{CachePadded, PublishOnce};
 use bstd::sync::chan::OwnedChan;
 
 use crate::body_types::TreesSeen;
@@ -728,6 +729,128 @@ pub(crate) struct TierUpOutcome<'t> {
     pub cancelled: bool,
 }
 
+/// Lock-free sharded append-and-drain collector for program `BZIR01` CAS keys observed on worker
+/// threads (`0` locks on both `record` and concurrent `drain`; Rules 11, 12, 18).
+const HIT_BZIR_LANES: usize = 16;
+const HIT_BZIR_CHUNK_SHIFT: u32 = 4;
+const HIT_BZIR_CHUNKS: usize = 14;
+
+struct HitProgramBzirLane {
+    written: AtomicUsize,
+    drained: AtomicUsize,
+    chunks: [PublishOnce<Vec<PublishOnce<blaze_cas::Key>, SharedAlloc<'static>>>; HIT_BZIR_CHUNKS],
+}
+
+impl HitProgramBzirLane {
+    fn new() -> Self {
+        Self {
+            written: AtomicUsize::new(0),
+            drained: AtomicUsize::new(0),
+            chunks: core::array::from_fn(|_| PublishOnce::new()),
+        }
+    }
+
+    #[inline]
+    fn slot_coords(idx: usize) -> (usize, usize) {
+        let shifted = (idx >> HIT_BZIR_CHUNK_SHIFT) + 1;
+        let chunk = usize::try_from(usize::BITS - 1 - shifted.leading_zeros()).unwrap_or(0);
+        let base = ((1usize << chunk) - 1) << HIT_BZIR_CHUNK_SHIFT;
+        (chunk, idx - base)
+    }
+
+    fn push(&self, key: blaze_cas::Key, alloc: SharedAlloc<'static>) {
+        let idx = self.written.fetch_add(1, Ordering::Relaxed);
+        let (chunk_idx, off) = Self::slot_coords(idx);
+        let Some(chunk_cell) = self.chunks.get(chunk_idx) else {
+            return;
+        };
+        let slots = match chunk_cell.get() {
+            Some(slots) => slots,
+            None => {
+                let cap = 1usize << (HIT_BZIR_CHUNK_SHIFT + u32::try_from(chunk_idx).unwrap_or(0));
+                let mut vec = Vec::with_capacity_in(cap, alloc);
+                for _ in 0..cap {
+                    vec.push(PublishOnce::new());
+                }
+                let _ = chunk_cell.set(vec);
+                match chunk_cell.get() {
+                    Some(slots) => slots,
+                    None => return,
+                }
+            }
+        };
+        if let Some(slot) = slots.get(off) {
+            let _ = slot.set(key);
+        }
+    }
+
+    fn drain(&self, out: &mut AVec<'_, blaze_cas::Key>) {
+        let end = self.written.load(Ordering::Acquire);
+        let mut cur = self.drained.load(Ordering::Acquire);
+        while cur < end {
+            let (chunk_idx, off) = Self::slot_coords(cur);
+            let Some(slots) = self.chunks.get(chunk_idx).and_then(PublishOnce::get) else {
+                break;
+            };
+            let Some(&key) = slots.get(off).and_then(PublishOnce::get) else {
+                // Producer reserved `cur` via `written.fetch_add` and has not published the key yet;
+                // stop at this watermark so the next drain picks it up cleanly.
+                break;
+            };
+            match self.drained.compare_exchange(cur, cur + 1, Ordering::AcqRel, Ordering::Acquire) {
+                Ok(_) => {
+                    out.push(key);
+                    cur += 1;
+                }
+                Err(actual) => {
+                    cur = actual;
+                }
+            }
+        }
+    }
+}
+
+struct HitProgramBzirLog {
+    lanes: Vec<CachePadded<HitProgramBzirLane>, SharedAlloc<'static>>,
+    count: CachePadded<AtomicUsize>,
+    alloc: SharedAlloc<'static>,
+}
+
+impl HitProgramBzirLog {
+    fn new_in(alloc: SharedAlloc<'static>) -> Self {
+        let mut lanes = Vec::with_capacity_in(HIT_BZIR_LANES, alloc);
+        for _ in 0..HIT_BZIR_LANES {
+            lanes.push(CachePadded::new(HitProgramBzirLane::new()));
+        }
+        Self { lanes, count: CachePadded::new(AtomicUsize::new(0)), alloc }
+    }
+
+    fn record(&self, key: blaze_cas::Key) {
+        if self.count.load(Ordering::Relaxed) >= MAX_DEP_BZIR_ATTEMPTED {
+            return;
+        }
+        let reserved = self
+            .count
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+                (cur < MAX_DEP_BZIR_ATTEMPTED).then_some(cur + 1)
+            })
+            .is_ok();
+        if !reserved {
+            return;
+        }
+        let lane_idx = usize::from(key.0.0[0]) & (HIT_BZIR_LANES - 1);
+        if let Some(lane) = self.lanes.get(lane_idx) {
+            lane.push(key, self.alloc);
+        }
+    }
+
+    fn drain(&self, out: &mut AVec<'_, blaze_cas::Key>) {
+        for lane in self.lanes.iter() {
+            lane.drain(out);
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Standard `RunCratesSource` shared by `build/walk` and `own_process`
 // ---------------------------------------------------------------------------
@@ -753,7 +876,7 @@ pub(crate) struct RunCratesSource<'c, 'f, 't, 'b> {
     heap: &'static Heap,
     unified_hits: AtomicU64,
     unified_fallbacks: AtomicU64,
-    hit_program_bzir: blaze_core::lock::Lock<Vec<blaze_cas::Key, SharedAlloc<'static>>>,
+    hit_program_bzir: HitProgramBzirLog,
 }
 
 impl<'c, 'f, 't, 'b> RunCratesSource<'c, 'f, 't, 'b> {
@@ -793,10 +916,7 @@ impl<'c, 'f, 't, 'b> RunCratesSource<'c, 'f, 't, 'b> {
             heap,
             unified_hits: AtomicU64::new(0),
             unified_fallbacks: AtomicU64::new(0),
-            hit_program_bzir: blaze_core::lock::Lock::new(
-                "blaze code_pool: hit program bzir01",
-                Vec::new_in(shared),
-            ),
+            hit_program_bzir: HitProgramBzirLog::new_in(shared),
         }
     }
 
@@ -820,16 +940,11 @@ impl<'c, 'f, 't, 'b> RunCratesSource<'c, 'f, 't, 'b> {
     }
 
     pub(crate) fn drain_hit_program_bzir<'a>(&self, out: &mut AVec<'a, blaze_cas::Key>) {
-        let mut guard = self.hit_program_bzir.lock();
-        out.extend_from_slice(guard.as_slice());
-        guard.clear();
+        self.hit_program_bzir.drain(out);
     }
 
     fn record_hit_program_bzir(&self, key: blaze_cas::Key) {
-        let mut guard = self.hit_program_bzir.lock();
-        if guard.len() < MAX_DEP_BZIR_ATTEMPTED {
-            guard.push(key);
-        }
+        self.hit_program_bzir.record(key);
     }
 }
 
@@ -2451,5 +2566,44 @@ mod tests {
             frame.committed(),
             SCRATCH_TRIM_KEEP
         );
+    }
+
+    #[test]
+    fn hit_program_bzir_log_records_and_drains_incrementally_lock_free() {
+        let heap = blaze_own::testing::heap();
+        let shared = heap.shared();
+        let alloc = heap.alloc();
+        let log = HitProgramBzirLog::new_in(shared);
+
+        let key_of = |i: u32| -> blaze_cas::Key {
+            let mut b = [0u8; 32];
+            b[0] = (i % 16) as u8;
+            b[1..5].copy_from_slice(&i.to_le_bytes());
+            blaze_cas::Key(blaze_ids::ContentId(b))
+        };
+
+        for i in 0..300 {
+            log.record(key_of(i));
+        }
+        let mut drained: AVec<'_, blaze_cas::Key> = Vec::new_in(alloc);
+        log.drain(&mut drained);
+        assert_eq!(drained.len(), 300);
+
+        // Second drain with no new records yields 0 keys.
+        let mut empty: AVec<'_, blaze_cas::Key> = Vec::new_in(alloc);
+        log.drain(&mut empty);
+        assert!(empty.is_empty());
+
+        // Incremental wave after drain yields only newly recorded keys across chunk rollovers.
+        for i in 300..500 {
+            log.record(key_of(i));
+        }
+        log.drain(&mut empty);
+        assert_eq!(empty.len(), 200);
+        drained.extend_from_slice(&empty);
+        drained.sort_unstable_by_key(|k| k.0.0);
+        for i in 0..500u32 {
+            assert!(drained.binary_search_by_key(&key_of(i).0.0, |k| k.0.0).is_ok());
+        }
     }
 }

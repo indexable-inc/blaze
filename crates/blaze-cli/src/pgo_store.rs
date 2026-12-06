@@ -15,14 +15,18 @@ use core::fmt;
 use blaze_cas::Key as CasKey;
 use blaze_cas::plain::{Lent, LentError, Namespace};
 use blaze_core::Driver;
+use blaze_emit::opt::bolt::{Bpg2Error, Bpg2Profile, BranchEntropyEntry, ValueProfileEntry};
 use blaze_hash::ByHash;
 use blaze_ids::ContentId;
 use blaze_keyed::kind::ReservedTag;
 use blaze_lir::body::BodyId;
-use blaze_lir::pgo::{BodyWeight, PgoRecordError, PgoSiteTable};
+use blaze_lir::pgo::{
+    BodyIdentity, BodyWeight, PgoRecordError, PgoSiteTable, StaleMatchPolicy, StaleMatchStats,
+};
 use blaze_lir::portable_pgo::{
     BodyObservation, PgoSourceBucket, PortableBodyKey, PortablePgo, PortablePgoError,
-    ProjectedPortableWeights, SourceBucketWeights, decode_blzpgo, encode_blzpgo, project_weights,
+    ProjectedPortableWeights, SourceBucketWeights, StaleBodyQuery, decode_blzpgo, encode_blzpgo,
+    project_verified_weights, project_weights,
 };
 use blaze_own::fixed::FixedString;
 use blaze_own::{AVec, Alloc, BrandedAlloc, LinearGuard, UnmanagedVec, Vec, with_brand};
@@ -34,8 +38,10 @@ use bstd::path::{Path, PathError as BstdPathError};
 
 use crate::store::plain_place::StoreAlloc;
 
-const PGO_PTR_DOMAIN: &str = "blaze-cli pgo profile ptr 3";
-const PGO_REC_DOMAIN: &str = "blaze-cli pgo profile rec 3";
+const PGO_PTR_DOMAIN: &str = "blaze-cli pgo profile ptr 4";
+const PGO_REC_DOMAIN: &str = "blaze-cli pgo profile rec 4";
+const BPG2_PTR_DOMAIN: &str = "blaze-cli bpg2 profile ptr 1";
+const BPG2_REC_DOMAIN: &str = "blaze-cli bpg2 profile rec 1";
 
 /// Maximum per-run body weight awarded to a cold function whose observed call count stayed below
 /// `TIER_UP_CALL_THRESHOLD`: its `7/8` exponential-decay steady-state fixed point
@@ -82,11 +88,20 @@ pub(crate) fn pgo_ptr_key(program_shape: ContentId) -> CasKey {
     CasKey(h.finish())
 }
 
-/// Why reading or persisting a `BPG1` or portable `BLZPGO01` PGO profile failed (Rule 3: never silently swallow).
+/// Checkout-path-free CAS pointer key for a program's persisted `BPG2` branch-entropy and
+/// value-specialization sidecar profile alongside `BPG1`.
+pub(crate) fn bpg2_ptr_key(program_shape: ContentId) -> CasKey {
+    let mut h = blaze_ids::Hasher::new(BPG2_PTR_DOMAIN);
+    h.id(&program_shape);
+    CasKey(h.finish())
+}
+
+/// Why reading or persisting a `BPG1`, `BPG2`, or portable `BLZPGO01` PGO profile failed (Rule 3: never silently swallow).
 #[derive(Debug)]
 pub(crate) enum PgoStoreError {
     Store(LentError),
     Decode(PgoRecordError),
+    Bpg2(Bpg2Error),
     Portable(&'static str),
     Fs(FsError),
 }
@@ -114,6 +129,7 @@ impl fmt::Display for PgoStoreError {
         match self {
             PgoStoreError::Store(why) => write!(f, "persisted PGO profile store error: {why}"),
             PgoStoreError::Decode(why) => write!(f, "persisted BPG1 PGO record refused: {why}"),
+            PgoStoreError::Bpg2(why) => write!(f, "persisted BPG2 PGO sidecar refused: {why}"),
             PgoStoreError::Portable(label) => f.write_str(label),
             PgoStoreError::Fs(_) => f.write_str("portable PGO file IO error"),
         }
@@ -138,6 +154,126 @@ pub(crate) fn load_pgo<'m, D: Driver>(
         return Ok(None);
     };
     Ok(Some((rec_key, held.bytes)))
+}
+
+/// Loads and strictly validates a persisted `BPG2` branch-entropy / value-specialization sidecar
+/// pointed to by `ptr_key`.
+///
+/// Returns `Ok(None)` only when no `BPG2` sidecar exists yet (or its target expired); corrupt
+/// magic, version, length, or BLAKE3 integrity digest fails loudly with [`PgoStoreError::Bpg2`]
+/// (Rule 3, Rule 74).
+pub(crate) fn load_bpg2<'m, D: Driver>(
+    lent: &'m Lent<D, StoreAlloc>,
+    ptr_key: &CasKey,
+    alloc: Alloc<'_>,
+) -> Result<Option<(CasKey, &'m [u8])>, PgoStoreError> {
+    let tag = ReservedTag::Drive.tag();
+    let rec_key = match lent.pointed(tag, ptr_key) {
+        Ok(Some(key)) => key,
+        Ok(None) | Err(LentError::TargetGone { .. }) => return Ok(None),
+        Err(why) => return Err(PgoStoreError::Store(why)),
+    };
+    let Some(held) = lent.get(&rec_key).map_err(PgoStoreError::Store)? else {
+        return Ok(None);
+    };
+    drop(Bpg2Profile::decode_bytes(held.bytes, alloc).map_err(PgoStoreError::Bpg2)?);
+    Ok(Some((rec_key, held.bytes)))
+}
+
+/// Loads and decodes a persisted `BPG2` sidecar into a verified [`Bpg2Profile`], refusing corrupt
+/// bytes loudly (Rule 3).
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "cross-lane decoded BPG2 sidecar loader for opt codegen / own_process.rs")
+)]
+pub(crate) fn load_bpg2_profile<'a, D: Driver>(
+    lent: &Lent<D, StoreAlloc>,
+    ptr_key: &CasKey,
+    alloc: Alloc<'a>,
+) -> Result<Option<(CasKey, Bpg2Profile<Alloc<'a>>)>, PgoStoreError> {
+    let tag = ReservedTag::Drive.tag();
+    let rec_key = match lent.pointed(tag, ptr_key) {
+        Ok(Some(key)) => key,
+        Ok(None) | Err(LentError::TargetGone { .. }) => return Ok(None),
+        Err(why) => return Err(PgoStoreError::Store(why)),
+    };
+    let Some(held) = lent.get(&rec_key).map_err(PgoStoreError::Store)? else {
+        return Ok(None);
+    };
+    let profile = Bpg2Profile::decode_bytes(held.bytes, alloc).map_err(PgoStoreError::Bpg2)?;
+    Ok(Some((rec_key, profile)))
+}
+
+/// Sans-IO `7/8` exponential-decay merge of fresh branch-entropy and value-specialization entries
+/// onto an optional prior `BPG2` sidecar, returning deterministic BLAKE3-sealed `BPG2` bytes.
+/// Refuses corrupt prior `BPG2` bytes loudly (Rule 3).
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "cross-lane BPG2 exponential-decay merge helper for JIT telemetry persistence")
+)]
+pub(crate) fn merge_bpg2_profiles<'a>(
+    existing_bpg2: Option<&[u8]>,
+    fresh_branches: &[BranchEntropyEntry],
+    fresh_values: &[ValueProfileEntry],
+    alloc: Alloc<'a>,
+) -> Result<Vec<u8, Alloc<'a>>, PgoStoreError> {
+    let fresh = Bpg2Profile::new_in(fresh_branches, fresh_values, alloc);
+    let merged = match existing_bpg2 {
+        Some(bytes) => {
+            let prev = Bpg2Profile::decode_bytes(bytes, alloc).map_err(PgoStoreError::Bpg2)?;
+            prev.merge_decayed(&fresh, PGO_DECAY_NUM, PGO_DECAY_DEN, alloc)
+        }
+        None => fresh,
+    };
+    Ok(merged.encode_bytes(alloc))
+}
+
+/// Merges and persists `BPG2` branch-entropy / value-specialization telemetry into CAS under
+/// `ptr_key` (sidecar alongside `BPG1`), returning `Some((ptr_key, rec_key))` for GC rooting.
+/// Refuses corrupt prior `BPG2` bytes loudly (Rule 3).
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "cross-lane BPG2 CAS sidecar writer for JIT branch/value telemetry in own_process.rs")
+)]
+pub(crate) fn save_bpg2<D: Driver>(
+    lent: &Lent<D, StoreAlloc>,
+    ptr_key: &CasKey,
+    branches: &[BranchEntropyEntry],
+    values: &[ValueProfileEntry],
+    alloc: Alloc<'_>,
+) -> Result<Option<(CasKey, CasKey)>, PgoStoreError> {
+    if branches.is_empty() && values.is_empty() {
+        return Ok(None);
+    }
+    let existing = load_bpg2(lent, ptr_key, alloc)?.map(|(_, bytes)| bytes);
+    let encoded = merge_bpg2_profiles(existing, branches, values, alloc)?;
+    let rec_key = CasKey(ContentId::of(BPG2_REC_DOMAIN, encoded.as_slice()));
+    let tag = ReservedTag::Drive.tag();
+    let current = match lent.pointed(tag, ptr_key) {
+        Ok(current) => current,
+        Err(LentError::TargetGone { .. }) => None,
+        Err(why) => return Err(PgoStoreError::Store(why)),
+    };
+    if current != Some(rec_key) {
+        lent.put(&rec_key, Namespace::LOCAL, tag, encoded.as_slice()).map_err(PgoStoreError::Store)?;
+        lent.point(tag, ptr_key, &rec_key).map_err(PgoStoreError::Store)?;
+    }
+    Ok(Some((*ptr_key, rec_key)))
+}
+
+/// Resolves a persisted `BPG1` record against `current` build function identities using 2-tier
+/// Wax/BOLT-style stale-profile matching (Tier 1 exact -> Tier 2a exact CFG shape -> Tier 2b
+/// symbol fallback with confidence decay), returning re-sealed `BPG1` bytes and causal
+/// [`StaleMatchStats`] (Rule 23). Refuses corrupt `BPG1` bytes loudly (Rule 3).
+pub(crate) fn resolve_bpg1_with_stale<'a>(
+    bpg1_bytes: &[u8],
+    current: &[BodyIdentity],
+    policy: StaleMatchPolicy,
+    alloc: Alloc<'a>,
+) -> Result<(Vec<u8, Alloc<'a>>, StaleMatchStats), PgoRecordError> {
+    let table = PgoSiteTable::decode(bpg1_bytes, alloc)?;
+    let (resolved, stats) = table.resolve_for_identities_in(current, policy, alloc);
+    Ok((resolved.encode(alloc), stats))
 }
 
 /// Sans-IO merge of real observed per-run call counts (`call_counts`: `(symbol, calls)` where
@@ -371,7 +507,52 @@ pub(crate) fn project_blzpgo_body_weights<'a>(
     })
 }
 
-/// Merges projected portable `.blzpgo` weights into an optional existing `BPG1` record using
+/// Verifies `blzpgo_bytes` once (Rule 74), projects across source buckets via
+/// [`project_verified_weights`], and resolves `queries` with 2-tier Wax/BOLT-style stale-profile
+/// matching (Tier 1 exact -> Tier 2a exact CFG shape -> Tier 2b symbol fallback with decay),
+/// returning deterministic `(body_digest, weight)` pairs and causal [`StaleMatchStats`] (Rule 23).
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "cross-lane stale .blzpgo body-weight resolver for JIT/build callers")
+)]
+pub(crate) fn project_blzpgo_body_weights_stale<'a>(
+    blzpgo_bytes: &[u8],
+    queries: &[StaleBodyQuery],
+    bucket_weights: SourceBucketWeights,
+    policy: StaleMatchPolicy,
+    alloc: Alloc<'a>,
+) -> Result<(AVec<'a, ([u8; 32], u64)>, StaleMatchStats), PortablePgoError> {
+    let verified = decode_blzpgo(blzpgo_bytes)?;
+    with_brand(|brand| {
+        let ba = BrandedAlloc::new(alloc, brand);
+        let projected = LinearGuard::new(
+            project_verified_weights(&verified, bucket_weights, &ba)?,
+            |w: ProjectedPortableWeights<'_>| w.free(&ba),
+        );
+        let mut stats = StaleMatchStats::ZERO;
+        let mut by_sym: ByHash<[u8; 32], u64, Alloc<'a>> = ByHash::new_in(alloc);
+        for &query in queries {
+            if let Some(m) = projected.match_body(query, policy, &mut stats)
+                && m.decayed_weight >= PGO_WARMUP_MIN_WEIGHT
+            {
+                let sym = query.key.item_body_digest;
+                let prev = by_sym.get(&sym).copied().unwrap_or(0);
+                if m.decayed_weight > prev {
+                    by_sym.insert(sym, m.decayed_weight);
+                }
+            }
+        }
+        let mut entries: AVec<'a, ([u8; 32], u64)> = Vec::with_capacity_in(by_sym.len(), alloc);
+        for (&sym, &weight) in by_sym.iter() {
+            entries.push((sym, weight));
+        }
+        entries.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        Ok((entries, stats))
+    })
+}
+
+/// Merges projected portable `.blzpgo` weights (preserving [`BodyIdentity`] `cfg_shape_digest`
+/// metadata for downstream 2-tier stale matching) into an optional existing `BPG1` record using
 /// pointwise `max` per body symbol (idempotent across repeated `--pgo-profile` builds), returning
 /// sealed `BPG1` bytes directly consumable by `blaze run` and `blaze build`.
 pub(crate) fn merge_bpg1_with_blzpgo<'a>(
@@ -380,18 +561,56 @@ pub(crate) fn merge_bpg1_with_blzpgo<'a>(
     bucket_weights: SourceBucketWeights,
     alloc: Alloc<'a>,
 ) -> Result<Vec<u8, Alloc<'a>>, PgoStoreError> {
-    let projected = project_blzpgo_body_weights(blzpgo_bytes, bucket_weights, alloc)
+    let verified = decode_blzpgo(blzpgo_bytes)
         .map_err(|e| PgoStoreError::Portable(portable_pgo_error_label(e)))?;
     let mut weights: ByHash<[u8; 32], u64, Alloc<'a>> = ByHash::new_in(alloc);
+    let mut sites = Vec::new_in(alloc);
+    let mut indirects = Vec::new_in(alloc);
+    let mut identities = Vec::new_in(alloc);
+
     if let Some(bpg1) = existing_bpg1 {
         let prev = PgoSiteTable::decode(bpg1, alloc).map_err(PgoStoreError::Decode)?;
+        sites.extend_from_slice(prev.site_entries());
+        indirects.extend_from_slice(prev.indirect_site_entries());
+        identities.extend_from_slice(prev.identity_entries());
         for entry in prev.body_entries() {
             if entry.weight > 0 {
                 weights.insert(entry.body.0, entry.weight);
             }
         }
     }
-    for (sym, weight) in projected {
+
+    let projected_rows: AVec<'a, (PortableBodyKey, u64)> = with_brand(|brand| {
+        let ba = BrandedAlloc::new(alloc, brand);
+        let projected = LinearGuard::new(
+            project_verified_weights(&verified, bucket_weights, &ba)?,
+            |w: ProjectedPortableWeights<'_>| w.free(&ba),
+        );
+        let mut rows = Vec::with_capacity_in(projected.bodies().len(), alloc);
+        for row in projected.bodies() {
+            if row.weight >= PGO_WARMUP_MIN_WEIGHT {
+                rows.push((row.key, row.weight));
+            }
+        }
+        Ok(rows)
+    })
+    .map_err(|e| PgoStoreError::Portable(portable_pgo_error_label(e)))?;
+
+    let mut blzpgo_by_sym: ByHash<[u8; 32], u64, Alloc<'a>> = ByHash::new_in(alloc);
+    for (key, weight) in projected_rows {
+        let sym = key.item_body_digest;
+        let prev = blzpgo_by_sym.get(&sym).copied().unwrap_or(0);
+        blzpgo_by_sym.insert(sym, prev.saturating_add(weight));
+        let id = BodyIdentity {
+            body: BodyId(sym),
+            item_path_hash: [0u8; 32],
+            cfg_shape_digest: key.cfg_shape_digest,
+        };
+        if id.is_valid() {
+            identities.push(id);
+        }
+    }
+    for (&sym, &weight) in blzpgo_by_sym.iter() {
         let prev = weights.get(&sym).copied().unwrap_or(0);
         if weight > prev {
             weights.insert(sym, weight);
@@ -401,7 +620,14 @@ pub(crate) fn merge_bpg1_with_blzpgo<'a>(
     for (&sym, &weight) in weights.iter() {
         bodies.push(BodyWeight { body: BodyId(sym), weight });
     }
-    let table = PgoSiteTable::new_in(&[], bodies.as_slice(), 1, alloc);
+    let table = PgoSiteTable::new_with_identities_in(
+        sites.as_slice(),
+        bodies.as_slice(),
+        indirects.as_slice(),
+        identities.as_slice(),
+        1,
+        alloc,
+    );
     Ok(table.encode(alloc))
 }
 
@@ -814,6 +1040,192 @@ mod tests {
                 project_blzpgo_body_weights(tampered.as_slice(), SourceBucketWeights::DEFAULT, alloc)
                     .is_err()
             );
+        });
+    }
+
+    #[test]
+    fn bpg2_sidecar_persists_decays_and_refuses_corrupt_bytes() {
+        let alloc = blaze_own::testing::heap().alloc();
+        let sim = Sim::new(91, Faults::default());
+        let mut cfg = config(
+            FileName::new("store").expect("dir"),
+            &StoreSettings::default(),
+            Facts { boot: Some(1), nonce: 9 },
+            alloc,
+        );
+        cfg.liveness = Liveness::Reached;
+        let lent = must_ok!(open(sim, cfg, alloc), "open store");
+
+        let shape = ContentId::of("bpg2 test shape", b"branch-entropy");
+        let ptr = bpg2_ptr_key(shape);
+        assert!(must_ok!(load_bpg2(&lent, &ptr, alloc), "empty bpg2").is_none());
+
+        let body_a = [0xA1; 32];
+        let br1 = [BranchEntropyEntry {
+            body: body_a,
+            br_inst: 5,
+            taken: 400,
+            not_taken: 400,
+            mispredicts: 80,
+        }];
+        let val1 = [ValueProfileEntry {
+            body: body_a,
+            param_idx: 1,
+            hot_value: 1,
+            hits: 900,
+            total: 1000,
+        }];
+
+        let (p1, r1) = must_ok!(save_bpg2(&lent, &ptr, &br1, &val1, alloc), "save bpg2 1")
+            .expect("some");
+        assert_eq!(p1, ptr);
+
+        let (loaded_r1, bytes1_ref) =
+            must_ok!(load_bpg2(&lent, &ptr, alloc), "load bpg2 1").expect("present");
+        assert_eq!(loaded_r1, r1);
+        let mut bytes1 = Vec::with_capacity_in(bytes1_ref.len(), alloc);
+        bytes1.extend_from_slice(bytes1_ref);
+        let (_, prof1) =
+            must_ok!(load_bpg2_profile(&lent, &ptr, alloc), "load bpg2 profile 1").expect("some");
+        let entry1 = prof1.branch_policy(body_a, 5).expect("branch entry");
+        assert_eq!(entry1.taken, 400);
+        assert!(entry1.should_if_convert(blaze_emit::opt::bolt::DEFAULT_IF_CONVERT_PERMILLE));
+        assert_eq!(prof1.hot_value_hints(body_a).len(), 1);
+
+        // Second run merges with 7/8 exponential decay: 400 * 7 / 8 + 100 = 450.
+        let br2 = [BranchEntropyEntry {
+            body: body_a,
+            br_inst: 5,
+            taken: 100,
+            not_taken: 100,
+            mispredicts: 10,
+        }];
+        let (_, r2) = must_ok!(save_bpg2(&lent, &ptr, &br2, &[], alloc), "save bpg2 2")
+            .expect("some");
+        assert_ne!(r2, r1);
+        let (_, prof2) =
+            must_ok!(load_bpg2_profile(&lent, &ptr, alloc), "load bpg2 profile 2").expect("some");
+        assert_eq!(prof2.branch_policy(body_a, 5).map(|e| e.taken), Some(450));
+
+        // Corrupt BPG2 bytes (bad magic, bad version, truncated, flipped BLAKE3) fail loudly.
+        let mut bad_magic = Vec::new_in(alloc);
+        bad_magic.extend_from_slice(bytes1.as_slice());
+        bad_magic[0] = b'Z';
+        assert!(matches!(
+            merge_bpg2_profiles(Some(bad_magic.as_slice()), &br1, &[], alloc),
+            Err(PgoStoreError::Bpg2(Bpg2Error::BadMagic))
+        ));
+
+        let mut bad_ver = Vec::new_in(alloc);
+        bad_ver.extend_from_slice(bytes1.as_slice());
+        bad_ver[4..8].copy_from_slice(&99u32.to_le_bytes());
+        assert!(matches!(
+            merge_bpg2_profiles(Some(bad_ver.as_slice()), &br1, &[], alloc),
+            Err(PgoStoreError::Bpg2(Bpg2Error::BadVersion(99)))
+        ));
+
+        let mut bad_digest = Vec::new_in(alloc);
+        bad_digest.extend_from_slice(bytes1.as_slice());
+        let last = bad_digest.len() - 1;
+        bad_digest[last] ^= 0xFF;
+        assert!(matches!(
+            merge_bpg2_profiles(Some(bad_digest.as_slice()), &br1, &[], alloc),
+            Err(PgoStoreError::Bpg2(Bpg2Error::BadDigest))
+        ));
+
+        // Corrupt BPG2 persisted directly in CAS MUST be refused loudly on load_bpg2 (Rule 3).
+        let corrupt_key = CasKey(ContentId::of("corrupt bpg2 test", bad_digest.as_slice()));
+        let tag = ReservedTag::Drive.tag();
+        must_ok!(lent.put(&corrupt_key, Namespace::LOCAL, tag, bad_digest.as_slice()), "put corrupt");
+        must_ok!(lent.point(tag, &ptr, &corrupt_key), "point corrupt");
+        assert!(matches!(
+            load_bpg2(&lent, &ptr, alloc),
+            Err(PgoStoreError::Bpg2(Bpg2Error::BadDigest))
+        ));
+    }
+
+    #[test]
+    fn stale_profile_resolution_in_pgo_store_preserves_edited_function_weights() {
+        let alloc = blaze_own::testing::heap().alloc();
+        let sym_foo = [0xA1; 32];
+        let body_foo_old = [0x11; 32];
+        let body_foo_edited = [0x12; 32];
+        let sym_bar = [0xB2; 32];
+        let shape_foo = [0x51; 32];
+        let shape_bar = [0x52; 32];
+        let shape_bar_edited = [0x59; 32];
+
+        with_brand(|brand| {
+            let ba = BrandedAlloc::new(alloc, brand);
+            let obs = [
+                BodyObservation {
+                    key: portable_body_key(body_foo_old, shape_foo),
+                    source: PgoSourceBucket::CiShard(0),
+                    count: 1000,
+                },
+                BodyObservation {
+                    key: portable_body_key(sym_bar, shape_bar),
+                    source: PgoSourceBucket::CiShard(0),
+                    count: 600,
+                },
+            ];
+            let Ok(pgo_raw) = PortablePgo::from_observations(&obs, &[], &[], &[], &ba) else {
+                panic!("pgo");
+            };
+            let pgo = LinearGuard::new(pgo_raw, |p: PortablePgo<'_>| p.free(&ba));
+            let Ok(bytes_raw) = encode_blzpgo(&pgo, &ba) else {
+                panic!("encode");
+            };
+            let blzpgo_bytes = LinearGuard::new(bytes_raw, |v: UnmanagedVec<'_, u8>| v.free(&ba));
+
+            // Stale `.blzpgo` projection:
+            // - body_foo_edited has unique CFG shape `shape_foo` -> StaleShapeExact (75% = 750).
+            // - sym_bar changed CFG shape to `shape_bar_edited` -> StaleSymbol (50% = 300).
+            let Ok((resolved, stats)) = project_blzpgo_body_weights_stale(
+                blzpgo_bytes.as_slice(),
+                &[
+                    StaleBodyQuery::new(portable_body_key(body_foo_edited, shape_foo), None),
+                    StaleBodyQuery::new(
+                        portable_body_key(sym_bar, shape_bar_edited),
+                        Some(sym_bar),
+                    ),
+                ],
+                SourceBucketWeights::EQUAL,
+                StaleMatchPolicy::DEFAULT,
+                alloc,
+            ) else {
+                panic!("stale project");
+            };
+            assert_eq!(stats.stale_shape_hits, 1);
+            assert_eq!(stats.stale_symbol_hits, 1);
+            assert_eq!(stats.exact_hits, 0);
+            assert_eq!(resolved.as_slice(), &[(body_foo_edited, 750), (sym_bar, 300)]);
+
+            // Merging `.blzpgo` into `BPG1` preserves BodyIdentity so `resolve_bpg1_with_stale`
+            // also hits StaleShapeExact after a 1-line edit!
+            let bpg1 = must_ok!(
+                merge_bpg1_with_blzpgo(
+                    None,
+                    blzpgo_bytes.as_slice(),
+                    SourceBucketWeights::EQUAL,
+                    alloc,
+                ),
+                "merge bpg1"
+            );
+            let (resolved_bpg1, bpg1_stats) = resolve_bpg1_with_stale(
+                bpg1.as_slice(),
+                &[BodyIdentity {
+                    body: BodyId(body_foo_edited),
+                    item_path_hash: sym_foo,
+                    cfg_shape_digest: shape_foo,
+                }],
+                StaleMatchPolicy::DEFAULT,
+                alloc,
+            )
+            .expect("resolve bpg1 stale");
+            assert_eq!(bpg1_stats.stale_shape_hits, 1);
+            let map = hot_symbols_in(resolved_bpg1.as_slice(), alloc).expect("hot_symbols_in");
+            assert_eq!(map.get(&body_foo_edited).copied(), Some(750));
         });
     }
 }

@@ -691,6 +691,37 @@ impl Thread {
     pub const fn local_index(&self, threads: UVec3) -> usize {
         ((self.local.z * threads.y + self.local.y) * threads.x + self.local.x) as usize
     }
+
+    /// The workgroup's position in the grid (`SV_GroupID`), statically typed as
+    /// workgroup-[`crate::spmd::Uniform`].
+    #[inline]
+    pub const fn workgroup_id_uniform(&self) -> crate::spmd::Uniform<UVec3> {
+        crate::spmd::Uniform::from_raw(self.group)
+    }
+
+    /// The subgroup/warp index within the workgroup, statically typed as
+    /// [`crate::spmd::SubgroupUniform`].
+    ///
+    /// Lowers to the hardware subgroup-ID built-in on device; on the CPU oracle, derives the
+    /// 32-lane subgroup index `self.local.x / 32`.
+    #[inline]
+    pub const fn subgroup_id_uniform(&self) -> crate::spmd::SubgroupUniform<u32> {
+        crate::spmd::SubgroupUniform::from_raw(self.local.x / 32)
+    }
+
+    /// The thread's global grid position (`SV_DispatchThreadID`), statically typed as per-lane
+    /// [`crate::spmd::Varying`].
+    #[inline]
+    pub const fn global_varying(&self) -> crate::spmd::Varying<UVec3> {
+        crate::spmd::Varying::from_raw(self.global)
+    }
+
+    /// The thread's workgroup-local position (`SV_GroupThreadID`), statically typed as per-lane
+    /// [`crate::spmd::Varying`].
+    #[inline]
+    pub const fn local_varying(&self) -> crate::spmd::Varying<UVec3> {
+        crate::spmd::Varying::from_raw(self.local)
+    }
 }
 
 impl Param for Thread {

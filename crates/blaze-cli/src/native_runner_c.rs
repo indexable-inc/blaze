@@ -433,6 +433,21 @@ fn set_up<'w>(
             (setting, SdkKey::LinuxHost(bytes), Some(pin))
         }
         TargetSdk::PinnedCross { env_override } => {
+            if env_override.is_none_or(|v| v.trim_end_matches('/').is_empty())
+                && blaze_proc_macro::clang_shelf::resolve_cross_sysroot_paths(home, target.as_str()).is_ok()
+            {
+                blaze_proc_macro::clang_shelf::ensure_cross_sysroot(
+                    blaze_proc_macro::clang_shelf::EnsureCrossSysrootOpts {
+                        home,
+                        target: target.as_str(),
+                        mode: shelf_mode,
+                        tls,
+                        heap,
+                    },
+                    None,
+                )
+                .map_err(|e| CTaskWhy::Setup { words: kept_display(scratch, None, &e) })?;
+            }
             let (path, sha256, source) = blaze_proc_macro::native_setting::resolve_verified_pinned_sysroot(
                 target.as_str(),
                 env_override,

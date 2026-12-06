@@ -48,24 +48,30 @@ use crate::{
 };
 
 /// Tuning options for [`eliminate_partial_redundancies_with_opts`].
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct PreOpts {
     /// Maximum iterative PRE rounds (allows nested dependent expressions like `(a + b) * c`
     /// to collapse across consecutive rounds).
     pub max_rounds: u32,
     /// Hard cap on distinct pure candidate expressions tracked per round.
     pub max_exprs: u32,
+    /// Hard cap on basic blocks eligible for PRE (`0` = unbounded; default `256`).
+    pub max_blocks: u32,
+    /// Whether to run [`crate::verify::verify_in`] on transformed output in release builds
+    /// (default `true`; callers with deferred outer verification such as `Staged::finalize`
+    /// can pass `false` in release). Debug builds always verify.
+    pub verify_output: bool,
 }
 
 impl Default for PreOpts {
     #[inline]
     fn default() -> Self {
-        Self { max_rounds: 4, max_exprs: 256 }
+        Self { max_rounds: 4, max_exprs: 256, max_blocks: 256, verify_output: true }
     }
 }
 
 /// Telemetry returned by [`eliminate_partial_redundancies`].
-#[derive(Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Clone, Copy, PartialEq, Eq, Default, Debug)]
 pub struct PreStats {
     /// Distinct pure expressions analyzed across all rounds.
     pub candidates_analyzed: u32,
@@ -414,14 +420,18 @@ pub fn eliminate_partial_redundancies_with_opts<A: Allocator + Copy>(
     opts: PreOpts,
     alloc: A,
 ) -> Result<(Func<A>, PreStats), SimplifyError> {
+    if view.blocks() < 3 || (opts.max_blocks > 0 && view.blocks() > to_idx(opts.max_blocks)) {
+        return Ok((view.to_func_in(alloc), PreStats::default()));
+    }
     let max_rounds = opts.max_rounds.max(1);
     let max_exprs = to_idx(opts.max_exprs.max(1));
+    let verify_output = opts.verify_output || cfg!(debug_assertions);
 
     let mut cur = view.to_func_in(alloc);
     let mut total = PreStats::default();
 
     for _ in 0..max_rounds {
-        let (next, round_stats, changed) = pre_round(cur.view(), max_exprs, alloc)?;
+        let (next, round_stats, changed) = pre_round(cur.view(), max_exprs, verify_output, alloc)?;
         total.rounds_run = total.rounds_run.saturating_add(1);
         total.candidates_analyzed =
             total.candidates_analyzed.saturating_add(round_stats.candidates_analyzed);
@@ -599,6 +609,7 @@ fn bit_set(bits: &mut [u64], words_per_node: usize, node: usize, expr: usize) {
 fn pre_round<A: Allocator + Copy>(
     view: View<'_>,
     max_exprs: usize,
+    verify_output: bool,
     alloc: A,
 ) -> Result<(Func<A>, PreStats, bool), SimplifyError> {
     let blocks = view.blocks();
@@ -631,6 +642,11 @@ fn pre_round<A: Allocator + Copy>(
         let b_u32 = u32_of(b);
         if !cfg.is_reachable(b_u32) {
             set_at(&mut targets_only, b, false);
+            let mut unreach_edges: Vec<RawEdge, A> = Vec::new_in(alloc);
+            collect_block_edges(&view, b_u32, &mut unreach_edges);
+            for edge in &unreach_edges {
+                set_at(&mut targets_only, to_idx(edge.dst), false);
+            }
             continue;
         }
         let kind = BlockKind::from_byte(at(view.block_kinds, b, 0));
@@ -641,9 +657,11 @@ fn pre_round<A: Allocator + Copy>(
         collect_block_edges(&view, b_u32, &mut raw_edges);
         let added = u32_of(raw_edges.len().saturating_sub(before));
         set_at(&mut out_edge_count, b, added);
+        let term_op = view.op(view.terminator(Block(b_u32)));
+        let term_rewritable = matches!(term_op, Op::Jump | Op::Br | Op::Switch);
         for edge in raw_edges.get(before..).unwrap_or(&[]) {
             let dst_i = to_idx(edge.dst);
-            if !edge.has_args {
+            if !edge.has_args || !term_rewritable {
                 set_at(&mut targets_only, dst_i, false);
             }
             if let Some(c) = in_edge_count.get_mut(dst_i) {
@@ -1869,8 +1887,11 @@ fn pre_round<A: Allocator + Copy>(
 
     apply_val_fixups(&mut func, &val_map, &val_fixups, "an unresolved PRE value fixup")?;
 
-    // 11. Verify the transformed LIR function before returning!
-    verify::verify_in(func.view(), alloc).map_err(SimplifyError::Verify)?;
+    // 11. Verify the transformed LIR function before returning (always in debug; opt-out in
+    //     release when caller defers verification to `Staged::finalize`).
+    if verify_output {
+        verify::verify_in(func.view(), alloc).map_err(SimplifyError::Verify)?;
+    }
 
     let stats = PreStats {
         candidates_analyzed: u32_of(num_exprs),
@@ -2201,6 +2222,7 @@ mod tests {
         b.set_signature(sig);
         let entry = b.create_block(BlockKind::Normal);
         let next = b.create_block(BlockKind::Normal);
+        let exit = b.create_block(BlockKind::Normal);
 
         b.begin(entry);
         let x = b.param(Ty::I64);
@@ -2215,7 +2237,11 @@ mod tests {
         let s2 = b.binary(Op::Add, Flags::NONE, y, x);
         let k2 = b.binary(Op::Xor, Flags::NONE, z, s2);
         let out = b.binary(Op::Add, Flags::NONE, p, k2);
-        b.ret(&[out]);
+        b.jump((exit, &[out]));
+
+        b.begin(exit);
+        let ret_val = b.param(Ty::I64);
+        b.ret(&[ret_val]);
 
         let orig = b.finish_checked().unwrap();
         let (opt, stats) = eliminate_partial_redundancies(orig.view(), alloc).unwrap();

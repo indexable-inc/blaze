@@ -53,8 +53,8 @@ use blaze_own::{BrandedAlloc, DropWith, LinearGuard, UnmanagedVec};
 
 use crate::body::BodyId;
 use crate::pgo::{
-    BodyWeight, IndirectSiteEntry, IndirectTargetCount, MAX_INDIRECT_TARGETS, PgoSiteTable,
-    PgoTier, SiteEntry,
+    BodyIdentity, BodyWeight, IndirectSiteEntry, IndirectTargetCount, MAX_INDIRECT_TARGETS,
+    PgoSiteTable, PgoTier, SiteEntry,
 };
 
 /// Magic bytes for the portable join-semilattice `.blzpgo` format (`BLZPGO01`).
@@ -976,6 +976,205 @@ impl SourceBucketWeights {
     }
 }
 
+/// Confidence tier assigned by the 2-tier Wax/BOLT-style stale-profile matcher.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
+#[repr(u8)]
+pub enum MatchConfidence {
+    /// Tier 1: exact `(item_body_digest, cfg_shape_digest)` (or exact `BodyId`) match — 100% weight.
+    Exact = 0,
+    /// Tier 2a: stale body digest after an edit, matched by stable item identity + exact
+    /// `cfg_shape_digest` (or unambiguous unique `cfg_shape_digest`) — decayed weight (default 75%).
+    StaleShapeExact = 1,
+    /// Tier 2b: stale body digest / CFG shape, matched by stable item/symbol identity alone
+    /// with bounded decay (default 50%).
+    StaleSymbol = 2,
+}
+
+/// Deterministic integer permille confidence-decay policy for 2-tier stale-profile matching.
+///
+/// - Tier 1 ([`MatchConfidence::Exact`]): `1000‰` (100%).
+/// - Tier 2a ([`MatchConfidence::StaleShapeExact`]): `stale_shape_permille` (default `750‰` = 75%).
+/// - Tier 2b ([`MatchConfidence::StaleSymbol`]): `stale_symbol_permille` (default `500‰` = 50%).
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub struct StaleMatchPolicy {
+    /// Weight multiplier in permille (`0..=1000`) retained on Tier 2a exact-CFG-shape hits.
+    pub stale_shape_permille: u32,
+    /// Weight multiplier in permille (`0..=1000`) retained on Tier 2b symbol-only hits.
+    pub stale_symbol_permille: u32,
+    /// When `true`, Tier 2a may match an unambiguous unique `cfg_shape_digest` in the profile
+    /// when no prior symbol-to-key mapping is known; ambiguous shapes (2+ bodies) are never
+    /// guessed (Rule 3).
+    pub allow_unique_shape_fallback: bool,
+}
+
+impl StaleMatchPolicy {
+    /// Default Wax/BOLT-style confidence decay: 100% exact, 75% stale-shape-exact, 50% stale-symbol.
+    pub const DEFAULT: Self = Self {
+        stale_shape_permille: 750,
+        stale_symbol_permille: 500,
+        allow_unique_shape_fallback: true,
+    };
+
+    /// Strict exact-only matching (disables Tier 2 stale fallbacks).
+    pub const STRICT: Self = Self {
+        stale_shape_permille: 0,
+        stale_symbol_permille: 0,
+        allow_unique_shape_fallback: false,
+    };
+
+    /// Permille weight multiplier (`0..=1000`) for `confidence`.
+    #[inline]
+    pub const fn permille(self, confidence: MatchConfidence) -> u32 {
+        match confidence {
+            MatchConfidence::Exact => 1_000,
+            MatchConfidence::StaleShapeExact => {
+                if self.stale_shape_permille > 1_000 {
+                    1_000
+                } else {
+                    self.stale_shape_permille
+                }
+            }
+            MatchConfidence::StaleSymbol => {
+                if self.stale_symbol_permille > 1_000 {
+                    1_000
+                } else {
+                    self.stale_symbol_permille
+                }
+            }
+        }
+    }
+
+    /// Deterministic integer confidence decay (`weight * permille / 1000`), preserving a minimum
+    /// weight of `1` whenever `weight > 0` and `permille > 0`.
+    #[inline]
+    pub fn decay_weight(self, weight: u64, confidence: MatchConfidence) -> u64 {
+        if weight == 0 {
+            return 0;
+        }
+        let pm = self.permille(confidence);
+        if pm == 0 {
+            return 0;
+        }
+        if pm >= 1_000 {
+            return weight;
+        }
+        let scaled = u128::from(weight).saturating_mul(u128::from(pm)) / 1_000u128;
+        u64::try_from(scaled).unwrap_or(u64::MAX).max(1)
+    }
+}
+
+impl Default for StaleMatchPolicy {
+    #[inline]
+    fn default() -> Self {
+        Self::DEFAULT
+    }
+}
+
+/// Causal lookup telemetry for 2-tier stale-profile matching (Rule 23).
+#[derive(Clone, Copy, Default, PartialEq, Eq, Hash, Debug)]
+pub struct StaleMatchStats {
+    /// Tier 1 exact `(item_body_digest, cfg_shape_digest)` (or exact `BodyId`) hits.
+    pub exact_hits: u64,
+    /// Tier 2a stale hits where body digest changed but `cfg_shape_digest` matched.
+    pub stale_shape_hits: u64,
+    /// Tier 2b stale hits where only stable item/symbol identity matched.
+    pub stale_symbol_hits: u64,
+    /// Queries that matched no exact or stale entry.
+    pub misses: u64,
+}
+
+impl StaleMatchStats {
+    pub const ZERO: Self = Self {
+        exact_hits: 0,
+        stale_shape_hits: 0,
+        stale_symbol_hits: 0,
+        misses: 0,
+    };
+
+    #[inline]
+    pub fn record_hit(&mut self, confidence: MatchConfidence) {
+        match confidence {
+            MatchConfidence::Exact => {
+                self.exact_hits = self.exact_hits.saturating_add(1);
+            }
+            MatchConfidence::StaleShapeExact => {
+                self.stale_shape_hits = self.stale_shape_hits.saturating_add(1);
+            }
+            MatchConfidence::StaleSymbol => {
+                self.stale_symbol_hits = self.stale_symbol_hits.saturating_add(1);
+            }
+        }
+    }
+
+    #[inline]
+    pub fn record_miss(&mut self) {
+        self.misses = self.misses.saturating_add(1);
+    }
+
+    #[inline]
+    pub const fn total_hits(&self) -> u64 {
+        self.exact_hits
+            .saturating_add(self.stale_shape_hits)
+            .saturating_add(self.stale_symbol_hits)
+    }
+
+    #[inline]
+    pub const fn total_stale_hits(&self) -> u64 {
+        self.stale_shape_hits.saturating_add(self.stale_symbol_hits)
+    }
+
+    #[inline]
+    pub const fn total_queries(&self) -> u64 {
+        self.total_hits().saturating_add(self.misses)
+    }
+
+    #[inline]
+    pub fn merge(&mut self, other: Self) {
+        self.exact_hits = self.exact_hits.saturating_add(other.exact_hits);
+        self.stale_shape_hits = self.stale_shape_hits.saturating_add(other.stale_shape_hits);
+        self.stale_symbol_hits = self.stale_symbol_hits.saturating_add(other.stale_symbol_hits);
+        self.misses = self.misses.saturating_add(other.misses);
+    }
+}
+
+/// Query describing one current-build function for 2-tier stale-profile matching.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub struct StaleBodyQuery {
+    /// Current function's exact `(item_body_digest, cfg_shape_digest)`.
+    pub key: PortableBodyKey,
+    /// Stable item identity hash (`item_path_hash` / symbol digest) surviving body edits.
+    pub item_path_hash: Option<[u8; 32]>,
+}
+
+impl StaleBodyQuery {
+    #[inline]
+    pub const fn new(key: PortableBodyKey, item_path_hash: Option<[u8; 32]>) -> Self {
+        Self { key, item_path_hash }
+    }
+}
+
+/// Matched body weight and confidence tier returned by 2-tier stale-profile lookup.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub struct StaleBodyMatch {
+    /// Historical profile key that matched (`query.key` on Tier 1 exact hits).
+    pub matched_key: PortableBodyKey,
+    /// Un-decayed projected weight stored in the profile.
+    pub raw_weight: u64,
+    /// Effective weight after applying [`StaleMatchPolicy`] confidence decay.
+    pub decayed_weight: u64,
+    /// Confidence tier that produced this match.
+    pub confidence: MatchConfidence,
+}
+
+/// Matched conditional branch weights and confidence tier returned by 2-tier stale-profile lookup.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub struct StaleBranchMatch {
+    pub matched_key: PortableBodyKey,
+    pub taken: u64,
+    pub not_taken: u64,
+    pub confidence: MatchConfidence,
+}
+
 /// Aggregated per-body weight summed across all distinct [`PgoSourceBucket`]s.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct ProjectedBodyWeight {
@@ -1074,6 +1273,209 @@ impl<'id> ProjectedPortableWeights<'id> {
         Some((row.taken, row.not_taken))
     }
 
+    /// Deterministic, zero-allocation 2-tier Wax/BOLT-style stale-profile body lookup:
+    /// - **Tier 1 (`Exact`):** exact `(item_body_digest, cfg_shape_digest)` -> 100% weight.
+    /// - **Tier 2a (`StaleShapeExact`):** matching `cfg_shape_digest` with stable `item_path_hash`
+    ///   (or unambiguous unique `cfg_shape_digest` when `allow_unique_shape_fallback`) -> decayed weight.
+    /// - **Tier 2b (`StaleSymbol`):** matching stable `item_path_hash` / symbol alone -> bounded decay.
+    #[inline]
+    pub fn match_body(
+        &self,
+        query: StaleBodyQuery,
+        policy: StaleMatchPolicy,
+        stats: &mut StaleMatchStats,
+    ) -> Option<StaleBodyMatch> {
+        self.match_body_with_symbol_map(query, |_| None, policy, stats)
+    }
+
+    /// Deterministic, zero-allocation 2-tier stale-profile body lookup with an optional caller-supplied
+    /// historical `PortableBodyKey -> item_path_hash` mapping for disambiguating functions that
+    /// share an identical `cfg_shape_digest`.
+    pub fn match_body_with_symbol_map(
+        &self,
+        query: StaleBodyQuery,
+        symbol_of_key: impl Fn(PortableBodyKey) -> Option<[u8; 32]>,
+        policy: StaleMatchPolicy,
+        stats: &mut StaleMatchStats,
+    ) -> Option<StaleBodyMatch> {
+        let bodies = self.bodies.as_slice();
+
+        // Tier 1: exact `(item_body_digest, cfg_shape_digest)` ALWAYS wins (O(log N), 100%).
+        if let Ok(idx) = bodies.binary_search_by_key(&query.key, |b| b.key)
+            && let Some(row) = bodies.get(idx)
+            && row.weight > 0
+        {
+            stats.record_hit(MatchConfidence::Exact);
+            return Some(StaleBodyMatch {
+                matched_key: row.key,
+                raw_weight: row.weight,
+                decayed_weight: policy.decay_weight(row.weight, MatchConfidence::Exact),
+                confidence: MatchConfidence::Exact,
+            });
+        }
+
+        let target_sym = query.item_path_hash.filter(|&s| s != [0u8; 32]);
+        let has_cfg = query.key.cfg_shape_digest != [0u8; 32];
+
+        // Tier 2a: exact CFG shape fallback (default 75% confidence decay).
+        if policy.stale_shape_permille > 0 && has_cfg {
+            // 2a-1: Prefer `(stable item_path_hash, exact cfg_shape_digest)`.
+            if let Some(sym) = target_sym {
+                let mut best: Option<ProjectedBodyWeight> = None;
+                for &row in bodies {
+                    if row.weight == 0 || row.key.cfg_shape_digest != query.key.cfg_shape_digest {
+                        continue;
+                    }
+                    let same_sym =
+                        row.key.item_body_digest == sym || symbol_of_key(row.key) == Some(sym);
+                    if !same_sym {
+                        continue;
+                    }
+                    let replace = match best {
+                        None => true,
+                        Some(prev) => {
+                            row.weight > prev.weight
+                                || (row.weight == prev.weight && row.key < prev.key)
+                        }
+                    };
+                    if replace {
+                        best = Some(row);
+                    }
+                }
+                if let Some(row) = best {
+                    stats.record_hit(MatchConfidence::StaleShapeExact);
+                    return Some(StaleBodyMatch {
+                        matched_key: row.key,
+                        raw_weight: row.weight,
+                        decayed_weight: policy
+                            .decay_weight(row.weight, MatchConfidence::StaleShapeExact),
+                        confidence: MatchConfidence::StaleShapeExact,
+                    });
+                }
+            }
+
+            // 2a-2: Unambiguous unique `cfg_shape_digest` fallback (never guesses on 2+ matches
+            // and never crosses a conflicting known `symbol_of_key`).
+            if policy.allow_unique_shape_fallback {
+                let mut unique: Option<ProjectedBodyWeight> = None;
+                let mut count: usize = 0;
+                for &row in bodies {
+                    if row.weight == 0 || row.key.cfg_shape_digest != query.key.cfg_shape_digest {
+                        continue;
+                    }
+                    if let (Some(want), Some(have)) = (target_sym, symbol_of_key(row.key))
+                        && have != want
+                    {
+                        continue;
+                    }
+                    count = count.saturating_add(1);
+                    if count == 1 {
+                        unique = Some(row);
+                    } else {
+                        unique = None;
+                        break;
+                    }
+                }
+                if count == 1
+                    && let Some(row) = unique
+                {
+                    stats.record_hit(MatchConfidence::StaleShapeExact);
+                    return Some(StaleBodyMatch {
+                        matched_key: row.key,
+                        raw_weight: row.weight,
+                        decayed_weight: policy
+                            .decay_weight(row.weight, MatchConfidence::StaleShapeExact),
+                        confidence: MatchConfidence::StaleShapeExact,
+                    });
+                }
+            }
+        }
+
+        // Tier 2b: symbol-only fallback with stronger bounded decay (default 50%).
+        if policy.stale_symbol_permille > 0 {
+            let sym_fallback = target_sym.unwrap_or(query.key.item_body_digest);
+            if sym_fallback != [0u8; 32] {
+                let mut best: Option<ProjectedBodyWeight> = None;
+                for &row in bodies {
+                    if row.weight == 0 {
+                        continue;
+                    }
+                    let same_sym = row.key.item_body_digest == sym_fallback
+                        || symbol_of_key(row.key) == Some(sym_fallback);
+                    if !same_sym {
+                        continue;
+                    }
+                    let replace = match best {
+                        None => true,
+                        Some(prev) => {
+                            row.weight > prev.weight
+                                || (row.weight == prev.weight && row.key < prev.key)
+                        }
+                    };
+                    if replace {
+                        best = Some(row);
+                    }
+                }
+                if let Some(row) = best {
+                    stats.record_hit(MatchConfidence::StaleSymbol);
+                    return Some(StaleBodyMatch {
+                        matched_key: row.key,
+                        raw_weight: row.weight,
+                        decayed_weight: policy
+                            .decay_weight(row.weight, MatchConfidence::StaleSymbol),
+                        confidence: MatchConfidence::StaleSymbol,
+                    });
+                }
+            }
+        }
+
+        stats.record_miss();
+        None
+    }
+
+    /// 2-tier stale-profile branch lookup for `(query, block_ordinal)`: matches on Tier 1 `Exact`
+    /// (100%) or Tier 2a `StaleShapeExact` (decayed, safe because identical CFG shape preserves
+    /// `block_ordinal` 1:1), and refuses to guess block ordinals on `StaleSymbol`.
+    pub fn match_branch_with_symbol_map(
+        &self,
+        query: StaleBodyQuery,
+        block_ordinal: u32,
+        symbol_of_key: impl Fn(PortableBodyKey) -> Option<[u8; 32]>,
+        policy: StaleMatchPolicy,
+        stats: &mut StaleMatchStats,
+    ) -> Option<StaleBranchMatch> {
+        let exact_key = PortableBranchKey { body: query.key, block_ordinal };
+        if let Some((taken, not_taken)) = self.branch_weight(exact_key) {
+            stats.record_hit(MatchConfidence::Exact);
+            return Some(StaleBranchMatch {
+                matched_key: query.key,
+                taken,
+                not_taken,
+                confidence: MatchConfidence::Exact,
+            });
+        }
+        if policy.stale_shape_permille > 0 {
+            let mut body_stats = StaleMatchStats::ZERO;
+            let shape_only_policy = StaleMatchPolicy { stale_symbol_permille: 0, ..policy };
+            if let Some(m) =
+                self.match_body_with_symbol_map(query, symbol_of_key, shape_only_policy, &mut body_stats)
+                && m.confidence == MatchConfidence::StaleShapeExact
+                && let Some((taken, not_taken)) =
+                    self.branch_weight(PortableBranchKey { body: m.matched_key, block_ordinal })
+            {
+                stats.record_hit(MatchConfidence::StaleShapeExact);
+                return Some(StaleBranchMatch {
+                    matched_key: m.matched_key,
+                    taken: policy.decay_weight(taken, MatchConfidence::StaleShapeExact),
+                    not_taken: policy.decay_weight(not_taken, MatchConfidence::StaleShapeExact),
+                    confidence: MatchConfidence::StaleShapeExact,
+                });
+            }
+        }
+        stats.record_miss();
+        None
+    }
+
     /// Coarse [`PgoTier`] of `key`, matching [`PgoSiteTable::tier_of`] thresholds (Rule 30).
     #[inline]
     pub fn tier_of(&self, key: PortableBodyKey) -> PgoTier {
@@ -1146,6 +1548,122 @@ impl<'id> ProjectedPortableWeights<'id> {
             default_weight,
             alloc,
         )
+    }
+
+    /// Bridges these portable projected weights into a local [`PgoSiteTable`] using 2-tier
+    /// Wax/BOLT-style stale-profile matching against current-build `(BodyId, StaleBodyQuery)`
+    /// targets, returning both the resolved table (with persisted [`BodyIdentity`] metadata) and
+    /// causal [`StaleMatchStats`] (Rule 23).
+    pub fn to_pgo_site_table_with_stale<A: Allocator + Copy>(
+        &self,
+        targets: &[(BodyId, StaleBodyQuery)],
+        symbol_of_key: impl Fn(PortableBodyKey) -> Option<[u8; 32]>,
+        policy: StaleMatchPolicy,
+        default_weight: u64,
+        alloc: A,
+    ) -> (PgoSiteTable<A>, StaleMatchStats) {
+        let mut stats = StaleMatchStats::ZERO;
+        let mut raw_bodies = OwnVec::with_capacity_in(targets.len(), alloc);
+        let mut raw_identities = OwnVec::with_capacity_in(targets.len(), alloc);
+        let mut matched_targets: OwnVec<(BodyId, StaleBodyMatch), A> =
+            OwnVec::with_capacity_in(targets.len(), alloc);
+        let mut old_to_new: OwnVec<(PortableBodyKey, BodyId), A> =
+            OwnVec::with_capacity_in(targets.len(), alloc);
+
+        for &(body, query) in targets {
+            let sym = query.item_path_hash.unwrap_or(query.key.item_body_digest);
+            let identity = BodyIdentity {
+                body,
+                item_path_hash: sym,
+                cfg_shape_digest: query.key.cfg_shape_digest,
+            };
+            if identity.is_valid() {
+                raw_identities.push(identity);
+            }
+            if let Some(m) = self.match_body_with_symbol_map(query, &symbol_of_key, policy, &mut stats)
+                && m.decayed_weight > 0
+            {
+                raw_bodies.push(BodyWeight { body, weight: m.decayed_weight });
+                matched_targets.push((body, m));
+                old_to_new.push((m.matched_key, body));
+            }
+        }
+
+        old_to_new.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+
+        let calls_slice = self.calls.as_slice();
+        let indirects_slice = self.indirects.as_slice();
+        let mut raw_sites = OwnVec::new_in(alloc);
+        let mut raw_indirect = OwnVec::new_in(alloc);
+
+        for &(body, m) in matched_targets.as_slice() {
+            // Only remap site/indirect ordinals when CFG shape is unchanged (`Exact` or
+            // `StaleShapeExact`); a `StaleSymbol` match may have shifted instruction/site ordinals.
+            if !matches!(m.confidence, MatchConfidence::Exact | MatchConfidence::StaleShapeExact) {
+                continue;
+            }
+            let c_start = calls_slice.partition_point(|c| c.key.caller < m.matched_key);
+            if let Some(tail) = calls_slice.get(c_start..) {
+                for c in tail {
+                    if c.key.caller != m.matched_key {
+                        break;
+                    }
+                    let w = policy.decay_weight(c.weight, m.confidence);
+                    if w > 0 {
+                        raw_sites.push(SiteEntry {
+                            caller: body,
+                            site_inst: c.key.site_ordinal,
+                            weight: w,
+                        });
+                    }
+                }
+            }
+
+            let i_start = indirects_slice.partition_point(|ind| ind.key.caller < m.matched_key);
+            if let Some(tail) = indirects_slice.get(i_start..) {
+                for ind in tail {
+                    if ind.key.caller != m.matched_key {
+                        break;
+                    }
+                    let target = match old_to_new
+                        .as_slice()
+                        .binary_search_by_key(&ind.key.target, |row| row.0)
+                    {
+                        Ok(idx) => old_to_new.as_slice().get(idx).map_or(
+                            BodyId(ind.key.target.item_body_digest),
+                            |row| row.1,
+                        ),
+                        Err(_) => BodyId(ind.key.target.item_body_digest),
+                    };
+                    let w = policy.decay_weight(ind.weight, m.confidence);
+                    if w > 0 {
+                        let mut entry = IndirectSiteEntry {
+                            caller: body,
+                            site_inst: ind.key.site_ordinal,
+                            top_targets: [
+                                IndirectTargetCount { target, count: w },
+                                IndirectTargetCount::EMPTY,
+                            ],
+                            total_count: w,
+                        };
+                        if MAX_INDIRECT_TARGETS >= 2 {
+                            entry.normalize();
+                        }
+                        raw_indirect.push(entry);
+                    }
+                }
+            }
+        }
+
+        let table = PgoSiteTable::new_with_identities_in(
+            raw_sites.as_slice(),
+            raw_bodies.as_slice(),
+            raw_indirect.as_slice(),
+            raw_identities.as_slice(),
+            default_weight,
+            alloc,
+        );
+        (table, stats)
     }
 
     /// Consumes these projected weights, freeing all four vectors in `alloc`.
@@ -1798,12 +2316,12 @@ mod tests {
 
     use super::{
         BODY_OBS_WIRE_SIZE, BodyObservation, BranchObservation, CallSiteObservation,
-        IndirectObservation, MAX_PORTABLE_BODY_OBS, PORTABLE_PGO_HEADER_SIZE, PORTABLE_PGO_MAGIC,
-        PORTABLE_PGO_TRAILER_DOMAIN, PORTABLE_PGO_TRAILER_SIZE, PORTABLE_PGO_VERSION,
-        PgoSourceBucket, PortableBodyKey, PortableBranchKey, PortableCallSiteKey,
-        PortableIndirectKey, PortablePgo, PortablePgoError, PortablePgoPlant, SourceBucketWeights,
-        decode_blzpgo, decode_blzpgo_planted, encode_blzpgo, project_verified_weights,
-        project_weights,
+        IndirectObservation, MAX_PORTABLE_BODY_OBS, MatchConfidence, PORTABLE_PGO_HEADER_SIZE,
+        PORTABLE_PGO_MAGIC, PORTABLE_PGO_TRAILER_DOMAIN, PORTABLE_PGO_TRAILER_SIZE,
+        PORTABLE_PGO_VERSION, PgoSourceBucket, PortableBodyKey, PortableBranchKey,
+        PortableCallSiteKey, PortableIndirectKey, PortablePgo, PortablePgoError, PortablePgoPlant,
+        SourceBucketWeights, StaleBodyQuery, StaleMatchPolicy, StaleMatchStats, decode_blzpgo,
+        decode_blzpgo_planted, encode_blzpgo, project_verified_weights, project_weights,
     };
     use crate::body::BodyId;
     use crate::pgo::PgoTier;
@@ -2336,5 +2854,321 @@ mod tests {
             assert!(verified.is_empty());
         });
         counting.assert_empty();
+    }
+
+    #[test]
+    fn portable_pgo_two_tier_stale_matching_and_exact_precedence() {
+        let counting = Counting::new(TestHeap);
+        with_brand(|brand| {
+            let alloc = BrandedAlloc::new(&counting, brand);
+            let sym_foo = [0x11; 32];
+            let sym_bar = [0x22; 32];
+            let sym_baz = [0x33; 32];
+
+            // Historical profile recorded before a 1-line edit:
+            // - foo_old: body digest 1, unique CFG shape 10, weight 1000
+            // - bar_v1:  body digest 2, shared CFG shape 20, weight 4000 (very hot stale)
+            // - bar_v2:  body digest 3, shared CFG shape 20, weight 200  (exact current)
+            // - baz_old: body digest 4, CFG shape 30, weight 800
+            let foo_old = body_key(1, 10);
+            let foo_edited = body_key(101, 10); // 1-line edit: body changed, CFG shape preserved!
+            let bar_stale_hot = body_key(2, 20);
+            let bar_exact = body_key(3, 20);
+            let baz_old = body_key(4, 30);
+            let baz_cfg_changed = body_key(104, 99); // CFG edited: only symbol matches!
+            let unknown_fn = body_key(200, 20); // shares CFG shape 20 with two entries (ambiguous)
+
+            let pgo = LinearGuard::new(
+                must_ok(
+                    PortablePgo::from_observations(
+                        &[
+                            BodyObservation {
+                                key: foo_old,
+                                source: PgoSourceBucket::CiShard(0),
+                                count: 1000,
+                            },
+                            BodyObservation {
+                                key: bar_stale_hot,
+                                source: PgoSourceBucket::CiShard(0),
+                                count: 4000,
+                            },
+                            BodyObservation {
+                                key: bar_exact,
+                                source: PgoSourceBucket::CiShard(0),
+                                count: 200,
+                            },
+                            BodyObservation {
+                                key: baz_old,
+                                source: PgoSourceBucket::CiShard(0),
+                                count: 800,
+                            },
+                        ],
+                        &[CallSiteObservation {
+                            key: PortableCallSiteKey {
+                                caller: foo_old,
+                                site_ordinal: 7,
+                                callee: bar_exact,
+                            },
+                            source: PgoSourceBucket::CiShard(0),
+                            count: 600,
+                        }],
+                        &[IndirectObservation {
+                            key: PortableIndirectKey {
+                                caller: foo_old,
+                                site_ordinal: 12,
+                                target: bar_exact,
+                            },
+                            source: PgoSourceBucket::CiShard(0),
+                            count: 400,
+                        }],
+                        &[BranchObservation {
+                            key: PortableBranchKey { body: foo_old, block_ordinal: 3 },
+                            source: PgoSourceBucket::CiShard(0),
+                            taken: 800,
+                            not_taken: 200,
+                        }],
+                        &alloc,
+                    ),
+                    "build stale test profile",
+                ),
+                |p| p.free(&alloc),
+            );
+            let proj = LinearGuard::new(
+                must_ok(project_weights(&pgo, SourceBucketWeights::EQUAL, &alloc), "project"),
+                |w| w.free(&alloc),
+            );
+
+            let symbol_of_key = |k: PortableBodyKey| -> Option<[u8; 32]> {
+                if k == foo_old {
+                    Some(sym_foo)
+                } else if k == bar_stale_hot || k == bar_exact {
+                    Some(sym_bar)
+                } else if k == baz_old {
+                    Some(sym_baz)
+                } else {
+                    None
+                }
+            };
+
+            let mut stats = StaleMatchStats::ZERO;
+
+            // (a) Edited body with identical CFG shape -> Tier 2a StaleShapeExact (75% of 1000 = 750).
+            let foo_m = proj
+                .match_body_with_symbol_map(
+                    StaleBodyQuery::new(foo_edited, Some(sym_foo)),
+                    symbol_of_key,
+                    StaleMatchPolicy::DEFAULT,
+                    &mut stats,
+                )
+                .expect("edited foo must hit stale shape");
+            assert_eq!(foo_m.confidence, MatchConfidence::StaleShapeExact);
+            assert!(foo_m.matched_key == foo_old);
+            assert_eq!(foo_m.raw_weight, 1000);
+            assert_eq!(foo_m.decayed_weight, 750);
+
+            // (b) Exact match ALWAYS wins over a 20x hotter stale match of the same symbol + shape.
+            let bar_m = proj
+                .match_body_with_symbol_map(
+                    StaleBodyQuery::new(bar_exact, Some(sym_bar)),
+                    symbol_of_key,
+                    StaleMatchPolicy::DEFAULT,
+                    &mut stats,
+                )
+                .expect("exact bar must hit");
+            assert_eq!(bar_m.confidence, MatchConfidence::Exact);
+            assert!(bar_m.matched_key == bar_exact);
+            assert_eq!(bar_m.decayed_weight, 200);
+
+            // (c) Changed CFG shape + matching symbol -> Tier 2b StaleSymbol (50% of 800 = 400).
+            let baz_m = proj
+                .match_body_with_symbol_map(
+                    StaleBodyQuery::new(baz_cfg_changed, Some(sym_baz)),
+                    symbol_of_key,
+                    StaleMatchPolicy::DEFAULT,
+                    &mut stats,
+                )
+                .expect("cfg-changed baz must hit stale symbol");
+            assert_eq!(baz_m.confidence, MatchConfidence::StaleSymbol);
+            assert!(baz_m.matched_key == baz_old);
+            assert_eq!(baz_m.decayed_weight, 400);
+
+            // (d) Unknown function sharing ambiguous shape with 2 entries MUST miss (never guess).
+            let miss = proj.match_body_with_symbol_map(
+                StaleBodyQuery::new(unknown_fn, None),
+                symbol_of_key,
+                StaleMatchPolicy::DEFAULT,
+                &mut stats,
+            );
+            assert!(miss.is_none());
+
+            // Causal Rule 23 counters.
+            assert_eq!(stats.exact_hits, 1);
+            assert_eq!(stats.stale_shape_hits, 1);
+            assert_eq!(stats.stale_symbol_hits, 1);
+            assert_eq!(stats.misses, 1);
+            assert_eq!(stats.total_hits(), 3);
+            assert_eq!(stats.total_queries(), 4);
+
+            // Branch lookup: StaleShapeExact preserves block_ordinal with 75% decay;
+            // StaleSymbol refuses to guess block_ordinal.
+            let mut br_stats = StaleMatchStats::ZERO;
+            let br_hit = proj
+                .match_branch_with_symbol_map(
+                    StaleBodyQuery::new(foo_edited, Some(sym_foo)),
+                    3,
+                    symbol_of_key,
+                    StaleMatchPolicy::DEFAULT,
+                    &mut br_stats,
+                )
+                .expect("stale shape branch hit");
+            assert_eq!(br_hit.confidence, MatchConfidence::StaleShapeExact);
+            assert_eq!((br_hit.taken, br_hit.not_taken), (600, 150));
+            assert_eq!(br_stats.stale_shape_hits, 1);
+
+            // Bridge into PgoSiteTable with stale remapping.
+            let new_foo_id = BodyId(foo_edited.item_body_digest);
+            let bar_id = BodyId(bar_exact.item_body_digest);
+            let new_baz_id = BodyId(baz_cfg_changed.item_body_digest);
+            let (site_table, tbl_stats) = proj.to_pgo_site_table_with_stale(
+                &[
+                    (new_foo_id, StaleBodyQuery::new(foo_edited, Some(sym_foo))),
+                    (bar_id, StaleBodyQuery::new(bar_exact, Some(sym_bar))),
+                    (new_baz_id, StaleBodyQuery::new(baz_cfg_changed, Some(sym_baz))),
+                ],
+                symbol_of_key,
+                StaleMatchPolicy::DEFAULT,
+                1,
+                TestHeap,
+            );
+            assert_eq!(tbl_stats.exact_hits, 1);
+            assert_eq!(tbl_stats.stale_shape_hits, 1);
+            assert_eq!(tbl_stats.stale_symbol_hits, 1);
+            assert_eq!(site_table.body_weight(new_foo_id), 750);
+            assert_eq!(site_table.body_weight(bar_id), 200);
+            assert_eq!(site_table.body_weight(new_baz_id), 400);
+            assert_eq!(
+                crate::inline::SiteWeights::weight(&site_table, new_foo_id, 7),
+                450,
+                "stale-shape direct call site must decay 600 * 75% = 450"
+            );
+            assert_eq!(
+                site_table.indirect_site(new_foo_id, 12).map(|e| e.total_count),
+                Some(300),
+                "stale-shape indirect site must decay 400 * 75% = 300"
+            );
+        });
+        counting.assert_empty();
+    }
+
+    #[test]
+    fn portable_pgo_stale_matching_property_invariants() {
+        use blaze_sim::check;
+
+        check(Config::cases(128), |tape: &Tape| -> Result<(), Broken<&'static str>> {
+            let counting = Counting::new(TestHeap);
+            let res = with_brand(|brand| {
+                let alloc = BrandedAlloc::new(&counting, brand);
+                let exact_w = tape.range(10..5_000, "exact_w");
+                let stale_w = tape.range(10..50_000, "stale_w");
+                let shape_tag = u8::try_from(tape.range(1..200, "shape_tag")).expect("u8");
+                let sym_byte = u8::try_from(tape.range(1..200, "sym_byte")).expect("u8");
+                let sym = [sym_byte; 32];
+
+                let old_key = body_key(10, shape_tag);
+                let new_key = body_key(20, shape_tag);
+                let changed_cfg_key = body_key(30, shape_tag.wrapping_add(1).max(1));
+
+                let pgo = LinearGuard::new(
+                    must_ok(
+                        PortablePgo::from_observations(
+                            &[
+                                BodyObservation {
+                                    key: old_key,
+                                    source: PgoSourceBucket::LocalRun(0),
+                                    count: stale_w,
+                                },
+                                BodyObservation {
+                                    key: new_key,
+                                    source: PgoSourceBucket::LocalRun(0),
+                                    count: exact_w,
+                                },
+                            ],
+                            &[],
+                            &[],
+                            &[],
+                            &alloc,
+                        ),
+                        "prop pgo",
+                    ),
+                    |p| p.free(&alloc),
+                );
+                let proj = LinearGuard::new(
+                    must_ok(project_weights(&pgo, SourceBucketWeights::EQUAL, &alloc), "proj"),
+                    |w| w.free(&alloc),
+                );
+                let sym_map = |k: PortableBodyKey| {
+                    if k == old_key || k == new_key { Some(sym) } else { None }
+                };
+
+                // Invariant 1: Exact ALWAYS beats stale regardless of raw weight ratio.
+                let mut s1 = StaleMatchStats::ZERO;
+                let Some(m_exact) = proj.match_body_with_symbol_map(
+                    StaleBodyQuery::new(new_key, Some(sym)),
+                    sym_map,
+                    StaleMatchPolicy::DEFAULT,
+                    &mut s1,
+                ) else {
+                    return Err(Broken::Oracle("exact query unexpectedly missed"));
+                };
+                if m_exact.confidence != MatchConfidence::Exact
+                    || m_exact.decayed_weight != exact_w
+                    || s1.exact_hits != 1
+                {
+                    return Err(Broken::Oracle("exact match did not win with 100% weight"));
+                }
+
+                // Invariant 2: Edited body with same shape hits StaleShapeExact with bounded decay.
+                let edited_key = body_key(25, shape_tag);
+                let mut s2 = StaleMatchStats::ZERO;
+                let Some(m_shape) = proj.match_body_with_symbol_map(
+                    StaleBodyQuery::new(edited_key, Some(sym)),
+                    sym_map,
+                    StaleMatchPolicy::DEFAULT,
+                    &mut s2,
+                ) else {
+                    return Err(Broken::Oracle("stale shape query unexpectedly missed"));
+                };
+                let max_raw = stale_w.max(exact_w);
+                if m_shape.confidence != MatchConfidence::StaleShapeExact
+                    || s2.stale_shape_hits != 1
+                    || m_shape.decayed_weight == 0
+                    || m_shape.decayed_weight > max_raw
+                {
+                    return Err(Broken::Oracle("stale shape decay violated bounds"));
+                }
+
+                // Invariant 3: Changed CFG with same symbol hits StaleSymbol with stronger decay <= StaleShapeExact.
+                let mut s3 = StaleMatchStats::ZERO;
+                let Some(m_sym) = proj.match_body_with_symbol_map(
+                    StaleBodyQuery::new(changed_cfg_key, Some(sym)),
+                    sym_map,
+                    StaleMatchPolicy::DEFAULT,
+                    &mut s3,
+                ) else {
+                    return Err(Broken::Oracle("stale symbol query unexpectedly missed"));
+                };
+                if m_sym.confidence != MatchConfidence::StaleSymbol
+                    || s3.stale_symbol_hits != 1
+                    || m_sym.decayed_weight == 0
+                    || m_sym.decayed_weight > m_shape.decayed_weight
+                {
+                    return Err(Broken::Oracle("stale symbol decay exceeded stale shape decay"));
+                }
+
+                Ok(())
+            });
+            counting.assert_empty();
+            res
+        });
     }
 }

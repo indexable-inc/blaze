@@ -100,7 +100,7 @@ fn emit(
     plant: Plant,
     alloc: Alloc<'_>,
 ) -> Result<(), RecordEmitError> {
-    emit_opt_record_planted(func.verified(), &NoNames, &RoutinePlaces::NONE, opts, &[], plant, alloc).map(|_| ())
+    emit_opt_record_planted(func.verified(), &NoNames, &RoutinePlaces::NONE, opts, opts.emit_profile(), &[], plant, alloc).map(|_| ())
 }
 
 /// Which tier made `func`'s record and why ([`RecordTier`]), with `names` naming its references.
@@ -111,7 +111,7 @@ fn made(
     plant: Plant,
     alloc: Alloc<'_>,
 ) -> Result<RecordTier, RecordEmitError> {
-    emit_opt_record_planted(func.verified(), names, &RoutinePlaces::NONE, opts, &[], plant, alloc).map(|m| m.tier)
+    emit_opt_record_planted(func.verified(), names, &RoutinePlaces::NONE, opts, opts.emit_profile(), &[], plant, alloc).map(|m| m.tier)
 }
 
 /// A mid-end pass that fails stops the emit with `EmitError::Pass` naming that pass. It does
@@ -381,4 +381,327 @@ fn every_planned_convention_clobbers_within_the_unsummarised_bound() {
     }
     let fewer = CallClobbers { clobbered: allocatable.minus(plan.plans[1].preserved_regs.without(Reg(19))) };
     assert!(!within(fewer), "planted control: a convention that does not preserve x19 must escape the bound");
+}
+
+/// Classic Knoop-Rüthing-Steffen partial-redundancy CFG:
+/// `entry -> A (mul x, y) -> merge(m1)` and `entry -> B -> {C (ret 999), merge(0)}`, where
+/// `merge(acc)` recomputes `m2 = mul x, y` and returns `add acc, m2`.
+/// Dominator-tree GVN (`opt_optimize_fixpoint_core`) cannot eliminate `m2` because `A` does not
+/// dominate `merge`; Stage 1 PRE must fire inside `optimize_opt_midend`, split `B -> merge`,
+/// eliminate `Op::Mul` from `merge`, and preserve exact `blaze_lir::eval` semantics on all paths.
+#[test]
+fn pre_eliminates_partial_redundancy_in_opt_midend() {
+    use blaze_lir::{
+        Block,
+        eval::{self, Val},
+    };
+
+    let heap = blaze_own::testing::heap();
+    let alloc = heap.alloc();
+
+    let mut b: Builder<_, Full> = Builder::new_in(64, alloc);
+    let sig = b.sig(
+        Conv::C,
+        Variadic::No,
+        &[Param::of(Ty::I1), Param::of(Ty::I1), Param::of(Ty::I64), Param::of(Ty::I64)],
+        &[Param::of(Ty::I64)],
+    );
+    b.set_signature(sig);
+    let entry = b.create_block(BlockKind::Normal);
+    let blk_a = b.create_block(BlockKind::Normal);
+    let blk_b = b.create_block(BlockKind::Normal);
+    let blk_c = b.create_block(BlockKind::Normal);
+    let merge = b.create_block(BlockKind::Normal);
+
+    b.begin(entry);
+    let cond1 = b.param(Ty::I1);
+    let cond2 = b.param(Ty::I1);
+    let x = b.param(Ty::I64);
+    let y = b.param(Ty::I64);
+    let zero = b.iconst(Ty::I64, 0);
+    b.br(Flags::NONE, cond1, (blk_a, &[]), (blk_b, &[]));
+
+    b.begin(blk_a);
+    let m1 = b.binary(Op::Mul, Flags::NONE, x, y);
+    b.jump((merge, &[m1]));
+
+    b.begin(blk_b);
+    b.br(Flags::NONE, cond2, (blk_c, &[]), (merge, &[zero]));
+
+    b.begin(blk_c);
+    let c999 = b.iconst(Ty::I64, 999);
+    b.ret(&[c999]);
+
+    b.begin(merge);
+    let acc = b.param(Ty::I64);
+    let m2 = b.binary(Op::Mul, Flags::NONE, x, y);
+    let res = b.binary(Op::Add, Flags::NONE, acc, m2);
+    b.ret(&[res]);
+
+    let func = b.finish_verified().expect("PRE fixture verifies");
+
+    // Causal proof: planting a PRE failure must fail with `MidendPass::EliminatePartialRedundancies`.
+    let err = optimize_opt_midend(
+        func.verified(),
+        None,
+        MAC_ARM64,
+        3,
+        true,
+        None,
+        Plant::PassFails(MidendPass::EliminatePartialRedundancies),
+        alloc,
+    )
+    .err()
+    .expect("PRE must be invoked for 5-block CFG in optimize_opt_midend");
+    assert!(
+        matches!(err, super::MidendError::Pass { pass: MidendPass::EliminatePartialRedundancies, .. }),
+        "expected MidendError::Pass naming EliminatePartialRedundancies, got {err:?}"
+    );
+
+    let staged = optimize_opt_midend(func.verified(), None, MAC_ARM64, 3, true, None, Plant::None, alloc)
+        .expect("optimize_opt_midend succeeds on PRE fixture");
+    let opt_v = staged.view();
+
+    // Locate the merge block (containing `Op::Add`): PRE must have eliminated `Op::Mul` from it.
+    let mut add_block = None;
+    for blk in 0..opt_v.blocks() {
+        let range = opt_v.block(Block(u32::try_from(blk).expect("block fits u32")));
+        if range.clone().any(|i| opt_v.op(i) == Op::Add) {
+            add_block = Some(range);
+            break;
+        }
+    }
+    let merge_range = add_block.expect("optimized IR retains merge block with Op::Add");
+    let mul_in_merge = merge_range.filter(|&i| opt_v.op(i) == Op::Mul).count();
+    assert_eq!(mul_in_merge, 0, "PRE must eliminate redundant Op::Mul from merge block");
+
+    // Bit-exact `eval` equivalence across all 4 branch paths.
+    for c1 in [0u128, 1] {
+        for c2 in [0u128, 1] {
+            let args = [Val::Int(c1), Val::Int(c2), Val::Int(17), Val::Int(23)];
+            let before = eval::run_in(func.view(), &args, 10_000, alloc).expect("orig eval");
+            let after = eval::run_in(opt_v, &args, 10_000, alloc).expect("opt eval");
+            assert_eq!(after, before, "PRE changed semantics for c1={c1}, c2={c2}");
+        }
+    }
+}
+
+/// A `> 256`-block function must safely skip PRE in both `eliminate_partial_redundancies_with_opts`
+/// and `optimize_opt_midend` (keeping compile time bounded). Causal proof: planting
+/// `Plant::PassFails(MidendPass::EliminatePartialRedundancies)` must NEVER fire.
+#[test]
+fn pre_skips_functions_over_256_blocks() {
+    use blaze_lir::{
+        Block, Value,
+        eval::{self, Val},
+        pre::{PreOpts, PreStats, eliminate_partial_redundancies_with_opts},
+    };
+    use blaze_own::Vec as OwnVec;
+
+    let heap = blaze_own::testing::heap();
+    let alloc = heap.alloc();
+
+    const NUM_ARMS: usize = 260;
+    let mut b: Builder<_, Full> = Builder::new_in(64, alloc);
+    let sig = b.sig(
+        Conv::C,
+        Variadic::No,
+        &[Param::of(Ty::I64), Param::of(Ty::I64)],
+        &[Param::of(Ty::I64)],
+    );
+    b.set_signature(sig);
+    let entry = b.create_block(BlockKind::Normal);
+    let default_blk = b.create_block(BlockKind::Normal);
+    let mut arms: OwnVec<Block, _> = OwnVec::with_capacity_in(NUM_ARMS, alloc);
+    for _ in 0..NUM_ARMS {
+        arms.push(b.create_block(BlockKind::Normal));
+    }
+
+    b.begin(entry);
+    let x = b.param(Ty::I64);
+    let y = b.param(Ty::I64);
+    let mut cases: OwnVec<(u128, (Block, &[Value])), _> = OwnVec::with_capacity_in(NUM_ARMS, alloc);
+    for (k, &arm) in arms.iter().enumerate() {
+        cases.push((u128::try_from(k).expect("k fits u128"), (arm, &[])));
+    }
+    b.switch(x, (default_blk, &[]), cases.as_slice());
+
+    for (k, &arm) in arms.iter().enumerate() {
+        b.begin(arm);
+        let ck = b.iconst(Ty::I64, u128::try_from(k + 1).expect("k+1 fits u128"));
+        let sum = b.binary(Op::Add, Flags::NONE, y, ck);
+        b.ret(&[sum]);
+    }
+
+    b.begin(default_blk);
+    b.ret(&[y]);
+
+    let func = b.finish_verified().expect("262-block switch verifies");
+    assert!(func.view().blocks() > 256, "fixture must exceed 256 blocks");
+
+    // 1. Direct PRE call returns unchanged with default (zero) stats immediately.
+    let (_unchanged, stats) =
+        eliminate_partial_redundancies_with_opts(func.view(), PreOpts::default(), alloc)
+            .expect("direct PRE over >256 blocks returns Ok");
+    assert_eq!(stats, PreStats::default(), "PRE must immediately skip >256-block functions");
+
+    // 2. Causal proof in `optimize_opt_midend`: planted PRE failure must never be reached.
+    let staged = optimize_opt_midend(
+        func.verified(),
+        None,
+        MAC_ARM64,
+        2,
+        false,
+        None,
+        Plant::PassFails(MidendPass::EliminatePartialRedundancies),
+        alloc,
+    )
+    .expect("optimize_opt_midend must skip PRE for >256-block functions");
+    assert!(staged.view().blocks() > 256);
+
+    for &(xv, yv) in &[(0u128, 10u128), (127, 42), (999, 55)] {
+        let args = [Val::Int(xv), Val::Int(yv)];
+        let before = eval::run_in(func.view(), &args, 10_000, alloc).expect("orig eval");
+        let after = eval::run_in(staged.view(), &args, 10_000, alloc).expect("opt eval");
+        assert_eq!(after, before);
+    }
+}
+
+/// Hot `superopt` mode exercises `CoOptimizeRegions` cleanly on bounded loop-bearing functions,
+/// while cold (`superopt = None`) and loop-free functions skip it completely.
+#[test]
+fn hot_superopt_exercises_co_optimize_regions() {
+    use blaze_lir::{
+        IntCond,
+        eval::{self, Val},
+        superopt::SuperoptOpts,
+    };
+
+    let heap = blaze_own::testing::heap();
+    let alloc = heap.alloc();
+
+    // Filtered reduction loop: `for i in 0..n { if i > thresh { acc += i; } }` (6 blocks).
+    let mut b: Builder<_, Full> = Builder::new_in(64, alloc);
+    let sig = b.sig(
+        Conv::C,
+        Variadic::No,
+        &[Param::of(Ty::I64), Param::of(Ty::I64)],
+        &[Param::of(Ty::I64)],
+    );
+    b.set_signature(sig);
+    let [entry, hdr, body, then_b, join, exit] =
+        [(); 6].map(|_| b.create_block(BlockKind::Normal));
+
+    b.begin(entry);
+    let n = b.param(Ty::I64);
+    let thresh = b.param(Ty::I64);
+    let z = b.iconst(Ty::I64, 0);
+    b.jump((hdr, &[z, z]));
+
+    b.begin(hdr);
+    let i = b.param(Ty::I64);
+    let acc = b.param(Ty::I64);
+    let keep = b.icmp(IntCond::Ult, i, n);
+    b.br(Flags::NONE, keep, (body, &[]), (exit, &[]));
+
+    b.begin(body);
+    let gt = b.icmp(IntCond::Ugt, i, thresh);
+    b.br(Flags::NONE, gt, (then_b, &[]), (join, &[acc]));
+
+    b.begin(then_b);
+    let acc_t = b.binary(Op::Add, Flags::NONE, acc, i);
+    b.jump((join, &[acc_t]));
+
+    b.begin(join);
+    let acc_next = b.param(Ty::I64);
+    let c1 = b.iconst(Ty::I64, 1);
+    let i2 = b.binary(Op::Add, Flags::NONE, i, c1);
+    b.jump((hdr, &[i2, acc_next]));
+
+    b.begin(exit);
+    b.ret(&[acc]);
+
+    let loop_fn = b.finish_verified().expect("filtered loop verifies");
+
+    // 1. Cold mode (`superopt = None`) skips `CoOptimizeRegions` completely.
+    optimize_opt_midend(
+        loop_fn.verified(),
+        None,
+        MAC_ARM64,
+        3,
+        true,
+        None,
+        Plant::PassFails(MidendPass::CoOptimizeRegions),
+        alloc,
+    )
+    .expect("cold mode (superopt = None) must not invoke CoOptimizeRegions");
+
+    // 2. Loop-free function in hot `superopt` mode skips `CoOptimizeRegions` completely.
+    let straight = add(alloc);
+    optimize_opt_midend(
+        straight.verified(),
+        None,
+        MAC_ARM64,
+        3,
+        true,
+        Some(SuperoptOpts::apple_silicon()),
+        Plant::PassFails(MidendPass::CoOptimizeRegions),
+        alloc,
+    )
+    .expect("loop-free function must not invoke CoOptimizeRegions even with superopt");
+
+    // 3. Hot `superopt` mode on loop-bearing function invokes `CoOptimizeRegions`.
+    let fail_err = optimize_opt_midend(
+        loop_fn.verified(),
+        None,
+        MAC_ARM64,
+        3,
+        true,
+        Some(SuperoptOpts::apple_silicon()),
+        Plant::PassFails(MidendPass::CoOptimizeRegions),
+        alloc,
+    )
+    .err()
+    .expect("hot superopt mode must invoke CoOptimizeRegions on bounded loop");
+    assert!(
+        matches!(fail_err, super::MidendError::Pass { pass: MidendPass::CoOptimizeRegions, .. }),
+        "expected MidendError::Pass naming CoOptimizeRegions, got {fail_err:?}"
+    );
+
+    let verify_err = optimize_opt_midend(
+        loop_fn.verified(),
+        None,
+        MAC_ARM64,
+        3,
+        true,
+        Some(SuperoptOpts::apple_silicon()),
+        Plant::PassBreaksVerify(MidendPass::CoOptimizeRegions),
+        alloc,
+    )
+    .err()
+    .expect("broken CoOptimizeRegions output must fail verification");
+    assert!(
+        matches!(verify_err, super::MidendError::BrokeVerify { pass: MidendPass::CoOptimizeRegions, .. }),
+        "expected MidendError::BrokeVerify naming CoOptimizeRegions, got {verify_err:?}"
+    );
+
+    // 4. Unplanted hot `superopt` run succeeds and preserves bit-exact `eval` equivalence.
+    let staged = optimize_opt_midend(
+        loop_fn.verified(),
+        None,
+        MAC_ARM64,
+        3,
+        true,
+        Some(SuperoptOpts::apple_silicon()),
+        Plant::None,
+        alloc,
+    )
+    .expect("hot superopt midend with CoOptimizeRegions succeeds");
+
+    for &(nv, tv) in &[(0u128, 0u128), (1, 0), (5, 2), (17, 7), (35, 10)] {
+        let args = [Val::Int(nv), Val::Int(tv)];
+        let before = eval::run_in(loop_fn.view(), &args, 50_000, alloc).expect("orig eval");
+        let after = eval::run_in(staged.view(), &args, 50_000, alloc).expect("opt eval");
+        assert_eq!(after, before, "CoOptimizeRegions changed semantics at n={nv}, thresh={tv}");
+    }
 }

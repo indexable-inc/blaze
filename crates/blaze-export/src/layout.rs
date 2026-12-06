@@ -12,13 +12,15 @@
 //! | const | `plan.const_head` bytes the writer fills (ELF's dynamic section), the GOT, the records' relro parts, read-only data | read only |
 //! | data | writable statics, then zeroed ones (no file bytes) | read, write |
 //!
-//! The order of functions: 16 KB Apple Silicon page-aware 3-tier BOLT / Ext-TSP / C³ layout
-//! ([`bolt_order_members`]):
+//! The order of functions: 16 KB Apple Silicon page-aware 3-tier BOLT / Bounded CDSort
+//! (Cache-Directed Sort) layout ([`bolt_order_members`]):
 //! 1. **Hot tier** (profile-weighted functions when a [`Profile`] is supplied, or direct-call
-//!    reachable non-trap functions from `entry` when none is supplied), merged into <= 16 KB
-//!    call-affinity chains and ranked by execution density (`weight / bytes`).
+//!    reachable non-trap functions from `entry` when none is supplied), merged via bounded CDSort
+//!    (`MAX_CDSORT_CHAIN_LEN = 128`, `<= 16 KB` page budget, multi-level 64 B cache-line +
+//!    4 KB / 16 KB iTLB call-distance gain across both `A ++ B` and `B ++ A` orientations) and
+//!    ranked by execution density (`weight / bytes`).
 //! 2. **Warm tier** (remaining direct-call reachable non-trap functions when a profile is supplied,
-//!    or code-loaded non-trap callbacks when none is), merged by 16 KB Ext-TSP call affinity.
+//!    or code-loaded non-trap callbacks when none is), merged by bounded CDSort call affinity.
 //! 3. **Cold tail** (noreturn trap/panic stubs, their exclusive callees, and relro/vtable/data-only
 //!    targets never reached by direct calls), packed after all hot and warm code.
 //! Equal records (equal bytes: code, relro part, targets, names) are placed once.
@@ -1611,8 +1613,18 @@ pub(crate) fn check_data<'a>(data: &[Data<'_>], tls_desc: Option<Symbol>, page: 
 
 /// Apple Silicon virtual-memory / iTLB page size (`hw.pagesize == 16384`).
 const APPLE_PAGE_BYTES: u64 = 16_384;
-/// Minimum cluster budget for 16 KB-page-aware Ext-TSP / C³ chain merging.
-const MIN_CLUSTER_PAGE_BYTES: u64 = 4_096;
+/// 4 KB small-page iTLB locality window (x86-64 / secondary page tier).
+const SMALL_PAGE_BYTES: u64 = 4_096;
+/// L1i cache-line locality window (64 bytes).
+const CACHE_LINE_BYTES: u64 = 64;
+/// Minimum cluster budget for page-aware CDSort chain merging.
+const MIN_CLUSTER_PAGE_BYTES: u64 = SMALL_PAGE_BYTES;
+/// Strict maximum number of functions permitted in a single CDSort chain, bounding per-merge
+/// neighbor evaluation to prevent quadratic blowup on huge call graphs.
+pub(crate) const MAX_CDSORT_CHAIN_LEN: usize = 128;
+/// Per-node incident edge cap for CDSort neighbor evaluation, retaining the heaviest incident
+/// edges deterministically on extreme hub functions.
+const MAX_NODE_INCIDENT_EDGES: usize = 512;
 /// Code alignment between placed functions in `__text` (16-byte AArch64 fetch-group alignment).
 const CODE_ALIGN_BYTES: u64 = 16;
 
@@ -1754,28 +1766,347 @@ const CHAIN_END: u32 = u32::MAX;
 struct BoltChain {
     head: u32,
     tail: u32,
+    len: u32,
+    version: u32,
     total_bytes: u64,
     total_weight: u64,
     min_rank: u32,
     alive: bool,
 }
 
+/// One directed tier call edge stored in a node's undirected incident CSR slice.
 #[derive(Clone, Copy)]
-struct TierEdge {
-    u_slot: usize,
-    v_slot: usize,
-    u_sym: usize,
-    v_sym: usize,
+struct IncidentEdge {
+    /// Other endpoint's slot index in `0..tier_nodes.len()`.
+    other: u32,
+    /// Directed call edge weight.
     weight: u64,
-    callee_dfs: u32,
-    caller_dfs: u32,
-    first_site: u32,
+    /// `true` for `owner -> other`; `false` for `other -> owner`.
+    outgoing: bool,
 }
 
-/// 16 KB-page-aware Ext-TSP / C³ greedy chain merging over one tier (`tier_nodes`), running in
-/// `O(E log E)` with a hard `page_cap` (`<= 16384` bytes) merge budget so callers and their hottest
-/// callees pack into the fewest Apple Silicon 16 KB iTLB pages. All tie-breakers use canonical
-/// symbol order (Rule 25).
+/// Candidate chain concatenation (`dst ++ src`) ranked by size-normalized CDSort locality gain.
+#[derive(Clone, Copy)]
+struct MergeCand {
+    /// Size-normalized multi-level call-distance gain: `(raw_gain * 65536) / isqrt(bytes_dst + bytes_src)`.
+    norm_gain: u128,
+    /// Aggregate multi-level locality gain summed over all cross-edges between `dst` and `src`.
+    raw_gain: u128,
+    /// Leading chain index (`dst ++ src`).
+    dst: u32,
+    /// Trailing chain index (`dst ++ src`).
+    src: u32,
+    /// Version stamp of `dst` when this candidate was scored (rejects stale heap entries in O(1)).
+    dst_ver: u32,
+    /// Version stamp of `src` when this candidate was scored.
+    src_ver: u32,
+    /// Canonical deterministic tie-breakers (invariant to input slice permutation, Rule 25).
+    min_rank: u32,
+    dst_dfs: u32,
+    src_dfs: u32,
+    dst_sym: u32,
+    src_sym: u32,
+}
+
+impl MergeCand {
+    #[inline]
+    fn cmp_priority(&self, other: &Self) -> core::cmp::Ordering {
+        self.norm_gain
+            .cmp(&other.norm_gain)
+            .then_with(|| self.raw_gain.cmp(&other.raw_gain))
+            .then_with(|| other.min_rank.cmp(&self.min_rank))
+            .then_with(|| other.dst_dfs.cmp(&self.dst_dfs))
+            .then_with(|| other.src_dfs.cmp(&self.src_dfs))
+            .then_with(|| other.dst_sym.cmp(&self.dst_sym))
+            .then_with(|| other.src_sym.cmp(&self.src_sym))
+    }
+}
+
+/// Exact integer floor square root (`floor(sqrt(n))`), `#![no_std]` and deterministic.
+#[inline]
+fn isqrt_u64(n: u64) -> u64 {
+    if n < 2 {
+        return n;
+    }
+    let shift = (64 - n.leading_zeros()).div_ceil(2);
+    let mut x = 1u64 << shift;
+    loop {
+        let next = (x + n / x) >> 1;
+        if next >= x {
+            return x;
+        }
+        x = next;
+    }
+}
+
+/// Multi-level hardware locality score for a call edge of byte distance `dist` across:
+/// - Level 1: 64 B L1i cache-line locality (`CACHE_LINE_BYTES`)
+/// - Level 2: 4 KB small-page iTLB window (`SMALL_PAGE_BYTES`)
+/// - Level 3: 16 KB Apple Silicon / target page iTLB window (`page_cap`)
+///
+/// Uses strictly monotone integer hyperbolic decay `W * L / (dist + L)` at each memory-hierarchy
+/// tier plus in-window bonuses and a +12.5% forward-branch spatial-prefetch bonus.
+#[inline]
+fn call_locality_score(dist: u64, forward: bool, page_cap: u64) -> u64 {
+    let page_win = page_cap.max(SMALL_PAGE_BYTES);
+    let cache_line = (4_096u64 * CACHE_LINE_BYTES) / dist.saturating_add(CACHE_LINE_BYTES);
+    let small_page = (2_048u64 * SMALL_PAGE_BYTES) / dist.saturating_add(SMALL_PAGE_BYTES);
+    let i_tlb_page = (2_048u64 * page_win) / dist.saturating_add(page_win);
+
+    let mut bonus = 0u64;
+    if dist < CACHE_LINE_BYTES {
+        bonus = bonus.saturating_add(512);
+    }
+    if dist < SMALL_PAGE_BYTES {
+        bonus = bonus.saturating_add(256);
+    }
+    if dist < page_win {
+        bonus = bonus.saturating_add(512);
+    }
+
+    let base = cache_line
+        .saturating_add(small_page)
+        .saturating_add(i_tlb_page)
+        .saturating_add(bonus);
+    if forward {
+        base.saturating_add(base >> 3)
+    } else {
+        base
+    }
+}
+
+fn heap_push(heap: &mut AVec<'_, MergeCand>, item: MergeCand) {
+    let mut i = heap.len();
+    heap.push(item);
+    while i > 0 {
+        let p = (i - 1) >> 1;
+        if let (Some(child), Some(parent)) = (heap.get(i).copied(), heap.get(p).copied())
+            && child.cmp_priority(&parent) == core::cmp::Ordering::Greater
+        {
+            heap.swap(i, p);
+            i = p;
+        } else {
+            break;
+        }
+    }
+}
+
+fn heap_pop(heap: &mut AVec<'_, MergeCand>) -> Option<MergeCand> {
+    if heap.is_empty() {
+        return None;
+    }
+    let last = heap.len() - 1;
+    heap.swap(0, last);
+    let top = heap.pop();
+    let len = heap.len();
+    let mut i = 0usize;
+    loop {
+        let l = (i << 1) + 1;
+        if l >= len {
+            break;
+        }
+        let r = l + 1;
+        let mut best = l;
+        if r < len
+            && let (Some(rv), Some(lv)) = (heap.get(r).copied(), heap.get(l).copied())
+            && rv.cmp_priority(&lv) == core::cmp::Ordering::Greater
+        {
+            best = r;
+        }
+        if let (Some(bv), Some(iv)) = (heap.get(best).copied(), heap.get(i).copied())
+            && bv.cmp_priority(&iv) == core::cmp::Ordering::Greater
+        {
+            heap.swap(i, best);
+            i = best;
+        } else {
+            break;
+        }
+    }
+    top
+}
+
+struct CdSortCtx<'a, 'b> {
+    tier_nodes: &'b [usize],
+    slot_bytes: &'b [u64],
+    slot_dfs: &'b [u32],
+    inc_head: &'b [usize],
+    inc_end: &'b [usize],
+    inc_edges: &'b [IncidentEdge],
+    chains: &'b [BoltChain],
+    next_node: &'b [u32],
+    chain_of: &'b [usize],
+    offset_in_chain: &'b [u64],
+    page_cap: u64,
+    cur_gen: &'b mut u32,
+    nbr_gen: &'b mut [u32],
+    nbr_gain_cd: &'b mut [u128],
+    nbr_gain_dc: &'b mut [u128],
+    touched_nbrs: &'b mut AVec<'a, usize>,
+    heap: &'b mut AVec<'a, MergeCand>,
+}
+
+/// Evaluates all eligible neighboring chains `d` adjacent to chain `c` in one pass over `c`'s
+/// bounded nodes (`<= MAX_CDSORT_CHAIN_LEN`), computing exact aggregate call-distance gain for
+/// BOTH concatenation orientations (`c ++ d` and `d ++ c`) and pushing the best orientation per
+/// neighbor onto the deterministic max-heap.
+fn push_chain_neighbors(ctx: &mut CdSortCtx<'_, '_>, c: usize, only_greater: bool) {
+    let Some(chain_c) = ctx.chains.get(c).copied() else {
+        return;
+    };
+    if !chain_c.alive || chain_c.head == CHAIN_END {
+        return;
+    }
+    let len_c = chain_c.total_bytes;
+    let count_c = usize::try_from(chain_c.len).unwrap_or(usize::MAX);
+    if count_c >= MAX_CDSORT_CHAIN_LEN {
+        return;
+    }
+
+    if *ctx.cur_gen == u32::MAX {
+        ctx.nbr_gen.fill(0);
+        *ctx.cur_gen = 1;
+    } else {
+        *ctx.cur_gen += 1;
+    }
+    let gen_id = *ctx.cur_gen;
+    ctx.touched_nbrs.clear();
+
+    let mut cur = chain_c.head;
+    while cur != CHAIN_END {
+        let u = to_idx(cur);
+        let off_u = at_u64(ctx.offset_in_chain, u);
+        let sz_u = at_u64(ctx.slot_bytes, u);
+        let half_u = sz_u >> 1;
+        let e_start = at_usize(ctx.inc_head, u);
+        let e_end = at_usize(ctx.inc_end, u);
+        if let Some(edges) = ctx.inc_edges.get(e_start..e_end) {
+            for edge in edges {
+                let v = to_idx(edge.other);
+                let d = at_usize(ctx.chain_of, v);
+                if d == c || (only_greater && d <= c) {
+                    continue;
+                }
+                let Some(chain_d) = ctx.chains.get(d) else {
+                    continue;
+                };
+                if !chain_d.alive {
+                    continue;
+                }
+                let count_d = usize::try_from(chain_d.len).unwrap_or(usize::MAX);
+                if count_c.saturating_add(count_d) > MAX_CDSORT_CHAIN_LEN {
+                    continue;
+                }
+                let len_d = chain_d.total_bytes;
+                if len_c.saturating_add(len_d) > ctx.page_cap {
+                    continue;
+                }
+
+                let off_v = at_u64(ctx.offset_in_chain, v);
+                let sz_v = at_u64(ctx.slot_bytes, v);
+                let half_v = sz_v >> 1;
+
+                // Evaluate call distance under BOTH `c ++ d` (forward) and `d ++ c` (reverse).
+                let (score_cd, score_dc) = if edge.outgoing {
+                    // Directed call `u -> v` (`u` in `c`, `v` in `d`).
+                    let dist_cd = len_c.saturating_sub(off_u.saturating_add(half_u)).saturating_add(off_v);
+                    let dist_dc = len_d.saturating_sub(off_v).saturating_add(off_u).saturating_add(half_u);
+                    (
+                        call_locality_score(dist_cd, true, ctx.page_cap),
+                        call_locality_score(dist_dc, false, ctx.page_cap),
+                    )
+                } else {
+                    // Directed call `v -> u` (`v` in `d`, `u` in `c`).
+                    let dist_cd = len_c.saturating_sub(off_u).saturating_add(off_v).saturating_add(half_v);
+                    let dist_dc = len_d.saturating_sub(off_v.saturating_add(half_v)).saturating_add(off_u);
+                    (
+                        call_locality_score(dist_cd, false, ctx.page_cap),
+                        call_locality_score(dist_dc, true, ctx.page_cap),
+                    )
+                };
+
+                let w = u128::from(edge.weight);
+                let add_cd = w.saturating_mul(u128::from(score_cd));
+                let add_dc = w.saturating_mul(u128::from(score_dc));
+
+                if at_u32(ctx.nbr_gen, d) != gen_id {
+                    set_at(ctx.nbr_gen, d, gen_id);
+                    set_at(ctx.nbr_gain_cd, d, add_cd);
+                    set_at(ctx.nbr_gain_dc, d, add_dc);
+                    ctx.touched_nbrs.push(d);
+                } else {
+                    if let Some(slot) = ctx.nbr_gain_cd.get_mut(d) {
+                        *slot = slot.saturating_add(add_cd);
+                    }
+                    if let Some(slot) = ctx.nbr_gain_dc.get_mut(d) {
+                        *slot = slot.saturating_add(add_dc);
+                    }
+                }
+            }
+        }
+        cur = at_u32(ctx.next_node, u);
+    }
+
+    let c_head = to_idx(chain_c.head);
+    let c_dfs = at_u32(ctx.slot_dfs, c_head);
+    let c_sym = to_u32(ctx.tier_nodes.get(c_head).copied().unwrap_or(usize::MAX));
+
+    for &d in ctx.touched_nbrs.iter() {
+        let Some(chain_d) = ctx.chains.get(d) else {
+            continue;
+        };
+        let gain_cd = ctx.nbr_gain_cd.get(d).copied().unwrap_or(0);
+        let gain_dc = ctx.nbr_gain_dc.get(d).copied().unwrap_or(0);
+        if gain_cd == 0 && gain_dc == 0 {
+            continue;
+        }
+        let d_head = to_idx(chain_d.head);
+        let d_dfs = at_u32(ctx.slot_dfs, d_head);
+        let d_sym = to_u32(ctx.tier_nodes.get(d_head).copied().unwrap_or(usize::MAX));
+
+        // Choose the higher-gain orientation (`c ++ d` vs `d ++ c`); break exact ties by
+        // canonical chain priority `(min_rank, head_dfs, head_sym)`.
+        let choose_cd = match gain_cd.cmp(&gain_dc) {
+            core::cmp::Ordering::Greater => true,
+            core::cmp::Ordering::Less => false,
+            core::cmp::Ordering::Equal => {
+                (chain_c.min_rank, c_dfs, c_sym) <= (chain_d.min_rank, d_dfs, d_sym)
+            }
+        };
+
+        let (dst, src, dst_ver, src_ver, dst_dfs, src_dfs, dst_sym, src_sym, raw_gain) = if choose_cd {
+            (c, d, chain_c.version, chain_d.version, c_dfs, d_dfs, c_sym, d_sym, gain_cd)
+        } else {
+            (d, c, chain_d.version, chain_c.version, d_dfs, c_dfs, d_sym, c_sym, gain_dc)
+        };
+
+        let combined_bytes = len_c.saturating_add(chain_d.total_bytes).max(1);
+        let denom = u128::from(isqrt_u64(combined_bytes).max(1));
+        let norm_gain = raw_gain.saturating_mul(65_536) / denom;
+        let min_rank = chain_c.min_rank.min(chain_d.min_rank);
+
+        heap_push(
+            ctx.heap,
+            MergeCand {
+                norm_gain,
+                raw_gain,
+                dst: to_u32(dst),
+                src: to_u32(src),
+                dst_ver,
+                src_ver,
+                min_rank,
+                dst_dfs,
+                src_dfs,
+                dst_sym,
+                src_sym,
+            },
+        );
+    }
+}
+
+/// Bounded Cache-Directed Sort (`CDSort`) over one tier (`tier_nodes`), optimizing multi-level
+/// 64 B cache-line + 4 KB / 16 KB page iTLB call-distance locality across both `A ++ B` and
+/// `B ++ A` merge orientations under strict `MAX_CDSORT_CHAIN_LEN` (`128`) and `page_cap`
+/// (`<= 16384` bytes) bounds. All tie-breakers use canonical symbol order (Rule 25).
 #[allow(clippy::too_many_arguments)]
 fn pack_tier_ext_tsp<'a>(
     tier_nodes: &[usize],
@@ -1804,31 +2135,93 @@ fn pack_tier_ext_tsp<'a>(
     let dfs_pre = members_meta.dfs_pre();
     let n = members_meta.len();
     let mut slot_of: AVec<'_, usize> = Vec::from_elem_in(usize::MAX, n, alloc);
+    let mut slot_bytes: AVec<'_, u64> = Vec::with_capacity_in(t_len, alloc);
+    let mut slot_dfs: AVec<'_, u32> = Vec::with_capacity_in(t_len, alloc);
     let mut chains: AVec<'_, BoltChain> = Vec::with_capacity_in(t_len, alloc);
     let mut next_node: AVec<'_, u32> = Vec::from_elem_in(CHAIN_END, t_len, alloc);
     let mut chain_of: AVec<'_, usize> = Vec::with_capacity_in(t_len, alloc);
     let mut offset_in_chain: AVec<'_, u64> = Vec::from_elem_in(0, t_len, alloc);
+    let mut min_fn_bytes = u64::MAX;
 
     for (slot, &sym_id) in tier_nodes.iter().enumerate() {
         set_at(&mut slot_of, sym_id, slot);
         let bytes = at_u64(fn_bytes, sym_id).max(CODE_ALIGN_BYTES);
+        min_fn_bytes = min_fn_bytes.min(bytes);
         let weight = at_u64(node_weight, sym_id).max(1);
         let rank = at_u32(node_rank, sym_id);
         let slot_u32 = to_u32(slot);
-        chains.push(BoltChain { head: slot_u32, tail: slot_u32, total_bytes: bytes, total_weight: weight, min_rank: rank, alive: true });
+        slot_bytes.push(bytes);
+        slot_dfs.push(at_u32(dfs_pre, sym_id));
+        chains.push(BoltChain {
+            head: slot_u32,
+            tail: slot_u32,
+            len: 1,
+            version: 0,
+            total_bytes: bytes,
+            total_weight: weight,
+            min_rank: rank,
+            alive: true,
+        });
         chain_of.push(slot);
     }
 
-    // Gather directed edges whose endpoints both live in this tier.
-    let mut edges: AVec<'_, TierEdge> = Vec::new_in(alloc);
+    // Build flat incident CSR graph (both outgoing and incoming directed tier edges) so each
+    // chain's neighbor evaluation visits every cross-edge exactly once with zero hashing.
+    let mut inc_deg: AVec<'_, usize> = Vec::from_elem_in(0, t_len, alloc);
+    let mut total_inc = 0usize;
     for (u_slot, &u_sym) in tier_nodes.iter().enumerate() {
         let start = at_usize(call_head, u_sym);
         let end = at_usize(call_head, u_sym.saturating_add(1));
         let Some(slice) = call_edges.get(start..end) else {
             continue;
         };
-        let u_rank_w = u64::try_from(t_len.saturating_sub(usize::try_from(at_u32(node_rank, u_sym)).unwrap_or(t_len))).unwrap_or(1).max(1);
-        let caller_dfs = at_u32(dfs_pre, u_sym);
+        for edge in slice {
+            let v_sym = to_idx(edge.to);
+            if v_sym == u_sym {
+                continue;
+            }
+            let v_slot = at_usize(&slot_of, v_sym);
+            if v_slot >= t_len {
+                continue;
+            }
+            if let Some(d) = inc_deg.get_mut(u_slot) {
+                *d = d.saturating_add(1);
+            }
+            if let Some(d) = inc_deg.get_mut(v_slot) {
+                *d = d.saturating_add(1);
+            }
+            total_inc = total_inc.saturating_add(2);
+        }
+    }
+
+    let mut inc_head: AVec<'_, usize> = Vec::with_capacity_in(t_len.saturating_add(1), alloc);
+    let mut acc = 0usize;
+    for &deg in inc_deg.iter() {
+        inc_head.push(acc);
+        acc = acc.saturating_add(deg);
+    }
+    inc_head.push(acc);
+    let mut inc_cursor: AVec<'_, usize> = Vec::with_capacity_in(t_len, alloc);
+    for i in 0..t_len {
+        inc_cursor.push(at_usize(&inc_head, i));
+    }
+    let mut inc_edges: AVec<'_, IncidentEdge> = Vec::from_elem_in(
+        IncidentEdge { other: 0, weight: 0, outgoing: false },
+        total_inc,
+        alloc,
+    );
+
+    for (u_slot, &u_sym) in tier_nodes.iter().enumerate() {
+        let start = at_usize(call_head, u_sym);
+        let end = at_usize(call_head, u_sym.saturating_add(1));
+        let Some(slice) = call_edges.get(start..end) else {
+            continue;
+        };
+        let u_rank_w = u64::try_from(
+            t_len.saturating_sub(usize::try_from(at_u32(node_rank, u_sym)).unwrap_or(t_len)),
+        )
+        .unwrap_or(1)
+        .max(1);
         for edge in slice {
             let v_sym = to_idx(edge.to);
             if v_sym == u_sym {
@@ -1840,91 +2233,155 @@ fn pack_tier_ext_tsp<'a>(
             }
             let mult = u64::from(edge.mult).max(1);
             let weight = if use_profile_edge_weight {
-                let v_rank_w = u64::try_from(t_len.saturating_sub(usize::try_from(at_u32(node_rank, v_sym)).unwrap_or(t_len))).unwrap_or(1).max(1);
+                let v_rank_w = u64::try_from(
+                    t_len.saturating_sub(usize::try_from(at_u32(node_rank, v_sym)).unwrap_or(t_len)),
+                )
+                .unwrap_or(1)
+                .max(1);
                 u_rank_w.saturating_mul(mult).saturating_mul(64).saturating_add(v_rank_w)
             } else {
                 let v_bonus = at_u64(node_weight, v_sym).min(63);
                 mult.saturating_mul(64).saturating_add(v_bonus)
             };
-            edges.push(TierEdge {
-                u_slot,
-                v_slot,
-                u_sym,
-                v_sym,
-                weight,
-                callee_dfs: at_u32(dfs_pre, v_sym),
-                caller_dfs,
-                first_site: edge.first_site,
-            });
+            if let Some(pos) = inc_cursor.get_mut(u_slot) {
+                let idx = *pos;
+                *pos = idx.saturating_add(1);
+                set_at(&mut inc_edges, idx, IncidentEdge { other: to_u32(v_slot), weight, outgoing: true });
+            }
+            if let Some(pos) = inc_cursor.get_mut(v_slot) {
+                let idx = *pos;
+                *pos = idx.saturating_add(1);
+                set_at(&mut inc_edges, idx, IncidentEdge { other: to_u32(u_slot), weight, outgoing: false });
+            }
         }
     }
 
-    // Sort edges once in `O(E log E)`: heaviest call edges first; equal-weight ties follow DFS
-    // callee preorder (preserving caller-before-first-callee on simple trees) and canonical symbol
-    // ids (Rule 25).
-    edges.sort_unstable_by(|a, b| {
-        b.weight
-            .cmp(&a.weight)
-            .then_with(|| a.callee_dfs.cmp(&b.callee_dfs))
-            .then_with(|| a.caller_dfs.cmp(&b.caller_dfs))
-            .then_with(|| a.first_site.cmp(&b.first_site))
-            .then_with(|| a.u_sym.cmp(&b.u_sym))
-            .then_with(|| a.v_sym.cmp(&b.v_sym))
-    });
+    let mut inc_end: AVec<'_, usize> = Vec::with_capacity_in(t_len, alloc);
+    for slot in 0..t_len {
+        let start = at_usize(&inc_head, slot);
+        let end = at_usize(&inc_head, slot.saturating_add(1));
+        let len = end.saturating_sub(start);
+        if len > 1
+            && let Some(slice) = inc_edges.get_mut(start..end)
+        {
+            slice.sort_unstable_by(|a, b| {
+                b.weight
+                    .cmp(&a.weight)
+                    .then_with(|| a.other.cmp(&b.other))
+                    .then_with(|| b.outgoing.cmp(&a.outgoing))
+            });
+        }
+        inc_end.push(start.saturating_add(len.min(MAX_NODE_INCIDENT_EDGES)));
+    }
 
-    // Single-pass C³ / Ext-TSP greedy chain merge bounded by `page_cap` (16 KB on Apple Silicon).
+    let mut nbr_gen: AVec<'_, u32> = Vec::from_elem_in(0, t_len, alloc);
+    let mut nbr_gain_cd: AVec<'_, u128> = Vec::from_elem_in(0, t_len, alloc);
+    let mut nbr_gain_dc: AVec<'_, u128> = Vec::from_elem_in(0, t_len, alloc);
+    let mut touched_nbrs: AVec<'_, usize> = Vec::new_in(alloc);
+    let mut heap: AVec<'_, MergeCand> = Vec::with_capacity_in(total_inc / 2, alloc);
+    let mut cur_gen = 0u32;
+
+    // Seed candidate max-heap once over every unordered adjacent pair (c < d).
+    for c in 0..t_len {
+        let mut ctx = CdSortCtx {
+            tier_nodes,
+            slot_bytes: slot_bytes.as_slice(),
+            slot_dfs: slot_dfs.as_slice(),
+            inc_head: inc_head.as_slice(),
+            inc_end: inc_end.as_slice(),
+            inc_edges: inc_edges.as_slice(),
+            chains: chains.as_slice(),
+            next_node: next_node.as_slice(),
+            chain_of: chain_of.as_slice(),
+            offset_in_chain: offset_in_chain.as_slice(),
+            page_cap,
+            cur_gen: &mut cur_gen,
+            nbr_gen: nbr_gen.as_mut_slice(),
+            nbr_gain_cd: nbr_gain_cd.as_mut_slice(),
+            nbr_gain_dc: nbr_gain_dc.as_mut_slice(),
+            touched_nbrs: &mut touched_nbrs,
+            heap: &mut heap,
+        };
+        push_chain_neighbors(&mut ctx, c, true);
+    }
+
+    // Bounded CDSort greedy merge loop: repeatedly apply the highest-gain valid `(dst ++ src)`
+    // merge under `MAX_CDSORT_CHAIN_LEN` and `page_cap`, then rescore `dst`'s live neighbors.
     let max_merges = t_len.saturating_sub(1);
     let mut merges = 0usize;
-    for e in edges.iter() {
-        if merges >= max_merges {
+    while merges < max_merges {
+        let Some(cand) = heap_pop(&mut heap) else {
             break;
-        }
-        let ca = at_usize(&chain_of, e.u_slot);
-        let cb = at_usize(&chain_of, e.v_slot);
-        if ca == cb {
+        };
+        let dst_c = to_idx(cand.dst);
+        let src_c = to_idx(cand.src);
+        if dst_c == src_c {
             continue;
         }
-        let (Some(chain_a), Some(chain_b)) = (chains.get(ca), chains.get(cb)) else {
+        let (Some(dc), Some(sc)) = (chains.get(dst_c).copied(), chains.get(src_c).copied()) else {
             continue;
         };
-        if !chain_a.alive || !chain_b.alive {
+        if !dc.alive || !sc.alive || dc.version != cand.dst_ver || sc.version != cand.src_ver {
             continue;
         }
-        if chain_a.total_bytes.saturating_add(chain_b.total_bytes) > page_cap {
+        let combined_len = usize::try_from(dc.len)
+            .unwrap_or(usize::MAX)
+            .saturating_add(usize::try_from(sc.len).unwrap_or(usize::MAX));
+        if combined_len > MAX_CDSORT_CHAIN_LEN {
+            continue;
+        }
+        if dc.total_bytes.saturating_add(sc.total_bytes) > page_cap {
             continue;
         }
 
-        // Choose concatenation order:
-        // - When `v` is the head of `cb` (`off_v == 0`), append `cb` after `ca` (`ca ++ cb`),
-        //   keeping callers before their primary callees for sequential L1i prefetch.
-        // - When `v` is already inside `cb` behind a hotter caller (`off_v > 0`), append `ca`
-        //   after `cb` (`cb ++ ca`) so the hotter chain stays intact at the front of the 16 KB
-        //   page while `u` still lands adjacent to `v` on the same page.
-        let off_v = at_u64(&offset_in_chain, e.v_slot);
-        let (dst_c, src_c) = if off_v == 0 { (ca, cb) } else { (cb, ca) };
+        if let Some(src_chain) = chains.get_mut(src_c) {
+            src_chain.alive = false;
+        }
+        let base_off = dc.total_bytes;
+        let mut cur = sc.head;
+        while cur != CHAIN_END {
+            let node_slot = to_idx(cur);
+            set_at(&mut chain_of, node_slot, dst_c);
+            let prev_off = at_u64(&offset_in_chain, node_slot);
+            set_at(&mut offset_in_chain, node_slot, base_off.saturating_add(prev_off));
+            cur = at_u32(&next_node, node_slot);
+        }
+        set_at(&mut next_node, to_idx(dc.tail), sc.head);
+        let new_bytes = dc.total_bytes.saturating_add(sc.total_bytes);
+        let new_len = dc.len.saturating_add(sc.len);
+        if let Some(dst_chain) = chains.get_mut(dst_c) {
+            dst_chain.tail = sc.tail;
+            dst_chain.len = new_len;
+            dst_chain.version = dst_chain.version.saturating_add(1);
+            dst_chain.total_bytes = new_bytes;
+            dst_chain.total_weight = dst_chain.total_weight.saturating_add(sc.total_weight);
+            dst_chain.min_rank = dst_chain.min_rank.min(sc.min_rank);
+        }
+        merges = merges.saturating_add(1);
 
-        let (src_head, src_tail, src_bytes, src_weight, src_min_rank) = if let Some(sc) = chains.get_mut(src_c) {
-            sc.alive = false;
-            (sc.head, sc.tail, sc.total_bytes, sc.total_weight, sc.min_rank)
-        } else {
-            continue;
-        };
-        if let Some(dc) = chains.get_mut(dst_c) {
-            let base_off = dc.total_bytes;
-            let mut cur = src_head;
-            while cur != CHAIN_END {
-                let node_slot = to_idx(cur);
-                set_at(&mut chain_of, node_slot, dst_c);
-                let prev_off = at_u64(&offset_in_chain, node_slot);
-                set_at(&mut offset_in_chain, node_slot, base_off.saturating_add(prev_off));
-                cur = at_u32(&next_node, node_slot);
-            }
-            set_at(&mut next_node, to_idx(dc.tail), src_head);
-            dc.tail = src_tail;
-            dc.total_bytes = dc.total_bytes.saturating_add(src_bytes);
-            dc.total_weight = dc.total_weight.saturating_add(src_weight);
-            dc.min_rank = dc.min_rank.min(src_min_rank);
-            merges = merges.saturating_add(1);
+        if usize::try_from(new_len).unwrap_or(usize::MAX) < MAX_CDSORT_CHAIN_LEN
+            && new_bytes.saturating_add(min_fn_bytes) <= page_cap
+        {
+            let mut ctx = CdSortCtx {
+                tier_nodes,
+                slot_bytes: slot_bytes.as_slice(),
+                slot_dfs: slot_dfs.as_slice(),
+                inc_head: inc_head.as_slice(),
+                inc_end: inc_end.as_slice(),
+                inc_edges: inc_edges.as_slice(),
+                chains: chains.as_slice(),
+                next_node: next_node.as_slice(),
+                chain_of: chain_of.as_slice(),
+                offset_in_chain: offset_in_chain.as_slice(),
+                page_cap,
+                cur_gen: &mut cur_gen,
+                nbr_gen: nbr_gen.as_mut_slice(),
+                nbr_gain_cd: nbr_gain_cd.as_mut_slice(),
+                nbr_gain_dc: nbr_gain_dc.as_mut_slice(),
+                touched_nbrs: &mut touched_nbrs,
+                heap: &mut heap,
+            };
+            push_chain_neighbors(&mut ctx, dst_c, false);
         }
     }
 
@@ -1968,15 +2425,17 @@ fn pack_tier_ext_tsp<'a>(
     }
 }
 
-/// 16 KB Apple Silicon BOLT / Ext-TSP / C³ function ordering for unified `bzcode10` [`Member`]s.
+/// 16 KB Apple Silicon BOLT / Bounded CDSort function ordering for unified `bzcode10` [`Member`]s.
 ///
 /// Partitions functions into three tiers — **Hot**, **Warm**, and **Cold tail** — applies
-/// 16 KB-page-aware Ext-TSP / C³ greedy chain merging inside Hot and Warm, and packs cold trap
-/// stubs and indirect/relro/vtable-only targets into the cold tail. Parallelizes per-member
-/// `is_trap_stub` + direct call-edge extraction & coalescing across `runner` using a flat `Sync`
-/// open-addressed symbol index and parallel prefix-sum CSR construction. Every internal index is
-/// in canonical symbol space (`0..by_symbol.len()`), guaranteeing identical placement regardless
-/// of input `members` permutation or worker count (Rule 25).
+/// bounded Cache-Directed Sort (`MAX_CDSORT_CHAIN_LEN = 128`, multi-level 64 B cache-line +
+/// 4 KB / 16 KB page iTLB call-distance gain over both `A ++ B` and `B ++ A` orientations) inside
+/// Hot and Warm, and packs cold trap stubs and indirect/relro/vtable-only targets into the cold
+/// tail. Parallelizes per-member `is_trap_stub` + direct call-edge extraction & coalescing across
+/// `runner` using a flat `Sync` open-addressed symbol index and parallel prefix-sum CSR
+/// construction. Every internal index is in canonical symbol space (`0..by_symbol.len()`),
+/// guaranteeing identical placement regardless of input `members` permutation or worker count
+/// (Rule 25).
 #[allow(clippy::too_many_arguments)]
 fn bolt_order_members<'a, R: ExportRunner>(
     members: &[Member<'_>],

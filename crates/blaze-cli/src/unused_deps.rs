@@ -1742,7 +1742,7 @@ mod tests {
         let fs = io.need_fs().expect("fs");
         let err = io.need_err().expect("err");
         let clock = io.need_clock().expect("clock");
-        let home = ok_must!(Home::of(&cx, &fs, Some("/h")), "home");
+        let home = ok_must!(Home::of(&cx, &fs, Some(crate::store::HomeRoot::UserHome("/h"))), "home");
         let heap = blaze_own::testing::heap();
         let lent = ok_must!(
             home.open_store(&Settings::default(), Facts { boot: Some(1), nonce: 41 }, heap.alloc()),

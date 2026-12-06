@@ -15,15 +15,6 @@ name = "blaze"
 path = "src/main.rs"
 doctest = false
 
-# D112 interim (N7): the multi-call fact shim a native build script finds first on its PATH
-# as sw_vers / pkg-config; a separate tiny binary, installed beside `blaze` (built by the same
-# `cargo build -p blaze-cli --bins`).
-[[bin]]
-name = "blaze-fact-shim"
-path = "src/bin/blaze-fact-shim.rs"
-doctest = false
-required-features = ["sandbox"]
-
 [dependencies]
 # The request machine, its records and keys, the line table and the profile.
 blaze-drive.workspace = true

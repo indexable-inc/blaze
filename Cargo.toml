@@ -101,6 +101,7 @@ std-allow-rust = [
     "blaze-data",
     "blaze-emit",
     "blaze-export",
+    "blaze-fact-shim",
     "blaze-fetch",
     "blaze-file-items",
     "blaze-fixed",
@@ -414,6 +415,7 @@ blaze-engine = { path = "crates/blaze-engine" }
 blaze-env = { path = "crates/blaze-env" }
 blaze-expand = { path = "crates/blaze-expand" }
 blaze-export = { path = "crates/blaze-export" }
+blaze-fact-shim = { path = "crates/blaze-fact-shim" }
 blaze-fetch = { path = "crates/blaze-fetch" }
 blaze-file-items = { path = "crates/blaze-file-items" }
 blaze-fixed = { path = "crates/blaze-fixed" }
@@ -538,7 +540,7 @@ quinn-proto = { version = "0.11.19", default-features = false, features = ["rust
 rcgen = { version = "0.14.10", default-features = false, features = ["ring"] }
 ring = "0.17"
 rustc_lexer = { path = "crates/rustc_lexer" }
-rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+rustls = { version = "0.23", default-features = false, features = ["std", "tls12", "blaze-pqc"] }
 scripts = { path = "scripts" }
 scripts-release = { path = "scripts-release" }
 tar = { version = "0.4.46", default-features = false }

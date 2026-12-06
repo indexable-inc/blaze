@@ -46,6 +46,8 @@ export function nearest(x: number, z: number, solids: readonly Solid[] = SOLIDS)
 export type Box = { x0: number; x1: number; z0: number; z1: number };
 /** Walkable ground: a box, less the boxes in `out` (the corners of it that are not the clearing). */
 export type Bounds = Box & { out?: readonly Box[] };
+/** `b` with `d` taken off it all round: its box `d` in from each side, each box cut out of it `d` wider. */
+export const inset = (b: Bounds, d: number): Bounds => ({ x0: b.x0 + d, x1: b.x1 - d, z0: b.z0 + d, z1: b.z1 - d, out: b.out?.map((o) => ({ x0: o.x0 - d, x1: o.x1 + d, z0: o.z0 - d, z1: o.z1 + d })) });
 /** Whether a body of radius `r` at (x, z) is wholly on the ground `b`: inside its box and clear of every box cut out of it. */
 export function within(b: Bounds, x: number, z: number, r: number): boolean {
 	if (x < b.x0 + r || x > b.x1 - r || z < b.z0 + r || z > b.z1 - r) return false;

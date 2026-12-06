@@ -4124,3 +4124,532 @@ fn macho_native_objc_dylib_binds_program_imports_via_flat_lookup() {
     let plain_bytes = exported(&plain_prog, Platform::MacosArm64);
     check::macho(&plain_bytes).expect("control plain Mach-O validates with ordinal 1");
 }
+
+/// Verifies Mach-O `LC_LOAD_DYLIB` dead-stripping:
+/// 1. When `natives` declares `/usr/lib/libiconv.2.dylib` (from `libc`'s unused `#[link(name = "iconv")]`)
+///    and the binary only imports `_exit` (zero `iconv` symbols), `macho.rs` drops `libiconv.2.dylib`,
+///    emits ONLY `/usr/lib/libSystem.B.dylib`, and binds `_exit` directly to ordinal 1 (`libSystem`).
+/// 2. Control: when the binary actually imports `iconv_open`, `/usr/lib/libiconv.2.dylib` IS kept
+///    alongside `/usr/lib/libSystem.B.dylib` with `FLAT_LOOKUP` binding.
+#[test]
+fn macho_dead_strips_unused_libiconv_dylib_and_keeps_when_referenced() {
+    use blaze_native::Platform as NativePlatform;
+    use blaze_native::image::{Image, Placed, Region};
+    use blaze_native::libraries::{Library, LibraryKind, Linked, Source, source};
+
+    use crate::native_dylib::FLAT_LOOKUP;
+
+    let alloc = blaze_own::testing::heap().alloc();
+
+    let linked_stub = |kind: LibraryKind, name: &'static str, stub: &'static [u8]| -> Linked<'static> {
+        let Ok(Source::Stub(at)) = source(NativePlatform::MacosArm64, Library { kind, name }) else {
+            panic!("`{name}` must resolve via macOS SDK stub");
+        };
+        at.linked(stub).unwrap_or_else(|e| panic!("parse stub for `{name}`: {e}"))
+    };
+
+    const LIB_SYSTEM_TBD: &[u8] =
+        b"--- !tapi-tbd\ntbd-version: 4\ntargets: [ arm64e-macos ]\ninstall-name: '/usr/lib/libSystem.B.dylib'\n...\n";
+    const LIB_ICONV_TBD: &[u8] =
+        b"--- !tapi-tbd\ntbd-version: 4\ntargets: [ arm64e-macos ]\ninstall-name: '/usr/lib/libiconv.2.dylib'\n...\n";
+
+    const START: u64 = 0x4000;
+    const DESC_LEN: u64 = 48;
+    let build_img = || {
+        let mut regions: AVec<'static, Placed> = Vec::new_in(alloc);
+        let rows: [(Region, u64, u64, u8); 12] = [
+            (Region::Text, START, 0, 2),
+            (Region::Const, START, 0, 0),
+            (Region::EhFrame, START, 0, 3),
+            (Region::UnwindInfo, START, 0, 2),
+            (Region::Got, START, 0, 3),
+            (Region::Data, START, DESC_LEN, 3),
+            (Region::Words, START + DESC_LEN, 0, 3),
+            (Region::Inits, START + DESC_LEN, 0, 3),
+            (Region::ThreadVars, START + DESC_LEN, 0, 3),
+            (Region::ThreadData, START + DESC_LEN, 0, 0),
+            (Region::ThreadZero, START + DESC_LEN, 0, 0),
+            (Region::Zero, START + DESC_LEN, 0, 3),
+        ];
+        for (region, at, len, align_log2) in rows {
+            regions.push(Placed { region, at, len, align_log2 });
+        }
+        let mut img_bytes: AVec<'static, u8> = Vec::new_in(alloc);
+        img_bytes.resize(usize::try_from(DESC_LEN).unwrap(), 0);
+        let mut exports: AVec<'static, (&'static [u8], u64)> = Vec::new_in(alloc);
+        exports.push((b"___blaze_native_v1", START));
+        let mut libraries: AVec<'static, Linked<'static>> = Vec::new_in(alloc);
+        libraries.push(linked_stub(LibraryKind::Dylib, "c", LIB_SYSTEM_TBD));
+        libraries.push(linked_stub(LibraryKind::Dylib, "iconv", LIB_ICONV_TBD));
+        Image {
+            platform: NativePlatform::MacosArm64,
+            regions,
+            bytes: img_bytes,
+            file_start: START,
+            end: START + DESC_LEN,
+            fixups: Vec::new_in(alloc),
+            tls: Vec::new_in(alloc),
+            imports: Vec::new_in(alloc),
+            exports,
+            words: Vec::new_in(alloc),
+            inits: 0,
+            descriptor_at: START,
+            libraries,
+            unwind: Vec::new_in(alloc),
+            frames: Vec::new_in(alloc),
+            eh_pointers: Vec::new_in(alloc),
+        }
+    };
+
+    fn parse_dylibs_and_ordinals<'a>(out: &'a [u8], alloc: Alloc<'a>) -> (AVec<'a, &'a str>, AVec<'a, u16>) {
+        let r32 = |at: usize| u32::from_le_bytes(out[at..at + 4].try_into().unwrap());
+        let r64 = |at: usize| u64::from_le_bytes(out[at..at + 8].try_into().unwrap());
+        let rcstr = |at: usize| -> &'a str {
+            let len = out[at..].iter().position(|&b| b == 0).expect("NUL");
+            core::str::from_utf8(&out[at..at + len]).expect("utf8")
+        };
+        let ncmds = usize::try_from(r32(16)).unwrap();
+        let mut off = 32usize;
+        let mut dylibs: AVec<'a, &'a str> = Vec::new_in(alloc);
+        let mut fixups_off = None;
+        for _ in 0..ncmds {
+            let cmd = r32(off);
+            let sz = usize::try_from(r32(off + 4)).unwrap();
+            if cmd == macho::LC_LOAD_DYLIB {
+                let name_off = usize::try_from(r32(off + 8)).unwrap();
+                dylibs.push(rcstr(off + name_off));
+            } else if cmd == macho::LC_DYLD_CHAINED_FIXUPS {
+                fixups_off = Some(usize::try_from(r32(off + 8)).unwrap());
+            }
+            off += sz;
+        }
+        let fx = fixups_off.expect("LC_DYLD_CHAINED_FIXUPS");
+        let imports_off = fx + usize::try_from(r32(fx + 8)).unwrap();
+        let imports_count = usize::try_from(r32(fx + 16)).unwrap();
+        let mut ordinals: AVec<'a, u16> = Vec::new_in(alloc);
+        for k in 0..imports_count {
+            let row = r64(imports_off + 16 * k);
+            ordinals.push(u16::try_from(row & 0xFFFF).unwrap());
+        }
+        (dylibs, ordinals)
+    }
+
+    // 1. Unused `libiconv.2.dylib` is stripped; only `/usr/lib/libSystem.B.dylib` remains and `_exit` binds to ordinal 1.
+    let img_unused = build_img();
+    let main_unused = rec(&[STP, MOV_FP, ADRP_X16, LDR_X16, BLR_X16, LDP, RET], &[], &[(8, "exit")]);
+    let fs_unused = [RecordFunction { symbol: sym("main"), record: read_v2(&main_unused), tier: Tier::Fast }];
+    let prog_unused = RecordsProgramIn {
+        name: "dead-strip-unused-iconv",
+        functions: &fs_unused,
+        data: &[],
+        entry: Entry::CMain { main: sym("main") },
+        panic: Panic::Abort,
+        personality: None,
+        tls: None,
+        profile: None,
+        natives: Some(&img_unused),
+        exports: &[],
+        inits: &[],
+        bootstrap_init: None,
+        symbol_names: &[],
+        producer: None,
+    };
+    let mut out_unused = Vec::new_in(alloc);
+    export_records(&prog_unused, Platform::MacosArm64, &mut out_unused, alloc).expect("export without iconv use");
+    let (dylibs_unused, ords_unused) = parse_dylibs_and_ordinals(&out_unused, alloc);
+    assert_eq!(dylibs_unused.as_slice(), &["/usr/lib/libSystem.B.dylib"]);
+    assert_eq!(ords_unused.as_slice(), &[1u16]);
+
+    // 2. Control: referencing `iconv_open` keeps `/usr/lib/libiconv.2.dylib` and uses FLAT_LOOKUP.
+    let img_used = build_img();
+    let main_used = rec(
+        &[STP, MOV_FP, ADRP_X16, LDR_X16, BLR_X16, ADRP_X16, LDR_X16, BLR_X16, LDP, RET],
+        &[],
+        &[(8, "iconv_open"), (20, "exit")],
+    );
+    let fs_used = [RecordFunction { symbol: sym("main"), record: read_v2(&main_used), tier: Tier::Fast }];
+    let prog_used = RecordsProgramIn {
+        name: "dead-strip-used-iconv",
+        functions: &fs_used,
+        data: &[],
+        entry: Entry::CMain { main: sym("main") },
+        panic: Panic::Abort,
+        personality: None,
+        tls: None,
+        profile: None,
+        natives: Some(&img_used),
+        exports: &[],
+        inits: &[],
+        bootstrap_init: None,
+        symbol_names: &[],
+        producer: None,
+    };
+    let mut out_used = Vec::new_in(alloc);
+    export_records(&prog_used, Platform::MacosArm64, &mut out_used, alloc).expect("export with iconv use");
+    let (dylibs_used, ords_used) = parse_dylibs_and_ordinals(&out_used, alloc);
+    assert_eq!(dylibs_used.as_slice(), &["/usr/lib/libSystem.B.dylib", "/usr/lib/libiconv.2.dylib"]);
+    assert_eq!(ords_used.as_slice(), &[FLAT_LOOKUP, FLAT_LOOKUP]);
+}
+
+/// Rule 23 causal proof for bounded Cache-Directed Sort (`CDSort`) in `layout::pack_tier_ext_tsp`:
+/// 1. Multi-caller / bidirectional call-distance graph: CDSort evaluates aggregate multi-level
+///    (64 B cache-line + 4 KB / 16 KB page) gain across all cross-edges, packing tightly coupled
+///    hot clusters onto a single 16 KB page instead of letting a single slightly heavier edge to
+///    a large function consume the page budget as naive single-edge C³ does — strictly reducing
+///    BOTH weighted call distance AND 16 KB page crossings (while staying permutation-invariant).
+/// 2. Reverse merge orientation (`B ++ A` vs `A ++ B`): on an asymmetric bidirectional chain pair,
+///    CDSort picks the reverse concatenation `B ++ A` to avoid placing a 6 KB padding body between
+///    hot caller/callee endpoints, strictly beating naive C³'s `A ++ B`.
+/// 3. Strict `MAX_CDSORT_CHAIN_LEN` (`128`) bound: on a 160-function chain totaling 9,216 B
+///    (`<= 16,384` B page cap), CDSort splits at `<= MAX_CDSORT_CHAIN_LEN` functions per chain so
+///    the denser 32 B tail sorts before `f_0` and no consecutive chain run exceeds 128 functions.
+#[test]
+fn cdsort_beats_single_edge_c3_and_enforces_chain_len_bound() {
+    use core::fmt::Write as _;
+
+    use blaze_own::AString;
+
+    use crate::layout::MAX_CDSORT_CHAIN_LEN;
+
+    const APPLE_PAGE: u64 = 16_384;
+    let alloc = blaze_own::testing::heap().alloc();
+    let plan = macho::plan();
+
+    // Builds a distinct sealed `bzcode10` record of exact size `target_bytes` (16-aligned) with
+    // direct calls `(callee, multiplicity)` in order.
+    let make_cdsort_fn = |tag: u16, calls: &[(Symbol, u32)], target_bytes: usize| -> AVec<'static, u8> {
+        let mut r = Emitted::new_in(alloc);
+        r.code.extend_from_slice(&STP.to_le_bytes());
+        r.code.extend_from_slice(&MOV_FP.to_le_bytes());
+        let movz = 0x5280_0000u32 | (u32::from(tag) << 5);
+        r.code.extend_from_slice(&movz.to_le_bytes());
+        for &(callee, mult) in calls {
+            for _ in 0..mult {
+                let at = u32::try_from(r.code.len()).unwrap();
+                r.code.extend_from_slice(&ADRP_X16.to_le_bytes());
+                r.code.extend_from_slice(&LDR_X16.to_le_bytes());
+                r.code.extend_from_slice(&BLR_X16.to_le_bytes());
+                let target = u32::try_from(r.targets.len()).unwrap();
+                r.targets.push(Target { space: Space::Func, symbol: callee });
+                r.relocs.push(Reloc { at, in_relro: false, kind: RelocKind::GotPage21, target, addend: 0 });
+                r.relocs.push(Reloc { at: at + 4, in_relro: false, kind: RelocKind::GotPageOff12, target, addend: 0 });
+            }
+        }
+        while r.code.len() + 8 < target_bytes {
+            r.code.extend_from_slice(&NOP.to_le_bytes());
+        }
+        r.code.extend_from_slice(&LDP.to_le_bytes());
+        r.code.extend_from_slice(&RET.to_le_bytes());
+        assert_eq!(r.code.len(), target_bytes, "synthetic function byte size must equal target_bytes");
+        declare(&mut r, &TestDeclares).unwrap();
+        let mut out = Vec::new_in(alloc);
+        encode(&seal(r).unwrap(), &mut out);
+        out
+    };
+
+    // Pre-upgrade naive single-edge C³ reference baseline: sorts individual directed edges by
+    // descending weight and merges greedily via `if off_v == 0 { A ++ B } else { B ++ A }` up to
+    // `page_cap`, then orders surviving chains by descending `weight / bytes`.
+    let naive_single_edge_c3 = |sizes: &[u64], edges: &[(usize, usize, u32)], text_at: u64, page_cap: u64| -> std::vec::Vec<(usize, u64, u64)> {
+        let n = sizes.len();
+        let mut in_calls = std::vec![0u64; n];
+        for &(_, v, mult) in edges {
+            in_calls[v] += u64::from(mult);
+        }
+        let node_weight: std::vec::Vec<u64> = in_calls.iter().map(|&c| 1 + c * 4).collect();
+
+        // Iterative DFS preorder from entry node 0 in call-site order.
+        let mut dfs_pre = std::vec![u32::MAX; n];
+        let mut stack = std::vec![0usize];
+        let mut next_pre = 0u32;
+        while let Some(u) = stack.pop() {
+            if dfs_pre[u] != u32::MAX {
+                continue;
+            }
+            dfs_pre[u] = next_pre;
+            next_pre += 1;
+            let callees: std::vec::Vec<usize> = edges.iter().filter(|&&(src, _, _)| src == u).map(|&(_, dst, _)| dst).collect();
+            for &v in callees.iter().rev() {
+                if dfs_pre[v] == u32::MAX {
+                    stack.push(v);
+                }
+            }
+        }
+
+        let mut ranked_edges: std::vec::Vec<(u64, u32, u32, usize, usize)> = edges
+            .iter()
+            .map(|&(u, v, mult)| {
+                let w = u64::from(mult) * 64 + node_weight[v].min(63);
+                (w, dfs_pre[v], dfs_pre[u], u, v)
+            })
+            .collect();
+        ranked_edges.sort_unstable_by(|a, b| {
+            b.0.cmp(&a.0)
+                .then_with(|| a.1.cmp(&b.1))
+                .then_with(|| a.2.cmp(&b.2))
+                .then_with(|| a.3.cmp(&b.3))
+                .then_with(|| a.4.cmp(&b.4))
+        });
+
+        let mut chains: std::vec::Vec<std::vec::Vec<usize>> = (0..n).map(|i| std::vec![i]).collect();
+        let mut chain_bytes: std::vec::Vec<u64> = sizes.to_vec();
+        let mut chain_weight: std::vec::Vec<u64> = node_weight.clone();
+        let mut chain_rank: std::vec::Vec<u32> = dfs_pre.clone();
+        let mut alive = std::vec![true; n];
+        let mut chain_of: std::vec::Vec<usize> = (0..n).collect();
+        let mut off_in_chain = std::vec![0u64; n];
+
+        for (_, _, _, u, v) in ranked_edges {
+            let ca = chain_of[u];
+            let cb = chain_of[v];
+            if ca == cb || !alive[ca] || !alive[cb] {
+                continue;
+            }
+            if chain_bytes[ca] + chain_bytes[cb] > page_cap {
+                continue;
+            }
+            let (dst, src) = if off_in_chain[v] == 0 { (ca, cb) } else { (cb, ca) };
+            let base = chain_bytes[dst];
+            let moved = core::mem::take(&mut chains[src]);
+            for &node in &moved {
+                chain_of[node] = dst;
+                off_in_chain[node] += base;
+            }
+            chains[dst].extend_from_slice(&moved);
+            chain_bytes[dst] += chain_bytes[src];
+            chain_weight[dst] += chain_weight[src];
+            chain_rank[dst] = chain_rank[dst].min(chain_rank[src]);
+            alive[src] = false;
+        }
+
+        let mut order_chains: std::vec::Vec<usize> = (0..n).filter(|&c| alive[c]).collect();
+        order_chains.sort_unstable_by(|&a, &b| {
+            let lhs = u128::from(chain_weight[b]) * u128::from(chain_bytes[a].max(1));
+            let rhs = u128::from(chain_weight[a]) * u128::from(chain_bytes[b].max(1));
+            lhs.cmp(&rhs)
+                .then_with(|| chain_weight[b].cmp(&chain_weight[a]))
+                .then_with(|| chain_rank[a].cmp(&chain_rank[b]))
+                .then_with(|| chains[a][0].cmp(&chains[b][0]))
+        });
+
+        let mut cur = text_at;
+        let mut placed = std::vec::Vec::with_capacity(n);
+        for c in order_chains {
+            for &node in &chains[c] {
+                cur = (cur + 15) & !15;
+                placed.push((node, cur, sizes[node]));
+                cur += sizes[node];
+            }
+        }
+        placed
+    };
+
+    // Evaluates `(weighted_call_distance, page_16k_crossings)` over all directed call edges.
+    let eval_call_metrics = |placed: &[(usize, u64, u64)], edges: &[(usize, usize, u32)]| -> (u64, u64) {
+        let mut weighted_dist = 0u64;
+        let mut page_crossings = 0u64;
+        for &(u, v, mult) in edges {
+            let (_, at_u, len_u) = placed.iter().copied().find(|&(id, _, _)| id == u).expect("caller placed");
+            let (_, at_v, _) = placed.iter().copied().find(|&(id, _, _)| id == v).expect("callee placed");
+            let caller_mid = at_u + len_u / 2;
+            let callee_entry = at_v;
+            weighted_dist += u64::from(mult) * caller_mid.abs_diff(callee_entry);
+            if caller_mid / APPLE_PAGE != callee_entry / APPLE_PAGE {
+                page_crossings += u64::from(mult);
+            }
+        }
+        (weighted_dist, page_crossings)
+    };
+
+    // ---- 1. Multi-caller / bidirectional call-distance graph: CDSort vs naive single-edge C³ ----
+    // Four 1 KB hot functions (`a1, a2, b1, b2`) with strong internal calls (9x/8x) and 8
+    // bidirectional cross-edges (4x each = 32 total calls between `{a1,a2}` and `{b1,b2}`), plus
+    // a 13.5 KB `big_distractor` whose single edge `big_distractor -> a1` (5x) is slightly heavier
+    // than any ONE of the 8 cross-edges (4x). Naive single-edge C³ merges `[big_distractor, a1, a2]`
+    // first, exhausting the 16 KB budget and pushing `{a1,a2}` onto Page 1 across `big_distractor`.
+    // Bounded CDSort aggregates all 8 cross-edges and size-normalizes gain, packing all four hot
+    // functions contiguously onto Page 0 with 0 page crossings and >3x lower weighted call distance.
+    let g1_syms = [
+        sym("cdsort_a1"),
+        sym("cdsort_a2"),
+        sym("cdsort_b1"),
+        sym("cdsort_b2"),
+        sym("cdsort_big_distractor"),
+    ];
+    let g1_sizes: [u64; 5] = [1_024, 1_024, 1_024, 1_024, 13_824];
+    let g1_edges: &[(usize, usize, u32)] = &[
+        (0, 1, 9), // a1 -> a2
+        (0, 2, 4), // a1 -> b1
+        (0, 3, 4), // a1 -> b2
+        (0, 4, 1), // a1 -> big_distractor
+        (1, 0, 8), // a2 -> a1
+        (1, 2, 4), // a2 -> b1
+        (1, 3, 4), // a2 -> b2
+        (2, 3, 9), // b1 -> b2
+        (2, 0, 4), // b1 -> a1
+        (2, 1, 4), // b1 -> a2
+        (3, 2, 8), // b2 -> b1
+        (3, 0, 4), // b2 -> a1
+        (3, 1, 4), // b2 -> a2
+        (4, 0, 5), // big_distractor -> a1 (single edge > 4x, traps single-edge C³!)
+    ];
+    let g1_recs: std::vec::Vec<AVec<'static, u8>> = (0..5)
+        .map(|u| {
+            let calls: std::vec::Vec<(Symbol, u32)> = g1_edges
+                .iter()
+                .filter(|&&(src, _, _)| src == u)
+                .map(|&(_, dst, mult)| (g1_syms[dst], mult))
+                .collect();
+            make_cdsort_fn(u16::try_from(u + 1).unwrap(), &calls, usize::try_from(g1_sizes[u]).unwrap())
+        })
+        .collect();
+    let g1_members: std::vec::Vec<Member<'_>> = (0..5)
+        .map(|i| Member { symbol: g1_syms[i], record: read_v2(&g1_recs[i]), tier: Some(Tier::Fast) })
+        .collect();
+    let g1_members_rev: std::vec::Vec<Member<'_>> = g1_members.iter().rev().copied().collect();
+
+    let laid_g1 = lay_out(&g1_members, &[], g1_syms[0], None, plan, 0, alloc).expect("CDSort lay_out g1");
+    let laid_g1_rev = lay_out(&g1_members_rev, &[], g1_syms[0], None, plan, 0, alloc).expect("CDSort lay_out g1 reversed");
+    assert_eq!(laid_g1.placed.as_slice(), laid_g1_rev.placed.as_slice(), "CDSort must be invariant to input permutation");
+    assert_eq!(laid_g1.text.as_slice(), laid_g1_rev.text.as_slice(), "CDSort text bytes must be permutation-invariant");
+
+    let cdsort_g1_placed: std::vec::Vec<(usize, u64, u64)> = laid_g1
+        .placed
+        .iter()
+        .map(|p| {
+            let id = g1_syms.iter().position(|&s| s == p.symbol).expect("known symbol");
+            (id, p.at, p.len)
+        })
+        .collect();
+    let c3_g1_placed = naive_single_edge_c3(&g1_sizes, g1_edges, plan.text_at, APPLE_PAGE);
+
+    let (cdsort_dist, cdsort_crossings) = eval_call_metrics(&cdsort_g1_placed, g1_edges);
+    let (c3_dist, c3_crossings) = eval_call_metrics(&c3_g1_placed, g1_edges);
+    assert!(
+        cdsort_dist < c3_dist,
+        "CDSort weighted call distance ({cdsort_dist}) must strictly beat single-edge C³ ({c3_dist})"
+    );
+    assert!(
+        cdsort_crossings < c3_crossings,
+        "CDSort 16 KB page crossings ({cdsort_crossings}) must strictly beat single-edge C³ ({c3_crossings})"
+    );
+    assert_eq!(cdsort_crossings, 0, "CDSort must pack all 4 hot functions + distractor midpoint on Page 0 (0 crossings)");
+    assert!(c3_crossings >= 32, "control: naive single-edge C³ must suffer >= 32 page crossings (got {c3_crossings})");
+
+    // ---- 2. Reverse merge orientation (`B ++ A` vs `A ++ B`) on an asymmetric bidirectional pair ----
+    // `A = [u (512B), pad_a (6144B)]` and `B = [v (512B), pad_b (512B)]` with `u -> v` (5x) and
+    // `v -> u` (4x). Single-edge C³ sees `u -> v` with `off[v] == 0` and blindly concatenates
+    // `A ++ B = [u, pad_a, v, pad_b]`, separating `u` and `v` by 6.6 KB. CDSort evaluates both
+    // `A ++ B` and `B ++ A` and chooses reverse orientation `B ++ A = [v, pad_b, u, pad_a]`!
+    let g2_syms = [sym("orient_u"), sym("orient_pad_a"), sym("orient_v"), sym("orient_pad_b")];
+    let g2_sizes: [u64; 4] = [512, 6_144, 512, 512];
+    let g2_edges: &[(usize, usize, u32)] = &[
+        (0, 1, 20), // u -> pad_a
+        (1, 0, 16), // pad_a -> u
+        (2, 3, 12), // v -> pad_b
+        (3, 2, 10), // pad_b -> v
+        (0, 2, 5),  // u -> v (heavier single cross-edge; naive C³ picks A ++ B)
+        (2, 0, 4),  // v -> u
+    ];
+    let g2_recs: std::vec::Vec<AVec<'static, u8>> = (0..4)
+        .map(|u| {
+            let calls: std::vec::Vec<(Symbol, u32)> = g2_edges
+                .iter()
+                .filter(|&&(src, _, _)| src == u)
+                .map(|&(_, dst, mult)| (g2_syms[dst], mult))
+                .collect();
+            make_cdsort_fn(u16::try_from(100 + u).unwrap(), &calls, usize::try_from(g2_sizes[u]).unwrap())
+        })
+        .collect();
+    let g2_members: std::vec::Vec<Member<'_>> = (0..4)
+        .map(|i| Member { symbol: g2_syms[i], record: read_v2(&g2_recs[i]), tier: Some(Tier::Fast) })
+        .collect();
+    let laid_g2 = lay_out(&g2_members, &[], g2_syms[0], None, plan, 0, alloc).expect("CDSort lay_out g2");
+    let cdsort_g2_placed: std::vec::Vec<(usize, u64, u64)> = laid_g2
+        .placed
+        .iter()
+        .map(|p| {
+            let id = g2_syms.iter().position(|&s| s == p.symbol).expect("known symbol");
+            (id, p.at, p.len)
+        })
+        .collect();
+    let c3_g2_placed = naive_single_edge_c3(&g2_sizes, g2_edges, plan.text_at, APPLE_PAGE);
+    let (cdsort_g2_dist, _) = eval_call_metrics(&cdsort_g2_placed, g2_edges);
+    let (c3_g2_dist, _) = eval_call_metrics(&c3_g2_placed, g2_edges);
+    assert!(
+        cdsort_g2_dist < c3_g2_dist,
+        "CDSort reverse orientation ({cdsort_g2_dist}) must strictly beat naive C³ A++B ({c3_g2_dist})"
+    );
+    let u_at = laid_g2.placed.iter().find(|p| p.symbol == g2_syms[0]).unwrap().at;
+    let v_at = laid_g2.placed.iter().find(|p| p.symbol == g2_syms[2]).unwrap().at;
+    assert!(v_at < u_at, "CDSort must pick reverse orientation B ++ A placing v ({v_at:#x}) before u ({u_at:#x})");
+    assert_eq!(u_at - v_at, 1_024, "v and u must be separated only by v + pad_b (1024 B), not 6 KB pad_a");
+
+    // ---- 3. Strict `MAX_CDSORT_CHAIN_LEN` (128) bound on a 160-function synthetic chain ----
+    // 128 head functions (64 B each) + 32 tail functions (32 B each) = 9,216 B total (<= 16 KB
+    // page_cap, so ONLY `MAX_CDSORT_CHAIN_LEN = 128` can split the chain). Splitting lets the
+    // higher-density 32 B tail chain sort ahead of `f_0`, and every consecutive chain run in
+    // `laid.placed` has length `<= MAX_CDSORT_CHAIN_LEN`.
+    const CHAIN_N: usize = MAX_CDSORT_CHAIN_LEN + 32;
+    let mut chain_syms: std::vec::Vec<Symbol> = std::vec::Vec::with_capacity(CHAIN_N);
+    let mut name_buf = AString::new_in(alloc);
+    for i in 0..CHAIN_N {
+        name_buf.clear();
+        let _ = write!(name_buf, "cdsort_chain_fn_{i}");
+        chain_syms.push(sym(name_buf.as_str()));
+    }
+    let chain_recs: std::vec::Vec<AVec<'static, u8>> = (0..CHAIN_N)
+        .map(|i| {
+            let bytes = if i < MAX_CDSORT_CHAIN_LEN { 64 } else { 32 };
+            let next_call = if i + 1 < CHAIN_N {
+                std::vec![(chain_syms[i + 1], 1u32)]
+            } else {
+                std::vec::Vec::new()
+            };
+            make_cdsort_fn(u16::try_from(1_000 + i).unwrap(), &next_call, bytes)
+        })
+        .collect();
+    let chain_members: std::vec::Vec<Member<'_>> = (0..CHAIN_N)
+        .map(|i| Member { symbol: chain_syms[i], record: read_v2(&chain_recs[i]), tier: Some(Tier::Fast) })
+        .collect();
+    let chain_members_rev: std::vec::Vec<Member<'_>> = chain_members.iter().rev().copied().collect();
+
+    let laid_chain = lay_out(&chain_members, &[], chain_syms[0], None, plan, 0, alloc).expect("CDSort lay_out 160-chain");
+    let laid_chain_rev = lay_out(&chain_members_rev, &[], chain_syms[0], None, plan, 0, alloc).expect("CDSort lay_out 160-chain reversed");
+    assert_eq!(laid_chain.placed.as_slice(), laid_chain_rev.placed.as_slice(), "160-chain CDSort must be permutation-invariant");
+    assert_eq!(laid_chain.text.as_slice(), laid_chain_rev.text.as_slice());
+    assert_eq!(laid_chain.placed.len(), CHAIN_N);
+    assert!(laid_chain.placed.iter().all(|p| !p.folded), "all 160 synthetic chain functions must remain distinct");
+    assert_eq!(
+        laid_chain.text.len(),
+        MAX_CDSORT_CHAIN_LEN * 64 + 32 * 32,
+        "total code (9,216 B) fits well inside one 16 KB page so only MAX_CDSORT_CHAIN_LEN splits it"
+    );
+
+    let placed_ids: std::vec::Vec<usize> = laid_chain
+        .placed
+        .iter()
+        .map(|p| chain_syms.iter().position(|&s| s == p.symbol).expect("chain symbol"))
+        .collect();
+    let pos_0 = placed_ids.iter().position(|&id| id == 0).expect("f_0 placed");
+    let pos_last = placed_ids.iter().position(|&id| id == CHAIN_N - 1).expect("f_159 placed");
+    assert!(
+        pos_last < pos_0,
+        "MAX_CDSORT_CHAIN_LEN ({MAX_CDSORT_CHAIN_LEN}) must split the 160-node chain so the denser 32 B tail (pos {pos_last}) sorts ahead of f_0 (pos {pos_0})"
+    );
+
+    let mut max_run = 1usize;
+    let mut cur_run = 1usize;
+    for win in placed_ids.windows(2) {
+        if win[1] == win[0] + 1 {
+            cur_run += 1;
+            max_run = max_run.max(cur_run);
+        } else {
+            cur_run = 1;
+        }
+    }
+    assert!(
+        max_run >= 2 && max_run <= MAX_CDSORT_CHAIN_LEN,
+        "every merged chain run must satisfy 2 <= max_run ({max_run}) <= MAX_CDSORT_CHAIN_LEN ({MAX_CDSORT_CHAIN_LEN})"
+    );
+}

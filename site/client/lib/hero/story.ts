@@ -103,7 +103,8 @@ export const holdFire = (on = true) => {
 const SEED = 1;
 /** Asked for a second further ahead than this many steps, the simulation starts afresh a day before it instead of walking there. */
 const FAR = Math.round((3 * DAY) / DT);
-let sim = new Sim(SEED);
+// (Made at the first `at`, not when the module loads: a worker that loads it only for the model never needs one.)
+let sim: Sim | null = null;
 /**
  * What the simulation was begun with: a rehearsal (behave.ts `rehearsal`'s text) and scenes asked for (behave.ts
  * `askedScenes`' text), or ''. scripts/hero-shot.ts `--rehearse` sets `globalThis.__heroRehearse`, for a still of an act
@@ -117,11 +118,11 @@ const begin = (rehearse: string, scenes: string) => {
 	return s;
 };
 /** The simulation at second `time`: stepped on from where it was, or begun again when `time` is behind it or far ahead. */
-function simAt(time: number, input: Input): Sim {
+function simAt(time: number, input: Input, by = Infinity): Sim {
 	const target = Math.max(0, Math.round(time / DT));
 	const g = globalThis as { __heroRehearse?: string; __heroScenes?: string };
 	const asked = `${g.__heroRehearse ?? ''}|${g.__heroScenes ?? ''}`;
-	if (asked !== rehearsed) {
+	if (!sim || asked !== rehearsed) {
 		rehearsed = asked;
 		sim = begin(g.__heroRehearse ?? '', g.__heroScenes ?? '');
 	} else if (target < sim.tick || target - sim.tick > FAR) {
@@ -129,13 +130,18 @@ function simAt(time: number, input: Input): Sim {
 		// A whole number of days in, so the hour is right; the day before the one asked for, so the two are in their routine.
 		sim.tick = Math.max(0, Math.floor(time / DAY) - 1) * Math.round(DAY / DT);
 	}
-	while (sim.tick < target) sim.step(input);
+	while (sim.tick < target && performance.now() < by) sim.step(input);
 	return sim;
 }
+/**
+ * Steps the simulation toward second `time` until `by` (`performance.now()`), and says whether it got there: mount.ts
+ * walks it to the still's second in slices, so the page and the GPU's set-up run between them; `at` then only draws.
+ */
+export const walk = (time: number, input: Input, by: number): boolean => simAt(time, input, by).tick >= Math.max(0, Math.round(time / DT));
 /** Whether a press now would start the story (it does not while the two are on their way to their marks, or it runs). */
-export const canStart = (_time?: number, _pressed?: number) => sim.canStart;
+export const canStart = (_time?: number, _pressed?: number) => sim?.canStart ?? false;
 /** What happened in the simulation after second `from`, up to second `to`: footfalls, keys, a yawn, a shake, a splash. */
-export const cues = (from: number, to: number): SimEvent[] => sim.events.filter((e) => e.time > from && e.time <= to);
+export const cues = (from: number, to: number): SimEvent[] => (sim?.events ?? []).filter((e) => e.time > from && e.time <= to);
 
 /** The frame at second `time`: the page's simulation stepped there. */
 export const at = (time: number, input: Input): Frame => frameOf(simAt(time, input), time, input);
@@ -185,7 +191,10 @@ export function frameOf(w: Sim, time: number, input: Input): Frame {
 	const fp = w.fox.pose;
 	robotBones(rp, bones);
 	const fox = foxBones(fp, bones);
-	CLICKS[1].at = [fp.x, groundAt(fp.x, fp.z) + 0.26, fp.z];
+	// (The fox up on the machine, or in the air on a jump there: over what its feet are on, `rise` up.)
+	const fm = w.fox.mover;
+	const under = fm.level || fm.flight ? (fp.ground[0] + fp.ground[1] + fp.ground[2] + fp.ground[3]) / 4 + fp.rise : groundAt(fp.x, fp.z);
+	CLICKS[1].at = [fp.x, under + 0.26, fp.z];
 	CLICKS[2].at = [rp.x, groundAt(rp.x, rp.z) + 0.6, rp.z];
 	const tailTip = fox.tailTip;
 
