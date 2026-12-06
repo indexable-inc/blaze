@@ -447,7 +447,7 @@ pub const fn f32_to_f8e5m2_bits(bits: u32, mode: Fp8Overflow) -> u8 {
 /// Emits `Op::Assume` range facts proving `val` lies in `[0, (1<<bits)-1]` (unsigned) or
 /// `[-(1<<(bits-1)), (1<<(bits-1))-1]` (signed) so downstream `bce`/egraph/opt passes can
 /// exploit tight sub-byte ranges.
-pub fn emit_int_range_assume<A: Allocator + Clone, S: Sink>(b: &mut Builder<A, S>, val: Value, spec: QuantInt) {
+pub fn emit_int_range_assume<A: Allocator + Clone, S: Sink<A>>(b: &mut Builder<A, S>, val: Value, spec: QuantInt) {
     let ty = spec.storage_ty();
     if !spec.signed {
         let max_c = b.iconst(ty, u128::from(spec.mask_u64()));
@@ -467,7 +467,7 @@ pub fn emit_int_range_assume<A: Allocator + Clone, S: Sink>(b: &mut Builder<A, S
 
 /// Normalizes `val` (held in `spec.storage_ty()`) to `spec.bits` — zero-extending unsigned via
 /// `and` or sign-extending signed via `shl; ashr` — and emits [`emit_int_range_assume`].
-pub fn emit_subbyte_normalize<A: Allocator + Clone, S: Sink>(b: &mut Builder<A, S>, val: Value, spec: QuantInt) -> Value {
+pub fn emit_subbyte_normalize<A: Allocator + Clone, S: Sink<A>>(b: &mut Builder<A, S>, val: Value, spec: QuantInt) -> Value {
     let ty = spec.storage_ty();
     let norm = if spec.bits == spec.storage_bits() {
         val
@@ -485,7 +485,7 @@ pub fn emit_subbyte_normalize<A: Allocator + Clone, S: Sink>(b: &mut Builder<A, 
 
 /// Lowers a sub-byte / odd-width binary operation (`Add`, `Sub`, `Mul`, `And`, `Or`, `Xor`)
 /// cleanly to storage-width LIR ops, normalizing and emitting `Op::Assume` range facts.
-pub fn emit_subbyte_binop<A: Allocator + Clone, S: Sink>(
+pub fn emit_subbyte_binop<A: Allocator + Clone, S: Sink<A>>(
     b: &mut Builder<A, S>,
     op: Op,
     lhs: Value,
@@ -506,7 +506,7 @@ pub fn emit_subbyte_binop<A: Allocator + Clone, S: Sink>(
 /// Lowers a sub-byte / odd-width comparison directly to `Op::Icmp` (no normalization needed
 /// under the extended invariant).
 #[inline]
-pub fn emit_subbyte_cmp<A: Allocator + Clone, S: Sink>(
+pub fn emit_subbyte_cmp<A: Allocator + Clone, S: Sink<A>>(
     b: &mut Builder<A, S>,
     cond: IntCond,
     lhs: Value,
@@ -517,7 +517,7 @@ pub fn emit_subbyte_cmp<A: Allocator + Clone, S: Sink>(
 
 /// Lowers a cast between two arbitrary-width integers `from -> to` (zero-extend, sign-extend,
 /// or truncate across storage widths, followed by normalization and `Op::Assume` range proof).
-pub fn emit_subbyte_cast<A: Allocator + Clone, S: Sink>(
+pub fn emit_subbyte_cast<A: Allocator + Clone, S: Sink<A>>(
     b: &mut Builder<A, S>,
     val: Value,
     from: QuantInt,
@@ -540,7 +540,7 @@ pub fn emit_subbyte_cast<A: Allocator + Clone, S: Sink>(
 /// Lowers a packed `Soa` sub-byte column load for `u1`, `u2`, `u4`, or `i4` (`bits in {1, 2, 4}`):
 /// computes `byte_off = elem_idx >> shift`, `bit_off = (elem_idx & elem_mask) * bits`, loads
 /// one byte, shifts right by `bit_off`, and normalizes with `Op::Assume` range proof.
-pub fn emit_packed_soa_load<A: Allocator + Clone, S: Sink>(
+pub fn emit_packed_soa_load<A: Allocator + Clone, S: Sink<A>>(
     b: &mut Builder<A, S>,
     base_ptr: Value,
     elem_idx: Value,
@@ -572,7 +572,7 @@ pub fn emit_packed_soa_load<A: Allocator + Clone, S: Sink>(
 
 /// Lowers a packed `Soa` sub-byte column store for `u1`, `u2`, `u4`, or `i4` (`bits in {1, 2, 4}`):
 /// performs exact bitfield insert (`(old & !(mask << bit_off)) | ((val & mask) << bit_off)`).
-pub fn emit_packed_soa_store<A: Allocator + Clone, S: Sink>(
+pub fn emit_packed_soa_store<A: Allocator + Clone, S: Sink<A>>(
     b: &mut Builder<A, S>,
     base_ptr: Value,
     elem_idx: Value,
@@ -618,18 +618,18 @@ pub fn emit_packed_soa_store<A: Allocator + Clone, S: Sink>(
 
 /// Lowers `f16 -> f32` via native LIR `Op::Fpext` (compiles to hardware `fcvt s, h` on arm64).
 #[inline]
-pub fn emit_f16_to_f32<A: Allocator + Clone, S: Sink>(b: &mut Builder<A, S>, val: Value) -> Value {
+pub fn emit_f16_to_f32<A: Allocator + Clone, S: Sink<A>>(b: &mut Builder<A, S>, val: Value) -> Value {
     b.convert(Op::Fpext, Flags::NONE, Ty::F32, val)
 }
 
 /// Lowers `f32 -> f16` via native LIR `Op::Fptrunc` (compiles to hardware `fcvt h, s` on arm64).
 #[inline]
-pub fn emit_f32_to_f16<A: Allocator + Clone, S: Sink>(b: &mut Builder<A, S>, val: Value) -> Value {
+pub fn emit_f32_to_f16<A: Allocator + Clone, S: Sink<A>>(b: &mut Builder<A, S>, val: Value) -> Value {
     b.convert(Op::Fptrunc, Flags::NONE, Ty::F16, val)
 }
 
 /// Lowers `bf16` (held as `Ty::I16`) -> `Ty::F32` via zero-extend + `shl 16` + `bitcast`.
-pub fn emit_bf16_to_f32<A: Allocator + Clone, S: Sink>(b: &mut Builder<A, S>, bf16_bits: Value) -> Value {
+pub fn emit_bf16_to_f32<A: Allocator + Clone, S: Sink<A>>(b: &mut Builder<A, S>, bf16_bits: Value) -> Value {
     let wide = b.convert(Op::Zext, Flags::NONE, Ty::I32, bf16_bits);
     let c16 = b.iconst(Ty::I32, 16);
     let shifted = b.binary(Op::Shl, Flags::NONE, wide, c16);
@@ -638,7 +638,7 @@ pub fn emit_bf16_to_f32<A: Allocator + Clone, S: Sink>(b: &mut Builder<A, S>, bf
 
 /// Lowers `Ty::F32` -> `bf16` (`Ty::I16`) using branchless IEEE round-to-nearest-ties-to-even
 /// with NaN quietening (bit-exact with [`f32_to_bf16_bits`]).
-pub fn emit_f32_to_bf16<A: Allocator + Clone, S: Sink>(b: &mut Builder<A, S>, val: Value) -> Value {
+pub fn emit_f32_to_bf16<A: Allocator + Clone, S: Sink<A>>(b: &mut Builder<A, S>, val: Value) -> Value {
     let bits = b.convert(Op::Bitcast, Flags::NONE, Ty::I32, val);
     let abs_mask = b.iconst(Ty::I32, 0x7fff_ffff);
     let inf_bits = b.iconst(Ty::I32, 0x7f80_0000);
@@ -662,7 +662,7 @@ pub fn emit_f32_to_bf16<A: Allocator + Clone, S: Sink>(b: &mut Builder<A, S>, va
 
 /// Lowers OCP FP8 `f8e5m2` (`Ty::I8`) -> `Ty::F32` via exact zero-padded `f16` (`u16 << 8`)
 /// followed by native `Op::Fpext` to `f32` (100% bit-exact for all 256 E5M2 values!).
-pub fn emit_f8e5m2_to_f32<A: Allocator + Clone, S: Sink>(b: &mut Builder<A, S>, e5m2_bits: Value) -> Value {
+pub fn emit_f8e5m2_to_f32<A: Allocator + Clone, S: Sink<A>>(b: &mut Builder<A, S>, e5m2_bits: Value) -> Value {
     let w16 = b.convert(Op::Zext, Flags::NONE, Ty::I16, e5m2_bits);
     let c8 = b.iconst(Ty::I16, 8);
     let h_bits = b.binary(Op::Shl, Flags::NONE, w16, c8);
@@ -672,7 +672,7 @@ pub fn emit_f8e5m2_to_f32<A: Allocator + Clone, S: Sink>(b: &mut Builder<A, S>, 
 
 /// Lowers OCP FP8 `f8e4m3` (`Ty::I8`) -> `Ty::F32` in pure branchless LIR (bit-exact with
 /// [`f8e4m3_to_f32_bits`] across all 256 encodings, including subnormals & E4M3FN no-Inf NaN).
-pub fn emit_f8e4m3_to_f32<A: Allocator + Clone, S: Sink>(b: &mut Builder<A, S>, e4m3_bits: Value) -> Value {
+pub fn emit_f8e4m3_to_f32<A: Allocator + Clone, S: Sink<A>>(b: &mut Builder<A, S>, e4m3_bits: Value) -> Value {
     let w32 = b.convert(Op::Zext, Flags::NONE, Ty::I32, e4m3_bits);
     let c7f = b.iconst(Ty::I32, 0x7f);
     let c80 = b.iconst(Ty::I32, 0x80);
@@ -728,7 +728,7 @@ pub fn emit_f8e4m3_to_f32<A: Allocator + Clone, S: Sink>(b: &mut Builder<A, S>, 
 
 /// Lowers `Ty::F32` -> OCP FP8 `f8e4m3` (`Ty::I8`) in pure branchless LIR (bit-exact with
 /// [`f32_to_f8e4m3_bits`] across normals, subnormals, ties-to-even, overflow, Inf, and NaN).
-pub fn emit_f32_to_f8e4m3<A: Allocator + Clone, S: Sink>(
+pub fn emit_f32_to_f8e4m3<A: Allocator + Clone, S: Sink<A>>(
     b: &mut Builder<A, S>,
     val: Value,
     mode: Fp8Overflow,
@@ -843,7 +843,7 @@ pub fn emit_f32_to_f8e4m3<A: Allocator + Clone, S: Sink>(
 
 /// Lowers `Ty::F32` -> OCP FP8 `f8e5m2` (`Ty::I8`) in pure branchless LIR (bit-exact with
 /// [`f32_to_f8e5m2_bits`] across normals, subnormals, ties-to-even, overflow, Inf, and NaN).
-pub fn emit_f32_to_f8e5m2<A: Allocator + Clone, S: Sink>(
+pub fn emit_f32_to_f8e5m2<A: Allocator + Clone, S: Sink<A>>(
     b: &mut Builder<A, S>,
     val: Value,
     mode: Fp8Overflow,
@@ -958,7 +958,7 @@ pub fn emit_f32_to_f8e5m2<A: Allocator + Clone, S: Sink>(
 
 /// Lowers quantized float binary arithmetic (`Op::Fadd`, `Op::Fsub`, `Op::Fmul`, `Op::Fdiv`)
 /// by widening to `f32`, performing the operation, and narrowing back to `fmt`.
-pub fn emit_quant_float_binop<A: Allocator + Clone, S: Sink>(
+pub fn emit_quant_float_binop<A: Allocator + Clone, S: Sink<A>>(
     b: &mut Builder<A, S>,
     fmt: QuantFloat,
     op: Op,
@@ -985,7 +985,7 @@ pub fn emit_quant_float_binop<A: Allocator + Clone, S: Sink>(
 // 6. ARM64 NEON Vector Lowering Helpers for `Soa` Quantized Columns
 // ---------------------------------------------------------------------------
 
-fn emit_neon_unary_vec<A: Allocator + Clone, S: Sink>(
+fn emit_neon_unary_vec<A: Allocator + Clone, S: Sink<A>>(
     b: &mut Builder<A, S>,
     name: &str,
     in_ty: Ty,
@@ -998,67 +998,67 @@ fn emit_neon_unary_vec<A: Allocator + Clone, S: Sink>(
 }
 
 /// Emits ARM64 NEON `fcvtl vd.4s, vn.4h` (`<8 x i16>` low 4 `f16` lanes -> `<4 x f32>`).
-pub fn emit_neon_f16_to_f32_lo<A: Allocator + Clone, S: Sink>(b: &mut Builder<A, S>, v8h: Value) -> Option<Value> {
+pub fn emit_neon_f16_to_f32_lo<A: Allocator + Clone, S: Sink<A>>(b: &mut Builder<A, S>, v8h: Value) -> Option<Value> {
     let in_ty = Ty::vector(Scalar::I16, 8)?;
     let out_ty = Ty::vector(Scalar::F32, 4)?;
     Some(emit_neon_unary_vec(b, NEON_FCVTL_4H_INTRINSIC, in_ty, out_ty, v8h))
 }
 
 /// Emits ARM64 NEON `fcvtl2 vd.4s, vn.8h` (`<8 x i16>` high 4 `f16` lanes -> `<4 x f32>`).
-pub fn emit_neon_f16_to_f32_hi<A: Allocator + Clone, S: Sink>(b: &mut Builder<A, S>, v8h: Value) -> Option<Value> {
+pub fn emit_neon_f16_to_f32_hi<A: Allocator + Clone, S: Sink<A>>(b: &mut Builder<A, S>, v8h: Value) -> Option<Value> {
     let in_ty = Ty::vector(Scalar::I16, 8)?;
     let out_ty = Ty::vector(Scalar::F32, 4)?;
     Some(emit_neon_unary_vec(b, NEON_FCVTL2_8H_INTRINSIC, in_ty, out_ty, v8h))
 }
 
 /// Emits ARM64 NEON `fcvtn vd.4h, vn.4s` (`<4 x f32>` -> `<8 x i16>` low 4 `f16` lanes).
-pub fn emit_neon_f32_to_f16<A: Allocator + Clone, S: Sink>(b: &mut Builder<A, S>, v4f: Value) -> Option<Value> {
+pub fn emit_neon_f32_to_f16<A: Allocator + Clone, S: Sink<A>>(b: &mut Builder<A, S>, v4f: Value) -> Option<Value> {
     let in_ty = Ty::vector(Scalar::F32, 4)?;
     let out_ty = Ty::vector(Scalar::I16, 8)?;
     Some(emit_neon_unary_vec(b, NEON_FCVTN_4S_INTRINSIC, in_ty, out_ty, v4f))
 }
 
 /// Emits ARM64 NEON `bfcvtn vd.4h, vn.4s` (`<4 x f32>` -> `<8 x i16>` low 4 `bf16` lanes).
-pub fn emit_neon_f32_to_bf16<A: Allocator + Clone, S: Sink>(b: &mut Builder<A, S>, v4f: Value) -> Option<Value> {
+pub fn emit_neon_f32_to_bf16<A: Allocator + Clone, S: Sink<A>>(b: &mut Builder<A, S>, v4f: Value) -> Option<Value> {
     let in_ty = Ty::vector(Scalar::F32, 4)?;
     let out_ty = Ty::vector(Scalar::I16, 8)?;
     Some(emit_neon_unary_vec(b, NEON_BFCVTN_4S_INTRINSIC, in_ty, out_ty, v4f))
 }
 
 /// Emits ARM64 NEON `shll vd.4s, vn.4h, #16` (`<8 x i16>` low 4 `bf16` lanes -> `<4 x f32>`).
-pub fn emit_neon_bf16_to_f32_lo<A: Allocator + Clone, S: Sink>(b: &mut Builder<A, S>, v8h: Value) -> Option<Value> {
+pub fn emit_neon_bf16_to_f32_lo<A: Allocator + Clone, S: Sink<A>>(b: &mut Builder<A, S>, v8h: Value) -> Option<Value> {
     let in_ty = Ty::vector(Scalar::I16, 8)?;
     let out_ty = Ty::vector(Scalar::F32, 4)?;
     Some(emit_neon_unary_vec(b, NEON_BF16_WIDEN_LO_INTRINSIC, in_ty, out_ty, v8h))
 }
 
 /// Emits ARM64 NEON `shll2 vd.4s, vn.8h, #16` (`<8 x i16>` high 4 `bf16` lanes -> `<4 x f32>`).
-pub fn emit_neon_bf16_to_f32_hi<A: Allocator + Clone, S: Sink>(b: &mut Builder<A, S>, v8h: Value) -> Option<Value> {
+pub fn emit_neon_bf16_to_f32_hi<A: Allocator + Clone, S: Sink<A>>(b: &mut Builder<A, S>, v8h: Value) -> Option<Value> {
     let in_ty = Ty::vector(Scalar::I16, 8)?;
     let out_ty = Ty::vector(Scalar::F32, 4)?;
     Some(emit_neon_unary_vec(b, NEON_BF16_WIDEN_HI_INTRINSIC, in_ty, out_ty, v8h))
 }
 
 /// Emits ARM64 NEON vector bit-unpack for 16 packed `i4` low nibbles (`shl #4; sshr #4`).
-pub fn emit_neon_unpack_i4_lo<A: Allocator + Clone, S: Sink>(b: &mut Builder<A, S>, v16b: Value) -> Option<Value> {
+pub fn emit_neon_unpack_i4_lo<A: Allocator + Clone, S: Sink<A>>(b: &mut Builder<A, S>, v16b: Value) -> Option<Value> {
     let v_ty = Ty::vector(Scalar::I8, 16)?;
     Some(emit_neon_unary_vec(b, NEON_UNPACK_I4_LO_INTRINSIC, v_ty, v_ty, v16b))
 }
 
 /// Emits ARM64 NEON vector bit-unpack for 16 packed `i4` high nibbles (`sshr #4`).
-pub fn emit_neon_unpack_i4_hi<A: Allocator + Clone, S: Sink>(b: &mut Builder<A, S>, v16b: Value) -> Option<Value> {
+pub fn emit_neon_unpack_i4_hi<A: Allocator + Clone, S: Sink<A>>(b: &mut Builder<A, S>, v16b: Value) -> Option<Value> {
     let v_ty = Ty::vector(Scalar::I8, 16)?;
     Some(emit_neon_unary_vec(b, NEON_UNPACK_I4_HI_INTRINSIC, v_ty, v_ty, v16b))
 }
 
 /// Emits ARM64 NEON vector bit-unpack for 16 packed `u4` low nibbles (`and #0x0f`).
-pub fn emit_neon_unpack_u4_lo<A: Allocator + Clone, S: Sink>(b: &mut Builder<A, S>, v16b: Value) -> Option<Value> {
+pub fn emit_neon_unpack_u4_lo<A: Allocator + Clone, S: Sink<A>>(b: &mut Builder<A, S>, v16b: Value) -> Option<Value> {
     let v_ty = Ty::vector(Scalar::I8, 16)?;
     Some(emit_neon_unary_vec(b, NEON_UNPACK_U4_LO_INTRINSIC, v_ty, v_ty, v16b))
 }
 
 /// Emits ARM64 NEON vector bit-unpack for 16 packed `u4` high nibbles (`ushr #4`).
-pub fn emit_neon_unpack_u4_hi<A: Allocator + Clone, S: Sink>(b: &mut Builder<A, S>, v16b: Value) -> Option<Value> {
+pub fn emit_neon_unpack_u4_hi<A: Allocator + Clone, S: Sink<A>>(b: &mut Builder<A, S>, v16b: Value) -> Option<Value> {
     let v_ty = Ty::vector(Scalar::I8, 16)?;
     Some(emit_neon_unary_vec(b, NEON_UNPACK_U4_HI_INTRINSIC, v_ty, v_ty, v16b))
 }

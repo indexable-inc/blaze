@@ -56,12 +56,12 @@ fn vector_ty(which: super::Which, l: &Lanes) -> Result<Ty, IntrinsicError> {
 }
 
 /// The vector at `at`, loaded whole at the vector's alignment.
-fn load_vector<LA: Allocator + Clone, S: Sink, A: Allocator + Clone>(s: &mut B<'_, '_, '_, '_, LA, S, A>, l: &Lanes, ty: Ty, at: Value) -> Value {
+fn load_vector<LA: Allocator + Clone, S: Sink<LA>, A: Allocator + Clone>(s: &mut B<'_, '_, '_, '_, LA, S, A>, l: &Lanes, ty: Ty, at: Value) -> Value {
     s.b.load(ty, Flags::NONE, at, 0, MemAttrs::aligned(l.align))
 }
 
 /// A fresh temporary of `l`'s size and alignment holding `v`: the result the walk copies out.
-fn out_vector<LA: Allocator + Clone, S: Sink, A: Allocator + Clone>(s: &mut B<'_, '_, '_, '_, LA, S, A>, l: &Lanes, v: Value) -> Out {
+fn out_vector<LA: Allocator + Clone, S: Sink<LA>, A: Allocator + Clone>(s: &mut B<'_, '_, '_, '_, LA, S, A>, l: &Lanes, v: Value) -> Out {
     let slot = s.b.slot(l.size as u32, l.align, SlotKind::Temp);
     let at = s.b.slot_addr(slot);
     s.b.store(Flags::NONE, v, at, 0, MemAttrs::aligned(l.align));
@@ -70,7 +70,7 @@ fn out_vector<LA: Allocator + Clone, S: Sink, A: Allocator + Clone>(s: &mut B<'_
 
 /// `<count x i1>` of whether each lane of the integer vector `v` (of type `ty`) is not 0: a
 /// mask lane is "`!0`" or "`0`" by the declarations, so `!= 0` reads both.
-fn mask_bits<LA: Allocator + Clone, S: Sink, A: Allocator + Clone>(s: &mut B<'_, '_, '_, '_, LA, S, A>, ty: Ty, v: Value) -> Value {
+fn mask_bits<LA: Allocator + Clone, S: Sink<LA>, A: Allocator + Clone>(s: &mut B<'_, '_, '_, '_, LA, S, A>, ty: Ty, v: Value) -> Value {
     let zero = s.b.iconst(ty.lane(), 0);
     let zeros = s.b.convert(Op::Splat, Flags::NONE, ty, zero);
     s.b.icmp(IntCond::Ne, v, zeros)
@@ -96,7 +96,7 @@ fn float_identity(lane: Scalar, one: bool) -> Option<u128> {
 /// walk holds it as the address of the const's data row (`data_addr`), or of a temporary the
 /// walk copied that row into (`memcpy`). Anything else is refused by name, as is an index past
 /// the concatenation ("It is a compile-time error if `idx[i]` is out-of-bounds of `xy`").
-fn shuffle_indices<LA: Allocator + Clone, S: Sink, A: Allocator + Clone>(
+fn shuffle_indices<LA: Allocator + Clone, S: Sink<LA>, A: Allocator + Clone>(
     s: &B<'_, '_, '_, '_, LA, S, A>,
     at: Value,
     count: usize,
@@ -159,7 +159,7 @@ fn shuffle_indices<LA: Allocator + Clone, S: Sink, A: Allocator + Clone>(
 
 /// Builds `simd_*` call `c` of `op` as one LIR vector operation, its arguments already built.
 /// The table's lane-by-lane rows (intrinsics/simd.rs) never reach here.
-pub(super) fn build<LA: Allocator + Clone, S: Sink, A: Allocator + Clone>(
+pub(super) fn build<LA: Allocator + Clone, S: Sink<LA>, A: Allocator + Clone>(
     s: &mut B<'_, '_, '_, '_, LA, S, A>,
     c: &Call<'_>,
     op: SimdOp,

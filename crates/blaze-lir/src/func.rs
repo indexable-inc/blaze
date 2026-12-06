@@ -851,6 +851,61 @@ pub const SCOPE_OUTSIDE: u32 = 1;
 /// `span_scopes`' word for scope row `n` is `SCOPE_IN + n`.
 pub const SCOPE_IN: u32 = 2;
 
+/// Calls `$m!` with the shared metadata table columns of a function (everything other than
+/// the per-instruction and per-block op columns).
+macro_rules! table_columns {
+    ($m:ident) => {
+        $m! {
+            /// The compound types' members, [`CompoundRec`] rows over `compound_tys`.
+            compounds: CompoundRec,
+            compound_tys: u16,
+            /// Signatures: the function's own and every callee's.
+            sigs: SigRec,
+            sig_params: ParamRec,
+            param_facts: ParamFactsRec,
+            /// Memory attributes, named by `attrs`.
+            mem_attrs: MemAttrsRec,
+            /// Valid ranges, named by memory attributes and parameter facts.
+            ranges: RangeRec,
+            /// What the function refers to.
+            refs: RefRec,
+            /// The function's own data.
+            datas: DataRec,
+            data_bytes: u8,
+            data_relocs: DataRelocRec,
+            data_positions: DataPositionRec,
+            /// Target intrinsics.
+            intrinsics: IntrinsicRec,
+            /// Stack slots.
+            slots: SlotRec,
+            /// `asm!` blocks.
+            asms: AsmRec,
+            asm_pieces: AsmPieceRec,
+            asm_operands: AsmOperandRec,
+            /// The intrinsics' names, in row order.
+            names: u8,
+            /// The asm blocks' text (template pieces, registers, clobbers), in row order.
+            asm_text: u8,
+            /// The span table `locs` names: position-free spans.
+            spans: SpanRef,
+            /// Empty, or per span its scope (`SCOPE_*`).
+            span_scopes: u32,
+            /// Empty, or per span the innermost row of `inlined` its code is of, [`NONE`] for
+            /// the function's own.
+            span_inlined: u32,
+            /// Named locals.
+            variables: VarRec,
+            /// Per scope, the scope it is inside of ([`NONE`] for none), which comes before it.
+            scope_parents: u32,
+            /// Inlined bodies.
+            inlined: InlinedRec,
+            /// The function's target features (`#[target_feature]`), as LLVM's
+            /// `"target-features"`: `+avx2,+fma`.
+            features: u8,
+        }
+    };
+}
+
 /// Calls `$m!` with every column of a function, in the order the record keeps them: its name,
 /// its item type and what it is.
 macro_rules! columns {
@@ -924,6 +979,108 @@ macro_rules! columns {
     };
 }
 
+macro_rules! define_tables {
+    ($($(#[$meta:meta])* $name:ident: $ty:ty,)*) => {
+        /// Shared LIR function metadata tables (signatures, stack slots, references, data,
+        /// compound types, intrinsics, asm blocks, spans, debug locals), split from the
+        /// per-instruction/block op columns so stateful [`crate::builder::LirSink`] consumers
+        /// can lower instructions on the fly with zero op-column allocations.
+        #[derive(Clone, Debug)]
+        pub struct LirTables<A: Allocator = Global> {
+            pub head: Head,
+            $( $(#[$meta])* pub $name: Vec<$ty, A>, )*
+        }
+
+        /// Borrowed view of [`LirTables`].
+        #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+        pub struct LirTablesView<'a> {
+            pub head: Head,
+            $( $(#[$meta])* pub $name: &'a [$ty], )*
+        }
+
+        impl<A: Allocator + Clone> LirTables<A> {
+            /// Empty metadata tables in `alloc` (zero allocations until rows are pushed).
+            pub fn new_in(head: Head, alloc: A) -> LirTables<A> {
+                LirTables { head, $( $name: Vec::new_in(alloc.clone()), )* }
+            }
+        }
+
+        impl<A: Allocator> LirTables<A> {
+            pub fn view(&self) -> LirTablesView<'_> {
+                LirTablesView { head: self.head, $( $name: &self.$name, )* }
+            }
+
+            /// The allocator holding these tables.
+            pub fn allocator(&self) -> &A {
+                self.sigs.allocator()
+            }
+        }
+
+        impl<A: Allocator> Func<A> {
+            /// Zero-copy assembly of a full [`Func<A>`] from [`LirTables<A>`] and the 9
+            /// per-instruction/block op columns.
+            #[expect(clippy::too_many_arguments, reason = "zero-copy assembly of the 9 columnar op vectors with LirTables")]
+            pub fn from_parts(
+                tables: LirTables<A>,
+                ops: Vec<u8, A>,
+                flags: Vec<u8, A>,
+                tys: Vec<u16, A>,
+                data: Vec<u32, A>,
+                extra: Vec<u32, A>,
+                attrs: Vec<u32, A>,
+                locs: Vec<u32, A>,
+                block_starts: Vec<u32, A>,
+                block_kinds: Vec<u8, A>,
+            ) -> Func<A> {
+                Func {
+                    head: tables.head,
+                    ops,
+                    flags,
+                    tys,
+                    data,
+                    extra,
+                    attrs,
+                    locs,
+                    block_starts,
+                    block_kinds,
+                    $( $name: tables.$name, )*
+                }
+            }
+        }
+
+        impl<'a> LirTablesView<'a> {
+            /// Combines borrowed metadata tables with borrowed op/block columns into a [`View`].
+            #[expect(clippy::too_many_arguments, reason = "zero-copy view construction from split LirTablesView and op slices")]
+            pub fn with_ops(
+                self,
+                ops: &'a [u8],
+                flags: &'a [u8],
+                tys: &'a [u16],
+                data: &'a [u32],
+                extra: &'a [u32],
+                attrs: &'a [u32],
+                locs: &'a [u32],
+                block_starts: &'a [u32],
+                block_kinds: &'a [u8],
+            ) -> View<'a> {
+                View {
+                    head: self.head,
+                    ops,
+                    flags,
+                    tys,
+                    data,
+                    extra,
+                    attrs,
+                    locs,
+                    block_starts,
+                    block_kinds,
+                    $( $name: self.$name, )*
+                }
+            }
+        }
+    };
+}
+
 macro_rules! define {
     ($($(#[$meta:meta])* $name:ident: $ty:ty,)*) => {
         /// A LIR function, its columns in the allocator `A`.
@@ -959,7 +1116,14 @@ macro_rules! define {
             }
         }
 
-        impl View<'_> {
+        impl<'a> View<'a> {
+            /// Identity projection so callers holding a `View` (e.g. from `Builder::func()`)
+            /// can call `.view()` uniformly with `Func::view()`.
+            #[inline]
+            pub const fn view(&self) -> View<'a> {
+                *self
+            }
+
             /// A copy of the columns in `alloc`.
             pub fn to_func_in<A: Allocator + Clone>(&self, alloc: A) -> Func<A> {
                 let mut func = Func::new_in(self.head, alloc);
@@ -982,6 +1146,66 @@ macro_rules! define {
 pub(crate) use columns;
 
 columns!(define);
+table_columns!(define_tables);
+
+impl<'a> LirTablesView<'a> {
+    /// The members of compound type `ty`.
+    pub fn members(&self, ty: Ty) -> &'a [u16] {
+        let Some(row) = ty.compound_row() else { return &[] };
+        let Some(rec) = self.compounds.get(row as usize) else { return &[] };
+        &self.compound_tys[rec.first as usize..][..rec.len as usize]
+    }
+
+    pub fn sig(&self, sig: SigId) -> Sig<'a> {
+        let rec = self.sigs[sig.index()];
+        let params = &self.sig_params[rec.first as usize..][..rec.params as usize];
+        let rets =
+            &self.sig_params[rec.first as usize + rec.params as usize..][..rec.rets as usize];
+        Sig { conv: rec.conv, bits: rec.bits, params, rets }
+    }
+
+    /// The facts of a parameter or return, if it has any.
+    pub fn facts(&self, param: &ParamRec) -> Option<&'a ParamFactsRec> {
+        param.facts.checked_sub(1).map(|row| &self.param_facts[row as usize])
+    }
+
+    /// Memory attributes for an `attrs` word (0 for none, else 1 + row).
+    pub fn mem_attrs(&self, attrs_word: u32) -> Option<&'a MemAttrsRec> {
+        attrs_word.checked_sub(1).and_then(|row| self.mem_attrs.get(row as usize))
+    }
+
+    /// A range field (0, or 1 + a row).
+    pub fn range(&self, field: u32) -> Option<&'a RangeRec> {
+        field.checked_sub(1).and_then(|row| self.ranges.get(row as usize))
+    }
+
+    pub fn reference(&self, id: RefId) -> RefRec {
+        self.refs[id.index()]
+    }
+
+    /// The bytes of data row `id`.
+    pub fn data_bytes_of(&self, id: DataId) -> &'a [u8] {
+        let rec = self.datas[id.index()];
+        &self.data_bytes[rec.bytes_first as usize..][..rec.bytes_len as usize]
+    }
+
+    /// The addresses in data row `id`.
+    pub fn data_relocs_of(&self, id: DataId) -> &'a [DataRelocRec] {
+        let rec = self.datas[id.index()];
+        &self.data_relocs[rec.relocs_first as usize..][..rec.relocs_len as usize]
+    }
+
+    /// The source positions in data row `id`, by offset.
+    pub fn data_positions_of(&self, id: DataId) -> &'a [DataPositionRec] {
+        let rec = self.datas[id.index()];
+        &self.data_positions[rec.positions_first as usize..][..rec.positions_len as usize]
+    }
+
+    pub fn intrinsic_name(&self, id: IntrinsicId) -> &'a [u8] {
+        let rec = self.intrinsics[id.index()];
+        &self.names[rec.name_first as usize..][..rec.name_len as usize]
+    }
+}
 
 /// The hot bytes per instruction: an op, flags, a type and one word. bottom.md section 13's budget.
 const _: () = assert!(size_of::<u8>() + size_of::<u8>() + size_of::<u16>() + size_of::<u32>() == 8);
