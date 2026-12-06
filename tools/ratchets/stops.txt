@@ -20,7 +20,7 @@ blaze-body-build	3
 blaze-body-eval	14
 blaze-borrow	23
 blaze-bstd-convert	112
-blaze-build	529
+blaze-build	528
 blaze-build-script	262
 blaze-bytes	3
 blaze-bzip2	53
