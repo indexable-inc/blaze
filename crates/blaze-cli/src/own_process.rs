@@ -4433,7 +4433,8 @@ fn compile_osr_ready_payload<'r, 'a, 'm, F: Front, StoreD: Driver>(
         return None;
     };
     let mut fast_buf = bstd::mem::Bytes::new_in(&fast_frame, "fast code record for mid-loop OSR");
-    if lazy.read_record(&fast_rec_id, &mut fast_buf).is_err() {
+    if let Err(why) = lazy.read_record(&fast_rec_id, &mut fast_buf) {
+        bstd::error::ignored(why, Ignore::OptionalOptCas);
         return None;
     }
 
