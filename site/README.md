@@ -73,8 +73,11 @@ bun run build    # dist/ and .gen/ in about 150 ms
 bun run check    # tsc over worker/, client/, gen/ and content/
 bun run check:wgsl  # every film shader module and pipeline compiled in headless Chrome (the Mac; about 4 s)
 bun scripts/hero-nav-check.ts   # the home scene's robot and fox: 30 simulated minutes x 4 seeds, about 50 s
-bun scripts/commit-hunks.ts -m "msg" <file>[:marker...|@from-to,...]  # commit only your hunks in a tree other lanes edit (--dry lists)
+bun scripts/commit-hunks.ts -m "msg" <file>[:marker...|@from-to,...|=target]  # commit only your hunks in a tree other lanes edit (--dry lists; =target needs --on <rev it was made on>)
 bun scripts/pictures.ts          # fails naming each picture from the scene that is stale (site-ship re-renders them)
+bun scripts/commit-check.ts --commit <rev> --hero  # build, check, check:hero on an archive of one commit, past other lanes' edits
+bun scripts/igniter-bank.ts      # static/sound/igniter.wav, the scene's gas igniter, cut from two CC0 recordings (static/sound/igniter-LICENSE.txt)
+bun scripts/igniter-measure.ts --fetch  # twenty CC0 recordings of real igniters re-fetched and measured: the range hero-sound-render.ts holds the scene's to
 bun run dev      # wrangler dev: rebuilds on change
 bun run deploy   # build + wrangler deploy
 ```
@@ -98,9 +101,21 @@ routes):
 
 To ship, use `bun scripts/site-ship.ts [--commit <rev>]`: it deploys one commit (never the working tree, so
 unfinished edits cannot go out), first re-rendering from that commit any picture from the scene that is stale for it
-and committing them on it (the commit that ships; `scripts/pictures.ts`), checks the live page in Chrome and the curl installer, rolls `blaze-site` back if the
+and committing them on it (the commit that ships; `scripts/pictures.ts`), checks what link previews get before it deploys
+(`scripts/preview-check.ts`, below), checks the live page in Chrome and the curl installer, rolls `blaze-site` back if the
 check fails, then lands its changes on main (three-way, keeping what others changed there) by PR and admin merge (`--no-land` to skip, `--smoke-only` to only
-check). `bun run deploy` deploys `blaze-site` from the working tree, unchecked. Check it after a deploy:
+check). `bun run deploy` deploys `blaze-site` from the working tree, unchecked.
+
+`bun scripts/preview-check.ts` (about 10 s, after `bun gen/build.ts`) serves the built dist/ in `wrangler dev` and checks
+what a link preview gets: each preview fetcher's user agent (iMessage, Facebook, X, Discord, Slack, WhatsApp,
+Telegram, LinkedIn), asking for anything, gets the page with og:video naming og.mp4 at `?v=` its digest; curl and
+wget get install.sh; og.mp4 answers a range with a 206 and one past its end with a 416; Apple's LinkPresentation
+(`scripts/lp-probe.swift`, what Messages builds previews with) downloads the video. It then plants two bugs in a copy
+of the worker (ranges off, the preview-fetcher rule off) and fails unless the checks catch both. The public
+validators need the deployed page: discord.com/developers/embeds, Facebook's Sharing Debugger, LinkedIn's Post
+Inspector. Messages keeps a preview per conversation: after a deploy, paste the page with a new query (`?v=2`).
+
+Check it after a deploy:
 
 ```
 bun scripts/versions-check.ts                                  # the rule, without a worker
@@ -263,7 +278,11 @@ scene's pixel grid (next point).
 - **Pictures from the scene, never stale:** the opening's and the ending's stills (`hero-shot.ts --brand`), the
   manual's art (`world-art.ts`: each a closer look at one thing in the scene, by day and by firelight) and
   `static/og.png`, the 1200x630 link preview (the night still, the logo and the headline in the page's faces; keep
-  world-art's `HEADLINE` the same as the page's). Their recipes are one table, `PICTURES` in `scripts/pictures.ts`;
+  og-card.ts's `HEADLINE` the same as the page's) and `static/og.mp4`, the same card over a seamless loop of 5 to 8 s of
+  the scene (`scripts/og-video.ts`, which ranks the stretches the story closes best and renders them in turn until
+  one's loop point passes; `--seams` lists them: `og:video` on the home page, its URL `?v=` its bytes' digest, played inline by
+  iMessage, Discord and Facebook; X, Slack, WhatsApp and LinkedIn show og.png; the worker answers its range requests,
+  which Safari needs, with a 206). Their recipes are one table, `PICTURES` in `scripts/pictures.ts`;
   the generators record each picture in `scripts/pictures.json` with the digest of exactly its inputs (the files the
   bundle of `client/hero.ts` reads, the shot scripts, its recipe; for og the fonts, the logo and the night still's
   bytes) and the bytes it made. `bun scripts/pictures.ts` (first in `check:hero`) fails naming each picture whose
@@ -341,6 +360,14 @@ the scene only darkens a little after a stroke, and the thunder still sounds; `?
   (the one place the picture shows past the clearing, engine.ts `boltPlace`), white core, blue halo; a farther one is
   sheet lightning only. A second or two after a near one the sky opens (`Weather.pour`, `pourOf`): for a few seconds
   more and bigger drops fall and the rain's beds swell (up to 2 LU in the mix), reduced motion or not.
+  In hard rain (a shower or a storm, once the ground is wet; never drizzle) the old taped splice on the live cable at
+  the cabinets' foot (world.ts `PLACES.splice`, two strands of copper out of it) fizzes now and then: `Weather.fizz`
+  (sky.ts `fizzesAt`: one in about 22 s of a shower, 50 s of a storm, never within 4 s of a stroke, a quarter of them
+  twice). Each crack is a blue-white burst above white for three frames, its light on the cabinets, the cables and the
+  water's rim for two, and a spray of blue points in short falling arcs, gone in half a second (story.ts); then a puff
+  of steam. It is heard from the joint: a snap, an arc's buzz at about the mains' rate, a sizzle (sound.ts `fizz`).
+  The fox near it flinches (behave.ts `Sim.fizzAt`) and the robot, if free, looks over. Under reduced motion only
+  the steam and the sound. hero-flash-check counts the brightest double fizz too.
   Rain is drawn from one set of drops (COMMON, "The rain's drops"): each falls at 5 to 9 m/s plus the wind of the
   gust field the grass uses, in columns scattered through eight slabs of depth; `compose` draws the streaks (hidden
   by what stands before them, none under the roof map `ROOF` or across glowing glass) and `landing` draws what
@@ -430,6 +457,21 @@ the scene only darkens a little after a stroke, and the thunder still sounds; `?
   under 1) make the wind visible. `composeF` grades the mood (`g.mood`: gloom, relief, fog hush, night): colour drains
   and cools away from the fire, the fire's surroundings stay warm, a storm flattens what is far, clearing comes back
   warmer and richer, fog is hushed.
+- Trampled grass (`trample.ts`, `trample.wgsl.ts`): where the fox, the robot or anything with a hull goes through
+  the grass, the ferns and the flowers' stems, they bend away from its real shape (legs, chest, belly, the sweeping
+  tail; the robot's wheels and shoes) and part round it; where one lies they are pressed flat; when it goes they
+  spring back over about a second, each a little after its neighbour, the wind still in them; lain on three seconds or
+  more (`TRAMPLE_NEST`), they rise slowly over half a minute, so a flattened nest stays where the fox slept. The
+  bodies are the collision lane's capsules (`hull.ts` `hullFit`), posed on the CPU each frame (`Trample.frame`, about
+  a hundred capsules) and handed to the GPU, which does all the work on the plants: a compute pass (`trampleStep`, before
+  the shadow pass, one thread a rooted plant) solves each one's least bend out of every capsule along its drawn ribbon
+  (middle line, edges, a flower's head) and steps its spring and memory; `plant`'s vertex stage then bends it, lays
+  what is flat on the ground as the ground goes, and puts each vertex out of any capsule it is still in (the shorter
+  way: sideways, or down onto the ground). Why per-blade state and not a pushed-grass texture: a field is sampled at
+  a few centimetres, coarser than a paw or a robot's shoe, so blades stand through thin legs or bend round where a leg
+  is not; it cannot say which way each blade must go (two legs either side of one), and its decay is the field's, not
+  the blade's, so no stagger and no nest that rises blade by blade. Per-blade it is two vec4s a rooted plant (112k in
+  the wide picture: 3.6 MB) and exact. hero-trample-check holds it to that.
 - `story.ts`: the frame (every bone, light and card) at a second, `at(t, input)`: a thin shell over the simulation in
   `behave.ts`, which it steps to that second (60 steps a second; a clock that goes backwards starts it again, so a
   still is the same on every machine). Two clocks: the day (`DAY`, 72 s) and the fire story (`S`, 16 s: the robot's
@@ -505,6 +547,39 @@ the scene only darkens a little after a stroke, and the thunder still sounds; `?
   - The page's Copy button dispatches `hero-copy` on the figure (`mount.ts`): `SimInput.copied` starts the fire story
     as a press on the terminal does; with a story running or the fire burning the fire flickers up (`Sim.stoked`)
     and the robot looks toward the reader and nods (`ack`).
+  - Scenes (`SceneName`: `pet`, `comfort`, `greet`, `sleep`, `tailFire`): small acted moments the two play
+    together, chosen by `Sim.direct` from mood, time of day and weather, never the same twice running, between their
+    routines and never across the story (`SCENE_ROOM`: one starts only with room for it, and for the robot's walk back
+    to its keys, before the gather). `pet`:
+    the robot types, the fox comes, sits close, begs, nudges its leg; it stops, looks down, turns and strokes its head
+    (the fox leans in, eyes shut, ears flat), a scratch behind the ear, back to the keys. `comfort`: the fox lies
+    sad a few steps off (of a morning after a night apart by the dead fire, likelier in rain; on a rainy night), sighs; the robot notices, comes, crouches
+    and lays a hand on its back (bent over it in rain) and the fox presses up into it. `greet`: of a morning after a
+    night apart, the fox runs up, its back end wagging, and gets a pat. `sleep`: at night by the robot's place, the
+    robot settles, the fox curls against its feet, a goodnight touch, both asleep till morning (the robot rises,
+    stretches, the fox sleeps in a moment longer). `tailFire` (rare: once a visit at most, dry nights only): the
+    fox's tail sets a tuft alight (`Sim.blaze`: small flames, smoke, embers, story.ts cards), it jumps back; the
+    robot starts, waddles to the kettle, pours it on (splash, hiss, steam; a scorch decal fades over a minute), and
+    pats the sheepish fox. A hand on the fox is IK'd to its head or back as it moves (`Sim.touch`) and
+    lands on the fur, never into it (`HAND_ON` off its parts, where the fox's lean a step later meets it). Each beat is a `SimEvent` of kind `scene` (`Beat`: `fox_beg`, `pet_stroke`,
+    `fox_sigh`, `comfort_touch`, `tail_ignite`, `douse`, ...), read with story.ts `cues(from, to)` like every
+    other event; the fox's act and sound timings are in `foxacts.ts`. `hero-timeline.ts --scenes` lists them;
+    `--scene pet@330` (there and in hero-shot) asks for one from that second on.
+  - A bird out of reach (`Fox.birdPart`, chosen by `Sim.direct` twice a second like a scene, `Fox.birdWanted`:
+    a few times an hour, never two within ten minutes, by day and dry): a bird sits on its perch (`PLACES.perches`:
+    the wire, the rail), the fox stops dead at the sight of it (`excited`: ears up, tail high and going), creeps
+    under it, low (`creep`), and springs up at it twice (`rearUp`: the weight back onto the haunches, a quick
+    lunge up off the hind legs with the fore legs reaching up and out at it, rig.ts `FoxPose.rear`, `REAR_PITCH`,
+    `REAR_REACH`, swiping the air by turns, `paw`; the head and neck stretched up, a pause at the top, a drop back
+    onto the fore paws; the tail out low behind as a counterweight); at the second the bird, unbothered, hops a
+    little along its perch or flutters up and settles (`Sim.stirBird`, a birds.ts `BirdMove`, and back home some
+    seconds later) and the robot's head comes round to it; one more `hopeful` look up, then it sits staring up
+    (`gazeUp`, the tail swishing) or trots off. It is begun only when the whole of it fits (the bird sits on till
+    it is stirred, the robot is free, the story is far enough off), and nothing cuts it off: the robot stops where
+    it is and keeps still, watching (`Robot.watchBird`, till `Sim.birdHold`), and no scene starts. Its moments
+    are `fox` events (`excited`; `rear` and `hop` at each spring), the bird's a `bird` event (`hop` or
+    `flutter`); the timings are foxacts.ts `EXCITED`, `BIRD_CREEP`, `REAR`, `HOPEFUL`. `--scene bird@600`
+    (hero-timeline, hero-shot, hero-collide-check) asks for one at the first moment it fits from that second on.
   - To add a behaviour: a spot in `SPOTS` (the nav check refuses one that is not clear or not reachable), a routine
     that walks there with `goTo` and plays named acts, and a `case` for each act in `makePose`. Then run the check.
 - `engine.ts` + `shaders.wgsl.ts`: four passes: a sun shadow map; the scene at art resolution into colour, outline
@@ -564,14 +639,19 @@ bun scripts/hero-shot.ts --out a.png --rehearse "stretch:1.5@edge:2.36;wave:1.4@
 bun scripts/hero-nav-check.ts [--minutes 30] [--seeds 1,2,3,4] [--map nav.png] [--why] [--weather storm] [--fair] [--plant desk|tail|narrow|self] [--trace seed:from:to[:n]]   # the two never walk through anything
 bun scripts/hero-timeline.ts [--from 40] [--to 62] [--who fox] [--only trot] [--weather rain] [--near x,z,r] [--rehearse "..."]   # when each does what: the seconds to give --times (and hero-shot's --rehearse)
 bun scripts/hero-timeline.ts --strikes --weather storm --to 1100 [--seed 1] [--near-m 1200] [--bolt]   # the lightning: each stroke's second, hour, distance, return strokes, ahead/side/behind the eye, and bolt (where across) / sheet / light only; hand --times <second + 0.01>:storm
-bun run check:hero   # the six checks below, --quick (headless Chrome with WebGPU, the Mac; seconds)
+bun scripts/hero-timeline.ts --sparks --weather storm --to 600 [--seed 1] [--double]   # the splice's fizzes: second, hour, cracks, size, rain and wetness, the nearest stroke; hand --times <s + 0.02>:storm
+bun scripts/hero-timeline.ts --scenes [--to 4320] [--scene comfort@41]   # the scenes and their beats only (pet, comfort, greet, sleep, tailFire), with a count; --scene asks for one
+bun scripts/hero-shot.ts --scene pet@1 --burst 12.6,4,60 --strip 240 --follow fox --zoom 0.5,0.5,4 --out p.png   # a scene asked for, held close (the seconds from hero-timeline --scenes --scene pet@1)
+bun run check:hero   # the checks below, --quick (headless Chrome with WebGPU, the Mac; seconds)
 bun scripts/hero-rain-check.ts [--quick] [--plant]   # no drop ever moves up, at 30/60/120 fps, through onsets, storms and held switches
 bun scripts/hero-air-check.ts [--quick] [--plant] [--plant-door]   # nothing the wind carries is drawn inside a solid, nothing of the fire over the door's glass, a day of fair and of storm
 bun scripts/hero-wind-check.ts [--quick] [--plant carry|rate|hover] [--brief] [--trace <class>] [--try 'find=>replace']   # what the wind moves moves smoothly (shake, turns, pops per class at 60 fps), the same at 30/60/120 fps, and a fallen leaf lies on the ground, never over it
+bun scripts/hero-trample-check.ts [--quick] [--plant nosolve|nopush|stuck|snap] [--runs nap,meadow,robot]   # the grass gives way to the fox and the robot: no blade drawn into a body's capsule (above the last 1.5 cm), let go it stands again within 1.6 s with no pop, a nap leaves a nest
 bun scripts/hero-select-check.ts [--quick] [--plant] # the pointer's line goes round exactly the thing hovered, closed, and a pick names it
 bun scripts/hero-flash-check.ts [--quick] [--plant] [--json] [--trace]   # lightning: at most 3 flashes in any second, whole frame and every 341x256 box, at 60 fps through a storm minute; none under reduced motion
 bun scripts/hero-hdr-check.ts [--plant]   # the bolt's frame goes past the fire's lift, an ordinary frame does not, range off stays at white (reads the canvas back)
 bun scripts/hero-drops-check.ts [--plant]   # rain's first drops (shaders.wgsl.ts DROPS) are round drops on every height and the dome, never blocks, and grow with the wet
+bun scripts/hero-space-check.ts [--out DIR] [--plant swap|open]   # the sound's head (client/lib/hero/space.ts): a voice's ear differences left/right/behind/hidden, and walk.wav, zoom.wav, thunder-left.wav measured (listen on headphones)
 bun scripts/hero-shot.ts --out s.png --times 25.28:storm --seed 1 [--calm]   # a stroke (seed 1's held storm); --calm as under reduced motion
 ```
 

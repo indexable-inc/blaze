@@ -12,7 +12,8 @@
  *   from the stack; and the spark's card on the cable;
  * - the shader's gust field (a twin of `gustWide` in shaders.wgsl.ts) sampled over the grass and the tree's crown,
  *   and its lamp panel's blink (a twin of material 12);
- * - screen x and depth from the view the frame was drawn with.
+ * - where each source is, in the world, heard from the head the view the frame was drawn with stands for (space.ts:
+ *   on the view's axis, ears on the camera's right), and how much of it the solid things hide from that head.
  * - the simulation's key landings (story.ts `cues`, behave.ts emits them): each told ahead of the instant the hand
  *   lands (which hand; none for a line's Enter), so each key is played at its own instant, a frame step's sampling
  *   (1/12 s) never smears the rhythm; placed at the landing hand.
@@ -20,6 +21,8 @@
  *   and the puddles' fill) and each of its moments with a voice (`FoxAct`: a yawn, a sniff, a breath asleep...). These
  *   happen between two steps of the pose; each is played one step's length after its instant on the simulation's
  *   clock, so they keep their own spacing (a trot's four paws, a yawn's parts) and none is ever ahead of the picture.
+ * - the firebox's burner lit by the story (behave.ts `Igniter`): told as the gas opens, with its igniter's ticks and
+ *   its catch on the lighting's own clock, played from the door the same way.
  *
  * `heroEar(figure)` is the page's side: the speaker keys (every `button.print-sound` on the page), the first click or
  * tap on the scene that starts the sound, the choice remembered for the visit (sessionStorage `bz.sound`), the tab
@@ -30,14 +33,19 @@ import { RIG } from './actors';
 import { type Frame, type View, cameraAxes } from './engine';
 import { type M4, type V3, clamp, dot, smooth, sub, xform } from './math';
 import { ABONE, RB } from './rig';
-import { CLEAR, DAY, type Strike, hour } from './sky';
+import { CLEAR, DAY, hour } from './sky';
 import type { SimEvent } from './behave';
-import { type ActCue, type HeroSound, type KeyCue, type SoundFrame, type SoundKind, type Spot, createHeroSound } from './sound';
+import { type ActCue, type HeroSound, type KeyCue, type SoundFrame, type SoundKind, createHeroSound } from './sound';
+import { type Head, type Spot, headOf, occlusion, spotOf } from './space';
 import { type Input, cues as simCues } from './story';
 import { inWater } from './water';
-import { BONE, FLOOR, KETTLE_SPOUT, KEYS, PLACES, PUDDLES, ROBOT, SCREEN, STOVE, TREE, grows, slabAt } from './world';
+import { BONE, FLOOR, KETTLE_SPOUT, KEYS, PLACES, PUDDLES, ROBOT, SCREEN, SOLIDS, STOVE, TREE, grows, slabAt } from './world';
 
-export type Cue = { kind: SoundKind; x: number; depth: number; strength: number; to?: number; key?: KeyCue; act?: ActCue };
+export type Cue = { kind: SoundKind; at: Spot; strength: number; to?: Spot; key?: KeyCue; act?: ActCue };
+/** What stands between a source and the head: the solid things a metre high or more (the machine, cabinets, trees). */
+export const BLOCKERS = SOLIDS.filter((s) => s.h >= 1);
+/** The head a view stands for (space.ts), round the robot's place. */
+export const headFor = (view: View): Head => headOf(view.centre, cameraAxes(view.yaw, view.pitch), view.halfH, ROBOT);
 /** The simulation's instants between two of its seconds (story.ts `cues`; a script passes its own). */
 export type Instants = (from: number, to: number) => readonly SimEvent[];
 export type ViewNow = View & { internal: [number, number] };
@@ -183,6 +191,8 @@ export class Listener {
 	 * cleared by `reset`: a landing already scheduled would play twice; a rebuilt simulation's events are new objects.
 	 */
 	private readonly heard = new WeakSet<SimEvent>();
+	/** The splice's fizz already passed on (its `at`). */
+	private fizzHeard = Number.NaN;
 
 	/** `instants`: where the key landings come from (the page's simulation by default). */
 	constructor(private readonly instants: Instants = simCues) {}
@@ -195,11 +205,12 @@ export class Listener {
 		for (const l of this.soles) l.reset();
 	}
 
-	/** The world's lightning stroke (`Weather.strike`), with where its bearing sits across the screen (-1 left, 1 right). */
-	private strikeNow(s: Strike | null, right: V3): (Strike & { x: number }) | null {
-		if (!s) return null;
-		const flat = Math.hypot(right[0], right[2]) || 1;
-		return { ...s, x: clamp((Math.cos(s.bearing) * right[0] + Math.sin(s.bearing) * right[2]) / flat, -1, 1) };
+	/** The head the last frame was heard from (none before the first). */
+	head: Head | null = null;
+
+	/** Where world point `p` is to the last frame's head, and how much of it is hidden. */
+	spot(p: V3): Spot | null {
+		return this.head ? spotOf(this.head, p, occlusion(this.head, p, BLOCKERS)) : null;
 	}
 
 	hear(f: Frame, input: Input, view: ViewNow, stepT: number): { frame: SoundFrame; cues: Cue[] } {
@@ -209,12 +220,13 @@ export class Listener {
 		const halfW = (view.halfH * view.internal[0]) / view.internal[1];
 		const flat = Math.hypot(fwd[0], fwd[2]) || 1;
 		const fh: V3 = [fwd[0] / flat, 0, fwd[2] / flat];
-		const at = (p: V3): Spot => ({ x: dot(sub(p, view.centre), right) / halfW, depth: dot(sub(p, ROBOT), fh) });
+		// The picture's x (-1..1 its edges) and depth (metres past the robot along the view), for sampling the gust field.
+		const screen = (p: V3) => ({ x: dot(sub(p, view.centre), right) / halfW, depth: dot(sub(p, ROBOT), fh) });
+		const head = headFor(view);
+		this.head = head;
+		const at = (p: V3): Spot => spotOf(head, p, occlusion(head, p, BLOCKERS));
 		const cues: Cue[] = [];
-		const cue = (kind: SoundKind, p: V3, strength: number, to?: V3) => {
-			const s = at(p);
-			cues.push({ kind, x: s.x, depth: s.depth, strength, to: to ? at(to).x : undefined });
-		};
+		const cue = (kind: SoundKind, p: V3, strength: number, to?: V3) => cues.push({ kind, at: at(p), strength, to: to ? at(to) : undefined });
 
 		const time = f.time;
 		const dtSmooth = Number.isFinite(this.lastTime) ? clamp(time - this.lastTime, 0, 0.2) : 0;
@@ -275,27 +287,41 @@ export class Listener {
 			// instant (`lag`): their spacing kept, never ahead of the picture.
 			const lag = prev && gap > 0 && gap < 0.5 ? gap : 0;
 			for (const e of this.instants(stepT - 0.2, stepT + 1)) {
-				if (e.kind === 'step' || e.kind === 'splash') continue;
+				// (A scene's moments, `scene`, have no voice here yet: the sound lane's to give them, by `Beat`.)
+				if (e.kind === 'step' || e.kind === 'splash' || e.kind === 'scene') continue;
 				if (this.heard.has(e)) continue;
 				this.heard.add(e);
 				if (e.time < stepT - 0.1 - (e.kind === 'key' ? 0 : lag)) continue;
 				if (e.kind === 'key') {
 					const hand = e.hand ?? 1;
 					const s = at(pointOf(b, HANDS[hand], [0, -RB.fore, 0]) ?? KEYS);
-					cues.push({ kind: 'key', x: s.x, depth: s.depth, strength: e.strength, key: { hand: e.hand, delay: Math.max(0, e.time - stepT) } });
+					cues.push({ kind: 'key', at: s, strength: e.strength, key: { hand: e.hand, delay: Math.max(0, e.time - stepT) } });
 					continue;
 				}
 				const delay = e.time - stepT + lag;
+				if (e.kind === 'igniter') {
+					// The firebox's burner lit: from the door, on the lighting's own clock.
+					const s = at(PLACES.door);
+					cues.push({ kind: 'igniter', at: s, strength: e.strength, act: { delay, dur: e.dur, ticks: e.ticks } });
+					continue;
+				}
 				if (e.kind !== 'fox') {
 					const kind = inWater(e.x, e.z, weather.pool) ? 'paw-splash' : slabAt(e.x, e.z) ? 'paw-stone' : 'paw-grass';
 					const s = at([e.x, FLOOR, e.z]);
-					cues.push({ kind, x: s.x, depth: s.depth, strength: e.strength, act: { delay, dur: 0 } });
+					cues.push({ kind, at: s, strength: e.strength, act: { delay, dur: 0 } });
 					continue;
 				}
 				// A voice comes from the head.
 				const s = at(pointOf(b, BONE.foxHead) ?? [e.x, FLOOR + 0.4, e.z]);
-				cues.push({ kind: e.act, x: s.x, depth: s.depth, strength: e.strength, act: { delay, dur: e.dur } });
+				cues.push({ kind: e.act, at: s, strength: e.strength, act: { delay, dur: e.dur } });
 			}
+		}
+
+		// The splice fizzing in the wet (sky.ts `Weather.fizz`): from the joint, each crack at its own instant.
+		const fz = weather.fizz;
+		if (fz && fz.at !== this.fizzHeard && weather.sinceFizz < 0.4) {
+			this.fizzHeard = fz.at;
+			cues.push({ kind: 'fizz', at: at(PLACES.splice), strength: fz.k, act: { delay: -weather.sinceFizz, dur: 0, ticks: fz.pops } });
 		}
 
 		// ---- the lamp panel blinks on the smooth clock ----
@@ -313,15 +339,18 @@ export class Listener {
 		let nearW = 0;
 		const thirds: [number, number, number] = [0, 0, 0];
 		const counts = [0, 0, 0];
+		const mids = [0, 0, 0, 0, 0, 0];
 		for (const [x, z] of FIELD) {
 			const g = gustWide(x, z, time, 0, 0.07, weather.windDir);
-			const s = at([x, 0, z]);
+			const s = screen([x, 0, z]);
 			if (Math.abs(s.x) > 1.25) continue;
 			sum += g;
 			sumX += g * s.x;
 			const k = s.x < -0.33 ? 0 : s.x > 0.33 ? 2 : 1;
 			thirds[k] += g;
 			counts[k]++;
+			mids[2 * k] += x;
+			mids[2 * k + 1] += z;
 			const w = Math.exp(-Math.max(0, s.depth + 1) * 0.5);
 			near += g * w;
 			nearW += w;
@@ -356,6 +385,8 @@ export class Listener {
 			near: nearW > 0 ? near / nearW : 0,
 			canopy,
 			canopyAt: at([TREE[0] - 0.5, 6, TREE[2] + 0.5]),
+			// Each third's middle, a metre up (the air over the grass; nothing hides a wind).
+			winds: [0, 1, 2].map((k) => spotOf(head, counts[k] ? [mids[2 * k] / counts[k], FLOOR + 1, mids[2 * k + 1] / counts[k]] : ROBOT)) as [Spot, Spot, Spot],
 			brush: this.brush,
 			brushAt: at(ptr[1] > -10 ? ptr : ROBOT),
 			fires: [
@@ -386,7 +417,8 @@ export class Listener {
 				pond: at([PUDDLES[1].x, 0, PUDDLES[1].z]),
 			},
 			weather,
-			strike: this.strikeNow(weather.strike, right),
+			head,
+			strike: weather.strike ?? null,
 		};
 		return { frame: sf, cues };
 	}
@@ -481,7 +513,6 @@ export function heroEar(figure: HTMLElement): Ear {
 	let sound: HeroSound | null = null;
 	let wanted = remembered() === 'on';
 	let pending: Cue[] = [];
-	let lastView: ViewNow | null = null;
 
 	const show = () => {
 		for (const b of buttons) b.setAttribute('aria-pressed', wanted ? 'true' : 'false');
@@ -510,7 +541,14 @@ export function heroEar(figure: HTMLElement): Ear {
 		remember('on');
 		show();
 		if (!sound) {
-			sound = createHeroSound();
+			// The igniter's recorded snaps and catch (sound.ts `IGNITER_BANK`), fetched now: the lighting is seconds away.
+			const bank = figure.dataset.igniter;
+			if (!bank) throw new Error('ear.ts: the hero figure has no data-igniter (gen/home.ts: the URL of static/sound/igniter.wav)');
+			const igniter = fetch(bank).then((r) => {
+				if (!r.ok) throw new Error(`ear.ts: ${bank}: HTTP ${r.status}`);
+				return r.arrayBuffer();
+			});
+			sound = createHeroSound({ igniter });
 			listener.reset();
 			// `?hero-sound-debug` lets a script ask what is sounding (`heroSound.debug()`).
 			if (new URLSearchParams(location.search).has('hero-sound-debug')) Object.assign(globalThis, { heroSound: sound });
@@ -572,7 +610,6 @@ export function heroEar(figure: HTMLElement): Ear {
 
 	return {
 		hear(f, input, view, stepT) {
-			lastView = view;
 			// While the sound's clock sleeps the ear forgets, so the return starts from now (no burst of old instants).
 			if (!sound || !sound.awake) {
 				listener.reset();
@@ -581,18 +618,14 @@ export function heroEar(figure: HTMLElement): Ear {
 			}
 			const { frame, cues } = listener.hear(f, input, view, stepT);
 			sound.frame(frame);
-			for (const c of pending.concat(cues)) sound.event(c.kind, c.x, c.depth, c.strength, c.to, c.key, c.act);
+			for (const c of pending.concat(cues)) sound.event(c.kind, c.at, c.strength, c.to, c.key, c.act);
 			pending = [];
 		},
 		press(who, where) {
-			if (!sound || !sound.awake || !lastView) return;
-			const { right, fwd } = cameraAxes(lastView.yaw, lastView.pitch);
-			const halfW = (lastView.halfH * lastView.internal[0]) / lastView.internal[1];
-			const flat = Math.hypot(fwd[0], fwd[2]) || 1;
-			const x = dot(sub(where, lastView.centre), right) / halfW;
-			const depth = ((where[0] - ROBOT[0]) * fwd[0] + (where[2] - ROBOT[2]) * fwd[2]) / flat;
+			const at = listener.spot(where);
+			if (!sound || !sound.awake || !at) return;
 			const kind: SoundKind = who === 'fox' ? 'poke-fox' : who === 'robot' ? 'poke-robot' : 'press';
-			pending.push({ kind, x, depth, strength: 1 });
+			pending.push({ kind, at, strength: 1 });
 		},
 		stop() {
 			for (const b of buttons) b.removeEventListener('click', onButton);

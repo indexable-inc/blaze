@@ -20,17 +20,19 @@
  * post, 9 daylight (dust, butterflies), 10 the stove, 11 the fox's tail, 12 the robot's eyes, 13 night (fireflies),
  * 14 sparks adrift, 15 power in the cabinets.
  */
-import { BIRD_PIVOT, RIG } from './actors';
-import { BURNS, DT, S, STORY_AT, Sim, type SimEvent, TERMINAL_FRONT, groundAt, rehearsal } from './behave';
+import { birdBones } from './birds';
+import { BURNS, DT, KETTLE_MOUTH, S, STORY_AT, Sim, type SimEvent, TERMINAL_FRONT, askedScenes, groundAt, rehearsal } from './behave';
 import type { Frame, LightSpec } from './engine';
-import { type M4, type V3, about, add, clamp, ident, mul, rotY, rotZ, smooth, translate } from './math';
+import { type M4, type V3, about, add, clamp, hex, ident, lerp3, mul, rotY, rotZ, smooth, translate, xform } from './math';
 import { flicker, reelsAt } from './motion';
 import { foxBones, robotBones } from './rig';
-import { DAY, type Weather, hour } from './sky';
-import { BONE, C, FLOOR, PLACES, SCREEN, STOVE, onDesk } from './world';
+import { CLEAR, DAY, type Weather, hour } from './sky';
+import { BONE, BONES, C, FLOOR, KETTLE_SPOUT, PLACES, SCREEN, STOVE, onDesk } from './world';
 
 export { DAY } from './sky';
 export { S, STORY_AT } from './behave';
+/** Steps a second for everything on bones and cards: the page draws a new frame of them only this often (mount.ts). */
+export const FPS = 12;
 /** The moment the stills show: night falling, the fire up, every lamp on, the robot's arms up, the fox's tail fluffed. */
 export const STILL_TIME = STORY_AT + 6.9;
 /** What can be pressed: the terminal, the fox, the robot. The last two are kept where those two are (`at`). */
@@ -64,6 +66,9 @@ const hash = (n: number) => {
 	const s = Math.sin(n * 127.1) * 43758.5453;
 	return s - Math.floor(s);
 };
+/** The igniter's spark (blue-white) and the gas's first flame (blue), on the firebox's burner. */
+const SPARK_BLUE: V3 = [0.75, 0.88, 1];
+const LICK_BLUE: V3 = [0.35, 0.55, 1];
 function along(pts: V3[], u: number): V3 {
 	const f = clamp(u) * (pts.length - 1);
 	const i = Math.min(pts.length - 2, Math.floor(f));
@@ -71,6 +76,10 @@ function along(pts: V3[], u: number): V3 {
 	return [pts[i][0] + (pts[i + 1][0] - pts[i][0]) * k, pts[i][1] + (pts[i + 1][1] - pts[i][1]) * k, pts[i][2] + (pts[i + 1][2] - pts[i][2]) * k];
 }
 const IDENT = ident();
+const STEAM = hex('#e9e4f0');
+const SMOKE = hex('#6b6f78');
+/** The clover's moth: a warm pale buff. */
+const MOTH = hex('#e8dcc0');
 
 /** The fire after the story: how strong it burns on (of the blaze's 1), and for how many seconds before it starts to die down. */
 const LOW = 0.5;
@@ -85,19 +94,28 @@ const SEED = 1;
 /** Asked for a second further ahead than this many steps, the simulation starts afresh a day before it instead of walking there. */
 const FAR = Math.round((3 * DAY) / DT);
 let sim = new Sim(SEED);
-/** The rehearsal the simulation was begun with (behave.ts `rehearsal`'s text; none: ''). scripts/hero-shot.ts `--rehearse` sets `globalThis.__heroRehearse` for a still of an act of the robot's that the day would not bring to that second. */
+/**
+ * What the simulation was begun with: a rehearsal (behave.ts `rehearsal`'s text) and scenes asked for (behave.ts
+ * `askedScenes`' text), or ''. scripts/hero-shot.ts `--rehearse` sets `globalThis.__heroRehearse`, for a still of an act
+ * of the robot's that the day would not bring to that second, and `--scene` `globalThis.__heroScenes`.
+ */
 let rehearsed = '';
+const begin = (rehearse: string, scenes: string) => {
+	const s = new Sim(SEED);
+	if (rehearse) s.rehearse(rehearsal(rehearse));
+	if (scenes) s.asked = askedScenes(scenes);
+	return s;
+};
 /** The simulation at second `time`: stepped on from where it was, or begun again when `time` is behind it or far ahead. */
 function simAt(time: number, input: Input): Sim {
 	const target = Math.max(0, Math.round(time / DT));
-	const asked = (globalThis as { __heroRehearse?: string }).__heroRehearse ?? '';
+	const g = globalThis as { __heroRehearse?: string; __heroScenes?: string };
+	const asked = `${g.__heroRehearse ?? ''}|${g.__heroScenes ?? ''}`;
 	if (asked !== rehearsed) {
 		rehearsed = asked;
-		sim = new Sim(SEED);
-		if (asked) sim.rehearse(rehearsal(asked));
+		sim = begin(g.__heroRehearse ?? '', g.__heroScenes ?? '');
 	} else if (target < sim.tick || target - sim.tick > FAR) {
-		sim = new Sim(SEED);
-		if (asked) sim.rehearse(rehearsal(asked));
+		sim = begin(g.__heroRehearse ?? '', g.__heroScenes ?? '');
 		// A whole number of days in, so the hour is right; the day before the one asked for, so the two are in their routine.
 		sim.tick = Math.max(0, Math.floor(time / DAY) - 1) * Math.round(DAY / DT);
 	}
@@ -174,25 +192,15 @@ export function frameOf(w: Sim, time: number, input: Input): Frame {
 	bones[BONE.reelA] = about(PLACES.reels[0], rotZ(reels[0].angle));
 	bones[BONE.reelB] = about(PLACES.reels[1], rotZ(reels[1].angle));
 	// The kettle's lid rattles on its steam now and then; it jumps when the robot comes to look.
-	bones[BONE.lid] = translate(0, 0.02 * Math.max(0, Math.sin(time * 19)) * smooth(0.0, 0.5, Math.sin(time * 0.8)) + 0.05 * w.lid * Math.abs(Math.sin(time * 11.5)), 0);
-	RIG.birds.forEach((b, i) => {
-		const beat = time * 0.9 + i * 0.37;
-		const k = Math.floor(beat);
-		const u = beat - k;
-		const yaw = (hash(k + i * 17) - 0.5) * 2.2;
-		const prev = (hash(k - 1 + i * 17) - 0.5) * 2.2;
-		const hopNow = hash(k * 3 + i) > 0.6 ? Math.sin(Math.PI * clamp(u / 0.25)) * 0.06 : 0;
-		// Each bird leaves its perch for a while, twice a day, and comes back the way it went (behave.ts `birdSight`
-		// has the same flight: the two below look up at it).
-		const ft = (d + i * 19) % 36;
-		const away = smooth(20, 21.6, ft) - smooth(29, 30.6, ft);
-		const side = i === 0 ? -1 : 1;
-		const flight: V3 = [side * 9 * away, 3.2 * Math.sin(Math.PI * Math.min(1, away * 1.4)) + 2 * away + 0.12 * Math.sin(time * 16) * (away > 0.01 && away < 0.99 ? 1 : 0), -5 * away];
-		const bodyM = translate(flight[0], flight[1] + hopNow * (1 - away), flight[2]);
-		bones[i === 0 ? BONE.birdA : BONE.birdB] = bodyM;
-		bones[i === 0 ? BONE.birdAHead : BONE.birdBHead] = mul(bodyM, about(BIRD_PIVOT(b.at), rotY(prev + (yaw - prev) * smooth(0, 0.12, u))));
-	});
-	for (let i = 0; i < 48; i++) if (!bones[i]) bones[i] = IDENT;
+	// (In the robot's hand, to put out the tail fire, the kettle goes where the hand does, its lid with it: behave.ts `Robot.kettle`.)
+	const kettle = w.robot.kettle ?? IDENT;
+	bones[BONE.kettle] = kettle;
+	bones[BONE.lid] = mul(kettle, translate(0, w.robot.kettle ? 0 : 0.02 * Math.max(0, Math.sin(time * 19)) * smooth(0.0, 0.5, Math.sin(time * 0.8)) + 0.05 * w.lid * Math.abs(Math.sin(time * 11.5)), 0));
+	// The birds (birds.ts): their daily trips and what the Sim asked of them. sky.ts `ambient` sets the same bones again
+	// on the smooth clock, so the wingbeat is drawn at the screen's rate.
+	const birdMoves = w.birdMoves.slice();
+	birdBones(bones, time, (input.weather ?? CLEAR).wetAt, birdMoves);
+	for (let i = 0; i < BONES; i++) if (!bones[i]) bones[i] = IDENT;
 
 	// ---- cards: the flame on the fox's tail, its sparks, the butterfly, a splash, the spark on the cable ----
 	const cards: number[] = [];
@@ -207,9 +215,42 @@ export function frameOf(w: Sim, time: number, input: Input): Frame {
 		});
 	// In the rain it hisses: a wisp of steam off it.
 	if (w.rainy > 0.05) card(add(tailTip, [0, 0.1, 0]), 0.1 * w.rainy, 2, 0.37, 11, 0, C.cream);
+	// Steam from the kettle's spout, where the kettle is.
+	const spout = xform(kettle, KETTLE_SPOUT);
+	for (let i = 0; i < 3; i++) card(spout, 0.12, 2, i / 3, 13, 0, STEAM);
+	// The tail fire (behave.ts `Sim.blaze`): small flames in a dry tuft, sparks, a thin smoke; put out, a hiss of steam;
+	// while the kettle pours, its water in a falling string. It never spreads past its spot.
+	const bz = w.blaze;
+	const size = w.blazeSize;
+	const bg = groundAt(bz.x, bz.z);
+	if (size > 0.01) {
+		for (let k = 0; k < 4; k++) {
+			const a = k * 1.9 + 0.4;
+			const r = (k ? 0.07 : 0) * (0.5 + 0.5 * size);
+			card([bz.x + Math.cos(a) * r, bg + 0.02, bz.z + Math.sin(a) * r], (k ? 0.17 : 0.26) * size, 0, 0.13 + k * 0.29, 10, 1, k % 2 ? C.yellow : C.verm);
+		}
+		for (let k = 0; k < 3; k++) card([bz.x, bg + 0.1, bz.z], 0.045 * size, 3, 0.21 + k * 0.33, 10, 0, C.ember);
+		for (let k = 0; k < 2; k++) card([bz.x, bg + 0.3, bz.z], 0.2 * size, 2, k / 2 + 0.1, 10, 1, SMOKE);
+	}
+	const hiss = w.time - bz.out;
+	if (bz.out > bz.lit && hiss >= 0 && hiss < 3.5) {
+		const k = 1 - smooth(1.2, 3.5, hiss);
+		for (let i = 0; i < 5; i++) card([bz.x + 0.06 * Math.cos(i * 1.3), bg + 0.08, bz.z + 0.06 * Math.sin(i * 1.3)], 0.26 * k, 2, i / 5 + 0.05, 13, 0, STEAM);
+	}
+	if (w.robot.pouring > 0.02 && w.robot.kettle) {
+		const mouth = xform(kettle, KETTLE_MOUTH);
+		const to: V3 = [bz.x, bg + 0.03, bz.z];
+		for (let i = 0; i < 6; i++) {
+			const u = (time * 2.6 + i / 6) % 1;
+			const p = lerp3(mouth, to, u);
+			card([p[0], p[1] + 0.12 * Math.sin(Math.PI * u) * (1 - u), p[2]], 0.05 * w.robot.pouring, 4, 0, 12, 0, [0.82, 0.9, 0.95], 0);
+		}
+	}
 	// The butterfly the fox watches (by day).
 	// (It does not loop on the GPU, strength 0: its phase is its heading instead, so it faces the way it flies.)
 	card([w.fly.x, w.fly.y, w.fly.z], 0.13, 5, w.fly.heading, 9, 0, C.yellow, 0);
+	// The moth over the clover up the meadow (the fox pounces at it when it finds it there): small and pale.
+	card([w.moth.x, w.moth.y, w.moth.z], 0.085, 5, w.moth.heading, 9, 0, MOTH, 0);
 	// A foot down in a puddle: drops thrown up and out.
 	for (const e of w.events) {
 		const age = w.time - e.time;
@@ -237,6 +278,47 @@ export function frameOf(w: Sim, time: number, input: Input): Frame {
 	lights.push({ pos: add(tailTip, [0, 0.15, 0]), radius: 1.9, col: [1.7 * tl, 0.8 * tl, 0.25 * tl] });
 	lights.push({ pos: [STOVE[0], STOVE[1] + 0.35, STOVE[2]], radius: 1.3 + 0.5 * night, col: [1.1 * lit[10], 0.5 * lit[10], 0.15] });
 	lights.push({ pos: [-0.9, FLOOR + 1.1, -0.55], radius: 2.2, col: [0.35 * glow, 0.6 * glow, 0.5 * glow] });
+	// The splice fizzing in the wet (sky.ts `Weather.fizz`, world.ts `PLACES.splice`), its light the twelfth (engine.ts
+	// `MAX_LIGHTS`): at each crack a blue-white burst at the joint for three frames, its light on the wet stone and the
+	// water's rim for two, and a spray of sparks in short falling arcs (each with two fainter points where it just was),
+	// all gone in well under a second; then a puff of steam off the wet spot. Under reduced motion (`glow` 0) the steam only.
+	const wz = input.weather;
+	if (wz?.fizz) {
+		const fz = wz.fizz;
+		const at0 = PLACES.splice;
+		const blue: V3 = [0.5, 0.72, 1];
+		const trail: V3 = [0.36, 0.52, 0.95];
+		fz.pops.forEach((pop, j) => {
+			const a = wz.sinceFizz - pop;
+			const k = fz.k * (j ? 0.6 : 1) * fz.glow;
+			if (a < 0 || a > 0.6 || k <= 0) return;
+			if (a < 0.05) card(add(at0, [0, 0.13, 0]), 0.03 + 0.1 * k * (1 - a / 0.05), 4, 0, 12, 0, blue, 1);
+			if (a < 0.034) lights.push({ pos: add(at0, [0, 0.14, 0.12]), radius: 1.7, col: [2.6 * k, 3.8 * k, 6.4 * k] });
+			const n = 5 + Math.round(4 * k);
+			for (let i = 0; i < n; i++) {
+				const h = (m: number) => hash(fz.at * 13.1 + j * 7.3 + i * 3.7 + m);
+				const life = 0.18 + 0.3 * h(1);
+				if (a > life) continue;
+				const turn = 6.2832 * h(2);
+				const out = (0.7 + 1.1 * h(3)) * k;
+				const up = (0.9 + 1.4 * h(4)) * k;
+				const along = (u: number): V3 => [at0[0] + Math.cos(turn) * out * u, Math.max(FLOOR + 0.01, at0[1] + 0.08 + up * u - 4.9 * u * u), at0[2] + Math.sin(turn) * out * u];
+				const fade = 1 - a / life;
+				card(along(a), 0.01 + 0.02 * fade, 4, 0, 12, 0, blue, 0.55 + 0.45 * fade);
+				for (const b of [0.014, 0.03]) if (a > b) card(along(a - b), 0.006 + (0.014 - 0.2 * b) * fade, 4, 0, 12, 0, trail, 0.55);
+			}
+		});
+		const sf = wz.sinceFizz - 0.08;
+		if (sf > 0 && sf < 1.8) {
+			const k = fz.k * smooth(0, 0.15, sf) * (1 - smooth(0.6, 1.8, sf));
+			for (let i = 0; i < 4; i++) card([at0[0] + 0.05 * Math.cos(i * 1.6), at0[1] + 0.08 + 0.12 * sf, at0[2] + 0.05 * Math.sin(i * 1.6)], 0.12 * k, 2, i / 4 + 0.05, 13, 0, STEAM);
+		}
+	}
+	// The tail fire's light: it comes up with the flames over seconds and flickers gently (never a flash).
+	if (size > 0.01) {
+		const k = size * (0.88 + 0.12 * Math.sin(time * 6.3) * Math.sin(time * 2.1 + 1));
+		lights.push({ pos: [bz.x, bg + 0.3, bz.z], radius: 1.1 + 1.1 * size, col: [2.2 * k, 1.0 * k, 0.28 * k] });
+	}
 	if (inStory && s > S.touch && s < S.catch + 0.05) {
 		// The spark: off the terminal where the tail touched it, slow off the mark, fast down the cable.
 		const u0 = clamp((s - S.touch) / (S.catch - S.touch));
@@ -247,5 +329,32 @@ export function frameOf(w: Sim, time: number, input: Input): Frame {
 		lights.push({ pos: add(p, [0, 0.25, 0]), radius: 1.8, col: [2.6, 1.4, 0.4] });
 	}
 	if (touch > 0.3) card(TERMINAL_FRONT, 0.2 * touch, 4, 0, 12, 0, C.yellow, 0);
-	return { time, bones, lights, lit, fire, scroll: w.screen.lines - 1 + smooth(0, 0.25, w.time - w.screen.at), typed: w.screen.typed, prints: w.printsNow(), wind: input.wind, pointer: input.pointer, push: input.push, cards: new Float32Array(cards) };
+	// The burner lit (behave.ts `Igniter`): a blue-white spark at it on each of the igniter's ticks, held three frames,
+	// and at the catch a brief lick of blue flame along it before the fire takes over. Tiny and low on the door's glass.
+	const L = w.lighting;
+	const u = L ? w.time - L.at : -1;
+	if (L && u >= 0 && u < L.dur + 0.4) {
+		const g = PLACES.doorGlass;
+		const burner: V3 = [g[0], g[1] - 0.62 * g[2], g[3] + 0.05];
+		for (const t of L.ticks) {
+			const age = u - t;
+			if (age < 0 || age >= 1 / FPS) continue; // every tick on the one step that follows it
+			const j = hash(t * 37);
+			card(add(burner, [0.08 * (j - 0.5), 0.02 * j, 0]), 0.055 * (1 - 4 * age), 4, 0, 12, 0, SPARK_BLUE, 0);
+			card(add(burner, [0.08 * (j - 0.5) + 0.03 * (hash(t * 53) - 0.5), 0.03 + 0.03 * hash(t * 71), 0]), 0.022, 4, 0, 12, 0, SPARK_BLUE, 0);
+		}
+		// (The lick: a row of small blue tongues along the burner, up in a few hundredths of a second as the gas takes,
+		// each flickering, and gone under the fire in under half a second.)
+		const c = u - L.dur + 0.05;
+		if (c >= 0 && c < 0.4) {
+			const k = c < 0.06 ? c / 0.06 : 1 - (c - 0.06) / 0.34;
+			const f = Math.floor(u * 30);
+			for (let i = 0; i < 9; i++) {
+				const x = (i - 4) * 0.022;
+				card(add(burner, [x, 0.012 + 0.02 * hash(i * 3 + f), 0]), (0.034 + 0.016 * hash(i * 7 + f)) * k, 4, 0, 12, 0, LICK_BLUE, 0);
+				if (i % 2) card(add(burner, [x, 0.04 + 0.03 * hash(i * 5 + f) + 0.08 * c, 0]), 0.02 * k, 4, 0, 12, 0, SPARK_BLUE, 0);
+			}
+		}
+	}
+	return { time, bones, birdMoves, lights, lit, fire, scroll: w.screen.lines - 1 + smooth(0, 0.25, w.time - w.screen.at), typed: w.screen.typed, prints: w.printsNow(), wind: input.wind, pointer: input.pointer, push: input.push, cards: new Float32Array(cards) };
 }

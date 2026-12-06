@@ -11,7 +11,7 @@ import { TALL, airSolids } from './flow';
 import { ROPE } from './ivy';
 import { type Rng, type V3, TAU, add, cross, dot, fbm2, hex, lerp3, mulS, noise2, norm, rng, smooth, sub } from './math';
 import { landAt, shelterAt } from './water';
-import { type Crown, C, IVY_SEED, type IvyPlan, DRIP_EDGES, FLOOR, KETTLE_SPOUT, MACHINE_AIR, PLACES, POOLS, TREE, grows, heightAt, pathAt, pathMid, slabAt, solidAt } from './world';
+import { type Crown, C, IVY_SEED, type IvyPlan, DRIP_EDGES, FLOOR, MACHINE_AIR, PLACES, POOLS, TREE, FINDS, findClearing, grows, heightAt, pathAt, pathMid, slabAt, solidAt } from './world';
 
 function shapes(): { data: number[]; ranges: Record<string, [number, number]> } {
 	const data: number[] = [];
@@ -120,7 +120,9 @@ export function buildPlants(r: Rng, crowns: Crown[], ivy: IvyPlan, phone: boolea
 
 	// Grass: tufts of a few blades; thick and tall in the open, thin on the trodden way, short at the slabs.
 	const grass = new Inst();
-	const tuft = (x: number, z: number, tall: number, n: number) => {
+	// (Short round the finds up the meadow, world.ts `findClearing`: a scale, so the draws are the same.)
+	const tuft = (x: number, z: number, high: number, n: number) => {
+		const tall = high * findClearing(x, z);
 		const base = lerp3(r.pick(GRASS), GRASS[5], smooth(0.55, 0.85, fbm2(x * 0.4 + 60, z * 0.4 + 33)) * 0.6);
 		for (let b = 0; b < n; b++) {
 			const px = x + r.s() * 0.07;
@@ -152,7 +154,8 @@ export function buildPlants(r: Rng, crowns: Crown[], ivy: IvyPlan, phone: boolea
 
 	// Ferns: rosettes where it is damp and shaded, round the machine's foot and the roots.
 	const ferns = new Inst();
-	const fernAt = (x: number, z: number, size: number) => {
+	const fernAt = (x: number, z: number, grown: number) => {
+		const size = grown * findClearing(x, z);
 		const n = 6 + Math.floor(r() * 3);
 		const col = lerp3(hex('#2d5e3a'), hex('#4f8a6c'), r());
 		for (let f = 0; f < n; f++) ferns.push([x, heightAt(x, z) - 0.01, z], size * r.in(0.75, 1.1), (f / n) * TAU + r.s() * 0.3, r.in(0.3, 0.75), r() * TAU, 0, col, 0.6);
@@ -173,6 +176,12 @@ export function buildPlants(r: Rng, crowns: Crown[], ivy: IvyPlan, phone: boolea
 		const near = [0.5, -0.5].some((dx) => slabAt(x + dx, z, 0)) || [0.5, -0.5].some((dz) => slabAt(x, z + dz, 0));
 		if (near && noise2(x * 1.1 + 17, z * 1.1 + 4) > 0.58) fernAt(x, z, r.in(0.42, 0.72));
 	}
+	// And two grown over the old spanner up the meadow (world.ts `FINDS`), one each side of it: placed, no draws.
+	for (const [dx, dz, size, col] of [[-0.12, 0.16, 0.42, '#2d5e3a'], [0.16, -0.12, 0.34, '#4f8a6c']] as const) {
+		const x = FINDS.spanner.x + dx;
+		const z = FINDS.spanner.z + dz;
+		for (let f = 0; f < 7; f++) ferns.push([x, heightAt(x, z) - 0.01, z], size * (0.85 + 0.2 * ((f * 5) % 7) / 7), (f / 7) * TAU + dx * 3, 0.45 + 0.05 * (f % 3), f * 1.7, 0, hex(col), 0.6);
+	}
 	flush('frond', ferns, false, 'fern');
 
 	// Wildflowers in drifts: white and yellow in the sun, pink at the wood's edge.
@@ -187,7 +196,7 @@ export function buildPlants(r: Rng, crowns: Crown[], ivy: IvyPlan, phone: boolea
 		const which = noise2(x * 0.2 + 31, z * 0.2 + 5);
 		const col = which < 0.4 ? hex('#e9e4f0') : which < 0.7 ? hex('#e8d94a') : hex('#c85a8a');
 		const p: V3 = [x, heightAt(x, z) - 0.01, z];
-		const h = r.in(0.24, 0.42);
+		const h = r.in(0.24, 0.42) * findClearing(x, z);
 		const yaw = r() * TAU;
 		const lean = r.in(0.05, 0.3);
 		const ph = r() * TAU;
@@ -359,7 +368,14 @@ function loopRoom(x: number, z: number, tall: readonly { name: string; x: number
 	return Math.round(f * 100) / 100;
 }
 
-export function buildCards(r: Rng, crowns: Crown[], drippers: Dripper[]): Float32Array {
+/**
+ * The cards. `shift`: 0 on the page; any other lays what the wind carries (the torn leaves, the wind lines, the path's
+ * dust, the seeds, the butterflies' phases) from streams of its own, so hero-wind-check --shift measures that they move
+ * smoothly wherever they are, not where one seed happened to put them. (Draws skipped from the one stream were no
+ * good: the loops between take what they take and the stream fell back into step, so shifts 1, 3 and 4 laid the same
+ * wind lines a card or two along.)
+ */
+export function buildCards(r: Rng, crowns: Crown[], drippers: Dripper[], shift = 0): Float32Array {
 	const out: number[] = [];
 	const card = (p: V3, size: number, kind: number, phase: number, lit: number, w: number, col: V3, strength = 1) => out.push(p[0], p[1], p[2], size, kind, phase, lit, w, col[0], col[1], col[2], strength);
 	// Embers through the grate, sparks out of the stack: the fire's sparks leave only by an opening there is. (The
@@ -368,10 +384,20 @@ export function buildCards(r: Rng, crowns: Crown[], drippers: Dripper[]): Float3
 	const [fx, , fz] = PLACES.door;
 	// Leaves a gust tears off the crowns as its front goes through.
 	const seen = crowns.filter((c) => !c.unseen && Math.hypot(c.c[0] + 1, c.c[2]) < 13);
+	const leaf = (q: Rng) => {
+		const c = q.pick(seen);
+		const a = q() * TAU;
+		card([c.c[0] + Math.cos(a) * c.r[0] * 0.9, c.c[1] - c.r[1] * q.in(0, 0.6), c.c[2] + Math.sin(a) * c.r[2] * 0.9], q.in(0.07, 0.11), 6, q(), 9, 0, q.pick([CROWN[3], CROWN[4], CROWN[5], hex('#c9ab45')]));
+	};
+	// (At a shift, from a stream of its own, the page's draws still taken and the card dropped: what is laid after
+	// them stays where it is on the page.)
+	const lr = rng(0x7ea5 * shift);
 	for (let i = 0; i < 90 && seen.length; i++) {
-		const c = r.pick(seen);
-		const a = r() * TAU;
-		card([c.c[0] + Math.cos(a) * c.r[0] * 0.9, c.c[1] - c.r[1] * r.in(0, 0.6), c.c[2] + Math.sin(a) * c.r[2] * 0.9], r.in(0.07, 0.11), 6, r(), 9, 0, r.pick([CROWN[3], CROWN[4], CROWN[5], hex('#c9ab45')]));
+		leaf(r);
+		if (shift) {
+			out.length -= 12;
+			leaf(lr);
+		}
 	}
 	// The weather's own cards. Their light numbers are the shader's `litCard`: 17 things dripping, 18 rain on the
 	// hot firebox. (Mist is in the air's haze, compose.)
@@ -430,18 +456,18 @@ export function buildCards(r: Rng, crowns: Crown[], drippers: Dripper[]): Float3
 	// What the wind carries and how it is drawn (wind.ts, the one wind; the shader moves each on the gust fronts):
 	// wind lines over the clearing, a few to a front (10); grains of dust off the path while it is dry (11); seeds
 	// off the meadow, light, so a front lifts them (6 with a strength under 1).
-	for (let i = 0; i < 16; i++) card([-6 + r() * 8.5, r.in(0.5, 2.4), -0.6 + r() * 6], r.in(0.55, 0.8), 10, r(), 9, 0, hex('#e4ece6'));
+	const wr = shift ? rng(0x3d17 * shift) : r;
+	for (let i = 0; i < 16; i++) card([-6 + wr() * 8.5, wr.in(0.5, 2.4), -0.6 + wr() * 6], wr.in(0.55, 0.8), 10, wr(), 9, 0, hex('#e4ece6'));
 	for (let i = 0; i < 9; i++) {
-		const z = r.in(3.5, 6.5);
-		const x = pathMid(z) + r.s() * 0.35;
-		for (let j = 0; j < 4; j++) card([x + r.s() * 0.15, heightAt(x, z) + 0.04, z + r.s() * 0.15], r.in(0.022, 0.032), 11, r(), 9, 0, r.pick([hex('#c9b48a'), hex('#a8936c')]));
+		const z = wr.in(3.5, 6.5);
+		const x = pathMid(z) + wr.s() * 0.35;
+		for (let j = 0; j < 4; j++) card([x + wr.s() * 0.15, heightAt(x, z) + 0.04, z + wr.s() * 0.15], wr.in(0.022, 0.032), 11, wr(), 9, 0, wr.pick([hex('#c9b48a'), hex('#a8936c')]));
 	}
-	for (let i = 0; i < 14; i++) card([-5.5 + r() * 6, r.in(0.25, 0.6), 1.8 + r() * 3.2], r.in(0.025, 0.035), 6, r(), 9, 0, hex('#f3ecd2'), 0.12);
+	for (let i = 0; i < 14; i++) card([-5.5 + wr() * 6, wr.in(0.25, 0.6), 1.8 + wr() * 3.2], wr.in(0.025, 0.035), 6, wr(), 9, 0, hex('#f3ecd2'), 0.12);
 	// Butterflies over the flowers, by day, each looping about its place, its loop as large as keeps it clear of the
 	// tall things (loopRoom).
 	const tall = airSolids().filter((s) => s.h >= TALL);
-	for (const [x, z, col] of [[-3.6, 3.6, '#e9e4f0'], [1.8, 3.4, '#e8d94a'], [-5.5, 0.5, '#8fc0d0'], [0.5, 4.6, '#e9e4f0'], [-1.5, 2.6, '#f6a53a']] as const) card([x, 0.75, z], 0.085, 5, r(), 9, 0, hex(col), loopRoom(x, z, tall));
-	// Steam from the kettle.
-	for (let i = 0; i < 3; i++) card(KETTLE_SPOUT, 0.12, 2, i / 3, 13, 0, hex('#e9e4f0'));
+	for (const [x, z, col] of [[-3.6, 3.6, '#e9e4f0'], [1.8, 3.4, '#e8d94a'], [-5.5, 0.5, '#8fc0d0'], [0.5, 4.6, '#e9e4f0'], [-1.5, 2.6, '#f6a53a']] as const) card([x, 0.75, z], 0.085, 5, wr(), 9, 0, hex(col), loopRoom(x, z, tall));
+	// (Steam from the kettle: story.ts, where the kettle is: the robot carries it now and then.)
 	return new Float32Array(out);
 }
