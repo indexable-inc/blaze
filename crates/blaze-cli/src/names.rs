@@ -1886,6 +1886,19 @@ impl<'f> Names<'f> {
         // Fail-fast by cost order (Rule 88): validate every pure `RunIds` crate-graph invariant
         // (< 1 ms, zero IO) right after loading `CrateList`, BEFORE spawning `Names`/`Heads`/`Bodies`.
         if let Err(err) = crate::engine_start::validate_crate_list_invariants(&list, heap) {
+            #[derive(Clone, Copy)]
+            enum PreflightIgnore {
+                NonGraphRunIdsDetail,
+            }
+            impl bstd::error::Why for PreflightIgnore {
+                fn id(self) -> &'static str {
+                    match self {
+                        PreflightIgnore::NonGraphRunIdsDetail => {
+                            "preflight-non-graph-run-ids: validate_crate_list_invariants returns only graph variants; mapped to ListRefused::Fact"
+                        }
+                    }
+                }
+            }
             let (row, what) = match err {
                 crate::run_ids::RunIdsError::Unplaced { krate, why } => (
                     (0..list.len()).find(|&r| CrateGraph::name(&list, r) == krate).unwrap_or(0),
@@ -1907,7 +1920,10 @@ impl<'f> Names<'f> {
                     (0..list.len()).find(|&r| CrateGraph::name(&list, r) == krate).unwrap_or(0),
                     "member crate root is outside checkout `/0/` (`RunIds` invariant)",
                 ),
-                _ => (0, "crate graph failed millisecond-0 `RunIds` invariant validation"),
+                other => {
+                    bstd::error::ignored(other, PreflightIgnore::NonGraphRunIdsDetail);
+                    (0, "crate graph failed millisecond-0 `RunIds` invariant validation")
+                }
             };
             return Err(ListRefused::Fact { row, what });
         }
