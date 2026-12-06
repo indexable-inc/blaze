@@ -1,0 +1,898 @@
+//! Core RVSDG (Regionalized Value State Dependence Graph) representation for `blaze-hlir`.
+//!
+//! All tables use zero-stored-allocator SoA storage ([`UnmanagedSoa`], [`UnmanagedVec`],
+//! [`UnmanagedString`]) with explicit [`BrandedAlloc`] growth and [`DropWith`] teardown.
+
+use core::alloc::Allocator;
+use core::ops::{BitAnd, BitOr};
+
+use blaze_own::{BrandedAlloc, DropWith, UnmanagedSoa, UnmanagedString, UnmanagedVec};
+
+/// Contiguous slice `[start .. start + len)` inside one of [`HlirModule`]'s flat side tables.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Default)]
+pub struct RangeU32 {
+    pub start: u32,
+    pub len: u32,
+}
+
+impl RangeU32 {
+    pub const EMPTY: Self = Self { start: 0, len: 0 };
+
+    #[inline]
+    pub const fn new(start: u32, len: u32) -> Self {
+        Self { start, len }
+    }
+
+    #[inline]
+    pub const fn is_empty(self) -> bool {
+        self.len == 0
+    }
+
+    #[inline]
+    pub fn as_range(self) -> core::ops::Range<usize> {
+        let s = self.start as usize;
+        s..s.saturating_add(self.len as usize)
+    }
+}
+
+/// Dense typed handle to a value port in [`HlirModule`]'s value SoA table.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug, Default)]
+#[repr(transparent)]
+pub struct ValId(pub u32);
+
+impl ValId {
+    #[inline]
+    pub const fn index(self) -> usize {
+        self.0 as usize
+    }
+}
+
+/// Dense typed handle to an RVSDG node in [`HlirModule`]'s node SoA table.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug, Default)]
+#[repr(transparent)]
+pub struct NodeId(pub u32);
+
+impl NodeId {
+    #[inline]
+    pub const fn index(self) -> usize {
+        self.0 as usize
+    }
+}
+
+/// Dense typed handle to an RVSDG region in [`HlirModule`]'s region SoA table.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug, Default)]
+#[repr(transparent)]
+pub struct RegionId(pub u32);
+
+impl RegionId {
+    #[inline]
+    pub const fn index(self) -> usize {
+        self.0 as usize
+    }
+}
+
+/// Scalar element types shared across CPU LIR and structured GPU targets.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
+#[repr(u8)]
+pub enum ScalarTy {
+    Bool = 0,
+    I32 = 1,
+    U32 = 2,
+    I64 = 3,
+    U64 = 4,
+    F32 = 5,
+    F64 = 6,
+}
+
+impl ScalarTy {
+    #[inline]
+    pub const fn is_int(self) -> bool {
+        matches!(self, Self::I32 | Self::U32 | Self::I64 | Self::U64)
+    }
+
+    #[inline]
+    pub const fn is_signed_int(self) -> bool {
+        matches!(self, Self::I32 | Self::I64)
+    }
+
+    #[inline]
+    pub const fn is_float(self) -> bool {
+        matches!(self, Self::F32 | Self::F64)
+    }
+
+    #[inline]
+    pub const fn byte_width(self) -> u32 {
+        match self {
+            Self::Bool => 1,
+            Self::I32 | Self::U32 | Self::F32 => 4,
+            Self::I64 | Self::U64 | Self::F64 => 8,
+        }
+    }
+
+    #[inline]
+    pub const fn align_log2(self) -> u8 {
+        match self {
+            Self::Bool => 0,
+            Self::I32 | Self::U32 | Self::F32 => 2,
+            Self::I64 | Self::U64 | Self::F64 => 3,
+        }
+    }
+}
+
+/// GPU/CPU pointer address space.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+#[repr(u8)]
+pub enum AddrSpace {
+    Generic = 0,
+    Device = 1,
+    Workgroup = 2,
+    Uniform = 3,
+}
+
+/// High-level RVSDG value type.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum HlirTy {
+    /// Scalar boolean, integer, or floating-point value.
+    Scalar(ScalarTy),
+    /// Explicit RVSDG linear state/effect token threading memory & barrier order.
+    State,
+    /// Typed buffer/slice pointer in `space`.
+    Ptr { elem: ScalarTy, space: AddrSpace },
+    /// Structured zero-allocation element stream for functional combinator fusion.
+    Stream { elem: ScalarTy, len: u32 },
+    /// Paired zipped stream produced by [`NodeKind::Zip`].
+    ZippedStream { lhs: ScalarTy, rhs: ScalarTy, len: u32 },
+    /// 2D compute tile descriptor.
+    Tile { elem: ScalarTy, rows: u16, cols: u16 },
+}
+
+impl HlirTy {
+    pub const BOOL: Self = Self::Scalar(ScalarTy::Bool);
+    pub const I32: Self = Self::Scalar(ScalarTy::I32);
+    pub const U32: Self = Self::Scalar(ScalarTy::U32);
+    pub const I64: Self = Self::Scalar(ScalarTy::I64);
+    pub const U64: Self = Self::Scalar(ScalarTy::U64);
+    pub const F32: Self = Self::Scalar(ScalarTy::F32);
+    pub const F64: Self = Self::Scalar(ScalarTy::F64);
+
+    #[inline]
+    pub const fn scalar(self) -> Option<ScalarTy> {
+        match self {
+            Self::Scalar(s) => Some(s),
+            Self::State
+            | Self::Ptr { .. }
+            | Self::Stream { .. }
+            | Self::ZippedStream { .. }
+            | Self::Tile { .. } => None,
+        }
+    }
+
+    #[inline]
+    pub const fn is_state(self) -> bool {
+        matches!(self, Self::State)
+    }
+
+    #[inline]
+    pub const fn stream_elem_and_len(self) -> Option<(ScalarTy, u32)> {
+        match self {
+            Self::Stream { elem, len } => Some((elem, len)),
+            Self::Scalar(_)
+            | Self::State
+            | Self::Ptr { .. }
+            | Self::ZippedStream { .. }
+            | Self::Tile { .. } => None,
+        }
+    }
+}
+
+/// GPU/SIMD uniformity lattice tracked on every RVSDG value and region.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug, Default)]
+#[repr(u8)]
+pub enum Uniformity {
+    /// Identical across every thread in the dispatch/workgroup.
+    #[default]
+    Uniform = 0,
+    /// Identical across every lane in a hardware subgroup/simdgroup.
+    SubgroupUniform = 1,
+    /// May vary per thread/invocation (e.g. derived from `GpuThreadId`).
+    ThreadVarying = 2,
+}
+
+impl Uniformity {
+    /// Lattice join: the least-uniform of `self` and `other`.
+    #[inline]
+    pub const fn join(self, other: Self) -> Self {
+        if (self as u8) >= (other as u8) { self } else { other }
+    }
+}
+
+/// Explicit RVSDG effect bitmask attached to values, nodes, and regions.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Default)]
+#[repr(transparent)]
+pub struct EffectMask(pub u8);
+
+impl EffectMask {
+    pub const PURE: Self = Self(0);
+    pub const READ_MEM: Self = Self(1 << 0);
+    pub const WRITE_MEM: Self = Self(1 << 1);
+    pub const BARRIER: Self = Self(1 << 2);
+
+    #[inline]
+    pub const fn is_pure(self) -> bool {
+        self.0 == 0
+    }
+
+    #[inline]
+    pub const fn union(self, other: Self) -> Self {
+        Self(self.0 | other.0)
+    }
+
+    #[inline]
+    pub const fn contains(self, other: Self) -> bool {
+        (self.0 & other.0) == other.0
+    }
+}
+
+impl BitOr for EffectMask {
+    type Output = Self;
+
+    #[inline]
+    fn bitor(self, rhs: Self) -> Self {
+        self.union(rhs)
+    }
+}
+
+impl BitAnd for EffectMask {
+    type Output = Self;
+
+    #[inline]
+    fn bitand(self, rhs: Self) -> Self {
+        Self(self.0 & rhs.0)
+    }
+}
+
+/// Numeric contract controlling floating-point reassociation and FMA contraction.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub struct NumericPolicy {
+    pub reassociate: bool,
+    pub contract_fma: bool,
+    pub fast_exp_ulp: u8,
+    pub deterministic: bool,
+}
+
+impl NumericPolicy {
+    pub const STRICT: Self = Self {
+        reassociate: false,
+        contract_fma: false,
+        fast_exp_ulp: 0,
+        deterministic: true,
+    };
+
+    pub const RELAXED: Self = Self {
+        reassociate: true,
+        contract_fma: true,
+        fast_exp_ulp: 2,
+        deterministic: false,
+    };
+
+    #[inline]
+    pub const fn to_bits(self) -> u16 {
+        let mut bits = 0u16;
+        if self.reassociate {
+            bits |= 1 << 0;
+        }
+        if self.contract_fma {
+            bits |= 1 << 1;
+        }
+        if self.deterministic {
+            bits |= 1 << 7;
+        }
+        bits | ((self.fast_exp_ulp as u16) << 8)
+    }
+}
+
+impl Default for NumericPolicy {
+    #[inline]
+    fn default() -> Self {
+        Self::STRICT
+    }
+}
+
+/// Associative reduction / scan monoid.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
+#[repr(u8)]
+pub enum MonoidOp {
+    Add = 0,
+    Mul = 1,
+    Min = 2,
+    Max = 3,
+}
+
+/// Unary scalar operation.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum UnaryOp {
+    Neg,
+    Not,
+    Abs,
+    Sqrt,
+    Exp,
+    Cast(ScalarTy),
+}
+
+/// Binary scalar arithmetic, bitwise, or comparison operation.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+#[repr(u8)]
+pub enum BinaryOp {
+    Add = 0,
+    Sub = 1,
+    Mul = 2,
+    Div = 3,
+    Rem = 4,
+    Min = 5,
+    Max = 6,
+    And = 7,
+    Or = 8,
+    Xor = 9,
+    Shl = 10,
+    Shr = 11,
+    Eq = 12,
+    Ne = 13,
+    Lt = 14,
+    Le = 15,
+    Gt = 16,
+    Ge = 17,
+}
+
+impl BinaryOp {
+    #[inline]
+    pub const fn is_comparison(self) -> bool {
+        matches!(self, Self::Eq | Self::Ne | Self::Lt | Self::Le | Self::Gt | Self::Ge)
+    }
+}
+
+/// One switch case arm `(tag_value -> body_region)`.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub struct SwitchArm {
+    pub value: u64,
+    pub region: RegionId,
+}
+
+/// One fused combinator stage inside [`NodeKind::FusedPipeline`].
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum FusedStage {
+    /// Applies pure unary map region `(elem) -> elem'` inline.
+    Map { region: RegionId },
+    /// Applies pure binary zip-map region `(lhs_elem, rhs_elem) -> elem'` inline.
+    ZipMap { region: RegionId },
+    /// Applies pure predicate region `(elem) -> Bool`; skips downstream stages when `false`.
+    Filter { region: RegionId },
+}
+
+/// Terminal consumer of a [`NodeKind::FusedPipeline`].
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum FusedSink {
+    /// Reduces surviving stream elements with associative monoid `op` starting from `init`.
+    Reduce { op: MonoidOp, init: ValId },
+    /// Writes inclusive/exclusive prefix scan into `out_buf` and returns final accumulator.
+    Scan { op: MonoidOp, init: ValId, out_buf: ValId, inclusive: bool },
+    /// Stores surviving elements into `out_buf` and returns written element count (`u32`).
+    Store { out_buf: ValId },
+}
+
+/// Role of an RVSDG region within its enclosing parent node.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+#[repr(u8)]
+pub enum RegionKind {
+    FuncRoot = 0,
+    IfThen = 1,
+    IfElse = 2,
+    SwitchArm = 3,
+    ForBody = 4,
+    WhileCond = 5,
+    WhileBody = 6,
+    Combinator = 7,
+    TileBody = 8,
+}
+
+/// Where a [`ValId`] is defined.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum ValDef {
+    /// Formal input parameter `index` of `region`.
+    RegionParam { region: RegionId, index: u16 },
+    /// Output port `output` of RVSDG `node`.
+    NodeOutput { node: NodeId, output: u16 },
+}
+
+/// Unified RVSDG node operation.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum NodeKind {
+    /// 32-bit signed integer constant.
+    ConstI32(i32),
+    /// 32-bit unsigned integer constant.
+    ConstU32(u32),
+    /// 64-bit signed integer constant.
+    ConstI64(i64),
+    /// 32-bit IEEE-754 float constant (raw bits).
+    ConstF32(u32),
+    /// Boolean constant.
+    ConstBool(bool),
+    /// Unary scalar operation.
+    Unary { op: UnaryOp, arg: ValId },
+    /// Binary scalar arithmetic/comparison operation.
+    Binary { op: BinaryOp, lhs: ValId, rhs: ValId },
+    /// Branchless scalar select (`cond ? if_true : if_false`).
+    Select { cond: ValId, if_true: ValId, if_false: ValId },
+    /// Indexed buffer load threading explicit RVSDG state token: `(buf, idx, state) -> (elem, state)`.
+    Load { buf: ValId, idx: ValId, state: ValId },
+    /// Indexed buffer store threading explicit RVSDG state token: `(buf, idx, val, state) -> state`.
+    Store { buf: ValId, idx: ValId, val: ValId, state: ValId },
+    /// Struct-of-Arrays column field load `(base_col_ptr, field_index, idx, state) -> (elem, state)`.
+    SoaField { base: ValId, field_index: u16, idx: ValId, state: ValId },
+    /// GPU global invocation ID along axis `0 = x`, `1 = y`, `2 = z` (`Uniformity::ThreadVarying`).
+    GpuThreadId { axis: u8 },
+    /// Workgroup execution & memory barrier (`state -> state`; requires `Uniform` control context).
+    Barrier { state: ValId },
+    /// Structured Gamma conditional (`If`): runs `then_region` or `else_region` on `inputs`.
+    If {
+        cond: ValId,
+        inputs: RangeU32,
+        then_region: RegionId,
+        else_region: RegionId,
+    },
+    /// Structured multi-way Gamma (`Switch`).
+    Switch {
+        scrutinee: ValId,
+        inputs: RangeU32,
+        arms: RangeU32,
+        default_region: RegionId,
+    },
+    /// Structured counted Theta loop (`For`): `iv` iterates `[start, end)` by `step`; `body_region`
+    /// takes `(iv, init_vals...)` and yields updated `(init_vals...)`.
+    For {
+        start: ValId,
+        end: ValId,
+        step: ValId,
+        init_vals: RangeU32,
+        body_region: RegionId,
+        unroll_hint: u8,
+    },
+    /// Structured general Theta loop (`While`): `cond_region` takes loop-carried vals and yields
+    /// `Bool`; `body_region` takes loop-carried vals and yields updated loop-carried vals.
+    While {
+        init_vals: RangeU32,
+        cond_region: RegionId,
+        body_region: RegionId,
+    },
+    /// Opens a zero-copy structured stream of `len` elements from buffer `buf`.
+    Source { buf: ValId, len: u32, elem: ScalarTy, state: ValId },
+    /// Pure elementwise map over a stream (`body_region`: `(elem) -> elem'` or `(lhs, rhs) -> elem'`).
+    Map { input: ValId, body_region: RegionId },
+    /// Pure predicate filter over a stream (`pred_region`: `(elem) -> Bool`).
+    Filter { input: ValId, pred_region: RegionId },
+    /// Zips two equal-length streams into a paired stream (`ZippedStream`).
+    Zip { lhs: ValId, rhs: ValId },
+    /// Associative monoid reduction of a stream to a scalar (`op`, `init`).
+    Reduce { input: ValId, op: MonoidOp, init: ValId },
+    /// Prefix scan of a stream into `out_buf` (`op`, `init`, `inclusive`).
+    Scan { input: ValId, op: MonoidOp, init: ValId, out_buf: ValId, inclusive: bool },
+    /// Tiled 2D compute region over `input`.
+    Tile { input: ValId, tile_m: u16, tile_n: u16, tile_k: u16, body_region: RegionId },
+    /// Zero-allocation fused single-loop combinator pipeline produced by [`crate::fuse::fuse_module`].
+    FusedPipeline {
+        source_buf: ValId,
+        rhs_buf: Option<ValId>,
+        len: u32,
+        elem: ScalarTy,
+        state: ValId,
+        stages: RangeU32,
+        sink: FusedSink,
+    },
+}
+
+/// Top-level RVSDG function descriptor stored in [`HlirModule::funcs`].
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub struct HlirFunc {
+    /// Byte slice into [`HlirModule::names`].
+    pub name: RangeU32,
+    /// Root RVSDG region (`RegionKind::FuncRoot`).
+    pub root_region: RegionId,
+    /// Whether this function is a GPU compute kernel entry point.
+    pub is_gpu_kernel: bool,
+    /// Workgroup dimensions `[x, y, z]` when `is_gpu_kernel` is `true`.
+    pub workgroup_size: [u32; 3],
+}
+
+/// SoA column tuple for values: `(ty, uniformity, effects, def)`.
+pub type ValColumns = (HlirTy, Uniformity, EffectMask, ValDef);
+
+/// SoA column tuple for RVSDG nodes: `(kind, outputs, effects, uniformity, policy)`.
+pub type NodeColumns = (NodeKind, RangeU32, EffectMask, Uniformity, NumericPolicy);
+
+/// SoA column tuple for RVSDG regions: `(kind, params, nodes, results)`.
+pub type RegionColumns = (RegionKind, RangeU32, RangeU32, RangeU32);
+
+/// Unified RVSDG module backed by zero-stored-allocator branded SoA tables (`UnmanagedSoa` +
+/// `UnmanagedVec` + `UnmanagedString`).
+#[derive(Debug)]
+pub struct HlirModule<'id> {
+    /// Function descriptors.
+    pub funcs: UnmanagedVec<'id, HlirFunc>,
+    /// UTF-8 name pool for function identifiers.
+    pub names: UnmanagedString<'id>,
+    /// SoA value table: `(HlirTy, Uniformity, EffectMask, ValDef)`.
+    pub vals: UnmanagedSoa<'id, ValColumns>,
+    /// SoA node table: `(NodeKind, RangeU32 /* outputs */, EffectMask, Uniformity, NumericPolicy)`.
+    pub nodes: UnmanagedSoa<'id, NodeColumns>,
+    /// SoA region table: `(RegionKind, RangeU32 /* params */, RangeU32 /* nodes */, RangeU32 /* results */)`.
+    pub regions: UnmanagedSoa<'id, RegionColumns>,
+    /// Flat `ValId` pool for region params, region results, node outputs, and structured inputs.
+    pub val_pool: UnmanagedVec<'id, ValId>,
+    /// Flat `NodeId` pool for region node lists.
+    pub node_pool: UnmanagedVec<'id, NodeId>,
+    /// Flat `SwitchArm` pool for [`NodeKind::Switch`].
+    pub switch_arms: UnmanagedVec<'id, SwitchArm>,
+    /// Flat `FusedStage` pool for [`NodeKind::FusedPipeline`].
+    pub fused_stages: UnmanagedVec<'id, FusedStage>,
+}
+
+impl<'id> HlirModule<'id> {
+    /// Creates an empty zero-allocation RVSDG module.
+    #[inline]
+    pub const fn new() -> Self {
+        Self {
+            funcs: UnmanagedVec::new(),
+            names: UnmanagedString::new(),
+            vals: UnmanagedSoa::new(),
+            nodes: UnmanagedSoa::new(),
+            regions: UnmanagedSoa::new(),
+            val_pool: UnmanagedVec::new(),
+            node_pool: UnmanagedVec::new(),
+            switch_arms: UnmanagedVec::new(),
+            fused_stages: UnmanagedVec::new(),
+        }
+    }
+
+    /// Number of functions in this module.
+    #[inline]
+    pub fn func_count(&self) -> usize {
+        self.funcs.len()
+    }
+
+    /// Number of RVSDG nodes across all regions.
+    #[inline]
+    pub fn node_count(&self) -> usize {
+        self.nodes.len()
+    }
+
+    /// Number of RVSDG regions.
+    #[inline]
+    pub fn region_count(&self) -> usize {
+        self.regions.len()
+    }
+
+    /// Number of RVSDG values.
+    #[inline]
+    pub fn val_count(&self) -> usize {
+        self.vals.len()
+    }
+
+    /// Name string of `func`.
+    #[inline]
+    pub fn func_name(&self, func: &HlirFunc) -> &str {
+        self.names.as_str().get(func.name.as_range()).unwrap_or("")
+    }
+
+    // ---- Value column accessors ----
+
+    #[inline]
+    pub fn val_tys(&self) -> &[HlirTy] {
+        self.vals.column::<0>()
+    }
+
+    #[inline]
+    pub fn val_uniformities(&self) -> &[Uniformity] {
+        self.vals.column::<1>()
+    }
+
+    #[inline]
+    pub fn val_effects(&self) -> &[EffectMask] {
+        self.vals.column::<2>()
+    }
+
+    #[inline]
+    pub fn val_defs(&self) -> &[ValDef] {
+        self.vals.column::<3>()
+    }
+
+    #[inline]
+    pub fn val_ty(&self, v: ValId) -> Option<HlirTy> {
+        self.val_tys().get(v.index()).copied()
+    }
+
+    #[inline]
+    pub fn val_uniformity(&self, v: ValId) -> Option<Uniformity> {
+        self.val_uniformities().get(v.index()).copied()
+    }
+
+    // ---- Node column accessors ----
+
+    #[inline]
+    pub fn node_kinds(&self) -> &[NodeKind] {
+        self.nodes.column::<0>()
+    }
+
+    #[inline]
+    pub fn node_output_ranges(&self) -> &[RangeU32] {
+        self.nodes.column::<1>()
+    }
+
+    #[inline]
+    pub fn node_effects(&self) -> &[EffectMask] {
+        self.nodes.column::<2>()
+    }
+
+    #[inline]
+    pub fn node_uniformities(&self) -> &[Uniformity] {
+        self.nodes.column::<3>()
+    }
+
+    #[inline]
+    pub fn node_policies(&self) -> &[NumericPolicy] {
+        self.nodes.column::<4>()
+    }
+
+    #[inline]
+    pub fn node_kind(&self, n: NodeId) -> Option<NodeKind> {
+        self.node_kinds().get(n.index()).copied()
+    }
+
+    #[inline]
+    pub fn node_outputs(&self, n: NodeId) -> &[ValId] {
+        let Some(&range) = self.node_output_ranges().get(n.index()) else {
+            return &[];
+        };
+        self.val_slice(range)
+    }
+
+    // ---- Region column accessors ----
+
+    #[inline]
+    pub fn region_kinds(&self) -> &[RegionKind] {
+        self.regions.column::<0>()
+    }
+
+    #[inline]
+    pub fn region_param_ranges(&self) -> &[RangeU32] {
+        self.regions.column::<1>()
+    }
+
+    #[inline]
+    pub fn region_node_ranges(&self) -> &[RangeU32] {
+        self.regions.column::<2>()
+    }
+
+    #[inline]
+    pub fn region_result_ranges(&self) -> &[RangeU32] {
+        self.regions.column::<3>()
+    }
+
+    #[inline]
+    pub fn region_params(&self, r: RegionId) -> &[ValId] {
+        let Some(&range) = self.region_param_ranges().get(r.index()) else {
+            return &[];
+        };
+        self.val_slice(range)
+    }
+
+    #[inline]
+    pub fn region_nodes(&self, r: RegionId) -> &[NodeId] {
+        let Some(&range) = self.region_node_ranges().get(r.index()) else {
+            return &[];
+        };
+        self.node_slice(range)
+    }
+
+    #[inline]
+    pub fn region_results(&self, r: RegionId) -> &[ValId] {
+        let Some(&range) = self.region_result_ranges().get(r.index()) else {
+            return &[];
+        };
+        self.val_slice(range)
+    }
+
+    // ---- Flat pool slices ----
+
+    #[inline]
+    pub fn val_slice(&self, range: RangeU32) -> &[ValId] {
+        self.val_pool.as_slice().get(range.as_range()).unwrap_or(&[])
+    }
+
+    #[inline]
+    pub fn node_slice(&self, range: RangeU32) -> &[NodeId] {
+        self.node_pool.as_slice().get(range.as_range()).unwrap_or(&[])
+    }
+
+    #[inline]
+    pub fn switch_arm_slice(&self, range: RangeU32) -> &[SwitchArm] {
+        self.switch_arms.as_slice().get(range.as_range()).unwrap_or(&[])
+    }
+
+    #[inline]
+    pub fn fused_stage_slice(&self, range: RangeU32) -> &[FusedStage] {
+        self.fused_stages.as_slice().get(range.as_range()).unwrap_or(&[])
+    }
+
+    // ---- Builder mutation helpers ----
+
+    /// Interns a function name string and returns its [`RangeU32`].
+    pub fn push_name<A: Allocator>(&mut self, alloc: &BrandedAlloc<'id, A>, name: &str) -> RangeU32 {
+        let start = self.names.len() as u32;
+        self.names.push_str(alloc, name);
+        RangeU32::new(start, name.len() as u32)
+    }
+
+    /// Appends a slice of `ValId`s to [`Self::val_pool`] and returns its range.
+    pub fn push_val_list<A: Allocator>(
+        &mut self,
+        alloc: &BrandedAlloc<'id, A>,
+        vals: &[ValId],
+    ) -> RangeU32 {
+        let start = self.val_pool.len() as u32;
+        for &v in vals {
+            self.val_pool.push(alloc, v);
+        }
+        RangeU32::new(start, vals.len() as u32)
+    }
+
+    /// Appends a slice of `NodeId`s to [`Self::node_pool`] and returns its range.
+    pub fn push_node_list<A: Allocator>(
+        &mut self,
+        alloc: &BrandedAlloc<'id, A>,
+        nodes: &[NodeId],
+    ) -> RangeU32 {
+        let start = self.node_pool.len() as u32;
+        for &n in nodes {
+            self.node_pool.push(alloc, n);
+        }
+        RangeU32::new(start, nodes.len() as u32)
+    }
+
+    /// Appends switch arms to [`Self::switch_arms`] and returns their range.
+    pub fn push_switch_arms<A: Allocator>(
+        &mut self,
+        alloc: &BrandedAlloc<'id, A>,
+        arms: &[SwitchArm],
+    ) -> RangeU32 {
+        let start = self.switch_arms.len() as u32;
+        for &arm in arms {
+            self.switch_arms.push(alloc, arm);
+        }
+        RangeU32::new(start, arms.len() as u32)
+    }
+
+    /// Appends fused stages to [`Self::fused_stages`] and returns their range.
+    pub fn push_fused_stages<A: Allocator>(
+        &mut self,
+        alloc: &BrandedAlloc<'id, A>,
+        stages: &[FusedStage],
+    ) -> RangeU32 {
+        let start = self.fused_stages.len() as u32;
+        for &st in stages {
+            self.fused_stages.push(alloc, st);
+        }
+        RangeU32::new(start, stages.len() as u32)
+    }
+
+    /// Allocates a new region slot with formal parameters `(ty, uniformity, effects)`.
+    ///
+    /// Nodes and results are sealed via [`Self::seal_region`].
+    pub fn create_region<A: Allocator>(
+        &mut self,
+        alloc: &BrandedAlloc<'id, A>,
+        kind: RegionKind,
+        param_specs: &[(HlirTy, Uniformity, EffectMask)],
+    ) -> RegionId {
+        let rid = RegionId(self.regions.len() as u32);
+        let p_start = self.val_pool.len() as u32;
+        for (i, &(ty, unif, eff)) in param_specs.iter().enumerate() {
+            let vid = ValId(self.vals.len() as u32);
+            self.vals.push(
+                alloc,
+                (ty, unif, eff, ValDef::RegionParam { region: rid, index: i as u16 }),
+            );
+            self.val_pool.push(alloc, vid);
+        }
+        let params = RangeU32::new(p_start, param_specs.len() as u32);
+        self.regions.push(alloc, (kind, params, RangeU32::EMPTY, RangeU32::EMPTY));
+        rid
+    }
+
+    /// Seals `region` with its ordered node list and result values.
+    pub fn seal_region<A: Allocator>(
+        &mut self,
+        alloc: &BrandedAlloc<'id, A>,
+        region: RegionId,
+        nodes: &[NodeId],
+        results: &[ValId],
+    ) {
+        let node_range = self.push_node_list(alloc, nodes);
+        let res_range = self.push_val_list(alloc, results);
+        if let Some(slot) = self.regions.column_mut::<2>().get_mut(region.index()) {
+            *slot = node_range;
+        }
+        if let Some(slot) = self.regions.column_mut::<3>().get_mut(region.index()) {
+            *slot = res_range;
+        }
+    }
+
+    /// Appends an RVSDG node with output port specs `(ty, uniformity, effects)`.
+    pub fn push_node<A: Allocator>(
+        &mut self,
+        alloc: &BrandedAlloc<'id, A>,
+        kind: NodeKind,
+        effects: EffectMask,
+        uniformity: Uniformity,
+        policy: NumericPolicy,
+        out_specs: &[(HlirTy, Uniformity, EffectMask)],
+    ) -> NodeId {
+        let nid = NodeId(self.nodes.len() as u32);
+        let out_start = self.val_pool.len() as u32;
+        for (i, &(ty, unif, eff)) in out_specs.iter().enumerate() {
+            let vid = ValId(self.vals.len() as u32);
+            self.vals.push(
+                alloc,
+                (ty, unif, eff, ValDef::NodeOutput { node: nid, output: i as u16 }),
+            );
+            self.val_pool.push(alloc, vid);
+        }
+        let outputs = RangeU32::new(out_start, out_specs.len() as u32);
+        self.nodes.push(alloc, (kind, outputs, effects, uniformity, policy));
+        nid
+    }
+
+    /// Registers a function in [`Self::funcs`] and returns its index.
+    pub fn push_func<A: Allocator>(
+        &mut self,
+        alloc: &BrandedAlloc<'id, A>,
+        name: &str,
+        root_region: RegionId,
+        is_gpu_kernel: bool,
+        workgroup_size: [u32; 3],
+    ) -> usize {
+        let name_range = self.push_name(alloc, name);
+        let idx = self.funcs.len();
+        self.funcs.push(
+            alloc,
+            HlirFunc { name: name_range, root_region, is_gpu_kernel, workgroup_size },
+        );
+        idx
+    }
+
+    /// Returns the first output [`ValId`] of `node`, if any.
+    #[inline]
+    pub fn first_output(&self, node: NodeId) -> Option<ValId> {
+        self.node_outputs(node).first().copied()
+    }
+
+    /// Frees every SoA table and side pool owned by this module in `alloc`.
+    #[blaze::consumes]
+    pub fn free<A: Allocator>(self, alloc: &BrandedAlloc<'id, A>) {
+        self.funcs.free(alloc);
+        self.names.free(alloc);
+        self.vals.free(alloc);
+        self.nodes.free(alloc);
+        self.regions.free(alloc);
+        self.val_pool.free(alloc);
+        self.node_pool.free(alloc);
+        self.switch_arms.free(alloc);
+        self.fused_stages.free(alloc);
+    }
+}
+
+impl<'a, 'id, A: Allocator> DropWith<&'a BrandedAlloc<'id, A>> for HlirModule<'id> {
+    #[inline]
+    #[blaze::consumes]
+    fn drop_with(self, alloc: &'a BrandedAlloc<'id, A>) {
+        self.free(alloc);
+    }
+}
