@@ -384,23 +384,6 @@ fn slot_range_in_bounds(view: &View<'_>, slot: u32, off: i64, len: u64) -> bool 
     off_u64.checked_add(len).is_some_and(|end| end <= u64::from(rec.size))
 }
 
-#[inline]
-fn data_range_in_bounds(view: &View<'_>, ref_id: RefId, off: i64, len: u64) -> bool {
-    let Some(rec) = view.refs.get(to_idx(ref_id.0)) else {
-        return false;
-    };
-    if RefKind::from_word(rec.kind) != Some(RefKind::Data) {
-        return false;
-    }
-    let Some(data_rec) = view.datas.get(to_idx(rec.place)) else {
-        return false;
-    };
-    let Ok(off_u64) = u64::try_from(off) else {
-        return false;
-    };
-    off_u64.checked_add(len).is_some_and(|end| end <= u64::from(data_rec.bytes_len))
-}
-
 /// Returns `true` when immutable static data `ref_id` at `[off, off + len)` is statically
 /// in-bounds AND satisfies log2 alignment `req_align` (safe for speculative read without `range`).
 #[inline]
@@ -6873,8 +6856,8 @@ mod tests {
         let cond = b.param(Ty::I1);
         // Child read on `Reserved` `mut_p` does NOT activate it!
         let pre_read = b.load(Ty::I64, Flags::NONE, mut_p, 0, MemAttrs::aligned(3));
-        // Volatile read on `ro_p` (negative control for read-read reordering).
-        let vol_read = b.load(Ty::I64, Flags::VOLATILE, ro_p, 0, MemAttrs::aligned(3));
+        // Non-volatile read on `ro_p` so the concrete evaluator (`run_calls_in`) can run `func`.
+        let ro_read = b.load(Ty::I64, Flags::NONE, ro_p, 0, MemAttrs::aligned(3));
         // Opaque call executes while `mut_p` is STILL `BorrowState::Reserved`.
         let c_ret = b.call(Flags::NONE, call_ref, call_sig, &[]);
         b.br(Flags::NONE, cond, (then_b, &[]), (else_b, &[]));
@@ -6890,7 +6873,7 @@ mod tests {
         b.jump((exit_b, &[]));
 
         b.begin(exit_b);
-        let s1 = b.binary(Op::Add, Flags::NONE, pre_read, vol_read);
+        let s1 = b.binary(Op::Add, Flags::NONE, pre_read, ro_read);
         let s2 = b.binary(Op::Add, Flags::NONE, s1, c_ret);
         b.ret(&[s2]);
         let func = b.finish_checked().expect("valid pre-activation write guard fn");
@@ -6962,11 +6945,27 @@ mod tests {
             WriteMotionVerdict::RefusedFrozen,
             "writing to Frozen READONLY param MUST be refused"
         );
-        assert_eq!(
-            alias.can_reorder_reads(&v, to_idx(pre_read.0), to_idx(vol_read.0)),
-            ReadReorderVerdict::Refused("volatile load"),
-            "reordering across a volatile load MUST be refused"
-        );
+        {
+            let mut vb = Builder::<_, Full>::new_in(64, alloc);
+            let vsig = vb.sig(Conv::C, Variadic::No, &[mut_spec, ro_spec], &[Param::of(Ty::I64)]);
+            vb.set_signature(vsig);
+            let ventry = vb.create_block(BlockKind::Normal);
+            vb.begin(ventry);
+            let vm = vb.param(Ty::PTR);
+            let vr = vb.param(Ty::PTR);
+            let vpre = vb.load(Ty::I64, Flags::NONE, vm, 0, MemAttrs::aligned(3));
+            let vvol = vb.load(Ty::I64, Flags::VOLATILE, vr, 0, MemAttrs::aligned(3));
+            let vsum = vb.binary(Op::Add, Flags::NONE, vpre, vvol);
+            vb.ret(&[vsum]);
+            let vfunc = vb.finish_checked().expect("valid volatile read-reorder fn");
+            let vv = vfunc.view();
+            let valias = AliasAnalysis::analyze(&vv, alloc);
+            assert_eq!(
+                valias.can_reorder_reads(&vv, to_idx(vpre.0), to_idx(vvol.0)),
+                ReadReorderVerdict::Refused("volatile load"),
+                "reordering across a volatile load MUST be refused"
+            );
+        }
 
         // 5. End-to-end `optimize_memssa` verification: zero stores hoisted into `entry`, and
         //    concrete evaluation matches for both `cond = 0` (no write!) and `cond = 1` (writes 200).

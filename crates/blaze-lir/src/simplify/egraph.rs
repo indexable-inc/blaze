@@ -6805,8 +6805,6 @@ pub fn hoist_loop_invariants<A: Allocator + Copy>(
         return Ok((view.to_func_in(alloc), 0));
     }
 
-    let no_jumps = filled(len, NONE, &alloc);
-    let reached = reachable(&view, &no_jumps, &alloc);
     let dom = CfgAnalysis::build(&view, alloc);
     let loops = HeaderGroupedLoops::build(blocks, &dom, &alloc);
     if loops.headers.is_empty() {

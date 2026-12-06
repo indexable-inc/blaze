@@ -747,7 +747,7 @@ const fn is_guarded_tenant_mem(inst: ArmInst, policy: SfiVerifyPolicy) -> bool {
         SfiVerifyPolicy::AndMaskPht => match inst {
             ArmInst::LdrReg64 { rn, .. } | ArmInst::StrReg64 { rn, .. } => rn == SLICE_BASE_REG,
             ArmInst::LdrRegExt { rn, option, scaled, .. }
-            | ArmInst::StrRegExt { rn, option, scaled } => {
+            | ArmInst::StrRegExt { rn, option, scaled, .. } => {
                 rn == SLICE_BASE_REG && option == EXT_OPT_LSL && !scaled
             }
             _ => false,

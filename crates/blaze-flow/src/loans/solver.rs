@@ -396,7 +396,7 @@ impl<A: Allocator + Copy> LocalizedSubsets<A> {
                         if all_edges_live {
                             if succs_len == 1 && !revisit && inputs.slot[q].is_none() {
                                 mem::swap(&mut inputs.rows[slot], &mut source);
-                                inputs.pool_range[slot] = source_range;
+                                inputs.pool_range[slot] = source_range.take();
                                 inputs.slot[p] = None;
                                 inputs.slot[q] = Some(id);
                                 closed_input[q] = in_degree[q] == 1 && !has_seed[q] && p < q;

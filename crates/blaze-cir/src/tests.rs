@@ -2677,7 +2677,8 @@ fn mirage_abstract_expr_prefix_pruner_for_lora_rmsnorm_and_gated_mlp() {
     let wg = pool.var(4);
     let wu = pool.var(5);
     let wd = pool.var(6);
-    let gate = pool.silu(pool.matmul(x, wg, false));
+    let x_wg = pool.matmul(x, wg, false);
+    let gate = pool.silu(x_wg);
     let up = pool.matmul(x, wu, false);
     let gated = pool.mul(gate, up);
     let mlp = pool.matmul(gated, wd, false);
