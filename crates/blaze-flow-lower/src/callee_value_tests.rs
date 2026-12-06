@@ -110,6 +110,18 @@ impl Facts for Lane {
     fn adt(&self, k: ItemKey) -> Option<AdtFacts> {
         self.wide.adt(k)
     }
+    fn drop_args(&self, k: ItemKey) -> Option<&[bool]> {
+        self.wide.drop_args(k)
+    }
+    fn inst_needs_drop(&self, ty: PTy) -> Option<bool> {
+        self.wide.inst_needs_drop(ty)
+    }
+    fn drop_strict(&self, k: ItemKey) -> Option<&[bool]> {
+        self.wide.drop_strict(k)
+    }
+    fn drop_lifetimes(&self, k: ItemKey) -> Option<&[bool]> {
+        self.wide.drop_lifetimes(k)
+    }
     fn callee(&self, k: ItemKey) -> Option<CalleeFacts> {
         self.wide.callee(k)
     }
@@ -667,6 +679,35 @@ impl Facts for DynFacts {
             return Some(f);
         }
         self.lane.adt(k)
+    }
+    fn drop_args(&self, k: ItemKey) -> Option<&[bool]> {
+        static TRUE2: [bool; 2] = [true, true];
+        if let Some(&(_, f, v)) = self.adts.iter().find(|&&(a, ..)| a == k) {
+            let lts = usize::try_from(f.lifetimes).ok()?;
+            let n = v.len().saturating_sub(lts);
+            return TRUE2.get(..n);
+        }
+        self.lane.drop_args(k)
+    }
+    fn inst_needs_drop(&self, ty: PTy) -> Option<bool> {
+        self.lane.inst_needs_drop(ty)
+    }
+    fn drop_strict(&self, k: ItemKey) -> Option<&[bool]> {
+        static FALSE2: [bool; 2] = [false, false];
+        if let Some(&(_, f, v)) = self.adts.iter().find(|&&(a, ..)| a == k) {
+            let lts = usize::try_from(f.lifetimes).ok()?;
+            let n = v.len().saturating_sub(lts);
+            return FALSE2.get(..n);
+        }
+        self.lane.drop_strict(k)
+    }
+    fn drop_lifetimes(&self, k: ItemKey) -> Option<&[bool]> {
+        static FALSE2: [bool; 2] = [false, false];
+        if let Some(&(_, f, _)) = self.adts.iter().find(|&&(a, ..)| a == k) {
+            let lts = usize::try_from(f.lifetimes).ok()?;
+            return FALSE2.get(..lts);
+        }
+        self.lane.drop_lifetimes(k)
     }
     fn callee(&self, k: ItemKey) -> Option<CalleeFacts> {
         self.lane.callee(k)

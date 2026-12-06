@@ -162,6 +162,16 @@ impl Facts for Heads<'_> {
         let lifetimes = u32::from(self.with_lifetime.contains(&k));
         Some(AdtFacts { copy: false, drop_impl: false, needs_drop: true, lifetimes, union: false, is_enum: false, is_box: false })
     }
+    fn inst_needs_drop(&self, _: blaze_typeck::PTy) -> Option<bool> {
+        Some(true)
+    }
+    fn drop_strict(&self, _: ItemKey) -> Option<&[bool]> {
+        Some(&[])
+    }
+    fn drop_lifetimes(&self, k: ItemKey) -> Option<&[bool]> {
+        static TRUE1: [bool; 1] = [true];
+        Some(if self.with_lifetime.contains(&k) { &TRUE1 } else { &[] })
+    }
     /// `Vis<'a>` holds `&'a S`: covariant in `'a`; `S`, `Plain` and `Keep` have no parameter.
     fn adt_variances(&self, k: ItemKey) -> Option<&[crate::Variance]> {
         Some(region_fixture::all_co(u32::from(self.with_lifetime.contains(&k))))

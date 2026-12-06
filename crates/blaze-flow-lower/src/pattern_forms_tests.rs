@@ -99,6 +99,16 @@ impl Facts for Pats {
         let is_enum = self.enums.iter().any(|(e, _)| *e == k);
         Some(AdtFacts { copy: false, drop_impl: false, needs_drop: true, lifetimes: 0, union: false, is_enum, is_box: false })
     }
+    fn inst_needs_drop(&self, _: PTy) -> Option<bool> {
+        Some(true)
+    }
+    fn drop_strict(&self, k: ItemKey) -> Option<&[bool]> {
+        static FALSE1: [bool; 1] = [false];
+        Some(if matches!(self.enums, [(first, [0, 1]), _] if k == first) { &FALSE1 } else { &[] })
+    }
+    fn drop_lifetimes(&self, _: ItemKey) -> Option<&[bool]> {
+        Some(&[])
+    }
     fn callee(&self, _: ItemKey) -> Option<CalleeFacts> {
         Some(CalleeFacts { writes_lifetimes: false, self_ref: false, c_variadic: false })
     }
@@ -615,6 +625,15 @@ fn static_field_borrow_is_static_while_const_temp_is_rejected() {
         fn copy_args(&self, _: ItemKey) -> Option<&[bool]> { None }
         fn adt(&self, _: ItemKey) -> Option<AdtFacts> {
             Some(AdtFacts { copy: false, drop_impl: false, needs_drop: true, lifetimes: 0, union: false, is_enum: false, is_box: false })
+        }
+        fn inst_needs_drop(&self, _: PTy) -> Option<bool> {
+            Some(true)
+        }
+        fn drop_strict(&self, _: ItemKey) -> Option<&[bool]> {
+            Some(&[])
+        }
+        fn drop_lifetimes(&self, _: ItemKey) -> Option<&[bool]> {
+            Some(&[])
         }
         fn callee(&self, _: ItemKey) -> Option<CalleeFacts> {
             Some(CalleeFacts { writes_lifetimes: false, self_ref: false, c_variadic: false })

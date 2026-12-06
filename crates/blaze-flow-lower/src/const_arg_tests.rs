@@ -41,6 +41,7 @@ use crate::{AdtFacts, CallBounds, CalleeFacts, Facts, Form, Plant, Refusal, Regi
 
 struct Heads {
     decls: Decls,
+    fixed: ItemKey,
 }
 
 impl Facts for Heads {
@@ -107,6 +108,16 @@ impl Facts for Heads {
         // glue, so a parameter's end is an access a live loan of it conflicts with.
         Some(AdtFacts { copy: false, drop_impl: false, needs_drop: true, lifetimes: 0, union: false, is_enum: false, is_box: false })
     }
+    fn inst_needs_drop(&self, _: blaze_typeck::PTy) -> Option<bool> {
+        Some(true)
+    }
+    fn drop_strict(&self, k: ItemKey) -> Option<&[bool]> {
+        static FALSE1: [bool; 1] = [false];
+        Some(if k == self.fixed { &FALSE1 } else { &[] })
+    }
+    fn drop_lifetimes(&self, _: ItemKey) -> Option<&[bool]> {
+        Some(&[])
+    }
     fn callee(&self, _: ItemKey) -> Option<CalleeFacts> {
         Some(CalleeFacts { writes_lifetimes: false, self_ref: false, c_variadic: false })
     }
@@ -162,7 +173,7 @@ fn world() -> World {
     // `fn bad(s: S, h: Fixed<32>) -> &'static S`.
     decls.func(bad, FnHead { lifetimes: 0, late: &[], outlives: &[], inputs: &[st, fixed32], output: rs, slots: &[Region::Static] });
     decls.func(moved, FnHead { lifetimes: 1, late: &[0], outlives: &[], inputs: &[rs, fixed32], output: unit, slots: &[P0] });
-    World { fx, heads: Heads { decls }, hash, good, host, bad, moved }
+    World { fx, heads: Heads { decls, fixed }, hash, good, host, bad, moved }
 }
 
 /// `keep(s, h)` (`borrow`: `keep(&s, h)`) as the block's value.
