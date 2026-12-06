@@ -1696,9 +1696,24 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
     fn on_word(&mut self, i: usize, t: Tok) {
         let word_id = t.word();
         if word_id == NO_WORD {
-            // No rule reads this word (every rule trigger & keyword is in `sequences::WORDS`):
-            // zero string comparisons; only a recursive call can be its use.
+            // No sequence/dispatch rule reads this word; check custom lock identifiers (`*Mutex`,
+            // `*Lock`, `SpinLock`, `*Guard`, etc.) via 2-byte fast-reject when `shared-lock` runs,
+            // plus recursive calls when `recursion` runs.
             self.defining = false;
+            if self.rules.runs(Rule::SharedLock)
+                && !t.in_attr()
+                && crate::rules::shared_lock::is_custom_lock_ident(self.str_of(t))
+            {
+                let view = crate::rules::View {
+                    text: self.text,
+                    toks: &self.toks[..],
+                    match_pos: &self.match_pos[..],
+                    saw_allow_attr: self.saw_allow_attr,
+                    scope: self.scope,
+                };
+                let mut sink = crate::rules::Sink { cands: self.cands, template: Template::SharedLock };
+                crate::rules::shared_lock::check_at(&view, &mut sink, i);
+            }
             if self.rules.runs(Rule::Recursion) {
                 self.cost.add(Rule::Recursion);
                 if self.sig.is_none() && !self.bodies.is_empty() {

@@ -433,6 +433,7 @@ blaze-h2 = { path = "crates/blaze-h2" }
 blaze-hash = { path = "crates/blaze-hash", features = ["shared"] }
 blaze-hashcons = { path = "crates/blaze-hashcons" }
 blaze-hex = { path = "crates/blaze-hex" }
+blaze-hlir = { path = "crates/blaze-hlir" }
 blaze-http = { path = "crates/blaze-http", default-features = false }
 blaze-hw-probe = { path = "crates/blaze-hw-probe" }
 blaze-id = { path = "crates/blaze-id" }

@@ -7,7 +7,7 @@ Code-generated ground truth (strictly <= 60 lines; verify with `blaze run -q -p 
 - **Members (259):** W1 `Cargo.toml` (Stage-0 compiler) 172 · W2 `apps/Cargo.toml` 87
 - **Roles:** `crates/*` 209 · `crates/harness/*` 40 · `tools/astlog/*` 6 · `site/*` 2 · `scripts` 2
 - **`std` hygiene (`Cargo.toml` + `apps/Cargo.toml`):** `bstd`-clean 158 · `std-allow-rust` 100 · `std-vendored-upstream` 1
-- **Governance ledgers:** `tools/homes.txt` 38 concepts · `tools/switches.txt` 22 active switches · `tools/ratchets/orphans.txt` 19 orphans
+- **Governance ledgers:** `tools/homes.txt` 38 concepts · `tools/switches.txt` 21 active switches · `tools/ratchets/orphans.txt` 19 orphans
 
 ## Codegen Tiers (`TierName` × `impl Tier` × CLI-Wired)
 | Tier | Defined | `impl Tier` | CLI-Wired |
@@ -35,5 +35,5 @@ Code-generated ground truth (strictly <= 60 lines; verify with `blaze run -q -p 
 ## Built vs. Unbuilt Rollup
 - **Unwired tiers:** 2/4 (`Fast`, `Optimized`)
 - **Pending JSON pins:** 3/3 (`pins/cef.json`, `pins/cfront.json`, `pins/base-tools.json`)
-- **Active replacement switches (`tools/switches.txt`):** 22
+- **Active replacement switches (`tools/switches.txt`):** 21
 - **Docs front matter (`docs/`):** `current` 39 · `plan` 118 (7 with `unbuilt:`) · `record` 4 · `superseded` 0

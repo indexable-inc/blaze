@@ -10,6 +10,9 @@
 //! - **Linux** ([`linux`]): `SSL_CERT_FILE`, then the directories of `SSL_CERT_DIR`, as the
 //!   driver's environment gives them (rule 75). When neither is set, the distributions' standard
 //!   bundles, then `/etc/ssl/certs`. Each is PEM, decoded with blaze-base64 ([`pem`]).
+//! - **Windows** ([`windows`]): CryptoAPI (`crypt32.dll`), opening the current user's merged
+//!   `"ROOT"` system store read-only (`CertOpenStore(CERT_STORE_PROV_SYSTEM_W)`) and enumerating
+//!   valid, non-expired X.509 DER roots (`CertEnumCertificatesInStore` + `CertVerifyTimeValidity`).
 //! - **An override**: a bundle path in the run's configuration replaces the system's store.
 //!   The caller reads that file through its own file path and decodes it with
 //!   [`pem::certificates`].
@@ -30,6 +33,8 @@ pub mod linux;
 #[cfg(target_os = "macos")]
 #[allow(unsafe_code, reason = "Security.framework and CoreFoundation calls, opened at first use")]
 pub mod macos;
+#[cfg(target_os = "windows")]
+pub mod windows;
 pub mod pem;
 
 /// The most bytes of one bundle file read.
@@ -153,7 +158,8 @@ pub enum Why {
     Over(Over),
     /// The framework, or `symbol` in it, would not load.
     Missing { symbol: Option<&'static str> },
-    /// A call of the framework failed with this `OSStatus`.
+    /// A call of the system trust API failed with this status (`OSStatus` on macOS, Win32 error
+    /// code on Windows).
     Status { call: &'static str, status: i32 },
     /// It gave roots: the count.
     Gave(u32),
@@ -238,13 +244,19 @@ pub fn system<A: Allocator + Clone>(places: Places<'_>, alloc: A) -> Result<Root
     linux::roots(places, alloc)
 }
 
-/// Non-Linux/macOS targets refuse loudly until native OS root-store enumeration is wired
-/// (Windows CryptoAPI `CertOpenSystemStoreW`, issue `#1389`).
-#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+/// The machine's roots, read now: the effect a driver answers on the first connection's
+/// asking, never at start.
+#[cfg(target_os = "windows")]
+pub fn system<A: Allocator + Clone>(_places: Places<'_>, alloc: A) -> Result<Roots<A>, TrustError> {
+    windows::roots(alloc)
+}
+
+/// Non-Linux/macOS/Windows targets refuse loudly until native OS root-store enumeration is wired.
+#[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
 pub fn system<A: Allocator + Clone>(_places: Places<'_>, _alloc: A) -> Result<Roots<A>, TrustError> {
     Err(TrustError {
         looked: [Looked {
-            place: Place::System("Windows CryptoAPI root certificate store (not yet implemented, issue #1389)"),
+            place: Place::System("native OS root certificate store (not implemented for this target)"),
             why: Why::Missing { symbol: None },
         }]
         .into(),

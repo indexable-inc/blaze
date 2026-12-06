@@ -2041,31 +2041,31 @@ pub(crate) fn emit_opt_x64<'a>(
         && raw_slot_bytes > 1024
         && view.slots.iter().all(|s| s.align <= 12)
     {
-        let frame_limit = u64::try_from(i32::MAX).unwrap_or(0);
-        let Ok(packed) = crate::pass::frame::pack_slots(view, slot_base, frame_limit, alloc) else {
+        const X64_FRAME_LIMIT: u64 = 0x7fff_ffff;
+        let Ok(packed) = crate::pass::frame::pack_slots(view, slot_base, X64_FRAME_LIMIT, alloc) else {
             return Err(TierError::Refused { tier: TIER, inst: None, what: "x86-64 frame overflow" });
         };
-        let mut slot_at: Vec<i32, Alloc<'a>> = Vec::with_capacity_in(packed.slot_at.len(), alloc);
+        let mut packed_slots: Vec<i32, Alloc<'a>> = Vec::with_capacity_in(packed.slot_at.len(), alloc);
         for &off in packed.slot_at.iter() {
             let Ok(off_i32) = i32::try_from(off) else {
                 return Err(TierError::Refused { tier: TIER, inst: None, what: "x86-64 frame overflow" });
             };
-            slot_at.push(off_i32);
+            packed_slots.push(off_i32);
         }
-        (slot_at, packed.end)
+        (packed_slots, packed.end)
     } else {
-        let mut slot_cursor = slot_base;
-        let mut slot_at: Vec<i32, Alloc<'a>> = Vec::with_capacity_in(view.slots.len(), alloc);
+        let mut linear_cursor = slot_base;
+        let mut linear_slots: Vec<i32, Alloc<'a>> = Vec::with_capacity_in(view.slots.len(), alloc);
         for slot in view.slots {
             let align = 1u64 << slot.align.min(12);
-            slot_cursor = slot_cursor.next_multiple_of(align);
-            let Ok(off) = i32::try_from(slot_cursor) else {
+            linear_cursor = linear_cursor.next_multiple_of(align);
+            let Ok(off) = i32::try_from(linear_cursor) else {
                 return Err(TierError::Refused { tier: TIER, inst: None, what: "x86-64 frame overflow" });
             };
-            slot_at.push(off);
-            slot_cursor += u64::from(slot.size);
+            linear_slots.push(off);
+            linear_cursor += u64::from(slot.size);
         }
-        (slot_at, slot_cursor)
+        (linear_slots, linear_cursor)
     };
     let Ok(spill_base) = i32::try_from(slot_cursor.next_multiple_of(8)) else {
         return Err(TierError::Refused { tier: TIER, inst: None, what: "x86-64 frame overflow" });

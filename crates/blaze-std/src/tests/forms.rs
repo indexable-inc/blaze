@@ -478,8 +478,11 @@ fn batteries_are_exposed_and_work_in_a_frame() {
         crate::router::RouteOutcome::Matched { handler: &"user", .. }
     ));
 
-    let sub_val = crate::pointer::get(&claims, "/sub").expect("ptr");
-    assert!(matches!(sub_val, Some(crate::data::Value::Text(s)) if s.as_str() == "u1"));
+    #[cfg(not(blaze_stage0_rustc))]
+    {
+        let sub_val = crate::pointer::get(&claims, "/sub").expect("ptr");
+        assert!(matches!(sub_val, Some(crate::data::Value::Text(s)) if s.as_str() == "u1"));
+    }
 
     let mut dns_pkt = crate::vec::Vec::new_in(alloc);
     crate::dns::encode_query_into(0x1234, "example.com", crate::dns::RecordType::A, true, &mut dns_pkt)

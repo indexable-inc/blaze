@@ -2,7 +2,11 @@
 //! non-Unix targets (one home, rule 30).
 
 use core::fmt;
-use std::{io, path::PathBuf};
+pub(crate) use std::{
+    ffi::{OsStr, OsString},
+    io, os,
+    path::{Path, PathBuf},
+};
 
 /// How a linked child ended: an exit or a signal, nothing else. A child still running when a
 /// deadline came is no end: a wait gives it back ([`Waited::Running`]), and a kill, which
@@ -338,13 +342,13 @@ pub enum ParentDeath {
 }
 
 impl ParentDeath {
-    /// The strongest this system gives: [`ParentDeath::Kernel`] on Linux,
-    /// [`ParentDeath::Channel`] elsewhere.
-    #[cfg(target_os = "linux")]
+    /// The strongest this system gives: [`ParentDeath::Kernel`] on Linux (`PR_SET_PDEATHSIG`)
+    /// and Windows (`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`), [`ParentDeath::Channel`] elsewhere.
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
     pub const STRONGEST: ParentDeath = ParentDeath::Kernel;
-    /// The strongest this system gives: [`ParentDeath::Kernel`] on Linux,
+    /// The strongest this system gives: [`ParentDeath::Kernel`] on Linux and Windows,
     /// [`ParentDeath::Channel`] elsewhere.
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(any(target_os = "linux", target_os = "windows")))]
     pub const STRONGEST: ParentDeath = ParentDeath::Channel;
 }
 
