@@ -25,8 +25,6 @@
 //! places every body before the entry runs, so no thread-local is numbered after the image is
 //! written. The lazily placing run (D2's control thread) reserves `tls::index::CAP` rows instead.
 
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-use core::cell::Cell;
 use std::alloc::Global;
 
 use blaze_build::data::{DataAlloc, DataError, DataRecord, DataReloc, DataTarget};
@@ -194,12 +192,6 @@ fn template_of(key: ItemKey, record: &DataRecord<Global>) -> Result<DataRecord<G
     Ok(out)
 }
 
-/// Linux x86-64's root: this launcher's own thread-local, at the same offset from `fs:[0]` on every
-/// thread (the launcher is the executable, so its thread-locals are in the static TLS block).
-/// The getter stores a thread's table pointer here (the descriptor's `root` has `ROOT_OWN`).
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-#[thread_local]
-static ROOT: Cell<*mut u8> = Cell::new(core::ptr::null_mut());
 /// The descriptor's `root` word: macOS `key * 8` (the key's TSD slot from `tpidrro_el0 & !7`,
 /// rule 45, pinned by blaze-emit's `the_direct_tsd_read_equals_pthread_getspecific`).
 #[cfg(target_os = "macos")]
@@ -217,21 +209,12 @@ fn root_word(_key: u64) -> Result<u64, PlaceError> {
     blaze_launch_rt::run_mode::linux_aarch64_hosted_tls_root().map_err(|offset| PlaceError::TlsRoot { offset })
 }
 
-/// The descriptor's `root` word: x86-64 Linux `&ROOT - fs:[0]` (negative: the static TLS block
-/// is below the thread pointer), with `ROOT_OWN` set; the access sequence reads the offset
-/// sign-extended from bit 62, so it must be what bits 0..=62 say.
+/// The descriptor's `root` word: Linux x86-64 static `PT_TLS` hosted-run slot offset from
+/// `fs:[0]` (negative: the static TLS block is below the thread pointer) with `ROOT_OWN` set
+/// (shared with `blaze-launch-rt`).
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 fn root_word(_key: u64) -> Result<u64, PlaceError> {
-    let tp: u64;
-    // SAFETY: `fs:[0]` holds the thread control block's own address on x86-64 Linux (the
-    // psABI's TLS layout): a read with no effect.
-    unsafe { core::arch::asm!("mov {}, qword ptr fs:[0]", out(reg) tp, options(nostack, preserves_flags, readonly)) };
-    let root_addr = u64::try_from(ROOT.as_ptr().addr()).unwrap_or(u64::MAX);
-    let offset = root_addr.wrapping_sub(tp);
-    if ((offset << 1).cast_signed() >> 1).cast_unsigned() != offset {
-        return Err(PlaceError::TlsRoot { offset });
-    }
-    Ok(offset | index::ROOT_OWN)
+    blaze_launch_rt::run_mode::linux_x86_64_hosted_tls_root().map_err(|offset| PlaceError::TlsRoot { offset })
 }
 
 /// Any other Unix system: the access sequence is AArch64's on macOS or Linux, and x86-64's on Linux.

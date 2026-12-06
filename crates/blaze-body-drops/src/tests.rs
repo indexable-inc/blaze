@@ -55,7 +55,7 @@ impl DropFacts for Facts {
     }
 }
 
-fn print(b: &Body<Global>) -> String {
+fn print<A: core::alloc::Allocator + Copy>(b: &Body<A>) -> String {
     let mut out = String::new();
     blaze_body::print(&b.view(), &mut out).expect("a built body prints");
     out
@@ -2137,4 +2137,139 @@ fn drop_with_structural_array_loop_512_lifo_with_unwind_cleanup() {
     assert!(saw_indexed_drop_with_normal, "expected normal-path indexed DropWith call");
     assert!(saw_indexed_drop_with_cleanup, "expected unwind-path indexed DropWith cleanup loop");
     assert!(saw_resume, "expected cleanup loop to terminate at Resume");
+}
+
+/// Cleanup-block drops are omitted from `blaze-body-flow::Projected::drop_kinds`, so `InitsDropFacts`
+/// conservatively reports `DropState::Maybe` for them. Exact CFG may-init analysis must prove a
+/// cleanup `Drop(lin)` is uninitialized when `lin` was either never written yet (constructor unwound
+/// before writing `dest`) or already moved into a consuming call before unwinding — avoiding spurious
+/// `ElabError::DropWithMissingContext` while still refusing when `lin` IS live on unwind.
+#[test]
+fn drop_with_cleanup_provably_uninit_avoids_spurious_missing_context_with_live_control() {
+    let a = blaze_own::testing::heap().alloc();
+    let f_make = ItemKey(0x101);
+    let f_consume = ItemKey(0x102);
+    let f_may_panic = ItemKey(0x103);
+
+    // 1. Positive A: `lin = make() [unwind -> cleanup]`; `consume(Move(lin)) [unwind -> cleanup]`.
+    // On BOTH unwind paths `lin` is provably uninitialized (not yet written on make's unwind,
+    // already moved on consume's unwind). Even with `DropState::Maybe` + `MissingContext` on
+    // `cleanup`'s `Drop(lin)`, elaboration must remove the dead cleanup drop cleanly!
+    {
+        let mut b = BodyBuilder::new_in(a);
+        let _ret = b.new_local(LocalDecl { ty: PTy(0), kind: LocalKind::Return, mutbl: Mutbl::Mut });
+        let lin = b.new_local(LocalDecl { ty: PTy(2), kind: LocalKind::Binding(PatId(0)), mutbl: Mutbl::Not });
+        let tmp = b.new_local(LocalDecl { ty: PTy(0), kind: LocalKind::Temp(ExprId(0), Role::Value), mutbl: Mutbl::Mut });
+        let lin_p = b.local_place(lin);
+        let tmp_p = b.local_place(tmp);
+        let c_make = b.callee(Callee::FnItem { key: f_make, args: List::EMPTY });
+        let c_consume = b.callee(Callee::FnItem { key: f_consume, args: List::EMPTY });
+
+        let bb0 = b.new_block(BlockKind::Normal);
+        let bb1 = b.new_block(BlockKind::Normal);
+        let bb2 = b.new_block(BlockKind::Normal);
+        let bb_clean = b.new_block(BlockKind::Cleanup);
+        let bb_res = b.new_block(BlockKind::Cleanup);
+
+        b.start(bb0);
+        b.push(StmtKind::StorageLive(lin), Span::default());
+        let no_args = b.operands(&[]);
+        b.terminate(
+            StmtKind::Call { callee: c_make, args: no_args, dest: Some(lin_p), target: Some(bb1), unwind: Unwind::Cleanup(bb_clean) },
+            Span::default(),
+        );
+
+        b.start(bb1);
+        let mv = b.operands(&[Operand::Move(lin_p)]);
+        b.terminate(
+            StmtKind::Call { callee: c_consume, args: mv, dest: Some(tmp_p), target: Some(bb2), unwind: Unwind::Cleanup(bb_clean) },
+            Span::default(),
+        );
+
+        b.start(bb2);
+        b.push(StmtKind::StorageDead(lin), Span::default());
+        b.terminate(StmtKind::Return, Span::default());
+
+        b.start(bb_clean);
+        let clean_drop = b.terminate(StmtKind::Drop { place: lin_p, target: bb_res, unwind: Unwind::Terminate }, Span::default());
+
+        b.start(bb_res);
+        b.terminate(StmtKind::Resume, Span::default());
+
+        let input = b.finish().expect("build provably-uninit cleanup body");
+        let v = verify(&input).expect("verify input");
+        let at = [(clean_drop, DropState::Maybe)];
+        let plans = [(clean_drop, DropWithPlan::MissingContext { required_ty: PTy(7) })];
+        let facts = DropWithFacts { at: &at, plans: &plans, no_drop: &[0, 1, 2, 7] };
+        let out = elaborate_planted(v, &facts, a, Plant::None)
+            .expect("provably-uninit cleanup DropWith must be removed without MissingContext");
+        verify(&out).expect("elaborated body verifies");
+        let printed = print(&out);
+        assert!(!printed.contains("drop _1"), "dead cleanup drop must be removed:\n{printed}");
+    }
+
+    // 2. Negative soundness control: `lin = make() -> bb1; may_panic() [unwind -> cleanup]; consume(Move(lin))`.
+    // On `may_panic`'s unwind edge `lin` IS still live, so `DropState::Maybe` + `MissingContext`
+    // MUST still return `Err(ElabError::DropWithMissingContext)`!
+    {
+        let mut b = BodyBuilder::new_in(a);
+        let _ret = b.new_local(LocalDecl { ty: PTy(0), kind: LocalKind::Return, mutbl: Mutbl::Mut });
+        let lin = b.new_local(LocalDecl { ty: PTy(2), kind: LocalKind::Binding(PatId(0)), mutbl: Mutbl::Not });
+        let tmp = b.new_local(LocalDecl { ty: PTy(0), kind: LocalKind::Temp(ExprId(0), Role::Value), mutbl: Mutbl::Mut });
+        let lin_p = b.local_place(lin);
+        let tmp_p = b.local_place(tmp);
+        let c_make = b.callee(Callee::FnItem { key: f_make, args: List::EMPTY });
+        let c_panic = b.callee(Callee::FnItem { key: f_may_panic, args: List::EMPTY });
+        let c_consume = b.callee(Callee::FnItem { key: f_consume, args: List::EMPTY });
+
+        let bb0 = b.new_block(BlockKind::Normal);
+        let bb1 = b.new_block(BlockKind::Normal);
+        let bb2 = b.new_block(BlockKind::Normal);
+        let bb3 = b.new_block(BlockKind::Normal);
+        let bb_clean = b.new_block(BlockKind::Cleanup);
+        let bb_res = b.new_block(BlockKind::Cleanup);
+
+        b.start(bb0);
+        b.push(StmtKind::StorageLive(lin), Span::default());
+        let no_args = b.operands(&[]);
+        b.terminate(
+            StmtKind::Call { callee: c_make, args: no_args, dest: Some(lin_p), target: Some(bb1), unwind: Unwind::Continue },
+            Span::default(),
+        );
+
+        b.start(bb1);
+        let no_args2 = b.operands(&[]);
+        b.terminate(
+            StmtKind::Call { callee: c_panic, args: no_args2, dest: Some(tmp_p), target: Some(bb2), unwind: Unwind::Cleanup(bb_clean) },
+            Span::default(),
+        );
+
+        b.start(bb2);
+        let mv = b.operands(&[Operand::Move(lin_p)]);
+        b.terminate(
+            StmtKind::Call { callee: c_consume, args: mv, dest: Some(tmp_p), target: Some(bb3), unwind: Unwind::Continue },
+            Span::default(),
+        );
+
+        b.start(bb3);
+        b.push(StmtKind::StorageDead(lin), Span::default());
+        b.terminate(StmtKind::Return, Span::default());
+
+        b.start(bb_clean);
+        let clean_drop = b.terminate(StmtKind::Drop { place: lin_p, target: bb_res, unwind: Unwind::Terminate }, Span::default());
+
+        b.start(bb_res);
+        b.terminate(StmtKind::Resume, Span::default());
+
+        let input = b.finish().expect("build live cleanup body");
+        let v = verify(&input).expect("verify input");
+        let at = [(clean_drop, DropState::Maybe)];
+        let plans = [(clean_drop, DropWithPlan::MissingContext { required_ty: PTy(7) })];
+        let facts = DropWithFacts { at: &at, plans: &plans, no_drop: &[0, 1, 2, 7] };
+        assert_eq!(
+            elaborate_planted(v, &facts, a, Plant::None).err(),
+            Some(ElabError::DropWithMissingContext { stmt: clean_drop, place: lin_p, required_ty: PTy(7) }),
+            "soundness control: live DropWith on unwind MUST still fail with DropWithMissingContext",
+        );
+    }
 }

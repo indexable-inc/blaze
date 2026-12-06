@@ -484,7 +484,7 @@ fn ready_body_edit_runs_each_body_once_and_skips_unused_dep_headers() {
         write(&io, &format!("dep{i}/src/lib.rs"), &format!("pub fn val() -> u32 {{ {i} }}\n"));
     }
     write(&io, "Cargo.toml", &format!("[workspace]\nmembers = [{members}]\nresolver = \"2\"\n"));
-    write(&io, "app/Cargo.toml", &format!("[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[dependencies]\n{deps}"));
+    write(&io, "app/Cargo.toml", &format!("[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[lints.blaze]\nunused_dependency = \"allow\"\n\n[dependencies]\n{deps}"));
     write(&io, "app/src/lib.rs", "pub fn f() -> u32 {\n    dep0::val()\n}\n");
 
     // Cold run (phase path builds the stored answer and members record).
@@ -536,7 +536,7 @@ fn phases_crate_scope_edit_opens_only_asked_scope_crates_and_pages_standing_shel
         write(&io, &format!("dep{i}/src/lib.rs"), &format!("pub fn val() -> u32 {{ {i} }}\n"));
     }
     write(&io, "Cargo.toml", &format!("[workspace]\nmembers = [{members}]\nresolver = \"2\"\n"));
-    write(&io, "app/Cargo.toml", &format!("[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[dependencies]\n{deps}"));
+    write(&io, "app/Cargo.toml", &format!("[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[lints.blaze]\nunused_dependency = \"allow\"\n\n[dependencies]\n{deps}"));
     write(&io, "app/src/lib.rs", "pub fn f() -> u32 {\n    dep0::val()\n}\n");
 
     let (_, cold) = engine_opts(&io, opts(&io, 2, false));
@@ -595,7 +595,7 @@ fn phases_moved_heads_uses_paged_heads_overlay_and_matches_fresh() {
             }
         }
         write(&io, "Cargo.toml", &format!("[workspace]\nmembers = [{}]\nresolver = \"2\"\n", members.as_str()));
-        write(&io, "app/Cargo.toml", &format!("[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[dependencies]\n{}", deps.as_str()));
+        write(&io, "app/Cargo.toml", &format!("[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[lints.blaze]\nunused_dependency = \"allow\"\n\n[dependencies]\n{}", deps.as_str()));
         write(&io, "app/src/lib.rs", "pub mod inner;\npub fn caller() -> u32 {\n    inner::sig_fn()\n}\n");
         write(&io, "app/src/inner.rs", "pub fn sig_fn() -> u32 {\n    1\n}\n");
         let (_, cold) = engine_opts(&io, opts(&io, 2, false));
@@ -673,7 +673,7 @@ fn ready_body_edit_with_impl_lookup_skips_unused_dep_crate_scope_opens() {
             );
         }
         write(&io, "Cargo.toml", &format!("[workspace]\nmembers = [{}]\nresolver = \"2\"\n", members.as_str()));
-        write(&io, "app/Cargo.toml", &format!("[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[dependencies]\n{}", deps.as_str()));
+        write(&io, "app/Cargo.toml", &format!("[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[lints.blaze]\nunused_dependency = \"allow\"\n\n[dependencies]\n{}", deps.as_str()));
         write(
             &io,
             "app/src/lib.rs",

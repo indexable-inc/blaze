@@ -4,7 +4,7 @@
 //! (libloaderapi.h, sysinfoapi.h, psapi.h) as windows-sys 0.61.2 has them.
 
 use super::foundation::{FARPROC, FILETIME, HMODULE};
-use super::{Bool, Handle, PCSTR, PCWSTR, WinError};
+use super::{Bool, Handle, PCSTR, PCWSTR, PWSTR, WinError};
 
 // ---- Win32::System::SystemInformation --------------------------------------------------------
 
@@ -108,6 +108,14 @@ unsafe extern "system" {
     ///
     /// replaces windows_sys::Win32::System::LibraryLoader::GetModuleHandleW
     pub fn GetModuleHandleW(lpmodulename: PCWSTR) -> HMODULE;
+
+    /// `GetModuleFileNameW` (libloaderapi.h): retrieves the fully qualified path for the file
+    /// that contains `hmodule` (null for the current process's executable) into `lpfilename`
+    /// (`nsize` UTF-16 code units). Returns the length written excluding the terminating NUL,
+    /// `0` on failure, or `nsize` (with `ERROR_INSUFFICIENT_BUFFER`) on truncation.
+    ///
+    /// replaces windows_sys::Win32::System::LibraryLoader::GetModuleFileNameW
+    pub fn GetModuleFileNameW(hmodule: HMODULE, lpfilename: PWSTR, nsize: u32) -> u32;
 
     /// `LoadLibraryW` (libloaderapi.h): maps a DLL module into the calling process and increments
     /// its reference count; returns null on failure (`GetLastError`).
@@ -322,4 +330,169 @@ pub fn find_process_symbol(name: &core::ffi::CStr) -> Option<usize> {
         }
     }
     None
+}
+
+/// `GetModuleHandleW(NULL)`: returns the current process executable's mapped PE image base
+/// address (`HMODULE` is the mapped image base on Windows).
+#[blaze::noalloc]
+#[blaze::nopanic]
+pub fn current_module_base() -> Result<*const u8, WinError> {
+    // SAFETY: passing a null module name asks kernel32 for the current process's main
+    // executable image base (`libloaderapi.h`); takes no reference and cannot invalidate memory.
+    let module = unsafe { GetModuleHandleW(core::ptr::null()) };
+    if module.is_null() {
+        return Err(WinError::last());
+    }
+    Ok(module.cast::<u8>().cast_const())
+}
+
+/// `GetModuleFileNameW(NULL, ...)`: writes the current executable's full UTF-16 path into `buf`
+/// and returns the number of UTF-16 code units written (excluding the terminating NUL).
+///
+/// Returns `Err(WinError(ERROR_INSUFFICIENT_BUFFER))` if `buf` is empty or the path was truncated.
+#[blaze::noalloc]
+#[blaze::nopanic]
+pub fn current_exe_path_utf16(buf: &mut [u16]) -> Result<usize, WinError> {
+    if buf.is_empty() {
+        return Err(WinError(super::foundation::ERROR_INSUFFICIENT_BUFFER));
+    }
+    let cap = super::clamp_usize_to_u32(buf.len());
+    // SAFETY: `buf` has `cap` writable `u16` code units; null `hmodule` names the current
+    // process's executable (`libloaderapi.h`).
+    let len = unsafe { GetModuleFileNameW(core::ptr::null_mut(), buf.as_mut_ptr(), cap) };
+    if len == 0 {
+        return Err(WinError::last());
+    }
+    if len >= cap {
+        return Err(WinError(super::foundation::ERROR_INSUFFICIENT_BUFFER));
+    }
+    Ok(super::u32_to_usize(len))
+}
+
+/// Writes the current executable's full path as UTF-8 into `out` via `GetModuleFileNameW(NULL)`
+/// with zero heap allocation, returning the number of UTF-8 bytes written.
+#[blaze::noalloc]
+#[blaze::nopanic]
+pub fn current_exe_path_utf8(out: &mut [u8]) -> Result<usize, WinError> {
+    let mut wide = [0u16; 4096];
+    let wide_len = current_exe_path_utf16(&mut wide)?;
+    let Some(units) = wide.get(..wide_len) else {
+        return Err(WinError(super::foundation::ERROR_INSUFFICIENT_BUFFER));
+    };
+    match crate::win_pure::utf16_to_utf8(units, out) {
+        Ok(written) => Ok(written),
+        Err(crate::win_pure::Utf16DecodeError::BufferTooSmall) => {
+            Err(WinError(super::foundation::ERROR_INSUFFICIENT_BUFFER))
+        }
+        Err(crate::win_pure::Utf16DecodeError::InvalidSurrogate) => {
+            Err(WinError(super::foundation::ERROR_INVALID_NAME))
+        }
+    }
+}
+
+/// Reads the running executable's deterministic PE build identity directly from the mapped
+/// PE32/PE32+ image at `GetModuleHandleW(NULL)` without opening any file or allocating:
+/// - Prefers the linker's 20-byte CodeView `RSDS` (16-byte GUID + 4-byte Age) entry when
+///   present in `IMAGE_DEBUG_DIRECTORY`.
+/// - Deterministically returns the 32-byte COFF + Optional + Section header identity for a valid
+///   stripped PE carrying no `RSDS` entry.
+#[blaze::noalloc]
+#[blaze::nopanic]
+pub fn current_image_build_id() -> Option<crate::win_pure::PeBuildId> {
+    // SAFETY: passing a null module name asks kernel32 for the current process's main
+    // executable image base (`libloaderapi.h`); takes no reference and cannot invalidate memory.
+    let module = unsafe { GetModuleHandleW(core::ptr::null()) };
+    if module.is_null() {
+        return None;
+    }
+    let base = module.cast::<u8>().cast_const();
+    // SAFETY: `GetModuleHandleW(NULL)` returns the mapped base address of the current
+    // executable image. Windows maps the initial header page (at least 4096 bytes, covering the
+    // 64-byte `IMAGE_DOS_HEADER`) read-only for the lifetime of the process.
+    let dos = unsafe { core::slice::from_raw_parts(base, crate::win_pure::PE_DOS_HEADER_SIZE) };
+    let pe_off = crate::win_pure::parse_pe_dos_lfanew(dos)?;
+
+    let probe_len = pe_off
+        .checked_add(4)?
+        .checked_add(crate::win_pure::PE_COFF_HEADER_SIZE)?
+        .checked_add(crate::win_pure::PE_OPT_HEADER_COMMON_PREFIX)?;
+    if probe_len > crate::win_pure::PE_MAX_HEADER_OFFSET {
+        return None;
+    }
+    // SAFETY: `pe_off` is the validated `e_lfanew` of the running PE image, whose headers up to
+    // `SizeOfHeaders` are mapped read-only at `base` by the Windows loader.
+    let probe = unsafe { core::slice::from_raw_parts(base, probe_len) };
+    let (_, size_of_headers, size_of_image) = crate::win_pure::parse_pe_header_bounds(probe)?;
+    let headers_len = super::u32_to_usize(size_of_headers);
+    // SAFETY: `size_of_headers` was validated by `parse_pe_header_bounds` (`<= size_of_image`,
+    // covering DOS + NT + Optional + Section headers); Windows maps `[0..SizeOfHeaders)` as a
+    // contiguous `PAGE_READONLY` region for the lifetime of the process.
+    let headers = unsafe { core::slice::from_raw_parts(base, headers_len) };
+    let info = crate::win_pure::parse_pe_header_info(headers)?;
+    if info.size_of_image != size_of_image {
+        return None;
+    }
+
+    if info.debug_size == 0 {
+        return Some(crate::win_pure::PeBuildId::HeaderIdentity(info.header_identity));
+    }
+    if info.debug_rva == 0 {
+        return None;
+    }
+    if !info.is_readable_rva_range(headers, info.debug_rva, info.debug_size) {
+        return None;
+    }
+
+    let debug_off = super::u32_to_usize(info.debug_rva);
+    let debug_len = super::u32_to_usize(info.debug_size);
+    // SAFETY: `is_readable_rva_range` verified `[debug_rva .. debug_rva + debug_size)` lies
+    // within `SizeOfImage` and within either the read-only PE headers or a section marked
+    // `IMAGE_SCN_MEM_READ` in the current process's mapped image.
+    let debug_dir = unsafe { core::slice::from_raw_parts(base.add(debug_off), debug_len) };
+    let count = (debug_len / crate::win_pure::PE_DEBUG_DIRECTORY_SIZE)
+        .min(crate::win_pure::PE_MAX_DEBUG_ENTRIES);
+    for idx in 0..count {
+        let entry = crate::win_pure::parse_pe_debug_entry(debug_dir, idx)?;
+        if entry.kind != crate::win_pure::IMAGE_DEBUG_TYPE_CODEVIEW {
+            continue;
+        }
+        if entry.address_of_raw_data == 0 {
+            continue;
+        }
+        if !info.is_readable_rva_range(headers, entry.address_of_raw_data, entry.size_of_data) {
+            return None;
+        }
+        if entry.size_of_data < 24 {
+            continue;
+        }
+        let cv_off = super::u32_to_usize(entry.address_of_raw_data);
+        // SAFETY: `is_readable_rva_range` verified `[address_of_raw_data .. +size_of_data)`
+        // (with `size_of_data >= 24`) lies within a readable `IMAGE_SCN_MEM_READ` section of the
+        // current process's mapped PE image; reading its 24-byte `RSDS` prefix is in-bounds.
+        let cv_prefix =
+            unsafe { core::slice::from_raw_parts(base.add(cv_off), crate::win_pure::PE_RSDS_PREFIX_SIZE) };
+        if let Some(rsds) = crate::win_pure::parse_codeview_rsds(cv_prefix) {
+            return Some(crate::win_pure::PeBuildId::CodeViewRsds(rsds));
+        }
+    }
+    Some(crate::win_pure::PeBuildId::HeaderIdentity(info.header_identity))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn current_image_build_id_and_exe_path_live() {
+        assert!(current_module_base().is_ok());
+
+        let id = current_image_build_id().expect("running Windows PE must yield a build id");
+        assert!(!id.as_bytes().is_empty());
+        assert!(id.as_bytes().iter().any(|b| *b != 0));
+
+        let mut path_buf = [0u8; 4096];
+        let len = current_exe_path_utf8(&mut path_buf).expect("GetModuleFileNameW must succeed");
+        let path = core::str::from_utf8(&path_buf[..len]).expect("UTF-8 exe path");
+        assert!(path.len() >= 4 && path[path.len() - 4..].eq_ignore_ascii_case(".exe"));
+    }
 }

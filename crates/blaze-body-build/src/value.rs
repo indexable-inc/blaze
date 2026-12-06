@@ -431,6 +431,34 @@ impl<A: Allocator + Copy> Cx<'_, '_, '_, A> {
         off.and_then(|o| i32::try_from(o).ok()).ok_or(self.malformed("a field past its layout"))
     }
 
+    /// For a ground `PNode::Closure { owner, ordinal, args }`, returns `(env_offset, env_lay)`
+    /// where `env_lay` is the layout of the closure's capture tuple (`c.env` grounded at `args`)
+    /// and `env_offset` is its offset inside the closure's 1-field struct layout (`blaze-build`
+    /// `layout.rs` lays out `PNode::Closure` as a 1-field struct holding its environment tuple,
+    /// whereas `blaze-body` addresses captures directly by capture index `0..N`).
+    pub(crate) fn closure_env_layout(&mut self, closure_ty: PTy, closure_lay: LayoutId) -> Result<(i32, LayoutId), BuildError> {
+        let PNode::Closure { owner, ordinal, args } = self.node(closure_ty)? else {
+            return Err(self.malformed("closure_env_layout asked of a non-closure type"));
+        };
+        let facts = self.adts.facts();
+        let c = facts
+            .closure(owner, ordinal)
+            .ok_or(self.unsupported("a closure whose facts the world did not answer"))?;
+        let mut owner_args: Vec<PTy, A> = Vec::new_in(self.alloc);
+        owner_args.extend_from_slice(
+            self.subst
+                .ground
+                .view()
+                .list(args)
+                .map_err(|_| self.malformed("a closure's arguments past the ground table"))?,
+        );
+        let env = ground(c.types, c.env, &owner_args, self.subst.ground, self.subst.scratch, facts)
+            .map_err(|e| self.facts(e))?;
+        let env_lay = self.layout(env)?;
+        let env_off = self.field_off(closure_lay, 0)?;
+        Ok((env_off, env_lay))
+    }
+
     /// Emits `Op::Assume(ptr_addr(ptr) != 0)` for a provably non-null Rust pointer (`&T`, `&mut T`,
     /// `NonNull<T>`, `Box<T>`).
     pub(crate) fn assume_ptr_nonnull(&mut self, ptr: Value) {
@@ -637,10 +665,16 @@ impl<A: Allocator + Copy> Cx<'_, '_, '_, A> {
                 Proj::Field { index, ty } => {
                     let fg = self.ground(ty)?;
                     let flay = self.layout(fg)?;
-                    let foff = self.field_off(lay, index)?;
+                    let (field_lay, base_off) = if matches!(self.node(g)?, PNode::Closure { .. }) {
+                        let (env_off, env_lay) = self.closure_env_layout(g, lay)?;
+                        (env_lay, env_off)
+                    } else {
+                        (lay, 0)
+                    };
+                    let foff = self.field_off(field_lay, index)?;
                     at = match at {
-                        At::Mem { ptr, off, meta, .. } => At::Mem { ptr, off: off + foff, lay: flay, meta },
-                        At::Val(x) => At::Val(self.field_of_value(x, lay, foff, flay)?),
+                        At::Mem { ptr, off, meta, .. } => At::Mem { ptr, off: off + base_off + foff, lay: flay, meta },
+                        At::Val(x) => At::Val(self.field_of_value(x, field_lay, foff, flay)?),
                     };
                     (g, lay) = (fg, flay);
                 }
@@ -1797,8 +1831,20 @@ impl<A: Allocator + Copy> Cx<'_, '_, '_, A> {
     /// `kind ty (operands)` written field by field into `dest`.
     fn aggregate(&mut self, dest: Place, kind: AggregateKind, ty: PTy, operands: blaze_body::Ops, dlay: LayoutId) -> Result<(), BuildError> {
         let mut is_union = false;
+        let mut target_lay = dlay;
         let variant = match kind {
-            AggregateKind::Tuple | AggregateKind::Array | AggregateKind::Closure => None,
+            AggregateKind::Tuple | AggregateKind::Array => None,
+            AggregateKind::Closure => {
+                // `PNode::Closure` is laid out as a 1-field struct `[env_tuple]` (`layout.rs`),
+                // while `AggregateKind::Closure` supplies the individual captures `0..N`.
+                let g = self.ground(ty)?;
+                let (env_off, env_lay) = self.closure_env_layout(g, dlay)?;
+                if env_off != 0 {
+                    return Err(self.malformed("a closure environment at a non-zero offset"));
+                }
+                target_lay = env_lay;
+                None
+            }
             AggregateKind::Adt(v) => {
                 let g = self.ground(ty)?;
                 if let PNode::Adt(key, _) = self.node(g)?
@@ -1838,7 +1884,7 @@ impl<A: Allocator + Copy> Cx<'_, '_, '_, A> {
             let flay = self.layout(g)?;
             fields.push((i as u32, x, flay));
         }
-        self.write_fields(dest, dlay, variant, &fields)
+        self.write_fields(dest, target_lay, variant, &fields)
     }
 
     /// The principal trait of ground trait object `t` and its arguments after `Self`, `None` for
