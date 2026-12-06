@@ -1132,13 +1132,20 @@ fn walk_adt_field_ty(
                 }
             }
             PNode::Ref(_, inner) | PNode::OutRef(inner) | PNode::Ptr(_, inner) => {
+                let inner_node = tys.node(inner).map_err(|_| PolyError::Ty(TyError::NotInRecord(inner)))?;
                 let next_ctx = match ctx {
                     WalkCtx::Phantom => WalkCtx::Phantom,
                     WalkCtx::Concrete => WalkCtx::Concrete,
-                    WalkCtx::BehindThinPtr | WalkCtx::ByValue => WalkCtx::BehindThinPtr,
+                    WalkCtx::BehindThinPtr | WalkCtx::ByValue => match inner_node {
+                        // Only a direct pointer to `Param` or an ADT (whose `AdtParamUse` is
+                        // combined below via `combine_adt_ctx`, keeping `ByValue` ADTs at
+                        // `WalkCtx::ByValue`) can be `BehindThinPtr`. Pointees that embed `T`
+                        // directly by value (`&(u32, T)`, `&[T; N]`, `&[T]`) stay `WalkCtx::ByValue`
+                        // so `T` is never substituted with unsized `PNode::Foreign`.
+                        PNode::Param(_) | PNode::Adt(_, _) => WalkCtx::BehindThinPtr,
+                        _ => WalkCtx::ByValue,
+                    },
                 };
-                // `&[T]` / `*const [T]` is a 16-byte wide pointer independent of `T`'s layout.
-                let inner_node = tys.node(inner).map_err(|_| PolyError::Ty(TyError::NotInRecord(inner)))?;
                 if let PNode::Slice(elem) = inner_node {
                     stack.push((elem, next_ctx));
                 } else {
@@ -1197,7 +1204,11 @@ fn walk_adt_field_ty(
                     }
                 } else if facts.non_null() == Some(k) {
                     for &arg in args {
-                        stack.push((arg, WalkCtx::BehindThinPtr));
+                        let child_ctx = match tys.node(arg).map_err(|_| PolyError::Ty(TyError::NotInRecord(arg)))? {
+                            PNode::Param(_) | PNode::Adt(_, _) => WalkCtx::BehindThinPtr,
+                            _ => WalkCtx::ByValue,
+                        };
+                        stack.push((arg, child_ctx));
                     }
                 } else if let Some((param_uses, _)) = graph.and_then(|g| g.get(k)).or_else(|| facts.adt_summary(k)) {
                     if param_uses.len() == args.len() {
@@ -1488,10 +1499,11 @@ const fn combine_adt_ctx(outer: WalkCtx, adt_use: AdtParamUse) -> WalkCtx {
         (_, AdtParamUse::Unused) => WalkCtx::Phantom,
         (_, AdtParamUse::Concrete) => WalkCtx::Concrete,
         (_, AdtParamUse::OpaquePtr) => WalkCtx::BehindThinPtr,
-        // An ADT that holds `T` by value (e.g. `ReentrantLock<T> { lock, data: T }` inside
-        // `&ReentrantLock<T>`) cannot substitute `T` with `PNode::Foreign` (`OpaquePtr`):
-        // computing the ADT's layout or DST tail for `&Adt<Foreign>` fails with `Refusal::NoSize`
-        // ("an extern type held by value: it has no size") and field offsets depend on `T`'s align.
+        // An ADT that embeds `T` by value (e.g. `ReentrantLock<T>`, `Mutex<T>`, `ArcInner<T>`,
+        // `Option<T>`) still holds `T` by value when reached behind `&`/`*`/`NonNull` (e.g.
+        // `ReentrantLockGuard<'a, T> { lock: &'a ReentrantLock<T> }`): substituting
+        // `CanonTy::OpaqueThin` (`PNode::Foreign`) makes the inner ADT unsized (`an extern type
+        // held by value: it has no size`) and ignores `align_of::<T>()` in field offsets.
         (WalkCtx::BehindThinPtr | WalkCtx::ByValue, AdtParamUse::ByValue) => WalkCtx::ByValue,
     }
 }
@@ -5508,7 +5520,12 @@ fn witness_free_walk_sig_ty_with_facts<'a>(
                     }
                 } else if facts.non_null() == Some(k) {
                     for &arg in args {
-                        stack.push((arg, SigCtx::BehindThinPtr, false));
+                        let child_ctx = match tys.node(arg).map_err(|_| PolyError::Ty(TyError::NotInRecord(arg)))? {
+                            PNode::Param(_) => SigCtx::BehindThinPtr,
+                            PNode::Slice(_) => SigCtx::Concrete,
+                            _ => SigCtx::ByValue,
+                        };
+                        stack.push((arg, child_ctx, false));
                     }
                 } else if facts.manually_drop() == Some(k) {
                     for &arg in args {
@@ -11706,5 +11723,99 @@ mod tests {
             &mut g,
         );
         assert_eq!(uniq_odrop, 2, "Option<DropA>::discard vs Option<DropB>::discard MUST stay distinct");
+    }
+
+    /// Regression for `<impl<T: ?Sized> Deref for ReentrantLockGuard<'_, T>>::deref`:
+    /// `ReentrantLockGuard<'a, T>` holds `lock: &'a ReentrantLock<T>` where `ReentrantLock<T>`
+    /// embeds `data: T` by value. `analyze_adt_graph` MUST classify `ReentrantLockGuard`'s `T`
+    /// as `AdtParamUse::ByValue` (never `OpaquePtr`), and `deref(&self) -> &T { &self.lock.data }`
+    /// MUST stay `CanonLevel::LayoutOnly` (never `OpaquePtr` -> `PNode::Foreign`, which crashes
+    /// `blaze-build` with `an extern type held by value: it has no size` and ignores
+    /// `align_of::<T>()` in `offset_of!(ReentrantLock<T>, data)`).
+    #[test]
+    fn reentrant_lock_guard_deref_stays_layout_only_never_opaque_ptr() {
+        let frame = test_frame();
+        let erased = blaze_own::Erased::new(&frame);
+        let alloc = erased.handle();
+
+        assert_eq!(
+            combine_adt_ctx(WalkCtx::BehindThinPtr, AdtParamUse::ByValue),
+            WalkCtx::ByValue,
+            "ByValue ADT behind a thin pointer must stay WalkCtx::ByValue",
+        );
+
+        let lock_k = ItemKey(0xDEAD_1001);
+        let guard_k = ItemKey(0xDEAD_1002);
+
+        let mut tys = PortableTys::new_in(alloc);
+        let t0 = tys.intern(PNode::Param(0)).unwrap();
+        let u64_ty = tys.intern(PNode::Uint(UintTy::U64)).unwrap();
+        let t0_list = tys.intern_list(&[t0]).unwrap();
+        let lock_t = tys.intern(PNode::Adt(lock_k, t0_list)).unwrap();
+        let ref_lock_t = tys.intern(PNode::Ref(Mutbl::Not, lock_t)).unwrap();
+        let guard_t = tys.intern(PNode::Adt(guard_k, t0_list)).unwrap();
+        let ref_guard_t = tys.intern(PNode::Ref(Mutbl::Not, guard_t)).unwrap();
+        let ref_t0 = tys.intern(PNode::Ref(Mutbl::Not, t0)).unwrap();
+
+        let view = tys.view();
+        let defs = [
+            AdtDefInput { key: lock_k, param_count: 1, field_tys: &[u64_ty, t0], has_drop_impl: false, tys: view },
+            AdtDefInput { key: guard_k, param_count: 1, field_tys: &[ref_lock_t], has_drop_impl: true, tys: view },
+        ];
+        let summary = analyze_adt_graph(&defs, &NoFacts, alloc).unwrap();
+        assert_eq!(summary.get(lock_k), Some((&[AdtParamUse::ByValue][..], false)));
+        assert_eq!(
+            summary.get(guard_k),
+            Some((&[AdtParamUse::ByValue][..], true)),
+            "ReentrantLockGuard<'_, T> holding &ReentrantLock<T> MUST be AdtParamUse::ByValue, never OpaquePtr",
+        );
+
+        struct GuardFacts<'a> {
+            summary: &'a AdtGraphSummary<'a>,
+        }
+        impl AnalysisFacts for GuardFacts<'_> {
+            fn adt_summary(&self, adt: ItemKey) -> Option<(&[AdtParamUse], bool)> {
+                self.summary.get(adt)
+            }
+        }
+        let facts = GuardFacts { summary: &summary };
+        let inputs = [ref_guard_t];
+        let sig = blaze_typeck::FnSig {
+            types: view,
+            parent_count: 1,
+            own_count: 0,
+            declared_count: 0,
+            self_param: true,
+            inputs: &inputs,
+            output: ref_t0,
+            header: blaze_typeck::FnPtrHeader::RUST,
+            c_variadic: false,
+            legacy_const_generics: &[],
+            using_params: &[],
+            explicit_empty_using: false,
+            return_region: None,
+            return_regions: &[],
+            param_regions: &[],
+            param_views: &[],
+        };
+        let WitnessFreePlan::Usage { usage, .. } = analyze_witness_free_plan(
+            &sig,
+            Abi::Rust,
+            true,
+            "fn deref(&self) -> &T { &self.lock.data }",
+            Some("impl<T: ?Sized> Deref for ReentrantLockGuard<'_, T>"),
+            &facts,
+            alloc,
+            alloc,
+        )
+        .unwrap()
+        else {
+            panic!("ReentrantLockGuard::deref must yield Usage");
+        };
+        assert_eq!(
+            usage[0].level(),
+            CanonLevel::LayoutOnly,
+            "ReentrantLockGuard::deref MUST be LayoutOnly (sized proxy preserving align_of::<T>()), NEVER OpaquePtr (PNode::Foreign)",
+        );
     }
 }
