@@ -11,8 +11,9 @@ use core::fmt;
 use blaze_hlir::{
     CirBridgeError, CirElemOp, CirGraphSource, CirMonoidOp, CirNodeDesc, CirNumericPolicy,
     CirOpDesc, CirScalarTy, CirShape, FuseError, FusionStats, GpuEmitOpts, HlirModule,
-    LowerGpuError, LowerLirError, VerifiedHlir, emit_msl, emit_wgsl, fuse_module,
-    lower_cir_to_hlir, lower_func_to_lir,
+    LowerGpuError, LowerLirError, PtxEmitOpts, SpirvModule, SpirvStats, SpirvValidationError,
+    VerifiedHlir, emit_msl, emit_ptx, emit_spirv, emit_wgsl, fuse_module, lower_cir_to_hlir,
+    lower_func_to_lir, validate_spirv,
 };
 use blaze_lir::func::Func;
 use blaze_own::{BrandedAlloc, DropWith, UnmanagedString};
@@ -26,6 +27,7 @@ pub enum CirHlirError {
     Fuse(FuseError),
     Lir(LowerLirError),
     Gpu(LowerGpuError),
+    SpirvValidation(SpirvValidationError),
 }
 
 impl fmt::Display for CirHlirError {
@@ -35,6 +37,7 @@ impl fmt::Display for CirHlirError {
             Self::Fuse(e) => write!(f, "{e}"),
             Self::Lir(e) => write!(f, "{e}"),
             Self::Gpu(e) => write!(f, "{e}"),
+            Self::SpirvValidation(e) => write!(f, "{e}"),
         }
     }
 }
@@ -190,4 +193,48 @@ pub fn emit_cir_wgsl_via_hlir<'id, A: Allocator>(
     fused.drop_with(alloc);
     let wgsl = wgsl_res?;
     Ok((wgsl, stats))
+}
+
+/// Emits and validates a SPIR-V 1.6 binary directly from `graph` via `blaze-hlir` RVSDG +
+/// combinator fusion (zero Relooper).
+pub fn emit_cir_spirv_via_hlir<'id, A: Allocator>(
+    graph: &ComputeGraph<'_>,
+    name: &str,
+    alloc: &BrandedAlloc<'id, A>,
+) -> Result<(SpirvModule<'id>, SpirvStats, FusionStats), CirHlirError> {
+    let (hlir, ver) = lower_graph_to_hlir(graph, name, true, alloc)?;
+    let fused_res = fuse_module(&hlir, &ver, alloc).map_err(CirHlirError::Fuse);
+    hlir.drop_with(alloc);
+    let (fused, fused_ver, stats) = fused_res?;
+    let spv_res =
+        emit_spirv(&fused, &fused_ver, 0, GpuEmitOpts::new().with_entry_name(name), alloc)
+            .map_err(CirHlirError::Gpu);
+    fused.drop_with(alloc);
+    let spv = spv_res?;
+    match validate_spirv(spv.as_words(), alloc) {
+        Ok(spv_stats) => Ok((spv, spv_stats, stats)),
+        Err(e) => {
+            spv.drop_with(alloc);
+            Err(CirHlirError::SpirvValidation(e))
+        }
+    }
+}
+
+/// Emits NVIDIA PTX 8.4 / 8.7 directly from `graph` via `blaze-hlir` RVSDG + combinator fusion
+/// (zero Relooper).
+pub fn emit_cir_ptx_via_hlir<'id, A: Allocator>(
+    graph: &ComputeGraph<'_>,
+    name: &str,
+    opts: PtxEmitOpts<'_>,
+    alloc: &BrandedAlloc<'id, A>,
+) -> Result<(UnmanagedString<'id>, FusionStats), CirHlirError> {
+    let (hlir, ver) = lower_graph_to_hlir(graph, name, true, alloc)?;
+    let fused_res = fuse_module(&hlir, &ver, alloc).map_err(CirHlirError::Fuse);
+    hlir.drop_with(alloc);
+    let (fused, fused_ver, stats) = fused_res?;
+    let effective_opts = if opts.entry_name.is_some() { opts } else { opts.with_entry_name(name) };
+    let ptx_res = emit_ptx(&fused, &fused_ver, 0, effective_opts, alloc).map_err(CirHlirError::Gpu);
+    fused.drop_with(alloc);
+    let ptx = ptx_res?;
+    Ok((ptx, stats))
 }

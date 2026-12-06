@@ -7,6 +7,7 @@
 #[cfg(target_os = "macos")]
 use core::ffi::c_void;
 
+use crate::abi::GpuAddr;
 use crate::error::{ErrorMsg, SiliconError};
 #[cfg(target_os = "macos")]
 use crate::objc::{
@@ -1333,6 +1334,12 @@ impl MetalBuffer {
         }
     }
 
+    /// Returns the real 64-bit Apple Silicon GPU virtual address wrapped as a typed [`GpuAddr`].
+    #[inline]
+    pub fn gpu_addr(&self) -> GpuAddr {
+        GpuAddr::new(self.gpu_address())
+    }
+
     /// Returns the mapped CPU pointer to the shared buffer's backing bytes.
     #[inline]
     pub fn contents(&self) -> *mut u8 {
@@ -1457,6 +1464,12 @@ impl<T: Copy> MetalBuf<T> {
     #[inline]
     pub fn gpu_address(&self) -> u64 {
         self.inner.gpu_address()
+    }
+
+    /// Returns the 64-bit Apple Silicon GPU virtual address wrapped as a typed [`GpuAddr`].
+    #[inline]
+    pub fn gpu_addr(&self) -> GpuAddr {
+        self.inner.gpu_addr()
     }
 }
 
