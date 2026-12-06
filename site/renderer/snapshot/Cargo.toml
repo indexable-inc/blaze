@@ -1,18 +1,15 @@
 [package]
 name = "site-snapshot"
-workspace = "../../../apps"
 description = "The build's step from content/*.flecs (and the HTML the TS build baked) to the snapshot, as a wasm module with a small C ABI: Flecs's C inside, no imports."
-publish = false
-
 version.workspace = true
-authors.workspace = true
 edition.workspace = true
 license.workspace = true
-repository.workspace = true
-# Not the root's rust-version (1.101): build.py builds this with Rust 1.99.0 (rust-toolchain.toml), still cargo.
+publish.workspace = true
 
 [lib]
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]
 site-render = { workspace = true, features = ["scripts"] }
+serde.workspace = true
+serde_json.workspace = true

@@ -1,0 +1,1611 @@
+/**
+ * The WGSL of the fire keeper diorama (client/lib/hero/engine.ts runs it). Five kinds of draw and two full-screen
+ * passes:
+ *
+ *   solid     the one mesh of every built part (mesh.ts), each vertex moved by its bone
+ *   plant     instanced blades, fronds and leaves, bent by the wind in the vertex shader
+ *   card      instanced camera-facing cards: the flat print-style flames, sparks, steam, fireflies
+ *   (solid and plant also draw depth-only into the sun's shadow map)
+ *   compose   ink lines (between outline ids, at depth steps and at creases), ambient occlusion
+ *   present   the tilt-shift blur at the picture's top and bottom, paper grain, the model's shadow on the page
+ *
+ * The scene pass writes two targets: colour (lit, sRGB-encoded, alpha 1) and `mark` (view-space normal xy, a spare,
+ * and the outline id / 255). Depth is the depth buffer itself, read by the full-screen passes.
+ *
+ * The uniform block `G` is laid out by engine.ts (`U` there names every offset); keep the two in step.
+ */
+import { CATWALK, FLOOR, MUD, PAD, POOLS, ROOF, SLAB, SOLIDS, SPILLS } from './world';
+
+/** The big things that stand in the firebox's light and throw a shadow in it (world.ts SOLIDS, as boxes). */
+const BLOCKS = SOLIDS.filter((s) => ['machine', 'cabinets', 'socket', 'desk', 'crate', 'drum', 'drum-lying', 'stove', 'post', 'husk-terminal'].includes(s.name));
+
+/** A number as WGSL writes a float. */
+const f = (v: number) => (Number.isInteger(v) ? `${v}.0` : `${+v.toFixed(5)}`);
+
+export const COMMON = /* wgsl */ `
+struct Light { pos: vec4f, col: vec4f };
+struct G {
+  viewProj: mat4x4f,
+  sunProj: mat4x4f,
+  camRight: vec4f,   // w: world units per internal pixel
+  camUp: vec4f,      // w: the camera's place on the world's art-pixel grid, rightwards, mod 4
+  camFwd: vec4f,     // w: half the depth range, world units
+  camPos: vec4f,     // w: the same, downwards
+  sunDir: vec4f,     // to the sun; w: time, seconds
+  sunCol: vec4f,
+  skyCol: vec4f,
+  gndCol: vec4f,     // w: the height of standing water (the flagstones' top), which the mirror image is taken about
+  wind: vec4f,       // xz direction, strength, how far a hung wire is pushed (metres)
+  ptr: vec4f,        // the pointer on the ground (world), w: strength
+  res: vec4f,        // internal width, height, and their inverses
+  misc: vec4f,       // x: screen scroll, y: typing 0..1, z: shadow texel (world), w: focus band
+  shade: vec4f,      // x: device pixels to an art pixel, y: light shafts 0..1, zw: the picture's slide when enlarged, device pixels
+  hover: vec4f,      // the thing under the pointer: its middle, w: 1 when there is one
+  hoverR: vec4f,     // its half-sizes along x, y, z  (w: how many of the rain's petals have fallen, 0..1)
+  fire: vec4f,       // the firebox door, for the heat above it; w: 1 while the scene is drawn as the water mirrors it
+  wx: vec4f,         // weather: rain falling, wetness, how full the hollows are, fog and mist (each 0..1)
+  wx2: vec4f,        // x: mist lifting, y: how far the cloud shadows have slid, z: cloud cover, w: 1 if water mirrors
+  lit: array<vec4f, 4>,
+  lights: array<Light, 12>,
+  rings: array<vec4f, 6>,  // where something stepped in water: x, z, when (the smooth clock), how hard
+  walk: array<vec4f, 2>,   // the robot and the fox: x, z, half their width, their top (y)
+  bones: array<mat4x4f, 48>,
+  roof: array<vec4f, ${(ROOF.nx * ROOF.nz) / 4}>,
+  quiet: vec4f,      // the quiet side of the picture (engine.ts View.quiet): 1 where a*u + b*v is past w, 0 before z  // the roof map: a height for each metre-square cell of the ground, 0 under open sky
+};
+@group(0) @binding(0) var<uniform> g: G;
+
+// A world point on the picture. While the mirror image is drawn (fire.w) the world is turned over about the water's
+// plane first: the same camera then sees, at each pixel, exactly what the water there throws back.
+fn clipOf(w: vec3f) -> vec4f {
+  var p = w;
+  if (g.fire.w > 0.5) { p.y = 2.0 * g.gndCol.w - p.y; }
+  return g.viewProj * vec4f(p, 1.0);
+}
+// In the mirror image nothing at or under the water's plane is drawn (it would hide what the water mirrors).
+// (The mirror image also leaves out the wood far behind the clearing: the sky lies in the water there.)
+fn sunk(p: vec3f) -> bool { return g.fire.w > 0.5 && (p.y < g.gndCol.w + 0.004 || p.x + p.z < -12.0); }
+fn hash21(p: vec2f) -> f32 {
+  var q = fract(p * vec2f(123.34, 456.21));
+  q += dot(q, q + 45.32);
+  return fract(q.x * q.y);
+}
+fn hash11(x: f32) -> f32 { return fract(sin(x * 91.3458) * 47453.5453); }
+fn vnoise(p: vec2f) -> f32 {
+  let i = floor(p);
+  let f = fract(p);
+  let u = f * f * (3.0 - 2.0 * f);
+  return mix(mix(hash21(i), hash21(i + vec2f(1.0, 0.0)), u.x), mix(hash21(i + vec2f(0.0, 1.0)), hash21(i + vec2f(1.0, 1.0)), u.x), u.y);
+}
+fn litOf(i: u32) -> f32 { return g.lit[i / 4u][i % 4u]; }
+fn toLinear(c: vec3f) -> vec3f { return pow(c, vec3f(2.2)); }
+
+// How far the wind pushes a point, as a sideways offset per unit of height squared: a slow sway, travelling gusts,
+// and a push away from the pointer.
+// A gust: a front of harder wind that crosses the clearing, rising over the share edge of the way from one front to
+// the next and trailing off behind, with a lighter wandering band between fronts. 0..1, and it never jumps.
+// lag: seconds late (the canopy answers after the grass).
+fn gustWide(p: vec3f, lag: f32, edge: f32) -> f32 {
+  let t = g.sunDir.w - lag;
+  let dir = g.wind.xy;
+  let along = dot(p.xz, dir);
+  let across = dot(p.xz, vec2f(-dir.y, dir.x));
+  let s = (along - t * 2.7) / 19.0 + 0.09 * sin(across * 0.31 + t * 0.2) + 0.5;
+  let u = fract(s);
+  // Each front has its own strength along its length; the count changes where the front is nothing.
+  let front = smoothstep(1.0, 1.0 - edge, u) * exp(-max(1.0 - edge - u, 0.0) * 5.5) * (0.6 + 0.4 * vnoise(vec2f(across * 0.35, floor(s))));
+  let n = vnoise(vec2f(along * 0.3 - t * 0.75, across * 0.16 + t * 0.05));
+  return clamp(front * 1.1 + 0.45 * smoothstep(0.5, 0.85, n), 0.0, 1.0);
+}
+fn gustAt(p: vec3f) -> f32 { return gustWide(p, 0.0, 0.07); }
+// The quiet side: the part of the picture the page's words lie over (the right of a wide picture, the top of a tall
+// one). 0 outside it, 1 well inside. There the wood stands in deep shade: big dark shapes, nothing bright, little
+// motion; its depth is in a few steps of value, not in detail.
+fn quietAt(wpos: vec3f) -> f32 {
+  let d = wpos - g.camPos.xyz;
+  let uv = vec2f(0.5) + vec2f(dot(d, g.camRight.xyz), -dot(d, g.camUp.xyz)) / (g.camRight.w * g.res.xy);
+  return smoothstep(g.quiet.z, g.quiet.w, dot(uv, g.quiet.xy));
+}
+// The flame in a wind: a gust front crossing the door lays it over, and it burns lower till the front is past.
+fn gutter() -> f32 { return 1.0 - 0.38 * gustAt(g.fire.xyz) * clamp(g.wind.z - 0.8, 0.0, 1.0); }
+// How high the roof over a place (x, z) is: the catwalk's deck, the underside of a crown; 0 under open sky.
+fn roofAt(p: vec2f) -> f32 {
+  let c = vec2i(floor(p - vec2f(${f(ROOF.x0)}, ${f(ROOF.z0)})));
+  if (c.x < 0 || c.y < 0 || c.x >= ${ROOF.nx} || c.y >= ${ROOF.nz}) { return select(0.0, 5.5, p.y < ${f(ROOF.z0)}); }
+  let i = c.y * ${ROOF.nx} + c.x;
+  return g.roof[i / 4][i % 4];
+}
+// ---- The rain's drops. ----
+// Each drop falls as the physics has it: 5 to 9 m/s straight down (the heavier the faster) plus the wind where it is,
+// which is the grass's own gust field. So calm rain is all but upright, a shower leans a little, and only a storm's
+// gust front lays it over, for as long as the front takes to pass. The drops stand in eight slabs across the view,
+// one behind another through the clearing; in a slab they fall in columns an art pixel wide, each at its own depth,
+// so where they land is scattered over the ground and not in rows. The streaks in the air (compose) and what a drop
+// does where it lands (landing, drawn on the surface) are worked out from the same columns: streak, hit and
+// splash are one thing.
+const SHEETS = 8;
+const SHEET_GAP = 2.25;
+struct Drops { size: f32, speed: f32, lean: f32, cw: f32, len: f32, dens: f32 };
+// The wind's push on the rain across the picture, m/s, at a place across it (one front for the whole depth).
+fn rainBlow(u: f32) -> f32 {
+  let p = g.camRight.xz * u;
+  return dot(g.wind.xy, g.camRight.xz) * 0.59 * g.wind.z * g.wind.z * g.wind.z * (0.45 + 0.75 * gustAt(vec3f(p.x, ${f(FLOOR)}, p.y)));
+}
+fn dropsOf(k: i32, u: f32, blow: f32) -> Drops {
+  let fk = f32(k);
+  let hard = clamp(g.wx.x, 0.0, 1.0);
+  var d: Drops;
+  // (Fine drizzle is small and slow and the wind carries it; a storm's drops are heavy and steep.)
+  d.size = mix(0.3, 1.0, hard) * (0.5 + 0.5 * hash11(fk * 3.7 + 1.0));
+  d.speed = 4.0 + 5.5 * d.size;
+  // (Not all parallel: a degree or two between slabs and across the picture.)
+  d.lean = blow / d.speed + (hash11(fk * 7.1 + 2.0) - 0.5) * 0.06 + 0.03 * sin(u * 0.21 + fk * 1.9);
+  d.cw = g.camRight.w * (10.0 + 2.0 * f32(k % 3));
+  // (A streak is as long as its drop falls in a ninetieth of a second: dots and short dashes in drizzle.)
+  d.len = max(d.speed * 0.011 * (0.5 + d.size), g.camRight.w * 1.6);
+  d.dens = hard * mix(0.45, 0.85, fk / 7.0);
+  return d;
+}
+// What the drops do where they land, seen at a point p of a top. On water (kind 0): the hit, a dimple and a tiny
+// crown thrown up and out, the drop that jumps back up and falls (the Worthington jet), then one or two rings
+// that spread, thin and break up, pushing the mirror image as they pass. On stone and earth (1): a flat burst of
+// specks and a dark wet dot. On iron and wood (2): a brighter, quicker spatter. All in whole art pixels.
+// speck: bright pixels; dark: the dimple or the wet dot; ring: a ring's crest; push: which way a ring pushes the
+// mirror image (world x, z; art pixels).
+struct Hit { speck: f32, dark: f32, ring: f32, push: vec2f };
+fn landing(p: vec3f, kind: i32) -> Hit {
+  var o: Hit;
+  o.speck = 0.0; o.dark = 0.0; o.ring = 0.0; o.push = vec2f(0.0);
+  if (g.wx.x <= 0.004) { return o; }
+  let t = g.sunDir.w;
+  let mpp = g.camRight.w;
+  let cosP = length(g.camFwd.xz);
+  let eyeH = -g.camFwd.xz / cosP;
+  let sinP = -g.camFwd.y;
+  let u = dot(p.xz, g.camRight.xz);
+  let e0 = dot(p.xz, eyeH);
+  let yy = p.y - ${f(FLOOR)};
+  let blow = rainBlow(u);
+  let R = select(3.0 * mpp, 0.36, kind == 0);
+  let J = select(2, 8, kind == 0);
+  for (var k = 0; k < SHEETS; k++) {
+    let fk = f32(k);
+    let base = -8.2 + fk * SHEET_GAP;
+    if (abs(e0 - base) > 0.5 * SHEET_GAP + R) { continue; }
+    let d = dropsOf(k, u, blow);
+    let qc = floor((u + yy * d.lean + fk * 3.17) / d.cw);
+    let span = i32(ceil((R + 0.65 * abs(d.lean)) / d.cw));
+    for (var dc = -span; dc <= span; dc++) {
+      let col = qc + f32(dc);
+      let dl = (hash11(col * 2.3 + fk * 5.7) - 0.5) * SHEET_GAP;
+      let dE = e0 - (base + dl);
+      let du = u - (col * d.cw + 0.5 * mpp - fk * 3.17 - (yy - dl * sinP / cosP) * d.lean);
+      if (abs(dE) > R || abs(du) > R) { continue; }
+      if (roofAt(p.xz - g.camRight.xz * du - eyeH * dE) > p.y + 0.3) { continue; }
+      let h = hash11(col * 1.37 + fk * 11.0);
+      let gap = d.len * (9.0 + 8.0 * h);
+      let fall = (yy + d.speed * t) / gap + h * 17.0;
+      let n0 = floor(fall);
+      let ph = fract(fall) * gap;
+      let sx = round(du / mpp);
+      let sy = round(-dE * sinP / mpp);
+      let rs = max(length(vec2f(du, dE)), 1e-4);
+      for (var j = 0; j < J; j++) {
+        let id = (n0 - f32(j)) * 3.1 + col * 0.71 + fk;
+        if (hash11(id) >= d.dens) { continue; }
+        let a = (ph + f32(j) * gap) / d.speed;
+        let big = step(0.38, d.size);
+        if (kind == 0) {
+          if (a < 0.3 && abs(sx) < 2.5 && sy > -0.5 && sy < 2.5) {
+            if (a < 0.045) { if (sx == 0.0 && sy == 0.0) { o.speck = max(o.speck, 1.0); } }
+            else if (a < 0.11) {
+              if (abs(sx) == 1.0 && sy == 1.0) { o.speck = max(o.speck, 0.9 * big); }
+              if (sx == 0.0 && sy == 0.0) { o.dark = 1.0; }
+            } else if (a < 0.17) {
+              if (abs(sx) == 2.0 && sy == 1.0) { o.speck = max(o.speck, 0.4 * big); }
+              if (sx == 0.0 && sy == 1.0) { o.speck = max(o.speck, big); }
+            } else if (a < 0.24) { if (sx == 0.0 && sy == 2.0) { o.speck = max(o.speck, big); } }
+            else if (sx == 0.0 && sy == 1.0) { o.speck = max(o.speck, 0.7 * big); }
+          }
+          // (Every heavy drop leaves rings; of fine drizzle one in four does.)
+          if (hash11(id + 5.3) > d.size * 1.3 - 0.1) { continue; }
+          let life = 0.3 + 0.55 * d.size;
+          for (var r = 0; r < 2; r++) {
+            let ar = a - 0.07 - 0.17 * f32(r);
+            if (ar <= 0.0 || ar >= life) { continue; }
+            let rad = (0.05 + 0.3 * pow(ar, 0.75)) * (0.6 + 0.5 * d.size);
+            let off = abs(rs - rad) / mpp;
+            let fade = pow(1.0 - ar / life, 1.5) * select(1.0, 0.6, r == 1);
+            // (As it thins it breaks into arcs.)
+            let whole = step(ar / life, 0.4 + 0.6 * hash21(floor(vec2f(du, dE) / (3.0 * mpp)) + col));
+            if (off < 0.5 + 0.5 * abs(dE) / rs) { o.ring = max(o.ring, fade * whole); }
+            o.push += (g.camRight.xz * du + eyeH * dE) / rs * (1.0 - smoothstep(0.0, 2.2, off)) * fade * 2.0;
+          }
+        } else if (kind == 1) {
+          if (a < 0.05) { if (sx == 0.0 && sy == 0.0) { o.speck = max(o.speck, 1.0); } }
+          else if (a < 0.13) { if ((abs(sx) == 1.0 && sy == 0.0) || (sx == 0.0 && sy == 1.0)) { o.speck = max(o.speck, 0.7); } }
+          if (a >= 0.05 && sx == 0.0 && sy == 0.0) { o.dark = max(o.dark, 1.0 - a / 0.5); }
+        } else {
+          if (a < 0.035) { if (sx == 0.0 && sy == 0.0) { o.speck = max(o.speck, 1.3); } }
+          else if (a < 0.085) { if ((abs(sx) == 1.0 && sy == 1.0) || (abs(sx) == 2.0 && sy == 0.0)) { o.speck = max(o.speck, 1.0); } }
+        }
+      }
+    }
+  }
+  return o;
+}
+// Gaps in the canopy: 1 where a shaft of light comes down through one, 0 in leaf shade. The gaps stay where they
+// are up in the crowns (7 m), so a patch of light on the ground moves as the trees' shadows do when the sun does,
+// and lies long when the sun is low.
+fn gobo(p: vec3f) -> f32 {
+  let s = g.sunDir.xyz;
+  let q = p.xz + s.xz * ((7.0 - p.y) / max(s.y, 0.2));
+  return smoothstep(0.6, 0.74, vnoise(q * 0.3 + vec2f(g.sunDir.w * 0.012, 3.0)));
+}
+// A cloud's shadow sliding over the wood: the share of the sun that gets through.
+fn cloudAt(p: vec3f) -> f32 {
+  // Their place is a distance handed in (wx2.y), not the clock times a pace: the pace changes with the wind.
+  let c = g.wx2.z * 0.3;
+  return mix(0.5, 1.0, smoothstep(0.34 + c, 0.6 + c, vnoise(p.xz * 0.085 + vec2f(g.wx2.y, -g.wx2.y * 0.44) + 7.0))) * mix(0.7, 1.0, gobo(p));
+}
+// Standing water: how far inside the water's edge a place on the pad is (above 0 in water, more toward a hollow's
+// middle). The hollows are world.ts POOLS; water.ts poolAt is this same sum for the processor: keep them in step.
+const NPOOL = ${POOLS.length};
+const POOL_A = array<vec4f, NPOOL>(${POOLS.map((h) => `vec4f(${f(h.x)}, ${f(h.z)}, ${f(1 / h.rx)}, ${f(1 / h.rz)})`).join(', ')});
+const POOL_B = array<vec4f, NPOOL>(${POOLS.map((h) => `vec4f(${f(Math.cos(h.yaw))}, ${f(Math.sin(h.yaw))}, ${f(h.base)}, ${f(h.order)})`).join(', ')});
+fn poolFill(p: vec2f) -> vec2f {
+  var best = -1.0;
+  var fill = 0.0;
+  var pa = POOL_A;
+  var pb = POOL_B;
+  for (var i = 0; i < NPOOL; i++) {
+    let a = pa[i];
+    let b = pb[i];
+    let d = p - a.xy;
+    let q = vec2f(d.x * b.x + d.y * b.y, -d.x * b.y + d.y * b.x) * a.zw;
+    // (The rim wobbles, more toward the outside: nothing at the middle, so a dry hollow holds no water.)
+    let rim = dot(q, q) * (1.0 + 0.3 * sin(q.x * 5.0 + f32(i) * 1.7) * sin(q.y * 4.0 + f32(i) * 0.9));
+    let full = max(b.z, clamp(g.wx.z * 1.6 - 0.6 * b.w, 0.0, 1.0));
+    if (full - rim > best) { best = full - rim; fill = full; }
+  }
+  // A full hollow runs over into the next: a thin stream.
+  { let a = vec2f(${f(SPILLS[0].a[0])}, ${f(SPILLS[0].a[1])}); let ab = vec2f(${f(SPILLS[0].b[0])}, ${f(SPILLS[0].b[1])}) - a; let h = clamp(dot(p - a, ab) / dot(ab, ab), 0.0, 1.0);
+    best = max(best, (${f(SPILLS[0].w)} * clamp((g.wx.z - ${f(SPILLS[0].from)}) / ${f(1 - SPILLS[0].from)}, 0.0, 1.0) - length(p - a - ab * h)) * 2.0); }
+  return vec2f(best, fill);
+}
+fn poolDeep(p: vec2f) -> f32 { return poolFill(p).x; }
+// The pad's flagstones (world.ts SLAB, PAD) do not lie level: each sits a little high or low and its edge is chipped,
+// so the water's edge is not the hollow's smooth outline. It steps at the joints, and is ragged along each stone.
+fn slabLift(p: vec2f) -> f32 {
+  let cell = floor((p - vec2f(${f(PAD.x0)}, ${f(PAD.z0)})) / ${f(SLAB)});
+  return (hash21(cell * 1.7 + 3.3) - 0.5) * 0.26 + (vnoise(p * 7.0) - 0.5) * 0.08;
+}
+// The sky as standing water shows it: never one flat colour. Paler toward the far side of the picture and deeper
+// toward the eye, with the clouds' slow drift across it.
+fn skyInWater(p: vec2f) -> vec3f {
+  let band = 0.5 + 0.5 * sin(dot(p, vec2f(0.7071)) * 1.25 + 0.4);
+  let cl = vnoise(p * 0.6 + vec2f(g.wx2.y, -g.wx2.y * 0.44) * 2.0 + 3.0);
+  return g.skyCol.rgb * mix(1.45, 0.72, smoothstep(0.15, 0.85, 0.55 * band + 0.45 * cl)) + g.sunCol.rgb * 0.05;
+}
+// The one puddle that is mud (world.ts MUD), on the trodden way: how far inside its edge a place is.
+fn mudDeep(p: vec2f) -> f32 {
+  let d = p - vec2f(${f(MUD.x)}, ${f(MUD.z)});
+  let q = vec2f(d.x * ${f(Math.cos(MUD.yaw))} + d.y * ${f(Math.sin(MUD.yaw))}, -d.x * ${f(Math.sin(MUD.yaw))} + d.y * ${f(Math.cos(MUD.yaw))}) * vec2f(${f(1 / MUD.rx)}, ${f(1 / MUD.rz)});
+  let rim = dot(q, q) * (1.0 + 0.35 * sin(q.x * 4.3 + 1.0) * sin(q.y * 3.7 + 0.4)) + (vnoise(p * 9.0) - 0.5) * 0.28 + (vnoise(p * 2.6 + 7.0) - 0.5) * 0.5;
+  return max(${f(MUD.base)}, clamp(g.wx.z * 1.5, 0.0, 1.0)) - rim;
+}
+// Whether a place is under the catwalk's deck, out of the rain (water.ts shelterAt knows the trees and the machine
+// too; the shader needs only this, for the stone).
+fn underDeck(p: vec3f) -> f32 {
+  return step(${f(CATWALK.x0)}, p.x) * step(p.x, ${f(CATWALK.x1)}) * step(${f(CATWALK.z0)}, p.z) * step(p.z, ${f(CATWALK.z1)}) * step(p.y, ${f(CATWALK.y)});
+}
+// Which way water runs over the pad at a place: toward the nearest hollow's middle (xy), and how near it is (z, 0..1).
+fn runTo(p: vec2f) -> vec3f {
+  var pa = POOL_A;
+  var best = vec3f(0.0, 0.0, 0.0);
+  var bd = 1e9;
+  for (var i = 0; i < NPOOL; i++) {
+    let d = pa[i].xy - p;
+    let l = length(d);
+    if (l < bd) { bd = l; best = vec3f(d / max(l, 0.01), clamp(1.0 - l / 3.5, 0.0, 1.0)); }
+  }
+  return best;
+}
+// What a card's light number stands for: the story's sixteen fires and lamps, then the weather's own.
+// 16 rain falling, 17 things dripping, 18 rain on the hot firebox.
+fn litCard(slot: u32) -> f32 {
+  if (slot < 16u) { return litOf(slot); }
+  if (slot == 16u) { return g.wx.x; }
+  if (slot == 17u || slot == 20u) { return clamp(g.wx.y * 1.6 - 0.15, 0.0, 1.0); }
+  if (slot == 19u) { return g.hoverR.w; }
+  return clamp(g.wx.x * 2.5, 0.0, 1.0) * (0.25 + 0.75 * litOf(0u));
+}
+// A leaf's water. It fills while things are wet (the open top of the canopy first, the sheltered leaves late), sags
+// under it, then dumps: springs back up with a damped bounce and lets a drop go. Each leaf on its own slow clock,
+// the period fixed (7 to 16 s): wetness changes how far it sags, never how fast. key: the leaf's own number;
+// expo: how open to the sky it is, 0..1. Returns x: how loaded, 0..1; y: how far it hangs, radians; z: seconds
+// since it last dumped; w: whether it carries water at all, 0..1.
+fn leafLoad(key: f32, expo: f32) -> vec4f {
+  if (g.wx.y < 0.002) { return vec4f(0.0); }
+  // (Plain arithmetic on the leaf's own number, not a sine hash: water.ts leafDump is its twin and says when.)
+  let period = 7.0 + 9.0 * fract(key * 3.183);
+  let v = fract(g.sunDir.w / period + fract(key * 1.618));
+  let s = v * period;
+  let late = (1.0 - expo) * 0.55;
+  let a = smoothstep(late, late + 0.25, g.wx.y);
+  // One leaf in five is a heavy one (plants.ts lets the drops go from these): it hangs low as it fills, lets go
+  // and swings well up past where it started before it settles. The rest do the same, slightly.
+  let heavy = mix(0.35, 1.0, step(fract(key * 0.618), 0.2));
+  return vec4f(a * v * v, a * heavy * (0.85 * v * v * v + 0.75 * exp(-s * 2.6) * cos(s * 9.0)), s, a);
+}
+// A raindrop striking a leaf or a blade: a quick dip and recover. The clock of possible strikes is the leaf's own and
+// fixed (one every 0.9 to 2.6 s); how many of them are strikes follows the rain. 0 between strikes.
+fn strike(key: f32, expo: f32) -> f32 {
+  if (g.wx.x < 0.002) { return 0.0; }
+  let every = 0.9 + 1.7 * hash11(key * 3.7);
+  let c = g.sunDir.w / every + hash11(key * 5.1);
+  let since = fract(c) * every;
+  let hit = step(hash11(floor(c) * 1.37 + key * 9.1), g.wx.x * expo * 0.85);
+  return hit * exp(-since * 7.0) * sin(since * 19.0);
+}
+// Every rate here is fixed and slow, and neighbours share most of their phase (phase, 0..TAU, counts for a fifth):
+// the blades move as a field the eye can follow, and a gust changes how far they lean, never how fast they beat.
+fn windAt(p: vec3f, phase: f32) -> vec2f {
+  let t = g.sunDir.w;
+  let dir = g.wind.xy;
+  let along = dot(p.xz, dir);
+  let across = dot(p.xz, vec2f(-dir.y, dir.x));
+  let gust = gustAt(p);
+  let ph = phase * 0.2;
+  let sway = sin(t * 1.5 + ph + along * 0.9) * 0.5 + sin(t * 2.3 + ph * 1.7 + across * 0.6) * 0.25;
+  var off = (dir * (0.2 + gust * 1.5 + sway * 0.5) + vec2f(-dir.y, dir.x) * sin(t * 1.8 + ph * 2.3 + along * 0.5) * 0.3) * clamp(g.wind.z, 0.0, 1.6);
+  let away = p.xz - g.ptr.xz;
+  let d2 = dot(away, away);
+  off += normalize(away + vec2f(0.0001, 0.0)) * min(g.ptr.w, 0.8) * exp(-d2 * 0.9);
+  return off;
+}
+`;
+
+/** The vertex stage of the built mesh, shared by the scene and the shadow pass. */
+const SOLID_VS_IO = /* wgsl */ `
+struct SIn {
+  @location(0) pos: vec3f,
+  @location(1) nrm: vec4f,
+  @location(2) col: vec4f,
+  @location(3) aux: vec4u,
+  @location(4) uv: vec2f,
+};
+`;
+
+const PLANT_VS_IO = /* wgsl */ `
+struct PIn {
+  @location(0) v: vec4f,    // local position, w: 0 at the root to 1 at the tip
+  @location(1) i0: vec4f,   // position, scale
+  @location(2) i1: vec4f,   // yaw, pitch, phase, kind
+  @location(3) i2: vec4f,   // colour (sRGB), wind amount
+};
+struct Plant { pos: vec3f, nrm: vec3f, tip: f32, load: f32 };
+// A hung wire (material 14) swings most at its middle: uv.x is the way along it, aux.z its length in decimetres.
+fn hung(v: SIn) -> vec3f {
+  if (v.aux.y != 14u) { return vec3f(0.0); }
+  let k = sin(3.14159 * clamp(v.uv.x / (f32(v.aux.z) * 0.1), 0.0, 1.0));
+  return vec3f(g.wind.x, -0.25, g.wind.y) * g.wind.w * k;
+}
+// Kinds: 0 rooted (blade, frond, flower): bends from the root. 1 hung (a leaf on a twig): flutters about its stem.
+// 2 falling: a leaf that drops from where it hangs by i1.y metres, tumbling, then starts again.
+// nod: 1 for the picture, 0 for the shadow it casts (a leaf's own small nodding is left out of its shadow, so the
+// dapple on the ground moves with the bough and the sun only).
+fn plant(v: vec4f, i0: vec4f, i1: vec4f, i2: vec4f, nod: f32) -> Plant {
+  let t = g.sunDir.w;
+  let kind = i1.w;
+  let cy = cos(i1.x); let sy = sin(i1.x);
+  var o: Plant;
+  o.tip = v.w;
+  o.load = 0.0;
+  // (The kind's fraction is how open to the sky the thing is, in steps of 0.4: plants.ts lays it there.)
+  let expo = clamp(fract(i1.w) * 2.5, 0.0, 1.0);
+  if (kind < 0.5) {
+    // A flower head (its number is past 50: plants.ts adds sixteen turns to its stem's) shuts in rain, its petals
+    // drawn in to the stem, and opens again as the rain goes.
+    let bloom = step(50.0, i1.z);
+    let key = i1.z - bloom * 100.530965;
+    let shut = bloom * clamp(g.wx.x * 1.8, 0.0, 1.0);
+    let lp = vec3f(v.x * (1.0 - 0.6 * shut), 1.0 + (v.y - 1.0) * (1.0 - 0.4 * shut), v.z * (1.0 - 0.6 * shut)) * i0.w;
+    let w = windAt(i0.xyz, key) * i2.w * (1.0 - 0.7 * quietAt(i0.xyz));
+    // Struck by a drop, a blade dips further the way it leans.
+    let lean = i1.y * (1.0 + 0.45 * strike(key, expo));
+    let k = v.w * v.w * i0.w * 0.55;
+    var p = vec3f(lp.x * cy + lp.z * sy, lp.y, -lp.x * sy + lp.z * cy);
+    // Rain beats it down: it leans further the way it leans already, and stands lower.
+    let beat = g.wx.x * (0.25 + 0.75 * expo);
+    let push = vec2f(sy, cy) * lean * (1.0 + 1.4 * beat) + w;
+    p = vec3f(p.x + push.x * k, p.y * (1.0 - 0.35 * min(dot(push, push), 1.0) * v.w) * (1.0 - 0.14 * beat * v.w), p.z + push.y * k);
+    o.pos = i0.xyz + p;
+    o.nrm = normalize(vec3f(sy * 0.35 + push.x * 0.5, 1.0, cy * 0.35 + push.y * 0.5));
+    return o;
+  }
+  var base = i0.xyz;
+  var pitch = i1.y;
+  var yawc = cy; var yaws = sy;
+  var roll = 0.0;
+  var size = i0.w;
+  if (kind > 1.5) {
+    let drop = i1.y;
+    let u = fract(t * 0.045 * (0.7 + hash11(i1.z)) + hash11(i1.z * 3.7));
+    let fall = smoothstep(0.05, 0.9, u);
+    base.y -= drop * fall;
+    let a = t * 1.3 + i1.z * 6.0;
+    base.x += sin(a) * 0.35 * fall + g.wind.x * fall * 1.6 * g.wind.z;
+    base.z += cos(a * 0.8) * 0.3 * fall + g.wind.y * fall * 1.6 * g.wind.z;
+    pitch = 1.2 + sin(a * 1.7) * 0.9 * (1.0 - smoothstep(0.88, 0.92, u));
+    roll = a * 0.9 * (1.0 - smoothstep(0.88, 0.92, u));
+    size *= smoothstep(0.0, 0.04, u) * (1.0 - smoothstep(0.97, 1.0, u));
+    let ya = i1.x + roll;
+    yawc = cos(ya); yaws = sin(ya);
+  } else {
+    // A leaf on a twig. The bough it hangs from sways slowly, its leaves together; a gust, a beat after it crossed
+    // the grass, bends the bough over and holds it there while it lasts; the leaf itself only nods. Every rate is
+    // fixed and only the reach changes: a rate that follows the gust makes each leaf's phase race as the gust rises
+    // and falls, faster the longer the clock has run (the leaves shook like mad). At most about 0.4 rad a second.
+    let dir = g.wind.xy;
+    let along = dot(i0.xz, dir);
+    let gl = gustWide(i0.xyz, 0.7, 0.22);
+    let bough = sin(t * 0.8 + along * 0.45 + i0.y * 0.3) * 0.6 + sin(t * 0.47 - along * 0.2 + i0.y * 0.5 + 1.7) * 0.4;
+    let own = sin(t * 1.7 + i1.z * 0.5 + along * 1.1) * nod;
+    let away = i0.xyz - g.ptr.xyz;
+    let poke = min(g.ptr.w, 0.8) * exp(-dot(away, away) * 0.9);
+    let amt = i2.w * clamp(g.wind.z, 0.0, 1.6);
+    // Rain: a struck leaf dips and comes back; a wet one sags under its water, dumps it and springs up.
+    let ld = leafLoad(i1.z, expo);
+    o.load = ld.x;
+    pitch += (0.07 * bough + 0.05 * own + 0.3 * gl) * amt + 0.3 * poke * i2.w + ld.y + 0.3 * strike(i1.z, expo) * nod;
+    base += vec3f(dir.x, -0.25, dir.y) * (0.035 * bough + 0.11 * gl) * amt + normalize(away + vec3f(0.0001, 0.0, 0.0)) * poke * 0.06 * i2.w;
+  }
+  let cp = cos(pitch); let sp = sin(pitch);
+  let lp = v.xyz * size;
+  // The leaf lies in its local xy plane, stem at the origin: pitch about x, then yaw about y.
+  let q = vec3f(lp.x, lp.y * cp - lp.z * sp, lp.y * sp + lp.z * cp);
+  o.pos = base + vec3f(q.x * yawc + q.z * yaws, q.y, -q.x * yaws + q.z * yawc);
+  let n = vec3f(0.0, -sp, cp);
+  o.nrm = vec3f(n.z * yaws, n.y, n.z * yawc);
+  return o;
+}
+`;
+
+export const SHADOW = /* wgsl */ `
+${COMMON}
+${SOLID_VS_IO}
+${PLANT_VS_IO}
+@vertex fn solid(v: SIn) -> @builtin(position) vec4f {
+  return g.sunProj * (g.bones[v.aux.x] * vec4f(v.pos + hung(v), 1.0));
+}
+@vertex fn plantV(@location(0) v: vec4f, @location(1) i0: vec4f, @location(2) i1: vec4f, @location(3) i2: vec4f) -> @builtin(position) vec4f {
+  let p = plant(v, i0, i1, i2, 0.0);
+  return g.sunProj * vec4f(p.pos, 1.0);
+}
+`;
+
+export const SCENE = /* wgsl */ `
+${COMMON}
+@group(1) @binding(0) var shadowMap: texture_depth_2d;
+@group(1) @binding(1) var shadowSamp: sampler_comparison;
+@group(1) @binding(2) var atlas: texture_2d<f32>;
+@group(1) @binding(3) var atlasSamp: sampler;
+${SOLID_VS_IO}
+${PLANT_VS_IO}
+
+struct SOut {
+  @builtin(position) clip: vec4f,
+  @location(0) wpos: vec3f,
+  @location(1) nrm: vec3f,
+  @location(2) col: vec4f,
+  @location(3) uv: vec2f,
+  @location(4) @interpolate(flat) aux: vec4u,
+  @location(5) lpos: vec3f,
+};
+struct FOut { @location(0) col: vec4f, @location(1) mark: vec4f };
+
+@vertex fn solidV(v: SIn) -> SOut {
+  var o: SOut;
+  let m = g.bones[v.aux.x];
+  let w = m * vec4f(v.pos + hung(v), 1.0);
+  o.wpos = w.xyz;
+  o.lpos = v.pos;
+  o.nrm = (m * vec4f(v.nrm.xyz, 0.0)).xyz;
+  o.col = v.col;
+  o.uv = v.uv;
+  o.aux = v.aux;
+  o.clip = clipOf(w.xyz);
+  return o;
+}
+
+fn shadowAt(wpos: vec3f, n: vec3f) -> f32 {
+  let tex = g.misc.z;
+  let ndl = clamp(dot(n, g.sunDir.xyz), 0.0, 1.0);
+  let p = wpos + n * tex * (1.2 + 2.0 * (1.0 - ndl));
+  let c = g.sunProj * vec4f(p, 1.0);
+  let uv = c.xy * vec2f(0.5, -0.5) + 0.5;
+  let d = c.z - 0.0006;
+  let s = 1.0 / f32(textureDimensions(shadowMap).x);
+  var sum = 0.0;
+  sum += textureSampleCompareLevel(shadowMap, shadowSamp, uv + vec2f(-1.0, -1.0) * s, d);
+  sum += textureSampleCompareLevel(shadowMap, shadowSamp, uv + vec2f(1.0, -1.0) * s, d);
+  sum += textureSampleCompareLevel(shadowMap, shadowSamp, uv + vec2f(-1.0, 1.0) * s, d);
+  sum += textureSampleCompareLevel(shadowMap, shadowSamp, uv + vec2f(1.0, 1.0) * s, d);
+  return sum * 0.25;
+}
+
+// The light on a surface: a sun in two soft steps (an illustration's light, not a photograph's), shade that leans
+// to indigo, a warm bounce from below, and the fires.
+// The firebox's light has shape: the big things that stand in it (BLOCKS, as boxes) and the two who walk about
+// throw shadows in it. 1 where the light at L reaches p, 0 where one of them stands between. (A place inside a box,
+// or on the face of it that looks at the light, is not shadowed by that box.)
+const NBLOCK = ${BLOCKS.length};
+const BLOCK_A = array<vec4f, NBLOCK>(${BLOCKS.map((s) => `vec4f(${f(s.x)}, ${f(s.z)}, ${f(s.hx)}, ${f(s.hz)})`).join(', ')});
+const BLOCK_B = array<vec4f, NBLOCK>(${BLOCKS.map((s) => `vec4f(${f(Math.cos(s.yaw))}, ${f(Math.sin(s.yaw))}, -0.2, ${f(FLOOR + s.h)})`).join(', ')});
+fn fireShade(p: vec3f, L: vec3f) -> f32 {
+  let len = max(length(L - p), 0.01);
+  let d = (L - p) / len;
+  var ba = BLOCK_A;
+  var bb = BLOCK_B;
+  for (var i = 0; i < NBLOCK + 2; i++) {
+    var a = vec4f(0.0);
+    var b = vec4f(1.0, 0.0, -0.2, -100.0);
+    if (i < NBLOCK) { a = ba[i]; b = bb[i]; } else { let w = g.walk[i - NBLOCK]; a = vec4f(w.x, w.y, w.z, w.z); b.w = w.w; }
+    let o = vec3f((p.x - a.x) * b.x - (p.z - a.y) * b.y, p.y, (p.x - a.x) * b.y + (p.z - a.y) * b.x);
+    var dd = vec3f(d.x * b.x - d.z * b.y, d.y, d.x * b.y + d.z * b.x);
+    dd = select(dd, vec3f(1e-4), abs(dd) < vec3f(1e-4));
+    let lo = (vec3f(-a.z, b.z, -a.w) - o) / dd;
+    let hi = (vec3f(a.z, b.w, a.w) - o) / dd;
+    let t0 = max(max(min(lo.x, hi.x), min(lo.y, hi.y)), min(lo.z, hi.z));
+    let t1 = min(min(max(lo.x, hi.x), max(lo.y, hi.y)), max(lo.z, hi.z));
+    if (t1 > max(t0, 0.0) + 0.05 && t0 < len && t0 > -0.07) { return 0.0; }
+  }
+  return 1.0;
+}
+fn lightOn(alb: vec3f, n: vec3f, wpos: vec3f, bake: f32, wrap: f32) -> vec3f {
+  let ndl = dot(n, g.sunDir.xyz);
+  let sh = shadowAt(wpos, n);
+  let ramp = 0.62 * smoothstep(-0.02 - wrap, 0.16 + wrap, ndl) + 0.38 * smoothstep(0.4, 0.78, ndl);
+  let sun = g.sunCol.rgb * ramp * sh * cloudAt(wpos);
+  let up = n.y * 0.5 + 0.5;
+  // (On the quiet side the wood's own shade lies over everything; a little cool light is always left in it, so its
+  // big shapes can be told apart at night and in a storm too.)
+  let quiet = quietAt(wpos);
+  let amb = mix(g.gndCol.rgb, g.skyCol.rgb, up) * bake * (1.0 - 0.5 * quiet) + vec3f(0.009, 0.016, 0.022) * (0.35 + 0.65 * up) * bake * quiet;
+  var fire = vec3f(0.0);
+  for (var i = 0u; i < 12u; i++) {
+    let L = g.lights[i];
+    let d = L.pos.xyz - wpos;
+    let r2 = dot(d, d) / (L.pos.w * L.pos.w);
+    let at = clamp(1.0 - r2, 0.0, 1.0);
+    let nl = clamp(dot(n, normalize(d)) * 0.7 + 0.3, 0.0, 1.0);
+    // Close to a flame its light dances; farther off it holds steady, so the lit ground does not crawl.
+    let dance = 1.0 + 0.22 * at * at * sin(g.sunDir.w * 11.0 + f32(i) * 2.3) * sin(g.sunDir.w * 6.7 + f32(i));
+    var reach = at * at * (0.3 + 0.7 * at) * nl * dance;
+    // (A little of it comes round a thing by way of the ground and the air: a shadow in firelight is not black.)
+    if (i == 0u && reach * L.col.r > 0.02) { reach *= mix(0.14, 1.0, fireShade(wpos, L.pos.xyz)) * gutter(); }
+    fire += L.col.rgb * reach;
+  }
+  // However hard a fire burns it lights the near ground most: the sum is pressed, so far ground is not washed flat.
+  fire = fire / (1.0 + 0.45 * max(fire.r, max(fire.g, fire.b)));
+  return alb * (sun * (1.0 - 0.8 * quiet) + amb + fire * (0.4 + 0.6 * bake) * (1.0 - 0.5 * quiet));
+}
+
+fn encode(c: vec3f) -> vec3f {
+  // A soft shoulder, then sRGB.
+  let x = c * (1.0 + c * 0.12) / (1.0 + c * 0.42);
+  return pow(clamp(x, vec3f(0.0), vec3f(1.0)), vec3f(1.0 / 2.2));
+}
+fn markOf(n: vec3f, id: u32, spare: f32) -> vec4f {
+  return vec4f(dot(n, g.camRight.xyz) * 0.5 + 0.5, dot(n, g.camUp.xyz) * 0.5 + 0.5, spare, f32(id) / 255.0);
+}
+
+// Standing water: dark, a strip of sky across it, rings where drops fall (a few always, many in rain), and every
+// light near it thrown back in broken streaks. The scene's own mirror image is laid over it later (compose).
+struct Water { alb: vec3f, emit: vec3f };
+fn waterLook(wpos: vec3f, n: vec3f) -> Water {
+  let t = g.sunDir.w;
+  let rip = vnoise(wpos.xz * vec2f(9.0, 3.0) + vec2f(t * 0.3, 0.0));
+  let sky = smoothstep(0.55, 0.62, vnoise(wpos.xz * 2.2 + 4.0) + rip * 0.12);
+  let ring = 0.0;
+  var o: Water;
+  o.alb = mix(toLinear(vec3f(0.1, 0.2, 0.24)), toLinear(vec3f(0.42, 0.66, 0.7)), max(sky * (1.0 - 0.6 * g.wx2.w), ring));
+  let streak = smoothstep(0.42, 0.7, rip + vnoise(wpos.xz * vec2f(22.0, 5.0) + vec2f(0.0, t * 0.5)) * 0.5);
+  var back = g.sunCol.rgb * 0.35 * shadowAt(wpos, n) * step(0.8, rip + ring);
+  for (var k = 0u; k < 12u; k++) {
+    let L = g.lights[k];
+    let dl = L.pos.xyz - wpos;
+    let at = clamp(1.0 - dot(dl, dl) / (L.pos.w * L.pos.w * 2.2), 0.0, 1.0);
+    back += L.col.rgb * at * at * mix(0.5, 0.1, g.wx2.w) * streak;
+  }
+  // (Where the water mirrors the scene the lights are in the mirror image: only a little of the streaks is kept.)
+  o.emit = back;
+  return o;
+}
+
+@fragment fn solidF(i: SOut, @builtin(front_facing) front: bool) -> FOut {
+  if (sunk(i.wpos)) { discard; }
+  var n = normalize(i.nrm);
+  if (!front) { n = -n; }
+  var alb = toLinear(i.col.rgb);
+  var emit = vec3f(0.0);
+  let mat = i.aux.y;
+  let t = g.sunDir.w;
+  var bake = i.col.a;
+  var wrap = 0.0;
+  var water = 0.0;
+  var spare = 0.0;
+  if (mat == 5u) {
+    // Wood: grain lines along uv.x, a little slow wander, darker knots.
+    let gy = i.uv.y * 34.0 + vnoise(vec2f(i.uv.x * 2.3, i.uv.y * 9.0)) * 2.2;
+    let line = smoothstep(0.42, 0.5, abs(fract(gy) - 0.5));
+    let streak = vnoise(vec2f(i.uv.x * 1.1 + 7.0, i.uv.y * 21.0));
+    alb *= 1.0 - 0.16 * line * (0.4 + 0.6 * vnoise(vec2f(i.uv.x * 5.0, floor(gy)))) - 0.12 * (streak - 0.5);
+  } else if (mat == 7u) {
+    let s = vnoise(i.wpos.xz * 9.0) * 0.6 + vnoise(i.wpos.xz * 31.0) * 0.4;
+    alb *= 0.9 + 0.2 * s;
+  } else if (mat == 8u) {
+    let s = vnoise(i.lpos.xz * 23.0 + i.lpos.y * 17.0);
+    let pit = smoothstep(0.72, 0.8, vnoise(i.lpos.xy * 61.0 + i.lpos.z * 43.0));
+    alb *= 0.9 + 0.18 * s - 0.14 * pit;
+    let moss = smoothstep(0.35, 0.8, n.y) * smoothstep(0.38, 0.62, vnoise(i.wpos.xz * 3.1 + i.wpos.y * 2.0) + f32(i.aux.z) / 255.0 - 0.3);
+    alb = mix(alb, toLinear(vec3f(0.42, 0.5, 0.27)) * (0.8 + 0.4 * vnoise(i.wpos.xz * 40.0)), moss * 0.85);
+  } else if (mat == 6u) {
+    // The cut side of the slice: turf, dark soil, then rock in uneven bands with a few stones showing.
+    let depth = i.uv.y;
+    let wob = vnoise(vec2f(i.uv.x * 1.4, depth * 0.7)) * 0.5 + vnoise(vec2f(i.uv.x * 5.0, 3.0)) * 0.12;
+    let soil = toLinear(vec3f(0.36, 0.25, 0.18));
+    let clay = toLinear(vec3f(0.62, 0.42, 0.27));
+    let rock = toLinear(vec3f(0.5, 0.46, 0.42));
+    let dark = toLinear(vec3f(0.3, 0.28, 0.29));
+    let d = depth + wob;
+    var c = soil;
+    c = mix(c, clay, smoothstep(0.42, 0.46, d));
+    c = mix(c, rock, smoothstep(0.86, 0.9, d));
+    c = mix(c, dark, smoothstep(1.5, 1.54, d) * (1.0 - smoothstep(1.72, 1.76, d)));
+    c = mix(c, rock * 0.82, smoothstep(2.1, 2.14, d));
+    let band = fract(d * 5.0 + vnoise(i.uv * 3.0) * 0.6);
+    c *= 1.0 - 0.1 * smoothstep(0.86, 0.94, band) * smoothstep(0.8, 1.0, d);
+    let cell = floor(i.uv * vec2f(3.1, 3.7));
+    let cp = (cell + 0.5 + (vec2f(hash21(cell), hash21(cell + 9.1)) - 0.5) * 0.7) / vec2f(3.1, 3.7);
+    let sd = length((i.uv - cp) * vec2f(1.0, 1.5)) - 0.03 - 0.07 * hash21(cell + 3.3);
+    let stone = (1.0 - smoothstep(0.0, 0.012, sd)) * step(0.55, hash21(cell + 1.7)) * smoothstep(0.3, 0.5, depth);
+    c = mix(c, mix(rock, clay, hash21(cell + 5.5) * 0.5) * 1.12, stone);
+    c *= 0.86 + 0.28 * vnoise(i.uv * vec2f(17.0, 23.0));
+    alb = c;
+  } else if (mat == 1u) {
+    // Water, the way a print draws it: a flat pale indigo with pale lines that run with the stream.
+    let u = i.uv.x - t * 0.55;
+    let v = i.uv.y;
+    let wav = v * 9.0 + sin(u * 2.1 + v * 3.0) * 0.6 + vnoise(vec2f(u * 1.3, v * 2.0)) * 1.6;
+    let dash = smoothstep(0.35, 0.6, vnoise(vec2f(u * 0.9 + floor(wav) * 3.7, floor(wav))));
+    let ln = (1.0 - smoothstep(0.08, 0.16, abs(fract(wav) - 0.5))) * dash;
+    let deep = toLinear(vec3f(0.3, 0.46, 0.6));
+    let pale = toLinear(vec3f(0.86, 0.92, 0.93));
+    alb = mix(mix(deep, alb, 0.5), pale, ln * 0.85);
+    let edge = smoothstep(0.38, 0.5, abs(v - 0.5));
+    let foam = edge * smoothstep(0.4, 0.7, vnoise(vec2f(u * 4.0, v * 14.0)));
+    alb = mix(alb, pale, foam * 0.8 + f32(i.aux.z) / 255.0 * smoothstep(0.3, 0.75, vnoise(vec2f(u * 5.0, v * 9.0))));
+    wrap = 0.3;
+  } else if (mat == 2u) {
+    // The terminal: lines of code that scroll, a cursor, on dark glass that glows.
+    let uv = i.uv;
+    let rows = 6.0;
+    let y = uv.y * rows + g.misc.x;
+    let row = floor(y);
+    let fy = fract(y);
+    let ind = floor(hash21(vec2f(row, 1.0)) * 3.0) * 0.09;
+    let lenr = 0.25 + 0.6 * hash21(vec2f(row, 2.0));
+    let x = uv.x - 0.07 - ind;
+    let word = step(0.22, hash21(vec2f(floor(x * 14.0), row)));
+    var on = step(0.0, x) * step(x, lenr) * word * step(0.28, fy) * step(fy, 0.72);
+    // The line being typed grows; its cursor blinks.
+    let last = floor(g.misc.x + rows - 1.0);
+    let typed = g.misc.y * lenr;
+    if (row >= last) { on *= step(x, typed) * step(row, last); }
+    let cur = step(abs(x - typed - 0.02), 0.012) * step(0.2, fy) * step(fy, 0.8) * step(abs(row - last), 0.1) * step(0.5, fract(t * 1.6));
+    let hue = hash21(vec2f(row, floor(x * 26.0) * 0.0 + 4.0));
+    let ink = mix(vec3f(0.45, 1.0, 0.62), vec3f(1.0, 0.7, 0.3), step(0.74, hue));
+    let scan = 1.0;
+    let glass = vec3f(0.06, 0.05, 0.05);
+    alb = glass;
+    spare = 0.02;
+    emit = (ink * max(on, cur) * 1.5 + vec3f(0.02, 0.1, 0.06)) * scan * smoothstep(0.0, 0.04, min(min(uv.x, 1.0 - uv.x), min(uv.y, 1.0 - uv.y)));
+  } else if (mat == 3u) {
+    let k = litOf(i.aux.z);
+    // Coals breathe: a slow swell under the quick flutter (the fire and its embers; lamps only flutter).
+    let breath = select(1.0, 0.82 + 0.18 * sin(t * 1.9) + 0.1 * sin(t * 3.1 + i.wpos.x * 4.0), i.aux.z < 2u);
+    let fl = (0.85 + 0.15 * sin(t * 9.0 + f32(i.aux.z) * 2.1) * sin(t * 5.3 + f32(i.aux.z))) * breath;
+    emit = toLinear(vec3f(1.0, 0.62, 0.22)) * k * fl * 1.7;
+    alb = mix(alb, toLinear(vec3f(1.0, 0.8, 0.5)), k * 0.6);
+    if (i.aux.z == 0u) {
+      // The firebox's glass: the hot dark of the box behind the fire, red at the top and orange low, in flat bands.
+      // The flames are brighter than it at every height, so they read as light and never as a row of teeth.
+      let low = clamp((g.fire.y + 0.5 - i.wpos.y) / 0.9, 0.0, 1.0);
+      let band = floor(low * 4.0 + 0.3 * sin(i.wpos.x * 7.0 + t * 0.7)) / 4.0;
+      // (A low fire's glass is not half as bright as a blaze's: the box is hot either way.)
+      emit = mix(toLinear(vec3f(0.62, 0.15, 0.08)), toLinear(vec3f(0.93, 0.42, 0.14)), band) * pow(clamp(k, 0.0, 1.4), 0.55) * fl * 1.25 * gutter();
+      spare = 0.02;
+      alb = mix(alb, toLinear(vec3f(0.5, 0.14, 0.08)), k * 0.8);
+    }
+  } else if (mat == 4u) {
+    let tx = textureSampleLevel(atlas, atlasSamp, i.uv, 0.0);
+    alb = mix(alb, toLinear(tx.rgb), tx.a);
+  } else if (mat == 9u) {
+    let k = f32(i.aux.z) / 255.0;
+    emit = toLinear(vec3f(1.0, 0.7, 0.4)) * 0.35 * k;
+    wrap = 0.4;
+  } else if (mat == 11u) {
+    // Old iron: mottled, rust that runs down from seams and gathers low, moss on what faces the sky.
+    let k = f32(i.aux.z) / 255.0;
+    let s = vnoise(i.wpos.xy * 9.0 + i.wpos.z * 7.0);
+    let run = vnoise(vec2f((i.wpos.x + i.wpos.z) * 7.0, i.wpos.y * 1.1));
+    let rust = smoothstep(0.42, 0.7, run * 0.7 + s * 0.3 + k * 0.6 - 0.25);
+    alb *= 0.86 + 0.26 * s;
+    alb = mix(alb, toLinear(mix(vec3f(0.56, 0.31, 0.17), vec3f(0.71, 0.42, 0.2), s)), rust * 0.85);
+    let moss = smoothstep(0.5, 0.9, n.y) * smoothstep(0.4, 0.6, vnoise(i.wpos.xz * 2.3) + k * 0.4);
+    alb = mix(alb, toLinear(vec3f(0.3, 0.48, 0.25)), moss * 0.8);
+  } else if (mat == 12u) {
+    // A panel of small lamps: a grid, each on its own slow blink, a few red.
+    let cell = floor(i.uv * vec2f(f32(i.aux.z & 15u) + 2.0, f32(i.aux.z >> 4u) + 1.0));
+    let f = fract(i.uv * vec2f(f32(i.aux.z & 15u) + 2.0, f32(i.aux.z >> 4u) + 1.0));
+    let dot2 = step(abs(f.x - 0.5), 0.22) * step(abs(f.y - 0.5), 0.26);
+    let h = hash21(cell + 3.1);
+    let on = step(0.45, fract(h * 7.0 + floor(t * (0.5 + h)) * 0.37)) * (0.35 + 0.65 * litOf(15u));
+    let lamp = mix(mix(vec3f(1.0, 0.72, 0.25), vec3f(0.4, 1.0, 0.6), step(0.6, h)), vec3f(1.0, 0.25, 0.15), step(0.88, h));
+    alb = mix(alb, vec3f(0.03, 0.03, 0.04), dot2);
+    emit = lamp * dot2 * on * 1.3;
+  } else if (mat == 13u) {
+    let wl = waterLook(i.wpos, n);
+    alb = wl.alb;
+    emit = wl.emit;
+    wrap = 0.3;
+    water = 1.0;
+    spare = 0.34;
+  } else if (mat == 10u) {
+    let s = vnoise(i.wpos.xz * 14.0 + i.wpos.y * 9.0);
+    alb *= 0.88 + 0.24 * s;
+  }
+  // Rain on what faces the sky: first spots a few centimetres across, more until they join and the thing is dark
+  // and shining.
+  // (Stone, wood, iron and bare ground; not the crowns' masses, which are plain and high.)
+  var wetK = 0.0;
+  var sheen = vec3f(0.0);
+  if (g.wx.y > 0.004 && n.y > 0.55 && water < 0.5 && ((mat == 0u && i.wpos.y < 2.6) || mat == 5u || mat == 7u || mat == 8u || mat == 10u || mat == 11u || mat == 12u)) {
+    let spots = step(hash21(floor(i.wpos.xz * 21.0) + floor(i.wpos.y * 7.0)), g.wx.y * 1.7);
+    let wet = mix(spots, 1.0, smoothstep(0.4, 0.75, g.wx.y)) * smoothstep(0.55, 0.8, n.y);
+    wetK = wet;
+    alb *= mix(1.0, 0.5, wet);
+    // The sheen: the sky, and each lamp and fire where the eye would see it thrown back.
+    let r = reflect(g.camFwd.xyz, n);
+    sheen = g.skyCol.rgb * 0.07;
+    for (var k = 0u; k < 12u; k++) {
+      let L = g.lights[k];
+      let dl = L.pos.xyz - i.wpos;
+      let at = clamp(1.0 - dot(dl, dl) / (L.pos.w * L.pos.w * 1.6), 0.0, 1.0);
+      let sp = max(dot(r, normalize(dl)), 0.0);
+      sheen += L.col.rgb * at * at * (sp * sp * sp * sp * sp * sp) * 0.22;
+    }
+    emit += sheen * wet * step(0.5, vnoise(i.wpos.xz * vec2f(26.0, 7.0)) + 0.25 * g.wx.y);
+    // Under each warm light a long soft streak of it lies on the wet ground toward the eye (the wet-night
+    // reflection), broken into dashes; the pool's true mirror image is besides this.
+    if (n.y > 0.9) {
+      let toEye = -normalize(g.camFwd.xz);
+      for (var k = 0; k < 2; k++) {
+        let src = select(g.lights[6].pos.xyz, g.fire.xyz, k == 0);
+        let col = select(g.lights[6].col.rgb, g.lights[0].col.rgb, k == 0);
+        let dv = i.wpos.xz - src.xz;
+        let s = dot(dv, toEye);
+        let lat = dot(dv, vec2f(toEye.y, -toEye.x));
+        let sm = max(src.y - i.wpos.y, 0.1) * 1.22;
+        let w = 0.2 + 0.12 * max(s, 0.0);
+        let along = smoothstep(0.1 * sm, 0.8 * sm, s) * (1.0 - smoothstep(1.0 * sm, 2.6 * sm, s));
+        let dash = 0.45 + 0.55 * step(0.42, vnoise(vec2f(lat * 9.0, s * 26.0)));
+        emit += col * exp(-(lat * lat) / (w * w)) * along * dash * wet * 0.13;
+      }
+    }
+    // Drops bursting on it, where their streaks end: a flat burst of specks and a dark wet dot on stone and earth, a
+    // brighter, quicker spatter on iron and wood. (A speck is seen by the light there is: pale under the sky, gold by
+    // the fire, next to nothing in the dark.)
+    if (n.y > 0.9 && g.wx.x > 0.004) {
+      let hit = landing(i.wpos, select(1, 2, mat == 5u || mat == 11u || mat == 12u));
+      alb = mix(alb * (1.0 - 0.3 * hit.dark), vec3f(1.5), min(hit.speck, 1.0));
+      emit += g.skyCol.rgb * 0.5 * hit.speck;
+    }
+  } else if (g.wx.y > 0.004 && abs(n.y) < 0.35 && i.wpos.y < 3.2 && (mat == 0u || mat == 3u || mat == 4u || mat == 5u || mat == 2u)) {
+    // Water running down what stands upright (the cabinets, the terminal's glass, the firebox door): in thin
+    // columns, each with its own pace, a pale drop at the head of a dark wet trail. Which columns run follows the
+    // wet; how fast each runs never changes.
+    let along = dot(i.wpos.xz, vec2f(-n.z, n.x));
+    let cid = floor(along * 38.0) + floor(n.x * 2.0 + 0.5) * 57.0;
+    let h = hash11(cid * 1.31);
+    let on = step(h, 0.62 * g.wx.y);
+    let pace = 0.22 + 0.5 * hash11(cid * 2.7);
+    let gap = 1.3 + 1.8 * hash11(cid * 5.3);
+    let u = fract((i.wpos.y + t * pace) / gap + h * 9.0);
+    let trail = on * (1.0 - smoothstep(0.0, 0.45, u));
+    alb *= mix(1.0, 0.56, trail);
+    let head = on * step(u * gap, 0.07) * clamp(g.wx.x * 4.0, 0.25, 1.0);
+    // The wet face throws the lamps and the fire back, in the running columns most.
+    let r = reflect(g.camFwd.xyz, n);
+    var glint = g.skyCol.rgb * 0.5;
+    for (var k = 0u; k < 12u; k++) {
+      let L = g.lights[k];
+      let dl = L.pos.xyz - i.wpos;
+      let at = clamp(1.0 - dot(dl, dl) / (L.pos.w * L.pos.w * 1.6), 0.0, 1.0);
+      glint += L.col.rgb * at * at * (0.35 + 0.65 * pow(max(dot(r, normalize(dl)), 0.0), 4.0));
+    }
+    emit += glint * (head * 0.9 + trail * 0.06 * g.wx.y);
+  }
+  // The pad's hollows: water stands in them (two never dry; a shower fills the rest, each from its middle out).
+  let padY = i.wpos.y - g.gndCol.w;
+  // (A joint between two flagstones that the water covers: its walls are under water, dark, not pale stone.)
+  if (n.y < 0.5 && padY < 0.0 && padY > -0.25 && poolDeep(i.wpos.xz) > 0.0) { alb *= 0.3; }
+  if (n.y > 0.9 && padY < 0.02 && padY > -0.25) {
+    // A pool is a small body of water, not a sheet of mirror. Its edge follows the stones: each flagstone sits a
+    // little high or low and is chipped (slabLift), and the joints between them lie lower, so the water runs up
+    // them ahead of the pool and stays in them as it dries.
+    let pf = poolFill(i.wpos.xz);
+    let has = clamp(pf.y * 6.0, 0.0, 1.0);
+    let deep = pf.x + select(slabLift(i.wpos.xz), 0.2, padY < -0.02) * has;
+    // Round a pool the stone is dark with wet for a hand's width, rain or not.
+    if (deep <= 0.0 && abs(padY) < 0.02) { alb *= mix(0.62, 1.0, smoothstep(0.0, 0.14, -deep)); }
+    if (deep > 0.0) {
+      water = smoothstep(0.0, 0.012, deep);
+      let fade = g.wx2.w;
+      // How deep: the shallows at the edge show the wet stone and its joints with only a faint image on them; the
+      // image strengthens toward the deep middle, where the bottom is lost.
+      let depth = smoothstep(0.0, 0.55, deep);
+      let shallow = 1.0 - smoothstep(0.0, 0.3, deep);
+      // The bottom: the stone, silt lying in drifts on it, a few leaves sunk and gone dark.
+      var bed = alb * mix(1.0, 0.75, 1.0 - wetK);
+      bed = mix(bed, toLinear(vec3f(0.34, 0.28, 0.18)), 0.5 * smoothstep(0.5, 0.78, vnoise(i.wpos.xz * 3.1 + 11.0)));
+      bed *= 1.0 - 0.22 * step(0.74, hash21(floor(i.wpos.xz * 31.0) + 2.0));
+      let lc = floor(i.wpos.xz / 0.27);
+      let lh = hash21(lc + 5.5);
+      let lp = (fract(i.wpos.xz / 0.27) - 0.5 - (vec2f(hash21(lc + 1.1), hash21(lc + 2.2)) - 0.5) * 0.5) * 0.27;
+      let la = lh * 40.0;
+      let lq = vec2f(lp.x * cos(la) + lp.y * sin(la), -lp.x * sin(la) + lp.y * cos(la)) / vec2f(0.06, 0.028);
+      let sunkLeaf = step(dot(lq, lq), 1.0) * step(lh, 0.3);
+      bed = mix(bed, mix(toLinear(vec3f(0.3, 0.19, 0.1)), toLinear(vec3f(0.23, 0.27, 0.12)), step(0.14, lh)), sunkLeaf * 0.85);
+      // The water's own colour: clear, a cool dark tea that deepens with the depth; darker at night, so what gives
+      // light glows in it.
+      let dayK = mix(0.55, 1.0, clamp(dot(g.skyCol.rgb, vec3f(0.33)) * 3.2 - 0.3, 0.0, 1.0));
+      let under = bed * mix(vec3f(0.74, 0.76, 0.7), vec3f(0.13, 0.18, 0.17), depth) * dayK;
+      // A leaf or a petal afloat: one to a stretch of water, drifting a hand's width about its place and turning slowly.
+      let fc = floor(i.wpos.xz / 0.95);
+      let fh = hash21(fc + 8.8);
+      let fo = (fc + 0.5 + 0.2 * vec2f(sin(t * 0.11 + fh * 30.0), cos(t * 0.083 + fh * 17.0))) * 0.95;
+      let fa = fh * 20.0 + t * 0.14 * (fh * 4.0 - 1.0);
+      let fd = i.wpos.xz - fo;
+      let fq = vec2f(fd.x * cos(fa) + fd.y * sin(fa), -fd.x * sin(fa) + fd.y * cos(fa)) / vec2f(0.085, 0.045);
+      let afloat = step(dot(fq, fq), 1.0) * step(fh, 0.5) * step(0.07, deep);
+      let leafCol = mix(mix(toLinear(vec3f(0.78, 0.6, 0.22)), toLinear(vec3f(0.62, 0.3, 0.14)), step(0.2, fh)), toLinear(vec3f(0.92, 0.62, 0.66)), step(0.38, fh));
+      // The thin bright line where the water climbs the stone: only on the side that faces the light.
+      var rim = 0.0;
+      if (deep < 0.05) {
+        let grad = vec2f(poolDeep(i.wpos.xz + vec2f(0.05, 0.0)) - pf.x, poolDeep(i.wpos.xz + vec2f(0.0, 0.05)) - pf.x);
+        let facing = smoothstep(0.05, 0.6, dot(normalize(grad + vec2f(1e-5)), normalize(g.sunDir.xz + vec2f(1e-5))));
+        rim = (1.0 - smoothstep(0.008, 0.045, deep)) * step(0.0005, deep) * facing;
+      }
+      // How much of the pixel is what the water throws back. With a mirror image (g.wx2.w, eased in as the stone
+      // gets wet) compose lays it in; without one (fair weather, a phone) it is the sky alone, laid in here.
+      let mir = mix(0.16, 0.96, depth) * (1.0 - rim) * (1.0 - afloat);
+      // (Where the water mirrors the scene, compose draws the drops' rings and crowns over the mirror image.)
+      var hit: Hit;
+      hit.speck = 0.0; hit.dark = 0.0; hit.ring = 0.0;
+      if (fade < 0.99) { hit = landing(vec3f(i.wpos.x, g.gndCol.w, i.wpos.z), 0); }
+      let ring = hit.ring * (1.0 - afloat);
+      let wl = waterLook(i.wpos, n);
+      alb = mix(mix(under * (1.0 - mir * (1.0 - fade)), leafCol, afloat), vec3f(1.5), min(hit.speck, 1.0) * (1.0 - fade));
+      // (With no image of what stands over it, most of the water is taken to mirror the dark of the trees: the sky
+      // shows in it only in soft-edged reaches.)
+      let open = mix(0.28, 1.0, smoothstep(0.3, 0.75, vnoise(i.wpos.xz * 1.1 + 5.0)));
+      emit = emit * fade + wl.emit * 0.1 * mir + skyInWater(i.wpos.xz) * open * mir * (1.0 - fade)
+        + (g.skyCol.rgb * 0.9 + vec3f(0.04)) * ring * (1.0 - fade)
+        + (g.skyCol.rgb * 1.2 + g.sunCol.rgb * 0.45 + vec3f(0.05) + sheen * 2.0) * rim;
+      wrap = mix(0.3, wrap, fade);
+      spare = mix(0.34 * step(0.5, water), 0.22 + 0.26 * mir * fade, step(0.001, fade));
+    } else if (g.wx2.w > 0.001 && wetK > 0.0 && abs(padY) < 0.02) {
+      // Wet stone that is not under water: a faint, smeared mirror image for its sheen (compose).
+      spare = 0.06 + 0.12 * wetK;
+      alb *= mix(1.0, 0.8, wetK);
+    } else if (padY < -0.02 && g.wx.y > 0.2) {
+      // Between the flagstones the water runs to the nearest hollow: glints going that way, while it rains and
+      // for as long as the hollows are still filling.
+      let run = runTo(i.wpos.xz);
+      let ph = dot(i.wpos.xz, run.xy) * 5.0 - t * 1.1 + hash21(floor(i.wpos.xz * 3.0)) * 6.0;
+      let flow = clamp(g.wx.x * 2.5 + 0.4 * g.wx.y, 0.0, 1.0) * (0.3 + 0.7 * run.z);
+      alb *= 0.6;
+      emit += (g.skyCol.rgb * 0.9 + vec3f(0.05)) * step(0.8, fract(ph)) * flow;
+    }
+  }
+  // The puddle on the trodden way is mud: opaque brown water that mirrors nothing, only a pale sheen of sky that
+  // moves on it and the rings of drops; round it a soft dark rim of wet earth. (It is what makes the stone pools clear.)
+  if (mat == 7u && i.wpos.z > 3.3) {
+    let md = mudDeep(i.wpos.xz);
+    if (md > 0.0) {
+      let inK = smoothstep(0.0, 0.05, md);
+      let sheenK = smoothstep(0.5, 0.62, vnoise(i.wpos.xz * vec2f(5.0, 2.2) + vec2f(t * 0.05, 3.0)) + 0.25 * smoothstep(0.0, 0.5, md));
+      let hit = landing(i.wpos, 0);
+      let ring = hit.ring;
+      n = normalize(mix(n, vec3f(0.0, 1.0, 0.0), inK));
+      alb = mix(alb * 0.5, mix(toLinear(vec3f(0.3, 0.21, 0.13)), toLinear(vec3f(0.47, 0.36, 0.22)), smoothstep(0.0, 0.5, md)), inK);
+      alb = mix(alb * (1.0 - 0.35 * hit.dark), vec3f(1.2), min(hit.speck, 1.0) * inK);
+      emit = emit * (1.0 - inK) + (g.skyCol.rgb * (0.03 + 0.13 * sheenK) + (g.skyCol.rgb * 0.4 + vec3f(0.03)) * ring) * inK;
+      wrap = 0.3;
+    } else {
+      alb *= mix(0.5, 1.0, smoothstep(0.0, 0.22, -md));
+    }
+  }
+  // Water takes little of the light that falls on it: what it shows is what it mirrors.
+  let c = lightOn(alb, n, i.wpos, bake, wrap) + emit;
+  var o: FOut;
+  o.col = vec4f(encode(c), 1.0);
+  // The spare mark: 0 a solid; 0.02 glass that glows (the firebox door, the terminal's screen: rain is not drawn across it); 0.06 to 0.18 wet flagstone (how wet); 0.22 to 0.48 standing water (how much of it is
+  // mirror); 1 plants.
+  o.mark = markOf(n, i.aux.w, spare);
+  return o;
+}
+
+struct POut {
+  @builtin(position) clip: vec4f,
+  @location(0) wpos: vec3f,
+  @location(1) nrm: vec3f,
+  @location(2) col: vec4f,
+  @location(3) tip: f32,
+  @location(4) load: f32,
+};
+@vertex fn plantV(@location(0) v: vec4f, @location(1) i0: vec4f, @location(2) i1: vec4f, @location(3) i2: vec4f) -> POut {
+  let p = plant(v, i0, i1, i2, 1.0);
+  var o: POut;
+  o.wpos = p.pos;
+  o.nrm = p.nrm;
+  o.col = vec4f(i2.rgb * (1.0 + select(0.0, 0.3 * gustAt(i0.xyz) * v.w, i1.w < 0.5)), i1.w);
+  o.tip = p.tip;
+  o.load = p.load;
+  o.clip = clipOf(p.pos);
+  return o;
+}
+@fragment fn plantF(i: POut, @builtin(front_facing) front: bool) -> FOut {
+  if (sunk(i.wpos)) { discard; }
+  var n = normalize(i.nrm);
+  if (i.col.a > 0.5) {
+    // A leaf is lit from either side, and mostly as the canopy it belongs to: lean its normal up. Its side turns
+    // over smoothly as it tips past the sun (a hard turn made a leaf blink when it nodded or the sun moved).
+    n = normalize(n * clamp(dot(n, g.sunDir.xyz) * 5.0, -1.0, 1.0) + vec3f(0.0, 0.9, 0.0));
+  }
+  var alb = toLinear(i.col.rgb);
+  // Rooted things are darker at the root, where the others shade them.
+  let root = select(1.0, 0.55 + 0.45 * smoothstep(0.0, 0.7, i.tip), i.col.a < 0.5);
+  alb *= root;
+  // A leaf carrying water is darker, and the water gathers pale at its tip before it lets go.
+  alb *= mix(1.0, 0.7, i.load);
+  var c = lightOn(alb, n, i.wpos, mix(0.75, 1.0, i.tip), 0.35);
+  c += (g.skyCol.rgb * 0.25 + vec3f(0.015)) * step(0.9, i.load) * step(0.88, i.tip) * step(0.5, i.col.a);
+  var o: FOut;
+  o.col = vec4f(encode(c), 1.0);
+  o.mark = markOf(n, 0u, 1.0);
+  return o;
+}
+
+// ---- cards: the flat fire ----
+struct CIn {
+  @location(0) corner: vec2f,
+  @location(1) i0: vec4f,   // position, size
+  @location(2) i1: vec4f,   // kind, phase, lit index, aspect
+  @location(3) i2: vec4f,   // colour, strength
+};
+struct COut {
+  @builtin(position) clip: vec4f,
+  @location(0) uv: vec2f,
+  @location(1) @interpolate(flat) k: vec4f,
+  @location(2) @interpolate(flat) col: vec4f,
+  // For the hearth's fire: where the eye's line through this point meets the firebox door's glass (xy) and the
+  // plane of its ring's inner lip (zw), from the door's middle, metres. The fire is cut to what shows through both.
+  @location(3) hole: vec4f,
+};
+@vertex fn cardV(v: CIn) -> COut {
+  var o: COut;
+  let lit = litCard(u32(v.i1.z));
+  var size = v.i0.w;
+  var pos = v.i0.xyz;
+  let t = g.sunDir.w;
+  if (v.i1.x < 0.5) { size *= lit; }
+  if (v.i1.x > 0.5 && v.i1.x < 1.5) {
+    // A spark or firefly: wanders, and winks.
+    let a = t * 0.6 + v.i1.y * 40.0;
+    pos += vec3f(sin(a * 1.3), sin(a * 0.9 + 1.0) * 0.6, cos(a * 1.1)) * 0.25 * v.i2.w;
+    size *= (0.55 + 0.45 * sin(t * 2.3 + v.i1.y * 17.0)) * max(lit, v.i1.w);
+  }
+  if (v.i1.x > 1.5 && v.i1.x < 2.5) {
+    // Steam: rises and widens over its life, again and again.
+    // With i1.w set it is smoke: it climbs that many times higher, leans with the wind, and needs its fire.
+    let u = fract(t * 0.22 + v.i1.y);
+    let rise = 0.9 + v.i1.w * 0.9;
+    pos += vec3f(sin(u * 5.0 + v.i1.y * 9.0) * 0.08 + g.wind.x * u * u * v.i1.w * 0.5, u * rise, g.wind.y * u * u * v.i1.w * 0.5);
+    size *= (0.5 + u) * sin(u * 3.14159) * select(1.0, clamp(lit, 0.0, 1.0), v.i1.w > 0.5);
+  }
+  if (v.i1.x > 2.5 && v.i1.x < 3.5) {
+    // An ember: rises from its fire and dies, only while that fire burns.
+    // Thrown up and out, slowed, carried off by the wind, and gone dark before it lands.
+    let life = 1.6 + 1.4 * hash11(v.i1.y * 3.0);
+    let u = fract(t / life + v.i1.y * 7.0);
+    let a = v.i1.y * 50.0 + floor(t / life + v.i1.y * 7.0) * 2.4;
+    let s = u * life;
+    let out = 0.25 + 0.6 * hash11(a);
+    pos += vec3f(sin(a) * out * s + g.wind.x * s * s * 0.25, (1.9 + 1.2 * hash11(a + 1.0)) * s - 0.75 * s * s, cos(a) * out * s + g.wind.y * s * s * 0.25);
+    size *= lit * (1.0 - u * u) * step(0.02, u) * (0.75 + 0.25 * sin(t * 23.0 + a));
+  }
+  var flap = 1.0;
+  var prog = v.i1.y;
+  var flat = 0.0;
+  if (v.i1.x > 8.5) {
+    // A petal (or a leaf) knocked down by the rain: it comes down as the fallen count passes its number, then lies
+    // where it fell, stuck to the wet stone. On standing water it floats: it drifts with the wind and circles slowly.
+    let mine = hash11(v.i1.y * 4.1);
+    let down = clamp((lit - mine) / 0.03, 0.0, 1.0);
+    let fl = smoothstep(0.0, 0.03, poolDeep(pos.xz));
+    let a = t * 0.33 + v.i1.y * 40.0;
+    pos += vec3f(cos(a), 0.0, sin(a)) * 0.07 * fl + vec3f(g.wind.x, 0.0, g.wind.y) * 0.06 * sin(t * 0.21 + v.i1.y * 9.0) * fl;
+    pos += vec3f(sin(down * 9.0 + v.i1.y * 20.0) * 0.25, 1.6, cos(down * 7.0 + v.i1.y * 13.0) * 0.25) * (1.0 - down) * (1.0 - down);
+    size *= step(0.001, down);
+    flat = 1.0;
+    prog = v.i1.y * 40.0 + t * 0.2 * fl;
+  } else if (v.i1.x > 6.5) {
+    // A drip (7) and the splash where it lands (8). A drip hangs, lets go, falls i1.w metres and is gone. One let
+    // go by a leaf (i2.w 1 and up: 1 plus how open the leaf is) goes when that leaf dumps its water, on the leaf's
+    // own clock; one off an edge gathers and goes on its own.
+    var since = 0.0;
+    var on = lit;
+    if (v.i2.w > 0.5) {
+      let ld = leafLoad(v.i1.y, v.i2.w - 1.0);
+      since = ld.z;
+      on = ld.w;
+    } else {
+      let u = fract(t * (0.35 + 0.3 * hash11(v.i1.y * 5.0)) + v.i1.y * 9.0);
+      since = (u - 0.45) * 1.6;
+      on = lit * smoothstep(0.0, 0.4, u);
+    }
+    let fall = 4.9 * max(since, 0.0) * max(since, 0.0);
+    if (v.i1.x > 7.5) {
+      prog = (since - sqrt(v.i1.w / 4.9)) / 0.32;
+      size *= on * step(0.0, prog) * step(prog, 1.0);
+    } else {
+      pos.y -= min(fall, v.i1.w);
+      size *= on * step(fall, v.i1.w);
+      flap = 0.5;
+    }
+  } else if (v.i1.x > 5.5) {
+    // A leaf torn loose when a gust front reaches its branch: it rides the wind down and is gone.
+    let dir = g.wind.xy;
+    let along = dot(pos.xz, dir) + v.i1.y * 3.0;
+    let u = 1.0 - fract((along - t * 2.7) / 19.0 + 0.5);
+    let s = u * 7.0;
+    let go = step(s, 3.2) * step(0.05, s);
+    pos += vec3f(dir.x * s * 2.4 + sin(s * 5.0 + v.i1.y * 20.0) * 0.25, -0.5 * s * s - 0.3 * s + 0.2 * sin(s * 7.0 + v.i1.y * 9.0), dir.y * s * 2.4 + cos(s * 4.0 + v.i1.y * 13.0) * 0.25);
+    flap = 0.3 + 0.7 * abs(sin(s * 9.0 + v.i1.y * 31.0));
+    size *= go * (1.0 - s / 3.2);
+  } else if (v.i1.x > 4.5) {
+    // A butterfly: loops about its place, wings beating.
+    let a = t * 0.5 + v.i1.y * 40.0;
+    pos += vec3f(sin(a * 1.3) * 1.3 + sin(a * 3.1) * 0.3, sin(a * 2.3) * 0.35 + 0.1 * sin(t * 6.0 + v.i1.y * 9.0), cos(a * 0.9) * 1.1 + cos(a * 2.7) * 0.3) * v.i2.w;
+    flap = 0.25 + 0.75 * abs(sin(t * 11.0 + v.i1.y * 31.0));
+    size *= max(lit, v.i1.w);
+  }
+  // A card faces the eye. In the mirror image the eye is the one under the water looking up: the card faces that
+  // one, and so comes out upside down, as a mirrored flame should.
+  var upv = g.camUp.xyz;
+  var fw = g.camFwd.xyz;
+  if (g.fire.w > 0.5) { upv = vec3f(-upv.x, upv.y, -upv.z); fw = vec3f(fw.x, -fw.y, fw.z); }
+  var w = pos + g.camRight.xyz * v.corner.x * size * flap + upv * (v.corner.y + select(0.0, 0.86, v.i1.x < 0.5)) * size;
+  if (flat > 0.5) {
+    // (Lying on the ground, turned its own way.)
+    let ca = cos(prog); let sa = sin(prog);
+    w = pos + (vec3f(ca, 0.0, sa) * v.corner.x + vec3f(-sa, 0.0, ca) * v.corner.y * 0.62) * size;
+  }
+  o.clip = clipOf(w - fw * select(0.0, 0.25, v.i1.x < 0.5));
+  // (Nothing that flies or falls crosses the quiet side.)
+  if (flat < 0.5 && quietAt(pos) > 0.5) { o.clip = vec4f(2.0, 2.0, 2.0, 1.0); }
+  // (world.ts: the glass is 0.15 m behind PLACES.door and 0.12 m above it, the lip 0.07 m in front of the glass.)
+  let glass = g.fire.xyz + vec3f(0.0, 0.12, -0.15);
+  let toGlass = w + fw * ((glass.z - w.z) / fw.z);
+  let toLip = w + fw * ((glass.z + 0.07 - w.z) / fw.z);
+  o.hole = vec4f(toGlass.xy - glass.xy, toLip.xy - glass.xy);
+  o.uv = v.corner;
+  // (A splash carries how far through it is, and whether it is on water: slot 20.)
+  o.k = vec4f(v.i1.x, prog, lit, select(select(v.i1.w, f32(u32(v.i1.z) == 20u), v.i1.x > 7.5), v.i1.w + 10.0 * v.i2.w, v.i1.x < 0.5));
+  o.col = v.i2;
+  return o;
+}
+
+// A claw: a tapered arc, round at its root and sharp at its tip. The distance to it.
+fn claw(p: vec2f, c: vec2f, r: f32, a0: f32, sweep: f32, w0: f32) -> f32 {
+  let q = p - c;
+  let sg = sign(sweep);
+  let span = abs(sweep);
+  var a = (atan2(q.y, q.x) - a0) * sg;
+  let slack = (6.2831853 - span) * 0.5;
+  a = a - 6.2831853 * floor((a + slack) / 6.2831853);
+  let tc = clamp(a / span, 0.0, 1.0);
+  let ang = a0 + sweep * tc;
+  let on = c + r * vec2f(cos(ang), sin(ang));
+  return length(p - on) - w0 * pow(1.0 - tc, 0.75);
+}
+// One flame, drawn the way a woodblock print draws fire: hooked tongues round a body. uv in -1..1, root at the bottom.
+fn flame(uv: vec2f, phase: f32, big: f32) -> f32 {
+  let t = g.sunDir.w;
+  // The whole flame leans and licks: more the higher up it is.
+  let hgt = uv.y * 0.5 + 0.5;
+  let p = vec2f(uv.x + (sin(t * 9.0 + uv.y * 4.0 + phase * 20.0) * 0.1 + sin(t * 5.3 + phase * 9.0) * 0.08) * hgt, uv.y * (1.0 + 0.1 * sin(t * 11.0 + phase * 13.0)) + 0.06 * sin(t * 7.0 + phase * 5.0) * hgt);
+  let f1 = sin(t * 6.1 + phase * 6.0) * 2.2;
+  let f2 = sin(t * 8.3 + phase * 11.0) * 2.2;
+  let f3 = sin(t * 4.9 + phase * 3.0) * 2.2;
+  // The body: a fat drop.
+  var d = length((p - vec2f(0.0, -0.42)) * vec2f(1.0, 0.9)) - 0.5;
+  // The great tongue: up the middle, hooking to the right like a breaking crest.
+  d = min(d, claw(p, vec2f(0.5 + 0.04 * f1, -0.3), 0.62, 3.14159, -1.9 - 0.12 * f1, 0.34));
+  // Left tongues hook left, the right one hooks right, each on its own beat.
+  d = min(d, claw(p, vec2f(-0.78, -0.42 + 0.03 * f2), 0.5, 0.0, 1.75 + 0.14 * f2, 0.27));
+  d = min(d, claw(p, vec2f(-0.3, -0.1), 0.42 + 0.03 * f3, 0.2, 1.6 + 0.16 * f3, 0.2));
+  d = min(d, claw(p, vec2f(0.86, -0.55), 0.52, 3.14159, -1.35 - 0.16 * f2, 0.24));
+  if (big > 0.5) {
+    d = min(d, claw(p, vec2f(0.12, 0.3 + 0.03 * f3), 0.3, 3.3, -2.3 - 0.2 * f3, 0.15));
+    d = min(d, claw(p, vec2f(-0.62, 0.02), 0.26, 6.0, 2.2 + 0.2 * f1, 0.12));
+  }
+  return d;
+}
+
+// One tongue of a hearth fire: tall, narrow, pointed, leaning as it climbs, its height on its own beat. No body, no
+// hooks: a row of these can never draw a round thing with marks in it. x: how far outside its edge (below 0 inside),
+// y: how far up it this is, 0 at the foot and 1 at the tip.
+fn tongue(uv: vec2f, phase: f32) -> vec2f {
+  let t = g.sunDir.w;
+  let h = uv.y * 0.5 + 0.5;
+  let top = 0.74 + 0.17 * sin(t * 5.1 + phase * 37.0) + 0.08 * sin(t * 8.7 + phase * 11.0);
+  let u = h / top;
+  let x = uv.x + (0.2 * sin(t * 6.3 + phase * 20.0 - u * 2.6) + 0.08 * sin(t * 10.1 + phase * 9.0 - u * 4.5)) * u * u;
+  let wide = 0.36 * pow(max(1.0 - u, 0.0), 0.75) * (0.7 + 0.3 * smoothstep(0.0, 0.22, u));
+  return vec2f(select(abs(x) - wide, 1.0, u >= 1.0), u);
+}
+@fragment fn cardF(i: COut) -> FOut {
+  var o: FOut;
+  let kind = i.k.x;
+  let t = g.sunDir.w;
+  if (kind < 0.5 && i.k.w - floor(i.k.w / 10.0 + 0.5) * 10.0 > 2.5) {
+    // The hearth's fire (k.w 3 a tongue, 4 the bed of coals it stands in; plus ten times its place: 0 behind, 1, 2 in
+    // front). Flat colour by height, hottest at the foot, no line and no core: nothing in it is round or paired.
+    let tier = floor(i.k.w / 10.0 + 0.5);
+    let verm = vec3f(0.84, 0.25, 0.11);
+    let ember = vec3f(0.93, 0.48, 0.17);
+    let yel = vec3f(0.965, 0.77, 0.35);
+    let cream = vec3f(0.99, 0.93, 0.72);
+    var c = verm;
+    // It burns behind the door's glass: nothing of it shows outside the opening, at any frame.
+    if (length(i.hole.xy) > 0.55 || length(i.hole.zw) > 0.55) { discard; }
+    if (i.k.w - tier * 10.0 > 3.5) {
+      // The bed: one low wide glow right across the foot, its top edge licking.
+      let top = 0.1 + 0.3 * sin(i.uv.x * 5.0 + t * 4.3 + i.k.y * 20.0) + 0.2 * sin(i.uv.x * 11.0 - t * 6.1 + i.k.y * 7.0);
+      if (i.uv.y > top) { discard; }
+      c = mix(cream, vec3f(1.0, 0.98, 0.86), step(i.uv.y, top - 0.55));
+    } else {
+      let d = tongue(i.uv, i.k.y);
+      if (d.x > 0.0) { discard; }
+      let lick = 0.04 * sin(t * 9.0 + i.k.y * 30.0);
+      // Behind: red with an orange foot. In front: yellow with a pale foot. The brightest is the bed, below them all.
+      var c0 = ember; var c1 = yel; var c2 = cream;
+      if (tier < 0.5) { c0 = verm; c1 = ember; c2 = ember; }
+      if (tier > 1.5) { c0 = yel; c1 = cream; c2 = cream; }
+      c = mix(c0, c1, step(d.y + lick, 0.5) * step(d.x + 0.07 + 0.12 * d.y, 0.0));
+      c = mix(c, c2, step(d.y + lick, 0.22) * step(d.x + 0.12 + 0.3 * d.y, 0.0));
+    }
+    o.col = vec4f(c, 1.0);
+    o.mark = vec4f(0.5, 0.5, 1.0, 0.0);
+    return o;
+  }
+  if (kind < 0.5) {
+    // k.w: 1 a small flame, 2 a big one; plus ten times its place in a layered fire (0 the dark one behind, 1 the
+    // body, 2 the bright heart in front).
+    let tier = floor(i.k.w / 10.0 + 0.5);
+    let big = i.k.w - tier * 10.0 - 1.0;
+    let d = flame(i.uv, i.k.y, big);
+    if (d > 0.0) { discard; }
+    let ink = vec3f(0.114, 0.102, 0.086);
+    let verm = vec3f(0.84, 0.25, 0.11);
+    let ember = vec3f(0.93, 0.48, 0.17);
+    let yel = vec3f(0.965, 0.77, 0.35);
+    // Bands cut inward from the edge, the inner ones pulled down toward the root, as nested tongues.
+    let pull = (i.uv.y + 1.0) * 0.5;
+    let deep = vec3f(0.52, 0.12, 0.1);
+    let cream = vec3f(0.99, 0.93, 0.72);
+    var c0 = verm; var c1 = ember; var c2 = yel;
+    if (tier < 0.5) { c0 = deep; c1 = verm; c2 = verm; }
+    if (tier > 1.5) { c0 = ember; c1 = yel; c2 = cream; }
+    var c = c0;
+    // A plain flame: hotter toward its foot, in flat steps, no round core.
+    let lick = 0.05 * sin(t * 10.0 + i.uv.x * 9.0 + i.k.y * 30.0);
+    c = mix(c, c1, step(d + 0.1 + 0.12 * pull + lick, 0.0));
+    c = mix(c, c2, step(d + 0.2 + 0.5 * pull + lick, 0.0) * step(i.uv.y, 0.15));
+    // Only the body is drawn with a line round it: the flames behind and in front are loose colour.
+    let w = select(0.0, 0.035, tier > 0.5 && tier < 1.5);
+    c = mix(c, ink, step(-w, d) * step(0.001, w));
+    o.col = vec4f(c, 1.0);
+    o.mark = vec4f(0.5, 0.5, 1.0, 0.0);
+    return o;
+  }
+  let r = length(i.uv);
+  if (kind > 8.5) {
+    if (r > 1.0) { discard; }
+    o.col = vec4f(i.col.rgb, 1.0);
+    o.mark = vec4f(0.5, 0.5, 1.0, 0.0);
+    return o;
+  }
+  if (kind > 7.5) {
+    let a = i.k.y;
+    if (i.k.w > 0.5) {
+      // On water: a ring that widens.
+      if (abs(length(i.uv * vec2f(1.0, 2.0)) - a * 0.9) > 0.15) { discard; }
+    } else {
+      // On something hard: a crown. One drop straight up, two thrown out to the sides, and down again.
+      let h = 4.0 * a * (1.0 - a);
+      let side = length(vec2f(abs(i.uv.x), i.uv.y) - vec2f(a * 0.8, h * 0.7 - 0.6));
+      let mid = length(i.uv - vec2f(0.0, h - 0.6));
+      if (min(side, mid) > 0.22) { discard; }
+    }
+    o.col = vec4f(i.col.rgb, 1.0);
+    o.mark = vec4f(0.5, 0.5, 1.0, 0.0);
+    return o;
+  }
+  if (kind > 6.5) {
+    o.col = vec4f(i.col.rgb, 1.0);
+    o.mark = vec4f(0.5, 0.5, 1.0, 0.0);
+    return o;
+  }
+  if (kind > 5.5) {
+    if (abs(i.uv.x) * 1.7 + abs(i.uv.y) > 0.9) { discard; }
+    o.col = vec4f(i.col.rgb, 1.0);
+    o.mark = vec4f(0.5, 0.5, 1.0, 0.0);
+    return o;
+  }
+  if (kind > 4.5) {
+    // A butterfly: two wings and a dark body between them.
+    let q = vec2f(abs(i.uv.x) - 0.5, i.uv.y - 0.25 * abs(i.uv.x));
+    if (length(q) > 0.5) { discard; }
+    o.col = vec4f(mix(i.col.rgb, vec3f(0.12, 0.11, 0.16), step(abs(i.uv.x), 0.16)), 1.0);
+    o.mark = vec4f(0.5, 0.5, 1.0, 0.0);
+    return o;
+  }
+  if (kind < 1.5 || kind > 2.5) {
+    if (r > 0.62) { discard; }
+    let core = step(r, 0.34);
+    o.col = vec4f(mix(i.col.rgb, vec3f(1.0, 0.93, 0.7), core), 1.0);
+    o.mark = vec4f(0.5, 0.5, 1.0, 0.0);
+    return o;
+  }
+  // Steam: a small pale puff.
+  if (r > 0.6) { discard; }
+  o.col = vec4f(i.col.rgb, 1.0);
+  o.mark = vec4f(0.5, 0.5, 1.0, 0.0);
+  return o;
+}
+`;
+
+const FULL = /* wgsl */ `
+struct FV { @builtin(position) pos: vec4f, @location(0) uv: vec2f };
+@vertex fn fullV(@builtin(vertex_index) i: u32) -> FV {
+  var o: FV;
+  let p = vec2f(f32((i << 1u) & 2u), f32(i & 2u));
+  o.pos = vec4f(p * 2.0 - 1.0, 0.0, 1.0);
+  o.uv = vec2f(p.x, 1.0 - p.y);
+  return o;
+}
+`;
+
+/**
+ * The palette every pixel of the picture is drawn from: ramps that shift hue as they darken (greens to teal, rust to
+ * plum, iron to indigo), the beige of old computer plastic, and the fire.
+ */
+export const PALETTE = [
+	'#14121a', '#1f1d2b', '#2a2a3a',
+	'#16302b', '#1f4634', '#2d5e3a', '#3f7a3f', '#5c9440', '#82ad45', '#a9c452', '#d3dc7a',
+	'#23474a', '#356860', '#4f8a6c', '#7bb08a', '#a9d0a4',
+	'#2f1e22', '#4a2a26', '#6b3a2a', '#8f4f2b', '#b56b32', '#d48a45',
+	'#232838', '#343c4f', '#4a566b', '#66758a', '#8a99a8', '#b3bfc4',
+	'#4c4a4a', '#6e6a62', '#8f8a7c', '#b1ab97', '#d0c9b0',
+	'#7d6e58', '#a8977a', '#c9b994', '#e2d6b3', '#f3ecd2',
+	'#7a1f1a', '#b3321d', '#d6401c', '#ee7a2b', '#f6a53a', '#f6c55a', '#fbe59a', '#fff6d8',
+	'#1b3a34', '#2f7d5c', '#6fe0a0',
+	'#2b4a6b', '#4f7fa3', '#8fc0d0',
+	'#c85a8a', '#e8d94a', '#e9e4f0',
+	'#5a5a28', '#7a7a2c', '#a39234', '#c9ab45',
+	'#3a2a40', '#5a3a4a',
+];
+const palWgsl = PALETTE.map((h) => {
+	const n = parseInt(h.slice(1), 16);
+	return `vec3f(${((n >> 16) / 255).toFixed(4)}, ${(((n >> 8) & 255) / 255).toFixed(4)}, ${((n & 255) / 255).toFixed(4)})`;
+}).join(', ');
+
+/**
+ * Turns the drawn scene into pixel art, one art pixel at a time: an outline where a thing ends against something
+ * behind it or meets another part, a highlight on lit creases, haze with distance, then the nearest palette colour
+ * after a 4x4 ordered dither.
+ */
+export const COMPOSE = /* wgsl */ `
+${COMMON}
+${FULL}
+@group(1) @binding(0) var colT: texture_2d<f32>;
+@group(1) @binding(1) var markT: texture_2d<f32>;
+@group(1) @binding(2) var depthT: texture_depth_2d;
+// The scene as standing water mirrors it (alpha 0 where it mirrors the open sky).
+@group(1) @binding(3) var mirT: texture_2d<f32>;
+
+const NPAL = ${PALETTE.length};
+const PAL = array<vec3f, NPAL>(${palWgsl});
+const BAYER = array<f32, 16>(0.0, 8.0, 2.0, 10.0, 12.0, 4.0, 14.0, 6.0, 3.0, 11.0, 1.0, 9.0, 15.0, 7.0, 13.0, 5.0);
+
+fn dAt(p: vec2i) -> f32 { return textureLoad(depthT, p, 0); }
+fn nearestPal(c: vec3f) -> vec3f {
+  var pal = PAL;
+  var best = pal[0];
+  var bd = 1e9;
+  for (var k = 0; k < NPAL; k++) {
+    let e = (pal[k] - c) * vec3f(0.55, 0.77, 0.4);
+    // Lightness counts for more than hue: a ramp should step in value first.
+    let l = dot(pal[k] - c, vec3f(0.299, 0.587, 0.114));
+    let dd = dot(e, e) + l * l * 1.4;
+    if (dd < bd) { bd = dd; best = pal[k]; }
+  }
+  return best;
+}
+
+// Where in the world an art pixel's surface is: the camera is orthographic, so it is the pixel's place on the picture
+// plane pushed back by its depth.
+fn worldAt(px: vec2i, size: vec2i, zc: f32) -> vec3f {
+  let s = (vec2f(px) + 0.5 - vec2f(size) * 0.5) * g.camRight.w;
+  return g.camPos.xyz + g.camRight.xyz * s.x - g.camUp.xyz * s.y + g.camFwd.xyz * zc;
+}
+// What disturbs standing water at a place: rings where raindrops fall (as many as the rain gives) and where something
+// has stepped in. xy: which way and how far it pushes the mirror image, in art pixels; z: the bright crest of a ring.
+fn ripple(p: vec2f) -> vec4f {
+  let t = g.sunDir.w;
+  let hit = landing(vec3f(p.x, g.gndCol.w, p.y), 0);
+  var push = hit.push;
+  var crest = hit.ring;
+  var speck = hit.speck - hit.dark;
+  let mpp = g.camRight.w;
+  let eyeH = -normalize(g.camFwd.xz);
+  for (var k = 0; k < 6; k++) {
+    let r = g.rings[k];
+    let age = t - r.z;
+    if (r.w <= 0.0 || age < 0.0 || age > 2.2) { continue; }
+    let dv = p - r.xy;
+    let dd = length(dv);
+    let fade = r.w * (1.0 - age / 2.2);
+    // A foot coming down in water throws it up on both sides: a few pixels out and up, then farther and gone.
+    if (age < 0.2 && r.w > 0.3) {
+      let sx = abs(round(dot(dv, g.camRight.xz) / mpp));
+      let sy = round(dot(dv, eyeH) * g.camFwd.y / mpp);
+      if (age < 0.09) { if ((sx == 2.0 && sy == 0.0) || (sx == 3.0 && sy == 1.0)) { speck = max(speck, r.w); } }
+      else if ((sx == 4.0 && sy == 1.0) || (sx == 5.0 && sy == 0.0) || (sx == 3.0 && sy == 2.0)) { speck = max(speck, r.w * 0.8); }
+    }
+    // Two rings, one after the other.
+    for (var j = 0; j < 2; j++) {
+      let rad = (age - f32(j) * 0.35) * 0.42;
+      if (rad <= 0.0) { continue; }
+      let band = (1.0 - smoothstep(0.0, 0.04, abs(dd - rad))) * fade;
+      push += dv / max(dd, 0.01) * band * 3.0;
+      crest = max(crest, step(abs(dd - rad), 0.014) * fade);
+    }
+  }
+  // The picture plane's axes on the ground: right is (camRight.x, camRight.z); up the picture is away from the eye.
+  let sx = dot(push, g.camRight.xz);
+  let sy = -dot(push, normalize(g.camUp.xz));
+  return vec4f(clamp(vec2f(sx, sy), vec2f(-3.0), vec2f(3.0)), crest, speck);
+}
+// Whether a surface point belongs to the thing under the pointer: inside its box, and not a blade of grass.
+fn heldBy(wp: vec3f, soft: bool, d: f32) -> bool {
+  let q = wp - g.hover.xyz;
+  return !soft && d < 0.9999 && all(abs(q) < g.hoverR.xyz);
+}
+
+@fragment fn composeF(i: FV) -> @location(0) vec4f {
+  let size = vec2i(textureDimensions(colT));
+  let p0 = clamp(vec2i(i.pos.xy), vec2i(0), size - 1);
+  let t = g.sunDir.w;
+  // Heat above the firebox: the picture there wobbles sideways by a pixel, in bands that climb.
+  let fc = g.viewProj * vec4f(g.fire.xyz, 1.0);
+  let fpx = (fc.xy * vec2f(0.5, -0.5) + 0.5) * vec2f(size);
+  let rel = (vec2f(p0) - fpx) * g.camRight.w;
+  let heat = litOf(0u) * smoothstep(0.75, 0.2, abs(rel.x)) * smoothstep(0.3, -0.3, rel.y) * smoothstep(-2.6, -1.2, rel.y);
+  let wob = i32(round(sin(rel.y * 9.0 + t * 7.0) * sin(rel.y * 3.3 - t * 4.0) * 1.6 * clamp(heat, 0.0, 1.0)));
+  let px = clamp(p0 + vec2i(wob, 0), vec2i(0), size - 1);
+  let c = textureLoad(colT, px, 0);
+  let m = textureLoad(markT, px, 0);
+  let d = dAt(px);
+  let range = g.camFwd.w * 2.0;
+  let n = m.xy * 2.0 - 1.0;
+  let soft = m.z > 0.5;
+  let id = m.w * 255.0;
+  var line = 0.0;
+  var hi = 0.0;
+  let sunV = vec2f(dot(g.sunDir.xyz, g.camRight.xyz), dot(g.sunDir.xyz, g.camUp.xyz));
+  let offs = array<vec2i, 4>(vec2i(1, 0), vec2i(-1, 0), vec2i(0, 1), vec2i(0, -1));
+  for (var k = 0; k < 4; k++) {
+    let q = clamp(px + offs[k], vec2i(0), size - 1);
+    let mq = textureLoad(markT, q, 0);
+    let far = (dAt(q) - d) * range;
+    let idq = mq.w * 255.0;
+    if (soft) {
+      if (far > 0.5) { line = max(line, 0.55); }
+    } else if (id > 0.5) {
+      let w = select(1.0, 0.6, id > 127.5);
+      if (far > 0.14) { line = max(line, w); }
+      else if (far > -0.14 && abs(idq - id) > 0.5 && id > idq && mq.z < 0.5) { line = max(line, w * 0.8); }
+      else if (abs(idq - id) < 0.5) {
+        let nq = mq.xy * 2.0 - 1.0;
+        let dn = nq - n;
+        if (dot(dn, dn) > 0.1 && dot(n - nq, sunV) > 0.0) { hi = 1.0; }
+      }
+    }
+  }
+  var rgb = c.rgb;
+  rgb = mix(rgb, rgb * 1.18 + vec3f(0.035, 0.03, 0.01), hi * (1.0 - line));
+  rgb = mix(rgb, rgb * vec3f(0.36, 0.34, 0.46), line);
+  let zc = (d - 0.5) * range;
+  let wp = worldAt(px, size, zc);
+  let lightK = dot(g.skyCol.rgb, vec3f(1.03));
+  var splash = 0.0;
+  var crest = 0.0;
+  // Standing water is a mirror: the mirror image was drawn with this same camera, so what the water at this pixel
+  // throws back is the mirror image's pixel here, pushed a whole art pixel or two by the rings and the wind's chop.
+  if (m.z > 0.2 && m.z < 0.5 && g.wx2.w > 0.001) {
+    let k = clamp((m.z - 0.22) / 0.26, 0.0, 1.0);
+    let rp = ripple(wp.xz);
+    let chop = round(sin((wp.x + wp.z) * 11.0 + t * 1.3) * (0.3 + 1.3 * gustAt(wp) * g.wind.z));
+    let q = clamp(px + vec2i(i32(round(rp.x) + chop), i32(round(rp.y))), vec2i(0), size - 1);
+    let mr = textureLoad(mirT, q, 0);
+    var refl = mix(skyInWater(wp.xz), mr.rgb, mr.a);
+    // Water takes some of the light: its picture is darker and deeper in colour than the thing.
+    let lum = dot(refl, vec3f(0.3, 0.59, 0.11));
+    // (Not a fire or a lamp: what gives light of its own is as bright in the water as it is, or a low fire's image is mud.)
+    let hot = smoothstep(0.25, 0.6, refl.r - refl.b) * mr.a;
+    refl = max(vec3f(lum) + (refl - vec3f(lum)) * 1.25, vec3f(0.0)) * mix(0.86, 1.08, hot);
+    rgb = mix(rgb, refl + g.skyCol.rgb * 0.1, k);
+    rgb *= 1.0 - 0.45 * max(-rp.w, 0.0);
+    splash = max(rp.w, 0.0);
+    crest = rp.z * (0.4 + 0.6 * k);
+  } else if (m.z > 0.04 && m.z <= 0.2 && g.wx2.w > 0.001) {
+    // Wet stone: the same image, faint and smeared down the picture, only where it is bright.
+    let wet = clamp((m.z - 0.06) / 0.12, 0.0, 1.0);
+    // What gives light (the fire, a lamp) lies on the wet stone too, wider and softer: a warm halo round its image
+    // in the pool.
+    var blur = vec3f(0.0);
+    var warm = vec3f(0.0);
+    for (var k = 0; k < 7; k++) {
+      let q = clamp(px + vec2i(((k * 5) % 7) - 3, k * 3 - 9), vec2i(0), size - 1);
+      let mr = textureLoad(mirT, q, 0);
+      blur += mr.rgb * mr.a;
+      warm += mr.rgb * mr.a * smoothstep(0.25, 0.6, mr.r - mr.b);
+    }
+    blur = max(blur / 7.0 - vec3f(0.16), vec3f(0.0)) * 0.4 + warm / 7.0 * 0.3;
+    rgb += blur * wet * g.wx2.w * (0.55 + 0.45 * step(0.45, vnoise(wp.xz * vec2f(31.0, 9.0))));
+  }
+  // The wood's floor is in deep shade: only the clearing is open to the sky.
+  let glade = smoothstep(15.5, 6.0, length((wp.xz - vec2f(-1.6, 0.6)) * vec2f(0.82, 1.0)));
+  let bright = max(max(rgb.r, rgb.g), rgb.b);
+  rgb *= mix(0.58, 1.0, max(glade, smoothstep(0.7, 0.95, bright)));
+  // Distance: what is far up the picture sinks into the dark between the trunks.
+  let haze = clamp((zc - 3.0) / 15.0, 0.0, 0.55);
+  rgb = mix(rgb, mix(vec3f(0.13, 0.3, 0.25) * lightK, g.skyCol.rgb * 0.8, 0.25), haze * (1.0 - 0.6 * max(bright - 0.75, 0.0) * 4.0));
+  // Shafts: light let through the canopy's gaps, seen in the air between the eye and what is drawn.
+  var shaft = 0.0;
+  for (var k = 1; k <= 6; k++) {
+    let q = wp - g.camFwd.xyz * (f32(k) * 1.5 - 0.6);
+    shaft += gobo(q) * smoothstep(0.2, 2.5, q.y) * smoothstep(9.5, 4.0, q.y);
+  }
+  rgb += g.sunCol.rgb * vec3f(0.05, 0.047, 0.034) * shaft * g.shade.y * step(d, 0.9999);
+  // The lamps' and the fire's light in the air at this place: what makes mist glow and rain shine near them.
+  var glow = vec3f(0.0);
+  if (g.wx.w > 0.01 || g.wx.x > 0.004) {
+    for (var k = 0u; k < 12u; k++) {
+      let L = g.lights[k];
+      let dl = L.pos.xyz - (wp - g.camFwd.xyz * 0.6);
+      let at = clamp(1.0 - dot(dl, dl) / (L.pos.w * L.pos.w * 1.1), 0.0, 1.0);
+      glow += L.col.rgb * at * at * at;
+    }
+  }
+  // Fog and lifting mist: pale, thicker with distance and low down, lit where a lamp or the fire is in it.
+  let fogK = g.wx.w * clamp(0.1 + (zc + 3.0) / 26.0, 0.0, 0.6) * mix(1.0, smoothstep(4.5, 0.0, wp.y), 0.5);
+  rgb = mix(rgb, vec3f(0.56, 0.66, 0.68) * (0.2 + lightK * 0.8) + g.sunCol.rgb * 0.06 + glow * 0.2, fogK);
+  rgb += glow * 0.09 * g.wx.w;
+  // Rain in the air (COMMON, "The rain's drops"): a streak is hidden by what stands before its drop, ends where the
+  // drop meets the ground or a top (the burst there is the surface's own: landing), and is not drawn under the
+  // catwalk or a crown, nor across glowing glass. It is seen by the light there is at its place: pale under a bright
+  // sky, gold by the fire and the lamp, next to nothing in the dark, and all of it at once in a flash.
+  if (g.wx.x > 0.004 && !(m.z > 0.012 && m.z < 0.03)) {
+    let mpp = g.camRight.w;
+    let cosP = length(g.camFwd.xz);
+    let eyeH = -g.camFwd.xz / cosP;
+    let tanP = -g.camFwd.y / cosP;
+    let u = dot(wp.xz, g.camRight.xz);
+    let e0 = dot(wp.xz, eyeH);
+    let blow = rainBlow(u);
+    var a = 0.0;
+    var at = wp;
+    for (var k = 0; k < SHEETS; k++) {
+      let fk = f32(k);
+      let base = -8.2 + fk * SHEET_GAP;
+      if (base + 0.5 * SHEET_GAP <= e0) { continue; }
+      let d = dropsOf(k, u, blow);
+      let yyRef = wp.y - ${f(FLOOR)} + (base - e0) * tanP;
+      let q = u + yyRef * d.lean + fk * 3.17;
+      let col = floor(q / d.cw);
+      let dl = (hash11(col * 2.3 + fk * 5.7) - 0.5) * SHEET_GAP;
+      let de = base + dl - e0;
+      if (de <= 0.0 || q - col * d.cw >= mpp) { continue; }
+      let yy = yyRef + dl * tanP;
+      let pxz = wp.xz + eyeH * de;
+      if (roofAt(pxz) > yy + ${f(FLOOR)}) { continue; }
+      let h = hash11(col * 1.37 + fk * 11.0);
+      let gap = d.len * (9.0 + 8.0 * h);
+      let fall = (yy + d.speed * t) / gap + h * 17.0;
+      if (fract(fall) * gap >= d.len || hash11(floor(fall) * 3.1 + col * 0.71 + fk) >= d.dens) { continue; }
+      let here = 0.55 + 0.45 * d.size;
+      if (here > a) { a = here; at = vec3f(pxz.x, yy + ${f(FLOOR)}, pxz.y); }
+    }
+    if (a > 0.0) {
+      var lamp = vec3f(0.0);
+      for (var k = 0u; k < 12u; k++) {
+        let L = g.lights[k];
+        let dl = L.pos.xyz - at;
+        let near = clamp(1.0 - dot(dl, dl) / (L.pos.w * L.pos.w * 1.1), 0.0, 1.0);
+        lamp += L.col.rgb * near * near * near;
+      }
+      rgb += (vec3f(0.085, 0.105, 0.125) * (0.05 + 1.3 * lightK) + g.sunCol.rgb * 0.12 + rgb * 0.15 + lamp * vec3f(0.34, 0.3, 0.22)) * a;
+    }
+  }
+  // A drop's crown and its rebound on mirroring water: bright by the sky, gold by the fire.
+  rgb += (g.skyCol.rgb * 1.3 + g.sunCol.rgb * 0.2 + glow * 0.4 + vec3f(0.015)) * splash;
+  rgb += (g.skyCol.rgb * 0.75 + g.sunCol.rgb * 0.15 + glow * 0.22 + vec3f(0.03)) * crest;
+  // The thing under the pointer: a pale line round it.
+  if (g.hover.w > 0.5) {
+    let own = heldBy(wp, soft, d);
+    var edge = false;
+    for (var k = 0; k < 4; k++) {
+      let q = clamp(px + offs[k], vec2i(0), size - 1);
+      let dq = dAt(q);
+      let mq = textureLoad(markT, q, 0);
+      if (heldBy(worldAt(q, size, (dq - 0.5) * range), mq.z > 0.5, dq) && dq < d + 0.2 / range) { edge = true; }
+    }
+    if (!own && edge) { return vec4f(nearestPal(vec3f(0.984, 0.949, 0.812)), 1.0); }
+  }
+  // The quiet side: what is left of the light there is pressed down, and its colour thinned. Nothing in it is bright,
+  // and a flash lifts it only a little.
+  let qz = smoothstep(g.quiet.z, g.quiet.w, dot((vec2f(px) + 0.5) / vec2f(size), g.quiet.xy));
+  if (qz > 0.0) {
+    let l = dot(rgb, vec3f(0.3, 0.59, 0.11));
+    rgb = mix(rgb, mix(vec3f(l), rgb, 0.75) * 0.85 / (1.0 + 3.2 * max(l - 0.15, 0.0)), qz);
+  }
+  // Ordered dither, then the palette.
+  // The dither's grid is the world's, not the glass's: when the camera steps an art pixel, the pattern goes with the things.
+  let b = (BAYER[((px.y + i32(g.camPos.w)) & 3) * 4 + ((px.x + i32(g.camUp.w)) & 3)] + 0.5) / 16.0 - 0.5;
+  rgb = nearestPal(rgb + b * 0.085);
+  return vec4f(rgb, 1.0);
+}
+`;
+
+/** Each art pixel becomes a square of whole device pixels: `g.shade.x` of them a side. Nothing is filtered. */
+export const PRESENT = /* wgsl */ `
+${COMMON}
+${FULL}
+@group(1) @binding(0) var srcT: texture_2d<f32>;
+@group(1) @binding(1) var srcS: sampler;
+
+@fragment fn presentF(i: FV) -> @location(0) vec4f {
+  let size = vec2i(textureDimensions(srcT));
+  // The camera's move is whole art pixels in the scene and the rest here, in device pixels: the picture glides.
+  let p = clamp(vec2i(floor((i.pos.xy + g.shade.zw) / g.shade.x)), vec2i(0), size - 1);
+  return vec4f(textureLoad(srcT, p, 0).rgb, 1.0);
+}
+`;

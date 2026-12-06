@@ -2,7 +2,6 @@
 //! static: the build renders each once. Sans-IO: no files, no clock and no state outside the `Site` value, so it runs
 //! natively or in any wasm host. README.md has the architecture.
 //!
-//! - `cbor`: minimal RFC 8949 CBOR decoder for DAG-CBOR snapshots.
 //! - `world`: the entity store the renderer reads.
 //! - `snapshot`: a world from a flecs-snapshot DAG-CBOR document, which is what hosts load.
 //! - `scripts` (feature `scripts`, native): the content scripts run in Flecs and snapshotted.
@@ -11,7 +10,6 @@
 //! - `course`: the course path as a graph of lessons and updates, laid out in rows, columns and bands.
 //! - `side`, `icons`: the sidebar every page carries (sections, rows, the pager, the outline) and its icons.
 
-pub mod cbor;
 pub mod chart;
 pub mod course;
 pub mod icons;

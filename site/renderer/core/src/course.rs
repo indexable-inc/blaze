@@ -196,11 +196,11 @@ pub fn build(world: &World, sources: &[Id]) -> Result<Course, String> {
                     return Err(format!("{}: Update date {date:?} is not YYYY-MM-DD", e.path));
                 }
                 let parts: Vec<&str> = version.split('.').collect();
-                if !(2..=3).contains(&parts.len())
+                if parts.len() != 3
                     || parts.iter().any(|p| p.is_empty() || !p.bytes().all(|b| b.is_ascii_digit()))
                 {
                     return Err(format!(
-                        "{}: Update version {version:?} is not MAJOR.MINOR[.PATCH] (e.g. 0.2, 0.2.1, or 0.YYYYMMDD.N)",
+                        "{}: Update version {version:?} is not 0.YYYYMMDD.N",
                         e.path
                     ));
                 }

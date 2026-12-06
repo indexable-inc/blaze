@@ -2000,7 +2000,8 @@ impl<'a> JsonParser<'a> {
                     b'r' => out.push('\r'),
                     b't' => out.push('\t'),
                     b'u' if self.pos + 4 <= self.b.len() => {
-                        if let Ok(cp) = blaze_hex::decode_array::<2>(&self.b[self.pos..self.pos + 4]).map(|pair| u32::from(u16::from_be_bytes(pair))) {
+                        let hex = core::str::from_utf8(&self.b[self.pos..self.pos + 4]).ok()?;
+                        if let Ok(cp) = u32::from_str_radix(hex, 16) {
                             if let Some(ch) = char::from_u32(cp) {
                                 out.push(ch);
                             }
