@@ -27,7 +27,7 @@ use blaze_hlir::{
 use blaze_own::{BrandedAlloc, LinearGuard, UnmanagedString, UnmanagedVec};
 
 /// Typed emission error returned by [`compile_shader_blob`] (Rule 3: never silently fall back).
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub enum EmitError {
     /// HLIR GPU safety verification failed (non-uniform barrier, non-Pod scalar, shared memory, or loop fuel).
     Safety(HlirVerifyError),
@@ -35,6 +35,18 @@ pub enum EmitError {
     Lower(LowerGpuError),
     /// Emitted SPIR-V 1.6 binary failed structural/dominance validation.
     SpirvValidation(SpirvValidationError),
+}
+
+impl EmitError {
+    /// Concise static description of the emission error.
+    #[inline]
+    pub const fn describe(&self) -> &'static str {
+        match *self {
+            Self::Safety(e) => e.describe(),
+            Self::Lower(e) => e.describe(),
+            Self::SpirvValidation(e) => e.describe(),
+        }
+    }
 }
 
 impl From<HlirVerifyError> for EmitError {
@@ -58,12 +70,27 @@ impl From<SpirvValidationError> for EmitError {
     }
 }
 
+impl fmt::Debug for EmitError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.describe())
+    }
+}
+
 impl fmt::Display for EmitError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match *self {
-            Self::Safety(e) => write!(f, "GPU safety verification failed: {e}"),
-            Self::Lower(e) => write!(f, "HLIR GPU lowering failed: {e}"),
-            Self::SpirvValidation(e) => write!(f, "SPIR-V validation failed: {e:?}"),
+            Self::Safety(e) => {
+                f.write_str("GPU safety verification failed: ")?;
+                f.write_str(e.describe())
+            }
+            Self::Lower(e) => {
+                f.write_str("HLIR GPU lowering failed: ")?;
+                f.write_str(e.describe())
+            }
+            Self::SpirvValidation(e) => {
+                f.write_str("SPIR-V validation failed: ")?;
+                f.write_str(e.describe())
+            }
         }
     }
 }
@@ -316,7 +343,6 @@ pub fn hash_uniform_layout(
 }
 
 /// One compiled GPU shader blob produced for hot-reload tracking.
-#[derive(Debug)]
 pub struct CompiledShaderBlob<'id> {
     pub shader_id: ShaderId,
     pub stage: ShaderStage,
@@ -351,7 +377,7 @@ pub fn binary_archive_key(blob: &CompiledShaderBlob<'_>, device_name: &str) -> S
 }
 
 /// Options controlling [`compile_shader_blob`].
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy)]
 pub struct ShaderBlobOpts<'a> {
     /// Canonical module-qualified Rust path of the shader function (never a host file path).
     pub canonical_path: &'a str,
@@ -1055,9 +1081,12 @@ mod tests {
             let m_edited_v1 = make_compute_shader(20, &alloc);
             let m_edited_v2 = make_compute_shader(99, &alloc);
 
-            let v_unchanged = verify_module(&m_unchanged, &alloc).unwrap();
-            let v_edited_v1 = verify_module(&m_edited_v1, &alloc).unwrap();
-            let v_edited_v2 = verify_module(&m_edited_v2, &alloc).unwrap();
+            let v_unchanged = verify_module(&m_unchanged, &alloc)
+                .unwrap_or_else(|e| panic!("verify m_unchanged: {}", e.describe()));
+            let v_edited_v1 = verify_module(&m_edited_v1, &alloc)
+                .unwrap_or_else(|e| panic!("verify m_edited_v1: {}", e.describe()));
+            let v_edited_v2 = verify_module(&m_edited_v2, &alloc)
+                .unwrap_or_else(|e| panic!("verify m_edited_v2: {}", e.describe()));
 
             // Build snapshot 1 (2 shaders: one WGSL unchanged, one MSL edited)
             let b_wgsl_old = compile_shader_blob(

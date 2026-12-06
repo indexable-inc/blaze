@@ -12,6 +12,18 @@ use blaze_own::{AVec, Alloc, Vec};
 
 static ZERO_CHUNK: [u8; 65_536] = [0u8; 65_536];
 
+/// Losslessly widens a `usize` (16/32/64-bit) to `u64` without `as` casts or fallible drops.
+#[inline]
+pub(crate) fn usize_to_u64(v: usize) -> u64 {
+    let mut buf = [0u8; 8];
+    let src = v.to_le_bytes();
+    let n = src.len().min(buf.len());
+    if let (Some(dst), Some(part)) = (buf.get_mut(..n), src.get(..n)) {
+        dst.copy_from_slice(part);
+    }
+    u64::from_le_bytes(buf)
+}
+
 /// Appends `count` zero bytes to `buf` using bulk 64 KiB `memcpy` chunks.
 pub(crate) fn extend_zeros(buf: &mut AVec<'_, u8>, mut count: usize) {
     if count == 0 {
@@ -22,8 +34,10 @@ pub(crate) fn extend_zeros(buf: &mut AVec<'_, u8>, mut count: usize) {
         buf.extend_from_slice(&ZERO_CHUNK);
         count -= ZERO_CHUNK.len();
     }
-    if count > 0 {
-        buf.extend_from_slice(&ZERO_CHUNK[..count]);
+    if count > 0
+        && let Some(tail) = ZERO_CHUNK.get(..count)
+    {
+        buf.extend_from_slice(tail);
     }
 }
 
@@ -82,7 +96,8 @@ pub(crate) fn parallel_blake3_seeded<R: ExportRunner>(
     runner: &R,
 ) -> [u8; 32] {
     const STRIPE_CHUNKS: u64 = 256;
-    const STRIPE_BYTES: usize = (STRIPE_CHUNKS as usize) * b3::CHUNK_LEN;
+    const STRIPE_CHUNKS_USIZE: usize = 256;
+    const STRIPE_BYTES: usize = STRIPE_CHUNKS_USIZE * b3::CHUNK_LEN;
     let total = seed.len().saturating_add(payload.len());
     if total <= STRIPE_BYTES {
         let mut hasher = Hasher::new(domain);
@@ -96,7 +111,7 @@ pub(crate) fn parallel_blake3_seeded<R: ExportRunner>(
     runner.for_each_chunk_mut(cvs.as_mut_slice(), 1, |start_stripe, chunk| {
         for (k, slot) in chunk.iter_mut().enumerate() {
             let stripe = start_stripe + k;
-            let start_chunk = u64::try_from(stripe).unwrap_or(0).saturating_mul(STRIPE_CHUNKS);
+            let start_chunk = usize_to_u64(stripe).saturating_mul(STRIPE_CHUNKS);
             let mut sub = b3::SubtreeHasher::new_from_context_key(&ctx_key, start_chunk);
             if stripe == 0 {
                 sub.update(seed);
@@ -116,8 +131,10 @@ pub(crate) fn parallel_blake3_seeded<R: ExportRunner>(
     });
     let has_tail = !total.is_multiple_of(STRIPE_BYTES);
     let (full_cvs, tail_cv) = if has_tail {
-        let split = num_stripes.saturating_sub(1);
-        (&cvs.as_slice()[..split], cvs.as_slice().get(split).copied())
+        match cvs.as_slice().split_last() {
+            Some((&last, init)) => (init, Some(last)),
+            None => (&[][..], None),
+        }
     } else {
         (cvs.as_slice(), None)
     };
@@ -139,9 +156,9 @@ pub(crate) fn parallel_prefix_sum_u64<R: ExportRunner>(
     }
     if n <= BLOCK * 2 {
         let mut acc = 0u64;
-        for i in 0..n {
-            offsets[i] = acc;
-            acc = acc.saturating_add(values[i]);
+        for (dst, &v) in offsets.iter_mut().zip(values.iter()) {
+            *dst = acc;
+            acc = acc.saturating_add(v);
         }
         return acc;
     }
@@ -168,30 +185,105 @@ pub(crate) fn parallel_prefix_sum_u64<R: ExportRunner>(
         total = total.saturating_add(v);
     }
     let bases = block_totals.as_slice();
-    runner.for_each_chunk_mut(&mut offsets[..n], BLOCK, |start, chunk| {
-        let mut pos = start;
-        let end = start + chunk.len();
-        while pos < end {
-            let b = pos / BLOCK;
-            let block_lo = b * BLOCK;
-            let block_hi = (block_lo + BLOCK).min(end);
-            let mut acc = bases.get(b).copied().unwrap_or(0);
-            if pos > block_lo
-                && let Some(lead) = values.get(block_lo..pos)
-            {
-                for &v in lead {
-                    acc = acc.saturating_add(v);
+    if let Some(out_slice) = offsets.get_mut(..n) {
+        runner.for_each_chunk_mut(out_slice, BLOCK, |start, chunk| {
+            let mut pos = start;
+            let end = start + chunk.len();
+            while pos < end {
+                let b = pos / BLOCK;
+                let block_lo = b * BLOCK;
+                let block_hi = (block_lo + BLOCK).min(end);
+                let mut acc = bases.get(b).copied().unwrap_or(0);
+                if pos > block_lo
+                    && let Some(lead) = values.get(block_lo..pos)
+                {
+                    for &v in lead {
+                        acc = acc.saturating_add(v);
+                    }
+                }
+                for idx in pos..block_hi {
+                    if let Some(dst) = chunk.get_mut(idx - start) {
+                        *dst = acc;
+                    }
+                    acc = acc.saturating_add(values.get(idx).copied().unwrap_or(0));
+                }
+                pos = block_hi;
+            }
+        });
+    }
+    total
+}
+
+/// 2-pass parallel exclusive prefix sum for `usize` counts/offsets in `O(N/P + P)` (zero `unsafe`,
+/// bit-for-bit identical across worker counts).
+pub(crate) fn parallel_prefix_sum_usize<R: ExportRunner>(
+    values: &[usize],
+    offsets: &mut [usize],
+    runner: &R,
+    alloc: Alloc<'_>,
+) -> usize {
+    const BLOCK: usize = 512;
+    let n = values.len().min(offsets.len());
+    if n == 0 {
+        return 0;
+    }
+    if n <= BLOCK * 2 {
+        let mut acc = 0usize;
+        for (dst, &v) in offsets.iter_mut().zip(values.iter()) {
+            *dst = acc;
+            acc = acc.saturating_add(v);
+        }
+        return acc;
+    }
+    let num_blocks = n.div_ceil(BLOCK);
+    let mut block_totals: AVec<'_, usize> = Vec::from_elem_in(0usize, num_blocks, alloc);
+    runner.for_each_chunk_mut(block_totals.as_mut_slice(), 1, |start_b, chunk| {
+        for (k, slot) in chunk.iter_mut().enumerate() {
+            let b = start_b + k;
+            let lo = b * BLOCK;
+            let hi = (lo + BLOCK).min(n);
+            let mut sum = 0usize;
+            if let Some(slice) = values.get(lo..hi) {
+                for &v in slice {
+                    sum = sum.saturating_add(v);
                 }
             }
-            for idx in pos..block_hi {
-                if let Some(dst) = chunk.get_mut(idx - start) {
-                    *dst = acc;
-                }
-                acc = acc.saturating_add(values.get(idx).copied().unwrap_or(0));
-            }
-            pos = block_hi;
+            *slot = sum;
         }
     });
+    let mut total = 0usize;
+    for slot in block_totals.iter_mut() {
+        let v = *slot;
+        *slot = total;
+        total = total.saturating_add(v);
+    }
+    let bases = block_totals.as_slice();
+    if let Some(out_slice) = offsets.get_mut(..n) {
+        runner.for_each_chunk_mut(out_slice, BLOCK, |start, chunk| {
+            let mut pos = start;
+            let end = start + chunk.len();
+            while pos < end {
+                let b = pos / BLOCK;
+                let block_lo = b * BLOCK;
+                let block_hi = (block_lo + BLOCK).min(end);
+                let mut acc = bases.get(b).copied().unwrap_or(0);
+                if pos > block_lo
+                    && let Some(lead) = values.get(block_lo..pos)
+                {
+                    for &v in lead {
+                        acc = acc.saturating_add(v);
+                    }
+                }
+                for idx in pos..block_hi {
+                    if let Some(dst) = chunk.get_mut(idx - start) {
+                        *dst = acc;
+                    }
+                    acc = acc.saturating_add(values.get(idx).copied().unwrap_or(0));
+                }
+                pos = block_hi;
+            }
+        });
+    }
     total
 }
 

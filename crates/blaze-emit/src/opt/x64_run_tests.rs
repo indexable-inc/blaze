@@ -1062,3 +1062,127 @@ fn x64_vector_shifts_not_neg_match_oracle() {
         assert_eq!(out, want, "not+neg features={:#x}", machine.features);
     }
 }
+
+#[test]
+fn x64_runs_i128_overflow_and_bitrev_oracle() {
+    use blaze_lir::builder::MemAttrs;
+    let alloc = test_alloc();
+
+    let edges: [u128; 12] = [
+        0,
+        1,
+        2,
+        u128::MAX,             // -1i128
+        u128::MAX - 1,         // -2i128
+        1u128 << 63,
+        (1u128 << 64) - 1,
+        1u128 << 64,
+        1u128 << 127,          // i128::MIN
+        (1u128 << 127) - 1,    // i128::MAX
+        0x0123_4567_89ab_cdef_fedc_ba98_7654_3210,
+        0xffff_ffff_0000_0000_8000_0000_0000_0001,
+    ];
+
+    for op in [
+        Op::UaddOverflow,
+        Op::SaddOverflow,
+        Op::UsubOverflow,
+        Op::SsubOverflow,
+        Op::UmulOverflow,
+        Op::SmulOverflow,
+    ] {
+        let mut b = Builder::<Alloc<'static>, Full>::new_in(64, alloc);
+        let sig = b.sig(
+            Conv::C,
+            Variadic::No,
+            &[Param::of(Ty::PTR), Param::of(Ty::PTR), Param::of(Ty::PTR)],
+            &[Param::of(Ty::I64)],
+        );
+        b.set_signature(sig);
+        let entry = b.create_block(BlockKind::Normal);
+        b.begin(entry);
+        let pa = b.param(Ty::PTR);
+        let pb = b.param(Ty::PTR);
+        let pout = b.param(Ty::PTR);
+        let a = b.load(Ty::I128, Flags::NONE, pa, 0, MemAttrs::aligned(4));
+        let bv = b.load(Ty::I128, Flags::NONE, pb, 0, MemAttrs::aligned(4));
+        let pair = b.overflow(op, a, bv);
+        let res = b.project(pair, 0);
+        let ovf = b.project(pair, 1);
+        b.store(Flags::NONE, res, pout, 0, MemAttrs::aligned(4));
+        let ovf64 = b.convert(Op::Zext, Flags::NONE, Ty::I64, ovf);
+        b.ret(&[ovf64]);
+        let f = b.finish_checked().unwrap();
+        let emitted = Optimizer::standalone().emit(verify(f.view()).unwrap(), &NoNames, LINUX_X64, alloc).unwrap();
+        let exec = place_x64(&emitted).unwrap();
+
+        for &lhs in &edges {
+            for &rhs in &edges {
+                let mut out: u128 = 0;
+                let got_ovf = call(
+                    &exec,
+                    [
+                        addr_u64(core::ptr::from_ref(&lhs)),
+                        addr_u64(core::ptr::from_ref(&rhs)),
+                        addr_u64(core::ptr::from_mut(&mut out).cast_const()),
+                        0,
+                    ],
+                );
+                let (want_val, want_ovf) = match op {
+                    Op::UaddOverflow => lhs.overflowing_add(rhs),
+                    Op::UsubOverflow => lhs.overflowing_sub(rhs),
+                    Op::UmulOverflow => lhs.overflowing_mul(rhs),
+                    Op::SaddOverflow => {
+                        let (v, o) = lhs.cast_signed().overflowing_add(rhs.cast_signed());
+                        (v.cast_unsigned(), o)
+                    }
+                    Op::SsubOverflow => {
+                        let (v, o) = lhs.cast_signed().overflowing_sub(rhs.cast_signed());
+                        (v.cast_unsigned(), o)
+                    }
+                    _ => {
+                        let (v, o) = lhs.cast_signed().overflowing_mul(rhs.cast_signed());
+                        (v.cast_unsigned(), o)
+                    }
+                };
+                assert_eq!(out, want_val, "{op:?} value mismatch for ({lhs:#x}, {rhs:#x})");
+                assert_eq!(got_ovf, u64::from(want_ovf), "{op:?} overflow mismatch for ({lhs:#x}, {rhs:#x})");
+            }
+        }
+    }
+
+    // Verify 128-bit `Op::Bitrev` on real x86-64 hardware.
+    let mut b = Builder::<Alloc<'static>, Full>::new_in(64, alloc);
+    let sig = b.sig(
+        Conv::C,
+        Variadic::No,
+        &[Param::of(Ty::PTR), Param::of(Ty::PTR)],
+        &[Param::of(Ty::I64)],
+    );
+    b.set_signature(sig);
+    let entry = b.create_block(BlockKind::Normal);
+    b.begin(entry);
+    let pin = b.param(Ty::PTR);
+    let pout = b.param(Ty::PTR);
+    let x = b.load(Ty::I128, Flags::NONE, pin, 0, MemAttrs::aligned(4));
+    let r = b.unary(Op::Bitrev, Flags::NONE, x);
+    b.store(Flags::NONE, r, pout, 0, MemAttrs::aligned(4));
+    let zero = b.iconst(Ty::I64, 0);
+    b.ret(&[zero]);
+    let f = b.finish_checked().unwrap();
+    let emitted = Optimizer::standalone().emit(verify(f.view()).unwrap(), &NoNames, LINUX_X64, alloc).unwrap();
+    let exec = place_x64(&emitted).unwrap();
+    for &x in &edges {
+        let mut out: u128 = 0;
+        call(
+            &exec,
+            [
+                addr_u64(core::ptr::from_ref(&x)),
+                addr_u64(core::ptr::from_mut(&mut out).cast_const()),
+                0,
+                0,
+            ],
+        );
+        assert_eq!(out, x.reverse_bits(), "i128 bitrev mismatch for {x:#x}");
+    }
+}

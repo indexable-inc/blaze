@@ -1883,6 +1883,50 @@ impl<'f> Names<'f> {
     /// no graph decoded here: O(crates), the list's rows read in place (end-state.md D157).
     pub(crate) fn of_list(list_bytes: &'static [u8], maker: Option<Maker<'f>>, heap: Alloc<'static>) -> Result<Names<'f>, ListRefused> {
         let list = CrateList::open(list_bytes).map_err(ListRefused::Open)?;
+        // Fail-fast by cost order (Rule 88): validate every pure `RunIds` crate-graph invariant
+        // (< 1 ms, zero IO) right after loading `CrateList`, BEFORE spawning `Names`/`Heads`/`Bodies`.
+        if let Err(err) = crate::engine_start::validate_crate_list_invariants(&list, heap) {
+            #[derive(Clone, Copy)]
+            enum PreflightIgnore {
+                NonGraphRunIdsDetail,
+            }
+            impl bstd::error::Why for PreflightIgnore {
+                fn id(self) -> &'static str {
+                    match self {
+                        PreflightIgnore::NonGraphRunIdsDetail => {
+                            "preflight-non-graph-run-ids: validate_crate_list_invariants returns only graph variants; mapped to ListRefused::Fact"
+                        }
+                    }
+                }
+            }
+            let (row, what) = match err {
+                crate::run_ids::RunIdsError::Unplaced { krate, why } => (
+                    (0..list.len()).find(|&r| CrateGraph::name(&list, r) == krate).unwrap_or(0),
+                    why,
+                ),
+                crate::run_ids::RunIdsError::PrefixClash { first, .. } => (
+                    (0..list.len()).find(|&r| CrateGraph::name(&list, r) == first).unwrap_or(0),
+                    "two crates share an 8-byte `CrateItemKey` prefix (`RunIds` invariant)",
+                ),
+                crate::run_ids::RunIdsError::Cycle { krate } => (
+                    (0..list.len()).find(|&r| CrateGraph::name(&list, r) == krate).unwrap_or(0),
+                    "crate dependency graph contains a cycle (`RunIds` invariant)",
+                ),
+                crate::run_ids::RunIdsError::NoRow { krate, .. } => (
+                    (0..list.len()).find(|&r| CrateGraph::name(&list, r) == krate).unwrap_or(0),
+                    "crate depends on an out-of-bounds row (`RunIds` invariant)",
+                ),
+                crate::run_ids::RunIdsError::UnitRootOutside { krate, .. } => (
+                    (0..list.len()).find(|&r| CrateGraph::name(&list, r) == krate).unwrap_or(0),
+                    "member crate root is outside checkout `/0/` (`RunIds` invariant)",
+                ),
+                other => {
+                    bstd::error::ignored(other, PreflightIgnore::NonGraphRunIdsDetail);
+                    (0, "crate graph failed millisecond-0 `RunIds` invariant validation")
+                }
+            };
+            return Err(ListRefused::Fact { row, what });
+        }
         let n = list.len();
         let mut by_subject = blaze_own::Vec::with_capacity_in(n, heap);
         by_subject.extend((0..n).map(|r| (blaze_drive::key::crate_scope_name(&list.key(r)).subject, r)));

@@ -94,48 +94,309 @@ fn raw() -> Result<(c_int, *const *const c_char, *const *const c_char), String> 
     })
 }
 
-#[cfg(not(any(target_os = "macos", all(target_os = "linux", target_env = "gnu"))))]
+#[cfg(not(any(target_os = "macos", windows, all(target_os = "linux", target_env = "gnu"))))]
 fn raw() -> Result<(c_int, *const *const c_char, *const *const c_char), String> {
     // alloc: an error's message.
     Err(String::from("bstd::rt: this target's start block is not read yet (macOS and Linux with glibc are)"))
 }
 
+/// Parses a Windows UTF-16 command line (`GetCommandLineW`) using Win32 `CommandLineToArgvW`
+/// rules, calling `on_event(Some(unit), idx)` for each unescaped UTF-16 code unit and
+/// `on_event(None, idx)` at each argument boundary.
+#[cfg(any(windows, test))]
+fn parse_windows_cmd_line(
+    mut rest: &[u16],
+    mut on_event: impl FnMut(Option<u16>, usize) -> Result<(), usize>,
+) -> Result<(), usize> {
+    const SPACE: u16 = 0x20;
+    const TAB: u16 = 0x09;
+    const QUOTE: u16 = 0x22;
+    const BACKSLASH: u16 = 0x5c;
+
+    while let Some((&ch, tail)) = rest.split_first() {
+        if ch == SPACE || ch == TAB {
+            rest = tail;
+        } else {
+            break;
+        }
+    }
+    if rest.is_empty() {
+        return Ok(());
+    }
+
+    // Argument 0 (program name): quotes group spaces, backslashes are literal (never escape).
+    let mut in_quotes = false;
+    while let Some((&ch, tail)) = rest.split_first() {
+        if !in_quotes && (ch == SPACE || ch == TAB) {
+            break;
+        }
+        rest = tail;
+        if ch == QUOTE {
+            in_quotes = !in_quotes;
+        } else {
+            on_event(Some(ch), 0)?;
+        }
+    }
+    on_event(None, 0)?;
+
+    let mut arg_idx = 1usize;
+    loop {
+        while let Some((&ch, tail)) = rest.split_first() {
+            if ch == SPACE || ch == TAB {
+                rest = tail;
+            } else {
+                break;
+            }
+        }
+        if rest.is_empty() {
+            break;
+        }
+        let mut quoted = false;
+        while let Some((&ch, tail)) = rest.split_first() {
+            if !quoted && (ch == SPACE || ch == TAB) {
+                break;
+            }
+            if ch == BACKSLASH {
+                let mut slashes = 1usize;
+                let mut scan = tail;
+                while let Some((&next, next_tail)) = scan.split_first() {
+                    if next == BACKSLASH {
+                        slashes += 1;
+                        scan = next_tail;
+                    } else {
+                        break;
+                    }
+                }
+                if let Some((&QUOTE, after_quote)) = scan.split_first() {
+                    for _ in 0..(slashes / 2) {
+                        on_event(Some(BACKSLASH), arg_idx)?;
+                    }
+                    if slashes % 2 == 1 {
+                        on_event(Some(QUOTE), arg_idx)?;
+                        rest = after_quote;
+                    } else if quoted && after_quote.first().copied() == Some(QUOTE) {
+                        on_event(Some(QUOTE), arg_idx)?;
+                        rest = after_quote.get(1..).unwrap_or(&[]);
+                    } else {
+                        quoted = !quoted;
+                        rest = after_quote;
+                    }
+                } else {
+                    for _ in 0..slashes {
+                        on_event(Some(BACKSLASH), arg_idx)?;
+                    }
+                    rest = scan;
+                }
+            } else if ch == QUOTE {
+                if quoted && tail.first().copied() == Some(QUOTE) {
+                    on_event(Some(QUOTE), arg_idx)?;
+                    rest = tail.get(1..).unwrap_or(&[]);
+                } else {
+                    quoted = !quoted;
+                    rest = tail;
+                }
+            } else {
+                on_event(Some(ch), arg_idx)?;
+                rest = tail;
+            }
+        }
+        on_event(None, arg_idx)?;
+        arg_idx += 1;
+    }
+    Ok(())
+}
+
+/// Splits a double-NUL-terminated Windows UTF-16 environment block (`GetEnvironmentStringsW`),
+/// skipping empty and per-drive hidden (`=C:=...`) entries.
+#[cfg(any(windows, test))]
+fn parse_windows_env_block(mut rest: &[u16], mut on_entry: impl FnMut(&[u16])) {
+    const EQUALS: u16 = 0x3d;
+    while !rest.is_empty() {
+        let Some(nul) = rest.iter().position(|&u| u == 0) else {
+            break;
+        };
+        if nul == 0 {
+            break;
+        }
+        if let Some(entry) = rest.get(..nul)
+            && entry.first().copied() != Some(EQUALS)
+        {
+            on_entry(entry);
+        }
+        rest = rest.get((nul + 1)..).unwrap_or(&[]);
+    }
+}
+
 /// The start block, read once: an argument that is not UTF-8 is refused, naming its place
 /// (`Args` holds text).
 pub(crate) fn read() -> Result<&'static Block, String> {
-    let (argc, argv, envp) = raw()?;
-    let count = usize::try_from(argc).unwrap_or(0);
     // alloc: once per process, one pointer and length per argument.
-    let mut args = Vec::with_capacity(count);
-    for at in 0..count {
-        // SAFETY: `argv` holds `argc` pointers, each to a NUL-terminated string on the initial
-        // stack, alive until exit (the module's doc).
-        let arg: &'static CStr = unsafe { CStr::from_ptr(*argv.add(at)) };
-        match arg.to_str() {
-            Ok(text) => args.push(text),
-            Err(_) => {
-                // alloc: an error's message.
-                return Err(format!(
-                    "bstd::entry: argument {at} of the command line is not UTF-8 ({}): `Args` holds text",
-                    arg.to_string_lossy()
-                ));
+    let mut args = Vec::new();
+    let mut env = Vec::new();
+    let mut bad_arg: Option<(usize, Option<(&'static CStr, usize)>)> = None;
+
+    #[cfg(not(windows))]
+    {
+        let (argc, argv, envp) = raw()?;
+        let mut at = 0usize;
+        for _ in 0..argc {
+            // SAFETY: `argv` holds `argc` pointers, each to a NUL-terminated string on the initial
+            // stack, alive until exit (the module's doc).
+            let arg: &'static CStr = unsafe { CStr::from_ptr(*argv.add(at)) };
+            match arg.to_str() {
+                Ok(text) => args.push(text),
+                Err(err) => {
+                    bad_arg = Some((at, Some((arg, err.valid_up_to()))));
+                    break;
+                }
+            }
+            at += 1;
+        }
+        if bad_arg.is_none() && !envp.is_null() {
+            let mut at = 0;
+            loop {
+                // SAFETY: `envp` is a NULL-terminated array of pointers to NUL-terminated strings
+                // (the module's doc says why each lives until exit).
+                let entry = unsafe { *envp.add(at) };
+                if entry.is_null() {
+                    break;
+                }
+                // SAFETY: as above.
+                env.push(unsafe { CStr::from_ptr(entry) });
+                at += 1;
             }
         }
     }
-    let mut env = Vec::new();
-    if !envp.is_null() {
-        let mut at = 0;
-        loop {
-            // SAFETY: `envp` is a NULL-terminated array of pointers to NUL-terminated strings
-            // (the module's doc says why each lives until exit).
-            let entry = unsafe { *envp.add(at) };
-            if entry.is_null() {
-                break;
+
+    #[cfg(windows)]
+    {
+        let shared = crate::entry::process_heap().shared();
+        let mut slab = blaze_own::Vec::<u8, _>::new_in(shared);
+        let mut arg_spans = blaze_own::Vec::<(usize, usize), _>::new_in(shared);
+        let mut env_spans = blaze_own::Vec::<(usize, usize), _>::new_in(shared);
+        let mut scratch = blaze_own::Vec::<u16, _>::new_in(shared);
+
+        // SAFETY: `GetCommandLineW` returns a process-lifetime NUL-terminated UTF-16 string.
+        let cmd_ptr = unsafe { blaze_sys::windows::system::GetCommandLineW() };
+        let cmd_units = if cmd_ptr.is_null() {
+            &[][..]
+        } else {
+            let mut len = 0usize;
+            // SAFETY: `GetCommandLineW` is NUL-terminated.
+            while unsafe { *cmd_ptr.add(len) } != 0 {
+                len += 1;
             }
-            // SAFETY: as above.
-            env.push(unsafe { CStr::from_ptr(entry) });
-            at += 1;
+            // SAFETY: `cmd_ptr` is valid for `len` `u16` units for the process's life.
+            unsafe { core::slice::from_raw_parts(cmd_ptr, len) }
+        };
+
+        if let Err(at) = parse_windows_cmd_line(cmd_units, |ev, idx| match ev {
+            Some(u) => {
+                scratch.push(u);
+                Ok(())
+            }
+            None => {
+                let start = slab.len();
+                let mut utf8 = [0u8; 4];
+                for decoded in core::char::decode_utf16(scratch.iter().copied()) {
+                    let Ok(ch) = decoded else {
+                        scratch.clear();
+                        return Err(idx);
+                    };
+                    slab.extend_from_slice(ch.encode_utf8(&mut utf8).as_bytes());
+                }
+                let len = slab.len() - start;
+                arg_spans.push((start, len));
+                scratch.clear();
+                Ok(())
+            }
+        }) {
+            bad_arg = Some((at, None));
         }
+
+        if bad_arg.is_none() {
+            // SAFETY: `GetEnvironmentStringsW` returns a double-NUL-terminated UTF-16 block
+            // (or null), owned until `FreeEnvironmentStringsW`.
+            let env_ptr = unsafe { blaze_sys::windows::system::GetEnvironmentStringsW() };
+            if !env_ptr.is_null() {
+                let mut len = 0usize;
+                // SAFETY: block ends with a double NUL (`0u16, 0u16`), or single NUL if empty.
+                loop {
+                    let unit = unsafe { *env_ptr.add(len) };
+                    len += 1;
+                    if unit == 0 && (len == 1 || unsafe { *env_ptr.add(len - 2) } == 0) {
+                        break;
+                    }
+                }
+                // SAFETY: `env_ptr` is valid for `len` `u16` units until `FreeEnvironmentStringsW`.
+                let env_units = unsafe { core::slice::from_raw_parts(env_ptr, len) };
+                parse_windows_env_block(env_units, |entry| {
+                    let start = slab.len();
+                    let mut utf8 = [0u8; 4];
+                    let mut valid = true;
+                    for decoded in core::char::decode_utf16(entry.iter().copied()) {
+                        match decoded {
+                            Ok('\0') => {
+                                valid = false;
+                                break;
+                            }
+                            Err(err) => {
+                                let _unpaired: u16 = err.unpaired_surrogate();
+                                valid = false;
+                                break;
+                            }
+                            Ok(ch) => slab.extend_from_slice(ch.encode_utf8(&mut utf8).as_bytes()),
+                        }
+                    }
+                    if valid {
+                        slab.push(0);
+                        env_spans.push((start, slab.len() - start));
+                    } else {
+                        slab.truncate(start);
+                    }
+                });
+                // SAFETY: `env_ptr` came from `GetEnvironmentStringsW` above and is not used after.
+                let _freed = unsafe { blaze_sys::windows::system::FreeEnvironmentStringsW(env_ptr) };
+            }
+
+            // Leak the single contiguous byte slab once for the process's life.
+            let slab_ptr = slab.as_ptr();
+            let slab_len = slab.len();
+            core::mem::forget(slab);
+            // SAFETY: `slab` was allocated on the process's static heap and forgotten above, so its
+            // `slab_len` bytes stay valid and immutable until the process exits.
+            let static_bytes: &'static [u8] =
+                if slab_len == 0 { &[] } else { unsafe { core::slice::from_raw_parts(slab_ptr, slab_len) } };
+
+            args.reserve(arg_spans.len());
+            for &(start, len) in arg_spans.iter() {
+                if let Some(bytes) = static_bytes.get(start..(start + len))
+                    && let Ok(text) = core::str::from_utf8(bytes)
+                {
+                    args.push(text);
+                }
+            }
+            env.reserve(env_spans.len());
+            for &(start, len) in env_spans.iter() {
+                if let Some(bytes) = static_bytes.get(start..(start + len))
+                    && let Ok(entry) = CStr::from_bytes_with_nul(bytes)
+                {
+                    env.push(entry);
+                }
+            }
+        }
+    }
+
+    if let Some((at, bad)) = bad_arg {
+        let (shown, offset) = match bad {
+            Some((arg, valid_up_to)) => (arg, valid_up_to),
+            None => (c"unpaired UTF-16 surrogate", 0),
+        };
+        // alloc: an error's message.
+        return Err(format!(
+            "bstd::entry: argument {at} of the command line is not UTF-8 at byte {offset} ({}): `Args` holds text",
+            shown.to_string_lossy()
+        ));
     }
     // alloc: once per process, the block, kept until exit.
     Ok(Box::leak(Box::new(Block { args: args.into_boxed_slice(), env: env.into_boxed_slice() })))
@@ -159,5 +420,99 @@ mod tests {
         assert_eq!(env.get(&name), Ok(Some(path.as_str())), "`Env` finds it by a scan of the block");
         let args = crate::args::Args::new(crate::args::ArgList::process(block));
         assert_eq!(args.get(0), std_args.first().map(alloc::string::String::as_str));
+    }
+
+    #[test]
+    fn windows_cmd_line_and_env_block_parsers() {
+        fn assert_args(cmd: &str, expected: &[&str]) {
+            let mut units = [0u16; 256];
+            let mut n_units = 0usize;
+            for u in cmd.encode_utf16() {
+                units[n_units] = u;
+                n_units += 1;
+            }
+            let mut cur = [0u16; 128];
+            let mut cur_len = 0usize;
+            let mut bytes = [0u8; 256];
+            let mut byte_len = 0usize;
+            let mut spans = [(0usize, 0usize); 16];
+            let mut n_args = 0usize;
+            super::parse_windows_cmd_line(&units[..n_units], |ev, _| {
+                match ev {
+                    Some(u) => {
+                        cur[cur_len] = u;
+                        cur_len += 1;
+                    }
+                    None => {
+                        let start = byte_len;
+                        let mut utf8 = [0u8; 4];
+                        for ch in core::char::decode_utf16(cur[..cur_len].iter().copied()) {
+                            let encoded = ch.expect("utf16").encode_utf8(&mut utf8).as_bytes();
+                            bytes[byte_len..byte_len + encoded.len()].copy_from_slice(encoded);
+                            byte_len += encoded.len();
+                        }
+                        spans[n_args] = (start, byte_len);
+                        n_args += 1;
+                        cur_len = 0;
+                    }
+                }
+                Ok(())
+            })
+            .expect("valid cmd");
+            assert_eq!(n_args, expected.len());
+            for (i, want) in expected.iter().enumerate() {
+                let (s, e) = spans[i];
+                assert_eq!(core::str::from_utf8(&bytes[s..e]).expect("utf8"), *want);
+            }
+        }
+
+        assert_args(
+            r#""C:\Program Files\blaze\blaze.exe" check --dir "C:\a b\" --msg "hi ""win""" plain"#,
+            &[
+                r"C:\Program Files\blaze\blaze.exe",
+                "check",
+                "--dir",
+                r#"C:\a b" --msg hi"#,
+                r#"win""#,
+                "plain",
+            ],
+        );
+        assert_args(
+            r#""C:\blaze\bin\blaze.exe" check --offline --dir "C:\Users\runneradmin\hello\\""#,
+            &[
+                r"C:\blaze\bin\blaze.exe",
+                "check",
+                "--offline",
+                "--dir",
+                r"C:\Users\runneradmin\hello\",
+            ],
+        );
+
+        let mut env_units = [0u16; 128];
+        let mut n_env = 0usize;
+        for u in "=C:=C:\\work\0Path=C:\\Windows\0USERPROFILE=C:\\Users\\me\0\0".encode_utf16() {
+            env_units[n_env] = u;
+            n_env += 1;
+        }
+        env_units[n_env] = 0;
+        n_env += 1;
+        let mut bytes = [0u8; 128];
+        let mut byte_len = 0usize;
+        let mut spans = [(0usize, 0usize); 8];
+        let mut n_entries = 0usize;
+        super::parse_windows_env_block(&env_units[..n_env], |e| {
+            let start = byte_len;
+            let mut utf8 = [0u8; 4];
+            for ch in core::char::decode_utf16(e.iter().copied()) {
+                let encoded = ch.expect("utf16").encode_utf8(&mut utf8).as_bytes();
+                bytes[byte_len..byte_len + encoded.len()].copy_from_slice(encoded);
+                byte_len += encoded.len();
+            }
+            spans[n_entries] = (start, byte_len);
+            n_entries += 1;
+        });
+        assert_eq!(n_entries, 2);
+        assert_eq!(core::str::from_utf8(&bytes[spans[0].0..spans[0].1]).expect("utf8"), "Path=C:\\Windows");
+        assert_eq!(core::str::from_utf8(&bytes[spans[1].0..spans[1].1]).expect("utf8"), "USERPROFILE=C:\\Users\\me");
     }
 }

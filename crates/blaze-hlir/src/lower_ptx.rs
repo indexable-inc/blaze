@@ -18,6 +18,7 @@ use blaze_own::{BrandedAlloc, LinearGuard, UnmanagedString, UnmanagedVec};
 use crate::ir::{
     AddrSpace, BinaryOp, FusedSink, FusedStage, GpuBuiltinKind, HlirModule, HlirTy, MonoidOp,
     NodeId, NodeKind, NumericPolicy, RangeU32, RegionId, ScalarTy, UnaryOp, ValDef, ValId,
+    u64_low_u8, usize_to_u32_sat,
 };
 use crate::lower_gpu::LowerGpuError;
 use crate::verify::{MAX_REGION_DEPTH, VerifiedHlir};
@@ -26,7 +27,7 @@ use crate::verify::{MAX_REGION_DEPTH, VerifiedHlir};
 const LOG2_E_F32_BITS: u32 = 0x3FB8_AA3B;
 
 /// Target NVIDIA GPU SM architecture for direct PTX emission.
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Default)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum PtxTarget {
     /// NVIDIA Ampere (`sm_80`, PTX 8.4).
     #[default]
@@ -74,7 +75,7 @@ impl PtxTarget {
 }
 
 /// Options controlling direct PTX 8.4 / 8.7 emission.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub struct PtxEmitOpts<'a> {
     /// Entry-point kernel name override (if `None`, uses the HLIR function's own name).
     pub entry_name: Option<&'a str>,
@@ -196,7 +197,8 @@ pub fn emit_ptx<'id, A: Allocator>(
         scan_stack.push(alloc, root);
         while let Some(rid) = scan_stack.pop() {
             for &nid in module.region_nodes(rid) {
-                match module.node_kinds()[nid.index()] {
+                let Some(&kind) = module.node_kinds().get(nid.index()) else { continue };
+                match kind {
                     NodeKind::If { then_region, else_region, .. } => {
                         scan_stack.push(alloc, then_region);
                         scan_stack.push(alloc, else_region);
@@ -290,7 +292,7 @@ pub fn emit_ptx<'id, A: Allocator>(
 
     // Typed register declarations for all value ports in this module.
     for v_idx in 0..module.val_count() {
-        let vid = ValId(v_idx as u32);
+        let vid = ValId(usize_to_u32_sat(v_idx));
         match module.val_ty(vid) {
             Some(HlirTy::Ptr { .. }) => {
                 out.push_str(alloc, "    .reg .u64 %v");
@@ -366,13 +368,14 @@ pub fn emit_ptx<'id, A: Allocator>(
         let rid = top.region;
         let nodes = module.region_nodes(rid);
 
-        if top.next_node < nodes.len() {
-            let nid = nodes[top.next_node];
+        if let Some(&nid) = nodes.get(top.next_node) {
             top.next_node += 1;
-            let kind = module.node_kinds()[nid.index()];
-            let policy = module.node_policies()[nid.index()];
+            let Some(&kind) = module.node_kinds().get(nid.index()) else { continue };
+            let policy =
+                module.node_policies().get(nid.index()).copied().unwrap_or(NumericPolicy::STRICT);
             let outs = module.node_outputs(nid);
-            let out_range = module.node_output_ranges()[nid.index()];
+            let out_range =
+                module.node_output_ranges().get(nid.index()).copied().unwrap_or(RangeU32::EMPTY);
 
             match kind {
                 NodeKind::If { cond, inputs, then_region, else_region } => {
@@ -428,7 +431,7 @@ pub fn emit_ptx<'id, A: Allocator>(
                         out.push_str(alloc, ";\n    @%p_tmp bra L_sw_arm_");
                         push_u32(&mut out, alloc, lbl);
                         out.push(alloc, '_');
-                        push_u32(&mut out, alloc, i as u32);
+                        push_u32(&mut out, alloc, usize_to_u32_sat(i));
                         out.push_str(alloc, ";\n");
                     }
                     out.push_str(alloc, "    bra L_sw_def_");
@@ -648,23 +651,23 @@ pub fn emit_ptx<'id, A: Allocator>(
                     push_u32(&mut out, alloc, label_id);
                     out.push_str(alloc, ";\n");
                     let arm_slice = module.switch_arm_slice(arms);
-                    if next_arm < arm_slice.len() {
+                    if let Some(&arm) = arm_slice.get(next_arm) {
                         out.push_str(alloc, "L_sw_arm_");
                         push_u32(&mut out, alloc, label_id);
                         out.push(alloc, '_');
-                        push_u32(&mut out, alloc, next_arm as u32);
+                        push_u32(&mut out, alloc, usize_to_u32_sat(next_arm));
                         out.push_str(alloc, ":\n");
                         emit_copy_regs(
                             module,
                             &mut out,
-                            module.region_params(arm_slice[next_arm].region),
+                            module.region_params(arm.region),
                             module.val_slice(inputs),
                             alloc,
                         );
                         stack.push(
                             alloc,
                             PtxFrame {
-                                region: arm_slice[next_arm].region,
+                                region: arm.region,
                                 next_node: 0,
                                 finish: PtxFinish::SwitchArm {
                                     arms,
@@ -989,8 +992,9 @@ fn emit_ptx_pure_region<'id, A: Allocator>(
     alloc: &BrandedAlloc<'id, A>,
 ) {
     for &nid in module.region_nodes(region) {
-        let kind = module.node_kinds()[nid.index()];
-        let policy = module.node_policies()[nid.index()];
+        let Some(&kind) = module.node_kinds().get(nid.index()) else { continue };
+        let policy =
+            module.node_policies().get(nid.index()).copied().unwrap_or(NumericPolicy::STRICT);
         let outs = module.node_outputs(nid);
         emit_ptx_simple_node(module, out, kind, policy, outs, alloc);
     }
@@ -1594,23 +1598,37 @@ fn push_reg<'id, A: Allocator>(
     push_u32(out, alloc, v.0);
 }
 
+#[inline]
+const fn hex_char(nibble: u8) -> char {
+    match nibble & 0xF {
+        0 => '0',
+        1 => '1',
+        2 => '2',
+        3 => '3',
+        4 => '4',
+        5 => '5',
+        6 => '6',
+        7 => '7',
+        8 => '8',
+        9 => '9',
+        10 => 'A',
+        11 => 'B',
+        12 => 'C',
+        13 => 'D',
+        14 => 'E',
+        _ => 'F',
+    }
+}
+
 fn push_ptx_f32_hex<'id, A: Allocator>(
     out: &mut UnmanagedString<'id>,
     alloc: &BrandedAlloc<'id, A>,
     bits: u32,
 ) {
-    const HEX: &[u8; 16] = b"0123456789ABCDEF";
-    let mut buf = [0u8; 10];
-    buf[0] = b'0';
-    buf[1] = b'f';
-    let mut i = 0usize;
-    while i < 8 {
-        let shift = (7 - i) * 4;
-        buf[2 + i] = HEX[((bits >> shift) & 0xF) as usize];
-        i += 1;
-    }
-    if let Ok(s) = core::str::from_utf8(&buf) {
-        out.push_str(alloc, s);
+    out.push_str(alloc, "0f");
+    for b in bits.to_be_bytes() {
+        out.push(alloc, hex_char(b >> 4));
+        out.push(alloc, hex_char(b));
     }
 }
 
@@ -1623,15 +1641,20 @@ fn push_u64<'id, A: Allocator>(
         out.push(alloc, '0');
         return;
     }
-    let mut buf = [0u8; 20];
-    let mut i = buf.len();
-    while v > 0 {
-        i -= 1;
-        buf[i] = b'0' + (v % 10) as u8;
+    let mut buf = ['0'; 20];
+    let mut len = 0usize;
+    for slot in buf.iter_mut() {
+        if v == 0 {
+            break;
+        }
+        *slot = char::from(b'0' + u64_low_u8(v % 10));
         v /= 10;
+        len += 1;
     }
-    if let Ok(s) = core::str::from_utf8(&buf[i..]) {
-        out.push_str(alloc, s);
+    if let Some(digits) = buf.get(..len) {
+        for &ch in digits.iter().rev() {
+            out.push(alloc, ch);
+        }
     }
 }
 
@@ -1651,8 +1674,6 @@ fn push_i64<'id, A: Allocator>(
 ) {
     if v < 0 {
         out.push(alloc, '-');
-        push_u64(out, alloc, v.unsigned_abs());
-    } else {
-        push_u64(out, alloc, v as u64);
     }
+    push_u64(out, alloc, v.unsigned_abs());
 }

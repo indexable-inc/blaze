@@ -9,7 +9,7 @@
 //! 4. `promote_heap_to_stack` -> `rewrite_local_aos_to_soa` -> `auto_vectorize_loops` splitting
 //!    a non-escaping 64B AoS buffer into unit-stride hot columns and dropping cold stores.
 
-use blaze_own::{Vec, testing::TestHeap};
+use blaze_own::{Erased, Vec, testing::TestHeap};
 
 use crate::{
     Block, BlockKind, Flags, Func, IntCond, Op, Ty, View,
@@ -23,9 +23,8 @@ use crate::{
     pre::eliminate_partial_redundancies,
     print,
     simplify::{
-        AllocRole, RegBudget, apply_semantic_proofs_auto, auto_vectorize_loops, dead,
-        egraph::{hoist_loop_invariants, opt_optimize_fixpoint},
-        fuse_streams, promote_heap_to_stack, rewrite_local_aos_to_soa,
+        AegraphOpts, AllocRole, aegraph_optimize, apply_semantic_proofs_auto, auto_vectorize_loops,
+        dead, fuse_streams, hoist_loop_invariants, promote_heap_to_stack, rewrite_local_aos_to_soa,
     },
     summary::FnSummary,
     verify,
@@ -116,8 +115,9 @@ fn pure_proof_to_lir_attrs_hoists_cse_pre_dce_across_stores() {
     assert!(FnAttrs(pure_fn.view().head.attrs).is_pure());
     let summary = FnSummary::compute(pure_fn.view(), &TestHeap);
     assert!(summary.is_pure, "FnSummary::is_pure must reflect FnAttrs::PURE");
-    let bytes = persist::to_bytes(&pure_fn.view());
-    let rt_view = persist::read(&bytes).expect("persisted FnAttrs::PURE LIR reads cleanly");
+    let bytes = persist::to_bytes_in(&pure_fn.view(), TestHeap);
+    let aligned = blaze_format::AlignedIn::copy_from(&bytes, TestHeap);
+    let rt_view = persist::read(&aligned).expect("persisted FnAttrs::PURE LIR reads cleanly");
     assert!(FnAttrs(rt_view.head.attrs).is_pure());
     let text = print(pure_fn.view());
     let parsed = parse(&text).expect("printed FnAttrs::PURE LIR parses cleanly");
@@ -211,16 +211,17 @@ fn pure_proof_to_lir_attrs_hoists_cse_pre_dce_across_stores() {
     assert_eq!(count_op_in_block(after_sem.func.view(), 0, Op::Call), 1, "hoisted call must live in entry preheader");
     assert_eq!(count_op_in_block(after_sem.func.view(), 2, Op::Call), 0, "loop body must contain 0 calls");
 
-    // 2c. `egraph::hoist_loop_invariants` and `opt_optimize_fixpoint` ALSO hoist `Flags::PURE` out of the loop across stores!
+    // 2c. `licm::hoist_loop_invariants` and `aegraph_optimize` ALSO hoist & CSE `Flags::PURE` out of the loop across stores!
     let (after_licm, licm_hoisted) = hoist_loop_invariants(after_dce.view(), TestHeap).unwrap();
     assert!(licm_hoisted >= 1, "hoist_loop_invariants must hoist Flags::PURE call out of loop across stores");
     assert_eq!(count_op_in_block(after_licm.view(), 2, Op::Call), 0, "hoist_loop_invariants must leave 0 calls in loop body");
-    let after_eg = opt_optimize_fixpoint(after_dce.view(), RegBudget::AARCH64, 3, |_| 1, TestHeap).unwrap();
-    assert_eq!(count_op(after_eg.func.view(), Op::Call), 1, "egraph + LICM must collapse 2 pure calls across stores to 1");
+    let erased = Erased::new(TestHeap);
+    let after_eg = aegraph_optimize(after_licm.view(), AegraphOpts::new(true), erased.handle()).unwrap();
+    assert_eq!(count_op(after_eg.func.view(), Op::Call), 1, "aegraph + LICM must collapse 2 pure calls across stores to 1");
     assert_eq!(
         count_op_in_block(after_eg.func.view(), 0, Op::Call),
         1,
-        "egraph LICM must hoist Flags::PURE call into preheader across stores"
+        "LICM + aegraph must hoist Flags::PURE call into preheader across stores"
     );
 
     // 2d. `pre::eliminate_partial_redundancies` ALSO eliminates redundant `Flags::PURE` calls across stores!
@@ -269,7 +270,9 @@ fn pure_proof_to_lir_attrs_hoists_cse_pre_dce_across_stores() {
     };
     let want_ptr = eval::run_calls_in(ptr_pure_fn.view(), root_id, &[Val::Int(10)], FUEL, &bank, TestHeap).unwrap();
     let sem_ptr = apply_semantic_proofs_auto(ptr_pure_fn.view(), TestHeap).unwrap().func;
-    let eg_ptr = opt_optimize_fixpoint(ptr_pure_fn.view(), RegBudget::AARCH64, 3, |_| 1, TestHeap).unwrap().func;
+    let eg_ptr = aegraph_optimize(ptr_pure_fn.view(), AegraphOpts::new(true), erased.handle())
+        .unwrap()
+        .func;
     let (pre_ptr, _) = eliminate_partial_redundancies(ptr_pure_fn.view(), TestHeap).unwrap();
     assert_eq!(eval::run_calls_in(sem_ptr.view(), root_id, &[Val::Int(10)], FUEL, &bank, TestHeap).unwrap(), want_ptr);
     assert_eq!(eval::run_calls_in(eg_ptr.view(), root_id, &[Val::Int(10)], FUEL, &bank, TestHeap).unwrap(), want_ptr);

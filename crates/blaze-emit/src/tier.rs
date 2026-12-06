@@ -5,9 +5,12 @@
 //!   the one new form by `blaze_tier::record::from_v1` (D100 point 11), so every tier hands the
 //!   harness, the placer and the run path the same [`Emitted`]. It is the oracle tier: the tier
 //!   equality harness (`tier_tests.rs`) runs it and every other tier against LIR's evaluator.
-//! - [`FastTier`]: the zero-midend, RPO-layout, single-pass bitmask linear-scan cold JIT tier
-//!   (`TierName::Fast`) delegating directly to [`crate::Optimizer::fast`] (`EmitProfile::Fast`)
-//!   with zero runtime overhead.
+//! - [`FastTier`]: the cold JIT tier (`TierName::Fast`). On AArch64, eligible functions stream
+//!   directly from `misel`'s single canonical selector into [`crate::tpde_a64::DirectEncodeSink`]
+//!   (`supports_tpde_stream` -> `misel::emit_tpde_stream_a64`) with **zero `MFunc` materialization,
+//!   zero `mverify`, and zero `mra_fast`**, pinning innermost-loop φs in `X19..=X26`. Non-eligible
+//!   functions (floats, SIMD, `I128`, unwind/switch/atomics, x86-64) route cleanly through
+//!   [`crate::Optimizer::fast`] (`EmitProfile::Fast`).
 
 use blaze_lir::Verified;
 use blaze_own::Alloc;
@@ -15,12 +18,12 @@ use blaze_tier::{Arch, Emitted, Machine, Names, Tier, TierError, TierName};
 
 use crate::{EmitError, Isa, Os, RecordEmitError, emit_record};
 
-/// The Fast tier: zero-midend, RPO-layout, single-pass bitmask linear-scan cold JIT codegen
-/// (`Optimizer::fast()` / `EmitProfile::Fast`) for AArch64 and x86-64.
+/// The Fast tier: zero-`MFunc` TPDE stream-fused AArch64 cold JIT (`DirectEncodeSink` with
+/// innermost-loop φs pinned in `X19..=X26`) for eligible scalar/int/ptr/branch/loop/slot/call
+/// functions, routing non-eligible functions and x86-64 cleanly to [`crate::Optimizer::fast`].
 ///
-/// Delegates directly to [`crate::Optimizer::fast`] with zero mid-end rounds and zero runtime
-/// overhead, retagging any [`TierError`] to [`TierName::Fast`] so every refusal obeys the seam
-/// contract ("Every variant names the tier").
+/// Every [`TierError`] names [`TierName::Fast`] per the seam contract ("Every variant names the
+/// tier").
 pub struct FastTier;
 
 impl Tier for FastTier {
@@ -37,6 +40,17 @@ impl Tier for FastTier {
         if machine.os == blaze_tier::Os::Device {
             return Err(TierError::Machine { tier: Self::NAME, machine });
         }
+        if machine.arch == Arch::Arm64 && crate::tpde_a64::supports_tpde_stream(func.view()) {
+            let (emitted, _stats) = crate::opt::misel::emit_tpde_stream_a64(
+                func,
+                names,
+                machine,
+                crate::CallMode::GotSlot,
+                alloc,
+            )
+            .map_err(|err| retag_tier_error(err, Self::NAME))?;
+            return Ok(emitted);
+        }
         crate::Optimizer::fast()
             .emit(func, names, machine, alloc)
             .map_err(|err| retag_tier_error(err, Self::NAME))
@@ -51,7 +65,6 @@ fn retag_tier_error(err: TierError, tier: TierName) -> TierError {
         TierError::Refused { inst, what, .. } => TierError::Refused { tier, inst, what },
         TierError::NoName { of, .. } => TierError::NoName { tier, of },
         TierError::Machine { machine, .. } => TierError::Machine { tier, machine },
-        TierError::Table { error, .. } => TierError::Table { tier, error },
         TierError::TooLarge { what, .. } => TierError::TooLarge { tier, what },
         TierError::Record { error, .. } => TierError::Record { tier, error },
         TierError::Pass { pass, error, .. } => TierError::Pass { tier, pass, error },
@@ -158,7 +171,7 @@ mod tests {
     use blaze_lir::verify;
     use blaze_own::{Alloc, Vec};
     use blaze_tier::record::{encode, read, seal};
-    use blaze_tier::{Arch, Machine, Named, Names, Os, Outside, RoutinePlaces, Tier, TierError, TierName, first_tier};
+    use blaze_tier::{Arch, Machine, Named, Names, Os, Outside, RoutinePlaces, Tier, TierError, TierName};
 
     use super::FastTier;
 
@@ -186,7 +199,6 @@ mod tests {
             os: if cfg!(target_os = "macos") { Os::MacOs } else { Os::Linux },
             features: Machine::LSE,
         };
-        assert_eq!(first_tier(func.view(), arm64, false), FastTier::NAME);
         let a64_emitted = FastTier
             .emit(verified, &Nameless, arm64, Alloc::global())
             .expect("FastTier must emit verified arm64 LIR");
@@ -204,7 +216,6 @@ mod tests {
             os: Os::Linux,
             features: Machine::X64_LEVEL,
         };
-        assert_eq!(first_tier(func.view(), x64, false), FastTier::NAME);
         let x64_emitted = FastTier
             .emit(verified, &Nameless, x64, Alloc::global())
             .expect("FastTier must emit verified x86-64 LIR");
@@ -216,6 +227,110 @@ mod tests {
         let x64_view = read(x64_bytes.as_slice()).expect("sealed FastTier x86-64 CodeRecord must read");
         assert!(!x64_view.code().is_empty());
         assert!(x64_view.is_x86_64());
+    }
+
+    #[test]
+    fn fast_tier_streams_sum_func_through_tpde_direct_encode_and_runs_bit_exact() {
+        let alloc = Alloc::global();
+        let func = crate::tests::sum_func();
+        let verified = verify(func.view()).expect("sum_func must verify");
+
+        assert!(
+            crate::tpde_a64::supports_tpde_stream(func.view()),
+            "sum_func must be admitted by supports_tpde_stream"
+        );
+
+        let arm64 = Machine {
+            arch: Arch::Arm64,
+            os: if cfg!(target_os = "macos") { Os::MacOs } else { Os::Linux },
+            features: Machine::LSE,
+        };
+
+        // Causal proof: `FastTier::emit` emits byte-for-byte identical machine code to the
+        // zero-`MFunc` TPDE stream path (`emit_tpde_stream_a64` -> `DirectEncodeSink`), with
+        // innermost-loop phis pinned to `X19..=X26` and zero spill slots!
+        let (direct_emitted, stats) = crate::opt::misel::emit_tpde_stream_a64(
+            verified,
+            &Nameless,
+            arm64,
+            crate::CallMode::GotSlot,
+            alloc,
+        )
+        .expect("emit_tpde_stream_a64 must emit sum_func");
+        assert!(
+            stats.pinned_loop_phis >= 2,
+            "sum_func loop phis (i, acc) must be pinned to X19..X26, got {}",
+            stats.pinned_loop_phis
+        );
+        assert_eq!(stats.stack_slots, 0, "all loop-live values pinned: zero spill slots");
+
+        let fast_emitted = FastTier
+            .emit(verified, &Nameless, arm64, alloc)
+            .expect("FastTier::emit must succeed on sum_func");
+        assert_eq!(
+            fast_emitted.code.as_slice(),
+            direct_emitted.code.as_slice(),
+            "FastTier::emit must route sum_func through the zero-MFunc DirectEncodeSink path"
+        );
+        assert_eq!(fast_emitted.unwind_frame, direct_emitted.unwind_frame);
+
+        let sealed = seal(fast_emitted).expect("FastTier TPDE record must seal into bzcode10");
+        let mut bytes = Vec::new_in(alloc);
+        encode(&sealed, &mut bytes);
+        let rec_view = read(bytes.as_slice()).expect("sealed bzcode10 record must read back");
+        assert!(!rec_view.is_x86_64());
+        assert_eq!(
+            rec_view.code().len(),
+            usize::try_from(stats.code_words).unwrap_or(0) * 4
+        );
+
+        #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+        {
+            use blaze_code::image::ImageError;
+            use blaze_code::place::{At, Words};
+            use blaze_code::record::{Symbol, Target};
+            use blaze_launch_rt::exec::Executable;
+            use blaze_lir::eval::{self, Outcome, Val};
+            use blaze_tier::record::place;
+
+            struct NoWords;
+            impl Words for NoWords {
+                fn word(&mut self, target: Target, _call: bool) -> Result<u64, ImageError> {
+                    Err(ImageError::Unbound { target })
+                }
+                fn value(&mut self, target: Target) -> Result<u64, ImageError> {
+                    Err(ImageError::Unbound { target })
+                }
+            }
+
+            let sym = Symbol::of_name("fast_tier_tpde_sum_exec");
+            let mut done = Ok(());
+            let exec = Executable::written(rec_view.code().len(), 16, |code, relro_buf| {
+                let relro = &mut relro_buf[..rec_view.relro().len()];
+                let at = At { code: code.as_ptr() as u64, relro: relro.as_ptr() as u64 };
+                let mut words = NoWords;
+                done = place(&rec_view, sym, at, &mut words, code, relro);
+            })
+            .expect("W^X executable maps");
+            done.expect("bzcode10 places cleanly");
+
+            for n in [0u64, 1, 2, 7, 10, 100, 1000] {
+                let got = crate::tests::run::call(&exec, [n, 0, 0, 0]);
+                let want = match eval::run_in(func.view(), &[Val::Int(u128::from(n))], 50_000, alloc)
+                    .expect("LIR evaluator succeeds")
+                {
+                    Outcome::Returned(out) => match out[0] {
+                        Val::Int(v) => {
+                            let lo = v.to_le_bytes();
+                            u64::from_le_bytes([lo[0], lo[1], lo[2], lo[3], lo[4], lo[5], lo[6], lo[7]])
+                        }
+                        other => panic!("expected Val::Int, got {other:?}"),
+                    },
+                    other => panic!("unexpected eval outcome: {other:?}"),
+                };
+                assert_eq!(got, want, "FastTier TPDE sum({n}) diverged from eval::run_in");
+            }
+        }
     }
 
     #[test]

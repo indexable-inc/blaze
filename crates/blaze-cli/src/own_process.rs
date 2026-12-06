@@ -3510,18 +3510,13 @@ fn boot_image_needs_opt_rescan<'id, D: Driver>(
 
 /// Deterministic, input-complete CAS key for an opt-tiered `CodeRecord` (Rule 21),
 /// covering `symbol`, the full `-O0` `base_code_key` (body, reads, ground types, edition,
-/// settings, toolchain, producer), target OS/LSE, `features`, and `TierName::Optimized`.
+/// settings, toolchain, producer), target OS/LSE, `features`, and `TierName::Optimizer`.
 pub(crate) fn opt_ptr_key(symbol: [u8; 32], base_code_key: [u8; 32], isa: Isa, features: u64) -> CasKey {
     let os_byte: u8 = match isa.os {
         Os::MacOs => 1,
         Os::Linux => 2,
     };
-    let tier_byte: u8 = match TierName::Optimized {
-        TierName::Reference => 0,
-        TierName::Fast => 1,
-        TierName::Optimized => 2,
-        TierName::Optimizer => 3,
-    };
+    let tier_byte: u8 = TierName::Optimizer as u8;
     let mut h = Hasher::new(OPT_CODE_KEY_DOMAIN);
     h.part(OPT_CODE_TAG);
     h.part(&symbol);
@@ -3555,12 +3550,7 @@ pub(crate) fn opt_ptr_key_with_inlined(
         Os::MacOs => 1,
         Os::Linux => 2,
     };
-    let tier_byte: u8 = match TierName::Optimized {
-        TierName::Reference => 0,
-        TierName::Fast => 1,
-        TierName::Optimized => 2,
-        TierName::Optimizer => 3,
-    };
+    let tier_byte: u8 = TierName::Optimizer as u8;
     let mut h = Hasher::new(OPT_CODE_KEY_DOMAIN);
     h.part(OPT_INLINED_CODE_TAG);
     h.part(&symbol);
@@ -4380,6 +4370,121 @@ fn append_tier_up_skip(
     }
 }
 
+/// Staged compiled OSR loop-entry variant waiting for `JitEffect::EmitOsrReady` to place it onto
+/// the run wire (`TierUpDown::OsrReady`).
+struct PendingOsrReady<'a> {
+    record_id: [u8; 32],
+    code_bytes: AVec<'a, u8>,
+    values: AVec<'a, u8>,
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "TierUpDown::OsrReady wire encoder carrying slot, symbol, header, record, code, values, and output buffer"
+)]
+fn append_osr_ready(
+    seq: &mut u64,
+    slot: Slot,
+    symbol: [u8; 32],
+    header: u32,
+    record_id: [u8; 32],
+    code_bytes: &[u8],
+    values: &[u8],
+    alloc: Alloc<'_>,
+    out: &mut WireOut<Alloc<'_>>,
+) {
+    let mut buf: AVec<'_, u8> = Vec::new_in(alloc);
+    let msg = TierUpDown::OsrReady {
+        slot,
+        symbol: WireSymbol(symbol),
+        header,
+        record: RecordId(record_id),
+        code_record: code_bytes,
+        values,
+    };
+    let max_wire_len = usize::try_from(LONGEST_FRAME).unwrap_or(usize::MAX).saturating_add(4);
+    if msg.encode(*seq, &mut buf).is_ok() && buf.len() <= max_wire_len {
+        *seq = seq.wrapping_add(1);
+        out.extend_from_slice(buf.as_slice());
+    }
+}
+
+/// Compiles a mid-loop OSR variant for `(symbol, header)` from the published fast `CodeRecord`'s
+/// `loops`/`live` table and cached `BLZLIR02` via `run_parent::compile_osr_variant_in` (which uses
+/// `blaze_lir::loop_entry::entry_variant`), then resolves any late-bound source-position values.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "parent OSR compiler reads published fast record, BLZLIR02 cache/CAS, machine config, and resolves position values"
+)]
+fn compile_osr_ready_payload<'r, 'a, 'm, F: Front, StoreD: Driver>(
+    symbol: [u8; 32],
+    header: u32,
+    needs: &Needs<'a>,
+    lazy: &mut Lazy<'r, 'a, TierUpFront<'a, 'm, F, StoreD>, Chosen<'r, 'a>>,
+    lent: &'m Lent<StoreD, StoreAlloc>,
+    blzlir_cache: Option<&BlzlirBodyCache>,
+    isa: Isa,
+    machine: ExportLtoMachine,
+    blzlir_cas_keys: &mut Vec<CasKey, Alloc<'a>>,
+    alloc: Alloc<'a>,
+) -> Option<PendingOsrReady<'a>> {
+    let fast_rec_id = needs.published_record(&symbol)?;
+    let Ok(fast_frame) = Frame::new(bstd::mem::Tag::Other) else {
+        return None;
+    };
+    let mut fast_buf = bstd::mem::Bytes::new_in(&fast_frame, "fast code record for mid-loop OSR");
+    if lazy.read_record(&fast_rec_id, &mut fast_buf).is_err() {
+        return None;
+    }
+
+    let cached_arc = blzlir_cache.and_then(|c| c.get(CodeSymbol(symbol)));
+    let blzlir_bytes: &[u8] = if let Some(ref entry) = cached_arc {
+        entry.bytes.as_slice()
+    } else {
+        let producer = lazy.image_sources().0.producer();
+        let cas_hit: Option<(&'m [u8], Option<CasKey>, Option<CasKey>)> = lazy
+            .image_sources()
+            .0
+            .blzlir_key(&symbol)
+            .and_then(|lir_key| {
+                let cas_key = CasKey(ContentId(lir_key));
+                match lent.get(&cas_key) {
+                    Ok(Some(held_lir)) => Some((held_lir.bytes, Some(cas_key), None)),
+                    Ok(None) => None,
+                    Err(why) => {
+                        bstd::error::ignored(why, Ignore::OptionalOptCas);
+                        None
+                    }
+                }
+            })
+            .or_else(|| {
+                let (_, base_key) = needs.symbol_slot_key(&symbol)?;
+                load_blzlir_by_base_key(lent, symbol, base_key.0.0, producer, isa, machine.features)
+                    .map(|(bytes, ptr, rec)| (bytes, Some(ptr), Some(rec)))
+                    .or_else(|| {
+                        lazy.fetch_cached_blzlir(symbol, base_key.0.0, producer, machine, lent)
+                            .map(|(bytes, key)| (bytes, Some(key), None))
+                    })
+            });
+        let (bytes, k1, k2) = cas_hit?;
+        if let Some(k) = k1 {
+            blzlir_cas_keys.push(k);
+        }
+        if let Some(k) = k2 {
+            blzlir_cas_keys.push(k);
+        }
+        bytes
+    };
+
+    let (record_id, code_bytes) =
+        run_parent::compile_osr_variant_in(fast_buf.as_slice(), blzlir_bytes, header, machine, alloc)?;
+    let mut values: AVec<'a, u8> = Vec::new_in(alloc);
+    if !resolve_opt_values_in(lazy, symbol, code_bytes.as_slice(), &mut values) {
+        return None;
+    }
+    Some(PendingOsrReady { record_id, code_bytes, values })
+}
+
 fn nanos_of(d: Duration) -> Nanos {
     Nanos(u64::try_from(d.as_nanos()).unwrap_or(u64::MAX))
 }
@@ -5053,6 +5158,7 @@ fn drain_tiered_effects<'r, 'a, 'm, 't, 'id, C, F, StoreD, P, D, BA>(
     tier_up_seq: &mut u64,
     pending_compile_jobs: &mut ByHash<[u8; 32], run_parent::PooledJob, Alloc<'a>>,
     pending_tier_up_jobs: &mut ByHash<[u8; 32], TierUpDispatch<'t>, Alloc<'a>>,
+    pending_osr_ready: &mut ByHash<([u8; 32], u32), PendingOsrReady<'a>, Alloc<'a>>,
     settle_blocked: &mut ByHash<[u8; 32], [u8; 32], Alloc<'a>>,
     effects: &mut AVec<'a, JitEffect>,
     follow_effects: &mut AVec<'a, JitEffect>,
@@ -5532,6 +5638,49 @@ where
                             append_tier_up_skip(tier_up_seq, Slot(slot.0), symbol.0, alloc, out);
                         }
                     }
+                    JitEffect::DispatchOsr { run, symbol, header, .. } => {
+                        let ok = if let Some(ready) = compile_osr_ready_payload(
+                            symbol.0,
+                            header,
+                            needs,
+                            lazy,
+                            lent,
+                            pool.blzlir_cache(),
+                            isa,
+                            machine,
+                            blzlir_cas_keys,
+                            alloc,
+                        ) {
+                            pending_osr_ready.insert((symbol.0, header), ready);
+                            true
+                        } else {
+                            false
+                        };
+                        sched
+                            .step(
+                                JitEvent::OsrFinished { run, symbol, header, ok, now: now_ns },
+                                follow_effects,
+                            )
+                            .map_err(|err| jit_sched_error(symbol.0, err, shared))?;
+                    }
+                    JitEffect::EmitOsrReady { slot, symbol, header, .. } => {
+                        if let Some(ready) = pending_osr_ready.remove(&(symbol.0, header))
+                            && *open
+                        {
+                            out_flush.compact(out);
+                            append_osr_ready(
+                                tier_up_seq,
+                                Slot(slot.0),
+                                symbol.0,
+                                header,
+                                ready.record_id,
+                                ready.code_bytes.as_slice(),
+                                ready.values.as_slice(),
+                                alloc,
+                                out,
+                            );
+                        }
+                    }
                 }
             }
             effects.clear();
@@ -5724,6 +5873,7 @@ where
 
     let mut pending_compile_jobs: ByHash<[u8; 32], run_parent::PooledJob, Alloc<'a>> = ByHash::new_in(alloc);
     let mut pending_tier_up_jobs: ByHash<[u8; 32], TierUpDispatch<'t>, Alloc<'a>> = ByHash::new_in(alloc);
+    let mut pending_osr_ready: ByHash<([u8; 32], u32), PendingOsrReady<'a>, Alloc<'a>> = ByHash::new_in(alloc);
     let mut settle_blocked: ByHash<[u8; 32], [u8; 32], Alloc<'a>> = ByHash::new_in(alloc);
     let mut effects: AVec<'a, JitEffect> = Vec::new_in(alloc);
     let mut follow_effects: AVec<'a, JitEffect> = Vec::new_in(alloc);
@@ -5760,6 +5910,7 @@ where
                 &mut tier_up_seq,
                 &mut pending_compile_jobs,
                 &mut pending_tier_up_jobs,
+                &mut pending_osr_ready,
                 &mut settle_blocked,
                 &mut effects,
                 &mut follow_effects,
@@ -6281,6 +6432,37 @@ where
                                         } else {
                                             append_tier_up_skip(&mut tier_up_seq, req.slot, sym, alloc, out);
                                         }
+                                    }
+                                    TierUpUp::OsrRequest { slot, symbol, header, loop_depth, urgency: _ } => {
+                                        let sym = symbol.0;
+                                        if needs
+                                            .mark_executed(ExecutedSym(symbol))
+                                            .map_err(LoopError::Parent)?
+                                        {
+                                            lazy.note_executed_speculative();
+                                            lazy.prefetch_executed_symbol(
+                                                sym,
+                                                tier_table.has_pgo_weights().then_some(&*tier_table as &dyn PgoWeights),
+                                                jit_config.max_speculative_queued,
+                                                shared,
+                                                &mut new_spec_jobs,
+                                                &mut new_cached_ready,
+                                            );
+                                        }
+                                        tier_table.record_heat(brand_alloc, sym, TIER_UP_CALL_THRESHOLD);
+                                        sched
+                                            .step(
+                                                JitEvent::RequestOsr {
+                                                    run: TIERED_RUN_ID,
+                                                    slot: SlotId(slot.0),
+                                                    symbol: RunSymbol(sym),
+                                                    header,
+                                                    loop_depth,
+                                                    now: msg_now_ns,
+                                                },
+                                                &mut effects,
+                                            )
+                                            .map_err(|err| jit_sched_error(sym, err, shared))?;
                                     }
                                 }
                                 served = served.saturating_add(1);

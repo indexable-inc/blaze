@@ -62,7 +62,7 @@ const parse = (s: string): Spec => {
 
 const patches: string[] = [];
 /** Files committed as a prepared target holds them (`path=target`): the path in the repo and the target's blob. */
-const whole: { rel: string; target: string }[] = [];
+const whole: { rel: string; target: string; head: string }[] = [];
 for (const spec of specs.map(parse)) {
 	const rel = path.join(prefix, spec.file);
 	if (spec.as) {
@@ -78,9 +78,19 @@ for (const spec of specs.map(parse)) {
 			try {
 				const [h, b, t] = ['head', 'base', 'target'].map((n) => path.join(dir, n));
 				await Promise.all([Bun.write(h, head), Bun.write(b, was), Bun.write(t, text)]);
-				const m = await $`git merge-file -p ${h} ${b} ${t}`.nothrow().quiet();
-				if (m.exitCode !== 0) throw new Error(`commit-hunks: ${spec.file} changed on HEAD since ${on} and the target does not merge onto it (${m.exitCode} conflicts): remake it on HEAD`);
-				text = m.stdout.toString();
+				// A file with a merge driver (.gitattributes `merge=<name>`) merges with it, as git's own merges do.
+				const named = (await $`git -C ${repo} check-attr merge -- ${rel}`.text()).trim().split(': ').at(-1) as string;
+				const driver = ['unspecified', 'set', 'unset'].includes(named) ? '' : (await $`git -C ${repo} config merge.${named}.driver`.nothrow().text()).trim();
+				if (named && !['unspecified', 'set', 'unset'].includes(named) && !driver) throw new Error(`commit-hunks: ${rel} merges with the driver "${named}", not set up in this clone (site/README.md)`);
+				if (driver) {
+					const m = await $`sh -c ${driver.replaceAll('%O', b).replaceAll('%A', h).replaceAll('%B', t).replaceAll('%P', rel)}`.cwd(repo).nothrow();
+					if (m.exitCode !== 0) throw new Error(`commit-hunks: ${spec.file} changed on HEAD since ${on} and its driver "${named}" could not merge the target onto it: remake it on HEAD`);
+					text = await Bun.file(h).text();
+				} else {
+					const m = await $`git merge-file -p ${h} ${b} ${t}`.nothrow().quiet();
+					if (m.exitCode !== 0) throw new Error(`commit-hunks: ${spec.file} changed on HEAD since ${on} and the target does not merge onto it (${m.exitCode} conflicts): remake it on HEAD`);
+					text = m.stdout.toString();
+				}
 				spec.as = path.join(tmpdir(), `commit-hunks-${path.basename(spec.file)}-${process.pid}`);
 				await Bun.write(spec.as, text);
 			} finally {
@@ -91,7 +101,7 @@ for (const spec of specs.map(parse)) {
 		if (head === text) throw new Error(`commit-hunks: ${spec.as} is HEAD's ${spec.file} unchanged`);
 		const n = (await $`git --no-pager diff --no-index --no-ext-diff --no-color --numstat ${'/dev/null'} ${spec.as}`.nothrow().text()).trim();
 		console.log(`commit-hunks: ${spec.file}: as ${spec.as} (${n.split(/\s+/)[0]} lines)`);
-		whole.push({ rel, target: spec.as });
+		whole.push({ rel, target: spec.as, head });
 		continue;
 	}
 	// No context lines: a hunk is only a run of changed lines, so a lane's change a line or two from another's is its own hunk.
@@ -178,6 +188,21 @@ try {
 	if (reset.exitCode !== 0) {
 		const cmd = `git -C ${repo} reset -q HEAD -- ${files.join(' ')}`;
 		throw new Error(`commit-hunks: committed, but the shared index still holds the old entries (${reset.stderr.toString().trim()}); run: ${cmd}`);
+	}
+	// A target was made in a private copy: the shared working file never saw its change. Carry the commit into it now
+	// (working ← its HEAD-before + the committed file), so a lane committing this file by range later does not revert it.
+	for (const w of whole) {
+		const work = path.join(repo, w.rel);
+		if (!(await Bun.file(work).exists())) { await Bun.write(work, await Bun.file(w.target).bytes()); continue; }
+		const b = path.join(dir, `was-${path.basename(w.rel)}`);
+		await Bun.write(b, w.head);
+		const m = await $`git merge-file -p ${work} ${b} ${w.target}`.nothrow().quiet();
+		if (m.exitCode !== 0) {
+			console.error(`commit-hunks: committed, but ${w.rel} in the working tree conflicts with it (${m.exitCode} conflicts); merge it by hand: git merge-file ${work} <HEAD^:${w.rel}> <HEAD:${w.rel}>`);
+			continue;
+		}
+		await Bun.write(work, m.stdout);
+		console.log(`commit-hunks: ${w.rel}: the commit carried into the working file`);
 	}
 } finally {
 	await rm(dir, { recursive: true, force: true });

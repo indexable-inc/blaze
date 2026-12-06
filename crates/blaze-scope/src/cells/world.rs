@@ -19,7 +19,7 @@ use blaze_sim::Tape;
 use super::{CellPlant, Cells, DepAnswer, DepNames, FragId, Value};
 use crate::Namespace;
 use crate::facts::ScopeFacts;
-use crate::scope::{ReadList, Resolved};
+use crate::scope::Resolved;
 use crate::tests::{N, World};
 
 /// The crates solved so far, each read as a dependency of the ones after it.
@@ -138,7 +138,7 @@ pub(crate) fn solve_world<F: ScopeFacts<Name = N>>(
             if unknown > 0 {
                 return Err(format!("module {k:x}: {unknown} imports or calls the cell core left unknown"));
             }
-            by.insert(k, Resolved { scope, reads: ReadList { entries: AVec::new_in(alloc) } });
+            by.insert(k, Resolved { scope });
         }
         let held: &'static RefCell<Cells<'static, N>> = std::boxed::Box::leak(std::boxed::Box::new(RefCell::new(c)));
         solved.crates.borrow_mut().push((krate, root, held));

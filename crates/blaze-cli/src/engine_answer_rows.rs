@@ -88,7 +88,10 @@ pub(crate) fn summary(facts: &Facts) -> [u8; SUMMARY_BYTES] {
     let mut out = [0u8; SUMMARY_BYTES];
     out[0..4].copy_from_slice(&facts.files.to_le_bytes());
     let printed = facts.printed;
-    out[4] = u8::from(printed.names) | u8::from(printed.bodies_whole) << 1 | u8::from(printed.replayable) << 2;
+    out[4] = u8::from(printed.names)
+        | u8::from(printed.bodies_whole) << 1
+        | u8::from(printed.replayable) << 2
+        | u8::from(printed.lints_skipped) << 3;
     out[5..9].copy_from_slice(&facts.findings.to_le_bytes());
     out[9..13].copy_from_slice(&facts.owed.to_le_bytes());
     out
@@ -100,10 +103,15 @@ fn word(bytes: &[u8], at: usize) -> u32 {
 
 /// The facts a summary holds; `None`: not a summary of this form.
 fn facts_of(bytes: &[u8]) -> Option<Facts> {
-    if bytes.len() != SUMMARY_BYTES || bytes[4] > 7 {
+    if bytes.len() != SUMMARY_BYTES || bytes[4] > 15 {
         return None;
     }
-    let printed = Printed { names: bytes[4] & 1 != 0, bodies_whole: bytes[4] & 2 != 0, replayable: bytes[4] & 4 != 0 };
+    let printed = Printed {
+        names: bytes[4] & 1 != 0,
+        bodies_whole: bytes[4] & 2 != 0,
+        replayable: bytes[4] & 4 != 0,
+        lints_skipped: bytes[4] & 8 != 0,
+    };
     Some(Facts { files: word(bytes, 0), printed, findings: word(bytes, 5), owed: word(bytes, 9) })
 }
 

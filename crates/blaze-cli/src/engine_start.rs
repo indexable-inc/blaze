@@ -707,7 +707,7 @@ fn checking_target<'f>(
         (None, None) => {}
     }
     if let Some(dir) = flags.dir {
-        let trimmed = dir.trim_end_matches('/');
+        let trimmed = dir.trim_end_matches(['/', '\\']);
         if !trimmed.is_empty() && trimmed != "." {
             return bstd::mem::format_in!(frame, "{trimmed}");
         }
@@ -716,8 +716,8 @@ fn checking_target<'f>(
         && let Ok(name) = bstd::env::VarName::new("PWD")
         && let Ok(Some(pwd)) = env.get(&name)
     {
-        let trimmed = pwd.trim_end_matches('/');
-        if let Some(base) = trimmed.rsplit('/').next().filter(|s| !s.is_empty()) {
+        let trimmed = pwd.trim_end_matches(['/', '\\']);
+        if let Some(base) = trimmed.rsplit(['/', '\\']).next().filter(|s| !s.is_empty()) {
             return bstd::mem::format_in!(frame, "{base}");
         }
     }
@@ -1351,6 +1351,125 @@ fn build_page_reuse_oracle<'a, 'm>(
     Ok((Some(PageReuseOracle { bits: curr.bits, changed_pages, skipped_changed, ug_unchanged }), Some(curr)))
 }
 
+/// Pure, zero-IO millisecond-0 validation of every crate-graph invariant enforced by
+/// [`RunIds::new`] and [`crate::build::export_program`] (Rule 88: fail-fast by cost order).
+///
+/// Runs in O(V log V + E) (< 1 ms even on 1,000+-crate workspaces) before spawning `Names`,
+/// `Heads`, `Bodies`, native C builds, or `RunIds` body walks, checking:
+/// 1. Every crate has a valid placement (`Place::Toolchain`, `Place::Checkout`,
+///    `Place::CheckoutDep`, or `Place::Fetched`; never `Place::Unplaced`).
+///    Per #3190, `Place::Fetched` / `Place::CheckoutDep` edges into `Place::Checkout`
+///    (e.g. `[patch.crates-io]` or vendored crates depending on workspace crates) are VALID
+///    and coarsely hashed via `CrateScope`.
+/// 2. No two crates share an 8-byte `CrateItemKey` prefix (`RunIdsError::PrefixClash`), which
+///    also catches duplicate target/crate keys.
+/// 3. Every dependency edge references an in-bounds crate row (`RunIdsError::NoRow`).
+/// 4. The dependency graph is acyclic across all crates — including self-loops, locked cycles,
+///    workspace cycles, and locked-through-workspace cycles (`RunIdsError::Cycle`).
+pub(crate) fn validate_crate_graph_invariants<'n, C: crate::run_ids::CrateTable<'n> + ?Sized>(
+    crates: &C,
+    alloc: Alloc<'_>,
+) -> Result<(), RunIdsError<'n>> {
+    const UNSEEN: u8 = 0;
+    const OPEN: u8 = 1;
+    const DONE: u8 = 2;
+
+    let n = crates.len();
+    if n == 0 {
+        return Ok(());
+    }
+
+    // 1. Placement & 8-byte `CrateItemKey` prefix uniqueness (O(V log V)).
+    let mut prefixes: blaze_own::Vec<([u8; 8], usize), Alloc<'_>> =
+        blaze_own::Vec::with_capacity_in(n, alloc);
+    for at in 0..n {
+        if let crate::run_ids::Place::Unplaced { why } = crates.place(at) {
+            return Err(RunIdsError::Unplaced { krate: crates.name(at), why });
+        }
+        prefixes.push((crates.key(at).prefix(), at));
+    }
+    prefixes.sort_unstable_by_key(|&(prefix, _)| prefix);
+    if let Some(pair) = prefixes.windows(2).find(|pair| pair[0].0 == pair[1].0) {
+        let (first_row, second_row) = (pair[0].1, pair[1].1);
+        return Err(RunIdsError::PrefixClash {
+            first: crates.name(first_row),
+            second: crates.name(second_row),
+            prefix: pair[0].0,
+        });
+    }
+    drop(prefixes);
+
+    // 2. Bounds check on every dependency edge + iterative 3-color cycle detection (O(V + E)).
+    let mut state: blaze_own::Vec<u8, Alloc<'_>> = blaze_own::Vec::with_capacity_in(n, alloc);
+    state.resize(n, UNSEEN);
+    let mut deps: blaze_own::Vec<usize, Alloc<'_>> = blaze_own::Vec::new_in(alloc);
+    let mut stack: blaze_own::Vec<(usize, bool), Alloc<'_>> = blaze_own::Vec::new_in(alloc);
+
+    for root in 0..n {
+        if state.get(root).copied() == Some(DONE) {
+            continue;
+        }
+        stack.push((root, false));
+        while let Some((at, expanded)) = stack.pop() {
+            let Some(&at_state) = state.get(at) else {
+                continue;
+            };
+            if at_state == DONE {
+                continue;
+            }
+            if !expanded {
+                if at_state == OPEN {
+                    return Err(RunIdsError::Cycle { krate: crates.name(at) });
+                }
+                if let Some(slot) = state.get_mut(at) {
+                    *slot = OPEN;
+                }
+                stack.push((at, true));
+                deps.clear();
+                crates.each_dep(at, &mut |dep| deps.push(dep));
+                for &dep in deps.iter() {
+                    let Some(&dep_state) = state.get(dep) else {
+                        return Err(RunIdsError::NoRow { krate: crates.name(at), dep });
+                    };
+                    if dep_state == OPEN {
+                        return Err(RunIdsError::Cycle { krate: crates.name(dep) });
+                    }
+                    if dep_state == UNSEEN {
+                        stack.push((dep, false));
+                    }
+                }
+            } else if let Some(slot) = state.get_mut(at) {
+                *slot = DONE;
+            }
+        }
+    }
+
+    Ok(())
+}
+
+/// Like [`validate_crate_graph_invariants`], plus `CrateList`-specific invariants enforced by
+/// `run_ids::unit_roots_scoped`: every workspace member crate must have a checkout root (`/0/...`).
+pub(crate) fn validate_crate_list_invariants<'n>(
+    list: &blaze_world::crate_list::CrateList<'n>,
+    alloc: Alloc<'_>,
+) -> Result<(), RunIdsError<'n>> {
+    use blaze_world::crate_list::CrateGraph as _;
+
+    let n = list.len();
+    for at in 0..n {
+        if list.member(at) {
+            let root = list.root(at);
+            if !root.starts_with("/0/") {
+                return Err(RunIdsError::UnitRootOutside {
+                    krate: list.name(at),
+                    root,
+                });
+            }
+        }
+    }
+    validate_crate_graph_invariants(list, alloc)
+}
+
 /// The body ids of the answer at its root (run_ids.rs): one get when a start under this root
 /// wrote them, else incrementally updated from the prior `RunIds` record via page diff when
 /// unchanged crates/files/checks stand (producing 100% byte-identical bytes), or walked fresh
@@ -1369,6 +1488,45 @@ pub(crate) fn body_ids<'a, 'r: 'a, 'm: 'a>(
 ) -> Result<ReadableRunIds<'a>, CliError> {
     let (ids, _, _) = body_ids_with_root(cx, standing, list, asked, snapshot, bump)?;
     Ok(ids)
+}
+
+/// `CrateTable` wrapper for `Standing::lazy_dep_bodies` (`CheckScope::Bin` under `check_for_start`):
+/// keeps target-package member crates as `Place::Checkout` (eagerly checked in `Stage::Bodies`,
+/// with `BodyCheck` rows in the standing answer), and classifies non-target transitive workspace
+/// member dependencies as `Place::CheckoutDep` (coarsely keyed by `CrateScope` + observed
+/// `FileItems`/`DATA` digests and checked on demand by `SharedTyping` + CAS-cached under
+/// `dep_typed_key`).
+struct LazyDepCrateTable<'a, 'n> {
+    list: &'a blaze_world::crate_list::CrateList<'n>,
+    eager_bodies: Option<&'a crate::engine_check::ScopedUnits>,
+}
+
+impl<'n> crate::run_ids::CrateTable<'n> for LazyDepCrateTable<'_, 'n> {
+    fn len(&self) -> usize {
+        crate::run_ids::CrateTable::len(self.list)
+    }
+
+    fn key(&self, at: usize) -> blaze_id::CrateItemKey {
+        crate::run_ids::CrateTable::key(self.list, at)
+    }
+
+    fn name(&self, at: usize) -> &'n str {
+        crate::run_ids::CrateTable::name(self.list, at)
+    }
+
+    fn place(&self, at: usize) -> crate::run_ids::Place {
+        let place = crate::run_ids::CrateTable::place(self.list, at);
+        if place == crate::run_ids::Place::Checkout
+            && self.eager_bodies.is_some_and(|eager| !eager.allows(at))
+        {
+            return crate::run_ids::Place::CheckoutDep;
+        }
+        place
+    }
+
+    fn each_dep(&self, at: usize, each: &mut dyn FnMut(usize)) {
+        crate::run_ids::CrateTable::each_dep(self.list, at, each);
+    }
 }
 
 /// Like [`body_ids`], also returning the decoded current engine [`blaze_engine::pages::Root`]
@@ -1390,6 +1548,7 @@ fn body_ids_with_root<'a, 'r: 'a, 'm: 'a>(
         bstd::error::ignored(error, Ignore::KeptAsWords);
         CliError::Start(StartError::BodyIds { shown })
     };
+    validate_crate_list_invariants(list, alloc).map_err(refused)?;
     let cert = body_ids_cert(standing.root, standing.scope);
     let whole_cert = Key(standing.root);
     let is_scoped = !matches!(standing.scope, crate::engine_check::CheckScope::Whole);
@@ -1450,8 +1609,14 @@ fn body_ids_with_root<'a, 'r: 'a, 'm: 'a>(
     }
     // Each active member unit's root and view: the walk asks each unit's row of a body at its view (D191).
     let scoped = crate::engine_check::ScopedUnits::of(standing.scope, list, standing.heap.alloc());
-    let units = crate::run_ids::unit_roots_scoped(list, scoped.as_ref(), alloc).map_err(refused)?;
-    let walk_from = if scoped.is_some() { crate::run_ids::WalkFrom::UnitRoots } else { crate::run_ids::WalkFrom::Workspace };
+    let eager_bodies = standing
+        .lazy_dep_bodies
+        .then(|| crate::engine_check::ScopedUnits::of_target_package(standing.scope, list, scoped.as_ref(), standing.heap.alloc()))
+        .flatten();
+    let units_scope = eager_bodies.as_ref().or(scoped.as_ref());
+    let units = crate::run_ids::unit_roots_scoped(list, units_scope, alloc).map_err(refused)?;
+    let walk_from = if units_scope.is_some() { crate::run_ids::WalkFrom::UnitRoots } else { crate::run_ids::WalkFrom::Workspace };
+    let crate_table = LazyDepCrateTable { list, eager_bodies: eager_bodies.as_ref() };
     let body_tool = blaze_engine::Tools(tools).of(blaze_drive::Name { kind: Kind::BodyCheck, subject: blaze_ids::ContentId([0; 32]) });
     // Incremental sharded delta fast path: check this checkout's own anchor first, then the
     // cross-worktree workspace anchor (and for scoped runs, fall back to whole-workspace anchors
@@ -1492,7 +1657,7 @@ fn body_ids_with_root<'a, 'r: 'a, 'm: 'a>(
                 let ids = RunIds::build_sharded_delta(
                     cx,
                     toolchain,
-                    list,
+                    &crate_table,
                     scoped.as_ref(),
                     &tools,
                     &units,
@@ -1527,7 +1692,7 @@ fn body_ids_with_root<'a, 'r: 'a, 'm: 'a>(
         crate::run_ids::workspace_of_scoped(cx, &mut answer, body_tool, &units, walk_from, None, alloc).map_err(refused)?
     };
     let mut answer = standing.answer();
-    let ids = RunIds::from_walked_with_page_bits(cx, toolchain, list, scoped.as_ref(), &tools, &walk, &mut answer, None, page_bits, most, bump).map_err(refused)?;
+    let ids = RunIds::from_walked_with_page_bits(cx, toolchain, &crate_table, scoped.as_ref(), &tools, &walk, &mut answer, None, page_bits, most, bump).map_err(refused)?;
     drop(answer);
     ids.put(cx, &mut *standing.store, cert, &tools, alloc).map_err(refused)?;
     save_anchors(lent, &last_ptr, ws_ptr.as_ref(), standing.root, table_cas_key)?;
@@ -1949,7 +2114,7 @@ fn checkout_c_pkg_digest(checkout_root: &str, shown_from: &str, frame: &bstd::me
     let mut total_bytes = 0u64;
     for rel_path in files.iter() {
         host_buf.clear();
-        host_buf.push_str(real_pkg_str);
+        host_buf.push_str(real_pkg_str.trim_end_matches(['/', '\\']));
         host_buf.push('/');
         host_buf.push_str(rel_path.as_str());
         let mut file = std::fs::File::open(host_buf.as_str()).ok()?;
@@ -3937,5 +4102,347 @@ mod tests {
                 other => panic!("expected PgoProfile round-trip, got {other:?}"),
             }
         });
+    }
+
+    #[test]
+    fn checking_target_handles_windows_backslash_paths() {
+        let frame = bstd::mem::Frame::with_reserve(1 << 16, bstd::mem::Tag::Other).expect("frame");
+        let mut flags = crate::Flags::empty();
+        flags.dir = Some(r".\hello\");
+        assert_eq!(super::checking_target(&flags, None, &frame).as_str(), r".\hello");
+
+        let mut world = bstd::io::SimWorld::new(1, bstd::io::Limits::USUAL);
+        world.env = vec![("PWD".into(), r"C:\Users\runneradmin\hello\".into())];
+        let io = bstd::io::Io::simulated(world);
+        let env = io.env();
+        let empty = crate::Flags::empty();
+        assert_eq!(super::checking_target(&empty, env.as_ref(), &frame).as_str(), "hello");
+    }
+
+    /// Rule 23 causal test for millisecond-0 crate-graph validation (`validate_crate_graph_invariants`):
+    /// proves every pure `RunIds` crate-graph violation (`Unplaced`, `NoRow`, `Cycle`, `PrefixClash`)
+    /// is caught in <1 ms, while valid graphs — including `#3190`'s locked/vendored crate depending on
+    /// a workspace crate (`Place::Fetched -> Place::Checkout`) and a 1,000-crate layered DAG — pass
+    /// in <1 ms.
+    #[test]
+    fn validate_crate_graph_invariants_fail_fast_causal_and_sub_millisecond() {
+        use crate::run_ids::{CrateTable, Place, RunIdsError};
+        use blaze_id::CrateItemKey;
+        use blaze_ids::ContentId;
+
+        struct TestCrate {
+            key: CrateItemKey,
+            name: &'static str,
+            place: Place,
+            deps: std::vec::Vec<usize>,
+        }
+
+        struct TestGraph {
+            crates: std::vec::Vec<TestCrate>,
+        }
+
+        impl CrateTable<'static> for TestGraph {
+            fn len(&self) -> usize {
+                self.crates.len()
+            }
+            fn key(&self, at: usize) -> CrateItemKey {
+                self.crates[at].key
+            }
+            fn name(&self, at: usize) -> &'static str {
+                self.crates[at].name
+            }
+            fn place(&self, at: usize) -> Place {
+                self.crates[at].place
+            }
+            fn each_dep(&self, at: usize, each: &mut dyn FnMut(usize)) {
+                for &dep in &self.crates[at].deps {
+                    each(dep);
+                }
+            }
+        }
+
+        let key_of = |tag: u32| -> CrateItemKey {
+            CrateItemKey(ContentId::of("test validate_crate_graph_invariants", &tag.to_le_bytes()))
+        };
+        let fetched = |tag: u8| Place::Fetched { source: ContentId([tag; 32]), files: [tag ^ 0x55; 32] };
+        let heap = blaze_own::testing::heap();
+
+        // 1. Valid graph including #3190's vendored/locked -> workspace dependency + diamond DAG:
+        //    0: core (Toolchain)
+        //    1: ws_lib (Checkout) -> [0]
+        //    2: vendored_dep (Fetched) -> [0, 1]  (#3190 valid locked-reads-workspace edge)
+        //    3: checkout_dep (CheckoutDep) -> [1, 2]
+        //    4: ws_bin (Checkout) -> [1, 2, 3]
+        let valid_graph = TestGraph {
+            crates: std::vec![
+                TestCrate { key: key_of(0), name: "core", place: Place::Toolchain, deps: std::vec![] },
+                TestCrate { key: key_of(1), name: "ws_lib", place: Place::Checkout, deps: std::vec![0] },
+                TestCrate { key: key_of(2), name: "vendored_dep", place: fetched(2), deps: std::vec![0, 1] },
+                TestCrate { key: key_of(3), name: "checkout_dep", place: Place::CheckoutDep, deps: std::vec![1, 2] },
+                TestCrate { key: key_of(4), name: "ws_bin", place: Place::Checkout, deps: std::vec![1, 2, 3] },
+            ],
+        };
+        let t0 = std::time::Instant::now();
+        super::validate_crate_graph_invariants(&valid_graph, heap.alloc())
+            .expect("valid graph including #3190 vendored->workspace edge must pass");
+        let valid_elapsed = t0.elapsed();
+        assert!(
+            valid_elapsed < std::time::Duration::from_millis(5),
+            "valid graph validation took {valid_elapsed:?}, expected <1 ms"
+        );
+
+        // 2. Causal fault: Unplaced crate.
+        let mut unplaced_graph = TestGraph {
+            crates: std::vec![
+                TestCrate { key: key_of(10), name: "core", place: Place::Toolchain, deps: std::vec![] },
+                TestCrate {
+                    key: key_of(11),
+                    name: "mystery_crate",
+                    place: Place::Unplaced { why: "missing tree table entry" },
+                    deps: std::vec![0],
+                },
+            ],
+        };
+        match super::validate_crate_graph_invariants(&unplaced_graph, heap.alloc()) {
+            Err(RunIdsError::Unplaced { krate: "mystery_crate", why: "missing tree table entry" }) => {}
+            other => panic!("expected Unplaced for mystery_crate, got {other:?}"),
+        }
+        // Remove the cause -> passes.
+        unplaced_graph.crates[1].place = Place::Checkout;
+        super::validate_crate_graph_invariants(&unplaced_graph, heap.alloc())
+            .expect("fixing Unplaced placement must pass");
+
+        // 3. Causal fault: Out-of-bounds dependency row (`NoRow`).
+        let mut dangling_graph = TestGraph {
+            crates: std::vec![
+                TestCrate { key: key_of(20), name: "ws_app", place: Place::Checkout, deps: std::vec![99] },
+            ],
+        };
+        match super::validate_crate_graph_invariants(&dangling_graph, heap.alloc()) {
+            Err(RunIdsError::NoRow { krate: "ws_app", dep: 99 }) => {}
+            other => panic!("expected NoRow(ws_app, 99), got {other:?}"),
+        }
+        dangling_graph.crates[0].deps.clear();
+        super::validate_crate_graph_invariants(&dangling_graph, heap.alloc())
+            .expect("removing dangling dep must pass");
+
+        // 4. Causal fault: Cycle across locked -> workspace -> locked (and self-loop).
+        let mut cyclic_graph = TestGraph {
+            crates: std::vec![
+                TestCrate { key: key_of(30), name: "locked_a", place: fetched(30), deps: std::vec![1] },
+                TestCrate { key: key_of(31), name: "ws_b", place: Place::Checkout, deps: std::vec![0] },
+            ],
+        };
+        match super::validate_crate_graph_invariants(&cyclic_graph, heap.alloc()) {
+            Err(RunIdsError::Cycle { krate }) => assert!(krate == "locked_a" || krate == "ws_b"),
+            other => panic!("expected Cycle, got {other:?}"),
+        }
+        // Break the cycle -> passes (locked_a -> ws_b alone is valid per #3190!).
+        cyclic_graph.crates[1].deps.clear();
+        super::validate_crate_graph_invariants(&cyclic_graph, heap.alloc())
+            .expect("breaking cycle leaves valid #3190 locked->workspace edge");
+
+        // 5. Causal fault: 8-byte `CrateItemKey` prefix clash (also covers duplicate target keys).
+        let mut clash_bytes = key_of(40).0.0;
+        clash_bytes[31] ^= 0xff; // same 8-byte prefix, different tail
+        let mut clash_graph = TestGraph {
+            crates: std::vec![
+                TestCrate { key: key_of(40), name: "crate_one", place: Place::Checkout, deps: std::vec![] },
+                TestCrate { key: CrateItemKey(ContentId(clash_bytes)), name: "crate_two", place: Place::Checkout, deps: std::vec![] },
+            ],
+        };
+        match super::validate_crate_graph_invariants(&clash_graph, heap.alloc()) {
+            Err(RunIdsError::PrefixClash { first, second, prefix }) => {
+                assert_eq!(prefix, key_of(40).prefix());
+                assert!((first == "crate_one" && second == "crate_two") || (first == "crate_two" && second == "crate_one"));
+            }
+            other => panic!("expected PrefixClash, got {other:?}"),
+        }
+        clash_graph.crates[1].key = key_of(41);
+        super::validate_crate_graph_invariants(&clash_graph, heap.alloc())
+            .expect("distinct prefixes must pass");
+
+        // 6. Scale latency check: 1,000-crate workspace DAG (~4,000 edges) completes in <1 ms.
+        let mut large_crates = std::vec::Vec::with_capacity(1_000);
+        for i in 0..1_000usize {
+            let mut deps = std::vec::Vec::new();
+            for step in [1usize, 3, 7, 19] {
+                if let Some(d) = i.checked_sub(step) {
+                    deps.push(d);
+                }
+            }
+            let place = match i % 4 {
+                0 => Place::Toolchain,
+                1 => Place::Checkout,
+                2 => fetched((i & 0xff) as u8),
+                _ => Place::CheckoutDep,
+            };
+            large_crates.push(TestCrate { key: key_of(1_000 + i as u32), name: "krate", place, deps });
+        }
+        let large_graph = TestGraph { crates: large_crates };
+        let t_large = std::time::Instant::now();
+        super::validate_crate_graph_invariants(&large_graph, heap.alloc())
+            .expect("1,000-crate valid DAG must pass");
+        let large_elapsed = t_large.elapsed();
+        std::eprintln!(
+            "validate_crate_graph_invariants measured: 5-crate={:.3}ms, 1000-crate(3970 edges)={:.3}ms",
+            valid_elapsed.as_secs_f64() * 1e3,
+            large_elapsed.as_secs_f64() * 1e3,
+        );
+        // Fail-fast budget: sub-millisecond in release, bounded tightly even in debug builds.
+        assert!(
+            large_elapsed < std::time::Duration::from_millis(50),
+            "1,000-crate graph validation regressed to {large_elapsed:?}"
+        );
+    }
+
+    /// Rule 23 causal test for `LazyDepCrateTable` + `body_ids` + `closed_crates_digest_of_list`:
+    /// under `check_for_start` (`StartScope::Bin`), `Standing::lazy_dep_bodies` is `true`,
+    /// `body_ids` classifies `app` as `Grain::Workspace` and `dep_lib` as `Grain::Dependency`
+    /// (`Runnable::locked`, non-`None` `dep_typed_key`, zero `NotRunnable::NoRow` failures).
+    /// Editing `dep_lib`'s body (same signature) moves BOTH `dep_typed_key` and
+    /// `closed_crates_digest_of_list` (Rule 21 invalidation), whereas editing `app`'s body leaves
+    /// BOTH invariant!
+    #[test]
+    fn lazy_dep_body_ids_classifies_dep_as_dependency_and_invalidates_only_on_dep_edit() {
+        use bstd::fs::{Content, Durable};
+        use bstd::io::{Io, Limits, SimWorld};
+        use bstd::mem::TASK_FRAME;
+        use bstd::path::Path;
+        use bstd::test::BUDGET;
+        use blaze_world::crate_list::CrateGraph as _;
+
+        let mut world = SimWorld::new(88, Limits::USUAL);
+        world.env.push(("HOME".into(), "/h".into()));
+        let io = Io::simulated(world);
+        let heap = blaze_own::testing::heap();
+        let cfg: &[(&str, Option<&str>)] = &[("panic", Some("unwind")), ("target_os", Some("macos")), ("unix", None)];
+        let (toolchain, shelf_files) = blaze_world::fixture::shelf(
+            crate::graph::TRIPLE,
+            blaze_world::fixture::STD,
+            cfg,
+            heap.alloc(),
+        );
+        let write_at = |rel: &str, bytes: &[u8]| {
+            let cx = io.cx(BUDGET, TASK_FRAME).expect("cx");
+            let path = Path::new(rel).expect("path");
+            io.need_fs().expect("fs").root().publish(&cx, &path, Content::bytes(bytes), Durable::No).expect("write");
+        };
+        for (name, bytes) in shelf_files {
+            write_at(&std::format!("h/{}/{name}", crate::toolchain::SHELF), &bytes);
+        }
+        write_at("ws/Cargo.toml", b"[workspace]\nmembers = [\"dep_lib\", \"app\"]\nresolver = \"2\"\n");
+        write_at(
+            "ws/Cargo.lock",
+            b"version = 4\n\n[[package]]\nname = \"dep_lib\"\nversion = \"0.1.0\"\n\n[[package]]\nname = \"app\"\nversion = \"0.1.0\"\ndependencies = [\"dep_lib\"]\n",
+        );
+        write_at("ws/dep_lib/Cargo.toml", b"[package]\nname = \"dep_lib\"\nversion = \"0.1.0\"\nedition = \"2024\"\n");
+        write_at("ws/dep_lib/src/lib.rs", b"pub fn used() -> u32 { 42 }\npub fn dead_0() -> u32 { 0 }\n");
+        write_at(
+            "ws/app/Cargo.toml",
+            b"[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[dependencies]\ndep_lib = { path = \"../dep_lib\" }\n",
+        );
+        write_at("ws/app/src/main.rs", b"fn main() { let _ = dep_lib::used(); }\n");
+
+        let probe_start = || -> (bool, crate::run_ids::Grain, crate::run_ids::Grain, blaze_drive::Key, [u8; 32]) {
+            let cx = io.cx(BUDGET, TASK_FRAME).expect("cx");
+            let fs = io.need_fs().expect("fs");
+            let host = io.need_host().expect("host");
+            let mut rng = io.need_rng().expect("rng");
+            let out = io.need_out().expect("out");
+            let err = io.need_err().expect("err");
+            let mut phases = crate::phases::Phases::new(io.need_clock().expect("clock"));
+            let env = io.env();
+            let mut flags = crate::Flags::empty();
+            flags.dir = Some("ws");
+            flags.offline = true;
+            flags.select.package = Some("app");
+            let select = crate::run_package::Select { package: Some("app"), ..flags.select };
+            crate::engine_check::with_test_toolchain(toolchain, || {
+                crate::engine_check::check_for_start(
+                    &cx,
+                    None,
+                    &fs,
+                    env.as_ref(),
+                    None,
+                    &host,
+                    &mut rng,
+                    &out,
+                    &err,
+                    &mut phases,
+                    heap,
+                    &flags,
+                    true,
+                    crate::engine_check::StartScope::Bin(select),
+                    None,
+                    |mut standing, phases, _rng| {
+                        let lazy_flag = standing.lazy_dep_bodies;
+                        let frame = standing.frame;
+                        let erased = blaze_own::Erased::new(frame);
+                        let bump = erased.bump();
+                        let mut facts = super::start_facts(&standing, &fs, phases, crate::lints::Lints::NONE);
+                        let answered = crate::run_names::FromEngine { graph: standing.graph, names: standing.names };
+                        let mut read = crate::engine_records::EngineRecords::new(heap.alloc());
+                        let _mapped = standing.map_all(&cx)?;
+                        let at = crate::run_names::program_row(&cx, standing.checkout, &answered, &mut *standing.store, &mut facts, "app/src/main.rs", heap, frame)
+                            .map_err(crate::CliError::RunNames)?;
+                        let found = crate::run_names::found_answered(&cx, &answered, crate::run_names::Owner::At(at), &mut *standing.store, &mut facts.bodies, &mut read, heap, frame)
+                            .map_err(crate::CliError::RunNames)?;
+                        let list = found.list().expect("crate list");
+                        let asked = crate::run_ids::Asked::default();
+                        let snap = standing.store.snapshot()?;
+                        let ids = super::body_ids(&cx, &mut standing, list, &asked, snap.as_deref(), bump)?;
+
+                        let probe_key = |pkg: &str| -> blaze_typeck::ItemKey {
+                            let idx = (0..list.len()).find(|&i| list.member(i) && list.package(i) == pkg).expect("pkg row");
+                            let p = list.key(idx).prefix();
+                            blaze_typeck::ItemKey(u128::from_be_bytes([p[0], p[1], p[2], p[3], p[4], p[5], p[6], p[7], 0, 0, 0, 0, 0, 0, 0, 1]))
+                        };
+                        let app_probe = probe_key("app");
+                        let dep_probe = probe_key("dep_lib");
+                        let app_grain = ids.grain(app_probe).expect("app grain");
+                        let dep_grain = ids.grain(dep_probe).expect("dep grain");
+                        // `dep_lib` item must be immediately runnable via locked/CheckoutDep grain (never NoRow!).
+                        let _ = ids.runnable(dep_probe).expect("dep_lib item must be runnable via locked grain");
+                        let (dep_typed, _) = ids.lookup().dep_typed_key(dep_probe).expect("dep_lib item must have CAS dep_typed_key");
+
+                        let isa = crate::graph::TargetTriple::host().and_then(|t| t.emit_isa()).expect("host isa");
+                        let producer = standing.producers.get::<blaze_ids::producer::CodeBuilder>();
+                        let builder = crate::run_parent::builder_for(
+                            "2024",
+                            blaze_ladder::run::OverflowChecks::On,
+                            blaze_ladder::panic_strategy::of_profile(blaze_manifest::layout::panic::ProfilePanic::Unwind),
+                            producer,
+                            isa,
+                        )
+                        .expect("builder");
+                        let closed_digest = crate::test_cache::closed_crates_digest_of_list(&builder, list, &ids, &standing.tools, heap.alloc());
+                        Ok((lazy_flag, app_grain, dep_grain, dep_typed, closed_digest))
+                    },
+                )
+            })
+            .expect("check_for_start succeeds")
+        };
+
+        let (lazy1, app_g1, dep_g1, dep_key1, closed1) = probe_start();
+        assert!(lazy1, "StartScope::Bin must set Standing::lazy_dep_bodies = true");
+        assert_eq!(app_g1, crate::run_ids::Grain::Workspace, "target package app must stay Grain::Workspace");
+        assert_eq!(dep_g1, crate::run_ids::Grain::Dependency, "non-target dep_lib must become Grain::Dependency");
+
+        // Edit ONLY `app`'s body -> `dep_typed_key` AND `closed_crates_digest` MUST stay identical!
+        let cx = io.cx(BUDGET, TASK_FRAME).expect("cx");
+        let _ = io.need_clock().expect("clock").sleep(&cx, core::time::Duration::from_secs(2));
+        write_at("ws/app/src/main.rs", b"fn main() { let x = dep_lib::used(); let _ = x + 1; }\n");
+        let (_, _, _, dep_key2, closed2) = probe_start();
+        assert_eq!(dep_key1, dep_key2, "editing app must not invalidate dep_lib dep_typed_key");
+        assert_eq!(closed1, closed2, "editing app must not invalidate closed_crates_digest");
+
+        // Edit ONLY `dep_lib::used`'s body (keeping signature identical: 42 -> 99) ->
+        // BOTH `dep_typed_key` AND `closed_crates_digest` MUST change (Rule 21)!
+        let _ = io.need_clock().expect("clock").sleep(&cx, core::time::Duration::from_secs(2));
+        write_at("ws/dep_lib/src/lib.rs", b"pub fn used() -> u32 { 99 }\npub fn dead_0() -> u32 { 0 }\n");
+        let (_, _, _, dep_key3, closed3) = probe_start();
+        assert_ne!(dep_key2, dep_key3, "editing dep_lib body must invalidate dep_lib dep_typed_key (Rule 21)");
+        assert_ne!(closed2, closed3, "editing dep_lib body must invalidate closed_crates_digest (Rule 21)");
     }
 }

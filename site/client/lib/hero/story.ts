@@ -21,12 +21,14 @@
  * 14 sparks adrift, 15 power in the cabinets.
  */
 import { birdBones, wormCards } from './birds';
-import { BURNS, DT, KETTLE_MOUTH, S, STORY_AT, Sim, type SimEvent, TERMINAL_FRONT, askedScenes, groundAt, rehearsal } from './behave';
+import { BURNS, DT, KETTLE_MOUTH, S, STORY_AT, Sim, type SimEvent, TERMINAL_FRONT, THORN_PAD, askedScenes, groundAt, rehearsal } from './behave';
 import type { Frame, LightSpec } from './engine';
-import { type M4, type V3, about, add, clamp, hex, ident, lerp3, mul, rotY, rotZ, scale, smooth, translate, xform } from './math';
+import { type M4, type V3, about, add, chain, clamp, hex, ident, lerp3, mul, rotY, rotZ, scale, smooth, translate, xform } from './math';
+import { THORN } from './foxacts';
 import { flicker, reelsAt } from './motion';
-import { foxBones, robotBones } from './rig';
-import { CLEAR, DAY, type Weather, hour } from './sky';
+import { ABONE, foxBones, robotBones } from './rig';
+import { CLEAR, DAY, type Weather, hour, weatherAt } from './sky';
+import { type Fns, headOf, read, write } from './state';
 import { BONE, BONES, C, FLOOR, KETTLE_SPOUT, PLACES, SCREEN, STOVE, onDesk } from './world';
 
 export { DAY } from './sky';
@@ -117,6 +119,102 @@ const begin = (rehearse: string, scenes: string) => {
 	if (scenes) s.asked = askedScenes(scenes);
 	return s;
 };
+/**
+ * The input the opening is walked with, as the still is (mount.ts `still`: fair, seed 1): so the page's first live
+ * frame is the still's, whatever the visit's weather goes on to be (it is the page's input from the next step on).
+ */
+export const OPENING: Input = { ...REST, weather: weatherAt(STILL_TIME, { seed: 1, origin: 0, force: 'clear', calm: false }) };
+/** The opening's step: the still's second on the frames' steps (mount.ts `tick` rounds so). */
+export const OPENING_TICK = Math.round(Math.round(STILL_TIME * FPS) / FPS / DT);
+/**
+ * The functions the simulation's graph holds, each with why it keeps no state of its own: a record of the simulation
+ * (state.ts) keeps the reader's function at each and cannot see what one has closed over, so it refuses any other.
+ */
+export const SIM_FNS: Fns = {
+	r: 'math.ts rng: its state is its own key st, which the record holds',
+	lightR: 'rng (r)',
+	visitR: 'rng (r)',
+	thornR: 'rng (r)',
+	spellR: 'rng (r)',
+	stalkR: 'rng (r)',
+	in: "rng's helpers: they call it",
+	pick: "rng's helpers",
+	s: "rng's helpers",
+	land: "behave.ts landing: the walker's level and the deck's fields, read each call",
+	roomFast: "the fox's arrows over its own fields, read each call",
+	tailCost: "the fox's arrows",
+	tailSweep: "the fox's arrows",
+	tailFits: "the fox's arrows",
+	lastAt: "body.ts Give: the last step's rig, read only by posedPts and drawnPts (scripts/hero-collide-check.ts) after a step, which sets it again",
+	wetAt: "sky.ts weatherAt: the spell's wetness, a function of the second",
+	tall: 'Sim.deck: which solids stand as walls on a level',
+};
+/** A simulation as the page's restore begins one: begun, and stepped once on the opening's input (which builds what it builds on first use). */
+const reference = () => {
+	const s = begin('', '');
+	s.step(OPENING);
+	return s;
+};
+const walkedTo = (tick: number) => {
+	const s = begin('', '');
+	while (s.tick < tick) s.step(OPENING);
+	return s;
+};
+/**
+ * The step the opening's record is of: the last before the opening at which the next step makes both walkers'
+ * routines anew (the story gathering them at dusk, behave.ts `startStory`). A routine is a generator, and where it
+ * is and its locals are in no key, so no record holds one (state.ts); after that step none of the old ones runs again.
+ * The page walks the rest, from there to the opening.
+ */
+function recordTick(): number {
+	const s = begin('', '');
+	let at = -1;
+	while (s.tick < OPENING_TICK) {
+		const [r, f] = [s.robot.run, s.fox.run];
+		s.step(OPENING);
+		if (r && f && s.robot.run !== r && s.fox.run !== f) at = s.tick - 1;
+	}
+	if (at < 0) throw new Error('story: no step before the opening makes both routines anew, so no record of it can be written');
+	return at;
+}
+/**
+ * The opening's record (scripts/pictures.ts `state`, made with the still by scripts/hero-shot.ts): the simulation
+ * walked to `recordTick`, as bytes against a reference begun as `restore` begins one; its head is that step and the
+ * opening's. `omit` plants a fault (state.ts `WriteOpts.omit`). Two more simulations, one walked and one begun,
+ * tell the record what is shared.
+ */
+export function opening(omit?: string): Uint8Array {
+	const at = recordTick();
+	const drop = "the next step makes both walkers' routines anew (story.ts `recordTick`)";
+	return write(walkedTo(at), { ref: reference(), apart: [walkedTo(at), reference()], fns: SIM_FNS, head: [at, OPENING_TICK], drop, ...(omit ? { omit } : {}) });
+}
+/**
+ * The page's simulation made the record's (`opening`), from which it is walked on to the opening instead of from the
+ * start; false when `time` is not the opening's (the page walks from the start then). Throws when the record is not
+ * of this code's opening or does not fit this code (state.ts `read`).
+ */
+export function restore(rec: Uint8Array, time: number): boolean {
+	if (Math.max(0, Math.round(time / DT)) !== OPENING_TICK) return false;
+	const [at, to] = headOf(rec);
+	if (to !== OPENING_TICK || !(at! < OPENING_TICK)) throw new Error(`story: a record for step ${to} (from ${at}), and this code's opening is step ${OPENING_TICK}`);
+	const s = reference();
+	read(rec, s);
+	if (s.tick !== at) throw new Error(`story: a record whose simulation is at step ${s.tick}, and its head says ${at}`);
+	sim = s;
+	rehearsed = '|';
+	return true;
+}
+/**
+ * For scripts/hero-state-check.ts: a simulation restored from `rec` and walked on to the opening, as the page does,
+ * or one walked there from the start.
+ */
+export function openingSim(rec: Uint8Array | null): Sim {
+	if (!rec) return walkedTo(OPENING_TICK);
+	const s = reference();
+	read(rec, s);
+	while (s.tick < OPENING_TICK) s.step(OPENING);
+	return s;
+}
 /** The simulation at second `time`: stepped on from where it was, or begun again when `time` is behind it or far ahead. */
 function simAt(time: number, input: Input, by = Infinity): Sim {
 	const target = Math.max(0, Math.round(time / DT));
@@ -189,7 +287,7 @@ export function frameOf(w: Sim, time: number, input: Input): Frame {
 	// ---- the robot and the fox ----
 	const rp = w.robot.pose;
 	const fp = w.fox.pose;
-	robotBones(rp, bones);
+	const robot = robotBones(rp, bones);
 	const fox = foxBones(fp, bones);
 	// (The fox up on the machine, or in the air on a jump there: over what its feet are on, `rise` up.)
 	const fm = w.fox.mover;
@@ -217,6 +315,39 @@ export function frameOf(w: Sim, time: number, input: Input): Frame {
 	bones[BONE.lid] = mul(kettle, translate(0, w.robot.kettle ? 0 : 0.02 * Math.max(0, Math.sin(time * 19)) * smooth(0.0, 0.5, Math.sin(time * 0.8)) + 0.05 * w.lid * Math.abs(Math.sin(time * 11.5)), 0));
 	// The crumb on the robot's palm while it holds one out (behave.ts `Robot.crumb`); else shrunk to nothing.
 	bones[BONE.crumb] = w.robot.crumb ?? scale(0, 0, 0);
+	// (The sliver lies where it lands this long, then is lost in the grass.)
+	const THORN_FLY_SEEN = THORN.pull.fly + 4;
+	// The thorn (behave.ts scene `thorn`, `Sim.thornTick`): the sliver in the pad, in the robot's fingertips, flicked
+	// away and lying where it lands a little while; the strip in the robot's other hand going onto the paw as it is
+	// wound on, worn, slid off in the fox's teeth and dropped, then lying on the ground till the next dawn.
+	{
+		const th = w.thorn;
+		const none = scale(0, 0, 0);
+		const leg = bones[th.paw ? ABONE.foxRFl : ABONE.foxLFl];
+		const fly = w.time - th.flick;
+		let sliver = none;
+		if (th.in) sliver = chain(leg, translate(THORN_PAD[0], THORN_PAD[1], THORN_PAD[2]), rotZ(-0.35));
+		// (Held, it stands up out of the fingers, held up to be seen.)
+		else if (th.held) sliver = chain(translate(...w.thornTip()), rotY(rp.h), rotZ(Math.PI));
+		else if (fly >= 0 && fly < THORN_FLY_SEEN) {
+			const u = clamp(fly / THORN.pull.fly);
+			const p = lerp3(th.from, th.to, u);
+			sliver = chain(translate(p[0], p[1] + 0.006 + THORN.pull.arc * Math.sin(Math.PI * u), p[2]), rotY(rp.h), rotZ(Math.PI / 2 + 14 * u));
+		}
+		bones[BONE.thornSliver] = sliver;
+		const wrapping = w.robot.act === 'bandageWrap';
+		bones[BONE.thornBand] = (th.worn || wrapping) && !th.mouth
+			? chain(leg, translate(0, -0.142 - 0.05 * th.off, 0), scale(1 - 0.25 * th.off, Math.max(0.02, (th.worn ? 1 : th.wrap) * (1 - 0.7 * th.off)), 1 - 0.25 * th.off), translate(0, 0.142, 0))
+			: none;
+		const lying = w.bandageLying;
+		bones[BONE.thornStrip] = wrapping
+			? chain(translate(...(w.robot.leadR ? robot.handL : robot.handR)), rotY(rp.h + Math.PI / 2), scale(Math.max(0.05, 1 - th.wrap), 1, 1))
+			: th.mouth
+				? chain(translate(...fox.nose), rotY(w.fox.mover.h + 1.3), rotZ(-0.9), translate(0.065, 0, 0))
+				: lying
+					? chain(translate(lying.x, groundAt(lying.x, lying.z) + 0.006, lying.z), rotY(lying.yaw))
+					: none;
+	}
 	// The birds (birds.ts): their daily trips and what the Sim asked of them. sky.ts `ambient` sets the same bones again
 	// on the smooth clock, so the wingbeat is drawn at the screen's rate.
 	const birdMoves = w.birdMoves.slice();

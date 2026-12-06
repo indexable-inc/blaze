@@ -710,7 +710,8 @@ function visitFlight(t0: number, from: Spot, to: Spot, kind: Kind): Leg {
 }
 /**
  * The birds and the robot (behave.ts `Sim.stepTrust`): in a quiet spell, once it has held still `settle` seconds, a
- * bird comes to it `odds` of the time (always to a spell asked for), if the fox is asleep, or not after a bird and out
+ * bird comes to it `odds` of the time (always to a spell asked for, and the tit to a crumb: behave.ts
+ * `Robot.palmAt` holds one out only when it could come), if the fox is asleep, or not after a bird and out
  * past the bird's flight distance at ease (`birdFid` at 0, as on the ground with its head down: up on the robot it
  * is out of a pounce); the robin sits on it `sit` seconds (a range, as the spell allows) and is gone `margin` before
  * it moves; the grey tit takes the crumb off its palm in `pecks` seconds, `foot` metres out from it. Put up if the
@@ -782,6 +783,19 @@ const BODY_R = 0.075;
 const TIP_R = 0.01;
 const ROBOT_GAP = 0.015;
 const PERCH_ROOM = 0.6;
+/**
+ * Whether bird `i` is about at second `time` and stays about `span` seconds more: sat (not in the air, nor just
+ * landed) or on its feet at something near home (the grey tit picking along the ivy), and not away on its daily trip
+ * (out at `OUT_AT` of its round, back at `BACK_AT`) at any moment of it. Asked before a bird is offered something on
+ * the robot (behave.ts `Robot.palmAt`), so that it may come.
+ */
+export function birdAbout(i: number, time: number, span: number, wetAt: WetAt, moves: readonly BirdMove[] = []): boolean {
+	const legs = birdLegs(i, time + span, wetAt, moves);
+	const w = where(legs, home(i), time);
+	if (w.leg ? !afoot(w.leg) : w.since < 1) return false;
+	const away = (s: Spot) => Math.hypot(...sub(s.at, AWAY[i])) < 0.05;
+	return !away(w.spot) && !legs.some((l) => l.t0 < time + span && fin(l) > time && (away(l.from) || away(l.to)));
+}
 /** A bird's body as one ball over its feet: how high its middle is, and the ball's radius with a little to spare. */
 const BODY_BALL = [0.1, 0.08] as const;
 /** Where a bird is at `time` along `legs`: the leg it is on (or null), its spot when it sits, and since when it has sat. */

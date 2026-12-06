@@ -702,6 +702,21 @@ impl<'n, S: PositionSource<'n>> FrontEnd for LazyProgram<'n, S> {
         text.filter(|t| !t.is_empty())
     }
 
+    fn impl_header_text(&self, i: usize) -> Option<&str> {
+        let owner = self.rows.cols.keys()[i];
+        let container = self.store.fns.get(&owner)?.container?;
+        if !self.store.impls.contains_key(&container) {
+            return None;
+        }
+        let header = if let Some(local) = self.store.locals.head(container) {
+            crate::front2::type_name::local_impl_header(local.text)
+        } else {
+            let lib = self.front.keys.library_in(self.front.names, container)?;
+            self.front.names.signature_text_of(lib).and_then(|t| t.impl_header)
+        };
+        header.filter(|h| !h.is_empty())
+    }
+
     // (2) The body's world.
 
     /// In the first live body's world: selection and the projection step read the impls and
@@ -957,6 +972,19 @@ impl<'n, S: PositionSource<'n>> FrontEnd for LazyProgram<'n, S> {
         let o = self.objects.get(&t)?;
         let tys = o.super_tys.as_ref().map_or(PTys::EMPTY, PortableTys::view);
         Some(blaze_build::vtable::ObjectTrait { supers: &o.supers, tys, methods: &o.methods, shape: o.shape })
+    }
+
+    fn trait_of_method(&self, method: ItemKey) -> Option<ItemKey> {
+        let row = self.fn_index(method)?;
+        if !matches!(self.function(row).kind, FnKind::Trait(_)) {
+            return None;
+        }
+        match self.front.keys.origin(method) {
+            Some(crate::front2::keys::Origin::Member { container, kind: crate::front2::keys::MemberKind::Fn, .. }) => {
+                Some(*container)
+            }
+            _ => None,
+        }
     }
 
     /// fill.rs `object_asked`: `t`'s table from its head and its supertraits' heads, so an

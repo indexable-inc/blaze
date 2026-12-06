@@ -9,7 +9,7 @@ use blaze_hash::{FixedState, Map, MapOpts};
 use blaze_ids::Hasher;
 use blaze_native::Platform as NativePlatform;
 use blaze_native::image::{FixTo as NativeFixTo, Region as NativeRegion, TlsReloc as NativeTlsReloc};
-use blaze_own::{AString, AVec, Alloc, String, Vec};
+use blaze_own::{AString, AVec, Alloc, BrandedAlloc, LinearGuard, String, Vec, with_brand};
 use blaze_tier::record::{
     FormError, RecordView, encode, read as read_record, seal, seal_x86_64,
 };
@@ -22,8 +22,9 @@ use crate::input::{
 };
 use crate::layout::{
     DeltaPlan, DeltaSlotRelocError, InitPlan, Laid, Member, PatchOutcome, PatchSkipReason, PatchedSlot,
-    SlotExportContext, SlotTable, TlsPlan, hash_raw_record, hash_record_unwind, lay_out_plan_par,
-    parse_link_section, record_has_lsda, relocate_delta_slot_bytes,
+    SlotExportContext, SlotTable, TlsPlan, count_shared_stencils as layout_count_shared_stencils,
+    hash_raw_record, hash_record_unwind, lay_out_plan_par, parse_link_section, record_has_lsda,
+    relocate_delta_slot_bytes,
 };
 use crate::native_merge::{self, MergeError};
 use crate::par::{ExportLinkTimes, ExportRunner, SequentialExportRunner};
@@ -458,6 +459,8 @@ fn export_records_par_inner<'a, R: ExportRunner>(
     let t_eh_room = runner.now_ns();
     let room = eh_room_with_par(&members, program.personality, platform, program.natives, alloc, runner)?;
     times.eh_room_ns = runner.now_ns().saturating_sub(t_eh_room);
+    with_brand(|brand| {
+    let balloc = BrandedAlloc::new(alloc, brand);
     let (laid, text_plan) = lay_out_plan_par(
         &members,
         program.data,
@@ -469,9 +472,11 @@ fn export_records_par_inner<'a, R: ExportRunner>(
         init_plan,
         platform.is_x86_64(),
         alloc,
+        &balloc,
         runner,
         &mut times,
     )?;
+    let text_plan = LinearGuard::new(text_plan, |p| p.free(&balloc));
     let seed = program.profile.map_or([0u8; 32], |p| p.digest);
     let (eh, identity, bound, slots) = match platform {
         Platform::MacosArm64 => {
@@ -591,6 +596,7 @@ fn export_records_par_inner<'a, R: ExportRunner>(
     };
     let exported = summarize_exported(program.panic, program.profile, platform, &laid, eh.functions, bound, out.len(), identity)?;
     Ok((exported, times, slots))
+    })
 }
 
 /// Exports `program` (`bzcode10`) as a native shared library (`MH_DYLIB` on macOS arm64, ad-hoc
@@ -719,6 +725,8 @@ pub fn export_records_dylib_par_with_sections<'a, R: ExportRunner>(
     let t_eh_room = runner.now_ns();
     let room = eh_room_with_par(&members, program.personality, platform, program.natives, alloc, runner)?;
     times.eh_room_ns = runner.now_ns().saturating_sub(t_eh_room);
+    with_brand(|brand| {
+    let balloc = BrandedAlloc::new(alloc, brand);
     let (laid, text_plan) = lay_out_plan_par(
         &members,
         program.data,
@@ -730,9 +738,11 @@ pub fn export_records_dylib_par_with_sections<'a, R: ExportRunner>(
         init_plan,
         platform.is_x86_64(),
         alloc,
+        &balloc,
         runner,
         &mut times,
     )?;
+    let text_plan = LinearGuard::new(text_plan, |p| p.free(&balloc));
 
     // Resolve every requested `(c_name, Symbol)` to its placed function or static/vtable address.
     let mut fn_homes: Map<Symbol, Option<u64>, FixedState, Alloc<'a>> =
@@ -868,6 +878,7 @@ pub fn export_records_dylib_par_with_sections<'a, R: ExportRunner>(
     };
     let exported = summarize_exported(program.panic, program.profile, platform, &laid, eh.functions, bound, out.len(), identity)?;
     Ok((exported, times))
+    })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1078,6 +1089,20 @@ fn native_region_tag(region: NativeRegion) -> u8 {
         NativeRegion::ThreadZero => 10,
         NativeRegion::Zero => 11,
     }
+}
+
+/// Counts how many functions in `functions` share an identical [`blaze_tier::record::StencilDigest`]
+/// with an earlier function (`functions.len() - unique_stencils`), recognizing identical-stencil
+/// generic monomorphizations (e.g. `Vec<*const A>` vs `Vec<*const B>`) eligible for stencil sharing.
+pub fn count_shared_stencils(functions: &[RecordFunction<'_>], alloc: Alloc<'_>) -> usize {
+    if functions.len() < 2 {
+        return 0;
+    }
+    let mut members: AVec<'_, Member<'_>> = Vec::with_capacity_in(functions.len(), alloc);
+    for f in functions {
+        members.push(Member { symbol: f.symbol, record: f.record, tier: Some(f.tier) });
+    }
+    layout_count_shared_stencils(members.as_slice(), alloc)
 }
 
 /// Deterministic BLAKE3 digest of a raw `RecordView::bytes()` record for `O(1)` delta diffing

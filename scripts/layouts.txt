@@ -204,11 +204,6 @@ crates/blaze-lir/src/pgo.rs	PGO_MAGIC	test bpg1_v2_indirect_site_round_trip_deca
 crates/blaze-lir/src/pgo.rs	PGO_VERSION	test bpg1_v2_indirect_site_round_trip_decay_and_previous_version_magic_rejection
 crates/blaze-lir/src/simplify/mach_egraph.rs	CACHE_MAGIC	none
 crates/blaze-lir/src/simplify/mach_egraph.rs	CACHE_VERSION	none
-crates/blaze-lir/src/slice_frame.rs	MANIFEST_VERSION	none
-crates/blaze-lir/src/slice_frame.rs	SAFEPOINT_SCHEMA_VERSION	none
-crates/blaze-lir/src/slice_frame.rs	SAFEPOINT_TABLE_VERSION	none
-crates/blaze-lir/src/slice_frame.rs	SLICE_MAGIC	none
-crates/blaze-lir/src/slice_frame.rs	SLICE_VERSION	none
 crates/blaze-lower/src/form.rs	ROW_FORMAT	none
 crates/blaze-native/src/descriptor.rs	MAGIC	none
 crates/blaze-native/src/descriptor.rs	MAGIC_BNL1	none
@@ -440,8 +435,8 @@ crates/blaze-cli/src/run_ids.rs	SHARD_VERSION	none
 crates/blaze-cli/src/test_suite_cache.rs	BOOT_FRONTIER_MAGIC	none
 crates/blaze-git/src/wal.rs	BGWL_MAGIC	none
 crates/blaze-git/src/wal.rs	BGWS_MAGIC	none
-crates/blaze-gpu-emit/src/spirv.rs	SPIRV_MAGIC	not persisted: Khronos SPIR-V binary specification magic
-crates/blaze-gpu-emit/src/spirv.rs	SPIRV_VERSION_1_6	not persisted: Khronos SPIR-V 1.6 specification version
+crates/blaze-hlir/src/lower_spirv.rs	SPIRV_MAGIC	not persisted: Khronos SPIR-V binary specification magic
+crates/blaze-hlir/src/lower_spirv.rs	SPIRV_VERSION_1_6	not persisted: Khronos SPIR-V 1.6 specification version
 crates/blaze-ladder/src/front2/buckets/records.rs	WIDEN_REPLY_MAGIC	none
 crates/blaze-launch/src/lib.rs	STUB_SLOT_MAGIC	not persisted: in-binary patched stub header magic matched between blaze-cli and blaze-launcher
 crates/blaze-launch/src/lib.rs	WARM_BOOT_IMAGE_MAGIC	none

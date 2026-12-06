@@ -19,7 +19,7 @@
 #![blaze::sans_io]
 
 use blaze_own::{BTreeMap, BTreeSet, Vec};
-use core::{alloc::Allocator, cmp::Ordering, mem, num::NonZeroUsize, ops::Range};
+use core::{alloc::Allocator, cmp::Ordering, mem, num::NonZeroUsize};
 
 use super::components::Components;
 use super::filter::{Candidates, candidates};
@@ -60,7 +60,7 @@ impl Meter {
 }
 
 /// Telemetry from the Polonius Alpha lazy unified-graph traversal.
-#[derive(Clone, Copy, PartialEq, Eq, Default, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Default)]
 #[cfg_attr(not(test), allow(dead_code))]
 pub(super) struct LazyTraversalStats {
     /// Number of unique `(origin, point)` states visited across all on-demand loan traversals.
@@ -76,6 +76,13 @@ pub(super) struct LazyTraversalStats {
 }
 
 type Edge = (Origin, Origin);
+
+/// Copyable half-open `[start, end)` slice span into `edge_pool`.
+#[derive(Clone, Copy, PartialEq, Eq, Default)]
+struct SliceRange {
+    start: usize,
+    end: usize,
+}
 
 /// Linear join of sorted unique edge slices. A merge scratch is shared by all CFG edges.
 /// Preserves the destination buffer on an unchanged join, important on loop backedges.
@@ -129,7 +136,7 @@ fn join_edges<A: Allocator>(
 struct EdgeInputs<A: Allocator> {
     slot: Vec<Option<NonZeroUsize>, A>,
     rows: Vec<Vec<Edge, A>, A>,
-    pool_range: Vec<Option<Range<usize>>, A>,
+    pool_range: Vec<Option<SliceRange>, A>,
     free: Vec<usize, A>,
 }
 
@@ -152,7 +159,7 @@ impl<A: Allocator + Copy> EdgeInputs<A> {
                 self.pool_range.push(None);
                 i
             });
-            NonZeroUsize::new(index + 1).expect("an allocated edge slot has a one-based index")
+            NonZeroUsize::MIN.saturating_add(index)
         });
         slot.get() - 1
     }
@@ -168,7 +175,7 @@ fn deliver_edges<A: Allocator + Copy>(
     p: usize,
     q: usize,
     edges: &[Edge],
-    pool_range: Option<Range<usize>>,
+    pool_range: Option<SliceRange>,
     inputs: &mut EdgeInputs<A>,
     merge: &mut Vec<Edge, A>,
     in_degree: &[u8],
@@ -201,7 +208,7 @@ fn deliver_edges<A: Allocator + Copy>(
 /// placeholder outlives findings.
 struct LocalizedSubsets<A: Allocator> {
     edge_pool: Vec<Edge, A>,
-    point_edges: Vec<Range<usize>, A>,
+    point_edges: Vec<SliceRange, A>,
     first_unproven: BTreeMap<Edge, Point, A>,
 }
 
@@ -209,7 +216,10 @@ impl<A: Allocator + Copy> LocalizedSubsets<A> {
     #[inline]
     fn edges_at(&self, point: usize) -> &[Edge] {
         match self.point_edges.get(point) {
-            Some(r) if r.start < r.end => &self.edge_pool[r.start..r.end],
+            Some(r) if r.start < r.end => match self.edge_pool.get(r.start..r.end) {
+                Some(slice) => slice,
+                None => &[],
+            },
             _ => &[],
         }
     }
@@ -218,11 +228,11 @@ impl<A: Allocator + Copy> LocalizedSubsets<A> {
         edge_pool: &mut Vec<Edge, A>,
         edges: &[Edge],
         meter: &mut Meter,
-    ) -> Result<Range<usize>, Exhausted> {
+    ) -> Result<SliceRange, Exhausted> {
         let start = edge_pool.len();
         meter.charge(edges.len())?;
         edge_pool.extend_from_slice(edges);
-        Ok(start..edge_pool.len())
+        Ok(SliceRange { start, end: edge_pool.len() })
     }
 
     /// Emits a canonical minimal generating edge set from the condensed SCC DAG `graph`
@@ -233,7 +243,7 @@ impl<A: Allocator + Copy> LocalizedSubsets<A> {
         canon: &mut Vec<Edge, A>,
         edge_pool: &mut Vec<Edge, A>,
         meter: &mut Meter,
-    ) -> Result<Range<usize>, Exhausted> {
+    ) -> Result<SliceRange, Exhausted> {
         canon.clear();
         for c in 0..graph.len() {
             let members = graph.members(c);
@@ -327,7 +337,7 @@ impl<A: Allocator + Copy> LocalizedSubsets<A> {
         let mut first_unproven = BTreeMap::new_in(alloc);
         let mut edge_pool = Vec::new_in(alloc);
         let mut point_edges = if has_kept_loans {
-            Vec::from_elem_in(0..0, points, alloc)
+            Vec::from_elem_in(SliceRange::default(), points, alloc)
         } else {
             Vec::new_in(alloc)
         };
@@ -349,11 +359,11 @@ impl<A: Allocator + Copy> LocalizedSubsets<A> {
 
             if closed_input[p] {
                 if has_kept_loans && !source.is_empty() {
-                    let r = match source_range.clone() {
+                    let r = match source_range {
                         Some(r) => r,
                         None => {
                             let r = Self::record_pool_slice(&mut edge_pool, &source, meter)?;
-                            source_range = Some(r.clone());
+                            source_range = Some(r);
                             r
                         }
                     };
@@ -375,7 +385,7 @@ impl<A: Allocator + Copy> LocalizedSubsets<A> {
                         }
                     } else if !source.is_empty() {
                         deliver_edges(
-                            p, q, &source, source_range.clone(),
+                            p, q, &source, source_range,
                             &mut inputs, &mut merge, &in_degree, &has_seed,
                             &mut closed_input, cfg, meter,
                         )?;
@@ -387,7 +397,9 @@ impl<A: Allocator + Copy> LocalizedSubsets<A> {
                     let mut moved = false;
                     for edge in 0..succs_len {
                         meter.charge(1)?;
-                        let q = cfg.successors(p)[edge];
+                        let Some(&q) = cfg.successors(p).get(edge) else {
+                            break;
+                        };
                         let qp = Point(q as u32);
                         meter.charge(source.len())?;
                         let all_edges_live = source
@@ -405,7 +417,7 @@ impl<A: Allocator + Copy> LocalizedSubsets<A> {
                                 break;
                             }
                             deliver_edges(
-                                p, q, &source, source_range.clone(),
+                                p, q, &source, source_range,
                                 &mut inputs, &mut merge, &in_degree, &has_seed,
                                 &mut closed_input, cfg, meter,
                             )?;
@@ -458,13 +470,15 @@ impl<A: Allocator + Copy> LocalizedSubsets<A> {
                 }
                 if has_kept_loans && graph.len() > 0 {
                     let r = Self::record_condensed_graph(&graph, &mut canon, &mut edge_pool, meter)?;
-                    point_edges[p] = r.clone();
+                    point_edges[p] = r;
                     source_range = Some(r);
                 }
                 let is_start = !pt.is_mid();
                 for edge in 0..cfg.successors(p).len() {
                     meter.charge(1)?;
-                    let q = cfg.successors(p)[edge];
+                    let Some(&q) = cfg.successors(p).get(edge) else {
+                        break;
+                    };
                     let qp = Point(q as u32);
                     sent.clear();
                     if is_start {

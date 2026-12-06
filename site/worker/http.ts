@@ -29,6 +29,8 @@ export function assetHeaders(res: Response, path = ''): Response {
 	out.headers.set('content-security-policy', csp({ wasm: path === GRAPH, localViewer: path === EXPLORE }));
 	out.headers.set('x-content-type-options', 'nosniff');
 	out.headers.set('referrer-policy', 'strict-origin-when-cross-origin');
+	// A file named by its bytes (gen/build.ts `immutable`): another name for other bytes, so it never changes.
+	if (path.startsWith('/_/') && res.status === 200) out.headers.set('cache-control', 'public, max-age=31536000, immutable');
 	return out;
 }
 

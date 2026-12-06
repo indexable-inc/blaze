@@ -28,8 +28,8 @@ use crate::ir::{
 use crate::plant::VerifyPlant;
 pub use crate::vc::{PruneStats, TheorySlice};
 use crate::vc::{
-    VcObligation, VcSet, generate_vcs_planted, partition_obligations_by_theory,
-    prune_and_isolate_context,
+    PrunedObligation, TheoryPartition, VcObligation, VcSet, generate_vcs_planted,
+    partition_obligations_by_theory, prune_and_isolate_context,
 };
 
 const DOMAIN_PROOF_DIGEST: &str = "blaze-verify v1 verified-proof";
@@ -248,7 +248,8 @@ pub fn verify_contract_planted<'id>(
     // Sound Theory Isolation (Verus SOSP '24): partition obligations into isolated theory
     // slices (`LinearInt` -> `BitVector` -> `NonlinearArith`) so fast linear obligations are
     // discharged in pure linear/difference logic without dragging nonlinear/BV axioms in.
-    let part = partition_obligations_by_theory(ir, obs, *alloc.alloc())?;
+    let part = partition_obligations_by_theory(ir, obs, alloc)?;
+    let part = LinearGuard::new(part, move |p: TheoryPartition<'id>| p.free(alloc));
     let slices: [&[VcObligation]; 3] = [
         part.linear_int.as_slice(),
         part.bit_vector.as_slice(),
@@ -257,12 +258,8 @@ pub fn verify_contract_planted<'id>(
 
     let mut first_unknown: Option<(VcObligation, UnknownReason)> = None;
 
-    let mut s_idx = 0;
-    while s_idx < slices.len() {
-        let slice_obs = slices[s_idx];
-        let mut i = 0;
-        while i < slice_obs.len() {
-            let ob = slice_obs[i];
+    for slice_obs in slices {
+        for &ob in slice_obs {
             let v = prove_pred_planted(ir, ob.pred, alloc, plant);
             match v {
                 Verdict::Proved(proof) => {
@@ -285,9 +282,7 @@ pub fn verify_contract_planted<'id>(
                     }
                 }
             }
-            i += 1;
         }
-        s_idx += 1;
     }
 
     if let Some((ob, reason)) = first_unknown {
@@ -335,9 +330,8 @@ pub fn prove_pred_with_stats_planted<'id>(
     alloc: &BrandedAlloc<'id, Alloc<'_>>,
     plant: impl Planted<VerifyPlant>,
 ) -> (Verdict<'id>, PruneStats, TheorySlice) {
-    let scratch = *alloc.alloc();
-    let pruned = match prune_and_isolate_context(ir, pred, scratch) {
-        Ok(p) => p,
+    let pruned = match prune_and_isolate_context(ir, pred, alloc) {
+        Ok(p) => LinearGuard::new(p, move |p: PrunedObligation<'id>| p.free(alloc)),
         Err(e) => {
             return (
                 Verdict::Unknown {
@@ -538,13 +532,13 @@ fn solve_query_planted<'id>(
 // Term table & canonical affine forms
 // ============================================================================
 
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[repr(transparent)]
 struct TermId(u32);
 
 const ZERO_TERM: TermId = TermId(0);
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum Term {
     Zero,
     Var(VarId),
@@ -1014,7 +1008,7 @@ impl<'alloc> TermTable<'alloc> {
 /// Zero heap allocation (`Copy`), up to 16 distinct linear terms per atomic comparison.
 const MAX_AFFINE_TERMS: usize = 16;
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 struct AffineExpr {
     constant: i128,
     len: usize,
@@ -1119,7 +1113,7 @@ impl AffineExpr {
 // ============================================================================
 
 /// Directed edge `from -> to` with weight `w`, encoding `val(to) - val(from) <= w`.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 struct DiffEdge {
     from: TermId,
     to: TermId,
@@ -1127,7 +1121,7 @@ struct DiffEdge {
 }
 
 /// Difference disequality encoding `val(to) - val(from) != diff`.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 struct DiffDiseq {
     from: TermId,
     to: TermId,
@@ -1135,7 +1129,7 @@ struct DiffDiseq {
 }
 
 /// General (non-difference or non-linear) atomic literal kept alongside the difference graph.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy)]
 enum GeneralLit {
     /// Linear inequality `Σ coeff_i * term_i <= rhs_bound` (`affine.constant` is always 0).
     LinearLe { affine: AffineExpr, rhs_bound: i128 },
@@ -1197,7 +1191,7 @@ enum TaskOutcome<'id> {
 // Sound interval arithmetic (`[lo, hi]` with optional ±∞ endpoints)
 // ============================================================================
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 struct Interval {
     lo: Option<i128>,
     hi: Option<i128>,

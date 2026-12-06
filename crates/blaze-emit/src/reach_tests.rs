@@ -25,7 +25,7 @@ const REFUSED: EmitError = EmitError::TooLarge { what: "a branch or PC-relative 
 
 /// `from + step + step + ...`, `n` adds: straight-line code, at least 12 bytes per add (each
 /// value has its own stack cell: a load, the add, a store).
-fn fill<A: Allocator + Clone, S: Sink>(b: &mut Builder<A, S>, from: Value, step: Value, n: usize) -> Value {
+fn fill<A: Allocator + Clone, S: Sink<A>>(b: &mut Builder<A, S>, from: Value, step: Value, n: usize) -> Value {
     (0..n).fold(from, |acc, _| b.binary(Op::Add, Flags::NONE, acc, step))
 }
 

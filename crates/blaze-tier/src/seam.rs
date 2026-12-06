@@ -1,17 +1,17 @@
 //! The one seam every tier passes through (D97 point 1, rule 78): the Reference tier (today's
-//! cell emitter, the oracle), the Fast tier (the composer over the template table), and the
-//! native Sota optimizing tier. Every tier gives the same observable result; the tier equality
-//! harness runs each against LIR's evaluator.
+//! cell emitter, the oracle), the Fast tier (zero-midend single-pass cold JIT codegen), and the
+//! native optimizing tier (`Optimizer`). Every tier gives the same observable result; the tier
+//! equality harness runs each against LIR's evaluator.
 //!
-//! What a tier needs beyond the function (the Fast tier's `&dyn Table`, the Optimized tier's
-//! offer set and profile) is in the implementer's own state, behind `&self`.
+//! What a tier needs beyond the function (e.g. the Optimizer tier's offer set and profile) is in
+//! the implementer's own state, behind `&self`.
 
 use core::fmt;
 
 use blaze_lir::{Verified, VerifyError, simplify::SimplifyError};
 use blaze_own::Alloc;
 
-use crate::{Machine, Names, Outside, TableError, record::Emitted, record::FormError};
+use crate::{Machine, Names, Outside, record::Emitted, record::FormError};
 
 /// Which tier: the byte the record key holds (point 6).
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
@@ -19,10 +19,9 @@ use crate::{Machine, Names, Outside, TableError, record::Emitted, record::FormEr
 pub enum TierName {
     Reference = 0,
     Fast = 1,
-    Optimized = 2,
     /// Native non-LLVM optimizing tier (Aegraph + LICM + ISLE-style DAG ISEL +
-    /// Chordal-SSA regalloc + PGO/loop feedback). Default optimizing tier on AArch64.
-    Optimizer = 3,
+    /// Chordal-SSA regalloc + PGO/loop feedback).
+    Optimizer = 2,
 }
 
 impl TierName {
@@ -30,7 +29,6 @@ impl TierName {
         match self {
             TierName::Reference => "reference",
             TierName::Fast => "fast",
-            TierName::Optimized => "optimized",
             TierName::Optimizer => "opt",
         }
     }
@@ -61,8 +59,6 @@ pub enum TierError {
     NoName { tier: TierName, of: Outside },
     /// The tier was asked for a machine it does not compile for.
     Machine { tier: TierName, machine: Machine },
-    /// The template table could not serve the function.
-    Table { tier: TierName, error: TableError },
     /// The function is past a size the tier's record can hold.
     TooLarge { tier: TierName, what: &'static str },
     /// The tier's record broke a rule of the record form (the Reference tier: its `bzcode01`
@@ -89,7 +85,6 @@ impl fmt::Display for TierError {
             TierError::Machine { tier, machine } => {
                 write!(f, "the {} tier does not compile for {:?} on {:?}", tier.as_str(), machine.arch, machine.os)
             }
-            TierError::Table { tier, error } => write!(f, "the {} tier's table: {error}", tier.as_str()),
             TierError::TooLarge { tier, what } => write!(f, "the {} tier: {what} is too large", tier.as_str()),
             TierError::Record { tier, error } => write!(f, "the {} tier's record: {error}", tier.as_str()),
             TierError::Pass { tier, pass, error } => write!(f, "the {} tier's pass `{pass}` failed: {error}", tier.as_str()),

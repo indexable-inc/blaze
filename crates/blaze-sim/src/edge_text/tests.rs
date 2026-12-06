@@ -243,8 +243,8 @@ fn least<T>(verdict: &Verdict, draw: impl Fn(&Tape) -> T) -> (u32, u32, T) {
     let Verdict::Failed(failed) = verdict else {
         panic!("the search did not find the bug in the default case count: {verdict:?}")
     };
-    let mut values = Vec::new();
-    failed.least.values_into(&mut values);
+    let mut values = blaze_own::Vec::new_in(crate::Root::default());
+    failed.least.values_in(&mut values);
     (failed.case, failed.cases, draw(&Tape::replay(&values)))
 }
 

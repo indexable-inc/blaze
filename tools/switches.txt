@@ -24,7 +24,7 @@ crates/blaze-ladder/src/front2/program/tabled.rs	crates/blaze-ladder/src/front2/
 crates/blaze-ladder/src/place.rs	crates/blaze-run	D159 (ladder-split.md D3)	rungs run through blaze-run's Parent; place.rs, trap.rs, stub.rs, argv.rs, build_from and run/run_built deleted
 crates/blaze-ladder/src/seam.rs	crates/blaze-query	D225 (query-answers.md)	`FrontEnd`'s 42 Option, 2 bool and 11 Result<Option|bool> facts answer blaze_query::Answer; the trait marked #[blaze::query]
 crates/blaze-mem/src/frame.rs	crates/blaze-mem/src/bound.rs	D228 (bounds-have-parents.md)	`Frame::with_reserve` as a sub-allocator becomes `Frame::child(ChildOpts { name, share }, tag)`: the tree-wide port of every root constructor outside the entry, the scheduler and tests, with blaze::freestanding_bound's ratchet at zero
-crates/blaze-scope/src/resolve.rs	crates/blaze-scope/src/cells	D158	names decided by module cells on demand; CrateScope and the per-module core in resolve.rs deleted
+crates/blaze-scope/src/resolve.rs	crates/blaze-scope/src/cells	D158	names decided by module cells on demand; legacy per-module core deleted (resolver/group/work/again/finish/lookup/task::{solve,prefetch,Fill}); CrateScope uses cells through resolve.rs
 crates/blaze-std/src/sync/memo.rs	crates/blaze-effects	D231 (effect-check.md)	`Memo::get_or_compute`'s `F: Immutable` bound and `AssumedPure::new` replaced by `#[blaze::pure] F` checked at each call by blaze-effects' check_bound_args; `Immutable`, `AssumedPure` and their impls deleted when the effect check runs on bstd in `blaze check`
 crates/blaze-typeck/src/region_facts.rs	crates/blaze-query	D225 (query-answers.md)	`RegionFacts`' reads answer Result<Answer<T, HeadNeed>, RegionsUnread>: `UnreadWhy::NoHead` (not filed and no such part at once) split into the need and an error; blaze-borrow `head_read` deleted
 crates/blaze-typeck/src/world.rs	crates/blaze-query	D225 (query-answers.md)	typeck `World`'s Option and bool facts answer blaze_query::Answer; the trait marked #[blaze::query]
@@ -34,9 +34,7 @@ crates/blaze-typeck/src/world.rs	crates/blaze-query	D225 (query-answers.md)	type
 # line each: <file of the old item> <old> -> <new> [<file of the new item>]; what deletes the
 # old is the same in every case: its last caller ported, then the old form deleted.
 # crates/blaze-file-items/src/lib.rs: free outline, outline_fed_by, outline_tokens, outline_item, outline_with, outline_with_extensions, outline_auto_extensions, outline_hashed_by -> OutlineScratch methods (crates/blaze-file-items/src/walk.rs)
-# crates/blaze-format-core/src/writer.rs: Writer::on_the_global_heap_until_ported -> Writer::new; Aligned -> AlignedIn
-# crates/blaze-h1/src/out.rs: impl Out for alloc::vec::Vec<u8> -> impl Out for blaze_own::Vec<u8, B>
-# crates/blaze-ids/src/fuse.rs: Fuse8::of, decode, encode -> of_in, decode_in, encode_into
+# crates/blaze-format-core/src/writer.rs: Aligned -> AlignedIn
 # crates/blaze-launch/src/sink.rs: impls for alloc's Vec -> impls for blaze_own::Vec
 # crates/blaze-mem/src/frame.rs (and arena.rs's ArenaLocal): Frame::alloc_slice_copy -> frame.arena().put_slice; Frame::alloc_str -> put_str (a `&str`: 0 callers write through the `&mut str`, so no put_str_mut); alloc_slice_fill_with, alloc_slice_from_iter -> put_iter (no-drop) or FrameBox::from_iter_in (crates/blaze-own/src/brand.rs, frame_box.rs)
 # crates/blaze-own/src/alloc_ref.rs: Bump::alloc_val -> Arena::put; Bump::alloc_slice_copy -> Arena::put_slice; Bump::alloc_str -> Arena::put_str (a `&str`; a caller that writes through the `&mut str` takes put_slice of the bytes) (crates/blaze-own/src/brand.rs)

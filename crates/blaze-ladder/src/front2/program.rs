@@ -2253,6 +2253,21 @@ impl FrontEnd for Front2Program<'_> {
         self.entry
     }
 
+    fn impl_header_text(&self, i: usize) -> Option<&str> {
+        let owner = self.fns[i].key;
+        let container = self.store.fns.get(&owner)?.container?;
+        if !self.store.impls.contains_key(&container) {
+            return None;
+        }
+        let header = if let Some(local) = self.store.locals.head(container) {
+            super::type_name::local_impl_header(local.text)
+        } else {
+            let lib = self.front.keys.library_in(self.front.names, container)?;
+            super::source::NamesSource::signature_text_of(self.front.names, lib).and_then(|t| t.impl_header)
+        };
+        header.filter(|h| !h.is_empty())
+    }
+
     fn types(&self) -> PTys<'_> {
         self.tys.view()
     }
@@ -2542,6 +2557,17 @@ impl FrontEnd for Front2Program<'_> {
         let o = self.objects.get(&t)?;
         let tys = o.super_tys.as_ref().map_or(PTys::EMPTY, PortableTys::view);
         Some(blaze_build::vtable::ObjectTrait { supers: &o.supers, tys, methods: &o.methods, shape: o.shape })
+    }
+
+    fn trait_of_method(&self, method: ItemKey) -> Option<ItemKey> {
+        let row = self.fn_index(method)?;
+        if !matches!(self.function(row).kind, FnKind::Trait(_)) {
+            return None;
+        }
+        match self.front.keys.origin(method) {
+            Some(super::keys::Origin::Member { container, kind: MemberKind::Fn, .. }) => Some(*container),
+            _ => None,
+        }
     }
 
     /// The fn `name` of the lang trait `trait_` (`Deref::deref`), filed with its trait's head,

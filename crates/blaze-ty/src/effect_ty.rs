@@ -872,6 +872,524 @@ pub const fn check_device_eligible(
     }
 }
 
+/// Number of capability classes in the [`CapClassId`] hierarchy.
+pub const CAP_CLASS_COUNT: usize = 11;
+
+/// Tree-structured capability classifier node (Scala 3 Capless / OOPSLA '25 & '26).
+///
+/// Forms a finite rooted tree with decidable O(1) ancestor ([`Self::is_sub_class`]) and
+/// disjointness ([`Self::is_disjoint`]) queries:
+///
+/// ```text
+/// Root
+/// ├── Io
+/// │   ├── IoFs
+/// │   └── IoNet
+/// ├── Alloc
+/// ├── NonPortable
+/// │   ├── LocalRegion
+/// │   └── ThreadLocal
+/// ├── Control
+/// ├── Clock
+/// └── Rng
+/// ```
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
+#[repr(u8)]
+pub enum CapClassId {
+    /// Top universal capability class (subsumes every capability).
+    Root = 0,
+    /// Host/OS I/O capability domain.
+    Io = 1,
+    /// Filesystem I/O capability (`IoFs <: Io`).
+    IoFs = 2,
+    /// Network I/O capability (`IoNet <: Io`).
+    IoNet = 3,
+    /// Global/portable allocator capability (e.g. `Heap` / shared allocator).
+    Alloc = 4,
+    /// Lexical stack/frame bump-region capability (`LocalRegion <: NonPortable`).
+    LocalRegion = 5,
+    /// Thread-local state capability (`ThreadLocal <: NonPortable`).
+    ThreadLocal = 6,
+    /// Non-portable capability pinned to its originating thread/actor.
+    NonPortable = 7,
+    /// Lexical control / suspension capability (`.do` / algebraic handler).
+    Control = 8,
+    /// Wall/monotonic clock capability.
+    Clock = 9,
+    /// Entropy / random-number generator capability.
+    Rng = 10,
+}
+
+impl CapClassId {
+    /// All capability classes in discriminant order.
+    pub const ALL: [CapClassId; CAP_CLASS_COUNT] = [
+        Self::Root,
+        Self::Io,
+        Self::IoFs,
+        Self::IoNet,
+        Self::Alloc,
+        Self::LocalRegion,
+        Self::ThreadLocal,
+        Self::NonPortable,
+        Self::Control,
+        Self::Clock,
+        Self::Rng,
+    ];
+
+    /// Immediate parent in the capability classifier tree (`None` only for [`Self::Root`]).
+    #[inline]
+    pub const fn parent(self) -> Option<Self> {
+        match self {
+            Self::Root => None,
+            Self::Io
+            | Self::Alloc
+            | Self::NonPortable
+            | Self::Control
+            | Self::Clock
+            | Self::Rng => Some(Self::Root),
+            Self::IoFs | Self::IoNet => Some(Self::Io),
+            Self::LocalRegion | Self::ThreadLocal => Some(Self::NonPortable),
+        }
+    }
+
+    /// Single-bit mask identifying this class within a 16-bit classifier mask.
+    #[inline]
+    pub const fn bit(self) -> u16 {
+        1u16 << (self as u8)
+    }
+
+    /// Returns `true` iff `self` is equal to `ancestor` or strictly nested below `ancestor` in
+    /// the capability classifier tree (`self <: ancestor`).
+    #[inline]
+    pub const fn is_sub_class(self, ancestor: Self) -> bool {
+        let target = ancestor as u8;
+        let mut cur = Some(self);
+        while let Some(node) = cur {
+            if (node as u8) == target {
+                return true;
+            }
+            cur = node.parent();
+        }
+        false
+    }
+
+    /// Returns `true` iff the subtrees of `self` and `other` have empty intersection (neither is
+    /// an ancestor of the other).
+    #[inline]
+    pub const fn is_disjoint(self, other: Self) -> bool {
+        !(self.is_sub_class(other) || other.is_sub_class(self))
+    }
+
+    /// Canonical display label for diagnostics.
+    #[inline]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Root => "Root",
+            Self::Io => "Io",
+            Self::IoFs => "IoFs",
+            Self::IoNet => "IoNet",
+            Self::Alloc => "Alloc",
+            Self::LocalRegion => "LocalRegion",
+            Self::ThreadLocal => "ThreadLocal",
+            Self::NonPortable => "NonPortable",
+            Self::Control => "Control",
+            Self::Clock => "Clock",
+            Self::Rng => "Rng",
+        }
+    }
+}
+
+impl fmt::Display for CapClassId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Composable capability-classifier filter expression (`only[C]` / `except[C]`, union, intersect;
+/// Scala 3 OOPSLA '25/'26).
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum CapFilter {
+    /// Admits every capability class.
+    All,
+    /// Admits only capabilities proven to lie within `class` (`cap.is_sub_class(class)`).
+    Only(CapClassId),
+    /// Admits only capabilities provably disjoint from `class` (`cap.is_disjoint(class)`).
+    Except(CapClassId),
+    /// Admits capabilities accepted by either classifier (`lhs ∪ rhs`).
+    Union(CapClassifier, CapClassifier),
+    /// Admits capabilities accepted by both classifiers (`lhs ∩ rhs`).
+    Intersect(CapClassifier, CapClassifier),
+}
+
+impl CapFilter {
+    /// Evaluates whether `self` admits capability class `cap`.
+    #[inline]
+    pub const fn admits(self, cap: CapClassId) -> bool {
+        match self {
+            Self::All => true,
+            Self::Only(class) => cap.is_sub_class(class),
+            Self::Except(class) => cap.is_disjoint(class),
+            Self::Union(lhs, rhs) => lhs.admits(cap) || rhs.admits(cap),
+            Self::Intersect(lhs, rhs) => lhs.admits(cap) && rhs.admits(cap),
+        }
+    }
+
+    /// Compiles this filter expression into a canonical O(1) [`CapClassifier`].
+    #[inline]
+    pub const fn compile(self) -> CapClassifier {
+        CapClassifier::from_filter(self)
+    }
+}
+
+/// Canonical O(1) capability classifier compiled from [`CapFilter`] (`only[C]`, `except[C]`,
+/// union, intersection) with zero heap allocation.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub struct CapClassifier {
+    admitted: u16,
+}
+
+impl CapClassifier {
+    const ALL_MASK: u16 = (1u16 << CAP_CLASS_COUNT) - 1;
+
+    /// Admits every capability class (`CapFilter::All`).
+    pub const ALL: Self = Self { admitted: Self::ALL_MASK };
+
+    /// Admits no capability classes (`NoCapability` firewall, e.g. `fork()` boundary).
+    pub const NONE: Self = Self { admitted: 0 };
+
+    /// Capabilities permitted to cross `actors.spawn`:
+    /// `except(LocalRegion) ∩ except(ThreadLocal) ∩ except(NonPortable)`.
+    pub const ACTOR_SPAWN_SAFE: Self = Self::ALL
+        .except(CapClassId::LocalRegion)
+        .except(CapClassId::ThreadLocal)
+        .except(CapClassId::NonPortable);
+
+    /// Capabilities permitted inside pure sans-IO cores:
+    /// `except(Io) ∩ except(Clock) ∩ except(Rng)`.
+    pub const SANS_IO_PURE: Self = Self::ALL
+        .except(CapClassId::Io)
+        .except(CapClassId::Clock)
+        .except(CapClassId::Rng);
+
+    /// Compiles any [`CapFilter`] expression into its exact bitmask [`CapClassifier`].
+    #[inline]
+    pub const fn from_filter(filter: CapFilter) -> Self {
+        let mut admitted: u16 = 0;
+        let mut i = 0usize;
+        while i < CAP_CLASS_COUNT {
+            let class = CapClassId::ALL[i];
+            if filter.admits(class) {
+                admitted |= class.bit();
+            }
+            i += 1;
+        }
+        Self { admitted }
+    }
+
+    /// Returns `true` iff capability class `cap` is admitted by this classifier.
+    #[inline]
+    pub const fn admits(self, cap: CapClassId) -> bool {
+        (self.admitted & cap.bit()) != 0
+    }
+
+    /// Refines `self` by intersecting with `only[class]`.
+    #[inline]
+    pub const fn only(self, class: CapClassId) -> Self {
+        self.intersect(Self::from_filter(CapFilter::Only(class)))
+    }
+
+    /// Refines `self` by intersecting with `except[class]`.
+    #[inline]
+    pub const fn except(self, class: CapClassId) -> Self {
+        self.intersect(Self::from_filter(CapFilter::Except(class)))
+    }
+
+    /// Classifier union (`self ∪ other`): admits any capability accepted by either classifier.
+    #[inline]
+    pub const fn union(self, other: Self) -> Self {
+        Self { admitted: (self.admitted | other.admitted) & Self::ALL_MASK }
+    }
+
+    /// Classifier intersection (`self ∩ other`): admits only capabilities accepted by both.
+    #[inline]
+    pub const fn intersect(self, other: Self) -> Self {
+        Self { admitted: self.admitted & other.admitted }
+    }
+
+    /// Raw admitted bitmask over [`CapClassId::ALL`].
+    #[inline]
+    pub const fn admitted_mask(self) -> u16 {
+        self.admitted
+    }
+
+    /// Returns `true` iff this classifier admits zero capability classes.
+    #[inline]
+    pub const fn is_empty(self) -> bool {
+        self.admitted == 0
+    }
+
+    /// Classifier subsumption (`self ⊆ other`).
+    #[inline]
+    pub const fn is_subset_of(self, other: Self) -> bool {
+        (self.admitted & !other.admitted) == 0
+    }
+}
+
+impl fmt::Display for CapClassifier {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("caps{")?;
+        let mut first = true;
+        for class in CapClassId::ALL {
+            if self.admits(class) {
+                if !first {
+                    f.write_str(", ")?;
+                }
+                f.write_str(class.as_str())?;
+                first = false;
+            }
+        }
+        f.write_str("}")
+    }
+}
+
+/// Maximum distinct reach-capability witnesses stored inline in an [`RcapSet`] (Rule 18).
+pub const MAX_RCAPS: usize = 16;
+
+/// Capless Reach Capability (`x*`; Scala 3 OOPSLA '25/'26) witnessing a directly or existentially
+/// captured capability reachable inside a generic container (`Vec<Box<dyn Fn>>`, iterators, or
+/// closure environments) without explicit existential capture syntax.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
+pub struct ReachCap {
+    /// Identifier of the container, binding, or parameter through which this capability is
+    /// reached (`0` for a direct capture).
+    pub container_id: u32,
+    /// Tree-structured capability class of the captured capability.
+    pub class: CapClassId,
+    /// `true` when witnessed existentially through a container/iterator (`x*`), `false` for a
+    /// direct capture.
+    pub existential: bool,
+}
+
+impl ReachCap {
+    /// Constructs a [`ReachCap`] with all fields explicit.
+    #[inline]
+    pub const fn new(container_id: u32, class: CapClassId, existential: bool) -> Self {
+        Self { container_id, class, existential }
+    }
+
+    /// Constructs a direct (non-existential) capability witness.
+    #[inline]
+    pub const fn direct(class: CapClassId) -> Self {
+        Self { container_id: 0, class, existential: false }
+    }
+
+    /// Constructs an existential reach capability (`container_id*`) witnessing `class` captured
+    /// inside a generic container or iterator.
+    #[inline]
+    pub const fn through_container(container_id: u32, class: CapClassId) -> Self {
+        Self { container_id, class, existential: true }
+    }
+}
+
+impl fmt::Display for ReachCap {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if self.existential {
+            write!(f, "c{}*:{}", self.container_id, self.class)
+        } else {
+            write!(f, "{}", self.class)
+        }
+    }
+}
+
+/// Error produced by [`rcap_filter_check`] or [`RcapSet`] operations.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum CapClassifierError {
+    /// A directly captured or existentially reachable capability violated `classifier`.
+    DisallowedCapability {
+        cap: ReachCap,
+        classifier: CapClassifier,
+    },
+    /// Inserting into an [`RcapSet`] exceeded its inline capacity [`MAX_RCAPS`].
+    TooManyReachCaps {
+        max: usize,
+    },
+}
+
+impl fmt::Display for CapClassifierError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match *self {
+            Self::DisallowedCapability { cap, classifier } => {
+                write!(f, "capability '{cap}' is not admitted by classifier '{classifier}'")
+            }
+            Self::TooManyReachCaps { max } => {
+                write!(f, "reach capability set exceeded inline capacity of {max} entries")
+            }
+        }
+    }
+}
+
+/// Canonical, zero-allocation inline set of Capless reach capabilities (`RcapSet`).
+///
+/// Entries in `caps[..len]` are kept sorted and deduplicated in ascending [`ReachCap`] order so
+/// equality and hashing are canonical and order-independent.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub struct RcapSet {
+    caps: [ReachCap; MAX_RCAPS],
+    len: u8,
+    class_mask: u16,
+}
+
+impl RcapSet {
+    const SENTINEL: ReachCap = ReachCap::direct(CapClassId::Root);
+
+    /// Empty reach-capability set (pure value capturing zero capabilities).
+    pub const EMPTY: Self = Self {
+        caps: [Self::SENTINEL; MAX_RCAPS],
+        len: 0,
+        class_mask: 0,
+    };
+
+    /// Singleton reach-capability set holding `cap`.
+    #[inline]
+    pub const fn single(cap: ReachCap) -> Self {
+        let mut caps = [Self::SENTINEL; MAX_RCAPS];
+        caps[0] = cap;
+        Self { caps, len: 1, class_mask: cap.class.bit() }
+    }
+
+    /// Number of distinct [`ReachCap`] entries in this set.
+    #[inline]
+    pub const fn len(&self) -> usize {
+        Cast::<u8, usize>::widen(self.len)
+    }
+
+    /// Returns `true` iff this set captures zero capabilities.
+    #[inline]
+    pub const fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    /// Bitmask of all [`CapClassId`]s present in this set.
+    #[inline]
+    pub const fn class_mask(&self) -> u16 {
+        self.class_mask
+    }
+
+    /// Canonical sorted slice of [`ReachCap`] witnesses.
+    #[inline]
+    pub fn as_slice(&self) -> &[ReachCap] {
+        self.caps.get(..self.len()).unwrap_or(&[])
+    }
+
+    /// Returns `true` iff any witness in this set has class `class`.
+    #[inline]
+    pub const fn contains_class(&self, class: CapClassId) -> bool {
+        (self.class_mask & class.bit()) != 0
+    }
+
+    /// Inserts `cap` maintaining canonical sorted, deduplicated order.
+    pub fn insert(&mut self, cap: ReachCap) -> Result<(), CapClassifierError> {
+        let cur_len = self.len();
+        let active = self.caps.get(..cur_len).unwrap_or(&[]);
+        match active.binary_search(&cap) {
+            Ok(_) => Ok(()),
+            Err(pos) => {
+                if cur_len >= MAX_RCAPS {
+                    return Err(CapClassifierError::TooManyReachCaps { max: MAX_RCAPS });
+                }
+                let mut idx = cur_len;
+                while idx > pos {
+                    self.caps[idx] = self.caps[idx - 1];
+                    idx -= 1;
+                }
+                self.caps[pos] = cap;
+                self.len = u8::try_from(cur_len + 1).unwrap_or(u8::MAX);
+                self.class_mask |= cap.class.bit();
+                Ok(())
+            }
+        }
+    }
+
+    /// Computes the canonical union (`self ∪ other`).
+    pub fn union(&self, other: &Self) -> Result<Self, CapClassifierError> {
+        let mut out = *self;
+        for &cap in other.as_slice() {
+            out.insert(cap)?;
+        }
+        Ok(out)
+    }
+
+    /// Lifts every captured capability in `self` into an existential reach capability
+    /// (`container_id*`) witnessed through generic container `container_id` (e.g. placing a
+    /// closure into `Vec<Box<dyn Fn>>` or wrapping an iterator).
+    pub fn lift_through_container(&self, container_id: u32) -> Result<Self, CapClassifierError> {
+        let mut out = Self::EMPTY;
+        for &cap in self.as_slice() {
+            out.insert(ReachCap::through_container(container_id, cap.class))?;
+        }
+        Ok(out)
+    }
+
+    /// Projects computational/capability bits of an [`EffectSet`] into an [`RcapSet`].
+    pub const fn from_effects(effects: EffectSet) -> Self {
+        let mut caps = [Self::SENTINEL; MAX_RCAPS];
+        let mut len: u8 = 0;
+        let mut class_mask: u16 = 0;
+        // Insert in ascending `CapClassId` discriminant order (`IoFs=2`, `IoNet=3`, `Alloc=4`, `Control=8`)
+        // so the resulting `RcapSet` is immediately canonical with zero sorting needed.
+        if effects.contains(EffectSet::FS) {
+            caps[Cast::<u8, usize>::widen(len)] = ReachCap::direct(CapClassId::IoFs);
+            len += 1;
+            class_mask |= CapClassId::IoFs.bit();
+        }
+        if effects.contains(EffectSet::NET) {
+            caps[Cast::<u8, usize>::widen(len)] = ReachCap::direct(CapClassId::IoNet);
+            len += 1;
+            class_mask |= CapClassId::IoNet.bit();
+        }
+        if effects.contains(EffectSet::ALLOC) {
+            caps[Cast::<u8, usize>::widen(len)] = ReachCap::direct(CapClassId::Alloc);
+            len += 1;
+            class_mask |= CapClassId::Alloc.bit();
+        }
+        if effects.contains(EffectSet::SUSPEND) {
+            caps[Cast::<u8, usize>::widen(len)] = ReachCap::direct(CapClassId::Control);
+            len += 1;
+            class_mask |= CapClassId::Control.bit();
+        }
+        Self { caps, len, class_mask }
+    }
+}
+
+impl Default for RcapSet {
+    #[inline]
+    fn default() -> Self {
+        Self::EMPTY
+    }
+}
+
+/// Verifies that every directly or existentially reachable capability in `rcaps` is admitted by
+/// `classifier`, returning the first offending [`ReachCap`] in canonical order on failure.
+#[inline]
+pub const fn rcap_filter_check(
+    rcaps: &RcapSet,
+    classifier: &CapClassifier,
+) -> Result<(), CapClassifierError> {
+    let n = Cast::<u8, usize>::widen(rcaps.len);
+    let mut i = 0usize;
+    while i < n && i < MAX_RCAPS {
+        let cap = rcaps.caps[i];
+        if !classifier.admits(cap.class) {
+            return Err(CapClassifierError::DisallowedCapability {
+                cap,
+                classifier: *classifier,
+            });
+        }
+        i += 1;
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use blaze_own::testing::heap;
@@ -1270,5 +1788,136 @@ mod tests {
         let map_panic_base = EffectRow::poly(EffectSet::PANIC, e);
         assert_eq!(map_panic_base.is_device_eligible(DeviceMode::StrictNoPanic), Some(false));
         assert_eq!(map_panic_base.is_device_eligible(DeviceMode::TrapOnPanic), None);
+    }
+
+    #[test]
+    fn cap_class_tree_ancestor_and_disjointness_queries() {
+        // Every class is a subclass of itself and of Root.
+        for c in CapClassId::ALL {
+            assert!(c.is_sub_class(c));
+            assert!(c.is_sub_class(CapClassId::Root));
+            assert!(!c.is_disjoint(c));
+            assert!(!c.is_disjoint(CapClassId::Root));
+            assert!(!CapClassId::Root.is_disjoint(c));
+        }
+
+        // Io subtree: IoFs <: Io <: Root, IoNet <: Io <: Root, IoFs ⊥ IoNet.
+        assert!(CapClassId::IoFs.is_sub_class(CapClassId::Io));
+        assert!(CapClassId::IoNet.is_sub_class(CapClassId::Io));
+        assert!(!CapClassId::Io.is_sub_class(CapClassId::IoFs));
+        assert!(CapClassId::IoFs.is_disjoint(CapClassId::IoNet));
+        assert!(!CapClassId::Io.is_disjoint(CapClassId::IoFs));
+        assert!(!CapClassId::Io.is_disjoint(CapClassId::IoNet));
+
+        // NonPortable subtree: LocalRegion <: NonPortable, ThreadLocal <: NonPortable.
+        assert!(CapClassId::LocalRegion.is_sub_class(CapClassId::NonPortable));
+        assert!(CapClassId::ThreadLocal.is_sub_class(CapClassId::NonPortable));
+        assert!(CapClassId::LocalRegion.is_disjoint(CapClassId::ThreadLocal));
+        assert!(CapClassId::LocalRegion.is_disjoint(CapClassId::Alloc));
+        assert!(CapClassId::Alloc.is_disjoint(CapClassId::NonPortable));
+        assert!(CapClassId::Alloc.is_disjoint(CapClassId::Io));
+        assert!(CapClassId::Clock.is_disjoint(CapClassId::Rng));
+    }
+
+    #[test]
+    fn cap_classifier_filters_and_presets_enforce_only_and_except() {
+        // Preset `ACTOR_SPAWN_SAFE`: rejects LocalRegion, ThreadLocal, NonPortable, Root;
+        // accepts Alloc, Io, IoFs, IoNet, Control, Clock, Rng.
+        let spawn = CapClassifier::ACTOR_SPAWN_SAFE;
+        assert!(!spawn.admits(CapClassId::LocalRegion));
+        assert!(!spawn.admits(CapClassId::ThreadLocal));
+        assert!(!spawn.admits(CapClassId::NonPortable));
+        assert!(!spawn.admits(CapClassId::Root));
+        assert!(spawn.admits(CapClassId::Alloc));
+        assert!(spawn.admits(CapClassId::IoNet));
+        assert!(spawn.admits(CapClassId::IoFs));
+        assert!(spawn.admits(CapClassId::Control));
+        assert!(spawn.admits(CapClassId::Clock));
+        assert!(spawn.admits(CapClassId::Rng));
+
+        // Preset `SANS_IO_PURE`: rejects Io, IoFs, IoNet, Clock, Rng, Root;
+        // accepts Alloc, LocalRegion, Control.
+        let sans_io = CapClassifier::SANS_IO_PURE;
+        assert!(!sans_io.admits(CapClassId::Io));
+        assert!(!sans_io.admits(CapClassId::IoFs));
+        assert!(!sans_io.admits(CapClassId::IoNet));
+        assert!(!sans_io.admits(CapClassId::Clock));
+        assert!(!sans_io.admits(CapClassId::Rng));
+        assert!(!sans_io.admits(CapClassId::Root));
+        assert!(sans_io.admits(CapClassId::Alloc));
+        assert!(sans_io.admits(CapClassId::LocalRegion));
+        assert!(sans_io.admits(CapClassId::Control));
+
+        // Composed `only[Io] ∩ except[IoFs]` admits strictly `IoNet`.
+        let net_only = CapClassifier::ALL.only(CapClassId::Io).except(CapClassId::IoFs);
+        assert!(net_only.admits(CapClassId::IoNet));
+        assert!(!net_only.admits(CapClassId::IoFs));
+        assert!(!net_only.admits(CapClassId::Io));
+        assert!(!net_only.admits(CapClassId::Alloc));
+
+        // `CapFilter::Union` and `CapFilter::Intersect` match compiled classifier ops.
+        let alloc_only = CapFilter::Only(CapClassId::Alloc).compile();
+        let net_cap = CapFilter::Only(CapClassId::IoNet).compile();
+        let unioned = CapFilter::Union(alloc_only, net_cap).compile();
+        assert!(unioned.admits(CapClassId::Alloc));
+        assert!(unioned.admits(CapClassId::IoNet));
+        assert!(!unioned.admits(CapClassId::IoFs));
+        assert!(!unioned.admits(CapClassId::LocalRegion));
+
+        let inter = CapFilter::Intersect(CapClassifier::SANS_IO_PURE, CapClassifier::ACTOR_SPAWN_SAFE).compile();
+        assert!(inter.admits(CapClassId::Alloc));
+        assert!(inter.admits(CapClassId::Control));
+        assert!(!inter.admits(CapClassId::LocalRegion));
+        assert!(!inter.admits(CapClassId::IoNet));
+    }
+
+    #[test]
+    fn rcap_set_propagates_through_generic_container_and_checks_actor_spawn_safe() {
+        // Closure captures `Alloc` and `IoNet`, stored into generic container `vec` (#7).
+        let mut ok_closure = RcapSet::EMPTY;
+        assert_eq!(ok_closure.insert(ReachCap::direct(CapClassId::Alloc)), Ok(()));
+        assert_eq!(ok_closure.insert(ReachCap::direct(CapClassId::IoNet)), Ok(()));
+        let vec_ok = ok_closure.lift_through_container(7).expect("fits");
+        assert_eq!(vec_ok.len(), 2);
+        assert!(vec_ok.as_slice().iter().all(|c| c.existential && c.container_id == 7));
+        assert_eq!(rcap_filter_check(&vec_ok, &CapClassifier::ACTOR_SPAWN_SAFE), Ok(()));
+
+        // Closure capturing `LocalRegion` stored into generic container `vec` (#8) is REJECTED by
+        // `ACTOR_SPAWN_SAFE`!
+        let mut local_closure = RcapSet::EMPTY;
+        assert_eq!(local_closure.insert(ReachCap::direct(CapClassId::Alloc)), Ok(()));
+        assert_eq!(local_closure.insert(ReachCap::direct(CapClassId::LocalRegion)), Ok(()));
+        let vec_local = local_closure.lift_through_container(8).expect("fits");
+        assert_eq!(
+            rcap_filter_check(&vec_local, &CapClassifier::ACTOR_SPAWN_SAFE),
+            Err(CapClassifierError::DisallowedCapability {
+                cap: ReachCap::through_container(8, CapClassId::LocalRegion),
+                classifier: CapClassifier::ACTOR_SPAWN_SAFE,
+            })
+        );
+
+        // Closure capturing `NonPortable` stored into generic container `iter` (#9) is REJECTED by
+        // `ACTOR_SPAWN_SAFE`!
+        let iter_np = RcapSet::single(ReachCap::direct(CapClassId::NonPortable))
+            .lift_through_container(9)
+            .expect("fits");
+        assert_eq!(
+            rcap_filter_check(&iter_np, &CapClassifier::ACTOR_SPAWN_SAFE),
+            Err(CapClassifierError::DisallowedCapability {
+                cap: ReachCap::through_container(9, CapClassId::NonPortable),
+                classifier: CapClassifier::ACTOR_SPAWN_SAFE,
+            })
+        );
+
+        // `SANS_IO_PURE` rejects `vec_ok` (because of `IoNet`) while accepting `Alloc`-only.
+        assert_eq!(
+            rcap_filter_check(&vec_ok, &CapClassifier::SANS_IO_PURE),
+            Err(CapClassifierError::DisallowedCapability {
+                cap: ReachCap::through_container(7, CapClassId::IoNet),
+                classifier: CapClassifier::SANS_IO_PURE,
+            })
+        );
+        let vec_alloc = RcapSet::single(ReachCap::through_container(10, CapClassId::Alloc));
+        assert_eq!(rcap_filter_check(&vec_alloc, &CapClassifier::SANS_IO_PURE), Ok(()));
     }
 }

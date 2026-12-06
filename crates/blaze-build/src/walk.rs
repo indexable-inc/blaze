@@ -24,7 +24,10 @@ use crate::{Abi, Adts, BuildError, Built, Instance, Intrinsic, Subst, ground};
 
 #[path = "closure.rs"]
 mod closure;
-pub(crate) use closure::{build_builtin_clone, build_builtin_fn_ptr, build_builtin_from, build_ctor_fn, build_fn_shim, build_reify_shim, build_test_report_shim, build_vtable_shim, closures_in};
+pub(crate) use closure::{
+    build_builtin_clone, build_builtin_fn_ptr, build_builtin_from, build_ctor_fn, build_fn_shim, build_reify_shim,
+    build_test_report_shim, build_vtable_shim, build_witness_trampoline, closures_in,
+};
 #[cfg(test)]
 pub(crate) use closure::{empty_record as empty_record_for_tests, empty_view as empty_view_for_tests};
 #[path = "coroutine.rs"]
@@ -739,6 +742,9 @@ struct Walk<'x, 'c, 't, 'id, A: Allocator + Copy> {
     cleanup_share: unwind_share::CleanupShare<A>,
     /// What the body was given of its caller's place (walk/track_caller.rs).
     track: track_caller::Track,
+    /// Active hidden `*const PolyWitness` parameters `(bound, ssa_value)` while building a 1×
+    /// witness-parameterized generic body (`build_witness_body`); empty for all other builds.
+    witness_params: Vec<(crate::vtable::PolyWitnessBound, Value), A>,
 }
 
 fn unsupported(expr: ExprId, what: &'static str) -> BuildError {
@@ -845,10 +851,33 @@ pub(crate) fn build<A: Allocator + Copy>(
                 w.run_closure(closure, which)?;
             }
             Kind::MonoOutline(region_index) => {
-                w.scan_flags()?;
                 w.run_mono_outline(sig, region_index)?;
             }
         }
+        LinearGuard::dismiss(w).into_built(&balloc)
+    })
+}
+
+/// Builds the 1× witness-parameterized generic body of `body` taking `bounds.len()` hidden
+/// trailing `*const PolyWitness` parameters (`subst.args` must hold `OpaqueThin` at every
+/// witness-erased parameter index).
+pub(crate) fn build_witness_body<A: Allocator + Copy>(
+    body: &BodyView<'_>,
+    checked: &Checked<'_>,
+    sig: &FnSig<'_>,
+    bounds: &[crate::vtable::PolyWitnessBound],
+    subst: &mut Subst<'_, '_>,
+    adts: &dyn Adts,
+    alloc: A,
+) -> Result<Built<A>, BuildError> {
+    with_brand(|brand| {
+        let balloc = BrandedAlloc::new(alloc, brand);
+        let mut w = LinearGuard::new(
+            Walk::new(body, checked, subst, adts, alloc, &balloc),
+            move |w| w.free(&balloc),
+        );
+        w.scan_flags()?;
+        w.run_witness_body(sig, bounds)?;
         LinearGuard::dismiss(w).into_built(&balloc)
     })
 }
@@ -1110,6 +1139,7 @@ impl<'x, 'c, 't, 'id, A: Allocator + Copy> Walk<'x, 'c, 't, 'id, A> {
         rung: unwind_ladder::Rung::Off,
         cleanup_share: unwind_share::CleanupShare::new_in(alloc),
         track: track_caller::Track::No,
+        witness_params: Vec::new_in(alloc),
     }
     }
 
@@ -3532,6 +3562,12 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, '_, A> {
     /// index's base, a compound assignment's left side, an autoref'd receiver); a context not
     /// known to be a place's counts, so the scan errs toward a flag, never away from one.
     fn scan_flags(&mut self) -> Result<(), BuildError> {
+        self.scan_flags_in(None)
+    }
+
+    fn scan_flags_in(&mut self, region: Option<(&[u8], Option<(ExprId, usize)>)>) -> Result<(), BuildError> {
+        let in_region = region.map(|(mask, _)| mask);
+        let block_split = region.and_then(|(_, split)| split);
         let body = self.body;
         // Per expression: reset parent links and conditional-edge flags in `expr_state`.
         self.expr_state.parents_mut().fill(NO_EXPR);
@@ -3544,6 +3580,9 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, '_, A> {
         let mut pats: Vec<PatId, A> = Vec::new_in(self.alloc);
         let list = |l: List| body.expr_lists.get(l.range()).ok_or(malformed("a list past `expr_lists`"));
         for (i, x) in body.exprs.iter().enumerate() {
+            if in_region.is_some_and(|m| m.get(i).copied().unwrap_or(0) == 0) {
+                continue;
+            }
             kids.clear();
             pats.clear();
             match *x {
@@ -3551,7 +3590,11 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, '_, A> {
                 Expr::Paren(c) | Expr::Loop { body: c } => kids.push((c, matches!(x, Expr::Loop { .. }))),
                 Expr::Block { stmts, tail, .. } => {
                     let ss = body.stmt_lists.get(stmts.range()).ok_or(malformed("a block's statements past `stmt_lists`"))?;
-                    for &s in ss {
+                    let start = match block_split {
+                        Some((b, s)) if b.ix() == i => s.min(ss.len()),
+                        _ => 0,
+                    };
+                    for &s in &ss[start..] {
                         match body.stmts.get(s.ix()).copied().ok_or(malformed("a statement past `stmts`"))? {
                             Stmt::Let { pat, init, else_, .. } => {
                                 kids.extend(init.map(|c| (c, false)));
@@ -3696,6 +3739,9 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, '_, A> {
         }
         self.expr_parent_scanned = true;
         for (i, x) in body.exprs.iter().enumerate() {
+            if in_region.is_some_and(|m| m.get(i).copied().unwrap_or(0) == 0) {
+                continue;
+            }
             let Expr::Local(p) = *x else { continue };
             // Mark any local reachable on the LHS of an assignment so loop headers conservatively
             // clear `definitely_uninit[p]` for bindings a back-edge can re-initialize, while
@@ -3751,13 +3797,13 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, '_, A> {
         }
         // A part moved out by a place expression (a field, a box's contents) gives its local
         // field flags (walk/moves/boxes.rs).
-        self.scan_part_moves()?;
+        self.scan_part_moves(in_region)?;
         // A binding or part moved out by a closure's / async block's by-value capture gives its
         // local a drop flag (whole binding under a branch/loop) or field flags (partial place)
         // (walk/moves/env_places.rs).
-        self.scan_env_moves(&decl)?;
+        self.scan_env_moves(&decl, in_region)?;
         // A field taken out of a struct update's base likewise (walk/moves/struct_update.rs).
-        self.scan_update_moves()?;
+        self.scan_update_moves(in_region)?;
         self.scan_temp_scopes()
     }
 
@@ -3925,6 +3971,23 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, '_, A> {
     // The function.
 
     fn run(&mut self, sig: &FnSig<'_>, kind: Kind) -> Result<(), BuildError> {
+        self.run_with_witness(sig, kind, &[])
+    }
+
+    fn run_witness_body(
+        &mut self,
+        sig: &FnSig<'_>,
+        bounds: &[crate::vtable::PolyWitnessBound],
+    ) -> Result<(), BuildError> {
+        self.run_with_witness(sig, Kind::Body, bounds)
+    }
+
+    fn run_with_witness(
+        &mut self,
+        sig: &FnSig<'_>,
+        kind: Kind,
+        witness_bounds: &[crate::vtable::PolyWitnessBound],
+    ) -> Result<(), BuildError> {
         let owner = self.body.owner;
         let c_variadic = kind == Kind::Body && self.adts.c_variadic(owner).is_some();
         // A method's `self` is its first input and its body's first parameter, like any other.
@@ -3960,7 +4023,14 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, '_, A> {
                 }
             } else {
                 passes.push(self.pass(g, repr, abi, Some(owner))?);
-                ptr_facts.push(ptr_facts_for_rust_ty(self.ground.view(), g));
+                // Witness-erased `&T` may point to concrete types containing `UnsafeCell`
+                // (interior mutability), so never assert `READONLY`/`NOALIAS` on witness-body params.
+                let pf = if witness_bounds.is_empty() {
+                    ptr_facts_for_rust_ty(self.ground.view(), g)
+                } else {
+                    0
+                };
+                ptr_facts.push(pf);
             }
         }
         // An `async fn` returns its coroutine, whatever its signature writes (coroutine.rs).
@@ -3975,6 +4045,11 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, '_, A> {
         let tracked = kind == Kind::Body && self.own_tracked()?;
         if tracked {
             passes.push(track_caller::PASS);
+            ptr_facts.push(0);
+        }
+        // Hidden trailing `*const PolyWitness` pointers (Phase 2 witness-table generics).
+        for _ in witness_bounds {
+            passes.push(self.rust_pass(Repr::Ptr)?);
             ptr_facts.push(0);
         }
         crate::abi::check_c_hfa_args(&passes).map_err(|why| BuildError::CAbi { item: Some(owner), why })?;
@@ -3992,9 +4067,22 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, '_, A> {
         for p in params.iter() {
             values.push(self.b.param(p.ty));
         }
+        if !witness_bounds.is_empty() {
+            let start = values
+                .len()
+                .checked_sub(witness_bounds.len())
+                .ok_or(malformed("a witness body missing its hidden witness parameters"))?;
+            self.witness_params.clear();
+            for (&bound, &val) in witness_bounds.iter().zip(values[start..].iter()) {
+                self.witness_params.push((bound, val));
+            }
+        }
         if tracked {
-            let loc = *values.last().ok_or(malformed("a `#[track_caller]` fn without its location parameter"))?;
-            self.track = track_caller::Track::Passed(loc);
+            let loc_idx = values
+                .len()
+                .checked_sub(1 + witness_bounds.len())
+                .ok_or(malformed("a `#[track_caller]` fn without its location parameter"))?;
+            self.track = track_caller::Track::Passed(values[loc_idx]);
         }
         let mut next = values.iter().copied();
         if let Pass::Ref | Pass::Memory { .. } = self.ret_pass {
@@ -4146,6 +4234,7 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, '_, A> {
         // Plan general monomorphic region outlining once for generic Rust-ABI functions
         // (Phase 1A): zero hardcoded trait names; preserves exact drop order & unwind cleanup.
         if kind == Kind::Body
+            && witness_bounds.is_empty()
             && !self.args.is_empty()
             && abi == Abi::Rust
             && !tracked
@@ -4173,6 +4262,17 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, '_, A> {
             .ok_or(malformed("a generic count past u32"))?;
         let opts = blaze_body::OutlineOpts::for_generic(generics);
         let plan = mono_outline::plan_mono_outlines(self.body, self.checked, sig, &opts, self.alloc);
+        let region_kind = plan
+            .regions
+            .get(region_index as usize)
+            .ok_or(malformed("a monomorphic outlined region index past the plan"))?
+            .kind;
+        let region_mask = mono_outline::region_expr_mask(self.body, region_kind, self.alloc);
+        let block_split = match region_kind {
+            mono_outline::MonoRegionKind::BlockSuffix { block, split_stmt } => Some((block, split_stmt)),
+            mono_outline::MonoRegionKind::ColdExpr { .. } => None,
+        };
+        self.scan_flags_in(Some((region_mask.as_slice(), block_split)))?;
         let Some(region) = plan.regions.get(region_index as usize) else {
             return Err(malformed("a monomorphic outlined region index past the plan"));
         };
@@ -8235,6 +8335,9 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, '_, A> {
             }
             _ => return Err(malformed("a call task on another expression")),
         };
+        if let Some((witness_val, slot)) = self.witness_call_slot(e, instance)? {
+            return self.witness_call(e, instance, &list, witness_val, slot, overloaded);
+        }
         if let Some(DynSlot { slot, by_value, .. }) = self.dyn_slot(e, instance)? {
             self.refuse_tracked_slot(e, instance)?;
             // A "rust-call" method called with its tuple written whole (`(**self).call_mut(args)`
@@ -8425,6 +8528,103 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, '_, A> {
     /// of a trait above it, with `Self` (its first argument) a trait object. The checker records
     /// no other mark (codegen.md, "Trait objects"). A trait implemented for a `dyn` type by an
     /// impl, or a generic fn at `T = dyn Tr`, has no slot there: an ordinary call.
+    /// Resolves a trait method call inside a 1× witness-parameterized generic body (`build_witness_body`)
+    /// to `(hidden_witness_ptr, vtable_slot)`. Returns `Ok(None)` for ordinary non-witness calls.
+    fn witness_call_slot(&mut self, e: ExprId, instance: Instance) -> Result<Option<(Value, u32)>, BuildError> {
+        if self.witness_params.is_empty() {
+            return Ok(None);
+        }
+        let ungrounded_list = if let Some(at) = self.checked.callees.column::<0>().iter().position(|&x| x == e) {
+            self.checked.callees.column::<2>()[at]
+        } else if let Expr::Call { callee, .. } = self.expr(e)? {
+            let t = self.adjusted_ty(callee)?;
+            match self.types.node(t) {
+                Ok(PNode::FnDef(_, generic)) => generic,
+                _ => return Ok(None),
+            }
+        } else {
+            return Ok(None);
+        };
+        let ungrounded = self
+            .types
+            .list(ungrounded_list)
+            .map_err(|_| malformed("a witness call's generic arguments past the record's types"))?;
+        let Some(&self_ty) = ungrounded.first() else {
+            return Ok(None);
+        };
+        let Ok(PNode::Param(param_idx)) = self.types.node(self_ty) else {
+            return Ok(None);
+        };
+        let mut grounded_tail: Vec<PTy, A> = Vec::with_capacity_in(ungrounded.len().saturating_sub(1), self.alloc);
+        for &arg in ungrounded.iter().skip(1) {
+            grounded_tail.push(self.ground_ty(arg).map_err(|error| Self::ty_err(e, error))?);
+        }
+        let adts = self.adts;
+        for &(bound, witness_val) in self.witness_params.iter() {
+            if bound.param_index != param_idx {
+                continue;
+            }
+            let bound_args = self
+                .ground
+                .view()
+                .list(bound.args)
+                .map_err(|_| malformed("a poly-witness bound's arguments past the ground table"))?;
+            if bound_args != grounded_tail.as_slice() {
+                continue;
+            }
+            let shape = crate::vtable::Shape::of(bound.principal, |t| adts.object_trait(t), self.scratch)
+                .map_err(|error| BuildError::Vtable { at: Some(e), error })?;
+            if let Some((slot, false)) = shape.slot_info(instance.item) {
+                return Ok(Some((witness_val, slot)));
+            }
+        }
+        Ok(None)
+    }
+
+    /// Lowers a witness-table indirect trait method call inside a 1× witness-parameterized generic
+    /// body: loads the concrete method fn pointer from `witness_val + 8 * (WITNESS_HEADER_WORDS + slot)`
+    /// and invokes it via existing `Op::CallIndirect` (`emit_call(Callee::Pointer(f), ...)`).
+    fn witness_call(
+        &mut self,
+        e: ExprId,
+        instance: Instance,
+        list: &[ExprId],
+        witness_val: Value,
+        slot: u32,
+        overloaded: bool,
+    ) -> Result<(), BuildError> {
+        let item = instance.item;
+        let abi = self.adts.abi(item).ok_or(BuildError::NoAbi { item })?;
+        let n = list.len();
+        let mut reprs = blaze_own::Vec::with_capacity_in(n, self.alloc);
+        let mut passes = blaze_own::Vec::with_capacity_in(n, self.alloc);
+        for &a in list.iter() {
+            let t = self.adjusted_ty(a)?;
+            let g = self.ground_ty(t).map_err(|error| Self::ty_err(a, error))?;
+            let repr = self.repr_at(a, t)?;
+            reprs.push(repr);
+            passes.push(self.pass(g, repr, abi, Some(item))?);
+        }
+        if abi == Abi::RustCall && !overloaded {
+            self.spread_tuple(&mut reprs, &mut passes)?;
+        }
+        self.emit_call_using_args(e, item, abi, &mut reprs, &mut passes)?;
+        let ty = self.expr_ty(e)?;
+        let g = self.ground_ty(ty).map_err(|error| Self::ty_err(e, error))?;
+        let rrepr = self.repr_at(e, ty)?;
+        let rpass = self.pass(g, rrepr, abi, Some(item))?;
+        let off = crate::vtable::PolyWitness::method_offset(slot)?;
+        let f = self.b.load(Ty::PTR, Flags::NONE, witness_val, off, MemAttrs::aligned(3));
+        self.emit_call(Callee::Pointer(f), &reprs, &passes, rrepr, rpass)?;
+        if let PNode::Never = self.node_at(e, ty)? {
+            self.pop_val();
+            self.unreachable_of(TrapKind::AfterDivergingCall, Some(e));
+            self.dead_block();
+            self.push_val(V::None, None);
+        }
+        Ok(())
+    }
+
     fn dyn_slot(&mut self, e: ExprId, instance: Instance) -> Result<Option<DynSlot>, BuildError> {
         let view = self.ground.view();
         let Some(&self_ty) = view.list(instance.args).map_err(|_| malformed("a callee's arguments past the ground table"))?.first() else {

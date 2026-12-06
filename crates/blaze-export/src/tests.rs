@@ -4,9 +4,11 @@
 //! signature's page hashes taken before the last fixup is written) caught; the refusals named.
 //! Each test prints the line its doc comment names.
 
+use core::fmt::Write as _;
+
 use blaze_code::a64::{adrp_add_target, adrp_ldr_target, bl_target, read32};
 use blaze_code::record::{Space, Symbol, Target};
-use blaze_own::{AVec, Alloc, Vec};
+use blaze_own::{AString, AVec, Alloc, String, Vec};
 use blaze_tier::record::{
     Declare, DeclaredKind, Declares, Emitted, RecordView, Reloc, RelocKind, declare, encode,
     read as read_record, seal,
@@ -1843,21 +1845,21 @@ fn export_par_scaling_benchmark() {
     // 8,000 functions × ~8 KiB = ~64 MiB Mach-O binary (~16,400 4 KiB sign pages, 32 reloc splits).
     let num_fns = 8_000usize;
     let (records, owned_names) = make_synthetic_export_records(num_fns, 2040, alloc);
-    let funcs: std::vec::Vec<RecordFunction<'_>> = records
-        .iter()
-        .map(|(s, bytes)| RecordFunction {
+    let mut funcs: AVec<'_, RecordFunction<'_>> = Vec::with_capacity_in(records.len(), alloc);
+    for (s, bytes) in records.iter() {
+        funcs.push(RecordFunction {
             symbol: *s,
             record: read_v2(bytes.as_slice()),
             tier: Tier::Fast,
-        })
-        .collect();
-    let sym_names: std::vec::Vec<(Symbol, &str)> = owned_names
-        .iter()
-        .map(|(s, name)| (*s, name.as_str()))
-        .collect();
+        });
+    }
+    let mut sym_names: AVec<'_, (Symbol, &str)> = Vec::with_capacity_in(owned_names.len(), alloc);
+    for (s, name) in owned_names.iter() {
+        sym_names.push((*s, name.as_str()));
+    }
     let prog = RecordsProgramIn {
         name: "bench_64m",
-        functions: &funcs,
+        functions: funcs.as_slice(),
         data: &[],
         entry: Entry::CMain { main: sym("main") },
         panic: Panic::Abort,
@@ -1868,7 +1870,7 @@ fn export_par_scaling_benchmark() {
         exports: &[],
         inits: &[],
         bootstrap_init: None,
-        symbol_names: &sym_names,
+        symbol_names: sym_names.as_slice(),
         producer: None,
     };
 
@@ -1903,7 +1905,7 @@ fn export_par_scaling_benchmark() {
             );
         }
         let speedup = seq_ms / elapsed_ms;
-        let line = std::format!(
+        eprintln!(
             "export_par ({num_fns} fns, {mb:.1} MiB) workers={workers:>2}: wall={elapsed_ms:6.1}ms ({speedup:4.2}x) | {mb_per_s_total:7.1} MB/s ({mb_per_s_per_core:6.1} MB/s/core) | eh_room={:.1}ms order={:.1}ms fold={:.1}ms reloc={:.1}ms fixups={:.1}ms eh={:.1}ms write={:.1}ms uuid={:.1}ms sign={:.1}ms",
             times.eh_room_ns as f64 / 1e6,
             times.order_ns as f64 / 1e6,
@@ -1915,13 +1917,6 @@ fn export_par_scaling_benchmark() {
             times.uuid_ns as f64 / 1e6,
             times.sign_ns as f64 / 1e6,
         );
-        std::eprintln!("{line}");
-        if let Ok(path) = std::env::var("BLAZE_EXPORT_BENCH_OUT") {
-            use std::io::Write;
-            if let Ok(mut file) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
-                let _ = writeln!(file, "{line}");
-            }
-        }
     }
 }
 
@@ -1947,12 +1942,12 @@ fn par_blake3_seeded_matches_sequential_exact_boundaries() {
         5 * STRIPE + 17,
     ];
     let max_len = *lengths.iter().max().unwrap();
-    let mut payload = std::vec::Vec::with_capacity(max_len);
+    let mut payload: AVec<'_, u8> = Vec::with_capacity_in(max_len, alloc);
     for i in 0..max_len {
         payload.push(((i.wrapping_mul(131) ^ (i >> 7)) & 0xFF) as u8);
     }
     for &len in &lengths {
-        let slice = &payload[..len];
+        let slice = &payload.as_slice()[..len];
         let mut h = blaze_ids::Hasher::new("blaze-export par blake3 test 1");
         h.update(&seed);
         h.update(slice);
@@ -1977,19 +1972,22 @@ fn par_blake3_seeded_matches_sequential_exact_boundaries() {
 fn par_prefix_sum_matches_sequential_exact() {
     let alloc = blaze_own::testing::heap().alloc();
     for len in [0usize, 1, 7, 511, 512, 513, 1024, 2500, 4099] {
-        let values: std::vec::Vec<u64> = (0..len).map(|i| ((i as u64 * 37 + 16) % 4096) & !15u64).collect();
-        let mut expected = std::vec::Vec::with_capacity(len);
+        let mut values: AVec<'_, u64> = Vec::with_capacity_in(len, alloc);
+        for i in 0..len {
+            values.push(((i as u64 * 37 + 16) % 4096) & !15u64);
+        }
+        let mut expected: AVec<'_, u64> = Vec::with_capacity_in(len, alloc);
         let mut acc = 0u64;
-        for &v in &values {
+        for &v in values.iter() {
             expected.push(acc);
             acc += v;
         }
         for workers in [1usize, 4, 8] {
             let runner = ThreadExportRunner::new_forced(workers);
-            let mut got = std::vec![0u64; len];
-            let total = crate::par::parallel_prefix_sum_u64(&values, &mut got, &runner, alloc);
+            let mut got: AVec<'_, u64> = Vec::from_elem_in(0u64, len, alloc);
+            let total = crate::par::parallel_prefix_sum_u64(values.as_slice(), got.as_mut_slice(), &runner, alloc);
             assert_eq!(total, acc, "prefix sum total mismatch at len={len}, workers={workers}");
-            assert_eq!(got, expected, "prefix sum offsets mismatch at len={len}, workers={workers}");
+            assert_eq!(got.as_slice(), expected.as_slice(), "prefix sum offsets mismatch at len={len}, workers={workers}");
         }
     }
 }
@@ -1998,19 +1996,20 @@ fn make_synthetic_x86_64_records(
     num_fns: usize,
     nops_per_fn: usize,
     alloc: Alloc<'static>,
-) -> (std::vec::Vec<(Symbol, AVec<'static, u8>)>, std::vec::Vec<(Symbol, std::string::String)>) {
-    let mut records = std::vec::Vec::with_capacity(num_fns);
-    let mut names = std::vec::Vec::with_capacity(num_fns);
-    let syms: std::vec::Vec<Symbol> = (0..num_fns)
-        .map(|i| {
-            if i == 0 {
-                sym("main")
-            } else {
-                let name = std::format!("x64_bench::mod_{}::func_{i}", i % 32);
-                Symbol::of_name(&name)
-            }
-        })
-        .collect();
+) -> (AVec<'static, (Symbol, AVec<'static, u8>)>, AVec<'static, (Symbol, AString<'static>)>) {
+    let mut records: AVec<'static, (Symbol, AVec<'static, u8>)> = Vec::with_capacity_in(num_fns, alloc);
+    let mut names: AVec<'static, (Symbol, AString<'static>)> = Vec::with_capacity_in(num_fns, alloc);
+    let mut syms: AVec<'static, Symbol> = Vec::with_capacity_in(num_fns, alloc);
+    let mut scratch: AString<'static> = String::new_in(alloc);
+    for i in 0..num_fns {
+        if i == 0 {
+            syms.push(sym("main"));
+        } else {
+            scratch.clear();
+            let _ = write!(&mut scratch, "x64_bench::mod_{}::func_{i}", i % 32);
+            syms.push(Symbol::of_name(scratch.as_str()));
+        }
+    }
     for i in 0..num_fns {
         let mut r = Emitted::new_in(alloc);
         // Every 6th function (for i >= 6, i % 6 == 0) is an exact ICF duplicate of `i - 3`
@@ -2059,7 +2058,9 @@ fn make_synthetic_x86_64_records(
         let mut encoded = Vec::new_in(alloc);
         encode(&sealed, &mut encoded);
         records.push((syms[i], encoded));
-        names.push((syms[i], std::format!("x64::m{}::fn_{i}", i % 32)));
+        let mut label: AString<'static> = String::new_in(alloc);
+        let _ = write!(&mut label, "x64::m{}::fn_{i}", i % 32);
+        names.push((syms[i], label));
     }
     (records, names)
 }
@@ -2081,21 +2082,21 @@ fn mold_parallel_linker_bit_identical_macho_arm64_elf_arm64_and_elf_x86_64() {
         dup.extend_from_slice(records[i - 10].1.as_slice());
         records[i].1 = dup;
     }
-    let funcs: std::vec::Vec<RecordFunction<'_>> = records
-        .iter()
-        .map(|(s, bytes)| RecordFunction {
+    let mut funcs: AVec<'_, RecordFunction<'_>> = Vec::with_capacity_in(records.len(), alloc);
+    for (s, bytes) in records.iter() {
+        funcs.push(RecordFunction {
             symbol: *s,
             record: read_v2(bytes.as_slice()),
             tier: Tier::Fast,
-        })
-        .collect();
-    let sym_names: std::vec::Vec<(Symbol, &str)> = owned_names
-        .iter()
-        .map(|(s, name)| (*s, name.as_str()))
-        .collect();
+        });
+    }
+    let mut sym_names: AVec<'_, (Symbol, &str)> = Vec::with_capacity_in(owned_names.len(), alloc);
+    for (s, name) in owned_names.iter() {
+        sym_names.push((*s, name.as_str()));
+    }
     let prog = RecordsProgramIn {
         name: "mold_par_det_a64",
-        functions: &funcs,
+        functions: funcs.as_slice(),
         data: &[],
         entry: Entry::CMain { main: sym("main") },
         panic: Panic::Abort,
@@ -2106,7 +2107,7 @@ fn mold_parallel_linker_bit_identical_macho_arm64_elf_arm64_and_elf_x86_64() {
         exports: &[],
         inits: &[],
         bootstrap_init: None,
-        symbol_names: &sym_names,
+        symbol_names: sym_names.as_slice(),
         producer: None,
     };
 
@@ -2132,21 +2133,21 @@ fn mold_parallel_linker_bit_identical_macho_arm64_elf_arm64_and_elf_x86_64() {
     // 2. ELF x86-64 with 1,200 functions (`Pc32`, `GotPc32` GOTPCRELX relax, PLT stub, exact ICF
     //    duplicates + same-code/different-callee non-duplicates).
     let (x64_records, x64_names) = make_synthetic_x86_64_records(1_200, 256, alloc);
-    let x64_funcs: std::vec::Vec<RecordFunction<'_>> = x64_records
-        .iter()
-        .map(|(s, bytes)| RecordFunction {
+    let mut x64_funcs: AVec<'_, RecordFunction<'_>> = Vec::with_capacity_in(x64_records.len(), alloc);
+    for (s, bytes) in x64_records.iter() {
+        x64_funcs.push(RecordFunction {
             symbol: *s,
             record: read_v2(bytes.as_slice()),
             tier: Tier::Optimized,
-        })
-        .collect();
-    let x64_sym_names: std::vec::Vec<(Symbol, &str)> = x64_names
-        .iter()
-        .map(|(s, name)| (*s, name.as_str()))
-        .collect();
+        });
+    }
+    let mut x64_sym_names: AVec<'_, (Symbol, &str)> = Vec::with_capacity_in(x64_names.len(), alloc);
+    for (s, name) in x64_names.iter() {
+        x64_sym_names.push((*s, name.as_str()));
+    }
     let x64_prog = RecordsProgramIn {
         name: "mold_par_det_x64",
-        functions: &x64_funcs,
+        functions: x64_funcs.as_slice(),
         data: &[],
         entry: Entry::CMain { main: sym("main") },
         panic: Panic::Abort,
@@ -2157,7 +2158,7 @@ fn mold_parallel_linker_bit_identical_macho_arm64_elf_arm64_and_elf_x86_64() {
         exports: &[],
         inits: &[],
         bootstrap_init: None,
-        symbol_names: &x64_sym_names,
+        symbol_names: x64_sym_names.as_slice(),
         producer: None,
     };
     let mut x64_out_1 = Vec::new_in(alloc);
@@ -4652,4 +4653,151 @@ fn cdsort_beats_single_edge_c3_and_enforces_chain_len_bound() {
         max_run >= 2 && max_run <= MAX_CDSORT_CHAIN_LEN,
         "every merged chain run must satisfy 2 <= max_run ({max_run}) <= MAX_CDSORT_CHAIN_LEN ({MAX_CDSORT_CHAIN_LEN})"
     );
+}
+
+/// Causal proof of AArch64 `> 128 MiB` `BL`/`B` range-extension veneers (Wild 0.9.0 fix):
+/// - `caller` (Hot tier) issues BOTH `bl far_callee` and `b far_callee` across a `132 MiB` spacer.
+/// - `far_callee` (Warm tier, `> 128 MiB` away) issues a backward `b caller`.
+/// Proves `lay_out` succeeds with zero `OutOfReach` error, deduplicates `caller`'s two calls onto
+/// ONE 16-byte aligned veneer (`adrp x16; add x16; br x16; nop`) decoding to `far_callee`, emits a
+/// second 16-byte veneer decoding to `caller`, and emits 0 veneers on normal `< 128 MiB` binaries.
+#[test]
+fn aarch64_branch26_over_128mib_synthesizes_deduplicated_range_extension_veneers() {
+    use blaze_code::a64::{BR_X16, branch_target};
+
+    const BL_BASE: u32 = 0x9400_0000;
+    const B_BASE: u32 = 0x1400_0000;
+    const SPACER_BYTES: usize = 132 * 1024 * 1024;
+
+    let alloc = blaze_own::testing::heap().alloc();
+
+    // Control: normal `< 128 MiB` layout emits zero veneers.
+    let (tiny_main, tiny_second) = tiny();
+    let tiny_members = [
+        Member { symbol: sym("main"), record: read_v2(&tiny_main), tier: Some(Tier::Fast) },
+        Member { symbol: sym("second"), record: read_v2(&tiny_second), tier: Some(Tier::Fast) },
+    ];
+    let tiny_laid = lay_out(&tiny_members, &[], sym("main"), None, macho::plan(), 0, alloc).unwrap();
+    assert_eq!(tiny_laid.veneers, 0, "binaries <= 128 MiB must emit 0 veneers");
+
+    // 1. `caller`: `bl far_callee` at +8 and `b far_callee` at +12 (two sites -> 1 deduplicated veneer).
+    let caller_bytes = {
+        let mut r = Emitted::new_in(alloc);
+        for inst in [STP, MOV_FP, BL_BASE, B_BASE, LDP, RET] {
+            r.code.extend_from_slice(&inst.to_le_bytes());
+        }
+        let target_idx = r.target(func("far_callee"));
+        r.relocs.push(Reloc { at: 8, in_relro: false, kind: RelocKind::Branch26, target: target_idx, addend: 0 });
+        r.relocs.push(Reloc { at: 12, in_relro: false, kind: RelocKind::Branch26, target: target_idx, addend: 0 });
+        declare(&mut r, &TestDeclares).unwrap();
+        let mut out = Vec::new_in(alloc);
+        encode(&seal(r).unwrap(), &mut out);
+        out
+    };
+
+    // 2. `spacer`: 132 MiB of `NOP`s ending in `RET`, forcing `> 128 MiB` separation.
+    let spacer_bytes = {
+        let mut r = Emitted::new_in(alloc);
+        r.code.reserve(SPACER_BYTES);
+        let nop_le = NOP.to_le_bytes();
+        let mut page_nops = [0u8; 4096];
+        for chunk in page_nops.chunks_exact_mut(4) {
+            chunk.copy_from_slice(&nop_le);
+        }
+        for _ in 0..(SPACER_BYTES / page_nops.len()) {
+            r.code.extend_from_slice(&page_nops);
+        }
+        let ret_at = SPACER_BYTES - 4;
+        r.code[ret_at..SPACER_BYTES].copy_from_slice(&RET.to_le_bytes());
+        let mut out = Vec::new_in(alloc);
+        encode(&seal(r).unwrap(), &mut out);
+        out
+    };
+
+    // 3. `far_callee`: `b caller` at +4 (backward `> 128 MiB` branch).
+    let far_bytes = {
+        let mut r = Emitted::new_in(alloc);
+        for inst in [MOV_W0_42, B_BASE, RET] {
+            r.code.extend_from_slice(&inst.to_le_bytes());
+        }
+        let target_idx = r.target(func("caller"));
+        r.relocs.push(Reloc { at: 4, in_relro: false, kind: RelocKind::Branch26, target: target_idx, addend: 0 });
+        declare(&mut r, &TestDeclares).unwrap();
+        let mut out = Vec::new_in(alloc);
+        encode(&seal(r).unwrap(), &mut out);
+        out
+    };
+
+    let members = [
+        Member { symbol: sym("caller"), record: read_v2(&caller_bytes), tier: Some(Tier::Fast) },
+        Member { symbol: sym("spacer"), record: read_v2(&spacer_bytes), tier: Some(Tier::Fast) },
+        Member { symbol: sym("far_callee"), record: read_v2(&far_bytes), tier: Some(Tier::Fast) },
+    ];
+    let hot = [sym("caller"), sym("spacer")];
+    let profile = Profile { digest: [0x55; 32], hot: &hot };
+    let laid = lay_out(&members, &[], sym("caller"), Some(profile), macho::plan(), 0, alloc)
+        .expect("lay_out must synthesize AArch64 >128 MiB veneers instead of returning OutOfReach");
+
+    let home = |name: &str| laid.placed.iter().find(|p| p.symbol == sym(name)).unwrap().at;
+    let caller_at = home("caller");
+    let far_at = home("far_callee");
+    assert!(
+        far_at.abs_diff(caller_at) > (1u64 << 27),
+        "test setup must separate caller ({caller_at:#x}) and far_callee ({far_at:#x}) by > 128 MiB"
+    );
+    assert_eq!(laid.veneers, 2, "expected 1 deduplicated forward veneer + 1 backward veneer");
+
+    let at = |pc: u64| read32(&laid.text, pc - laid.text_at);
+
+    // Both `bl far_callee` (+8) and `b far_callee` (+12) must target the SAME 16-byte veneer.
+    let fwd_veneer_bl = bl_target(at(caller_at + 8), caller_at + 8).expect("patched bl to forward veneer");
+    let fwd_veneer_b = branch_target(at(caller_at + 12), caller_at + 12).expect("patched b to forward veneer");
+    assert_eq!(fwd_veneer_bl, fwd_veneer_b, "identical far targets in one chunk must share one veneer");
+    assert_eq!(fwd_veneer_bl % 16, 0, "veneer must be 16-byte aligned");
+    assert_eq!(
+        adrp_add_target(at(fwd_veneer_bl), at(fwd_veneer_bl + 4), fwd_veneer_bl),
+        Some(far_at),
+        "forward veneer adrp+add must decode to exact far_callee PC"
+    );
+    assert_eq!(at(fwd_veneer_bl + 8), BR_X16, "forward veneer word 2 must be br x16");
+    assert_eq!(at(fwd_veneer_bl + 12), NOP, "forward veneer word 3 must be nop");
+
+    // Backward `b caller` (+4 in `far_callee`) must target a 16-byte veneer decoding to `caller_at`.
+    let bwd_veneer = branch_target(at(far_at + 4), far_at + 4).expect("patched b to backward veneer");
+    assert_eq!(bwd_veneer % 16, 0, "backward veneer must be 16-byte aligned");
+    assert_eq!(
+        adrp_add_target(at(bwd_veneer), at(bwd_veneer + 4), bwd_veneer),
+        Some(caller_at),
+        "backward veneer adrp+add must decode to exact caller PC"
+    );
+    assert_eq!(at(bwd_veneer + 8), BR_X16, "backward veneer word 2 must be br x16");
+    assert_eq!(at(bwd_veneer + 12), NOP, "backward veneer word 3 must be nop");
+}
+
+/// Proves `count_shared_stencils` recognizes identical-stencil generic monomorphizations calling
+/// distinct external symbols (`drop_a` vs `drop_b`) while keeping distinct code bodies separate.
+#[test]
+fn count_shared_stencils_detects_identical_monomorphizations_with_distinct_callees() {
+    let alloc = blaze_own::testing::heap().alloc();
+    let mono_a = rec(&[STP, MOV_FP, ADRP_X16, LDR_X16, BLR_X16, LDP, RET], &[], &[(8, "drop_a")]);
+    let mono_b = rec(&[STP, MOV_FP, ADRP_X16, LDR_X16, BLR_X16, LDP, RET], &[], &[(8, "drop_b")]);
+    let distinct = rec(&[MOV_W0_42, RET], &[], &[]);
+
+    let fs = [
+        RecordFunction { symbol: sym("vec_drop_a"), record: read_v2(&mono_a), tier: Tier::Fast },
+        RecordFunction { symbol: sym("vec_drop_b"), record: read_v2(&mono_b), tier: Tier::Fast },
+        RecordFunction { symbol: sym("distinct"), record: read_v2(&distinct), tier: Tier::Fast },
+    ];
+    assert_eq!(
+        crate::export::count_shared_stencils(&fs, alloc),
+        1,
+        "mono_a and mono_b share one stencil despite distinct external callees"
+    );
+
+    let members = [
+        Member { symbol: sym("vec_drop_a"), record: read_v2(&mono_a), tier: Some(Tier::Fast) },
+        Member { symbol: sym("vec_drop_b"), record: read_v2(&mono_b), tier: Some(Tier::Fast) },
+        Member { symbol: sym("distinct"), record: read_v2(&distinct), tier: Some(Tier::Fast) },
+    ];
+    assert_eq!(crate::layout::count_shared_stencils(&members, alloc), 1);
 }

@@ -26,11 +26,11 @@ fn assert_round_trip(func: &Func<TestHeap>) {
     assert_eq!(print(parsed.view()), text, "re-printed LIR differs");
 
     // Persist -> read byte-for-byte round trip.
-    let bytes = persist::to_bytes(&view);
+    let bytes = persist::to_bytes_in(&view, TestHeap);
     let aligned = Aligned::copy_from(&bytes);
     let read = persist::read(&aligned).expect("persisted GPU LIR must read");
     assert_eq!(read, view, "persisted LIR view differs");
-    assert_eq!(persist::to_bytes(&read), bytes, "re-persisted LIR bytes differ");
+    assert_eq!(persist::to_bytes_in(&read, TestHeap), bytes, "re-persisted LIR bytes differ");
     verify_in(read, TestHeap).expect("persisted GPU LIR must verify");
 }
 

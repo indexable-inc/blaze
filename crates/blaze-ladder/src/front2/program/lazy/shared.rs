@@ -149,6 +149,9 @@ pub struct SharedLazyFrontStats {
     pub poly_witness_hits: u64,
     pub poly_witness_misses: u64,
     pub poly_witness_puts: u64,
+    pub adt_param_use_hits: u64,
+    pub adt_param_use_misses: u64,
+    pub adt_param_use_puts: u64,
     pub poly_generic_calls: u64,
     pub poly_canonicalized_calls: u64,
     pub verified_text_hits: u64,
@@ -194,6 +197,9 @@ struct ShardCounterRow {
     poly_witness_hits: AtomicU64,
     poly_witness_misses: AtomicU64,
     poly_witness_puts: AtomicU64,
+    adt_param_use_hits: AtomicU64,
+    adt_param_use_misses: AtomicU64,
+    adt_param_use_puts: AtomicU64,
     poly_generic_calls: AtomicU64,
     poly_canonicalized_calls: AtomicU64,
     verified_text_hits: AtomicU64,
@@ -241,6 +247,9 @@ impl ShardCounterRow {
             poly_witness_hits: AtomicU64::new(0),
             poly_witness_misses: AtomicU64::new(0),
             poly_witness_puts: AtomicU64::new(0),
+            adt_param_use_hits: AtomicU64::new(0),
+            adt_param_use_misses: AtomicU64::new(0),
+            adt_param_use_puts: AtomicU64::new(0),
             poly_generic_calls: AtomicU64::new(0),
             poly_canonicalized_calls: AtomicU64::new(0),
             verified_text_hits: AtomicU64::new(0),
@@ -305,6 +314,9 @@ impl ShardCounters {
             out.poly_witness_hits += r.poly_witness_hits.load(Ordering::Relaxed);
             out.poly_witness_misses += r.poly_witness_misses.load(Ordering::Relaxed);
             out.poly_witness_puts += r.poly_witness_puts.load(Ordering::Relaxed);
+            out.adt_param_use_hits += r.adt_param_use_hits.load(Ordering::Relaxed);
+            out.adt_param_use_misses += r.adt_param_use_misses.load(Ordering::Relaxed);
+            out.adt_param_use_puts += r.adt_param_use_puts.load(Ordering::Relaxed);
             out.poly_generic_calls += r.poly_generic_calls.load(Ordering::Relaxed);
             out.poly_canonicalized_calls += r.poly_canonicalized_calls.load(Ordering::Relaxed);
             out.verified_text_hits += r.verified_text_hits.load(Ordering::Relaxed);
@@ -1046,12 +1058,27 @@ pub struct SharedPolyUsage {
     pub can_canon: bool,
 }
 
-/// Immutable witness-free (`Unused` / `OpaquePtr` only) polymorphization summary derived purely
-/// from immutable head/signature/item-text and shared across parallel workers (zero `check_one`,
-/// zero `try_ensure`, 100% worker-order independent; Rule 25).
+/// Immutable witness-free (`Unused`, `OpaquePtr`, `LayoutOnly`, `Concrete`) polymorphization
+/// summary derived purely from immutable head/signature/item-text/impl-header/ADT-fields and
+/// shared across parallel workers (zero `check_one`, zero `try_ensure`, 100% worker-order
+/// independent; Rule 25).
 pub struct SharedWitnessFreeUsage {
     pub usage: OwnVec<crate::front2::poly_canon::ParamUse, SharedAlloc<'static>>,
+    /// Transitive generic ADT `ItemKey`s (in BFS order from signature roots) whose `AdtParamUse`
+    /// informed `usage`, so callers record `ReadKind::Adt` on canonical rewrite (Rule 21).
+    pub adt_deps: OwnVec<ItemKey, SharedAlloc<'static>>,
     pub can_canon: bool,
+}
+
+/// Immutable per-ADT generic parameter layout usage (`analyze_adt_graph`) shared across parallel
+/// workers so `impl<T>` witness-free analysis reads `AdtParamUse` lock-free/once (zero `check_one`,
+/// 100% worker-order independent; Rule 25).
+pub struct SharedAdtParamUse {
+    pub uses: OwnVec<crate::front2::poly_canon::AdtParamUse, SharedAlloc<'static>>,
+    pub has_drop_impl: bool,
+    /// Transitive ADT `ItemKey`s in BFS order from this ADT (including `self`) whose field
+    /// definitions contributed to `uses`, so callers record `ReadKind::Adt` for each (Rule 21).
+    pub adt_deps: OwnVec<ItemKey, SharedAlloc<'static>>,
 }
 
 /// Command-scoped shared immutable/sharded front-end cache shared across all parallel export
@@ -1068,6 +1095,7 @@ pub struct SharedLazyFront {
     typed_flight: ShardedSingleflight<ItemKey>,
     poly_usage: ShardedMap<ItemKey, Arc<SharedPolyUsage, SharedAlloc<'static>>>,
     poly_witness_free: ShardedMap<ItemKey, Arc<SharedWitnessFreeUsage, SharedAlloc<'static>>>,
+    adt_param_use: ShardedMap<ItemKey, Arc<SharedAdtParamUse, SharedAlloc<'static>>>,
     crate_members: ShardedMap<CrateItemKey, Arc<SharedMemberIndex, SharedAlloc<'static>>>,
     crate_members_flight: ShardedSingleflight<CrateItemKey>,
     lang_members: ShardedMap<CrateItemKey, Arc<SharedMemberIndex, SharedAlloc<'static>>>,
@@ -1120,6 +1148,7 @@ impl SharedLazyFront {
             typed_flight: ShardedSingleflight::new_in("lazy.shared.typed.flight", "lazy.shared.typed.wait", alloc),
             poly_usage: ShardedMap::new_in("lazy.shared.poly_usage", MAX_POLY_USAGE, alloc),
             poly_witness_free: ShardedMap::new_in("lazy.shared.poly_witness_free", MAX_POLY_USAGE, alloc),
+            adt_param_use: ShardedMap::new_in("lazy.shared.adt_param_use", MAX_POLY_USAGE, alloc),
             crate_members: ShardedMap::new_in("lazy.shared.crate_members", MAX_CRATE_MEMBER_INDEXES, alloc),
             crate_members_flight: ShardedSingleflight::new_in(
                 "lazy.shared.crate_members.flight",
@@ -1687,8 +1716,7 @@ impl SharedLazyFront {
         inserted
     }
 
-    /// Looks up the witness-free (`Unused` / `OpaquePtr` only) polymorphization summary for
-    /// non-local generic function `key`.
+    /// Looks up the witness-free polymorphization summary for non-local generic function `key`.
     ///
     /// Kept strictly separate from [`Self::poly_usage`] (checked depth-0 instance-side summaries)
     /// so caller-side witness-free rewriting is 100% independent of whether any worker has
@@ -1708,25 +1736,19 @@ impl SharedLazyFront {
         found
     }
 
-    /// Publishes a witness-free (`Unused` / `OpaquePtr` only) polymorphization summary for
-    /// non-local generic function `key`.
+    /// Publishes a witness-free polymorphization summary (covering all 4 lattice levels:
+    /// `Unused`, `OpaquePtr`, `LayoutOnly`, `Concrete`) for non-local generic function `key`.
     ///
-    /// Rejects caching (returns `false`) if `root_origin` is body-local or does not derive `key`,
-    /// or if any entry in `usage` has [`crate::front2::poly_canon::CanonLevel::LayoutOnly`].
+    /// Rejects caching (returns `false`) if `root_origin` is body-local or does not derive `key`.
     pub fn put_poly_witness_free(
         &self,
         key: ItemKey,
         root_origin: &SharedKeyOrigin,
         usage: &[crate::front2::poly_canon::ParamUse],
+        adt_deps: &[ItemKey],
         can_canon: bool,
     ) -> bool {
         if root_origin.is_body_local() || !root_origin.matches_key(key) {
-            return false;
-        }
-        if usage
-            .iter()
-            .any(|u| u.level() == crate::front2::poly_canon::CanonLevel::LayoutOnly)
-        {
             return false;
         }
         let alloc = self.alloc;
@@ -1734,10 +1756,59 @@ impl SharedLazyFront {
         let inserted = self.poly_witness_free.insert_if_absent(shard, key, || {
             let mut u = OwnVec::with_capacity_in(usage.len(), alloc);
             u.extend_from_slice(usage);
-            Arc::new_in(SharedWitnessFreeUsage { usage: u, can_canon }, alloc)
+            let mut deps = OwnVec::with_capacity_in(adt_deps.len(), alloc);
+            deps.extend_from_slice(adt_deps);
+            Arc::new_in(SharedWitnessFreeUsage { usage: u, adt_deps: deps, can_canon }, alloc)
         });
         if inserted {
             self.counters.row(shard).poly_witness_puts.fetch_add(1, Ordering::Relaxed);
+        }
+        inserted
+    }
+
+    /// Looks up the cached per-ADT [`crate::front2::poly_canon::AdtParamUse`] summary for
+    /// non-local generic ADT `key`.
+    pub fn get_adt_param_use(
+        &self,
+        key: ItemKey,
+    ) -> Option<Arc<SharedAdtParamUse, SharedAlloc<'static>>> {
+        let shard = shard_of_item_key(key);
+        let found = self.adt_param_use.get_cloned(shard, &key);
+        let row = self.counters.row(shard);
+        if found.is_some() {
+            row.adt_param_use_hits.fetch_add(1, Ordering::Relaxed);
+        } else {
+            row.adt_param_use_misses.fetch_add(1, Ordering::Relaxed);
+        }
+        found
+    }
+
+    /// Publishes the converged [`crate::front2::poly_canon::AdtParamUse`] summary for non-local
+    /// generic ADT `key` (derived from `analyze_adt_graph` over immutable ADT heads).
+    ///
+    /// Rejects caching (returns `false`) if `root_origin` is body-local or does not derive `key`.
+    pub fn put_adt_param_use(
+        &self,
+        key: ItemKey,
+        root_origin: &SharedKeyOrigin,
+        uses: &[crate::front2::poly_canon::AdtParamUse],
+        has_drop_impl: bool,
+        adt_deps: &[ItemKey],
+    ) -> bool {
+        if root_origin.is_body_local() || !root_origin.matches_key(key) {
+            return false;
+        }
+        let alloc = self.alloc;
+        let shard = shard_of_item_key(key);
+        let inserted = self.adt_param_use.insert_if_absent(shard, key, || {
+            let mut u = OwnVec::with_capacity_in(uses.len(), alloc);
+            u.extend_from_slice(uses);
+            let mut deps = OwnVec::with_capacity_in(adt_deps.len(), alloc);
+            deps.extend_from_slice(adt_deps);
+            Arc::new_in(SharedAdtParamUse { uses: u, has_drop_impl, adt_deps: deps }, alloc)
+        });
+        if inserted {
+            self.counters.row(shard).adt_param_use_puts.fetch_add(1, Ordering::Relaxed);
         }
         inserted
     }
@@ -2244,25 +2315,47 @@ mod tests {
             "body-local static relocation must not be cached in SharedLazyFront"
         );
 
-        // Witness-free table round-trips non-local keys, rejects body-locals, and rejects LayoutOnly.
+        // Witness-free table round-trips non-local keys (including LayoutOnly + adt_deps) and rejects body-locals.
         let wf_usage = [ParamUse::OPAQUE_PTR];
         assert!(shared.get_poly_witness_free(root_key).is_none());
-        assert!(shared.put_poly_witness_free(root_key, &root_origin, &wf_usage, true));
+        assert!(shared.put_poly_witness_free(root_key, &root_origin, &wf_usage, &[adt_ck], true));
         let got_wf = shared.get_poly_witness_free(root_key).expect("poly_witness_free hit");
         assert!(got_wf.can_canon);
         assert_eq!(got_wf.usage.as_slice(), &wf_usage);
+        assert_eq!(got_wf.adt_deps.as_slice(), &[adt_ck]);
         assert!(
-            !shared.put_poly_witness_free(local_adt_ck, &local_root_origin, &wf_usage, true),
+            !shared.put_poly_witness_free(local_adt_ck, &local_root_origin, &wf_usage, &[], true),
             "body-local key must be rejected by poly_witness_free"
         );
         assert!(
-            !shared.put_poly_witness_free(other_root, &other_origin, &[ParamUse::BY_VALUE], true),
-            "LayoutOnly usage must be rejected by poly_witness_free"
+            shared.put_poly_witness_free(other_root, &other_origin, &[ParamUse::BY_VALUE], &[adt_ck], true),
+            "LayoutOnly witness-free usage must be cached in poly_witness_free"
         );
+        let got_layout = shared.get_poly_witness_free(other_root).expect("LayoutOnly poly_witness_free hit");
+        assert_eq!(got_layout.usage.as_slice(), &[ParamUse::BY_VALUE]);
+        assert_eq!(got_layout.adt_deps.as_slice(), &[adt_ck]);
         let wf_stats = shared.stats();
-        assert_eq!(wf_stats.poly_witness_puts, 1);
-        assert_eq!(wf_stats.poly_witness_hits, 1);
+        assert_eq!(wf_stats.poly_witness_puts, 2);
+        assert_eq!(wf_stats.poly_witness_hits, 2);
         assert_eq!(wf_stats.poly_witness_misses, 1);
+
+        // SharedAdtParamUse round-trips non-local ADTs and rejects body-locals.
+        use crate::front2::poly_canon::AdtParamUse;
+        let adt_origin = SharedKeyOrigin::Item(adt_lib);
+        assert!(shared.get_adt_param_use(adt_ck).is_none());
+        assert!(shared.put_adt_param_use(adt_ck, &adt_origin, &[AdtParamUse::OpaquePtr], false, &[adt_ck]));
+        let got_adt = shared.get_adt_param_use(adt_ck).expect("adt_param_use hit");
+        assert_eq!(got_adt.uses.as_slice(), &[AdtParamUse::OpaquePtr]);
+        assert!(!got_adt.has_drop_impl);
+        assert_eq!(got_adt.adt_deps.as_slice(), &[adt_ck]);
+        assert!(
+            !shared.put_adt_param_use(local_adt_ck, &local_root_origin, &[AdtParamUse::Unused], false, &[]),
+            "body-local ADT key must be rejected by adt_param_use"
+        );
+        let adt_stats = shared.stats();
+        assert_eq!(adt_stats.adt_param_use_puts, 1);
+        assert_eq!(adt_stats.adt_param_use_hits, 1);
+        assert_eq!(adt_stats.adt_param_use_misses, 1);
     }
 
     #[derive(Clone, Copy)]

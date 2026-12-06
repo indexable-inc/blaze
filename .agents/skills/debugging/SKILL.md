@@ -1,6 +1,6 @@
 ---
 name: debugging
-description: "How to find out why a blaze run did what it did from what it records: `.blaze/profile.txt` (each phase's tasks planned and entered, wasted entries, why tasks were entered), `.blaze/start.txt`, `--stats`, `--status-every` and the signal status, `blaze why <file[::item]>` and `blaze explain <status>`. Also the method: reproduce, capture, claim a cause, remove it and watch the effect go. Adding spans and making a speed claim are `perf-and-tracing`; how memory is meant to be held is `memory-and-data`. Load before debugging a slow, rerunning, memory-hungry or non-converging build, before reading the profile, and before making a claim about why a build did something."
+description: "How to find out why a blaze run did what it did from what it records: `.blaze/profile.txt` (each phase's tasks planned and entered, wasted entries, why tasks were entered), `.blaze/start.txt`, `--stats`, `--status-every` and the signal status, `blaze why <file[::item]>` and `blaze explain <status>`. Also the method: reproduce, capture, claim a cause, remove it and watch the effect go, and calibrated `%` probability tagging (`🦬` only for directly observed/measured 100% facts; calibrated `%` + explicit metric intervals like `80%`, `95% within X–Y` for estimates, diagnoses, and predictions). Adding spans and making a speed claim are `perf-and-tracing`; how memory is meant to be held is `memory-and-data`. Load before debugging a slow, rerunning, memory-hungry or non-converging build, before reading the profile, and before making a claim about why a build did something."
 ---
 
 # Debugging blaze from its profile
@@ -22,20 +22,27 @@ answer, and then the gap gets a counter or a line in the profile.
 A statement of fact to a person (why something is slow, what dominates a build, what a function
 does, that something works, passes, is merged or is running) rests on evidence from this session:
 the rows of a query, a command's output, a test's result, the lines of code read. Quote or name that
-evidence beside the claim. What you have not looked at is said as such: "not measured", "I have not
-checked", or "my guess, unverified:", and a guess is followed by the check that would settle it, run
-before the next claim builds on it. **Base-rate calibration (truth-seeking over optimism):**
-condition every forecast, ETA, and confidence level on your actual hit/miss rate in the current task
-— if the last N attempts each uncovered an unexpected failure, say so plainly and treat untested
-steps as carrying real risk. Never call an unverified fix "the last bug" or give a tight
-single-point ETA over unverified steps; separate **verified facts** from **untested gates** and name
-what could still fail. **Adversarial pre-flight falsification:** before committing to a slow build,
-long run, or broad claim, spend seconds actively trying to *disprove* it with the cheapest probe
-available — enumerate *all* failure instances, stubs, or callers (not just the first crash) and
-verify prerequisites hold before paying the full cost. Never turn a prior about how such systems
-usually behave (Rust release builds are LLVM-bound, a daemon restart loses state, this error usually
-means that) or a label on a status line (a task kind named `codegen` is not LLVM) into a sentence in
-the indicative. A number has its source and its tree (`measure-the-exact-tree`); a why has its rows
+evidence beside the claim (in normal chat keep responses clean and scannable in plain English with
+rounded human numbers like `~10 min` or `~300k` — omit raw run IDs, commit SHAs, worker IDs, PR
+lists, or overly exact big numbers like `594.8s`/`294,676` unless the user asks for exact IDs or
+metrics). What you have not looked at is said as such: "not measured", "I have not checked", or "my
+guess, unverified:", and a guess is followed by the check that would settle it, run before the next
+claim builds on it. **Explicit calibrated probabilities (`%`) & base-rate calibration (truth-seeking
+over optimism):** tag claims and estimates with an explicit calibrated probability — reserve **`🦬`**
+ONLY for directly observed or measured 100% facts from this session, and give calibrated confidence
+plus explicit metric intervals (e.g. `~5–8 min [80%]`, `95% within X–Y`) for any estimate,
+diagnosis, ETA, or prediction so unmeasured estimates are never blurred with verified measurements.
+Condition every forecast, ETA, and confidence level on your actual hit/miss rate in the current task
+— if the last N attempts each uncovered an unexpected failure, say so plainly and widen intervals
+accordingly. Never call an unverified fix "the last bug" or give a tight single-point ETA over
+unverified steps; separate **verified facts (`🦬`)** from **untested gates** and name what could
+still fail. **Adversarial pre-flight falsification:** before committing to a slow build, long run,
+or broad claim, spend seconds actively trying to *disprove* it with the cheapest probe available —
+enumerate *all* failure instances, stubs, or callers (not just the first crash) and verify
+prerequisites hold before paying the full cost. Never turn a prior about how such systems usually
+behave (Rust release builds are LLVM-bound, a daemon restart loses state, this error usually means
+that) or a label on a status line (a task kind named `codegen` is not LLVM) into a sentence in the
+indicative. A number has its source and its tree (`measure-the-exact-tree`); a why has its rows
 (`ask-the-profile-first`); a works has its command and exit status, of the program itself being run:
 that it compiled or passed a check says only that it compiled (`proof-before-merge`). A pass counts
 only with proof that the check ran: the count of tests that ran (not `test result: ok`, which a
@@ -55,19 +62,25 @@ measured share (Amdahl bound).
 
 ## sharpen-your-tools (rule 88)
 
-**Tightest loop first (minimum reproducer before full-scale run; ms > seconds > minutes):** Never
-pay for a huge loop (compiling all of `std`, checking the full workspace, or building a standalone
-AOT/release binary) when a smaller loop (`#![no_std]` fixture, single-crate test, or filtered
-unit/DST/E2E check) proves the exact seam in milliseconds or seconds. Only escalate to the large
-loop (full `std`, full-workspace check, standalone AOT/release build, or real-project smoke) *after*
-the tight loop is green. Always optimize the edit-verify feedback loop before iterating on a bug,
-feature, or perf target: if verifying a single change takes minutes (e.g. a full AOT self-rebuild,
-cache-busting recompiles, or an end-to-end suite that fails only at the very end), STOP immediately
-and build a faster loop first — an isolated `#![no_std]`/unit/DST repro (ms), targeted single-crate
-test or `--jit` execution (seconds), fail-fast stage diagnostics, or fixing the
-cache-busting/architectural bottleneck — **even when doing so requires a substantial rearchitecture
-up front**. Never accept multi-minute blind loops when a smaller interval or rearchitecture can make
-verification fast. Reach for `blaze query`
+**Fail-Fast by Cost Order (Cheapest Falsifier First) & Tightest Loop (`µs/ms -> ms -> s -> min`):**
+In every pipeline — compiler phases, CI/release workflows, network/storage protocols, test suites,
+and agent edit-verify loops — order checks strictly by ascending cost (**µs/ms
+graph/hash/schema/version/pin/flag invariants -> ms syntax/signatures/wire framing -> s targeted
+unit/DST/check -> min full build/release/real-project run**) so cheap invariants fail at millisecond
+0. **Never hide a cheap check behind an expensive stage** (e.g. never wait for a full `std` compile,
+workspace build, or multi-minute release job to discover a broken dependency graph, mismatched
+pin/hash/schema, bad CLI flag, unwired caller, or syntax/signature error that a µs/ms check catches
+up front). Never pay for a huge loop (compiling all of `std`, checking the full workspace, or
+building a standalone AOT/release binary) when a smaller loop (`#![no_std]` fixture, single-crate
+test, or filtered unit/DST/E2E check) proves the exact seam in milliseconds or seconds; escalate to
+the large loop only *after* cheaper falsifiers and the tight loop are green. Always optimize the
+edit-verify feedback loop before iterating on a bug, feature, or perf target: if verifying a single
+change takes minutes (e.g. a full AOT self-rebuild, cache-busting recompiles, or an end-to-end suite
+that fails only at the very end), STOP immediately and build a faster loop first — an isolated
+`#![no_std]`/unit/DST repro (ms), targeted single-crate test or `--jit` execution (seconds),
+fail-fast stage diagnostics, or fixing the cache-busting/architectural bottleneck — **even when
+doing so requires a substantial rearchitecture up front**. Never accept multi-minute blind loops
+when a smaller interval or rearchitecture can make verification fast. Reach for `blaze query`
 (`sigs`/`fields`/`item`/`callers`/`deps`/`rdeps`/`tests`), `blaze inspect`, `blaze codemod`, and
 `blaze prof` before grepping or paging large files; emit local Mach-O/ELF `N_SECT` function symbols
 so `sample`, `nm`, `objdump`, and `lldb` work out of the box, write clean textual IR dumpers

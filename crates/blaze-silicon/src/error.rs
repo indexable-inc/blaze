@@ -83,6 +83,117 @@ impl ErrorMsg {
         }
     }
 
+    #[inline]
+    fn push_ascii_byte(&mut self, b: u8) {
+        let used = usize::from(self.len);
+        if let Some(slot) = self.buf.get_mut(used) {
+            *slot = if b.is_ascii() { b } else { b'?' };
+            self.len = self.len.saturating_add(1);
+        }
+    }
+
+    /// Appends decimal digits of `n` without touching `core::fmt`.
+    pub fn push_u64(&mut self, mut n: u64) {
+        if n == 0 {
+            self.push_ascii_byte(b'0');
+            return;
+        }
+        let mut tmp = [b'0'; 20];
+        let mut len = 0usize;
+        while n > 0 {
+            let d = match n % 10 {
+                0 => b'0',
+                1 => b'1',
+                2 => b'2',
+                3 => b'3',
+                4 => b'4',
+                5 => b'5',
+                6 => b'6',
+                7 => b'7',
+                8 => b'8',
+                _ => b'9',
+            };
+            if let Some(slot) = tmp.get_mut(len) {
+                *slot = d;
+                len += 1;
+            }
+            n /= 10;
+        }
+        while len > 0 {
+            len -= 1;
+            if let Some(&b) = tmp.get(len) {
+                self.push_ascii_byte(b);
+            }
+        }
+    }
+
+    /// Appends decimal digits of `n` without touching `core::fmt`.
+    pub fn push_usize(&mut self, mut n: usize) {
+        if n == 0 {
+            self.push_ascii_byte(b'0');
+            return;
+        }
+        let mut tmp = [b'0'; 20];
+        let mut len = 0usize;
+        while n > 0 {
+            let d = match n % 10 {
+                0 => b'0',
+                1 => b'1',
+                2 => b'2',
+                3 => b'3',
+                4 => b'4',
+                5 => b'5',
+                6 => b'6',
+                7 => b'7',
+                8 => b'8',
+                _ => b'9',
+            };
+            if let Some(slot) = tmp.get_mut(len) {
+                *slot = d;
+                len += 1;
+            }
+            n /= 10;
+        }
+        while len > 0 {
+            len -= 1;
+            if let Some(&b) = tmp.get(len) {
+                self.push_ascii_byte(b);
+            }
+        }
+    }
+
+    /// Appends `0x` followed by 16 lowercase hexadecimal digits of `n` without touching `core::fmt`.
+    pub fn push_hex_u64(&mut self, n: u64) {
+        self.push_ascii_byte(b'0');
+        self.push_ascii_byte(b'x');
+        let mut shift = 60u32;
+        loop {
+            let d = match (n >> shift) & 0xF {
+                0 => b'0',
+                1 => b'1',
+                2 => b'2',
+                3 => b'3',
+                4 => b'4',
+                5 => b'5',
+                6 => b'6',
+                7 => b'7',
+                8 => b'8',
+                9 => b'9',
+                10 => b'a',
+                11 => b'b',
+                12 => b'c',
+                13 => b'd',
+                14 => b'e',
+                _ => b'f',
+            };
+            self.push_ascii_byte(d);
+            if shift == 0 {
+                break;
+            }
+            shift -= 4;
+        }
+    }
+
     /// Resets the message to empty.
     #[inline]
     pub fn clear(&mut self) {
@@ -145,17 +256,11 @@ impl fmt::Display for ErrorMsg {
     }
 }
 
-impl fmt::Debug for ErrorMsg {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        fmt::Debug::fmt(self.as_str(), f)
-    }
-}
-
 /// Typed failure returned by every Apple Silicon live driver operation.
 ///
 /// All variants carry an inline [`ErrorMsg`] so failures are `#![no_std]`, zero-allocation,
 /// and never trigger silent CPU fallbacks.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub enum SiliconError {
     /// Host OS is not macOS; Metal and Apple Neural Engine are unavailable.
     UnsupportedPlatform(ErrorMsg),
@@ -223,6 +328,12 @@ impl fmt::Display for SiliconError {
             Self::ProbeCalibrationFailed(m) => write!(f, "hardware probe calibration failed: {m}"),
             Self::InvalidArgument(m) => write!(f, "invalid argument: {m}"),
         }
+    }
+}
+
+impl fmt::Debug for SiliconError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Display::fmt(self, f)
     }
 }
 

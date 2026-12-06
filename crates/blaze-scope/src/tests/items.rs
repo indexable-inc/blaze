@@ -105,7 +105,7 @@ fn attribute_macros_take_their_item() {
     let headers: std::vec::Vec<&str> = user.tables.impls.iter().map(|i| i.header).collect();
     let root = names.root(0);
     let value = |segments: &'static [&'static str]| names.item_at(root, Namespace::Values, Written { kind: PathKind::Plain, segments }, Alloc::global());
-    value(&["main"]).unwrap_or_else(|e| panic!("`main`, kept by `#[dep::wrap]`: {e}; notes {:?}; errors {:?}; failed {:?}", names.notes(0), user.done.get(&root).map(|d| &d.scope.errors), user.failed));
+    value(&["main"]).unwrap_or_else(|e| panic!("`main`, kept by `#[dep::wrap]`: {e}; notes {:?}; errors {:?}", names.notes(0), user.done.get(&root).map(|d| &d.scope.errors)));
     value(&["wrapped"]).unwrap_or_else(|e| panic!("`wrapped`, written by `#[dep::wrap]`: {e}"));
     value(&["kept"]).unwrap_or_else(|e| panic!("`kept`, under a built-in attribute: {e}"));
     let texts: std::vec::Vec<Option<&str>> = user.tables.texts.values().map(|(t, _)| t.name).collect();

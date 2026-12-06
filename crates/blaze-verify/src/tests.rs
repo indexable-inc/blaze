@@ -1258,14 +1258,15 @@ fn theory_isolation_partitions_obligations_and_emits_minimal_smtlib2_headers() {
         ];
 
         // Partition obligations into isolated theory slices.
-        let part = partition_obligations_by_theory(&ir, &obs, *alloc.alloc()).unwrap();
+        let part = partition_obligations_by_theory(&ir, &obs, &alloc).unwrap();
         assert_eq!(part.total_len(), 3);
         assert_eq!(part.linear_int.len(), 1);
-        assert_eq!(part.linear_int[0].id, VcId(0));
+        assert_eq!(part.linear_int.as_slice()[0].id, VcId(0));
         assert_eq!(part.bit_vector.len(), 1);
-        assert_eq!(part.bit_vector[0].id, VcId(1));
+        assert_eq!(part.bit_vector.as_slice()[0].id, VcId(1));
         assert_eq!(part.nonlinear_arith.len(), 1);
-        assert_eq!(part.nonlinear_arith[0].id, VcId(2));
+        assert_eq!(part.nonlinear_arith.as_slice()[0].id, VcId(2));
+        part.free(&alloc);
 
         // 1. Isolated LinearInt SMT-LIB2 emission: pure `QF_LIA`, no `bvand`, no `p`/`q`!
         let mut buf_lia = OwnString::new_in(*alloc.alloc());

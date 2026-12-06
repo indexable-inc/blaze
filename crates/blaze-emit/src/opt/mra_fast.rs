@@ -169,22 +169,22 @@ impl FastPoolMasks {
                     }
                 }
                 let callee = avail & self.gpr_callee_mask;
-                return (callee != 0).then(|| u8::try_from(callee.trailing_zeros()).unwrap_or(0));
+                return (callee != 0).then(|| lowest_bit(callee));
             }
             // Prefer non-arg caller-saved scratch (`X9..=X15`, bits 9..=15), then `X8`, then `X0..=X7`.
             let scratch = avail & self.gpr_scratch_mask;
             if scratch != 0 {
                 let high = scratch & 0x0000_fe00;
                 if high != 0 {
-                    return Some(u8::try_from(high.trailing_zeros()).unwrap_or(9));
+                    return Some(lowest_bit(high));
                 }
                 if (scratch & (1u64 << 8)) != 0 {
                     return Some(8);
                 }
-                return Some(u8::try_from(scratch.trailing_zeros()).unwrap_or(0));
+                return Some(lowest_bit(scratch));
             }
             let callee = avail & self.gpr_callee_mask;
-            return (callee != 0).then(|| u8::try_from(callee.trailing_zeros()).unwrap_or(19));
+            return (callee != 0).then(|| lowest_bit(callee));
         }
 
         let scratch = avail & self.fp_scratch_mask;
@@ -192,12 +192,12 @@ impl FastPoolMasks {
             // Prefer `V16..=V28` (bits 48..=60) before `V0..=V7` (bits 32..=39) and `V29`.
             let high = scratch & (0x1fff_0000u64 << 32);
             if high != 0 {
-                return Some(u8::try_from(high.trailing_zeros()).unwrap_or(48));
+                return Some(lowest_bit(high));
             }
-            return Some(u8::try_from(scratch.trailing_zeros()).unwrap_or(32));
+            return Some(lowest_bit(scratch));
         }
         let callee = avail & self.fp_callee_mask;
-        (callee != 0).then(|| u8::try_from(callee.trailing_zeros()).unwrap_or(40))
+        (callee != 0).then(|| lowest_bit(callee))
     }
 
     /// Picks a free register preferring callee-saved FIRST (used when upgrading a live `VReg`
@@ -206,10 +206,17 @@ impl FastPoolMasks {
     fn pick_free_callee_first(&self, is_fp: bool, avail: u64) -> Option<u8> {
         let callee = avail & self.bank_callee(is_fp);
         if callee != 0 {
-            return Some(u8::try_from(callee.trailing_zeros()).unwrap_or(0));
+            return Some(lowest_bit(callee));
         }
         self.pick_free(is_fp, avail)
     }
+}
+
+/// Lowest set bit index (`0..=64`) of a 64-bit register mask.
+#[inline]
+const fn lowest_bit(mask: u64) -> u8 {
+    let [b0, _, _, _] = mask.trailing_zeros().to_le_bytes();
+    b0
 }
 
 /// Forward-order micro-snippet builder that flushes reversed into a block's `rev_block` buffer.
@@ -742,7 +749,7 @@ impl<'s> FastBlockState<'s> {
     ) -> Result<(), MRaError> {
         let mut todo = self.occ_mask & mask;
         while todo != 0 {
-            let bit = u8::try_from(todo.trailing_zeros()).unwrap_or(0);
+            let bit = lowest_bit(todo);
             todo &= todo - 1;
             self.evacuate_reg(bit, forbid_dest | mask, prefer_callee, post)?;
         }
@@ -809,7 +816,7 @@ impl<'s> FastBlockState<'s> {
         let mut best_stamp = u32::MAX;
         let mut m = candidates;
         while m != 0 {
-            let b = u8::try_from(m.trailing_zeros()).unwrap_or(0);
+            let b = lowest_bit(m);
             m &= m - 1;
             let occ_v = slice_at(&self.reg_to_vreg, usize::from(b), NONE_U32);
             if occ_v == NONE_U32 {
@@ -1176,9 +1183,9 @@ pub fn allocate_mfunc_fast<'a>(
 
             if let Some(ci) = cycle_idx {
                 let len = path.len();
-                slice_set(&mut blk_color, path[ci], 0);
+                slice_set(&mut blk_color, slice_at(&path, ci, 0), 0);
                 for k in (ci + 1)..len {
-                    let prev_c = slice_at(&blk_color, path[k - 1], 0);
+                    let prev_c = slice_at(&blk_color, slice_at(&path, k - 1, 0), 0);
                     let c = if k + 1 == len {
                         // Closing node of cycle: distinct from both `path[k - 1]` and `path[ci]` (0).
                         if prev_c == 1 { 2 } else { 1 }
@@ -1187,13 +1194,13 @@ pub fn allocate_mfunc_fast<'a>(
                     } else {
                         0
                     };
-                    slice_set(&mut blk_color, path[k], c);
+                    slice_set(&mut blk_color, slice_at(&path, k, 0), c);
                 }
                 let mut k = ci;
                 while k > 0 {
                     k -= 1;
-                    let parent_c = slice_at(&blk_color, path[k + 1], 0);
-                    slice_set(&mut blk_color, path[k], if parent_c == 0 { 1 } else { 0 });
+                    let parent_c = slice_at(&blk_color, slice_at(&path, k + 1, 0), 0);
+                    slice_set(&mut blk_color, slice_at(&path, k, 0), if parent_c == 0 { 1 } else { 0 });
                 }
             } else {
                 let mut parent_c = hit_existing_color;
@@ -1201,7 +1208,7 @@ pub fn allocate_mfunc_fast<'a>(
                 while k > 0 {
                     k -= 1;
                     let c = if parent_c == 0 { 1 } else { 0 };
-                    slice_set(&mut blk_color, path[k], c);
+                    slice_set(&mut blk_color, slice_at(&path, k, 0), c);
                     parent_c = c;
                 }
             }
@@ -1243,22 +1250,30 @@ pub fn allocate_mfunc_fast<'a>(
                 if matches!(sz, MemSize::Q128) {
                     let slot_idx = to_idx(slice_at(&blk_edge_cnt_16, db, 0));
                     slice_set(&mut blk_edge_cnt_16, db, u32_of(slot_idx + 1).unwrap_or(u32::MAX));
-                    if let Some(&reused) = bank_slots_16[col].get(slot_idx) {
-                        reused
+                    if let Some(bank) = bank_slots_16.get_mut(col) {
+                        if let Some(&reused) = bank.get(slot_idx) {
+                            reused
+                        } else {
+                            let fresh = spills.alloc_slot(sz)?;
+                            bank.push(fresh);
+                            fresh
+                        }
                     } else {
-                        let fresh = spills.alloc_slot(sz)?;
-                        bank_slots_16[col].push(fresh);
-                        fresh
+                        spills.alloc_slot(sz)?
                     }
                 } else {
                     let slot_idx = to_idx(slice_at(&blk_edge_cnt_8, db, 0));
                     slice_set(&mut blk_edge_cnt_8, db, u32_of(slot_idx + 1).unwrap_or(u32::MAX));
-                    if let Some(&reused) = bank_slots_8[col].get(slot_idx) {
-                        reused
+                    if let Some(bank) = bank_slots_8.get_mut(col) {
+                        if let Some(&reused) = bank.get(slot_idx) {
+                            reused
+                        } else {
+                            let fresh = spills.alloc_slot(sz)?;
+                            bank.push(fresh);
+                            fresh
+                        }
                     } else {
-                        let fresh = spills.alloc_slot(sz)?;
-                        bank_slots_8[col].push(fresh);
-                        fresh
+                        spills.alloc_slot(sz)?
                     }
                 }
             } else {
@@ -1627,7 +1642,7 @@ pub fn allocate_mfunc_fast<'a>(
                 let mut vec128_evict = 0u64;
                 let mut fp_cs = st.occ_mask & VEC128_CALL_FORBID_MASK;
                 while fp_cs != 0 {
-                    let b = u8::try_from(fp_cs.trailing_zeros()).unwrap_or(0);
+                    let b = lowest_bit(fp_cs);
                     fp_cs &= fp_cs - 1;
                     let occ_v = slice_at(&st.reg_to_vreg, usize::from(b), NONE_U32);
                     if occ_v != NONE_U32
@@ -1704,7 +1719,7 @@ pub fn allocate_mfunc_fast<'a>(
             let mut pure_defs = [NONE_U32; 2];
             let mut pure_def_len = 0usize;
             let mut rmw_vreg = NONE_U32;
-            let _ = remap_op_regs(
+            let _: MOp = remap_op_regs(
                 op,
                 |r| r,
                 |r, is_rmw| {
@@ -1968,7 +1983,7 @@ pub fn allocate_mfunc_fast<'a>(
             body_snip.clear();
             let mut m = st.occ_mask;
             while m != 0 {
-                let bit = u8::try_from(m.trailing_zeros()).unwrap_or(0);
+                let bit = lowest_bit(m);
                 m &= m - 1;
                 let v = slice_at(&st.reg_to_vreg, usize::from(bit), NONE_U32);
                 if v == NONE_U32 {

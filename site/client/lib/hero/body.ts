@@ -27,6 +27,42 @@ export const HEAD_RS = [0.11, 0.05, 0.028];
 export const ARM_RS = [0.062, 0.057, 0.07];
 
 /**
+ * The stove as drawn (world.ts, the camp stove and the kettle on it), round its middle, as solids stacked from the
+ * ground: [radius, top above the floor, how far out along +x its middle is]. The stove: its legs' feet, the legs and
+ * the burner's bowl. The kettle sat on it: its body in slices up to its lid's top, each as wide as the lathe drawn
+ * is at its widest in it; its spout. (Each holds what is drawn there. Left out: the bail and the lid's knob, the
+ * grips a hand takes the kettle and its lid by.)
+ */
+const STOVE_DRAWN: readonly [r: number, h: number, x: number][] = [
+	[0.215, 0.04, 0],
+	[0.18, 0.33, 0],
+];
+const KETTLE_DRAWN: readonly [r: number, h: number, x: number][] = [
+	[0.17, 0.365, 0],
+	[0.184, 0.44, 0],
+	[0.179, 0.474, 0],
+	[0.174, 0.497, 0],
+	[0.156, 0.519, 0],
+	[0.139, 0.546, 0],
+	[0.113, 0.569, 0],
+	[0.11, 0.576, 0],
+	[0.082, 0.587, 0],
+	[0.047, 0.589, 0],
+	[0.065, 0.61, 0.185],
+];
+
+/**
+ * The solids as they are drawn, for what checks the bodies as drawn (scripts/hero-collide-check.ts): as `bodySolids`,
+ * but the stove as drawn (`STOVE_DRAWN`, where the walkers keep off a ring round it and its kettle: an arm reaching over
+ * the kettle's lid is over it, not 10 cm into that ring), and the kettle on it as drawn while it is there
+ * (`KETTLE_DRAWN`; carried off, behave.ts `Robot.kettle`, it is in the robot's hand, not on the stove).
+ */
+export function drawnSolids(kettleOnStove: boolean, solids: readonly Solid[] = SOLIDS): Solid[] {
+	const stove = kettleOnStove ? [...STOVE_DRAWN, ...KETTLE_DRAWN] : STOVE_DRAWN;
+	return bodySolids(solids).flatMap((s) => (s.name === 'stove' ? stove.map(([r, h, x]): Solid => ({ name: 'stove', x: s.x + x, z: s.z, hx: r, hz: r, yaw: 0, r, h: FLOOR + h })) : [s]));
+}
+
+/**
  * The solids as bodies meet them. The desk's footprint is one box as tall as the terminal; here it is the crate and
  * the terminal standing on it, so hands may lie on the keys and a tail may cross the crate's corner.
  */
@@ -716,7 +752,7 @@ export function armRoom(side: number, r: Reach, head: M4, others: readonly Ball[
 	}
 	return least;
 }
-export function armClear(side: number, want: Reach, head: M4, others: readonly Ball[]): { reach: Reach; moved: number } {
+export function armClear(side: number, want: Reach, head: M4, others: readonly Ball[], swivel = true): { reach: Reach; moved: number } {
 	const s: V3 = [RB.shoulder[0], RB.shoulder[1], side * RB.shoulder[2]];
 	let hand: V3 = [want.hand[0], want.hand[1], want.hand[2]];
 	let pole: V3 = [want.elbow[0] - s[0], want.elbow[1] - s[1], want.elbow[2] - s[2]];
@@ -760,5 +796,67 @@ export function armClear(side: number, want: Reach, head: M4, others: readonly B
 		pole = [r.elbow[0] + ex * ke * 2 - s[0], r.elbow[1] + ey * ke * 2 - s[1], r.elbow[2] + ez * ke * 2 - s[2]];
 		r = elbowAt(side, hand, pole);
 	}
+	if (swivel && armRoom(side, r, head, others) < 0) r = armSwivel(side, r, head, others);
 	return { reach: r, moved: Math.hypot(r.hand[0] - want.hand[0], r.hand[1] - want.hand[1], r.hand[2] - want.hand[2]) };
 }
+/**
+ * An arm the pushes leave in itself (a hand before its chest at its shoulders' height, the body bowed: its parts push
+ * the elbow and the hand opposite ways, and neither gets out) is put clear another way: the hand kept, the elbow turned
+ * round the line from shoulder to hand, the least way that frees it (`SWIVEL`, either way, nearest first: the arm
+ * moves on from where it was, not over to some other pose). Where no turn frees it, the hand is
+ * carried out to its own side by as little as lets one (at most `SWIVEL_OUT`).
+ */
+function armSwivel(side: number, r: Reach, head: M4, others: readonly Ball[]): Reach {
+	const s: V3 = [RB.shoulder[0], RB.shoulder[1], side * RB.shoulder[2]];
+	const turned = (hand: V3, by: number): Reach => {
+		const el = elbowAt(side, hand, [r.elbow[0] - s[0], r.elbow[1] - s[1], r.elbow[2] - s[2]]);
+		// (Rodrigues: the elbow's offset from the shoulder, turned `by` about the unit line to the hand.)
+		let nx = el.hand[0] - s[0];
+		let ny = el.hand[1] - s[1];
+		let nz = el.hand[2] - s[2];
+		const l = Math.hypot(nx, ny, nz) || 1;
+		nx /= l;
+		ny /= l;
+		nz /= l;
+		const vx = el.elbow[0] - s[0];
+		const vy = el.elbow[1] - s[1];
+		const vz = el.elbow[2] - s[2];
+		const c = Math.cos(by);
+		const sn = Math.sin(by);
+		const d = (nx * vx + ny * vy + nz * vz) * (1 - c);
+		return {
+			hand: el.hand,
+			elbow: [s[0] + vx * c + (ny * vz - nz * vy) * sn + nx * d, s[1] + vy * c + (nz * vx - nx * vz) * sn + ny * d, s[2] + vz * c + (nx * vy - ny * vx) * sn + nz * d],
+		};
+	};
+	// (The least turn that frees it with the hand carried `out`, or null.)
+	const freed = (out: number): Reach | null => {
+		const hand: V3 = [r.hand[0], r.hand[1], r.hand[2] + side * out];
+		for (const by of SWIVEL) {
+			const t = turned(hand, by);
+			if (armRoom(side, t, head, others) >= 0) return t;
+		}
+		return null;
+	};
+	const here = freed(0);
+	if (here) return here;
+	// (Carried out by as little as frees it, to a millimetre: found by halving, so that as the hand's want moves the
+	// carry does smoothly, not by steps.)
+	let lo = 0;
+	let hi = SWIVEL_OUT;
+	let got = freed(hi);
+	if (!got) return r;
+	while (hi - lo > 0.001) {
+		const mid = (lo + hi) / 2;
+		const t = freed(mid);
+		if (t) {
+			hi = mid;
+			got = t;
+		} else lo = mid;
+	}
+	return got;
+}
+/** How far out to its side `armSwivel` may carry a hand (metres). */
+const SWIVEL_OUT = 0.3;
+/** The turns `armSwivel` tries an elbow at, nearest first (radians). */
+const SWIVEL: readonly number[] = [0, 0.1, -0.1, 0.2, -0.2, 0.3, -0.3, 0.45, -0.45, 0.6, -0.6, 0.8, -0.8, 1.0, -1.0, 1.3, -1.3, 1.6, -1.6];

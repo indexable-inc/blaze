@@ -1,8 +1,8 @@
 //! Experimental Non-LLVM Optimizing Tier (`TierName::Optimizer`,
 //! `docs/plan/design/opt-a64-architecture.md`).
 //!
-//! Default optimizing tier on AArch64 (`blaze_tier::optimizing_tier`):
-//! 1. **Single-pass LIR mid-end (`aegraph::aegraph_optimize`)**: SROA +
+//! Default optimizing tier on AArch64:
+//! 1. **Single-pass LIR mid-end (`blaze_lir::simplify::aegraph::aegraph_optimize`)**: SROA +
 //!    dominator-scoped Acyclic E-Graph (GVN + local store-to-load forwarding + algebraic
 //!    identities + constant folding + associative constant reassociation + strength reduction +
 //!    integrated DCE) + materialized LICM + BCE + optional bounded AArch64 e-graph superoptimization
@@ -33,29 +33,23 @@
 //!    check), never a second selector or the Reference tier.
 
 pub mod abi;
-pub mod aegraph;
 pub mod bolt;
+pub mod direct_isel;
 mod enc_x64;
+pub mod facile;
 mod layout;
 mod lir_helpers;
-pub mod memitter;
 pub mod mfmt;
 pub mod mfunc;
 pub mod misel;
 pub mod mopt;
 pub mod mra;
 pub mod msched;
-pub mod module;
 mod release_opts;
 pub mod sme2;
 mod x86_64;
 
 pub use lir_helpers::ScratchOrder;
-
-pub use module::{
-    CompiledModuleFn, ModuleDatum, ModuleFn, OptModuleOpts, OptModuleOut, compile_module_a64,
-    compile_module_a64_with_bpg2, compile_module_a64_with_profiles,
-};
 
 #[cfg(test)]
 mod fallback_tests;
@@ -72,7 +66,6 @@ use blaze_lir::{
     bce_hoist::{BceHoistOpts, hoist_loop_bounds_checks},
     coldsplit::{partition_cold_blocks, reorder_blocks_rpo},
     defunc::{ClosedDefault, DEFAULT_MAX_AUTO_TARGETS, defunctionalize_auto},
-    egraph::{RegBudget, hoist_loop_invariants},
     escape::{AllocRole, promote_heap_to_stack},
     func::{FnAttrs, RefId, RefKind},
     gemm::{GemmOpts, optimize_gemm_loops},
@@ -87,7 +80,15 @@ use blaze_lir::{
     sched::schedule_dag,
     semproof::apply_semantic_proofs_auto,
     simd_idioms::{SimdIdiomOpts, lower_simd_idioms},
-    simplify::{coalesce_cfg, dead, propagate, scalar_replace},
+    simplify::{
+        SimplifyError,
+        aegraph::{AegraphOpts, aegraph_optimize},
+        coalesce_cfg, dead, dead_strip_assumes,
+        licm::hoist_loop_invariants,
+        propagate,
+        reg_budget::RegBudget,
+        scalar_replace,
+    },
     slp::{slp_vectorize, vectorize_memchr_loops},
     soa::rewrite_local_aos_to_soa,
     stream_fusion::fuse_streams,
@@ -99,7 +100,6 @@ use blaze_lir::{
     vectorize::{auto_vectorize_loops_with_width, vectorize_iv_div_loops},
     Func, VerifiedFunc, VerifyError, View,
     legalize::LegalizeError,
-    simplify::{SimplifyError, dead_strip_assumes},
 };
 use blaze_own::Alloc;
 use blaze_tier::{Arch, CallClobbers, Emitted, Machine, Names, Tier, TierError, TierName};
@@ -225,7 +225,7 @@ pub enum CallMode {
 /// Opt-in configuration for Lean-4-verified AArch64 Software Fault Isolation (SFI) + Spectre +
 /// fuel emission in `crates/blaze-emit/src/opt/` (`None` by default so normal non-SFI emission
 /// is 100% untouched).
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub struct SfiEmitConfig {
     /// Hardware Spectre hardening policy (`Off`, `Slh`, `Strict`).
     pub policy: blaze_lir::tenant_cert::SpectrePolicy,
@@ -642,7 +642,7 @@ pub enum MidendPass {
     ScheduleDag,
     PartitionColdBlocks,
     DeadStripAssumes,
-    /// The whole-module inliner in front of the per-function passes ([`compile_module_a64`]).
+    /// The whole-module inliner in front of the per-function passes.
     LtoOptimizeModule,
 }
 
@@ -738,7 +738,7 @@ pub(crate) const PLANTED: SimplifyError = SimplifyError::Refused { inst: 0, what
 ///
 /// What is NOT here, on purpose: "this pass does not apply". Every pass the pipeline runs
 /// answers that with `Ok` and its own stats at zero (or `Ok(None)` for `scalarize_small_memops`
-/// and `reorder_blocks_rpo`), which [`run_opt_loop_and_late_passes`] reads to leave the
+/// and `reorder_blocks_rpo`), which [`run_opt_loop_and_late_passes_with_loops`] reads to leave the
 /// function unchanged. No [`SimplifyError`] kind these passes return means "not applicable":
 /// read 2026-11-27, every `SimplifyError::Refused` they raise is either a bug of the pass (an
 /// unmapped operand, an edge to a removed block, edges a walk did not see, a reduction op the
@@ -1019,94 +1019,8 @@ fn run_post_fixpoint_thread_cleanup<'a>(
     Ok(())
 }
 
-/// Fast `O(V + E)` iterative 3-color DFS check for any CFG cycle reachable from entry block `0`.
-/// Used when `AegraphStats::loops.natural_loops` is unavailable (e.g. `aegraph` was skipped or
-/// `run_opt_loop_and_late_passes` was called directly in tests).
-#[cfg(test)]
-fn has_cfg_cycle(view: blaze_lir::View<'_>, alloc: Alloc<'_>) -> bool {
-    let blocks = view.blocks();
-    if blocks == 0 {
-        return false;
-    }
-    if blocks == 1 {
-        let mut self_loop = false;
-        blaze_lir::cfg::for_each_succ(&view, 0, |s| {
-            if s == 0 {
-                self_loop = true;
-            }
-        });
-        return self_loop;
-    }
-    // 0 = unvisited, 1 = on active DFS stack (gray), 2 = finished (black).
-    let mut state: blaze_own::Vec<u8, Alloc<'_>> = blaze_own::Vec::from_elem_in(0u8, blocks, alloc);
-    let mut stack: blaze_own::Vec<(u32, bool), Alloc<'_>> =
-        blaze_own::Vec::with_capacity_in(blocks, alloc);
-    stack.push((0, false));
-    while let Some((b, leaving)) = stack.pop() {
-        let Ok(bi) = usize::try_from(b) else {
-            continue;
-        };
-        if leaving {
-            if let Some(slot) = state.get_mut(bi) {
-                *slot = 2;
-            }
-            continue;
-        }
-        if state.get(bi).copied().unwrap_or(2) != 0 {
-            continue;
-        }
-        if let Some(slot) = state.get_mut(bi) {
-            *slot = 1;
-        }
-        stack.push((b, true));
-        let mut found_cycle = false;
-        blaze_lir::cfg::for_each_succ(&view, b, |s| {
-            if found_cycle {
-                return;
-            }
-            if let Ok(si) = usize::try_from(s)
-                && si < blocks
-            {
-                match state.get(si).copied().unwrap_or(2) {
-                    1 => found_cycle = true,
-                    0 => stack.push((s, false)),
-                    _ => {}
-                }
-            }
-        });
-        if found_cycle {
-            return true;
-        }
-    }
-    false
-}
-
-/// Shared Stage 1a–1g loop, vectorization, dispatch tail-duplication, superoptimization,
-/// scheduling, and hot/cold partitioning stack used by unit tests.
-#[cfg(test)]
-fn run_opt_loop_and_late_passes<'a>(
-    st: &mut Staged<'_, 'a>,
-    machine: Machine,
-    reg_budget: RegBudget,
-    auto_vectorize: bool,
-    superopt: Option<SuperoptOpts>,
-    alloc: Alloc<'a>,
-) -> Result<(), MidendError> {
-    let has_loops = has_cfg_cycle(st.view(), alloc);
-    run_opt_loop_and_late_passes_with_loops(
-        st,
-        machine,
-        reg_budget,
-        auto_vectorize,
-        superopt,
-        has_loops,
-        None,
-        alloc,
-    )
-}
-
 /// Inner Stage 1a–1g pipeline with explicit `has_loops` (threaded from
-/// `AegraphStats::loops.natural_loops > 0` or `has_cfg_cycle`). When `!has_loops`, short-circuits
+/// `AegraphStats::natural_loops > 0`). When `!has_loops`, short-circuits
 /// all 15 loop-only passes, the redundant post-loop BCE pass, and both 1024-enode e-graph /
 /// superopt passes while keeping all straight-line passes intact.
 #[expect(clippy::too_many_arguments, reason = "internal mid-end stage helper threading explicit loop and BPG2 state")]
@@ -1286,7 +1200,7 @@ fn run_opt_loop_and_late_passes_with_loops<'a>(
         gemm_ir_changed = true;
         let out = st.ran(
             MidendPass::OptOptimizeFixpoint,
-            aegraph::aegraph_optimize(st.view(), aegraph::AegraphOpts::new(reg_budget.hardware_fma), alloc),
+            aegraph_optimize(st.view(), AegraphOpts::new(reg_budget.hardware_fma), alloc),
         )?;
         if out.stats.any_change() || st.plants(MidendPass::OptOptimizeFixpoint) {
             st.take(MidendPass::OptOptimizeFixpoint, out.func)?;
@@ -1407,7 +1321,7 @@ fn run_opt_loop_and_late_passes_with_loops<'a>(
             if did_vectorize || did_gemm || did_simd_idiom {
                 let out = st.ran(
                     MidendPass::OptOptimizeFixpoint,
-                    aegraph::aegraph_optimize(st.view(), aegraph::AegraphOpts::new(reg_budget.hardware_fma), alloc),
+                    aegraph_optimize(st.view(), AegraphOpts::new(reg_budget.hardware_fma), alloc),
                 )?;
                 if out.stats.any_change() || st.plants(MidendPass::OptOptimizeFixpoint) {
                     st.take(MidendPass::OptOptimizeFixpoint, out.func)?;
@@ -1703,7 +1617,7 @@ pub(crate) fn optimize_midopt_midend_with_verify<'i, 'a>(
     st.counters.aegraph_runs = st.counters.aegraph_runs.saturating_add(1);
     let aegraph_out = st.ran(
         MidendPass::OptOptimizeFixpoint,
-        aegraph::aegraph_optimize(st.view(), aegraph::AegraphOpts::new(reg_budget.hardware_fma), alloc),
+        aegraph_optimize(st.view(), AegraphOpts::new(reg_budget.hardware_fma), alloc),
     )?;
     let has_loops = aegraph_out.stats.natural_loops > 0;
     if !views_equal(aegraph_out.func.view(), st.view()) || st.plants(MidendPass::OptOptimizeFixpoint) {
@@ -1735,8 +1649,8 @@ pub(crate) fn optimize_midopt_midend_with_verify<'i, 'a>(
     Ok(st)
 }
 
-/// Canonical opt mid-end optimization stack shared by single-function `Optimizer::emit`,
-/// `emit_opt_record_measured`, and whole-program `compile_module_a64`.
+/// Canonical opt mid-end optimization stack shared by single-function `Optimizer::emit` and
+/// `emit_opt_record_measured`.
 #[expect(clippy::too_many_arguments, reason = "canonical mid-end entry point threading machine, passes, plant, and allocator")]
 pub(crate) fn optimize_opt_midend<'i, 'a>(
     input: Verified<'i>,
@@ -1948,7 +1862,7 @@ fn optimize_opt_midend_inner<'i, 'a>(
     st.counters.aegraph_runs = st.counters.aegraph_runs.saturating_add(1);
     let aegraph_out = st.ran(
         MidendPass::OptOptimizeFixpoint,
-        aegraph::aegraph_optimize(st.view(), aegraph::AegraphOpts::new(reg_budget.hardware_fma), alloc),
+        aegraph_optimize(st.view(), AegraphOpts::new(reg_budget.hardware_fma), alloc),
     )?;
     let has_loops = aegraph_out.stats.natural_loops > 0;
     if !views_equal(aegraph_out.func.view(), st.view()) || st.plants(MidendPass::OptOptimizeFixpoint) {
@@ -2305,7 +2219,7 @@ fn is_safe_for_cold_preserve_all(view: blaze_lir::View<'_>) -> bool {
 /// ([`OptRecordAbiOpts::callee_clobbers`], misel's `MIseOpts::call_clobbers`): the C ABI's.
 ///
 /// Not a guess that such a callee speaks the C ABI. A summary exists only for a callee already
-/// emitted (bottom-up, lower SCCs first: blaze-ladder `run/export_lto_all.rs`, `module.rs`), so a
+/// emitted (bottom-up, lower SCCs first: blaze-ladder `run/export_lto_all.rs`), so a
 /// callee in the caller's own SCC (recursion) has none whatever its convention, `InternalFast`
 /// included; refusing those would refuse every recursive `InternalFast` function. The C set is
 /// instead an upper bound on what a callee of ANY convention blaze assigns ([`abi::CallConvKind`])
@@ -2527,7 +2441,6 @@ fn selector_refused(selector: Selector, checked: Option<View<'_>>, error: TierEr
             RecordEmitError::Emit(EmitError::Selector { selector, inst, op, error })
         }
         TierError::Machine { .. }
-        | TierError::Table { .. }
         | TierError::TooLarge { .. }
         | TierError::Record { .. }
         | TierError::Pass { .. }

@@ -1174,3 +1174,71 @@ fn hash_ast_region_key<A: Allocator + Copy>(
     }
     ItemKey(u128::from(lo.finish()) | (u128::from(hi.finish()) << 64))
 }
+
+/// Returns a per-`ExprId` mask (`1` = inside outlined monomorphic `kind`, `0` = outside) so
+/// `Walk::scan_flags_in` scans only the concrete expressions reachable in `kind` and never tries
+/// to ground generic prefix expressions with empty `subst.args`.
+pub(super) fn region_expr_mask<A: Allocator + Copy>(
+    body: &BodyView<'_>,
+    kind: MonoRegionKind,
+    alloc: A,
+) -> Vec<u8, A> {
+    let n = body.exprs.len();
+    let mut mask: Vec<u8, A> = Vec::with_capacity_in(n, alloc);
+    mask.resize(n, 0);
+    let mut stack: Vec<ExprId, A> = Vec::new_in(alloc);
+    let mut children: Vec<ExprId, A> = Vec::new_in(alloc);
+
+    match kind {
+        MonoRegionKind::BlockSuffix { block, split_stmt } => {
+            if block.ix() < n {
+                mask[block.ix()] = 1;
+                if let Expr::Block { stmts, tail, .. } = body.exprs[block.ix()] {
+                    if let Some(list) = body.stmt_lists.get(stmts.range())
+                        && let Some(suffix) = list.get(split_stmt..)
+                    {
+                        for &sid in suffix {
+                            if let Some(&st) = body.stmts.get(sid.ix()) {
+                                match st {
+                                    Stmt::Let { init, else_, .. } => {
+                                        if let Some(i) = init {
+                                            stack.push(i);
+                                        }
+                                        if let Some(el) = else_ {
+                                            stack.push(el);
+                                        }
+                                    }
+                                    Stmt::Expr { expr, .. } => stack.push(expr),
+                                    Stmt::Item => {}
+                                }
+                            }
+                        }
+                    }
+                    if let Some(t) = tail {
+                        stack.push(t);
+                    }
+                }
+            }
+        }
+        MonoRegionKind::ColdExpr { expr } => {
+            stack.push(expr);
+        }
+    }
+
+    while let Some(e) = stack.pop() {
+        let ix = e.ix();
+        if ix >= n || mask[ix] != 0 {
+            continue;
+        }
+        mask[ix] = 1;
+        children.clear();
+        collect_expr_children(body, e, &mut children);
+        for &c in children.iter() {
+            if c.ix() < n && mask[c.ix()] == 0 {
+                stack.push(c);
+            }
+        }
+    }
+
+    mask
+}

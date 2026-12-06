@@ -58,7 +58,7 @@ impl Tier for Record {
     }
 
     fn run(&self, view: View<'_>, args: &[Val]) -> Result<Outcome<TestHeap>, String> {
-        let bytes = persist::to_bytes(&view);
+        let bytes = persist::to_bytes_in(&view, TestHeap);
         let aligned = Aligned::copy_from(&bytes);
         let read = persist::read(&aligned).map_err(|why| format!("{why:?}"))?;
         evaluated(read, args)

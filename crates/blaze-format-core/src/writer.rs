@@ -13,9 +13,8 @@
 //! [`AlignedIn::copy_from`], in the allocator it is handed. The read side ([`Persist::read`],
 //! [`read_verified`]) allocates nothing: a value is read in place, borrowing its buffer.
 //!
-//! The two items under `alloc` that name `Global` ([`Writer::on_the_global_heap_until_ported`]
-//! and [`Aligned`]) exist only for callers not yet ported; each is deprecated in its doc and
-//! names what replaces it.
+//! The item under `alloc` that names `Global` ([`Aligned`]) exists only for callers not yet
+//! ported; it is deprecated in its doc and names [`AlignedIn`] as what replaces it.
 #![blaze::sans_io]
 
 use core::alloc::Allocator;
@@ -152,18 +151,6 @@ pub struct WriterOpts<P> {
 fn align_up(at: usize, align: usize) -> usize {
     assert!(align <= ALIGN, "a record aligned to more than {ALIGN} bytes");
     at.next_multiple_of(align)
-}
-
-/// DEPRECATED: a writer on the global heap, for the callers that had no allocator in scope when
-/// `Writer`'s `Global` default was removed (D170 C1): left in blaze-keyed (src/record.rs, six
-/// writers) and blaze-lir (src/persist.rs, `to_bytes`), each listed in tools/switches.txt; no new
-/// caller may use it. The replacement is
-/// [`Writer::new`] with the caller's allocator.
-#[cfg(feature = "alloc")]
-impl Writer<Global> {
-    pub fn on_the_global_heap_until_ported(schema: SchemaHash) -> Writer<Global> {
-        Writer::new(WriterOpts { schema, alloc: Global, capacity: None })
-    }
 }
 
 impl<P: WriterIn> Writer<P> {

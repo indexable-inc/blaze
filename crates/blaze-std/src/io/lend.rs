@@ -137,7 +137,7 @@ impl LentDriver {
         out.append(&mut self.refused);
         #[cfg(test)]
         if self.plant == LendPlant::ReturnsOthers {
-            let mut world = self.io.world().lock();
+            let mut world = self.io.lock_urgent();
             for completion in world.got.drain(..) {
                 let tag = self.flight.iter().find(|(world_tag, _)| *world_tag == completion.tag).map_or(completion.tag, |(_, own)| *own);
                 self.flight.retain(|(world_tag, _)| *world_tag != completion.tag);

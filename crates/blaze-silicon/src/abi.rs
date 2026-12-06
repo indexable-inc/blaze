@@ -19,8 +19,6 @@
 //!   zero-allocation encoder unifying compute `dispatch`, `draw_indirect`, `kick_meshlets`,
 //!   split timeline signals, and TDR-safe bounded `spawn_wave`.
 
-use core::error::Error;
-use core::fmt;
 use core::hash::{Hash, Hasher};
 use core::marker::PhantomData;
 use core::mem::{align_of, size_of};
@@ -160,6 +158,7 @@ impl GpuAddr {
 ///
 /// `RootPtr` has the exact layout and size of a single `u64` (zero runtime overhead).
 #[repr(transparent)]
+#[derive(Debug)]
 pub struct RootPtr<'frame, T: Pod> {
     addr: GpuAddr,
     _marker: PhantomData<&'frame T>,
@@ -215,12 +214,6 @@ impl<'frame, T: Pod> Hash for RootPtr<'frame, T> {
     }
 }
 
-impl<'frame, T: Pod> fmt::Debug for RootPtr<'frame, T> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_tuple("RootPtr").field(&self.addr).finish()
-    }
-}
-
 /// Errors returned by [`GpuFrameAlloc`].
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum FrameAllocError {
@@ -234,27 +227,17 @@ pub enum FrameAllocError {
     AddressOverflow,
 }
 
-impl fmt::Display for FrameAllocError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+impl FrameAllocError {
+    /// Static diagnostic label without `core::fmt`.
+    pub const fn describe(&self) -> &'static str {
         match *self {
-            Self::InvalidAlignment { align } => {
-                write!(f, "invalid GPU frame alignment {align} (must be a power of two)")
-            }
-            Self::SizeMismatch { expected, actual } => {
-                write!(f, "GPU root byte length mismatch: expected {expected} bytes, got {actual}")
-            }
-            Self::OutOfMemory { requested, available } => {
-                write!(
-                    f,
-                    "GPU frame allocator out of memory: requested {requested} bytes, only {available} available"
-                )
-            }
-            Self::AddressOverflow => write!(f, "GPU virtual address overflowed 64-bit space"),
+            Self::InvalidAlignment { .. } => "invalid GPU frame alignment (must be a power of two)",
+            Self::SizeMismatch { .. } => "GPU root byte length mismatch",
+            Self::OutOfMemory { .. } => "GPU frame allocator out of memory",
+            Self::AddressOverflow => "GPU virtual address overflowed 64-bit space",
         }
     }
 }
-
-impl Error for FrameAllocError {}
 
 /// Deterministic per-frame bump allocator over caller-owned memory paired with its GPU base
 /// virtual address.
@@ -262,7 +245,6 @@ impl Error for FrameAllocError {}
 /// Every allocation returns a [`RootPtr`] tied to `'frame`. Memory is reclaimed as a
 /// whole when the allocator (and every [`RootPtr`] referencing `'frame`) goes out of scope at
 /// frame end — zero heap allocations, zero per-object frees.
-#[derive(Debug)]
 pub struct GpuFrameAlloc<'frame> {
     storage: &'frame mut [u8],
     base_gpu_addr: GpuAddr,
@@ -306,7 +288,10 @@ impl<'frame> GpuFrameAlloc<'frame> {
     /// Slice of all bytes written so far in this frame.
     #[inline]
     pub fn written_bytes(&self) -> &[u8] {
-        &self.storage[..self.cursor]
+        match self.storage.get(..self.cursor) {
+            Some(s) => s,
+            None => self.storage,
+        }
     }
 
     /// Bump-allocates a [`Pod`] root struct from its raw bytes at the requested power-of-two
@@ -329,11 +314,15 @@ impl<'frame> GpuFrameAlloc<'frame> {
         }
 
         let effective_align = align.max(align_of::<T>());
+        let cursor_u64 =
+            u64::try_from(self.cursor).map_err(|_| FrameAllocError::AddressOverflow)?;
+        let align_u64 =
+            u64::try_from(effective_align).map_err(|_| FrameAllocError::AddressOverflow)?;
         let cur_gpu = self
             .base_gpu_addr
-            .checked_add(self.cursor as u64)
+            .checked_add(cursor_u64)
             .ok_or(FrameAllocError::AddressOverflow)?;
-        let mask = (effective_align as u64) - 1;
+        let mask = align_u64 - 1;
         let aligned_gpu = cur_gpu
             .0
             .checked_add(mask)
@@ -356,10 +345,16 @@ impl<'frame> GpuFrameAlloc<'frame> {
         }
 
         let start = self.cursor + pad;
-        if pad > 0 {
-            self.storage[self.cursor..start].fill(0);
+        if pad > 0
+            && let Some(pad_slice) = self.storage.get_mut(self.cursor..start)
+        {
+            pad_slice.fill(0);
         }
-        self.storage[start..end].copy_from_slice(value_bytes);
+        let dst = self
+            .storage
+            .get_mut(start..end)
+            .ok_or(FrameAllocError::OutOfMemory { requested: total, available })?;
+        dst.copy_from_slice(value_bytes);
         self.cursor = end;
 
         Ok(RootPtr::from_addr(GpuAddr(aligned_gpu)))
@@ -424,13 +419,10 @@ impl TexId {
 
     /// Advances this index by `delta` slots (e.g. `tex_base.offset(0/1/2)`).
     ///
-    /// Panics if `self.0 + delta` overflows `u32`.
+    /// Wraps/traps on overflow in debug builds; prefer [`Self::checked_offset`] for fallible sums.
     #[inline]
     pub const fn offset(self, delta: u32) -> Self {
-        match self.0.checked_add(delta) {
-            Some(v) => Self(v),
-            None => panic!("TexId::offset overflowed u32"),
-        }
+        Self(self.0 + delta)
     }
 }
 
@@ -444,6 +436,7 @@ const _: () = assert!(size_of::<TexDesc256>() == 32 && align_of::<TexDesc256>() 
 impl TexDesc256 {
     /// Byte stride of one descriptor in the GPU heap.
     pub const SIZE: usize = 32;
+    const SIZE_U64: u64 = 32;
 
     /// All-zero descriptor blob.
     pub const ZERO: Self = Self([0u8; 32]);
@@ -468,26 +461,21 @@ pub struct HeapOutOfBounds {
     pub capacity: usize,
 }
 
-impl fmt::Display for HeapOutOfBounds {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(
-            f,
-            "descriptor heap index {} out of bounds for capacity {}",
-            self.id.0, self.capacity
-        )
-    }
-}
-
-impl Error for HeapOutOfBounds {}
-
 /// Pure-memory bindless texture descriptor heap over caller-owned 256-bit slots.
 ///
 /// Every slot `id` resides at `gpu_base + id.0 * 32` with uniform stride and zero driver
 /// indirection tables.
-#[derive(Debug)]
 pub struct DescriptorHeap<'a> {
     slots: &'a mut [TexDesc256],
     gpu_base: GpuAddr,
+}
+
+#[inline]
+fn u32_to_usize(v: u32) -> usize {
+    let [b0, b1, b2, b3] = v.to_le_bytes();
+    let lo = usize::from(u16::from_le_bytes([b0, b1]));
+    let hi = usize::from(u16::from_le_bytes([b2, b3]));
+    lo | (hi << 16)
 }
 
 impl<'a> DescriptorHeap<'a> {
@@ -512,28 +500,27 @@ impl<'a> DescriptorHeap<'a> {
     /// Writes a 256-bit descriptor into slot `id`.
     #[inline]
     pub fn write(&mut self, id: TexId, desc: TexDesc256) -> Result<(), HeapOutOfBounds> {
-        let idx = id.0 as usize;
-        if idx >= self.slots.len() {
-            return Err(HeapOutOfBounds { id, capacity: self.slots.len() });
-        }
-        self.slots[idx] = desc;
+        let capacity = self.slots.len();
+        let idx = u32_to_usize(id.0);
+        let slot = self.slots.get_mut(idx).ok_or(HeapOutOfBounds { id, capacity })?;
+        *slot = desc;
         Ok(())
     }
 
     /// Reads the descriptor stored at slot `id`, or `None` if out of bounds.
     #[inline]
     pub fn read(&self, id: TexId) -> Option<&TexDesc256> {
-        self.slots.get(id.0 as usize)
+        self.slots.get(u32_to_usize(id.0))
     }
 
     /// Computes the GPU virtual address of slot `id` (`gpu_base + id * 32`), or `None` if out
     /// of bounds or on 64-bit address overflow.
     #[inline]
     pub fn gpu_addr_of(&self, id: TexId) -> Option<GpuAddr> {
-        if (id.0 as usize) >= self.slots.len() {
+        if u32_to_usize(id.0) >= self.slots.len() {
             return None;
         }
-        let byte_offset = (id.0 as u64).checked_mul(TexDesc256::SIZE as u64)?;
+        let byte_offset = u64::from(id.0).checked_mul(TexDesc256::SIZE_U64)?;
         self.gpu_base.checked_add(byte_offset)
     }
 
@@ -792,7 +779,7 @@ impl TimelineSignal {
 }
 
 /// Memory hazard domain written by a GPU stage, tracked by [`HazardTracker`].
-#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(Copy, Clone, PartialEq, Eq, Hash)]
 pub enum StageWriteKind {
     /// Coherent buffer/storage write (LLC-coherent: requires [`HazardFlags::NONE`]).
     ComputeBuffer,
@@ -807,19 +794,6 @@ pub enum StageWriteKind {
 }
 
 impl StageWriteKind {
-    const COUNT: usize = 5;
-
-    #[inline]
-    const fn slot(self) -> usize {
-        match self {
-            Self::ComputeBuffer => 0,
-            Self::IndirectArgs => 1,
-            Self::DescriptorHeap => 2,
-            Self::ColorTarget => 3,
-            Self::DepthTarget => 4,
-        }
-    }
-
     #[inline]
     const fn read_hazard(self) -> HazardFlags {
         match self {
@@ -833,7 +807,7 @@ impl StageWriteKind {
 }
 
 /// Memory hazard domain read by a consuming GPU stage or host CPU.
-#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(Copy, Clone, PartialEq, Eq, Hash)]
 pub enum StageReadKind {
     /// Coherent buffer/storage read (LLC-coherent: zero cache flush).
     ComputeBuffer,
@@ -857,48 +831,72 @@ pub enum StageReadKind {
 /// - Compute → descriptor read emits `HazardFlags::DESCRIPTOR`.
 /// - Color output → fragment sampling emits `COLOR_OUT -> FRAGMENT` with `HazardFlags::COLOR_CACHE`,
 ///   leaving `VERTEX` unblocked for mobile tile overlap.
-#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Copy, Clone, Default, PartialEq, Eq)]
 pub struct HazardTracker {
-    pending_writers: [StageFlags; StageWriteKind::COUNT],
+    compute_buffer: StageFlags,
+    indirect_args: StageFlags,
+    descriptor_heap: StageFlags,
+    color_target: StageFlags,
+    depth_target: StageFlags,
 }
 
 impl HazardTracker {
     /// Creates an empty tracker with no pending writes.
     #[inline]
     pub const fn new() -> Self {
-        Self { pending_writers: [StageFlags::NONE; StageWriteKind::COUNT] }
+        Self {
+            compute_buffer: StageFlags::NONE,
+            indirect_args: StageFlags::NONE,
+            descriptor_heap: StageFlags::NONE,
+            color_target: StageFlags::NONE,
+            depth_target: StageFlags::NONE,
+        }
     }
 
     /// Clears all tracked pending writes.
     #[inline]
     pub fn clear(&mut self) {
-        self.pending_writers = [StageFlags::NONE; StageWriteKind::COUNT];
+        *self = Self::new();
     }
 
     /// Returns the pending writer stages for `kind`.
     #[inline]
     pub const fn pending_for(&self, kind: StageWriteKind) -> StageFlags {
-        self.pending_writers[kind.slot()]
+        match kind {
+            StageWriteKind::ComputeBuffer => self.compute_buffer,
+            StageWriteKind::IndirectArgs => self.indirect_args,
+            StageWriteKind::DescriptorHeap => self.descriptor_heap,
+            StageWriteKind::ColorTarget => self.color_target,
+            StageWriteKind::DepthTarget => self.depth_target,
+        }
+    }
+
+    #[inline]
+    fn slot_mut(&mut self, kind: StageWriteKind) -> &mut StageFlags {
+        match kind {
+            StageWriteKind::ComputeBuffer => &mut self.compute_buffer,
+            StageWriteKind::IndirectArgs => &mut self.indirect_args,
+            StageWriteKind::DescriptorHeap => &mut self.descriptor_heap,
+            StageWriteKind::ColorTarget => &mut self.color_target,
+            StageWriteKind::DepthTarget => &mut self.depth_target,
+        }
     }
 
     /// Returns `true` if any hazard domain has unsynchronized pending writes.
     #[inline]
     pub const fn has_pending(&self) -> bool {
-        let mut i = 0;
-        while i < StageWriteKind::COUNT {
-            if !self.pending_writers[i].is_empty() {
-                return true;
-            }
-            i += 1;
-        }
-        false
+        !self.compute_buffer.is_empty()
+            || !self.indirect_args.is_empty()
+            || !self.descriptor_heap.is_empty()
+            || !self.color_target.is_empty()
+            || !self.depth_target.is_empty()
     }
 
     /// Records that `stage` wrote to the memory domain `kind`.
     #[inline]
     pub fn record_write(&mut self, stage: StageFlags, kind: StageWriteKind) {
         if !stage.is_empty() {
-            self.pending_writers[kind.slot()] |= stage;
+            *self.slot_mut(kind) |= stage;
         }
     }
 
@@ -955,7 +953,7 @@ impl HazardTracker {
                         StageWriteKind::DepthTarget,
                     ];
                     for kind in all_kinds {
-                        let writers = self.pending_writers[kind.slot()];
+                        let writers = self.pending_for(kind);
                         if !writers.is_empty() {
                             before |= writers;
                             if matches!(
@@ -964,7 +962,7 @@ impl HazardTracker {
                             ) {
                                 hazards |= kind.read_hazard();
                             }
-                            self.pending_writers[kind.slot()] = StageFlags::NONE;
+                            *self.slot_mut(kind) = StageFlags::NONE;
                             any_host = true;
                         }
                     }
@@ -996,8 +994,8 @@ impl HazardTracker {
         ];
         for kind in all_kinds {
             if barrier.hazards.contains(kind.read_hazard()) {
-                let slot = kind.slot();
-                self.pending_writers[slot] = self.pending_writers[slot].difference(barrier.before);
+                let slot = self.slot_mut(kind);
+                *slot = slot.difference(barrier.before);
             }
         }
     }
@@ -1009,12 +1007,11 @@ impl HazardTracker {
         before: &mut StageFlags,
         hazards: &mut HazardFlags,
     ) {
-        let slot = kind.slot();
-        let writers = self.pending_writers[slot];
+        let writers = self.pending_for(kind);
         if !writers.is_empty() {
             *before |= writers;
             *hazards |= kind.read_hazard();
-            self.pending_writers[slot] = StageFlags::NONE;
+            *self.slot_mut(kind) = StageFlags::NONE;
         }
     }
 }
@@ -1361,7 +1358,7 @@ impl Default for DynamicDrawState {
 ///
 /// Calling [`RasterState::pipeline_key`] hashes **only** `shader_hash` and `raster`, proving
 /// that changing `depth_stencil`, `blend`, or `dynamic` never alters the compiled PSO key.
-#[derive(Copy, Clone, Debug, PartialEq)]
+#[derive(Copy, Clone, PartialEq)]
 pub struct RasterState {
     pub shader_hash: u64,
     pub raster: ThinRasterDesc,
@@ -1392,18 +1389,28 @@ const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
 
 #[inline]
 const fn fnv_byte(hash: u64, byte: u8) -> u64 {
-    (hash ^ (byte as u64)).wrapping_mul(FNV_PRIME)
+    (hash ^ u64::from_le_bytes([byte, 0, 0, 0, 0, 0, 0, 0])).wrapping_mul(FNV_PRIME)
 }
 
 #[inline]
-const fn fnv_u64(mut hash: u64, value: u64) -> u64 {
-    let bytes = value.to_le_bytes();
-    let mut i = 0;
-    while i < 8 {
-        hash = fnv_byte(hash, bytes[i]);
-        i += 1;
+const fn fnv_u64(hash: u64, value: u64) -> u64 {
+    let [b0, b1, b2, b3, b4, b5, b6, b7] = value.to_le_bytes();
+    let h = fnv_byte(hash, b0);
+    let h = fnv_byte(h, b1);
+    let h = fnv_byte(h, b2);
+    let h = fnv_byte(h, b3);
+    let h = fnv_byte(h, b4);
+    let h = fnv_byte(h, b5);
+    let h = fnv_byte(h, b6);
+    fnv_byte(h, b7)
+}
+
+#[inline]
+const fn hash_opt_color(hash: u64, color: Option<PixelFormat>) -> u64 {
+    match color {
+        Some(pf) => fnv_byte(fnv_byte(hash, 1), pf.tag()),
+        None => fnv_byte(fnv_byte(hash, 0), 0),
     }
-    hash
 }
 
 #[inline]
@@ -1428,24 +1435,30 @@ impl PipelineKey {
         h = fnv_u64(h, shader_hash);
         h = fnv_byte(h, raster.color_count);
 
-        let active = if (raster.color_count as usize) < MAX_COLOR_ATTACHMENTS {
-            raster.color_count as usize
-        } else {
-            MAX_COLOR_ATTACHMENTS
-        };
-        let mut i = 0;
-        while i < active {
-            match raster.color_formats[i] {
-                Some(fmt) => {
-                    h = fnv_byte(h, 1);
-                    h = fnv_byte(h, fmt.tag());
-                }
-                None => {
-                    h = fnv_byte(h, 0);
-                    h = fnv_byte(h, 0);
-                }
-            }
-            i += 1;
+        let [c0, c1, c2, c3, c4, c5, c6, c7] = raster.color_formats;
+        if raster.color_count > 0 {
+            h = hash_opt_color(h, c0);
+        }
+        if raster.color_count > 1 {
+            h = hash_opt_color(h, c1);
+        }
+        if raster.color_count > 2 {
+            h = hash_opt_color(h, c2);
+        }
+        if raster.color_count > 3 {
+            h = hash_opt_color(h, c3);
+        }
+        if raster.color_count > 4 {
+            h = hash_opt_color(h, c4);
+        }
+        if raster.color_count > 5 {
+            h = hash_opt_color(h, c5);
+        }
+        if raster.color_count > 6 {
+            h = hash_opt_color(h, c6);
+        }
+        if raster.color_count > 7 {
+            h = hash_opt_color(h, c7);
         }
 
         match raster.depth_format {
@@ -1460,7 +1473,7 @@ impl PipelineKey {
         }
 
         h = fnv_byte(h, raster.msaa_samples);
-        h = fnv_byte(h, raster.alpha_to_coverage as u8);
+        h = fnv_byte(h, if raster.alpha_to_coverage { 1 } else { 0 });
         Self(splitmix64_avalanche(h))
     }
 
@@ -1541,37 +1554,11 @@ pub enum CmdError {
     NullGpuAddr,
 }
 
-impl fmt::Display for CmdError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match *self {
-            Self::BufferFull { capacity } => {
-                write!(f, "unified command buffer full (capacity {capacity})")
-            }
-            Self::WaveBudgetExhausted => {
-                write!(f, "spawn_wave refused: budget_remaining is 0 (bounded to prevent GPU TDR)")
-            }
-            Self::ZeroDispatchGrid { groups } => {
-                write!(f, "dispatch refused: zero workgroup axis in grid {groups:?}")
-            }
-            Self::InvalidMeshletKick { meshlet_count, max_prims } => {
-                write!(
-                    f,
-                    "kick_meshlets refused: meshlet_count ({meshlet_count}) and max_prims ({max_prims}) must be > 0"
-                )
-            }
-            Self::NullGpuAddr => write!(f, "command refused: required GPU address is null"),
-        }
-    }
-}
-
-impl Error for CmdError {}
-
 /// Fixed-capacity, zero-allocation unified kernel command buffer bound to frame lifetime `'frame`.
 ///
 /// Every typed recording method (`dispatch`, `draw_indirect`, `kick_meshlets`, `spawn_wave`)
 /// requires a [`RootPtr`], ensuring at compile time that no root pointer can outlive
 /// the frame bump arena feeding this command buffer.
-#[derive(Debug)]
 pub struct UnifiedCmdBuf<'frame, const MAX_CMDS: usize> {
     cmds: [UnifiedCmd; MAX_CMDS],
     len: usize,
@@ -1624,7 +1611,10 @@ impl<'frame, const MAX_CMDS: usize> UnifiedCmdBuf<'frame, MAX_CMDS> {
     /// Slice of all recorded commands in submission order.
     #[inline]
     pub fn commands(&self) -> &[UnifiedCmd] {
-        &self.cmds[..self.len]
+        match self.cmds.get(..self.len) {
+            Some(s) => s,
+            None => &self.cmds,
+        }
     }
 
     /// Read-only view of the embedded [`HazardTracker`].
@@ -1648,10 +1638,10 @@ impl<'frame, const MAX_CMDS: usize> UnifiedCmdBuf<'frame, MAX_CMDS> {
 
     #[inline]
     fn push(&mut self, cmd: UnifiedCmd) -> Result<(), CmdError> {
-        if self.len >= MAX_CMDS {
+        let Some(slot) = self.cmds.get_mut(self.len) else {
             return Err(CmdError::BufferFull { capacity: MAX_CMDS });
-        }
-        self.cmds[self.len] = cmd;
+        };
+        *slot = cmd;
         self.len += 1;
         Ok(())
     }

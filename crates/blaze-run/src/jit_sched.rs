@@ -35,6 +35,13 @@ use blaze_own::{AVec, Alloc, Vec, VecDeque};
 use crate::first_call::Symbol;
 use crate::{Nanos, SlotId, ThreadId};
 
+/// Maximum 3-bit V8-style OSR urgency (`0..=7`).
+///
+/// An OSR request for a loop at nesting depth `loop_depth` dispatches only when
+/// `osr_urgency > loop_depth`: starting at `urgency = 1` prefers OSR'ing outermost
+/// loops (`loop_depth == 0`) first and escalates to inner loops on subsequent heat ticks.
+pub const OSR_URGENCY_MAX: u8 = 7;
+
 /// Identifies one live child process / JIT run managed by [`JitScheduler`].
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
 pub struct RunId(pub u32);
@@ -290,6 +297,25 @@ pub enum JitEvent {
         ok: bool,
         now: Nanos,
     },
+    /// Request mid-loop OSR compilation for loop `header` (at nesting depth `loop_depth`)
+    /// inside hot `(run, slot, symbol)`. Gated by V8's `osr_urgency > loop_depth` rule so
+    /// outermost loops (`depth == 0`) compile first and inner loops escalate on subsequent ticks.
+    RequestOsr {
+        run: RunId,
+        slot: SlotId,
+        symbol: Symbol,
+        header: u32,
+        loop_depth: u8,
+        now: Nanos,
+    },
+    /// Background OSR loop-entry variant compilation for `(run, symbol, header)` finished.
+    OsrFinished {
+        run: RunId,
+        symbol: Symbol,
+        header: u32,
+        ok: bool,
+        now: Nanos,
+    },
     /// Advances virtual/monotonic clock and enforces `demand_bound` on all waiting threads.
     Tick {
         now: Nanos,
@@ -378,6 +404,20 @@ pub enum JitEffect {
         symbol: Symbol,
         why: TierUpSkipWhy,
     },
+    /// Dispatch mid-loop OSR variant compilation for `(run, slot, symbol, header)`.
+    DispatchOsr {
+        run: RunId,
+        slot: SlotId,
+        symbol: Symbol,
+        header: u32,
+    },
+    /// Deliver the compiled OSR loop-entry variant to the child for `(run, slot, symbol, header)`.
+    EmitOsrReady {
+        run: RunId,
+        slot: SlotId,
+        symbol: Symbol,
+        header: u32,
+    },
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -457,6 +497,34 @@ struct TierUpEntry {
     status: TierUpStatus,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
+struct OsrJobKey {
+    run: RunId,
+    symbol: Symbol,
+    header: u32,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum OsrJobStatus {
+    InFlight,
+    Ready,
+    Failed,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct OsrJobEntry {
+    slot: SlotId,
+    status: OsrJobStatus,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct DeferredOsr {
+    key: OsrJobKey,
+    slot: SlotId,
+    loop_depth: u8,
+    seq: u64,
+}
+
 /// Sans-IO multi-threaded tiered JIT scheduler. See module documentation.
 pub struct JitScheduler<'a> {
     config: JitConfig,
@@ -474,6 +542,10 @@ pub struct JitScheduler<'a> {
     tier_up_jobs: Map<JobKey, TierUpEntry, FixedState, Alloc<'a>>,
     tier_up_queue: AVec<'a, JobKey>,
     tier_up_inflight: usize,
+    osr_urgency: Map<JobKey, u8, FixedState, Alloc<'a>>,
+    osr_jobs: Map<OsrJobKey, OsrJobEntry, FixedState, Alloc<'a>>,
+    osr_deferred: AVec<'a, DeferredOsr>,
+    osr_inflight: usize,
     next_seq: u64,
     last_now: Nanos,
     #[cfg(test)]
@@ -536,6 +608,10 @@ impl<'a> JitScheduler<'a> {
             tier_up_jobs: Map::new(MapOpts { hasher: FixedState, alloc, capacity: None }),
             tier_up_queue: Vec::new_in(alloc),
             tier_up_inflight: 0,
+            osr_urgency: Map::new(MapOpts { hasher: FixedState, alloc, capacity: None }),
+            osr_jobs: Map::new(MapOpts { hasher: FixedState, alloc, capacity: None }),
+            osr_deferred: Vec::new_in(alloc),
+            osr_inflight: 0,
             next_seq: 0,
             last_now: Nanos(0),
             #[cfg(test)]
@@ -543,8 +619,9 @@ impl<'a> JitScheduler<'a> {
         })
     }
 
-    /// Returns `true` whenever any Tier-0 compile or Tier-1 opt tier-up job is queued or running,
-    /// or any blocked demand is active. Drivers use this to select `ACTIVE_POLL_TICK`.
+    /// Returns `true` whenever any Tier-0 compile, Tier-1 opt tier-up, or OSR job is queued,
+    /// deferred, or running, or any blocked demand is active. Drivers use this to select
+    /// `ACTIVE_POLL_TICK`.
     pub fn has_inflight(&self) -> bool {
         self.busy_demand_count > 0
             || self.busy_spec_count > 0
@@ -552,6 +629,18 @@ impl<'a> JitScheduler<'a> {
             || !self.spec_queue.is_empty()
             || !self.blocked.is_empty()
             || self.tier_up_inflight > 0
+            || self.osr_inflight > 0
+            || !self.osr_deferred.is_empty()
+    }
+
+    /// Current 3-bit V8-style OSR urgency (`0..=OSR_URGENCY_MAX`) for `(run, symbol)`.
+    pub fn osr_urgency(&self, run: RunId, symbol: Symbol) -> u8 {
+        self.osr_urgency.get(&JobKey { run, symbol }).copied().unwrap_or(0)
+    }
+
+    /// Current number of in-flight mid-loop OSR compilations.
+    pub fn osr_inflight(&self) -> usize {
+        self.osr_inflight
     }
 
     /// Returns `true` if `(run, symbol)` is currently tracked in the Tier-0 pool or blocked table.
@@ -680,6 +769,14 @@ impl<'a> JitScheduler<'a> {
             JitEvent::TierUpFinished { worker, run, symbol, ok, now } => {
                 self.observe_now(now);
                 self.on_tier_up_finished(worker, JobKey { run, symbol }, ok, out)?;
+            }
+            JitEvent::RequestOsr { run, slot, symbol, header, loop_depth, now } => {
+                self.observe_now(now);
+                self.on_request_osr(JobKey { run, symbol }, slot, header, loop_depth, out);
+            }
+            JitEvent::OsrFinished { run, symbol, header, ok, now } => {
+                self.observe_now(now);
+                self.on_osr_finished(OsrJobKey { run, symbol, header }, ok, out);
             }
             JitEvent::Tick { now } => {
                 self.observe_now(now);
@@ -1399,6 +1496,148 @@ impl<'a> JitScheduler<'a> {
         Ok(())
     }
 
+    fn on_request_osr(
+        &mut self,
+        job_key: JobKey,
+        slot: SlotId,
+        header: u32,
+        loop_depth: u8,
+        out: &mut AVec<'_, JitEffect>,
+    ) {
+        let osr_key = OsrJobKey { run: job_key.run, symbol: job_key.symbol, header };
+        if self.osr_jobs.contains_key(&osr_key) {
+            return;
+        }
+
+        // V8's 3-bit `osr_urgency` (`0..=7`): first hot loop sets urgency = 1 so outermost
+        // loops (`loop_depth == 0`) trigger immediately (`1 > 0`) while inner loops
+        // (`loop_depth >= 1`) defer. A repeat request for an already-deferred loop escalates
+        // urgency by +1 (clamped to `OSR_URGENCY_MAX`).
+        let existing_deferred = self.osr_deferred.iter().position(|d| d.key == osr_key);
+        let urgency = match self.osr_urgency.get_mut(&job_key) {
+            Some(u) => {
+                if existing_deferred.is_some() && *u < OSR_URGENCY_MAX {
+                    *u += 1;
+                }
+                *u
+            }
+            None => {
+                self.osr_urgency.insert(job_key, 1);
+                1
+            }
+        };
+
+        if urgency > loop_depth {
+            if let Some(pos) = existing_deferred {
+                self.osr_deferred.remove_swap(pos);
+            }
+            self.dispatch_osr_job(osr_key, slot, out);
+        } else if let Some(pos) = existing_deferred {
+            let entry = &mut self.osr_deferred[pos];
+            entry.slot = slot;
+            if loop_depth < entry.loop_depth {
+                entry.loop_depth = loop_depth;
+            }
+        } else {
+            let max_deferred = self.config.max_tier_up_inflight.max(16);
+            if self.osr_deferred.len() < max_deferred {
+                let seq = self.alloc_seq();
+                self.osr_deferred.push(DeferredOsr { key: osr_key, slot, loop_depth, seq });
+            }
+        }
+
+        // If urgency escalated, dispatch any newly eligible deferred loops outermost-first.
+        if existing_deferred.is_some() {
+            self.dispatch_eligible_osr_for(job_key, out);
+        }
+    }
+
+    fn dispatch_osr_job(&mut self, osr_key: OsrJobKey, slot: SlotId, out: &mut AVec<'_, JitEffect>) {
+        if self.osr_jobs.contains_key(&osr_key) {
+            return;
+        }
+        self.osr_jobs.insert(osr_key, OsrJobEntry { slot, status: OsrJobStatus::InFlight });
+        self.osr_inflight += 1;
+        out.push(JitEffect::DispatchOsr {
+            run: osr_key.run,
+            slot,
+            symbol: osr_key.symbol,
+            header: osr_key.header,
+        });
+    }
+
+    fn dispatch_eligible_osr_for(&mut self, job_key: JobKey, out: &mut AVec<'_, JitEffect>) {
+        let urgency = self.osr_urgency.get(&job_key).copied().unwrap_or(0);
+        loop {
+            let mut best_idx: Option<usize> = None;
+            let mut best_depth = u8::MAX;
+            let mut best_seq = u64::MAX;
+            for (idx, d) in self.osr_deferred.iter().enumerate() {
+                if d.key.run == job_key.run
+                    && d.key.symbol == job_key.symbol
+                    && urgency > d.loop_depth
+                    && (best_idx.is_none()
+                        || d.loop_depth < best_depth
+                        || (d.loop_depth == best_depth && d.seq < best_seq))
+                {
+                    best_idx = Some(idx);
+                    best_depth = d.loop_depth;
+                    best_seq = d.seq;
+                }
+            }
+            let Some(idx) = best_idx else {
+                break;
+            };
+            let chosen = self.osr_deferred.remove_swap(idx);
+            self.dispatch_osr_job(chosen.key, chosen.slot, out);
+        }
+    }
+
+    fn escalate_deferred_osr_on_tick(&mut self, out: &mut AVec<'_, JitEffect>) {
+        if self.osr_deferred.is_empty() {
+            return;
+        }
+        // Collect unique `(run, symbol)` keys that have deferred OSR loops so each hot symbol
+        // escalates by exactly +1 per tick (capped at `OSR_URGENCY_MAX = 7`), then dispatch
+        // newly eligible loops outermost-first (`loop_depth` ascending, `seq` ascending).
+        let mut syms: AVec<'_, JobKey> = Vec::new_in(self.alloc);
+        for d in self.osr_deferred.iter() {
+            let jk = JobKey { run: d.key.run, symbol: d.key.symbol };
+            if !syms.contains(&jk) {
+                syms.push(jk);
+            }
+        }
+        for jk in syms.iter().copied() {
+            if let Some(u) = self.osr_urgency.get_mut(&jk) {
+                if *u < OSR_URGENCY_MAX {
+                    *u += 1;
+                }
+            } else {
+                self.osr_urgency.insert(jk, 1);
+            }
+            self.dispatch_eligible_osr_for(jk, out);
+        }
+    }
+
+    fn on_osr_finished(&mut self, osr_key: OsrJobKey, ok: bool, out: &mut AVec<'_, JitEffect>) {
+        if let Some(entry) = self.osr_jobs.get_mut(&osr_key)
+            && entry.status == OsrJobStatus::InFlight
+        {
+            self.osr_inflight = self.osr_inflight.saturating_sub(1);
+            if ok {
+                entry.status = OsrJobStatus::Ready;
+                out.push(JitEffect::EmitOsrReady {
+                    run: osr_key.run,
+                    slot: entry.slot,
+                    symbol: osr_key.symbol,
+                    header: osr_key.header,
+                });
+            } else {
+                entry.status = OsrJobStatus::Failed;
+            }
+        }
+    }
+
     fn on_tick(&mut self, now: Nanos, out: &mut AVec<'_, JitEffect>) {
         let bound = self.config.demand_bound;
         let mut cancel_queued: AVec<'_, JobKey> = Vec::new_in(self.alloc);
@@ -1479,6 +1718,8 @@ impl<'a> JitScheduler<'a> {
         for key in empty_blocked.iter().copied() {
             self.blocked.remove(&key);
         }
+
+        self.escalate_deferred_osr_on_tick(out);
     }
 
     fn on_run_ended(&mut self, run: RunId, out: &mut AVec<'_, JitEffect>) {
@@ -1561,6 +1802,30 @@ impl<'a> JitScheduler<'a> {
                     });
                 }
             }
+        }
+
+        // Clear OSR urgency, deferred requests, and in-flight/ready entries for `run`.
+        self.osr_deferred.retain(|d| d.key.run != run);
+        let mut dead_urg: AVec<'_, JobKey> = Vec::new_in(self.alloc);
+        for (&key, _) in self.osr_urgency.iter() {
+            if key.run == run {
+                dead_urg.push(key);
+            }
+        }
+        for key in dead_urg.iter().copied() {
+            self.osr_urgency.remove(&key);
+        }
+        let mut dead_osr: AVec<'_, OsrJobKey> = Vec::new_in(self.alloc);
+        for (&key, entry) in self.osr_jobs.iter() {
+            if key.run == run {
+                if entry.status == OsrJobStatus::InFlight {
+                    self.osr_inflight = self.osr_inflight.saturating_sub(1);
+                }
+                dead_osr.push(key);
+            }
+        }
+        for key in dead_osr.iter().copied() {
+            self.osr_jobs.remove(&key);
         }
     }
 }
@@ -2069,7 +2334,9 @@ mod tests {
                 | JitEffect::FinishSpeculative { .. }
                 | JitEffect::AbandonSpeculative { .. }
                 | JitEffect::EvictSpeculative { .. }
-                | JitEffect::AbandonQueued { .. } => {}
+                | JitEffect::AbandonQueued { .. }
+                | JitEffect::DispatchOsr { .. }
+                | JitEffect::EmitOsrReady { .. } => {}
             }
         }
         Ok(())
@@ -2506,7 +2773,9 @@ mod tests {
                             | JitEffect::ResumeBlockedDemand { .. }
                             | JitEffect::DispatchTierUp { .. }
                             | JitEffect::EmitTierUpReady { .. }
-                            | JitEffect::EmitTierUpSkip { .. } => {}
+                            | JitEffect::EmitTierUpSkip { .. }
+                            | JitEffect::DispatchOsr { .. }
+                            | JitEffect::EmitOsrReady { .. } => {}
                         }
                     }
                 }
@@ -2581,7 +2850,9 @@ mod tests {
                     | JitEffect::ResumeBlockedDemand { .. }
                     | JitEffect::DispatchTierUp { .. }
                     | JitEffect::EmitTierUpReady { .. }
-                    | JitEffect::EmitTierUpSkip { .. } => {}
+                    | JitEffect::EmitTierUpSkip { .. }
+                    | JitEffect::DispatchOsr { .. }
+                    | JitEffect::EmitOsrReady { .. } => {}
                 }
             }
             if sched.speculative_busy() > max_spec_workers {
@@ -3050,5 +3321,173 @@ mod tests {
             &[JitEffect::EmitTierUpReady { run, slot: SlotId(7), symbol: sym(10) }]
         );
         assert_eq!(sched.tier_up_inflight(), 0);
+    }
+
+    #[test]
+    fn osr_urgency_prefers_outermost_loop_and_escalates_inner_on_tick() {
+        let alloc = blaze_own::testing::heap().alloc();
+        let cfg = JitConfig::new(2, 1, Nanos(10_000));
+        let mut sched = JitScheduler::new(cfg, alloc).expect("scheduler");
+        let mut out: AVec<'_, JitEffect> = Vec::new_in(alloc);
+        let run = RunId(1);
+        let s = sym(42);
+        let slot = SlotId(9);
+
+        assert_eq!(sched.osr_urgency(run, s), 0);
+
+        // 1. Inner loop (`loop_depth = 1`, header 2) arrives first: urgency arms at `1`.
+        //    Because `1 > 1` is false, inner loop MUST defer rather than OSR immediately.
+        sched
+            .step(
+                JitEvent::RequestOsr {
+                    run,
+                    slot,
+                    symbol: s,
+                    header: 2,
+                    loop_depth: 1,
+                    now: Nanos(10),
+                },
+                &mut out,
+            )
+            .expect("inner request");
+        assert!(out.is_empty(), "inner loop (depth 1) must defer at urgency=1, got {out:?}");
+        assert_eq!(sched.osr_urgency(run, s), 1);
+        assert_eq!(sched.osr_inflight(), 0);
+        assert!(sched.has_inflight(), "deferred OSR keeps scheduler active for tick escalation");
+
+        // 2. Outer loop (`loop_depth = 0`, header 0) arrives: `urgency (1) > 0` dispatches outer FIRST!
+        sched
+            .step(
+                JitEvent::RequestOsr {
+                    run,
+                    slot,
+                    symbol: s,
+                    header: 0,
+                    loop_depth: 0,
+                    now: Nanos(20),
+                },
+                &mut out,
+            )
+            .expect("outer request");
+        assert_eq!(
+            out.as_slice(),
+            &[JitEffect::DispatchOsr { run, slot, symbol: s, header: 0 }]
+        );
+        assert_eq!(sched.osr_inflight(), 1);
+        out.clear();
+
+        // 3. Duplicate request for outer loop (header 0) is singleflight-deduplicated.
+        sched
+            .step(
+                JitEvent::RequestOsr {
+                    run,
+                    slot,
+                    symbol: s,
+                    header: 0,
+                    loop_depth: 0,
+                    now: Nanos(25),
+                },
+                &mut out,
+            )
+            .expect("dup outer request");
+        assert!(out.is_empty());
+
+        // 4. Deepest loop (`loop_depth = 2`, header 3) also defers at urgency=1.
+        sched
+            .step(
+                JitEvent::RequestOsr {
+                    run,
+                    slot,
+                    symbol: s,
+                    header: 3,
+                    loop_depth: 2,
+                    now: Nanos(30),
+                },
+                &mut out,
+            )
+            .expect("deep request");
+        assert!(out.is_empty());
+
+        // 5. Outer loop finishes -> `EmitOsrReady`.
+        sched
+            .step(
+                JitEvent::OsrFinished { run, symbol: s, header: 0, ok: true, now: Nanos(35) },
+                &mut out,
+            )
+            .expect("outer finish");
+        assert_eq!(
+            out.as_slice(),
+            &[JitEffect::EmitOsrReady { run, slot, symbol: s, header: 0 }]
+        );
+        assert_eq!(sched.osr_inflight(), 0);
+        out.clear();
+
+        // 6. First heat tick escalates urgency `1 -> 2`: depth 1 (`2 > 1`) dispatches while depth 2 (`2 > 2` false) stays deferred!
+        sched.step(JitEvent::Tick { now: Nanos(40) }, &mut out).expect("tick 1");
+        assert_eq!(sched.osr_urgency(run, s), 2);
+        assert_eq!(
+            out.as_slice(),
+            &[JitEffect::DispatchOsr { run, slot, symbol: s, header: 2 }]
+        );
+        assert_eq!(sched.osr_inflight(), 1);
+        out.clear();
+
+        // 7. Second heat tick escalates urgency `2 -> 3`: depth 2 (`3 > 2`) now dispatches!
+        sched.step(JitEvent::Tick { now: Nanos(50) }, &mut out).expect("tick 2");
+        assert_eq!(sched.osr_urgency(run, s), 3);
+        assert_eq!(
+            out.as_slice(),
+            &[JitEffect::DispatchOsr { run, slot, symbol: s, header: 3 }]
+        );
+        assert_eq!(sched.osr_inflight(), 2);
+        out.clear();
+
+        // 8. Inner loop succeeds, deepest loop fails (no `EmitOsrReady` on failure).
+        sched
+            .step(
+                JitEvent::OsrFinished { run, symbol: s, header: 2, ok: true, now: Nanos(60) },
+                &mut out,
+            )
+            .expect("inner finish");
+        assert_eq!(
+            out.as_slice(),
+            &[JitEffect::EmitOsrReady { run, slot, symbol: s, header: 2 }]
+        );
+        out.clear();
+
+        sched
+            .step(
+                JitEvent::OsrFinished { run, symbol: s, header: 3, ok: false, now: Nanos(65) },
+                &mut out,
+            )
+            .expect("deep fail");
+        assert!(out.is_empty());
+        assert_eq!(sched.osr_inflight(), 0);
+        assert!(!sched.has_inflight());
+
+        // 9. Urgency clamps strictly at 3-bit `OSR_URGENCY_MAX = 7` even for `depth = 7`.
+        sched
+            .step(
+                JitEvent::RequestOsr {
+                    run,
+                    slot,
+                    symbol: s,
+                    header: 9,
+                    loop_depth: 7,
+                    now: Nanos(70),
+                },
+                &mut out,
+            )
+            .expect("depth 7 request");
+        for t in 0..10u64 {
+            sched.step(JitEvent::Tick { now: Nanos(80 + t) }, &mut out).expect("clamp tick");
+        }
+        assert_eq!(sched.osr_urgency(run, s), OSR_URGENCY_MAX);
+        assert!(out.is_empty(), "depth 7 never triggers since max urgency is 7 (7 > 7 is false)");
+
+        // 10. `RunEnded` clears all OSR state for `run`.
+        sched.step(JitEvent::RunEnded { run }, &mut out).expect("run ended");
+        assert_eq!(sched.osr_urgency(run, s), 0);
+        assert!(!sched.has_inflight());
     }
 }

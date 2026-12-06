@@ -1472,7 +1472,7 @@ impl<'s, 'm, M: Memo, X: Executor, A: Allocator + Copy, W: Walker> Driver<'s, 'm
             linker,
         }, self.alloc);
         let key = ProgramManifest::key(&ProgramInputs { program, header: &payload, chunks: &[] });
-        let bytes = record::write_opaque(&key, &payload);
+        let bytes = record::write_opaque(&key, &payload, self.alloc);
         let prog = &mut self.progs.list[p as usize];
         prog.key = Some(key);
         prog.out = Some(Aligned::copy_from(&bytes));
@@ -1729,11 +1729,11 @@ impl<'s, 'm, M: Memo, X: Executor, A: Allocator + Copy, W: Walker> Driver<'s, 'm
             return self.program_failed(p, Failure::Task { tag: SpanTable::TAG, unit: span.unit, failed });
         };
         let table = &owner.tables[at].1;
-        let (address, bytes) = record::write_read::<SpanTable>(span.key, &owner.reads, &[], table);
+        let (address, bytes) = record::write_read::<SpanTable, _>(span.key, &owner.reads, &[], table, self.alloc);
         let digest = record::result_of(&[], table);
         let mut ids = Vec::with_capacity_in(owner.reads.len(), self.alloc);
         ids.extend(owner.reads.iter().map(|read| read.id));
-        let node = record::write_shape(&span.node, &ids);
+        let node = record::write_shape(&span.node, &ids, self.alloc);
         let reads = copy_in(&owner.reads, self.alloc);
         let span = &mut self.progs.list[p as usize].spans[s as usize];
         if let Some(found) = span.audit.take() {
@@ -2080,7 +2080,7 @@ impl<'s, 'm, M: Memo, X: Executor, A: Allocator + Copy, W: Walker> Driver<'s, 'm
             Some(node) => {
                 let mut ids = Vec::with_capacity_in(reads.len(), alloc);
                 ids.extend(reads.iter().map(|read| read.id));
-                inst.node_bytes = Some(Aligned::copy_from(&record::write_shape(&node, &ids)));
+                inst.node_bytes = Some(Aligned::copy_from(&record::write_shape(&node, &ids, alloc)));
                 self.ready.push_back(Work::Program(Step::PutNode(p, i)));
             }
             None => self.ready.push_back(Work::Program(Step::PutPlan(p, i))),

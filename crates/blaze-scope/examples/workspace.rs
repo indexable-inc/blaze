@@ -436,12 +436,11 @@ fn main() -> ExitCode {
     println!("time          graph {graph_ms:.0} ms, toolchain {tc_ms:.0} ms, resolve {res_ms:.0} ms (1 thread)");
 
     // What it came to, from each finished module's scope errors.
-    let (mut modules, mut items, mut imports_bad, mut macros_bad, mut failed, mut notes, mut externs_bad) = (0, 0, 0, 0, 0, 0, 0);
+    let (mut modules, mut items, mut imports_bad, mut macros_bad, mut notes, mut externs_bad) = (0, 0, 0, 0, 0, 0);
     let mut ws_imports_bad = 0;
     let mut ws_macros_bad = 0;
     let mut causes: BTreeMap<String, (usize, String)> = BTreeMap::new();
     let mut into: BTreeMap<String, (usize, String)> = BTreeMap::new();
-    let mut fails: BTreeMap<String, (usize, String)> = BTreeMap::new();
     // A proc macro's host dependencies (syn, quote, proc_macro2, proc_macro) are not in the graph
     // by design: what its paths name there is counted apart, out of the tables below.
     let (mut pm_imports, mut pm_macros) = (0, 0);
@@ -453,7 +452,6 @@ fn main() -> ExitCode {
         let (causes, into) = if pm { (&mut pm_causes, &mut pm_into) } else { (&mut causes, &mut into) };
         modules += names.modules(k).count();
         items += names.items(k).count();
-        failed += c.failed.len();
         notes += c.notes.len();
         let deps = &crates.crates[k].deps;
         // The crate a path written in `c` points into, by its first segment.
@@ -519,12 +517,6 @@ fn main() -> ExitCode {
                 }
             }
         }
-        for (module, error) in c.failed.iter() {
-            let path = c.path_of(*module).unwrap_or_default().to_string();
-            let why = error.to_string();
-            let kind = why.split(':').next().unwrap_or("").to_string();
-            add(&mut fails, format!("resolver refused: {kind}"), || format!("{}: {path}: {why}", c.name));
-        }
     }
     println!("modules       {modules}");
     println!("items         {items}");
@@ -535,13 +527,10 @@ fn main() -> ExitCode {
         imports_bad - pm_imports,
         macros_bad - pm_macros
     );
-    println!("failed        {failed} modules the resolver refused; {notes} notes");
+    println!("notes         {notes}");
     print_top("\nthe ten most common causes, outside proc-macro crates", &causes, 10);
     print_top("\nwhere the unresolved paths point (by first segment), outside proc-macro crates", &into, 20);
     print_top("\nin proc-macro crates, the five most common causes", &pm_causes, 5);
-    if !fails.is_empty() {
-        print_top("\nmodules refused", &fails, 5);
-    }
     println!("\nmemory        lifetime peak phys_footprint {:.1} MiB", max_footprint() as f64 / (1 << 20) as f64);
     ExitCode::SUCCESS
 }

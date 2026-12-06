@@ -12,7 +12,7 @@
 use blaze_own::Bump;
 use blaze_scope::apart::{Apart, ApartError};
 use blaze_scope::resolve::{CrateInput, Names};
-use blaze_scope::task::{First, Serial};
+use blaze_scope::task::Serial;
 
 use super::{Inputs, Shared, Texts, Toolchain, UserCrate};
 
@@ -28,7 +28,7 @@ impl<'t> Library<'t> {
     /// its name and edition are read, its files are not.
     /// The names are held in `bump`, the caller's arena, alive as long as the library.
     pub fn solve(inputs: &'t Inputs<'t>, crates: &[CrateInput<'t>], bump: Bump<'t>) -> Result<Library<'t>, ApartError<'t>> {
-        let apart = Apart::solve(crates, 0, inputs.sysroot, &inputs.texts, &Serial, First::Prefetch, bump)?;
+        let apart = Apart::solve(crates, 0, inputs.sysroot, &inputs.texts, &Serial, bump)?;
         Ok(Library { inputs, apart })
     }
 

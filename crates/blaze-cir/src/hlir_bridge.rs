@@ -9,7 +9,6 @@
 //! backends.
 
 use core::alloc::Allocator;
-use core::fmt;
 
 use blaze_hlir::fuse::{TargetMemHierarchy, fuse_module_for_target};
 use blaze_hlir::ir::{EventArray, EventOp, ProcKind};
@@ -33,7 +32,7 @@ use crate::placement::Placement;
 const MAX_BRIDGE_INPUTS: usize = 32;
 
 /// Typed error returned by the live `blaze-cir` → `blaze-hlir` lowering pipeline.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub enum CirHlirError {
     Bridge(CirBridgeError),
     Fuse(FuseError),
@@ -42,19 +41,26 @@ pub enum CirHlirError {
     SpirvValidation(SpirvValidationError),
 }
 
-impl fmt::Display for CirHlirError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+impl CirHlirError {
+    /// Static human-readable description of this error variant without `core::fmt`.
+    #[inline]
+    pub const fn describe(&self) -> &'static str {
         match *self {
-            Self::Bridge(e) => write!(f, "{e}"),
-            Self::Fuse(e) => write!(f, "{e}"),
-            Self::Lir(e) => write!(f, "{e}"),
-            Self::Gpu(e) => write!(f, "{e}"),
-            Self::SpirvValidation(e) => write!(f, "{e}"),
+            Self::Bridge(_) => "cir-to-hlir bridge error",
+            Self::Fuse(_) => "hlir fusion error",
+            Self::Lir(_) => "hlir-to-lir lowering error",
+            Self::Gpu(_) => "hlir GPU emission error",
+            Self::SpirvValidation(_) => "SPIR-V validation error",
         }
     }
 }
 
-impl core::error::Error for CirHlirError {}
+#[cfg(test)]
+impl core::fmt::Debug for CirHlirError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str(self.describe())
+    }
+}
 
 /// Selects the Welder [`TargetMemHierarchy`] profile matching a CIR [`Placement`].
 #[inline]
@@ -136,8 +142,12 @@ impl CirGraphSource for ComputeGraph<'_> {
     }
 
     fn cir_node(&self, idx: usize) -> Option<CirNodeDesc> {
-        let node = self.node(NodeId(idx as u32))?;
-        let dead = self.is_dead(NodeId(idx as u32));
+        let Ok(raw_id) = u32::try_from(idx) else {
+            return None;
+        };
+        let node_id = NodeId(raw_id);
+        let node = self.node(node_id)?;
+        let dead = self.is_dead(node_id);
         let op = match node.op {
             ComputeOp::Input { slot, .. } => CirOpDesc::Input { slot },
             ComputeOp::Map { inputs, arity, kind, .. } => CirOpDesc::Map {

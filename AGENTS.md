@@ -31,25 +31,25 @@ Apple Silicon Macs, Windows & bare metal for shortest edit-to-result time & hard
 - **Architecture ([bottom.md](docs/plan/design/bottom.md)):** content-addressed item records written
   once, read in place (page cache only); stateless + expiry helper; forward wake (no dep graph);
   **JIT-first (0 stubs):** lazy JIT + `CodeRecord`s + PGO (`BPG1`); opt-in `std`; no migration.
-- **LLM-first (never CLI-only):** Typed APIs in **`blaze-repl`** & **`blaze-shell`** + ADTs,
-  relational/batch queries, `blaze-tab`/Parquet, `mcp`/`rpc` (0 SDKs). **Dual front ends/1 core:**
-  non-terminal + terminal (`cd`/`ls`/pipes/TUIs); never nerf LLM. Use `blaze
-  query`/`inspect`/`codemod`/`prof`.
+- **LLM-first (not CLI-only):** Typed `blaze-repl`/`blaze-shell` APIs + ADTs, relational/batch
+  queries, `blaze-tab`/Parquet, `mcp`/`rpc` (0 SDKs); non-terminal+terminal (`cd`/`ls`/pipes/TUIs)
+  front ends (1 core, never nerf LLM); use `blaze query`/`inspect`/`codemod`/`prof`.
 - **Scope, stack & FV:** `reth`/`tempo`/`blaze`; `check/build/run/test`; `#![no_std]` sans-IO `bstd`
-  + `using alloc`; **not now:** `blaze watch`, Buck/Bazel, remote runs. `pins/toolchain`->core;
-  `blaze`->rest (Tier 0 `reflect`/`inline for`/`soa`; Tier 1 Lean-4 AArch64 SFI `x26`/`x23`
-  `pal::ix` (live-migratable, `.do` V1->V2); Tier 2 `hvbox`/KVM/WHPX `DeterministicSentry`). **FV:**
-  99% types; 1% `requires/ensures` (`blaze-verify`/`Op::Assume`); 0.01% Lean4 checkers.
-- **Before work & responses:** **Sync `origin/main` first** (`git fetch origin main`, ff/branch;
-  never work on stale HEAD). **Root:** ONLY `invoke_subagent`/`send_message`; queue via `scripts
-  --bin tasks`/coordinator. **Subagents:** read `must_read_blaze` & `agents/LIVE_REALITY.md`; log
-  gaps (`agents/feature-requests.md`, `docs/philosophy.md`); docs: `docs/README.md`,
-  `.agents/skills/`. **>2m pre-mortem** (CI/release/build/deploy/bench): audit seams (callers,
-  wire/auth/flag/ver, pins, cache/timeouts). **Responses:** answer first; teach conversationally
-  (intuition/mental model before jargon; contrast "not X, actually Y" misconceptions; concrete
-  example -> first-principles why -> reusable rule; chunk 1 idea/turn, 1-2 line status updates,
-  offer deeper layers vs walls of text); HTML bars via `generative_ui` (`<agent-embed
-  src="file:///..."></agent-embed>`, inline CSS/`var(--*)`, no CDN/`path`/`height`).
+  + `using alloc`; **not now:** `blaze watch`, Buck/Bazel, remote runs. `blaze` builds/checks/tests
+  everything (no `cargo`/`rustc`; bootstrap seed only for fresh-machine recovery); Tier 0
+  `reflect`/`inline for`/`soa`; Tier 1 Lean-4 AArch64 SFI `x26`/`x23` `pal::ix` (live-migratable,
+  `.do` V1->V2); Tier 2 `hvbox`/KVM/WHPX `DeterministicSentry`. **FV:** 99% types; 1%
+  `requires/ensures` (`blaze-verify`/`Op::Assume`); 0.01% Lean4 checkers.
+- **Before work & responses:** **Sync `origin/main` first** (fetch+ff/branch; no stale HEAD).
+  **Root:** ONLY `invoke_subagent`/`send_message`; queue via `scripts --bin tasks`. **Subagents:**
+  read `must_read_blaze` & `agents/LIVE_REALITY.md`; log gaps (`agents/feature-requests.md`,
+  `docs/philosophy.md`); `docs/README.md`. **Fail-fast by cost (`88`) & >2m pre-mortem:**
+  cheapest-first (µs/ms -> ms -> s -> min; never gate cheap checks on slow stages); audit
+  callers/wire/auth/flags/pins/timeouts. **Responses:** answer first; plain English (rounded
+  `~10m`/`~300k`; no raw IDs/SHAs/PR lists/`594.8s` unless asked); tag observed facts `🦬` ONLY,
+  estimates `%` + intervals (`80%`, `95% within X–Y`); teach conversationally (model->jargon; "not
+  X, Y"; example->why->rule; 1 idea/turn, 1-2 line updates, offer depth); HTML via `generative_ui`
+  (`<agent-embed src="file:///..."></agent-embed>`, inline CSS/`var(--*)`, no CDN/`path`/`height`).
 
 ## Core Rules
 
@@ -82,12 +82,12 @@ The 37 rules below apply to every task; all 91 live in `.agents/skills/<skill>/S
 
 ### Speed and tracing (skill `perf-and-tracing`)
 - **16. slow-is-p0-traced**: Slow/large is P0: trace vs speed-of-light/HW floor, replace wrong arch; quote cold/warm/inc+cores.
-- **88. sharpen-your-tools**: Tightest loop first (ms > s > min; no_std/single-crate before full/AOT); rearchitect slow loops.
+- **88. sharpen-your-tools**: Fail-fast by cost (µs/ms graph/schema -> ms sigs -> s check -> min build); never hide cheap checks.
 - **100. pipeline-dont-barrier**: Min barriers (Max, not Sum): 0-RTT streams, Bloom deltas, racing, Kahn wake, LPT heaviest-first.
 
 ### Evidence and debugging (skill `debugging`)
 - **17. ask-the-profile-first**: Explain a slow, rerun or grown build from its profile before guessing or measuring.
-- **61. claims-from-evidence**: Calibrate confidence to prior misses; falsify cheaply before long runs; quote measured proof.
+- **61. claims-from-evidence**: Tag ONLY observed/measured facts 🦬; estimates get % + intervals; calibrate to misses; falsify.
 
 ### Design and changing code (skill `changing-code`)
 - **24. whole-ports**: Subtraction-first (0 backcompat): absorb & delete shims/aliases/wrappers/scaffolding in 1 port.
@@ -96,17 +96,17 @@ The 37 rules below apply to every task; all 91 live in `.agents/skills/<skill>/S
 - **72. edit-rust-by-syntax**: Use edit tools, `blaze codemod`, astlog or `ast-grep`; never heredocs, `sed` or ad-hoc scripts.
 - **78. strategy-is-a-type-parameter**: <T> generics for layout/value types/comptime/plants; using/&dyn for runtime capabilities/IO seams.
 - **89. flag-jank-or-monumentous-in-all-caps**: IF FORCED INTO A WORKAROUND OR MULTI-DAY TASK, SAY SO IN ALL CAPS, THEN KEEP THE LONG-TERM DESIGN.
-- **104. codex-for-big-refactors**: Big sweeps: blaze codemod + code-only bunx @openai/codex@latest --yolo -m gpt-6.2-sol (0 git/ops).
+- **104. codex-for-big-refactors**: Simple/sweeps: codemod + code-only bunx @openai/codex@latest --yolo -m gpt-6.2-sol fast (0 git/ops).
 
 ### Building, lanes and machines (skill `build-and-test`)
-- **2. blaze-builds-blaze**: Pinned nightly builds core; blaze is lazy JIT+PGO (no stubs), --compile-all, --aot-experimental.
+- **2. blaze-builds-blaze**: blaze builds/checks/tests/smokes blaze (no cargo/rustc); JIT+PGO, --compile-all, --aot-experimental.
 - **34. work-on-the-mac**: Run agent work on Mac (no VM/AWS); cross-compile all OS targets on 1 fast CI runner (--target).
 - **48. agents-are-a-cost**: Root: ONLY subagents; queue in agents/tasks.json, pop disjoint waves, stage, ONE warm merge-train.
 - **69. every-command-has-a-timeout**: Timeout every command; skeptical pre-mortem before/during >2m loops; a hang is a bug to report.
 
 ### Landing (skill `landing`)
 - **37. land-through-pr**: Land finished work at once by PR + smoke (admin-merge when verified) and fast-forward base.
-- **68. proof-before-merge**: The PR quotes a blaze (JIT-first) built from the exact tree running/checking/testing hello-world.
+- **68. proof-before-merge**: PR quotes exact-tree blaze smoke (+ blaze-fact-shim --aot-experimental on compiler/backend PRs).
 
 ### Docs and scripts (skill `docs-and-scripts`)
 - **49. docs-stay-small**: The plan, the decisions, the bounds and one spec per unbuilt design; delete what stops being true.

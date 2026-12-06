@@ -41,6 +41,8 @@ use std::{
     marker::PhantomData,
 };
 
+const TEST_ALLOC: Global = Global;
+
 use blaze_format::Aligned;
 use blaze_ids::ContentId;
 use blaze_sim::{Broke, Config, Flight, Nanos, Tape};
@@ -492,7 +494,7 @@ fn surface_task(world: &World, c: usize, plants: bool, earlier: u32, ask: &mut A
     let mut own = vec![c as u8];
     own.extend(world.items[c].iter().map(|item| item.sig));
     let payload = asked.payload(&own, earlier, plants);
-    Ok(record::write_read::<Surface>(world.surface_key(c), &asked.reads(plants), &world.rows(c), &payload).1)
+    Ok(record::write_read::<Surface, _>(world.surface_key(c), &asked.reads(plants), &world.rows(c), &payload, TEST_ALLOC).1)
 }
 
 /// Item `i` of unit `c`'s body, asking through `ask`.
@@ -534,7 +536,7 @@ fn body_task(world: &World, c: usize, i: usize, key: Key<Body>, plants: bool, ea
         facts.sort_by_key(|fact| fact.id);
     }
     let payload = asked.payload(&[c as u8, i as u8, item.sig, item.body], earlier, plants);
-    Ok(record::write_read::<Body>(key, &asked.reads(plants), &facts, &payload).1)
+    Ok(record::write_read::<Body, _>(key, &asked.reads(plants), &facts, &payload, TEST_ALLOC).1)
 }
 
 fn result_of(bytes: &[u8]) -> Result<ContentId, String> {
@@ -688,8 +690,8 @@ fn plan_task(c: usize, i: usize, args: &[u8], mir: ContentId, also: Option<Conte
     let mut describe = mir.0.to_vec();
     describe.extend(also.iter().flat_map(|also| also.0));
     describe.push(parity);
-    let payload = record::write_plan_payload(&edges, &bytes, &describe, Global);
-    let (address, record) = record::write_read::<PlanRecord>(plan_key(c, i, args), &reads, &[], &payload);
+    let payload = record::write_plan_payload(&edges, &bytes, &describe, TEST_ALLOC);
+    let (address, record) = record::write_read::<PlanRecord, _>(plan_key(c, i, args), &reads, &[], &payload, TEST_ALLOC);
     Ok((address.id(), record))
 }
 
@@ -705,7 +707,7 @@ fn code_task(key: Key<CodeRecord>, plan: &[u8]) -> Result<Vec<u8>, String> {
 fn code_bytes(key: Key<CodeRecord>, describe: &[u8]) -> Vec<u8> {
     let mut payload = b"code".to_vec();
     payload.extend_from_slice(describe);
-    record::write_opaque(&key, &payload)
+    record::write_opaque(&key, &payload, TEST_ALLOC)
 }
 
 /// The instances the edges of the plan record `plan` name, sorted, each once.
@@ -2375,7 +2377,7 @@ const KILLED_BEFORE_KEPT: &str = "1 0*4 1 0*4 1 0*4 1 0*4 1 0*3 8 1 0*4 1 0*4 1 
 
 /// [`programs_build_what_a_fresh_build_builds`]'s case on the tape `text`, under `plant`.
 fn programs_on(text: &str, plant: Plant) -> Result<(), Broke> {
-    let values = blaze_sim::text::parse(text).map_err(|why| Broke::Harness(format!("not a tape: {why:?}")))?;
+    let values = blaze_sim::text::parse_in(text, TEST_ALLOC).map_err(|why| Broke::Harness(format!("not a tape: {why:?}")))?;
     let tape = Tape::replay(&values);
     let ops = ops(&tape);
     match tape.coin("resident memo") {
@@ -2804,7 +2806,7 @@ fn an_address_is_its_key_and_its_answers() {
     assert_eq!(a, record::address(key, &[read(1)]));
     assert_ne!(a, record::address(key, &[read(2)]));
     assert_ne!(a, record::address(key, &[read(1), Fact { id: sig_fact(0, 1), digest: ContentId([1; 32]) }]));
-    let (at, bytes) = record::write_read::<Body>(key, &[read(1)], &[], b"payload");
+    let (at, bytes) = record::write_read::<Body, _>(key, &[read(1)], &[], b"payload", TEST_ALLOC);
     assert_eq!(at, a);
     assert_eq!(record::check_read::<Body>(&Aligned::copy_from(&bytes), key).map(|(at, _)| at), Ok(a));
 }
@@ -2894,7 +2896,7 @@ fn a_statement_round_trips() {
         assert_eq!(Statement::decode(&bytes), Ok(statement));
         let cut = usize::from(tape.int_in(0..=Statement::LEN as u16 - 1, "cut"));
         assert_eq!(Statement::decode(&bytes[..cut]), Err(WireError::Length { len: cut, wanted: Statement::LEN }));
-        let mut extended = Vec::with_capacity_in(Statement::LEN + 1, Global);
+        let mut extended = Vec::with_capacity_in(Statement::LEN + 1, TEST_ALLOC);
         extended.extend_from_slice(&bytes);
         extended.push(0);
         assert_eq!(Statement::decode(&extended), Err(WireError::Length { len: Statement::LEN + 1, wanted: Statement::LEN }));

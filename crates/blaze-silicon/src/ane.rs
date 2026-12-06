@@ -33,7 +33,7 @@ const ANE_QOS: u32 = 21;
 const K_IOSURFACE_LOCK_READ_ONLY: u32 = 1;
 
 /// Hardware capabilities reported by `_ANEDeviceInfo`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub struct AneDeviceInfo {
     pub has_ane: bool,
     pub num_anes: u32,
@@ -43,7 +43,7 @@ pub struct AneDeviceInfo {
 }
 
 /// Host wall-clock timing for one ANE hardware evaluation.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub struct AneEvalTiming {
     pub elapsed_ns: u64,
 }

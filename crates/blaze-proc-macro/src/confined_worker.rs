@@ -267,15 +267,15 @@ pub fn check_platform_confinement(module: &str) -> Result<(), SandboxError> {
     }
     #[cfg(target_os = "linux")]
     {
-        const LEAST_ABI: u32 = 3;
+        let least_abi = bstd::procs::hermetic::LANDLOCK_LEAST_ABI;
         let abi = blaze_sys::linux::landlock_abi().map_err(|e| SandboxError::Landlock {
             module: module.to_owned(),
             why: format!("landlock_abi syscall failed (errno {})", e.raw()),
         })?;
-        if abi < LEAST_ABI {
+        if abi < least_abi {
             return Err(SandboxError::Landlock {
                 module: module.to_owned(),
-                why: format!("Landlock ABI {abi} is below required minimum {LEAST_ABI}"),
+                why: format!("Landlock ABI {abi} is below required minimum {least_abi}"),
             });
         }
         Ok(())
@@ -1005,25 +1005,23 @@ fn spawn_confined_worker_process(
     dylib_path: &str,
     decls_sym: &str,
     child_fd: &OwnedFd,
-    _alloc: Alloc<'_>,
+    alloc: Alloc<'_>,
 ) -> Result<blaze_core::linked::Started, SandboxError> {
     use blaze_sys::linux::{
         AccessFs, AccessNet, CWD, OpenFlags, PathBeneath, RulesetAttr, SockFilter,
         confine::{self, ChildConfine, Filter, MOST_FILTER, Resource, Rlimit},
         landlock_abi, landlock_add_rule_path, landlock_create_ruleset, openat,
     };
+    use bstd::procs::hermetic::{
+        ElfClosureTarget, LANDLOCK_LEAST_ABI, LANDLOCK_SYSTEM, grant_elf_closure_rules,
+    };
 
-    const LEAST_ABI: u32 = 3;
     const SCOPES: u64 = 0b11;
-    #[cfg(target_arch = "x86_64")]
-    const LINUX_SYSTEM: &[&str] = &["/usr/lib", "/lib", "/lib64", "/etc/ld.so.cache"];
-    #[cfg(not(target_arch = "x86_64"))]
-    const LINUX_SYSTEM: &[&str] = &["/usr/lib", "/lib", "/etc/ld.so.cache"];
 
     let confine_err = |why: String| SandboxError::Landlock { module: module.to_owned(), why };
     let abi = landlock_abi().map_err(|e| confine_err(format!("landlock_abi failed (errno {})", e.raw())))?;
-    if abi < LEAST_ABI {
-        return Err(confine_err(format!("Landlock ABI {abi} is below required minimum {LEAST_ABI}")));
+    if abi < LANDLOCK_LEAST_ABI {
+        return Err(confine_err(format!("Landlock ABI {abi} is below required minimum {LANDLOCK_LEAST_ABI}")));
     }
     let handled = AccessFs::ALL_ABI1.with(AccessFs::REFER).with(AccessFs::TRUNCATE);
     let attr = RulesetAttr {
@@ -1063,11 +1061,49 @@ fn spawn_confined_worker_process(
     add_path(worker_exe, file_exec, false)?;
     add_path(dylib_path, file_exec, false)?;
     let sys_access = AccessFs::EXECUTE.with(AccessFs::READ_FILE).with(AccessFs::READ_DIR).bits();
-    for &sys in LINUX_SYSTEM {
+    for &sys in &LANDLOCK_SYSTEM {
         add_path(sys, sys_access, true)?;
     }
     let null_access = AccessFs::READ_FILE.with(AccessFs::WRITE_FILE).with(AccessFs::TRUNCATE).bits();
     add_path("/dev/null", null_access, false)?;
+    // Admit the exact transitive ELF64 runtime closure of `worker_exe` and `dylib_path`
+    // (single-file `READ_FILE | EXECUTE` on NixOS `PT_INTERP` loader + single-file `READ_FILE`
+    // on resolved `DT_NEEDED` shared libraries — never granting `/nix/store` as a directory).
+    grant_elf_closure_rules(
+        ruleset.fd(),
+        ElfClosureTarget { program: worker_exe, extra_dsos: &[dylib_path] },
+        alloc,
+    )
+    .map_err(|fault| {
+        let mut why = blaze_own::String::from_str_in("ELF runtime closure confinement failed: ", alloc);
+        match fault {
+            bstd::procs::hermetic::Fault::Host { call, code } => {
+                why.push_str(call);
+                why.push_str(" (errno ");
+                let mut digits = [0u8; 5];
+                let mut at = digits.len();
+                let mut n = code;
+                loop {
+                    at -= 1;
+                    if let (Some(slot), Some(&digit)) = (digits.get_mut(at), b"0123456789".get(usize::from(n % 10))) {
+                        *slot = digit;
+                    }
+                    n /= 10;
+                    if n == 0 {
+                        break;
+                    }
+                }
+                if let Some(bytes) = digits.get(at..)
+                    && let Ok(num) = core::str::from_utf8(bytes)
+                {
+                    why.push_str(num);
+                }
+                why.push(')');
+            }
+            _ => why.push_str("unexpected hermetic fault"),
+        }
+        confine_err(why.as_str().into())
+    })?;
 
     let mut filter = [SockFilter { code: 0, jt: 0, jf: 0, k: 0 }; MOST_FILTER];
     let filter_len = confine::build(Filter { processes: false }, &mut filter).len();

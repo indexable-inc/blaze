@@ -17,6 +17,7 @@ import { existsSync } from 'node:fs';
 import { mkdtemp, rm, symlink } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { heavyProcess } from './heavy';
 
 const SITE = join(import.meta.dir, '..');
 const REPO = join(SITE, '..');
@@ -48,6 +49,8 @@ async function step(name: string, cmd: string, cwd: string): Promise<{ s: number
 }
 
 const commit = (await Bun.$`git -C ${REPO} rev-parse ${arg('commit') ?? 'HEAD'}`.text()).trim();
+// One of the Mac's heavy slots for the whole run; what it runs reuses it (scripts/heavy.ts).
+await heavyProcess(`commit-check ${commit.slice(0, 10)}`);
 for (const l of LINKED) if (!existsSync(join(SITE, l))) throw new Error(`commit-check: ${join(SITE, l)} is missing in this checkout (run bun install, or fetch the renderer's wasm: README.md)`);
 const dir = await mkdtemp(join(tmpdir(), 'commit-check-'));
 try {

@@ -6,7 +6,7 @@
  * the route between every two places, planned as the behaviour plans it (behave.ts `Walker.goTo`, nav.ts `Grid`),
  * whatever the behaviour's random draws make of the minutes: a change elsewhere does not send it another way.
  */
-import { SPOTS, type Sim } from './behave';
+import { OPENING, SPOTS, type Sim, type Starts } from './behave';
 
 type Spot = keyof typeof SPOTS;
 /** Where each walks to and from: the robot's errands and its keys; the fox's places by the robot, to lie and to find. */
@@ -33,16 +33,21 @@ export function routeLegs(who: RouteWalker): Leg[] {
 	return tour.slice(1).map((b, i): Leg => [p[tour[i]], p[b]]);
 }
 
-/** A walk under way: which leg (an index into the legs given; -1 on the way to the first one's start), and whether it is over. */
+/** Where a `Sim` for `walkRoutes(who, legs)` puts the two: the walker at the first leg's start, the other as the opening has it. */
+export const routeStarts = (who: RouteWalker, legs: readonly Leg[]): Starts => ({ ...OPENING, [who]: SPOTS[legs[0][0]], ...(who === 'fox' ? { foxPosture: 'stand' } : {}) });
+/** A walk under way: which leg (an index into the legs given), and whether it is over. */
 export type Walking = { leg: () => number; done: () => boolean };
 /**
- * Walks `legs` (a stretch of `routeLegs(who)`, in order) on a fresh `Sim`: first to the first leg's start, then each
- * leg, a breath at each place. The other one is held still the while (the robot reading at its keys, behave.ts
+ * Walks `legs` (a stretch of `routeLegs(who)`, in order) on a fresh `Sim` made at `routeStarts(who, legs)`: each leg,
+ * a breath at each place. (Started there, not walked there from the opening: a change to the opening moves no route.) The other one is held still the while (the robot reading at its keys, behave.ts
  * `Sim.rehearse`, which keeps the story and the scenes off; the fox sat beside the robot), and each walks as the
  * behaviour walks it there: the robot at its errand pace, the fox at a walk, or a trot over a long way.
  */
 export function walkRoutes(sim: Sim, who: RouteWalker, legs: readonly Leg[]): Walking {
-	let leg = -1;
+	const w = who === 'robot' ? sim.robot : sim.fox;
+	const s0 = SPOTS[legs[0][0]];
+	if (Math.hypot(w.mover.x - s0.x, w.mover.z - s0.z) > 1e-6) throw new Error(`walkRoutes: the ${who} is not at ${legs[0][0]}, the first leg's start: make the Sim at routeStarts(who, legs)`);
+	let leg = 0;
 	let over = false;
 	const breath = 0.3;
 	if (who === 'robot') {
@@ -59,9 +64,9 @@ export function walkRoutes(sim: Sim, who: RouteWalker, legs: readonly Leg[]): Wa
 		const robot = sim.robot;
 		robot.interrupt(
 			(function* () {
-				for (let i = -1; i < legs.length; i++) {
+				for (let i = 0; i < legs.length; i++) {
 					leg = i;
-					const s = SPOTS[i < 0 ? legs[0][0] : legs[i][1]];
+					const s = SPOTS[legs[i][1]];
 					yield* robot.rise();
 					yield* robot.goTo(s.x, s.z, s.face, 0.5);
 					yield* robot.wait(breath);
@@ -75,9 +80,9 @@ export function walkRoutes(sim: Sim, who: RouteWalker, legs: readonly Leg[]): Wa
 		const fox = sim.fox;
 		fox.interrupt(
 			(function* () {
-				for (let i = -1; i < legs.length; i++) {
+				for (let i = 0; i < legs.length; i++) {
 					leg = i;
-					const s = SPOTS[i < 0 ? legs[0][0] : legs[i][1]];
+					const s = SPOTS[legs[i][1]];
 					const far = Math.hypot(s.x - fox.mover.x, s.z - fox.mover.z);
 					yield* fox.goTo(s.x, s.z, s.face, far > 2.2 ? 1.5 : 0.6);
 					yield* fox.wait(breath);

@@ -13,14 +13,14 @@ use alloc::format;
 use alloc::string::String;
 use core::fmt;
 
-use blaze_own::{Vec as OwnVec, testing::TestHeap};
+use blaze_own::{Erased, Vec as OwnVec, testing::TestHeap};
 use blaze_sim::{Broken, Config, Tape, check};
 
 use super::{
-    BceHoistOpts, MachEGraphOpts, RegBudget, SimplifyError, SuperoptOpts, aegraph_optimize,
-    apply_semantic_proofs, dead, eliminate_redundant_checks, hoist_loop_bounds_checks, if_convert, optimize_mach_egraph, optimize_memssa,
-    propagate, rotate_loops, scalar_replace, opt_optimize_fixpoint, superopt_a64, thread_jumps,
-    unroll_scalar_loops,
+    AegraphOpts, BceHoistOpts, MachEGraphOpts, SimplifyError, SuperoptOpts, aegraph_optimize,
+    apply_semantic_proofs, dead, eliminate_redundant_checks, hoist_loop_bounds_checks,
+    hoist_loop_invariants, if_convert, optimize_mach_egraph, optimize_memssa, propagate,
+    rotate_loops, scalar_replace, superopt_a64, thread_jumps, unroll_scalar_loops,
 };
 use crate::{
     Block, BlockKind, Builder, Flags, FloatCond, Full, IntCond, Op, Ty, Value, VerifyError, View,
@@ -225,10 +225,12 @@ fn run_and_check_pipeline(
     stage!("dead", dead(cur.view(), TestHeap));
     stage!("optimize_memssa", optimize_memssa(cur.view(), TestHeap).map(|o| o.func));
     stage!("thread_jumps", thread_jumps(cur.view(), TestHeap));
-    stage!(
-        "opt_optimize_fixpoint",
-        opt_optimize_fixpoint(cur.view(), RegBudget::AARCH64, 3, |_| 10, TestHeap).map(|o| o.func)
-    );
+    stage!("aegraph_optimize", {
+        let erased = Erased::new(TestHeap);
+        aegraph_optimize(cur.view(), AegraphOpts::new(true), erased.handle())
+            .map(|o| o.func.view().to_func_in(TestHeap))
+    });
+    stage!("hoist_loop_invariants", hoist_loop_invariants(cur.view(), TestHeap).map(|(f, _)| f));
     stage!("eliminate_redundant_checks", eliminate_redundant_checks(cur.view(), TestHeap).map(|o| o.func));
     stage!(
         "hoist_loop_bounds_checks",
@@ -1031,9 +1033,11 @@ fn regression_aegraph_gvn_intersects_promise_flags_no_poison_leak() {
     let _dead_nuw = b.binary(Op::Add, Flags::NUW, x, y);
     let live_wrap = b.binary(Op::Add, Flags::NONE, x, y);
     b.ret(&[live_wrap]);
+    let erased = Erased::new(TestHeap);
+    let ae_alloc = erased.handle();
     let f = b.finish_checked().expect("valid poison-GVN test");
-    let opt = aegraph_optimize(f.view(), TestHeap).expect("aegraph");
-    assert!(opt.stats.gvn_hits >= 1, "expected GVN hit, got {:?}", opt.stats);
+    let opt = aegraph_optimize(f.view(), AegraphOpts::new(true), ae_alloc).expect("aegraph");
+    assert!(opt.stats.cse_hits >= 1, "expected GVN hit, got {:?}", opt.stats);
     let v = opt.func.view();
     for i in 0..v.len() {
         if v.op(i) == Op::Add {
@@ -1064,7 +1068,7 @@ fn regression_aegraph_gvn_intersects_promise_flags_no_poison_leak() {
     let v2 = b2.binary(Op::Add, Flags::NUW, x2, y2);
     b2.ret(&[v2]);
     let f2 = b2.finish_checked().expect("valid intersect test");
-    let opt2 = aegraph_optimize(f2.view(), TestHeap).expect("aegraph");
+    let opt2 = aegraph_optimize(f2.view(), AegraphOpts::new(true), ae_alloc).expect("aegraph");
     let view2 = opt2.func.view();
     for i in 0..view2.len() {
         if view2.op(i) == Op::Add {
@@ -1084,7 +1088,7 @@ fn regression_aegraph_gvn_intersects_promise_flags_no_poison_leak() {
     let f2 = b3.binary(Op::Fadd, Flags::NONE, fx, fy);
     b3.ret(&[f2]);
     let fn3 = b3.finish_checked().expect("valid fadd poison-GVN test");
-    let opt3 = aegraph_optimize(fn3.view(), TestHeap).expect("aegraph");
+    let opt3 = aegraph_optimize(fn3.view(), AegraphOpts::new(true), ae_alloc).expect("aegraph");
     let view3 = opt3.func.view();
     for i in 0..view3.len() {
         if view3.op(i) == Op::Fadd {
@@ -1104,7 +1108,7 @@ fn regression_aegraph_gvn_intersects_promise_flags_no_poison_leak() {
     let pa2 = b4.ptr_add(Flags::NONE, p4, o4);
     b4.ret(&[pa2]);
     let fn4 = b4.finish_checked().expect("valid ptr_add poison-GVN test");
-    let opt4 = aegraph_optimize(fn4.view(), TestHeap).expect("aegraph");
+    let opt4 = aegraph_optimize(fn4.view(), AegraphOpts::new(true), ae_alloc).expect("aegraph");
     let view4 = opt4.func.view();
     for i in 0..view4.len() {
         if view4.op(i) == Op::PtrAdd {

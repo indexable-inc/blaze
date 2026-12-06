@@ -39,7 +39,7 @@ blaze-cbor	3
 blaze-cc	20
 blaze-cert	162
 blaze-check	2
-blaze-cir	9
+blaze-cir	8
 blaze-cli	2681
 blaze-cli-spec	17
 blaze-code	3
@@ -62,15 +62,15 @@ blaze-dust	3
 blaze-ecs	459
 blaze-ecs-wasm	8
 blaze-ed25519	3
-blaze-emit	235
+blaze-emit	233
 blaze-engine	267
 blaze-env	7
 blaze-expand	59
-blaze-export	206
+blaze-export	202
 blaze-fetch	106
 blaze-file-items	32
 blaze-flow	81
-blaze-flow-lower	212
+blaze-flow-lower	209
 blaze-fmt	150
 blaze-formal	35
 blaze-format	2
@@ -78,7 +78,7 @@ blaze-format-core	13
 blaze-git	53
 blaze-git-fetch	21
 blaze-git-meta	6
-blaze-gpu-emit	21
+blaze-gpu-emit	1
 blaze-h2	46
 blaze-hash	8
 blaze-html	27
@@ -109,7 +109,7 @@ blaze-parquet	5
 blaze-pins	3
 blaze-pqc	59
 blaze-preview	20
-blaze-proc-macro	492
+blaze-proc-macro	465
 blaze-producers	2
 blaze-project	3
 blaze-project-ruby	2
@@ -120,7 +120,7 @@ blaze-repl	3
 blaze-report	26
 blaze-roots	8
 blaze-run	10
-blaze-scope	358
+blaze-scope	324
 blaze-screen	149
 blaze-script	31
 blaze-search	19
@@ -136,7 +136,7 @@ blaze-spawn	27
 blaze-sqlite	1
 blaze-ssh	1
 blaze-state	72
-blaze-std	497
+blaze-std	494
 blaze-surface	12
 blaze-swiss	1
 blaze-sys	70
@@ -150,7 +150,7 @@ blaze-tokens	8
 blaze-toml	1
 blaze-toolchain	8
 blaze-trace	4
-blaze-tts	28
+blaze-tts	27
 blaze-ty	55
 blaze-typeck	345
 blaze-ui	154

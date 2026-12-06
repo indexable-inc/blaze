@@ -68,7 +68,7 @@ pub(crate) fn lit_fits(f: FloatTy, bits: u128) -> bool {
 
 /// A float constant of type `ty` with IEEE bits `bits` (checked by [`lit_fits`] first): an
 /// `fconst` at `f16` and `f32`, an `fconst_wide` at `f64` and `f128` (`Builder::fconst`).
-pub(crate) fn float_lit<LA: Allocator + Clone, S: Sink>(b: &mut Builder<LA, S>, ty: FloatTy, bits: u128) -> Value {
+pub(crate) fn float_lit<LA: Allocator + Clone, S: Sink<LA>>(b: &mut Builder<LA, S>, ty: FloatTy, bits: u128) -> Value {
     b.fconst(float_ty(ty), bits)
 }
 

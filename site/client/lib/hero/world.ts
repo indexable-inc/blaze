@@ -23,6 +23,8 @@ export const BONE = {
 	// Each bird's wings (an arm and a hand a side, so the hand folds at the wrist), its tail and its feet (birds.ts).
 	birdAArmL: 48, birdAHandL: 49, birdAArmR: 50, birdAHandR: 51, birdATail: 52, birdAFeet: 53,
 	birdBArmL: 54, birdBHandL: 55, birdBArmR: 56, birdBHandR: 57, birdBTail: 58, birdBFeet: 59,
+	// The thorn (behave.ts scene `thorn`): the sliver, the strip wound on the paw, and the strip loose (story.ts poses them).
+	thornSliver: 60, thornBand: 61, thornStrip: 62,
 } as const;
 /** How many bones a frame has (engine.ts uploads them, shaders.wgsl.ts reads them): `BONE`, `WORLD_BONE` and rig.ts `ABONE` all fit under it. */
 export const BONES = 64;
@@ -585,6 +587,12 @@ export function heightAt(x: number, z: number): number {
  * earth (behave.ts's walkers); on a raised `level` (`SURFACES`), its top.
  */
 export const groundAt = (x: number, z: number, level: Level = 0) => (level ? topAt(level, x, z) : slabAt(x, z, -0.06) ? FLOOR : Math.max(heightAt(x, z), -0.02));
+/**
+ * The ground under a body as the picture draws it: the slabs' top to their own edge (not past it, as `groundAt` is for
+ * a paw), else the earth. What a body lying, sitting or curled on the ground is kept over (behave.ts `Fox.fitBody`)
+ * and what the collide check measures it against (hero-collide-check.ts).
+ */
+export const drawnGroundAt = (x: number, z: number) => (slabAt(x, z) ? FLOOR : Math.max(heightAt(x, z), -0.02));
 /**
  * The ground as drawn, for small things on it (birds.ts's birds, worms.ts's worms): the slabs' top to within 3 cm of
  * an edge with no slab beyond (between two slabs there is no step), as the shader's `onSlab` draws it, else the earth.
@@ -1161,6 +1169,14 @@ function props(mb: Mesh, r: Rng) {
 		});
 		});
 	});
+	// The thorn (behave.ts scene `thorn`), each on its own bone, placed by story.ts and shrunk to nothing when not there:
+	// the sliver, pale and bigger than a true one so it is seen from the home view in the robot's dark fingers and in the
+	// air (out along -y from its root), the off-white strip wound on the paw (a sleeve over the sock of the
+	// fox's lower fore leg, just over the paw, in that bone's frame: actors.ts), and the strip loose (in the robot's
+	// fingers, in the fox's teeth, on the ground: along x, a little crumpled).
+	mb.with({ bone: BONE.thornSliver }, () => mb.rod([0, 0.015, 0], [0, -0.055, 0], 0.011, 0.003, 5, { col: C.beigePale }));
+	mb.with({ bone: BONE.thornBand }, () => mb.lathe([[0.03, -0.142], [0.034, -0.136], [0.035, -0.112], [0.033, -0.09], [0.029, -0.086]], 10, { col: C.cream, caps: true }));
+	mb.with({ bone: BONE.thornStrip }, () => mb.tube([[-0.07, 0, 0], [-0.035, 0.005, 0.008], [0, 0, -0.004], [0.035, 0.004, 0.006], [0.07, 0, 0]], 0.016, 6, { col: C.cream, flat: 0.22 }));
 	// A dead terminal, tipped over in the ferns on the quiet side, and a cabinet half sunk.
 	mb.at(chain(translate(HUSKS.terminal[0], heightAt(HUSKS.terminal[0], HUSKS.terminal[1]) + 0.2, HUSKS.terminal[1]), rotY(0.5), rotZ(0.28)), () => {
 		mb.at(translate(0, -0.204, 0.136), () => monitor(mb, true));

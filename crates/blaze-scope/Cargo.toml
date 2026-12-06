@@ -1,6 +1,6 @@
 [package]
 name = "blaze-scope"
-description = "Name resolution of the item layer (docs/plan/design/bottom.md, \"Name resolution without resolving a crate\"): a sans-IO machine that computes one module's scope from its own declarations and per-name reads of other modules' scopes, a group machine that solves a cycle of modules found at run time as a least fixpoint, and the read list each scope is valid by"
+description = "Item-layer name resolution with cells for imports, globs and item macro expansion"
 publish = false
 
 version.workspace = true
@@ -42,7 +42,7 @@ blaze-memchr.workspace = true
 blaze-file-items.workspace = true
 # task/lower.rs: `Hasher`, the keys of the lowered items and the cfg's digest.
 blaze-ids.workspace = true
-# resolve.rs: the item macros a crate's names need, expanded as the fill names them.
+# resolve.rs: the item macros a crate's names need, expanded as the solver names them.
 blaze-expand.workspace = true
 # expansion_records.rs: the origin column's deltas, LEB128 by its one home.
 blaze-leb128.workspace = true
@@ -63,7 +63,7 @@ blaze-toolchain.workspace = true
 # units.rs: `PackageEdition`, a unit's edition, for `implicit`.
 edition.workspace = true
 # resolve.rs, crate_scope.rs, prepares.rs, expansions.rs: `lock::{Lock, ReadLock, Signal}`, the
-# tree's one lock home, between the fill's threads and the ready queue's workers. Below bstd,
+# tree's one lock home, between the solver's threads and the ready queue's workers. Below bstd,
 # and it names no crate of the item layer: no cycle.
 blaze-core.workspace = true
 

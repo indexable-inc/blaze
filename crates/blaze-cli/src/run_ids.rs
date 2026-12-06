@@ -2259,11 +2259,11 @@ impl Runnable {
         Runnable { body: RunsFor::Fn(body), basis: Basis::Toolchain }
     }
 
-    /// A body of a locked dependency (a fetched package). It needs no check of its own: its key
-    /// and its one read are its crate's closure digest (the module doc, case 2), over a locked
-    /// package that does not change under the command and depends on no checkout crate (`new`
-    /// refuses that, [`RunIdsError::LockedReadsWorkspace`]); no `BodyCheck` task is made for
-    /// its bodies, and D151's verdict is a workspace check's.
+    /// A body of a locked dependency (a fetched package or non-member checkout dep). It needs no
+    /// check of its own: its key and its one read are its crate's closure digest (the module doc,
+    /// case 2), covering its pack/files and all transitive dependencies (including any workspace
+    /// crate reached via `[patch.crates-io]`, hashed coarsely by its `CrateScope` inputs); no
+    /// `BodyCheck` task is made for its bodies, and D151's verdict is a workspace check's.
     fn locked(body: ItemKey) -> Runnable {
         Runnable { body: RunsFor::Fn(body), basis: Basis::Locked }
     }
@@ -2413,8 +2413,8 @@ pub(crate) enum RunIdsError<'n> {
     PrefixClash { first: &'n str, second: &'n str, prefix: [u8; 8] },
     /// The list places crate `krate` nowhere this file knows.
     Unplaced { krate: &'n str, why: &'static str },
-    /// The locked crate `krate` depends on the checkout's crate `dep`: its body's check reads
-    /// a workspace crate, which no coarse fact covers.
+    /// The locked crate `krate` depends on the checkout's crate `dep`, whose coarse `CrateScope`
+    /// inputs are not available today.
     LockedReadsWorkspace { krate: &'n str, dep: &'n str },
     /// The locked crates' dependencies loop through `krate`.
     Cycle { krate: &'n str },
@@ -2582,6 +2582,8 @@ const BODY_ROW_ACC_DOMAIN: &str = "blaze-cli run ids body row multiset 1";
 const CRATE_BODIES_DIGEST_DOMAIN: &str = "blaze-cli run ids crate bodies digest 1";
 const MANIFEST_FLAG_EXTERNAL: u8 = 0;
 const MANIFEST_FLAG_BUNDLED: u8 = 1;
+const MANIFEST_FLAG_LOCKED_READS_CHECKOUT: u8 = 2;
+const MANIFEST_FLAGS_KNOWN: u8 = MANIFEST_FLAG_BUNDLED | MANIFEST_FLAG_LOCKED_READS_CHECKOUT;
 
 const HEADER: usize = 112;
 const CRATE_ROW: usize = 112;
@@ -3549,6 +3551,11 @@ pub(crate) struct RunIds<'a> {
     producers: ContentId,
     /// `page_bits` used to build `ShardDirRow::page_mask` (0 when built without page_bits).
     page_bits: u8,
+    /// True when any in-scope locked/`CheckoutDep` crate depends directly or transitively on a
+    /// checkout crate (`Place::Checkout` or `Place::CheckoutDep`), disabling `reuse_locked` on
+    /// subsequent delta builds even when `UnitGraph` is unchanged (O(1) sound invalidation with
+    /// zero `each_dep` walks on the normal reuse fast path).
+    locked_reads_checkout: bool,
     /// Sum of `body_count` across all shards in `self.shards.dir`.
     total_bodies: u32,
     /// Sum of `edge_count` across all shards in `self.shards.dir`.
@@ -3962,7 +3969,7 @@ fn parse_manifest<'a>(bytes: &'a [u8], bump: Bump<'a>) -> Result<ParsedManifest<
     let producers = ContentId(word_at(bytes, 72));
     let page_bits = bytes[104];
     let flags = bytes[105];
-    if flags != MANIFEST_FLAG_EXTERNAL && flags != MANIFEST_FLAG_BUNDLED {
+    if (flags & !MANIFEST_FLAGS_KNOWN) != 0 {
         return Err(TableError::Padding);
     }
 
@@ -4034,7 +4041,7 @@ fn parse_manifest<'a>(bytes: &'a [u8], bump: Bump<'a>) -> Result<ParsedManifest<
         return Err(TableError::Padding);
     }
 
-    let expected_total = if flags == MANIFEST_FLAG_BUNDLED {
+    let expected_total = if (flags & MANIFEST_FLAG_BUNDLED) != 0 {
         manifest_len.saturating_add(sum_shard_bytes)
     } else {
         manifest_len
@@ -4084,6 +4091,7 @@ impl<'a> RunIds<'a> {
             toolchain_read: Read { fact: [0; 32], digest: [0; 32] },
             producers: ContentId([0; 32]),
             page_bits: 0,
+            locked_reads_checkout: false,
             total_bodies: 0,
             total_edges: 0,
             crates: &[],
@@ -4232,7 +4240,7 @@ impl<'a> RunIds<'a> {
         let target_page_bits = mask_info.map_or(previous.page_bits, |(bits, _)| bits);
 
         // Build crate rows + today's crate facts (handles both UnitGraph-unchanged and UnitGraph-changed).
-        let (rows, facts, producers, toolchain_read) =
+        let (rows, facts, producers, toolchain_read, locked_reads_checkout) =
             build_crate_rows(crates, toolchain, scoped, tools, answer, Some(previous), Some(reuse), bump)?;
 
         // Check whether the set of workspace crate prefixes matches `previous`.
@@ -4576,6 +4584,7 @@ impl<'a> RunIds<'a> {
                         toolchain_read,
                         producers,
                         page_bits,
+                        locked_reads_checkout,
                         total_bodies: total_bodies as u32,
                         total_edges: total_edges as u32,
                         crates: crate_bytes.into_bump_slice(),
@@ -4618,7 +4627,7 @@ impl<'a> RunIds<'a> {
     ) -> Result<RunIds<'a>, RunIdsError<'n>> {
         let _cx = cx.span("run ids: the body ids of the program's crates");
         let alloc = bump.alloc();
-        let (rows, facts, producers, toolchain_read) =
+        let (rows, facts, producers, toolchain_read, locked_reads_checkout) =
             build_crate_rows(crates, toolchain, scoped, tools, answer, previous, reuse, bump)?;
 
         let n = crates.len();
@@ -4707,6 +4716,7 @@ impl<'a> RunIds<'a> {
             toolchain_read,
             producers,
             page_bits,
+            locked_reads_checkout,
             total_bodies: u32::try_from(bodies.len()).unwrap_or(u32::MAX),
             total_edges: u32::try_from(tree.len()).unwrap_or(u32::MAX),
             crates: crate_bytes.into_bump_slice(),
@@ -4860,7 +4870,7 @@ impl<'a> RunIds<'a> {
     }
 
     fn encode_manifest_with_flags<'b>(&self, flags: u8, alloc: Alloc<'b>) -> AVec<'b, u8> {
-        let cap = if flags == MANIFEST_FLAG_BUNDLED {
+        let cap = if (flags & MANIFEST_FLAG_BUNDLED) != 0 {
             self.table_bytes() as usize
         } else {
             self.manifest_bytes() as usize
@@ -4883,7 +4893,9 @@ impl<'a> RunIds<'a> {
         out.extend_from_slice(&self.toolchain.0);
         out.extend_from_slice(&self.producers.0);
         out.push(self.page_bits);
-        out.push(flags);
+        let encoded_flags = flags
+            | if self.locked_reads_checkout { MANIFEST_FLAG_LOCKED_READS_CHECKOUT } else { 0 };
+        out.push(encoded_flags);
         out.extend_from_slice(&[0u8; 6]);
         out.extend_from_slice(self.crates);
         for d in self.crate_digests {
@@ -4922,7 +4934,7 @@ impl<'a> RunIds<'a> {
     /// [`TableError::ExternalShardsNeedSnapshot`] (use [`RunIds::read_with_snapshot`]).
     pub(crate) fn read(bytes: &'a [u8], bump: Bump<'a>) -> Result<RunIds<'a>, TableError> {
         let parsed = parse_manifest(bytes, bump)?;
-        if parsed.flags == MANIFEST_FLAG_EXTERNAL && !parsed.dir.is_empty() {
+        if (parsed.flags & MANIFEST_FLAG_BUNDLED) == 0 && !parsed.dir.is_empty() {
             return Err(TableError::ExternalShardsNeedSnapshot);
         }
         let alloc = bump.alloc();
@@ -4942,6 +4954,7 @@ impl<'a> RunIds<'a> {
             toolchain_read,
             producers: parsed.producers,
             page_bits: parsed.page_bits,
+            locked_reads_checkout: (parsed.flags & MANIFEST_FLAG_LOCKED_READS_CHECKOUT) != 0,
             total_bodies: parsed.total_bodies,
             total_edges: parsed.total_edges,
             crates: parsed.crates,
@@ -4965,7 +4978,7 @@ impl<'a> RunIds<'a> {
         bump: Bump<'a>,
     ) -> Result<RunIds<'a>, TableError> {
         let parsed = parse_manifest(bytes, bump)?;
-        if parsed.flags == MANIFEST_FLAG_BUNDLED {
+        if (parsed.flags & MANIFEST_FLAG_BUNDLED) != 0 {
             return RunIds::read(bytes, bump);
         }
         let shards: &'a ShardTable<'a> = if parsed.dir.is_empty() {
@@ -4991,6 +5004,7 @@ impl<'a> RunIds<'a> {
             toolchain_read,
             producers: parsed.producers,
             page_bits: parsed.page_bits,
+            locked_reads_checkout: (parsed.flags & MANIFEST_FLAG_LOCKED_READS_CHECKOUT) != 0,
             total_bodies: parsed.total_bodies,
             total_edges: parsed.total_edges,
             crates: parsed.crates,
@@ -5153,7 +5167,7 @@ impl<'a> RunIds<'a> {
         if parsed.toolchain != toolchain {
             return Err(RunIdsError::Table(TableError::OtherToolchain));
         }
-        if parsed.flags == MANIFEST_FLAG_BUNDLED {
+        if (parsed.flags & MANIFEST_FLAG_BUNDLED) != 0 {
             let ids = RunIds::read(held.bytes, bump).map_err(RunIdsError::Table)?;
             return Ok(Some(ids));
         }
@@ -5186,6 +5200,7 @@ impl<'a> RunIds<'a> {
             toolchain_read,
             producers: parsed.producers,
             page_bits: parsed.page_bits,
+            locked_reads_checkout: (parsed.flags & MANIFEST_FLAG_LOCKED_READS_CHECKOUT) != 0,
             total_bodies: parsed.total_bodies,
             total_edges: parsed.total_edges,
             crates: parsed.crates,
@@ -5324,7 +5339,7 @@ fn build_crate_rows<'n, 'a, C: CrateTable<'n> + ?Sized>(
     previous: Option<&RunIds<'_>>,
     reuse: Option<&dyn ReuseOracle>,
     bump: Bump<'a>,
-) -> Result<(AVec<'a, CrateRow>, Vec<Read, Bump<'a>>, ContentId, Read), RunIdsError<'n>> {
+) -> Result<(AVec<'a, CrateRow>, Vec<Read, Bump<'a>>, ContentId, Read, bool), RunIdsError<'n>> {
     let alloc = bump.alloc();
     let producers = producers_of(tools);
     let toolchain_read = Read { fact: toolchain_fact(), digest: toolchain.0 };
@@ -5333,7 +5348,7 @@ fn build_crate_rows<'n, 'a, C: CrateTable<'n> + ?Sized>(
 
     let n = crates.len();
     let unit_graph_ok = reuse.is_some_and(|oracle| oracle.unit_graph_unchanged());
-    let reuse_locked = previous.is_some()
+    let reuse_locked = previous.is_some_and(|prev| !prev.locked_reads_checkout)
         && unit_graph_ok
         && (0..n).all(|at| {
             if scoped.is_some_and(|s| !s.allows(at)) {
@@ -5348,8 +5363,8 @@ fn build_crate_rows<'n, 'a, C: CrateTable<'n> + ?Sized>(
                 Place::Toolchain | Place::Checkout | Place::Unplaced { .. } => true,
             }
         });
-    let digests = if reuse_locked {
-        Vec::new_in(alloc)
+    let (digests, locked_reads_checkout) = if reuse_locked {
+        (Vec::new_in(alloc), false)
     } else {
         locked_digests(crates, toolchain, scoped, answer, alloc)?
     };
@@ -5409,7 +5424,7 @@ fn build_crate_rows<'n, 'a, C: CrateTable<'n> + ?Sized>(
         return Err(RunIdsError::TwoDigests { fact: pair[0].fact });
     }
 
-    Ok((rows, facts, producers, toolchain_read))
+    Ok((rows, facts, producers, toolchain_read, locked_reads_checkout))
 }
 
 /// The first of `n` rows where `before(i)` is false, `before` true on a prefix: O(log n).
@@ -5453,7 +5468,7 @@ fn locked_digests<'n, 'a, C: CrateTable<'n> + ?Sized>(
     scoped: Option<&crate::engine_check::ScopedUnits>,
     answer: &dyn Answer,
     alloc: Alloc<'a>,
-) -> Result<AVec<'a, [u8; 32]>, RunIdsError<'n>> {
+) -> Result<(AVec<'a, [u8; 32]>, bool), RunIdsError<'n>> {
     const UNSEEN: u8 = 0;
     const OPEN: u8 = 1;
     const DONE: u8 = 2;
@@ -5463,8 +5478,9 @@ fn locked_digests<'n, 'a, C: CrateTable<'n> + ?Sized>(
     let mut state: AVec<'a, u8> = Vec::with_capacity_in(n, alloc);
     state.resize(n, UNSEEN);
     let mut deps: AVec<'a, usize> = Vec::new_in(alloc);
-    // (row, its dependencies pushed)
-    let mut stack: AVec<'a, (usize, bool)> = Vec::new_in(alloc);
+    let mut reads_checkout = false;
+    // (row, nearest locked/checkout-dep requester for errors, its dependencies pushed)
+    let mut stack: AVec<'a, (usize, usize, bool)> = Vec::new_in(alloc);
     for root in 0..n {
         if scoped.is_some_and(|s| !s.allows(root))
             || !matches!(crates.place(root), Place::Fetched { .. } | Place::CheckoutDep)
@@ -5472,8 +5488,8 @@ fn locked_digests<'n, 'a, C: CrateTable<'n> + ?Sized>(
         {
             continue;
         }
-        stack.push((root, false));
-        while let Some((at, expanded)) = stack.pop() {
+        stack.push((root, root, false));
+        while let Some((at, requester, expanded)) = stack.pop() {
             let Some(&at_state) = state.get(at) else {
                 continue;
             };
@@ -5481,8 +5497,8 @@ fn locked_digests<'n, 'a, C: CrateTable<'n> + ?Sized>(
                 continue;
             }
             let place = crates.place(at);
-            if !matches!(place, Place::Fetched { .. } | Place::CheckoutDep) {
-                // Only a locked or checkout-dep crate is pushed (its dependencies are checked below).
+            if !matches!(place, Place::Fetched { .. } | Place::CheckoutDep | Place::Checkout) {
+                // Only locked, checkout-dep, or checkout crates reached from one are pushed.
                 if let Some(slot) = state.get_mut(at) {
                     *slot = DONE;
                 }
@@ -5494,10 +5510,39 @@ fn locked_digests<'n, 'a, C: CrateTable<'n> + ?Sized>(
                 if at_state == OPEN {
                     return Err(RunIdsError::Cycle { krate: crates.name(at) });
                 }
+                if matches!(place, Place::CheckoutDep | Place::Checkout) {
+                    reads_checkout = true;
+                    let scope = blaze_drive::key::crate_scope_name(&crates.key(at));
+                    let own_digest = match answer.checkout_dep_digest(scope, alloc)? {
+                        Some(digest) => digest,
+                        None => match place {
+                            Place::Checkout => {
+                                return Err(RunIdsError::LockedReadsWorkspace {
+                                    krate: crates.name(requester),
+                                    dep: crates.name(at),
+                                });
+                            }
+                            _ => {
+                                return Err(RunIdsError::Unplaced {
+                                    krate: crates.name(at),
+                                    why: "a non-member checkout crate whose `CrateScope` inputs are not known today",
+                                });
+                            }
+                        },
+                    };
+                    if let Some(slot) = digests.get_mut(at) {
+                        *slot = own_digest;
+                    }
+                }
                 if let Some(slot) = state.get_mut(at) {
                     *slot = OPEN;
                 }
-                stack.push((at, true));
+                stack.push((at, requester, true));
+                let dep_requester = if matches!(place, Place::Fetched { .. } | Place::CheckoutDep) {
+                    at
+                } else {
+                    requester
+                };
                 for dep in deps.iter().copied() {
                     let Some(&dep_state) = state.get(dep) else {
                         return Err(RunIdsError::NoRow { krate: crates.name(at), dep });
@@ -5511,11 +5556,14 @@ fn locked_digests<'n, 'a, C: CrateTable<'n> + ?Sized>(
                                 *slot = DONE;
                             }
                         }
-                        Place::Checkout => return Err(RunIdsError::LockedReadsWorkspace { krate: crates.name(at), dep: crates.name(dep) }),
                         Place::Unplaced { why } => return Err(RunIdsError::Unplaced { krate: crates.name(dep), why }),
-                        Place::Fetched { .. } | Place::CheckoutDep if dep_state == OPEN => return Err(RunIdsError::Cycle { krate: crates.name(dep) }),
-                        Place::Fetched { .. } | Place::CheckoutDep if dep_state == UNSEEN => stack.push((dep, false)),
-                        Place::Fetched { .. } | Place::CheckoutDep => {}
+                        Place::Fetched { .. } | Place::CheckoutDep | Place::Checkout if dep_state == OPEN => {
+                            return Err(RunIdsError::Cycle { krate: crates.name(dep) });
+                        }
+                        Place::Fetched { .. } | Place::CheckoutDep | Place::Checkout if dep_state == UNSEEN => {
+                            stack.push((dep, dep_requester, false));
+                        }
+                        Place::Fetched { .. } | Place::CheckoutDep | Place::Checkout => {}
                     }
                 }
                 continue;
@@ -5533,16 +5581,10 @@ fn locked_digests<'n, 'a, C: CrateTable<'n> + ?Sized>(
                     }
                     h.finish().0
                 }
-                Place::CheckoutDep => {
-                    let scope = blaze_drive::key::crate_scope_name(&crates.key(at));
-                    let Some(dep_digest) = answer.checkout_dep_digest(scope, alloc)? else {
-                        return Err(RunIdsError::Unplaced {
-                            krate: crates.name(at),
-                            why: "a non-member checkout crate whose `CrateScope` inputs are not known today",
-                        });
-                    };
+                Place::CheckoutDep | Place::Checkout => {
+                    let own_digest = digests.get(at).copied().unwrap_or(ABSENT.0);
                     let mut h = Hasher::new(CHECKOUT_DEP_DIGEST_DOMAIN);
-                    h.id(&crates.key(at).0).update(&dep_digest);
+                    h.id(&crates.key(at).0).update(&own_digest);
                     h.update(&dep_count);
                     for dep in deps.iter().copied() {
                         if let Some(dep_digest) = digests.get(dep) {
@@ -5561,7 +5603,7 @@ fn locked_digests<'n, 'a, C: CrateTable<'n> + ?Sized>(
             }
         }
     }
-    Ok(digests)
+    Ok((digests, reads_checkout))
 }
 
 impl BodyIds for RunIds<'_> {
@@ -6442,5 +6484,165 @@ mod delta_tests {
             fresh_ids.write(alloc).as_slice(),
             "scoped delta reusing whole-workspace previous must filter out-of-scope units and match fresh scoped RunIds",
         );
+    }
+
+    /// A `[patch.crates-io]` non-member checkout dependency (e.g. `vendor/rustls`,
+    /// `Place::CheckoutDep`) or a fetched crate depending on a workspace member
+    /// (e.g. `blaze_ed25519`, `Place::Checkout`) folds the workspace member's coarse
+    /// `checkout_dep_digest` + transitive closure into its locked digest while keeping the
+    /// workspace member itself at `Grain::Workspace`. Editing the workspace member invalidates
+    /// downstream locked digests even when `UnitGraph` is unchanged; missing coarse inputs are
+    /// refused by name with `RunIdsError::LockedReadsWorkspace`, never guessed.
+    #[test]
+    fn checkout_dep_and_fetched_depending_on_workspace_member_key_and_invalidate_soundly() {
+        struct CoarseAnswer<'a> {
+            digests: &'a [(Name, [u8; 32])],
+        }
+        impl Today for CoarseAnswer<'_> {
+            fn out(&self, _name: Name) -> Option<ContentId> {
+                None
+            }
+            fn cell(&self, _name: Name, _cell: Cell) -> Option<ContentId> {
+                None
+            }
+        }
+        impl Answer for CoarseAnswer<'_> {
+            fn open(
+                &mut self,
+                _cx: &Cx,
+                _name: Name,
+                _seen: &mut dyn FnMut(Seen<'_>) -> Result<(), RunIdsError<'static>>,
+            ) -> Result<bool, RunIdsError<'static>> {
+                Ok(false)
+            }
+            fn skipped(&self, _file: Name) -> bool {
+                false
+            }
+            fn body(
+                &mut self,
+                _cx: &Cx,
+                _check: Name,
+                _tool: Tool,
+                _known: Option<(ContentId, Name)>,
+                out: &mut BodyScratch<'_>,
+            ) -> Result<Option<BodyFacts>, RunIdsError<'static>> {
+                out.clear();
+                Ok(None)
+            }
+            fn checkout_dep_digest(
+                &self,
+                scope: Name,
+                _alloc: Alloc<'_>,
+            ) -> Result<Option<[u8; 32]>, RunIdsError<'static>> {
+                Ok(self.digests.iter().find_map(|&(n, d)| (n == scope).then_some(d)))
+            }
+        }
+
+        const ED25519: u8 = 0x41;
+        const RUSTLS: u8 = 0x42;
+        const QUINN: u8 = 0x43;
+        const DIRECT: u8 = 0x44;
+        const GRAPH: [CrateDef; 5] = [
+            CrateDef { byte: CORE_B, name: "core", place: Place::Toolchain, deps: &[] },
+            CrateDef { byte: ED25519, name: "blaze_ed25519", place: Place::Checkout, deps: &[0] },
+            CrateDef { byte: RUSTLS, name: "rustls", place: Place::CheckoutDep, deps: &[1, 0] },
+            CrateDef {
+                byte: QUINN,
+                name: "quinn_proto",
+                place: Place::Fetched { source: ContentId([QUINN; 32]), files: [0x91; 32] },
+                deps: &[2, 0],
+            },
+            CrateDef {
+                byte: DIRECT,
+                name: "direct_fetched",
+                place: Place::Fetched { source: ContentId([DIRECT; 32]), files: [0x92; 32] },
+                deps: &[1, 0],
+            },
+        ];
+        // Graph without any `CheckoutDep` to specifically verify `reuse_locked` refuses stale
+        // reuse when a `Place::Fetched` crate directly depends on a `Place::Checkout` crate.
+        const DIRECT_ONLY: [CrateDef; 3] = [
+            CrateDef { byte: CORE_B, name: "core", place: Place::Toolchain, deps: &[] },
+            CrateDef { byte: ED25519, name: "blaze_ed25519", place: Place::Checkout, deps: &[0] },
+            CrateDef {
+                byte: DIRECT,
+                name: "direct_fetched",
+                place: Place::Fetched { source: ContentId([DIRECT; 32]), files: [0x92; 32] },
+                deps: &[1, 0],
+            },
+        ];
+
+        let io = bstd::io::Io::simulated(bstd::io::SimWorld::new(19, bstd::io::Limits::USUAL));
+        let Ok(cx) = io.cx(bstd::test::BUDGET, bstd::mem::TASK_FRAME) else { panic!("root context") };
+        let tools = test_tools();
+        let toolchain = ToolchainId([0x77; 32]);
+        let ed_scope = blaze_drive::key::crate_scope_name(&CrateItemKey(ContentId([ED25519; 32])));
+        let rustls_scope = blaze_drive::key::crate_scope_name(&CrateItemKey(ContentId([RUSTLS; 32])));
+
+        let d_before = [(rustls_scope, [0x10; 32]), (ed_scope, [0x21; 32])];
+        let d_after = [(rustls_scope, [0x10; 32]), (ed_scope, [0x22; 32])];
+        let mut ans_before = CoarseAnswer { digests: &d_before };
+        let mut ans_after = CoarseAnswer { digests: &d_after };
+        let crates = MemCrates(&GRAPH);
+
+        let Ok(before) = RunIds::new(&cx, toolchain, &crates, &tools, &[], &[], &mut ans_before, None, Most::USUAL, blaze_own::testing::bump()) else {
+            panic!("RunIds::new must accept CheckoutDep/Fetched depending on workspace member with coarse digest");
+        };
+        let Ok(after) = RunIds::new(&cx, toolchain, &crates, &tools, &[], &[], &mut ans_after, None, Most::USUAL, blaze_own::testing::bump()) else {
+            panic!("RunIds::new after edit must succeed");
+        };
+
+        assert_eq!(before.grain(item_key(ED25519, 1)), Some(Grain::Workspace), "workspace member stays Grain::Workspace");
+        assert_eq!(before.grain(item_key(RUSTLS, 1)), Some(Grain::Dependency), "CheckoutDep is Grain::Dependency");
+        assert_eq!(before.grain(item_key(QUINN, 1)), Some(Grain::Dependency), "Fetched over CheckoutDep is Grain::Dependency");
+        assert_eq!(before.grain(item_key(DIRECT, 1)), Some(Grain::Dependency), "Fetched over Checkout is Grain::Dependency");
+
+        for (label, byte) in [("rustls", RUSTLS), ("quinn_proto", QUINN), ("direct_fetched", DIRECT)] {
+            let Some(b0) = before.body_check(item_key(byte, 7)) else { panic!("{label} before body_check") };
+            let Some(b1) = after.body_check(item_key(byte, 7)) else { panic!("{label} after body_check") };
+            assert_eq!(b0.key, b1.key, "{label}: body identity key stays stable");
+            assert_ne!(
+                b0.reads[0].digest, b1.reads[0].digest,
+                "{label}: editing workspace member blaze_ed25519 must move downstream locked digest"
+            );
+        }
+
+        // Delta reuse control (`UnitGraph` unchanged, no `CheckoutDep` present): `reuse_locked`
+        // MUST NOT stale-reuse `direct_fetched` when its `Place::Checkout` dependency moved.
+        let direct_crates = MemCrates(&DIRECT_ONLY);
+        let d_only_before = [(ed_scope, [0x21; 32])];
+        let d_only_after = [(ed_scope, [0x22; 32])];
+        let mut ans_d0 = CoarseAnswer { digests: &d_only_before };
+        let mut ans_d1 = CoarseAnswer { digests: &d_only_after };
+        let alloc = blaze_own::testing::heap().alloc();
+        let empty_walk = Walked {
+            bodies: Vec::new_in(alloc),
+            edges: Vec::new_in(alloc),
+            facts: Vec::new_in(alloc),
+        };
+        let Ok(prev_ids) = RunIds::from_walked(&cx, toolchain, &direct_crates, None, &tools, &empty_walk, &mut ans_d0, None, Most::USUAL, blaze_own::testing::bump()) else {
+            panic!("direct baseline");
+        };
+        let prev_bytes = prev_ids.write(alloc);
+        let Ok(prev_reloaded) = RunIds::read(prev_bytes.as_slice(), blaze_own::testing::bump()) else {
+            panic!("reload prev_ids must preserve locked_reads_checkout flag");
+        };
+        let unchanged: [Name; 0] = [];
+        let oracle = ChangedList(&unchanged);
+        let Ok(next_ids) = RunIds::from_walked(&cx, toolchain, &direct_crates, None, &tools, &empty_walk, &mut ans_d1, Some((&prev_reloaded, &oracle)), Most::USUAL, blaze_own::testing::bump()) else {
+            panic!("direct delta");
+        };
+        let Some(p0) = prev_ids.body_check(item_key(DIRECT, 7)) else { panic!("direct prev") };
+        let Some(p1) = next_ids.body_check(item_key(DIRECT, 7)) else { panic!("direct next") };
+        assert_ne!(p0.reads[0].digest, p1.reads[0].digest, "reuse_locked must not reuse stale digest across workspace dep edit");
+
+        // Negative control: missing coarse digest for workspace member is refused by name, never guessed.
+        let missing_ed = [(rustls_scope, [0x10; 32])];
+        let mut ans_missing = CoarseAnswer { digests: &missing_ed };
+        match RunIds::new(&cx, toolchain, &crates, &tools, &[], &[], &mut ans_missing, None, Most::USUAL, blaze_own::testing::bump()) {
+            Err(RunIdsError::LockedReadsWorkspace { krate: "rustls", dep: "blaze_ed25519" }) => {}
+            Err(other) => panic!("expected LockedReadsWorkspace(rustls -> blaze_ed25519), got {other}"),
+            Ok(_) => panic!("missing workspace member coarse digest must be refused, never guessed"),
+        }
     }
 }

@@ -1,128 +1,26 @@
-//! Self-Certifying LIR Optimizer (`blaze_lir::simplify::certified_opt`).
+//! Self-Certifying LIR Optimizer Rewrite Verification Suite (`blaze_lir::simplify::certified_opt`).
 //!
-//! Runs Blaze's real LIR optimization pipeline ([`apply_semantic_proofs`] followed by
-//! [`aegraph_optimize`]) and immediately validates `(original, optimized)` via the exact
-//! 2's-complement Bitvector CDCL+LRAT + `BLAZE-PCC-V1` translation validator
-//! ([`super::cert_validate::validate_pass_bv_lrat_with_proofs`]), removing the entire optimizer
-//! from the Trusted Computing Base (Rule 74: verify-once).
-//!
-//! Also provides [`verify_optimizer_rewrite_suite`] and [`verify_optimizer_rewrite_suite_for_width`],
+//! Provides [`verify_optimizer_rewrite_suite`] and [`verify_optimizer_rewrite_suite_for_width`],
 //! which formally certify core 2's-complement algebraic, bitwise, shift, select, and min/max LIR
-//! rewrite rules across ALL scalar integer widths (`i8`, `i16`, `i32`, `i64`) and verify planted
+//! rewrite rules across ALL scalar integer widths (`i8`, `i16`, `i32`, `i64`) via the exact
+//! 2's-complement Bitvector CDCL+LRAT + `BLAZE-PCC-V1` translation validator and verify planted
 //! subtle 2's-complement miscompilation controls are caught with exact counterexamples at every
 //! width.
 //!
 //! Pure sans-IO, `#![no_std]`, `#![forbid(unsafe_code)]`, deterministic, explicit allocator only.
 
-use core::alloc::Allocator;
 use core::fmt::Write as _;
 
 use blaze_cert::bv_lrat::{BvCounterexample, BvOpts};
 use blaze_cert::pcc::{VerifiedArtifact, serialize_envelope};
-use blaze_own::{AString, AVec, Alloc, Vec, format_in};
+use blaze_own::{AString, AVec, Alloc, format_in};
 
-use super::{
-    SimplifyError,
-    cert_validate::{
-        BvTranslationCert, BvTranslationVerdict, validate_pass_bv_lrat,
-        validate_pass_bv_lrat_with_proofs,
-    },
-    egraph::aegraph_optimize,
-    semproof::{CertifiedParamProof, ParamProof, SemProofStats, apply_semantic_proofs},
-};
+use super::cert_validate::{BvTranslationVerdict, validate_pass_bv_lrat};
 use crate::{
-    BlockKind, BuildError, Builder, Flags, Full, Func, IntCond, Op, Ty, Value, View,
+    BlockKind, BuildError, Builder, Flags, Full, Func, IntCond, Op, Ty, Value,
     builder::{Param, Variadic},
     func::Conv,
 };
-
-/// Certified output of [`optimize_and_certify`], pairing the optimized LIR with its
-/// cryptographically sealed `BLAZE-PCC-V1` / Bitvector LRAT translation certificate.
-#[derive(Debug)]
-pub struct CertifiedOptResult<'a, A: Allocator> {
-    pub func: Func<A>,
-    pub cert: BvTranslationCert<'a>,
-    pub stats: SemProofStats,
-}
-
-/// Verdict returned by [`optimize_and_certify`].
-#[derive(Debug)]
-pub enum CertifiedOptVerdict<'a, A: Allocator> {
-    /// Optimizer ran AND the exact 2's-complement BitVec LRAT + `BLAZE-PCC-V1` checker
-    /// independently proved `optimized` refines `original` across all `2^64` inputs.
-    Certified(CertifiedOptResult<'a, A>),
-    /// Optimizer produced a miscompilation — caught with an exact bit-level counterexample.
-    Miscompiled { func: Func<A>, counterexample: BvCounterexample<'a> },
-    /// Optimizer ran, but verification refused or exceeded the conflict budget.
-    Unverified { func: Func<A>, reason: AString<'a> },
-}
-
-impl<A: Allocator> CertifiedOptVerdict<'_, A> {
-    /// `true` iff optimization was independently certified by the BitVec LRAT + `BLAZE-PCC-V1` gate.
-    #[inline]
-    pub fn is_certified(&self) -> bool {
-        matches!(self, CertifiedOptVerdict::Certified(_))
-    }
-
-    /// `true` iff the exact bitvector checker refuted the optimization with a counterexample.
-    #[inline]
-    pub fn is_miscompiled(&self) -> bool {
-        matches!(self, CertifiedOptVerdict::Miscompiled { .. })
-    }
-}
-
-/// Runs Blaze's real optimizer pipeline ([`apply_semantic_proofs`] + [`aegraph_optimize`]) and
-/// immediately validates `(original, optimized)` via [`validate_pass_bv_lrat_with_proofs`],
-/// removing the entire optimizer from the Trusted Computing Base.
-pub fn optimize_and_certify<'a, A: Allocator + Copy>(
-    pass_name: &str,
-    original: View<'_>,
-    proofs: &[CertifiedParamProof<'a>],
-    opts: BvOpts,
-    lir_alloc: A,
-    cert_alloc: Alloc<'a>,
-) -> Result<CertifiedOptVerdict<'a, A>, SimplifyError> {
-    let mut raw_proofs: Vec<ParamProof, A> = Vec::with_capacity_in(proofs.len(), lir_alloc);
-    for certified in proofs {
-        let param_proof = certified.param_proof();
-        raw_proofs.push(param_proof);
-    }
-
-    let sem_out = apply_semantic_proofs(original, &raw_proofs, |_| false, lir_alloc)?;
-    let opt_out = aegraph_optimize(sem_out.func.view(), lir_alloc)?;
-
-    let verdict = validate_pass_bv_lrat_with_proofs(
-        pass_name,
-        original,
-        opt_out.func.view(),
-        &raw_proofs,
-        opts,
-        cert_alloc,
-    );
-
-    match verdict {
-        BvTranslationVerdict::Certified(cert) => {
-            Ok(CertifiedOptVerdict::Certified(CertifiedOptResult {
-                func: opt_out.func,
-                cert,
-                stats: sem_out.stats,
-            }))
-        }
-        BvTranslationVerdict::Miscompiled(counterexample) => {
-            Ok(CertifiedOptVerdict::Miscompiled { func: opt_out.func, counterexample })
-        }
-        BvTranslationVerdict::BudgetExceeded { conflicts } => {
-            let reason = format_in!(
-                cert_alloc,
-                "bv-lrat conflict budget exceeded for `{pass_name}` after {conflicts} conflicts"
-            );
-            Ok(CertifiedOptVerdict::Unverified { func: opt_out.func, reason })
-        }
-        BvTranslationVerdict::Refused { reason } => {
-            Ok(CertifiedOptVerdict::Unverified { func: opt_out.func, reason })
-        }
-    }
-}
 
 /// Certification report for one LIR rewrite rule or planted miscompilation control in
 /// [`verify_optimizer_rewrite_suite`].
@@ -970,7 +868,6 @@ pub fn verify_optimizer_rewrite_suite<'a>(alloc: Alloc<'a>) -> AVec<'a, RewriteR
 
 #[cfg(test)]
 mod tests {
-    use blaze_cert::bv_lrat::{BvBuilder, BvCmp};
     use blaze_cert::pcc::{EffectManifest, verify_pcc_wire};
     use blaze_own::{Erased, testing::TestHeap};
 
@@ -1068,104 +965,6 @@ mod tests {
             }
             assert_eq!(pos, 23, "width `{width_tag}` must certify 23 positive rules");
             assert_eq!(planted, 4, "width `{width_tag}` must refute 4 planted controls");
-        }
-    }
-
-    #[test]
-    fn optimize_and_certify_runs_real_aegraph_and_semproof_with_pcc() {
-        let erased = Erased::new(TestHeap);
-        let alloc = erased.handle();
-
-        // Mint a kernel-verified NonZero proof for param 0 (`x`) via exact BitVec LRAT + PCC.
-        let mut bvb = BvBuilder::new_in(alloc);
-        let x_bv = bvb.add_bv_var("x", 64);
-        let one_bv = bvb.bv_const(1, 64);
-        let x_ge_1 = bvb.cmp(BvCmp::Uge, x_bv, one_bv);
-        bvb.add_assume(x_ge_1);
-        let (nz_proof, nz_artifact) = CertifiedParamProof::certify_non_zero_from_bv(
-            "opt_certify_nonzero_x",
-            0,
-            x_bv,
-            &mut bvb,
-            BvOpts::default_fast(),
-            alloc,
-        )
-        .expect("x >=u 1 must certify NonZero via BitVec LRAT + PCC");
-        assert!(nz_artifact.checked_steps() > 0, "NonZero proof must have > 0 checked steps");
-
-        // Build a messy 64-bit LIR function with a NonZero guard + redundant arithmetic:
-        //   if x == 0 { trap } else { return (x + 0) ^ (y ^ y) }
-        let mut b = Builder::<TestHeap, Full>::new_in(64, TestHeap);
-        let sig = b.sig(
-            Conv::C,
-            Variadic::No,
-            &[Param::of(Ty::I64), Param::of(Ty::I64)],
-            &[Param::of(Ty::I64)],
-        );
-        b.set_signature(sig);
-        let entry = b.create_block(BlockKind::Normal);
-        let trap_blk = b.create_block(BlockKind::Cold);
-        let work_blk = b.create_block(BlockKind::Normal);
-
-        b.begin(entry);
-        let x = b.param(Ty::I64);
-        let y = b.param(Ty::I64);
-        let zero = b.iconst(Ty::I64, 0);
-        let is_zero = b.icmp(IntCond::Eq, x, zero);
-        b.br(Flags::NONE, is_zero, (trap_blk, &[]), (work_blk, &[]));
-
-        b.begin(trap_blk);
-        b.trap(1);
-
-        b.begin(work_blk);
-        let x_plus_0 = b.binary(Op::Add, Flags::NONE, x, zero);
-        let y_xor_y = b.binary(Op::Xor, Flags::NONE, y, y);
-        let res = b.binary(Op::Xor, Flags::NONE, x_plus_0, y_xor_y);
-        b.ret(&[res]);
-
-        let original = b.finish_checked().expect("valid messy LIR function");
-
-        let verdict = optimize_and_certify(
-            "semproof_plus_aegraph",
-            original.view(),
-            &[nz_proof],
-            BvOpts::default_fast(),
-            TestHeap,
-            alloc,
-        )
-        .expect("optimize_and_certify must succeed");
-
-        match verdict {
-            CertifiedOptVerdict::Certified(out) => {
-                assert!(
-                    out.stats.nonzero_guards_elided >= 1,
-                    "semproof must elide at least one NonZero guard"
-                );
-                assert!(
-                    out.func.view().len() < original.view().len(),
-                    "optimized function must shrink (before={}, after={})",
-                    original.view().len(),
-                    out.func.view().len(),
-                );
-                assert!(
-                    out.cert.verified.checked_steps() > 0,
-                    "VerifiedArtifact must report > 0 checked LRAT steps"
-                );
-                assert!(
-                    out.cert.lrat_cert.fresh_verified,
-                    "fresh independent LRAT check must pass"
-                );
-
-                let effects = EffectManifest::pure_total();
-                let wire = serialize_envelope(&out.cert.envelope, alloc);
-                let round_tripped = verify_pcc_wire(wire.as_str(), &effects, alloc)
-                    .expect("serialized BLAZE-PCC-V1 envelope must verify from wire");
-                assert!(
-                    round_tripped.checked_steps() > 0,
-                    "wire-verified artifact must report > 0 checked steps"
-                );
-            }
-            other => panic!("expected CertifiedOptVerdict::Certified, got {other:?}"),
         }
     }
 }

@@ -5,12 +5,17 @@
 			"who": "fox",
 			"part": "foxTail2",
 			"into": "the ground",
-			"worst": 0.10554267620933308,
-			"at": "(0.18, -0.07, 3.58), scene roof, 15.42 s",
+			"worst": 0.10232054813079808,
+			"at": "(1.29, -0.00, 2.02), scene pet, 17.35 s",
 			"acts": [
+				"fox curl idle",
+				"fox curl sad",
 				"fox lie idle",
+				"fox lie press",
 				"fox lie sad",
 				"fox lie shiver",
+				"fox lie sleepyLook",
+				"fox lie yawn",
 				"fox sit beg",
 				"fox sit content",
 				"fox sit idle",
@@ -19,15 +24,17 @@
 				"fox sit sad",
 				"fox sit scratchEar",
 				"fox sit sleepyLook",
+				"fox sit tailSweep",
 				"fox sit watchKeys",
 				"fox sit yawn",
 				"fox stand idle",
-				"fox stand rearUp",
+				"fox stand sad",
+				"fox stand shake",
 				"fox stand tailTouch",
-				"fox stand walking",
 				"fox stand walking clover > pool",
 				"fox stand walking hearthDry > pool",
-				"fox stand walking pool > markOut"
+				"fox stand walking pool > mark",
+				"fox stand walking spanner > pool"
 			]
 		},
 		{
@@ -35,10 +42,13 @@
 			"who": "fox",
 			"part": "foxTail3",
 			"into": "the ground",
-			"worst": 0.22632815217769,
-			"at": "(1.19, -0.18, 3.70), scene tailFire, 17.37 s",
+			"worst": 0.09939624828940986,
+			"at": "(1.47, -0.03, 3.88), scene tailFire, 14.95 s",
 			"acts": [
+				"fox curl idle",
 				"fox lie idle",
+				"fox lie sad",
+				"fox lie shiver",
 				"fox sit beg",
 				"fox sit content",
 				"fox sit idle",
@@ -48,28 +58,31 @@
 				"fox sit tailSweep",
 				"fox sit watchKeys",
 				"fox sit yawn",
-				"fox stand dig",
 				"fox stand fret",
+				"fox stand happy",
 				"fox stand idle",
 				"fox stand sad",
 				"fox stand shake",
-				"fox stand sneeze",
+				"fox stand sniff",
 				"fox stand tailTouch",
 				"fox stand walking",
-				"fox stand walking beside > burrow",
-				"fox stand walking burrow > pool",
+				"fox stand walking burrow > beside",
+				"fox stand walking burrow > clover",
+				"fox stand walking burrow > hearthDry",
+				"fox stand walking burrow > log",
+				"fox stand walking clover > beside",
 				"fox stand walking clover > hearth",
 				"fox stand walking clover > hearthDry",
+				"fox stand walking clover > log",
+				"fox stand walking clover > markOut",
 				"fox stand walking clover > nest",
-				"fox stand walking clover > pool",
 				"fox stand walking clover > spanner",
-				"fox stand walking clover > warm",
-				"fox stand walking clover > watch",
-				"fox stand walking hearth > mark",
+				"fox stand walking hearth > burrow",
+				"fox stand walking hearth > nest",
 				"fox stand walking hearth > pool",
 				"fox stand walking hearth > warm",
-				"fox stand walking hearthDry > nest",
 				"fox stand walking hearthDry > pool",
+				"fox stand walking hearthDry > watch",
 				"fox stand walking log > beside",
 				"fox stand walking log > burrow",
 				"fox stand walking log > clover",
@@ -82,124 +95,37 @@
 				"fox stand walking log > spanner",
 				"fox stand walking log > warm",
 				"fox stand walking log > watch",
+				"fox stand walking mark > burrow",
+				"fox stand walking mark > hearthDry",
+				"fox stand walking mark > log",
+				"fox stand walking mark > nest",
 				"fox stand walking mark > spanner",
-				"fox stand walking markOut > burrow",
-				"fox stand walking markOut > hearth",
-				"fox stand walking markOut > mark",
-				"fox stand walking markOut > spanner",
-				"fox stand walking markOut > warm",
+				"fox stand walking mark > warm",
+				"fox stand walking markOut > watch",
 				"fox stand walking nest > hearthDry",
 				"fox stand walking nest > pool",
+				"fox stand walking nest > warm",
 				"fox stand walking pool > beside",
 				"fox stand walking pool > burrow",
 				"fox stand walking pool > clover",
 				"fox stand walking pool > hearth",
 				"fox stand walking pool > hearthDry",
-				"fox stand walking pool > log",
 				"fox stand walking pool > mark",
 				"fox stand walking pool > markOut",
 				"fox stand walking pool > nest",
 				"fox stand walking pool > spanner",
 				"fox stand walking pool > warm",
 				"fox stand walking pool > watch",
+				"fox stand walking spanner > clover",
 				"fox stand walking spanner > pool",
-				"fox stand walking to pool",
+				"fox stand walking warm > hearth",
 				"fox stand walking warm > pool",
 				"fox stand walking watch > beside",
+				"fox stand walking watch > log",
+				"fox stand walking watch > mark",
 				"fox stand walking watch > markOut",
+				"fox stand walking watch > nest",
 				"fox stand walking watch > pool"
-			]
-		},
-		{
-			"kind": "into",
-			"who": "fox",
-			"part": "foxTail3",
-			"into": "robot robotFootR",
-			"worst": 0.04416200312032992,
-			"at": "(0.33, 0.19, 1.54), robot startle, 0.18 s",
-			"acts": [
-				"robot ack; fox stand idle",
-				"robot alarm; fox stand idle",
-				"robot awe; fox stand idle",
-				"robot cheer; fox stand idle",
-				"robot comfort; fox stand idle",
-				"robot crumb; fox stand idle",
-				"robot douse; fox stand idle",
-				"robot enter; fox stand idle",
-				"robot glance; fox stand idle",
-				"robot goodnight; fox stand idle",
-				"robot handOut; fox stand idle",
-				"robot idle; fox stand idle",
-				"robot kettlePeer; fox stand idle",
-				"robot lamp; fox stand idle",
-				"robot lookUp; fox stand idle",
-				"robot nod; fox stand idle",
-				"robot notice; fox stand idle",
-				"robot pat; fox stand idle",
-				"robot peek; fox stand idle",
-				"robot peer; fox stand idle",
-				"robot pet; fox stand idle",
-				"robot powerDown; fox stand idle",
-				"robot rainLook; fox stand idle",
-				"robot read; fox stand idle",
-				"robot read; fox stand tailTouch",
-				"robot startle; fox stand idle",
-				"robot still; fox stand idle",
-				"robot storyKey; fox stand idle",
-				"robot stretch; fox stand idle",
-				"robot think; fox stand idle",
-				"robot toFox; fox stand idle",
-				"robot type; fox stand idle",
-				"robot watch; fox stand idle",
-				"robot wave; fox stand idle",
-				"robot wipe; fox stand idle"
-			]
-		},
-		{
-			"kind": "into",
-			"who": "fox",
-			"part": "foxTail3",
-			"into": "robot robotBody",
-			"worst": 0.034146024431006894,
-			"at": "(0.38, 0.29, 1.47), robot powerUp, 0.13 s",
-			"acts": [
-				"robot ack; fox stand idle",
-				"robot alarm; fox stand idle",
-				"robot awe; fox stand idle",
-				"robot cheer; fox stand idle",
-				"robot comfort; fox stand idle",
-				"robot crumb; fox stand idle",
-				"robot douse; fox stand idle",
-				"robot enter; fox stand idle",
-				"robot glance; fox stand idle",
-				"robot goodnight; fox stand idle",
-				"robot handOut; fox stand idle",
-				"robot idle; fox stand idle",
-				"robot kettlePeer; fox stand idle",
-				"robot lamp; fox stand idle",
-				"robot lookUp; fox stand idle",
-				"robot nod; fox stand idle",
-				"robot notice; fox stand idle",
-				"robot pat; fox stand idle",
-				"robot peek; fox stand idle",
-				"robot peer; fox stand idle",
-				"robot pet; fox stand idle",
-				"robot powerDown; fox stand idle",
-				"robot powerUp; fox stand idle",
-				"robot rainLook; fox stand idle",
-				"robot read; fox stand idle",
-				"robot read; fox stand shake",
-				"robot read; fox stand stretch",
-				"robot startle; fox stand idle",
-				"robot still; fox stand idle",
-				"robot storyKey; fox stand idle",
-				"robot stretch; fox stand idle",
-				"robot think; fox stand idle",
-				"robot toFox; fox stand idle",
-				"robot type; fox stand idle",
-				"robot watch; fox stand idle",
-				"robot wave; fox stand idle",
-				"robot wipe; fox stand idle"
 			]
 		},
 		{
@@ -207,23 +133,25 @@
 			"who": "fox",
 			"part": "tail",
 			"into": "",
-			"worst": 0.09853144338293089,
-			"at": "fox routes 14/26: warm > log > warm > clover > warm > spanner > hearthDry, 49.70 s",
+			"worst": 0.07296073629651183,
+			"at": "fox routes 5/26: mark > markOut > mark > warm > mark > hearthDry > mark, 31.00 s",
 			"acts": [
 				"fox curl idle",
+				"fox curl sad",
 				"fox lie idle",
+				"fox lie press",
 				"fox sit content",
 				"fox sit idle",
-				"fox sit sleepyLook",
-				"fox sit tailSweep",
+				"fox sit watchKeys",
+				"fox stand creep",
 				"fox stand excited",
 				"fox stand fluff",
 				"fox stand fret",
 				"fox stand gather",
 				"fox stand happy",
 				"fox stand idle",
+				"fox stand jump",
 				"fox stand pawLift",
-				"fox stand rearUp",
 				"fox stand sad",
 				"fox stand shake",
 				"fox stand sneeze",
@@ -240,7 +168,6 @@
 				"fox stand walking beside > nest",
 				"fox stand walking beside > pool",
 				"fox stand walking beside > spanner",
-				"fox stand walking beside > warm",
 				"fox stand walking beside > watch",
 				"fox stand walking burrow > beside",
 				"fox stand walking burrow > clover",
@@ -251,6 +178,7 @@
 				"fox stand walking burrow > markOut",
 				"fox stand walking burrow > nest",
 				"fox stand walking burrow > pool",
+				"fox stand walking burrow > spanner",
 				"fox stand walking burrow > warm",
 				"fox stand walking burrow > watch",
 				"fox stand walking clover > beside",
@@ -264,7 +192,6 @@
 				"fox stand walking clover > spanner",
 				"fox stand walking clover > warm",
 				"fox stand walking clover > watch",
-				"fox stand walking hearth > beside",
 				"fox stand walking hearth > burrow",
 				"fox stand walking hearth > clover",
 				"fox stand walking hearth > log",
@@ -276,6 +203,7 @@
 				"fox stand walking hearthDry > beside",
 				"fox stand walking hearthDry > burrow",
 				"fox stand walking hearthDry > clover",
+				"fox stand walking hearthDry > hearth",
 				"fox stand walking hearthDry > log",
 				"fox stand walking hearthDry > mark",
 				"fox stand walking hearthDry > markOut",
@@ -294,6 +222,7 @@
 				"fox stand walking log > spanner",
 				"fox stand walking log > warm",
 				"fox stand walking log > watch",
+				"fox stand walking mark > beside",
 				"fox stand walking mark > burrow",
 				"fox stand walking mark > clover",
 				"fox stand walking mark > hearth",
@@ -305,16 +234,13 @@
 				"fox stand walking mark > spanner",
 				"fox stand walking mark > warm",
 				"fox stand walking mark > watch",
-				"fox stand walking markOut > beside",
 				"fox stand walking markOut > burrow",
 				"fox stand walking markOut > clover",
 				"fox stand walking markOut > hearth",
 				"fox stand walking markOut > hearthDry",
 				"fox stand walking markOut > log",
-				"fox stand walking markOut > mark",
 				"fox stand walking markOut > nest",
 				"fox stand walking markOut > pool",
-				"fox stand walking markOut > spanner",
 				"fox stand walking markOut > watch",
 				"fox stand walking nest > beside",
 				"fox stand walking nest > burrow",
@@ -340,42 +266,30 @@
 				"fox stand walking pool > spanner",
 				"fox stand walking pool > warm",
 				"fox stand walking pool > watch",
-				"fox stand walking spanner > beside",
-				"fox stand walking spanner > burrow",
-				"fox stand walking spanner > clover",
 				"fox stand walking spanner > mark",
-				"fox stand walking spanner > markOut",
 				"fox stand walking spanner > nest",
 				"fox stand walking spanner > pool",
 				"fox stand walking spanner > warm",
-				"fox stand walking to burrow",
-				"fox stand walking to hearth",
-				"fox stand walking to hearthDry",
-				"fox stand walking to log",
-				"fox stand walking to markOut",
-				"fox stand walking to nest",
-				"fox stand walking to pool",
-				"fox stand walking to warm",
-				"fox stand walking to watch",
 				"fox stand walking warm > beside",
 				"fox stand walking warm > burrow",
 				"fox stand walking warm > clover",
 				"fox stand walking warm > hearth",
 				"fox stand walking warm > hearthDry",
-				"fox stand walking warm > log",
-				"fox stand walking warm > markOut",
+				"fox stand walking warm > mark",
 				"fox stand walking warm > nest",
 				"fox stand walking warm > pool",
 				"fox stand walking warm > spanner",
-				"fox stand walking watch > beside",
 				"fox stand walking watch > burrow",
 				"fox stand walking watch > clover",
 				"fox stand walking watch > hearth",
 				"fox stand walking watch > hearthDry",
+				"fox stand walking watch > log",
 				"fox stand walking watch > mark",
+				"fox stand walking watch > markOut",
 				"fox stand walking watch > nest",
 				"fox stand walking watch > pool",
-				"fox stand walking watch > spanner"
+				"fox stand walking watch > spanner",
+				"fox stand walking watch > warm"
 			]
 		},
 		{
@@ -387,67 +301,24 @@
 			"at": "(0.27, 0.52, 1.20), robot kettlePeer, 1.57 s",
 			"acts": [
 				"robot alarm",
+				"robot bandageWrap",
 				"robot enter",
 				"robot glance",
 				"robot idle",
 				"robot kettlePeer",
 				"robot notice",
 				"robot pat",
+				"robot pawLet",
+				"robot pawTake",
 				"robot peer",
 				"robot pet",
 				"robot read",
 				"robot storyKey",
 				"robot think",
+				"robot thornPull",
 				"robot toFox",
-				"robot type"
-			]
-		},
-		{
-			"kind": "into",
-			"who": "robot",
-			"part": "robotFootR",
-			"into": "fox foxTail3",
-			"worst": 0.019126960897207834,
-			"at": "(0.38, 0.15, 1.60), robot lookUp, 0.25 s",
-			"acts": [
-				"robot ack; fox stand idle",
-				"robot awe; fox stand idle",
-				"robot comfort; fox stand idle",
-				"robot crumb; fox stand idle",
-				"robot douse; fox stand idle",
-				"robot enter; fox stand idle",
-				"robot glance; fox stand idle",
-				"robot goodnight; fox stand idle",
-				"robot idle; fox stand idle",
-				"robot lamp; fox stand idle",
-				"robot lookUp; fox stand idle",
-				"robot nod; fox stand idle",
-				"robot notice; fox stand idle",
-				"robot pat; fox stand idle",
-				"robot peek; fox stand idle",
-				"robot pet; fox stand idle",
-				"robot powerDown; fox stand idle",
-				"robot rainLook; fox stand idle",
-				"robot read; fox stand idle",
-				"robot still; fox stand idle",
-				"robot storyKey; fox stand idle",
-				"robot stretch; fox stand idle",
-				"robot think; fox stand idle",
-				"robot toFox; fox stand idle",
-				"robot watch; fox stand idle",
-				"robot wave; fox stand idle"
-			]
-		},
-		{
-			"kind": "into",
-			"who": "robot",
-			"part": "robotBody",
-			"into": "fox foxTail3",
-			"worst": 0.013583027939676251,
-			"at": "(0.39, 0.34, 1.72), fox stand at beside, 1.90 s",
-			"acts": [
-				"robot read; fox stand shake",
-				"robot think; fox stand idle"
+				"robot type",
+				"robot walking"
 			]
 		},
 		{
@@ -458,29 +329,24 @@
 			"worst": 0.07631804707250892,
 			"at": "robot pat, 2.18 s",
 			"acts": [
+				"robot comfort",
 				"robot gaugeLook",
 				"robot gaugeTap",
 				"robot idle",
 				"robot nod",
 				"robot pat",
+				"robot pawLet",
+				"robot pawTake",
 				"robot pet",
+				"robot powerUp",
 				"robot walking",
-				"robot walking back > kettle",
+				"robot walking back > edge",
+				"robot walking back > firebox",
+				"robot walking back > puddle",
 				"robot walking edge > firebox",
-				"robot walking edge > gauge",
-				"robot walking firebox > back",
-				"robot walking firebox > edge",
-				"robot walking firebox > terminal",
 				"robot walking gauge > back",
-				"robot walking gauge > kettle",
-				"robot walking gauge > terminal",
-				"robot walking kettle > firebox",
-				"robot walking puddle > firebox",
-				"robot walking puddle > terminal",
-				"robot walking terminal > firebox",
-				"robot walking terminal > gauge",
-				"robot walking terminal > puddle",
-				"robot walking to gauge"
+				"robot walking gauge > edge",
+				"robot walking kettle > firebox"
 			]
 		},
 		{
@@ -488,47 +354,28 @@
 			"who": "robot",
 			"part": "hand L",
 			"into": "",
-			"worst": 0.022146610220923815,
-			"at": "robot routes 3/7: gauge > kettle > gauge > puddle > gauge > edge > gauge, 27.78 s",
+			"worst": 0.025619143620368053,
+			"at": "robot routes 3/7: gauge > kettle > gauge > puddle > gauge > edge > gauge, 14.53 s",
 			"acts": [
 				"robot cheer",
 				"robot nod",
+				"robot pawLet",
+				"robot pawTake",
 				"robot powerUp",
 				"robot walking",
+				"robot walking back > edge",
+				"robot walking back > firebox",
+				"robot walking back > puddle",
 				"robot walking edge > firebox",
-				"robot walking firebox > back",
-				"robot walking firebox > edge",
+				"robot walking edge > gauge",
 				"robot walking firebox > terminal",
-				"robot walking gauge > kettle",
-				"robot walking gauge > puddle",
+				"robot walking gauge > back",
+				"robot walking gauge > edge",
 				"robot walking gauge > terminal",
 				"robot walking kettle > firebox",
 				"robot walking kettle > gauge",
-				"robot walking kettle > terminal",
-				"robot walking puddle > back",
-				"robot walking puddle > firebox",
 				"robot walking puddle > gauge",
-				"robot walking puddle > terminal",
-				"robot walking terminal > firebox",
-				"robot walking terminal > gauge",
-				"robot walking terminal > puddle",
-				"robot walking to gauge"
-			]
-		},
-		{
-			"kind": "into",
-			"who": "robot",
-			"part": "robotKey",
-			"into": "desk-crate",
-			"worst": 0.028821564437206515,
-			"at": "(-0.11, 0.49, 1.05), robot routes 1/7: terminal > gauge > terminal > kettle > terminal > puddle > terminal, 28.92 s",
-			"acts": [
-				"robot walking",
-				"robot walking terminal > gauge",
-				"robot walking terminal > kettle",
-				"robot walking to gauge",
-				"robot walking to kettle",
-				"robot walking to puddle"
+				"robot walking puddle > terminal"
 			]
 		},
 		{
@@ -536,49 +383,12 @@
 			"who": "fox",
 			"part": "foxTailB",
 			"into": "the ground",
-			"worst": 0.05283678171802772,
-			"at": "(0.89, 0.05, 2.07), robot kettlePeer, 2.03 s",
+			"worst": 0.07644169221212241,
+			"at": "(0.75, 0.02, 2.06), scene comfort, 1.18 s",
 			"acts": [
-				"fox sit idle",
-				"fox stand walking hearth > beside",
-				"fox stand walking pool > beside",
-				"fox stand walking pool > mark"
-			]
-		},
-		{
-			"kind": "into",
-			"who": "robot",
-			"part": "robotForeR",
-			"into": "stove",
-			"worst": 0.14628601154787801,
-			"at": "(-2.42, 0.60, 2.67), robot kettleLid, 11.33 s",
-			"acts": [
-				"robot idle",
-				"robot kettleGrab",
-				"robot kettleLid",
-				"robot kettlePut",
-				"robot walking",
-				"robot walking edge > kettle",
-				"robot walking kettle > back",
-				"robot walking kettle > firebox",
-				"robot walking kettle > gauge",
-				"robot walking kettle > terminal",
-				"robot walking puddle > kettle"
-			]
-		},
-		{
-			"kind": "into",
-			"who": "robot",
-			"part": "robotForeL",
-			"into": "stove",
-			"worst": 0.12880078077916463,
-			"at": "(-2.33, 0.35, 2.63), robot routes 4/7: gauge > firebox > gauge > back > kettle > puddle > kettle, 44.93 s",
-			"acts": [
-				"robot walking",
-				"robot walking back > kettle",
-				"robot walking kettle > edge",
-				"robot walking kettle > puddle",
-				"robot walking to kettle"
+				"fox curl idle",
+				"fox stand sad",
+				"fox stand walking pool > beside"
 			]
 		},
 		{
@@ -598,33 +408,13 @@
 			"who": "fox",
 			"part": "foxRFu",
 			"into": "the ground",
-			"worst": 0.06211904998903084,
-			"at": "(-3.11, 0.04, -0.75), fox curl at hearthDry, 26.43 s",
-			"acts": [
-				"fox curl idle",
-				"fox lie idle",
-				"fox stand stretch",
-				"fox stand walking beside > nest"
-			]
-		},
-		{
-			"kind": "into",
-			"who": "fox",
-			"part": "foxChest",
-			"into": "the ground",
-			"worst": 0.13284339737921205,
-			"at": "(-1.44, -0.03, 2.61), fox lie at nest, 22.58 s",
+			"worst": 0.005681415904002313,
+			"at": "(1.39, 0.09, 1.61), fox curl at beside, 1.47 s",
 			"acts": [
 				"fox curl idle",
 				"fox curl sad",
-				"fox curl sigh",
 				"fox lie idle",
-				"fox lie press",
-				"fox lie sad",
-				"fox lie shiver",
-				"fox lie sleepyLook",
-				"fox lie yawn",
-				"fox sit idle"
+				"fox lie press"
 			]
 		},
 		{
@@ -632,8 +422,8 @@
 			"who": "fox",
 			"part": "foxHead",
 			"into": "the ground",
-			"worst": 0.03868505893273527,
-			"at": "(1.17, 0.06, 2.11), scene comfort, 17.47 s",
+			"worst": 0.018498624331231645,
+			"at": "(1.14, 0.08, 1.86), scene comfort, 13.03 s",
 			"acts": [
 				"fox curl idle",
 				"fox curl sad",
@@ -647,10 +437,11 @@
 			"who": "fox",
 			"part": "foxJaw",
 			"into": "the ground",
-			"worst": 0.030821369660104653,
-			"at": "(1.08, 0.07, 2.11), scene comfort, 16.65 s",
+			"worst": 0.022701031494210794,
+			"at": "(1.20, 0.08, 1.86), scene comfort, 12.63 s",
 			"acts": [
 				"fox curl idle",
+				"fox curl sad",
 				"fox curl sigh",
 				"fox lie idle"
 			]
@@ -660,17 +451,10 @@
 			"who": "fox",
 			"part": "foxLFu",
 			"into": "the ground",
-			"worst": 0.06840693587246591,
-			"at": "(0.65, 0.03, 2.11), scene pet, 20.48 s",
+			"worst": 0.010554591577309674,
+			"at": "(0.59, 0.09, 2.09), fox curl at pool, 3.25 s",
 			"acts": [
-				"fox curl idle",
-				"fox lie idle",
-				"fox lie yawn",
-				"fox sit idle",
-				"fox stand stretch",
-				"fox stand walking burrow > nest",
-				"fox stand walking log > nest",
-				"fox stand walking spanner > nest"
+				"fox curl idle"
 			]
 		},
 		{
@@ -678,11 +462,15 @@
 			"who": "fox",
 			"part": "foxTail3",
 			"into": "lump",
-			"worst": 0.04165854846617528,
-			"at": "(-0.53, 0.07, 2.56), fox routes 13/26: warm > nest > warm > pool > warm > burrow > warm, 53.72 s",
+			"worst": 0.02991653240377462,
+			"at": "(-0.49, 0.08, 2.55), fox routes 13/26: warm > nest > warm > pool > warm > burrow > warm, 55.40 s",
 			"acts": [
+				"fox curl idle",
+				"fox lie idle",
 				"fox sit idle",
-				"fox sit tailSweep",
+				"fox sit scratchEar",
+				"fox sit watchKeys",
+				"fox sit yawn",
 				"fox stand dig",
 				"fox stand happy",
 				"fox stand idle",
@@ -690,13 +478,17 @@
 				"fox stand sniff",
 				"fox stand tailTouch",
 				"fox stand walking burrow > warm",
-				"fox stand walking nest > warm",
+				"fox stand walking hearthDry > warm",
 				"fox stand walking pool > warm",
 				"fox stand walking warm > beside",
+				"fox stand walking warm > burrow",
 				"fox stand walking warm > clover",
 				"fox stand walking warm > hearth",
-				"fox stand walking warm > mark",
+				"fox stand walking warm > hearthDry",
+				"fox stand walking warm > log",
 				"fox stand walking warm > markOut",
+				"fox stand walking warm > nest",
+				"fox stand walking warm > pool",
 				"fox stand walking watch > warm"
 			]
 		},
@@ -705,8 +497,8 @@
 			"who": "fox",
 			"part": "foxTail2",
 			"into": "lump",
-			"worst": 0.012857214643882162,
-			"at": "(-0.92, 0.11, 2.82), fox stand at warm, 9.18 s",
+			"worst": 0.012541804528976477,
+			"at": "(-0.95, 0.11, 2.83), fox stand at warm, 0.62 s",
 			"acts": [
 				"fox curl idle",
 				"fox lie idle",
@@ -751,245 +543,36 @@
 			"who": "fox",
 			"part": "foxTailB",
 			"into": "lump",
-			"worst": 0.012692267634401525,
-			"at": "(-0.99, 0.11, 2.76), fox stand at warm, 19.08 s",
+			"worst": 0.01018526952177809,
+			"at": "(-0.62, 0.11, 2.63), fox routes 13/26: warm > nest > warm > pool > warm > burrow > warm, 57.23 s",
 			"acts": [
-				"fox stand dig",
 				"fox stand happy",
 				"fox stand idle",
 				"fox stand sneeze",
 				"fox stand sniff",
-				"fox stand tailTouch",
-				"fox stand walking burrow > warm",
 				"fox stand walking pool > warm",
 				"fox stand walking warm > beside",
+				"fox stand walking warm > burrow",
 				"fox stand walking warm > clover",
 				"fox stand walking warm > hearth",
 				"fox stand walking warm > hearthDry",
 				"fox stand walking warm > log",
 				"fox stand walking warm > markOut",
 				"fox stand walking warm > nest",
-				"fox stand walking warm > spanner",
+				"fox stand walking warm > pool",
 				"fox stand walking watch > warm"
 			]
 		},
 		{
 			"kind": "into",
 			"who": "fox",
-			"part": "foxHips",
-			"into": "the ground",
-			"worst": 0.014258010390872572,
-			"at": "(-0.63, 0.01, 3.11), fox lie at warm, 16.28 s",
-			"acts": [
-				"fox sit idle",
-				"fox sit tailSweep"
-			]
-		},
-		{
-			"kind": "into",
-			"who": "fox",
-			"part": "foxTailA",
-			"into": "lump",
-			"worst": 0.009773492858234256,
-			"at": "(-0.78, 0.11, 2.84), fox sit at warm, 8.67 s",
-			"acts": [
-				"fox lie idle",
-				"fox lie shiver",
-				"fox lie sleepyLook",
-				"fox lie yawn",
-				"fox sit idle"
-			]
-		},
-		{
-			"kind": "into",
-			"who": "fox",
-			"part": "foxTail3",
-			"into": "stove",
-			"worst": 0.03470469536443438,
-			"at": "(-2.28, 0.23, 2.55), scene bird, 19.45 s",
-			"acts": [
-				"fox curl idle",
-				"fox lie idle",
-				"fox lie shiver",
-				"fox lie sleepyLook",
-				"fox lie yawn",
-				"fox sit content",
-				"fox sit idle",
-				"fox sit scratchEar",
-				"fox sit sleepyLook",
-				"fox sit watchKeys",
-				"fox sit yawn",
-				"fox stand dig",
-				"fox stand idle",
-				"fox stand rearUp",
-				"fox stand shake",
-				"fox stand stretch",
-				"fox stand walking",
-				"fox stand walking nest > beside",
-				"fox stand walking nest > burrow",
-				"fox stand walking nest > clover",
-				"fox stand walking nest > hearth",
-				"fox stand walking nest > hearthDry",
-				"fox stand walking nest > log",
-				"fox stand walking nest > mark",
-				"fox stand walking nest > markOut",
-				"fox stand walking nest > pool",
-				"fox stand walking nest > spanner",
-				"fox stand walking nest > warm",
-				"fox stand walking nest > watch",
-				"fox stand walking spanner > nest",
-				"fox stand walking warm > nest",
-				"fox stand walking watch > nest"
-			]
-		},
-		{
-			"kind": "into",
-			"who": "fox",
-			"part": "foxTail2",
-			"into": "stove",
-			"worst": 0.011569020388887769,
-			"at": "(-2.12, 0.69, 2.80), fox stand at nest, 23.47 s",
-			"acts": [
-				"fox stand stretch"
-			]
-		},
-		{
-			"kind": "into",
-			"who": "fox",
-			"part": "foxTailB",
-			"into": "stove",
-			"worst": 0.009123985241070776,
-			"at": "(-2.12, 0.38, 2.81), fox routes 6/26: mark > hearth > mark > watch > mark > nest > mark, 55.37 s",
-			"acts": [
-				"fox curl idle",
-				"fox lie idle",
-				"fox lie shiver",
-				"fox lie sleepyLook",
-				"fox lie yawn",
-				"fox sit content",
-				"fox sit idle",
-				"fox sit scratchEar",
-				"fox sit sleepyLook",
-				"fox sit watchKeys",
-				"fox sit yawn",
-				"fox stand dig",
-				"fox stand happy",
-				"fox stand idle",
-				"fox stand shake",
-				"fox stand sneeze",
-				"fox stand walking",
-				"fox stand walking nest > beside",
-				"fox stand walking nest > burrow",
-				"fox stand walking nest > clover",
-				"fox stand walking nest > hearth",
-				"fox stand walking nest > hearthDry",
-				"fox stand walking nest > log",
-				"fox stand walking nest > mark",
-				"fox stand walking nest > markOut",
-				"fox stand walking nest > pool",
-				"fox stand walking nest > spanner",
-				"fox stand walking nest > warm",
-				"fox stand walking nest > watch",
-				"fox stand walking spanner > nest",
-				"fox stand walking warm > nest",
-				"fox stand walking watch > nest"
-			]
-		},
-		{
-			"kind": "into",
-			"who": "fox",
-			"part": "foxNeck",
-			"into": "lump",
-			"worst": 0.027029498228840376,
-			"at": "(-1.21, 0.05, 2.72), fox curl at nest, 23.10 s",
-			"acts": [
-				"fox curl idle"
-			]
-		},
-		{
-			"kind": "into",
-			"who": "fox",
-			"part": "foxHead",
-			"into": "lump",
-			"worst": 0.007136943153587774,
-			"at": "(-1.14, 0.12, 2.91), fox curl at nest, 23.33 s",
-			"acts": [
-				"fox curl idle",
-				"fox lie idle"
-			]
-		},
-		{
-			"kind": "into",
-			"who": "fox",
-			"part": "foxJaw",
-			"into": "lump",
-			"worst": 0.006883420046965474,
-			"at": "(-1.12, 0.12, 2.94), fox curl at nest, 23.35 s",
-			"acts": [
-				"fox curl idle",
-				"fox lie idle"
-			]
-		},
-		{
-			"kind": "into",
-			"who": "fox",
 			"part": "foxTail3",
 			"into": "socket",
-			"worst": 0.03776098002974981,
-			"at": "(-2.93, 0.25, -1.26), fox curl at hearth, 23.98 s",
+			"worst": 0.030543487524959834,
+			"at": "(-2.94, 0.26, -1.25), scene roof, 58.93 s",
 			"acts": [
 				"fox curl idle",
 				"fox lie idle"
-			]
-		},
-		{
-			"kind": "into",
-			"who": "fox",
-			"part": "foxTailB",
-			"into": "socket",
-			"worst": 0.0024144002287630473,
-			"at": "(-2.95, 0.22, -1.22), fox curl at hearth, 24.02 s",
-			"acts": [
-				"fox curl idle"
-			]
-		},
-		{
-			"kind": "into",
-			"who": "robot",
-			"part": "robotArmR",
-			"into": "stove",
-			"worst": 0.11724987995792926,
-			"at": "(-2.32, 0.54, 2.62), scene tailFire, 22.62 s",
-			"acts": [
-				"robot walking",
-				"robot walking kettle > back",
-				"robot walking kettle > firebox",
-				"robot walking kettle > gauge",
-				"robot walking kettle > terminal"
-			]
-		},
-		{
-			"kind": "into",
-			"who": "robot",
-			"part": "robotKey",
-			"into": "stove",
-			"worst": 0.09906151058152707,
-			"at": "(-2.37, 0.60, 2.60), robot routes 5/7: kettle > edge > kettle > firebox > kettle > back > puddle, 30.22 s",
-			"acts": [
-				"robot walking kettle > firebox",
-				"robot walking kettle > gauge"
-			]
-		},
-		{
-			"kind": "into",
-			"who": "robot",
-			"part": "robotArmL",
-			"into": "stove",
-			"worst": 0.06128277375022348,
-			"at": "(-2.38, 0.57, 2.56), robot routes 5/7: kettle > edge > kettle > firebox > kettle > back > puddle, 10.60 s",
-			"acts": [
-				"robot walking kettle > edge",
-				"robot walking kettle > puddle"
 			]
 		},
 		{
@@ -997,110 +580,14 @@
 			"who": "fox",
 			"part": "nose",
 			"into": "",
-			"worst": 0.04494125312859952,
-			"at": "scene pet, 11.35 s",
+			"worst": 0.05251168889987855,
+			"at": "scene pet, 12.70 s",
 			"acts": [
 				"fox sit beg",
 				"fox sit leanInto",
-				"fox stand happy",
-				"fox stand idle",
-				"fox stand jump",
-				"fox stand walking",
-				"fox stand walking beside > burrow",
-				"fox stand walking beside > hearth",
-				"fox stand walking clover > beside",
-				"fox stand walking clover > pool",
-				"fox stand walking hearth > beside",
-				"fox stand walking hearthDry > log",
+				"fox stand walking beside > spanner",
 				"fox stand walking mark > clover",
-				"fox stand walking markOut > burrow",
-				"fox stand walking markOut > clover",
-				"fox stand walking markOut > hearthDry",
-				"fox stand walking markOut > log",
-				"fox stand walking markOut > spanner",
-				"fox stand walking markOut > watch",
-				"fox stand walking nest > burrow",
-				"fox stand walking nest > clover",
-				"fox stand walking nest > hearthDry",
-				"fox stand walking nest > mark",
-				"fox stand walking nest > markOut",
-				"fox stand walking nest > pool",
-				"fox stand walking pool > log",
-				"fox stand walking spanner > burrow",
-				"fox stand walking spanner > watch",
-				"fox stand walking to log",
-				"fox stand walking warm > spanner",
-				"fox stand walking watch > burrow",
-				"fox stand walking watch > hearthDry",
-				"fox stand walking watch > log",
-				"fox stand walking watch > nest",
-				"fox stand walking watch > spanner",
 				"fox stand wiggle"
-			]
-		},
-		{
-			"kind": "into",
-			"who": "fox",
-			"part": "foxLHu",
-			"into": "the ground",
-			"worst": 0.005004608724696241,
-			"at": "(1.03, 0.09, 2.58), fox routes 8/26: mark > clover > mark > spanner > markOut > warm > markOut, 70.90 s",
-			"acts": [
-				"fox stand walking",
-				"fox stand walking beside > hearthDry",
-				"fox stand walking beside > log",
-				"fox stand walking beside > nest",
-				"fox stand walking beside > watch",
-				"fox stand walking markOut > warm",
-				"fox stand walking markOut > watch"
-			]
-		},
-		{
-			"kind": "into",
-			"who": "robot",
-			"part": "robotArmR",
-			"into": "fox foxHead",
-			"worst": 0.08267899302853499,
-			"at": "(0.45, 0.66, 1.94), scene pet, 14.90 s",
-			"acts": [
-				"robot idle; fox sit beg",
-				"robot idle; fox sit content",
-				"robot pet; fox sit leanInto"
-			]
-		},
-		{
-			"kind": "into",
-			"who": "fox",
-			"part": "foxHead",
-			"into": "robot robotArmR",
-			"worst": 0.07635439632656854,
-			"at": "(0.41, 0.71, 1.88), scene pet, 15.00 s",
-			"acts": [
-				"robot idle; fox sit content",
-				"robot pet; fox sit leanInto"
-			]
-		},
-		{
-			"kind": "into",
-			"who": "fox",
-			"part": "foxJaw",
-			"into": "robot robotArmR",
-			"worst": 0.06606976397591904,
-			"at": "(0.34, 0.73, 1.93), scene pet, 16.92 s",
-			"acts": [
-				"robot pet; fox sit leanInto"
-			]
-		},
-		{
-			"kind": "into",
-			"who": "fox",
-			"part": "foxEarR",
-			"into": "robot robotArmR",
-			"worst": 0.06396450417947065,
-			"at": "(0.46, 0.71, 1.90), scene pet, 13.35 s",
-			"acts": [
-				"robot idle; fox stand happy",
-				"robot pet; fox sit leanInto"
 			]
 		},
 		{
@@ -1108,11 +595,9 @@
 			"who": "fox",
 			"part": "foxEarL",
 			"into": "robot robotForeR",
-			"worst": 0.02965695453184969,
-			"at": "(0.64, 0.79, 1.93), scene pet, 12.95 s",
+			"worst": 0.032899027351897425,
+			"at": "(0.69, 0.68, 2.04), scene pet, 17.32 s",
 			"acts": [
-				"robot pat; fox stand wiggle",
-				"robot pet; fox sit beg",
 				"robot pet; fox sit leanInto"
 			]
 		},
@@ -1124,19 +609,7 @@
 			"worst": 0.01943212717074494,
 			"at": "(0.64, 0.77, 1.94), scene pet, 12.93 s",
 			"acts": [
-				"robot pet; fox sit beg",
 				"robot pet; fox sit leanInto"
-			]
-		},
-		{
-			"kind": "into",
-			"who": "fox",
-			"part": "foxEyes",
-			"into": "robot robotArmR",
-			"worst": 0.017579539517072362,
-			"at": "(0.51, 0.73, 1.88), scene pet, 11.22 s",
-			"acts": [
-				"robot idle; fox sit beg"
 			]
 		},
 		{
@@ -1144,15 +617,10 @@
 			"who": "fox",
 			"part": "foxEarR",
 			"into": "robot robotForeR",
-			"worst": 0.06011883555338021,
-			"at": "(0.45, 0.66, 1.88), scene greet, 8.97 s",
+			"worst": 0.013061099344444351,
+			"at": "(0.56, 0.57, 1.94), scene greet, 7.35 s",
 			"acts": [
-				"robot comfort; fox lie press",
-				"robot idle; fox stand happy",
-				"robot idle; fox stand wiggle",
-				"robot pat; fox stand wiggle",
-				"robot pet; fox sit leanInto",
-				"robot walking; fox stand happy"
+				"robot pat; fox stand wiggle"
 			]
 		},
 		{
@@ -1167,25 +635,12 @@
 			]
 		},
 		{
-			"kind": "shake",
-			"who": "fox",
-			"part": "tail",
-			"into": "",
-			"worst": 11,
-			"at": "the second to scene roof, 85.97 s",
-			"acts": [
-				"fox lie idle",
-				"fox stand sad",
-				"fox stand wiggle"
-			]
-		},
-		{
 			"kind": "into",
 			"who": "robot",
 			"part": "robotKey",
 			"into": "fox foxHead",
-			"worst": 0.10354463888889132,
-			"at": "(0.47, 0.56, 2.02), scene greet, 9.83 s",
+			"worst": 0.10281376217478111,
+			"at": "(0.47, 0.56, 2.02), scene greet, 10.25 s",
 			"acts": [
 				"robot walking; fox stand happy",
 				"robot walking; fox stand walking"
@@ -1196,8 +651,8 @@
 			"who": "fox",
 			"part": "foxHead",
 			"into": "robot robotKey",
-			"worst": 0.042332380544986725,
-			"at": "(-1.33, 0.56, 1.00), scene roof, 46.55 s",
+			"worst": 0.04160371462844449,
+			"at": "(-1.31, 0.57, 1.00), scene roof, 46.53 s",
 			"acts": [
 				"robot walking; fox stand walking"
 			]
@@ -1207,10 +662,9 @@
 			"who": "robot",
 			"part": "robotForeR",
 			"into": "fox foxEarR",
-			"worst": 0.02437724637078653,
-			"at": "(0.45, 0.58, 1.94), scene greet, 6.10 s",
+			"worst": 0.005185870384728453,
+			"at": "(0.54, 0.56, 1.89), scene greet, 7.32 s",
 			"acts": [
-				"robot idle; fox stand wiggle",
 				"robot pat; fox stand wiggle"
 			]
 		},
@@ -1231,8 +685,8 @@
 			"who": "fox",
 			"part": "foxNeck",
 			"into": "robot robotForeR",
-			"worst": 0.004179115987916766,
-			"at": "(0.54, 0.50, 1.96), scene greet, 7.33 s",
+			"worst": 0.006981010476235457,
+			"at": "(0.55, 0.50, 1.94), scene greet, 7.53 s",
 			"acts": [
 				"robot pat; fox stand wiggle"
 			]
@@ -1242,11 +696,12 @@
 			"who": "fox",
 			"part": "foxTailA",
 			"into": "the ground",
-			"worst": 0.07118213882587929,
-			"at": "(2.34, -0.05, 2.39), scene tailFire, 5.00 s",
+			"worst": 0.013085262872605453,
+			"at": "(-0.63, 0.01, 2.86), fox sit at warm, 0.33 s",
 			"acts": [
-				"fox sit idle",
-				"fox stand rearUp"
+				"fox curl idle",
+				"fox lie shiver",
+				"fox sit idle"
 			]
 		},
 		{
@@ -1254,9 +709,12 @@
 			"who": "fox",
 			"part": "foxTail3",
 			"into": "the roof's top",
-			"worst": 0.09225257319584168,
+			"worst": 0.09223828281668922,
 			"at": "(-2.29, 2.91, -2.10), scene roof, 95.30 s",
 			"acts": [
+				"fox curl idle",
+				"fox sit idle",
+				"fox stand idle",
 				"fox stand walking"
 			]
 		},
@@ -1265,22 +723,13 @@
 			"who": "fox",
 			"part": "foxTail2",
 			"into": "the roof's top",
-			"worst": 0.08705464962632892,
-			"at": "(-2.94, 2.91, -3.18), scene roof, 92.12 s",
+			"worst": 0.03471798090346123,
+			"at": "(-2.96, 2.97, -3.19), scene roof, 92.08 s",
 			"acts": [
+				"fox curl idle",
+				"fox lie idle",
 				"fox sit idle",
 				"fox stand idle"
-			]
-		},
-		{
-			"kind": "into",
-			"who": "fox",
-			"part": "foxRFu",
-			"into": "the roof's top",
-			"worst": 0.06869819664256571,
-			"at": "(-3.00, 2.93, -2.64), scene roof, 90.88 s",
-			"acts": [
-				"fox lie idle"
 			]
 		},
 		{
@@ -1291,7 +740,6 @@
 			"worst": 0.06559358841550811,
 			"at": "(-2.35, 2.62, -2.10), scene roof, 95.55 s",
 			"acts": [
-				"fox stand idle",
 				"fox stand walking"
 			]
 		},
@@ -1300,8 +748,8 @@
 			"who": "fox",
 			"part": "foxTailA",
 			"into": "the roof's top",
-			"worst": 0.06466889728031688,
-			"at": "(-3.43, 2.94, -3.11), scene roof, 85.42 s",
+			"worst": 0.045234324189703745,
+			"at": "(-3.39, 2.95, -3.20), scene roof, 85.72 s",
 			"acts": [
 				"fox lie idle"
 			]
@@ -1311,10 +759,9 @@
 			"who": "fox",
 			"part": "foxTail3",
 			"into": "steam-chest",
-			"worst": 0.03670784958358764,
-			"at": "(-3.26, 3.37, -3.44), scene roof, 86.07 s",
+			"worst": 0.033825098898187966,
+			"at": "(-3.43, 3.48, -3.43), scene roof, 85.90 s",
 			"acts": [
-				"fox curl idle",
 				"fox lie idle",
 				"fox sit idle",
 				"fox stand idle"
@@ -1325,8 +772,8 @@
 			"who": "fox",
 			"part": "foxHead",
 			"into": "the roof's top",
-			"worst": 0.03253940064541183,
-			"at": "(-2.61, 2.97, -2.89), scene roof, 88.47 s",
+			"worst": 0.006728315543949037,
+			"at": "(-2.56, 2.99, -2.95), scene roof, 89.87 s",
 			"acts": [
 				"fox curl idle"
 			]
@@ -1334,37 +781,13 @@
 		{
 			"kind": "into",
 			"who": "fox",
-			"part": "foxJaw",
-			"into": "the roof's top",
-			"worst": 0.030471376979404496,
-			"at": "(-2.59, 2.97, -2.90), scene roof, 88.35 s",
-			"acts": [
-				"fox curl idle",
-				"fox lie idle"
-			]
-		},
-		{
-			"kind": "into",
-			"who": "fox",
 			"part": "foxTail1",
 			"into": "the roof's top",
-			"worst": 0.025645790720782102,
-			"at": "(-3.34, 2.97, -3.09), scene roof, 85.88 s",
+			"worst": 0.025972837404023785,
+			"at": "(-3.26, 2.97, -3.15), scene roof, 85.22 s",
 			"acts": [
 				"fox lie idle",
 				"fox sit idle"
-			]
-		},
-		{
-			"kind": "into",
-			"who": "fox",
-			"part": "foxChest",
-			"into": "the roof's top",
-			"worst": 0.023447925703075967,
-			"at": "(-2.92, 2.98, -2.72), scene roof, 86.50 s",
-			"acts": [
-				"fox curl idle",
-				"fox lie idle"
 			]
 		},
 		{
@@ -1383,10 +806,9 @@
 			"who": "fox",
 			"part": "foxTailB",
 			"into": "steam-chest",
-			"worst": 0.013378258301744217,
-			"at": "(-3.03, 3.48, -3.41), scene roof, 92.70 s",
+			"worst": 0.010598900291296842,
+			"at": "(-3.41, 3.40, -3.41), scene roof, 85.90 s",
 			"acts": [
-				"fox curl idle",
 				"fox lie idle",
 				"fox stand idle"
 			]
@@ -1396,9 +818,11 @@
 			"who": "fox",
 			"part": "foxTail3",
 			"into": "pipe",
-			"worst": 0.012119231746363646,
-			"at": "(-2.31, 2.87, -2.02), scene roof, 95.40 s",
+			"worst": 0.03446325288729568,
+			"at": "(-2.33, 3.35, -1.96), scene roof, 94.60 s",
 			"acts": [
+				"fox stand jump",
+				"fox stand land",
 				"fox stand walking"
 			]
 		},
@@ -1407,10 +831,134 @@
 			"who": "fox",
 			"part": "foxTail2",
 			"into": "steam-chest",
-			"worst": 0.005958711892687485,
-			"at": "(-3.02, 3.36, -3.41), scene roof, 88.20 s",
+			"worst": 0.0038045392257489707,
+			"at": "(-3.18, 3.27, -3.40), scene roof, 87.05 s",
 			"acts": [
-				"fox curl idle"
+				"fox lie idle"
+			]
+		},
+		{
+			"kind": "shake",
+			"who": "fox",
+			"part": "nose",
+			"into": "",
+			"worst": 30,
+			"at": "the second to scene pet, 17.63 s",
+			"acts": [
+				"fox sit beg",
+				"fox sit leanInto"
+			]
+		},
+		{
+			"kind": "into",
+			"who": "fox",
+			"part": "foxHead",
+			"into": "robot robotForeR",
+			"worst": 0.029358123592818742,
+			"at": "(0.52, 0.66, 1.86), scene pet, 12.98 s",
+			"acts": [
+				"robot idle; fox sit beg"
+			]
+		},
+		{
+			"kind": "into",
+			"who": "robot",
+			"part": "robotForeR",
+			"into": "fox foxHead",
+			"worst": 0.008576725246699057,
+			"at": "(0.57, 0.64, 1.94), scene pet, 13.23 s",
+			"acts": [
+				"robot idle; fox sit beg"
+			]
+		},
+		{
+			"kind": "into",
+			"who": "fox",
+			"part": "foxTail3",
+			"into": "desk-crate",
+			"worst": 0.012433797653953471,
+			"at": "(0.83, 0.35, 1.36), fox routes 20/26: watch > nest > watch > pool > watch > burrow > watch, 39.30 s",
+			"acts": [
+				"fox stand idle",
+				"fox stand walking",
+				"fox stand walking watch > pool"
+			]
+		},
+		{
+			"kind": "into",
+			"who": "fox",
+			"part": "foxHead",
+			"into": "desk-crate",
+			"worst": 0.01067502074819937,
+			"at": "(0.83, 0.51, 1.36), scene greet, 2.17 s",
+			"acts": [
+				"fox stand walking"
+			]
+		},
+		{
+			"kind": "into",
+			"who": "fox",
+			"part": "foxJaw",
+			"into": "desk-crate",
+			"worst": 0.01022431936126722,
+			"at": "(0.85, 0.51, 1.28), scene greet, 1.63 s",
+			"acts": [
+				"fox stand walking"
+			]
+		},
+		{
+			"kind": "into",
+			"who": "fox",
+			"part": "foxTailB",
+			"into": "pipe",
+			"worst": 0.003989734421934621,
+			"at": "(-2.30, 3.39, -1.94), scene roof, 94.57 s",
+			"acts": [
+				"fox stand jump"
+			]
+		},
+		{
+			"kind": "into",
+			"who": "fox",
+			"part": "foxTail1",
+			"into": "the ground",
+			"worst": 0.008007757229300652,
+			"at": "(-0.66, 0.01, 2.94), fox sit at warm, 0.32 s",
+			"acts": [
+				"fox sit idle"
+			]
+		},
+		{
+			"kind": "into",
+			"who": "fox",
+			"part": "foxTailB",
+			"into": "desk-crate",
+			"worst": 0.009008625452391561,
+			"at": "(0.83, 0.45, 1.36), fox routes 6/26: mark > hearth > mark > watch > mark > nest > mark, 0.98 s",
+			"acts": [
+				"fox stand idle"
+			]
+		},
+		{
+			"kind": "pop",
+			"who": "robot",
+			"part": "lean",
+			"into": "",
+			"worst": 0.012035602204157596,
+			"at": "robot routes 3/7: gauge > kettle > gauge > puddle > gauge > edge > gauge, 1.12 s",
+			"acts": [
+				"robot walking gauge > kettle"
+			]
+		},
+		{
+			"kind": "into",
+			"who": "fox",
+			"part": "foxLFl",
+			"into": "lump",
+			"worst": 0.0046275153215823706,
+			"at": "(-1.06, 0.05, 2.43), fox routes 21/26: watch > log > watch > clover > watch > spanner > nest, 76.42 s",
+			"acts": [
+				"fox stand walking spanner > nest"
 			]
 		}
 	]

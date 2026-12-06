@@ -9,15 +9,32 @@
 //! re-verifies the resulting module.
 
 use core::alloc::Allocator;
-use core::fmt;
 
 use blaze_own::{BrandedAlloc, LinearGuard, UnmanagedVec};
 
 use crate::ir::{
-    EffectMask, EventOp, FusedSink, FusedStage, HlirModule, HlirTy, NodeId, NodeKind, RangeU32,
-    RegionId, ScalarTy, Uniformity, ValDef, ValId,
+    EffectMask, EventOp, FusedSink, FusedStage, HlirModule, HlirTy, NodeId, NodeKind,
+    NumericPolicy, RangeU32, RegionId, ScalarTy, Uniformity, ValDef, ValId, u32_to_usize,
+    u64_from_u32, usize_to_u32_sat,
 };
 use crate::verify::{HlirVerifyError, VerifiedHlir, verify_module};
+
+#[inline]
+const fn u64_from_u8(v: u8) -> u64 {
+    u64::from_le_bytes([v, 0, 0, 0, 0, 0, 0, 0])
+}
+
+#[inline]
+const fn u128_from_u64(v: u64) -> u128 {
+    let [b0, b1, b2, b3, b4, b5, b6, b7] = v.to_le_bytes();
+    u128::from_le_bytes([b0, b1, b2, b3, b4, b5, b6, b7, 0, 0, 0, 0, 0, 0, 0, 0])
+}
+
+#[inline]
+const fn u128_low_u64(v: u128) -> u64 {
+    let [b0, b1, b2, b3, b4, b5, b6, b7, ..] = v.to_le_bytes();
+    u64::from_le_bytes([b0, b1, b2, b3, b4, b5, b6, b7])
+}
 
 /// Maximum number of combinator stages fused into one [`NodeKind::FusedPipeline`].
 pub const MAX_FUSED_STAGES: usize = 32;
@@ -27,7 +44,7 @@ pub const MAX_TILE_EDGES: usize = 64;
 
 /// Memory hierarchy level connecting a producer-consumer edge in Welder's tile-graph
 /// (`SetConnect(edge, MemLevel)`).
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[repr(u8)]
 pub enum MemLevel {
     /// Thread/warp-private registers (zero SRAM/HBM traffic, highest bandwidth).
@@ -42,7 +59,7 @@ pub enum MemLevel {
 
 /// Hardware memory-hierarchy capacity and bandwidth profile for Welder tile-traffic scoring
 /// and MPK SM-level task-graph fusion decisions.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub struct TargetMemHierarchy {
     /// Human-readable hardware profile name.
     pub name: &'static str,
@@ -170,7 +187,7 @@ impl TargetMemHierarchy {
 }
 
 /// One producer-consumer edge in a Welder tile-graph.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub struct TileEdge {
     /// Producer RVSDG node ID.
     pub producer: NodeId,
@@ -227,25 +244,25 @@ impl TileEdge {
     /// On-chip per-SM byte footprint required to stage this edge's propagated tile.
     #[inline]
     pub const fn tile_footprint_bytes(&self) -> u64 {
-        let m = if self.tile_dims[0] == 0 { 1 } else { self.tile_dims[0] as u64 };
-        let n = if self.tile_dims[1] == 0 { 1 } else { self.tile_dims[1] as u64 };
-        let k = if self.tile_dims[2] == 0 { 1 } else { self.tile_dims[2] as u64 };
-        let st = if self.stages == 0 { 1 } else { self.stages as u64 };
+        let m = if self.tile_dims[0] == 0 { 1 } else { u64_from_u32(self.tile_dims[0]) };
+        let n = if self.tile_dims[1] == 0 { 1 } else { u64_from_u32(self.tile_dims[1]) };
+        let k = if self.tile_dims[2] == 0 { 1 } else { u64_from_u32(self.tile_dims[2]) };
+        let st = if self.stages == 0 { 1 } else { u64_from_u8(self.stages) };
         m.saturating_mul(n)
             .saturating_mul(k)
-            .saturating_mul(self.elem_bytes as u64)
+            .saturating_mul(u64_from_u32(self.elem_bytes))
             .saturating_mul(st)
     }
 
     /// Global HBM/DRAM traffic incurred if this edge is NOT fused (producer write + consumer read).
     #[inline]
     pub const fn unfused_hbm_bytes(&self) -> u64 {
-        self.total_elems.saturating_mul(self.elem_bytes as u64).saturating_mul(2)
+        self.total_elems.saturating_mul(u64_from_u32(self.elem_bytes)).saturating_mul(2)
     }
 }
 
 /// Deterministic fixed-point Welder traffic & capacity evaluation result.
-#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+#[derive(Clone, Copy, PartialEq, Eq, Default)]
 #[must_use]
 pub struct TrafficScore {
     /// Baseline HBM/DRAM bytes moved if every edge were materialized unfused.
@@ -271,7 +288,7 @@ pub struct TrafficScore {
 }
 
 /// Welder `SetConnect` / `Propagate` tile-graph plan for a candidate fusion group.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy)]
 pub struct TileTrafficPlan {
     edges: [TileEdge; MAX_TILE_EDGES],
     edge_count: usize,
@@ -302,17 +319,15 @@ impl TileTrafficPlan {
     /// Read-only slice of edges in topological (producer -> consumer) order.
     #[inline]
     pub fn edges(&self) -> &[TileEdge] {
-        &self.edges[..self.edge_count]
+        self.edges.get(..self.edge_count).unwrap_or(&[])
     }
 
     /// Appends a producer-consumer [`TileEdge`] and returns its dense edge index.
     #[inline]
     pub fn add_edge(&mut self, edge: TileEdge) -> Option<usize> {
-        if self.edge_count >= MAX_TILE_EDGES {
-            return None;
-        }
         let idx = self.edge_count;
-        self.edges[idx] = edge;
+        let slot = self.edges.get_mut(idx)?;
+        *slot = edge;
         self.edge_count += 1;
         self.propagated = false;
         Some(idx)
@@ -324,7 +339,10 @@ impl TileTrafficPlan {
         if edge >= self.edge_count {
             return false;
         }
-        self.edges[edge].level = level;
+        let Some(slot) = self.edges.get_mut(edge) else {
+            return false;
+        };
+        slot.level = level;
         self.propagated = false;
         true
     }
@@ -339,22 +357,22 @@ impl TileTrafficPlan {
         let mut i = self.edge_count;
         while i > 0 {
             i -= 1;
-            let consumer = self.edges[i].consumer;
-            let level = self.edges[i].level;
-            let requires_shared = self.edges[i].requires_shared_tile;
+            let Some(&cur) = self.edges.get(i) else { continue };
+            let consumer = cur.consumer;
+            let level = cur.level;
+            let requires_shared = cur.requires_shared_tile;
 
             let mut demanded = [0u32; 3];
             let mut has_downstream = false;
-            let mut j = i + 1;
-            while j < self.edge_count {
-                let down = self.edges[j];
-                if down.producer == consumer && down.level != MemLevel::Hbm {
-                    demanded[0] = demanded[0].max(down.tile_dims[0]);
-                    demanded[1] = demanded[1].max(down.tile_dims[1]);
-                    demanded[2] = demanded[2].max(down.tile_dims[2]);
-                    has_downstream = true;
+            if let Some(tail) = self.edges.get(i + 1..self.edge_count) {
+                for &down in tail {
+                    if down.producer == consumer && down.level != MemLevel::Hbm {
+                        demanded[0] = demanded[0].max(down.tile_dims[0]);
+                        demanded[1] = demanded[1].max(down.tile_dims[1]);
+                        demanded[2] = demanded[2].max(down.tile_dims[2]);
+                        has_downstream = true;
+                    }
                 }
-                j += 1;
             }
 
             let base = if has_downstream {
@@ -363,18 +381,20 @@ impl TileTrafficPlan {
                 root
             };
 
-            self.edges[i].tile_dims = match level {
-                MemLevel::Register => {
-                    if requires_shared {
-                        [base[0], base[1], 1]
-                    } else {
-                        [1, 1, 1]
+            if let Some(slot) = self.edges.get_mut(i) {
+                slot.tile_dims = match level {
+                    MemLevel::Register => {
+                        if requires_shared {
+                            [base[0], base[1], 1]
+                        } else {
+                            [1, 1, 1]
+                        }
                     }
-                }
-                MemLevel::Tmem => [base[0], base[1], 1],
-                MemLevel::Smem => [base[0], base[1], base[2].max(rk)],
-                MemLevel::Hbm => base,
-            };
+                    MemLevel::Tmem => [base[0], base[1], 1],
+                    MemLevel::Smem => [base[0], base[1], base[2].max(rk)],
+                    MemLevel::Hbm => base,
+                };
+            }
         }
         self.propagated = true;
     }
@@ -513,18 +533,18 @@ const fn bytes_to_fs(bytes: u64, bw_gbps: u64) -> u64 {
     if bw_gbps == 0 {
         return u64::MAX;
     }
-    let fs = ((bytes as u128).saturating_mul(1_000_000)) / (bw_gbps as u128);
-    if fs > u64::MAX as u128 {
+    let fs = (u128_from_u64(bytes).saturating_mul(1_000_000)) / u128_from_u64(bw_gbps);
+    if fs > u128_from_u64(u64::MAX) {
         u64::MAX
     } else if fs == 0 {
         1
     } else {
-        fs as u64
+        u128_low_u64(fs)
     }
 }
 
 /// Telemetry returned by [`fuse_module`] proving causal fusion occurred (Rule 23).
-#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+#[derive(Clone, Copy, PartialEq, Eq, Default)]
 #[must_use]
 pub struct FusionStats {
     /// Total combinator stages collapsed into fused pipelines (e.g. `Map + Filter + Reduce = 3`).
@@ -545,21 +565,21 @@ pub struct FusionStats {
 }
 
 /// Typed error returned by [`fuse_module`].
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub enum FuseError {
     /// Post-fusion module failed RVSDG verification.
     Verify(HlirVerifyError),
 }
 
-impl fmt::Display for FuseError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+impl FuseError {
+    /// Static human-readable description without `core::fmt`.
+    #[inline]
+    pub const fn describe(&self) -> &'static str {
         match *self {
-            Self::Verify(e) => write!(f, "HLIR fusion produced invalid RVSDG: {e}"),
+            Self::Verify(ref e) => e.describe(),
         }
     }
 }
-
-impl core::error::Error for FuseError {}
 
 /// Describes one discovered fusible combinator chain in a region.
 #[derive(Clone, Copy)]
@@ -655,9 +675,9 @@ pub fn fuse_module_for_target<'id, A: Allocator>(
 
     // Process every region in the module.
     for r_idx in 0..r_count {
-        let rid = RegionId(r_idx as u32);
-        let region_nodes_range = out.region_node_ranges()[r_idx];
-        let region_tile = region_tiles.as_slice()[r_idx];
+        let rid = RegionId(usize_to_u32_sat(r_idx));
+        let Some(&region_nodes_range) = out.region_node_ranges().get(r_idx) else { continue };
+        let region_tile = region_tiles.as_slice().get(r_idx).copied().unwrap_or([1, 1, 1]);
         let mut new_nodes =
             LinearGuard::new(UnmanagedVec::new(), |v: UnmanagedVec<'id, NodeId>| v.free(alloc));
         let mut region_changed = false;
@@ -666,10 +686,11 @@ pub fn fuse_module_for_target<'id, A: Allocator>(
         // and gate each chain with Welder's `SetConnect`/`Propagate` tile-traffic cost model.
         let mut chains =
             LinearGuard::new(UnmanagedVec::new(), |v: UnmanagedVec<'id, FusibleChain>| v.free(alloc));
-        let node_len = region_nodes_range.len as usize;
+        let node_start = u32_to_usize(region_nodes_range.start);
+        let node_len = u32_to_usize(region_nodes_range.len);
         for pos in 0..node_len {
-            let nid = out.node_pool.as_slice()[region_nodes_range.start as usize + pos];
-            if node_dead.as_slice()[nid.index()] {
+            let Some(&nid) = out.node_pool.as_slice().get(node_start + pos) else { continue };
+            if node_dead.as_slice().get(nid.index()).copied().unwrap_or(false) {
                 continue;
             }
             if let Some(mut chain) =
@@ -686,8 +707,12 @@ pub fn fuse_module_for_target<'id, A: Allocator>(
                 }
                 chain.selected_level = selected_level;
                 chain.hbm_bytes_saved = score.hbm_bytes_saved;
-                for &dead_n in &chain.dead_nodes[..chain.dead_count] {
-                    node_dead.as_mut_slice()[dead_n.index()] = true;
+                if let Some(dead_slice) = chain.dead_nodes.get(..chain.dead_count) {
+                    for &dead_n in dead_slice {
+                        if let Some(slot) = node_dead.as_mut_slice().get_mut(dead_n.index()) {
+                            *slot = true;
+                        }
+                    }
                 }
                 chains.push(alloc, chain);
                 region_changed = true;
@@ -701,20 +726,20 @@ pub fn fuse_module_for_target<'id, A: Allocator>(
         // Rebuild `rid`'s node list, replacing each matched sink with a `FusedPipeline` node and
         // dropping dead intermediate stream nodes.
         for pos in 0..node_len {
-            let nid = out.node_pool.as_slice()[region_nodes_range.start as usize + pos];
-            if node_dead.as_slice()[nid.index()] {
+            let Some(&nid) = out.node_pool.as_slice().get(node_start + pos) else { continue };
+            if node_dead.as_slice().get(nid.index()).copied().unwrap_or(false) {
                 stats.dead_nodes_eliminated += 1;
                 continue;
             }
-            let matched_idx = chains.as_slice().iter().position(|c| c.sink_node == nid);
-            if let Some(c_idx) = matched_idx {
-                let chain = chains.as_slice()[c_idx];
-                let stage_range =
-                    out.push_fused_stages(alloc, &chain.stages[..chain.stage_count]);
+            let matched = chains.as_slice().iter().copied().find(|c| c.sink_node == nid);
+            if let Some(chain) = matched {
+                let stage_slice = chain.stages.get(..chain.stage_count).unwrap_or(&[]);
+                let stage_range = out.push_fused_stages(alloc, stage_slice);
                 let old_sink_out = out.node_outputs(nid)[0];
                 let out_ty = out.val_ty(old_sink_out).unwrap_or(HlirTy::F32);
                 let out_unif = out.val_uniformity(old_sink_out).unwrap_or(Uniformity::Uniform);
-                let sink_policy = out.node_policies()[nid.index()];
+                let sink_policy =
+                    out.node_policies().get(nid.index()).copied().unwrap_or(NumericPolicy::STRICT);
                 let effects = match chain.sink {
                     FusedSink::Reduce { .. } => EffectMask::READ_MEM,
                     FusedSink::Scan { .. } | FusedSink::Store { .. } => {
@@ -751,15 +776,25 @@ pub fn fuse_module_for_target<'id, A: Allocator>(
                 while node_remap.len() < out.node_count() {
                     node_remap.push(alloc, NodeId(u32::MAX));
                 }
-                val_remap.as_mut_slice()[old_sink_out.index()] = new_val;
-                val_remap.as_mut_slice()[chain.out_state_old.index()] = new_state;
-                node_remap.as_mut_slice()[chain.sink_node.index()] = fused_nid;
-                for &dead_n in &chain.dead_nodes[..chain.dead_count] {
-                    node_remap.as_mut_slice()[dead_n.index()] = fused_nid;
+                if let Some(slot) = val_remap.as_mut_slice().get_mut(old_sink_out.index()) {
+                    *slot = new_val;
+                }
+                if let Some(slot) = val_remap.as_mut_slice().get_mut(chain.out_state_old.index()) {
+                    *slot = new_state;
+                }
+                if let Some(slot) = node_remap.as_mut_slice().get_mut(chain.sink_node.index()) {
+                    *slot = fused_nid;
+                }
+                if let Some(dead_slice) = chain.dead_nodes.get(..chain.dead_count) {
+                    for &dead_n in dead_slice {
+                        if let Some(slot) = node_remap.as_mut_slice().get_mut(dead_n.index()) {
+                            *slot = fused_nid;
+                        }
+                    }
                 }
 
                 // Total stages = upstream combinators (Map/Filter) + terminal sink (Reduce/Scan).
-                let total_stages = (chain.stage_count as u32) + 1;
+                let total_stages = usize_to_u32_sat(chain.stage_count).saturating_add(1);
                 stats.fused_stages += total_stages;
                 stats.loops_eliminated += total_stages.saturating_sub(1);
                 stats.pipelines_created += 1;
@@ -773,7 +808,9 @@ pub fn fuse_module_for_target<'id, A: Allocator>(
         }
 
         let new_range = out.push_node_list(alloc, new_nodes.as_slice());
-        out.regions.column_mut::<2>()[r_idx] = new_range;
+        if let Some(slot) = out.regions.column_mut::<2>().get_mut(r_idx) {
+            *slot = new_range;
+        }
     }
 
     // Apply value & event node remappings across all nodes and region results if any fusion occurred.
@@ -791,15 +828,17 @@ fn build_chain_traffic_plan(chain: &FusibleChain, region_tile: [u32; 3]) -> Tile
     let stages = if region_tile[2] > 1 { 2u8 } else { 1u8 };
     let mut plan = TileTrafficPlan::new(region_tile);
     let total_elems = u64::from(chain.len);
-    for &(prod, cons, elem_bytes) in &chain.edges[..chain.edge_count] {
-        let _ = plan.add_edge(TileEdge::new(
-            prod,
-            cons,
-            elem_bytes,
-            total_elems,
-            stages,
-            requires_shared,
-        ));
+    if let Some(edge_slice) = chain.edges.get(..chain.edge_count) {
+        for &(prod, cons, elem_bytes) in edge_slice {
+            plan.add_edge(TileEdge::new(
+                prod,
+                cons,
+                elem_bytes,
+                total_elems,
+                stages,
+                requires_shared,
+            ));
+        }
     }
     plan
 }
@@ -811,9 +850,8 @@ fn chain_crosses_internal_event(module: &HlirModule<'_>, chain: &FusibleChain) -
     if ops.is_empty() {
         return false;
     }
-    let in_chain = |nid: NodeId| -> bool {
-        nid == chain.sink_node || chain.dead_nodes[..chain.dead_count].contains(&nid)
-    };
+    let dead_slice = chain.dead_nodes.get(..chain.dead_count).unwrap_or(&[]);
+    let in_chain = |nid: NodeId| -> bool { nid == chain.sink_node || dead_slice.contains(&nid) };
     for &sig_op in ops {
         if let EventOp::Signal { event, producer_node, .. } = sig_op {
             if !in_chain(producer_node) {
@@ -872,7 +910,7 @@ fn try_match_chain(
         if use_counts.get(cur_stream.index()).copied().unwrap_or(0) != 1 {
             return None;
         }
-        let prod_pos = region_nodes[..sink_pos].iter().position(|&n| n == prod_nid)?;
+        let prod_pos = region_nodes.get(..sink_pos)?.iter().position(|&n| n == prod_nid)?;
         let prod_kind = module.node_kind(prod_nid)?;
         let stream_elem_bytes = match module.val_ty(cur_stream) {
             Some(HlirTy::Stream { elem, .. }) => elem.byte_width(),
@@ -882,33 +920,28 @@ fn try_match_chain(
 
         match prod_kind {
             NodeKind::Map { input, body_region } => {
-                if rev_count >= MAX_FUSED_STAGES {
-                    return None;
-                }
                 // Check if `input` is a `Zip` of two `Source`s!
                 let is_zip = matches!(module.val_ty(input), Some(HlirTy::ZippedStream { .. }));
-                if is_zip {
-                    rev_stages[rev_count] = FusedStage::ZipMap { region: body_region };
+                let st_slot = rev_stages.get_mut(rev_count)?;
+                *st_slot = if is_zip {
+                    FusedStage::ZipMap { region: body_region }
                 } else {
-                    rev_stages[rev_count] = FusedStage::Map { region: body_region };
-                }
+                    FusedStage::Map { region: body_region }
+                };
                 rev_count += 1;
-                dead_nodes[dead_count] = prod_nid;
+                *dead_nodes.get_mut(dead_count)? = prod_nid;
                 dead_count += 1;
-                rev_edges[rev_edge_count] = (prod_nid, consumer_nid, stream_elem_bytes);
+                *rev_edges.get_mut(rev_edge_count)? = (prod_nid, consumer_nid, stream_elem_bytes);
                 rev_edge_count += 1;
                 consumer_nid = prod_nid;
                 cur_stream = input;
             }
             NodeKind::Filter { input, pred_region } => {
-                if rev_count >= MAX_FUSED_STAGES {
-                    return None;
-                }
-                rev_stages[rev_count] = FusedStage::Filter { region: pred_region };
+                *rev_stages.get_mut(rev_count)? = FusedStage::Filter { region: pred_region };
                 rev_count += 1;
-                dead_nodes[dead_count] = prod_nid;
+                *dead_nodes.get_mut(dead_count)? = prod_nid;
                 dead_count += 1;
-                rev_edges[rev_edge_count] = (prod_nid, consumer_nid, stream_elem_bytes);
+                *rev_edges.get_mut(rev_edge_count)? = (prod_nid, consumer_nid, stream_elem_bytes);
                 rev_edge_count += 1;
                 consumer_nid = prod_nid;
                 cur_stream = input;
@@ -930,8 +963,9 @@ fn try_match_chain(
                 else {
                     return None;
                 };
-                let lhs_pos = region_nodes[..prod_pos].iter().position(|&n| n == lhs_n)?;
-                let rhs_pos = region_nodes[..prod_pos].iter().position(|&n| n == rhs_n)?;
+                let prefix = region_nodes.get(..prod_pos)?;
+                let lhs_pos = prefix.iter().position(|&n| n == lhs_n)?;
+                let rhs_pos = prefix.iter().position(|&n| n == rhs_n)?;
                 let NodeKind::Source { buf: buf_a, len: len_a, elem: elem_a, state: s_a } =
                     module.node_kind(lhs_n)?
                 else {
@@ -960,27 +994,31 @@ fn try_match_chain(
                 {
                     return None;
                 }
-                dead_nodes[dead_count] = prod_nid;
+                *dead_nodes.get_mut(dead_count)? = prod_nid;
                 dead_count += 1;
-                dead_nodes[dead_count] = lhs_n;
+                *dead_nodes.get_mut(dead_count)? = lhs_n;
                 dead_count += 1;
-                dead_nodes[dead_count] = rhs_n;
+                *dead_nodes.get_mut(dead_count)? = rhs_n;
                 dead_count += 1;
 
-                rev_edges[rev_edge_count] = (prod_nid, consumer_nid, stream_elem_bytes);
+                *rev_edges.get_mut(rev_edge_count)? = (prod_nid, consumer_nid, stream_elem_bytes);
                 rev_edge_count += 1;
-                rev_edges[rev_edge_count] = (lhs_n, prod_nid, elem_a.byte_width());
+                *rev_edges.get_mut(rev_edge_count)? = (lhs_n, prod_nid, elem_a.byte_width());
                 rev_edge_count += 1;
-                rev_edges[rev_edge_count] = (rhs_n, prod_nid, elem_b.byte_width());
+                *rev_edges.get_mut(rev_edge_count)? = (rhs_n, prod_nid, elem_b.byte_width());
                 rev_edge_count += 1;
 
                 let mut stages = [FusedStage::Map { region: RegionId(0) }; MAX_FUSED_STAGES];
-                for (i, slot) in stages.iter_mut().take(rev_count).enumerate() {
-                    *slot = rev_stages[rev_count - 1 - i];
+                for (slot, &src_stage) in
+                    stages.iter_mut().zip(rev_stages.get(..rev_count)?.iter().rev())
+                {
+                    *slot = src_stage;
                 }
                 let mut edges = [(NodeId(0), NodeId(0), 4u32); MAX_FUSED_STAGES + 3];
-                for (i, slot) in edges.iter_mut().take(rev_edge_count).enumerate() {
-                    *slot = rev_edges[rev_edge_count - 1 - i];
+                for (slot, &src_edge) in
+                    edges.iter_mut().zip(rev_edges.get(..rev_edge_count)?.iter().rev())
+                {
+                    *slot = src_edge;
                 }
                 return Some(FusibleChain {
                     sink_node,
@@ -1008,18 +1046,22 @@ fn try_match_chain(
                 if state_used_between(module, region_nodes, prod_pos + 1, sink_pos, out_state_old) {
                     return None;
                 }
-                dead_nodes[dead_count] = prod_nid;
+                *dead_nodes.get_mut(dead_count)? = prod_nid;
                 dead_count += 1;
-                rev_edges[rev_edge_count] = (prod_nid, consumer_nid, elem.byte_width());
+                *rev_edges.get_mut(rev_edge_count)? = (prod_nid, consumer_nid, elem.byte_width());
                 rev_edge_count += 1;
 
                 let mut stages = [FusedStage::Map { region: RegionId(0) }; MAX_FUSED_STAGES];
-                for (i, slot) in stages.iter_mut().take(rev_count).enumerate() {
-                    *slot = rev_stages[rev_count - 1 - i];
+                for (slot, &src_stage) in
+                    stages.iter_mut().zip(rev_stages.get(..rev_count)?.iter().rev())
+                {
+                    *slot = src_stage;
                 }
                 let mut edges = [(NodeId(0), NodeId(0), 4u32); MAX_FUSED_STAGES + 3];
-                for (i, slot) in edges.iter_mut().take(rev_edge_count).enumerate() {
-                    *slot = rev_edges[rev_edge_count - 1 - i];
+                for (slot, &src_edge) in
+                    edges.iter_mut().zip(rev_edges.get(..rev_edge_count)?.iter().rev())
+                {
+                    *slot = src_edge;
                 }
                 return Some(FusibleChain {
                     sink_node,
@@ -1053,7 +1095,10 @@ fn state_used_between(
     to: usize,
     state: ValId,
 ) -> bool {
-    for &nid in &region_nodes[from..to] {
+    let Some(window) = region_nodes.get(from..to) else {
+        return false;
+    };
+    for &nid in window {
         if let Some(kind) = module.node_kind(nid) {
             let mut found = false;
             module.for_each_node_val(kind, |v| {
@@ -1078,7 +1123,7 @@ fn count_value_uses(module: &HlirModule<'_>, counts: &mut [u32]) {
         });
     }
     for r_idx in 0..module.region_count() {
-        for &rv in module.region_results(RegionId(r_idx as u32)) {
+        for &rv in module.region_results(RegionId(usize_to_u32_sat(r_idx))) {
             if let Some(c) = counts.get_mut(rv.index()) {
                 *c = c.saturating_add(1);
             }
@@ -1184,26 +1229,22 @@ fn apply_val_remaps(module: &mut HlirModule<'_>, remap: &[ValId]) {
 
     // Remap `val_pool` entries belonging to region results and `If`/`Switch`/`For`/`While` inputs
     // (never touching region params or node output definitions).
-    let mut ranges_to_remap = [RangeU32::EMPTY; 4];
     let r_count = module.region_count();
     for r_idx in 0..r_count {
-        let res_range = module.region_result_ranges()[r_idx];
-        remap_val_pool_range(&mut module.val_pool, res_range, remap);
+        if let Some(&res_range) = module.region_result_ranges().get(r_idx) {
+            remap_val_pool_range(&mut module.val_pool, res_range, remap);
+        }
     }
     let n_count = module.node_count();
     for n_idx in 0..n_count {
-        let count = match module.node_kinds()[n_idx] {
-            NodeKind::If { inputs, .. } | NodeKind::Switch { inputs, .. } => {
-                ranges_to_remap[0] = inputs;
-                1
+        let range = match module.node_kinds().get(n_idx).copied() {
+            Some(NodeKind::If { inputs, .. } | NodeKind::Switch { inputs, .. }) => Some(inputs),
+            Some(NodeKind::For { init_vals, .. } | NodeKind::While { init_vals, .. }) => {
+                Some(init_vals)
             }
-            NodeKind::For { init_vals, .. } | NodeKind::While { init_vals, .. } => {
-                ranges_to_remap[0] = init_vals;
-                1
-            }
-            _ => 0,
+            _ => None,
         };
-        for &r in &ranges_to_remap[..count] {
+        if let Some(r) = range {
             remap_val_pool_range(&mut module.val_pool, r, remap);
         }
     }

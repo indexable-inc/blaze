@@ -160,7 +160,7 @@ fn parse(content: &'static str) -> Result<(&'static str, u32, &'static str), Lin
     let (version, tape) = rest.split_once(' ').unwrap_or((rest, ""));
     let version = version_of(version)?;
     // Only whether it parses: the replay parses it again into the tape it hands the search.
-    text::parse(tape).map_err(LineProblem::Tape)?;
+    text::parse_in(tape, crate::Root::default()).map_err(LineProblem::Tape)?;
     Ok((test, version, tape))
 }
 
@@ -390,9 +390,9 @@ pub(crate) fn write_line_with(
         return Err(LineRefused::TestPath);
     }
     write!(out, "{test} v{version}")?;
-    let tape = text::print(tape);
-    if !tape.is_empty() {
-        write!(out, " {tape}")?;
+    if tape.iter().any(|&v| v != 0) {
+        out.write_char(' ')?;
+        text::write_tape(out, tape)?;
     }
     write!(out, "  # {date}")?;
     let why = match how {

@@ -318,10 +318,14 @@ fn a_locked_crate_read_moves_with_a_dependency_pack() {
     assert_eq!(after.today(&y.reads[0].fact), Some(y.reads[0].digest), "today is the digest it carries");
 }
 
-/// A locked crate that depends on a checkout crate is refused by name: no coarse fact covers it.
+/// A locked crate that depends on a checkout crate whose `CrateScope` inputs are unknown is refused
+/// by name (never guessed); when `CrateScope` inputs ARE known, the locked crate hashes them
+/// coarsely and moves whenever the checkout crate moves while the checkout crate keeps
+/// `Grain::Workspace`.
 #[test]
-fn a_locked_crate_on_the_checkout_is_refused_by_name() {
+fn a_locked_crate_on_the_checkout_without_scope_inputs_is_refused_by_name() {
     let mut t = table([1; 32]);
+    t.0[4].deps = &[1];
     t.0[3].deps = &[4];
     let io = Io::simulated(SimWorld::new(3, Limits::USUAL));
     let cx = io.cx(bstd::test::BUDGET, bstd::mem::TASK_FRAME).expect("a root context");
@@ -329,16 +333,17 @@ fn a_locked_crate_on_the_checkout_is_refused_by_name() {
     match RunIds::new(&cx, ToolchainId([7; 32]), &t, &tools, &[], &[], &mut Looked(SortedToday::EMPTY), None, Most::USUAL, blaze_own::testing::bump()) {
         Err(RunIdsError::LockedReadsWorkspace { krate: "b", dep: "app" }) => {}
         Err(other) => panic!("refused otherwise: {other}"),
-        Ok(_) => panic!("a locked crate on the checkout was keyed"),
+        Ok(_) => panic!("a locked crate on a checkout crate with unknown scope inputs was keyed"),
     }
 }
 
 /// Under a scoped start, a locked crate outside the active unit closure that depends on a
-/// checkout crate (e.g. a `[patch.crates-io]` vendor crate) is skipped rather than refusing the
-/// whole start; when that locked crate IS in scope, it is still refused by name.
+/// checkout crate with unknown `CrateScope` inputs is skipped rather than refusing the whole start;
+/// when that locked crate IS in scope, it is still refused by name.
 #[test]
 fn a_scoped_run_ids_skips_out_of_scope_locked_crate_on_the_checkout() {
     let mut t = table([1; 32]);
+    t.0[4].deps = &[1];
     t.0[3].deps = &[4];
     let io = Io::simulated(SimWorld::new(3, Limits::USUAL));
     let cx = io.cx(bstd::test::BUDGET, bstd::mem::TASK_FRAME).expect("a root context");
@@ -356,8 +361,135 @@ fn a_scoped_run_ids_skips_out_of_scope_locked_crate_on_the_checkout() {
     match RunIds::new_scoped(&cx, ToolchainId([7; 32]), &t, Some(&in_scope), &tools, &[], &[], &mut Looked(SortedToday::EMPTY), None, Most::USUAL, blaze_own::testing::bump()) {
         Err(RunIdsError::LockedReadsWorkspace { krate: "b", dep: "app" }) => {}
         Err(other) => panic!("control refused otherwise: {other}"),
-        Ok(_) => panic!("control: in-scope locked crate on the checkout was keyed"),
+        Ok(_) => panic!("control: in-scope locked crate on a checkout crate with unknown scope inputs was keyed"),
     }
+}
+
+/// A locked crate or `[patch.crates-io]` `Place::CheckoutDep` crate depending on a workspace
+/// member (`Place::Checkout`, e.g. `vendor/rustls -> blaze-ed25519`) is keyed coarsely from the
+/// workspace crate's `CrateScope` inputs, moves whenever those inputs change (even under
+/// `unit_graph_unchanged = true` delta reuse), and keeps the workspace crate itself at
+/// `Grain::Workspace`.
+#[test]
+fn a_locked_crate_on_a_workspace_crate_is_keyed_and_moves_with_it() {
+    struct ScopeDigests {
+        entries: [(Name, Option<[u8; 32]>); 2],
+    }
+    impl Today for ScopeDigests {
+        fn out(&self, _name: Name) -> Option<ContentId> {
+            None
+        }
+        fn cell(&self, _name: Name, _cell: Cell) -> Option<ContentId> {
+            None
+        }
+    }
+    impl Answer for ScopeDigests {
+        fn open(&mut self, _cx: &Cx, _name: Name, _seen: &mut dyn FnMut(Seen<'_>) -> Result<(), RunIdsError<'static>>) -> Result<bool, RunIdsError<'static>> {
+            Ok(false)
+        }
+        fn skipped(&self, _file: Name) -> bool {
+            false
+        }
+        fn body(&mut self, _cx: &Cx, _check: Name, _tool: Tool, _known: Option<(ContentId, Name)>, out: &mut BodyScratch<'_>) -> Result<Option<BodyFacts>, RunIdsError<'static>> {
+            out.clear();
+            Ok(None)
+        }
+        fn checkout_dep_digest(&self, scope: Name, _alloc: Alloc<'_>) -> Result<Option<[u8; 32]>, RunIdsError<'static>> {
+            for (name, digest) in self.entries {
+                if name == scope {
+                    return Ok(digest);
+                }
+            }
+            Ok(None)
+        }
+    }
+    const VENDOR: u8 = 6;
+    let vendor_scope = blaze_drive::key::crate_scope_name(&CrateItemKey(ContentId([VENDOR; 32])));
+    let app_scope = blaze_drive::key::crate_scope_name(&CrateItemKey(ContentId([APP; 32])));
+    let io = Io::simulated(SimWorld::new(3, Limits::USUAL));
+    let cx = io.cx(bstd::test::BUDGET, bstd::mem::TASK_FRAME).expect("a root context");
+    let tools = tools();
+
+    // Case 1: transitive `Fetched (b) -> CheckoutDep (vendor_dep) -> Checkout (app)` (matches `quinn -> vendor/rustls -> blaze-ed25519`).
+    let mut transitive = table([1; 32]);
+    transitive.0[4].deps = &[1]; // `app` depends only on `core` (acyclic)
+    transitive.0.push(Row { byte: VENDOR, name: "vendor_dep", place: Place::CheckoutDep, deps: &[4, 1] });
+    transitive.0[3].deps = &[5]; // locked crate `b` depends on `vendor_dep`
+    let run_transitive = |app_digest: Option<[u8; 32]>| {
+        let mut ans = ScopeDigests { entries: [(vendor_scope, Some([0xaa; 32])), (app_scope, app_digest)] };
+        RunIds::new(&cx, ToolchainId([7; 32]), &transitive, &tools, &[], &[], &mut ans, None, Most::USUAL, blaze_own::testing::bump())
+    };
+    let t_before = match run_transitive(Some([0x11; 32])) {
+        Ok(value) => value,
+        Err(e) => panic!("transitive before: {e}"),
+    };
+    let t_after = match run_transitive(Some([0x22; 32])) {
+        Ok(value) => value,
+        Err(e) => panic!("transitive after: {e}"),
+    };
+    assert_eq!(t_before.grain(item(APP, 1)), Some(Grain::Workspace), "workspace dep retains fine-grained Workspace grain");
+    assert_eq!(t_before.grain(item(VENDOR, 1)), Some(Grain::Dependency));
+    assert_eq!(t_before.grain(item(DEP_B, 1)), Some(Grain::Dependency));
+    assert_ne!(
+        t_before.body_check(item(VENDOR, 1)).expect("vendor before").reads[0].digest,
+        t_after.body_check(item(VENDOR, 1)).expect("vendor after").reads[0].digest,
+        "CheckoutDep closure digest must move when its workspace dep changes",
+    );
+    assert_ne!(
+        t_before.body_check(item(DEP_B, 1)).expect("b before").reads[0].digest,
+        t_after.body_check(item(DEP_B, 1)).expect("b after").reads[0].digest,
+        "Fetched closure digest must move transitively when its workspace dep changes",
+    );
+
+    // Case 2: direct `Fetched (b) -> Checkout (app)` with delta reuse (`unit_graph_unchanged = true`)
+    // MUST recompute `b`'s locked digest rather than reusing stale cached locked rows.
+    let mut direct = table([1; 32]);
+    direct.0[4].deps = &[1];
+    direct.0[3].deps = &[4];
+    let page_bits = 9u8;
+    let mut ans_before = ScopeDigests { entries: [(vendor_scope, None), (app_scope, Some([0x33; 32]))] };
+    let d_before = match RunIds::new_with_page_bits(
+        &cx,
+        ToolchainId([7; 32]),
+        &direct,
+        None,
+        &tools,
+        &[],
+        &[],
+        &mut ans_before,
+        None,
+        page_bits,
+        Most::USUAL,
+        blaze_own::testing::bump(),
+    ) {
+        Ok(value) => value,
+        Err(e) => panic!("direct before: {e}"),
+    };
+    let mut ans_after = ScopeDigests { entries: [(vendor_scope, None), (app_scope, Some([0x44; 32]))] };
+    let oracle = ShardedTestOracle { changed: &[], page_bits, unit_graph_unchanged: true };
+    let d_delta = match RunIds::build_sharded_delta(
+        &cx,
+        ToolchainId([7; 32]),
+        &direct,
+        None,
+        &tools,
+        &[],
+        WalkFrom::UnitRoots,
+        &mut ans_after,
+        &d_before,
+        &oracle,
+        None,
+        Most::USUAL,
+        blaze_own::testing::bump(),
+    ) {
+        Ok(value) => value,
+        Err(e) => panic!("direct delta: {e}"),
+    };
+    assert_ne!(
+        d_before.body_check(item(DEP_B, 1)).expect("direct b before").reads[0].digest,
+        d_delta.body_check(item(DEP_B, 1)).expect("direct b delta").reads[0].digest,
+        "unit_graph_unchanged delta must NOT reuse stale locked digest when a Fetched crate depends on a workspace crate",
+    );
 }
 
 /// A locked crate depending on a non-member checkout dependency (`Place::CheckoutDep`, e.g. a

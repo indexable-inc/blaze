@@ -9,7 +9,7 @@
     "build": "bun gen/build.ts",
     "check": "tsc -p tsconfig.json && tsc -p client/tsconfig.json && tsc -p gen/tsconfig.json && tsc -p graph/tsconfig.json && tsc -p explore/tsconfig.json && tsc -p content --runExternalCode",
     "check:wgsl": "bun scripts/film-wgsl-check.ts && bun scripts/hero-wgsl-check.ts",
-    "check:hero": "bun scripts/pictures.ts && bun scripts/hero-rain-check.ts --quick && bun scripts/hero-air-check.ts --quick && bun scripts/hero-wind-check.ts --quick && bun scripts/hero-trample-check.ts --quick && bun scripts/hero-collide-check.ts --ratchet && bun scripts/hero-select-check.ts --quick && bun scripts/hero-flash-check.ts --quick && bun scripts/hero-hdr-check.ts && bun scripts/hero-drops-check.ts && bun scripts/hero-bird-check.ts && bun scripts/hero-bird-check.ts --render && bun scripts/hero-startup-check.ts",
+    "check:hero": "bun scripts/pictures.ts && bun scripts/hero-rain-check.ts --quick && bun scripts/hero-air-check.ts --quick && bun scripts/hero-wind-check.ts --quick && bun scripts/hero-trample-check.ts --quick && bun scripts/hero-collide-check.ts --ratchet && bun scripts/hero-select-check.ts --quick && bun scripts/hero-flash-check.ts --quick && bun scripts/hero-hdr-check.ts && bun scripts/hero-drops-check.ts && bun scripts/hero-bird-check.ts && bun scripts/hero-bird-check.ts --render && bun scripts/hero-state-check.ts && bun scripts/hero-startup-check.ts",
     "dev": "wrangler dev",
     "deploy": "bun gen/build.ts && wrangler deploy"
   },

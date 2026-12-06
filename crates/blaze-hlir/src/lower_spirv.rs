@@ -18,16 +18,26 @@
 //! dominance via [`blaze_lir::cfg::CfgAnalysis`].
 
 use core::alloc::Allocator;
-use core::fmt;
 
 use blaze_own::{BrandedAlloc, DropWith, LinearGuard, UnmanagedVec};
 
 use crate::ir::{
     AddrSpace, BinaryOp, FusedSink, FusedStage, GpuBuiltinKind, HlirModule, HlirTy, MonoidOp,
-    NodeId, NodeKind, RangeU32, RegionId, ScalarTy, UnaryOp, ValId,
+    NodeKind, RangeU32, RegionId, ScalarTy, UnaryOp, ValId, u32_low_u16, u32_to_usize,
+    u64_high_u32, u64_low_u32, usize_to_u32_sat,
 };
 use crate::lower_gpu::{GpuEmitOpts, LowerGpuError};
 use crate::verify::{MAX_REGION_DEPTH, VerifiedHlir};
+
+#[inline]
+const fn gpu_builtin_slot(kind: GpuBuiltinKind) -> usize {
+    match kind {
+        GpuBuiltinKind::GlobalId => 0,
+        GpuBuiltinKind::LocalId => 1,
+        GpuBuiltinKind::WorkgroupId => 2,
+        GpuBuiltinKind::NumWorkgroups => 3,
+    }
+}
 
 /// SPIR-V binary magic number (`0x07230203`).
 pub const SPIRV_MAGIC: u32 = 0x0723_0203;
@@ -176,7 +186,6 @@ const GLSL_UMAX: u32 = 41;
 const GLSL_SMAX: u32 = 42;
 
 /// Zero-stored-allocator SPIR-V 1.6 binary module (`UnmanagedVec<'id, u32>`).
-#[derive(Debug)]
 pub struct SpirvModule<'id> {
     pub words: UnmanagedVec<'id, u32>,
 }
@@ -203,7 +212,7 @@ impl<'a, 'id, A: Allocator> DropWith<&'a BrandedAlloc<'id, A>> for SpirvModule<'
 }
 
 /// Summary statistics returned by [`validate_spirv`] on a valid SPIR-V 1.6 binary.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SpirvStats {
     pub word_count: usize,
     pub function_count: usize,
@@ -213,7 +222,7 @@ pub struct SpirvStats {
 }
 
 /// Typed validation error reported by [`validate_spirv`].
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SpirvValidationError {
     TooShort { words: usize },
     BadMagic { got: u32 },
@@ -234,13 +243,48 @@ pub enum SpirvValidationError {
     DominanceViolation { word_offset: usize, opcode: u16, use_id: u32, use_block: u32, def_block: u32 },
 }
 
-impl fmt::Display for SpirvValidationError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "SPIR-V 1.6 validation failed: {self:?}")
+impl SpirvValidationError {
+    /// Static human-readable description without `core::fmt`.
+    #[inline]
+    pub const fn describe(&self) -> &'static str {
+        match *self {
+            Self::TooShort { .. } => "SPIR-V 1.6 validation failed: module too short",
+            Self::BadMagic { .. } => "SPIR-V 1.6 validation failed: invalid magic word",
+            Self::BadVersion { .. } => "SPIR-V 1.6 validation failed: unsupported version",
+            Self::NonZeroReserved { .. } => "SPIR-V 1.6 validation failed: non-zero reserved word",
+            Self::ZeroBound => "SPIR-V 1.6 validation failed: zero ID bound",
+            Self::TruncatedInstruction { .. } => {
+                "SPIR-V 1.6 validation failed: truncated instruction"
+            }
+            Self::IdOutOfBounds { .. } => "SPIR-V 1.6 validation failed: ID out of bounds",
+            Self::DuplicateResultId { .. } => "SPIR-V 1.6 validation failed: duplicate result ID",
+            Self::SectionOutOfOrder { .. } => "SPIR-V 1.6 validation failed: section out of order",
+            Self::UnclosedFunction => "SPIR-V 1.6 validation failed: unclosed function",
+            Self::UnexpectedOpOutsideFunction { .. } => {
+                "SPIR-V 1.6 validation failed: unexpected op outside function"
+            }
+            Self::MissingBlockLabel { .. } => "SPIR-V 1.6 validation failed: missing block label",
+            Self::UnterminatedBlock { .. } => "SPIR-V 1.6 validation failed: unterminated block",
+            Self::FunctionVarNotInEntryBlock { .. } => {
+                "SPIR-V 1.6 validation failed: function variable not in entry block"
+            }
+            Self::MissingStructuredMerge { .. } => {
+                "SPIR-V 1.6 validation failed: missing structured merge"
+            }
+            Self::InvalidMergeTarget { .. } => {
+                "SPIR-V 1.6 validation failed: invalid merge target"
+            }
+            Self::DominanceViolation { .. } => "SPIR-V 1.6 validation failed: dominance violation",
+        }
     }
 }
 
-impl core::error::Error for SpirvValidationError {}
+impl core::fmt::Display for SpirvValidationError {
+    #[inline]
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str(self.describe())
+    }
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum SpvTyKey {
@@ -273,6 +317,15 @@ struct BufInfo {
     elem: ScalarTy,
     storage: u32,
     wrapped_in_struct: bool,
+}
+
+impl BufInfo {
+    const EMPTY: Self = Self {
+        var_id: 0,
+        elem: ScalarTy::U32,
+        storage: STORAGE_STORAGE_BUFFER,
+        wrapped_in_struct: false,
+    };
 }
 
 const MAX_SWITCH_ARMS: usize = 32;
@@ -473,7 +526,7 @@ impl<'a, 'id> SpvCtx<'a, 'id> {
             SpvConstKey::I32(v) => {
                 let ty = self.ty_scalar(ScalarTy::I32, alloc);
                 let cid = self.fresh_id();
-                emit_inst(self.sec_types, alloc, OP_CONSTANT, &[ty, cid, v as u32]);
+                emit_inst(self.sec_types, alloc, OP_CONSTANT, &[ty, cid, v.cast_unsigned()]);
                 cid
             }
             SpvConstKey::U64(v) => {
@@ -483,19 +536,19 @@ impl<'a, 'id> SpvCtx<'a, 'id> {
                     self.sec_types,
                     alloc,
                     OP_CONSTANT,
-                    &[ty, cid, v as u32, (v >> 32) as u32],
+                    &[ty, cid, u64_low_u32(v), u64_high_u32(v)],
                 );
                 cid
             }
             SpvConstKey::I64(v) => {
                 let ty = self.ty_scalar(ScalarTy::I64, alloc);
                 let cid = self.fresh_id();
-                let u = v as u64;
+                let u = v.cast_unsigned();
                 emit_inst(
                     self.sec_types,
                     alloc,
                     OP_CONSTANT,
-                    &[ty, cid, u as u32, (u >> 32) as u32],
+                    &[ty, cid, u64_low_u32(u), u64_high_u32(u)],
                 );
                 cid
             }
@@ -512,7 +565,7 @@ impl<'a, 'id> SpvCtx<'a, 'id> {
                     self.sec_types,
                     alloc,
                     OP_CONSTANT,
-                    &[ty, cid, bits as u32, (bits >> 32) as u32],
+                    &[ty, cid, u64_low_u32(bits), u64_high_u32(bits)],
                 );
                 cid
             }
@@ -531,14 +584,14 @@ impl<'a, 'id> SpvCtx<'a, 'id> {
     fn load_val<A: Allocator>(&mut self, v: ValId, alloc: &BrandedAlloc<'id, A>) -> u32 {
         let scalar = self.module.val_ty(v).and_then(HlirTy::scalar).unwrap_or(ScalarTy::U32);
         let ty_id = self.ty_scalar(scalar, alloc);
-        let var = self.val_vars[v.index()];
+        let var = self.val_vars.get(v.index()).copied().unwrap_or(0);
         let tmp = self.fresh_id();
         emit_inst(self.sec_body, alloc, OP_LOAD, &[ty_id, tmp, var]);
         tmp
     }
 
     fn store_val<A: Allocator>(&mut self, v: ValId, ssa: u32, alloc: &BrandedAlloc<'id, A>) {
-        let var = self.val_vars[v.index()];
+        let var = self.val_vars.get(v.index()).copied().unwrap_or(0);
         if var != 0 {
             emit_inst(self.sec_body, alloc, OP_STORE, &[var, ssa]);
         }
@@ -585,7 +638,7 @@ impl<'a, 'id> SpvCtx<'a, 'id> {
         idx_ssa: u32,
         alloc: &BrandedAlloc<'id, A>,
     ) -> (u32, u32) {
-        let info = self.buf_infos[buf.index()];
+        let info = self.buf_infos.get(buf.index()).copied().unwrap_or(BufInfo::EMPTY);
         let elem_ty = self.ty_scalar(info.elem, alloc);
         let elem_ptr_ty = self.ty_ptr(info.storage, elem_ty, alloc);
         let gep = self.fresh_id();
@@ -702,7 +755,7 @@ impl<'a, 'id> SpvCtx<'a, 'id> {
         out_val: ValId,
         alloc: &BrandedAlloc<'id, A>,
     ) {
-        let var = self.builtin_vars[kind as usize];
+        let var = self.builtin_vars.get(gpu_builtin_slot(kind)).copied().unwrap_or(0);
         let u32_ty = self.ty_u32(alloc);
         let v3_ty = self.intern_type(SpvTyKey::Vec { elem: u32_ty, count: 3 }, alloc);
         let loaded = self.fresh_id();
@@ -1055,7 +1108,7 @@ impl<'a, 'id> SpvCtx<'a, 'id> {
         alloc: &BrandedAlloc<'id, A>,
     ) {
         for &nid in self.module.region_nodes(region) {
-            let kind = self.module.node_kinds()[nid.index()];
+            let Some(&kind) = self.module.node_kinds().get(nid.index()) else { continue };
             let outs = self.module.node_outputs(nid);
             self.emit_simple_node(kind, outs, alloc);
         }
@@ -1253,12 +1306,15 @@ pub fn emit_spirv<'id, A: Allocator>(
                 for &ov in module.node_outputs(nid) {
                     note_scalar_caps(module.val_ty(ov), &mut uses_i64, &mut uses_f64);
                 }
-                match module.node_kinds()[nid.index()] {
+                let Some(&kind) = module.node_kinds().get(nid.index()) else { continue };
+                match kind {
                     NodeKind::GpuThreadId { .. } => {
-                        used_builtins[GpuBuiltinKind::GlobalId as usize] = true;
+                        used_builtins[0] = true;
                     }
                     NodeKind::GpuBuiltin { kind: bk, .. } => {
-                        used_builtins[bk as usize] = true;
+                        if let Some(slot) = used_builtins.get_mut(gpu_builtin_slot(bk)) {
+                            *slot = true;
+                        }
                     }
                     NodeKind::If { then_region, else_region, .. } => {
                         scan_stack.push(alloc, then_region);
@@ -1402,8 +1458,9 @@ pub fn emit_spirv<'id, A: Allocator>(
                         (sc, true, vid)
                     };
                     iface_vars.push(alloc, var_id);
-                    ctx.buf_infos[p.index()] =
-                        BufInfo { var_id, elem, storage, wrapped_in_struct: wrapped };
+                    if let Some(slot) = ctx.buf_infos.get_mut(p.index()) {
+                        *slot = BufInfo { var_id, elem, storage, wrapped_in_struct: wrapped };
+                    }
                 }
                 Some(HlirTy::Scalar(s)) => {
                     // Wrap scalar uniform in a Block struct at DescriptorSet 0, Binding `binding`,
@@ -1424,7 +1481,9 @@ pub fn emit_spirv<'id, A: Allocator>(
                     iface_vars.push(alloc, u_var);
 
                     let fn_var = ctx.alloc_fn_var(s_ty, alloc);
-                    ctx.val_vars[p.index()] = fn_var;
+                    if let Some(slot) = ctx.val_vars.get_mut(p.index()) {
+                        *slot = fn_var;
+                    }
                     let c0 = ctx.intern_const(SpvConstKey::U32(0), alloc);
                     let ptr_u_s = ctx.ty_ptr(STORAGE_UNIFORM, s_ty, alloc);
                     let gep = ctx.fresh_id();
@@ -1444,7 +1503,7 @@ pub fn emit_spirv<'id, A: Allocator>(
             BUILTIN_WORKGROUP_ID,
             BUILTIN_NUM_WORKGROUPS,
         ];
-        for (idx, &used) in used_builtins.iter().enumerate() {
+        for (idx, (&used, &dec)) in used_builtins.iter().zip(builtin_decs.iter()).enumerate() {
             if !used {
                 continue;
             }
@@ -1453,19 +1512,24 @@ pub fn emit_spirv<'id, A: Allocator>(
             let ptr_ty = ctx.ty_ptr(STORAGE_INPUT, v3_ty, alloc);
             let vid = ctx.fresh_id();
             emit_inst(ctx.sec_types, alloc, OP_VARIABLE, &[ptr_ty, vid, STORAGE_INPUT]);
-            emit_inst(ctx.sec_decor, alloc, OP_DECORATE, &[vid, DEC_BUILT_IN, builtin_decs[idx]]);
+            emit_inst(ctx.sec_decor, alloc, OP_DECORATE, &[vid, DEC_BUILT_IN, dec]);
             iface_vars.push(alloc, vid);
-            ctx.builtin_vars[idx] = vid;
+            if let Some(slot) = ctx.builtin_vars.get_mut(idx) {
+                *slot = vid;
+            }
         }
 
         // 3. Allocate `Function`-storage variables for all non-root scalar values in the module.
         for v_idx in 0..module.val_count() {
-            if ctx.val_vars[v_idx] != 0 {
+            if ctx.val_vars.get(v_idx).copied().unwrap_or(0) != 0 {
                 continue;
             }
-            if let Some(HlirTy::Scalar(s)) = module.val_ty(ValId(v_idx as u32)) {
+            if let Some(HlirTy::Scalar(s)) = module.val_ty(ValId(usize_to_u32_sat(v_idx))) {
                 let s_ty = ctx.ty_scalar(s, alloc);
-                ctx.val_vars[v_idx] = ctx.alloc_fn_var(s_ty, alloc);
+                let fv = ctx.alloc_fn_var(s_ty, alloc);
+                if let Some(slot) = ctx.val_vars.get_mut(v_idx) {
+                    *slot = fv;
+                }
             }
         }
 
@@ -1507,12 +1571,12 @@ pub fn emit_spirv<'id, A: Allocator>(
         while let Some(top) = stack.as_mut_slice().last_mut() {
             let rid = top.region;
             let nodes = module.region_nodes(rid);
-            if top.next_node < nodes.len() {
-                let nid = nodes[top.next_node];
+            if let Some(&nid) = nodes.get(top.next_node) {
                 top.next_node += 1;
-                let kind = module.node_kinds()[nid.index()];
+                let Some(&kind) = module.node_kinds().get(nid.index()) else { continue };
                 let outs = module.node_outputs(nid);
-                let out_range = module.node_output_ranges()[nid.index()];
+                let out_range =
+                    module.node_output_ranges().get(nid.index()).copied().unwrap_or(RangeU32::EMPTY);
 
                 match kind {
                     NodeKind::If { cond, inputs, then_region, else_region } => {
@@ -1571,8 +1635,8 @@ pub fn emit_spirv<'id, A: Allocator>(
                         };
 
                         let mut arm_lbls = [0u32; MAX_SWITCH_ARMS];
-                        for i in 0..arm_slice.len() {
-                            arm_lbls[i] = ctx.fresh_id();
+                        for slot in arm_lbls.iter_mut().take(arm_slice.len()) {
+                            *slot = ctx.fresh_id();
                         }
                         let default_lbl = ctx.fresh_id();
                         let merge_lbl = ctx.fresh_id();
@@ -1583,9 +1647,9 @@ pub fn emit_spirv<'id, A: Allocator>(
                         );
                         sw_ops.push(alloc, sc_ssa);
                         sw_ops.push(alloc, default_lbl);
-                        for (i, arm) in arm_slice.iter().enumerate() {
-                            sw_ops.push(alloc, arm.value as u32);
-                            sw_ops.push(alloc, arm_lbls[i]);
+                        for (arm, &lbl) in arm_slice.iter().zip(arm_lbls.iter()) {
+                            sw_ops.push(alloc, u64_low_u32(arm.value));
+                            sw_ops.push(alloc, lbl);
                         }
                         emit_inst(ctx.sec_body, alloc, OP_SELECTION_MERGE, &[merge_lbl, 0]);
                         emit_inst(ctx.sec_body, alloc, OP_SWITCH, sw_ops.as_slice());
@@ -1817,17 +1881,19 @@ pub fn emit_spirv<'id, A: Allocator>(
                         ctx.copy_vals(module.val_slice(node_outputs), results, alloc);
                         emit_inst(ctx.sec_body, alloc, OP_BRANCH, &[merge_lbl]);
                         let arm_slice = module.switch_arm_slice(arms);
-                        if next_arm < arm_slice.len() {
-                            emit_inst(ctx.sec_body, alloc, OP_LABEL, &[arm_lbls[next_arm]]);
+                        if let (Some(&arm), Some(&arm_lbl)) =
+                            (arm_slice.get(next_arm), arm_lbls.get(next_arm))
+                        {
+                            emit_inst(ctx.sec_body, alloc, OP_LABEL, &[arm_lbl]);
                             ctx.copy_vals(
-                                module.region_params(arm_slice[next_arm].region),
+                                module.region_params(arm.region),
                                 module.val_slice(inputs),
                                 alloc,
                             );
                             stack.push(
                                 alloc,
                                 SpvFrame {
-                                    region: arm_slice[next_arm].region,
+                                    region: arm.region,
                                     next_node: 0,
                                     finish: SpvFinish::SwitchArm {
                                         arms,
@@ -1982,7 +2048,7 @@ fn emit_inst<'id, A: Allocator>(
     opcode: u16,
     operands: &[u32],
 ) {
-    let wc = (1 + operands.len()) as u32;
+    let wc = usize_to_u32_sat(1 + operands.len());
     out.push(alloc, (wc << 16) | u32::from(opcode));
     out.extend_from_slice(alloc, operands);
 }
@@ -1996,14 +2062,14 @@ fn emit_inst_str<'id, A: Allocator>(
 ) {
     let bytes = text.as_bytes();
     let str_words = (bytes.len() + 1).div_ceil(4);
-    let wc = (1 + prefix.len() + str_words) as u32;
+    let wc = usize_to_u32_sat(1 + prefix.len() + str_words);
     out.push(alloc, (wc << 16) | u32::from(opcode));
     out.extend_from_slice(alloc, prefix);
     for w in 0..str_words {
         let mut word = 0u32;
         for b in 0..4 {
             let idx = w * 4 + b;
-            let byte = if idx < bytes.len() { bytes[idx] } else { 0 };
+            let byte = bytes.get(idx).copied().unwrap_or(0);
             word |= u32::from(byte) << (b * 8);
         }
         out.push(alloc, word);
@@ -2020,7 +2086,7 @@ fn emit_entry_point<'id, A: Allocator>(
 ) {
     let bytes = name.as_bytes();
     let str_words = (bytes.len() + 1).div_ceil(4);
-    let wc = (1 + 2 + str_words + iface_vars.len()) as u32;
+    let wc = usize_to_u32_sat(1 + 2 + str_words + iface_vars.len());
     out.push(alloc, (wc << 16) | u32::from(OP_ENTRY_POINT));
     out.push(alloc, exec_model);
     out.push(alloc, fn_id);
@@ -2028,7 +2094,7 @@ fn emit_entry_point<'id, A: Allocator>(
         let mut word = 0u32;
         for b in 0..4 {
             let idx = w * 4 + b;
-            let byte = if idx < bytes.len() { bytes[idx] } else { 0 };
+            let byte = bytes.get(idx).copied().unwrap_or(0);
             word |= u32::from(byte) << (b * 8);
         }
         out.push(alloc, word);
@@ -2196,15 +2262,16 @@ pub fn validate_spirv<'id, A: Allocator>(
     const DEF_NONE: u32 = u32::MAX;
     const DEF_GLOBAL: u32 = u32::MAX - 1;
 
+    let bound_len = u32_to_usize(bound);
     let mut def_block =
         LinearGuard::new(UnmanagedVec::new(), |v: UnmanagedVec<'id, u32>| v.free(alloc));
-    def_block.resize(alloc, bound as usize, DEF_NONE);
+    def_block.resize(alloc, bound_len, DEF_NONE);
     let mut def_order =
         LinearGuard::new(UnmanagedVec::new(), |v: UnmanagedVec<'id, u32>| v.free(alloc));
-    def_order.resize(alloc, bound as usize, 0);
+    def_order.resize(alloc, bound_len, 0);
     let mut label_to_block =
         LinearGuard::new(UnmanagedVec::new(), |v: UnmanagedVec<'id, u32>| v.free(alloc));
-    label_to_block.resize(alloc, bound as usize, DEF_NONE);
+    label_to_block.resize(alloc, bound_len, DEF_NONE);
 
     let mut fn_edges =
         LinearGuard::new(UnmanagedVec::new(), |v: UnmanagedVec<'id, (u32, u32)>| v.free(alloc));
@@ -2230,17 +2297,16 @@ pub fn validate_spirv<'id, A: Allocator>(
     let mut selection_merges = 0usize;
     let mut loop_merges = 0usize;
 
-    while at < words.len() {
-        let header = words[at];
-        let wc = (header >> 16) as usize;
-        let opcode = (header & 0xffff) as u16;
-        if wc == 0 || at + wc > words.len() {
+    while let Some(&header) = words.get(at) {
+        let wc_u32 = header >> 16;
+        let wc = u32_to_usize(wc_u32);
+        let opcode = u32_low_u16(header);
+        let Some(inst) = (wc > 0).then(|| words.get(at..at.saturating_add(wc))).flatten() else {
             return Err(SpirvValidationError::TruncatedInstruction {
                 word_offset: at,
-                word_count: wc as u32,
+                word_count: wc_u32,
             });
-        }
-        let inst = &words[at..at + wc];
+        };
         inst_ord += 1;
 
         if !in_function {
@@ -2284,13 +2350,13 @@ pub fn validate_spirv<'id, A: Allocator>(
         }
 
         if let Some(slot) = result_id_slot(opcode) {
-            if slot >= wc {
+            let Some(&rid) = inst.get(slot) else {
                 return Err(SpirvValidationError::TruncatedInstruction {
                     word_offset: at,
-                    word_count: wc as u32,
+                    word_count: wc_u32,
                 });
-            }
-            let rid = inst[slot];
+            };
+            let rid_idx = u32_to_usize(rid);
             if rid == 0 || rid >= bound {
                 return Err(SpirvValidationError::IdOutOfBounds {
                     word_offset: at,
@@ -2299,7 +2365,7 @@ pub fn validate_spirv<'id, A: Allocator>(
                     bound,
                 });
             }
-            if def_block.as_slice()[rid as usize] != DEF_NONE {
+            if def_block.as_slice().get(rid_idx).copied().unwrap_or(DEF_NONE) != DEF_NONE {
                 return Err(SpirvValidationError::DuplicateResultId { word_offset: at, id: rid });
             }
             if slot == 2 {
@@ -2328,8 +2394,12 @@ pub fn validate_spirv<'id, A: Allocator>(
                 total_blocks += 1;
                 in_block = true;
                 pending_merge = PendingMerge::None;
-                label_to_block.as_mut_slice()[rid as usize] = cur_block;
-                def_block.as_mut_slice()[rid as usize] = DEF_GLOBAL;
+                if let Some(s) = label_to_block.as_mut_slice().get_mut(rid_idx) {
+                    *s = cur_block;
+                }
+                if let Some(s) = def_block.as_mut_slice().get_mut(rid_idx) {
+                    *s = DEF_GLOBAL;
+                }
             } else if in_function && opcode != OP_FUNCTION && opcode != OP_FUNCTION_PARAMETER {
                 if !in_block {
                     return Err(SpirvValidationError::MissingBlockLabel { word_offset: at, opcode });
@@ -2344,11 +2414,19 @@ pub fn validate_spirv<'id, A: Allocator>(
                 } else if cur_block == 0 {
                     seen_non_var_in_entry = true;
                 }
-                def_block.as_mut_slice()[rid as usize] = cur_block;
-                def_order.as_mut_slice()[rid as usize] = inst_ord;
+                if let Some(s) = def_block.as_mut_slice().get_mut(rid_idx) {
+                    *s = cur_block;
+                }
+                if let Some(s) = def_order.as_mut_slice().get_mut(rid_idx) {
+                    *s = inst_ord;
+                }
             } else {
-                def_block.as_mut_slice()[rid as usize] = DEF_GLOBAL;
-                def_order.as_mut_slice()[rid as usize] = inst_ord;
+                if let Some(s) = def_block.as_mut_slice().get_mut(rid_idx) {
+                    *s = DEF_GLOBAL;
+                }
+                if let Some(s) = def_order.as_mut_slice().get_mut(rid_idx) {
+                    *s = inst_ord;
+                }
             }
         } else if in_function && opcode != OP_FUNCTION_END {
             if !in_block {
@@ -2387,7 +2465,12 @@ pub fn validate_spirv<'id, A: Allocator>(
                 for &(off, tid) in fn_merges.as_slice() {
                     if tid == 0
                         || tid >= bound
-                        || label_to_block.as_slice()[tid as usize] == DEF_NONE
+                        || label_to_block
+                            .as_slice()
+                            .get(u32_to_usize(tid))
+                            .copied()
+                            .unwrap_or(DEF_NONE)
+                            == DEF_NONE
                     {
                         return Err(SpirvValidationError::InvalidMergeTarget {
                             word_offset: off,
@@ -2400,15 +2483,15 @@ pub fn validate_spirv<'id, A: Allocator>(
                     let edges_slice = fn_edges.as_slice();
                     let l2b = label_to_block.as_slice();
                     let cfg = blaze_lir::cfg::CfgAnalysis::build_from_edges(
-                        fn_block_count as usize,
+                        u32_to_usize(fn_block_count),
                         0,
                         |b, emit| {
                             for &(src, dst_lbl) in edges_slice {
-                                if src == b && (dst_lbl as usize) < l2b.len() {
-                                    let dst = l2b[dst_lbl as usize];
-                                    if dst != DEF_NONE {
-                                        emit(dst);
-                                    }
+                                if src == b
+                                    && let Some(&dst) = l2b.get(u32_to_usize(dst_lbl))
+                                    && dst != DEF_NONE
+                                {
+                                    emit(dst);
                                 }
                             }
                         },
@@ -2423,7 +2506,8 @@ pub fn validate_spirv<'id, A: Allocator>(
                                 bound,
                             });
                         }
-                        let db = def_block.as_slice()[use_id as usize];
+                        let use_idx = u32_to_usize(use_id);
+                        let db = def_block.as_slice().get(use_idx).copied().unwrap_or(DEF_NONE);
                         if db == DEF_NONE {
                             return Err(SpirvValidationError::DominanceViolation {
                                 word_offset: off,
@@ -2435,7 +2519,8 @@ pub fn validate_spirv<'id, A: Allocator>(
                         }
                         if db != DEF_GLOBAL {
                             let ok = if db == use_blk {
-                                def_order.as_slice()[use_id as usize] < use_ord
+                                def_order.as_slice().get(use_idx).copied().unwrap_or(u32::MAX)
+                                    < use_ord
                             } else {
                                 cfg.dominates(db, use_blk)
                             };
@@ -2457,7 +2542,7 @@ pub fn validate_spirv<'id, A: Allocator>(
                 if wc < 3 {
                     return Err(SpirvValidationError::TruncatedInstruction {
                         word_offset: at,
-                        word_count: wc as u32,
+                        word_count: wc_u32,
                     });
                 }
                 selection_merges += 1;
@@ -2468,7 +2553,7 @@ pub fn validate_spirv<'id, A: Allocator>(
                 if wc < 4 {
                     return Err(SpirvValidationError::TruncatedInstruction {
                         word_offset: at,
-                        word_count: wc as u32,
+                        word_count: wc_u32,
                     });
                 }
                 loop_merges += 1;
@@ -2480,7 +2565,7 @@ pub fn validate_spirv<'id, A: Allocator>(
                 if wc < 2 {
                     return Err(SpirvValidationError::TruncatedInstruction {
                         word_offset: at,
-                        word_count: wc as u32,
+                        word_count: wc_u32,
                     });
                 }
                 fn_edges.push(alloc, (cur_block, inst[1]));
@@ -2491,7 +2576,7 @@ pub fn validate_spirv<'id, A: Allocator>(
                 if wc < 4 {
                     return Err(SpirvValidationError::TruncatedInstruction {
                         word_offset: at,
-                        word_count: wc as u32,
+                        word_count: wc_u32,
                     });
                 }
                 if pending_merge == PendingMerge::None {
@@ -2510,7 +2595,7 @@ pub fn validate_spirv<'id, A: Allocator>(
                 if wc < 3 {
                     return Err(SpirvValidationError::TruncatedInstruction {
                         word_offset: at,
-                        word_count: wc as u32,
+                        word_count: wc_u32,
                     });
                 }
                 if pending_merge != PendingMerge::Selection {
@@ -2521,10 +2606,8 @@ pub fn validate_spirv<'id, A: Allocator>(
                 }
                 fn_uses.push(alloc, (at, opcode, inst[1], cur_block, inst_ord));
                 fn_edges.push(alloc, (cur_block, inst[2]));
-                let mut i = 3;
-                while i + 1 < wc {
-                    fn_edges.push(alloc, (cur_block, inst[i + 1]));
-                    i += 2;
+                for pair in inst.get(3..).unwrap_or(&[]).chunks_exact(2) {
+                    fn_edges.push(alloc, (cur_block, pair[1]));
                 }
                 in_block = false;
                 pending_merge = PendingMerge::None;

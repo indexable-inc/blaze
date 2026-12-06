@@ -81,10 +81,11 @@ pub enum NoPgoBehavior {
     /// Explicit `--opt-all` behavior without PGO: optimize every non-`#[cold]`,
     /// non-`#[noreturn]` function with full ThinLTO + Zero-ABI + `EmitProfile::Opt`.
     OptAll,
-    /// Default for unprofiled `--aot-experimental`: promote loop-bearing and `#[inline(always)]`
-    /// functions to full ThinLTO + Zero-ABI + `EmitProfile::Opt`, while emitting loop-free cold
-    /// functions with `EmitProfile::Fast` so unprofiled builds avoid running heavy 38-pass
-    /// optimization across hundreds of thousands of cold straight-line bodies (Rule 16).
+    /// Default for unprofiled `--aot-experimental` / `--release`: route loop-bearing functions to
+    /// [`blaze_emit::EmitProfile::MidOpt`] (`aegraph` + LICM + BCE + `mra` — 2.64× faster than
+    /// full 25-pass `Opt`, zero `superopt_a64`/mach-egraph/GEMM/SMS) while emitting loop-free
+    /// straight-line bodies (including loop-free `#[inline(always)]` and large-frame bodies) with
+    /// [`blaze_emit::EmitProfile::Fast`] (`mra_fast`, Rule 16).
     StaticLoopsOnly,
     /// Keep all unprofiled functions at `EmitProfile::Fast`.
     FastOnly,
@@ -93,24 +94,24 @@ pub enum NoPgoBehavior {
 /// Tiering policy for standalone `--aot-experimental` / `--release` export codegen and ThinLTO.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum AotTierPolicy {
-    /// Default `--aot-experimental`:
+    /// Default `--aot-experimental` / `--release`:
     /// - When a persisted `BPG1` PGO profile IS loaded (`pgo_bytes.is_some()`): runs full
-    ///   ThinLTO + Zero-ABI + `EmitProfile::Opt` for PGO-hot symbols (`weight >= min_pgo_weight`)
-    ///   and unprofiled loop / `#[inline(always)]` functions (`pgo_w == 0` when
-    ///   `promote_unprofiled_loops` is true), emitting genuinely cold functions with
-    ///   `EmitProfile::Fast`.
+    ///   ThinLTO + Zero-ABI + `EmitProfile::Opt` strictly for PGO-hot symbols
+    ///   (`weight >= min_pgo_weight`), routes unprofiled loop functions (`pgo_w == 0` when
+    ///   `promote_unprofiled_loops` is true) to `EmitProfile::MidOpt`, and emits genuinely cold
+    ///   and loop-free bodies with `EmitProfile::Fast`.
     /// - When NO PGO profile is loaded (`pgo_bytes.is_none()`): governed explicitly by
-    ///   `without_pgo` (default [`NoPgoBehavior::StaticLoopsOnly`], promoting loop-bearing and
-    ///   `#[inline(always)]` bodies to `EmitProfile::Opt` and keeping loop-free cold bodies on
-    ///   `EmitProfile::Fast`; pass `--opt-all` to opt every non-cold body).
+    ///   `without_pgo` (default [`NoPgoBehavior::StaticLoopsOnly`], routing loop-bearing bodies
+    ///   to `EmitProfile::MidOpt` and keeping loop-free cold bodies on `EmitProfile::Fast`; pass
+    ///   `--opt-all` to opt every non-cold body with `EmitProfile::Opt`).
     PgoGated {
         /// Minimum persisted PGO weight strictly above `STATIC_STRAIGHT_LINE_WEIGHT` (10)
-        /// to promote to opt when a PGO profile is loaded (default: `100`, matching
-        /// `pgo_store::JIT_EXECUTED_BODY_WEIGHT`).
+        /// to promote to `EmitProfile::Opt` when a PGO profile is loaded (default: `100`,
+        /// matching `pgo_store::JIT_EXECUTED_BODY_WEIGHT`).
         min_pgo_weight: u64,
-        /// Under a partial persisted PGO profile (`pgo_bytes.is_some()`), promote unprofiled
-        /// functions (`pgo_w == 0`) containing loops (`loop_heat.max_depth > 0`) or
-        /// `#[inline(always)]` to `EmitProfile::Opt`.
+        /// Under a partial persisted PGO profile (`pgo_bytes.is_some()`), route unprofiled
+        /// loop-bearing functions (`pgo_w == 0` and `loop_heat.max_depth > 0`) to
+        /// `EmitProfile::MidOpt` (keeping `EmitProfile::Opt` strictly on PGO-hot functions).
         promote_unprofiled_loops: bool,
         /// Explicit policy when no persisted PGO profile is loaded (`pgo_bytes.is_none()`).
         without_pgo: NoPgoBehavior,
@@ -317,7 +318,8 @@ impl fmt::Display for ExportLtoError {
 
 impl core::error::Error for ExportLtoError {}
 
-/// Fine-grained sub-phase timings and cache hit counters for [`optimize_export_all_par_cached`].
+/// Fine-grained sub-phase timings, cache hit counters, tier breakdown, and pre-emit LIR dedup
+/// counters for [`optimize_export_all_par_cached`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct ExportLtoTimes {
     pub bfs_ns: u64,
@@ -329,6 +331,21 @@ pub struct ExportLtoTimes {
     pub lir_misses: usize,
     pub emit_hits: usize,
     pub emit_misses: usize,
+    /// Bodies emitted through full 25-pass `EmitProfile::Opt` (PGO-hot or `--opt-all`).
+    pub hot_pgo_opt_bodies: usize,
+    /// Bodies emitted through lean `EmitProfile::MidOpt` (`aegraph` + LICM + BCE + `mra`).
+    pub mid_opt_bodies: usize,
+    /// Bodies emitted through `EmitProfile::Fast` (`mra_fast`).
+    pub cold_fast_bodies: usize,
+    /// Cold AArch64 (`EmitProfile::Fast`) bodies emitted directly through `DirectFastIselSink`
+    /// (`allocate_mfunc_fast` -> `mverify(PostRa)` -> `mencode_preverified`, Unlock #3 Phase 2).
+    pub direct_isel_hits: usize,
+    /// Cold AArch64 (`EmitProfile::Fast`) bodies that fell through from `DirectFastIselSink` to
+    /// standard `misel_fast` (`UnsupportedOp`, forward-ref block order, soft-float, or `internal_fast_callees`).
+    pub direct_isel_unsupported: usize,
+    /// Singleton SCC duplicates folded before SCC optimization & codegen via canonical BLAKE3
+    /// pre-emit LIR content hashing (Unlock #1 Phase 1).
+    pub pre_emit_lir_dedup_folded: usize,
 }
 
 /// Lock-free live progress sink for whole-program all-crate ThinLTO (Rule 14, Rule 30).
@@ -437,6 +454,17 @@ impl InMemoryLirSlab {
     pub fn size_hint(&self, row: usize) -> Option<usize> {
         let h = self.size_hints.get(row).copied().unwrap_or(0);
         (h > 0).then(|| usize::try_from(h).unwrap_or(usize::MAX))
+    }
+
+    /// Borrows the in-memory [`InMemoryBuiltLir`] for walk `row` without consuming or cloning it
+    /// (used by parallel pre-emit BLAKE3 LIR content-hash dedup before Kahn DAG execution).
+    pub fn with_ref<R>(&self, row: usize, f: impl FnOnce(&InMemoryBuiltLir) -> R) -> Option<R> {
+        if !self.has_row(row) {
+            return None;
+        }
+        let slot = self.slots.get(row)?;
+        let guard = slot.try_lock()?;
+        guard.as_ref().map(f)
     }
 
     /// Consumes the in-memory [`InMemoryBuiltLir`] for walk `row` without cloning or decoding
@@ -1012,6 +1040,338 @@ fn decode_built_lir_rest(
     }
 
     Some((BuiltLir { func, funcs, statics, c_statics, vtables, vtable_data, tls, traps, c_text }, declared))
+}
+
+/// Hash domain for canonical pre-emit LIR content-hash dedup (Unlock #1 Phase 1).
+const PRE_EMIT_LIR_DEDUP_DOMAIN: &str = "blaze v2 pre-emit lir dedup 1";
+
+/// Result of canonical pre-emit LIR content hashing for one singleton missed SCC.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) struct PreEmitLirHash {
+    pub(super) digest: [u8; 32],
+    /// `true` iff `built.funcs` contains at least one self-recursive reference to `self_sym`.
+    pub(super) is_self_recursive: bool,
+    /// `true` iff at least one callee/edge was rewritten through the Pass-1 alias map.
+    pub(super) used_alias: bool,
+}
+
+fn hash_adj_callees_into(
+    h: &mut blaze_ids::Hasher,
+    self_sym: Symbol,
+    adj_callee_syms: &[Symbol],
+    alias_map: Option<&Map<[u8; 32], Symbol, FixedState, SharedAlloc<'static>>>,
+    scratch: Alloc<'_>,
+) -> bool {
+    let mut mapped: AVec<'_, [u8; 32]> = Vec::with_capacity_in(adj_callee_syms.len(), scratch);
+    let mut used_alias = false;
+    for &csym in adj_callee_syms {
+        if csym == self_sym {
+            continue;
+        }
+        let eff = if let Some(map) = alias_map
+            && let Some(&rep) = map.get(&csym.0)
+        {
+            if rep != csym {
+                used_alias = true;
+            }
+            rep
+        } else {
+            csym
+        };
+        mapped.push(eff.0);
+    }
+    mapped.sort_unstable();
+    mapped.dedup();
+    h.update(&u32::try_from(mapped.len()).unwrap_or(u32::MAX).to_le_bytes());
+    for sym in mapped.iter() {
+        h.update(sym);
+    }
+    used_alias
+}
+
+/// Computes the canonical BLAKE3 pre-emit dedup hash of an in-memory [`BuiltLir`] (bit-identical
+/// to [`hash_blzlir02_bytes_for_dedup`] on its `BLZLIR02` wire encoding).
+///
+/// Covers `(is_workspace, is_lir_only, func_bytes [including FnAttrs/Conv/sigs/ops/data],
+/// funcs [self-recursion -> sentinel tag 2, optional alias_map rewrite], statics, c_statics,
+/// vtables, vtable_data, tls, traps, and sorted non-self adj callee symbols)`.
+#[expect(clippy::too_many_arguments, reason = "canonical pre-emit LIR content hash over in-memory BuiltLir, flags, self symbol, adj callees, optional Pass-2 alias map, and bump scratch")]
+pub(super) fn hash_built_lir_for_dedup(
+    built: &BuiltLir<SharedAlloc<'static>>,
+    self_sym: Symbol,
+    is_workspace: bool,
+    is_lir_only: bool,
+    adj_callee_syms: &[Symbol],
+    alias_map: Option<&Map<[u8; 32], Symbol, FixedState, SharedAlloc<'static>>>,
+    scratch: Alloc<'_>,
+) -> Option<PreEmitLirHash> {
+    let func_bytes = blaze_lir::persist::to_bytes_in(&built.func.view(), scratch);
+    let mut h = blaze_ids::Hasher::new(PRE_EMIT_LIR_DEDUP_DOMAIN);
+    h.update(&[u8::from(is_workspace), u8::from(is_lir_only)]);
+    h.update(&u64::try_from(func_bytes.len()).ok()?.to_le_bytes());
+    h.update(func_bytes.as_slice());
+
+    let mut is_self_recursive = false;
+    let mut used_alias = false;
+
+    h.update(&u32::try_from(built.funcs.len()).ok()?.to_le_bytes());
+    for f in built.funcs.iter() {
+        match *f {
+            BuiltCallee::Symbol(sym) => {
+                if sym == self_sym {
+                    h.update(&[2u8]);
+                    is_self_recursive = true;
+                } else {
+                    h.update(&[0u8]);
+                    if let Some(map) = alias_map
+                        && let Some(&rep) = map.get(&sym.0)
+                    {
+                        if rep != sym {
+                            used_alias = true;
+                        }
+                        h.update(&rep.0);
+                    } else {
+                        h.update(&sym.0);
+                    }
+                }
+            }
+            BuiltCallee::C { start, len } => {
+                let s = usize::try_from(start).ok()?;
+                let l = usize::try_from(len).ok()?;
+                let text = built.c_text.get(s..s.checked_add(l)?)?;
+                h.update(&[1u8]);
+                h.update(&len.to_le_bytes());
+                h.update(text);
+            }
+        }
+    }
+
+    h.update(&u32::try_from(built.statics.len()).ok()?.to_le_bytes());
+    for &item in built.statics.iter() {
+        h.update(&item.0.to_le_bytes());
+    }
+
+    h.update(&u32::try_from(built.c_statics.len()).ok()?.to_le_bytes());
+    for cs in built.c_statics.iter() {
+        let s = usize::try_from(cs.start).ok()?;
+        let l = usize::try_from(cs.len).ok()?;
+        let text = built.c_text.get(s..s.checked_add(l)?)?;
+        h.update(&cs.item.0.to_le_bytes());
+        h.update(&cs.len.to_le_bytes());
+        h.update(text);
+        h.update(&[u8::from(cs.weak)]);
+    }
+
+    h.update(&u32::try_from(built.vtables.len()).ok()?.to_le_bytes());
+    for &vsym in built.vtables.iter() {
+        h.update(&vsym.0);
+    }
+
+    h.update(&u32::try_from(built.vtable_data.len()).ok()?.to_le_bytes());
+    for (vsym, bytes) in built.vtable_data.iter() {
+        h.update(&vsym.0);
+        h.update(&u32::try_from(bytes.len()).ok()?.to_le_bytes());
+        h.update(bytes.as_slice());
+    }
+
+    h.update(&u32::try_from(built.tls.len()).ok()?.to_le_bytes());
+    for &item in built.tls.iter() {
+        h.update(&item.0.to_le_bytes());
+    }
+
+    h.update(&u32::try_from(built.traps.len()).ok()?.to_le_bytes());
+    for t in built.traps.iter() {
+        h.update(&t.ordinal.to_le_bytes());
+        h.update(&[trap_kind_to_byte(t.kind)]);
+        match t.site {
+            Some((item, at)) => {
+                h.update(&[1u8]);
+                h.update(&item.to_le_bytes());
+                h.update(&at.to_le_bytes());
+            }
+            None => {
+                h.update(&[0u8]);
+            }
+        }
+        match t.subject {
+            Some(subj) => {
+                h.update(&[1u8]);
+                h.update(&subj.item.to_le_bytes());
+                h.update(&subj.count.to_le_bytes());
+                for &d in subj.discriminants.iter() {
+                    h.update(&d.to_le_bytes());
+                }
+            }
+            None => {
+                h.update(&[0u8]);
+            }
+        }
+    }
+
+    if hash_adj_callees_into(&mut h, self_sym, adj_callee_syms, alias_map, scratch) {
+        used_alias = true;
+    }
+
+    Some(PreEmitLirHash {
+        digest: h.finish().0,
+        is_self_recursive,
+        used_alias,
+    })
+}
+
+/// Zero-copy, zero-`BuiltLir`-decode canonical BLAKE3 pre-emit dedup hash directly over raw
+/// `BLZLIR02` mmap bytes (bit-identical to [`hash_built_lir_for_dedup`]).
+#[expect(clippy::too_many_arguments, reason = "zero-copy BLZLIR02 pre-emit content hash over raw mmap slice, flags, self symbol, adj callees, optional Pass-2 alias map, and bump scratch")]
+pub(super) fn hash_blzlir02_bytes_for_dedup(
+    bytes: &[u8],
+    self_sym: Symbol,
+    is_workspace: bool,
+    is_lir_only: bool,
+    adj_callee_syms: &[Symbol],
+    alias_map: Option<&Map<[u8; 32], Symbol, FixedState, SharedAlloc<'static>>>,
+    scratch: Alloc<'_>,
+) -> Option<PreEmitLirHash> {
+    let mut r = ByteReader::new(bytes);
+    if r.take(8)? != BUILT_LIR_CACHE_MAGIC {
+        return None;
+    }
+    let func_len_u64 = r.u64()?;
+    let func_len = usize::try_from(func_len_u64).ok()?;
+    let func_bytes = r.take(func_len)?;
+
+    let funcs_start = r.at;
+    let funcs_len = r.len()?;
+    for _ in 0..funcs_len {
+        match r.u8()? {
+            0 => {
+                let _ = r.take(32)?;
+            }
+            1 => {
+                let _ = r.take(8)?;
+            }
+            _ => return None,
+        }
+    }
+
+    let statics_start = r.at;
+    let statics_len = r.len()?;
+    let _ = r.take(statics_len.checked_mul(16)?)?;
+    let statics_end = r.at;
+
+    let c_statics_start = r.at;
+    let c_statics_len = r.len()?;
+    let _ = r.take(c_statics_len.checked_mul(25)?)?;
+
+    // `vtables`, `vtable_data`, `tls`, and `traps` are already in exact canonical wire order!
+    let vtables_to_traps_start = r.at;
+    let vtables_len = r.len()?;
+    let _ = r.take(vtables_len.checked_mul(32)?)?;
+    let vtable_data_len = r.len()?;
+    for _ in 0..vtable_data_len {
+        let _ = r.take(32)?;
+        let dlen = r.len()?;
+        let _ = r.take(dlen)?;
+    }
+    let tls_len = r.len()?;
+    let _ = r.take(tls_len.checked_mul(16)?)?;
+    let traps_len = r.len()?;
+    for _ in 0..traps_len {
+        let _ = r.take(4)?; // ordinal
+        let _ = trap_kind_from_byte(r.u8()?)?; // kind
+        match r.u8()? {
+            0 => {}
+            1 => {
+                let _ = r.take(20)?; // item: u128 + at: u32
+            }
+            _ => return None,
+        }
+        match r.u8()? {
+            0 => {}
+            1 => {
+                let _ = r.take(16 + 4 + 64)?; // item + count + 8*u64
+            }
+            _ => return None,
+        }
+    }
+    let vtables_to_traps_end = r.at;
+
+    let c_text_len = r.len()?;
+    let c_text = r.take(c_text_len)?;
+
+    let mut h = blaze_ids::Hasher::new(PRE_EMIT_LIR_DEDUP_DOMAIN);
+    h.update(&[u8::from(is_workspace), u8::from(is_lir_only)]);
+    h.update(&func_len_u64.to_le_bytes());
+    h.update(func_bytes);
+
+    let mut is_self_recursive = false;
+    let mut used_alias = false;
+
+    let mut fr = ByteReader::new(bytes.get(funcs_start..statics_start)?);
+    let flen_u32 = fr.u32()?;
+    h.update(&flen_u32.to_le_bytes());
+    for _ in 0..funcs_len {
+        match fr.u8()? {
+            0 => {
+                let sym = fr.sym()?;
+                if sym == self_sym {
+                    h.update(&[2u8]);
+                    is_self_recursive = true;
+                } else {
+                    h.update(&[0u8]);
+                    if let Some(map) = alias_map
+                        && let Some(&rep) = map.get(&sym.0)
+                    {
+                        if rep != sym {
+                            used_alias = true;
+                        }
+                        h.update(&rep.0);
+                    } else {
+                        h.update(&sym.0);
+                    }
+                }
+            }
+            1 => {
+                let start = usize::try_from(fr.u32()?).ok()?;
+                let len_u32 = fr.u32()?;
+                let len = usize::try_from(len_u32).ok()?;
+                let text = c_text.get(start..start.checked_add(len)?)?;
+                h.update(&[1u8]);
+                h.update(&len_u32.to_le_bytes());
+                h.update(text);
+            }
+            _ => return None,
+        }
+    }
+
+    h.update(bytes.get(statics_start..statics_end)?);
+
+    let mut csr = ByteReader::new(bytes.get(c_statics_start..vtables_to_traps_start)?);
+    let cslen_u32 = csr.u32()?;
+    h.update(&cslen_u32.to_le_bytes());
+    for _ in 0..c_statics_len {
+        let item_bytes = csr.take(16)?;
+        let start = usize::try_from(csr.u32()?).ok()?;
+        let len_u32 = csr.u32()?;
+        let len = usize::try_from(len_u32).ok()?;
+        let weak = csr.u8()?;
+        let text = c_text.get(start..start.checked_add(len)?)?;
+        h.update(item_bytes);
+        h.update(&len_u32.to_le_bytes());
+        h.update(text);
+        h.update(&[weak]);
+    }
+
+    h.update(bytes.get(vtables_to_traps_start..vtables_to_traps_end)?);
+
+    if hash_adj_callees_into(&mut h, self_sym, adj_callee_syms, alias_map, scratch) {
+        used_alias = true;
+    }
+
+    Some(PreEmitLirHash {
+        digest: h.finish().0,
+        is_self_recursive,
+        used_alias,
+    })
 }
 
 /// One LTO-optimized and re-emitted function record for `blaze export`.

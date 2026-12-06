@@ -208,16 +208,17 @@ mod routines;
 /// regalloc + ISLE-style fused AArch64 emitter; default optimizing tier on AArch64).
 pub mod opt;
 mod tier;
+pub mod tpde_a64;
 #[cfg(test)]
 pub(crate) const POLL_PAGE: &str = "blaze_poll_page";
 pub use blaze_tier::{Arch, Machine};
 pub use opt::{
-    CallMode, CompiledModuleFn, Covers, EmitProfile, InternalFastRole, MidendPass, ModuleDatum, ModuleFn, NotCovered,
-    RecordTier, ReferenceRoute, ScratchOrder, Selector, SelectorChoice, SfiEmitConfig, Optimizer, OptModuleOpts, OptModuleOut,
+    CallMode, Covers, EmitProfile, InternalFastRole, MidendPass, NotCovered,
+    RecordTier, ReferenceRoute, ScratchOrder, Selector, SelectorChoice, SfiEmitConfig, Optimizer,
     OptRecordAbiOpts, OptRecordMade,
     choose_a64_route,
     abi::{AbiFnInput, CallConvKind, ModuleAbiPlan, ZeroAbiOpts, ZeroAbiStats, plan_module_abi},
-    can_use_internal_fast_a64, compile_module_a64, compile_module_a64_with_profiles, emit_opt_record_for_machine,
+    can_use_internal_fast_a64, emit_opt_record_for_machine,
     emit_opt_record_for_machine_with_abi, emit_opt_record_for_machine_with_profile_and_abi, emit_opt_record_measured,
     emit_opt_record_measured_routed, emit_opt_record_routed, emit_opt_record_with_profile, emit_sota_sfi_a64,
 };

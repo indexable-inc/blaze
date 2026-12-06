@@ -942,16 +942,16 @@ impl HeadsStage {
         alloc: SharedAlloc<'a>,
         at_phase: SharedAlloc<'p>,
         frame: &Frame,
-        heads_snap: &'l core::cell::OnceCell<crate::store::SharedSnapshot>,
+        heads_snaps: &'l crate::front_load::HeadsSnaps,
         heads_lazy: &mut Option<crate::front_load::ScopeRecords<'l>>,
         once: &crate::engine_heads_once::HeadsOnce,
     ) -> Result<(), CliError> {
         let cx = cx.span("engine: the heads phase");
         let snapshot_owner = store.snapshot()?.ok_or_else(|| CliError::Text { what: "the Heads stage needs a committed store snapshot for expansion text (engine_heads.rs)" })?;
         let snapshot = snapshot_owner.as_ref();
-        // Reuse one immutable post-Names snapshot across all Heads waves so non-member scope
+        // Reuse the append-only snapshot pin list across all Heads waves so non-member scope
         // records (`core`, `alloc`, `std`, deps) open and validate at most once per request.
-        let lazy_snap = heads_snap.get_or_init(|| blaze_own::Share::share(&snapshot_owner));
+        let lazy_snap = heads_snaps.latest_or_push(handles.env.heap.alloc(), || blaze_own::Share::share(&snapshot_owner));
         let _ = self.listings(handles.env.heap, Some(&snapshot_owner), handles.tool);
         // The per-item head tasks first ([`HeadsStage::run_items`]), then the crates' tables.
         // Closed-dep impl tables (`!member` with no member in scope) depend only on earlier Names
@@ -1032,7 +1032,7 @@ impl HeadsStage {
         let mut phase_subjects: SVec<'p, Subject> = SVec::new_in(at_phase);
         let mut loaded_prefixes: SVec<'p, [u8; 8]> = SVec::new_in(at_phase);
         let done_before_items = buffer.done.len();
-        let closed_worked = self.run_items(&cx, store, read, handles, kept, shelf, &items, view, buffer, times, alloc, at_phase, frame, snapshot, &snapshot_owner, &mut scope_cache, &closed_jobs, at_cells, lazy_snap.as_ref(), heads_lazy, once, &mut by_path, &mut subject_entries, &mut phase_subjects, &mut loaded_prefixes)?;
+        let closed_worked = self.run_items(&cx, store, read, handles, kept, shelf, &items, view, buffer, times, alloc, at_phase, frame, snapshot, &snapshot_owner, &mut scope_cache, &closed_jobs, at_cells, lazy_snap, heads_lazy, once, &mut by_path, &mut subject_entries, &mut phase_subjects, &mut loaded_prefixes)?;
         let done_after_items = buffer.done.len();
         if tasks.is_empty() {
             if !prev_deltas.is_empty() {
@@ -1165,7 +1165,7 @@ impl HeadsStage {
             blaze_own::Arc::new_in(crate::front_load::SharedExpansionCache::new(heap), heap.shared())
         });
         let lazy = heads_lazy.get_or_insert_with(|| {
-            crate::front_load::ScopeRecords::new(lazy_snap.as_ref(), CrateGraph::len(&list), heap)
+            crate::front_load::ScopeRecords::new(lazy_snap, CrateGraph::len(&list), heap)
                 .with_expansion_cache(blaze_own::Share::share(exp_cache))
         });
         let lazy_before = lazy.counts();

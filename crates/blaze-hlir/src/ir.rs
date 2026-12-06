@@ -8,8 +8,64 @@ use core::ops::{BitAnd, BitOr};
 
 use blaze_own::{BrandedAlloc, DropWith, UnmanagedSoa, UnmanagedString, UnmanagedVec};
 
+/// Lossless widening `u32 -> usize` without `as` casts (blaze targets 32/64-bit platforms).
+#[inline]
+pub(crate) fn u32_to_usize(v: u32) -> usize {
+    let [b0, b1, b2, b3] = v.to_le_bytes();
+    (usize::from(u16::from_le_bytes([b2, b3])) << 16) | usize::from(u16::from_le_bytes([b0, b1]))
+}
+
+/// Saturating `usize -> u32` conversion for table indices/lengths.
+#[inline]
+pub(crate) fn usize_to_u32_sat(v: usize) -> u32 {
+    let Ok(n) = u32::try_from(v) else { return u32::MAX };
+    n
+}
+
+/// Saturating `usize -> u16` conversion for small port/parameter indices.
+#[inline]
+pub(crate) fn usize_to_u16_sat(v: usize) -> u16 {
+    let Ok(n) = u16::try_from(v) else { return u16::MAX };
+    n
+}
+
+/// Low 16 bits of a `u32`.
+#[inline]
+pub(crate) const fn u32_low_u16(v: u32) -> u16 {
+    let [b0, b1, _, _] = v.to_le_bytes();
+    u16::from_le_bytes([b0, b1])
+}
+
+/// Low 32 bits of a `u64`.
+#[inline]
+pub(crate) const fn u64_low_u32(v: u64) -> u32 {
+    let [b0, b1, b2, b3, _, _, _, _] = v.to_le_bytes();
+    u32::from_le_bytes([b0, b1, b2, b3])
+}
+
+/// High 32 bits of a `u64`.
+#[inline]
+pub(crate) const fn u64_high_u32(v: u64) -> u32 {
+    let [_, _, _, _, b4, b5, b6, b7] = v.to_le_bytes();
+    u32::from_le_bytes([b4, b5, b6, b7])
+}
+
+/// Low 8 bits of a `u64`.
+#[inline]
+pub(crate) const fn u64_low_u8(v: u64) -> u8 {
+    let [b0, ..] = v.to_le_bytes();
+    b0
+}
+
+/// Lossless `const` widening `u32 -> u64`.
+#[inline]
+pub(crate) const fn u64_from_u32(v: u32) -> u64 {
+    let [b0, b1, b2, b3] = v.to_le_bytes();
+    u64::from_le_bytes([b0, b1, b2, b3, 0, 0, 0, 0])
+}
+
 /// Contiguous slice `[start .. start + len)` inside one of [`HlirModule`]'s flat side tables.
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Default)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub struct RangeU32 {
     pub start: u32,
     pub len: u32,
@@ -30,61 +86,61 @@ impl RangeU32 {
 
     #[inline]
     pub fn as_range(self) -> core::ops::Range<usize> {
-        let s = self.start as usize;
-        s..s.saturating_add(self.len as usize)
+        let s = u32_to_usize(self.start);
+        s..s.saturating_add(u32_to_usize(self.len))
     }
 }
 
 /// Dense typed handle to a value port in [`HlirModule`]'s value SoA table.
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug, Default)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
 #[repr(transparent)]
 pub struct ValId(pub u32);
 
 impl ValId {
     #[inline]
-    pub const fn index(self) -> usize {
-        self.0 as usize
+    pub fn index(self) -> usize {
+        u32_to_usize(self.0)
     }
 }
 
 /// Dense typed handle to an RVSDG node in [`HlirModule`]'s node SoA table.
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug, Default)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
 #[repr(transparent)]
 pub struct NodeId(pub u32);
 
 impl NodeId {
     #[inline]
-    pub const fn index(self) -> usize {
-        self.0 as usize
+    pub fn index(self) -> usize {
+        u32_to_usize(self.0)
     }
 }
 
 /// Dense typed handle to an RVSDG region in [`HlirModule`]'s region SoA table.
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug, Default)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
 #[repr(transparent)]
 pub struct RegionId(pub u32);
 
 impl RegionId {
     #[inline]
-    pub const fn index(self) -> usize {
-        self.0 as usize
+    pub fn index(self) -> usize {
+        u32_to_usize(self.0)
     }
 }
 
 /// Dense typed handle to a compile-time erased linear async event token in [`EventArray`].
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug, Default)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
 #[repr(transparent)]
 pub struct EventId(pub u32);
 
 impl EventId {
     #[inline]
-    pub const fn index(self) -> usize {
-        self.0 as usize
+    pub fn index(self) -> usize {
+        u32_to_usize(self.0)
     }
 }
 
 /// Asynchronous hardware processor / execution engine participating in a Cypress [`EventArray`] edge.
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[repr(u8)]
 pub enum ProcKind {
     /// Tensor Memory Accelerator / bulk async global-to-shared copy engine.
@@ -102,7 +158,7 @@ pub enum ProcKind {
 /// Verified linear and deadlock-free by [`crate::verify::verify_module`] so forgotten
 /// `.commit()` / `.wait()` barriers are statically impossible, and erased to zero runtime
 /// metadata overhead during lowering.
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub enum EventOp {
     /// Declares and signals linear async token `event` when `producer_node` completes on `proc_kind`.
     Signal { event: EventId, producer_node: NodeId, proc_kind: ProcKind },
@@ -114,7 +170,6 @@ pub enum EventOp {
 ///
 /// Backed by zero-stored-allocator [`UnmanagedVec`] with explicit [`BrandedAlloc`] growth and
 /// [`DropWith`] teardown.
-#[derive(Debug)]
 pub struct EventArray<'id> {
     /// Ordered sequence of linear `Signal` and `Wait` event operations.
     pub ops: UnmanagedVec<'id, EventOp>,
@@ -211,7 +266,7 @@ impl<'a, 'id, A: Allocator> DropWith<&'a BrandedAlloc<'id, A>> for EventArray<'i
 }
 
 /// Scalar element types shared across CPU LIR and structured GPU targets.
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[repr(u8)]
 pub enum ScalarTy {
     Bool = 0,
@@ -259,7 +314,7 @@ impl ScalarTy {
 }
 
 /// GPU/CPU pointer address space.
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
 #[repr(u8)]
 pub enum AddrSpace {
     Generic = 0,
@@ -269,7 +324,7 @@ pub enum AddrSpace {
 }
 
 /// High-level RVSDG value type.
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub enum HlirTy {
     /// Scalar boolean, integer, or floating-point value.
     Scalar(ScalarTy),
@@ -325,7 +380,7 @@ impl HlirTy {
 }
 
 /// GPU/SIMD uniformity lattice tracked on every RVSDG value and region.
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug, Default)]
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
 #[repr(u8)]
 pub enum Uniformity {
     /// Identical across every thread in the dispatch/workgroup.
@@ -341,12 +396,16 @@ impl Uniformity {
     /// Lattice join: the least-uniform of `self` and `other`.
     #[inline]
     pub const fn join(self, other: Self) -> Self {
-        if (self as u8) >= (other as u8) { self } else { other }
+        match (self, other) {
+            (Self::ThreadVarying, _) | (_, Self::ThreadVarying) => Self::ThreadVarying,
+            (Self::SubgroupUniform, _) | (_, Self::SubgroupUniform) => Self::SubgroupUniform,
+            (Self::Uniform, Self::Uniform) => Self::Uniform,
+        }
     }
 }
 
 /// Explicit RVSDG effect bitmask attached to values, nodes, and regions.
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Default)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Default)]
 #[repr(transparent)]
 pub struct EffectMask(pub u8);
 
@@ -391,7 +450,7 @@ impl BitAnd for EffectMask {
 }
 
 /// Numeric contract controlling floating-point reassociation and FMA contraction.
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub struct NumericPolicy {
     pub reassociate: bool,
     pub contract_fma: bool,
@@ -426,7 +485,7 @@ impl NumericPolicy {
         if self.deterministic {
             bits |= 1 << 7;
         }
-        bits | ((self.fast_exp_ulp as u16) << 8)
+        bits | u16::from_le_bytes([0, self.fast_exp_ulp])
     }
 }
 
@@ -438,7 +497,7 @@ impl Default for NumericPolicy {
 }
 
 /// Associative reduction / scan monoid.
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[repr(u8)]
 pub enum MonoidOp {
     Add = 0,
@@ -448,7 +507,7 @@ pub enum MonoidOp {
 }
 
 /// GPU execution-grid builtin coordinate identifier.
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[repr(u8)]
 pub enum GpuBuiltinKind {
     GlobalId = 0,
@@ -458,7 +517,7 @@ pub enum GpuBuiltinKind {
 }
 
 /// Unary scalar operation.
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub enum UnaryOp {
     Neg,
     Not,
@@ -474,7 +533,7 @@ pub enum UnaryOp {
 }
 
 /// Binary scalar arithmetic, bitwise, or comparison operation.
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
 #[repr(u8)]
 pub enum BinaryOp {
     Add = 0,
@@ -507,14 +566,14 @@ impl BinaryOp {
 }
 
 /// One switch case arm `(tag_value -> body_region)`.
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub struct SwitchArm {
     pub value: u64,
     pub region: RegionId,
 }
 
 /// One fused combinator stage inside [`NodeKind::FusedPipeline`].
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub enum FusedStage {
     /// Applies pure unary map region `(elem) -> elem'` inline.
     Map { region: RegionId },
@@ -525,7 +584,7 @@ pub enum FusedStage {
 }
 
 /// Terminal consumer of a [`NodeKind::FusedPipeline`].
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub enum FusedSink {
     /// Reduces surviving stream elements with associative monoid `op` starting from `init`.
     Reduce { op: MonoidOp, init: ValId },
@@ -536,7 +595,7 @@ pub enum FusedSink {
 }
 
 /// Role of an RVSDG region within its enclosing parent node.
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
 #[repr(u8)]
 pub enum RegionKind {
     FuncRoot = 0,
@@ -551,7 +610,7 @@ pub enum RegionKind {
 }
 
 /// Where a [`ValId`] is defined.
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ValDef {
     /// Formal input parameter `index` of `region`.
     RegionParam { region: RegionId, index: u16 },
@@ -560,7 +619,7 @@ pub enum ValDef {
 }
 
 /// Unified RVSDG node operation.
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub enum NodeKind {
     /// 32-bit signed integer constant.
     ConstI32(i32),
@@ -648,7 +707,7 @@ pub enum NodeKind {
 }
 
 /// Top-level RVSDG function descriptor stored in [`HlirModule::funcs`].
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub struct HlirFunc {
     /// Byte slice into [`HlirModule::names`].
     pub name: RangeU32,
@@ -671,7 +730,6 @@ pub type RegionColumns = (RegionKind, RangeU32, RangeU32, RangeU32);
 
 /// Unified RVSDG module backed by zero-stored-allocator branded SoA tables (`UnmanagedSoa` +
 /// `UnmanagedVec` + `UnmanagedString`).
-#[derive(Debug)]
 pub struct HlirModule<'id> {
     /// Function descriptors.
     pub funcs: UnmanagedVec<'id, HlirFunc>,
@@ -887,9 +945,9 @@ impl<'id> HlirModule<'id> {
 
     /// Interns a function name string and returns its [`RangeU32`].
     pub fn push_name<A: Allocator>(&mut self, alloc: &BrandedAlloc<'id, A>, name: &str) -> RangeU32 {
-        let start = self.names.len() as u32;
+        let start = usize_to_u32_sat(self.names.len());
         self.names.push_str(alloc, name);
-        RangeU32::new(start, name.len() as u32)
+        RangeU32::new(start, usize_to_u32_sat(name.len()))
     }
 
     /// Appends a slice of `ValId`s to [`Self::val_pool`] and returns its range.
@@ -898,11 +956,11 @@ impl<'id> HlirModule<'id> {
         alloc: &BrandedAlloc<'id, A>,
         vals: &[ValId],
     ) -> RangeU32 {
-        let start = self.val_pool.len() as u32;
+        let start = usize_to_u32_sat(self.val_pool.len());
         for &v in vals {
             self.val_pool.push(alloc, v);
         }
-        RangeU32::new(start, vals.len() as u32)
+        RangeU32::new(start, usize_to_u32_sat(vals.len()))
     }
 
     /// Appends a slice of `NodeId`s to [`Self::node_pool`] and returns its range.
@@ -911,11 +969,11 @@ impl<'id> HlirModule<'id> {
         alloc: &BrandedAlloc<'id, A>,
         nodes: &[NodeId],
     ) -> RangeU32 {
-        let start = self.node_pool.len() as u32;
+        let start = usize_to_u32_sat(self.node_pool.len());
         for &n in nodes {
             self.node_pool.push(alloc, n);
         }
-        RangeU32::new(start, nodes.len() as u32)
+        RangeU32::new(start, usize_to_u32_sat(nodes.len()))
     }
 
     /// Appends switch arms to [`Self::switch_arms`] and returns their range.
@@ -924,11 +982,11 @@ impl<'id> HlirModule<'id> {
         alloc: &BrandedAlloc<'id, A>,
         arms: &[SwitchArm],
     ) -> RangeU32 {
-        let start = self.switch_arms.len() as u32;
+        let start = usize_to_u32_sat(self.switch_arms.len());
         for &arm in arms {
             self.switch_arms.push(alloc, arm);
         }
-        RangeU32::new(start, arms.len() as u32)
+        RangeU32::new(start, usize_to_u32_sat(arms.len()))
     }
 
     /// Appends fused stages to [`Self::fused_stages`] and returns their range.
@@ -937,11 +995,11 @@ impl<'id> HlirModule<'id> {
         alloc: &BrandedAlloc<'id, A>,
         stages: &[FusedStage],
     ) -> RangeU32 {
-        let start = self.fused_stages.len() as u32;
+        let start = usize_to_u32_sat(self.fused_stages.len());
         for &st in stages {
             self.fused_stages.push(alloc, st);
         }
-        RangeU32::new(start, stages.len() as u32)
+        RangeU32::new(start, usize_to_u32_sat(stages.len()))
     }
 
     /// Allocates a new region slot with formal parameters `(ty, uniformity, effects)`.
@@ -953,17 +1011,17 @@ impl<'id> HlirModule<'id> {
         kind: RegionKind,
         param_specs: &[(HlirTy, Uniformity, EffectMask)],
     ) -> RegionId {
-        let rid = RegionId(self.regions.len() as u32);
-        let p_start = self.val_pool.len() as u32;
+        let rid = RegionId(usize_to_u32_sat(self.regions.len()));
+        let p_start = usize_to_u32_sat(self.val_pool.len());
         for (i, &(ty, unif, eff)) in param_specs.iter().enumerate() {
-            let vid = ValId(self.vals.len() as u32);
+            let vid = ValId(usize_to_u32_sat(self.vals.len()));
             self.vals.push(
                 alloc,
-                (ty, unif, eff, ValDef::RegionParam { region: rid, index: i as u16 }),
+                (ty, unif, eff, ValDef::RegionParam { region: rid, index: usize_to_u16_sat(i) }),
             );
             self.val_pool.push(alloc, vid);
         }
-        let params = RangeU32::new(p_start, param_specs.len() as u32);
+        let params = RangeU32::new(p_start, usize_to_u32_sat(param_specs.len()));
         self.regions.push(alloc, (kind, params, RangeU32::EMPTY, RangeU32::EMPTY));
         rid
     }
@@ -996,17 +1054,17 @@ impl<'id> HlirModule<'id> {
         policy: NumericPolicy,
         out_specs: &[(HlirTy, Uniformity, EffectMask)],
     ) -> NodeId {
-        let nid = NodeId(self.nodes.len() as u32);
-        let out_start = self.val_pool.len() as u32;
+        let nid = NodeId(usize_to_u32_sat(self.nodes.len()));
+        let out_start = usize_to_u32_sat(self.val_pool.len());
         for (i, &(ty, unif, eff)) in out_specs.iter().enumerate() {
-            let vid = ValId(self.vals.len() as u32);
+            let vid = ValId(usize_to_u32_sat(self.vals.len()));
             self.vals.push(
                 alloc,
-                (ty, unif, eff, ValDef::NodeOutput { node: nid, output: i as u16 }),
+                (ty, unif, eff, ValDef::NodeOutput { node: nid, output: usize_to_u16_sat(i) }),
             );
             self.val_pool.push(alloc, vid);
         }
-        let outputs = RangeU32::new(out_start, out_specs.len() as u32);
+        let outputs = RangeU32::new(out_start, usize_to_u32_sat(out_specs.len()));
         self.nodes.push(alloc, (kind, outputs, effects, uniformity, policy));
         nid
     }
