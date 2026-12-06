@@ -12,7 +12,8 @@ import { buildModel, layWorld } from './scene';
 import { ambient, envAt, weatherAt } from './sky';
 import { type Input, REST, at, frameOf } from './story';
 import { HULL_WHO, hullFit } from './hull';
-import { type RouteWalker, routeLegs, walkRoutes } from './routes';
+import { type RouteWalker, routeLegs, routeStarts, walkRoutes } from './routes';
+import { SOLIDS } from './world';
 import { Trample } from './trample';
 import { TRAMPLE_NEST } from './trample.wgsl';
 
@@ -198,9 +199,10 @@ export async function trampleProbe(run: TrampleRun, skin = 0.004): Promise<Tramp
 			frames.push(f);
 		}
 	} else if (run.kind === 'routes') {
-		const sim = new Sim(run.seed ?? 1);
-		const legs = routeLegs(run.who ?? 'robot').slice(...(run.legs ?? [0, Infinity]));
-		const w = walkRoutes(sim, run.who ?? 'robot', legs);
+		const who = run.who ?? 'robot';
+		const legs = routeLegs(who).slice(...(run.legs ?? [0, Infinity]));
+		const sim = new Sim(run.seed ?? 1, SOLIDS, routeStarts(who, legs));
+		const w = walkRoutes(sim, who, legs);
 		const input: Input = { ...REST, poked: [-1e9, -1e9] };
 		let leg = -2;
 		for (let i = 0; i < n && !w.done(); i++) {
@@ -210,7 +212,7 @@ export async function trampleProbe(run: TrampleRun, skin = 0.004): Promise<Tramp
 			while (sim.tick < Math.round(t / DT)) sim.step(input);
 			if (w.leg() !== leg) {
 				leg = w.leg();
-				legsAt.push([+t.toFixed(3), leg < 0 ? `to ${legs[0][0]}` : `${legs[leg][0]} > ${legs[leg][1]}`]);
+				legsAt.push([+t.toFixed(3), `${legs[leg][0]} > ${legs[leg][1]}`]);
 			}
 			const f = frameOf(sim, t, input);
 			f.time = t;
