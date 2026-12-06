@@ -31,7 +31,9 @@
 				"fox stand sad",
 				"fox stand shake",
 				"fox stand tailTouch",
-				"fox stand walking nest > pool",
+				"fox stand walking clover > pool",
+				"fox stand walking hearthDry > pool",
+				"fox stand walking pool > mark",
 				"fox stand walking spanner > pool"
 			]
 		},
@@ -47,8 +49,6 @@
 				"fox lie idle",
 				"fox lie sad",
 				"fox lie shiver",
-				"fox lie sleepyLook",
-				"fox lie yawn",
 				"fox sit beg",
 				"fox sit content",
 				"fox sit idle",
@@ -66,23 +66,18 @@
 				"fox stand sniff",
 				"fox stand tailTouch",
 				"fox stand walking",
+				"fox stand walking burrow > beside",
 				"fox stand walking burrow > clover",
 				"fox stand walking burrow > hearthDry",
 				"fox stand walking burrow > log",
-				"fox stand walking burrow > pool",
-				"fox stand walking burrow > spanner",
-				"fox stand walking burrow > warm",
 				"fox stand walking clover > beside",
-				"fox stand walking clover > burrow",
+				"fox stand walking clover > hearth",
 				"fox stand walking clover > hearthDry",
 				"fox stand walking clover > log",
+				"fox stand walking clover > markOut",
 				"fox stand walking clover > nest",
-				"fox stand walking clover > pool",
 				"fox stand walking clover > spanner",
-				"fox stand walking clover > warm",
-				"fox stand walking clover > watch",
 				"fox stand walking hearth > burrow",
-				"fox stand walking hearth > clover",
 				"fox stand walking hearth > nest",
 				"fox stand walking hearth > pool",
 				"fox stand walking hearth > warm",
@@ -106,7 +101,6 @@
 				"fox stand walking mark > nest",
 				"fox stand walking mark > spanner",
 				"fox stand walking mark > warm",
-				"fox stand walking markOut > clover",
 				"fox stand walking markOut > watch",
 				"fox stand walking nest > hearthDry",
 				"fox stand walking nest > pool",
@@ -116,17 +110,14 @@
 				"fox stand walking pool > clover",
 				"fox stand walking pool > hearth",
 				"fox stand walking pool > hearthDry",
-				"fox stand walking pool > log",
 				"fox stand walking pool > mark",
 				"fox stand walking pool > markOut",
 				"fox stand walking pool > nest",
 				"fox stand walking pool > spanner",
 				"fox stand walking pool > warm",
 				"fox stand walking pool > watch",
-				"fox stand walking spanner > beside",
 				"fox stand walking spanner > clover",
 				"fox stand walking spanner > pool",
-				"fox stand walking spanner > watch",
 				"fox stand walking warm > hearth",
 				"fox stand walking warm > pool",
 				"fox stand walking watch > beside",
@@ -142,8 +133,8 @@
 			"who": "fox",
 			"part": "tail",
 			"into": "",
-			"worst": 0.07797173415679104,
-			"at": "fox routes 4/26: beside > log > beside > clover > beside > spanner > mark, 70.68 s",
+			"worst": 0.07296073629651183,
+			"at": "fox routes 5/26: mark > markOut > mark > warm > mark > hearthDry > mark, 31.00 s",
 			"acts": [
 				"fox curl idle",
 				"fox curl sad",
@@ -193,10 +184,12 @@
 				"fox stand walking clover > beside",
 				"fox stand walking clover > hearth",
 				"fox stand walking clover > hearthDry",
+				"fox stand walking clover > log",
 				"fox stand walking clover > mark",
 				"fox stand walking clover > markOut",
 				"fox stand walking clover > nest",
 				"fox stand walking clover > pool",
+				"fox stand walking clover > spanner",
 				"fox stand walking clover > warm",
 				"fox stand walking clover > watch",
 				"fox stand walking hearth > burrow",
@@ -226,6 +219,7 @@
 				"fox stand walking log > markOut",
 				"fox stand walking log > nest",
 				"fox stand walking log > pool",
+				"fox stand walking log > spanner",
 				"fox stand walking log > warm",
 				"fox stand walking log > watch",
 				"fox stand walking mark > beside",
@@ -240,11 +234,13 @@
 				"fox stand walking mark > spanner",
 				"fox stand walking mark > warm",
 				"fox stand walking mark > watch",
+				"fox stand walking markOut > burrow",
+				"fox stand walking markOut > clover",
 				"fox stand walking markOut > hearth",
 				"fox stand walking markOut > hearthDry",
+				"fox stand walking markOut > log",
 				"fox stand walking markOut > nest",
 				"fox stand walking markOut > pool",
-				"fox stand walking markOut > spanner",
 				"fox stand walking markOut > watch",
 				"fox stand walking nest > beside",
 				"fox stand walking nest > burrow",
@@ -284,6 +280,7 @@
 				"fox stand walking warm > pool",
 				"fox stand walking warm > spanner",
 				"fox stand walking watch > burrow",
+				"fox stand walking watch > clover",
 				"fox stand walking watch > hearth",
 				"fox stand walking watch > hearthDry",
 				"fox stand walking watch > log",
@@ -391,7 +388,7 @@
 			"acts": [
 				"fox curl idle",
 				"fox stand sad",
-				"fox stand walking pool > mark"
+				"fox stand walking pool > beside"
 			]
 		},
 		{
@@ -454,8 +451,8 @@
 			"who": "fox",
 			"part": "foxLFu",
 			"into": "the ground",
-			"worst": 0.009169340078688665,
-			"at": "(-0.21, 0.02, 3.31), fox curl at warm, 1.48 s",
+			"worst": 0.010554591577309674,
+			"at": "(0.59, 0.09, 2.09), fox curl at pool, 3.25 s",
 			"acts": [
 				"fox curl idle"
 			]
@@ -484,6 +481,8 @@
 				"fox stand walking hearthDry > warm",
 				"fox stand walking pool > warm",
 				"fox stand walking warm > beside",
+				"fox stand walking warm > burrow",
+				"fox stand walking warm > clover",
 				"fox stand walking warm > hearth",
 				"fox stand walking warm > hearthDry",
 				"fox stand walking warm > log",
@@ -553,6 +552,8 @@
 				"fox stand sniff",
 				"fox stand walking pool > warm",
 				"fox stand walking warm > beside",
+				"fox stand walking warm > burrow",
+				"fox stand walking warm > clover",
 				"fox stand walking warm > hearth",
 				"fox stand walking warm > hearthDry",
 				"fox stand walking warm > log",
@@ -584,6 +585,7 @@
 			"acts": [
 				"fox sit beg",
 				"fox sit leanInto",
+				"fox stand walking beside > spanner",
 				"fox stand walking mark > clover",
 				"fox stand wiggle"
 			]
@@ -836,17 +838,6 @@
 			]
 		},
 		{
-			"kind": "into",
-			"who": "fox",
-			"part": "foxTail3",
-			"into": "log",
-			"worst": 0.014764464935158761,
-			"at": "(-7.84, 0.33, -2.87), fox routes 25/26: burrow > log > burrow > clover > burrow > spanner > log, 23.20 s",
-			"acts": [
-				"fox stand walking burrow > clover"
-			]
-		},
-		{
 			"kind": "shake",
 			"who": "fox",
 			"part": "nose",
@@ -885,12 +876,11 @@
 			"who": "fox",
 			"part": "foxTail3",
 			"into": "desk-crate",
-			"worst": 0.022353709077421124,
-			"at": "(0.65, 0.25, 1.30), fox stand at pool, 0.08 s",
+			"worst": 0.012433797653953471,
+			"at": "(0.83, 0.35, 1.36), fox routes 20/26: watch > nest > watch > pool > watch > burrow > watch, 39.30 s",
 			"acts": [
 				"fox stand idle",
 				"fox stand walking",
-				"fox stand walking pool > log",
 				"fox stand walking watch > pool"
 			]
 		},
@@ -913,8 +903,7 @@
 			"worst": 0.01022431936126722,
 			"at": "(0.85, 0.51, 1.28), scene greet, 1.63 s",
 			"acts": [
-				"fox stand walking",
-				"fox stand walking burrow > beside"
+				"fox stand walking"
 			]
 		},
 		{
@@ -926,17 +915,6 @@
 			"at": "(-2.30, 3.39, -1.94), scene roof, 94.57 s",
 			"acts": [
 				"fox stand jump"
-			]
-		},
-		{
-			"kind": "into",
-			"who": "robot",
-			"part": "robotForeR",
-			"into": "stove",
-			"worst": 0.005589305413049014,
-			"at": "(-2.41, 0.66, 2.67), robot kettleGrab, 0.52 s",
-			"acts": [
-				"robot kettleGrab"
 			]
 		},
 		{
@@ -958,21 +936,7 @@
 			"worst": 0.009008625452391561,
 			"at": "(0.83, 0.45, 1.36), fox routes 6/26: mark > hearth > mark > watch > mark > nest > mark, 0.98 s",
 			"acts": [
-				"fox stand idle",
-				"fox stand walking",
-				"fox stand walking pool > log"
-			]
-		},
-		{
-			"kind": "into",
-			"who": "fox",
-			"part": "foxTail2",
-			"into": "desk-crate",
-			"worst": 0.0023658002978010906,
-			"at": "(0.80, 0.30, 1.37), fox stand at pool, 0.18 s",
-			"acts": [
-				"fox stand walking",
-				"fox stand walking pool > log"
+				"fox stand idle"
 			]
 		},
 		{
@@ -989,35 +953,12 @@
 		{
 			"kind": "into",
 			"who": "fox",
-			"part": "foxNeck",
-			"into": "log",
-			"worst": 0.028406507877171583,
-			"at": "(-7.23, 0.27, -3.30), fox routes 26/26: log > clover > log > spanner > clover > spanner > beside, 0.02 s",
+			"part": "foxLFl",
+			"into": "lump",
+			"worst": 0.0046275153215823706,
+			"at": "(-1.06, 0.05, 2.43), fox routes 21/26: watch > log > watch > clover > watch > spanner > nest, 76.42 s",
 			"acts": [
-				"fox stand idle",
-				"fox stand walking log > clover"
-			]
-		},
-		{
-			"kind": "into",
-			"who": "fox",
-			"part": "foxJaw",
-			"into": "log",
-			"worst": 0.005452671325391456,
-			"at": "(-7.18, 0.33, -3.31), fox routes 26/26: log > clover > log > spanner > clover > spanner > beside, 0.27 s",
-			"acts": [
-				"fox stand walking log > clover"
-			]
-		},
-		{
-			"kind": "into",
-			"who": "fox",
-			"part": "foxHead",
-			"into": "log",
-			"worst": 0.005209220558078542,
-			"at": "(-7.18, 0.33, -3.31), fox routes 26/26: log > clover > log > spanner > clover > spanner > beside, 0.32 s",
-			"acts": [
-				"fox stand walking log > clover"
+				"fox stand walking spanner > nest"
 			]
 		}
 	]

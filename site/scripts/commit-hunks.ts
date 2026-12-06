@@ -78,9 +78,19 @@ for (const spec of specs.map(parse)) {
 			try {
 				const [h, b, t] = ['head', 'base', 'target'].map((n) => path.join(dir, n));
 				await Promise.all([Bun.write(h, head), Bun.write(b, was), Bun.write(t, text)]);
-				const m = await $`git merge-file -p ${h} ${b} ${t}`.nothrow().quiet();
-				if (m.exitCode !== 0) throw new Error(`commit-hunks: ${spec.file} changed on HEAD since ${on} and the target does not merge onto it (${m.exitCode} conflicts): remake it on HEAD`);
-				text = m.stdout.toString();
+				// A file with a merge driver (.gitattributes `merge=<name>`) merges with it, as git's own merges do.
+				const named = (await $`git -C ${repo} check-attr merge -- ${rel}`.text()).trim().split(': ').at(-1) as string;
+				const driver = ['unspecified', 'set', 'unset'].includes(named) ? '' : (await $`git -C ${repo} config merge.${named}.driver`.nothrow().text()).trim();
+				if (named && !['unspecified', 'set', 'unset'].includes(named) && !driver) throw new Error(`commit-hunks: ${rel} merges with the driver "${named}", not set up in this clone (site/README.md)`);
+				if (driver) {
+					const m = await $`sh -c ${driver.replaceAll('%O', b).replaceAll('%A', h).replaceAll('%B', t).replaceAll('%P', rel)}`.cwd(repo).nothrow();
+					if (m.exitCode !== 0) throw new Error(`commit-hunks: ${spec.file} changed on HEAD since ${on} and its driver "${named}" could not merge the target onto it: remake it on HEAD`);
+					text = await Bun.file(h).text();
+				} else {
+					const m = await $`git merge-file -p ${h} ${b} ${t}`.nothrow().quiet();
+					if (m.exitCode !== 0) throw new Error(`commit-hunks: ${spec.file} changed on HEAD since ${on} and the target does not merge onto it (${m.exitCode} conflicts): remake it on HEAD`);
+					text = m.stdout.toString();
+				}
 				spec.as = path.join(tmpdir(), `commit-hunks-${path.basename(spec.file)}-${process.pid}`);
 				await Bun.write(spec.as, text);
 			} finally {

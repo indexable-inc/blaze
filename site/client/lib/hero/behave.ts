@@ -157,6 +157,10 @@ export type Beat =
 export function eyeSideRight(h: number): boolean {
 	return Math.sin(h) + Math.cos(h) > -0.25;
 }
+/** Whether the robot's arm gives way to `s` (`Robot.giveWay`), rather than reaching into it (the stove, the machine). */
+export function armGivesTo(s: Solid): boolean {
+	return s.name !== 'stove' && s.name !== 'machine';
+}
 /** Whether the robot facing `h` is within the turns from the eye at which `act` is played (`ROBOT_ACTS` `turned`). */
 export function seenTurned(act: string, h: number): boolean {
 	const t = ROBOT_ACTS[act]?.turned;
@@ -1169,18 +1173,23 @@ export type RobotSpell = { kind: 'still' | 'palm'; from: number; to: number; end
 const CRUMB_REACH = 0.04;
 export const SPELL = { gap: 600, odds: 0.01, hold: [9, 15], settle: 1.2, clear: 1.5, stay: 0.8 } as const;
 /**
- * The crumb held out for a bird (`Robot.spellPart` kind `palm`, the act `crumb`), where it stands, or a step back
- * from the desk if it is within `desk` metres of it: the
- * lead hand out before it at `hand` (its body's frame, as for the right arm: forward, up, out), the elbow toward
- * `pole`, raised over `out` seconds and lowered over `lower`, slowly; held `hold` seconds in all (a range: long
- * enough for the grey tit to come down to it); the head turned to it and tipped `tilt`; the palm (the cup the crumb
- * lies in, actors.ts) rolled `roll` radians in toward it. Held out only when the grey tit could come (`Robot.palmMay`):
- * the fox asleep, roaming or `fox` metres past the tit's flight distance at ease, and the tit about (not away on its
- * daily trip) for the walk, the raise, the robot's settling and `come` seconds more (its flight down and its pecks);
- * `share` of the quiet spells drawn with time for it are this one, and wait up to `wait` seconds (two of the
- * daytime stretches free of the story) for it.
+ * The crumb held out for a bird (`Robot.spellPart` kind `palm`, the act `crumb`), where it stands (a step back from
+ * the desk if it is within `desk` metres of it), or, if the tit's way down to it is not clear there, at the nearest
+ * open spot within `near[0]` metres of that (on a `near[1]` grid) from which it is: the lead hand out before it at
+ * `hand` (its body's frame, as for the right arm: forward, up, out), the elbow toward `pole`, raised over `out`
+ * seconds and lowered over `lower`, slowly; held `hold` seconds in all (a range, longer if the tit would come later:
+ * its flight down and its pecks take `come`); the head turned to it and tipped `tilt`; the palm (the cup the crumb
+ * lies in, actors.ts) rolled `roll` radians in toward it. Held out only when the grey tit could come
+ * (`Robot.palmAt`): the fox asleep, roaming or `fox` metres past the tit's flight distance at ease, and, at some
+ * second once the robot has walked there and settled with it out, the tit about (sat, not off on its daily trip,
+ * which a visit then gives up) and its way down clear to about where the crumb will be, with `arm` metres' room
+ * round it and the arm's middle (`reach`, as measured: out from the robot's middle, its bearing off the robot's
+ * heading with the right hand leading, the hand being out to its side (the left's the other way: the hand on the
+ * eye's side leads, `eyeSideRight`), and up, the robot having turned to face the tit's perch). Such
+ * moments are few (a few an hour, and only short ones), so it is held out in every one past `SPELL.gap`: rare
+ * enough, and the tit comes.
  */
-export const CRUMB: { hand: V3; pole: V3; out: number; lower: number; hold: readonly [number, number]; desk: number; tilt: number; roll: number; fox: number; come: number; share: number; wait: number } = {
+export const CRUMB: { hand: V3; pole: V3; out: number; lower: number; hold: readonly [number, number]; desk: number; tilt: number; roll: number; fox: number; come: number; reach: readonly [number, number, number]; arm: number; near: readonly [number, number] } = {
 	hand: [0.38, 0.5, 0.5],
 	pole: [-0.3, -1, 0.4],
 	out: 1.6,
@@ -1191,8 +1200,9 @@ export const CRUMB: { hand: V3; pole: V3; out: number; lower: number; hold: read
 	roll: 0.35,
 	fox: 0.7,
 	come: 4,
-	share: 0.6,
-	wait: 90,
+	reach: [0.64, -1.61, 0.77],
+	arm: 0.1,
+	near: [3.5, 0.5],
 };
 /** The kettle's knob (the lid's top), and how far a hand's middle rides over what it holds. */
 const KNOB: V3 = [STOVE[0], STOVE[1] + 0.63, STOVE[2]];
@@ -1272,8 +1282,6 @@ export class Robot extends Walker {
 	private calmLag = 0;
 	/** When its last quiet spell began. */
 	private spellLast = Number.NEGATIVE_INFINITY;
-	/** A crumb spell drawn (`spellWanted`) and waiting, till this second, for a moment the tit could come. */
-	private palmDue = Number.NEGATIVE_INFINITY;
 	/** The hand a scene's touch is made with: its right if the fox is on its right (`foxRight`), chosen as it turns to it. */
 	private leadFox: boolean | null = null;
 	private readonly foxBuf: M4[] = [];
@@ -1439,47 +1447,101 @@ export class Robot extends Walker {
 	}
 	/**
 	 * A quiet spell now? (`Sim.direct` asks twice a second, as for a scene.) `still`: it holds still where it stands;
-	 * `palm`: a step back from the desk it holds a crumb out on its palm for a bird (`CRUMB`). Rare (`SPELL`), by day
+	 * `palm`: it holds a crumb out on its palm for a bird (`CRUMB`), there or a few steps off (`palmAt`). Rare (`SPELL`), by day
 	 * and dry, the robot free, the fox well off and not after a bird, and time for the shortest before the story's
 	 * gathering (the chance is not spent on a moment too late); the crumb only when the grey tit could come
-	 * (`palmMay`). One asked for (`still@second`, `palm@second`) at the first moment it may. Its length is chosen
-	 * now, and the whole of it ends before the gathering.
+	 * (`palmAt`), and then likely. One asked for (`still@second`, `palm@second`) at the first moment it may. Its
+	 * length is chosen now, and the whole of it ends before the gathering (cut short to fit).
 	 */
-	spellWanted(): { kind: 'still' | 'palm'; dur: number; step: boolean } | null {
+	spellWanted(): { kind: 'still' | 'palm'; dur: number; to: { x: number; z: number } | null } | null {
 		const sim = this.sim;
 		const asked = sim.spellAsked && sim.spellAsked.at <= sim.time ? sim.spellAsked.kind : null;
 		if (!this.spellMay(SPELL.clear)) return null;
-		// (At the desk, the palm is held out a step back from it; elsewhere, where it stands.)
-		const s = SPOTS.back;
-		const far = Math.hypot(this.mover.x - s.x, this.mover.z - s.z);
-		const step = far < CRUMB.desk;
-		// (The seconds each may last and be over 3 s before the gathering.)
-		const room = { still: sim.untilGather - 3, palm: sim.untilGather - 3 - (step ? far / 0.45 + 2 : 0) };
-		const fits = { still: room.still >= SPELL.hold[0], palm: room.palm >= CRUMB.hold[0] && (!step || this.open(s)) };
-		const due = sim.time < this.palmDue;
-		if (asked || due ? !fits[asked ?? 'palm'] : !fits.still && !fits.palm) return null;
-		// (Its own draws, `Sim.spellR`: asking twice a second leaves the robot's other chances as they were.)
-		if (!asked && !due && (sim.time - this.spellLast < SPELL.gap || sim.spellR() > SPELL.odds)) return null;
-		// (The crumb only when the tit could come to it: one asked for, or drawn, waits till then.)
-		const palmMay = fits.palm && this.palmMay(step ? far / 0.45 + 2 : 0);
-		const kind = asked ?? (due || (fits.palm && sim.spellR() < CRUMB.share) ? 'palm' : 'still');
-		if (kind === 'palm' && !palmMay && !asked && !due) this.palmDue = sim.time + CRUMB.wait;
-		if (kind === 'palm' ? !palmMay : !fits.still) return null;
+		// (The seconds a spell may last and be over 3 s before the gathering.)
+		const left = sim.untilGather - 3;
+		const fits = { still: left >= SPELL.hold[0], palm: left >= CRUMB.hold[0] };
+		if (asked ? !fits[asked] : !fits.still && !fits.palm) return null;
+		// (The crumb only when the tit could come to it, `palmAt`: one asked for waits till then.)
+		const palm = fits.palm ? this.palmAt(left) : null;
+		let kind: 'still' | 'palm' | null = asked;
+		if (!kind) {
+			if (sim.time - this.spellLast < SPELL.gap) return null;
+			// (Its own draws, `Sim.spellR`: asking twice a second leaves the robot's other chances as they were. The
+			// moments the tit could come are few, so in one the crumb is far likelier than a still spell in any.)
+			if (palm) kind = 'palm';
+			else if (fits.still && sim.spellR() < SPELL.odds) kind = 'still';
+			else return null;
+		} else if (kind === 'palm' && !palm) return null;
 		const [lo, hi] = kind === 'palm' ? CRUMB.hold : SPELL.hold;
-		const dur = Math.min(lo + (hi - lo) * sim.spellR(), room[kind]);
-		return { kind, dur, step: kind === 'palm' && step };
+		const walk = kind === 'palm' && palm ? palm.walk : 0;
+		// (A crumb held till the tit could have come, at least.)
+		const dur = Math.min(Math.max(lo + (hi - lo) * sim.spellR(), kind === 'palm' && palm ? palm.hold : 0), left - walk);
+		return { kind, dur, to: kind === 'palm' && palm && palm.walk > 0 ? palm.to : null };
 	}
 	/**
-	 * Whether the crumb may be held out now, `walk` seconds' walk from where it would be (the one home for it,
-	 * `CRUMB`): the fox asleep, roaming or out past the grey tit's flight distance at ease by `CRUMB.fox`, and the
-	 * tit about (birds.ts `birdAbout`) till it could have come and taken it.
+	 * Where the crumb may be held out now (the one home for it, `CRUMB`), the seconds' walk there, and how long it
+	 * must be held for the tit to have come (with `left` seconds for the walk and the spell); or null. The fox
+	 * asleep, roaming or out past the grey tit's flight distance at ease by `CRUMB.fox`; and, nearest first, where it
+	 * stands (at the desk, a step back from it) or one of the spots near that, `CRUMB.near`, open, to which the tit
+	 * could come while the crumb is out: at a second (a whole one from the robot's walking there, by the way round
+	 * what stands, and settling on) when it is about (birds.ts `birdAbout`: sat, not off on its daily trip, which
+	 * the visit gives up) and its way down from where it is then clear (birds.ts `robotVisitFlight`) to about
+	 * where the crumb will be, `CRUMB.reach` out to the side of the robot facing its perch, with room for the arm.
 	 */
-	private palmMay(walk: number): boolean {
+	private palmAt(left: number): { to: { x: number; z: number }; walk: number; hold: number } | null {
 		const sim = this.sim;
 		const f = sim.fox;
-		const d = Math.hypot(f.mover.x - this.mover.x, f.mover.z - this.mover.z);
-		if (!f.asleep && !f.roaming && d < birdFid(1, 0) + CRUMB.fox) return false;
-		return birdAbout(1, sim.time, walk + CRUMB.out + TRUST.settle + CRUMB.come, sim.wx.wetAt, sim.birdMoves);
+		const m = this.mover;
+		if (!f.asleep && !f.roaming && Math.hypot(f.mover.x - m.x, f.mover.z - m.z) < birdFid(1, 0) + CRUMB.fox) return null;
+		const back = SPOTS.back;
+		const o = Math.hypot(m.x - back.x, m.z - back.z) < CRUMB.desk ? back : m;
+		// (Where it stands, then the spots of a `CRUMB.near[1]` grid within `CRUMB.near[0]` metres of it, nearest first.)
+		const [near, step] = CRUMB.near;
+		const n = Math.floor(near / step);
+		const spots = [{ x: o.x, z: o.z }];
+		for (let i = -n; i <= n; i++) for (let j = -n; j <= n; j++) if ((i || j) && Math.hypot(i, j) * step <= near) spots.push({ x: o.x + i * step, z: o.z + j * step });
+		spots.sort((a, b) => Math.hypot(a.x - o.x, a.z - o.z) - Math.hypot(b.x - o.x, b.z - o.z));
+		const h = PLACES.perches[1]?.at ?? [0, 0, 0];
+		const armBy = sim.bodySolids.filter(armGivesTo);
+		// (Whether the tit is about at each whole second from now, asked once whatever the spot.)
+		const about = new Map<number, boolean>();
+		const aboutAt = (k: number) => {
+			let a = about.get(k);
+			if (a === undefined) about.set(k, (a = birdAbout(1, sim.time + k, 0, sim.wx.wetAt, sim.birdMoves)));
+			return a;
+		};
+		// (The seconds' walk to a spot at the robot's pace, about, `far` metres of it, and turning.)
+		const walkOf = (far: number) => (far > 0.05 ? far / 0.45 + 2 : 0);
+		const ks = (walk: number, room: number) => {
+			const k0 = Math.ceil(walk + CRUMB.out + TRUST.settle);
+			return Array.from({ length: Math.max(0, Math.floor(room + walk - CRUMB.come - CRUMB.lower) - k0 + 1) }, (_, j) => k0 + j);
+		};
+		for (const c of spots) {
+			// (First as the crow flies, which is never longer: most spots go no further.)
+			const d = Math.hypot(c.x - m.x, c.z - m.z);
+			if (Math.min(left - walkOf(d), CRUMB.hold[1]) < CRUMB.hold[0] || (d > 0.05 && !this.open(c)) || !ks(walkOf(d), Math.min(left - walkOf(d), CRUMB.hold[1])).some(aboutAt)) continue;
+			const way = d > 0.05 ? this.grid.path([m.x, m.z], [c.x, c.z], []) : [[m.x, m.z] as const];
+			if (!way) continue;
+			const walk = walkOf(way.reduce((a, p, j) => a + (j ? Math.hypot(p[0] - way[j - 1][0], p[1] - way[j - 1][1]) : 0), 0));
+			const room = Math.min(left - walk, CRUMB.hold[1]);
+			if (room < CRUMB.hold[0]) continue;
+			const hd = Math.hypot(h[0] - c.x, h[2] - c.z) || 1;
+			const out = [(h[0] - c.x) / hd, (h[2] - c.z) / hd] as const;
+			// (Facing the perch, the palm out on the side of the hand that leads there.)
+			const [r, b, up] = CRUMB.reach;
+			const face = headingOf(out[0], out[1]);
+			const bear = face + (eyeSideRight(face) ? b : -b);
+			const dir = [Math.cos(bear), -Math.sin(bear)] as const;
+			const to: V3 = [c.x + r * dir[0], up, c.z + r * dir[1]];
+			// (Out of what its arm gives way to, `Robot.giveWay`: else the palm would be folded in, nearer the robot.)
+			if (![to, [c.x + (r / 2) * dir[0], up, c.z + (r / 2) * dir[1]] as V3].every((p) => armBy.every((q) => solidDist3(q, p) > CRUMB.arm))) continue;
+			for (const k of ks(walk, room)) {
+				if (!aboutAt(k)) continue;
+				// (Not the robot as it stands now: it will have turned.)
+				if (robotVisitFlight(1, sim.time + k, sim.wx.wetAt, sim.birdMoves, to, Math.atan2(dir[1], -dir[0]), (p, q) => sim.visitRoom(p, q, false)) !== null) return { to: c, walk, hold: k - walk + CRUMB.come + CRUMB.lower };
+			}
+		}
+		return null;
 	}
 	/** Whether a quiet spell may go on, or (`clear` metres from the fox) begin. */
 	private spellMay(clear: number): boolean {
@@ -1494,19 +1556,18 @@ export class Robot extends Walker {
 	 * out), the head a little down and the lamps low, its breath slowing; it looks round now and then, slowly. Called off
 	 * (the fox near, or after a bird; rain), it comes out of it as slowly as it would have at the end.
 	 */
-	*spellPart(w: { kind: 'still' | 'palm'; dur: number; step: boolean }): Run {
+	*spellPart(w: { kind: 'still' | 'palm'; dur: number; to: { x: number; z: number } | null }): Run {
 		const sim = this.sim;
 		const palm = w.kind === 'palm';
 		sim.spellAsked = null;
 		this.spellLast = sim.time;
-		this.palmDue = Number.NEGATIVE_INFINITY;
-		if (w.step) {
-			const s = SPOTS.back;
-			if (Math.hypot(this.mover.x - s.x, this.mover.z - s.z) > 0.1 && !(yield* this.goTo(s.x, s.z, s.face, 0.5))) return;
+		if (w.to) {
+			if (!(yield* this.goTo(w.to.x, w.to.z, null, 0.5))) return;
 			if (!this.spellMay(SPELL.clear)) return;
-		} else if (palm) {
-			// (Away from the desk it turns first to face the grey tit's perch, so the tit comes straight in to the palm
-			// before it: from behind, its way down would pass over the robot's head.)
+		}
+		if (palm) {
+			// (It turns first to face the grey tit's perch, the palm out to its side: from behind, the tit's way down
+			// would pass over the robot's head.)
 			const h = PLACES.perches[1]?.at ?? [0, 0, 0];
 			yield* this.turnTo(headingOf(h[0] - this.mover.x, h[2] - this.mover.z));
 			if (!this.spellMay(SPELL.clear)) return;
@@ -2652,7 +2713,7 @@ export class Robot extends Walker {
 				}
 				// (The hand's middle a grip's depth over the grip's middle: there the kettle hangs as it stood. It comes in
 				// over the kettle and down onto the grip as it closes, not up from beside it through the kettle.)
-				const over = 0.12 * (1 - smooth(0.3, 0.7, at));
+				const over = 0.12 * (1 - smooth(0.5, 0.7, at));
 				handTo([KETTLE_GRIP[0], KETTLE_GRIP[1] + GRIP - 0.02 + over + 0.14 * up, KETTLE_GRIP[2]], out);
 				// (Leant well in: it stands a hand's breadth back from the stove, `SPOTS.kettle`.)
 				lean += 0.34 * out - 0.1 * up;
@@ -3154,7 +3215,7 @@ export class Robot extends Walker {
 		const headIn = robotHead(pose, IDENT);
 		const fox = !alone && Math.hypot(f.mover.x - m.x, f.mover.z - m.z) < 1.9;
 		const around: Around = {
-			solids: near.filter((s) => s.name !== 'stove' && s.name !== 'machine'),
+			solids: near.filter(armGivesTo),
 			// (The fox as it was a step ago: taken a little big, for where it has got to since.)
 			balls: fox ? f.balls.concat(f.tailBalls).map((b) => ({ p: b.p, r: b.r + 0.02 })) : [],
 			posts: [],
@@ -3470,6 +3531,23 @@ function lieRoom(x: number, z: number, h: number, swing: number, dist: (x: numbe
 		const pz = bz + s * d;
 		room = Math.min(room, dist(px, pz) - r, Math.hypot(px - rm.x, pz - rm.z) - reach - r);
 	}
+	return room;
+}
+/**
+ * A fox's neck and head as they reach out before it standing: places ahead of its middle and the room each needs (its
+ * drawn balls there, rig.ts `foxBones`, hull.ts); and how high over the ground they are at the least, nosing at
+ * something (what is lower, a lump or the burrow's bank, they go over).
+ */
+const HEAD_LIE: [number, number][] = [
+	[0.32, 0.12],
+	[0.47, 0.13],
+	[0.57, 0.05],
+];
+const HEAD_LOW = 0.25;
+/** The room the neck and head of a fox at (x, z) facing `h` have before it (`HEAD_LIE`), from the nearest solid (`dist`): below 0, they would be in something. */
+function headRoom(x: number, z: number, h: number, dist: (x: number, z: number) => number): number {
+	let room = Infinity;
+	for (const [d, r] of HEAD_LIE) room = Math.min(room, dist(x + Math.cos(h) * d, z - Math.sin(h) * d) - r);
 	return room;
 }
 type Posture = 'stand' | 'sit' | 'lie' | 'curl';
@@ -6829,26 +6907,33 @@ function stand(x: number, z: number, face: number, r: number): Spot {
 	return { x, z, face };
 }
 /**
- * A place of the fox's: as near (x, z) as it can stand (`stand`), turned from `face` as little as gives its tail room
- * lying straight out behind it (`lieRoom`: 3 cm, clear of the solids and of the robot at its keys with an upper arm held straight out, which its acts swing through), within a quarter turn
- * either way. A fox is put there and comes there standing, its tail out behind it, and sits, lies and curls there
- * from that: a tail with no room behind starts in the crate or the robot beside it, and is swung out of it only as
- * the solver can reach in a step.
+ * A place of the fox's: as near (x, z) as it can stand (`stand`), facing `face` as nearly as gives its whole length
+ * room: its tail lying one of its `ways` (`lieRoom`: 3 cm, clear of the solids and of the robot at its keys with an
+ * upper arm held straight out, which its acts swing through; `Fox.tailHold` finds that way) and its neck and head
+ * before it (`headRoom`: 1 cm, from what stands higher than `HEAD_LOW`).
+ * Turned as little as does that, within a quarter turn either way; at a find (`nose`, its nose to something) it
+ * steps back from it first, and turns no more than a little. A fox is put there and comes there standing, and sits,
+ * lies and curls there from that: a tail with no way to lie starts in the crate or the robot beside it, and is
+ * swung out of it only as the solver can reach in a step; a head with no room is in the log it noses at.
  */
-function foxSpot(x: number, z: number, face: number): Spot {
-	const at = stand(x, z, face, FX.radius);
-	const dist = (px: number, pz: number) => SOLIDS.reduce((d, k) => Math.min(d, solidDist(k, px, pz)), Infinity);
+function foxSpot(x: number, z: number, face: number, nose = false, ways: readonly number[] = TAIL_WAYS): Spot {
+	const near = (solids: readonly Solid[]) => (px: number, pz: number) => solids.reduce((d, k) => Math.min(d, solidDist(k, px, pz)), Infinity);
+	const dist = near(SOLIDS);
+	const high = near(SOLIDS.filter((k) => k.h - heightAt(k.x, k.z) > HEAD_LOW));
 	const rm = { x: ROBOT[0], z: ROBOT[2] };
-	for (let k = 0; k <= 62; k++) {
-		const turn = (k % 2 ? 1 : -1) * Math.ceil(k / 2) * 0.05;
-		if (lieRoom(at.x, at.z, face + turn, 0, dist, rm, RB.shoulder[2] + RB.upper) >= 0.03) return { ...at, face: face + turn };
+	for (let b = 0; b <= (nose ? 25 : 0); b++) {
+		const at = stand(x - Math.cos(face) * b * 0.02, z + Math.sin(face) * b * 0.02, face, FX.radius);
+		for (let k = 0; k <= (nose ? 12 : 62); k++) {
+			const h = face + (k % 2 ? 1 : -1) * Math.ceil(k / 2) * 0.05;
+			if (ways.some((w) => lieRoom(at.x, at.z, h, w, dist, rm, RB.shoulder[2] + RB.upper) >= 0.03) && headRoom(at.x, at.z, h, high) >= 0.01) return { ...at, face: h };
+		}
 	}
-	throw new Error(`foxSpot: no way to face at (${x.toFixed(2)}, ${z.toFixed(2)}) gives the tail room behind`);
+	throw new Error(`foxSpot: no way to face at (${x.toFixed(2)}, ${z.toFixed(2)}) gives the fox room`);
 }
 /** The fox's place at find `n`: `dx`, `dz` off it, facing the point `tx`, `tz` off it. */
 function atFind(n: FindName, dx: number, dz: number, tx = 0, tz = 0): Spot {
 	const f = FINDS[n];
-	return stand(f.x + dx, f.z + dz, headingOf(tx - dx, tz - dz), FX.radius);
+	return foxSpot(f.x + dx, f.z + dz, headingOf(tx - dx, tz - dz), true);
 }
 /** The water that never dries (world.ts `POOLS` with a `base`), as it lies in fair weather: the lamp's pool and the small one by the post. */
 const POND = POOLS.filter((h) => h.base > 0).map((h) => ({ x: h.x, z: h.z, rx: h.rx * Math.sqrt(h.base), rz: h.rz * Math.sqrt(h.base) }));
@@ -6943,23 +7028,23 @@ export const SPOTS = {
 	// (Straight back from the keys: far enough toward the eye that it no longer covers the fire's image in the pool.)
 	back: stand(onDesk(0.25, 0, 1.52)[0], onDesk(0.25, 0, 1.52)[2], 0, RB.radius),
 	// (At the robot's right hand, toward the eye: when the robot looks round at it, its face shows.)
-	beside: foxSpot(FOX[0], FOX[2], -0.4),
+	beside: foxSpot(FOX[0], FOX[2], -0.4, false, [0]),
 	mark: stand(MARK[0], MARK[1], headingOf(MARK[0] - TERMINAL_FRONT[0], MARK[1] - TERMINAL_FRONT[2]), FX.radius),
 	// (Where it steps out to from its mark to turn to the fire: straight on the way it stood, in the open.)
-	markOut: stand(MARK[0] + 0.55 * (MARK[0] - TERMINAL_FRONT[0]) / Math.hypot(MARK[0] - TERMINAL_FRONT[0], MARK[1] - TERMINAL_FRONT[2]), MARK[1] + 0.55 * (MARK[1] - TERMINAL_FRONT[2]) / Math.hypot(MARK[0] - TERMINAL_FRONT[0], MARK[1] - TERMINAL_FRONT[2]), 0, FX.radius),
-	warm: stand(-0.5, 3.25, -0.75, FX.radius),
+	markOut: foxSpot(MARK[0] + 0.55 * (MARK[0] - TERMINAL_FRONT[0]) / Math.hypot(MARK[0] - TERMINAL_FRONT[0], MARK[1] - TERMINAL_FRONT[2]), MARK[1] + 0.55 * (MARK[1] - TERMINAL_FRONT[2]) / Math.hypot(MARK[0] - TERMINAL_FRONT[0], MARK[1] - TERMINAL_FRONT[2]), 0),
+	warm: foxSpot(-0.5, 3.25, -0.75),
 	// (Before the door's near side: clear of where the robot stands, and of where it reads the gauges in the morning.
 	// The robot is by it first, as a rule; if not, the fox makes way and comes back.)
 	// In a storm, a step nearer the robot and the door: on stone that stays dry when the door's pool is brim-full.
 	// (Its back to the fire, its head out toward the eye: lying, its head reaches further than its circle, and turned in it would be in the grate.)
-	hearthDry: stand(PLACES.door[0] + 0.2, M.z1 + 0.15 + FX.radius + 0.1, -0.5, FX.radius),
+	hearthDry: foxSpot(PLACES.door[0] + 0.2, M.z1 + 0.15 + FX.radius + 0.1, -0.5),
 	// Turned along the machine's foot: its tail lies toward the robot, not into the crates.
-	hearth: stand(PLACES.door[0] + 0.6, M.z1 + 0.15 + RB.radius + 0.4, -0.3, FX.radius),
-	watch: stand(-0.3, 3.8, -0.25, FX.radius),
+	hearth: foxSpot(PLACES.door[0] + 0.6, M.z1 + 0.15 + RB.radius + 0.4, -0.3),
+	watch: foxSpot(-0.3, 3.8, -0.25),
 	// (By the stove, in the pocket between it and the broken slab: warm, lit, and off every way the robot walks.)
 	// Side on to the eye, so that its stretch on waking is seen from the side.
-	nest: stand(STOVE[0] + 0.73, STOVE[2] - 0.03, 0.35, FX.radius),
-	pool: stand(POND[0].x - 0.35, POND[0].z - POND[0].rz - 0.16, -Math.PI / 2 + 0.2, FX.radius),
+	nest: foxSpot(STOVE[0] + 0.73, STOVE[2] - 0.03, 0.35),
+	pool: foxSpot(POND[0].x - 0.35, POND[0].z - POND[0].rz - 0.16, -Math.PI / 2 + 0.2),
 	// Up the meadow, the places worth finding (world.ts `FINDS`, `Fox.explore`): where it stands at each, nose to it.
 	// (The burrow from before its mouth; the log from the eye's side, at its mushroom end; the clover from a pounce
 	// off; the spanner from behind it, so the fox does not hide it.)
@@ -8107,7 +8192,7 @@ export class Sim {
 		// Whether a bird comes is settled once a spell; then it comes when it may (sat, the way clear), twice a second.
 		if (s !== this.trustSpell) {
 			this.trustSpell = s;
-			// (To the crumb whenever it may: it is held out only when the tit could come, `Robot.palmMay`.)
+			// (To the crumb whenever it may: it is held out only when the tit could come, `Robot.palmAt`.)
 			this.trustGo = this.trustAsked || s.kind === 'palm' || u(0) <= TRUST.odds;
 			this.trustAsked = false;
 		}
@@ -8140,10 +8225,8 @@ export class Sim {
 			yaw = at ? Math.atan2(-(at[2] - rob.z), at[0] - rob.x) : 0;
 		}
 		if (!at) return;
-		this.trustAir ??= { air: airSolids(), machine: ivySolids() };
-		const { air, machine } = this.trustAir;
 		// (Its way keeps off the robot too, as it stands now: it is still.)
-		const dur = robotVisitFlight(i, t, this.wx.wetAt, this.birdMoves, at, yaw, (p, room) => air.every((q) => solidDist3(q, p) > room) && machine.every((q) => colliderDist(q, p[0], p[1], p[2]) > room) && this.hull.room(WHO_HULL.robot, p[0], p[1], p[2], room) > 0);
+		const dur = robotVisitFlight(i, t, this.wx.wetAt, this.birdMoves, at, yaw, (p, room) => this.visitRoom(p, room, true));
 		if (dur === null) return;
 		const left = still.to - t - dur - TRUST.margin;
 		const stay = palm ? TRUST.pecks : Math.min(left, TRUST.sit[0] + (TRUST.sit[1] - TRUST.sit[0]) * u(2));
@@ -8214,6 +8297,15 @@ export class Sim {
 	 * robot keeps clear of it (`stepTrust`).
 	 */
 	private trustAir: { air: Solid[]; machine: Collider[] } | null = null;
+	/**
+	 * Whether a ball of radius `room` at `p` keeps off what stands (the air's solids, the machine) and, if `robot`,
+	 * off the robot as it stands now: the test a bird's way to the robot keeps to (birds.ts `robotVisitFlight`).
+	 */
+	visitRoom(p: V3, room: number, robot: boolean): boolean {
+		this.trustAir ??= { air: airSolids(), machine: ivySolids() };
+		const { air, machine } = this.trustAir;
+		return air.every((q) => solidDist3(q, p) > room) && machine.every((q) => colliderDist(q, p[0], p[1], p[2]) > room) && (!robot || this.hull.room(WHO_HULL.robot, p[0], p[1], p[2], room) > 0);
+	}
 	/** Where a bird's feet stand on bone `bone` of the robot at (x, z): the top of its mesh under its toes, as drawn. */
 	private trustTop(bone: number, x: number, z: number): V3 | null {
 		const p = this.hull.perch(bone, x, z, TRUST.toes);
