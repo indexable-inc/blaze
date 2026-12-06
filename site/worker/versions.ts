@@ -1,5 +1,6 @@
 /**
- * Two versions of the site at one address, while the redesign is opt-in.
+ * Two versions of the site at one address. The redesign (`next`) is the default since 2026-12-05 17:30 PST; the
+ * previous site stays one parameter away.
  *
  *   v1     the site as it was deployed on 2026-12-05 (the worker `ra-jit`, version b6d233d1), which nobody redeploys:
  *          it was built from work that was never committed, so that deployment is the only copy. Bound here as `V1`.
@@ -12,14 +13,14 @@
  * Whoever is on v1 has every request passed to `V1` as it came (worker/index.ts): pages, files, the installer that
  * `curl -fsSL https://ix.dev/blaze | sh` fetches, an event batch, latest.json.
  *
- * To make the redesign the default: set `DEFAULT` to `next`. To end the opt-in: move the custom domains of `ra-jit`
- * here, delete this file, the `V1` binding and `v1` in worker/index.ts.
+ * To make the previous site the default again: set `DEFAULT` to `v1` and redeploy. To end the two versions: move the
+ * custom domains of `ra-jit` here, delete this file, the `V1` binding and `v1` in worker/index.ts.
  *
  * `choose` is a plain function of its inputs: scripts/versions-check.ts runs it without a worker.
  */
 export type Version = 'v1' | 'next';
 
-export const DEFAULT: Version = 'v1';
+export const DEFAULT: Version = 'next';
 export const PARAM = 'site';
 export const COOKIE = 'bz_site';
 const COOKIE_MAX_AGE = 30 * 24 * 3600;
