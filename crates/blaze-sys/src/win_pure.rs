@@ -867,7 +867,13 @@ pub fn parse_codeview_rsds(cv: &[u8]) -> Option<[u8; PE_RSDS_ID_LEN]> {
     let end = 4usize.checked_add(PE_RSDS_ID_LEN)?;
     let body = cv.get(4..end)?;
     let mut out = [0u8; PE_RSDS_ID_LEN];
-    out.copy_from_slice(body);
+    let mut i = 0usize;
+    while i < PE_RSDS_ID_LEN {
+        if let (Some(dst), Some(&src)) = (out.get_mut(i), body.get(i)) {
+            *dst = src;
+        }
+        i = i.wrapping_add(1);
+    }
     Some(out)
 }
 
