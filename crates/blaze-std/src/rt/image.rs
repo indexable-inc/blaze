@@ -1,5 +1,6 @@
 //! The running image's linker id, read in place from its mapped header: Mach-O's `LC_UUID` on
-//! macOS, the GNU build-id note on Linux. No file is opened and nothing is hashed: the linker
+//! macOS, the GNU build-id note on Linux, and PE CodeView `RSDS` (or deterministic PE header
+//! identity when stripped) on Windows. No file is opened and nothing is hashed: the linker
 //! wrote the id from the image's content, and the loader mapped it with the image.
 //!
 //! - macOS: `_dyld_get_image_header(0)` (mach-o/dyld.h; public dyld API, Darwin-only, rule 45):
@@ -7,6 +8,9 @@
 //!   life. Chosen over reading the binary's file: no open, no path, the image actually running.
 //! - Linux: `dl_iterate_phdr` (glibc, link.h): its first callback is the main program, whose
 //!   `PT_NOTE` segments are mapped with it. A binary linked without `--build-id` has none.
+//! - Windows: `GetModuleHandleW(NULL)` (`blaze_sys::windows::system::current_image_build_id`):
+//!   the main PE32/PE32+ image mapped in memory, reading `IMAGE_DEBUG_DIRECTORY`'s CodeView
+//!   `RSDS` (16-byte GUID + 4-byte Age) or deterministic COFF+Optional+Section header identity.
 
 use crate::host::BuildId;
 
@@ -95,7 +99,8 @@ pub fn build_id_in(file: &[u8]) -> Option<BuildId> {
         return uuid_in(commands, ncmds);
     }
     if magic != ELF_MAGIC {
-        return None;
+        let pe_id = blaze_sys::win_pure::parse_pe_file_build_id(file)?;
+        return BuildId::of(pe_id.as_bytes());
     }
     // e_ident: EI_CLASS 2 (64-bit), EI_DATA 1 (little-endian).
     if file.get(4..6)? != [2, 1] {
@@ -157,7 +162,35 @@ pub(crate) fn exe_path(out: &mut [u8]) -> Option<usize> {
     (written < out.len()).then_some(written)
 }
 
-#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+#[cfg(target_os = "windows")]
+#[derive(Clone, Copy)]
+enum ExePathUnavailable {
+    Win32,
+}
+
+#[cfg(target_os = "windows")]
+impl crate::error::Why for ExePathUnavailable {
+    fn id(self) -> &'static str {
+        match self {
+            ExePathUnavailable::Win32 => {
+                "windows-exe-path: GetModuleFileNameW failed or buffer too short; Host::exe refuses by name"
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
+pub(crate) fn exe_path(out: &mut [u8]) -> Option<usize> {
+    match blaze_sys::windows::system::current_exe_path_utf8(out) {
+        Ok(len) => Some(len),
+        Err(err) => {
+            crate::error::ignored(err, ExePathUnavailable::Win32);
+            None
+        }
+    }
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
 pub(crate) fn exe_path(_out: &mut [u8]) -> Option<usize> {
     None
 }
@@ -253,7 +286,13 @@ pub(crate) fn build_id() -> Option<BuildId> {
     out
 }
 
-#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+#[cfg(target_os = "windows")]
+pub(crate) fn build_id() -> Option<BuildId> {
+    let pe_id = blaze_sys::windows::system::current_image_build_id()?;
+    BuildId::of(pe_id.as_bytes())
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
 pub(crate) fn build_id() -> Option<BuildId> {
     None
 }
@@ -342,5 +381,63 @@ mod tests {
             .expect("its first 64 KiB read");
         assert_eq!(super::build_id_in(&head), super::build_id(), "the file's id and the running image's");
         assert!(super::build_id_in(&head).is_some(), "the id lies in the first 64 KiB");
+    }
+
+    /// Cross-platform check that `build_id_in` extracts CodeView `RSDS` from a PE32+ file and
+    /// deterministic header identity from a stripped PE32+ file without heap allocation.
+    #[test]
+    fn build_id_in_reads_pe_rsds_and_stripped_pe() {
+        let mut pe = [0u8; 1024];
+        pe[0..2].copy_from_slice(&blaze_sys::win_pure::PE_DOS_SIGNATURE.to_le_bytes());
+        pe[0x3C..0x40].copy_from_slice(&64u32.to_le_bytes());
+        pe[64..68].copy_from_slice(&blaze_sys::win_pure::PE_NT_SIGNATURE.to_le_bytes());
+        pe[68..70].copy_from_slice(&0x8664u16.to_le_bytes()); // AMD64
+        pe[70..72].copy_from_slice(&1u16.to_le_bytes()); // NumberOfSections
+        pe[72..76].copy_from_slice(&0x6700_0055u32.to_le_bytes()); // TimeDateStamp
+        pe[84..86].copy_from_slice(&240u16.to_le_bytes()); // SizeOfOptionalHeader
+        pe[88..90].copy_from_slice(&blaze_sys::win_pure::PE32PLUS_OPT_SIGNATURE.to_le_bytes());
+        pe[88 + 56..88 + 60].copy_from_slice(&1024u32.to_le_bytes()); // SizeOfImage
+        pe[88 + 60..88 + 64].copy_from_slice(&512u32.to_le_bytes()); // SizeOfHeaders
+        pe[88 + 108..88 + 112].copy_from_slice(&16u32.to_le_bytes()); // NumberOfRvaAndSizes
+        // Section 0: .rdata at RVA 512, RawPtr 512, size 512
+        pe[328..334].copy_from_slice(b".rdata");
+        pe[328 + 8..328 + 12].copy_from_slice(&512u32.to_le_bytes());
+        pe[328 + 12..328 + 16].copy_from_slice(&512u32.to_le_bytes());
+        pe[328 + 16..328 + 20].copy_from_slice(&512u32.to_le_bytes());
+        pe[328 + 20..328 + 24].copy_from_slice(&512u32.to_le_bytes());
+        pe[328 + 36..328 + 40].copy_from_slice(&blaze_sys::win_pure::IMAGE_SCN_MEM_READ.to_le_bytes());
+
+        // Stripped PE (no debug directory) yields a deterministic 32-byte BuildId.
+        let stripped_id = super::build_id_in(&pe).expect("stripped PE yields BuildId");
+        assert_eq!(stripped_id.as_bytes().len(), blaze_sys::win_pure::PE_HEADER_ID_LEN);
+
+        // Add Debug DataDirectory[6] + RSDS entry -> extracts exact 20-byte RSDS id.
+        pe[88 + 160..88 + 164].copy_from_slice(&512u32.to_le_bytes());
+        pe[88 + 164..88 + 168].copy_from_slice(&28u32.to_le_bytes());
+        pe[512 + 12..512 + 16].copy_from_slice(&blaze_sys::win_pure::IMAGE_DEBUG_TYPE_CODEVIEW.to_le_bytes());
+        pe[512 + 16..512 + 20].copy_from_slice(&24u32.to_le_bytes());
+        pe[512 + 20..512 + 24].copy_from_slice(&560u32.to_le_bytes());
+        pe[512 + 24..512 + 28].copy_from_slice(&560u32.to_le_bytes());
+        pe[560..564].copy_from_slice(&blaze_sys::win_pure::CODEVIEW_RSDS_SIGNATURE.to_le_bytes());
+        let want_rsds = [0x5Au8; 20];
+        pe[564..584].copy_from_slice(&want_rsds);
+        let rsds_id = super::build_id_in(&pe).expect("RSDS PE yields BuildId");
+        assert_eq!(rsds_id.as_bytes(), &want_rsds);
+        assert_ne!(rsds_id, stripped_id);
+    }
+
+    /// Live Windows verification: `build_id()` reads the running PE image's RSDS/header identity
+    /// and `exe_path()` returns the current `.exe` path via `GetModuleFileNameW`.
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn windows_running_image_has_build_id_and_exe_path() {
+        let id = super::build_id().expect("Windows PE image must provide a build id");
+        assert!(!id.as_bytes().is_empty());
+        assert!(id.as_bytes().iter().any(|b| *b != 0), "build id must not be all zeros");
+
+        let mut path = [0u8; 4096];
+        let len = super::exe_path(&mut path).expect("GetModuleFileNameW must return exe path");
+        let path = core::str::from_utf8(&path[..len]).expect("UTF-8 Windows exe path");
+        assert!(path.len() >= 4 && path[path.len() - 4..].eq_ignore_ascii_case(".exe"), "expected .exe path, got: {path}");
     }
 }
