@@ -540,6 +540,135 @@ pub(crate) fn matches_temp_vec_second_loop(
     Some(next)
 }
 
+/// Walks backward from `start`, jumping O(1) over balanced `()`/`[]`/`{}` groups, to find the
+/// enclosing `{` block and return its matching `}` index.
+pub(crate) fn find_enclosing_block_close(view: &View<'_>, start: usize) -> Option<usize> {
+    let mut p = start;
+    // Bounded: `p` strictly decreases down to 0.
+    while p > 0 {
+        p -= 1;
+        let tok = view.tok(p)?;
+        match tok.k {
+            K::P(b')' | b']' | b'}') => {
+                p = view.opening(p)?;
+            }
+            K::P(b'{') => return view.closing(p),
+            _ => {}
+        }
+    }
+    None
+}
+
+/// True when `target` lies inside the body of a `move |...| ...` closure declared in `from..target`.
+pub(crate) fn is_inside_move_closure(view: &View<'_>, from: usize, target: usize) -> bool {
+    let len = view.len();
+    let mut k = from;
+    // Bounded: advances `k` strictly forward up to `target`.
+    while k < target {
+        let Some(tok) = view.tok(k) else { break };
+        if tok.k == K::P(b'{')
+            && let Some(close) = view.closing(k)
+            && close < target
+        {
+            k = close + 1;
+            continue;
+        }
+        if !tok.in_attr()
+            && !tok.after_dot()
+            && !tok.after_colons()
+            && view.is_ident(k, "move")
+            && k + 1 < target
+        {
+            // Find the closure parameter list `||` or `|...|`.
+            let body_start = if view.pair(k + 1, b'|', b'|') {
+                Some(k + 3)
+            } else if view.punct(k + 1, b'|') {
+                let mut p = k + 2;
+                let mut found = None;
+                // Bounded: advances `p` strictly forward up to `target`.
+                while p < target {
+                    if view.punct(p, b'(') || view.punct(p, b'[') || view.punct(p, b'{') {
+                        match view.closing(p) {
+                            Some(close) if close < target => {
+                                p = close + 1;
+                                continue;
+                            }
+                            _ => break,
+                        }
+                    }
+                    if view.punct(p, b'|') {
+                        found = Some(p + 1);
+                        break;
+                    }
+                    p += 1;
+                }
+                found
+            } else {
+                None
+            };
+            if let Some(mut body) = body_start {
+                // Skip optional return type `-> Ty` before `{`.
+                if body + 1 < len && view.pair(body, b'-', b'>') {
+                    body += 2;
+                    while body < len && !view.punct(body, b'{') {
+                        if view.punct(body, b'(') || view.punct(body, b'[') {
+                            match view.closing(body) {
+                                Some(close) => body = close + 1,
+                                None => break,
+                            }
+                        } else if view.punct(body, b';') || view.punct(body, b'}') {
+                            break;
+                        } else {
+                            body += 1;
+                        }
+                    }
+                }
+                if body < len && view.punct(body, b'{') {
+                    if let Some(close) = view.closing(body) {
+                        if target > body && target < close {
+                            return true;
+                        }
+                        if close < target {
+                            k = close + 1;
+                            continue;
+                        }
+                    }
+                } else {
+                    // Single-expression closure body: runs to depth-0 `,`, `;`, `)`, `]`, `}`.
+                    let mut e = body;
+                    while e < len {
+                        if view.punct(e, b'(') || view.punct(e, b'[') || view.punct(e, b'{') {
+                            match view.closing(e) {
+                                Some(close) => {
+                                    if target > e && target < close {
+                                        return true;
+                                    }
+                                    e = close + 1;
+                                    continue;
+                                }
+                                None => break,
+                            }
+                        }
+                        if matches!(view.kind(e), Some(K::P(b',' | b';' | b')' | b']' | b'}'))) {
+                            break;
+                        }
+                        if e == target {
+                            return true;
+                        }
+                        e += 1;
+                    }
+                    if e < target {
+                        k = e + 1;
+                        continue;
+                    }
+                }
+            }
+        }
+        k += 1;
+    }
+    false
+}
+
 #[cfg(test)]
 mod tests {
     use alloc::vec::Vec as StdVec;
@@ -612,11 +741,30 @@ mod tests {
                 "fn f(xs: &[u64]) -> u64 { let mut acc = 0; for i in 0..xs.len() { acc += xs[i]; } acc }",
             ) == [Rule::IndexedSliceLoop]
         );
-        // 6. `.collect().into_iter()` -> only `CollectThenIter`, never `TempVecBetweenLoops`.
+        // 6. `.collect().into_iter()` and single-use `let tmp: Vec<_> = ...collect(); for x in tmp`
+        //    -> only `CollectThenIter`, never `TempVecBetweenLoops` or `AllocInLoop`.
+        let pack_with_alloc = [
+            Rule::SequentialFloatAccum,
+            Rule::CollectThenIter,
+            Rule::AllocInLoop,
+            Rule::IndexedSliceLoop,
+            Rule::ManualAnyAllFind,
+            Rule::ManualMapFilterPush,
+            Rule::ManualFoldReduce,
+            Rule::TempVecBetweenLoops,
+            Rule::ImpureCombinatorCapture,
+            Rule::ManualOptionResultCombinator,
+        ];
         assert!(
             rules_fired(
-                &pack,
+                &pack_with_alloc,
                 "fn f(xs: &[u32]) { for y in xs.iter().map(|x| x + 1).collect::<Vec<_>>().into_iter() { emit(y); } }",
+            ) == [Rule::CollectThenIter]
+        );
+        assert!(
+            rules_fired(
+                &pack_with_alloc,
+                "fn f(xs: &[u32]) { let tmp: Vec<_> = xs.iter().map(|x| x + 1).collect(); for y in tmp { emit(y); } }",
             ) == [Rule::CollectThenIter]
         );
     }

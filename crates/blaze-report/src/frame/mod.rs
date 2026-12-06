@@ -797,9 +797,45 @@ pub const fn lint_fix_box(rule: &str) -> Option<FixBox<'static>> {
         command: "",
         code_lines: &["#[expect(<lint>, reason = \"why this suppression is needed\")]"],
     }];
+    const COLLECT_THEN_ITER_OPTIONS: [FixOption<'static>; 2] = [
+        FixOption {
+            label: "Remove intermediate .collect() so stream_fusion + inline + SROA fuse into one zero-alloc loop",
+            file_hint: "",
+            command: "",
+            code_lines: &[
+                "for x in xs.iter().map(f).filter(p) { ... }",
+                "// eliminates temporary Vec alloc + copy; keeps the pipeline lazy in registers",
+            ],
+        },
+        FixOption {
+            label: "Silence intentional materialization (e.g. borrow-release snapshot)",
+            file_hint: "",
+            command: "",
+            code_lines: &["#[expect(blaze::collect_then_iter, reason = \"borrow release\")]"],
+        },
+    ];
+    const ALLOC_IN_LOOP_OPTIONS: [FixOption<'static>; 2] = [
+        FixOption {
+            label: "Hoist buffer above the loop and .clear() each turn, or use a loop-scoped region",
+            file_hint: "",
+            command: "",
+            code_lines: &[
+                "let mut buf = Vec::new(); // or region scratch = Arena::new();",
+                "for x in xs { buf.clear(); ... }",
+            ],
+        },
+        FixOption {
+            label: "Silence genuinely cold loop allocation",
+            file_hint: "",
+            command: "",
+            code_lines: &["#[expect(blaze::alloc_in_loop, reason = \"cold path\")]"],
+        },
+    ];
     match rule.as_bytes() {
         b"shared-lock" => Some(FixBox { title: "fix", options: &SHARED_LOCK_OPTIONS }),
         b"prefer-expect-over-allow" => Some(FixBox { title: "fix", options: &PREFER_EXPECT_OPTIONS }),
+        b"collect-then-iter" => Some(FixBox { title: "fix", options: &COLLECT_THEN_ITER_OPTIONS }),
+        b"alloc-in-loop" => Some(FixBox { title: "fix", options: &ALLOC_IN_LOOP_OPTIONS }),
         _ => None,
     }
 }
