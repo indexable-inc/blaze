@@ -1235,7 +1235,7 @@ pub(crate) fn discover<'f>(
                         names = Some(made);
                         Ok(record)
                     }
-                    Err(error @ (crate::names::NamesError::List(_) | crate::names::NamesError::ListDiffers(_))) => {
+                    Err(error @ (crate::names::NamesError::List(_) | crate::names::NamesError::ListFact { .. } | crate::names::NamesError::ListDiffers(_))) => {
                         let words = bstd::mem::format_in!(frame, "the crate list of the world could not be written: {error}");
                         let failure = TaskFailure { name, why: blaze_drive::Why::Refused { what: "the crate list", rule: "crate_list.rs" } };
                         Err(Failure { failure, words: Some(crate::work::held_str(words.as_str(), frame)) })
