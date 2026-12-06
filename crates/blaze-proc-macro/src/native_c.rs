@@ -513,6 +513,11 @@ fn refused<'a>(alloc: Alloc<'a>, parts: &[&str]) -> Refused<'a> {
     Refused { words }
 }
 
+/// Canonical Clang `--target=` flag prefix (also sliced to `--target` for flag detection).
+const CLANG_TARGET_EQ: &str = "--target=";
+/// Canonical Clang `--sysroot=` flag prefix (also sliced to `--sysroot` for flag detection/emission).
+const CLANG_SYSROOT_EQ: &str = "--sysroot=";
+
 /// Appends Clang sysroot and system-include flags for a Linux host sysroot whose read root is
 /// `sdk_host`:
 /// - Standard FHS roots ending in `"/usr"` (`"/usr"` -> `"--sysroot=/"`,
@@ -526,12 +531,12 @@ pub(crate) fn push_linux_sysroot_flags<'a>(sdk_host: &str, out: &mut AVec<'a, AS
     match sdk_host.strip_suffix("/usr") {
         Some("") => out.push(String::from_str_in("--sysroot=/", alloc)),
         Some(parent) => {
-            let mut flag = String::from_str_in("--sysroot=", alloc);
+            let mut flag = String::from_str_in(CLANG_SYSROOT_EQ, alloc);
             flag.push_str(parent);
             out.push(flag);
         }
         None => {
-            let mut sysroot = String::from_str_in("--sysroot=", alloc);
+            let mut sysroot = String::from_str_in(CLANG_SYSROOT_EQ, alloc);
             sysroot.push_str(sdk_host);
             out.push(sysroot);
             out.push(String::from_str_in("-idirafter", alloc));
@@ -553,19 +558,21 @@ pub fn push_pinned_sysroot_flags<'a>(
     out: &mut AVec<'a, AString<'a>>,
     alloc: Alloc<'a>,
 ) {
+    let target_flag = CLANG_TARGET_EQ.trim_end_matches('=');
+    let sysroot_flag = CLANG_SYSROOT_EQ.trim_end_matches('=');
     let has_target = existing_args
         .iter()
-        .any(|arg| arg.starts_with("--target") || *arg == "-target");
+        .any(|arg| arg.starts_with(target_flag) || *arg == "-target");
     if !has_target && !target.is_empty() {
-        let mut flag = String::from_str_in("--target=", alloc);
+        let mut flag = String::from_str_in(CLANG_TARGET_EQ, alloc);
         flag.push_str(target);
         out.push(flag);
     }
     let has_sysroot = existing_args
         .iter()
-        .any(|arg| arg.starts_with("-isysroot") || arg.starts_with("--sysroot"));
+        .any(|arg| arg.starts_with("-isysroot") || arg.starts_with(sysroot_flag));
     if !has_sysroot {
-        out.push(String::from_str_in("--sysroot", alloc));
+        out.push(String::from_str_in(sysroot_flag, alloc));
         out.push(String::from_str_in(sdk_host, alloc));
     }
     if target.contains("-apple-darwin") {
@@ -624,7 +631,7 @@ impl CCompiler for ShelfClang<'_> {
             if DEPFILE_VALUED.iter().any(|flag| arg.starts_with(flag)) {
                 continue;
             }
-            has_sysroot |= arg.starts_with("-isysroot") || arg.starts_with("--sysroot");
+            has_sysroot |= arg.starts_with("-isysroot") || arg.starts_with(CLANG_SYSROOT_EQ.trim_end_matches('='));
             held.push(self.host_arg(arg, alloc)?);
         }
         match self.sysroot {
