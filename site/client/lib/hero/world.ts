@@ -1170,10 +1170,11 @@ function props(mb: Mesh, r: Rng) {
 		});
 	});
 	// The thorn (behave.ts scene `thorn`), each on its own bone, placed by story.ts and shrunk to nothing when not there:
-	// the dark sliver (out along -y from its root), the off-white strip wound on the paw (a sleeve over the sock of the
+	// the sliver, pale and bigger than a true one so it is seen from the home view in the robot's dark fingers and in the
+	// air (out along -y from its root), the off-white strip wound on the paw (a sleeve over the sock of the
 	// fox's lower fore leg, just over the paw, in that bone's frame: actors.ts), and the strip loose (in the robot's
 	// fingers, in the fox's teeth, on the ground: along x, a little crumpled).
-	mb.with({ bone: BONE.thornSliver }, () => mb.rod([0, 0.006, 0], [0, -0.024, 0], 0.005, 0.0015, 5, { col: C.barkDark, noline: true }));
+	mb.with({ bone: BONE.thornSliver }, () => mb.rod([0, 0.015, 0], [0, -0.055, 0], 0.011, 0.003, 5, { col: C.beigePale }));
 	mb.with({ bone: BONE.thornBand }, () => mb.lathe([[0.03, -0.142], [0.034, -0.136], [0.035, -0.112], [0.033, -0.09], [0.029, -0.086]], 10, { col: C.cream, caps: true }));
 	mb.with({ bone: BONE.thornStrip }, () => mb.tube([[-0.07, 0, 0], [-0.035, 0.005, 0.008], [0, 0, -0.004], [0.035, 0.004, 0.006], [0.07, 0, 0]], 0.016, 6, { col: C.cream, flat: 0.22 }));
 	// A dead terminal, tipped over in the ferns on the quiet side, and a cabinet half sunk.
