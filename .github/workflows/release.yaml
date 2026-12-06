@@ -30,6 +30,11 @@ on:
         required: false
         default: ""
         type: string
+      publish_from_run:
+        description: "Optional completed/partial release run ID whose already-built artifacts should be published directly (skips rebuild)"
+        required: false
+        default: ""
+        type: string
 
 concurrency:
   group: release-${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref }}
@@ -274,11 +279,13 @@ jobs:
           echo "version=$VER" >> "$GITHUB_OUTPUT"
           echo "promote_stable=$PROMOTE" >> "$GITHUB_OUTPUT"
           echo "blaze_version=$BLAZE_VERSION" >> "$GITHUB_OUTPUT"
-      - uses: ./.github/actions/script
+      - if: inputs.publish_from_run == ''
+        uses: ./.github/actions/script
         with:
           job: release
           version: ${{ steps.meta.outputs.blaze_version }}
-      - name: Archive standard library tree and cut pinned v2 toolchain shelf (parallel)
+      - if: inputs.publish_from_run == ''
+        name: Archive standard library tree and cut pinned v2 toolchain shelf (parallel)
         run: |
           set -euo pipefail
           if ! command -v xz >/dev/null 2>&1; then
@@ -329,12 +336,14 @@ jobs:
             echo "::error::toolchain_cut failed with exit $rc_tc" >&2
           fi
           [ "$rc_lib" -eq 0 ] && [ "$rc_tc" -eq 0 ]
-      - uses: actions/upload-artifact@v7
+      - if: inputs.publish_from_run == ''
+        uses: actions/upload-artifact@v7
         with:
           name: library
           path: ${{ runner.temp }}/library/library-*.tar.xz
           if-no-files-found: error
-      - uses: actions/upload-artifact@v7
+      - if: inputs.publish_from_run == ''
+        uses: actions/upload-artifact@v7
         with:
           name: toolchain-shelf
           path: ${{ runner.temp }}/toolchain-shelf
@@ -343,6 +352,7 @@ jobs:
   build:
     name: build all targets (Linux ARM64, Linux x86-64, macOS ARM64)
     needs: [preflight, prepare]
+    if: inputs.publish_from_run == ''
     runs-on: [self-hosted, arm64, ix, ix-cpu-32]
     timeout-minutes: 300
     env:
@@ -761,6 +771,7 @@ jobs:
   smoke-x86_64:
     name: native smoke x86_64-unknown-linux-gnu
     needs: [prepare, build]
+    if: inputs.publish_from_run == ''
     runs-on: ubuntu-26.04
     timeout-minutes: 10
     env:
@@ -823,10 +834,12 @@ jobs:
   publish:
     name: publish release and channels
     needs: [prepare, build, smoke-x86_64]
+    if: always() && !cancelled() && needs.prepare.result == 'success' && (inputs.publish_from_run != '' || (needs.build.result == 'success' && needs.smoke-x86_64.result == 'success'))
     runs-on: ubuntu-26.04-arm
     timeout-minutes: 20
     permissions:
       contents: write
+      actions: read
     env:
       TAG: ${{ needs.prepare.outputs.tag }}
       VERSION: ${{ needs.prepare.outputs.version }}
@@ -837,15 +850,42 @@ jobs:
         with:
           job: release
           version: ${{ needs.prepare.outputs.blaze_version }}
-      - uses: actions/download-artifact@v8
+      - if: inputs.publish_from_run == ''
+        uses: actions/download-artifact@v8
         with:
           pattern: blaze-*
           path: out
           merge-multiple: true
-      - uses: actions/download-artifact@v8
+      - if: inputs.publish_from_run == ''
+        uses: actions/download-artifact@v8
         with:
           name: library
           path: out
+      - if: inputs.publish_from_run != ''
+        name: Download already-built release artifacts from run ${{ inputs.publish_from_run }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PUBLISH_FROM_RUN: ${{ inputs.publish_from_run }}
+        run: |
+          set -euo pipefail
+          mkdir -p out out-raw
+          timeout -k 30 300 gh run download "$PUBLISH_FROM_RUN" --repo "$GITHUB_REPOSITORY" --pattern 'blaze-*' --dir out-raw
+          timeout -k 30 300 gh run download "$PUBLISH_FROM_RUN" --repo "$GITHUB_REPOSITORY" --name library --dir out
+          find out-raw -type f -exec mv -t out/ {} +
+          rm -rf out-raw
+          ls -lh out/
+      - id: targets
+        name: Check whether all 3 release targets are present
+        run: |
+          set -euo pipefail
+          all_three=true
+          for triple in aarch64-unknown-linux-gnu x86_64-unknown-linux-gnu aarch64-apple-darwin; do
+            if [ ! -f "out/blaze-${TAG}-${triple}.tar.xz" ]; then
+              all_three=false
+            fi
+          done
+          echo "all_three=$all_three" >> "$GITHUB_OUTPUT"
+          echo "All 3 targets present: $all_three"
       - name: Generate SHA256SUMS and B3SUMS
         run: |
           set -euo pipefail
@@ -886,7 +926,8 @@ jobs:
             fi
             timeout -k 30 300 gh release create "$TAG" --repo "$GITHUB_REPOSITORY" "${FLAGS[@]}" "${ASSETS[@]}"
           fi
-      - name: Update stable and canary channel pointers
+      - if: steps.targets.outputs.all_three == 'true'
+        name: Update stable and canary channel pointers
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -901,7 +942,8 @@ jobs:
             printf '%s\n' "$stable_ver" > channels/stable
           fi
           timeout -k 30 120 gh release upload channels --repo "$GITHUB_REPOSITORY" --clobber channels/stable channels/canary
-      - name: Upload channel pointers to R2
+      - if: steps.targets.outputs.all_three == 'true'
+        name: Upload channel pointers to R2
         env:
           R2_ENDPOINT: ${{ secrets.R2_ENDPOINT }}
           R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
