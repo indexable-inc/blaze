@@ -12911,12 +12911,15 @@ fn match_patterns<'id>(
     // Freeze `use_count` as immutable for Pass B2/B3 pattern matching.
     let use_count: &[u32] = use_count;
 
-    // Helper closure: true iff producer `p` is single-use, same-block, and not already skipped.
-    let can_fold = |p: usize, cur_b: u32, fl: &[SelInstFlags]| -> bool {
+    // Helper closure: true iff producer `p` is single-use, same-block, not already skipped, and
+    // has not already fused any of its own operands into a `SelPattern` (otherwise folding `p`
+    // into a parent pattern would reference `p`'s already-SKIPped operands -> `UndefinedVReg`).
+    let can_fold = |p: usize, cur_b: u32, fl: &[SelInstFlags], pat: &[SelPattern]| -> bool {
         p < n
             && use_count.get(p) == Some(&1)
             && inst_block.get(p) == Some(&cur_b)
             && !flag_at(fl, p, SelInstFlags::SKIP, true)
+            && at(pat, p, SelPattern::None) == SelPattern::None
     };
 
     // Pass B2: Match ALU & standalone `PtrAdd` fusions in forward order.
@@ -12942,7 +12945,7 @@ fn match_patterns<'id>(
                     let mi = m_cand.index();
                     if view.op(mi) == Op::Fmul
                         && view.flags(mi).contains(Flags::CONTRACT)
-                        && can_fold(mi, b, flags)
+                        && can_fold(mi, b, flags, pattern)
                     {
                         let mut mo = view.operands(mi);
                         let ma = mo.value();
@@ -12961,7 +12964,7 @@ fn match_patterns<'id>(
                 let ri = rhs.index();
                 if view.op(ri) == Op::Fmul
                     && view.flags(ri).contains(Flags::CONTRACT)
-                    && can_fold(ri, b, flags)
+                    && can_fold(ri, b, flags, pattern)
                 {
                     let mut mo = view.operands(ri);
                     let ma = mo.value();
@@ -12979,7 +12982,7 @@ fn match_patterns<'id>(
                 let mut matched = false;
                 for (m_cand, acc) in [(rhs, lhs), (lhs, rhs)] {
                     let mi = m_cand.index();
-                    if view.op(mi) == Op::Mul && can_fold(mi, b, flags) {
+                    if view.op(mi) == Op::Mul && can_fold(mi, b, flags, pattern) {
                         let mut mo = view.operands(mi);
                         let ma = mo.value();
                         let mb = mo.value();
@@ -12995,7 +12998,7 @@ fn match_patterns<'id>(
                 // 2. `Add(a, Shl/Lshr/Ashr(b, k))` (commutative) -> shifted `AddReg`!
                 for (s_cand, other) in [(rhs, lhs), (lhs, rhs)] {
                     if let Some((src, sh)) =
-                        match_shifted_operand(view, s_cand, bits, b, const_u64, use_count, inst_block, flags)
+                        match_shifted_operand(view, s_cand, bits, b, const_u64, use_count, inst_block, flags, pattern)
                     {
                         set(pattern, inst, SelPattern::ShiftedBin { lhs: other.0, rhs: src.0, shift: sh });
                         set_flag(flags, s_cand.index(), SelInstFlags::SKIP);
@@ -13013,7 +13016,7 @@ fn match_patterns<'id>(
                             continue;
                         }
                         if let Some((src, ext)) =
-                            match_ext_operand(view, e_cand, b, use_count, inst_block, flags)
+                            match_ext_operand(view, e_cand, b, use_count, inst_block, flags, pattern)
                         {
                             set(pattern, inst, SelPattern::ExtAddSub { lhs: other.0, rhs: src.0, ext });
                             set_flag(flags, e_cand.index(), SelInstFlags::SKIP);
@@ -13029,7 +13032,7 @@ fn match_patterns<'id>(
                 let rhs = o.value();
                 let ri = rhs.index();
                 // 1. `Sub(acc, Mul(a, b))` -> `Msub`!
-                if view.op(ri) == Op::Mul && can_fold(ri, b, flags) {
+                if view.op(ri) == Op::Mul && can_fold(ri, b, flags, pattern) {
                     let mut mo = view.operands(ri);
                     let ma = mo.value();
                     let mb = mo.value();
@@ -13039,7 +13042,7 @@ fn match_patterns<'id>(
                 }
                 // 2. `Sub(a, Shl/Lshr/Ashr(b, k))` -> shifted `SubReg`!
                 if let Some((src, sh)) =
-                    match_shifted_operand(view, rhs, bits, b, const_u64, use_count, inst_block, flags)
+                    match_shifted_operand(view, rhs, bits, b, const_u64, use_count, inst_block, flags, pattern)
                 {
                     set(pattern, inst, SelPattern::ShiftedBin { lhs: lhs.0, rhs: src.0, shift: sh });
                     set_flag(flags, ri, SelInstFlags::SKIP);
@@ -13049,7 +13052,7 @@ fn match_patterns<'id>(
                 if bits == 64
                     && at(const_u64, lhs.index(), None).is_none()
                     && let Some((src, ext)) =
-                        match_ext_operand(view, rhs, b, use_count, inst_block, flags)
+                        match_ext_operand(view, rhs, b, use_count, inst_block, flags, pattern)
                 {
                     set(pattern, inst, SelPattern::ExtAddSub { lhs: lhs.0, rhs: src.0, ext });
                     set_flag(flags, ri, SelInstFlags::SKIP);
@@ -13062,7 +13065,7 @@ fn match_patterns<'id>(
                 let by = o.value();
                 if int_bits(view.ty(by)) == 64
                     && let Some((src, sh)) =
-                        match_shifted_operand(view, by, 64, b, const_u64, use_count, inst_block, flags)
+                        match_shifted_operand(view, by, 64, b, const_u64, use_count, inst_block, flags, pattern)
                 {
                     set(pattern, inst, SelPattern::ShiftedBin { lhs: ptr.0, rhs: src.0, shift: sh });
                     set_flag(flags, by.index(), SelInstFlags::SKIP);
@@ -13080,7 +13083,7 @@ fn match_patterns<'id>(
                     for (sh_cand, mask_cand) in [(lhs, rhs), (rhs, lhs)] {
                         let si = sh_cand.index();
                         if view.op(si) == Op::Lshr
-                            && can_fold(si, b, flags)
+                            && can_fold(si, b, flags, pattern)
                             && let Some(mask_c) = at(const_u64, mask_cand.index(), None)
                         {
                             let m = mask_c & bit_mask(bits);
@@ -13120,8 +13123,8 @@ fn match_patterns<'id>(
                     let ri = rhs.index();
                     if view.op(li) == Op::And
                         && view.op(ri) == Op::And
-                        && can_fold(li, b, flags)
-                        && can_fold(ri, b, flags)
+                        && can_fold(li, b, flags, pattern)
+                        && can_fold(ri, b, flags, pattern)
                     {
                         let unpack_and = |ai: usize| -> Option<(Value, u64)> {
                             let mut ao = view.operands(ai);
@@ -13129,10 +13132,12 @@ fn match_patterns<'id>(
                             let y = ao.value();
                             if let Some(c) = at(const_u64, y.index(), None)
                                 && at(const_u64, x.index(), None).is_none()
+                                && !flag_at(flags, x.index(), SelInstFlags::SKIP, true)
                             {
                                 Some((x, c & bit_mask(bits)))
                             } else if let Some(c) = at(const_u64, x.index(), None)
                                 && at(const_u64, y.index(), None).is_none()
+                                && !flag_at(flags, y.index(), SelInstFlags::SKIP, true)
                             {
                                 Some((y, c & bit_mask(bits)))
                             } else {
@@ -13173,7 +13178,7 @@ fn match_patterns<'id>(
                 let mut matched_not = false;
                 for (n_cand, other) in [(rhs, lhs), (lhs, rhs)] {
                     let ni = n_cand.index();
-                    if view.op(ni) == Op::Not && can_fold(ni, b, flags) {
+                    if view.op(ni) == Op::Not && can_fold(ni, b, flags, pattern) {
                         let inner = view.operands(ni).value();
                         set(pattern, inst, SelPattern::LogicalNot { lhs: other.0, rhs: inner.0 });
                         set_flag(flags, ni, SelInstFlags::SKIP);
@@ -13188,7 +13193,7 @@ fn match_patterns<'id>(
                 // 3. `And/Or/Xor(a, Shl/Lshr/Ashr(b, k))` (commutative) -> shifted `LogicalReg`!
                 for (s_cand, other) in [(rhs, lhs), (lhs, rhs)] {
                     if let Some((src, sh)) =
-                        match_shifted_operand(view, s_cand, bits, b, const_u64, use_count, inst_block, flags)
+                        match_shifted_operand(view, s_cand, bits, b, const_u64, use_count, inst_block, flags, pattern)
                     {
                         set(pattern, inst, SelPattern::ShiftedBin { lhs: other.0, rhs: src.0, shift: sh });
                         set_flag(flags, s_cand.index(), SelInstFlags::SKIP);
@@ -13255,6 +13260,7 @@ fn match_patterns<'id>(
     }
 }
 
+#[expect(clippy::too_many_arguments, reason = "pattern matcher reads flat SoA tables without an extra wrapper struct")]
 fn match_shifted_operand(
     view: &View<'_>,
     cand: Value,
@@ -13264,12 +13270,14 @@ fn match_shifted_operand(
     use_count: &[u32],
     inst_block: &[u32],
     flags: &[SelInstFlags],
+    pattern: &[SelPattern],
 ) -> Option<(Value, MShift)> {
     let ci = cand.index();
     if ci >= view.len()
         || use_count.get(ci) != Some(&1)
         || inst_block.get(ci) != Some(&cur_b)
         || flag_at(flags, ci, SelInstFlags::SKIP, true)
+        || at(pattern, ci, SelPattern::None) != SelPattern::None
     {
         return None;
     }
@@ -13280,6 +13288,9 @@ fn match_shifted_operand(
     let mut o = view.operands(ci);
     let src = o.value();
     let amt_v = o.value();
+    if flag_at(flags, src.index(), SelInstFlags::SKIP, true) {
+        return None;
+    }
     let k = at(const_u64, amt_v.index(), None)?;
     let amt = u8_of(trunc_u32(k) & (bits - 1))?;
     let shift = match sop {
@@ -13297,18 +13308,23 @@ fn match_ext_operand(
     use_count: &[u32],
     inst_block: &[u32],
     flags: &[SelInstFlags],
+    pattern: &[SelPattern],
 ) -> Option<(Value, MExt)> {
     let ci = cand.index();
     if ci >= view.len()
         || use_count.get(ci) != Some(&1)
         || inst_block.get(ci) != Some(&cur_b)
         || flag_at(flags, ci, SelInstFlags::SKIP, true)
+        || at(pattern, ci, SelPattern::None) != SelPattern::None
     {
         return None;
     }
     match view.op(ci) {
         Op::Zext => {
             let src = view.operands(ci).value();
+            if flag_at(flags, src.index(), SelInstFlags::SKIP, true) {
+                return None;
+            }
             let ext = match view.ty(src) {
                 Ty::I8 => MExt::Uxtb,
                 Ty::I16 => MExt::Uxth,
@@ -13319,6 +13335,9 @@ fn match_ext_operand(
         }
         Op::Sext => {
             let src = view.operands(ci).value();
+            if flag_at(flags, src.index(), SelInstFlags::SKIP, true) {
+                return None;
+            }
             if view.ty(src) == Ty::I32 {
                 Some((src, MExt::Sxtw))
             } else {
