@@ -32,11 +32,12 @@ import { type Disc, Field, Grid, type P2, type Pose, clear, dirOf, headingOf, in
 import { ABONE, type Arm, FX, type FoxPose, POLE, RB, type Reach, type RobotPose, TAIL_LINK, TAIL_RS, TAIL_SECTION, TAIL_THICK, armAngles, armPlaces, elbowAt, foxBones, foxHead, robotArm, robotBody, robotBones, robotHead, tailPoints, tailTo } from './rig';
 import { CLEAR, DAY, type Weather } from './sky';
 import { windHere } from './wind';
-import { BARK, GROWL, HACKLES, VISITOR } from './foxacts';
+import { BARK, GROWL, HACKLES, STALK, VISITOR } from './foxacts';
 import { fillOf, inWater, shelterAt } from './water';
 import { BEG, BIRD_CREEP, DIG, EXCITED, HAPPY, HOPEFUL, JUMP, LEAN, NUDGE, PAWLIFT, POUNCE, PRESS, REAR, SAD, SHAKE, SHIVER, SIGH, SNEEZE, SNIFF, SNUGGLE, TAIL_FIRE, THORN, WIGGLE, YAWN } from './foxacts';
 import { type BirdMove, MOVES_S, TRUST, birdAbout, birdEvents, birdEye, birdFid, birdLeaving, birdLegs, birdPose, groundBirds, robotVisitClear, robotVisitFlight } from './birds';
 import { Hull, WHO_HULL, boneBalls, boneSupport, floorUnder } from './hull';
+import { WORKS_ACTS, WORKS_ASK, type Works, type WorksAsk, newWorks, worksArms, worksBeat, worksCarry, worksDue, worksHeld, worksStep, worksUnderWay } from './projects';
 import { airSolids } from './flow';
 import { type Collider, colliderDist } from './ivy';
 import { ARM_RS, type Around, BARREL_R, type Ball, FOX_FEET, FOX_SPINE, Give, HEAD_AT, HEAD_HALF, HEAD_RS, SELF_GAP, armClear, armRoom, barrelDist, bodySolids, foxRoom, pushOut, selfPush, solidDist3, toLocal } from './body';
@@ -81,8 +82,8 @@ export type SimInput = {
  * little yips) and `hop` (the hind paws off the ground, `dur` in the air). Up and down the machine (`Fox.jump`,
  * world.ts `HOPS`): `jump`, the spring off the hind legs, the landing `dur` on.
  */
-export type FoxAct = 'yawn' | 'shake' | 'shiver' | 'sniff' | 'alert' | 'happy' | 'sleepyLook' | 'chirp' | 'flinch' | 'breath' | 'pawLift' | 'dig' | 'sneeze' | 'pounce' | 'excited' | 'rear' | 'hop' | 'hackles' | 'growl' | 'bark' | 'jump';
-const FOX_ACTS: ReadonlySet<string> = new Set<FoxAct>(['yawn', 'shake', 'shiver', 'sniff', 'alert', 'happy', 'sleepyLook', 'pawLift', 'dig', 'sneeze', 'excited', 'growl', 'bark']);
+export type FoxAct = 'yawn' | 'shake' | 'shiver' | 'sniff' | 'alert' | 'happy' | 'sleepyLook' | 'chirp' | 'flinch' | 'breath' | 'pawLift' | 'dig' | 'sneeze' | 'pounce' | 'excited' | 'rear' | 'hop' | 'hackles' | 'growl' | 'bark' | 'stalk' | 'freeze' | 'wiggle' | 'dash' | 'snap' | 'huff' | 'jump';
+const FOX_ACTS: ReadonlySet<string> = new Set<FoxAct>(['yawn', 'shake', 'shiver', 'sniff', 'alert', 'happy', 'sleepyLook', 'pawLift', 'dig', 'sneeze', 'excited', 'growl', 'bark', 'snap', 'huff']);
 /**
  * Something that happened, for the picture and the ear: a foot set down (`step`; `splash` in a puddle), a fox's paw
  * (`paw`), a key struck (`key`: which hand landed on it, 0 left, 1 right; none for a line's last key, Enter), a fox's
@@ -170,9 +171,9 @@ export function showTwist(h: number, ls: number, both: boolean): number {
 	const toward = both ? Math.sign(cam) : ls * Math.sign(Math.round(4 * (Math.cos(h) - Math.sin(h))) / 4);
 	return toward * Math.min(0.7, Math.abs(cam));
 }
-/** Whether the robot's arm gives way to `s` (`Robot.giveWay`), rather than reaching into it (the stove, the machine). */
+/** Whether the robot's arm gives way to `s` (`Robot.giveWay`), rather than reaching into it (the stove, the machine; what it builds, which `giveWay` adds back between beats of the works). */
 export function armGivesTo(s: Solid): boolean {
-	return s.name !== 'stove' && s.name !== 'machine';
+	return s.name !== 'stove' && s.name !== 'machine' && !s.name.startsWith('works');
 }
 /** Whether the robot facing `h` is within the turns from the eye at which `act` is played (`ROBOT_ACTS` `turned`). */
 export function seenTurned(act: string, h: number): boolean {
@@ -331,6 +332,8 @@ const THORN_UNDER = 0.3;
 const THORN_LEG: readonly number[] = [-0.12, -0.11, -0.1, -0.09, -0.08, -0.07, -0.06];
 /** How far it steps in toward the paw at most, its arm short of the leg from where it stands (`Robot.thornHold`); and how short its arm must be for that (its sway and roll as it works move the leg about this much in its frame). */
 const THORN_IN = 0.15;
+/** How far in toward its barrel's middle `Sim.fault('reach')` asks for its right hand (metres). */
+const PLANT_REACH = 0.1;
 const THORN_SHORT = 0.02;
 /**
  * How far out to its own side the holding hand may be set off the leg, nearest first, where its arm has no room at
@@ -352,6 +355,19 @@ const SAME_ARM = 0.03;
 const TWIST_SLACK = Math.PI / 4;
 /** The furthest an arm found in itself is swung out of itself in one step, at the hand or the elbow (metres): under what hero-nav-check takes for a snap. */
 const ARM_BACK_STEP = 0.05;
+/** How far off the pose's hand an arm may hang, clear of everything, before it is brought back to it by its places (`Robot.giveWay`, metres). */
+const ARM_LIFT_OFF = 0.03;
+/** For how long it hangs so first (seconds): the solver brings a free arm to its pose in less. */
+const ARM_LIFT_AFTER = 0.2;
+/** How far ahead along its way back the solver is led, each step (metres, at the hand). */
+const ARM_LIFT_AHEAD = 0.04;
+/**
+ * The acts in which a hand hanging off its pose is led back to it (`ARM_LIFT_OFF`): the hands at the thorn's paw,
+ * both meant to be there, before the fox's chest, once it is taken (in `pawTake`, the bow coming, it led them to
+ * where the pose had been: hero-reach-check). Everywhere, it moved arms the solver had held back for a reason (a
+ * forearm into the feeder at the works, a hand shaking against the fox in pet: hero-collide-check).
+ */
+const LEADS = { thornPull: 1, bandageWrap: 1 } as const;
 /** How far from the robot's middle the fox stands to lick its hand, after. */
 const THORN_THANK = 1.3;
 /** Whether (x, z) is in a puddle, grown by `by` metres. */
@@ -476,7 +492,8 @@ export type Spot = { x: number; z: number; face: number };
 
 // ---------------------------------------------------------------- moving a body
 
-export type MoverCfg = { r: number; top: number; accel: number; decel: number; omega: number; alpha: number };
+/** `burst`: the most speed of a leap (a dash's bounds), where it is more than `top`, a walk's or a run's. */
+export type MoverCfg = { r: number; top: number; accel: number; decel: number; omega: number; alpha: number; burst?: number };
 const CREEP = 0.22;
 
 /** The most speed of a step backward or to the side, m/s. */
@@ -589,7 +606,7 @@ export class Mover {
 	leap(dist: number, t: number) {
 		this.halt();
 		this.leapT = t;
-		this.leapV = Math.min(dist / t, this.cfg.top);
+		this.leapV = Math.min(dist / t, this.cfg.burst ?? this.cfg.top);
 	}
 	get leaping() {
 		return this.leapT > 0;
@@ -803,6 +820,22 @@ export class Mover {
 
 // ---------------------------------------------------------------- the two of them
 
+/** The first `len` metres of a way (its points up to there, and the point there). */
+function along(way: readonly P2[], len: number): P2[] {
+	const out: P2[] = [way[0]];
+	for (let i = 1; i < way.length && len > 0; i++) {
+		const [ax, az] = way[i - 1];
+		const [bx, bz] = way[i];
+		const seg = Math.hypot(bx - ax, bz - az);
+		if (seg >= len) {
+			out.push([ax + ((bx - ax) * len) / seg, az + ((bz - az) * len) / seg]);
+			break;
+		}
+		out.push(way[i]);
+		len -= seg;
+	}
+	return out;
+}
 /** 1 inside a..b, easing over `e` at each end. */
 const span = (x: number, a: number, b: number, e = 0.2) => smooth(a, a + e, x) * (1 - smooth(b - e, b, x));
 const bump = (x: number, at: number, w: number) => Math.exp(-((x - at) ** 2) / (w * w));
@@ -815,6 +848,13 @@ const SCRATCH: M4[] = [];
  */
 const arm = (pitch: number, spread: number, bend: number, twist = 0): Reach => armPlaces({ pitch, spread, bend, twist });
 const reach = (x: number, y: number, z: number, pole: V3 = POLE): Reach => elbowAt(1, [x, y, z], pole);
+/**
+ * Its hands on its knees as it leans in to peer at the kettle (`kettlePeer`; the left, as `kettleLid` begins). At the
+ * kettle's spot the stove is ahead and to its right (`SPOTS.kettle` turns it to show its face), and the arm does not
+ * give way to the stove (`armGivesTo`): 0.36 ahead the right hand went 8 cm into it; 0.2 ahead, at full lean, each
+ * part of the arm is 6.9 cm clear of it and 6.8 cm clear of its own barrel and head.
+ */
+const PEER_HANDS = reach(0.2, 0.3, 0.45);
 const mixArm = (a: Reach, b: Reach, k: number): Reach => ({ hand: lerp3(a.hand, b.hand, k), elbow: lerp3(a.elbow, b.elbow, k) });
 const IDENT = translate(0, 0, 0);
 
@@ -1233,7 +1273,7 @@ export const ROBOT_ACTS: Record<string, { dur: number; hands: 'lead' | 'right' |
 	gaugeTap: { dur: 1.5, hands: 'lead', spot: 'gauge' },
 	ack: { dur: 1, hands: 'none' },
 	nod: { dur: 0.8, hands: 'none' },
-	kettlePeer: { dur: 1.6, hands: 'none' },
+	kettlePeer: { dur: 1.6, hands: 'none', spot: 'kettle' },
 	kettleLid: { dur: 2.6, hands: 'right', spot: 'kettle' },
 	peer: { dur: 2.4, hands: 'none' },
 	lookUp: { dur: 2.6, hands: 'lead' },
@@ -1276,6 +1316,8 @@ export const ROBOT_ACTS: Record<string, { dur: number; hands: 'lead' | 'right' |
 	bandageWrap: { dur: THORN.wrap.dur, hands: 'lead', turned: [-135, 135] },
 	pawLet: { dur: 0.9, hands: 'lead', turned: [-135, 135] },
 	handLow: { dur: 3, hands: 'lead', turned: [-135, 135] },
+	// What it builds (projects.ts): the scrap heap rummaged, a part picked up and laid down, fitted, tapped, bolted.
+	...WORKS_ACTS,
 };
 /**
  * A quiet spell (`Robot.spellPart`): at least `gap` seconds after the last, then `odds` a chance each time
@@ -1460,6 +1502,14 @@ export class Robot extends Walker {
 				yield;
 				continue;
 			}
+			// (So with a part of what it builds: it takes it to its place and lays it down, projects.ts. Back here, no beat
+			// of it is under way: one the story or a scene cut short is over.)
+			sim.works.busy = false;
+			if (sim.works.held >= 0) {
+				yield* worksCarry(this);
+				yield;
+				continue;
+			}
 			if (sim.story.phase !== 'none' && !sim.story.robotDone) {
 				yield* this.storyPart();
 				yield;
@@ -1478,6 +1528,13 @@ export class Robot extends Walker {
 			yield* this.rise();
 			if (sim.raining && this.sheltering) {
 				yield* this.shelterPart();
+				yield;
+				continue;
+			}
+			// A beat of what it builds, when one is due and the day has room for it (projects.ts).
+			const work = worksBeat(this);
+			if (work) {
+				yield* work;
 				yield;
 				continue;
 			}
@@ -1598,7 +1655,7 @@ export class Robot extends Walker {
 	 * (`palmAt`), and then likely. One asked for (`still@second`, `palm@second`) at the first moment it may. Its
 	 * length is chosen now, and the whole of it ends before the gathering (cut short to fit).
 	 */
-	spellWanted(): { kind: 'still' | 'palm'; dur: number; to: { x: number; z: number } | null } | null {
+	spellWanted(palmOnly = false): { kind: 'still' | 'palm'; dur: number; to: { x: number; z: number } | null } | null {
 		const sim = this.sim;
 		const asked = sim.spellAsked && sim.spellAsked.at <= sim.time ? sim.spellAsked.kind : null;
 		if (this.spellNo(0)) return null;
@@ -1612,7 +1669,10 @@ export class Robot extends Walker {
 		const palmMay = asked ? asked === 'palm' : !this.palmGap();
 		const spot = fits.palm && palmMay ? this.palmAt(left) : null;
 		const palm = typeof spot === 'object' ? spot : null;
-		let kind: 'still' | 'palm' | null = asked;
+		// (`palmOnly`: the crumb or nothing, and no draw spent on a still spell, `Sim.direct` asking while a beat of the
+		// works is due.)
+		if (palmOnly && !palm) return null;
+		let kind: 'still' | 'palm' | null = palmOnly ? 'palm' : asked;
 		if (!kind) {
 			// (The moments the tit could come are few, so in each the crumb is held out. Else a still spell, past the
 			// gap after any: its own draws, `Sim.spellR`, so asking twice a second leaves the robot's other chances as
@@ -1887,6 +1947,12 @@ export class Robot extends Walker {
 		if (!this.down) {
 			const s = SPOTS.firebox;
 			const at = Math.hypot(this.mover.x - s.x, this.mover.z - s.z) < 0.1;
+			// (Kept up by a story till the night is all but over, it waits for the light where it is: no walk to its
+			// night place, nod and power-down that would end in the morning. Its walk about 0.6 m/s, with the turns.)
+			if (!at && DAWN - sim.d < Math.hypot(this.mover.x - s.x, this.mover.z - s.z) / 0.6 + 4.5) {
+				while (sim.isNight) yield;
+				return;
+			}
 			if (!at && this.open(s)) yield* this.goTo(s.x, s.z, s.face, 0.5);
 			if (!sim.isNight) return;
 			yield* this.play('nod', 0.8);
@@ -1898,8 +1964,8 @@ export class Robot extends Walker {
 		while (sim.isNight) yield;
 		yield* this.rise();
 		yield* this.play('stretch', 1.5);
-		// First thing: how did the pressure hold overnight?
-		if (!sim.raining && sim.story.phase === 'none' && this.r() < 0.75) {
+		// First thing: how did the pressure hold overnight? (Unless a beat of what it builds wants the morning.)
+		if (!sim.raining && sim.story.phase === 'none' && this.r() < 0.75 && !worksDue(sim)) {
 			this.last = 'gauge';
 			yield* this.errand('gauge');
 		}
@@ -2547,6 +2613,7 @@ export class Robot extends Walker {
 		});
 		this.pose = this.makePose(dt);
 		this.carryKettle(dt);
+		worksHeld(this, this.boneBuf);
 		this.placeCrumb();
 	}
 	/**
@@ -2680,7 +2747,8 @@ export class Robot extends Walker {
 			// hides one hand from anywhere behind it. Standing, it turns on the spot until it is no further round than its
 			// barrel's own turn (`show`) can bring the rest of the way.
 			const e = turnTo(m.h, -Math.PI / 4);
-			if (ROBOT_ACTS[a]?.hands === 'both' && m.still && Math.abs(e) > TURN_TO_SHOW) m.turn(m.h + e - Math.sign(e) * TURN_TO_SHOW);
+			// (Not the works' acts, projects.ts: they face the part they handle.)
+			if (ROBOT_ACTS[a]?.hands === 'both' && !(a in WORKS_ACTS) && m.still && Math.abs(e) > TURN_TO_SHOW) m.turn(m.h + e - Math.sign(e) * TURN_TO_SHOW);
 		}
 		const ls = this.leadR ? 1 : -1;
 		// An act done with the hands is done a little toward the eye, so that a hand is not acted behind the head or the
@@ -3130,8 +3198,8 @@ export class Robot extends Walker {
 				lean += 0.24 * k;
 				hp += -0.36 * k;
 				hr += 0.14 * Math.sin(at * 2.4) * k;
-				aL = mixArm(aL, reach(0.36, 0.3, 0.45), k);
-				aR = mixArm(aR, reach(0.36, 0.3, 0.45), k);
+				aL = mixArm(aL, PEER_HANDS, k);
+				aR = mixArm(aR, PEER_HANDS, k);
 				lookFree = 0;
 				break;
 			}
@@ -3145,7 +3213,7 @@ export class Robot extends Walker {
 				const back = bump(at, 0.95, 0.22);
 				lean += 0.36 - 0.2 * back;
 				hp += -0.3 + 0.34 * back;
-				aL = mixArm(aL, mixArm(reach(0.36, 0.3, 0.45), reach(0.3, 0.66, 0.5), back), clamp(out + back));
+				aL = mixArm(aL, mixArm(PEER_HANDS, reach(0.3, 0.66, 0.5), back), clamp(out + back));
 				// The right hand goes to the knob itself, wherever the lean has put the shoulder, and lifts the lid with it.
 				// (Kept in front of the right shoulder: played anywhere but at the stove, or before the robot has come
 				// round to it, the knob may be behind it, and a hand sent there goes through its own barrel.)
@@ -3370,6 +3438,18 @@ export class Robot extends Walker {
 				break;
 			}
 		}
+		// What it builds (projects.ts): a part in its hands, or an act of the works.
+		const works = worksArms(this, a, at, this.actDur);
+		if (works) {
+			if (works.L) aL = mixArm(aL, works.L, works.k);
+			if (works.R) aR = mixArm(aR, works.R, works.k);
+			lean += works.lean;
+			squat += works.squat;
+			if (works.look) {
+				lookAt(works.look, 0.85);
+				lookFree = 0;
+			}
+		}
 		// A press during a scene: its head turns out to the one pressing, a tilt, eyes up; the scene goes on.
 		if (this.inScene && t - sim.scene.poked[1] < 1.8) {
 			const k = span(t - sim.scene.poked[1], 0, 1.8, 0.4);
@@ -3452,6 +3532,11 @@ export class Robot extends Walker {
 	}
 	/** Its elbows, forearms and hands as of its last pose, as balls. */
 	limbs: Ball[] = [];
+	/**
+	 * Its arms as its act asked for them in its last pose (left, right; in the world, its body where its lean was let
+	 * go to): where `limbs` would have them had nothing given way. hero-reach-check holds the drawn hands to them.
+	 */
+	asked: Reach[] = [];
 	/** Its barrel where its lean and sway have it, as balls. */
 	barrel: Ball[] = [];
 	/** Its wind-up key as of its last pose, as a ball (`KEY_BALL`). */
@@ -3462,6 +3547,9 @@ export class Robot extends Walker {
 	private readonly arms = [new Give([0.001, 0.001, 0.001, 0.001], 0.04), new Give([0.001, 0.001, 0.001, 0.001], 0.04)];
 	/** How far each hand is carried up before its chest, 0 to 1 (no room for it at its side). */
 	private readonly carry = [0, 0];
+	/** For how long each hand has hung off its pose (seconds), and whether it is being brought back to it (`ARM_LIFT_OFF`). */
+	private readonly hungFor = [0, 0];
+	private readonly lifting = [false, false];
 	/** The two arms' solvers, for the check's trace. */
 	get armGives(): readonly Give[] {
 		return this.arms;
@@ -3504,7 +3592,9 @@ export class Robot extends Walker {
 		const headIn = robotHead(pose, IDENT);
 		const fox = !alone && Math.hypot(f.mover.x - m.x, f.mover.z - m.z) < 1.9;
 		const around: Around = {
-			solids: near.filter(armGivesTo),
+			// (What it builds too, but at a beat of the works, whose hands are on it: turning away after one, a hand
+			// blending out of it is not swept through the post, projects.ts.)
+			solids: near.filter((s) => armGivesTo(s) || (s.name.startsWith('works') && !(this.act in WORKS_ACTS) && !this.sim.works.busy)),
 			// (The fox as it was a step ago: taken a little big, for where it has got to since.)
 			balls: fox ? f.balls.concat(f.tailBalls).map((b) => ({ p: b.p, r: b.r + 0.02 })) : [],
 			posts: [],
@@ -3527,7 +3617,13 @@ export class Robot extends Walker {
 			// (A key's tap is quick and small: it is added after the springs, which would swallow it, and before the arm
 			// is put clear of itself, as a place: a hand dropped onto the key, not a wrist curled into the barrel.)
 			const w = want[i];
-			let posed = solve(mine(taps[i] ? { hand: [w.hand[0] + 0.012 * taps[i], w.hand[1] - 0.045 * taps[i], w.hand[2]], elbow: w.elbow } : w));
+			let asked = mine(taps[i] ? { hand: [w.hand[0] + 0.012 * taps[i], w.hand[1] - 0.045 * taps[i], w.hand[2]], elbow: w.elbow } : w);
+			if (i && this.sim.plant.reach) {
+				const k = Math.max(0, 1 - PLANT_REACH / (Math.hypot(asked.hand[0], asked.hand[2]) || 1));
+				asked = { hand: [asked.hand[0] * k, asked.hand[1], asked.hand[2] * k], elbow: asked.elbow };
+			}
+			this.asked[i] = { hand: xform(body, asked.hand), elbow: xform(body, asked.elbow) };
+			let posed = solve(asked);
 			if (!alone) {
 				// An arm hanging at its side needs the width of a hand between its barrel and whatever it passes. Where
 				// there is not that (walking in along the desk's front), it carries the hand up before its chest, clear of
@@ -3608,6 +3704,41 @@ export class Robot extends Walker {
 					const off = (a: number, b: number) => Math.abs(Math.atan2(Math.sin(a - b), Math.cos(a - b)));
 					if (Math.max(off(w.pitch, g[0]), Math.abs(w.spread - g[1]), off(w.twist, g[3])) > TWIN_OFF) give.ang = [w.pitch, w.spread, w.bend, w.twist];
 				}
+				// At the thorn's paw (`LEADS`), an arm the solver leaves hanging off its pose, clear of everything, for
+				// `ARM_LIFT_AFTER`: it eases back by its angles, and their way may run up into its barrel's shoulder, whose push
+				// then holds it under it (both hands 0.2 m low for good once the bow had come). So it is led back by its places:
+				// each step the solver goes toward a place `ARM_LIFT_AHEAD` along the way to the pose, the elbow swung round the
+				// barrel where the way runs into it (`armClear`), clear of the world and of itself (`Give.take`), and gives way as
+				// ever on its way there; till it is near the pose, or no such place is clear.
+				const lead = ((): number[] | null => {
+					if (unclear || !give.ang || !(this.act in LEADS)) {
+						this.hungFor[i] = 0;
+						this.lifting[i] = false;
+						return null;
+					}
+					const g = give.ang;
+					const had = robotArm(IDENT, side, { pitch: g[0], spread: g[1], bend: g[2], twist: g[3] });
+					const got: Reach = { hand: had.hand, elbow: [had.fore[12], had.fore[13], had.fore[14]] };
+					const to = posed.reach;
+					const off = Math.hypot(got.hand[0] - to.hand[0], got.hand[1] - to.hand[1], got.hand[2] - to.hand[2]);
+					this.hungFor[i] = off > ARM_LIFT_OFF ? this.hungFor[i] + dt : 0;
+					const was = this.lifting[i];
+					this.lifting[i] = false;
+					if (!(was ? off > ARM_LIFT_OFF / 2 : this.hungFor[i] >= ARM_LIFT_AFTER) || armRoom(side, got, headIn, others) < -0.002) return null;
+					const k = Math.min(1, ARM_LIFT_AHEAD / off);
+					for (const by of [k, k / 2]) {
+						const c = armClear(side, mixArm(got, to, by), headIn, others).reach;
+						const step = Math.max(Math.hypot(c.hand[0] - got.hand[0], c.hand[1] - got.hand[1], c.hand[2] - got.hand[2]), Math.hypot(c.elbow[0] - got.elbow[0], c.elbow[1] - got.elbow[1], c.elbow[2] - got.elbow[2]));
+						if (Math.hypot(c.hand[0] - to.hand[0], c.hand[1] - to.hand[1], c.hand[2] - to.hand[2]) > off - 0.001 || step > ARM_BACK_STEP || armRoom(side, c, headIn, others) < 0) continue;
+						const ca = armAngles(side, c, arm);
+						const ang = [ca.pitch, ca.spread, ca.bend, ca.twist];
+						if (at(ang).some((p, j) => out(p, j, 0))) continue;
+						this.lifting[i] = true;
+						return ang;
+					}
+					return null;
+				})();
+				if (lead) give.take(lead, 2);
 				const a = give.fit(start, [-1.2, -0.2, 0, -20], [2.8, 1.6, 2.6, 20], at, out, around.solids.length > 0 || fox, shift);
 				if (a) {
 					arm.pitch = a[0];
@@ -4661,6 +4792,11 @@ export class Fox extends Walker {
 	/** When it last went after a bird perched out of reach (`birdPart`), and which bird. */
 	private birdLast = -1e9;
 	private birdAt: 0 | 1 = 0;
+	/** When it last stalked a bird on the ground (`stalkPart`), and whether it is at it now. */
+	private stalkLast = -1e9;
+	stalkOn = false;
+	/** How long its leap in the air lasts (the paws' swing in it): a pounce's, or a dash's bound. */
+	private airDur: number = POUNCE.air;
 	private effort = 0;
 	private breathT = 0;
 	private flick = 0;
@@ -4678,7 +4814,7 @@ export class Fox extends Walker {
 
 	/** Made at `at`, as `posture` has it (`Sim`'s `Starts`): its first poses made there (`placing`). */
 	constructor(sim: Sim, at: Spot, posture: Posture) {
-		super(sim, { r: FX.radius, top: 2.2, accel: 3.2, decel: 4.5, omega: 4.6, alpha: 26 }, at, FX.feet, 23);
+		super(sim, { r: FX.radius, top: 2.2, accel: 3.2, decel: 4.5, omega: 4.6, alpha: 26, burst: STALK.burst }, at, FX.feet, 23);
 		this.posture = posture;
 		this.lagH = [at.face, at.face, at.face];
 		this.pose = this.makePose(DT);
@@ -4737,6 +4873,7 @@ export class Fox extends Walker {
 		else {
 			// (Called away from a bird (a press, a poke, the rain): the robot it held still is let go.)
 			if (this.sim.birdHold > this.sim.time) this.sim.birdHold = -1;
+			this.stalkOn = false;
 			// (Called away with its paw in the robot's hands: it keeps still, the paw held out and its head down out of the
 			// way, while the robot lets go and rises (`Robot.interrupt`); only then up.)
 			if (this.act === 'pawOut' && this.averted > 0.1) {
@@ -4893,7 +5030,7 @@ export class Fox extends Walker {
 	}
 	/** After a bird (`birdPart`): the robot's quiet spells keep off while it is. */
 	get stalking(): boolean {
-		return this.sim.birdHold > this.sim.time;
+		return this.sim.birdHold > this.sim.time || this.stalkOn;
 	}
 
 	/** Sits and looks about for `sec` seconds: at the robot, at what flies, at the pointer; a yawn, an ear turned. */
@@ -5118,6 +5255,208 @@ export class Fox extends Walker {
 		}
 		this.rest();
 	}
+	/**
+	 * A bird on the ground to stalk now (birds.ts `groundBirds`)? (`Sim.direct` asks twice a second, as for a scene.)
+	 * By day, the fox free and awake, no scene, the robot in no quiet spell, `STALK.room` seconds before the story at least; the
+	 * nearest bird `STALK.far` metres off at most and outside the distance it would go at with its head up. Now and then
+	 * (`STALK.gap`, `STALK.odds`); one asked for (`stalk@second`) at the first bird on the ground. Which, or null.
+	 */
+	stalkWanted(): { i: 0 | 1 } | null {
+		const sim = this.sim;
+		const asked = sim.stalkAsked <= sim.time;
+		if (sim.untilGather < STALK.room || sim.isNight || sim.storm || sim.robotSpell || sim.scene.name || !this.calm || this.inScene || !this.awake || this.asleep || this.roaming || this.airborne) return null;
+		// (Its own draws, `Sim.stalkR`: asking twice a second leaves the fox's other chances as they were.)
+		if (!asked && (sim.time - this.stalkLast < STALK.gap || sim.stalkR() > STALK.odds)) return null;
+		const m = this.mover;
+		const near = groundBirds(sim.time, sim.wx.wetAt, sim.birdMoves)
+			.map((g) => ({ i: g.i, d: Math.hypot(g.x - m.x, g.z - m.z) }))
+			.filter(({ i, d }) => d > birdFid(i, 1) + 0.1 && (asked || d < STALK.far))
+			.sort((a, b) => a.d - b.d)[0];
+		return near ? { i: near.i ? 1 : 0 } : null;
+	}
+	/**
+	 * The stalk of a bird on the ground (`STALK`): round to it and down low; creeping while its head is down, frozen
+	 * mid-step while it is up; at the edge of where it would go, the haunches wiggling, then the dash, bounds straight at
+	 * where it was. The bird goes (the Sim flushes it, `Sim.stepBirds`); still near, it snaps and swipes up after it;
+	 * then a skid, a look up after it, and a huff, or it sits staring up while the bird scolds. A bird that looks up
+	 * while it is too near goes early (sometimes the fox dashes after it all the same, too late); one that goes about
+	 * its own business leaves it stood looking.
+	 */
+	*stalkPart({ i }: { i: 0 | 1 }): Run {
+		const sim = this.sim;
+		const m = this.mover;
+		this.stalkLast = sim.time;
+		sim.stalkAsked = Infinity;
+		this.count('stalk');
+		this.stalkOn = true;
+		this.low = true;
+		this.birdAt = i;
+		const bird = () => groundBirds(sim.time, sim.wx.wetAt, sim.birdMoves).find((g) => g.i === i) ?? null;
+		const flushed = () => sim.birdMoves.some((mv) => mv.bird === i && mv.kind === 'flush' && mv.at > sim.time - 0.6);
+		yield* this.rise();
+		let b = bird();
+		if (!b) return void (this.stalkOn = false);
+		yield* this.turnTo(headingOf(b.x - m.x, b.z - m.z));
+		this.voice('stalk', 1);
+		this.hold('stalk');
+		let frozen = false;
+		let how: 'gone' | 'early' | 'dash' = 'gone';
+		// (How near it means to get before the dash, as a share of where the bird would go at a fox stood up: right in,
+		// low as it is, or only part of the way.)
+		// Right in, it waits just outside where the bird would go with its head up, and goes the moment it is down.
+		const close = this.r() < STALK.inOdds;
+		const near = close ? STALK.low : STALK.low + (1 - STALK.low) * (0.4 + 0.6 * this.r());
+		let aim: P2 = [b.x, b.z];
+		const until = sim.time + 30;
+		// (A hop or a flutter takes it off the ground a moment: gone is off it for longer.)
+		let lost = -1;
+		for (;;) {
+			b = bird();
+			if (!b) {
+				if (flushed()) {
+					how = 'early';
+					break;
+				}
+				if (lost < 0) lost = sim.time;
+				if (sim.time - lost > 1) break;
+				m.halt();
+				yield;
+				continue;
+			}
+			lost = -1;
+			aim = [b.x, b.z];
+			const d = Math.hypot(b.x - m.x, b.z - m.z);
+			// (It goes from just outside where the bird would go as it is now: nearer while its head is down.)
+			const stop = birdFid(i, close ? 1 : b.headUp) * near + STALK.margin;
+			const there = d < stop + 0.03;
+			if (there && (!close || b.headUp < STALK.freezeAt)) {
+				how = 'dash';
+				break;
+			}
+			if (sim.time > until || sim.untilGather < 4 || m.blocked > 1) break;
+			// (Frozen while its head is up and the fox is in its sight, or there and waiting for its head to go down;
+			// behind it, the creep goes on.)
+			if (there || (b.headUp > STALK.freezeAt && Math.abs(turnTo(b.heading, headingOf(m.x - b.x, m.z - b.z))) < STALK.view)) {
+				if (!frozen) {
+					// (Stock still at once, the paw that was coming forward held up where it was.)
+					frozen = true;
+					m.halt();
+					const ft = this.stepper.feet;
+					this.freezePaw = ft[0].swing >= ft[1].swing ? 0 : 1;
+					this.voice('freeze', 0.5);
+					this.hold('freeze');
+				}
+			} else {
+				if (frozen) {
+					frozen = false;
+					this.hold('stalk');
+				}
+				// (Half a metre at a time along its way to it (round what is between), to where it would stop.)
+				if (!m.path || sim.tick % 15 === 0) {
+					const way = this.plan(b.x, b.z, true) ?? this.plan(b.x, b.z, false);
+					if (!way) break;
+					const part = along(way, Math.min(0.5, d - stop));
+					if (part.length > 1) m.go(part, null, STALK.creep);
+				}
+			}
+			yield;
+		}
+		m.halt();
+		if (how === 'dash') {
+			yield* this.turnTo(this.legTo(aim, STALK.bound));
+			const [lo, hi] = close ? STALK.wiggleIn : STALK.wiggle;
+			const wig = lo + (hi - lo) * this.r();
+			this.voice('wiggle', wig);
+			yield* this.play('wiggle', wig);
+			const now = bird();
+			if (now) aim = [now.x, now.z];
+			if (!(yield* this.dash(aim, Infinity))) return;
+		} else if (how === 'early' && this.r() < 0.5 && !(yield* this.dash(aim, 2 * STALK.bound))) return;
+		if (how !== 'gone') {
+			if (this.inReach(i)) yield* this.play('snap', STALK.snap);
+			yield* this.play('skid', STALK.skid);
+		}
+		// (Then a look up after it, and a huff or a sit and stare: as long as the story leaves it.)
+		if (sim.untilGather > 3) yield* this.play('hopeful', 1 + 0.6 * this.r());
+		if (sim.untilGather < 2) {
+			// (Nothing more: the story's gathering comes for it.)
+		} else if (this.r() < 0.55) yield* this.play('huff', STALK.huff);
+		else if (sim.untilGather > 8) {
+			yield* this.settle('sit');
+			this.hold('gazeUp');
+			yield* this.wait(2.5 + 2 * this.r());
+		}
+		this.stalkOn = false;
+		this.rest();
+	}
+	/**
+	 * How far off a bird on the ground sees it, as a share of its flight distance (`Sim.stepBirds`): `STALK.low` while
+	 * it stalks low (creeping, frozen, the wiggle), else 1 (the dash is seen at once).
+	 */
+	get seen(): number {
+		return this.stalkOn && this.low ? STALK.low : 1;
+	}
+	/** Low and stalking (`seen`): from the stalk's start to its dash's first bound. */
+	private low = false;
+	/** The heading of the first `len` metres of its way to `to` (round what is between; straight, if there is none). */
+	private legTo(to: P2, len: number): number {
+		const m = this.mover;
+		const way = this.plan(to[0], to[1], true) ?? this.plan(to[0], to[1], false);
+		const p = way ? along(way, len) : [];
+		const q = p.length > 1 ? p[p.length - 1] : to;
+		return headingOf(q[0] - m.x, q[1] - m.z);
+	}
+	/** Bird `i`'s head within `STALK.snapReach` of the fox's (low and a little ahead, as it dashes): one to snap at. */
+	private inReach(i: 0 | 1): boolean {
+		const m = this.mover;
+		const q = this.sim.birdHead(i);
+		return Math.hypot(q[0] - (m.x + Math.cos(m.h) * 0.4), q[1] - 0.35, q[2] - (m.z - Math.sin(m.h) * 0.4)) < STALK.snapReach;
+	}
+	/** The fore paw it froze with held up (`freeze`): 0 or 1, the one that was swinging. */
+	private freezePaw = 0;
+	/**
+	 * The dash at a bird: bounds straight at `to` (`STALK.bound` each, told `dash` at each), at most `most` metres, a
+	 * quarter metre short of it, while there is room (`roomToPounce`). False if something called it away in the air: it
+	 * has gone to that instead, and the caller stops.
+	 */
+	private *dash(to: P2, most: number): Run<boolean> {
+		const m = this.mover;
+		yield* this.turnTo(this.legTo(to, STALK.bound));
+		let left = Math.min(most, Math.hypot(to[0] - m.x, to[1] - m.z) - 0.25);
+		this.hold('dash');
+		this.airDur = STALK.boundAir;
+		while (left > 0.1) {
+			const jump = Math.min(STALK.bound, left);
+			// (Each bound along its way to it, round what is between: a bend of a bound's turn at most.)
+			const h = this.legTo(to, jump);
+			if (Math.abs(turnTo(m.h, h)) > STALK.bend) break;
+			m.h = h;
+			if (!this.roomToPounce(dirOf(m.h), jump)) break;
+			this.low = false;
+			this.voice('dash', STALK.boundAir);
+			this.actT = 0;
+			m.leap(jump, STALK.boundAir);
+			this.airborne = true;
+			while (m.leaping) yield;
+			this.airborne = false;
+			this.stepper.feet.forEach((ft) => {
+				ft.planted = true;
+				ft.y = 0;
+				ft.swing = 0;
+			});
+			left -= jump;
+			// (Up and going within reach of it: it stops for the snap.)
+			if (this.inReach(this.birdAt) && this.sim.birdHead(this.birdAt)[1] > 0.25) left = 0;
+			if (this.waiting) {
+				const w = this.waiting;
+				this.waiting = null;
+				this.stalkOn = false;
+				super.interrupt(w.first);
+				return false;
+			}
+		}
+		return true;
+	}
 	/** Noses about: a few places, a sniff at each. */
 	*sniffAbout(n: number): Run {
 		this.count('sniff');
@@ -5150,6 +5489,10 @@ export class Fox extends Walker {
 	 */
 	get roaming(): boolean {
 		return this.findsAhead || this.mover.level !== 0 || (this.upAt > this.downAt && this.sim.time - this.upAt < 60 && !this.inScene);
+	}
+	/** Out on the machine (`roofOuting`), from setting out till down again (90 s at most, whatever cut it short): projects.ts starts nothing meanwhile. */
+	get outing(): boolean {
+		return this.upAt > this.downAt && this.sim.time - this.upAt < 90;
 	}
 	/** Out exploring the meadow with a find still ahead (`roaming` counts the machine's top too). */
 	private get findsAhead(): boolean {
@@ -5507,6 +5850,7 @@ export class Fox extends Walker {
 		yield* this.play('crouch', 0.75);
 		this.voice('pounce', POUNCE.air);
 		this.hold('leap', POUNCE.air + 0.02);
+		this.airDur = POUNCE.air;
 		this.mover.leap(jump, POUNCE.air);
 		scare();
 		this.airborne = true;
@@ -5843,7 +6187,7 @@ export class Fox extends Walker {
 				}
 		} else if (this.airborne) {
 			// In the air: the paws go with the body, fore reaching, hind trailing.
-			const u = clamp(this.actT / 0.4);
+			const u = clamp(this.actT / this.airDur);
 			const reach = Math.sin(Math.PI * u);
 			this.stepper.feet.forEach((f, i) => {
 				const hm = FX.feet[i];
@@ -6973,6 +7317,102 @@ export class Fox extends Walker {
 				lookFree = 0;
 				break;
 			}
+			case 'stalk':
+			case 'freeze': {
+				// Stalking a bird on the ground (`stalkPart`): low on bent legs, the head level and thrust at it, ears
+				// forward; the tail low and straight but for its tip twitching. Frozen: stock still mid-step, the fore paw
+				// that was coming forward held up, not a twitch.
+				const fz = a === 'freeze';
+				const k = smooth(0, 0.35, at);
+				hunker = 0.5 * k;
+				bow = 0.15 * k;
+				toward(sim.birdHead(this.birdAt), k);
+				hp = lerp(hp, -0.05, 0.5 * k);
+				neck = lerp(neck, 0.3, k);
+				earBack = 0;
+				earTurn = [0, 0];
+				tu = [lerp(tu[0], -0.02, k), 0, 0.03];
+				ty = [0, 0, fz ? 0 : 0.35 * Math.sin(at * 11) * Math.max(0, Math.sin(at * 1.7))];
+				wag = 0;
+				if (fz && standing) {
+					const lift = smooth(0, 0.15, at);
+					const i = this.freezePaw;
+					paws = feet.map((f, j) => (j === i ? { ...f, x: f.x - Math.cos(m.h) * 0.03 * lift, z: f.z + Math.sin(m.h) * 0.03 * lift, y: f.y + 0.05 * lift, planted: false } : f));
+				}
+				lookFree = 0;
+				break;
+			}
+			case 'wiggle': {
+				// Before the dash: the haunches up and wiggling side to side, the chest low, the head level and still on
+				// it; the tail low and twitching.
+				const k = smooth(0, 0.25, at);
+				bow = 0.6 * k;
+				hunker = 0.35 * k;
+				bend += 0.12 * Math.sin(at * 22) * smooth(0.15, 0.4, at);
+				toward(sim.birdHead(this.birdAt), 1);
+				neck = lerp(neck, 0.2, k);
+				earBack = 0;
+				earTurn = [0, 0];
+				tu = [0.02, 0.02, 0.05];
+				ty = [0.2 * Math.sin(at * 22), 0.1 * Math.sin(at * 22 - 1), 0.3 * Math.sin(at * 13)];
+				wag = 0;
+				lookFree = 0;
+				break;
+			}
+			case 'dash': {
+				// Bounding at it: up and stretched out in the air, gathered as it comes down; ears back, the tail out behind.
+				const v = clamp(at / this.airDur);
+				rise = 0.1 * Math.sin(Math.PI * v);
+				bow = -0.35 * Math.sin(Math.PI * v) + 0.2 * smooth(0.7, 1, v);
+				toward(sim.birdHead(this.birdAt), 1);
+				neck = 0.45;
+				earBack = 0.5;
+				tu = [0.25, 0.1, 0.05];
+				ty = [0, 0, 0];
+				wag = 0;
+				lookFree = 0;
+				break;
+			}
+			case 'snap': {
+				// At it as it goes up: the jaws snapped up after it and a fore paw swiped, half up off the ground.
+				const up = Math.sin(Math.PI * clamp(at / this.actDur));
+				rear = 0.35 * up;
+				paw = at * REAR.batHz;
+				upTo(sim.birdHead(this.birdAt), 1);
+				hp += 0.25 * up;
+				neck = 1;
+				jaw = 0.5 * Math.max(0, Math.sin(Math.PI * clamp(at / 0.25)));
+				earBack = 0;
+				earTurn = [0, 0];
+				tu = [0.3, 0.15, 0.1];
+				wag = 0;
+				lookFree = 0;
+				break;
+			}
+			case 'skid': {
+				// Pulled up: braced back on its fore legs, the head coming up after it.
+				const k = 1 - smooth(0.2, this.actDur, at);
+				bow = -0.3 * k;
+				hunker = 0.3 * k;
+				upTo(sim.birdHead(this.birdAt), smooth(0, 0.3, at));
+				neck = lerp(neck, 0.9, smooth(0, 0.3, at));
+				earBack = 0.2 * k;
+				tu = [0.35, 0.2, 0.1];
+				lookFree = 0;
+				break;
+			}
+			case 'huff': {
+				// A huff: a short snort and a shake of the head, ears back a moment, the tail flicked down.
+				const k = span(at, 0, this.actDur, 0.15);
+				hp += -0.15 * k;
+				hr += 0.25 * Math.sin(at * 20) * (1 - smooth(0.1, this.actDur, at)) * k;
+				jaw = 0.08 * Math.sin(Math.PI * clamp(at / 0.2));
+				earBack = 0.45 * k;
+				tu = [lerp(tu[0], 0.05, k), 0.05, 0];
+				wag = 0;
+				lookFree = 1 - k;
+				break;
+			}
 			case 'crouch': {
 				// The wind-up: chest low, haunches up and wriggling, eyes on it.
 				const k = smooth(0, 0.3, at);
@@ -7478,12 +7918,14 @@ const VISITOR_REACH = 1.15;
  * (scripts/hero-timeline.ts and hero-shot.ts `--scene`.)
  */
 /** What `--scene` may ask for: a scene, the fox after a bird or up the machine, or one of the robot's quiet spells. */
-export type AskedName = SceneName | 'bird' | 'roof' | 'still' | 'palm';
-export function askedScenes(text: string): { name: AskedName; at: number }[] {
+export type AskedName = SceneName | 'bird' | 'roof' | 'still' | 'palm' | 'stalk' | 'forage';
+export function askedScenes(text: string): { name: AskedName | WorksAsk; at: number }[] {
 	return text.split(',').filter((t) => t.trim()).map((t) => {
 		const [, name, at] = /^\s*([A-Za-z]+)@([0-9.]+)\s*$/.exec(t) ?? [];
 		if (!name) throw new Error(`--scene: "${t}" is not name@second`);
-		const others = ['bird', 'roof', 'still', 'palm'];
+		// (The robot's works: projects.ts `WORKS_ASK`.)
+		if (name === WORKS_ASK) return { name, at: Number(at) };
+		const others = ['bird', 'roof', 'still', 'palm', 'stalk', 'forage'];
 		if (!others.includes(name) && !SCENE_NAMES.includes(name as SceneName)) throw new Error(`--scene: no scene is named ${name}: ${[...SCENE_NAMES, ...others].join(', ')}`);
 		return { name: name as AskedName, at: Number(at) };
 	});
@@ -7575,9 +8017,10 @@ export class Sim {
 	/**
 	 * Faults put in on purpose, for the nav check to find: the tail ignores solids; routes and facings are a circle's;
 	 * the robot's arms are not kept out of its own body (and its stretch is the old one, hands straight up); the
-	 * bodies as drawn (`hull`) put out (scripts/hero-collide-check.ts).
+	 * bodies as drawn (`hull`) put out (scripts/hero-collide-check.ts); its right hand asked for `PLANT_REACH` in
+	 * toward its barrel's middle, a target put in the wrong place (`reach`: scripts/hero-reach-check.ts).
 	 */
-	plant = { tail: false, narrow: false, self: false, hull: false };
+	plant = { tail: false, narrow: false, self: false, hull: false, reach: false };
 	/**
 	 * Both bodies as drawn (hull.ts), with the world's solids: where a part of either is, what it touches, where a
 	 * crumb may perch on it. Each is posed in it as soon as it has moved in a step (the robot first, then the fox).
@@ -7786,7 +8229,7 @@ export class Sim {
 	/** A hand of the robot's on the fox (0 left, 1 right), and the fox's parts it rests on: kept out of each other's way-giving. */
 	touch: { hand: 0 | 1; on: readonly string[] } | null = null;
 	/** Scenes asked for at a second (scripts' `--scene name@second`): started then, whatever the dice say. */
-	asked: { name: AskedName; at: number }[] = [];
+	asked: { name: AskedName | WorksAsk; at: number }[] = [];
 	/** The day (counted from the first dawn) of the last day scene and which it was, of the last night scene, and of the morning after a night asleep together. */
 	sceneDay = { day: -1, last: null as SceneName | null, night: -1, slept: -1 };
 	private r: Rng;
@@ -7833,6 +8276,8 @@ export class Sim {
 	}
 	/** A rehearsal is on: no fire story starts meanwhile. */
 	rehearsing = false;
+	/** What the robot builds, and how far it has got (projects.ts). */
+	works: Works = newWorks();
 	/**
 	 * Puts the robot through acts of its own, for a still of one (scripts/hero-shot.ts `--rehearse`) and for the
 	 * check's sweep of every act after every other (scripts/hero-nav-check.ts): it walks to each part's place, turns
@@ -7846,7 +8291,7 @@ export class Sim {
 	 * For the nav check: puts a fault in (the tail ignores solids; routes and facings are a circle's, shortest way; or
 	 * the robot's arms are not kept out of its own body, and its stretch goes up over its head).
 	 */
-	fault(which: 'tail' | 'narrow' | 'self' | 'hull') {
+	fault(which: 'tail' | 'narrow' | 'self' | 'hull' | 'reach') {
 		this.plant[which] = true;
 		if (which === 'narrow') {
 			this.robot.grid.comfort = 0;
@@ -7916,16 +8361,35 @@ export class Sim {
 			if (asked.name === 'bird') this.birdAsked = this.time;
 			else if (asked.name === 'roof') f.interrupt(f.roofOuting());
 			else if (asked.name === 'still' || asked.name === 'palm') this.spellAsked = { kind: asked.name, at: this.time };
+			else if (asked.name === 'stalk') this.stalkAsked = this.time;
+			else if (asked.name === 'forage') this.moveBird(0, 'forage');
+			else if (asked.name === WORKS_ASK) this.works.asked = this.time;
 			else this.startScene(asked.name);
 			return;
 		}
 		// (The robot in a quiet spell, or on its way to one: nothing starts till it is over.)
 		if (this.robotSpell || this.robot.spellComing) return;
+		// (Nor while it is at a beat of what it builds, or one is due and the morning has room for it, projects.ts; but
+		// a crumb the tit could come to now is held out first, those moments being few: the works wait for it.)
+		if (this.works.busy) return;
+		if (worksDue(this)) {
+			const palm = !this.isNight && !f.stalkOn ? r.spellWanted(true) : null;
+			if (palm) r.interrupt(r.spellPart(palm));
+			return;
+		}
+		// (Nor while the fox stalks a bird on the ground.)
+		if (f.stalkOn) return;
 		// The fox and a bird out of reach (`Fox.birdWanted`): whatever it was at, it leaves for this.
 		if (!this.isNight) {
 			const bird = f.birdWanted();
 			if (bird) {
 				f.interrupt(f.birdPart(bird));
+				return;
+			}
+			// The fox and a bird on the ground (`Fox.stalkWanted`): stalked.
+			const stalk = f.stalkWanted();
+			if (stalk) {
+				f.interrupt(f.stalkPart(stalk));
 				return;
 			}
 			// The robot's quiet spells (`Robot.spellWanted`): held still, or a crumb held out for a bird.
@@ -7948,7 +8412,8 @@ export class Sim {
 			// (Now and then, on a dry night, a visitor at the meadow's edge: never two nights running.)
 			else if (dry && this.time > 150 && this.time - (sc.played.visitor ?? -1e9) > 2 * DAY && this.visitR() < 0.25) this.startScene('visitor');
 			// (Most dry nights; on the others each sleeps where it likes, and the morning may bring a greeting.)
-			else if (dry && this.r() < 0.7) this.startScene('sleep');
+			// (Not while something it builds is under way: it sleeps at its own place, to be up for it, projects.ts.)
+			else if (dry && this.r() < 0.7 && !worksUnderWay(this)) this.startScene('sleep');
 			return;
 		}
 		const awake = r.awake && !r.down && f.awake && !f.asleep && !f.roaming;
@@ -8698,7 +9163,8 @@ export class Sim {
 	/**
 	 * The birds on the ground this step (birds.ts `groundBirds`): what they do that is heard (`birdEvents`: a peck, a
 	 * tug, a gulp, a hop, a scold, as `SimEvent`s of kind `bird`), and a flush when something comes too near: the fox
-	 * within the bird's flight distance (`birdFid`, longer the more its head is up), or the robot walking within 0.9 m.
+	 * within the bird's flight distance (`birdFid`, longer the more its head is up; shorter for a fox low and stalking,
+	 * `Fox.seen`), or the robot walking within 0.9 m.
 	 * The flushed bird flies to the safe perch farthest from it and scolds there (birds.ts). The fox's stalk (freezing
 	 * while a head is up) is the fox's own; this only puts the bird up.
 	 */
@@ -8709,7 +9175,7 @@ export class Sim {
 		const fox = this.fox.mover;
 		const rob = this.robot.mover;
 		for (const g of groundBirds(t, wet, this.birdMoves)) {
-			if (Math.hypot(fox.x - g.x, fox.z - g.z) < birdFid(g.i, g.headUp)) this.moveBird(g.i, 'flush', { from: [fox.x, 0, fox.z] });
+			if (Math.hypot(fox.x - g.x, fox.z - g.z) < birdFid(g.i, g.headUp) * this.fox.seen) this.moveBird(g.i, 'flush', { from: [fox.x, 0, fox.z] });
 			else if (Math.hypot(rob.x - g.x, rob.z - g.z) < 0.9 && Math.abs(rob.v) > 0.05) this.moveBird(g.i, 'flush', { from: [rob.x, 0, rob.z] });
 		}
 	}
@@ -8836,6 +9302,8 @@ export class Sim {
 	}
 	/** A bird vignette asked for at a second (`askedScenes` `bird@second`): the fox goes after a bird at home at the first moment it may, whatever the dice say. */
 	birdAsked = Infinity;
+	/** A stalk asked for (`askedScenes` `stalk@second`): the fox goes after the first bird on the ground from then on. */
+	stalkAsked = Infinity;
 	/** The robot's quiet spell under way (`Robot.spellPart`), or null. */
 	robotSpell: RobotSpell | null = null;
 	/** A quiet spell asked for (`askedScenes` `still@second`, `palm@second`): begun at the first moment it may. */
@@ -9127,6 +9595,7 @@ export class Sim {
 		this.kick = Math.max(0, this.kick - DT * 6);
 		this.stepVisitor();
 		this.stepBirds();
+		worksStep(this);
 		// ---- the scenes ----
 		this.direct();
 		this.thornTick();

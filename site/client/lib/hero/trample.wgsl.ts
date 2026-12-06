@@ -106,8 +106,8 @@ fn trNear(p: vec3f, reach: f32) -> u32 {
   return near;
 }
 // A rooted plant's vertex (after plant: p) bent as TRAMPLE_CS has its bend, then put out of the bodies. ix: the
-// instance; v, i0, i1 as plant had them.
-fn trample(p: Plant, v: vec4f, i0: vec4f, i1: vec4f, ix: u32) -> Plant {
+// instance; i0, i1 as plant had them.
+fn trample(p: Plant, i0: vec4f, i1: vec4f, ix: u32) -> Plant {
   if (i1.w >= 0.5) { return p; }
   let bend = trampled[ix * 2u];
   let near = bend.w > 1.5;
@@ -115,12 +115,9 @@ fn trample(p: Plant, v: vec4f, i0: vec4f, i1: vec4f, ix: u32) -> Plant {
   let r = bend.w - select(0.0, 2.0, near);
   var o = p;
   let H = i0.w;
-  // (What is across the blade, or round a flower's middle, is kept level; its middle line is bent. A frond's z is
-  // its middle line's arch, a head's is round its middle.)
-  let cy = cos(i1.x);
-  let sy = sin(i1.x);
-  let wl = vec2f(v.x, select(0.0, v.z, i1.z >= 50.0)) * H;
-  let side = vec3f(wl.x * cy + wl.y * sy, 0.0, -wl.x * sy + wl.y * cy);
+  // (What is across the blade, or round a flower's middle, is kept level; its middle line is bent. Across as plant
+  // drew it, a shut head's petals drawn in: what is left is the middle line's, bent as the solve bent it.)
+  let side = p.side;
   let c = p.pos - i0.xyz - side;
   if (bend.z >= 1e-4) {
     let d = bend.xy;
