@@ -601,7 +601,9 @@ impl Folder for &mut ToyFolder {
     }
 
     fn read<F: Front>(&self, record: &RecordId, _front: &F, _store: &dyn CodeStore, into: &mut bstd::mem::Bytes<'_>) -> Result<(), ParentError> {
-        let bytes = self.bytes.get(&record.0).ok_or(ParentError::Sent { record: record.0, why: crate::run_bytes::SentWhy::NotKept })?;
+        let Some(bytes) = self.bytes.get(&record.0) else {
+            return Err(ParentError::Sent { record: record.0, why: crate::run_bytes::SentWhy::NotKept });
+        };
         into.try_extend(bytes).map_err(|_| ParentError::Sent { record: record.0, why: crate::run_bytes::SentWhy::NoRoom { len: bytes.len() } })
     }
 }

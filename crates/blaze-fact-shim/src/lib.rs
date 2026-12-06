@@ -73,14 +73,15 @@ pub fn reply_digest(code: i32, stdout: &[u8], stderr: &[u8]) -> ContentId {
     let mut hash = blaze_ids::Hasher::new(blaze_build_script::c_tasks_probe::REPLY_DOMAIN);
     hash.update(&code.to_le_bytes());
     for part in [stdout, stderr] {
-        hash.update(&(part.len() as u32).to_le_bytes()).update(part);
+        let len = u32::try_from(part.len()).unwrap_or(u32::MAX);
+        hash.update(&len.to_le_bytes()).update(part);
     }
     hash.finish()
 }
 
-/// Formats a `rustc` probe receipt subject (`rustc\narg1\narg2...`).
-pub fn format_rustc_subject(args: &[&str]) -> std::string::String {
-    let mut subject = std::string::String::from("rustc");
+/// Formats a `rustc` probe receipt subject (`rustc\narg1\narg2...`) in `alloc`.
+pub fn format_rustc_subject<'a>(args: &[&str], alloc: Alloc<'a>) -> AString<'a> {
+    let mut subject = String::from_str_in("rustc", alloc);
     for arg in args {
         subject.push('\n');
         subject.push_str(arg);
@@ -179,16 +180,35 @@ fn stdout_is_read() -> bool {
     }
 }
 
+/// Typed failure reading or decoding `<folder>/rpc/ready`.
+#[derive(Debug)]
+pub enum RpcReadyError {
+    /// Reading `<folder>/rpc/ready` failed.
+    Read { path: std::path::PathBuf, source: io::Error },
+    /// Decoding `<folder>/rpc/ready` bytes failed.
+    Decode { path: std::path::PathBuf, source: fact_shim::ShimError },
+}
+
+impl RpcReadyError {
+    /// Formats a human-readable message naming the path and cause in `alloc`.
+    pub fn describe_in<'a>(&self, alloc: Alloc<'a>) -> AString<'a> {
+        match self {
+            Self::Read { path, source } => blaze_own::format_in!(alloc, "{}: {source}", path.display()),
+            Self::Decode { path, source } => blaze_own::format_in!(alloc, "{}: {source}", path.display()),
+        }
+    }
+}
+
 /// Reads and decodes `<folder>/rpc/ready` written by the parent `ProbeRpcServer`, returning
 /// `Ok(None)` when dynamic probe RPC is not enabled for this run.
-pub fn load_rpc_ready(folder: &Path) -> Result<Option<RpcReady>, std::string::String> {
+pub fn load_rpc_ready(folder: &Path) -> Result<Option<RpcReady>, RpcReadyError> {
     let path = folder.join(RPC_DIR).join(RPC_READY_FILE);
     match std::fs::read(&path) {
         Ok(bytes) => fact_shim::decode_rpc_ready(&bytes)
             .map(Some)
-            .map_err(|e| format!("{}: {e}", path.display())),
+            .map_err(|source| RpcReadyError::Decode { path, source }),
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
-        Err(e) => Err(format!("{}: {e}", path.display())),
+        Err(source) => Err(RpcReadyError::Read { path, source }),
     }
 }
 
@@ -230,7 +250,7 @@ pub fn rpc_ask_rustc_probe<'a>(
     snippet: &[u8],
     alloc: Alloc<'a>,
 ) -> fact_shim::Reply<'a> {
-    let raw_subject = String::from_str_in(&format_rustc_subject(args), alloc);
+    let raw_subject = format_rustc_subject(args, alloc);
     let fail = |why: &str| -> fact_shim::Reply<'a> {
         let stderr = blaze_own::format_in!(
             alloc,
@@ -418,7 +438,7 @@ pub fn rpc_ask_rustc_probe<'a>(
     _snippet: &[u8],
     alloc: Alloc<'a>,
 ) -> fact_shim::Reply<'a> {
-    let raw_subject = String::from_str_in(&format_rustc_subject(args), alloc);
+    let raw_subject = format_rustc_subject(args, alloc);
     let stderr = blaze_own::format_in!(
         alloc,
         "{SHIM_NAME}: `{}` probe RPC failed (rule 3): POSIX FIFO probe RPC is not supported on this OS\n",
@@ -497,7 +517,10 @@ pub fn shim_main(heap: &Heap) -> i32 {
                 };
                 let rpc_ready = match load_rpc_ready(&folder) {
                     Ok(ready) => ready,
-                    Err(msg) => return say_err("", &msg),
+                    Err(err) => {
+                        let msg = err.describe_in(alloc);
+                        return say_err("", msg.as_str());
+                    }
                 };
                 let bootstrap_gated = std::env::var_os("RUSTC_BOOTSTRAP").is_some_and(|v| v == "-1");
                 if bootstrap_gated && let Some(ready) = rpc_ready {
@@ -522,7 +545,10 @@ pub fn shim_main(heap: &Heap) -> i32 {
             Ok(Ask::Print { .. }) => match load_rpc_ready(&folder) {
                 Ok(Some(ready)) => rpc_ask_rustc_probe(&folder, &ready, &args, b"", alloc),
                 Ok(None) => fact_shim::ask(argv0, &args, pins.as_ref(), alloc),
-                Err(msg) => return say_err("", &msg),
+                Err(err) => {
+                    let msg = err.describe_in(alloc);
+                    return say_err("", msg.as_str());
+                }
             },
             Ok(Ask::Version { .. }) | Err(_) => fact_shim::ask(argv0, &args, pins.as_ref(), alloc),
         }

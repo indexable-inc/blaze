@@ -69,7 +69,10 @@ fn parse_build_target_and_shape_separate_all_five_targets() {
         let parsed = TargetTriple::resolve(Some(target.as_str())).expect("parse target");
         assert!(parsed == target);
     }
-    assert!(TargetTriple::resolve(Some("unknown-target-triple")).is_err());
+    match bstd::test::expect_err(TargetTriple::resolve(Some("unknown-target-triple"))) {
+        CliError::Usage(_) => {}
+        other => panic!("expected Usage error for unknown target triple, got {other:?}"),
+    }
 
     let picked = run_package::Program {
         package: "demo",
@@ -986,11 +989,12 @@ fn cli_lto_runner_parallel_workers_match_sequential_lto() {
     let shared = blaze_own::testing::heap().shared();
     let alloc = Alloc::from(shared);
     let io: Io = bstd::test::native("/tmp".as_ref()).expect("native test io");
+    let clock = io.need_clock().expect("clock");
     let workers = NonZeroU32::new(4).expect("4 workers");
 
     io.with_test_workers(workers, |cx| {
         assert_eq!(cx.workers(), 4, "test pool must run with 4 real workers");
-        let runner = CliLtoRunner { cx, workers };
+        let runner = CliLtoRunner { cx, clock: &clock, workers };
 
         // 1. Direct `CliLtoRunner::par_map` across serial threshold (<4) and parallel (>=4)
         //    batches, exercising scratch bump allocations and verifying exact-once execution.
@@ -1162,11 +1166,12 @@ fn cli_lto_runner_par_dag_breaks_level_barrier_and_parallelizes_multi_node_scc()
     let shared = blaze_own::testing::heap().shared();
     let alloc = Alloc::from(shared);
     let io: bstd::io::Io = bstd::test::native("/tmp".as_ref()).expect("native test io");
+    let clock = io.need_clock().expect("clock");
     let workers = NonZeroU32::new(4).expect("4 workers");
 
     io.with_test_workers(workers, |cx| {
         assert_eq!(cx.workers(), 4, "test pool must run with 4 real workers");
-        let runner = CliLtoRunner { cx, workers };
+        let runner = CliLtoRunner { cx, clock: &clock, workers };
         assert_eq!(runner.max_workers(), 4);
 
         // 1. Direct Kahn DAG level-barrier elimination proof (Rule 23):

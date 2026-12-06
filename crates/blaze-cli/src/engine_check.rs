@@ -689,45 +689,53 @@ fn parse_warm_toolchain_args<'a>(args: &'a bstd::args::Args) -> Result<WarmToolc
     let mut at = 2;
     while let Some(arg) = args.get(at) {
         at += 1;
-        match arg {
-            "-h" | "--help" => return Ok(WarmToolchainParsed::Help),
-            "--fresh" => fresh = true,
-            "--offline" => flags.offline = true,
-            "--stats" => flags.stats = true,
-            "--target" => {
+        if arg == "-h" {
+            return Ok(WarmToolchainParsed::Help);
+        }
+        let Some(long) = arg.strip_prefix("--") else {
+            return Err(CliError::Usage(WARM_TOOLCHAIN_USAGE));
+        };
+        let (name, inline_val) = match long.split_once('=') {
+            Some((k, v)) => (k, Some(v)),
+            None => (long, None),
+        };
+        match (name, inline_val) {
+            ("help", None) => return Ok(WarmToolchainParsed::Help),
+            ("fresh", None) => fresh = true,
+            ("offline", None) => flags.offline = true,
+            ("stats", None) => flags.stats = true,
+            ("target", Some(raw)) => {
+                if raw.is_empty() {
+                    return Err(CliError::Usage(WARM_TOOLCHAIN_USAGE));
+                }
+                flags.target = Some(raw);
+            }
+            ("target", None) => {
                 let raw = args.get(at).ok_or_else(|| CliError::Usage(WARM_TOOLCHAIN_USAGE))?;
                 at += 1;
                 flags.target = Some(raw);
             }
-            "--workers" => {
+            ("workers", Some(raw)) => {
+                let parsed = raw.parse::<NonZeroU32>().map_err(|_| CliError::Usage("--workers takes a positive integer"))?;
+                flags.workers = Some(parsed);
+            }
+            ("workers", None) => {
                 let raw = args.get(at).ok_or_else(|| CliError::Usage(WARM_TOOLCHAIN_USAGE))?;
                 at += 1;
                 let parsed = raw.parse::<NonZeroU32>().map_err(|_| CliError::Usage("--workers takes a positive integer"))?;
                 flags.workers = Some(parsed);
             }
-            "--origin" => {
+            ("origin", None) => {
                 let raw = args.get(at).ok_or_else(|| CliError::Usage(WARM_TOOLCHAIN_USAGE))?;
                 at += 1;
                 flags.origin = Some(raw);
             }
-            "--origin-key" => {
+            ("origin-key", None) => {
                 let raw = args.get(at).ok_or_else(|| CliError::Usage(WARM_TOOLCHAIN_USAGE))?;
                 at += 1;
                 flags.origin_key = Some(raw);
             }
-            other => {
-                if let Some(raw) = other.strip_prefix("--target=") {
-                    if raw.is_empty() {
-                        return Err(CliError::Usage(WARM_TOOLCHAIN_USAGE));
-                    }
-                    flags.target = Some(raw);
-                } else if let Some(raw) = other.strip_prefix("--workers=") {
-                    let parsed = raw.parse::<NonZeroU32>().map_err(|_| CliError::Usage("--workers takes a positive integer"))?;
-                    flags.workers = Some(parsed);
-                } else {
-                    return Err(CliError::Usage(WARM_TOOLCHAIN_USAGE));
-                }
-            }
+            _ => return Err(CliError::Usage(WARM_TOOLCHAIN_USAGE)),
         }
     }
     let target = flags.target_triple()?;
@@ -17831,8 +17839,14 @@ mod pipelined_dag_tests {
             parse(&["blaze", "warm-toolchain", "--target=aarch64-apple-darwin"]).expect("darwin target"),
             (false, "aarch64-apple-darwin")
         );
-        assert!(parse(&["blaze", "warm-toolchain", "--target"]).is_err(), "missing --target value must fail");
-        assert!(parse(&["blaze", "warm-toolchain", "--target=bogus-triple"]).is_err(), "unknown target triple must fail");
+        match bstd::test::expect_err(parse(&["blaze", "warm-toolchain", "--target"])) {
+            crate::CliError::Usage(_) => {}
+            other => panic!("missing --target value must fail with Usage, got {other:?}"),
+        }
+        match bstd::test::expect_err(parse(&["blaze", "warm-toolchain", "--target=bogus-triple"])) {
+            crate::CliError::Usage(_) => {}
+            other => panic!("unknown target triple must fail with Usage, got {other:?}"),
+        }
 
         // CLI spec (`BLAZE_APP`) also accepts `warm-toolchain --target <triple>`.
         let erased = blaze_own::Erased::new(&frame);

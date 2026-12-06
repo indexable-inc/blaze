@@ -1111,37 +1111,52 @@ mod tests {
         let mut bad_magic = Vec::new_in(alloc);
         bad_magic.extend_from_slice(bytes1.as_slice());
         bad_magic[0] = b'Z';
-        assert!(matches!(
-            merge_bpg2_profiles(Some(bad_magic.as_slice()), &br1, &[], alloc),
-            Err(PgoStoreError::Bpg2(Bpg2Error::BadMagic))
-        ));
+        match bstd::test::expect_err(merge_bpg2_profiles(
+            Some(bad_magic.as_slice()),
+            &br1,
+            &[],
+            alloc,
+        )) {
+            PgoStoreError::Bpg2(Bpg2Error::BadMagic) => {}
+            other => panic!("expected BadMagic, got {other:?}"),
+        }
 
         let mut bad_ver = Vec::new_in(alloc);
         bad_ver.extend_from_slice(bytes1.as_slice());
         bad_ver[4..8].copy_from_slice(&99u32.to_le_bytes());
-        assert!(matches!(
-            merge_bpg2_profiles(Some(bad_ver.as_slice()), &br1, &[], alloc),
-            Err(PgoStoreError::Bpg2(Bpg2Error::BadVersion(99)))
-        ));
+        match bstd::test::expect_err(merge_bpg2_profiles(
+            Some(bad_ver.as_slice()),
+            &br1,
+            &[],
+            alloc,
+        )) {
+            PgoStoreError::Bpg2(Bpg2Error::BadVersion(99)) => {}
+            other => panic!("expected BadVersion(99), got {other:?}"),
+        }
 
         let mut bad_digest = Vec::new_in(alloc);
         bad_digest.extend_from_slice(bytes1.as_slice());
         let last = bad_digest.len() - 1;
         bad_digest[last] ^= 0xFF;
-        assert!(matches!(
-            merge_bpg2_profiles(Some(bad_digest.as_slice()), &br1, &[], alloc),
-            Err(PgoStoreError::Bpg2(Bpg2Error::BadDigest))
-        ));
+        match bstd::test::expect_err(merge_bpg2_profiles(
+            Some(bad_digest.as_slice()),
+            &br1,
+            &[],
+            alloc,
+        )) {
+            PgoStoreError::Bpg2(Bpg2Error::BadDigest) => {}
+            other => panic!("expected BadDigest, got {other:?}"),
+        }
 
         // Corrupt BPG2 persisted directly in CAS MUST be refused loudly on load_bpg2 (Rule 3).
         let corrupt_key = CasKey(ContentId::of("corrupt bpg2 test", bad_digest.as_slice()));
         let tag = ReservedTag::Drive.tag();
         must_ok!(lent.put(&corrupt_key, Namespace::LOCAL, tag, bad_digest.as_slice()), "put corrupt");
         must_ok!(lent.point(tag, &ptr, &corrupt_key), "point corrupt");
-        assert!(matches!(
-            load_bpg2(&lent, &ptr, alloc),
-            Err(PgoStoreError::Bpg2(Bpg2Error::BadDigest))
-        ));
+        match bstd::test::expect_err(load_bpg2(&lent, &ptr, alloc)) {
+            PgoStoreError::Bpg2(Bpg2Error::BadDigest) => {}
+            other => panic!("expected BadDigest on load_bpg2, got {other:?}"),
+        }
     }
 
     #[test]

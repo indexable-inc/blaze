@@ -53,7 +53,7 @@ blaze-launcher	63	1	0	19
 blaze-lex	8	0	0	16
 blaze-lint	0	0	0	1
 blaze-lint-defs	0	0	2	5
-blaze-lir	0	0	19	125
+blaze-lir	0	0	18	125
 blaze-lower	17	0	0	15
 blaze-math	0	0	0	1
 blaze-mem	20	1	0	7
@@ -61,7 +61,6 @@ blaze-memchr	1	0	0	0
 blaze-new	27	1	0	45
 blaze-own	17	0	0	3
 blaze-pg	0	0	7	38
-blaze-pqc	1	1	0	31
 blaze-preview	0	0	0	1
 blaze-proc-macro	541	1	0	1179
 blaze-queue	0	0	3	0

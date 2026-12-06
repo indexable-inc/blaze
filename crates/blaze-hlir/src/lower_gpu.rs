@@ -2844,10 +2844,16 @@ mod tests {
             );
 
             // Negative control: pre-Metal 4.1 refuses direct cooperative_tensor chaining loudly.
-            assert!(matches!(
-                emit_hlir_msl41_coop_chain(&m_relu, &ver_relu, 0, GpuEmitOpts::new(), &alloc),
-                Err(LowerGpuError::UnsupportedMslCoopChain { .. })
-            ));
+            match emit_hlir_msl41_coop_chain(&m_relu, &ver_relu, 0, GpuEmitOpts::new(), &alloc) {
+                Err(LowerGpuError::UnsupportedMslCoopChain { .. }) => {}
+                Ok(unexpected) => {
+                    unexpected.drop_with(&alloc);
+                    panic!("pre-Metal 4.1 must refuse direct cooperative_tensor chaining");
+                }
+                Err(other) => {
+                    panic!("expected UnsupportedMslCoopChain, got {other:?}");
+                }
+            }
 
             msl_direct.drop_with(&alloc);
             msl_via_emit.drop_with(&alloc);

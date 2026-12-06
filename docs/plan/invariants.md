@@ -11,8 +11,8 @@ opening `/// The invariant:`, `/// The refinement:` or `/// The reference model:
 refinement counts only with a control in its file, a test that plants a bug its oracle must
 catch. A change to this file in a pull request is a promise added, reworded or dropped.
 
-300 invariants, 51 refinements, 13 reference models.
-By level: 242 tested, 92 simulated, 1 model-checked, 16 proved.
+299 invariants, 51 refinements, 13 reference models.
+By level: 241 tested, 92 simulated, 1 model-checked, 16 proved.
 
 ## Invariants
 

@@ -1057,7 +1057,7 @@ mod stored_tests {
     #[cfg(target_os = "macos")]
     blaze_sim::kind_test! {
         process fn macos_seatbelt_allows_shell_heredocs_and_denies_arbitrary_var_tmp_writes() {
-            use super::{BLAZE_TMP_DIR, OutDir};
+            use super::{BLAZE_TMP_DIR, OutDir, Path};
             use crate::record::native_world;
             use blaze_core::wait::Deadline;
             use blaze_roots::{Digest, Mount, Root, RootId, RootKind, Roots};

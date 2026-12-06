@@ -113,7 +113,7 @@ blaze-leb128	1	0	1	2	4
 blaze-lex	2	0	16	9	6
 blaze-lint	1	0	73	17	3
 blaze-lint-defs	6	1	19	15	28
-blaze-lir	26	0	411	218	128
+blaze-lir	26	0	411	218	124
 blaze-lower	8	1	147	114	47
 blaze-machine	7	0	84	99	45
 blaze-manifest	11	3	26	45	55

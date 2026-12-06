@@ -933,13 +933,48 @@ fn is_length_mutating_method(name: Name) -> bool {
         || name == Name::of("dedup")
 }
 
-/// Static column names used when materializing a [`SoaColumnLayout`] from compiler-planned
-/// `Soa<T>` field ordinals (`Name` is a 64-bit hash inside `blaze-typeck`).
-const SOA_COL_LABELS: [&str; 32] = [
-    "f0", "f1", "f2", "f3", "f4", "f5", "f6", "f7", "f8", "f9", "f10", "f11", "f12", "f13", "f14",
-    "f15", "f16", "f17", "f18", "f19", "f20", "f21", "f22", "f23", "f24", "f25", "f26", "f27",
-    "f28", "f29", "f30", "f31",
-];
+/// Maximum number of compiler-planned `Soa<T>` fields materialized with static labels.
+const MAX_SOA_COL_LABELS: usize = 32;
+
+/// Static column label (`f0`..`f31`) used when materializing a [`SoaColumnLayout`] from
+/// compiler-planned `Soa<T>` field ordinals (`Name` is a 64-bit hash inside `blaze-typeck`).
+const fn soa_col_label(idx: usize) -> Option<&'static str> {
+    match idx {
+        0 => Some("f0"),
+        1 => Some("f1"),
+        2 => Some("f2"),
+        3 => Some("f3"),
+        4 => Some("f4"),
+        5 => Some("f5"),
+        6 => Some("f6"),
+        7 => Some("f7"),
+        8 => Some("f8"),
+        9 => Some("f9"),
+        10 => Some("f10"),
+        11 => Some("f11"),
+        12 => Some("f12"),
+        13 => Some("f13"),
+        14 => Some("f14"),
+        15 => Some("f15"),
+        16 => Some("f16"),
+        17 => Some("f17"),
+        18 => Some("f18"),
+        19 => Some("f19"),
+        20 => Some("f20"),
+        21 => Some("f21"),
+        22 => Some("f22"),
+        23 => Some("f23"),
+        24 => Some("f24"),
+        25 => Some("f25"),
+        26 => Some("f26"),
+        27 => Some("f27"),
+        28 => Some("f28"),
+        29 => Some("f29"),
+        30 => Some("f30"),
+        31 => Some("f31"),
+        _ => None,
+    }
+}
 
 /// Decodes a `TyView::ConstValue` bit pattern into a validated `i128` endpoint within the base
 /// integer domain of `(bit_width, signed)`.
@@ -1965,14 +2000,17 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
             let col_label = if let Some(&(_, row)) =
                 self.soa_locals.iter().rev().find(|&&(p, _)| p == soa_pat)
                 && let Some((_plan, fields)) = self.soa_layout_for_row(row)?
-                && usize::from(field_id) < SOA_COL_LABELS.len()
-                && fields.len() <= SOA_COL_LABELS.len()
+                && let Some(target_label) = soa_col_label(usize::from(field_id))
+                && fields.len() <= MAX_SOA_COL_LABELS
             {
                 for (i, &(_, fty)) in fields.as_slice().iter().enumerate() {
+                    let Some(label) = soa_col_label(i) else {
+                        break;
+                    };
                     let bty = self.lower_prim_to_blaze_ty(fty);
-                    col_specs.push((SOA_COL_LABELS[i], bty));
+                    col_specs.push((label, bty));
                 }
-                SOA_COL_LABELS[usize::from(field_id)]
+                target_label
             } else {
                 let elem_bty = self.lower_prim_to_blaze_ty(base_ty);
                 col_specs.push(("col", elem_bty));

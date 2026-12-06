@@ -242,12 +242,18 @@ fn check_rewrite_rule<'a>(
 }
 
 /// All fixed-width scalar integer types certified by [`verify_optimizer_rewrite_suite`].
-pub const SCALAR_INT_WIDTHS: [(Ty, &str); 4] = [
-    (Ty::I8, "i8"),
-    (Ty::I16, "i16"),
-    (Ty::I32, "i32"),
-    (Ty::I64, "i64"),
-];
+pub const SCALAR_INT_TYS: [Ty; 4] = [Ty::I8, Ty::I16, Ty::I32, Ty::I64];
+
+/// Diagnostic width tag for a fixed-width scalar integer type.
+pub const fn scalar_int_width_tag(ty: Ty) -> &'static str {
+    match ty {
+        Ty::I8 => "i8",
+        Ty::I16 => "i16",
+        Ty::I32 => "i32",
+        Ty::I64 => "i64",
+        _ => "int",
+    }
+}
 
 fn push_width_rewrite_rules<'a>(
     ty: Ty,
@@ -838,8 +844,8 @@ pub fn verify_optimizer_rewrite_suite<'a>(alloc: Alloc<'a>) -> AVec<'a, RewriteR
     let opts = BvOpts::default_fast();
     let mut reports: AVec<'a, RewriteRuleReport<'a>> = AVec::with_capacity_in(109, alloc);
 
-    for (ty, width_tag) in SCALAR_INT_WIDTHS {
-        push_width_rewrite_rules(ty, width_tag, opts, alloc, &mut reports);
+    for ty in SCALAR_INT_TYS {
+        push_width_rewrite_rules(ty, scalar_int_width_tag(ty), opts, alloc, &mut reports);
     }
 
     // 3-operand exact 2's-complement associativity: (x + y) + z -> x + (y + z)
@@ -936,7 +942,8 @@ mod tests {
     fn width_independent_rewrite_suite_covers_i8_i16_i32_i64() {
         let erased = Erased::new(TestHeap);
         let alloc = erased.handle();
-        for (ty, width_tag) in SCALAR_INT_WIDTHS {
+        for ty in SCALAR_INT_TYS {
+            let width_tag = scalar_int_width_tag(ty);
             let reports = verify_optimizer_rewrite_suite_for_width(ty, width_tag, alloc);
             assert_eq!(
                 reports.len(),

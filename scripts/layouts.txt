@@ -319,7 +319,6 @@ crates/blaze-sys/src/windows/security.rs	OWNER_SECURITY_INFORMATION	none
 crates/blaze-sys/src/windows/threading.rs	PROCESS_QUERY_INFORMATION	none
 crates/blaze-sys/src/windows/threading.rs	PROCESS_QUERY_LIMITED_INFORMATION	none
 crates/blaze-tier/src/record/form.rs	MAGIC	none
-crates/blaze-tier/src/table.rs	TABLE_MAGIC	none
 crates/blaze-tokens/src/form.rs	TOKENS_SCHEMA	none
 crates/blaze-toolchain/src/record.rs	MAGIC	none
 crates/blaze-typeck/src/checked_record.rs	CHECKED_RECORD_MAGIC	test previous_magic_bzchkd06_is_rejected
