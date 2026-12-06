@@ -52,6 +52,7 @@ use blaze_lir::{
     summary::FnSummary,
     verify,
 };
+use blaze_own::blaze_int::{Int, idx as u32_idx};
 use blaze_own::{AVec, Alloc, BrandedAlloc, LinearGuard, SharedAlloc, Vec, with_brand};
 use blaze_tier::record::{
     Declare as TierDeclare, DeclaredKind as TierDeclaredKind, Declares as TierDeclares,
@@ -3998,13 +3999,11 @@ fn par_probe_ready_wave<R: LtoRunner>(
             let Some(&scc_idx) = wave_slice.get(idx) else {
                 return ParProbeScc::Miss;
             };
-            let start = scc_offsets_slice.get(scc_idx).copied().unwrap_or(0) as usize;
-            let end = scc_offsets_slice.get(scc_idx.saturating_add(1)).copied().unwrap_or(0) as usize;
+            let start = u32_idx(scc_offsets_slice.get(scc_idx).copied().unwrap_or(0));
+            let end = u32_idx(scc_offsets_slice.get(scc_idx.saturating_add(1)).copied().unwrap_or(0));
             let comp = scc_nodes_slice.get(start..end).unwrap_or(&[]);
             if let [node_u32] = *comp {
-                let Ok(u) = usize::try_from(node_u32) else {
-                    return ParProbeScc::Miss;
-                };
+                let u = u32_idx(node_u32);
                 let Some(Some(lto_key)) = lto_keys_slice.get(u).copied() else {
                     return ParProbeScc::Miss;
                 };
@@ -5514,14 +5513,12 @@ struct CachedHitSink<'w, 'wa, 'a, 'm, 'id> {
 
 impl CachedHitSink<'_, '_, '_, '_, '_> {
     fn mark_adj_live(&mut self, u: usize) {
-        let start = usize::try_from(self.adj_offsets.get(u).copied().unwrap_or(0)).unwrap_or(0);
-        let end = usize::try_from(self.adj_offsets.get(u.saturating_add(1)).copied().unwrap_or(0))
-            .unwrap_or(start);
+        let start = u32_idx(self.adj_offsets.get(u).copied().unwrap_or(0));
+        let end = u32_idx(self.adj_offsets.get(u.saturating_add(1)).copied().unwrap_or(0));
         let flags = self.nodes.flags_mut();
         for &callee_u32 in self.adj.get(start..end).unwrap_or(&[]) {
-            if let Ok(v) = usize::try_from(callee_u32)
-                && let Some(slot) = flags.get_mut(v)
-            {
+            let v = u32_idx(callee_u32);
+            if let Some(slot) = flags.get_mut(v) {
                 slot.set(NodeFlags::LIVE_AFTER_INLINE);
             }
         }
@@ -5561,7 +5558,7 @@ impl CachedHitSink<'_, '_, '_, '_, '_> {
             slot.set(NodeFlags::EMITTED);
         }
         *self.optimized_bodies = self.optimized_bodies.saturating_add(1);
-        let inlined = usize::try_from(hdr.inlined_bodies).unwrap_or(0);
+        let inlined = u32_idx(hdr.inlined_bodies);
         *self.total_inlined = self.total_inlined.saturating_add(inlined);
         self.pgo.record_body(
             BodyHeat {
@@ -5578,7 +5575,7 @@ impl CachedHitSink<'_, '_, '_, '_, '_> {
         hdr.each_hot_callee(|callee_sym| {
             self.pgo.record_hot_edge(sym, callee_sym);
         });
-        let mut live_syms: AVec<'_, Symbol> = Vec::new_in(self.pgo.body_heats.allocator().clone());
+        let mut live_syms: AVec<'_, Symbol> = Vec::new_in(*self.pgo.body_heats.allocator());
         hdr.each_extra_declared(|tabled, name_slice| {
             self.extra.record_func(row, tabled, name_slice);
             live_syms.push(crate::symbols::fn_symbol_of_name(name_slice));
@@ -6209,7 +6206,7 @@ where
 
             for (&scc_idx, outcome) in probe_wave.iter().zip(probed.into_iter()) {
                 let scc_prio = scc_priorities.get(scc_idx).copied().unwrap_or(0);
-                let scc_u32 = u32::try_from(scc_idx).unwrap_or(u32::MAX);
+                let scc_u32 = scc_idx.saturate::<u32>();
                 match outcome {
                     ParProbeScc::Corrupt(key) => {
                         return Err(ExportLtoError::CorruptCache { what: "BLZOLT01", key });
@@ -6231,14 +6228,12 @@ where
                             }
                             match m.status {
                                 CachedLtoStatus::Skipped => {
-                                    let start = usize::try_from(adj_offsets.get(m.u).copied().unwrap_or(0)).unwrap_or(0);
-                                    let end = usize::try_from(adj_offsets.get(m.u.saturating_add(1)).copied().unwrap_or(0))
-                                        .unwrap_or(start);
+                                    let start = u32_idx(adj_offsets.get(m.u).copied().unwrap_or(0));
+                                    let end = u32_idx(adj_offsets.get(m.u.saturating_add(1)).copied().unwrap_or(0));
                                     let flags = nodes.flags_mut();
                                     for &callee_u32 in adj.get(start..end).unwrap_or(&[]) {
-                                        if let Ok(v) = usize::try_from(callee_u32)
-                                            && let Some(slot) = flags.get_mut(v)
-                                        {
+                                        let v = u32_idx(callee_u32);
+                                        if let Some(slot) = flags.get_mut(v) {
                                             slot.set(NodeFlags::LIVE_AFTER_INLINE);
                                         }
                                     }
@@ -6259,7 +6254,7 @@ where
                                         }
                                     }
                                     *optimized_bodies = optimized_bodies.saturating_add(1);
-                                    let inlined = usize::try_from(m.inlined_bodies).unwrap_or(0);
+                                    let inlined = u32_idx(m.inlined_bodies);
                                     *total_inlined = total_inlined.saturating_add(inlined);
                                     pgo_log.record_body(m.heat, m.pgo_body_weight);
                                     for csym in m.hot_callees {
@@ -6293,13 +6288,12 @@ where
                         let comp = sccs.component(scc_idx);
                         let (node_symbols, _, _, node_sccs, remaining_callers, _) = nodes.columns_mut();
                         for &node_u32 in comp {
-                            let Ok(u) = usize::try_from(node_u32) else { continue };
-                            let start = usize::try_from(adj_offsets.get(u).copied().unwrap_or(0)).unwrap_or(0);
-                            let end = usize::try_from(adj_offsets.get(u.saturating_add(1)).copied().unwrap_or(0))
-                                .unwrap_or(start);
+                            let u = u32_idx(node_u32);
+                            let start = u32_idx(adj_offsets.get(u).copied().unwrap_or(0));
+                            let end = u32_idx(adj_offsets.get(u.saturating_add(1)).copied().unwrap_or(0));
                             for &callee_u32 in adj.get(start..end).unwrap_or(&[]) {
-                                let Ok(v) = usize::try_from(callee_u32) else { continue };
-                                if node_sccs.get(v).and_then(|&s| usize::try_from(s).ok()) != Some(scc_idx)
+                                let v = u32_idx(callee_u32);
+                                if node_sccs.get(v).map(|&s| u32_idx(s)) != Some(scc_idx)
                                     && let Some(rc) = remaining_callers.get_mut(v)
                                 {
                                     *rc = rc.saturating_sub(1);
@@ -6316,7 +6310,7 @@ where
                         let c_start = scc_callers_offsets.get(scc_idx).copied().unwrap_or(0);
                         let c_end = scc_callers_offsets.get(scc_idx.saturating_add(1)).copied().unwrap_or(c_start);
                         for &caller_u32 in scc_callers.get(c_start..c_end).unwrap_or(&[]) {
-                            let caller = usize::try_from(caller_u32).unwrap_or(0);
+                            let caller = u32_idx(caller_u32);
                             if let Some(rem) = scc_remaining_callees.get_mut(caller)
                                 && *rem > 0
                             {
@@ -6350,12 +6344,12 @@ where
         };
         let comp = sccs.component(scc_idx);
         let scc_prio = scc_priorities.get(scc_idx).copied().unwrap_or(0);
-        let scc_u32 = u32::try_from(scc_idx).unwrap_or(u32::MAX);
+        let scc_u32 = scc_idx.saturate::<u32>();
         let mut scc_hit = false;
 
         if let [node_u32] = *comp {
-            if let Ok(u) = usize::try_from(node_u32)
-                && let Some(Some(lto_key)) = node_lto_keys.get(u).copied()
+            let u = u32_idx(node_u32);
+            if let Some(Some(lto_key)) = node_lto_keys.get(u).copied()
                 && let Some(&row) = eligible_rows.get(u)
                 && let Some(&sym) = hit_sink.nodes.symbols().get(u)
             {
@@ -6499,7 +6493,7 @@ where
             }
             if scc_all_hit {
                 for (&node_u32, &chosen_key) in comp.iter().zip(scc_hit_keys.iter()) {
-                    let Ok(u) = usize::try_from(node_u32) else { continue };
+                    let u = u32_idx(node_u32);
                     let Some(&row) = eligible_rows.get(u) else { continue };
                     let Some(&sym) = hit_sink.nodes.symbols().get(u) else { continue };
                     let flags = hit_sink.nodes.flags().get(u).copied().unwrap_or(NodeFlags::EMPTY);
@@ -6534,13 +6528,12 @@ where
         if scc_hit {
             let (node_symbols, _, _, node_sccs, remaining_callers, _) = hit_sink.nodes.columns_mut();
             for &node_u32 in comp {
-                let Ok(u) = usize::try_from(node_u32) else { continue };
-                let start = usize::try_from(adj_offsets.get(u).copied().unwrap_or(0)).unwrap_or(0);
-                let end = usize::try_from(adj_offsets.get(u.saturating_add(1)).copied().unwrap_or(0))
-                    .unwrap_or(start);
+                let u = u32_idx(node_u32);
+                let start = u32_idx(adj_offsets.get(u).copied().unwrap_or(0));
+                let end = u32_idx(adj_offsets.get(u.saturating_add(1)).copied().unwrap_or(0));
                 for &callee_u32 in adj.get(start..end).unwrap_or(&[]) {
-                    let Ok(v) = usize::try_from(callee_u32) else { continue };
-                    if node_sccs.get(v).and_then(|&s| usize::try_from(s).ok()) != Some(scc_idx)
+                    let v = u32_idx(callee_u32);
+                    if node_sccs.get(v).map(|&s| u32_idx(s)) != Some(scc_idx)
                         && let Some(rc) = remaining_callers.get_mut(v)
                     {
                         *rc = rc.saturating_sub(1);
@@ -6557,7 +6550,7 @@ where
             let c_start = scc_callers_offsets.get(scc_idx).copied().unwrap_or(0);
             let c_end = scc_callers_offsets.get(scc_idx.saturating_add(1)).copied().unwrap_or(c_start);
             for &caller_u32 in scc_callers.get(c_start..c_end).unwrap_or(&[]) {
-                let caller = usize::try_from(caller_u32).unwrap_or(0);
+                let caller = u32_idx(caller_u32);
                 if let Some(rem) = scc_remaining_callees.get_mut(caller)
                     && *rem > 0
                 {
@@ -6607,14 +6600,14 @@ fn absorb_batch_emit_results<'w, 'wa, 'a, 'id, C: ExportLtoCache>(
             return Err(ExportLtoError::BadRef {
                 symbol: [0u8; 32],
                 what: "LTO LPT scatter dispatch index",
-                ref_id: u32::try_from(dispatch_pos).unwrap_or(u32::MAX),
+                ref_id: dispatch_pos.saturate::<u32>(),
             });
         };
         let Some(slot) = results_by_bidx.get_mut(b_idx) else {
             return Err(ExportLtoError::BadRef {
                 symbol: origins_slice.get(b_idx).map_or([0u8; 32], |o| o.symbol.0),
                 what: "LTO LPT scatter index",
-                ref_id: u32::try_from(b_idx).unwrap_or(u32::MAX),
+                ref_id: b_idx.saturate::<u32>(),
             });
         };
         *slot = Some(res);
@@ -6625,7 +6618,7 @@ fn absorb_batch_emit_results<'w, 'wa, 'a, 'id, C: ExportLtoCache>(
             return Err(ExportLtoError::BadRef {
                 symbol: origins_slice.get(b_idx).map_or([0u8; 32], |o| o.symbol.0),
                 what: "missing LTO LPT emit item",
-                ref_id: u32::try_from(b_idx).unwrap_or(u32::MAX),
+                ref_id: b_idx.saturate::<u32>(),
             });
         };
         items.push(res.map_err(ExportLtoError::from)?);
@@ -6637,14 +6630,14 @@ fn absorb_batch_emit_results<'w, 'wa, 'a, 'id, C: ExportLtoCache>(
             let mut scc_union = CallClobbers::EMPTY;
             for outcome in items.iter() {
                 if let BatchEmitOutcome::Emitted(item) = outcome
-                    && node_sccs.get(item.node_idx).and_then(|&s| usize::try_from(s).ok()) == Some(scc_idx)
+                    && node_sccs.get(item.node_idx).map(|&s| u32_idx(s)) == Some(scc_idx)
                 {
                     scc_union.clobbered = scc_union.clobbered.union(item.clobbers.clobbered);
                 }
             }
             for outcome in items.iter_mut() {
                 if let BatchEmitOutcome::Emitted(item) = outcome
-                    && node_sccs.get(item.node_idx).and_then(|&s| usize::try_from(s).ok()) == Some(scc_idx)
+                    && node_sccs.get(item.node_idx).map(|&s| u32_idx(s)) == Some(scc_idx)
                 {
                     item.clobbers = scc_union;
                     if let Some(ref mut encoded) = item.pre_encoded {
@@ -6961,11 +6954,10 @@ where
     {
         let node_sccs = nodes.sccs_mut();
         for scc_idx in 0..num_sccs {
-            let scc_u32 = u32::try_from(scc_idx).unwrap_or(u32::MAX);
+            let scc_u32 = scc_idx.saturate::<u32>();
             for &node_u32 in sccs.component(scc_idx) {
-                if let Ok(u) = usize::try_from(node_u32)
-                    && let Some(slot) = node_sccs.get_mut(u)
-                {
+                let u = u32_idx(node_u32);
+                if let Some(slot) = node_sccs.get_mut(u) {
                     *slot = scc_u32;
                 }
             }
@@ -6983,9 +6975,8 @@ where
     {
         let (_, _, _, node_sccs, _, node_flags) = nodes.columns_mut();
         for (u, &row) in eligible_rows.iter().enumerate() {
-            if let Ok(u_u32) = u32::try_from(u)
-                && let Some(slot) = row_to_node.get_mut(row)
-            {
+            let u_u32 = u.saturate::<u32>();
+            if let Some(slot) = row_to_node.get_mut(row) {
                 *slot = u_u32;
             }
             if walk.declarer(row).is_none()
@@ -6999,27 +6990,28 @@ where
                 .get(r)
                 .copied()
                 .filter(|&n| n != u32::MAX)
-                .and_then(|n| usize::try_from(n).ok());
+                .map(u32_idx);
             let src_scc = src_node.and_then(|u| node_sccs.get(u).copied());
             for &target_row_u32 in walk.declared(r) {
-                if let Ok(target_row) = usize::try_from(target_row_u32)
-                    && let Some(&target_node_u32) = row_to_node.get(target_row)
+                let target_row = u32_idx(target_row_u32);
+                if let Some(&target_node_u32) = row_to_node.get(target_row)
                     && target_node_u32 != u32::MAX
-                    && let Ok(target_u) = usize::try_from(target_node_u32)
-                    && let Some(slot) = node_flags.get_mut(target_u)
                 {
-                    if src_scc != node_sccs.get(target_u).copied() {
-                        slot.set(NodeFlags::EXTERNAL_REF);
-                    }
-                    let is_non_call_ref = match src_node {
-                        None => true,
-                        Some(src_u) => {
-                            src_u != target_u
-                                && !has_adj_edge(adj_offsets.as_slice(), adj.as_slice(), src_u, target_u)
+                    let target_u = u32_idx(target_node_u32);
+                    if let Some(slot) = node_flags.get_mut(target_u) {
+                        if src_scc != node_sccs.get(target_u).copied() {
+                            slot.set(NodeFlags::EXTERNAL_REF);
                         }
-                    };
-                    if is_non_call_ref {
-                        slot.set(NodeFlags::ADDR_TAKEN);
+                        let is_non_call_ref = match src_node {
+                            None => true,
+                            Some(src_u) => {
+                                src_u != target_u
+                                    && !has_adj_edge(adj_offsets.as_slice(), adj.as_slice(), src_u, target_u)
+                            }
+                        };
+                        if is_non_call_ref {
+                            slot.set(NodeFlags::ADDR_TAKEN);
+                        }
                     }
                 }
             }
@@ -7041,15 +7033,14 @@ where
     {
         let (_, _, _, node_sccs, remaining_callers, _) = nodes.columns_mut();
         for scc_idx in 0..num_sccs {
-            let scc_u32 = u32::try_from(scc_idx).unwrap_or(u32::MAX);
+            let scc_u32 = scc_idx.saturate::<u32>();
             for &node_u32 in sccs.component(scc_idx) {
-                let Ok(u) = usize::try_from(node_u32) else { continue };
-                let start = usize::try_from(adj_offsets.get(u).copied().unwrap_or(0)).unwrap_or(0);
-                let end = usize::try_from(adj_offsets.get(u.saturating_add(1)).copied().unwrap_or(0))
-                    .unwrap_or(start);
+                let u = u32_idx(node_u32);
+                let start = u32_idx(adj_offsets.get(u).copied().unwrap_or(0));
+                let end = u32_idx(adj_offsets.get(u.saturating_add(1)).copied().unwrap_or(0));
                 for &callee_u32 in adj.get(start..end).unwrap_or(&[]) {
-                    let Ok(v) = usize::try_from(callee_u32) else { continue };
-                    let cs = usize::try_from(node_sccs.get(v).copied().unwrap_or(0)).unwrap_or(0);
+                    let v = u32_idx(callee_u32);
+                    let cs = u32_idx(node_sccs.get(v).copied().unwrap_or(0));
                     if cs != scc_idx {
                         if let Some(rc) = remaining_callers.get_mut(v) {
                             *rc = rc.saturating_add(1);
@@ -7064,7 +7055,7 @@ where
                             if let Some(d) = scc_caller_deg.get_mut(cs) {
                                 *d = d.saturating_add(1);
                             }
-                            let cs_u32 = u32::try_from(cs).unwrap_or(u32::MAX);
+                            let cs_u32 = cs.saturate::<u32>();
                             scc_rev_edges.push((cs_u32, scc_u32));
                         }
                     }
@@ -7078,7 +7069,7 @@ where
     let mut acc = 0usize;
     for &deg in scc_caller_deg.iter() {
         scc_callers_offsets.push(acc);
-        acc = acc.saturating_add(usize::try_from(deg).unwrap_or(0));
+        acc = acc.saturating_add(u32_idx(deg));
     }
     scc_callers_offsets.push(acc);
     let mut caller_cursor: AVec<'a, usize> = Vec::with_capacity_in(num_sccs, alloc);
@@ -7088,7 +7079,7 @@ where
     let mut scc_callers: AVec<'a, u32> = Vec::with_capacity_in(acc, alloc);
     scc_callers.resize(acc, 0);
     for &(callee_scc, caller_scc) in scc_rev_edges.iter() {
-        let cs = usize::try_from(callee_scc).unwrap_or(0);
+        let cs = u32_idx(callee_scc);
         if let Some(cur) = caller_cursor.get_mut(cs) {
             if let Some(dst) = scc_callers.get_mut(*cur) {
                 *dst = caller_scc;
@@ -7109,7 +7100,7 @@ where
         let end = scc_callers_offsets.get(scc_idx.saturating_add(1)).copied().unwrap_or(start);
         let mut h = 0u32;
         for &caller_u32 in scc_callers.get(start..end).unwrap_or(&[]) {
-            let caller = usize::try_from(caller_u32).unwrap_or(0);
+            let caller = u32_idx(caller_u32);
             let next = scc_top_height.get(caller).copied().unwrap_or(0).saturating_add(1);
             if next > h {
                 h = next;
@@ -7272,7 +7263,7 @@ where
         batch_sccs.clear();
         batch_scc_spans.clear();
         while let Some((prio, scc_u32)) = ready_missed.pop() {
-            let scc_idx = usize::try_from(scc_u32).unwrap_or(0);
+            let scc_idx = u32_idx(scc_u32);
             let comp = sccs.component(scc_idx);
             if !batch_nodes.is_empty()
                 && batch_nodes.len().saturating_add(comp.len()) > batch_cap
@@ -7283,9 +7274,7 @@ where
             let span_start = batch_nodes.len();
             batch_sccs.push(scc_idx);
             for &node_u32 in comp {
-                if let Ok(u) = usize::try_from(node_u32) {
-                    batch_nodes.push(u);
-                }
+                batch_nodes.push(u32_idx(node_u32));
             }
             let span_len = batch_nodes.len().saturating_sub(span_start);
             batch_scc_spans.push((scc_idx, span_start, span_len));
@@ -7388,14 +7377,12 @@ where
                             slot.set_to(NodeFlags::HAS_INLINE_BODY, false);
                         }
                         // Baseline `HomeCodeStore` record still directly calls its `adj` callees.
-                        let start = usize::try_from(adj_offsets.get(u).copied().unwrap_or(0)).unwrap_or(0);
-                        let end = usize::try_from(adj_offsets.get(u.saturating_add(1)).copied().unwrap_or(0))
-                            .unwrap_or(start);
+                        let start = u32_idx(adj_offsets.get(u).copied().unwrap_or(0));
+                        let end = u32_idx(adj_offsets.get(u.saturating_add(1)).copied().unwrap_or(0));
                         let nflags = nodes.flags_mut();
                         for &callee_u32 in adj.get(start..end).unwrap_or(&[]) {
-                            if let Ok(v) = usize::try_from(callee_u32)
-                                && let Some(slot) = nflags.get_mut(v)
-                            {
+                            let v = u32_idx(callee_u32);
+                            if let Some(slot) = nflags.get_mut(v) {
                                 slot.set(NodeFlags::LIVE_AFTER_INLINE);
                             }
                         }
@@ -7508,12 +7495,11 @@ where
                     if let Some(&my_scc) = nodes.sccs().get(orig.node_idx)
                         && hot_sccs.contains(&my_scc)
                     {
-                        let start = usize::try_from(adj_offsets.get(orig.node_idx).copied().unwrap_or(0)).unwrap_or(0);
-                        let end = usize::try_from(adj_offsets.get(orig.node_idx.saturating_add(1)).copied().unwrap_or(0))
-                            .unwrap_or(start);
+                        let start = u32_idx(adj_offsets.get(orig.node_idx).copied().unwrap_or(0));
+                        let end = u32_idx(adj_offsets.get(orig.node_idx.saturating_add(1)).copied().unwrap_or(0));
                         for &callee_u32 in adj.get(start..end).unwrap_or(&[]) {
-                            if let Ok(callee_idx) = usize::try_from(callee_u32)
-                                && nodes.sccs().get(callee_idx).copied() != Some(my_scc)
+                            let callee_idx = u32_idx(callee_u32);
+                            if nodes.sccs().get(callee_idx).copied() != Some(my_scc)
                                 && let Some(&csym) = nodes.symbols().get(callee_idx)
                             {
                                 lower_callee_seeds.push(csym);
@@ -7550,12 +7536,11 @@ where
                         && let Some(orig) = batch_origins.get(b_idx)
                         && let Some(&my_scc) = nodes.sccs().get(orig.node_idx)
                     {
-                        let start = usize::try_from(adj_offsets.get(orig.node_idx).copied().unwrap_or(0)).unwrap_or(0);
-                        let end = usize::try_from(adj_offsets.get(orig.node_idx.saturating_add(1)).copied().unwrap_or(0))
-                            .unwrap_or(start);
+                        let start = u32_idx(adj_offsets.get(orig.node_idx).copied().unwrap_or(0));
+                        let end = u32_idx(adj_offsets.get(orig.node_idx.saturating_add(1)).copied().unwrap_or(0));
                         for &callee_u32 in adj.get(start..end).unwrap_or(&[]) {
-                            if let Ok(callee_idx) = usize::try_from(callee_u32)
-                                && nodes.sccs().get(callee_idx).copied() != Some(my_scc)
+                            let callee_idx = u32_idx(callee_u32);
+                            if nodes.sccs().get(callee_idx).copied() != Some(my_scc)
                                 && let Some(&csym) = nodes.symbols().get(callee_idx)
                             {
                                 cold_callee_seeds.push(csym);
@@ -7760,7 +7745,7 @@ where
                             return Err(ExportLtoError::BadRef {
                                 symbol: batch_origins.get(b_idx).map_or([0u8; 32], |o| o.symbol.0),
                                 what: "missing hot LTO body after mixed-batch merge",
-                                ref_id: u32::try_from(b_idx).unwrap_or(u32::MAX),
+                                ref_id: b_idx.saturate::<u32>(),
                             });
                         }
                     }
@@ -9201,21 +9186,21 @@ mod tests {
         let k_opt_all_pgo = compute_scc_lto_keys(&nodes, &adj_offsets, &adj, &sccs, prod, &opts_opt_all_with_pgo, None, None, alloc);
 
         for idx in 0..2 {
-            assert_eq!(
+            bstd::test::assert_eq!(
                 k_gated[idx], k_static_loops[idx],
                 "unprofiled pgo_gated_default defaults to NoPgoBehavior::StaticLoopsOnly and shares its SCC key"
             );
-            assert_eq!(
+            bstd::test::assert_eq!(
                 k_opt_all_no_pgo[idx], k_opt_all[idx],
                 "explicit NoPgoBehavior::OptAll without PGO canonicalizes to OptAll and shares SCC keys"
             );
-            assert_ne!(k_gated[idx], k_opt_all[idx], "default StaticLoopsOnly must isolate SCC key from OptAll (Rule 21)");
-            assert_ne!(k_gated[idx], k_fast_only[idx], "NoPgoBehavior::FastOnly must isolate SCC key (Rule 21)");
-            assert_ne!(k_static_loops[idx], k_fast_only[idx], "distinct NoPgoBehavior variants must isolate SCC key");
-            assert_ne!(k_gated[idx], k_pgo_flag[idx], "pgo_bytes presence bit must isolate SCC key");
-            assert_ne!(k_pgo_flag[idx], k_opt_all_pgo[idx], "PgoGated vs OptAll with PGO must isolate SCC key (Rule 21)");
-            assert_ne!(k_pgo_flag[idx], k_pgo_thresh[idx], "min_pgo_weight change must invalidate SCC key");
-            assert_ne!(k_pgo_flag[idx], k_pgo_no_loops[idx], "promote_unprofiled_loops change must invalidate SCC key");
+            bstd::test::assert_ne!(k_gated[idx], k_opt_all[idx], "default StaticLoopsOnly must isolate SCC key from OptAll (Rule 21)");
+            bstd::test::assert_ne!(k_gated[idx], k_fast_only[idx], "NoPgoBehavior::FastOnly must isolate SCC key (Rule 21)");
+            bstd::test::assert_ne!(k_static_loops[idx], k_fast_only[idx], "distinct NoPgoBehavior variants must isolate SCC key");
+            bstd::test::assert_ne!(k_gated[idx], k_pgo_flag[idx], "pgo_bytes presence bit must isolate SCC key");
+            bstd::test::assert_ne!(k_pgo_flag[idx], k_opt_all_pgo[idx], "PgoGated vs OptAll with PGO must isolate SCC key (Rule 21)");
+            bstd::test::assert_ne!(k_pgo_flag[idx], k_pgo_thresh[idx], "min_pgo_weight change must invalidate SCC key");
+            bstd::test::assert_ne!(k_pgo_flag[idx], k_pgo_no_loops[idx], "promote_unprofiled_loops change must invalidate SCC key");
         }
         });
     }
@@ -9601,12 +9586,12 @@ mod tests {
             row_inlined(out_no_pgo.rows.as_slice(), r_cold_tiny).unwrap_or(0) >= 1,
             "zero-PGO default StaticLoopsOnly straight-line caller must inline tiny <=16-inst small_leaf"
         );
-        assert_eq!(
+        bstd::test::assert_eq!(
             row_inlined(out_no_pgo.rows.as_slice(), r_cold_med),
             Some(0),
             "zero-PGO default StaticLoopsOnly loop-free caller must route to Fast and skip >16-inst medium_leaf (Rule 23)"
         );
-        assert_eq!(
+        bstd::test::assert_eq!(
             row_inlined(out_no_pgo.rows.as_slice(), r_hot),
             Some(0),
             "zero-PGO default StaticLoopsOnly loop-free caller without PGO must route to Fast (Rule 23)"
@@ -9640,7 +9625,7 @@ mod tests {
             &no_cache,
         )
         .expect("explicit OptAll without PGO must succeed");
-        assert_eq!(out_opt_all.optimized_bodies, 6);
+        bstd::test::assert_eq!(out_opt_all.optimized_bodies, 6);
         assert!(
             row_inlined(out_opt_all.rows.as_slice(), r_loop).unwrap_or(0) >= 1,
             "explicit OptAll loop caller must inline medium_leaf"
@@ -10591,8 +10576,8 @@ mod tests {
             &cache1,
         )
         .expect("cold dead-strip run");
-        assert_eq!(out1.skipped_dead_emit, 1, "fully-inlined non-root helper MUST be dead-stripped (Rule 23)");
-        assert_eq!(out1.optimized_bodies, 3, "main, live callee, and addr-taken callee must emit");
+        bstd::test::assert_eq!(out1.skipped_dead_emit, 1, "fully-inlined non-root helper MUST be dead-stripped (Rule 23)");
+        bstd::test::assert_eq!(out1.optimized_bodies, 3, "main, live callee, and addr-taken callee must emit");
         assert!(cache1.snap.hits.load(Ordering::Relaxed) >= 4, "parallel sync_reader must serve BLZLIR02 reads");
         assert!(cache1.put_batches.load(Ordering::Relaxed) >= 1, "BLZOLT01 writes must flow through put_batch");
         assert!(
@@ -10635,9 +10620,9 @@ mod tests {
             &cache2,
         )
         .expect("warm dead-strip run");
-        assert_eq!(out2.skipped_dead_emit, 1, "warm run must keep r_helper dead-stripped via InlineOnly cache");
-        assert_eq!(out2.times.lir_hits, 0, "warm run must not decode any BLZLIR02");
-        assert_eq!(out2.times.emit_misses, 0, "warm run must not re-emit any function");
+        bstd::test::assert_eq!(out2.skipped_dead_emit, 1, "warm run must keep r_helper dead-stripped via InlineOnly cache");
+        bstd::test::assert_eq!(out2.times.lir_hits, 0, "warm run must not decode any BLZLIR02");
+        bstd::test::assert_eq!(out2.times.emit_misses, 0, "warm run must not re-emit any function");
         assert!(
             out2.rows.iter().any(|r| matches!(r, LtoRowResult::DeadStripped { row, .. } if *row == r_helper)),
             "warm run must return LtoRowResult::DeadStripped for r_helper"

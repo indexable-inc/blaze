@@ -933,14 +933,14 @@ impl<'c, 'm, 'w, 'o, 'i, 'id, 'p, 'f, 'r, 'g, D: blaze_core::Driver>
             Ok(()) => match lent.snapshot_in(*lent.alloc()) {
                 Ok(snapshot) => Some(HomeLtoSyncReader { snapshot }),
                 Err(why) => {
-                    let shown = owned_fmt(format_args!("{why}"), frame, heap.alloc());
+                    let shown = Self::format_display_in(&why, frame, heap);
                     bstd::error::ignored(why, Ignore::KeptAsWords);
                     init_fault = Some(LtoCacheFault::Read { key: [0u8; 32], why: shown });
                     None
                 }
             },
             Err(why) => {
-                let shown = owned_fmt(format_args!("{why}"), frame, heap.alloc());
+                let shown = Self::format_display_in(&why, frame, heap);
                 bstd::error::ignored(why, Ignore::KeptAsWords);
                 init_fault = Some(LtoCacheFault::Read { key: [0u8; 32], why: shown });
                 None
@@ -972,8 +972,16 @@ impl<'c, 'm, 'w, 'o, 'i, 'id, 'p, 'f, 'r, 'g, D: blaze_core::Driver>
         self.io_error.borrow_mut().take()
     }
 
+    fn format_display_in(
+        why: &dyn core::fmt::Display,
+        frame: &Frame,
+        heap: &'static blaze_own::Heap,
+    ) -> AString<'static> {
+        owned_fmt(format_args!("{why}"), frame, heap.alloc())
+    }
+
     fn format_lent(&self, why: blaze_cas::plain::LentError) -> AString<'static> {
-        let shown = owned_fmt(format_args!("{why}"), self.frame, self.heap.alloc());
+        let shown = Self::format_display_in(&why, self.frame, self.heap);
         bstd::error::ignored(why, Ignore::KeptAsWords);
         shown
     }
@@ -1807,7 +1815,7 @@ mod tests {
             buf.resize(warm_bytes, 0x5A);
             core::hint::black_box(buf.as_slice());
         }
-        assert_eq!(trims, 0, "worker scratch reset below 256 MiB must trigger zero per-fn madvise trims");
+        bstd::test::assert_eq!(trims, 0, "worker scratch reset below 256 MiB must trigger zero per-fn madvise trims");
         assert!(
             scratch.committed() >= warm_bytes,
             "warm working set must remain committed without purge/reuse churn (committed={})",
@@ -1837,7 +1845,7 @@ mod tests {
     fn lto_select_export_tier_policy_defaults_to_static_loops_only() {
         use blaze_ladder::run::make_one::export_lto::{AotTierPolicy, NoPgoBehavior};
 
-        assert_eq!(
+        bstd::test::assert_eq!(
             select_export_tier_policy(false, false),
             AotTierPolicy::PgoGated {
                 min_pgo_weight: 100,
@@ -1845,7 +1853,7 @@ mod tests {
                 without_pgo: NoPgoBehavior::StaticLoopsOnly,
             }
         );
-        assert_eq!(select_export_tier_policy(true, false), AotTierPolicy::OptAll);
-        assert_eq!(select_export_tier_policy(true, true), AotTierPolicy::OptAll);
+        bstd::test::assert_eq!(select_export_tier_policy(true, false), AotTierPolicy::OptAll);
+        bstd::test::assert_eq!(select_export_tier_policy(true, true), AotTierPolicy::OptAll);
     }
 }
