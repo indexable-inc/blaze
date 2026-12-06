@@ -32,8 +32,9 @@ again: it builds only what the edit changed, from the records the last run kept.
   namespaces ([build-scripts.md](plan/design/build-scripts.md)), or, where a
   user may not make them (Ubuntu 23.10 on), confined with Landlock (Linux 5.13 on), or blaze's
   micro-VM.
-  Where neither can be had, as in a container whose default seccomp profile refuses `io_uring` or
-  Landlock, pass the minimal profile in `examples/docker/seccomp-blaze.json` (see
+  Where neither can be had, as in a container whose default seccomp profile refuses `io_uring`,
+  Landlock, or `blaze test`'s unprivileged namespace/mount syscalls, pass the minimal profile in
+  `examples/docker/seccomp-blaze.json` (see
   [docker.md](docker.md) for the profile and a multi-stage BuildKit Dockerfile) rather than
   disabling seccomp completely; where a managed runner forbids custom profiles, fall back to
   `--security-opt seccomp=unconfined` (`options: --security-opt seccomp=unconfined` for a GitHub
