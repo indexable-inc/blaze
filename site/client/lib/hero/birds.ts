@@ -47,8 +47,8 @@ export type Spot = {
 	ground?: boolean;
 	/** Clinging: tipped this far about its own z onto what it grips (a quarter turn, head down a post's side). */
 	tilt?: number;
-	/** On the robot (its aerial or palm): on its feet there, not on the ground (no fox stalks it). */
-	on?: 'robot';
+	/** On the robot (its aerial or palm), or the feeder's tray (projects.ts): on its feet there, not on the ground (no fox stalks it). */
+	on?: 'robot' | 'feeder';
 };
 /**
  * What the Sim asks of a bird at second `at` (behave.ts `Sim.birdMoves`, newest last; story.ts hands them to the
@@ -65,7 +65,7 @@ export type Spot = {
  * looking round, and home). `on` `robot`: `to` is on the robot (its palm for a `visit`, its aerial for a
  * `perch`), and the Sim keeps it there as the robot sways (behave.ts `Sim.stepTrust`): the bird rides it.
  */
-export type BirdMove = { bird: number; at: number; kind: 'flush' | 'hop' | 'flutter' | 'visit' | 'forage' | 'perch'; from?: V3; to?: V3; yaw?: number; stay?: number; on?: 'robot' };
+export type BirdMove = { bird: number; at: number; kind: 'flush' | 'hop' | 'flutter' | 'visit' | 'forage' | 'perch'; from?: V3; to?: V3; yaw?: number; stay?: number; on?: 'robot' | 'feeder' };
 /**
  * One leg of a bird's day: from a spot to a spot, starting at `t0`, `dur` seconds long. On the ground or the ivy:
  * `run` (a dash on its legs), `eat` (the robin at its `worm`: `EAT`), `pick` (pecks at the ivy or a crumb). `cut`: the
@@ -728,13 +728,13 @@ export const TRUST = { settle: 1.5, odds: 0.6, sit: [3, 9] as const, margin: 1, 
  * drawn: a ball of radius `room` round its path; within `PERCH_ROOM` of where it leaves or lands, where it stands
  * right on what holds it, its body's ball, `BODY_BALL`).
  */
-export function robotVisitFlight(i: number, time: number, wetAt: WetAt, moves: readonly BirdMove[], to: V3, yaw: number, clear: (p: V3, room: number) => boolean): number | null {
+export function robotVisitFlight(i: number, time: number, wetAt: WetAt, moves: readonly BirdMove[], to: V3, yaw: number, clear: (p: V3, room: number) => boolean, on: 'robot' | 'feeder' = 'robot'): number | null {
 	const w = where(birdLegs(i, time, wetAt, moves), home(i), time);
 	if (w.leg ? !afoot(w.leg) : w.since < 1) return null;
-	const m: BirdMove = { bird: i, at: time, kind: 'perch', to, yaw, stay: 30, on: 'robot' };
+	const m: BirdMove = { bird: i, at: time, kind: 'perch', to, yaw, stay: 30, on };
 	const legs = birdLegs(i, time + 40, wetAt, [...moves, m]).filter((l) => l.t0 >= time - 1e-6);
 	const there = legs[0];
-	const back = legs.find((l) => l.kind === 'fly' && l.from.on === 'robot');
+	const back = legs.find((l) => l.kind === 'fly' && l.from.on === on);
 	if (!there || !back) return null;
 	for (const [l, a, b] of [[there, there.from.at, to], [back, to, back.to.at]] as const) {
 		for (let k = 1; k < 48; k++) {

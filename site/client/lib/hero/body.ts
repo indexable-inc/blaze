@@ -286,7 +286,7 @@ export class Give {
 	private other: number[] | null = null;
 	private otherFor = 0;
 	private kept = false;
-	/** Told to hold itself another way for so many steps, wherever its root goes meanwhile (a tail put up before a turn it would be swept into things by). */
+	/** Told to hold itself another way for so many steps, wherever its root goes meanwhile (a tail put up before a turn it would be swept into things by; an arm led back round the robot's barrel, behave.ts `Robot.giveWay`). */
 	take(alt: readonly number[], steps: number): void {
 		this.other = alt.slice();
 		this.otherFor = steps;

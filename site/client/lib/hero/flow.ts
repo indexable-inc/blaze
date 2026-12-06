@@ -78,7 +78,8 @@ const ITERATIONS = 300;
  */
 export function airSolids(): Solid[] {
 	const air = new Set(['machine', 'machine-rear', 'tree', 'great-tree']);
-	const stood = [...SOLIDS.filter((s) => !air.has(s.name)), ...TRUNKS_AIR].map((s) => (s.name === 'desk' ? s : { ...s, h: s.h + (slabAt(s.x, s.z) ? FLOOR : Math.max(0, heightAt(s.x, s.z))) }));
+	// (The desk and what the robot builds have their tops above y 0 already, projects.ts: a bird lights on the feeder's tray.)
+	const stood = [...SOLIDS.filter((s) => !air.has(s.name)), ...TRUNKS_AIR].map((s) => (s.name === 'desk' || s.name.startsWith('works') || s.name === 'heap' ? s : { ...s, h: s.h + (slabAt(s.x, s.z) ? FLOOR : Math.max(0, heightAt(s.x, s.z))) }));
 	return [...bodySolids(stood), ...MACHINE_AIR];
 }
 
