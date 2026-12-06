@@ -910,29 +910,35 @@ mod tests {
             with_brand(|brand| {
                 let mut handler = DirectFsHandler::new(backend, TaskId(22), brand, alloc);
                 let ro = handler.root().narrow_read_only();
-                let file = handler
-                    .perform(ro.open_read(target.clone()), |p| match p {
+                let file = match handler.perform(ro.open_read(target.clone()), |p| match p {
+                    Perform::Answered(res) => res,
+                    _ => unreachable!(),
+                }) {
+                    Ok(Ok(file)) => file,
+                    Ok(Err(err)) => panic!("open_read ok: {err:?}"),
+                    Err(err) => panic!("open_read handler ok: {err:?}"),
+                };
+                let filled = match handler.perform(
+                    file.read_into(ReadIntoOpts {
+                        at: ByteOffset(0),
+                        buf: DmaBuf::with_capacity_in(
+                            ByteLen(u32::try_from(expected_len + 32).expect("len fits u32")),
+                            alloc,
+                        ),
+                    }),
+                    |p| match p {
                         Perform::Answered(res) => res,
                         _ => unreachable!(),
-                    })
-                    .expect("open_read handler ok")
-                    .expect("open_read ok");
-                let filled = handler
-                    .perform(
-                        file.read_into(ReadIntoOpts {
-                            at: ByteOffset(0),
-                            buf: DmaBuf::with_capacity_in(
-                                ByteLen((expected_len + 32) as u32),
-                                alloc,
-                            ),
-                        }),
-                        |p| match p {
-                            Perform::Answered(res) => res,
-                            _ => unreachable!(),
-                        },
-                    )
-                    .expect("read_into handler ok")
-                    .expect("read_into ok");
+                    },
+                ) {
+                    Ok(Ok(filled)) => filled,
+                    Ok(Err(err)) => {
+                        let why = err.error;
+                        err.buf.release();
+                        panic!("read_into ok: {why:?}");
+                    }
+                    Err(err) => panic!("read_into handler ok: {err:?}"),
+                };
                 assert_eq!(filled.filled, ByteLen(expected_len as u32));
                 out.extend_from_slice(filled.buf.as_slice());
                 filled.buf.release();
@@ -975,29 +981,35 @@ mod tests {
                 );
 
                 let ro = root.narrow_read_only();
-                let file = handler
-                    .perform(ro.open_read(target.clone()), |p| match p {
+                let file = match handler.perform(ro.open_read(target.clone()), |p| match p {
+                    Perform::Answered(res) => res,
+                    _ => unreachable!(),
+                }) {
+                    Ok(Ok(file)) => file,
+                    Ok(Err(err)) => panic!("open_read ok: {err:?}"),
+                    Err(err) => panic!("open_read handler ok: {err:?}"),
+                };
+                let filled = match handler.perform(
+                    file.read_into(ReadIntoOpts {
+                        at: ByteOffset(0),
+                        buf: DmaBuf::with_capacity_in(
+                            ByteLen(u32::try_from(payload.len() + 32).expect("len fits u32")),
+                            alloc,
+                        ),
+                    }),
+                    |p| match p {
                         Perform::Answered(res) => res,
                         _ => unreachable!(),
-                    })
-                    .expect("open_read handler ok")
-                    .expect("open_read ok");
-                let filled = handler
-                    .perform(
-                        file.read_into(ReadIntoOpts {
-                            at: ByteOffset(0),
-                            buf: DmaBuf::with_capacity_in(
-                                ByteLen((payload.len() + 32) as u32),
-                                alloc,
-                            ),
-                        }),
-                        |p| match p {
-                            Perform::Answered(res) => res,
-                            _ => unreachable!(),
-                        },
-                    )
-                    .expect("read_into handler ok")
-                    .expect("read_into ok");
+                    },
+                ) {
+                    Ok(Ok(filled)) => filled,
+                    Ok(Err(err)) => {
+                        let why = err.error;
+                        err.buf.release();
+                        panic!("read_into ok: {why:?}");
+                    }
+                    Err(err) => panic!("read_into handler ok: {err:?}"),
+                };
                 assert_eq!(filled.filled, ByteLen(payload.len() as u32));
                 out.extend_from_slice(filled.buf.as_slice());
                 filled.buf.release();

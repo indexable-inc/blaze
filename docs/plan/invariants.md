@@ -705,6 +705,11 @@ By level: 242 tested, 92 simulated, 1 model-checked, 16 proved.
 - **`property_zstd_round_trip_and_hostile_bytes_never_panic`** *tested* (`crates/blaze-zstd/src/tests.rs`): RFC 8878 Zstandard compression and decompression round-trip across arbitrary inputs and hostile bytes never panic.
   Controls: `skipped_checksum`.
 
+### front2_consts_macros
+
+- **`macro_written_bodies_resolve_by_their_marks`** *tested* (`crates/blaze-ladder/tests/front2_consts_macros/front2_token_mark_bodies.rs`): macro-written item bodies resolve paths by their tokens' hygiene marks identically over solved names and over stored records. (i) and (ii) over the solved names, then over the records of the same solve. Prints `front2_token_mark_bodies names: in_body: clean; by_item: clean; by_item_stmt: clean`, the same line for `records`, and `test macro_written_bodies_resolve_by_their_marks ... ok`.
+  Controls: `the_callers_measure_and_the_module_input`.
+
 ### harness
 
 - **`every_event_reaches_the_newest_live_listener_or_is_refused`** *tested* (`crates/harness/harness/src/ui_feed.rs`): every event reaches only the newest live listener of its REPL, or is refused when no listener is live.
@@ -758,8 +763,6 @@ By level: 242 tested, 92 simulated, 1 model-checked, 16 proved.
   Controls: `a_hash_of_file_positions`.
 - **`a_carried_table_is_a_list_of_pairs_under_any_operations`** *tested* (`crates/blaze-id/tests/identity.rs`): after any inserts, removes, lookups and retains, a carried table holds the entries a list of pairs under the same operations holds, and each operation gives back what the list's does.
   Controls: `a_remove_forgotten`.
-- **`macro_written_bodies_resolve_by_their_marks`** *tested* (`crates/blaze-ladder/tests/front2_token_mark_bodies.rs`): macro-written item bodies resolve paths by their tokens' hygiene marks identically over solved names and over stored records. (i) and (ii) over the solved names, then over the records of the same solve. Prints `front2_token_mark_bodies names: in_body: clean; by_item: clean; by_item_stmt: clean`, the same line for `records`, and `test macro_written_bodies_resolve_by_their_marks ... ok`.
-  Controls: `the_callers_measure_and_the_module_input`.
 
 ## Refinements
 
@@ -992,7 +995,7 @@ Every promise of a doc comment or an effect attribute and how it is held
 `Evidence:` or `Unverified:`, an effect attribute, a `# Safety` obligation, a proved contract.
 A checked attribute and an obligation are counted, not listed.
 
-6313 claims. By level: 30 none, 481 unverified, 425 obligation, 5330 checked, 7 tested, 2 simulated, 0 model-checked, 38 proved.
+6366 claims. By level: 30 none, 481 unverified, 429 obligation, 5379 checked, 7 tested, 2 simulated, 0 model-checked, 38 proved.
 
 ### Totals
 
@@ -1034,15 +1037,16 @@ A checked attribute and an obligation are counted, not listed.
 | blaze-sort | 0 | 0 | 5 | 0 | 0 | 0 | 0 | 0 |
 | blaze-sql | 0 | 0 | 0 | 179 | 0 | 0 | 0 | 0 |
 | blaze-sqlite | 4 | 0 | 1 | 6 | 0 | 0 | 0 | 0 |
-| blaze-std | 0 | 70 | 19 | 1628 | 0 | 0 | 0 | 0 |
+| blaze-std | 0 | 70 | 19 | 1631 | 0 | 0 | 0 | 0 |
 | blaze-surface | 0 | 0 | 3 | 0 | 0 | 0 | 0 | 0 |
-| blaze-sys | 0 | 359 | 112 | 2293 | 0 | 0 | 0 | 0 |
+| blaze-sys | 0 | 359 | 112 | 2339 | 0 | 0 | 0 | 0 |
 | blaze-text | 0 | 0 | 4 | 0 | 0 | 0 | 0 | 0 |
-| blaze-trace | 0 | 0 | 1 | 0 | 0 | 0 | 0 | 0 |
+| blaze-trace | 0 | 0 | 5 | 0 | 0 | 0 | 0 | 0 |
 | blaze-url | 0 | 5 | 0 | 53 | 0 | 0 | 0 | 0 |
 | consts | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 1 |
 | defaults | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 1 |
 | derives | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 3 |
+| front2_borrowck | 0 | 0 | 0 | 4 | 0 | 0 | 0 | 0 |
 | gpu | 0 | 0 | 2 | 0 | 0 | 0 | 0 | 0 |
 | harness-browser | 0 | 0 | 3 | 0 | 0 | 0 | 0 | 0 |
 | harness-mach | 0 | 0 | 3 | 0 | 0 | 0 | 0 | 0 |
@@ -1056,7 +1060,6 @@ A checked attribute and an obligation are counted, not listed.
 | queue | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 3 |
 | ranges | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 2 |
 | syntax-tree | 0 | 0 | 2 | 0 | 0 | 0 | 0 | 0 |
-| tests | 0 | 0 | 0 | 4 | 0 | 0 | 0 | 0 |
 | theorems | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 2 |
 | traits | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 1 |
 | x1-waker-01 | 0 | 0 | 1 | 0 | 0 | 0 | 0 | 0 |
@@ -1165,8 +1168,8 @@ A checked attribute and an obligation are counted, not listed.
 - **`blaze-sim::tape::new_in#1`** *unverified* trusted (`crates/blaze-sim/src/tape.rs:109`): `new_in` is pure Unverified: Allocator::clone copies an allocator handle without side effects.
 - **`blaze-sim::tape::new_in#2`** *unverified* trusted (`crates/blaze-sim/src/tape.rs:109`): `new_in` is nopanic Unverified: Allocator::clone copies an allocator handle without panicking.
 - **`blaze-sim::tape::new_in#3`** *unverified* trusted (`crates/blaze-sim/src/tape.rs:109`): `new_in` is nonblocking Unverified: Allocator::clone copies an allocator handle without blocking.
-- **`blaze-sim::text::print_runs#1`** *unverified* trusted (`crates/blaze-sim/src/text.rs:46`): `print_runs` is pure Unverified: fmt::write of u64/usize into &mut String never blocks, suspends, or mutates ambient state.
-- **`blaze-sim::text::print_runs#2`** *unverified* trusted (`crates/blaze-sim/src/text.rs:46`): `print_runs` is nonblocking Unverified: fmt::write of u64/usize into &mut String never blocks.
+- **`blaze-sim::text::print_runs#1`** *unverified* trusted (`crates/blaze-sim/src/text.rs:132`): `print_runs` is pure Unverified: fmt::write of u64/usize into &mut String never blocks, suspends, or mutates ambient state.
+- **`blaze-sim::text::print_runs#2`** *unverified* trusted (`crates/blaze-sim/src/text.rs:132`): `print_runs` is nonblocking Unverified: fmt::write of u64/usize into &mut String never blocks.
 - **`blaze-sqlite::CText#1`** *none* none (`crates/blaze-sqlite/src/lib.rs:534`): `CText::bytes` ends in a NUL and holds no other. Upheld by `nul_terminated`, its one constructor.
 - **`blaze-sqlite::Connection#1`** *none* none (`crates/blaze-sqlite/src/lib.rs:450`): `Connection::db` is an open `sqlite3` handle from when the connection is made until its drop, which alone closes it. Upheld by `Connection::open_named`, the one constructor, and `Connection::drop`.
 - **`blaze-sqlite::Raw#1`** *none* none (`crates/blaze-sqlite/src/lib.rs:522`): `Raw::stmt` is a live statement prepared on `Raw::connection`, finalized by the raw's drop and by nothing else. Upheld by `Raw::prepare`, the one constructor, and `Raw::drop`.
@@ -1175,8 +1178,8 @@ A checked attribute and an obligation are counted, not listed.
 - **`blaze-std::block::superblock::superblock_digest#2`** *unverified* trusted (`crates/blaze-std/src/block/superblock.rs:87`): `superblock_digest` is nopanic Unverified: BLAKE3 update/finalize operates on bounded stack chunks and never panics.
 - **`blaze-std::clock::checked_add#2`** *unverified* trusted (`crates/blaze-std/src/clock.rs:54`): `checked_add` is nopanic Unverified: core::time::Duration::checked_add returns None on overflow and never panics.
 - **`blaze-std::clock::checked_sub#2`** *unverified* trusted (`crates/blaze-std/src/clock.rs:64`): `checked_sub` is nopanic Unverified: core::time::Duration::checked_sub returns None on underflow and never panics.
-- **`blaze-std::cx::stopped#1`** *unverified* trusted (`crates/blaze-std/src/cx.rs:1117`): `stopped` is noalloc Unverified: Io::now reads the monotonic clock without allocating.
-- **`blaze-std::cx::stopped#2`** *unverified* trusted (`crates/blaze-std/src/cx.rs:1117`): `stopped` is nonblocking Unverified: Io::now reads the monotonic clock without blocking.
+- **`blaze-std::cx::stopped#1`** *unverified* trusted (`crates/blaze-std/src/cx.rs:1121`): `stopped` is noalloc Unverified: Io::now reads the monotonic clock without allocating.
+- **`blaze-std::cx::stopped#2`** *unverified* trusted (`crates/blaze-std/src/cx.rs:1121`): `stopped` is nonblocking Unverified: Io::now reads the monotonic clock without blocking.
 - **`blaze-std::env::new#1`** *unverified* trusted (`crates/blaze-std/src/env.rs:90`): `new` is pure Unverified: Arc::from(raw) allocates a fresh immutable Arc<str> and never mutates ambient state.
 - **`blaze-std::eval::code_id_of#1`** *unverified* trusted (`crates/blaze-std/src/eval.rs:136`): `code_id_of` is pure Unverified: hashes static TypeInfo metadata under a fixed domain key.
 - **`blaze-std::eval::code_id_of#2`** *unverified* trusted (`crates/blaze-std/src/eval.rs:136`): `code_id_of` is nopanic Unverified: Feed::write_str is infallible and POINT_DOMAIN fits DOMAIN_SLOTS.
@@ -1190,7 +1193,7 @@ A checked attribute and an obligation are counted, not listed.
 - **`blaze-std::image::png::decode#1`** *unverified* trusted (`crates/blaze-std/src/image/png.rs:172`): `decode` is pure Unverified: blaze_deflate::ZlibInto::feed is deterministic pure inflation; only Huffman::build's Iterator::sum lacks an expect row.
 - **`blaze-std::image::png::encode#1`** *unverified* trusted (`crates/blaze-std/src/image/png.rs:347`): `encode` is pure Unverified: Allocator::clone copies an allocator handle without side effects.
 - **`blaze-std::image::png::encode#2`** *unverified* trusted (`crates/blaze-std/src/image/png.rs:347`): `encode` is nonblocking Unverified: Allocator::clone copies an allocator handle without blocking.
-- **`blaze-std::io::clone#1`** *unverified* trusted (`crates/blaze-std/src/io.rs:371`): `clone` is nopanic Unverified: Arc::clone only aborts on isize::MAX refcount overflow.
+- **`blaze-std::io::clone#1`** *unverified* trusted (`crates/blaze-std/src/io.rs:375`): `clone` is nopanic Unverified: Arc::clone only aborts on isize::MAX refcount overflow.
 - **`blaze-std::kv::of#2`** *unverified* trusted (`crates/blaze-std/src/kv.rs:68`): `of` is nopanic Unverified: str::get(..cut) returns Option and core::str::is_char_boundary's internal check never panics.
 - **`blaze-std::mem::alloc_slice_copy#1`** *unverified* trusted (`crates/blaze-std/src/mem.rs:440`): `alloc_slice_copy` is nonblocking Unverified: Frame bump allocation only takes Region's short internal mutex (and one-time Mutex::init), never performs blocking I/O.
 - **`blaze-std::mem::alloc_str#1`** *unverified* trusted (`crates/blaze-std/src/mem.rs:434`): `alloc_str` is nonblocking Unverified: Frame bump allocation only takes Region's short internal mutex (and one-time Mutex::init), never performs blocking I/O.
