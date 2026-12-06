@@ -59,8 +59,13 @@ for (const cmd of document.querySelectorAll<HTMLElement>('code.cmd[data-copy]'))
 			return;
 		}
 		say(done?.textContent ?? 'Copied.', 'copied');
+		// The plate lights for a moment (styles/home.css `data-lit`; nothing where motion is reduced): restarted on each copy.
+		cmd.removeAttribute('data-lit');
+		void cmd.offsetWidth;
+		cmd.setAttribute('data-lit', '');
 		scene?.dispatchEvent(new CustomEvent('hero-copy'));
 	};
+	cmd.addEventListener('animationend', () => cmd.removeAttribute('data-lit'));
 	cmd.addEventListener('click', () => {
 		const sel = getSelection();
 		if (sel && !sel.isCollapsed && cmd.contains(sel.anchorNode)) return;

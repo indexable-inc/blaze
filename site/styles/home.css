@@ -656,8 +656,16 @@ a:focus-visible, button:focus-visible, [tabindex]:focus-visible {
 .cmd[role="button"]:hover .cmd-hint, .cmd:focus-visible .cmd-hint { color: var(--flame); }
 .cmd:focus-visible { outline: var(--px) solid var(--flame); outline-offset: var(--px); }
 .cmd:focus-visible .cmd-key { display: inline-block; }
-.cmd[role="button"]:active { translate: 0 var(--px); }
-/* Copied: the plate says so in place of the command for two seconds (client/home.ts), in the fire's light. */
+/* Copied: the plate says so in place of the command for two seconds (client/home.ts), in the fire's light. The plate
+   itself never moves; where motion is allowed it is lit one step brighter for about six frames, then is dark again at
+   once (`data-lit`, stepped, the way a terminal's line lights). */
+@media (prefers-reduced-motion: no-preference) {
+  .cmd[data-lit] { animation: cmd-lit 0.1s steps(1, end); }
+}
+@keyframes cmd-lit {
+  from { background: #2a2f27; }
+  to { background: #2a2f27; }
+}
 .cmd-done {
   position: absolute;
   inset: 0;

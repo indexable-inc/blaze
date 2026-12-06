@@ -92,8 +92,8 @@ export const PLACES = {
 	shadePivot: [POST[0] + 1.02, 3.32, POST[2] - 0.05] as V3,
 	needles: [[-4.25, 2.55, -1.64], [-3.55, 2.55, -1.64], [-2.85, 2.55, -1.64]] as V3[],
 	reels: [[-1.72, 1.42, -1.03], [-1.22, 1.42, -1.03]] as V3[],
-	/** The firebox door's glass: its middle (x, y) and its radius (it stands across x, facing the eye's side). */
-	doorGlass: [DOOR[0], DOOR[1], 0.56] as const,
+	/** The firebox door's glass: its middle (x, y), its radius and its plane's z (it stands across x, facing the eye's side). */
+	doorGlass: [DOOR[0], DOOR[1], 0.56, DOOR[2] + 0.05] as const,
 	/** The tape unit's window: its middle (x, y) and half its width and height. */
 	tapeWindow: [-1.475, 1.35, 0.475, 0.35] as const,
 	cable: [] as V3[],
@@ -122,7 +122,7 @@ export const GLASS = { door: 0, gauge: 1, crt: 2, lamp: 3, tape: 4, visor: 5, hu
 export const GLASS_KINDS: { tint: V3; reflect: number; blur: number; dome: number; grime: number; depth: number; shape: 0 | 1 | 2 | 3 }[] = [
 	// The firebox door: thick old glass, smoky green-brown, sooted at the top where the smoke curls against it, the
 	// fire well back behind it. The strongest highlight in the scene: it is the picture's middle.
-	{ tint: [0.72, 0.8, 0.68], reflect: 0.15, blur: 0.2, dome: 0, grime: 0.85, depth: 1, shape: 0 },
+	{ tint: [0.6, 0.68, 0.54], reflect: 0.15, blur: 0.2, dome: 0, grime: 0.85, depth: 1, shape: 0 },
 	// The gauges: small domed covers, clear and clean (someone wipes them to read them). A crisp dot and an arc; the
 	// needle sits a little back under the brass lip.
 	{ tint: [0.96, 0.96, 0.9], reflect: 0.12, blur: 0, dome: 0.9, grime: 0.12, depth: 0.55, shape: 1 },
@@ -466,7 +466,7 @@ function machine(mb: Mesh, r: Rng) {
 	mb.with({ who: WHO.firebox }, () => {
 		facing(mb, DOOR, () => {
 			mb.lathe([[0.78, 0], [0.78, 0.1], [0.66, 0.16], [0.56, 0.12], [0.56, 0]], 24, { col: C.ironDark, mat: MAT.iron, param: 60 });
-			mb.lathe([[0, 0.05], [PLACES.doorGlass[2], 0.05]], 24, { col: C.glass, mat: MAT.glow, param: 0, noline: true, caps: false });
+			mb.lathe([[0, PLACES.doorGlass[3] - DOOR[2]], [PLACES.doorGlass[2], PLACES.doorGlass[3] - DOOR[2]]], 24, { col: C.glass, mat: MAT.glow, param: 0, noline: true, caps: false });
 			for (let i = 0; i < 12; i++) {
 				const a = (i / 12) * TAU;
 				mb.box([Math.cos(a) * 0.7, 0.13, Math.sin(a) * 0.7], [0.07, 0.06, 0.07], { col: C.brass, noline: true });
