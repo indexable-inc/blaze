@@ -25,13 +25,14 @@
  * Everything here is a function of the seed and the inputs, in fixed steps: the same second gives the same picture.
  * No DOM and no GPU: scripts/hero-nav-check.ts runs it for hours and asserts that nobody walks through anything.
  */
-import { Spring, Stepper, WADDLE, ease, easeAngle, foxGait } from './gait';
-import { type M4, type Rng, type V3, clamp, lerp, rng, smooth, xform } from './math';
+import { Spring, Stepper, WADDLE, ease, easeAngle, foxGait, placeOf } from './gait';
+import { type M4, type Rng, type V3, clamp, lerp, lerp3, rng, smooth, translate, xform } from './math';
 import { type Disc, Field, Grid, type P2, type Pose, clear, dirOf, headingOf, turnTo, pathLength, poseSearch, solidDist } from './nav';
-import { ABONE, type Arm, FX, type FoxPose, RB, type RobotPose, TAIL_RS, foxBones, foxHead, robotArm, robotBody, robotHead, tailPoints, tailTo } from './rig';
+import { ABONE, type Arm, FX, type FoxPose, POLE, RB, type Reach, type RobotPose, TAIL_RS, armAngles, armPlaces, elbowAt, foxBones, foxHead, robotArm, robotBody, robotHead, tailPoints, tailTo } from './rig';
 import { CLEAR, DAY, type Weather } from './sky';
+import { windHere } from './wind';
 import { fillOf, inWater, shelterAt } from './water';
-import { ARM_RS, type Around, BARREL_R, type Ball, FOX_FEET, FOX_SPINE, Give, HEAD_RS, bodySolids, foxRoom, pushOut, solidDist3 } from './body';
+import { ARM_RS, type Around, BARREL_R, type Ball, FOX_FEET, FOX_SPINE, Give, HEAD_AT, HEAD_HALF, HEAD_RS, armClear, armRoom, bodySolids, foxRoom, pushOut, selfPush, solidDist3, toLocal } from './body';
 import { DESK, DESK_YAW, FLOOR, FOX, M, PLACES, POOLS, ROBOT, SCREEN, SOLIDS, STOVE, type Solid, heightAt, onDesk, slabAt } from './world';
 
 export const DT = 1 / 60;
@@ -61,7 +62,7 @@ export type SimInput = {
 	weather?: Weather;
 };
 /** Something that happened, for the picture and the ear: a foot or a paw set down, a foot down in a puddle, a key struck, a yawn, a shake. */
-export type SimEvent = { kind: 'step' | 'paw' | 'splash' | 'key' | 'yawn' | 'shake'; x: number; z: number; time: number; strength: number };
+export type SimEvent = { kind: 'step' | 'paw' | 'splash' | 'key' | 'yawn' | 'shake'; x: number; z: number; time: number; strength: number; /** A typing key: which hand landed on it (0 left, 1 right); a `key` without one is a line's last key (Enter). */ hand?: 0 | 1 };
 /** Whether (x, z) is in a puddle, grown by `by` metres. */
 /**
  * Whether a body standing at (x, z), `r` wide and `h` tall, is in the way of the fire's mirror image. From this
@@ -442,16 +443,20 @@ export class Mover {
 
 // ---------------------------------------------------------------- the two of them
 
-const hash = (n: number) => {
-	const s = Math.sin(n * 127.1 + 311.7) * 43758.5453;
-	return s - Math.floor(s);
-};
 /** 1 inside a..b, easing over `e` at each end. */
 const span = (x: number, a: number, b: number, e = 0.2) => smooth(a, a + e, x) * (1 - smooth(b - e, b, x));
 const bump = (x: number, at: number, w: number) => Math.exp(-((x - at) ** 2) / (w * w));
 const SCRATCH: M4[] = [];
-const arm = (pitch: number, spread: number, bend: number, twist = 0): Arm => ({ pitch, spread, bend, twist });
-const mixArm = (a: Arm, b: Arm, k: number): Arm => ({ pitch: lerp(a.pitch, b.pitch, k), spread: lerp(a.spread, b.spread, k), bend: lerp(a.bend, b.bend, k), twist: lerp(a.twist, b.twist, k) });
+/**
+ * The robot's arm poses are places (rig.ts `Reach`: the hand's and the elbow's, in the body's frame, written for the
+ * right arm). `arm` gives the places a set of joint angles puts them at, for a pose first written so; `reach` is a
+ * hand place with the elbow out, a little back and down (or to the side of the arm `pole` points); `mixArm` goes from
+ * one to another in a straight line, which the two-bone solve then makes an arm of.
+ */
+const arm = (pitch: number, spread: number, bend: number, twist = 0): Reach => armPlaces({ pitch, spread, bend, twist });
+const reach = (x: number, y: number, z: number, pole: V3 = POLE): Reach => elbowAt(1, [x, y, z], pole);
+const mixArm = (a: Reach, b: Reach, k: number): Reach => ({ hand: lerp3(a.hand, b.hand, k), elbow: lerp3(a.elbow, b.elbow, k) });
+const IDENT = translate(0, 0, 0);
 
 abstract class Walker {
 	mover: Mover;
@@ -468,6 +473,8 @@ abstract class Walker {
 	private gazeUntil = 0;
 	blinkAt = 2;
 	blink = 0;
+	/** How long the blink now begun takes to shut and open (`blinkGap`). */
+	blinkLen = 0.16;
 	/** At its story mark and waiting. */
 	ready = false;
 	footing: Footing;
@@ -666,8 +673,12 @@ abstract class Walker {
 		if (this.gaze && this.sim.time > this.gazeUntil) this.gaze = null;
 		// Blinks: a quick shut and open, now and then twice.
 		const t = this.sim.time;
-		if (t > this.blinkAt + 0.16) this.blinkAt = t + (this.r() < 0.2 ? 0.12 : 1.6 + 4.5 * this.r());
-		this.blink = t >= this.blinkAt ? Math.sin((Math.PI * (t - this.blinkAt)) / 0.16) : 0;
+		if (t > this.blinkAt + this.blinkLen) [this.blinkAt, this.blinkLen] = this.blinkGap(t);
+		this.blink = t >= this.blinkAt ? Math.sin((Math.PI * (t - this.blinkAt)) / this.blinkLen) : 0;
+	}
+	/** When the next blink begins (the last has just ended at `t`) and how long it takes. */
+	protected blinkGap(t: number): [number, number] {
+		return [t + (this.r() < 0.2 ? 0.12 : 1.6 + 4.5 * this.r()), 0.16];
 	}
 	/** Drops what it is doing and starts `first` (then its life goes on). */
 	interrupt(first?: Run) {
@@ -691,15 +702,136 @@ abstract class Walker {
 
 // ---------------------------------------------------------------- the robot
 
-const ARM_HANG = arm(0.06, 0.07, 0.3);
-/** The right hand on the kettle's lid, from `SPOTS.kettle` with the body leant 0.22 toward it (found by search over the rig: the hand is within a centimetre of the knob). */
-const ARM_LID = arm(2.0, -1.05, 0.4, -0.6);
-/** The right hand across its own face plate, one end and the other, with the head bowed 0.42 and turned 0.6 to that hand (by search over the rig). */
-const ARM_WIPE = [arm(1.9, -0.15, 1.0, 0), arm(2.1, 0.8, 0.6, 0.3)] as const;
-// (Elbows out, forearms in: both hands on the key tops before it, by search over the rig with the typing lean.)
-/** How far ahead of its middle the fox's head is, walking or standing. */
-/** Folded up before the chest: where an arm goes that has no room. */
-const ARM_KEYS = arm(1.0, 0.55, 1.2, -0.3);
+/**
+ * The robot's arm poses, as places in its body's frame (forward, up from the barrel's foot, out to the right), for
+ * the right arm. Its head is as wide as its shoulders and stands on them, and its arms are short: a hand cannot get
+ * over its head, so an arm that goes up goes up and OUT, clear of the head's side and its ear, where it shows from
+ * any side. (body.ts `armClear` keeps every pose and every way from one to another out of the body besides; these
+ * are written to be clear as they stand.)
+ */
+const ARM_HANG = arm(0.06, 0.1, 0.3);
+/** Both hands on the key tops before it, elbows out (with the typing lean). */
+const ARM_KEYS = reach(0.37, 0.5, 0.19);
+/**
+ * What it types, as a typist types: words of two to nine keys at six to eight a second, the hands mostly taking
+ * turns; a short pause at each space, a longer one at each line's end (after its Enter), and now and then a
+ * hesitation mid-word. Laid once, from its own seed, for `TYPE_LOOP` seconds, which then come round again: each
+ * hand's keys as the instants it lands on them (`at`), each with the time its hand is up before it (`up`) and
+ * whether it is the line's Enter (`enter`).
+ */
+const TYPE_LOOP = 240;
+const TYPED = (() => {
+	const r = rng(0x7e9);
+	const keys = [
+		{ at: [] as number[], up: [] as number[], enter: [] as boolean[] },
+		{ at: [] as number[], up: [] as number[], enter: [] as boolean[] },
+	];
+	const press = (hand: number, at: number, enter = false) => {
+		const k = keys[hand];
+		const last = k.at.length ? k.at[k.at.length - 1] : -1;
+		k.at.push(at);
+		k.up.push(Math.min(0.13, at - last - 0.01));
+		k.enter.push(enter);
+	};
+	let t = 0.4;
+	let hand = 0;
+	while (t < TYPE_LOOP - 2) {
+		const words = 4 + Math.floor(r() * 5);
+		for (let w = 0; w < words; w++) {
+			const len = 2 + Math.floor(r() * 8);
+			for (let k = 0; k < len; k++) {
+				if (r() < 0.65) hand = 1 - hand;
+				press(hand, t);
+				t += r.in(0.12, 0.17) + (r() < 0.04 ? r.in(0.35, 0.8) : 0);
+			}
+			// The space (a thumb), then the word's pause.
+			press(r() < 0.7 ? 1 : 0, t);
+			t += r.in(0.2, 0.32);
+		}
+		// Enter, with the right little finger; then the line's pause.
+		press(1, t, true);
+		t += r.in(0.7, 1.2);
+	}
+	return keys;
+})();
+/**
+ * The key a hand of the robot's typing is going for at second `t`: `id` (one per key, round after round), `land`
+ * (the second it lands) and `lift` (how far the hand is up off the keys now: `sin²` over the time it is up, 0 as
+ * it lands); null between keys. The hands' taps (`tapAt`) and the keys' sounds (`key` events) are both this.
+ */
+function typedKey(hand: number, t: number): { id: number; land: number; lift: number; enter: boolean } | null {
+	const round = Math.floor(t / TYPE_LOOP);
+	const u = t - round * TYPE_LOOP;
+	const { at, up, enter } = TYPED[hand];
+	let lo = 0;
+	let hi = at.length;
+	while (lo < hi) {
+		const mid = (lo + hi) >> 1;
+		if (at[mid] < u) lo = mid + 1;
+		else hi = mid;
+	}
+	if (lo === at.length || at[lo] - u > up[lo]) return null;
+	return { id: round * at.length + lo, land: t + (at[lo] - u), lift: Math.sin((Math.PI * (u - at[lo] + up[lo])) / up[lo]) ** 2, enter: enter[lo] };
+}
+/** Hands come up before the chest: startled, or in wonder. */
+const ARM_UP = reach(0.36, 0.58, 0.34);
+/** Thrown up and out to its side, palm to what startled it (the hand on the eye's side; the other clutches at its chest). */
+const ARM_FLINCH = reach(0.3, 0.7, 0.54);
+/** How far round from the eye (radians) a robot with both hands up may stand: its barrel's turn (`show`, 0.7) brings it the rest of the way to where both hands are clear of its head. */
+const TURN_TO_SHOW = 0.75;
+/** Up and out, a V: the cheer. And wider and a little back: the stretch. */
+const ARM_V = reach(0.04, 0.87, 0.62);
+const ARM_Y = reach(-0.03, 0.8, 0.71);
+/** A hand lifted off the keys, out to the side where it shows past the head from behind: over the last key. */
+const ARM_OVER = reach(0.3, 0.76, 0.56);
+/** Stretched up to the glass of a gauge, out past the head's side. */
+const ARM_GLASS = reach(0.21, 0.83, 0.6);
+/** A hand under the face plate's front edge: thinking. */
+const ARM_CHIN = reach(0.33, 0.6, 0.15, [0.2, -1, 0.8]);
+/** A hand flat at the brow's side, as high as it goes: shading its eyes. */
+const ARM_BROW = reach(0.28, 0.8, 0.5, [0, -0.6, 1]);
+/** A hand out before it, palm up: is it raining? */
+const ARM_PALM = reach(0.43, 0.5, 0.35);
+/**
+ * Every act of the robot's (`Robot.makePose`'s cases), how long it is usually played, and which hands act in it and
+ * so must show from the eye: `lead` the one on the eye's side (`Robot.leadR`), `right` the right one always, `both`,
+ * or `none` (hands on the keys or at its sides); and `spot`, for an act only ever played at one place (`SPOTS`), facing
+ * as it is there. scripts/hero-nav-check.ts plays each after each (the arms against the robot's own body in every
+ * blend), and each with acting hands at eight facings, or at its spot: an acting hand must not be behind its head or
+ * barrel from the eye.
+ */
+export const ROBOT_ACTS: Record<string, { dur: number; hands: 'lead' | 'right' | 'both' | 'none'; spot?: 'terminal' | 'gauge' | 'kettle' }> = {
+	type: { dur: 2, hands: 'none' },
+	enter: { dur: 0.5, hands: 'lead', spot: 'terminal' },
+	glance: { dur: 1.4, hands: 'none' },
+	read: { dur: 1.4, hands: 'none' },
+	think: { dur: 1.6, hands: 'lead' },
+	gaugeLook: { dur: 1.3, hands: 'lead', spot: 'gauge' },
+	gaugeTap: { dur: 1.5, hands: 'lead', spot: 'gauge' },
+	ack: { dur: 1, hands: 'none' },
+	nod: { dur: 0.8, hands: 'none' },
+	kettlePeer: { dur: 1.6, hands: 'none' },
+	kettleLid: { dur: 2.6, hands: 'right', spot: 'kettle' },
+	peer: { dur: 2.4, hands: 'none' },
+	lookUp: { dur: 2.6, hands: 'lead' },
+	wave: { dur: 1.4, hands: 'lead' },
+	startle: { dur: 0.5, hands: 'lead' },
+	storyKey: { dur: 1.5, hands: 'lead', spot: 'terminal' },
+	toFox: { dur: 1.5, hands: 'none' },
+	watch: { dur: 1.5, hands: 'none' },
+	awe: { dur: 1.5, hands: 'both' },
+	cheer: { dur: 2.5, hands: 'both' },
+	powerDown: { dur: 2.6, hands: 'none' },
+	powerUp: { dur: 2.3, hands: 'none' },
+	stretch: { dur: 1.5, hands: 'both' },
+	rainLook: { dur: 2.6, hands: 'lead' },
+	wipe: { dur: 1.8, hands: 'lead' },
+	handOut: { dur: 1.9, hands: 'lead' },
+	peek: { dur: 2, hands: 'lead' },
+};
+/** The kettle's knob (the lid's top), and how far a hand's middle rides over what it holds. */
+const KNOB: V3 = [STOVE[0], STOVE[1] + 0.63, STOVE[2]];
+const GRIP = 0.06;
 
 export class Robot extends Walker {
 	/** Powered down: squatting on its feet, eyes low. */
@@ -718,7 +850,8 @@ export class Robot extends Walker {
 		hy: new Spring(0, 2.6, 0.72),
 		hp: new Spring(0, 2.8, 0.7),
 		hr: new Spring(0, 2.6, 0.6),
-		a: Array.from({ length: 8 }, () => new Spring(0, 1.7, 0.68)),
+		/** The arms' places: the left hand, the left elbow, the right hand, the right elbow, three numbers each. */
+		a: Array.from({ length: 12 }, () => new Spring(0, 1.7, 0.68)),
 		aer0: new Spring(0, 2.3, 0.16),
 		aer1: new Spring(0, 2.0, 0.16),
 		hop: new Spring(0, 3.2, 0.4),
@@ -726,9 +859,14 @@ export class Robot extends Walker {
 	private sway = 0;
 	private roll = 0;
 	private bob = 0;
+	/** The act its one-handed pose was last chosen for, and whether the right hand does it. */
+	private actWas = '';
+	leadR = true;
 	private prevV = 0;
 	private acc = 0;
 	private key = 0;
+	/** For the ear (SOUND lane): the last key each hand was told to land on (`typedKey`'s `id`). */
+	private beatWas = [-1, -1];
 	private prevHp = 0;
 	/** In this rain it has gone to stand in the dry (it does not always). */
 	sheltering = false;
@@ -897,6 +1035,17 @@ export class Robot extends Walker {
 			yield* this.play('lookUp', 2.6 + this.r());
 			yield* this.idle(0.8 + this.r());
 		}
+	}
+	/** A rehearsal (`Sim.rehearse`): to each part's place, facing as it says, and its act played, one after another; then its life goes on. */
+	*rehearsal(parts: readonly Rehearsed[]): Run {
+		for (const p of parts) {
+			yield* this.rise();
+			if (p.spot) yield* this.goTo(p.spot.x, p.spot.z, p.face ?? p.spot.face, 0.5);
+			else if (p.face !== undefined) yield* this.turnTo(p.face);
+			while (this.sim.time < (p.at ?? 0)) yield;
+			yield* this.play(p.act, p.dur);
+		}
+		this.sim.rehearsing = false;
 	}
 	*nightPart(): Run {
 		const sim = this.sim;
@@ -1140,8 +1289,8 @@ export class Robot extends Walker {
 		let hop = 0;
 		let eyes = this.down ? 0.16 + 0.05 * Math.sin(t * 1.1) : 1;
 		// Arms swing against the feet as it walks; they hang, a little bent, when it stands.
-		let aL = arm(ARM_HANG.pitch + 0.42 * ahead * moving, ARM_HANG.spread, ARM_HANG.bend + 0.25 * moving);
-		let aR = arm(ARM_HANG.pitch - 0.42 * ahead * moving, ARM_HANG.spread, ARM_HANG.bend + 0.25 * moving);
+		let aL = arm(0.06 + 0.42 * ahead * moving, 0.1, 0.3 + 0.25 * moving);
+		let aR = arm(0.06 - 0.42 * ahead * moving, 0.1, 0.3 + 0.25 * moving);
 		// At the desk its hands are over it: they come up as it walks to the keys and go down as it leaves, so they
 		// never pass through the crate's edge.
 		const desk = 1 - smooth(0.2, 0.6, Math.hypot(m.x - SPOTS.terminal.x, m.z - SPOTS.terminal.z));
@@ -1167,18 +1316,12 @@ export class Robot extends Walker {
 			hp = -0.42 + 0.03 * Math.sin(t * 1.1);
 			hr = 0.08;
 			lean = 0.07;
-			aL = arm(0.02, 0.03, 0.1);
-			aR = arm(0.02, 0.03, 0.1);
+			aL = arm(0.02, 0.1, 0.1);
+			aR = arm(0.02, 0.1, 0.1);
 			lookFree = 0;
 		}
-		const tapAt = (hand: number) => {
-			// Keys in bursts: each hand comes down about seven times a second, not every time, and rests between words.
-			const beat = t * 7.3 + hand * 0.5;
-			const n = Math.floor(beat);
-			const word = hash(Math.floor(t * 1.15) * 3.1) > 0.22 ? 1 : 0;
-			const on = hash(n * 1.7 + hand * 9.1) > 0.3 ? 1 : 0;
-			return word * on * Math.sin(Math.PI * (beat - n)) ** 2;
-		};
+		// Keys as a typist strikes them (`typedKey`): words, a pause at each space, a longer one at each line's end.
+		const tapAt = (hand: number) => typedKey(hand, t)?.lift ?? 0;
 		// Hands over the keys, by `k`; `upL` and `upR` lift each off them (0 resting on a key). The lifts are quick and
 		// small: they are added after the arms' springs, which would swallow them.
 		let tapL = 0;
@@ -1194,6 +1337,36 @@ export class Robot extends Walker {
 		// Where the screen is from here, and where the one watching the picture is (the camera looks from +x, +z).
 		const scr = clamp(turnTo(m.h, headingOf(SCREEN[0] - m.x, SCREEN[2] - m.z)), -1, 1);
 		const cam = clamp(turnTo(m.h, -Math.PI / 4), -1.25, 1.25);
+		// A one-handed act is done with the hand on the eye's side of it (its right, when it is turned squarely to or
+		// from the eye): chosen as the act begins and kept to its end. `ls`: 1 for the right hand, -1 for the left.
+		if (a !== this.actWas) {
+			this.actWas = a;
+			this.leadR = Math.sin(m.h) + Math.cos(m.h) > -0.25;
+			// (The lid is to its right at the kettle, and the last key is the right hand's.)
+			if (a === 'kettleLid' || a === 'kettlePeer') this.leadR = true;
+			// Both hands up (in wonder, a cheer, a stretch) and its back to the eye: its head, as wide as its shoulders,
+			// hides one hand from anywhere behind it. Standing, it turns on the spot until it is no further round than its
+			// barrel's own turn (`show`) can bring the rest of the way.
+			const e = turnTo(m.h, -Math.PI / 4);
+			if (ROBOT_ACTS[a]?.hands === 'both' && m.still && Math.abs(e) > TURN_TO_SHOW) m.turn(m.h + e - Math.sign(e) * TURN_TO_SHOW);
+		}
+		const ls = this.leadR ? 1 : -1;
+		// An act done with the hands is done a little toward the eye: the barrel turns on its feet as far as it comfortably
+		// goes (40 degrees), so that a hand is not acted behind the head or the barrel. Both hands: the shorter way round.
+		// One: the way that brings that hand's side round to the eye (its back to the eye, the shorter way may be the
+		// other side's; side on with that hand nearest, no way). (`k`: how far into the act.)
+		const both = ROBOT_ACTS[a]?.hands === 'both';
+		const toward = both ? Math.sign(cam) : ls * Math.sign(Math.round(4 * (Math.cos(m.h) - Math.sin(m.h))) / 4);
+		const show = (k: number) => {
+			twist += toward * Math.min(0.7, Math.abs(cam)) * k;
+		};
+		const lead = (to: Reach, k: number) => {
+			if (this.leadR) aR = mixArm(aR, to, k);
+			else aL = mixArm(aL, to, k);
+		};
+		/** Its body and head as they were posed last step: for a hand that goes to a place in the world, or on its own head. */
+		const body = this.pose ? robotBody(this.pose) : IDENT;
+		const headIn = this.pose ? robotHead(this.pose, IDENT) : IDENT;
 		switch (a) {
 			case 'type': {
 				const k = smooth(0, 0.35, at);
@@ -1210,7 +1383,7 @@ export class Robot extends Walker {
 				// The right hand lifts, hangs a moment, and comes down on the last key.
 				const up = span(at, 0.0, 0.3, 0.12);
 				keys(1, 0, 0);
-				aR = mixArm(aR, arm(1.25, -0.2, 0.9), up);
+				lead(ARM_OVER, up);
 				hp += -0.22 + 0.2 * up;
 				hy += scr * smooth(0.25, 0.5, at);
 				hop = -0.012 * bump(at, 0.36, 0.05);
@@ -1240,8 +1413,9 @@ export class Robot extends Walker {
 				// A hand to its chin, head on one side, the aerial nodding.
 				const k = span(at, 0, this.actDur, 0.35);
 				keys(1 - k, 0, 0);
-				aL = mixArm(aL, arm(1.5, -0.5, 2.05, 0.3), k);
-				hr += 0.24 * k;
+				lead(ARM_CHIN, k);
+				show(k);
+				hr += 0.24 * k * ls;
 				hy += (0.8 * cam + 0.2 * Math.sin(at * 2.2)) * k;
 				hp += 0.16 * k;
 				lean += -0.04 * k;
@@ -1252,7 +1426,8 @@ export class Robot extends Walker {
 				hp += 0.5 * smooth(0, 0.5, at);
 				hy += 0.3 * Math.sin(at * 2.1) * smooth(0.3, 0.8, at);
 				lean += -0.07 * smooth(0, 0.5, at);
-				aR = mixArm(aR, arm(2.6, 0.25, 0.5), smooth(0.5, 1.2, at));
+				lead(ARM_GLASS, smooth(0.5, 1.2, at));
+				twist += 0.3 * ls * smooth(0.5, 1.2, at);
 				lookFree = 0;
 				break;
 			}
@@ -1261,7 +1436,8 @@ export class Robot extends Walker {
 				const tap = Math.max(0, Math.sin(at * 11)) * span(at, 0.15, 1.2, 0.15);
 				hp += 0.5;
 				lean += -0.07;
-				aR = arm(2.7 + 0.22 * tap, 0.2, 0.42 - 0.3 * tap);
+				lead(reach(0.21 + 0.06 * tap, 0.83 + 0.04 * tap, 0.6 - 0.03 * tap), 1);
+				twist += 0.3 * ls;
 				hop = 0.035 * span(at, 0.05, 1.3, 0.2);
 				this.sim.kick = tap;
 				lookFree = 0;
@@ -1283,21 +1459,26 @@ export class Robot extends Walker {
 				lean += 0.24 * k;
 				hp += -0.36 * k;
 				hr += 0.14 * Math.sin(at * 2.4) * k;
-				aL = mixArm(aL, arm(0.5, 0.3, 0.9), k);
-				aR = mixArm(aR, arm(0.5, 0.3, 0.9), k);
+				aL = mixArm(aL, reach(0.36, 0.3, 0.45), k);
+				aR = mixArm(aR, reach(0.36, 0.3, 0.45), k);
 				lookFree = 0;
 				break;
 			}
 			case 'kettleLid': {
 				// A hand out to the lid, and it is lifted: steam, the lid rattles, the robot rocks back; then down again.
-				const reach = span(at, 0.0, this.actDur - 0.1, 0.45);
+				const out = span(at, 0.0, this.actDur - 0.1, 0.45);
 				const up = span(at, 0.55, this.actDur - 0.6, 0.2);
 				this.sim.lid = 0.9 * up;
 				const back = bump(at, 0.95, 0.22);
 				lean += 0.22 - 0.2 * back;
 				hp += -0.3 + 0.34 * back;
-				aL = mixArm(aL, arm(0.5 + 0.7 * back, 0.3 + 0.4 * back, 0.9), clamp(reach + back));
-				aR = mixArm(aR, arm(ARM_LID.pitch + 0.16 * up, ARM_LID.spread, ARM_LID.bend + 0.12 * up, ARM_LID.twist), reach);
+				aL = mixArm(aL, mixArm(reach(0.36, 0.3, 0.45), reach(0.3, 0.66, 0.5), back), clamp(out + back));
+				// The right hand goes to the knob itself, wherever the lean has put the shoulder, and lifts the lid with it.
+				// (Kept in front of the right shoulder: played anywhere but at the stove, or before the robot has come
+				// round to it, the knob may be behind it, and a hand sent there goes through its own barrel.)
+				const knob = toLocal(body, [KNOB[0], KNOB[1] + GRIP + 0.07 * up, KNOB[2]]);
+				const lid: V3 = [Math.max(0.35, knob[0]), clamp(knob[1], 0.35, 0.9), clamp(knob[2], 0.2, 0.6)];
+				aR = mixArm(aR, elbowAt(1, lid, [-0.2, 0.3, 1]), out);
 				lookFree = 0;
 				break;
 			}
@@ -1317,22 +1498,27 @@ export class Robot extends Walker {
 				hp += 0.55 * k;
 				hy += 0.5 * Math.sin(at * 0.9) * k;
 				lean += -0.1 * k;
-				aR = mixArm(aR, arm(2.35, -0.55, 1.55, 0.2), k);
+				lead(ARM_BROW, k);
+				show(k);
 				lookFree = 0;
 				break;
 			}
 			case 'wave': {
 				const k = span(at, 0, this.actDur, 0.25);
-				aR = mixArm(aR, arm(2.75, -0.45 + 0.3 * Math.sin(at * 12), 0.4), k);
-				hr += 0.14 * k;
+				lead(reach(0.06, 0.83, 0.65 + 0.1 * Math.sin(at * 12), [-0.2, -1, 0.4]), k);
+				show(k);
+				hr += 0.14 * k * ls;
 				hop = 0.02 * k * Math.abs(Math.sin(at * 6));
 				lookFree = 1;
 				break;
 			}
 			case 'startle': {
 				const k = Math.sin(Math.PI * u);
-				aL = mixArm(aL, arm(1.4, 0.7, 1.2), k);
-				aR = mixArm(aR, arm(1.4, 0.7, 1.2), k);
+				// (Too quick to turn round for: the hand on the eye's side is the one that flies up.)
+				lead(ARM_FLINCH, k);
+				if (this.leadR) aL = mixArm(aL, ARM_UP, 0.6 * k);
+				else aR = mixArm(aR, ARM_UP, 0.6 * k);
+				show(k);
 				lean += -0.16 * k;
 				hp += 0.18 * k;
 				hop = 0.05 * k;
@@ -1345,7 +1531,7 @@ export class Robot extends Walker {
 				const up = span(s, 0.8, S.key, 0.18);
 				const hit = bump(s, S.key + 0.06, 0.06);
 				keys(1, tapAt(0) * (1 - up), tapAt(1) * (1 - up));
-				aR = mixArm(aR, arm(1.75, -0.1, 1.1), up);
+				lead(ARM_OVER, up);
 				lean += -0.05 * up + 0.08 * hit;
 				hp += -0.3 + 0.36 * up - 0.2 * hit;
 				hy += scr * up;
@@ -1379,20 +1565,20 @@ export class Robot extends Walker {
 				const k = smooth(0, 0.5, at);
 				lean += -0.14 * k;
 				hp += 0.2;
-				aL = arm(0.3 + 0.8 * k, 0.12 + 0.3 * k, 0.7 + 0.5 * k);
-				aR = arm(0.3 + 0.8 * k, 0.12 + 0.3 * k, 0.7 + 0.5 * k);
+				aL = mixArm(arm(0.3, 0.12, 0.7), ARM_UP, k);
+				aR = mixArm(arm(0.3, 0.12, 0.7), ARM_UP, k);
+				show(k);
 				lookFree = 0;
 				break;
 			}
 			case 'cheer': {
-				// Arms straight up, bouncing on its feet.
+				// Arms up and out, a V, bouncing on its feet.
 				const k = smooth(0, 0.3, at);
+				show(k);
 				const b = Math.abs(Math.sin(at * 7.5)) * (1 - 0.6 * smooth(1.5, 3, at));
-				// (Arms up, a positive spread would cross them behind the head: a V wants them out.)
-				aL = arm(2.8 + 0.12 * Math.sin(at * 9), -0.5 - 0.2 * b, 0.2);
-				aR = arm(2.8 + 0.12 * Math.sin(at * 9 + 1.4), -0.5 - 0.2 * b, 0.2);
-				aL = mixArm(arm(1.1, 0.4, 1.2), aL, k);
-				aR = mixArm(arm(1.1, 0.4, 1.2), aR, k);
+				// (Up and out, a V: there is no room for a hand over a head as wide as the shoulders.)
+				aL = mixArm(ARM_UP, reach(ARM_V.hand[0], ARM_V.hand[1] + 0.03 * b, ARM_V.hand[2] + 0.04 * Math.sin(at * 9)), k);
+				aR = mixArm(ARM_UP, reach(ARM_V.hand[0], ARM_V.hand[1] + 0.03 * b, ARM_V.hand[2] + 0.04 * Math.sin(at * 9 + 1.4)), k);
 				lean += -0.08;
 				hp += 0.22 - 0.06 * b;
 				hr += 0.1 * Math.sin(at * 3.7);
@@ -1420,15 +1606,18 @@ export class Robot extends Walker {
 				hy += 0.5 * Math.sin((at - 0.9) * 4.2) * span(at, 0.9, 2.2, 0.3);
 				eyes = clamp(0.2 + 0.8 * k + 0.5 * Math.sin(at * 40) * span(at, 0.1, 0.6, 0.1));
 				shut = 0.5 * (1 - k);
-				aL = arm(0.02, 0.03, 0.1);
-				aR = arm(0.02, 0.03, 0.1);
+				aL = arm(0.02, 0.1, 0.1);
+				aR = arm(0.02, 0.1, 0.1);
 				lookFree = 0;
 				break;
 			}
 			case 'stretch': {
 				const k = Math.sin(Math.PI * u) ** 0.7;
-				aL = mixArm(aL, arm(2.9, 0.5, 0.15), k);
-				aR = mixArm(aR, arm(2.9, 0.5, 0.15), k);
+				// (Out and up and a little back, a wide Y. The fault the check plants: straight up, into the head's sides.)
+				const high = sim.plant.self ? reach(0.1, 0.9, 0.4) : ARM_Y;
+				aL = mixArm(aL, high, k);
+				aR = mixArm(aR, high, k);
+				show(k);
 				lean += -0.12 * k;
 				hp += 0.25 * k;
 				hop = 0.03 * k;
@@ -1441,9 +1630,10 @@ export class Robot extends Walker {
 				const hand = span(at, 0.7, 2.4, 0.3);
 				const down = span(at, 1.6, 2.5, 0.3);
 				hp += 0.55 * upk - 0.3 * down;
-				hy += -0.35 * down;
+				hy += -0.35 * down * ls;
 				lean += -0.07 * upk;
-				aR = mixArm(aR, arm(1.25, 0.5, 0.5, -0.3), hand);
+				lead(ARM_PALM, hand);
+				show(hand);
 				hop = 0.015 * bump(at, 2.35, 0.1);
 				lookFree = 0;
 				break;
@@ -1453,19 +1643,25 @@ export class Robot extends Walker {
 				const k = span(at, 0, this.actDur, 0.35);
 				const pass = 0.5 - 0.5 * Math.cos(at * 7.5);
 				hp += -0.42 * k;
-				hy += -0.6 * k;
+				hy += -0.6 * k * ls;
 				lean += 0.08 * k;
-				aR = mixArm(aR, mixArm(ARM_WIPE[0], ARM_WIPE[1], pass), k);
+				// The hand on the plate itself, from its near end toward its middle and back: a place on the head, as the
+				// head is now, a hand's thickness off the glass.
+				const round = 1.15 - 0.75 * pass;
+				const on = xform(headIn, [(HEAD_HALF[0] + 0.085) * Math.cos(round), HEAD_AT[1] - 0.03, ls * (HEAD_HALF[2] + 0.085) * Math.sin(round)]);
+				lead(elbowAt(1, [on[0], on[1], ls * on[2]], [0, -1, 0.7]), k);
+				show(k);
 				lookFree = 0;
 				break;
 			}
 			case 'handOut': {
 				// A hand out from under cover, to feel whether it still rains.
 				const k = span(at, 0, this.actDur, 0.4);
-				aR = mixArm(aR, arm(1.3, 0.45, 0.4, -0.3), k);
+				lead(reach(0.44, 0.5, 0.34), k);
+				show(k);
 				lean += 0.08 * k;
 				hp += 0.3 * k;
-				hy += -0.25 * k;
+				hy += -0.25 * k * ls;
 				lookFree = 0;
 				break;
 			}
@@ -1474,7 +1670,8 @@ export class Robot extends Walker {
 				const k = span(at, 0, this.actDur, 0.4);
 				hp += 0.5 * k;
 				eyes = 0.2 + 0.55 * k;
-				aR = mixArm(aR, arm(1.9, 0.4 + 0.25 * Math.sin(at * 10), 1.0), span(at, 0.4, 1.6, 0.25));
+				lead(reach(0.2, 0.66, 0.6 + 0.07 * Math.sin(at * 10), [-0.2, -1, 0.4]), span(at, 0.4, 1.6, 0.25));
+				show(k);
 				lookFree = k;
 				break;
 			}
@@ -1492,23 +1689,40 @@ export class Robot extends Walker {
 		}
 		const sp = this.sp;
 		const headPitch = sp.hp.to(hp, dt);
-		const arms = [aL.pitch, aL.spread, aL.bend, aL.twist, aR.pitch, aR.spread, aR.bend, aR.twist].map((x, i) => sp.a[i].to(x, dt));
+		const arms = [...aL.hand, ...aL.elbow, ...aR.hand, ...aR.elbow].map((x, i) => sp.a[i].to(x, dt));
 		this.eyes = ease(this.eyes, eyes, dt, 0.05);
 		this.typing = typing;
 		// The line on the screen grows while the hands are on the keys.
 		if (a === 'type' || a === 'storyKey') sim.screen.typed = Math.min(1, sim.screen.typed + dt / 2.4);
+		// For the ear (SOUND lane), told ahead like the Enter above (the page hears a step late otherwise): a hand
+		// that starts to rise for its next key (`typedKey`, as `tapAt`) lands on it at that key's instant, as hard as
+		// it rose (`k`: the lift over the key's own `sin²`); the story's held key comes down at `S.key + 0.06` (the
+		// `hit` bump above), told 0.1 s ahead. (A line's Enter goes without a hand: `SimEvent.hand`.)
+		const lifts = [tapL, tapR];
+		for (const hand of [0, 1] as const) {
+			const key = typedKey(hand, t);
+			if (key && key.id !== this.beatWas[hand]) {
+				this.beatWas[hand] = key.id;
+				if ((a === 'type' || a === 'storyKey') && lifts[hand] > 0 && key.lift > 0) sim.emit({ kind: 'key', x: m.x, z: m.z, time: key.land, strength: clamp(lifts[hand] / key.lift), ...(key.enter ? {} : { hand }) });
+			}
+		}
+		const ks = sim.story.s + 0.1 - (S.key + 0.06);
+		if (a === 'storyKey' && ks >= 0 && ks < dt) sim.emit({ kind: 'key', x: m.x, z: m.z, time: t + 0.1 - ks, strength: 1 });
 		this.struck = Math.max(0, this.struck - dt * 3);
 		this.key += dt * (0.7 + 4.5 * m.v + 1.8 * typing) * (this.down ? 0.08 : 1);
 		// The aerial lags what the head does, and nods on after it has stopped.
 		// A flash: it ducks.
 		const flash = bump(t - sim.flashAt, 0.12, 0.12);
-		// It leans with the wind too (tipped back is positive, and to the right).
+		// It leans with the wind too (tipped back is positive, and to the right): the wind where it stands, which comes
+		// in fronts, as the grass round it shows (`Sim.windOn`). The aerial bobs on in a gust, and the body leans into one.
 		const hh = m.h + sp.hy.x;
-		const W = sim.wx.windDir;
-		const wf = (W[0] * Math.cos(hh) - W[1] * Math.sin(hh)) * sim.gust;
-		const wr = (W[0] * Math.sin(hh) + W[1] * Math.cos(hh)) * sim.gust;
-		const aer0 = sp.aer0.to(clamp(this.acc * 0.22 - (headPitch - this.prevHp) * 9, -0.7, 0.7) - 0.55 * wf + (this.down ? 0.5 : 0) + 0.3 * flash, dt);
-		const aer1 = sp.aer1.to(clamp(m.omega * 0.12 - this.roll * 0.8, -0.6, 0.6) + 0.55 * wr + 0.04 * sim.gust * Math.sin(t * 13), dt);
+		const wind = sim.windOn(m.x, m.z);
+		const W = wind.dir;
+		const wf = (W[0] * Math.cos(hh) - W[1] * Math.sin(hh)) * wind.gust;
+		const wr = (W[0] * Math.sin(hh) + W[1] * Math.cos(hh)) * wind.gust;
+		const aer0 = sp.aer0.to(clamp(this.acc * 0.22 - (headPitch - this.prevHp) * 9, -0.7, 0.7) - 0.55 * wf + 0.06 * wind.gust * Math.sin(t * 7.5) + (this.down ? 0.5 : 0) + 0.3 * flash, dt);
+		const aer1 = sp.aer1.to(clamp(m.omega * 0.12 - this.roll * 0.8, -0.6, 0.6) + 0.55 * wr + 0.04 * wind.gust * Math.sin(t * 13), dt);
+		if (!this.down) lean -= 0.08 * wf;
 		this.prevHp = headPitch;
 		return this.giveWay({
 			x: m.x,
@@ -1525,12 +1739,12 @@ export class Robot extends Walker {
 			headYaw: sp.hy.to(hy, dt),
 			headPitch,
 			headRoll: sp.hr.to(hr - this.roll * 0.6, dt),
-			armL: arm(arms[0] + 0.05 * tapL, arms[1], arms[2] + 0.24 * tapL, arms[3]),
-			armR: arm(arms[4] + 0.05 * tapR, arms[5], arms[6] + 0.24 * tapR, arms[7]),
+			armL: this.was[0],
+			armR: this.was[1],
 			blink: Math.max(this.blink, shut),
 			aerial: [aer0, aer1],
 			key: this.key,
-		}, dt);
+		}, dt, [{ hand: [arms[0], arms[1], arms[2]], elbow: [arms[3], arms[4], arms[5]] }, { hand: [arms[6], arms[7], arms[8]], elbow: [arms[9], arms[10], arms[11]] }], [tapL, tapR]);
 	}
 	/** Its elbows, forearms and hands as of its last pose, as balls. */
 	limbs: Ball[] = [];
@@ -1538,7 +1752,7 @@ export class Robot extends Walker {
 	barrel: Ball[] = [];
 	shoes: Ball[] = [];
 	private readonly lean = new Give([0.0005, 0.002], 0.05);
-	private readonly arms = [new Give([0.001, 0.001, 0.001], 0.04), new Give([0.001, 0.001, 0.001], 0.04)];
+	private readonly arms = [new Give([0.001, 0.001, 0.001, 0.001], 0.04), new Give([0.001, 0.001, 0.001, 0.001], 0.04)];
 	/** How far each hand is carried up before its chest, 0 to 1 (no room for it at its side). */
 	private readonly carry = [0, 0];
 	/** The two arms' solvers, for the check's trace. */
@@ -1551,71 +1765,138 @@ export class Robot extends Walker {
 	 * whichever joints do it with the least bending, and goes back when there is room again: so a hand comes up off
 	 * the keys before it is drawn back over the desk's edge. (Not the stove or the machine: it reaches into those.)
 	 */
-	private giveWay(pose: RobotPose, dt: number): RobotPose {
+	private giveWay(pose: RobotPose, dt: number, want: readonly [Reach, Reach], taps: readonly [number, number]): RobotPose {
 		const m = this.mover;
 		const f = this.sim.fox;
 		// (The first pose is made before there is a fox.)
-		if (!f || this.sim.plant.tail) return pose;
-		const near = this.sim.bodySolids.filter((s) => solidDist(s, m.x, m.z) < 0.75);
+		const alone = !f || this.sim.plant.tail;
+		const near = alone ? [] : this.sim.bodySolids.filter((s) => solidDist(s, m.x, m.z) < 0.75);
 		const shift = (Math.hypot(m.vx, m.vz) + Math.abs(m.omega) * 0.6) * dt + 0.02;
-		const walls: Around = { solids: near.filter((s) => s.h > 0.3), balls: [], posts: [] };
-		const b = this.lean.fit(
-			[pose.lean, pose.sway],
-			[-0.4, -0.06],
-			[0.4, 0.06],
-			(a) => {
-				const body = robotBody({ ...pose, lean: a[0], sway: a[1] });
-				return [xform(body, [0, 0.22, 0]), xform(body, [0, 0.36, 0])];
-			},
-			(p, _j, slack) => pushOut(p, BARREL_R - 0.005 + slack, walls, null),
-			walls.solids.length > 0,
-			shift,
-		);
-		if (b) [pose.lean, pose.sway] = b;
+		if (!alone) {
+			const walls: Around = { solids: near.filter((s) => s.h > 0.3), balls: [], posts: [] };
+			const b = this.lean.fit(
+				[pose.lean, pose.sway],
+				[-0.4, -0.06],
+				[0.4, 0.06],
+				(a) => {
+					const body = robotBody({ ...pose, lean: a[0], sway: a[1] });
+					return [xform(body, [0, 0.22, 0]), xform(body, [0, 0.36, 0])];
+				},
+				(p, _j, slack) => pushOut(p, BARREL_R - 0.005 + slack, walls, null),
+				walls.solids.length > 0,
+				shift,
+			);
+			if (b) [pose.lean, pose.sway] = b;
+		}
 		this.shoes = pose.feet.map((ft, i) => ({ p: [ft.x, pose.ground[i] + ft.y + 0.075, ft.z] as V3, r: 0.075 }));
 		const body = robotBody(pose);
-		const fox = Math.hypot(f.mover.x - m.x, f.mover.z - m.z) < 1.9;
+		// (Its head in its body's frame: what an arm is kept out of, with the barrel.)
+		const headIn = robotHead(pose, IDENT);
+		const fox = !alone && Math.hypot(f.mover.x - m.x, f.mover.z - m.z) < 1.9;
 		const around: Around = {
 			solids: near.filter((s) => s.name !== 'stove' && s.name !== 'machine'),
 			// (The fox as it was a step ago: taken a little big, for where it has got to since.)
-			balls: [...(fox ? f.balls.concat(f.tailBalls).map((b) => ({ p: b.p, r: b.r + 0.02 })) : []), { p: xform(body, [0, 0.22, 0]), r: BARREL_R - 0.03 }, { p: xform(body, [0, 0.36, 0]), r: BARREL_R - 0.03 }],
+			balls: fox ? f.balls.concat(f.tailBalls).map((b) => ({ p: b.p, r: b.r + 0.02 })) : [],
 			posts: [],
 		};
 		const limbs: Ball[] = [];
+		/** The arm solved before this one (the left), in the body's frame: the right is kept out of it. */
+		const others: Ball[] = [];
+		const unclear = !!this.sim.plant.self;
 		for (let i = 0; i < 2; i++) {
-			const arm = i ? pose.armR : pose.armL;
+			const side = i ? 1 : -1;
+			const mine = (r: Reach): Reach => (i ? r : { hand: [r.hand[0], r.hand[1], -r.hand[2]], elbow: [r.elbow[0], r.elbow[1], -r.elbow[2]] });
+			const solve = (r: Reach) => (unclear ? { reach: elbowAt(side, r.hand, [r.elbow[0] - RB.shoulder[0], r.elbow[1] - RB.shoulder[1], r.elbow[2] - side * RB.shoulder[2]]), moved: 0 } : armClear(side, r, headIn, others));
+			// (A key's tap is quick and small: it is added after the springs, which would swallow it, and before the arm
+			// is put clear of itself, as a place: a hand dropped onto the key, not a wrist curled into the barrel.)
+			const w = want[i];
+			let posed = solve(mine(taps[i] ? { hand: [w.hand[0] + 0.012 * taps[i], w.hand[1] - 0.045 * taps[i], w.hand[2]], elbow: w.elbow } : w));
+			if (!alone) {
+				// An arm hanging at its side needs the width of a hand between its barrel and whatever it passes. Where
+				// there is not that (walking in along the desk's front), it carries the hand up before its chest, clear of
+				// the desk's top, from a step or two before the pinch: nobody trails a hand along a table's edge.
+				const el = xform(body, posed.reach.elbow);
+				const hd = xform(body, posed.reach.hand);
+				const hang: V3[] = [el, [(el[0] + hd[0]) / 2, (el[1] + hd[1]) / 2, (el[2] + hd[2]) / 2], hd];
+				// (Nor lets a fox pressed in against its side push its hand into its barrel: that hand comes up too.)
+				const pinched = (dx: number, dz: number) =>
+					hang.some((p, j) => {
+						const q: V3 = [p[0] + dx, p[1], p[2] + dz];
+						return around.solids.some((s) => s.h > 0.3 && solidDist3(s, q) < ARM_RS[j] + 0.035) || around.balls.some((b) => Math.hypot(b.p[0] - q[0], b.p[1] - q[1], b.p[2] - q[2]) < ARM_RS[j] + b.r + 0.035);
+					});
+				const turned = (a: number) => hang.some((p, j) => {
+					const rx = p[0] - m.x;
+					const rz = p[2] - m.z;
+					const q: V3 = [m.x + rx * Math.cos(a) + rz * Math.sin(a), p[1], m.z - rx * Math.sin(a) + rz * Math.cos(a)];
+					return around.solids.some((s) => s.h > 0.3 && solidDist3(s, q) < ARM_RS[j] + 0.035);
+				});
+				const pinch = pinched(0, 0) || pinched(m.vx * 0.4, m.vz * 0.4) || (Math.abs(m.omega) > 0.2 && turned(m.omega * 0.35));
+				this.carry[i] = ease(this.carry[i], pinch ? 1 : 0, dt, pinch ? 0.07 : 0.3);
+				if (this.carry[i] > 0.005) posed = solve(mine(mixArm(want[i], CARRY, smooth(0, 1, this.carry[i]))));
+			}
+			this.cleared[i] = posed.moved;
+			// (The angles are followed from step to step, so that one pose is not written two ways in two steps.)
+			const arm = armAngles(side, posed.reach, this.was[i]);
+			this.was[i] = { ...arm };
+			// (All four angles are solved together: three eased back toward the pose under a fourth that has already gone
+			// somewhere else make another arm, which may swing its forearm through the barrel in a step.)
 			const at = (a: readonly number[]): V3[] => {
-				const r = robotArm(body, i ? 1 : -1, { pitch: a[0], spread: a[1], bend: a[2], twist: arm.twist });
+				const r = robotArm(body, side, { pitch: a[0], spread: a[1], bend: a[2], twist: a[3] });
 				const el: V3 = [r.fore[12], r.fore[13], r.fore[14]];
 				return [el, [(el[0] + r.hand[0]) / 2, (el[1] + r.hand[1]) / 2, (el[2] + r.hand[2]) / 2], r.hand];
 			};
-			// An arm hanging at its side needs the width of a hand between its barrel and whatever it passes. Where
-			// there is not that (walking in along the desk's front), it carries the hand up before its chest, clear of
-			// the desk's top, from a step or two before the pinch: nobody trails a hand along a table's edge.
-			const hang = at([arm.pitch, arm.spread, arm.bend]);
-			const pinched = (dx: number, dz: number) => hang.some((p, j) => around.solids.some((s) => s.h > 0.3 && solidDist3(s, [p[0] + dx, p[1], p[2] + dz]) < ARM_RS[j] + 0.035));
-			const turned = (a: number) => hang.some((p, j) => {
-				const rx = p[0] - m.x;
-				const rz = p[2] - m.z;
-				const q: V3 = [m.x + rx * Math.cos(a) + rz * Math.sin(a), p[1], m.z - rx * Math.sin(a) + rz * Math.cos(a)];
-				return around.solids.some((s) => s.h > 0.3 && solidDist3(s, q) < ARM_RS[j] + 0.035);
-			});
-			const pinch = pinched(0, 0) || pinched(m.vx * 0.4, m.vz * 0.4) || (Math.abs(m.omega) > 0.2 && turned(m.omega * 0.35));
-			this.carry[i] = ease(this.carry[i], pinch ? 1 : 0, dt, pinch ? 0.07 : 0.3);
-			if (this.carry[i] > 0.005) {
-				const k = smooth(0, 1, this.carry[i]);
-				arm.pitch = lerp(arm.pitch, CARRY[0], k);
-				arm.spread = lerp(arm.spread, CARRY[1], k);
-				arm.bend = lerp(arm.bend, CARRY[2], k);
+			const start = [arm.pitch, arm.spread, arm.bend, arm.twist];
+			if (!alone) {
+				// Out of the world and the fox, and not into itself on the way: the body's own parts push too.
+				const out = (p: V3, j: number, slack: number): V3 | null => {
+					const w = pushOut(p, ARM_RS[j] + slack, around, null);
+					if (unclear) return w;
+					const q: V3 = w ? [p[0] + w[0], p[1] + w[1], p[2] + w[2]] : p;
+					const own = selfPush(toLocal(body, q), ARM_RS[j] + slack, headIn, others);
+					if (!own) return w;
+					const o: V3 = [body[0] * own[0] + body[4] * own[1] + body[8] * own[2], body[1] * own[0] + body[5] * own[1] + body[9] * own[2], body[2] * own[0] + body[6] * own[1] + body[10] * own[2]];
+					return w ? [w[0] + o[0], w[1] + o[1], w[2] + o[2]] : o;
+				};
+				const give = this.arms[i];
+				const a = give.fit(start, [-1.2, -0.2, 0, -20], [2.8, 1.6, 2.6, 20], at, out, around.solids.length > 0 || fox, shift);
+				if (a) {
+					arm.pitch = a[0];
+					arm.spread = a[1];
+					arm.bend = a[2];
+					arm.twist = a[3];
+					// What the world gave way by is eased back to the pose by its angles, and the world's pushes are
+					// felt by them: either may take the arm through its own barrel or head (a hand pushed up over the
+					// shoulder drops in behind it, between the barrel's top and the head, where neither push gets it
+					// out). So last of all, by its places: an arm in itself is put back toward the pose, which is clear
+					// of itself, by as little as frees it, and the solver goes on from there.
+					if (!unclear) {
+						const own = robotArm(IDENT, side, arm);
+						const got: Reach = { hand: own.hand, elbow: [own.fore[12], own.fore[13], own.fore[14]] };
+						if (armRoom(side, got, headIn, others) < -0.002) {
+							let back = posed.reach;
+							for (const k of [0, 0.25, 0.5, 0.75]) {
+								const c = armClear(side, mixArm(got, posed.reach, k), headIn, others).reach;
+								if (armRoom(side, c, headIn, others) >= -0.002) {
+									back = c;
+									break;
+								}
+							}
+							const c = armAngles(side, back, arm);
+							arm.pitch = c.pitch;
+							arm.spread = c.spread;
+							arm.bend = c.bend;
+							arm.twist = c.twist;
+							give.ang = [c.pitch, c.spread, c.bend, c.twist];
+							give.pts = at(give.ang);
+						}
+					}
+				}
 			}
-			const posed = [arm.pitch, arm.spread, arm.bend];
-			const a = this.arms[i].fit(posed, [-1.2, -0.2, 0], [2.8, 1.6, 2.6], at, (p, j, slack) => pushOut(p, ARM_RS[j] + slack, around, null), around.solids.length > 0 || fox, shift);
-			if (a) {
-				arm.pitch = a[0];
-				arm.spread = a[1];
-				arm.bend = a[2];
-			}
-			(this.arms[i].pts ?? at(posed)).forEach((p, j) => limbs.push({ p, r: ARM_RS[j] }));
+			if (i) pose.armR = arm;
+			else pose.armL = arm;
+			const pts = (!alone && this.arms[i].pts) || at([arm.pitch, arm.spread, arm.bend, arm.twist]);
+			pts.forEach((p, j) => limbs.push({ p, r: ARM_RS[j] }));
+			if (!i) for (let j = 0; j < 3; j++) others.push({ p: toLocal(body, pts[j]), r: ARM_RS[j] });
 		}
 		this.limbs = limbs;
 		// (Its barrel, its head and its ears: what a tail lifted behind a fox is up against when it comes up close.)
@@ -1629,6 +1910,10 @@ export class Robot extends Walker {
 		];
 		return pose;
 	}
+	/** The angles each arm was last posed at (before a key's tap and before the world moved it), for the next step's to follow. */
+	private was: [Arm, Arm] = [{ pitch: 0.06, spread: 0.1, bend: 0.3, twist: 0 }, { pitch: 0.06, spread: 0.1, bend: 0.3, twist: 0 }];
+	/** How far each hand was moved from the place its pose asked for to be clear of its own body, this step (0: the pose was clear as written). */
+	cleared = [0, 0];
 	override free(x: number, z: number, h: number): boolean {
 		if (!super.free(x, z, h)) return false;
 		const f = this.sim.fox;
@@ -1659,7 +1944,7 @@ export class Robot extends Walker {
 // ---------------------------------------------------------------- the fox
 
 /** An arm carried: the hand up before the chest, clear of a desk's top (its pitch, spread and bend). */
-const CARRY = [0.85, 0.4, 1.25];
+const CARRY = arm(0.85, 0.4, 1.25);
 
 /** The room a fox's spine keeps from things as it goes (its body sways a hand's breadth as it walks), and as it turns on the spot or steps with care. */
 const BODY_GAP = 0.07;
@@ -2312,6 +2597,19 @@ export class Fox extends Walker {
 	override get tall(): number {
 		return 0.6;
 	}
+	/**
+	 * Its blinks: one every three to seven seconds, never on a beat, now and then two together; settled (down and
+	 * still, nothing to do) most are slow, the lids taking half a second. (From the second, not its die: a blink
+	 * changes nothing it does.)
+	 */
+	protected override blinkGap(t: number): [number, number] {
+		const h = (k: number) => {
+			const x = Math.sin(t * 12.9898 + k * 78.233) * 43758.5453;
+			return x - Math.floor(x);
+		};
+		const settled = this.posture !== 'sit' && this.posture !== 'lie' ? false : this.mover.still && !this.act;
+		return [t + (h(1) < 0.15 ? 0.14 : 3 + 4 * h(2)), settled && h(3) < 0.6 ? 0.5 : 0.16];
+	}
 	posture: Posture = 'sit';
 	asleep = false;
 	pose: FoxPose;
@@ -2423,6 +2721,9 @@ export class Fox extends Walker {
 		const j = ORDER.indexOf(to);
 		while (i !== j) {
 			i += j > i ? 1 : -1;
+			// (Not down onto a lump: sitting, lying or curled, its paws rest where that posture puts them, and are not
+			// stepped off what is under them as a walking paw is. Where one would rest on a lump, it stays as it is.)
+			if (ORDER[i] !== 'stand' && i > ORDER.indexOf(this.posture) && !this.pawsRest(ORDER[i])) return;
 			const from = this.posture;
 			if (from === 'stand' && !this.sim.plant.tail) this.side = this.fitSide();
 			this.posture = ORDER[i];
@@ -2433,6 +2734,14 @@ export class Fox extends Walker {
 			let guard = 0;
 			while (!this.stepper.settled && guard++ < 90) yield;
 		}
+	}
+	/** Whether each paw, where `to` rests it from where it is now, is off every lump and root (a paw's breadth clear). */
+	private pawsRest(to: Posture): boolean {
+		const m = this.mover;
+		return HOMES[to].every(([fwd, side]) => {
+			const [x, z] = placeOf({ x: m.x, z: m.z, h: m.h, vx: 0, vz: 0, omega: 0 }, fwd, side);
+			return this.sim.lowField.at(x, z) > 0.04;
+		});
 	}
 	*rise(): Run {
 		this.snug = false;
@@ -3077,8 +3386,10 @@ export class Fox extends Walker {
 				break;
 			}
 			case 'stretch': {
-				// Fore paws out, chest to the ground, tail up; then forward over them with the hind legs long.
-				const front = span(at, 0.1, 1.3, 0.35);
+				// Fore paws out, chest to the ground, tail up; then forward over them with the hind legs long. (Not down
+				// onto a lump before it: with one under its nose the bow is a shallow one.)
+				const room = clamp((this.sim.lowField.at(m.x + 0.3 * Math.cos(m.h), m.z - 0.3 * Math.sin(m.h)) - 0.05) / 0.2);
+				const front = span(at, 0.1, 1.3, 0.35) * room;
 				const back = span(at, 1.25, 2.2, 0.3);
 				bow = front;
 				hunker = back * 0.9;
@@ -3307,11 +3618,16 @@ export class Fox extends Walker {
 		const sp = this.sp;
 		// ---- wind and thunder: ears flatten into a wind, the tail streams down it; a flash makes it duck ----
 		const flash = bump(t - sim.flashAt, 0.12, 0.12) * (this.asleep ? 0.4 : 1);
-		const W = sim.wx.windDir;
-		const wf = (W[0] * Math.cos(hC) - W[1] * Math.sin(hC)) * sim.gust;
-		const wr = (W[0] * Math.sin(m.h) + W[1] * Math.cos(m.h)) * sim.gust;
+		// (The wind where it stands, in fronts, as the grass round it shows: `Sim.windOn`.)
+		const wind = sim.windOn(m.x, m.z);
+		const W = wind.dir;
+		const wf = (W[0] * Math.cos(hC) - W[1] * Math.sin(hC)) * wind.gust;
+		const wr = (W[0] * Math.sin(m.h) + W[1] * Math.cos(m.h)) * wind.gust;
+		// A hard gust (a fair one's push and up): it squints, lays its ears flat and tucks its tail, its fur ruffled.
+		const hard = this.awake ? smooth(0.9, 1.6, wind.push) : 0;
 		// (In a storm the gusts lay them flat.)
-		earBack += 0.45 * Math.max(0, -wf) + 0.08 * sim.gust * Math.sin(t * 17) + 0.9 * flash + (sim.storm ? 0.6 * sim.gust : 0);
+		earBack += 0.45 * Math.max(0, -wf) + 0.08 * wind.gust * Math.sin(t * 17) + 0.9 * flash + (sim.storm ? 0.6 * wind.gust : 0) + 0.5 * hard;
+		fluff += 0.05 * hard * (1 + Math.sin(t * 11));
 		hunker += 0.6 * flash * (standing ? 1 : 0);
 		// ---- tail: each length lags the body's turn a little more than the one before ----
 		const lagT = [0.1, 0.2, 0.32];
@@ -3323,12 +3639,17 @@ export class Fox extends Walker {
 			this.lagH[i] = easeAngle(this.lagH[i], m.h, dt, lagT[i] * (standing ? 1 : 0.3));
 			const lag = clamp(turnTo(m.h, this.lagH[i]), -0.9, 0.9);
 			const sway = wag * Math.sin(ph * (standing && moving > 0.2 ? 1 : 1) - i * 0.9) * (0.6 + 0.4 * i);
-			const blown = standing ? wr * (0.22 + 0.1 * i) + 0.05 * sim.gust * Math.sin(t * 9 - i) : 0;
+			const blown = standing ? wr * (0.22 + 0.1 * i) + 0.05 * wind.gust * Math.sin(t * 9 - i) : 0;
 			tailYaw[i] = sp.ty[i].to(ty[i] + (lag - prevLag) * 1.6 + sway + blown + (i === 2 ? 0.3 * tw * (standing ? 0 : 1) : 0), dt);
 			// (A wave runs down it from the hips' bounce, each length later than the one before.)
-			tailUp[i] = sp.tu[i].to(tu[i] + (standing ? 0.14 * moving * Math.sin(2 * ph - 0.6 - i * 1.1) : 0) + (i === 2 ? 0.25 * tw : 0), dt);
+			tailUp[i] = sp.tu[i].to(tu[i] + (standing ? 0.14 * moving * Math.sin(2 * ph - 0.6 - i * 1.1) - 0.2 * hard : 0) + (i === 2 ? 0.25 * tw : 0), dt);
 			prevLag = lag;
 		}
+		// ---- the lids: shut asleep; half down against rain; a little down, soft, sitting by the robot ----
+		if (this.asleep) shut = 1;
+		shut = Math.max(shut, 0.5 * clamp(sim.wx.rain * 2.5), 0.45 * hard);
+		const robot = sim.robot.mover;
+		if (!standing && !this.act && Math.hypot(robot.x - m.x, robot.z - m.z) < 1.1) shut = Math.max(shut, 0.3);
 		const ears = [sp.ear[0].to(earTurn[0], dt), sp.ear[1].to(earTurn[1], dt), sp.ear[2].to(earBack + 0.3 * shut * (curl ? 0 : 0.3), dt), sp.ear[3].to(earBack, dt)];
 		const pose: FoxPose = {
 			x: m.x,
@@ -3409,6 +3730,28 @@ const MARK: P2 = [onDesk(DESK_HX + FX.radius + 0.24, 0, 0.2)[0], onDesk(DESK_HX 
  * before it wall the far side off, and the way round is too long for a robot with a fire to light at dusk.) The fox's: beside the robot at the desk, its story mark before the desk (tail to the terminal), the
  * warm slab, where the butterfly plays, its place before the fire at night, its nest by the stove, and the edge of the pool.
  */
+/** One part of a rehearsal: an act and how long it runs; where to stand for it and which way to face (as it stands, when left out); the second to begin it at (as soon as it is there, when left out). */
+export type Rehearsed = { act: string; dur: number; spot?: Spot; face?: number; at?: number };
+/**
+ * A rehearsal written as text: parts divided by `;`, each `[second=]act:seconds[@spot[:facing]]`, the spot one of
+ * `SPOTS`' names or `x,z`. `6=stretch:2.2@gauge;wave:2@edge:1.2` is a stretch under the gauges from second 6, then
+ * a wave at the clearing's edge, facing 1.2.
+ */
+export function rehearsal(text: string): Rehearsed[] {
+	return text.split(';').filter((t) => t.trim()).map((t) => {
+		const [, at, act, dur, spot, face] = /^\s*(?:([0-9.]+)=)?([A-Za-z]+):([0-9.]+)(?:@([A-Za-z]+|-?[0-9.]+,-?[0-9.]+)(?::(-?[0-9.]+))?)?\s*$/.exec(t) ?? [];
+		if (!act) throw new Error(`rehearsal: "${t}" is not [second=]act:seconds[@spot[:facing]]`);
+		let where: Spot | undefined;
+		if (spot?.includes(',')) {
+			const [x, z] = spot.split(',').map(Number);
+			where = stand(x, z, Number(face ?? 0), RB.radius);
+		} else if (spot) {
+			where = (SPOTS as Record<string, Spot>)[spot];
+			if (!where) throw new Error(`rehearsal: no spot is named ${spot}: ${Object.keys(SPOTS).join(', ')}`);
+		}
+		return { act, dur: Number(dur), spot: where, face: face === undefined ? undefined : Number(face), at: at === undefined ? undefined : Number(at) };
+	});
+}
 export const SPOTS = {
 	terminal: stand(ROBOT[0], ROBOT[2], Math.PI / 2 + DESK_YAW, RB.radius),
 	gauge: stand(PLACES.needles[1][0] - 0.3, M.z1 + 0.15 + RB.radius + 0.22, Math.PI / 2, RB.radius),
@@ -3470,8 +3813,8 @@ export class Sim {
 	screen = { lines: 0, at: -1e9, typed: 1 };
 	/** The weather now; whether it rains (it must fairly start and fairly stop); 0..1 eased; the wind this moment. */
 	wx: Weather = CLEAR;
-	/** Faults put in on purpose, for the nav check to find: the tail ignores solids; routes and facings are a circle's. */
-	plant = { tail: false, narrow: false };
+	/** Faults put in on purpose, for the nav check to find: the tail ignores solids; routes and facings are a circle's; the robot's arms are not kept out of its own body (and its stretch is the old one, hands straight up). */
+	plant = { tail: false, narrow: false, self: false };
 	/** The solids as bodies meet them (body.ts). */
 	get bodySolids(): Solid[] {
 		this.body3 ??= bodySolids(this.solids);
@@ -3506,6 +3849,14 @@ export class Sim {
 	raining = false;
 	rainy = 0;
 	gust = 0;
+	/**
+	 * The wind at ground point (x, z) now (wind.ts `windHere`, the grass's own gusts): `dir`, `push` (about 0.2 in a
+	 * calm lull, 1.2 in a fair gust, 2 in a storm's) and `gust`, how much it moves an ear or an aerial (0 to about 0.7).
+	 */
+	windOn(x: number, z: number): { dir: readonly [number, number]; push: number; gust: number } {
+		const w = windHere(x, z, this.time, this.wx.wind, this.wx.windDir);
+		return { dir: w.dir, push: w.push, gust: clamp((w.push - 0.25) * 0.35) };
+	}
 	flashAt = -1e9;
 	private flashed = false;
 	/** What happened lately (the last couple of dozen). */
@@ -3549,8 +3900,22 @@ export class Sim {
 	get canStart() {
 		return this.story.phase === 'none' && this.time - this.story.ended > 1.5;
 	}
-	/** For the nav check: puts a fault in (the tail ignores solids; or routes and facings are a circle's, shortest way). */
-	fault(which: 'tail' | 'narrow') {
+	/** A rehearsal is on: no fire story starts meanwhile. */
+	rehearsing = false;
+	/**
+	 * Puts the robot through acts of its own, for a still of one (scripts/hero-shot.ts `--rehearse`) and for the
+	 * check's sweep of every act after every other (scripts/hero-nav-check.ts): it walks to each part's place, turns
+	 * as it says, waits for its second if it names one, and plays the act. The fox lives on as it likes.
+	 */
+	rehearse(parts: readonly Rehearsed[]) {
+		this.rehearsing = true;
+		this.robot.interrupt(this.robot.rehearsal(parts));
+	}
+	/**
+	 * For the nav check: puts a fault in (the tail ignores solids; routes and facings are a circle's, shortest way; or
+	 * the robot's arms are not kept out of its own body, and its stretch goes up over its head).
+	 */
+	fault(which: 'tail' | 'narrow' | 'self') {
 		this.plant[which] = true;
 		if (which === 'narrow') {
 			this.robot.grid.comfort = 0;
@@ -3558,6 +3923,7 @@ export class Sim {
 		}
 	}
 	private startStory(dusk: boolean) {
+		if (this.rehearsing) return;
 		this.story.phase = 'gather';
 		this.story.s = -1;
 		this.story.dusk = dusk;

@@ -7,9 +7,9 @@
  * there is one) as the game's title screen, with no scrim, strip or panel: the logo top left (the pixel flame and
  * "blaze") with who is behind it, the links as chips top right, and down the right side the title card (the headline
  * in the title face, a pixel face set on the scene's own pixel grid with a ring and a hard drop; the sentence in the
- * pixel text face) and, at the foot, the dock: the install command as the same machine as the scene's terminal
- * (`renderConsole`: glass, a Copy key, and on the bezel the repository and a star counter) and the three ways in as a
- * menu with a cursor (Up, Down, Enter). Pressing Copy tells the scene (`hero-copy` on the figure, client/home.ts),
+ * pixel text face) and, at the foot, the dock: the install command as one line that copies itself when pressed
+ * (`renderInstall`, the repository and its stars on a quiet line under it) and the three ways in as a menu with a
+ * cursor (Up, Down, Enter), on one left edge. A copy tells the scene (`hero-copy` on the figure, client/home.ts),
  * and the scene tells the words its light (`--scene-light`, `--scene-warm` on `.hero`). The scene's sound key
  * (`soundKey`) is the last key of the side rail, or a chip in the top row where there is no rail. On a phone the
  * logo and chips stand on the dark above the scene, the headline lies over the scene's top and the rest below it.
@@ -23,7 +23,7 @@
  *   figure set into a piece of the world, `renderArt`), in the order instant, drop-in, why, disk, opt-in;
  * - "Coming next": the last two (verified, gpu) as two dashed, half-drawn cards marked not ready;
  * - the film's entry, hidden while `FILM_ENTRY` is false;
- * - the ending: the scene's night still edge to edge carrying "Install blaze", the console again and the founder's
+ * - the ending: the scene's night still edge to edge carrying "Install blaze", the install line again and the founder's
  *   note, then the footer on the same night, so a rubber-band scroll past either end shows the same colour.
  *
  * `/charter` is one column of the same page. styles/home.css holds the one system both pages use (its head explains
@@ -52,9 +52,6 @@ const VERIFIED_SVG =
 
 const IX_MARK_SVG =
 	'<svg class="ix-mark" viewBox="2 2 20 20" width="20" height="20" shape-rendering="geometricPrecision" aria-hidden="true"><path d="M12 2L2 7l10 5 10-5-10-5zM2 17l10 5 10-5M2 12l10 5 10-5" fill="currentColor"/></svg>';
-
-const GITHUB_SVG =
-	'<svg viewBox="0 0 16 16" width="16" height="16" aria-hidden="true"><path fill="currentColor" d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27s1.36.09 2 .27c1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.01 8.01 0 0 0 16 8c0-4.42-3.58-8-8-8z"/></svg>';
 
 /**
  * A pixel drawing as SVG paths: `rows` is the picture, one character per pixel, and each key of `inks` becomes one
@@ -114,6 +111,8 @@ const SPROUT = ['.aa...aa.', 'aaba.abaa', 'aabbabbaa', '.aabbbaa.', '...aba...',
 const PLAY = ['a....', 'aa...', 'aaa..', 'aaaa.', 'aaaaa', 'aaaa.', 'aaa..', 'aa...', 'a....'];
 /** A star, 9 by 9: the repository's stars, as a game counts them. */
 const STAR = ['....a....', '....a....', '...aaa...', 'aaaaaaaaa', '.aaaaaaa.', '..aaaaa..', '..aaaaa..', '.aaa.aaa.', '.a.....a.'];
+/** Two sheets, one over the other, 8 by 9: the install line's copy mark. */
+const SHEETS = ['...aaaaa', '...a...a', 'aaaaa..a', 'a...a..a', 'a...a..a', 'a...aaaa', 'a...a...', 'a...a...', 'aaaaa...'];
 
 /** The 4 by 4 Bayer matrix: the order pixels turn on in as an ordered dither gets denser. */
 const BAYER = [
@@ -145,6 +144,7 @@ function renderDefs(): string {
 		`<symbol id="px-no" viewBox="0 0 5 5">${pixelPaths(CROSS, { a: 'pm' })}</symbol>` +
 		`<symbol id="px-play" viewBox="0 0 5 9">${pixelPaths(PLAY, { a: 'pm' })}</symbol>` +
 		`<symbol id="px-star" viewBox="0 0 9 9">${pixelPaths(STAR, { a: 'pm' })}</symbol>` +
+		`<symbol id="px-copy" viewBox="0 0 8 9">${pixelPaths(SHEETS, { a: 'pm' })}</symbol>` +
 		`<symbol id="px-sprout" viewBox="0 0 9 8">${pixelPaths(SPROUT, { a: 'ps-a', b: 'ps-b', c: 'ps-c' })}</symbol>` +
 		`</defs></svg>`
 	);
@@ -203,17 +203,6 @@ const TWEETS = tweetsJson as Record<string, TweetRecord>;
 
 function loadAssetSvg(repoRoot: string, name: string): string {
 	return readFileSync(path.join(repoRoot, 'crates/blaze-site/assets', name), 'utf8').trim();
-}
-
-function formatShortDate(createdAt: string): string {
-	const d = new Date(createdAt);
-	if (Number.isNaN(d.getTime())) return createdAt;
-	return d.toLocaleDateString('en-US', {
-		month: 'short',
-		day: 'numeric',
-		year: 'numeric',
-		timeZone: 'UTC',
-	});
 }
 
 /**
@@ -746,25 +735,19 @@ export function renderHomeHtml(repoRoot: string, base: string, origin: string, f
 	const unbuilt = sections.filter((x) => x.next);
 
 	/**
-	 * The install command as the same machine as the terminal in the scene: a beige bezel holding the glass (the
-	 * command in phosphor green, its parts explained on hover, a block cursor) and, beside it, Copy as a key; on the
-	 * bezel's foot the power light, the repository's name and a small counter window with its stars, all one link
-	 * (client/home.ts refreshes each `.gh-card`). It stands twice, in the opening and in the ending; `where` tells
-	 * the two Copy keys and cards apart in analytics.
+	 * The install command: one line on a dark plate, and the line is the control. In the HTML it is only text (select
+	 * it and copy it); client/home.ts makes the plate a button (click, tap, Enter, Space or C), shows the hint at its
+	 * end (the copy mark and "Copy"; the key C beside it when the keyboard brought the focus) and, after a copy, says
+	 * so in the plate for two seconds and to screen readers. Under it, one quiet line: the repository on GitHub and its
+	 * stars (client/home.ts puts the live count in `[data-gh-stars]`; the built-in one is the count when the site was
+	 * built). It stands twice, in the opening and in the ending; `where` tells the two apart in analytics.
 	 */
-	const renderConsole = (where: 'top' | 'end') =>
-		`<div class="console">
-        <div class="cmd-box">
-          <code class="cmd-line"><span class="cmd-prompt">$</span> <span class="cmd-part" tabindex="0" data-tip="part-0">curl</span> <span class="cmd-part cmd-dim" tabindex="0" data-tip="part-1">-fsSL</span> <span class="cmd-part" tabindex="0" data-tip="part-2"><span class="cmd-dim">https://</span>ix.dev/blaze</span> <span class="cmd-part cmd-dim" tabindex="0" data-tip="part-3">|</span> <span class="cmd-part" tabindex="0" data-tip="part-4">sh</span><span class="cmd-cursor" aria-hidden="true"></span></code>
-          <button type="button" class="copy-btn" data-copy="curl -fsSL https://ix.dev/blaze | sh" data-track="${where === 'top' ? 'copy-install' : 'copy-install-end'}">Copy</button>
-        </div>
-        <a class="gh-card" data-track="${where === 'top' ? 'github-card' : 'github-card-end'}" href="${esc(githubJson.html_url)}" target="_blank" rel="noopener noreferrer" data-gh-endpoint="${esc(href('/github.json'))}" data-gh-pushed="${esc(githubJson.pushed_at)}">
-          <span class="power" aria-hidden="true"></span>
-          <span class="gh-id">${GITHUB_SVG}<span>indexable-inc/<span class="gh-repo">blaze</span></span></span>
-          <span class="gh-stat gh-updated" title="Last commit pushed to main">Updated <span data-gh-updated>${esc(formatShortDate(githubJson.pushed_at))}</span></span>
-          <span class="gh-stat gh-stars">${px('px-star', 18, 18, 'gh-star')}<span data-gh-stars>${githubJson.stars.toLocaleString('en-US')}</span></span>
-          <span class="gh-ext" aria-hidden="true">↗</span>
-        </a>
+	const INSTALL = 'curl -fsSL https://ix.dev/blaze | sh';
+	const renderInstall = (where: 'top' | 'end') =>
+		`<div class="install">
+        <code class="cmd" data-copy="${esc(INSTALL)}" data-track="${where === 'top' ? 'copy-install' : 'copy-install-end'}"><span class="cmd-text"><span class="cmd-prompt" aria-hidden="true">$ </span>${esc(INSTALL)}</span><span class="cmd-hint" aria-hidden="true" hidden><kbd class="cmd-key">C</kbd>${px('px-copy', 16, 18, 'cmd-mark')}<span class="cmd-label">Copy</span></span><span class="cmd-done" aria-hidden="true">Copied. Paste it in a terminal.</span></code>
+        <span class="sr" role="status" data-cmd-said></span>
+        <a class="repo" data-track="${where === 'top' ? 'github-card' : 'github-card-end'}" href="${esc(githubJson.html_url)}" target="_blank" rel="noopener noreferrer" data-gh-endpoint="${esc(href('/github.json'))}"><span class="repo-name">indexable-inc/blaze on GitHub</span><span class="sr">, </span><span class="repo-stars">${px('px-star', 18, 18, 'repo-star')}<span data-gh-stars>${githubJson.stars.toLocaleString('en-US')}</span><span class="sr"> stars</span></span></a>
       </div>`;
 
 	const canonical = origin ? `<link rel="canonical" href="${esc(origin + base + '/')}" />\n` : '';
@@ -867,7 +850,7 @@ ${renderDefs()}
       <h1 class="title"><span data-ab="hero-title">${headline}</span></h1>
       <p class="hero-sub" data-ab="hero-sub">${description}</p>
       <div class="hero-dock">
-        ${renderConsole('top')}
+        ${renderInstall('top')}
         <nav class="paths" aria-label="Start here">
           <a class="path path-on" href="#drop-in" data-track="path-rust">${px('px-play', 10, 18, 'path-cur')}I write Rust</a>
           <a class="path" href="#why" data-track="path-new">${px('px-play', 10, 18, 'path-cur')}I write Python, Go or TypeScript</a>
@@ -949,7 +932,7 @@ ${renderDefs()}
     <span class="ending-shade" aria-hidden="true"></span>
     <div class="ending-words">
       <h2 class="title ending-title" id="install-heading">Install blaze</h2>
-      ${renderConsole('end')}
+      ${renderInstall('end')}
 
       <div class="sign" id="sign">
         <div class="letter">
@@ -981,11 +964,6 @@ ${renderDefs()}
 </main>
 
 <div class="tip-pop" id="tip-pop" hidden role="tooltip"></div>
-<template data-tip-key="part-0"><div class="tip-rows"><div class="tip-row"><code class="tip-code">curl</code><span>fetch a URL</span></div></div></template>
-<template data-tip-key="part-1"><div class="tip-rows"><div class="tip-row"><code class="tip-code">-f</code><span>fail on HTTP error</span></div><div class="tip-row"><code class="tip-code">-sS</code><span>quiet, except errors</span></div><div class="tip-row"><code class="tip-code">-L</code><span>follow redirects</span></div></div></template>
-<template data-tip-key="part-2"><div class="tip-rows"><div class="tip-row"><code class="tip-code">ix.dev/blaze</code><span>returns the install script to anything but a browser</span></div></div></template>
-<template data-tip-key="part-3"><div class="tip-rows"><div class="tip-row"><code class="tip-code">|</code><span>pipe it to the shell</span></div></div></template>
-<template data-tip-key="part-4"><div class="tip-rows"><div class="tip-row"><code class="tip-code">sh</code><span>downloads blaze and checks its checksum</span></div></div></template>
 <template data-tip-key="sound"><div>Sound: the fire, the rain and the machines. Off until you turn it on.</div></template>
 <template data-tip-key="note-1"><div>Not instant. Really f<span class="scramble">****</span>ng fast.</div></template>
 <script type="application/json" id="film-script">${filmJson(film)}</script>

@@ -10,7 +10,11 @@
  *                            [--sizes desktop,wide,tablet,phone] [--scale 1] [--tiles] [--reduced] [--no-gpu]
  *                            [--arm a] [--wait 600] [--clip '<css selector>'] [--jpeg]
  *                            [--contrast '<css selector>'] [--cast] [--flash] [--scheme light|dark]
+ *                            [--top] [--press '<css selector>' [--press-wait 250]]
  *
+ * --top shoots the first viewport only (no walk, no full page): the quick look at the opening.
+ * --press clicks the first element matching the selector before the shot (clipboard allowed), then waits
+ * --press-wait ms: `--top --press '.hero .cmd'` shows the install line's copied state.
  * Sizes: desktop 1440x900 @2x, wide 1920x1080 @1x, tablet 1024x768 @2x, phone 390x844 @3x (touch, mobile), or any
  * window as WIDTHxHEIGHT (`--sizes 768x1024,360x740`: @1x, and touch and mobile when 820 px wide or less);
  * --scale overrides the pixel ratio of all of them (1 keeps a full page small enough to look at whole).
@@ -281,6 +285,8 @@ try {
 			reducedMotion: flag('reduced') ? 'reduce' : 'no-preference',
 			hasTouch: s.mobile,
 			isMobile: s.mobile,
+			// --press writes to the clipboard (the install line's copy), which headless Chrome refuses without these.
+			permissions: arg('press') ? ['clipboard-read', 'clipboard-write'] : [],
 		});
 		const host = new URL(url);
 		await ctx.addCookies([{ name: 'bz_ab', value: `hero=${arm}`, domain: host.hostname, path: '/' }]);
@@ -317,8 +323,13 @@ try {
 					.then(() => true, () => false)
 			: undefined;
 		const contrast = contrastIn ? await contrastOver(page, contrastIn) : undefined;
+		const press = arg('press');
+		if (press) {
+			await page.locator(press).first().click();
+			await page.waitForTimeout(Number(arg('press-wait') ?? 250));
+		}
 
-		if (flash !== undefined) {
+		if (flash !== undefined || flag('top')) {
 			const top = `${out}/${name}-${size}${tag}-top.${ext}`;
 			await page.screenshot({ path: top, ...shotOpts });
 			files.push(top);

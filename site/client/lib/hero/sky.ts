@@ -1,9 +1,9 @@
 /**
  * The hour and the weather of "First fire": what the world does by itself, whoever is in it. `envAt(t)` gives the
  * engine the light of second `t` (where the sun or the moon stands, its colour, the sky's, how strong the shafts
- * through the canopy are) and how far the wind has pushed the hung wire; `ambient(frame, t)` moves the bones the
- * world owns (`WORLD_BONE`). story.ts decides what the robot and the fox do and which lamps burn; it reads `hour`
- * here when it needs to know how dark it is. `weatherAt(t, spell)` is the weather (`Weather`): fair spells, breezy
+ * through the canopy are); `ambient(frame, t, weather)` moves the bones the world owns (`WORLD_BONE`). The wind
+ * itself, the gusts that everything answers, is wind.ts. story.ts decides what the robot and the fox do and which
+ * lamps burn; it reads `hour` here when it needs to know how dark it is. `weatherAt(t, spell)` is the weather (`Weather`): fair spells, breezy
  * ones, showers that build, fall, ease and dry, a storm's flashes, a foggy dawn.
  *
  * A day is `DAY` seconds. The sun comes up low in front of the picture's right (d = 56), climbs over to the left
@@ -14,6 +14,8 @@
  */
 import { type Frame, SUN } from './engine';
 import { type V3, about, clamp, lerp, lerp3, norm, rotZ, smooth } from './math';
+import { flicker, reelsAt } from './motion';
+import { ANSWER, gustWide } from './wind';
 import { DAY_DIAL, PLACES, WORLD_BONE } from './world';
 
 export const DAY = 72;
@@ -35,8 +37,8 @@ export type Env = {
 	down: V3;
 	/** How strong the shafts of light through the canopy are, 0..1. */
 	shafts: number;
-	/** How far the wind has pushed the middle of a hung wire, metres. */
-	sway: number;
+	/** How dark the hour is, 0 by day to 1 in the dark (`hour`). */
+	night: number;
 	/** The thing under the pointer, to be drawn round: its middle and its half-sizes along x, y and z. */
 	hover: { at: V3; half: V3 } | null;
 	/** The weather this light was worked out under. */
@@ -306,7 +308,7 @@ export function envAt(time: number, w: Weather = CLEAR): Env {
 		up: [up[0] * deep[0] * dazed + lit * 0.8, up[1] * deep[1] * dazed + lit, up[2] * deep[2] * dazed + lit * 1.3],
 		down: [sky.down[0] * bounce * (1 - 0.1 * w.cloud) * (1 - 0.6 * gl) * dazed + lit * 0.2, sky.down[1] * bounce * (1 - 0.6 * gl) * dazed + lit * 0.2, sky.down[2] * bounce * (1 + 0.15 * w.cloud) * (1 - 0.5 * gl) * dazed + lit * 0.28],
 		shafts: dip * (0.4 + 0.6 * clamp(gold)) * (1 - 0.65 * night) * (1 - w.cloud) * (1 + 1.3 * w.mist),
-		sway: 0.03 * Math.sin(time * 1.1) + 0.018 * Math.sin(time * 2.3 + 1) + 0.012 * Math.sin(time * 0.37),
+		night,
 		hover: null,
 		weather: w,
 		cloudTravel: time * CLOUD_PACE,
@@ -315,51 +317,27 @@ export function envAt(time: number, w: Weather = CLEAR): Env {
 /** The cloud shadows' pace in a breeze of strength 1, in the shader's units a second. */
 export const CLOUD_PACE = 0.045;
 
-/** Moves what the world itself moves: the post's lamp swinging on its arm, and the day dial's needle (noon straight up, clockwise, once a day). */
-export function ambient(frame: Frame, time: number) {
-	frame.bones[WORLD_BONE.dial] = about(PLACES.needles[DAY_DIAL], rotZ((-2 * Math.PI * (wrap(time) - NOON_AT)) / DAY));
-	frame.bones[WORLD_BONE.shade] = about(PLACES.shadePivot, rotZ(0.07 * Math.sin(time * 1.3) + 0.035 * Math.sin(time * 2.9 + 0.6)));
-}
-
-// ---- the wind's gusts, on the CPU: the one twin of shaders.wgsl.ts `gustWide` (for sound and for the characters) ----
-const f32 = Math.fround;
-const fract = (x: number) => x - Math.floor(x);
-/** shaders.wgsl.ts `hash21`, in 32-bit floats as the GPU computes it. */
-export function hash21(px: number, py: number): number {
-	let qx = f32(fract(f32(px * 123.34)));
-	let qy = f32(fract(f32(py * 456.21)));
-	const d = f32(f32(qx * f32(qx + 45.32)) + f32(qy * f32(qy + 45.32)));
-	qx = f32(qx + d);
-	qy = f32(qy + d);
-	return fract(f32(qx * qy));
-}
-/** shaders.wgsl.ts `vnoise`. */
-export function vnoise(px: number, py: number): number {
-	const ix = Math.floor(px);
-	const iy = Math.floor(py);
-	const fx = px - ix;
-	const fy = py - iy;
-	const ux = fx * fx * (3 - 2 * fx);
-	const uy = fy * fy * (3 - 2 * fy);
-	const a = hash21(ix, iy) + (hash21(ix + 1, iy) - hash21(ix, iy)) * ux;
-	const b = hash21(ix, iy + 1) + (hash21(ix + 1, iy + 1) - hash21(ix, iy + 1)) * ux;
-	return a + (b - a) * uy;
-}
 /**
- * The gust at ground point (x, z) at second `t` of the shaders' clock, 0..1: shaders.wgsl.ts `gustWide`, the same
- * numbers. `lag` seconds late, its front rising over `edge` of the way between fronts, the wind going `dir` ([x, z],
- * unit: `Weather.windDir`). The grass is `gustWide(x, z, t, 0, 0.07, dir)`, the canopy `(x, z, t, 0.7, 0.22, dir)`.
- * What moves a thing is this times `Weather.wind`.
+ * Moves what the world itself moves: the post's lamp swinging on its arm in the gusts (wind.ts, the one wind: it is
+ * blown over as a front reaches the post, a beat after the grass there, and hangs nearly still in the lull), and the
+ * day dial's needle (noon straight up, clockwise, once a day).
  */
-export function gustWide(x: number, z: number, t0: number, lag: number, edge: number, dir: readonly [number, number]): number {
-	const t = t0 - lag;
-	const along = x * dir[0] + z * dir[1];
-	const across = x * -dir[1] + z * dir[0];
-	const s = (along - t * 2.7) / 19 + 0.09 * Math.sin(across * 0.31 + t * 0.2) + 0.5;
-	const u = fract(s);
-	const front = smooth(1, 1 - edge, u) * Math.exp(-Math.max(1 - edge - u, 0) * 5.5) * (0.6 + 0.4 * vnoise(across * 0.35, Math.floor(s)));
-	const n = vnoise(along * 0.3 - t * 0.75, across * 0.16 + t * 0.05);
-	return clamp(front * 1.1 + 0.45 * smooth(0.5, 0.85, n));
+export function ambient(frame: Frame, time: number, weather: Weather) {
+	frame.bones[WORLD_BONE.dial] = about(PLACES.needles[DAY_DIAL], rotZ((-2 * Math.PI * (wrap(time) - NOON_AT)) / DAY));
+	const [px, , pz] = PLACES.shadePivot;
+	const blown = gustWide(px, pz, time, 0.3, ANSWER.crown[1], weather.windDir) * Math.min(weather.wind, 1.8);
+	// (Blown away from the wind along the picture's x; it rocks on its arm a little, more in a gust, at one slow rate.)
+	const swing = -weather.windDir[0] * (0.02 + 0.13 * blown) + (0.012 + 0.03 * blown) * Math.sin(time * 2.1);
+	frame.bones[WORLD_BONE.shade] = about(PLACES.shadePivot, rotZ(swing));
+	// The tape unit's reels, on the smooth clock: the shader draws them turning (motion.ts).
+	frame.spin = reelsAt(wrap(time), DAY).map((r) => [r.angle, r.speed, r.pack] as [number, number, number]);
+	// The firebox burns on the smooth clock too: its level is the story's step's, its flicker this moment's. (Once per
+	// frame drawn, after mount.ts `calm.ease` has set the lights from what the step asked for: the door's light is
+	// scaled here, from that, each frame; its strength stays under 1.4 as story.ts made it.)
+	if (frame.fire !== undefined) {
+		const k = flicker(time);
+		frame.lit[0] = frame.fire * k;
+		const L = frame.lights[0];
+		if (L) L.col = L.col.map((c) => c * Math.min(k, 1.4 / Math.max(frame.fire ?? 0, 1e-3))) as V3;
+	}
 }
-/** The gust in the grass at a place: `gustWide` with the grass's numbers. */
-export const gustAt = (x: number, z: number, t: number, w: Weather): number => gustWide(x, z, t, 0, 0.07, w.windDir);
