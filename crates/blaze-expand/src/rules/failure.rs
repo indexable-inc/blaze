@@ -3,8 +3,10 @@
 //! `failed_to_match_macro`). Run only for a call that fails, so a call that expands pays nothing.
 
 use blaze_mem::frame::Frame;
-use blaze_own::Vec;
+use blaze_own::Alloc;
+use blaze_own::cap::Vec;
 use core::fmt::{self, Write as _};
+use crate::guarded::{Guarded, guard};
 
 use super::{
     At, Bound, Def, DefTok, Engine, Loc, NONE, Program, SITE, Sep, Style,
@@ -49,7 +51,7 @@ struct Best {
 /// The tracker the matcher calls at each location and token.
 pub(crate) struct Tracker<'f> {
     position: u32,
-    closes: Vec<(Delim, At), &'f Frame>,
+    closes: Guarded<'f, Vec<(Delim, At)>>,
     remaining: Option<Seen>,
     best: Option<Best>,
     /// The rule being matched now (set by [`match_failure`] before each).
@@ -58,12 +60,12 @@ pub(crate) struct Tracker<'f> {
 
 impl<'f> Tracker<'f> {
     fn new_in(frame: &'f Frame) -> Self {
-        Tracker { position: 0, closes: Vec::new_in(frame), remaining: None, best: None, arm: 0 }
+        Tracker { position: 0, closes: guard(Vec::new(), Alloc::of(frame)), remaining: None, best: None, arm: 0 }
     }
 
     pub(crate) fn start(&mut self) {
         self.position = 0;
-        self.closes.clear();
+        self.closes.0.clear();
     }
 
     pub(crate) fn before_loc(&mut self, program: &Program<'_>, dot: u32, sep_matched: bool, last: bool) {
@@ -81,11 +83,13 @@ impl<'f> Tracker<'f> {
         match next {
             Some(at) => {
                 if let TokenKind::Open(delim) = view.kind(at) {
-                    self.closes.push((delim, view.origin(view.close_of(at))));
+                    with alloc = self.closes.1 {
+                        self.closes.0.push((delim, view.origin(view.close_of(at))));
+                    }
                 }
             }
             None => {
-                self.closes.pop();
+                self.closes.0.pop();
             }
         }
     }
@@ -107,7 +111,7 @@ impl<'f> Tracker<'f> {
 
     fn token_at(&self, view: &View<'_, '_>, src: Level) -> (Found, At) {
         if src.is_empty() {
-            let &(delim, at) = self.closes.last().expect("the input ends in a group");
+            let &(delim, at) = self.closes.0.last().expect("the input ends in a group");
             return (Found::Delim { delim, closing: true }, at);
         }
         let at = src.at;

@@ -15,7 +15,9 @@ extern crate std;
 
 use blaze_mem::Frame;
 use blaze_mem::tag::Tag;
-use blaze_own::{AVec, Alloc, Erased, Vec};
+use blaze_own::{AVec, Alloc, Vec};
+use blaze_own::cap::Vec as CapVec;
+use crate::guarded::guard;
 
 use crate::def::{BuiltinDerive, BuiltinFn, DefAt, Export, LocalInner, MacroDefinition};
 use crate::tokens::{DefSite, Edition, lex};
@@ -185,24 +187,28 @@ fn check(what: &str, got: CallWrites, names: &[&str], want: Want) {
 #[test]
 fn every_summary_is_as_derived_by_hand() {
     let frame = Frame::new(Tag::Expand).expect("the test's frame");
-    let erased = Erased::new(&frame);
-    let alloc: Alloc<'_> = erased.handle();
-    let mut names: AVec<'_, &'static str> = Vec::new_in(alloc);
-    let mut defs: AVec<'_, MacroDefinition<'_>> = Vec::new_in(alloc);
+    with alloc = Alloc::of(&frame) {
+        check_summaries();
+    }
+}
+
+fn check_summaries() using alloc: Alloc<'_> {
+    let mut names = guard(CapVec::new(), alloc);
+    let mut defs = guard(CapVec::new(), alloc);
     for row in ROWS {
         let body = lex(row.body, Edition::E2021, alloc).expect("the row's body lexes");
-        names.push(row.name);
-        defs.push(MacroDefinition::rules(body, at()));
+        names.0.push(row.name);
+        defs.0.push(MacroDefinition::rules(body, at()));
     }
     // Builtins (crate::writes, "Builtins and proc macros"): `stringify!` writes nothing, `include!`
     // may write anything, a builtin derive writes impls only.
     let stringify = MacroDefinition::builtin_fn(BuiltinFn::Stringify, at(), alloc);
     let include = MacroDefinition::builtin_fn(BuiltinFn::Include, at(), alloc);
     let debug = MacroDefinition::builtin_derive(BuiltinDerive::Debug, at(), alloc);
-    let set = Set { names: &names, defs: &defs };
+    let set = Set { names: &names.0, defs: &defs.0 };
     let mut out: AVec<'_, &str> = Vec::new_in(alloc);
     let mut calls = 0usize;
-    for (row, def) in ROWS.iter().zip(defs.iter()) {
+    for (row, def) in ROWS.iter().zip(defs.0.iter()) {
         let writes = macro_writes(def, &set, alloc).expect("the definition compiles");
         let got = writes.for_call(None, &mut out);
         check(row.name, got, &out, row.def);
@@ -221,7 +227,7 @@ fn every_summary_is_as_derived_by_hand() {
     let got = MacroWrites::of(&debug, alloc).expect("a builtin").for_call(None, &mut out);
     check("derive(Debug)", got, &out, Want::Only(&[], false));
     // The unfolded summary of `outer` lists its call and is Any until closed.
-    let open = MacroWrites::of(&defs[5], alloc).expect("compiles");
+    let open = MacroWrites::of(&defs.0[5], alloc).expect("compiles");
     assert_eq!(open.open_calls().len(), 1, "outer's one nested call, unfolded");
     assert_eq!(open.for_call(None, &mut out), CallWrites::Any(AnyWhy::NestedCall));
     std::println!("macro writes: {} definitions, {calls} calls, every summary as derived by hand", ROWS.len() + 3);

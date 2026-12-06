@@ -23,10 +23,12 @@
 //! No recursion: nested calls are a work list, each entry with its depth, bounded by
 //! [`MOST_ATTR_VALUE_DEPTH`] and refused past it.
 
-use blaze_own::{AVec, Bump, Vec};
+use blaze_own::cap::Vec;
+use blaze_own::{Alloc, Bump};
 
 use crate::builtin::stringified;
 use crate::extent::{Prefix, Words};
+use crate::guarded::guard;
 use crate::literal::{Buf, concat_piece, string_value};
 use crate::tokens::{Edition, LitKind, TokenKind, TokenStream, lex};
 
@@ -88,16 +90,17 @@ pub fn attr_literal<'a>(expr: &str, edition: Edition, bump: Bump<'a>) -> Result<
     let alloc = bump.alloc();
     let stream = lex(expr, edition, alloc).map_err(|_| AttrLiteralError::Lex)?;
     let mut value = Buf::new_in(alloc);
-    let mut work: AVec<'_, Piece> = Vec::new_in(alloc);
-    work.push(Piece { start: 0, end: stream.len(), depth: 0, top: true });
-    while let Some(piece) = work.pop() {
-        if piece.depth > MOST_ATTR_VALUE_DEPTH {
-            return Err(AttrLiteralError::TooDeep);
+    let mut work = guard(Vec::new(), alloc);
+    with alloc = alloc {
+        work.0.push(Piece { start: 0, end: stream.len(), depth: 0, top: true });
+        while let Some(piece) = work.0.pop() {
+            if piece.depth > MOST_ATTR_VALUE_DEPTH {
+                return Err(AttrLiteralError::TooDeep);
+            }
+            read_piece(&stream, piece, &mut value, &mut work.0, bump)?;
         }
-        read_piece(&stream, piece, &mut value, &mut work, bump)?;
     }
-    let text = core::str::from_utf8(&value.0).expect("a `Buf` is pushed only whole `str`s and `char`s");
-    Ok(bump.alloc_str(text))
+    Ok(bump.alloc_str(value.as_str()))
 }
 
 /// Reads one piece: a literal or `true`/`false` is appended to `value`; a `stringify!` call's
@@ -107,10 +110,9 @@ fn read_piece<'a>(
     stream: &TokenStream<'_>,
     piece: Piece,
     value: &mut Buf<'_>,
-    work: &mut AVec<'_, Piece>,
+    work: &mut Vec<Piece>,
     bump: Bump<'a>,
-) -> Result<(), AttrLiteralError<'a>> {
-    let alloc = bump.alloc();
+) -> Result<(), AttrLiteralError<'a>> using alloc: Alloc<'_> {
     let tokens = stream.tokens();
     let Piece { start, end, depth, top } = piece;
     let at = |i: usize| u32::try_from(i).unwrap_or(u32::MAX);

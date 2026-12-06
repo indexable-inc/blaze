@@ -15,7 +15,9 @@ use core::mem::offset_of;
 
 use blaze_format::{FormatError, Writer, WriterOpts};
 use blaze_id::{ContentId, CrateItemKey, ItemKey, Portable};
-use blaze_own::{AVec, Alloc};
+use blaze_own::Alloc;
+
+use crate::scratch::ScratchVec;
 
 use crate::column::{
     Column, NONE, RecordBytes, Strings, Text, at_of, at_of_record, check_text, field_at,
@@ -310,27 +312,29 @@ pub struct MacroDefHead<'a> {
 /// bytes).
 pub struct MacroDef<'a, 'b> {
     head: MacroDefHead<'a>,
-    helpers: AVec<'b, Text>,
+    helpers: ScratchVec<'b, Text>,
     staging: Strings<'b>,
     alloc: Alloc<'b>,
 }
 
 impl<'a, 'b> MacroDef<'a, 'b> {
     pub fn new_in(head: MacroDefHead<'a>, alloc: Alloc<'b>) -> MacroDef<'a, 'b> {
-        MacroDef { head, helpers: AVec::new_in(alloc), staging: Strings::new_in(alloc), alloc }
+        MacroDef { head, helpers: ScratchVec::new_in(alloc), staging: Strings::new_in(alloc), alloc }
     }
 
     /// A derive's helper attribute.
     pub fn helper(&mut self, name: &str) -> Result<(), BuildError> {
         let name = self.staging.push(name, "MacroDef strings")?;
-        self.helpers.push(name);
+        with alloc = self.alloc {
+            self.helpers.push(name);
+        }
         Ok(())
     }
 
     pub fn finish(mut self) -> Result<RecordBytes<'b>, BuildError> {
         let mut strings = Strings::new_in(self.alloc);
         let name = strings.push(self.head.name, "MacroDef strings")?;
-        for text in &mut self.helpers {
+        for text in self.helpers.iter_mut() {
             *text = strings.moved(&self.staging, *text, "MacroDef strings")?;
         }
         let mut out =

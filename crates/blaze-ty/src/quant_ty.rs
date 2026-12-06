@@ -731,10 +731,10 @@ mod tests {
     use crate::print::{DefaultNames, Out, print};
     use crate::tys::{TyKind, Tys};
 
-    struct StrOut(std::string::String);
+    struct StrOut(blaze_own::FixedString<16>);
     impl Out for StrOut {
         fn str(&mut self, s: &str) {
-            self.0.push_str(s);
+            assert!(self.0.try_push_str(s).is_ok(), "printed type exceeds buffer");
         }
     }
 
@@ -865,9 +865,9 @@ mod tests {
             (t_e5m2, "f8e5m2"),
             (t_f16, "f16"),
         ] {
-            let mut out = StrOut(std::string::String::new());
+            let mut out = StrOut(blaze_own::FixedString::new());
             print(&tys, ty.node(), &mut DefaultNames, &mut out);
-            assert_eq!(out.0, expected);
+            assert_eq!(out.0.as_str(), expected);
         }
     }
 

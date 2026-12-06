@@ -21,7 +21,7 @@
 //! `ASM_OPTIONS`) are each packed into one value by [`Machine::asm_part`] when they close; the
 //! nodes inside those read through (their tokens and lowered children are the part's).
 
-use blaze_own::{AVec, Vec};
+use blaze_own::{Alloc, LinearGuard, cap::Vec};
 use blaze_surface::Range;
 use blaze_typeck::Name;
 use parser::LexedStr;
@@ -532,7 +532,7 @@ fn placeholder(
     Ok((index, modifier))
 }
 
-fn push_text(pieces: &mut AVec<'_, (Node, Range)>, at: u32, from: usize, to: usize, cooked: bool) {
+fn push_text(pieces: &mut Vec<(Node, Range)>, at: u32, from: usize, to: usize, cooked: bool) using alloc: Alloc<'_> {
     if to > from {
         let r = Range::new(at + idx(from), at + idx(to));
         pieces.push((AsmPiece::Text { text: BodyRange::building(r), cooked }.encode(), r));
@@ -553,8 +553,8 @@ fn template_pieces(
     npos: u32,
     next: &mut u32,
     used: &mut [bool],
-    pieces: &mut AVec<'_, (Node, Range)>,
-) -> Result<(), Refusal> {
+    pieces: &mut Vec<(Node, Range)>,
+) -> Result<(), Refusal> using alloc: Alloc<'_> {
     let b = s.as_bytes();
     let n = b.len();
     let abs = |i: usize| at + idx(i);
@@ -618,12 +618,16 @@ impl Machine<'_, '_, '_, '_> {
     /// for its `ASM_EXPR`. A part refused here writes its diagnostic and leaves a value marked
     /// [`BROKEN`], so the `asm!` gives no form and says nothing twice.
     pub(crate) fn asm_part(&mut self, f: &Frame, r: Range) {
+        with alloc = self.scratch_allocator() { self.asm_part_in(f, r) }
+    }
+
+    fn asm_part_in(&mut self, f: &Frame, r: Range) using alloc: Alloc<'_> {
         let base = f.base as usize;
         match f.kind {
             ASM_OPTIONS => {
                 let mut bits = 0u16;
                 let mut rule = None;
-                for v in &self.vals[base..] {
+                for v in &self.vals.0[base..] {
                     match v.v {
                         V::Tok(k) => match option_bit(k) {
                             Some(bit) => bits |= bit,
@@ -634,16 +638,15 @@ impl Machine<'_, '_, '_, '_> {
                         _ => rule = rule.or(Some(AsmRule::Malformed)),
                     }
                 }
-                self.vals.truncate(base);
+                self.vals.0.truncate(base);
                 let mut node = Node::of(ROW_ASM_OPTIONS);
                 node.flags = bits;
                 self.close_asm_part(node, rule, r);
             }
             ASM_CLOBBER_ABI => {
-                let alloc = *self.vals.allocator();
-                let mut strings: AVec<'_, Range> = Vec::new_in(alloc);
+                let mut strings = LinearGuard::new(Vec::new(), move |v: Vec<Range>| with alloc = alloc { v.free() });
                 let mut rule = None;
-                for v in &self.vals[base..] {
+                for v in &self.vals.0[base..] {
                     match v.v {
                         V::Tok(STRING) => strings.push(v.range),
                         V::Tok(CLOBBER_ABI_KW | L_PAREN | R_PAREN | COMMA) => {}
@@ -651,7 +654,7 @@ impl Machine<'_, '_, '_, '_> {
                         _ => rule = rule.or(Some(AsmRule::Malformed)),
                     }
                 }
-                self.vals.truncate(base);
+                self.vals.0.truncate(base);
                 if rule.is_none() && strings.is_empty() {
                     rule = Some(AsmRule::ClobberAbiEmpty);
                 }
@@ -686,7 +689,7 @@ impl Machine<'_, '_, '_, '_> {
         let mut n_exprs = 0usize;
         let mut path = None;
         let mut rule = None;
-        for v in &self.vals[base..] {
+        for v in &self.vals.0[base..] {
             match v.v {
                 V::Name => name = Some(NameIdx(v.id)),
                 V::Tok(k) => match (operand_kind(k), k) {
@@ -708,7 +711,7 @@ impl Machine<'_, '_, '_, '_> {
                 _ => rule = rule.or(Some(AsmRule::Malformed)),
             }
         }
-        self.vals.truncate(base);
+        self.vals.0.truncate(base);
         let reg = match (class, explicit) {
             (Some(c), None) => Some(AsmReg::Class(c)),
             (None, Some(s)) => match self.string_name(s) {
@@ -752,7 +755,7 @@ impl Machine<'_, '_, '_, '_> {
             self.diag(DiagKind::Asm(rule), r);
             node.e = BROKEN;
         }
-        self.vals.push(Val { v: V::Row(node.tag), id: NONE, node, range: r });
+        with alloc = self.scratch_allocator() { self.vals.0.push(Val { v: V::Row(node.tag), id: NONE, node, range: r }) };
     }
 
     /// The name of a string token's contents (an explicit register, an ABI).
@@ -764,16 +767,19 @@ impl Machine<'_, '_, '_, '_> {
     /// `builtin # asm(..)`: its templates, then its parts as [`Machine::asm_part`] packed them.
     /// Reads and clears the frame's values; the caller places the expression returned.
     pub(crate) fn asm_expr(&mut self, f: &Frame, r: Range) -> Expr {
+        with alloc = self.scratch_allocator() { self.asm_expr_in(f, r) }
+    }
+
+    fn asm_expr_in(&mut self, f: &Frame, r: Range) -> Expr using alloc: Alloc<'_> {
         let base = f.base as usize;
-        let alloc = *self.vals.allocator();
         let mut keyword = None;
-        let mut templates: AVec<'_, (ExprId, Range)> = Vec::new_in(alloc);
-        let mut operands: AVec<'_, (Node, Range)> = Vec::new_in(alloc);
-        let mut clobbers: AVec<'_, u32> = Vec::new_in(alloc);
+        let mut templates = LinearGuard::new(Vec::new(), move |v: Vec<(ExprId, Range)>| with alloc = alloc { v.free() });
+        let mut operands = LinearGuard::new(Vec::new(), move |v: Vec<(Node, Range)>| with alloc = alloc { v.free() });
+        let mut clobbers = LinearGuard::new(Vec::new(), move |v: Vec<u32>| with alloc = alloc { v.free() });
         let mut options = 0u16;
         let mut broken = false;
         let mut malformed = false;
-        for v in &self.vals[base..] {
+        for v in &self.vals.0[base..] {
             match v.v {
                 V::Tok(k @ (ASM_KW | GLOBAL_ASM_KW | NAKED_ASM_KW)) => keyword = Some(k),
                 V::Tok(BUILTIN_KW | POUND | L_PAREN | R_PAREN | COMMA) => {}
@@ -785,18 +791,18 @@ impl Machine<'_, '_, '_, '_> {
                 _ => malformed = true,
             }
         }
-        self.vals.truncate(base);
+        self.vals.0.truncate(base);
         // Only a template's text is read: no node holds its literal, so its slot becomes a
         // hole the checker and the writeback skip (as `fmt.rs` does for `format_args!`).
-        let mut kinds: AVec<'_, TemplateKind> = Vec::new_in(alloc);
+        let mut kinds = LinearGuard::new(Vec::new(), move |v: Vec<TemplateKind>| with alloc = alloc { v.free() });
         for &(t, _) in templates.iter() {
-            let kind = match Expr::decode(self.out.exprs[t.0 as usize]) {
+            let kind = match Expr::decode(self.out.buffers.0.exprs[t.0 as usize]) {
                 Ok(Expr::Lit(_)) => TemplateKind::Lit,
                 Ok(Expr::MacroCall { .. }) => TemplateKind::Macro,
                 _ => TemplateKind::Other,
             };
             kinds.push(kind);
-            self.out.exprs[t.0 as usize] = Expr::Missing.encode();
+            self.out.buffers.0.exprs[t.0 as usize] = Expr::Missing.encode();
         }
         let naked = match keyword {
             Some(ASM_KW) => false,
@@ -843,7 +849,7 @@ impl Machine<'_, '_, '_, '_> {
         arch: Option<blaze_typeck::AsmArch>,
         naked: bool,
         r: Range,
-    ) -> Result<RowIdx, Refusal> {
+    ) -> Result<RowIdx, Refusal> using alloc: Alloc<'_> {
         if templates.is_empty() {
             return Err(Refusal::Rule(AsmRule::NoTemplate, r));
         }
@@ -856,9 +862,8 @@ impl Machine<'_, '_, '_, '_> {
             }
             options |= AsmForm::NAKED | AsmForm::NORETURN;
         }
-        let alloc = *self.vals.allocator();
-        let mut named: AVec<'_, (u64, u32)> = Vec::new_in(alloc);
-        let mut used: AVec<'_, bool> = Vec::new_in(alloc);
+        let mut named = LinearGuard::new(Vec::new(), move |v: Vec<(u64, u32)>| with alloc = alloc { v.free() });
+        let mut used = LinearGuard::new(Vec::new(), move |v: Vec<bool>| with alloc = alloc { v.free() });
         let mut npos = 0u32;
         let mut past_positional = false;
         let mut outputs = 0u32;
@@ -875,7 +880,7 @@ impl Machine<'_, '_, '_, '_> {
                     if explicit {
                         return Err(Refusal::Rule(AsmRule::NamedExplicitRegister, range));
                     }
-                    let hash = self.out.names[n.0 as usize];
+                    let hash = self.out.buffers.0.names[n.0 as usize];
                     if named.iter().any(|&(h, _)| h == hash) {
                         return Err(Refusal::Rule(AsmRule::DuplicateName, range));
                     }
@@ -901,7 +906,7 @@ impl Machine<'_, '_, '_, '_> {
                     (AsmKind::InOut | AsmKind::InLateOut, Some(out)) => out,
                     _ => op.expr,
                 };
-                if !matches!(Expr::decode(self.out.exprs[place.0 as usize]), Ok(Expr::Underscore)) {
+                if !matches!(Expr::decode(self.out.buffers.0.exprs[place.0 as usize]), Ok(Expr::Underscore)) {
                     kept_outputs += 1;
                 }
             }
@@ -926,7 +931,7 @@ impl Machine<'_, '_, '_, '_> {
         // ("treated as if all the strings were concatenated").
         let pe = crate::parser_edition(self.edition);
         let text = self.text();
-        let mut pieces: AVec<'_, (Node, Range)> = Vec::new_in(alloc);
+        let mut pieces = LinearGuard::new(Vec::new(), move |v: Vec<(Node, Range)>| with alloc = alloc { v.free() });
         let mut next = 0u32;
         for (k, (&(_, tr), &kind)) in templates.iter().zip(kinds.iter()).enumerate() {
             match kind {

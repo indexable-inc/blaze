@@ -32,7 +32,9 @@
 use core::fmt;
 
 use blaze_int::Cast;
-use blaze_own::{AVec, Alloc};
+use blaze_own::Alloc;
+
+use crate::guarded::GuardedVec;
 
 use crate::ids::Ty;
 
@@ -487,10 +489,10 @@ impl LayoutFlags {
 /// `Alloc<'a>`.
 #[derive(Debug, PartialEq, Eq)]
 pub struct LayoutByteMap<'a> {
-    bytes: AVec<'a, BitValidity>,
+    bytes: GuardedVec<'a, BitValidity>,
     align: u32,
-    constraints: AVec<'a, ScalarConstraint>,
-    spans: AVec<'a, FieldSpan>,
+    constraints: GuardedVec<'a, ScalarConstraint>,
+    spans: GuardedVec<'a, FieldSpan>,
     flags: LayoutFlags,
 }
 
@@ -498,10 +500,10 @@ impl<'a> LayoutByteMap<'a> {
     /// Empty zero-sized type (`()`, `[T; 0]`, empty struct): size 0, align 1, trivially POD.
     pub fn zst(align: u32, alloc: Alloc<'a>) -> Self {
         Self {
-            bytes: AVec::new_in(alloc),
+            bytes: GuardedVec::new_in(alloc),
             align: if align == 0 { 1 } else { align },
-            constraints: AVec::new_in(alloc),
-            spans: AVec::new_in(alloc),
+            constraints: GuardedVec::new_in(alloc),
+            spans: GuardedVec::new_in(alloc),
             flags: LayoutFlags::default(),
         }
     }
@@ -513,16 +515,16 @@ impl<'a> LayoutByteMap<'a> {
             return Err(PodViolation::LayoutOverflow);
         }
         let n = Cast::<u32, usize>::widen(size);
-        let mut bytes = AVec::with_capacity_in(n, alloc);
+        let mut bytes = GuardedVec::with_capacity_in(n, alloc);
         bytes.resize(n, BitValidity::AllBitsValid);
-        let mut spans = AVec::with_capacity_in(1, alloc);
+        let mut spans = GuardedVec::with_capacity_in(1, alloc);
         if size > 0 {
             spans.push(FieldSpan { offset: 0, len: size, field: 0, ty });
         }
         Ok(Self {
             bytes,
             align: if align == 0 { 1 } else { align },
-            constraints: AVec::new_in(alloc),
+            constraints: GuardedVec::new_in(alloc),
             spans,
             flags: LayoutFlags::default(),
         })
@@ -530,14 +532,14 @@ impl<'a> LayoutByteMap<'a> {
 
     /// Constructs a 1-byte layout map for `bool` (`valid_ranges = [0..=1]`, align 1).
     pub fn bool_layout(alloc: Alloc<'a>) -> Self {
-        let mut bytes = AVec::with_capacity_in(1, alloc);
+        let mut bytes = GuardedVec::with_capacity_in(1, alloc);
         bytes.push(BitValidity::Restricted { valid_ranges: ValidByteRanges::BOOL });
-        let mut spans = AVec::with_capacity_in(1, alloc);
+        let mut spans = GuardedVec::with_capacity_in(1, alloc);
         spans.push(FieldSpan { offset: 0, len: 1, field: 0, ty: Ty::BOOL });
         Self {
             bytes,
             align: 1,
-            constraints: AVec::new_in(alloc),
+            constraints: GuardedVec::new_in(alloc),
             spans,
             flags: LayoutFlags::default(),
         }
@@ -546,13 +548,13 @@ impl<'a> LayoutByteMap<'a> {
     /// Constructs a 4-byte little-endian layout map for `char` (Unicode scalar: zero-valid,
     /// non-POD, surrogate range `0xD800..=0xDFFF` excluded).
     pub fn char_layout(alloc: Alloc<'a>) -> Self {
-        let mut bytes = AVec::with_capacity_in(4, alloc);
+        let mut bytes = GuardedVec::with_capacity_in(4, alloc);
         bytes.push(BitValidity::AllBitsValid);
         bytes.push(BitValidity::AllBitsValid);
         let b2 = ValidByteRanges::from_range(0, 0x10).unwrap_or(ValidByteRanges::ALL);
         bytes.push(BitValidity::Restricted { valid_ranges: b2 });
         bytes.push(BitValidity::ZeroValidOnly);
-        let mut constraints = AVec::with_capacity_in(1, alloc);
+        let mut constraints = GuardedVec::with_capacity_in(1, alloc);
         constraints.push(ScalarConstraint {
             offset: 0,
             len: 4,
@@ -560,7 +562,7 @@ impl<'a> LayoutByteMap<'a> {
             ty: Ty::CHAR,
             kind: ScalarConstraintKind::UnicodeScalar,
         });
-        let mut spans = AVec::with_capacity_in(1, alloc);
+        let mut spans = GuardedVec::with_capacity_in(1, alloc);
         spans.push(FieldSpan { offset: 0, len: 4, field: 0, ty: Ty::CHAR });
         Self { bytes, align: 4, constraints, spans, flags: LayoutFlags::default() }
     }
@@ -571,8 +573,8 @@ impl<'a> LayoutByteMap<'a> {
             return Err(PodViolation::LayoutOverflow);
         }
         let n = Cast::<u32, usize>::widen(size);
-        let mut bytes = AVec::with_capacity_in(n, alloc);
-        let mut constraints = AVec::new_in(alloc);
+        let mut bytes = GuardedVec::with_capacity_in(n, alloc);
+        let mut constraints = GuardedVec::new_in(alloc);
         if size == 1 {
             bytes.push(BitValidity::Restricted { valid_ranges: ValidByteRanges::NON_ZERO_U8 });
         } else {
@@ -585,7 +587,7 @@ impl<'a> LayoutByteMap<'a> {
                 kind: ScalarConstraintKind::NonZero,
             });
         }
-        let mut spans = AVec::with_capacity_in(1, alloc);
+        let mut spans = GuardedVec::with_capacity_in(1, alloc);
         spans.push(FieldSpan { offset: 0, len: size, field: 0, ty });
         Ok(Self {
             bytes,
@@ -599,19 +601,19 @@ impl<'a> LayoutByteMap<'a> {
     /// Constructs a layout map for a single-byte restricted scalar (e.g. `#[repr(u8)]` enum or
     /// `u8 is lo..=hi` pattern type).
     pub fn restricted_byte(valid_ranges: ValidByteRanges, ty: Ty, alloc: Alloc<'a>) -> Self {
-        let mut bytes = AVec::with_capacity_in(1, alloc);
+        let mut bytes = GuardedVec::with_capacity_in(1, alloc);
         let validity = if valid_ranges.is_all_bytes() {
             BitValidity::AllBitsValid
         } else {
             BitValidity::Restricted { valid_ranges }
         };
         bytes.push(validity);
-        let mut spans = AVec::with_capacity_in(1, alloc);
+        let mut spans = GuardedVec::with_capacity_in(1, alloc);
         spans.push(FieldSpan { offset: 0, len: 1, field: 0, ty });
         Self {
             bytes,
             align: 1,
-            constraints: AVec::new_in(alloc),
+            constraints: GuardedVec::new_in(alloc),
             spans,
             flags: LayoutFlags::default(),
         }
@@ -630,9 +632,9 @@ impl<'a> LayoutByteMap<'a> {
             return Err(PodViolation::LayoutOverflow);
         }
         let n = Cast::<u32, usize>::widen(size);
-        let mut bytes = AVec::with_capacity_in(n, alloc);
+        let mut bytes = GuardedVec::with_capacity_in(n, alloc);
         bytes.resize(n, BitValidity::AllBitsValid);
-        let mut constraints = AVec::with_capacity_in(1, alloc);
+        let mut constraints = GuardedVec::with_capacity_in(1, alloc);
         constraints.push(ScalarConstraint {
             offset: 0,
             len: size,
@@ -640,7 +642,7 @@ impl<'a> LayoutByteMap<'a> {
             ty,
             kind: ScalarConstraintKind::RestrictedMultiByte { zero_valid },
         });
-        let mut spans = AVec::with_capacity_in(1, alloc);
+        let mut spans = GuardedVec::with_capacity_in(1, alloc);
         spans.push(FieldSpan { offset: 0, len: size, field: 0, ty });
         Ok(Self {
             bytes,
@@ -657,16 +659,16 @@ impl<'a> LayoutByteMap<'a> {
             return Err(PodViolation::LayoutOverflow);
         }
         let n = Cast::<u32, usize>::widen(ptr_size);
-        let mut bytes = AVec::with_capacity_in(n, alloc);
+        let mut bytes = GuardedVec::with_capacity_in(n, alloc);
         bytes.resize(n, BitValidity::AllBitsValid);
-        let mut spans = AVec::with_capacity_in(1, alloc);
+        let mut spans = GuardedVec::with_capacity_in(1, alloc);
         spans.push(FieldSpan { offset: 0, len: ptr_size, field: 0, ty });
         let mut flags = LayoutFlags::default();
         flags.first_ref = Some((0, 0));
         Ok(Self {
             bytes,
             align: ptr_size,
-            constraints: AVec::new_in(alloc),
+            constraints: GuardedVec::new_in(alloc),
             spans,
             flags,
         })
@@ -679,16 +681,16 @@ impl<'a> LayoutByteMap<'a> {
             return Err(PodViolation::LayoutOverflow);
         }
         let n = Cast::<u32, usize>::widen(ptr_size);
-        let mut bytes = AVec::with_capacity_in(n, alloc);
+        let mut bytes = GuardedVec::with_capacity_in(n, alloc);
         bytes.resize(n, BitValidity::ZeroValidOnly);
-        let mut spans = AVec::with_capacity_in(1, alloc);
+        let mut spans = GuardedVec::with_capacity_in(1, alloc);
         spans.push(FieldSpan { offset: 0, len: ptr_size, field: 0, ty });
         let mut flags = LayoutFlags::default();
         flags.first_raw_ptr = Some((0, 0));
         Ok(Self {
             bytes,
             align: ptr_size,
-            constraints: AVec::new_in(alloc),
+            constraints: GuardedVec::new_in(alloc),
             spans,
             flags,
         })
@@ -700,15 +702,15 @@ impl<'a> LayoutByteMap<'a> {
             return Err(PodViolation::LayoutOverflow);
         }
         let n = Cast::<u32, usize>::widen(size);
-        let mut bytes = AVec::with_capacity_in(n, alloc);
+        let mut bytes = GuardedVec::with_capacity_in(n, alloc);
         bytes.resize(n, BitValidity::InvalidPadding);
         let mut flags = LayoutFlags::default();
         flags.non_exhaustive_enum = true;
         Ok(Self {
             bytes,
             align: if align == 0 { 1 } else { align },
-            constraints: AVec::new_in(alloc),
-            spans: AVec::new_in(alloc),
+            constraints: GuardedVec::new_in(alloc),
+            spans: GuardedVec::new_in(alloc),
             flags,
         })
     }
@@ -718,10 +720,10 @@ impl<'a> LayoutByteMap<'a> {
         let mut flags = LayoutFlags::default();
         flags.first_unsized_or_opaque = Some(0);
         Self {
-            bytes: AVec::new_in(alloc),
+            bytes: GuardedVec::new_in(alloc),
             align: 1,
-            constraints: AVec::new_in(alloc),
-            spans: AVec::new_in(alloc),
+            constraints: GuardedVec::new_in(alloc),
+            spans: GuardedVec::new_in(alloc),
             flags,
         }
     }
@@ -742,9 +744,9 @@ impl<'a> LayoutByteMap<'a> {
             return Err(PodViolation::LayoutOverflow);
         }
         let total_usize = Cast::<u32, usize>::widen(total);
-        let mut bytes = AVec::with_capacity_in(total_usize, alloc);
-        let mut constraints = AVec::new_in(alloc);
-        let mut spans = AVec::new_in(alloc);
+        let mut bytes = GuardedVec::with_capacity_in(total_usize, alloc);
+        let mut constraints = GuardedVec::new_in(alloc);
+        let mut spans = GuardedVec::new_in(alloc);
         let mut flags = LayoutFlags::default();
         // Zero-length arrays still inherit non-exhaustive/unsized metadata from their element if
         // `count > 0`; `[T; 0]` of any sized `T` is a ZST with no values inhabited by fields.
@@ -813,9 +815,9 @@ impl<'a> LayoutByteMap<'a> {
         has_drop_impl: bool,
         alloc: Alloc<'a>,
     ) -> Result<Self, PodViolation> {
-        let mut bytes = AVec::new_in(alloc);
-        let mut constraints = AVec::new_in(alloc);
-        let mut spans = AVec::new_in(alloc);
+        let mut bytes = GuardedVec::new_in(alloc);
+        let mut constraints = GuardedVec::new_in(alloc);
+        let mut spans = GuardedVec::new_in(alloc);
         let mut flags = LayoutFlags::default();
         if has_drop_impl {
             flags.first_drop_glue = Some(0);
@@ -1768,8 +1770,9 @@ mod tests {
         );
 
         // 5. Padding diagnostic names the offset/len and suggests reorder or explicit `_pad`.
-        let mut msg = blaze_own::AString::new_in(alloc);
-        let _ = core::fmt::write(&mut msg, format_args!("{}", PodViolation::PaddingHole { offset: 1, len: 3 }));
+        let mut msg = blaze_own::FixedString::<256>::new();
+        core::fmt::write(&mut msg, format_args!("{}", PodViolation::PaddingHole { offset: 1, len: 3 }))
+            .expect("padding diagnostic fits");
         assert!(msg.as_str().contains("_pad: [u8; 3]"), "padding suggestion: {}", msg.as_str());
         assert!(msg.as_str().contains("reorder"), "padding suggestion: {}", msg.as_str());
 

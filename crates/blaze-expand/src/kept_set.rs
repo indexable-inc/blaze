@@ -38,6 +38,8 @@
 
 use blaze_id::{ContentId, CrateItemKey, ItemKey};
 use blaze_own::{AVec, Alloc, Vec};
+use blaze_own::cap::Vec as CapVec;
+use crate::guarded::{Guarded, guard};
 
 use crate::{
     atoms::{ATOM, Atoms, AtomsBuilder, AtomsError},
@@ -45,7 +47,7 @@ use crate::{
     kept::{AskedIter, KeptEntry, KeptError},
     key::CallKey,
     record::{COLUMNS, RecordColumn, RecordError, ctx_of, edition_of, token_of},
-    tokens::{Ctx, CtxNode, DefSite, Mark, MarkOf, TokenKind, TokenStream, Transparency, index},
+    tokens::{CtxNode, DefSite, Mark, MarkOf, TokenKind, TokenStream, Transparency, index},
 };
 
 /// This form's magic: the set's version. A step of the layout steps it.
@@ -306,16 +308,22 @@ impl<'k> SetEntry<'k> {
     /// The expansion, decoded once from the set's columns into `alloc`: equal to the one that
     /// was kept. A byte this crate does not write is a [`RecordError`] naming the column.
     pub fn expansion<'a>(&self, alloc: Alloc<'a>) -> Result<Expansion<'a>, RecordError> {
+        with alloc = alloc {
+            self.expansion_in()
+        }
+    }
+
+    fn expansion_in<'a>(&self) -> Result<Expansion<'a>, RecordError> using alloc: Alloc<'a> {
         let set = &self.set;
         let mut stream = TokenStream::new_in(alloc);
-        let mut nodes: AVec<'a, Ctx> = Vec::new_in(alloc);
+        let mut nodes = guard(CapVec::new(), alloc);
         let contexts = set.range(SetColumn::Contexts, self.index);
         let column = RecordColumn::Contexts;
         let mut at = 0usize;
         while at < contexts.len() {
             let start = at;
             let parent = leb_in(contexts, &mut at, column)?;
-            let parent = ctx_of(parent, &nodes).ok_or_else(|| bad(column, start, "a parent context not before it"))?;
+            let parent = ctx_of(parent, &nodes.0).ok_or_else(|| bad(column, start, "a parent context not before it"))?;
             let flags = *contexts.get(at).ok_or_else(|| bad(column, at, "cut off by its end"))?;
             at += 1;
             let transparency =
@@ -341,27 +349,27 @@ impl<'k> SetEntry<'k> {
             };
             let mark = Mark { of, transparency, edition, site: DefSite { krate, module }, local_inner };
             let ctx = stream.context(CtxNode { parent, mark }).map_err(|error| RecordError::Stream { column, error })?;
-            if ctx.node() != Some(index(nodes.len())) {
+            if ctx.node() != Some(index(nodes.0.len())) {
                 return Err(bad(column, start, "a context the table already holds"));
             }
-            nodes.push(ctx);
+            nodes.0.push(ctx);
         }
         // Each token's context first (a LEB128 column), then the rows in one pass through the
         // atom table: room made once ([`Atoms::extend_rows`]), nothing pushed one by one.
         let rows = set.range(SetColumn::Tokens, self.index);
         let ctxs = set.range(SetColumn::Ctxs, self.index);
-        let mut token_ctxs: AVec<'a, Ctx> = Vec::new_in(alloc);
+        let mut token_ctxs = guard(CapVec::new(), alloc);
         let mut ctx_at = 0usize;
         while ctx_at < ctxs.len() {
             let ctx_start = ctx_at;
             let raw_ctx = leb_in(ctxs, &mut ctx_at, RecordColumn::Ctxs)?;
-            let ctx = ctx_of(raw_ctx, &nodes).ok_or_else(|| bad(RecordColumn::Ctxs, ctx_start, "a token's context its table does not have"))?;
-            token_ctxs.push(ctx);
+            let ctx = ctx_of(raw_ctx, &nodes.0).ok_or_else(|| bad(RecordColumn::Ctxs, ctx_start, "a token's context its table does not have"))?;
+            token_ctxs.0.push(ctx);
         }
-        if token_ctxs.len() * 4 != rows.len() {
+        if token_ctxs.0.len() * 4 != rows.len() {
             return Err(bad(RecordColumn::Ctxs, ctx_at, "a context count that is not the token count"));
         }
-        set.atoms.extend_rows(&mut stream, rows, |token| token_ctxs[token]).map_err(|error| match error {
+        set.atoms.extend_rows(&mut stream, rows, |token| token_ctxs.0[token]).map_err(|error| match error {
             AtomsError::Stream(error) => RecordError::Stream { column: RecordColumn::Tokens, error },
             AtomsError::NoSuchAtom { row, .. } => bad(RecordColumn::Tokens, row * 4, "an atom id past the set's atoms"),
             _ => bad(RecordColumn::Tokens, rows.len(), "token rows cut off by the column's end"),
@@ -408,19 +416,19 @@ struct Shape<'s> {
 /// (its id, in interning order), each context node's (parent, flags), each context key.
 struct Uses<'b> {
     atoms: AtomsBuilder<'b>,
-    tokens: AVec<'b, u32>,
-    nodes: AVec<'b, (u64, u8)>,
-    ids: AVec<'b, [u8; ID]>,
+    tokens: Guarded<'b, CapVec<u32>>,
+    nodes: Guarded<'b, CapVec<(u64, u8)>>,
+    ids: Guarded<'b, CapVec<[u8; ID]>>,
 }
 
 /// Entry `index`'s parts from `source`, its tokens interned and its other uses pushed onto
 /// `uses`. A made entry's columns are the record's (a literal's suffix length from the record's
 /// suffix column, into its atom); a kept one's are the earlier set's, its atoms and key ids
 /// looked up there.
-fn gather<'s>(source: SetSource<'s>, index: usize, uses: &mut Uses<'_>) -> Result<Shape<'s>, KeptError> {
+fn gather<'s>(source: SetSource<'s>, index: usize, uses: &mut Uses<'_>) -> Result<Shape<'s>, KeptError> using alloc: Alloc<'_> {
     let bad = |what: &'static str| KeptError::Table { what, index };
     let atoms_error = |error| KeptError::Atoms { error };
-    let (tokens_before, nodes_before) = (uses.tokens.len(), uses.nodes.len());
+    let (tokens_before, nodes_before) = (uses.tokens.0.len(), uses.nodes.0.len());
     let mut verbatim: [&'s [u8]; VERBATIM.len()] = [&[]; VERBATIM.len()];
     let (asked, asked_count) = match source {
         SetSource::Entry(bytes) => {
@@ -446,7 +454,7 @@ fn gather<'s>(source: SetSource<'s>, index: usize, uses: &mut Uses<'_>) -> Resul
                     kind = TokenKind::Literal { kind: lit, suffix_len, spacing };
                 }
                 let id = uses.atoms.intern(kind, token_text).map_err(atoms_error)?;
-                uses.tokens.try_push(id).map_err(oom)?;
+                uses.tokens.0.try_push(id).map_err(oom)?;
                 text_at = end;
             }
             if len_at != lens.len() || text_at != text.len() || suffix_at != suffixes.len() {
@@ -458,12 +466,12 @@ fn gather<'s>(source: SetSource<'s>, index: usize, uses: &mut Uses<'_>) -> Resul
                 let parent = blaze_leb128::read_u64(contexts, &mut at).map_err(|_| bad("an entry's contexts"))?;
                 let flags = *contexts.get(at).ok_or_else(|| bad("an entry's contexts cut off"))?;
                 at += 1;
-                uses.nodes.try_push((parent, flags)).map_err(oom)?;
+                uses.nodes.0.try_push((parent, flags)).map_err(oom)?;
                 for _ in 0..keys_of(flags) {
                     let key = contexts.get(at..at + ID).ok_or_else(|| bad("an entry's context keys cut off"))?;
                     let mut id = [0u8; ID];
                     id.copy_from_slice(key);
-                    uses.ids.try_push(id).map_err(oom)?;
+                    uses.ids.0.try_push(id).map_err(oom)?;
                     at += ID;
                 }
             }
@@ -483,7 +491,7 @@ fn gather<'s>(source: SetSource<'s>, index: usize, uses: &mut Uses<'_>) -> Resul
                 let atom = set.atoms.atom(u32::from_le_bytes([id[0], id[1], id[2], id[3]]));
                 let (kind, text) = atom.ok_or_else(|| bad("a kept entry's atom id"))?;
                 let id = uses.atoms.intern(kind, text).map_err(atoms_error)?;
-                uses.tokens.try_push(id).map_err(oom)?;
+                uses.tokens.0.try_push(id).map_err(oom)?;
             }
             let contexts = set.range(SetColumn::Contexts, entry.index);
             let mut at = 0usize;
@@ -491,11 +499,11 @@ fn gather<'s>(source: SetSource<'s>, index: usize, uses: &mut Uses<'_>) -> Resul
                 let parent = blaze_leb128::read_u64(contexts, &mut at).map_err(|_| bad("a kept entry's contexts"))?;
                 let flags = *contexts.get(at).ok_or_else(|| bad("a kept entry's contexts cut off"))?;
                 at += 1;
-                uses.nodes.try_push((parent, flags)).map_err(oom)?;
+                uses.nodes.0.try_push((parent, flags)).map_err(oom)?;
                 for _ in 0..keys_of(flags) {
                     let id = blaze_leb128::read_u64(contexts, &mut at).map_err(|_| bad("a kept entry's context key ids"))?;
                     let key = set.id(id).ok_or_else(|| bad("a kept entry's context key id"))?;
-                    uses.ids.try_push(key.0).map_err(oom)?;
+                    uses.ids.0.try_push(key.0).map_err(oom)?;
                 }
             }
             for (place, (set_column, _)) in verbatim.iter_mut().zip(VERBATIM) {
@@ -508,8 +516,8 @@ fn gather<'s>(source: SetSource<'s>, index: usize, uses: &mut Uses<'_>) -> Resul
     Ok(Shape {
         asked,
         asked_count,
-        tokens: uses.tokens.len() - tokens_before,
-        nodes: uses.nodes.len() - nodes_before,
+        tokens: uses.tokens.0.len() - tokens_before,
+        nodes: uses.nodes.0.len() - nodes_before,
         verbatim,
     })
 }
@@ -543,21 +551,26 @@ fn same(key: CallKey, a: SetSource<'_>, b: SetSource<'_>, alloc: Alloc<'_>) -> R
 /// For each of `uses`, its id; and for each id, its first use. Equal uses share an id; ids
 /// count up in the order of each value's first use, so the table is a function of the uses'
 /// sequence alone (rule 25). No hashing: one sort of the use indices.
-fn intern<'b, T: Ord>(uses: &[T], alloc: Alloc<'b>) -> Result<(AVec<'b, u32>, AVec<'b, u32>), KeptError> {
+fn intern<'b, T: Ord>(
+    uses: &[T],
+) -> Result<(Guarded<'b, CapVec<u32>>, Guarded<'b, CapVec<u32>>), KeptError> using alloc: Alloc<'b> {
     let n = uses.len();
     let n32 = narrow(n)?;
-    let mut order: AVec<'b, u32> = Vec::try_with_capacity_in(n, alloc).map_err(oom)?;
+    let mut order_storage = guard(CapVec::try_with_capacity(n).map_err(oom)?, alloc);
+    let order = &mut order_storage.0;
     for use_at in 0..n32 {
         order.try_push(use_at).map_err(oom)?;
     }
     order.sort_unstable_by(|&a, &b| uses[wide(a)].cmp(&uses[wide(b)]).then(a.cmp(&b)));
     // `group[u]`: the group of equal values use `u` is in, numbered in value order; `firsts[g]`:
     // group `g`'s first use (the first in `order`, which ties by use index).
-    let mut group: AVec<'b, u32> = Vec::try_with_capacity_in(n, alloc).map_err(oom)?;
+    let mut group_storage = guard(CapVec::try_with_capacity(n).map_err(oom)?, alloc);
+    let group = &mut group_storage.0;
     for _ in 0..n {
         group.try_push(0).map_err(oom)?;
     }
-    let mut firsts: AVec<'b, u32> = Vec::new_in(alloc);
+    let mut first_storage = guard(CapVec::new(), alloc);
+    let firsts = &mut first_storage.0;
     for (rank, &use_at) in order.iter().enumerate() {
         if rank == 0 || uses[wide(order[rank - 1])] != uses[wide(use_at)] {
             firsts.try_push(use_at).map_err(oom)?;
@@ -566,16 +579,19 @@ fn intern<'b, T: Ord>(uses: &[T], alloc: Alloc<'b>) -> Result<(AVec<'b, u32>, AV
     }
     // Groups in first-use order: that position is the id.
     let groups = firsts.len();
-    let mut by_first: AVec<'b, u32> = Vec::try_with_capacity_in(groups, alloc).map_err(oom)?;
+    let mut by_first_storage = guard(CapVec::try_with_capacity(groups).map_err(oom)?, alloc);
+    let by_first = &mut by_first_storage.0;
     for g in 0..narrow(groups)? {
         by_first.try_push(g).map_err(oom)?;
     }
     by_first.sort_unstable_by_key(|&g| firsts[wide(g)]);
-    let mut id_of: AVec<'b, u32> = Vec::try_with_capacity_in(groups, alloc).map_err(oom)?;
+    let mut id_storage = guard(CapVec::try_with_capacity(groups).map_err(oom)?, alloc);
+    let id_of = &mut id_storage.0;
     for _ in 0..groups {
         id_of.try_push(0).map_err(oom)?;
     }
-    let mut first_of: AVec<'b, u32> = Vec::try_with_capacity_in(groups, alloc).map_err(oom)?;
+    let mut first_of_storage = guard(CapVec::try_with_capacity(groups).map_err(oom)?, alloc);
+    let first_of = &mut first_of_storage.0;
     for (id, &g) in by_first.iter().enumerate() {
         id_of[wide(g)] = narrow(id)?;
         first_of.try_push(firsts[wide(g)]).map_err(oom)?;
@@ -583,16 +599,16 @@ fn intern<'b, T: Ord>(uses: &[T], alloc: Alloc<'b>) -> Result<(AVec<'b, u32>, AV
     for place in group.iter_mut() {
         *place = id_of[wide(*place)];
     }
-    Ok((group, first_of))
+    Ok((group_storage, first_of_storage))
 }
 
 fn put(out: &mut AVec<'_, u8>, bytes: &[u8]) -> Result<(), KeptError> {
     out.try_extend_from_slice(bytes).map_err(oom)
 }
 
-fn put_leb(out: &mut AVec<'_, u8>, value: u64) -> Result<(), KeptError> {
+fn put_leb(out: &mut CapVec<u8>, value: u64) -> Result<(), KeptError> using alloc: Alloc<'_> {
     let (bytes, len) = blaze_leb128::encode_u64(value);
-    put(out, &bytes[..len])
+    out.try_extend_from_slice(&bytes[..len]).map_err(oom)
 }
 
 /// The set of `entries`, in `alloc` (the caller's frame; every growth fallible,
@@ -609,14 +625,25 @@ pub fn write_set_planted<'b>(
     plant: SetPlant,
     alloc: Alloc<'b>,
 ) -> Result<AVec<'b, u8>, KeptError> {
+    with alloc = alloc {
+        write_set_in(entries, plant)
+    }
+}
+
+fn write_set_in<'b>(
+    entries: &mut [(CallKey, SetSource<'_>)],
+    plant: SetPlant,
+) -> Result<AVec<'b, u8>, KeptError> using alloc: Alloc<'b> {
     entries.sort_unstable_by(|a, b| a.0.cmp(&b.0));
-    let mut keys: AVec<'b, CallKey> = Vec::new_in(alloc);
-    let mut shapes: AVec<'b, Shape<'_>> = Vec::new_in(alloc);
+    let mut key_storage = guard(CapVec::new(), alloc);
+    let keys = &mut key_storage.0;
+    let mut shape_storage = guard(CapVec::new(), alloc);
+    let shapes = &mut shape_storage.0;
     let mut uses = Uses {
         atoms: AtomsBuilder::new_in(alloc, ATOM_SEED),
-        tokens: Vec::new_in(alloc),
-        nodes: Vec::new_in(alloc),
-        ids: Vec::new_in(alloc),
+        tokens: guard(CapVec::new(), alloc),
+        nodes: guard(CapVec::new(), alloc),
+        ids: guard(CapVec::new(), alloc),
     };
     let mut at = 0usize;
     while at < entries.len() {
@@ -636,23 +663,24 @@ pub fn write_set_planted<'b>(
     // function of the entries (rule 25).
     let Uses { atoms, tokens: interned, nodes: node_uses, ids: id_uses } = uses;
     let built = atoms.finish_first_use();
-    let (key_ids, key_first) = intern(&id_uses, alloc)?;
-    let mut columns: [AVec<'b, u8>; COLS] = core::array::from_fn(|_| Vec::new_in(alloc));
-    let mut rows: AVec<'b, u8> = Vec::try_with_capacity_in(shapes.len() * COLS * 4, alloc).map_err(oom)?;
+    let (key_ids, key_first) = intern(&id_uses.0)?;
+    let (key_ids, key_first) = (&key_ids.0, &key_first.0);
+    let mut columns: [Guarded<'b, CapVec<u8>>; COLS] = core::array::from_fn(|_| guard(CapVec::new(), alloc));
+    let mut rows = guard(CapVec::try_with_capacity(shapes.len() * COLS * 4).map_err(oom)?, alloc);
     let (mut token, mut node, mut key_use) = (0usize, 0usize, 0usize);
     for (index, shape) in shapes.iter().enumerate() {
-        let asked = &mut columns[SetColumn::Asked as usize];
-        put(asked, &shape.asked_count.to_le_bytes())?;
-        put(asked, shape.asked)?;
-        let tokens = &mut columns[SetColumn::Tokens as usize];
-        for &id in &interned[token..token + shape.tokens] {
-            put(tokens, &built.ids[wide(id)].to_le_bytes())?;
+        let asked = &mut columns[SetColumn::Asked as usize].0;
+        asked.try_extend_from_slice(&shape.asked_count.to_le_bytes()).map_err(oom)?;
+        asked.try_extend_from_slice(shape.asked).map_err(oom)?;
+        let tokens = &mut columns[SetColumn::Tokens as usize].0;
+        for &id in &interned.0[token..token + shape.tokens] {
+            tokens.try_extend_from_slice(&built.ids[wide(id)].to_le_bytes()).map_err(oom)?;
         }
         token += shape.tokens;
-        let contexts = &mut columns[SetColumn::Contexts as usize];
-        for &(parent, flags) in &node_uses[node..node + shape.nodes] {
+        let contexts = &mut columns[SetColumn::Contexts as usize].0;
+        for &(parent, flags) in &node_uses.0[node..node + shape.nodes] {
             put_leb(contexts, parent)?;
-            put(contexts, &[flags])?;
+            contexts.try_push(flags).map_err(oom)?;
             for _ in 0..keys_of(flags) {
                 put_leb(contexts, u64::from(key_ids[key_use]))?;
                 key_use += 1;
@@ -660,20 +688,20 @@ pub fn write_set_planted<'b>(
         }
         node += shape.nodes;
         for (bytes, (set_column, _)) in shape.verbatim.iter().zip(VERBATIM) {
-            put(&mut columns[set_column as usize], bytes)?;
+            columns[set_column as usize].0.try_extend_from_slice(bytes).map_err(oom)?;
         }
         for (column, bytes) in columns.iter().enumerate() {
-            let mut end = bytes.len();
+            let mut end = bytes.0.len();
             if plant == SetPlant::RowOffByOne && index == 0 && column == SetColumn::Tokens as usize {
                 end += 4;
             }
-            put(&mut rows, &narrow(end)?.to_le_bytes())?;
+            rows.0.try_extend_from_slice(&narrow(end)?.to_le_bytes()).map_err(oom)?;
         }
     }
     let (atom_table, text) = (&built.atoms, &built.text);
-    let mut total = HEAD + keys.len() * KEY + rows.len() + atom_table.len() + text.len() + key_first.len() * ID;
+    let mut total = HEAD + keys.len() * KEY + rows.0.len() + atom_table.len() + text.len() + key_first.len() * ID;
     for column in &columns {
-        total += column.len();
+        total += column.0.len();
     }
     let mut out: AVec<'b, u8> = Vec::try_with_capacity_in(total, alloc).map_err(oom)?;
     put(&mut out, &MAGIC)?;
@@ -681,19 +709,19 @@ pub fn write_set_planted<'b>(
         put(&mut out, &narrow(count)?.to_le_bytes())?;
     }
     for column in &columns {
-        put(&mut out, &narrow(column.len())?.to_le_bytes())?;
+        put(&mut out, &narrow(column.0.len())?.to_le_bytes())?;
     }
     for key in keys.iter() {
         put(&mut out, &key.0.0)?;
     }
-    put(&mut out, &rows)?;
+    put(&mut out, &rows.0)?;
     put(&mut out, atom_table)?;
     put(&mut out, text)?;
     for &first in key_first.iter() {
-        put(&mut out, &id_uses[wide(first)])?;
+        put(&mut out, &id_uses.0[wide(first)])?;
     }
     for column in &columns {
-        put(&mut out, column)?;
+        put(&mut out, &column.0)?;
     }
     Ok(out)
 }

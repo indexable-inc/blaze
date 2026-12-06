@@ -11,7 +11,9 @@ use core::mem::offset_of;
 
 use blaze_format::{FormatError, Record, Slice, Writer, WriterOpts};
 use blaze_id::{ContentId, CrateItemKey, ItemKey, Portable};
-use blaze_own::{AVec, Alloc, Vec};
+use blaze_own::{AVec, Alloc};
+
+use crate::scratch::ScratchVec;
 
 use crate::column::{
     Column, RecordBytes, Strings, Text, at_of_record, check_increasing, check_text, count,
@@ -244,8 +246,8 @@ fn sorted_order<'b, T>(
     key: impl Fn(&T) -> (&str, ContentId),
     unique: Option<&'static str>,
     alloc: Alloc<'b>,
-) -> Result<AVec<'b, usize>, BuildError> {
-    let mut order = AVec::from_iter_in(0..rows.len(), alloc);
+) -> Result<ScratchVec<'b, usize>, BuildError> {
+    let mut order = ScratchVec::from_iter_in(0..rows.len(), alloc);
     order.sort_unstable_by(|a, b| key(&rows[*a]).cmp(&key(&rows[*b])));
     order.dedup_by(|a, b| key(&rows[*a]) == key(&rows[*b]));
     if let Some(table) = unique {
@@ -260,44 +262,54 @@ impl<N: AsRef<str>> CrateRootBuilder<'_, N> {
     /// The [`CrateRoot`] record of this crate, in `alloc`. Two names of the extern prelude or
     /// of the dependencies that name different crates are refused; an exact repeat is kept once.
     pub fn write<'b>(&self, alloc: Alloc<'b>) -> Result<RecordBytes<'b>, BuildError> {
+        with alloc = alloc {
+            self.write_record()
+        }
+    }
+
+    fn write_record<'b>(&self) -> Result<RecordBytes<'b>, BuildError> using alloc: Alloc<'b> {
         let zero = ContentId([0; 32]);
         let mut strings = Strings::new_in(alloc);
-        let named = |rows: &[(N, ItemKey)], unique, strings: &mut Strings<'b>| -> Result<AVec<'b, NamedKeyRow>, BuildError> {
+        let named = |rows: &[(N, ItemKey)], unique, strings: &mut Strings<'b>| -> Result<ScratchVec<'b, NamedKeyRow>, BuildError> {
             let order = sorted_order(rows, |(name, key)| (name.as_ref(), key.0), unique, alloc)?;
-            let mut out = Vec::with_capacity_in(order.len(), alloc);
-            for &at in order.iter() {
-                let (name, key) = &rows[at];
-                out.push(NamedKeyRow { name: strings.push(name.as_ref(), TABLE)?, key: key.0 });
+            let mut out = ScratchVec::with_capacity_in(order.len(), alloc);
+            with alloc = alloc {
+                for &at in order.iter() {
+                    let (name, key) = &rows[at];
+                    out.push(NamedKeyRow { name: strings.push(name.as_ref(), TABLE)?, key: key.0 });
+                }
             }
             Ok(out)
         };
         let externs = named(&self.extern_prelude, Some("CrateRoot extern prelude"), &mut strings)?;
         let order = sorted_order(&self.deps, |d| (d.name.as_ref(), d.krate.0), Some("CrateRoot deps"), alloc)?;
-        let mut deps = Vec::with_capacity_in(order.len(), alloc);
+        let mut deps = ScratchVec::with_capacity_in(order.len(), alloc);
         for &at in order.iter() {
             let d = &self.deps[at];
             deps.push(DepRow { name: strings.push(d.name.as_ref(), TABLE)?, krate: d.krate.0, root: d.root.0 });
         }
         let order = sorted_order(&self.macro_exports, |(name, key, _)| (name.as_ref(), key.0), None, alloc)?;
-        let mut macro_exports = Vec::with_capacity_in(order.len(), alloc);
+        let mut macro_exports = ScratchVec::with_capacity_in(order.len(), alloc);
         for &at in order.iter() {
             let (name, key, shapes) = &self.macro_exports[at];
             let name = strings.push(name.as_ref(), TABLE)?;
             macro_exports.push(ExportRow { name, key: key.0, shapes: *shapes, pad: 0, pad2: 0 });
         }
-        let names = |rows: &[N], strings: &mut Strings<'b>| -> Result<AVec<'b, Text>, BuildError> {
+        let names = |rows: &[N], strings: &mut Strings<'b>| -> Result<ScratchVec<'b, Text>, BuildError> {
             let order = sorted_order(rows, |name| (name.as_ref(), zero), None, alloc)?;
-            let mut out = Vec::with_capacity_in(order.len(), alloc);
-            for &at in order.iter() {
-                out.push(strings.push(rows[at].as_ref(), TABLE)?);
+            let mut out = ScratchVec::with_capacity_in(order.len(), alloc);
+            with alloc = alloc {
+                for &at in order.iter() {
+                    out.push(strings.push(rows[at].as_ref(), TABLE)?);
+                }
             }
             Ok(out)
         };
         let tools = names(&self.tools, &mut strings)?;
         let builtin_attrs = names(&self.builtin_attrs, &mut strings)?;
         let features = names(&self.features, &mut strings)?;
-        let mut macro_use = Vec::with_capacity_in(self.macro_use.len(), alloc);
-        let mut macro_use_names = Vec::new_in(alloc);
+        let mut macro_use = ScratchVec::with_capacity_in(self.macro_use.len(), alloc);
+        let mut macro_use_names = ScratchVec::new_in(alloc);
         for entry in self.macro_use.iter() {
             match &entry.only {
                 None => macro_use.push(MacroUseRow {

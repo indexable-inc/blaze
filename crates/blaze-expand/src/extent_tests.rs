@@ -58,14 +58,14 @@ fn text(stream: &TokenStream<'_>, range: Range<usize>) -> std::string::String {
 fn a_field_default_with_a_comma_is_one_field() {
     let item = tokens("struct S { f: u8 = g::<A, B>(), h: u8 }");
     let adt = adt::read(&item, alloc()).expect("the struct reads");
-    assert_eq!(adt.fields.len(), 2);
-    assert!(adt.fields[0].defaulted && !adt.fields[1].defaulted);
-    assert_eq!(text(&item, adt.fields[0].ty.clone()), "u8");
-    assert_eq!(text(&item, adt.fields[1].ty.clone()), "u8");
+    assert_eq!(adt.fields().len(), 2);
+    assert!(adt.fields()[0].defaulted && !adt.fields()[1].defaulted);
+    assert_eq!(text(&item, adt.fields()[0].ty.clone()), "u8");
+    assert_eq!(text(&item, adt.fields()[1].ty.clone()), "u8");
     let closure = tokens("struct S { f: fn(u8, u8) -> u8 = |a, b| a, h: HashMap<u8, u16> }");
     let adt = adt::read(&closure, alloc()).expect("the struct reads");
-    assert_eq!(adt.fields.len(), 2);
-    assert_eq!(text(&closure, adt.fields[1].ty.clone()), "HashMap < u8 , u16 >");
+    assert_eq!(adt.fields().len(), 2);
+    assert_eq!(text(&closure, adt.fields()[1].ty.clone()), "HashMap < u8 , u16 >");
     // The negative twin: a field with no type is refused naming the field.
     let missing = tokens("struct S { f: , h: u8 }");
     match adt::read(&missing, alloc()) {
@@ -83,15 +83,15 @@ fn a_field_default_with_a_comma_is_one_field() {
 fn generic_params_are_the_parsers() {
     let item = tokens("struct S<'a: 'b, T: Clone + Tr<A, B> = HashMap<K, V>, const N: usize = 3, U> { t: T }");
     let adt = adt::read(&item, alloc()).expect("the struct reads");
-    assert_eq!(adt.params.len(), 4);
-    assert_eq!(adt.params[0].kind, ParamKind::Lifetime);
-    assert_eq!(text(&item, adt.params[0].decl.clone()), "' a : ' b");
-    assert_eq!(text(&item, adt.params[0].name.clone()), "' a");
-    let ParamKind::Type { bounds: Some(bounds) } = adt.params[1].kind.clone() else { panic!("T has bounds") };
+    assert_eq!(adt.params().len(), 4);
+    assert_eq!(adt.params()[0].kind, ParamKind::Lifetime);
+    assert_eq!(text(&item, adt.params()[0].decl.clone()), "' a : ' b");
+    assert_eq!(text(&item, adt.params()[0].name.clone()), "' a");
+    let ParamKind::Type { bounds: Some(bounds) } = adt.params()[1].kind.clone() else { panic!("T has bounds") };
     assert_eq!(text(&item, bounds), "Clone + Tr < A , B >");
-    let ParamKind::Const { ty } = adt.params[2].kind.clone() else { panic!("N is a const parameter") };
+    let ParamKind::Const { ty } = adt.params()[2].kind.clone() else { panic!("N is a const parameter") };
     assert_eq!(text(&item, ty), "usize");
-    assert_eq!(adt.params[3].kind, ParamKind::Type { bounds: None });
+    assert_eq!(adt.params()[3].kind, ParamKind::Type { bounds: None });
     // The negative twin: a default with no type is refused naming the parameter.
     let missing = tokens("struct S<T = > { t: T }");
     match adt::read(&missing, alloc()) {
@@ -106,10 +106,10 @@ fn generic_params_are_the_parsers() {
 fn a_discriminant_with_a_comma_is_one_variant() {
     let item = tokens("enum E { A = f::<u8, u16>(), B(u8, HashMap<u8, u16>), #[default] C { c: u8 } }");
     let adt = adt::read(&item, alloc()).expect("the enum reads");
-    assert_eq!(adt.variants.len(), 3);
-    assert_eq!(adt.variants[1].kind, FieldsKind::Tuple);
-    assert_eq!(adt.variants[1].fields.len(), 2);
-    assert_eq!(adt.variants[2].kind, FieldsKind::Record);
+    assert_eq!(adt.variants().len(), 3);
+    assert_eq!(adt.variants()[1].kind, FieldsKind::Tuple);
+    assert_eq!(adt.variants()[1].fields.len(), 2);
+    assert_eq!(adt.variants()[2].kind, FieldsKind::Record);
     assert_eq!(adt.kind, adt::AdtKind::Enum { default_variant: Some(2) });
     let missing = tokens("enum E { A = , B }");
     match adt::read(&missing, alloc()) {
@@ -125,9 +125,9 @@ fn a_discriminant_with_a_comma_is_one_variant() {
 fn a_tuple_field_visibility_is_the_parsers() {
     let item = tokens("struct S(pub (crate::A), pub(crate) u8);");
     let adt = adt::read(&item, alloc()).expect("the struct reads");
-    assert_eq!(adt.fields.len(), 2);
-    assert_eq!(text(&item, adt.fields[0].ty.clone()), "( crate : : A )");
-    assert_eq!(text(&item, adt.fields[1].ty.clone()), "u8");
+    assert_eq!(adt.fields().len(), 2);
+    assert_eq!(text(&item, adt.fields()[0].ty.clone()), "( crate : : A )");
+    assert_eq!(text(&item, adt.fields()[1].ty.clone()), "u8");
 }
 
 /// The path types rustc's derives bound (`find_type_parameters`): two segments or more whose
@@ -138,7 +138,7 @@ fn a_tuple_field_visibility_is_the_parsers() {
 fn associated_path_types_are_rustcs() {
     let item = tokens("struct S<T, const N: usize> { a: T::A::B, b: Vec<T::C<T::D>>, c: <T as Tr>::E, d: ::T::F, e: N::G }");
     let adt = adt::read(&item, alloc()).expect("the struct reads");
-    let assoc: std::vec::Vec<_> = adt.assoc.iter().map(|r| text(&item, r.clone())).collect();
+    let assoc: std::vec::Vec<_> = adt.assoc().iter().map(|r| text(&item, r.clone())).collect();
     assert_eq!(assoc, ["T : : A : : B", "T : : C < T : : D >", "T : : D"]);
 }
 
@@ -309,9 +309,9 @@ fn a_struct_written_from_fragments_is_one_item() {
     assert!(input.contains("repr ( align ( 8 ) )"), "the `cfg_attr` applied: {input}");
     assert!(!input.contains("cfg") && !input.contains("st_gone"), "the `cfg`s applied: {input}");
     let adt = adt::read(&derives.input, alloc()).expect("the struct reads");
-    let tys: std::vec::Vec<_> = adt.fields.iter().map(|f| text(&derives.input, f.ty.clone())).collect();
+    let tys: std::vec::Vec<_> = adt.fields().iter().map(|f| text(&derives.input, f.ty.clone())).collect();
     assert_eq!(tys, ["~ dev_t ~", "~ crate : : uid_t ~", "~ [ i64 ; 2 ] ~"]);
-    let names: std::vec::Vec<_> = adt.fields.iter().map(|f| derives.input.text_at(f.name.expect("a named field"))).collect();
+    let names: std::vec::Vec<_> = adt.fields().iter().map(|f| derives.input.text_at(f.name.expect("a named field"))).collect();
     assert_eq!(names, ["st_dev", "st_uid", "st_qspare"]);
     std::println!("extent: libc's `stat` written from fragments derives Copy; its fields' types are their fragments whole");
 }

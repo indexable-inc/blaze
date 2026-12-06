@@ -4,9 +4,10 @@
 use core::ops::Range;
 
 use blaze_format::{FormatError, Record, Slice, Writer};
-use blaze_own::{AVec, Alloc};
+use blaze_own::Alloc;
 
 use crate::error::BuildError;
+use crate::scratch::{ScratchString, scratch_string};
 
 /// A finished record's bytes, as blaze-format's [`Writer::finish`] hands them back: its
 /// `std` vector until the builders write through `Writer<Own<Alloc>>` (blaze-format has the
@@ -104,27 +105,28 @@ pub(crate) fn finish_with<'a, R: Record>(
 /// record's table in the record's own order ([`Strings::moved`]): two builders given the same
 /// rows in another order write equal bytes (rule 25).
 pub(crate) struct Strings<'a> {
-    bytes: AVec<'a, u8>,
+    text: ScratchString<'a>,
 }
 
 impl<'a> Strings<'a> {
     pub(crate) fn new_in(alloc: Alloc<'a>) -> Strings<'a> {
-        Strings { bytes: AVec::new_in(alloc) }
+        Strings { text: scratch_string(alloc) }
     }
 
     /// Appends `text`, refused when the table would pass `u32::MAX` bytes.
     pub(crate) fn push(&mut self, text: &str, table: &'static str) -> Result<Text, BuildError> {
-        let at = count(self.bytes.len(), table)?;
+        let at = count(self.text.0.len(), table)?;
         let len = count(text.len(), table)?;
         at.checked_add(len).ok_or(BuildError::TooLarge { table })?;
-        self.bytes.extend_from_slice(text.as_bytes());
+        with alloc = self.text.1 {
+            self.text.0.push_str(text);
+        }
         Ok(Text { at, len })
     }
 
     /// The text `text` names, a [`Text`] this table gave.
     pub(crate) fn of(&self, text: Text) -> &str {
-        core::str::from_utf8(&self.bytes[text.range()])
-            .expect("a table of whole pushed strs cut at their own bounds")
+        &self.text.0.as_str()[text.range()]
     }
 
     /// Appends the text `text` names in `staging` to this table.
@@ -138,7 +140,7 @@ impl<'a> Strings<'a> {
     }
 
     pub(crate) fn bytes(&self) -> &[u8] {
-        &self.bytes
+        self.text.0.as_bytes()
     }
 }
 

@@ -10,7 +10,9 @@
 //! an integer type), a const for const variables. Writes are logged only while a snapshot is
 //! open; with none open, `find` halves paths (writes nobody can roll back to before).
 
-use blaze_own::{Alloc, Vec};
+use blaze_own::Alloc;
+
+use crate::guarded::GuardedVec;
 
 use crate::ids::{Universe, VarKind, ix, row, small};
 
@@ -59,15 +61,15 @@ struct Undo {
 }
 
 struct Uf<'a> {
-    parent: Vec<u32, Alloc<'a>>,
-    rank: Vec<u8, Alloc<'a>>,
-    value: Vec<u32, Alloc<'a>>,
-    universe: Vec<u32, Alloc<'a>>,
+    parent: GuardedVec<'a, u32>,
+    rank: GuardedVec<'a, u8>,
+    value: GuardedVec<'a, u32>,
+    universe: GuardedVec<'a, u32>,
 }
 
 impl<'a> Uf<'a> {
     fn new_in(alloc: Alloc<'a>) -> Uf<'a> {
-        Uf { parent: Vec::new_in(alloc), rank: Vec::new_in(alloc), value: Vec::new_in(alloc), universe: Vec::new_in(alloc) }
+        Uf { parent: GuardedVec::new_in(alloc), rank: GuardedVec::new_in(alloc), value: GuardedVec::new_in(alloc), universe: GuardedVec::new_in(alloc) }
     }
 
     fn truncate(&mut self, n: usize) {
@@ -112,10 +114,10 @@ pub(crate) enum Plant {
 /// The variable tables (see the module).
 pub struct Vars<'a> {
     t: [Uf<'a>; 4],
-    re_universe: Vec<u32, Alloc<'a>>,
-    log: Vec<Undo, Alloc<'a>>,
+    re_universe: GuardedVec<'a, u32>,
+    log: GuardedVec<'a, Undo>,
     /// The binding log (see [`Vars::bindings`]).
-    bound: Vec<VarId, Alloc<'a>>,
+    bound: GuardedVec<'a, VarId>,
     open: u32,
     universe: Universe,
     #[cfg(test)]
@@ -126,9 +128,9 @@ impl<'a> Vars<'a> {
     pub fn new_in(alloc: Alloc<'a>) -> Vars<'a> {
         Vars {
             t: [Uf::new_in(alloc), Uf::new_in(alloc), Uf::new_in(alloc), Uf::new_in(alloc)],
-            re_universe: Vec::new_in(alloc),
-            log: Vec::new_in(alloc),
-            bound: Vec::new_in(alloc),
+            re_universe: GuardedVec::new_in(alloc),
+            log: GuardedVec::new_in(alloc),
+            bound: GuardedVec::new_in(alloc),
             open: 0,
             universe: Universe::ROOT,
             #[cfg(test)]

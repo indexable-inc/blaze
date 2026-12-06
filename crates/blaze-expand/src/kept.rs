@@ -23,6 +23,8 @@
 use core::fmt;
 
 use blaze_own::{AVec, Alloc, Arena, Vec};
+use blaze_own::cap::Vec as CapVec;
+use crate::guarded::{Guarded, guard};
 
 use blaze_tokens::{OpenError, Tokens};
 
@@ -116,15 +118,20 @@ fn u32_at(bytes: &[u8], at: usize) -> usize {
 /// The cfg atoms an item walk asked ([`crate::ItemAttrs`]) with what each was answered, in the
 /// order asked: the part of a kept expansion's read list its key does not hold. Checked again
 /// on a hit ([`KeptEntry::asked`]).
-#[derive(Debug)]
 pub struct Asked<'a> {
-    bytes: AVec<'a, u8>,
+    bytes: Guarded<'a, CapVec<u8>>,
     count: u32,
+}
+
+impl core::fmt::Debug for Asked<'_> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("Asked").field("bytes", &self.bytes.0.as_slice()).field("count", &self.count).finish()
+    }
 }
 
 impl<'a> Asked<'a> {
     pub fn new_in(alloc: Alloc<'a>) -> Asked<'a> {
-        Asked { bytes: Vec::new_in(alloc), count: 0 }
+        Asked { bytes: guard(CapVec::new(), alloc), count: 0 }
     }
 
     /// The atom `name` (with `value`) was asked and answered `answer`.
@@ -132,11 +139,14 @@ impl<'a> Asked<'a> {
         let name_len = u16::try_from(name.len()).map_err(|_| KeptError::AtomTooLong)?;
         let value_len = u16::try_from(value.map_or(0, str::len)).map_err(|_| KeptError::AtomTooLong)?;
         self.count = self.count.checked_add(1).ok_or(KeptError::TooLarge)?;
-        self.bytes.extend_from_slice(&[u8::from(answer), u8::from(value.is_some())]);
-        self.bytes.extend_from_slice(&name_len.to_le_bytes());
-        self.bytes.extend_from_slice(&value_len.to_le_bytes());
-        self.bytes.extend_from_slice(name.as_bytes());
-        self.bytes.extend_from_slice(value.unwrap_or("").as_bytes());
+        with alloc = self.bytes.1 {
+            let bytes = &mut self.bytes.0;
+            bytes.extend_from_slice(&[u8::from(answer), u8::from(value.is_some())]);
+            bytes.extend_from_slice(&name_len.to_le_bytes());
+            bytes.extend_from_slice(&value_len.to_le_bytes());
+            bytes.extend_from_slice(name.as_bytes());
+            bytes.extend_from_slice(value.unwrap_or("").as_bytes());
+        }
         Ok(())
     }
 
@@ -296,9 +306,9 @@ pub fn write_entry<'b>(arena: Arena<'b>, asked: &Asked<'_>, expansion: &Expansio
     let alloc = arena.alloc();
     let columns = expansion.write_columns(alloc);
     let tokens = expansion.token_record(arena, maps).map_err(|error| KeptError::TokenRecord { error })?;
-    let asked_len = u32::try_from(asked.bytes.len()).map_err(|_| KeptError::TooLarge)?;
+    let asked_len = u32::try_from(asked.bytes.0.len()).map_err(|_| KeptError::TooLarge)?;
     let tokens_len = u32::try_from(tokens.len()).map_err(|_| KeptError::TooLarge)?;
-    let mut end = ENTRY_HEAD + asked.bytes.len() + COLUMNS * 4 + 4;
+    let mut end = ENTRY_HEAD + asked.bytes.0.len() + COLUMNS * 4 + 4;
     for column in &columns {
         end = end.checked_add(column.len()).ok_or(KeptError::TooLarge)?;
     }
@@ -307,7 +317,7 @@ pub fn write_entry<'b>(arena: Arena<'b>, asked: &Asked<'_>, expansion: &Expansio
     let mut out: AVec<'b, u8> = Vec::try_with_capacity_in(total, alloc).map_err(|_| KeptError::OutOfMemory)?;
     out.extend_from_slice(&asked.count.to_le_bytes());
     out.extend_from_slice(&asked_len.to_le_bytes());
-    out.extend_from_slice(&asked.bytes);
+    out.extend_from_slice(&asked.bytes.0);
     for column in &columns {
         let len = u32::try_from(column.len()).map_err(|_| KeptError::TooLarge)?;
         out.extend_from_slice(&len.to_le_bytes());

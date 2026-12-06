@@ -30,6 +30,8 @@ use core::fmt;
 
 use blaze_own::{AString, AVec, Alloc};
 
+use crate::guarded::GuardedVec;
+
 use crate::cx::TyCx;
 use crate::ids::{Const, Ty};
 use crate::type_set::erase_regions;
@@ -186,7 +188,7 @@ fn validate_field_name(name: &str) -> Result<(), RecordError<'_>> {
 /// `core::record::Record<FIELDS, Tuple>`.
 #[derive(Debug)]
 pub struct RecordTy<'a, 's> {
-    fields: AVec<'a, RecordField<'s>>,
+    fields: GuardedVec<'a, RecordField<'s>>,
 }
 
 impl<'a, 's> RecordTy<'a, 's> {
@@ -197,7 +199,7 @@ impl<'a, 's> RecordTy<'a, 's> {
         raw: &[(&'s str, Ty)],
         alloc: Alloc<'a>,
     ) -> Result<Self, RecordError<'s>> {
-        let mut fields = AVec::with_capacity_in(raw.len(), alloc);
+        let mut fields = GuardedVec::with_capacity_in(raw.len(), alloc);
         for &(name, ty) in raw {
             validate_field_name(name)?;
             let key = erase_regions(cx, ty, alloc);
@@ -209,7 +211,7 @@ impl<'a, 's> RecordTy<'a, 's> {
     /// Builds a canonical [`RecordTy`] from already-erased `(name, ty)` pairs (useful when no
     /// regions need erasure).
     pub fn from_erased(raw: &[(&'s str, Ty)], alloc: Alloc<'a>) -> Result<Self, RecordError<'s>> {
-        let mut fields = AVec::with_capacity_in(raw.len(), alloc);
+        let mut fields = GuardedVec::with_capacity_in(raw.len(), alloc);
         for &(name, ty) in raw {
             validate_field_name(name)?;
             fields.push(RecordField { name, key: ty, ty });
@@ -217,7 +219,7 @@ impl<'a, 's> RecordTy<'a, 's> {
         Self::canonicalize(fields)
     }
 
-    fn canonicalize(mut fields: AVec<'a, RecordField<'s>>) -> Result<Self, RecordError<'s>> {
+    fn canonicalize(mut fields: GuardedVec<'a, RecordField<'s>>) -> Result<Self, RecordError<'s>> {
         fields.sort_unstable_by(|a, b| a.name.as_bytes().cmp(b.name.as_bytes()));
         for pair in fields.windows(2) {
             if let (Some(a), Some(b)) = (pair.first(), pair.get(1))
@@ -296,7 +298,7 @@ impl<'a, 's> RecordTy<'a, 's> {
         extra: &RecordTy<'_, 's>,
         alloc: Alloc<'b>,
     ) -> Result<RecordTy<'b, 's>, RecordError<'s>> {
-        let mut merged = AVec::with_capacity_in(self.fields.len() + extra.fields.len(), alloc);
+        let mut merged = GuardedVec::with_capacity_in(self.fields.len() + extra.fields.len(), alloc);
         let (mut i, mut j) = (0, 0);
         while let (Some(&a), Some(&b)) = (self.fields.get(i), extra.fields.get(j)) {
             match a.name.as_bytes().cmp(b.name.as_bytes()) {
@@ -329,7 +331,7 @@ impl<'a, 's> RecordTy<'a, 's> {
         overrides: &RecordTy<'_, 's>,
         alloc: Alloc<'b>,
     ) -> RecordTy<'b, 's> {
-        let mut merged = AVec::with_capacity_in(self.fields.len() + overrides.fields.len(), alloc);
+        let mut merged = GuardedVec::with_capacity_in(self.fields.len() + overrides.fields.len(), alloc);
         let (mut i, mut j) = (0, 0);
         while let (Some(&a), Some(&b)) = (self.fields.get(i), overrides.fields.get(j)) {
             match a.name.as_bytes().cmp(b.name.as_bytes()) {
@@ -363,7 +365,7 @@ impl<'a, 's> RecordTy<'a, 's> {
         names: &[&'s str],
         alloc: Alloc<'b>,
     ) -> Result<RecordTy<'b, 's>, RecordError<'s>> {
-        let mut out = AVec::with_capacity_in(names.len(), alloc);
+        let mut out = GuardedVec::with_capacity_in(names.len(), alloc);
         for &name in names {
             let Some(f) = self.field(name) else {
                 return Err(RecordError::UnknownField { field: name });
@@ -464,7 +466,7 @@ impl<'a, 's> RecordTy<'a, 's> {
             }
         }
 
-        let mut seen = AVec::with_capacity_in(self.fields.len(), alloc);
+        let mut seen = GuardedVec::with_capacity_in(self.fields.len(), alloc);
         seen.resize(self.fields.len(), false);
         let mut indices = AVec::with_capacity_in(written.len(), alloc);
         for &(name, ty) in written {
@@ -499,7 +501,7 @@ impl<'a, 's> RecordTy<'a, 's> {
         has_rest: bool,
         alloc: Alloc<'b>,
     ) -> Result<AVec<'b, usize>, RecordError<'s>> {
-        let mut seen = AVec::with_capacity_in(self.fields.len(), alloc);
+        let mut seen = GuardedVec::with_capacity_in(self.fields.len(), alloc);
         seen.resize(self.fields.len(), false);
         let mut indices = AVec::with_capacity_in(bound_fields.len(), alloc);
         for &name in bound_fields {
@@ -542,7 +544,7 @@ impl<'a, 's> RecordTy<'a, 's> {
         alloc: Alloc<'b>,
     ) -> RecordLayout<'b> {
         let n = self.fields.len();
-        let mut order: AVec<'b, (usize, u32, u32)> = AVec::with_capacity_in(n, alloc);
+        let mut order: GuardedVec<'b, (usize, u32, u32)> = GuardedVec::with_capacity_in(n, alloc);
         for (idx, field) in self.fields.iter().enumerate() {
             let (sz, al) = size_align(field.ty);
             let align = if al == 0 { 1 } else { al };
@@ -612,9 +614,9 @@ pub struct RecordParamSig<'a, 's> {
     /// Underlying canonical record type (sorted by field name, defaults excluded from identity).
     ty: RecordTy<'a, 's>,
     /// Entries in callee declaration order (for deterministic default evaluation order).
-    decl_order: AVec<'a, ParamFieldEntry<'s>>,
+    decl_order: GuardedVec<'a, ParamFieldEntry<'s>>,
     /// Map from canonical tuple index -> declaration index.
-    canon_to_decl: AVec<'a, usize>,
+    canon_to_decl: GuardedVec<'a, usize>,
 }
 
 /// One named argument supplied at a call site (`{ name: expr, depth: expr, .. }`).
@@ -685,14 +687,14 @@ impl<'a, 's> RecordParamSig<'a, 's> {
         }
 
         // Build canonical RecordTy (checks duplicates and sorts by name bytes).
-        let mut raw = AVec::with_capacity_in(fields.len(), alloc);
+        let mut raw = GuardedVec::with_capacity_in(fields.len(), alloc);
         for f in fields {
             raw.push((f.name, f.ty));
         }
         let ty = RecordTy::from_fields(cx, &raw, alloc)?;
 
-        let mut decl_order = AVec::with_capacity_in(fields.len(), alloc);
-        let mut canon_to_decl = AVec::with_capacity_in(fields.len(), alloc);
+        let mut decl_order = GuardedVec::with_capacity_in(fields.len(), alloc);
+        let mut canon_to_decl = GuardedVec::with_capacity_in(fields.len(), alloc);
         canon_to_decl.resize(fields.len(), 0);
 
         for (decl_index, f) in fields.iter().enumerate() {
@@ -767,7 +769,7 @@ impl<'a, 's> RecordParamSig<'a, 's> {
         }
 
         let n = self.ty.len();
-        let mut assigned: AVec<'b, Option<usize>> = AVec::with_capacity_in(n, alloc);
+        let mut assigned: GuardedVec<'b, Option<usize>> = GuardedVec::with_capacity_in(n, alloc);
         assigned.resize(n, None);
 
         let mut eval_order = AVec::with_capacity_in(n, alloc);
@@ -1124,7 +1126,7 @@ mod tests {
             "f15", "f02", "f11", "f00", "f08", "f14", "f03", "f07",
             "f12", "f01", "f09", "f05", "f13", "f04", "f10", "f06",
         ];
-        let mut param_fields = AVec::with_capacity_in(names.len(), a);
+        let mut param_fields = GuardedVec::with_capacity_in(names.len(), a);
         for &n in &names {
             param_fields.push(RecordParamField { name: n, ty: u32_ty, default: Some(c0) });
         }

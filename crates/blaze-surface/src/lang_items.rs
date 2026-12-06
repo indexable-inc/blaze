@@ -23,7 +23,9 @@ use core::mem::offset_of;
 
 use blaze_format::{FormatError, Part, Record, SchemaHash, Slice, Writer, WriterOpts, schema_of};
 use blaze_id::{ContentId, CrateItemKey, ItemKey};
-use blaze_own::{AVec, Alloc};
+use blaze_own::Alloc;
+
+use crate::scratch::ScratchVec;
 
 use crate::column::RecordBytes;
 use crate::crate_graph::slice_field;
@@ -161,11 +163,19 @@ pub fn build_lang_items<'a, 't>(
     items: &[(LangName<'t>, ItemKey)],
     alloc: Alloc<'a>,
 ) -> Result<RecordBytes<'a>, LangItemsError<'t>> {
+    with alloc = alloc {
+        build_lang_items_record(krate, items)
+    }
+}
+
+fn build_lang_items_record<'a, 't>(
+    krate: CrateItemKey,
+    items: &[(LangName<'t>, ItemKey)],
+) -> Result<RecordBytes<'a>, LangItemsError<'t>> using alloc: Alloc<'a> {
     if let Some(&(name, item)) = items.iter().find(|(_, item)| !item.is_of(krate)) {
         return Err(LangItemsError::ForeignItem { krate, name, item });
     }
-    let mut entries: AVec<'a, (LangName<'t>, ItemKey)> = AVec::with_capacity_in(items.len(), alloc);
-    entries.extend_from_slice(items);
+    let mut entries: ScratchVec<'a, (LangName<'t>, ItemKey)> = ScratchVec::from_slice_in(items, alloc);
     entries.sort_unstable();
     if let Some(pair) = entries.windows(2).find(|pair| pair[0].0 == pair[1].0) {
         return Err(LangItemsError::Duplicate {
@@ -179,8 +189,8 @@ pub fn build_lang_items<'a, 't>(
     if u32::try_from(total).is_err() {
         return Err(LangItemsError::TooLarge { bytes: total });
     }
-    let mut rows: AVec<'a, LangEntry> = AVec::with_capacity_in(entries.len(), alloc);
-    let mut names: AVec<'a, u8> = AVec::with_capacity_in(total, alloc);
+    let mut rows: ScratchVec<'a, LangEntry> = ScratchVec::with_capacity_in(entries.len(), alloc);
+    let mut names: ScratchVec<'a, u8> = ScratchVec::with_capacity_in(total, alloc);
     for &(name, item) in entries.iter() {
         let at = u32::try_from(names.len()).map_err(|_| LangItemsError::TooLarge { bytes: total })?;
         let len = u32::try_from(name.0.len()).map_err(|_| LangItemsError::TooLarge { bytes: total })?;

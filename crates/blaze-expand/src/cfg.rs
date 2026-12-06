@@ -8,6 +8,8 @@ use core::fmt;
 use core::ops::Range;
 
 use blaze_own::{AVec, Alloc, Vec};
+use blaze_own::cap::Vec as CapVec;
+use crate::guarded::guard;
 
 use crate::literal::{Buf, string_value};
 use crate::tokens::{Delim, TokenKind, TokenStream};
@@ -207,7 +209,9 @@ pub fn cfg_predicate_at_with_version<E>(
     alloc: Alloc<'_>,
     atom: &mut dyn FnMut(&str, Option<&str>) -> Result<bool, E>,
 ) -> Result<bool, CfgPredicateError<E>> {
-    predicate_in::<bool, E>(tokens, range, cfg_version, alloc, atom, &mut || {})
+    with alloc = alloc {
+        predicate_in::<bool, E>(tokens, range, cfg_version, atom, &mut || {})
+    }
 }
 
 /// Like [`cfg_predicate_with_version`], also invoking `on_cfg_version` whenever a `version(..)`
@@ -219,7 +223,9 @@ pub(crate) fn cfg_predicate_with_version_hook<E>(
     atom: &mut dyn FnMut(&str, Option<&str>) -> Result<bool, E>,
     on_cfg_version: &mut dyn FnMut(),
 ) -> Result<bool, CfgPredicateError<E>> {
-    predicate_in::<bool, E>(tokens, 0..tokens.tokens().len(), cfg_version, alloc, atom, on_cfg_version)
+    with alloc = alloc {
+        predicate_in::<bool, E>(tokens, 0..tokens.tokens().len(), cfg_version, atom, on_cfg_version)
+    }
 }
 
 /// [`cfg_predicate_at`] in Kleene's three values: `atom` answers [`Tri::Unknown`] for an atom not
@@ -232,7 +238,9 @@ pub fn cfg_predicate_tri(
     alloc: Alloc<'_>,
     atom: &mut dyn FnMut(&str, Option<&str>) -> Tri,
 ) -> Result<Tri, CfgPredicateError<core::convert::Infallible>> {
-    predicate_in::<Tri, core::convert::Infallible>(tokens, range, false, alloc, &mut |name, value| Ok(atom(name, value)), &mut || {})
+    with alloc = alloc {
+        predicate_in::<Tri, core::convert::Infallible>(tokens, range, false, &mut |name, value| Ok(atom(name, value)), &mut || {})
+    }
 }
 
 /// THE ONE READING of a cfg predicate (the module doc), folded in `V`.
@@ -240,24 +248,23 @@ fn predicate_in<V: Truth, E>(
     tokens: &TokenStream<'_>,
     range: Range<usize>,
     cfg_version: bool,
-    alloc: Alloc<'_>,
     atom: &mut dyn FnMut(&str, Option<&str>) -> Result<V, E>,
     on_cfg_version: &mut dyn FnMut(),
-) -> Result<V, CfgPredicateError<E>> {
+) -> Result<V, CfgPredicateError<E>> using alloc: Alloc<'_> {
     let list = tokens.tokens().get(..range.end).unwrap_or(&[]);
     // Macro-by-example captures (`$s:expr`, `$m:meta`, `$l:literal`) wrap substituted tokens in
     // invisible `Delim::Invisible` groups (e.g. `#[cfg(all(feature = $algo_s))]`); skip them while
     // preserving original token indices for error reporting.
-    let mut real: AVec<'_, usize> = Vec::new_in(alloc);
+    let mut real = guard(CapVec::new(), alloc);
     for i in range.start..list.len() {
         if !matches!(list[i].kind, TokenKind::Open(Delim::Invisible) | TokenKind::Close(Delim::Invisible)) {
-            real.push(i);
+            real.0.push(i);
         }
     }
-    let raw = |pos: usize| real.get(pos).copied().unwrap_or(range.end);
-    let tok = |pos: usize| real.get(pos).and_then(|&i| list.get(i));
+    let raw = |pos: usize| real.0.get(pos).copied().unwrap_or(range.end);
+    let tok = |pos: usize| real.0.get(pos).and_then(|&i| list.get(i));
     let malformed = |pos: usize| CfgPredicateError::Malformed { token: u32::try_from(raw(pos)).unwrap_or(u32::MAX) };
-    let mut stack: AVec<'_, Open<V>> = Vec::new_in(alloc);
+    let mut stack = guard(CapVec::new(), alloc);
     let mut value_buf = Buf::new_in(alloc);
     let mut pos = 0usize;
     loop {
@@ -275,7 +282,7 @@ fn predicate_in<V: Truth, E>(
         let mut value = match (op, next) {
             (Some(op), Some(TokenKind::Open(Delim::Paren))) => {
                 let acc = V::of(op == Op::All);
-                stack.push(Open { op, acc, count: 0, at: u32::try_from(raw(pos)).unwrap_or(u32::MAX) });
+                stack.0.push(Open { op, acc, count: 0, at: u32::try_from(raw(pos)).unwrap_or(u32::MAX) });
                 pos += 2;
                 // An empty group closes at once.
                 if matches!(tok(pos).map(|t| t.kind), Some(TokenKind::Close(Delim::Paren))) {
@@ -288,7 +295,7 @@ fn predicate_in<V: Truth, E>(
                 let start_token = u32::try_from(raw(pos)).unwrap_or(u32::MAX);
                 let lit = tok(pos + 2).ok_or(malformed(pos + 2))?;
                 let TokenKind::Literal { kind, suffix_len: 0, .. } = lit.kind else { return Err(malformed(pos + 2)) };
-                value_buf.0.clear();
+                value_buf.clear();
                 string_value(kind, tokens.text_of(lit), 0, &mut value_buf).map_err(|_| malformed(pos + 2))?;
                 pos += 3;
                 if matches!(tok(pos).map(|t| t.kind), Some(TokenKind::Punct { char: ',', .. })) {
@@ -306,7 +313,7 @@ fn predicate_in<V: Truth, E>(
             (_, Some(TokenKind::Punct { char: '=', .. })) => {
                 let lit = tok(pos + 2).ok_or(malformed(pos + 2))?;
                 let TokenKind::Literal { kind, suffix_len, .. } = lit.kind else { return Err(malformed(pos + 2)) };
-                value_buf.0.clear();
+                value_buf.clear();
                 string_value(kind, tokens.text_of(lit), suffix_len, &mut value_buf).map_err(|_| malformed(pos + 2))?;
                 pos += 3;
                 Some(atom(name, Some(value_buf.as_str())).map_err(CfgPredicateError::Atom)?)
@@ -318,7 +325,7 @@ fn predicate_in<V: Truth, E>(
         };
         // Fold values into the groups open, closing each group its `)` ends.
         loop {
-            let Some(top) = stack.last_mut() else {
+            let Some(top) = stack.0.last_mut() else {
                 // The whole predicate: nothing may follow it.
                 return match (value, tok(pos)) {
                     (Some(v), None) => Ok(v),
@@ -351,7 +358,7 @@ fn predicate_in<V: Truth, E>(
             }
             // At the group's `)`.
             let Some(TokenKind::Close(Delim::Paren)) = tok(pos).map(|t| t.kind) else { return Err(malformed(pos)) };
-            let done = stack.pop().ok_or(malformed(pos))?;
+            let done = stack.0.pop().ok_or(malformed(pos))?;
             if done.op == Op::Not && done.count != 1 {
                 return Err(CfgPredicateError::NotTakesOne { token: done.at });
             }
@@ -392,6 +399,16 @@ pub fn cfg_attr_metas_with_version<'a, E>(
     alloc: Alloc<'a>,
     atom: &mut dyn FnMut(&str, Option<&str>) -> Result<bool, E>,
 ) -> Result<AVec<'a, Range<u32>>, CfgAttrError<E>> {
+    with alloc = alloc {
+        cfg_attr_metas_in(attr, cfg_version, atom)
+    }
+}
+
+fn cfg_attr_metas_in<'a, E>(
+    attr: &TokenStream<'_>,
+    cfg_version: bool,
+    atom: &mut dyn FnMut(&str, Option<&str>) -> Result<bool, E>,
+) -> Result<AVec<'a, Range<u32>>, CfgAttrError<E>> using alloc: Alloc<'a> {
     let list = attr.tokens();
     let is_hash = matches!(list.first().map(|t| t.kind), Some(TokenKind::Punct { char: '#', .. }));
     let is_bracket = matches!(list.get(1).map(|t| t.kind), Some(TokenKind::Open(Delim::Bracket)));
@@ -418,8 +435,10 @@ pub fn cfg_attr_metas_with_version<'a, E>(
     }
     let mut out = Vec::new_in(alloc);
     // The metas left to read, the next one last.
-    let mut left: AVec<'_, Range<usize>> = Vec::new_in(alloc);
-    let mut pieces: AVec<'_, Range<usize>> = Vec::new_in(alloc);
+    let mut left_storage = guard(CapVec::new(), alloc);
+    let mut piece_storage = guard(CapVec::new(), alloc);
+    let left = &mut left_storage.0;
+    let pieces = &mut piece_storage.0;
     left.push(whole);
     while let Some(meta) = left.pop() {
         let Some(inside) = cfg_attr_inside(&meta) else {
@@ -447,7 +466,7 @@ pub fn cfg_attr_metas_with_version<'a, E>(
             return Err(CfgAttrError::NoPredicate { token: index(meta.start) });
         }
         if cfg_predicate_at_with_version(attr, predicate, cfg_version, alloc, atom).map_err(CfgAttrError::Predicate)? {
-            left.extend(pieces[1..].iter().rev().filter(|p| !p.is_empty()).cloned());
+            left.extend_from_iter(pieces[1..].iter().rev().filter(|p| !p.is_empty()).cloned());
         }
     }
     Ok(out)

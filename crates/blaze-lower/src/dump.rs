@@ -6,7 +6,7 @@
 
 use core::fmt::{self, Write};
 
-use blaze_own::{AVec, Alloc, Vec};
+use blaze_own::{Alloc, LinearGuard, cap::Vec};
 
 use crate::columns::{View, head};
 use crate::form::*;
@@ -108,8 +108,12 @@ impl<'b> Printer<'_, 'b, '_> {
 
 /// Dumps the record `v` to `out`, using `alloc` for its work stack.
 pub fn dump(v: &View<'_>, alloc: Alloc<'_>, out: &mut dyn Write) -> fmt::Result {
+    with alloc = alloc { dump_in(v, out) }
+}
+
+fn dump_in(v: &View<'_>, out: &mut dyn Write) -> fmt::Result using alloc: Alloc<'_> {
     let mut p = Printer { v, out, space: false };
-    let mut work: AVec<'_, W> = Vec::new_in(alloc);
+    let mut work = LinearGuard::new(Vec::new(), move |v: Vec<W>| with alloc = alloc { v.free() });
     match v.head[head::MODE] {
         0 => signature(&mut p, &mut work)?,
         3 => match v.type_root() {
@@ -165,13 +169,17 @@ fn syntax_name(code: u16) -> parser::SyntaxKind {
 /// Dumps the type `t` of `v` to `out`, as [`dump`] prints it inside any record: the one
 /// printing a lone type's record and a signature's types share.
 pub fn dump_type(v: &View<'_>, t: TypeId, alloc: Alloc<'_>, out: &mut dyn Write) -> fmt::Result {
+    with alloc = alloc { dump_type_in(v, t, out) }
+}
+
+fn dump_type_in(v: &View<'_>, t: TypeId, out: &mut dyn Write) -> fmt::Result using alloc: Alloc<'_> {
     let mut p = Printer { v, out, space: false };
-    let mut work: AVec<'_, W> = Vec::new_in(alloc);
+    let mut work = LinearGuard::new(Vec::new(), move |v: Vec<W>| with alloc = alloc { v.free() });
     work.push(W::Ty(t));
     run(&mut p, &mut work)
 }
 
-fn signature(p: &mut Printer<'_, '_, '_>, work: &mut AVec<'_, W>) -> fmt::Result {
+fn signature(p: &mut Printer<'_, '_, '_>, work: &mut Vec<W>) -> fmt::Result using alloc: Alloc<'_> {
     let h = p.v.head;
     if p.v.cfg_out() {
         return p.atom("(cfg-out)");
@@ -227,13 +235,13 @@ fn signature(p: &mut Printer<'_, '_, '_>, work: &mut AVec<'_, W>) -> fmt::Result
     run(p, work)
 }
 
-fn push_ids(work: &mut AVec<'_, W>, ids: &[u32], make: fn(u32) -> W) {
+fn push_ids(work: &mut Vec<W>, ids: &[u32], make: fn(u32) -> W) using alloc: Alloc<'_> {
     for &id in ids.iter().rev() {
         work.push(make(id));
     }
 }
 
-fn run(p: &mut Printer<'_, '_, '_>, work: &mut AVec<'_, W>) -> fmt::Result {
+fn run(p: &mut Printer<'_, '_, '_>, work: &mut Vec<W>) -> fmt::Result using alloc: Alloc<'_> {
     while let Some(w) = work.pop() {
         match w {
             W::S(s) => p.atom(s)?,
@@ -316,7 +324,7 @@ fn run(p: &mut Printer<'_, '_, '_>, work: &mut AVec<'_, W>) -> fmt::Result {
 }
 
 /// `(open children.. )`: pushes the close, then the children in reverse.
-fn node(p: &mut Printer<'_, '_, '_>, work: &mut AVec<'_, W>, head: &'static str, kids: &[W]) -> fmt::Result {
+fn node(p: &mut Printer<'_, '_, '_>, work: &mut Vec<W>, head: &'static str, kids: &[W]) -> fmt::Result using alloc: Alloc<'_> {
     p.open(head)?;
     work.push(W::Close);
     for k in kids.iter().rev() {
@@ -325,7 +333,7 @@ fn node(p: &mut Printer<'_, '_, '_>, work: &mut AVec<'_, W>, head: &'static str,
     Ok(())
 }
 
-fn expr(p: &mut Printer<'_, '_, '_>, work: &mut AVec<'_, W>, e: ExprId) -> fmt::Result {
+fn expr(p: &mut Printer<'_, '_, '_>, work: &mut Vec<W>, e: ExprId) -> fmt::Result using alloc: Alloc<'_> {
     let x = match p.v.expr(e) {
         Ok(x) => x,
         Err(b) => return p.atom_fmt(format_args!("<bad {} {}>", b.column, b.tag)),
@@ -483,7 +491,7 @@ fn expr(p: &mut Printer<'_, '_, '_>, work: &mut AVec<'_, W>, e: ExprId) -> fmt::
     }
 }
 
-fn pat(p: &mut Printer<'_, '_, '_>, work: &mut AVec<'_, W>, x: PatId) -> fmt::Result {
+fn pat(p: &mut Printer<'_, '_, '_>, work: &mut Vec<W>, x: PatId) -> fmt::Result using alloc: Alloc<'_> {
     let q = match p.v.pat(x) {
         Ok(q) => q,
         Err(b) => return p.atom_fmt(format_args!("<bad {} {}>", b.column, b.tag)),
@@ -556,7 +564,7 @@ fn pat(p: &mut Printer<'_, '_, '_>, work: &mut AVec<'_, W>, x: PatId) -> fmt::Re
     }
 }
 
-fn ty(p: &mut Printer<'_, '_, '_>, work: &mut AVec<'_, W>, t: TypeId) -> fmt::Result {
+fn ty(p: &mut Printer<'_, '_, '_>, work: &mut Vec<W>, t: TypeId) -> fmt::Result using alloc: Alloc<'_> {
     let x = match p.v.ty(t) {
         Ok(x) => x,
         Err(b) => return p.atom_fmt(format_args!("<bad {} {}>", b.column, b.tag)),
@@ -642,7 +650,7 @@ fn ty(p: &mut Printer<'_, '_, '_>, work: &mut AVec<'_, W>, t: TypeId) -> fmt::Re
     }
 }
 
-fn path(p: &mut Printer<'_, '_, '_>, work: &mut AVec<'_, W>, x: PathIdx) -> fmt::Result {
+fn path(p: &mut Printer<'_, '_, '_>, work: &mut Vec<W>, x: PathIdx) -> fmt::Result using alloc: Alloc<'_> {
     let path = match p.v.path(x) {
         Ok(path) => path,
         Err(b) => return p.atom_fmt(format_args!("<bad {} {}>", b.column, b.tag)),
@@ -659,7 +667,7 @@ fn path(p: &mut Printer<'_, '_, '_>, work: &mut AVec<'_, W>, x: PathIdx) -> fmt:
     Ok(())
 }
 
-fn row(p: &mut Printer<'_, '_, '_>, work: &mut AVec<'_, W>, r: RowIdx) -> fmt::Result {
+fn row(p: &mut Printer<'_, '_, '_>, work: &mut Vec<W>, r: RowIdx) -> fmt::Result using alloc: Alloc<'_> {
     let n = match p.v.row(r) {
         Ok(n) => n,
         Err(b) => return p.atom_fmt(format_args!("<bad {} {}>", b.column, b.tag)),

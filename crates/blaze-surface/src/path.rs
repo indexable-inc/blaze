@@ -9,6 +9,8 @@ use blaze_format::FormatError;
 use blaze_id::{ContentId, CrateItemKey, Portable};
 use blaze_own::{AVec, Alloc};
 
+use crate::scratch::ScratchVec;
+
 use crate::column::{NONE, Strings, Text, at_of, at_of_record, check_text, count, text_of, wide};
 use crate::error::BuildError;
 use crate::kind::{Range, byte_enum};
@@ -280,13 +282,13 @@ blaze_format::record! {
 /// writer pushes each path where the record's order reaches it, so the bytes are a function
 /// of the value written.
 pub(crate) struct PathTable<'a> {
-    pub(crate) rows: AVec<'a, PathRow>,
-    pub(crate) segments: AVec<'a, Text>,
+    pub(crate) rows: ScratchVec<'a, PathRow>,
+    pub(crate) segments: ScratchVec<'a, Text>,
 }
 
 impl<'a> PathTable<'a> {
     pub(crate) fn new_in(alloc: Alloc<'a>) -> PathTable<'a> {
-        PathTable { rows: AVec::new_in(alloc), segments: AVec::new_in(alloc) }
+        PathTable { rows: ScratchVec::new_in(alloc), segments: ScratchVec::new_in(alloc) }
     }
 
     /// Pushes `path`, its segments' text into `strings`; its row's index.
@@ -298,12 +300,16 @@ impl<'a> PathTable<'a> {
     ) -> Result<u32, BuildError> {
         let index = count(self.rows.len(), table)?;
         let start = count(self.segments.len(), table)?;
-        for segment in path.segments.iter() {
-            self.segments.push(strings.push(segment.as_ref(), table)?);
+        with alloc = self.segments.alloc() {
+            for segment in path.segments.iter() {
+                self.segments.push(strings.push(segment.as_ref(), table)?);
+            }
         }
         let end = count(self.segments.len(), table)?;
         let (kind, depth, krate) = path.kind.to_record();
-        self.rows.push(PathRow { segments: Range::new(start, end), krate, kind, depth, pad: 0 });
+        with alloc = self.rows.alloc() {
+            self.rows.push(PathRow { segments: Range::new(start, end), krate, kind, depth, pad: 0 });
+        }
         Ok(index)
     }
 

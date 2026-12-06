@@ -27,7 +27,9 @@
 
 use core::convert::Infallible;
 
-use blaze_own::{Alloc, Vec};
+use blaze_own::Alloc;
+
+use crate::guarded::GuardedVec;
 
 use crate::error::FoldError;
 use crate::flags::Flags;
@@ -196,21 +198,21 @@ const NO_MEMO: u64 = u64::MAX;
 /// a deep chain. `want` and `pend` are the rows waiting, in result-stack order, so a list's
 /// elements' are a suffix.
 pub(crate) struct Stacks<'a> {
-    stack: Vec<Frame, Alloc<'a>>,
-    out: Vec<Node, Alloc<'a>>,
+    stack: GuardedVec<'a, Frame>,
+    out: GuardedVec<'a, Node>,
     memo: Cache<'a>,
-    want: Vec<Want, Alloc<'a>>,
-    pend: Vec<Pend, Alloc<'a>>,
+    want: GuardedVec<'a, Want>,
+    pend: GuardedVec<'a, Pend>,
 }
 
 impl<'a> Stacks<'a> {
     pub(crate) fn new_in(alloc: Alloc<'a>) -> Stacks<'a> {
         Stacks {
-            stack: Vec::new_in(alloc),
-            out: Vec::new_in(alloc),
+            stack: GuardedVec::new_in(alloc),
+            out: GuardedVec::new_in(alloc),
             memo: Cache::new_in(alloc),
-            want: Vec::new_in(alloc),
-            pend: Vec::new_in(alloc),
+            want: GuardedVec::new_in(alloc),
+            pend: GuardedVec::new_in(alloc),
         }
     }
 

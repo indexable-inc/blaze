@@ -34,7 +34,7 @@ impl Machine<'_, '_, '_, '_> {
                         value: Name::of(value).0,
                         answer: answer == CfgAnswer::Yes,
                     };
-                    self.out.cfg.push(read.encode());
+                    with alloc = self.alloc { self.out.buffers.0.cfg.push(read.encode()) };
                     if answer == CfgAnswer::Yes {
                         return Some(arch);
                     }

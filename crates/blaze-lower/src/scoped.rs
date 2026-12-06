@@ -22,7 +22,7 @@
 //! found by the path's lookup before any work (one entry per distinct macro called).
 
 use blaze_expand::{DefAt, DefSite, Export, LocalInner, MacroDefinition, ProcKind};
-use blaze_own::{AVec, Alloc, Vec};
+use blaze_own::{Alloc, LinearGuard, cap::Vec};
 use blaze_scope::names::Written;
 // The one home of the prepared definitions, shared with the item-position expansions.
 pub use blaze_scope::prepares::Prepares;
@@ -65,8 +65,10 @@ impl<'d, 'p: 'd> MacroNames<'d> for Scoped<'d, 'p> {
     where
         'd: 'a,
     {
-        let mut segments: AVec<'a, &str> = Vec::new_in(alloc);
-        segments.extend(path.split(|c: char| c == ':' || c.is_whitespace()).filter(|s| !s.is_empty()));
+        let mut segments = LinearGuard::new(Vec::new(), move |v: Vec<&str>| with alloc = alloc { v.free() });
+        with alloc = alloc {
+            segments.extend_from_iter(path.split(|c: char| c == ':' || c.is_whitespace()).filter(|s| !s.is_empty()));
+        }
         let absolute = path.trim_start().starts_with(':');
         let Some(&first) = segments.first() else { return Err(NoMacro::NotAPath) };
         if segments.iter().skip(1).any(|s| matches!(*s, "$crate" | "crate")) {

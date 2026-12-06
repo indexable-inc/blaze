@@ -32,6 +32,8 @@ use core::cmp::Ordering;
 use blaze_int::Cast;
 use blaze_own::{AVec, Alloc};
 
+use crate::guarded::GuardedVec;
+
 use crate::ids::{Def, Mutability, Region};
 
 /// 0-based field index of a struct (aligned with `blaze-flow`'s `Proj::Field`).
@@ -176,11 +178,11 @@ impl<'a> ViewSpec<'a> {
         if entries.is_empty() {
             return Self::Empty;
         }
-        let mut sorted: AVec<'a, ViewEntry> = AVec::with_capacity_in(entries.len(), alloc);
+        let mut sorted: GuardedVec<'a, ViewEntry> = GuardedVec::with_capacity_in(entries.len(), alloc);
         for &e in entries {
             sorted.push(e);
         }
-        sorted.as_mut_slice().sort_by_key(|e| (e.field, e.perm));
+        sorted.as_mut_slice().sort_unstable_by_key(|e| (e.field, e.perm));
 
         let mut dedup: AVec<'a, ViewEntry> = AVec::with_capacity_in(sorted.len(), alloc);
         for &e in sorted.as_slice() {
@@ -609,8 +611,8 @@ pub fn infer_and_check_methods<'a>(
     alloc: Alloc<'a>,
 ) -> Result<InferredViews<'a>, (usize, ViewError)> {
     let n = methods.len();
-    let mut current: AVec<'a, ViewSpec<'a>> = AVec::with_capacity_in(n, alloc);
-    let mut body_base: AVec<'a, ViewSpec<'a>> = AVec::with_capacity_in(n, alloc);
+    let mut current: GuardedVec<'a, ViewSpec<'a>> = GuardedVec::with_capacity_in(n, alloc);
+    let mut body_base: GuardedVec<'a, ViewSpec<'a>> = GuardedVec::with_capacity_in(n, alloc);
 
     for m in methods {
         let mut base = ViewSpec::from_entries(m.direct_accesses.as_slice(), alloc);

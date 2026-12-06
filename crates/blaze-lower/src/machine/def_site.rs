@@ -90,9 +90,9 @@ impl Machine<'_, '_, '_, '_> {
         let body_start = u32::try_from(raw_start + trimmed_start).ok()?;
         let body_end = body_start.checked_add(u32::try_from(body.len()).ok()?)?;
         if usize::try_from(body_end).ok()? > self.text.len() {
-            let first = self.words.partition_point(|w| w.text.start < body_start);
-            let last = self.words.partition_point(|w| w.text.start < body_end).saturating_sub(1);
-            if let (Some(a), Some(b)) = (self.words.get(first), self.words.get(last))
+            let first = self.buffers.0.words.partition_point(|w| w.text.start < body_start);
+            let last = self.buffers.0.words.partition_point(|w| w.text.start < body_end).saturating_sub(1);
+            if let (Some(a), Some(b)) = (self.buffers.0.words.get(first), self.buffers.0.words.get(last))
                 && a.expansion == b.expansion
                 && a.token < b.end
             {
@@ -117,7 +117,7 @@ impl Machine<'_, '_, '_, '_> {
     fn local_macro_of(&self, request: &Request) -> Option<LocalMacroAt> {
         let text = self.text();
         let path = request.path_range.of(text).trim();
-        self.local_macros.iter().rev().find(|l| l.name.of(text) == path && self.local_form(l).is_some()).copied()
+        self.buffers.0.local_macros.iter().rev().find(|l| l.name.of(text) == path && self.local_form(l).is_some()).copied()
     }
 
     /// Notes the definition site of each local hygiene `words` (an expansion of `request`,
@@ -143,23 +143,25 @@ impl Machine<'_, '_, '_, '_> {
             if self.template_site(w.hygiene).is_some() {
                 continue;
             }
-            self.template_sites.push(TemplateSite { hygiene: w.hygiene, outer, locals, entries });
+            with alloc = self.scratch {
+                self.buffers.0.template_sites.push(TemplateSite { hygiene: w.hygiene, outer, locals, entries });
+            }
         }
     }
 
     fn template_site(&self, hygiene: u64) -> Option<TemplateSite> {
-        self.template_sites.iter().find(|s| s.hygiene == hygiene).copied()
+        self.buffers.0.template_sites.iter().find(|s| s.hygiene == hygiene).copied()
     }
 
     /// The name `name`'s hash and its local hygiene.
     fn hash_and_hygiene(&self, name: NameIdx) -> (u64, u64) {
-        (self.out.names[name.0 as usize], self.hygiene_at(self.out.name_ranges[name.0 as usize].start))
+        (self.out.buffers.0.names[name.0 as usize], self.hygiene_at(self.out.buffers.0.name_ranges[name.0 as usize].start))
     }
 
     /// The innermost binding of key `key` among the first `below` of `locals`, inside the
     /// barrier.
     fn bound_below(&self, key: u64, below: usize) -> Option<PatId> {
-        let mut at = *self.top.get(&key)?;
+        let mut at = *self.buffers.0.top.get(&key)?;
         loop {
             if at == NONE {
                 return None;
@@ -167,18 +169,18 @@ impl Machine<'_, '_, '_, '_> {
             if (at as usize) < below {
                 break;
             }
-            at = self.locals[at as usize].prev;
+            at = self.buffers.0.locals[at as usize].prev;
         }
-        (at >= self.barrier).then(|| PatId(self.locals[at as usize].pat))
+        (at >= self.barrier).then(|| PatId(self.buffers.0.locals[at as usize].pat))
     }
 
     /// The binding the local name `name` resolves to: its own hygiene's, else the one in
     /// scope at the definition that wrote it (the module's doc).
     pub(crate) fn lookup_name(&self, name: NameIdx) -> Option<PatId> {
         let (hash, mut hygiene) = self.hash_and_hygiene(name);
-        let mut below = self.locals.len();
+        let mut below = self.buffers.0.locals.len();
         // Each step goes to an earlier definition's hygiene: at most one per site noted.
-        for _ in 0..=self.template_sites.len() {
+        for _ in 0..=self.buffers.0.template_sites.len() {
             if let Some(pat) = self.bound_below(keyed(hash, hygiene), below) {
                 return Some(pat);
             }
@@ -199,8 +201,8 @@ impl Machine<'_, '_, '_, '_> {
     /// one open at the definition that wrote it (the module's doc).
     pub(super) fn find_label(&self, name: NameIdx, want_loop: bool) -> Result<usize, DiagKind> {
         let (hash, mut hygiene) = self.hash_and_hygiene(name);
-        let mut below = self.entries.len();
-        for _ in 0..=self.template_sites.len() {
+        let mut below = self.buffers.0.entries.len();
+        for _ in 0..=self.buffers.0.template_sites.len() {
             match self.find_entry(keyed(hash, hygiene), want_loop, below) {
                 Err(DiagKind::UndeclaredLabel) => {}
                 found => return found,

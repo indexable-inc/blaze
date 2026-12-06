@@ -296,7 +296,7 @@ pub fn write_token(stream: &TokenStream<'_>, token: &Token, out: &mut AString<'_
 
 /// The source text of `token`, one of `stream`'s, handed to `put` piece by piece: what lexes
 /// back to it. The one home of a token's spelling; [`write_token`] puts the pieces in an
-/// [`AString`], blaze-expand's token record in an arena's `FrameString`.
+/// [`AString`], and blaze-expand's token record buffers them in its arena.
 pub fn spell_token(stream: &TokenStream<'_>, token: &Token, put: &mut impl FnMut(&str)) {
     let text = stream.text_of(token);
     match token.kind {
@@ -359,9 +359,8 @@ pub fn spell_token(stream: &TokenStream<'_>, token: &Token, put: &mut impl FnMut
 
 #[cfg(test)]
 mod tests {
-    use blaze_own::AString;
-
-    use super::{glued_in_text, write_token};
+    use super::{glued_in_text, spell_token};
+    use crate::literal::Buf;
     use crate::tokens::{Edition, LitKind, TokenKind, lex};
 
     /// core's `_fmt_inner` (library/core/src/fmt/num.rs) holds `999.try_into()` and
@@ -378,14 +377,15 @@ mod tests {
         for text in ["999.try_into()", "1_00_00.try_into()", "0x1f.min(3)", "x.0.1", "1..2", "a.b"] {
             let stream = lex(text, Edition::E2024, alloc).expect("the text lexes");
             let tokens = stream.tokens();
-            let mut out = AString::new_in(alloc);
+            let mut out = Buf::new_in(alloc);
             for (at, token) in tokens.iter().enumerate() {
                 if at > 0 && !glued_in_text(tokens[at - 1].kind, token.kind) {
-                    out.push(' ');
+                    out.push_char(' ');
                 }
-                write_token(&stream, token, &mut out);
+                spell_token(&stream, token, &mut |piece| out.push_str(piece));
             }
-            let again = lex(&out, Edition::E2024, alloc).expect("the written text lexes");
+            let out = out.as_str();
+            let again = lex(out, Edition::E2024, alloc).expect("the written text lexes");
             assert_eq!(again.tokens().len(), tokens.len(), "{text} written as {out}");
             for (was, now) in tokens.iter().zip(again.tokens()) {
                 let kind = |k: TokenKind| match k {

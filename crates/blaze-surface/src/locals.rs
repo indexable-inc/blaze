@@ -6,9 +6,10 @@ use core::fmt;
 use core::hash::{Hash, Hasher};
 use core::marker::PhantomData;
 
-use blaze_hash::{FixedState, Map, MapOpts};
 use blaze_id::ItemKey;
-use blaze_own::{AVec, Alloc};
+use blaze_own::Alloc;
+
+use crate::scratch::{ScratchMap, ScratchVec, scratch_map};
 
 use crate::error::SurfaceError;
 
@@ -94,34 +95,40 @@ impl<T> fmt::Debug for Local<T> {
 /// time it is interned, and the same one after; a `Local` maps back to its key. It lives as
 /// long as the task, in the allocator the task names (its frame), and is never kept.
 pub struct LocalTable<'a, T> {
-    keys: AVec<'a, ItemKey>,
-    locals: Map<ItemKey, u32, FixedState, Alloc<'a>>,
+    keys: ScratchVec<'a, ItemKey>,
+    locals: ScratchMap<'a, ItemKey, u32>,
     of: PhantomData<fn() -> T>,
 }
 
 impl<'a, T> LocalTable<'a, T> {
     /// An empty table in `alloc`. It allocates nothing until its first intern.
     pub fn new_in(alloc: Alloc<'a>) -> LocalTable<'a, T> {
-        LocalTable { keys: AVec::new_in(alloc), locals: Map::new(MapOpts { hasher: FixedState, alloc: alloc, capacity: None }), of: PhantomData }
+        LocalTable {
+            keys: ScratchVec::new_in(alloc),
+            locals: scratch_map(alloc),
+            of: PhantomData,
+        }
     }
 
     /// The local of `key`, numbered now if the task has not asked about it before.
     pub fn intern(&mut self, key: ItemKey) -> Result<Local<T>, SurfaceError> {
-        if let Some(&index) = self.locals.get(&key) {
+        if let Some(&index) = self.locals.0.get(&key) {
             return Ok(Local { index, of: PhantomData });
         }
         let index = u32::try_from(self.keys.len()).map_err(|_| SurfaceError::LocalsFull)?;
         if index == u32::MAX {
             return Err(SurfaceError::LocalsFull);
         }
-        self.keys.push(key);
-        self.locals.insert(key, index);
+        with alloc = self.keys.alloc() {
+            self.keys.push(key);
+            self.locals.0.insert(key, index);
+        }
         Ok(Local { index, of: PhantomData })
     }
 
     /// The local of `key`, if the task has asked about it.
     pub fn get(&self, key: ItemKey) -> Option<Local<T>> {
-        self.locals.get(&key).map(|&index| Local { index, of: PhantomData })
+        self.locals.0.get(&key).map(|&index| Local { index, of: PhantomData })
     }
 
     /// The key of `local`, refused when it is no number of this table.

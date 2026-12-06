@@ -6,7 +6,9 @@
 use std::format;
 
 use blaze_id::{ContentId, CrateItemKey, ItemKey};
-use blaze_own::{AVec, Alloc, Vec};
+use blaze_own::Alloc;
+
+use crate::scratch::ScratchVec;
 use blaze_sim::{Broke, Config, Tape};
 
 use super::{ThroughScratch, through_in};
@@ -46,18 +48,18 @@ pub(super) enum Halt {
 pub(super) enum Spec {
     Value(Option<Passed>),
     Halt(Halt),
-    Edges { edges: AVec<'static, GlobEdge>, krate: CrateItemKey, chain: AVec<'static, ItemKey> },
+    Edges { edges: ScratchVec<'static, GlobEdge>, krate: CrateItemKey, chain: ScratchVec<'static, ItemKey> },
 }
 
 /// The test graph's sources, read by number, every read logged in order.
 pub(super) struct Reader<'g> {
     graph: &'g [Spec],
-    calls: AVec<'static, ItemKey>,
+    calls: ScratchVec<'static, ItemKey>,
 }
 
 impl<'g> Reader<'g> {
     pub(super) fn new(graph: &'g [Spec]) -> Reader<'g> {
-        Reader { graph, calls: Vec::new_in(heap()) }
+        Reader { graph, calls: ScratchVec::new_in(heap()) }
     }
 }
 
@@ -69,7 +71,9 @@ impl<'g> Sources<'g> for Reader<'g> {
     }
 
     fn node(&mut self, source: Def) -> Result<Node<'g>, Halt> {
-        self.calls.push(source.key);
+        with alloc = heap() {
+            self.calls.push(source.key);
+        }
         let graph: &'g [Spec] = self.graph;
         match &graph[number(source.key)] {
             Spec::Value(v) => Ok(Node::Value(*v)),
@@ -89,21 +93,31 @@ pub(super) enum Plant {
     LastEdgeIgnored,
 }
 
-/// The old `through` (blaze-surface through.rs before GLOB-THROUGH-1), kept verbatim but for
-/// the plant: the reference the new walk is compared with.
+/// The old `through` (blaze-surface through.rs before GLOB-THROUGH-1), kept as the reference algorithm with
+/// the planted control: the reference the new walk is compared with.
 pub(super) fn reference<'w, W: Sources<'w>>(
     sources: &mut W,
     source: Def,
     alloc: Alloc<'_>,
     plant: Plant,
 ) -> Result<Option<Passed>, Through<W::Stop>> {
+    with alloc = alloc {
+        reference_walk(sources, source, plant)
+    }
+}
+
+fn reference_walk<'w, W: Sources<'w>>(
+    sources: &mut W,
+    source: Def,
+    plant: Plant,
+) -> Result<Option<Passed>, Through<W::Stop>> using alloc: Alloc<'_> {
     let first = sources.node(source).map_err(Through::Stop)?;
     let Node::Edges { .. } = first else {
         let Node::Value(v) = first else { unreachable!("matched above") };
         return Ok(v);
     };
-    let mut keys: AVec<'_, ItemKey> = Vec::new_in(alloc.clone());
-    let mut nodes: AVec<'_, Node<'w>> = Vec::new_in(alloc.clone());
+    let mut keys: ScratchVec<'_, ItemKey> = ScratchVec::new_in(alloc);
+    let mut nodes: ScratchVec<'_, Node<'w>> = ScratchVec::new_in(alloc);
     keys.push(source.key);
     nodes.push(first);
     let mut open: Option<W::Stop> = None;
@@ -133,8 +147,8 @@ pub(super) fn reference<'w, W: Sources<'w>>(
         }
         at += 1;
     }
-    let mut vals: AVec<'_, Option<Passed>> = Vec::with_capacity_in(nodes.len(), alloc);
-    vals.extend(nodes.iter().map(|n| match n {
+    let mut vals: ScratchVec<'_, Option<Passed>> = ScratchVec::with_capacity_in(nodes.len(), alloc);
+    vals.extend_from_iter(nodes.iter().map(|n| match n {
         Node::Value(v) => *v,
         Node::Edges { .. } => None,
     }));
@@ -187,9 +201,15 @@ fn vis(tape: &Tape) -> Visibility {
 /// A random glob graph of up to 300 sources (source 0 is asked, and has edges): values,
 /// sources that cannot be read (open or not), and nodes with up to five edges to any source,
 /// so cycles and shared targets are common; visibilities of every form, two crates.
-pub(super) fn draw(tape: &Tape) -> AVec<'static, Spec> {
+pub(super) fn draw(tape: &Tape) -> ScratchVec<'static, Spec> {
+    with alloc = heap() {
+        draw_graph(tape)
+    }
+}
+
+fn draw_graph(tape: &Tape) -> ScratchVec<'static, Spec> using alloc: Alloc<'static> {
     let n = 1 + tape.below(300, "sources") as u32;
-    let mut graph: AVec<'static, Spec> = Vec::new_in(heap());
+    let mut graph: ScratchVec<'static, Spec> = ScratchVec::new_in(alloc);
     for i in 0..n {
         let kind = if i == 0 { 9 } else { tape.below(10, "kind") };
         let spec = match kind {
@@ -205,12 +225,12 @@ pub(super) fn draw(tape: &Tape) -> AVec<'static, Spec> {
             }
             3 => Spec::Halt(if tape.below(8, "closed") == 0 { Halt::Closed } else { Halt::Open }),
             _ => {
-                let mut edges = Vec::new_in(heap());
+                let mut edges = ScratchVec::new_in(alloc);
                 for _ in 0..tape.below(6, "edges") {
                     let to = tape.below(u64::from(n), "edge to") as u32;
                     edges.push(GlobEdge { source: Def::module(item(to)), vis: vis(tape), expansion: 0 });
                 }
-                let mut chain = Vec::new_in(heap());
+                let mut chain = ScratchVec::new_in(alloc);
                 chain.push(item(i));
                 for m in MODULES {
                     if tape.coin("in chain") {
@@ -277,16 +297,22 @@ fn through_in_is_the_old_walk() {
 /// Expected: `test through_scratch::tests::each_edge_is_found_once ... ok`.
 #[test]
 fn each_edge_is_found_once() {
-    const RING: u32 = 40;
+    let ring: u32 = 40;
+    with alloc = heap() {
+        check_ring(ring);
+    }
+}
+
+fn check_ring(ring: u32) using alloc: Alloc<'static> {
     let value = Passed { def: Def::module(item(300_000)), vis: Visibility::Public, state: BindingState::Determined };
-    let mut graph: AVec<'static, Spec> = Vec::new_in(heap());
-    for i in 0..RING {
-        let mut edges = Vec::new_in(heap());
-        edges.push(GlobEdge { source: Def::module(item((i + 1) % RING)), vis: Visibility::Public, expansion: 0 });
-        if i == RING - 1 {
-            edges.push(GlobEdge { source: Def::module(item(RING)), vis: Visibility::Public, expansion: 0 });
+    let mut graph: ScratchVec<'static, Spec> = ScratchVec::new_in(alloc);
+    for i in 0..ring {
+        let mut edges = ScratchVec::new_in(alloc);
+        edges.push(GlobEdge { source: Def::module(item((i + 1) % ring)), vis: Visibility::Public, expansion: 0 });
+        if i == ring - 1 {
+            edges.push(GlobEdge { source: Def::module(item(ring)), vis: Visibility::Public, expansion: 0 });
         }
-        let mut chain = Vec::new_in(heap());
+        let mut chain = ScratchVec::new_in(alloc);
         chain.push(item(i));
         graph.push(Spec::Edges { edges, krate: K1, chain });
     }
@@ -296,5 +322,5 @@ fn each_edge_is_found_once() {
     let got = through_in(&mut Reader::new(&graph), root, &mut scratch);
     assert_eq!(got, Ok(Some(value)), "the value reaches the asked source round the ring");
     assert_eq!(got, reference(&mut Reader::new(&graph), root, heap(), Plant::None), "the same answer as the old walk");
-    assert_eq!(scratch.finds(), u64::from(RING) + 1, "each edge's source is looked up once, not once per round");
+    assert_eq!(scratch.finds(), u64::from(ring) + 1, "each edge's source is looked up once, not once per round");
 }

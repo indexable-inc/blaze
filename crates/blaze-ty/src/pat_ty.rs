@@ -33,6 +33,8 @@ use core::fmt;
 use blaze_int::Cast;
 use blaze_own::{Alloc, Vec};
 
+use crate::guarded::GuardedVec;
+
 use crate::cx::TyCx;
 use crate::ids::{Arg, Def, IntTy, Ty, UintTy};
 
@@ -163,7 +165,7 @@ pub struct IntPatTy<'a> {
     bit_width: u8,
     signed: bool,
     /// Strictly ascending, non-overlapping, non-adjacent inclusive intervals.
-    ranges: Vec<IntInterval, Alloc<'a>>,
+    ranges: GuardedVec<'a, IntInterval>,
 }
 
 impl<'a> IntPatTy<'a> {
@@ -180,7 +182,7 @@ impl<'a> IntPatTy<'a> {
         if raw.is_empty() {
             return Err(PatTyError::EmptyPattern);
         }
-        let mut sorted = Vec::with_capacity_in(raw.len(), alloc);
+        let mut sorted = GuardedVec::with_capacity_in(raw.len(), alloc);
         for &iv in raw {
             if iv.lo > iv.hi {
                 return Err(PatTyError::InvertedRange { lo: iv.lo, hi: iv.hi });
@@ -192,7 +194,7 @@ impl<'a> IntPatTy<'a> {
         }
         sorted.sort_unstable();
 
-        let mut merged: Vec<IntInterval, Alloc<'a>> = Vec::with_capacity_in(sorted.len(), alloc);
+        let mut merged: GuardedVec<'a, IntInterval> = GuardedVec::with_capacity_in(sorted.len(), alloc);
         for iv in sorted.iter().copied() {
             if let Some(last) = merged.last_mut() {
                 if iv.lo <= last.hi.saturating_add(1) {
@@ -330,7 +332,7 @@ impl<'a> IntPatTy<'a> {
     /// Interns this integer pattern type directly into `cx.tys` as a first-class `ty::PAT` node
     /// (`TyKind::Pat(base, ranges)`).
     pub fn intern_into(&self, cx: &mut TyCx<'_>, scratch: Alloc<'_>) -> Ty {
-        let mut args: Vec<Arg, Alloc<'_>> = Vec::with_capacity_in(self.ranges.len() * 2, scratch);
+        let mut args: GuardedVec<'_, Arg> = GuardedVec::with_capacity_in(self.ranges.len() * 2, scratch);
         for r in self.ranges.iter() {
             let lo_bits = u128::from_ne_bytes(r.lo.to_ne_bytes());
             let hi_bits = u128::from_ne_bytes(r.hi.to_ne_bytes());
@@ -594,7 +596,7 @@ pub enum ConstSetWriteKind {
 #[derive(Debug)]
 pub struct ConstSetPatTy<'a, 's> {
     base: Ty,
-    values: Vec<ConstPatMember<'s>, Alloc<'a>>,
+    values: GuardedVec<'a, ConstPatMember<'s>>,
 }
 
 impl<'a, 's> ConstSetPatTy<'a, 's> {
@@ -615,13 +617,13 @@ impl<'a, 's> ConstSetPatTy<'a, 's> {
         if raw.is_empty() {
             return Err(PatTyError::EmptyPattern);
         }
-        let mut sorted = Vec::with_capacity_in(raw.len(), alloc);
+        let mut sorted = GuardedVec::with_capacity_in(raw.len(), alloc);
         for &m in raw {
             sorted.push(m);
         }
         sorted.sort_unstable();
 
-        let mut dedup = Vec::with_capacity_in(sorted.len(), alloc);
+        let mut dedup = GuardedVec::with_capacity_in(sorted.len(), alloc);
         for &m in sorted.iter() {
             if dedup.last().is_some_and(|prev: &ConstPatMember<'s>| prev.bytes == m.bytes) {
                 continue;
@@ -707,7 +709,7 @@ impl<'a, 's> ConstSetPatTy<'a, 's> {
         if self.values.len() == 1 {
             return Ok(None);
         }
-        let mut rem = Vec::with_capacity_in(self.values.len() - 1, alloc);
+        let mut rem = GuardedVec::with_capacity_in(self.values.len() - 1, alloc);
         for (i, &m) in self.values.iter().enumerate() {
             if i != idx {
                 rem.push(m);
@@ -748,7 +750,7 @@ impl<'a, 's> ConstSetPatTy<'a, 's> {
     /// Because `self.values` is canonically sorted and deduplicated, two sets with the same
     /// members in different declaration orders intern to the exact same `Ty` id.
     pub fn intern_into(&self, cx: &mut TyCx<'_>, scratch: Alloc<'_>) -> Ty {
-        let mut args: Vec<Arg, Alloc<'_>> = Vec::with_capacity_in(self.values.len(), scratch);
+        let mut args: GuardedVec<'_, Arg> = GuardedVec::with_capacity_in(self.values.len(), scratch);
         for &m in self.values.iter() {
             args.push(cx.tys.const_value(self.base, m.digest128()).arg());
         }
@@ -1009,7 +1011,7 @@ pub struct SoaColumnField<'s> {
 pub struct SoaColumnLayout<'a, 's> {
     row_ty: Ty,
     shared_len: SymLen,
-    columns: Vec<SoaColumnField<'s>, Alloc<'a>>,
+    columns: GuardedVec<'a, SoaColumnField<'s>>,
 }
 
 impl<'a, 's> SoaColumnLayout<'a, 's> {
@@ -1026,7 +1028,7 @@ impl<'a, 's> SoaColumnLayout<'a, 's> {
         if fields.len() > usize::from(u16::MAX) {
             return Err(SoaLayoutError::TooManyColumns { count: fields.len() });
         }
-        let mut columns = Vec::with_capacity_in(fields.len(), alloc);
+        let mut columns = GuardedVec::with_capacity_in(fields.len(), alloc);
         for (i, &(name, elem_ty)) in fields.iter().enumerate() {
             let Ok(ordinal) = u16::try_from(i) else {
                 return Err(SoaLayoutError::TooManyColumns { count: fields.len() });

@@ -11,7 +11,9 @@
 
 use core::ops::Range;
 
-use blaze_own::{AVec, Alloc, Vec};
+use blaze_own::Alloc;
+use blaze_own::cap::Vec;
+use crate::guarded::{Guarded, guard};
 use parser::SyntaxKind;
 
 use crate::{
@@ -92,16 +94,16 @@ pub(crate) struct Adt<'a> {
     pub(crate) name: usize,
     pub(crate) kind: AdtKind,
     /// One for a struct, none for a union.
-    pub(crate) variants: AVec<'a, Variant>,
+    variants: Guarded<'a, Vec<Variant>>,
     /// The fields of every variant, a variant's together; a union's.
-    pub(crate) fields: AVec<'a, Field>,
-    pub(crate) params: AVec<'a, Param>,
+    fields: Guarded<'a, Vec<Field>>,
+    params: Guarded<'a, Vec<Param>>,
     /// Each `where` predicate, without its comma.
-    pub(crate) predicates: AVec<'a, Range<usize>>,
+    predicates: Guarded<'a, Vec<Range<usize>>>,
     /// Each path type of a field's type with two segments or more whose first is a type
     /// parameter (`T::Assoc`, `T::A::B`): what rustc's derives bound by the trait too
     /// (rustc_builtin_macros `find_type_parameters`), in preorder.
-    pub(crate) assoc: AVec<'a, Range<usize>>,
+    assoc: Guarded<'a, Vec<Range<usize>>>,
     /// `#[repr(packed)]` (`packed(N)` too) or `#[blaze::bits]`: the fields may have no
     /// address of their own, so they are copied out to be used.
     pub(crate) packed: bool,
@@ -110,6 +112,26 @@ pub(crate) struct Adt<'a> {
 }
 
 impl Adt<'_> {
+    pub(crate) fn variants(&self) -> &[Variant] {
+        &self.variants.0
+    }
+
+    pub(crate) fn fields(&self) -> &[Field] {
+        &self.fields.0
+    }
+
+    pub(crate) fn params(&self) -> &[Param] {
+        &self.params.0
+    }
+
+    pub(crate) fn predicates(&self) -> &[Range<usize>] {
+        &self.predicates.0
+    }
+
+    pub(crate) fn assoc(&self) -> &[Range<usize>] {
+        &self.assoc.0
+    }
+
     pub(crate) fn is_enum(&self) -> bool {
         matches!(self.kind, AdtKind::Enum { .. })
     }
@@ -119,7 +141,7 @@ impl Adt<'_> {
     }
 
     pub(crate) fn is_empty_enum(&self) -> bool {
-        self.is_enum() && self.variants.is_empty()
+        self.is_enum() && self.variants().is_empty()
     }
 }
 
@@ -149,6 +171,12 @@ impl NotAnAdt {
 
 /// Reads the derive's item, `stream`, in `alloc`.
 pub(crate) fn read<'a>(stream: &TokenStream<'_>, alloc: Alloc<'a>) -> Result<Adt<'a>, NotAnAdt> {
+    with alloc = alloc {
+        read_in(stream)
+    }
+}
+
+fn read_in<'a>(stream: &TokenStream<'_>) -> Result<Adt<'a>, NotAnAdt> using alloc: Alloc<'a> {
     let tree = crate::extent::item(stream, alloc).map_err(NotAnAdt::Syntax)?;
     let r = Reader { stream, tree: &tree };
     let root = 0;
@@ -162,47 +190,47 @@ pub(crate) fn read<'a>(stream: &TokenStream<'_>, alloc: Alloc<'a>) -> Result<Adt
     let mut adt = Adt {
         name,
         kind,
-        variants: Vec::new_in(alloc),
-        fields: Vec::new_in(alloc),
-        params: Vec::new_in(alloc),
-        predicates: Vec::new_in(alloc),
-        assoc: Vec::new_in(alloc),
+        variants: guard(Vec::new(), alloc),
+        fields: guard(Vec::new(), alloc),
+        params: guard(Vec::new(), alloc),
+        predicates: guard(Vec::new(), alloc),
+        assoc: guard(Vec::new(), alloc),
         packed: tree.children(root).filter(|&c| tree.kind(c) == SyntaxKind::ATTR).any(|attr| r.is_packed(attr)),
         immovable: tree.children(root).filter(|&c| tree.kind(c) == SyntaxKind::ATTR).any(|attr| r.is_blaze_attr(attr, "immovable")),
     };
     if let Some(list) = tree.child(root, SyntaxKind::GENERIC_PARAM_LIST) {
         for param in tree.children(list) {
             if let Some(param) = r.param(param)? {
-                adt.params.push(param);
+                adt.params.0.push(param);
             }
         }
     }
     for clause in tree.children(root).filter(|&c| tree.kind(c) == SyntaxKind::WHERE_CLAUSE) {
         for predicate in tree.children(clause).filter(|&c| tree.kind(c) == SyntaxKind::WHERE_PRED) {
-            adt.predicates.push(tree.range(predicate));
+            adt.predicates.0.push(tree.range(predicate));
         }
     }
     match kind {
         AdtKind::Struct => {
-            let fields = r.fields(root, &mut adt.fields, &adt.params, &mut adt.assoc)?;
-            adt.variants.push(Variant { name, kind: fields, fields: 0..adt.fields.len() });
+            let fields = r.fields(root, &mut adt.fields.0, &adt.params.0, &mut adt.assoc.0)?;
+            adt.variants.0.push(Variant { name, kind: fields, fields: 0..adt.fields.0.len() });
         }
         AdtKind::Union => {
-            r.fields(root, &mut adt.fields, &adt.params, &mut adt.assoc)?;
+            r.fields(root, &mut adt.fields.0, &adt.params.0, &mut adt.assoc.0)?;
         }
         AdtKind::Enum { .. } => {
             let list = tree.child(root, SyntaxKind::VARIANT_LIST).ok_or(NotAnAdt::Malformed)?;
             for variant in tree.children(list).filter(|&c| tree.kind(c) == SyntaxKind::VARIANT) {
                 let name = tree.token(tree.child(variant, SyntaxKind::NAME).ok_or(NotAnAdt::NoName)?);
-                let start = adt.fields.len();
-                let fields = r.fields(variant, &mut adt.fields, &adt.params, &mut adt.assoc)?;
+                let start = adt.fields.0.len();
+                let fields = r.fields(variant, &mut adt.fields.0, &adt.params.0, &mut adt.assoc.0)?;
                 if r.is_default(variant)
                     && let AdtKind::Enum { default_variant } = &mut adt.kind
                     && default_variant.is_none()
                 {
-                    *default_variant = Some(adt.variants.len());
+                    *default_variant = Some(adt.variants.0.len());
                 }
-                adt.variants.push(Variant { name, kind: fields, fields: start..adt.fields.len() });
+                adt.variants.0.push(Variant { name, kind: fields, fields: start..adt.fields.0.len() });
             }
         }
     }
@@ -234,10 +262,10 @@ impl Reader<'_, '_> {
     fn fields(
         &self,
         owner: usize,
-        fields: &mut AVec<'_, Field>,
+        fields: &mut Vec<Field>,
         params: &[Param],
-        assoc: &mut AVec<'_, Range<usize>>,
-    ) -> Result<FieldsKind, NotAnAdt> {
+        assoc: &mut Vec<Range<usize>>,
+    ) -> Result<FieldsKind, NotAnAdt> using alloc: Alloc<'_> {
         let t = self.tree;
         let (list, kind) = match (t.child(owner, SyntaxKind::RECORD_FIELD_LIST), t.child(owner, SyntaxKind::TUPLE_FIELD_LIST)) {
             (Some(list), _) => (list, FieldsKind::Record),
@@ -324,7 +352,7 @@ impl Reader<'_, '_> {
     /// Each path type of the fields' types that rustc's `find_type_parameters` bounds (its
     /// `visit_ty`): two segments or more, the first a type parameter's name written alone (not
     /// `::T`, not `<T as Tr>`), not a trait of a bound and not the trait of a qualified path.
-    fn assoc_types(&self, ty: usize, params: &[Param], assoc: &mut AVec<'_, Range<usize>>) {
+    fn assoc_types(&self, ty: usize, params: &[Param], assoc: &mut Vec<Range<usize>>) using alloc: Alloc<'_> {
         let t = self.tree;
         let is_type_param = |at: usize| {
             params.iter().any(|p| matches!(p.kind, ParamKind::Type { .. }) && self.stream.text_at(p.name.start) == self.stream.text_at(at))

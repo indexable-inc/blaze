@@ -34,6 +34,8 @@
 
 use blaze_id::{ContentId, CrateItemKey, ItemKey};
 use blaze_own::{AVec, Alloc};
+use blaze_own::cap::Vec;
+use crate::guarded::{Guarded, guard};
 
 use crate::error::LexError;
 use crate::{DefSite, Edition, TokenOrigin, TokenStream, Transparency};
@@ -349,25 +351,41 @@ fn place32(at: usize) -> Result<u32, ColumnError> {
 }
 
 /// The column, as its writer builds it.
-#[derive(Clone, Debug)]
 pub struct OriginColumn<'a> {
-    rows: AVec<'a, OriginRow>,
+    rows: Guarded<'a, Vec<OriginRow>>,
+}
+
+impl Clone for OriginColumn<'_> {
+    fn clone(&self) -> Self {
+        let alloc = self.rows.1;
+        with alloc = alloc {
+            Self { rows: guard(Vec::from_slice(self.rows()), alloc) }
+        }
+    }
+}
+
+impl core::fmt::Debug for OriginColumn<'_> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("OriginColumn").field("rows", &self.rows()).finish()
+    }
 }
 
 impl<'a> OriginColumn<'a> {
     pub fn new_in(alloc: Alloc<'a>) -> OriginColumn<'a> {
-        OriginColumn { rows: AVec::new_in(alloc) }
+        OriginColumn { rows: guard(Vec::new(), alloc) }
     }
 
     /// Adds the next token's row: `start..end` in the text, at or after the last row's end (so
     /// a nonempty place is never kept twice).
     pub fn push(&mut self, start: usize, end: usize, origin: TextOrigin, mark: Option<TextMark>) -> Result<(), ColumnError> {
         let (start, end) = (place32(start)?, place32(end)?);
-        let (previous_start, previous_end) = self.rows.last().map_or((0, 0), |r| (r.start, r.end));
+        let (previous_start, previous_end) = self.rows().last().map_or((0, 0), |r| (r.start, r.end));
         if start < previous_end || end < start {
-            return Err(ColumnError::Unsorted { row: place32(self.rows.len())?, start, end, previous_start, previous_end });
+            return Err(ColumnError::Unsorted { row: place32(self.rows().len())?, start, end, previous_start, previous_end });
         }
-        self.rows.push(OriginRow { start, end, origin, mark });
+        with alloc = self.rows.1 {
+            self.rows.0.push(OriginRow { start, end, origin, mark });
+        }
         Ok(())
     }
 
@@ -401,23 +419,37 @@ impl<'a> OriginColumn<'a> {
     }
 
     pub fn rows(&self) -> &[OriginRow] {
-        &self.rows
+        &self.rows.0
     }
 
     /// The column's bytes ([`OriginsRef::open`] reads them), appended to `out`. The mark table is
-    /// built in `out`'s allocator, sorted by bytes, each once.
+    /// built in this column's allocator, sorted by bytes, each once.
     pub fn write(&self, out: &mut AVec<'_, u8>) -> Result<(), ColumnError> {
-        let alloc = self.rows.allocator().clone();
-        let mut marks: AVec<'_, [u8; MARK]> = AVec::new_in(alloc);
-        marks.extend(self.rows.iter().filter_map(|r| r.mark.map(TextMark::to_bytes)));
+        with alloc = self.rows.1 {
+            self.write_in(out)
+        }
+    }
+
+    fn write_in(&self, out: &mut AVec<'_, u8>) -> Result<(), ColumnError> using alloc: Alloc<'_> {
+        let mut storage = guard(Vec::new(), alloc);
+        let marks = &mut storage.0;
+        marks.extend_from_iter(self.rows().iter().filter_map(|r| r.mark.map(TextMark::to_bytes)));
         marks.sort_unstable();
-        marks.dedup();
-        out.extend_from_slice(&place32(self.rows.len())?.to_le_bytes());
+        let mut unique = 0;
+        for at in 0..marks.len() {
+            if unique == 0 || marks[at] != marks[unique - 1] {
+                let mark = marks[at];
+                marks[unique] = mark;
+                unique += 1;
+            }
+        }
+        marks.truncate(unique);
+        out.extend_from_slice(&place32(self.rows().len())?.to_le_bytes());
         out.extend_from_slice(&place32(marks.len())?.to_le_bytes());
         for mark in marks.iter() {
             out.extend_from_slice(mark);
         }
-        for row in self.rows.iter() {
+        for row in self.rows() {
             let (tag, value) = row.origin.tag();
             let index = match row.mark {
                 // Every row's mark was put in the table above: a miss is this writer's bug, named.
@@ -625,10 +657,10 @@ pub fn input_places<'a>(input: &str, shape: InputShape, edition: Edition, alloc:
         }
         InputShape::Inside => {
             // As `lex_inside`: the text in parentheses, the two of them dropped.
-            let mut group = blaze_own::AString::new_in(alloc);
-            group.push('(');
+            let mut group = crate::literal::Buf::new_in(alloc);
+            group.push_char('(');
             group.push_str(input);
-            group.push(')');
+            group.push_char(')');
             let mut all: AVec<'a, (u32, u32)> = AVec::new_in(alloc);
             crate::tokens::lex_placed(group.as_str(), edition, alloc, Some(&mut all))?;
             // The two parentheses are always tokens: fewer is a text the lexer refused.

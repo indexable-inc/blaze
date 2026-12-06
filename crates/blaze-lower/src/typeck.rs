@@ -15,7 +15,7 @@
 //! Types are the caller's ([`Types`]): a written type becomes a portable one only by
 //! resolving its paths, which is blaze-scope's work, not this crate's.
 
-use blaze_own::{AVec, Alloc, Vec};
+use blaze_own::{AVec, Alloc, LinearGuard, Vec, cap};
 use blaze_typeck as tc;
 use blaze_typeck::{CheckError, ItemKey, Name, PTy, PTys, PortableTys};
 
@@ -1261,10 +1261,14 @@ impl Conv<'_, '_, '_, '_, '_> {
     /// does in Rust (lifetimes may be written without the types after them). The path
     /// segment or method scope places each written constant in its enclosing block.
     fn type_args(&mut self, l: List, r: BodyRange, on: ArgList) -> Result<(List, bool), Refused> {
+        with alloc = *self.out.type_lists.allocator() { self.type_args_in(l, r, on) }
+    }
+
+    fn type_args_in(&mut self, l: List, r: BodyRange, on: ArgList) -> Result<(List, bool), Refused> using alloc: Alloc<'_> {
         let rows = self.v.rows(l)?;
-        let mut at: AVec<'_, PTy> = Vec::new_in(*self.out.type_lists.allocator());
+        let mut at = LinearGuard::new(cap::Vec::new(), move |v: cap::Vec<PTy>| with alloc = alloc { v.free() });
         // Where each argument in `at` is written (BodyView::type_list_ranges), index for index.
-        let mut ranges: AVec<'_, tc::Range> = Vec::new_in(*self.out.type_list_ranges.allocator());
+        let mut ranges = LinearGuard::new(cap::Vec::new(), move |v: cap::Vec<tc::Range>| with alloc = alloc { v.free() });
         for &n in rows {
             // The argument's place among the segment's type and const arguments: `at` holds
             // exactly those made before it.
@@ -1360,6 +1364,10 @@ impl Conv<'_, '_, '_, '_, '_> {
     /// A body path; `anchors` admits a qualified path (`<T as Tr>::x`, `<T>::x`), which names a
     /// value only. `ns` is the namespace its site resolves it in ([`PathNs`]).
     fn path(&mut self, p: PathIdx, anchors: bool, ns: PathNs) -> Result<PathIdx, Refused> {
+        with alloc = *self.out.segments.allocator() { self.path_in(p, anchors, ns) }
+    }
+
+    fn path_in(&mut self, p: PathIdx, anchors: bool, ns: PathNs) -> Result<PathIdx, Refused> using alloc: Alloc<'_> {
         let r = self.v.path_range(p)?;
         let path = self.v.path(p)?;
         if let Some(l) = path.lang {
@@ -1371,12 +1379,12 @@ impl Conv<'_, '_, '_, '_, '_> {
             return Ok(at);
         }
         let Some(scope) = path.scope else { return self.refuse("a path with no scope", r) };
-        let mut segs: AVec<'_, tc::Segment> = Vec::new_in(*self.out.segments.allocator());
+        let mut segs = LinearGuard::new(cap::Vec::new(), move |v: cap::Vec<tc::Segment>| with alloc = alloc { v.free() });
         // `::x` (the Reference, "Paths": a global path) starts at the root rustc names
         // `{{root}}`: the crate root in edition 2015, the extern prelude from 2018. The world's
         // resolution reads it as its first segment, as it reads `crate` and `super`.
         // Where each of `segs` is written (BodyView::segment_ranges); `{{root}}` is no text.
-        let mut seg_ranges: AVec<'_, tc::Range> = Vec::new_in(*self.out.segment_ranges.allocator());
+        let mut seg_ranges = LinearGuard::new(cap::Vec::new(), move |v: cap::Vec<tc::Range>| with alloc = alloc { v.free() });
         if path.absolute {
             segs.push(tc::Segment { name: Name::of("{{root}}"), generic_args: List::EMPTY, has_args: false });
             seg_ranges.push(tc::Range::default());
@@ -1417,15 +1425,15 @@ impl Conv<'_, '_, '_, '_, '_> {
         // type's arguments ([`Types::alias_args`]: the alias expanded at the path).
         if anchor.is_none() {
             let lead = segs.len() - rest.len();
-            let mut expanded: AVec<'_, PTy> = Vec::new_in(*self.out.type_lists.allocator());
+            let mut expanded = LinearGuard::new(cap::Vec::new(), move |v: cap::Vec<PTy>| with alloc = alloc { v.free() });
             let named = {
-                let mut written: AVec<'_, &[PTy]> = Vec::new_in(*self.out.type_lists.allocator());
+                let mut written = LinearGuard::new(cap::Vec::new(), move |v: cap::Vec<&[PTy]>| with alloc = alloc { v.free() });
                 for s in &segs[lead..] {
                     let (from, to) = (s.generic_args.start as usize, s.generic_args.start as usize + s.generic_args.len as usize);
                     let Some(args) = self.out.type_lists.get(from..to) else { return self.refuse("a segment's arguments past the body's lists", r) };
                     written.push(args);
                 }
-                self.types.alias_args(self.v, p, ns, &written, self.tys, &mut |t| expanded.push(t))?
+                self.types.alias_args(self.v, p, ns, &written, self.tys, &mut |t| with alloc = alloc { expanded.push(t) })?
             };
             if let Some(i) = named {
                 let Some(seg) = segs.get_mut(lead + i as usize) else { return self.refuse("a type alias's segment past its path", r) };
@@ -1450,13 +1458,17 @@ impl Conv<'_, '_, '_, '_, '_> {
 
     /// The trait of a path anchor, `Tr` of `<T as Tr>::x`, as a path with no anchor of its own.
     fn trait_path(&mut self, p: PathIdx, scope: ScopeId) -> Result<PathIdx, Refused> {
+        with alloc = *self.out.segments.allocator() { self.trait_path_in(p, scope) }
+    }
+
+    fn trait_path_in(&mut self, p: PathIdx, scope: ScopeId) -> Result<PathIdx, Refused> using alloc: Alloc<'_> {
         let r = self.v.path_range(p)?;
         let path = self.v.path(p)?;
         if path.lang.is_some() {
             return self.refuse("a lang item's path as an anchor's trait", r);
         }
-        let mut segs: AVec<'_, tc::Segment> = Vec::new_in(*self.out.segments.allocator());
-        let mut seg_ranges: AVec<'_, tc::Range> = Vec::new_in(*self.out.segment_ranges.allocator());
+        let mut segs = LinearGuard::new(cap::Vec::new(), move |v: cap::Vec<tc::Segment>| with alloc = alloc { v.free() });
+        let mut seg_ranges = LinearGuard::new(cap::Vec::new(), move |v: cap::Vec<tc::Range>| with alloc = alloc { v.free() });
         if path.absolute {
             segs.push(tc::Segment { name: Name::of("{{root}}"), generic_args: List::EMPTY, has_args: false });
             seg_ranges.push(tc::Range::default());
@@ -1485,9 +1497,9 @@ impl Conv<'_, '_, '_, '_, '_> {
         p: PathIdx,
         rows: &[Node],
         r: BodyRange,
-        segs: &mut AVec<'_, tc::Segment>,
-        ranges: &mut AVec<'_, tc::Range>,
-    ) -> Result<(), Refused> {
+        segs: &mut cap::Vec<tc::Segment>,
+        ranges: &mut cap::Vec<tc::Range>,
+    ) -> Result<(), Refused> using alloc: Alloc<'_> {
         // Each row's index among ALL of `p`'s segment rows ([`ArgAt::segment`]): `rows` is a
         // suffix of them.
         let all = self.v.segments(self.v.path(p)?)?.len();

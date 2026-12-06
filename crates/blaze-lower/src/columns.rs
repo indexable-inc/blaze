@@ -6,7 +6,7 @@ use core::mem::offset_of;
 
 use blaze_format_core::{FormatError, Own, Record, Slice, Writer, WriterOpts, open_as};
 use blaze_ids::ContentId;
-use blaze_own::{AVec, Alloc, Vec};
+use blaze_own::{AVec, Alloc, DropWith, LinearGuard, cap};
 use blaze_surface::Range;
 
 use crate::form::*;
@@ -139,65 +139,108 @@ blaze_format_core::record! {
 
 /// The columns while they are written: plain vectors in the lowering's allocator.
 pub struct Columns<'a> {
-    pub(crate) exprs: AVec<'a, Node>,
-    pub(crate) expr_ranges: AVec<'a, Range>,
-    pub(crate) pats: AVec<'a, Node>,
-    pub(crate) pat_ranges: AVec<'a, Range>,
-    pub(crate) stmts: AVec<'a, Node>,
-    pub(crate) types: AVec<'a, Node>,
-    pub(crate) type_ranges: AVec<'a, Range>,
-    pub(crate) paths: AVec<'a, Node>,
-    pub(crate) path_ranges: AVec<'a, Range>,
-    pub(crate) rows: AVec<'a, Node>,
-    pub(crate) row_ranges: AVec<'a, Range>,
-    pub(crate) ids: AVec<'a, u32>,
-    pub(crate) names: AVec<'a, u64>,
-    pub(crate) name_ranges: AVec<'a, Range>,
-    pub(crate) scopes: AVec<'a, Node>,
-    pub(crate) consts: AVec<'a, Range>,
-    pub(crate) unhandled: AVec<'a, Node>,
-    pub(crate) diags: AVec<'a, Node>,
-    pub(crate) value_reads: AVec<'a, Node>,
-    pub(crate) cfg: AVec<'a, Node>,
-    pub(crate) expanded: AVec<'a, u8>,
-    pub(crate) expansion_calls: AVec<'a, Range>,
-    pub(crate) expansion_keys: AVec<'a, ContentId>,
-    pub(crate) expansion_starts: AVec<'a, u32>,
-    pub(crate) mark_starts: AVec<'a, u32>,
-    pub(crate) mark_bytes: AVec<'a, u8>,
+    pub(crate) buffers: LinearGuard<(ColumnBuffers, Alloc<'a>), fn((ColumnBuffers, Alloc<'a>))>,
     pub(crate) langs: u64,
     pub(crate) head: Head,
 }
 
+pub(crate) struct ColumnBuffers {
+    pub(crate) exprs: cap::Vec<Node>,
+    pub(crate) expr_ranges: cap::Vec<Range>,
+    pub(crate) pats: cap::Vec<Node>,
+    pub(crate) pat_ranges: cap::Vec<Range>,
+    pub(crate) stmts: cap::Vec<Node>,
+    pub(crate) types: cap::Vec<Node>,
+    pub(crate) type_ranges: cap::Vec<Range>,
+    pub(crate) paths: cap::Vec<Node>,
+    pub(crate) path_ranges: cap::Vec<Range>,
+    pub(crate) rows: cap::Vec<Node>,
+    pub(crate) row_ranges: cap::Vec<Range>,
+    pub(crate) ids: cap::Vec<u32>,
+    pub(crate) names: cap::Vec<u64>,
+    pub(crate) name_ranges: cap::Vec<Range>,
+    pub(crate) scopes: cap::Vec<Node>,
+    pub(crate) consts: cap::Vec<Range>,
+    pub(crate) unhandled: cap::Vec<Node>,
+    pub(crate) diags: cap::Vec<Node>,
+    pub(crate) value_reads: cap::Vec<Node>,
+    pub(crate) cfg: cap::Vec<Node>,
+    pub(crate) expanded: cap::Vec<u8>,
+    pub(crate) expansion_calls: cap::Vec<Range>,
+    pub(crate) expansion_keys: cap::Vec<ContentId>,
+    pub(crate) expansion_starts: cap::Vec<u32>,
+    pub(crate) mark_starts: cap::Vec<u32>,
+    pub(crate) mark_bytes: cap::Vec<u8>,
+}
+
+impl ColumnBuffers {
+    fn release((buffers, alloc): (Self, Alloc<'_>)) {
+        let Self {
+            exprs, expr_ranges, pats, pat_ranges, stmts, types, type_ranges, paths, path_ranges,
+            rows, row_ranges, ids, names, name_ranges, scopes, consts, unhandled, diags, value_reads,
+            cfg, expanded, expansion_calls, expansion_keys, expansion_starts, mark_starts, mark_bytes,
+        } = buffers;
+        exprs.drop_with(alloc);
+        expr_ranges.drop_with(alloc);
+        pats.drop_with(alloc);
+        pat_ranges.drop_with(alloc);
+        stmts.drop_with(alloc);
+        types.drop_with(alloc);
+        type_ranges.drop_with(alloc);
+        paths.drop_with(alloc);
+        path_ranges.drop_with(alloc);
+        rows.drop_with(alloc);
+        row_ranges.drop_with(alloc);
+        ids.drop_with(alloc);
+        names.drop_with(alloc);
+        name_ranges.drop_with(alloc);
+        scopes.drop_with(alloc);
+        consts.drop_with(alloc);
+        unhandled.drop_with(alloc);
+        diags.drop_with(alloc);
+        value_reads.drop_with(alloc);
+        cfg.drop_with(alloc);
+        expanded.drop_with(alloc);
+        expansion_calls.drop_with(alloc);
+        expansion_keys.drop_with(alloc);
+        expansion_starts.drop_with(alloc);
+        mark_starts.drop_with(alloc);
+        mark_bytes.drop_with(alloc);
+    }
+}
+
 impl<'a> Columns<'a> {
     pub(crate) fn new_in(alloc: Alloc<'a>) -> Columns<'a> {
+        let buffers = ColumnBuffers {
+            exprs: cap::Vec::new(),
+            expr_ranges: cap::Vec::new(),
+            pats: cap::Vec::new(),
+            pat_ranges: cap::Vec::new(),
+            stmts: cap::Vec::new(),
+            types: cap::Vec::new(),
+            type_ranges: cap::Vec::new(),
+            paths: cap::Vec::new(),
+            path_ranges: cap::Vec::new(),
+            rows: cap::Vec::new(),
+            row_ranges: cap::Vec::new(),
+            ids: cap::Vec::new(),
+            names: cap::Vec::new(),
+            name_ranges: cap::Vec::new(),
+            scopes: cap::Vec::new(),
+            consts: cap::Vec::new(),
+            unhandled: cap::Vec::new(),
+            diags: cap::Vec::new(),
+            value_reads: cap::Vec::new(),
+            cfg: cap::Vec::new(),
+            expanded: cap::Vec::new(),
+            expansion_calls: cap::Vec::new(),
+            expansion_keys: cap::Vec::new(),
+            expansion_starts: cap::Vec::new(),
+            mark_starts: cap::Vec::new(),
+            mark_bytes: cap::Vec::new(),
+        };
         Columns {
-            exprs: Vec::new_in(alloc),
-            expr_ranges: Vec::new_in(alloc),
-            pats: Vec::new_in(alloc),
-            pat_ranges: Vec::new_in(alloc),
-            stmts: Vec::new_in(alloc),
-            types: Vec::new_in(alloc),
-            type_ranges: Vec::new_in(alloc),
-            paths: Vec::new_in(alloc),
-            path_ranges: Vec::new_in(alloc),
-            rows: Vec::new_in(alloc),
-            row_ranges: Vec::new_in(alloc),
-            ids: Vec::new_in(alloc),
-            names: Vec::new_in(alloc),
-            name_ranges: Vec::new_in(alloc),
-            scopes: Vec::new_in(alloc),
-            consts: Vec::new_in(alloc),
-            unhandled: Vec::new_in(alloc),
-            diags: Vec::new_in(alloc),
-            value_reads: Vec::new_in(alloc),
-            cfg: Vec::new_in(alloc),
-            expanded: Vec::new_in(alloc),
-            expansion_calls: Vec::new_in(alloc),
-            expansion_keys: Vec::new_in(alloc),
-            expansion_starts: Vec::new_in(alloc),
-            mark_starts: Vec::new_in(alloc),
-            mark_bytes: Vec::new_in(alloc),
+            buffers: LinearGuard::new((buffers, alloc), ColumnBuffers::release as fn(_)),
             langs: 0,
             head: [NONE; HEAD_WORDS],
         }
@@ -208,33 +251,33 @@ impl<'a> Columns<'a> {
     pub(crate) fn view<'s>(&'s self, item: &'s str) -> View<'s> {
         View {
             item,
-            lens: Lens::of(item.len(), self.expanded.len()),
-            expansion_starts: &self.expansion_starts,
-            exprs: &self.exprs,
-            expr_ranges: &self.expr_ranges,
-            pats: &self.pats,
-            pat_ranges: &self.pat_ranges,
-            stmts: &self.stmts,
-            types: &self.types,
-            type_ranges: &self.type_ranges,
-            paths: &self.paths,
-            path_ranges: &self.path_ranges,
-            rows: &self.rows,
-            row_ranges: &self.row_ranges,
-            ids: &self.ids,
-            names: &self.names,
-            name_ranges: &self.name_ranges,
-            scopes: &self.scopes,
-            consts: &self.consts,
-            unhandled: &self.unhandled,
-            diags: &self.diags,
-            value_reads: &self.value_reads,
-            cfg: &self.cfg,
-            expanded: &self.expanded,
-            expansion_calls: &self.expansion_calls,
-            expansion_keys: &self.expansion_keys,
-            mark_starts: &self.mark_starts,
-            mark_bytes: &self.mark_bytes,
+            lens: Lens::of(item.len(), self.buffers.0.expanded.len()),
+            expansion_starts: &self.buffers.0.expansion_starts,
+            exprs: &self.buffers.0.exprs,
+            expr_ranges: &self.buffers.0.expr_ranges,
+            pats: &self.buffers.0.pats,
+            pat_ranges: &self.buffers.0.pat_ranges,
+            stmts: &self.buffers.0.stmts,
+            types: &self.buffers.0.types,
+            type_ranges: &self.buffers.0.type_ranges,
+            paths: &self.buffers.0.paths,
+            path_ranges: &self.buffers.0.path_ranges,
+            rows: &self.buffers.0.rows,
+            row_ranges: &self.buffers.0.row_ranges,
+            ids: &self.buffers.0.ids,
+            names: &self.buffers.0.names,
+            name_ranges: &self.buffers.0.name_ranges,
+            scopes: &self.buffers.0.scopes,
+            consts: &self.buffers.0.consts,
+            unhandled: &self.buffers.0.unhandled,
+            diags: &self.buffers.0.diags,
+            value_reads: &self.buffers.0.value_reads,
+            cfg: &self.buffers.0.cfg,
+            expanded: &self.buffers.0.expanded,
+            expansion_calls: &self.buffers.0.expansion_calls,
+            expansion_keys: &self.buffers.0.expansion_keys,
+            mark_starts: &self.buffers.0.mark_starts,
+            mark_bytes: &self.buffers.0.mark_bytes,
             langs: self.langs,
             head: self.head,
         }
@@ -242,32 +285,32 @@ impl<'a> Columns<'a> {
 
     pub(crate) fn to_record<'b>(&self, alloc: Alloc<'b>) -> blaze_own::Vec<u8, Alloc<'b>> {
         let mut out = Writer::new(WriterOpts { schema: <LoweredRoot as Record>::SCHEMA, alloc: Own(alloc), capacity: None });
-        let exprs = Column::push(&mut out, &self.exprs);
-        let expr_ranges = Column::push(&mut out, &self.expr_ranges);
-        let pats = Column::push(&mut out, &self.pats);
-        let pat_ranges = Column::push(&mut out, &self.pat_ranges);
-        let stmts = Column::push(&mut out, &self.stmts);
-        let types = Column::push(&mut out, &self.types);
-        let type_ranges = Column::push(&mut out, &self.type_ranges);
-        let paths = Column::push(&mut out, &self.paths);
-        let path_ranges = Column::push(&mut out, &self.path_ranges);
-        let rows = Column::push(&mut out, &self.rows);
-        let row_ranges = Column::push(&mut out, &self.row_ranges);
-        let ids = Column::push(&mut out, &self.ids);
-        let names = Column::push(&mut out, &self.names);
-        let name_ranges = Column::push(&mut out, &self.name_ranges);
-        let scopes = Column::push(&mut out, &self.scopes);
-        let consts = Column::push(&mut out, &self.consts);
-        let unhandled = Column::push(&mut out, &self.unhandled);
-        let diags = Column::push(&mut out, &self.diags);
-        let value_reads = Column::push(&mut out, &self.value_reads);
-        let cfg = Column::push(&mut out, &self.cfg);
-        let expanded = Column::push(&mut out, &self.expanded);
-        let expansion_calls = Column::push(&mut out, &self.expansion_calls);
-        let expansion_keys = Column::push(&mut out, &self.expansion_keys);
-        let expansion_starts = Column::push(&mut out, &self.expansion_starts);
-        let mark_starts = Column::push(&mut out, &self.mark_starts);
-        let mark_bytes = Column::push(&mut out, &self.mark_bytes);
+        let exprs = Column::push(&mut out, &self.buffers.0.exprs);
+        let expr_ranges = Column::push(&mut out, &self.buffers.0.expr_ranges);
+        let pats = Column::push(&mut out, &self.buffers.0.pats);
+        let pat_ranges = Column::push(&mut out, &self.buffers.0.pat_ranges);
+        let stmts = Column::push(&mut out, &self.buffers.0.stmts);
+        let types = Column::push(&mut out, &self.buffers.0.types);
+        let type_ranges = Column::push(&mut out, &self.buffers.0.type_ranges);
+        let paths = Column::push(&mut out, &self.buffers.0.paths);
+        let path_ranges = Column::push(&mut out, &self.buffers.0.path_ranges);
+        let rows = Column::push(&mut out, &self.buffers.0.rows);
+        let row_ranges = Column::push(&mut out, &self.buffers.0.row_ranges);
+        let ids = Column::push(&mut out, &self.buffers.0.ids);
+        let names = Column::push(&mut out, &self.buffers.0.names);
+        let name_ranges = Column::push(&mut out, &self.buffers.0.name_ranges);
+        let scopes = Column::push(&mut out, &self.buffers.0.scopes);
+        let consts = Column::push(&mut out, &self.buffers.0.consts);
+        let unhandled = Column::push(&mut out, &self.buffers.0.unhandled);
+        let diags = Column::push(&mut out, &self.buffers.0.diags);
+        let value_reads = Column::push(&mut out, &self.buffers.0.value_reads);
+        let cfg = Column::push(&mut out, &self.buffers.0.cfg);
+        let expanded = Column::push(&mut out, &self.buffers.0.expanded);
+        let expansion_calls = Column::push(&mut out, &self.buffers.0.expansion_calls);
+        let expansion_keys = Column::push(&mut out, &self.buffers.0.expansion_keys);
+        let expansion_starts = Column::push(&mut out, &self.buffers.0.expansion_starts);
+        let mark_starts = Column::push(&mut out, &self.buffers.0.mark_starts);
+        let mark_bytes = Column::push(&mut out, &self.buffers.0.mark_bytes);
         let at = out.next::<LoweredRoot>();
         let root = LoweredRoot {
             langs: self.langs,

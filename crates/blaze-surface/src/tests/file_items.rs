@@ -2,7 +2,9 @@
 //! attribute for attribute, its children walk the tree the parents say, and an entry whose
 //! parent, descendants or ranges are not where they are said to be is refused.
 
-use std::alloc::Global;
+use blaze_own::Alloc;
+
+use crate::scratch::{ScratchString, ScratchVec, scratch_string};
 
 use blaze_format::Aligned;
 use blaze_id::ContentId;
@@ -83,14 +85,14 @@ fn whole_chars(attr: Attr, text: &str, base: u32, len: u32) -> Attr {
 }
 
 /// The text each cfg attribute of `span` keeps, as `drawn` wrote it from `base`.
-fn cfg_texts<'t>(drawn: &'t Drawn, span: AttrSpan, base: u32) -> Vec<(AttrKind, &'t str), Global> {
-    let mut texts = Vec::new_in(Global);
-    for attr in drawn.attrs[span.to_usize()].iter() {
+fn cfg_texts<'t>(drawn: &'t Drawn, span: AttrSpan, base: u32) -> impl Iterator<Item = (AttrKind, &'t str)> {
+    drawn.attrs[span.to_usize()].iter().filter_map(move |attr| {
         if matches!(attr.kind, AttrKind::Cfg | AttrKind::CfgAttr) {
-            texts.push((attr.kind, attr.range.shifted(base).of(&drawn.text)));
+            Some((attr.kind, attr.range.shifted(base).of(drawn.text.0.as_str())))
+        } else {
+            None
         }
-    }
-    texts
+    })
 }
 
 fn id(tape: &Tape, label: &'static str) -> ContentId {
@@ -100,39 +102,45 @@ fn id(tape: &Tape, label: &'static str) -> ContentId {
 /// One file's entries, drawn: a tree in preorder (each entry's descendants follow it, up to its
 /// `end`), each entry's text its name then filler, and attributes and errors beside them.
 struct Drawn {
-    text: String,
-    items: Vec<Item, Global>,
-    attrs: Vec<Attr, Global>,
+    text: ScratchString<'static>,
+    items: ScratchVec<'static, Item>,
+    attrs: ScratchVec<'static, Attr>,
     file_attrs: AttrSpan,
-    errors: Vec<SyntaxError, Global>,
-    messages: Vec<u8, Global>,
+    errors: ScratchVec<'static, SyntaxError>,
+    messages: ScratchVec<'static, u8>,
     file_flags: ItemFlags,
 }
 
 fn drawn(tape: &Tape) -> Drawn {
-    let mut text = String::new();
-    let mut items: Vec<Item, Global> = Vec::new_in(Global);
-    let mut attrs = Vec::new_in(Global);
-    let mut open: Vec<u32, Global> = Vec::new_in(Global);
+    with alloc = blaze_own::testing::heap().alloc() {
+        draw_file(tape)
+    }
+}
+
+fn draw_file(tape: &Tape) -> Drawn using alloc: Alloc<'static> {
+    let mut text = scratch_string(alloc);
+    let mut items: ScratchVec<'static, Item> = ScratchVec::new_in(alloc);
+    let mut attrs = ScratchVec::new_in(alloc);
+    let mut open: ScratchVec<'static, u32> = ScratchVec::new_in(alloc);
     let count = small(tape, 12, "entries");
     for index in 0..count {
         for _ in 0..small(tape, u32::try_from(open.len()).expect("at most 12") + 1, "closed") {
             let closed = open.pop().expect("closes at most the open entries");
             items[usize::try_from(closed).expect("a u32")].end = ItemIndex(index);
         }
-        let start = u32::try_from(text.len()).expect("a small text");
+        let start = u32::try_from(text.0.len()).expect("a small text");
         let named = tape.coin("named");
         let written = name(tape);
         if named {
-            text.push_str(written);
+            text.0.push_str(written);
         }
         for _ in 0..small(tape, 40, "filler") {
-            text.push('.');
+            text.0.push('.');
         }
-        let len = u32::try_from(text.len()).expect("a small text") - start;
+        let len = u32::try_from(text.0.len()).expect("a small text") - start;
         let attrs_at = u32::try_from(attrs.len()).expect("few attributes");
         for _ in 0..small(tape, 3, "attributes") {
-            attrs.push(whole_chars(attr(tape, len), &text, start, len));
+            attrs.push(whole_chars(attr(tape, len), text.0.as_str(), start, len));
         }
         let attrs_end = u32::try_from(attrs.len()).expect("few attributes");
         let name_len = u32::try_from(written.len()).expect("a short name");
@@ -153,13 +161,13 @@ fn drawn(tape: &Tape) -> Drawn {
         });
         open.push(index);
     }
-    let text_len = u32::try_from(text.len()).expect("a small text");
+    let text_len = u32::try_from(text.0.len()).expect("a small text");
     let file_at = u32::try_from(attrs.len()).expect("few attributes");
     for _ in 0..small(tape, 3, "file attributes") {
-        attrs.push(whole_chars(attr(tape, text_len), &text, 0, text_len));
+        attrs.push(whole_chars(attr(tape, text_len), text.0.as_str(), 0, text_len));
     }
     let file_attrs = AttrSpan { start: file_at, end: u32::try_from(attrs.len()).expect("few attributes") };
-    let (mut errors, mut messages) = (Vec::new_in(Global), Vec::new_in(Global));
+    let (mut errors, mut messages) = (ScratchVec::new_in(alloc), ScratchVec::new_in(alloc));
     for _ in 0..small(tape, 3, "errors") {
         let start = u32::try_from(messages.len()).expect("short messages");
         messages.extend_from_slice(name(tape).as_bytes());
@@ -178,7 +186,7 @@ impl Drawn {
     fn parts(&self) -> FileItems<'_> {
         FileItems {
             file: file(0),
-            text: &self.text,
+            text: self.text.0.as_str(),
             items: &self.items,
             attrs: &self.attrs,
             file_attrs: self.file_attrs,
@@ -211,18 +219,18 @@ fn file_items_read_back_every_value() {
             return Err(oracle("a file's entries read back other than written"));
         }
         for entry in view.items() {
-            let name = entry.item.name.map_or("", |name| entry.text(&drawn.text, name));
+            let name = entry.item.name.map_or("", |name| entry.text(drawn.text.0.as_str(), name));
             if entry.name != name {
                 return Err(oracle("an entry's name read back other than its text"));
             }
             if !view.attrs(&entry).eq(drawn.attrs[entry.attrs.to_usize()].iter().copied()) {
                 return Err(oracle("an entry's attributes read back other than written"));
             }
-            if !view.cfgs(Some(&entry.item)).eq(cfg_texts(&drawn, entry.attrs, entry.range.start).into_iter()) {
+            if !view.cfgs(Some(&entry.item)).eq(cfg_texts(&drawn, entry.attrs, entry.range.start)) {
                 return Err(oracle("an entry's cfg attributes' texts read back other than its own bytes"));
             }
         }
-        if !view.cfgs(None).eq(cfg_texts(&drawn, drawn.file_attrs, 0).into_iter()) {
+        if !view.cfgs(None).eq(cfg_texts(&drawn, drawn.file_attrs, 0)) {
             return Err(oracle("the file's cfg attributes' texts read back other than its own bytes"));
         }
         if !view.file_attrs().eq(drawn.attrs[drawn.file_attrs.to_usize()].iter().copied())
@@ -243,7 +251,7 @@ fn file_items_read_back_every_value() {
         {
             return Err(oracle("a file's flags roll up other than its entries'"));
         }
-        for error in &drawn.errors {
+        for error in drawn.errors.iter() {
             if view.message(error).as_bytes() != &drawn.messages[error.message.to_usize()] {
                 return Err(oracle("an error's message read back other than written"));
             }
@@ -275,9 +283,9 @@ fn a_cfg_attributes_text_is_the_only_byte_it_adds() {
         let texts: usize = drawn
             .items
             .iter()
-            .map(|item| cfg_texts(&drawn, item.attrs, item.range.start).iter().map(|(_, text)| text.len()).sum::<usize>())
+            .map(|item| cfg_texts(&drawn, item.attrs, item.range.start).map(|(_, text)| text.len()).sum::<usize>())
             .sum::<usize>()
-            + cfg_texts(&drawn, drawn.file_attrs, 0).iter().map(|(_, text)| text.len()).sum::<usize>();
+            + cfg_texts(&drawn, drawn.file_attrs, 0).map(|(_, text)| text.len()).sum::<usize>();
         let names_len = |drawn: &Drawn| -> Result<usize, Broke> {
             let bytes = drawn.parts().write(blaze_own::testing::heap().alloc()).map_err(|error| Broke::Oracle(error.to_string()))?;
             let buffer = Aligned::copy_from(&bytes);

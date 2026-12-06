@@ -22,7 +22,9 @@ use core::simd::cmp::SimdPartialEq;
 use core::simd::{Select, Simd};
 
 use blaze_int::Int;
-use blaze_own::{Alloc, Vec};
+use blaze_own::Alloc;
+
+use crate::guarded::GuardedVec;
 
 /// Slots a group holds.
 const SLOTS: usize = 24;
@@ -70,7 +72,7 @@ pub(crate) struct Vacant {
 }
 
 pub(crate) struct Index<'a> {
-    groups: Vec<Group, Alloc<'a>>,
+    groups: GuardedVec<'a, Group>,
     /// Groups minus one; the group count is a power of two.
     mask: usize,
     len: usize,
@@ -103,7 +105,7 @@ impl<'a> Index<'a> {
     /// An index with room for about `rows` ids before it grows.
     pub(crate) fn with_capacity_in(rows: usize, alloc: Alloc<'a>) -> Index<'a> {
         let groups = (rows.saturating_mul(8) / 7 / SLOTS + 1).next_power_of_two();
-        let mut g = Vec::new_in(alloc);
+        let mut g = GuardedVec::new_in(alloc);
         g.resize(groups, BLANK);
         Index { groups: g, mask: groups - 1, len: 0 }
     }
@@ -199,9 +201,9 @@ impl<'a> Index<'a> {
     /// Doubles the groups and puts every id back.
     #[cold]
     fn grow(&mut self, rehash: impl Fn(u32) -> u64) {
-        let alloc = *self.groups.allocator();
+        let alloc = self.groups.allocator();
         let count = (self.mask + 1) * 2;
-        let mut groups = Vec::new_in(alloc);
+        let mut groups = GuardedVec::new_in(alloc);
         groups.resize(count, BLANK);
         let old = core::mem::replace(&mut self.groups, groups);
         self.mask = count - 1;

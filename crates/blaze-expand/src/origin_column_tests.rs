@@ -12,22 +12,23 @@
 
 extern crate std;
 
-use blaze_own::{AString, AVec, Alloc};
+use blaze_own::{AVec, Alloc};
 
+use crate::literal::Buf;
 use crate::origin_column::{InputShape, Mapped, NotInput, OriginColumn, OriginsRef, TextOrigin, input_places, map_range};
 use crate::Edition;
 
 /// An expansion's text from `tokens`, one space between two, and its column's bytes.
-fn render<'a>(tokens: &[(&str, TextOrigin)], alloc: Alloc<'a>) -> (AString<'a>, AVec<'a, u8>) {
-    let mut text = AString::new_in(alloc);
+fn render<'a>(tokens: &[(&str, TextOrigin)], alloc: Alloc<'a>) -> (Buf<'a>, AVec<'a, u8>) {
+    let mut text = Buf::new_in(alloc);
     let mut column = OriginColumn::new_in(alloc);
     for (i, (token, origin)) in tokens.iter().enumerate() {
         if i > 0 {
-            text.push(' ');
+            text.push_char(' ');
         }
-        let start = text.len();
+        let start = text.as_str().len();
         text.push_str(token);
-        column.push(start, text.len(), *origin, None).expect("rows in order");
+        column.push(start, text.as_str().len(), *origin, None).expect("rows in order");
     }
     let mut bytes: AVec<'a, u8> = AVec::new_in(alloc);
     column.write(&mut bytes).expect("a small column");
@@ -58,7 +59,7 @@ const MAIN: &str = "fn main(cx: &Cx, io: Io) {}";
 /// D104's refusal of `fn main(cx: &Cx, io: Io)`: the launcher's expansion copies the parameter
 /// `io: Io` from its input (the implicit `#[std::main]`'s input is the whole item); a finding on
 /// those tokens is filed at `io: Io` in the user's file, not at bytes of the launcher's text.
-fn launcher<'a>(alloc: Alloc<'a>) -> (AString<'a>, AVec<'a, u8>) {
+fn launcher<'a>(alloc: Alloc<'a>) -> (Buf<'a>, AVec<'a, u8>) {
     let at = |t| TextOrigin::Input(index_of(MAIN, InputShape::Whole, t, alloc));
     let made = TextOrigin::Made;
     render(
@@ -89,7 +90,7 @@ fn io_parameter_is_reported_at_io_io() {
     let (text, bytes) = launcher(alloc);
     let (column, rest) = OriginsRef::open(&bytes).expect("the column reads back");
     assert!(rest.is_empty());
-    let (start, end) = range_of(&text, "io : Io");
+    let (start, end) = range_of(text.as_str(), "io : Io");
     let mapped = map_range(column, start, end);
     let (s, e) = input_bytes(MAIN, InputShape::Whole, mapped, alloc);
     std::println!("origin io: {:?}", &MAIN[s..e]);
@@ -106,7 +107,7 @@ fn sol_input() -> (&'static str, usize) {
 }
 
 /// A `sol!`-like expansion: the call's types and names copied into a struct the macro makes.
-fn sol_expansion<'a>(alloc: Alloc<'a>) -> (AString<'a>, AVec<'a, u8>) {
+fn sol_expansion<'a>(alloc: Alloc<'a>) -> (Buf<'a>, AVec<'a, u8>) {
     let (input, _) = sol_input();
     let at = |t| TextOrigin::Input(index_of(input, InputShape::Inside, t, alloc));
     let made = TextOrigin::Made;
@@ -137,7 +138,7 @@ fn sol_input_error_is_reported_inside_the_braces() {
     let alloc = blaze_own::testing::heap().alloc();
     let (text, bytes) = sol_expansion(alloc);
     let (column, _) = OriginsRef::open(&bytes).expect("the column reads back");
-    let (start, end) = range_of(&text, "uint256");
+    let (start, end) = range_of(text.as_str(), "uint256");
     let mapped = map_range(column, start, end);
     let (input, input_at) = sol_input();
     let (s, e) = input_bytes(input, InputShape::Inside, mapped, alloc);
@@ -149,7 +150,7 @@ fn sol_input_error_is_reported_inside_the_braces() {
 }
 
 /// A macro whose finding is wholly in its own tokens: `-> u8` from the definition.
-fn def_expansion<'a>(alloc: Alloc<'a>) -> (AString<'a>, AVec<'a, u8>) {
+fn def_expansion<'a>(alloc: Alloc<'a>) -> (Buf<'a>, AVec<'a, u8>) {
     let made = TextOrigin::Made;
     render(&[("fn", TextOrigin::Def(0)), ("helper", made), ("(", made), (")", made), ("->", TextOrigin::Def(3)), ("u8", TextOrigin::Def(4)), ("{", made), ("0", made), ("}", made)], alloc)
 }
@@ -159,7 +160,7 @@ fn own_tokens_are_reported_at_the_call() {
     let alloc = blaze_own::testing::heap().alloc();
     let (text, bytes) = def_expansion(alloc);
     let (column, _) = OriginsRef::open(&bytes).expect("the column reads back");
-    let (start, end) = range_of(&text, "u8");
+    let (start, end) = range_of(text.as_str(), "u8");
     let mapped = map_range(column, start, end);
     std::println!("origin def: at the call ({:?})", match mapped {
         Mapped::Call(NotInput::Def) => "Def",
@@ -169,7 +170,7 @@ fn own_tokens_are_reported_at_the_call() {
     // A range of input and made tokens together is not wholly the user's: the call.
     let (text, bytes) = launcher(alloc);
     let (column, _) = OriginsRef::open(&bytes).expect("the column reads back");
-    let (start, end) = range_of(&text, "let io : Io =");
+    let (start, end) = range_of(text.as_str(), "let io : Io =");
     assert_eq!(map_range(column, start, end), Mapped::Call(NotInput::Made));
 }
 
@@ -179,7 +180,7 @@ fn control_without_the_column_all_three_are_at_the_call() {
     let alloc = blaze_own::testing::heap().alloc();
     let mut at_call = 0;
     for (text, needle) in [(launcher(alloc).0, "io : Io"), (sol_expansion(alloc).0, "uint256"), (def_expansion(alloc).0, "u8")] {
-        let (start, end) = range_of(&text, needle);
+        let (start, end) = range_of(text.as_str(), needle);
         if map_range(OriginsRef::EMPTY, start, end) == Mapped::Call(NotInput::NoToken) {
             at_call += 1;
         }

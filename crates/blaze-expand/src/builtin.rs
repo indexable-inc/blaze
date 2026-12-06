@@ -7,6 +7,8 @@
 //! the origin of the call's path.
 
 use blaze_own::{AVec, Alloc, Vec};
+use blaze_own::cap::Vec as CapVec;
+use crate::guarded::guard;
 
 use crate::{
     call::Inside,
@@ -411,18 +413,24 @@ fn concat_bytes(
     args: &Args<'_>,
     out: &mut Out<'_, '_>,
 ) -> Result<(), ExpandError> {
-    let mut value = Vec::new_in(out.alloc);
+    with alloc = out.alloc {
+        concat_bytes_in(args, out)
+    }
+}
+
+fn concat_bytes_in(args: &Args<'_>, out: &mut Out<'_, '_>) -> Result<(), ExpandError> using alloc: Alloc<'_> {
+    let mut value = guard(CapVec::new(), alloc);
     let Some(pieces) = arguments(args, out)? else { return Ok(()) };
     for range in pieces {
         if args.bracketed(&range).is_some() {
-            if let Err((message, at)) = bytes_array(args, range, &mut value, out.alloc) {
+            if let Err((message, at)) = bytes_array(args, range, &mut value.0) {
                 return refuse(out, message, at);
             }
             continue;
         }
         match args.atom(range) {
             Atom::Lit { kind, text, suffix_len, negative: false, at } => {
-                if let Err(error) = literal::bytes_piece(kind, text, suffix_len, &mut value) {
+                if let Err(error) = literal::bytes_piece(kind, text, suffix_len, &mut value.0) {
                     return refuse(out, error.message(), Some(args.origin(at)));
                 }
             }
@@ -433,10 +441,10 @@ fn concat_bytes(
         }
     }
     // The literal's text is a table entry: at most `u32::MAX` bytes, and escapes widen it.
-    u32::try_from(value.len().saturating_mul(4))
+    u32::try_from(value.0.len().saturating_mul(4))
         .map_err(|_| crate::error::StreamError::TooLarge { table: crate::error::Table::Text })?;
     let mut text = Buf::new_in(out.alloc);
-    literal::escape_bytes(&value, &mut text);
+    literal::escape_bytes(&value.0, &mut text);
     let kind =
         TokenKind::Literal { kind: LitKind::ByteStr, suffix_len: 0, spacing: Spacing::Alone };
     out.made(kind, text.as_str(), MADE)
@@ -448,9 +456,8 @@ fn concat_bytes(
 fn bytes_array(
     args: &Args<'_>,
     array: core::ops::Range<usize>,
-    value: &mut AVec<'_, u8>,
-    alloc: Alloc<'_>,
-) -> Result<(), (&'static str, Option<TokenOrigin>)> {
+    value: &mut CapVec<u8>,
+) -> Result<(), (&'static str, Option<TokenOrigin>)> using alloc: Alloc<'_> {
     let element = |range: core::ops::Range<usize>| -> Result<u8, (&'static str, Option<TokenOrigin>)> {
         if args.bracketed(&range).is_some() {
             return Err(("cannot concatenate a doubly nested array", at_token(args, range.start)));
@@ -486,7 +493,7 @@ fn bytes_array(
         // A byte string is kept under `u32::MAX` bytes, as every text of a stream.
         let len = value.len().checked_add(count).filter(|&len| u32::try_from(len).is_ok());
         len.ok_or(too_large)?;
-        value.extend(core::iter::repeat_n(byte, count));
+        value.extend_from_iter(core::iter::repeat_n(byte, count));
         return Ok(());
     }
     for range in elements {
@@ -1009,13 +1016,13 @@ pub(crate) fn stringified(
     let tokens = stream.tokens();
     // Per open group: whether its brace was written spaced. The tree before a group is not
     // needed once the group starts, so it is not kept.
-    let mut levels: AVec<'_, bool> = Vec::new_in(alloc);
+    let mut levels = guard(CapVec::new(), alloc);
     let mut prev: Option<Printed> = None;
     let mut prev_joint_dot = false;
     for (at, token) in tokens.iter().enumerate() {
         let next = match token.kind {
             TokenKind::Close(delim) => {
-                let spaced = levels.pop().expect("the stream was checked balanced");
+                let spaced = levels.0.pop().expect("the stream was checked balanced");
                 into.push_str(match (delim, spaced) {
                     (Delim::Brace, true) => " }",
                     (Delim::Brace, false) => "}",
@@ -1071,7 +1078,9 @@ pub(crate) fn stringified(
                     (Delim::Paren, _) => "(",
                     (Delim::Invisible, _) => "",
                 });
-                levels.push(spaced);
+                with alloc = alloc {
+                    levels.0.push(spaced);
+                }
                 prev = None;
                 prev_joint_dot = false;
                 continue;

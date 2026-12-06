@@ -22,7 +22,9 @@ use core::cmp::Ordering;
 use core::fmt;
 
 use blaze_int::Cast;
-use blaze_own::Vec;
+use blaze_own::{Erased, Vec};
+
+use crate::guarded::GuardedVec;
 
 use crate::quant_ty::{NumericTy, SmallFloat, SubByteInt};
 
@@ -518,10 +520,11 @@ impl<A: Allocator + Copy> SoaLayoutPlan<A> {
         }
 
         // 2. Partition fields into Direct columns, BitPacked bools, SubBytePacked columns, and ZSTs.
-        let mut pending: Vec<PendingCol, A> =
-            Vec::try_with_capacity_in(fields.len(), alloc).map_err(|_| SoaLayoutError::AllocFailed)?;
+        let scratch = Erased::new(alloc);
+        let mut pending = GuardedVec::try_with_capacity_in(fields.len(), scratch.handle())
+            .map_err(|_| SoaLayoutError::AllocFailed)?;
         // Track provisional `(field_id, word_idx, bit_idx)` for bools before alignment sort.
-        let mut bool_assignments: Vec<(u16, u16, u8), A> = Vec::new_in(alloc);
+        let mut bool_assignments = GuardedVec::new_in(scratch.handle());
 
         let bits_per_word = bitpack_word.bits_per_word();
         let mut direct_count: u16 = 0;
@@ -1106,10 +1109,8 @@ mod tests {
         let alloc = h.alloc();
 
         // 65 bools with BitPackWord::U64 -> 2 u64 word columns (64 + 1 bits).
-        let mut bools: Vec<SoaFieldDesc, _> = Vec::new_in(alloc);
-        for i in 0u16..65 {
-            bools.push(SoaFieldDesc::bool_field(i));
-        }
+        let bools: [SoaFieldDesc; 65] =
+            core::array::from_fn(|i| SoaFieldDesc::bool_field(u16::try_from(i).unwrap()));
         let Ok(plan64) = SoaLayoutPlan::compute_with_word_in(bools.as_slice(), BitPackWord::U64, alloc) else {
             panic!("65-bool u64 plan must succeed");
         };

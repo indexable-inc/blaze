@@ -54,6 +54,8 @@
 //! - A proc macro of any kind: `Any`.
 
 use blaze_own::{AVec, Alloc, Vec};
+use blaze_own::cap::Vec as CapVec;
+use crate::guarded::{Guarded, guard};
 
 use crate::def::{BuiltinAttr, BuiltinDerive, BuiltinFn, LocalInner, MacroContent, MacroDefinition, MacroKind};
 use crate::error::ExpandError;
@@ -174,14 +176,28 @@ pub enum CallWrites {
 }
 
 /// What a definition can write ([`MacroWrites::of`], then [`MacroWrites::close`]).
-#[derive(Debug)]
 pub struct MacroWrites<'d, 'a> {
     content: MacroContent,
     any: Option<AnyWhy>,
-    names: AVec<'a, Written<'d>>,
+    names: WrittenGuard<'d, 'a>,
     from_input: bool,
     exports_from_input: bool,
     nested: AVec<'a, Nested<'d, 'a>>,
+}
+
+type WrittenGuard<'d, 'a> = Guarded<'a, CapVec<Written<'d>>>;
+
+impl core::fmt::Debug for MacroWrites<'_, '_> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("MacroWrites")
+            .field("content", &self.content)
+            .field("any", &self.any)
+            .field("names", &self.names.0.as_slice())
+            .field("from_input", &self.from_input)
+            .field("exports_from_input", &self.exports_from_input)
+            .field("nested", &self.nested.as_slice())
+            .finish()
+    }
 }
 
 /// The summary of `def` with its nested calls folded through `callees`.
@@ -200,11 +216,21 @@ impl<'d, 'a> MacroWrites<'d, 'a> {
         MacroWrites {
             content,
             any: None,
-            names: Vec::new_in(alloc),
+            names: guard(CapVec::new(), alloc),
             from_input: false,
             exports_from_input: false,
             nested: Vec::new_in(alloc),
         }
+    }
+
+    fn push_name(&mut self, name: Written<'d>) {
+        with alloc = self.names.1 {
+            self.names.0.push(name);
+        }
+    }
+
+    fn push_nested(&mut self, call: Nested<'d, 'a>) {
+        self.nested.push(call);
     }
 
     /// The summary of `def` read from it alone: its nested calls listed, not folded.
@@ -215,20 +241,21 @@ impl<'d, 'a> MacroWrites<'d, 'a> {
                 let program = rules::compile(def)?;
                 let local_inner = def.at().local_inner == LocalInner::Yes;
                 for arm in program.arms.iter() {
-                    let mut frags: AVec<'a, Option<Frag>> = Vec::new_in(alloc);
-                    frags.resize(arm.binders as usize, None);
+                    let mut frags = with alloc = alloc {
+                        guard(CapVec::from_elem(None, arm.binders as usize), alloc)
+                    };
                     let mut at = arm.locs as usize;
                     while let Some(loc) = program.locs.get(at) {
                         match *loc {
                             Loc::Eof => break,
-                            Loc::Var { binder, kind, .. } if (binder as usize) < frags.len() => frags[binder as usize] = kind,
+                            Loc::Var { binder, kind, .. } if (binder as usize) < frags.0.len() => frags.0[binder as usize] = kind,
                             _ => {}
                         }
                         at += 1;
                     }
-                    let walk = Walk { p: &program, d: Def::of(def), frags: &frags, local_inner, alloc };
+                    let walk = Walk { p: &program, d: Def::of(def), frags: &frags.0, local_inner, alloc };
                     let atoms = walk.atoms(arm.ops, arm.ops_end, 0, &mut out);
-                    walk.items(&atoms, 0, &mut out);
+                    walk.items(&atoms.0, 0, &mut out);
                 }
             }
             MacroKind::BuiltinFn(which) => match which {
@@ -240,7 +267,7 @@ impl<'d, 'a> MacroWrites<'d, 'a> {
                 BuiltinAttr::GlobalAllocator => {
                     out.from_input = true;
                     for name in ALLOCATOR_SYMBOLS {
-                        out.names.push(Written { name, ns: WrittenNs::VALUE, by: By::Builtin, exported: false });
+                        out.push_name(Written { name, ns: WrittenNs::VALUE, by: By::Builtin, exported: false });
                     }
                 }
                 BuiltinAttr::Test
@@ -257,12 +284,14 @@ impl<'d, 'a> MacroWrites<'d, 'a> {
 
     /// Folds every nested call through `callees`, bounded by [`MOST_NESTED`].
     pub fn close<C: Callees<'d>>(&mut self, callees: &C, alloc: Alloc<'a>) -> Result<(), ExpandError> {
-        self.close_at(callees, 0, alloc)
+        with alloc = alloc {
+            self.close_at(callees, 0)
+        }
     }
 
-    fn close_at<C: Callees<'d>>(&mut self, callees: &C, depth: usize, alloc: Alloc<'a>) -> Result<(), ExpandError> {
+    fn close_at<C: Callees<'d>>(&mut self, callees: &C, depth: usize) -> Result<(), ExpandError> using alloc: Alloc<'a> {
         let nested = core::mem::replace(&mut self.nested, Vec::new_in(alloc));
-        let mut selves: AVec<'a, usize> = Vec::new_in(alloc);
+        let mut selves = guard(CapVec::new(), alloc);
         for (at, call) in nested.iter().enumerate() {
             if call.made {
                 self.set_any(AnyWhy::Concat);
@@ -272,7 +301,7 @@ impl<'d, 'a> MacroWrites<'d, 'a> {
                 continue;
             };
             if def.content() == self.content {
-                selves.push(at);
+                selves.0.push(at);
                 continue;
             }
             if depth + 1 >= MOST_NESTED {
@@ -280,14 +309,16 @@ impl<'d, 'a> MacroWrites<'d, 'a> {
                 continue;
             }
             let mut sub = MacroWrites::of(def, alloc)?;
-            sub.close_at(callees, depth + 1, alloc)?;
+            sub.close_at(callees, depth + 1)?;
             if let Some(why) = sub.any {
                 self.set_any(why);
             }
             if !sub.nested.is_empty() {
                 self.set_any(AnyWhy::NestedCall);
             }
-            self.names.extend_from_slice(&sub.names);
+            with alloc = self.names.1 {
+                self.names.0.extend_from_slice(&sub.names.0);
+            }
             if sub.from_input {
                 self.take_input(call, sub.exports_from_input);
             }
@@ -295,7 +326,7 @@ impl<'d, 'a> MacroWrites<'d, 'a> {
         // A call of the definition itself writes its own names (already here) and, when the
         // definition takes names from its input, the call's input's: folded once all others are,
         // so `from_input` is final.
-        for at in selves.iter() {
+        for at in selves.0.iter() {
             if self.from_input {
                 let exports = self.exports_from_input;
                 self.take_input(&nested[*at], exports);
@@ -308,7 +339,7 @@ impl<'d, 'a> MacroWrites<'d, 'a> {
     /// literal identifiers, and the outer input's when the input holds a metavariable.
     fn take_input(&mut self, call: &Nested<'d, 'a>, exports: bool) {
         for name in call.literals.iter() {
-            self.names.push(Written { name: *name, ns: WrittenNs::ALL, by: By::Nested, exported: exports });
+            self.push_name(Written { name: *name, ns: WrittenNs::ALL, by: By::Nested, exported: exports });
         }
         if call.has_vars {
             self.from_input = true;
@@ -327,7 +358,7 @@ impl<'d, 'a> MacroWrites<'d, 'a> {
 
     /// The names it writes literally, in walk order (duplicates kept).
     pub fn names(&self) -> &[Written<'d>] {
-        &self.names
+        &self.names.0
     }
 
     /// Whether a name it writes may be an identifier of the call's input.
@@ -368,7 +399,7 @@ impl<'d, 'a> MacroWrites<'d, 'a> {
             return CallWrites::Any(AnyWhy::NestedCall);
         }
         let mut exports = false;
-        for written in self.names.iter().filter(|w| keep(w)) {
+        for written in self.names.0.iter().filter(|w| keep(w)) {
             out.push(written.name);
             exports |= written.exported;
         }
@@ -451,14 +482,17 @@ struct Walk<'p, 'd, 'a> {
 
 impl<'p, 'd, 'a> Walk<'p, 'd, 'a> {
     /// The atoms of the template operations `from..to`.
-    fn atoms(&self, from: u32, to: u32, depth: usize, out: &mut MacroWrites<'d, 'a>) -> AVec<'a, Atom> {
-        let mut atoms = Vec::new_in(self.alloc);
-        self.atoms_into(from, to, depth, out, &mut atoms);
+    fn atoms(&self, from: u32, to: u32, depth: usize, out: &mut MacroWrites<'d, 'a>) -> Guarded<'a, CapVec<Atom>> {
+        let mut atoms = guard(CapVec::new(), self.alloc);
+        with alloc = self.alloc {
+            self.atoms_into(from, to, depth, out, &mut atoms.0);
+        }
         atoms
     }
 
-    fn atoms_into(&self, from: u32, to: u32, depth: usize, out: &mut MacroWrites<'d, 'a>, atoms: &mut AVec<'a, Atom>) {
-        let mut stack: AVec<'a, (usize, usize, usize)> = AVec::new_in(self.alloc);
+    fn atoms_into(&self, from: u32, to: u32, depth: usize, out: &mut MacroWrites<'d, 'a>, atoms: &mut CapVec<Atom>) using alloc: Alloc<'_> {
+        let mut storage = guard(CapVec::new(), alloc);
+        let stack = &mut storage.0;
         stack.push((from as usize, to as usize, depth));
         while let Some((at, to, d)) = stack.last_mut() {
             if *d > MOST_WALK_DEPTH {
@@ -551,7 +585,7 @@ impl<'p, 'd, 'a> Walk<'p, 'd, 'a> {
             }
             let Some(Atom::Group { delim: Delim::Bracket, from, to }) = atoms.get(next) else { break };
             let inner = self.atoms(*from, *to, depth + 1, out);
-            self.attr(&inner, depth + 1, &mut flags, out);
+            self.attr(&inner.0, depth + 1, &mut flags, out);
             at = next + 1;
         }
         if self.word(atoms.get(at)) == Some("pub") {
@@ -668,7 +702,7 @@ impl<'p, 'd, 'a> Walk<'p, 'd, 'a> {
             Some(Atom::Word { tok, .. }) => {
                 let name = self.d.text(*tok);
                 if name != "_" {
-                    out.names.push(Written { name, ns, by, exported });
+                    out.push_name(Written { name, ns, by, exported });
                 }
             }
             Some(Atom::Var { binder }) => match self.frag(*binder) {
@@ -802,19 +836,27 @@ impl<'p, 'd, 'a> Walk<'p, 'd, 'a> {
                 _ => {}
             }
         }
-        out.nested.push(call);
+        out.push_nested(call);
         Some(end)
     }
 
     /// One attribute's inside.
     fn attr(&self, atoms: &[Atom], depth: usize, flags: &mut AttrFlags, out: &mut MacroWrites<'d, 'a>) {
-        let mut groups: AVec<'a, AVec<'a, Atom>> = AVec::new_in(self.alloc);
-        let mut stack: AVec<'a, (Option<usize>, usize, usize, usize)> = AVec::new_in(self.alloc);
+        with alloc = self.alloc {
+            self.attr_in(atoms, depth, flags, out);
+        }
+    }
+
+    fn attr_in(&self, atoms: &[Atom], depth: usize, flags: &mut AttrFlags, out: &mut MacroWrites<'d, 'a>) using alloc: Alloc<'_> {
+        let mut group_storage = guard(CapVec::new(), alloc);
+        let groups: &mut CapVec<Guarded<'a, CapVec<Atom>>> = &mut group_storage.0;
+        let mut stack_storage = guard(CapVec::new(), alloc);
+        let stack: &mut CapVec<(Option<usize>, usize, usize, usize)> = &mut stack_storage.0;
         stack.push((None, 0, atoms.len(), depth));
         while let Some((src, start, end, depth)) = stack.pop() {
             let cur = match src {
                 None => atoms.get(start..end).unwrap_or(&[]),
-                Some(idx) => groups.get(idx).and_then(|g| g.get(start..end)).unwrap_or(&[]),
+                Some(idx) => groups.get(idx).and_then(|g| g.0.get(start..end)).unwrap_or(&[]),
             };
             let first = match cur.first() {
                 Some(Atom::Var { .. } | Atom::Made) => {
@@ -839,7 +881,7 @@ impl<'p, 'd, 'a> Walk<'p, 'd, 'a> {
                 "macro_use" => flags.macro_use = true,
                 "derive" | "derive_const" => {
                     // astlog-ignore: expand-hand-extent (a derive's paths in a transcriber's atoms; a derive path holds no `,`)
-                    for part in group.as_deref().unwrap_or(&[]).split(|a| matches!(a, Atom::Punct { ch: ',', .. })) {
+                    for part in group.as_ref().map_or(&[][..], |g| g.0.as_slice()).split(|a| matches!(a, Atom::Punct { ch: ',', .. })) {
                         if part.iter().any(|a| matches!(a, Atom::Var { .. } | Atom::Made)) {
                             out.set_any(AnyWhy::AttrFromInput);
                         } else if let Some(last) = part.iter().rev().find_map(|a| self.word(Some(a)))
@@ -852,11 +894,12 @@ impl<'p, 'd, 'a> Walk<'p, 'd, 'a> {
                 "cfg_attr" => {
                     if let Some(g) = group {
                         let idx = groups.len();
-                        let mut ranges: AVec<'a, (usize, usize)> = AVec::new_in(self.alloc);
+                        let mut range_storage = guard(CapVec::new(), alloc);
+                        let ranges = &mut range_storage.0;
                         let mut part_start = 0usize;
                         let mut skipped_first = false;
                         // astlog-ignore: expand-hand-extent (LEFT: cfg_attr's metas in a transcriber's atoms, `$x` among them, by commas; over-approximates names demand, D158)
-                        for (i, a) in g.iter().enumerate() {
+                        for (i, a) in g.0.iter().enumerate() {
                             if matches!(a, Atom::Punct { ch: ',', .. }) {
                                 if skipped_first && part_start < i {
                                     ranges.push((part_start, i));
@@ -865,8 +908,8 @@ impl<'p, 'd, 'a> Walk<'p, 'd, 'a> {
                                 part_start = i + 1;
                             }
                         }
-                        if skipped_first && part_start < g.len() {
-                            ranges.push((part_start, g.len()));
+                        if skipped_first && part_start < g.0.len() {
+                            ranges.push((part_start, g.0.len()));
                         }
                         groups.push(g);
                         for &(s, e) in ranges.iter().rev() {
@@ -877,14 +920,14 @@ impl<'p, 'd, 'a> Walk<'p, 'd, 'a> {
                 "unsafe" => {
                     if let Some(g) = group {
                         let idx = groups.len();
-                        let len = g.len();
+                        let len = g.0.len();
                         groups.push(g);
                         stack.push((Some(idx), 0, len, depth + 1));
                     }
                 }
                 "global_allocator" => {
                     for name in ALLOCATOR_SYMBOLS {
-                        out.names.push(Written { name, ns: WrittenNs::VALUE, by: By::Builtin, exported: false });
+                        out.push_name(Written { name, ns: WrittenNs::VALUE, by: By::Builtin, exported: false });
                     }
                 }
                 name if INERT.contains(&name) || name.starts_with("rustc_") => {}
@@ -911,7 +954,7 @@ impl<'p, 'd, 'a> Walk<'p, 'd, 'a> {
     /// An `extern { .. }` block: its foreign items bind in the module.
     fn foreign(&self, from: u32, to: u32, end: usize, depth: usize, out: &mut MacroWrites<'d, 'a>) -> usize {
         let inner = self.atoms(from, to, depth + 1, out);
-        self.items(&inner, depth + 1, out);
+        self.items(&inner.0, depth + 1, out);
         end
     }
 
@@ -919,10 +962,10 @@ impl<'p, 'd, 'a> Walk<'p, 'd, 'a> {
     fn module(&self, from: u32, to: u32, depth: usize, flags: AttrFlags, out: &mut MacroWrites<'d, 'a>) {
         let mut sub = MacroWrites::empty(out.content, self.alloc);
         let inner = self.atoms(from, to, depth + 1, &mut sub);
-        self.items(&inner, depth + 1, &mut sub);
-        for written in sub.names.iter() {
+        self.items(&inner.0, depth + 1, &mut sub);
+        for written in sub.names.0.iter() {
             if written.exported || (flags.macro_use && written.by == By::Macro) {
-                out.names.push(*written);
+                out.push_name(*written);
             }
         }
         if let Some(why) = sub.any {
@@ -934,20 +977,27 @@ impl<'p, 'd, 'a> Walk<'p, 'd, 'a> {
         }
         // A call in the body writes there; folded here, its names over-approximate this module's.
         while let Some(call) = sub.nested.pop() {
-            out.nested.push(call);
+            out.push_nested(call);
         }
     }
 
     /// A `use` tree (no `use`, no `;`); `parent`: the segment before its braces.
     fn use_tree(&self, atoms: &[Atom], parent: Option<Seg<'d>>, depth: usize, out: &mut MacroWrites<'d, 'a>) {
+        with alloc = self.alloc {
+            self.use_tree_in(atoms, parent, depth, out);
+        }
+    }
+
+    fn use_tree_in(&self, atoms: &[Atom], parent: Option<Seg<'d>>, depth: usize, out: &mut MacroWrites<'d, 'a>) using alloc: Alloc<'_> {
         struct Frame<'d, 'a> {
-            owned: Option<AVec<'a, Atom>>,
+            owned: Option<Guarded<'a, CapVec<Atom>>>,
             at: usize,
             last: Option<Seg<'d>>,
             parent: Option<Seg<'d>>,
             depth: usize,
         }
-        let mut stack: AVec<'a, Frame<'d, 'a>> = AVec::new_in(self.alloc);
+        let mut storage = guard(CapVec::new(), alloc);
+        let stack = &mut storage.0;
         stack.push(Frame { owned: None, at: 0, last: None, parent, depth });
         while let Some(top) = stack.last_mut() {
             if top.depth > MOST_WALK_DEPTH {
@@ -955,7 +1005,7 @@ impl<'p, 'd, 'a> Walk<'p, 'd, 'a> {
                 stack.pop();
                 continue;
             }
-            let slice = top.owned.as_deref().unwrap_or(atoms);
+            let slice = top.owned.as_ref().map_or(atoms, |owned| owned.0.as_slice());
             let Some(&atom) = slice.get(top.at) else {
                 let last = top.last;
                 let parent = top.parent;
@@ -970,7 +1020,7 @@ impl<'p, 'd, 'a> Walk<'p, 'd, 'a> {
                     if !raw && text == "as" {
                         match slice.get(top.at) {
                             Some(Atom::Word { tok, .. }) if self.d.text(*tok) != "_" => {
-                                out.names.push(Written { name: self.d.text(*tok), ns: WrittenNs::ALL, by: By::Use, exported: false });
+                                out.push_name(Written { name: self.d.text(*tok), ns: WrittenNs::ALL, by: By::Use, exported: false });
                             }
                             Some(Atom::Var { .. }) => out.from_input = true,
                             Some(Atom::Made) => out.set_any(AnyWhy::Concat),
@@ -1015,7 +1065,7 @@ impl<'p, 'd, 'a> Walk<'p, 'd, 'a> {
             other => other,
         };
         match seg {
-            Some(Seg::Lit(name)) => out.names.push(Written { name, ns: WrittenNs::ALL, by: By::Use, exported: false }),
+            Some(Seg::Lit(name)) => out.push_name(Written { name, ns: WrittenNs::ALL, by: By::Use, exported: false }),
             Some(Seg::Input) => out.from_input = true,
             Some(Seg::SelfKw | Seg::Kw) | None => {}
         }

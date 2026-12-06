@@ -9,7 +9,7 @@
 //! recursion. Its answer is a resolution per path and the read list: every question asked,
 //! with its answer, so the result is valid while every answer still holds.
 
-use blaze_own::{AVec, Alloc, Vec};
+use blaze_own::{AVec, Alloc, LinearGuard, Vec, cap};
 use blaze_typeck::ItemKey;
 
 use crate::columns::{TextAt, View};
@@ -155,11 +155,14 @@ pub(crate) fn local_item(v: &View<'_>, scope: Option<ScopeId>, name: u64) -> Res
 
 /// Resolves every path of `v` through `names`, in `alloc`.
 pub fn resolve<'a>(v: &View<'_>, names: &mut dyn Names, alloc: Alloc<'a>) -> Result<Resolution<'a>, Unresolved<'a>> {
-    let mut ns: AVec<'_, Option<Ns>> = Vec::from_elem_in(None, v.paths.len(), alloc);
+    let mut ns = LinearGuard::new(
+        with alloc = alloc { cap::Vec::from_elem(None, v.paths.len()) },
+        move |v: cap::Vec<Option<Ns>>| with alloc = alloc { v.free() },
+    );
     uses(v, &mut ns)?;
     let mut out = Resolution { paths: Vec::new_in(alloc), reads: Vec::new_in(alloc) };
     let mut need: AVec<'a, Read> = Vec::new_in(alloc);
-    let mut segs: AVec<'_, &str> = Vec::new_in(alloc);
+    let mut segs = LinearGuard::new(cap::Vec::new(), move |v: cap::Vec<&str>| with alloc = alloc { v.free() });
     for (i, use_) in ns.iter().enumerate() {
         let Some(n) = *use_ else { continue };
         let p = PathIdx(i as u32);
@@ -189,7 +192,7 @@ pub fn resolve<'a>(v: &View<'_>, names: &mut dyn Names, alloc: Alloc<'a>) -> Res
                         break;
                     }
                 };
-                segs.push(word);
+                with alloc = alloc { segs.push(word) };
             }
             if segs.is_empty() {
                 continue;

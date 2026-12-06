@@ -1547,31 +1547,64 @@ fn rust_2015_trait_anonymous_params_lower_in_trait_context_only() {
 /// against `blaze_pins::RUSTC_RELEASE_TRIPLE` (both when active under `#[cfg(rust_nightly)]` and
 /// when stripped inside a disabled `#[cfg(rust_nightly)]` block), while malformed predicates
 /// (`version(123)`, `version()`, `version("1.76", "1.77")`, `unknown_call("foo")`) still emit
+struct CfgVersionNightly {
+    nightly: bool,
+    cfg_version: bool,
+}
+
+impl Cfg for CfgVersionNightly {
+    fn atom(&mut self, name: &str, value: Option<&str>) -> CfgAnswer {
+        match (name, value) {
+            ("rust_nightly", None) => {
+                if self.nightly {
+                    CfgAnswer::Yes
+                } else {
+                    CfgAnswer::No
+                }
+            }
+            _ => CfgAnswer::No,
+        }
+    }
+    fn cfg_version_enabled(&self) -> bool {
+        self.cfg_version
+    }
+}
+
+fn collect_kept_items<'a>(v: &View<'a>, out: &mut blaze_own::cap::Vec<&'a str>) using alloc: blaze_own::Alloc<'_> {
+    for s in 0..v.scopes.len() {
+        let scope = v.scope(ScopeId(s as u32)).expect("scope");
+        for i in scope.items.start..scope.items.start + scope.items.len {
+            let row = v.row(RowIdx(i)).expect("local item row");
+            let item = v.local_item(row).expect("local item");
+            out.push(v.text_at(item.range).expect("item text").trim());
+        }
+    }
+}
+
+fn body_ver(text: &str) -> Lowered<'static, '_> {
+    lower_body(
+        text,
+        Edition::E2024,
+        &mut CfgVersionNightly { nightly: true, cfg_version: true },
+        &mut crate::NoModule,
+        blaze_own::testing::heap().alloc(),
+    )
+    .expect("lower with cfg_version")
+}
+
+fn sig_ver(text: &str) -> Lowered<'static, '_> {
+    lower_signature(
+        text,
+        Edition::E2024,
+        &mut CfgVersionNightly { nightly: true, cfg_version: true },
+        blaze_own::testing::heap().alloc(),
+    )
+    .expect("sig with cfg_version")
+}
+
 /// `DiagKind::Syntax` when active.
 #[test]
 fn cfg_version_predicate_and_starlark_map_simd_pattern() {
-    struct Nightly {
-        nightly: bool,
-        cfg_version: bool,
-    }
-    impl Cfg for Nightly {
-        fn atom(&mut self, name: &str, value: Option<&str>) -> CfgAnswer {
-            match (name, value) {
-                ("rust_nightly", None) => {
-                    if self.nightly {
-                        CfgAnswer::Yes
-                    } else {
-                        CfgAnswer::No
-                    }
-                }
-                _ => CfgAnswer::No,
-            }
-        }
-        fn cfg_version_enabled(&self) -> bool {
-            self.cfg_version
-        }
-    }
-
     let simd_fn = r#"#[inline]
 pub(crate) fn find_hash_in_array(array: &[u32], hash: u32) -> Option<usize> {
     #[cfg(rust_nightly)]
@@ -1595,18 +1628,6 @@ pub(crate) fn find_hash_in_array(array: &[u32], hash: u32) -> Option<usize> {
 }"#;
 
     let test_alloc = blaze_own::testing::heap().alloc();
-    let kept_items = |v: &View<'_>| {
-        let mut out = blaze_own::Vec::new_in(test_alloc);
-        for s in 0..v.scopes.len() {
-            let scope = v.scope(ScopeId(s as u32)).expect("scope");
-            for i in scope.items.start..scope.items.start + scope.items.len {
-                let row = v.row(RowIdx(i)).expect("local item row");
-                let item = v.local_item(row).expect("local item");
-                out.push(blaze_own::AString::from_str_in(v.text_at(item.range).expect("item text").trim(), test_alloc));
-            }
-        }
-        out
-    };
 
     // 1. Active `rust_nightly` + `#![feature(cfg_version)]`: `version("1.76")` holds on pinned
     //    nightly, so `SimdPartialEq` and `const LANES: usize = T::LEN;` are kept while
@@ -1614,7 +1635,7 @@ pub(crate) fn find_hash_in_array(array: &[u32], hash: u32) -> Option<usize> {
     let active = lower_body(
         simd_fn,
         Edition::E2021,
-        &mut Nightly { nightly: true, cfg_version: true },
+        &mut CfgVersionNightly { nightly: true, cfg_version: true },
         &mut crate::NoModule,
         test_alloc,
     )
@@ -1622,18 +1643,25 @@ pub(crate) fn find_hash_in_array(array: &[u32], hash: u32) -> Option<usize> {
     let av = active.view();
     assert!(av.diags.is_empty(), "active diags:\n{}", dump_of(&active));
     assert!(av.unhandled.is_empty(), "active unhandled:\n{}", dump_of(&active));
-    let active_items = kept_items(&av);
+    let mut active_items = blaze_own::LinearGuard::new(
+        blaze_own::cap::Vec::new(),
+        move |v: blaze_own::cap::Vec<&str>| with alloc = test_alloc { v.free() },
+    );
+    with alloc = test_alloc { collect_kept_items(&av, &mut active_items) };
     assert!(
-        active_items.iter().any(|it| it.as_str().contains("use std::simd::cmp::SimdPartialEq;")),
-        "expected SimdPartialEq import to be kept: {active_items:?}",
+        active_items.iter().any(|it| it.contains("use std::simd::cmp::SimdPartialEq;")),
+        "expected SimdPartialEq import to be kept: {:?}",
+        active_items.as_slice(),
     );
     assert!(
-        active_items.iter().any(|it| it.as_str().contains("const LANES: usize = T::LEN;")),
-        "expected T::LEN const to be kept: {active_items:?}",
+        active_items.iter().any(|it| it.contains("const LANES: usize = T::LEN;")),
+        "expected T::LEN const to be kept: {:?}",
+        active_items.as_slice(),
     );
     assert!(
-        !active_items.iter().any(|it| it.as_str().contains("const LANES: usize = T::LANES;")),
-        "expected T::LANES const to be stripped: {active_items:?}",
+        !active_items.iter().any(|it| it.contains("const LANES: usize = T::LANES;")),
+        "expected T::LANES const to be stripped: {:?}",
+        active_items.as_slice(),
     );
 
     // 2. Disabled `rust_nightly` (AND `cfg_version: false`, matching stable `starlark_map`):
@@ -1642,7 +1670,7 @@ pub(crate) fn find_hash_in_array(array: &[u32], hash: u32) -> Option<usize> {
     let disabled = lower_body(
         simd_fn,
         Edition::E2021,
-        &mut Nightly { nightly: false, cfg_version: false },
+        &mut CfgVersionNightly { nightly: false, cfg_version: false },
         &mut crate::NoModule,
         test_alloc,
     )
@@ -1650,7 +1678,12 @@ pub(crate) fn find_hash_in_array(array: &[u32], hash: u32) -> Option<usize> {
     let dv = disabled.view();
     assert!(dv.diags.is_empty(), "disabled diags:\n{}", dump_of(&disabled));
     assert!(dv.unhandled.is_empty(), "disabled unhandled:\n{}", dump_of(&disabled));
-    assert!(kept_items(&dv).is_empty(), "disabled block must leave no local items");
+    let mut disabled_items = blaze_own::LinearGuard::new(
+        blaze_own::cap::Vec::new(),
+        move |v: blaze_own::cap::Vec<&str>| with alloc = test_alloc { v.free() },
+    );
+    with alloc = test_alloc { collect_kept_items(&dv, &mut disabled_items) };
+    assert!(disabled_items.is_empty(), "disabled block must leave no local items");
 
     let disabled_with_bad_inner = r#"fn f() -> u32 {
         #[cfg(rust_nightly)]
@@ -1667,7 +1700,7 @@ pub(crate) fn find_hash_in_array(array: &[u32], hash: u32) -> Option<usize> {
     let dbi = lower_body(
         disabled_with_bad_inner,
         Edition::E2021,
-        &mut Nightly { nightly: false, cfg_version: false },
+        &mut CfgVersionNightly { nightly: false, cfg_version: false },
         &mut crate::NoModule,
         test_alloc,
     )
@@ -1681,28 +1714,6 @@ pub(crate) fn find_hash_in_array(array: &[u32], hash: u32) -> Option<usize> {
 
     // 3. Active `version(..)` with `cfg_version: true`: plain, escaped (`\x31`), line-continued,
     //    and raw string literals all decode cleanly + no stray `Expr::Lit` emitted into `exprs`.
-    fn body_ver(text: &str) -> Lowered<'static, '_> {
-        struct Ver;
-        impl Cfg for Ver {
-            fn atom(&mut self, name: &str, value: Option<&str>) -> CfgAnswer {
-                if name == "rust_nightly" && value.is_none() { CfgAnswer::Yes } else { CfgAnswer::No }
-            }
-            fn cfg_version_enabled(&self) -> bool { true }
-        }
-        lower_body(text, Edition::E2024, &mut Ver, &mut crate::NoModule, blaze_own::testing::heap().alloc())
-            .expect("lower with cfg_version")
-    }
-    fn sig_ver(text: &str) -> Lowered<'static, '_> {
-        struct Ver;
-        impl Cfg for Ver {
-            fn atom(&mut self, name: &str, value: Option<&str>) -> CfgAnswer {
-                if name == "rust_nightly" && value.is_none() { CfgAnswer::Yes } else { CfgAnswer::No }
-            }
-            fn cfg_version_enabled(&self) -> bool { true }
-        }
-        lower_signature(text, Edition::E2024, &mut Ver, blaze_own::testing::heap().alloc())
-            .expect("sig with cfg_version")
-    }
     let active_all = body_ver(
         "fn f() -> u32 { #[cfg(version(\"1.76\"))] { return 1; } #[cfg(version(\"99.0\"))] { return 2; } #[cfg(not(version(\"99.0\")))] { return 3; } #[cfg(version(\"1.76.0\"))] { return 4; } #[cfg(version(\"..\"))] { return 5; } #[cfg(version(\"\\x31.76\"))] { return 6; } #[cfg(version(\"1.\\\n  76\"))] { return 7; } #[cfg(version(r#\"1.76\"#))] { return 8; } 0 }",
     );

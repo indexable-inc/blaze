@@ -5,7 +5,9 @@ use core::mem::offset_of;
 
 use blaze_format::{FormatError, Slice, Writer, WriterOpts};
 use blaze_id::{ContentId, ItemKey};
-use blaze_own::{AVec, Alloc};
+use blaze_own::Alloc;
+
+use crate::scratch::ScratchVec;
 
 use crate::column::{Column, RecordBytes, check_increasing, finish_with, key_of_word, key_word};
 use crate::error::BuildError;
@@ -46,30 +48,32 @@ pub struct KeyEntry {
 /// are refused.
 pub struct KeyIndex<'a> {
     module: ItemKey,
-    rows: AVec<'a, KeyRow>,
+    rows: ScratchVec<'a, KeyRow>,
     alloc: Alloc<'a>,
 }
 
 impl<'a> KeyIndex<'a> {
     pub fn new_in(module: ItemKey, alloc: Alloc<'a>) -> KeyIndex<'a> {
-        KeyIndex { module, rows: AVec::new_in(alloc), alloc }
+        KeyIndex { module, rows: ScratchVec::new_in(alloc), alloc }
     }
 
     pub fn entry(&mut self, entry: KeyEntry) {
         let (place, origin, index) = entry.place.to_record();
-        self.rows.push(KeyRow {
-            key: entry.key.0,
-            parent: key_word(entry.parent),
-            origin,
-            index,
-            place,
-            pad: [0; 3],
-        });
+        with alloc = self.alloc {
+            self.rows.push(KeyRow {
+                key: entry.key.0,
+                parent: key_word(entry.parent),
+                origin,
+                index,
+                place,
+                pad: [0; 3],
+            });
+        }
     }
 
     pub fn finish(mut self) -> Result<RecordBytes<'a>, BuildError> {
         self.rows.sort_unstable_by_key(|row| (row.key, row.parent, row.origin, row.index, row.place));
-        self.rows.dedup();
+        self.rows.dedup_by(|a, b| a == b);
         if let Some(pair) = self.rows.windows(2).find(|pair| pair[0].key == pair[1].key) {
             return Err(BuildError::Twice { table: "KeyIndex rows", key: pair[1].key });
         }

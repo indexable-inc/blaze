@@ -52,9 +52,11 @@
 use core::cmp::Ordering;
 use core::fmt;
 
-use blaze_hash::{FixedState, Map, MapOpts};
+use blaze_hash::cap::Map;
 use blaze_id::{ContentId, ItemKey};
 use blaze_own::{AVec, Alloc};
+
+use crate::scratch::{ScratchVec, scratch_map};
 
 use crate::column::RecordBytes;
 use crate::error::BuildError;
@@ -219,13 +221,13 @@ pub struct LinksBuilder<'n, 'a> {
     module: ItemKey,
     table: Table,
     names: AVec<'a, NameRow<'n>>,
-    globs: AVec<'a, GlobRow>,
+    globs: ScratchVec<'a, GlobRow>,
     segs: AVec<'a, &'n str>,
 }
 
 impl<'n, 'a> LinksBuilder<'n, 'a> {
     pub fn new_in(module: ItemKey, table: Table, alloc: Alloc<'a>) -> LinksBuilder<'n, 'a> {
-        LinksBuilder { module, table, names: AVec::new_in(alloc), globs: AVec::new_in(alloc), segs: AVec::new_in(alloc) }
+        LinksBuilder { module, table, names: AVec::new_in(alloc), globs: ScratchVec::new_in(alloc), segs: AVec::new_in(alloc) }
     }
 
     pub fn module(&self) -> ItemKey {
@@ -314,19 +316,23 @@ impl<'n, 'a> LinksBuilder<'n, 'a> {
 
     /// A glob link whose source the writer knows by identity (a module or an enum).
     pub fn glob_def(&mut self, source: Def, vis: Visibility, expansion: u16) {
-        self.globs.push(GlobRow { to: To::Def(source), vis, expansion });
+        with alloc = self.globs.alloc() {
+            self.globs.push(GlobRow { to: To::Def(source), vis, expansion });
+        }
     }
 
     /// A glob link as written: `use kind segments::*`.
     pub fn glob_path<I: IntoIterator<Item = &'n str>>(&mut self, kind: PathKind, segments: I, vis: Visibility, expansion: u16) {
         let to = self.take_path(kind, segments);
-        self.globs.push(GlobRow { to, vis, expansion });
+        with alloc = self.globs.alloc() {
+            self.globs.push(GlobRow { to, vis, expansion });
+        }
     }
 
     fn take_path<I: IntoIterator<Item = &'n str>>(&mut self, kind: PathKind, segments: I) -> To {
         let at = self.segs.len();
-        for s in segments {
-            self.segs.push(s);
+        for segment in segments {
+            self.segs.push(segment);
         }
         To::Path { kind, at, len: self.segs.len() - at }
     }
@@ -335,7 +341,15 @@ impl<'n, 'a> LinksBuilder<'n, 'a> {
     /// cell (rustc's `Duplicate` is the solve's finding, not a second row), and two names under
     /// one key is a collision of the key, never a merge (rule 21).
     pub fn write<'o>(&self, alloc: Alloc<'o>) -> Result<RecordBytes<'o>, BuildError> {
-        let mut order: AVec<'o, usize> = AVec::with_capacity_in(self.names.len(), alloc);
+        with alloc = alloc {
+            self.write_record()
+        }
+    }
+
+    fn write_record<'o>(&self) -> Result<RecordBytes<'o>, BuildError>
+        using alloc: Alloc<'o>
+    {
+        let mut order: ScratchVec<'o, usize> = ScratchVec::with_capacity_in(self.names.len(), alloc);
         for i in 0..self.names.len() {
             order.push(i);
         }
@@ -346,16 +360,16 @@ impl<'n, 'a> LinksBuilder<'n, 'a> {
                 return Err(BuildError::Twice { table: "ModuleLinks names", key: cell_id(cell) });
             }
         }
-        let mut tail: AVec<'o, u8> = AVec::new_in(alloc);
-        let mut interned: Map<&'n str, (u32, u32), FixedState, Alloc<'o>> = Map::new(MapOpts { hasher: FixedState, alloc: alloc, capacity: None });
-        let mut scratch: AVec<'o, u8> = AVec::new_in(alloc);
-        let mut spans: AVec<'o, (u32, u32)> = AVec::new_in(alloc);
-        let mut rows: AVec<'o, u8> = AVec::with_capacity_in(self.names.len() * LINK_ROW, alloc);
+        let mut tail: ScratchVec<'o, u8> = ScratchVec::new_in(alloc);
+        let mut interned = scratch_map(alloc);
+        let mut scratch: ScratchVec<'o, u8> = ScratchVec::new_in(alloc);
+        let mut spans: ScratchVec<'o, (u32, u32)> = ScratchVec::new_in(alloc);
+        let mut rows: ScratchVec<'o, u8> = ScratchVec::with_capacity_in(self.names.len() * LINK_ROW, alloc);
         for &i in order.iter() {
             let r = self.names[i];
-            let name = intern(&mut tail, &mut interned, r.name)?;
+            let name = intern(&mut tail, &mut interned.0, r.name)?;
             // A definition has no path of its own: its list slot holds a written visibility's.
-            let list = self.segment_list(r.written.unwrap_or(r.to), &mut tail, &mut interned, &mut spans)?;
+            let list = self.segment_list(r.written.unwrap_or(r.to), &mut tail, &mut interned.0, &mut spans)?;
             let mut row = [0u8; LINK_ROW];
             row[..CELL].copy_from_slice(&r.cell);
             row[16] = r.ns.byte();
@@ -385,9 +399,9 @@ impl<'n, 'a> LinksBuilder<'n, 'a> {
             rows.extend_from_slice(&row);
         }
         // Glob links: each coded with its digest, then sorted by it.
-        let mut globs: AVec<'o, [u8; GLOB_ROW + KEY]> = AVec::with_capacity_in(self.globs.len(), alloc);
+        let mut globs: ScratchVec<'o, [u8; GLOB_ROW + KEY]> = ScratchVec::with_capacity_in(self.globs.len(), alloc);
         for g in self.globs.iter() {
-            let list = self.segment_list(g.to, &mut tail, &mut interned, &mut spans)?;
+            let list = self.segment_list(g.to, &mut tail, &mut interned.0, &mut spans)?;
             let mut row = [0u8; GLOB_ROW + KEY];
             code_link(&mut row, g.to, g.vis, g.expansion);
             row[32..36].copy_from_slice(&list.0.to_le_bytes());
@@ -433,10 +447,10 @@ impl<'n, 'a> LinksBuilder<'n, 'a> {
     fn segment_list<'o>(
         &self,
         to: To,
-        tail: &mut AVec<'o, u8>,
-        interned: &mut Map<&'n str, (u32, u32), FixedState, Alloc<'o>>,
-        spans: &mut AVec<'o, (u32, u32)>,
-    ) -> Result<(u32, u32), BuildError> {
+        tail: &mut ScratchVec<'o, u8>,
+        interned: &mut Map<&'n str, (u32, u32)>,
+        spans: &mut ScratchVec<'o, (u32, u32)>,
+    ) -> Result<(u32, u32), BuildError> using alloc: Alloc<'_> {
         let To::Path { at, len, .. } = to else { return Ok((0, 0)) };
         spans.clear();
         for &s in self.segs[at..at + len].iter() {
@@ -454,7 +468,7 @@ impl<'n, 'a> LinksBuilder<'n, 'a> {
     }
 
     /// The text of a path link's segments, length-prefixed, for its digest.
-    fn path_part(&self, scratch: &mut AVec<'_, u8>, to: To) -> Result<(), BuildError> {
+    fn path_part(&self, scratch: &mut ScratchVec<'_, u8>, to: To) -> Result<(), BuildError> using alloc: Alloc<'_> {
         if let To::Path { at, len, .. } = to {
             scratch.extend_from_slice(&len32(len, "ModuleLinks path")?.to_le_bytes());
             for &s in self.segs[at..at + len].iter() {
@@ -476,14 +490,14 @@ fn len32(n: usize, table: &'static str) -> Result<u32, BuildError> {
     u32::try_from(n).map_err(|_| BuildError::TooLarge { table })
 }
 
-fn text_part(scratch: &mut AVec<'_, u8>, text: &str) -> Result<(), BuildError> {
+fn text_part(scratch: &mut ScratchVec<'_, u8>, text: &str) -> Result<(), BuildError> using alloc: Alloc<'_> {
     scratch.extend_from_slice(&len32(text.len(), "ModuleLinks name")?.to_le_bytes());
     scratch.extend_from_slice(text.as_bytes());
     Ok(())
 }
 
 /// `text` in the tail, written once: its (offset, length).
-fn intern<'n>(tail: &mut AVec<'_, u8>, interned: &mut Map<&'n str, (u32, u32), FixedState, Alloc<'_>>, text: &'n str) -> Result<(u32, u32), BuildError> {
+fn intern<'n>(tail: &mut ScratchVec<'_, u8>, interned: &mut Map<&'n str, (u32, u32)>, text: &'n str) -> Result<(u32, u32), BuildError> using alloc: Alloc<'_> {
     if let Some(&span) = interned.get(&text) {
         return Ok(span);
     }
@@ -802,10 +816,10 @@ pub fn links_part(bytes: &[u8], cell: [u8; CELL]) -> Result<CellSeen, TableRefus
 /// traits it reads by a part read of their TRAITS, and the findings.
 pub struct ImportsBuilder<'a> {
     module: ItemKey,
-    rows: AVec<'a, ([u8; CELL], Namespace, Def, Visibility, u32)>,
-    traits: AVec<'a, ItemKey>,
-    sources: AVec<'a, ItemKey>,
-    findings: AVec<'a, (u32, u32, Unresolved)>,
+    rows: ScratchVec<'a, ([u8; CELL], Namespace, Def, Visibility, u32)>,
+    traits: ScratchVec<'a, ItemKey>,
+    sources: ScratchVec<'a, ItemKey>,
+    findings: ScratchVec<'a, (u32, u32, Unresolved)>,
     unknown: u32,
 }
 
@@ -813,32 +827,40 @@ impl<'a> ImportsBuilder<'a> {
     pub fn new_in(module: ItemKey, alloc: Alloc<'a>) -> ImportsBuilder<'a> {
         ImportsBuilder {
             module,
-            rows: AVec::new_in(alloc),
-            traits: AVec::new_in(alloc),
-            sources: AVec::new_in(alloc),
-            findings: AVec::new_in(alloc),
+            rows: ScratchVec::new_in(alloc),
+            traits: ScratchVec::new_in(alloc),
+            sources: ScratchVec::new_in(alloc),
+            findings: ScratchVec::new_in(alloc),
             unknown: 0,
         }
     }
 
     /// The `use` at `index` binds the cell `(ns, ..)` (key `cell`) to `def`, as visible as `vis`.
     pub fn resolved(&mut self, cell: [u8; CELL], ns: Namespace, def: Def, vis: Visibility, index: u32) {
-        self.rows.push((cell, ns, def, vis, index));
+        with alloc = self.rows.alloc() {
+            self.rows.push((cell, ns, def, vis, index));
+        }
     }
 
     /// A trait whose methods are in scope here (declared, imported, `as _`).
     pub fn trait_in_scope(&mut self, def: ItemKey) {
-        self.traits.push(def);
+        with alloc = self.traits.alloc() {
+            self.traits.push(def);
+        }
     }
 
     /// A glob's source module or enum: its traits are in scope here too.
     pub fn glob_source(&mut self, source: ItemKey) {
-        self.sources.push(source);
+        with alloc = self.sources.alloc() {
+            self.sources.push(source);
+        }
     }
 
     /// The `use` at `index` failed at `segment`.
     pub fn finding(&mut self, index: u32, segment: u32, why: Unresolved) {
-        self.findings.push((index, segment, why));
+        with alloc = self.findings.alloc() {
+            self.findings.push((index, segment, why));
+        }
     }
 
     /// An import the solve left outside what it follows: with one, the record is not the whole
@@ -848,6 +870,14 @@ impl<'a> ImportsBuilder<'a> {
     }
 
     pub fn write<'o>(&mut self, alloc: Alloc<'o>) -> Result<RecordBytes<'o>, BuildError> {
+        with alloc = alloc {
+            self.write_record()
+        }
+    }
+
+    fn write_record<'o>(&mut self) -> Result<RecordBytes<'o>, BuildError>
+        using alloc: Alloc<'o>
+    {
         self.rows.sort_unstable_by(|a, b| a.0.cmp(&b.0));
         for pair in self.rows.windows(2) {
             if pair[0].0 == pair[1].0 {
@@ -863,7 +893,7 @@ impl<'a> ImportsBuilder<'a> {
         self.sources.dedup();
         self.findings.sort_unstable();
         self.findings.dedup();
-        let mut scratch: AVec<'o, u8> = AVec::new_in(alloc);
+        let mut scratch: ScratchVec<'o, u8> = ScratchVec::new_in(alloc);
         for t in self.traits.iter() {
             scratch.extend_from_slice(&t.0.0);
         }
