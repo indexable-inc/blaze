@@ -18,9 +18,8 @@
  */
 import { join } from 'node:path';
 import type { SelectResult, SelectRun } from '../client/lib/hero/select-probe';
-import { inChrome } from './hero-chrome';
+import { clientDir, inChrome } from './hero-chrome';
 
-const site = join(import.meta.dir, '..');
 const plant = process.argv.includes('--plant');
 const quick = process.argv.includes('--quick');
 const t0 = performance.now();
@@ -34,7 +33,7 @@ const things: (Omit<SelectRun, 'time' | 'plant'> & { times: number[] })[] = [
 	{ who: 'dial', at: [-4.25, 2.55, -1.64], zoom: [0, 0, 7], times: [12, 30] },
 ];
 const runs: SelectRun[] = things.flatMap(({ times, ...t }) => (quick ? times.slice(0, 1) : times).map((time) => ({ ...t, time, plant })));
-const entry = `import { selectProbe } from '${join(site, 'client/lib/hero/select-probe.ts')}';
+const entry = `import { selectProbe } from '${join(clientDir(), 'lib/hero/select-probe.ts')}';
 window.__run = (run) => selectProbe(run);`;
 
 let bad = 0;

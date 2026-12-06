@@ -73,6 +73,7 @@ bun run build    # dist/ and .gen/ in about 150 ms
 bun run check    # tsc over worker/, client/, gen/ and content/
 bun run check:wgsl  # every film shader module and pipeline compiled in headless Chrome (the Mac; about 4 s)
 bun scripts/hero-nav-check.ts   # the home scene's robot and fox: 30 simulated minutes x 4 seeds, about 50 s
+bun scripts/commit-hunks.ts -m "msg" <file>[:marker...|@from-to,...]  # commit only your hunks in a tree other lanes edit (--dry lists)
 bun run dev      # wrangler dev: rebuilds on change
 bun run deploy   # build + wrangler deploy
 ```
@@ -299,7 +300,8 @@ The picture at the top of `/` is a small WebGPU rasteriser of its own (no film r
 art. `client/hero.ts` default-exports `mount(figure): { stop() }`; `client/home.ts` imports it for
 `figure.print[data-hero]`, and it draws on `canvas.print-live` over the still, sets `data-live` on the figure after the
 first frame, pauses off screen and in a hidden tab, and stops quietly on device loss. It plays for everyone with
-WebGPU (no `prefers-reduced-motion` gate).
+WebGPU (no `prefers-reduced-motion` gate; under it the weather is calm, `Spell.calm`: no lightning flash and no bolt,
+the scene only darkens a little after a stroke, and the thunder still sounds; `?hero-calm=1` shows it).
 
 - `client/lib/hero/world.ts`: the clearing as procedural meshes (slabs, the furnace-engine, cabinets, catwalk,
   terminal, props, cables, trees); `actors.ts`: the robot, the fox, two birds, on bones; `plants.ts`: instanced grass,
@@ -318,9 +320,18 @@ WebGPU (no `prefers-reduced-motion` gate).
   top of the hour: nothing in drizzle and light rain, a third in a shower, all of it in a storm (one shower in seven),
   which by day is a deep blue-grey and by night near black, so that the firebox, the lamps and the screen do the
   lighting (`lightOn`: the firebox's light is shadowed by the big boxes and the two walkers, `fireShade`).
-  Lightning is an event: `Strike { at, bearing, distance, strength }` on `Weather.strike` (`strikesAt` lists a
-  storm cell's strokes ahead); the light, the thunder (distance / 343 s late) and whoever flinches read the same one.
-  Its light is two peaks and an afterglow, 8 s or more apart, and stays far under the flash-safety limits.
+  Lightning is an event: `Strike { at, bearing, distance, strength, strokes }` on `Weather.strike` (`strikesAt`
+  lists a storm cell's strokes ahead; storms have them, and now and then a heavy shower has far ones); the light, the
+  thunder (distance / 343 s late, sound.ts `thunder`: a crack near, a roll far) and whoever flinches read the same
+  one. Strikes come 8 to 25 s apart, sometimes in a run 5 s apart (`GAP`, never less). Each has return strokes
+  (`lightOf`: each a flicker, 55 to 100 ms apart, then an afterglow), two mostly and never more than three in a
+  second (`FLASH_CAP`, WCAG 2.3.1). Its light (`envAt`) is a cold blue-white key from the stroke's bearing with
+  hard shadows away from it; wet stone glints, the pools and the door's glass catch it, and the clouds are lit from
+  inside (the far wood's haze, the sky in the water). A stroke nearer than `BOLT_FAR` (2.6 km) also draws its bolt
+  (`Weather.bolt`; shaders.wgsl.ts `boltAt`): a branching channel of pixel bands in the far wood at the top left
+  (the one place the picture shows past the clearing, engine.ts `boltPlace`), white core, blue halo; a farther one is
+  sheet lightning only. A second or two after a near one the sky opens (`Weather.pour`, `pourOf`): for a few seconds
+  more and bigger drops fall and the rain's beds swell (up to 2 LU in the mix), reduced motion or not.
   Rain is drawn from one set of drops (COMMON, "The rain's drops"): each falls at 5 to 9 m/s plus the wind of the
   gust field the grass uses, in columns scattered through eight slabs of depth; `compose` draws the streaks (hidden
   by what stands before them, none under the roof map `ROOF` or across glowing glass) and `landing` draws what
@@ -346,8 +357,10 @@ WebGPU (no `prefers-reduced-motion` gate).
 - Above white (HDR): on a screen that matches `(dynamic-range: high)` the canvas is configured `rgba16float` with
   `toneMapping: { mode: 'extended' }` (Chrome 129+; used only when `getConfiguration()` says the mode was kept), and
   `presentF` lifts what the scene marks hot (colour target alpha: the fire's core and coals, sparks and embers, a
-  lamp's glass, the screen's letters, and a near flash's palest pixels a little) up to `HDR_PEAK` (4) times white.
-  Below white the numbers are the SDR picture's, so a screen without the range shows the same frame clipped at white.
+  lamp's glass, the screen's letters) up to `HDR.fire` (4) times white, and a lightning bolt's core up to `HDR.bolt`
+  (8) times (shaders.wgsl.ts `HDR`, the one place to change them). On a `(color-gamut: p3)` screen it asks for a
+  `display-p3` canvas first (and converts to it). Below white the numbers are the SDR picture's, so a screen without
+  the range shows the same frame clipped at white, and the bolt as its palest palette colour.
   `?hero-hdr=1` forces it on (if the browser keeps the mode), `?hero-hdr=0` off, `?hero-hdr=map` marks the lift in
   magenta and `?hero-hdr=sim` dims the rest so white stands for the peak (for screens and captures without the
   range); `hero-shot.ts --hdr map|sim` does the same for a still. The figure says which it got in `data-hdr`.
@@ -540,11 +553,15 @@ bun scripts/hero-shot.ts --burst 50,1,60 --follow robot --zoom 0,0,3 --ink --str
 bun scripts/hero-shot.ts --out a.png --rehearse "stretch:1.5@edge:2.36;wave:1.4@edge" --times 15,16 --follow robot --zoom 0,0,6 --sheet 2   # the robot's acts, at a spot and facing, from second 0
 bun scripts/hero-nav-check.ts [--minutes 30] [--seeds 1,2,3,4] [--map nav.png] [--why] [--weather storm] [--fair] [--plant desk|tail|narrow|self] [--trace seed:from:to[:n]]   # the two never walk through anything
 bun scripts/hero-timeline.ts [--from 40] [--to 62] [--who fox] [--only trot] [--weather rain] [--near x,z,r] [--rehearse "..."]   # when each does what: the seconds to give --times (and hero-shot's --rehearse)
-bun run check:hero   # the four checks below, --quick (headless Chrome with WebGPU, the Mac; seconds)
+bun scripts/hero-timeline.ts --strikes --weather storm --to 1100 [--seed 1] [--near-m 1200] [--bolt]   # the lightning: each stroke's second, hour, distance, return strokes, ahead/side/behind the eye, and bolt (where across) / sheet / light only; hand --times <second + 0.01>:storm
+bun run check:hero   # the six checks below, --quick (headless Chrome with WebGPU, the Mac; seconds)
 bun scripts/hero-rain-check.ts [--quick] [--plant]   # no drop ever moves up, at 30/60/120 fps, through onsets, storms and held switches
 bun scripts/hero-air-check.ts [--quick] [--plant] [--plant-door]   # nothing the wind carries is drawn inside a solid, nothing of the fire over the door's glass, a day of fair and of storm
 bun scripts/hero-wind-check.ts [--quick] [--plant carry|rate|hover] [--brief] [--trace <class>] [--try 'find=>replace']   # what the wind moves moves smoothly (shake, turns, pops per class at 60 fps), the same at 30/60/120 fps, and a fallen leaf lies on the ground, never over it
 bun scripts/hero-select-check.ts [--quick] [--plant] # the pointer's line goes round exactly the thing hovered, closed, and a pick names it
+bun scripts/hero-flash-check.ts [--quick] [--plant] [--json] [--trace]   # lightning: at most 3 flashes in any second, whole frame and every 341x256 box, at 60 fps through a storm minute; none under reduced motion
+bun scripts/hero-hdr-check.ts [--plant]   # the bolt's frame goes past the fire's lift, an ordinary frame does not, range off stays at white (reads the canvas back)
+bun scripts/hero-shot.ts --out s.png --times 25.28:storm --seed 1 [--calm]   # a stroke (seed 1's held storm); --calm as under reduced motion
 ```
 
 The rain and air checks ask the page's own shaders (`client/lib/hero/probe.ts` through `Engine.probe`, a compute pass over the

@@ -3,6 +3,7 @@
  * things are, so a check asserts what is drawn and not a copy of it. Bundled for headless Chrome by the checks
  * (scripts/hero-rain-check.ts, scripts/hero-air-check.ts); the page never loads it.
  */
+import { ROPE, type RopePlant, colliderDist, nearest } from './ivy';
 import { solidDist3 } from './body';
 import { Engine, type Frame, cameraAxes } from './engine';
 import { airSolids, groundHeight } from './flow';
@@ -283,7 +284,9 @@ export async function airProbe(run: AirRun): Promise<AirResult> {
 		for (let i = 0; i < 12; i++) cards.push(d[0] + 0.3 * Math.sin(i * 2.4), d[1] + 0.25, d[2] + 0.05, 0.04, 3, (i * 0.618) % 1, 0, 0, 0.93, 0.48, 0.17, 1);
 	}
 	const leaves: number[] = [];
-	for (let i = 0; i < model.plantInst.length; i += 12) if (model.plantInst[i + 7] > 1.5) leaves.push(...model.plantInst.subarray(i, i + 12));
+	// (The falling leaves alone: kind 2, plus up to 0.4 for how open each is. A strand's leaves (3) and stems (4) hang from
+	// the ropes, which keep out of the solids themselves: hero-wind-check's ivy held tests them.)
+	for (let i = 0; i < model.plantInst.length; i += 12) if (Math.abs(model.plantInst[i + 7] - 2.2) < 0.3) leaves.push(...model.plantInst.subarray(i, i + 12));
 	const nc = cards.length / 12;
 	const nl = leaves.length / 12;
 	const input = new Float32Array([...cards, ...leaves]);
@@ -365,8 +368,8 @@ export async function airProbe(run: AirRun): Promise<AirResult> {
  * check must fail with it.
  */
 function plantAir(scene: string): string {
-	const heads = ['fn carry(p0: vec3f, dist: f32) -> vec3f {', 'fn keepOut(p0: vec3f) -> vec4f {', 'fn insideAir(p: vec3f, gap: f32) -> bool {'];
-	const blind = ['if (true) { return p0 + vec3f(g.wind.x, 0.0, g.wind.y) * dist; }', 'if (true) { return vec4f(p0, 0.0); }', 'if (true) { return false; }'];
+	const heads = ['fn carrySince(p0: vec3f, dist: f32, tm: f32) -> vec3f {', 'fn keepOut(p0: vec3f) -> vec4f {', 'fn insideAir(p: vec3f, gap: f32) -> bool {'];
+	const blind = ['if (true) { return p0 + vec3f(g.wind.x, 0.0, g.wind.y) * dist; }', 'if (true) { return vec4f(p0, 1.0); }', 'if (true) { return false; }'];
 	let s = scene;
 	heads.forEach((h, i) => {
 		if (s.split(h).length !== 2) throw new Error(`plant: the air is not as the check knows it (probe.ts plantAir: ${h})`);
@@ -383,7 +386,7 @@ function plantAir(scene: string): string {
  * wire. One invocation a thing: where the page's own shader puts it (`plant`, `carried`, `hung`) and, through the
  * view, where on the picture, in its art pixels.
  */
-export const WIND_CLASSES = ['grass', 'stem', 'flower', 'fern', 'crown', 'ivy', 'falling', 'mote', 'smoke', 'ember', 'butterfly', 'torn leaf', 'seed', 'petal', 'wind line', 'dust', 'wire'] as const;
+export const WIND_CLASSES = ['grass', 'stem', 'flower', 'fern', 'crown', 'ivy', 'strand', 'stalk', 'falling', 'mote', 'smoke', 'ember', 'butterfly', 'torn leaf', 'seed', 'petal', 'wind line', 'dust', 'wire'] as const;
 export type WindClass = (typeof WIND_CLASSES)[number];
 const windKernel = (n: number) => /* wgsl */ `
 @compute @workgroup_size(64) fn probe(@builtin(global_invocation_id) id: vec3u) {
@@ -396,8 +399,16 @@ const windKernel = (n: number) => /* wgsl */ `
   var p = vec3f(0.0);
   var size = 1.0;
   var rest = vec4f(0.0);
+  var gap = 0.0;
   if (m.x < 0.5) {
     let pl = plant(vec4f(m.yzw, 1.0), i0, i1, i2, 1.0);
+    // (A leaf on a twig, a creeping stem or a strand: how far the foot of its stalk is drawn from where it is held.)
+    let foot = plant(vec4f(0.0), i0, i1, i2, 1.0).pos;
+    if (i1.w > 0.5 && i1.w < 1.5) { gap = distance(foot, i0.xyz); }
+    if (i1.w > 2.5 && i1.w < 3.5) {
+      let k = u32(i2.w);
+      gap = distance(foot, mix(ivyNodes[k].xyz, ivyNodes[k + 1u].xyz, fract(i2.w)));
+    }
     p = pl.pos;
     // (How big it is drawn, in metres, as a card's size is: a falling leaf is drawn from when it lets go until it has
     // crumbled, and hidden in a solid. Under a centimetre, a third of an art pixel, nothing of it is seen.)
@@ -416,7 +427,7 @@ const windKernel = (n: number) => /* wgsl */ `
     p = i0.xyz + hung(v);
   }
   let c = clipOf(p);
-  out[i * 3u] = vec4f(c.xy / c.w, size, 0.0);
+  out[i * 3u] = vec4f(c.xy / c.w, size, gap);
   out[i * 3u + 1u] = vec4f(p, rest.w);
   out[i * 3u + 2u] = rest;
 }
@@ -441,7 +452,15 @@ export type WindStat = {
 /** raw: every thing's place on the picture at every frame too (x, y art px, interleaved): to compare frame rates. */
 export type WindRun = { name?: string; sky: Sky; from: number; seconds: number; fps: number; per?: number; plant?: string; classes?: WindClass[]; tries?: [string, string][]; trace?: WindClass; raw?: boolean };
 /** lying: frames of fallen leaves lying (settled, drawn); hover: the most any was over the ground (`groundHeight`, metres) and where. */
-export type WindResult = { frames: number; fps: number; artPx: number; stats: Partial<Record<WindClass, WindStat>>; lying: number; hover?: number; hoverAt?: [number, number, number]; tracks?: Record<string, number[][]>; raw?: number[][] };
+export type WindResult = { frames: number; fps: number; artPx: number; stats: Partial<Record<WindClass, WindStat>>; lying: number; hover?: number; hoverAt?: [number, number, number]; tracks?: Record<string, number[][]>; raw?: number[][]; ivy?: IvyStat };
+/**
+ * The ivy held, over a run: `petiole` the farthest any leaf's stalk foot was drawn from what holds it (metres, and
+ * which and where); `deepest` the least distance from a hanging strand's stem (its points and the middles between)
+ * to a solid it can reach, negative inside (metres, and where); `missed` solids a strand can reach that it is not
+ * kept out of; `drift` the most a strand's length was off, as a fraction; `starts` how often the strands started
+ * again hanging still during the run's frames (a clock jump: none should).
+ */
+export type IvyStat = { petiole: number; petioleAt?: [string, number, number, number]; deepest: number; deepestAt?: [number, number, number]; missed: number; drift: number; starts: number; strands: number };
 export const TURN_PX = 0.5;
 export const POP_PX = 0.75;
 
@@ -457,7 +476,7 @@ function windThings(model: ReturnType<Engine['modelOf']>, want: readonly WindCla
 			cls.push(c);
 		}
 	};
-	const tip: Record<string, [number, number, number]> = { grass: [0, 1, 0], stem: [0, 1, 0], flower: [0.12, 1.03, 0], fern: [0, 1, 0.55], crown: [0, 1, 0], ivy: [0, 1, 0], falling: [0, 1, 0] };
+	const tip: Record<string, [number, number, number]> = { grass: [0, 1, 0], stem: [0, 1, 0], flower: [0.12, 1.03, 0], fern: [0, 1, 0.55], crown: [0, 1, 0], ivy: [0, 1, 0], strand: [0, 1, 0], stalk: [0, 1, 0], falling: [0, 1, 0] };
 	for (const d of model.plantDraws) {
 		const name = d.name ?? '';
 		const inst = (j: number) => Array.from(model.plantInst.subarray((d.inst + j) * 12, (d.inst + j + 1) * 12));
@@ -492,7 +511,38 @@ export async function windProbe(run: WindRun): Promise<WindResult> {
 	// The page's own picture: the wide frame at its own size, 3 device pixels to the art pixel.
 	const view = frameView('wide', 2400, 1350);
 	// (First the candidates, many of each class, asked once: only what is in the picture is kept, `per` of each.)
-	const cand = windThings(e.modelOf(), want, 6000);
+	const model = e.modelOf();
+	const cand = windThings(model, want, 6000);
+	// The ivy's strands, as the engine moves them for each frame it is asked (ivy.ts Ropes): how deep into a solid
+	// any of their stem goes, how far off their length they are. And whether each is kept out of all it can reach.
+	const ivy: IvyStat = { petiole: 0, deepest: Infinity, missed: 0, drift: 0, starts: 0, strands: model.strands.length };
+	model.strands.forEach((s) => {
+		for (let c = 0; c < model.ivySolids.length; c++) if (!s.hit.includes(c) && colliderDist(model.ivySolids[c], ...s.top) < s.len + ROPE.room) ivy.missed++;
+	});
+	let measuring = false;
+	let starts0 = 0;
+	e.ivyPlant = (IVY_PLANTS as readonly string[]).includes(run.plant ?? '') ? (run.plant as RopePlant) : null;
+	e.onRopes = (r) => {
+		if (!measuring) return;
+		const o = r.out;
+		for (let j = 0; j < r.strands.length; j++) {
+			const s = r.strands[j];
+			let len = 0;
+			for (let i = 1; i < r.count[j]; i++) {
+				const a = (r.first[j] + i - 1) * 4, b = a + 4;
+				len += Math.hypot(o[b] - o[a], o[b + 1] - o[a + 1], o[b + 2] - o[a + 2]);
+				for (const u of [0.5, 1]) {
+					const x = o[a] + (o[b] - o[a]) * u, y = o[a + 1] + (o[b + 1] - o[a + 1]) * u, z = o[a + 2] + (o[b + 2] - o[a + 2]) * u;
+					const d = nearest(r.solids, s.hit, x, y, z);
+					if (d < ivy.deepest) {
+						ivy.deepest = d;
+						ivy.deepestAt = [x, y, z].map((v) => Math.round(v * 1000) / 1000) as [number, number, number];
+					}
+				}
+			}
+			ivy.drift = Math.max(ivy.drift, Math.abs(len - s.len) / s.len);
+		}
+	};
 	const pc = Math.ceil((cand.cls.length * 3) / 16) * 16;
 	const once = await e.probe([{ view, f: still(run.from, 1), env: envAt(run.from, skyAt(run.sky, run.from)), internal: view.internal }], windKernel(cand.cls.length), [Math.ceil(cand.cls.length / 64), 1, 1], pc, undefined, cand.input);
 	const keep: number[] = [];
@@ -526,6 +576,8 @@ export async function windProbe(run: WindRun): Promise<WindResult> {
 	let hoverAt: [number, number, number] | undefined;
 	let lying = 0;
 	const CHUNK = 120;
+	measuring = true;
+	starts0 = -1;
 	for (let c0 = 0; c0 < n; c0 += CHUNK) {
 		const frames = [];
 		for (let i = c0; i < Math.min(n, c0 + CHUNK); i++) {
@@ -533,6 +585,8 @@ export async function windProbe(run: WindRun): Promise<WindResult> {
 			frames.push({ view, f: still(t, 1), env: envAt(t, skyAt(run.sky, t)), internal: view.internal });
 		}
 		const got = await e.probe(frames, windKernel(nt), [Math.ceil(nt / 64), 1, 1], per, patchOf(run), input);
+		if (starts0 < 0) starts0 = e.ropeStarts - 1;
+		ivy.starts = e.ropeStarts - starts0 - 1;
 		for (let fi = 0; fi < frames.length; fi++) {
 			const i = c0 + fi;
 			for (let k = 0; k < nt; k++) {
@@ -542,6 +596,10 @@ export async function windProbe(run: WindRun): Promise<WindResult> {
 				vis[k][i] = got[b + 2] > 0.002 && Math.abs(got[b]) < 1 && Math.abs(got[b + 1]) < 1 ? 1 : 0;
 				wp[k].set([got[b + 4], got[b + 5], got[b + 6]], i * 3);
 				rests[k][i] = got[b + 7];
+				if (got[b + 3] > ivy.petiole) {
+					ivy.petiole = got[b + 3];
+					ivy.petioleAt = [cls[k], ...[got[b + 4], got[b + 5], got[b + 6]].map((v) => Math.round(v * 1000) / 1000)] as [string, number, number, number];
+				}
 				if (got[b + 11] > 0.99 && got[b + 2] > 0) {
 					const h = got[b + 9] - under(got[b + 8], got[b + 10]);
 					lying++;
@@ -633,7 +691,8 @@ export async function windProbe(run: WindRun): Promise<WindResult> {
 		if (!a.turns.length) continue;
 		stats[c as WindClass] = { things: a.turns.length, seen: Math.round(a.seen), speed: q(a.speed, 0.5), shake: [q(a.shake, 0.5), q(a.shake, 0.95), q(a.shake, 1)], turns: [q(a.turns, 0.5), q(a.turns, 0.95), q(a.turns, 1)], pops: a.pops, popRate: Math.round((a.pops / Math.max(a.seen, 1e-9)) * 1000) / 1000, ...(a.firstPop ? { firstPop: a.firstPop } : {}) };
 	}
-	// `trace`: the four things of that class that pop worst, frame by frame: [second, x, y (art px), world x, y, z, seen,
+	// `trace`: the things of that class, all of them if 16 or fewer (a short-lived few, where one that turns twice in
+	// the half second it is seen fails the class), else the four that pop worst, frame by frame: [second, x, y (art px), world x, y, z, seen,
 	// rest (a fallen leaf's `Plant.rest`; a --try can put anything there to watch it)].
 	const tracks: Record<string, number[][]> = {};
 	if (run.trace) {
@@ -642,17 +701,21 @@ export async function windProbe(run: WindRun): Promise<WindResult> {
 			if (cls[k] !== run.trace) continue;
 			let worst = 0;
 			for (let f = 1; f + 1 < n; f++) if (vis[k][f - 1] && vis[k][f] && vis[k][f + 1]) worst = Math.max(worst, Math.hypot(xs[k][f + 1] - 2 * xs[k][f] + xs[k][f - 1], ys[k][f + 1] - 2 * ys[k][f] + ys[k][f - 1]));
-			if (worst > POP_PX) worstOf.push([worst, k]);
+			worstOf.push([worst, k]);
 		}
-		for (const [, k] of worstOf.sort((a, b) => b[0] - a[0]).slice(0, 4)) tracks[k] = Array.from({ length: n }, (_, f) => [run.from + f / run.fps, xs[k][f], ys[k][f], wp[k][f * 3], wp[k][f * 3 + 1], wp[k][f * 3 + 2], vis[k][f], rests[k][f]].map((v) => Math.round(v * 1000) / 1000));
+		const all = worstOf.length <= 16;
+		for (const [, k] of worstOf.filter(([w]) => all || w > POP_PX).sort((a, b) => b[0] - a[0]).slice(0, all ? 16 : 4)) tracks[k] = Array.from({ length: n }, (_, f) => [run.from + f / run.fps, xs[k][f], ys[k][f], wp[k][f * 3], wp[k][f * 3 + 1], wp[k][f * 3 + 2], vis[k][f], rests[k][f]].map((v) => Math.round(v * 1000) / 1000));
 	}
-	return { frames: n, fps: run.fps, artPx: 3, stats, lying, ...(lying ? { hover, hoverAt } : {}), ...(run.trace ? { tracks } : {}), ...(run.raw ? { raw } : {}) };
+	measuring = false;
+	e.onRopes = null;
+	e.ivyPlant = null;
+	return { frames: n, fps: run.fps, artPx: 3, stats, lying, ivy, ...(lying ? { hover, hoverAt } : {}), ...(run.trace ? { tracks } : {}), ...(run.raw ? { raw } : {}) };
 }
 
 function patchOf(run: WindRun): ((scene: string) => string) | undefined {
-	if (!run.plant && !run.tries?.length) return undefined;
+	if ((!run.plant || (IVY_PLANTS as readonly string[]).includes(run.plant)) && !run.tries?.length) return undefined;
 	return (scene) => {
-		let s = run.plant ? plantWind(run.plant)(scene) : scene;
+		let s = run.plant && !(IVY_PLANTS as readonly string[]).includes(run.plant) ? plantWind(run.plant)(scene) : scene;
 		for (const [a, b] of run.tries ?? []) {
 			if (s.split(a).length !== 2) throw new Error(`try: "${a}" is not in the scene's shader exactly once`);
 			s = s.replace(a, b);
@@ -661,19 +724,56 @@ function patchOf(run: WindRun): ((scene: string) => string) | undefined {
 	};
 }
 /** The planted bugs for hero-wind-check `--plant`: each puts one cause of shaking back, and the check must fail. */
-export const WIND_PLANTS = ['carry', 'rate', 'hover'] as const;
-const PLANTED: Record<(typeof WIND_PLANTS)[number], [string, string]> = {
+export const WIND_PLANTS = ['carry', 'keepout', 'eddy', 'rate', 'hover', 'detach', 'free', 'drift', 'jolt'] as const;
+/** The planted bugs that are the strands' (ivy.ts RopePlant): set on the engine, not in the shader. */
+const IVY_PLANTS = ['free', 'drift', 'jolt'] as const;
+const PLANTED: Record<Exclude<(typeof WIND_PLANTS)[number], (typeof IVY_PLANTS)[number]>, [string, string]> = {
 	// carry: the air's run as it was, its step count following how far it goes: every point of the run moved each
 	// frame the count changed, and what the air carries shook.
 	carry: ['  let h = max(0.2, dist / 48.0);\n  let n = min(floor(dist / h), 47.0);', '  let h = dist / clamp(ceil(dist / 0.4), 1.0, 16.0);\n  let n = clamp(ceil(dist / 0.4), 1.0, 16.0) - 1.0;'],
+	// keepout: what the air carries put out of a tall thing as it was, the shorter way, up onto the top read from B's
+	// texel or to the first open place of a ring of tries: the place jumped from try to try (seeds round the posts; the
+	// butterflies no longer meet one, plants.ts loopRoom).
+	keepout: [
+		'  let tf = tallFoot(p.xz);\n',
+		`  if (true) {
+    let top = standsAt(p.xz) + AIR_GAP;
+    var to = p;
+    if (p.y < top) {
+      to = vec3f(p.x, top, p.z);
+      var best = top - p.y;
+      for (var r = 0; r < 5; r++) {
+        let rad = array<f32, 5>(0.13, 0.26, 0.42, 0.62, 0.85)[r];
+        if (rad >= best) { break; }
+        for (var d = 0; d < 8; d++) {
+          let a = f32(d) * 0.7853982 + 0.3;
+          let q = p.xz + vec2f(cos(a), sin(a)) * rad;
+          if (standsAt(q) + AIR_GAP <= p.y && rad < best) {
+            best = rad;
+            to = vec3f(q.x, p.y, q.y);
+          }
+        }
+      }
+    }
+    return vec4f(to, 1.0 - smoothstep(0.15, 0.4, length(to - p0)));
+  }
+  let tf = tallFoot(p.xz);
+`,
+	],
+	// eddy: a carried run through the eddy as it wanders now, not as it was when the thing set off: the whole run swung
+	// with it (a seed swept round the post, 2 m in a fifth of a second).
+	eddy: ['sin(tm * 1.3 + p.x * 1.7 + p.z * 1.1)', 'sin(g.sunDir.w * 1.3 + p.x * 1.7 + p.z * 1.1)'],
 	// rate: the grass's beat follows the gust (a rate that rises with it): each blade's phase races as the gust rises and falls.
 	rate: ['  let sway = sin(t * 1.5 + ph + along * 0.9) * 0.5', '  let sway = sin(t * (1.5 + 6.0 * gust) + ph + along * 0.9) * 0.5'],
 	// hover: a fallen leaf lying 10 cm up, on the grass's tips (as leaves once lay, over the ground).
 	hover: ['gr.x + 0.004 + 0.008 * gr.y - 0.05 * end', 'gr.x + 0.104 + 0.008 * gr.y - 0.05 * end'],
+	// detach: a leaf on a twig or a creeping stem carried bodily downwind by the gust, as the crowns' and the ivy's
+	// once were: its stalk leaves what holds it (the leaves that floated beside the catwalk's posts).
+	detach: ['    turnA = tipW;\n    turnB = normalize(tipW + push);', '    base += push * 0.25;'],
 };
 function plantWind(which: string): (scene: string) => string {
 	return (scene) => {
-		const p = PLANTED[which as (typeof WIND_PLANTS)[number]];
+		const p = PLANTED[which as keyof typeof PLANTED];
 		if (!p) throw new Error(`plant: no such planted bug "${which}" (${WIND_PLANTS.join(', ')})`);
 		if (scene.split(p[0]).length !== 2) throw new Error(`plant: the scene is not as the check knows it (probe.ts PLANTED.${which})`);
 		return scene.replace(p[0], p[1]);

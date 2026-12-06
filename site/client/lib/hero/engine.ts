@@ -10,12 +10,13 @@
  * What moves is given per frame as a `Frame` (story.ts makes it): bone matrices, the fires' lights, which fires are
  * lit. The model itself (`Model`, scene.ts) is uploaded once.
  */
-import { AIR_N, type Air, SOLID_N, TURN, shelterFor, solveAir } from './flow';
+import { AIR_N, type Air, SOLID_N, TURN, leePoint, shelterFor, solveAir } from './flow';
+import { type Collider, type RopePlant, Ropes, type Strand } from './ivy';
 import { type M4, type V3, cross, norm, ortho } from './math';
 import { STRIDE } from './mesh';
-import { COMPOSE, PRESENT, SCENE, SHADOW } from './shaders.wgsl';
+import { COMPOSE, HDR, PRESENT, SCENE, SHADOW } from './shaders.wgsl';
 import { PRINTS } from './world';
-import type { Env, Weather } from './sky';
+import { BOLT_FAR, type Env, type Weather } from './sky';
 
 /** A draw of one plant shape over a run of instances. */
 /** `low`: grass and stems, which are left out of the mirror image the water shows (they are too low to be in it). */
@@ -43,6 +44,9 @@ export type Model = {
 	mirror: boolean;
 	/** The leaves whose dumped water is followed as a drop (plants.ts): for scripts that want to look at one. */
 	drippers?: { p: [number, number, number]; key: number; open: number; ivy?: boolean }[];
+	/** The ivy's hanging strands (world.ts `ivy`), which the engine swings (ivy.ts `Ropes`), and what they may not go into. */
+	strands: Strand[];
+	ivySolids: Collider[];
 	/** The height standing water lies at (the flagstones' top): the plane the mirror image is taken about. */
 	water: number;
 	/** Places on that plane (x, z) round all that can show the mirror image now, given how full the hollows are and whether the stone is wet: the image is drawn only inside their box on the picture. */
@@ -126,6 +130,21 @@ function half(b: number): number {
 /** Where the sun stands in the afternoon: what the wood's unseen crowns and the leaves' baked shading are laid out for. */
 export const SUN: V3 = norm([-0.62, 0.66, 0.42]);
 
+/**
+ * Where a lightning stroke's bolt stands in the picture, from its bearing and the eye's: drawn beyond the clearing, so
+ * only for a stroke on the far side of it from the eye (`face` 1, falling to 0 as the stroke comes round behind it,
+ * where it gives light only); and in the top left, the one place the picture shows the far wood (elsewhere the machine
+ * and the crowns stand before it), so that it never stands in the page's words: `x` across the picture (0..1), in the
+ * bearing's order left to right. For the frame's uniforms and hero-timeline.ts `--strikes`.
+ */
+export function boltPlace(bearing: number, yaw: number, pitch: number): { face: number; x: number } {
+	const { right, fwd } = cameraAxes(yaw, pitch);
+	const fl = Math.hypot(fwd[0], fwd[2]) || 1;
+	const rl = Math.hypot(right[0], right[2]) || 1;
+	const ahead = (Math.cos(bearing) * fwd[0] + Math.sin(bearing) * fwd[2]) / fl;
+	const across = (Math.cos(bearing) * right[0] + Math.sin(bearing) * right[2]) / rl;
+	return { face: Math.min(1, Math.max(0, (ahead + 0.35) / 0.5)), x: 0.03 + 0.24 * (0.5 + 0.5 * across) };
+}
 export function cameraAxes(yaw: number, pitch: number): { right: V3; up: V3; fwd: V3 } {
 	const fwd: V3 = [-Math.cos(pitch) * Math.sin(yaw), -Math.sin(pitch), -Math.cos(pitch) * Math.cos(yaw)];
 	const right = norm(cross(fwd, [0, 1, 0]));
@@ -134,14 +153,31 @@ export function cameraAxes(yaw: number, pitch: number): { right: V3; up: V3; fwd
 }
 
 export type Hdr = 'off' | 'on' | 'map' | 'sim';
-/** The brightest a pixel is lifted above white on a screen that can show it, times white's light (the fire's core). */
-export const HDR_PEAK = 4;
+/** What `Engine.grabNext` read of the canvas as shown: its brightest channel (1 is white) and the share of pixels above white. */
+export type Peak = { max: number; over: number; space: PredefinedColorSpace; format: GPUTextureFormat };
 
 export class Engine {
 	private uni = new Float32Array(U_FLOATS);
 	private uBuf: GPUBuffer;
 	/** The same block with the mirror's flag set, for the pass that draws the scene as the water mirrors it. */
 	private uBufM: GPUBuffer;
+	/** The ivy's hanging strands, stepped on the CPU each frame (`fill`), their points uploaded to `nodeBuf` (group 0, binding 5). */
+	private ropes: Ropes;
+	private nodeBuf: GPUBuffer;
+	/** The lee for the strands, for a way the wind blows (they ask it of steps of direction, ivy.ts `LEE_STEP`, and keep it). */
+	private strandLee = (dir: readonly [number, number], x: number, y: number, z: number) => leePoint(this.air, dir, x, y, z);
+	/** The CPU time the strands took on the last frame, ms (hero-shot --bench reports it). */
+	ropeMs = 0;
+	/** A plant for hero-wind-check: strands that sink into what they hang over, stretch, or shake (ivy.ts `RopePlant`). */
+	set ivyPlant(p: RopePlant | null) {
+		this.ropes.plant = p;
+	}
+	/** Told the strands as each frame has them, and its second (hero-wind-check measures them: into solids, stretched). */
+	onRopes: ((r: Ropes, t: number) => void) | null = null;
+	/** How many times the strands have started again hanging still (ivy.ts `Ropes.starts`). */
+	get ropeStarts(): number {
+		return this.ropes.starts;
+	}
 	private g0M: GPUBindGroup;
 	private mirCol: GPUTexture | null = null;
 	private mirMark: GPUTexture | null = null;
@@ -189,6 +225,13 @@ export class Engine {
 	 * and captures that cannot show it). Set it to 'off' when the window moves to a screen without the range.
 	 */
 	hdr: Hdr = 'off';
+	/** The canvas's colours: 'display-p3' where the screen has that gamut and the canvas took it with the range (`create`). */
+	space: PredefinedColorSpace = 'srgb';
+	/** Read the next frame back as it went to the canvas (`peak`): for scripts/hero-hdr-check.ts, never in the page. */
+	grabNext = false;
+	/** The read of the frame `grabNext` asked for. */
+	peak: Promise<Peak> | null = null;
+	private format: GPUTextureFormat = 'bgra8unorm';
 	lost = false;
 
 	private constructor(
@@ -229,7 +272,10 @@ export class Engine {
 		};
 		const flowTex = tex(AIR_N, this.air.flow);
 		const solidTex = tex(SOLID_N, this.air.solid);
+		const tallTex = tex(SOLID_N, this.air.tallFoot);
 		this.leeTex = tex(AIR_N, new Uint8Array(AIR_N * AIR_N * 4));
+		this.ropes = new Ropes(model.strands, model.ivySolids);
+		this.nodeBuf = d.createBuffer({ size: this.ropes.out.byteLength, usage: B.STORAGE | B.COPY_DST });
 		const airSamp = d.createSampler({ magFilter: 'linear', minFilter: 'linear', addressModeU: 'clamp-to-edge', addressModeV: 'clamp-to-edge' });
 		const g0 = (buffer: GPUBuffer) =>
 			d.createBindGroup({
@@ -240,6 +286,8 @@ export class Engine {
 					{ binding: 2, resource: solidTex.createView() },
 					{ binding: 3, resource: this.leeTex.createView() },
 					{ binding: 4, resource: airSamp },
+					{ binding: 5, resource: { buffer: this.nodeBuf } },
+					{ binding: 6, resource: tallTex.createView() },
 				],
 			});
 		this.g0 = g0(this.uBuf);
@@ -279,23 +327,39 @@ export class Engine {
 		// setting). It is used only when `getConfiguration()` (Chrome 131) says the mode was kept: a browser that drops
 		// it, or has no way to say, gets the plain canvas, where a lift would only clip the fire's colour to white.
 		// Everything up to white is the same numbers either way, sRGB-encoded (the canvas's 'srgb' is extended sRGB
-		// above 1): only what `presentF` lifts goes above.
+		// above 1, measured: 0.5 there reads back 128 in a 2D canvas, as 0.5 does on the plain one): only what
+		// `presentF` lifts goes above. A screen with the P3 gamut gets a 'display-p3' canvas, if it is kept, and
+		// presentF turns the picture's sRGB into P3's numbers for it (the same colours; the room above white is P3's).
+		// This is the one place the canvas is chosen; a screen or browser without any of it gets the plain canvas and
+		// the same picture, clipped at white.
 		let format = navigator.gpu.getPreferredCanvasFormat();
+		let space: PredefinedColorSpace = 'srgb';
 		let bright = false;
+		const usage = GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.COPY_SRC;
 		if (hdr === 'on') {
-			try {
-				ctx.configure({ device, format: 'rgba16float', alphaMode: 'premultiplied', colorSpace: 'srgb', toneMapping: { mode: 'extended' } });
-				bright = ctx.getConfiguration?.()?.toneMapping?.mode === 'extended';
-			} catch {
-				bright = false;
+			const spaces: PredefinedColorSpace[] = matchMedia('(color-gamut: p3)').matches ? ['display-p3', 'srgb'] : ['srgb'];
+			for (const colorSpace of spaces) {
+				try {
+					ctx.configure({ device, format: 'rgba16float', usage, alphaMode: 'premultiplied', colorSpace, toneMapping: { mode: 'extended' } });
+					const got = ctx.getConfiguration?.();
+					bright = got?.toneMapping?.mode === 'extended' && got.colorSpace === colorSpace;
+				} catch {
+					bright = false;
+				}
+				if (bright) {
+					space = colorSpace;
+					break;
+				}
 			}
 		}
 		if (bright) format = 'rgba16float';
-		else ctx.configure({ device, format, alphaMode: 'premultiplied' });
+		else ctx.configure({ device, format, usage, alphaMode: 'premultiplied' });
 		device.pushErrorScope('validation');
-		const pipes = await pipelines(device, format);
+		const pipes = await pipelines(device, format, space === 'display-p3');
 		const engine = new Engine(device, ctx, model, pipes, timing);
 		engine.hdr = hdr === 'on' ? (bright ? 'on' : 'off') : hdr;
+		engine.space = space;
+		engine.format = format;
 		const err = await device.popErrorScope();
 		if (err) {
 			console.error('hero: pipeline error', err.message);
@@ -370,8 +434,12 @@ export class Engine {
 		u.set([...fwd, DEPTH_RANGE], U.camFwd);
 		u.set([...view.centre, view.grid?.[1] ?? 0], U.camPos);
 		u.set([...env.sun, f.time], U.sunDir);
-		u.set([...env.sunCol, 0], U.sunCol);
-		u.set([...env.up, 0], U.skyCol);
+		// (sunCol.w: how near the stroke whose bolt is drawn, 1 overhead to 0 at BOLT_FAR, for its size. skyCol.w: how
+		// bright the cloud is lit from inside by a stroke at any distance, 0..1: sheet lightning, and the far wood's
+		// glow and the pools' under a near one.)
+		const stk = env.weather.strike;
+		u.set([...env.sunCol, stk ? 1 - Math.min(1, Math.max(0, (stk.distance - 300) / (BOLT_FAR - 300))) : 0], U.sunCol);
+		u.set([...env.up, Math.min(1, env.weather.flash * 2.4)], U.skyCol);
 		u.set([...env.down, this.model.water], U.gndCol);
 		const w = env.weather;
 		u.set([w.windDir[0], w.windDir[1], f.wind * w.wind, w.windTurn ?? -1], U.wind);
@@ -380,10 +448,16 @@ export class Engine {
 			this.leeDir = Math.atan2(w.windDir[1], w.windDir[0]);
 			this.device.queue.writeTexture({ texture: this.leeTex }, shelterFor(this.air, w.windDir), { bytesPerRow: AIR_N * 4 }, [AIR_N, AIR_N]);
 		}
+		// The ivy's strands, swung by the same wind (written to the GPU by the caller: render, or probe frame by frame).
+		const r0 = performance.now();
+		this.ropes.at(f.time, { dir: w.windDir, wind: f.wind * w.wind, lee: this.strandLee });
+		this.ropeMs = performance.now() - r0;
+		this.onRopes?.(this.ropes, f.time);
 		// The weather and the hour as a mood (composeF): how cold and heavy (a storm), how much relief (the light back
 		// after rain, the ground still wet and shining), how hushed (fog), how dark.
 		u.set([w.gloom, Math.min(1, 0.8 * w.mist + 0.6 * w.wet * (1 - w.cloud) * (1 - Math.min(1, 4 * w.rain))), w.fog, env.night], U.mood);
-		u.set([w.rain, w.wet, w.pool, Math.min(1, w.fog + 0.5 * w.mist)], U.wx);
+		// (wx.x above 1: the sky opening after a near crack, Weather.pour; dropsOf reads it, all else clamps at 1.)
+		u.set([w.rain * (1 + 0.35 * w.pour), w.wet, w.pool, Math.min(1, w.fog + 0.5 * w.mist)], U.wx);
 		// (Two of the pad's hollows never dry, so there is always water to mirror in.)
 		// The mirror image costs a second pass: it is drawn only while the stone is wet, and eased in (wx2.w) from the
 		// plain water (sky and lamps) the two hollows that never dry show in fair weather.
@@ -395,14 +469,17 @@ export class Engine {
 		u.set([iw, ih, 1 / iw, 1 / ih], U.res);
 		u.set(view.quiet ?? [0, 0, 1, 2], U.quiet);
 		for (let i = 0; i < 2; i++) u.set([...(f.spin?.[i] ?? [0, 0, 0.1]), 0], U.spin + i * 4);
-		// (w: a near stroke's light now, for the little that a flash is lifted above white.)
+		// (w: a near stroke's light now, for the little that a flash is lifted above white and the wet ground's glints.)
 		const st = env.weather.strike;
 		const near = st ? env.weather.flash * (1 - Math.min(1, Math.max(0, (st.distance - 700) / 2500))) : 0;
-		u.set([this.hdr === 'on' ? HDR_PEAK - 1 : 0, this.hdr === 'map' ? 1 : this.hdr === 'sim' ? 2 : 0, HDR_PEAK, near], U.hdr);
+		u.set([this.hdr === 'on' ? 1 : 0, this.hdr === 'map' ? 1 : this.hdr === 'sim' ? 2 : 0, 0, near], U.hdr);
 		u.set([f.scroll, f.typed, (2 * this.model.radius) / SHADOW_SIZE, 0.5], U.misc);
 		u.set([view.shadow[0], env.shafts, view.shadow[1], view.shadow[2]], U.shade);
 		u.set([env.hover, this.plantSel ? 1 : 0, this.inkOff ? 1 : 0, 0], U.hover);
-		u.set([0, 0, 0, w.petals], U.hoverR);
+		// The bolt (composeF): how bright its channel is now, its shape (a number from the stroke), and where across the
+		// picture it stands (`boltPlace`).
+		const place = st && w.bolt > 0 ? boltPlace(st.bearing, view.yaw, view.pitch) : { face: 0, x: 0 };
+		u.set([st ? w.bolt * place.face : 0, st ? (st.at * 0.6180339887) % 1 : 0, place.x, w.petals], U.hoverR);
 		u.set([...this.model.fire, 0], U.fire);
 		if (this.model.roof) u.set(this.model.roof, U.roof);
 		for (let i = 0; i < 16; i++) u[U.lit + i] = f.lit[i] ?? 0;
@@ -428,6 +505,35 @@ export class Engine {
 	 * Draws one frame into the canvas at its current size. `f` is what the story moves, `env` the hour and weather. `internal`: the size the scene is drawn at before it is
 	 * filtered down (the canvas's own size, or more).
 	 */
+	/** Copies the canvas's texture as shown into a buffer (`grabNext`); the returned call reads it once the copy is done. */
+	private grabOf(enc: GPUCommandEncoder, tex: GPUTexture): () => Promise<Peak> {
+		const half = this.format === 'rgba16float';
+		const px = half ? 8 : 4;
+		const bpr = Math.ceil((tex.width * px) / 256) * 256;
+		const buf = this.device.createBuffer({ size: bpr * tex.height, usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ });
+		enc.copyTextureToBuffer({ texture: tex }, { buffer: buf, bytesPerRow: bpr }, [tex.width, tex.height]);
+		return async () => {
+			await buf.mapAsync(GPUMapMode.READ);
+			const raw = buf.getMappedRange();
+			let max = 0;
+			let over = 0;
+			for (let y = 0; y < tex.height; y++) {
+				for (let x = 0; x < tex.width; x++) {
+					let m = 0;
+					for (let c = 0; c < 3; c++) {
+						const v = half ? f16(new DataView(raw).getUint16(y * bpr + x * 8 + c * 2, true)) : new Uint8Array(raw)[y * bpr + x * 4 + c] / 255;
+						m = Math.max(m, v);
+					}
+					max = Math.max(max, m);
+					if (m > 1.0001) over++;
+				}
+			}
+			buf.unmap();
+			buf.destroy();
+			return { max, over: over / (tex.width * tex.height), space: this.space, format: this.format };
+		};
+	}
+
 	render(view: View, f: Frame, env: Env, internal: [number, number]) {
 		if (this.lost) return;
 		const d = this.device;
@@ -437,6 +543,7 @@ export class Engine {
 		const u = this.uni;
 		const w = env.weather;
 		d.queue.writeBuffer(this.uBuf, 0, u);
+		d.queue.writeBuffer(this.nodeBuf, 0, this.ropes.out);
 		if (mirror) {
 			u[U.fire + 3] = 1;
 			d.queue.writeBuffer(this.uBufM, 0, u);
@@ -573,9 +680,10 @@ export class Engine {
 			pass.draw(3);
 			pass.end();
 		}
+		const shownTex = this.ctx.getCurrentTexture();
 		{
 			const pass = enc.beginRenderPass({
-				colorAttachments: [{ view: this.ctx.getCurrentTexture().createView(), clearValue: [0, 0, 0, 0], loadOp: 'clear', storeOp: 'store' }],
+				colorAttachments: [{ view: shownTex.createView(), clearValue: [0, 0, 0, 0], loadOp: 'clear', storeOp: 'store' }],
 				...(timed ? { timestampWrites: { querySet: this.query!, endOfPassWriteIndex: 1 } } : {}),
 			});
 			pass.setPipeline(p.present);
@@ -588,7 +696,10 @@ export class Engine {
 			enc.resolveQuerySet(this.query!, 0, 2, this.queryBuf!, 0);
 			enc.copyBufferToBuffer(this.queryBuf!, 0, this.queryRead!, 0, 16);
 		}
+		const grab = this.grabNext ? this.grabOf(enc, shownTex) : null;
+		this.grabNext = false;
 		d.queue.submit([enc.finish()]);
+		if (grab) this.peak = grab();
 		if (this.pickAt) this.readPick();
 		if (timed) {
 			this.reading = true;
@@ -647,6 +758,8 @@ export class Engine {
 		const UB = U_FLOATS * 4;
 		const n = frames.length;
 		const staging = d.createBuffer({ size: UB * n, usage: B.COPY_SRC | B.COPY_DST });
+		const NB = this.ropes.out.byteLength;
+		const nodeStaging = d.createBuffer({ size: NB * n, usage: B.COPY_SRC | B.COPY_DST });
 		const outBuf = d.createBuffer({ size: per * 16 * n, usage: B.STORAGE | B.COPY_SRC });
 		const read = d.createBuffer({ size: per * 16 * n, usage: B.MAP_READ | B.COPY_DST });
 		const empty = d.createBindGroup({ layout: pipe.getBindGroupLayout(1), entries: [] });
@@ -667,6 +780,8 @@ export class Engine {
 			this.fill(fr.view, fr.f, fr.env, fr.internal);
 			d.queue.writeBuffer(staging, i * UB, this.uni);
 			enc.copyBufferToBuffer(staging, i * UB, this.uBuf, 0, UB);
+			d.queue.writeBuffer(nodeStaging, i * NB, this.ropes.out);
+			enc.copyBufferToBuffer(nodeStaging, i * NB, this.nodeBuf, 0, NB);
 			const pass = enc.beginComputePass();
 			pass.setPipeline(pipe);
 			pass.setBindGroup(0, this.g0);
@@ -680,7 +795,7 @@ export class Engine {
 		await read.mapAsync(GPUMapMode.READ);
 		const got = new Float32Array(read.getMappedRange().slice(0));
 		read.unmap();
-		for (const b of [staging, outBuf, read, inBuf]) b?.destroy();
+		for (const b of [staging, nodeStaging, outBuf, read, inBuf]) b?.destroy();
 		return got;
 	}
 
@@ -787,7 +902,15 @@ export class Engine {
 
 type Pipes = Awaited<ReturnType<typeof pipelines>>;
 
-async function pipelines(d: GPUDevice, format: GPUTextureFormat) {
+/** A half float's value (the HDR canvas's texels, read back by `Engine.grabOf`). */
+function f16(b: number): number {
+	const e = (b >> 10) & 31;
+	const m = b & 1023;
+	const v = e === 0 ? m * 2 ** -24 : e === 31 ? (m ? Number.NaN : Number.POSITIVE_INFINITY) : (1 + m / 1024) * 2 ** (e - 15);
+	return b & 0x8000 ? -v : v;
+}
+
+async function pipelines(d: GPUDevice, format: GPUTextureFormat, p3: boolean) {
 	// (Group 0 is seen by compute too: the checks' probes, Engine.probe.)
 	const VF = GPUShaderStage.VERTEX | GPUShaderStage.FRAGMENT | GPUShaderStage.COMPUTE;
 	// (1 to 4: the air, flow.ts; read by the cards' and plants' vertices and the strokes' fragments.)
@@ -798,6 +921,10 @@ async function pipelines(d: GPUDevice, format: GPUTextureFormat) {
 			{ binding: 2, visibility: VF, texture: { sampleType: 'float' } },
 			{ binding: 3, visibility: VF, texture: { sampleType: 'float' } },
 			{ binding: 4, visibility: VF, sampler: { type: 'filtering' } },
+			// (5: the ivy's strands, ivy.ts.)
+			{ binding: 5, visibility: VF, buffer: { type: 'read-only-storage' } },
+			// (6: the air's tall things alone, flow.ts D.)
+			{ binding: 6, visibility: VF, texture: { sampleType: 'float' } },
 		],
 	});
 	const lScene = d.createBindGroupLayout({
@@ -889,7 +1016,7 @@ async function pipelines(d: GPUDevice, format: GPUTextureFormat) {
 		make({
 			layout: d.createPipelineLayout({ bindGroupLayouts: [l0, lPresent] }),
 			vertex: { module: present, entryPoint: 'fullV' },
-			fragment: { module: present, entryPoint: 'presentF', targets: [{ format }] },
+			fragment: { module: present, entryPoint: 'presentF', targets: [{ format }], constants: { P3: p3 ? 1 : 0 } },
 		}),
 		make({
 			layout: shadowLayout,
