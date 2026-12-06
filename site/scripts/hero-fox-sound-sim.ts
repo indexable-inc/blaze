@@ -114,7 +114,7 @@ export async function renderScene(a: { seed: number; fox: boolean; scene?: FoxSc
 	const send = (c: Cue) => {
 		if (a.fox && !FOX_SOUNDS.has(c.kind)) return;
 		count[c.kind] = (count[c.kind] ?? 0) + 1;
-		sound.event(c.kind, c.x, c.depth, c.strength, c.to, c.key, c.act);
+		sound.event(c.kind, c.at, c.strength, c.to, c.key, c.act);
 	};
 	let frame: Frame | null = null;
 	let step = -1;
@@ -170,7 +170,7 @@ export async function renderSolo(a: { seed: number; solo: Solo }): Promise<Rende
 		for (; next < solo.events.length && solo.events[next][0] <= u + 1e-9; next++) {
 			const [, kind, strength, dur] = solo.events[next];
 			count[kind] = (count[kind] ?? 0) + 1;
-			sound.event(kind, sf.fox.x, sf.fox.depth, strength, undefined, undefined, { delay: 0, dur });
+			sound.event(kind, sf.fox, strength, undefined, undefined, { delay: 0, dur });
 		}
 	};
 	for (let i = 1; i / RATE < solo.seconds - 0.05; i++) {

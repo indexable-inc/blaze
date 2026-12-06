@@ -37,6 +37,7 @@
  *
  * Reads the inline SVGs from `crates/blaze-site/assets/` and the posts from `site/gen/tweets.json` + `site/static/tweets/`.
  */
+import { createHash } from 'node:crypto';
 import { existsSync, readFileSync } from 'node:fs';
 import path from 'node:path';
 import { filmJson, type FilmScript } from './film';
@@ -755,6 +756,12 @@ export function renderHomeHtml(repoRoot: string, base: string, origin: string, f
 
 	const canonical = origin ? `<link rel="canonical" href="${esc(origin + base + '/')}" />\n` : '';
 	const ogImage = origin ? `${origin}${base}/og.png` : href('/og.png');
+	// The link preview's loop (scripts/og-video.ts): og.png alive, played inline by iMessage, Discord and Facebook. Its
+	// URL names its bytes (`?v=`): a crawler that kept the last one fetches the new one. Below, twitter:card comes
+	// before og:type: Discord takes the last layout tag, and only `video.other` gives its inline player (X reads
+	// twitter:card wherever it is).
+	const ogMp4 = readFileSync(path.join(repoRoot, 'site/static/og.mp4'));
+	const ogVideo = `${origin ? `${origin}${base}/og.mp4` : href('/og.mp4')}?v=${createHash('sha256').update(ogMp4).digest('hex').slice(0, 12)}`;
 	const headline = 'The Rust compiler built for AI agents.';
 	const pageTitle = 'blaze: the Rust compiler built for AI agents';
 	const description =
@@ -818,7 +825,8 @@ export function renderHomeHtml(repoRoot: string, base: string, origin: string, f
 <link rel="icon" type="image/svg+xml" href="${esc(href('/brand/blaze-icon-dark.svg'))}" />
 <link rel="apple-touch-icon" href="${esc(href('/brand/blaze-icon-dark-180.png'))}" />
 <meta name="description" content="${esc(description)}" />
-${canonical}<meta property="og:type" content="website" />
+<meta name="twitter:card" content="summary_large_image" />
+${canonical}<meta property="og:type" content="video.other" />
 <meta property="og:site_name" content="blaze" />
 <meta property="og:title" content="${esc(pageTitle)}" />
 <meta property="og:description" content="${esc(description)}" />
@@ -826,7 +834,11 @@ ${canonical}<meta property="og:type" content="website" />
 <meta property="og:image" content="${esc(ogImage)}" />
 <meta property="og:image:width" content="1200" />
 <meta property="og:image:height" content="630" />
-<meta name="twitter:card" content="summary_large_image" />
+<meta property="og:video" content="${esc(ogVideo)}" />
+<meta property="og:video:secure_url" content="${esc(ogVideo)}" />
+<meta property="og:video:type" content="video/mp4" />
+<meta property="og:video:width" content="1200" />
+<meta property="og:video:height" content="630" />
 <meta name="twitter:title" content="${esc(pageTitle)}" />
 <meta name="twitter:description" content="${esc(description)}" />
 <meta name="twitter:image" content="${esc(ogImage)}" />
@@ -840,7 +852,7 @@ ${renderDefs()}
 
   <section class="hero machine" id="top">
     ${renderBar(href, ycSvg, 'home')}
-    <figure class="print" data-hero="${esc(href('/js/hero.js'))}">
+    <figure class="print" data-hero="${esc(href('/js/hero.js'))}" data-igniter="${esc(href('/sound/igniter.wav'))}">
       <picture class="print-still">
         <source media="(max-width: 700px)" srcset="${esc(href('/brand/first-fire-phone.webp'))}" width="1200" height="1500" />
         <img src="${esc(href('/brand/first-fire.webp'))}" width="2400" height="1350" alt="An isometric pixel-art scene: in an overgrown clearing a small robot types at an old terminal wired to a huge sleeping furnace-engine covered in vines. A little fox with a flame on its tail sits beside it." />

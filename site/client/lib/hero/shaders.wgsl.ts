@@ -18,7 +18,11 @@
 import { EYE, REEL } from './motion';
 import { AIR_WGSL } from './flow';
 import { GUST, WIND_WGSL } from './wind';
-import { CATWALK, FLOOR, GLASS, GLASS_KINDS, MUD, PAD, PLACES, POOLS, PRINTS, ROBOT_PRINT, FOX_PRINT, ROOF, SLAB, SOLIDS, SPILLS } from './world';
+import { TRAMPLE_CS, TRAMPLE_VS } from './trample.wgsl';
+import { BONE, BONES, CATWALK, FLOOR, GLASS, GLASS_KINDS, MUD, PAD, PLACES, POOLS, PRINTS, ROBOT_PRINT, FOX_PRINT, ROOF, SLAB, SOLIDS, SPILLS } from './world';
+
+/** The spare mark (solidF) that says a pixel is a bird's: compose quantises it to BIRD_PALETTE alone. */
+export const BIRD_MARK = 0.005;
 
 /** The big things that stand in the firebox's light and throw a shadow in it (world.ts SOLIDS, as boxes). */
 const BLOCKS = SOLIDS.filter((s) => ['machine', 'cabinets', 'socket', 'desk', 'crate', 'drum', 'drum-lying', 'stove', 'post', 'husk-terminal'].includes(s.name));
@@ -61,7 +65,7 @@ struct G {
   lights: array<Light, 12>,
   rings: array<vec4f, 6>,  // where something stepped in water: x, z, when (the smooth clock), how hard
   walk: array<vec4f, 2>,   // the robot and the fox: x, z, half their width, their top (y)
-  bones: array<mat4x4f, 48>,
+  bones: array<mat4x4f, ${BONES}>,
   roof: array<vec4f, ${(ROOF.nx * ROOF.nz) / 4}>,
   quiet: vec4f,      // the quiet side of the picture (engine.ts View.quiet): 1 where a*u + b*v is past w, 0 before z
   spin: array<vec4f, 2>,   // the tape unit's reels (motion.ts): angle, speed (radians a second), the tape's radius on it
@@ -353,6 +357,17 @@ fn printsAt(p: vec2f) -> f32 {
     let e = g.prints[k];
     let age = t - e.z;
     let code = u32(e.w);
+    if ((code & 8192u) != 0u) {
+      // The tail fire's scorch (behave.ts printsNow): a black ragged ring of burnt grass with a sooty middle, as dark
+      // as its take, fading out over a minute from when it was put out. Not a print: left out of the trails' counts.
+      let sd = p - e.xy;
+      let sr = length(sd);
+      if (age < 0.0 || age > 60.0 || sr > 0.34) { continue; }
+      let edge = 0.21 + 0.05 * (vnoise(p * 19.0) - 0.5) + 0.03 * sin(atan2(sd.y, sd.x) * 5.0 + e.x * 7.0);
+      let soot = (1.0 - smoothstep(edge * 0.6, edge, sr)) * (0.8 + 0.2 * vnoise(p * 47.0));
+      dark = max(dark, soot * f32((code >> 1u) & 7u) / 7.0 * (1.0 - smoothstep(15.0, 60.0, age)));
+      continue;
+    }
     let take = f32((code >> 1u) & 7u) / 7.0;
     let life = mix(30.0, 60.0, max(wet, step(0.95, take))) / wash;
     if (age < 0.0 || age > life) { continue; }
@@ -711,7 +726,7 @@ fn plant(v: vec4f, i0: vec4f, i1: vec4f, i2: vec4f, nod: f32) -> Plant {
   o.nrm = turnBy(vec3f(n.z * yaws, n.y, n.z * yawc), turnA, turnB);
   return o;
 }
-`;
+${TRAMPLE_VS}`;
 
 export const SHADOW = /* wgsl */ `
 ${COMMON}
@@ -720,11 +735,18 @@ ${PLANT_VS_IO}
 @vertex fn solid(v: SIn) -> @builtin(position) vec4f {
   return g.sunProj * (g.bones[v.aux.x] * vec4f(v.pos + hung(v), 1.0));
 }
-@vertex fn plantV(@location(0) v: vec4f, @location(1) i0: vec4f, @location(2) i1: vec4f, @location(3) i2: vec4f) -> @builtin(position) vec4f {
-  let p = plant(v, i0, i1, i2, 0.0);
+@vertex fn plantV(@location(0) v: vec4f, @location(1) i0: vec4f, @location(2) i1: vec4f, @location(3) i2: vec4f, @builtin(instance_index) ix: u32) -> @builtin(position) vec4f {
+  let p = trample(plant(v, i0, i1, i2, 0.0), v, i0, i1, ix);
   return g.sunProj * vec4f(p.pos, 1.0);
 }
 `;
+
+/** The pass that bends the rooted plants out of the bodies and steps what they remember (trample.ts). */
+export const TRAMPLE = /* wgsl */ `
+${COMMON}
+${SOLID_VS_IO}
+${PLANT_VS_IO}
+${TRAMPLE_CS}`;
 
 /**
  * Rain's first drops on what faces the sky (solidF's wet): 1 on a drop, 0 between. Round drops scattered over the
@@ -869,6 +891,11 @@ fn lightOn(alb: vec3f, n: vec3f, wpos: vec3f, bake: f32, wrap: f32) -> vec3f {
   fire = fire / (1.0 + 0.45 * max(fire.r, max(fire.g, fire.b)));
   return alb * (sun * (1.0 - 0.8 * quiet) + amb + fire * (0.4 + 0.6 * bake) * (1.0 - 0.5 * quiet));
 }
+
+// The birds' parts (every bone of each, world.ts BONE): their pixels keep to the birds' own colours (BIRD_MARK).
+fn isBird(b: u32) -> bool { return ${Object.entries(BONE).filter(([name]) => name.startsWith('bird')).map(([, v]) => `b == ${v}u`).join(' || ')}; }
+// A bird's spare mark: compose quantises its pixels to BIRD_PALETTE alone.
+const BIRD_MARK = ${f(BIRD_MARK)};
 
 fn encode(c: vec3f) -> vec3f {
   // A soft shoulder, then sRGB.
@@ -1747,7 +1774,8 @@ fn glassAt(at: GlassAt, wpos: vec3f, n0: vec3f, behind: vec3f, runs: bool) -> Gl
   var o: FOut;
   o.col = vec4f(mix(encode(c), paint.rgb, paint.a), hot(heat));
   // The spare mark: 0 a solid; 0.02 glass that glows (the firebox door, the terminal's screen: rain is not drawn across it); 0.06 to 0.18 wet flagstone (how wet); 0.22 to 0.48 standing water (how much of it is
-  // mirror); 1 plants.
+  // mirror); 1 plants; BIRD_MARK a bird.
+  if (isBird(i.aux.x)) { spare = BIRD_MARK; }
   o.mark = markOf(n, i.aux.w, spare);
   return o;
 }
@@ -1760,8 +1788,9 @@ struct POut {
   @location(3) tip: f32,
   @location(4) load: f32,
 };
-@vertex fn plantV(@location(0) v: vec4f, @location(1) i0: vec4f, @location(2) i1: vec4f, @location(3) i2: vec4f) -> POut {
-  let p = plant(v, i0, i1, i2, 1.0);
+@vertex fn plantV(@location(0) v: vec4f, @location(1) i0: vec4f, @location(2) i1: vec4f, @location(3) i2: vec4f, @builtin(instance_index) ix: u32) -> POut {
+  // (Bent out of the bodies that go through it: trample.ts.)
+  let p = trample(plant(v, i0, i1, i2, 1.0), v, i0, i1, ix);
   var o: POut;
   o.wpos = p.pos;
   o.nrm = p.nrm;
@@ -1905,7 +1934,7 @@ fn carried(i0: vec4f, i1: vec4f, i2: vec4f) -> Carried {
     let take = step(hash11(fr.y * 1.7 + i1.y * 13.0), clamp((g.wind.z - 0.45) * 0.9, 0.0, 0.9));
     let on = take * step(0.0, sn) * step(sn, 1.4) * (1.0 - smoothstep(0.08, 0.35, g.wx.y));
     let hop = 0.3 * (0.4 + hash11(i1.y * 5.0)) * sin(clamp(sn / 1.4, 0.0, 1.0) * 3.14159);
-    pos = carrySince(pos, clamp(sn, 0.0, 1.4) * (1.6 + 0.9 * hash11(i1.y * 3.0)), t - max(sn, 0.0)) + vec3f(0.12 * sin(sn * 5.0 + i1.y * 9.0), hop, 0.12 * cos(sn * 4.0 + i1.y * 7.0));
+    pos = carrySince(pos, clamp(sn, 0.0, 1.4) * (1.6 + 0.9 * hash11(i1.y * 3.0)), t - max(sn, 0.0), false) + vec3f(0.12 * sin(sn * 5.0 + i1.y * 9.0), hop, 0.12 * cos(sn * 4.0 + i1.y * 7.0));
     let ko = keepOut(pos);
     pos = ko.xyz;
     show = ko.w;
@@ -1919,8 +1948,9 @@ fn carried(i0: vec4f, i1: vec4f, i2: vec4f) -> Carried {
     let take = step(hash11(fr.y * 2.3 + i1.y * 17.0), clamp((g.wind.z - 0.62) * 1.1, 0.0, 0.6));
     prog = fr.x / 1.8;
     let run = min(fr.x, 1.8) * ${f(GUST.speed)};
-    pos = carrySince(pos, run, t - fr.x) + vec3f(0.0, 0.05 * run, 0.0);
-    let ko = keepOut(pos);
+    let hy = pos.y;
+    pos = carrySince(pos, run, t - fr.x, true) + vec3f(0.0, 0.05 * run, 0.0);
+    let ko = keepOutAt(pos, hy);
     pos = ko.xyz;
     show = ko.w;
     size *= take * step(prog, 1.0) * step(g.fire.w, 0.5);
@@ -1981,9 +2011,14 @@ fn carried(i0: vec4f, i1: vec4f, i2: vec4f) -> Carried {
     // lifted or dropped after. Carried from half its drop so far, its start slid each frame onto a new streamline, and
     // where the air parts round a post the next one ran down the post's other side: a seed jumped 0.45 m a frame.)
     let ride = 0.5 * (-1.76 * k + 0.5664 * (1.0 - k));
-    let run = carrySince(pos + vec3f(0.0, ride, 0.0), clamp(s, 0.0, 3.2) * 2.4, t - max(s, 0.0));
-    pos = vec3f(run.x, pos.y + drop, run.z) + vec3f(sin(s * 5.0 + i1.y * 20.0) * 0.25, 0.2 * sin(s * 7.0 + i1.y * 9.0), cos(s * 4.0 + i1.y * 13.0) * 0.25);
-    let ko = keepOut(pos);
+    let run = carrySince(pos + vec3f(0.0, ride, 0.0), clamp(s, 0.0, 3.2) * 2.4, t - max(s, 0.0), true);
+    let hy = pos.y + ride;
+    // (Its flutter, 25 cm either way off its streamline, dies within 87 cm of a tall thing's footprint, where it
+    // would take it in: put out again by keepOut, round a corner of the cabinets or the terminal, a torn leaf popped
+    // 8 art px in a frame, 4 a second. Over 30 cm a seed at 6 m/s lost its flutter in three frames and popped too.)
+    let room = smoothstep(AIR_GAP, AIR_GAP + 0.8, tallFoot(run.xz).x);
+    pos = vec3f(run.x, pos.y + drop, run.z) + vec3f(sin(s * 5.0 + i1.y * 20.0) * 0.25 * room, 0.2 * sin(s * 7.0 + i1.y * 9.0), cos(s * 4.0 + i1.y * 13.0) * 0.25 * room);
+    let ko = keepOutAt(pos, hy);
     pos = ko.xyz;
     show = ko.w;
     flap = 0.3 + 0.7 * abs(sin(s * 9.0 + i1.y * 31.0));
@@ -2237,9 +2272,26 @@ fn cardShade(i: COut) -> FOut {
     o.mark = vec4f(0.5, 0.5, 1.0, 0.0);
     return o;
   }
+  if (kind > 3.5 && kind < 4.5 && i.col.a > 0.5) {
+    // The splice's fizz (story.ts, sky.ts Weather.fizz): a blue-white point, white through its middle and the middle
+    // well above white, for the few hundredths of a second each lives; its strength, 0.5..1, says how hot.
+    if (r > 0.62) { discard; }
+    let pale = step(r, 0.24);
+    o.col = vec4f(mix(i.col.rgb, vec3f(0.95, 0.98, 1.0), pale), hot(pale * (i.col.a - 0.1)));
+    o.mark = vec4f(0.5, 0.5, 1.0, 0.0);
+    return o;
+  }
   if (kind < 1.5 || kind > 2.5) {
     if (r > 0.62) { discard; }
     let core = step(r, 0.34);
+    if (kind > 3.5 && i.col.b > i.col.r + 0.15) {
+      // A cold spark (blue: the firebox's igniter, and its gas's first lick of flame): its colour, a small middle
+      // white and a little above it.
+      let pale = step(r, 0.2);
+      o.col = vec4f(mix(i.col.rgb, vec3f(0.92, 0.96, 1.0), pale), hot(0.3 * pale));
+      o.mark = vec4f(0.5, 0.5, 1.0, 0.0);
+      return o;
+    }
     if (kind > 2.5) {
       // An ember: pale and above white as it leaves the fire, then orange, then a red that is going out.
       let u = i.k.y;
@@ -2295,6 +2347,25 @@ export const PALETTE = [
 	'#5a5a28', '#7a7a2c', '#a39234', '#c9ab45',
 	'#3a2a40', '#5a3a4a',
 ];
+/**
+ * The colours a bird's pixels may take (of `PALETTE`): the darks, rust to its brightest orange and the fire's reds (a
+ * robin's breast and back), the warm greys, the sand and the iron greys (a tit's). Not the greens, yellows, olives,
+ * pinks or plums: a bird's browns lit dimly lie between those and its own, and quantised to the whole palette a bird in
+ * flight, its light changing a little each frame, came out yellow-green one frame and pink the next.
+ * (scripts/hero-bird-check.ts --render holds every bird pixel to these.)
+ */
+export const BIRD_PALETTE = [
+	'#14121a', '#1f1d2b', '#2a2a3a',
+	'#2f1e22', '#4a2a26', '#6b3a2a', '#8f4f2b', '#b56b32', '#d48a45',
+	'#232838', '#343c4f', '#4a566b', '#66758a', '#8a99a8', '#b3bfc4',
+	'#4c4a4a', '#6e6a62', '#8f8a7c', '#b1ab97', '#d0c9b0',
+	'#7d6e58', '#a8977a', '#c9b994', '#e2d6b3', '#f3ecd2',
+	'#7a1f1a', '#b3321d', '#d6401c', '#ee7a2b', '#f6a53a',
+];
+const wgslOf = (h: string) => {
+	const n = parseInt(h.slice(1), 16);
+	return `vec3f(${((n >> 16) / 255).toFixed(4)}, ${(((n >> 8) & 255) / 255).toFixed(4)}, ${((n & 255) / 255).toFixed(4)})`;
+};
 const palWgsl = PALETTE.map((h) => {
 	const n = parseInt(h.slice(1), 16);
 	return `vec3f(${((n >> 16) / 255).toFixed(4)}, ${(((n >> 8) & 255) / 255).toFixed(4)}, ${((n & 255) / 255).toFixed(4)})`;
@@ -2318,6 +2389,8 @@ ${FULL}
 
 const NPAL = ${PALETTE.length};
 const PAL = array<vec3f, NPAL>(${palWgsl});
+const NBPAL = ${BIRD_PALETTE.length};
+const BPAL = array<vec3f, NBPAL>(${BIRD_PALETTE.map(wgslOf).join(', ')});
 const BAYER = array<f32, 16>(0.0, 8.0, 2.0, 10.0, 12.0, 4.0, 14.0, 6.0, 3.0, 11.0, 1.0, 9.0, 15.0, 7.0, 13.0, 5.0);
 
 fn dAt(p: vec2i) -> f32 { return textureLoad(depthT, p, 0); }
@@ -2326,6 +2399,20 @@ fn nearestPal(c: vec3f) -> vec3f {
   var best = pal[0];
   var bd = 1e9;
   for (var k = 0; k < NPAL; k++) {
+    let e = (pal[k] - c) * vec3f(0.55, 0.77, 0.4);
+    // Lightness counts for more than hue: a ramp should step in value first.
+    let l = dot(pal[k] - c, vec3f(0.299, 0.587, 0.114));
+    let dd = dot(e, e) + l * l * 1.4;
+    if (dd < bd) { bd = dd; best = pal[k]; }
+  }
+  return best;
+}
+// The same, from the birds' colours alone (BIRD_PALETTE).
+fn nearestBird(c: vec3f) -> vec3f {
+  var pal = BPAL;
+  var best = pal[0];
+  var bd = 1e9;
+  for (var k = 0; k < NBPAL; k++) {
     let e = (pal[k] - c) * vec3f(0.55, 0.77, 0.4);
     // Lightness counts for more than hue: a ramp should step in value first.
     let l = dot(pal[k] - c, vec3f(0.299, 0.587, 0.114));
@@ -2650,7 +2737,7 @@ fn segDist(p: vec2f, a: vec2f, b: vec2f) -> f32 {
   // Ordered dither, then the palette.
   // The dither's grid is the world's, not the glass's: when the camera steps an art pixel, the pattern goes with the things.
   let b = (BAYER[((px.y + i32(g.camPos.w)) & 3) * 4 + ((px.x + i32(g.camUp.w)) & 3)] + 0.5) / 16.0 - 0.5;
-  rgb = nearestPal(rgb + b * 0.085);
+  if (abs(m.z - ${f(BIRD_MARK)}) < 0.002) { rgb = nearestBird(rgb + b * 0.085); } else { rgb = nearestPal(rgb + b * 0.085); }
   // The bolt, beyond the clearing (boltAt): in stepped bands of the palette's cold colours, a white core, a pale blue
   // halo and a dithered deep blue round it, seen only where the picture shows what is far (the far wood between the
   // trunks: anything near stands before it) and faint in the quiet side. Between its return strokes the channel

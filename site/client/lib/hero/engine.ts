@@ -10,12 +10,14 @@
  * What moves is given per frame as a `Frame` (story.ts makes it): bone matrices, the fires' lights, which fires are
  * lit. The model itself (`Model`, scene.ts) is uploaded once.
  */
+import type { BirdMove } from './birds';
 import { AIR_N, type Air, SOLID_N, TURN, leePoint, shelterFor, solveAir } from './flow';
 import { type Collider, type RopePlant, Ropes, type Strand } from './ivy';
 import { type M4, type V3, cross, norm, ortho } from './math';
 import { STRIDE } from './mesh';
-import { COMPOSE, HDR, PRESENT, SCENE, SHADOW } from './shaders.wgsl';
-import { PRINTS } from './world';
+import { COMPOSE, HDR, PRESENT, SCENE, SHADOW, TRAMPLE } from './shaders.wgsl';
+import { TRAMPLE_FLOATS, Trample } from './trample';
+import { BONES, PRINTS } from './world';
 import { BOLT_FAR, type Env, type Weather } from './sky';
 
 /** A draw of one plant shape over a run of instances. */
@@ -55,6 +57,8 @@ export type Model = {
 export type LightSpec = { pos: V3; radius: number; col: V3 };
 export type Frame = {
 	time: number;
+	/** What the Sim asked of the birds lately (behave.ts `Sim.birdMoves`): birds.ts `birdBones` poses them from it on either clock. */
+	birdMoves?: BirdMove[];
 	/** Superseded by `Env` (sky.ts), which the engine reads: story.ts may stop filling it. */
 	sky?: { sun: V3; up: V3; down: V3 };
 	bones: M4[];
@@ -105,11 +109,10 @@ export type View = {
 	grid?: [number, number];
 };
 
-const U = { viewProj: 0, sunProj: 16, camRight: 32, camUp: 36, camFwd: 40, camPos: 44, sunDir: 48, sunCol: 52, skyCol: 56, gndCol: 60, wind: 64, ptr: 68, res: 72, misc: 76, shade: 80, hover: 84, hoverR: 88, fire: 92, wx: 96, wx2: 100, lit: 104, lights: 120, rings: 216, walk: 240, bones: 248, roof: 1016, quiet: 1544, spin: 1548, hdr: 1556, mood: 1560, prints: 1564 } as const;
-const U_FLOATS = 1564 + PRINTS * 4;
+const U = { viewProj: 0, sunProj: 16, camRight: 32, camUp: 36, camFwd: 40, camPos: 44, sunDir: 48, sunCol: 52, skyCol: 56, gndCol: 60, wind: 64, ptr: 68, res: 72, misc: 76, shade: 80, hover: 84, hoverR: 88, fire: 92, wx: 96, wx2: 100, lit: 104, lights: 120, rings: 216, walk: 240, bones: 248, roof: 248 + BONES * 16, quiet: 776 + BONES * 16, spin: 780 + BONES * 16, hdr: 788 + BONES * 16, mood: 792 + BONES * 16, prints: 796 + BONES * 16 } as const;
+const U_FLOATS = U.prints + PRINTS * 4;
 /** No footprints (a frame without them): all long gone. */
 const NO_PRINTS = new Float32Array(PRINTS * 4).fill(-1e9);
-const MAX_BONES = 48;
 const MAX_LIGHTS = 12;
 const SHADOW_SIZE = 2048;
 const MAX_DYN_CARDS = 64;
@@ -203,6 +206,16 @@ export class Engine {
 	private pickBuf: GPUBuffer | null = null;
 	private picking = false;
 	private g0: GPUBindGroup;
+	/**
+	 * The grass where a body goes through it (trample.ts): the bodies' capsules (group 0, binding 7), each rooted
+	 * plant's bend and memory (binding 8, two vec4s each; the first `trN` instances), and the compute pass's own groups.
+	 */
+	private trample = new Trample();
+	private capsBuf: GPUBuffer;
+	private trBuf: GPUBuffer;
+	private trN: number;
+	private g0T: GPUBindGroup;
+	private gT: GPUBindGroup;
 	/** The air round the solids (flow.ts): the flow (A), what is solid (B), and the lee for the wind now (C). */
 	private air: Air;
 	private leeTex: GPUTexture;
@@ -253,7 +266,7 @@ export class Engine {
 		this.vBuf = mk(model.vertices, B.VERTEX);
 		this.iBuf = mk(model.indices, B.INDEX);
 		this.pvBuf = mk(model.plantVerts, B.VERTEX);
-		this.piBuf = mk(model.plantInst, B.VERTEX);
+		this.piBuf = mk(model.plantInst, B.VERTEX | B.STORAGE);
 		this.quadBuf = mk(new Float32Array([-1, -1, 1, -1, 1, 1, -1, -1, 1, 1, -1, 1]), B.VERTEX);
 		this.cardBuf = mk(model.cards, B.VERTEX);
 		this.nCards = model.cards.length / 12;
@@ -276,10 +289,16 @@ export class Engine {
 		this.leeTex = tex(AIR_N, new Uint8Array(AIR_N * AIR_N * 4));
 		this.ropes = new Ropes(model.strands, model.ivySolids);
 		this.nodeBuf = d.createBuffer({ size: this.ropes.out.byteLength, usage: B.STORAGE | B.COPY_DST });
+		// (The rooted plants are the instances before the first that is not: plants.ts lays them first.)
+		let trN = 0;
+		for (let i = 0; i < model.plantInst.length / 12; i++) if (model.plantInst[i * 12 + 7] < 0.5) trN = i + 1;
+		this.trN = trN;
+		this.capsBuf = d.createBuffer({ size: TRAMPLE_FLOATS * 4, usage: B.STORAGE | B.COPY_DST });
+		this.trBuf = d.createBuffer({ size: Math.max(1, trN) * 32, usage: B.STORAGE });
 		const airSamp = d.createSampler({ magFilter: 'linear', minFilter: 'linear', addressModeU: 'clamp-to-edge', addressModeV: 'clamp-to-edge' });
-		const g0 = (buffer: GPUBuffer) =>
+		const g0 = (buffer: GPUBuffer, trample = true) =>
 			d.createBindGroup({
-				layout: pipes.l0,
+				layout: trample ? pipes.l0 : pipes.l0T,
 				entries: [
 					{ binding: 0, resource: { buffer } },
 					{ binding: 1, resource: flowTex.createView() },
@@ -288,10 +307,21 @@ export class Engine {
 					{ binding: 4, resource: airSamp },
 					{ binding: 5, resource: { buffer: this.nodeBuf } },
 					{ binding: 6, resource: tallTex.createView() },
+					{ binding: 7, resource: { buffer: this.capsBuf } },
+					...(trample ? [{ binding: 8, resource: { buffer: this.trBuf } }] : []),
 				],
 			});
 		this.g0 = g0(this.uBuf);
 		this.g0M = g0(this.uBufM);
+		// (The compute pass writes the bends, so its group 0 leaves them out.)
+		this.g0T = g0(this.uBuf, false);
+		this.gT = d.createBindGroup({
+			layout: pipes.lT,
+			entries: [
+				{ binding: 0, resource: { buffer: this.piBuf } },
+				{ binding: 1, resource: { buffer: this.trBuf } },
+			],
+		});
 		this.gScene = d.createBindGroup({
 			layout: pipes.lScene,
 			entries: [
@@ -313,7 +343,8 @@ export class Engine {
 	}
 
 	/** A renderer on `canvas` for `model`, or the reason there is none. */
-	static async create(canvas: HTMLCanvasElement, model: Model, timing = false, hdr: Hdr = 'off'): Promise<Engine | string> {
+	/** `plant`: an edit to every module's source, for a check's planted bug (scripts/hero-trample-check.ts --plant). */
+	static async create(canvas: HTMLCanvasElement, model: Model, timing = false, hdr: Hdr = 'off', plant?: (wgsl: string) => string): Promise<Engine | string> {
 		if (!('gpu' in navigator) || !navigator.gpu) return 'no WebGPU';
 		const adapter = await navigator.gpu.requestAdapter({ powerPreference: 'high-performance' }).catch(() => null);
 		if (!adapter) return 'no WebGPU adapter';
@@ -355,7 +386,7 @@ export class Engine {
 		if (bright) format = 'rgba16float';
 		else ctx.configure({ device, format, usage, alphaMode: 'premultiplied' });
 		device.pushErrorScope('validation');
-		const pipes = await pipelines(device, format, space === 'display-p3');
+		const pipes = await pipelines(device, format, space === 'display-p3', plant);
 		const engine = new Engine(device, ctx, model, pipes, timing);
 		engine.hdr = hdr === 'on' ? (bright ? 'on' : 'off') : hdr;
 		engine.space = space;
@@ -493,7 +524,7 @@ export class Engine {
 				u.set([L.pos[0], L.pos[1], L.pos[2], L.radius, L.col[0], L.col[1], L.col[2], 0], o);
 			} else u.set([0, -100, 0, 0.001, 0, 0, 0, 0], o);
 		}
-		for (let i = 0; i < MAX_BONES; i++) {
+		for (let i = 0; i < BONES; i++) {
 			const b = f.bones[i];
 			if (b) u.set(b, U.bones + i * 16);
 			else u.set([1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1], U.bones + i * 16);
@@ -551,11 +582,14 @@ export class Engine {
 		}
 		const nDyn = Math.min(MAX_DYN_CARDS, f.cards.length / 12);
 		if (nDyn > 0) d.queue.writeBuffer(this.dynBuf, 0, f.cards.buffer, f.cards.byteOffset, nDyn * 48);
+		d.queue.writeBuffer(this.capsBuf, 0, this.trample.frame(f.bones, f.time));
 
 		const enc = d.createCommandEncoder();
 		const p = this.pipes;
 		const m = this.model;
 		const timed = this.query && !this.reading;
+		// The rooted plants bent out of the bodies, and what they remember stepped (trample.ts): before anything draws them.
+		this.trampleStep(enc);
 		{
 			const pass = enc.beginRenderPass({
 				colorAttachments: [],
@@ -733,6 +767,16 @@ export class Engine {
 	 * copy of the scene's source: a check's planted bug. `input`, if given, is `cards: array<vec4f>` (group 2,
 	 * binding 1, read only): what the kernel is to ask about (instances, three vec4s each).
 	 */
+	/** The trample pass (trample.ts): the rooted plants' bends out of the bodies in `capsBuf`, for the frame in `uBuf`. */
+	private trampleStep(enc: GPUCommandEncoder) {
+		if (this.trN === 0) return;
+		const pass = enc.beginComputePass();
+		pass.setPipeline(this.pipes.trample);
+		pass.setBindGroup(0, this.g0T);
+		pass.setBindGroup(1, this.gT);
+		pass.dispatchWorkgroups(Math.ceil(this.trN / 64));
+		pass.end();
+	}
 	async probe(frames: { view: View; f: Frame; env: Env; internal: [number, number] }[], kernel: string, groups: [number, number, number], per: number, patch?: (scene: string) => string, input?: Float32Array): Promise<Float32Array> {
 		const d = this.device;
 		const key = `${patch ? 'planted' : ''}${input ? 'in' : ''}${kernel}`;
@@ -760,6 +804,8 @@ export class Engine {
 		const staging = d.createBuffer({ size: UB * n, usage: B.COPY_SRC | B.COPY_DST });
 		const NB = this.ropes.out.byteLength;
 		const nodeStaging = d.createBuffer({ size: NB * n, usage: B.COPY_SRC | B.COPY_DST });
+		const CB = TRAMPLE_FLOATS * 4;
+		const capsStaging = d.createBuffer({ size: CB * n, usage: B.COPY_SRC | B.COPY_DST });
 		const outBuf = d.createBuffer({ size: per * 16 * n, usage: B.STORAGE | B.COPY_SRC });
 		const read = d.createBuffer({ size: per * 16 * n, usage: B.MAP_READ | B.COPY_DST });
 		const empty = d.createBindGroup({ layout: pipe.getBindGroupLayout(1), entries: [] });
@@ -782,6 +828,11 @@ export class Engine {
 			enc.copyBufferToBuffer(staging, i * UB, this.uBuf, 0, UB);
 			d.queue.writeBuffer(nodeStaging, i * NB, this.ropes.out);
 			enc.copyBufferToBuffer(nodeStaging, i * NB, this.nodeBuf, 0, NB);
+			// (The bodies' capsules as that frame has them, and the rooted plants bent out of them as the page bends them:
+			// frames asked in a row step what the plants remember, as frames drawn do.)
+			d.queue.writeBuffer(capsStaging, i * CB, this.trample.frame(fr.f.bones, fr.f.time));
+			enc.copyBufferToBuffer(capsStaging, i * CB, this.capsBuf, 0, CB);
+			this.trampleStep(enc);
 			const pass = enc.beginComputePass();
 			pass.setPipeline(pipe);
 			pass.setBindGroup(0, this.g0);
@@ -795,7 +846,7 @@ export class Engine {
 		await read.mapAsync(GPUMapMode.READ);
 		const got = new Float32Array(read.getMappedRange().slice(0));
 		read.unmap();
-		for (const b of [staging, nodeStaging, outBuf, read, inBuf]) b?.destroy();
+		for (const b of [staging, nodeStaging, capsStaging, outBuf, read, inBuf]) b?.destroy();
 		return got;
 	}
 
@@ -910,7 +961,7 @@ function f16(b: number): number {
 	return b & 0x8000 ? -v : v;
 }
 
-async function pipelines(d: GPUDevice, format: GPUTextureFormat, p3: boolean) {
+async function pipelines(d: GPUDevice, format: GPUTextureFormat, p3: boolean, planted?: (wgsl: string) => string) {
 	// (Group 0 is seen by compute too: the checks' probes, Engine.probe.)
 	const VF = GPUShaderStage.VERTEX | GPUShaderStage.FRAGMENT | GPUShaderStage.COMPUTE;
 	// (1 to 4: the air, flow.ts; read by the cards' and plants' vertices and the strokes' fragments.)
@@ -925,6 +976,27 @@ async function pipelines(d: GPUDevice, format: GPUTextureFormat, p3: boolean) {
 			{ binding: 5, visibility: VF, buffer: { type: 'read-only-storage' } },
 			// (6: the air's tall things alone, flow.ts D.)
 			{ binding: 6, visibility: VF, texture: { sampleType: 'float' } },
+			// (7: the bodies' capsules; 8: each rooted plant's bend, which the trample pass writes: trample.ts.)
+			{ binding: 7, visibility: VF, buffer: { type: 'read-only-storage' } },
+			{ binding: 8, visibility: GPUShaderStage.VERTEX | GPUShaderStage.COMPUTE, buffer: { type: 'read-only-storage' } },
+		],
+	});
+	const l0T = d.createBindGroupLayout({
+		entries: [
+			{ binding: 0, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'uniform' } },
+			{ binding: 1, visibility: GPUShaderStage.COMPUTE, texture: { sampleType: 'float' } },
+			{ binding: 2, visibility: GPUShaderStage.COMPUTE, texture: { sampleType: 'float' } },
+			{ binding: 3, visibility: GPUShaderStage.COMPUTE, texture: { sampleType: 'float' } },
+			{ binding: 4, visibility: GPUShaderStage.COMPUTE, sampler: { type: 'filtering' } },
+			{ binding: 5, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'read-only-storage' } },
+			{ binding: 6, visibility: GPUShaderStage.COMPUTE, texture: { sampleType: 'float' } },
+			{ binding: 7, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'read-only-storage' } },
+		],
+	});
+	const lT = d.createBindGroupLayout({
+		entries: [
+			{ binding: 0, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'read-only-storage' } },
+			{ binding: 1, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'storage' } },
 		],
 	});
 	const lScene = d.createBindGroupLayout({
@@ -951,12 +1023,12 @@ async function pipelines(d: GPUDevice, format: GPUTextureFormat, p3: boolean) {
 		],
 	});
 	const mod = async (label: string, code: string) => {
-		const m = d.createShaderModule({ label, code });
+		const m = d.createShaderModule({ label, code: planted ? planted(code) : code });
 		const info = await m.getCompilationInfo();
 		for (const msg of info.messages) if (msg.type === 'error') console.error(`hero: ${label}:${msg.lineNum}:${msg.linePos} ${msg.message}`);
 		return m;
 	};
-	const [shadow, scene, compose, present] = await Promise.all([mod('shadow', SHADOW), mod('scene', SCENE), mod('compose', COMPOSE), mod('present', PRESENT)]);
+	const [shadow, scene, compose, present, trampleM] = await Promise.all([mod('shadow', SHADOW), mod('scene', SCENE), mod('compose', COMPOSE), mod('present', PRESENT), mod('trample', TRAMPLE)]);
 	const solidBuf: GPUVertexBufferLayout = {
 		arrayStride: STRIDE,
 		attributes: [
@@ -984,7 +1056,7 @@ async function pipelines(d: GPUDevice, format: GPUTextureFormat, p3: boolean) {
 	const depthScene: GPUDepthStencilState = { format: 'depth32float', depthWriteEnabled: true, depthCompare: 'less' };
 	const targets: GPUColorTargetState[] = [{ format: 'rgba8unorm' }, { format: MARK_FORMAT }];
 	const make = (desc: GPURenderPipelineDescriptor) => d.createRenderPipelineAsync(desc);
-	const [shadowSolid, shadowPlant, solid, plant, card, composeP, presentP, sel] = await Promise.all([
+	const [shadowSolid, shadowPlant, solid, plant, card, composeP, presentP, sel, trample] = await Promise.all([
 		make({ layout: shadowLayout, vertex: { module: shadow, entryPoint: 'solid', buffers: [solidBuf] }, primitive: { cullMode: 'none' }, depthStencil: depthShadow }),
 		make({ layout: shadowLayout, vertex: { module: shadow, entryPoint: 'plantV', buffers: plantBufs }, primitive: { cullMode: 'none' }, depthStencil: depthShadow }),
 		make({
@@ -1024,6 +1096,7 @@ async function pipelines(d: GPUDevice, format: GPUTextureFormat, p3: boolean) {
 			fragment: { module: scene, entryPoint: 'selF', targets: [{ format: 'r8unorm' }] },
 			primitive: { cullMode: 'none' },
 		}),
+		d.createComputePipelineAsync({ layout: d.createPipelineLayout({ bindGroupLayouts: [l0T, lT] }), compute: { module: trampleM, entryPoint: 'trampleStep' } }),
 	]);
-	return { l0, lScene, lCompose, lPresent, shadowSolid, shadowPlant, solid, plant, card, compose: composeP, present: presentP, sel };
+	return { l0, l0T, lT, trample, lScene, lCompose, lPresent, shadowSolid, shadowPlant, solid, plant, card, compose: composeP, present: presentP, sel };
 }
