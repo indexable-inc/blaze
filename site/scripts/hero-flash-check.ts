@@ -7,7 +7,9 @@
  * holds more than three flashes, and prints the worst second; it also says the most a stroke gave.
  *
  * The minute is the one round the nearest stroke that, uncapped, would show the most return strokes (sky.ts
- * `strokesOf`), in the held storm's first 2000 s: the worst a storm gives. Seed 1.
+ * `strokesOf`), in the held storm's first 2000 s: the worst a storm gives. Seed 1. A second run, six seconds round the
+ * brightest double fizz of the splice by night in the same 2000 s (sky.ts `fizzesAt`: its blue burst, light and
+ * sparks above white), holds it to the same limit; it is in every mode but the plant.
  *
  *   bun scripts/hero-flash-check.ts            the minute, then the same under reduced motion (no flash at all)
  *   bun scripts/hero-flash-check.ts --quick    twenty seconds round that stroke
@@ -19,7 +21,7 @@
  * Needs Google Chrome with WebGPU (the Mac).
  */
 import { join } from 'node:path';
-import { FLASH_CAP, type Strike, strikesAt } from '../client/lib/hero/sky';
+import { DAY, FLASH_CAP, type Fizz, type Strike, fizzesAt, hour, strikesAt } from '../client/lib/hero/sky';
 import { inChrome } from './hero-chrome';
 
 const site = join(import.meta.dir, '..');
@@ -47,6 +49,11 @@ const worst = [...seen.values()].filter((s) => s.distance < 1200 && s.at > 12).s
 if (!worst) throw new Error('hero-flash-check: no near stroke in the first 2000 s of the held storm (seed 1)');
 const seconds = quick ? 20 : 60;
 const from = Math.max(0, worst.at - (quick ? 8 : 25));
+// The brightest double fizz by night (its blue light on the dark the most it can move a box).
+const fizzes = new Map<number, Fizz>();
+for (let t = 0; t < 2000; t += 2) for (const f of fizzesAt(t, { seed: SEED, origin: 0, force: 'storm' })) fizzes.set(f.at, f);
+const fizz = [...fizzes.values()].filter((f) => f.pops.length > 1 && f.at > 12 && hour(f.at % DAY).night > 0.8).sort((a, b) => b.k - a.k)[0];
+if (!fizz) throw new Error('hero-flash-check: no double fizz by night in the first 2000 s of the held storm (seed 1)');
 
 // The boxes: 341 x 256 at 1024 x 768 is a third of the width and a third of the height; on this 1024 x 576 picture
 // a third of the width and 256 / 576 of the height, set on a grid of half steps, and the whole frame.
@@ -56,9 +63,10 @@ const bh = 256 / H;
 for (let x = 0; x + bw <= 1.0001; x += bw / 2) for (let y = 0; y + bh <= 1.0001; y += bh / 2) parts[`box ${x.toFixed(2)},${y.toFixed(2)}`] = [x, y, Math.min(1, x + bw), Math.min(1, y + bh)];
 if (Object.keys(parts).length < 10) throw new Error('hero-flash-check: too few boxes');
 
-type Run = { name: string; calm: boolean; plant: boolean };
-const runs: Run[] = [{ name: plant ? 'storm, cap off (plant)' : 'storm', calm: false, plant }];
-if (!quick && !plant) runs.push({ name: 'storm, reduced motion', calm: true, plant: false });
+type Run = { name: string; calm: boolean; plant: boolean; from: number; seconds: number };
+const runs: Run[] = [{ name: plant ? 'storm, cap off (plant)' : 'storm', calm: false, plant, from, seconds }];
+if (!quick && !plant) runs.push({ name: 'storm, reduced motion', calm: true, plant: false, from, seconds });
+if (!plant) runs.push({ name: 'storm, the splice fizzing', calm: false, plant: false, from: fizz.at - 3, seconds: 6 });
 
 type Got = string | { parts: Record<string, { rel?: number[] }> };
 const entry = `import { burst } from '${join(site, 'client/lib/hero/mount.ts')}';
@@ -108,7 +116,7 @@ const report: { run: string; from: number; seconds: number; flashesWorstSecond: 
 await inChrome<object, Got>(
 	'hero-flash-check',
 	entry,
-	runs.map((r) => ({ phone: false, width: W, height: H, from, n: seconds * FPS + 1, fps: FPS, parts, weather: 'storm', seed: SEED, calm: r.calm, plant: r.plant, rel: true })),
+	runs.map((r) => ({ phone: false, width: W, height: H, from: r.from, n: r.seconds * FPS + 1, fps: FPS, parts, weather: 'storm', seed: SEED, calm: r.calm, plant: r.plant, rel: true })),
 	(arg, got) => {
 		const run = runs[report.length];
 		if (typeof got === 'string') throw new Error(`hero-flash-check: ${run.name}: ${got}`);
@@ -125,21 +133,22 @@ await inChrome<object, Got>(
 			}
 		}
 		if (process.argv.includes('--trace')) {
-			const i0 = Math.round((worst.at - from) * FPS) - 2;
+			const i0 = Math.round(((run.name.includes('fizz') ? fizz.at : worst.at) - run.from) * FPS) - 2;
 			for (const k of ['all', worstBox]) console.log(`trace ${run.name} ${k}: ${got.parts[k].rel!.slice(i0, i0 + 36).map((v) => v.toFixed(3)).join(' ')}`);
 		}
 		const flashes = w.n / 2;
 		const failed = run.calm ? w.n > 0 : flashes > MOST;
-		report.push({ run: run.name, from, seconds, flashesWorstSecond: flashes, transitionsWorstSecond: w.n, worstBox, worstAt: +(from + (w.at + 1) / FPS).toFixed(2), wholeFrame: whole / 2, boxes: Object.keys(got.parts).length, failed });
+		report.push({ run: run.name, from: run.from, seconds: run.seconds, flashesWorstSecond: flashes, transitionsWorstSecond: w.n, worstBox, worstAt: +(run.from + (w.at + 1) / FPS).toFixed(2), wholeFrame: whole / 2, boxes: Object.keys(got.parts).length, failed });
 		void arg;
 	},
 	1_800_000,
 );
 
 const failed = report.some((r) => r.failed);
-if (json) console.log(JSON.stringify({ worstStroke: { at: worst.at, distance: Math.round(worst.distance), strokesUncapped: worst.strokes.length }, report }, null, 1));
+if (json) console.log(JSON.stringify({ worstStroke: { at: worst.at, distance: Math.round(worst.distance), strokesUncapped: worst.strokes.length }, fizz: { at: fizz.at, k: fizz.k, pops: fizz.pops }, report }, null, 1));
 else {
 	console.log(`hero-flash-check: stroke at ${worst.at.toFixed(2)} s, ${Math.round(worst.distance)} m (${worst.strokes.length} return strokes uncapped); ${from.toFixed(1)}..${(from + seconds).toFixed(1)} s at ${FPS} fps, ${report[0]?.boxes ?? 0} boxes`);
+	console.log(`hero-flash-check: the splice's brightest double fizz by night at ${fizz.at.toFixed(2)} s (k ${fizz.k.toFixed(2)}), ${(fizz.at - 3).toFixed(1)}..${(fizz.at + 3).toFixed(1)} s`);
 	for (const r of report) console.log(`  ${r.failed ? 'FAIL' : 'ok  '} ${r.run}: worst second ${r.flashesWorstSecond} flashes (${r.transitionsWorstSecond} transitions) in ${r.worstBox} at ${r.worstAt} s; whole frame ${r.wholeFrame}; limit ${r.run.includes('reduced') ? 0 : MOST}`);
 	console.log(`hero-flash-check: ${failed ? 'FAILED' : 'passed'} (${((performance.now() - t0) / 1000).toFixed(0)} s)`);
 }

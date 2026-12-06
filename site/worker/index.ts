@@ -4,7 +4,8 @@
  * who has not chosen it has the request passed to the previous site's worker unchanged (`v1` below); for the rest an
  * old host or the bare base is redirected, the base is taken off the path, and then, by site path:
  *
- *   /          the home page (the intro), or install.sh for a client that doesn't ask for HTML (curl, wget)
+ *   /          the home page (the intro), or install.sh for a client that doesn't ask for HTML (curl, wget) and is
+ *              no link preview's fetcher
  *   /usage     a 301 to /start: its content moved into lesson 1
  *   /e         POST: an analytics event batch from client/lib/track.ts, stored in the EVENTS bucket (worker/events.ts)
  *   /e/export  GET with the EVENTS_TOKEN: a day's stored batches as ndjson, for scripts/events.ts
@@ -13,13 +14,13 @@
  *
  * The home page's HTML is the one response shaped per visitor: its A/B arms and audience (worker/ab.ts,
  * worker/experiments.ts) are written in by HTMLRewriter, so it is private to the browser. Every other page is static.
- * Anything else is dist/ (built by `bun gen/build.ts`) through the ASSETS binding, with the headers `assetHeaders` adds (Workers does not apply a `_headers` file to what a worker returns).
+ * Anything else is dist/ (built by `bun gen/build.ts`) through the ASSETS binding, with the headers `assetHeaders` adds (Workers does not apply a `_headers` file to what a worker returns), a range of it when one is asked (`ranged`: video).
  */
 import { EXPERIMENTS_TAG, cryptoRandom, homeVariant, rewriteHome } from './ab';
 import { BASE, enter, isLocal, outer } from './base';
 import type { Env } from './env';
 import { collect, exportEvents } from './events';
-import { assetHeaders, plain } from './http';
+import { assetHeaders, plain, ranged } from './http';
 import { choose } from './versions';
 
 async function route(request: Request, env: Env): Promise<Response> {
@@ -37,13 +38,13 @@ async function route(request: Request, env: Env): Promise<Response> {
 	) {
 		return new Response(null, { status: 301, headers: { location: `${outer('/')}${url.search}`, 'cache-control': 'public, max-age=3600' } });
 	}
-	if (p === '/' && !acceptsHtml(request)) return installer(request, env, url);
+	if (p === '/' && !acceptsHtml(request) && !previewer(request)) return installer(request, env, url);
 	if (p === '/') return home(request, env);
 	if (p === '/e') return collect(request, env, new Date());
 	if (p === '/e/export') return exportEvents(request, env, url);
 	if (p === '/latest.json') return latest(request, env);
 	if (p === '/github.json') return githubRepo();
-	return assetHeaders(await env.ASSETS.fetch(request), p);
+	return ranged(request, assetHeaders(await env.ASSETS.fetch(request), p));
 }
 
 /**
@@ -56,7 +57,7 @@ async function home(request: Request, env: Env): Promise<Response> {
 	plainRequest.headers.delete('if-modified-since');
 	const res = assetHeaders(await env.ASSETS.fetch(plainRequest), '/');
 	if (res.status !== 200 || !(res.headers.get('content-type') ?? '').startsWith('text/html')) {
-		res.headers.append('vary', 'Accept');
+		res.headers.append('vary', 'Accept, User-Agent');
 		return res;
 	}
 	const v = homeVariant(request, new URL(request.url).host, BASE || '/', cryptoRandom);
@@ -64,7 +65,7 @@ async function home(request: Request, env: Env): Promise<Response> {
 	const etag = base ? `"${base.replace(/^W\//, '').replace(/"/g, '')}-${EXPERIMENTS_TAG}-${v.meta}"` : null;
 	const headers = new Headers(res.headers);
 	headers.set('cache-control', 'private, no-cache');
-	headers.set('vary', 'Accept, Cookie');
+	headers.set('vary', 'Accept, Cookie, User-Agent');
 	headers.delete('last-modified');
 	headers.delete('content-length');
 	if (etag) headers.set('etag', etag);
@@ -80,10 +81,18 @@ async function home(request: Request, env: Env): Promise<Response> {
 /** A browser loading a page always asks for HTML; curl and wget ask for anything. */
 const acceptsHtml = (request: Request) => (request.headers.get('accept') ?? '').includes('text/html');
 
+/**
+ * A link preview's fetcher, which reads the page's og: tags (og.png, og.mp4) but may ask for anything: Meta's
+ * (Facebook, Instagram, Messenger, and Messages on Apple devices, whose agent carries its tokens) and LinkedIn's send
+ * `Accept: *\/*` and so were sent install.sh, no preview at all (checked against the live site 2026-12-06).
+ */
+const PREVIEWERS = /facebookexternalhit|Facebot|Twitterbot|Discordbot|Slackbot|WhatsApp|TelegramBot|LinkedInBot|Mastodon|Bluesky|Iframely|Embedly/i;
+const previewer = (request: Request) => PREVIEWERS.test(request.headers.get('user-agent') ?? '');
+
 /** The home page for a shell: `curl -fsSL https://ix.dev/blaze | sh` gets install.sh, as browsers get the page. */
 async function installer(request: Request, env: Env, url: URL): Promise<Response> {
 	const res = assetHeaders(await env.ASSETS.fetch(new Request(new URL('/install.sh', url), request)));
-	res.headers.append('vary', 'Accept');
+	res.headers.append('vary', 'Accept, User-Agent');
 	return res;
 }
 

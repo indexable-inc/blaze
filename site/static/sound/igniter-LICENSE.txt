@@ -1,0 +1,16 @@
+static/sound/igniter.wav: the home page scene's gas igniter (client/lib/hero/sound.ts IGNITER_BANK).
+
+Cut by site/scripts/igniter-bank.ts from two recordings, both under Creative Commons Zero 1.0 (CC0 1.0), as
+stated on their pages (https://creativecommons.org/publicdomain/zero/1.0/):
+
+  The spark clicks: "Gas Stove 170427_1445.wav" by megashroom
+  https://freesound.org/people/megashroom/sounds/390159/
+
+  The gas catching: "Gas Stove Ignition 3" by C-V
+  https://freesound.org/people/C-V/sounds/751151/
+
+Taken from Freesound's HQ previews of them (sha256s in site/scripts/igniter-reference.json): the first six of
+390159's spark clicks that do not clip, each cut to 40 ms (faded out by 30 ms), then 0.7 s of 751151's gas
+catching from 0.03 s after its last click (faded in over 5 ms and out over 0.35 s, scaled so it stands to the
+clicks as it does to its own recording's), all scaled together to a peak of 0.9, 48 kHz 16-bit mono. CC0 asks
+for no credit; it is given here so the sources can be found.

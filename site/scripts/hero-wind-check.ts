@@ -16,7 +16,9 @@
  *
  *   bun scripts/hero-wind-check.ts             fair, a breezy visit, a storm: 20 s each at 60 fps (about a minute)
  *   bun scripts/hero-wind-check.ts --quick     8 s each
- *   bun scripts/hero-wind-check.ts --plant carry  puts one cause back (probe.ts WIND_PLANTS): must FAIL
+ *   bun scripts/hero-wind-check.ts --plant carry  puts one cause back (probe.ts WIND_PLANTS): must FAIL, at shifts
+ *                                                0 to 4 unless --shift says (the page's layout alone met keepout's
+ *                                                put-out too seldom to fail once seeds and lines rode over the drums)
  *                                                carry, rate, hover: shakes and a hovering leaf; keepout, eddy: seeds
  *                                                hopping round a post, swept round one; detach: leaves carried
  *                                                off their stems; free, drift, jolt: strands through solids, stretching,
@@ -25,6 +27,9 @@
  *   bun scripts/hero-wind-check.ts --json      the stats as JSON too (--out <file>: into a file, with --trace <class>
  *                                                the frames of a few of that class that popped)
  *   --runs fair,storm  --classes fern,grass  --seconds 20  --from 300   which runs, classes and stretch
+ *   --shift 0,1,2,3,4                            each run at each of these cards' layout shifts (plants.ts buildCards:
+ *                                                the wind lines, dust, seeds and butterflies laid elsewhere; 0, the
+ *                                                page's, alone by default): smooth wherever they are, not by luck
  *   --try 'find=>replace'                        an edit to the probe's copy of the shader (repeatable): take a
  *                                                suspected cause out and watch the numbers move
  *
@@ -51,6 +56,8 @@ const t0 = performance.now();
 const tries = process.argv.flatMap((a, i) => (a === '--try' ? [process.argv[i + 1].split('=>') as [string, string]] : []));
 const only = arg('runs')?.split(',');
 const classes = arg('classes')?.split(',') as WindClass[] | undefined;
+const shifts = (arg('shift') ?? (plant ? '0,1,2,3,4' : '0')).split(',').map(Number);
+if (shifts.some((k) => !Number.isInteger(k) || k < 0)) throw new Error(`--shift: whole numbers from 0, comma-separated (got ${arg('shift')})`);
 
 /**
  * Per class: the most shake (art px, worst thing), turns a second (95th percentile thing) and pops a second (all
@@ -90,11 +97,13 @@ const HOVER = 0.04;
 /** The most two frame rates may disagree on where a thing is at the same moment (art px). */
 const FPS_PX = 0.05;
 
-const runs: WindRun[] = ([
+const skies: WindRun[] = ([
 	{ name: 'fair', sky: { seed: 1, held: [[0, 'clear']] }, from, seconds, fps: 60, plant },
 	{ name: 'breezy', sky: { seed: 3 }, from: from + 40, seconds, fps: 60, plant },
 	{ name: 'storm', sky: { seed: 1, held: [[0, 'storm']] }, from, seconds, fps: 60, plant },
 ] as WindRun[]).filter((r) => !only || only.includes(r.name ?? '')).map((r) => ({ ...r, tries, ...(classes ? { classes } : {}), ...(arg('trace') ? { trace: arg('trace') as WindClass } : {}) }));
+// (Each sky at each shift: "fair" at the page's layout, "fair+2" at shift 2.)
+const runs: WindRun[] = shifts.flatMap((shift) => skies.map((r) => ({ ...r, shift, name: shift ? `${r.name}+${shift}` : r.name })));
 // The frame rates: one second of the storm at 30, 60 and 120 frames a second, each thing compared at every 30th of a second.
 const rates = only || plant ? [] : [30, 60, 120];
 const fpsRuns: WindRun[] = rates.map((fps) => ({ name: `fps${fps}`, sky: { seed: 1, held: [[0, 'storm']] }, from: from + 3, seconds: 1, fps, per: 40, raw: true, tries }));
@@ -161,5 +170,5 @@ if (rates.length) {
 }
 if (json) console.log(JSON.stringify(all));
 if (arg("out")) await Bun.write(arg("out")!, JSON.stringify(all));
-console.log(`hero-wind-check${plant ? ` --plant ${plant}` : ''}: ${bad ? `${bad} classes over their limits` : 'everything the wind moves moved smoothly'} over ${runs.length} runs (${Math.round((performance.now() - t0) / 1000)} s)`);
+console.log(`hero-wind-check${plant ? ` --plant ${plant}` : ''}: ${bad ? `${bad} classes over their limits` : 'everything the wind moves moved smoothly'} over ${runs.length} runs${shifts.length > 1 || shifts[0] ? ` (shifts ${shifts.join(', ')})` : ''} (${Math.round((performance.now() - t0) / 1000)} s)`);
 process.exit(bad ? 1 : 0);

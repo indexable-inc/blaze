@@ -1,0 +1,717 @@
+{
+	"about": "Recordings of gas stoves and ovens lit by their spark igniters, from Freesound, each stated CC0 on its page. The hero's igniter is held to the range the references measure (scripts/igniter-measure.ts; hero-sound-render.ts checks it). Measured on Freesound's HQ previews (mp3), decoded at 48 kHz mono. static/sound/igniter.wav is cut from 751151 (scripts/igniter-bank.ts).",
+	"licence": "CC0 1.0 (http://creativecommons.org/publicdomain/zero/1.0/), each as stated on its Freesound page",
+	"sources": [
+		{
+			"id": "83695",
+			"url": "https://freesound.org/people/GallerShades/sounds/83695/",
+			"author": "GallerShades",
+			"title": "Gas Stove Igniter.wav",
+			"preview": "https://cdn.freesound.org/previews/83/83695_1254734-hq.mp3",
+			"sha256": "1376539c4b68af55611b48490831e1f2c8fa276c31444fba0be14e34414fb83b",
+			"use": "reference"
+		},
+		{
+			"id": "187344",
+			"url": "https://freesound.org/people/baidonovan/sounds/187344/",
+			"author": "baidonovan",
+			"title": "Stove Range Igniting Clicking.wav",
+			"preview": "https://cdn.freesound.org/previews/187/187344_3297044-hq.mp3",
+			"sha256": "55ab0230f33cc5958acffd4a0d0bb97e511ac1d1cb765c4ecaba6556ecc70009",
+			"use": "reference"
+		},
+		{
+			"id": "218340",
+			"url": "https://freesound.org/people/SpliceSound/sounds/218340/",
+			"author": "SpliceSound",
+			"title": "Stove knob ignition light.wav",
+			"preview": "https://cdn.freesound.org/previews/218/218340_1480854-hq.mp3",
+			"sha256": "5b557f5fefaab27c0e7815744b66d3ade0c3b0fd59e0869df2fc2c2bc4ba89c4",
+			"use": "reference"
+		},
+		{
+			"id": "218840",
+			"url": "https://freesound.org/people/kellyconidi/sounds/218840/",
+			"author": "kellyconidi",
+			"title": "ovenflameclick.mp3",
+			"preview": "https://cdn.freesound.org/previews/218/218840_4026784-hq.mp3",
+			"sha256": "3880191a7e648f5f0a1b00b9c53d8b83a1aaca95cacabe3f9240e9bfbdfd579a",
+			"use": "reference"
+		},
+		{
+			"id": "265581",
+			"url": "https://freesound.org/people/aglinder/sounds/265581/",
+			"author": "aglinder",
+			"title": "Gas Stove 01",
+			"preview": "https://cdn.freesound.org/previews/265/265581_1042839-hq.mp3",
+			"sha256": "97aa756022f997a06b8eb9d6fe0130459a558cc52e273daee0d47fccfda8ef67",
+			"use": "reference"
+		},
+		{
+			"id": "271670",
+			"url": "https://freesound.org/people/HonorHunter/sounds/271670/",
+			"author": "HonorHunter",
+			"title": "Stove starter 1.wav",
+			"preview": "https://cdn.freesound.org/previews/271/271670_5158123-hq.mp3",
+			"sha256": "8d9eae919103241ffef4dd7c53747d961eb03bbe5d936371429ed28727907862",
+			"use": "reference"
+		},
+		{
+			"id": "272236",
+			"url": "https://freesound.org/people/spanrucker/sounds/272236/",
+			"author": "spanrucker",
+			"title": "gas hobs click fire flame",
+			"preview": "https://cdn.freesound.org/previews/272/272236_220835-hq.mp3",
+			"sha256": "8818269628a111c02562e36ad8b7e274d84bdbbe4ffde8b2c3abec2c8642f2f4",
+			"use": "reference"
+		},
+		{
+			"id": "367754",
+			"url": "https://freesound.org/people/FunWithSound/sounds/367754/",
+			"author": "FunWithSound",
+			"title": "Gas Stove Fire Light.MP3",
+			"preview": "https://cdn.freesound.org/previews/367/367754_6456158-hq.mp3",
+			"sha256": "5bf8ed105644f2813c77de6c433305774fbed7e4c859ff435ee4b1107ee161da",
+			"use": "reference"
+		},
+		{
+			"id": "370339",
+			"url": "https://freesound.org/people/devilqube/sounds/370339/",
+			"author": "devilqube",
+			"title": "gas hob ignition",
+			"preview": "https://cdn.freesound.org/previews/370/370339_4502575-hq.mp3",
+			"sha256": "19180900d953935dcc72339e69fb425cf103b1ef560d4e28e474f5396f08fab0",
+			"use": "reference"
+		},
+		{
+			"id": "390159",
+			"url": "https://freesound.org/people/megashroom/sounds/390159/",
+			"author": "megashroom",
+			"title": "Gas Stove 170427_1445.wav",
+			"preview": "https://cdn.freesound.org/previews/390/390159_1830834-hq.mp3",
+			"sha256": "74a0c9d3ce68acfc90b2e8469d43b7324afd76af8a323ce21104605d5f72fcce",
+			"use": "reference"
+		},
+		{
+			"id": "390160",
+			"url": "https://freesound.org/people/megashroom/sounds/390160/",
+			"author": "megashroom",
+			"title": "Gas Stove 170427_1444.wav",
+			"preview": "https://cdn.freesound.org/previews/390/390160_1830834-hq.mp3",
+			"sha256": "604008b18e368fa1d67258727f21464643cde494350bd93882b3fa2c22ca30b1",
+			"use": "reference"
+		},
+		{
+			"id": "500544",
+			"url": "https://freesound.org/people/leo153/sounds/500544/",
+			"author": "leo153",
+			"title": "tea_kettle_gas_ignite.wav",
+			"preview": "https://cdn.freesound.org/previews/500/500544_2535988-hq.mp3",
+			"sha256": "86ea235cbc6de25a5e7ec351b4d7aaab9422da81e8dd831de9b29654ca6b1fad",
+			"use": "reference"
+		},
+		{
+			"id": "525273",
+			"url": "https://freesound.org/people/TheSupremeMuffinPooter/sounds/525273/",
+			"author": "TheSupremeMuffinPooter",
+			"title": "Turning on Gas Stove.wav",
+			"preview": "https://cdn.freesound.org/previews/525/525273_2456299-hq.mp3",
+			"sha256": "ac227e3d9fa9cce181edd8ab4249d16e775e6205d833b8cb82e982b584b3ba19",
+			"use": "reference"
+		},
+		{
+			"id": "543790",
+			"url": "https://freesound.org/people/jeneveev/sounds/543790/",
+			"author": "jeneveev",
+			"title": "gas stove.wav",
+			"preview": "https://cdn.freesound.org/previews/543/543790_10974990-hq.mp3",
+			"sha256": "61aa5b4a7c65feba885ba97a200545becfa153e7977292d889687450ccedef11",
+			"use": "reference"
+		},
+		{
+			"id": "625755",
+			"url": "https://freesound.org/people/blizzardlady/sounds/625755/",
+			"author": "blizzardlady",
+			"title": "Stove turning on.wav",
+			"preview": "https://cdn.freesound.org/previews/625/625755_4483214-hq.mp3",
+			"sha256": "ae4ee6ee39ee5733843c0ab6efa7f0b7808827f0b2d4e295861b1f63233d0406",
+			"use": "reference"
+		},
+		{
+			"id": "627660",
+			"url": "https://freesound.org/people/KaleidacousticsAudio/sounds/627660/",
+			"author": "KaleidacousticsAudio",
+			"title": "Cooking_Stove turned on and off.wav",
+			"preview": "https://cdn.freesound.org/previews/627/627660_13875907-hq.mp3",
+			"sha256": "a7ceeedc35a147ea1cb839ffdd5840a38ad9044664060bd346aad4e3fdd40991",
+			"use": "reference"
+		},
+		{
+			"id": "649092",
+			"url": "https://freesound.org/people/apintofmild/sounds/649092/",
+			"author": "apintofmild",
+			"title": "Gas Burner Ignition.wav",
+			"preview": "https://cdn.freesound.org/previews/649/649092_9813501-hq.mp3",
+			"sha256": "4f5abd0c0596d42f99b6ef1cdef90b964e8ddf10adfad47d22a61b29746b0367",
+			"use": "reference"
+		},
+		{
+			"id": "740090",
+			"url": "https://freesound.org/people/FOSSarts/sounds/740090/",
+			"author": "FOSSarts",
+			"title": "Gas stove not igniting 1",
+			"preview": "https://cdn.freesound.org/previews/740/740090_14631530-hq.mp3",
+			"sha256": "8583e4e77ddb0ab420d0fe63a8097328de4d83e978605e98322a648e9334d409",
+			"use": "reference"
+		},
+		{
+			"id": "740092",
+			"url": "https://freesound.org/people/FOSSarts/sounds/740092/",
+			"author": "FOSSarts",
+			"title": "turning on gas stove 2",
+			"preview": "https://cdn.freesound.org/previews/740/740092_14631530-hq.mp3",
+			"sha256": "0f64400442f57fe738e19fcda8c5e3e0642817768647977b08b41d827c46dfa7",
+			"use": "reference"
+		},
+		{
+			"id": "751151",
+			"url": "https://freesound.org/people/C-V/sounds/751151/",
+			"author": "C-V",
+			"title": "Gas Stove Ignition 3",
+			"preview": "https://cdn.freesound.org/previews/751/751151_8956746-hq.mp3",
+			"sha256": "777b236d4129b5413d50a2346a09d54e8e1e5c7c622f004ddb4dd025e9d6cb89",
+			"use": "reference"
+		},
+		{
+			"id": "256510",
+			"url": "https://freesound.org/people/HunteR4708/sounds/256510/",
+			"author": "HunteR4708",
+			"title": "Gas Start",
+			"preview": "https://cdn.freesound.org/previews/256/256510_4772965-hq.mp3",
+			"sha256": "cc3c3e12969fc77a9b96073e9c5287b7d9a1d79b90e94c8ead628b2e50f40e4a",
+			"use": "excluded",
+			"why": "no clicks found: the igniter is under the measurer's threshold"
+		},
+		{
+			"id": "260448",
+			"url": "https://freesound.org/people/tompallant/sounds/260448/",
+			"author": "tompallant",
+			"title": "Kitchen_Hob_Burner_Gas_Fire_Flame_Ignition_Cooking.wav",
+			"preview": "https://cdn.freesound.org/previews/260/260448_257367-hq.mp3",
+			"sha256": "159dd99d371f7b2346c8f93cf01c5b1786b34728d7113b13c8f08989f135d167",
+			"use": "excluded",
+			"why": "a hand lighter, not a stove's spark module"
+		},
+		{
+			"id": "389848",
+			"url": "https://freesound.org/people/rodolfovalente/sounds/389848/",
+			"author": "rodolfovalente",
+			"title": "Stove fire igniter (from inside oven)",
+			"preview": "https://cdn.freesound.org/previews/389/389848_143728-hq.mp3",
+			"sha256": "5c9029e8b344965cbe752f673a9f4bdb200cf5f8d4c762c24daf3a9d7ee29343",
+			"use": "excluded",
+			"why": "several burners' igniters at once (about 15 clicks a second)"
+		},
+		{
+			"id": "539875",
+			"url": "https://freesound.org/people/Legnalegna55/sounds/539875/",
+			"author": "Legnalegna55",
+			"title": "Gas stove sound effect,",
+			"preview": "https://cdn.freesound.org/previews/539/539875_10485775-hq.mp3",
+			"sha256": "b36fb55f522e829ca65df8957d75f885b5a6627dc798fa05facc61ef678a1bfe",
+			"use": "excluded",
+			"why": "clicks by hand, irregular (gap variation over 30%)"
+		},
+		{
+			"id": "624900",
+			"url": "https://freesound.org/people/Camilin17/sounds/624900/",
+			"author": "Camilin17",
+			"title": "Stove.wav",
+			"preview": "https://cdn.freesound.org/previews/624/624900_13821116-hq.mp3",
+			"sha256": "e0d6916e6dcb8da75df3db95223368bb58ef1edf6307c96562b639e813b8bb40",
+			"use": "excluded",
+			"why": "several burners' igniters at once (about 15 clicks a second)"
+		},
+		{
+			"id": "630490",
+			"url": "https://freesound.org/people/jimbo555/sounds/630490/",
+			"author": "jimbo555",
+			"title": "Igniting Stove.wav",
+			"preview": "https://cdn.freesound.org/previews/630/630490_10616645-hq.mp3",
+			"sha256": "4eca0df768b2481b055016a5ef4f87d143fcb3e4b241bc368fdd26624d3e95d6",
+			"use": "excluded",
+			"why": "clicks by hand, irregular (gap variation over 30%)"
+		},
+		{
+			"id": "651538",
+			"url": "https://freesound.org/people/h2p34/sounds/651538/",
+			"author": "h2p34",
+			"title": "Lighting a gas stove 01",
+			"preview": "https://cdn.freesound.org/previews/651/651538_9534185-hq.mp3",
+			"sha256": "0c20c76302a15b5476df152ce1b2118f7efe0f3441937c06b6382c9aae7c1cf7",
+			"use": "excluded",
+			"why": "clicks by hand, irregular (gap variation over 30%)"
+		},
+		{
+			"id": "813666",
+			"url": "https://freesound.org/people/dheerajvirgo/sounds/813666/",
+			"author": "dheerajvirgo",
+			"title": "Gas Stove",
+			"preview": "https://cdn.freesound.org/previews/813/813666_5360695-hq.mp3",
+			"sha256": "cba3f82b3f1242c4a0b7e8f7d05cf4e54c366e0e2f248301ba4e2bf9dda62f5e",
+			"use": "excluded",
+			"why": "a hand lighter, not a stove's spark module"
+		}
+	],
+	"measured": {
+		"83695": {
+			"clicks": 22,
+			"lenMs": 14.5,
+			"centroid": 7247.13,
+			"tonalDb": 17.52,
+			"ringDb": -0.22,
+			"rate": 2.5,
+			"jitter": 0.05,
+			"hissUnderDb": 42.31,
+			"whoomp": null
+		},
+		"187344": {
+			"clicks": 7,
+			"lenMs": 10,
+			"centroid": 8256.49,
+			"tonalDb": 12.83,
+			"ringDb": -7.04,
+			"rate": 3.18,
+			"jitter": 0.02,
+			"hissUnderDb": 50.5,
+			"whoomp": {
+				"attackMs": 40,
+				"centroid": 210.87,
+				"lowShare": 0.95,
+				"overHissDb": 15.08
+			}
+		},
+		"218340": {
+			"clicks": 19,
+			"lenMs": 12,
+			"centroid": 9816.88,
+			"tonalDb": 17.16,
+			"ringDb": -2.65,
+			"rate": 4.33,
+			"jitter": 0.03,
+			"hissUnderDb": 37.26,
+			"whoomp": {
+				"attackMs": 20,
+				"centroid": 1642.83,
+				"lowShare": 0.19,
+				"overHissDb": 25.1
+			}
+		},
+		"218840": {
+			"clicks": 4,
+			"lenMs": 5.5,
+			"centroid": 8210.57,
+			"tonalDb": 17.51,
+			"ringDb": -7.2,
+			"rate": 2.22,
+			"jitter": 0,
+			"hissUnderDb": 52.77,
+			"whoomp": null
+		},
+		"256510": {
+			"clicks": 0,
+			"lenMs": null,
+			"centroid": null,
+			"tonalDb": null,
+			"ringDb": null,
+			"rate": null,
+			"jitter": null,
+			"hissUnderDb": null,
+			"whoomp": null
+		},
+		"260448": {
+			"clicks": 6,
+			"lenMs": 4,
+			"centroid": 269.31,
+			"tonalDb": 27.45,
+			"ringDb": -0.59,
+			"rate": null,
+			"jitter": null,
+			"hissUnderDb": 12.06,
+			"whoomp": null
+		},
+		"265581": {
+			"clicks": 7,
+			"lenMs": 6.5,
+			"centroid": 7598.97,
+			"tonalDb": 16.48,
+			"ringDb": -8.14,
+			"rate": 3.85,
+			"jitter": 0,
+			"hissUnderDb": 46.03,
+			"whoomp": {
+				"attackMs": 1180,
+				"centroid": 403.58,
+				"lowShare": 0.74,
+				"overHissDb": 16.47
+			}
+		},
+		"271670": {
+			"clicks": 7,
+			"lenMs": 4,
+			"centroid": 7848.58,
+			"tonalDb": 19.04,
+			"ringDb": -10.27,
+			"rate": 5.97,
+			"jitter": 0.03,
+			"hissUnderDb": 41.76,
+			"whoomp": {
+				"attackMs": 40,
+				"centroid": 2182.7,
+				"lowShare": 0.44,
+				"overHissDb": 12.92
+			}
+		},
+		"272236": {
+			"clicks": 35,
+			"lenMs": 7.5,
+			"centroid": 8972.55,
+			"tonalDb": 13.88,
+			"ringDb": -6.72,
+			"rate": 4.25,
+			"jitter": 0.03,
+			"hissUnderDb": 43.98,
+			"whoomp": {
+				"attackMs": 60,
+				"centroid": 1339.08,
+				"lowShare": 0.53,
+				"overHissDb": 27.13
+			}
+		},
+		"367754": {
+			"clicks": 5,
+			"lenMs": 8.5,
+			"centroid": 8842.97,
+			"tonalDb": 17.3,
+			"ringDb": -4.29,
+			"rate": 2.22,
+			"jitter": 0,
+			"hissUnderDb": 46.63,
+			"whoomp": null
+		},
+		"370339": {
+			"clicks": 4,
+			"lenMs": 12,
+			"centroid": 13048.16,
+			"tonalDb": 16.31,
+			"ringDb": -4.38,
+			"rate": 2.93,
+			"jitter": 0.05,
+			"hissUnderDb": 45.32,
+			"whoomp": {
+				"attackMs": 60,
+				"centroid": 3521.07,
+				"lowShare": 0.67,
+				"overHissDb": 6.88
+			}
+		},
+		"389848": {
+			"clicks": 27,
+			"lenMs": 43.5,
+			"centroid": 8521.12,
+			"tonalDb": 12.07,
+			"ringDb": 8.54,
+			"rate": 15.04,
+			"jitter": 1.12,
+			"hissUnderDb": 18.95,
+			"whoomp": {
+				"attackMs": 60,
+				"centroid": 75.5,
+				"lowShare": 0.99,
+				"overHissDb": 8.48
+			}
+		},
+		"390159": {
+			"clicks": 9,
+			"lenMs": 5,
+			"centroid": 9120.9,
+			"tonalDb": 16.19,
+			"ringDb": -10.34,
+			"rate": 5.56,
+			"jitter": 0,
+			"hissUnderDb": 52.95,
+			"whoomp": {
+				"attackMs": 0,
+				"centroid": 9538.29,
+				"lowShare": 0,
+				"overHissDb": 24.87
+			}
+		},
+		"390160": {
+			"clicks": 2,
+			"lenMs": 6.5,
+			"centroid": 10324.24,
+			"tonalDb": 16.17,
+			"ringDb": -6.56,
+			"rate": null,
+			"jitter": null,
+			"hissUnderDb": 44.72,
+			"whoomp": {
+				"attackMs": 640,
+				"centroid": 2290.66,
+				"lowShare": 0.65,
+				"overHissDb": 20.23
+			}
+		},
+		"500544": {
+			"clicks": 7,
+			"lenMs": 11,
+			"centroid": 9007.82,
+			"tonalDb": 18.42,
+			"ringDb": -4.33,
+			"rate": 4.28,
+			"jitter": 0,
+			"hissUnderDb": 50.44,
+			"whoomp": {
+				"attackMs": 40,
+				"centroid": 8281.04,
+				"lowShare": 0.06,
+				"overHissDb": 17.27
+			}
+		},
+		"525273": {
+			"clicks": 3,
+			"lenMs": 13.5,
+			"centroid": 9663.83,
+			"tonalDb": 14.6,
+			"ringDb": -1.12,
+			"rate": 3.34,
+			"jitter": 0.02,
+			"hissUnderDb": 42.88,
+			"whoomp": {
+				"attackMs": 0,
+				"centroid": 9855.07,
+				"lowShare": 0.01,
+				"overHissDb": 16.69
+			}
+		},
+		"539875": {
+			"clicks": 18,
+			"lenMs": 10,
+			"centroid": 6159.5,
+			"tonalDb": 20,
+			"ringDb": -4.4,
+			"rate": 4.59,
+			"jitter": 0.51,
+			"hissUnderDb": 36.63,
+			"whoomp": {
+				"attackMs": 0,
+				"centroid": 1564.41,
+				"lowShare": 0.28,
+				"overHissDb": 13.52
+			}
+		},
+		"543790": {
+			"clicks": 15,
+			"lenMs": 7,
+			"centroid": 7545.04,
+			"tonalDb": 16.85,
+			"ringDb": -6.41,
+			"rate": 3.1,
+			"jitter": 0.02,
+			"hissUnderDb": 51.95,
+			"whoomp": {
+				"attackMs": 100,
+				"centroid": 808.55,
+				"lowShare": 0.81,
+				"overHissDb": 11.33
+			}
+		},
+		"624900": {
+			"clicks": 38,
+			"lenMs": 7,
+			"centroid": 7380.17,
+			"tonalDb": 20.37,
+			"ringDb": -5.86,
+			"rate": 15.04,
+			"jitter": 0.14,
+			"hissUnderDb": 31.97,
+			"whoomp": {
+				"attackMs": 0,
+				"centroid": 7142.27,
+				"lowShare": 0.01,
+				"overHissDb": 14.08
+			}
+		},
+		"625755": {
+			"clicks": 6,
+			"lenMs": 11.5,
+			"centroid": 6604.93,
+			"tonalDb": 13.31,
+			"ringDb": -1.87,
+			"rate": 6.58,
+			"jitter": 0.04,
+			"hissUnderDb": 31.89,
+			"whoomp": {
+				"attackMs": 0,
+				"centroid": 5170.61,
+				"lowShare": 0.16,
+				"overHissDb": 12.14
+			}
+		},
+		"627660": {
+			"clicks": 14,
+			"lenMs": 7.5,
+			"centroid": 9490.34,
+			"tonalDb": 16.22,
+			"ringDb": -5.34,
+			"rate": 4.6,
+			"jitter": 0.04,
+			"hissUnderDb": 37.13,
+			"whoomp": {
+				"attackMs": 40,
+				"centroid": 3322.03,
+				"lowShare": 0.5,
+				"overHissDb": 14.2
+			}
+		},
+		"630490": {
+			"clicks": 5,
+			"lenMs": 6,
+			"centroid": 7330.37,
+			"tonalDb": 19.53,
+			"ringDb": -6.72,
+			"rate": 4.28,
+			"jitter": 0.34,
+			"hissUnderDb": 38.43,
+			"whoomp": {
+				"attackMs": 0,
+				"centroid": 36.01,
+				"lowShare": 0.99,
+				"overHissDb": 6.43
+			}
+		},
+		"649092": {
+			"clicks": 35,
+			"lenMs": 13,
+			"centroid": 8753.05,
+			"tonalDb": 15.1,
+			"ringDb": -2.46,
+			"rate": 4.91,
+			"jitter": 0.04,
+			"hissUnderDb": 35.99,
+			"whoomp": {
+				"attackMs": 0,
+				"centroid": 409.33,
+				"lowShare": 0.91,
+				"overHissDb": 16.03
+			}
+		},
+		"651538": {
+			"clicks": 12,
+			"lenMs": 7,
+			"centroid": 12624.46,
+			"tonalDb": 16.36,
+			"ringDb": -2.54,
+			"rate": 3.72,
+			"jitter": 0.54,
+			"hissUnderDb": 54.28,
+			"whoomp": {
+				"attackMs": 40,
+				"centroid": 73.99,
+				"lowShare": 1,
+				"overHissDb": 32.52
+			}
+		},
+		"740090": {
+			"clicks": 7,
+			"lenMs": 4.5,
+			"centroid": 9571.24,
+			"tonalDb": 15.45,
+			"ringDb": -9.29,
+			"rate": 4.66,
+			"jitter": 0.03,
+			"hissUnderDb": 50.89,
+			"whoomp": {
+				"attackMs": 20,
+				"centroid": 3803.99,
+				"lowShare": 0.57,
+				"overHissDb": 13.29
+			}
+		},
+		"740092": {
+			"clicks": 7,
+			"lenMs": 4,
+			"centroid": 9202.97,
+			"tonalDb": 14.27,
+			"ringDb": -11.1,
+			"rate": 4.68,
+			"jitter": 0.03,
+			"hissUnderDb": 49.09,
+			"whoomp": {
+				"attackMs": 100,
+				"centroid": 695.43,
+				"lowShare": 0.88,
+				"overHissDb": 22.32
+			}
+		},
+		"751151": {
+			"clicks": 9,
+			"lenMs": 10,
+			"centroid": 8264.58,
+			"tonalDb": 20.46,
+			"ringDb": -3.81,
+			"rate": 5.45,
+			"jitter": 0,
+			"hissUnderDb": 35.56,
+			"whoomp": {
+				"attackMs": 140,
+				"centroid": 1083.45,
+				"lowShare": 0.82,
+				"overHissDb": 21.38
+			}
+		},
+		"813666": {
+			"clicks": 8,
+			"lenMs": 40,
+			"centroid": 3478.46,
+			"tonalDb": 25.11,
+			"ringDb": 4.73,
+			"rate": 3.32,
+			"jitter": 0.46,
+			"hissUnderDb": 35.27,
+			"whoomp": {
+				"attackMs": 0,
+				"centroid": 2002.27,
+				"lowShare": 0.54,
+				"overHissDb": 9.86
+			}
+		}
+	},
+	"range": {
+		"lenMs": [
+			4,
+			14.5
+		],
+		"centroid": [
+			6604.93,
+			13048.16
+		],
+		"tonalDb": [
+			12.83,
+			20.46
+		],
+		"rate": [
+			2.22,
+			6.58
+		],
+		"jitter": [
+			0,
+			0.05
+		],
+		"hissUnderDb": [
+			31.89,
+			52.95
+		]
+	}
+}

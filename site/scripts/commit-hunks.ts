@@ -7,13 +7,27 @@
  *                               client/lib/hero/actors.ts@175-331 client/lib/hero/story.ts
  *
  * A file alone takes all its hunks. `path:marker[:marker...]` takes the hunks whose text holds any marker;
- * `path@from-to[,from-to...]` the hunks whose new-side lines overlap a range. Paths are relative to site/.
- * Prints each file's hunks taken out of all, then the commit. Refuses when a file gives no hunk, and dry-runs with --dry.
+ * `path@from-to[,from-to...]` the hunks whose new-side lines overlap a range. `path#from-to[,...]` is the same by line:
+ * a hunk that replaces n lines with n is split into its n one-line hunks first, so where two lanes edited neighbouring
+ * lines of one run (one line each), each takes only its own. Paths are relative to site/.
+ * Prints each file's hunks taken out of all, then the commit. Refuses when a file gives no hunk. --dry commits nothing
+ * and prints every hunk it would take, indented: read them for other lanes' lines before committing.
+ * Before committing it runs `bun run check` (every tsc project) on the would-be commit's tree, and refuses if it fails.
  * A new file must be marked with `git add -N <file>` first (not `git add`: a staged file is refused as another lane's).
+ *
+ * Where two lanes' hunks run together (the same hunk holds lines of both), no marker or range splits them:
+ * `path=/abs/target` commits the file as `target` holds it, HEAD's file with only this lane's change, made by a
+ * three-way merge of the lane's copy onto HEAD (`git merge-file <HEAD's file> <the copy's base> <the copy>`). The
+ * working file is left as it is (both lanes' changes); afterwards its diff against HEAD is the other lanes' alone.
+ * A target is made on some HEAD, and HEAD moves while one checks it: `--on <rev>` (required with `path=target`) names
+ * the commit the target was made on. Where HEAD has since changed that file, the target is merged onto HEAD's
+ * (`git merge-file <HEAD's> <rev's> <target>`) and committed so, refused on a conflict: committing it as it is would
+ * revert what landed in between. A binary file has no hunks: name it as its own target (`static/x.wav=/abs/copy.wav`,
+ * with `--on`); its bytes go in as they are (`git hash-object`), a new file too.
  */
 import { $ } from 'bun';
 import path from 'node:path';
-import { mkdtemp, rm } from 'node:fs/promises';
+import { mkdtemp, rm, symlink } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 
 const args = Bun.argv.slice(2);
@@ -21,31 +35,81 @@ const dry = args.includes('--dry');
 const mi = args.indexOf('-m');
 if (!dry && (mi < 0 || !args[mi + 1])) throw new Error('commit-hunks: -m "message" is required (or --dry)');
 const message = mi >= 0 ? args[mi + 1] : '';
-const specs = args.filter((a, i) => a !== '--dry' && i !== mi && i !== mi + 1);
+const oi = args.indexOf('--on');
+const on = oi >= 0 ? args[oi + 1] : undefined;
+const specs = args.filter((a, i) => a !== '--dry' && i !== mi && i !== mi + 1 && i !== oi && i !== oi + 1);
 if (!specs.length) throw new Error('commit-hunks: name at least one file');
 
 const site = path.join(import.meta.dirname, '..');
 const repo = (await $`git -C ${site} rev-parse --show-toplevel`.text()).trim();
 const prefix = path.relative(repo, site);
 
-type Spec = { file: string; marks: string[]; ranges: [number, number][] };
+type Spec = { file: string; marks: string[]; ranges: [number, number][]; lines?: boolean; as?: string };
 const parse = (s: string): Spec => {
-	const at = s.indexOf('@');
+	// `=` only before any `:`, so a marker may hold one.
+	const eq = s.indexOf('=');
+	const colon = s.indexOf(':');
+	if (eq > 0 && (colon < 0 || eq < colon)) return { file: s.slice(0, eq), marks: [], ranges: [], as: s.slice(eq + 1) };
+	const at = s.search(/[@#]/);
 	if (at > 0) {
 		const ranges = s.slice(at + 1).split(',').map((r) => r.split('-').map(Number) as [number, number]);
 		if (ranges.some(([a, b]) => !(a > 0 && b >= a))) throw new Error(`commit-hunks: bad range in ${s}`);
-		return { file: s.slice(0, at), marks: [], ranges };
+		return { file: s.slice(0, at), marks: [], ranges, lines: s[at] === '#' };
 	}
 	const [file, ...marks] = s.split(':');
 	return { file, marks, ranges: [] };
 };
 
 const patches: string[] = [];
+/** Files committed as a prepared target holds them (`path=target`): the path in the repo and the target's blob. */
+const whole: { rel: string; target: string }[] = [];
 for (const spec of specs.map(parse)) {
 	const rel = path.join(prefix, spec.file);
-	const diff = await $`git -C ${repo} diff --no-ext-diff --no-color -U1 HEAD -- ${rel}`.text();
+	if (spec.as) {
+		if (!(await Bun.file(spec.as).exists())) throw new Error(`commit-hunks: no target file ${spec.as}`);
+		if (!on) throw new Error(`commit-hunks: ${spec.file}=${spec.as} needs --on <rev>, the commit the target was made on`);
+		let text = await Bun.file(spec.as).text();
+		if (/^(<<<<<<<|>>>>>>>) /m.test(text)) throw new Error(`commit-hunks: ${spec.as} still has conflict markers`);
+		const head = await $`git -C ${repo} show HEAD:${rel}`.nothrow().text();
+		const was = await $`git -C ${repo} show ${on}:${rel}`.nothrow().text();
+		if (was !== head) {
+			// HEAD changed this file since the target was made: carry the target's change onto HEAD's.
+			const dir = await mkdtemp(path.join(tmpdir(), 'commit-hunks-on-'));
+			try {
+				const [h, b, t] = ['head', 'base', 'target'].map((n) => path.join(dir, n));
+				await Promise.all([Bun.write(h, head), Bun.write(b, was), Bun.write(t, text)]);
+				const m = await $`git merge-file -p ${h} ${b} ${t}`.nothrow().quiet();
+				if (m.exitCode !== 0) throw new Error(`commit-hunks: ${spec.file} changed on HEAD since ${on} and the target does not merge onto it (${m.exitCode} conflicts): remake it on HEAD`);
+				text = m.stdout.toString();
+				spec.as = path.join(tmpdir(), `commit-hunks-${path.basename(spec.file)}-${process.pid}`);
+				await Bun.write(spec.as, text);
+			} finally {
+				await rm(dir, { recursive: true, force: true });
+			}
+			console.log(`commit-hunks: ${spec.file}: changed on HEAD since ${on}; the target merged onto HEAD's`);
+		}
+		if (head === text) throw new Error(`commit-hunks: ${spec.as} is HEAD's ${spec.file} unchanged`);
+		const n = (await $`git --no-pager diff --no-index --no-ext-diff --no-color --numstat ${'/dev/null'} ${spec.as}`.nothrow().text()).trim();
+		console.log(`commit-hunks: ${spec.file}: as ${spec.as} (${n.split(/\s+/)[0]} lines)`);
+		whole.push({ rel, target: spec.as });
+		continue;
+	}
+	// No context lines: a hunk is only a run of changed lines, so a lane's change a line or two from another's is its own hunk.
+	const diff = await $`git -C ${repo} diff --no-ext-diff --no-color -U0 HEAD -- ${rel}`.text();
 	if (!diff.trim()) throw new Error(`commit-hunks: ${spec.file} has no change against HEAD`);
-	const [head, ...hunks] = diff.split(/\n(?=@@ )/);
+	const [head, ...all] = diff.split(/\n(?=@@ )/);
+	// By line (`#`): a run of n lines replaced by n becomes n one-line hunks, line k of the old for line k of the new.
+	const hunks = !spec.lines
+		? all
+		: all.flatMap((h) => {
+				const m = /^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@/.exec(h);
+				const n = Number(m?.[2] ?? 1);
+				if (!m || n < 2 || Number(m[4] ?? 1) !== n || h.includes('\n\\ ')) return [h];
+				const body = h.split('\n').slice(1).filter((l) => l !== '');
+				const minus = body.filter((l) => l.startsWith('-'));
+				const plus = body.filter((l) => l.startsWith('+'));
+				return minus.map((l, k) => `@@ -${Number(m[1]) + k} +${Number(m[3]) + k} @@\n${l}\n${plus[k]}`);
+			});
 	const keep = hunks.filter((h) => {
 		if (spec.marks.length) return spec.marks.some((m) => h.includes(m));
 		if (spec.ranges.length) {
@@ -59,7 +123,19 @@ for (const spec of specs.map(parse)) {
 	});
 	console.log(`commit-hunks: ${spec.file}: ${keep.length} of ${hunks.length} hunks`);
 	if (!keep.length) throw new Error(`commit-hunks: ${spec.file}: no hunk matched`);
-	patches.push([head, ...keep].join('\n').replace(/\n?$/, '\n'));
+	// A dry run shows every hunk it would take, so a hunk that also holds another lane's lines is seen before it lands.
+	if (dry) for (const h of keep) console.log(h.replace(/\n$/, '').replace(/^/gm, '    '));
+	// With no context `git apply` puts a hunk where its new side starts, and that count holds every left-out hunk's lines
+	// above it: take them back out (c2917fd47e's lines landed tens of lines off, inside the wrong functions).
+	let skipped = 0;
+	const placed = hunks.flatMap((h) => {
+		const m = /^@@ -(\d+)(?:,(\d+))? \+(\d+)((?:,\d+)?) @@/.exec(h);
+		if (!m) throw new Error(`commit-hunks: ${spec.file}: unreadable hunk header ${h.split('\n')[0]}`);
+		if (keep.includes(h)) return [h.replace(m[0], `@@ -${m[1]}${m[2] === undefined ? '' : `,${m[2]}`} +${Number(m[3]) - skipped}${m[4]} @@`)];
+		skipped += Number(m[4] ? m[4].slice(1) : 1) - Number(m[2] ?? 1);
+		return [];
+	});
+	patches.push([head, ...placed].join('\n').replace(/\n?$/, '\n'));
 }
 if (dry) process.exit(0);
 
@@ -76,10 +152,33 @@ try {
 	const staged = (await $`git -C ${repo} diff --cached --name-only`.text()).split('\n').filter((f) => files.includes(f));
 	if (staged.length) throw new Error(`commit-hunks: staged by someone else, commit with them: ${staged.join(', ')}`);
 	await $`git -C ${repo} read-tree HEAD`.env(env);
-	await $`git -C ${repo} apply --cached --recount ${patch}`.env(env);
+	if (patches.length) await $`git -C ${repo} apply --cached --recount --unidiff-zero ${patch}`.env(env);
+	for (const w of whole) {
+		const blob = (await $`git -C ${repo} hash-object -w ${w.target}`.text()).trim();
+		await $`git -C ${repo} update-index --add --cacheinfo 100644,${blob},${w.rel}`.env(env);
+	}
+	// The would-be commit must type-check on its own: a hunk placed wrong, or a lane's line that leans on another lane's
+	// uncommitted one, is refused here rather than found later by everyone whose build HEAD breaks (96372c161b).
+	const tree = (await $`git -C ${repo} write-tree`.env(env).text()).trim();
+	const tc = path.join(dir, 'tree');
+	await $`mkdir -p ${tc}`;
+	await $`git -C ${repo} archive ${tree} ${prefix} crates/blaze-site/assets | tar -x -C ${tc}`;
+	// node_modules and the build's generated .gen (its types are what the worker reads) are this checkout's, linked in.
+	for (const l of ['node_modules', '.gen']) await symlink(path.join(site, l), path.join(tc, prefix, l));
+	const check = await $`timeout 600 bun run check`.cwd(path.join(tc, prefix)).nothrow().quiet();
+	if (check.exitCode !== 0) {
+		const tail = `${check.stdout}\n${check.stderr}`.trim().split('\n').slice(-30).join('\n');
+		throw new Error(`commit-hunks: the commit would not type-check (bun run check, exit ${check.exitCode}); nothing committed:\n${tail}`);
+	}
 	await $`git -C ${repo} commit -q -m ${message}`.env(env);
-	for (const f of files) await $`git -C ${repo} reset -q HEAD -- ${f}`;
 	console.log((await $`git -C ${repo} log --oneline -1`.text()).trim());
+	// The commit is made; now the shared index's entries for these files must follow it, in one call. It can fail when
+	// another lane's git holds index.lock: then the index would stage a revert of this commit, so say how to fix it.
+	const reset = await $`git -C ${repo} reset -q HEAD -- ${files}`.nothrow().quiet();
+	if (reset.exitCode !== 0) {
+		const cmd = `git -C ${repo} reset -q HEAD -- ${files.join(' ')}`;
+		throw new Error(`commit-hunks: committed, but the shared index still holds the old entries (${reset.stderr.toString().trim()}); run: ${cmd}`);
+	}
 } finally {
 	await rm(dir, { recursive: true, force: true });
 }
