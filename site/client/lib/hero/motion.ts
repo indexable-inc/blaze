@@ -10,6 +10,7 @@
  *   - what turns faster than that is drawn as the eye sees it, by the shader: smeared along its arc over `EYE`
  *     seconds, and a steady ring once the smear closes (shaders.wgsl.ts, the reel).
  */
+import { Math } from './dmath';
 import { clamp, smooth } from './math';
 
 /** How long the eye gathers light, seconds: a mark moving at speed v is seen as a streak v * EYE long. */

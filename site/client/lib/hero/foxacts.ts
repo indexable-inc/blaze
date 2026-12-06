@@ -77,8 +77,8 @@ export const TAIL_FIRE = { sweep: 3.4, grow: 0.9, growDur: 3.5, jump: 0.5, sorry
  */
 export const THORN = {
 	yelp: { dur: 1.4, at: 0.04, long: 0.35, hop: 0.16, shake: 0.45, shakeDur: 0.6, shakeHz: 30 },
-	limp: { speed: 0.4, lift: 0.075, dip: 0.07, lean: 0.11, duty: 0.8 },
-	lick: { dur: 2.2, at: 0.45, long: 1.3, hz: 11 },
+	limp: { speed: 0.5, lift: 0.075, dip: 0.07, lean: 0.11, duty: 0.8 },
+	lick: { dur: 1.7, at: 0.35, long: 1.1, hz: 11 },
 	ask: { whimper: 0.45, long: 1.1 },
 	take: { dur: 1.3, at: 0.85 },
 	pull: { dur: 2.8, tug: 1.15, show: 1.7, flick: 2.0, fly: 0.45, arc: 0.22, relax: 1.0 },

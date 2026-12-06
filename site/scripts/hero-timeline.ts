@@ -4,7 +4,8 @@
  * touching anything, clear weather held), headless, in well under a second: the way to find the second to hand
  * `hero-shot.ts --times` when a walk, a trot, a sit or an errand is to be looked at, instead of guessing. (A still
  * asked for more than three days, 216 s, past where the last one stood starts the simulation afresh a day before
- * it, story.ts `simAt`: the seconds here match a sheet whose first frame is inside the first 216 s.)
+ * it, story.ts `simAt`: the seconds here match a sheet whose first frame is inside the first 216 s.) It runs in Bun,
+ * the stills in Chrome, the same to the bit (the simulation's Math is dmath.ts; hero-same-check.ts holds it).
  *   bun scripts/hero-timeline.ts --near -0.6,-1.2,0.9    # only while the fox is within 0.9 m of that point (x, z)
  *
  *   bun scripts/hero-timeline.ts                         # the first day (72 s)

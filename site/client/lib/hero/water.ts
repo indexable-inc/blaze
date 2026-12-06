@@ -5,6 +5,7 @@
  * nothing else decides where water lies or where it is dry.
  */
 
+import { Math } from './dmath';
 import type { Weather } from './sky';
 import { CATWALK, FLOOR, M, POOLS, SPILLS, type Crown, type Hollow, heightAt, slabAt, solidAt } from './world';
 

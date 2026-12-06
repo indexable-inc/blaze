@@ -29,6 +29,7 @@ import { $ } from 'bun';
 import path from 'node:path';
 import { mkdtemp, rm, symlink } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
+import { describe, lost } from './tree-lost';
 
 const args = Bun.argv.slice(2);
 const dry = args.includes('--dry');
@@ -37,7 +38,11 @@ if (!dry && (mi < 0 || !args[mi + 1])) throw new Error('commit-hunks: -m "messag
 const message = mi >= 0 ? args[mi + 1] : '';
 const oi = args.indexOf('--on');
 const on = oi >= 0 ? args[oi + 1] : undefined;
-const specs = args.filter((a, i) => a !== '--dry' && i !== mi && i !== mi + 1 && i !== oi && i !== oi + 1);
+// `--drop <rev>` (repeatable): this commit deliberately removes all of <rev>'s change from a file, which tree-lost.ts would
+// otherwise read as a stale copy and refuse.
+const drops = args.flatMap((a, i) => (a === '--drop' ? [i] : []));
+const drop = drops.map((i) => args[i + 1]);
+const specs = args.filter((a, i) => a !== '--dry' && i !== mi && i !== mi + 1 && i !== oi && i !== oi + 1 && !drops.some((d) => i === d || i === d + 1));
 if (!specs.length) throw new Error('commit-hunks: name at least one file');
 
 const site = path.join(import.meta.dirname, '..');
@@ -59,6 +64,14 @@ const parse = (s: string): Spec => {
 	const [file, ...marks] = s.split(':');
 	return { file, marks, ranges: [] };
 };
+
+// A file committed from the shared working copy must hold every recent commit's change: one written whole from a stale
+// private copy has lost some, and committing its hunks would revert them on HEAD (tree-lost.ts).
+{
+	const shared = specs.map(parse).filter((s) => !s.as).map((s) => path.join(prefix, s.file));
+	const gone = shared.length ? await lost(repo, shared, 40, drop) : [];
+	if (gone.length) throw new Error(`commit-hunks: the working copy has lost committed work, so committing it would revert it; restore it first (git merge-file, see tree-lost.ts), or name a deliberate removal with --drop <rev>:\n${describe(gone)}`);
+}
 
 const patches: string[] = [];
 /** Files committed as a prepared target holds them (`path=target`): the path in the repo and the target's blob. */

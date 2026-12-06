@@ -7,6 +7,7 @@
  * left of it in the picture and its +x face the shaded one on the right. `buildWorld` adds the solid parts to the
  * mesh and returns where plants.ts should grow things.
  */
+import { Math } from './dmath';
 import { type Collider, ROPE, type Strand, colliderDist, nearest } from './ivy';
 import { type Rng, type V3, TAU, add, chain, clamp, cross, dot, fbm2, hex, lerp, lerp3, mulS, noise2, norm, rng, rotX, rotY, rotZ, smooth, spline, sub, translate } from './math';
 import { SUN } from './engine';
@@ -1175,8 +1176,10 @@ function props(mb: Mesh, r: Rng) {
 	// fox's lower fore leg, just over the paw, in that bone's frame: actors.ts), and the strip loose (in the robot's
 	// fingers, in the fox's teeth, on the ground: along x, a little crumpled).
 	mb.with({ bone: BONE.thornSliver }, () => mb.rod([0, 0.015, 0], [0, -0.055, 0], 0.011, 0.003, 5, { col: C.beigePale }));
-	mb.with({ bone: BONE.thornBand }, () => mb.lathe([[0.03, -0.142], [0.034, -0.136], [0.035, -0.112], [0.033, -0.09], [0.029, -0.086]], 10, { col: C.cream, caps: true }));
-	mb.with({ bone: BONE.thornStrip }, () => mb.tube([[-0.07, 0, 0], [-0.035, 0.005, 0.008], [0, 0, -0.004], [0.035, 0.004, 0.006], [0.07, 0, 0]], 0.016, 6, { col: C.cream, flat: 0.22 }));
+	// (The strip, as the sliver, bigger than a true one and pale, so it is seen at the home view's size: wound thick on
+	// the paw, and loose a long broad rag.)
+	mb.with({ bone: BONE.thornBand }, () => mb.lathe([[0.036, -0.15], [0.043, -0.142], [0.045, -0.11], [0.043, -0.075], [0.036, -0.068]], 10, { col: C.cream, caps: true }));
+	mb.with({ bone: BONE.thornStrip }, () => mb.tube([[-0.1, 0, 0], [-0.05, 0.007, 0.011], [0, 0, -0.006], [0.05, 0.006, 0.009], [0.1, 0, 0]], 0.024, 6, { col: C.cream, flat: 0.22 }));
 	// A dead terminal, tipped over in the ferns on the quiet side, and a cabinet half sunk.
 	mb.at(chain(translate(HUSKS.terminal[0], heightAt(HUSKS.terminal[0], HUSKS.terminal[1]) + 0.2, HUSKS.terminal[1]), rotY(0.5), rotZ(0.28)), () => {
 		mb.at(translate(0, -0.204, 0.136), () => monitor(mb, true));
@@ -1494,7 +1497,7 @@ function ivy(r: Rng): IvyPlan {
 		const dy = p[1] - B.y, dz = p[2] - B.z;
 		const rho = Math.min(B.r, Math.hypot(dy, dz));
 		const u = rho / B.r;
-		return { p: [B.x1 + 0.33 * (1 - u * u) ** 0.6, p[1], p[2]], n: norm([1, dy / B.r, dz / B.r]) };
+		return { p: [B.x1 + 0.33 * Math.pow(1 - u * u, 0.6), p[1], p[2]], n: norm([1, dy / B.r, dz / B.r]) };
 	};
 	for (let i = 0; i < seed(700); i++) {
 		const a = r() * TAU;
@@ -1521,7 +1524,7 @@ function ivy(r: Rng): IvyPlan {
 	for (let i = 0; i < seed(1500 * 0.45); i++) creep(fb, [r.in(-4.85, -2.3), roofY, r.in(-4.8, -1.75)], [r.s(), 0, r.s()], 6 + Math.floor(r() * 7), (p, n) => n[1] > 0.5 && onRoof(p));
 	for (let i = 0; i < 150; i++) {
 		const x = r.in(-4.8, -2.35);
-		const tongue = 0.25 + 0.9 * noise2(x * 1.7, 4.2) ** 1.5;
+		const tongue = 0.25 + 0.9 * Math.pow(noise2(x * 1.7, 4.2), 1.5);
 		const deep = Math.min(tongue * 1.3, reach(x)) * (0.35 + 0.65 * r());
 		// (From a little back on the roof, over the edge, down the wall as far as it may.)
 		creep(fb, [x, roofY, FIREBOX.z1 - 0.12], [0, 0, 1], 3 + Math.ceil(deep / IVY_STEP), (p) => onRoof(p) && p[1] > roofY - deep && p[0] < -2.32, [0, -1, 0], 0.25);
@@ -1606,7 +1609,7 @@ function ivy(r: Rng): IvyPlan {
 	const drum = cylX(R.y, R.z, R.r);
 	const onDrum = (p: V3, n: V3) => p[0] > R.x0 + 0.03 && p[0] < R.x1 + 0.25 && n[1] > -0.33 && !vents.some((v) => !far(p, v, 0.5)) && far(p, [0.05, R.y + R.r - 0.2, R.z + 1.15], 0.75) && far(p, [-2.3, R.y + R.r, R.z + 0.4], 0.4);
 	for (let i = 0; i < seed(5200); i++) {
-		const x = lerp(R.x0, R.x1 + 0.3, r() ** 0.6);
+		const x = lerp(R.x0, R.x1 + 0.3, Math.pow(r(), 0.6));
 		const a = Math.PI * (0.5 + r.s() * 0.6);
 		const keep = 0.04 + 0.9 * smooth(-2.6, 1.6, x) + 0.5 * smooth(0.45, 0.8, noise2(x * 0.9, a * 2.2));
 		if (r() > keep) continue;
@@ -1620,9 +1623,9 @@ function ivy(r: Rng): IvyPlan {
 	};
 	for (let i = 0; i < seed(2600); i++) {
 		const a = r() * TAU;
-		const e = r.in(0.15, 1.0) ** 0.7;
+		const e = Math.pow(r.in(0.15, 1.0), 0.7);
 		const d: V3 = [Math.cos(a) * Math.cos(e), Math.sin(e), Math.sin(a) * Math.cos(e)];
-		creep(bank, add(BANK.at, [d[0] * BANK.r[0], d[1] * BANK.r[1], d[2] * BANK.r[2]]), [r.s(), r.s(), r.s()], 6 + Math.floor(r() * 7), (p, n) => n[1] > Math.sin(0.15 ** 0.7) * 0.8 && n[0] + n[2] >= -0.9);
+		creep(bank, add(BANK.at, [d[0] * BANK.r[0], d[1] * BANK.r[1], d[2] * BANK.r[2]]), [r.s(), r.s(), r.s()], 6 + Math.floor(r() * 7), (p, n) => n[1] > Math.sin(Math.pow(0.15, 0.7)) * 0.8 && n[0] + n[2] >= -0.9);
 	}
 	// The plinth's front edge, either side of the cables' socket.
 	const plinth = box([(M.x0 + M.x1) / 2, 0.2, (M.z0 + M.z1) / 2], [(M.x1 - M.x0) / 2 + 0.15, 0.25, (M.z1 - M.z0) / 2 + 0.15]);
@@ -1659,7 +1662,7 @@ function ivy(r: Rng): IvyPlan {
 	// (The drum's belly shows only past the boiler's end: further left the boiler and the firebox stand before it.)
 	for (let i = 0; i < 40; i++) {
 		const x = r.in(BOILER.x1 + 0.25, R.x1);
-		hang([x, R.y + 0.15, R.z + Math.sqrt(R.r * R.r - 0.15 * 0.15) + IVY_STEM], 0.35 + 1.4 * noise2(x * 1.4, 2) ** 1.5, [0, 0, 1]);
+		hang([x, R.y + 0.15, R.z + Math.sqrt(R.r * R.r - 0.15 * 0.15) + IVY_STEM], 0.35 + 1.4 * Math.pow(noise2(x * 1.4, 2), 1.5), [0, 0, 1]);
 	}
 	for (let i = 0; i < 26; i++) {
 		const u = r.in(0.3, 0.95);

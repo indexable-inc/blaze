@@ -29,6 +29,7 @@
  * fanned and down, the feet forward, a few quick braking beats, then the wings fold and the bird settles with a bob.
  * A turn in flight banks the body (the bank of a coordinated turn, from the path's own curvature and speed).
  */
+import { Math } from './dmath';
 import { type M4, type V3, about, add, chain, clamp, lerp, mul, rotX, rotY, rotZ, scale, smooth, sub, translate, xform } from './math';
 import { poolAt } from './water';
 import { BONE, CATWALK, PLACES, WALK, solidAt, soilAt } from './world';
@@ -838,8 +839,8 @@ function pathAt(l: Leg, t: number, withBounce: Kind | null): V3 {
 	const side: V3 = [-d[2] / flat, 0, d[0] / flat];
 	// The arc rises fast off a takeoff (the jump); a landing comes in from a little below the perch and swoops up to it
 	// (down to the ground, or onto a post's side, it comes straight in).
-	const hump = Math.sin(Math.PI * (l.takeoff ? u ** 0.8 : u));
-	const swoop = l.landing && l.kind === 'fly' && !planted(l.to) ? -Math.min(0.3, 0.05 * flat) * Math.sin(Math.PI * clamp((u - 0.45) / 0.55)) ** 1.5 : 0;
+	const hump = Math.sin(Math.PI * (l.takeoff ? Math.pow(u, 0.8) : u));
+	const swoop = l.landing && l.kind === 'fly' && !planted(l.to) ? -Math.min(0.3, 0.05 * flat) * Math.pow(Math.sin(Math.PI * clamp((u - 0.45) / 0.55)), 1.5) : 0;
 	const p: V3 = [a[0] + d[0] * s + side[0] * l.bend * Math.sin(Math.PI * s), a[1] + d[1] * s + l.arc * hump + swoop, a[2] + d[2] * s + side[2] * l.bend * Math.sin(Math.PI * s)];
 	if (withBounce && l.kind === 'fly') p[1] += bounce(withBounce, t - fly0) * cruise(l, t);
 	return p;

@@ -4,16 +4,19 @@
  * links in this checkout's gitignored inputs (node_modules, the renderer's wasm in renderer/target), and runs there
  * `bun run build`, `bun run check` and, with --hero, `bun run check:hero`; with --run, any one more command too, whose
  * output it prints (a measurement of the commit: `--run "bun scripts/hero-startup-check.ts --measure"`).
- * Prints each step's time and exits 1 naming the first that fails, with its output's tail.
+ * check:hero runs as its own steps (package.json's `&&` list), each timed. Exits 1 naming the first step that fails,
+ * with its output's tail; with --all it goes on past a failure and names every failed step at the end (stale pictures
+ * from pictures.ts, which site-ship re-renders, then hide nothing after them).
  *
  *   bun scripts/commit-check.ts                         # HEAD: build + check
  *   bun scripts/commit-check.ts --commit 1a2b3c --hero  # that commit, and check:hero
  *   bun scripts/commit-check.ts --hero --run "bun scripts/hero-sound-render.ts --out /tmp/x"
+ *   bun scripts/commit-check.ts --hero --all            # every check:hero step, failures listed at the end
  *   bun scripts/commit-check.ts --keep                  # leave the folder (printed) to look in
  *
  * Every step has a timeout (--timeout seconds, default 1500 each). Deploys nothing (scripts/site-ship.ts ships).
  */
-import { existsSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 import { mkdtemp, rm, symlink } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -48,6 +51,12 @@ async function step(name: string, cmd: string, cwd: string): Promise<{ s: number
 	return { s, out: `${out}${err}`.trimEnd() };
 }
 
+/** check:hero, as the commit has it, one step per `&&` part. */
+function heroSteps(site: string): [string, string][] {
+	const script = JSON.parse(readFileSync(join(site, 'package.json'), 'utf8')).scripts['check:hero'] as string;
+	return script.split(' && ').map((c) => [c.replace(/^bun scripts\//, ''), c] as [string, string]);
+}
+
 const commit = (await Bun.$`git -C ${REPO} rev-parse ${arg('commit') ?? 'HEAD'}`.text()).trim();
 // One of the Mac's heavy slots for the whole run; what it runs reuses it (scripts/heavy.ts).
 await heavyProcess(`commit-check ${commit.slice(0, 10)}`);
@@ -61,16 +70,29 @@ try {
 	const steps: [string, string][] = [
 		['build', 'bun run build'],
 		['check', 'bun run check'],
-		...(has('hero') ? [['check:hero', 'bun run check:hero'] as [string, string]] : []),
+		...(has('hero') ? heroSteps(site) : []),
 		...(arg('run') ? [[arg('run')!, arg('run')!] as [string, string]] : []),
 	];
+	const failed: string[] = [];
 	for (const [name, cmd] of steps) {
-		const { s, out } = await step(name, cmd, site);
+		let r: { s: number; out: string };
+		try {
+			r = await step(name, cmd, site);
+		} catch (e) {
+			if (!has('all')) throw e;
+			console.log(`FAIL ${name}\n${(e as Error).message.split('\n').slice(1).join('\n')}`);
+			failed.push(name);
+			continue;
+		}
+		const { s, out } = r;
 		// (--run's command is run for what it prints: its output is shown, as the fixed steps' is not.)
 		if (cmd === arg('run') && out) console.log(out);
 		console.log(`ok   ${name} (${s.toFixed(1)} s)`);
 	}
-	console.log(`commit-check: ${commit.slice(0, 10)} passed`);
+	if (failed.length) {
+		console.log(`commit-check: ${commit.slice(0, 10)} FAILED ${failed.length} of ${steps.length}: ${failed.join(', ')}`);
+		process.exitCode = 1;
+	} else console.log(`commit-check: ${commit.slice(0, 10)} passed`);
 } finally {
 	if (has('keep')) console.log(`commit-check: kept ${dir}`);
 	else await rm(dir, { recursive: true, force: true });
