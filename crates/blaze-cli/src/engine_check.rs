@@ -1421,26 +1421,7 @@ fn edge_at<'l, R>(
         darwin_sysroot_env,
     };
     let terminal = out.is_terminal();
-    // `detect` reads its variables through an infallible lookup; pre-read every variable it
-    // inspects so any refused env read fails cleanly via `?` without tunneling through a `Cell`.
-    let terminal_vars: [(&str, Option<&str>); 14] = [
-        ("TERM", var("TERM")?),
-        ("TERM_PROGRAM", var("TERM_PROGRAM")?),
-        ("CLICOLOR_FORCE", var("CLICOLOR_FORCE")?),
-        ("CI", var("CI")?),
-        ("NO_COLOR", var("NO_COLOR")?),
-        ("COLORTERM", var("COLORTERM")?),
-        ("TMUX", var("TMUX")?),
-        ("STY", var("STY")?),
-        ("KITTY_WINDOW_ID", var("KITTY_WINDOW_ID")?),
-        ("LC_ALL", var("LC_ALL")?),
-        ("LC_CTYPE", var("LC_CTYPE")?),
-        ("LANG", var("LANG")?),
-        ("WT_SESSION", var("WT_SESSION")?),
-        ("COLORFGBG", var("COLORFGBG")?),
-    ];
-    let terminal_var = |name: &str| terminal_vars.iter().find_map(|&(k, v)| (k == name).then_some(v)).flatten();
-    let caps = blaze_report::frame::detect(&terminal_var, terminal, out.size().map(|size| size.cols), flags.color);
+    let caps = crate::print::report_caps(env, out, flags.color)?;
     let view = blaze_report::frame::plain::view(flags.view, terminal);
     // The checkout's root as its edge resolved it (`Served::at_edge`), never `PWD` (rule 75):
     // a finding's link is this root joined with its checkout-relative path. A simulated world

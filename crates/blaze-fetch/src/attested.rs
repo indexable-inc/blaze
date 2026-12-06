@@ -1271,8 +1271,8 @@ impl DebugForm for UnattestedReason {
 }
 
 /// Structured warning emitted when `blaze run` refuses an unattested prebuilt artifact or finds no
-/// GitHub Actions attested prebuilt, paired with copy-paste workflow instructions matching
-/// `.github/actions/publish-artifact/action.yml` 1-to-1.
+/// GitHub Actions attested prebuilt: the facts blaze-cli (`prebuilt_run::render_unattested`) draws
+/// as a warning with a fix box holding the `.github/actions/publish-artifact/action.yml` step.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub struct UnattestedWarning {
     pub source: PrebuiltSource,
@@ -1298,54 +1298,27 @@ impl UnattestedWarning {
     }
 }
 
-/// Deterministic, zero-`core::fmt` formatter for [`UnattestedWarning`] with clear warning prose
-/// and copy-paste GitHub Actions instructions matching `.github/actions/publish-artifact/action.yml`.
-pub fn write_unattested_warning<P: Put + ?Sized>(warning: &UnattestedWarning, out: &mut P) {
-    out.str("warning: `blaze run` only executes prebuilt artifacts attested by GitHub Actions ")
-        .str("(minimal build outputs + GitHub OIDC SLSA v1 provenance).\n")
-        .str("  refused/unavailable from ")
-        .show(&warning.source)
-        .str(": ")
-        .show(&warning.reason)
-        .str(" (package `")
-        .str(warning.package.as_str())
-        .str("`, bin `")
-        .str(warning.bin.as_str())
-        .str("`, target `")
-        .str(warning.target.as_str())
-        .str("`).\n")
-        .str("  building safely from source via Blaze JIT instead.\n\n")
-        .str("To publish an attested minimal prebuilt artifact from GitHub Actions, add:\n\n")
-        .str("  permissions:\n")
-        .str("    contents: write\n")
-        .str("    id-token: write\n")
-        .str("    attestations: write\n\n")
-        .str("  steps:\n")
-        .str("    - uses: indexable-inc/blaze/.github/actions/publish-artifact@main\n")
-        .str("      with:\n")
-        .str("        package: ")
-        .str(warning.package.as_str())
-        .str("\n")
-        .str("        bin: ")
-        .str(warning.bin.as_str())
-        .str("\n")
-        .str("        target: ")
-        .str(warning.target.as_str())
-        .str("\n\n")
-        .str("Options:\n")
-        .str("  - Rebuild cleanly from source without this warning: `blaze run --from-source`\n")
-        .str("  - Require an attested GitHub Actions prebuilt strictly: `blaze run --require-attested`\n");
-}
-
+/// One line for logs and error chains: `<source>: <reason> (package `p`, bin `b`, target `t`)`.
+/// A person's terminal gets blaze-cli's `prebuilt_run::render_unattested` (a coloured warning and a
+/// fix box with the `.github/actions/publish-artifact/action.yml` step), not this.
 impl Show for UnattestedWarning {
     fn show<P: Put + ?Sized>(&self, out: &mut P) {
-        write_unattested_warning(self, out);
+        out.show(&self.source)
+            .str(": ")
+            .show(&self.reason)
+            .str(" (package `")
+            .str(self.package.as_str())
+            .str("`, bin `")
+            .str(self.bin.as_str())
+            .str("`, target `")
+            .str(self.target.as_str())
+            .str("`)");
     }
 }
 
 impl DebugForm for UnattestedWarning {
     fn debug_form(&self, out: &mut dyn Put) {
-        write_unattested_warning(self, out);
+        self.show(out);
     }
 }
 
@@ -1419,7 +1392,7 @@ impl Show for PrebuiltResolveError {
                     .show(error);
             }
             PrebuiltResolveError::UnattestedRefusal(ref warning) => {
-                out.str("ATTESTED PREBUILT REQUIRED (--require-attested):\n")
+                out.str("no attested prebuilt, and --require-attested refuses to build from source: ")
                     .show(warning);
             }
             PrebuiltResolveError::TransportFailure { source, error } => {
@@ -2466,7 +2439,7 @@ mod tests {
     }
 
     #[test]
-    fn attested_unattested_warning_formats_instructions_without_core_fmt() {
+    fn attested_unattested_warning_shows_one_line_without_core_fmt() {
         let spec = make_spec();
         for reason in [
             UnattestedReason::MissingAttestationBundle,
@@ -2477,21 +2450,15 @@ mod tests {
         ] {
             let warning =
                 UnattestedWarning::from_spec(&spec, PrebuiltSource::GitHubRelease, reason);
-            let mut buf = FixedString::<2048>::new();
-            write_unattested_warning(&warning, &mut buf);
+            let mut buf = FixedString::<512>::new();
+            let _ = buf.show(&warning);
             let text = buf.as_str();
             assert!(!buf.is_refused());
-            assert!(text.contains("only executes prebuilt artifacts attested by GitHub Actions"));
+            assert!(!text.contains('\n'), "{text}");
+            assert!(text.starts_with("github-release: "), "{text}");
             assert!(text.contains(reason.summary()));
-            assert!(text.contains("uses: indexable-inc/blaze/.github/actions/publish-artifact@main"));
-            assert!(text.contains("contents: write"));
-            assert!(text.contains("id-token: write"));
-            assert!(text.contains("attestations: write"));
-            assert!(text.contains("package: demo"));
-            assert!(text.contains("bin: demo"));
-            assert!(text.contains("target: aarch64-apple-darwin"));
-            assert!(text.contains("blaze run --from-source"));
-            assert!(text.contains("blaze run --require-attested"));
+            assert!(text.contains("package `demo`"));
+            assert!(text.contains("target `aarch64-apple-darwin`"));
         }
     }
 
@@ -2728,19 +2695,14 @@ mod tests {
     ];
 
     fn check_warning_text(warning: &UnattestedWarning) -> Result<(), Broke> {
-        let mut buf = FixedString::<2048>::new();
-        write_unattested_warning(warning, &mut buf);
+        let mut buf = FixedString::<512>::new();
+        let _ = buf.show(warning);
         if buf.is_refused() {
-            return Err(oracle("unattested warning overflowed 2048-byte buffer"));
+            return Err(oracle("unattested warning overflowed 512-byte buffer"));
         }
         let text = buf.as_str();
-        if !text.contains("uses: indexable-inc/blaze/.github/actions/publish-artifact@main")
-            || !text.contains("blaze run --from-source")
-            || !text.contains("blaze run --require-attested")
-            || !text.contains("id-token: write")
-            || !text.contains("attestations: write")
-        {
-            return Err(oracle("unattested warning missing required workflow instructions"));
+        if text.contains('\n') || !text.contains(warning.reason.summary()) || !text.contains(warning.target.as_str()) {
+            return Err(oracle("unattested warning line misses its reason or target"));
         }
         Ok(())
     }
