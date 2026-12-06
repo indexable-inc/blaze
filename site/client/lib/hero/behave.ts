@@ -32,6 +32,7 @@ import { ABONE, type Arm, FX, type FoxPose, POLE, RB, type Reach, type RobotPose
 import { CLEAR, DAY, type Weather } from './sky';
 import { windHere } from './wind';
 import { fillOf, inWater, shelterAt } from './water';
+import { HAPPY, SHAKE, SHIVER, SNIFF, YAWN } from './foxacts';
 import { ARM_RS, type Around, BARREL_R, type Ball, FOX_FEET, FOX_SPINE, Give, HEAD_AT, HEAD_HALF, HEAD_RS, armClear, armRoom, bodySolids, foxRoom, pushOut, selfPush, solidDist3, toLocal } from './body';
 import { DESK, DESK_YAW, FLOOR, FOX, FOX_PRINT, M, PLACES, POOLS, PRINTS, ROBOT, SCREEN, SOLIDS, STOVE, type Solid, heightAt, onDesk, printTake, slabAt } from './world';
 
@@ -61,8 +62,21 @@ export type SimInput = {
 	/** The weather now; clear when left out. */
 	weather?: Weather;
 };
-/** Something that happened, for the picture and the ear: a foot or a paw set down, a foot down in a puddle, a key struck, a yawn, a shake. */
-export type SimEvent = { kind: 'step' | 'paw' | 'splash' | 'key' | 'yawn' | 'shake'; x: number; z: number; time: number; strength: number; /** A typing key: which hand landed on it (0 left, 1 right); a `key` without one is a line's last key (Enter). */ hand?: 0 | 1 };
+/**
+ * The fox's moments that have a voice (sound.ts): each starts when its act does (`Fox.play`, `Fox.hold`), so the ear
+ * plays it on the act's own clock. `yawn`, `shake`, `shiver`, `sniff`, `alert` (sent to look: ears up), `happy` (the
+ * bow and bounce after a press), `sleepyLook` (pressed asleep: the head comes up), the acts of those names; `chirp`, a
+ * press noticed (`poked`); `flinch`, the sky's flash or the fire catching (the pose's start); `breath`, one breath
+ * asleep, from the chest's lowest (the pose's `breath`), `dur` its length.
+ */
+export type FoxAct = 'yawn' | 'shake' | 'shiver' | 'sniff' | 'alert' | 'happy' | 'sleepyLook' | 'chirp' | 'flinch' | 'breath';
+const FOX_ACTS: ReadonlySet<string> = new Set<FoxAct>(['yawn', 'shake', 'shiver', 'sniff', 'alert', 'happy', 'sleepyLook']);
+/**
+ * Something that happened, for the picture and the ear: a foot set down (`step`; `splash` in a puddle), a fox's paw
+ * (`paw`), a key struck (`key`: which hand landed on it, 0 left, 1 right; none for a line's last key, Enter), a fox's
+ * moment (`fox`: which, and for how long its act runs).
+ */
+export type SimEvent = { x: number; z: number; time: number; strength: number } & ({ kind: 'step' | 'paw' | 'splash' } | { kind: 'key'; hand?: 0 | 1 } | { kind: 'fox'; act: FoxAct; dur: number });
 /** Whether (x, z) is in a puddle, grown by `by` metres. */
 /**
  * Whether a body standing at (x, z), `r` wide and `h` tall, is in the way of the fire's mirror image. From this
@@ -568,7 +582,7 @@ abstract class Walker {
 		this.act = name;
 		this.actT = 0;
 		this.actDur = dur;
-		if (name === 'yawn' || name === 'shake' || name === 'enter') this.sim.emit({ kind: name === 'enter' ? 'key' : name, x: this.mover.x, z: this.mover.z, time: this.sim.time + (name === 'enter' ? 0.36 : name === 'yawn' ? 0.3 : 0), strength: 1 });
+		if (name === 'enter') this.sim.emit({ kind: 'key', x: this.mover.x, z: this.mover.z, time: this.sim.time + 0.36, strength: 1 });
 		while (this.actT < dur) yield;
 		this.act = '';
 	}
@@ -1962,6 +1976,8 @@ const TAIL_SWEEP: [number, number][] = [
 ];
 /** A tail held up, a brush over its back: its swing at the root and the two joints, and their lifts. */
 const TAIL_UP = [0, 0, 0, 1.35, 0.2, 0.2];
+/** Breaths a second asleep: slow and deep (awake it breathes quicker, quicker still after a run). */
+const SLEEP_BREATH = 0.28;
 /** The ways a tail may lie out from its root: straight behind, or swung round to a side so far. */
 const TAIL_WAYS = [0, 1.25, -1.25, 1.8, -1.8];
 /** A lying tail, as places down it from its root and the room each needs. */
@@ -2672,6 +2688,38 @@ export class Fox extends Walker {
 	get yields() {
 		return !this.ready && this.sim.story.phase !== 'run' && !this.mover.leaping;
 	}
+	/** A moment with a voice begins now (`FoxAct`): told to the ear, which plays it on the act's clock. */
+	private voice(act: FoxAct, dur: number, strength = 1, time = this.sim.time) {
+		this.sim.emit({ kind: 'fox', act, dur, x: this.mover.x, z: this.mover.z, time, strength });
+	}
+	override *play(name: string, dur: number): Run {
+		if (FOX_ACTS.has(name)) this.voice(name as FoxAct, dur);
+		yield* super.play(name, dur);
+	}
+	override hold(name: string, dur = 1e9) {
+		// The fire catching: a start (the pose's first quarter second), ears flat.
+		if (name === 'fluff' && this.act !== name) this.voice('flinch', 0.5);
+		super.hold(name, dur);
+	}
+	/** The sky's flash it last answered, and the breath it last told (asleep). */
+	private flashSeen = -1e9;
+	private breathTold = 0;
+	/**
+	 * The moments the pose makes by itself: a flinch at the sky's flash (the pose ducks 0.12 s after it, less asleep);
+	 * each breath asleep, told as the chest is at its lowest (the pose's `breath` is a sine of `breathT`).
+	 */
+	private voiceOwn() {
+		const sim = this.sim;
+		if (sim.flashAt !== this.flashSeen) {
+			this.flashSeen = sim.flashAt;
+			if (sim.time - sim.flashAt < 0.1) this.voice('flinch', 0.5, this.asleep ? 0.4 : 1, sim.flashAt);
+		}
+		const n = Math.floor(this.breathT + 0.25);
+		if (n !== this.breathTold) {
+			this.breathTold = n;
+			if (this.asleep) this.voice('breath', 1 / SLEEP_BREATH);
+		}
+	}
 
 	private aim: V3 = [0, 0, 0];
 	private aimW = 0;
@@ -3183,6 +3231,8 @@ export class Fox extends Walker {
 			this.asleep = true;
 			return;
 		}
+		// Awake: a curious chirp as it notices, up, and the bow and bounce.
+		this.voice('chirp', 0.4);
 		this.mover.halt();
 		yield* this.rise();
 		yield* this.play('happy', 1.7);
@@ -3190,6 +3240,7 @@ export class Fox extends Walker {
 
 	update(dt: number) {
 		this.upkeep(dt);
+		this.voiceOwn();
 		const sim = this.sim;
 		const rm = sim.robot.mover;
 		const m = this.mover;
@@ -3385,8 +3436,8 @@ export class Fox extends Walker {
 		switch (a) {
 			case 'yawn': {
 				// The head goes back, the mouth wide, eyes shut, ears flat; then a lick of the lips.
-				const k = span(at, 0.15, 1.45, 0.4);
-				jaw = k + 0.25 * bump(at, 1.65, 0.07);
+				const k = span(at, YAWN.open, YAWN.shut, YAWN.ease);
+				jaw = k + 0.25 * bump(at, YAWN.lick, 0.07);
 				hp += 0.42 * k;
 				neck += 0.1 * k;
 				shut = smooth(0.2, 0.5, at) * (1 - smooth(1.3, 1.6, at));
@@ -3414,8 +3465,8 @@ export class Fox extends Walker {
 			}
 			case 'shiver': {
 				// Cold and wet: a quick tremble, fur up, down a little on its legs.
-				const k = span(at, 0, this.actDur, 0.25);
-				const w = at * 62;
+				const k = span(at, 0, this.actDur, SHIVER.ease);
+				const w = at * SHIVER.swing;
 				roll = 0.045 * k * Math.sin(w);
 				hr += 0.07 * k * Math.sin(w + 1);
 				fluff = 1 + 0.16 * k;
@@ -3426,7 +3477,7 @@ export class Fox extends Walker {
 			case 'shake': {
 				// A shake that starts at the nose and runs down to the tail.
 				const k = Math.sin(Math.PI * u) ** 0.6;
-				const w = at * 38;
+				const w = at * SHAKE.swing;
 				hr += 0.55 * k * Math.sin(w);
 				roll = 0.22 * k * Math.sin(w - 1.0);
 				ty = [0.5 * k * Math.sin(w - 2.0), 0.6 * k * Math.sin(w - 2.8), 0.6 * k * Math.sin(w - 3.6)];
@@ -3438,9 +3489,9 @@ export class Fox extends Walker {
 			}
 			case 'sniff': {
 				// Nose to the ground, working from side to side.
-				const k = span(at, 0, this.actDur, 0.35);
+				const k = span(at, 0, this.actDur, SNIFF.ease);
 				neck = lerp(neck, -0.86, k);
-				hp += -0.5 * k + 0.05 * Math.sin(at * 17) * k;
+				hp += -0.5 * k + 0.05 * Math.sin(at * SNIFF.bob) * k;
 				hy += 0.4 * Math.sin(at * 2.6) * k;
 				tu = [lerp(tu[0], -0.2, k), 0.15, 0.1];
 				wag = 0.1;
@@ -3573,9 +3624,9 @@ export class Fox extends Walker {
 			}
 			case 'happy': {
 				// A bow, a bounce, the tail going like a flag.
-				const k = span(at, 0, this.actDur, 0.25);
+				const k = span(at, 0, this.actDur, HAPPY.ease);
 				bow = 0.5 * k * (0.5 + 0.5 * Math.sin(at * 5));
-				rise = 0.035 * k * Math.abs(Math.sin(at * 7));
+				rise = 0.035 * k * Math.abs(Math.sin(at * HAPPY.bounce));
 				tu = [0.85, 0.2, 0.15];
 				wag = 0.4 * k;
 				wagHz = 2.6;
@@ -3600,7 +3651,7 @@ export class Fox extends Walker {
 		this.rise0 = ease(this.rise0, rise, dt, 0.03);
 		// ---- breath: quicker after a run, slow and deep asleep ----
 		this.effort = ease(this.effort, m.v > 0.95 ? 1 : 0, dt, m.v > 0.95 ? 1.2 : 3.5);
-		const rate = this.asleep ? 0.28 : 0.45 + 1.3 * this.effort;
+		const rate = this.asleep ? SLEEP_BREATH : 0.45 + 1.3 * this.effort;
 		this.breathT += dt * rate;
 		const breath = 1 + (this.asleep ? 0.055 : 0.02 + 0.02 * this.effort) * Math.sin(this.breathT * Math.PI * 2);
 		if (this.asleep) earTurn = [0.5 * e0, 0];

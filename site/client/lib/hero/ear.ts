@@ -5,9 +5,9 @@
  * gives back a `SoundFrame` (sound.ts) and the instants (`Cue`s) that happened since the last call. Everything it
  * reads is the picture's own, so the same numbers that move the picture move the sound:
  * - the bones the story posed (the characters' parts are where their bone puts them, rig.ts; the world's things and the
- *   birds are moved by their bone from where they were built): where the robot and the fox are and how fast their parts move, each robot sole and fox
- *   paw (a foot that was swinging and stops is a footfall, on stone or grass by `slabAt`), the fox's jaw (opened wide: a yawn),
- *   the reels' angle, the needles, the kettle's lid, the birds leaving and coming back to their perch;
+ *   birds are moved by their bone from where they were built): where the robot and the fox are and how fast their parts move, each robot sole
+ *   (a foot that was swinging and stops is a footfall, on stone or grass by `slabAt`), the fox's head (where its voice
+ *   comes from), the reels' angle, the needles, the kettle's lid, the birds leaving and coming back to their perch;
  * - the `lit` slots: the fire, the machine's lamps one by one, the stove, the tail flame, the post lamp, the sparks
  *   from the stack; and the spark's card on the cable;
  * - the shader's gust field (a twin of `gustWide` in shaders.wgsl.ts) sampled over the grass and the tree's crown,
@@ -16,7 +16,10 @@
  * - the simulation's key landings (story.ts `cues`, behave.ts emits them): each told ahead of the instant the hand
  *   lands (which hand; none for a line's Enter), so each key is played at its own instant, a frame step's sampling
  *   (1/12 s) never smears the rhythm; placed at the landing hand.
- * The footfall and yawn detectors here could take the simulation's cues the same way.
+ * - the simulation's fox (behave.ts `Fox`): each paw set down (on a slab, in grass or in a puddle, by where it lands
+ *   and the puddles' fill) and each of its moments with a voice (`FoxAct`: a yawn, a sniff, a breath asleep...). These
+ *   happen between two steps of the pose; each is played one step's length after its instant on the simulation's
+ *   clock, so they keep their own spacing (a trot's four paws, a yawn's parts) and none is ever ahead of the picture.
  *
  * `heroEar(figure)` is the page's side: the speaker keys (every `button.print-sound` on the page), the first click or
  * tap on the scene that starts the sound, the choice remembered for the visit (sessionStorage `bz.sound`), the tab
@@ -26,14 +29,15 @@
 import { RIG } from './actors';
 import { type Frame, type View, cameraAxes } from './engine';
 import { type M4, type V3, clamp, dot, smooth, sub, xform } from './math';
-import { ABONE, FX, RB } from './rig';
+import { ABONE, RB } from './rig';
 import { CLEAR, DAY, type Strike, hour } from './sky';
 import type { SimEvent } from './behave';
-import { type HeroSound, type KeyCue, type SoundFrame, type SoundKind, type Spot, createHeroSound } from './sound';
+import { type ActCue, type HeroSound, type KeyCue, type SoundFrame, type SoundKind, type Spot, createHeroSound } from './sound';
 import { type Input, cues as simCues } from './story';
-import { BONE, KETTLE_SPOUT, KEYS, PLACES, PUDDLES, ROBOT, SCREEN, STOVE, TREE, grows, slabAt } from './world';
+import { inWater } from './water';
+import { BONE, FLOOR, KETTLE_SPOUT, KEYS, PLACES, PUDDLES, ROBOT, SCREEN, STOVE, TREE, grows, slabAt } from './world';
 
-export type Cue = { kind: SoundKind; x: number; depth: number; strength: number; to?: number; key?: KeyCue };
+export type Cue = { kind: SoundKind; x: number; depth: number; strength: number; to?: number; key?: KeyCue; act?: ActCue };
 /** The simulation's instants between two of its seconds (story.ts `cues`; a script passes its own). */
 export type Instants = (from: number, to: number) => readonly SimEvent[];
 export type ViewNow = View & { internal: [number, number] };
@@ -114,23 +118,8 @@ for (let x = -7; x <= 4.6; x += 1.16) for (const z of [-0.6, 1.4, 3.4, 5]) FIELD
 
 /** Where a bone's own point `p` is in the world, or nowhere when the frame has no such bone. */
 const pointOf = (b: M4[], bone: number, p: V3 = [0, 0, 0]): V3 | null => (b[bone] ? xform(b[bone], p) : null);
-/** The fox's lower legs and how long each is: the paw is at its end. */
-const PAWS: [number, number][] = [
-	[ABONE.foxLFl, FX.front[1]],
-	[ABONE.foxRFl, FX.front[1]],
-	[ABONE.foxLHl, FX.hind[1]],
-	[ABONE.foxRHl, FX.hind[1]],
-];
 const SOLES = [ABONE.robotFootL, ABONE.robotFootR];
 const HANDS = [ABONE.robotForeL, ABONE.robotForeR];
-/** How far the jaw is open: the angle between the jaw's forward axis and the head's. */
-function jawOpen(b: M4[]): number {
-	const h = b[ABONE.foxHead];
-	const j = b[ABONE.foxJaw];
-	if (!h || !j) return 0;
-	const c = (h[0] * j[0] + h[1] * j[1] + h[2] * j[2]) / (Math.hypot(h[0], h[1], h[2]) * Math.hypot(j[0], j[1], j[2]) || 1);
-	return Math.acos(clamp(c, -1, 1));
-}
 
 /** A point that lands: moving, then still. Fires once each time it comes to rest after moving fast enough. */
 class Lander {
@@ -176,7 +165,6 @@ type Snap = {
 	lid: number;
 	birds: (V3 | null)[];
 	spark: boolean;
-	jaw: number;
 	bones: M4[];
 };
 
@@ -190,8 +178,6 @@ export class Listener {
 	private robotMove = 0;
 	private foxMove = 0;
 	private readonly soles = SOLES.map(() => new Lander(0.25, 0.04));
-	private readonly paws = PAWS.map(() => new Lander(0.3, 0.05));
-	private yawned = false;
 	/**
 	 * The simulation's key instants already passed on (they are told ahead, and asked for again each step). Never
 	 * cleared by `reset`: a landing already scheduled would play twice; a rebuilt simulation's events are new objects.
@@ -206,7 +192,7 @@ export class Listener {
 		this.prev = null;
 		this.lastTime = Number.NaN;
 		this.panel = [];
-		for (const l of [...this.soles, ...this.paws]) l.reset();
+		for (const l of this.soles) l.reset();
 	}
 
 	/** The world's lightning stroke (`Weather.strike`), with where its bearing sits across the screen (-1 left, 1 right). */
@@ -269,7 +255,6 @@ export class Listener {
 				lid: b[BONE.lid] ? b[BONE.lid][13] : 0,
 				birds,
 				spark: spark !== null,
-				jaw: jawOpen(b),
 				bones: b.slice(),
 			};
 			const gap = prev ? stepT - prev.t : 0;
@@ -284,15 +269,32 @@ export class Listener {
 				this.steps(prev, snap, gap, cue);
 			} else this.reset();
 			this.prev = snap;
-			// The keys: the simulation tells each landing ahead (a hand's beat as it starts to rise; the Enter as the
-			// hand goes up), so each is played at its own instant, from the hand that lands it.
+			// The simulation's instants. The keys: told ahead (a hand's beat as it starts to rise; the Enter as the hand
+			// goes up), so each is played at its own instant, from the hand that lands it. The fox's paws and moments:
+			// told as they happen, between the last step and this one, so each is played a step's length after its
+			// instant (`lag`): their spacing kept, never ahead of the picture.
+			const lag = prev && gap > 0 && gap < 0.5 ? gap : 0;
 			for (const e of this.instants(stepT - 0.2, stepT + 1)) {
-				if (e.kind !== 'key' || this.heard.has(e)) continue;
+				if (e.kind === 'step' || e.kind === 'splash') continue;
+				if (this.heard.has(e)) continue;
 				this.heard.add(e);
-				if (e.time < stepT - 0.1) continue;
-				const hand = e.hand ?? 1;
-				const s = at(pointOf(b, HANDS[hand], [0, -RB.fore, 0]) ?? KEYS);
-				cues.push({ kind: 'key', x: s.x, depth: s.depth, strength: e.strength, key: { hand: e.hand, delay: Math.max(0, e.time - stepT) } });
+				if (e.time < stepT - 0.1 - (e.kind === 'key' ? 0 : lag)) continue;
+				if (e.kind === 'key') {
+					const hand = e.hand ?? 1;
+					const s = at(pointOf(b, HANDS[hand], [0, -RB.fore, 0]) ?? KEYS);
+					cues.push({ kind: 'key', x: s.x, depth: s.depth, strength: e.strength, key: { hand: e.hand, delay: Math.max(0, e.time - stepT) } });
+					continue;
+				}
+				const delay = e.time - stepT + lag;
+				if (e.kind !== 'fox') {
+					const kind = inWater(e.x, e.z, weather.pool) ? 'paw-splash' : slabAt(e.x, e.z) ? 'paw-stone' : 'paw-grass';
+					const s = at([e.x, FLOOR, e.z]);
+					cues.push({ kind, x: s.x, depth: s.depth, strength: e.strength, act: { delay, dur: 0 } });
+					continue;
+				}
+				// A voice comes from the head.
+				const s = at(pointOf(b, BONE.foxHead) ?? [e.x, FLOOR + 0.4, e.z]);
+				cues.push({ kind: e.act, x: s.x, depth: s.depth, strength: e.strength, act: { delay, dur: e.dur } });
 			}
 		}
 
@@ -440,19 +442,6 @@ export class Listener {
 			const hit = this.soles[i].step(p, gap);
 			if (hit > 0 && p) cue(slabAt(p[0], p[2]) ? 'step-stone' : 'step-grass', p, clamp(0.35 + hit / 1.2, 0.35, 1));
 		});
-		// The fox's paws, likewise, lighter.
-		PAWS.forEach(([bone, len], i) => {
-			const p = pointOf(B, bone, [0, -len, 0]);
-			const hit = this.paws[i].step(p, gap);
-			if (hit > 0 && p) cue('paw', p, clamp(0.25 + hit / 1.5, 0.25, 1));
-		});
-		// The fox's jaw opening wide is a yawn; a shake would show as the body rolling fast both ways (not posed yet).
-		if (!this.yawned && b.jaw > 0.45 && a.jaw <= 0.45) {
-			this.yawned = true;
-			const head = pointOf(B, BONE.foxHead);
-			if (head) cue('yawn', head, 1);
-		}
-		if (b.jaw < 0.15) this.yawned = false;
 	}
 }
 
@@ -592,7 +581,7 @@ export function heroEar(figure: HTMLElement): Ear {
 			}
 			const { frame, cues } = listener.hear(f, input, view, stepT);
 			sound.frame(frame);
-			for (const c of pending.concat(cues)) sound.event(c.kind, c.x, c.depth, c.strength, c.to, c.key);
+			for (const c of pending.concat(cues)) sound.event(c.kind, c.x, c.depth, c.strength, c.to, c.key, c.act);
 			pending = [];
 		},
 		press(who, where) {

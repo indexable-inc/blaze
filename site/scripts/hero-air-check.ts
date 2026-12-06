@@ -22,9 +22,8 @@
 import { join } from 'node:path';
 import type { AirResult, AirRun } from '../client/lib/hero/probe';
 import { DAY } from '../client/lib/hero/sky';
-import { inChrome } from './hero-chrome';
+import { clientDir, inChrome } from './hero-chrome';
 
-const site = join(import.meta.dir, '..');
 const plant = process.argv.includes('--plant');
 const plantDoor = process.argv.includes('--plant-door');
 const quick = process.argv.includes('--quick');
@@ -34,8 +33,8 @@ const runs: AirRun[] = [
 	{ name: 'fair', sky: { seed: 1, held: [[0, 'clear']] }, from: 300, seconds, fps: 15, plant, plantDoor },
 	{ name: 'storm', sky: { seed: 1, held: [[0, 'storm']] }, from: 300, seconds, fps: 15, plant, plantDoor },
 ];
-const entry = `import '${join(site, 'client/lib/hero/engine.ts')}';
-import { airProbe } from '${join(site, 'client/lib/hero/probe.ts')}';
+const entry = `import '${join(clientDir(), 'lib/hero/engine.ts')}';
+import { airProbe } from '${join(clientDir(), 'lib/hero/probe.ts')}';
 window.__run = (run) => airProbe(run);`;
 
 let bad = 0;

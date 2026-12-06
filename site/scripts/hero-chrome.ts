@@ -4,15 +4,28 @@
  * source of a module that sets `window.__run(arg)`; it is bundled with Bun (imports by absolute path) and served
  * from a local port. Needs Google Chrome.
  */
+import { rm } from 'node:fs/promises';
 import { join } from 'node:path';
 import { chromium } from 'playwright-core';
+
+/**
+ * The client a check measures: this site's, or with `--src <dir>` the one in `<dir>/client` (a pinned copy, such as
+ * `git archive HEAD site/client`: the before of a change, or the tree past another lane's half-written files).
+ */
+export function clientDir(): string {
+	const i = process.argv.indexOf('--src');
+	return i >= 0 && process.argv[i + 1] ? join(process.argv[i + 1], 'client') : join(import.meta.dir, '..', 'client');
+}
 
 const site = join(import.meta.dir, '..');
 
 export async function inChrome<A, R>(name: string, entry: string, args: A[], each: (arg: A, got: R) => void, timeout = 600_000): Promise<void> {
-	const file = join(site, `node_modules/.${name}-entry.ts`);
+	// (Its own file, by process: lanes run the checks in one tree at once, and with one file a name another check's
+	// write landed between this one's write and its build, and this check measured that one's client.)
+	const file = join(site, `node_modules/.${name}-${process.pid}-entry.ts`);
 	await Bun.write(file, entry);
 	const built = await Bun.build({ entrypoints: [file], target: 'browser', format: 'esm' });
+	await rm(file, { force: true });
 	if (!built.success) throw new Error(built.logs.join('\n'));
 	const js = await built.outputs[0]!.text();
 	const server = Bun.serve({
