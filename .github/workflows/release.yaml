@@ -173,13 +173,14 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          # One-time Stage-0 bootstrap hop for v0.20261205.0 (removed immediately in the post-release
-          # .github/blaze-cli-version bump PR):
+          # One-time Stage-0 bootstrap hop until the next release publishes and `.github/blaze-cli-version`
+          # is bumped (removed immediately in the post-release bump PR):
           # - aarch64-apple-darwin: v0.20261203.1 embedded M5 FEAT_CSSC -> SIGILL on M1 macos-15 (#3089)
-          # - aarch64-unknown-linux-gnu: v0.20261203.1 hit misel UndefinedVReg during --opt-all LTO
-          # x86_64-unknown-linux-gnu follows in v0.20261205.1 once bzcode10 store/JIT unification lands.
+          # - aarch64-unknown-linux-gnu: v0.20261203.1 hit misel UndefinedVReg during --opt-all LTO (#3115)
+          # - x86_64-unknown-linux-gnu: first x86-64 release archive (#2919; bzcode10 + opt-CAS landed in #3095/#3098/#3100)
           - { target: aarch64-apple-darwin, os: [macos-15], stage0: true }
           - { target: aarch64-unknown-linux-gnu, os: [ubuntu-26.04-arm], stage0: true }
+          - { target: x86_64-unknown-linux-gnu, os: [ubuntu-26.04], stage0: true }
     env:
       NAME: blaze-v${{ needs.prepare.outputs.version }}-${{ matrix.target }}
       BLAZE_RELEASE: ${{ needs.prepare.outputs.version }}
