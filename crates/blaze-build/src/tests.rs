@@ -2140,6 +2140,112 @@ fn drop_glue_runs_the_impl_then_the_fields_in_order() {
     assert!(order[0].contains("ref0"), "{text}");
 }
 
+/// Direct calls to `drop_in_place::<T>` when `!needs_drop::<T>()` emit zero LIR call instructions
+/// and zero `built.refs` entries (for primitives, plain structs, slices of Copy types, and `str`),
+/// while calls to `drop_in_place::<G>` (where `G: Drop`) still emit the call and reference.
+#[test]
+fn drop_glue_direct_call_elided_when_not_needs_drop_and_preserved_when_drop() {
+    let mut w = TestWorld::new();
+    let g = g_world(&mut w);
+    w.strukt(40, "Plain", &[("a", I32), ("b", PNode::Uint(UintTy::U64))]);
+    let plain = PNode::Adt(ItemKey(40), List::EMPTY);
+    let t_u8 = w.ty(U8);
+    let slice_u8 = w.ty(PNode::Slice(t_u8));
+    let t_i32 = w.ty(I32);
+    let t_plain = w.ty(plain);
+    let t_str = w.ty(PNode::Str);
+    let t_g = w.ty(g);
+
+    let noop_fn = ItemKey(50);
+    w.func(
+        50,
+        "elided",
+        &[
+            PNode::Ptr(Mutbl::Mut, t_i32),
+            PNode::Ptr(Mutbl::Mut, t_plain),
+            PNode::Ptr(Mutbl::Mut, slice_u8),
+            PNode::Ptr(Mutbl::Mut, t_str),
+        ],
+        UNIT,
+    );
+
+    let mut b = BodyBuf::new();
+    let p_i32 = b.bind("p_i32");
+    let p_plain = b.bind("p_plain");
+    let p_slice = b.bind("p_slice");
+    let p_str = b.bind("p_str");
+    b.params.extend_from_slice(&[p_i32, p_plain, p_slice, p_str]);
+    let s1 = {
+        let a = b.local(p_i32);
+        let c = b.call("drop_in_place", &[a]);
+        Stmt::Expr { expr: c, semi: true }
+    };
+    let s2 = {
+        let a = b.local(p_plain);
+        let c = b.call("drop_in_place", &[a]);
+        Stmt::Expr { expr: c, semi: true }
+    };
+    let s3 = {
+        let a = b.local(p_slice);
+        let c = b.call("drop_in_place", &[a]);
+        Stmt::Expr { expr: c, semi: true }
+    };
+    let s4 = {
+        let a = b.local(p_str);
+        let c = b.call("drop_in_place", &[a]);
+        Stmt::Expr { expr: c, semi: true }
+    };
+    let root = b.block(&[s1, s2, s3, s4], None);
+    let view = b.view(noop_fn, root);
+    let alloc = blaze_own::testing::heap().alloc();
+    let mut cx = InferCtx::new_in(alloc);
+    let checked = match blaze_typeck::check(&view, &w, &mut cx, &Needs::new_in(alloc), alloc) {
+        Ok(Outcome::Done(c)) => c,
+        other => panic!("elided check failed: {:?}", other.err()),
+    };
+    let mut ground = PortableTys::new_in(alloc);
+    let sig = w.sig(noop_fn).expect("elided sig");
+    let mut subst = Subst { args: &[], ground: &mut ground, scratch: alloc };
+    let built = crate::build(&view, &checked, &sig, &mut subst, &TestAdts { world: &w, body: &b }, Global)
+        .unwrap_or_else(|e| panic!("elided build failed: {e}"));
+    let text = blaze_lir::print(built.func.view());
+    assert!(
+        built.refs.is_empty(),
+        "direct drop_in_place calls for !needs_drop types (i32, Plain, [u8], str) must emit ZERO refs:\n{text}"
+    );
+    assert!(
+        !text.contains("call"),
+        "direct drop_in_place calls for !needs_drop types must emit ZERO call instructions:\n{text}"
+    );
+
+    // Control: `drop_in_place::<G>` (where `G: Drop`) MUST still emit the call and ref.
+    let drop_fn = ItemKey(51);
+    w.func(51, "kept", &[PNode::Ptr(Mutbl::Mut, t_g)], UNIT);
+    let mut b2 = BodyBuf::new();
+    let pg = b2.bind("pg");
+    b2.params.push(pg);
+    let s = {
+        let a = b2.local(pg);
+        let c = b2.call("drop_in_place", &[a]);
+        Stmt::Expr { expr: c, semi: true }
+    };
+    let root2 = b2.block(&[s], None);
+    let view2 = b2.view(drop_fn, root2);
+    let mut cx2 = InferCtx::new_in(alloc);
+    let checked2 = match blaze_typeck::check(&view2, &w, &mut cx2, &Needs::new_in(alloc), alloc) {
+        Ok(Outcome::Done(c)) => c,
+        other => panic!("kept check failed: {:?}", other.err()),
+    };
+    let sig2 = w.sig(drop_fn).expect("kept sig");
+    let mut subst2 = Subst { args: &[], ground: &mut ground, scratch: alloc };
+    let built2 = crate::build(&view2, &checked2, &sig2, &mut subst2, &TestAdts { world: &w, body: &b2 }, Global)
+        .unwrap_or_else(|e| panic!("kept build failed: {e}"));
+    let text2 = blaze_lir::print(built2.func.view());
+    assert_eq!(built2.refs.len(), 1, "drop_in_place::<G> must emit 1 ref:\n{text2}");
+    assert_eq!(built2.refs[0].item, DROP_IN_PLACE, "ref must be drop_in_place:\n{text2}");
+    assert_eq!(calls_of(&built2, 0), 1, "drop_in_place::<G> must emit 1 call:\n{text2}");
+}
+
 /// `enum E { A, B(i32, u8), C(u8) }` (key 30; variants 31, 32, 33).
 fn e_world(w: &mut TestWorld) -> PNode {
     w.enum_(
