@@ -572,11 +572,6 @@ pub(crate) fn jit_glibc_nonshared(name: &str) -> Option<u64> {
             child: Option<unsafe extern "C" fn()>,
             dso_handle: *mut c_void,
         ) -> core::ffi::c_int;
-        fn __cxa_atexit(
-            func: Option<unsafe extern "C" fn(*mut c_void)>,
-            arg: *mut c_void,
-            dso_handle: *mut c_void,
-        ) -> core::ffi::c_int;
         fn __cxa_at_quick_exit(
             func: Option<unsafe extern "C" fn()>,
             dso_handle: *mut c_void,
@@ -596,7 +591,13 @@ pub(crate) fn jit_glibc_nonshared(name: &str) -> Option<u64> {
     unsafe extern "C" fn jit_atexit(func: Option<unsafe extern "C" fn(*mut c_void)>) -> core::ffi::c_int {
         // SAFETY: forwards to glibc's `__cxa_atexit` with `arg = NULL` and the JIT guest's own
         // `GUEST_DSO_HANDLE` (matching glibc `atexit.oS`, never the launcher's `__dso_handle`).
-        unsafe { __cxa_atexit(func, core::ptr::null_mut(), (&raw const GUEST_DSO_HANDLE).cast_mut().cast()) }
+        unsafe {
+            crate::libc_interpose::__cxa_atexit(
+                func,
+                core::ptr::null_mut(),
+                (&raw const GUEST_DSO_HANDLE).cast_mut().cast(),
+            )
+        }
     }
 
     unsafe extern "C" fn jit_at_quick_exit(func: Option<unsafe extern "C" fn()>) -> core::ffi::c_int {

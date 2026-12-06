@@ -793,7 +793,7 @@ impl core::fmt::Write for Line {
 
 #[cfg(all(test, not(blaze_check)))]
 #[path = "stub_wait_tests.rs"]
-mod tests;
+pub(crate) mod tests;
 
 #[cfg(all(test, blaze_check))]
 #[path = "stub_wait_model.rs"]

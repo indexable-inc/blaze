@@ -215,4 +215,10 @@ unsafe extern "C" {
     pub fn sigaction(signum: c_int, act: *const LibcSigaction, oldact: *mut LibcSigaction) -> c_int;
     #[cfg(target_os = "linux")]
     pub fn signal(signum: c_int, handler: sighandler_t) -> sighandler_t;
+    #[cfg(target_os = "linux")]
+    pub(crate) fn __cxa_atexit(
+        func: Option<unsafe extern "C" fn(*mut c_void)>,
+        arg: *mut c_void,
+        dso_handle: *mut c_void,
+    ) -> c_int;
 }
