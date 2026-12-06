@@ -1,6 +1,6 @@
 ---
 name: build-and-test
-description: "How blaze is built, checked, tested and measured, and how a lane runs: our pinned nightly rustc (`pins/toolchain`) builds, checks and tests the core compiler in seconds while blaze builds, checks and tests everything else (user projects, demos, extension crates, and self-host verification — default `blaze build` is lazy JIT+PGO with zero stubs, `--compile-all` eagerly compiles all reachable `CodeRecord`s in parallel with zero AOT linking, and `--aot-experimental` is standalone Mach-O/ELF/PE export), all agent work on the Mac (no VM, no AWS host), single-runner cross-compile invariant in CI (never spin up slow OS-specific `macos-*`/`windows-*` build matrices when `--target` + `Sysroot::Pinned` cross-compiles every target in parallel on ONE fast `ix-cpu-32` runner; reserve OS runners strictly for native kernel execution checks), a timeout on every command and a skeptical pre-mortem auditing every seam before launching and while waiting on any >2 min slow loop (CI, releases, full builds, deploys, long benchmarks), preferring all lanes writing and committing in one directory (allowing at most one temporary parallel worktree removed immediately on merge when the primary checkout is locked by an active integration/smoke/merge pass), while the root coordinator delegates purely to subagents (write-only coding lanes plus a dedicated verifier/builder subagent that builds once and admits each piece onto the last green head, cleaning up and measuring the exact tree). How tests are written (property tests, deterministic simulation, testing a causal claim) is the `testing` skill; the smoke run before a merge is the `landing` skill. Load before any build, check, test run, CI/release/deploy/benchmark slow loop, bisect or measurement, before running any command that can hang, before splitting work across subagents, and when starting or ending a lane."
+description: "How blaze is built, checked, tested and measured, and how a lane runs: our pinned nightly rustc (`pins/toolchain`) builds, checks and tests the core compiler in seconds while blaze builds, checks and tests everything else (user projects, demos, extension crates, and self-host verification — default `blaze build` is lazy JIT+PGO with zero stubs, `--compile-all` eagerly compiles all reachable `CodeRecord`s in parallel with zero AOT linking, and `--aot-experimental` is standalone Mach-O/ELF/PE export), all agent work on the Mac (no VM, no AWS host), single-runner cross-compile invariant in CI (never spin up slow OS-specific `macos-*`/`windows-*` build matrices when `--target` + `Sysroot::Pinned` cross-compiles every target in parallel on ONE fast `ix-cpu-32` runner; reserve OS runners strictly for native kernel execution checks), a timeout on every command and a skeptical pre-mortem auditing every seam before launching and while waiting on any >2 min slow loop (CI, releases, full builds, deploys, long benchmarks), preferring all lanes writing and committing in one directory (allowing at most one temporary parallel worktree removed immediately on merge when the primary checkout is locked by an active integration/smoke/merge pass), while the root coordinator delegates purely to subagents (write-only coding lanes — including code-only `bunx @openai/codex@latest --yolo -m gpt-6.2-sol` fast-mode workers in an isolated git worktree for large multi-file refactors with zero git push/merge/PR/CI/Cloudflare/deploy actions — plus a dedicated verifier/builder subagent that builds once and admits each piece onto the last green head, cleaning up and measuring the exact tree). How tests are written (property tests, deterministic simulation, testing a causal claim) is the `testing` skill; the smoke run before a merge is the `landing` skill. Load before any build, check, test run, CI/release/deploy/benchmark slow loop, bisect or measurement, before running any command that can hang, before splitting work across subagents, and when starting or ending a lane."
 ---
 
 # Building, testing and measuring blaze
@@ -330,6 +330,22 @@ not completion — a task is NEVER done (and you NEVER stop after a partial "Wav
 test passes end-to-end through the real new path and any replaced legacy path is deleted
 (`whole-ports`).
 
+## codex-for-big-refactors (rule 104)
+
+**3-layer big-refactor pyramid (`blaze codemod` -> code-only `codex` `gpt-6.2-sol` fast -> our
+verifier):** For big refactors and large multi-file code sweeps, combine deterministic syntax tools
+with a strictly code-only external Codex worker inside an isolated git worktree: (1) **Deterministic
+sweep first:** run `blaze codemod` (or `astlog` / `ast-grep`) for all mechanical token-pattern,
+path-rename, and AST rewrites (`edit-rust-by-syntax`). (2) **Code-only `codex` fast worker in an
+isolated git worktree:** for the remaining large multi-file semantic refactor or sweep, invoke `bunx
+@openai/codex@latest --yolo -m gpt-6.2-sol` (fast mode) inside a dedicated isolated git worktree.
+**Strict boundary — code changes ONLY:** external `codex` subagents MUST NOT run any git remote,
+release, or ops actions — zero `git push`, zero `git merge`, zero PR creation/merging (`gh pr`),
+zero CI triggers, zero Cloudflare commands, and zero deploy/publish actions. (3) **Our
+verifier/coordinator owns verification & landing:** our own verifier/coordinator reviews the
+worktree diff, runs `blaze check` / `blaze test` (and exact-tree Rule-68 smoke), opens and merges
+the PR, and cleans up the worktree.
+
 <!-- End of the generated rules. Hand-written notes follow. -->
 
 ## How a lane runs
@@ -371,3 +387,11 @@ From [docs/contributing.md#working-in-parallel](../../../docs/contributing.md#wo
 - Run harnesses with `RUST_BACKTRACE=0`.
 - Done (`clean-up-lane`): any blaze process the lane left running, any home it made, and its
   merged branch (`git branch -D <branch>`).
+
+## 3-layer big-refactor pyramid
+
+For big refactors and large multi-file code sweeps:
+
+1. **Deterministic `blaze codemod` first:** handle mechanical token-pattern, path-rename, and AST rewrites with `blaze codemod` (or `astlog` / `ast-grep`).
+2. **Code-only `codex` (`gpt-6.2-sol` fast) in an isolated worktree:** delegate large multi-file semantic refactors to `bunx @openai/codex@latest --yolo -m gpt-6.2-sol` (fast mode) inside an isolated git worktree. **Strict boundary — code changes ONLY:** external `codex` workers must NEVER run `git push`, `git merge`, `gh pr`, CI, Cloudflare, or deploy/release actions.
+3. **Our verifier/coordinator owns checks, tests & landing:** our own verifier/coordinator reviews the worktree diff, runs `blaze check` / `blaze test` (and exact-tree Rule-68 smoke), opens/merges the PR, and cleans up the worktree.

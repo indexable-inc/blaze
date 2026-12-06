@@ -53,8 +53,8 @@ Apple Silicon Macs, Windows & bare metal for shortest edit-to-result time & hard
 
 ## Core Rules
 
-The 36 rules below apply to every task; all 90 live in `.agents/skills/<skill>/SKILL.md` (+
-`releasing`). Stable ids run to 103 (13 merged). Edit `scripts/src/bin/rules.rs` & run `write`.
+The 37 rules below apply to every task; all 91 live in `.agents/skills/<skill>/SKILL.md` (+
+`releasing`). Stable ids run to 104 (13 merged). Edit `scripts/src/bin/rules.rs` & run `write`.
 
 ### Memory and data (skill `memory-and-data`)
 - **11. bump-allocate**: Unified bstd containers (using alloc + region/DropWith); no Frame*/Unmanaged*/A*/<A>/std/leak.
@@ -96,6 +96,7 @@ The 36 rules below apply to every task; all 90 live in `.agents/skills/<skill>/S
 - **72. edit-rust-by-syntax**: Use edit tools, `blaze codemod`, astlog or `ast-grep`; never heredocs, `sed` or ad-hoc scripts.
 - **78. strategy-is-a-type-parameter**: <T> generics for layout/value types/comptime/plants; using/&dyn for runtime capabilities/IO seams.
 - **89. flag-jank-or-monumentous-in-all-caps**: IF FORCED INTO A WORKAROUND OR MULTI-DAY TASK, SAY SO IN ALL CAPS, THEN KEEP THE LONG-TERM DESIGN.
+- **104. codex-for-big-refactors**: Big sweeps: blaze codemod + code-only bunx @openai/codex@latest --yolo -m gpt-6.2-sol (0 git/ops).
 
 ### Building, lanes and machines (skill `build-and-test`)
 - **2. blaze-builds-blaze**: Pinned nightly builds core; blaze is lazy JIT+PGO (no stubs), --compile-all, --aot-experimental.
@@ -116,10 +117,9 @@ The 36 rules below apply to every task; all 90 live in `.agents/skills/<skill>/S
 
 For Codex code review on pull requests. They add to the harnesses and a maintainer's approval.
 
-- **Correctness.** Flag changes breaking Rust semantics or pinned-nightly builds (layout, ABI, drop
-  order, overflow, const eval, traits, MIR, borrowck, linking), unless rustc is wrong there with
-  rationale + test. Refusing a rustc soundness hole by name is right; opt-in extensions leave unused
-  code unchanged.
+- **Correctness.** Flag broken Rust semantics or pinned-nightly builds (layout, ABI, drop order,
+  overflow, const eval, traits, MIR, borrowck, linking), unless rustc is wrong (rationale+test).
+  Refusing rustc soundness holes by name is right; opt-in extensions leave unused code unchanged.
 - **Fallbacks & scaffolding.** Flag fallbacks, stubs/stub callbacks (always-`NotFound`), unit-tested
   islands (`blaze::test_only`), dropped decisions/sessions, shims, legacy sidecars/wrappers/OS
   compile runners, or retries. Safe path: absorb into core, delete legacy, or fail loud.
