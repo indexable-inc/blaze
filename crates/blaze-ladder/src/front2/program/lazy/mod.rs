@@ -329,8 +329,8 @@ impl VerifiedTextsBridge {
         {
             return;
         }
-        let cloned = std::sync::Arc::clone(shared);
-        let raw = std::sync::Arc::as_ptr(&cloned);
+        let cloned = SharedLazyFrontHandle::clone(shared);
+        let raw: *const shared::SharedLazyFront = &*cloned;
         // SAFETY: sole writer while `state == BRIDGE_INITIALIZING`; readers only observe `ptr`
         // after the `Release` store below and never read `self.held`.
         unsafe { (*self.held.get()).write(cloned) };
@@ -1264,8 +1264,8 @@ mod verified_bridge_tests {
     #[test]
     fn lock_free_verified_texts_bridge_attach_lookup_and_clear_releases_arc() {
         let alloc = blaze_own::testing::heap().shared();
-        let shared: SharedLazyFrontHandle =
-            std::sync::Arc::new_in(shared::SharedLazyFront::new_in(alloc), alloc);
+        let shared =
+            SharedLazyFrontHandle::new_in(shared::SharedLazyFront::new_in(alloc), alloc);
         let bridge = VerifiedTextsBridge::new();
         let key: VerifiedTextKey = (ItemKey(42), None, [0xAB; 32], 128, 0x1234_5678);
 
@@ -1273,13 +1273,13 @@ mod verified_bridge_tests {
         assert!(!bridge.contains(key));
         bridge.insert(key);
         assert!(!bridge.contains(key));
-        assert_eq!(std::sync::Arc::strong_count(&shared), 1);
+        assert_eq!(SharedLazyFrontHandle::strong_count(&shared), 1);
 
         // Attach once (idempotent on second call).
         bridge.attach(&shared);
-        assert_eq!(std::sync::Arc::strong_count(&shared), 2);
+        assert_eq!(SharedLazyFrontHandle::strong_count(&shared), 2);
         bridge.attach(&shared);
-        assert_eq!(std::sync::Arc::strong_count(&shared), 2);
+        assert_eq!(SharedLazyFrontHandle::strong_count(&shared), 2);
 
         // Hot lookups and inserts route through lock-free AtomicPtr load.
         assert!(!bridge.contains(key));
@@ -1288,11 +1288,11 @@ mod verified_bridge_tests {
 
         // Clear deterministically releases the held Arc refcount and makes subsequent calls no-ops.
         bridge.clear();
-        assert_eq!(std::sync::Arc::strong_count(&shared), 1);
+        assert_eq!(SharedLazyFrontHandle::strong_count(&shared), 1);
         assert!(!bridge.contains(key));
         // Double clear & attach-after-clear are safe no-ops.
         bridge.clear();
         bridge.attach(&shared);
-        assert_eq!(std::sync::Arc::strong_count(&shared), 1);
+        assert_eq!(SharedLazyFrontHandle::strong_count(&shared), 1);
     }
 }

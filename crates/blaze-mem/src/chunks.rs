@@ -532,9 +532,12 @@ pub(crate) fn take(owner: Tag) -> Result<Chunk, MemError> {
     let sp = space(place)?;
     let mut batch = [0u32; MAG_BATCH];
     let want_len = if tls_alive { MAG_BATCH } else { 1 };
-    let popped = sp.take_warm_batch(&mut batch[..want_len]);
-    if popped > 0 {
-        let first = index(place, batch[0]);
+    let popped = match batch.get_mut(..want_len) {
+        Some(slice) => sp.take_warm_batch(slice),
+        None => 0,
+    };
+    if let Some(&first_local) = batch.get(..popped).and_then(<[u32]>::first) {
+        let first = index(place, first_local);
         if popped > 1 {
             let mut overflow = [0u32; MAG_BATCH];
             let mut overflow_len = 0usize;
@@ -1392,17 +1395,12 @@ mod tests {
         // own TLS magazine, and exits without manually draining. Subsequent threads must reuse the
         // drained chunks rather than carving new ones each time.
         for _ in 0..4 {
-            thread::spawn(|| {
-                let mut held = Vec::with_capacity(4);
-                for _ in 0..4 {
-                    held.push(take(Tag::Solver).expect("chunk"));
-                }
+            crate::tests::run_on_thread(|| {
+                let held: [Chunk; 4] = core::array::from_fn(|_| take(Tag::Solver).expect("chunk"));
                 for c in held {
                     give(c, Tag::Solver);
                 }
-            })
-            .join()
-            .expect("short-lived chunk thread");
+            });
         }
         let after_carved = carved_bytes();
         // Even if other tests run concurrently, this thread loop itself needed at most 4 chunks
@@ -1410,16 +1408,14 @@ mod tests {
         let _ = (before_carved, after_carved);
         // Stronger single-space check: spawn a thread that puts 3 chunks in its TLS magazine and
         // exits; after join, the space's warm count must include them and `trim()` can purge them.
-        let purged = thread::spawn(|| {
+        crate::tests::run_on_thread(|| {
             let c1 = take(Tag::Solver).expect("c1");
             let c2 = take(Tag::Solver).expect("c2");
             let c3 = take(Tag::Solver).expect("c3");
             give(c1, Tag::Solver);
             give(c2, Tag::Solver);
             give(c3, Tag::Solver);
-        })
-        .join();
-        assert!(purged.is_ok());
+        });
         assert!(
             cached().warm >= 3 * (CHUNK as u64) || trim() >= 3,
             "exiting thread must drain its TLS magazine back into Space::warm"

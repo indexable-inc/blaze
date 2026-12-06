@@ -38,8 +38,8 @@
 //! - Cost: one allocation of `capacity` slots when made; an uncontended send or receive is one
 //!   CAS, a copy/move of the value into or out of its slot, and an atomic load of the waiter count.
 
+use core::alloc::Allocator;
 use core::{
-    alloc::Allocator,
     cell::UnsafeCell,
     fmt,
     marker::PhantomData,
@@ -209,7 +209,9 @@ impl<T, A: Allocator> Drop for Queue<T, A> {
         let tail = self.tail.load(Ordering::Relaxed) >> 1;
         for pos in head..tail {
             let idx = self.slot_index(pos);
-            let slot = &self.slots[idx];
+            let Some(slot) = self.slots.get(idx) else {
+                continue;
+            };
             if slot.seq.load(Ordering::Relaxed) == pos.wrapping_mul(2).wrapping_add(1) {
                 // SAFETY: `seq == 2*pos + 1` means this slot holds an initialized `T` that was
                 // never popped, and `&mut self` guarantees exclusive ownership on drop.
@@ -294,10 +296,12 @@ impl<T, A: Allocator> Queue<T, A> {
             }
             let pos = raw_tail >> 1;
             let idx = self.push_slot_index(pos);
-            let slot = &self.slots[idx];
+            let Some(slot) = self.slots.get(idx) else {
+                return Err(Offer::Full(value));
+            };
             let seq = slot.seq.load(Ordering::Acquire);
             let want = pos.wrapping_mul(2);
-            let diff = seq.wrapping_sub(want) as isize;
+            let diff = seq.wrapping_sub(want).cast_signed();
             if diff == 0 {
                 let next_raw = pos.wrapping_add(1) << 1;
                 match self.tail.compare_exchange_weak(
@@ -347,10 +351,12 @@ impl<T, A: Allocator> Queue<T, A> {
         let mut spin = SpinWait::new();
         loop {
             let idx = self.slot_index(pos);
-            let slot = &self.slots[idx];
+            let Some(slot) = self.slots.get(idx) else {
+                return Err(Take::Empty);
+            };
             let seq = slot.seq.load(Ordering::Acquire);
             let want = pos.wrapping_mul(2).wrapping_add(1);
-            let diff = seq.wrapping_sub(want) as isize;
+            let diff = seq.wrapping_sub(want).cast_signed();
             if diff == 0 {
                 let next_pos = pos.wrapping_add(1);
                 match self.head.compare_exchange_weak(
@@ -375,7 +381,7 @@ impl<T, A: Allocator> Queue<T, A> {
                 let raw_tail = self.tail.load(Ordering::Acquire);
                 let tail_pos = raw_tail >> 1;
                 let closed = (raw_tail & CLOSED_BIT) != 0;
-                if (tail_pos.wrapping_sub(pos) as isize) <= 0 {
+                if tail_pos.wrapping_sub(pos).cast_signed() <= 0 {
                     let now_head = self.head.load(Ordering::Acquire);
                     if now_head != pos {
                         pos = now_head;
@@ -715,108 +721,102 @@ impl<T, A: Allocator, M: Messages> fmt::Debug for Chan<T, A, M> {
 
 #[cfg(test)]
 mod vyukov_tests {
-    use std::{
-        alloc::Global,
+    use core::{
         num::NonZeroUsize,
-        sync::{
-            Arc,
-            atomic::{AtomicUsize as StdAtomicUsize, Ordering as StdOrd},
-        },
-        thread,
-        vec::Vec as StdVec,
+        sync::atomic::{AtomicUsize as CoreAtomicUsize, Ordering as CoreOrd},
     };
+
+    use blaze_own::testing::TestHeap;
 
     use super::*;
-    use crate::{
-        cx::Cx,
-        io::{Io, Limits, NativeWorld},
-    };
 
+    #[cfg(not(blaze_check))]
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     struct Tagged {
         producer: u16,
         seq: u32,
     }
 
-    fn native_io() -> Io {
-        let root = std::env::temp_dir();
-        let world = NativeWorld {
-            root: &root,
-            threads: 2,
-            env: crate::env::Vars::given(StdVec::new()),
-            args: crate::args::ArgList::given(StdVec::new()),
-            host_name: Arc::from(""),
-            seed: Some(7),
-            above: 0,
-            limits: Limits::USUAL,
-        };
-        let heap = crate::mem::Heap::of(blaze_own::testing::heap());
-        Io::native_in_heap(blaze_core::testing::os(), world, heap).expect("native world")
-    }
-
-    fn native_cx(io: &Io) -> Cx {
-        Cx::root(None, 4096, io.clone())
-    }
-
     /// Multi-producer / multi-consumer contention stress across capacities including 1 and
     /// non-powers-of-two (1, 2, 3, 7, 16, 64): verifies exact delivery (zero loss, zero
     /// duplication), strict per-producer FIFO order, and clean `close()` wakeups across blocking
     /// `send`/`recv`.
+    #[cfg(not(blaze_check))]
     #[test]
     fn vyukov_mpmc_concurrent_fifo_no_loss_no_dup_and_clean_close() {
+        use crate::{
+            mem::TASK_FRAME,
+            task::tests::{all_parked, flat, native, root_on, stopped},
+        };
+
         const PRODUCERS: usize = 4;
         const CONSUMERS: usize = 4;
         const PER_PRODUCER: u32 = 400;
 
-        let shared_io = native_io();
+        let running = flat(8);
+        let io = native();
+        let cx = root_on(&io, running.pool());
+        all_parked(running.pool());
+
         for cap in [1usize, 2, 3, 7, 16, 64] {
-            let chan = Arc::new(bounded::<Tagged, Global>(
+            let chan = bounded::<Tagged, TestHeap>(
                 "test.vyukov.mpmc",
                 NonZeroUsize::new(cap).expect("nonzero"),
-                Global,
-            ));
-            let producers_done = Arc::new(StdAtomicUsize::new(0));
-            let mut p_handles = StdVec::with_capacity(PRODUCERS);
+                TestHeap,
+            );
+            let producers_done = CoreAtomicUsize::new(0);
+            let scope = cx.scope();
+
+            let mut p_tasks = Vec::with_capacity_in(PRODUCERS, TestHeap);
             for pid in 0..PRODUCERS {
-                let chan = Arc::clone(&chan);
-                let done = Arc::clone(&producers_done);
-                let io = shared_io.clone();
-                p_handles.push(thread::spawn(move || {
-                    let cx = native_cx(&io);
-                    for seq in 0..PER_PRODUCER {
-                        chan.send(&cx, Tagged { producer: pid as u16, seq }).expect("send");
-                    }
-                    if done.fetch_add(1, StdOrd::AcqRel) + 1 == PRODUCERS {
-                        chan.close();
-                    }
-                }));
+                let chan_ref = &chan;
+                let done_ref = &producers_done;
+                p_tasks.push(
+                    scope
+                        .must_overlap("vyukov.prod", TASK_FRAME, move |cx| -> Result<(), &'static str> {
+                            for seq in 0..PER_PRODUCER {
+                                chan_ref
+                                    .send(cx, Tagged { producer: u16::try_from(pid).expect("pid"), seq })
+                                    .expect("send");
+                            }
+                            if done_ref.fetch_add(1, CoreOrd::AcqRel) + 1 == PRODUCERS {
+                                chan_ref.close();
+                            }
+                            Ok(())
+                        })
+                        .expect("producer task"),
+                );
             }
 
-            let mut c_handles = StdVec::with_capacity(CONSUMERS);
+            let mut c_tasks = Vec::with_capacity_in(CONSUMERS, TestHeap);
             for _ in 0..CONSUMERS {
-                let chan = Arc::clone(&chan);
-                let io = shared_io.clone();
-                c_handles.push(thread::spawn(move || {
-                    let cx = native_cx(&io);
-                    let mut got = StdVec::new();
-                    loop {
-                        match chan.recv(&cx) {
-                            Ok(msg) => got.push(msg),
-                            Err(RecvError::Closed { .. }) => break,
-                            Err(other) => panic!("cap={cap}: unexpected recv error: {other:?}"),
-                        }
-                    }
-                    got
-                }));
+                let chan_ref = &chan;
+                c_tasks.push(
+                    scope
+                        .must_overlap("vyukov.cons", TASK_FRAME, move |cx| -> Result<Vec<Tagged, TestHeap>, &'static str> {
+                            let mut got = Vec::new_in(TestHeap);
+                            loop {
+                                match chan_ref.recv(cx) {
+                                    Ok(msg) => got.push(msg),
+                                    Err(RecvError::Closed { .. }) => break,
+                                    Err(other) => panic!("cap={cap}: unexpected recv error: {other:?}"),
+                                }
+                            }
+                            Ok(got)
+                        })
+                        .expect("consumer task"),
+                );
             }
 
-            for h in p_handles {
-                h.join().expect("producer");
+            while let Some(task) = p_tasks.pop() {
+                assert_eq!(task.join(&cx), Ok(()));
             }
-            let mut seen = vec![vec![0u32; PER_PRODUCER as usize]; PRODUCERS];
+            let per_prod = usize::try_from(PER_PRODUCER).expect("per_prod");
+            let mut seen = Vec::with_capacity_in(PRODUCERS * per_prod, TestHeap);
+            seen.resize(PRODUCERS * per_prod, 0u32);
             let mut total = 0usize;
-            for h in c_handles {
-                let items = h.join().expect("consumer");
+            while let Some(task) = c_tasks.pop() {
+                let items = task.join(&cx).expect("consumer");
                 // Within each single consumer's stream, any two messages from the same producer
                 // must arrive in strictly increasing sequence order (FIFO).
                 let mut last_seq = [None::<u32>; PRODUCERS];
@@ -830,165 +830,201 @@ mod vyukov_tests {
                         );
                     }
                     last_seq[p] = Some(msg.seq);
-                    seen[p][msg.seq as usize] += 1;
+                    let seq_idx = usize::try_from(msg.seq).expect("seq");
+                    seen[p * per_prod + seq_idx] += 1;
                     total += 1;
                 }
             }
-            assert_eq!(total, PRODUCERS * (PER_PRODUCER as usize), "cap={cap}: total received");
-            for (p, counts) in seen.iter().enumerate() {
-                for (seq, &count) in counts.iter().enumerate() {
+            assert_eq!(scope.join(&cx), Ok(()));
+            assert_eq!(total, PRODUCERS * per_prod, "cap={cap}: total received");
+            for p in 0..PRODUCERS {
+                for seq in 0..per_prod {
+                    let count = seen[p * per_prod + seq];
                     assert_eq!(count, 1, "cap={cap}: producer {p} seq {seq} received {count} times");
                 }
             }
             assert!(chan.is_empty());
         }
+
+        drop(cx);
+        stopped(running);
     }
 
     /// Mid-flight `close()` race under concurrent MPMC traffic: every `Ok(())` send MUST be
     /// received exactly once, every `Err(SendError::Closed)` MUST return its value, and every
     /// owned `Drop` item MUST drop exactly once (zero double-drops, zero leaks).
+    #[cfg(not(blaze_check))]
     #[test]
     fn vyukov_concurrent_close_race_preserves_every_sent_and_rejected_owned_item() {
+        use crate::{
+            mem::TASK_FRAME,
+            task::tests::{all_parked, flat, native, root_on, stopped},
+        };
+
         #[derive(Debug)]
-        struct DropTrack {
+        struct DropTrack<'a> {
             id: usize,
-            drops: Arc<StdAtomicUsize>,
+            drops: &'a CoreAtomicUsize,
         }
-        impl Drop for DropTrack {
+        impl Drop for DropTrack<'_> {
             fn drop(&mut self) {
-                self.drops.fetch_add(1, StdOrd::Relaxed);
+                self.drops.fetch_add(1, CoreOrd::Relaxed);
             }
         }
 
-        let shared_io = native_io();
+        let running = flat(7);
+        let io = native();
+        let cx = root_on(&io, running.pool());
+        all_parked(running.pool());
+
         for cap in [1usize, 3, 8] {
-            let drops = Arc::new(StdAtomicUsize::new(0));
-            let chan = Arc::new(owned::<DropTrack, Global>(
+            let drops = CoreAtomicUsize::new(0);
+            let chan = owned::<DropTrack<'_>, TestHeap>(
                 "test.vyukov.close_race",
                 NonZeroUsize::new(cap).expect("nonzero"),
-                Global,
-            ));
-            let sent_ok = Arc::new(StdAtomicUsize::new(0));
-            let rejected = Arc::new(StdAtomicUsize::new(0));
-            let created = Arc::new(StdAtomicUsize::new(0));
+                TestHeap,
+            );
+            let sent_ok = CoreAtomicUsize::new(0);
+            let rejected = CoreAtomicUsize::new(0);
+            let created = CoreAtomicUsize::new(0);
 
-            let mut p_handles = StdVec::new();
+            let scope = cx.scope();
+            let mut p_tasks = Vec::with_capacity_in(4, TestHeap);
             for pid in 0..4usize {
-                let chan = Arc::clone(&chan);
-                let drops = Arc::clone(&drops);
-                let sent_ok = Arc::clone(&sent_ok);
-                let rejected = Arc::clone(&rejected);
-                let created = Arc::clone(&created);
-                let io = shared_io.clone();
-                p_handles.push(thread::spawn(move || {
-                    let cx = native_cx(&io);
-                    for seq in 0..250usize {
-                        let id = pid * 1000 + seq;
-                        created.fetch_add(1, StdOrd::Relaxed);
-                        let item = DropTrack { id, drops: Arc::clone(&drops) };
-                        let res = if seq % 3 == 0 { chan.try_send(item) } else { chan.send(&cx, item) };
-                        match res {
-                            Ok(()) => {
-                                sent_ok.fetch_add(1, StdOrd::Relaxed);
+                let chan_ref = &chan;
+                let drops_ref = &drops;
+                let sent_ref = &sent_ok;
+                let rej_ref = &rejected;
+                let created_ref = &created;
+                p_tasks.push(
+                    scope
+                        .must_overlap("vyukov.race.p", TASK_FRAME, move |cx| -> Result<(), &'static str> {
+                            for seq in 0..250usize {
+                                let id = pid * 1000 + seq;
+                                created_ref.fetch_add(1, CoreOrd::Relaxed);
+                                let item = DropTrack { id, drops: drops_ref };
+                                let res = if seq % 3 == 0 {
+                                    chan_ref.try_send(item)
+                                } else {
+                                    chan_ref.send(cx, item)
+                                };
+                                match res {
+                                    Ok(()) => {
+                                        sent_ref.fetch_add(1, CoreOrd::Relaxed);
+                                    }
+                                    Err(SendError::Closed(Closed { value, .. })) => {
+                                        assert_eq!(value.id, id);
+                                        rej_ref.fetch_add(1, CoreOrd::Relaxed);
+                                        break;
+                                    }
+                                    Err(SendError::Full { value, .. }) => {
+                                        assert_eq!(value.id, id);
+                                        rej_ref.fetch_add(1, CoreOrd::Relaxed);
+                                    }
+                                    Err(other) => panic!("unexpected send error: {other:?}"),
+                                }
                             }
-                            Err(SendError::Closed(Closed { value, .. })) => {
-                                assert_eq!(value.id, id);
-                                rejected.fetch_add(1, StdOrd::Relaxed);
-                                break;
-                            }
-                            Err(SendError::Full { value, .. }) => {
-                                assert_eq!(value.id, id);
-                                rejected.fetch_add(1, StdOrd::Relaxed);
-                            }
-                            Err(other) => panic!("unexpected send error: {other:?}"),
-                        }
-                    }
-                }));
+                            Ok(())
+                        })
+                        .expect("producer"),
+                );
             }
 
-            let mut c_handles = StdVec::new();
+            let mut c_tasks = Vec::with_capacity_in(2, TestHeap);
             for _ in 0..2usize {
-                let chan = Arc::clone(&chan);
-                let io = shared_io.clone();
-                c_handles.push(thread::spawn(move || {
-                    let cx = native_cx(&io);
-                    let mut count = 0usize;
-                    loop {
-                        match chan.recv(&cx) {
-                            Ok(_item) => count += 1,
-                            Err(RecvError::Closed { .. }) => break,
-                            Err(other) => panic!("unexpected recv error: {other:?}"),
-                        }
-                    }
-                    count
-                }));
+                let chan_ref = &chan;
+                c_tasks.push(
+                    scope
+                        .must_overlap("vyukov.race.c", TASK_FRAME, move |cx| -> Result<usize, &'static str> {
+                            let mut count = 0usize;
+                            loop {
+                                match chan_ref.recv(cx) {
+                                    Ok(_item) => count += 1,
+                                    Err(RecvError::Closed { .. }) => break,
+                                    Err(other) => panic!("unexpected recv error: {other:?}"),
+                                }
+                            }
+                            Ok(count)
+                        })
+                        .expect("consumer"),
+                );
             }
 
             // Close mid-flight while producers and consumers are actively racing.
             let closer = {
-                let chan = Arc::clone(&chan);
-                thread::spawn(move || {
-                    for _ in 0..100 {
-                        thread::yield_now();
-                    }
-                    chan.close();
-                })
+                let chan_ref = &chan;
+                scope
+                    .must_overlap("vyukov.race.close", TASK_FRAME, move |_| -> Result<(), &'static str> {
+                        for _ in 0..100 {
+                            core::hint::spin_loop();
+                        }
+                        chan_ref.close();
+                        Ok(())
+                    })
+                    .expect("closer")
             };
 
-            closer.join().expect("closer");
-            for h in p_handles {
-                h.join().expect("producer");
+            assert_eq!(closer.join(&cx), Ok(()));
+            let mut received = 0usize;
+            while let Some(task) = c_tasks.pop() {
+                received += task.join(&cx).expect("consumer");
             }
-            let received: usize = c_handles.into_iter().map(|h| h.join().expect("consumer")).sum();
+            while let Some(task) = p_tasks.pop() {
+                assert_eq!(task.join(&cx), Ok(()));
+            }
+            assert_eq!(scope.join(&cx), Ok(()));
             assert_eq!(
                 received,
-                sent_ok.load(StdOrd::Acquire),
+                sent_ok.load(CoreOrd::Acquire),
                 "cap={cap}: every accepted send must be received before Closed"
             );
             assert_eq!(
-                sent_ok.load(StdOrd::Acquire) + rejected.load(StdOrd::Acquire),
-                created.load(StdOrd::Acquire),
+                sent_ok.load(CoreOrd::Acquire) + rejected.load(CoreOrd::Acquire),
+                created.load(CoreOrd::Acquire),
                 "cap={cap}: every item accounted for"
             );
             drop(chan);
             assert_eq!(
-                drops.load(StdOrd::Acquire),
-                created.load(StdOrd::Acquire),
+                drops.load(CoreOrd::Acquire),
+                created.load(CoreOrd::Acquire),
                 "cap={cap}: every owned item dropped exactly once"
             );
         }
+
+        drop(cx);
+        stopped(running);
     }
 
     /// Dropping a non-empty `OwnedChan` after wrap-around drops every unread slot exactly once.
     #[test]
     fn vyukov_drop_with_unread_wrapped_items_drops_each_once() {
         #[derive(Debug)]
-        struct CountDrop(Arc<StdAtomicUsize>);
-        impl Drop for CountDrop {
+        struct CountDrop<'a>(&'a CoreAtomicUsize);
+        impl Drop for CountDrop<'_> {
             fn drop(&mut self) {
-                self.0.fetch_add(1, StdOrd::Relaxed);
+                self.0.fetch_add(1, CoreOrd::Relaxed);
             }
         }
 
         for cap in [1usize, 3, 4] {
-            let drops = Arc::new(StdAtomicUsize::new(0));
-            let chan = owned::<CountDrop, Global>(
+            let drops = CoreAtomicUsize::new(0);
+            let chan = owned::<CountDrop<'_>, TestHeap>(
                 "test.vyukov.drop",
                 NonZeroUsize::new(cap).expect("nonzero"),
-                Global,
+                TestHeap,
             );
             // Wrap cursors around several times first.
             for _ in 0..(cap * 3 + 1) {
-                chan.try_send(CountDrop(Arc::clone(&drops))).expect("push");
+                chan.try_send(CountDrop(&drops)).expect("push");
                 let _ = chan.try_recv().expect("pop");
             }
             // Now fill to capacity and drop unread.
             for _ in 0..cap {
-                chan.try_send(CountDrop(Arc::clone(&drops))).expect("push unread");
+                chan.try_send(CountDrop(&drops)).expect("push unread");
             }
             let expected = cap * 3 + 1 + cap;
             drop(chan);
-            assert_eq!(drops.load(StdOrd::Acquire), expected, "cap={cap}: exact drop count");
+            assert_eq!(drops.load(CoreOrd::Acquire), expected, "cap={cap}: exact drop count");
         }
     }
 
@@ -998,15 +1034,19 @@ mod vyukov_tests {
     #[cfg(blaze_check)]
     #[test]
     fn vyukov_model_check_mpmc_and_close_interleavings() {
+        use blaze_check::thread::{spawn as model_spawn, yield_now as model_yield};
         blaze_check::model(|| {
-            let q = Arc::new(Queue::<u32, Global>::new_in(
-                NonZeroUsize::new(1).expect("1"),
-                Global,
-                Plant::None,
-            ));
-            let q1 = Arc::clone(&q);
-            let q2 = Arc::clone(&q);
-            let p1 = blaze_check::thread::spawn(move || {
+            let q = blaze_own::Arc::new_in(
+                Queue::<u32, TestHeap>::new_in(
+                    NonZeroUsize::new(1).expect("1"),
+                    TestHeap,
+                    Plant::None,
+                ),
+                TestHeap,
+            );
+            let q1 = blaze_own::Arc::clone(&q);
+            let q2 = blaze_own::Arc::clone(&q);
+            let p1 = model_spawn(move || {
                 let mut sent = 0u32;
                 for v in [10u32, 11] {
                     loop {
@@ -1016,13 +1056,13 @@ mod vyukov_tests {
                                 break;
                             }
                             Err(Offer::Closed(_)) => return sent,
-                            Err(Offer::Full(_)) => blaze_check::thread::yield_now(),
+                            Err(Offer::Full(_)) => model_yield(),
                         }
                     }
                 }
                 sent
             });
-            let p2 = blaze_check::thread::spawn(move || {
+            let p2 = model_spawn(move || {
                 let mut sent = 0u32;
                 for v in [20u32] {
                     loop {
@@ -1032,24 +1072,24 @@ mod vyukov_tests {
                                 break;
                             }
                             Err(Offer::Closed(_)) => return sent,
-                            Err(Offer::Full(_)) => blaze_check::thread::yield_now(),
+                            Err(Offer::Full(_)) => model_yield(),
                         }
                     }
                 }
                 q2.close_concurrent();
                 sent
             });
-            let mut got = StdVec::new();
+            let mut got = Vec::new_in(TestHeap);
             loop {
                 match q.try_pop() {
                     Ok(v) => got.push(v),
                     Err(Take::Closed) => break,
-                    Err(Take::Empty) => blaze_check::thread::yield_now(),
+                    Err(Take::Empty) => model_yield(),
                 }
             }
             let s1 = p1.join().expect("p1");
             let s2 = p2.join().expect("p2");
-            assert_eq!(got.len() as u32, s1 + s2, "exact conservation under all schedules");
+            assert_eq!(u32::try_from(got.len()).expect("len"), s1 + s2, "exact conservation under all schedules");
         });
     }
 }
