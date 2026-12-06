@@ -7,6 +7,7 @@
 #[cfg(feature = "fetch")]
 use core::time::Duration;
 
+use blaze_build_script::served::{InPackage, in_package};
 use blaze_cli_spec::blaze_app::{BLAZE_APP, find_subcommand};
 use blaze_cli_spec::remote::{RemoteProvider, build_endpoint};
 #[cfg(feature = "fetch")]
@@ -645,10 +646,6 @@ fn is_local_only_path_query(query: &str) -> bool {
         || query.ends_with(".rs")
 }
 
-fn is_hidden_or_build_dir(name: &str) -> bool {
-    name.starts_with('.') || name == "target"
-}
-
 fn resolve_local_dirs_and_rs<'a>(
     cx: &Cx,
     fs: &Fs,
@@ -691,6 +688,7 @@ fn resolve_local_dirs_and_rs<'a>(
         }
     };
 
+    let at = if scan_rel.is_empty() { InPackage::Root } else { InPackage::Beneath };
     let show_hidden = leaf_prefix.starts_with('.');
     let mut emitted = 0usize;
     for i in 0..entries.len() {
@@ -698,7 +696,11 @@ fn resolve_local_dirs_and_rs<'a>(
             break;
         }
         let name = entries.name(i);
-        if !show_hidden && is_hidden_or_build_dir(name) {
+        let is_dir = matches!(entries.kind(i), EntryKind::Dir);
+        if !in_package(name.as_bytes(), is_dir, at) {
+            continue;
+        }
+        if !show_hidden && name.starts_with('.') {
             continue;
         }
         if !name.starts_with(leaf_prefix) {

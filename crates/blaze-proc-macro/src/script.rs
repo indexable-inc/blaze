@@ -569,9 +569,9 @@ fn run_native_build_script(
     }
 
     let mut helper_paths: Vec<String> = Vec::new();
-    let push_helper = |list: &mut Vec<String>, path: String| {
-        if !list.iter().any(|existing| existing == &path) {
-            list.push(path);
+    let push_helper = |list: &mut Vec<String>, path: &str| {
+        if !list.iter().any(|existing| existing == path) {
+            list.push(path.to_owned());
         }
     };
     let mut needs_sh = bin_bytes.starts_with(b"#!");
@@ -587,7 +587,7 @@ fn run_native_build_script(
         }) || (canon_rustc_str.starts_with(manifest_str)
             && canon_rustc_str.as_bytes().get(manifest_str.len()) == Some(&b'/'));
         if under_root {
-            push_helper(&mut helper_paths, canon_rustc_str.to_owned());
+            push_helper(&mut helper_paths, canon_rustc_str);
             if let Ok(rustc_bytes) = fs::read(&canon_rustc)
                 && rustc_bytes.starts_with(b"#!")
             {
@@ -597,6 +597,10 @@ fn run_native_build_script(
     }
     if needs_sh {
         append_posix_sh_confinement(&mut helper_paths, &mut canon_extra);
+    }
+    #[cfg(target_os = "linux")]
+    if bin_bytes.starts_with(b"\x7fELF") {
+        append_nix_elf_interp_helper(&canon_bin, &mut |interp| push_helper(&mut helper_paths, interp));
     }
     let helper_refs: Vec<&str> = helper_paths.iter().map(String::as_str).collect();
 
@@ -1339,21 +1343,242 @@ pub(crate) fn stage_pinned_rustc_shim_in<'e>(
     fs::canonicalize(&dest).map_err(|e| io(&dest, e))
 }
 
+#[cfg(target_os = "linux")]
+#[derive(Clone, Copy)]
+enum NixInterpIgnore {
+    OpenFailed,
+    ReadFailed,
+    OffsetOverflow,
+    InvalidPath,
+}
+
+#[cfg(target_os = "linux")]
+impl bstd::error::Why for NixInterpIgnore {
+    fn id(self) -> &'static str {
+        match self {
+            Self::OpenFailed => "nix-pt-interp-open: helper is absent or unreadable; Landlock reports any missing binary loudly",
+            Self::ReadFailed => "nix-pt-interp-read: ELF header/program-header pread failed; Landlock reports any missing loader loudly",
+            Self::OffsetOverflow => "nix-pt-interp-offset: ELF offset exceeds usize; falls back to pread or skips",
+            Self::InvalidPath => "nix-pt-interp-path: path or PT_INTERP is not valid UTF-8/C string",
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn elf_u16_le(buf: &[u8], off: usize) -> Option<u16> {
+    Some(u16::from_le_bytes([*buf.get(off)?, *buf.get(off + 1)?]))
+}
+
+#[cfg(target_os = "linux")]
+fn elf_u32_le(buf: &[u8], off: usize) -> Option<u32> {
+    Some(u32::from_le_bytes([*buf.get(off)?, *buf.get(off + 1)?, *buf.get(off + 2)?, *buf.get(off + 3)?]))
+}
+
+#[cfg(target_os = "linux")]
+fn elf_u64_le(buf: &[u8], off: usize) -> Option<u64> {
+    Some(u64::from_le_bytes([
+        *buf.get(off)?,
+        *buf.get(off + 1)?,
+        *buf.get(off + 2)?,
+        *buf.get(off + 3)?,
+        *buf.get(off + 4)?,
+        *buf.get(off + 5)?,
+        *buf.get(off + 6)?,
+        *buf.get(off + 7)?,
+    ]))
+}
+
+#[cfg(target_os = "linux")]
+fn parse_elf64_pt_interp_phdr(ph: &[u8]) -> Option<(u64, usize)> {
+    if elf_u32_le(ph, 0)? != 3 {
+        return None;
+    }
+    let p_offset = elf_u64_le(ph, 8)?;
+    let p_filesz = elf_u64_le(ph, 32)?;
+    let clamped = p_filesz.min(512);
+    let len = match usize::try_from(clamped) {
+        Ok(len) => len,
+        Err(err) => {
+            bstd::error::ignored(err, NixInterpIgnore::OffsetOverflow);
+            512
+        }
+    };
+    Some((p_offset, len))
+}
+
+#[cfg(target_os = "linux")]
+fn pread_all(fd: blaze_sys::Fd, dst: &mut [u8], base_off: u64) -> Option<usize> {
+    let mut got = 0usize;
+    while got < dst.len() {
+        let step = match u64::try_from(got) {
+            Ok(v) => v,
+            Err(err) => {
+                bstd::error::ignored(err, NixInterpIgnore::OffsetOverflow);
+                break;
+            }
+        };
+        let Some(off) = base_off.checked_add(step) else {
+            break;
+        };
+        let Some(rem) = dst.get_mut(got..) else {
+            break;
+        };
+        match blaze_sys::linux::pread(fd, rem, off) {
+            Ok(0) => break,
+            Ok(n) => got += n,
+            Err(err) => {
+                bstd::error::ignored(err, NixInterpIgnore::ReadFailed);
+                return None;
+            }
+        }
+    }
+    Some(got)
+}
+
+/// Reads an ELF64 executable's `PT_INTERP` path into `out` (zero-alloc via `blaze_sys::linux`)
+/// so Linux Landlock can grant single-file `READ_FILE | EXECUTE` on a direct
+/// `/nix/store/.../ld-linux-*.so.*` loader without granting `/nix/store` as a directory.
+#[cfg(target_os = "linux")]
+fn read_elf64_pt_interp<'b>(path: &Path, out: &'b mut [u8; 512]) -> Option<&'b str> {
+    let bytes = path.to_str()?.as_bytes();
+    if bytes.is_empty() || bytes.len() >= 4096 || bytes.contains(&0) {
+        return None;
+    }
+    let mut path_buf = [0u8; 4096];
+    if let Some(dst) = path_buf.get_mut(..bytes.len()) {
+        dst.copy_from_slice(bytes);
+    }
+    let c_path = match core::ffi::CStr::from_bytes_until_nul(path_buf.get(..=bytes.len())?) {
+        Ok(c) => c,
+        Err(err) => {
+            bstd::error::ignored(err, NixInterpIgnore::InvalidPath);
+            return None;
+        }
+    };
+    let fd = match blaze_sys::linux::openat(
+        blaze_sys::linux::CWD,
+        blaze_sys::Path::new(c_path),
+        blaze_sys::linux::OpenFlags::CLOSE_ON_EXEC,
+        0,
+    ) {
+        Ok(fd) => fd,
+        Err(err) => {
+            bstd::error::ignored(err, NixInterpIgnore::OpenFailed);
+            return None;
+        }
+    };
+    let mut head = [0u8; 4096];
+    let head_n = pread_all(fd.fd(), &mut head, 0)?;
+    if head_n < 64 || head.get(..6) != Some(&[0x7f, b'E', b'L', b'F', 2, 1]) {
+        return None;
+    }
+    let (Some(e_phoff), Some(e_phentsize_u16), Some(e_phnum_u16)) =
+        (elf_u64_le(&head, 32), elf_u16_le(&head, 54), elf_u16_le(&head, 56))
+    else {
+        return None;
+    };
+    let e_phentsize = usize::from(e_phentsize_u16);
+    let e_phnum = usize::from(e_phnum_u16);
+    if e_phentsize < 56 || e_phnum == 0 || e_phnum > 64 {
+        return None;
+    }
+    let mut interp_span: Option<(u64, usize)> = None;
+    let ph_total = e_phnum.checked_mul(e_phentsize);
+    let head_base = match usize::try_from(e_phoff) {
+        Ok(base) => ph_total.and_then(|tot| base.checked_add(tot)).filter(|&end| end <= head_n).map(|_| base),
+        Err(err) => {
+            bstd::error::ignored(err, NixInterpIgnore::OffsetOverflow);
+            None
+        }
+    };
+    if let Some(base) = head_base {
+        for i in 0..e_phnum {
+            let start = base + i * e_phentsize;
+            let Some(ph) = head.get(start..start + 56) else {
+                break;
+            };
+            if let Some(span) = parse_elf64_pt_interp_phdr(ph) {
+                interp_span = Some(span);
+                break;
+            }
+        }
+    } else {
+        let mut ph = [0u8; 56];
+        let phentsize_u64 = u64::from(e_phentsize_u16);
+        for i in 0..e_phnum_u16 {
+            let Some(off) = u64::from(i).checked_mul(phentsize_u64).and_then(|delta| e_phoff.checked_add(delta)) else {
+                break;
+            };
+            if pread_all(fd.fd(), &mut ph, off)? < 56 {
+                break;
+            }
+            if let Some(span) = parse_elf64_pt_interp_phdr(&ph) {
+                interp_span = Some(span);
+                break;
+            }
+        }
+    }
+    let (off, len) = interp_span?;
+    if len == 0 {
+        return None;
+    }
+    let dst = out.get_mut(..len)?;
+    let in_head_interp = match usize::try_from(off) {
+        Ok(start) => start.checked_add(len).map(|end| (start, end)).filter(|&(_, end)| end <= head_n),
+        Err(err) => {
+            bstd::error::ignored(err, NixInterpIgnore::OffsetOverflow);
+            None
+        }
+    };
+    let read_n = if let Some((start, end)) = in_head_interp {
+        dst.copy_from_slice(head.get(start..end)?);
+        len
+    } else {
+        pread_all(fd.fd(), dst, off)?
+    };
+    let raw = out.get(..read_n)?;
+    let end = raw.iter().position(|&b| b == 0).unwrap_or(raw.len());
+    match core::str::from_utf8(raw.get(..end)?) {
+        Ok(s) if !s.is_empty() => Some(s),
+        Ok(_) => None,
+        Err(err) => {
+            bstd::error::ignored(err, NixInterpIgnore::InvalidPath);
+            None
+        }
+    }
+}
+
+/// Grants single-file `READ_FILE | EXECUTE` (via Landlock `helpers`) on an ELF executable's
+/// direct `/nix/store/.../ld-linux-*.so.*` `PT_INTERP` loader on NixOS Linux (never granting
+/// `/nix/store` as a directory).
+#[cfg(target_os = "linux")]
+fn append_nix_elf_interp_helper(binary: &Path, push_helper: &mut dyn FnMut(&str)) {
+    let mut interp_buf = [0u8; 512];
+    let Some(interp) = read_elf64_pt_interp(binary, &mut interp_buf) else {
+        return;
+    };
+    if interp.starts_with("/nix/store/") && Path::new(interp).is_file() {
+        push_helper(interp);
+    }
+}
+
 /// Appends the executable helper paths (and, on macOS, `/private/var/select` read folder)
 /// required by OS confinement (Seatbelt / Landlock) to run a `#!/bin/sh` script such as
 /// `pinned-rustc-<sha256>.sh`.
 pub(crate) fn append_posix_sh_confinement(helpers: &mut Vec<String>, read_dirs: &mut Vec<String>) {
-    let push_unique = |list: &mut Vec<String>, path: String| {
-        if !list.iter().any(|existing| existing == &path) {
-            list.push(path);
+    let push_unique = |list: &mut Vec<String>, path: &str| {
+        if !list.iter().any(|existing| existing == path) {
+            list.push(path.to_owned());
         }
     };
     if Path::new("/bin/sh").exists() {
-        push_unique(helpers, "/bin/sh".to_owned());
+        push_unique(helpers, "/bin/sh");
         if let Ok(real_sh) = fs::canonicalize("/bin/sh")
             && let Some(s) = real_sh.to_str()
         {
-            push_unique(helpers, s.to_owned());
+            push_unique(helpers, s);
+            #[cfg(target_os = "linux")]
+            append_nix_elf_interp_helper(&real_sh, &mut |interp| push_unique(helpers, interp));
         }
     }
     #[cfg(target_os = "macos")]
@@ -1362,17 +1587,17 @@ pub(crate) fn append_posix_sh_confinement(helpers: &mut Vec<String>, read_dirs: 
         // (`/bin/bash`, `/bin/dash`, or `/bin/zsh`) — matching `blaze-std` `process_tests.rs`.
         for shell in ["/bin/bash", "/bin/dash", "/bin/zsh"] {
             if Path::new(shell).exists() {
-                push_unique(helpers, shell.to_owned());
+                push_unique(helpers, shell);
             }
         }
         if let Ok(selected) = fs::canonicalize("/private/var/select/sh")
             && selected.is_file()
             && let Some(s) = selected.to_str()
         {
-            push_unique(helpers, s.to_owned());
+            push_unique(helpers, s);
         }
         if Path::new("/private/var/select").is_dir() {
-            push_unique(read_dirs, "/private/var/select".to_owned());
+            push_unique(read_dirs, "/private/var/select");
         }
     }
     #[cfg(not(target_os = "macos"))]
@@ -1698,7 +1923,8 @@ fi
         let out_dir = base.0.join("out");
         let shelf_dir = base.0.join("shelf");
         let sdk_dir = base.0.join("sdk");
-        for dir in [&files_dir, &pkg_dir, &out_dir, &shelf_dir, &sdk_dir] {
+        let sdk_include = sdk_dir.join("include");
+        for dir in [&files_dir, &pkg_dir, &out_dir, &shelf_dir, &sdk_dir, &sdk_include] {
             fs::create_dir_all(dir).expect("create test dir");
         }
         let canon = |p: &std::path::Path| fs::canonicalize(p).expect("canonicalize").to_str().expect("UTF-8").to_owned();

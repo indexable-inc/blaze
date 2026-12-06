@@ -1184,11 +1184,34 @@ pub fn native_setting_from_resolved_linux<'a>(
     )
 }
 
+#[derive(Clone, Copy)]
+enum PinnedSysrootProbeIgnore {
+    StatFailed,
+    MarkerHashFailed,
+    SystemVersionHashFailed,
+}
+
+impl bstd::error::Why for PinnedSysrootProbeIgnore {
+    fn id(self) -> &'static str {
+        match self {
+            Self::StatFailed => "pinned-sysroot-stat: candidate sysroot directory is absent or unreadable; caller reports PinnedSysrootError::Missing",
+            Self::MarkerHashFailed => "pinned-sysroot-marker: sysroot marker file is absent or unreadable; caller reports PinnedSysrootError::Missing",
+            Self::SystemVersionHashFailed => "pinned-sysroot-system-version: Darwin SystemVersion.plist is unreadable; caller reports PinnedSysrootError::Missing",
+        }
+    }
+}
+
 /// Validates a pinned cross-sysroot directory at `path` for `target` against its marker file
 /// (from `pins/clang.json`'s `cross_sysroots`) and computes its deterministic 32-byte content
 /// SHA-256. Returns `None` when `path` or `<path>/<marker>` does not exist.
 pub fn probe_pinned_sysroot_sha256(path: &str, marker: &str, alloc: Alloc<'_>) -> Option<[u8; 32]> {
-    let meta = stat_meta(path).ok()?;
+    let meta = match stat_meta(path) {
+        Ok(meta) => meta,
+        Err(err) => {
+            bstd::error::ignored(err, PinnedSysrootProbeIgnore::StatFailed);
+            return None;
+        }
+    };
     if !meta.is_dir() {
         return None;
     }
@@ -1197,14 +1220,20 @@ pub fn probe_pinned_sysroot_sha256(path: &str, marker: &str, alloc: Alloc<'_>) -
     sha.update(b"blaze pinned sysroot marker 1\0");
     sha.update(marker.as_bytes());
     sha.update(&[0]);
-    hash_regular(&mut sha, marker_path.as_str()).ok()?;
+    if let Err(err) = hash_regular(&mut sha, marker_path.as_str()) {
+        bstd::error::ignored(err, PinnedSysrootProbeIgnore::MarkerHashFailed);
+        return None;
+    }
     // For Darwin SDK sysroots, also fold `SystemVersion.plist` so two SDK builds with the same
     // `SDKSettings.json` Version stay distinct (Rule 21).
     if marker == blaze_apple_sdk::SETTINGS {
         let sys_ver = text(&[path.trim_end_matches('/'), "/", blaze_apple_sdk::SYSTEM_VERSION], alloc);
         if stat_meta(sys_ver.as_str()).is_ok_and(|m| m.is_file()) {
             sha.update(b"system-version\0");
-            hash_regular(&mut sha, sys_ver.as_str()).ok()?;
+            if let Err(err) = hash_regular(&mut sha, sys_ver.as_str()) {
+                bstd::error::ignored(err, PinnedSysrootProbeIgnore::SystemVersionHashFailed);
+                return None;
+            }
         }
     }
     Some(sha.finish())

@@ -71,7 +71,7 @@ pub struct OptimizedBody<A: Allocator> {
 
 /// Telemetry from [`lto_optimize_module`] and [`lto_optimize_module_par_with_watch`]
 /// (Rule 23: directly proves unchanged bodies skip redundant `simplify_body` rounds & sub-passes).
-#[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
 pub struct LtoSimplifyStats {
     /// Number of `simplify_body` invocations executed across Phase 1 and Phase 2.
     pub simplify_body_runs: usize,
@@ -639,11 +639,16 @@ pub fn lto_optimize_module<A: Allocator + Copy>(
         let comp = sccs.component(scc_idx);
 
         if comp.len() == 1 {
-            let idx = to_idx(comp[0]);
-            let body_id = module[idx].id;
-            let phase1_view = module[idx].func.view();
-            let has_ci = has_call_or_invoke(phase1_view);
-            let has_ct = has_call_or_tailcall(phase1_view);
+            let Some(&first_node) = comp.first() else {
+                continue;
+            };
+            let idx = to_idx(first_node);
+            let Some((body_id, has_ci, has_ct)) = module.get(idx).map(|mb| {
+                let phase1_view = mb.func.view();
+                (mb.id, has_call_or_invoke(phase1_view), has_call_or_tailcall(phase1_view))
+            }) else {
+                continue;
+            };
             if !has_ci && !has_ct {
                 // Pure leaf function: zero calls/invokes/tailcalls -> cannot inline or TCE; skip
                 // both Phase-2 simplify rounds and reuse Phase-1 summary untouched.
@@ -654,40 +659,54 @@ pub fn lto_optimize_module<A: Allocator + Copy>(
 
             let mut changed = false;
             if has_ci {
-                let inlined = {
+                let inlined = if let Some(mb) = module.get(idx) {
                     let overlay = ModuleBodies {
                         bodies: &module,
                         imports: &imports,
                         id_to_index: &id_to_index,
                         external,
                     };
-                    inline_guided_with_cache(
-                        module[idx].func.view(),
-                        body_id,
-                        &overlay,
-                        weights,
-                        policy,
-                        &mut summaries,
-                        alloc,
+                    Some(
+                        inline_guided_with_cache(
+                            mb.func.view(),
+                            body_id,
+                            &overlay,
+                            weights,
+                            policy,
+                            &mut summaries,
+                            alloc,
+                        )
+                        .map_err(from_inline)?,
                     )
-                    .map_err(from_inline)?
+                } else {
+                    None
                 };
 
-                let spliced_count = inlined.read.len();
-                total_inlined_bodies += spliced_count;
-                let inlined_changed =
-                    spliced_count > 0 && !views_equal(module[idx].func.view(), inlined.func.view());
-                if inlined_changed {
-                    let (simplified, skipped) = simplify_body_counted(inlined.func.view(), alloc)?;
-                    simplify_stats.simplify_body_runs += 1;
-                    simplify_stats.simplify_subpasses_skipped += skipped;
-                    module[idx].func = simplified;
-                    changed = true;
-                } else {
-                    simplify_stats.simplify_rounds_skipped_unchanged += 1;
+                if let Some(inlined) = inlined {
+                    let spliced_count = inlined.read.len();
+                    total_inlined_bodies += spliced_count;
+                    let inlined_changed = spliced_count > 0
+                        && module
+                            .get(idx)
+                            .is_some_and(|mb| !views_equal(mb.func.view(), inlined.func.view()));
+                    if inlined_changed {
+                        let (simplified, skipped) = simplify_body_counted(inlined.func.view(), alloc)?;
+                        simplify_stats.simplify_body_runs += 1;
+                        simplify_stats.simplify_subpasses_skipped += skipped;
+                        if let Some(mb) = module.get_mut(idx) {
+                            mb.func = simplified;
+                        }
+                        changed = true;
+                    } else {
+                        simplify_stats.simplify_rounds_skipped_unchanged += 1;
+                    }
+                    if let Some(slot) = reads.get_mut(idx) {
+                        *slot = inlined.read;
+                    }
+                    if let Some(slot) = imports.get_mut(idx) {
+                        *slot = inlined.imported_refs;
+                    }
                 }
-                reads[idx] = inlined.read;
-                imports[idx] = inlined.imported_refs;
             } else {
                 simplify_stats.simplify_rounds_skipped_unchanged += 1;
             }
@@ -706,7 +725,9 @@ pub fn lto_optimize_module<A: Allocator + Copy>(
                 None
             };
             if let Some((tce_func, _)) = tce
-                && !views_equal(module[idx].func.view(), tce_func.view())
+                && module
+                    .get(idx)
+                    .is_some_and(|mb| !views_equal(mb.func.view(), tce_func.view()))
             {
                 let (post_tce, skipped) = simplify_body_counted(tce_func.view(), alloc)?;
                 simplify_stats.simplify_body_runs += 1;
@@ -719,8 +740,10 @@ pub fn lto_optimize_module<A: Allocator + Copy>(
                 simplify_stats.simplify_rounds_skipped_unchanged += 1;
             }
 
-            if changed {
-                let final_summary = FnSummary::compute(module[idx].func.view(), &alloc);
+            if changed
+                && let Some(mb) = module.get(idx)
+            {
+                let final_summary = FnSummary::compute(mb.func.view(), &alloc);
                 summaries.insert(body_id, final_summary);
             }
             continue;
@@ -732,14 +755,20 @@ pub fn lto_optimize_module<A: Allocator + Copy>(
             idx: usize,
             func: Option<Func<A>>,
             summary: FnSummary,
-            read: Vec<BodyId, A>,
-            imported_refs: Vec<ImportedRef, A>,
+            read: Option<Vec<BodyId, A>>,
+            imported_refs: Option<Vec<ImportedRef, A>>,
         }
         let mut deferred: OwnVec<DeferredSccNode<A>, A> = OwnVec::with_capacity_in(comp.len(), alloc);
         for &node in comp {
             let idx = to_idx(node);
-            let body_id = module[idx].id;
-            let phase1_view = module[idx].func.view();
+            let Some(mb) = module.get(idx) else {
+                continue;
+            };
+            let Some(&phase1_summary) = phase1_summaries.get(idx) else {
+                continue;
+            };
+            let body_id = mb.id;
+            let phase1_view = mb.func.view();
             let has_ci = has_call_or_invoke(phase1_view);
             let has_ct = has_call_or_tailcall(phase1_view);
             if !has_ci && !has_ct {
@@ -748,17 +777,17 @@ pub fn lto_optimize_module<A: Allocator + Copy>(
                 deferred.push(DeferredSccNode {
                     idx,
                     func: None,
-                    summary: phase1_summaries[idx],
-                    read: Vec::new_in(alloc),
-                    imported_refs: Vec::new_in(alloc),
+                    summary: phase1_summary,
+                    read: None,
+                    imported_refs: None,
                 });
                 continue;
             }
 
             let mut changed = false;
             let mut cur_owned: Option<Func<A>> = None;
-            let mut read_vec = Vec::new_in(alloc);
-            let mut imp_vec = Vec::new_in(alloc);
+            let mut read_vec = None;
+            let mut imp_vec = None;
 
             if has_ci {
                 let mut local_sums: Map<BodyId, FnSummary, FixedState, A> = Map::new(MapOpts {
@@ -774,7 +803,7 @@ pub fn lto_optimize_module<A: Allocator + Copy>(
                         external,
                     };
                     inline_guided_with_base_cache(
-                        module[idx].func.view(),
+                        phase1_view,
                         body_id,
                         &overlay,
                         weights,
@@ -789,7 +818,7 @@ pub fn lto_optimize_module<A: Allocator + Copy>(
                 let spliced_count = inlined.read.len();
                 total_inlined_bodies += spliced_count;
                 let inlined_changed =
-                    spliced_count > 0 && !views_equal(module[idx].func.view(), inlined.func.view());
+                    spliced_count > 0 && !views_equal(phase1_view, inlined.func.view());
                 if inlined_changed {
                     let (simplified, skipped) = simplify_body_counted(inlined.func.view(), alloc)?;
                     simplify_stats.simplify_body_runs += 1;
@@ -799,17 +828,17 @@ pub fn lto_optimize_module<A: Allocator + Copy>(
                 } else {
                     simplify_stats.simplify_rounds_skipped_unchanged += 1;
                 }
-                read_vec = inlined.read;
-                imp_vec = inlined.imported_refs;
+                read_vec = Some(inlined.read);
+                imp_vec = Some(inlined.imported_refs);
             } else {
                 simplify_stats.simplify_rounds_skipped_unchanged += 1;
             }
 
-            let cur_view = cur_owned.as_ref().map_or_else(|| module[idx].func.view(), |f| f.view());
+            let cur_view = cur_owned.as_ref().map_or(phase1_view, |f| f.view());
             let tce = if has_call_or_tailcall(cur_view) {
                 let overlay = SelfImpModuleBodies {
                     self_id: body_id,
-                    self_imports: imp_vec.as_slice(),
+                    self_imports: imp_vec.as_ref().map_or(&[], |v| v.as_slice()),
                     bodies: &module,
                     imports: &imports,
                     id_to_index: &id_to_index,
@@ -832,10 +861,10 @@ pub fn lto_optimize_module<A: Allocator + Copy>(
             }
 
             let final_summary = if changed {
-                let final_view = cur_owned.as_ref().map_or_else(|| module[idx].func.view(), |f| f.view());
+                let final_view = cur_owned.as_ref().map_or(phase1_view, |f| f.view());
                 FnSummary::compute(final_view, &alloc)
             } else {
-                phase1_summaries[idx]
+                phase1_summary
             };
             deferred.push(DeferredSccNode {
                 idx,
@@ -846,12 +875,22 @@ pub fn lto_optimize_module<A: Allocator + Copy>(
             });
         }
         for item in deferred {
-            summaries.insert(module[item.idx].id, item.summary);
-            if let Some(f) = item.func {
-                module[item.idx].func = f;
+            if let Some(mb) = module.get_mut(item.idx) {
+                summaries.insert(mb.id, item.summary);
+                if let Some(f) = item.func {
+                    mb.func = f;
+                }
             }
-            reads[item.idx] = item.read;
-            imports[item.idx] = item.imported_refs;
+            if let Some(read) = item.read
+                && let Some(slot) = reads.get_mut(item.idx)
+            {
+                *slot = read;
+            }
+            if let Some(imported_refs) = item.imported_refs
+                && let Some(slot) = imports.get_mut(item.idx)
+            {
+                *slot = imported_refs;
+            }
         }
     }
 
@@ -5968,7 +6007,18 @@ mod tests {
         assert_eq!(par.scc_count, seq.scc_count);
         assert_eq!(par.total_inlined_bodies, seq.total_inlined_bodies);
         assert_eq!(par.total_inlined_bodies, INLINED_CALLERS);
-        assert_eq!(par.simplify_stats, seq.simplify_stats);
+        assert!(
+            par.simplify_stats == seq.simplify_stats,
+            "parallel vs sequential simplify_stats mismatch: runs {} vs {}, skipped_rounds {} vs {}, subpasses {} vs {}, leaf_skips {} vs {}",
+            par.simplify_stats.simplify_body_runs,
+            seq.simplify_stats.simplify_body_runs,
+            par.simplify_stats.simplify_rounds_skipped_unchanged,
+            seq.simplify_stats.simplify_rounds_skipped_unchanged,
+            par.simplify_stats.simplify_subpasses_skipped,
+            seq.simplify_stats.simplify_subpasses_skipped,
+            par.simplify_stats.phase2_leaf_fast_skips,
+            seq.simplify_stats.phase2_leaf_fast_skips,
+        );
 
         // Rule 23 causal assertions:
         assert_eq!(
