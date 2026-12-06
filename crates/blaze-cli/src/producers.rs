@@ -47,6 +47,21 @@ pub(crate) fn proc_macro_compiler_id(
     std::format!("{}", blaze_hex::Hex(&producer.id().0))
 }
 
+/// Canonical strongly-typed [`blaze_ladder::run::make_one::export_lto::LtoProducerId`] for this
+/// `blaze` binary and codegen `builder` (Rule 21, Rule 54): binds `CodeBuilder` source closure,
+/// builder settings/ISA/toolchain, binary ABI magics (`bzcode10`, `BLZLIR02`, `BLZOLT01`, LIR
+/// `SCHEMA`), `LTO_DRIVER_SOURCE`, and `CARGO_PKG_VERSION` so two different `blaze` binary
+/// versions sharing `~/.blaze/store` can never collide on a `HomeLtoCache` key.
+pub(crate) fn lto_producer_id(
+    builder: &blaze_ladder::code_records::Builder,
+) -> blaze_ladder::run::make_one::export_lto::LtoProducerId {
+    blaze_ladder::run::make_one::export_lto::LtoProducerId::derive(
+        builder,
+        &LTO_DRIVER_SOURCE,
+        env!("CARGO_PKG_VERSION").as_bytes(),
+    )
+}
+
 /// Short 4-byte content tag folded from all 5 compiler-stage source digests so dev banners
 /// distinguish exact compiler source revisions without spawning git in sandboxed `build.rs`.
 pub(crate) const fn compiler_source_tag() -> [u8; 4] {

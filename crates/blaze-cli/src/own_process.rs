@@ -56,7 +56,7 @@ use blaze_ladder::body_ids::{BodyIds, Form};
 #[cfg(test)]
 use blaze_ladder::code_records::CodeStore;
 use blaze_ladder::code_records::{Builder, CodeKey, EntryError, TierName, export_machine};
-use blaze_ladder::run::make_one::export_lto::{ExportLtoMachine, built_lir_cache_key};
+use blaze_ladder::run::make_one::export_lto::{ExportLtoMachine, LtoProducerId, built_lir_cache_key};
 use blaze_ladder::run::special::EntryForm;
 use blaze_launch::Slot;
 use blaze_launch::grants::{self, GrantsError, MOST_BYTES};
@@ -859,7 +859,7 @@ pub(crate) fn run_own<'h, F: Front<Maker = crate::run_parent::VerifiedRunMaker<'
         } else {
             export_machine(builder.isa)
         };
-        let producer_id = builder.producer.id().0;
+        let producer_id = crate::producers::lto_producer_id(&builder);
         let tier_arena = Arena::new(bstd::mem::Tag::Other);
         let front = TierUpFront::new(front, lent, builder.isa, machine, producer_id, alloc);
         let mut codes = HomeCodeStore::new(lent);
@@ -2708,7 +2708,7 @@ const BLZLIR_BASE_PTR_DOMAIN: &str = "blaze-cli blzlir by base key 1";
 fn blzlir_base_ptr_key(
     symbol: [u8; 32],
     base_key: [u8; 32],
-    producer: [u8; 32],
+    producer: LtoProducerId,
     isa: Isa,
     features: u64,
 ) -> CasKey {
@@ -2720,7 +2720,7 @@ fn blzlir_base_ptr_key(
     h.part(&blaze_lir::persist::SCHEMA.0.0);
     h.part(&symbol);
     h.part(&base_key);
-    h.part(&producer);
+    h.part(producer.as_bytes());
     h.part(&[os_byte, u8::from(isa.lse)]);
     h.part(&features.to_le_bytes());
     CasKey(h.finish())
@@ -2732,7 +2732,7 @@ fn load_blzlir_by_base_key<'m, D: Driver>(
     lent: &'m Lent<D, StoreAlloc>,
     symbol: [u8; 32],
     base_key: [u8; 32],
-    producer: [u8; 32],
+    producer: LtoProducerId,
     isa: Isa,
     features: u64,
 ) -> Option<(&'m [u8], CasKey, CasKey)> {
@@ -2782,7 +2782,7 @@ struct TierUpFront<'a, 'l, F, D: Driver> {
     lent: &'l Lent<D, StoreAlloc>,
     isa: Isa,
     machine: ExportLtoMachine,
-    producer: [u8; 32],
+    producer: LtoProducerId,
     blzlir_keys: RefCell<ByHash<[u8; 32], [u8; 32], Alloc<'a>>>,
     captured_blzlir_keys: RefCell<AVec<'a, CasKey>>,
     loaded_opt_records: RefCell<ByHash<[u8; 32], &'l [u8], Alloc<'a>>>,
@@ -2796,7 +2796,7 @@ impl<'a, 'l, F, D: Driver> TierUpFront<'a, 'l, F, D> {
         lent: &'l Lent<D, StoreAlloc>,
         isa: Isa,
         machine: ExportLtoMachine,
-        producer: [u8; 32],
+        producer: LtoProducerId,
         alloc: Alloc<'a>,
     ) -> TierUpFront<'a, 'l, F, D> {
         TierUpFront {
@@ -2817,7 +2817,7 @@ impl<'a, 'l, F, D: Driver> TierUpFront<'a, 'l, F, D> {
         self.blzlir_keys.borrow().get(symbol).copied()
     }
 
-    fn producer(&self) -> [u8; 32] {
+    fn producer(&self) -> LtoProducerId {
         self.producer
     }
 
@@ -7207,7 +7207,7 @@ mod tests {
         let isa = Isa { arch: blaze_emit::Arch::Arm64, os: Os::MacOs, lse: true };
         let machine = export_machine(isa);
         let producer = Producers::for_tests(b"tier-up-blzlir-test").get::<CodeBuilder>();
-        let producer_bytes = producer.id().0;
+        let producer_bytes = LtoProducerId::from_parts(producer.id().0, b"test-driver", b"0.0.0-test");
         let builder = match builder_for("2024", OverflowChecks::Off, Panic::Abort, producer, isa) {
             Ok(b) => b,
             Err(e) => panic!("builder: {e:?}"),
@@ -7649,7 +7649,7 @@ mod tests {
         let isa = Isa { arch: blaze_emit::Arch::Arm64, os: Os::MacOs, lse: true };
         let machine = export_machine(isa);
         let producer = Producers::for_tests(b"drive-tiered-dst").get::<CodeBuilder>();
-        let producer_bytes = producer.id().0;
+        let producer_bytes = LtoProducerId::from_parts(producer.id().0, b"test-driver", b"0.0.0-test");
         let builder = match builder_for("2024", OverflowChecks::Off, Panic::Abort, producer, isa) {
             Ok(b) => b,
             Err(e) => panic!("builder: {e:?}"),
@@ -8434,7 +8434,7 @@ mod tests {
         let isa = Isa { arch: blaze_emit::Arch::Arm64, os: Os::MacOs, lse: true };
         let machine = export_machine(isa);
         let producer = Producers::for_tests(b"finish-spec-push-dst").get::<CodeBuilder>();
-        let producer_bytes = producer.id().0;
+        let producer_bytes = LtoProducerId::from_parts(producer.id().0, b"test-driver", b"0.0.0-test");
         let builder = match builder_for("2024", OverflowChecks::Off, Panic::Abort, producer, isa) {
             Ok(b) => b,
             Err(e) => panic!("builder: {e:?}"),
@@ -8798,7 +8798,7 @@ mod tests {
         let isa = Isa { arch: blaze_emit::Arch::Arm64, os: Os::MacOs, lse: true };
         let machine = export_machine(isa);
         let producer = Producers::for_tests(b"cold-wavefront-dst").get::<CodeBuilder>();
-        let producer_bytes = producer.id().0;
+        let producer_bytes = LtoProducerId::from_parts(producer.id().0, b"test-driver", b"0.0.0-test");
         let builder = match builder_for("2024", OverflowChecks::Off, Panic::Abort, producer, isa) {
             Ok(b) => b,
             Err(e) => panic!("builder: {e:?}"),
@@ -9119,7 +9119,7 @@ mod tests {
         let isa = Isa { arch: blaze_emit::Arch::Arm64, os: Os::MacOs, lse: true };
         let machine = export_machine(isa);
         let producer = Producers::for_tests(b"opt-identical-test").get::<CodeBuilder>();
-        let producer_bytes = producer.id().0;
+        let producer_bytes = LtoProducerId::from_parts(producer.id().0, b"test-driver", b"0.0.0-test");
         let builder = match builder_for("2024", OverflowChecks::Off, Panic::Abort, producer, isa) {
             Ok(b) => b,
             Err(e) => panic!("builder: {e:?}"),
@@ -9749,7 +9749,7 @@ mod tests {
         let isa = Isa { arch: blaze_emit::Arch::Arm64, os: Os::MacOs, lse: true };
         let machine = export_machine(isa);
         let producer = Producers::for_tests(b"warm-proactive-cold-front").get::<CodeBuilder>();
-        let producer_bytes = producer.id().0;
+        let producer_bytes = LtoProducerId::from_parts(producer.id().0, b"test-driver", b"0.0.0-test");
         let builder = match builder_for("2024", OverflowChecks::Off, Panic::Abort, producer, isa) {
             Ok(b) => b,
             Err(e) => panic!("builder: {e:?}"),

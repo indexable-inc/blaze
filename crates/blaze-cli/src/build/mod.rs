@@ -673,16 +673,8 @@ fn export_program<'f>(
     let root_count = walk.len();
 
     let lto_machine = export_lto_machine(isa);
-    let lto_producer_digest = blaze_ladder::code_records::code_key(
-        &blaze_ladder::code_records::KeyParts {
-            symbol: CodeSymbol([0u8; 32]),
-            body: blaze_ids::ContentId([0u8; 32]),
-            ground: blaze_ids::ContentId([0u8; 32]),
-        },
-        &builder,
-    )
-    .0
-    .0;
+    let lto_producer = crate::producers::lto_producer_id(&builder);
+    let lto_producer_digest = *lto_producer.as_bytes();
     let edge_recorder = WalkEdgeRecorder::load_in(
         lent,
         build_shape,
@@ -695,7 +687,7 @@ fn export_program<'f>(
         heap.alloc(),
         heap,
     )?;
-    let walk_lto_capture = Some((lto_machine, lto_producer_digest, EmitMode::LirOnly));
+    let walk_lto_capture = Some((lto_machine, lto_producer, EmitMode::LirOnly));
     if let Some((machine, _, _)) = walk_lto_capture {
         maker.enable_lto_lir_only(machine, heap.shared());
     }
@@ -847,7 +839,7 @@ fn export_program<'f>(
         build_shape,
         &today,
         closed_crates_digest,
-        lto_producer_digest,
+        lto_producer,
         lto_began,
         &mut walk,
         &mut next_row,

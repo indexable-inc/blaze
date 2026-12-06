@@ -191,14 +191,12 @@ pub(in crate::front2::program) fn track_caller<'n, S: NamesSource<'n>>(names: S,
     let Some(imp) = store.impls.get(container) else {
         // A trait method's own attribute is decisive. A missing impl head would leave
         // inheritance unknown, so require positive evidence that the owner is a trait.
-        if store.trait_defs.contains_key(container) {
+        if crate::front2::heads::is_trait_container(names, keys, store, *container) {
             return Some(false);
         }
-        let lib = match keys.origin(*container) {
-            Some(crate::front2::keys::Origin::Item(lib)) => *lib,
-            _ => store.fns.get(&key)?.lib,
-        };
-        if store.maps.traits.contains_key(&lib) || names.kind_of_item(lib) == Some(blaze_surface::ItemKind::Trait) {
+        if let Some(head) = store.fns.get(&key)
+            && (store.maps.traits.contains_key(&head.lib) || names.kind_of_item(head.lib) == Some(blaze_surface::ItemKind::Trait))
+        {
             return Some(false);
         }
         return None;

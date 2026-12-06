@@ -68,7 +68,7 @@ use blaze_typeck::ItemKey;
 use super::{
     AotTierPolicy, BodyHeat, BuiltCallee, BuiltForeignStatic, BuiltLir, ByteReader, DeclaredRow,
     ExportLtoCache, ExportLtoError, ExportLtoOpts, ExportLtoSyncReader, ExportLtoTimes, HotCandidate, HotTier,
-    InMemoryBuiltLir, InMemoryLirSlab, LoopHeat, LtoBodyOut, LtoProgressSink, Maker, NoPgoBehavior, ParLtoErr,
+    InMemoryBuiltLir, InMemoryLirSlab, LoopHeat, LtoBodyOut, LtoProducerId, LtoProgressSink, Maker, NoPgoBehavior, ParLtoErr,
     PreEmitLirHash, RecordsProgram, SymIndexMap, Typing, built_lir_size_hint, compute_loop_heat,
     decode_built_lir, encode_built_lir, find_body_idx, has_normal_return, hash_blzlir02_bytes_for_dedup,
     hash_built_lir_for_dedup, is_zero_call_leaf, lower_ieee_libm_calls, push_len, push_u32, push_u64,
@@ -87,10 +87,11 @@ use crate::symbols::{static_symbol, tls_symbol};
 
 /// Magic + format version for bottom-up Merkle-keyed per-SCC post-LTO records (`Namespace::LOCAL`).
 pub const LTO_SCC_CACHE_MAGIC: &[u8; 8] = b"BLZOLT01";
-/// Hash domain for deterministic bottom-up Tarjan SCC LTO keys (Rule 21, Rule 25).
-/// Bumped to v11 after wiring `DirectFastIselSink` (Unlock #3 Phase 2) for cold AArch64
-/// `EmitProfile::Fast` bodies.
-const EXPORT_LTO_SCC_KEY_DOMAIN: &str = "blaze v2 export lto scc 11";
+/// Hash domain for deterministic bottom-up Tarjan SCC LTO keys (Rule 21, Rule 25, Rule 54).
+/// Bumped to v12 after binding strongly-typed [`LtoProducerId`] (compiler/driver/version) and
+/// `BZCODE10_MAGIC` into `hash_policy_and_opts` so cross-version `HomeLtoCache` records can
+/// never collide.
+const EXPORT_LTO_SCC_KEY_DOMAIN: &str = "blaze v2 export lto scc 12";
 /// Hash domain for deriving one SCC member's `BLZOLT01` store key from its SCC key.
 const EXPORT_LTO_MEMBER_KEY_DOMAIN: &str = "blaze v2 export lto member 1";
 /// Hash domain for deriving a distinct `BLZOLT01` store key when an LIR-only row is force-emitted
@@ -1232,13 +1233,14 @@ fn encode_lto_scc_optimized(
 
 fn hash_policy_and_opts(
     h: &mut blaze_ids::Hasher,
-    producer: [u8; 32],
+    producer: LtoProducerId,
     opts: &ExportLtoOpts<'_>,
     bound_routines: Option<BoundRef<'_>>,
 ) {
     h.update(LTO_SCC_CACHE_MAGIC);
+    h.update(&BZCODE10_MAGIC);
     h.update(&blaze_lir::persist::SCHEMA.0.0);
-    h.update(&producer);
+    h.update(producer.as_bytes());
     let arch_byte: u8 = match opts.machine.arch {
         Arch::Arm64 => 1,
         Arch::X86_64 => 2,
@@ -1516,7 +1518,7 @@ fn compute_scc_lto_keys<'a>(
     adj_offsets: &[u32],
     adj: &[u32],
     sccs: &blaze_lir::lto::SccOrder<Alloc<'a>>,
-    producer: Option<[u8; 32]>,
+    producer: Option<LtoProducerId>,
     opts: &ExportLtoOpts<'_>,
     bound_routines: Option<BoundRef<'_>>,
     persisted_pgo: Option<&PgoSiteTable<SharedAlloc<'static>>>,
@@ -9706,7 +9708,7 @@ mod tests {
         };
         let mut base_opts = ExportLtoOpts::for_export(blaze_emit::Isa { arch: blaze_emit::Arch::Arm64, lse: true, os: blaze_emit::Os::MacOs });
         base_opts.machine = arm64_machine();
-        let prod = Some([0x77; 32]);
+        let prod = Some(LtoProducerId::for_tests(b"scc-key-base"));
 
         let base_nodes = make_nodes(base_lir, has_ext_ref);
         let k0 = compute_scc_lto_keys(&base_nodes, &adj_offsets, &adj, &sccs, prod, &base_opts, None, None, alloc);
@@ -9912,7 +9914,7 @@ mod tests {
             shared: SharedAlloc<'static>,
         }
         impl ExportLtoCache for MemCache {
-            fn producer_digest(&self) -> Option<[u8; 32]> { Some([0x55; 32]) }
+            fn producer_digest(&self) -> Option<LtoProducerId> { Some(LtoProducerId::for_tests(b"inlines-cache")) }
             fn lir_key(&self, row: usize, _machine: Machine) -> Option<[u8; 32]> { self.lir_keys.borrow()[row] }
             fn get(&self, key: [u8; 32], alloc: SharedAlloc<'static>) -> Option<Vec<u8, SharedAlloc<'static>>> {
                 self.gets.set(self.gets.get() + 1);
@@ -10181,7 +10183,7 @@ mod tests {
             shared: SharedAlloc<'static>,
         }
         impl ExportLtoCache for StrictCache {
-            fn producer_digest(&self) -> Option<[u8; 32]> { Some([0x77; 32]) }
+            fn producer_digest(&self) -> Option<LtoProducerId> { Some(LtoProducerId::for_tests(b"force-emit-cache")) }
             fn lir_key(&self, row: usize, _machine: Machine) -> Option<[u8; 32]> { self.lir_keys[row] }
             fn get(&self, key: [u8; 32], alloc: SharedAlloc<'static>) -> Option<Vec<u8, SharedAlloc<'static>>> {
                 let map = self.store.borrow();
@@ -10563,7 +10565,7 @@ mod tests {
                 flags,
             });
         }
-        let prod = Some([0x33; 32]);
+        let prod = Some(LtoProducerId::for_tests(b"tier-policy-keys"));
         let mut opts_pgo_gated =
             ExportLtoOpts::for_export(blaze_emit::Isa { arch: blaze_emit::Arch::Arm64, lse: true, os: blaze_emit::Os::MacOs });
         opts_pgo_gated.machine = arm64_machine();
@@ -11617,7 +11619,7 @@ mod tests {
 
         // Strict shared cache emulating `HomeLtoCache` Rule-21 `TwoValues` rejection.
         struct StrictTwoTreeCache {
-            producer: [u8; 32],
+            producer: LtoProducerId,
             row_lir_keys: Vec<[u8; 32], SharedAlloc<'static>>,
             row_lir_bytes: Vec<Vec<u8, SharedAlloc<'static>>, SharedAlloc<'static>>,
             /// When `true`, `get` returns `None` for `hide_key` so the second worktree must
@@ -11636,7 +11638,7 @@ mod tests {
             fn unkeyed_lir(&self, row: usize) -> Option<&[u8]> {
                 self.row_lir_bytes.get(row).map(Vec::as_slice)
             }
-            fn producer_digest(&self) -> Option<[u8; 32]> {
+            fn producer_digest(&self) -> Option<LtoProducerId> {
                 Some(self.producer)
             }
             fn get(&self, key: [u8; 32], alloc: SharedAlloc<'static>) -> Option<Vec<u8, SharedAlloc<'static>>> {
@@ -11716,7 +11718,7 @@ mod tests {
         row_lir_bytes1.push(leaf_v1_lir);
 
         let cache = StrictTwoTreeCache {
-            producer: [0x77; 32],
+            producer: LtoProducerId::for_tests(b"strict-two-tree-3076"),
             row_lir_keys: row_lir_keys1,
             row_lir_bytes: row_lir_bytes1,
             hide_key: RefCell::new(None),
@@ -11782,7 +11784,7 @@ mod tests {
         row_lir_bytes2.push(extra_lir);
 
         let cache2 = StrictTwoTreeCache {
-            producer: [0x77; 32],
+            producer: LtoProducerId::for_tests(b"strict-two-tree-3076"),
             row_lir_keys: row_lir_keys2,
             row_lir_bytes: row_lir_bytes2,
             hide_key: RefCell::new(Some(caller_key)),
@@ -11860,8 +11862,9 @@ mod tests {
             let pgo_empty = PgoSiteTable::new_in(&[], &[], 1, shared);
             let ind = IndirectSiteEntry::monomorphic(BodyId(sym_c.0), 1, BodyId(sym_leaf.0), 100, 100);
             let pgo_ind = PgoSiteTable::new_with_indirect_in(&[], &[], &[ind], 1, shared);
-            let k_no_ind = compute_scc_lto_keys(&nodes, &[0, 0], &[], &sccs, Some([0x77; 32]), &opts, None, Some(&pgo_empty), alloc);
-            let k_with_ind = compute_scc_lto_keys(&nodes, &[0, 0], &[], &sccs, Some([0x77; 32]), &opts, None, Some(&pgo_ind), alloc);
+            let prod_ind = Some(LtoProducerId::for_tests(b"indirect-pgo-key"));
+            let k_no_ind = compute_scc_lto_keys(&nodes, &[0, 0], &[], &sccs, prod_ind, &opts, None, Some(&pgo_empty), alloc);
+            let k_with_ind = compute_scc_lto_keys(&nodes, &[0, 0], &[], &sccs, prod_ind, &opts, None, Some(&pgo_ind), alloc);
             assert_ne!(k_no_ind[0], k_with_ind[0], "persisted PGO indirect-site entries must move BLZOLT01 key (Rule 21)");
         });
     }
@@ -11992,7 +11995,7 @@ mod tests {
             shared: SharedAlloc<'static>,
         }
         impl ExportLtoCache for SyncMemCache {
-            fn producer_digest(&self) -> Option<[u8; 32]> { Some([0x99; 32]) }
+            fn producer_digest(&self) -> Option<LtoProducerId> { Some(LtoProducerId::for_tests(b"dead-strip-cache")) }
             fn lir_key(&self, row: usize, _machine: Machine) -> Option<[u8; 32]> { self.lir_keys.get(row).copied() }
             fn sync_reader(&self) -> Option<&dyn super::super::ExportLtoSyncReader> { Some(&self.snap) }
             fn get_slice_with(&self, key: [u8; 32], on_hit: &mut dyn FnMut(&[u8])) -> Option<bool> {
@@ -12358,7 +12361,7 @@ mod tests {
             shared: SharedAlloc<'static>,
         }
         impl ExportLtoCache for EscCache {
-            fn producer_digest(&self) -> Option<[u8; 32]> { Some([0xAB; 32]) }
+            fn producer_digest(&self) -> Option<LtoProducerId> { Some(LtoProducerId::for_tests(b"par-dag-cache")) }
             fn lir_key(&self, row: usize, _machine: Machine) -> Option<[u8; 32]> { self.lir_keys.get(row).copied() }
             fn get_slice_with(&self, key: [u8; 32], on_hit: &mut dyn FnMut(&[u8])) -> Option<bool> {
                 if let Some(v) = self.records.borrow().get(&key) {
@@ -13109,7 +13112,7 @@ mod tests {
             shared: SharedAlloc<'static>,
         }
         impl ExportLtoCache for DetCache {
-            fn producer_digest(&self) -> Option<[u8; 32]> { Some([0xAB; 32]) }
+            fn producer_digest(&self) -> Option<LtoProducerId> { Some(LtoProducerId::for_tests(b"par-dag-cache")) }
             fn lir_key(&self, row: usize, _machine: Machine) -> Option<[u8; 32]> { self.lir_keys.get(row).copied() }
             fn get_slice_with(&self, key: [u8; 32], on_hit: &mut dyn FnMut(&[u8])) -> Option<bool> {
                 if let Some(v) = self.puts.borrow().get(&key) {
@@ -13992,5 +13995,102 @@ mod tests {
                 assert_eq!(f_dir(x, y), f_ref(x, y), "AOT DirectFastIselSink mismatch for ({x}, {y})");
             }
         }
+    }
+
+    /// Rule 23 + Rule 54 causal proof: two different `blaze` compiler versions / producer IDs
+    /// sharing one `~/.blaze/store` derive strictly distinct `BLZLIR02` (`built_lir_cache_key`)
+    /// and `BLZOLT01` (`compute_scc_lto_keys`) keys for the exact same LIR body, preventing
+    /// cross-version `HomeLtoCache` `TwoValues` collisions by construction.
+    #[test]
+    fn cross_version_lto_producers_derive_disjoint_blzlir_and_blzolt_keys_for_same_lir_body() {
+        let heap = blaze_own::testing::heap();
+        let alloc = heap.alloc();
+        let shared = heap.shared();
+
+        let sym = Symbol::of_name("cross_version_body");
+        let content_key = [0x42; 32];
+        let body_key = [0x24; 32];
+        let reads = [crate::body_ids::Read { fact: [0x11; 32], digest: [0x22; 32] }];
+        let machine = arm64_machine();
+
+        let prod_v1 = LtoProducerId::from_parts([0xAA; 32], b"driver-digest-v1", b"0.1.0");
+        let prod_v2_builder = LtoProducerId::from_parts([0xBB; 32], b"driver-digest-v1", b"0.1.0");
+        let prod_v2_driver = LtoProducerId::from_parts([0xAA; 32], b"driver-digest-v2", b"0.1.0");
+        let prod_v2_version = LtoProducerId::from_parts([0xAA; 32], b"driver-digest-v1", b"0.2.0");
+
+        assert_ne!(prod_v1, prod_v2_builder, "different CodeBuilder producer MUST move LtoProducerId");
+        assert_ne!(prod_v1, prod_v2_driver, "different LTO driver source MUST move LtoProducerId");
+        assert_ne!(prod_v1, prod_v2_version, "different compiler version MUST move LtoProducerId");
+
+        // 1. Pre-LTO `BLZLIR02` keys (`HomeLtoCache::lir_key` / `built_lir_cache_key`) are disjoint.
+        let lir_v1 = super::super::built_lir_cache_key(prod_v1, machine, sym, content_key, body_key, &reads);
+        let lir_v2_builder = super::super::built_lir_cache_key(prod_v2_builder, machine, sym, content_key, body_key, &reads);
+        let lir_v2_driver = super::super::built_lir_cache_key(prod_v2_driver, machine, sym, content_key, body_key, &reads);
+        let lir_v2_version = super::super::built_lir_cache_key(prod_v2_version, machine, sym, content_key, body_key, &reads);
+
+        assert_ne!(lir_v1, lir_v2_builder, "BLZLIR02 key must differ across CodeBuilder producers");
+        assert_ne!(lir_v1, lir_v2_driver, "BLZLIR02 key must differ across LTO driver builds");
+        assert_ne!(lir_v1, lir_v2_version, "BLZLIR02 key must differ across compiler versions");
+
+        // 2. Post-LTO `BLZOLT01` SCC keys are strictly disjoint even for the exact same LIR key.
+        with_brand(|brand| {
+            let balloc = BrandedAlloc::new(alloc, brand);
+            let mut same_lir_nodes = LinearGuard::new(
+                NodeTable::with_capacity_in(&balloc, 1),
+                move |t| t.free(&balloc),
+            );
+            let mut f = NodeFlags::EMPTY;
+            f.set(NodeFlags::WORKSPACE | NodeFlags::ROOT | NodeFlags::EXTERNAL_REF);
+            same_lir_nodes.push(
+                &balloc,
+                NodeRow {
+                    symbol: sym,
+                    lir_key: Some(lir_v1),
+                    clobbers: CallClobbers::C_ABI_ARM64,
+                    escape_mask: u64::MAX,
+                    scc: 0,
+                    remaining_callers: 0,
+                    flags: f,
+                },
+            );
+            let sccs = tarjan_sccs(1, &[0, 0], &[], alloc);
+            let mut opts = ExportLtoOpts::for_export(blaze_emit::Isa {
+                arch: blaze_emit::Arch::Arm64,
+                lse: true,
+                os: blaze_emit::Os::MacOs,
+            });
+            opts.machine = machine;
+
+            let scc_v1 = compute_scc_lto_keys(&same_lir_nodes, &[0, 0], &[], &sccs, Some(prod_v1), &opts, None, None, alloc);
+            let scc_v2_builder = compute_scc_lto_keys(&same_lir_nodes, &[0, 0], &[], &sccs, Some(prod_v2_builder), &opts, None, None, alloc);
+            let scc_v2_driver = compute_scc_lto_keys(&same_lir_nodes, &[0, 0], &[], &sccs, Some(prod_v2_driver), &opts, None, None, alloc);
+            let scc_v2_version = compute_scc_lto_keys(&same_lir_nodes, &[0, 0], &[], &sccs, Some(prod_v2_version), &opts, None, None, alloc);
+
+            let k1 = scc_v1[0].expect("v1 BLZOLT01 key");
+            let k2_b = scc_v2_builder[0].expect("v2 builder BLZOLT01 key");
+            let k2_d = scc_v2_driver[0].expect("v2 driver BLZOLT01 key");
+            let k2_v = scc_v2_version[0].expect("v2 version BLZOLT01 key");
+            assert_ne!(k1, k2_b, "BLZOLT01 key must differ across CodeBuilder producers");
+            assert_ne!(k1, k2_d, "BLZOLT01 key must differ across LTO driver builds");
+            assert_ne!(k1, k2_v, "BLZOLT01 key must differ across compiler versions");
+
+            // 3. Shared strict TwoValues store proof: both binary versions write different encoded
+            //    payloads for the exact same LIR body into one shared store with ZERO collision.
+            let mut store: Map<[u8; 32], &[u8], FixedState, SharedAlloc<'static>> =
+                Map::new(MapOpts { hasher: FixedState, alloc: shared, capacity: Some(8) });
+            let put_strict = |map: &mut Map<[u8; 32], &[u8], FixedState, SharedAlloc<'static>>, k: [u8; 32], val: &'static [u8]| -> bool {
+                if let Some(&prev) = map.get(&k) {
+                    return prev == val;
+                }
+                map.insert(k, val);
+                true
+            };
+            assert!(put_strict(&mut store, k1, b"BLZOLT01-binary-v1-payload"));
+            assert!(put_strict(&mut store, k2_b, b"BLZOLT01-binary-v2-builder-payload"));
+            assert!(put_strict(&mut store, k2_d, b"BLZOLT01-binary-v2-driver-payload"));
+            assert!(put_strict(&mut store, k2_v, b"BLZOLT01-binary-v2-version-payload"));
+            // Control: colliding under the SAME key with different bytes is caught immediately.
+            assert!(!put_strict(&mut store, k1, b"BLZOLT01-conflicting-bytes"));
+        });
     }
 }
