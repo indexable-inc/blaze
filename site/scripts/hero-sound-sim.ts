@@ -25,7 +25,7 @@ import { type Cue, Listener, type ViewNow } from '../client/lib/hero/ear';
 import { type M4, type V3, add, chain, clamp, ident, lerp3, mulS, rotZ, smooth, translate } from '../client/lib/hero/math';
 import { ABONE, RB } from '../client/lib/hero/rig';
 import { type Family, type SoundKind, createHeroSound } from '../client/lib/hero/sound';
-import { CLEAR, type Weather } from '../client/lib/hero/sky';
+import { CLEAR, type Strike, type Weather, pourOf } from '../client/lib/hero/sky';
 import { REST, type Input } from '../client/lib/hero/story';
 import { BONE, DESK, FLOOR, FOX, PLACES, ROBOT, SCREEN, TREE } from '../client/lib/hero/world';
 
@@ -50,8 +50,10 @@ function weatherAt(t: number, wet: number, since: number): Weather {
 /**
  * A storm cell for the thunder render (`scene: 'storm'`): a dark storm held the whole minute, strokes coming in far,
  * nearer, near and going away again (second, metres, bearing in radians). `scene: 'rain'` is the same minute as a
- * plain shower with no strokes, to compare the storm's level with.
+ * plain shower with no strokes, to compare the storm's level with; `scene: 'storm-still'` the storm without its
+ * strokes (its beds alone: the thunder is what the storm has over it).
  */
+export type Scene = 'day' | 'storm' | 'storm-still' | 'rain';
 const CELL: [number, number, number][] = [
 	[3, 5200, 0.6],
 	[13, 3900, 1.0],
@@ -62,19 +64,22 @@ const CELL: [number, number, number][] = [
 	[54, 1800, 4.4],
 	[63, 4200, 5.0],
 ];
-function sceneWeather(scene: 'storm' | 'rain', t: number): Weather {
-	const storm = scene === 'storm';
-	const last = storm ? CELL.filter(([at]) => at <= t).pop() : undefined;
+function sceneWeather(scene: Exclude<Scene, 'day'>, t: number): Weather {
+	const storm = scene !== 'rain';
+	const last = scene === 'storm' ? CELL.filter(([at]) => at <= t).pop() : undefined;
 	const since = last ? t - last[0] : 1e6;
 	const w: Weather = { ...CLEAR, kind: 'rain', cloud: 1, rain: storm ? 1 : 0.75, wet: 1, pool: 1, wind: storm ? 1.7 : 1.3, gloom: storm ? 1 : 0.3, flash: since < 0.15 ? 1 : 0, sinceFlash: since };
-	return last ? Object.assign(w, { strike: { at: last[0], bearing: last[2], distance: last[1], strength: 0.9 } }) : w;
+	if (!last) return w;
+	const strike: Strike = { at: last[0], bearing: last[2], distance: last[1], strength: 0.9, strokes: [{ at: 0, k: 1, hold: 0.04 }] };
+	// (After a near one the sky opens, as sky.ts says.)
+	return Object.assign(w, { strike, pour: pourOf(strike, since) });
 }
 
 const at3 = (p: V3) => translate(p[0], p[1], p[2]);
 const bump = (t: number, a: number, b: number) => smooth(a, a + 0.3, t) * (1 - smooth(b - 0.3, b, t));
 
 /** The wide frame's camera (mount.ts `FRAMES.wide`, no pan). */
-function wideView(): ViewNow {
+export function wideView(): ViewNow {
 	const yaw = Math.PI / 4;
 	const pitch = Math.PI / 6;
 	const { right, up } = cameraAxes(yaw, pitch);
@@ -120,12 +125,11 @@ function pose(t: number, input: Input): Frame {
 		bones[bone] = at3([hand[0], hand[1] + RB.fore, hand[2]]);
 	}
 
-	// The fox: hops 20..23 (all four paws up and down), its jaw wide at 58 (a yawn).
+	// The fox: hops 20..23 (all four paws up and down; their landings and its moments are told as instants, FOX_TOLD).
 	const hop = t > 20 && t < 23 ? Math.max(0, Math.sin((t - 20) * Math.PI * 2)) * 0.1 : 0;
 	const fox: V3 = [FOX[0] + (t > 20 && t < 23 ? 0.3 * Math.sin((t - 20) * 1.2) : 0), FLOOR + 0.12 + hop, FOX[2]];
 	bones[BONE.foxBody] = at3(fox);
 	bones[BONE.foxHead] = at3([fox[0] + 0.2, fox[1] + 0.2, fox[2]]);
-	bones[ABONE.foxJaw] = chain(bones[BONE.foxHead], rotZ(-0.75 * bump(t, 57.6, 59.4)));
 	bones[BONE.foxTailTip] = at3([fox[0] - 0.4, fox[1] + 0.2, fox[2]]);
 	for (const [k, bone] of [ABONE.foxLFl, ABONE.foxRFl, ABONE.foxLHl, ABONE.foxRHl].entries()) {
 		bones[bone] = at3([fox[0] + (k < 2 ? 0.2 : -0.2), fox[1] + 0.05, fox[2] + (k % 2 ? 0.07 : -0.07)]);
@@ -177,10 +181,28 @@ function pose(t: number, input: Input): Frame {
 	};
 }
 
+/**
+ * The fox's instants as behave.ts tells them: its paws down as each hop lands (20.5, 21.5, 22.5), the chirp at the
+ * press (22), a sniff about the ground at 26, a shake as the rain ends (52), a yawn at 57.6, and asleep in the dark a breath every 3.6 s from 62.
+ */
+const FOX_TOLD: SimEvent[] = (() => {
+	const at = (t: number) => t + DAY_FROM;
+	const out: SimEvent[] = [];
+	for (const land of [20.5, 21.5, 22.5])
+		for (let k = 0; k < 4; k++) out.push({ kind: 'paw', x: FOX[0] + 0.3 * Math.sin((land - 20) * 1.2), z: FOX[2], time: at(land + 0.03 * k), strength: 0.8 });
+	const fox = (act: Extract<SimEvent, { kind: 'fox' }>['act'], t: number, dur: number) => out.push({ kind: 'fox', act, dur, x: FOX[0], z: FOX[2], time: at(t), strength: 1 });
+	fox('chirp', 22, 0.4);
+	fox('sniff', 26, 2.4);
+	fox('shake', 52, 1.05);
+	fox('yawn', 57.6, 1.9);
+	for (let t = 62; t < 72; t += 1 / 0.28) fox('breath', t, 1 / 0.28);
+	return out.sort((a, b) => a.time - b.time);
+})();
+
 export type SimOut = { L: string; R: string; cues: Record<string, number> };
 
 /** Renders the minute (or `seconds` of it) into an OfflineAudioContext; returns the channels as base64 float32 and the cues heard. */
-export async function renderHero(a: { only: Family[] | null; seed: number; seconds: number; scene?: 'day' | 'storm' | 'rain' }): Promise<SimOut> {
+export async function renderHero(a: { only: Family[] | null; seed: number; seconds: number; scene?: Scene }): Promise<SimOut> {
 	const scene = a.scene ?? 'day';
 	const sr = 48000;
 	const ctx = new OfflineAudioContext(2, Math.round(sr * a.seconds), sr);
@@ -197,7 +219,7 @@ export async function renderHero(a: { only: Family[] | null; seed: number; secon
 		return e;
 	};
 	const ear = new Listener((from, to) => {
-		const out: SimEvent[] = [];
+		const out: SimEvent[] = FOX_TOLD.filter((e) => e.time > from && e.time <= to);
 		for (let k = Math.ceil((from - DAY_FROM) * FPS); k <= Math.min(to - DAY_FROM, lastT + 0.1) * FPS; k++) {
 			const e = keyAt(k);
 			if (e && e.time > from) out.push(e);
@@ -211,7 +233,7 @@ export async function renderHero(a: { only: Family[] | null; seed: number; secon
 	const count: Record<string, number> = {};
 	const send = (c: Cue) => {
 		count[c.kind] = (count[c.kind] ?? 0) + 1;
-		sound.event(c.kind, c.x, c.depth, c.strength, c.to, c.key);
+		sound.event(c.kind, c.x, c.depth, c.strength, c.to, c.key, c.act);
 	};
 	const presses: [number, SoundKind, V3][] = [
 		[12, 'press', SCREEN],

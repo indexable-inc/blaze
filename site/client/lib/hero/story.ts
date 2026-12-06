@@ -109,8 +109,13 @@ export const canStart = (_time?: number, _pressed?: number) => sim.canStart;
 /** What happened in the simulation after second `from`, up to second `to`: footfalls, keys, a yawn, a shake, a splash. */
 export const cues = (from: number, to: number): SimEvent[] => sim.events.filter((e) => e.time > from && e.time <= to);
 
-export function at(time: number, input: Input): Frame {
-	const w = simAt(time, input);
+/** The frame at second `time`: the page's simulation stepped there. */
+export const at = (time: number, input: Input): Frame => frameOf(simAt(time, input), time, input);
+/**
+ * The frame of simulation `w` as it stands, at second `time`. For a script that steps a simulation of its own and
+ * directs it (scripts/hero-fox-sound-render.ts tells the fox to nap); the page goes through `at`.
+ */
+export function frameOf(w: Sim, time: number, input: Input): Frame {
 	const d = w.d;
 	const st = w.story;
 	const inStory = st.phase === 'run';

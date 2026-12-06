@@ -7,9 +7,11 @@
  * 0 at the root to 1 at the tip).
  */
 import { SUN, type PlantDraw } from './engine';
-import { type Rng, type V3, TAU, dot, fbm2, hex, lerp3, noise2, norm, smooth } from './math';
+import { TALL, airSolids } from './flow';
+import { ROPE } from './ivy';
+import { type Rng, type V3, TAU, add, cross, dot, fbm2, hex, lerp3, mulS, noise2, norm, rng, smooth, sub } from './math';
 import { landAt, shelterAt } from './water';
-import { type Crown, type Ivy, C, DRIP_EDGES, FLOOR, KETTLE_SPOUT, MACHINE_AIR, PLACES, POOLS, TREE, grows, heightAt, pathAt, pathMid, slabAt, solidAt } from './world';
+import { type Crown, C, IVY_SEED, type IvyPlan, DRIP_EDGES, FLOOR, KETTLE_SPOUT, MACHINE_AIR, PLACES, POOLS, TREE, grows, heightAt, pathAt, pathMid, slabAt, solidAt } from './world';
 
 function shapes(): { data: number[]; ranges: Record<string, [number, number]> } {
 	const data: number[] = [];
@@ -64,6 +66,17 @@ function shapes(): { data: number[]; ranges: Record<string, [number, number]> } 
 	}
 	// A leaf: a pointed oval, a little folded.
 	put('leaf', [0, 0, 0, 0, 0.36, 0.45, 0.06, 0.6, 0, 1, 0, 1, 0, 0, 0, 0, 0, 1, 0, 1, -0.36, 0.45, 0.06, 0.6]);
+	// An ivy leaf on its petiole: the stalk from the stem (at the origin) to `IVY_PETIOLE`, then a blade of three lobes,
+	// a little folded. (The stalk is as wide as an art pixel at its usual size: thinner, it would flicker as it moves.)
+	{
+		const P = IVY_PETIOLE;
+		const at = (x: number, y: number): number[] => [x, y, 0.07 * Math.abs(x) / 0.42, y];
+		const B = at(0, P), L = at(-0.42, 0.44), NL = at(-0.2, 0.6), T = at(0, 1), NR = at(0.2, 0.6), R = at(0.42, 0.44), C = at(0, 0.52);
+		put('ivy', [...at(-0.06, 0), ...at(0.06, 0), ...at(0.05, P + 0.04), ...at(-0.06, 0), ...at(0.05, P + 0.04), ...at(-0.05, P + 0.04), ...B, ...L, ...C, ...L, ...NL, ...C, ...NL, ...T, ...C, ...C, ...T, ...NR, ...C, ...NR, ...R, ...C, ...R, ...B]);
+	}
+	// A stretch of hanging stem: a ribbon from one of its points (y 0) to the next (y 1), x across it (the shader turns
+	// it to face the eye).
+	put('stalk', [-1, 0, 0, 0, 1, 0, 0, 0, 1, 1, 0, 1, -1, 0, 0, 0, 1, 1, 0, 1, -1, 1, 0, 1]);
 	return { data, ranges };
 }
 
@@ -81,12 +94,16 @@ class Inst {
 
 const GRASS = [hex('#3f7a3f'), hex('#5c9440'), hex('#5c9440'), hex('#82ad45'), hex('#4f8a6c'), hex('#a9c452')];
 const CROWN = [hex('#16302b'), hex('#1f4634'), hex('#2d5e3a'), hex('#2d5e3a'), hex('#3f7a3f'), hex('#5c9440')];
+/** How far along an ivy leaf its blade starts: its petiole is the rest. The shader's `IVY_PETIOLE`. */
+export const IVY_PETIOLE = 0.22;
+/** A hanging strand's young stem. */
+const IVY_STALK = hex('#4d5a2c');
 const IVY = [hex('#1f4634'), hex('#2d5e3a'), hex('#2d5e3a'), hex('#3f7a3f'), hex('#356860'), hex('#5c9440')];
 const SX = Math.SQRT1_2;
 /** Whether ground point (x, z) can be inside any frame the page shows (with room for wide screens). */
 const inView = (x: number, z: number, wide: number) => Math.abs((x - z) * SX - 1.5) < wide && -0.354 * (x + z) > -6.8 && -0.354 * (x + z) < 8.6;
 
-export function buildPlants(r: Rng, crowns: Crown[], ivy: Ivy[], phone: boolean): { verts: Float32Array; inst: Float32Array; draws: PlantDraw[]; drippers: Dripper[] } {
+export function buildPlants(r: Rng, crowns: Crown[], ivy: IvyPlan, phone: boolean): { verts: Float32Array; inst: Float32Array; draws: PlantDraw[]; drippers: Dripper[] } {
 	const sh = shapes();
 	const all: number[] = [];
 	const draws: PlantDraw[] = [];
@@ -238,20 +255,58 @@ export function buildPlants(r: Rng, crowns: Crown[], ivy: Ivy[], phone: boolean)
 	draws[draws.length - 1].hidden = true;
 	flush('leaf', leaves, true, 'crown');
 
-	// Ivy on the machine.
+	// Ivy on the machine (world.ts `ivy`): a leaf at every point of every creeping stem, on its petiole, to either side
+	// of the stem in turn: laid along the surface (its width across the way it points, so it lies flat on a top and
+	// faces out from a wall) and tipped down a wall or a post. And leaf under leaf down every hanging strand, smaller
+	// toward its tip, each riding the point of the stem it is on (ivy.ts moves the strands): a strand's leaves face out
+	// from what it hangs off and droop. The stretches of the strands' stems are drawn too ('stalk').
+	const ir = rng(IVY_SEED + 1);
 	const iv = new Inst();
-	for (const v of ivy) {
-		if (phone && r() < 0.4) continue;
-		const lit = dot(v.n, sun2) * 0.4 + 0.45 + (r() - 0.5) * 0.5;
-		const size = r.in(0.16, 0.27);
-		const yaw = Math.atan2(v.n[0], v.n[2]) + r.s() * 0.6;
-		const pitch = -Math.asin(Math.max(-1, Math.min(1, v.n[1]))) + r.s() * 0.35 + Math.PI * (v.n[1] < 0.5 ? 1 : 0);
-		const key = r() * TAU;
-		const open = iv.push([v.p[0], v.p[1], v.p[2]], size, yaw, pitch, key, 1, IVY[Math.max(0, Math.min(5, Math.floor(lit * 6)))], 0.5);
-		// The heavy leaves that hang before the cabinets' faces and off the catwalk let their drops go where they are seen.
-		if ((key * 0.618) % 1 < 0.19 && v.p[1] > 0.9 && v.p[1] < 2.6 && v.p[0] > -2.4 && v.p[0] < 1.0 && v.p[2] > -1.2 && v.p[2] < -0.7) drippers.push({ p: [v.p[0], v.p[1], v.p[2]], key, open, ivy: true });
+	const lean = (tip: V3): [number, number] => [Math.atan2(tip[0], tip[2]), Math.acos(Math.max(-1, Math.min(1, tip[1])))];
+	const ivyCol = (n: V3) => IVY[Math.max(0, Math.min(5, Math.floor((dot(n, sun2) * 0.4 + 0.45 + (ir() - 0.5) * 0.5) * 6)))];
+	const downAlong = (n: V3): V3 => {
+		const d: V3 = [n[1] * n[0], n[1] * n[1] - 1, n[1] * n[2]];
+		const l = Math.hypot(d[0], d[1], d[2]);
+		return l > 1e-4 ? [d[0] / l, d[1] / l, d[2] / l] : [0, 0, 0];
+	};
+	for (const c of ivy.creepers) {
+		const m = c.pts.length;
+		for (let i = 0; i < m; i++) {
+			if (phone && ir() < 0.4) continue;
+			const p = c.pts[i];
+			const n = c.n[i];
+			const st = norm(sub(c.pts[Math.min(i + 1, m - 1)], c.pts[Math.max(i - 1, 0)]));
+			const side = i % 2 === 0 ? 1 : -1;
+			const steep = 1 - Math.abs(n[1]);
+			const tip = norm(add(add(mulS(downAlong(n), 0.85 * steep), mulS(cross(n, st), side * (0.25 + 0.6 * (1 - steep)))), add(mulS(n, 0.32), mulS(st, 0.1))));
+			const [yaw, pitch] = lean(tip);
+			const key = ir() * TAU;
+			const open = iv.push(p, ir.in(0.16, 0.24), yaw, pitch, key, 1, ivyCol(n), 0.5);
+			// The heavy leaves that hang before the cabinets' faces and off the catwalk let their drops go where they are seen.
+			if ((key * 0.618) % 1 < 0.19 && p[1] > 0.9 && p[1] < 2.6 && p[0] > -2.4 && p[0] < 1.0 && p[2] > -1.2 && p[2] < -0.7) drippers.push({ p, key, open, ivy: true });
+		}
 	}
-	flush('leaf', iv, false, 'ivy');
+	const sl = new Inst();
+	const stalks = new Inst();
+	let node = 0;
+	for (const st of ivy.strands) {
+		const across: V3 = [-st.out[2], 0, st.out[0]];
+		const rest = (d: number): V3 => [st.top[0] + st.out[0] * ROPE.room, st.top[1] - d, st.top[2] + st.out[2] * ROPE.room];
+		for (let k = 0; k < st.segs; k++) stalks.push(rest(((k + 0.5) * st.len) / st.segs), 0.02, 0, 0, ir() * TAU, 4, IVY_STALK, node + k);
+		let side = ir() < 0.5 ? 1 : -1;
+		for (let d = 0.03 + ir() * 0.03; d < st.len - 0.01; d += ir.in(0.045, 0.07)) {
+			side = -side;
+			const u = d / st.len;
+			const at = Math.min(u * st.segs, st.segs - 0.001);
+			const tip = norm(add(add(mulS(st.out, 0.45), mulS(across, side * ir.in(0.2, 0.5))), [0, -0.8, 0]));
+			const [yaw, pitch] = lean(tip);
+			sl.push(rest(d), ir.in(0.15, 0.2) * (1 - 0.45 * u), yaw, pitch, ir() * TAU, 3, ivyCol(st.out), node + at);
+		}
+		node += st.segs + 1;
+	}
+	flush('ivy', iv, false, 'ivy');
+	flush('ivy', sl, false, 'strand');
+	flush('stalk', stalks, false, 'stalk');
 
 	// Leaves from the trees: each lets go from its twig, comes down, lies in the grass or on the slabs for a minute or
 	// two, browning, and crumbles (the shader's `plant`, kind 2): at any moment most of them are lying. Three kinds of
@@ -264,8 +319,13 @@ export function buildPlants(r: Rng, crowns: Crown[], ivy: Ivy[], phone: boolean)
 		[hex('#d07a3a'), hex('#b5502e'), hex('#e0a040')],
 	];
 	for (let i = 0; i < Math.round(350 * k); i++) {
-		const x = -1 + r.s() * 8;
-		const z = r.s() * 6;
+		// (Not over anything solid, with room for the drift as it comes down: it would fall through it.)
+		let x = -1 + r.s() * 8;
+		let z = r.s() * 6;
+		for (let tries = 0; tries < 16 && solidAt(x, z, 0.5); tries++) {
+			x = -1 + r.s() * 8;
+			z = r.s() * 6;
+		}
 		const y = r.in(4.0, 7.5);
 		const key = r() * 10;
 		const sp = (key * 0.37) % 1;
@@ -280,6 +340,25 @@ export function buildPlants(r: Rng, crowns: Crown[], ivy: Ivy[], phone: boolean)
 export type Dripper = { p: V3; key: number; open: number; ivy?: boolean };
 
 /** The cards that stay where they are. */
+/**
+ * How large a butterfly's loop about (x, z) may be (its strength, 1 at most): the shader's loop (carried(), kind 5)
+ * reaches 1.6 m either way across x and 1.4 m along z at 1, and is made smaller until that box keeps `LOOP_CLEAR` from
+ * every tall thing's footprint (each taken as its bounding round). Nothing flying through a tall thing can slide
+ * round it without a jump (flow.ts keepOut): a loop through the post had a butterfly hop 0.2 to 0.4 m a frame.
+ * Refuses a place where the loop would shrink under half: move the butterfly.
+ */
+const LOOP_CLEAR = 0.15;
+function loopRoom(x: number, z: number, tall: readonly { name: string; x: number; z: number; hx: number; hz: number; r?: number }[]): number {
+	let f = 1;
+	for (const s of tall) {
+		const round = s.r ?? Math.hypot(s.hx, s.hz);
+		const gap = (k: number) => Math.hypot(Math.max(0, Math.abs(s.x - x) - 1.6 * k), Math.max(0, Math.abs(s.z - z) - 1.4 * k)) - round;
+		while (f > 0 && gap(f) < LOOP_CLEAR) f -= 0.01;
+		if (f < 0.5) throw new Error(`plants: the butterfly at (${x}, ${z}) has no room to loop: the ${s.name} at (${s.x.toFixed(2)}, ${s.z.toFixed(2)}) stands in it`);
+	}
+	return Math.round(f * 100) / 100;
+}
+
 export function buildCards(r: Rng, crowns: Crown[], drippers: Dripper[]): Float32Array {
 	const out: number[] = [];
 	const card = (p: V3, size: number, kind: number, phase: number, lit: number, w: number, col: V3, strength = 1) => out.push(p[0], p[1], p[2], size, kind, phase, lit, w, col[0], col[1], col[2], strength);
@@ -358,8 +437,10 @@ export function buildCards(r: Rng, crowns: Crown[], drippers: Dripper[]): Float3
 		for (let j = 0; j < 4; j++) card([x + r.s() * 0.15, heightAt(x, z) + 0.04, z + r.s() * 0.15], r.in(0.022, 0.032), 11, r(), 9, 0, r.pick([hex('#c9b48a'), hex('#a8936c')]));
 	}
 	for (let i = 0; i < 14; i++) card([-5.5 + r() * 6, r.in(0.25, 0.6), 1.8 + r() * 3.2], r.in(0.025, 0.035), 6, r(), 9, 0, hex('#f3ecd2'), 0.12);
-	// Butterflies over the flowers, by day.
-	for (const [x, z, col] of [[-3.6, 3.6, '#e9e4f0'], [1.8, 3.4, '#e8d94a'], [-5.5, 0.5, '#8fc0d0'], [0.5, 4.6, '#e9e4f0'], [-1.5, 2.6, '#f6a53a']] as const) card([x, 0.75, z], 0.085, 5, r(), 9, 0, hex(col), 1);
+	// Butterflies over the flowers, by day, each looping about its place, its loop as large as keeps it clear of the
+	// tall things (loopRoom).
+	const tall = airSolids().filter((s) => s.h >= TALL);
+	for (const [x, z, col] of [[-3.6, 3.6, '#e9e4f0'], [1.8, 3.4, '#e8d94a'], [-5.5, 0.5, '#8fc0d0'], [0.5, 4.6, '#e9e4f0'], [-1.5, 2.6, '#f6a53a']] as const) card([x, 0.75, z], 0.085, 5, r(), 9, 0, hex(col), loopRoom(x, z, tall));
 	// Steam from the kettle.
 	for (let i = 0; i < 3; i++) card(KETTLE_SPOUT, 0.12, 2, i / 3, 13, 0, hex('#e9e4f0'));
 	return new Float32Array(out);

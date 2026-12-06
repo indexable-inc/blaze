@@ -203,7 +203,7 @@ try {
 				if (typeof got === 'string') return { err: got as string };
 				return { parts: { ...got.parts, ...(got.shift ? { shift: got.shift } : {}) }, frames: got.frames as string[], png: canvas.toDataURL('image/png').split(',')[1] };
 			},
-			[{ phone, width, height, from, n: Math.round(seconds * fps) + 1, fps, parts: PARTS, weather, zoom: burstZoom, follow, at: lookAt, keep: Number(arg('strip') ?? 0), ink: has('ink'), ...(arg('art') ? { art: Number(arg('art')) } : {}), ...(arg('drift') ? { drift: Number(arg('drift')), still: [0.375, 0.37, 0.465, 0.6] as [number, number, number, number], pan: process.argv.includes('--pan'), resize: process.argv.includes('--resize') } : {}) }] as const,
+			[{ phone, width, height, from, n: Math.round(seconds * fps) + 1, fps, parts: PARTS, weather, zoom: burstZoom, follow, at: lookAt, keep: Number(arg('strip') ?? 0), ink: has('ink'), ...(arg('seed') ? { seed: Number(arg('seed')) } : {}), calm: has('calm'), ...(arg('art') ? { art: Number(arg('art')) } : {}), ...(arg('drift') ? { drift: Number(arg('drift')), still: [0.375, 0.37, 0.465, 0.6] as [number, number, number, number], pan: process.argv.includes('--pan'), resize: process.argv.includes('--resize') } : {}) }] as const,
 		);
 		await ctx.close();
 		if ('err' in res) throw new Error(`burst: ${res.err}; ${errors.join('; ')}`);
@@ -288,8 +288,8 @@ try {
 			const at = (p: number) => Math.round(s[Math.min(s.length - 1, Math.floor(s.length * p))] * 100) / 100;
 			return s.length ? { median: at(0.5), p95: at(0.95), worst: at(1), n: s.length } : null;
 		};
-		// The first frames compile and upload: leave them out.
-		console.log(JSON.stringify({ bench: { phone, canvas: [width, height], dpr, internal: res.internal, gpuMs: q(res.gpu.slice(10)), scriptMs: q(res.cpu.slice(10)) }, errors }));
+		// The first frames compile and upload: leave them out. (ropeFirstMs: the strands settling into the wind on the first frame.)
+		console.log(JSON.stringify({ bench: { phone, canvas: [width, height], dpr, internal: res.internal, gpuMs: q(res.gpu.slice(10)), scriptMs: q(res.cpu.slice(10)), ropeMs: q(res.rope.slice(10)), ropeFirstMs: Math.round(res.rope[0] * 100) / 100 }, errors }));
 	}
 	for (const s of shots) {
 		await mkdir(path.dirname(s.out), { recursive: true });
@@ -316,7 +316,7 @@ try {
 				for (let i = 0; i < bytes.length; i += 0x8000) bin += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
 				return { b64: btoa(bin), ms: performance.now() - t0, prints };
 			},
-			[{ phone: s.phone, time: s.time, width: s.width, height: s.height, zoom: s.zoom ?? (lookAt ? [0, 0, 6] : undefined), follow, at: lookAt, noWalkers: has('no-walkers'), fire: has('fire'), mirror: has('mirror'), ...(arg('hdr') ? { hdr: arg('hdr') } : {}), ...(arg('art') ? { art: Number(arg('art')) } : {}), hover, weather: s.weather ?? weather }, type, s.quality, arg('rehearse') ?? ''] as const,
+			[{ phone: s.phone, time: s.time, width: s.width, height: s.height, zoom: s.zoom ?? (lookAt ? [0, 0, 6] : undefined), follow, at: lookAt, noWalkers: has('no-walkers'), fire: has('fire'), mirror: has('mirror'), ...(arg('hdr') ? { hdr: arg('hdr') } : {}), ...(arg('art') ? { art: Number(arg('art')) } : {}), hover, weather: s.weather ?? weather, ...(arg('seed') ? { seed: Number(arg('seed')) } : {}), calm: has('calm') }, type, s.quality, arg('rehearse') ?? ''] as const,
 		);
 		await ctx.close();
 		if ('err' in data) throw new Error(`${s.out}: ${data.err}; ${errors.join('; ')}`);

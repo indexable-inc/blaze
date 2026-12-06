@@ -276,6 +276,8 @@ pub(super) enum AssemblePayload<'a> {
     Entry {
         entry_bytes: &'a [u8],
     },
+    /// Dead-stripped non-root helper whose call sites were all inlined away during ThinLTO.
+    DeadStripped,
 }
 
 impl AssemblePayload<'_> {
@@ -292,6 +294,7 @@ impl AssemblePayload<'_> {
             }
             AssemblePayload::UnbuiltStub { stub_bytes } => stub_bytes.len(),
             AssemblePayload::Entry { entry_bytes } => entry_bytes.len(),
+            AssemblePayload::DeadStripped => 0,
         }
     }
 }
@@ -553,6 +556,14 @@ pub(super) fn assemble_one_row<'a, 'n>(
     shared: SharedAlloc<'static>,
 ) -> Result<AssembledRow<'a>, AssembleWorkerError> {
     let symbol = input.symbol;
+    if matches!(input.payload, AssemblePayload::DeadStripped) {
+        return Ok(AssembledRow {
+            sym_name: None,
+            func: None,
+            datums: Vec::new_in(shared),
+            touches_tls: false,
+        });
+    }
     let sym_name = if format_symbol && input.kind == RowKind::Instance {
         Some(format_symbol_name_lib_shared(symbol, input.tabled, records, crate_names, lib_paths, shared))
     } else {
@@ -622,6 +633,7 @@ pub(super) fn assemble_one_row<'a, 'n>(
             )?;
             Some((symbol, rec, Tier::Fast))
         }
+        AssemblePayload::DeadStripped => None,
         AssemblePayload::Entry { entry_bytes } => {
             let rec_bytes = statics::entry_record(entry_bytes).map_err(|why| AssembleWorkerError::Decode {
                 symbol: symbol.0,
@@ -918,6 +930,12 @@ pub(super) fn assemble_rows_parallel<'p, 'n>(
         let mut lib_paths: Map<ItemKey, Option<&'p str>, FixedState, Alloc<'_>> =
             Map::new(MapOpts { hasher: FixedState, alloc: heap.alloc(), capacity: Some(row_count / 8) });
         for row in 0..row_count {
+            if inputs_slice
+                .get(row)
+                .is_some_and(|i| matches!(i.payload, AssemblePayload::DeadStripped))
+            {
+                continue;
+            }
             if walk.kind(row) == RowKind::Instance {
                 let symbol = walk.symbol(row);
                 let tabled = walk.tabled(row);
@@ -1083,6 +1101,9 @@ pub(super) fn assemble_rows_serial<'p, 'n>(
             );
         }
         let symbol = input.symbol;
+        if matches!(input.payload, AssemblePayload::DeadStripped) {
+            continue;
+        }
         if input.kind == RowKind::Instance {
             let sym_name = format_symbol_name_fast(
                 symbol,
@@ -1174,6 +1195,7 @@ pub(super) fn assemble_rows_serial<'p, 'n>(
                 }
                 functions.push(RecordFunction { symbol, record: view, tier: Tier::Fast });
             }
+            AssemblePayload::DeadStripped => {}
             AssemblePayload::Entry { entry_bytes } => {
                 let rec_bytes = statics::entry_record(entry_bytes)
                     .map_err(|why| box_err(ExportCliError::Decode { symbol: symbol.0, what: "code entry", shown: owned_fmt(format_args!("{why}"), frame, heap.alloc()) }, heap))?;
@@ -1336,6 +1358,7 @@ pub(super) fn assemble_export_rows<'p, 'n, D: blaze_core::Driver>(
                 AssemblePayload::Entry { entry_bytes }
             }
             RowOutcome::Unkeyed(bytes) => AssemblePayload::Entry { entry_bytes: bytes.as_slice() },
+            RowOutcome::DeadStripped => AssemblePayload::DeadStripped,
             RowOutcome::LirStub { .. } | RowOutcome::LirStubKeyed(_) => {
                 return Err(box_err(
                     ExportCliError::Decode {

@@ -7,7 +7,8 @@
  * left of it in the picture and its +x face the shaded one on the right. `buildWorld` adds the solid parts to the
  * mesh and returns where plants.ts should grow things.
  */
-import { type Rng, type V3, TAU, add, chain, clamp, fbm2, hex, lerp, lerp3, mulS, noise2, norm, rng, rotX, rotY, rotZ, smooth, spline, sub, translate } from './math';
+import { type Collider, ROPE, type Strand, colliderDist, nearest } from './ivy';
+import { type Rng, type V3, TAU, add, chain, clamp, cross, dot, fbm2, hex, lerp, lerp3, mulS, noise2, norm, rng, rotX, rotY, rotZ, smooth, spline, sub, translate } from './math';
 import { SUN } from './engine';
 import { MAT, type Mesh, WHO } from './mesh';
 
@@ -559,8 +560,7 @@ function machine(mb: Mesh, r: Rng) {
 	};
 	pipe([[-1.35, B.y + B.r + 0.3, B.z], [-1.8, B.y + B.r + 0.75, B.z], [-2.6, 3.7, B.z - 0.2], [-3.1, 3.5, -3.9], [-3.1, 3.0, -3.9]], 0.11, C.rust);
 	pipe([[fx0 + 0.3, 3.0, -2.0], [fx0 + 0.3, 3.3, -1.95], [-3.0, 3.32, -1.9], [-2.3, 3.2, -1.95], [-2.1, 2.9, -1.9], [-2.1, 2.6, -1.84]], 0.08, C.ironPale);
-	pipe([[B.x1 + 0.25, 2.6, -2.4], [B.x1 + 0.45, 2.3, -2.3], [B.x1 + 0.5, 1.2, -2.3], [B.x1 + 0.5, 0.5, -2.3], [B.x1 + 0.9, 0.2, -2.1], [B.x1 + 1.5, -0.1, -1.9]], 0.13, C.rustDark);
-	pipe([[B.x1 + 0.3, 1.3, -4.2], [B.x1 + 0.55, 1.2, -4.2], [B.x1 + 0.6, 0.6, -4.1], [B.x1 + 0.6, 0.0, -4.1]], 0.09, C.ironPale, 12);
+	for (const p of LOW_PIPES.slice(1)) pipe(p.pts, p.r, p.col, p.n);
 	// A valve wheel where the front pipe turns.
 	facing(mb, [-2.1, 2.75, -1.72], () => mb.lathe([[0.17, 0], [0.17, 0.04], [0.12, 0.04], [0.12, 0]], 10, { col: C.red }));
 	// A round vent in the plinth's flank that glows when the fire is up.
@@ -643,7 +643,7 @@ function rear(mb: Mesh, pipe: (pts: V3[], rad: number, col: V3, n?: number) => v
 	// The fat pipes: the drum to the boiler's crown; the drum down its front into the ground by the roots; a
 	// riser up the chest's corner.
 	pipe([[-2.3, R.y + R.r - 0.1, R.z + 0.4], [-2.3, R.y + R.r + 0.5, R.z + 1.0], [-2.1, 4.3, -4.0], [-1.9, 3.7, -3.5], [-1.9, 3.3, -3.4]], 0.17, C.rust, 22);
-	pipe([[1.1, R.y + 1.2, R.z + 1.2], [1.25, R.y + 1.3, R.z + 1.75], [1.35, 2.4, -3.55], [1.35, 0.8, -3.5], [1.35, -0.1, -3.5]], 0.15, C.rustDark, 22);
+	pipe(LOW_PIPES[0].pts, LOW_PIPES[0].r, LOW_PIPES[0].col, LOW_PIPES[0].n);
 	pipe([[c0[0] + 0.7, c0[1] + 0.3, c0[2] - 0.45], [c0[0] + 0.7, 4.25, c0[2] - 0.45], [c0[0] + 0.9, 4.45, R.z + 1.2], [c0[0] + 1.0, 4.1, R.z + 0.9]], 0.09, C.ironPale, 16);
 	// The bank the drum's far end is buried in.
 	mb.at(translate(BANK.at[0], BANK.at[1], BANK.at[2]), () => mb.blob(BANK.r, () => 1, { col: hex('#254a33'), mat: MAT.ground, rings: 8, seg: 14, noline: true }));
@@ -992,7 +992,6 @@ function cables(mb: Mesh) {
 
 /** A crown of leaves. `unseen`: one of the wood's crowns above the picture, there only for the shade it throws. */
 export type Crown = { c: V3; r: V3; tone: number; unseen?: boolean };
-export type Ivy = { p: V3; n: V3 };
 
 function tree(mb: Mesh, r: Rng, at: V3, h: number, rad: number, spread: number, n: number, crowns: Crown[]) {
 	const [x, , z] = at;
@@ -1043,133 +1042,313 @@ function wood(mb: Mesh, r: Rng, crowns: Crown[]) {
 }
 
 /**
- * Where ivy grows on the machine: points on its skin with the way each faces.
+ * A stem of ivy creeping over a surface: its points (on the surface, a stem's thickness off it) and the surface's
+ * outward way at each. It does not move; only its leaves do, each on its petiole at one of its points (plants.ts).
+ */
+export type Creeper = { pts: V3[]; n: V3[] };
+/**
+ * Where ivy grows on the machine: stems creeping over its skin, and strands hanging free from its edges (ivy.ts
+ * moves them), with what a strand may not go into (`solids`, `Strand.hit` indexes it).
+ */
+export type IvyPlan = { creepers: Creeper[]; strands: Strand[]; solids: Collider[] };
+/** A creeping stem's half-thickness, and a node's step along it. */
+export const IVY_STEM = 0.012;
+const IVY_STEP = 0.075;
+/** The pipes low by the great drum and the boiler's end, which hanging strands may meet (`machine` draws them). */
+const LOW_PIPES: { pts: V3[]; r: number; col: V3; n: number }[] = [
+	{ pts: [[1.1, REAR.y + 1.2, REAR.z + 1.2], [1.25, REAR.y + 1.3, REAR.z + 1.75], [1.35, 2.4, -3.55], [1.35, 0.8, -3.5], [1.35, -0.1, -3.5]], r: 0.15, col: C.rustDark, n: 22 },
+	{ pts: [[BOILER.x1 + 0.25, 2.6, -2.4], [BOILER.x1 + 0.45, 2.3, -2.3], [BOILER.x1 + 0.5, 1.2, -2.3], [BOILER.x1 + 0.5, 0.5, -2.3], [BOILER.x1 + 0.9, 0.2, -2.1], [BOILER.x1 + 1.5, -0.1, -1.9]], r: 0.13, col: C.rustDark, n: 24 },
+	{ pts: [[BOILER.x1 + 0.3, 1.3, -4.2], [BOILER.x1 + 0.55, 1.2, -4.2], [BOILER.x1 + 0.6, 0.6, -4.1], [BOILER.x1 + 0.6, 0.0, -4.1]], r: 0.09, col: C.ironPale, n: 12 },
+];
+
+/** The machine's solid parts near the ivy, as distances (ivy.ts): what its strands hang over and may swing into. */
+function ivySolids(): Collider[] {
+	const { x0, x1, z0: za, z1: zb, y } = CATWALK;
+	const B = BOILER;
+	const R = REAR;
+	const out: Collider[] = [
+		// The catwalk: its two beams, the slats between, the rail's posts and rails.
+		{ k: 'box', c: [(x0 + x1) / 2, y, zb], h: [(x1 - x0) / 2, 0.05, 0.035] },
+		{ k: 'box', c: [(x0 + x1) / 2, y, za], h: [(x1 - x0) / 2, 0.05, 0.035] },
+		{ k: 'box', c: [(x0 + x1) / 2, y + 0.03, (za + zb) / 2], h: [(x1 - x0) / 2, 0.018, (zb - za) / 2] },
+		...[0, 1, 2, 3, 4].map((k): Collider => ({ k: 'cylY', x: x0 + (k / 4) * (x1 - x0), z: zb, r: 0.03, y0: y, y1: y + 1 })),
+		...[0.55, 1.0].map((h): Collider => ({ k: 'cylX', y: y + h, z: zb, r: 0.028, x0, x1 })),
+		// The cabinets under it.
+		...CABS.map((c): Collider => ({ k: 'box', c: [c.x0 + c.w / 2, FLOOR + c.h / 2, CAB_Z - 0.34], h: [c.w / 2, c.h / 2, 0.36] })),
+		// The boiler (its dished end as far as the dish's middle stands out), the great drum, the plinth.
+		{ k: 'cylX', y: B.y, z: B.z, r: B.r, x0: B.x0, x1: B.x1 + 0.2 },
+		{ k: 'cylX', y: R.y, z: R.z, r: R.r, x0: R.x0, x1: R.x1 },
+		{ k: 'box', c: [(M.x0 + M.x1) / 2, 0.2, (M.z0 + M.z1) / 2], h: [(M.x1 - M.x0) / 2 + 0.15, 0.25, (M.z1 - M.z0) / 2 + 0.15] },
+		{ k: 'box', c: [(FIREBOX.x0 + FIREBOX.x1) / 2, (FIREBOX.y0 + FIREBOX.y1) / 2, (FIREBOX.z0 + FIREBOX.z1) / 2], h: [(FIREBOX.x1 - FIREBOX.x0) / 2, (FIREBOX.y1 - FIREBOX.y0) / 2, (FIREBOX.z1 - FIREBOX.z0) / 2] },
+	];
+	// Pipes and roots, as runs of capsules along the curves they are drawn on.
+	const run = (pts: V3[], r: (t: number) => number, n: number) => {
+		for (let i = 0; i < n; i++) out.push({ k: 'capsule', a: spline(pts, i / n), b: spline(pts, (i + 1) / n), r: r((i + 0.5) / n) });
+	};
+	for (const p of LOW_PIPES) run(p.pts, () => p.r + 0.01, 16);
+	for (const k of ROOTS) run(k.pts, (t) => k.r * (1 - 0.7 * t), 14);
+	return out;
+}
+
+/**
+ * Where ivy grows on the machine, and how. Every leaf is on a stem: stems creep over the machine's skin (`creep`, a
+ * walk over a surface from a seed, turning a little at each step, stopping where it may not go), wind up the
+ * catwalk's posts and along its rails, run along its front beam; and from that beam, the drum's belly and the arch of
+ * the root, strands hang free (ivy.ts swings them).
  *
  * Two rules keep it from reading as an error. A leaf sits on the outer skin of something, or on a strand that hangs
  * free from an edge it is tied to; it is never laid on a wall behind a fitting, where the fitting would slice it. And
  * a trail that comes down a wall stops above the first fitting in its way (`reach`); it does not start again below.
  * Nothing grows over the firebox door: the fire has to read cleanly there.
  */
-function ivy(r: Rng): Ivy[] {
-	const out: Ivy[] = [];
+function ivy(r: Rng): IvyPlan {
 	const B = BOILER;
 	const R = REAR;
+	const creepers: Creeper[] = [];
 	const far = (p: V3, q: V3, d: number) => Math.hypot(p[0] - q[0], p[1] - q[1], p[2] - q[2]) > d;
+	type At = { p: V3; n: V3 };
+	/** v along the surface (the part of it across n), unit; any such way if v is along n. */
+	const along = (v: V3, n: V3): V3 => {
+		const t = sub(v, mulS(n, dot(v, n)));
+		const l = Math.hypot(t[0], t[1], t[2]);
+		return l > 1e-6 ? mulS(t, 1 / l) : norm(cross(n, Math.abs(n[1]) < 0.9 ? [0, 1, 0] : [1, 0, 0]));
+	};
+	/**
+	 * A stem creeping over `skin` (the nearest point of the surface and its outward way) from `at`, setting off along
+	 * `head`, for up to `nodes` points while `ok` holds; drawn toward `pull` (down a wall) as it goes.
+	 */
+	const creep = (skin: (p: V3) => At, at: V3, head: V3, nodes: number, ok: (p: V3, n: V3) => boolean, pull: V3 | null = null, wander = 0.45) => {
+		let { p, n } = skin(at);
+		if (!ok(p, n)) return;
+		let t = along(head, n);
+		const pts: V3[] = [];
+		const ns: V3[] = [];
+		for (let i = 0; i < nodes; i++) {
+			pts.push(add(p, mulS(n, IVY_STEM)));
+			ns.push(n);
+			const a = r.s() * wander;
+			t = add(mulS(t, Math.cos(a)), mulS(cross(n, t), Math.sin(a)));
+			if (pull) t = along(add(t, mulS(pull, 0.45)), n);
+			const q = skin(add(p, mulS(t, IVY_STEP)));
+			if (!ok(q.p, q.n)) break;
+			t = along(sub(q.p, p), q.n);
+			p = q.p;
+			n = q.n;
+		}
+		if (pts.length >= 2) creepers.push({ pts, n: ns });
+	};
+	const cylX = (y0: number, z0: number, rad: number) => (p: V3): At => {
+		const dy = p[1] - y0, dz = p[2] - z0;
+		const l = Math.hypot(dy, dz) || 1;
+		return { p: [p[0], y0 + (dy / l) * rad, z0 + (dz / l) * rad], n: [0, dy / l, dz / l] };
+	};
+	/** The surface of a box (centre, half sizes): over an edge it rounds the corner. */
+	const box = (c: V3, h: V3) => (p: V3): At => {
+		const q: V3 = [Math.max(-h[0], Math.min(h[0], p[0] - c[0])), Math.max(-h[1], Math.min(h[1], p[1] - c[1])), Math.max(-h[2], Math.min(h[2], p[2] - c[2]))];
+		const d = sub(sub(p, c), q);
+		if (Math.hypot(d[0], d[1], d[2]) > 1e-4) return { p: add(c, q), n: norm(d) };
+		// Inside: out through the nearest face.
+		const g = [h[0] - Math.abs(q[0]), h[1] - Math.abs(q[1]), h[2] - Math.abs(q[2])];
+		const ax = g[0] <= g[1] && g[0] <= g[2] ? 0 : g[1] <= g[2] ? 1 : 2;
+		const s = Math.sign(q[ax]) || 1;
+		const pp: V3 = [q[0], q[1], q[2]];
+		pp[ax] = s * h[ax];
+		const n: V3 = [0, 0, 0];
+		n[ax] = s;
+		return { p: add(c, pp), n };
+	};
+	const seed = (n: number) => Math.round(n / 4);
+
 	// Over the boiler's back and crown, thinning toward the lit front; thick at the end the tree holds. Not where
 	// the steam dome stands on it, nor round the foot of the pipes that enter its crown.
-	for (let i = 0; i < 2600; i++) {
+	const boiler = cylX(B.y, B.z, B.r);
+	const onBoiler = (p: V3, n: V3) => p[0] > B.x0 + 0.03 && p[0] < B.x1 + 0.12 && n[1] > -0.37 && far(p, [-1.0, B.y + B.r, B.z], 0.7) && far(p, [-1.9, B.y + B.r, B.z - 0.15], 0.35);
+	for (let i = 0; i < seed(2600); i++) {
 		const x = lerp(B.x0, B.x1 + 0.2, Math.sqrt(r()));
 		const a = Math.PI * (0.5 + r.s() * 0.62);
 		const front = Math.cos(a) < 0 ? 1 : 0;
 		const keep = front ? 0.35 + 0.65 * smooth(-1.6, 0.2, x) - 0.5 * (1 - Math.sin(a)) : 1;
 		if (r() > keep) continue;
-		const n: V3 = [0, Math.sin(a), -Math.cos(a)];
-		const p: V3 = [x, B.y + n[1] * (B.r + 0.06), B.z + n[2] * (B.r + 0.06)];
-		if (!far(p, [-1.0, B.y + B.r, B.z], 0.7) || !far(p, [-1.9, B.y + B.r, B.z - 0.15], 0.35)) continue;
-		out.push({ p, n });
+		creep(boiler, [x, B.y + Math.sin(a), B.z - Math.cos(a)], [r.s(), r.s(), r.s()], 6 + Math.floor(r() * 7), onBoiler);
 	}
 	// Its end, in the tree's hold: on the dished plate itself, round the manhole.
-	for (let i = 0; i < 700; i++) {
+	const dish = (p: V3): At => {
+		const dy = p[1] - B.y, dz = p[2] - B.z;
+		const rho = Math.min(B.r, Math.hypot(dy, dz));
+		const u = rho / B.r;
+		return { p: [B.x1 + 0.33 * (1 - u * u) ** 0.6, p[1], p[2]], n: norm([1, dy / B.r, dz / B.r]) };
+	};
+	for (let i = 0; i < seed(700); i++) {
 		const a = r() * TAU;
 		const rho = B.r * Math.sqrt(r());
 		if (rho < 0.62) continue;
-		const u = rho / B.r;
-		const bulge = 0.33 * (1 - u * u) ** 0.6;
-		out.push({ p: [B.x1 + bulge + 0.06, B.y + Math.sin(a) * rho, B.z + Math.cos(a) * rho], n: norm([1, Math.sin(a) * u, Math.cos(a) * u]) });
+		creep(dish, [0, B.y + Math.sin(a) * rho, B.z + Math.cos(a) * rho], [0, r.s(), r.s()], 6 + Math.floor(r() * 6), (p) => {
+			const rr = Math.hypot(p[1] - B.y, p[2] - B.z);
+			return rr > 0.62 && rr < B.r - 0.03;
+		});
 	}
 	// What stands on the firebox's front wall, as discs in its plane: a trail stops above them.
 	const fittings: [number, number, number][] = [[DOOR[0], DOOR[1], 0.98], ...PLACES.needles.map((g): [number, number, number] => [g[0], g[1], 0.3]), [PLACES.lamps[1][0], PLACES.lamps[1][1], 0.22]];
-	const roofY = 3.0;
+	const roofY = FIREBOX.y1;
 	/** How far down the front wall a trail at `x` may come from the roof's edge. */
 	const reach = (x: number) => {
 		let d = 1.6;
 		for (const [cx, cy, cr] of fittings) if (Math.abs(x - cx) < cr) d = Math.min(d, roofY - (cy + Math.sqrt(cr * cr - (x - cx) ** 2)) - 0.04);
 		return Math.max(0, d);
 	};
-	// The firebox's roof (not under the steam chest or the stack's foot), and trails down the top of its front.
-	for (let i = 0; i < 1500; i++) {
-		const x = r.in(-4.85, -2.3);
-		if (r() < 0.45) {
-			const z = r.in(-4.8, -1.75);
-			if (x > -4.9 && x < -2.9 && z > -4.85 && z < -3.35) continue;
-			if (Math.hypot(x - STACK[0], z - STACK[2]) < 0.86) continue;
-			out.push({ p: [x, roofY + 0.05, z], n: [0, 1, 0] });
-		} else {
-			const tongue = 0.25 + 0.9 * noise2(x * 1.7, 4.2) ** 1.5;
-			const d = r() * r() * Math.min(tongue * 1.3, reach(x));
-			out.push({ p: [x, roofY - d, DOOR[2] + 0.05], n: [0, 0.2, 1] });
-		}
+	// The firebox's roof (not under the steam chest or the stack's foot), and trails over its front edge and down the
+	// top of its front.
+	const fb = box([(FIREBOX.x0 + FIREBOX.x1) / 2, (FIREBOX.y0 + FIREBOX.y1) / 2, (FIREBOX.z0 + FIREBOX.z1) / 2], [(FIREBOX.x1 - FIREBOX.x0) / 2, (FIREBOX.y1 - FIREBOX.y0) / 2, (FIREBOX.z1 - FIREBOX.z0) / 2]);
+	const onRoof = (p: V3) => p[0] > -4.85 && p[0] < -2.32 && p[2] > -4.8 && !(p[0] > -4.9 && p[0] < -2.9 && p[2] > -4.85 && p[2] < -3.35) && Math.hypot(p[0] - STACK[0], p[2] - STACK[2]) >= 0.86;
+	for (let i = 0; i < seed(1500 * 0.45); i++) creep(fb, [r.in(-4.85, -2.3), roofY, r.in(-4.8, -1.75)], [r.s(), 0, r.s()], 6 + Math.floor(r() * 7), (p, n) => n[1] > 0.5 && onRoof(p));
+	for (let i = 0; i < 150; i++) {
+		const x = r.in(-4.8, -2.35);
+		const tongue = 0.25 + 0.9 * noise2(x * 1.7, 4.2) ** 1.5;
+		const deep = Math.min(tongue * 1.3, reach(x)) * (0.35 + 0.65 * r());
+		// (From a little back on the roof, over the edge, down the wall as far as it may.)
+		creep(fb, [x, roofY, FIREBOX.z1 - 0.12], [0, 0, 1], 3 + Math.ceil(deep / IVY_STEP), (p) => onRoof(p) && p[1] > roofY - deep && p[0] < -2.32, [0, -1, 0], 0.25);
 	}
 	// The steam chest's lid.
-	for (let i = 0; i < 420; i++) {
-		const p: V3 = [r.in(-4.75, -3.0), 3.75, r.in(-4.75, -3.45)];
-		if (far(p, [-4.38, 3.75, -4.3], 0.3)) out.push({ p, n: [0, 1, 0] });
-	}
-	// The catwalk: on its deck, and wound along its two rails and their posts.
-	const cw = { x0: -2.28, x1: 0.5, y: 2.45, za: -1.82, zb: -0.92 };
-	for (let i = 0; i < 520; i++) {
+	const lidY = 3.7;
+	for (let i = 0; i < seed(420); i++) creep((p) => ({ p: [p[0], lidY, p[2]], n: [0, 1, 0] }), [r.in(-4.75, -3.0), lidY, r.in(-4.75, -3.45)], [r.s(), 0, r.s()], 5 + Math.floor(r() * 6), (p) => p[0] > -4.75 && p[0] < -3.0 && p[2] > -4.75 && p[2] < -3.45 && far(p, [-4.38, lidY, -4.3], 0.3));
+
+	// The catwalk. Over its deck; up its posts, wound round each, and on along its rails; along the top of its front
+	// beam, which the curtains hang from.
+	const cw = CATWALK;
+	const deckY = cw.y + 0.048;
+	for (let i = 0; i < 26; i++) {
 		const x = r.in(cw.x0, cw.x1);
-		const dense = 0.3 + 0.7 * noise2(x * 1.9, 7.7);
-		if (r() > dense) continue;
-		if (r() < 0.45) out.push({ p: [x, cw.y + 0.07, r.in(cw.za, cw.zb)], n: [0, 1, 0] });
-		else if (r() < 0.75) out.push({ p: [x, cw.y + (r() < 0.5 ? 0.55 : 1.0) + r.s() * 0.03, cw.zb + 0.02], n: [0, 0.5, 0.85] });
-		else {
-			const post = cw.x0 + (Math.round(((x - cw.x0) / (cw.x1 - cw.x0)) * 4) / 4) * (cw.x1 - cw.x0);
-			out.push({ p: [post + r.s() * 0.03, cw.y + r.in(0.05, 1.0), cw.zb + 0.03], n: [0, 0.2, 1] });
+		if (r() > 0.3 + 0.7 * noise2(x * 1.9, 7.7)) continue;
+		creep((p) => ({ p: [p[0], deckY, p[2]], n: [0, 1, 0] }), [x, deckY, r.in(cw.z0, cw.z1)], [r.s(), 0, r.s()], 5 + Math.floor(r() * 6), (p) => p[0] > cw.x0 + 0.03 && p[0] < cw.x1 - 0.03 && p[2] > cw.z0 + 0.04 && p[2] < cw.z1 - 0.04);
+	}
+	const postX = (k: number) => cw.x0 + (k / 4) * (cw.x1 - cw.x0);
+	const coil = (pts: V3[], ns: V3[], c: V3, axis: 0 | 1, rad: number, a0: number, from: number, to: number) => {
+		// A helix round a rod along `axis` (0: x, a rail; 1: y, a post), from `from` to `to` along it, a turn every 0.45 m.
+		const n = Math.max(2, Math.round(Math.abs(to - from) / 0.06));
+		for (let i = 0; i <= n; i++) {
+			const s = from + ((to - from) * i) / n;
+			const a = a0 + (Math.abs(s - from) / 0.45) * TAU;
+			const o: V3 = axis === 1 ? [Math.cos(a), 0, Math.sin(a)] : [0, Math.cos(a), Math.sin(a)];
+			const p: V3 = axis === 1 ? [c[0] + o[0] * rad, s, c[2] + o[2] * rad] : [s, c[1] + o[1] * rad, c[2] + o[2] * rad];
+			pts.push(p);
+			ns.push(o);
+		}
+		return a0 + (Math.abs(to - from) / 0.45) * TAU;
+	};
+	for (let k = 0; k <= 4; k++) {
+		const climbers = 1 + (noise2(k * 3.1, 2.2) > 0.45 ? 1 : 0);
+		for (let c = 0; c < climbers; c++) {
+			const pts: V3[] = [];
+			const ns: V3[] = [];
+			const up = r() < 0.6 ? 1.0 : 0.55;
+			let a = coil(pts, ns, [postX(k), 0, cw.z1], 1, 0.03 + IVY_STEM, r() * TAU, cw.y + 0.05, cw.y + up - 0.03);
+			// On along the rail it reached, one way or the other, for a stretch.
+			const way = k === 0 ? 1 : k === 4 ? -1 : r() < 0.5 ? -1 : 1;
+			const go = r.in(0.25, 0.8);
+			const x0 = postX(k) + way * 0.04;
+			a = coil(pts, ns, [0, cw.y + up, cw.z1], 0, 0.028 + IVY_STEM, a, x0, Math.max(cw.x0 + 0.02, Math.min(cw.x1 - 0.02, x0 + way * go)));
+			creepers.push({ pts, n: ns });
 		}
 	}
+	// Along the front beam's top, in runs; a strand hangs over its front edge from every so often.
+	const beamTop = cw.y + 0.05 + IVY_STEM;
+	const runs: [number, number][] = [];
+	for (let x = cw.x0 + 0.02; x < cw.x1 - 0.1; ) {
+		const l = r.in(0.35, 0.9);
+		const e = Math.min(cw.x1 - 0.02, x + l);
+		if (noise2(x * 2.1, 9) > 0.25) {
+			const pts: V3[] = [];
+			const ns: V3[] = [];
+			for (let s = x; s <= e; s += IVY_STEP) {
+				pts.push([s, beamTop, cw.z1 + 0.012 + 0.012 * Math.sin(s * 23)]);
+				ns.push([0, 1, 0]);
+			}
+			if (pts.length >= 2) {
+				creepers.push({ pts, n: ns });
+				runs.push([x, e]);
+			}
+		}
+		x = e + r.in(0.05, 0.3);
+	}
 	// The stack: round its foot and climbing it, on its own skin.
-	for (let i = 0; i < 420; i++) {
+	const stackR = (h: number) => lerp(0.56, 0.5, clamp((h - 0.26) / 0.94));
+	const stack = (p: V3): At => {
+		const dx = p[0] - STACK[0], dz = p[2] - STACK[2];
+		const l = Math.hypot(dx, dz) || 1;
+		const rad = stackR(p[1] - STACK[1]);
+		return { p: [STACK[0] + (dx / l) * rad, p[1], STACK[2] + (dz / l) * rad], n: [dx / l, 0, dz / l] };
+	};
+	for (let i = 0; i < seed(420); i++) {
 		const a = r() * TAU;
-		const h = 0.3 + r() * r() * 1.3;
-		const rad = lerp(0.56, 0.5, clamp((h - 0.26) / 0.94)) + 0.05;
-		out.push({ p: [STACK[0] + Math.cos(a) * rad, STACK[1] + h, STACK[2] + Math.sin(a) * rad], n: [Math.cos(a), 0.3, Math.sin(a)] });
+		creep(stack, [STACK[0] + Math.cos(a), STACK[1] + 0.3 + r() * 0.3, STACK[2] + Math.sin(a)], [r.s() * 0.5, 1, 0], 4 + Math.floor(r() * 10), (p) => p[1] > STACK[1] + 0.28 && p[1] < STACK[1] + 1.6, [0, 1, 0], 0.5);
 	}
 	// The great drum behind: its crown and front thick with it, thicker toward the bank. Not where its vents and
 	// its gauge board stand.
 	const vents: V3[] = [-3.4, -1.3, 0.7].map((x): V3 => [x, R.y + R.r, R.z - 0.1]);
-	for (let i = 0; i < 5200; i++) {
+	const drum = cylX(R.y, R.z, R.r);
+	const onDrum = (p: V3, n: V3) => p[0] > R.x0 + 0.03 && p[0] < R.x1 + 0.25 && n[1] > -0.33 && !vents.some((v) => !far(p, v, 0.5)) && far(p, [0.05, R.y + R.r - 0.2, R.z + 1.15], 0.75) && far(p, [-2.3, R.y + R.r, R.z + 0.4], 0.4);
+	for (let i = 0; i < seed(5200); i++) {
 		const x = lerp(R.x0, R.x1 + 0.3, r() ** 0.6);
 		const a = Math.PI * (0.5 + r.s() * 0.6);
 		const keep = 0.04 + 0.9 * smooth(-2.6, 1.6, x) + 0.5 * smooth(0.45, 0.8, noise2(x * 0.9, a * 2.2));
 		if (r() > keep) continue;
-		const n: V3 = [0, Math.sin(a), -Math.cos(a)];
-		const p: V3 = [x, R.y + n[1] * (R.r + 0.07), R.z + n[2] * (R.r + 0.07)];
-		if (vents.some((v) => !far(p, v, 0.5)) || !far(p, [0.05, R.y + R.r - 0.2, R.z + 1.15], 0.75) || !far(p, [-2.3, R.y + R.r, R.z + 0.4], 0.4)) continue;
-		out.push({ p, n });
+		creep(drum, [x, R.y + Math.sin(a), R.z - Math.cos(a)], [r.s(), r.s(), r.s()], 6 + Math.floor(r() * 7), onDrum);
 	}
 	// The bank its end is buried in.
-	for (let i = 0; i < 2600; i++) {
+	const bank = (p: V3): At => {
+		const q: V3 = [(p[0] - BANK.at[0]) / BANK.r[0], (p[1] - BANK.at[1]) / BANK.r[1], (p[2] - BANK.at[2]) / BANK.r[2]];
+		const u = norm(q);
+		return { p: [BANK.at[0] + u[0] * BANK.r[0], BANK.at[1] + u[1] * BANK.r[1], BANK.at[2] + u[2] * BANK.r[2]], n: norm([u[0] / BANK.r[0], u[1] / BANK.r[1], u[2] / BANK.r[2]]) };
+	};
+	for (let i = 0; i < seed(2600); i++) {
 		const a = r() * TAU;
 		const e = r.in(0.15, 1.0) ** 0.7;
-		const n: V3 = norm([Math.cos(a) * Math.cos(e), Math.sin(e), Math.sin(a) * Math.cos(e)]);
-		if (n[0] + n[2] < -0.9) continue;
-		out.push({ p: [BANK.at[0] + n[0] * (BANK.r[0] + 0.06), BANK.at[1] + n[1] * (BANK.r[1] + 0.06), BANK.at[2] + n[2] * (BANK.r[2] + 0.06)], n });
+		const d: V3 = [Math.cos(a) * Math.cos(e), Math.sin(e), Math.sin(a) * Math.cos(e)];
+		creep(bank, add(BANK.at, [d[0] * BANK.r[0], d[1] * BANK.r[1], d[2] * BANK.r[2]]), [r.s(), r.s(), r.s()], 6 + Math.floor(r() * 7), (p, n) => n[1] > Math.sin(0.15 ** 0.7) * 0.8 && n[0] + n[2] >= -0.9);
 	}
-	// Curtains: strands that hang free from an edge they are tied to, leaf under leaf from the very top: the
-	// catwalk's front edge (short, so the cabinets' faces show), the drum's belly, the arch of the root.
-	const strand = (top: V3, len: number, n: V3) => {
-		for (let d = 0; d < len; d += 0.085) out.push({ p: [top[0] + r.s() * 0.04, top[1] - d, top[2] + r.s() * 0.03], n });
+	// The plinth's front edge, either side of the cables' socket.
+	const plinth = box([(M.x0 + M.x1) / 2, 0.2, (M.z0 + M.z1) / 2], [(M.x1 - M.x0) / 2 + 0.15, 0.25, (M.z1 - M.z0) / 2 + 0.15]);
+	for (let i = 0; i < 40; i++) {
+		const x = r.in(M.x0, M.x1);
+		if (Math.abs(x + 2.7) < 0.45) continue;
+		creep(plinth, [x, 0.45, M.z1 + 0.15], [r() < 0.5 ? -1 : 1, 0, 0], 5 + Math.floor(r() * 6), (p) => p[1] > 0.32 && p[0] > M.x0 && p[0] < M.x1 && Math.abs(p[0] + 2.7) > 0.4, null, 0.35);
+	}
+
+	// Strands that hang free from an edge they are tied to, leaf under leaf from the very top: the catwalk's front
+	// beam (short, so the cabinets' faces show), the drum's belly, the arch of the root. Each with what it can reach.
+	const solids = ivySolids();
+	const strands: Strand[] = [];
+	const hang = (top: V3, len: number, out: V3) => {
+		const segs = Math.max(3, Math.min(16, Math.round(len / 0.07)));
+		const ground = slabAt(top[0], top[2]) ? FLOOR : heightAt(top[0], top[2]);
+		const all = [...solids, { k: 'floor', y: ground } as Collider];
+		const hit: number[] = [];
+		const rest = (i: number): V3 => [top[0] + out[0] * ROPE.room, top[1] - (len * i) / segs, top[2] + out[2] * ROPE.room];
+		// (What it can reach: all within its length of its top. Swinging, it stays inside that ball.)
+		for (let c = 0; c < all.length; c++) if (colliderDist(all[c], ...top) < len + ROPE.room + 0.02) hit.push(c);
+		// Not one whose stem would hang through something as it rests.
+		for (let i = 1; i <= segs; i++) if (nearest(all, hit, ...rest(i)) < ROPE.room * 0.6) return;
+		// (Its ground joins the list where it can reach it: at the index it was given.)
+		if (hit.includes(solids.length)) solids.push(all[solids.length]);
+		strands.push({ top, len, segs, out, hit });
 	};
-	for (let i = 0; i < 26; i++) {
-		const x = r.in(cw.x0, cw.x1);
-		strand([x, cw.y - 0.04, cw.zb + 0.05], Math.min(0.5, 0.1 + 0.7 * noise2(x * 2.1, 9) ** 2 * r.in(0.5, 1)), [0, 0.2, 1]);
+	for (const [a, b] of runs) {
+		for (let x = a + 0.04; x < b - 0.02; x += r.in(0.07, 0.16)) {
+			const len = Math.min(0.6, 0.12 + 0.75 * noise2(x * 2.1, 9) ** 2 * r.in(0.5, 1));
+			hang([x, cw.y + 0.05 + IVY_STEM, cw.z1 + 0.035], len, [0, 0, 1]);
+		}
 	}
-	for (let i = 0; i < 70; i++) {
-		const x = r.in(R.x0 + 0.5, R.x1);
-		strand([x, R.y + 0.15, R.z + R.r + 0.06], (0.4 + 1.5 * noise2(x * 1.4, 2) ** 1.5) * smooth(-5, 0, x), [0, 0.2, 1]);
+	// (The drum's belly shows only past the boiler's end: further left the boiler and the firebox stand before it.)
+	for (let i = 0; i < 40; i++) {
+		const x = r.in(BOILER.x1 + 0.25, R.x1);
+		hang([x, R.y + 0.15, R.z + Math.sqrt(R.r * R.r - 0.15 * 0.15) + IVY_STEM], 0.35 + 1.4 * noise2(x * 1.4, 2) ** 1.5, [0, 0, 1]);
 	}
 	for (let i = 0; i < 26; i++) {
 		const u = r.in(0.3, 0.95);
 		const p = spline(ROOTS[0].pts, u);
-		strand([p[0], p[1] - ROOTS[0].r * (1 - 0.7 * u) + 0.02, p[2] + 0.06], r.in(0.3, 1.1), [0.3, 0.2, 0.9]);
+		hang([p[0], p[1] - ROOTS[0].r * (1 - 0.7 * u) - IVY_STEM, p[2]], r.in(0.3, 1.1), norm([0.3, 0, 0.9]));
 	}
-	// The plinth's front edge, either side of the cables' socket.
-	for (let i = 0; i < 300; i++) {
-		const x = r.in(M.x0, M.x1);
-		if (Math.abs(x + 2.7) > 0.4) out.push({ p: [x, 0.47, M.z1 + 0.16], n: [0, 0.5, 1] });
-	}
-	return out;
+	return { creepers, strands, solids };
 }
 
 /** Circles nothing grows in: under the things that stand on the ground off the slabs. */
@@ -1202,7 +1381,9 @@ export function printTake(x: number, z: number): number {
 	return p > 0.35 ? p : 0;
 }
 
-export function buildWorld(mb: Mesh, r: Rng): { crowns: Crown[]; ivy: Ivy[] } {
+/** The ivy's own seed: what else is laid does not move a stem of it. */
+export const IVY_SEED = 120577;
+export function buildWorld(mb: Mesh, r: Rng): { crowns: Crown[]; ivy: IvyPlan } {
 	const crowns: Crown[] = [];
 	land(mb);
 	slabs(mb, r);
@@ -1212,5 +1393,8 @@ export function buildWorld(mb: Mesh, r: Rng): { crowns: Crown[]; ivy: Ivy[] } {
 	props(mb, r);
 	cables(mb);
 	wood(mb, r, crowns);
-	return { crowns, ivy: ivy(r) };
+	// The ivy's creeping stems are part of the machine (they never move); its leaves and hanging strands are plants.ts's.
+	const plan = ivy(rng(IVY_SEED));
+	for (const c of plan.creepers) mb.tube(c.pts, IVY_STEM, 3, { col: C.bark, mat: MAT.wood, thin: true, noline: true });
+	return { crowns, ivy: plan };
 }

@@ -23,9 +23,8 @@
 import { join } from 'node:path';
 import type { RainResult, RainRun, Sky } from '../client/lib/hero/probe';
 import { SPELL, weatherAt } from '../client/lib/hero/sky';
-import { inChrome } from './hero-chrome';
+import { clientDir, inChrome } from './hero-chrome';
 
-const site = join(import.meta.dir, '..');
 const plant = process.argv.includes('--plant');
 const quick = process.argv.includes('--quick');
 const t0 = performance.now();
@@ -54,8 +53,8 @@ windows.push({ name: 'held switches', sky: { seed: 1, held: [[H, 'clear'], [H + 
 const runs: (RainRun & { name: string })[] = [];
 for (const w of windows) for (const fps of quick ? [60] : [30, 60, 120]) runs.push({ ...w, fps, plant });
 
-const entry = `import '${join(site, 'client/lib/hero/engine.ts')}';
-import { rainProbe } from '${join(site, 'client/lib/hero/probe.ts')}';
+const entry = `import '${join(clientDir(), 'lib/hero/engine.ts')}';
+import { rainProbe } from '${join(clientDir(), 'lib/hero/probe.ts')}';
 window.__run = (run) => rainProbe(run);`;
 
 let bad = 0;

@@ -57,6 +57,8 @@ export function buildModel(phone: boolean): Model {
 		fire: PLACES.door,
 		mirror: !phone,
 		drippers: plants.drippers,
+		strands: ivy.strands,
+		ivySolids: ivy.solids,
 		water: FLOOR,
 		// The hollows that hold water now, each by the corners of its box; and the whole pad once the stone is wet.
 		mirrored: (pool, wet) => {

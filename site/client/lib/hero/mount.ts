@@ -13,19 +13,19 @@
  *
  * `still` and `bench` are for scripts/hero-shot.ts: one frame at a given time and size, and the frame time.
  */
-import { type Frame, type Hdr, type View, cameraAxes, Engine } from './engine';
+import { type Frame, type Hdr, type Peak, type View, cameraAxes, Engine } from './engine';
 import { type V3, add, clamp, mulS } from './math';
 import { heroEar } from './ear';
 import { WHO, type Who } from './mesh';
 import { buildModel } from './scene';
-import { type Env, type Spell, CLOUD_PACE, ambient, envAt, weatherAt } from './sky';
+import { type Env, type Spell, CLOUD_PACE, FLASH_CAP, ambient, envAt, weatherAt } from './sky';
 import { type Input, CLICKS, REST, STILL_TIME, at, canStart, holdFire } from './story';
 import { inWater, leafDump } from './water';
 import { DAY_DIAL, DESK, FLOOR, FOX, PLACES, ROBOT } from './world';
 
-const YAW = Math.PI / 4;
+export const YAW = Math.PI / 4;
 /** 30 degrees down: lines along the ground's axes climb one pixel for every two across. */
-const PITCH = Math.PI / 6;
+export const PITCH = Math.PI / 6;
 /** Steps a second for everything on bones. */
 const FPS = 12;
 
@@ -290,11 +290,14 @@ export function mount(figure: HTMLElement): Handle {
 		// `?hero-weather=rain|drizzle|storm|clearing|fog|clear` holds one weather; `?hero-seed=7` picks the seed.
 		// `?hero-fire=1` keeps the firebox lit at any hour (`?hero-weather=rain&hero-t=44&hero-fire=1`: the fire in the water).
 		// `?hero-age=30` says the visit is already that many seconds old (a seed's first shower starts at 36).
+		// Under prefers-reduced-motion (or `?hero-calm=1`) lightning never flashes: the scene only darkens a little, and
+		// the thunder is still heard (sky.ts `Spell.calm`). It is read once: a storm does not change its look mid-visit.
 		const held = asked.get('hero-weather');
 		const spell: Spell = {
 			seed: Number(asked.get('hero-seed')) || Math.floor(Math.random() * 1e6),
 			origin: clock - (Number(asked.get('hero-age')) || 0),
 			...(held === 'rain' || held === 'drizzle' || held === 'storm' || held === 'clearing' || held === 'fog' || held === 'clear' ? { force: held } : {}),
+			calm: asked.get('hero-calm') === '1' || matchMedia('(prefers-reduced-motion: reduce)').matches,
 		};
 		holdFire(asked.get('hero-fire') === '1');
 		let cloudTravel = clock * CLOUD_PACE;
@@ -436,7 +439,7 @@ export function mount(figure: HTMLElement): Handle {
  * 'visit' for the weather of a visit that began at second 0 (seed 1): its showers come and go, for looking at a change.
  */
 export type Held = Spell['force'] | 'visit';
-const spellOf = (w: Held): Spell => ({ seed: 1, origin: 0, force: w === 'visit' ? undefined : (w ?? 'clear') });
+const spellOf = (w: Held, o: { seed?: number; calm?: boolean } = {}): Spell => ({ seed: o.seed ?? 1, origin: 0, force: w === 'visit' ? undefined : (w ?? 'clear'), calm: !!o.calm });
 export type StillOpts = {
 	phone: boolean;
 	/** The second of the loop; `STILL_TIME` when left out. */
@@ -468,6 +471,12 @@ export type StillOpts = {
 	plantSel?: boolean;
 	/** Hold this weather (sky.ts `Spell.force`); fair when left out. */
 	weather?: Held;
+	/** The weather's seed (sky.ts `Spell.seed`): 1 when left out. */
+	seed?: number;
+	/** Reduced motion's weather (sky.ts `Spell.calm`): no flash, no bolt. */
+	calm?: boolean;
+	/** Read the frame back as it went to the canvas (engine.ts `Engine.grabNext`); `stillShown().peak` gives it. */
+	peak?: boolean;
 };
 
 /** The picture's rectangle for a still or a burst: the whole frame, or `zoom`'s closer look (on `follow` or `at` where they are at second `t`). */
@@ -477,7 +486,7 @@ function rectOf(o: StillOpts, name: FrameName, t: number): ReturnType<typeof ful
 	let [u, v, k] = o.zoom;
 	if (o.follow || o.at) {
 		// Where that one is in the whole frame: the story is stepped to the second first, which places it.
-		at(Math.round(t * FPS) / FPS, { ...REST, weather: weatherAt(t, spellOf(o.weather)) });
+		at(Math.round(t * FPS) / FPS, { ...REST, weather: weatherAt(t, spellOf(o.weather, o)) });
 		const art = o.art ?? Math.max(1, Math.round((FRAMES[name].art * o.width) / FRAMES[name].w));
 		const whole = viewFor(name, o.width, o.height, rect, art, art, [0, 0]);
 		const { right, up } = cameraAxes(whole.yaw, whole.pitch);
@@ -507,7 +516,7 @@ export async function still(canvas: HTMLCanvasElement, o: StillOpts): Promise<st
 	const t = o.time ?? STILL_TIME;
 	holdFire(!!o.fire);
 	// (The two who live here are told the weather too: in a still of rain they have gone for shelter.)
-	const weather = weatherAt(t, spellOf(o.weather));
+	const weather = weatherAt(t, spellOf(o.weather, o));
 	const f = at(Math.round(t * FPS) / FPS, { ...REST, weather });
 	f.time = t;
 	ambient(f, t, weather);
@@ -522,9 +531,10 @@ export async function still(canvas: HTMLCanvasElement, o: StillOpts): Promise<st
 	if (o.hover) env.hover = WHO[o.hover];
 	engine.plantSel = !!o.plantSel;
 	const picked = o.pick ? engine.pick(o.pick[0], o.pick[1]) : null;
+	engine.grabNext = !!o.peak;
 	engine.render(view, f, env, view.internal);
 	stillEngine = engine;
-	shown = { engine, view, picked };
+	shown = { engine, view, picked, peak: engine.peak };
 	// (The footprints this frame holds that have not faded (twenty seconds), for scripts/hero-shot.ts --prints.)
 	printsShown = [];
 	const p = f.prints;
@@ -538,9 +548,10 @@ let printsShown: { who: 'robot' | 'fox'; x: number; z: number; age: number }[] =
 /** After `still`: the footprints on its ground younger than twenty seconds, newest first (where to look for them). */
 export const stillPrints = () => printsShown;
 let stillEngine: Engine | null = null;
-let shown: { engine: Engine; view: View; picked: Promise<number> | null } | null = null;
-/** After `still`: its engine (to read its targets), its view (where an art pixel lands) and its `pick`'s answer. For the checks. */
-export function stillShown(): { engine: Engine; view: View; picked: Promise<number> | null } | null {
+type Shown = { engine: Engine; view: View; picked: Promise<number> | null; peak: Promise<Peak> | null };
+let shown: Shown | null = null;
+/** After `still`: its engine (to read its targets), its view (where an art pixel lands), its `pick`'s answer and its `peak`'s read. For the checks. */
+export function stillShown(): Shown | null {
 	return shown;
 }
 /** After `still`: waits for the GPU, then frees it. */
@@ -566,6 +577,8 @@ export type BurstPart = {
 	 */
 	ink?: number[];
 	inkFlicker?: number[];
+	/** With `rel`: the mean relative luminance (WCAG 2, 0..1), for the flash check (scripts/hero-flash-check.ts). */
+	rel?: number[];
 };
 /**
  * Draws `n` frames `1 / fps` apart from second `from`, as the page would in a row, and counts what changes from frame
@@ -576,13 +589,16 @@ export type BurstPart = {
  */
 export async function burst(
 	canvas: HTMLCanvasElement,
-	o: StillOpts & { from: number; n: number; fps: number; parts: Record<string, [number, number, number, number]>; drift?: number; still?: [number, number, number, number]; pan?: boolean; resize?: boolean; keep?: number; ink?: boolean },
+	o: StillOpts & { from: number; n: number; fps: number; parts: Record<string, [number, number, number, number]>; drift?: number; still?: [number, number, number, number]; pan?: boolean; resize?: boolean; keep?: number; ink?: boolean; rel?: boolean; plant?: boolean },
 ): Promise<string | { parts: Record<string, BurstPart>; shift?: BurstPart & { moved: [number, number][]; resizedAt?: number }; frames: string[] }> {
 	const gl = document.createElement('canvas');
 	gl.width = o.width;
 	gl.height = o.height;
 	const engine = await Engine.create(gl, buildModel(o.phone));
 	if (typeof engine === 'string') return engine;
+	// (`plant`, for scripts/hero-flash-check.ts: lightning without its safety cap, every return stroke a real flash has.)
+	const cap = { ...FLASH_CAP };
+	if (o.plant) Object.assign(FLASH_CAP, { perSecond: Number.POSITIVE_INFINITY, mostly: Number.POSITIVE_INFINITY });
 	const name: FrameName = o.phone ? 'phone' : 'wide';
 	const art = o.art ?? Math.max(1, Math.round((FRAMES[name].art * o.width) / FRAMES[name].w));
 	const rect = rectOf(o, name, o.from);
@@ -603,7 +619,9 @@ export async function burst(
 	let b: Uint32Array | null = null;
 	const heat = new Uint16Array(px);
 	const out: Record<string, BurstPart> = {};
-	for (const k of Object.keys(o.parts)) out[k] = { changed: [], flips: [], lum: [], ...(o.ink ? { ink: [], inkFlicker: [] } : {}) };
+	for (const k of Object.keys(o.parts)) out[k] = { changed: [], flips: [], lum: [], ...(o.ink ? { ink: [], inkFlicker: [] } : {}), ...(o.rel ? { rel: [] } : {}) };
+	// (`rel`: each part's mean relative luminance, WCAG's, from the canvas's sRGB: a table of the 256 levels.)
+	const lin = new Float32Array(256).map((_, v) => (v / 255 <= 0.04045 ? v / 255 / 12.92 : ((v / 255 + 0.055) / 1.055) ** 2.4));
 	// (`ink`: each frame drawn again without its lines; the last three of both, to tell the lines' flicker.)
 	const bare: Uint32Array[] = [];
 	const inked: Uint8Array[] = [];
@@ -615,12 +633,12 @@ export async function burst(
 		const s = Math.floor(t * FPS + 1e-6);
 		if (s !== step || !f) {
 			step = s;
-			f = at(s / FPS, { ...REST, weather: weatherAt(s / FPS, spellOf(o.weather)) });
+			f = at(s / FPS, { ...REST, weather: weatherAt(s / FPS, spellOf(o.weather, o)) });
 			calm.aim(f);
 		}
 		calm.ease(f, 1 / o.fps);
 		f.time = t;
-		const weather = weatherAt(t, spellOf(o.weather));
+		const weather = weatherAt(t, spellOf(o.weather, o));
 		ambient(f, t, weather);
 		wade(f, t, weather.pool);
 		// `pan`: the pointer goes to one corner of the picture, then the far one, then leaves, eased as the page eases
@@ -676,6 +694,7 @@ export async function burst(
 			let changed = 0;
 			let flips = 0;
 			let lum = 0;
+			let rel = 0;
 			let count = 0;
 			for (let y = Math.floor(tp * o.height); y < Math.floor(bt * o.height); y++) {
 				for (let x = Math.floor(l * o.width); x < Math.floor(r * o.width); x++) {
@@ -683,6 +702,7 @@ export async function burst(
 					const v = cur[j];
 					count++;
 					lum += ((v & 255) * 3 + ((v >> 8) & 255) * 6 + ((v >> 16) & 255)) / 10;
+					if (o.rel) rel += 0.2126 * lin[v & 255] + 0.7152 * lin[(v >> 8) & 255] + 0.0722 * lin[(v >> 16) & 255];
 					if (b && v !== b[j]) {
 						changed++;
 						if (a && v === a[j]) flips++;
@@ -707,6 +727,7 @@ export async function burst(
 			if (b) out[k].changed.push(Math.round((changed / count) * 10000) / 10);
 			if (a) out[k].flips.push(Math.round((flips / count) * 10000) / 10);
 			out[k].lum.push(Math.round((lum / count) * 100) / 100);
+			if (o.rel) out[k].rel!.push(Math.round((rel / count) * 1e5) / 1e5);
 		}
 		if (a && b) for (let j = 0; j < px; j++) if (cur[j] !== b[j] && cur[j] === a[j]) heat[j]++;
 		a = b;
@@ -714,6 +735,7 @@ export async function burst(
 		await engine.done();
 	}
 	engine.destroy();
+	Object.assign(FLASH_CAP, cap);
 	const img = c2.createImageData(o.width, o.height);
 	for (let j = 0; j < px; j++) {
 		const v = Math.min(255, Math.round((heat[j] / Math.max(1, o.n - 2)) * 2 * 255));
@@ -727,7 +749,7 @@ export async function burst(
 }
 
 /** Draws `frames` frames as the page would (canvas of `width` x `height` device pixels at `dpr`), and gives the GPU time of each in ms. */
-export async function bench(canvas: HTMLCanvasElement, o: { phone: boolean; width: number; height: number; dpr: number; frames: number; weather?: Held }): Promise<{ gpu: number[]; cpu: number[]; internal: [number, number] } | string> {
+export async function bench(canvas: HTMLCanvasElement, o: { phone: boolean; width: number; height: number; dpr: number; frames: number; weather?: Held }): Promise<{ gpu: number[]; cpu: number[]; rope: number[]; internal: [number, number] } | string> {
 	canvas.width = o.width;
 	canvas.height = o.height;
 	const engine = await Engine.create(canvas, buildModel(o.phone), true);
@@ -741,6 +763,7 @@ export async function bench(canvas: HTMLCanvasElement, o: { phone: boolean; widt
 	const artPx = artPxFor(o.dpr, o.phone);
 	const view = viewFor(name, cw, ch, rect, artPx / o.dpr, artPx, [0, 0]);
 	const cpu: number[] = [];
+	const rope: number[] = [];
 	for (let i = 0; i < o.frames; i++) {
 		const t0 = performance.now();
 		const t = STILL_TIME - 3 + i / 60;
@@ -750,13 +773,14 @@ export async function bench(canvas: HTMLCanvasElement, o: { phone: boolean; widt
 		wade(f, t, weather.pool);
 		engine.render(view, f, envAt(t, weather), view.internal);
 		cpu.push(performance.now() - t0);
+		rope.push(engine.ropeMs);
 		await engine.done();
 		await new Promise((r) => requestAnimationFrame(r));
 	}
 	await new Promise((r) => setTimeout(r, 100));
 	const gpu = engine.gpuMs.slice();
 	engine.destroy();
-	return { gpu, cpu, internal: view.internal };
+	return { gpu, cpu, rope, internal: view.internal };
 }
 
 /**

@@ -205,6 +205,9 @@ function loadAssetSvg(repoRoot: string, name: string): string {
 	return readFileSync(path.join(repoRoot, 'crates/blaze-site/assets', name), 'utf8').trim();
 }
 
+/** @handles in a post's words, set apart as X sets them (the card is one link, so they are coloured, not linked). */
+const mentions = (html: string) => html.replace(/(^|[^\w@])@(\w{1,15})\b/g, '$1<span class="qcard-at">@$2</span>');
+
 /**
  * A card for the marquee: who said it and what, clamped; the whole card links to the post. A post that is
  * only a reaction to a quoted one ("🤭") shows the quoted post's words and author, still linking to the reaction.
@@ -222,7 +225,7 @@ function renderQuoteCard(id: string, href: (p: string) => string): string {
 		(who.verified ? VERIFIED_SVG : '') +
 		`<span class="qcard-handle">@${esc(who.handle)}</span>` +
 		`</span>` +
-		`<span class="qcard-text">${esc(text)}</span>` +
+		`<span class="qcard-text">${mentions(esc(text))}</span>` +
 		`</a>`
 	);
 }

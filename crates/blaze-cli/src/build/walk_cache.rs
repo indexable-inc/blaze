@@ -371,6 +371,9 @@ pub(super) enum RowOutcome {
     /// refusal if ever called at runtime (same contract as `blaze-ladder/src/run.rs` `Stubs`).
     /// Stored in `SharedAlloc` so stub bytes never accumulate in `export_frame`.
     UnbuiltStub(Vec<u8, SharedAlloc<'static>>),
+    /// Non-root, non-address-taken helper completely inlined into every caller during ThinLTO and
+    /// dead-stripped before machine-code emission; skipped cleanly at assemble time.
+    DeadStripped,
 }
 
 /// Domain separator for `BLZLRS01` LIR-only walk stub pointers in `HomeCodeStore` (`Namespace::LOCAL`).
