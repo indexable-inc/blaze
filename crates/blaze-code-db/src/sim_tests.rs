@@ -12,9 +12,10 @@ use core::mem;
 use blaze_git::ssh_sign::Ed25519SigningKey;
 use blaze_git::storage::Signature;
 use blaze_item_merkle::{ItemKind, ItemNodeInput, NodeDigest, encode_item_node};
+use blaze_own::cap::CompactVec;
 use blaze_own::planted::{NoPlant, Plant, Plants};
 use blaze_own::testing::{Counting, TestHeap};
-use blaze_own::{BrandedAlloc, DropWith, LinearGuard, UnmanagedVec, with_brand};
+use blaze_own::{BrandedAlloc, DropWith, Erased, LinearGuard, UnmanagedVec, with_brand};
 use blaze_sim::{Broken, Config, Tape, check, controls};
 use blaze_surface::Edition;
 use blaze_world::Tree;
@@ -224,25 +225,24 @@ fn bzat01_ed25519_verify_and_tamper_rejection() {
             230,     // Ed25519 signature S
             250,     // command text
         ];
+        let erased = Erased::new(alloc.alloc());
+        let alloc_cap = erased.handle();
+        let mut bad = LinearGuard::new(
+            with alloc = alloc_cap { CompactVec::from_slice(encoded.as_slice()) },
+            |v| v.drop_with(alloc_cap),
+        );
         for off in tamper_offsets {
-            let mut bad = LinearGuard::new(
-                UnmanagedVec::try_from_slice_in(&alloc, encoded.as_slice()).expect("copy"),
-                |v| v.free(&alloc),
-            );
             bad[off] ^= 0x01;
             let res = VerifiedAttestation::open(bad.as_slice(), &alloc);
             assert!(res.is_err(), "tampered byte at offset {off} MUST be rejected");
+            bad[off] ^= 0x01;
         }
 
         // Planted-bug control: SkipAttestationVerify allows a flipped signature byte through!
-        let mut bad_sig = LinearGuard::new(
-            UnmanagedVec::try_from_slice_in(&alloc, encoded.as_slice()).expect("copy"),
-            |v| v.free(&alloc),
-        );
-        bad_sig[195] ^= 0x80;
-        assert!(VerifiedAttestation::open(bad_sig.as_slice(), &alloc).is_err());
+        bad[195] ^= 0x80;
+        assert!(VerifiedAttestation::open(bad.as_slice(), &alloc).is_err());
         let planted_ok = VerifiedAttestation::open_planted(
-            bad_sig.as_slice(),
+            bad.as_slice(),
             &alloc,
             Plant(CodeDbPlant::SkipAttestationVerify),
         );
@@ -1730,6 +1730,23 @@ pub fn mid_scale(v: i32, k: i32) -> i32 {
 //    Reorders, Network Partitions, Forged Signatures & Concurrent Merges!
 // ---------------------------------------------------------------------------
 
+fn push_sync_msg<'id, A: core::alloc::Allocator>(
+    q: &mut CompactVec<(usize, usize, UnmanagedVec<'id, u8>)>,
+    from: usize,
+    to: usize,
+    msg: SyncMsg<'id>,
+    alloc: &BrandedAlloc<'id, A>,
+) {
+    let msg = LinearGuard::new(msg, move |m| m.free(alloc));
+    let encoded = encode_sync_msg(&msg, alloc).expect("encode wire");
+    let erased = Erased::new(alloc.alloc());
+    let pushed = with alloc = erased.handle() { q.try_push((from, to, encoded)) };
+    if let Err(r) = pushed {
+        r.value.2.free(alloc);
+        panic!("oom");
+    }
+}
+
 #[test]
 fn dst_decentralized_2peer_and_3peer_sync_with_drops_reorders_partitions() {
     let counting = Counting::new(TestHeap);
@@ -1891,30 +1908,17 @@ pub fn mid_scale(v: i32, k: i32) -> i32 {
             );
 
             // Simulated in-flight packet queue `(from, to, wire_bytes)`.
+            let erased = Erased::new(alloc.alloc());
+            let alloc_cap = erased.handle();
             let mut wire_queue = LinearGuard::new(
-                UnmanagedVec::new(),
-                |mut v: UnmanagedVec<'_, (usize, usize, UnmanagedVec<'_, u8>)>| {
+                CompactVec::new(),
+                |mut v: CompactVec<(usize, usize, UnmanagedVec<'_, u8>)>| {
                     while let Some((_, _, b)) = v.pop() {
                         b.free(&alloc);
                     }
-                    v.free(&alloc);
+                    v.drop_with(alloc_cap);
                 },
             );
-
-            fn push_msg<'id, A: core::alloc::Allocator>(
-                q: &mut UnmanagedVec<'id, (usize, usize, UnmanagedVec<'id, u8>)>,
-                from: usize,
-                to: usize,
-                msg: SyncMsg<'id>,
-                alloc: &BrandedAlloc<'id, A>,
-            ) {
-                let msg = LinearGuard::new(msg, move |m| m.free(alloc));
-                let encoded = encode_sync_msg(&msg, alloc).expect("encode wire");
-                if let Err(r) = q.try_push(alloc, (from, to, encoded)) {
-                    r.value.2.free(alloc);
-                    panic!("oom");
-                }
-            }
 
             // Inject a forged signature into Peer B if drawn: MUST be rejected!
             if inject_forged {
@@ -1937,20 +1941,20 @@ pub fn mid_scale(v: i32, k: i32) -> i32 {
             let adv_a_to_b = peer_a
                 .advertise_signed_ref(&key_a, "main", snap_a, None, 1, 100, &alloc)
                 .expect("adv a");
-            push_msg(&mut wire_queue, 0, 1, adv_a_to_b, &alloc);
+            push_sync_msg(&mut wire_queue, 0, 1, adv_a_to_b, &alloc);
             let adv_b_to_a = peer_b
                 .advertise_signed_ref(&key_b, "main", snap_b, None, 1, 200, &alloc)
                 .expect("adv b");
-            push_msg(&mut wire_queue, 1, 0, adv_b_to_a, &alloc);
+            push_sync_msg(&mut wire_queue, 1, 0, adv_b_to_a, &alloc);
             if three_peers {
                 let adv_a_to_c = peer_a
                     .advertise_signed_ref(&key_a, "main", snap_a, None, 1, 100, &alloc)
                     .expect("adv a->c");
-                push_msg(&mut wire_queue, 0, 2, adv_a_to_c, &alloc);
+                push_sync_msg(&mut wire_queue, 0, 2, adv_a_to_c, &alloc);
                 let adv_b_to_c = peer_b
                     .advertise_signed_ref(&key_b, "main", snap_b, None, 1, 200, &alloc)
                     .expect("adv b->c");
-                push_msg(&mut wire_queue, 1, 2, adv_b_to_c, &alloc);
+                push_sync_msg(&mut wire_queue, 1, 2, adv_b_to_c, &alloc);
             }
 
             // Drive the lossy/reordering/partitioning simulated network until convergence!
@@ -1980,7 +1984,7 @@ pub fn mid_scale(v: i32, k: i32) -> i32 {
                             _ => peer_c.receive(&mut db_c, decoded, &alloc).expect("rx c"),
                         };
                         match step {
-                            SyncStep::Send(reply) => push_msg(&mut wire_queue, to, from, reply, &alloc),
+                            SyncStep::Send(reply) => push_sync_msg(&mut wire_queue, to, from, reply, &alloc),
                             other => other.free(&alloc),
                         }
                     }
@@ -2000,7 +2004,10 @@ pub fn mid_scale(v: i32, k: i32) -> i32 {
                                 for dst in 0..peer_count {
                                     if dst != pid && wire_queue.len() < 32 {
                                         let enc = encode_sync_msg(&out_msg, &alloc).expect("enc");
-                                        if let Err(r) = wire_queue.try_push(&alloc, (pid, dst, enc)) {
+                                        let pushed = with alloc = alloc_cap {
+                                            wire_queue.try_push((pid, dst, enc))
+                                        };
+                                        if let Err(r) = pushed {
                                             r.value.2.free(&alloc);
                                             panic!("oom");
                                         }
@@ -2019,25 +2026,25 @@ pub fn mid_scale(v: i32, k: i32) -> i32 {
                         let m = peer_a
                             .advertise_signed_ref(&key_a, "main", snap_a, None, 1, 100, &alloc)
                             .expect("re-adv a");
-                        push_msg(&mut wire_queue, 0, 1, m, &alloc);
+                        push_sync_msg(&mut wire_queue, 0, 1, m, &alloc);
                     }
                     if !db_a.has_record(RecordKind::Snapshot, snap_b.as_bytes()) {
                         let m = peer_b
                             .advertise_signed_ref(&key_b, "main", snap_b, None, 1, 200, &alloc)
                             .expect("re-adv b");
-                        push_msg(&mut wire_queue, 1, 0, m, &alloc);
+                        push_sync_msg(&mut wire_queue, 1, 0, m, &alloc);
                     }
                     if three_peers && !db_c.has_record(RecordKind::Snapshot, snap_a.as_bytes()) {
                         let m = peer_a
                             .advertise_signed_ref(&key_a, "main", snap_a, None, 1, 100, &alloc)
                             .expect("re-adv a->c");
-                        push_msg(&mut wire_queue, 0, 2, m, &alloc);
+                        push_sync_msg(&mut wire_queue, 0, 2, m, &alloc);
                     }
                     if three_peers && !db_c.has_record(RecordKind::Snapshot, snap_b.as_bytes()) {
                         let m = peer_b
                             .advertise_signed_ref(&key_b, "main", snap_b, None, 1, 200, &alloc)
                             .expect("re-adv b->c");
-                        push_msg(&mut wire_queue, 1, 2, m, &alloc);
+                        push_sync_msg(&mut wire_queue, 1, 2, m, &alloc);
                     }
                 }
 
@@ -2060,25 +2067,25 @@ pub fn mid_scale(v: i32, k: i32) -> i32 {
                     let m = peer_a
                         .advertise_signed_ref(&key_a, "main", snap_a, None, 1, 100, &alloc)
                         .expect("final adv a");
-                    push_msg(&mut wire_queue, 0, 1, m, &alloc);
+                    push_sync_msg(&mut wire_queue, 0, 1, m, &alloc);
                 }
                 if !db_a.has_record(RecordKind::Snapshot, snap_b.as_bytes()) {
                     let m = peer_b
                         .advertise_signed_ref(&key_b, "main", snap_b, None, 1, 200, &alloc)
                         .expect("final adv b");
-                    push_msg(&mut wire_queue, 1, 0, m, &alloc);
+                    push_sync_msg(&mut wire_queue, 1, 0, m, &alloc);
                 }
                 if three_peers && !db_c.has_record(RecordKind::Snapshot, snap_a.as_bytes()) {
                     let m = peer_a
                         .advertise_signed_ref(&key_a, "main", snap_a, None, 1, 100, &alloc)
                         .expect("final adv a->c");
-                    push_msg(&mut wire_queue, 0, 2, m, &alloc);
+                    push_sync_msg(&mut wire_queue, 0, 2, m, &alloc);
                 }
                 if three_peers && !db_c.has_record(RecordKind::Snapshot, snap_b.as_bytes()) {
                     let m = peer_b
                         .advertise_signed_ref(&key_b, "main", snap_b, None, 1, 200, &alloc)
                         .expect("final adv b->c");
-                    push_msg(&mut wire_queue, 1, 2, m, &alloc);
+                    push_sync_msg(&mut wire_queue, 1, 2, m, &alloc);
                 }
                 while let Some((from, to, pkt)) = wire_queue.pop() {
                     let pkt = LinearGuard::new(pkt, |v| v.free(&alloc));
@@ -2089,7 +2096,7 @@ pub fn mid_scale(v: i32, k: i32) -> i32 {
                         _ => peer_c.receive(&mut db_c, decoded, &alloc).expect("rx c"),
                     };
                     match step {
-                        SyncStep::Send(reply) => push_msg(&mut wire_queue, to, from, reply, &alloc),
+                        SyncStep::Send(reply) => push_sync_msg(&mut wire_queue, to, from, reply, &alloc),
                         other => other.free(&alloc),
                     }
                 }
@@ -2104,7 +2111,10 @@ pub fn mid_scale(v: i32, k: i32) -> i32 {
                             for dst in 0..peer_count {
                                 if dst != pid {
                                     let enc = encode_sync_msg(&out_msg, &alloc).expect("enc");
-                                    if let Err(r) = wire_queue.try_push(&alloc, (pid, dst, enc)) {
+                                    let pushed = with alloc = alloc_cap {
+                                        wire_queue.try_push((pid, dst, enc))
+                                    };
+                                    if let Err(r) = pushed {
                                         r.value.2.free(&alloc);
                                         panic!("oom");
                                     }

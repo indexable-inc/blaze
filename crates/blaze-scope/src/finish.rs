@@ -6,8 +6,9 @@
 #![blaze::sans_io]
 #![deny(blaze::sans_io_core)]
 
-use blaze_hash::HashMap;
+use blaze_hash::cap::Map;
 use blaze_id::ItemKey;
+use blaze_own::cap::Vec as CapVec;
 use blaze_own::{AVec, Alloc, Vec};
 use blaze_surface::{
     AnonImport, Binding, Def, DefKind, GlobEdge, Namespace, Origin, Path, ScopeBuilder,
@@ -17,6 +18,7 @@ use blaze_surface::{
 
 use crate::error::ResolveError;
 use crate::facts::{Name, ScopeFacts};
+use crate::guarded::{Guarded, guard};
 use crate::read::{NameAnswer, Read};
 #[cfg(test)]
 use crate::resolver::Plant;
@@ -39,13 +41,15 @@ fn len32(n: usize) -> u32 {
 /// far for `Duplicate`.
 struct Errors<'a, N> {
     list: AVec<'a, ScopeError<N, Path<'a, N>>>,
-    seen: HashMap<(Namespace, N), Def, Alloc<'a>>,
+    seen: Guarded<'a, Map<(Namespace, N), Def>>,
 }
 
 impl<N: Name> Errors<'_, N> {
     /// A non-glob binding of `(ns, name)`: a second one with another target is `Duplicate`.
     fn bind(&mut self, ns: Namespace, name: N, def: Def) {
-        let first = *self.seen.entry((ns, name)).or_insert(def);
+        let first = with alloc = self.seen.1 {
+            *self.seen.0.entry((ns, name)).or_insert(def)
+        };
         if first != def {
             self.list.push(ScopeError::Duplicate { ns, name, first, second: def });
         }
@@ -69,8 +73,10 @@ impl<'a, N: Name> Resolver<'a, N> {
             sink.forget_negative = self.plant == Plant::ForgetNegativeReads;
             sink.forget_probes = self.plant == Plant::ForgetGlobProbes;
         }
-        let mut errors = Errors { list: Vec::new_in(a), seen: HashMap::new_in(a) };
-        self.finish_frag(0, facts, env, &mut sink, &mut errors)?;
+        let mut errors = Errors { list: Vec::new_in(a), seen: guard(Map::new(), a) };
+        with alloc = a {
+            self.finish_frag(0, facts, env, &mut sink, &mut errors)
+        }?;
 
         let mut names = Vec::new_in(a);
         self.own_names(&mut names);
@@ -147,11 +153,15 @@ impl<'a, N: Name> Resolver<'a, N> {
 
         let mut textual = Vec::new_in(a);
         let mut marks = Vec::new_in(a);
-        self.flatten(0, &mut textual, Some(&mut marks), env, &mut sink);
+        with alloc = a {
+            self.flatten(0, &mut textual, Some(&mut marks), env, &mut sink);
+        }
         marks.sort_unstable_by_key(|m: &TextualMark| m.child);
         let mut traits = Vec::new_in(a);
         let mut macro_exports = Vec::new_in(a);
-        self.anon_and_exports(0, &mut traits, &mut macro_exports);
+        with alloc = a {
+            self.anon_and_exports(0, &mut traits, &mut macro_exports);
+        }
 
         if !sink.need.is_empty() || !sink.waits.is_empty() {
             return Ok(Finish::Need { asks: sink.need, waits: sink.waits });
@@ -185,10 +195,10 @@ impl<'a, N: Name> Resolver<'a, N> {
         env: Env<'_, 'a, N>,
         sink: &mut Sink<'a, N>,
         errors: &mut Errors<'a, N>,
-    ) -> Result<(), ResolveError> {
-        let mut stack: AVec<'a, (u32, usize, bool)> = AVec::new_in(self.alloc);
-        stack.push((frag, 0, false));
-        while let Some((cur, idx, entered)) = stack.last_mut() {
+    ) -> Result<(), ResolveError> using alloc: Alloc<'_> {
+        let mut stack = guard(CapVec::new(), alloc);
+        stack.0.push((frag, 0usize, false));
+        while let Some((cur, idx, entered)) = stack.0.last_mut() {
             let cur_frag = *cur;
             let f = &self.frags[cur_frag as usize];
             if !*entered {
@@ -205,7 +215,7 @@ impl<'a, N: Name> Resolver<'a, N> {
             }
             let slot_idx = *idx;
             let Some(&slot) = f.slots.get(slot_idx) else {
-                stack.pop();
+                stack.0.pop();
                 continue;
             };
             *idx = slot_idx + 1;
@@ -215,7 +225,7 @@ impl<'a, N: Name> Resolver<'a, N> {
                 Slot::Call(c) => {
                     self.finish_call(c as usize, env, sink, errors);
                     if let CallState::Expanded { frag: inner, .. } = self.calls[c as usize].state {
-                        stack.push((inner, 0, false));
+                        stack.0.push((inner, 0, false));
                     }
                 }
                 Slot::Rules { .. } | Slot::Mod { .. } => {}
@@ -501,10 +511,10 @@ impl<'a, N: Name> Resolver<'a, N> {
         frag: u32,
         traits: &mut AVec<'a, AnonImport>,
         exports: &mut AVec<'a, TextualDef<N>>,
-    ) {
-        let mut stack: AVec<'a, (u32, usize, bool)> = AVec::new_in(self.alloc);
-        stack.push((frag, 0, false));
-        while let Some((cur, idx, entered)) = stack.last_mut() {
+    ) using alloc: Alloc<'_> {
+        let mut stack = guard(CapVec::new(), alloc);
+        stack.0.push((frag, 0usize, false));
+        while let Some((cur, idx, entered)) = stack.0.last_mut() {
             let cur_frag = *cur;
             let f = &self.frags[cur_frag as usize];
             if !*entered {
@@ -513,7 +523,7 @@ impl<'a, N: Name> Resolver<'a, N> {
             }
             let slot_idx = *idx;
             let Some(&slot) = f.slots.get(slot_idx) else {
-                stack.pop();
+                stack.0.pop();
                 continue;
             };
             *idx = slot_idx + 1;
@@ -531,7 +541,7 @@ impl<'a, N: Name> Resolver<'a, N> {
                 }
                 Slot::Call(c) => {
                     if let CallState::Expanded { frag: inner, .. } = self.calls[c as usize].state {
-                        stack.push((inner, 0, false));
+                        stack.0.push((inner, 0, false));
                     }
                 }
                 Slot::Rules { .. } | Slot::Mod { .. } | Slot::Glob(_) => {}
@@ -549,15 +559,15 @@ impl<'a, N: Name> Resolver<'a, N> {
         mut marks: Option<&mut AVec<'a, TextualMark>>,
         env: Env<'_, 'a, N>,
         sink: &mut Sink<'a, N>,
-    ) {
-        let mut stack: AVec<'a, (u32, usize)> = AVec::new_in(self.alloc);
-        stack.push((frag, 0));
-        while let Some((cur, idx)) = stack.last_mut() {
+    ) using alloc: Alloc<'_> {
+        let mut stack = guard(CapVec::new(), alloc);
+        stack.0.push((frag, 0usize));
+        while let Some((cur, idx)) = stack.0.last_mut() {
             let cur_frag = *cur;
             let f = &self.frags[cur_frag as usize];
             let slot_idx = *idx;
             let Some(&slot) = f.slots.get(slot_idx) else {
-                stack.pop();
+                stack.0.pop();
                 continue;
             };
             *idx = slot_idx + 1;
@@ -565,7 +575,7 @@ impl<'a, N: Name> Resolver<'a, N> {
                 Slot::Rules { name, def, shapes, .. } => out.push(TextualDef { name, def, expansion: u16::try_from(f.expansion).unwrap_or(u16::MAX), shapes }),
                 Slot::Call(c) => {
                     if let CallState::Expanded { frag: inner, .. } = self.calls[c as usize].state {
-                        stack.push((inner, 0));
+                        stack.0.push((inner, 0));
                     }
                 }
                 Slot::Mod { child, macro_use } => {
@@ -585,7 +595,9 @@ impl<'a, N: Name> Resolver<'a, N> {
     fn carry_out(&self, child: ItemKey, out: &mut AVec<'a, TextualDef<N>>, env: Env<'_, 'a, N>, sink: &mut Sink<'a, N>) {
         if child != self.module {
             if let Some(f) = env.fellow(child) {
-                f.flatten(0, out, None, env, sink);
+                with alloc = f.alloc {
+                    f.flatten(0, out, None, env, sink);
+                }
                 return;
             }
         }

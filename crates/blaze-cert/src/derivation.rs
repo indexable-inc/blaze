@@ -14,11 +14,14 @@
 //! this module panics on any input.
 
 use blaze_int::{Int, idx, len32};
+use blaze_own::cap::Vec as CapVec;
 use blaze_own::{Alloc, Vec};
 use blaze_solve::canon::Canon;
 use blaze_solve::term::{Def, Pred, Ty};
 use blaze_solve::tys::Tys;
 use blaze_solve::SolveError;
+
+use crate::guarded::{Guarded, guard};
 
 /// The format's first bytes.
 pub const MAGIC: [u8; 4] = *b"bcrt";
@@ -148,9 +151,13 @@ impl<'d> Words<'d> {
 
     /// Appends every word to `out` (the decoder takes `&[u32]`; the bytes need not be aligned).
     pub fn copy_into(&self, out: &mut Vec<u32, Alloc<'_>>) {
-        for c in self.bytes.chunks_exact(4) {
-            out.push(u32::from_le_bytes([c[0], c[1], c[2], c[3]]));
+        for word in self.iter() {
+            out.push(word);
         }
+    }
+
+    pub(crate) fn iter(&self) -> impl Iterator<Item = u32> + '_ {
+        self.bytes.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
     }
 }
 
@@ -252,16 +259,17 @@ pub struct Builder<'a> {
     /// Kept across rows: a variable's canonical number is its first occurrence in the whole
     /// certificate, so `?0` in two rows is one variable.
     canon: Canon<'a>,
+    // Canon takes a caller-owned blaze_own::Vec.
     scratch: Vec<u32, Alloc<'a>>,
-    goal_end: Vec<u32, Alloc<'a>>,
-    arg_end: Vec<u32, Alloc<'a>>,
-    nested_end: Vec<u32, Alloc<'a>>,
-    payload: Vec<u32, Alloc<'a>>,
-    tag: Vec<u8, Alloc<'a>>,
-    goal_words: Vec<u32, Alloc<'a>>,
-    arg_words: Vec<u32, Alloc<'a>>,
-    nested: Vec<u32, Alloc<'a>>,
-    defs: Vec<Def, Alloc<'a>>,
+    goal_end: Guarded<'a, CapVec<u32>>,
+    arg_end: Guarded<'a, CapVec<u32>>,
+    nested_end: Guarded<'a, CapVec<u32>>,
+    payload: Guarded<'a, CapVec<u32>>,
+    tag: Guarded<'a, CapVec<u8>>,
+    goal_words: Guarded<'a, CapVec<u32>>,
+    arg_words: Guarded<'a, CapVec<u32>>,
+    nested: Guarded<'a, CapVec<u32>>,
+    defs: Guarded<'a, CapVec<Def>>,
     /// The first error: every later call returns it.
     spent: Option<BuildError>,
 }
@@ -283,22 +291,22 @@ impl<'a> Builder<'a> {
         Builder {
             canon: Canon::new_in(alloc),
             scratch: Vec::new_in(alloc),
-            goal_end: Vec::new_in(alloc),
-            arg_end: Vec::new_in(alloc),
-            nested_end: Vec::new_in(alloc),
-            payload: Vec::new_in(alloc),
-            tag: Vec::new_in(alloc),
-            goal_words: Vec::new_in(alloc),
-            arg_words: Vec::new_in(alloc),
-            nested: Vec::new_in(alloc),
-            defs: Vec::new_in(alloc),
+            goal_end: guard(CapVec::new(), alloc),
+            arg_end: guard(CapVec::new(), alloc),
+            nested_end: guard(CapVec::new(), alloc),
+            payload: guard(CapVec::new(), alloc),
+            tag: guard(CapVec::new(), alloc),
+            goal_words: guard(CapVec::new(), alloc),
+            arg_words: guard(CapVec::new(), alloc),
+            nested: guard(CapVec::new(), alloc),
+            defs: guard(CapVec::new(), alloc),
             spent: None,
         }
     }
 
     /// The rows written so far.
     pub fn rows(&self) -> usize {
-        self.tag.len()
+        self.tag.0.len()
     }
 
     fn next_row(&self) -> Result<u32, BuildError> {
@@ -320,9 +328,9 @@ impl<'a> Builder<'a> {
     pub fn back_edge<T: Tys>(&mut self, tys: &T, goal: Pred) -> Result<StepId, BuildError> {
         let r = self.push_row(tys, goal, By::Auto, &[]).map(|row| {
             // The row is the last one: mark it a back-edge with no target yet.
-            let last = self.tag.len() - 1;
-            self.tag[last] = TAG_COINDUCTIVE;
-            self.payload[last] = UNSET;
+            let last = self.tag.0.len() - 1;
+            self.tag.0[last] = TAG_COINDUCTIVE;
+            self.payload.0[last] = UNSET;
             row
         });
         self.spend(r)
@@ -365,14 +373,14 @@ impl<'a> Builder<'a> {
             self.canon.term(tys, &mut self.scratch, t).map_err(BuildError::Canon)?;
         }
         let n_args = self.scratch.len() - split;
-        grow(self.goal_words.len(), split, Table::GoalWords, MAX_GOAL_WORDS)?;
-        grow(self.arg_words.len(), n_args, Table::ArgWords, MAX_ARG_WORDS)?;
-        grow(self.nested.len(), nested.len(), Table::Nested, MAX_NESTED)?;
+        grow(self.goal_words.0.len(), split, Table::GoalWords, MAX_GOAL_WORDS)?;
+        grow(self.arg_words.0.len(), n_args, Table::ArgWords, MAX_ARG_WORDS)?;
+        grow(self.nested.0.len(), nested.len(), Table::Nested, MAX_NESTED)?;
         if def.is_some() {
-            grow(self.defs.len(), 1, Table::Defs, MAX_DEFS)?;
+            grow(self.defs.0.len(), 1, Table::Defs, MAX_DEFS)?;
         }
         let payload = match by {
-            By::Impl { .. } | By::Normalize { .. } => len_u32(self.defs.len(), Table::Defs, MAX_DEFS)?,
+            By::Impl { .. } | By::Normalize { .. } => len_u32(self.defs.0.len(), Table::Defs, MAX_DEFS)?,
             By::Env { clause } => clause,
             By::Builtin(b) => b.code(),
             By::Auto => 0,
@@ -380,30 +388,32 @@ impl<'a> Builder<'a> {
             By::AliasBound { bound } => bound,
         };
         // Every check passed (the caps bound each length below `u32::MAX`): commit.
-        if let Some(d) = def {
-            self.defs.push(d);
+        with alloc = *self.scratch.allocator() {
+            if let Some(d) = def {
+                self.defs.0.push(d);
+            }
+            self.goal_words.0.extend_from_slice(&self.scratch[..split]);
+            self.arg_words.0.extend_from_slice(&self.scratch[split..]);
+            for &c in nested {
+                self.nested.0.push(c.0);
+            }
+            self.goal_end.0.push(len_u32(self.goal_words.0.len(), Table::GoalWords, MAX_GOAL_WORDS)?);
+            self.arg_end.0.push(len_u32(self.arg_words.0.len(), Table::ArgWords, MAX_ARG_WORDS)?);
+            self.nested_end.0.push(len_u32(self.nested.0.len(), Table::Nested, MAX_NESTED)?);
+            self.payload.0.push(payload);
+            self.tag.0.push(tag);
         }
-        self.goal_words.extend_from_slice(&self.scratch[..split]);
-        self.arg_words.extend_from_slice(&self.scratch[split..]);
-        for &c in nested {
-            self.nested.push(c.0);
-        }
-        self.goal_end.push(len_u32(self.goal_words.len(), Table::GoalWords, MAX_GOAL_WORDS)?);
-        self.arg_end.push(len_u32(self.arg_words.len(), Table::ArgWords, MAX_ARG_WORDS)?);
-        self.nested_end.push(len_u32(self.nested.len(), Table::Nested, MAX_NESTED)?);
-        self.payload.push(payload);
-        self.tag.push(tag);
         Ok(StepId(row))
     }
 
     /// Names the ancestor `target` the back-edge `back` closes a cycle with.
     pub fn close_cycle(&mut self, back: StepId, target: StepId) -> Result<(), BuildError> {
         let b = idx(back.0);
-        let open = self.tag.get(b) == Some(&TAG_COINDUCTIVE) && self.payload.get(b) == Some(&UNSET);
+        let open = self.tag.0.get(b) == Some(&TAG_COINDUCTIVE) && self.payload.0.get(b) == Some(&UNSET);
         let r = if !open || target.0 <= back.0 || idx(target.0) >= self.rows() {
             Err(BuildError::BackEdge { row: back.0, target: target.0 })
         } else {
-            self.payload[b] = target.0;
+            self.payload.0[b] = target.0;
             Ok(())
         };
         self.spend(r)
@@ -418,7 +428,7 @@ impl<'a> Builder<'a> {
         if self.rows() == 0 {
             return Err(BuildError::Empty);
         }
-        for (i, (&t, &p)) in self.tag.iter().zip(self.payload.iter()).enumerate() {
+        for (i, (&t, &p)) in self.tag.0.iter().zip(self.payload.0.iter()).enumerate() {
             if t == TAG_COINDUCTIVE && p == UNSET {
                 return Err(BuildError::Unclosed { row: len_u32(i, Table::Rows, MAX_ROWS)? });
             }
@@ -428,26 +438,26 @@ impl<'a> Builder<'a> {
         let counts = [
             VERSION,
             len_u32(self.rows(), Table::Rows, MAX_ROWS)?,
-            len_u32(self.goal_words.len(), Table::GoalWords, MAX_GOAL_WORDS)?,
-            len_u32(self.arg_words.len(), Table::ArgWords, MAX_ARG_WORDS)?,
-            len_u32(self.nested.len(), Table::Nested, MAX_NESTED)?,
-            len_u32(self.defs.len(), Table::Defs, MAX_DEFS)?,
+            len_u32(self.goal_words.0.len(), Table::GoalWords, MAX_GOAL_WORDS)?,
+            len_u32(self.arg_words.0.len(), Table::ArgWords, MAX_ARG_WORDS)?,
+            len_u32(self.nested.0.len(), Table::Nested, MAX_NESTED)?,
+            len_u32(self.defs.0.len(), Table::Defs, MAX_DEFS)?,
         ];
         for c in counts {
             out.extend_from_slice(&c.to_le_bytes());
         }
-        for col in [&self.goal_end, &self.arg_end, &self.nested_end, &self.payload] {
+        for col in [&self.goal_end.0, &self.arg_end.0, &self.nested_end.0, &self.payload.0] {
             for &w in col.iter() {
                 out.extend_from_slice(&w.to_le_bytes());
             }
         }
-        out.extend_from_slice(&self.tag);
-        for col in [&self.goal_words, &self.arg_words, &self.nested] {
+        out.extend_from_slice(self.tag.0.as_slice());
+        for col in [&self.goal_words.0, &self.arg_words.0, &self.nested.0] {
             for &w in col.iter() {
                 out.extend_from_slice(&w.to_le_bytes());
             }
         }
-        for d in self.defs.iter() {
+        for d in self.defs.0.iter() {
             out.extend_from_slice(&d.0.to_le_bytes());
         }
         Ok(())

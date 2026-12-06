@@ -35,9 +35,11 @@ use core::fmt;
 
 use blaze_id::{CrateItemKey, ItemKey};
 use blaze_ids::{ContentId, Hasher};
+use blaze_own::cap::Vec;
 use blaze_own::{AVec, Alloc, Arena, Bump};
 use blaze_surface::{BuildError, ExternTarget, Namespace, Rename, ScopeBuilder};
 
+use crate::guarded::{Guarded, guard};
 use crate::prepares::Prepares;
 use crate::resolve::{At, BodyDeps, BodyReads, BodySolveError, BodySolved, CrateInput, CrateNames, HeldBody, ReadTree, SourceTexts, solve_held_body_scratch};
 use crate::surface::BlockScopes;
@@ -345,19 +347,10 @@ pub fn body_scope_scratch<'a, S: SourceTexts<'a>>(
 
     // The ordinals: the body's written blocks in text order, as crate::blocks numbers them.
     let nested = blaze_file_items::nested::scan(body.src.text, alloc);
-    let keys = crate::blocks::block_modules(c.key, body.src.key, &nested, alloc);
-    let mut ordinals: AVec<'a, (ItemKey, u32)> = AVec::with_capacity_in(keys.len(), alloc);
-    let mut n: u32 = 0;
-    for k in keys.iter() {
-        if let Some(k) = *k {
-            ordinals.push((k, n));
-            n += 1;
-        }
-    }
-    if !nested.head_calls.is_empty() {
-        ordinals.push((crate::blocks::head_call_module(c.key, body.src.key), n));
-    }
-    ordinals.sort_unstable();
+    let ordinals = with alloc = alloc {
+        block_ordinals(c.key, body.src.key, &nested)
+    };
+    let ordinals = ordinals.0.as_slice();
 
     let scopes = core::mem::replace(&mut solved.scopes, AVec::new_in(alloc));
     let mut blocks: AVec<'a, BlockRow<'a>> = AVec::with_capacity_in(scopes.len(), alloc);
@@ -427,6 +420,8 @@ pub fn body_scope_scratch<'a, S: SourceTexts<'a>>(
 /// directly from [`crate::resolve::RecordHost`] + [`crate::held_bodies_record::HeldBodyRow`]
 /// without retaining [`CrateNames`] in memory.
 #[expect(clippy::too_many_arguments, reason = "record-backed BodyScope inputs, each named")]
+use crate::resolve::BodySolveHost as _;
+
 pub fn body_scope_from_records<'a, S: SourceTexts<'a>>(
     host: &crate::resolve::RecordHost<'a>,
     row: crate::held_bodies_record::HeldBodyRow<'a>,
@@ -438,8 +433,6 @@ pub fn body_scope_from_records<'a, S: SourceTexts<'a>>(
     hook: crate::task::ScratchHook<'_>,
     bump: Bump<'a>,
 ) -> Result<BodyScope<'a>, BodyScopeRefusal<'a>> {
-    use crate::resolve::BodySolveHost as _;
-
     let alloc = bump.alloc();
     let krate = host.names.key();
     let at = row.key;
@@ -465,19 +458,10 @@ pub fn body_scope_from_records<'a, S: SourceTexts<'a>>(
         .map_err(|error| BodyScopeRefusal::Undecided { body: at, error })?;
 
     let nested = blaze_file_items::nested::scan(body_text, alloc);
-    let keys = crate::blocks::block_modules(krate, row.key, &nested, alloc);
-    let mut ordinals: AVec<'a, (ItemKey, u32)> = AVec::with_capacity_in(keys.len(), alloc);
-    let mut n: u32 = 0;
-    for k in keys.iter() {
-        if let Some(k) = *k {
-            ordinals.push((k, n));
-            n += 1;
-        }
-    }
-    if !nested.head_calls.is_empty() {
-        ordinals.push((crate::blocks::head_call_module(krate, row.key), n));
-    }
-    ordinals.sort_unstable();
+    let ordinals = with alloc = alloc {
+        block_ordinals(krate, row.key, &nested)
+    };
+    let ordinals = ordinals.0.as_slice();
 
     let scopes = core::mem::replace(&mut solved.scopes, AVec::new_in(alloc));
     let mut blocks: AVec<'a, BlockRow<'a>> = AVec::with_capacity_in(scopes.len(), alloc);
@@ -531,6 +515,25 @@ pub fn body_scope_from_records<'a, S: SourceTexts<'a>>(
     let rows = merged::body_rows_from_records(host, &scope, alloc).map_err(|error| BodyScopeRefusal::Rows { body: at, error })?;
     scope.impl_rows = merged::impl_rows_digest(&scope, &rows);
     Ok(scope)
+}
+
+fn block_ordinals<'a>(
+    krate: CrateItemKey,
+    body: ItemKey,
+    nested: &blaze_file_items::nested::Nested<'_>,
+) -> Guarded<'a, Vec<(ItemKey, u32)>> using alloc: Alloc<'a> {
+    let keys = crate::blocks::block_modules(krate, body, nested, alloc);
+    let mut ordinals = guard(Vec::with_capacity(keys.len()), alloc);
+    let mut ordinal = 0u32;
+    for &key in keys.iter().flatten() {
+        ordinals.0.push((key, ordinal));
+        ordinal += 1;
+    }
+    if !nested.head_calls.is_empty() {
+        ordinals.0.push((crate::blocks::head_call_module(krate, body), ordinal));
+    }
+    ordinals.0.sort_unstable();
+    ordinals
 }
 
 impl<'a> BodyScope<'a> {

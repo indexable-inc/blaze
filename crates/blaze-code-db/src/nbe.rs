@@ -2,7 +2,7 @@
 //! constants.
 //!
 //! Pure `#![no_std]`, `#![blaze::sans_io]`, `#![forbid(unsafe_code)]`, **zero stored allocators**
-//! (`BrandedAlloc` / `UnmanagedVec` / `DropWith`), **zero `core::fmt`**, **zero `as` casts**.
+//! (`BrandedAlloc` / `CompactVec` / `DropWith`), **zero `as` casts**.
 //!
 //! # Pipeline
 //!
@@ -23,11 +23,11 @@
 
 #![blaze::sans_io]
 
-use core::alloc::Allocator;
-use core::cmp::Ordering;
+use core::{alloc::Allocator, cmp::Ordering, fmt, marker::PhantomData};
 
 use blaze_blake3::Hasher;
-use blaze_own::{BrandedAlloc, DropWith, LinearGuard, UnmanagedVec};
+use blaze_own::cap::CompactVec;
+use blaze_own::{Alloc, Brand, BrandedAlloc, DropWith, Erased, LinearGuard};
 
 use crate::semantic_id::{
     BinOp, ExprId, IntKind, NameId, SemExpr, SemanticArena, SemanticItemId, UnOp,
@@ -290,16 +290,31 @@ struct LabelSpan {
 
 /// Arena storing NbE surface terms, types, and interned field labels (**zero stored allocators**).
 #[blaze::linear]
-#[derive(Debug)]
 pub struct NbeArena<'id> {
-    label_bytes: UnmanagedVec<'id, u8>,
-    labels: UnmanagedVec<'id, LabelSpan>,
-    types: UnmanagedVec<'id, NbeType>,
-    ty_list: UnmanagedVec<'id, NbeTypeId>,
-    ty_fields: UnmanagedVec<'id, NbeTypeField>,
-    terms: UnmanagedVec<'id, NbeTerm>,
-    term_list: UnmanagedVec<'id, TermId>,
-    term_fields: UnmanagedVec<'id, NbeTermField>,
+    label_bytes: CompactVec<u8>,
+    labels: CompactVec<LabelSpan>,
+    types: CompactVec<NbeType>,
+    ty_list: CompactVec<NbeTypeId>,
+    ty_fields: CompactVec<NbeTypeField>,
+    terms: CompactVec<NbeTerm>,
+    term_list: CompactVec<TermId>,
+    term_fields: CompactVec<NbeTermField>,
+    _brand: PhantomData<Brand<'id>>,
+}
+
+impl fmt::Debug for NbeArena<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("NbeArena")
+            .field("label_bytes", &self.label_bytes.as_slice())
+            .field("labels", &self.labels.as_slice())
+            .field("types", &self.types.as_slice())
+            .field("ty_list", &self.ty_list.as_slice())
+            .field("ty_fields", &self.ty_fields.as_slice())
+            .field("terms", &self.terms.as_slice())
+            .field("term_list", &self.term_list.as_slice())
+            .field("term_fields", &self.term_fields.as_slice())
+            .finish()
+    }
 }
 
 impl<'id> NbeArena<'id> {
@@ -307,14 +322,15 @@ impl<'id> NbeArena<'id> {
     #[inline]
     pub const fn new() -> NbeArena<'id> {
         NbeArena {
-            label_bytes: UnmanagedVec::new(),
-            labels: UnmanagedVec::new(),
-            types: UnmanagedVec::new(),
-            ty_list: UnmanagedVec::new(),
-            ty_fields: UnmanagedVec::new(),
-            terms: UnmanagedVec::new(),
-            term_list: UnmanagedVec::new(),
-            term_fields: UnmanagedVec::new(),
+            label_bytes: CompactVec::new(),
+            labels: CompactVec::new(),
+            types: CompactVec::new(),
+            ty_list: CompactVec::new(),
+            ty_fields: CompactVec::new(),
+            terms: CompactVec::new(),
+            term_list: CompactVec::new(),
+            term_fields: CompactVec::new(),
+            _brand: PhantomData,
         }
     }
 
@@ -324,24 +340,28 @@ impl<'id> NbeArena<'id> {
         name: &str,
         alloc: &BrandedAlloc<'id, A>,
     ) -> Result<FieldTag, NbeError> {
-        let bytes = name.as_bytes();
-        for (idx, span) in self.labels.as_slice().iter().enumerate() {
-            if let Ok(r) = slice_range(span.off, span.len) {
-                if self.label_bytes.as_slice().get(r) == Some(bytes) {
-                    return Ok(FieldTag(to_u32(idx)?));
+        let erased = Erased::new(alloc.alloc());
+        let alloc_cap = erased.handle();
+        with alloc = alloc_cap {
+            let bytes = name.as_bytes();
+            for (idx, span) in self.labels.as_slice().iter().enumerate() {
+                if let Ok(r) = slice_range(span.off, span.len) {
+                    if self.label_bytes.as_slice().get(r) == Some(bytes) {
+                        return Ok(FieldTag(to_u32(idx)?));
+                    }
                 }
             }
+            let off = to_u32(self.label_bytes.len())?;
+            let len = to_u32(bytes.len())?;
+            self.label_bytes
+                .try_extend_from_slice(bytes)
+                .map_err(|_| NbeError::AllocFailure)?;
+            let id = to_u32(self.labels.len())?;
+            self.labels
+                .try_push(LabelSpan { off, len })
+                .map_err(|_| NbeError::AllocFailure)?;
+            Ok(FieldTag(id))
         }
-        let off = to_u32(self.label_bytes.len())?;
-        let len = to_u32(bytes.len())?;
-        self.label_bytes
-            .try_extend_from_slice(alloc, bytes)
-            .map_err(|_| NbeError::AllocFailure)?;
-        let id = to_u32(self.labels.len())?;
-        self.labels
-            .try_push(alloc, LabelSpan { off, len })
-            .map_err(|_| NbeError::AllocFailure)?;
-        Ok(FieldTag(id))
     }
 
     /// Resolves a [`FieldTag`] to its UTF-8 bytes.
@@ -363,9 +383,13 @@ impl<'id> NbeArena<'id> {
         ty: NbeType,
         alloc: &BrandedAlloc<'id, A>,
     ) -> Result<NbeTypeId, NbeError> {
-        let id = to_u32(self.types.len())?;
-        self.types.try_push(alloc, ty).map_err(|_| NbeError::AllocFailure)?;
-        Ok(NbeTypeId(id))
+        let erased = Erased::new(alloc.alloc());
+        let alloc_cap = erased.handle();
+        with alloc = alloc_cap {
+            let id = to_u32(self.types.len())?;
+            self.types.try_push(ty).map_err(|_| NbeError::AllocFailure)?;
+            Ok(NbeTypeId(id))
+        }
     }
 
     /// Appends an arrow type `dom -> cod`.
@@ -384,12 +408,17 @@ impl<'id> NbeArena<'id> {
         elems: &[NbeTypeId],
         alloc: &BrandedAlloc<'id, A>,
     ) -> Result<NbeTypeId, NbeError> {
-        let start = to_u32(self.ty_list.len())?;
-        let len = to_u32(elems.len())?;
-        self.ty_list
-            .try_extend_from_slice(alloc, elems)
-            .map_err(|_| NbeError::AllocFailure)?;
-        self.add_type(NbeType::Tuple { start, len }, alloc)
+        let erased = Erased::new(alloc.alloc());
+        let alloc_cap = erased.handle();
+        let branded_alloc = alloc;
+        with alloc = alloc_cap {
+            let start = to_u32(self.ty_list.len())?;
+            let len = to_u32(elems.len())?;
+            self.ty_list
+                .try_extend_from_slice(elems)
+                .map_err(|_| NbeError::AllocFailure)?;
+            self.add_type(NbeType::Tuple { start, len }, branded_alloc)
+        }
     }
 
     /// Appends a structural record type `{ label: ty, ... }` (sorted canonically by field label).
@@ -398,22 +427,27 @@ impl<'id> NbeArena<'id> {
         fields: &[NbeTypeField],
         alloc: &BrandedAlloc<'id, A>,
     ) -> Result<NbeTypeId, NbeError> {
-        let start = to_u32(self.ty_fields.len())?;
-        let len = to_u32(fields.len())?;
-        self.ty_fields
-            .try_extend_from_slice(alloc, fields)
-            .map_err(|_| NbeError::AllocFailure)?;
-        let range = slice_range(start, len)?;
-        let label_bytes = self.label_bytes.as_slice();
-        let labels = self.labels.as_slice();
-        if let Some(slice) = self.ty_fields.as_mut_slice().get_mut(range) {
-            slice.sort_unstable_by(|a, b| {
-                let ba = lookup_label_bytes(labels, label_bytes, a.label);
-                let bb = lookup_label_bytes(labels, label_bytes, b.label);
-                ba.cmp(bb)
-            });
+        let erased = Erased::new(alloc.alloc());
+        let alloc_cap = erased.handle();
+        let branded_alloc = alloc;
+        with alloc = alloc_cap {
+            let start = to_u32(self.ty_fields.len())?;
+            let len = to_u32(fields.len())?;
+            self.ty_fields
+                .try_extend_from_slice(fields)
+                .map_err(|_| NbeError::AllocFailure)?;
+            let range = slice_range(start, len)?;
+            let label_bytes = self.label_bytes.as_slice();
+            let labels = self.labels.as_slice();
+            if let Some(slice) = self.ty_fields.as_mut_slice().get_mut(range) {
+                slice.sort_unstable_by(|a, b| {
+                    let ba = lookup_label_bytes(labels, label_bytes, a.label);
+                    let bb = lookup_label_bytes(labels, label_bytes, b.label);
+                    ba.cmp(bb)
+                });
+            }
+            self.add_type(NbeType::Record { start, len }, branded_alloc)
         }
-        self.add_type(NbeType::Record { start, len }, alloc)
     }
 
     /// Appends an [`NbeTerm`] node.
@@ -422,9 +456,13 @@ impl<'id> NbeArena<'id> {
         term: NbeTerm,
         alloc: &BrandedAlloc<'id, A>,
     ) -> Result<TermId, NbeError> {
-        let id = to_u32(self.terms.len())?;
-        self.terms.try_push(alloc, term).map_err(|_| NbeError::AllocFailure)?;
-        Ok(TermId(id))
+        let erased = Erased::new(alloc.alloc());
+        let alloc_cap = erased.handle();
+        with alloc = alloc_cap {
+            let id = to_u32(self.terms.len())?;
+            self.terms.try_push(term).map_err(|_| NbeError::AllocFailure)?;
+            Ok(TermId(id))
+        }
     }
 
     /// Appends a tuple term `(e0, e1, ...)`.
@@ -433,12 +471,17 @@ impl<'id> NbeArena<'id> {
         elems: &[TermId],
         alloc: &BrandedAlloc<'id, A>,
     ) -> Result<TermId, NbeError> {
-        let start = to_u32(self.term_list.len())?;
-        let len = to_u32(elems.len())?;
-        self.term_list
-            .try_extend_from_slice(alloc, elems)
-            .map_err(|_| NbeError::AllocFailure)?;
-        self.add_term(NbeTerm::Tuple { start, len }, alloc)
+        let erased = Erased::new(alloc.alloc());
+        let alloc_cap = erased.handle();
+        let branded_alloc = alloc;
+        with alloc = alloc_cap {
+            let start = to_u32(self.term_list.len())?;
+            let len = to_u32(elems.len())?;
+            self.term_list
+                .try_extend_from_slice(elems)
+                .map_err(|_| NbeError::AllocFailure)?;
+            self.add_term(NbeTerm::Tuple { start, len }, branded_alloc)
+        }
     }
 
     /// Appends a record term `{ label: term, ... }`.
@@ -447,12 +490,17 @@ impl<'id> NbeArena<'id> {
         fields: &[NbeTermField],
         alloc: &BrandedAlloc<'id, A>,
     ) -> Result<TermId, NbeError> {
-        let start = to_u32(self.term_fields.len())?;
-        let len = to_u32(fields.len())?;
-        self.term_fields
-            .try_extend_from_slice(alloc, fields)
-            .map_err(|_| NbeError::AllocFailure)?;
-        self.add_term(NbeTerm::Record { start, len }, alloc)
+        let erased = Erased::new(alloc.alloc());
+        let alloc_cap = erased.handle();
+        let branded_alloc = alloc;
+        with alloc = alloc_cap {
+            let start = to_u32(self.term_fields.len())?;
+            let len = to_u32(fields.len())?;
+            self.term_fields
+                .try_extend_from_slice(fields)
+                .map_err(|_| NbeError::AllocFailure)?;
+            self.add_term(NbeTerm::Record { start, len }, branded_alloc)
+        }
     }
 
     /// Appends an array literal term `[e0, e1, ...]`.
@@ -462,12 +510,17 @@ impl<'id> NbeArena<'id> {
         elems: &[TermId],
         alloc: &BrandedAlloc<'id, A>,
     ) -> Result<TermId, NbeError> {
-        let start = to_u32(self.term_list.len())?;
-        let len = to_u32(elems.len())?;
-        self.term_list
-            .try_extend_from_slice(alloc, elems)
-            .map_err(|_| NbeError::AllocFailure)?;
-        self.add_term(NbeTerm::Array { elem_ty, start, len }, alloc)
+        let erased = Erased::new(alloc.alloc());
+        let alloc_cap = erased.handle();
+        let branded_alloc = alloc;
+        with alloc = alloc_cap {
+            let start = to_u32(self.term_list.len())?;
+            let len = to_u32(elems.len())?;
+            self.term_list
+                .try_extend_from_slice(elems)
+                .map_err(|_| NbeError::AllocFailure)?;
+            self.add_term(NbeTerm::Array { elem_ty, start, len }, branded_alloc)
+        }
     }
 
     /// Appends a type-level tuple term `(T0, T1, ...)`.
@@ -476,12 +529,17 @@ impl<'id> NbeArena<'id> {
         elems: &[TermId],
         alloc: &BrandedAlloc<'id, A>,
     ) -> Result<TermId, NbeError> {
-        let start = to_u32(self.term_list.len())?;
-        let len = to_u32(elems.len())?;
-        self.term_list
-            .try_extend_from_slice(alloc, elems)
-            .map_err(|_| NbeError::AllocFailure)?;
-        self.add_term(NbeTerm::TyTuple { start, len }, alloc)
+        let erased = Erased::new(alloc.alloc());
+        let alloc_cap = erased.handle();
+        let branded_alloc = alloc;
+        with alloc = alloc_cap {
+            let start = to_u32(self.term_list.len())?;
+            let len = to_u32(elems.len())?;
+            self.term_list
+                .try_extend_from_slice(elems)
+                .map_err(|_| NbeError::AllocFailure)?;
+            self.add_term(NbeTerm::TyTuple { start, len }, branded_alloc)
+        }
     }
 
     /// Appends a type-level record term `{ label: T, ... }`.
@@ -490,12 +548,17 @@ impl<'id> NbeArena<'id> {
         fields: &[NbeTermField],
         alloc: &BrandedAlloc<'id, A>,
     ) -> Result<TermId, NbeError> {
-        let start = to_u32(self.term_fields.len())?;
-        let len = to_u32(fields.len())?;
-        self.term_fields
-            .try_extend_from_slice(alloc, fields)
-            .map_err(|_| NbeError::AllocFailure)?;
-        self.add_term(NbeTerm::TyRecord { start, len }, alloc)
+        let erased = Erased::new(alloc.alloc());
+        let alloc_cap = erased.handle();
+        let branded_alloc = alloc;
+        with alloc = alloc_cap {
+            let start = to_u32(self.term_fields.len())?;
+            let len = to_u32(fields.len())?;
+            self.term_fields
+                .try_extend_from_slice(fields)
+                .map_err(|_| NbeError::AllocFailure)?;
+            self.add_term(NbeTerm::TyRecord { start, len }, branded_alloc)
+        }
     }
 
     /// Reads an [`NbeType`] node.
@@ -538,9 +601,14 @@ impl<'id> NbeArena<'id> {
         expr: ExprId,
         alloc: &BrandedAlloc<'id, A>,
     ) -> Result<TermId, NbeError> {
+        let erased = Erased::new(alloc.alloc());
+        let alloc_cap = erased.handle();
         let any_ty = self.add_type(NbeType::Any, alloc)?;
-        let mut scope = LinearGuard::new(UnmanagedVec::<NameId>::new(), move |v| v.free(alloc));
-        self.lower_sem_expr_rec(sem, expr, any_ty, &mut scope, 0, alloc)
+        let mut scope = LinearGuard::new(CompactVec::<NameId>::new(), move |v| v.drop_with(alloc_cap));
+        let branded_alloc = alloc;
+        with alloc = alloc_cap {
+            self.lower_sem_expr_rec(sem, expr, any_ty, &mut scope, 0, branded_alloc)
+        }
     }
 
     fn lower_sem_expr_rec<A: Allocator>(
@@ -548,19 +616,20 @@ impl<'id> NbeArena<'id> {
         sem: &SemanticArena<'id>,
         expr: ExprId,
         any_ty: NbeTypeId,
-        scope: &mut UnmanagedVec<'id, NameId>,
+        scope: &mut CompactVec<NameId>,
         depth: u32,
-        alloc: &BrandedAlloc<'id, A>,
-    ) -> Result<TermId, NbeError> {
+        branded_alloc: &BrandedAlloc<'id, A>,
+    ) -> Result<TermId, NbeError>
+    using alloc: Alloc<'_> {
         if depth >= 128 {
             return Err(NbeError::DepthExceeded);
         }
         let next_depth = depth.checked_add(1).ok_or(NbeError::DepthExceeded)?;
         let node = sem.expr_node(expr).map_err(|_| NbeError::LoweringFailed)?;
         match node.kind {
-            SemExpr::Unit => self.add_term(NbeTerm::Unit, alloc),
-            SemExpr::Bool(b) => self.add_term(NbeTerm::Bool(b), alloc),
-            SemExpr::Int(v) => self.add_term(NbeTerm::Int(v), alloc),
+            SemExpr::Unit => self.add_term(NbeTerm::Unit, branded_alloc),
+            SemExpr::Bool(b) => self.add_term(NbeTerm::Bool(b), branded_alloc),
+            SemExpr::Int(v) => self.add_term(NbeTerm::Int(v), branded_alloc),
             SemExpr::Var(name) => {
                 let s = scope.as_slice();
                 let mut i = s.len();
@@ -568,29 +637,29 @@ impl<'id> NbeArena<'id> {
                 while i > 0 {
                     i -= 1;
                     if s[i] == name {
-                        return self.add_term(NbeTerm::Var(db_idx), alloc);
+                        return self.add_term(NbeTerm::Var(db_idx), branded_alloc);
                     }
                     db_idx = db_idx.checked_add(1).ok_or(NbeError::InvalidIndex)?;
                 }
                 Err(NbeError::LoweringFailed)
             }
             SemExpr::Unary { op, operand } => {
-                let op_t = self.lower_sem_expr_rec(sem, operand, any_ty, scope, next_depth, alloc)?;
-                self.add_term(NbeTerm::UnOp { op, operand: op_t }, alloc)
+                let op_t = self.lower_sem_expr_rec(sem, operand, any_ty, scope, next_depth, branded_alloc)?;
+                self.add_term(NbeTerm::UnOp { op, operand: op_t }, branded_alloc)
             }
             SemExpr::Binary { op, lhs, rhs } => {
-                let l = self.lower_sem_expr_rec(sem, lhs, any_ty, scope, next_depth, alloc)?;
-                let r = self.lower_sem_expr_rec(sem, rhs, any_ty, scope, next_depth, alloc)?;
-                self.add_term(NbeTerm::BinOp { op, lhs: l, rhs: r }, alloc)
+                let l = self.lower_sem_expr_rec(sem, lhs, any_ty, scope, next_depth, branded_alloc)?;
+                let r = self.lower_sem_expr_rec(sem, rhs, any_ty, scope, next_depth, branded_alloc)?;
+                self.add_term(NbeTerm::BinOp { op, lhs: l, rhs: r }, branded_alloc)
             }
             SemExpr::Let { binder, value, body, .. } => {
-                let v = self.lower_sem_expr_rec(sem, value, any_ty, scope, next_depth, alloc)?;
+                let v = self.lower_sem_expr_rec(sem, value, any_ty, scope, next_depth, branded_alloc)?;
                 let saved = scope.len();
-                scope.try_push(alloc, binder).map_err(|_| NbeError::AllocFailure)?;
-                let b_res = self.lower_sem_expr_rec(sem, body, any_ty, scope, next_depth, alloc);
+                scope.try_push(binder).map_err(|_| NbeError::AllocFailure)?;
+                let b_res = self.lower_sem_expr_rec(sem, body, any_ty, scope, next_depth, branded_alloc);
                 scope.truncate(saved);
                 let b = b_res?;
-                self.add_term(NbeTerm::Let { ty: any_ty, value: v, body: b }, alloc)
+                self.add_term(NbeTerm::Let { ty: any_ty, value: v, body: b }, branded_alloc)
             }
             SemExpr::Lambda { params_start, params_len, body, .. } => {
                 let params = sem
@@ -598,105 +667,105 @@ impl<'id> NbeArena<'id> {
                     .map_err(|_| NbeError::LoweringFailed)?;
                 let saved = scope.len();
                 for p in params {
-                    if scope.try_push(alloc, p.name).is_err() {
+                    if scope.try_push(p.name).is_err() {
                         scope.truncate(saved);
                         return Err(NbeError::AllocFailure);
                     }
                 }
-                let b_res = self.lower_sem_expr_rec(sem, body, any_ty, scope, next_depth, alloc);
+                let b_res = self.lower_sem_expr_rec(sem, body, any_ty, scope, next_depth, branded_alloc);
                 scope.truncate(saved);
                 let mut cur = b_res?;
                 // Multi-arg lambda curried right-to-left: |a, b| body => λa. λb. body
                 let mut k = params.len();
                 while k > 0 {
                     k -= 1;
-                    cur = self.add_term(NbeTerm::Lam { param_ty: any_ty, body: cur }, alloc)?;
+                    cur = self.add_term(NbeTerm::Lam { param_ty: any_ty, body: cur }, branded_alloc)?;
                 }
                 Ok(cur)
             }
             SemExpr::Call { callee, args_start, args_len } => {
                 let mut cur =
-                    self.lower_sem_expr_rec(sem, callee, any_ty, scope, next_depth, alloc)?;
+                    self.lower_sem_expr_rec(sem, callee, any_ty, scope, next_depth, branded_alloc)?;
                 let args = sem
                     .expr_slice(args_start, args_len)
                     .map_err(|_| NbeError::LoweringFailed)?;
                 for &arg in args {
-                    let a = self.lower_sem_expr_rec(sem, arg, any_ty, scope, next_depth, alloc)?;
-                    cur = self.add_term(NbeTerm::App { fun: cur, arg: a }, alloc)?;
+                    let a = self.lower_sem_expr_rec(sem, arg, any_ty, scope, next_depth, branded_alloc)?;
+                    cur = self.add_term(NbeTerm::App { fun: cur, arg: a }, branded_alloc)?;
                 }
                 Ok(cur)
             }
             SemExpr::If { cond, then_br, else_br } => {
-                let c = self.lower_sem_expr_rec(sem, cond, any_ty, scope, next_depth, alloc)?;
-                let t = self.lower_sem_expr_rec(sem, then_br, any_ty, scope, next_depth, alloc)?;
-                let e = self.lower_sem_expr_rec(sem, else_br, any_ty, scope, next_depth, alloc)?;
-                self.add_term(NbeTerm::If { cond: c, then_br: t, else_br: e }, alloc)
+                let c = self.lower_sem_expr_rec(sem, cond, any_ty, scope, next_depth, branded_alloc)?;
+                let t = self.lower_sem_expr_rec(sem, then_br, any_ty, scope, next_depth, branded_alloc)?;
+                let e = self.lower_sem_expr_rec(sem, else_br, any_ty, scope, next_depth, branded_alloc)?;
+                self.add_term(NbeTerm::If { cond: c, then_br: t, else_br: e }, branded_alloc)
             }
             SemExpr::Tuple { start, len } => {
                 let elems = sem.expr_slice(start, len).map_err(|_| NbeError::LoweringFailed)?;
-                let mut lowered = LinearGuard::new(UnmanagedVec::<TermId>::new(), move |v| {
-                    v.free(alloc)
+                let mut lowered = LinearGuard::new(CompactVec::<TermId>::new(), move |v| {
+                    v.drop_with(alloc)
                 });
                 for &e in elems {
-                    let t = self.lower_sem_expr_rec(sem, e, any_ty, scope, next_depth, alloc)?;
-                    lowered.try_push(alloc, t).map_err(|_| NbeError::AllocFailure)?;
+                    let t = self.lower_sem_expr_rec(sem, e, any_ty, scope, next_depth, branded_alloc)?;
+                    lowered.try_push(t).map_err(|_| NbeError::AllocFailure)?;
                 }
-                self.tuple(lowered.as_slice(), alloc)
+                self.tuple(lowered.as_slice(), branded_alloc)
             }
             SemExpr::TupleProj { base, index } => {
-                let b = self.lower_sem_expr_rec(sem, base, any_ty, scope, next_depth, alloc)?;
-                self.add_term(NbeTerm::TupleProj { base: b, index }, alloc)
+                let b = self.lower_sem_expr_rec(sem, base, any_ty, scope, next_depth, branded_alloc)?;
+                self.add_term(NbeTerm::TupleProj { base: b, index }, branded_alloc)
             }
             SemExpr::Record { start, len } => {
                 let fields =
                     sem.record_expr_slice(start, len).map_err(|_| NbeError::LoweringFailed)?;
-                let mut lowered = LinearGuard::new(UnmanagedVec::<NbeTermField>::new(), move |v| {
-                    v.free(alloc)
+                let mut lowered = LinearGuard::new(CompactVec::<NbeTermField>::new(), move |v| {
+                    v.drop_with(alloc)
                 });
                 for f in fields {
                     let label_s = sem.name_str(f.label).map_err(|_| NbeError::LoweringFailed)?;
-                    let tag = self.intern_field(label_s, alloc)?;
+                    let tag = self.intern_field(label_s, branded_alloc)?;
                     let v =
-                        self.lower_sem_expr_rec(sem, f.value, any_ty, scope, next_depth, alloc)?;
+                        self.lower_sem_expr_rec(sem, f.value, any_ty, scope, next_depth, branded_alloc)?;
                     lowered
-                        .try_push(alloc, NbeTermField { label: tag, term: v })
+                        .try_push(NbeTermField { label: tag, term: v })
                         .map_err(|_| NbeError::AllocFailure)?;
                 }
-                self.record(lowered.as_slice(), alloc)
+                self.record(lowered.as_slice(), branded_alloc)
             }
             SemExpr::RecordProj { base, field } => {
-                let b = self.lower_sem_expr_rec(sem, base, any_ty, scope, next_depth, alloc)?;
+                let b = self.lower_sem_expr_rec(sem, base, any_ty, scope, next_depth, branded_alloc)?;
                 let label_s = sem.name_str(field).map_err(|_| NbeError::LoweringFailed)?;
-                let tag = self.intern_field(label_s, alloc)?;
-                self.add_term(NbeTerm::RecordProj { base: b, field: tag }, alloc)
+                let tag = self.intern_field(label_s, branded_alloc)?;
+                self.add_term(NbeTerm::RecordProj { base: b, field: tag }, branded_alloc)
             }
             SemExpr::Array { start, len } => {
                 let elems = sem.expr_slice(start, len).map_err(|_| NbeError::LoweringFailed)?;
-                let mut lowered = LinearGuard::new(UnmanagedVec::<TermId>::new(), move |v| {
-                    v.free(alloc)
+                let mut lowered = LinearGuard::new(CompactVec::<TermId>::new(), move |v| {
+                    v.drop_with(alloc)
                 });
                 for &e in elems {
-                    let t = self.lower_sem_expr_rec(sem, e, any_ty, scope, next_depth, alloc)?;
-                    lowered.try_push(alloc, t).map_err(|_| NbeError::AllocFailure)?;
+                    let t = self.lower_sem_expr_rec(sem, e, any_ty, scope, next_depth, branded_alloc)?;
+                    lowered.try_push(t).map_err(|_| NbeError::AllocFailure)?;
                 }
-                self.array(any_ty, lowered.as_slice(), alloc)
+                self.array(any_ty, lowered.as_slice(), branded_alloc)
             }
             SemExpr::ArrayIndex { base, index } => {
-                let b = self.lower_sem_expr_rec(sem, base, any_ty, scope, next_depth, alloc)?;
-                let i = self.lower_sem_expr_rec(sem, index, any_ty, scope, next_depth, alloc)?;
-                self.add_term(NbeTerm::ArrayIndex { base: b, index: i }, alloc)
+                let b = self.lower_sem_expr_rec(sem, base, any_ty, scope, next_depth, branded_alloc)?;
+                let i = self.lower_sem_expr_rec(sem, index, any_ty, scope, next_depth, branded_alloc)?;
+                self.add_term(NbeTerm::ArrayIndex { base: b, index: i }, branded_alloc)
             }
             SemExpr::Seq { first, second } => {
                 // `first; second` lowers to `let _ = first in second` (shifting second's free vars).
-                let f = self.lower_sem_expr_rec(sem, first, any_ty, scope, next_depth, alloc)?;
+                let f = self.lower_sem_expr_rec(sem, first, any_ty, scope, next_depth, branded_alloc)?;
                 let saved = scope.len();
                 // Sentinel binder that won't shadow any real name (`u32::MAX`).
-                scope.try_push(alloc, NameId(u32::MAX)).map_err(|_| NbeError::AllocFailure)?;
+                scope.try_push(NameId(u32::MAX)).map_err(|_| NbeError::AllocFailure)?;
                 let s_res =
-                    self.lower_sem_expr_rec(sem, second, any_ty, scope, next_depth, alloc);
+                    self.lower_sem_expr_rec(sem, second, any_ty, scope, next_depth, branded_alloc);
                 scope.truncate(saved);
                 let s = s_res?;
-                self.add_term(NbeTerm::Let { ty: any_ty, value: f, body: s }, alloc)
+                self.add_term(NbeTerm::Let { ty: any_ty, value: f, body: s }, branded_alloc)
             }
             SemExpr::ItemRef(_) => Err(NbeError::LoweringFailed),
         }
@@ -705,6 +774,8 @@ impl<'id> NbeArena<'id> {
     /// Consumes and frees all arena buffers using `alloc`.
     #[blaze::consumes]
     pub fn free<A: Allocator>(self, alloc: &BrandedAlloc<'id, A>) {
+        let erased = Erased::new(alloc.alloc());
+        let alloc_cap = erased.handle();
         let NbeArena {
             label_bytes,
             labels,
@@ -714,15 +785,16 @@ impl<'id> NbeArena<'id> {
             terms,
             term_list,
             term_fields,
+            ..
         } = self;
-        let _g0 = LinearGuard::new(term_fields, move |v| v.free(alloc));
-        let _g1 = LinearGuard::new(term_list, move |v| v.free(alloc));
-        let _g2 = LinearGuard::new(terms, move |v| v.free(alloc));
-        let _g3 = LinearGuard::new(ty_fields, move |v| v.free(alloc));
-        let _g4 = LinearGuard::new(ty_list, move |v| v.free(alloc));
-        let _g5 = LinearGuard::new(types, move |v| v.free(alloc));
-        let _g6 = LinearGuard::new(labels, move |v| v.free(alloc));
-        label_bytes.free(alloc);
+        let _g0 = LinearGuard::new(term_fields, move |v| v.drop_with(alloc_cap));
+        let _g1 = LinearGuard::new(term_list, move |v| v.drop_with(alloc_cap));
+        let _g2 = LinearGuard::new(terms, move |v| v.drop_with(alloc_cap));
+        let _g3 = LinearGuard::new(ty_fields, move |v| v.drop_with(alloc_cap));
+        let _g4 = LinearGuard::new(ty_list, move |v| v.drop_with(alloc_cap));
+        let _g5 = LinearGuard::new(types, move |v| v.drop_with(alloc_cap));
+        let _g6 = LinearGuard::new(labels, move |v| v.drop_with(alloc_cap));
+        label_bytes.drop_with(alloc_cap);
     }
 }
 
@@ -966,20 +1038,37 @@ pub enum NormalTerm {
 // ---------------------------------------------------------------------------
 
 /// Bounded, `#![no_std]`, zero-unsafe Normalization-by-Evaluation engine with **zero stored
-/// allocators** (`BrandedAlloc` / `UnmanagedVec` / `DropWith`).
+/// allocators** (`BrandedAlloc` / `CompactVec` / `DropWith`).
 #[blaze::linear]
-#[derive(Debug)]
 pub struct NbeEngine<'id> {
     limits: NbeLimits,
     fuel_left: u32,
-    envs: UnmanagedVec<'id, EnvNode>,
-    vals: UnmanagedVec<'id, Val>,
-    val_list: UnmanagedVec<'id, ValId>,
-    val_fields: UnmanagedVec<'id, ValField>,
-    neus: UnmanagedVec<'id, Neu>,
-    normals: UnmanagedVec<'id, NormalTerm>,
-    normal_list: UnmanagedVec<'id, NormalId>,
-    normal_fields: UnmanagedVec<'id, NormalField>,
+    envs: CompactVec<EnvNode>,
+    vals: CompactVec<Val>,
+    val_list: CompactVec<ValId>,
+    val_fields: CompactVec<ValField>,
+    neus: CompactVec<Neu>,
+    normals: CompactVec<NormalTerm>,
+    normal_list: CompactVec<NormalId>,
+    normal_fields: CompactVec<NormalField>,
+    _brand: PhantomData<Brand<'id>>,
+}
+
+impl fmt::Debug for NbeEngine<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("NbeEngine")
+            .field("limits", &self.limits)
+            .field("fuel_left", &self.fuel_left)
+            .field("envs", &self.envs.as_slice())
+            .field("vals", &self.vals.as_slice())
+            .field("val_list", &self.val_list.as_slice())
+            .field("val_fields", &self.val_fields.as_slice())
+            .field("neus", &self.neus.as_slice())
+            .field("normals", &self.normals.as_slice())
+            .field("normal_list", &self.normal_list.as_slice())
+            .field("normal_fields", &self.normal_fields.as_slice())
+            .finish()
+    }
 }
 
 impl<'id> NbeEngine<'id> {
@@ -989,14 +1078,15 @@ impl<'id> NbeEngine<'id> {
         NbeEngine {
             limits,
             fuel_left: limits.max_fuel,
-            envs: UnmanagedVec::new(),
-            vals: UnmanagedVec::new(),
-            val_list: UnmanagedVec::new(),
-            val_fields: UnmanagedVec::new(),
-            neus: UnmanagedVec::new(),
-            normals: UnmanagedVec::new(),
-            normal_list: UnmanagedVec::new(),
-            normal_fields: UnmanagedVec::new(),
+            envs: CompactVec::new(),
+            vals: CompactVec::new(),
+            val_list: CompactVec::new(),
+            val_fields: CompactVec::new(),
+            neus: CompactVec::new(),
+            normals: CompactVec::new(),
+            normal_list: CompactVec::new(),
+            normal_fields: CompactVec::new(),
+            _brand: PhantomData,
         }
     }
 
@@ -1049,15 +1139,15 @@ impl<'id> NbeEngine<'id> {
         Ok(())
     }
 
-    fn extend_env<A: Allocator>(
+    fn extend_env(
         &mut self,
         tail: EnvId,
         head: ValId,
-        alloc: &BrandedAlloc<'id, A>,
-    ) -> Result<EnvId, NbeError> {
+    ) -> Result<EnvId, NbeError>
+    using alloc: Alloc<'_> {
         let id = to_u32(self.envs.len())?;
         self.envs
-            .try_push(alloc, EnvNode { head, tail })
+            .try_push(EnvNode { head, tail })
             .map_err(|_| NbeError::AllocFailure)?;
         Ok(EnvId(id))
     }
@@ -1077,36 +1167,24 @@ impl<'id> NbeEngine<'id> {
         }
     }
 
-    fn push_val<A: Allocator>(
-        &mut self,
-        val: Val,
-        alloc: &BrandedAlloc<'id, A>,
-    ) -> Result<ValId, NbeError> {
+    fn push_val(&mut self, val: Val) -> Result<ValId, NbeError> using alloc: Alloc<'_> {
         self.check_node_budget()?;
         let id = to_u32(self.vals.len())?;
-        self.vals.try_push(alloc, val).map_err(|_| NbeError::AllocFailure)?;
+        self.vals.try_push(val).map_err(|_| NbeError::AllocFailure)?;
         Ok(ValId(id))
     }
 
-    fn push_neu<A: Allocator>(
-        &mut self,
-        neu: Neu,
-        alloc: &BrandedAlloc<'id, A>,
-    ) -> Result<NeuId, NbeError> {
+    fn push_neu(&mut self, neu: Neu) -> Result<NeuId, NbeError> using alloc: Alloc<'_> {
         self.check_node_budget()?;
         let id = to_u32(self.neus.len())?;
-        self.neus.try_push(alloc, neu).map_err(|_| NbeError::AllocFailure)?;
+        self.neus.try_push(neu).map_err(|_| NbeError::AllocFailure)?;
         Ok(NeuId(id))
     }
 
-    fn push_normal<A: Allocator>(
-        &mut self,
-        norm: NormalTerm,
-        alloc: &BrandedAlloc<'id, A>,
-    ) -> Result<NormalId, NbeError> {
+    fn push_normal(&mut self, norm: NormalTerm) -> Result<NormalId, NbeError> using alloc: Alloc<'_> {
         self.check_node_budget()?;
         let id = to_u32(self.normals.len())?;
-        self.normals.try_push(alloc, norm).map_err(|_| NbeError::AllocFailure)?;
+        self.normals.try_push(norm).map_err(|_| NbeError::AllocFailure)?;
         Ok(NormalId(id))
     }
 
@@ -1118,7 +1196,11 @@ impl<'id> NbeEngine<'id> {
         term: TermId,
         alloc: &BrandedAlloc<'id, A>,
     ) -> Result<ValId, NbeError> {
-        self.eval_rec(arena, env, term, 0, alloc)
+        let erased = Erased::new(alloc.alloc());
+        let alloc_cap = erased.handle();
+        with alloc = alloc_cap {
+            self.eval_rec(arena, env, term, 0)
+        }
     }
 
     /// Reifies semantic value `val` at De Bruijn level `depth` into a canonical beta-eta
@@ -1130,7 +1212,11 @@ impl<'id> NbeEngine<'id> {
         val: ValId,
         alloc: &BrandedAlloc<'id, A>,
     ) -> Result<NormalId, NbeError> {
-        self.reify_rec(arena, depth, val, 0, alloc)
+        let erased = Erased::new(alloc.alloc());
+        let alloc_cap = erased.handle();
+        with alloc = alloc_cap {
+            self.reify_rec(arena, depth, val, 0)
+        }
     }
 
     /// Full Normalization by Evaluation: `eval(EnvId::EMPTY, term)` followed by `reify(0, val)`.
@@ -1157,14 +1243,14 @@ impl<'id> NbeEngine<'id> {
         Ok((norm, sid))
     }
 
-    fn eval_rec<A: Allocator>(
+    fn eval_rec(
         &mut self,
         arena: &NbeArena<'id>,
         env: EnvId,
         term: TermId,
         depth: u32,
-        alloc: &BrandedAlloc<'id, A>,
-    ) -> Result<ValId, NbeError> {
+    ) -> Result<ValId, NbeError>
+    using alloc: Alloc<'_> {
         self.burn_fuel()?;
         if depth >= self.limits.max_depth {
             return Err(NbeError::DepthExceeded);
@@ -1173,36 +1259,36 @@ impl<'id> NbeEngine<'id> {
         let node = arena.get_term(term)?;
         match node {
             NbeTerm::Var(idx) => self.lookup_env(env, idx),
-            NbeTerm::Unit => self.push_val(Val::Unit, alloc),
-            NbeTerm::Bool(b) => self.push_val(Val::Bool(b), alloc),
-            NbeTerm::Int(v) => self.push_val(Val::Int(v), alloc),
+            NbeTerm::Unit => self.push_val(Val::Unit),
+            NbeTerm::Bool(b) => self.push_val(Val::Bool(b)),
+            NbeTerm::Int(v) => self.push_val(Val::Int(v)),
             NbeTerm::Lam { param_ty, body } => {
-                self.push_val(Val::Closure { param_ty, env, body }, alloc)
+                self.push_val(Val::Closure { param_ty, env, body })
             }
             NbeTerm::App { fun, arg } => {
-                let fv = self.eval_rec(arena, env, fun, next_depth, alloc)?;
-                let av = self.eval_rec(arena, env, arg, next_depth, alloc)?;
-                self.apply_val(arena, fv, av, next_depth, alloc)
+                let fv = self.eval_rec(arena, env, fun, next_depth)?;
+                let av = self.eval_rec(arena, env, arg, next_depth)?;
+                self.apply_val(arena, fv, av, next_depth)
             }
             NbeTerm::Let { value, body, .. } => {
-                let vv = self.eval_rec(arena, env, value, next_depth, alloc)?;
-                let child_env = self.extend_env(env, vv, alloc)?;
-                self.eval_rec(arena, child_env, body, next_depth, alloc)
+                let vv = self.eval_rec(arena, env, value, next_depth)?;
+                let child_env = self.extend_env(env, vv)?;
+                self.eval_rec(arena, child_env, body, next_depth)
             }
             NbeTerm::UnOp { op, operand } => {
-                let ov = self.eval_rec(arena, env, operand, next_depth, alloc)?;
-                self.eval_unop(arena, op, ov, alloc)
+                let ov = self.eval_rec(arena, env, operand, next_depth)?;
+                self.eval_unop(arena, op, ov)
             }
             NbeTerm::BinOp { op, lhs, rhs } => {
-                let lv = self.eval_rec(arena, env, lhs, next_depth, alloc)?;
-                let rv = self.eval_rec(arena, env, rhs, next_depth, alloc)?;
-                self.eval_binop(op, lv, rv, alloc)
+                let lv = self.eval_rec(arena, env, lhs, next_depth)?;
+                let rv = self.eval_rec(arena, env, rhs, next_depth)?;
+                self.eval_binop(op, lv, rv)
             }
             NbeTerm::If { cond, then_br, else_br } => {
-                let cv = self.eval_rec(arena, env, cond, next_depth, alloc)?;
+                let cv = self.eval_rec(arena, env, cond, next_depth)?;
                 match self.get_val(cv)? {
-                    Val::Bool(true) => self.eval_rec(arena, env, then_br, next_depth, alloc),
-                    Val::Bool(false) => self.eval_rec(arena, env, else_br, next_depth, alloc),
+                    Val::Bool(true) => self.eval_rec(arena, env, then_br, next_depth),
+                    Val::Bool(false) => self.eval_rec(arena, env, else_br, next_depth),
                     Val::Neutral { neu, .. } => {
                         let if_neu = self.push_neu(
                             Neu::If {
@@ -1212,10 +1298,9 @@ impl<'id> NbeEngine<'id> {
                                 else_env: env,
                                 else_br,
                             },
-                            alloc,
                         )?;
                         let any_ty = self.find_any_or_first_type(arena);
-                        self.push_val(Val::Neutral { ty: any_ty, neu: if_neu }, alloc)
+                        self.push_val(Val::Neutral { ty: any_ty, neu: if_neu })
                     }
                     _ => Err(NbeError::TypeMismatch),
                 }
@@ -1223,29 +1308,29 @@ impl<'id> NbeEngine<'id> {
             NbeTerm::Tuple { start, len } => {
                 let elems = arena.term_slice(start, len)?;
                 let mut tmp =
-                    LinearGuard::new(UnmanagedVec::<ValId>::new(), move |v| v.free(alloc));
+                    LinearGuard::new(CompactVec::<ValId>::new(), move |v| v.drop_with(alloc));
                 for &e in elems {
-                    let v = self.eval_rec(arena, env, e, next_depth, alloc)?;
-                    tmp.try_push(alloc, v).map_err(|_| NbeError::AllocFailure)?;
+                    let v = self.eval_rec(arena, env, e, next_depth)?;
+                    tmp.try_push(v).map_err(|_| NbeError::AllocFailure)?;
                 }
                 let v_start = to_u32(self.val_list.len())?;
                 let v_len = to_u32(tmp.len())?;
                 self.val_list
-                    .try_extend_from_slice(alloc, tmp.as_slice())
+                    .try_extend_from_slice(tmp.as_slice())
                     .map_err(|_| NbeError::AllocFailure)?;
-                self.push_val(Val::Tuple { start: v_start, len: v_len }, alloc)
+                self.push_val(Val::Tuple { start: v_start, len: v_len })
             }
             NbeTerm::TupleProj { base, index } => {
-                let bv = self.eval_rec(arena, env, base, next_depth, alloc)?;
-                self.project_tuple(arena, bv, index, alloc)
+                let bv = self.eval_rec(arena, env, base, next_depth)?;
+                self.project_tuple(arena, bv, index)
             }
             NbeTerm::Record { start, len } => {
                 let fields = arena.term_field_slice(start, len)?;
                 let mut tmp =
-                    LinearGuard::new(UnmanagedVec::<ValField>::new(), move |v| v.free(alloc));
+                    LinearGuard::new(CompactVec::<ValField>::new(), move |v| v.drop_with(alloc));
                 for f in fields {
-                    let v = self.eval_rec(arena, env, f.term, next_depth, alloc)?;
-                    tmp.try_push(alloc, ValField { label: f.label, val: v })
+                    let v = self.eval_rec(arena, env, f.term, next_depth)?;
+                    tmp.try_push(ValField { label: f.label, val: v })
                         .map_err(|_| NbeError::AllocFailure)?;
                 }
                 tmp.as_mut_slice().sort_unstable_by(|a, b| {
@@ -1256,79 +1341,78 @@ impl<'id> NbeEngine<'id> {
                 let f_start = to_u32(self.val_fields.len())?;
                 let f_len = to_u32(tmp.len())?;
                 self.val_fields
-                    .try_extend_from_slice(alloc, tmp.as_slice())
+                    .try_extend_from_slice(tmp.as_slice())
                     .map_err(|_| NbeError::AllocFailure)?;
-                self.push_val(Val::Record { start: f_start, len: f_len }, alloc)
+                self.push_val(Val::Record { start: f_start, len: f_len })
             }
             NbeTerm::RecordProj { base, field } => {
-                let bv = self.eval_rec(arena, env, base, next_depth, alloc)?;
-                self.project_record(arena, bv, field, alloc)
+                let bv = self.eval_rec(arena, env, base, next_depth)?;
+                self.project_record(arena, bv, field)
             }
             NbeTerm::Array { elem_ty, start, len } => {
                 let elems = arena.term_slice(start, len)?;
                 let mut tmp =
-                    LinearGuard::new(UnmanagedVec::<ValId>::new(), move |v| v.free(alloc));
+                    LinearGuard::new(CompactVec::<ValId>::new(), move |v| v.drop_with(alloc));
                 for &e in elems {
-                    let v = self.eval_rec(arena, env, e, next_depth, alloc)?;
-                    tmp.try_push(alloc, v).map_err(|_| NbeError::AllocFailure)?;
+                    let v = self.eval_rec(arena, env, e, next_depth)?;
+                    tmp.try_push(v).map_err(|_| NbeError::AllocFailure)?;
                 }
                 let v_start = to_u32(self.val_list.len())?;
                 let v_len = to_u32(tmp.len())?;
                 self.val_list
-                    .try_extend_from_slice(alloc, tmp.as_slice())
+                    .try_extend_from_slice(tmp.as_slice())
                     .map_err(|_| NbeError::AllocFailure)?;
-                self.push_val(Val::Array { elem_ty, start: v_start, len: v_len }, alloc)
+                self.push_val(Val::Array { elem_ty, start: v_start, len: v_len })
             }
             NbeTerm::ArrayIndex { base, index } => {
-                let bv = self.eval_rec(arena, env, base, next_depth, alloc)?;
-                let iv = self.eval_rec(arena, env, index, next_depth, alloc)?;
-                self.index_array(arena, bv, iv, alloc)
+                let bv = self.eval_rec(arena, env, base, next_depth)?;
+                let iv = self.eval_rec(arena, env, index, next_depth)?;
+                self.index_array(arena, bv, iv)
             }
             NbeTerm::ArrayLen { base } => {
-                let bv = self.eval_rec(arena, env, base, next_depth, alloc)?;
+                let bv = self.eval_rec(arena, env, base, next_depth)?;
                 match self.get_val(bv)? {
-                    Val::Array { len, .. } => self.push_val(Val::Int(i64::from(len)), alloc),
+                    Val::Array { len, .. } => self.push_val(Val::Int(i64::from(len))),
                     Val::Neutral { neu, .. } => {
-                        let ln = self.push_neu(Neu::ArrayLen { base: neu }, alloc)?;
+                        let ln = self.push_neu(Neu::ArrayLen { base: neu })?;
                         let any_ty = self.find_any_or_first_type(arena);
-                        self.push_val(Val::Neutral { ty: any_ty, neu: ln }, alloc)
+                        self.push_val(Val::Neutral { ty: any_ty, neu: ln })
                     }
                     _ => Err(NbeError::TypeMismatch),
                 }
             }
-            NbeTerm::TyUnit => self.push_val(Val::TyUnit, alloc),
-            NbeTerm::TyBool => self.push_val(Val::TyBool, alloc),
-            NbeTerm::TyInt(k) => self.push_val(Val::TyInt(k), alloc),
-            NbeTerm::TyUniverse(u) => self.push_val(Val::TyUniverse(u), alloc),
+            NbeTerm::TyUnit => self.push_val(Val::TyUnit),
+            NbeTerm::TyBool => self.push_val(Val::TyBool),
+            NbeTerm::TyInt(k) => self.push_val(Val::TyInt(k)),
+            NbeTerm::TyUniverse(u) => self.push_val(Val::TyUniverse(u)),
             NbeTerm::TyPi { domain, codomain_body } => {
-                let dom_v = self.eval_rec(arena, env, domain, next_depth, alloc)?;
+                let dom_v = self.eval_rec(arena, env, domain, next_depth)?;
                 self.push_val(
                     Val::TyPi { domain: dom_v, codomain_env: env, codomain_body },
-                    alloc,
                 )
             }
             NbeTerm::TyTuple { start, len } => {
                 let elems = arena.term_slice(start, len)?;
                 let mut tmp =
-                    LinearGuard::new(UnmanagedVec::<ValId>::new(), move |v| v.free(alloc));
+                    LinearGuard::new(CompactVec::<ValId>::new(), move |v| v.drop_with(alloc));
                 for &e in elems {
-                    let v = self.eval_rec(arena, env, e, next_depth, alloc)?;
-                    tmp.try_push(alloc, v).map_err(|_| NbeError::AllocFailure)?;
+                    let v = self.eval_rec(arena, env, e, next_depth)?;
+                    tmp.try_push(v).map_err(|_| NbeError::AllocFailure)?;
                 }
                 let v_start = to_u32(self.val_list.len())?;
                 let v_len = to_u32(tmp.len())?;
                 self.val_list
-                    .try_extend_from_slice(alloc, tmp.as_slice())
+                    .try_extend_from_slice(tmp.as_slice())
                     .map_err(|_| NbeError::AllocFailure)?;
-                self.push_val(Val::TyTuple { start: v_start, len: v_len }, alloc)
+                self.push_val(Val::TyTuple { start: v_start, len: v_len })
             }
             NbeTerm::TyRecord { start, len } => {
                 let fields = arena.term_field_slice(start, len)?;
                 let mut tmp =
-                    LinearGuard::new(UnmanagedVec::<ValField>::new(), move |v| v.free(alloc));
+                    LinearGuard::new(CompactVec::<ValField>::new(), move |v| v.drop_with(alloc));
                 for f in fields {
-                    let v = self.eval_rec(arena, env, f.term, next_depth, alloc)?;
-                    tmp.try_push(alloc, ValField { label: f.label, val: v })
+                    let v = self.eval_rec(arena, env, f.term, next_depth)?;
+                    tmp.try_push(ValField { label: f.label, val: v })
                         .map_err(|_| NbeError::AllocFailure)?;
                 }
                 tmp.as_mut_slice().sort_unstable_by(|a, b| {
@@ -1339,35 +1423,35 @@ impl<'id> NbeEngine<'id> {
                 let f_start = to_u32(self.val_fields.len())?;
                 let f_len = to_u32(tmp.len())?;
                 self.val_fields
-                    .try_extend_from_slice(alloc, tmp.as_slice())
+                    .try_extend_from_slice(tmp.as_slice())
                     .map_err(|_| NbeError::AllocFailure)?;
-                self.push_val(Val::TyRecord { start: f_start, len: f_len }, alloc)
+                self.push_val(Val::TyRecord { start: f_start, len: f_len })
             }
             NbeTerm::TyArray { elem, len } => {
-                let ev = self.eval_rec(arena, env, elem, next_depth, alloc)?;
-                let lv = self.eval_rec(arena, env, len, next_depth, alloc)?;
-                self.push_val(Val::TyArray { elem: ev, len: lv }, alloc)
+                let ev = self.eval_rec(arena, env, elem, next_depth)?;
+                let lv = self.eval_rec(arena, env, len, next_depth)?;
+                self.push_val(Val::TyArray { elem: ev, len: lv })
             }
             NbeTerm::TyRefined { base, pred_body } => {
-                let bv = self.eval_rec(arena, env, base, next_depth, alloc)?;
-                self.push_val(Val::TyRefined { base: bv, pred_env: env, pred_body }, alloc)
+                let bv = self.eval_rec(arena, env, base, next_depth)?;
+                self.push_val(Val::TyRefined { base: bv, pred_env: env, pred_body })
             }
         }
     }
 
-    fn apply_val<A: Allocator>(
+    fn apply_val(
         &mut self,
         arena: &NbeArena<'id>,
         fun: ValId,
         arg: ValId,
         depth: u32,
-        alloc: &BrandedAlloc<'id, A>,
-    ) -> Result<ValId, NbeError> {
+    ) -> Result<ValId, NbeError>
+    using alloc: Alloc<'_> {
         self.burn_fuel()?;
         match self.get_val(fun)? {
             Val::Closure { env, body, .. } => {
-                let child_env = self.extend_env(env, arg, alloc)?;
-                self.eval_rec(arena, child_env, body, depth, alloc)
+                let child_env = self.extend_env(env, arg)?;
+                self.eval_rec(arena, child_env, body, depth)
             }
             Val::Neutral { ty, neu } => {
                 let result_ty = match arena.get_type(ty)? {
@@ -1375,110 +1459,110 @@ impl<'id> NbeEngine<'id> {
                     NbeType::Any => ty,
                     _ => return Err(NbeError::TypeMismatch),
                 };
-                let app_neu = self.push_neu(Neu::App { fun: neu, arg }, alloc)?;
-                self.push_val(Val::Neutral { ty: result_ty, neu: app_neu }, alloc)
+                let app_neu = self.push_neu(Neu::App { fun: neu, arg })?;
+                self.push_val(Val::Neutral { ty: result_ty, neu: app_neu })
             }
             _ => Err(NbeError::TypeMismatch),
         }
     }
 
-    fn eval_unop<A: Allocator>(
+    fn eval_unop(
         &mut self,
         arena: &NbeArena<'id>,
         op: UnOp,
         operand: ValId,
-        alloc: &BrandedAlloc<'id, A>,
-    ) -> Result<ValId, NbeError> {
+    ) -> Result<ValId, NbeError>
+    using alloc: Alloc<'_> {
         match (op, self.get_val(operand)?) {
             (UnOp::Neg, Val::Int(v)) => {
                 let r = v.checked_neg().ok_or(NbeError::ArithmeticOverflow)?;
-                self.push_val(Val::Int(r), alloc)
+                self.push_val(Val::Int(r))
             }
-            (UnOp::BitNot, Val::Int(v)) => self.push_val(Val::Int(!v), alloc),
-            (UnOp::Not, Val::Bool(b)) => self.push_val(Val::Bool(!b), alloc),
+            (UnOp::BitNot, Val::Int(v)) => self.push_val(Val::Int(!v)),
+            (UnOp::Not, Val::Bool(b)) => self.push_val(Val::Bool(!b)),
             (_, Val::Neutral { ty, neu }) => {
-                let n = self.push_neu(Neu::UnOp { op, operand: neu }, alloc)?;
+                let n = self.push_neu(Neu::UnOp { op, operand: neu })?;
                 let _ = arena;
-                self.push_val(Val::Neutral { ty, neu: n }, alloc)
+                self.push_val(Val::Neutral { ty, neu: n })
             }
             _ => Err(NbeError::TypeMismatch),
         }
     }
 
-    fn eval_binop<A: Allocator>(
+    fn eval_binop(
         &mut self,
         op: BinOp,
         lhs: ValId,
         rhs: ValId,
-        alloc: &BrandedAlloc<'id, A>,
-    ) -> Result<ValId, NbeError> {
+    ) -> Result<ValId, NbeError>
+    using alloc: Alloc<'_> {
         let lv = self.get_val(lhs)?;
         let rv = self.get_val(rhs)?;
         match (op, lv, rv) {
             (BinOp::Add, Val::Int(a), Val::Int(b)) => {
                 let r = a.checked_add(b).ok_or(NbeError::ArithmeticOverflow)?;
-                self.push_val(Val::Int(r), alloc)
+                self.push_val(Val::Int(r))
             }
             (BinOp::Sub, Val::Int(a), Val::Int(b)) => {
                 let r = a.checked_sub(b).ok_or(NbeError::ArithmeticOverflow)?;
-                self.push_val(Val::Int(r), alloc)
+                self.push_val(Val::Int(r))
             }
             (BinOp::Mul, Val::Int(a), Val::Int(b)) => {
                 let r = a.checked_mul(b).ok_or(NbeError::ArithmeticOverflow)?;
-                self.push_val(Val::Int(r), alloc)
+                self.push_val(Val::Int(r))
             }
             (BinOp::Div, Val::Int(a), Val::Int(b)) => {
                 if b == 0 {
                     return Err(NbeError::DivisionByZero);
                 }
                 let r = a.checked_div(b).ok_or(NbeError::ArithmeticOverflow)?;
-                self.push_val(Val::Int(r), alloc)
+                self.push_val(Val::Int(r))
             }
             (BinOp::Rem, Val::Int(a), Val::Int(b)) => {
                 if b == 0 {
                     return Err(NbeError::DivisionByZero);
                 }
                 let r = a.checked_rem(b).ok_or(NbeError::ArithmeticOverflow)?;
-                self.push_val(Val::Int(r), alloc)
+                self.push_val(Val::Int(r))
             }
-            (BinOp::BitAnd, Val::Int(a), Val::Int(b)) => self.push_val(Val::Int(a & b), alloc),
-            (BinOp::BitOr, Val::Int(a), Val::Int(b)) => self.push_val(Val::Int(a | b), alloc),
-            (BinOp::BitXor, Val::Int(a), Val::Int(b)) => self.push_val(Val::Int(a ^ b), alloc),
+            (BinOp::BitAnd, Val::Int(a), Val::Int(b)) => self.push_val(Val::Int(a & b)),
+            (BinOp::BitOr, Val::Int(a), Val::Int(b)) => self.push_val(Val::Int(a | b)),
+            (BinOp::BitXor, Val::Int(a), Val::Int(b)) => self.push_val(Val::Int(a ^ b)),
             (BinOp::Shl, Val::Int(a), Val::Int(b)) => {
                 let shift = u32::try_from(b).map_err(|_| NbeError::ArithmeticOverflow)?;
                 let r = a.checked_shl(shift).ok_or(NbeError::ArithmeticOverflow)?;
-                self.push_val(Val::Int(r), alloc)
+                self.push_val(Val::Int(r))
             }
             (BinOp::Shr, Val::Int(a), Val::Int(b)) => {
                 let shift = u32::try_from(b).map_err(|_| NbeError::ArithmeticOverflow)?;
                 let r = a.checked_shr(shift).ok_or(NbeError::ArithmeticOverflow)?;
-                self.push_val(Val::Int(r), alloc)
+                self.push_val(Val::Int(r))
             }
-            (BinOp::And, Val::Bool(a), Val::Bool(b)) => self.push_val(Val::Bool(a && b), alloc),
-            (BinOp::Or, Val::Bool(a), Val::Bool(b)) => self.push_val(Val::Bool(a || b), alloc),
-            (BinOp::Eq, Val::Int(a), Val::Int(b)) => self.push_val(Val::Bool(a == b), alloc),
-            (BinOp::Ne, Val::Int(a), Val::Int(b)) => self.push_val(Val::Bool(a != b), alloc),
-            (BinOp::Eq, Val::Bool(a), Val::Bool(b)) => self.push_val(Val::Bool(a == b), alloc),
-            (BinOp::Ne, Val::Bool(a), Val::Bool(b)) => self.push_val(Val::Bool(a != b), alloc),
-            (BinOp::Lt, Val::Int(a), Val::Int(b)) => self.push_val(Val::Bool(a < b), alloc),
-            (BinOp::Le, Val::Int(a), Val::Int(b)) => self.push_val(Val::Bool(a <= b), alloc),
-            (BinOp::Gt, Val::Int(a), Val::Int(b)) => self.push_val(Val::Bool(a > b), alloc),
-            (BinOp::Ge, Val::Int(a), Val::Int(b)) => self.push_val(Val::Bool(a >= b), alloc),
+            (BinOp::And, Val::Bool(a), Val::Bool(b)) => self.push_val(Val::Bool(a && b)),
+            (BinOp::Or, Val::Bool(a), Val::Bool(b)) => self.push_val(Val::Bool(a || b)),
+            (BinOp::Eq, Val::Int(a), Val::Int(b)) => self.push_val(Val::Bool(a == b)),
+            (BinOp::Ne, Val::Int(a), Val::Int(b)) => self.push_val(Val::Bool(a != b)),
+            (BinOp::Eq, Val::Bool(a), Val::Bool(b)) => self.push_val(Val::Bool(a == b)),
+            (BinOp::Ne, Val::Bool(a), Val::Bool(b)) => self.push_val(Val::Bool(a != b)),
+            (BinOp::Lt, Val::Int(a), Val::Int(b)) => self.push_val(Val::Bool(a < b)),
+            (BinOp::Le, Val::Int(a), Val::Int(b)) => self.push_val(Val::Bool(a <= b)),
+            (BinOp::Gt, Val::Int(a), Val::Int(b)) => self.push_val(Val::Bool(a > b)),
+            (BinOp::Ge, Val::Int(a), Val::Int(b)) => self.push_val(Val::Bool(a >= b)),
             (_, Val::Neutral { ty, .. }, _) | (_, _, Val::Neutral { ty, .. }) => {
-                let n = self.push_neu(Neu::BinOp { op, lhs, rhs }, alloc)?;
-                self.push_val(Val::Neutral { ty, neu: n }, alloc)
+                let n = self.push_neu(Neu::BinOp { op, lhs, rhs })?;
+                self.push_val(Val::Neutral { ty, neu: n })
             }
             _ => Err(NbeError::TypeMismatch),
         }
     }
 
-    fn project_tuple<A: Allocator>(
+    fn project_tuple(
         &mut self,
         arena: &NbeArena<'id>,
         base: ValId,
         index: u32,
-        alloc: &BrandedAlloc<'id, A>,
-    ) -> Result<ValId, NbeError> {
+    ) -> Result<ValId, NbeError>
+    using alloc: Alloc<'_> {
         match self.get_val(base)? {
             Val::Tuple { start, len } => {
                 let slice = self
@@ -1499,20 +1583,20 @@ impl<'id> NbeEngine<'id> {
                     NbeType::Any => ty,
                     _ => return Err(NbeError::TypeMismatch),
                 };
-                let n = self.push_neu(Neu::TupleProj { base: neu, index }, alloc)?;
-                self.push_val(Val::Neutral { ty: proj_ty, neu: n }, alloc)
+                let n = self.push_neu(Neu::TupleProj { base: neu, index })?;
+                self.push_val(Val::Neutral { ty: proj_ty, neu: n })
             }
             _ => Err(NbeError::TypeMismatch),
         }
     }
 
-    fn project_record<A: Allocator>(
+    fn project_record(
         &mut self,
         arena: &NbeArena<'id>,
         base: ValId,
         field: FieldTag,
-        alloc: &BrandedAlloc<'id, A>,
-    ) -> Result<ValId, NbeError> {
+    ) -> Result<ValId, NbeError>
+    using alloc: Alloc<'_> {
         let target_bytes = arena.field_bytes(field)?;
         match self.get_val(base)? {
             Val::Record { start, len } => {
@@ -1544,20 +1628,20 @@ impl<'id> NbeEngine<'id> {
                     NbeType::Any => ty,
                     _ => return Err(NbeError::TypeMismatch),
                 };
-                let n = self.push_neu(Neu::RecordProj { base: neu, field }, alloc)?;
-                self.push_val(Val::Neutral { ty: proj_ty, neu: n }, alloc)
+                let n = self.push_neu(Neu::RecordProj { base: neu, field })?;
+                self.push_val(Val::Neutral { ty: proj_ty, neu: n })
             }
             _ => Err(NbeError::TypeMismatch),
         }
     }
 
-    fn index_array<A: Allocator>(
+    fn index_array(
         &mut self,
         arena: &NbeArena<'id>,
         base: ValId,
         index: ValId,
-        alloc: &BrandedAlloc<'id, A>,
-    ) -> Result<ValId, NbeError> {
+    ) -> Result<ValId, NbeError>
+    using alloc: Alloc<'_> {
         match (self.get_val(base)?, self.get_val(index)?) {
             (Val::Array { start, len, .. }, Val::Int(idx_i64)) => {
                 let idx = usize::try_from(idx_i64).map_err(|_| NbeError::IndexOutOfBounds)?;
@@ -1574,8 +1658,8 @@ impl<'id> NbeEngine<'id> {
                     NbeType::Any => ty,
                     _ => return Err(NbeError::TypeMismatch),
                 };
-                let n = self.push_neu(Neu::ArrayIndex { base: neu, index }, alloc)?;
-                self.push_val(Val::Neutral { ty: elem_ty, neu: n }, alloc)
+                let n = self.push_neu(Neu::ArrayIndex { base: neu, index })?;
+                self.push_val(Val::Neutral { ty: elem_ty, neu: n })
             }
             _ => Err(NbeError::TypeMismatch),
         }
@@ -1592,74 +1676,74 @@ impl<'id> NbeEngine<'id> {
         NbeTypeId(0)
     }
 
-    fn reify_rec<A: Allocator>(
+    fn reify_rec(
         &mut self,
         arena: &NbeArena<'id>,
         depth: u32,
         val: ValId,
         rec_depth: u32,
-        alloc: &BrandedAlloc<'id, A>,
-    ) -> Result<NormalId, NbeError> {
+    ) -> Result<NormalId, NbeError>
+    using alloc: Alloc<'_> {
         self.burn_fuel()?;
         if rec_depth >= self.limits.max_depth {
             return Err(NbeError::DepthExceeded);
         }
         let next_rec = rec_depth.checked_add(1).ok_or(NbeError::DepthExceeded)?;
         match self.get_val(val)? {
-            Val::Unit => self.push_normal(NormalTerm::Unit, alloc),
-            Val::Bool(b) => self.push_normal(NormalTerm::Bool(b), alloc),
-            Val::Int(v) => self.push_normal(NormalTerm::Int(v), alloc),
+            Val::Unit => self.push_normal(NormalTerm::Unit),
+            Val::Bool(b) => self.push_normal(NormalTerm::Bool(b)),
+            Val::Int(v) => self.push_normal(NormalTerm::Int(v)),
             Val::Closure { param_ty, .. } => {
-                let var_neu = self.push_neu(Neu::Var(depth), alloc)?;
-                let var_val = self.push_val(Val::Neutral { ty: param_ty, neu: var_neu }, alloc)?;
-                let body_val = self.apply_val(arena, val, var_val, next_rec, alloc)?;
+                let var_neu = self.push_neu(Neu::Var(depth))?;
+                let var_val = self.push_val(Val::Neutral { ty: param_ty, neu: var_neu })?;
+                let body_val = self.apply_val(arena, val, var_val, next_rec)?;
                 let child_depth = depth.checked_add(1).ok_or(NbeError::DepthExceeded)?;
-                let body_nf = self.reify_rec(arena, child_depth, body_val, next_rec, alloc)?;
-                self.push_normal(NormalTerm::Lam { param_ty, body: body_nf }, alloc)
+                let body_nf = self.reify_rec(arena, child_depth, body_val, next_rec)?;
+                self.push_normal(NormalTerm::Lam { param_ty, body: body_nf })
             }
             Val::Tuple { start, len } => {
                 let mut vals_copy =
-                    LinearGuard::new(UnmanagedVec::<ValId>::new(), move |v| v.free(alloc));
+                    LinearGuard::new(CompactVec::<ValId>::new(), move |v| v.drop_with(alloc));
                 let slice = self
                     .val_list
                     .as_slice()
                     .get(slice_range(start, len)?)
                     .ok_or(NbeError::InvalidIndex)?;
                 vals_copy
-                    .try_extend_from_slice(alloc, slice)
+                    .try_extend_from_slice(slice)
                     .map_err(|_| NbeError::AllocFailure)?;
 
                 let mut norms =
-                    LinearGuard::new(UnmanagedVec::<NormalId>::new(), move |v| v.free(alloc));
+                    LinearGuard::new(CompactVec::<NormalId>::new(), move |v| v.drop_with(alloc));
                 for &v in vals_copy.as_slice() {
-                    let nf = self.reify_rec(arena, depth, v, next_rec, alloc)?;
-                    norms.try_push(alloc, nf).map_err(|_| NbeError::AllocFailure)?;
+                    let nf = self.reify_rec(arena, depth, v, next_rec)?;
+                    norms.try_push(nf).map_err(|_| NbeError::AllocFailure)?;
                 }
                 let n_start = to_u32(self.normal_list.len())?;
                 let n_len = to_u32(norms.len())?;
                 self.normal_list
-                    .try_extend_from_slice(alloc, norms.as_slice())
+                    .try_extend_from_slice(norms.as_slice())
                     .map_err(|_| NbeError::AllocFailure)?;
-                self.push_normal(NormalTerm::Tuple { start: n_start, len: n_len }, alloc)
+                self.push_normal(NormalTerm::Tuple { start: n_start, len: n_len })
             }
             Val::Record { start, len } => {
                 let mut fields_copy =
-                    LinearGuard::new(UnmanagedVec::<ValField>::new(), move |v| v.free(alloc));
+                    LinearGuard::new(CompactVec::<ValField>::new(), move |v| v.drop_with(alloc));
                 let slice = self
                     .val_fields
                     .as_slice()
                     .get(slice_range(start, len)?)
                     .ok_or(NbeError::InvalidIndex)?;
                 fields_copy
-                    .try_extend_from_slice(alloc, slice)
+                    .try_extend_from_slice(slice)
                     .map_err(|_| NbeError::AllocFailure)?;
 
                 let mut norms =
-                    LinearGuard::new(UnmanagedVec::<NormalField>::new(), move |v| v.free(alloc));
+                    LinearGuard::new(CompactVec::<NormalField>::new(), move |v| v.drop_with(alloc));
                 for f in fields_copy.as_slice() {
-                    let nf = self.reify_rec(arena, depth, f.val, next_rec, alloc)?;
+                    let nf = self.reify_rec(arena, depth, f.val, next_rec)?;
                     norms
-                        .try_push(alloc, NormalField { label: f.label, term: nf })
+                        .try_push(NormalField { label: f.label, term: nf })
                         .map_err(|_| NbeError::AllocFailure)?;
                 }
                 norms.as_mut_slice().sort_unstable_by(|a, b| {
@@ -1670,99 +1754,97 @@ impl<'id> NbeEngine<'id> {
                 let n_start = to_u32(self.normal_fields.len())?;
                 let n_len = to_u32(norms.len())?;
                 self.normal_fields
-                    .try_extend_from_slice(alloc, norms.as_slice())
+                    .try_extend_from_slice(norms.as_slice())
                     .map_err(|_| NbeError::AllocFailure)?;
-                self.push_normal(NormalTerm::Record { start: n_start, len: n_len }, alloc)
+                self.push_normal(NormalTerm::Record { start: n_start, len: n_len })
             }
             Val::Array { elem_ty, start, len } => {
                 let mut vals_copy =
-                    LinearGuard::new(UnmanagedVec::<ValId>::new(), move |v| v.free(alloc));
+                    LinearGuard::new(CompactVec::<ValId>::new(), move |v| v.drop_with(alloc));
                 let slice = self
                     .val_list
                     .as_slice()
                     .get(slice_range(start, len)?)
                     .ok_or(NbeError::InvalidIndex)?;
                 vals_copy
-                    .try_extend_from_slice(alloc, slice)
+                    .try_extend_from_slice(slice)
                     .map_err(|_| NbeError::AllocFailure)?;
 
                 let mut norms =
-                    LinearGuard::new(UnmanagedVec::<NormalId>::new(), move |v| v.free(alloc));
+                    LinearGuard::new(CompactVec::<NormalId>::new(), move |v| v.drop_with(alloc));
                 for &v in vals_copy.as_slice() {
-                    let nf = self.reify_rec(arena, depth, v, next_rec, alloc)?;
-                    norms.try_push(alloc, nf).map_err(|_| NbeError::AllocFailure)?;
+                    let nf = self.reify_rec(arena, depth, v, next_rec)?;
+                    norms.try_push(nf).map_err(|_| NbeError::AllocFailure)?;
                 }
                 let n_start = to_u32(self.normal_list.len())?;
                 let n_len = to_u32(norms.len())?;
                 self.normal_list
-                    .try_extend_from_slice(alloc, norms.as_slice())
+                    .try_extend_from_slice(norms.as_slice())
                     .map_err(|_| NbeError::AllocFailure)?;
                 self.push_normal(
                     NormalTerm::Array { elem_ty, start: n_start, len: n_len },
-                    alloc,
                 )
             }
-            Val::TyUnit => self.push_normal(NormalTerm::TyUnit, alloc),
-            Val::TyBool => self.push_normal(NormalTerm::TyBool, alloc),
-            Val::TyInt(k) => self.push_normal(NormalTerm::TyInt(k), alloc),
-            Val::TyUniverse(u) => self.push_normal(NormalTerm::TyUniverse(u), alloc),
+            Val::TyUnit => self.push_normal(NormalTerm::TyUnit),
+            Val::TyBool => self.push_normal(NormalTerm::TyBool),
+            Val::TyInt(k) => self.push_normal(NormalTerm::TyInt(k)),
+            Val::TyUniverse(u) => self.push_normal(NormalTerm::TyUniverse(u)),
             Val::TyPi { domain, codomain_env, codomain_body } => {
-                let dom_nf = self.reify_rec(arena, depth, domain, next_rec, alloc)?;
+                let dom_nf = self.reify_rec(arena, depth, domain, next_rec)?;
                 let any_ty = self.find_any_or_first_type(arena);
-                let var_neu = self.push_neu(Neu::Var(depth), alloc)?;
-                let var_val = self.push_val(Val::Neutral { ty: any_ty, neu: var_neu }, alloc)?;
-                let child_env = self.extend_env(codomain_env, var_val, alloc)?;
-                let cod_val = self.eval_rec(arena, child_env, codomain_body, next_rec, alloc)?;
+                let var_neu = self.push_neu(Neu::Var(depth))?;
+                let var_val = self.push_val(Val::Neutral { ty: any_ty, neu: var_neu })?;
+                let child_env = self.extend_env(codomain_env, var_val)?;
+                let cod_val = self.eval_rec(arena, child_env, codomain_body, next_rec)?;
                 let child_depth = depth.checked_add(1).ok_or(NbeError::DepthExceeded)?;
-                let cod_nf = self.reify_rec(arena, child_depth, cod_val, next_rec, alloc)?;
+                let cod_nf = self.reify_rec(arena, child_depth, cod_val, next_rec)?;
                 self.push_normal(
                     NormalTerm::TyPi { domain: dom_nf, codomain_body: cod_nf },
-                    alloc,
                 )
             }
             Val::TyTuple { start, len } => {
                 let mut vals_copy =
-                    LinearGuard::new(UnmanagedVec::<ValId>::new(), move |v| v.free(alloc));
+                    LinearGuard::new(CompactVec::<ValId>::new(), move |v| v.drop_with(alloc));
                 let slice = self
                     .val_list
                     .as_slice()
                     .get(slice_range(start, len)?)
                     .ok_or(NbeError::InvalidIndex)?;
                 vals_copy
-                    .try_extend_from_slice(alloc, slice)
+                    .try_extend_from_slice(slice)
                     .map_err(|_| NbeError::AllocFailure)?;
 
                 let mut norms =
-                    LinearGuard::new(UnmanagedVec::<NormalId>::new(), move |v| v.free(alloc));
+                    LinearGuard::new(CompactVec::<NormalId>::new(), move |v| v.drop_with(alloc));
                 for &v in vals_copy.as_slice() {
-                    let nf = self.reify_rec(arena, depth, v, next_rec, alloc)?;
-                    norms.try_push(alloc, nf).map_err(|_| NbeError::AllocFailure)?;
+                    let nf = self.reify_rec(arena, depth, v, next_rec)?;
+                    norms.try_push(nf).map_err(|_| NbeError::AllocFailure)?;
                 }
                 let n_start = to_u32(self.normal_list.len())?;
                 let n_len = to_u32(norms.len())?;
                 self.normal_list
-                    .try_extend_from_slice(alloc, norms.as_slice())
+                    .try_extend_from_slice(norms.as_slice())
                     .map_err(|_| NbeError::AllocFailure)?;
-                self.push_normal(NormalTerm::TyTuple { start: n_start, len: n_len }, alloc)
+                self.push_normal(NormalTerm::TyTuple { start: n_start, len: n_len })
             }
             Val::TyRecord { start, len } => {
                 let mut fields_copy =
-                    LinearGuard::new(UnmanagedVec::<ValField>::new(), move |v| v.free(alloc));
+                    LinearGuard::new(CompactVec::<ValField>::new(), move |v| v.drop_with(alloc));
                 let slice = self
                     .val_fields
                     .as_slice()
                     .get(slice_range(start, len)?)
                     .ok_or(NbeError::InvalidIndex)?;
                 fields_copy
-                    .try_extend_from_slice(alloc, slice)
+                    .try_extend_from_slice(slice)
                     .map_err(|_| NbeError::AllocFailure)?;
 
                 let mut norms =
-                    LinearGuard::new(UnmanagedVec::<NormalField>::new(), move |v| v.free(alloc));
+                    LinearGuard::new(CompactVec::<NormalField>::new(), move |v| v.drop_with(alloc));
                 for f in fields_copy.as_slice() {
-                    let nf = self.reify_rec(arena, depth, f.val, next_rec, alloc)?;
+                    let nf = self.reify_rec(arena, depth, f.val, next_rec)?;
                     norms
-                        .try_push(alloc, NormalField { label: f.label, term: nf })
+                        .try_push(NormalField { label: f.label, term: nf })
                         .map_err(|_| NbeError::AllocFailure)?;
                 }
                 norms.as_mut_slice().sort_unstable_by(|a, b| {
@@ -1773,83 +1855,82 @@ impl<'id> NbeEngine<'id> {
                 let n_start = to_u32(self.normal_fields.len())?;
                 let n_len = to_u32(norms.len())?;
                 self.normal_fields
-                    .try_extend_from_slice(alloc, norms.as_slice())
+                    .try_extend_from_slice(norms.as_slice())
                     .map_err(|_| NbeError::AllocFailure)?;
-                self.push_normal(NormalTerm::TyRecord { start: n_start, len: n_len }, alloc)
+                self.push_normal(NormalTerm::TyRecord { start: n_start, len: n_len })
             }
             Val::TyArray { elem, len } => {
-                let elem_nf = self.reify_rec(arena, depth, elem, next_rec, alloc)?;
-                let len_nf = self.reify_rec(arena, depth, len, next_rec, alloc)?;
-                self.push_normal(NormalTerm::TyArray { elem: elem_nf, len: len_nf }, alloc)
+                let elem_nf = self.reify_rec(arena, depth, elem, next_rec)?;
+                let len_nf = self.reify_rec(arena, depth, len, next_rec)?;
+                self.push_normal(NormalTerm::TyArray { elem: elem_nf, len: len_nf })
             }
             Val::TyRefined { base, pred_env, pred_body } => {
-                let base_nf = self.reify_rec(arena, depth, base, next_rec, alloc)?;
+                let base_nf = self.reify_rec(arena, depth, base, next_rec)?;
                 let any_ty = self.find_any_or_first_type(arena);
-                let var_neu = self.push_neu(Neu::Var(depth), alloc)?;
-                let var_val = self.push_val(Val::Neutral { ty: any_ty, neu: var_neu }, alloc)?;
-                let child_env = self.extend_env(pred_env, var_val, alloc)?;
-                let pred_val = self.eval_rec(arena, child_env, pred_body, next_rec, alloc)?;
+                let var_neu = self.push_neu(Neu::Var(depth))?;
+                let var_val = self.push_val(Val::Neutral { ty: any_ty, neu: var_neu })?;
+                let child_env = self.extend_env(pred_env, var_val)?;
+                let pred_val = self.eval_rec(arena, child_env, pred_body, next_rec)?;
                 let child_depth = depth.checked_add(1).ok_or(NbeError::DepthExceeded)?;
-                let pred_nf = self.reify_rec(arena, child_depth, pred_val, next_rec, alloc)?;
+                let pred_nf = self.reify_rec(arena, child_depth, pred_val, next_rec)?;
                 self.push_normal(
                     NormalTerm::TyRefined { base: base_nf, pred_body: pred_nf },
-                    alloc,
                 )
             }
             // --- Type-directed eta-expansion on Neutrals! ---
             Val::Neutral { ty, neu } => {
                 let ty_node = arena.get_type(ty).unwrap_or(NbeType::Any);
                 match ty_node {
-                    NbeType::Unit => self.push_normal(NormalTerm::Unit, alloc),
+                    NbeType::Unit => self.push_normal(NormalTerm::Unit),
                     NbeType::Arrow { dom, cod } => {
-                        let var_neu = self.push_neu(Neu::Var(depth), alloc)?;
+                        let var_neu = self.push_neu(Neu::Var(depth))?;
                         let var_val =
-                            self.push_val(Val::Neutral { ty: dom, neu: var_neu }, alloc)?;
+                            self.push_val(Val::Neutral { ty: dom, neu: var_neu })?;
                         let app_neu =
-                            self.push_neu(Neu::App { fun: neu, arg: var_val }, alloc)?;
+                            self.push_neu(Neu::App { fun: neu, arg: var_val })?;
                         let app_val =
-                            self.push_val(Val::Neutral { ty: cod, neu: app_neu }, alloc)?;
+                            self.push_val(Val::Neutral { ty: cod, neu: app_neu })?;
                         let child_depth = depth.checked_add(1).ok_or(NbeError::DepthExceeded)?;
                         let body_nf =
-                            self.reify_rec(arena, child_depth, app_val, next_rec, alloc)?;
-                        self.push_normal(NormalTerm::Lam { param_ty: dom, body: body_nf }, alloc)
+                            self.reify_rec(arena, child_depth, app_val, next_rec)?;
+                        self.push_normal(NormalTerm::Lam { param_ty: dom, body: body_nf })
                     }
                     NbeType::Tuple { start, len } => {
                         let elem_tys = arena.type_slice(start, len)?;
                         let mut norms = LinearGuard::new(
-                            UnmanagedVec::<NormalId>::new(),
-                            move |v| v.free(alloc),
+                            CompactVec::<NormalId>::new(),
+                            move |v| v.drop_with(alloc),
                         );
                         for (i, &elem_ty) in elem_tys.iter().enumerate() {
                             let idx = to_u32(i)?;
                             let proj_neu =
-                                self.push_neu(Neu::TupleProj { base: neu, index: idx }, alloc)?;
+                                self.push_neu(Neu::TupleProj { base: neu, index: idx })?;
                             let proj_val = self
-                                .push_val(Val::Neutral { ty: elem_ty, neu: proj_neu }, alloc)?;
-                            let nf = self.reify_rec(arena, depth, proj_val, next_rec, alloc)?;
-                            norms.try_push(alloc, nf).map_err(|_| NbeError::AllocFailure)?;
+                                .push_val(Val::Neutral { ty: elem_ty, neu: proj_neu })?;
+                            let nf = self.reify_rec(arena, depth, proj_val, next_rec)?;
+                            norms.try_push(nf).map_err(|_| NbeError::AllocFailure)?;
                         }
                         let n_start = to_u32(self.normal_list.len())?;
                         let n_len = to_u32(norms.len())?;
                         self.normal_list
-                            .try_extend_from_slice(alloc, norms.as_slice())
+                            .try_extend_from_slice(norms.as_slice())
                             .map_err(|_| NbeError::AllocFailure)?;
-                        self.push_normal(NormalTerm::Tuple { start: n_start, len: n_len }, alloc)
+                        self.push_normal(NormalTerm::Tuple { start: n_start, len: n_len })
                     }
                     NbeType::Record { start, len } => {
                         let rec_fields = arena.type_field_slice(start, len)?;
                         let mut norms = LinearGuard::new(
-                            UnmanagedVec::<NormalField>::new(),
-                            move |v| v.free(alloc),
+                            CompactVec::<NormalField>::new(),
+                            move |v| v.drop_with(alloc),
                         );
                         for f in rec_fields {
                             let proj_neu = self
-                                .push_neu(Neu::RecordProj { base: neu, field: f.label }, alloc)?;
+                                .push_neu(Neu::RecordProj { base: neu, field: f.label })?;
                             let proj_val = self
-                                .push_val(Val::Neutral { ty: f.ty, neu: proj_neu }, alloc)?;
-                            let nf = self.reify_rec(arena, depth, proj_val, next_rec, alloc)?;
+                                .push_val(Val::Neutral { ty: f.ty, neu: proj_neu })?;
+                            let nf = self.reify_rec(arena, depth, proj_val, next_rec)?;
                             norms
-                                .try_push(alloc, NormalField { label: f.label, term: nf })
+                                .try_push(NormalField { label: f.label, term: nf })
                                 .map_err(|_| NbeError::AllocFailure)?;
                         }
                         norms.as_mut_slice().sort_unstable_by(|a, b| {
@@ -1860,28 +1941,28 @@ impl<'id> NbeEngine<'id> {
                         let n_start = to_u32(self.normal_fields.len())?;
                         let n_len = to_u32(norms.len())?;
                         self.normal_fields
-                            .try_extend_from_slice(alloc, norms.as_slice())
+                            .try_extend_from_slice(norms.as_slice())
                             .map_err(|_| NbeError::AllocFailure)?;
-                        self.push_normal(NormalTerm::Record { start: n_start, len: n_len }, alloc)
+                        self.push_normal(NormalTerm::Record { start: n_start, len: n_len })
                     }
                     NbeType::Any
                     | NbeType::Bool
                     | NbeType::Int(_)
                     | NbeType::Universe(_)
-                    | NbeType::Array { .. } => self.reify_neu(arena, depth, neu, next_rec, alloc),
+                    | NbeType::Array { .. } => self.reify_neu(arena, depth, neu, next_rec),
                 }
             }
         }
     }
 
-    fn reify_neu<A: Allocator>(
+    fn reify_neu(
         &mut self,
         arena: &NbeArena<'id>,
         depth: u32,
         neu_id: NeuId,
         rec_depth: u32,
-        alloc: &BrandedAlloc<'id, A>,
-    ) -> Result<NormalId, NbeError> {
+    ) -> Result<NormalId, NbeError>
+    using alloc: Alloc<'_> {
         self.burn_fuel()?;
         if rec_depth >= self.limits.max_depth {
             return Err(NbeError::DepthExceeded);
@@ -1896,55 +1977,54 @@ impl<'id> NbeEngine<'id> {
                     .checked_sub(lvl)
                     .and_then(|d| d.checked_sub(1))
                     .ok_or(NbeError::InvalidIndex)?;
-                self.push_normal(NormalTerm::Var(db_idx), alloc)
+                self.push_normal(NormalTerm::Var(db_idx))
             }
             Neu::App { fun, arg } => {
-                let fun_nf = self.reify_neu(arena, depth, fun, next_rec, alloc)?;
-                let arg_nf = self.reify_rec(arena, depth, arg, next_rec, alloc)?;
-                self.push_normal(NormalTerm::App { fun: fun_nf, arg: arg_nf }, alloc)
+                let fun_nf = self.reify_neu(arena, depth, fun, next_rec)?;
+                let arg_nf = self.reify_rec(arena, depth, arg, next_rec)?;
+                self.push_normal(NormalTerm::App { fun: fun_nf, arg: arg_nf })
             }
             Neu::UnOp { op, operand } => {
-                let op_nf = self.reify_neu(arena, depth, operand, next_rec, alloc)?;
-                self.push_normal(NormalTerm::UnOp { op, operand: op_nf }, alloc)
+                let op_nf = self.reify_neu(arena, depth, operand, next_rec)?;
+                self.push_normal(NormalTerm::UnOp { op, operand: op_nf })
             }
             Neu::BinOp { op, lhs, rhs } => {
-                let l_nf = self.reify_rec(arena, depth, lhs, next_rec, alloc)?;
-                let r_nf = self.reify_rec(arena, depth, rhs, next_rec, alloc)?;
+                let l_nf = self.reify_rec(arena, depth, lhs, next_rec)?;
+                let r_nf = self.reify_rec(arena, depth, rhs, next_rec)?;
                 let (a_nf, b_nf) = if op.is_commutative() {
                     let ord = self.cmp_normal(arena, l_nf, r_nf, 0)?;
                     if ord == Ordering::Greater { (r_nf, l_nf) } else { (l_nf, r_nf) }
                 } else {
                     (l_nf, r_nf)
                 };
-                self.push_normal(NormalTerm::BinOp { op, lhs: a_nf, rhs: b_nf }, alloc)
+                self.push_normal(NormalTerm::BinOp { op, lhs: a_nf, rhs: b_nf })
             }
             Neu::If { cond, then_env, then_br, else_env, else_br } => {
-                let c_nf = self.reify_neu(arena, depth, cond, next_rec, alloc)?;
-                let t_val = self.eval_rec(arena, then_env, then_br, next_rec, alloc)?;
-                let e_val = self.eval_rec(arena, else_env, else_br, next_rec, alloc)?;
-                let t_nf = self.reify_rec(arena, depth, t_val, next_rec, alloc)?;
-                let e_nf = self.reify_rec(arena, depth, e_val, next_rec, alloc)?;
+                let c_nf = self.reify_neu(arena, depth, cond, next_rec)?;
+                let t_val = self.eval_rec(arena, then_env, then_br, next_rec)?;
+                let e_val = self.eval_rec(arena, else_env, else_br, next_rec)?;
+                let t_nf = self.reify_rec(arena, depth, t_val, next_rec)?;
+                let e_nf = self.reify_rec(arena, depth, e_val, next_rec)?;
                 self.push_normal(
                     NormalTerm::If { cond: c_nf, then_br: t_nf, else_br: e_nf },
-                    alloc,
                 )
             }
             Neu::TupleProj { base, index } => {
-                let b_nf = self.reify_neu(arena, depth, base, next_rec, alloc)?;
-                self.push_normal(NormalTerm::TupleProj { base: b_nf, index }, alloc)
+                let b_nf = self.reify_neu(arena, depth, base, next_rec)?;
+                self.push_normal(NormalTerm::TupleProj { base: b_nf, index })
             }
             Neu::RecordProj { base, field } => {
-                let b_nf = self.reify_neu(arena, depth, base, next_rec, alloc)?;
-                self.push_normal(NormalTerm::RecordProj { base: b_nf, field }, alloc)
+                let b_nf = self.reify_neu(arena, depth, base, next_rec)?;
+                self.push_normal(NormalTerm::RecordProj { base: b_nf, field })
             }
             Neu::ArrayIndex { base, index } => {
-                let b_nf = self.reify_neu(arena, depth, base, next_rec, alloc)?;
-                let i_nf = self.reify_rec(arena, depth, index, next_rec, alloc)?;
-                self.push_normal(NormalTerm::ArrayIndex { base: b_nf, index: i_nf }, alloc)
+                let b_nf = self.reify_neu(arena, depth, base, next_rec)?;
+                let i_nf = self.reify_rec(arena, depth, index, next_rec)?;
+                self.push_normal(NormalTerm::ArrayIndex { base: b_nf, index: i_nf })
             }
             Neu::ArrayLen { base } => {
-                let b_nf = self.reify_neu(arena, depth, base, next_rec, alloc)?;
-                self.push_normal(NormalTerm::ArrayLen { base: b_nf }, alloc)
+                let b_nf = self.reify_neu(arena, depth, base, next_rec)?;
+                self.push_normal(NormalTerm::ArrayLen { base: b_nf })
             }
         }
     }
@@ -2279,7 +2359,12 @@ impl<'id> NbeEngine<'id> {
         norm: NormalId,
         alloc: &BrandedAlloc<'id, A>,
     ) -> Result<TermId, NbeError> {
-        self.normal_to_term_rec(arena, norm, 0, alloc)
+        let erased = Erased::new(alloc.alloc());
+        let alloc_cap = erased.handle();
+        let branded_alloc = alloc;
+        with alloc = alloc_cap {
+            self.normal_to_term_rec(arena, norm, 0, branded_alloc)
+        }
     }
 
     fn normal_to_term_rec<A: Allocator>(
@@ -2287,40 +2372,41 @@ impl<'id> NbeEngine<'id> {
         arena: &mut NbeArena<'id>,
         norm: NormalId,
         depth: u32,
-        alloc: &BrandedAlloc<'id, A>,
-    ) -> Result<TermId, NbeError> {
+        branded_alloc: &BrandedAlloc<'id, A>,
+    ) -> Result<TermId, NbeError>
+    using alloc: Alloc<'_> {
         if depth >= self.limits.max_depth {
             return Err(NbeError::DepthExceeded);
         }
         let next_depth = depth.checked_add(1).ok_or(NbeError::DepthExceeded)?;
         match self.get_normal(norm)? {
-            NormalTerm::Var(i) => arena.add_term(NbeTerm::Var(i), alloc),
-            NormalTerm::Unit => arena.add_term(NbeTerm::Unit, alloc),
-            NormalTerm::Bool(b) => arena.add_term(NbeTerm::Bool(b), alloc),
-            NormalTerm::Int(v) => arena.add_term(NbeTerm::Int(v), alloc),
+            NormalTerm::Var(i) => arena.add_term(NbeTerm::Var(i), branded_alloc),
+            NormalTerm::Unit => arena.add_term(NbeTerm::Unit, branded_alloc),
+            NormalTerm::Bool(b) => arena.add_term(NbeTerm::Bool(b), branded_alloc),
+            NormalTerm::Int(v) => arena.add_term(NbeTerm::Int(v), branded_alloc),
             NormalTerm::Lam { param_ty, body } => {
-                let b = self.normal_to_term_rec(arena, body, next_depth, alloc)?;
-                arena.add_term(NbeTerm::Lam { param_ty, body: b }, alloc)
+                let b = self.normal_to_term_rec(arena, body, next_depth, branded_alloc)?;
+                arena.add_term(NbeTerm::Lam { param_ty, body: b }, branded_alloc)
             }
             NormalTerm::App { fun, arg } => {
-                let f = self.normal_to_term_rec(arena, fun, next_depth, alloc)?;
-                let a = self.normal_to_term_rec(arena, arg, next_depth, alloc)?;
-                arena.add_term(NbeTerm::App { fun: f, arg: a }, alloc)
+                let f = self.normal_to_term_rec(arena, fun, next_depth, branded_alloc)?;
+                let a = self.normal_to_term_rec(arena, arg, next_depth, branded_alloc)?;
+                arena.add_term(NbeTerm::App { fun: f, arg: a }, branded_alloc)
             }
             NormalTerm::UnOp { op, operand } => {
-                let x = self.normal_to_term_rec(arena, operand, next_depth, alloc)?;
-                arena.add_term(NbeTerm::UnOp { op, operand: x }, alloc)
+                let x = self.normal_to_term_rec(arena, operand, next_depth, branded_alloc)?;
+                arena.add_term(NbeTerm::UnOp { op, operand: x }, branded_alloc)
             }
             NormalTerm::BinOp { op, lhs, rhs } => {
-                let l = self.normal_to_term_rec(arena, lhs, next_depth, alloc)?;
-                let r = self.normal_to_term_rec(arena, rhs, next_depth, alloc)?;
-                arena.add_term(NbeTerm::BinOp { op, lhs: l, rhs: r }, alloc)
+                let l = self.normal_to_term_rec(arena, lhs, next_depth, branded_alloc)?;
+                let r = self.normal_to_term_rec(arena, rhs, next_depth, branded_alloc)?;
+                arena.add_term(NbeTerm::BinOp { op, lhs: l, rhs: r }, branded_alloc)
             }
             NormalTerm::If { cond, then_br, else_br } => {
-                let c = self.normal_to_term_rec(arena, cond, next_depth, alloc)?;
-                let t = self.normal_to_term_rec(arena, then_br, next_depth, alloc)?;
-                let e = self.normal_to_term_rec(arena, else_br, next_depth, alloc)?;
-                arena.add_term(NbeTerm::If { cond: c, then_br: t, else_br: e }, alloc)
+                let c = self.normal_to_term_rec(arena, cond, next_depth, branded_alloc)?;
+                let t = self.normal_to_term_rec(arena, then_br, next_depth, branded_alloc)?;
+                let e = self.normal_to_term_rec(arena, else_br, next_depth, branded_alloc)?;
+                arena.add_term(NbeTerm::If { cond: c, then_br: t, else_br: e }, branded_alloc)
             }
             NormalTerm::Tuple { start, len } => {
                 let slice = self
@@ -2329,16 +2415,16 @@ impl<'id> NbeEngine<'id> {
                     .get(slice_range(start, len)?)
                     .ok_or(NbeError::InvalidIndex)?;
                 let mut tmp =
-                    LinearGuard::new(UnmanagedVec::<TermId>::new(), move |v| v.free(alloc));
+                    LinearGuard::new(CompactVec::<TermId>::new(), move |v| v.drop_with(alloc));
                 for &n in slice {
-                    let t = self.normal_to_term_rec(arena, n, next_depth, alloc)?;
-                    tmp.try_push(alloc, t).map_err(|_| NbeError::AllocFailure)?;
+                    let t = self.normal_to_term_rec(arena, n, next_depth, branded_alloc)?;
+                    tmp.try_push(t).map_err(|_| NbeError::AllocFailure)?;
                 }
-                arena.tuple(tmp.as_slice(), alloc)
+                arena.tuple(tmp.as_slice(), branded_alloc)
             }
             NormalTerm::TupleProj { base, index } => {
-                let b = self.normal_to_term_rec(arena, base, next_depth, alloc)?;
-                arena.add_term(NbeTerm::TupleProj { base: b, index }, alloc)
+                let b = self.normal_to_term_rec(arena, base, next_depth, branded_alloc)?;
+                arena.add_term(NbeTerm::TupleProj { base: b, index }, branded_alloc)
             }
             NormalTerm::Record { start, len } => {
                 let slice = self
@@ -2347,17 +2433,17 @@ impl<'id> NbeEngine<'id> {
                     .get(slice_range(start, len)?)
                     .ok_or(NbeError::InvalidIndex)?;
                 let mut tmp =
-                    LinearGuard::new(UnmanagedVec::<NbeTermField>::new(), move |v| v.free(alloc));
+                    LinearGuard::new(CompactVec::<NbeTermField>::new(), move |v| v.drop_with(alloc));
                 for f in slice {
-                    let t = self.normal_to_term_rec(arena, f.term, next_depth, alloc)?;
-                    tmp.try_push(alloc, NbeTermField { label: f.label, term: t })
+                    let t = self.normal_to_term_rec(arena, f.term, next_depth, branded_alloc)?;
+                    tmp.try_push(NbeTermField { label: f.label, term: t })
                         .map_err(|_| NbeError::AllocFailure)?;
                 }
-                arena.record(tmp.as_slice(), alloc)
+                arena.record(tmp.as_slice(), branded_alloc)
             }
             NormalTerm::RecordProj { base, field } => {
-                let b = self.normal_to_term_rec(arena, base, next_depth, alloc)?;
-                arena.add_term(NbeTerm::RecordProj { base: b, field }, alloc)
+                let b = self.normal_to_term_rec(arena, base, next_depth, branded_alloc)?;
+                arena.add_term(NbeTerm::RecordProj { base: b, field }, branded_alloc)
             }
             NormalTerm::Array { elem_ty, start, len } => {
                 let slice = self
@@ -2366,30 +2452,30 @@ impl<'id> NbeEngine<'id> {
                     .get(slice_range(start, len)?)
                     .ok_or(NbeError::InvalidIndex)?;
                 let mut tmp =
-                    LinearGuard::new(UnmanagedVec::<TermId>::new(), move |v| v.free(alloc));
+                    LinearGuard::new(CompactVec::<TermId>::new(), move |v| v.drop_with(alloc));
                 for &n in slice {
-                    let t = self.normal_to_term_rec(arena, n, next_depth, alloc)?;
-                    tmp.try_push(alloc, t).map_err(|_| NbeError::AllocFailure)?;
+                    let t = self.normal_to_term_rec(arena, n, next_depth, branded_alloc)?;
+                    tmp.try_push(t).map_err(|_| NbeError::AllocFailure)?;
                 }
-                arena.array(elem_ty, tmp.as_slice(), alloc)
+                arena.array(elem_ty, tmp.as_slice(), branded_alloc)
             }
             NormalTerm::ArrayIndex { base, index } => {
-                let b = self.normal_to_term_rec(arena, base, next_depth, alloc)?;
-                let i = self.normal_to_term_rec(arena, index, next_depth, alloc)?;
-                arena.add_term(NbeTerm::ArrayIndex { base: b, index: i }, alloc)
+                let b = self.normal_to_term_rec(arena, base, next_depth, branded_alloc)?;
+                let i = self.normal_to_term_rec(arena, index, next_depth, branded_alloc)?;
+                arena.add_term(NbeTerm::ArrayIndex { base: b, index: i }, branded_alloc)
             }
             NormalTerm::ArrayLen { base } => {
-                let b = self.normal_to_term_rec(arena, base, next_depth, alloc)?;
-                arena.add_term(NbeTerm::ArrayLen { base: b }, alloc)
+                let b = self.normal_to_term_rec(arena, base, next_depth, branded_alloc)?;
+                arena.add_term(NbeTerm::ArrayLen { base: b }, branded_alloc)
             }
-            NormalTerm::TyUnit => arena.add_term(NbeTerm::TyUnit, alloc),
-            NormalTerm::TyBool => arena.add_term(NbeTerm::TyBool, alloc),
-            NormalTerm::TyInt(k) => arena.add_term(NbeTerm::TyInt(k), alloc),
-            NormalTerm::TyUniverse(u) => arena.add_term(NbeTerm::TyUniverse(u), alloc),
+            NormalTerm::TyUnit => arena.add_term(NbeTerm::TyUnit, branded_alloc),
+            NormalTerm::TyBool => arena.add_term(NbeTerm::TyBool, branded_alloc),
+            NormalTerm::TyInt(k) => arena.add_term(NbeTerm::TyInt(k), branded_alloc),
+            NormalTerm::TyUniverse(u) => arena.add_term(NbeTerm::TyUniverse(u), branded_alloc),
             NormalTerm::TyPi { domain, codomain_body } => {
-                let d = self.normal_to_term_rec(arena, domain, next_depth, alloc)?;
-                let c = self.normal_to_term_rec(arena, codomain_body, next_depth, alloc)?;
-                arena.add_term(NbeTerm::TyPi { domain: d, codomain_body: c }, alloc)
+                let d = self.normal_to_term_rec(arena, domain, next_depth, branded_alloc)?;
+                let c = self.normal_to_term_rec(arena, codomain_body, next_depth, branded_alloc)?;
+                arena.add_term(NbeTerm::TyPi { domain: d, codomain_body: c }, branded_alloc)
             }
             NormalTerm::TyTuple { start, len } => {
                 let slice = self
@@ -2398,12 +2484,12 @@ impl<'id> NbeEngine<'id> {
                     .get(slice_range(start, len)?)
                     .ok_or(NbeError::InvalidIndex)?;
                 let mut tmp =
-                    LinearGuard::new(UnmanagedVec::<TermId>::new(), move |v| v.free(alloc));
+                    LinearGuard::new(CompactVec::<TermId>::new(), move |v| v.drop_with(alloc));
                 for &n in slice {
-                    let t = self.normal_to_term_rec(arena, n, next_depth, alloc)?;
-                    tmp.try_push(alloc, t).map_err(|_| NbeError::AllocFailure)?;
+                    let t = self.normal_to_term_rec(arena, n, next_depth, branded_alloc)?;
+                    tmp.try_push(t).map_err(|_| NbeError::AllocFailure)?;
                 }
-                arena.ty_level_tuple(tmp.as_slice(), alloc)
+                arena.ty_level_tuple(tmp.as_slice(), branded_alloc)
             }
             NormalTerm::TyRecord { start, len } => {
                 let slice = self
@@ -2412,23 +2498,23 @@ impl<'id> NbeEngine<'id> {
                     .get(slice_range(start, len)?)
                     .ok_or(NbeError::InvalidIndex)?;
                 let mut tmp =
-                    LinearGuard::new(UnmanagedVec::<NbeTermField>::new(), move |v| v.free(alloc));
+                    LinearGuard::new(CompactVec::<NbeTermField>::new(), move |v| v.drop_with(alloc));
                 for f in slice {
-                    let t = self.normal_to_term_rec(arena, f.term, next_depth, alloc)?;
-                    tmp.try_push(alloc, NbeTermField { label: f.label, term: t })
+                    let t = self.normal_to_term_rec(arena, f.term, next_depth, branded_alloc)?;
+                    tmp.try_push(NbeTermField { label: f.label, term: t })
                         .map_err(|_| NbeError::AllocFailure)?;
                 }
-                arena.ty_level_record(tmp.as_slice(), alloc)
+                arena.ty_level_record(tmp.as_slice(), branded_alloc)
             }
             NormalTerm::TyArray { elem, len } => {
-                let e = self.normal_to_term_rec(arena, elem, next_depth, alloc)?;
-                let l = self.normal_to_term_rec(arena, len, next_depth, alloc)?;
-                arena.add_term(NbeTerm::TyArray { elem: e, len: l }, alloc)
+                let e = self.normal_to_term_rec(arena, elem, next_depth, branded_alloc)?;
+                let l = self.normal_to_term_rec(arena, len, next_depth, branded_alloc)?;
+                arena.add_term(NbeTerm::TyArray { elem: e, len: l }, branded_alloc)
             }
             NormalTerm::TyRefined { base, pred_body } => {
-                let b = self.normal_to_term_rec(arena, base, next_depth, alloc)?;
-                let p = self.normal_to_term_rec(arena, pred_body, next_depth, alloc)?;
-                arena.add_term(NbeTerm::TyRefined { base: b, pred_body: p }, alloc)
+                let b = self.normal_to_term_rec(arena, base, next_depth, branded_alloc)?;
+                let p = self.normal_to_term_rec(arena, pred_body, next_depth, branded_alloc)?;
+                arena.add_term(NbeTerm::TyRefined { base: b, pred_body: p }, branded_alloc)
             }
         }
     }
@@ -2645,6 +2731,8 @@ impl<'id> NbeEngine<'id> {
     /// Consumes and frees all engine buffers using `alloc`.
     #[blaze::consumes]
     pub fn free<A: Allocator>(self, alloc: &BrandedAlloc<'id, A>) {
+        let erased = Erased::new(alloc.alloc());
+        let alloc_cap = erased.handle();
         let NbeEngine {
             envs,
             vals,
@@ -2656,14 +2744,14 @@ impl<'id> NbeEngine<'id> {
             normal_fields,
             ..
         } = self;
-        let _g0 = LinearGuard::new(normal_fields, move |v| v.free(alloc));
-        let _g1 = LinearGuard::new(normal_list, move |v| v.free(alloc));
-        let _g2 = LinearGuard::new(normals, move |v| v.free(alloc));
-        let _g3 = LinearGuard::new(neus, move |v| v.free(alloc));
-        let _g4 = LinearGuard::new(val_fields, move |v| v.free(alloc));
-        let _g5 = LinearGuard::new(val_list, move |v| v.free(alloc));
-        let _g6 = LinearGuard::new(vals, move |v| v.free(alloc));
-        envs.free(alloc);
+        let _g0 = LinearGuard::new(normal_fields, move |v| v.drop_with(alloc_cap));
+        let _g1 = LinearGuard::new(normal_list, move |v| v.drop_with(alloc_cap));
+        let _g2 = LinearGuard::new(normals, move |v| v.drop_with(alloc_cap));
+        let _g3 = LinearGuard::new(neus, move |v| v.drop_with(alloc_cap));
+        let _g4 = LinearGuard::new(val_fields, move |v| v.drop_with(alloc_cap));
+        let _g5 = LinearGuard::new(val_list, move |v| v.drop_with(alloc_cap));
+        let _g6 = LinearGuard::new(vals, move |v| v.drop_with(alloc_cap));
+        envs.drop_with(alloc_cap);
     }
 }
 

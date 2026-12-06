@@ -17,10 +17,9 @@ use blaze_check::sync::atomic::{AtomicU64, Ordering};
 use core::sync::atomic::{AtomicU64, Ordering};
 use core::{alloc::Allocator, num::NonZeroU64};
 
-use blaze_own::Vec;
 use blaze_tier::sample::SampleEntry;
 
-use super::SampleError;
+use super::{SampleError, Slots};
 
 /// A planted bug for the ring's interleaving control (rule 53). `pub(crate)`: only the tests
 /// choose.
@@ -78,7 +77,7 @@ impl Slot {
 
 /// A fixed single-producer single-consumer ring of sample entries with a dropped count.
 pub struct Ring<A: Allocator> {
-    slots: Vec<Slot, A>,
+    slots: Slots<Slot, A>,
     capacity: NonZeroU64,
     /// Entries pushed (the producer's position); only the producer stores it.
     tail: AtomicU64,
@@ -95,12 +94,7 @@ impl<A: Allocator> Ring<A> {
         let Some(count) = NonZeroU64::new(u64::from(capacity)) else {
             return Err(SampleError::Zero { what: "the sample ring's capacity" });
         };
-        let mut slots = Vec::try_with_capacity_in(capacity as usize, alloc)
-            .map_err(|_| SampleError::Alloc { what: "the sample ring", count: u64::from(capacity) })?;
-        for _ in 0..capacity {
-            // Within the capacity reserved just above: no growth.
-            slots.push(Slot::empty());
-        }
+        let slots = Slots::try_new(capacity, "the sample ring", alloc, || Ok(Slot::empty()))?;
         Ok(Ring { slots, capacity: count, tail: AtomicU64::new(0), head: AtomicU64::new(0), dropped: AtomicU64::new(0) })
     }
 

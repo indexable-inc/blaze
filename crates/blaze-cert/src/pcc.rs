@@ -14,11 +14,15 @@
 //! Everything here is `#![no_std]`, `#![forbid(unsafe_code)]`, sans-IO, and explicitly allocated
 //! via [`Alloc`].
 
+use core::fmt;
+
 use blaze_int::Int;
+use blaze_own::cap::String;
 use blaze_own::{AString, Alloc, format_in};
 
 pub use crate::bv_lrat::LratTrimStats;
 use crate::bv_lrat::{trim_lrat_for_cnf, verify_lrat_text};
+use crate::guarded::{Guarded, format_scratch, guard};
 use crate::lean_kernel::{DEFAULT_ALLOWED_AXIOMS, KernelEnv};
 
 /// Current canonical `BLAZE-PCC-V1` envelope format version.
@@ -149,9 +153,8 @@ pub struct PccEnvelope<'a> {
 /// Rule-74 proof token minted ONLY by [`verify_pcc_envelope`] after full BLAKE3 integrity,
 /// effect-policy compliance, and fresh zero-trust TCB kernel verification.
 /// Private constructor prevents forging outside this module.
-#[derive(Debug)]
 pub struct VerifiedArtifact<'a> {
-    item: AString<'a>,
+    item: Guarded<'a, String>,
     kind: CertKind,
     effects: EffectManifest,
     spec_blake3: [u8; 32],
@@ -160,9 +163,23 @@ pub struct VerifiedArtifact<'a> {
     checked_steps: u32,
 }
 
+impl fmt::Debug for VerifiedArtifact<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("VerifiedArtifact")
+            .field("item", &self.item())
+            .field("kind", &self.kind)
+            .field("effects", &self.effects)
+            .field("spec_blake3", &self.spec_blake3)
+            .field("impl_blake3", &self.impl_blake3)
+            .field("envelope_blake3", &self.envelope_blake3)
+            .field("checked_steps", &self.checked_steps)
+            .finish()
+    }
+}
+
 impl<'a> VerifiedArtifact<'a> {
     pub fn item(&self) -> &str {
-        self.item.as_str()
+        self.item.0.as_str()
     }
 
     pub fn kind(&self) -> CertKind {
@@ -201,14 +218,21 @@ pub fn blake3_bytes(data: &[u8]) -> [u8; 32] {
 
 /// Encode a 32-byte digest as a 64-character lowercase hexadecimal [`AString`].
 pub fn hex_encode_32<'a>(digest: &[u8; 32], alloc: Alloc<'a>) -> AString<'a> {
-    let mut out = AString::with_capacity_in(64, alloc);
-    for &byte in digest {
-        let hi = usize::from(byte >> 4);
-        let lo = usize::from(byte & 0x0f);
-        out.push(char::from(HEX_DIGITS[hi]));
-        out.push(char::from(HEX_DIGITS[lo]));
+    let bytes = hex_bytes(digest);
+    AString::from_str_in(hex_str(&bytes), alloc)
+}
+
+fn hex_bytes(digest: &[u8; 32]) -> [u8; 64] {
+    let mut bytes = [0; 64];
+    for (pair, &byte) in bytes.chunks_exact_mut(2).zip(digest) {
+        pair[0] = HEX_DIGITS[usize::from(byte >> 4)];
+        pair[1] = HEX_DIGITS[usize::from(byte & 0x0f)];
     }
-    out
+    bytes
+}
+
+fn hex_str(bytes: &[u8; 64]) -> &str {
+    core::str::from_utf8(bytes).expect("hex digits are ASCII")
 }
 
 fn hex_nibble(byte: u8) -> Option<u8> {
@@ -334,14 +358,16 @@ fn seal_inner<'a>(
 }
 
 fn pack_cnf_lrat<'a>(cnf: &str, lrat: &str, alloc: Alloc<'a>) -> AString<'a> {
-    let header_a = format_in!(alloc, "cnf_len:{}\n", cnf.len());
-    let header_b = format_in!(alloc, "lrat_len:{}\n", lrat.len());
+    let header_a = format_scratch(alloc, format_args!("cnf_len:{}\n", cnf.len()));
+    let header_b = format_scratch(alloc, format_args!("lrat_len:{}\n", lrat.len()));
+    let header_a = header_a.0.as_str();
+    let header_b = header_b.0.as_str();
     let total = header_a.len() + cnf.len() + 1 + header_b.len() + lrat.len() + 1;
     let mut out = AString::with_capacity_in(total, alloc);
-    out.push_str(header_a.as_str());
+    out.push_str(header_a);
     out.push_str(cnf);
     out.push('\n');
-    out.push_str(header_b.as_str());
+    out.push_str(header_b);
     out.push_str(lrat);
     out.push('\n');
     out
@@ -564,25 +590,27 @@ pub fn seal_cic_export<'a>(
 /// Deterministic canonical text wire format (`BLAZE-PCC-V1`) with length-prefixed payloads so
 /// arbitrary newlines/symbols round-trip losslessly.
 pub fn serialize_envelope<'a>(env: &PccEnvelope<'a>, alloc: Alloc<'a>) -> AString<'a> {
-    let spec_hex = hex_encode_32(&env.spec_blake3, alloc);
-    let impl_hex = hex_encode_32(&env.impl_blake3, alloc);
-    let cert_hex = hex_encode_32(&env.cert_blake3, alloc);
-    let env_hex = hex_encode_32(&env.envelope_blake3, alloc);
     let effect_bits = env.effects.encode_flags();
     let kind_tag = env.kind.as_tag();
 
-    let header = format_in!(
+    let header = format_scratch(
         alloc,
-        "{WIRE_MAGIC}\nversion: {}\nkind: {kind_tag}\neffects: {effect_bits}\nspec_blake3: {}\nimpl_blake3: {}\ncert_blake3: {}\nenvelope_blake3: {}\n",
-        env.version,
-        spec_hex.as_str(),
-        impl_hex.as_str(),
-        cert_hex.as_str(),
-        env_hex.as_str(),
+        format_args!(
+            "{WIRE_MAGIC}\nversion: {}\nkind: {kind_tag}\neffects: {effect_bits}\nspec_blake3: {}\nimpl_blake3: {}\ncert_blake3: {}\nenvelope_blake3: {}\n",
+            env.version,
+            hex_str(&hex_bytes(&env.spec_blake3)),
+            hex_str(&hex_bytes(&env.impl_blake3)),
+            hex_str(&hex_bytes(&env.cert_blake3)),
+            hex_str(&hex_bytes(&env.envelope_blake3)),
+        ),
     );
-    let item_hdr = format_in!(alloc, "item_len: {}\n", env.item.len());
-    let pa_hdr = format_in!(alloc, "payload_a_len: {}\n", env.payload_a.len());
-    let pb_hdr = format_in!(alloc, "payload_b_len: {}\n", env.payload_b.len());
+    let item_hdr = format_scratch(alloc, format_args!("item_len: {}\n", env.item.len()));
+    let pa_hdr = format_scratch(alloc, format_args!("payload_a_len: {}\n", env.payload_a.len()));
+    let pb_hdr = format_scratch(alloc, format_args!("payload_b_len: {}\n", env.payload_b.len()));
+    let header = header.0.as_str();
+    let item_hdr = item_hdr.0.as_str();
+    let pa_hdr = pa_hdr.0.as_str();
+    let pb_hdr = pb_hdr.0.as_str();
 
     let total = header.len()
         + item_hdr.len()
@@ -598,14 +626,14 @@ pub fn serialize_envelope<'a>(env: &PccEnvelope<'a>, alloc: Alloc<'a>) -> AStrin
         + 1;
 
     let mut out = AString::with_capacity_in(total, alloc);
-    out.push_str(header.as_str());
-    out.push_str(item_hdr.as_str());
+    out.push_str(header);
+    out.push_str(item_hdr);
     out.push_str(env.item.as_str());
     out.push('\n');
-    out.push_str(pa_hdr.as_str());
+    out.push_str(pa_hdr);
     out.push_str(env.payload_a.as_str());
     out.push('\n');
-    out.push_str(pb_hdr.as_str());
+    out.push_str(pb_hdr);
     out.push_str(env.payload_b.as_str());
     out.push('\n');
     out.push_str(WIRE_END);
@@ -813,7 +841,9 @@ pub fn verify_pcc_envelope<'a>(
         }
     };
 
-    let item_owned = AString::from_str_in(env.item.as_str(), alloc);
+    let item_owned = with alloc = alloc {
+        guard(String::from_str(env.item.as_str()), alloc)
+    };
     Ok(VerifiedArtifact {
         item: item_owned,
         kind: env.kind,
@@ -837,9 +867,11 @@ pub fn verify_pcc_wire<'a>(
 
 #[cfg(test)]
 mod tests {
-    use blaze_own::{AString, AVec, Alloc};
+    use blaze_own::cap::String;
+    use blaze_own::{AVec, Alloc};
 
-    use crate::lean_kernel::{Decl, KernelEnv, NameId};
+    use crate::guarded::{Guarded, guard};
+    use crate::lean_kernel::{Decl, KernelEnv};
     use crate::pcc::{
         CertKind, EffectManifest, PCC_FORMAT_VERSION, hex_encode_32, seal_bitvec_lrat,
         seal_cic_export, seal_coinductive_lrat, serialize_envelope, verify_pcc_wire,
@@ -849,14 +881,21 @@ mod tests {
         blaze_own::testing::heap().alloc()
     }
 
-    fn flip_one_wire_byte(wire: &str, needle: &str, replacement: &str, alloc: Alloc<'static>) -> AString<'static> {
+    fn flip_one_wire_byte<'a>(
+        wire: &str,
+        needle: &str,
+        replacement: &str,
+        alloc: Alloc<'a>,
+    ) -> Guarded<'a, String> {
         assert_eq!(needle.len(), replacement.len());
         let pos = wire.find(needle).expect("needle must exist in wire");
-        let mut out = AString::with_capacity_in(wire.len(), alloc);
-        out.push_str(&wire[..pos]);
-        out.push_str(replacement);
-        out.push_str(&wire[pos + needle.len()..]);
-        out
+        with alloc = alloc {
+            let mut out = guard(String::with_capacity(wire.len()), alloc);
+            out.0.push_str(&wire[..pos]);
+            out.0.push_str(replacement);
+            out.0.push_str(&wire[pos + needle.len()..]);
+            out
+        }
     }
 
     #[test]
@@ -896,31 +935,31 @@ mod tests {
         // Tamper 1 byte inside payload_a (preserving byte length) -> MUST fail.
         let tampered_payload = flip_one_wire_byte(wire.as_str(), "-1 0\n", "-2 0\n", alloc);
         let payload_err = verify_pcc_wire(
-            tampered_payload.as_str(),
+            tampered_payload.0.as_str(),
             &EffectManifest::pure_total(),
             alloc,
         );
         assert!(payload_err.is_err(), "1-byte payload tamper must be rejected");
 
         // Tamper 1 byte inside envelope_blake3 header digest -> MUST fail.
-        let env_line = {
-            let mut s = AString::from_str_in("envelope_blake3: ", alloc);
-            s.push_str(expected_hex.as_str());
-            s
-        };
-        let mut flipped_hex = AString::from_str_in("envelope_blake3: ", alloc);
         let first_ch = expected_hex.as_bytes()[0];
         let alt_ch = if first_ch == b'0' { '1' } else { '0' };
-        flipped_hex.push(alt_ch);
-        flipped_hex.push_str(&expected_hex.as_str()[1..]);
+        let (env_line, flipped_hex) = with alloc = alloc {
+            let mut env_line = guard(String::from_str("envelope_blake3: "), alloc);
+            env_line.0.push_str(expected_hex.as_str());
+            let mut flipped_hex = guard(String::from_str("envelope_blake3: "), alloc);
+            flipped_hex.0.push(alt_ch);
+            flipped_hex.0.push_str(&expected_hex.as_str()[1..]);
+            (env_line, flipped_hex)
+        };
         let tampered_digest = flip_one_wire_byte(
             wire.as_str(),
-            env_line.as_str(),
-            flipped_hex.as_str(),
+            env_line.0.as_str(),
+            flipped_hex.0.as_str(),
             alloc,
         );
         let digest_err = verify_pcc_wire(
-            tampered_digest.as_str(),
+            tampered_digest.0.as_str(),
             &EffectManifest::pure_total(),
             alloc,
         );
@@ -1004,11 +1043,9 @@ mod tests {
         let thm_ty = kenv.mk_forall(prop, inner_ty);
         let inner_pf = kenv.mk_lam(b0, b0);
         let thm_pf = kenv.mk_lam(prop, inner_pf);
-        let empty_params: AVec<'static, NameId> = AVec::new_in(alloc);
-
         kenv.check_decl(Decl::Def {
             name: thm_name,
-            level_params: empty_params,
+            level_params: AVec::new_in(alloc),
             ty: thm_ty,
             value: thm_pf,
             is_theorem: true,

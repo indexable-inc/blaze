@@ -24,7 +24,6 @@ use core::ffi::{c_int, c_void};
 use core::ptr;
 use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
-use blaze_own::Vec;
 use blaze_sys::Timespec;
 use blaze_sys::linux::sample::{TimerId, timer_create_thread_cpu, timer_delete, timer_settime};
 use blaze_sys::posix::signal;
@@ -64,7 +63,7 @@ struct Slot<A: Allocator> {
 
 /// The program threads' sampling state: a fixed table, each slot with its ring, allocated once.
 pub struct Table<A: Allocator> {
-    slots: Vec<Slot<A>, A>,
+    slots: super::Slots<Slot<A>, A>,
     code: CodeRange,
     plan: Plan,
     signal: c_int,
@@ -93,11 +92,8 @@ impl<A: Allocator + Clone + Sync + 'static> Table<A> {
         if threads == 0 {
             return Err(SampleError::Zero { what: "the sampler's thread table" });
         }
-        let mut slots = Vec::try_with_capacity_in(threads as usize, alloc.clone())
-            .map_err(|_| SampleError::Alloc { what: "the sampler's thread table", count: u64::from(threads) })?;
-        for _ in 0..threads {
-            // Within the capacity reserved just above: no growth.
-            slots.push(Slot {
+        let slots = super::Slots::try_new(threads, "the sampler's thread table", alloc.clone(), || {
+            Ok(Slot {
                 phase: AtomicU32::new(FREE),
                 tid: AtomicU32::new(0),
                 index: AtomicU32::new(0),
@@ -107,8 +103,8 @@ impl<A: Allocator + Clone + Sync + 'static> Table<A> {
                 timer: AtomicUsize::new(0),
                 has_timer: AtomicBool::new(false),
                 ring: Ring::try_new_in(ring_capacity, alloc.clone())?,
-            });
-        }
+            })
+        })?;
         Ok(Table { slots, code, plan, signal, stopped: AtomicBool::new(false) })
     }
 

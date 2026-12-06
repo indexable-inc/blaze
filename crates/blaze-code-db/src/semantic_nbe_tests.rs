@@ -37,7 +37,7 @@ fn semantic_and_nbe_zero_stored_allocators_and_zero_leaks() {
         assert_eq!(mem::size_of::<ProofCertDigest>(), 32);
         assert_eq!(mem::size_of::<BlzPgoKey>(), 32);
         assert_eq!(mem::size_of::<WarmCodeKey>(), 32);
-        // Each `UnmanagedVec` is 16 bytes (ptr, len, cap) with ZERO stored allocator!
+        // The private capability vectors retain 16-byte buffers and store no allocator.
         assert_eq!(mem::size_of::<RenamePreservationIndex<'_>>(), 48);
         assert_eq!(mem::size_of::<NbeArena<'_>>(), 128);
         assert_eq!(mem::size_of::<SemanticArena<'_>>(), 208);

@@ -27,7 +27,6 @@ use core::alloc::Allocator;
 use core::ffi::{CStr, c_int};
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
-use blaze_own::Vec;
 
 use super::clock::Clock;
 use super::ring::Ring;
@@ -116,7 +115,7 @@ struct Slot {
 
 /// The program threads the control thread samples: a fixed table, allocated once.
 pub struct Threads<A: Allocator> {
-    slots: Vec<Slot, A>,
+    slots: super::Slots<Slot, A>,
 }
 
 /// A registered thread's place in the table, given back by [`Threads::end`].
@@ -131,18 +130,15 @@ impl<A: Allocator> Threads<A> {
         if capacity == 0 {
             return Err(SampleError::Zero { what: "the sampler's thread table" });
         }
-        let mut slots = Vec::try_with_capacity_in(capacity as usize, alloc)
-            .map_err(|_| SampleError::Alloc { what: "the sampler's thread table", count: u64::from(capacity) })?;
-        for _ in 0..capacity {
-            // Within the capacity reserved just above: no growth.
-            slots.push(Slot {
+        let slots = super::Slots::try_new(capacity, "the sampler's thread table", alloc, || {
+            Ok(Slot {
                 phase: AtomicU32::new(FREE),
                 port: AtomicU32::new(0),
                 index: AtomicU32::new(0),
                 low: AtomicU64::new(0),
                 high: AtomicU64::new(0),
-            });
-        }
+            })
+        })?;
         Ok(Threads { slots })
     }
 

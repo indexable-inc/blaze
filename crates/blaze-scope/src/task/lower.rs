@@ -19,9 +19,11 @@
 use core::fmt;
 
 use blaze_file_items::{Outline, syntax_kind};
-use blaze_hash::{HashMap, HashSet};
+use blaze_hash::HashMap;
+use blaze_hash::cap::{Map, Set};
 use blaze_id::{ContentId, CrateItemKey, ItemKey};
 use blaze_ids::Hasher;
+use blaze_own::cap::Vec;
 use blaze_own::{AString, AVec, Alloc, BString, Bump};
 use blaze_surface::{
     AttrKind, BuiltinAttr, BuiltinDerive, CallRole, CallShape, ChildModDecl, CrateRootBuilder, CrateRootHead, DeclaredItem,
@@ -32,6 +34,8 @@ use blaze_surface::{
 
 use blaze_surface::builtin_attrs::{BUILTIN_ATTRS, PRELUDE_ATTR_MACROS, read_by_toolchain};
 use blaze_surface::tool_attrs::TOOLS;
+
+use crate::guarded::{Guarded, guard};
 
 use super::Variant;
 use super::attr_value::{AttrCall, AttrValueRefusal, attr_string, read_call};
@@ -2888,8 +2892,8 @@ pub fn lower_in_out<'p: 't, 't, 'o, 's, 'a: 't, W: Walked + ?Sized>(cx: LowerCx<
         scratch,
         bump,
         stack: AVec::new_in(scratch),
-        seen: HashMap::new_in(scratch),
-        checked: HashSet::new_in(scratch),
+        seen: guard(Map::new(), scratch),
+        checked: guard(Set::new(), scratch),
         checks_sent: 0,
         out: Lowered {
             decls: DeclsBuilder::new_in(alloc),
@@ -2937,19 +2941,21 @@ pub fn lower_in_out<'p: 't, 't, 'o, 's, 'a: 't, W: Walked + ?Sized>(cx: LowerCx<
             low.proc_macro(*export);
         }
     }
-    let mut runs: AVec<'s, (usize, usize)> = AVec::new_in(scratch);
-    runs.push(children_run(outline, fragment.items));
-    while let Some(run) = runs.last_mut() {
-        if run.0 >= run.1 {
-            runs.pop();
-            continue;
-        }
-        let at = run.0;
-        let item = &outline.items()[at];
-        run.0 = item.end.at();
-        let idx = ItemIndex(u32::try_from(at).expect("an outline's entries are counted in u32"));
-        if low.item(idx, item) {
-            runs.push(children_run(outline, Some(idx)));
+    with alloc = scratch {
+        let mut runs = guard(Vec::new(), scratch);
+        runs.0.push(children_run(outline, fragment.items));
+        while let Some(run) = runs.0.as_mut_slice().last_mut() {
+            if run.0 >= run.1 {
+                runs.0.pop();
+                continue;
+            }
+            let at = run.0;
+            let item = &outline.items()[at];
+            run.0 = item.end.at();
+            let idx = ItemIndex(u32::try_from(at).expect("an outline's entries are counted in u32"));
+            if low.item(idx, item) {
+                runs.0.push(children_run(outline, Some(idx)));
+            }
         }
     }
     low.out
@@ -2999,9 +3005,9 @@ struct Lower<'c, 'o, 's, 't, 'a, W: ?Sized> {
     /// `cfg_attr`'s attributes not yet read, for [`Cfg::attr`].
     stack: AVec<'s, &'t str>,
     /// How many entries of each owner, kind and name this fragment has keyed: [`Lower::key`].
-    seen: HashMap<(ItemKey, &'t str, &'t str), u32, Alloc<'s>>,
+    seen: Guarded<'s, Map<(ItemKey, &'t str, &'t str), u32>>,
     /// The attribute checks sent, by path and textual span: [`Lower::attr_checks`].
-    checked: HashSet<(&'t str, usize), Alloc<'s>>,
+    checked: Guarded<'s, Set<(&'t str, usize)>>,
     /// How many of `out.decls.calls` are attribute checks.
     checks_sent: usize,
     out: Lowered<'t, 'a, 'o>,
@@ -3013,10 +3019,12 @@ impl<'o, 's, 't, 'a: 't, W: Walked + ?Sized> Lower<'_, 'o, 's, 't, 'a, W> {
     /// under two `#[cfg]`s): an item added, removed or moved changes no other item's key, so
     /// no record that names one changes with it (rule 71: positions are never in a key).
     fn key(&mut self, owner: ItemKey, tag: &'t str, name: &'t str) -> ItemKey {
-        let n = self.seen.entry((owner, tag, name)).or_insert(0);
-        let key = key_of(self.krate, owner, tag, name, *n);
-        *n += 1;
-        key
+        with alloc = self.scratch {
+            let n = self.seen.0.entry((owner, tag, name)).or_insert(0);
+            let key = key_of(self.krate, owner, tag, name, *n);
+            *n += 1;
+            key
+        }
     }
 
     fn loc(&self, offset: u32) -> Loc {
@@ -3047,7 +3055,10 @@ impl<'o, 's, 't, 'a: 't, W: Walked + ?Sized> Lower<'_, 'o, 's, 't, 'a, W> {
         for &path in checks {
             let d = &self.out.decls;
             let span = d.macro_rules.len() + d.mods.len() + d.calls.len() - self.checks_sent;
-            if !self.checked.insert((path, span)) {
+            let first = with alloc = self.scratch {
+                self.checked.0.insert((path, span))
+            };
+            if !first {
                 continue;
             }
             let Some(parsed) = parse_path_marked_in(path, self.krate, &|s| self.mark_of(s), self.scratch, self.alloc) else {
@@ -3942,17 +3953,19 @@ pub fn crate_root<'t, 'a>(
             None => notes.push(RootNote::MacroUseNotInGraph { name: entry.name }),
         }
     }
-    let mut exports: AVec<'a, (&'t str, ItemKey, MacroShapes)> = AVec::new_in(alloc);
-    let mut seen: HashSet<&'t str, Alloc<'a>> = HashSet::new_in(alloc);
-    for &(name, def, shapes) in input.macro_exports {
-        if seen.insert(name) {
-            exports.push((name, def, shapes));
-        } else {
-            notes.push(RootNote::MacroExportedTwice { name });
+    with alloc = alloc {
+        let mut exports = guard(Vec::new(), alloc);
+        let mut seen = guard(Set::new(), alloc);
+        for &(name, def, shapes) in input.macro_exports {
+            if seen.0.insert(name) {
+                exports.0.push((name, def, shapes));
+            } else {
+                notes.push(RootNote::MacroExportedTwice { name });
+            }
         }
+        exports.0.sort_unstable();
+        cr.macro_exports.extend_from_slice(exports.0.as_slice());
     }
-    exports.sort();
-    cr.macro_exports.extend_from_slice(&exports);
     // The tool namespaces (`blaze` among them): the lowering's own set, the same function.
     cr.tools.extend_from_slice(&crate_tools(attrs, alloc));
     // The built-in attribute scope: built-in attributes only (sorted in their one home); the

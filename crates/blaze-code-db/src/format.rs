@@ -30,7 +30,8 @@ use blaze_git::ssh_sign::Ed25519SigningKey;
 use blaze_id::{ContentId, ItemKey};
 use blaze_item_merkle::{MerkleError, NodeDigest, TreeDigest};
 use blaze_own::planted::{NoPlant, Planted};
-use blaze_own::{BrandedAlloc, LinearGuard, UnmanagedVec};
+use blaze_own::cap::CompactVec;
+use blaze_own::{Alloc, BrandedAlloc, DropWith, Erased, LinearGuard, UnmanagedVec};
 use bstd::block::{BlockError, WalWatermark};
 use bstd::crypto::ed25519;
 
@@ -483,6 +484,23 @@ pub(crate) fn alloc_vec<'id, T, A: Allocator>(
     cap: usize,
 ) -> Result<UnmanagedVec<'id, T>, CodeDbError> {
     UnmanagedVec::try_with_capacity_in(alloc, cap).map_err(|_| CodeDbError::AllocFailure)
+}
+
+#[inline]
+pub(crate) fn push_cap_bytes(out: &mut CompactVec<u8>, data: &[u8]) -> Result<(), CodeDbError>
+using alloc: Alloc<'_> {
+    out.try_extend_from_slice(data).map_err(|_| CodeDbError::AllocFailure)
+}
+
+#[inline]
+fn push_cap_padded_8(out: &mut CompactVec<u8>, data: &[u8]) -> Result<(), CodeDbError>
+using alloc: Alloc<'_> {
+    push_cap_bytes(out, data)?;
+    let pad_len = align_up_8(data.len())? - data.len();
+    if let Some(zeros) = [0u8; 8].get(..pad_len) {
+        push_cap_bytes(out, zeros)?;
+    }
+    Ok(())
 }
 
 #[inline]
@@ -982,14 +1000,14 @@ pub fn encode_snapshot_record<'id, A: Allocator>(
     input: &SnapshotInput<'_>,
     alloc: &BrandedAlloc<'id, A>,
 ) -> Result<(SnapshotDigest, UnmanagedVec<'id, u8>), CodeDbError> {
+    let erased = Erased::new(alloc.alloc());
+    let alloc_cap = erased.handle();
     let mut parents = LinearGuard::new(
-        alloc_vec(alloc, input.parents.len())?,
-        move |v: UnmanagedVec<'id, SnapshotDigest>| v.free(alloc),
+        with alloc = alloc_cap { CompactVec::try_from_slice(input.parents) }
+            .map_err(|_| CodeDbError::AllocFailure)?,
+        move |v: CompactVec<SnapshotDigest>| v.drop_with(alloc_cap),
     );
-    parents
-        .try_extend_from_slice(alloc, input.parents)
-        .map_err(|_| CodeDbError::AllocFailure)?;
-    parents.sort_unstable();
+    parents.as_mut_slice().sort_unstable();
     for pair in parents.as_slice().windows(2) {
         if pair[0] == pair[1] {
             return Err(CodeDbError::NotStrictlySorted);
@@ -997,16 +1015,17 @@ pub fn encode_snapshot_record<'id, A: Allocator>(
     }
 
     let mut crates = LinearGuard::new(
-        alloc_vec(alloc, input.crates.len())?,
-        move |v: UnmanagedVec<'id, usize>| v.free(alloc),
+        with alloc = alloc_cap { CompactVec::try_with_capacity(input.crates.len()) }
+            .map_err(|_| CodeDbError::AllocFailure)?,
+        move |v: CompactVec<usize>| v.drop_with(alloc_cap),
     );
     for (i, c) in input.crates.iter().enumerate() {
         if c.crate_name.is_empty() {
             return Err(CodeDbError::InvalidName { what: "crate name" });
         }
-        crates.try_push(alloc, i).map_err(|_| CodeDbError::AllocFailure)?;
+        with alloc = alloc_cap { crates.try_push(i) }.map_err(|_| CodeDbError::AllocFailure)?;
     }
-    crates.sort_unstable_by(|&a, &b| input.crates[a].crate_name.cmp(input.crates[b].crate_name));
+    crates.as_mut_slice().sort_unstable_by(|&a, &b| input.crates[a].crate_name.cmp(input.crates[b].crate_name));
     for pair in crates.as_slice().windows(2) {
         if input.crates[pair[0]].crate_name == input.crates[pair[1]].crate_name {
             return Err(CodeDbError::NotStrictlySorted);
@@ -1014,14 +1033,15 @@ pub fn encode_snapshot_record<'id, A: Allocator>(
     }
 
     let mut modules = LinearGuard::new(
-        alloc_vec(alloc, input.modules.len())?,
-        move |v: UnmanagedVec<'id, usize>| v.free(alloc),
+        with alloc = alloc_cap { CompactVec::try_with_capacity(input.modules.len()) }
+            .map_err(|_| CodeDbError::AllocFailure)?,
+        move |v: CompactVec<usize>| v.drop_with(alloc_cap),
     );
     for (i, m) in input.modules.iter().enumerate() {
         validate_rel_path(m.rel_path)?;
-        modules.try_push(alloc, i).map_err(|_| CodeDbError::AllocFailure)?;
+        with alloc = alloc_cap { modules.try_push(i) }.map_err(|_| CodeDbError::AllocFailure)?;
     }
-    modules.sort_unstable_by(|&a, &b| input.modules[a].rel_path.cmp(input.modules[b].rel_path));
+    modules.as_mut_slice().sort_unstable_by(|&a, &b| input.modules[a].rel_path.cmp(input.modules[b].rel_path));
     for pair in modules.as_slice().windows(2) {
         if input.modules[pair[0]].rel_path == input.modules[pair[1]].rel_path {
             return Err(CodeDbError::NotStrictlySorted);
@@ -1029,14 +1049,15 @@ pub fn encode_snapshot_record<'id, A: Allocator>(
     }
 
     let mut assets = LinearGuard::new(
-        alloc_vec(alloc, input.assets.len())?,
-        move |v: UnmanagedVec<'id, usize>| v.free(alloc),
+        with alloc = alloc_cap { CompactVec::try_with_capacity(input.assets.len()) }
+            .map_err(|_| CodeDbError::AllocFailure)?,
+        move |v: CompactVec<usize>| v.drop_with(alloc_cap),
     );
     for (i, a) in input.assets.iter().enumerate() {
         validate_rel_path(a.rel_path)?;
-        assets.try_push(alloc, i).map_err(|_| CodeDbError::AllocFailure)?;
+        with alloc = alloc_cap { assets.try_push(i) }.map_err(|_| CodeDbError::AllocFailure)?;
     }
-    assets.sort_unstable_by(|&a, &b| input.assets[a].rel_path.cmp(input.assets[b].rel_path));
+    assets.as_mut_slice().sort_unstable_by(|&a, &b| input.assets[a].rel_path.cmp(input.assets[b].rel_path));
     for pair in assets.as_slice().windows(2) {
         if input.assets[pair[0]].rel_path == input.assets[pair[1]].rel_path {
             return Err(CodeDbError::NotStrictlySorted);
@@ -1044,14 +1065,15 @@ pub fn encode_snapshot_record<'id, A: Allocator>(
     }
 
     let mut origins = LinearGuard::new(
-        alloc_vec(alloc, input.origin_map.len())?,
-        move |v: UnmanagedVec<'id, usize>| v.free(alloc),
+        with alloc = alloc_cap { CompactVec::try_with_capacity(input.origin_map.len()) }
+            .map_err(|_| CodeDbError::AllocFailure)?,
+        move |v: CompactVec<usize>| v.drop_with(alloc_cap),
     );
     for (i, o) in input.origin_map.iter().enumerate() {
         validate_rel_path(o.rel_path)?;
-        origins.try_push(alloc, i).map_err(|_| CodeDbError::AllocFailure)?;
+        with alloc = alloc_cap { origins.try_push(i) }.map_err(|_| CodeDbError::AllocFailure)?;
     }
-    origins.sort_unstable_by(|&a, &b| {
+    origins.as_mut_slice().sort_unstable_by(|&a, &b| {
         input.origin_map[a].rel_path.cmp(input.origin_map[b].rel_path)
     });
     for pair in origins.as_slice().windows(2) {
@@ -1072,48 +1094,51 @@ pub fn encode_snapshot_record<'id, A: Allocator>(
         _ => AttestationDigest::EMPTY,
     };
 
-    // Build payload body first into a branded buffer so exact total length and digests are one pass.
+    // Build payload body first into a scratch buffer so exact total length and digests are one pass.
     let mut body = LinearGuard::new(
-        alloc_vec(alloc, 256)?,
-        move |v: UnmanagedVec<'id, u8>| v.free(alloc),
+        with alloc = alloc_cap { CompactVec::try_with_capacity(256) }
+            .map_err(|_| CodeDbError::AllocFailure)?,
+        move |v: CompactVec<u8>| v.drop_with(alloc_cap),
     );
-    for p in parents.as_slice() {
-        push_bytes(&mut body, p.as_bytes(), alloc)?;
-    }
-    for &idx in crates.as_slice() {
-        let c = input.crates[idx];
-        let name_len =
-            u32::try_from(c.crate_name.len()).map_err(|_| CodeDbError::LengthOverflow)?;
-        push_bytes(&mut body, &name_len.to_le_bytes(), alloc)?;
-        push_bytes(&mut body, &c.module_count.to_le_bytes(), alloc)?;
-        push_bytes(&mut body, c.root_tree.as_bytes(), alloc)?;
-        push_padded_8(&mut body, c.crate_name.as_bytes(), alloc)?;
-    }
-    for &idx in modules.as_slice() {
-        let m = input.modules[idx];
-        let path_len = u32::try_from(m.rel_path.len()).map_err(|_| CodeDbError::LengthOverflow)?;
-        push_bytes(&mut body, &path_len.to_le_bytes(), alloc)?;
-        push_bytes(&mut body, &0u32.to_le_bytes(), alloc)?;
-        push_bytes(&mut body, m.module_digest.as_bytes(), alloc)?;
-        push_bytes(&mut body, m.tree_digest.as_bytes(), alloc)?;
-        push_padded_8(&mut body, m.rel_path.as_bytes(), alloc)?;
-    }
-    for &idx in assets.as_slice() {
-        let a = input.assets[idx];
-        let path_len = u32::try_from(a.rel_path.len()).map_err(|_| CodeDbError::LengthOverflow)?;
-        push_bytes(&mut body, &path_len.to_le_bytes(), alloc)?;
-        push_bytes(&mut body, &0u32.to_le_bytes(), alloc)?;
-        push_bytes(&mut body, &a.byte_len.to_le_bytes(), alloc)?;
-        push_bytes(&mut body, &a.content_id.0, alloc)?;
-        push_padded_8(&mut body, a.rel_path.as_bytes(), alloc)?;
-    }
-    for &idx in origins.as_slice() {
-        let o = input.origin_map[idx];
-        let path_len = u32::try_from(o.rel_path.len()).map_err(|_| CodeDbError::LengthOverflow)?;
-        push_bytes(&mut body, &path_len.to_le_bytes(), alloc)?;
-        push_bytes(&mut body, &0u32.to_le_bytes(), alloc)?;
-        push_bytes(&mut body, &o.original_bytes_id.0, alloc)?;
-        push_padded_8(&mut body, o.rel_path.as_bytes(), alloc)?;
+    with alloc = alloc_cap {
+        for p in parents.as_slice() {
+            push_cap_bytes(&mut body, p.as_bytes())?;
+        }
+        for &idx in crates.as_slice() {
+            let c = input.crates[idx];
+            let name_len =
+                u32::try_from(c.crate_name.len()).map_err(|_| CodeDbError::LengthOverflow)?;
+            push_cap_bytes(&mut body, &name_len.to_le_bytes())?;
+            push_cap_bytes(&mut body, &c.module_count.to_le_bytes())?;
+            push_cap_bytes(&mut body, c.root_tree.as_bytes())?;
+            push_cap_padded_8(&mut body, c.crate_name.as_bytes())?;
+        }
+        for &idx in modules.as_slice() {
+            let m = input.modules[idx];
+            let path_len = u32::try_from(m.rel_path.len()).map_err(|_| CodeDbError::LengthOverflow)?;
+            push_cap_bytes(&mut body, &path_len.to_le_bytes())?;
+            push_cap_bytes(&mut body, &0u32.to_le_bytes())?;
+            push_cap_bytes(&mut body, m.module_digest.as_bytes())?;
+            push_cap_bytes(&mut body, m.tree_digest.as_bytes())?;
+            push_cap_padded_8(&mut body, m.rel_path.as_bytes())?;
+        }
+        for &idx in assets.as_slice() {
+            let a = input.assets[idx];
+            let path_len = u32::try_from(a.rel_path.len()).map_err(|_| CodeDbError::LengthOverflow)?;
+            push_cap_bytes(&mut body, &path_len.to_le_bytes())?;
+            push_cap_bytes(&mut body, &0u32.to_le_bytes())?;
+            push_cap_bytes(&mut body, &a.byte_len.to_le_bytes())?;
+            push_cap_bytes(&mut body, &a.content_id.0)?;
+            push_cap_padded_8(&mut body, a.rel_path.as_bytes())?;
+        }
+        for &idx in origins.as_slice() {
+            let o = input.origin_map[idx];
+            let path_len = u32::try_from(o.rel_path.len()).map_err(|_| CodeDbError::LengthOverflow)?;
+            push_cap_bytes(&mut body, &path_len.to_le_bytes())?;
+            push_cap_bytes(&mut body, &0u32.to_le_bytes())?;
+            push_cap_bytes(&mut body, &o.original_bytes_id.0)?;
+            push_cap_padded_8(&mut body, o.rel_path.as_bytes())?;
+        }
     }
 
     let parent_count = u32::try_from(parents.len()).map_err(|_| CodeDbError::LengthOverflow)?;
@@ -1637,7 +1662,7 @@ pub struct AttestationInput<'a> {
     pub tested_nodes: &'a [NodeDigest],
 }
 
-fn build_attestation_preimage<'id, A: Allocator>(
+fn build_attestation_preimage(
     snapshot_digest: SnapshotDigest,
     prev_attestation: AttestationDigest,
     signer_pubkey: &[u8; 32],
@@ -1646,26 +1671,26 @@ fn build_attestation_preimage<'id, A: Allocator>(
     timestamp_ns: u64,
     command: &[u8],
     sorted_nodes: &[NodeDigest],
-    alloc: &BrandedAlloc<'id, A>,
-) -> Result<UnmanagedVec<'id, u8>, CodeDbError> {
+) -> Result<CompactVec<u8>, CodeDbError>
+using alloc: Alloc<'_> {
     let cap = 16 + 32 + 32 + 32 + 2 + 8 + 4 + command.len() + 4 + sorted_nodes.len() * 32;
     let mut pre = LinearGuard::new(
-        alloc_vec(alloc, cap)?,
-        move |v: UnmanagedVec<'id, u8>| v.free(alloc),
+        CompactVec::try_with_capacity(cap).map_err(|_| CodeDbError::AllocFailure)?,
+        move |v: CompactVec<u8>| v.drop_with(alloc),
     );
-    push_bytes(&mut pre, DOMAIN_ATTESTATION_SIG, alloc)?;
-    push_bytes(&mut pre, snapshot_digest.as_bytes(), alloc)?;
-    push_bytes(&mut pre, prev_attestation.as_bytes(), alloc)?;
-    push_bytes(&mut pre, signer_pubkey, alloc)?;
-    push_bytes(&mut pre, &[verdict.as_u8(), sandbox_policy.as_u8()], alloc)?;
-    push_bytes(&mut pre, &timestamp_ns.to_le_bytes(), alloc)?;
+    push_cap_bytes(&mut pre, DOMAIN_ATTESTATION_SIG)?;
+    push_cap_bytes(&mut pre, snapshot_digest.as_bytes())?;
+    push_cap_bytes(&mut pre, prev_attestation.as_bytes())?;
+    push_cap_bytes(&mut pre, signer_pubkey)?;
+    push_cap_bytes(&mut pre, &[verdict.as_u8(), sandbox_policy.as_u8()])?;
+    push_cap_bytes(&mut pre, &timestamp_ns.to_le_bytes())?;
     let cmd_len = u32::try_from(command.len()).map_err(|_| CodeDbError::LengthOverflow)?;
     let node_count = u32::try_from(sorted_nodes.len()).map_err(|_| CodeDbError::LengthOverflow)?;
-    push_bytes(&mut pre, &cmd_len.to_le_bytes(), alloc)?;
-    push_bytes(&mut pre, command, alloc)?;
-    push_bytes(&mut pre, &node_count.to_le_bytes(), alloc)?;
+    push_cap_bytes(&mut pre, &cmd_len.to_le_bytes())?;
+    push_cap_bytes(&mut pre, command)?;
+    push_cap_bytes(&mut pre, &node_count.to_le_bytes())?;
     for n in sorted_nodes {
-        push_bytes(&mut pre, n.as_bytes(), alloc)?;
+        push_cap_bytes(&mut pre, n.as_bytes())?;
     }
     Ok(LinearGuard::dismiss(pre))
 }
@@ -1677,14 +1702,14 @@ pub fn encode_attestation_record<'id, A: Allocator>(
     signing_key: &Ed25519SigningKey,
     alloc: &BrandedAlloc<'id, A>,
 ) -> Result<(AttestationDigest, UnmanagedVec<'id, u8>), CodeDbError> {
+    let erased = Erased::new(alloc.alloc());
+    let alloc_cap = erased.handle();
     let mut nodes = LinearGuard::new(
-        alloc_vec(alloc, input.tested_nodes.len())?,
-        move |v: UnmanagedVec<'id, NodeDigest>| v.free(alloc),
+        with alloc = alloc_cap { CompactVec::try_from_slice(input.tested_nodes) }
+            .map_err(|_| CodeDbError::AllocFailure)?,
+        move |v: CompactVec<NodeDigest>| v.drop_with(alloc_cap),
     );
-    nodes
-        .try_extend_from_slice(alloc, input.tested_nodes)
-        .map_err(|_| CodeDbError::AllocFailure)?;
-    nodes.sort_unstable();
+    nodes.as_mut_slice().sort_unstable();
     // Deduplicate sorted nodes.
     let mut write = 0usize;
     for read in 0..nodes.len() {
@@ -1698,18 +1723,19 @@ pub fn encode_attestation_record<'id, A: Allocator>(
 
     let signer_pubkey = *signing_key.public_key();
     let preimage = LinearGuard::new(
-        build_attestation_preimage(
-            input.snapshot_digest,
-            input.prev_attestation,
-            &signer_pubkey,
-            input.verdict,
-            input.sandbox_policy,
-            input.timestamp_ns,
-            input.command.as_bytes(),
-            nodes.as_slice(),
-            alloc,
-        )?,
-        move |v: UnmanagedVec<'id, u8>| v.free(alloc),
+        with alloc = alloc_cap {
+            build_attestation_preimage(
+                input.snapshot_digest,
+                input.prev_attestation,
+                &signer_pubkey,
+                input.verdict,
+                input.sandbox_policy,
+                input.timestamp_ns,
+                input.command.as_bytes(),
+                nodes.as_slice(),
+            )
+        }?,
+        move |v: CompactVec<u8>| v.drop_with(alloc_cap),
     );
     let signature = signing_key.sign(preimage.as_slice());
 
@@ -1851,9 +1877,12 @@ impl<'b> VerifiedAttestation<'b> {
         let command = core::str::from_utf8(cmd_slice).map_err(|_| CodeDbError::InvalidUtf8)?;
         let nodes_bytes = bytes.get(nodes_start..nodes_end).ok_or(CodeDbError::Truncated)?;
 
+        let erased = Erased::new(alloc.alloc());
+        let alloc_cap = erased.handle();
         let mut parsed_nodes = LinearGuard::new(
-            alloc_vec(alloc, node_count)?,
-            move |v: UnmanagedVec<'id, NodeDigest>| v.free(alloc),
+            with alloc = alloc_cap { CompactVec::try_with_capacity(node_count) }
+                .map_err(|_| CodeDbError::AllocFailure)?,
+            move |v: CompactVec<NodeDigest>| v.drop_with(alloc_cap),
         );
         let mut prev_node: Option<NodeDigest> = None;
         for chunk in nodes_bytes.chunks_exact(32) {
@@ -1865,22 +1894,23 @@ impl<'b> VerifiedAttestation<'b> {
                 return Err(CodeDbError::NotStrictlySorted);
             }
             prev_node = Some(nd);
-            parsed_nodes.try_push(alloc, nd).map_err(|_| CodeDbError::AllocFailure)?;
+            with alloc = alloc_cap { parsed_nodes.try_push(nd) }.map_err(|_| CodeDbError::AllocFailure)?;
         }
 
         let preimage = LinearGuard::new(
-            build_attestation_preimage(
-                snapshot_digest,
-                prev_attestation,
-                &signer_pubkey,
-                verdict,
-                sandbox_policy,
-                timestamp_ns,
-                cmd_slice,
-                parsed_nodes.as_slice(),
-                alloc,
-            )?,
-            move |v: UnmanagedVec<'id, u8>| v.free(alloc),
+            with alloc = alloc_cap {
+                build_attestation_preimage(
+                    snapshot_digest,
+                    prev_attestation,
+                    &signer_pubkey,
+                    verdict,
+                    sandbox_policy,
+                    timestamp_ns,
+                    cmd_slice,
+                    parsed_nodes.as_slice(),
+                )
+            }?,
+            move |v: CompactVec<u8>| v.drop_with(alloc_cap),
         );
 
         if !plant.has(CodeDbPlant::SkipAttestationVerify) {
@@ -2000,33 +2030,37 @@ pub struct IndexRow {
     pub slab_offset: u64,
 }
 
+pub(crate) fn sort_and_dedup_index(rows: &mut CompactVec<IndexRow>) {
+    rows.as_mut_slice().sort_unstable_by(|a, b| a.digest.cmp(&b.digest).then(a.kind.cmp(&b.kind)));
+    let mut write = 0usize;
+    for read in 0..rows.len() {
+        let cur = rows[read];
+        if write > 0
+            && rows[write - 1].digest == cur.digest
+            && rows[write - 1].kind == cur.kind
+        {
+            rows[write - 1] = cur;
+        } else {
+            rows[write] = cur;
+            write += 1;
+        }
+    }
+    rows.truncate(write);
+}
+
 /// Encodes a sorted `BZIX01` 256-bucket fanout index record.
 pub fn encode_index_record<'id, A: Allocator>(
     rows: &[IndexRow],
     alloc: &BrandedAlloc<'id, A>,
 ) -> Result<UnmanagedVec<'id, u8>, CodeDbError> {
+    let erased = Erased::new(alloc.alloc());
+    let alloc_cap = erased.handle();
     let mut sorted = LinearGuard::new(
-        alloc_vec(alloc, rows.len())?,
-        move |v: UnmanagedVec<'id, IndexRow>| v.free(alloc),
+        with alloc = alloc_cap { CompactVec::try_from_slice(rows) }
+            .map_err(|_| CodeDbError::AllocFailure)?,
+        move |v: CompactVec<IndexRow>| v.drop_with(alloc_cap),
     );
-    sorted.try_extend_from_slice(alloc, rows).map_err(|_| CodeDbError::AllocFailure)?;
-    sorted.sort_unstable_by(|a, b| a.digest.cmp(&b.digest).then(a.kind.cmp(&b.kind)));
-
-    // Deduplicate by `(digest, kind)`, keeping the newest entry if duplicated.
-    let mut write = 0usize;
-    for read in 0..sorted.len() {
-        let cur = sorted[read];
-        if write > 0
-            && sorted[write - 1].digest == cur.digest
-            && sorted[write - 1].kind == cur.kind
-        {
-            sorted[write - 1] = cur;
-        } else {
-            sorted[write] = cur;
-            write += 1;
-        }
-    }
-    sorted.truncate(write);
+    sort_and_dedup_index(&mut sorted);
 
     let count_u32 = u32::try_from(sorted.len()).map_err(|_| CodeDbError::LengthOverflow)?;
     let rows_bytes = sorted.len().checked_mul(INDEX_ROW_SIZE).ok_or(CodeDbError::LengthOverflow)?;
@@ -2174,15 +2208,18 @@ pub fn encode_refs_record<'id, A: Allocator>(
     refs: &[RefRow<'_>],
     alloc: &BrandedAlloc<'id, A>,
 ) -> Result<UnmanagedVec<'id, u8>, CodeDbError> {
+    let erased = Erased::new(alloc.alloc());
+    let alloc_cap = erased.handle();
     let mut order = LinearGuard::new(
-        alloc_vec(alloc, refs.len())?,
-        move |v: UnmanagedVec<'id, usize>| v.free(alloc),
+        with alloc = alloc_cap { CompactVec::try_with_capacity(refs.len()) }
+            .map_err(|_| CodeDbError::AllocFailure)?,
+        move |v: CompactVec<usize>| v.drop_with(alloc_cap),
     );
     for (i, r) in refs.iter().enumerate() {
         validate_ref_name(r.name)?;
-        order.try_push(alloc, i).map_err(|_| CodeDbError::AllocFailure)?;
+        with alloc = alloc_cap { order.try_push(i) }.map_err(|_| CodeDbError::AllocFailure)?;
     }
-    order.sort_unstable_by(|&a, &b| refs[a].name.cmp(refs[b].name));
+    order.as_mut_slice().sort_unstable_by(|&a, &b| refs[a].name.cmp(refs[b].name));
     for pair in order.as_slice().windows(2) {
         if refs[pair[0]].name == refs[pair[1]].name {
             return Err(CodeDbError::NotStrictlySorted);
@@ -2190,16 +2227,19 @@ pub fn encode_refs_record<'id, A: Allocator>(
     }
 
     let mut body = LinearGuard::new(
-        alloc_vec(alloc, refs.len() * 48)?,
-        move |v: UnmanagedVec<'id, u8>| v.free(alloc),
+        with alloc = alloc_cap { CompactVec::try_with_capacity(refs.len() * 48) }
+            .map_err(|_| CodeDbError::AllocFailure)?,
+        move |v: CompactVec<u8>| v.drop_with(alloc_cap),
     );
-    for &idx in order.as_slice() {
-        let r = refs[idx];
-        let name_len = u32::try_from(r.name.len()).map_err(|_| CodeDbError::LengthOverflow)?;
-        push_bytes(&mut body, &name_len.to_le_bytes(), alloc)?;
-        push_bytes(&mut body, &0u32.to_le_bytes(), alloc)?;
-        push_bytes(&mut body, r.target.as_bytes(), alloc)?;
-        push_padded_8(&mut body, r.name.as_bytes(), alloc)?;
+    with alloc = alloc_cap {
+        for &idx in order.as_slice() {
+            let r = refs[idx];
+            let name_len = u32::try_from(r.name.len()).map_err(|_| CodeDbError::LengthOverflow)?;
+            push_cap_bytes(&mut body, &name_len.to_le_bytes())?;
+            push_cap_bytes(&mut body, &0u32.to_le_bytes())?;
+            push_cap_bytes(&mut body, r.target.as_bytes())?;
+            push_cap_padded_8(&mut body, r.name.as_bytes())?;
+        }
     }
 
     let count = u32::try_from(order.len()).map_err(|_| CodeDbError::LengthOverflow)?;

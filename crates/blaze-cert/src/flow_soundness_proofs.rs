@@ -41,6 +41,8 @@
 
 use blaze_own::{AString, AVec, Alloc, format_in};
 
+use crate::report::format_counterexample;
+
 use crate::bv_lrat::{
     BvBinOp, BvBuilder, BvCmp, BvCounterexample, BvId, BvOpts, BvVerdict, PredId, prove_bv,
 };
@@ -132,28 +134,6 @@ fn bv_saturating_sub(b: &mut BvBuilder<'_>, x: BvId, y: BvId, zero: BvId) -> BvI
     let x_ge_y = b.cmp(BvCmp::Uge, x, y);
     let diff = b.bv_bin(BvBinOp::Sub, x, y);
     b.bv_ite(x_ge_y, diff, zero)
-}
-
-fn format_counterexample<'a>(ce: &BvCounterexample<'_>, alloc: Alloc<'a>) -> AString<'a> {
-    let mut out = AString::new_in(alloc);
-    for (i, entry) in ce.bv_values.as_slice().iter().enumerate() {
-        if i > 0 {
-            out.push_str(", ");
-        }
-        let part = format_in!(alloc, "{}:u{}={}", entry.0.as_str(), entry.1, entry.2);
-        out.push_str(part.as_str());
-    }
-    for entry in ce.bool_values.as_slice() {
-        if !out.is_empty() {
-            out.push_str(", ");
-        }
-        let part = format_in!(alloc, "{}:bool={}", entry.0.as_str(), entry.1);
-        out.push_str(part.as_str());
-    }
-    if out.is_empty() {
-        out.push_str("<empty counterexample>");
-    }
-    out
 }
 
 fn lookup_bv(ce: &BvCounterexample<'_>, name: &str) -> Option<u64> {

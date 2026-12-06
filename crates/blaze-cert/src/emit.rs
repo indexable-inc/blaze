@@ -33,19 +33,21 @@
 //! most [`MAX_EMIT_ROWS`] rows (rule 18).
 
 use blaze_int::len32;
+use blaze_own::cap::Vec as CapVec;
 use blaze_own::{Alloc, Vec};
 use blaze_solve::assembly::{Clause, EnvId, Goal, Rule, Source};
 use blaze_solve::error::{SolveError, Stop};
 use blaze_solve::eval::Solver;
-use blaze_solve::facts::{Ask, Facts, Read};
+use blaze_solve::facts::{Ask, Facts};
 use blaze_solve::fold::{self, Scratch};
 use blaze_solve::term::{Certainty, Def, Flags, Lang, List, Pred, Ty, TyKind, TypingMode, VarKind};
 use blaze_solve::tys::{Relate, Tys};
 use blaze_solve::witness::Derivations;
 use blaze_solve::{alias, builtin, coherence, structural, trait_goals};
 
-use crate::check::{CheckError, Checker, Cost, RowRule, import_list};
+use crate::check::{CheckError, Checker, Cost, FactReads, RowRule, import_list};
 use crate::derivation::{BuildError, Builder, Builtin, By, StepId};
+use crate::guarded::{Guarded, guard};
 
 pub const MAX_EMIT_ROWS: usize = 1 << 16;
 pub const MAX_EMIT_DEPTH: usize = 1 << 10;
@@ -153,17 +155,18 @@ pub struct Emitter<'a> {
     alloc: Alloc<'a>,
     checker: Checker<'a>,
     scratch: Scratch<'a>,
-    reads: Vec<Read, Alloc<'a>>,
-    env: Vec<Clause, Alloc<'a>>,
-    frames: Vec<Open, Alloc<'a>>,
-    args: Vec<Ty, Alloc<'a>>,
-    kids: Vec<Pred, Alloc<'a>>,
-    ids: Vec<StepId, Alloc<'a>>,
+    reads: FactReads<'a>,
+    env: Guarded<'a, CapVec<Clause>>,
+    frames: Guarded<'a, CapVec<Open>>,
+    args: Guarded<'a, CapVec<Ty>>,
+    kids: Guarded<'a, CapVec<Pred>>,
+    ids: Guarded<'a, CapVec<StepId>>,
     /// Rows written, by goal (sorted): a goal two rows need is one row.
-    memo: Vec<(Pred, StepId), Alloc<'a>>,
+    memo: Guarded<'a, CapVec<(Pred, StepId)>>,
     /// Back-edges waiting for their ancestor's row: (back-edge, the ancestor's frame index).
-    backs: Vec<(StepId, usize), Alloc<'a>>,
-    list: Vec<Ty, Alloc<'a>>,
+    backs: Guarded<'a, CapVec<(StepId, usize)>>,
+    list: Guarded<'a, CapVec<Ty>>,
+    // The solver's Tys::unify writes deferred pairs into this buffer.
     deferred: Vec<(Ty, Ty), Alloc<'a>>,
     count: Count,
 }
@@ -174,15 +177,15 @@ impl<'a> Emitter<'a> {
             alloc,
             checker: Checker::new_in(alloc),
             scratch: Scratch::new_in(alloc),
-            reads: Vec::new_in(alloc),
-            env: Vec::new_in(alloc),
-            frames: Vec::new_in(alloc),
-            args: Vec::new_in(alloc),
-            kids: Vec::new_in(alloc),
-            ids: Vec::new_in(alloc),
-            memo: Vec::new_in(alloc),
-            backs: Vec::new_in(alloc),
-            list: Vec::new_in(alloc),
+            reads: FactReads::new(alloc),
+            env: guard(CapVec::new(), alloc),
+            frames: guard(CapVec::new(), alloc),
+            args: guard(CapVec::new(), alloc),
+            kids: guard(CapVec::new(), alloc),
+            ids: guard(CapVec::new(), alloc),
+            memo: guard(CapVec::new(), alloc),
+            backs: guard(CapVec::new(), alloc),
+            list: guard(CapVec::new(), alloc),
             deferred: Vec::new_in(alloc),
             count: Count::default(),
         }
@@ -231,43 +234,49 @@ impl<'a> Emitter<'a> {
         out: &mut Vec<u8, Alloc<'_>>,
         steps: &mut [u64; 8],
     ) -> Result<(), NotCertifiable> {
-        self.frames.clear();
-        self.args.clear();
-        self.kids.clear();
-        self.ids.clear();
-        self.memo.clear();
-        self.backs.clear();
+        self.frames.0.clear();
+        self.args.0.clear();
+        self.kids.0.clear();
+        self.ids.0.clear();
+        self.memo.0.clear();
+        self.backs.0.clear();
         self.reads.clear();
-        self.env.clear();
-        self.env.extend_from_slice(solver.env_clauses(env));
+        self.env.0.clear();
+        with alloc = self.alloc {
+            self.env.0.extend_from_slice(solver.env_clauses(env));
+        }
         let ask = Ask::new(facts);
         let root = self.resolved(tys, root)?;
         let mut b = Builder::new_in(self.alloc);
         self.open(solver, tys, &ask, mode, env, root, b.rows())?;
-        while let Some(top) = self.frames.last().copied() {
+        while let Some(top) = self.frames.0.last().copied() {
             if top.next < top.kids_hi {
-                let g = self.kids[top.next];
-                if let Some(f) = self.frames.last_mut() {
+                let g = self.kids.0[top.next];
+                if let Some(f) = self.frames.0.last_mut() {
                     f.next += 1;
                 }
-                if let Ok(i) = self.memo.binary_search_by(|(p, _)| p.cmp(&g)) {
-                    self.ids.push(self.memo[i].1);
-                } else if let Some(j) = self.frames.iter().position(|f| f.goal == g) {
+                if let Ok(i) = self.memo.0.binary_search_by(|(p, _)| p.cmp(&g)) {
+                    with alloc = self.alloc {
+                        self.ids.0.push(self.memo.0[i].1);
+                    }
+                } else if let Some(j) = self.frames.0.iter().position(|f| f.goal == g) {
                     let s = b.back_edge(&*tys, g).map_err(NotCertifiable::Build)?;
                     steps[7] += 1;
-                    self.backs.push((s, j));
-                    self.ids.push(s);
+                    with alloc = self.alloc {
+                        self.backs.0.push((s, j));
+                        self.ids.0.push(s);
+                    }
                 } else {
-                    if self.frames.len() >= MAX_EMIT_DEPTH {
-                        return Err(NotCertifiable::TooDeep { depth: self.frames.len() });
+                    if self.frames.0.len() >= MAX_EMIT_DEPTH {
+                        return Err(NotCertifiable::TooDeep { depth: self.frames.0.len() });
                     }
                     self.open(solver, tys, &ask, mode, env, g, b.rows())?;
                 }
                 continue;
             }
             // Every nested step is written: this row.
-            self.frames.pop();
-            let args = &self.args[top.args_lo..top.args_hi];
+            self.frames.0.pop();
+            let args = &self.args.0[top.args_lo..top.args_hi];
             let by = match top.rule {
                 RowRule::Impl(impl_) => By::Impl { impl_, args },
                 RowRule::Normalize(impl_) => By::Normalize { impl_, args },
@@ -277,28 +286,30 @@ impl<'a> Emitter<'a> {
                 RowRule::Object(bound) => By::Object { bound },
                 RowRule::AliasBound(bound) => By::AliasBound { bound },
             };
-            let s = b.push(&*tys, top.goal, by, &self.ids[top.ids_lo..]).map_err(NotCertifiable::Build)?;
+            let s = b.push(&*tys, top.goal, by, &self.ids.0[top.ids_lo..]).map_err(NotCertifiable::Build)?;
             steps[tag(top.rule)] += 1;
             if b.rows() > MAX_EMIT_ROWS {
                 return Err(NotCertifiable::TooMany { rows: b.rows() });
             }
-            self.ids.truncate(top.ids_lo);
-            self.args.truncate(top.args_lo);
-            self.kids.truncate(top.kids_lo);
-            let depth = self.frames.len();
+            self.ids.0.truncate(top.ids_lo);
+            self.args.0.truncate(top.args_lo);
+            self.kids.0.truncate(top.kids_lo);
+            let depth = self.frames.0.len();
             let mut i = 0;
-            while i < self.backs.len() {
-                if self.backs[i].1 == depth {
-                    b.close_cycle(self.backs[i].0, s).map_err(NotCertifiable::Build)?;
-                    self.backs.remove_swap(i);
+            while i < self.backs.0.len() {
+                if self.backs.0[i].1 == depth {
+                    b.close_cycle(self.backs.0[i].0, s).map_err(NotCertifiable::Build)?;
+                    self.backs.0.remove_swap(i);
                 } else {
                     i += 1;
                 }
             }
-            if let Err(at) = self.memo.binary_search_by(|(p, _)| p.cmp(&top.goal)) {
-                self.memo.insert_shift(at, (top.goal, s));
+            if let Err(at) = self.memo.0.binary_search_by(|(p, _)| p.cmp(&top.goal)) {
+                with alloc = self.alloc {
+                    self.memo.0.insert_shift(at, (top.goal, s));
+                    self.ids.0.push(s);
+                }
             }
-            self.ids.push(s);
         }
         b.finish(out).map_err(NotCertifiable::Build)
     }
@@ -307,13 +318,15 @@ impl<'a> Emitter<'a> {
     fn resolved<T: Tys>(&mut self, tys: &mut T, goal: Pred) -> Result<Pred, NotCertifiable> {
         let (p, terms) = match goal {
             Pred::Trait { trait_, args, polarity } => {
-                self.list.clear();
+                self.list.0.clear();
                 for i in 0..args.len {
                     let t = tys.list_get(args, i);
                     let t = fold::resolve(tys, &mut self.scratch, t).map_err(se)?;
-                    self.list.push(t);
+                    with alloc = self.alloc {
+                        self.list.0.push(t);
+                    }
                 }
-                let args = tys.mk_list(&self.list).map_err(se)?;
+                let args = tys.mk_list(&self.list.0).map_err(se)?;
                 (Pred::Trait { trait_, args, polarity }, args)
             }
             Pred::Projection { alias, term } => {
@@ -346,7 +359,7 @@ impl<'a> Emitter<'a> {
     ) -> Result<(), NotCertifiable> {
         let step = StepId(len32(row).map_err(|_| NotCertifiable::TooMany { rows: row })?);
         let rule = self.rule_of(solver, tys, ask, mode, env, goal)?;
-        let args_lo = self.args.len();
+        let args_lo = self.args.0.len();
         match (rule, goal) {
             (RowRule::Impl(d), Pred::Trait { args, .. }) => self.match_header(tys, ask, goal, step, d, args)?,
             (RowRule::Normalize(d), Pred::Projection { alias, .. }) => {
@@ -357,14 +370,18 @@ impl<'a> Emitter<'a> {
             }
             _ => {}
         }
-        let args_hi = self.args.len();
-        self.checker.set_terms(&self.args[args_lo..args_hi]);
+        let args_hi = self.args.0.len();
+        self.checker.set_terms(&self.args.0[args_lo..args_hi]);
         let mut cost = Cost::default();
-        self.checker.expect(tys, ask, &mut self.reads, &self.env, step, goal, rule, &mut cost).map_err(NotCertifiable::Refused)?;
-        let kids_lo = self.kids.len();
-        self.kids.extend_from_slice(self.checker.expected());
-        let o = Open { goal, rule, args_lo, args_hi, kids_lo, kids_hi: self.kids.len(), next: kids_lo, ids_lo: self.ids.len() };
-        self.frames.push(o);
+        self.checker.expect(tys, ask, &mut self.reads, &self.env.0, step, goal, rule, &mut cost).map_err(NotCertifiable::Refused)?;
+        let kids_lo = self.kids.0.len();
+        with alloc = self.alloc {
+            self.kids.0.extend_from_slice(self.checker.expected());
+        }
+        let o = Open { goal, rule, args_lo, args_hi, kids_lo, kids_hi: self.kids.0.len(), next: kids_lo, ids_lo: self.ids.0.len() };
+        with alloc = self.alloc {
+            self.frames.0.push(o);
+        }
         Ok(())
     }
 
@@ -382,7 +399,9 @@ impl<'a> Emitter<'a> {
     ) -> Result<(), NotCertifiable> {
         let h = ask.impl_header(&mut self.reads, impl_).map_err(NotCertifiable::Stop)?;
         let vars = coherence::fresh_for(tys, &mut self.scratch, &h, self.alloc).map_err(se)?;
-        let header = import_list(tys, &mut self.scratch, h.portable, h.args, &vars, &mut self.list).map_err(se)?;
+        let header = with alloc = self.alloc {
+            import_list(tys, &mut self.scratch, h.portable, h.args, &vars, &mut self.list.0)
+        }.map_err(se)?;
         let mismatch = NotCertifiable::Refused(CheckError::HeaderMismatch { step, impl_ });
         if header.len > want.len {
             return Err(mismatch);
@@ -399,7 +418,9 @@ impl<'a> Emitter<'a> {
             if tys.flags(t).has(Flags::HAS_INFER) {
                 return Err(NotCertifiable::Unconstrained { goal, impl_ });
             }
-            self.args.push(t);
+            with alloc = self.alloc {
+                self.args.0.push(t);
+            }
         }
         Ok(())
     }

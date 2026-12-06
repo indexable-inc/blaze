@@ -6,17 +6,16 @@
 //! the summary accounts for every entry. The control: the link register taken as the caller
 //! everywhere (`Plant::LrAlways`) names the function itself in a body, and the oracle says so.
 
-use std::collections::BTreeMap;
 use std::format;
 use std::string::String;
-use std::vec::Vec as StdVec;
 
 use blaze_code::record::Symbol;
-use blaze_own::{AVec, Alloc, Vec};
+use blaze_own::{AVec, Alloc, Vec, cap};
 use blaze_sim::{Broke, Config, Tape};
 use blaze_tier::sample::SampleEntry;
 
 use super::attribute::{AttributeError, FirstCalls, Placed, Plant, Range, Summary, attribute_with, is_ret};
+use crate::guarded::{Guarded, guard};
 
 const NOP: u32 = 0xd503_201f;
 const RET: u32 = 0xd65f_03c0;
@@ -34,16 +33,28 @@ fn return_into(tape: &Tape, range: &Range, label: &'static str) -> u64 {
 }
 
 /// What the model expects, beside the entries.
-#[derive(Default)]
 struct Expected {
-    rows: BTreeMap<Symbol, u32>,
-    edges: BTreeMap<(Symbol, Symbol), u32>,
+    rows: Guarded<'static, cap::BTreeMap<Symbol, u32>>,
+    edges: Guarded<'static, cap::BTreeMap<(Symbol, Symbol), u32>>,
     summary: Summary,
 }
 
+impl Default for Expected {
+    fn default() -> Self {
+        let alloc = blaze_own::testing::heap().alloc();
+        Self {
+            rows: guard(cap::BTreeMap::new(), alloc),
+            edges: guard(cap::BTreeMap::new(), alloc),
+            summary: Summary::default(),
+        }
+    }
+}
+
 fn attribute_case(tape: &Tape, plant: Plant) -> Result<(), Broke> {
+    let alloc = blaze_own::testing::heap().alloc();
+    with alloc = alloc {
     let functions = tape.range(2..9, "functions");
-    let mut ranges: StdVec<Range> = StdVec::new();
+    let mut ranges = guard(cap::Vec::new(), alloc);
     for at in 0..functions {
         let low = 0x10_0000 + at * 0x1000;
         let len = 16 + 4 * tape.below(64, "length");
@@ -51,12 +62,13 @@ fn attribute_case(tape: &Tape, plant: Plant) -> Result<(), Broke> {
     }
     let mut given: AVec<'_, Range> = Vec::new_in(Alloc::global());
     // Given in an order the tape chooses: `from_ranges` sorts.
-    let mut left = ranges.clone();
+    let mut left = guard(ranges.clone_in(), alloc);
     while !left.is_empty() {
-        given.push(left.remove(tape.index(left.len(), "range order")));
+        let pick = tape.index(left.len(), "range order");
+        given.push(left.remove_shift(pick));
     }
     let placed = Placed::from_ranges(given).map_err(|error| Broke::Harness(format!("{error}")))?;
-    let mut entries: StdVec<SampleEntry> = StdVec::new();
+    let mut entries = guard(cap::Vec::new(), alloc);
     let mut expected = Expected::default();
     for _ in 0..tape.range(1..40, "entries") {
         if tape.one_in(10, "outside placed code") {
@@ -95,26 +107,46 @@ fn attribute_case(tape: &Tape, plant: Plant) -> Result<(), Broke> {
         };
         entries.push(SampleEntry { pc, lr, fp: 0x7000_0000, frame_ret, word, thread: 1 });
         expected.summary.attributed += 1;
-        *expected.rows.entry(leaf.symbol).or_insert(0) += 1;
+        let rows = &mut expected.rows.get_mut().0;
+        match rows.get_mut(&leaf.symbol) {
+            Some(count) => *count += 1,
+            None => { rows.insert(leaf.symbol, 1); }
+        }
         let at_lr = pc - leaf.low < 8 || word == RET;
         let ret = if at_lr { lr } else { frame_ret };
         if ret == 0 {
             expected.summary.no_caller += 1;
         } else {
             expected.summary.edges += 1;
-            *expected.edges.entry((caller.symbol, leaf.symbol)).or_insert(0) += 1;
+            let edges = &mut expected.edges.get_mut().0;
+            let pair = (caller.symbol, leaf.symbol);
+            match edges.get_mut(&pair) {
+                Some(count) => *count += 1,
+                None => { edges.insert(pair, 1); }
+            }
         }
     }
     let (profile, summary) =
         attribute_with(&entries, &placed, Alloc::global(), plant).map_err(|error| Broke::Harness(format!("{error}")))?;
-    let rows: BTreeMap<Symbol, u32> = profile.rows.iter().map(|row| (row.symbol, row.samples)).collect();
-    if rows != expected.rows {
-        return Err(Broke::Oracle(format!("rows {rows:?}, expected {:?}", expected.rows)));
+    let mut rows = guard(cap::BTreeMap::new(), alloc);
+    for row in profile.rows.iter() {
+        rows.insert(row.symbol, row.samples);
     }
-    let edges: BTreeMap<(Symbol, Symbol), u32> =
-        profile.edges.iter().map(|edge| ((edge.caller, edge.callee), edge.samples)).collect();
-    if edges != expected.edges {
-        return Err(Broke::Oracle(format!("a wrong caller: edges {edges:?}, expected {:?}", expected.edges)));
+    if rows.get().0 != expected.rows.get().0 {
+        let wanted = &expected.rows.get().0;
+        let actual = rows.iter().find(|(symbol, samples)| wanted.get(*symbol) != Some(*samples));
+        let missing = wanted.iter().find(|(symbol, samples)| rows.get().0.get(*symbol) != Some(*samples));
+        return Err(Broke::Oracle(format!("rows differ: actual {actual:?}, expected {missing:?}")));
+    }
+    let mut edges = guard(cap::BTreeMap::new(), alloc);
+    for edge in profile.edges.iter() {
+        edges.insert((edge.caller, edge.callee), edge.samples);
+    }
+    if edges.get().0 != expected.edges.get().0 {
+        let wanted = &expected.edges.get().0;
+        let actual = edges.iter().find(|(pair, samples)| wanted.get(*pair) != Some(*samples));
+        let missing = wanted.iter().find(|(pair, samples)| edges.get().0.get(*pair) != Some(*samples));
+        return Err(Broke::Oracle(format!("a wrong caller: edges differ: actual {actual:?}, expected {missing:?}")));
     }
     if summary != expected.summary {
         return Err(Broke::Oracle(format!("summary {summary:?}, expected {:?}", expected.summary)));
@@ -132,6 +164,7 @@ fn attribute_case(tape: &Tape, plant: Plant) -> Result<(), Broke> {
         return Err(Broke::Oracle(String::from("the entries' order changed the profile")));
     }
     Ok(())
+    }
 }
 
 /// Prints `test sample::attribute_tests::the_caller_comes_from_the_frame_record_except_at_entry_and_ret ... ok`.

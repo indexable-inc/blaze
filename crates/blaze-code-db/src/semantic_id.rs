@@ -2,7 +2,7 @@
 //! zero-invalidation refactor preservation index ([`RenamePreservationIndex`]).
 //!
 //! Pure `#![no_std]`, `#![blaze::sans_io]`, `#![forbid(unsafe_code)]`, **zero stored allocators**
-//! (`BrandedAlloc` / `UnmanagedVec` / `DropWith`), **zero `core::fmt`**, **zero `as` casts**.
+//! (`BrandedAlloc` / `CompactVec` / `DropWith`), **zero `as` casts**.
 //!
 //! # Key Guarantees
 //!
@@ -23,11 +23,12 @@
 
 #![blaze::sans_io]
 
-use core::alloc::Allocator;
+use core::{alloc::Allocator, fmt, marker::PhantomData};
 
 use blaze_blake3::Hasher;
 use blaze_own::planted::{NoPlant, Planted};
-use blaze_own::{BrandedAlloc, DropWith, LinearGuard, UnmanagedVec};
+use blaze_own::cap::CompactVec;
+use blaze_own::{Alloc, Brand, BrandedAlloc, DropWith, Erased, LinearGuard, UnmanagedVec};
 
 use crate::plant::CodeDbPlant;
 
@@ -629,24 +630,44 @@ struct StrSpan {
     len: u32,
 }
 
-/// Arena-allocated typed semantic IR pool with **zero stored allocators** (`UnmanagedVec` +
+/// Arena-allocated typed semantic IR pool with **zero stored allocators** (`CompactVec` +
 /// `BrandedAlloc` + `DropWith`).
 #[blaze::linear]
-#[derive(Debug)]
 pub struct SemanticArena<'id> {
-    str_bytes: UnmanagedVec<'id, u8>,
-    names: UnmanagedVec<'id, StrSpan>,
-    types: UnmanagedVec<'id, SemType>,
-    ty_list: UnmanagedVec<'id, TyId>,
-    record_ty_fields: UnmanagedVec<'id, RecordTyField>,
-    exprs: UnmanagedVec<'id, ExprNode>,
-    expr_list: UnmanagedVec<'id, ExprId>,
-    record_expr_fields: UnmanagedVec<'id, RecordExprField>,
-    name_list: UnmanagedVec<'id, NameId>,
-    params: UnmanagedVec<'id, Param>,
-    effects: UnmanagedVec<'id, EffectAtom>,
-    refinements: UnmanagedVec<'id, RefinementClause>,
-    items: UnmanagedVec<'id, SemanticItemDesc>,
+    str_bytes: CompactVec<u8>,
+    names: CompactVec<StrSpan>,
+    types: CompactVec<SemType>,
+    ty_list: CompactVec<TyId>,
+    record_ty_fields: CompactVec<RecordTyField>,
+    exprs: CompactVec<ExprNode>,
+    expr_list: CompactVec<ExprId>,
+    record_expr_fields: CompactVec<RecordExprField>,
+    name_list: CompactVec<NameId>,
+    params: CompactVec<Param>,
+    effects: CompactVec<EffectAtom>,
+    refinements: CompactVec<RefinementClause>,
+    items: CompactVec<SemanticItemDesc>,
+    _brand: PhantomData<Brand<'id>>,
+}
+
+impl fmt::Debug for SemanticArena<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SemanticArena")
+            .field("str_bytes", &self.str_bytes.as_slice())
+            .field("names", &self.names.as_slice())
+            .field("types", &self.types.as_slice())
+            .field("ty_list", &self.ty_list.as_slice())
+            .field("record_ty_fields", &self.record_ty_fields.as_slice())
+            .field("exprs", &self.exprs.as_slice())
+            .field("expr_list", &self.expr_list.as_slice())
+            .field("record_expr_fields", &self.record_expr_fields.as_slice())
+            .field("name_list", &self.name_list.as_slice())
+            .field("params", &self.params.as_slice())
+            .field("effects", &self.effects.as_slice())
+            .field("refinements", &self.refinements.as_slice())
+            .field("items", &self.items.as_slice())
+            .finish()
+    }
 }
 
 impl<'id> SemanticArena<'id> {
@@ -654,19 +675,20 @@ impl<'id> SemanticArena<'id> {
     #[inline]
     pub const fn new() -> SemanticArena<'id> {
         SemanticArena {
-            str_bytes: UnmanagedVec::new(),
-            names: UnmanagedVec::new(),
-            types: UnmanagedVec::new(),
-            ty_list: UnmanagedVec::new(),
-            record_ty_fields: UnmanagedVec::new(),
-            exprs: UnmanagedVec::new(),
-            expr_list: UnmanagedVec::new(),
-            record_expr_fields: UnmanagedVec::new(),
-            name_list: UnmanagedVec::new(),
-            params: UnmanagedVec::new(),
-            effects: UnmanagedVec::new(),
-            refinements: UnmanagedVec::new(),
-            items: UnmanagedVec::new(),
+            str_bytes: CompactVec::new(),
+            names: CompactVec::new(),
+            types: CompactVec::new(),
+            ty_list: CompactVec::new(),
+            record_ty_fields: CompactVec::new(),
+            exprs: CompactVec::new(),
+            expr_list: CompactVec::new(),
+            record_expr_fields: CompactVec::new(),
+            name_list: CompactVec::new(),
+            params: CompactVec::new(),
+            effects: CompactVec::new(),
+            refinements: CompactVec::new(),
+            items: CompactVec::new(),
+            _brand: PhantomData,
         }
     }
 
@@ -676,24 +698,28 @@ impl<'id> SemanticArena<'id> {
         s: &str,
         alloc: &BrandedAlloc<'id, A>,
     ) -> Result<NameId, SemanticError> {
-        let bytes = s.as_bytes();
-        for (idx, span) in self.names.as_slice().iter().enumerate() {
-            if let Ok(r) = slice_range(span.off, span.len) {
-                if self.str_bytes.as_slice().get(r) == Some(bytes) {
-                    return Ok(NameId(to_u32(idx)?));
+        let erased = Erased::new(alloc.alloc());
+        let alloc_cap = erased.handle();
+        with alloc = alloc_cap {
+            let bytes = s.as_bytes();
+            for (idx, span) in self.names.as_slice().iter().enumerate() {
+                if let Ok(r) = slice_range(span.off, span.len) {
+                    if self.str_bytes.as_slice().get(r) == Some(bytes) {
+                        return Ok(NameId(to_u32(idx)?));
+                    }
                 }
             }
+            let off = to_u32(self.str_bytes.len())?;
+            let len = to_u32(bytes.len())?;
+            self.str_bytes
+                .try_extend_from_slice(bytes)
+                .map_err(|_| SemanticError::AllocFailure)?;
+            let id = to_u32(self.names.len())?;
+            self.names
+                .try_push(StrSpan { off, len })
+                .map_err(|_| SemanticError::AllocFailure)?;
+            Ok(NameId(id))
         }
-        let off = to_u32(self.str_bytes.len())?;
-        let len = to_u32(bytes.len())?;
-        self.str_bytes
-            .try_extend_from_slice(alloc, bytes)
-            .map_err(|_| SemanticError::AllocFailure)?;
-        let id = to_u32(self.names.len())?;
-        self.names
-            .try_push(alloc, StrSpan { off, len })
-            .map_err(|_| SemanticError::AllocFailure)?;
-        Ok(NameId(id))
     }
 
     /// Resolves an interned [`NameId`] back to its UTF-8 bytes.
@@ -715,9 +741,13 @@ impl<'id> SemanticArena<'id> {
         ty: SemType,
         alloc: &BrandedAlloc<'id, A>,
     ) -> Result<TyId, SemanticError> {
-        let id = to_u32(self.types.len())?;
-        self.types.try_push(alloc, ty).map_err(|_| SemanticError::AllocFailure)?;
-        Ok(TyId(id))
+        let erased = Erased::new(alloc.alloc());
+        let alloc_cap = erased.handle();
+        with alloc = alloc_cap {
+            let id = to_u32(self.types.len())?;
+            self.types.try_push(ty).map_err(|_| SemanticError::AllocFailure)?;
+            Ok(TyId(id))
+        }
     }
 
     /// Appends a tuple type `(T0, T1, ...)`.
@@ -726,12 +756,17 @@ impl<'id> SemanticArena<'id> {
         elems: &[TyId],
         alloc: &BrandedAlloc<'id, A>,
     ) -> Result<TyId, SemanticError> {
-        let start = to_u32(self.ty_list.len())?;
-        let len = to_u32(elems.len())?;
-        self.ty_list
-            .try_extend_from_slice(alloc, elems)
-            .map_err(|_| SemanticError::AllocFailure)?;
-        self.add_ty(SemType::Tuple { start, len }, alloc)
+        let erased = Erased::new(alloc.alloc());
+        let alloc_cap = erased.handle();
+        let branded_alloc = alloc;
+        with alloc = alloc_cap {
+            let start = to_u32(self.ty_list.len())?;
+            let len = to_u32(elems.len())?;
+            self.ty_list
+                .try_extend_from_slice(elems)
+                .map_err(|_| SemanticError::AllocFailure)?;
+            self.add_ty(SemType::Tuple { start, len }, branded_alloc)
+        }
     }
 
     /// Appends a structural record type `{ label: Ty, ... }`.
@@ -740,12 +775,17 @@ impl<'id> SemanticArena<'id> {
         fields: &[RecordTyField],
         alloc: &BrandedAlloc<'id, A>,
     ) -> Result<TyId, SemanticError> {
-        let start = to_u32(self.record_ty_fields.len())?;
-        let len = to_u32(fields.len())?;
-        self.record_ty_fields
-            .try_extend_from_slice(alloc, fields)
-            .map_err(|_| SemanticError::AllocFailure)?;
-        self.add_ty(SemType::Record { start, len }, alloc)
+        let erased = Erased::new(alloc.alloc());
+        let alloc_cap = erased.handle();
+        let branded_alloc = alloc;
+        with alloc = alloc_cap {
+            let start = to_u32(self.record_ty_fields.len())?;
+            let len = to_u32(fields.len())?;
+            self.record_ty_fields
+                .try_extend_from_slice(fields)
+                .map_err(|_| SemanticError::AllocFailure)?;
+            self.add_ty(SemType::Record { start, len }, branded_alloc)
+        }
     }
 
     /// Appends a function type `fn(params...) -> ret ! effects`.
@@ -756,20 +796,25 @@ impl<'id> SemanticArena<'id> {
         effects: &[EffectAtom],
         alloc: &BrandedAlloc<'id, A>,
     ) -> Result<TyId, SemanticError> {
-        let params_start = to_u32(self.ty_list.len())?;
-        let params_len = to_u32(param_tys.len())?;
-        self.ty_list
-            .try_extend_from_slice(alloc, param_tys)
-            .map_err(|_| SemanticError::AllocFailure)?;
-        let effects_start = to_u32(self.effects.len())?;
-        let effects_len = to_u32(effects.len())?;
-        self.effects
-            .try_extend_from_slice(alloc, effects)
-            .map_err(|_| SemanticError::AllocFailure)?;
-        self.add_ty(
-            SemType::Fn { params_start, params_len, ret, effects_start, effects_len },
-            alloc,
-        )
+        let erased = Erased::new(alloc.alloc());
+        let alloc_cap = erased.handle();
+        let branded_alloc = alloc;
+        with alloc = alloc_cap {
+            let params_start = to_u32(self.ty_list.len())?;
+            let params_len = to_u32(param_tys.len())?;
+            self.ty_list
+                .try_extend_from_slice(param_tys)
+                .map_err(|_| SemanticError::AllocFailure)?;
+            let effects_start = to_u32(self.effects.len())?;
+            let effects_len = to_u32(effects.len())?;
+            self.effects
+                .try_extend_from_slice(effects)
+                .map_err(|_| SemanticError::AllocFailure)?;
+            self.add_ty(
+                SemType::Fn { params_start, params_len, ret, effects_start, effects_len },
+                branded_alloc,
+            )
+        }
     }
 
     /// Appends a generic type application `Base<Arg0, Arg1, ...>`.
@@ -779,12 +824,17 @@ impl<'id> SemanticArena<'id> {
         args: &[TyId],
         alloc: &BrandedAlloc<'id, A>,
     ) -> Result<TyId, SemanticError> {
-        let args_start = to_u32(self.ty_list.len())?;
-        let args_len = to_u32(args.len())?;
-        self.ty_list
-            .try_extend_from_slice(alloc, args)
-            .map_err(|_| SemanticError::AllocFailure)?;
-        self.add_ty(SemType::Applied { base, args_start, args_len }, alloc)
+        let erased = Erased::new(alloc.alloc());
+        let alloc_cap = erased.handle();
+        let branded_alloc = alloc;
+        with alloc = alloc_cap {
+            let args_start = to_u32(self.ty_list.len())?;
+            let args_len = to_u32(args.len())?;
+            self.ty_list
+                .try_extend_from_slice(args)
+                .map_err(|_| SemanticError::AllocFailure)?;
+            self.add_ty(SemType::Applied { base, args_start, args_len }, branded_alloc)
+        }
     }
 
     /// Appends an expression with [`Span::ZERO`].
@@ -803,11 +853,15 @@ impl<'id> SemanticArena<'id> {
         kind: SemExpr,
         alloc: &BrandedAlloc<'id, A>,
     ) -> Result<ExprId, SemanticError> {
-        let id = to_u32(self.exprs.len())?;
-        self.exprs
-            .try_push(alloc, ExprNode { span, kind })
-            .map_err(|_| SemanticError::AllocFailure)?;
-        Ok(ExprId(id))
+        let erased = Erased::new(alloc.alloc());
+        let alloc_cap = erased.handle();
+        with alloc = alloc_cap {
+            let id = to_u32(self.exprs.len())?;
+            self.exprs
+                .try_push(ExprNode { span, kind })
+                .map_err(|_| SemanticError::AllocFailure)?;
+            Ok(ExprId(id))
+        }
     }
 
     /// Appends a lambda expression `|params...| -> ret_ty { body }`.
@@ -819,16 +873,21 @@ impl<'id> SemanticArena<'id> {
         body: ExprId,
         alloc: &BrandedAlloc<'id, A>,
     ) -> Result<ExprId, SemanticError> {
-        let params_start = to_u32(self.params.len())?;
-        let params_len = to_u32(params.len())?;
-        self.params
-            .try_extend_from_slice(alloc, params)
-            .map_err(|_| SemanticError::AllocFailure)?;
-        self.add_expr_with_span(
-            span,
-            SemExpr::Lambda { params_start, params_len, ret_ty, body },
-            alloc,
-        )
+        let erased = Erased::new(alloc.alloc());
+        let alloc_cap = erased.handle();
+        let branded_alloc = alloc;
+        with alloc = alloc_cap {
+            let params_start = to_u32(self.params.len())?;
+            let params_len = to_u32(params.len())?;
+            self.params
+                .try_extend_from_slice(params)
+                .map_err(|_| SemanticError::AllocFailure)?;
+            self.add_expr_with_span(
+                span,
+                SemExpr::Lambda { params_start, params_len, ret_ty, body },
+                branded_alloc,
+            )
+        }
     }
 
     /// Appends a call expression `callee(args...)`.
@@ -839,12 +898,17 @@ impl<'id> SemanticArena<'id> {
         args: &[ExprId],
         alloc: &BrandedAlloc<'id, A>,
     ) -> Result<ExprId, SemanticError> {
-        let args_start = to_u32(self.expr_list.len())?;
-        let args_len = to_u32(args.len())?;
-        self.expr_list
-            .try_extend_from_slice(alloc, args)
-            .map_err(|_| SemanticError::AllocFailure)?;
-        self.add_expr_with_span(span, SemExpr::Call { callee, args_start, args_len }, alloc)
+        let erased = Erased::new(alloc.alloc());
+        let alloc_cap = erased.handle();
+        let branded_alloc = alloc;
+        with alloc = alloc_cap {
+            let args_start = to_u32(self.expr_list.len())?;
+            let args_len = to_u32(args.len())?;
+            self.expr_list
+                .try_extend_from_slice(args)
+                .map_err(|_| SemanticError::AllocFailure)?;
+            self.add_expr_with_span(span, SemExpr::Call { callee, args_start, args_len }, branded_alloc)
+        }
     }
 
     /// Appends a tuple expression `(e0, e1, ...)`.
@@ -854,12 +918,17 @@ impl<'id> SemanticArena<'id> {
         elems: &[ExprId],
         alloc: &BrandedAlloc<'id, A>,
     ) -> Result<ExprId, SemanticError> {
-        let start = to_u32(self.expr_list.len())?;
-        let len = to_u32(elems.len())?;
-        self.expr_list
-            .try_extend_from_slice(alloc, elems)
-            .map_err(|_| SemanticError::AllocFailure)?;
-        self.add_expr_with_span(span, SemExpr::Tuple { start, len }, alloc)
+        let erased = Erased::new(alloc.alloc());
+        let alloc_cap = erased.handle();
+        let branded_alloc = alloc;
+        with alloc = alloc_cap {
+            let start = to_u32(self.expr_list.len())?;
+            let len = to_u32(elems.len())?;
+            self.expr_list
+                .try_extend_from_slice(elems)
+                .map_err(|_| SemanticError::AllocFailure)?;
+            self.add_expr_with_span(span, SemExpr::Tuple { start, len }, branded_alloc)
+        }
     }
 
     /// Appends a structural record literal `{ label: value, ... }`.
@@ -869,12 +938,17 @@ impl<'id> SemanticArena<'id> {
         fields: &[RecordExprField],
         alloc: &BrandedAlloc<'id, A>,
     ) -> Result<ExprId, SemanticError> {
-        let start = to_u32(self.record_expr_fields.len())?;
-        let len = to_u32(fields.len())?;
-        self.record_expr_fields
-            .try_extend_from_slice(alloc, fields)
-            .map_err(|_| SemanticError::AllocFailure)?;
-        self.add_expr_with_span(span, SemExpr::Record { start, len }, alloc)
+        let erased = Erased::new(alloc.alloc());
+        let alloc_cap = erased.handle();
+        let branded_alloc = alloc;
+        with alloc = alloc_cap {
+            let start = to_u32(self.record_expr_fields.len())?;
+            let len = to_u32(fields.len())?;
+            self.record_expr_fields
+                .try_extend_from_slice(fields)
+                .map_err(|_| SemanticError::AllocFailure)?;
+            self.add_expr_with_span(span, SemExpr::Record { start, len }, branded_alloc)
+        }
     }
 
     /// Appends an array literal `[e0, e1, ...]`.
@@ -884,12 +958,17 @@ impl<'id> SemanticArena<'id> {
         elems: &[ExprId],
         alloc: &BrandedAlloc<'id, A>,
     ) -> Result<ExprId, SemanticError> {
-        let start = to_u32(self.expr_list.len())?;
-        let len = to_u32(elems.len())?;
-        self.expr_list
-            .try_extend_from_slice(alloc, elems)
-            .map_err(|_| SemanticError::AllocFailure)?;
-        self.add_expr_with_span(span, SemExpr::Array { start, len }, alloc)
+        let erased = Erased::new(alloc.alloc());
+        let alloc_cap = erased.handle();
+        let branded_alloc = alloc;
+        with alloc = alloc_cap {
+            let start = to_u32(self.expr_list.len())?;
+            let len = to_u32(elems.len())?;
+            self.expr_list
+                .try_extend_from_slice(elems)
+                .map_err(|_| SemanticError::AllocFailure)?;
+            self.add_expr_with_span(span, SemExpr::Array { start, len }, branded_alloc)
+        }
     }
 
     /// Appends a complete semantic item descriptor to the arena.
@@ -906,35 +985,36 @@ impl<'id> SemanticArena<'id> {
         body: ExprId,
         alloc: &BrandedAlloc<'id, A>,
     ) -> Result<ItemId, SemanticError> {
-        let type_params_start = to_u32(self.name_list.len())?;
-        let type_params_len = to_u32(type_params.len())?;
-        self.name_list
-            .try_extend_from_slice(alloc, type_params)
-            .map_err(|_| SemanticError::AllocFailure)?;
+        let erased = Erased::new(alloc.alloc());
+        let alloc_cap = erased.handle();
+        with alloc = alloc_cap {
+            let type_params_start = to_u32(self.name_list.len())?;
+            let type_params_len = to_u32(type_params.len())?;
+            self.name_list
+                .try_extend_from_slice(type_params)
+                .map_err(|_| SemanticError::AllocFailure)?;
 
-        let params_start = to_u32(self.params.len())?;
-        let params_len = to_u32(params.len())?;
-        self.params
-            .try_extend_from_slice(alloc, params)
-            .map_err(|_| SemanticError::AllocFailure)?;
+            let params_start = to_u32(self.params.len())?;
+            let params_len = to_u32(params.len())?;
+            self.params
+                .try_extend_from_slice(params)
+                .map_err(|_| SemanticError::AllocFailure)?;
 
-        let effects_start = to_u32(self.effects.len())?;
-        let effects_len = to_u32(effects.len())?;
-        self.effects
-            .try_extend_from_slice(alloc, effects)
-            .map_err(|_| SemanticError::AllocFailure)?;
+            let effects_start = to_u32(self.effects.len())?;
+            let effects_len = to_u32(effects.len())?;
+            self.effects
+                .try_extend_from_slice(effects)
+                .map_err(|_| SemanticError::AllocFailure)?;
 
-        let refinements_start = to_u32(self.refinements.len())?;
-        let refinements_len = to_u32(refinements.len())?;
-        self.refinements
-            .try_extend_from_slice(alloc, refinements)
-            .map_err(|_| SemanticError::AllocFailure)?;
+            let refinements_start = to_u32(self.refinements.len())?;
+            let refinements_len = to_u32(refinements.len())?;
+            self.refinements
+                .try_extend_from_slice(refinements)
+                .map_err(|_| SemanticError::AllocFailure)?;
 
-        let id = to_u32(self.items.len())?;
-        self.items
-            .try_push(
-                alloc,
-                SemanticItemDesc {
+            let id = to_u32(self.items.len())?;
+            self.items
+                .try_push(SemanticItemDesc {
                     kind,
                     origin,
                     type_params_start,
@@ -947,10 +1027,10 @@ impl<'id> SemanticArena<'id> {
                     refinements_start,
                     refinements_len,
                     body,
-                },
-            )
-            .map_err(|_| SemanticError::AllocFailure)?;
-        Ok(ItemId(id))
+                })
+                .map_err(|_| SemanticError::AllocFailure)?;
+            Ok(ItemId(id))
+        }
     }
 
     /// Reads an [`ExprNode`] by handle.
@@ -1021,123 +1101,124 @@ impl<'id> SemanticArena<'id> {
         alloc: &BrandedAlloc<'id, A>,
         plant: impl Planted<CodeDbPlant>,
     ) -> Result<SemanticItemId, SemanticError> {
-        let desc = self.item_desc(item)?;
-        let type_params = self
-            .name_list
-            .as_slice()
-            .get(slice_range(desc.type_params_start, desc.type_params_len)?)
-            .ok_or(SemanticError::InvalidIndex)?;
-        let params = self.param_slice(desc.params_start, desc.params_len)?;
-        let effects = self
-            .effects
-            .as_slice()
-            .get(slice_range(desc.effects_start, desc.effects_len)?)
-            .ok_or(SemanticError::InvalidIndex)?;
-        let refinements = self
-            .refinements
-            .as_slice()
-            .get(slice_range(desc.refinements_start, desc.refinements_len)?)
-            .ok_or(SemanticError::InvalidIndex)?;
+        let erased = Erased::new(alloc.alloc());
+        let alloc_cap = erased.handle();
+        with alloc = alloc_cap {
+            let desc = self.item_desc(item)?;
+            let type_params = self
+                .name_list
+                .as_slice()
+                .get(slice_range(desc.type_params_start, desc.type_params_len)?)
+                .ok_or(SemanticError::InvalidIndex)?;
+            let params = self.param_slice(desc.params_start, desc.params_len)?;
+            let effects = self
+                .effects
+                .as_slice()
+                .get(slice_range(desc.effects_start, desc.effects_len)?)
+                .ok_or(SemanticError::InvalidIndex)?;
+            let refinements = self
+                .refinements
+                .as_slice()
+                .get(slice_range(desc.refinements_start, desc.refinements_len)?)
+                .ok_or(SemanticError::InvalidIndex)?;
 
-        let mut ty_scopes = LinearGuard::new(
-            UnmanagedVec::<ScopeEntry>::new(),
-            move |v| v.free(alloc),
-        );
-        let mut val_scopes = LinearGuard::new(
-            UnmanagedVec::<ScopeEntry>::new(),
-            move |v| v.free(alloc),
-        );
+            let mut ty_scopes = LinearGuard::new(
+                CompactVec::<ScopeEntry>::new(),
+                move |v| v.drop_with(alloc_cap),
+            );
+            let mut val_scopes = LinearGuard::new(
+                CompactVec::<ScopeEntry>::new(),
+                move |v| v.drop_with(alloc_cap),
+            );
 
-        // Bind type parameters at type scope depth 0, slots 0..type_params.len().
-        for (slot_idx, &tp_name) in type_params.iter().enumerate() {
-            let slot = to_u32(slot_idx)?;
-            ty_scopes
-                .try_push(alloc, ScopeEntry { scope_depth: 0, slot, name: tp_name })
-                .map_err(|_| SemanticError::AllocFailure)?;
-        }
-
-        // Bind value parameters at value scope depth 0, slots 0..params.len().
-        for (slot_idx, param) in params.iter().enumerate() {
-            let slot = to_u32(slot_idx)?;
-            val_scopes
-                .try_push(alloc, ScopeEntry { scope_depth: 0, slot, name: param.name })
-                .map_err(|_| SemanticError::AllocFailure)?;
-        }
-
-        let mut hasher = Hasher::new_derive_key(DOMAIN_SEMANTIC_ITEM_ID);
-        hasher.update(&[desc.kind.tag()]);
-
-        // Planted-bug control: hash source origin (name/path/comment/span) -> breaks move-invariance!
-        if plant.has(CodeDbPlant::HashSourceSpans) {
-            hash_len_bytes(&mut hasher, self.name_bytes(desc.origin.human_name)?);
-            hash_len_bytes(&mut hasher, self.name_bytes(desc.origin.module_path)?);
-            hash_len_bytes(&mut hasher, self.name_bytes(desc.origin.file_path)?);
-            hash_len_bytes(&mut hasher, self.name_bytes(desc.origin.comment)?);
-            hasher.update(&desc.origin.span.start.to_le_bytes());
-            hasher.update(&desc.origin.span.end.to_le_bytes());
-        }
-
-        // Type parameter arity (and raw names ONLY when `HashRawIdentifiers` is planted!).
-        hasher.update(&to_u32(type_params.len())?.to_le_bytes());
-        if plant.has(CodeDbPlant::HashRawIdentifiers) {
-            for &tp_name in type_params {
-                hash_len_bytes(&mut hasher, self.name_bytes(tp_name)?);
+            // Bind type parameters at type scope depth 0, slots 0..type_params.len().
+            for (slot_idx, &tp_name) in type_params.iter().enumerate() {
+                let slot = to_u32(slot_idx)?;
+                ty_scopes
+                    .try_push(ScopeEntry { scope_depth: 0, slot, name: tp_name })
+                    .map_err(|_| SemanticError::AllocFailure)?;
             }
-        }
 
-        // Value parameter count and canonical parameter types (NOT parameter names!).
-        hasher.update(&to_u32(params.len())?.to_le_bytes());
-        for param in params {
+            // Bind value parameters at value scope depth 0, slots 0..params.len().
+            for (slot_idx, param) in params.iter().enumerate() {
+                let slot = to_u32(slot_idx)?;
+                val_scopes
+                    .try_push(ScopeEntry { scope_depth: 0, slot, name: param.name })
+                    .map_err(|_| SemanticError::AllocFailure)?;
+            }
+
+            let mut hasher = Hasher::new_derive_key(DOMAIN_SEMANTIC_ITEM_ID);
+            hasher.update(&[desc.kind.tag()]);
+
+            // Planted-bug control: hash source origin (name/path/comment/span) -> breaks move-invariance!
+            if plant.has(CodeDbPlant::HashSourceSpans) {
+                hash_len_bytes(&mut hasher, self.name_bytes(desc.origin.human_name)?);
+                hash_len_bytes(&mut hasher, self.name_bytes(desc.origin.module_path)?);
+                hash_len_bytes(&mut hasher, self.name_bytes(desc.origin.file_path)?);
+                hash_len_bytes(&mut hasher, self.name_bytes(desc.origin.comment)?);
+                hasher.update(&desc.origin.span.start.to_le_bytes());
+                hasher.update(&desc.origin.span.end.to_le_bytes());
+            }
+
+            // Type parameter arity (and raw names ONLY when `HashRawIdentifiers` is planted!).
+            hasher.update(&to_u32(type_params.len())?.to_le_bytes());
             if plant.has(CodeDbPlant::HashRawIdentifiers) {
-                hash_len_bytes(&mut hasher, self.name_bytes(param.name)?);
+                for &tp_name in type_params {
+                    hash_len_bytes(&mut hasher, self.name_bytes(tp_name)?);
+                }
             }
-            let ty_digest = self.hash_ty_planted(
-                param.ty,
+
+            // Value parameter count and canonical parameter types (NOT parameter names!).
+            hasher.update(&to_u32(params.len())?.to_le_bytes());
+            for param in params {
+                if plant.has(CodeDbPlant::HashRawIdentifiers) {
+                    hash_len_bytes(&mut hasher, self.name_bytes(param.name)?);
+                }
+                let ty_digest = self.hash_ty_planted(
+                    param.ty,
+                    ty_scopes.as_slice(),
+                    0,
+                    0,
+                    plant,
+                )?;
+                hasher.update(&ty_digest);
+            }
+
+            // Return type.
+            let ret_digest =
+                self.hash_ty_planted(desc.ret_ty, ty_scopes.as_slice(), 0, 0, plant)?;
+            hasher.update(&ret_digest);
+
+            // Canonical sorted & deduplicated effect row (skipped ONLY when `SkipEffectRowHash` planted!).
+            if !plant.has(CodeDbPlant::SkipEffectRowHash) {
+                self.hash_canonical_effects(effects, &mut hasher)?;
+            }
+
+            // Canonical sorted & deduplicated refinement clauses.
+            self.hash_canonical_refinements(
+                refinements,
+                val_scopes.as_slice(),
+                0,
+                ty_scopes.as_slice(),
+                0,
+                &mut hasher,
+                plant,
+            )?;
+
+            // Canonical De Bruijn expression body.
+            let body_digest = self.hash_expr_planted(
+                desc.body,
+                &mut val_scopes,
+                0,
                 ty_scopes.as_slice(),
                 0,
                 0,
-                alloc,
                 plant,
             )?;
-            hasher.update(&ty_digest);
+            hasher.update(&body_digest);
+
+            Ok(SemanticItemId::from_bytes(hasher.finalize()))
         }
-
-        // Return type.
-        let ret_digest =
-            self.hash_ty_planted(desc.ret_ty, ty_scopes.as_slice(), 0, 0, alloc, plant)?;
-        hasher.update(&ret_digest);
-
-        // Canonical sorted & deduplicated effect row (skipped ONLY when `SkipEffectRowHash` planted!).
-        if !plant.has(CodeDbPlant::SkipEffectRowHash) {
-            self.hash_canonical_effects(effects, &mut hasher, alloc)?;
-        }
-
-        // Canonical sorted & deduplicated refinement clauses.
-        self.hash_canonical_refinements(
-            refinements,
-            val_scopes.as_slice(),
-            0,
-            ty_scopes.as_slice(),
-            0,
-            &mut hasher,
-            alloc,
-            plant,
-        )?;
-
-        // Canonical De Bruijn expression body.
-        let body_digest = self.hash_expr_planted(
-            desc.body,
-            &mut val_scopes,
-            0,
-            ty_scopes.as_slice(),
-            0,
-            0,
-            alloc,
-            plant,
-        )?;
-        hasher.update(&body_digest);
-
-        Ok(SemanticItemId::from_bytes(hasher.finalize()))
     }
 
     /// Computes a canonical [`SemanticItemId`] directly for a closed expression `expr`.
@@ -1156,27 +1237,31 @@ impl<'id> SemanticArena<'id> {
         alloc: &BrandedAlloc<'id, A>,
         plant: impl Planted<CodeDbPlant>,
     ) -> Result<SemanticItemId, SemanticError> {
-        let mut val_scopes = LinearGuard::new(
-            UnmanagedVec::<ScopeEntry>::new(),
-            move |v| v.free(alloc),
-        );
-        let digest =
-            self.hash_expr_planted(expr, &mut val_scopes, 0, &[], 0, 0, alloc, plant)?;
-        Ok(SemanticItemId::from_bytes(digest))
+        let erased = Erased::new(alloc.alloc());
+        let alloc_cap = erased.handle();
+        with alloc = alloc_cap {
+            let mut val_scopes = LinearGuard::new(
+                CompactVec::<ScopeEntry>::new(),
+                move |v| v.drop_with(alloc_cap),
+            );
+            let digest =
+                self.hash_expr_planted(expr, &mut val_scopes, 0, &[], 0, 0, plant)?;
+            Ok(SemanticItemId::from_bytes(digest))
+        }
     }
 
-    fn hash_canonical_effects<A: Allocator>(
+    fn hash_canonical_effects(
         &self,
         effects: &[EffectAtom],
         hasher: &mut Hasher,
-        alloc: &BrandedAlloc<'id, A>,
-    ) -> Result<(), SemanticError> {
+    ) -> Result<(), SemanticError>
+    using alloc: Alloc<'_> {
         let mut sorted = LinearGuard::new(
-            UnmanagedVec::<EffectAtom>::new(),
-            move |v| v.free(alloc),
+            CompactVec::<EffectAtom>::new(),
+            move |v| v.drop_with(alloc),
         );
         sorted
-            .try_extend_from_slice(alloc, effects)
+            .try_extend_from_slice(effects)
             .map_err(|_| SemanticError::AllocFailure)?;
         sorted.as_mut_slice().sort_unstable();
 
@@ -1201,7 +1286,7 @@ impl<'id> SemanticArena<'id> {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn hash_canonical_refinements<A: Allocator>(
+    fn hash_canonical_refinements(
         &self,
         clauses: &[RefinementClause],
         val_scopes: &[ScopeEntry],
@@ -1209,16 +1294,16 @@ impl<'id> SemanticArena<'id> {
         ty_scopes: &[ScopeEntry],
         ty_depth: u32,
         hasher: &mut Hasher,
-        alloc: &BrandedAlloc<'id, A>,
         plant: impl Planted<CodeDbPlant>,
-    ) -> Result<(), SemanticError> {
+    ) -> Result<(), SemanticError>
+    using alloc: Alloc<'_> {
         let mut clause_digests = LinearGuard::new(
-            UnmanagedVec::<[u8; 32]>::new(),
-            move |v| v.free(alloc),
+            CompactVec::<[u8; 32]>::new(),
+            move |v| v.drop_with(alloc),
         );
         let mut scratch_val_scopes = LinearGuard::new(
-            UnmanagedVec::<ScopeEntry>::new(),
-            move |v| v.free(alloc),
+            CompactVec::<ScopeEntry>::new(),
+            move |v| v.drop_with(alloc),
         );
         for &clause in clauses {
             let mut ch = Hasher::new_derive_key(DOMAIN_SEMANTIC_REFINEMENT);
@@ -1237,7 +1322,7 @@ impl<'id> SemanticArena<'id> {
                     ch.update(&[2]);
                     scratch_val_scopes.clear();
                     scratch_val_scopes
-                        .try_extend_from_slice(alloc, val_scopes)
+                        .try_extend_from_slice(val_scopes)
                         .map_err(|_| SemanticError::AllocFailure)?;
                     let ed = self.hash_expr_planted(
                         expr_id,
@@ -1246,14 +1331,13 @@ impl<'id> SemanticArena<'id> {
                         ty_scopes,
                         ty_depth,
                         0,
-                        alloc,
                         plant,
                     )?;
                     ch.update(&ed);
                 }
             }
             clause_digests
-                .try_push(alloc, ch.finalize())
+                .try_push(ch.finalize())
                 .map_err(|_| SemanticError::AllocFailure)?;
         }
         clause_digests.as_mut_slice().sort_unstable();
@@ -1315,15 +1399,15 @@ impl<'id> SemanticArena<'id> {
         Ok(())
     }
 
-    fn hash_ty_planted<A: Allocator>(
+    fn hash_ty_planted(
         &self,
         ty_id: TyId,
         ty_scopes: &[ScopeEntry],
         ty_depth: u32,
         rec_depth: u32,
-        alloc: &BrandedAlloc<'id, A>,
         plant: impl Planted<CodeDbPlant>,
-    ) -> Result<[u8; 32], SemanticError> {
+    ) -> Result<[u8; 32], SemanticError>
+    using alloc: Alloc<'_> {
         if rec_depth >= MAX_SEMANTIC_DEPTH {
             return Err(SemanticError::DepthExceeded);
         }
@@ -1352,13 +1436,13 @@ impl<'id> SemanticArena<'id> {
                 let elems = self.ty_slice(start, len)?;
                 h.update(&to_u32(elems.len())?.to_le_bytes());
                 for &elem in elems {
-                    let d = self.hash_ty_planted(elem, ty_scopes, ty_depth, next_rec, alloc, plant)?;
+                    let d = self.hash_ty_planted(elem, ty_scopes, ty_depth, next_rec, plant)?;
                     h.update(&d);
                 }
             }
             SemType::Array { elem, len } => {
                 h.update(&[6]);
-                let d = self.hash_ty_planted(elem, ty_scopes, ty_depth, next_rec, alloc, plant)?;
+                let d = self.hash_ty_planted(elem, ty_scopes, ty_depth, next_rec, plant)?;
                 h.update(&d);
                 h.update(&len.to_le_bytes());
             }
@@ -1366,11 +1450,11 @@ impl<'id> SemanticArena<'id> {
                 h.update(&[7]);
                 let fields = self.record_ty_slice(start, len)?;
                 let mut sorted = LinearGuard::new(
-                    UnmanagedVec::<RecordTyField>::new(),
-                    move |v| v.free(alloc),
+                    CompactVec::<RecordTyField>::new(),
+                    move |v| v.drop_with(alloc),
                 );
                 sorted
-                    .try_extend_from_slice(alloc, fields)
+                    .try_extend_from_slice(fields)
                     .map_err(|_| SemanticError::AllocFailure)?;
                 sorted.as_mut_slice().sort_unstable_by(|a, b| {
                     let ba = self.name_bytes(a.label).unwrap_or(&[]);
@@ -1380,7 +1464,7 @@ impl<'id> SemanticArena<'id> {
                 h.update(&to_u32(sorted.len())?.to_le_bytes());
                 for f in sorted.as_slice() {
                     hash_len_bytes(&mut h, self.name_bytes(f.label)?);
-                    let d = self.hash_ty_planted(f.ty, ty_scopes, ty_depth, next_rec, alloc, plant)?;
+                    let d = self.hash_ty_planted(f.ty, ty_scopes, ty_depth, next_rec, plant)?;
                     h.update(&d);
                 }
             }
@@ -1389,10 +1473,10 @@ impl<'id> SemanticArena<'id> {
                 let p_tys = self.ty_slice(params_start, params_len)?;
                 h.update(&to_u32(p_tys.len())?.to_le_bytes());
                 for &pt in p_tys {
-                    let d = self.hash_ty_planted(pt, ty_scopes, ty_depth, next_rec, alloc, plant)?;
+                    let d = self.hash_ty_planted(pt, ty_scopes, ty_depth, next_rec, plant)?;
                     h.update(&d);
                 }
-                let rd = self.hash_ty_planted(ret, ty_scopes, ty_depth, next_rec, alloc, plant)?;
+                let rd = self.hash_ty_planted(ret, ty_scopes, ty_depth, next_rec, plant)?;
                 h.update(&rd);
                 if !plant.has(CodeDbPlant::SkipEffectRowHash) {
                     let effs = self
@@ -1400,12 +1484,12 @@ impl<'id> SemanticArena<'id> {
                         .as_slice()
                         .get(slice_range(effects_start, effects_len)?)
                         .ok_or(SemanticError::InvalidIndex)?;
-                    self.hash_canonical_effects(effs, &mut h, alloc)?;
+                    self.hash_canonical_effects(effs, &mut h)?;
                 }
             }
             SemType::Ref { mutable, inner } => {
                 h.update(&[9, u8::from(mutable)]);
-                let d = self.hash_ty_planted(inner, ty_scopes, ty_depth, next_rec, alloc, plant)?;
+                let d = self.hash_ty_planted(inner, ty_scopes, ty_depth, next_rec, plant)?;
                 h.update(&d);
             }
             SemType::ItemRef(id) => {
@@ -1414,12 +1498,12 @@ impl<'id> SemanticArena<'id> {
             }
             SemType::Applied { base, args_start, args_len } => {
                 h.update(&[11]);
-                let bd = self.hash_ty_planted(base, ty_scopes, ty_depth, next_rec, alloc, plant)?;
+                let bd = self.hash_ty_planted(base, ty_scopes, ty_depth, next_rec, plant)?;
                 h.update(&bd);
                 let args = self.ty_slice(args_start, args_len)?;
                 h.update(&to_u32(args.len())?.to_le_bytes());
                 for &arg in args {
-                    let d = self.hash_ty_planted(arg, ty_scopes, ty_depth, next_rec, alloc, plant)?;
+                    let d = self.hash_ty_planted(arg, ty_scopes, ty_depth, next_rec, plant)?;
                     h.update(&d);
                 }
             }
@@ -1428,17 +1512,17 @@ impl<'id> SemanticArena<'id> {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn hash_expr_planted<A: Allocator>(
+    fn hash_expr_planted(
         &self,
         expr_id: ExprId,
-        val_scopes: &mut UnmanagedVec<'id, ScopeEntry>,
+        val_scopes: &mut CompactVec<ScopeEntry>,
         val_depth: u32,
         ty_scopes: &[ScopeEntry],
         ty_depth: u32,
         rec_depth: u32,
-        alloc: &BrandedAlloc<'id, A>,
         plant: impl Planted<CodeDbPlant>,
-    ) -> Result<[u8; 32], SemanticError> {
+    ) -> Result<[u8; 32], SemanticError>
+    using alloc: Alloc<'_> {
         if rec_depth >= MAX_SEMANTIC_DEPTH {
             return Err(SemanticError::DepthExceeded);
         }
@@ -1474,17 +1558,17 @@ impl<'id> SemanticArena<'id> {
             SemExpr::Unary { op, operand } => {
                 h.update(&[5, op.tag()]);
                 let d = self.hash_expr_planted(
-                    operand, val_scopes, val_depth, ty_scopes, ty_depth, next_rec, alloc, plant,
+                    operand, val_scopes, val_depth, ty_scopes, ty_depth, next_rec, plant,
                 )?;
                 h.update(&d);
             }
             SemExpr::Binary { op, lhs, rhs } => {
                 h.update(&[6, op.tag()]);
                 let d_lhs = self.hash_expr_planted(
-                    lhs, val_scopes, val_depth, ty_scopes, ty_depth, next_rec, alloc, plant,
+                    lhs, val_scopes, val_depth, ty_scopes, ty_depth, next_rec, plant,
                 )?;
                 let d_rhs = self.hash_expr_planted(
-                    rhs, val_scopes, val_depth, ty_scopes, ty_depth, next_rec, alloc, plant,
+                    rhs, val_scopes, val_depth, ty_scopes, ty_depth, next_rec, plant,
                 )?;
                 if op.is_commutative() && d_rhs < d_lhs {
                     h.update(&d_rhs);
@@ -1503,7 +1587,7 @@ impl<'id> SemanticArena<'id> {
                     Some(ty_id) => {
                         h.update(&[1]);
                         let td =
-                            self.hash_ty_planted(ty_id, ty_scopes, ty_depth, next_rec, alloc, plant)?;
+                            self.hash_ty_planted(ty_id, ty_scopes, ty_depth, next_rec, plant)?;
                         h.update(&td);
                     }
                     None => {
@@ -1511,14 +1595,14 @@ impl<'id> SemanticArena<'id> {
                     }
                 }
                 let vd = self.hash_expr_planted(
-                    value, val_scopes, val_depth, ty_scopes, ty_depth, next_rec, alloc, plant,
+                    value, val_scopes, val_depth, ty_scopes, ty_depth, next_rec, plant,
                 )?;
                 h.update(&vd);
 
                 let saved_len = val_scopes.len();
                 let child_depth = val_depth.checked_add(1).ok_or(SemanticError::DepthExceeded)?;
                 val_scopes
-                    .try_push(alloc, ScopeEntry { scope_depth: child_depth, slot: 0, name: binder })
+                    .try_push(ScopeEntry { scope_depth: child_depth, slot: 0, name: binder })
                     .map_err(|_| SemanticError::AllocFailure)?;
                 let bd_res = self.hash_expr_planted(
                     body,
@@ -1527,7 +1611,6 @@ impl<'id> SemanticArena<'id> {
                     ty_scopes,
                     ty_depth,
                     next_rec,
-                    alloc,
                     plant,
                 );
                 val_scopes.truncate(saved_len);
@@ -1543,14 +1626,14 @@ impl<'id> SemanticArena<'id> {
                         hash_len_bytes(&mut h, self.name_bytes(p.name)?);
                     }
                     let td =
-                        self.hash_ty_planted(p.ty, ty_scopes, ty_depth, next_rec, alloc, plant)?;
+                        self.hash_ty_planted(p.ty, ty_scopes, ty_depth, next_rec, plant)?;
                     h.update(&td);
                 }
                 match ret_ty {
                     Some(rt) => {
                         h.update(&[1]);
                         let rtd =
-                            self.hash_ty_planted(rt, ty_scopes, ty_depth, next_rec, alloc, plant)?;
+                            self.hash_ty_planted(rt, ty_scopes, ty_depth, next_rec, plant)?;
                         h.update(&rtd);
                     }
                     None => {
@@ -1563,10 +1646,7 @@ impl<'id> SemanticArena<'id> {
                 for (slot_idx, p) in params.iter().enumerate() {
                     let slot = to_u32(slot_idx)?;
                     if val_scopes
-                        .try_push(
-                            alloc,
-                            ScopeEntry { scope_depth: child_depth, slot, name: p.name },
-                        )
+                        .try_push(ScopeEntry { scope_depth: child_depth, slot, name: p.name })
                         .is_err()
                     {
                         val_scopes.truncate(saved_len);
@@ -1580,7 +1660,6 @@ impl<'id> SemanticArena<'id> {
                     ty_scopes,
                     ty_depth,
                     next_rec,
-                    alloc,
                     plant,
                 );
                 val_scopes.truncate(saved_len);
@@ -1590,14 +1669,14 @@ impl<'id> SemanticArena<'id> {
             SemExpr::Call { callee, args_start, args_len } => {
                 h.update(&[9]);
                 let cd = self.hash_expr_planted(
-                    callee, val_scopes, val_depth, ty_scopes, ty_depth, next_rec, alloc, plant,
+                    callee, val_scopes, val_depth, ty_scopes, ty_depth, next_rec, plant,
                 )?;
                 h.update(&cd);
                 let args = self.expr_slice(args_start, args_len)?;
                 h.update(&to_u32(args.len())?.to_le_bytes());
                 for &arg in args {
                     let ad = self.hash_expr_planted(
-                        arg, val_scopes, val_depth, ty_scopes, ty_depth, next_rec, alloc, plant,
+                        arg, val_scopes, val_depth, ty_scopes, ty_depth, next_rec, plant,
                     )?;
                     h.update(&ad);
                 }
@@ -1605,13 +1684,13 @@ impl<'id> SemanticArena<'id> {
             SemExpr::If { cond, then_br, else_br } => {
                 h.update(&[10]);
                 let cd = self.hash_expr_planted(
-                    cond, val_scopes, val_depth, ty_scopes, ty_depth, next_rec, alloc, plant,
+                    cond, val_scopes, val_depth, ty_scopes, ty_depth, next_rec, plant,
                 )?;
                 let td = self.hash_expr_planted(
-                    then_br, val_scopes, val_depth, ty_scopes, ty_depth, next_rec, alloc, plant,
+                    then_br, val_scopes, val_depth, ty_scopes, ty_depth, next_rec, plant,
                 )?;
                 let ed = self.hash_expr_planted(
-                    else_br, val_scopes, val_depth, ty_scopes, ty_depth, next_rec, alloc, plant,
+                    else_br, val_scopes, val_depth, ty_scopes, ty_depth, next_rec, plant,
                 )?;
                 h.update(&cd);
                 h.update(&td);
@@ -1623,7 +1702,7 @@ impl<'id> SemanticArena<'id> {
                 h.update(&to_u32(elems.len())?.to_le_bytes());
                 for &e in elems {
                     let ed = self.hash_expr_planted(
-                        e, val_scopes, val_depth, ty_scopes, ty_depth, next_rec, alloc, plant,
+                        e, val_scopes, val_depth, ty_scopes, ty_depth, next_rec, plant,
                     )?;
                     h.update(&ed);
                 }
@@ -1631,7 +1710,7 @@ impl<'id> SemanticArena<'id> {
             SemExpr::TupleProj { base, index } => {
                 h.update(&[12]);
                 let bd = self.hash_expr_planted(
-                    base, val_scopes, val_depth, ty_scopes, ty_depth, next_rec, alloc, plant,
+                    base, val_scopes, val_depth, ty_scopes, ty_depth, next_rec, plant,
                 )?;
                 h.update(&bd);
                 h.update(&index.to_le_bytes());
@@ -1640,11 +1719,11 @@ impl<'id> SemanticArena<'id> {
                 h.update(&[13]);
                 let fields = self.record_expr_slice(start, len)?;
                 let mut sorted = LinearGuard::new(
-                    UnmanagedVec::<RecordExprField>::new(),
-                    move |v| v.free(alloc),
+                    CompactVec::<RecordExprField>::new(),
+                    move |v| v.drop_with(alloc),
                 );
                 sorted
-                    .try_extend_from_slice(alloc, fields)
+                    .try_extend_from_slice(fields)
                     .map_err(|_| SemanticError::AllocFailure)?;
                 sorted.as_mut_slice().sort_unstable_by(|a, b| {
                     let ba = self.name_bytes(a.label).unwrap_or(&[]);
@@ -1655,7 +1734,7 @@ impl<'id> SemanticArena<'id> {
                 for f in sorted.as_slice() {
                     hash_len_bytes(&mut h, self.name_bytes(f.label)?);
                     let vd = self.hash_expr_planted(
-                        f.value, val_scopes, val_depth, ty_scopes, ty_depth, next_rec, alloc, plant,
+                        f.value, val_scopes, val_depth, ty_scopes, ty_depth, next_rec, plant,
                     )?;
                     h.update(&vd);
                 }
@@ -1663,7 +1742,7 @@ impl<'id> SemanticArena<'id> {
             SemExpr::RecordProj { base, field } => {
                 h.update(&[14]);
                 let bd = self.hash_expr_planted(
-                    base, val_scopes, val_depth, ty_scopes, ty_depth, next_rec, alloc, plant,
+                    base, val_scopes, val_depth, ty_scopes, ty_depth, next_rec, plant,
                 )?;
                 h.update(&bd);
                 hash_len_bytes(&mut h, self.name_bytes(field)?);
@@ -1674,7 +1753,7 @@ impl<'id> SemanticArena<'id> {
                 h.update(&to_u32(elems.len())?.to_le_bytes());
                 for &e in elems {
                     let ed = self.hash_expr_planted(
-                        e, val_scopes, val_depth, ty_scopes, ty_depth, next_rec, alloc, plant,
+                        e, val_scopes, val_depth, ty_scopes, ty_depth, next_rec, plant,
                     )?;
                     h.update(&ed);
                 }
@@ -1682,10 +1761,10 @@ impl<'id> SemanticArena<'id> {
             SemExpr::ArrayIndex { base, index } => {
                 h.update(&[16]);
                 let bd = self.hash_expr_planted(
-                    base, val_scopes, val_depth, ty_scopes, ty_depth, next_rec, alloc, plant,
+                    base, val_scopes, val_depth, ty_scopes, ty_depth, next_rec, plant,
                 )?;
                 let id = self.hash_expr_planted(
-                    index, val_scopes, val_depth, ty_scopes, ty_depth, next_rec, alloc, plant,
+                    index, val_scopes, val_depth, ty_scopes, ty_depth, next_rec, plant,
                 )?;
                 h.update(&bd);
                 h.update(&id);
@@ -1693,10 +1772,10 @@ impl<'id> SemanticArena<'id> {
             SemExpr::Seq { first, second } => {
                 h.update(&[17]);
                 let fd = self.hash_expr_planted(
-                    first, val_scopes, val_depth, ty_scopes, ty_depth, next_rec, alloc, plant,
+                    first, val_scopes, val_depth, ty_scopes, ty_depth, next_rec, plant,
                 )?;
                 let sd = self.hash_expr_planted(
-                    second, val_scopes, val_depth, ty_scopes, ty_depth, next_rec, alloc, plant,
+                    second, val_scopes, val_depth, ty_scopes, ty_depth, next_rec, plant,
                 )?;
                 h.update(&fd);
                 h.update(&sd);
@@ -1708,6 +1787,8 @@ impl<'id> SemanticArena<'id> {
     /// Consumes and frees every arena pool using `alloc`.
     #[blaze::consumes]
     pub fn free<A: Allocator>(self, alloc: &BrandedAlloc<'id, A>) {
+        let erased = Erased::new(alloc.alloc());
+        let alloc_cap = erased.handle();
         let SemanticArena {
             str_bytes,
             names,
@@ -1722,20 +1803,21 @@ impl<'id> SemanticArena<'id> {
             effects,
             refinements,
             items,
+            ..
         } = self;
-        let _g0 = LinearGuard::new(items, move |v| v.free(alloc));
-        let _g1 = LinearGuard::new(refinements, move |v| v.free(alloc));
-        let _g2 = LinearGuard::new(effects, move |v| v.free(alloc));
-        let _g3 = LinearGuard::new(params, move |v| v.free(alloc));
-        let _g4 = LinearGuard::new(name_list, move |v| v.free(alloc));
-        let _g5 = LinearGuard::new(record_expr_fields, move |v| v.free(alloc));
-        let _g6 = LinearGuard::new(expr_list, move |v| v.free(alloc));
-        let _g7 = LinearGuard::new(exprs, move |v| v.free(alloc));
-        let _g8 = LinearGuard::new(record_ty_fields, move |v| v.free(alloc));
-        let _g9 = LinearGuard::new(ty_list, move |v| v.free(alloc));
-        let _g10 = LinearGuard::new(types, move |v| v.free(alloc));
-        let _g11 = LinearGuard::new(names, move |v| v.free(alloc));
-        str_bytes.free(alloc);
+        let _g0 = LinearGuard::new(items, move |v| v.drop_with(alloc_cap));
+        let _g1 = LinearGuard::new(refinements, move |v| v.drop_with(alloc_cap));
+        let _g2 = LinearGuard::new(effects, move |v| v.drop_with(alloc_cap));
+        let _g3 = LinearGuard::new(params, move |v| v.drop_with(alloc_cap));
+        let _g4 = LinearGuard::new(name_list, move |v| v.drop_with(alloc_cap));
+        let _g5 = LinearGuard::new(record_expr_fields, move |v| v.drop_with(alloc_cap));
+        let _g6 = LinearGuard::new(expr_list, move |v| v.drop_with(alloc_cap));
+        let _g7 = LinearGuard::new(exprs, move |v| v.drop_with(alloc_cap));
+        let _g8 = LinearGuard::new(record_ty_fields, move |v| v.drop_with(alloc_cap));
+        let _g9 = LinearGuard::new(ty_list, move |v| v.drop_with(alloc_cap));
+        let _g10 = LinearGuard::new(types, move |v| v.drop_with(alloc_cap));
+        let _g11 = LinearGuard::new(names, move |v| v.drop_with(alloc_cap));
+        str_bytes.drop_with(alloc_cap);
     }
 }
 
@@ -1903,20 +1985,30 @@ impl RefactorProofReport {
 }
 
 /// Maps `SemanticItemId -> { proof_cert_digest, blzpgo_key, warm_code_key, human_paths[] }` with
-/// **zero stored allocators** (`UnmanagedVec` + `BrandedAlloc` + `DropWith`).
+/// **zero stored allocators** (`CompactVec` + `BrandedAlloc` + `DropWith`).
 ///
 /// Renaming a function, alpha-renaming its locals/parameters, or moving it across files/modules
 /// updates only `human_paths` while preserving `proof_cert_digest`, `blzpgo_key`, and
 /// `warm_code_key` with **0 invalidations**.
 #[blaze::linear]
-#[derive(Debug)]
 pub struct RenamePreservationIndex<'id> {
     /// Sorted by `semantic_id` (unique).
-    bindings: UnmanagedVec<'id, SemanticBindingRow>,
+    bindings: CompactVec<SemanticBindingRow>,
     /// Sorted by `(semantic_id, path_bytes)` (unique per `(semantic_id, path)`).
-    human_paths: UnmanagedVec<'id, HumanPathRow>,
+    human_paths: CompactVec<HumanPathRow>,
     /// Contiguous UTF-8 storage for all human paths.
-    path_arena: UnmanagedVec<'id, u8>,
+    path_arena: CompactVec<u8>,
+    _brand: PhantomData<Brand<'id>>,
+}
+
+impl fmt::Debug for RenamePreservationIndex<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RenamePreservationIndex")
+            .field("bindings", &self.bindings.as_slice())
+            .field("human_paths", &self.human_paths.as_slice())
+            .field("path_arena", &self.path_arena.as_slice())
+            .finish()
+    }
 }
 
 impl<'id> RenamePreservationIndex<'id> {
@@ -1924,9 +2016,10 @@ impl<'id> RenamePreservationIndex<'id> {
     #[inline]
     pub const fn new() -> RenamePreservationIndex<'id> {
         RenamePreservationIndex {
-            bindings: UnmanagedVec::new(),
-            human_paths: UnmanagedVec::new(),
-            path_arena: UnmanagedVec::new(),
+            bindings: CompactVec::new(),
+            human_paths: CompactVec::new(),
+            path_arena: CompactVec::new(),
+            _brand: PhantomData,
         }
     }
 
@@ -1950,41 +2043,42 @@ impl<'id> RenamePreservationIndex<'id> {
         warm_code_key: WarmCodeKey,
         alloc: &BrandedAlloc<'id, A>,
     ) -> Result<(), SemanticError> {
-        if human_path.is_empty() {
-            return Err(SemanticError::EmptyPath);
-        }
+        let erased = Erased::new(alloc.alloc());
+        let alloc_cap = erased.handle();
+        with alloc = alloc_cap {
+            if human_path.is_empty() {
+                return Err(SemanticError::EmptyPath);
+            }
 
-        match self.bindings.as_slice().binary_search_by_key(&semantic_id, |r| r.semantic_id) {
-            Ok(pos) => {
-                if let Some(slot) = self.bindings.as_mut_slice().get_mut(pos) {
-                    if slot.proof_cert_digest.is_empty() && !proof_cert_digest.is_empty() {
-                        slot.proof_cert_digest = proof_cert_digest;
-                    }
-                    if slot.blzpgo_key.is_empty() && !blzpgo_key.is_empty() {
-                        slot.blzpgo_key = blzpgo_key;
-                    }
-                    if slot.warm_code_key.is_empty() && !warm_code_key.is_empty() {
-                        slot.warm_code_key = warm_code_key;
+            match self.bindings.as_slice().binary_search_by_key(&semantic_id, |r| r.semantic_id) {
+                Ok(pos) => {
+                    if let Some(slot) = self.bindings.as_mut_slice().get_mut(pos) {
+                        if slot.proof_cert_digest.is_empty() && !proof_cert_digest.is_empty() {
+                            slot.proof_cert_digest = proof_cert_digest;
+                        }
+                        if slot.blzpgo_key.is_empty() && !blzpgo_key.is_empty() {
+                            slot.blzpgo_key = blzpgo_key;
+                        }
+                        if slot.warm_code_key.is_empty() && !warm_code_key.is_empty() {
+                            slot.warm_code_key = warm_code_key;
+                        }
                     }
                 }
-            }
-            Err(_) => {
-                self.bindings
-                    .try_push(
-                        alloc,
-                        SemanticBindingRow {
+                Err(_) => {
+                    self.bindings
+                        .try_push(SemanticBindingRow {
                             semantic_id,
                             proof_cert_digest,
                             blzpgo_key,
                             warm_code_key,
-                        },
-                    )
-                    .map_err(|_| SemanticError::AllocFailure)?;
-                self.bindings.as_mut_slice().sort_unstable_by_key(|r| r.semantic_id);
+                        })
+                        .map_err(|_| SemanticError::AllocFailure)?;
+                    self.bindings.as_mut_slice().sort_unstable_by_key(|r| r.semantic_id);
+                }
             }
-        }
 
-        self.insert_human_path(semantic_id, human_path, alloc)
+            self.insert_human_path(semantic_id, human_path)
+        }
     }
 
     /// Renames or relocates `old_path` to `new_path` for `semantic_id` while keeping
@@ -1999,37 +2093,41 @@ impl<'id> RenamePreservationIndex<'id> {
         new_path: &str,
         alloc: &BrandedAlloc<'id, A>,
     ) -> Result<bool, SemanticError> {
-        if old_path.is_empty() || new_path.is_empty() {
-            return Err(SemanticError::EmptyPath);
-        }
-        let target = old_path.as_bytes();
-        let mut found_idx: Option<usize> = None;
-        for (idx, row) in self.human_paths.as_slice().iter().enumerate() {
-            if row.semantic_id == semantic_id {
-                if let Ok(r) = slice_range(row.off, row.len) {
-                    if self.path_arena.as_slice().get(r) == Some(target) {
-                        found_idx = Some(idx);
-                        break;
+        let erased = Erased::new(alloc.alloc());
+        let alloc_cap = erased.handle();
+        with alloc = alloc_cap {
+            if old_path.is_empty() || new_path.is_empty() {
+                return Err(SemanticError::EmptyPath);
+            }
+            let target = old_path.as_bytes();
+            let mut found_idx: Option<usize> = None;
+            for (idx, row) in self.human_paths.as_slice().iter().enumerate() {
+                if row.semantic_id == semantic_id {
+                    if let Ok(r) = slice_range(row.off, row.len) {
+                        if self.path_arena.as_slice().get(r) == Some(target) {
+                            found_idx = Some(idx);
+                            break;
+                        }
                     }
                 }
             }
-        }
-        let Some(idx) = found_idx else {
-            return Ok(false);
-        };
+            let Some(idx) = found_idx else {
+                return Ok(false);
+            };
 
-        let off = to_u32(self.path_arena.len())?;
-        let len = to_u32(new_path.len())?;
-        self.path_arena
-            .try_extend_from_slice(alloc, new_path.as_bytes())
-            .map_err(|_| SemanticError::AllocFailure)?;
+            let off = to_u32(self.path_arena.len())?;
+            let len = to_u32(new_path.len())?;
+            self.path_arena
+                .try_extend_from_slice(new_path.as_bytes())
+                .map_err(|_| SemanticError::AllocFailure)?;
 
-        if let Some(slot) = self.human_paths.as_mut_slice().get_mut(idx) {
-            slot.off = off;
-            slot.len = len;
+            if let Some(slot) = self.human_paths.as_mut_slice().get_mut(idx) {
+                slot.off = off;
+                slot.len = len;
+            }
+            self.sort_and_dedup_human_paths();
+            Ok(true)
         }
-        self.sort_and_dedup_human_paths();
-        Ok(true)
     }
 
     /// O(log N) lookup by [`SemanticItemId`].
@@ -2137,40 +2235,44 @@ impl<'id> RenamePreservationIndex<'id> {
         &self,
         alloc: &BrandedAlloc<'id, A>,
     ) -> Result<RenamePreservationIndex<'id>, SemanticError> {
-        let mut bindings = LinearGuard::new(
-            UnmanagedVec::<SemanticBindingRow>::new(),
-            move |v| v.free(alloc),
-        );
-        bindings
-            .try_extend_from_slice(alloc, self.bindings.as_slice())
-            .map_err(|_| SemanticError::AllocFailure)?;
-        let mut human_paths = LinearGuard::new(
-            UnmanagedVec::<HumanPathRow>::new(),
-            move |v| v.free(alloc),
-        );
-        human_paths
-            .try_extend_from_slice(alloc, self.human_paths.as_slice())
-            .map_err(|_| SemanticError::AllocFailure)?;
-        let mut path_arena = LinearGuard::new(
-            UnmanagedVec::<u8>::new(),
-            move |v| v.free(alloc),
-        );
-        path_arena
-            .try_extend_from_slice(alloc, self.path_arena.as_slice())
-            .map_err(|_| SemanticError::AllocFailure)?;
-        Ok(RenamePreservationIndex {
-            bindings: LinearGuard::dismiss(bindings),
-            human_paths: LinearGuard::dismiss(human_paths),
-            path_arena: LinearGuard::dismiss(path_arena),
-        })
+        let erased = Erased::new(alloc.alloc());
+        let alloc_cap = erased.handle();
+        with alloc = alloc_cap {
+            let mut bindings = LinearGuard::new(
+                CompactVec::<SemanticBindingRow>::new(),
+                move |v| v.drop_with(alloc_cap),
+            );
+            bindings
+                .try_extend_from_slice(self.bindings.as_slice())
+                .map_err(|_| SemanticError::AllocFailure)?;
+            let mut human_paths = LinearGuard::new(
+                CompactVec::<HumanPathRow>::new(),
+                move |v| v.drop_with(alloc_cap),
+            );
+            human_paths
+                .try_extend_from_slice(self.human_paths.as_slice())
+                .map_err(|_| SemanticError::AllocFailure)?;
+            let mut path_arena = LinearGuard::new(
+                CompactVec::<u8>::new(),
+                move |v| v.drop_with(alloc_cap),
+            );
+            path_arena
+                .try_extend_from_slice(self.path_arena.as_slice())
+                .map_err(|_| SemanticError::AllocFailure)?;
+            Ok(RenamePreservationIndex {
+                bindings: LinearGuard::dismiss(bindings),
+                human_paths: LinearGuard::dismiss(human_paths),
+                path_arena: LinearGuard::dismiss(path_arena),
+                _brand: PhantomData,
+            })
+        }
     }
 
-    fn insert_human_path<A: Allocator>(
+    fn insert_human_path(
         &mut self,
         semantic_id: SemanticItemId,
         human_path: &str,
-        alloc: &BrandedAlloc<'id, A>,
-    ) -> Result<(), SemanticError> {
+    ) -> Result<(), SemanticError> using alloc: Alloc<'_> {
         let target = human_path.as_bytes();
         for row in self.human_paths.as_slice() {
             if row.semantic_id == semantic_id {
@@ -2184,10 +2286,10 @@ impl<'id> RenamePreservationIndex<'id> {
         let off = to_u32(self.path_arena.len())?;
         let len = to_u32(target.len())?;
         self.path_arena
-            .try_extend_from_slice(alloc, target)
+            .try_extend_from_slice(target)
             .map_err(|_| SemanticError::AllocFailure)?;
         self.human_paths
-            .try_push(alloc, HumanPathRow { semantic_id, off, len })
+            .try_push(HumanPathRow { semantic_id, off, len })
             .map_err(|_| SemanticError::AllocFailure)?;
         self.sort_and_dedup_human_paths();
         Ok(())
@@ -2241,10 +2343,12 @@ impl<'id> RenamePreservationIndex<'id> {
     /// Consumes and frees all index allocations using `alloc`.
     #[blaze::consumes]
     pub fn free<A: Allocator>(self, alloc: &BrandedAlloc<'id, A>) {
-        let RenamePreservationIndex { bindings, human_paths, path_arena } = self;
-        let _g0 = LinearGuard::new(path_arena, move |v| v.free(alloc));
-        let _g1 = LinearGuard::new(human_paths, move |v| v.free(alloc));
-        bindings.free(alloc);
+        let erased = Erased::new(alloc.alloc());
+        let alloc_cap = erased.handle();
+        let RenamePreservationIndex { bindings, human_paths, path_arena, .. } = self;
+        let _g0 = LinearGuard::new(path_arena, move |v| v.drop_with(alloc_cap));
+        let _g1 = LinearGuard::new(human_paths, move |v| v.drop_with(alloc_cap));
+        bindings.drop_with(alloc_cap);
     }
 }
 

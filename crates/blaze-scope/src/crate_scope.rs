@@ -20,13 +20,16 @@ use core::time::Duration;
 use blaze_core::lock::{Lock, LockGuard, Signal};
 use blaze_format::FormatError;
 use blaze_hash::HashMap;
+use blaze_hash::cap::{Map, Set};
 use blaze_id::{ContentId, CrateItemKey, ItemKey};
 use blaze_ids::producer::{Expander, ProducerId};
+use blaze_own::cap::Vec;
 use blaze_own::{AVec, Alloc, BVec, Bump};
 use blaze_surface::{BuildError, Edition, GlobEdge, Namespace, RecordBytes, ScopeBuilder, Unresolved, Visibility};
 
 use crate::asked::{Asked, Question, ReadListError, Stale};
 use crate::graph::{CrateGraph, CrateId, GraphCrate, GraphDep, Sysroot};
+use crate::guarded::guard;
 use crate::prepares::Prepares;
 use crate::resolve::{Built, CrateInput, CrateNames, NamesError, ResolveOpts, SourceTexts, resolve_one_with};
 use crate::scope_record::{DepRecord, Module, Parts, Reaches, ScopeOf, VariantsOf, Verified};
@@ -499,6 +502,17 @@ pub(crate) fn write_records_opt<'a, 'b>(
     write_inner: bool,
     alloc: Alloc<'b>,
 ) -> Result<Records<'b>, BuildError> {
+    with alloc = alloc {
+        write_records_in(names, built, leak_private, write_inner)
+    }
+}
+
+fn write_records_in<'a, 'b>(
+    names: &CrateNames<'a>,
+    built: &Built<'_, 'a>,
+    leak_private: bool,
+    write_inner: bool,
+) -> Result<Records<'b>, BuildError> using alloc: Alloc<'b> {
     let own = names.key.prefix();
     let mut def_site = AVec::new_in(alloc);
     for m in names.tables.macros.values() {
@@ -515,13 +529,13 @@ pub(crate) fn write_records_opt<'a, 'b>(
     // Split ONLY the modules a dependent can actually walk into (BFS from `names.root` and
     // `outside.def_site`), allocating in `alloc` (the scratch frame). When `write_inner` is
     // `false`, private halves and unwalked modules are skipped completely.
-    let mut split: HashMap<ItemKey, (ScopeBuilder<'b, &'a str>, Option<ScopeBuilder<'b, &'a str>>), Alloc<'b>> = HashMap::new_in(alloc);
-    let mut named: HashMap<ItemKey, (), Alloc<'b>> = HashMap::new_in(alloc);
-    let mut work = AVec::new_in(alloc);
-    work.push(names.root);
-    work.extend_from_slice(&outside.def_site);
-    while let Some(m) = work.pop() {
-        if split.contains_key(&m) {
+    let mut split = guard(Map::new(), alloc);
+    let mut named = guard(Set::new(), alloc);
+    let mut work = guard(Vec::new(), alloc);
+    work.0.push(names.root);
+    work.0.extend_from_slice(&outside.def_site);
+    while let Some(m) = work.0.pop() {
+        if split.0.contains_key(&m) {
             continue;
         }
         let Some(done) = names.done.get(&m) else { continue };
@@ -572,18 +586,18 @@ pub(crate) fn write_records_opt<'a, 'b>(
             .chain(exports.traits.iter().map(|t| t.def.key))
             .chain(exports.macro_exports.iter().map(|t| t.def));
         for key in keys {
-            named.insert(key, ());
-            if key.0.0[..8] == own && names.done.contains_key(&key) && !split.contains_key(&key) {
-                work.push(key);
+            named.0.insert(key);
+            if key.0.0[..8] == own && names.done.contains_key(&key) && !split.0.contains_key(&key) {
+                work.0.push(key);
             }
         }
-        split.insert(m, (exports, inner));
+        split.0.insert(m, (exports, inner));
     }
     // A `#[macro_export]` macro is a binding of the root for other crates (its own crate does
     // not see it by path), and a dependent reads its definition by key.
     for (def, m) in names.tables.macros.iter() {
         if m.export {
-            named.insert(*def, ());
+            named.0.insert(*def);
         }
     }
     let add_reach = |key: ItemKey, out: &mut AVec<'b, CrateItemKey>| {
@@ -596,12 +610,12 @@ pub(crate) fn write_records_opt<'a, 'b>(
         }
     };
     if !write_inner {
-        let mut modules = AVec::from_iter_in(split.keys().copied(), alloc);
+        let mut modules = AVec::from_iter_in(split.0.keys().copied(), alloc);
         modules.sort_unstable();
         let mut exports_reach = AVec::new_in(alloc);
         let mut exports_scopes = AVec::with_capacity_in(modules.len(), alloc);
         for m in modules.iter() {
-            let Some((exports, _)) = split.get(m) else { continue };
+            let Some((exports, _)) = split.0.get(m) else { continue };
             for e in exports.bindings.iter() {
                 add_reach(e.binding.def.key, &mut exports_reach);
             }
@@ -612,13 +626,13 @@ pub(crate) fn write_records_opt<'a, 'b>(
         }
         for (def, m) in names.tables.macros.iter() {
             if let Some(dc) = m.dollar_crate
-                && named.contains_key(def)
+                && named.0.contains(def)
             {
                 add_reach(ItemKey(dc.0), &mut exports_reach);
             }
         }
         let macro_effects = crate::macro_effect::compute_crate_effects(names, Some(built), alloc);
-        let exports = write_part(names, &modules, &exports_scopes, &exports_reach, &|k| named.contains_key(k), &macro_effects, alloc)?;
+        let exports = write_part(names, &modules, &exports_scopes, &exports_reach, &|k| named.0.contains(k), &macro_effects, alloc)?;
         return Ok(Records { exports, inner: RecordBytes::new_in(alloc) });
     }
     let mut modules = AVec::from_iter_in(names.done.keys().copied(), alloc);
@@ -629,7 +643,7 @@ pub(crate) fn write_records_opt<'a, 'b>(
     let mut exports_scopes = AVec::with_capacity_in(modules.len(), alloc);
     let mut inner_scopes = AVec::with_capacity_in(modules.len(), alloc);
     for m in modules.iter() {
-        if let Some((exports, inner)) = split.get(m) {
+        if let Some((exports, inner)) = split.0.get(m) {
             for e in exports.bindings.iter() {
                 add_reach(e.binding.def.key, &mut exports_reach);
             }
@@ -663,7 +677,7 @@ pub(crate) fn write_records_opt<'a, 'b>(
     }
     for (def, m) in names.tables.macros.iter() {
         if let Some(dc) = m.dollar_crate {
-            if named.contains_key(def) {
+            if named.0.contains(def) {
                 add_reach(ItemKey(dc.0), &mut exports_reach);
             } else {
                 add_reach(ItemKey(dc.0), &mut inner_reach);
@@ -671,8 +685,8 @@ pub(crate) fn write_records_opt<'a, 'b>(
         }
     }
     let macro_effects = crate::macro_effect::compute_crate_effects(names, Some(built), alloc);
-    let exports = write_part(names, &modules, &exports_scopes, &exports_reach, &|k| named.contains_key(k), &macro_effects, alloc)?;
-    let inner = write_part(names, &modules, &inner_scopes, &inner_reach, &|k| !named.contains_key(k), &macro_effects, alloc)?;
+    let exports = write_part(names, &modules, &exports_scopes, &exports_reach, &|k| named.0.contains(k), &macro_effects, alloc)?;
+    let inner = write_part(names, &modules, &inner_scopes, &inner_reach, &|k| !named.0.contains(k), &macro_effects, alloc)?;
     Ok(Records { exports, inner })
 }
 

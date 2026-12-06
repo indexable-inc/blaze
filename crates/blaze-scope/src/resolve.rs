@@ -40,7 +40,9 @@ use blaze_expand::{
 use blaze_file_items::{DelimToken, LitToken, Outline, TokenColumns, outline, outline_tokens};
 use blaze_format::FormatError;
 use blaze_hash::HashMap;
+use blaze_hash::cap::{Map, Set};
 use blaze_id::{ContentId, CrateItemKey, ItemKey};
+use blaze_own::cap::Vec;
 use blaze_own::{AString, AVec, Alloc, Arena, BString, BVec, Bump};
 pub use blaze_own::found::{Found, Unread};
 use blaze_surface::{
@@ -52,6 +54,7 @@ use blaze_build_script::{cx::ScriptCx, outputs::OutputsRef};
 use blaze_unit_graph::Implicit;
 
 use crate::graph::{CrateGraph, CrateId, ExternGone, GraphCrate, GraphDep, GraphError, RootAttrs, Sysroot};
+use crate::guarded::{Guarded, guard};
 use crate::names::{PathError, Unheld, VariantHit, Why, World, Written, variant_in};
 use crate::task::{
     CallSrc, Cfg, Fill, FillEnv, FillReport, Files, First, Fragment, FragmentTokens, Held, ImplSrc,
@@ -1570,22 +1573,28 @@ const _: () = assert!(core::mem::align_of::<Block>() == blaze_format::ALIGN);
 
 /// Owned 16-aligned copy of a record's bytes: drops its buffer instead of freezing in a bump arena.
 pub(crate) struct AlignedBuf<'a> {
-    bytes: AVec<'a, u8>,
+    bytes: Guarded<'a, Vec<u8>>,
     pad: usize,
 }
 
 impl<'a> AlignedBuf<'a> {
     pub(crate) fn copy_from(bytes: &[u8], alloc: Alloc<'a>) -> AlignedBuf<'a> {
+        with alloc = alloc {
+            Self::copy_in(bytes)
+        }
+    }
+
+    fn copy_in(bytes: &[u8]) -> Self using alloc: Alloc<'a> {
         const ALIGN: usize = blaze_format::ALIGN;
-        let mut buf: AVec<'a, u8> = AVec::with_capacity_in(bytes.len() + ALIGN, alloc);
-        let pad = buf.as_ptr().align_offset(ALIGN).min(ALIGN);
-        buf.resize(pad, 0);
-        buf.extend_from_slice(bytes);
+        let mut buf = guard(Vec::with_capacity(bytes.len() + ALIGN), alloc);
+        let pad = buf.0.as_ptr().align_offset(ALIGN).min(ALIGN);
+        buf.0.resize(pad, 0);
+        buf.0.extend_from_slice(bytes);
         AlignedBuf { bytes: buf, pad }
     }
 
     pub(crate) fn as_slice(&self) -> &[u8] {
-        self.bytes.get(self.pad..).unwrap_or(&[])
+        self.bytes.0.as_slice().get(self.pad..).unwrap_or(&[])
     }
 }
 
@@ -2854,29 +2863,33 @@ fn walked_files<'a, S: SourceTexts<'a>, P: Par>(
     let cfg = cfg_with_version.as_ref().unwrap_or(cfg);
     let mut root_dir = AString::from_str_in(input.root, alloc);
     pop_dir(&mut root_dir);
-    let mut tried: HashMap<&'a str, (), Alloc<'a>> = HashMap::new_in(alloc);
+    let mut tried = guard(Set::new(), alloc);
     let mut walked = None;
     for _ in 0..MOST_WALKS {
         par.names_part(crate::task::NamesPart::Walk);
         let tree = walk(&set, cfg, input.key, input.name, root_file, &root_dir, edition, bump);
         par.names_part(crate::task::NamesPart::Outline);
-        let mut read: AVec<'a, (&'a str, &'a str)> = AVec::new_in(alloc);
-        for path in tree.missing.iter() {
-            if set.find(path).is_some() || tried.contains_key(path.as_str()) {
-                continue;
+        let read = with alloc = alloc {
+            let mut read = guard(Vec::new(), alloc);
+            for path in tree.missing.iter() {
+                if set.find(path).is_some() || tried.0.contains(path.as_str()) {
+                    continue;
+                }
+                let path = keep(path, bump);
+                tried.0.insert(path);
+                if let Some(text) = sources.source(index, path).known().map_err(unread)? {
+                    read.0.push((path, text));
+                }
             }
-            let path = keep(path, bump);
-            tried.insert(path, ());
-            if let Some(text) = sources.source(index, path).known().map_err(unread)? {
-                read.push((path, text));
-            }
-        }
+            read
+        };
+        let read = read.0.as_slice();
         if read.is_empty() {
             walked = Some(tree);
             break;
         }
         let mut outlines = AVec::with_capacity_in(read.len(), alloc);
-        par.outline_files(input.name, &read, edition, alloc, &mut outlines)?;
+        par.outline_files(input.name, read, edition, alloc, &mut outlines)?;
         if outlines.len() != read.len() {
             return Err(NamesError::OutlineCount { krate: input.name, files: read.len(), outlines: outlines.len() });
         }
@@ -2993,12 +3006,11 @@ fn from_tree_record<'a, S: SourceTexts<'a>, P: Par>(
     notes: &mut AVec<'a, NamesNote<'a>>,
     bump: Bump<'a>,
 ) -> Result<Option<Prepared<'a>>, NamesError<'a>> {
-    use crate::cells::MemberRefusal;
     let alloc = bump.alloc();
-    let refuse = |r: MemberRefusal| NamesError::Cells { krate: input.name, error: crate::cells::Unwritten::Member(r) };
+    let refuse = |r: crate::cells::MemberRefusal| NamesError::Cells { krate: input.name, error: crate::cells::Unwritten::Member(r) };
     par.stage(crate::task::Stage::Files);
     par.tree_record_read(bytes.len());
-    let record = TreeRecord::read(bytes, alloc).map_err(|error| refuse(MemberRefusal::TreeRecord { error }))?;
+    let record = TreeRecord::read(bytes, alloc).map_err(|error| refuse(crate::cells::MemberRefusal::TreeRecord { error }))?;
     par.names_part(crate::task::NamesPart::Outline);
     let n = record.modules.len();
     // A member in no row: a module the record's walk did not make (one just added).
@@ -3060,7 +3072,7 @@ fn from_tree_record<'a, S: SourceTexts<'a>, P: Par>(
     }
     let root_member = at.first() == Some(&0);
     let stored = aligned(record.crate_root, bump);
-    let stored_view = CrateRootView::read(stored).map_err(|_| refuse(MemberRefusal::TreeCrateRoot))?;
+    let stored_view = CrateRootView::read(stored).map_err(|_| refuse(crate::cells::MemberRefusal::TreeCrateRoot))?;
     let stored_cfg_version = stored_view.has_feature("cfg_version");
     let cfg_version = if root_member {
         let root = set.at(usize::try_from(tree.modules[0].file).unwrap_or(0));
@@ -3121,8 +3133,10 @@ fn from_tree_record<'a, S: SourceTexts<'a>, P: Par>(
         // Their macro table rows alone: their scopes, notes and calls are their records'.
         let mut dropped = AVec::new_in(alloc);
         let outside = lower_modules(input.key, input.implicit.entry, input.implicit.proc_macro, edition, cfg, &tools, &set, &tree, listed, &mut dropped, par, opts, Some(defining), sources.attr_order(), bump);
-        let found = macros_by_module(&outside.tables.macros, alloc);
-        if outside.at.iter().any(|&i| found.get(&tree.modules[i].key).copied().unwrap_or(0) != record.modules[i].macros) {
+        let found = with alloc = alloc {
+            macros_by_module(&outside.tables.macros)
+        };
+        if outside.at.iter().any(|&i| found.0.get(&tree.modules[i].key).copied().unwrap_or(0) != record.modules[i].macros) {
             // A module's macros moved under the record: its inputs moved.
             return Ok(None);
         }
@@ -3205,15 +3219,17 @@ fn members_moved<'a>(krate: CrateItemKey, tree: &Tree<'a, 'a>, low: &Lowering<'a
             return true;
         }
     }
-    let defined = macros_by_module(&low.tables.macros, alloc);
-    low.at.iter().any(|&i| defined.get(&tree.modules[i].key).copied().unwrap_or(0) != record.modules[i].macros)
+    let defined = with alloc = alloc {
+        macros_by_module(&low.tables.macros)
+    };
+    low.at.iter().any(|&i| defined.0.get(&tree.modules[i].key).copied().unwrap_or(0) != record.modules[i].macros)
 }
 
 /// How many macros each module's own text defines, by the lowered macro table.
-fn macros_by_module<'a>(macros: &HashMap<ItemKey, MacroSrc<'a>, Alloc<'a>>, alloc: Alloc<'a>) -> HashMap<ItemKey, u32, Alloc<'a>> {
-    let mut defined: HashMap<ItemKey, u32, Alloc<'a>> = HashMap::new_in(alloc);
+fn macros_by_module<'a, 'b>(macros: &HashMap<ItemKey, MacroSrc<'a>, Alloc<'a>>) -> Guarded<'b, Map<ItemKey, u32>> using alloc: Alloc<'b> {
+    let mut defined = guard(Map::new(), alloc);
     for m in macros.values() {
-        *defined.entry(m.module).or_insert(0) += 1;
+        *defined.0.entry(m.module).or_insert(0) += 1;
     }
     defined
 }
@@ -3235,7 +3251,9 @@ fn tree_record_of<'a>(
     bump: Bump<'a>,
 ) -> Result<AVec<'a, u8>, crate::tree_record::TreeRecordError> {
     let alloc = bump.alloc();
-    let defined = macros_by_module(macros, alloc);
+    let defined = with alloc = alloc {
+        macros_by_module(macros)
+    };
     let mut modules = AVec::with_capacity_in(tree.modules.len(), alloc);
     for m in tree.modules.iter() {
         let f = set.at(m.file as usize);
@@ -3260,7 +3278,7 @@ fn tree_record_of<'a>(
             rows,
             file_attrs,
             exports: exports as u32,
-            macros: defined.get(&m.key).copied().unwrap_or(0),
+            macros: defined.0.get(&m.key).copied().unwrap_or(0),
         });
     }
     let mut tree_enums: AVec<'a, TreeEnum<'a>> = AVec::new_in(alloc);

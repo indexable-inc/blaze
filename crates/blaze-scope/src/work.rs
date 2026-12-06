@@ -33,13 +33,15 @@
 #![blaze::sans_io]
 #![deny(blaze::sans_io_core)]
 
-use blaze_hash::HashMap;
+use blaze_hash::cap::Map;
 use blaze_id::ItemKey;
+use blaze_own::cap::Vec as CapVec;
 use blaze_own::{AVec, Alloc, Vec};
 use blaze_surface::{Def, Unresolved};
 
 use crate::error::ResolveError;
 use crate::facts::{Name, ScopeFacts};
+use crate::guarded::{Guarded, guard};
 use crate::read::{ExpandRequest, Read, Reply};
 #[cfg(test)]
 use crate::resolver::Plant;
@@ -110,8 +112,8 @@ struct Mark {
 
 /// The parked lists: a head per key, nodes in one arena, freed nodes reused.
 struct Lists<'a, N> {
-    heads: HashMap<Key<N>, u32, Alloc<'a>>,
-    nodes: AVec<'a, Node>,
+    heads: Guarded<'a, Map<Key<N>, u32>>,
+    nodes: Guarded<'a, CapVec<Node>>,
     free: u32,
 }
 
@@ -119,21 +121,21 @@ impl<'a, N: Name> Lists<'a, N> {
     /// Parks `waiter` on `key`; false when it is parked there already. One evaluation parks
     /// its keys one after another, so a repeat finds itself at the head of the key's list:
     /// the repeats of an evaluation's read list drop out with one probe each, no sort.
-    fn park(&mut self, key: Key<N>, waiter: Waiter) -> bool {
-        let head = self.heads.entry(key).or_insert(NONE);
+    fn park(&mut self, key: Key<N>, waiter: Waiter) -> bool using alloc: Alloc<'_> {
+        let head = self.heads.0.entry(key).or_insert(NONE);
         let next = *head;
-        if next != NONE && self.nodes[next as usize].waiter == waiter {
+        if next != NONE && self.nodes.0[next as usize].waiter == waiter {
             return false;
         }
         let node = Node { waiter, next };
         let at = if self.free != NONE {
             let at = self.free;
-            self.free = self.nodes[at as usize].next;
-            self.nodes[at as usize] = node;
+            self.free = self.nodes.0[at as usize].next;
+            self.nodes.0[at as usize] = node;
             at
         } else {
-            let at = u32::try_from(self.nodes.len()).unwrap_or(NONE);
-            self.nodes.push(node);
+            let at = u32::try_from(self.nodes.0.len()).unwrap_or(NONE);
+            self.nodes.0.push(node);
             at
         };
         *head = at;
@@ -142,29 +144,29 @@ impl<'a, N: Name> Lists<'a, N> {
 
     /// Drops every waiter `live` says is stale (an item evaluated since, a fixpoint dropped
     /// since), so the lists hold at most one node per key an item's last evaluation read.
-    fn compact(&mut self, alloc: Alloc<'a>, mut live: impl FnMut(&Waiter) -> bool) {
-        let mut empty: AVec<'a, Key<N>> = Vec::new_in(alloc);
-        for (key, head) in self.heads.iter_mut() {
+    fn compact(&mut self, mut live: impl FnMut(&Waiter) -> bool) using alloc: Alloc<'_> {
+        let mut empty = guard(CapVec::new(), alloc);
+        for (key, head) in self.heads.0.iter_mut() {
             let mut at = *head;
             let mut kept = NONE;
             while at != NONE {
-                let node = self.nodes[at as usize];
+                let node = self.nodes.0[at as usize];
                 if live(&node.waiter) {
-                    self.nodes[at as usize].next = kept;
+                    self.nodes.0[at as usize].next = kept;
                     kept = at;
                 } else {
-                    self.nodes[at as usize].next = self.free;
+                    self.nodes.0[at as usize].next = self.free;
                     self.free = at;
                 }
                 at = node.next;
             }
             *head = kept;
             if kept == NONE {
-                empty.push(*key);
+                empty.0.push(*key);
             }
         }
-        for key in empty.iter() {
-            self.heads.remove(key);
+        for key in empty.0.iter() {
+            self.heads.0.remove(key);
         }
     }
 
@@ -174,9 +176,9 @@ impl<'a, N: Name> Lists<'a, N> {
         let mut at = self.free;
         while at != NONE {
             free += 1;
-            at = self.nodes[at as usize].next;
+            at = self.nodes.0[at as usize].next;
         }
-        self.nodes.len() - free
+        self.nodes.0.len() - free
     }
 }
 
@@ -204,7 +206,7 @@ pub(crate) struct Work<'a, N> {
     first_round: bool,
     /// The items the first round found waiting.
     raised: AVec<'a, (u32, Item)>,
-    outcomes: HashMap<(u32, Item), Outcome, Alloc<'a>>,
+    outcomes: Guarded<'a, Map<(u32, Item), Outcome>>,
     /// The node count at which the parked lists are next compacted: twice what the last
     /// compaction kept, so compaction costs O(1) amortized per park.
     compact_at: usize,
@@ -264,19 +266,18 @@ fn set_via_glob<N>(r: &mut Resolver<'_, N>, item: Item, to: bool) {
 /// The strongly connected components of the graph whose node `v` has the edges
 /// `edges[starts[v]..starts[v + 1]]`: each node's component number (Tarjan's, with an explicit
 /// stack instead of recursion).
-fn components<'a>(starts: &[usize], edges: &[u32], a: Alloc<'a>) -> AVec<'a, u32> {
+fn components<'a>(starts: &[usize], edges: &[u32]) -> Guarded<'a, CapVec<u32>> using alloc: Alloc<'a> {
     const UNSEEN: u32 = u32::MAX;
     let n = starts.len().saturating_sub(1);
-    let mut index: AVec<'a, u32> = Vec::with_capacity_in(n, a);
-    index.resize(n, UNSEEN);
-    let mut low: AVec<'a, u32> = Vec::with_capacity_in(n, a);
-    low.resize(n, 0);
-    let mut on: AVec<'a, bool> = Vec::with_capacity_in(n, a);
-    on.resize(n, false);
-    let mut comp: AVec<'a, u32> = Vec::with_capacity_in(n, a);
-    comp.resize(n, UNSEEN);
-    let mut stack: AVec<'a, u32> = Vec::new_in(a);
-    let mut calls: AVec<'a, (u32, usize)> = Vec::new_in(a);
+    let mut index = guard(CapVec::from_elem(UNSEEN, n), alloc);
+    let index = index.0.as_mut_slice();
+    let mut low = guard(CapVec::from_elem(0u32, n), alloc);
+    let low = low.0.as_mut_slice();
+    let mut on = guard(CapVec::from_elem(false, n), alloc);
+    let on = on.0.as_mut_slice();
+    let mut comp = guard(CapVec::from_elem(UNSEEN, n), alloc);
+    let mut stack = guard(CapVec::new(), alloc);
+    let mut calls = guard(CapVec::new(), alloc);
     let mut next = 0u32;
     let mut comps = 0u32;
     for root in 0..n {
@@ -286,10 +287,10 @@ fn components<'a>(starts: &[usize], edges: &[u32], a: Alloc<'a>) -> AVec<'a, u32
         index[root] = next;
         low[root] = next;
         next += 1;
-        stack.push(u32_of(root));
+        stack.0.push(u32_of(root));
         on[root] = true;
-        calls.push((u32_of(root), starts[root]));
-        while let Some(top) = calls.last_mut() {
+        calls.0.push((u32_of(root), starts[root]));
+        while let Some(top) = calls.0.last_mut() {
             let v = top.0 as usize;
             if top.1 < starts[v + 1] {
                 let w = edges[top.1] as usize;
@@ -298,22 +299,22 @@ fn components<'a>(starts: &[usize], edges: &[u32], a: Alloc<'a>) -> AVec<'a, u32
                     index[w] = next;
                     low[w] = next;
                     next += 1;
-                    stack.push(u32_of(w));
+                    stack.0.push(u32_of(w));
                     on[w] = true;
-                    calls.push((u32_of(w), starts[w]));
+                    calls.0.push((u32_of(w), starts[w]));
                 } else if on[w] {
                     low[v] = low[v].min(index[w]);
                 }
                 continue;
             }
-            calls.pop();
-            if let Some(&(p, _)) = calls.last() {
+            calls.0.pop();
+            if let Some(&(p, _)) = calls.0.last() {
                 low[p as usize] = low[p as usize].min(low[v]);
             }
             if low[v] == index[v] {
-                while let Some(w) = stack.pop() {
+                while let Some(w) = stack.0.pop() {
                     on[w as usize] = false;
-                    comp[w as usize] = comps;
+                    comp.0[w as usize] = comps;
                     if w as usize == v {
                         break;
                     }
@@ -376,7 +377,7 @@ impl<'a, N: Name> Work<'a, N> {
         let mut w = Work {
             queue: Vec::new_in(alloc),
             marks: Vec::with_capacity_in(ms.len(), alloc),
-            lists: Lists { heads: HashMap::new_in(alloc), nodes: Vec::new_in(alloc), free: NONE },
+            lists: Lists { heads: guard(Map::new(), alloc), nodes: guard(CapVec::new(), alloc), free: NONE },
             sink: Sink::new_in(alloc, Scan::Early),
             needs: Vec::new_in(alloc),
             waits: Vec::new_in(alloc),
@@ -386,7 +387,7 @@ impl<'a, N: Name> Work<'a, N> {
             relaxing: false,
             first_round: false,
             raised: Vec::new_in(alloc),
-            outcomes: HashMap::new_in(alloc),
+            outcomes: guard(Map::new(), alloc),
             compact_at: 4096,
             era: 0,
             alloc,
@@ -501,9 +502,9 @@ impl<'a, N: Name> Work<'a, N> {
                 return;
             }
         }
-        let Some(mut at) = self.lists.heads.remove(&key) else { return };
+        let Some(mut at) = self.lists.heads.0.remove(&key) else { return };
         while at != NONE {
-            let node = self.lists.nodes[at as usize];
+            let node = self.lists.nodes.0[at as usize];
             match node.waiter {
                 Waiter::Item { m, item, era } => {
                     if self.mark(m, item).era == era {
@@ -512,7 +513,7 @@ impl<'a, N: Name> Work<'a, N> {
                     }
                 }
             }
-            self.lists.nodes[at as usize].next = self.lists.free;
+            self.lists.nodes.0[at as usize].next = self.lists.free;
             self.lists.free = at;
             at = node.next;
         }
@@ -525,7 +526,10 @@ impl<'a, N: Name> Work<'a, N> {
         let from = mark.touched;
         self.stats.touches += (self.sink.touched.len() - from) as u64;
         for k in from..self.sink.touched.len() {
-            if self.lists.park(self.sink.touched[k], waiter) {
+            let parked = with alloc = self.alloc {
+                self.lists.park(self.sink.touched[k], waiter)
+            };
+            if parked {
                 self.stats.parks += 1;
             }
         }
@@ -542,7 +546,7 @@ impl<'a, N: Name> Work<'a, N> {
         }
         self.sink.waits.truncate(mark.waits);
         
-        if self.lists.free == NONE && self.lists.nodes.len() >= self.compact_at {
+        if self.lists.free == NONE && self.lists.nodes.0.len() >= self.compact_at {
             self.compact();
         }
     }
@@ -550,12 +554,14 @@ impl<'a, N: Name> Work<'a, N> {
     /// Drops the stale waiters from the parked lists.
     fn compact(&mut self) {
         let Work { lists, marks, alloc, .. } = self;
-        lists.compact(*alloc, |w| match *w {
-            Waiter::Item { m, item, era } => {
-                let (kind, i) = idx(item);
-                marks[m as usize][kind].get(i).is_some_and(|mk| mk.era == era)
-            }
-        });
+        with alloc = *alloc {
+            lists.compact(|w| match *w {
+                Waiter::Item { m, item, era } => {
+                    let (kind, i) = idx(item);
+                    marks[m as usize][kind].get(i).is_some_and(|mk| mk.era == era)
+                }
+            });
+        }
         self.compact_at = self.lists.used().saturating_mul(2).max(4096);
     }
 
@@ -659,7 +665,9 @@ impl<'a, N: Name> Work<'a, N> {
                 set_via_glob(&mut ms[mu], item, true);
             }
             if self.relaxing {
-                self.outcomes.insert((m, item), o);
+                with alloc = self.alloc {
+                    self.outcomes.0.insert((m, item), o);
+                }
                 if o.is_waiting() && !blocked(&ms[mu], item) {
                     if self.first_round {
                         self.raised.push((m, item));
@@ -788,7 +796,10 @@ impl<'a, N: Name> Work<'a, N> {
         sink.stats.stall_edges += edges.len() as u64;
         self.stats.add(&sink.stats);
         sink.check(ms[0].module)?;
-        let comp = components(&starts, &edges, a);
+        let comp = with alloc = a {
+            components(&starts, &edges)
+        };
+        let comp = comp.0.as_slice();
         let comps = comp.iter().map(|&c| c as usize + 1).max().unwrap_or(0);
         let mut leaves: AVec<'a, bool> = Vec::with_capacity_in(comps, a);
         leaves.resize(comps, true);
@@ -1098,7 +1109,7 @@ impl<'a, N: Name> Work<'a, N> {
         self.stats.relax_rounds += 1;
         self.relaxed = true;
         self.relaxing = true;
-        self.outcomes.clear();
+        self.outcomes.0.clear();
         
         for r in ms.iter_mut() {
             let upto = r.upto();
@@ -1122,12 +1133,15 @@ impl<'a, N: Name> Work<'a, N> {
         self.relaxing = false;
         self.raised.clear();
         drained?;
-        let mut all: AVec<'a, ((u32, Item), Outcome)> = Vec::with_capacity_in(self.outcomes.len(), self.alloc);
-        all.extend(self.outcomes.iter().map(|(k, o)| (*k, *o)));
-        self.outcomes.clear();
-        all.sort_unstable_by_key(|(k, _)| *k);
+        let all = with alloc = self.alloc {
+            let mut all = guard(CapVec::with_capacity(self.outcomes.0.len()), self.alloc);
+            all.0.extend_from_iter(self.outcomes.0.iter().map(|(k, o)| (*k, *o)));
+            all.0.sort_unstable_by_key(|(k, _)| *k);
+            all
+        };
+        self.outcomes.0.clear();
         let mut moved = false;
-        for &((m, item), o) in all.iter() {
+        for &((m, item), o) in all.0.iter() {
             let mu = m as usize;
             if !pending(&ms[mu], item) {
                 continue;

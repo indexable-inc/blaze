@@ -33,7 +33,8 @@ use core::fmt;
 
 use blaze_launch::wire::RecordId;
 use blaze_launch::wire::run::BYTES_HELD_MOST;
-use blaze_own::{AVec, Alloc, Vec};
+use blaze_own::{Alloc, cap};
+use crate::guarded::{Guarded, guard};
 
 use super::{HashIndexMap, RecordSource, RunModeError, Short};
 
@@ -93,13 +94,13 @@ impl fmt::Display for SentRefused {
 struct Open<'a> {
     record: RecordId,
     total: u64,
-    bytes: AVec<'a, u8>,
+    bytes: Guarded<'a, cap::Vec<u8>>,
 }
 
 /// The records sent inline (module doc).
 pub(super) struct Received<'a> {
     /// Each whole record, indexed in O(1) by its BLAKE3 id: checked against it when it became whole.
-    held: HashIndexMap<'a, AVec<'a, u8>>,
+    held: HashIndexMap<'a, Guarded<'a, cap::Vec<u8>>>,
     open: Option<Open<'a>>,
     /// Bytes held and being assembled: each record counted whole at its first part.
     counted: u64,
@@ -123,7 +124,7 @@ impl<'a> Received<'a> {
     pub(super) fn assembling(&self) -> Option<RunModeError> {
         self.open.as_ref().map(|open| RunModeError::Sent {
             record: open.record,
-            why: SentRefused::Partial { got: open.bytes.len() as u64, total: open.total },
+            why: SentRefused::Partial { got: open.bytes.get().0.len() as u64, total: open.total },
         })
     }
 
@@ -145,10 +146,12 @@ impl<'a> Received<'a> {
             if total > BYTES_HELD_MOST - self.counted {
                 return Err(refused(SentRefused::HeldFull { total, held: self.counted }));
             }
-            let mut bytes: AVec<'a, u8> = Vec::new_in(self.alloc);
+            let mut bytes = guard(cap::Vec::new(), self.alloc);
             // `total <= BYTES_RECORD_MOST` (the decode), which a usize holds on the 64-bit
             // hosts the launcher runs on.
-            bytes.try_reserve_exact(total as usize).map_err(|_| refused(SentRefused::NoRoom { total }))?;
+            with alloc = self.alloc {
+                bytes.get_mut().0.try_reserve_exact(total as usize).map_err(|_| refused(SentRefused::NoRoom { total }))?;
+            }
             self.counted += total;
             self.open = Some(Open { record, total, bytes });
         }
@@ -159,14 +162,14 @@ impl<'a> Received<'a> {
         if open.total != total {
             return Err(refused(SentRefused::TotalChanged { total, was: open.total }));
         }
-        let want = open.bytes.len() as u64;
+        let want = open.bytes.get().0.len() as u64;
         if at != want {
             return Err(refused(SentRefused::OutOfOrder { at, want }));
         }
         // Within the capacity reserved: `at + part.len() <= total`, so no reallocation.
-        open.bytes.extend_from_slice(part);
-        if let Some(whole) = self.open.take_if(|open| open.bytes.len() as u64 == open.total) {
-            let got = blaze_blake3::hash(&whole.bytes);
+        with alloc = self.alloc { open.bytes.get_mut().0.extend_from_slice(part); }
+        if let Some(whole) = self.open.take_if(|open| open.bytes.get().0.len() as u64 == open.total) {
+            let got = blaze_blake3::hash(whole.bytes.get().0.as_slice());
             if got != record.0 {
                 return Err(refused(SentRefused::Digest { got }));
             }
@@ -178,7 +181,7 @@ impl<'a> Received<'a> {
 
     /// The bytes of a held record, checked when they became whole.
     fn held(&self, record: RecordId) -> Option<&[u8]> {
-        self.held.get(&record.0).map(AVec::as_slice)
+        self.held.get(&record.0).map(|bytes| bytes.get().0.as_slice())
     }
 
     /// Record `record`'s bytes, read the one way this run reads: held, in a run whose records

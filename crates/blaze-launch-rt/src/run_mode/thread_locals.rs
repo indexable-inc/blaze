@@ -32,7 +32,8 @@ use blaze_code::record::Symbol as CodeSymbol;
 use blaze_code::tls::{CAP, DESC_BYTES, DESC_COUNT, ROW_BYTES, descriptor, var_row};
 use blaze_launch::wire::RecordId;
 use blaze_launch::wire::run::Symbol as WireSymbol;
-use blaze_own::{AVec, Vec};
+use blaze_own::{AVec, cap};
+use crate::guarded::{Guarded, guard};
 
 use super::{Act, MOST_STATICS, Memory, RunMode, RunModeError, StaticAt};
 
@@ -47,7 +48,7 @@ pub(super) enum ThreadLocals<'a> {
 pub(super) struct Made<'a> {
     at: u64,
     /// Sorted by symbol: each thread-local numbered, with the word holding its index.
-    vars: AVec<'a, (CodeSymbol, u64)>,
+    vars: Guarded<'a, cap::Vec<(CodeSymbol, u64)>>,
 }
 
 impl<'a> ThreadLocals<'a> {
@@ -66,12 +67,12 @@ impl Made<'_> {
         template: Result<StaticAt, RunModeError>,
         memory: &mut impl Memory,
     ) -> Result<u64, RunModeError> {
-        let pos = match self.vars.binary_search_by_key(&symbol, |&(it, _)| it) {
-            Ok(at) => return Ok(self.vars[at].1),
+        let pos = match self.vars.get().0.binary_search_by_key(&symbol, |&(it, _)| it) {
+            Ok(at) => return Ok(self.vars.get().0[at].1),
             Err(pos) => pos,
         };
         let template = template?;
-        let index = self.vars.len() as u64;
+        let index = self.vars.get().0.len() as u64;
         if index >= CAP {
             return Err(RunModeError::ThreadLocalsFull);
         }
@@ -80,7 +81,8 @@ impl Made<'_> {
         memory.write(self.at + DESC_COUNT as u64, &(index + 1).to_le_bytes())?;
         let word = memory.reserve(8, 8)?;
         memory.write(word, &index.to_le_bytes())?;
-        self.vars.insert_shift(pos, (symbol, word));
+        let (vars, alloc) = self.vars.get_mut();
+        with alloc = *alloc { vars.insert_shift(pos, (symbol, word)); }
         Ok(word)
     }
 }
@@ -128,7 +130,7 @@ impl RunMode<'_> {
         // control thread through the write view ([`super::Memory::write`]).
         memory.publish_static(index, at, &header, super::Room::Code)?;
         self.statics.insert(symbol.0, StaticAt { index, at, len: u64::try_from(DESC_BYTES).unwrap_or(0), align: 16 });
-        self.thread_locals = ThreadLocals::Made(Made { at, vars: Vec::new_in(self.alloc) });
+        self.thread_locals = ThreadLocals::Made(Made { at, vars: guard(cap::Vec::new(), self.alloc) });
         Ok(())
     }
 }

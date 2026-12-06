@@ -12,8 +12,10 @@
 
 use blaze_own::{AString, AVec, Alloc, format_in};
 
+use crate::report::format_counterexample;
+
 use crate::bv_lrat::{
-    BvBinOp, BvBuilder, BvCmp, BvCounterexample, BvId, BvOpts, BvUnOp, BvVerdict, PredId, prove_bv,
+    BvBinOp, BvBuilder, BvCmp, BvId, BvOpts, BvUnOp, BvVerdict, PredId, prove_bv,
 };
 use crate::cic_prelude::Prelude;
 use crate::coind_cegis::{CoindVerdict, TransitionSystem, prove_coinductive_invariant};
@@ -90,28 +92,6 @@ fn or_all(b: &mut BvBuilder<'_>, preds: &[PredId]) -> PredId {
         i += 1;
     }
     acc
-}
-
-fn format_counterexample<'a>(ce: &BvCounterexample<'_>, alloc: Alloc<'a>) -> AString<'a> {
-    let mut out = AString::new_in(alloc);
-    for (i, entry) in ce.bv_values.as_slice().iter().enumerate() {
-        if i > 0 {
-            out.push_str(", ");
-        }
-        let part = format_in!(alloc, "{}:u{}={}", entry.0.as_str(), entry.1, entry.2);
-        out.push_str(part.as_str());
-    }
-    for entry in ce.bool_values.as_slice() {
-        if !out.is_empty() {
-            out.push_str(", ");
-        }
-        let part = format_in!(alloc, "{}:bool={}", entry.0.as_str(), entry.1);
-        out.push_str(part.as_str());
-    }
-    if out.is_empty() {
-        out.push_str("<empty counterexample>");
-    }
-    out
 }
 
 fn failed_report<'a>(
@@ -988,9 +968,7 @@ fn cic_pis(
 }
 
 fn cic_avec<'a, T: Copy>(alloc: Alloc<'a>, items: &[T]) -> AVec<'a, T> {
-    let mut out = AVec::with_capacity_in(items.len(), alloc);
-    out.extend_from_slice(items);
-    out
+    AVec::from_slice_in(items, alloc)
 }
 
 fn cic_check_def<'a>(

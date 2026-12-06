@@ -15,7 +15,6 @@
 
 use core::ffi::{CStr, c_int};
 use core::sync::atomic::{AtomicU32, Ordering};
-use std::collections::HashMap;
 use std::os::fd::{AsRawFd, OwnedFd};
 use std::sync::{Condvar, Mutex};
 use std::time::Duration;
@@ -30,6 +29,8 @@ use blaze_launch::wire::run::{
 use blaze_launch::wire::{List, RecordId, split};
 use blaze_launch::{Slot, Tier, Txn};
 use blaze_own::{AVec, Alloc, Vec};
+use blaze_own::cap;
+use crate::guarded::{Guarded, guard};
 
 use super::bind::{Bind, BindError};
 use super::{End, Handed, RecordFiles, RecordSource, RunModeError, run};
@@ -105,14 +106,18 @@ fn encode_entry_fn(alloc: Alloc<'static>) -> (RecordId, std::vec::Vec<u8>) {
 }
 
 struct MemStore {
-    records: HashMap<[u8; 32], std::vec::Vec<u8>>,
+    records: super::HashIndexMap<'static, Guarded<'static, cap::Vec<u8>>>,
 }
+
+// SAFETY: `MemStore` is populated before spawning the reader thread and accessed strictly
+// read-only across threads via `RecordSource::bytes`; all entries live in `Alloc::global()`.
+unsafe impl Sync for MemStore {}
 
 impl RecordSource for MemStore {
     fn bytes(&self, id: RecordId) -> Result<&[u8], RunModeError> {
         self.records
             .get(&id.0)
-            .map(|v| v.as_slice())
+            .map(|v| v.get().0.as_slice())
             .ok_or(RunModeError::Missing { record: id, errno: 2 })
     }
 }
@@ -222,11 +227,15 @@ fn live_same_pid_hot_patch_swaps_v1_to_v2_refuses_sig_mismatch_and_updates_blob(
     let (v2_id, v2_bytes) = encode_const_fn(42, alloc);
     let (v3_id, v3_bytes) = encode_const_fn(99, alloc);
 
-    let mut records = HashMap::new();
-    records.insert(entry_id.0, entry_bytes);
-    records.insert(v1_id.0, v1_bytes);
-    records.insert(v2_id.0, v2_bytes);
-    records.insert(v3_id.0, v3_bytes);
+    let mut records = super::HashIndexMap::new_in(Alloc::global());
+    for (id, bytes) in [(entry_id, entry_bytes), (v1_id, v1_bytes), (v2_id, v2_bytes), (v3_id, v3_bytes)] {
+        let bytes = guard(with alloc = alloc {
+            let mut owned = cap::Vec::with_capacity(bytes.len());
+            owned.extend_from_iter(bytes);
+            owned
+        }, alloc);
+        records.insert(id.0, bytes);
+    }
     let store = MemStore { records };
 
     // Reset shared gate state for this test run.
@@ -386,12 +395,14 @@ fn live_same_pid_hot_patch_swaps_v1_to_v2_refuses_sig_mismatch_and_updates_blob(
 }
 
 /// Tests multi-function transactional `together: true` gate commit on real `NativeMemory`,
-/// opt caller retreat when an inlined callee is hot-patched, and bounded retired-code pinning.
+use super::{Act, Event, Memory, NativeMemory, Plant, RunMode};
+use blaze_run::SlotId;
+
+/// Multi-function transactional `together: true` hot-patch through a real `arch::gate_entry`
+/// commit gate, opt caller retreat when an inlined callee is hot-patched, and bounded retired-code
+/// pinning.
 #[test]
 fn transactional_together_gate_retreats_opt_inliner_and_pins_retired_pages() {
-    use super::{Act, Event, Memory, NativeMemory, Plant, RunMode};
-    use blaze_run::SlotId;
-
     let alloc = Alloc::global();
     let (a_v1, a_v1_bytes) = encode_const_fn(10, alloc);
     let (b_v1, b_v1_bytes) = encode_const_fn(20, alloc);
@@ -400,7 +411,7 @@ fn transactional_together_gate_retreats_opt_inliner_and_pins_retired_pages() {
     let (caller_fast, caller_fast_bytes) = encode_const_fn(1, alloc);
     let (caller_opt, caller_opt_bytes) = encode_const_fn(2, alloc);
 
-    let mut records = HashMap::new();
+    let mut records = super::HashIndexMap::new_in(Alloc::global());
     for (id, bytes) in [
         (a_v1, a_v1_bytes),
         (b_v1, b_v1_bytes),
@@ -409,6 +420,11 @@ fn transactional_together_gate_retreats_opt_inliner_and_pins_retired_pages() {
         (caller_fast, caller_fast_bytes),
         (caller_opt, caller_opt_bytes),
     ] {
+        let bytes = guard(with alloc = alloc {
+            let mut owned = cap::Vec::with_capacity(bytes.len());
+            owned.extend_from_iter(bytes);
+            owned
+        }, alloc);
         records.insert(id.0, bytes);
     }
     let store = MemStore { records };

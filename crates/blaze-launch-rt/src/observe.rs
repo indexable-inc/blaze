@@ -921,7 +921,8 @@ pub mod test_reads {
 
     use blaze_core::lock::Lock;
     use blaze_launch::{KEPT, Kept};
-    use blaze_own::{Erased, Inline, String as OwnString, Vec as OwnVec};
+    use blaze_own::cap::{String, Vec};
+    use blaze_own::{Alloc, DropWith, Erased, Inline, LinearGuard, String as OwnString, Vec as OwnVec};
     use blaze_run::oscall::{
         Access, Allowed, CheckoutClass, Clock, MAX_READS_PER_TEST, Op, ReadKind, Where,
         classify_checkout_op, first_reason, resolve_path,
@@ -932,6 +933,17 @@ pub mod test_reads {
     use blaze_sys::{Errno, Timespec};
 
     use crate::libc_interpose;
+
+    static RECORDER_ALLOC: Erased<Kept> = Erased::new(KEPT);
+
+    type KeptGuard<T> = LinearGuard<T, fn(T)>;
+
+    fn keep<T: for<'a> DropWith<Alloc<'a>>>(#[blaze::consumes] value: T) -> KeptGuard<T> {
+        fn release<T: for<'a> DropWith<Alloc<'a>>>(#[blaze::consumes] value: T) {
+            value.drop_with(RECORDER_ALLOC.handle());
+        }
+        LinearGuard::new(value, release::<T> as fn(T))
+    }
 
     /// One checkout-relative or logical outside read recorded during a test run.
     #[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Debug)]
@@ -949,13 +961,13 @@ pub mod test_reads {
     }
 
     struct TestRecorder {
-        checkout_root: OwnString<Kept>,
-        temp_dir: OwnString<Kept>,
-        bins: OwnVec<(OwnString<Kept>, OwnString<Kept>), Kept>,
+        checkout_root: KeptGuard<String>,
+        temp_dir: KeptGuard<String>,
+        bins: KeptGuard<Vec<(KeptGuard<String>, KeptGuard<String>)>>,
         reads: OwnVec<RecordedRead, Kept>,
         keep: Result<(), NotKept>,
         refused: Option<(Refusal, OwnString<Kept>)>,
-        open_dirs: OwnVec<usize, Kept>,
+        open_dirs: KeptGuard<Vec<usize>>,
     }
 
     impl TestRecorder {
@@ -967,10 +979,11 @@ pub mod test_reads {
         }
 
         fn record_op(&mut self, op: Op<'_>) -> Allowed {
-            let mut bin_refs: OwnVec<(&str, &str), Kept> = OwnVec::with_capacity_in(self.bins.len(), KEPT);
-            for (stub, name) in self.bins.iter() {
-                bin_refs.push((stub.as_str(), name.as_str()));
-            }
+            let bin_refs = with alloc = RECORDER_ALLOC.handle() {
+                let mut refs = keep(Vec::with_capacity(self.bins.len()));
+                refs.extend_from_iter(self.bins.iter().map(|(stub, name)| (stub.as_str(), name.as_str())));
+                refs
+            };
             match classify_checkout_op(&op, bin_refs.as_slice()) {
                 CheckoutClass::Ask(spec) => {
                     let already = self
@@ -1063,21 +1076,20 @@ pub mod test_reads {
 
     /// Installs the per-process sandboxed test read recorder for the current test run.
     pub fn install_test_recorder(checkout_root: &str, temp_dir: &str, bins: &[(&str, &str)]) {
-        let mut owned_bins = OwnVec::with_capacity_in(bins.len(), KEPT);
-        for &(stub, name) in bins {
-            owned_bins.push((
-                OwnString::from_str_in(stub, KEPT),
-                OwnString::from_str_in(name, KEPT),
-            ));
-        }
-        let rec = TestRecorder {
-            checkout_root: OwnString::from_str_in(checkout_root, KEPT),
-            temp_dir: OwnString::from_str_in(temp_dir, KEPT),
-            bins: owned_bins,
-            reads: OwnVec::new_in(KEPT),
-            keep: Ok(()),
-            refused: None,
-            open_dirs: OwnVec::new_in(KEPT),
+        let rec = with alloc = RECORDER_ALLOC.handle() {
+            let mut owned_bins = keep(Vec::with_capacity(bins.len()));
+            for &(stub, name) in bins {
+                owned_bins.push((keep(String::from_str(stub)), keep(String::from_str(name))));
+            }
+            TestRecorder {
+                checkout_root: keep(String::from_str(checkout_root)),
+                temp_dir: keep(String::from_str(temp_dir)),
+                bins: owned_bins,
+                reads: OwnVec::new_in(KEPT),
+                keep: Ok(()),
+                refused: None,
+                open_dirs: keep(Vec::new()),
+            }
         };
         *RECORDER.lock() = Some(rec);
     }
@@ -1351,11 +1363,13 @@ pub mod test_reads {
             let mut guard = RECORDER.lock();
             if let Some(rec) = guard.as_mut() {
                 let ptr_id = dirp.addr();
-                if rec.open_dirs.scan_for(&ptr_id).is_none() {
+                if !rec.open_dirs.contains(&ptr_id) {
                     if rec.open_dirs.len() >= MAX_READS_PER_TEST {
                         rec.mark_not_kept(NotKept::Descriptor);
                     } else {
-                        rec.open_dirs.push(ptr_id);
+                        with alloc = RECORDER_ALLOC.handle() {
+                            rec.open_dirs.push(ptr_id);
+                        }
                     }
                 }
             }
@@ -1375,7 +1389,7 @@ pub mod test_reads {
         {
             let mut guard = RECORDER.lock();
             if let Some(rec) = guard.as_mut()
-                && rec.open_dirs.scan_for(&dirp.addr()).is_none()
+                && !rec.open_dirs.contains(&dirp.addr())
             {
                 let _ = rec.record_op(Op::UnseenDescriptor);
             }
@@ -1395,7 +1409,7 @@ pub mod test_reads {
         {
             let mut guard = RECORDER.lock();
             if let Some(rec) = guard.as_mut()
-                && let Some(pos) = rec.open_dirs.scan_for(&dirp.addr())
+                && let Some(pos) = rec.open_dirs.iter().position(|&id| id == dirp.addr())
             {
                 rec.open_dirs.remove_swap(pos);
             }
@@ -2161,7 +2175,7 @@ mod tests {
         use blaze_run::result::Refusal;
 
         use super::test_reads::{
-            RecordedRead, finish_test_recorder, install_test_recorder, observe_clock_gettime,
+            finish_test_recorder, install_test_recorder, observe_clock_gettime,
             observe_closedir, observe_fstatat, observe_getenv, observe_lstat, observe_open,
             observe_openat, observe_opendir, observe_readdir, observe_stat, test_intercept,
         };
@@ -2235,23 +2249,14 @@ mod tests {
         let Some(report) = finish_test_recorder() else { panic!("expected TestReadReport") };
         assert_eq!(report.keep, Ok(()), "checkout-relative reads + CLOCK_MONOTONIC must stay kept");
         assert!(report.refused.is_none());
-        let own = |s: &str| blaze_own::String::from_str_in(s, blaze_launch::KEPT);
-        assert!(report.reads.as_slice().contains(&RecordedRead {
-            kind: ReadKind::FileBytes,
-            name: own("fixtures/a.txt"),
-        }));
-        assert!(report.reads.as_slice().contains(&RecordedRead {
-            kind: ReadKind::FileStat,
-            name: own("fixtures/a.txt"),
-        }));
-        assert!(report.reads.as_slice().contains(&RecordedRead {
-            kind: ReadKind::DirListing,
-            name: own("fixtures"),
-        }));
-        assert!(report.reads.as_slice().contains(&RecordedRead {
-            kind: ReadKind::EnvVar,
-            name: own("BLAZE_TEST_OBSERVE_VAR"),
-        }));
+        for (kind, name) in [
+            (ReadKind::FileBytes, "fixtures/a.txt"),
+            (ReadKind::FileStat, "fixtures/a.txt"),
+            (ReadKind::DirListing, "fixtures"),
+            (ReadKind::EnvVar, "BLAZE_TEST_OBSERVE_VAR"),
+        ] {
+            assert!(report.reads.iter().any(|read| read.kind == kind && read.name.as_str() == name));
+        }
         for r in report.reads.iter() {
             assert!(!r.name.starts_with('/'), "host absolute path leaked into ReadName: {:?}", r);
         }
@@ -2269,7 +2274,10 @@ mod tests {
         assert_eq!(write_rc, -1, "write inside checkout must be refused");
         let Some(impure) = finish_test_recorder() else { panic!("expected impure report") };
         assert_eq!(impure.keep, Err(NotKept::Clock));
-        assert_eq!(impure.refused, Some((Refusal::Write, own("fixtures/a.txt"))));
+        assert_eq!(
+            impure.refused.as_ref().map(|(kind, path)| (*kind, path.as_str())),
+            Some((Refusal::Write, "fixtures/a.txt"))
+        );
 
         let _ = std::fs::remove_dir_all(&root);
         let _ = std::fs::remove_dir_all(&temp);

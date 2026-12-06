@@ -110,7 +110,7 @@ pub fn prove_world_machine<'a>(
         }
     };
 
-    let base_ident = sanitize_ident(spec.name.as_str(), alloc);
+    let base_ident = with alloc = alloc { sanitize_ident(spec.name.as_str()) };
 
     // 3. Lower, prove, register, and axiom-audit all three obligations in the shared `KernelEnv`.
     let mut proved_names: [NameId; 3] = [NameId(0); 3];
@@ -135,16 +135,15 @@ pub fn prove_world_machine<'a>(
 
         let (proof, steps, fuel_used) = match prove_goal_in_env(&mut env, &prelude, goal_ty, opts) {
             InternalProve::Proved { proof, steps, fuel_used } => (proof, steps, fuel_used),
-            InternalProve::Open { remaining, fuel_used } => {
+            InternalProve::Open(remaining) => {
                 return ProveVerdict::Open {
                     remaining_goals: format_in!(
                         alloc,
-                        "world machine `{}` obligation `{}` remained open: {}",
+                        "world machine `{}` obligation `{}` remained open: {remaining}",
                         spec.name.as_str(),
-                        label,
-                        remaining.as_str()
+                        label
                     ),
-                    fuel_used: total_fuel.saturating_add(fuel_used),
+                    fuel_used: total_fuel.saturating_add(remaining.fuel_used),
                 };
             }
         };
@@ -152,7 +151,7 @@ pub fn prove_world_machine<'a>(
         total_steps = total_steps.saturating_add(steps);
         total_fuel = total_fuel.saturating_add(fuel_used);
 
-        let thm_str = format_in!(alloc, "Blaze.World.{}.{}", base_ident.as_str(), label);
+        let thm_str = format_in!(alloc, "Blaze.World.{}.{}", base_ident.0.as_str(), label);
         let thm_name = env.intern_name(thm_str.as_str());
 
         if let Err(e) = env.check_decl(Decl::Def {
@@ -186,7 +185,7 @@ pub fn prove_world_machine<'a>(
 
     // 4. Compose the 3 kernel-verified theorems with `prelude.machine_invariant_all_runs` into a
     //    single all-runs theorem and audit/export/round-trip it!
-    let all_runs_str = format_in!(alloc, "Blaze.World.{}.invariant_all_runs", base_ident.as_str());
+    let all_runs_str = format_in!(alloc, "Blaze.World.{}.invariant_all_runs", base_ident.0.as_str());
     let all_runs_name = env.intern_name(all_runs_str.as_str());
 
     let (all_runs_ty, all_runs_proof) = match compose_all_runs_theorem(

@@ -3,9 +3,35 @@
 
 use core::fmt::Write as _;
 
-use blaze_own::{AString, AVec, Alloc};
+use blaze_own::{AString, AVec, Alloc, cap::Vec};
 
 use super::*;
+
+type OldLsofRow<'t> = (&'t str, &'t str, &'t str, &'t str, u16);
+
+fn push_old_lsof_record<'t>(
+    ty: &str,
+    proto: &'t str,
+    name: &'t str,
+    state: &'t str,
+    sockets: &mut Vec<OldLsofRow<'t>>,
+    files: &mut Vec<&'t str>,
+) using alloc: Alloc<'_> {
+    if ty == "IPv4" || ty == "IPv6" {
+        let (local, remote) = name.split_once("->").unwrap_or((name, ""));
+        let port = local.rsplit(':').next().and_then(|p| p.parse::<u16>().ok()).unwrap_or(0);
+        let st = if state.is_empty() {
+            if remote.is_empty() { "LISTEN" } else { "ESTABLISHED" }
+        } else {
+            state
+        };
+        if sockets.len() < 48 {
+            sockets.push((if proto.is_empty() { "TCP" } else { proto }, local, remote, st, port));
+        }
+    } else if (ty == "REG" || ty == "VREG") && !name.is_empty() && files.len() < 24 {
+        files.push(name);
+    }
+}
 
 /// The viewer's reading of `lsof -nP -a -p <pid> -F ftPnT` before it asked the kernel itself
 /// (viewer.rs's `read_process_resources_json` to 2026-11-21), kept as the oracle: field tags
@@ -13,89 +39,67 @@ use super::*;
 /// socket split at `->`, its port the local end's last `:` segment, an empty state `LISTEN`
 /// unconnected and `ESTABLISHED` connected, an empty protocol `TCP`; `REG`/`VREG` a file.
 fn old_lsof_json<'a>(pid: u32, text: &str, alloc: Alloc<'a>) -> AString<'a> {
-    type Row<'t> = (&'t str, &'t str, &'t str, &'t str, u16);
-    fn record<'t>(
-        ty: &str,
-        proto: &'t str,
-        name: &'t str,
-        state: &'t str,
-        sockets: &mut AVec<'_, Row<'t>>,
-        files: &mut AVec<'_, &'t str>,
-    ) {
-        if ty == "IPv4" || ty == "IPv6" {
-            let (local, remote) = name.split_once("->").unwrap_or((name, ""));
-            let port = local.rsplit(':').next().and_then(|p| p.parse::<u16>().ok()).unwrap_or(0);
-            let st = if state.is_empty() {
-                if remote.is_empty() { "LISTEN" } else { "ESTABLISHED" }
-            } else {
-                state
-            };
-            if sockets.len() < 48 {
-                sockets.push((if proto.is_empty() { "TCP" } else { proto }, local, remote, st, port));
-            }
-        } else if (ty == "REG" || ty == "VREG") && !name.is_empty() && files.len() < 24 {
-            files.push(name);
-        }
-    }
-    let mut fd_count: u32 = 0;
-    let mut sockets: AVec<'_, Row<'_>> = AVec::new_in(alloc);
-    let mut files: AVec<'_, &str> = AVec::new_in(alloc);
-    let (mut ty, mut proto, mut name, mut state) = ("", "", "", "");
-    for line in text.lines() {
-        let mut chars = line.chars();
-        let Some(tag) = chars.next() else { continue };
-        let rest = chars.as_str();
-        match tag {
-            'f' => {
-                if !ty.is_empty() {
-                    record(ty, proto, name, state, &mut sockets, &mut files);
+    with alloc = alloc {
+        let mut fd_count: u32 = 0;
+        let mut sockets = crate::guarded::guard(Vec::<OldLsofRow<'_>>::new(), alloc);
+        let mut files = crate::guarded::guard(Vec::<&str>::new(), alloc);
+        let (mut ty, mut proto, mut name, mut state) = ("", "", "", "");
+        for line in text.lines() {
+            let mut chars = line.chars();
+            let Some(tag) = chars.next() else { continue };
+            let rest = chars.as_str();
+            match tag {
+                'f' => {
+                    if !ty.is_empty() {
+                        push_old_lsof_record(ty, proto, name, state, &mut sockets, &mut files);
+                    }
+                    (ty, proto, name, state) = ("", "", "", "");
+                    if rest.bytes().all(|b| b.is_ascii_digit()) {
+                        fd_count = fd_count.saturating_add(1);
+                    }
                 }
-                (ty, proto, name, state) = ("", "", "", "");
-                if rest.bytes().all(|b| b.is_ascii_digit()) {
-                    fd_count = fd_count.saturating_add(1);
+                't' => ty = rest,
+                'P' => proto = rest,
+                'n' => name = rest,
+                'T' => {
+                    if let Some(st) = rest.strip_prefix("ST=") {
+                        state = st;
+                    }
                 }
+                _ => {}
             }
-            't' => ty = rest,
-            'P' => proto = rest,
-            'n' => name = rest,
-            'T' => {
-                if let Some(st) = rest.strip_prefix("ST=") {
-                    state = st;
-                }
+        }
+        if !ty.is_empty() {
+            push_old_lsof_record(ty, proto, name, state, &mut sockets, &mut files);
+        }
+        let mut out = AString::new_in(alloc);
+        let _ = write!(out, r#"{{"pid":{pid},"fd_count":{fd_count},"sockets":["#);
+        for (i, (proto, local, remote, state, port)) in sockets.iter().enumerate() {
+            if i > 0 {
+                out.push(',');
             }
-            _ => {}
+            out.push_str(r#"{"proto":""#);
+            push_json_text(&mut out, proto);
+            out.push_str(r#"","local":""#);
+            push_json_text(&mut out, local);
+            out.push_str(r#"","remote":""#);
+            push_json_text(&mut out, remote);
+            out.push_str(r#"","state":""#);
+            push_json_text(&mut out, state);
+            let _ = write!(out, r#"","port":{port}}}"#);
         }
-    }
-    if !ty.is_empty() {
-        record(ty, proto, name, state, &mut sockets, &mut files);
-    }
-    let mut out = AString::new_in(alloc);
-    let _ = write!(out, r#"{{"pid":{pid},"fd_count":{fd_count},"sockets":["#);
-    for (i, (proto, local, remote, state, port)) in sockets.iter().enumerate() {
-        if i > 0 {
-            out.push(',');
+        out.push_str(r#"],"files":["#);
+        for (i, f) in files.iter().enumerate() {
+            if i > 0 {
+                out.push(',');
+            }
+            out.push('"');
+            push_json_text(&mut out, f);
+            out.push('"');
         }
-        out.push_str(r#"{"proto":""#);
-        push_json_text(&mut out, proto);
-        out.push_str(r#"","local":""#);
-        push_json_text(&mut out, local);
-        out.push_str(r#"","remote":""#);
-        push_json_text(&mut out, remote);
-        out.push_str(r#"","state":""#);
-        push_json_text(&mut out, state);
-        let _ = write!(out, r#"","port":{port}}}"#);
+        out.push_str("]}");
+        out
     }
-    out.push_str(r#"],"files":["#);
-    for (i, f) in files.iter().enumerate() {
-        if i > 0 {
-            out.push(',');
-        }
-        out.push('"');
-        push_json_text(&mut out, f);
-        out.push('"');
-    }
-    out.push_str("]}");
-    out
 }
 
 const LSOF: &str = "p4242
@@ -246,38 +250,40 @@ const UDP: &[u8] = b"   sl  local_address rem_address   st tx_queue rx_queue tr 
 #[test]
 fn the_linux_tables_are_read_by_inode_in_descriptor_order() {
     let alloc = blaze_own::testing::heap().alloc();
-    let links: [&[u8]; 7] =
-        [b"socket:[111]", b"/tmp/x.log", b"pipe:[5]", b"socket:[444]", b"socket:[333]", b"socket:[999]", b"socket:[222]"];
-    let mut wanted: AVec<'_, u64> = AVec::new_in(alloc);
-    for link in links {
-        if let FdLink::Socket(inode) = fd_link(link) {
-            wanted.push(inode);
+    with alloc = alloc {
+        let links: [&[u8]; 7] =
+            [b"socket:[111]", b"/tmp/x.log", b"pipe:[5]", b"socket:[444]", b"socket:[333]", b"socket:[999]", b"socket:[222]"];
+        let mut wanted = crate::guarded::guard(Vec::<u64>::new(), alloc);
+        for link in links {
+            if let FdLink::Socket(inode) = fd_link(link) {
+                wanted.push(inode);
+            }
         }
+        wanted.sort_unstable();
+        let mut sockets = AVec::new_in(alloc);
+        proc_net_sockets(TCP, Proto::Tcp, false, &wanted, &mut sockets).unwrap();
+        proc_net_sockets(TCP6, Proto::Tcp, true, &wanted, &mut sockets).unwrap();
+        proc_net_sockets(UDP, Proto::Udp, false, &wanted, &mut sockets).unwrap();
+        assert_eq!(sockets.len(), 4, "inode 555 is not the process's, 999 is no IP socket");
+        sockets.sort_unstable_by_key(|&(inode, _)| inode);
+        let mut facts = Resources::new_in(7, alloc);
+        for link in links {
+            facts.add_linux_fd(link, &sockets);
+        }
+        let mut out = AString::new_in(alloc);
+        facts.write_json(&mut out);
+        assert_eq!(
+            out.as_str(),
+            concat!(
+                r#"{"pid":7,"fd_count":7,"sockets":["#,
+                r#"{"proto":"TCP","local":"127.0.0.1:41937","remote":"","state":"LISTEN","port":41937},"#,
+                r#"{"proto":"TCP","local":"[::1]:5000","remote":"","state":"LISTEN","port":5000},"#,
+                r#"{"proto":"UDP","local":"*:5353","remote":"","state":"LISTEN","port":5353},"#,
+                r#"{"proto":"TCP","local":"127.0.0.1:41937","remote":"127.0.0.1:54321","state":"ESTABLISHED","port":41937}"#,
+                r#"],"files":["/tmp/x.log"]}"#,
+            )
+        );
     }
-    wanted.sort_unstable();
-    let mut sockets = AVec::new_in(alloc);
-    proc_net_sockets(TCP, Proto::Tcp, false, &wanted, &mut sockets).unwrap();
-    proc_net_sockets(TCP6, Proto::Tcp, true, &wanted, &mut sockets).unwrap();
-    proc_net_sockets(UDP, Proto::Udp, false, &wanted, &mut sockets).unwrap();
-    assert_eq!(sockets.len(), 4, "inode 555 is not the process's, 999 is no IP socket");
-    sockets.sort_unstable_by_key(|&(inode, _)| inode);
-    let mut facts = Resources::new_in(7, alloc);
-    for link in links {
-        facts.add_linux_fd(link, &sockets);
-    }
-    let mut out = AString::new_in(alloc);
-    facts.write_json(&mut out);
-    assert_eq!(
-        out.as_str(),
-        concat!(
-            r#"{"pid":7,"fd_count":7,"sockets":["#,
-            r#"{"proto":"TCP","local":"127.0.0.1:41937","remote":"","state":"LISTEN","port":41937},"#,
-            r#"{"proto":"TCP","local":"[::1]:5000","remote":"","state":"LISTEN","port":5000},"#,
-            r#"{"proto":"UDP","local":"*:5353","remote":"","state":"LISTEN","port":5353},"#,
-            r#"{"proto":"TCP","local":"127.0.0.1:41937","remote":"127.0.0.1:54321","state":"ESTABLISHED","port":41937}"#,
-            r#"],"files":["/tmp/x.log"]}"#,
-        )
-    );
 }
 
 #[test]

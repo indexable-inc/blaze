@@ -2,7 +2,7 @@
 //! conflict-free item-level semantic 3-way merge for `blaze-code-db`.
 //!
 //! Pure `#![no_std]`, `#![blaze::sans_io]`, `#![forbid(unsafe_code)]`, **zero stored allocators**
-//! (`BrandedAlloc` / `UnmanagedVec` / `UnmanagedString` / `DropWith`), with SoA / single-arena
+//! with capability-threaded allocation and SoA / single-arena
 //! record chunks (zero per-record `Vec<u8>` allocations).
 //!
 //! - [`SyncPeer<'id, P>`]: Transport-agnostic state machine emitting [`SyncStep`] / [`SyncMsg`]
@@ -17,15 +17,19 @@
 #![blaze::sans_io]
 
 use core::alloc::Allocator;
+use core::fmt;
+use core::marker::PhantomData;
 
 use blaze_git::ssh_sign::Ed25519SigningKey;
 use blaze_id::{ContentId, ItemKey};
 use blaze_item_merkle::{
     ModuleTreeRecord, NodeDigest, TreeDigest, TreeEntry, VerifiedItemNode, VerifiedModuleTree,
 };
+use blaze_own::cap::{CompactString, CompactVec};
 use blaze_own::planted::{NoPlant, Planted};
 use blaze_own::{
-    BrandedAlloc, DropWith, LinearGuard, UnmanagedString, UnmanagedVec, replace_linear,
+    Alloc, Brand, BrandedAlloc, DropWith, Erased, LinearGuard, UnmanagedString, UnmanagedVec,
+    replace_linear,
 };
 use bstd::block::BlockIoExt;
 use bstd::crypto::ed25519;
@@ -36,7 +40,7 @@ use crate::format::{
     VerifiedBlobRecord, VerifiedModuleRecord, VerifiedSnapshot, alloc_vec, encode_module_record,
     encode_snapshot_record, push_bytes, read_array_32, read_u32_le, read_u64_le, validate_ref_name,
 };
-use crate::ingest::push_hex32;
+use crate::ingest::{hex32_chars, push_hex32};
 use crate::plant::CodeDbPlant;
 use crate::store::{CodeDb, CodeDbTx};
 
@@ -77,24 +81,41 @@ impl SyncLimits {
 ///
 /// Stores **no allocator** (`24` bytes on 64-bit).
 #[blaze::linear]
-#[derive(Debug)]
 pub struct TrustPolicy<'id> {
-    trusted_signers: UnmanagedVec<'id, [u8; 32]>,
+    trusted_signers: CompactVec<[u8; 32]>,
+    brand: PhantomData<Brand<'id>>,
     require_allowlist: bool,
+}
+
+impl fmt::Debug for TrustPolicy<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("TrustPolicy")
+            .field("trusted_signers", &self.trusted_signers.as_slice())
+            .field("require_allowlist", &self.require_allowlist)
+            .finish()
+    }
 }
 
 impl<'id> TrustPolicy<'id> {
     /// Strict default policy: ONLY explicitly added Ed25519 public keys are trusted.
     #[inline]
     pub const fn allowlist() -> TrustPolicy<'id> {
-        TrustPolicy { trusted_signers: UnmanagedVec::new(), require_allowlist: true }
+        TrustPolicy {
+            trusted_signers: CompactVec::new(),
+            brand: PhantomData,
+            require_allowlist: true,
+        }
     }
 
     /// Permissive policy for public mirrors: any cryptographically valid Ed25519 signature is
     /// accepted (still rejects all forged/corrupted signatures!).
     #[inline]
     pub const fn any_valid_signature() -> TrustPolicy<'id> {
-        TrustPolicy { trusted_signers: UnmanagedVec::new(), require_allowlist: false }
+        TrustPolicy {
+            trusted_signers: CompactVec::new(),
+            brand: PhantomData,
+            require_allowlist: false,
+        }
     }
 
     /// Adds a trusted Ed25519 signer public key to the allowlist.
@@ -106,7 +127,9 @@ impl<'id> TrustPolicy<'id> {
         if self.trusted_signers.as_slice().binary_search(&pubkey).is_ok() {
             return Ok(());
         }
-        self.trusted_signers.try_push(alloc, pubkey).map_err(|_| CodeDbError::AllocFailure)?;
+        let erased = Erased::new(alloc.alloc());
+        with alloc = erased.handle() { self.trusted_signers.try_push(pubkey) }
+            .map_err(|_| CodeDbError::AllocFailure)?;
         self.trusted_signers.sort_unstable();
         Ok(())
     }
@@ -129,7 +152,8 @@ impl<'id> TrustPolicy<'id> {
     #[inline]
     #[blaze::consumes]
     pub fn free<A: Allocator>(self, alloc: &BrandedAlloc<'id, A>) {
-        self.trusted_signers.free(alloc);
+        let erased = Erased::new(alloc.alloc());
+        self.trusted_signers.drop_with(erased.handle());
     }
 }
 
@@ -248,40 +272,50 @@ impl<'a> VerifiedPeerRef<'a> {
         out.try_push_str(alloc, self.branch).map_err(|_| CodeDbError::AllocFailure)?;
         Ok(LinearGuard::dismiss(out))
     }
+
+    fn canonical_name(&self) -> Result<CompactString, CodeDbError> using alloc: Alloc<'_> {
+        let mut out =
+            LinearGuard::new(CompactString::new(), move |s: CompactString| s.drop_with(alloc));
+        for ch in hex32_chars(&self.peer_pubkey).chain(core::iter::once('/')) {
+            out.try_push(ch).map_err(|_| CodeDbError::AllocFailure)?;
+        }
+        out.try_push_str(self.branch).map_err(|_| CodeDbError::AllocFailure)?;
+        Ok(LinearGuard::dismiss(out))
+    }
 }
 
-fn build_signed_ref_preimage<'id, A: Allocator>(
+fn build_signed_ref_preimage(
     peer_pubkey: &[u8; 32],
     branch: &str,
     snapshot: SnapshotDigest,
     attestation: Option<AttestationDigest>,
     seq: u64,
     timestamp_ns: u64,
-    alloc: &BrandedAlloc<'id, A>,
-) -> Result<UnmanagedVec<'id, u8>, CodeDbError> {
+) -> Result<CompactVec<u8>, CodeDbError> using alloc: Alloc<'_> {
+    let blen = u32::try_from(branch.len()).map_err(|_| CodeDbError::LengthOverflow)?;
+    let capacity = 144usize.checked_add(branch.len()).ok_or(CodeDbError::LengthOverflow)?;
     let mut buf = LinearGuard::new(
-        alloc_vec(alloc, 144 + branch.len())?,
-        move |v: UnmanagedVec<'id, u8>| v.free(alloc),
+        CompactVec::try_with_capacity(capacity).map_err(|_| CodeDbError::AllocFailure)?,
+        move |v: CompactVec<u8>| v.drop_with(alloc),
     );
-    push_bytes(&mut buf, &SIGNED_REF_MAGIC, alloc)?;
-    push_bytes(&mut buf, &SIGNED_REF_NAMESPACE, alloc)?;
-    push_bytes(&mut buf, peer_pubkey, alloc)?;
-    push_bytes(&mut buf, snapshot.as_bytes(), alloc)?;
+    buf.try_extend_from_slice(&SIGNED_REF_MAGIC).map_err(|_| CodeDbError::AllocFailure)?;
+    buf.try_extend_from_slice(&SIGNED_REF_NAMESPACE).map_err(|_| CodeDbError::AllocFailure)?;
+    buf.try_extend_from_slice(peer_pubkey).map_err(|_| CodeDbError::AllocFailure)?;
+    buf.try_extend_from_slice(snapshot.as_bytes()).map_err(|_| CodeDbError::AllocFailure)?;
     match attestation {
         Some(a) if !a.is_empty() => {
-            push_bytes(&mut buf, &[1u8], alloc)?;
-            push_bytes(&mut buf, a.as_bytes(), alloc)?;
+            buf.try_extend_from_slice(&[1u8]).map_err(|_| CodeDbError::AllocFailure)?;
+            buf.try_extend_from_slice(a.as_bytes()).map_err(|_| CodeDbError::AllocFailure)?;
         }
         _ => {
-            push_bytes(&mut buf, &[0u8], alloc)?;
-            push_bytes(&mut buf, &[0u8; 32], alloc)?;
+            buf.try_extend_from_slice(&[0u8]).map_err(|_| CodeDbError::AllocFailure)?;
+            buf.try_extend_from_slice(&[0u8; 32]).map_err(|_| CodeDbError::AllocFailure)?;
         }
     }
-    push_bytes(&mut buf, &seq.to_le_bytes(), alloc)?;
-    push_bytes(&mut buf, &timestamp_ns.to_le_bytes(), alloc)?;
-    let blen = u32::try_from(branch.len()).map_err(|_| CodeDbError::LengthOverflow)?;
-    push_bytes(&mut buf, &blen.to_le_bytes(), alloc)?;
-    push_bytes(&mut buf, branch.as_bytes(), alloc)?;
+    buf.try_extend_from_slice(&seq.to_le_bytes()).map_err(|_| CodeDbError::AllocFailure)?;
+    buf.try_extend_from_slice(&timestamp_ns.to_le_bytes()).map_err(|_| CodeDbError::AllocFailure)?;
+    buf.try_extend_from_slice(&blen.to_le_bytes()).map_err(|_| CodeDbError::AllocFailure)?;
+    buf.try_extend_from_slice(branch.as_bytes()).map_err(|_| CodeDbError::AllocFailure)?;
     Ok(LinearGuard::dismiss(buf))
 }
 
@@ -297,9 +331,13 @@ pub fn sign_peer_ref<'id, A: Allocator>(
 ) -> Result<SignedPeerRef<'id>, CodeDbError> {
     validate_ref_name(branch)?;
     let peer_pubkey = *signing_key.public_key();
+    let erased = Erased::new(alloc.alloc());
+    let handle = erased.handle();
     let preimage = LinearGuard::new(
-        build_signed_ref_preimage(&peer_pubkey, branch, snapshot, attestation, seq, timestamp_ns, alloc)?,
-        move |v: UnmanagedVec<'id, u8>| v.free(alloc),
+        with alloc = handle {
+            build_signed_ref_preimage(&peer_pubkey, branch, snapshot, attestation, seq, timestamp_ns)
+        }?,
+        move |v: CompactVec<u8>| v.drop_with(handle),
     );
     let signature = signing_key.sign(preimage.as_slice());
     let branch_str =
@@ -336,17 +374,20 @@ pub fn verify_peer_ref_planted<'a, 'id, A: Allocator>(
         return Err(CodeDbError::UntrustedSigner);
     }
     if !plant.has(CodeDbPlant::SkipPeerRefVerify) {
+        let erased = Erased::new(alloc.alloc());
+        let handle = erased.handle();
         let preimage = LinearGuard::new(
-            build_signed_ref_preimage(
-                &signed.peer_pubkey,
-                signed.branch.as_str(),
-                signed.snapshot,
-                signed.attestation,
-                signed.seq,
-                signed.timestamp_ns,
-                alloc,
-            )?,
-            move |v: UnmanagedVec<'id, u8>| v.free(alloc),
+            with alloc = handle {
+                build_signed_ref_preimage(
+                    &signed.peer_pubkey,
+                    signed.branch.as_str(),
+                    signed.snapshot,
+                    signed.attestation,
+                    signed.seq,
+                    signed.timestamp_ns,
+                )
+            }?,
+            move |v: CompactVec<u8>| v.drop_with(handle),
         );
         ed25519::verify(&signed.peer_pubkey, preimage.as_slice(), &signed.signature)
             .map_err(CodeDbError::InvalidSignature)?;
@@ -826,44 +867,64 @@ pub fn decode_sync_msg<'id, A: Allocator>(
 // ---------------------------------------------------------------------------
 
 #[blaze::linear]
-#[derive(Debug)]
-struct PendingPeerRef<'id> {
-    canonical_name: UnmanagedString<'id>,
+struct PendingPeerRef {
+    canonical_name: CompactString,
     snapshot: SnapshotDigest,
 }
 
-impl<'id> PendingPeerRef<'id> {
-    #[blaze::consumes]
-    fn free<A: Allocator>(self, alloc: &BrandedAlloc<'id, A>) {
-        self.canonical_name.free(alloc);
+impl fmt::Debug for PendingPeerRef {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PendingPeerRef")
+            .field("canonical_name", &self.canonical_name.as_str())
+            .field("snapshot", &self.snapshot)
+            .finish()
     }
 }
 
-impl<'a, 'id, A: Allocator> DropWith<&'a BrandedAlloc<'id, A>> for PendingPeerRef<'id> {
+impl<'a> DropWith<Alloc<'a>> for PendingPeerRef {
     #[blaze::consumes]
-    fn drop_with(self, cx: &'a BrandedAlloc<'id, A>) {
-        self.free(cx);
+    fn drop_with(self, alloc: Alloc<'a>) {
+        self.canonical_name.drop_with(alloc);
     }
 }
 
 /// Pure `#![no_std]` `#![blaze::sans_io]` decentralized Merkle sync peer (`O(Δ log N)` subtree
 /// skipping, Ed25519 signed per-peer ref verification, zero stored allocators).
 #[blaze::linear]
-#[derive(Debug)]
 pub struct SyncPeer<'id, P: Planted<CodeDbPlant> = NoPlant> {
     local_pubkey: [u8; 32],
     trust: TrustPolicy<'id>,
     limits: SyncLimits,
-    peer_seqs: UnmanagedVec<'id, ([u8; 32], u64)>,
-    want_queue: UnmanagedVec<'id, (RecordKind, [u8; 32])>,
-    reply_queue: UnmanagedVec<'id, (RecordKind, [u8; 32])>,
-    pending_refs: UnmanagedVec<'id, PendingPeerRef<'id>>,
+    peer_seqs: CompactVec<([u8; 32], u64)>,
+    want_queue: CompactVec<(RecordKind, [u8; 32])>,
+    reply_queue: CompactVec<(RecordKind, [u8; 32])>,
+    pending_refs: CompactVec<PendingPeerRef>,
     tx: CodeDbTx<'id>,
     rounds: u32,
     synced_records: u32,
     synced_refs: u32,
     dirty: bool,
     plant: P,
+}
+
+impl<P: Planted<CodeDbPlant> + fmt::Debug> fmt::Debug for SyncPeer<'_, P> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SyncPeer")
+            .field("local_pubkey", &self.local_pubkey)
+            .field("trust", &self.trust)
+            .field("limits", &self.limits)
+            .field("peer_seqs", &self.peer_seqs.as_slice())
+            .field("want_queue", &self.want_queue.as_slice())
+            .field("reply_queue", &self.reply_queue.as_slice())
+            .field("pending_refs", &self.pending_refs.as_slice())
+            .field("tx", &self.tx)
+            .field("rounds", &self.rounds)
+            .field("synced_records", &self.synced_records)
+            .field("synced_refs", &self.synced_refs)
+            .field("dirty", &self.dirty)
+            .field("plant", &self.plant)
+            .finish()
+    }
 }
 
 impl<'id> SyncPeer<'id, NoPlant> {
@@ -891,10 +952,10 @@ impl<'id, P: Planted<CodeDbPlant>> SyncPeer<'id, P> {
             local_pubkey,
             trust,
             limits,
-            peer_seqs: UnmanagedVec::new(),
-            want_queue: UnmanagedVec::new(),
-            reply_queue: UnmanagedVec::new(),
-            pending_refs: UnmanagedVec::new(),
+            peer_seqs: CompactVec::new(),
+            want_queue: CompactVec::new(),
+            reply_queue: CompactVec::new(),
+            pending_refs: CompactVec::new(),
             tx: CodeDbTx::begin(SnapshotDigest::EMPTY),
             rounds: 0,
             synced_records: 0,
@@ -975,12 +1036,15 @@ impl<'id, P: Planted<CodeDbPlant>> SyncPeer<'id, P> {
         digest: [u8; 32],
         alloc: &BrandedAlloc<'id, A>,
     ) -> Result<(), CodeDbError> {
+        let erased = Erased::new(alloc.alloc());
+        let handle = erased.handle();
         if self.has_locally(db, kind, &digest) {
             return Ok(());
         }
         let item = (kind, digest);
         if !self.want_queue.as_slice().contains(&item) {
-            self.want_queue.try_push(alloc, item).map_err(|_| CodeDbError::AllocFailure)?;
+            with alloc = handle { self.want_queue.try_push(item) }
+                .map_err(|_| CodeDbError::AllocFailure)?;
         }
         Ok(())
     }
@@ -999,6 +1063,8 @@ impl<'id, P: Planted<CodeDbPlant>> SyncPeer<'id, P> {
         seq: u64,
         alloc: &BrandedAlloc<'id, A>,
     ) -> Result<bool, CodeDbError> {
+        let erased = Erased::new(alloc.alloc());
+        let handle = erased.handle();
         for &mut (pk, ref mut last) in self.peer_seqs.as_mut_slice() {
             if pk == pubkey {
                 if seq < *last {
@@ -1008,7 +1074,8 @@ impl<'id, P: Planted<CodeDbPlant>> SyncPeer<'id, P> {
                 return Ok(true);
             }
         }
-        self.peer_seqs.try_push(alloc, (pubkey, seq)).map_err(|_| CodeDbError::AllocFailure)?;
+        with alloc = handle { self.peer_seqs.try_push((pubkey, seq)) }
+            .map_err(|_| CodeDbError::AllocFailure)?;
         Ok(true)
     }
 
@@ -1020,6 +1087,8 @@ impl<'id, P: Planted<CodeDbPlant>> SyncPeer<'id, P> {
         #[blaze::consumes] msg: SyncMsg<'id>,
         alloc: &BrandedAlloc<'id, A>,
     ) -> Result<SyncStep<'id>, CodeDbError> {
+        let erased = Erased::new(alloc.alloc());
+        let handle = erased.handle();
         let msg = LinearGuard::new(msg, move |m: SyncMsg<'id>| m.free(alloc));
         match &*msg {
             SyncMsg::HaveRoot { snapshot, attestation, .. } => {
@@ -1054,7 +1123,7 @@ impl<'id, P: Planted<CodeDbPlant>> SyncPeer<'id, P> {
                     return Ok(SyncStep::Rejected { reason: SyncRejectReason::StaleRefSequence });
                 }
 
-                let canonical_name = verified.canonical_ref_name(alloc)?;
+                let canonical_name = with alloc = handle { verified.canonical_name() }?;
                 let target = verified.snapshot();
                 let mut found_idx = None;
                 for i in 0..self.pending_refs.len() {
@@ -1065,11 +1134,11 @@ impl<'id, P: Planted<CodeDbPlant>> SyncPeer<'id, P> {
                 }
                 if let Some(i) = found_idx {
                     self.pending_refs[i].snapshot = target;
-                    canonical_name.free(alloc);
+                    canonical_name.drop_with(handle);
                 } else {
                     let entry = PendingPeerRef { canonical_name, snapshot: target };
-                    if let Err(r) = self.pending_refs.try_push(alloc, entry) {
-                        r.value.free(alloc);
+                    if let Err(r) = (with alloc = handle { self.pending_refs.try_push(entry) }) {
+                        r.value.drop_with(handle);
                         return Err(CodeDbError::AllocFailure);
                     }
                 }
@@ -1089,8 +1158,7 @@ impl<'id, P: Planted<CodeDbPlant>> SyncPeer<'id, P> {
                 for &(kind, dig) in requests.as_slice() {
                     if db.has_record(kind, &dig) && !self.reply_queue.as_slice().contains(&(kind, dig))
                     {
-                        self.reply_queue
-                            .try_push(alloc, (kind, dig))
+                        with alloc = handle { self.reply_queue.try_push((kind, dig)) }
                             .map_err(|_| CodeDbError::AllocFailure)?;
                     }
                 }
@@ -1262,6 +1330,8 @@ impl<'id, P: Planted<CodeDbPlant>> SyncPeer<'id, P> {
         db: &mut CodeDb<'id, B, Q>,
         alloc: &BrandedAlloc<'id, A>,
     ) -> Result<SyncStep<'id>, CodeDbError> {
+        let erased = Erased::new(alloc.alloc());
+        let handle = erased.handle();
         if self.rounds >= self.limits.max_rounds {
             return Err(CodeDbError::Sync { what: "SyncLimits::max_rounds exceeded" });
         }
@@ -1284,8 +1354,7 @@ impl<'id, P: Planted<CodeDbPlant>> SyncPeer<'id, P> {
                         > self.limits.max_chunk_bytes
                 {
                     // Push back for next chunk!
-                    self.reply_queue
-                        .try_push(alloc, (kind, dig))
+                    with alloc = handle { self.reply_queue.try_push((kind, dig)) }
                         .map_err(|_| CodeDbError::AllocFailure)?;
                     break;
                 }
@@ -1319,7 +1388,7 @@ impl<'id, P: Planted<CodeDbPlant>> SyncPeer<'id, P> {
                 self.synced_refs = self.synced_refs.saturating_add(1);
             }
             while let Some(pref) = self.pending_refs.pop() {
-                pref.free(alloc);
+                pref.drop_with(handle);
             }
             let fresh_tx = db.begin_tx();
             let ready_tx = replace_linear(&mut self.tx, fresh_tx);
@@ -1352,11 +1421,13 @@ impl<'id, P: Planted<CodeDbPlant>> SyncPeer<'id, P> {
             dirty: _,
             plant: _,
         } = self;
+        let erased = Erased::new(alloc.alloc());
+        let handle = erased.handle();
         let _g1 = LinearGuard::new(tx, move |t| t.abort(alloc));
-        let _g2 = LinearGuard::new(pending_refs, move |v| v.free_elements_with(alloc));
-        let _g3 = LinearGuard::new(reply_queue, move |v| v.free(alloc));
-        let _g4 = LinearGuard::new(want_queue, move |v| v.free(alloc));
-        let _g5 = LinearGuard::new(peer_seqs, move |v| v.free(alloc));
+        let _g2 = LinearGuard::new(pending_refs, move |v| v.drop_with_alloc_elems(handle));
+        let _g3 = LinearGuard::new(reply_queue, move |v| v.drop_with(handle));
+        let _g4 = LinearGuard::new(want_queue, move |v| v.drop_with(handle));
+        let _g5 = LinearGuard::new(peer_seqs, move |v| v.drop_with(handle));
         trust.free(alloc);
     }
 }
@@ -1442,46 +1513,16 @@ impl<'a, 'id, A: Allocator> DropWith<&'a BrandedAlloc<'id, A>> for MergeOutcome<
     }
 }
 
-#[blaze::linear]
-struct MergedModRow<'id> {
-    rel_path: UnmanagedString<'id>,
+struct MergedModRow<'a> {
+    rel_path: &'a str,
     module_digest: ModuleDigest,
     tree_digest: TreeDigest,
 }
 
-impl<'id> MergedModRow<'id> {
-    #[blaze::consumes]
-    fn free<A: Allocator>(self, alloc: &BrandedAlloc<'id, A>) {
-        self.rel_path.free(alloc);
-    }
-}
-
-impl<'a, 'id, A: Allocator> DropWith<&'a BrandedAlloc<'id, A>> for MergedModRow<'id> {
-    #[blaze::consumes]
-    fn drop_with(self, cx: &'a BrandedAlloc<'id, A>) {
-        self.free(cx);
-    }
-}
-
-#[blaze::linear]
-struct MergedAssetRow<'id> {
-    rel_path: UnmanagedString<'id>,
+struct MergedAssetRow<'a> {
+    rel_path: &'a str,
     content_id: ContentId,
     byte_len: u64,
-}
-
-impl<'id> MergedAssetRow<'id> {
-    #[blaze::consumes]
-    fn free<A: Allocator>(self, alloc: &BrandedAlloc<'id, A>) {
-        self.rel_path.free(alloc);
-    }
-}
-
-impl<'a, 'id, A: Allocator> DropWith<&'a BrandedAlloc<'id, A>> for MergedAssetRow<'id> {
-    #[blaze::consumes]
-    fn drop_with(self, cx: &'a BrandedAlloc<'id, A>) {
-        self.free(cx);
-    }
 }
 
 /// Performs a conflict-free item-grained semantic 3-way merge of `ours` and `theirs` relative to
@@ -1502,6 +1543,8 @@ pub fn merge_snapshots<'id, B: BlockIoExt, P: Planted<CodeDbPlant>, A: Allocator
     timestamp_ns: u64,
     alloc: &BrandedAlloc<'id, A>,
 ) -> Result<MergeOutcome<'id>, CodeDbError> {
+    let erased = Erased::new(alloc.alloc());
+    let handle = erased.handle();
     // Fast path: identical snapshots or trivial fast-forward.
     if ours == theirs {
         tx.set_head_snapshot(ours);
@@ -1552,21 +1595,21 @@ pub fn merge_snapshots<'id, B: BlockIoExt, P: Planted<CodeDbPlant>, A: Allocator
     let ov = VerifiedSnapshot::open(ours_bytes.as_slice())?;
     let tv = VerifiedSnapshot::open(theirs_bytes.as_slice())?;
 
-    // Collect sorted union of all module paths across base, ours, theirs.
+    // Collect each module path once, borrowing it from the verified snapshots.
     let mut mod_paths = LinearGuard::new(
-        UnmanagedVec::new(),
-        move |v: UnmanagedVec<'id, UnmanagedString<'id>>| v.free_elements_with(alloc),
+        CompactVec::new(),
+        move |v: CompactVec<&str>| v.drop_with(handle),
     );
     if let Some(b) = bv {
         for m in b.modules() {
-            push_unique_path(&mut mod_paths, m.rel_path, alloc)?;
+            with alloc = handle { push_unique_path(&mut mod_paths, m.rel_path) }?;
         }
     }
     for m in ov.modules() {
-        push_unique_path(&mut mod_paths, m.rel_path, alloc)?;
+        with alloc = handle { push_unique_path(&mut mod_paths, m.rel_path) }?;
     }
     for m in tv.modules() {
-        push_unique_path(&mut mod_paths, m.rel_path, alloc)?;
+        with alloc = handle { push_unique_path(&mut mod_paths, m.rel_path) }?;
     }
 
     let mut conflicts = LinearGuard::new(
@@ -1574,14 +1617,13 @@ pub fn merge_snapshots<'id, B: BlockIoExt, P: Planted<CodeDbPlant>, A: Allocator
         move |v: UnmanagedVec<'id, SemanticConflict<'id>>| v.free_elements_with(alloc),
     );
     let mut merged_mods = LinearGuard::new(
-        UnmanagedVec::new(),
-        move |v: UnmanagedVec<'id, MergedModRow<'id>>| v.free_elements_with(alloc),
+        CompactVec::new(),
+        move |v: CompactVec<MergedModRow<'_>>| v.drop_with(handle),
     );
     let mut auto_merged_modules = 0u32;
     let mut auto_merged_items = 0u32;
 
-    for path in mod_paths.as_slice() {
-        let rel_path = path.as_str();
+    for &rel_path in mod_paths.as_slice() {
         let bm = bv.and_then(|s| s.modules().find(|m| m.rel_path == rel_path));
         let om = ov.modules().find(|m| m.rel_path == rel_path);
         let tm = tv.modules().find(|m| m.rel_path == rel_path);
@@ -1592,19 +1634,25 @@ pub fn merge_snapshots<'id, B: BlockIoExt, P: Planted<CodeDbPlant>, A: Allocator
 
         if o_dig == t_dig {
             if let Some(m) = om {
-                push_merged_mod(&mut merged_mods, rel_path, m.module_digest, m.tree_digest, alloc)?;
+                with alloc = handle {
+                    push_merged_mod(&mut merged_mods, rel_path, m.module_digest, m.tree_digest)
+                }?;
             }
             continue;
         }
         if o_dig == b_dig {
             if let Some(m) = tm {
-                push_merged_mod(&mut merged_mods, rel_path, m.module_digest, m.tree_digest, alloc)?;
+                with alloc = handle {
+                    push_merged_mod(&mut merged_mods, rel_path, m.module_digest, m.tree_digest)
+                }?;
             }
             continue;
         }
         if t_dig == b_dig {
             if let Some(m) = om {
-                push_merged_mod(&mut merged_mods, rel_path, m.module_digest, m.tree_digest, alloc)?;
+                with alloc = handle {
+                    push_merged_mod(&mut merged_mods, rel_path, m.module_digest, m.tree_digest)
+                }?;
             }
             continue;
         }
@@ -1646,30 +1694,34 @@ pub fn merge_snapshots<'id, B: BlockIoExt, P: Planted<CodeDbPlant>, A: Allocator
         };
 
         let mut all_keys = LinearGuard::new(
-            UnmanagedVec::new(),
-            move |v: UnmanagedVec<'id, ItemKey>| v.free(alloc),
+            CompactVec::new(),
+            move |v: CompactVec<ItemKey>| v.drop_with(handle),
         );
         if let Some(t) = btree {
             for e in t.iter() {
-                all_keys.try_push(alloc, e.key).map_err(|_| CodeDbError::AllocFailure)?;
+                with alloc = handle { all_keys.try_push(e.key) }
+                    .map_err(|_| CodeDbError::AllocFailure)?;
             }
         }
         if let Some(t) = otree {
             for e in t.iter() {
-                all_keys.try_push(alloc, e.key).map_err(|_| CodeDbError::AllocFailure)?;
+                with alloc = handle { all_keys.try_push(e.key) }
+                    .map_err(|_| CodeDbError::AllocFailure)?;
             }
         }
         if let Some(t) = ttree {
             for e in t.iter() {
-                all_keys.try_push(alloc, e.key).map_err(|_| CodeDbError::AllocFailure)?;
+                with alloc = handle { all_keys.try_push(e.key) }
+                    .map_err(|_| CodeDbError::AllocFailure)?;
             }
         }
         all_keys.sort_unstable();
         dedup_item_keys(&mut all_keys);
 
         let mut merged_entries = LinearGuard::new(
-            alloc_vec(alloc, all_keys.len())?,
-            move |v: UnmanagedVec<'id, TreeEntry>| v.free(alloc),
+            with alloc = handle { CompactVec::try_with_capacity(all_keys.len()) }
+            .map_err(|_| CodeDbError::AllocFailure)?,
+            move |v: CompactVec<TreeEntry>| v.drop_with(handle),
         );
         let mod_conflicts_before = conflicts.len();
 
@@ -1694,16 +1746,19 @@ pub fn merge_snapshots<'id, B: BlockIoExt, P: Planted<CodeDbPlant>, A: Allocator
 
             if same_content(oe, te) {
                 if let Some(e) = oe {
-                    merged_entries.try_push(alloc, e).map_err(|_| CodeDbError::AllocFailure)?;
+                    with alloc = handle { merged_entries.try_push(e) }
+                        .map_err(|_| CodeDbError::AllocFailure)?;
                 }
             } else if same_content(oe, be) {
                 if let Some(e) = te {
-                    merged_entries.try_push(alloc, e).map_err(|_| CodeDbError::AllocFailure)?;
+                    with alloc = handle { merged_entries.try_push(e) }
+                        .map_err(|_| CodeDbError::AllocFailure)?;
                 }
                 auto_merged_items = auto_merged_items.saturating_add(1);
             } else if same_content(te, be) {
                 if let Some(e) = oe {
-                    merged_entries.try_push(alloc, e).map_err(|_| CodeDbError::AllocFailure)?;
+                    with alloc = handle { merged_entries.try_push(e) }
+                        .map_err(|_| CodeDbError::AllocFailure)?;
                 }
                 auto_merged_items = auto_merged_items.saturating_add(1);
             } else {
@@ -1778,8 +1833,9 @@ pub fn merge_snapshots<'id, B: BlockIoExt, P: Planted<CodeDbPlant>, A: Allocator
         // Preserve canonical source order: ours order first (filtered to live entries), then any
         // new items added by theirs.
         let mut ordered_items = LinearGuard::new(
-            alloc_vec(alloc, merged_entries.len())?,
-            move |v: UnmanagedVec<'id, ItemKey>| v.free(alloc),
+            with alloc = handle { CompactVec::try_with_capacity(merged_entries.len()) }
+            .map_err(|_| CodeDbError::AllocFailure)?,
+            move |v: CompactVec<ItemKey>| v.drop_with(handle),
         );
         if let Some(m) = omv {
             for i in 0..m.ordered_item_count() {
@@ -1787,7 +1843,8 @@ pub fn merge_snapshots<'id, B: BlockIoExt, P: Planted<CodeDbPlant>, A: Allocator
                     && merged_entries.as_slice().iter().any(|e| e.key == k)
                     && !ordered_items.as_slice().contains(&k)
                 {
-                    ordered_items.try_push(alloc, k).map_err(|_| CodeDbError::AllocFailure)?;
+                    with alloc = handle { ordered_items.try_push(k) }
+                        .map_err(|_| CodeDbError::AllocFailure)?;
                 }
             }
         }
@@ -1797,13 +1854,15 @@ pub fn merge_snapshots<'id, B: BlockIoExt, P: Planted<CodeDbPlant>, A: Allocator
                     && merged_entries.as_slice().iter().any(|e| e.key == k)
                     && !ordered_items.as_slice().contains(&k)
                 {
-                    ordered_items.try_push(alloc, k).map_err(|_| CodeDbError::AllocFailure)?;
+                    with alloc = handle { ordered_items.try_push(k) }
+                        .map_err(|_| CodeDbError::AllocFailure)?;
                 }
             }
         }
         for e in merged_entries.as_slice() {
             if !ordered_items.as_slice().contains(&e.key) {
-                ordered_items.try_push(alloc, e.key).map_err(|_| CodeDbError::AllocFailure)?;
+                with alloc = handle { ordered_items.try_push(e.key) }
+                    .map_err(|_| CodeDbError::AllocFailure)?;
             }
         }
 
@@ -1829,33 +1888,34 @@ pub fn merge_snapshots<'id, B: BlockIoExt, P: Planted<CodeDbPlant>, A: Allocator
         let mod_bytes = LinearGuard::new(mod_bytes, move |v| v.free(alloc));
         tx.put_raw_record(RecordKind::Module, new_mod_digest.0, mod_bytes.as_slice(), alloc)?;
 
-        push_merged_mod(&mut merged_mods, rel_path, new_mod_digest, new_tree_digest, alloc)?;
+        with alloc = handle {
+            push_merged_mod(&mut merged_mods, rel_path, new_mod_digest, new_tree_digest)
+        }?;
         auto_merged_modules = auto_merged_modules.saturating_add(1);
     }
 
     // 3-way merge non-Rust assets.
     let mut asset_paths = LinearGuard::new(
-        UnmanagedVec::new(),
-        move |v: UnmanagedVec<'id, UnmanagedString<'id>>| v.free_elements_with(alloc),
+        CompactVec::new(),
+        move |v: CompactVec<&str>| v.drop_with(handle),
     );
     if let Some(b) = bv {
         for a in b.assets() {
-            push_unique_path(&mut asset_paths, a.rel_path, alloc)?;
+            with alloc = handle { push_unique_path(&mut asset_paths, a.rel_path) }?;
         }
     }
     for a in ov.assets() {
-        push_unique_path(&mut asset_paths, a.rel_path, alloc)?;
+        with alloc = handle { push_unique_path(&mut asset_paths, a.rel_path) }?;
     }
     for a in tv.assets() {
-        push_unique_path(&mut asset_paths, a.rel_path, alloc)?;
+        with alloc = handle { push_unique_path(&mut asset_paths, a.rel_path) }?;
     }
 
     let mut merged_assets = LinearGuard::new(
-        UnmanagedVec::new(),
-        move |v: UnmanagedVec<'id, MergedAssetRow<'id>>| v.free_elements_with(alloc),
+        CompactVec::new(),
+        move |v: CompactVec<MergedAssetRow<'_>>| v.drop_with(handle),
     );
-    for path in asset_paths.as_slice() {
-        let rel_path = path.as_str();
+    for &rel_path in asset_paths.as_slice() {
         let ba = bv.and_then(|s| s.assets().find(|a| a.rel_path == rel_path));
         let oa = ov.assets().find(|a| a.rel_path == rel_path);
         let ta = tv.assets().find(|a| a.rel_path == rel_path);
@@ -1866,15 +1926,21 @@ pub fn merge_snapshots<'id, B: BlockIoExt, P: Planted<CodeDbPlant>, A: Allocator
 
         if oc == tc {
             if let Some(a) = oa {
-                push_merged_asset(&mut merged_assets, rel_path, a.content_id, a.byte_len, alloc)?;
+                with alloc = handle {
+                    push_merged_asset(&mut merged_assets, rel_path, a.content_id, a.byte_len)
+                }?;
             }
         } else if oc == bc {
             if let Some(a) = ta {
-                push_merged_asset(&mut merged_assets, rel_path, a.content_id, a.byte_len, alloc)?;
+                with alloc = handle {
+                    push_merged_asset(&mut merged_assets, rel_path, a.content_id, a.byte_len)
+                }?;
             }
         } else if tc == bc {
             if let Some(a) = oa {
-                push_merged_asset(&mut merged_assets, rel_path, a.content_id, a.byte_len, alloc)?;
+                with alloc = handle {
+                    push_merged_asset(&mut merged_assets, rel_path, a.content_id, a.byte_len)
+                }?;
             }
         } else {
             let mp = UnmanagedString::try_from_str_in(alloc, rel_path)
@@ -1899,49 +1965,49 @@ pub fn merge_snapshots<'id, B: BlockIoExt, P: Planted<CodeDbPlant>, A: Allocator
 
     // Build borrowed rows and encode merged BZSN01 snapshot with parents = [ours, theirs].
     let mut mod_rows = LinearGuard::new(
-        alloc_vec(alloc, merged_mods.len())?,
-        move |v: UnmanagedVec<'id, SnapshotModuleRow<'_>>| v.free(alloc),
+        with alloc = handle { CompactVec::try_with_capacity(merged_mods.len()) }
+            .map_err(|_| CodeDbError::AllocFailure)?,
+        move |v: CompactVec<SnapshotModuleRow<'_>>| v.drop_with(handle),
     );
     for m in merged_mods.as_slice() {
-        mod_rows
-            .try_push(
-                alloc,
-                SnapshotModuleRow {
-                    rel_path: m.rel_path.as_str(),
-                    module_digest: m.module_digest,
-                    tree_digest: m.tree_digest,
-                },
-            )
-            .map_err(|_| CodeDbError::AllocFailure)?;
+        with alloc = handle {
+            mod_rows.try_push(SnapshotModuleRow {
+                rel_path: m.rel_path,
+                module_digest: m.module_digest,
+                tree_digest: m.tree_digest,
+            })
+        }
+        .map_err(|_| CodeDbError::AllocFailure)?;
     }
 
     let mut asset_rows = LinearGuard::new(
-        alloc_vec(alloc, merged_assets.len())?,
-        move |v: UnmanagedVec<'id, SnapshotAssetRow<'_>>| v.free(alloc),
+        with alloc = handle { CompactVec::try_with_capacity(merged_assets.len()) }
+            .map_err(|_| CodeDbError::AllocFailure)?,
+        move |v: CompactVec<SnapshotAssetRow<'_>>| v.drop_with(handle),
     );
     for a in merged_assets.as_slice() {
-        asset_rows
-            .try_push(
-                alloc,
-                SnapshotAssetRow {
-                    rel_path: a.rel_path.as_str(),
-                    content_id: a.content_id,
-                    byte_len: a.byte_len,
-                },
-            )
-            .map_err(|_| CodeDbError::AllocFailure)?;
+        with alloc = handle {
+            asset_rows.try_push(SnapshotAssetRow {
+                rel_path: a.rel_path,
+                content_id: a.content_id,
+                byte_len: a.byte_len,
+            })
+        }
+        .map_err(|_| CodeDbError::AllocFailure)?;
     }
 
     let mut crate_rows = LinearGuard::new(
-        UnmanagedVec::new(),
-        move |v: UnmanagedVec<'id, SnapshotCrateRow<'_>>| v.free(alloc),
+        CompactVec::new(),
+        move |v: CompactVec<SnapshotCrateRow<'_>>| v.drop_with(handle),
     );
     for c in ov.crates() {
-        crate_rows.try_push(alloc, c).map_err(|_| CodeDbError::AllocFailure)?;
+        with alloc = handle { crate_rows.try_push(c) }
+            .map_err(|_| CodeDbError::AllocFailure)?;
     }
     for c in tv.crates() {
         if !crate_rows.as_slice().iter().any(|x| x.crate_name == c.crate_name) {
-            crate_rows.try_push(alloc, c).map_err(|_| CodeDbError::AllocFailure)?;
+            with alloc = handle { crate_rows.try_push(c) }
+                .map_err(|_| CodeDbError::AllocFailure)?;
         }
     }
 
@@ -1972,57 +2038,37 @@ pub fn merge_snapshots<'id, B: BlockIoExt, P: Planted<CodeDbPlant>, A: Allocator
     Ok(MergeOutcome::Clean { merged_snapshot, auto_merged_modules, auto_merged_items })
 }
 
-fn push_unique_path<'id, A: Allocator>(
-    paths: &mut UnmanagedVec<'id, UnmanagedString<'id>>,
-    path: &str,
-    alloc: &BrandedAlloc<'id, A>,
-) -> Result<(), CodeDbError> {
-    if paths.as_slice().iter().any(|p| p.as_str() == path) {
-        return Ok(());
-    }
-    let s = UnmanagedString::try_from_str_in(alloc, path).map_err(|_| CodeDbError::AllocFailure)?;
-    if let Err(r) = paths.try_push(alloc, s) {
-        r.value.free(alloc);
-        return Err(CodeDbError::AllocFailure);
+fn push_unique_path<'a>(
+    paths: &mut CompactVec<&'a str>,
+    path: &'a str,
+) -> Result<(), CodeDbError> using alloc: Alloc<'_> {
+    if !paths.as_slice().contains(&path) {
+        paths.try_push(path).map_err(|_| CodeDbError::AllocFailure)?;
     }
     Ok(())
 }
 
-fn push_merged_mod<'id, A: Allocator>(
-    out: &mut UnmanagedVec<'id, MergedModRow<'id>>,
-    rel_path: &str,
+fn push_merged_mod<'a>(
+    out: &mut CompactVec<MergedModRow<'a>>,
+    rel_path: &'a str,
     module_digest: ModuleDigest,
     tree_digest: TreeDigest,
-    alloc: &BrandedAlloc<'id, A>,
-) -> Result<(), CodeDbError> {
-    let s =
-        UnmanagedString::try_from_str_in(alloc, rel_path).map_err(|_| CodeDbError::AllocFailure)?;
-    let row = MergedModRow { rel_path: s, module_digest, tree_digest };
-    if let Err(r) = out.try_push(alloc, row) {
-        r.value.free(alloc);
-        return Err(CodeDbError::AllocFailure);
-    }
-    Ok(())
+) -> Result<(), CodeDbError> using alloc: Alloc<'_> {
+    out.try_push(MergedModRow { rel_path, module_digest, tree_digest })
+        .map_err(|_| CodeDbError::AllocFailure)
 }
 
-fn push_merged_asset<'id, A: Allocator>(
-    out: &mut UnmanagedVec<'id, MergedAssetRow<'id>>,
-    rel_path: &str,
+fn push_merged_asset<'a>(
+    out: &mut CompactVec<MergedAssetRow<'a>>,
+    rel_path: &'a str,
     content_id: ContentId,
     byte_len: u64,
-    alloc: &BrandedAlloc<'id, A>,
-) -> Result<(), CodeDbError> {
-    let s =
-        UnmanagedString::try_from_str_in(alloc, rel_path).map_err(|_| CodeDbError::AllocFailure)?;
-    let row = MergedAssetRow { rel_path: s, content_id, byte_len };
-    if let Err(r) = out.try_push(alloc, row) {
-        r.value.free(alloc);
-        return Err(CodeDbError::AllocFailure);
-    }
-    Ok(())
+) -> Result<(), CodeDbError> using alloc: Alloc<'_> {
+    out.try_push(MergedAssetRow { rel_path, content_id, byte_len })
+        .map_err(|_| CodeDbError::AllocFailure)
 }
 
-fn dedup_item_keys<'id>(keys: &mut UnmanagedVec<'id, ItemKey>) {
+fn dedup_item_keys(keys: &mut CompactVec<ItemKey>) {
     let mut w = 0usize;
     for r in 0..keys.len() {
         let k = keys[r];
