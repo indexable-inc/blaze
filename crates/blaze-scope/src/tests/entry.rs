@@ -392,7 +392,6 @@ fn a_dependency_not_finished_is_refused_by_name() {
         &built,
         &TEXTS,
         &Serial,
-        crate::task::First::Prefetch,
         crate::prepares::Prepares::new_in(bump),
         &crate::expansions::KeptExpansions::none(alloc),
         bump,

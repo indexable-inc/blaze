@@ -50,15 +50,12 @@ pub(crate) trait EnumNames<N> {
     fn variant(&self, of: ItemKey, ns: Namespace, name: N) -> DepAnswer;
 }
 
-/// The seam's reader: the names library's built crates (each a `CrateNames` finished in this
-/// process or a `CrateScope` record read in place), through the one lookup the old core's
-/// answers use (`Built::lookup`: the module's own bindings, then its glob edges); `alloc` holds
-/// a glob walk's frontier.
+/// Reads dependency scopes from finished `CrateNames` or from a `CrateScope` record.
+/// `alloc` holds the glob walk's frontier.
 pub(crate) struct BuiltDeps<'q, 'r, 'a> {
     pub(crate) built: &'q crate::resolve::Built<'r, 'a>,
     pub(crate) alloc: Alloc<'q>,
-    /// The cell core writes the crate (the switch): its reads are the crate's read list. The
-    /// seam's shadow run asks nothing, so the old core's read list stays its own.
+    /// Whether to record dependency reads for the crate's read list.
     pub(crate) asks: bool,
     /// The glob walk's scratch, kept across every name read here (taken out for one
     /// [`crate::resolve::Built::lookup_in`] and put back): made once in `alloc`.
