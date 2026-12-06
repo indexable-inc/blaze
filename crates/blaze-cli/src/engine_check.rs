@@ -7910,7 +7910,7 @@ fn checking<'f, 's: 'f>(
             || base != crate::engine_ready_edit::StoredBase::Own
             || followed_kept.as_ref().is_none_or(|f| f.layout_moved)
             || serving.served.get().is_some();
-        let made = lines_of(cx, root, &mut store, laid_now, topology_changed, &finished, &records, last_lines.as_ref(), (names.as_ref(), &*scripts, &mut *bodies, &*heads, &*lints), (outlined, unread_notes.as_slice()), discovered, rows, skipped, heap, alloc, frame)?;
+        let made = lines_of(cx, root, &mut store, laid_now, topology_changed, &finished, &records, last_lines.as_ref(), (names.as_ref(), &*scripts, &mut *bodies, &*heads, &*lints), (outlined, unread_notes.as_slice()), discovered, rows, skipped, eager_bodies, heap, alloc, frame)?;
         phases.mark_cx(cx, "lines made", frame);
         let heap_lines_made = crate::engine_phase_mem::heap_now();
         // The closing line's count: every file the request has an outline of (on the ready setup,
@@ -8418,6 +8418,7 @@ fn lines_of<'a, 'f>(
     // The sweep's rows: where a units record's manifest is ([`manifest_path`]).
     rows: &Rows<'_>,
     skipped: &Skipped<'_>,
+    eager_bodies: Option<&ScopedUnits>,
     heap: &'static blaze_own::Heap,
     alloc: SharedAlloc<'a>,
     frame: &Frame,
@@ -8622,7 +8623,7 @@ fn lines_of<'a, 'f>(
                 skipped_roots.push(path);
             }
         }
-        let ran = crate::unused_deps::collect(cx, root, store, laid, names, finished, records, outlined, &skipped_roots, &mut lines, &mut unused_dep_keys, frame)?;
+        let ran = crate::unused_deps::collect(cx, root, store, laid, names, finished, records, outlined, &skipped_roots, eager_bodies, &mut lines, &mut unused_dep_keys, frame)?;
         if !ran {
             carry_standing_unused = true;
         }
