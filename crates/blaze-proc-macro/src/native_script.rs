@@ -511,15 +511,28 @@ fn scan_stream_chunk<'a, 'n>(
     None
 }
 
+/// Ephemeral per-run fact-shim paths handed to the build script in `RUSTC` / `CARGO` / `PATH`,
+/// normalized back to their canonical keyed spellings (`"rustc"`, `"cargo"`, `"/blaze/facts"`)
+/// in stdout directives so scripts echoing `RUSTC` (like `blaze-std/build.rs`) produce
+/// path-independent deterministic outputs across runs and confined certification (Rule 25).
+#[derive(Clone, Copy, Default)]
+struct FactStdoutPaths<'a> {
+    rustc: Option<&'a str>,
+    cargo: Option<&'a str>,
+    facts_folder: Option<&'a str>,
+}
+
 /// Builds the `(host, shown)` path-rewrite pairs applied to native build-script stdout (Rule 25).
-/// Laid dependency trees come first, then `OUT_DIR` and package, then on `Sysroot::LinuxHost`
-/// any host-specific C toolchain / sysroot / staged `clang.cfg` directories (longest first) so
-/// scripts echoing `CC`, `CXX`, `AR`, `LIBCLANG_PATH`, `CCC_OVERRIDE_OPTIONS`, or
-/// `BINDGEN_EXTRA_CLANG_ARGS` into `cargo:` directives emit stable host-independent paths.
+/// Laid dependency trees come first, then `OUT_DIR`, package, and ephemeral fact-shim paths
+/// (`RUSTC`/`CARGO`/fact folder), then on `Sysroot::LinuxHost` any host-specific C toolchain /
+/// sysroot / staged `clang.cfg` directories (longest first) so scripts echoing `RUSTC`, `CARGO`,
+/// `CC`, `CXX`, `AR`, `LIBCLANG_PATH`, `CCC_OVERRIDE_OPTIONS`, or `BINDGEN_EXTRA_CLANG_ARGS` into
+/// `cargo:` directives emit stable host-independent paths.
 fn build_stdout_pairs<'a>(
     shown: &[(&'a str, &'a str)],
     c: &CInputs<'a>,
     linux_cfg_dir: Option<&'a str>,
+    fact_paths: FactStdoutPaths<'a>,
     shown_out: &'a str,
     shown_package: &'a str,
     alloc: Alloc<'a>,
@@ -528,6 +541,24 @@ fn build_stdout_pairs<'a>(
     pairs.extend_from_slice(shown);
     pairs.push((c.out_dir, shown_out));
     pairs.push((c.package, shown_package));
+    // Rewrite specific shim executables (`<facts>/bin/rustc`, `<facts>/bin/cargo`, or staged
+    // pinned-rustc) BEFORE the shorter `facts_folder` prefix so `RUSTC`/`CARGO` echo back to
+    // their canonical keyed spellings (`blaze_build_script::env`: `"rustc"` / `"cargo"`).
+    if let Some(rustc) = fact_paths.rustc
+        && !rustc.is_empty()
+    {
+        pairs.push((rustc, "rustc"));
+    }
+    if let Some(cargo) = fact_paths.cargo
+        && !cargo.is_empty()
+    {
+        pairs.push((cargo, "cargo"));
+    }
+    if let Some(folder) = fact_paths.facts_folder
+        && !folder.is_empty()
+    {
+        pairs.push((folder, "/blaze/facts"));
+    }
     if c.sysroot_kind == Sysroot::LinuxHost {
         let mut host_pairs: AVec<'a, (&'a str, &'a str)> = Vec::new_in(alloc);
         if let Some(cfg_dir) = linux_cfg_dir
@@ -896,7 +927,7 @@ mod stored_tests {
                     raw.push_str(&format!("cargo:rustc-env={}={}\n", k.as_str(), v.as_str()));
                 }
             }
-            let pairs = super::build_stdout_pairs(&[], &c, Some(cfg_dir), "/out", "/package", alloc);
+            let pairs = super::build_stdout_pairs(&[], &c, Some(cfg_dir), super::FactStdoutPaths::default(), "/out", "/package", alloc);
             let mapped = map_paths(raw.as_bytes(), &pairs, alloc);
             std::string::String::from_utf8(mapped.as_slice().to_vec()).expect("utf8")
         };
@@ -960,6 +991,61 @@ mod stored_tests {
             std::fs::remove_file(&leaked_path).expect("cleanup leaked file");
         }
         _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Causal regression test (Rule 23 + Rule 25): scripts like `blaze-std/build.rs` that echo
+    /// `RUSTC` or `CARGO` into `cargo::rustc-env=` must produce identical, path-independent
+    /// directives across runs with different per-run ephemeral fact-shim keys (including confined
+    /// `certify_member_reads` runs) so certification succeeds with narrow `rerun-if-changed` reads
+    /// instead of falling back to hashing the whole workspace.
+    #[test]
+    fn build_stdout_pairs_normalizes_ephemeral_fact_shim_rustc_and_cargo_paths() {
+        use blaze_build_script::toolchain::{CInputs, Shelf, Sysroot, map_paths};
+
+        let alloc = blaze_own::testing::heap().alloc();
+        let script_root = crate::script_sandbox::ScriptRoot::member("crates/blaze-std").expect("member root");
+        let c = CInputs {
+            shelf: Shelf { dir: "/home/u/.blaze/toolchain/clang/abc", clang_major: "23" },
+            sysroot_kind: Sysroot::LinuxHost,
+            sysroot: "/usr",
+            sysroot_extra_reads: &[],
+            linux_clang_cfg: None,
+            out_dir: "/home/u/.blaze/native-work/check/out/run-1",
+            package: "/repo/crates/blaze-std",
+            seen: script_root.seen(),
+            macos_min: "14.0",
+        };
+        let render = |run_key: &str| {
+            let folder = format!("/home/u/.blaze/native-work/check/facts/{run_key}");
+            let rustc = format!("{folder}/bin/rustc");
+            let cargo = format!("{folder}/bin/cargo");
+            let raw = format!(
+                "cargo::rustc-env=BSTD_RUSTC={rustc}\ncargo::rustc-env=TOOL_CARGO={cargo}\ncargo::rustc-env=FACTS_DIR={folder}/log\ncargo::rerun-if-changed=build.rs\n"
+            );
+            let pairs = super::build_stdout_pairs(
+                &[],
+                &c,
+                None,
+                super::FactStdoutPaths {
+                    rustc: Some(rustc.as_str()),
+                    cargo: Some(cargo.as_str()),
+                    facts_folder: Some(folder.as_str()),
+                },
+                "/out",
+                "/workspace/crates/blaze-std",
+                alloc,
+            );
+            let mapped = map_paths(raw.as_bytes(), &pairs, alloc);
+            std::string::String::from_utf8(mapped.as_slice().to_vec()).expect("utf8")
+        };
+
+        let first_run = render("deadbeef-1001-1");
+        let cert_run = render("deadbeef-cert-1001-2");
+        assert_eq!(first_run, cert_run, "first run and confined certification run must emit byte-identical stdout");
+        assert_eq!(
+            first_run,
+            "cargo::rustc-env=BSTD_RUSTC=rustc\ncargo::rustc-env=TOOL_CARGO=cargo\ncargo::rustc-env=FACTS_DIR=/blaze/facts/log\ncargo::rerun-if-changed=build.rs\n"
+        );
     }
 
     /// Issue #723: macOS Seatbelt allows `/bin/bash`, `/bin/sh`, and `/bin/zsh` heredocs (`<<EOF`)
@@ -1843,8 +1929,14 @@ pub fn run_script<'a>(script: &NativeScript<'_>, alloc: Alloc<'a>) -> Result<Nat
     }
 
     // The laid trees first (brief N8): they are the most specific folders; then `OUT_DIR`, then
-    // the package, then on Linux any host-specific C toolchain / sysroot / `clang.cfg` roots.
-    let pairs = build_stdout_pairs(script.shown, c, linux_cfg_dir, shown_out, shown_package, alloc);
+    // the package, then ephemeral fact-shim paths (`RUSTC`/`CARGO`/facts folder), then on Linux
+    // any host-specific C toolchain / sysroot / `clang.cfg` roots.
+    let fact_paths = FactStdoutPaths {
+        rustc: shim_rustc.as_deref().or(fallback_pinned_rustc.as_deref()),
+        cargo: shim_cargo.as_deref(),
+        facts_folder,
+    };
+    let pairs = build_stdout_pairs(script.shown, c, linux_cfg_dir, fact_paths, shown_out, shown_package, alloc);
     let stdout = map_paths(&ran.stdout, &pairs, alloc);
     let output_limits = OutputLimits { line: script.limits.line as usize, output: script.limits.output as usize };
     let mut outputs = Outputs::read(&stdout, shown_out, output_limits, alloc).map_err(|e| NativeScriptError::Output { program: program(), why: format!("{e:?}") })?;
