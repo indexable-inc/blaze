@@ -31,25 +31,25 @@ Apple Silicon Macs, Windows & bare metal for shortest edit-to-result time & hard
 - **Architecture ([bottom.md](docs/plan/design/bottom.md)):** content-addressed item records written
   once, read in place (page cache only); stateless + expiry helper; forward wake (no dep graph);
   **JIT-first (0 stubs):** lazy JIT + `CodeRecord`s + PGO (`BPG1`); opt-in `std`; no migration.
-- **LLM-first (never CLI-only):** Typed APIs in **`blaze-repl`** & **`blaze-shell`** + ADTs,
-  relational/batch queries, `blaze-tab`/Parquet, `mcp`/`rpc` (0 SDKs). **Dual front ends/1 core:**
-  non-terminal + terminal (`cd`/`ls`/pipes/TUIs); never nerf LLM. Use `blaze
+- **LLM-first (not CLI-only):** Typed APIs in `blaze-repl`/`blaze-shell` + ADTs, relational/batch
+  queries, `blaze-tab`/Parquet, `mcp`/`rpc` (0 SDKs); dual non-terminal + terminal
+  (`cd`/`ls`/pipes/TUIs) front ends (1 core, never nerf LLM); use `blaze
   query`/`inspect`/`codemod`/`prof`.
 - **Scope, stack & FV:** `reth`/`tempo`/`blaze`; `check/build/run/test`; `#![no_std]` sans-IO `bstd`
   + `using alloc`; **not now:** `blaze watch`, Buck/Bazel, remote runs. `pins/toolchain`->core;
   `blaze`->rest (Tier 0 `reflect`/`inline for`/`soa`; Tier 1 Lean-4 AArch64 SFI `x26`/`x23`
   `pal::ix` (live-migratable, `.do` V1->V2); Tier 2 `hvbox`/KVM/WHPX `DeterministicSentry`). **FV:**
   99% types; 1% `requires/ensures` (`blaze-verify`/`Op::Assume`); 0.01% Lean4 checkers.
-- **Before work & responses:** **Sync `origin/main` first** (`git fetch origin main`, ff/branch;
-  never work on stale HEAD). **Root:** ONLY `invoke_subagent`/`send_message`; queue via `scripts
-  --bin tasks`/coordinator. **Subagents:** read `must_read_blaze` & `agents/LIVE_REALITY.md`; log
-  gaps (`agents/feature-requests.md`, `docs/philosophy.md`); docs: `docs/README.md`,
-  `.agents/skills/`. **>2m pre-mortem** (CI/release/build/deploy/bench): audit seams (callers,
-  wire/auth/flag/ver, pins, cache/timeouts). **Responses:** answer first; teach conversationally
-  (intuition/mental model before jargon; contrast "not X, actually Y" misconceptions; concrete
-  example -> first-principles why -> reusable rule; chunk 1 idea/turn, 1-2 line status updates,
-  offer deeper layers vs walls of text); HTML bars via `generative_ui` (`<agent-embed
-  src="file:///..."></agent-embed>`, inline CSS/`var(--*)`, no CDN/`path`/`height`).
+- **Before work & responses:** **Sync `origin/main` first** (fetch+ff/branch; no stale HEAD).
+  **Root:** ONLY `invoke_subagent`/`send_message`; queue via `scripts --bin tasks`. **Subagents:**
+  read `must_read_blaze` & `agents/LIVE_REALITY.md`; log gaps (`agents/feature-requests.md`,
+  `docs/philosophy.md`); `docs/README.md`, `.agents/skills/`. **>2m pre-mortem**
+  (CI/release/build/deploy/bench): audit callers, wire/auth/flags, pins, cache/timeouts.
+  **Responses:** answer first; plain English (rounded `~10m`/`~300k`; no raw run/worker IDs, SHAs,
+  PR lists, or `594.8s` unless asked); tag observed 100% facts `🦬` ONLY, estimates with `%` +
+  intervals (`80%`, `95% within X–Y`); teach conversationally (model->jargon; "not X, Y";
+  example->why->rule; 1 idea/turn, 1-2 line updates, offer depth); HTML via `generative_ui`
+  (`<agent-embed src="file:///..."></agent-embed>`, inline CSS/`var(--*)`, no CDN/`path`/`height`).
 
 ## Core Rules
 
@@ -87,7 +87,7 @@ The 37 rules below apply to every task; all 91 live in `.agents/skills/<skill>/S
 
 ### Evidence and debugging (skill `debugging`)
 - **17. ask-the-profile-first**: Explain a slow, rerun or grown build from its profile before guessing or measuring.
-- **61. claims-from-evidence**: Calibrate confidence to prior misses; falsify cheaply before long runs; quote measured proof.
+- **61. claims-from-evidence**: Tag ONLY observed/measured facts 🦬; estimates get % + intervals; calibrate to misses; falsify.
 
 ### Design and changing code (skill `changing-code`)
 - **24. whole-ports**: Subtraction-first (0 backcompat): absorb & delete shims/aliases/wrappers/scaffolding in 1 port.
