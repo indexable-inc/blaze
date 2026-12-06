@@ -21,12 +21,12 @@ use core::fmt;
 
 use blaze_code::record::{Held, Space, TrapKind};
 use blaze_lir::{
-    Block, BlockKind, BuildError, Flags, FloatCond, IntCond, LirSink, LirTables, LirTablesView,
-    Op, Sink, Ty, Value,
+    AtomicRmw, Block, BlockKind, BuildError, Flags, FloatCond, IntCond, LirSink, LirTables,
+    LirTablesView, Op, Sink, Ty, Value,
     func::{Conv, DataId, ParamKind, RefId, RefKind, SigId, SlotId, SlotKind, SlotRec},
 };
 use blaze_own::{Alloc, Vec};
-use blaze_tier::{CallClobbers, Emitted, Machine, Names, Outside, RegSet, TierError, TierName};
+use blaze_tier::{CallClobbers, Emitted, Machine, Names, Outside, TierError, TierName};
 
 use crate::pass::{BRK_DIV_OVERFLOW, BRK_DIV_ZERO, BRK_UNREACHABLE};
 
@@ -37,15 +37,19 @@ use super::mfunc::{
     mverify,
 };
 use super::misel::{
-    AbiLoc, AbiWalk, IncomingStackParam, RelroData, TargetTable, VerifyStage, align_up_u32,
-    bind_call_clobbers, bit_mask, build_emitted, emit_addr_base_off_raw, emit_addr_sp_off_raw,
-    emit_const_memcpy_inline_raw, emit_cset_raw, emit_direct_call_site_raw,
-    emit_got_load_addr_raw, emit_materialize_fp_const, emit_materialize_int_const,
-    emit_narrow_mask_raw, emit_ptr_add_const_raw, emit_relro_addr_raw, emit_scalar_add_sub_raw,
-    emit_scalar_bitop_raw, emit_scalar_fp_to_int_raw, emit_scalar_icmp_flags_raw,
-    emit_scalar_load_raw, emit_scalar_logical_raw, emit_scalar_minmax_raw, emit_scalar_mul_raw,
-    emit_scalar_neg_raw, emit_scalar_not_raw, emit_scalar_shift_const_raw,
-    emit_scalar_shift_var_raw, emit_scalar_store_raw, emit_sign_extend_raw, emit_sp_plus_off_raw,
+    AbiLoc, AbiWalk, INLINE_BULK_MAX, INLINE_MEMMOVE_MAX, IncomingStackParam, RelroData,
+    TargetTable, VerifyStage, align_up_u32, bind_call_clobbers, bit_mask, build_emitted,
+    emit_addr_base_off_raw, emit_addr_sp_off_raw, emit_atomic_load_raw, emit_atomic_rmw_raw,
+    emit_atomic_store_raw, emit_cmpxchg_raw, emit_const_memcpy_inline_raw,
+    emit_const_memmove_inline_raw, emit_const_memset_inline_raw, emit_cset_raw,
+    emit_direct_call_site_raw, emit_fence_raw, emit_got_load_addr_raw, emit_materialize_fp_const,
+    emit_materialize_int_const, emit_narrow_mask_raw, emit_ptr_add_const_raw, emit_relro_addr_raw,
+    emit_scalar_add_sub_raw, emit_scalar_bitop_raw, emit_scalar_fp_to_int_raw,
+    emit_scalar_icmp_flags_raw, emit_scalar_load_raw, emit_scalar_logical_raw,
+    emit_scalar_minmax_raw, emit_scalar_mul_raw, emit_scalar_neg_raw, emit_scalar_not_raw,
+    emit_scalar_overflow_raw, emit_scalar_rotate_const_raw, emit_scalar_rotate_var_raw,
+    emit_scalar_sat_arith_raw, emit_scalar_shift_const_raw, emit_scalar_shift_var_raw,
+    emit_scalar_store_raw, emit_sign_extend_raw, emit_sp_plus_off_raw, emit_tls_addr_raw,
     float_cond_to_mcond, insert_prologue_epilogue, int_bits, is_scalar_fp, is_scalar_int_or_ptr,
     is_supported_scalar, lookup_lir_call_clobbers, map_encode_err, map_mra_err, mem_size_for_ty,
     mverify_refusal, sign_extend_u64, swap_int_cond, vreg_class_for_ty,
@@ -54,7 +58,6 @@ use super::mra::{MRaOpts, MRaStats, allocate_mfunc_fast};
 
 const NONE_U32: u32 = u32::MAX;
 const MOST_SLOT_ALIGN: u8 = 12;
-const INLINE_BULK_MAX: u64 = 256;
 
 #[inline]
 fn to_idx(v: u32) -> usize {
@@ -992,6 +995,40 @@ impl<'a> DirectFastIselSink<'a> {
         }
     }
 
+    fn emit_c_bulk_call_direct(&mut self, name: &str, a0: Value, a1: Value, a2: Value) -> bool {
+        let target_id = match self.targets.intern_c_name(name) {
+            Ok(t) => t,
+            Err(e) => {
+                self.fail(DirectIselError::Tier(e));
+                return false;
+            }
+        };
+        let r0 = self.get_val(a0, true);
+        let r1 = self.get_val(a1, true);
+        let r2 = self.get_val(a2, true);
+        let pairs = [
+            (MReg::p(PReg::X0), r0),
+            (MReg::p(PReg::X1), r1),
+            (MReg::p(PReg::X2), r2),
+        ];
+        self.mfunc.push_parallel_copy(&pairs, MInstFlags::NONE);
+        self.has_calls = true;
+        emit_direct_call_site_raw(&mut self.mfunc, self.opts.call_mode, target_id, CallClobbers::C_ABI_ARM64);
+        true
+    }
+
+    fn alloc_pair_results(&mut self, val: Value, v0_cls: VRegClass, v1_cls: VRegClass) -> (VReg, VReg) {
+        let base = u32_of(self.call_ret_vregs.len()).unwrap_or(u32::MAX);
+        if let Some(slot) = self.vals.get_mut(val.index()) {
+            slot.call_ret_off = base;
+        }
+        let v0 = self.mfunc.alloc_vreg(v0_cls);
+        let v1 = self.mfunc.alloc_vreg(v1_cls);
+        self.call_ret_vregs.push(v0);
+        self.call_ret_vregs.push(v1);
+        (v0, v1)
+    }
+
     /// Patches symbolic `Op::SlotAddr` instructions once final `max_outgoing_args` is known.
     fn resolve_slot_fixups(&mut self) -> Result<u32, DirectIselError> {
         if self.slot_fixups.is_empty() {
@@ -1755,6 +1792,40 @@ impl<'a, A: Allocator + Clone> LirSink<A> for DirectFastIselSink<'a> {
                 }
             }
 
+            Op::Rotl | Op::Rotr => {
+                if !is_scalar_int_or_ptr(ty) {
+                    self.fail_unsupported(op, val, "non-scalar-64 rotate");
+                    return;
+                }
+                let a = Value(extra.first().copied().unwrap_or(0));
+                let b = Value(extra.get(1).copied().unwrap_or(0));
+                let bits = int_bits(ty);
+                if bits == 1 {
+                    let ar = self.get_val(a, false);
+                    self.bind_alias(val, ar, ty);
+                    return;
+                }
+                if let Some(c) = self.get_const_u64(b) {
+                    let raw_k = trunc_u32(c) & (bits - 1);
+                    let rotr_k = if op == Op::Rotr { raw_k } else { (bits - raw_k) & (bits - 1) };
+                    if rotr_k == 0 {
+                        let ar = self.get_val(a, false);
+                        self.bind_alias(val, ar, ty);
+                        return;
+                    }
+                    let ar = self.get_val(a, true);
+                    if let Some(dst) = self.alloc_res_vreg(val, ty) {
+                        emit_scalar_rotate_const_raw(&mut self.mfunc, dst, ar, rotr_k, bits);
+                    }
+                } else {
+                    let ar = self.get_val(a, true);
+                    let br = self.get_val(b, true);
+                    if let Some(dst) = self.alloc_res_vreg(val, ty) {
+                        emit_scalar_rotate_var_raw(&mut self.mfunc, dst, op, ar, br, bits);
+                    }
+                }
+            }
+
             Op::Clz | Op::Ctz | Op::Popcnt | Op::Bswap | Op::Bitrev => {
                 if !is_scalar_int_or_ptr(ty) {
                     self.fail_unsupported(op, val, "non-scalar-64 bitop");
@@ -1765,6 +1836,9 @@ impl<'a, A: Allocator + Clone> LirSink<A> for DirectFastIselSink<'a> {
                     let ar = self.get_val(Value(data), false);
                     self.bind_alias(val, ar, ty);
                     return;
+                }
+                if op == Op::Popcnt {
+                    self.uses_fp = true;
                 }
                 let ar = self.get_val(Value(data), true);
                 if let Some(dst) = self.alloc_res_vreg(val, ty) {
@@ -1796,7 +1870,91 @@ impl<'a, A: Allocator + Clone> LirSink<A> for DirectFastIselSink<'a> {
                 }
             }
 
-            Op::Fadd | Op::Fsub | Op::Fmul | Op::Fdiv | Op::Fneg | Op::Fabs | Op::Sqrt | Op::Fma | Op::Fmuladd => {
+            Op::UaddSat | Op::UsubSat | Op::SaddSat | Op::SsubSat => {
+                if !is_scalar_int_or_ptr(ty) {
+                    self.fail_unsupported(op, val, "non-scalar-64 saturating arith");
+                    return;
+                }
+                let a = Value(extra.first().copied().unwrap_or(0));
+                let b = Value(extra.get(1).copied().unwrap_or(0));
+                let bits = int_bits(ty);
+                let imm_ok = matches!(op, Op::UsubSat) || (op == Op::UaddSat && (bits == 32 || bits == 64));
+                let b_const = if imm_ok {
+                    self.get_const_u64(b)
+                        .filter(|&c| super::misel::encode_add_sub_imm12(c & bit_mask(bits)).is_some())
+                } else {
+                    None
+                };
+                let allow_zr = bits >= 32 || matches!(op, Op::UaddSat | Op::UsubSat);
+                let ar = self.get_val(a, b_const.is_none() && allow_zr);
+                let br = if b_const.is_some() { MReg::XZR } else { self.get_val(b, allow_zr) };
+                if let Some(dst) = self.alloc_res_vreg(val, ty) {
+                    emit_scalar_sat_arith_raw(
+                        &mut self.mfunc,
+                        &mut self.next_vflag,
+                        dst,
+                        op,
+                        ar,
+                        br,
+                        b_const,
+                        bits,
+                    );
+                }
+            }
+
+            Op::UaddOverflow
+            | Op::UsubOverflow
+            | Op::SaddOverflow
+            | Op::SsubOverflow
+            | Op::UmulOverflow
+            | Op::SmulOverflow => {
+                let a = Value(extra.first().copied().unwrap_or(0));
+                let b = Value(extra.get(1).copied().unwrap_or(0));
+                let op_ty = self.vals.get(a.index()).map_or(Ty::NONE, |e| e.ty);
+                if !is_scalar_int_or_ptr(op_ty) {
+                    self.fail_unsupported(op, val, "non-scalar-64 overflow arith");
+                    return;
+                }
+                let w = int_bits(op_ty);
+                let val_cls = if w == 64 { VRegClass::Gpr64 } else { VRegClass::Gpr32 };
+                let (val_v, flag_v) = self.alloc_pair_results(val, val_cls, VRegClass::Gpr32);
+                let imm_ok = matches!(op, Op::UsubOverflow) || (op == Op::UaddOverflow && (w == 32 || w == 64));
+                let b_imm12 = if imm_ok {
+                    self.get_const_u64(b)
+                        .and_then(|c| super::misel::encode_add_sub_imm12(c & bit_mask(w)))
+                } else {
+                    None
+                };
+                let needs_sext = matches!(op, Op::SaddOverflow | Op::SsubOverflow if w < 32)
+                    || matches!(op, Op::SmulOverflow if w <= 32);
+                let ar = self.get_val(a, b_imm12.is_none() && !needs_sext);
+                let br = if b_imm12.is_some() { MReg::XZR } else { self.get_val(b, !needs_sext) };
+                emit_scalar_overflow_raw(
+                    &mut self.mfunc,
+                    &mut self.next_vflag,
+                    val_v,
+                    flag_v,
+                    op,
+                    ar,
+                    br,
+                    b_imm12,
+                    w,
+                );
+            }
+
+            Op::Fadd
+            | Op::Fsub
+            | Op::Fmul
+            | Op::Fdiv
+            | Op::FminNum
+            | Op::FmaxNum
+            | Op::Fminimum
+            | Op::Fmaximum
+            | Op::Fneg
+            | Op::Fabs
+            | Op::Sqrt
+            | Op::Fma
+            | Op::Fmuladd => {
                 if !is_scalar_fp(ty) {
                     self.fail_unsupported(op, val, "non-f32/f64 float op");
                     return;
@@ -1835,7 +1993,11 @@ impl<'a, A: Allocator + Clone> LirSink<A> for DirectFastIselSink<'a> {
                             Op::Fadd => FpAluOp::Add,
                             Op::Fsub => FpAluOp::Sub,
                             Op::Fmul => FpAluOp::Mul,
-                            _ => FpAluOp::Div,
+                            Op::Fdiv => FpAluOp::Div,
+                            Op::FminNum => FpAluOp::FminNm,
+                            Op::FmaxNum => FpAluOp::FmaxNm,
+                            Op::Fminimum => FpAluOp::Fmin,
+                            _ => FpAluOp::Fmax,
                         };
                         self.mfunc.push_inst(
                             MOp::FpAlu { op: fp_op, dst: MReg::V(dst), rn, rm: Some(rm), ra: None, double },
@@ -2182,24 +2344,218 @@ impl<'a, A: Allocator + Clone> LirSink<A> for DirectFastIselSink<'a> {
                 emit_scalar_store_raw(&mut self.mfunc, vr, addr, val_ty, flags.contains(Flags::VOLATILE));
             }
 
-            Op::Memcpy => {
+            Op::Memcpy | Op::Memmove | Op::Memset => {
                 let dst_v = Value(extra.first().copied().unwrap_or(0));
                 let src_v = Value(extra.get(1).copied().unwrap_or(0));
                 let len_v = Value(extra.get(2).copied().unwrap_or(0));
                 let const_len = self.get_const_u64(len_v);
-                if flags.contains(Flags::VOLATILE) || !const_len.is_some_and(|n| n <= INLINE_BULK_MAX) {
-                    self.fail_unsupported(op, val, "non-inline or volatile memcpy");
+                if const_len == Some(0) {
                     return;
                 }
-                if let Some(n) = const_len
-                    && n > 0
-                {
-                    let dst_r = self.get_val(dst_v, false);
-                    let src_r = self.get_val(src_v, false);
-                    if n >= 16 {
-                        self.uses_fp = true;
+                let is_vol = flags.contains(Flags::VOLATILE);
+                match op {
+                    Op::Memcpy => {
+                        if !is_vol
+                            && let Some(n) = const_len
+                            && n <= INLINE_BULK_MAX
+                        {
+                            let dst_r = self.get_val(dst_v, false);
+                            let src_r = self.get_val(src_v, false);
+                            if n >= 16 {
+                                self.uses_fp = true;
+                            }
+                            emit_const_memcpy_inline_raw(&mut self.mfunc, dst_r, src_r, n);
+                        } else {
+                            self.emit_c_bulk_call_direct("memcpy", dst_v, src_v, len_v);
+                        }
                     }
-                    emit_const_memcpy_inline_raw(&mut self.mfunc, dst_r, src_r, n);
+                    Op::Memmove => {
+                        if !is_vol
+                            && let Some(n) = const_len
+                            && n <= INLINE_MEMMOVE_MAX
+                        {
+                            let dst_r = self.get_val(dst_v, false);
+                            let src_r = self.get_val(src_v, false);
+                            if n >= 16 {
+                                self.uses_fp = true;
+                            }
+                            emit_const_memmove_inline_raw(&mut self.mfunc, dst_r, src_r, n);
+                        } else {
+                            self.emit_c_bulk_call_direct("memmove", dst_v, src_v, len_v);
+                        }
+                    }
+                    _ => {
+                        if !is_vol
+                            && let Some(n) = const_len
+                            && n <= INLINE_BULK_MAX
+                        {
+                            let dst_r = self.get_val(dst_v, false);
+                            let byte_const = self.get_const_u64(src_v);
+                            let byte_reg = if byte_const.is_some() {
+                                MReg::XZR
+                            } else {
+                                self.get_val(src_v, true)
+                            };
+                            if n >= 16 {
+                                self.uses_fp = true;
+                            }
+                            emit_const_memset_inline_raw(&mut self.mfunc, dst_r, byte_reg, byte_const, n);
+                        } else {
+                            self.emit_c_bulk_call_direct("memset", dst_v, src_v, len_v);
+                        }
+                    }
+                }
+            }
+
+            Op::Memcmp => {
+                let a_v = Value(extra.first().copied().unwrap_or(0));
+                let b_v = Value(extra.get(1).copied().unwrap_or(0));
+                let len_v = Value(extra.get(2).copied().unwrap_or(0));
+                let Some(dst) = self.alloc_res_vreg(val, ty) else {
+                    self.fail_unsupported(op, val, "unsupported memcmp return type");
+                    return;
+                };
+                if self.get_const_u64(len_v) == Some(0) {
+                    self.mfunc.push_inst(
+                        MOp::MovImm { dst: MReg::V(dst), imm: 0, wide: false },
+                        MInstFlags::NONE,
+                    );
+                } else if self.emit_c_bulk_call_direct("memcmp", a_v, b_v, len_v) {
+                    self.mfunc.push_inst(
+                        MOp::Mov { dst: MReg::V(dst), src: MReg::p(PReg::X0), wide: false },
+                        MInstFlags::NONE,
+                    );
+                }
+            }
+
+            Op::AtomicLoad => {
+                if !is_scalar_int_or_ptr(ty) {
+                    self.fail_unsupported(op, val, "non-scalar-64 atomic_load");
+                    return;
+                }
+                let Some(size) = mem_size_for_ty(ty) else {
+                    self.fail_unsupported(op, val, "unsupported atomic_load size");
+                    return;
+                };
+                let ptr_r = self.get_val(Value(data), false);
+                if let Some(dst) = self.alloc_res_vreg(val, ty) {
+                    emit_atomic_load_raw(&mut self.mfunc, dst, ptr_r, size, flags);
+                }
+            }
+
+            Op::AtomicStore => {
+                let v = Value(extra.first().copied().unwrap_or(0));
+                let ptr = Value(extra.get(1).copied().unwrap_or(0));
+                let val_ty = self.vals.get(v.index()).map_or(Ty::NONE, |e| e.ty);
+                if !is_scalar_int_or_ptr(val_ty) {
+                    self.fail_unsupported(op, val, "non-scalar-64 atomic_store");
+                    return;
+                }
+                let Some(size) = mem_size_for_ty(val_ty) else {
+                    self.fail_unsupported(op, val, "unsupported atomic_store size");
+                    return;
+                };
+                let val_r = self.get_val(v, true);
+                let ptr_r = self.get_val(ptr, false);
+                emit_atomic_store_raw(&mut self.mfunc, val_r, ptr_r, size, flags);
+            }
+
+            Op::AtomicRmw => {
+                if !is_scalar_int_or_ptr(ty) {
+                    self.fail_unsupported(op, val, "non-scalar-64 atomic_rmw");
+                    return;
+                }
+                let Some(size) = mem_size_for_ty(ty) else {
+                    self.fail_unsupported(op, val, "unsupported atomic_rmw size");
+                    return;
+                };
+                let Some(kind) = AtomicRmw::from_word(extra.first().copied().unwrap_or(0)) else {
+                    self.fail_unsupported(op, val, "invalid atomic_rmw kind");
+                    return;
+                };
+                let ptr = Value(extra.get(1).copied().unwrap_or(0));
+                let v = Value(extra.get(2).copied().unwrap_or(0));
+                let ptr_r = self.get_val(ptr, false);
+                let val_r = self.get_val(v, true);
+                let has_lse = (self.opts.machine.features & Machine::LSE) != 0;
+                if let Some(dst) = self.alloc_res_vreg(val, ty) {
+                    emit_atomic_rmw_raw(
+                        &mut self.mfunc,
+                        &mut self.cur_mblk,
+                        &mut self.next_vflag,
+                        |mf| mf.new_block(false),
+                        dst,
+                        kind,
+                        ptr_r,
+                        val_r,
+                        size,
+                        int_bits(ty),
+                        flags,
+                        has_lse,
+                    );
+                }
+            }
+
+            Op::Cmpxchg => {
+                let ptr = Value(extra.first().copied().unwrap_or(0));
+                let exp = Value(extra.get(1).copied().unwrap_or(0));
+                let new_v = Value(extra.get(2).copied().unwrap_or(0));
+                let val_ty = self.vals.get(exp.index()).map_or(Ty::NONE, |e| e.ty);
+                if !is_scalar_int_or_ptr(val_ty) {
+                    self.fail_unsupported(op, val, "non-scalar-64 cmpxchg");
+                    return;
+                }
+                let Some(size) = mem_size_for_ty(val_ty) else {
+                    self.fail_unsupported(op, val, "unsupported cmpxchg size");
+                    return;
+                };
+                let vbits = int_bits(val_ty);
+                let old_cls = if vbits == 64 { VRegClass::Gpr64 } else { VRegClass::Gpr32 };
+                let (old_v, ok_v) = self.alloc_pair_results(val, old_cls, VRegClass::Gpr32);
+                let ptr_r = self.get_val(ptr, false);
+                let exp_raw = self.get_val(exp, true);
+                let new_r = self.get_val(new_v, true);
+                let has_lse = (self.opts.machine.features & Machine::LSE) != 0;
+                emit_cmpxchg_raw(
+                    &mut self.mfunc,
+                    &mut self.cur_mblk,
+                    &mut self.next_vflag,
+                    |mf| mf.new_block(false),
+                    old_v,
+                    ok_v,
+                    ptr_r,
+                    exp_raw,
+                    new_r,
+                    size,
+                    vbits,
+                    flags,
+                    has_lse,
+                );
+            }
+
+            Op::Fence => {
+                emit_fence_raw(&mut self.mfunc, flags);
+            }
+
+            Op::TlsAddr => {
+                let ref_rec = tables.reference(RefId(data));
+                let Some(res_v) = self.alloc_res_vreg(val, Ty::PTR) else {
+                    return;
+                };
+                self.has_calls = true;
+                if let Err(e) = emit_tls_addr_raw(
+                    &mut self.mfunc,
+                    &mut self.cur_mblk,
+                    &mut self.next_vflag,
+                    |mf, _| mf.new_block(false),
+                    &mut self.targets,
+                    self.names,
+                    self.opts.machine.os,
+                    val.index(),
+                    ref_rec.place,
+                    res_v,
+                ) {
+                    self.fail(DirectIselError::Tier(e));
                 }
             }
 
@@ -2629,6 +2985,9 @@ mod tests {
         fn name(&self, of: Outside) -> Option<Named<'_>> {
             match of {
                 Outside::Func(0) => Some(Named::C("helper_add")),
+                Outside::TlsDesc => Some(Named::Symbol(blaze_code::record::Symbol([0x10; 32]))),
+                Outside::Tls(0) => Some(Named::Symbol(blaze_code::record::Symbol([0x11; 32]))),
+                Outside::TlsGetter => Some(Named::Symbol(blaze_code::record::Symbol([0x12; 32]))),
                 _ => None,
             }
         }
@@ -2639,6 +2998,7 @@ mod tests {
     }
 
     const MAC_A64: Machine = Machine { arch: Arch::Arm64, os: Os::MacOs, features: 0 };
+    const MAC_A64_LSE: Machine = Machine { arch: Arch::Arm64, os: Os::MacOs, features: Machine::LSE };
 
     /// Exact allocation-counting wrapper over `Alloc<'a>` for Rule 23 causal allocation proofs.
     #[derive(Clone, Copy)]
@@ -2881,17 +3241,26 @@ mod tests {
         (emitted, lir_ops)
     }
 
-    fn compile_via_direct_sink<'a>(
+    fn compile_via_direct_sink_with_machine<'a>(
+        machine: Machine,
+        call_mode: CallMode,
         build_fn: impl FnOnce(&mut Builder<Alloc<'a>, DirectFastIselSink<'a>>),
         alloc: Alloc<'a>,
     ) -> DirectIselOut<'a> {
-        let mut opts = DirectIselOpts::new(MAC_A64, CallMode::DirectBl);
-        opts.verify_intermediate = false;
+        let mut opts = DirectIselOpts::new(machine, call_mode);
+        opts.verify_intermediate = true;
         let sink = DirectFastIselSink::new(&TestNames, opts, alloc);
         let mut b = Builder::<Alloc<'a>, DirectFastIselSink<'a>>::with_sink(64, alloc, sink);
         build_fn(&mut b);
         let res: Result<DirectIselOut<'a>, DirectIselError> = b.finish_sink().expect("builder valid");
         res.expect("direct isel succeeded")
+    }
+
+    fn compile_via_direct_sink<'a>(
+        build_fn: impl FnOnce(&mut Builder<Alloc<'a>, DirectFastIselSink<'a>>),
+        alloc: Alloc<'a>,
+    ) -> DirectIselOut<'a> {
+        compile_via_direct_sink_with_machine(MAC_A64, CallMode::DirectBl, build_fn, alloc)
     }
 
     #[test]
@@ -3013,18 +3382,390 @@ mod tests {
         let entry = b.create_block(BlockKind::Normal);
         b.begin(entry);
         let ptr = b.param(Ty::PTR);
-        let loaded = b.atomic_load(
-            Ty::I64,
-            Flags::NONE.with_ordering(blaze_lir::Ordering::Acquire),
-            ptr,
-            MemAttrs::aligned(3),
-        );
-        b.ret(&[loaded]);
+        let loaded = b.load(Ty::I128, Flags::NONE, ptr, 0, MemAttrs::aligned(4));
+        let narrow = b.convert(Op::Trunc, Flags::NONE, Ty::I64, loaded);
+        b.ret(&[narrow]);
         let res = b.finish_sink().expect("builder structure ok");
         assert!(
-            matches!(res, Err(DirectIselError::UnsupportedOp { op: Op::AtomicLoad, .. })),
-            "expected typed UnsupportedOp for AtomicLoad"
+            matches!(res, Err(DirectIselError::UnsupportedOp { op: Op::Load, .. })),
+            "expected typed UnsupportedOp for non-scalar i128 Load"
         );
+    }
+
+    #[test]
+    fn direct_isel_bulk_memmove_memset_memcpy_memcmp_native_arm64_equivalence() {
+        let alloc = heap().alloc();
+
+        // 1. Overlap-safe inline `Memmove` (len = 37: 2x Q128 + W32 + B8).
+        fn emit_inline_memmove<A: Allocator + Clone, S: Sink<A>>(b: &mut Builder<A, S>) {
+            let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::PTR), Param::of(Ty::PTR)], &[]);
+            b.set_signature(sig);
+            let entry = b.create_block(BlockKind::Normal);
+            b.begin(entry);
+            let dst = b.param(Ty::PTR);
+            let src = b.param(Ty::PTR);
+            let len = b.iconst(Ty::I64, 37);
+            b.bulk(Op::Memmove, Flags::NONE, dst, src, len, MemAttrs::aligned(0));
+            b.ret(&[]);
+        }
+
+        // 2. Inline `Memset` covering zero, const non-zero, and dynamic byte across Q128+GPR tails.
+        fn emit_inline_memset<A: Allocator + Clone, S: Sink<A>>(b: &mut Builder<A, S>) {
+            let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::PTR), Param::of(Ty::I8)], &[]);
+            b.set_signature(sig);
+            let entry = b.create_block(BlockKind::Normal);
+            b.begin(entry);
+            let buf = b.param(Ty::PTR);
+            let dyn_byte = b.param(Ty::I8);
+            let k0 = b.iconst(Ty::I8, 0);
+            let k5a = b.iconst(Ty::I8, 0x5a);
+            let len21 = b.iconst(Ty::I64, 21);
+            let len19 = b.iconst(Ty::I64, 19);
+            let len17 = b.iconst(Ty::I64, 17);
+            let off21 = b.iconst(Ty::I64, 21);
+            let off40 = b.iconst(Ty::I64, 40);
+            let p1 = b.ptr_add(Flags::NONE, buf, off21);
+            let p2 = b.ptr_add(Flags::NONE, buf, off40);
+            b.bulk(Op::Memset, Flags::NONE, buf, k0, len21, MemAttrs::aligned(0));
+            b.bulk(Op::Memset, Flags::NONE, p1, k5a, len19, MemAttrs::aligned(0));
+            b.bulk(Op::Memset, Flags::NONE, p2, dyn_byte, len17, MemAttrs::aligned(0));
+            b.ret(&[]);
+        }
+
+        // 3. Dynamic/large `Memcpy` + `Memmove` + `Memset` + `Memcmp` lowering to C runtime calls.
+        fn emit_dynamic_bulk_calls<A: Allocator + Clone, S: Sink<A>>(b: &mut Builder<A, S>) {
+            let sig = b.sig(
+                Conv::C,
+                Variadic::No,
+                &[Param::of(Ty::PTR), Param::of(Ty::PTR), Param::of(Ty::I64), Param::of(Ty::I8)],
+                &[Param::of(Ty::I32)],
+            );
+            b.set_signature(sig);
+            let entry = b.create_block(BlockKind::Normal);
+            b.begin(entry);
+            let dst = b.param(Ty::PTR);
+            let src = b.param(Ty::PTR);
+            let len = b.param(Ty::I64);
+            let byte = b.param(Ty::I8);
+            b.bulk(Op::Memcpy, Flags::NONE, dst, src, len, MemAttrs::aligned(0));
+            b.bulk(Op::Memmove, Flags::NONE, dst, src, len, MemAttrs::aligned(0));
+            b.bulk(Op::Memset, Flags::NONE, dst, byte, len, MemAttrs::aligned(0));
+            let cmp = b.memcmp(dst, src, len, MemAttrs::aligned(0));
+            b.ret(&[cmp]);
+        }
+
+        let (ref_mm, _) = compile_via_func_sink(emit_inline_memmove, alloc);
+        let dir_mm = compile_via_direct_sink(emit_inline_memmove, alloc);
+        assert_eq!(dir_mm.stats.lir_op_allocs, 0);
+        assert!(dir_mm.emitted.targets.is_empty(), "37B memmove must be inline with zero C calls");
+
+        let (ref_ms, _) = compile_via_func_sink(emit_inline_memset, alloc);
+        let dir_ms = compile_via_direct_sink(emit_inline_memset, alloc);
+        assert_eq!(dir_ms.stats.lir_op_allocs, 0);
+        assert!(dir_ms.emitted.targets.is_empty(), "small memsets must be inline with zero C calls");
+
+        let dir_dyn = compile_via_direct_sink_with_machine(
+            MAC_A64,
+            CallMode::GotSlot,
+            emit_dynamic_bulk_calls,
+            alloc,
+        );
+        assert_eq!(dir_dyn.stats.lir_op_allocs, 0);
+        assert_eq!(dir_dyn.emitted.targets.len(), 4, "must reference memcpy, memmove, memset, memcmp");
+
+        #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+        #[expect(unsafe_code, reason = "native ARM64 JIT verification of inline memmove & memset")]
+        unsafe {
+            let e_ref_mm = blaze_launch_rt::exec::Executable::new(&ref_mm.code, 0).expect("map ref mm");
+            let e_dir_mm = blaze_launch_rt::exec::Executable::new(&dir_mm.emitted.code, 0).expect("map dir mm");
+            let f_ref: extern "C" fn(*mut u8, *const u8) = e_ref_mm.as_fn();
+            let f_dir: extern "C" fn(*mut u8, *const u8) = e_dir_mm.as_fn();
+
+            // Forward overlap (`dst = buf + 5`, `src = buf`) AND backward overlap (`dst = buf`, `src = buf + 5`).
+            for &(dst_off, src_off) in &[(5usize, 0usize), (0, 5), (16, 1), (1, 16)] {
+                let mut ref_buf = [0u8; 64];
+                let mut dir_buf = [0u8; 64];
+                for i in 0..64 {
+                    ref_buf[i] = (i as u8).wrapping_mul(7).wrapping_add(3);
+                    dir_buf[i] = ref_buf[i];
+                }
+                f_ref(ref_buf.as_mut_ptr().add(dst_off), ref_buf.as_ptr().add(src_off));
+                f_dir(dir_buf.as_mut_ptr().add(dst_off), dir_buf.as_ptr().add(src_off));
+                assert_eq!(dir_buf, ref_buf, "inline memmove overlap ({dst_off}, {src_off}) mismatch");
+            }
+
+            let e_ref_ms = blaze_launch_rt::exec::Executable::new(&ref_ms.code, 0).expect("map ref ms");
+            let e_dir_ms = blaze_launch_rt::exec::Executable::new(&dir_ms.emitted.code, 0).expect("map dir ms");
+            let g_ref: extern "C" fn(*mut u8, u8) = e_ref_ms.as_fn();
+            let g_dir: extern "C" fn(*mut u8, u8) = e_dir_ms.as_fn();
+            for &bval in &[0u8, 1, 0xab, 0xff] {
+                let mut ref_buf = [0xeeu8; 64];
+                let mut dir_buf = [0xeeu8; 64];
+                g_ref(ref_buf.as_mut_ptr(), bval);
+                g_dir(dir_buf.as_mut_ptr(), bval);
+                assert_eq!(dir_buf, ref_buf, "inline memset mismatch for byte={bval:#x}");
+            }
+        }
+    }
+
+    #[test]
+    fn direct_isel_overflow_sat_rotate_and_float_minmax_native_arm64_equivalence() {
+        let alloc = heap().alloc();
+
+        // 1. Overflow ops (`Uadd`, `Usub`, `Sadd`, `Ssub`, `Umul`, `Smul`) across I8/I32/I64 + Project(0/1).
+        fn emit_overflow_mix<A: Allocator + Clone, S: Sink<A>>(b: &mut Builder<A, S>) {
+            let sig = b.sig(
+                Conv::C,
+                Variadic::No,
+                &[Param::of(Ty::I64), Param::of(Ty::I64)],
+                &[Param::of(Ty::I64)],
+            );
+            b.set_signature(sig);
+            let entry = b.create_block(BlockKind::Normal);
+            b.begin(entry);
+            let x = b.param(Ty::I64);
+            let y = b.param(Ty::I64);
+            let mut acc = b.iconst(Ty::I64, 0);
+            for op in [
+                Op::UaddOverflow,
+                Op::UsubOverflow,
+                Op::SaddOverflow,
+                Op::SsubOverflow,
+                Op::UmulOverflow,
+                Op::SmulOverflow,
+            ] {
+                let p64 = b.overflow(op, x, y);
+                let v64 = b.project(p64, 0);
+                let f64_flag = b.project(p64, 1);
+                let f64_ext = b.convert(Op::Zext, Flags::NONE, Ty::I64, f64_flag);
+                let k7 = b.iconst(Ty::I64, 7);
+                let shifted64 = b.binary(Op::Shl, Flags::NONE, f64_ext, k7);
+                let mix64 = b.binary(Op::Xor, Flags::NONE, v64, shifted64);
+                acc = b.binary(Op::Add, Flags::NONE, acc, mix64);
+
+                let x32 = b.convert(Op::Trunc, Flags::NONE, Ty::I32, x);
+                let y32 = b.convert(Op::Trunc, Flags::NONE, Ty::I32, y);
+                let p32 = b.overflow(op, x32, y32);
+                let p32_v = b.project(p32, 0);
+                let p32_f = b.project(p32, 1);
+                let v32 = b.convert(Op::Zext, Flags::NONE, Ty::I64, p32_v);
+                let f32_ext = b.convert(Op::Zext, Flags::NONE, Ty::I64, p32_f);
+                let mix32 = b.binary(Op::Add, Flags::NONE, v32, f32_ext);
+                acc = b.binary(Op::Xor, Flags::NONE, acc, mix32);
+
+                let x8 = b.convert(Op::Trunc, Flags::NONE, Ty::I8, x);
+                let y8 = b.convert(Op::Trunc, Flags::NONE, Ty::I8, y);
+                let p8 = b.overflow(op, x8, y8);
+                let p8_v = b.project(p8, 0);
+                let p8_f = b.project(p8, 1);
+                let v8 = b.convert(Op::Zext, Flags::NONE, Ty::I64, p8_v);
+                let f8_ext = b.convert(Op::Zext, Flags::NONE, Ty::I64, p8_f);
+                let mix8 = b.binary(Op::Add, Flags::NONE, v8, f8_ext);
+                acc = b.binary(Op::Add, Flags::NONE, acc, mix8);
+            }
+            b.ret(&[acc]);
+        }
+
+        // 2. Saturating arith (`UaddSat`, `UsubSat`, `SaddSat`, `SsubSat`) + `Rotl`/`Rotr` (const & var).
+        fn emit_sat_rot_mix<A: Allocator + Clone, S: Sink<A>>(b: &mut Builder<A, S>) {
+            let sig = b.sig(
+                Conv::C,
+                Variadic::No,
+                &[Param::of(Ty::I64), Param::of(Ty::I64), Param::of(Ty::I64)],
+                &[Param::of(Ty::I64)],
+            );
+            b.set_signature(sig);
+            let entry = b.create_block(BlockKind::Normal);
+            b.begin(entry);
+            let x = b.param(Ty::I64);
+            let y = b.param(Ty::I64);
+            let r = b.param(Ty::I64);
+            let k13 = b.iconst(Ty::I64, 13);
+            let k5 = b.iconst(Ty::I8, 5);
+            let mut acc = b.binary(Op::Rotl, Flags::NONE, x, k13);
+            let rr = b.binary(Op::Rotr, Flags::NONE, y, r);
+            acc = b.binary(Op::Xor, Flags::NONE, acc, rr);
+            let x8 = b.convert(Op::Trunc, Flags::NONE, Ty::I8, x);
+            let y8 = b.convert(Op::Trunc, Flags::NONE, Ty::I8, y);
+            let r8 = b.convert(Op::Trunc, Flags::NONE, Ty::I8, r);
+            let rot8c_raw = b.binary(Op::Rotr, Flags::NONE, x8, k5);
+            let rot8c = b.convert(Op::Zext, Flags::NONE, Ty::I64, rot8c_raw);
+            let rot8v_raw = b.binary(Op::Rotl, Flags::NONE, y8, r8);
+            let rot8v = b.convert(Op::Zext, Flags::NONE, Ty::I64, rot8v_raw);
+            let rot8_xor = b.binary(Op::Xor, Flags::NONE, rot8c, rot8v);
+            acc = b.binary(Op::Add, Flags::NONE, acc, rot8_xor);
+            for op in [Op::UaddSat, Op::UsubSat, Op::SaddSat, Op::SsubSat] {
+                let s64 = b.binary(op, Flags::NONE, x, y);
+                let s8_raw = b.binary(op, Flags::NONE, x8, y8);
+                let s8 = b.convert(Op::Zext, Flags::NONE, Ty::I64, s8_raw);
+                let s_xor = b.binary(Op::Xor, Flags::NONE, s64, s8);
+                acc = b.binary(Op::Add, Flags::NONE, acc, s_xor);
+            }
+            b.ret(&[acc]);
+        }
+
+        // 3. `FminNum`/`FmaxNum`/`Fminimum`/`Fmaximum` on `F64`.
+        fn emit_fp_minmax<A: Allocator + Clone, S: Sink<A>>(b: &mut Builder<A, S>) {
+            let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::F64), Param::of(Ty::F64)], &[Param::of(Ty::F64)]);
+            b.set_signature(sig);
+            let entry = b.create_block(BlockKind::Normal);
+            b.begin(entry);
+            let x = b.param(Ty::F64);
+            let y = b.param(Ty::F64);
+            let a = b.binary(Op::FminNum, Flags::NONE, x, y);
+            let c = b.binary(Op::FmaxNum, Flags::NONE, x, y);
+            let d = b.binary(Op::Fminimum, Flags::NONE, a, y);
+            let e = b.binary(Op::Fmaximum, Flags::NONE, c, x);
+            let res = b.binary(Op::Fadd, Flags::NONE, d, e);
+            b.ret(&[res]);
+        }
+
+        let (ref_ovf, _) = compile_via_func_sink(emit_overflow_mix, alloc);
+        let dir_ovf = compile_via_direct_sink(emit_overflow_mix, alloc);
+        let (ref_sr, _) = compile_via_func_sink(emit_sat_rot_mix, alloc);
+        let dir_sr = compile_via_direct_sink(emit_sat_rot_mix, alloc);
+        let (ref_fm, _) = compile_via_func_sink(emit_fp_minmax, alloc);
+        let dir_fm = compile_via_direct_sink(emit_fp_minmax, alloc);
+
+        #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+        #[expect(unsafe_code, reason = "native ARM64 JIT verification of overflow, sat, rotate, float minmax")]
+        unsafe {
+            let e_ref = blaze_launch_rt::exec::Executable::new(&ref_ovf.code, 0).expect("map ref ovf");
+            let e_dir = blaze_launch_rt::exec::Executable::new(&dir_ovf.emitted.code, 0).expect("map dir ovf");
+            let f_ref: extern "C" fn(u64, u64) -> u64 = e_ref.as_fn();
+            let f_dir: extern "C" fn(u64, u64) -> u64 = e_dir.as_fn();
+            let vals = [0u64, 1, 127, 128, 255, i32::MAX as u64, u32::MAX as u64, i64::MAX as u64, i64::MIN as u64, u64::MAX];
+            for &x in &vals {
+                for &y in &vals {
+                    assert_eq!(f_dir(x, y), f_ref(x, y), "overflow mismatch for ({x:#x}, {y:#x})");
+                }
+            }
+
+            let e_ref = blaze_launch_rt::exec::Executable::new(&ref_sr.code, 0).expect("map ref sr");
+            let e_dir = blaze_launch_rt::exec::Executable::new(&dir_sr.emitted.code, 0).expect("map dir sr");
+            let g_ref: extern "C" fn(u64, u64, u64) -> u64 = e_ref.as_fn();
+            let g_dir: extern "C" fn(u64, u64, u64) -> u64 = e_dir.as_fn();
+            for &(x, y, r) in &[
+                (0u64, 0u64, 0u64),
+                (u64::MAX, 1, 7),
+                (i64::MIN as u64, 1, 19),
+                (0x1234_5678_9abc_def0, 0xfedc_ba98_7654_3210, 63),
+                (200, 100, 3),
+            ] {
+                assert_eq!(g_dir(x, y, r), g_ref(x, y, r), "sat/rot mismatch for ({x:#x}, {y:#x}, {r})");
+            }
+
+            let e_ref = blaze_launch_rt::exec::Executable::new(&ref_fm.code, 0).expect("map ref fm");
+            let e_dir = blaze_launch_rt::exec::Executable::new(&dir_fm.emitted.code, 0).expect("map dir fm");
+            let h_ref: extern "C" fn(f64, f64) -> f64 = e_ref.as_fn();
+            let h_dir: extern "C" fn(f64, f64) -> f64 = e_dir.as_fn();
+            for &(x, y) in &[(1.5, -2.5), (0.0, -0.0), (f64::NAN, 3.0), (f64::INFINITY, -1.0)] {
+                assert_eq!(h_dir(x, y).to_bits(), h_ref(x, y).to_bits(), "fp minmax mismatch for ({x}, {y})");
+            }
+        }
+    }
+
+    #[test]
+    fn direct_isel_atomics_fence_and_tls_native_arm64_equivalence() {
+        let alloc = heap().alloc();
+
+        fn emit_atomic_suite<A: Allocator + Clone, S: Sink<A>>(b: &mut Builder<A, S>) {
+            let sig = b.sig(
+                Conv::C,
+                Variadic::No,
+                &[Param::of(Ty::PTR), Param::of(Ty::I64)],
+                &[Param::of(Ty::I64)],
+            );
+            b.set_signature(sig);
+            let entry = b.create_block(BlockKind::Normal);
+            b.begin(entry);
+            let ptr = b.param(Ty::PTR);
+            let init = b.param(Ty::I64);
+            let acq = Flags::NONE.with_ordering(blaze_lir::Ordering::Acquire);
+            let rel = Flags::NONE.with_ordering(blaze_lir::Ordering::Release);
+            let seq = Flags::NONE.with_ordering(blaze_lir::Ordering::SeqCst);
+            let cas_f = seq.with_failure(blaze_lir::Ordering::Acquire);
+
+            b.atomic_store(rel, init, ptr, MemAttrs::aligned(3));
+            b.fence(seq);
+            b.fence(Flags::SINGLE_THREAD.with_ordering(blaze_lir::Ordering::Acquire));
+            let v0 = b.atomic_load(Ty::I64, acq, ptr, MemAttrs::aligned(3));
+            let k10 = b.iconst(Ty::I64, 10);
+            let old_add = b.atomic_rmw(blaze_lir::AtomicRmw::Add, seq, ptr, k10, MemAttrs::aligned(3));
+            let k3 = b.iconst(Ty::I64, 3);
+            let old_xor = b.atomic_rmw(blaze_lir::AtomicRmw::Xor, seq, ptr, k3, MemAttrs::aligned(3));
+            let k_nand = b.iconst(Ty::I64, 0xff);
+            let old_nand = b.atomic_rmw(blaze_lir::AtomicRmw::Nand, seq, ptr, k_nand, MemAttrs::aligned(3));
+            let cur = b.atomic_load(Ty::I64, acq, ptr, MemAttrs::aligned(3));
+            let k99 = b.iconst(Ty::I64, 99);
+            let cas_ok = b.cmpxchg(cas_f, ptr, cur, k99, MemAttrs::aligned(3));
+            let cas_old = b.project(cas_ok, 0);
+            let cas_ok_flag = b.project(cas_ok, 1);
+            let cas_succ = b.convert(Op::Zext, Flags::NONE, Ty::I64, cas_ok_flag);
+            let wrong = b.iconst(Ty::I64, 12345);
+            let cas_fail = b.cmpxchg(cas_f, ptr, wrong, init, MemAttrs::aligned(3));
+            let cas_fail_flag = b.project(cas_fail, 1);
+            let fail_flag = b.convert(Op::Zext, Flags::NONE, Ty::I64, cas_fail_flag);
+            let final_v = b.atomic_load(Ty::I64, Flags::NONE.with_ordering(blaze_lir::Ordering::Relaxed), ptr, MemAttrs::aligned(3));
+
+            let s0 = b.binary(Op::Add, Flags::NONE, v0, old_add);
+            let s1 = b.binary(Op::Xor, Flags::NONE, s0, old_xor);
+            let s2 = b.binary(Op::Add, Flags::NONE, s1, old_nand);
+            let s3 = b.binary(Op::Add, Flags::NONE, s2, cas_old);
+            let s4 = b.binary(Op::Add, Flags::NONE, s3, cas_succ);
+            let s5 = b.binary(Op::Sub, Flags::NONE, s4, fail_flag);
+            let out = b.binary(Op::Add, Flags::NONE, s5, final_v);
+            b.ret(&[out]);
+        }
+
+        // Verify both LL/SC (`MAC_A64`) AND FEAT_LSE (`MAC_A64_LSE`) paths!
+        let (ref_llsc, _) = compile_via_func_sink(emit_atomic_suite, alloc);
+        let dir_llsc = compile_via_direct_sink_with_machine(MAC_A64, CallMode::DirectBl, emit_atomic_suite, alloc);
+        let dir_lse = compile_via_direct_sink_with_machine(MAC_A64_LSE, CallMode::DirectBl, emit_atomic_suite, alloc);
+        assert_eq!(dir_llsc.stats.lir_op_allocs, 0);
+        assert_eq!(dir_lse.stats.lir_op_allocs, 0);
+
+        // Verify `Op::TlsAddr` compiles cleanly with PostRa verification and emits expected targets.
+        let dir_tls = compile_via_direct_sink_with_machine(
+            MAC_A64,
+            CallMode::GotSlot,
+            |b| {
+                let sig = b.sig(Conv::C, Variadic::No, &[], &[Param::of(Ty::PTR)]);
+                b.set_signature(sig);
+                let tls_ref = b.reference(RefKind::Tls, 0);
+                let entry = b.create_block(BlockKind::Normal);
+                b.begin(entry);
+                let p = b.tls_addr(tls_ref);
+                b.ret(&[p]);
+            },
+            alloc,
+        );
+        assert_eq!(dir_tls.stats.lir_op_allocs, 0);
+        assert_eq!(dir_tls.emitted.targets.len(), 3, "TlsAddr must intern TlsDesc, Tls(0), and TlsGetter");
+
+        #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+        #[expect(unsafe_code, reason = "native ARM64 JIT verification of LL/SC and FEAT_LSE atomics")]
+        unsafe {
+            let e_ref = blaze_launch_rt::exec::Executable::new(&ref_llsc.code, 0).expect("map ref atomic");
+            let e_llsc = blaze_launch_rt::exec::Executable::new(&dir_llsc.emitted.code, 0).expect("map dir llsc");
+            let e_lse = blaze_launch_rt::exec::Executable::new(&dir_lse.emitted.code, 0).expect("map dir lse");
+            let f_ref: extern "C" fn(*mut u64, u64) -> u64 = e_ref.as_fn();
+            let f_llsc: extern "C" fn(*mut u64, u64) -> u64 = e_llsc.as_fn();
+            let f_lse: extern "C" fn(*mut u64, u64) -> u64 = e_lse.as_fn();
+            for &init in &[0u64, 42, 0x1234_5678_9abc_def0, u64::MAX - 5] {
+                let mut cell_ref = 0u64;
+                let mut cell_llsc = 0u64;
+                let mut cell_lse = 0u64;
+                let r_ref = f_ref(&mut cell_ref, init);
+                let r_llsc = f_llsc(&mut cell_llsc, init);
+                let r_lse = f_lse(&mut cell_lse, init);
+                assert_eq!(r_llsc, r_ref, "LL/SC atomic mismatch for init={init:#x}");
+                assert_eq!(cell_llsc, cell_ref, "LL/SC final cell mismatch for init={init:#x}");
+                assert_eq!(r_lse, r_ref, "LSE atomic mismatch for init={init:#x}");
+                assert_eq!(cell_lse, cell_ref, "LSE final cell mismatch for init={init:#x}");
+                assert_eq!(cell_lse, 99);
+            }
+        }
     }
 
     #[test]
