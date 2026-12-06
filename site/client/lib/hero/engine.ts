@@ -53,6 +53,8 @@ export type Model = {
 	water: number;
 	/** Places on that plane (x, z) round all that can show the mirror image now, given how full the hollows are and whether the stone is wet: the image is drawn only inside their box on the picture. */
 	mirrored: (pool: number, wet: number) => [number, number][];
+	/** The air's solve (flow.ts `solveAir`), when it was made with the model (modelwork.ts, off the page's thread); else the engine solves it. */
+	air?: Air;
 };
 export type LightSpec = { pos: V3; radius: number; col: V3 };
 export type Frame = {
@@ -277,7 +279,7 @@ export class Engine {
 		const ah = model.atlas.height;
 		this.atlasTex = d.createTexture({ size: [aw, ah], format: 'rgba8unorm', usage: T.TEXTURE_BINDING | T.COPY_DST | T.RENDER_ATTACHMENT });
 		d.queue.copyExternalImageToTexture({ source: model.atlas }, { texture: this.atlasTex }, [aw, ah]);
-		this.air = solveAir();
+		this.air = model.air ?? solveAir();
 		const tex = (n: number, data: Uint8Array) => {
 			const t = d.createTexture({ size: [n, n], format: 'rgba8unorm', usage: T.TEXTURE_BINDING | T.COPY_DST });
 			d.queue.writeTexture({ texture: t }, data, { bytesPerRow: n * 4 }, [n, n]);
@@ -344,7 +346,8 @@ export class Engine {
 
 	/** A renderer on `canvas` for `model`, or the reason there is none. */
 	/** `plant`: an edit to every module's source, for a check's planted bug (scripts/hero-trample-check.ts --plant). */
-	static async create(canvas: HTMLCanvasElement, model: Model, timing = false, hdr: Hdr = 'off', plant?: (wgsl: string) => string): Promise<Engine | string> {
+	// (`model` may still be coming: the adapter, the device and the pipelines are asked for first, and wait for it only at the end.)
+	static async create(canvas: HTMLCanvasElement, model: Model | Promise<Model>, timing = false, hdr: Hdr = 'off', plant?: (wgsl: string) => string): Promise<Engine | string> {
 		if (!('gpu' in navigator) || !navigator.gpu) return 'no WebGPU';
 		const adapter = await navigator.gpu.requestAdapter({ powerPreference: 'high-performance' }).catch(() => null);
 		if (!adapter) return 'no WebGPU adapter';
@@ -387,7 +390,12 @@ export class Engine {
 		else ctx.configure({ device, format, usage, alphaMode: 'premultiplied' });
 		device.pushErrorScope('validation');
 		const pipes = await pipelines(device, format, space === 'display-p3', plant);
-		const engine = new Engine(device, ctx, model, pipes, timing);
+		const made = await Promise.resolve(model).catch((e: unknown) => `no model: ${String(e)}`);
+		if (typeof made === 'string') {
+			device.destroy();
+			return made;
+		}
+		const engine = new Engine(device, ctx, made, pipes, timing);
 		engine.hdr = hdr === 'on' ? (bright ? 'on' : 'off') : hdr;
 		engine.space = space;
 		engine.format = format;
