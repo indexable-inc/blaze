@@ -114,7 +114,7 @@ impl<A: Allocator + Clone> Run<'_, A> {
             };
             let (tbl, tbl_ty) = self.vec(inst, Op::TargetIntrinsic, tbl_v)?;
             let (mask, mask_ty) = self.vec(inst, Op::TargetIntrinsic, mask_v)?;
-            let res_ty = self.view.ty(inst);
+            let res_ty = crate::Ty(self.view.tys[inst]);
             if tbl_ty.lanes() != 16 || tbl_ty.elem().bits(64) != 8 || mask_ty != tbl_ty || res_ty != tbl_ty {
                 return Err(EvalError::Unsupported {
                     inst,
