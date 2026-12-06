@@ -391,43 +391,132 @@ const DEEPEST: usize = 1 << 16;
 /// lies in `area`, as an offset in it. Gives whether the walk reached the stack's outermost
 /// frame; a walk that did not holds everything, by the core's rule.
 ///
-/// The walk is right where every frame keeps a frame record (the caller's frame pointer,
-/// then the return address): always on AArch64 macOS, whose ABI requires one, and wherever
-/// the code under it is built to keep them. Step 3 of launcher.md replaces it with the
-/// records' unwind entries, which need no frame pointer.
+/// On Unix, walks frame-pointer records (`[fp]` = caller fp, `[fp + 8]` = return address).
+/// On Windows x86-64 MSVC, `rbp` is a general-purpose register rather than a frame-pointer
+/// chain, so the walk uses the ABI's `.pdata` unwind tables via `RtlCaptureContext` +
+/// `RtlLookupFunctionEntry` + `RtlVirtualUnwind`.
 #[inline(never)]
 pub(crate) fn walk(area: &Range<usize>, frames: &mut Vec<Frame>) -> bool {
     let Ok((low, high)) = sys::stack() else {
         return false;
     };
-    let mut record = sys::frame_pointer();
-    for _ in 0..DEEPEST {
-        // The thread's first frame has no caller: its record's frame pointer is zero.
-        if record == 0 {
-            return true;
+    #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+    {
+        use blaze_sys::windows::diagnostics::{
+            CONTEXT, RtlCaptureContext, RtlLookupFunctionEntry, RtlVirtualUnwind,
+            UNW_FLAG_NHANDLER, UNWIND_HISTORY_TABLE,
+        };
+
+        /// `RtlCaptureContext` stores XMM registers with aligned 16-byte moves; `CONTEXT` itself
+        /// is only 8-byte aligned in the raw binding.
+        #[repr(C, align(16))]
+        struct AlignedContext(CONTEXT);
+
+        // SAFETY: `CONTEXT` and `UNWIND_HISTORY_TABLE` are plain C POD structs valid when zeroed.
+        let mut ctx = AlignedContext(unsafe { core::mem::zeroed() });
+        // SAFETY: `ctx.0` is 16-byte aligned and writable for the full size of `CONTEXT`.
+        unsafe { RtlCaptureContext(&raw mut ctx.0) };
+        // SAFETY: `UNWIND_HISTORY_TABLE` is a POD cache struct initialized to all zeroes.
+        let mut history: UNWIND_HISTORY_TABLE = unsafe { core::mem::zeroed() };
+
+        for _ in 0..DEEPEST {
+            let rip = ctx.0.Rip;
+            let rsp = ctx.0.Rsp;
+            if rip == 0 {
+                return true;
+            }
+            let Ok(rip_usize) = usize::try_from(rip) else {
+                return false;
+            };
+            if area.start < rip_usize && rip_usize <= area.end {
+                let Ok(at) = u64::try_from(rip_usize - area.start) else {
+                    return false;
+                };
+                frames.push(Frame { at, kind: FrameKind::Return });
+            }
+            let mut image_base: u64 = 0;
+            // SAFETY: `image_base` and `history` are valid writable stack outputs.
+            let func = unsafe { RtlLookupFunctionEntry(rip, &raw mut image_base, &raw mut history) };
+            if func.is_null() {
+                // Leaf function (no `.pdata` entry): return address sits at `[rsp]`.
+                let Ok(rsp_usize) = usize::try_from(rsp) else {
+                    return false;
+                };
+                let aligned = rsp_usize % core::mem::align_of::<usize>() == 0;
+                if !aligned || rsp_usize < low || rsp_usize > high.saturating_sub(size_of::<usize>()) {
+                    return false;
+                }
+                // SAFETY: `rsp_usize` is 8-byte aligned inside this thread's live stack `[low, high)`.
+                let ret = unsafe { core::ptr::with_exposed_provenance::<u64>(rsp_usize).read_volatile() };
+                ctx.0.Rip = ret;
+                ctx.0.Rsp = rsp.saturating_add(8);
+            } else {
+                let mut handler_data: *mut c_void = core::ptr::null_mut();
+                let mut establisher_frame: u64 = 0;
+                // SAFETY: `func` was returned by `RtlLookupFunctionEntry` for `(image_base, rip)`
+                // and `ctx.0` is a valid 16-byte aligned `CONTEXT`.
+                let _handler = unsafe {
+                    RtlVirtualUnwind(
+                        UNW_FLAG_NHANDLER,
+                        image_base,
+                        rip,
+                        func,
+                        &raw mut ctx.0,
+                        &raw mut handler_data,
+                        &raw mut establisher_frame,
+                        core::ptr::null_mut(),
+                    )
+                };
+            }
+            // `RtlVirtualUnwind` terminates with `Rip == 0` at `ntdll!RtlUserThreadStart`.
+            if ctx.0.Rip == 0 {
+                return true;
+            }
+            if ctx.0.Rsp < rsp || (ctx.0.Rsp == rsp && ctx.0.Rip == rip) {
+                return false;
+            }
+            let Ok(next_rsp) = usize::try_from(ctx.0.Rsp) else {
+                return false;
+            };
+            if next_rsp < low || next_rsp > high {
+                return false;
+            }
         }
-        let aligned = record % core::mem::align_of::<usize>() == 0;
-        if !aligned || record < low || record > high.saturating_sub(16) {
-            return false;
-        }
-        let at = record as *const usize;
-        // SAFETY: `record..record + 16` is inside this thread's own stack (`low..high`,
-        // checked above) and aligned for a `usize`; a live thread's stack is mapped and
-        // readable for its whole length. Read volatile: other frames own these bytes.
-        let next = unsafe { at.read_volatile() };
-        // SAFETY: as above, for the record's second word.
-        let returns = unsafe { at.add(1).read_volatile() };
-        if area.start < returns && returns <= area.end {
-            let at = (returns - area.start) as u64;
-            frames.push(Frame { at, kind: FrameKind::Return });
-        }
-        // A caller's record is above its callee's: anything else is not a chain of records.
-        if next != 0 && next <= record {
-            return false;
-        }
-        record = next;
+        false
     }
-    false
+    #[cfg(not(all(target_os = "windows", target_arch = "x86_64")))]
+    {
+        let mut record = sys::frame_pointer();
+        for _ in 0..DEEPEST {
+            // The thread's first frame has no caller: its record's frame pointer is zero.
+            if record == 0 {
+                return true;
+            }
+            let aligned = record % core::mem::align_of::<usize>() == 0;
+            if !aligned || record < low || record > high.saturating_sub(16) {
+                return false;
+            }
+            let at = record as *const usize;
+            // SAFETY: `record..record + 16` is inside this thread's own stack (`low..high`,
+            // checked above) and aligned for a `usize`; a live thread's stack is mapped and
+            // readable for its whole length. Read volatile: other frames own these bytes.
+            let next = unsafe { at.read_volatile() };
+            // SAFETY: as above, for the record's second word.
+            let returns = unsafe { at.add(1).read_volatile() };
+            if area.start < returns && returns <= area.end {
+                let Ok(at) = u64::try_from(returns - area.start) else {
+                    return false;
+                };
+                frames.push(Frame { at, kind: FrameKind::Return });
+            }
+            // A caller's record is above its callee's: anything else is not a chain of records.
+            if next != 0 && next <= record {
+                return false;
+            }
+            record = next;
+        }
+        false
+    }
 }
 
 /// Saves the calling thread's `errno` (or Win32 last-error on Windows) on entry to [`resolve`]
