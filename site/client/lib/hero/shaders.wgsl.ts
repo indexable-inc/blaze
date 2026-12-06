@@ -324,27 +324,29 @@ fn mudDeep(p: vec2f) -> f32 {
   return max(${f(MUD.base)}, clamp(g.wx.z * 1.5, 0.0, 1.0)) - rim;
 }
 // The footprints on the ground at p (g.prints: behave.ts Sim.print packs each): how much of a print is there, 0..1,
-// as one clean step (the dither keeps an edge, not a gradient). A shoe is a sole with a pointed toe and a separate
-// heel, mirrored for the right foot; a paw a pad and four toes. Each lasts about eight seconds (fourteen where it is
-// wet, sooner while rain falls on it), fading from its end of the trail; each walker keeps only its newest dozen.
+// with a clean edge. A shoe is a sole with a pointed toe and a separate heel, mirrored for the right foot; a paw a pad
+// and four toes. Each lasts about thirty seconds on dry ground (a minute in mud or after rain; rain falling washes
+// them sooner), whole for the first half, then fading smoothly away; each walker's trail is its newest two dozen,
+// the last few paler toward its end.
 fn printsAt(p: vec2f) -> f32 {
   let t = g.sunDir.w;
   let wet = smoothstep(0.1, 0.7, g.wx.y);
-  let life = (8.0 + 6.0 * wet) / (1.0 + 1.5 * smoothstep(0.02, 0.3, g.wx.x));
+  let wash = 1.0 + 1.5 * smoothstep(0.02, 0.3, g.wx.x);
   var dark = 0.0;
   var seen = vec2f(0.0);
   for (var k = 0u; k < ${PRINTS}u; k++) {
     let e = g.prints[k];
     let age = t - e.z;
-    if (age < 0.0 || age > life) { continue; }
     let code = u32(e.w);
+    let take = f32((code >> 1u) & 7u) / 7.0;
+    let life = mix(30.0, 60.0, max(wet, step(0.95, take))) / wash;
+    if (age < 0.0 || age > life) { continue; }
     let fox = (code & 1u) == 1u;
     // (Newest first: the count is how many of this walker's prints are newer.)
     let n = select(seen.x, seen.y, fox);
     seen += select(vec2f(1.0, 0.0), vec2f(0.0, 1.0), fox);
     let d = p - e.xy;
-    if (dot(d, d) > 0.03 || n >= 12.0) { continue; }
-    let take = f32((code >> 1u) & 7u) / 7.0;
+    if (dot(d, d) > 0.03 || n >= 24.0) { continue; }
     let yaw = f32((code >> 4u) & 255u) * ${f((2 * Math.PI) / 256)};
     let side = select(-1.0, 1.0, (code & 4096u) != 0u);
     let q = vec2f(dot(d, vec2f(cos(yaw), -sin(yaw))), side * dot(d, vec2f(sin(yaw), cos(yaw))));
@@ -365,15 +367,14 @@ fn printsAt(p: vec2f) -> f32 {
         m = max(m, step(dot(toe, toe), 0.0001));
       }
     }
-    // (Fading in steps of a third, so a print goes paler as a whole, never a soft blur.)
-    let fade = min(1.0 - smoothstep(0.4 * life, life, age), clamp((12.0 - n) / 3.0, 0.0, 1.0));
-    dark = max(dark, m * take * ceil(fade * 3.0) / 3.0);
+    let fade = min(1.0 - smoothstep(0.5 * life, life, age), clamp((24.0 - n) / 5.0, 0.0, 1.0));
+    dark = max(dark, m * take * fade);
   }
-  return dark * mix(0.8, 0.95, wet);
+  return dark * mix(1.0, 1.1, wet);
 }
 // Ground with a print pressed in (amount from printsAt): its own colour, darker and a little greyer.
 fn printed(c: vec3f, a: f32) -> vec3f {
-  return mix(c, vec3f(dot(c, vec3f(0.3, 0.55, 0.15))), 0.5 * a) * (1.0 - 0.62 * a);
+  return mix(c, vec3f(dot(c, vec3f(0.3, 0.55, 0.15))), 0.5 * a) * (1.0 - 0.85 * min(a, 1.0));
 }
 // Whether a place is under the catwalk's deck, out of the rain (water.ts shelterAt knows the trees and the machine
 // too; the shader needs only this, for the stone).

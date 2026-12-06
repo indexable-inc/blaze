@@ -415,15 +415,15 @@ WebGPU (no `prefers-reduced-motion` gate).
   starts each dusk (`STORY_AT`, once both stand on their marks) and on a press of the terminal or the fox.
   `STILL_TIME` is the second the stills show, and where the live picture starts. `cues(from, to)` gives the sound its
   footfalls, keys, yawns, shakes and splashes.
-- Footprints: `Sim.print` (`behave.ts`) keeps the last `PRINTS` (64, `world.ts`) in a ring, one each time the robot
+- Footprints: `Sim.print` (`behave.ts`) keeps the last `PRINTS` / 2 of each walker (64 in all, `world.ts`) in two rings, so the fox's quick paws never push the robot's trail out, one each time the robot
   sets a shoe down while walking and the fox a fore paw (x, z, when, and a code of kind, how well the ground took it,
   the heading and the foot). `printTake` says how well: the mud and bare earth best, the trodden way as far as it is bare, the
-  slabs a little (their dust), never grass, machines or water. The frame carries them (`Frame.prints`, uniform
+  slabs' dust a little less, never grass, machines or water. The frame carries them (`Frame.prints`, uniform
   `prints`) and the shader presses them into the ground and slab tops (`printsAt`, `printed`: the ground's own
-  colour a little darker and greyer, darker when wet, one clean step so the dither keeps an edge). A shoe is a sole
+  colour a little darker and greyer, darker when wet, strong enough to read at home zoom, still never a stain). A shoe is a sole
   with a pointed toe and a separate heel, mirrored for the right foot (code bit 12); a paw a pad and four toes. Each
-  lasts about 8 s dry, 14 s wet, sooner while rain falls, fading in thirds from the trail's end; only each walker's
-  newest dozen are drawn. No sound or puff of their own.
+  lasts about 30 s on dry ground and 60 s in mud or after rain (rain falling washes them sooner), whole for the first
+  half and then fading smoothly away; each walker's newest two dozen are drawn, the last few paler toward the end. No sound or puff of their own.
 - The two who live there (`nav.ts`, `gait.ts`, `rig.ts`, `behave.ts`, `actors.ts`):
   - `nav.ts`: where a body can go. A 10 cm grid over `WALK` with every footprint of `SOLIDS` grown by the walker's
     radius; A* on it, then the path pulled straight; `clear()` is the exact test the mover asks before every step, so

@@ -1061,7 +1061,7 @@ export const PRINTS = 64;
  */
 export function printTake(x: number, z: number): number {
 	if (inMachine(x, z, 0.05)) return 0;
-	if (slabAt(x, z, 0.02)) return 0.55;
+	if (slabAt(x, z, 0.02)) return 0.75;
 	if (inMud(x, z, 1.3)) return 1;
 	if (!grows(x, z)) return 0.8;
 	const p = pathAt(x, z);
