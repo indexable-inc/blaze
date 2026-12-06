@@ -261,12 +261,16 @@ export const readReference = async (): Promise<Reference> => JSON.parse(await Bu
 
 const CC0 = 'http://creativecommons.org/publicdomain/zero/1.0/';
 const UA = { 'user-agent': 'Mozilla/5.0' };
-/** Fetches a source's preview after checking its page states CC0, and checks its bytes against `sha256` (filled if empty). */
-export async function fetchSource(s: Source): Promise<Uint8Array> {
+/**
+ * Fetches a source's preview after checking its page states CC0, and checks its bytes against `sha256` (filled if empty).
+ * `seconds`: how long the preview may take (Freesound's previews come at about 80 kB/s: a long recording's, several
+ * MB, needs minutes; thorn-bank.ts).
+ */
+export async function fetchSource(s: Source, seconds = 30): Promise<Uint8Array> {
 	const page = await (await fetch(s.url, { headers: UA, signal: AbortSignal.timeout(20_000) })).text();
 	const lic = page.match(/title="Go to the full license text" href="([^"]+)"/)?.[1];
 	if (lic !== CC0) throw new Error(`igniter-measure: ${s.url} states licence ${lic ?? '(none found)'}, not CC0`);
-	const res = await fetch(s.preview, { headers: UA, signal: AbortSignal.timeout(30_000) });
+	const res = await fetch(s.preview, { headers: UA, signal: AbortSignal.timeout(seconds * 1000) });
 	if (!res.ok) throw new Error(`igniter-measure: ${s.preview}: HTTP ${res.status}`);
 	const bytes = new Uint8Array(await res.arrayBuffer());
 	const sha = createHash('sha256').update(bytes).digest('hex');

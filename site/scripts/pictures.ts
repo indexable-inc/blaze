@@ -8,6 +8,10 @@
  *
  *   still  static/brand/first-fire*.webp       every file the bundle of client/hero.ts reads (Bun's metafile),
  *                                              scripts/hero-shot.ts, its recipe below
+ *   state  static/brand/first-fire.sim         the same as a still's: the record of the opening's simulation
+ *                                              (client/lib/hero/story.ts `opening`, gzipped), which the page restores
+ *                                              instead of walking the story there; made with the stills, from the same
+ *                                              inputs, so the two cannot disagree (scripts/hero-state-check.ts)
  *   art    static/brand/world/<name>-<when>.webp   the same, scripts/world-art.ts, its recipe
  *   og     static/og.png                       scripts/world-art.ts, scripts/og-card.ts, the fonts it sets, the night
  *                                              still's bytes, the logo (gen/home.ts flameSvg()'s markup), its recipe
@@ -29,6 +33,7 @@
  */
 import { createHash } from 'node:crypto';
 import path from 'node:path';
+import { exclusive, heavy, treeLock } from './heavy';
 
 export const SITE = path.join(import.meta.dirname, '..');
 /** Where the record lives, from the site's root (not under static/: it is not served). */
@@ -69,15 +74,20 @@ export type Video = {
 	budget: number;
 	fonts: string[];
 };
-export type Recipe = Still | Art | Og | Video;
+/** The record of the opening's simulation at second `time` (the still's). */
+export type State = { kind: 'state'; file: string; time: number };
+export type Recipe = Still | Art | Og | Video | State;
 export type Kind = Recipe['kind'];
 
 /** The opening's pair (lossless) and the ending's night pair: in light rain at nightfall, the firebox lit. */
 const STILLS: Record<string, Still> = {
-	'first-fire': { kind: 'still', file: 'static/brand/first-fire.webp', time: 37.9, size: [2400, 1350], quality: 1 },
-	'first-fire-phone': { kind: 'still', file: 'static/brand/first-fire-phone.webp', time: 37.9, size: [1200, 1500], quality: 1, phone: true },
-	'first-fire-night': { kind: 'still', file: 'static/brand/first-fire-night.webp', time: 44, size: [2400, 1350], quality: 1, weather: 'drizzle', fire: true },
-	'first-fire-night-phone': { kind: 'still', file: 'static/brand/first-fire-night-phone.webp', time: 44, size: [1200, 1500], quality: 1, phone: true, mirror: true, weather: 'drizzle', fire: true },
+	// The scene's stills at the art's own resolution (one pixel an art pixel, mount.ts FRAMES' `art`): the page enlarges
+	// them unsmoothed (home.css), as the scene enlarges its own: the same picture, a quarter of the pixels to decode and
+	// 15 to 25% fewer bytes (lossless; the doubled pixels had compressed well already).
+	'first-fire': { kind: 'still', file: 'static/brand/first-fire.webp', time: 37.9, size: [1200, 675], quality: 1 },
+	'first-fire-phone': { kind: 'still', file: 'static/brand/first-fire-phone.webp', time: 37.9, size: [400, 500], quality: 1, phone: true },
+	'first-fire-night': { kind: 'still', file: 'static/brand/first-fire-night.webp', time: 44, size: [1200, 675], quality: 1, weather: 'drizzle', fire: true },
+	'first-fire-night-phone': { kind: 'still', file: 'static/brand/first-fire-night-phone.webp', time: 44, size: [400, 500], quality: 1, phone: true, mirror: true, weather: 'drizzle', fire: true },
 };
 
 /** The manual's art (gen/home.ts renderArt, ART_SIZE): a 16:9 frame looking closer at a frame point (fractions from
@@ -106,17 +116,18 @@ const OG_FONTS = ['static/fonts/InterVariable-latin.woff2', 'static/fonts/Depart
 /** Every picture, in the order they are made (og is composed from the night still, so it comes after it). */
 export const PICTURES: Record<string, Recipe> = {
 	...STILLS,
+	'first-fire-state': { kind: 'state', file: 'static/brand/first-fire.sim', time: STILLS['first-fire']!.time },
 	...ARTS,
 	og: { kind: 'og', file: 'static/og.png', size: [1200, 630], still: STILLS['first-fire-night']!.file, fonts: OG_FONTS, after: ['first-fire-night'] },
 	// Clear, in firelight (the hour held at og.png's second), by the desk: the robot typing, the fox at its side. Which
 	// seconds is the story's to say (scripts/og-video.ts --seams lists them), as every lane's change moves them. At
 	// 1200x675 the art's pixel is one of the file's, as in og.png; 24 frames a second is two a story step.
-	'og-video': { kind: 'video', file: 'static/og.mp4', size: [1200, 630], frame: [1200, 675], fps: 24, weather: 'clear', light: 44, search: [100, 220], length: [5, 8], fade: 0.5, near: 2.5, seamMax: 250, spread: 1, tries: 8, crf: 28, crfEnds: 14, crfMax: 30, budget: 2_000_000, fonts: OG_FONTS },
+	'og-video': { kind: 'video', file: 'static/og.mp4', size: [1200, 630], frame: [1200, 675], fps: 24, weather: 'clear', light: 44, search: [100, 300], length: [5, 8], fade: 0.5, near: 2.5, seamMax: 250, spread: 1, tries: 8, crf: 28, crfEnds: 14, crfMax: 30, budget: 2_000_000, fonts: OG_FONTS },
 };
 
 export const commandOf = (name: string): string => {
 	const kind = PICTURES[name]!.kind;
-	return kind === 'still' ? `bun scripts/hero-shot.ts --brand ${name}` : kind === 'video' ? 'bun scripts/og-video.ts' : `bun scripts/world-art.ts --only ${name}`;
+	return kind === 'still' || kind === 'state' ? `bun scripts/hero-shot.ts --brand ${name}` : kind === 'video' ? 'bun scripts/og-video.ts' : `bun scripts/world-art.ts --only ${name}`;
 };
 
 /** What a picture was made from, at one moment: its recipe, each input's digest, and the digest of all of it. */
@@ -151,7 +162,7 @@ export async function snapshot(root: string, names: string[]): Promise<Record<st
 	for (const name of names) {
 		const recipe = PICTURES[name]!;
 		const files =
-			recipe.kind === 'still'
+			recipe.kind === 'still' || recipe.kind === 'state'
 				? [...hero, 'scripts/hero-shot.ts']
 				: recipe.kind === 'art'
 					? [...hero, 'scripts/hero-shot.ts', 'scripts/world-art.ts']
@@ -246,7 +257,8 @@ export async function render(root: string, want?: string[]): Promise<{ rendered:
 	const seconds: Record<string, number> = {};
 	for (const kind of ['still', 'art', 'og', 'video'] as const) {
 		const stalen = new Set((await stale(root)).map((s) => s.name));
-		const names = Object.keys(PICTURES).filter((n) => PICTURES[n]!.kind === kind && (want ? want.includes(n) : stalen.has(n)));
+		// (The opening's record is made with the stills, by the same command.)
+		const names = Object.keys(PICTURES).filter((n) => (PICTURES[n]!.kind === kind || (kind === 'still' && PICTURES[n]!.kind === 'state')) && (want ? want.includes(n) : stalen.has(n)));
 		if (!names.length) continue;
 		const t0 = performance.now();
 		if (kind === 'still') await generate(root, ['bun', 'scripts/hero-shot.ts', '--brand', names.join(',')], 300_000);
@@ -267,7 +279,8 @@ if (import.meta.main) {
 	if (argv.includes('--render')) {
 		const only = val('only')?.split(',');
 		const t0 = performance.now();
-		const { rendered, seconds } = await render(SITE, argv.includes('--all') ? Object.keys(PICTURES) : only);
+		// (This tree's one writer, then one of the Mac's heavy slots: scripts/heavy.ts.)
+		const { rendered, seconds } = await exclusive(treeLock(SITE), 'pictures --render', () => heavy('pictures --render', () => render(SITE, argv.includes('--all') ? Object.keys(PICTURES) : only)));
 		const left = await stale(SITE);
 		console.log(JSON.stringify({ rendered, seconds, totalSeconds: Math.round((performance.now() - t0) / 100) / 10, stale: left.map((s) => s.name) }));
 		if (left.length) process.exit(1);

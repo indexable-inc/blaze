@@ -23,6 +23,8 @@ export const BONE = {
 	// Each bird's wings (an arm and a hand a side, so the hand folds at the wrist), its tail and its feet (birds.ts).
 	birdAArmL: 48, birdAHandL: 49, birdAArmR: 50, birdAHandR: 51, birdATail: 52, birdAFeet: 53,
 	birdBArmL: 54, birdBHandL: 55, birdBArmR: 56, birdBHandR: 57, birdBTail: 58, birdBFeet: 59,
+	// The thorn (behave.ts scene `thorn`): the sliver, the strip wound on the paw, and the strip loose (story.ts poses them).
+	thornSliver: 60, thornBand: 61, thornStrip: 62,
 } as const;
 /** How many bones a frame has (engine.ts uploads them, shaders.wgsl.ts reads them): `BONE`, `WORLD_BONE` and rig.ts `ABONE` all fit under it. */
 export const BONES = 64;
@@ -1161,6 +1163,13 @@ function props(mb: Mesh, r: Rng) {
 		});
 		});
 	});
+	// The thorn (behave.ts scene `thorn`), each on its own bone, placed by story.ts and shrunk to nothing when not there:
+	// the dark sliver (out along -y from its root), the off-white strip wound on the paw (a sleeve over the sock of the
+	// fox's lower fore leg, just over the paw, in that bone's frame: actors.ts), and the strip loose (in the robot's
+	// fingers, in the fox's teeth, on the ground: along x, a little crumpled).
+	mb.with({ bone: BONE.thornSliver }, () => mb.rod([0, 0.006, 0], [0, -0.024, 0], 0.005, 0.0015, 5, { col: C.barkDark, noline: true }));
+	mb.with({ bone: BONE.thornBand }, () => mb.lathe([[0.03, -0.142], [0.034, -0.136], [0.035, -0.112], [0.033, -0.09], [0.029, -0.086]], 10, { col: C.cream, caps: true }));
+	mb.with({ bone: BONE.thornStrip }, () => mb.tube([[-0.07, 0, 0], [-0.035, 0.005, 0.008], [0, 0, -0.004], [0.035, 0.004, 0.006], [0.07, 0, 0]], 0.016, 6, { col: C.cream, flat: 0.22 }));
 	// A dead terminal, tipped over in the ferns on the quiet side, and a cabinet half sunk.
 	mb.at(chain(translate(HUSKS.terminal[0], heightAt(HUSKS.terminal[0], HUSKS.terminal[1]) + 0.2, HUSKS.terminal[1]), rotY(0.5), rotZ(0.28)), () => {
 		mb.at(translate(0, -0.204, 0.136), () => monitor(mb, true));
