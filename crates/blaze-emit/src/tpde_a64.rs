@@ -38,16 +38,16 @@ use core::convert::Infallible;
 use blaze_code::record::Target;
 use blaze_code::unwind::Frame;
 use blaze_lir::cfg::CfgAnalysis;
-use blaze_lir::func::NONE;
-use blaze_lir::{Block, Op, Ty, View};
+use blaze_lir::func::{Conv, NONE, ParamKind, RefKind, SigId, SigRec};
+use blaze_lir::{Block, BlockKind, Flags, Op, Ty, View};
 use blaze_own::{AVec, Alloc, Vec};
 use blaze_tier::record::{BasicDeclares, Emitted, Reloc, RelocKind, Sealed, declare, seal};
 use blaze_tier::{Arch, Machine, Os, TierError, TierName};
 
 use crate::enc::{self, FP, Field, LR, Reg, SP, Size, X15, X16, ZR};
 use crate::opt::mfunc::{
-    AddrMode, LogicalKind, MBlock, MCond, MExt, MFunc, MFuncOpts, MInstFlags, MNoteKind, MOp, MReg,
-    MShift, MemSize, PReg, ShiftKind, VReg, VRegClass,
+    AddrMode, LogicalKind, MBlock, MCond, MExt, MFunc, MFuncOpts, MInst, MInstFlags, MNoteKind,
+    MOp, MReg, MShift, MemSize, PReg, ShiftKind, VReg, VRegClass,
 };
 
 /// Dedicated secondary value scratch register (`X17`, `IP1`).
@@ -62,6 +62,248 @@ const NONE_REG: u8 = u8::MAX;
 
 /// Maximum local stack frame encodable with two 12-bit `sub sp, sp, #imm` words (16 MiB).
 const FRAME_LIMIT: u32 = 1 << 24;
+
+/// Maximum LIR instruction count admitted by [`supports_tpde_stream`] so every single-pass
+/// `BCond`/`Cbz`/`Cbnz` (`Imm19`, ±1 MiB) and `Tbz`/`Tbnz` (`Imm14`, ±32 KiB) branch displacement
+/// stays in range without a multi-pass branch-relaxation step.
+const TPDE_MAX_INSTS: usize = 1500;
+
+/// Returns `true` iff `ty` is a scalar integer or pointer (`<= 64` bits) handled natively by
+/// [`DirectEncodeSink`] without FP/SIMD registers or `I128` pairs.
+#[inline]
+const fn is_tpde_scalar_ty(ty: Ty) -> bool {
+    matches!(ty, Ty::I1 | Ty::I8 | Ty::I16 | Ty::I32 | Ty::I64 | Ty::PTR)
+}
+
+/// Validates a function or call signature for the zero-`MFunc` TPDE streaming subset:
+/// `Conv::C`, non-variadic, `<= 8` scalar int/ptr value parameters, `<= 1` scalar int/ptr return.
+fn sig_supports_tpde(view: View<'_>, sig_id: SigId) -> bool {
+    let Some(&sig_rec) = view.sigs.get(sig_id.index()) else {
+        return false;
+    };
+    if Conv::from_byte(sig_rec.conv) != Some(Conv::C) || (sig_rec.bits & SigRec::VARIADIC) != 0 {
+        return false;
+    }
+    let sig = view.sig(sig_id);
+    if sig.params.len() > 8 || sig.rets.len() > 1 {
+        return false;
+    }
+    for p in sig.params {
+        if ParamKind::from_byte(p.kind) != Some(ParamKind::Value) || !is_tpde_scalar_ty(Ty(p.ty)) {
+            return false;
+        }
+    }
+    for r in sig.rets {
+        if ParamKind::from_byte(r.kind) != Some(ParamKind::Value) || !is_tpde_scalar_ty(Ty(r.ty)) {
+            return false;
+        }
+    }
+    true
+}
+
+/// Explicit up-front eligibility predicate for the zero-`MFunc` TPDE stream-fused AArch64 path
+/// (`misel::emit_tpde_stream_a64` -> [`DirectEncodeSink`]).
+///
+/// Admits verified 64-bit LIR functions within [`DirectEncodeSink`]'s scalar integer/pointer/
+/// branch/loop/stack-slot/call subset (zero floats/SIMD/`I128`/compounds, zero atomics/`Popcnt`/
+/// bulk memops, zero `Asm`/`Switch`/`Invoke`/`TailCall`/`TargetIntrinsic`/`DataAddr`/`FuncAddr`/
+/// `TlsAddr`/`Unreachable`, `<= 8` int/ptr value params, `<= 1` scalar int/ptr return, `Conv::C`,
+/// non-variadic, normal/cold blocks only, stack slot align `<= 16` bytes, `<= 1500` LIR insts).
+/// Non-eligible functions route cleanly through `Optimizer::fast()`.
+pub fn supports_tpde_stream(view: View<'_>) -> bool {
+    if view.head.ptr_bits != 64 || view.blocks() == 0 || view.len() > TPDE_MAX_INSTS {
+        return false;
+    }
+    let fn_sig_id = SigId(view.head.sig);
+    if !sig_supports_tpde(view, fn_sig_id) {
+        return false;
+    }
+    let fn_sig = view.sig(fn_sig_id);
+
+    for b in 0..view.blocks() {
+        let Ok(b_u32) = u32::try_from(b) else {
+            return false;
+        };
+        if !matches!(view.block_kind(Block(b_u32)), BlockKind::Normal | BlockKind::Cold) {
+            return false;
+        }
+    }
+
+    let mut stack_cursor: u32 = 0;
+    for slot in view.slots {
+        if slot.align > 4 {
+            return false;
+        }
+        let align = 1u32 << u32::from(slot.align);
+        let mask = align - 1;
+        let Some(aligned) = stack_cursor.checked_add(mask).map(|v| v & !mask) else {
+            return false;
+        };
+        let Some(end) = aligned.checked_add(slot.size) else {
+            return false;
+        };
+        if end >= FRAME_LIMIT / 2 {
+            return false;
+        }
+        stack_cursor = end;
+    }
+
+    for inst in 0..view.len() {
+        let op = view.op(inst);
+        let res_ty = Ty(view.tys[inst]);
+        if !res_ty.is_none() && !is_tpde_scalar_ty(res_ty) {
+            return false;
+        }
+        let flags = view.flags(inst);
+        let honoured = match op {
+            Op::Load | Op::Store => Flags::VOLATILE.0,
+            _ => 0,
+        };
+        if op.info().flags.meanings_only(flags).0 & !honoured != 0 {
+            return false;
+        }
+        let mut o = view.operands(inst);
+        match op {
+            Op::Param
+            | Op::Null
+            | Op::Uninit
+            | Op::Freeze
+            | Op::Assume
+            | Op::SlotLive
+            | Op::SlotDead
+            | Op::SlotAddr
+            | Op::PtrAdd
+            | Op::PtrAddr
+            | Op::Expose
+            | Op::FromExposed
+            | Op::PtrWithAddr
+            | Op::Jump
+            | Op::Br
+            | Op::Trap => {}
+
+            Op::Iconst => {
+                if !is_tpde_scalar_ty(res_ty) || res_ty == Ty::PTR {
+                    return false;
+                }
+            }
+            Op::IconstWide => {
+                if res_ty != Ty::I64 {
+                    return false;
+                }
+            }
+
+            Op::Add
+            | Op::Sub
+            | Op::Mul
+            | Op::Umulhi
+            | Op::Smulhi
+            | Op::Udiv
+            | Op::Sdiv
+            | Op::Urem
+            | Op::Srem
+            | Op::Neg
+            | Op::And
+            | Op::Or
+            | Op::Xor
+            | Op::Not
+            | Op::Shl
+            | Op::Lshr
+            | Op::Ashr
+            | Op::Rotl
+            | Op::Rotr
+            | Op::Clz
+            | Op::Ctz
+            | Op::Bswap
+            | Op::Bitrev
+            | Op::Umin
+            | Op::Umax
+            | Op::Smin
+            | Op::Smax
+            | Op::UaddSat
+            | Op::UsubSat
+            | Op::SaddSat
+            | Op::SsubSat => {
+                if !is_tpde_scalar_ty(res_ty) || res_ty == Ty::PTR {
+                    return false;
+                }
+            }
+
+            Op::Icmp => {
+                let _cond = o.int_cond();
+                let a = o.value();
+                if res_ty != Ty::I1 || !is_tpde_scalar_ty(view.ty(a)) {
+                    return false;
+                }
+            }
+            Op::Select => {
+                let cond = o.value();
+                if view.ty(cond) != Ty::I1 || !is_tpde_scalar_ty(res_ty) {
+                    return false;
+                }
+            }
+            Op::Zext | Op::Sext | Op::Trunc => {
+                let a = o.value();
+                let src_ty = view.ty(a);
+                if !is_tpde_scalar_ty(src_ty)
+                    || src_ty == Ty::PTR
+                    || !is_tpde_scalar_ty(res_ty)
+                    || res_ty == Ty::PTR
+                {
+                    return false;
+                }
+            }
+            Op::Bitcast => {
+                let a = o.value();
+                if !is_tpde_scalar_ty(view.ty(a)) || !is_tpde_scalar_ty(res_ty) {
+                    return false;
+                }
+            }
+            Op::Load => {
+                if !is_tpde_scalar_ty(res_ty) {
+                    return false;
+                }
+            }
+            Op::Store => {
+                let val = o.value();
+                if !is_tpde_scalar_ty(view.ty(val)) {
+                    return false;
+                }
+            }
+            Op::Return => {
+                if o.values().len() != fn_sig.rets.len() {
+                    return false;
+                }
+            }
+            Op::Call => {
+                let callee_ref = o.reference();
+                let sig_id = o.sig();
+                let args = o.values();
+                let Some(ref_rec) = view.refs.get(callee_ref.index()).copied() else {
+                    return false;
+                };
+                if RefKind::from_word(ref_rec.kind) != Some(RefKind::Func)
+                    || !sig_supports_tpde(view, sig_id)
+                    || args.len() != view.sig(sig_id).params.len()
+                {
+                    return false;
+                }
+            }
+            Op::CallIndirect => {
+                let callee = o.value();
+                let sig_id = o.sig();
+                let args = o.values();
+                if view.ty(callee) != Ty::PTR
+                    || !sig_supports_tpde(view, sig_id)
+                    || args.len() != view.sig(sig_id).params.len()
+                {
+                    return false;
+                }
+            }
+            _ => return false,
+        }
+    }
+    true
+}
 
 /// Local greedy allocator's 15 caller-saved GPRs (scratch first, then arg registers).
 /// `X15`, `X16`, `X17` are reserved scratch; `X18` is platform-reserved; `X19..=X26` are pinned.
@@ -128,6 +370,30 @@ pub trait MInstSink<'a> {
     /// Allocates a fresh SSA virtual register of `class`.
     fn alloc_vreg(&mut self, class: VRegClass) -> VReg;
 
+    /// Allocates a fresh short-lived temporary SSA `VReg` with a known exact use count `uses`.
+    /// Streaming sinks (such as [`DirectEncodeSink`]) use `uses` to reclaim the temporary's
+    /// physical register immediately on its last read without spilling at block boundaries.
+    #[inline]
+    fn alloc_temp_vreg(&mut self, class: VRegClass, _uses: u32) -> VReg {
+        self.alloc_vreg(class)
+    }
+
+    /// Declares `extra` additional machine-instruction reads of `reg` within a multi-`MOp`
+    /// lowering of one LIR instruction so streaming sinks do not prematurely drop `reg` after
+    /// the first read.
+    #[inline]
+    fn note_extra_uses(&mut self, _reg: MReg, _extra: u32) {}
+
+    /// Marks the most recently emitted instruction as defining SSA virtual flag `vflag`.
+    /// Streaming sinks without flag-reordering passes inherit this no-op.
+    #[inline]
+    fn set_vflag_def(&mut self, _vflag: u32) {}
+
+    /// Marks the most recently emitted instruction as consuming SSA virtual flag `vflag`.
+    /// Streaming sinks without flag-reordering passes inherit this no-op.
+    #[inline]
+    fn set_vflag_use(&mut self, _vflag: u32) {}
+
     /// Declares a basic block handle before or during RPO streaming.
     fn new_block(&mut self, align16: bool) -> MBlock;
 
@@ -161,13 +427,14 @@ pub trait MInstSink<'a> {
 pub struct MFuncSink<'a> {
     func: MFunc<'a>,
     cur_block: Option<MBlock>,
+    last_inst: Option<MInst>,
 }
 
 impl<'a> MFuncSink<'a> {
     /// Creates a new [`MFuncSink`] backed by `opts.alloc`.
     #[inline]
     pub fn new(opts: MFuncOpts<'a>) -> Self {
-        Self { func: MFunc::new(opts), cur_block: None }
+        Self { func: MFunc::new(opts), cur_block: None, last_inst: None }
     }
 
     /// Borrows the underlying [`MFunc`] being materialized.
@@ -219,6 +486,20 @@ impl<'a> MInstSink<'a> for MFuncSink<'a> {
     }
 
     #[inline]
+    fn set_vflag_def(&mut self, vflag: u32) {
+        if let Some(mi) = self.last_inst {
+            self.func.set_vflag_def(mi, vflag);
+        }
+    }
+
+    #[inline]
+    fn set_vflag_use(&mut self, vflag: u32) {
+        if let Some(mi) = self.last_inst {
+            self.func.set_vflag_use(mi, vflag);
+        }
+    }
+
+    #[inline]
     fn emit_inst(
         &mut self,
         op: MOp,
@@ -229,6 +510,7 @@ impl<'a> MInstSink<'a> for MFuncSink<'a> {
         for &note in notes {
             self.func.attach_note(inst, note);
         }
+        self.last_inst = Some(inst);
         Ok(())
     }
 
@@ -404,8 +686,12 @@ impl<'a> TpdeLivenessPlan<'a> {
             let blk = Block(b);
             let param_end = view.params(blk).end;
             for inst in view.block(blk) {
-                first_rpo[inst] = r;
-                last_rpo[inst] = r;
+                if first_rpo[inst] == NONE || r < first_rpo[inst] {
+                    first_rpo[inst] = r;
+                }
+                if last_rpo[inst] < r {
+                    last_rpo[inst] = r;
+                }
                 if b_is_hdr && inst < param_end {
                     is_loop_phi[inst] = 1;
                     max_loop_depth[inst] = max_loop_depth[inst].max(b_depth.max(1));
@@ -422,6 +708,21 @@ impl<'a> TpdeLivenessPlan<'a> {
                         }
                     }
                 });
+            }
+            // Block parameters of each successor are defined by the edge parallel-copy emitted at
+            // the end of predecessor `b` (at RPO rank `r` and loop depth `b_depth`).
+            for &succ in cfg.succs(b) {
+                for p in view.params(Block(succ)) {
+                    if first_rpo[p] == NONE || r < first_rpo[p] {
+                        first_rpo[p] = r;
+                    }
+                    if last_rpo[p] < r {
+                        last_rpo[p] = r;
+                    }
+                    if max_loop_depth[p] < b_depth {
+                        max_loop_depth[p] = b_depth;
+                    }
+                }
             }
         }
 
@@ -463,7 +764,7 @@ impl<'a> TpdeLivenessPlan<'a> {
                 && ty.is_scalar()
                 && !ty.is_float()
                 && ty.bits(64) <= 64
-                && view.op(v) != Op::Uninit
+                && !matches!(view.op(v), Op::Uninit | Op::Iconst | Op::IconstWide | Op::Null)
         };
 
         let (pinned_reg, saved_pairs, pinned_loop_phis) = select_pinned_regs(
@@ -790,6 +1091,15 @@ impl<'a> DirectEncodeSink<'a> {
             let off = self.ensure_spill_slot(vi)?;
             self.st_sp(src_enc, off);
         }
+        Ok(())
+    }
+
+    /// Flushes any dirty live entry-parameter locals and clears caller-saved bindings before
+    /// entering a looping entry block (`block_preds[0] > 0`).
+    #[inline]
+    pub fn flush_entry_locals(&mut self) -> Result<(), TierError> {
+        self.flush_dirty_live_locals()?;
+        self.clear_local_regs();
         Ok(())
     }
 
@@ -1499,6 +1809,31 @@ impl<'a> MInstSink<'a> for DirectEncodeSink<'a> {
     }
 
     #[inline]
+    fn alloc_temp_vreg(&mut self, _class: VRegClass, uses: u32) -> VReg {
+        let id = u32::try_from(self.vreg_count).unwrap_or(u32::MAX);
+        self.rem_uses.push(uses);
+        self.pinned_reg.push(NONE_REG);
+        self.val_reg.push(NONE_REG);
+        self.spill_off.push(NONE);
+        self.vreg_count += 1;
+        VReg(id)
+    }
+
+    #[inline]
+    fn note_extra_uses(&mut self, reg: MReg, extra: u32) {
+        if extra == 0 {
+            return;
+        }
+        if let MReg::V(v) = reg {
+            self.ensure_vreg_slot(v);
+            let vi = to_idx(v.0);
+            if self.rem_uses[vi] != u32::MAX {
+                self.rem_uses[vi] = self.rem_uses[vi].saturating_add(extra);
+            }
+        }
+    }
+
+    #[inline]
     fn new_block(&mut self, _align16: bool) -> MBlock {
         let id = u32::try_from(self.block_at.len()).unwrap_or(u32::MAX);
         self.block_at.push(NONE);
@@ -1610,7 +1945,22 @@ impl<'a> MInstSink<'a> for DirectEncodeSink<'a> {
         match op {
             MOp::Mov { dst, src, wide } => {
                 let rm = self.use_gpr_or_zr(src, &mut lock)?;
-                let rd = self.def_gpr_or_zr(dst, &mut lock)?;
+                // If `src` is a dying local VReg already sitting in physical `dst`, skip spilling
+                // `dst` before overwriting it (common for return values already in `X0`).
+                let rd = if let (MReg::P(p), MReg::V(v)) = (dst, src)
+                    && let PReg::Gpr(r) = p
+                    && is_alloc_pool_gpr(r)
+                    && self.regs[usize::from(r)].val == v.0
+                    && self.rem_uses[to_idx(v.0)] == 1
+                {
+                    let reg = self.check_phys_gpr(p)?;
+                    if reg < 31 {
+                        lock |= 1u32 << reg;
+                    }
+                    reg
+                } else {
+                    self.def_gpr_or_zr(dst, &mut lock)?
+                };
                 let at = self.here();
                 if rd != rm || !wide {
                     self.put(enc::sf(wide, enc::mov(rd, rm)));
@@ -2355,7 +2705,7 @@ mod tests {
 
     use super::{
         DirectEncodeOpts, DirectEncodeSink, MFuncSink, MInstSink, TpdeLivenessPlan,
-        VRegLivenessSpec,
+        VRegLivenessSpec, supports_tpde_stream,
     };
     use crate::opt::mfunc::{
         AddrMode, DEFAULT_RET_LIVE_GPRS, MCond, MFuncOpts, MInstFlags, MNoteKind, MOp, MReg,
@@ -2594,6 +2944,64 @@ mod tests {
         assert_eq!(relocs[0].kind, RelocKind::Branch26);
         assert_eq!(relocs[1].kind, RelocKind::GotPage21);
         assert_eq!(relocs[2].kind, RelocKind::GotPageOff12);
+    }
+
+    #[test]
+    fn supports_tpde_stream_admits_scalar_subset_and_refuses_floats_popcnt_and_wide_sigs() {
+        use blaze_lir::builder::{Builder, Full, Param, Variadic};
+        use blaze_lir::func::{BlockKind, Conv};
+        use blaze_lir::{Flags, Op, Ty};
+
+        let alloc = Alloc::global();
+        assert!(
+            supports_tpde_stream(crate::tests::sum_func().view()),
+            "sum_func must satisfy supports_tpde_stream"
+        );
+
+        // Float op -> refused cleanly (routes to Optimizer::fast()).
+        let mut bf = Builder::<Alloc<'static>, Full>::new_in(64, alloc);
+        let sig_f = bf.sig(
+            Conv::C,
+            Variadic::No,
+            &[Param::of(Ty::F64), Param::of(Ty::F64)],
+            &[Param::of(Ty::F64)],
+        );
+        bf.set_signature(sig_f);
+        let b0 = bf.create_block(BlockKind::Normal);
+        bf.begin(b0);
+        let x = bf.param(Ty::F64);
+        let y = bf.param(Ty::F64);
+        let z = bf.binary(Op::Fadd, Flags::NONE, x, y);
+        bf.ret(&[z]);
+        let f_func = bf.finish_checked().expect("float func builds");
+        assert!(!supports_tpde_stream(f_func.view()), "floats must not take DirectEncodeSink");
+
+        // Popcnt (uses NEON `cnt.8b`) -> refused cleanly.
+        let mut bp = Builder::<Alloc<'static>, Full>::new_in(64, alloc);
+        let sig_p = bp.sig(Conv::C, Variadic::No, &[Param::of(Ty::I64)], &[Param::of(Ty::I64)]);
+        bp.set_signature(sig_p);
+        let pb0 = bp.create_block(BlockKind::Normal);
+        bp.begin(pb0);
+        let px = bp.param(Ty::I64);
+        let pc = bp.unary(Op::Popcnt, Flags::NONE, px);
+        bp.ret(&[pc]);
+        let p_func = bp.finish_checked().expect("popcnt func builds");
+        assert!(!supports_tpde_stream(p_func.view()), "popcnt needs NEON and must be excluded");
+
+        // >8 integer params -> refused cleanly.
+        let mut bw = Builder::<Alloc<'static>, Full>::new_in(64, alloc);
+        let params9 = [Param::of(Ty::I64); 9];
+        let sig_w = bw.sig(Conv::C, Variadic::No, &params9, &[Param::of(Ty::I64)]);
+        bw.set_signature(sig_w);
+        let wb0 = bw.create_block(BlockKind::Normal);
+        bw.begin(wb0);
+        let first = bw.param(Ty::I64);
+        for _ in 1..9 {
+            let _ = bw.param(Ty::I64);
+        }
+        bw.ret(&[first]);
+        let w_func = bw.finish_checked().expect("9-param func builds");
+        assert!(!supports_tpde_stream(w_func.view()), ">8 params must be excluded");
     }
 
     #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
@@ -3096,6 +3504,146 @@ mod tests {
             for n in [0u64, 1, 5, 20, 100] {
                 let want = 5 * (n * (n + 1) / 2);
                 assert_eq!(run::call(&exec, [n, 0, 0, 0]), want, "call loop({n}) mismatch");
+            }
+        }
+
+        #[test]
+        fn tpde_stream_a64_sum_func_and_scalar_ops_execute_bit_exact_against_eval() {
+            use blaze_lir::builder::{Builder, Full, MemAttrs, Param, Variadic};
+            use blaze_lir::eval::{self, Outcome, Val};
+            use blaze_lir::func::{BlockKind, Conv, SlotKind};
+            use blaze_lir::{Flags, IntCond, Op, Ty, verify};
+            use blaze_tier::record::seal;
+            use blaze_tier::{Named, Names, Outside, RoutinePlaces};
+
+            struct NoNames;
+            impl Names for NoNames {
+                fn name(&self, _: Outside) -> Option<Named<'_>> {
+                    None
+                }
+                fn routines(&self) -> RoutinePlaces {
+                    RoutinePlaces::NONE
+                }
+            }
+
+            let eval_u64 = |view: blaze_lir::View<'_>, args: &[u64]| -> u64 {
+                let mut vals = Vec::with_capacity_in(args.len(), Alloc::global());
+                for &a in args {
+                    vals.push(Val::Int(u128::from(a)));
+                }
+                match eval::run_in(view, &vals, 100_000, Alloc::global()).expect("eval succeeds") {
+                    Outcome::Returned(out) => match out[0] {
+                        Val::Int(v) => {
+                            let lo = v.to_le_bytes();
+                            u64::from_le_bytes([lo[0], lo[1], lo[2], lo[3], lo[4], lo[5], lo[6], lo[7]])
+                        }
+                        other => panic!("expected Val::Int, got {other:?}"),
+                    },
+                    other => panic!("unexpected eval outcome: {other:?}"),
+                }
+            };
+
+            let alloc = Alloc::global();
+
+            // 1. Live LIR -> `emit_tpde_stream_a64` on `sum_func()`: pins >=2 loop phis, 0 spills!
+            let sum = crate::tests::sum_func();
+            assert!(supports_tpde_stream(sum.view()));
+            let sum_v = verify(sum.view()).expect("sum_func verifies");
+            let (sum_em, sum_stats) = crate::opt::misel::emit_tpde_stream_a64(
+                sum_v,
+                &NoNames,
+                arm64_machine(),
+                crate::CallMode::GotSlot,
+                alloc,
+            )
+            .expect("emit_tpde_stream_a64 succeeds on sum_func");
+            assert!(sum_stats.pinned_loop_phis >= 2);
+            assert_eq!(sum_stats.stack_slots, 0);
+            let sum_sealed = seal(sum_em).expect("sum_func bzcode10 seals");
+            let sum_exec = place_sealed(&sum_sealed);
+            for n in [0u64, 1, 2, 10, 100, 1000] {
+                let got = run::call(&sum_exec, [n, 0, 0, 0]);
+                let want = eval_u64(sum.view(), &[n]);
+                assert_eq!(got, want, "emit_tpde_stream_a64 sum({n}) mismatch");
+            }
+
+            // 2. Rich scalar LIR: narrow `I8` param (with garbage upper bits), stack slot,
+            //    `Sdiv`/`Urem`, `Umin`/`Smax`, `Rotl`/`Rotr`, `SaddSat`/`UsubSat`, `Select`,
+            //    and conditional branch edge phis!
+            let mut b = Builder::<Alloc<'static>, Full>::new_in(64, alloc);
+            let sig = b.sig(
+                Conv::C,
+                Variadic::No,
+                &[Param::of(Ty::I64), Param::of(Ty::I64), Param::of(Ty::I8)],
+                &[Param::of(Ty::I64)],
+            );
+            b.set_signature(sig);
+            let slot = b.slot(16, 3, SlotKind::Temp);
+            let entry = b.create_block(BlockKind::Normal);
+            let then_b = b.create_block(BlockKind::Normal);
+            let else_b = b.create_block(BlockKind::Normal);
+            let merge = b.create_block(BlockKind::Normal);
+
+            b.begin(entry);
+            let a = b.param(Ty::I64);
+            let d = b.param(Ty::I64);
+            let narrow = b.param(Ty::I8);
+            let nz = b.convert(Op::Zext, Flags::NONE, Ty::I64, narrow);
+            let k1 = b.iconst(Ty::I64, 1);
+            let k5 = b.iconst(Ty::I64, 5);
+            let safe_d = b.binary(Op::Or, Flags::NONE, d, k1);
+            let q = b.binary(Op::Sdiv, Flags::NONE, a, safe_d);
+            let r = b.binary(Op::Urem, Flags::NONE, a, safe_d);
+            let mn = b.binary(Op::Umin, Flags::NONE, q, r);
+            let mx = b.binary(Op::Smax, Flags::NONE, a, nz);
+            let rot = b.binary(Op::Rotl, Flags::NONE, mn, k5);
+            let sat1 = b.binary(Op::SaddSat, Flags::NONE, rot, mx);
+            let sat2 = b.binary(Op::UsubSat, Flags::NONE, sat1, nz);
+            let sp = b.slot_addr(slot);
+            b.store(Flags::NONE, sat2, sp, 0, MemAttrs::aligned(3));
+            let cmp = b.icmp(IntCond::Ugt, a, safe_d);
+            let sel = b.select(Flags::NONE, cmp, sat1, sat2);
+            b.br(Flags::NONE, cmp, (then_b, &[sel]), (else_b, &[sat2]));
+
+            b.begin(then_b);
+            let tv = b.param(Ty::I64);
+            let t_out = b.binary(Op::Add, Flags::NONE, tv, nz);
+            b.jump((merge, &[t_out]));
+
+            b.begin(else_b);
+            let ev = b.param(Ty::I64);
+            let e_out = b.binary(Op::Xor, Flags::NONE, ev, k5);
+            b.jump((merge, &[e_out]));
+
+            b.begin(merge);
+            let mv = b.param(Ty::I64);
+            let loaded = b.load(Ty::I64, Flags::NONE, sp, 0, MemAttrs::aligned(3));
+            let res = b.binary(Op::Add, Flags::NONE, mv, loaded);
+            b.ret(&[res]);
+
+            let rich = b.finish_checked().expect("rich scalar func builds");
+            assert!(supports_tpde_stream(rich.view()));
+            let rich_v = verify(rich.view()).expect("rich scalar func verifies");
+            let (rich_em, _) = crate::opt::misel::emit_tpde_stream_a64(
+                rich_v,
+                &NoNames,
+                arm64_machine(),
+                crate::CallMode::GotSlot,
+                alloc,
+            )
+            .expect("emit_tpde_stream_a64 succeeds on rich scalar func");
+            let rich_sealed = seal(rich_em).expect("rich scalar bzcode10 seals");
+            let rich_exec = place_sealed(&rich_sealed);
+
+            for &(av, dv, nv_raw) in &[
+                (0u64, 0u64, 0xdead_beef_0000_0007u64),
+                (100, 3, 0xffff_ffff_ffff_ff81),
+                (u64::MAX, 17, 0x1234_5678_9abc_deff),
+                (42, 999, 0x5500_0000_0000_0000),
+            ] {
+                let got = run::call(&rich_exec, [av, dv, nv_raw, 0]);
+                let want = eval_u64(rich.view(), &[av, dv, nv_raw & 0xff]);
+                assert_eq!(got, want, "rich scalar diverged on ({av:#x}, {dv:#x}, {nv_raw:#x})");
             }
         }
     }

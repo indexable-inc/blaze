@@ -120,7 +120,7 @@ blaze-repl	3
 blaze-report	26
 blaze-roots	8
 blaze-run	10
-blaze-scope	358
+blaze-scope	324
 blaze-screen	149
 blaze-script	31
 blaze-search	19

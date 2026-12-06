@@ -327,11 +327,12 @@ export function frameOf(w: Sim, time: number, input: Input): Frame {
 		const fly = w.time - th.flick;
 		let sliver = none;
 		if (th.in) sliver = chain(leg, translate(THORN_PAD[0], THORN_PAD[1], THORN_PAD[2]), rotZ(-0.35));
-		else if (th.held) sliver = chain(translate(...w.thornTip()), rotY(rp.h), rotZ(Math.PI / 2));
+		// (Held, it stands up out of the fingers, held up to be seen.)
+		else if (th.held) sliver = chain(translate(...w.thornTip()), rotY(rp.h), rotZ(Math.PI));
 		else if (fly >= 0 && fly < THORN_FLY_SEEN) {
 			const u = clamp(fly / THORN.pull.fly);
 			const p = lerp3(th.from, th.to, u);
-			sliver = chain(translate(p[0], p[1] + 0.006 + 0.14 * Math.sin(Math.PI * u), p[2]), rotY(rp.h), rotZ(Math.PI / 2 + 14 * u));
+			sliver = chain(translate(p[0], p[1] + 0.006 + THORN.pull.arc * Math.sin(Math.PI * u), p[2]), rotY(rp.h), rotZ(Math.PI / 2 + 14 * u));
 		}
 		bones[BONE.thornSliver] = sliver;
 		const wrapping = w.robot.act === 'bandageWrap';

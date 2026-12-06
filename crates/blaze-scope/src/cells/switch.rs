@@ -1,12 +1,4 @@
-//! The switch (feature `cells`): the cell core solves a crate, driving its expansions through
-//! the same hook the old fill uses, and writes every module's scope ([`Cells::scope`]) in place
-//! of the old fill's `done`. What follows (the root's published exports, the records) reads the
-//! scopes as before.
-//!
-//! A module's in-memory read list (`Resolved::reads`) is left empty: no record holds it (the
-//! records are written from the scopes; the crate's read list is the questions asked of its
-//! dependencies, `crate::asked`), and the old core's incremental re-solve (`again.rs`) does not
-//! run on these scopes.
+//! Drive macro expansion as the cells resolve each call, then write the module scopes.
 
 use blaze_hash::HashMap;
 use blaze_id::ItemKey;
@@ -18,7 +10,7 @@ use super::{BuiltDeps, CellError, Cells, EnumNames, FragId, MemberRefusal, Membe
 use crate::Def;
 use crate::facts::ScopeFacts;
 use crate::resolve::Built;
-use crate::scope::{ReadList, Resolved};
+use crate::scope::Resolved;
 use crate::task::NamesPart;
 
 /// The most rounds of made modules (blocks and expansions' modules found after a run) one
@@ -226,7 +218,7 @@ pub(crate) fn solve_and_write<'a, F: ScopeFacts<Name = &'a str>, P: crate::task:
                 if unknown > 0 {
                     return Err(Unwritten::Unknown { module: k, count: unknown, why: c.first_unknown(&ix, k) });
                 }
-                done.insert(k, Resolved { scope, reads: ReadList { entries: AVec::new_in(out_alloc) } });
+                done.insert(k, Resolved { scope });
             }
         } else {
             for &k in keys.iter() {
@@ -234,13 +226,13 @@ pub(crate) fn solve_and_write<'a, F: ScopeFacts<Name = &'a str>, P: crate::task:
                 if unknown > 0 {
                     return Err(Unwritten::Unknown { module: k, count: unknown, why: c.first_unknown(&ix, k) });
                 }
-                done.insert(k, Resolved { scope, reads: ReadList { entries: AVec::new_in(out_alloc) } });
+                done.insert(k, Resolved { scope });
             }
         }
         // The modules outside the group a member read: their scopes as their records hold them.
         if let Some(r) = &records {
             for (k, view) in r.recorded.borrow().iter() {
-                done.insert(*k, Resolved { scope: ScopeBuilder::from(view, out_alloc), reads: ReadList { entries: AVec::new_in(out_alloc) } });
+                done.insert(*k, Resolved { scope: ScopeBuilder::from(view, out_alloc) });
             }
         }
         let mut added_externs: AVec<'a, (&'a str, ItemKey)> = AVec::with_capacity_in(c.outer.added.len(), out_alloc);

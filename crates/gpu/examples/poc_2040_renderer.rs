@@ -3,9 +3,9 @@
 //!   `DescriptorHeap`, `HazardTracker` auto-synthesized `BarrierCmd`s, `TimelineSignal` split
 //!   barriers, thin PSO `PipelineKey` stability across mirrored `DynamicDrawState`, and
 //!   TDR-bounded `UnifiedCmdBuf::spawn_wave`).
-//! - CuTe-style XOR-swizzled `gpu::layout` (`check_bank_conflicts` → `ConflictFreeProof` on
-//!   `BankConfig::APPLE_32` and `BankConfig::NVIDIA_32`) and multi-vendor `gpu::schedule`
-//!   (`verify_schedule` on `TargetModel::APPLE_M4`).
+//! - CuTe-style XOR-swizzled `gpu::layout` (`CuteLayout::check_bank_conflicts` →
+//!   `ConflictFreeProof` on `BankConfig::APPLE_32` and `BankConfig::NVIDIA_32`) and multi-vendor
+//!   `gpu::schedule` (`verify_schedule` on `TargetModel::APPLE_M4`).
 //! - Hardware-style `gpu::ray` (`HostTlas`, `Tlas::trace`, `RayQuery` over triangle mesh +
 //!   procedural sphere AABBs) executed wave-by-wave through persistent `gpu::worklist::run_worklist`.
 //! - Zero-dependency pure-Rust RGB24 PNG encoder outputting a 640×360 ACES-tonemapped render.
@@ -27,9 +27,8 @@ use gpu::emit_abi::{
 };
 use gpu::emit_lir::{GpuBackendTarget, compile_bound_kernel_verified};
 use gpu::layout::{
-    AccessAxis, BankConfig, ConflictFreeProof, CuteLayout, Layout, LayoutConstraintKind,
-    LayoutEdgeKind, LayoutGraph, LayoutNode, Mode, SpaceKind, Swizzle, TvLayout,
-    check_bank_conflicts, infer_tile_layouts,
+    BankConfig, ConflictFreeProof, CuteLayout, LayoutConstraintKind, LayoutEdgeKind, LayoutGraph,
+    LayoutNode, Mode, SpaceKind, Swizzle, TvLayout, infer_tile_layouts,
 };
 use gpu::math::{
     abs, cos, cross, dot, exp, floor, fract, lerp, normalize, pow, reflect, saturate, sin, smoothstep, sqrt,
@@ -156,10 +155,8 @@ struct AbiFrameReport {
 
 /// Summary of static layout, unified CPU+GPU PL stack & multi-vendor schedule proofs.
 struct VerificationReport {
-    apple_row_proof: ConflictFreeProof,
-    apple_col_proof: ConflictFreeProof,
-    nvidia_row_proof: ConflictFreeProof,
-    nvidia_col_proof: ConflictFreeProof,
+    apple_proof: ConflictFreeProof,
+    nvidia_proof: ConflictFreeProof,
     m4_schedule: VerifiedSchedule,
     tv_threads: u32,
     tv_vals_per_thread: u32,
@@ -329,16 +326,14 @@ fn setup_abi_frame(
 
 fn verify_layouts_and_schedule() -> VerificationReport {
     let swizzle = Swizzle::xor(5, 0, 5);
-    let tile_layout = Layout::row_major(32, 32).with_swizzle(swizzle);
+    let tile_layout = CuteLayout::row_major(32, 32).with_swizzle(swizzle);
 
-    let apple_row_proof =
-        check_bank_conflicts(tile_layout, 4, AccessAxis::Row, BankConfig::APPLE_32).expect("Apple M4 row conflict-free");
-    let apple_col_proof =
-        check_bank_conflicts(tile_layout, 4, AccessAxis::Col, BankConfig::APPLE_32).expect("Apple M4 col conflict-free");
-    let nvidia_row_proof =
-        check_bank_conflicts(tile_layout, 4, AccessAxis::Row, BankConfig::NVIDIA_32).expect("NVIDIA row conflict-free");
-    let nvidia_col_proof =
-        check_bank_conflicts(tile_layout, 4, AccessAxis::Col, BankConfig::NVIDIA_32).expect("NVIDIA col conflict-free");
+    let apple_proof = tile_layout
+        .check_bank_conflicts(4, BankConfig::APPLE_32)
+        .expect("Apple M4 conflict-free");
+    let nvidia_proof = tile_layout
+        .check_bank_conflicts(4, BankConfig::NVIDIA_32)
+        .expect("NVIDIA conflict-free");
 
     let tile_schedule = Schedule {
         tile_m: 32,
@@ -356,10 +351,9 @@ fn verify_layouts_and_schedule() -> VerificationReport {
     let m4_schedule = verify_schedule(tile_schedule, &TargetModel::APPLE_M4).expect("schedule valid for Apple M4");
 
     // CuTe hierarchical logical_divide + Thread-Value partition.
-    let tile_a_cute = m4_schedule.tile_a_cute();
+    let tile_a_cute = m4_schedule.tile_a_layout();
     let tiler = CuteLayout::new(&[Mode::new(8, 1), Mode::new(8, 32)]).expect("8x8 CuTe tiler");
-    let (cute_tile, cute_rest) = Layout::row_major(32, 32)
-        .to_cute()
+    let (cute_tile, cute_rest) = CuteLayout::row_major(32, 32)
         .logical_divide(&tiler)
         .expect("CuTe logical_divide");
     assert_eq!(cute_tile.size() * cute_rest.size(), 32 * 32);
@@ -455,10 +449,8 @@ fn verify_layouts_and_schedule() -> VerificationReport {
     assert!(lir_safety_cert.uniform_barriers >= 1);
 
     VerificationReport {
-        apple_row_proof,
-        apple_col_proof,
-        nvidia_row_proof,
-        nvidia_col_proof,
+        apple_proof,
+        nvidia_proof,
         m4_schedule,
         tv_threads: tv_layout.num_threads(),
         tv_vals_per_thread: tv_layout.vals_per_thread(),
@@ -1464,11 +1456,9 @@ fn write_report(
     )?;
     writeln!(
         out,
-        "Bank Conflicts   : 32x32 Swizzle::xor(5,0,5) APPLE_32(row={:?}, col={:?}) NVIDIA_32(row={:?}, col={:?})",
-        verify_report.apple_row_proof,
-        verify_report.apple_col_proof,
-        verify_report.nvidia_row_proof,
-        verify_report.nvidia_col_proof
+        "Bank Conflicts   : 32x32 Swizzle::xor(5,0,5) APPLE_32={:?} NVIDIA_32={:?}",
+        verify_report.apple_proof,
+        verify_report.nvidia_proof
     )?;
     writeln!(
         out,

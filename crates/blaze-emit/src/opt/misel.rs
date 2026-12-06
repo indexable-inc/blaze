@@ -40,6 +40,10 @@ use crate::enc_tls;
 use crate::pass::tls_index::{DESC_ROOT_WORDS, TABLE_LEN_WORDS, TABLE_SLOTS};
 use crate::pass::variadic::{self, VarLoc};
 use crate::pass::{BRK_DIV_OVERFLOW, BRK_DIV_ZERO, BRK_UNREACHABLE, Loc, Regs};
+use crate::tpde_a64::{
+    DirectEncodeOpts, DirectEncodeSink, MInstSink, TpdeLivenessPlan, TpdeStats,
+    supports_tpde_stream,
+};
 
 use super::CallMode;
 use super::bolt::{Bpg2BodyKey, Bpg2View};
@@ -400,6 +404,998 @@ pub(crate) fn emit_mfunc_ssa_a64_with_verify<'a>(
         default_emit_osr_polls(opts),
         alloc,
     )
+}
+
+/// Deferred conditional-branch edge split emitted after the RPO body in [`emit_tpde_stream_a64`].
+#[derive(Clone, Copy)]
+struct DeferredTpdeSplit {
+    split_blk: MBlock,
+    target_lir_blk: Block,
+    target_mblk: MBlock,
+    br_inst: usize,
+    is_then: bool,
+}
+
+/// Zero-`MFunc` TPDE stream-fused AArch64 fast-tier emitter.
+///
+/// Streams verified LIR functions admitted by [`supports_tpde_stream`] directly through `misel`'s
+/// canonical `<S: MInstSink<'a>>` scalar AArch64 lowering primitives into [`DirectEncodeSink`]:
+/// - **Zero `MFunc` allocation**, **zero `mverify`**, **zero `mra_fast`**.
+/// - Pass 1 ([`TpdeLivenessPlan::analyze_lir`]) pins up to 8 innermost-loop φs and cross-block
+///   loop invariants into callee-saved `X19..=X26`.
+/// - Pass 2 ([`DirectEncodeSink`]) fuses O(1) local greedy register allocation + direct AArch64
+///   `u32` word encoding straight into [`Emitted<'a>`].
+pub fn emit_tpde_stream_a64<'a>(
+    verified: Verified<'_>,
+    names: &dyn Names,
+    machine: Machine,
+    call_mode: CallMode,
+    alloc: Alloc<'a>,
+) -> Result<(Emitted<'a>, TpdeStats), TierError> {
+    if machine.arch != Arch::Arm64 || machine.os == Os::Device {
+        return Err(TierError::Machine { tier: TierName::Fast, machine });
+    }
+    let view = verified.view();
+    if !supports_tpde_stream(view) {
+        return Err(TierError::Refused {
+            tier: TierName::Fast,
+            inst: None,
+            what: "function outside TPDE zero-MFunc streaming subset",
+        });
+    }
+
+    // 1. Lay out local stack slots at `SP + 0..stack_bytes` (below spill slots).
+    let mut slot_off: Vec<u32, Alloc<'a>> = Vec::with_capacity_in(view.slots.len(), alloc);
+    let mut stack_bytes: u32 = 0;
+    for slot in view.slots {
+        let align = 1u32 << u32::from(slot.align);
+        let off = align_up_u32(stack_bytes, align)
+            .ok_or(TierError::TooLarge { tier: TierName::Fast, what: "local stack slots" })?;
+        slot_off.push(off);
+        stack_bytes = off
+            .checked_add(slot.size)
+            .ok_or(TierError::TooLarge { tier: TierName::Fast, what: "local stack slots" })?;
+    }
+
+    // 2. Pass 1: loop-contiguous RPO + coarse liveness + X19..=X26 innermost-loop φ pinning.
+    let plan = TpdeLivenessPlan::analyze_lir(view, alloc);
+    let mut rpo_order: Vec<u32, Alloc<'a>> = Vec::with_capacity_in(plan.rpo_order.len(), alloc);
+    rpo_order.extend_from_slice(plan.rpo_order.as_slice());
+    let mut block_preds: Vec<u32, Alloc<'a>> = Vec::with_capacity_in(plan.block_preds.len(), alloc);
+    block_preds.extend_from_slice(plan.block_preds.as_slice());
+    let mut block_loop_depth: Vec<u32, Alloc<'a>> =
+        Vec::with_capacity_in(plan.block_loop_depth.len(), alloc);
+    block_loop_depth.extend_from_slice(plan.block_loop_depth.as_slice());
+    let mut use_count: Vec<u32, Alloc<'a>> = Vec::with_capacity_in(plan.use_count.len(), alloc);
+    use_count.extend_from_slice(plan.use_count.as_slice());
+
+    // 3. Linear pre-scan of inline constants (`Iconst`/`IconstWide`/`Null`/`Uninit`) and
+    //    same-block single-use `Icmp` -> `Br` fusions (no `MFunc` allocation).
+    let n_insts = view.len();
+    let mut const_u64: Vec<Option<u64>, Alloc<'a>> = vec_filled(n_insts, None, alloc);
+    let mut fused_cmp: Vec<u8, Alloc<'a>> = vec_filled(n_insts, 0u8, alloc);
+    for inst in 0..n_insts {
+        let op = view.op(inst);
+        let ty = ty_at(&view, inst);
+        let mut o = view.operands(inst);
+        match op {
+            Op::Iconst => {
+                let raw = o.imm();
+                let bits = int_bits(ty);
+                let val = if bits == 64 {
+                    i64::from(raw.cast_signed()).cast_unsigned()
+                } else {
+                    u64::from(raw) & bit_mask(bits)
+                };
+                set(&mut const_u64, inst, Some(val));
+            }
+            Op::IconstWide => {
+                let words = o.constant();
+                let w0 = words.first().copied().unwrap_or(0);
+                let w1 = words.get(1).copied().unwrap_or(0);
+                set(&mut const_u64, inst, Some(u64::from(w0) | (u64::from(w1) << 32)));
+            }
+            Op::Null | Op::Uninit => {
+                set(&mut const_u64, inst, Some(0));
+            }
+            _ => {}
+        }
+    }
+    for &b_u32 in rpo_order.iter() {
+        let range = view.block(Block(b_u32));
+        if range.is_empty() {
+            continue;
+        }
+        let last = range.end - 1;
+        if view.op(last) == Op::Br {
+            let cond_val = view.operands(last).value();
+            let ci = cond_val.index();
+            if ci >= range.start
+                && ci < last
+                && view.op(ci) == Op::Icmp
+                && at(&use_count, ci, 0) == 1
+            {
+                set(&mut fused_cmp, ci, 1);
+            }
+        }
+    }
+
+    // 4. Initialize zero-MIR `DirectEncodeSink` and declare one `MBlock` per LIR block.
+    let mut sink = DirectEncodeSink::new(DirectEncodeOpts {
+        machine,
+        plan,
+        stack_bytes,
+        emit_frame: true,
+        alloc,
+    })?;
+    let n_blocks = view.blocks();
+    let mut mblocks: Vec<MBlock, Alloc<'a>> = Vec::with_capacity_in(n_blocks, alloc);
+    for b in 0..n_blocks {
+        let align16 = b != 0 && at(&block_loop_depth, b, 0) > 0 && at(&block_preds, b, 0) > 1;
+        mblocks.push(sink.new_block(align16));
+    }
+
+    // Helper closure: resolve a LIR `Value` to `MReg` (folding `0` to `XZR` when allowed and
+    // materializing non-zero constants into a 1-use temporary `VReg` so they never spill).
+    let get_val = |sink: &mut DirectEncodeSink<'a>,
+                   val: Value,
+                   allow_xzr: bool|
+     -> Result<MReg, TierError> {
+        let idx = val.index();
+        if let Some(c) = at(&const_u64, idx, None) {
+            if allow_xzr && c == 0 {
+                return Ok(MReg::XZR);
+            }
+            let wide = int_bits(view.ty(val)) == 64;
+            let tmp = emit_materialize_int_const_sink(sink, c, wide, 1)?;
+            return Ok(MReg::V(tmp));
+        }
+        Ok(MReg::V(VReg(val.0)))
+    };
+
+    // Helper closure: build parallel-copy pairs for an edge `(target_blk, args)` inside the open
+    // block, omitting dead block parameters (`use_count == 0`) and identity copies.
+    let build_edge_pairs = |sink: &mut DirectEncodeSink<'a>,
+                            target_blk: Block,
+                            args: blaze_lir::op::Values<'_>,
+                            out: &mut Vec<(MReg, MReg), Alloc<'a>>|
+     -> Result<(), TierError> {
+        out.clear();
+        for (param_inst, arg_val) in view.params(target_blk).zip(args.iter()) {
+            if at(&use_count, param_inst, 0) == 0 {
+                continue;
+            }
+            let Some(p_u32) = u32_of(param_inst) else {
+                return Err(TierError::TooLarge { tier: TierName::Fast, what: "LIR value index" });
+            };
+            let dst = MReg::V(VReg(p_u32));
+            let src = get_val(sink, arg_val, true)?;
+            if dst != src {
+                out.push((dst, src));
+            }
+        }
+        Ok(())
+    };
+
+    // 5. Bind ABI entry parameters (`X0..X7`) before opening block 0 so back-edges jumping to
+    //    block 0 never re-execute parameter moves. Narrow params (`I1`/`I8`/`I16`/`I32`) are
+    //    zero-extended immediately to establish the SSA narrow invariant.
+    let entry_loops = at(&block_preds, 0, 0) > 0;
+    for (idx, param_inst) in view.params(Block(0)).enumerate() {
+        if at(&use_count, param_inst, 0) == 0 {
+            continue;
+        }
+        let r = u8::try_from(idx).unwrap_or(0);
+        let p_u32 = u32_of(param_inst)
+            .ok_or(TierError::TooLarge { tier: TierName::Fast, what: "LIR value index" })?;
+        let v = VReg(p_u32);
+        let bits = int_bits(ty_at(&view, param_inst));
+        if bits == 64 {
+            sink.bind_entry_vreg(v, PReg::Gpr(r), entry_loops)?;
+        } else if bits == 32 {
+            sink.emit_inst(
+                MOp::Mov { dst: MReg::V(v), src: MReg::gpr(r), wide: false },
+                MInstFlags::NONE,
+                &[],
+            )?;
+        } else {
+            emit_narrow_mask_sink(&mut sink, MReg::V(v), MReg::gpr(r), bits)?;
+        }
+    }
+    if entry_loops {
+        sink.flush_entry_locals()?;
+    }
+
+    // 6. Stream every reachable basic block in loop-contiguous RPO order directly through `misel`'s
+    //    canonical `<S: MInstSink>` primitives into `DirectEncodeSink`.
+    let has_cssc = (machine.features & Machine::CSSC) != 0;
+    let mut dummy_vflag: u32 = 0;
+    let mut scratch_pairs: Vec<(MReg, MReg), Alloc<'a>> = Vec::with_capacity_in(16, alloc);
+    let mut deferred_splits: Vec<DeferredTpdeSplit, Alloc<'a>> = Vec::with_capacity_in(8, alloc);
+    let mut div_zero_trap: Option<MBlock> = None;
+    let mut div_ovf_trap: Option<MBlock> = None;
+
+    for (rpo_i, &b_u32) in rpo_order.iter().enumerate() {
+        let bi = to_idx(b_u32);
+        let align16 = bi != 0 && at(&block_loop_depth, bi, 0) > 0 && at(&block_preds, bi, 0) > 1;
+        let next_lir_blk = rpo_order.get(rpo_i + 1).copied();
+        sink.begin_block(at(&mblocks, bi, MBlock(0)), align16)?;
+
+        for inst in view.block(Block(b_u32)) {
+            if at(&fused_cmp, inst, 0) != 0 {
+                continue;
+            }
+            let op = view.op(inst);
+            if matches!(
+                op,
+                Op::Param
+                    | Op::Iconst
+                    | Op::IconstWide
+                    | Op::Null
+                    | Op::Uninit
+                    | Op::Assume
+                    | Op::SlotLive
+                    | Op::SlotDead
+            ) {
+                continue;
+            }
+            let res_ty = ty_at(&view, inst);
+            let flags = view.flags(inst);
+            let dst = VReg(u32_of(inst).unwrap_or(0));
+            let mut o = view.operands(inst);
+
+            match op {
+                Op::Freeze
+                | Op::PtrAddr
+                | Op::Expose
+                | Op::FromExposed
+                | Op::Zext
+                | Op::Bitcast => {
+                    let a = o.value();
+                    let sr = get_val(&mut sink, a, true)?;
+                    sink.emit_inst(
+                        MOp::Mov { dst: MReg::V(dst), src: sr, wide: true },
+                        MInstFlags::NONE,
+                        &[],
+                    )?;
+                }
+
+                Op::PtrWithAddr => {
+                    let _p = o.value();
+                    let addr = o.value();
+                    let sr = get_val(&mut sink, addr, true)?;
+                    sink.emit_inst(
+                        MOp::Mov { dst: MReg::V(dst), src: sr, wide: true },
+                        MInstFlags::NONE,
+                        &[],
+                    )?;
+                }
+
+                Op::Sext => {
+                    let a = o.value();
+                    let from_bits = int_bits(view.ty(a));
+                    let to_bits = int_bits(res_ty);
+                    let ar = get_val(&mut sink, a, false)?;
+                    emit_scalar_sext_sink(&mut sink, dst, ar, from_bits, to_bits)?;
+                }
+
+                Op::Trunc => {
+                    let a = o.value();
+                    let to_bits = int_bits(res_ty);
+                    let ar = get_val(&mut sink, a, true)?;
+                    if to_bits == 32 {
+                        sink.emit_inst(
+                            MOp::Mov { dst: MReg::V(dst), src: ar, wide: false },
+                            MInstFlags::NONE,
+                            &[],
+                        )?;
+                    } else {
+                        emit_narrow_mask_sink(&mut sink, MReg::V(dst), ar, to_bits)?;
+                    }
+                }
+
+                Op::SlotAddr => {
+                    let off = at(&slot_off, o.slot().index(), 0);
+                    emit_sp_plus_off_sink(&mut sink, MReg::V(dst), off)?;
+                }
+
+                Op::PtrAdd => {
+                    let p = o.value();
+                    let by = o.value();
+                    let base = get_val(&mut sink, p, false)?;
+                    let by_bits = int_bits(view.ty(by));
+                    if let Some(c) = at(&const_u64, by.index(), None) {
+                        emit_ptr_add_const_sink(
+                            &mut sink,
+                            MReg::V(dst),
+                            base,
+                            sign_extend_u64(c, by_bits),
+                        )?;
+                    } else if by_bits == 64 {
+                        let by_r = get_val(&mut sink, by, true)?;
+                        sink.emit_inst(
+                            MOp::AddReg {
+                                dst: MReg::V(dst),
+                                rn: base,
+                                rm: by_r,
+                                shift: None,
+                                wide: true,
+                                sets_flags: false,
+                            },
+                            MInstFlags::NONE,
+                            &[],
+                        )?;
+                    } else if by_bits == 32 {
+                        let by_r = get_val(&mut sink, by, true)?;
+                        sink.emit_inst(
+                            MOp::AddExt {
+                                dst: MReg::V(dst),
+                                rn: base,
+                                rm: by_r,
+                                ext: MExt::Sxtw,
+                                wide: true,
+                                sets_flags: false,
+                            },
+                            MInstFlags::NONE,
+                            &[],
+                        )?;
+                    } else {
+                        let by_raw = get_val(&mut sink, by, false)?;
+                        let by_s = emit_sign_extend_sink(&mut sink, by_raw, by_bits, true, 1)?;
+                        sink.emit_inst(
+                            MOp::AddReg {
+                                dst: MReg::V(dst),
+                                rn: base,
+                                rm: by_s,
+                                shift: None,
+                                wide: true,
+                                sets_flags: false,
+                            },
+                            MInstFlags::NONE,
+                            &[],
+                        )?;
+                    }
+                }
+
+                Op::Add | Op::Sub => {
+                    let mut a = o.value();
+                    let mut b = o.value();
+                    let is_sub = op == Op::Sub;
+                    if !is_sub
+                        && at(&const_u64, a.index(), None).is_some()
+                        && at(&const_u64, b.index(), None).is_none()
+                    {
+                        core::mem::swap(&mut a, &mut b);
+                    }
+                    let bits = int_bits(res_ty);
+                    let rhs_const = at(&const_u64, b.index(), None).filter(|&c| {
+                        let masked = c & bit_mask(bits);
+                        let neg = (0u64.wrapping_sub(masked)) & bit_mask(bits);
+                        encode_add_sub_imm12(masked).is_some()
+                            || encode_add_sub_imm12(neg).is_some()
+                    });
+                    let ar = get_val(&mut sink, a, rhs_const.is_none())?;
+                    let br = if rhs_const.is_some() {
+                        MReg::XZR
+                    } else {
+                        get_val(&mut sink, b, true)?
+                    };
+                    emit_scalar_add_sub_sink(&mut sink, dst, ar, br, rhs_const, bits, is_sub)?;
+                }
+
+                Op::Mul => {
+                    let a = o.value();
+                    let b = o.value();
+                    let ar = get_val(&mut sink, a, true)?;
+                    let br = get_val(&mut sink, b, true)?;
+                    emit_scalar_mul_sink(&mut sink, dst, ar, br, int_bits(res_ty))?;
+                }
+
+                Op::Umulhi | Op::Smulhi => {
+                    let a = o.value();
+                    let b = o.value();
+                    let bits = int_bits(res_ty);
+                    let ar = get_val(&mut sink, a, bits == 64)?;
+                    let br = get_val(&mut sink, b, bits == 64)?;
+                    emit_scalar_umulhi_smulhi_sink(&mut sink, dst, op == Op::Smulhi, ar, br, bits)?;
+                }
+
+                Op::Udiv | Op::Sdiv | Op::Urem | Op::Srem => {
+                    let a = o.value();
+                    let b = o.value();
+                    let ar = get_val(&mut sink, a, false)?;
+                    let br = get_val(&mut sink, b, false)?;
+                    let zero_blk = if !flags.contains(Flags::NONZERO) {
+                        Some(*div_zero_trap.get_or_insert_with(|| sink.new_block(false)))
+                    } else {
+                        None
+                    };
+                    let ovf_blk = if op == Op::Sdiv && !flags.contains(Flags::NSW) {
+                        Some(*div_ovf_trap.get_or_insert_with(|| sink.new_block(false)))
+                    } else {
+                        None
+                    };
+                    emit_scalar_div_rem_sink(
+                        &mut sink,
+                        &mut dummy_vflag,
+                        dst,
+                        op,
+                        ar,
+                        br,
+                        int_bits(res_ty),
+                        zero_blk,
+                        ovf_blk,
+                        None,
+                        None,
+                    )?;
+                }
+
+                Op::Neg => {
+                    let a = o.value();
+                    let ar = get_val(&mut sink, a, true)?;
+                    emit_scalar_neg_sink(&mut sink, dst, ar, int_bits(res_ty))?;
+                }
+
+                Op::Not => {
+                    let a = o.value();
+                    let ar = get_val(&mut sink, a, true)?;
+                    emit_scalar_not_sink(&mut sink, dst, ar, int_bits(res_ty))?;
+                }
+
+                Op::And | Op::Or | Op::Xor => {
+                    let mut a = o.value();
+                    let mut b = o.value();
+                    if at(&const_u64, a.index(), None).is_some()
+                        && at(&const_u64, b.index(), None).is_none()
+                    {
+                        core::mem::swap(&mut a, &mut b);
+                    }
+                    let bits = int_bits(res_ty);
+                    let wide = bits == 64;
+                    let kind = match op {
+                        Op::And => LogicalKind::And,
+                        Op::Or => LogicalKind::Orr,
+                        _ => LogicalKind::Eor,
+                    };
+                    let rhs_const = at(&const_u64, b.index(), None).filter(|&c| {
+                        let masked = c & bit_mask(bits);
+                        let enc_w = if wide { 64 } else { 32 };
+                        (kind == LogicalKind::And
+                            && (masked == 0
+                                || masked == 0xff
+                                || masked == 0xffff
+                                || (wide && masked == 0xffff_ffff)))
+                            || enc::logical_imm(masked, enc_w).is_some()
+                    });
+                    let ar = get_val(&mut sink, a, true)?;
+                    let br = if rhs_const.is_some() {
+                        MReg::XZR
+                    } else {
+                        get_val(&mut sink, b, true)?
+                    };
+                    emit_scalar_logical_sink(&mut sink, dst, kind, ar, br, rhs_const, bits)?;
+                }
+
+                Op::Shl | Op::Lshr | Op::Ashr => {
+                    let a = o.value();
+                    let b = o.value();
+                    let bits = int_bits(res_ty);
+                    if bits == 1 {
+                        let ar = get_val(&mut sink, a, true)?;
+                        sink.emit_inst(
+                            MOp::Mov { dst: MReg::V(dst), src: ar, wide: false },
+                            MInstFlags::NONE,
+                            &[],
+                        )?;
+                    } else if let Some(c) = at(&const_u64, b.index(), None) {
+                        let amt = trunc_u32(c) & (bits - 1);
+                        let ar = get_val(&mut sink, a, true)?;
+                        if amt == 0 {
+                            sink.emit_inst(
+                                MOp::Mov { dst: MReg::V(dst), src: ar, wide: bits == 64 },
+                                MInstFlags::NONE,
+                                &[],
+                            )?;
+                        } else {
+                            emit_scalar_shift_const_sink(&mut sink, dst, op, ar, amt, bits)?;
+                        }
+                    } else {
+                        let ar = get_val(&mut sink, a, true)?;
+                        let br = get_val(&mut sink, b, true)?;
+                        emit_scalar_shift_var_sink(&mut sink, dst, op, ar, br, bits)?;
+                    }
+                }
+
+                Op::Rotl | Op::Rotr => {
+                    let a = o.value();
+                    let b = o.value();
+                    let bits = int_bits(res_ty);
+                    if bits == 1 {
+                        let ar = get_val(&mut sink, a, true)?;
+                        sink.emit_inst(
+                            MOp::Mov { dst: MReg::V(dst), src: ar, wide: false },
+                            MInstFlags::NONE,
+                            &[],
+                        )?;
+                    } else if let Some(c) = at(&const_u64, b.index(), None) {
+                        let raw_k = trunc_u32(c) & (bits - 1);
+                        let rotr_k = if op == Op::Rotr { raw_k } else { (bits - raw_k) & (bits - 1) };
+                        let ar = get_val(&mut sink, a, true)?;
+                        if rotr_k == 0 {
+                            sink.emit_inst(
+                                MOp::Mov { dst: MReg::V(dst), src: ar, wide: bits == 64 },
+                                MInstFlags::NONE,
+                                &[],
+                            )?;
+                        } else {
+                            emit_scalar_rotate_const_sink(&mut sink, dst, ar, rotr_k, bits)?;
+                        }
+                    } else {
+                        let ar = get_val(&mut sink, a, true)?;
+                        let br = get_val(&mut sink, b, true)?;
+                        emit_scalar_rotate_var_sink(&mut sink, dst, op, ar, br, bits)?;
+                    }
+                }
+
+                Op::Clz | Op::Ctz | Op::Bswap | Op::Bitrev => {
+                    let a = o.value();
+                    let ar = get_val(&mut sink, a, true)?;
+                    emit_scalar_bitop_sink(&mut sink, dst, op, ar, int_bits(res_ty))?;
+                }
+
+                Op::Umin | Op::Umax | Op::Smin | Op::Smax => {
+                    let a = o.value();
+                    let b = o.value();
+                    let ar = get_val(&mut sink, a, true)?;
+                    let br = get_val(&mut sink, b, true)?;
+                    emit_scalar_minmax_sink(
+                        &mut sink,
+                        &mut dummy_vflag,
+                        dst,
+                        op,
+                        ar,
+                        br,
+                        int_bits(res_ty),
+                        has_cssc,
+                    )?;
+                }
+
+                Op::UaddSat | Op::UsubSat | Op::SaddSat | Op::SsubSat => {
+                    let a = o.value();
+                    let b = o.value();
+                    let bits = int_bits(res_ty);
+                    let imm_ok = matches!(op, Op::UsubSat)
+                        || (op == Op::UaddSat && (bits == 32 || bits == 64));
+                    let b_const = if imm_ok {
+                        at(&const_u64, b.index(), None)
+                            .filter(|&c| encode_add_sub_imm12(c & bit_mask(bits)).is_some())
+                    } else {
+                        None
+                    };
+                    let ar = get_val(&mut sink, a, b_const.is_none() && (bits >= 32 || matches!(op, Op::UaddSat | Op::UsubSat)))?;
+                    let br = if b_const.is_some() {
+                        MReg::XZR
+                    } else {
+                        get_val(&mut sink, b, bits >= 32 || matches!(op, Op::UaddSat | Op::UsubSat))?
+                    };
+                    emit_scalar_sat_arith_sink(
+                        &mut sink,
+                        &mut dummy_vflag,
+                        dst,
+                        op,
+                        ar,
+                        br,
+                        b_const,
+                        bits,
+                    )?;
+                }
+
+                Op::Icmp => {
+                    let mut ic = o.int_cond();
+                    let mut a = o.value();
+                    let mut b = o.value();
+                    if at(&const_u64, a.index(), None).is_some()
+                        && at(&const_u64, b.index(), None).is_none()
+                    {
+                        core::mem::swap(&mut a, &mut b);
+                        ic = swap_int_cond(ic);
+                    }
+                    let bits = int_bits(view.ty(a));
+                    let signed = matches!(
+                        ic,
+                        IntCond::Slt | IntCond::Sle | IntCond::Sgt | IntCond::Sge
+                    );
+                    let b_const = if !(signed && bits < 32) {
+                        at(&const_u64, b.index(), None)
+                            .filter(|&c| encode_add_sub_imm12(c & bit_mask(bits)).is_some())
+                    } else {
+                        None
+                    };
+                    let ar = get_val(&mut sink, a, false)?;
+                    let br = if b_const.is_some() {
+                        MReg::XZR
+                    } else {
+                        get_val(&mut sink, b, !(signed && bits < 32))?
+                    };
+                    let (vf, mc) = emit_scalar_icmp_flags_sink(
+                        &mut sink,
+                        &mut dummy_vflag,
+                        ic,
+                        ar,
+                        br,
+                        b_const,
+                        bits,
+                    )?;
+                    emit_cset_sink(&mut sink, dst, vf, mc)?;
+                }
+
+                Op::Select => {
+                    let c = o.value();
+                    let t = o.value();
+                    let f = o.value();
+                    let tr = get_val(&mut sink, t, true)?;
+                    let fr = get_val(&mut sink, f, true)?;
+                    let cr = get_val(&mut sink, c, false)?;
+                    sink.emit_inst(
+                        MOp::CmpImm { rn: cr, imm12: 0, shift12: false, wide: false },
+                        MInstFlags::NONE,
+                        &[],
+                    )?;
+                    sink.emit_inst(
+                        MOp::Csel {
+                            dst: MReg::V(dst),
+                            rn: tr,
+                            rm: fr,
+                            cond: MCond::Ne,
+                            wide: int_bits(res_ty) == 64,
+                        },
+                        MInstFlags::NONE,
+                        &[],
+                    )?;
+                }
+
+                Op::Load => {
+                    let ptr = o.value();
+                    let off = o.offset();
+                    let size = mem_size_for_ty(res_ty).unwrap_or(MemSize::X64);
+                    let base = get_val(&mut sink, ptr, false)?;
+                    let addr = emit_addr_base_off_sink(&mut sink, base, i64::from(off), size)?;
+                    emit_scalar_load_sink(
+                        &mut sink,
+                        dst,
+                        addr,
+                        res_ty,
+                        flags.contains(Flags::VOLATILE),
+                    )?;
+                }
+
+                Op::Store => {
+                    let val = o.value();
+                    let ptr = o.value();
+                    let off = o.offset();
+                    let val_ty = view.ty(val);
+                    let size = mem_size_for_ty(val_ty).unwrap_or(MemSize::X64);
+                    let base = get_val(&mut sink, ptr, false)?;
+                    let addr = emit_addr_base_off_sink(&mut sink, base, i64::from(off), size)?;
+                    let sr = get_val(&mut sink, val, true)?;
+                    emit_scalar_store_sink(
+                        &mut sink,
+                        sr,
+                        addr,
+                        val_ty,
+                        flags.contains(Flags::VOLATILE),
+                    )?;
+                }
+
+                Op::Call | Op::CallIndirect => {
+                    let is_indirect = op == Op::CallIndirect;
+                    let callee_indirect = if is_indirect { Some(o.value()) } else { None };
+                    let callee_ref = if !is_indirect { Some(o.reference()) } else { None };
+                    let _sig_id = o.sig();
+                    let args = o.values();
+
+                    scratch_pairs.clear();
+                    for (ai, arg_val) in args.iter().enumerate() {
+                        let sr = get_val(&mut sink, arg_val, true)?;
+                        let reg = u8::try_from(ai).unwrap_or(0);
+                        scratch_pairs.push((MReg::gpr(reg), sr));
+                    }
+                    if !scratch_pairs.is_empty() {
+                        sink.emit_parallel_copy(&scratch_pairs, MInstFlags::NONE)?;
+                    }
+
+                    if let Some(ref_id) = callee_ref {
+                        let ref_rec = view.reference(ref_id);
+                        let outside = Outside::Func(ref_rec.place);
+                        let Some(named) = names.name(outside) else {
+                            return Err(TierError::NoName { tier: TierName::Fast, of: outside });
+                        };
+                        let target_id = match named {
+                            Named::Symbol(sym) => {
+                                sink.add_target(Target { space: Space::Func, symbol: sym })
+                            }
+                            Named::C(c_name) => sink.add_outside(c_name),
+                            Named::WeakC(c_name) => sink.add_weak_outside(c_name),
+                        };
+                        emit_direct_call_site_sink(
+                            &mut sink,
+                            call_mode,
+                            target_id,
+                            CallClobbers::C_ABI_ARM64,
+                        )?;
+                    } else if let Some(callee_val) = callee_indirect {
+                        let cr = get_val(&mut sink, callee_val, false)?;
+                        sink.emit_inst(
+                            MOp::Blr { target: cr },
+                            MInstFlags::CALL.union(MInstFlags::PINNED),
+                            &[],
+                        )?;
+                    }
+
+                    if !res_ty.is_none() {
+                        let ret_bits = int_bits(res_ty);
+                        if ret_bits == 64 {
+                            sink.emit_inst(
+                                MOp::Mov {
+                                    dst: MReg::V(dst),
+                                    src: MReg::p(PReg::X0),
+                                    wide: true,
+                                },
+                                MInstFlags::NONE,
+                                &[],
+                            )?;
+                        } else if ret_bits == 32 {
+                            sink.emit_inst(
+                                MOp::Mov {
+                                    dst: MReg::V(dst),
+                                    src: MReg::p(PReg::X0),
+                                    wide: false,
+                                },
+                                MInstFlags::NONE,
+                                &[],
+                            )?;
+                        } else {
+                            emit_narrow_mask_sink(
+                                &mut sink,
+                                MReg::V(dst),
+                                MReg::p(PReg::X0),
+                                ret_bits,
+                            )?;
+                        }
+                    }
+                }
+
+                Op::Jump => {
+                    let tgt = o.target();
+                    build_edge_pairs(&mut sink, tgt.block, tgt.args, &mut scratch_pairs)?;
+                    if !scratch_pairs.is_empty() {
+                        sink.emit_parallel_copy(&scratch_pairs, MInstFlags::NONE)?;
+                    }
+                    if next_lir_blk != Some(tgt.block.0) {
+                        sink.emit_inst(
+                            MOp::B { target: at(&mblocks, tgt.block.index(), MBlock(0)) },
+                            MInstFlags::TERMINATOR,
+                            &[],
+                        )?;
+                    }
+                }
+
+                Op::Br => {
+                    let cond_val = o.value();
+                    let then_tgt = o.target();
+                    let else_tgt = o.target();
+
+                    if let Some(c) = at(&const_u64, cond_val.index(), None) {
+                        let taken = if (c & 1) != 0 { then_tgt } else { else_tgt };
+                        build_edge_pairs(&mut sink, taken.block, taken.args, &mut scratch_pairs)?;
+                        if !scratch_pairs.is_empty() {
+                            sink.emit_parallel_copy(&scratch_pairs, MInstFlags::NONE)?;
+                        }
+                        if next_lir_blk != Some(taken.block.0) {
+                            sink.emit_inst(
+                                MOp::B { target: at(&mblocks, taken.block.index(), MBlock(0)) },
+                                MInstFlags::TERMINATOR,
+                                &[],
+                            )?;
+                        }
+                        continue;
+                    }
+
+                    let edge_needs_split = |tgt: blaze_lir::op::Target<'_>| -> bool {
+                        view.params(tgt.block)
+                            .zip(tgt.args.iter())
+                            .any(|(p_inst, arg_val)| {
+                                at(&use_count, p_inst, 0) > 0
+                                    && (at(&const_u64, arg_val.index(), None).is_some()
+                                        || u32_of(p_inst) != Some(arg_val.0))
+                            })
+                    };
+                    let then_needs_split = edge_needs_split(then_tgt);
+                    let else_needs_split = edge_needs_split(else_tgt);
+                    let then_orig = at(&mblocks, then_tgt.block.index(), MBlock(0));
+                    let else_orig = at(&mblocks, else_tgt.block.index(), MBlock(0));
+
+                    let then_eff = if then_needs_split {
+                        let split_blk = sink.new_block(false);
+                        deferred_splits.push(DeferredTpdeSplit {
+                            split_blk,
+                            target_lir_blk: then_tgt.block,
+                            target_mblk: then_orig,
+                            br_inst: inst,
+                            is_then: true,
+                        });
+                        split_blk
+                    } else {
+                        then_orig
+                    };
+                    let else_eff = if else_needs_split {
+                        let split_blk = sink.new_block(false);
+                        deferred_splits.push(DeferredTpdeSplit {
+                            split_blk,
+                            target_lir_blk: else_tgt.block,
+                            target_mblk: else_orig,
+                            br_inst: inst,
+                            is_then: false,
+                        });
+                        split_blk
+                    } else {
+                        else_orig
+                    };
+
+                    // Choose fallthrough direction to eliminate trailing `b` in loop headers & diamonds.
+                    let (invert_dir, branch_target, fall_target) =
+                        if !then_needs_split && next_lir_blk == Some(then_tgt.block.0) {
+                            (true, else_eff, None)
+                        } else if !else_needs_split && next_lir_blk == Some(else_tgt.block.0) {
+                            (false, then_eff, None)
+                        } else {
+                            (false, then_eff, Some(else_eff))
+                        };
+
+                    if at(&fused_cmp, cond_val.index(), 0) != 0 {
+                        let mut co = view.operands(cond_val.index());
+                        let mut ic = co.int_cond();
+                        let mut a = co.value();
+                        let mut b = co.value();
+                        if invert_dir {
+                            ic = invert_int_cond(ic);
+                        }
+                        if at(&const_u64, a.index(), None).is_some()
+                            && at(&const_u64, b.index(), None).is_none()
+                        {
+                            core::mem::swap(&mut a, &mut b);
+                            ic = swap_int_cond(ic);
+                        }
+                        let bits = int_bits(view.ty(a));
+                        if matches!(ic, IntCond::Eq | IntCond::Ne)
+                            && at(&const_u64, b.index(), None) == Some(0)
+                        {
+                            let ar = get_val(&mut sink, a, true)?;
+                            let wide = bits == 64;
+                            let br_op = if ic == IntCond::Eq {
+                                MOp::Cbz { rt: ar, target: branch_target, wide }
+                            } else {
+                                MOp::Cbnz { rt: ar, target: branch_target, wide }
+                            };
+                            sink.emit_inst(br_op, MInstFlags::TERMINATOR, &[])?;
+                        } else {
+                            let signed = matches!(
+                                ic,
+                                IntCond::Slt | IntCond::Sle | IntCond::Sgt | IntCond::Sge
+                            );
+                            let b_const = if !(signed && bits < 32) {
+                                at(&const_u64, b.index(), None)
+                                    .filter(|&c| encode_add_sub_imm12(c & bit_mask(bits)).is_some())
+                            } else {
+                                None
+                            };
+                            let ar = get_val(&mut sink, a, false)?;
+                            let br = if b_const.is_some() {
+                                MReg::XZR
+                            } else {
+                                get_val(&mut sink, b, !(signed && bits < 32))?
+                            };
+                            let (_, mc) = emit_scalar_icmp_flags_sink(
+                                &mut sink,
+                                &mut dummy_vflag,
+                                ic,
+                                ar,
+                                br,
+                                b_const,
+                                bits,
+                            )?;
+                            sink.emit_inst(
+                                MOp::BCond { cond: mc, target: branch_target },
+                                MInstFlags::TERMINATOR,
+                                &[],
+                            )?;
+                        }
+                    } else {
+                        let cr = get_val(&mut sink, cond_val, true)?;
+                        let br_op = if invert_dir {
+                            MOp::Cbz { rt: cr, target: branch_target, wide: false }
+                        } else {
+                            MOp::Cbnz { rt: cr, target: branch_target, wide: false }
+                        };
+                        sink.emit_inst(br_op, MInstFlags::TERMINATOR, &[])?;
+                    }
+
+                    if let Some(ft) = fall_target {
+                        sink.emit_inst(MOp::B { target: ft }, MInstFlags::TERMINATOR, &[])?;
+                    }
+                }
+
+                Op::Return => {
+                    let vals = o.values();
+                    if let Some(rv) = vals.iter().next() {
+                        let sr = get_val(&mut sink, rv, true)?;
+                        sink.emit_inst(
+                            MOp::Mov { dst: MReg::p(PReg::X0), src: sr, wide: true },
+                            MInstFlags::NONE,
+                            &[],
+                        )?;
+                    }
+                    sink.emit_inst(MOp::Ret, MInstFlags::TERMINATOR, &[])?;
+                }
+
+                Op::Trap => {
+                    let imm = u16_of(o.imm()).unwrap_or(0);
+                    sink.emit_inst(
+                        MOp::Brk { imm },
+                        MInstFlags::TERMINATOR.union(MInstFlags::MAY_TRAP),
+                        &[],
+                    )?;
+                }
+
+                _ => {
+                    return Err(TierError::Refused {
+                        tier: TierName::Fast,
+                        inst: u32_of(inst),
+                        what: op.name(),
+                    });
+                }
+            }
+        }
+        sink.end_block()?;
+    }
+
+    // 7. Emit deferred conditional-branch edge split blocks & lazy div-trap cold blocks.
+    for split in deferred_splits.iter().copied() {
+        sink.begin_block(split.split_blk, false)?;
+        let mut o = view.operands(split.br_inst);
+        let _cond = o.value();
+        let then_tgt = o.target();
+        let else_tgt = o.target();
+        let args = if split.is_then { then_tgt.args } else { else_tgt.args };
+        build_edge_pairs(&mut sink, split.target_lir_blk, args, &mut scratch_pairs)?;
+        if !scratch_pairs.is_empty() {
+            sink.emit_parallel_copy(&scratch_pairs, MInstFlags::NONE)?;
+        }
+        sink.emit_inst(MOp::B { target: split.target_mblk }, MInstFlags::TERMINATOR, &[])?;
+        sink.end_block()?;
+    }
+    if let Some(tblk) = div_zero_trap {
+        sink.begin_block(tblk, false)?;
+        let imm = u16_of(BRK_DIV_ZERO).unwrap_or(0xff00);
+        sink.emit_inst(
+            MOp::Brk { imm },
+            MInstFlags::TERMINATOR.union(MInstFlags::MAY_TRAP),
+            &[],
+        )?;
+        sink.end_block()?;
+    }
+    if let Some(tblk) = div_ovf_trap {
+        sink.begin_block(tblk, false)?;
+        let imm = u16_of(BRK_DIV_OVERFLOW).unwrap_or(0xff01);
+        sink.emit_inst(
+            MOp::Brk { imm },
+            MInstFlags::TERMINATOR.union(MInstFlags::MAY_TRAP),
+            &[],
+        )?;
+        sink.end_block()?;
+    }
+
+    sink.finish_emitted()
 }
 
 fn emit_mfunc_ssa_a64_inner<'a>(
@@ -3182,18 +4178,129 @@ blaze_own::soa! {
 }
 
 // -----------------------------------------------------------------------------
-// Shared AArch64 Scalar Op-Lowering Primitives (Rule 30: one home shared by
-// `misel::Selector` and `direct_isel::DirectFastIselSink`)
+// Shared AArch64 Scalar Op-Lowering Primitives (Rule 30: one canonical home
+// generic over `<S: MInstSink>` shared by `misel::Selector` (Opt `MFunc`) and
+// `misel::emit_tpde_stream_a64` (zero-`MFunc` Fast `DirectEncodeSink`)).
 // -----------------------------------------------------------------------------
+
+/// Zero-cost [`MInstSink`] adapter borrowing `&mut MFunc<'a>` so canonical `<S: MInstSink<'a>>`
+/// scalar lowering primitives drive both `misel::Selector` and `DirectEncodeSink` with zero
+/// duplicated LIR->ARM64 opcode logic (Rule 30).
+struct MFuncRefSink<'f, 'a> {
+    func: &'f mut MFunc<'a>,
+    cur_block: Option<MBlock>,
+    last_inst: Option<MInst>,
+}
+
+impl<'f, 'a> MFuncRefSink<'f, 'a> {
+    #[inline]
+    fn new(func: &'f mut MFunc<'a>) -> Self {
+        Self { func, cur_block: None, last_inst: None }
+    }
+
+    #[inline]
+    fn new_in_block(func: &'f mut MFunc<'a>, cur_block: MBlock) -> Self {
+        Self { func, cur_block: Some(cur_block), last_inst: None }
+    }
+}
+
+impl<'a> MInstSink<'a> for MFuncRefSink<'_, 'a> {
+    type Output = ();
+    type Error = core::convert::Infallible;
+
+    #[inline]
+    fn alloc_vreg(&mut self, class: VRegClass) -> VReg {
+        self.func.alloc_vreg(class)
+    }
+
+    #[inline]
+    fn new_block(&mut self, align16: bool) -> MBlock {
+        self.func.new_block(align16)
+    }
+
+    #[inline]
+    fn begin_block(&mut self, block: MBlock, align16: bool) -> Result<(), Self::Error> {
+        if let Some(prev) = self.cur_block.take() {
+            self.func.end_block(prev);
+        }
+        if let Some(slot) = self.func.block_align16.get_mut(to_idx(block.0)) {
+            *slot = align16;
+        }
+        self.func.begin_block(block);
+        self.cur_block = Some(block);
+        Ok(())
+    }
+
+    #[inline]
+    fn end_block(&mut self) -> Result<(), Self::Error> {
+        if let Some(blk) = self.cur_block.take() {
+            self.func.end_block(blk);
+        }
+        Ok(())
+    }
+
+    #[inline]
+    fn set_vflag_def(&mut self, vflag: u32) {
+        if let Some(mi) = self.last_inst {
+            self.func.set_vflag_def(mi, vflag);
+        }
+    }
+
+    #[inline]
+    fn set_vflag_use(&mut self, vflag: u32) {
+        if let Some(mi) = self.last_inst {
+            self.func.set_vflag_use(mi, vflag);
+        }
+    }
+
+    #[inline]
+    fn emit_inst(
+        &mut self,
+        op: MOp,
+        flags: MInstFlags,
+        notes: &[MNoteKind],
+    ) -> Result<(), Self::Error> {
+        let mi = self.func.push_inst(op, flags);
+        for &note in notes {
+            self.func.attach_note(mi, note);
+        }
+        self.last_inst = Some(mi);
+        Ok(())
+    }
+
+    #[inline]
+    fn emit_parallel_copy(
+        &mut self,
+        pairs: &[(MReg, MReg)],
+        flags: MInstFlags,
+    ) -> Result<(), Self::Error> {
+        let _ = self.func.push_parallel_copy(pairs, flags);
+        Ok(())
+    }
+
+    #[inline]
+    fn finish(self) -> Result<Self::Output, Self::Error> {
+        Ok(())
+    }
+}
+
+/// Emits a fresh `VReg` holding integer constant `imm` (`wide` = 64-bit) with `REMATERIALIZABLE`
+/// and exact expected use count `uses` for streaming sinks.
+fn emit_materialize_int_const_sink<'a, S: MInstSink<'a>>(
+    sink: &mut S,
+    imm: u64,
+    wide: bool,
+    uses: u32,
+) -> Result<VReg, S::Error> {
+    let cls = if wide { VRegClass::Gpr64 } else { VRegClass::Gpr32 };
+    let v = sink.alloc_temp_vreg(cls, uses);
+    sink.emit_inst(MOp::MovImm { dst: MReg::V(v), imm, wide }, MInstFlags::REMATERIALIZABLE, &[])?;
+    Ok(v)
+}
 
 /// Emits a fresh `VReg` holding integer constant `imm` (`wide` = 64-bit) with `REMATERIALIZABLE`.
 pub(super) fn emit_materialize_int_const(mfunc: &mut MFunc<'_>, imm: u64, wide: bool) -> VReg {
-    let cls = if wide { VRegClass::Gpr64 } else { VRegClass::Gpr32 };
-    let v = mfunc.alloc_vreg(cls);
-    mfunc.push_inst(
-        MOp::MovImm { dst: MReg::V(v), imm, wide },
-        MInstFlags::REMATERIALIZABLE,
-    );
+    let Ok(v) = emit_materialize_int_const_sink(&mut MFuncRefSink::new(mfunc), imm, wide, 1);
     v
 }
 
@@ -3230,108 +4337,204 @@ pub(super) fn emit_materialize_fp_const(mfunc: &mut MFunc<'_>, bits: u64, double
     dst
 }
 
-/// Emits `dst = SP + off` for any frame offset ([`super::FrameOffForm`]): one `AddImm`
-/// (marked `REMATERIALIZABLE`) when it encodes, else two instructions through a fresh vreg.
-pub(super) fn emit_sp_plus_off_raw(mfunc: &mut MFunc<'_>, dst: MReg, off: u32) {
+/// Emits `dst = SP + off` for any frame offset ([`super::FrameOffForm`]) into any [`MInstSink`].
+fn emit_sp_plus_off_sink<'a, S: MInstSink<'a>>(
+    sink: &mut S,
+    dst: MReg,
+    off: u32,
+) -> Result<(), S::Error> {
     let form = super::FrameOffForm::of(off);
     let mid = match form {
-        super::FrameOffForm::HighLow(..) => MReg::V(mfunc.alloc_vreg(VRegClass::Gpr64)),
-        super::FrameOffForm::Reg(_) => MReg::V(mfunc.alloc_vreg(VRegClass::Gpr32)),
+        super::FrameOffForm::HighLow(..) => MReg::V(sink.alloc_temp_vreg(VRegClass::Gpr64, 1)),
+        super::FrameOffForm::Reg(_) => MReg::V(sink.alloc_temp_vreg(VRegClass::Gpr32, 1)),
         super::FrameOffForm::Low(_) | super::FrameOffForm::High(_) => dst,
     };
     let (ops, len) = super::frame_off_ops(dst, MReg::SP, off, mid, false);
     let flags = if form.needs_mid() { MInstFlags::NONE } else { MInstFlags::REMATERIALIZABLE };
     for &op in ops.iter().take(len) {
-        mfunc.push_inst(op, flags);
+        sink.emit_inst(op, flags, &[])?;
     }
+    Ok(())
 }
 
-/// Emits `dst = base + off` (signed 64-bit byte offset), choosing `AddImm`/`SubImm` when small.
-pub(super) fn emit_ptr_add_const_raw(mfunc: &mut MFunc<'_>, dst: MReg, base: MReg, off: i64) {
+/// Emits `dst = SP + off` for any frame offset ([`super::FrameOffForm`]): one `AddImm`
+/// (marked `REMATERIALIZABLE`) when it encodes, else two instructions through a fresh vreg.
+pub(super) fn emit_sp_plus_off_raw(mfunc: &mut MFunc<'_>, dst: MReg, off: u32) {
+    let Ok(()) = emit_sp_plus_off_sink(&mut MFuncRefSink::new(mfunc), dst, off);
+}
+
+/// Emits `dst = base + off` (signed 64-bit byte offset) into any [`MInstSink`].
+fn emit_ptr_add_const_sink<'a, S: MInstSink<'a>>(
+    sink: &mut S,
+    dst: MReg,
+    base: MReg,
+    off: i64,
+) -> Result<(), S::Error> {
     if base == MReg::SP {
         if let Ok(frame_off) = u32::try_from(off) {
-            emit_sp_plus_off_raw(mfunc, dst, frame_off);
-            return;
+            return emit_sp_plus_off_sink(sink, dst, frame_off);
         }
-        let sp_copy = MReg::V(mfunc.alloc_vreg(VRegClass::Gpr64));
-        emit_sp_plus_off_raw(mfunc, sp_copy, 0);
-        emit_ptr_add_const_raw(mfunc, dst, sp_copy, off);
-        return;
+        let sp_copy = MReg::V(sink.alloc_temp_vreg(VRegClass::Gpr64, 1));
+        emit_sp_plus_off_sink(sink, sp_copy, 0)?;
+        return emit_ptr_add_const_sink(sink, dst, sp_copy, off);
     }
     if off == 0 {
-        mfunc.push_inst(MOp::Mov { dst, src: base, wide: true }, MInstFlags::NONE);
-        return;
+        return sink.emit_inst(MOp::Mov { dst, src: base, wide: true }, MInstFlags::NONE, &[]);
     }
     if off > 0 {
         let pos = off.cast_unsigned();
         if let Some((imm12, shift12)) = encode_add_sub_imm12(pos) {
-            mfunc.push_inst(
+            return sink.emit_inst(
                 MOp::AddImm { dst, rn: base, imm12, shift12, wide: true, sets_flags: false },
                 MInstFlags::NONE,
+                &[],
             );
-            return;
         }
     } else if let Some(neg) = off.checked_neg() {
         let pos = neg.cast_unsigned();
         if let Some((imm12, shift12)) = encode_add_sub_imm12(pos) {
-            mfunc.push_inst(
+            return sink.emit_inst(
                 MOp::SubImm { dst, rn: base, imm12, shift12, wide: true, sets_flags: false },
                 MInstFlags::NONE,
+                &[],
             );
-            return;
         }
     }
-    let imm_v = emit_materialize_int_const(mfunc, off.cast_unsigned(), true);
-    mfunc.push_inst(
+    let imm_v = emit_materialize_int_const_sink(sink, off.cast_unsigned(), true, 1)?;
+    sink.emit_inst(
         MOp::AddReg { dst, rn: base, rm: MReg::V(imm_v), shift: None, wide: true, sets_flags: false },
         MInstFlags::NONE,
-    );
+        &[],
+    )
+}
+
+/// Emits `dst = base + off` (signed 64-bit byte offset), choosing `AddImm`/`SubImm` when small.
+pub(super) fn emit_ptr_add_const_raw(mfunc: &mut MFunc<'_>, dst: MReg, base: MReg, off: i64) {
+    let Ok(()) = emit_ptr_add_const_sink(&mut MFuncRefSink::new(mfunc), dst, base, off);
+}
+
+/// Masks `src` to low `bits` (`1`, `8`, or `16`), writing into `dst` (32-bit zero-extended).
+fn emit_narrow_mask_sink<'a, S: MInstSink<'a>>(
+    sink: &mut S,
+    dst: MReg,
+    src: MReg,
+    bits: u32,
+) -> Result<(), S::Error> {
+    if bits < 32 {
+        let imms = u8_of(bits - 1).unwrap_or(7);
+        sink.emit_inst(
+            MOp::Ubfm { dst, rn: src, immr: 0, imms, wide: false },
+            MInstFlags::NONE,
+            &[],
+        )?;
+    }
+    Ok(())
 }
 
 /// Masks `src` to low `bits` (`1`, `8`, or `16`), writing into `dst` (32-bit zero-extended).
 pub(super) fn emit_narrow_mask_raw(mfunc: &mut MFunc<'_>, dst: MReg, src: MReg, bits: u32) {
-    if bits < 32 {
-        let imms = u8_of(bits - 1).unwrap_or(7);
-        mfunc.push_inst(MOp::Ubfm { dst, rn: src, immr: 0, imms, wide: false }, MInstFlags::NONE);
+    let Ok(()) = emit_narrow_mask_sink(&mut MFuncRefSink::new(mfunc), dst, src, bits);
+}
+
+/// Sign-extends `src` from `from_bits` (`1`, `8`, `16`, or `32`) into a fresh `VReg` of `wide`
+/// with exact expected use count `uses`.
+fn emit_sign_extend_sink<'a, S: MInstSink<'a>>(
+    sink: &mut S,
+    src: MReg,
+    from_bits: u32,
+    wide: bool,
+    uses: u32,
+) -> Result<MReg, S::Error> {
+    let target_bits = if wide { 64 } else { 32 };
+    if from_bits >= target_bits {
+        return Ok(src);
     }
+    let cls = if wide { VRegClass::Gpr64 } else { VRegClass::Gpr32 };
+    let tmp = sink.alloc_temp_vreg(cls, uses);
+    let imms = u8_of(from_bits - 1).unwrap_or(7);
+    sink.emit_inst(
+        MOp::Sbfm { dst: MReg::V(tmp), rn: src, immr: 0, imms, wide },
+        MInstFlags::NONE,
+        &[],
+    )?;
+    Ok(MReg::V(tmp))
 }
 
 /// Sign-extends `src` from `from_bits` (`1`, `8`, `16`, or `32`) into a fresh `VReg` of `wide`.
 pub(super) fn emit_sign_extend_raw(mfunc: &mut MFunc<'_>, src: MReg, from_bits: u32, wide: bool) -> MReg {
-    let target_bits = if wide { 64 } else { 32 };
-    if from_bits >= target_bits {
-        return src;
-    }
-    let cls = if wide { VRegClass::Gpr64 } else { VRegClass::Gpr32 };
-    let tmp = mfunc.alloc_vreg(cls);
+    let Ok(r) = emit_sign_extend_sink(&mut MFuncRefSink::new(mfunc), src, from_bits, wide, 1);
+    r
+}
+
+/// Sign-extends `src` from `from_bits` to `to_bits`, maintaining zero-extended upper bits for
+/// narrow destination types (`to_bits < 32`).
+fn emit_scalar_sext_sink<'a, S: MInstSink<'a>>(
+    sink: &mut S,
+    dst: VReg,
+    src: MReg,
+    from_bits: u32,
+    to_bits: u32,
+) -> Result<(), S::Error> {
+    let wide = to_bits == 64;
     let imms = u8_of(from_bits - 1).unwrap_or(7);
-    mfunc.push_inst(
-        MOp::Sbfm { dst: MReg::V(tmp), rn: src, immr: 0, imms, wide },
-        MInstFlags::NONE,
-    );
-    MReg::V(tmp)
+    if to_bits < 32 {
+        let tmp = sink.alloc_temp_vreg(VRegClass::Gpr32, 1);
+        sink.emit_inst(
+            MOp::Sbfm { dst: MReg::V(tmp), rn: src, immr: 0, imms, wide: false },
+            MInstFlags::NONE,
+            &[],
+        )?;
+        emit_narrow_mask_sink(sink, MReg::V(dst), MReg::V(tmp), to_bits)
+    } else {
+        sink.emit_inst(
+            MOp::Sbfm { dst: MReg::V(dst), rn: src, immr: 0, imms, wide },
+            MInstFlags::NONE,
+            &[],
+        )
+    }
+}
+
+/// Computes `[SP + off]` `AddrMode` for a stack store/load of `size`, materializing base if far.
+fn emit_addr_sp_off_sink<'a, S: MInstSink<'a>>(
+    sink: &mut S,
+    off: u32,
+    size: MemSize,
+) -> Result<AddrMode, S::Error> {
+    if let Some(off_i32) = fits_base_off_checked(i64::from(off), size) {
+        Ok(AddrMode::BaseOff { base: MReg::SP, off: off_i32 })
+    } else {
+        let tmp = sink.alloc_temp_vreg(VRegClass::Gpr64, 1);
+        emit_sp_plus_off_sink(sink, MReg::V(tmp), off)?;
+        Ok(AddrMode::BaseOff { base: MReg::V(tmp), off: 0 })
+    }
 }
 
 /// Computes `[SP + off]` `AddrMode` for a stack store/load of `size`, materializing base if far.
 pub(super) fn emit_addr_sp_off_raw(mfunc: &mut MFunc<'_>, off: u32, size: MemSize) -> AddrMode {
-    if let Some(off_i32) = fits_base_off_checked(i64::from(off), size) {
-        AddrMode::BaseOff { base: MReg::SP, off: off_i32 }
+    let Ok(addr) = emit_addr_sp_off_sink(&mut MFuncRefSink::new(mfunc), off, size);
+    addr
+}
+
+/// Computes `[base + off]` `AddrMode` for `size`, materializing `base + off` if out of range.
+fn emit_addr_base_off_sink<'a, S: MInstSink<'a>>(
+    sink: &mut S,
+    base: MReg,
+    off: i64,
+    size: MemSize,
+) -> Result<AddrMode, S::Error> {
+    if let Some(off_i32) = fits_base_off_checked(off, size) {
+        Ok(AddrMode::BaseOff { base, off: off_i32 })
     } else {
-        let tmp = mfunc.alloc_vreg(VRegClass::Gpr64);
-        emit_sp_plus_off_raw(mfunc, MReg::V(tmp), off);
-        AddrMode::BaseOff { base: MReg::V(tmp), off: 0 }
+        let tmp = sink.alloc_temp_vreg(VRegClass::Gpr64, 1);
+        emit_ptr_add_const_sink(sink, MReg::V(tmp), base, off)?;
+        Ok(AddrMode::BaseOff { base: MReg::V(tmp), off: 0 })
     }
 }
 
 /// Computes `[base + off]` `AddrMode` for `size`, materializing `base + off` if out of range.
 pub(super) fn emit_addr_base_off_raw(mfunc: &mut MFunc<'_>, base: MReg, off: i64, size: MemSize) -> AddrMode {
-    if let Some(off_i32) = fits_base_off_checked(off, size) {
-        AddrMode::BaseOff { base, off: off_i32 }
-    } else {
-        let tmp = mfunc.alloc_vreg(VRegClass::Gpr64);
-        emit_ptr_add_const_raw(mfunc, MReg::V(tmp), base, off);
-        AddrMode::BaseOff { base: MReg::V(tmp), off: 0 }
-    }
+    let Ok(addr) = emit_addr_base_off_sink(&mut MFuncRefSink::new(mfunc), base, off, size);
+    addr
 }
 
 /// Emits an adjacent `PINNED` GOT address-load pair (`adrp x17` + `ldr dst, [x17, #0]`).
@@ -3374,29 +4577,28 @@ pub(super) fn emit_relro_addr_raw(mfunc: &mut MFunc<'_>, dst: VReg, relro_off: u
     );
 }
 
-/// Emits a direct call sequence (`DirectBl` or `GotSlot`) to `target_id` with `clobbers`.
-pub(super) fn emit_direct_call_site_raw(
-    mfunc: &mut MFunc<'_>,
+/// Emits a direct call sequence (`DirectBl` or `GotSlot`) to `target_id` with `clobbers` into
+/// any [`MInstSink`].
+fn emit_direct_call_site_sink<'a, S: MInstSink<'a>>(
+    sink: &mut S,
     call_mode: CallMode,
     target_id: u32,
     clobbers: CallClobbers,
-) -> MInst {
-    let call_mi = match call_mode {
-        CallMode::DirectBl => {
-            let bl = mfunc.push_inst(MOp::Bl, MInstFlags::CALL.union(MInstFlags::PINNED));
-            mfunc.attach_note(
-                bl,
-                MNoteKind::Reloc { kind: RelocKind::Branch26, target: target_id, addend: 0 },
-            );
-            bl
-        }
+) -> Result<(), S::Error> {
+    let clobber_note = MNoteKind::CallClobbers { mask: clobbers.clobbered.0 };
+    match call_mode {
+        CallMode::DirectBl => sink.emit_inst(
+            MOp::Bl,
+            MInstFlags::CALL.union(MInstFlags::PINNED),
+            &[MNoteKind::Reloc { kind: RelocKind::Branch26, target: target_id, addend: 0 }, clobber_note],
+        ),
         CallMode::GotSlot => {
-            let adrp = mfunc.push_inst(MOp::Adrp { dst: MReg::p(PReg::X16) }, MInstFlags::PINNED);
-            mfunc.attach_note(
-                adrp,
-                MNoteKind::Reloc { kind: RelocKind::GotPage21, target: target_id, addend: 0 },
-            );
-            let ldr = mfunc.push_inst(
+            sink.emit_inst(
+                MOp::Adrp { dst: MReg::p(PReg::X16) },
+                MInstFlags::PINNED,
+                &[MNoteKind::Reloc { kind: RelocKind::GotPage21, target: target_id, addend: 0 }],
+            )?;
+            sink.emit_inst(
                 MOp::Ldr {
                     dst: MReg::p(PReg::X16),
                     addr: AddrMode::BaseOff { base: MReg::p(PReg::X16), off: 0 },
@@ -3404,36 +4606,47 @@ pub(super) fn emit_direct_call_site_raw(
                     signed: false,
                 },
                 MInstFlags::MEM_READ.union(MInstFlags::PINNED),
-            );
-            mfunc.attach_note(
-                ldr,
-                MNoteKind::Reloc { kind: RelocKind::GotPageOff12, target: target_id, addend: 0 },
-            );
-            mfunc.push_inst(
+                &[MNoteKind::Reloc { kind: RelocKind::GotPageOff12, target: target_id, addend: 0 }],
+            )?;
+            sink.emit_inst(
                 MOp::Blr { target: MReg::p(PReg::X16) },
                 MInstFlags::CALL.union(MInstFlags::PINNED),
+                &[clobber_note],
             )
         }
-    };
-    mfunc.attach_note(call_mi, MNoteKind::CallClobbers { mask: clobbers.clobbered.0 });
-    call_mi
+    }
+}
+
+/// Emits a direct call sequence (`DirectBl` or `GotSlot`) to `target_id` with `clobbers`.
+pub(super) fn emit_direct_call_site_raw(
+    mfunc: &mut MFunc<'_>,
+    call_mode: CallMode,
+    target_id: u32,
+    clobbers: CallClobbers,
+) -> MInst {
+    let mut sink = MFuncRefSink::new(mfunc);
+    let Ok(()) = emit_direct_call_site_sink(&mut sink, call_mode, target_id, clobbers);
+    sink.last_inst.unwrap_or(MInst(0))
 }
 
 /// Shared scalar integer `Add`/`Sub` (with optional RHS immediate `imm12` / negated `imm12`
-/// and narrow-width zero-extension mask).
-#[expect(clippy::too_many_arguments, reason = "flat stateless AArch64 ALU emitter shared by misel and direct_isel")]
-pub(super) fn emit_scalar_add_sub_raw(
-    mfunc: &mut MFunc<'_>,
+/// and narrow-width zero-extension mask) over any [`MInstSink`].
+#[expect(
+    clippy::too_many_arguments,
+    reason = "flat stateless AArch64 ALU emitter shared by misel::Selector and DirectEncodeSink"
+)]
+fn emit_scalar_add_sub_sink<'a, S: MInstSink<'a>>(
+    sink: &mut S,
     dst: VReg,
     lhs: MReg,
     rhs: MReg,
     rhs_const: Option<u64>,
     bits: u32,
     is_sub: bool,
-) {
+) -> Result<(), S::Error> {
     let wide = bits == 64;
     let cls = if wide { VRegClass::Gpr64 } else { VRegClass::Gpr32 };
-    let raw = if bits < 32 { mfunc.alloc_vreg(cls) } else { dst };
+    let raw = if bits < 32 { sink.alloc_temp_vreg(cls, 1) } else { dst };
     let mut emitted_imm = false;
     if let Some(c) = rhs_const {
         let masked = c & bit_mask(bits);
@@ -3443,7 +4656,7 @@ pub(super) fn emit_scalar_add_sub_raw(
             } else {
                 MOp::AddImm { dst: MReg::V(raw), rn: lhs, imm12, shift12, wide, sets_flags: false }
             };
-            mfunc.push_inst(mop, MInstFlags::NONE);
+            sink.emit_inst(mop, MInstFlags::NONE, &[])?;
             emitted_imm = true;
         } else {
             let neg = (0u64.wrapping_sub(masked)) & bit_mask(bits);
@@ -3453,7 +4666,7 @@ pub(super) fn emit_scalar_add_sub_raw(
                 } else {
                     MOp::SubImm { dst: MReg::V(raw), rn: lhs, imm12, shift12, wide, sets_flags: false }
                 };
-                mfunc.push_inst(mop, MInstFlags::NONE);
+                sink.emit_inst(mop, MInstFlags::NONE, &[])?;
                 emitted_imm = true;
             }
         }
@@ -3464,94 +4677,205 @@ pub(super) fn emit_scalar_add_sub_raw(
         } else {
             MOp::AddReg { dst: MReg::V(raw), rn: lhs, rm: rhs, shift: None, wide, sets_flags: false }
         };
-        mfunc.push_inst(mop, MInstFlags::NONE);
+        sink.emit_inst(mop, MInstFlags::NONE, &[])?;
     }
     if bits < 32 {
-        emit_narrow_mask_raw(mfunc, MReg::V(dst), MReg::V(raw), bits);
+        emit_narrow_mask_sink(sink, MReg::V(dst), MReg::V(raw), bits)?;
     }
+    Ok(())
+}
+
+/// Shared scalar integer `Add`/`Sub` (with optional RHS immediate `imm12` / negated `imm12`
+/// and narrow-width zero-extension mask).
+#[expect(
+    clippy::too_many_arguments,
+    reason = "flat stateless AArch64 ALU emitter shared by misel::Selector and DirectEncodeSink"
+)]
+pub(super) fn emit_scalar_add_sub_raw(
+    mfunc: &mut MFunc<'_>,
+    dst: VReg,
+    lhs: MReg,
+    rhs: MReg,
+    rhs_const: Option<u64>,
+    bits: u32,
+    is_sub: bool,
+) {
+    let Ok(()) = emit_scalar_add_sub_sink(
+        &mut MFuncRefSink::new(mfunc),
+        dst,
+        lhs,
+        rhs,
+        rhs_const,
+        bits,
+        is_sub,
+    );
+}
+
+/// Shared scalar integer `Mul` (with narrow-width zero-extension mask) over any [`MInstSink`].
+fn emit_scalar_mul_sink<'a, S: MInstSink<'a>>(
+    sink: &mut S,
+    dst: VReg,
+    lhs: MReg,
+    rhs: MReg,
+    bits: u32,
+) -> Result<(), S::Error> {
+    let wide = bits == 64;
+    let raw = if bits < 32 { sink.alloc_temp_vreg(VRegClass::Gpr32, 1) } else { dst };
+    sink.emit_inst(MOp::Mul { dst: MReg::V(raw), rn: lhs, rm: rhs, wide }, MInstFlags::NONE, &[])?;
+    if bits < 32 {
+        emit_narrow_mask_sink(sink, MReg::V(dst), MReg::V(raw), bits)?;
+    }
+    Ok(())
 }
 
 /// Shared scalar integer `Mul` (with narrow-width zero-extension mask).
 pub(super) fn emit_scalar_mul_raw(mfunc: &mut MFunc<'_>, dst: VReg, lhs: MReg, rhs: MReg, bits: u32) {
-    let wide = bits == 64;
-    let raw = if bits < 32 { mfunc.alloc_vreg(VRegClass::Gpr32) } else { dst };
-    mfunc.push_inst(MOp::Mul { dst: MReg::V(raw), rn: lhs, rm: rhs, wide }, MInstFlags::NONE);
-    if bits < 32 {
-        emit_narrow_mask_raw(mfunc, MReg::V(dst), MReg::V(raw), bits);
+    let Ok(()) = emit_scalar_mul_sink(&mut MFuncRefSink::new(mfunc), dst, lhs, rhs, bits);
+}
+
+/// Shared scalar integer `Umulhi`/`Smulhi` over any [`MInstSink`].
+fn emit_scalar_umulhi_smulhi_sink<'a, S: MInstSink<'a>>(
+    sink: &mut S,
+    dst: VReg,
+    signed: bool,
+    ar_raw: MReg,
+    br_raw: MReg,
+    bits: u32,
+) -> Result<(), S::Error> {
+    if bits == 64 {
+        let mop = if signed {
+            MOp::Smulh { dst: MReg::V(dst), rn: ar_raw, rm: br_raw }
+        } else {
+            MOp::Umulh { dst: MReg::V(dst), rn: ar_raw, rm: br_raw }
+        };
+        sink.emit_inst(mop, MInstFlags::NONE, &[])
+    } else if bits == 1 {
+        sink.emit_inst(
+            MOp::MovImm { dst: MReg::V(dst), imm: 0, wide: false },
+            MInstFlags::REMATERIALIZABLE,
+            &[],
+        )
+    } else {
+        let (ar, br) = if signed {
+            (
+                emit_sign_extend_sink(sink, ar_raw, bits, true, 1)?,
+                emit_sign_extend_sink(sink, br_raw, bits, true, 1)?,
+            )
+        } else {
+            (ar_raw, br_raw)
+        };
+        let prod = sink.alloc_temp_vreg(VRegClass::Gpr64, 1);
+        sink.emit_inst(MOp::Mul { dst: MReg::V(prod), rn: ar, rm: br, wide: true }, MInstFlags::NONE, &[])?;
+        let immr = u8_of(bits).unwrap_or(32);
+        let imms = u8_of(bits * 2 - 1).unwrap_or(63);
+        sink.emit_inst(
+            MOp::Ubfm { dst: MReg::V(dst), rn: MReg::V(prod), immr, imms, wide: true },
+            MInstFlags::NONE,
+            &[],
+        )
     }
+}
+
+/// Shared scalar integer `Neg` (`0 - src` with narrow-width mask) over any [`MInstSink`].
+fn emit_scalar_neg_sink<'a, S: MInstSink<'a>>(
+    sink: &mut S,
+    dst: VReg,
+    src: MReg,
+    bits: u32,
+) -> Result<(), S::Error> {
+    let wide = bits == 64;
+    let raw = if bits < 32 { sink.alloc_temp_vreg(VRegClass::Gpr32, 1) } else { dst };
+    sink.emit_inst(
+        MOp::SubReg { dst: MReg::V(raw), rn: MReg::XZR, rm: src, shift: None, wide, sets_flags: false },
+        MInstFlags::NONE,
+        &[],
+    )?;
+    if bits < 32 {
+        emit_narrow_mask_sink(sink, MReg::V(dst), MReg::V(raw), bits)?;
+    }
+    Ok(())
 }
 
 /// Shared scalar integer `Neg` (`0 - src` with narrow-width mask).
 pub(super) fn emit_scalar_neg_raw(mfunc: &mut MFunc<'_>, dst: VReg, src: MReg, bits: u32) {
+    let Ok(()) = emit_scalar_neg_sink(&mut MFuncRefSink::new(mfunc), dst, src, bits);
+}
+
+/// Shared scalar integer `Not` (bitwise complement, keeping `I1`/`I8`/`I16` zero-extended) over
+/// any [`MInstSink`].
+fn emit_scalar_not_sink<'a, S: MInstSink<'a>>(
+    sink: &mut S,
+    dst: VReg,
+    src: MReg,
+    bits: u32,
+) -> Result<(), S::Error> {
     let wide = bits == 64;
-    let raw = if bits < 32 { mfunc.alloc_vreg(VRegClass::Gpr32) } else { dst };
-    mfunc.push_inst(
-        MOp::SubReg { dst: MReg::V(raw), rn: MReg::XZR, rm: src, shift: None, wide, sets_flags: false },
-        MInstFlags::NONE,
-    );
-    if bits < 32 {
-        emit_narrow_mask_raw(mfunc, MReg::V(dst), MReg::V(raw), bits);
+    if bits == 1 {
+        sink.emit_inst(
+            MOp::LogicalImm { dst: MReg::V(dst), rn: src, imm: 1, kind: LogicalKind::Eor, wide: false },
+            MInstFlags::NONE,
+            &[],
+        )
+    } else {
+        let raw = if bits < 32 { sink.alloc_temp_vreg(VRegClass::Gpr32, 1) } else { dst };
+        sink.emit_inst(MOp::Mvn { dst: MReg::V(raw), rm: src, shift: None, wide }, MInstFlags::NONE, &[])?;
+        if bits < 32 {
+            emit_narrow_mask_sink(sink, MReg::V(dst), MReg::V(raw), bits)?;
+        }
+        Ok(())
     }
 }
 
 /// Shared scalar integer `Not` (bitwise complement, keeping `I1`/`I8`/`I16` zero-extended).
 pub(super) fn emit_scalar_not_raw(mfunc: &mut MFunc<'_>, dst: VReg, src: MReg, bits: u32) {
-    let wide = bits == 64;
-    if bits == 1 {
-        mfunc.push_inst(
-            MOp::LogicalImm { dst: MReg::V(dst), rn: src, imm: 1, kind: LogicalKind::Eor, wide: false },
-            MInstFlags::NONE,
-        );
-    } else {
-        let raw = if bits < 32 { mfunc.alloc_vreg(VRegClass::Gpr32) } else { dst };
-        mfunc.push_inst(MOp::Mvn { dst: MReg::V(raw), rm: src, shift: None, wide }, MInstFlags::NONE);
-        if bits < 32 {
-            emit_narrow_mask_raw(mfunc, MReg::V(dst), MReg::V(raw), bits);
-        }
-    }
+    let Ok(()) = emit_scalar_not_sink(&mut MFuncRefSink::new(mfunc), dst, src, bits);
 }
 
-/// Shared scalar bitwise logical (`And`/`Or`/`Xor`) with `Ubfm` / `LogicalImm` fast paths.
-#[expect(clippy::too_many_arguments, reason = "flat stateless AArch64 logical emitter shared by misel and direct_isel")]
-pub(super) fn emit_scalar_logical_raw(
-    mfunc: &mut MFunc<'_>,
+/// Shared scalar bitwise logical (`And`/`Or`/`Xor`) with `Ubfm` / `LogicalImm` fast paths over
+/// any [`MInstSink`].
+#[expect(
+    clippy::too_many_arguments,
+    reason = "flat stateless AArch64 logical emitter shared by misel::Selector and DirectEncodeSink"
+)]
+fn emit_scalar_logical_sink<'a, S: MInstSink<'a>>(
+    sink: &mut S,
     dst: VReg,
     kind: LogicalKind,
     lhs: MReg,
     rhs: MReg,
     rhs_const: Option<u64>,
     bits: u32,
-) {
+) -> Result<(), S::Error> {
     let wide = bits == 64;
     if let Some(c) = rhs_const {
         let masked = c & bit_mask(bits);
         if kind == LogicalKind::And {
             if masked == 0 {
-                mfunc.push_inst(
+                return sink.emit_inst(
                     MOp::MovImm { dst: MReg::V(dst), imm: 0, wide },
                     MInstFlags::REMATERIALIZABLE,
+                    &[],
                 );
-                return;
             }
             if masked == 0xff || masked == 0xffff || (wide && masked == 0xffff_ffff) {
                 let imms: u8 = if masked == 0xff { 7 } else if masked == 0xffff { 15 } else { 31 };
-                mfunc.push_inst(
+                return sink.emit_inst(
                     MOp::Ubfm { dst: MReg::V(dst), rn: lhs, immr: 0, imms, wide: false },
                     MInstFlags::NONE,
+                    &[],
                 );
-                return;
             }
         }
         let enc_w = if wide { 64 } else { 32 };
         if enc::logical_imm(masked, enc_w).is_some() {
-            mfunc.push_inst(
+            return sink.emit_inst(
                 MOp::LogicalImm { dst: MReg::V(dst), rn: lhs, imm: masked, kind, wide },
                 MInstFlags::NONE,
+                &[],
             );
-            return;
         }
     }
-    mfunc.push_inst(
+    sink.emit_inst(
         MOp::LogicalReg {
             dst: MReg::V(dst),
             rn: lhs,
@@ -3562,7 +4886,74 @@ pub(super) fn emit_scalar_logical_raw(
             wide,
         },
         MInstFlags::NONE,
+        &[],
+    )
+}
+
+/// Shared scalar bitwise logical (`And`/`Or`/`Xor`) with `Ubfm` / `LogicalImm` fast paths.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "flat stateless AArch64 logical emitter shared by misel::Selector and DirectEncodeSink"
+)]
+pub(super) fn emit_scalar_logical_raw(
+    mfunc: &mut MFunc<'_>,
+    dst: VReg,
+    kind: LogicalKind,
+    lhs: MReg,
+    rhs: MReg,
+    rhs_const: Option<u64>,
+    bits: u32,
+) {
+    let Ok(()) = emit_scalar_logical_sink(
+        &mut MFuncRefSink::new(mfunc),
+        dst,
+        kind,
+        lhs,
+        rhs,
+        rhs_const,
+        bits,
     );
+}
+
+/// Shared constant scalar shift (`Shl`/`Lshr`/`Ashr`) via single `Ubfm`/`Sbfm` over any
+/// [`MInstSink`].
+fn emit_scalar_shift_const_sink<'a, S: MInstSink<'a>>(
+    sink: &mut S,
+    dst: VReg,
+    op: Op,
+    lhs: MReg,
+    amt: u32,
+    bits: u32,
+) -> Result<(), S::Error> {
+    let wide = bits == 64;
+    let reg_w = if wide { 64u32 } else { 32u32 };
+    match op {
+        Op::Shl => {
+            let immr = u8_of((reg_w - amt) & (reg_w - 1)).unwrap_or(0);
+            let imms = u8_of((bits - 1) - amt).unwrap_or(0);
+            sink.emit_inst(MOp::Ubfm { dst: MReg::V(dst), rn: lhs, immr, imms, wide }, MInstFlags::NONE, &[])
+        }
+        Op::Lshr => {
+            let immr = u8_of(amt).unwrap_or(0);
+            let imms = u8_of(bits - 1).unwrap_or(31);
+            sink.emit_inst(MOp::Ubfm { dst: MReg::V(dst), rn: lhs, immr, imms, wide }, MInstFlags::NONE, &[])
+        }
+        _ => {
+            let immr = u8_of(amt).unwrap_or(0);
+            let imms = u8_of(bits - 1).unwrap_or(31);
+            if bits < 32 {
+                let tmp = sink.alloc_temp_vreg(VRegClass::Gpr32, 1);
+                sink.emit_inst(
+                    MOp::Sbfm { dst: MReg::V(tmp), rn: lhs, immr, imms, wide: false },
+                    MInstFlags::NONE,
+                    &[],
+                )?;
+                emit_narrow_mask_sink(sink, MReg::V(dst), MReg::V(tmp), bits)
+            } else {
+                sink.emit_inst(MOp::Sbfm { dst: MReg::V(dst), rn: lhs, immr, imms, wide }, MInstFlags::NONE, &[])
+            }
+        }
+    }
 }
 
 /// Shared constant scalar shift (`Shl`/`Lshr`/`Ashr`) via single `Ubfm`/`Sbfm`.
@@ -3574,34 +4965,54 @@ pub(super) fn emit_scalar_shift_const_raw(
     amt: u32,
     bits: u32,
 ) {
+    let Ok(()) = emit_scalar_shift_const_sink(&mut MFuncRefSink::new(mfunc), dst, op, lhs, amt, bits);
+}
+
+/// Shared variable scalar shift (`Shl`/`Lshr`/`Ashr`), keeping narrow `I8`/`I16` masked over any
+/// [`MInstSink`].
+fn emit_scalar_shift_var_sink<'a, S: MInstSink<'a>>(
+    sink: &mut S,
+    dst: VReg,
+    op: Op,
+    lhs: MReg,
+    rhs: MReg,
+    bits: u32,
+) -> Result<(), S::Error> {
     let wide = bits == 64;
-    let reg_w = if wide { 64u32 } else { 32u32 };
-    match op {
-        Op::Shl => {
-            let immr = u8_of((reg_w - amt) & (reg_w - 1)).unwrap_or(0);
-            let imms = u8_of((bits - 1) - amt).unwrap_or(0);
-            mfunc.push_inst(MOp::Ubfm { dst: MReg::V(dst), rn: lhs, immr, imms, wide }, MInstFlags::NONE);
-        }
-        Op::Lshr => {
-            let immr = u8_of(amt).unwrap_or(0);
-            let imms = u8_of(bits - 1).unwrap_or(31);
-            mfunc.push_inst(MOp::Ubfm { dst: MReg::V(dst), rn: lhs, immr, imms, wide }, MInstFlags::NONE);
-        }
-        _ => {
-            let immr = u8_of(amt).unwrap_or(0);
-            let imms = u8_of(bits - 1).unwrap_or(31);
-            if bits < 32 {
-                let tmp = mfunc.alloc_vreg(VRegClass::Gpr32);
-                mfunc.push_inst(
-                    MOp::Sbfm { dst: MReg::V(tmp), rn: lhs, immr, imms, wide: false },
-                    MInstFlags::NONE,
-                );
-                emit_narrow_mask_raw(mfunc, MReg::V(dst), MReg::V(tmp), bits);
-            } else {
-                mfunc.push_inst(MOp::Sbfm { dst: MReg::V(dst), rn: lhs, immr, imms, wide }, MInstFlags::NONE);
-            }
-        }
+    let br = if bits < 32 {
+        let masked = sink.alloc_temp_vreg(VRegClass::Gpr32, 1);
+        sink.emit_inst(
+            MOp::LogicalImm {
+                dst: MReg::V(masked),
+                rn: rhs,
+                imm: u64::from(bits - 1),
+                kind: LogicalKind::And,
+                wide: false,
+            },
+            MInstFlags::NONE,
+            &[],
+        )?;
+        MReg::V(masked)
+    } else {
+        rhs
+    };
+    let ar = if op == Op::Ashr && bits < 32 {
+        emit_sign_extend_sink(sink, lhs, bits, false, 1)?
+    } else {
+        lhs
+    };
+    let kind = match op {
+        Op::Shl => ShiftKind::Lsl,
+        Op::Lshr => ShiftKind::Lsr,
+        _ => ShiftKind::Asr,
+    };
+    let needs_mask = bits < 32 && matches!(op, Op::Shl | Op::Ashr);
+    let raw = if needs_mask { sink.alloc_temp_vreg(VRegClass::Gpr32, 1) } else { dst };
+    sink.emit_inst(MOp::ShiftVar { dst: MReg::V(raw), rn: ar, rm: br, kind, wide }, MInstFlags::NONE, &[])?;
+    if needs_mask {
+        emit_narrow_mask_sink(sink, MReg::V(dst), MReg::V(raw), bits)?;
     }
+    Ok(())
 }
 
 /// Shared variable scalar shift (`Shl`/`Lshr`/`Ashr`), keeping narrow `I8`/`I16` masked.
@@ -3613,56 +5024,177 @@ pub(super) fn emit_scalar_shift_var_raw(
     rhs: MReg,
     bits: u32,
 ) {
+    let Ok(()) = emit_scalar_shift_var_sink(&mut MFuncRefSink::new(mfunc), dst, op, lhs, rhs, bits);
+}
+
+/// Shared constant scalar rotate (`rotr_k` in `1..bits`) over any [`MInstSink`].
+fn emit_scalar_rotate_const_sink<'a, S: MInstSink<'a>>(
+    sink: &mut S,
+    dst: VReg,
+    ar: MReg,
+    rotr_k: u32,
+    bits: u32,
+) -> Result<(), S::Error> {
     let wide = bits == 64;
-    let br = if bits < 32 {
-        let masked = mfunc.alloc_vreg(VRegClass::Gpr32);
-        mfunc.push_inst(
+    // Both 32/64-bit `Extr(ar, ar)` and narrow `Ubfm(lo) + Ubfm(hi)` read `ar` twice.
+    sink.note_extra_uses(ar, 1);
+    if bits == 32 || bits == 64 {
+        let lsb = u8_of(rotr_k).unwrap_or(0);
+        sink.emit_inst(MOp::Extr { dst: MReg::V(dst), rn: ar, rm: ar, lsb, wide }, MInstFlags::NONE, &[])
+    } else {
+        let lo = sink.alloc_temp_vreg(VRegClass::Gpr32, 1);
+        sink.emit_inst(
+            MOp::Ubfm {
+                dst: MReg::V(lo),
+                rn: ar,
+                immr: u8_of(rotr_k).unwrap_or(0),
+                imms: u8_of(bits - 1).unwrap_or(7),
+                wide: false,
+            },
+            MInstFlags::NONE,
+            &[],
+        )?;
+        let shl_k = bits - rotr_k;
+        let hi = sink.alloc_temp_vreg(VRegClass::Gpr32, 1);
+        sink.emit_inst(
+            MOp::Ubfm {
+                dst: MReg::V(hi),
+                rn: ar,
+                immr: u8_of(32 - shl_k).unwrap_or(0),
+                imms: u8_of((bits - 1) - shl_k).unwrap_or(0),
+                wide: false,
+            },
+            MInstFlags::NONE,
+            &[],
+        )?;
+        sink.emit_inst(
+            MOp::LogicalReg {
+                dst: MReg::V(dst),
+                rn: MReg::V(lo),
+                rm: MReg::V(hi),
+                shift: None,
+                invert_rm: false,
+                kind: LogicalKind::Orr,
+                wide: false,
+            },
+            MInstFlags::NONE,
+            &[],
+        )
+    }
+}
+
+/// Shared variable scalar rotate (`Rotl`/`Rotr`) over any [`MInstSink`].
+fn emit_scalar_rotate_var_sink<'a, S: MInstSink<'a>>(
+    sink: &mut S,
+    dst: VReg,
+    op: Op,
+    ar: MReg,
+    br: MReg,
+    bits: u32,
+) -> Result<(), S::Error> {
+    let wide = bits == 64;
+    if bits == 32 || bits == 64 {
+        let amt = if op == Op::Rotl {
+            let neg = sink.alloc_temp_vreg(if wide { VRegClass::Gpr64 } else { VRegClass::Gpr32 }, 1);
+            sink.emit_inst(
+                MOp::SubReg { dst: MReg::V(neg), rn: MReg::XZR, rm: br, shift: None, wide, sets_flags: false },
+                MInstFlags::NONE,
+                &[],
+            )?;
+            MReg::V(neg)
+        } else {
+            br
+        };
+        sink.emit_inst(
+            MOp::ShiftVar { dst: MReg::V(dst), rn: ar, rm: amt, kind: ShiftKind::Ror, wide },
+            MInstFlags::NONE,
+            &[],
+        )
+    } else {
+        let masked = sink.alloc_temp_vreg(VRegClass::Gpr32, 2);
+        sink.emit_inst(
             MOp::LogicalImm {
                 dst: MReg::V(masked),
-                rn: rhs,
+                rn: br,
                 imm: u64::from(bits - 1),
                 kind: LogicalKind::And,
                 wide: false,
             },
             MInstFlags::NONE,
-        );
-        MReg::V(masked)
-    } else {
-        rhs
-    };
-    let ar = if op == Op::Ashr && bits < 32 {
-        emit_sign_extend_raw(mfunc, lhs, bits, false)
-    } else {
-        lhs
-    };
-    let kind = match op {
-        Op::Shl => ShiftKind::Lsl,
-        Op::Lshr => ShiftKind::Lsr,
-        _ => ShiftKind::Asr,
-    };
-    let needs_mask = bits < 32 && matches!(op, Op::Shl | Op::Ashr);
-    let raw = if needs_mask { mfunc.alloc_vreg(VRegClass::Gpr32) } else { dst };
-    mfunc.push_inst(MOp::ShiftVar { dst: MReg::V(raw), rn: ar, rm: br, kind, wide }, MInstFlags::NONE);
-    if needs_mask {
-        emit_narrow_mask_raw(mfunc, MReg::V(dst), MReg::V(raw), bits);
+            &[],
+        )?;
+        let w_const = emit_materialize_int_const_sink(sink, u64::from(bits), false, 1)?;
+        let comp = sink.alloc_temp_vreg(VRegClass::Gpr32, 1);
+        sink.emit_inst(
+            MOp::SubReg {
+                dst: MReg::V(comp),
+                rn: MReg::V(w_const),
+                rm: MReg::V(masked),
+                shift: None,
+                wide: false,
+                sets_flags: false,
+            },
+            MInstFlags::NONE,
+            &[],
+        )?;
+        sink.note_extra_uses(ar, 1);
+        let p1 = sink.alloc_temp_vreg(VRegClass::Gpr32, 1);
+        let p2 = sink.alloc_temp_vreg(VRegClass::Gpr32, 1);
+        let (k1, k2) = if op == Op::Rotl {
+            (ShiftKind::Lsl, ShiftKind::Lsr)
+        } else {
+            (ShiftKind::Lsr, ShiftKind::Lsl)
+        };
+        sink.emit_inst(
+            MOp::ShiftVar { dst: MReg::V(p1), rn: ar, rm: MReg::V(masked), kind: k1, wide: false },
+            MInstFlags::NONE,
+            &[],
+        )?;
+        sink.emit_inst(
+            MOp::ShiftVar { dst: MReg::V(p2), rn: ar, rm: MReg::V(comp), kind: k2, wide: false },
+            MInstFlags::NONE,
+            &[],
+        )?;
+        let comb = sink.alloc_temp_vreg(VRegClass::Gpr32, 1);
+        sink.emit_inst(
+            MOp::LogicalReg {
+                dst: MReg::V(comb),
+                rn: MReg::V(p1),
+                rm: MReg::V(p2),
+                shift: None,
+                invert_rm: false,
+                kind: LogicalKind::Orr,
+                wide: false,
+            },
+            MInstFlags::NONE,
+            &[],
+        )?;
+        emit_narrow_mask_sink(sink, MReg::V(dst), MReg::V(comb), bits)
     }
 }
 
-/// Shared scalar integer `Clz`/`Ctz`/`Popcnt`/`Bswap`/`Bitrev`.
-pub(super) fn emit_scalar_bitop_raw(mfunc: &mut MFunc<'_>, dst: VReg, op: Op, ar: MReg, bits: u32) {
+/// Shared scalar integer `Clz`/`Ctz`/`Popcnt`/`Bswap`/`Bitrev` over any [`MInstSink`].
+fn emit_scalar_bitop_sink<'a, S: MInstSink<'a>>(
+    sink: &mut S,
+    dst: VReg,
+    op: Op,
+    ar: MReg,
+    bits: u32,
+) -> Result<(), S::Error> {
     let wide = bits == 64;
     match op {
         Op::Clz => {
             if bits == 1 {
-                mfunc.push_inst(
+                sink.emit_inst(
                     MOp::LogicalImm { dst: MReg::V(dst), rn: ar, imm: 1, kind: LogicalKind::Eor, wide: false },
                     MInstFlags::NONE,
-                );
+                    &[],
+                )
             } else if bits < 32 {
-                let tmp = mfunc.alloc_vreg(VRegClass::Gpr32);
-                mfunc.push_inst(MOp::Clz { dst: MReg::V(tmp), rn: ar, wide: false }, MInstFlags::NONE);
+                let tmp = sink.alloc_temp_vreg(VRegClass::Gpr32, 1);
+                sink.emit_inst(MOp::Clz { dst: MReg::V(tmp), rn: ar, wide: false }, MInstFlags::NONE, &[])?;
                 let sub_amt = u16_of(32 - bits).unwrap_or(24);
-                mfunc.push_inst(
+                sink.emit_inst(
                     MOp::SubImm {
                         dst: MReg::V(dst),
                         rn: MReg::V(tmp),
@@ -3672,21 +5204,23 @@ pub(super) fn emit_scalar_bitop_raw(mfunc: &mut MFunc<'_>, dst: VReg, op: Op, ar
                         sets_flags: false,
                     },
                     MInstFlags::NONE,
-                );
+                    &[],
+                )
             } else {
-                mfunc.push_inst(MOp::Clz { dst: MReg::V(dst), rn: ar, wide }, MInstFlags::NONE);
+                sink.emit_inst(MOp::Clz { dst: MReg::V(dst), rn: ar, wide }, MInstFlags::NONE, &[])
             }
         }
         Op::Ctz => {
             if bits == 1 {
-                mfunc.push_inst(
+                sink.emit_inst(
                     MOp::LogicalImm { dst: MReg::V(dst), rn: ar, imm: 1, kind: LogicalKind::Eor, wide: false },
                     MInstFlags::NONE,
-                );
+                    &[],
+                )
             } else {
                 let src = if bits < 32 {
-                    let guarded = mfunc.alloc_vreg(VRegClass::Gpr32);
-                    mfunc.push_inst(
+                    let guarded = sink.alloc_temp_vreg(VRegClass::Gpr32, 1);
+                    sink.emit_inst(
                         MOp::LogicalImm {
                             dst: MReg::V(guarded),
                             rn: ar,
@@ -3695,24 +5229,26 @@ pub(super) fn emit_scalar_bitop_raw(mfunc: &mut MFunc<'_>, dst: VReg, op: Op, ar
                             wide: false,
                         },
                         MInstFlags::NONE,
-                    );
+                        &[],
+                    )?;
                     MReg::V(guarded)
                 } else {
                     ar
                 };
-                let rev = mfunc.alloc_vreg(if wide { VRegClass::Gpr64 } else { VRegClass::Gpr32 });
-                mfunc.push_inst(MOp::Rbit { dst: MReg::V(rev), rn: src, wide }, MInstFlags::NONE);
-                mfunc.push_inst(MOp::Clz { dst: MReg::V(dst), rn: MReg::V(rev), wide }, MInstFlags::NONE);
+                let rev = sink.alloc_temp_vreg(if wide { VRegClass::Gpr64 } else { VRegClass::Gpr32 }, 1);
+                sink.emit_inst(MOp::Rbit { dst: MReg::V(rev), rn: src, wide }, MInstFlags::NONE, &[])?;
+                sink.emit_inst(MOp::Clz { dst: MReg::V(dst), rn: MReg::V(rev), wide }, MInstFlags::NONE, &[])
             }
         }
         Op::Popcnt => {
             let v30 = MReg::vec(30);
             let v30_mask = 1u32 << 30;
-            mfunc.push_inst(
+            sink.emit_inst(
                 MOp::FpAlu { op: FpAluOp::MovFromGpr, dst: v30, rn: ar, rm: None, ra: None, double: true },
                 MInstFlags::PINNED,
-            );
-            mfunc.push_inst(
+                &[],
+            )?;
+            sink.emit_inst(
                 MOp::RawWord {
                     word: enc::cnt_8b(30, 30),
                     defs_gpr: 0,
@@ -3724,8 +5260,9 @@ pub(super) fn emit_scalar_bitop_raw(mfunc: &mut MFunc<'_>, dst: VReg, op: Op, ar
                     is_mem_barrier: false,
                 },
                 MInstFlags::PINNED,
-            );
-            mfunc.push_inst(
+                &[],
+            )?;
+            sink.emit_inst(
                 MOp::RawWord {
                     word: enc::addv_8b(30, 30),
                     defs_gpr: 0,
@@ -3737,46 +5274,110 @@ pub(super) fn emit_scalar_bitop_raw(mfunc: &mut MFunc<'_>, dst: VReg, op: Op, ar
                     is_mem_barrier: false,
                 },
                 MInstFlags::PINNED,
-            );
-            mfunc.push_inst(
+                &[],
+            )?;
+            sink.emit_inst(
                 MOp::FpAlu { op: FpAluOp::MovToGpr, dst: MReg::V(dst), rn: v30, rm: None, ra: None, double: true },
                 MInstFlags::PINNED,
-            );
+                &[],
+            )
         }
         Op::Bswap => {
             if bits <= 8 {
-                mfunc.push_inst(MOp::Mov { dst: MReg::V(dst), src: ar, wide: false }, MInstFlags::NONE);
+                sink.emit_inst(MOp::Mov { dst: MReg::V(dst), src: ar, wide: false }, MInstFlags::NONE, &[])
             } else if bits == 16 {
-                let tmp = mfunc.alloc_vreg(VRegClass::Gpr32);
-                mfunc.push_inst(MOp::Rev { dst: MReg::V(tmp), rn: ar, wide: false }, MInstFlags::NONE);
-                mfunc.push_inst(
+                let tmp = sink.alloc_temp_vreg(VRegClass::Gpr32, 1);
+                sink.emit_inst(MOp::Rev { dst: MReg::V(tmp), rn: ar, wide: false }, MInstFlags::NONE, &[])?;
+                sink.emit_inst(
                     MOp::Ubfm { dst: MReg::V(dst), rn: MReg::V(tmp), immr: 16, imms: 31, wide: false },
                     MInstFlags::NONE,
-                );
+                    &[],
+                )
             } else {
-                mfunc.push_inst(MOp::Rev { dst: MReg::V(dst), rn: ar, wide }, MInstFlags::NONE);
+                sink.emit_inst(MOp::Rev { dst: MReg::V(dst), rn: ar, wide }, MInstFlags::NONE, &[])
             }
         }
         _ => {
             if bits == 1 {
-                mfunc.push_inst(MOp::Mov { dst: MReg::V(dst), src: ar, wide: false }, MInstFlags::NONE);
+                sink.emit_inst(MOp::Mov { dst: MReg::V(dst), src: ar, wide: false }, MInstFlags::NONE, &[])
             } else if bits < 32 {
-                let tmp = mfunc.alloc_vreg(VRegClass::Gpr32);
-                mfunc.push_inst(MOp::Rbit { dst: MReg::V(tmp), rn: ar, wide: false }, MInstFlags::NONE);
+                let tmp = sink.alloc_temp_vreg(VRegClass::Gpr32, 1);
+                sink.emit_inst(MOp::Rbit { dst: MReg::V(tmp), rn: ar, wide: false }, MInstFlags::NONE, &[])?;
                 let immr = u8_of(32 - bits).unwrap_or(24);
-                mfunc.push_inst(
+                sink.emit_inst(
                     MOp::Ubfm { dst: MReg::V(dst), rn: MReg::V(tmp), immr, imms: 31, wide: false },
                     MInstFlags::NONE,
-                );
+                    &[],
+                )
             } else {
-                mfunc.push_inst(MOp::Rbit { dst: MReg::V(dst), rn: ar, wide }, MInstFlags::NONE);
+                sink.emit_inst(MOp::Rbit { dst: MReg::V(dst), rn: ar, wide }, MInstFlags::NONE, &[])
             }
         }
     }
 }
 
+/// Shared scalar integer `Clz`/`Ctz`/`Popcnt`/`Bswap`/`Bitrev`.
+pub(super) fn emit_scalar_bitop_raw(mfunc: &mut MFunc<'_>, dst: VReg, op: Op, ar: MReg, bits: u32) {
+    let Ok(()) = emit_scalar_bitop_sink(&mut MFuncRefSink::new(mfunc), dst, op, ar, bits);
+}
+
+/// Shared scalar integer `Umin`/`Umax`/`Smin`/`Smax` over any [`MInstSink`].
+#[expect(
+    clippy::too_many_arguments,
+    reason = "flat stateless AArch64 minmax emitter shared by misel::Selector and DirectEncodeSink"
+)]
+fn emit_scalar_minmax_sink<'a, S: MInstSink<'a>>(
+    sink: &mut S,
+    next_vflag: &mut u32,
+    dst: VReg,
+    op: Op,
+    ar_raw: MReg,
+    br_raw: MReg,
+    bits: u32,
+    has_cssc: bool,
+) -> Result<(), S::Error> {
+    let wide = bits == 64;
+    if has_cssc && (bits == 32 || bits == 64) {
+        let mop = match op {
+            Op::Umin => MOp::Umin { dst: MReg::V(dst), rn: ar_raw, rm: br_raw, wide },
+            Op::Umax => MOp::Umax { dst: MReg::V(dst), rn: ar_raw, rm: br_raw, wide },
+            Op::Smin => MOp::Smin { dst: MReg::V(dst), rn: ar_raw, rm: br_raw, wide },
+            _ => MOp::Smax { dst: MReg::V(dst), rn: ar_raw, rm: br_raw, wide },
+        };
+        return sink.emit_inst(mop, MInstFlags::NONE, &[]);
+    }
+    // Non-CSSC reads `ar_raw` and `br_raw` twice (`CmpReg`/sign-ext + `Csel`).
+    sink.note_extra_uses(ar_raw, 1);
+    sink.note_extra_uses(br_raw, 1);
+    let signed = matches!(op, Op::Smin | Op::Smax);
+    let (cmp_a, cmp_b) = if signed && bits < 32 {
+        (
+            emit_sign_extend_sink(sink, ar_raw, bits, false, 1)?,
+            emit_sign_extend_sink(sink, br_raw, bits, false, 1)?,
+        )
+    } else {
+        (ar_raw, br_raw)
+    };
+    let vf = *next_vflag;
+    *next_vflag = next_vflag.saturating_add(1);
+    sink.emit_inst(MOp::CmpReg { rn: cmp_a, rm: cmp_b, shift: None, wide }, MInstFlags::NONE, &[])?;
+    sink.set_vflag_def(vf);
+    let cond = match op {
+        Op::Umin => MCond::Lo,
+        Op::Umax => MCond::Hi,
+        Op::Smin => MCond::Lt,
+        _ => MCond::Gt,
+    };
+    sink.emit_inst(MOp::Csel { dst: MReg::V(dst), rn: ar_raw, rm: br_raw, cond, wide }, MInstFlags::NONE, &[])?;
+    sink.set_vflag_use(vf);
+    Ok(())
+}
+
 /// Shared scalar integer `Umin`/`Umax`/`Smin`/`Smax`.
-#[expect(clippy::too_many_arguments, reason = "flat stateless AArch64 minmax emitter shared by misel and direct_isel")]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "flat stateless AArch64 minmax emitter shared by misel::Selector and DirectEncodeSink"
+)]
 pub(super) fn emit_scalar_minmax_raw(
     mfunc: &mut MFunc<'_>,
     next_vflag: &mut u32,
@@ -3787,45 +5388,373 @@ pub(super) fn emit_scalar_minmax_raw(
     bits: u32,
     has_cssc: bool,
 ) {
+    let Ok(()) = emit_scalar_minmax_sink(
+        &mut MFuncRefSink::new(mfunc),
+        next_vflag,
+        dst,
+        op,
+        ar_raw,
+        br_raw,
+        bits,
+        has_cssc,
+    );
+}
+
+/// Shared scalar saturating arithmetic (`UsubSat`/`UaddSat`/`SaddSat`/`SsubSat`) across
+/// `I1`/`I8`/`I16`/`I32`/`I64` over any [`MInstSink`].
+#[expect(
+    clippy::too_many_arguments,
+    reason = "flat stateless AArch64 saturating-ALU emitter shared by misel::Selector and DirectEncodeSink"
+)]
+fn emit_scalar_sat_arith_sink<'a, S: MInstSink<'a>>(
+    sink: &mut S,
+    next_vflag: &mut u32,
+    dst: VReg,
+    op: Op,
+    ar: MReg,
+    br: MReg,
+    b_const: Option<u64>,
+    bits: u32,
+) -> Result<(), S::Error> {
     let wide = bits == 64;
-    if has_cssc && (bits == 32 || bits == 64) {
-        let mop = match op {
-            Op::Umin => MOp::Umin { dst: MReg::V(dst), rn: ar_raw, rm: br_raw, wide },
-            Op::Umax => MOp::Umax { dst: MReg::V(dst), rn: ar_raw, rm: br_raw, wide },
-            Op::Smin => MOp::Smin { dst: MReg::V(dst), rn: ar_raw, rm: br_raw, wide },
-            _ => MOp::Smax { dst: MReg::V(dst), rn: ar_raw, rm: br_raw, wide },
-        };
-        mfunc.push_inst(mop, MInstFlags::NONE);
-        return;
+    let cls = if wide { VRegClass::Gpr64 } else { VRegClass::Gpr32 };
+
+    match op {
+        Op::UsubSat => {
+            let tmp = sink.alloc_temp_vreg(cls, 1);
+            let vf = *next_vflag;
+            *next_vflag = next_vflag.saturating_add(1);
+            if let Some(c) = b_const
+                && let Some((imm12, shift12)) = encode_add_sub_imm12(c & bit_mask(bits))
+            {
+                sink.emit_inst(
+                    MOp::SubImm { dst: MReg::V(tmp), rn: ar, imm12, shift12, wide, sets_flags: true },
+                    MInstFlags::NONE,
+                    &[],
+                )?;
+            } else {
+                sink.emit_inst(
+                    MOp::SubReg { dst: MReg::V(tmp), rn: ar, rm: br, shift: None, wide, sets_flags: true },
+                    MInstFlags::NONE,
+                    &[],
+                )?;
+            }
+            sink.set_vflag_def(vf);
+            sink.emit_inst(
+                MOp::Csel { dst: MReg::V(dst), rn: MReg::XZR, rm: MReg::V(tmp), cond: MCond::Lo, wide },
+                MInstFlags::NONE,
+                &[],
+            )?;
+            sink.set_vflag_use(vf);
+            Ok(())
+        }
+        Op::UaddSat if bits == 32 || bits == 64 => {
+            let tmp = sink.alloc_temp_vreg(cls, 1);
+            let vf = *next_vflag;
+            *next_vflag = next_vflag.saturating_add(1);
+            if let Some(c) = b_const
+                && let Some((imm12, shift12)) = encode_add_sub_imm12(c & bit_mask(bits))
+            {
+                sink.emit_inst(
+                    MOp::AddImm { dst: MReg::V(tmp), rn: ar, imm12, shift12, wide, sets_flags: true },
+                    MInstFlags::NONE,
+                    &[],
+                )?;
+            } else {
+                sink.emit_inst(
+                    MOp::AddReg { dst: MReg::V(tmp), rn: ar, rm: br, shift: None, wide, sets_flags: true },
+                    MInstFlags::NONE,
+                    &[],
+                )?;
+            }
+            sink.set_vflag_def(vf);
+            sink.emit_inst(
+                MOp::Csinv { dst: MReg::V(dst), rn: MReg::V(tmp), rm: MReg::XZR, cond: MCond::Lo, wide },
+                MInstFlags::NONE,
+                &[],
+            )?;
+            sink.set_vflag_use(vf);
+            Ok(())
+        }
+        Op::UaddSat => {
+            let sum = sink.alloc_temp_vreg(VRegClass::Gpr32, 2);
+            sink.emit_inst(
+                MOp::AddReg { dst: MReg::V(sum), rn: ar, rm: br, shift: None, wide: false, sets_flags: false },
+                MInstFlags::NONE,
+                &[],
+            )?;
+            let max_v = emit_materialize_int_const_sink(sink, bit_mask(bits), false, 2)?;
+            let vf = *next_vflag;
+            *next_vflag = next_vflag.saturating_add(1);
+            sink.emit_inst(
+                MOp::CmpReg { rn: MReg::V(sum), rm: MReg::V(max_v), shift: None, wide: false },
+                MInstFlags::NONE,
+                &[],
+            )?;
+            sink.set_vflag_def(vf);
+            sink.emit_inst(
+                MOp::Csel { dst: MReg::V(dst), rn: MReg::V(max_v), rm: MReg::V(sum), cond: MCond::Hi, wide: false },
+                MInstFlags::NONE,
+                &[],
+            )?;
+            sink.set_vflag_use(vf);
+            Ok(())
+        }
+        Op::SaddSat | Op::SsubSat if bits == 32 || bits == 64 => {
+            let raw = sink.alloc_temp_vreg(cls, 2);
+            let arith_op = if op == Op::SaddSat {
+                MOp::AddReg { dst: MReg::V(raw), rn: ar, rm: br, shift: None, wide, sets_flags: true }
+            } else {
+                MOp::SubReg { dst: MReg::V(raw), rn: ar, rm: br, shift: None, wide, sets_flags: true }
+            };
+            let vf = *next_vflag;
+            *next_vflag = next_vflag.saturating_add(1);
+            sink.emit_inst(arith_op, MInstFlags::NONE, &[])?;
+            sink.set_vflag_def(vf);
+            let top = u8_of(bits - 1).unwrap_or(63);
+            let sign_mask = sink.alloc_temp_vreg(cls, 1);
+            sink.emit_inst(
+                MOp::Sbfm { dst: MReg::V(sign_mask), rn: MReg::V(raw), immr: top, imms: top, wide },
+                MInstFlags::NONE,
+                &[],
+            )?;
+            let bound = sink.alloc_temp_vreg(cls, 1);
+            sink.emit_inst(
+                MOp::LogicalImm {
+                    dst: MReg::V(bound),
+                    rn: MReg::V(sign_mask),
+                    imm: 1u64 << (bits - 1),
+                    kind: LogicalKind::Eor,
+                    wide,
+                },
+                MInstFlags::NONE,
+                &[],
+            )?;
+            sink.emit_inst(
+                MOp::Csel { dst: MReg::V(dst), rn: MReg::V(bound), rm: MReg::V(raw), cond: MCond::Vs, wide },
+                MInstFlags::NONE,
+                &[],
+            )?;
+            sink.set_vflag_use(vf);
+            Ok(())
+        }
+        _ => {
+            let a_s = emit_sign_extend_sink(sink, ar, bits, false, 1)?;
+            let b_s = emit_sign_extend_sink(sink, br, bits, false, 1)?;
+            let raw = sink.alloc_temp_vreg(VRegClass::Gpr32, 2);
+            let arith_op = if op == Op::SaddSat {
+                MOp::AddReg { dst: MReg::V(raw), rn: a_s, rm: b_s, shift: None, wide: false, sets_flags: false }
+            } else {
+                MOp::SubReg { dst: MReg::V(raw), rn: a_s, rm: b_s, shift: None, wide: false, sets_flags: false }
+            };
+            sink.emit_inst(arith_op, MInstFlags::NONE, &[])?;
+            let max_s: u64 = (1u64 << (bits - 1)) - 1;
+            let min_s: u64 = (0u64.wrapping_sub(1u64 << (bits - 1))) & 0xffff_ffff;
+            let max_v = emit_materialize_int_const_sink(sink, max_s, false, 2)?;
+            let min_v = emit_materialize_int_const_sink(sink, min_s, false, 2)?;
+            let vf1 = *next_vflag;
+            *next_vflag = next_vflag.saturating_add(1);
+            sink.emit_inst(
+                MOp::CmpReg { rn: MReg::V(raw), rm: MReg::V(max_v), shift: None, wide: false },
+                MInstFlags::NONE,
+                &[],
+            )?;
+            sink.set_vflag_def(vf1);
+            let hi_clamped = sink.alloc_temp_vreg(VRegClass::Gpr32, 2);
+            sink.emit_inst(
+                MOp::Csel {
+                    dst: MReg::V(hi_clamped),
+                    rn: MReg::V(max_v),
+                    rm: MReg::V(raw),
+                    cond: MCond::Gt,
+                    wide: false,
+                },
+                MInstFlags::NONE,
+                &[],
+            )?;
+            sink.set_vflag_use(vf1);
+            let vf2 = *next_vflag;
+            *next_vflag = next_vflag.saturating_add(1);
+            sink.emit_inst(
+                MOp::CmpReg { rn: MReg::V(hi_clamped), rm: MReg::V(min_v), shift: None, wide: false },
+                MInstFlags::NONE,
+                &[],
+            )?;
+            sink.set_vflag_def(vf2);
+            let clamped = sink.alloc_temp_vreg(VRegClass::Gpr32, 1);
+            sink.emit_inst(
+                MOp::Csel {
+                    dst: MReg::V(clamped),
+                    rn: MReg::V(min_v),
+                    rm: MReg::V(hi_clamped),
+                    cond: MCond::Lt,
+                    wide: false,
+                },
+                MInstFlags::NONE,
+                &[],
+            )?;
+            sink.set_vflag_use(vf2);
+            emit_narrow_mask_sink(sink, MReg::V(dst), MReg::V(clamped), bits)
+        }
     }
-    let signed = matches!(op, Op::Smin | Op::Smax);
-    let (cmp_a, cmp_b) = if signed && bits < 32 {
+}
+
+/// Shared scalar integer `Udiv`/`Sdiv`/`Urem`/`Srem` with optional div-zero and `MIN / -1` traps
+/// over any [`MInstSink`].
+#[expect(
+    clippy::too_many_arguments,
+    reason = "flat stateless AArch64 div/rem emitter shared by misel::Selector and DirectEncodeSink"
+)]
+fn emit_scalar_div_rem_sink<'a, S: MInstSink<'a>>(
+    sink: &mut S,
+    next_vflag: &mut u32,
+    dst: VReg,
+    op: Op,
+    a_raw: MReg,
+    b_raw: MReg,
+    bits: u32,
+    zero_trap_blk: Option<MBlock>,
+    ovf_trap_blk: Option<MBlock>,
+    after_zero_blk: Option<MBlock>,
+    after_ovf_blk: Option<MBlock>,
+) -> Result<(), S::Error> {
+    let wide = bits == 64;
+    let cls = if wide { VRegClass::Gpr64 } else { VRegClass::Gpr32 };
+    let signed = matches!(op, Op::Sdiv | Op::Srem);
+    let is_rem = matches!(op, Op::Urem | Op::Srem);
+
+    let a_reads = u32::from(ovf_trap_blk.is_some()) + 1 + u32::from(is_rem);
+    let b_reads =
+        u32::from(zero_trap_blk.is_some()) + u32::from(ovf_trap_blk.is_some()) + 1 + u32::from(is_rem);
+
+    let (ar, br) = if signed && bits < 32 {
         (
-            emit_sign_extend_raw(mfunc, ar_raw, bits, false),
-            emit_sign_extend_raw(mfunc, br_raw, bits, false),
+            emit_sign_extend_sink(sink, a_raw, bits, false, a_reads)?,
+            emit_sign_extend_sink(sink, b_raw, bits, false, b_reads)?,
         )
     } else {
-        (ar_raw, br_raw)
+        sink.note_extra_uses(a_raw, a_reads.saturating_sub(1));
+        sink.note_extra_uses(b_raw, b_reads.saturating_sub(1));
+        (a_raw, b_raw)
     };
+
+    if let Some(trap_blk) = zero_trap_blk {
+        sink.emit_inst(MOp::Cbz { rt: br, target: trap_blk, wide }, MInstFlags::TERMINATOR, &[])?;
+        if let Some(next_blk) = after_zero_blk {
+            sink.end_block()?;
+            sink.begin_block(next_blk, false)?;
+        }
+    }
+
+    if let Some(trap_blk) = ovf_trap_blk {
+        let b_plus_1 = sink.alloc_temp_vreg(cls, 1);
+        sink.emit_inst(
+            MOp::AddImm { dst: MReg::V(b_plus_1), rn: br, imm12: 1, shift12: false, wide, sets_flags: false },
+            MInstFlags::NONE,
+            &[],
+        )?;
+        let min_val: u64 = if bits == 64 {
+            1u64 << 63
+        } else {
+            let min_narrow = 1u64 << (bits - 1);
+            sign_extend_u64(min_narrow, bits).cast_unsigned() & 0xffff_ffff
+        };
+        let min_v = emit_materialize_int_const_sink(sink, min_val, wide, 1)?;
+        let vf1 = *next_vflag;
+        *next_vflag = next_vflag.saturating_add(1);
+        sink.emit_inst(
+            MOp::CmpImm { rn: MReg::V(b_plus_1), imm12: 0, shift12: false, wide },
+            MInstFlags::NONE,
+            &[],
+        )?;
+        sink.set_vflag_def(vf1);
+        let vf2 = *next_vflag;
+        *next_vflag = next_vflag.saturating_add(1);
+        sink.emit_inst(
+            MOp::CcmpReg { rn: ar, rm: MReg::V(min_v), nzcv: 0, cond: MCond::Eq, wide },
+            MInstFlags::NONE,
+            &[],
+        )?;
+        sink.set_vflag_use(vf1);
+        sink.set_vflag_def(vf2);
+        sink.emit_inst(MOp::BCond { cond: MCond::Eq, target: trap_blk }, MInstFlags::TERMINATOR, &[])?;
+        sink.set_vflag_use(vf2);
+        if let Some(next_blk) = after_ovf_blk {
+            sink.end_block()?;
+            sink.begin_block(next_blk, false)?;
+        }
+    }
+
+    let needs_mask = bits < 32 && signed;
+    let quot = if !is_rem && !needs_mask {
+        dst
+    } else {
+        sink.alloc_temp_vreg(cls, 1)
+    };
+    let div_op = if signed {
+        MOp::Sdiv { dst: MReg::V(quot), rn: ar, rm: br, wide }
+    } else {
+        MOp::Udiv { dst: MReg::V(quot), rn: ar, rm: br, wide }
+    };
+    sink.emit_inst(div_op, MInstFlags::NONE, &[])?;
+
+    let raw = if is_rem {
+        let rem = if !needs_mask { dst } else { sink.alloc_temp_vreg(cls, 1) };
+        sink.emit_inst(
+            MOp::Msub { dst: MReg::V(rem), rn: MReg::V(quot), rm: br, ra: ar, wide },
+            MInstFlags::NONE,
+            &[],
+        )?;
+        rem
+    } else {
+        quot
+    };
+
+    if needs_mask {
+        emit_narrow_mask_sink(sink, MReg::V(dst), MReg::V(raw), bits)?;
+    }
+    Ok(())
+}
+
+/// Shared scalar `Icmp` flag emission (`CmpImm` / `CmpReg`, handling narrow signed extension)
+/// over any [`MInstSink`].
+#[expect(
+    clippy::too_many_arguments,
+    reason = "flat stateless AArch64 icmp emitter shared by misel::Selector and DirectEncodeSink"
+)]
+fn emit_scalar_icmp_flags_sink<'a, S: MInstSink<'a>>(
+    sink: &mut S,
+    next_vflag: &mut u32,
+    cond: IntCond,
+    a_reg: MReg,
+    b_reg: MReg,
+    b_const: Option<u64>,
+    bits: u32,
+) -> Result<(u32, MCond), S::Error> {
+    let wide = bits == 64;
+    let signed = matches!(cond, IntCond::Slt | IntCond::Sle | IntCond::Sgt | IntCond::Sge);
     let vf = *next_vflag;
     *next_vflag = next_vflag.saturating_add(1);
-    let cmp_mi = mfunc.push_inst(MOp::CmpReg { rn: cmp_a, rm: cmp_b, shift: None, wide }, MInstFlags::NONE);
-    mfunc.set_vflag_def(cmp_mi, vf);
-    let cond = match op {
-        Op::Umin => MCond::Lo,
-        Op::Umax => MCond::Hi,
-        Op::Smin => MCond::Lt,
-        _ => MCond::Gt,
-    };
-    let csel = mfunc.push_inst(
-        MOp::Csel { dst: MReg::V(dst), rn: ar_raw, rm: br_raw, cond, wide },
-        MInstFlags::NONE,
-    );
-    mfunc.set_vflag_use(csel, vf);
+    if signed && bits < 32 {
+        let a_s = emit_sign_extend_sink(sink, a_reg, bits, false, 1)?;
+        let b_s = emit_sign_extend_sink(sink, b_reg, bits, false, 1)?;
+        sink.emit_inst(MOp::CmpReg { rn: a_s, rm: b_s, shift: None, wide: false }, MInstFlags::NONE, &[])?;
+    } else if let Some(imm) = b_const
+        && let Some((imm12, shift12)) = encode_add_sub_imm12(imm & bit_mask(bits))
+    {
+        sink.emit_inst(MOp::CmpImm { rn: a_reg, imm12, shift12, wide }, MInstFlags::NONE, &[])?;
+    } else {
+        sink.emit_inst(MOp::CmpReg { rn: a_reg, rm: b_reg, shift: None, wide }, MInstFlags::NONE, &[])?;
+    }
+    sink.set_vflag_def(vf);
+    Ok((vf, int_cond_to_mcond(cond)))
 }
 
 /// Shared scalar `Icmp` flag emission (`CmpImm` / `CmpReg`, handling narrow signed extension).
-#[expect(clippy::too_many_arguments, reason = "flat stateless AArch64 icmp emitter shared by misel and direct_isel")]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "flat stateless AArch64 icmp emitter shared by misel::Selector and DirectEncodeSink"
+)]
 pub(super) fn emit_scalar_icmp_flags_raw(
     mfunc: &mut MFunc<'_>,
     next_vflag: &mut u32,
@@ -3835,36 +5764,44 @@ pub(super) fn emit_scalar_icmp_flags_raw(
     b_const: Option<u64>,
     bits: u32,
 ) -> (u32, MCond) {
-    let wide = bits == 64;
-    let signed = matches!(cond, IntCond::Slt | IntCond::Sle | IntCond::Sgt | IntCond::Sge);
-    let vf = *next_vflag;
-    *next_vflag = next_vflag.saturating_add(1);
-    let cmp_mi = if signed && bits < 32 {
-        let a_s = emit_sign_extend_raw(mfunc, a_reg, bits, false);
-        let b_s = emit_sign_extend_raw(mfunc, b_reg, bits, false);
-        mfunc.push_inst(MOp::CmpReg { rn: a_s, rm: b_s, shift: None, wide: false }, MInstFlags::NONE)
-    } else if let Some(imm) = b_const
-        && let Some((imm12, shift12)) = encode_add_sub_imm12(imm & bit_mask(bits))
-    {
-        mfunc.push_inst(MOp::CmpImm { rn: a_reg, imm12, shift12, wide }, MInstFlags::NONE)
-    } else {
-        mfunc.push_inst(MOp::CmpReg { rn: a_reg, rm: b_reg, shift: None, wide }, MInstFlags::NONE)
-    };
-    mfunc.set_vflag_def(cmp_mi, vf);
-    (vf, int_cond_to_mcond(cond))
+    let Ok(res) = emit_scalar_icmp_flags_sink(
+        &mut MFuncRefSink::new(mfunc),
+        next_vflag,
+        cond,
+        a_reg,
+        b_reg,
+        b_const,
+        bits,
+    );
+    res
+}
+
+/// Shared `cset dst, cond` from virtual flag `vflag` over any [`MInstSink`].
+fn emit_cset_sink<'a, S: MInstSink<'a>>(
+    sink: &mut S,
+    dst: VReg,
+    vflag: u32,
+    cond: MCond,
+) -> Result<(), S::Error> {
+    sink.emit_inst(
+        MOp::Csinc { dst: MReg::V(dst), rn: MReg::XZR, rm: MReg::XZR, cond: cond.invert(), wide: false },
+        MInstFlags::NONE,
+        &[],
+    )?;
+    sink.set_vflag_use(vflag);
+    Ok(())
 }
 
 /// Shared `cset dst, cond` from virtual flag `vflag`.
 pub(super) fn emit_cset_raw(mfunc: &mut MFunc<'_>, dst: VReg, vflag: u32, cond: MCond) {
-    let mi = mfunc.push_inst(
-        MOp::Csinc { dst: MReg::V(dst), rn: MReg::XZR, rm: MReg::XZR, cond: cond.invert(), wide: false },
-        MInstFlags::NONE,
-    );
-    mfunc.set_vflag_use(mi, vflag);
+    let Ok(()) = emit_cset_sink(&mut MFuncRefSink::new(mfunc), dst, vflag, cond);
 }
 
 /// Shared scalar saturating `FptoSi` / `FptoUi` (32/64-bit native, 8/16-bit clamped).
-#[expect(clippy::too_many_arguments, reason = "flat stateless AArch64 float-to-int emitter shared by misel and direct_isel")]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "flat stateless AArch64 float-to-int emitter shared by misel"
+)]
 pub(super) fn emit_scalar_fp_to_int_raw(
     mfunc: &mut MFunc<'_>,
     next_vflag: &mut u32,
@@ -3939,6 +5876,35 @@ pub(super) fn emit_scalar_fp_to_int_raw(
     }
 }
 
+/// Shared scalar `Load` (masking `I1` to low bit and attaching `MNoteKind::Volatile`) over any
+/// [`MInstSink`].
+fn emit_scalar_load_sink<'a, S: MInstSink<'a>>(
+    sink: &mut S,
+    dst: VReg,
+    addr: AddrMode,
+    ty: Ty,
+    is_vol: bool,
+) -> Result<(), S::Error> {
+    let size = mem_size_for_ty(ty).unwrap_or(MemSize::X64);
+    let mflags = if is_vol { MInstFlags::MEM_READ.union(MInstFlags::VOLATILE) } else { MInstFlags::MEM_READ };
+    let vol_notes: &[MNoteKind] = if is_vol { &[MNoteKind::Volatile] } else { &[] };
+    if ty == Ty::I1 {
+        let raw = sink.alloc_temp_vreg(VRegClass::Gpr32, 1);
+        sink.emit_inst(
+            MOp::Ldr { dst: MReg::V(raw), addr, size: MemSize::B8, signed: false },
+            mflags,
+            vol_notes,
+        )?;
+        sink.emit_inst(
+            MOp::LogicalImm { dst: MReg::V(dst), rn: MReg::V(raw), imm: 1, kind: LogicalKind::And, wide: false },
+            MInstFlags::NONE,
+            &[],
+        )
+    } else {
+        sink.emit_inst(MOp::Ldr { dst: MReg::V(dst), addr, size, signed: false }, mflags, vol_notes)
+    }
+}
+
 /// Shared scalar `Load` (masking `I1` to low bit and attaching `MNoteKind::Volatile`).
 pub(super) fn emit_scalar_load_raw(
     mfunc: &mut MFunc<'_>,
@@ -3947,27 +5913,21 @@ pub(super) fn emit_scalar_load_raw(
     ty: Ty,
     is_vol: bool,
 ) {
+    let Ok(()) = emit_scalar_load_sink(&mut MFuncRefSink::new(mfunc), dst, addr, ty, is_vol);
+}
+
+/// Shared scalar `Store` (attaching `MNoteKind::Volatile` when requested) over any [`MInstSink`].
+fn emit_scalar_store_sink<'a, S: MInstSink<'a>>(
+    sink: &mut S,
+    val: MReg,
+    addr: AddrMode,
+    ty: Ty,
+    is_vol: bool,
+) -> Result<(), S::Error> {
     let size = mem_size_for_ty(ty).unwrap_or(MemSize::X64);
-    let mflags = if is_vol { MInstFlags::MEM_READ.union(MInstFlags::VOLATILE) } else { MInstFlags::MEM_READ };
-    if ty == Ty::I1 {
-        let raw = mfunc.alloc_vreg(VRegClass::Gpr32);
-        let mi = mfunc.push_inst(
-            MOp::Ldr { dst: MReg::V(raw), addr, size: MemSize::B8, signed: false },
-            mflags,
-        );
-        if is_vol {
-            mfunc.attach_note(mi, MNoteKind::Volatile);
-        }
-        mfunc.push_inst(
-            MOp::LogicalImm { dst: MReg::V(dst), rn: MReg::V(raw), imm: 1, kind: LogicalKind::And, wide: false },
-            MInstFlags::NONE,
-        );
-    } else {
-        let mi = mfunc.push_inst(MOp::Ldr { dst: MReg::V(dst), addr, size, signed: false }, mflags);
-        if is_vol {
-            mfunc.attach_note(mi, MNoteKind::Volatile);
-        }
-    }
+    let mflags = if is_vol { MInstFlags::MEM_WRITE.union(MInstFlags::VOLATILE) } else { MInstFlags::MEM_WRITE };
+    let vol_notes: &[MNoteKind] = if is_vol { &[MNoteKind::Volatile] } else { &[] };
+    sink.emit_inst(MOp::Str { src: val, addr, size }, mflags, vol_notes)
 }
 
 /// Shared scalar `Store` (attaching `MNoteKind::Volatile` when requested).
@@ -3978,12 +5938,7 @@ pub(super) fn emit_scalar_store_raw(
     ty: Ty,
     is_vol: bool,
 ) {
-    let size = mem_size_for_ty(ty).unwrap_or(MemSize::X64);
-    let mflags = if is_vol { MInstFlags::MEM_WRITE.union(MInstFlags::VOLATILE) } else { MInstFlags::MEM_WRITE };
-    let mi = mfunc.push_inst(MOp::Str { src: val, addr, size }, mflags);
-    if is_vol {
-        mfunc.attach_note(mi, MNoteKind::Volatile);
-    }
+    let Ok(()) = emit_scalar_store_sink(&mut MFuncRefSink::new(mfunc), val, addr, ty, is_vol);
 }
 
 /// Shared inline constant-length `Memcpy` (`len <= INLINE_BULK_MAX`) using Q128/X64/W32/H16/B8.
@@ -4940,36 +6895,48 @@ impl<'a, 'v, 's, 'id> Selector<'a, 'v, 's, 'id> {
             signed_narrow: signed && bits < 32,
         };
 
-        // For narrow signed comparisons (`I1`/`I8`/`I16`), sign-extend both operands to 32 bits.
-        if signed && bits < 32 {
+        let (vf, mc) = if signed && bits < 32 {
             let a_raw = self.get_val(a_val, false);
             let b_raw = self.get_val(b_val, false);
-            let a_s = self.sign_extend_operand(a_raw, bits, false);
-            let b_s = self.sign_extend_operand(b_raw, bits, false);
-            let (_, vf) = self.push_flag_writer(
-                MOp::CmpReg { rn: a_s, rm: b_s, shift: None, wide: false },
-                MInstFlags::NONE,
-            );
-            return (vf, int_cond_to_mcond(c), Some(live_key));
-        }
-
-        let a_reg = self.get_val(a_val, false);
-        if let Some(imm) = b_const_now {
-            let masked_imm = imm & bit_mask(bits);
-            if let Some((imm12, shift12)) = encode_add_sub_imm12(masked_imm) {
-                let (_, vf) = self.push_flag_writer(
-                    MOp::CmpImm { rn: a_reg, imm12, shift12, wide },
-                    MInstFlags::NONE,
-                );
-                return (vf, int_cond_to_mcond(c), Some(live_key));
-            }
-        }
-        let b_reg = self.get_val(b_val, true);
-        let (_, vf) = self.push_flag_writer(
-            MOp::CmpReg { rn: a_reg, rm: b_reg, shift: None, wide },
-            MInstFlags::NONE,
-        );
-        (vf, int_cond_to_mcond(c), Some(live_key))
+            self.live_cmp = None;
+            emit_scalar_icmp_flags_raw(
+                &mut self.mfunc,
+                &mut self.next_vflag,
+                c,
+                a_raw,
+                b_raw,
+                None,
+                bits,
+            )
+        } else if let Some(imm) = b_const_now
+            && encode_add_sub_imm12(imm & bit_mask(bits)).is_some()
+        {
+            let a_reg = self.get_val(a_val, false);
+            self.live_cmp = None;
+            emit_scalar_icmp_flags_raw(
+                &mut self.mfunc,
+                &mut self.next_vflag,
+                c,
+                a_reg,
+                MReg::XZR,
+                Some(imm),
+                bits,
+            )
+        } else {
+            let a_reg = self.get_val(a_val, false);
+            let b_reg = self.get_val(b_val, true);
+            self.live_cmp = None;
+            emit_scalar_icmp_flags_raw(
+                &mut self.mfunc,
+                &mut self.next_vflag,
+                c,
+                a_reg,
+                b_reg,
+                None,
+                bits,
+            )
+        };
+        (vf, mc, Some(live_key))
     }
 
     /// Emits `FpCmp` for a single-condition `Fcmp`, returning `(vflag, MCond)`.
@@ -7252,47 +9219,17 @@ impl<'a, 'v, 's, 'id> Selector<'a, 'v, 's, 'id> {
                 let a = o.value();
                 let b = o.value();
                 let bits = int_bits(res_ty);
-                let signed = op == Op::Smulhi;
-                if bits == 64 {
-                    let ar = self.get_val(a, true);
-                    let br = self.get_val(b, true);
-                    let dst = self.alloc_res_vreg(inst, res_ty);
-                    let mop = if signed {
-                        MOp::Smulh { dst: MReg::V(dst), rn: ar, rm: br }
-                    } else {
-                        MOp::Umulh { dst: MReg::V(dst), rn: ar, rm: br }
-                    };
-                    self.push_op(mop, MInstFlags::NONE);
-                } else if bits == 1 {
-                    let dst = self.alloc_res_vreg(inst, res_ty);
-                    self.push_op(
-                        MOp::MovImm { dst: MReg::V(dst), imm: 0, wide: false },
-                        MInstFlags::REMATERIALIZABLE,
-                    );
-                } else {
-                    let ar_raw = self.get_val(a, false);
-                    let br_raw = self.get_val(b, false);
-                    let (ar, br) = if signed {
-                        (
-                            self.sign_extend_operand(ar_raw, bits, true),
-                            self.sign_extend_operand(br_raw, bits, true),
-                        )
-                    } else {
-                        (ar_raw, br_raw)
-                    };
-                    let prod = self.mfunc.alloc_vreg(VRegClass::Gpr64);
-                    self.push_op(
-                        MOp::Mul { dst: MReg::V(prod), rn: ar, rm: br, wide: true },
-                        MInstFlags::NONE,
-                    );
-                    let dst = self.alloc_res_vreg(inst, res_ty);
-                    let immr = u8_of(bits).unwrap_or(32);
-                    let imms = u8_of(bits * 2 - 1).unwrap_or(63);
-                    self.push_op(
-                        MOp::Ubfm { dst: MReg::V(dst), rn: MReg::V(prod), immr, imms, wide: true },
-                        MInstFlags::NONE,
-                    );
-                }
+                let ar = self.get_val(a, bits == 64);
+                let br = self.get_val(b, bits == 64);
+                let dst = self.alloc_res_vreg(inst, res_ty);
+                let Ok(()) = emit_scalar_umulhi_smulhi_sink(
+                    &mut MFuncRefSink::new(&mut self.mfunc),
+                    dst,
+                    op == Op::Smulhi,
+                    ar,
+                    br,
+                    bits,
+                );
             }
 
             Op::Udiv | Op::Sdiv | Op::Urem | Op::Srem => {
@@ -7535,17 +9472,7 @@ impl<'a, 'v, 's, 'id> Selector<'a, 'v, 's, 'id> {
                     (vf, mc)
                 };
                 let dst = self.alloc_res_vreg(inst, Ty::I1);
-                let mi = self.push_op(
-                    MOp::Csinc {
-                        dst: MReg::V(dst),
-                        rn: MReg::XZR,
-                        rm: MReg::XZR,
-                        cond: mc.invert(),
-                        wide: false,
-                    },
-                    MInstFlags::NONE,
-                );
-                self.mfunc.set_vflag_use(mi, vf);
+                emit_cset_raw(&mut self.mfunc, dst, vf, mc);
             }
 
             Op::Fcmp => {
@@ -7747,23 +9674,14 @@ impl<'a, 'v, 's, 'id> Selector<'a, 'v, 's, 'id> {
                 let from_bits = int_bits(src_ty);
                 let to_bits = int_bits(res_ty);
                 let ar = self.get_val(a, false);
-                let wide = to_bits == 64;
-                let imms = u8_of(from_bits - 1).unwrap_or(7);
-                if to_bits < 32 {
-                    let tmp = self.mfunc.alloc_vreg(VRegClass::Gpr32);
-                    self.push_op(
-                        MOp::Sbfm { dst: MReg::V(tmp), rn: ar, immr: 0, imms, wide: false },
-                        MInstFlags::NONE,
-                    );
-                    let dst = self.alloc_res_vreg(inst, res_ty);
-                    self.emit_narrow_mask(MReg::V(dst), MReg::V(tmp), to_bits);
-                } else {
-                    let dst = self.alloc_res_vreg(inst, res_ty);
-                    self.push_op(
-                        MOp::Sbfm { dst: MReg::V(dst), rn: ar, immr: 0, imms, wide },
-                        MInstFlags::NONE,
-                    );
-                }
+                let dst = self.alloc_res_vreg(inst, res_ty);
+                let Ok(()) = emit_scalar_sext_sink(
+                    &mut MFuncRefSink::new(&mut self.mfunc),
+                    dst,
+                    ar,
+                    from_bits,
+                    to_bits,
+                );
             }
 
             Op::Trunc => {
@@ -8581,27 +10499,7 @@ impl<'a, 'v, 's, 'id> Selector<'a, 'v, 's, 'id> {
                 } else {
                     MInstFlags::MEM_READ
                 };
-                if res_ty == Ty::I1 {
-                    let raw = self.mfunc.alloc_vreg(VRegClass::Gpr32);
-                    let mi = self.push_op(
-                        MOp::Ldr { dst: MReg::V(raw), addr, size: MemSize::B8, signed: false },
-                        mflags,
-                    );
-                    if is_vol {
-                        self.mfunc.attach_note(mi, MNoteKind::Volatile);
-                    }
-                    let dst = self.alloc_res_vreg(inst, Ty::I1);
-                    self.push_op(
-                        MOp::LogicalImm {
-                            dst: MReg::V(dst),
-                            rn: MReg::V(raw),
-                            imm: 1,
-                            kind: LogicalKind::And,
-                            wide: false,
-                        },
-                        MInstFlags::NONE,
-                    );
-                } else if is_narrow_int_vec(res_ty) && res_ty.bits(64) == 16 {
+                if is_narrow_int_vec(res_ty) && res_ty.bits(64) == 16 {
                     let raw = self.mfunc.alloc_vreg(VRegClass::Gpr32);
                     let mi = self.push_op(
                         MOp::Ldr { dst: MReg::V(raw), addr, size: MemSize::H16, signed: false },
@@ -8624,13 +10522,7 @@ impl<'a, 'v, 's, 'id> Selector<'a, 'v, 's, 'id> {
                     );
                 } else {
                     let dst = self.alloc_res_vreg(inst, res_ty);
-                    let mi = self.push_op(
-                        MOp::Ldr { dst: MReg::V(dst), addr, size, signed: false },
-                        mflags,
-                    );
-                    if is_vol {
-                        self.mfunc.attach_note(mi, MNoteKind::Volatile);
-                    }
+                    emit_scalar_load_raw(&mut self.mfunc, dst, addr, res_ty, is_vol);
                 }
             }
 
@@ -8677,10 +10569,7 @@ impl<'a, 'v, 's, 'id> Selector<'a, 'v, 's, 'id> {
                     }
                 } else {
                     let src = self.get_val(val, !size.is_fp_or_vec());
-                    let mi = self.push_op(MOp::Str { src, addr, size }, mflags);
-                    if is_vol {
-                        self.mfunc.attach_note(mi, MNoteKind::Volatile);
-                    }
+                    emit_scalar_store_raw(&mut self.mfunc, src, addr, val_ty, is_vol);
                 }
             }
 
@@ -9149,7 +11038,6 @@ impl<'a, 'v, 's, 'id> Selector<'a, 'v, 's, 'id> {
     fn lower_add(&mut self, inst: usize, mut a: Value, mut b: Value, res_ty: Ty, pat: SelPattern) {
         let bits = int_bits(res_ty);
         let wide = bits == 64;
-        let cls = if wide { VRegClass::Gpr64 } else { VRegClass::Gpr32 };
 
         match pat {
             SelPattern::Madd { a: ma, b: mb, acc } => {
@@ -9215,72 +11103,20 @@ impl<'a, 'v, 's, 'id> Selector<'a, 'v, 's, 'id> {
             }
         }
 
-        let raw = if bits < 32 {
-            self.mfunc.alloc_vreg(cls)
-        } else {
-            self.alloc_res_vreg(inst, res_ty)
-        };
-        let mut emitted_imm = false;
-        if let Some(c) = self.inst_sel.const_u64s().get(b.index()).copied().flatten() {
+        let rhs_const = self.inst_sel.const_u64s().get(b.index()).copied().flatten().filter(|&c| {
             let masked = c & bit_mask(bits);
-            let ar = self.get_val(a, false);
-            if let Some((imm12, shift12)) = encode_add_sub_imm12(masked) {
-                self.push_op(
-                    MOp::AddImm {
-                        dst: MReg::V(raw),
-                        rn: ar,
-                        imm12,
-                        shift12,
-                        wide,
-                        sets_flags: false,
-                    },
-                    MInstFlags::NONE,
-                );
-                emitted_imm = true;
-            } else {
-                let neg = (0u64.wrapping_sub(masked)) & bit_mask(bits);
-                if let Some((imm12, shift12)) = encode_add_sub_imm12(neg) {
-                    self.push_op(
-                        MOp::SubImm {
-                            dst: MReg::V(raw),
-                            rn: ar,
-                            imm12,
-                            shift12,
-                            wide,
-                            sets_flags: false,
-                        },
-                        MInstFlags::NONE,
-                    );
-                    emitted_imm = true;
-                }
-            }
-        }
-        if !emitted_imm {
-            let ar = self.get_val(a, true);
-            let br = self.get_val(b, true);
-            self.push_op(
-                MOp::AddReg {
-                    dst: MReg::V(raw),
-                    rn: ar,
-                    rm: br,
-                    shift: None,
-                    wide,
-                    sets_flags: false,
-                },
-                MInstFlags::NONE,
-            );
-        }
-
-        if bits < 32 {
-            let dst = self.alloc_res_vreg(inst, res_ty);
-            self.emit_narrow_mask(MReg::V(dst), MReg::V(raw), bits);
-        }
+            let neg = (0u64.wrapping_sub(masked)) & bit_mask(bits);
+            encode_add_sub_imm12(masked).is_some() || encode_add_sub_imm12(neg).is_some()
+        });
+        let ar = self.get_val(a, rhs_const.is_none());
+        let br = if rhs_const.is_some() { MReg::XZR } else { self.get_val(b, true) };
+        let dst = self.alloc_res_vreg(inst, res_ty);
+        emit_scalar_add_sub_raw(&mut self.mfunc, dst, ar, br, rhs_const, bits, false);
     }
 
     fn lower_sub(&mut self, inst: usize, a: Value, b: Value, res_ty: Ty, pat: SelPattern) {
         let bits = int_bits(res_ty);
         let wide = bits == 64;
-        let cls = if wide { VRegClass::Gpr64 } else { VRegClass::Gpr32 };
 
         match pat {
             SelPattern::Msub { a: ma, b: mb, acc } => {
@@ -9340,66 +11176,15 @@ impl<'a, 'v, 's, 'id> Selector<'a, 'v, 's, 'id> {
             }
         }
 
-        let raw = if bits < 32 {
-            self.mfunc.alloc_vreg(cls)
-        } else {
-            self.alloc_res_vreg(inst, res_ty)
-        };
-        let mut emitted_imm = false;
-        if let Some(c) = self.inst_sel.const_u64s().get(b.index()).copied().flatten() {
+        let rhs_const = self.inst_sel.const_u64s().get(b.index()).copied().flatten().filter(|&c| {
             let masked = c & bit_mask(bits);
-            let ar = self.get_val(a, false);
-            if let Some((imm12, shift12)) = encode_add_sub_imm12(masked) {
-                self.push_op(
-                    MOp::SubImm {
-                        dst: MReg::V(raw),
-                        rn: ar,
-                        imm12,
-                        shift12,
-                        wide,
-                        sets_flags: false,
-                    },
-                    MInstFlags::NONE,
-                );
-                emitted_imm = true;
-            } else {
-                let neg = (0u64.wrapping_sub(masked)) & bit_mask(bits);
-                if let Some((imm12, shift12)) = encode_add_sub_imm12(neg) {
-                    self.push_op(
-                        MOp::AddImm {
-                            dst: MReg::V(raw),
-                            rn: ar,
-                            imm12,
-                            shift12,
-                            wide,
-                            sets_flags: false,
-                        },
-                        MInstFlags::NONE,
-                    );
-                    emitted_imm = true;
-                }
-            }
-        }
-        if !emitted_imm {
-            let ar = self.get_val(a, true);
-            let br = self.get_val(b, true);
-            self.push_op(
-                MOp::SubReg {
-                    dst: MReg::V(raw),
-                    rn: ar,
-                    rm: br,
-                    shift: None,
-                    wide,
-                    sets_flags: false,
-                },
-                MInstFlags::NONE,
-            );
-        }
-
-        if bits < 32 {
-            let dst = self.alloc_res_vreg(inst, res_ty);
-            self.emit_narrow_mask(MReg::V(dst), MReg::V(raw), bits);
-        }
+            let neg = (0u64.wrapping_sub(masked)) & bit_mask(bits);
+            encode_add_sub_imm12(masked).is_some() || encode_add_sub_imm12(neg).is_some()
+        });
+        let ar = self.get_val(a, rhs_const.is_none());
+        let br = if rhs_const.is_some() { MReg::XZR } else { self.get_val(b, true) };
+        let dst = self.alloc_res_vreg(inst, res_ty);
+        emit_scalar_add_sub_raw(&mut self.mfunc, dst, ar, br, rhs_const, bits, true);
     }
 
     fn lower_logical(
@@ -9487,75 +11272,31 @@ impl<'a, 'v, 's, 'id> Selector<'a, 'v, 's, 'id> {
 
         if let Some(c) = self.inst_sel.const_u64s().get(b.index()).copied().flatten() {
             let masked = c & bit_mask(bits);
-            if op == Op::And {
-                if masked == 0 {
-                    let dst = self.alloc_res_vreg(inst, res_ty);
-                    self.push_op(
-                        MOp::MovImm { dst: MReg::V(dst), imm: 0, wide },
-                        MInstFlags::REMATERIALIZABLE,
-                    );
-                    return;
-                }
-                if masked == bit_mask(bits) {
-                    let ar = self.get_val(a, false);
-                    self.bind_alias_vreg(inst, ar, res_ty);
-                    return;
-                }
-                // `And(x, 0xff / 0xffff / 0xffff_ffff)` -> single `Ubfm`!
-                if masked == 0xff || masked == 0xffff || (wide && masked == 0xffff_ffff) {
-                    let imms: u8 = if masked == 0xff {
-                        7
-                    } else if masked == 0xffff {
-                        15
-                    } else {
-                        31
-                    };
-                    let ar = self.get_val(a, true);
-                    let dst = self.alloc_res_vreg(inst, res_ty);
-                    self.push_op(
-                        MOp::Ubfm { dst: MReg::V(dst), rn: ar, immr: 0, imms, wide: false },
-                        MInstFlags::NONE,
-                    );
-                    return;
-                }
-            } else if masked == 0 {
+            if (op == Op::And && masked == bit_mask(bits)) || (op != Op::And && masked == 0) {
                 let ar = self.get_val(a, false);
                 self.bind_alias_vreg(inst, ar, res_ty);
                 return;
             }
-
-            let enc_w = if wide { 64 } else { 32 };
-            if enc::logical_imm(masked, enc_w).is_some() {
-                let ar = self.get_val(a, true);
-                let dst = self.alloc_res_vreg(inst, res_ty);
-                self.push_op(
-                    MOp::LogicalImm { dst: MReg::V(dst), rn: ar, imm: masked, kind, wide },
-                    MInstFlags::NONE,
-                );
-                return;
-            }
         }
 
+        let rhs_const = self.inst_sel.const_u64s().get(b.index()).copied().flatten().filter(|&c| {
+            let masked = c & bit_mask(bits);
+            let enc_w = if wide { 64 } else { 32 };
+            (kind == LogicalKind::And
+                && (masked == 0
+                    || masked == 0xff
+                    || masked == 0xffff
+                    || (wide && masked == 0xffff_ffff)))
+                || enc::logical_imm(masked, enc_w).is_some()
+        });
         let ar = self.get_val(a, true);
-        let br = self.get_val(b, true);
+        let br = if rhs_const.is_some() { MReg::XZR } else { self.get_val(b, true) };
         let dst = self.alloc_res_vreg(inst, res_ty);
-        self.push_op(
-            MOp::LogicalReg {
-                dst: MReg::V(dst),
-                rn: ar,
-                rm: br,
-                shift: None,
-                invert_rm: false,
-                kind,
-                wide,
-            },
-            MInstFlags::NONE,
-        );
+        emit_scalar_logical_raw(&mut self.mfunc, dst, kind, ar, br, rhs_const, bits);
     }
 
     fn lower_shift(&mut self, inst: usize, op: Op, a: Value, b: Value, res_ty: Ty) {
         let bits = int_bits(res_ty);
-        let wide = bits == 64;
         if bits == 1 {
             // Shift amount mod 1 is always 0.
             let ar = self.get_val(a, false);
@@ -9572,48 +11313,8 @@ impl<'a, 'v, 's, 'id> Selector<'a, 'v, 's, 'id> {
                 return;
             }
             let ar = self.get_val(a, true);
-            let reg_w = if wide { 64u32 } else { 32u32 };
-            match op {
-                Op::Shl => {
-                    let immr = u8_of((reg_w - amt) & (reg_w - 1)).unwrap_or(0);
-                    let imms = u8_of((bits - 1) - amt).unwrap_or(0);
-                    let dst = self.alloc_res_vreg(inst, res_ty);
-                    self.push_op(
-                        MOp::Ubfm { dst: MReg::V(dst), rn: ar, immr, imms, wide },
-                        MInstFlags::NONE,
-                    );
-                }
-                Op::Lshr => {
-                    let immr = u8_of(amt).unwrap_or(0);
-                    let imms = u8_of(bits - 1).unwrap_or(31);
-                    let dst = self.alloc_res_vreg(inst, res_ty);
-                    self.push_op(
-                        MOp::Ubfm { dst: MReg::V(dst), rn: ar, immr, imms, wide },
-                        MInstFlags::NONE,
-                    );
-                }
-                _ => {
-                    // `Ashr`: for narrow `I8`/`I16`, `Sbfm(amt, bits-1)` sign-extends right-shifted
-                    // bits, then `Ubfm(0, bits-1)` restores our zero-extended invariant.
-                    let immr = u8_of(amt).unwrap_or(0);
-                    let imms = u8_of(bits - 1).unwrap_or(31);
-                    if bits < 32 {
-                        let tmp = self.mfunc.alloc_vreg(VRegClass::Gpr32);
-                        self.push_op(
-                            MOp::Sbfm { dst: MReg::V(tmp), rn: ar, immr, imms, wide: false },
-                            MInstFlags::NONE,
-                        );
-                        let dst = self.alloc_res_vreg(inst, res_ty);
-                        self.emit_narrow_mask(MReg::V(dst), MReg::V(tmp), bits);
-                    } else {
-                        let dst = self.alloc_res_vreg(inst, res_ty);
-                        self.push_op(
-                            MOp::Sbfm { dst: MReg::V(dst), rn: ar, immr, imms, wide },
-                            MInstFlags::NONE,
-                        );
-                    }
-                }
-            }
+            let dst = self.alloc_res_vreg(inst, res_ty);
+            emit_scalar_shift_const_raw(&mut self.mfunc, dst, op, ar, amt, bits);
             return;
         }
 
@@ -9622,54 +11323,14 @@ impl<'a, 'v, 's, 'id> Selector<'a, 'v, 's, 'id> {
         let b_peeled = Value(
             u32_of(peel_shift_mask(self.view, self.inst_sel.const_u64s(), b.index(), req_mask)).unwrap_or(b.0),
         );
-        let ar_raw = self.get_val(a, true);
-        let br_raw = self.get_val(b_peeled, true);
-        let br = if bits < 32 {
-            let masked = self.mfunc.alloc_vreg(VRegClass::Gpr32);
-            self.push_op(
-                MOp::LogicalImm {
-                    dst: MReg::V(masked),
-                    rn: br_raw,
-                    imm: u64::from(bits - 1),
-                    kind: LogicalKind::And,
-                    wide: false,
-                },
-                MInstFlags::NONE,
-            );
-            MReg::V(masked)
-        } else {
-            br_raw
-        };
-        let ar = if op == Op::Ashr && bits < 32 {
-            self.sign_extend_operand(ar_raw, bits, false)
-        } else {
-            ar_raw
-        };
-        let kind = match op {
-            Op::Shl => ShiftKind::Lsl,
-            Op::Lshr => ShiftKind::Lsr,
-            _ => ShiftKind::Asr,
-        };
-        if bits < 32 && op != Op::Lshr {
-            let raw = self.mfunc.alloc_vreg(VRegClass::Gpr32);
-            self.push_op(
-                MOp::ShiftVar { dst: MReg::V(raw), rn: ar, rm: br, kind, wide: false },
-                MInstFlags::NONE,
-            );
-            let dst = self.alloc_res_vreg(inst, res_ty);
-            self.emit_narrow_mask(MReg::V(dst), MReg::V(raw), bits);
-        } else {
-            let dst = self.alloc_res_vreg(inst, res_ty);
-            self.push_op(
-                MOp::ShiftVar { dst: MReg::V(dst), rn: ar, rm: br, kind, wide },
-                MInstFlags::NONE,
-            );
-        }
+        let ar = self.get_val(a, true);
+        let br = self.get_val(b_peeled, true);
+        let dst = self.alloc_res_vreg(inst, res_ty);
+        emit_scalar_shift_var_raw(&mut self.mfunc, dst, op, ar, br, bits);
     }
 
     fn lower_rotate(&mut self, inst: usize, op: Op, a: Value, b: Value, res_ty: Ty) {
         let bits = int_bits(res_ty);
-        let wide = bits == 64;
         if bits == 1 {
             let ar = self.get_val(a, false);
             self.bind_alias_vreg(inst, ar, res_ty);
@@ -9686,52 +11347,14 @@ impl<'a, 'v, 's, 'id> Selector<'a, 'v, 's, 'id> {
                 return;
             }
             let ar = self.get_val(a, true);
-            if bits == 32 || bits == 64 {
-                let dst = self.alloc_res_vreg(inst, res_ty);
-                let lsb = u8_of(rotr_k).unwrap_or(0);
-                self.push_op(
-                    MOp::Extr { dst: MReg::V(dst), rn: ar, rm: ar, lsb, wide },
-                    MInstFlags::NONE,
-                );
-            } else {
-                // Narrow `I8`/`I16` constant rotate: `(a >> rotr_k) | ((a << (bits - rotr_k)) & mask)`.
-                let lo = self.mfunc.alloc_vreg(VRegClass::Gpr32);
-                self.push_op(
-                    MOp::Ubfm {
-                        dst: MReg::V(lo),
-                        rn: ar,
-                        immr: u8_of(rotr_k).unwrap_or(0),
-                        imms: u8_of(bits - 1).unwrap_or(7),
-                        wide: false,
-                    },
-                    MInstFlags::NONE,
-                );
-                let shl_k = bits - rotr_k;
-                let hi = self.mfunc.alloc_vreg(VRegClass::Gpr32);
-                self.push_op(
-                    MOp::Ubfm {
-                        dst: MReg::V(hi),
-                        rn: ar,
-                        immr: u8_of(32 - shl_k).unwrap_or(0),
-                        imms: u8_of((bits - 1) - shl_k).unwrap_or(0),
-                        wide: false,
-                    },
-                    MInstFlags::NONE,
-                );
-                let dst = self.alloc_res_vreg(inst, res_ty);
-                self.push_op(
-                    MOp::LogicalReg {
-                        dst: MReg::V(dst),
-                        rn: MReg::V(lo),
-                        rm: MReg::V(hi),
-                        shift: None,
-                        invert_rm: false,
-                        kind: LogicalKind::Orr,
-                        wide: false,
-                    },
-                    MInstFlags::NONE,
-                );
-            }
+            let dst = self.alloc_res_vreg(inst, res_ty);
+            let Ok(()) = emit_scalar_rotate_const_sink(
+                &mut MFuncRefSink::new(&mut self.mfunc),
+                dst,
+                ar,
+                rotr_k,
+                bits,
+            );
             return;
         }
 
@@ -9742,85 +11365,15 @@ impl<'a, 'v, 's, 'id> Selector<'a, 'v, 's, 'id> {
         );
         let ar = self.get_val(a, true);
         let br = self.get_val(b_peeled, true);
-        if bits == 32 || bits == 64 {
-            let amt = if op == Op::Rotl {
-                let neg = self.mfunc.alloc_vreg(if wide { VRegClass::Gpr64 } else { VRegClass::Gpr32 });
-                self.push_op(
-                    MOp::SubReg {
-                        dst: MReg::V(neg),
-                        rn: MReg::XZR,
-                        rm: br,
-                        shift: None,
-                        wide,
-                        sets_flags: false,
-                    },
-                    MInstFlags::NONE,
-                );
-                MReg::V(neg)
-            } else {
-                br
-            };
-            let dst = self.alloc_res_vreg(inst, res_ty);
-            self.push_op(
-                MOp::ShiftVar { dst: MReg::V(dst), rn: ar, rm: amt, kind: ShiftKind::Ror, wide },
-                MInstFlags::NONE,
-            );
-        } else {
-            let masked = self.mfunc.alloc_vreg(VRegClass::Gpr32);
-            self.push_op(
-                MOp::LogicalImm {
-                    dst: MReg::V(masked),
-                    rn: br,
-                    imm: u64::from(bits - 1),
-                    kind: LogicalKind::And,
-                    wide: false,
-                },
-                MInstFlags::NONE,
-            );
-            let w_const = self.materialize_int_const(u64::from(bits), false);
-            let comp = self.mfunc.alloc_vreg(VRegClass::Gpr32);
-            self.push_op(
-                MOp::SubReg {
-                    dst: MReg::V(comp),
-                    rn: MReg::V(w_const),
-                    rm: MReg::V(masked),
-                    shift: None,
-                    wide: false,
-                    sets_flags: false,
-                },
-                MInstFlags::NONE,
-            );
-            let p1 = self.mfunc.alloc_vreg(VRegClass::Gpr32);
-            let p2 = self.mfunc.alloc_vreg(VRegClass::Gpr32);
-            let (k1, k2) = if op == Op::Rotl {
-                (ShiftKind::Lsl, ShiftKind::Lsr)
-            } else {
-                (ShiftKind::Lsr, ShiftKind::Lsl)
-            };
-            self.push_op(
-                MOp::ShiftVar { dst: MReg::V(p1), rn: ar, rm: MReg::V(masked), kind: k1, wide: false },
-                MInstFlags::NONE,
-            );
-            self.push_op(
-                MOp::ShiftVar { dst: MReg::V(p2), rn: ar, rm: MReg::V(comp), kind: k2, wide: false },
-                MInstFlags::NONE,
-            );
-            let comb = self.mfunc.alloc_vreg(VRegClass::Gpr32);
-            self.push_op(
-                MOp::LogicalReg {
-                    dst: MReg::V(comb),
-                    rn: MReg::V(p1),
-                    rm: MReg::V(p2),
-                    shift: None,
-                    invert_rm: false,
-                    kind: LogicalKind::Orr,
-                    wide: false,
-                },
-                MInstFlags::NONE,
-            );
-            let dst = self.alloc_res_vreg(inst, res_ty);
-            self.emit_narrow_mask(MReg::V(dst), MReg::V(comb), bits);
-        }
+        let dst = self.alloc_res_vreg(inst, res_ty);
+        let Ok(()) = emit_scalar_rotate_var_sink(
+            &mut MFuncRefSink::new(&mut self.mfunc),
+            dst,
+            op,
+            ar,
+            br,
+            bits,
+        );
     }
 
     fn lower_div_rem(
@@ -9833,104 +11386,40 @@ impl<'a, 'v, 's, 'id> Selector<'a, 'v, 's, 'id> {
         res_ty: Ty,
     ) {
         let bits = int_bits(res_ty);
-        let wide = bits == 64;
-        let cls = if wide { VRegClass::Gpr64 } else { VRegClass::Gpr32 };
-        let signed = matches!(op, Op::Sdiv | Op::Srem);
-        let is_rem = matches!(op, Op::Urem | Op::Srem);
-
         let a_raw = self.get_val(a, false);
         let b_raw = self.get_val(b, false);
-        let (ar, br) = if signed && bits < 32 {
-            (
-                self.sign_extend_operand(a_raw, bits, false),
-                self.sign_extend_operand(b_raw, bits, false),
-            )
+        let zero_trap_blk = if !flags.contains(Flags::NONZERO) {
+            Some(self.get_div_zero_trap())
         } else {
-            (a_raw, b_raw)
+            None
         };
-
-        // Trap on divisor == 0 unless `Flags::NONZERO` promises it cannot be zero.
-        if !flags.contains(Flags::NONZERO) {
-            let trap_blk = self.get_div_zero_trap();
-            self.push_op(
-                MOp::Cbz { rt: br, target: trap_blk, wide },
-                MInstFlags::TERMINATOR,
-            );
-            self.split_fallthrough();
+        let ovf_trap_blk = if op == Op::Sdiv && !flags.contains(Flags::NSW) {
+            Some(self.get_div_ovf_trap())
+        } else {
+            None
+        };
+        let after_zero_blk = zero_trap_blk.map(|_| self.new_mblock(false, self.cur_weight));
+        let after_ovf_blk = ovf_trap_blk.map(|_| self.new_mblock(false, self.cur_weight));
+        let dst = self.alloc_res_vreg(inst, res_ty);
+        if ovf_trap_blk.is_some() || zero_trap_blk.is_some() {
+            self.live_cmp = None;
         }
-
-        // Trap on `MIN / -1` for `Sdiv` unless `Flags::NSW` promises it cannot happen.
-        // (`Srem` of `MIN % -1` is defined as `0` in LIR, which AArch64 `sdiv`+`msub` produces natively.)
-        if op == Op::Sdiv && !flags.contains(Flags::NSW) {
-            let trap_blk = self.get_div_ovf_trap();
-            let b_plus_1 = self.mfunc.alloc_vreg(cls);
-            self.push_op(
-                MOp::AddImm {
-                    dst: MReg::V(b_plus_1),
-                    rn: br,
-                    imm12: 1,
-                    shift12: false,
-                    wide,
-                    sets_flags: false,
-                },
-                MInstFlags::NONE,
-            );
-            let min_val: u64 = if bits == 64 {
-                1u64 << 63
-            } else {
-                // `ar` is sign-extended to 32 bits, so MIN of `bits` is sign-extended to 32 bits.
-                let min_narrow = 1u64 << (bits - 1);
-                sign_extend_u64(min_narrow, bits).cast_unsigned() & 0xffff_ffff
-            };
-            let min_v = self.materialize_int_const(min_val, wide);
-            let (_, vf1) = self.push_flag_writer(
-                MOp::CmpImm { rn: MReg::V(b_plus_1), imm12: 0, shift12: false, wide },
-                MInstFlags::NONE,
-            );
-            let (ccmp, vf2) = self.push_flag_writer(
-                MOp::CcmpReg { rn: ar, rm: MReg::V(min_v), nzcv: 0, cond: MCond::Eq, wide },
-                MInstFlags::NONE,
-            );
-            self.mfunc.set_vflag_use(ccmp, vf1);
-            let br_ovf = self.push_op(
-                MOp::BCond { cond: MCond::Eq, target: trap_blk },
-                MInstFlags::TERMINATOR,
-            );
-            self.mfunc.set_vflag_use(br_ovf, vf2);
-            self.split_fallthrough();
-        }
-
-        let needs_mask = bits < 32 && signed;
-        let quot = if !is_rem && !needs_mask {
-            self.alloc_res_vreg(inst, res_ty)
-        } else {
-            self.mfunc.alloc_vreg(cls)
-        };
-        let div_op = if signed {
-            MOp::Sdiv { dst: MReg::V(quot), rn: ar, rm: br, wide }
-        } else {
-            MOp::Udiv { dst: MReg::V(quot), rn: ar, rm: br, wide }
-        };
-        self.push_op(div_op, MInstFlags::NONE);
-
-        let raw = if is_rem {
-            let rem = if !needs_mask {
-                self.alloc_res_vreg(inst, res_ty)
-            } else {
-                self.mfunc.alloc_vreg(cls)
-            };
-            self.push_op(
-                MOp::Msub { dst: MReg::V(rem), rn: MReg::V(quot), rm: br, ra: ar, wide },
-                MInstFlags::NONE,
-            );
-            rem
-        } else {
-            quot
-        };
-
-        if needs_mask {
-            let dst = self.alloc_res_vreg(inst, res_ty);
-            self.emit_narrow_mask(MReg::V(dst), MReg::V(raw), bits);
+        let mut sink = MFuncRefSink::new_in_block(&mut self.mfunc, self.cur_blk);
+        let Ok(()) = emit_scalar_div_rem_sink(
+            &mut sink,
+            &mut self.next_vflag,
+            dst,
+            op,
+            a_raw,
+            b_raw,
+            bits,
+            zero_trap_blk,
+            ovf_trap_blk,
+            after_zero_blk,
+            after_ovf_blk,
+        );
+        if let Some(blk) = sink.cur_block {
+            self.cur_blk = blk;
         }
     }
 
@@ -10029,277 +11518,32 @@ impl<'a, 'v, 's, 'id> Selector<'a, 'v, 's, 'id> {
     /// `I1`, `I8`, `I16`, `I32`, and `I64`, preserving `misel`'s zero-extended narrow SSA invariant.
     fn lower_sat_arith(&mut self, inst: usize, op: Op, a: Value, b: Value, res_ty: Ty) {
         let bits = int_bits(res_ty);
-        let wide = bits == 64;
-        let cls = if wide { VRegClass::Gpr64 } else { VRegClass::Gpr32 };
-
-        match op {
-            Op::UsubSat => {
-                let tmp = self.mfunc.alloc_vreg(cls);
-                let vf = if let Some(c) = self.inst_sel.const_u64s().get(b.index()).copied().flatten()
-                    && let Some((imm12, shift12)) = encode_add_sub_imm12(c & bit_mask(bits))
-                {
-                    let ar = self.get_val(a, false);
-                    let (_, vf) = self.push_flag_writer(
-                        MOp::SubImm {
-                            dst: MReg::V(tmp),
-                            rn: ar,
-                            imm12,
-                            shift12,
-                            wide,
-                            sets_flags: true,
-                        },
-                        MInstFlags::NONE,
-                    );
-                    vf
-                } else {
-                    let ar = self.get_val(a, true);
-                    let br = self.get_val(b, true);
-                    let (_, vf) = self.push_flag_writer(
-                        MOp::SubReg {
-                            dst: MReg::V(tmp),
-                            rn: ar,
-                            rm: br,
-                            shift: None,
-                            wide,
-                            sets_flags: true,
-                        },
-                        MInstFlags::NONE,
-                    );
-                    vf
-                };
-                let dst = self.alloc_res_vreg(inst, res_ty);
-                let cs = self.push_op(
-                    MOp::Csel {
-                        dst: MReg::V(dst),
-                        rn: MReg::XZR,
-                        rm: MReg::V(tmp),
-                        cond: MCond::Lo,
-                        wide,
-                    },
-                    MInstFlags::NONE,
-                );
-                self.mfunc.set_vflag_use(cs, vf);
-            }
-            Op::UaddSat if bits == 32 || bits == 64 => {
-                let tmp = self.mfunc.alloc_vreg(cls);
-                let vf = if let Some(c) = self.inst_sel.const_u64s().get(b.index()).copied().flatten()
-                    && let Some((imm12, shift12)) = encode_add_sub_imm12(c & bit_mask(bits))
-                {
-                    let ar = self.get_val(a, false);
-                    let (_, vf) = self.push_flag_writer(
-                        MOp::AddImm {
-                            dst: MReg::V(tmp),
-                            rn: ar,
-                            imm12,
-                            shift12,
-                            wide,
-                            sets_flags: true,
-                        },
-                        MInstFlags::NONE,
-                    );
-                    vf
-                } else {
-                    let ar = self.get_val(a, true);
-                    let br = self.get_val(b, true);
-                    let (_, vf) = self.push_flag_writer(
-                        MOp::AddReg {
-                            dst: MReg::V(tmp),
-                            rn: ar,
-                            rm: br,
-                            shift: None,
-                            wide,
-                            sets_flags: true,
-                        },
-                        MInstFlags::NONE,
-                    );
-                    vf
-                };
-                let dst = self.alloc_res_vreg(inst, res_ty);
-                let cs = self.push_op(
-                    MOp::Csinv {
-                        dst: MReg::V(dst),
-                        rn: MReg::V(tmp),
-                        rm: MReg::XZR,
-                        cond: MCond::Lo,
-                        wide,
-                    },
-                    MInstFlags::NONE,
-                );
-                self.mfunc.set_vflag_use(cs, vf);
-            }
-            Op::UaddSat => {
-                // Narrow `I1`/`I8`/`I16`: 32-bit sum cannot overflow; clamp to `(1 << bits) - 1`.
-                let ar = self.get_val(a, true);
-                let br = self.get_val(b, true);
-                let sum = self.mfunc.alloc_vreg(VRegClass::Gpr32);
-                self.push_op(
-                    MOp::AddReg {
-                        dst: MReg::V(sum),
-                        rn: ar,
-                        rm: br,
-                        shift: None,
-                        wide: false,
-                        sets_flags: false,
-                    },
-                    MInstFlags::NONE,
-                );
-                let max_v = self.materialize_int_const(bit_mask(bits), false);
-                let (_, vf) = self.push_flag_writer(
-                    MOp::CmpReg {
-                        rn: MReg::V(sum),
-                        rm: MReg::V(max_v),
-                        shift: None,
-                        wide: false,
-                    },
-                    MInstFlags::NONE,
-                );
-                let dst = self.alloc_res_vreg(inst, res_ty);
-                let cs = self.push_op(
-                    MOp::Csel {
-                        dst: MReg::V(dst),
-                        rn: MReg::V(max_v),
-                        rm: MReg::V(sum),
-                        cond: MCond::Hi,
-                        wide: false,
-                    },
-                    MInstFlags::NONE,
-                );
-                self.mfunc.set_vflag_use(cs, vf);
-            }
-            Op::SaddSat | Op::SsubSat if bits == 32 || bits == 64 => {
-                let ar = self.get_val(a, true);
-                let br = self.get_val(b, true);
-                let raw = self.mfunc.alloc_vreg(cls);
-                let arith_op = if op == Op::SaddSat {
-                    MOp::AddReg {
-                        dst: MReg::V(raw),
-                        rn: ar,
-                        rm: br,
-                        shift: None,
-                        wide,
-                        sets_flags: true,
-                    }
-                } else {
-                    MOp::SubReg {
-                        dst: MReg::V(raw),
-                        rn: ar,
-                        rm: br,
-                        shift: None,
-                        wide,
-                        sets_flags: true,
-                    }
-                };
-                let (_, vf) = self.push_flag_writer(arith_op, MInstFlags::NONE);
-                // On signed overflow (`Vs`), the wrapped sign bit is inverted:
-                // `bound = (raw >>_arith (bits - 1)) ^ (1 << (bits - 1))` gives `SMAX` or `SMIN`.
-                let top = u8_of(bits - 1).unwrap_or(63);
-                let sign_mask = self.mfunc.alloc_vreg(cls);
-                self.push_op(
-                    MOp::Sbfm { dst: MReg::V(sign_mask), rn: MReg::V(raw), immr: top, imms: top, wide },
-                    MInstFlags::NONE,
-                );
-                let bound = self.mfunc.alloc_vreg(cls);
-                self.push_op(
-                    MOp::LogicalImm {
-                        dst: MReg::V(bound),
-                        rn: MReg::V(sign_mask),
-                        imm: 1u64 << (bits - 1),
-                        kind: LogicalKind::Eor,
-                        wide,
-                    },
-                    MInstFlags::NONE,
-                );
-                let dst = self.alloc_res_vreg(inst, res_ty);
-                let cs = self.push_op(
-                    MOp::Csel {
-                        dst: MReg::V(dst),
-                        rn: MReg::V(bound),
-                        rm: MReg::V(raw),
-                        cond: MCond::Vs,
-                        wide,
-                    },
-                    MInstFlags::NONE,
-                );
-                self.mfunc.set_vflag_use(cs, vf);
-            }
-            _ => {
-                // Narrow `I1`/`I8`/`I16` signed saturating add/sub: sign-extend to 32 bits, compute,
-                // clamp to `[SMIN, SMAX]`, and zero-mask to `bits`.
-                let a_raw = self.get_val(a, false);
-                let b_raw = self.get_val(b, false);
-                let a_s = self.sign_extend_operand(a_raw, bits, false);
-                let b_s = self.sign_extend_operand(b_raw, bits, false);
-                let raw = self.mfunc.alloc_vreg(VRegClass::Gpr32);
-                let arith_op = if op == Op::SaddSat {
-                    MOp::AddReg {
-                        dst: MReg::V(raw),
-                        rn: a_s,
-                        rm: b_s,
-                        shift: None,
-                        wide: false,
-                        sets_flags: false,
-                    }
-                } else {
-                    MOp::SubReg {
-                        dst: MReg::V(raw),
-                        rn: a_s,
-                        rm: b_s,
-                        shift: None,
-                        wide: false,
-                        sets_flags: false,
-                    }
-                };
-                self.push_op(arith_op, MInstFlags::NONE);
-                let max_s: u64 = (1u64 << (bits - 1)) - 1;
-                let min_s: u64 = (0u64.wrapping_sub(1u64 << (bits - 1))) & 0xffff_ffff;
-                let max_v = self.materialize_int_const(max_s, false);
-                let min_v = self.materialize_int_const(min_s, false);
-                let (_, vf1) = self.push_flag_writer(
-                    MOp::CmpReg {
-                        rn: MReg::V(raw),
-                        rm: MReg::V(max_v),
-                        shift: None,
-                        wide: false,
-                    },
-                    MInstFlags::NONE,
-                );
-                let hi_clamped = self.mfunc.alloc_vreg(VRegClass::Gpr32);
-                let cs1 = self.push_op(
-                    MOp::Csel {
-                        dst: MReg::V(hi_clamped),
-                        rn: MReg::V(max_v),
-                        rm: MReg::V(raw),
-                        cond: MCond::Gt,
-                        wide: false,
-                    },
-                    MInstFlags::NONE,
-                );
-                self.mfunc.set_vflag_use(cs1, vf1);
-                let (_, vf2) = self.push_flag_writer(
-                    MOp::CmpReg {
-                        rn: MReg::V(hi_clamped),
-                        rm: MReg::V(min_v),
-                        shift: None,
-                        wide: false,
-                    },
-                    MInstFlags::NONE,
-                );
-                let clamped = self.mfunc.alloc_vreg(VRegClass::Gpr32);
-                let cs2 = self.push_op(
-                    MOp::Csel {
-                        dst: MReg::V(clamped),
-                        rn: MReg::V(min_v),
-                        rm: MReg::V(hi_clamped),
-                        cond: MCond::Lt,
-                        wide: false,
-                    },
-                    MInstFlags::NONE,
-                );
-                self.mfunc.set_vflag_use(cs2, vf2);
-                let dst = self.alloc_res_vreg(inst, res_ty);
-                self.emit_narrow_mask(MReg::V(dst), MReg::V(clamped), bits);
-            }
-        }
+        let imm_ok = matches!(op, Op::UsubSat) || (op == Op::UaddSat && (bits == 32 || bits == 64));
+        let b_const = if imm_ok {
+            self.inst_sel
+                .const_u64s()
+                .get(b.index())
+                .copied()
+                .flatten()
+                .filter(|&c| encode_add_sub_imm12(c & bit_mask(bits)).is_some())
+        } else {
+            None
+        };
+        let allow_zr = bits >= 32 || matches!(op, Op::UaddSat | Op::UsubSat);
+        let ar = self.get_val(a, b_const.is_none() && allow_zr);
+        let br = if b_const.is_some() { MReg::XZR } else { self.get_val(b, allow_zr) };
+        let dst = self.alloc_res_vreg(inst, res_ty);
+        self.live_cmp = None;
+        let Ok(()) = emit_scalar_sat_arith_sink(
+            &mut MFuncRefSink::new(&mut self.mfunc),
+            &mut self.next_vflag,
+            dst,
+            op,
+            ar,
+            br,
+            b_const,
+            bits,
+        );
     }
 
     /// Lowers `{T, i1}` overflow ops (`UaddOverflow`, `UsubOverflow`, `SaddOverflow`,
@@ -12956,6 +14200,16 @@ impl<'a, 'v, 's, 'id> Selector<'a, 'v, 's, 'id> {
             }
         }
 
+        // 5b. For `Op::Invoke` / `Op::InvokeIndirect`, emit any OSR cell store BEFORE the
+        // terminator branch `b normal_mblk` (emitting after `b` breaks terminator placement).
+        if invoke.is_some() {
+            let cell_off = at(&self.osr_cell_off, inst, NONE_U32);
+            if cell_off != NONE_U32 {
+                let sr = self.get_val(Value(u32_of(inst).unwrap_or(0)), !is_scalar_fp(res_ty));
+                self.emit_store_osr_cell(cell_off, sr, res_ty);
+            }
+        }
+
         // 6. Terminate `Op::Invoke` / `Op::InvokeIndirect` with branch to its normal successor.
         if let Some((normal_blk, _)) = invoke {
             let normal_mblk = at(self.block_sel.mblocks(), normal_blk.index(), MBlock(0));
@@ -15091,19 +16345,24 @@ fn select_mfunc_ssa<'a>(
         )
     };
 
-    // Un-skip any non-constant instruction (e.g. folded `Op::SlotAddr`) whose value must be
-    // materialized into an OSR cell so `val_vreg[inst]` is always defined before storing.
+    // Un-skip any non-constant instruction (e.g. folded `Op::SlotAddr` or `CMP_ALL_FUSED`
+    // `Op::Icmp`/`Op::Fcmp`) whose value must be materialized into an OSR cell so
+    // `val_vreg[inst]` is always defined before storing.
     if !osr_headers.is_empty() {
         let (_, const_u64, _, flags, _) = inst_sel.columns_mut();
         let const_fp = inst_lower.const_fp_bits();
         for inst in 0..n_insts {
-            if at(&osr_cell_off, inst, NONE_U32) != NONE_U32
-                && flag_at(flags, inst, SelInstFlags::SKIP, false)
-                && at(const_u64, inst, None).is_none()
-                && at(const_fp, inst, None).is_none()
-                && view.op(inst) != Op::Uninit
-            {
-                clear_flag(flags, inst, SelInstFlags::SKIP);
+            if at(&osr_cell_off, inst, NONE_U32) != NONE_U32 {
+                if flag_at(flags, inst, SelInstFlags::SKIP, false)
+                    && at(const_u64, inst, None).is_none()
+                    && at(const_fp, inst, None).is_none()
+                    && view.op(inst) != Op::Uninit
+                {
+                    clear_flag(flags, inst, SelInstFlags::SKIP);
+                }
+                if flag_at(flags, inst, SelInstFlags::CMP_ALL_FUSED, false) {
+                    clear_flag(flags, inst, SelInstFlags::CMP_ALL_FUSED);
+                }
             }
         }
     }
@@ -15332,7 +16591,9 @@ fn select_mfunc_ssa<'a>(
         for inst in start_inst..range.end {
             sel.origin.mark(sel.mfunc.ops.len(), u32_of(inst).unwrap_or(NONE_U32));
             sel.lower_inst(inst, next_lir, &mut scratch_pairs)?;
-            if !osr_headers.is_empty() {
+            if !osr_headers.is_empty()
+                && !matches!(view.op(inst), Op::Invoke | Op::InvokeIndirect)
+            {
                 let cell_off = at(&sel.osr_cell_off, inst, NONE_U32);
                 if cell_off != NONE_U32 {
                     let ty = ty_at(view, inst);
