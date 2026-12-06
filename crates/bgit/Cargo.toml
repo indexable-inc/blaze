@@ -30,7 +30,6 @@ blaze-h2.workspace = true
 blaze-hash.workspace = true
 blaze-machine.workspace = true
 blaze-own.workspace = true
-blaze-pqc = { workspace = true, features = ["rustls"] }
 blaze-sha1.workspace = true
 blaze-std.workspace = true
 rustls.workspace = true

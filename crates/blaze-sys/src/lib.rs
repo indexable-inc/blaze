@@ -170,6 +170,21 @@ pub mod macos_sample;
 #[cfg(windows)]
 pub mod windows;
 
+/// Fill `into` with cryptographic random bytes from the operating system CSPRNG (`getrandom` on
+/// Linux, `getentropy` on macOS, `bcryptprimitives::ProcessPrng` on Windows).
+#[blaze::noalloc]
+#[blaze::nopanic]
+pub fn fill_os_random(into: &mut [u8]) -> Result<(), Errno> {
+    #[cfg(unix)]
+    {
+        posix::io::fill_os_random(into)
+    }
+    #[cfg(windows)]
+    {
+        windows::random(into).map_err(|_| Errno::Io)
+    }
+}
+
 /// An operation blaze-sys does not have on a target yet: the refusal names both, and nothing
 /// stands in for the call.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
