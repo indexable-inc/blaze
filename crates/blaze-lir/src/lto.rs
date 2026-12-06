@@ -69,6 +69,40 @@ pub struct OptimizedBody<A: Allocator> {
     pub summary_changed: bool,
 }
 
+/// Telemetry from [`lto_optimize_module`] and [`lto_optimize_module_par_with_watch`]
+/// (Rule 23: directly proves unchanged bodies skip redundant `simplify_body` rounds & sub-passes).
+#[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
+pub struct LtoSimplifyStats {
+    /// Number of `simplify_body` invocations executed across Phase 1 and Phase 2.
+    pub simplify_body_runs: usize,
+    /// Number of Phase-2 post-inline / post-TCE `simplify_body` rounds skipped because the
+    /// function's IR did not change.
+    pub simplify_rounds_skipped_unchanged: usize,
+    /// Number of individual sub-passes inside `simplify_body` skipped structurally (`scalarize`
+    /// without bulk memops, `scalar_replace` without slots, `thread_jumps`/`coalesce_cfg` on
+    /// 1-block or jump-free bodies, redundant 2nd `propagate` when `thread_jumps` made no edits).
+    pub simplify_subpasses_skipped: usize,
+    /// Number of pure-leaf functions in Phase 2 that bypassed `inline_guided`, TCE,
+    /// `simplify_body`, and redundant `FnSummary::compute` completely.
+    pub phase2_leaf_fast_skips: usize,
+}
+
+impl LtoSimplifyStats {
+    #[inline]
+    fn add_assign(&mut self, other: Self) {
+        self.simplify_body_runs = self.simplify_body_runs.saturating_add(other.simplify_body_runs);
+        self.simplify_rounds_skipped_unchanged = self
+            .simplify_rounds_skipped_unchanged
+            .saturating_add(other.simplify_rounds_skipped_unchanged);
+        self.simplify_subpasses_skipped = self
+            .simplify_subpasses_skipped
+            .saturating_add(other.simplify_subpasses_skipped);
+        self.phase2_leaf_fast_skips = self
+            .phase2_leaf_fast_skips
+            .saturating_add(other.phase2_leaf_fast_skips);
+    }
+}
+
 /// Output of [`lto_optimize_module`].
 pub struct ModuleLto<A: Allocator> {
     /// Optimized bodies in the same index order as the input slice.
@@ -77,6 +111,8 @@ pub struct ModuleLto<A: Allocator> {
     pub scc_count: usize,
     /// Total number of callee bodies spliced across all functions in the module.
     pub total_inlined_bodies: usize,
+    /// Direct simplification & skip-path telemetry across Phase 1 & Phase 2.
+    pub simplify_stats: LtoSimplifyStats,
 }
 
 /// One hot body recommended for JIT Tier-1 optimization and live atomic trampoline patching
@@ -291,21 +327,112 @@ impl<A: Allocator> Bodies for ModuleBodies<'_, A> {
     }
 }
 
-/// Runs `scalar_replace -> propagate -> thread_jumps -> propagate -> dead -> coalesce_cfg` on `view` in `alloc`.
+#[inline]
+fn views_equal(a: View<'_>, b: View<'_>) -> bool {
+    a.ops == b.ops
+        && a.flags == b.flags
+        && a.tys == b.tys
+        && a.data == b.data
+        && a.extra == b.extra
+        && a.block_starts == b.block_starts
+        && a.block_kinds == b.block_kinds
+}
+
+#[inline]
+fn has_bulk_memop(view: View<'_>) -> bool {
+    (0..view.len()).any(|i| matches!(view.op(i), Op::Memcpy | Op::Memmove))
+}
+
+#[inline]
+fn has_call_or_invoke(view: View<'_>) -> bool {
+    (0..view.len()).any(|i| matches!(view.op(i), Op::Call | Op::Invoke))
+}
+
+#[inline]
+fn has_call_or_tailcall(view: View<'_>) -> bool {
+    (0..view.len()).any(|i| matches!(view.op(i), Op::Call | Op::TailCall))
+}
+
+#[inline]
+fn block0_has_cfg_branch(view: View<'_>) -> bool {
+    if view.blocks() == 0 {
+        return false;
+    }
+    let term = view.terminator(crate::Block(0));
+    matches!(view.op(term), Op::Br | Op::Switch | Op::Jump)
+}
+
+#[inline]
+fn has_jump_terminator(view: View<'_>) -> bool {
+    for b in 0..view.blocks() {
+        let term = view.terminator(crate::Block(u32_of(b)));
+        if view.op(term) == Op::Jump {
+            return true;
+        }
+    }
+    false
+}
+
+/// Runs `scalarize_small_memops -> scalar_replace -> propagate -> thread_jumps -> propagate ->
+/// dead -> coalesce_cfg` on `view` in `alloc`, skipping provably no-op sub-passes (bulk memops
+/// absent, stack slots absent, single-block CFG without branches/jumps, idempotent 2nd `propagate`
+/// when `thread_jumps` made no changes) while staying 100% bit-identical to the full 7-pass chain.
 ///
-/// Threading phi-discriminant `Option` checks and coalescing single-predecessor `Jump` chains
-/// after inlining restores 2-block `HeaderBody` loop shapes so downstream loop passes
-/// (bounds-check hoisting, GEMM, vectorization, unrolling, LICM) see the inlined loop body as
-/// a single block.
-fn simplify_body<A: Allocator + Copy>(view: View<'_>, alloc: A) -> Result<Func<A>, SimplifyError> {
-    let scalarized = scalarize_small_memops(view, alloc)?;
+/// Returns `(simplified_func, subpasses_skipped)`.
+fn simplify_body_counted<A: Allocator + Copy>(
+    view: View<'_>,
+    alloc: A,
+) -> Result<(Func<A>, usize), SimplifyError> {
+    let mut skipped = 0usize;
+
+    let scalarized = if has_bulk_memop(view) {
+        scalarize_small_memops(view, alloc)?
+    } else {
+        skipped += 1;
+        None
+    };
     let sroa_in = scalarized.as_ref().map_or(view, |f| f.view());
-    let sroa = scalar_replace(sroa_in, alloc)?;
-    let prop1 = propagate(sroa.view(), alloc)?;
-    let threaded = thread_jumps(prop1.view(), alloc)?;
-    let prop2 = propagate(threaded.view(), alloc)?;
-    let dce = dead(prop2.view(), alloc)?;
-    crate::simplify::coalesce_cfg(dce.view(), alloc)
+
+    let sroa_owned = if !sroa_in.slots.is_empty() {
+        Some(scalar_replace(sroa_in, alloc)?)
+    } else {
+        skipped += 1;
+        None
+    };
+    let prop1_in = sroa_owned.as_ref().map_or(sroa_in, |f| f.view());
+
+    let prop1 = propagate(prop1_in, alloc)?;
+
+    let (post_thread, threaded_changed) =
+        if prop1.view().blocks() > 1 || block0_has_cfg_branch(prop1.view()) {
+            let threaded = thread_jumps(prop1.view(), alloc)?;
+            let changed = !views_equal(prop1.view(), threaded.view());
+            (threaded, changed)
+        } else {
+            skipped += 1;
+            (prop1, false)
+        };
+
+    let post_prop2 = if threaded_changed {
+        propagate(post_thread.view(), alloc)?
+    } else {
+        skipped += 1;
+        post_thread
+    };
+
+    let dce = dead(post_prop2.view(), alloc)?;
+
+    let final_func = if dce.view().blocks() > 1 && has_jump_terminator(dce.view()) {
+        crate::simplify::coalesce_cfg(dce.view(), alloc)?
+    } else {
+        skipped += 1;
+        dce
+    };
+    Ok((final_func, skipped))
+}
+
+fn simplify_body<A: Allocator + Copy>(view: View<'_>, alloc: A) -> Result<Func<A>, SimplifyError> {
+    simplify_body_counted(view, alloc).map(|(f, _)| f)
 }
 
 fn from_inline(error: InlineError) -> SimplifyError {
@@ -474,7 +601,9 @@ pub fn lto_optimize_module<A: Allocator + Copy>(
     // Phase 0 + Phase 1 (100% intra-procedural): compute initial summaries for early-cutoff
     // comparison, run pre-inline `simplify_body` on every module body, and refresh summaries.
     // Running Phase 1 across all bodies up front matches `lto_optimize_module_par` identically.
+    let mut simplify_stats = LtoSimplifyStats::default();
     let mut prev_summaries: OwnVec<FnSummary, A> = OwnVec::with_capacity_in(n, alloc);
+    let mut phase1_summaries: OwnVec<FnSummary, A> = OwnVec::with_capacity_in(n, alloc);
     let mut summaries: Map<BodyId, FnSummary, FixedState, A> = Map::new(MapOpts {
         hasher: FixedState,
         alloc: alloc,
@@ -483,8 +612,11 @@ pub fn lto_optimize_module<A: Allocator + Copy>(
     for mb in module.iter_mut() {
         let prev = FnSummary::compute(mb.func.view(), &alloc);
         prev_summaries.push(prev);
-        let simplified = simplify_body(mb.func.view(), alloc)?;
+        let (simplified, skipped) = simplify_body_counted(mb.func.view(), alloc)?;
+        simplify_stats.simplify_body_runs += 1;
+        simplify_stats.simplify_subpasses_skipped += skipped;
         let post = FnSummary::compute(simplified.view(), &alloc);
+        phase1_summaries.push(post);
         summaries.insert(mb.id, post);
         mb.func = simplified;
     }
@@ -509,39 +641,60 @@ pub fn lto_optimize_module<A: Allocator + Copy>(
         if comp.len() == 1 {
             let idx = to_idx(comp[0]);
             let body_id = module[idx].id;
-            let inlined = {
-                let overlay = ModuleBodies {
-                    bodies: &module,
-                    imports: &imports,
-                    id_to_index: &id_to_index,
-                    external,
+            let phase1_view = module[idx].func.view();
+            let has_ci = has_call_or_invoke(phase1_view);
+            let has_ct = has_call_or_tailcall(phase1_view);
+            if !has_ci && !has_ct {
+                // Pure leaf function: zero calls/invokes/tailcalls -> cannot inline or TCE; skip
+                // both Phase-2 simplify rounds and reuse Phase-1 summary untouched.
+                simplify_stats.phase2_leaf_fast_skips += 1;
+                simplify_stats.simplify_rounds_skipped_unchanged += 2;
+                continue;
+            }
+
+            let mut changed = false;
+            if has_ci {
+                let inlined = {
+                    let overlay = ModuleBodies {
+                        bodies: &module,
+                        imports: &imports,
+                        id_to_index: &id_to_index,
+                        external,
+                    };
+                    inline_guided_with_cache(
+                        module[idx].func.view(),
+                        body_id,
+                        &overlay,
+                        weights,
+                        policy,
+                        &mut summaries,
+                        alloc,
+                    )
+                    .map_err(from_inline)?
                 };
-                inline_guided_with_cache(
-                    module[idx].func.view(),
-                    body_id,
-                    &overlay,
-                    weights,
-                    policy,
-                    &mut summaries,
-                    alloc,
-                )
-                .map_err(from_inline)?
-            };
 
-            let spliced_count = inlined.read.len();
-            total_inlined_bodies += spliced_count;
-            let final_func = if spliced_count > 0 {
-                simplify_body(inlined.func.view(), alloc)?
+                let spliced_count = inlined.read.len();
+                total_inlined_bodies += spliced_count;
+                let inlined_changed =
+                    spliced_count > 0 && !views_equal(module[idx].func.view(), inlined.func.view());
+                if inlined_changed {
+                    let (simplified, skipped) = simplify_body_counted(inlined.func.view(), alloc)?;
+                    simplify_stats.simplify_body_runs += 1;
+                    simplify_stats.simplify_subpasses_skipped += skipped;
+                    module[idx].func = simplified;
+                    changed = true;
+                } else {
+                    simplify_stats.simplify_rounds_skipped_unchanged += 1;
+                }
+                reads[idx] = inlined.read;
+                imports[idx] = inlined.imported_refs;
             } else {
-                inlined.func
-            };
-            let final_summary = FnSummary::compute(final_func.view(), &alloc);
-            summaries.insert(body_id, final_summary);
-            module[idx].func = final_func;
-            reads[idx] = inlined.read;
-            imports[idx] = inlined.imported_refs;
+                simplify_stats.simplify_rounds_skipped_unchanged += 1;
+            }
 
-            let tce = if let Some(mb) = module.get(idx) {
+            let tce = if let Some(mb) = module.get(idx)
+                && has_call_or_tailcall(mb.func.view())
+            {
                 let overlay = ModuleBodies {
                     bodies: &module,
                     imports: &imports,
@@ -552,13 +705,23 @@ pub fn lto_optimize_module<A: Allocator + Copy>(
             } else {
                 None
             };
-            if let Some((tce_func, _)) = tce {
-                let post_tce = simplify_body(tce_func.view(), alloc)?;
-                let sum = FnSummary::compute(post_tce.view(), &alloc);
-                summaries.insert(body_id, sum);
+            if let Some((tce_func, _)) = tce
+                && !views_equal(module[idx].func.view(), tce_func.view())
+            {
+                let (post_tce, skipped) = simplify_body_counted(tce_func.view(), alloc)?;
+                simplify_stats.simplify_body_runs += 1;
+                simplify_stats.simplify_subpasses_skipped += skipped;
                 if let Some(mb) = module.get_mut(idx) {
                     mb.func = post_tce;
                 }
+                changed = true;
+            } else {
+                simplify_stats.simplify_rounds_skipped_unchanged += 1;
+            }
+
+            if changed {
+                let final_summary = FnSummary::compute(module[idx].func.view(), &alloc);
+                summaries.insert(body_id, final_summary);
             }
             continue;
         }
@@ -567,7 +730,7 @@ pub fn lto_optimize_module<A: Allocator + Copy>(
         // snapshot first, then commit all members together.
         struct DeferredSccNode<A: Allocator> {
             idx: usize,
-            func: Func<A>,
+            func: Option<Func<A>>,
             summary: FnSummary,
             read: Vec<BodyId, A>,
             imported_refs: Vec<ImportedRef, A>,
@@ -576,64 +739,117 @@ pub fn lto_optimize_module<A: Allocator + Copy>(
         for &node in comp {
             let idx = to_idx(node);
             let body_id = module[idx].id;
-            let mut local_sums: Map<BodyId, FnSummary, FixedState, A> = Map::new(MapOpts {
-                hasher: FixedState,
-                alloc,
-                capacity: None,
-            });
-            let inlined = {
-                let overlay = ModuleBodies {
-                    bodies: &module,
-                    imports: &imports,
-                    id_to_index: &id_to_index,
-                    external,
-                };
-                inline_guided_with_base_cache(
-                    module[idx].func.view(),
-                    body_id,
-                    &overlay,
-                    weights,
-                    policy,
-                    Some(&summaries),
-                    &mut local_sums,
-                    alloc,
-                )
-                .map_err(from_inline)?
-            };
+            let phase1_view = module[idx].func.view();
+            let has_ci = has_call_or_invoke(phase1_view);
+            let has_ct = has_call_or_tailcall(phase1_view);
+            if !has_ci && !has_ct {
+                simplify_stats.phase2_leaf_fast_skips += 1;
+                simplify_stats.simplify_rounds_skipped_unchanged += 2;
+                deferred.push(DeferredSccNode {
+                    idx,
+                    func: None,
+                    summary: phase1_summaries[idx],
+                    read: Vec::new_in(alloc),
+                    imported_refs: Vec::new_in(alloc),
+                });
+                continue;
+            }
 
-            let spliced_count = inlined.read.len();
-            total_inlined_bodies += spliced_count;
-            let mut cur_func = if spliced_count > 0 {
-                simplify_body(inlined.func.view(), alloc)?
+            let mut changed = false;
+            let mut cur_owned: Option<Func<A>> = None;
+            let mut read_vec = Vec::new_in(alloc);
+            let mut imp_vec = Vec::new_in(alloc);
+
+            if has_ci {
+                let mut local_sums: Map<BodyId, FnSummary, FixedState, A> = Map::new(MapOpts {
+                    hasher: FixedState,
+                    alloc,
+                    capacity: None,
+                });
+                let inlined = {
+                    let overlay = ModuleBodies {
+                        bodies: &module,
+                        imports: &imports,
+                        id_to_index: &id_to_index,
+                        external,
+                    };
+                    inline_guided_with_base_cache(
+                        module[idx].func.view(),
+                        body_id,
+                        &overlay,
+                        weights,
+                        policy,
+                        Some(&summaries),
+                        &mut local_sums,
+                        alloc,
+                    )
+                    .map_err(from_inline)?
+                };
+
+                let spliced_count = inlined.read.len();
+                total_inlined_bodies += spliced_count;
+                let inlined_changed =
+                    spliced_count > 0 && !views_equal(module[idx].func.view(), inlined.func.view());
+                if inlined_changed {
+                    let (simplified, skipped) = simplify_body_counted(inlined.func.view(), alloc)?;
+                    simplify_stats.simplify_body_runs += 1;
+                    simplify_stats.simplify_subpasses_skipped += skipped;
+                    cur_owned = Some(simplified);
+                    changed = true;
+                } else {
+                    simplify_stats.simplify_rounds_skipped_unchanged += 1;
+                }
+                read_vec = inlined.read;
+                imp_vec = inlined.imported_refs;
             } else {
-                inlined.func
-            };
-            let tce = {
+                simplify_stats.simplify_rounds_skipped_unchanged += 1;
+            }
+
+            let cur_view = cur_owned.as_ref().map_or_else(|| module[idx].func.view(), |f| f.view());
+            let tce = if has_call_or_tailcall(cur_view) {
                 let overlay = SelfImpModuleBodies {
                     self_id: body_id,
-                    self_imports: inlined.imported_refs.as_slice(),
+                    self_imports: imp_vec.as_slice(),
                     bodies: &module,
                     imports: &imports,
                     id_to_index: &id_to_index,
                     external,
                 };
-                eliminate_self_tail_calls_if_any(cur_func.view(), body_id, &overlay, alloc)?
+                eliminate_self_tail_calls_if_any(cur_view, body_id, &overlay, alloc)?
+            } else {
+                None
             };
-            if let Some((tce_func, _)) = tce {
-                cur_func = simplify_body(tce_func.view(), alloc)?;
+            if let Some((tce_func, _)) = tce
+                && !views_equal(cur_view, tce_func.view())
+            {
+                let (post_tce, skipped) = simplify_body_counted(tce_func.view(), alloc)?;
+                simplify_stats.simplify_body_runs += 1;
+                simplify_stats.simplify_subpasses_skipped += skipped;
+                cur_owned = Some(post_tce);
+                changed = true;
+            } else {
+                simplify_stats.simplify_rounds_skipped_unchanged += 1;
             }
-            let final_summary = FnSummary::compute(cur_func.view(), &alloc);
+
+            let final_summary = if changed {
+                let final_view = cur_owned.as_ref().map_or_else(|| module[idx].func.view(), |f| f.view());
+                FnSummary::compute(final_view, &alloc)
+            } else {
+                phase1_summaries[idx]
+            };
             deferred.push(DeferredSccNode {
                 idx,
-                func: cur_func,
+                func: cur_owned,
                 summary: final_summary,
-                read: inlined.read,
-                imported_refs: inlined.imported_refs,
+                read: read_vec,
+                imported_refs: imp_vec,
             });
         }
         for item in deferred {
             summaries.insert(module[item.idx].id, item.summary);
-            module[item.idx].func = item.func;
+            if let Some(f) = item.func {
+                module[item.idx].func = f;
+            }
             reads[item.idx] = item.read;
             imports[item.idx] = item.imported_refs;
         }
@@ -665,6 +881,7 @@ pub fn lto_optimize_module<A: Allocator + Copy>(
         bodies: out_bodies,
         scc_count: sccs.len(),
         total_inlined_bodies,
+        simplify_stats,
     })
 }
 
@@ -1008,11 +1225,14 @@ impl LtoRunner for SequentialLtoRunner {
 }
 
 /// Result of optimizing one function node inside a dynamic Kahn DAG worker task.
+/// `func == None` means Phase 2 left the Phase-1 body untouched (avoiding redundant copy into
+/// `SharedAlloc`).
 struct SccNodeResult {
-    func: Func<SharedAlloc<'static>>,
+    func: Option<Func<SharedAlloc<'static>>>,
     summary: FnSummary,
     read: OwnVec<BodyId, SharedAlloc<'static>>,
     imported_refs: OwnVec<ImportedRef, SharedAlloc<'static>>,
+    stats: LtoSimplifyStats,
 }
 
 type DagTaskResult = Result<Option<SccNodeResult>, SimplifyError>;
@@ -1088,8 +1308,10 @@ impl Bodies for ParDagBodies<'_> {
         let (orig_from, orig_ref) = self.resolve_origin(from, reference);
         let (callee_id, ext_view) = self.external.callee(orig_from, orig_ref)?;
         if let Some(&idx) = self.id_to_index.get(&callee_id) {
-            if let Some(done) = self.completed_node(idx) {
-                return Some((callee_id, done.func.view()));
+            if let Some(done) = self.completed_node(idx)
+                && let Some(ref f) = done.func
+            {
+                return Some((callee_id, f.view()));
             }
             if let Some(mb) = self.base_bodies.get(idx) {
                 return Some((callee_id, mb.func.view()));
@@ -1109,8 +1331,10 @@ impl Bodies for ParDagBodies<'_> {
 
     fn body(&self, id: BodyId) -> Option<View<'_>> {
         if let Some(&idx) = self.id_to_index.get(&id) {
-            if let Some(done) = self.completed_node(idx) {
-                return Some(done.func.view());
+            if let Some(done) = self.completed_node(idx)
+                && let Some(ref f) = done.func
+            {
+                return Some(f.view());
             }
             return self.base_bodies.get(idx).map(|b| b.func.view());
         }
@@ -1184,6 +1408,7 @@ pub fn lto_optimize_module_par_with_watch<R: LtoRunner>(
             bodies: OwnVec::new_in(alloc),
             scc_count: 0,
             total_inlined_bodies: 0,
+            simplify_stats: LtoSimplifyStats::default(),
         });
     }
     let mut id_to_index: Map<BodyId, usize, FixedState, SharedAlloc<'static>> = Map::new(MapOpts {
@@ -1203,29 +1428,44 @@ pub fn lto_optimize_module_par_with_watch<R: LtoRunner>(
     let scc_count = sccs.len();
 
     // Phase 0 + Phase 1 (100% intra-procedural): compute initial summary, run pre-inline
-    // `simplify_body` in worker scratch, and refresh summary across all `n` bodies in parallel.
+    // `simplify_body_counted` in worker scratch, and refresh summary across all `n` bodies in
+    // parallel. If `simplify_body_counted` left the IR identical to input, keep `mb.func` without
+    // allocating a duplicate `Func` in `SharedAlloc`.
     let module_ref = module.as_slice();
-    let pre_results = runner.par_map(n, alloc, |idx, scratch| -> Result<(FnSummary, FnSummary, Func<SharedAlloc<'static>>), SimplifyError> {
-        let _guard = LtoNodeWatchGuard { watch, slot: watch.begin_node(idx) };
-        let Some(mb) = module_ref.get(idx) else {
-            return Err(SimplifyError::Refused { inst: 0, what: "module index out of range" });
-        };
-        let view = mb.func.view();
-        let prev = FnSummary::compute(view, &scratch);
-        let simplified = simplify_body(view, scratch)?;
-        let post = FnSummary::compute(simplified.view(), &scratch);
-        let owned = simplified.view().to_func_in(alloc);
-        Ok((prev, post, owned))
-    })?;
+    let pre_results = runner.par_map(
+        n,
+        alloc,
+        |idx, scratch| -> Result<(FnSummary, FnSummary, Option<Func<SharedAlloc<'static>>>, usize), SimplifyError> {
+            let _guard = LtoNodeWatchGuard { watch, slot: watch.begin_node(idx) };
+            let Some(mb) = module_ref.get(idx) else {
+                return Err(SimplifyError::Refused { inst: 0, what: "module index out of range" });
+            };
+            let view = mb.func.view();
+            let prev = FnSummary::compute(view, &scratch);
+            let (simplified, skipped) = simplify_body_counted(view, scratch)?;
+            if views_equal(view, simplified.view()) {
+                Ok((prev, prev, None, skipped))
+            } else {
+                let post = FnSummary::compute(simplified.view(), &scratch);
+                let owned = simplified.view().to_func_in(alloc);
+                Ok((prev, post, Some(owned), skipped))
+            }
+        },
+    )?;
 
+    let mut simplify_stats = LtoSimplifyStats::default();
     let mut prev_summaries: OwnVec<FnSummary, SharedAlloc<'static>> = OwnVec::with_capacity_in(n, alloc);
     let mut phase1_summaries: OwnVec<FnSummary, SharedAlloc<'static>> = OwnVec::with_capacity_in(n, alloc);
     for (idx, res) in pre_results.into_iter().enumerate() {
-        let (prev, post, simplified) = res?;
+        let (prev, post, simplified, skipped) = res?;
+        simplify_stats.simplify_body_runs += 1;
+        simplify_stats.simplify_subpasses_skipped += skipped;
         prev_summaries.push(prev);
         phase1_summaries.push(post);
-        if let Some(mb) = module.get_mut(idx) {
-            mb.func = simplified;
+        if let Some(f) = simplified
+            && let Some(mb) = module.get_mut(idx)
+        {
+            mb.func = f;
         }
     }
 
@@ -1398,66 +1638,131 @@ pub fn lto_optimize_module_par_with_watch<R: LtoRunner>(
             };
             let body_id = mb.id;
             let my_scc = node_scc_ref.get(task_idx).copied().unwrap_or(0);
-            let overlay = ParDagBodies {
-                my_scc,
-                self_id: body_id,
-                self_imports: None,
-                node_scc: node_scc_ref,
-                base_bodies: module_ref,
-                completed,
-                id_to_index: id_to_index_ref,
-                external,
-            };
-            let base_sums = ParDagSummaries {
-                my_scc,
-                node_scc: node_scc_ref,
-                phase1_summaries: phase1_ref,
-                completed,
-                id_to_index: id_to_index_ref,
-            };
-            let mut local_sums: Map<BodyId, FnSummary, FixedState, Alloc<'_>> = Map::new(MapOpts {
-                hasher: FixedState,
-                alloc: scratch,
-                capacity: None,
-            });
-            let inlined = inline_guided_with_base_cache(
-                mb.func.view(),
-                body_id,
-                &overlay,
-                weights,
-                policy,
-                Some(&base_sums),
-                &mut local_sums,
-                scratch,
-            )
-            .map_err(from_inline)?;
-            let spliced_count = inlined.read.len();
-            let mut cur_func = if spliced_count > 0 {
-                simplify_body(inlined.func.view(), scratch)?
-            } else {
-                inlined.func
-            };
-            let read_shared = copy_own_vec(inlined.read.as_slice(), alloc);
-            let imp_shared = copy_own_vec(inlined.imported_refs.as_slice(), alloc);
-            let tce_overlay = ParDagBodies {
-                my_scc,
-                self_id: body_id,
-                self_imports: Some(imp_shared.as_slice()),
-                node_scc: node_scc_ref,
-                base_bodies: module_ref,
-                completed,
-                id_to_index: id_to_index_ref,
-                external,
-            };
-            if let Some((tce_func, _)) = eliminate_self_tail_calls_if_any(cur_func.view(), body_id, &tce_overlay, scratch)? {
-                cur_func = simplify_body(tce_func.view(), scratch)?;
+            let phase1_view = mb.func.view();
+            let has_ci = has_call_or_invoke(phase1_view);
+            let has_ct = has_call_or_tailcall(phase1_view);
+            let mut node_stats = LtoSimplifyStats::default();
+            if !has_ci && !has_ct {
+                // Pure leaf: zero calls/invokes/tailcalls -> bypass inliner, TCE, both
+                // `simplify_body` rounds, redundant `FnSummary::compute`, and `SharedAlloc` clone.
+                node_stats.phase2_leaf_fast_skips = 1;
+                node_stats.simplify_rounds_skipped_unchanged = 2;
+                let summary = phase1_ref
+                    .get(task_idx)
+                    .copied()
+                    .unwrap_or_else(|| FnSummary::compute(phase1_view, &scratch));
+                return Ok(Some(SccNodeResult {
+                    func: None,
+                    summary,
+                    read: OwnVec::new_in(alloc),
+                    imported_refs: OwnVec::new_in(alloc),
+                    stats: node_stats,
+                }));
             }
-            let final_summary = FnSummary::compute(cur_func.view(), &scratch);
+
+            let mut changed = false;
+            let mut cur_scratch: Option<Func<Alloc<'_>>> = None;
+            let mut read_shared: OwnVec<BodyId, SharedAlloc<'static>> = OwnVec::new_in(alloc);
+            let mut imp_shared: OwnVec<ImportedRef, SharedAlloc<'static>> = OwnVec::new_in(alloc);
+
+            if has_ci {
+                let overlay = ParDagBodies {
+                    my_scc,
+                    self_id: body_id,
+                    self_imports: None,
+                    node_scc: node_scc_ref,
+                    base_bodies: module_ref,
+                    completed,
+                    id_to_index: id_to_index_ref,
+                    external,
+                };
+                let base_sums = ParDagSummaries {
+                    my_scc,
+                    node_scc: node_scc_ref,
+                    phase1_summaries: phase1_ref,
+                    completed,
+                    id_to_index: id_to_index_ref,
+                };
+                let mut local_sums: Map<BodyId, FnSummary, FixedState, Alloc<'_>> = Map::new(MapOpts {
+                    hasher: FixedState,
+                    alloc: scratch,
+                    capacity: None,
+                });
+                let inlined = inline_guided_with_base_cache(
+                    phase1_view,
+                    body_id,
+                    &overlay,
+                    weights,
+                    policy,
+                    Some(&base_sums),
+                    &mut local_sums,
+                    scratch,
+                )
+                .map_err(from_inline)?;
+                let spliced_count = inlined.read.len();
+                let inlined_changed =
+                    spliced_count > 0 && !views_equal(phase1_view, inlined.func.view());
+                if inlined_changed {
+                    let (simplified, skipped) = simplify_body_counted(inlined.func.view(), scratch)?;
+                    node_stats.simplify_body_runs += 1;
+                    node_stats.simplify_subpasses_skipped += skipped;
+                    cur_scratch = Some(simplified);
+                    changed = true;
+                } else {
+                    node_stats.simplify_rounds_skipped_unchanged += 1;
+                }
+                read_shared = copy_own_vec(inlined.read.as_slice(), alloc);
+                imp_shared = copy_own_vec(inlined.imported_refs.as_slice(), alloc);
+            } else {
+                node_stats.simplify_rounds_skipped_unchanged += 1;
+            }
+
+            let cur_view = cur_scratch.as_ref().map_or(phase1_view, |f| f.view());
+            if has_call_or_tailcall(cur_view) {
+                let tce_overlay = ParDagBodies {
+                    my_scc,
+                    self_id: body_id,
+                    self_imports: Some(imp_shared.as_slice()),
+                    node_scc: node_scc_ref,
+                    base_bodies: module_ref,
+                    completed,
+                    id_to_index: id_to_index_ref,
+                    external,
+                };
+                if let Some((tce_func, _)) =
+                    eliminate_self_tail_calls_if_any(cur_view, body_id, &tce_overlay, scratch)?
+                    && !views_equal(cur_view, tce_func.view())
+                {
+                    let (post_tce, skipped) = simplify_body_counted(tce_func.view(), scratch)?;
+                    node_stats.simplify_body_runs += 1;
+                    node_stats.simplify_subpasses_skipped += skipped;
+                    cur_scratch = Some(post_tce);
+                    changed = true;
+                } else {
+                    node_stats.simplify_rounds_skipped_unchanged += 1;
+                }
+            } else {
+                node_stats.simplify_rounds_skipped_unchanged += 1;
+            }
+
+            let (func_out, final_summary) = if changed
+                && let Some(ref f) = cur_scratch
+            {
+                let sum = FnSummary::compute(f.view(), &scratch);
+                (Some(f.view().to_func_in(alloc)), sum)
+            } else {
+                let sum = phase1_ref
+                    .get(task_idx)
+                    .copied()
+                    .unwrap_or_else(|| FnSummary::compute(phase1_view, &scratch));
+                (None, sum)
+            };
             Ok(Some(SccNodeResult {
-                func: cur_func.view().to_func_in(alloc),
+                func: func_out,
                 summary: final_summary,
                 read: read_shared,
                 imported_refs: imp_shared,
+                stats: node_stats,
             }))
         },
     )?;
@@ -1476,8 +1781,10 @@ pub fn lto_optimize_module_par_with_watch<R: LtoRunner>(
         let Some(done) = task_res? else {
             return Err(SimplifyError::Refused { inst: 0, what: "missing function node DAG output" });
         };
+        simplify_stats.add_assign(done.stats);
         total_inlined_bodies += done.read.len();
-        let prev_summary = prev_summaries.get(idx).copied().unwrap_or_else(|| FnSummary::compute(done.func.view(), &alloc));
+        let final_func = done.func.unwrap_or(mb.func);
+        let prev_summary = prev_summaries.get(idx).copied().unwrap_or_else(|| FnSummary::compute(final_func.view(), &alloc));
         let summary = done.summary;
         let summary_changed = summary.summary_hash != prev_summary.summary_hash;
         let mut read = Vec::with_capacity_in(done.read.len(), alloc);
@@ -1486,7 +1793,7 @@ pub fn lto_optimize_module_par_with_watch<R: LtoRunner>(
         imported_refs.extend_from_slice(done.imported_refs.as_slice());
         out_bodies.push(OptimizedBody {
             id: mb.id,
-            func: done.func,
+            func: final_func,
             prev_summary,
             summary,
             read,
@@ -1499,6 +1806,7 @@ pub fn lto_optimize_module_par_with_watch<R: LtoRunner>(
         bodies: out_bodies,
         scc_count,
         total_inlined_bodies,
+        simplify_stats,
     })
 }
 
@@ -1632,18 +1940,33 @@ fn opt_optimize_body<A: Allocator + Copy>(
     opts: OptLtoOpts,
     alloc: A,
 ) -> Result<Func<A>, SimplifyError> {
-    let mut cur = scalar_replace(view, alloc)?;
+    let mut cur = if !view.slots.is_empty() {
+        scalar_replace(view, alloc)?
+    } else {
+        view.to_func_in(alloc)
+    };
     cur = propagate(cur.view(), alloc)?;
-    cur = if_convert(cur.view(), 4, alloc)?.func;
-    cur = thread_jumps(cur.view(), alloc)?;
-    cur = propagate(cur.view(), alloc)?;
+    if cur.view().blocks() >= 3 {
+        let ifc4 = if_convert(cur.view(), 4, alloc)?;
+        if ifc4.stats.branches_converted > 0 {
+            cur = ifc4.func;
+        }
+    }
+    if cur.view().blocks() > 1 || block0_has_cfg_branch(cur.view()) {
+        let threaded = thread_jumps(cur.view(), alloc)?;
+        if !views_equal(cur.view(), threaded.view()) {
+            cur = propagate(threaded.view(), alloc)?;
+        }
+    }
     cur = dead(cur.view(), alloc)?;
-    let sf = fuse_streams(cur.view(), alloc)?;
-    if sf.stats.tag_checks_folded > 0
-        || sf.stats.branches_canonicalized > 0
-        || sf.stats.filter_diamonds_folded > 0
-    {
-        cur = sf.func;
+    if cur.view().blocks() >= 3 {
+        let sf = fuse_streams(cur.view(), alloc)?;
+        if sf.stats.tag_checks_folded > 0
+            || sf.stats.branches_canonicalized > 0
+            || sf.stats.filter_diamonds_folded > 0
+        {
+            cur = sf.func;
+        }
     }
     let sp = apply_semantic_proofs_auto(cur.view(), alloc)?;
     if sp.stats.nonzero_guards_elided > 0
@@ -1654,58 +1977,93 @@ fn opt_optimize_body<A: Allocator + Copy>(
     {
         cur = sp.func;
     }
-    cur = opt_optimize_fixpoint(cur.view(), opts.reg_budget, opts.max_aegraph_rounds, |_| 1, alloc)?.func;
-    let bce = eliminate_redundant_checks(cur.view(), alloc)?;
-    cur = bce.func;
-    let unsw = unswitch_loops(cur.view(), 2, alloc)?;
-    cur = unsw.func;
-    let ifc = if_convert(cur.view(), 32, alloc)?;
-    cur = ifc.func;
-    if bce.stats.checks_eliminated > 0 || unsw.stats.loops_unswitched > 0 || ifc.stats.branches_converted > 0 {
+    let ae = opt_optimize_fixpoint(cur.view(), opts.reg_budget, opts.max_aegraph_rounds, |_| 1, alloc)?;
+    let has_loops = ae.stats.loops.natural_loops > 0;
+    cur = ae.func;
+    let bce_changed = if cur.view().blocks() > 1 {
+        let bce = eliminate_redundant_checks(cur.view(), alloc)?;
+        let changed = bce.stats.checks_eliminated > 0;
+        if changed {
+            cur = bce.func;
+        }
+        changed
+    } else {
+        false
+    };
+    let unsw_changed = if has_loops {
+        let unsw = unswitch_loops(cur.view(), 2, alloc)?;
+        let changed = unsw.stats.loops_unswitched > 0;
+        if changed {
+            cur = unsw.func;
+        }
+        changed
+    } else {
+        false
+    };
+    let ifc_changed = if cur.view().blocks() >= 3 {
+        let ifc = if_convert(cur.view(), 32, alloc)?;
+        let changed = ifc.stats.branches_converted > 0;
+        if changed {
+            cur = ifc.func;
+        }
+        changed
+    } else {
+        false
+    };
+    if bce_changed || unsw_changed || ifc_changed {
         cur = opt_optimize_fixpoint(cur.view(), opts.reg_budget, 2, |_| 1, alloc)?.func;
     }
-    cur = optimize_memory(cur.view(), alloc)?.func;
-    let soa = rewrite_local_aos_to_soa(cur.view(), alloc)?;
-    if soa.stats.columns_created > 0 {
-        cur = soa.func;
+    let stores = (0..cur.view().len()).filter(|&i| cur.view().op(i) == Op::Store).count();
+    if has_loops || stores >= 2 {
+        cur = optimize_memory(cur.view(), alloc)?.func;
+    }
+    if has_loops && !cur.view().slots.is_empty() {
+        let soa = rewrite_local_aos_to_soa(cur.view(), alloc)?;
+        if soa.stats.columns_created > 0 {
+            cur = soa.func;
+        }
     }
     let mut vectorized = false;
     if opts.auto_vectorize {
-        // Vectorize every eligible loop in the function (bounded at 16 rounds; vectorized
-        // loops' scalar tails gain a third predecessor so they are never re-matched).
-        for _ in 0..16 {
-            let vout = auto_vectorize_loops(cur.view(), alloc)?;
-            if vout.stats.loops_vectorized == 0 {
-                break;
+        if has_loops {
+            // Vectorize every eligible loop in the function (bounded at 16 rounds; vectorized
+            // loops' scalar tails gain a third predecessor so they are never re-matched).
+            for _ in 0..16 {
+                let vout = auto_vectorize_loops(cur.view(), alloc)?;
+                if vout.stats.loops_vectorized == 0 {
+                    break;
+                }
+                vectorized = true;
+                cur = vout.func;
             }
-            vectorized = true;
-            cur = vout.func;
+            if vectorized {
+                cur = propagate(cur.view(), alloc)?;
+                cur = dead(cur.view(), alloc)?;
+            }
+            if !vectorized {
+                let mout = vectorize_memchr_loops(cur.view(), alloc)?;
+                vectorized = mout.stats.loops_vectorized > 0;
+                cur = mout.func;
+            }
         }
-        if vectorized {
-            cur = propagate(cur.view(), alloc)?;
-            cur = dead(cur.view(), alloc)?;
-        }
-        if !vectorized {
-            let mout = vectorize_memchr_loops(cur.view(), alloc)?;
-            vectorized = mout.stats.loops_vectorized > 0;
-            cur = mout.func;
-        }
-        if !vectorized {
+        if !vectorized && stores >= 2 {
             cur = slp_vectorize(cur.view(), alloc)?.func;
         }
     }
-    if opts.scalar_unroll && !vectorized {
+    if has_loops && opts.scalar_unroll && !vectorized {
         cur = unroll_scalar_loops(cur.view(), alloc)?.func;
     }
-    if opts.auto_vectorize {
+    if has_loops && opts.auto_vectorize {
         cur = tail_duplicate_dispatch(cur.view(), alloc)?.func;
     }
-    if let Some(sopts) = opts.superopt {
+    if has_loops && let Some(sopts) = opts.superopt {
         if let Ok(sout) = superopt_a64(cur.view(), sopts, |_| true, alloc) {
             cur = sout.func;
         }
     }
-    cur = schedule_dag(cur.view(), alloc)?.func;
+    if cur.view().len() > 16 || has_loops {
+        cur = schedule_dag(cur.view(), alloc)?.func;
+    }
     Ok(cur)
 }
 
@@ -5496,6 +5854,146 @@ mod tests {
             assert_eq!(p.summary.summary_hash, s.summary.summary_hash);
             assert_eq!(p.read.as_slice(), s.read.as_slice());
             assert_eq!(p.imported_refs.as_slice(), s.imported_refs.as_slice());
+            assert_eq!(p.func.view().ops, s.func.view().ops);
+            assert_eq!(p.func.view().data, s.func.view().data);
+            assert_eq!(p.func.view().extra, s.func.view().extra);
+            verify(p.func.view()).unwrap();
+        }
+    }
+
+    #[test]
+    fn lto_unchanged_and_leaf_bodies_skip_redundant_simplify_rounds() {
+        let shared = blaze_own::testing::heap().shared();
+        let alloc = Alloc::from(shared);
+
+        // Build 32 module bodies:
+        // - 0..24: tiny leaf bodies (no calls/invokes -> Phase 2 skips inline, TCE, both simplify
+        //   rounds, and summary recomputation).
+        // - 24..28: callers of an external opaque function (Phase 2 runs inline_guided -> 0 spliced
+        //   -> unchanged -> skips both post-inline & post-TCE simplify_body rounds!).
+        // - 28..32: callers of leaf 0 (inlineable -> Phase 2 splices -> runs post-inline
+        //   simplify_body, skips post-TCE simplify_body).
+        const LEAVES: usize = 24;
+        const UNCHANGED_CALLERS: usize = 4;
+        const INLINED_CALLERS: usize = 4;
+        const TOTAL: usize = LEAVES + UNCHANGED_CALLERS + INLINED_CALLERS;
+
+        let mut ids: OwnVec<BodyId, SharedAlloc<'static>> = OwnVec::with_capacity_in(TOTAL, shared);
+        let mut funcs: OwnVec<Func<SharedAlloc<'static>>, SharedAlloc<'static>> =
+            OwnVec::with_capacity_in(TOTAL, shared);
+        for i in 0..TOTAL {
+            let mut b = [0u8; 32];
+            b[0] = 0xD0;
+            b[1] = u8::try_from(i).unwrap();
+            ids.push(BodyId(b));
+        }
+
+        for i in 0..LEAVES {
+            let mut b = Builder::<_, Full>::new_in(32, shared);
+            let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::I64)], &[Param::of(Ty::I64)]);
+            b.set_signature(sig);
+            let e = b.create_block(BlockKind::Normal);
+            b.begin(e);
+            let x = b.param(Ty::I64);
+            let k = b.iconst(Ty::I64, u128::try_from(i + 1).unwrap());
+            let y = b.binary(Op::Add, Flags::NONE, x, k);
+            b.ret(&[y]);
+            funcs.push(b.finish_checked().unwrap());
+        }
+        for _ in 0..UNCHANGED_CALLERS {
+            let mut b = Builder::<_, Full>::new_in(32, shared);
+            let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::I64)], &[Param::of(Ty::I64)]);
+            b.set_signature(sig);
+            let ext_ref = b.reference(RefKind::Func, 0);
+            let e = b.create_block(BlockKind::Normal);
+            b.begin(e);
+            let x = b.param(Ty::I64);
+            let r = b.call(Flags::NONE, ext_ref, sig, &[x]);
+            b.ret(&[r]);
+            funcs.push(b.finish_checked().unwrap());
+        }
+        for _ in 0..INLINED_CALLERS {
+            let mut b = Builder::<_, Full>::new_in(32, shared);
+            let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::I64)], &[Param::of(Ty::I64)]);
+            b.set_signature(sig);
+            let leaf_ref = b.reference(RefKind::Func, 0);
+            let e = b.create_block(BlockKind::Normal);
+            b.begin(e);
+            let x = b.param(Ty::I64);
+            let r = b.call(Flags::NONE, leaf_ref, sig, &[x]);
+            b.ret(&[r]);
+            funcs.push(b.finish_checked().unwrap());
+        }
+
+        struct MixedBank<'a> {
+            ids: &'a [BodyId],
+            funcs: &'a [Func<SharedAlloc<'static>>],
+        }
+        impl Bodies for MixedBank<'_> {
+            fn callee(&self, from: BodyId, reference: RefId) -> Option<(BodyId, View<'_>)> {
+                let idx = self.ids.iter().position(|&id| id == from)?;
+                if idx >= LEAVES + UNCHANGED_CALLERS && reference == RefId(0) {
+                    return Some((self.ids[0], self.funcs[0].view()));
+                }
+                None
+            }
+
+            fn target(&self, from: BodyId, reference: RefId) -> Option<Target> {
+                self.callee(from, reference).map(|(id, _)| Target::Func(id))
+            }
+        }
+        let bank = MixedBank { ids: &ids, funcs: &funcs };
+
+        let mut seq_mod = OwnVec::with_capacity_in(TOTAL, alloc);
+        let mut par_mod = OwnVec::with_capacity_in(TOTAL, shared);
+        for i in 0..TOTAL {
+            seq_mod.push(ModuleBody { id: ids[i], func: funcs[i].view().to_func_in(alloc) });
+            par_mod.push(ModuleBody { id: ids[i], func: funcs[i].view().to_func_in(shared) });
+        }
+
+        let policy = InlinePolicy::default();
+        let seq = lto_optimize_module(seq_mod, &bank, &NoWeights, policy, alloc).unwrap();
+        let par = lto_optimize_module_par_with_watch(
+            par_mod,
+            &bank,
+            &NoWeights,
+            policy,
+            shared,
+            &SequentialLtoRunner,
+            &NoopLtoNodeWatch,
+        )
+        .unwrap();
+
+        // Bit-identical sequential vs parallel output AND telemetry!
+        assert_eq!(par.scc_count, seq.scc_count);
+        assert_eq!(par.total_inlined_bodies, seq.total_inlined_bodies);
+        assert_eq!(par.total_inlined_bodies, INLINED_CALLERS);
+        assert_eq!(par.simplify_stats, seq.simplify_stats);
+
+        // Rule 23 causal assertions:
+        assert_eq!(
+            par.simplify_stats.phase2_leaf_fast_skips, LEAVES,
+            "all {LEAVES} leaf bodies must take Phase-2 leaf fast-skip"
+        );
+        assert_eq!(
+            par.simplify_stats.simplify_body_runs,
+            TOTAL + INLINED_CALLERS,
+            "only Phase 1 ({TOTAL}) + actually-inlined callers ({INLINED_CALLERS}) should run simplify_body"
+        );
+        assert_eq!(
+            par.simplify_stats.simplify_rounds_skipped_unchanged,
+            LEAVES * 2 + UNCHANGED_CALLERS * 2 + INLINED_CALLERS,
+            "unchanged Phase-2 post-inline and post-TCE rounds must be skipped"
+        );
+        assert!(
+            par.simplify_stats.simplify_subpasses_skipped >= TOTAL * 4,
+            "1-block slot-free bodies must skip bulk-memop, SROA, thread_jumps, 2nd prop, and coalesce_cfg (got {})",
+            par.simplify_stats.simplify_subpasses_skipped
+        );
+
+        for (p, s) in par.bodies.iter().zip(seq.bodies.iter()) {
+            assert_eq!(p.id, s.id);
+            assert_eq!(p.summary.summary_hash, s.summary.summary_hash);
             assert_eq!(p.func.view().ops, s.func.view().ops);
             assert_eq!(p.func.view().data, s.func.view().data);
             assert_eq!(p.func.view().extra, s.func.view().extra);

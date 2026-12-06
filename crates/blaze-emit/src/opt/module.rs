@@ -45,7 +45,8 @@ use super::{
     CallMode, Optimizer,
     abi::{AbiFnInput, CallConvKind, ZeroAbiOpts, ZeroAbiStats, plan_module_abi},
     bolt::{BoltCallEdge, BoltFn, BoltLayoutStats, BoltOpts, PlacedFn, pack_module_pages},
-    MidendError, MidendPass, Plant, Staged, misel, optimize_opt_midend,
+    MidendError, MidendPass, Plant, Staged, is_mega_fn, is_tiny_backend_fast_fn, misel,
+    optimize_opt_midend,
 };
 
 /// One input function in a whole-program / crate optimizing compilation batch.
@@ -675,7 +676,7 @@ pub fn compile_module_a64_with_profiles<'a, 'f>(
                 call_clobbers: misel_call_clobs.as_slice(),
                 internal_fast: false,
                 internal_fast_calls: &[],
-                fast_mode: false,
+                fast_mode: is_mega_fn(view) || is_tiny_backend_fast_fn(view),
                 sfi: None,
             };
             let emit_res = misel::emit_mfunc_ssa_a64(verified, &names, misel_opts, alloc)
