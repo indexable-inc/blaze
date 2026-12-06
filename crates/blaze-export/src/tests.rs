@@ -1872,6 +1872,14 @@ fn export_par_scaling_benchmark() {
         producer: None,
     };
 
+    // Warm up JIT/caches across parallel code paths before measuring warm 1 vs 4 vs 8 vs 16 scaling.
+    {
+        let mut warm = Vec::new_in(alloc);
+        let warm_runner = ThreadExportRunner::new(8);
+        let _ = crate::export_records_par(&prog, Platform::MacosArm64, &mut warm, alloc, &warm_runner)
+            .expect("warmup export_records_par succeeds");
+    }
+
     let mut baseline_bytes: Option<AVec<'static, u8>> = None;
     let mut seq_ms = 0.0f64;
     for workers in [1usize, 4, 8, 16] {
@@ -1895,7 +1903,7 @@ fn export_par_scaling_benchmark() {
             );
         }
         let speedup = seq_ms / elapsed_ms;
-        std::eprintln!(
+        let line = std::format!(
             "export_par ({num_fns} fns, {mb:.1} MiB) workers={workers:>2}: wall={elapsed_ms:6.1}ms ({speedup:4.2}x) | {mb_per_s_total:7.1} MB/s ({mb_per_s_per_core:6.1} MB/s/core) | eh_room={:.1}ms order={:.1}ms fold={:.1}ms reloc={:.1}ms fixups={:.1}ms eh={:.1}ms write={:.1}ms uuid={:.1}ms sign={:.1}ms",
             times.eh_room_ns as f64 / 1e6,
             times.order_ns as f64 / 1e6,
@@ -1907,7 +1915,262 @@ fn export_par_scaling_benchmark() {
             times.uuid_ns as f64 / 1e6,
             times.sign_ns as f64 / 1e6,
         );
+        std::eprintln!("{line}");
+        if let Ok(path) = std::env::var("BLAZE_EXPORT_BENCH_OUT") {
+            use std::io::Write;
+            if let Ok(mut file) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
+                let _ = writeln!(file, "{line}");
+            }
+        }
     }
+}
+
+/// Verifies `parallel_blake3_seeded` matches sequential `blaze_ids::Hasher::new` bit-for-bit
+/// across every 256 KiB Merkle stripe boundary and worker count (Rule 25).
+#[test]
+fn par_blake3_seeded_matches_sequential_exact_boundaries() {
+    let alloc = blaze_own::testing::heap().alloc();
+    let seed = [0xA5u8; 32];
+    const STRIPE: usize = 256 * 1024;
+    let lengths = [
+        0usize,
+        1,
+        31,
+        1024,
+        STRIPE - 33,
+        STRIPE - 32,
+        STRIPE - 31,
+        2 * STRIPE - 32,
+        2 * STRIPE - 31,
+        3 * STRIPE,
+        4 * STRIPE - 32,
+        5 * STRIPE + 17,
+    ];
+    let max_len = *lengths.iter().max().unwrap();
+    let mut payload = std::vec::Vec::with_capacity(max_len);
+    for i in 0..max_len {
+        payload.push(((i.wrapping_mul(131) ^ (i >> 7)) & 0xFF) as u8);
+    }
+    for &len in &lengths {
+        let slice = &payload[..len];
+        let mut h = blaze_ids::Hasher::new("blaze-export par blake3 test 1");
+        h.update(&seed);
+        h.update(slice);
+        let expected = h.finish().0;
+        for workers in [1usize, 4, 8] {
+            let runner = ThreadExportRunner::new_forced(workers);
+            let got = crate::par::parallel_blake3_seeded(
+                "blaze-export par blake3 test 1",
+                &seed,
+                slice,
+                alloc,
+                &runner,
+            );
+            assert_eq!(got, expected, "parallel_blake3_seeded mismatch at len={len}, workers={workers}");
+        }
+    }
+}
+
+/// Verifies 2-pass `parallel_prefix_sum_u64` matches exact sequential prefix sum across block
+/// boundaries and worker counts (Rule 25).
+#[test]
+fn par_prefix_sum_matches_sequential_exact() {
+    let alloc = blaze_own::testing::heap().alloc();
+    for len in [0usize, 1, 7, 511, 512, 513, 1024, 2500, 4099] {
+        let values: std::vec::Vec<u64> = (0..len).map(|i| ((i as u64 * 37 + 16) % 4096) & !15u64).collect();
+        let mut expected = std::vec::Vec::with_capacity(len);
+        let mut acc = 0u64;
+        for &v in &values {
+            expected.push(acc);
+            acc += v;
+        }
+        for workers in [1usize, 4, 8] {
+            let runner = ThreadExportRunner::new_forced(workers);
+            let mut got = std::vec![0u64; len];
+            let total = crate::par::parallel_prefix_sum_u64(&values, &mut got, &runner, alloc);
+            assert_eq!(total, acc, "prefix sum total mismatch at len={len}, workers={workers}");
+            assert_eq!(got, expected, "prefix sum offsets mismatch at len={len}, workers={workers}");
+        }
+    }
+}
+
+fn make_synthetic_x86_64_records(
+    num_fns: usize,
+    nops_per_fn: usize,
+    alloc: Alloc<'static>,
+) -> (std::vec::Vec<(Symbol, AVec<'static, u8>)>, std::vec::Vec<(Symbol, std::string::String)>) {
+    let mut records = std::vec::Vec::with_capacity(num_fns);
+    let mut names = std::vec::Vec::with_capacity(num_fns);
+    let syms: std::vec::Vec<Symbol> = (0..num_fns)
+        .map(|i| {
+            if i == 0 {
+                sym("main")
+            } else {
+                let name = std::format!("x64_bench::mod_{}::func_{i}", i % 32);
+                Symbol::of_name(&name)
+            }
+        })
+        .collect();
+    for i in 0..num_fns {
+        let mut r = Emitted::new_in(alloc);
+        // Every 6th function (for i >= 6, i % 6 == 0) is an exact ICF duplicate of `i - 3`
+        // (which has `(i - 3) % 6 == 3`, never a dup), while every `i % 6 == 1` (for i >= 7) has
+        // identical code bytes to `i - 4` (`(i - 4) % 6 == 3`) but calls a DIFFERENT callee
+        // (proving parallel radix ICF hashes relocations & targets and only folds truly equal records!).
+        let is_exact_dup = i >= 6 && i % 6 == 0;
+        let is_code_only_twin = i >= 7 && i % 6 == 1;
+        let callee_sym = if is_exact_dup {
+            syms[((i - 3) + 1) % num_fns]
+        } else {
+            syms[(i + 1) % num_fns]
+        };
+        let imm_id = if is_exact_dup {
+            i - 3
+        } else if is_code_only_twin {
+            i - 4
+        } else {
+            i
+        };
+        r.code.extend_from_slice(&[
+            0x55, // push rbp
+            0x48, 0x89, 0xE5, // mov rbp, rsp
+            0xE8, 0, 0, 0, 0, // call rel32 (Pc32 at 5)
+            0xFF, 0x15, 0, 0, 0, 0, // call [rip+disp32] (GotPc32 at 11 -> GOTPCRELX relax 90 E8)
+        ]);
+        let t_callee = u32::try_from(r.targets.len()).unwrap();
+        r.targets.push(Target { space: Space::Func, symbol: callee_sym });
+        r.relocs.push(Reloc { at: 5, in_relro: false, kind: RelocKind::Pc32, target: t_callee, addend: -4 });
+        r.relocs.push(Reloc { at: 11, in_relro: false, kind: RelocKind::GotPc32, target: t_callee, addend: -4 });
+        if i == 0 {
+            let exit_at = u32::try_from(r.code.len()).unwrap();
+            r.code.extend_from_slice(&[0xE8, 0, 0, 0, 0]);
+            let t_exit = push_outside(&mut r, "exit", false);
+            r.relocs.push(Reloc { at: exit_at + 1, in_relro: false, kind: RelocKind::Pc32, target: t_exit, addend: -4 });
+        }
+        // mov eax, imm32
+        r.code.push(0xB8);
+        r.code.extend_from_slice(&(u32::try_from(imm_id).unwrap()).to_le_bytes());
+        for _ in 0..nops_per_fn {
+            r.code.push(0x90);
+        }
+        r.code.extend_from_slice(&[0x5D, 0xC3]); // pop rbp; ret
+        declare(&mut r, &TestDeclares).unwrap();
+        let sealed = blaze_tier::record::seal_x86_64(r).expect("synthetic x86-64 record seals");
+        let mut encoded = Vec::new_in(alloc);
+        encode(&sealed, &mut encoded);
+        records.push((syms[i], encoded));
+        names.push((syms[i], std::format!("x64::m{}::fn_{i}", i % 32)));
+    }
+    (records, names)
+}
+
+/// Rule 23 + Rule 25 proof: verifies `mold`-style parallel prefix-sum direct-write linker and
+/// 256-way parallel radix ICF produce 100% bit-for-bit identical output across `workers = 1` vs
+/// `workers = 4` on Mach-O ARM64 (with SlotTable capture), ELF ARM64, and ELF x86-64, with
+/// exact ICF folding of duplicate records across >= 1,000 functions.
+#[test]
+fn mold_parallel_linker_bit_identical_macho_arm64_elf_arm64_and_elf_x86_64() {
+    let alloc = blaze_own::testing::heap().alloc();
+
+    // 1. ARM64 (Mach-O ARM64 + SlotTable, and ELF ARM64) with 1,200 functions (> 512 radix ICF
+    //    threshold, including exact ICF duplicates).
+    let (mut records, owned_names) = make_synthetic_export_records(1_200, 128, alloc);
+    // Make every 10th function (for i >= 20) an exact ICF duplicate of `i - 10` (same code & callee).
+    for i in (20..1_200).step_by(10) {
+        let mut dup = Vec::with_capacity_in(records[i - 10].1.len(), alloc);
+        dup.extend_from_slice(records[i - 10].1.as_slice());
+        records[i].1 = dup;
+    }
+    let funcs: std::vec::Vec<RecordFunction<'_>> = records
+        .iter()
+        .map(|(s, bytes)| RecordFunction {
+            symbol: *s,
+            record: read_v2(bytes.as_slice()),
+            tier: Tier::Fast,
+        })
+        .collect();
+    let sym_names: std::vec::Vec<(Symbol, &str)> = owned_names
+        .iter()
+        .map(|(s, name)| (*s, name.as_str()))
+        .collect();
+    let prog = RecordsProgramIn {
+        name: "mold_par_det_a64",
+        functions: &funcs,
+        data: &[],
+        entry: Entry::CMain { main: sym("main") },
+        panic: Panic::Abort,
+        personality: None,
+        tls: None,
+        profile: None,
+        natives: None,
+        exports: &[],
+        inits: &[],
+        bootstrap_init: None,
+        symbol_names: &sym_names,
+        producer: None,
+    };
+
+    for platform in [Platform::MacosArm64, Platform::LinuxArm64] {
+        let mut out_1 = Vec::new_in(alloc);
+        let mut out_4 = Vec::new_in(alloc);
+        let r1 = ThreadExportRunner::new(1);
+        let r4 = ThreadExportRunner::new_forced(4);
+        let (exp_1, _, slots_1) = crate::export_records_par_with_slots(&prog, platform, &mut out_1, alloc, &r1)
+            .expect("workers=1 export succeeds");
+        let (exp_4, _, slots_4) = crate::export_records_par_with_slots(&prog, platform, &mut out_4, alloc, &r4)
+            .expect("workers=4 export succeeds");
+        assert!(exp_1.folded >= 100, "{platform:?} expected parallel radix ICF to fold >=100 exact duplicates, got {}", exp_1.folded);
+        assert_eq!(exp_1, exp_4, "{platform:?} Exported metadata mismatch between 1 and 4 workers");
+        assert_eq!(out_1.as_slice(), out_4.as_slice(), "{platform:?} output bytes differ between 1 and 4 workers");
+        assert_eq!(slots_1, slots_4, "{platform:?} direct-write SlotTable differs between 1 and 4 workers");
+        match platform {
+            Platform::MacosArm64 => { check::macho(&out_4).expect("Mach-O ARM64 validates"); }
+            Platform::LinuxArm64 | Platform::LinuxX86_64 => { check::elf(&out_4).expect("ELF ARM64 validates"); }
+        }
+    }
+
+    // 2. ELF x86-64 with 1,200 functions (`Pc32`, `GotPc32` GOTPCRELX relax, PLT stub, exact ICF
+    //    duplicates + same-code/different-callee non-duplicates).
+    let (x64_records, x64_names) = make_synthetic_x86_64_records(1_200, 256, alloc);
+    let x64_funcs: std::vec::Vec<RecordFunction<'_>> = x64_records
+        .iter()
+        .map(|(s, bytes)| RecordFunction {
+            symbol: *s,
+            record: read_v2(bytes.as_slice()),
+            tier: Tier::Optimized,
+        })
+        .collect();
+    let x64_sym_names: std::vec::Vec<(Symbol, &str)> = x64_names
+        .iter()
+        .map(|(s, name)| (*s, name.as_str()))
+        .collect();
+    let x64_prog = RecordsProgramIn {
+        name: "mold_par_det_x64",
+        functions: &x64_funcs,
+        data: &[],
+        entry: Entry::CMain { main: sym("main") },
+        panic: Panic::Abort,
+        personality: None,
+        tls: None,
+        profile: None,
+        natives: None,
+        exports: &[],
+        inits: &[],
+        bootstrap_init: None,
+        symbol_names: &x64_sym_names,
+        producer: None,
+    };
+    let mut x64_out_1 = Vec::new_in(alloc);
+    let mut x64_out_4 = Vec::new_in(alloc);
+    let (x64_exp_1, _) = crate::export_records_par(&x64_prog, Platform::LinuxX86_64, &mut x64_out_1, alloc, &ThreadExportRunner::new(1))
+        .expect("x86-64 workers=1 succeeds");
+    let (x64_exp_4, _) = crate::export_records_par(&x64_prog, Platform::LinuxX86_64, &mut x64_out_4, alloc, &ThreadExportRunner::new_forced(4))
+        .expect("x86-64 workers=4 succeeds");
+    assert!(x64_exp_1.folded >= 190, "x86-64 parallel radix ICF must fold exact duplicates, got {}", x64_exp_1.folded);
+    assert!(x64_exp_1.folded < 250, "x86-64 parallel radix ICF must NOT fold same-code/different-callee fns, got {}", x64_exp_1.folded);
+    assert_eq!(x64_exp_1, x64_exp_4, "x86-64 Exported metadata mismatch between 1 and 4 workers");
+    assert_eq!(x64_out_1.as_slice(), x64_out_4.as_slice(), "ELF x86-64 bytes differ between 1 and 4 workers");
+    check::elf(&x64_out_4).expect("ELF x86-64 validates");
 }
 
 /// Rust `#[link_section = ".init_array..."]` statics are sorted by ascending numeric priority

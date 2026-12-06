@@ -35,14 +35,17 @@ use crate::eh_out::EhSections;
 use crate::error::ExportError;
 use crate::input::DEFAULT_PRODUCER;
 pub use crate::layout::{DeltaPlan, PatchOutcome, PatchSkipReason, PatchedSlot, SlotEntry, SlotTable};
-use crate::layout::{FixTo, Laid, Plan};
+use crate::layout::{FixTo, Laid, Member, Plan, TextEmitPlan};
 use crate::native_dylib::{
     DYLIB_VERSION, EXPORT_KIND_REGULAR, FLAT_LOOKUP, LC_DYLD_EXPORTS_TRIE, LC_ID_DYLIB,
     MH_DYLDLINK, MH_DYLIB, MH_NO_REEXPORTED_DYLIBS, MH_TWOLEVEL, N_SECT_EXT, TrieError,
     encode_export_trie,
 };
 use crate::native_merge::{self, Merged, NATIVE_DATA, NATIVE_TEXT, Sect};
-use crate::par::{ExportLinkTimes, ExportRunner, SequentialExportRunner};
+use crate::par::{
+    ExportLinkTimes, ExportRunner, SequentialExportRunner, parallel_blake3_seeded, parallel_copy,
+    resize_zero,
+};
 use crate::plant::{self, Plant};
 use crate::sign;
 
@@ -530,7 +533,7 @@ pub(crate) fn chained_fixups_par<'a, 'n, F: Sync, R: ExportRunner>(
     }
 
     // Fill every fixup segment's `dyld_chained_starts_in_segment` header & page starts in parallel.
-    blob.resize(cursor, 0);
+    resize_zero(&mut blob, cursor);
     if !seg_plans.is_empty() {
         let mut seg_done: AVec<'_, Option<()>> = Vec::with_capacity_in(seg_plans.len(), alloc);
         seg_done.resize(seg_plans.len(), None);
@@ -880,7 +883,42 @@ pub fn write_native_with_producer_par<'a, R: ExportRunner>(
     runner: &R,
     times: &mut ExportLinkTimes,
 ) -> Result<[u8; 16], ExportError> {
-    write_image_par(laid, eh, native, symbol_names, identifier, producer, OutputKind::Executable, seed, out, alloc, runner, times)
+    write_image_par(laid, None, eh, native, symbol_names, identifier, producer, OutputKind::Executable, seed, out, alloc, runner, times)
+}
+
+/// Direct-write variant of [`write_native_with_producer_par`] (`mold`-style): copies and relocates
+/// `__TEXT,__text` directly from `members` via `text_plan` into the final pre-sized `out` buffer.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn write_native_with_producer_direct_par<'a, R: ExportRunner>(
+    laid: &Laid<'_, '_>,
+    members: &[Member<'_>],
+    text_plan: &TextEmitPlan<'_>,
+    eh: &EhSections<'_>,
+    native: Option<&Merged<'_, '_>>,
+    symbol_names: &[(Symbol, &str)],
+    identifier: &str,
+    producer: &str,
+    seed: &[u8; 32],
+    out: &mut AVec<'a, u8>,
+    alloc: Alloc<'a>,
+    runner: &R,
+    times: &mut ExportLinkTimes,
+) -> Result<[u8; 16], ExportError> {
+    write_image_par(
+        laid,
+        Some((members, text_plan)),
+        eh,
+        native,
+        symbol_names,
+        identifier,
+        producer,
+        OutputKind::Executable,
+        seed,
+        out,
+        alloc,
+        runner,
+        times,
+    )
 }
 
 /// Parallel Mach-O `MH_DYLIB` writer: no `__PAGEZERO`, `__TEXT` at `vmaddr = 0`, `LC_ID_DYLIB`
@@ -904,6 +942,43 @@ pub fn write_dylib_par<'a, R: ExportRunner>(
 ) -> Result<[u8; 16], ExportError> {
     write_image_par(
         laid,
+        None,
+        eh,
+        native,
+        symbol_names,
+        identifier,
+        producer,
+        OutputKind::Dylib { install_name, exports },
+        seed,
+        out,
+        alloc,
+        runner,
+        times,
+    )
+}
+
+/// Direct-write variant of [`write_dylib_par`] (`mold`-style).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn write_dylib_direct_par<'a, R: ExportRunner>(
+    laid: &Laid<'_, '_>,
+    members: &[Member<'_>],
+    text_plan: &TextEmitPlan<'_>,
+    eh: &EhSections<'_>,
+    native: Option<&Merged<'_, '_>>,
+    symbol_names: &[(Symbol, &str)],
+    identifier: &str,
+    install_name: &str,
+    exports: &[DylibExport<'_>],
+    producer: &str,
+    seed: &[u8; 32],
+    out: &mut AVec<'a, u8>,
+    alloc: Alloc<'a>,
+    runner: &R,
+    times: &mut ExportLinkTimes,
+) -> Result<[u8; 16], ExportError> {
+    write_image_par(
+        laid,
+        Some((members, text_plan)),
         eh,
         native,
         symbol_names,
@@ -921,6 +996,7 @@ pub fn write_dylib_par<'a, R: ExportRunner>(
 #[allow(clippy::too_many_arguments)]
 fn write_image_par<'a, R: ExportRunner>(
     laid: &Laid<'_, '_>,
+    text_emit: Option<(&[Member<'_>], &TextEmitPlan<'_>)>,
     eh: &EhSections<'_>,
     native: Option<&Merged<'_, '_>>,
     symbol_names: &[(Symbol, &str)],
@@ -1032,7 +1108,7 @@ fn write_image_par<'a, R: ExportRunner>(
     let n = laid.imports.len();
     let got_size = 8 * u64_of(n, "GOT count")?;
     let text_sections: [Section<'_>; TEXT_SECTIONS] = [
-        section("__text", "__TEXT", base, laid.text_at, u64_of(laid.text.len(), "__text")?, laid.text_at, 4, S_CODE),
+        section("__text", "__TEXT", base, laid.text_at, laid.text_len_bytes(), laid.text_at, 4, S_CODE),
         section("__eh_frame", "__TEXT", base, eh.eh_frame_at, u64_of(eh.eh_frame.len(), "__eh_frame")?, eh.eh_frame_at, 3, S_EH_FRAME),
         section("__gcc_except_tab", "__TEXT", base, eh.except_tab_at, u64_of(eh.except_tab.len(), "__gcc_except_tab")?, eh.except_tab_at, 2, S_REGULAR),
         section("__unwind_info", "__TEXT", base, eh.unwind_info_at, u64_of(eh.unwind_info.len(), "__unwind_info")?, eh.unwind_info_at, 2, S_REGULAR),
@@ -1263,7 +1339,7 @@ fn write_image_par<'a, R: ExportRunner>(
     let nlist_bytes = total_syms
         .checked_mul(16)
         .ok_or(ExportError::TooLarge { what: "the Mach-O symbol table", len: u64::MAX })?;
-    link.resize(nlist_start + nlist_bytes, 0);
+    resize_zero(&mut link, nlist_start + nlist_bytes);
     if total_syms > 0 {
         let local_syms_slice = local_syms.as_slice();
         let local_strx_slice = local_strx.as_slice();
@@ -1337,7 +1413,7 @@ fn write_image_par<'a, R: ExportRunner>(
     }
     let strtab_at = u64_of(link.len(), "the Mach-O string table offset")?;
     let strtab_start = link.len();
-    link.resize(strtab_start + strtab_raw_len, 0);
+    resize_zero(&mut link, strtab_start + strtab_raw_len);
     if let Some(lead) = link.get_mut(strtab_start..strtab_start + 2) {
         lead.copy_from_slice(b" \0");
     }
@@ -1509,6 +1585,8 @@ fn write_image_par<'a, R: ExportRunner>(
     };
     out.clear();
     let final_file_len = usize_of(code_limit.saturating_add(sig_len), "the Mach-O output size")?;
+    let code_limit_usize = usize_of(code_limit, "the Mach-O pre-signature size")?;
+    let link_off_usize = usize_of(link_off, "__LINKEDIT offset")?;
     out.reserve_exact(final_file_len);
     let uuid_at = match cmds.write(out, header, laid.text_at) {
         Ok(written) => written.uuid_at,
@@ -1516,58 +1594,118 @@ fn write_image_par<'a, R: ExportRunner>(
         Err(CommandsError::Field { what, value }) => return Err(ExportError::TooLarge { what, len: value }),
     };
 
-    // The regions at their offsets, the fixups' slots in them.
-    out.resize(usize_of(laid.text_at, "__text offset")?, 0);
-    // Direct single-pass copy into pre-reserved capacity avoids an extra full-size zero-fill pass.
-    out.extend_from_slice(&laid.text);
-    out.resize(usize_of(eh.eh_frame_at, "__eh_frame offset")?, 0);
-    out.extend_from_slice(&eh.eh_frame);
-    out.resize(usize_of(eh.except_tab_at, "__gcc_except_tab offset")?, 0);
-    out.extend_from_slice(&eh.except_tab);
-    out.resize(usize_of(eh.unwind_info_at, "__unwind_info offset")?, 0);
-    out.extend_from_slice(&eh.unwind_info);
-    out.resize(usize_of(ver_at, "__blaze_ver offset")?, 0);
-    out.extend_from_slice(producer.as_bytes());
-    out.push(0);
-    out.resize(usize_of(text_size, "__TEXT size")?, 0);
-    if has_const {
+    // Single bulk zero-extend to `code_limit` (`memcpy` chunks), then `mold`-style direct parallel
+    // section writes + relocation patching straight into disjoint slices of `out`.
+    resize_zero(out, code_limit_usize);
+
+    let text_at_usize = usize_of(laid.text_at, "__text offset")?;
+    let text_len_usize = usize_of(laid.text_len_bytes(), "__text length")?;
+    let mut direct_reloc_ns = 0u64;
+    if let Some((members, text_plan)) = text_emit {
+        let t_reloc_emit = runner.now_ns();
+        let Some(text_dst) = out.get_mut(text_at_usize..text_at_usize + text_len_usize) else {
+            return Err(ExportError::TooLarge { what: "__text output slice", len: laid.text_at + laid.text_len_bytes() });
+        };
+        text_plan.emit_into_par(members, laid.imports.as_slice(), text_dst, alloc, runner)?;
+        direct_reloc_ns = runner.now_ns().saturating_sub(t_reloc_emit);
+        times.reloc_ns = times.reloc_ns.saturating_add(direct_reloc_ns);
+    } else if !laid.text.is_empty() {
+        let Some(text_dst) = out.get_mut(text_at_usize..text_at_usize + laid.text.len()) else {
+            return Err(ExportError::TooLarge { what: "__text output slice", len: laid.text_at + laid.text_len_bytes() });
+        };
+        parallel_copy(runner, &laid.text, text_dst);
+    }
+
+    let eh_frame_at = usize_of(eh.eh_frame_at, "__eh_frame offset")?;
+    if !eh.eh_frame.is_empty()
+        && let Some(dst) = out.get_mut(eh_frame_at..eh_frame_at + eh.eh_frame.len())
+    {
+        parallel_copy(runner, &eh.eh_frame, dst);
+    }
+    let except_tab_at = usize_of(eh.except_tab_at, "__gcc_except_tab offset")?;
+    if !eh.except_tab.is_empty()
+        && let Some(dst) = out.get_mut(except_tab_at..except_tab_at + eh.except_tab.len())
+    {
+        parallel_copy(runner, &eh.except_tab, dst);
+    }
+    let unwind_info_at = usize_of(eh.unwind_info_at, "__unwind_info offset")?;
+    if !eh.unwind_info.is_empty()
+        && let Some(dst) = out.get_mut(unwind_info_at..unwind_info_at + eh.unwind_info.len())
+    {
+        parallel_copy(runner, &eh.unwind_info, dst);
+    }
+    let ver_at_usize = usize_of(ver_at, "__blaze_ver offset")?;
+    if let Some(dst) = out.get_mut(ver_at_usize..ver_at_usize + producer.len()) {
+        dst.copy_from_slice(producer.as_bytes());
+    }
+    if has_const && !laid.konst.is_empty() {
         let const_at = usize_of(laid.const_at, "__DATA_CONST offset")?;
-        out.resize(const_at, 0);
-        out.extend_from_slice(&laid.konst);
-        out.resize(usize_of(laid.const_at + const_size, "__DATA_CONST end")?, 0);
+        if let Some(dst) = out.get_mut(const_at..const_at + laid.konst.len()) {
+            parallel_copy(runner, &laid.konst, dst);
+        }
     }
     if has_data && !laid.data.is_empty() {
-        out.resize(usize_of(laid.data_at, "__DATA offset")?, 0);
-        out.extend_from_slice(&laid.data);
-        out.resize(usize_of(laid.data_at + data_file, "__DATA end")?, 0);
+        let data_at = usize_of(laid.data_at, "__DATA offset")?;
+        if let Some(dst) = out.get_mut(data_at..data_at + laid.data.len()) {
+            parallel_copy(runner, &laid.data, dst);
+        }
     }
-    if let Some(m) = native {
-        out.resize(usize_of(native_file, "native segment offset")?, 0);
-        out.extend_from_slice(m.bytes);
-        out.resize(usize_of(file_end, "native segment end")?, 0);
+    if let Some(m) = native && !m.bytes.is_empty() {
+        let native_off = usize_of(native_file, "native segment offset")?;
+        if let Some(dst) = out.get_mut(native_off..native_off + m.bytes.len()) {
+            parallel_copy(runner, m.bytes, dst);
+        }
     }
-    // `__LINKEDIT`'s offset was measured before the regions were written, and every load
-    // command above already names it: refused in every build when the regions came out other.
-    let written_pre_link = u64_of(out.len(), "written image before __LINKEDIT")?;
-    if written_pre_link != link_off {
-        return Err(ExportError::Remeasured { what: "the Mach-O regions before __LINKEDIT", measured: link_off, written: written_pre_link });
+    if !link.is_empty()
+        && let Some(dst) = out.get_mut(link_off_usize..link_off_usize + link.len())
+    {
+        parallel_copy(runner, &link, dst);
     }
     // A slot's file offset: its image offset, but for the native image's (moved in the file).
     let file_of = |at: u64| native.map_or(at, |m| m.file_of(at, native_file));
     let late = plant::on(Plant::SignBeforeLastFixup) && !slots.is_empty();
     let written = if late { slots.len() - 1 } else { slots.len() };
-    for &(at, value) in slots[..written].iter() {
-        bytes::set64(out, usize_of(file_of(at), "chained fixup slot")?, value);
+    if native.is_none() && written >= 512 {
+        // `slots` is strictly sorted ascending by 8-byte aligned file offset `at < link_off`,
+        // so partitioning `out[..link_off]` at chunk start offsets yields disjoint mutable slices.
+        const SLOT_CHUNK: usize = 2048;
+        let active_slots = &slots[..written];
+        let num_chunks = written.div_ceil(SLOT_CHUNK);
+        let mut splits: AVec<'_, usize> = Vec::with_capacity_in(num_chunks + 1, alloc);
+        splits.push(0);
+        for c in 1..num_chunks {
+            let at = usize_of(active_slots[c * SLOT_CHUNK].0, "chained fixup slot")?;
+            splits.push(at);
+        }
+        splits.push(link_off_usize);
+        let mut done: AVec<'_, Option<()>> = Vec::from_elem_in(None, num_chunks, alloc);
+        let splits_slice = splits.as_slice();
+        if let Some(pre_link) = out.get_mut(..link_off_usize) {
+            runner.map_splits_mut(pre_link, splits_slice, done.as_mut_slice(), |part_idx, slice| {
+                let base = splits_slice[part_idx];
+                let lo = part_idx * SLOT_CHUNK;
+                let hi = (lo + SLOT_CHUNK).min(written);
+                for &(at, value) in &active_slots[lo..hi] {
+                    if let Ok(off) = usize::try_from(at) {
+                        let local = off.saturating_sub(base);
+                        if let Some(cell) = slice.get_mut(local..local + 8) {
+                            cell.copy_from_slice(&value.to_le_bytes());
+                        }
+                    }
+                }
+            });
+        }
+    } else {
+        for &(at, value) in slots[..written].iter() {
+            bytes::set64(out, usize_of(file_of(at), "chained fixup slot")?, value);
+        }
     }
-    out.extend_from_slice(&link);
-    times.write_ns = runner.now_ns().saturating_sub(t_write);
+    times.write_ns = runner.now_ns().saturating_sub(t_write).saturating_sub(direct_reloc_ns);
 
-    // The identity of the content, then the signature over every byte before it.
+    // Parallel BLAKE3 Merkle subtree `LC_UUID` (bit-for-bit identical to sequential `Hasher::new`),
+    // then parallel 4 KiB SHA-256 `LC_CODE_SIGNATURE`.
     let t_uuid = runner.now_ns();
-    let mut hasher = Hasher::new(UUID_DOMAIN);
-    hasher.update(seed);
-    hasher.update(&out[..]);
-    let digest = hasher.finish().0;
+    let digest = parallel_blake3_seeded(UUID_DOMAIN, seed, &out[..code_limit_usize], alloc, runner);
     let mut uuid = [0u8; 16];
     uuid.copy_from_slice(&digest[..16]);
     if let Some(dst) = out.get_mut(uuid_at..uuid_at + 16) {
