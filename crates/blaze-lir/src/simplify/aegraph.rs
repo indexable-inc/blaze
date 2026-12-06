@@ -2160,7 +2160,10 @@ fn compute_can_inherit_idom_mem<'a>(
                 | Op::AsmBr
                 | Op::TargetIntrinsic
                 | Op::SlotLive
-                | Op::SlotDead => true,
+                | Op::SlotDead
+                | Op::DynAlloca
+                | Op::StackSave
+                | Op::StackRestore => true,
                 _ => false,
             };
             if is_writer {
@@ -2466,7 +2469,10 @@ pub fn aegraph_optimize<'a>(
                         | Op::AsmBr
                         | Op::TargetIntrinsic
                         | Op::SlotLive
-                        | Op::SlotDead => {
+                        | Op::SlotDead
+                        | Op::DynAlloca
+                        | Op::StackSave
+                        | Op::StackRestore => {
                             mem_known.clear();
                             let c = eg.make_class(ty.0, inst_u32, ENode::Orig(inst_u32));
                             if let Some(slot) = inst_class.get_mut(inst) {

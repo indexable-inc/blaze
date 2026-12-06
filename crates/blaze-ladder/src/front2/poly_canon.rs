@@ -167,7 +167,7 @@ impl core::error::Error for PolyError {}
 // ParamUse bitflags & CanonLevel lattice
 // ---------------------------------------------------------------------------
 
-/// Five-tier canonicalization lattice derived from [`ParamUse`].
+/// Six-tier canonicalization lattice derived from [`ParamUse`].
 ///
 /// Ordered from most canonicalizable (`Unused`) to least (`Concrete`).
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
@@ -186,9 +186,15 @@ pub enum CanonLevel {
     /// `&Box<T>`, `&mut Box<T>`) and dispatches direct object-safe trait methods through a hidden
     /// `*const PolyWitness` table (Phase 2 ref-witness generics; zero `DynAlloca` needed).
     WitnessRef = 3,
-    /// Parameter must remain concrete (reflection, const generic, non-Rust ABI, by-value `T`
-    /// with trait dispatch, unsized metadata, unanalyzed callee, inline asm, or anything uncertain).
-    Concrete = 4,
+    /// Parameter appears bare by value (`x: T`, `let tmp: T`, `-> T`, swap/move/drop) and
+    /// dispatches direct object-safe trait methods through a hidden `*const PolyWitness` table
+    /// using `Op::DynAlloca(witness.size, witness.align)`, `Op::Memcpy`, and nullable
+    /// `witness.drop_in_place` (Phase 3 by-value witness generics).
+    WitnessByVal = 4,
+    /// Parameter must remain concrete (reflection, const generic, non-Rust ABI, compound-embedded
+    /// `T` with trait dispatch, `size_of`/`align_of` with trait dispatch, unsized metadata,
+    /// unanalyzed callee, inline asm, uninhabited `!`, or anything uncertain).
+    Concrete = 5,
 }
 
 /// Bitflags recording every observed way a generic parameter `T_i` is used by a function
@@ -236,8 +242,13 @@ impl ParamUse {
     /// metadata extraction (`CanonLevel::Concrete`).
     pub const UNSIZED_META: ParamUse = ParamUse(1 << 11);
     /// Parameter dispatched at least one direct object-safe trait method behind a fixed 8-byte
-    /// pointer (`CanonLevel::WitnessRef` when no `CONCRETE_MASK` or `LAYOUT_MASK` bits are set).
+    /// pointer (`CanonLevel::WitnessRef` when no `CONCRETE_MASK` or `LAYOUT_MASK` bits are set, or
+    /// `CanonLevel::WitnessByVal` when bare by-value with no `COMPOUND_EMBED` / `SIZE_ALIGN`).
     pub const WITNESS_REF: ParamUse = ParamUse(1 << 12);
+    /// Parameter appeared embedded inside a compound type (`Option<T>`, `(T, U)`, `[T; N]`,
+    /// `&[T]`, non-pointer ADT): allowed for Phase 1 `LayoutOnly`, forbidden for Phase 3
+    /// `WitnessByVal` (where static field offsets/niches are unavailable).
+    pub const COMPOUND_EMBED: ParamUse = ParamUse(1 << 13);
 
     /// Bitmask of all flags that require [`CanonLevel::LayoutOnly`].
     pub const LAYOUT_MASK: ParamUse = ParamUse(Self::SIZE_ALIGN.0 | Self::BY_VALUE.0 | Self::DROP_GLUE.0);
@@ -292,14 +303,16 @@ impl ParamUse {
         changed
     }
 
-    /// Classifies these bitflags into the 5-level [`CanonLevel`] lattice.
+    /// Classifies these bitflags into the 6-level [`CanonLevel`] lattice.
     #[inline]
     pub const fn level(self) -> CanonLevel {
         if self.intersects(Self::CONCRETE_MASK) {
             CanonLevel::Concrete
         } else if self.contains(Self::WITNESS_REF) {
-            if self.intersects(Self::LAYOUT_MASK) {
+            if self.contains(Self::COMPOUND_EMBED) || self.contains(Self::SIZE_ALIGN) {
                 CanonLevel::Concrete
+            } else if self.intersects(Self::LAYOUT_MASK) {
+                CanonLevel::WitnessByVal
             } else {
                 CanonLevel::WitnessRef
             }
@@ -316,6 +329,12 @@ impl ParamUse {
     #[inline]
     pub const fn is_witness_ref(self) -> bool {
         matches!(self.level(), CanonLevel::WitnessRef)
+    }
+
+    /// Returns `true` iff the parameter is eligible for Phase 3 by-value witness passing.
+    #[inline]
+    pub const fn is_witness_byval(self) -> bool {
+        matches!(self.level(), CanonLevel::WitnessByVal)
     }
 
     /// Returns `true` iff the parameter is effectively unused (never referenced, or only inside
@@ -365,7 +384,7 @@ impl fmt::Debug for ParamUse {
             return f.write_str("ParamUse(NONE)");
         }
         f.write_str("ParamUse(")?;
-        let flags: [(ParamUse, &str); 13] = [
+        let flags: [(ParamUse, &str); 14] = [
             (Self::PHANTOM, "PHANTOM"),
             (Self::OPAQUE_PTR, "OPAQUE_PTR"),
             (Self::SIZE_ALIGN, "SIZE_ALIGN"),
@@ -379,6 +398,7 @@ impl fmt::Debug for ParamUse {
             (Self::NON_RUST_ABI, "NON_RUST_ABI"),
             (Self::UNSIZED_META, "UNSIZED_META"),
             (Self::WITNESS_REF, "WITNESS_REF"),
+            (Self::COMPOUND_EMBED, "COMPOUND_EMBED"),
         ];
         let mut first = true;
         for (bit, name) in flags {
@@ -811,7 +831,7 @@ pub fn canonicalize_args<'a>(
                     CanonTy::Concrete(arg.ty)
                 }
             }
-            CanonLevel::WitnessRef => {
+            CanonLevel::WitnessRef | CanonLevel::WitnessByVal => {
                 if arg.kind == ParamKind::Type && arg.thin_pointee {
                     CanonTy::OpaqueThin
                 } else {
@@ -853,10 +873,13 @@ pub fn canonicalize_canon<'a>(
             (CanonLevel::LayoutOnly, CanonTy::Unused) => CanonTy::Layout(LayoutShape::UNIT),
             (CanonLevel::LayoutOnly, CanonTy::OpaqueThin) => CanonTy::OpaqueThin,
             (CanonLevel::LayoutOnly, CanonTy::Concrete(ty)) => CanonTy::Concrete(ty),
-            (CanonLevel::WitnessRef, CanonTy::OpaqueThin | CanonTy::Unused | CanonTy::Layout(_)) => {
-                CanonTy::OpaqueThin
+            (
+                CanonLevel::WitnessRef | CanonLevel::WitnessByVal,
+                CanonTy::OpaqueThin | CanonTy::Unused | CanonTy::Layout(_),
+            ) => CanonTy::OpaqueThin,
+            (CanonLevel::WitnessRef | CanonLevel::WitnessByVal, CanonTy::Concrete(ty)) => {
+                CanonTy::Concrete(ty)
             }
-            (CanonLevel::WitnessRef, CanonTy::Concrete(ty)) => CanonTy::Concrete(ty),
             (CanonLevel::Concrete, other) => other,
         };
         if next.is_canonicalized() {
@@ -2578,7 +2601,7 @@ pub fn propagate_call_graph<'a, 't>(
                                         &mut stack,
                                     )?;
                                 }
-                                CanonLevel::WitnessRef | CanonLevel::Concrete => {
+                                CanonLevel::WitnessRef | CanonLevel::WitnessByVal | CanonLevel::Concrete => {
                                     let concrete_bits =
                                         ParamUse::from_bits(callee_u.bits() & ParamUse::CONCRETE_MASK.bits());
                                     let flag = if concrete_bits.is_empty() {
@@ -8131,8 +8154,116 @@ fn is_strictly_ground_ty(tys: PTys<'_>, root: PTy, stack: &mut AVec<'_, PTy>) ->
     Ok(true)
 }
 
-/// Analyzes a checked generic function body for Phase 2 reference/Box witness-table generics
-/// (`fn<T: Tr1 + Tr2>(&T | &mut T | *const T | *mut T | &Box<T>)`).
+/// Marks any generic parameter `PNode::Param(p)` appearing embedded inside a compound type
+/// (`Option<T>`, `(T, U)`, `[T; N]`, `&[T]`, non-pointer ADT, `FnPtr`, `Pat`) with
+/// [`ParamUse::COMPOUND_EMBED`], while allowing bare top-level `T`, `&T`, `&mut T`, `*const T`,
+/// `*mut T`, `&Box<T>`, `NonNull<T>`, and `PhantomData<T>` for Phase 2/3 witness generics.
+fn mark_compound_embedded_params(
+    tys: PTys<'_>,
+    root: PTy,
+    facts: &dyn AnalysisFacts,
+    local_use: &mut [ParamUse],
+    stack: &mut AVec<'_, (PTy, bool)>,
+) -> Result<(), PolyError> {
+    stack.clear();
+    stack.push((root, false));
+    let mut visited: usize = 0;
+    while let Some((ty, embedded)) = stack.pop() {
+        visited += 1;
+        if visited > MAX_TYPE_WALK_NODES {
+            return Err(PolyError::TypeWalkCap { cap: MAX_TYPE_WALK_NODES });
+        }
+        let node = tys.node(ty).map_err(|_| PolyError::Ty(TyError::NotInRecord(ty)))?;
+        match node {
+            PNode::Param(p) => {
+                if embedded && let Some(slot) = local_use.get_mut(p as usize) {
+                    slot.join_assign(ParamUse::COMPOUND_EMBED);
+                }
+            }
+            PNode::Bool
+            | PNode::Char
+            | PNode::Int(_)
+            | PNode::Uint(_)
+            | PNode::Float(_)
+            | PNode::Str
+            | PNode::Never
+            | PNode::Foreign(_)
+            | PNode::ConstParam(_)
+            | PNode::Infer
+            | PNode::Error
+            | PNode::ExAuto(_) => {}
+            PNode::Ref(_, inner) | PNode::OutRef(inner) | PNode::Ptr(_, inner) => {
+                // Behind a thin pointer: bare `T`, `Box<T>`, `NonNull<T>`, `PhantomData<T>` are
+                // un-embedded; `Slice(T)` (`&[T]`) or `Tuple`/`Adt` IS compound-embedded.
+                if let Ok(PNode::Slice(elem)) = tys.node(inner) {
+                    stack.push((elem, true));
+                } else {
+                    stack.push((inner, embedded));
+                }
+            }
+            PNode::Adt(k, l) => {
+                if facts.phantom_data() == Some(k) {
+                    continue;
+                }
+                let args = tys.list(l).map_err(|_| PolyError::Ty(TyError::ListNotInRecord(l)))?;
+                let pointer_wrapper = facts.non_null() == Some(k)
+                    || facts.adt_summary(k).is_some_and(|(pu, _)| {
+                        pu.len() == args.len()
+                            && pu.iter().all(|&u| matches!(u, AdtParamUse::Unused | AdtParamUse::OpaquePtr))
+                    });
+                let next_embedded = embedded || !pointer_wrapper;
+                for &arg in args {
+                    stack.push((arg, next_embedded));
+                }
+            }
+            PNode::Tuple(l)
+            | PNode::Record(_, l)
+            | PNode::Union(l)
+            | PNode::FnDef(_, l)
+            | PNode::FnPtr(l, _)
+            | PNode::Dynamic(l)
+            | PNode::ExTrait(_, l)
+            | PNode::Alias { args: l, .. }
+            | PNode::Opaque(_, l)
+            | PNode::Closure { args: l, .. }
+            | PNode::Coroutine { args: l, .. } => {
+                let items = tys.list(l).map_err(|_| PolyError::Ty(TyError::ListNotInRecord(l)))?;
+                for &child in items {
+                    stack.push((child, true));
+                }
+            }
+            PNode::Future(_, a, b) => {
+                stack.push((a, true));
+                stack.push((b, true));
+            }
+            PNode::Array(elem, len) => {
+                stack.push((elem, true));
+                stack.push((len, true));
+            }
+            PNode::Slice(elem) | PNode::ConstValue { ty: elem, .. } => {
+                stack.push((elem, true));
+            }
+            PNode::Pat(base, ranges) => {
+                stack.push((base, true));
+                let items = tys.list(ranges).map_err(|_| PolyError::Ty(TyError::ListNotInRecord(ranges)))?;
+                for &r in items {
+                    stack.push((r, true));
+                }
+            }
+            PNode::ExProj { args, term, .. } => {
+                let items = tys.list(args).map_err(|_| PolyError::Ty(TyError::ListNotInRecord(args)))?;
+                for &child in items {
+                    stack.push((child, true));
+                }
+                stack.push((term, true));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Analyzes a checked generic function body for Phase 2 (`CanonLevel::WitnessRef`) and Phase 3
+/// (`CanonLevel::WitnessByVal`) witness-table generics.
 ///
 /// Soundness invariants (Rule 4 `superset-of-rust`):
 /// - Keeps any parameter `Concrete` whenever it observes `REFLECTION` (`TypeId::of`, `type_name`,
@@ -8197,11 +8328,16 @@ pub fn analyze_witness_plan<'a>(
     let mut call_edges: AVec<'a, CallEdge> = Vec::new_in(alloc);
     let mut edge_args: AVec<'a, PTy> = Vec::new_in(alloc);
     let mut stack: AVec<'_, (PTy, WalkCtx)> = Vec::new_in(alloc);
+    let mut embed_stack: AVec<'_, (PTy, bool)> = Vec::new_in(alloc);
     let mut ground_stack: AVec<'_, PTy> = Vec::new_in(alloc);
     let checked_tys = checked.types.view();
 
     // 1. Walk signature inputs & output (`sig.types`).
     {
+        for &inp in sig.inputs {
+            mark_compound_embedded_params(sig.types, inp, facts, local_use.as_mut_slice(), &mut embed_stack)?;
+        }
+        mark_compound_embedded_params(sig.types, sig.output, facts, local_use.as_mut_slice(), &mut embed_stack)?;
         let mut sig_cx = CheckedWalkCx {
             tys: sig.types,
             facts,
@@ -8231,6 +8367,20 @@ pub fn analyze_witness_plan<'a>(
     direct_call_callees.sort_unstable();
     direct_call_callees.dedup();
 
+    // 2. Walk locals, patterns, and non-callee expression types.
+    for &ty in checked.local_ty.iter() {
+        mark_compound_embedded_params(checked_tys, ty, facts, local_use.as_mut_slice(), &mut embed_stack)?;
+    }
+    for &ty in checked.pat_ty.iter() {
+        mark_compound_embedded_params(checked_tys, ty, facts, local_use.as_mut_slice(), &mut embed_stack)?;
+    }
+    for (idx, &ty) in checked.expr_ty.iter().enumerate() {
+        let is_direct_callee = direct_call_callees.binary_search(&(idx as u32)).is_ok();
+        if is_direct_callee && matches!(checked_tys.node(ty), Ok(PNode::FnDef(..))) {
+            continue;
+        }
+        mark_compound_embedded_params(checked_tys, ty, facts, local_use.as_mut_slice(), &mut embed_stack)?;
+    }
     let mut cx = CheckedWalkCx {
         tys: checked_tys,
         facts,
@@ -8241,7 +8391,6 @@ pub fn analyze_witness_plan<'a>(
         record_edges: false,
     };
 
-    // 2. Walk locals, patterns, and non-callee expression types.
     for &ty in checked.local_ty.iter() {
         cx.walk_ty(ty, WalkCtx::ByValue, ParamUse::BY_VALUE, ParamUse::UNANALYZED_CALLEE)?;
         cx.walk_drop_ty(ty)?;
@@ -8505,14 +8654,14 @@ pub fn analyze_witness_plan<'a>(
         }
     }
 
-    // 8. Finalize per-parameter levels and retain witness bounds ONLY for `WitnessRef` params.
+    // 8. Finalize per-parameter levels and retain witness bounds for `WitnessRef` and `WitnessByVal`.
     let mut levels: AVec<'a, CanonLevel> = Vec::with_capacity_in(param_count as usize, alloc);
     let mut has_witness_param = false;
     for &u in local_use.iter() {
         let lvl = u.level();
-        if lvl == CanonLevel::WitnessRef {
+        if matches!(lvl, CanonLevel::WitnessRef | CanonLevel::WitnessByVal) {
             has_witness_param = true;
-            levels.push(CanonLevel::WitnessRef);
+            levels.push(lvl);
         } else {
             levels.push(CanonLevel::Concrete);
         }
@@ -8523,7 +8672,10 @@ pub fn analyze_witness_plan<'a>(
 
     let mut bounds: AVec<'a, WitnessBoundSpec> = Vec::with_capacity_in(raw_bounds.len(), alloc);
     for &b in raw_bounds.iter() {
-        if levels.get(b.param_index as usize).copied() == Some(CanonLevel::WitnessRef) {
+        if matches!(
+            levels.get(b.param_index as usize).copied(),
+            Some(CanonLevel::WitnessRef | CanonLevel::WitnessByVal)
+        ) {
             bounds.push(b);
         }
     }

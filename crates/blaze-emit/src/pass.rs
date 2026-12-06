@@ -1563,6 +1563,9 @@ impl<A: Allocator> Pass<'_, '_, A> {
             Op::FrameAddress | Op::ReturnAddress | Op::StackPointer => {
                 return Err(unsupported(inst, op, "a machine register read (frame or return address, stack pointer)"));
             }
+            Op::DynAlloca | Op::StackSave | Op::StackRestore => {
+                return Err(unsupported(inst, op, "dynamic stack allocation on the CPU baseline emitter"));
+            }
             Op::Memcmp => self.memcmp(inst, op)?,
             Op::AddrSpaceCast
             | Op::GpuBarrier

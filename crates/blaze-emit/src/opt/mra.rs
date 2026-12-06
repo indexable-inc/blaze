@@ -227,8 +227,11 @@ pub struct MRaOpts<'a> {
     /// A call without a row is refused with [`MRaError::MissingCallClobbers`]; there is no default
     /// convention.
     pub call_clobbers: &'a [(u32, CallClobbers)],
-    /// Base byte offset from `SP` where spill slots begin (16-byte aligned).
+    /// Base byte offset from [`Self::spill_base_reg`] where spill slots begin (16-byte aligned).
     pub spill_base_off: u32,
+    /// Base register for spill-slot addressing (`PReg::Sp` normally; `PReg::X28` in functions
+    /// containing dynamic stack allocations so moving `SP` never shifts fixed spill slots).
+    pub spill_base_reg: PReg,
     /// Fast single-pass linear-scan mode for [`super::EmitProfile::Fast`] cold compilation:
     /// skips cold-exit splitting, CSR copy-edge graph construction, multi-hop hint propagation,
     /// `fixed_want` lookahead, and `pending_res` reservations, using an `O(1)` bitmask scan over
@@ -252,6 +255,7 @@ impl Default for MRaOpts<'_> {
             block_weights: &[],
             call_clobbers: &[],
             spill_base_off: 0,
+            spill_base_reg: PReg::Sp,
             fast_mode: false,
             reserved_gprs: 0,
             verify_ir: cfg!(debug_assertions),
@@ -381,7 +385,10 @@ impl RegPools {
         explicitly_uses_fp: bool,
         explicitly_uses_lr: bool,
     ) -> Self {
-        let reserved = opts.reserved_gprs;
+        let mut reserved = opts.reserved_gprs;
+        if let PReg::Gpr(r) = opts.spill_base_reg {
+            reserved |= 1u32 << u32::from(r);
+        }
         let mut gpr_scratch = [0u8; 16];
         let mut len = 0usize;
         let mut seen: u32 = 0;
@@ -1973,6 +1980,7 @@ struct RewriteOut<'a> {
     note_idx: Vec<u32, Alloc<'a>>,
     notes: Vec<MNote, Alloc<'a>>,
     spill_base_off: u32,
+    spill_base_reg: PReg,
     spill_flags: Vec<SpillFlags, Alloc<'a>>,
 }
 
@@ -2017,7 +2025,7 @@ impl LiveScratch {
 }
 
 impl<'a> RewriteOut<'a> {
-    fn new(cap: usize, orig_notes: &[MNote], spill_base_off: u32, spill_bytes: u32, alloc: Alloc<'a>) -> Self {
+    fn new(cap: usize, orig_notes: &[MNote], spill_base_off: u32, spill_base_reg: PReg, spill_bytes: u32, alloc: Alloc<'a>) -> Self {
         let mut notes = Vec::with_capacity_in(orig_notes.len(), alloc);
         for &n in orig_notes {
             notes.push(n);
@@ -2035,6 +2043,7 @@ impl<'a> RewriteOut<'a> {
             note_idx: Vec::with_capacity_in(cap, alloc),
             notes,
             spill_base_off,
+            spill_base_reg,
             spill_flags,
         }
     }
@@ -2134,14 +2143,14 @@ impl<'a> RewriteOut<'a> {
             super::FrameOffForm::HighLow(_, lo) => (off & !0xfff, lo),
             _ => (off, 0),
         };
-        let (ops, len) = super::frame_off_ops(scratch, MReg::SP, page_off, scratch, false);
+        let (ops, len) = super::frame_off_ops(scratch, MReg::P(self.spill_base_reg), page_off, scratch, false);
         for &op in ops.iter().take(len) {
             self.push(op, MInstFlags::NONE, NO_VFLAG, NO_VFLAG, NO_NOTE);
         }
         (scratch, i32::from(lo))
     }
 
-    /// Emits a spill-slot load `dst <- [SP + off]` (never touches NZCV).
+    /// Emits a spill-slot load `dst <- [spill_base_reg + off]` (never touches NZCV).
     fn emit_spill_load(
         &mut self,
         dst: PReg,
@@ -2155,7 +2164,7 @@ impl<'a> RewriteOut<'a> {
             self.push(
                 MOp::Ldr {
                     dst: MReg::P(dst),
-                    addr: AddrMode::BaseOff { base: MReg::SP, off: off_i32 },
+                    addr: AddrMode::BaseOff { base: MReg::P(self.spill_base_reg), off: off_i32 },
                     size,
                     signed: false,
                 },
@@ -2182,7 +2191,7 @@ impl<'a> RewriteOut<'a> {
         Ok(())
     }
 
-    /// Emits a spill-slot store `[SP + off] <- src` (never touches NZCV).
+    /// Emits a spill-slot store `[spill_base_reg + off] <- src` (never touches NZCV).
     fn emit_spill_store(
         &mut self,
         src: PReg,
@@ -2196,7 +2205,7 @@ impl<'a> RewriteOut<'a> {
             self.push(
                 MOp::Str {
                     src: MReg::P(src),
-                    addr: AddrMode::BaseOff { base: MReg::SP, off: off_i32 },
+                    addr: AddrMode::BaseOff { base: MReg::P(self.spill_base_reg), off: off_i32 },
                     size,
                 },
                 MInstFlags::MEM_WRITE,
@@ -4133,6 +4142,7 @@ pub fn allocate_mfunc<'a>(
         func.ops.len().saturating_add(to_idx(spills.count).saturating_mul(3)),
         &func.notes,
         opts.spill_base_off,
+        opts.spill_base_reg,
         spills.cur_rel_off,
         alloc,
     );
@@ -8571,7 +8581,7 @@ mod tests {
         // 1. Pre-reload: `Str { src: fp_v0, addr: BaseOff { base: gpr_v1, off: 0 } }` where BOTH
         //    `fp_v0` and `gpr_v1` are spilled at `> 32 KiB`. FP reload MUST precede GPR reload so
         //    `add x16, sp, #hi, lsl #12` for FP does not clobber `X16` holding `gpr_v1`.
-        let mut out = RewriteOut::new(16, &[], 0xa000, 0x100, alloc);
+        let mut out = RewriteOut::new(16, &[], 0xa000, PReg::Sp, 0x100, alloc);
         let alloc_loc = [
             AllocLoc::Spill { off: 0xa000, size: MemSize::D64 },
             AllocLoc::Spill { off: 0xa008, size: MemSize::X64 },
@@ -8621,7 +8631,7 @@ mod tests {
         //    where BOTH `fp_v0` (`V30`) and `gpr_v1` (`X16`) are spilled at `> 32 KiB`.
         //    The GPR post-store MUST run before the FP post-store so `add x16, sp, #hi, lsl #12`
         //    for FP does not clobber `X16` before `X16` is stored!
-        let mut out2 = RewriteOut::new(16, &[], 0xa000, 0x100, alloc);
+        let mut out2 = RewriteOut::new(16, &[], 0xa000, PReg::Sp, 0x100, alloc);
         let wb_op = MOp::Ldr {
             dst: MReg::V(VReg(0)),
             addr: AddrMode::PostIdx { base: MReg::V(VReg(1)), off: 8 },
@@ -8670,7 +8680,7 @@ mod tests {
         // 1. GPR `Spill(0xa000) <-> Spill(0xa008)` swap cycle: `X16` holds the saved value of
         //    slot `0xa000` while slot `0xa000 <- slot 0xa008` executes. It MUST NOT overwrite `X16`
         //    without parking `X16` first!
-        let mut out = RewriteOut::new(32, &[], 0xa000, 0x100, alloc);
+        let mut out = RewriteOut::new(32, &[], 0xa000, PReg::Sp, 0x100, alloc);
         let alloc_loc = [
             AllocLoc::Spill { off: 0xa000, size: MemSize::X64 },
             AllocLoc::Spill { off: 0xa008, size: MemSize::X64 },
@@ -8714,7 +8724,7 @@ mod tests {
 
         // 2. FP `Spill(0xa010) <-> Spill(0xa018)` swap cycle: `V30` holds saved slot `0xa010`, so
         //    the copy `0xa010 <- 0xa018` MUST use `V31` (never overwriting `V30`)!
-        let mut out_fp = RewriteOut::new(32, &[], 0xa000, 0x100, alloc);
+        let mut out_fp = RewriteOut::new(32, &[], 0xa000, PReg::Sp, 0x100, alloc);
         let fp_swap = [
             (MReg::V(VReg(2)), MReg::V(VReg(3))),
             (MReg::V(VReg(3)), MReg::V(VReg(2))),

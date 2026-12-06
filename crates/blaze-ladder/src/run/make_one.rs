@@ -5995,10 +5995,12 @@ fn prepare_witness_trampoline_plan<'f, P: FrontEnd>(
         return Ok(None);
     }
 
-    // Verify each `WitnessRef` parameter's concrete argument is a thin pointee (`Tail::Sized` or
-    // `PNode::Foreign`); unsized DST concrete args stay concrete.
-    let mut active_witness: AVec<'f, bool> = AVec::with_capacity_in(raw_args.len(), fn_alloc);
-    active_witness.resize(raw_args.len(), false);
+    // Verify each witness parameter's concrete argument:
+    // - `WitnessRef`: thin pointee (`Tail::Sized` or `PNode::Foreign`).
+    // - `WitnessByVal`: sized, inhabited (`!shape.uninhabited`), pure Rust ABI (`layout.is_some()`).
+    // Unsized DSTs and uninhabited types (`!`) stay strictly concrete.
+    let mut active_witness: AVec<'f, Option<CanonLevel>> = AVec::with_capacity_in(raw_args.len(), fn_alloc);
+    active_witness.resize(raw_args.len(), None);
     {
         let MakerCore { checked, tables, work, .. } = &mut *core;
         let t = tables.take().ok_or_else(|| tables_gone(tabled))?;
@@ -6019,29 +6021,48 @@ fn prepare_witness_trampoline_plan<'f, P: FrontEnd>(
             let mut layouts: Layouts<Alloc<'f>> = Layouts::new_in(fn_alloc);
             let fn_name = || program.function(i).named();
             for (idx, (&ty, &lvl)) in raw_args.iter().zip(plan.levels.iter()).enumerate() {
-                if lvl != CanonLevel::WitnessRef {
-                    continue;
-                }
-                if let Ok(info) = poly_arg_info(
-                    ty,
-                    CanonLevel::OpaquePtr,
-                    &*program,
-                    &world,
-                    &mut work.ground,
-                    &mut layouts,
-                    fn_alloc,
-                    &fn_name,
-                ) && info.kind == ParamKind::Type
-                    && info.thin_pointee
-                {
-                    active_witness[idx] = true;
+                match lvl {
+                    CanonLevel::WitnessRef => {
+                        if let Ok(info) = poly_arg_info(
+                            ty,
+                            CanonLevel::OpaquePtr,
+                            &*program,
+                            &world,
+                            &mut work.ground,
+                            &mut layouts,
+                            fn_alloc,
+                            &fn_name,
+                        ) && info.kind == ParamKind::Type
+                            && info.thin_pointee
+                        {
+                            active_witness[idx] = Some(CanonLevel::WitnessRef);
+                        }
+                    }
+                    CanonLevel::WitnessByVal => {
+                        if let Ok(info) = poly_arg_info(
+                            ty,
+                            CanonLevel::LayoutOnly,
+                            &*program,
+                            &world,
+                            &mut work.ground,
+                            &mut layouts,
+                            fn_alloc,
+                            &fn_name,
+                        ) && info.kind == ParamKind::Type
+                            && info.thin_pointee
+                            && info.layout.is_some_and(|s| !s.uninhabited)
+                        {
+                            active_witness[idx] = Some(CanonLevel::WitnessByVal);
+                        }
+                    }
+                    _ => {}
                 }
             }
         }
         *tables = Some(Tables { closures: bodies.closures, coroutines: bodies.coroutines, const_at: bodies.const_at });
     }
 
-    if !active_witness.iter().any(|&a| a) {
+    if !active_witness.iter().any(Option::is_some) {
         return Ok(None);
     }
 
@@ -6050,7 +6071,18 @@ fn prepare_witness_trampoline_plan<'f, P: FrontEnd>(
     };
     let mut erased_args: AVec<'f, PTy> = AVec::with_capacity_in(raw_args.len(), fn_alloc);
     for (idx, &ty) in raw_args.iter().enumerate() {
-        erased_args.push(if active_witness[idx] { opaque_thin } else { ty });
+        let erased_ty = match active_witness[idx] {
+            Some(CanonLevel::WitnessRef) => opaque_thin,
+            Some(CanonLevel::WitnessByVal) => {
+                let key = blaze_build::vtable::witness_byval_foreign_key(idx as u32);
+                match core.work.ground.intern(PNode::Foreign(key)) {
+                    Ok(t) => t,
+                    Err(_) => return Ok(None),
+                }
+            }
+            _ => ty,
+        };
+        erased_args.push(erased_ty);
     }
     let Ok(erased_list) = core.work.ground.intern_list(erased_args.as_slice()) else {
         return Ok(None);
@@ -6065,7 +6097,7 @@ fn prepare_witness_trampoline_plan<'f, P: FrontEnd>(
     let mut table_count: usize = 0;
 
     for &b in plan.bounds.iter() {
-        if !active_witness.get(b.param_index as usize).copied().unwrap_or(false) {
+        if active_witness.get(b.param_index as usize).copied().flatten().is_none() {
             continue;
         }
         if table_count >= MAX_WITNESS_BOUNDS {

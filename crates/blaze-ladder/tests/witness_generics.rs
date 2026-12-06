@@ -268,10 +268,46 @@ mod native_harness {
     use blaze_own::{AVec, Vec as OwnVec};
     use blaze_run::SlotId;
 
+    unsafe extern "C" fn test_memcpy(dst: *mut u8, src: *const u8, n: usize) -> *mut u8 {
+        // SAFETY: test harness `Op::Memcpy` binding for non-overlapping dynamic copies.
+        unsafe {
+            core::ptr::copy_nonoverlapping(src, dst, n);
+        }
+        dst
+    }
+
+    unsafe extern "C" fn test_memmove(dst: *mut u8, src: *const u8, n: usize) -> *mut u8 {
+        // SAFETY: test harness `Op::Memmove` binding.
+        unsafe {
+            core::ptr::copy(src, dst, n);
+        }
+        dst
+    }
+
+    unsafe extern "C" fn test_memset(dst: *mut u8, c: i32, n: usize) -> *mut u8 {
+        // SAFETY: test harness `Op::Memset` binding.
+        unsafe {
+            core::ptr::write_bytes(dst, c as u8, n);
+        }
+        dst
+    }
+
+    unsafe extern "C" fn test_unwind_resume(_exc: *mut u8) -> ! {
+        std::process::abort()
+    }
+
     pub(crate) struct EmptyBind;
     impl Bind for EmptyBind {
-        fn address(&mut self, _name: &str, _cname: &core::ffi::CStr) -> Result<u64, BindError> {
-            Err(BindError::NotFound)
+        fn address(&mut self, name: &str, _cname: &core::ffi::CStr) -> Result<u64, BindError> {
+            match name {
+                "memcpy" | "_memcpy" => Ok(test_memcpy as *const () as usize as u64),
+                "memmove" | "_memmove" => Ok(test_memmove as *const () as usize as u64),
+                "memset" | "_memset" => Ok(test_memset as *const () as usize as u64),
+                "_Unwind_Resume" | "__Unwind_Resume" => {
+                    Ok(test_unwind_resume as *const () as usize as u64)
+                }
+                _ => Err(BindError::NotFound),
+            }
         }
     }
 
@@ -340,6 +376,8 @@ mod native_harness {
             seq += 1;
         }
         Down::Declare { pairs: WireList::of(&decls) }.encode(seq, &mut wire).expect("declare");
+        seq += 1;
+        Down::Personality { slot: Slot(0) }.encode(seq, &mut wire).expect("personality");
         seq += 1;
 
         // Collect all unique VtableDatums carried by every entry and place them via `Down::Data`
@@ -800,8 +838,9 @@ pub fn main() -> u64 {
 }
 
 /// Test 3 (Soundness Negative Controls + `&mut T` / Multi-Trait Witness + Rule 21 Domain & Invalidation):
-/// - Reflection (`type_name::<T>()`) stays `Concrete` (0 witness bodies!).
-/// - By-value `fn<T: Measurable>(x: T)` stays `Concrete` (reserved for Phase 3 `Op::DynAlloca`).
+/// - Reflection (`type_name::<T>()`, `type_id::<T>()`) and compound-embedded `(T, u64)` stay
+///   `Concrete` (0 witness bodies!).
+/// - Phase 3 by-value `fn<T: Measurable>(x: T)` shares 1× witness body (`WitnessByVal`).
 /// - `&mut T` and multi-trait `T: Measurable + Bonus` share 1× witness bodies and run natively.
 /// - `WITNESS_FN_DOMAIN` produces distinct symbols from monomorphic symbols; editing `score` to
 ///   add reflection invalidates cached trampolines via `ReadKind::PolyBodyText`.
@@ -853,6 +892,11 @@ fn type_id_measure<T: Measurable>(x: &T) -> u64 {
 }
 
 #[inline(never)]
+fn compound_embed_measure<T: Measurable>(pair: (T, u64)) -> u64 {
+    pair.0.measure() + pair.1
+}
+
+#[inline(never)]
 fn by_val_measure<T: Measurable>(x: T) -> u64 {
     x.measure()
 }
@@ -865,6 +909,8 @@ pub fn main() -> u64 {
         + reflect_measure(&b)
         + type_id_measure(&a)
         + type_id_measure(&b)
+        + compound_embed_measure((A(3), 100))
+        + compound_embed_measure((B(4), 200))
         + by_val_measure(A(30))
         + by_val_measure(B(40))
 }
@@ -874,6 +920,7 @@ pub fn main() -> u64 {
     let ids_neg = ids_of(&f_neg);
     let reflect_key = fn_named(&f_neg, "reflect_measure");
     let type_id_key = fn_named(&f_neg, "type_id_measure");
+    let compound_key = fn_named(&f_neg, "compound_embed_measure");
     let by_val_key = fn_named(&f_neg, "by_val_measure");
     let b = builder_fast();
     let mut store = MemoryStore::new_in(alloc());
@@ -882,14 +929,16 @@ pub fn main() -> u64 {
         .expect("negative controls must compile cleanly");
 
     assert_eq!(
-        maker.poly_stats().unique_witness_bodies, 0,
-        "reflection (type_name / TypeId::of) and by-value T MUST NOT be routed to Phase 2 ref-witness"
+        maker.poly_stats().unique_witness_bodies, 1,
+        "ONLY by_val_measure (Phase 3 WitnessByVal) should share 1 witness body; reflection and compound-embedded T MUST stay Concrete"
     );
     assert_eq!(walk_has_witness_body_for(&walk_neg, reflect_key), 0);
     assert_eq!(walk_has_witness_body_for(&walk_neg, type_id_key), 0);
-    assert_eq!(walk_has_witness_body_for(&walk_neg, by_val_key), 0);
+    assert_eq!(walk_has_witness_body_for(&walk_neg, compound_key), 0);
+    assert_eq!(walk_has_witness_body_for(&walk_neg, by_val_key), 1);
     assert_eq!(walk_concrete_rows_for(&walk_neg, reflect_key).len(), 2);
     assert_eq!(walk_concrete_rows_for(&walk_neg, type_id_key).len(), 2);
+    assert_eq!(walk_concrete_rows_for(&walk_neg, compound_key).len(), 2);
     assert_eq!(walk_concrete_rows_for(&walk_neg, by_val_key).len(), 2);
 
     const SRC_POS: &str = r#"#![feature(no_core, lang_items)]
@@ -1091,4 +1140,405 @@ pub fn main() -> u64 {
         "adding type_name::<T>() must invalidate cached witness trampolines via ReadKind::PolyBodyText"
     );
     assert_eq!(walk_concrete_rows_for(&walk_v2, score_v2).len(), 2);
+}
+
+/// Phase 3 Test 2 (Rule 23 Causal + Native ARM64 By-Value Witness Generics + Exact Drop Counts):
+/// By-value generic `fn swap_and_score<T: Measurable>(mut a: T, mut b: T) -> u64` called cold with
+/// **4 different-sized concrete types** (`ZST`, `u8`, `[u64; 3]`, `DropTracker` with custom `Drop`)
+/// compiles **1×** witness body (`unique_witness_bodies == 1`, NOT 4!) + 4 cold trampolines,
+/// executes natively on Apple Silicon ARM64 returning exact swapped scores AND exact Rust `Drop`
+/// counts (`drops == 2`: zero double-drop on moved-out `tmp`, zero leaked drops, null `drop_in_place`
+/// skipped for `!needs_drop` types, zero memcpy/alloca for ZST!).
+#[test]
+fn phase3_by_value_four_sizes_and_drop_share_one_witness_body_natively() {
+    const SRC: &str = r#"#![feature(no_core, lang_items)]
+#![no_core]
+#![no_main]
+
+#[lang = "sized"]
+trait Sized {}
+
+#[lang = "copy"]
+trait Copy {}
+
+#[lang = "drop"]
+trait Drop {
+    fn drop(&mut self);
+}
+
+#[lang = "drop_in_place"]
+pub unsafe fn drop_in_place<T: ?Sized>(_: *mut T) {}
+
+trait Measurable {
+    fn measure(&self) -> u64;
+}
+
+struct Zst;
+
+impl Measurable for Zst {
+    fn measure(&self) -> u64 { 7 }
+}
+
+impl Measurable for u8 {
+    fn measure(&self) -> u64 { (*self as u64) + 1 }
+}
+
+impl Measurable for [u64; 3] {
+    fn measure(&self) -> u64 {
+        let [x, y, z] = *self;
+        x + y * 2 + z * 3
+    }
+}
+
+struct DropTracker {
+    val: u64,
+    drops: *mut u64,
+}
+
+impl Drop for DropTracker {
+    fn drop(&mut self) {
+        unsafe {
+            *self.drops = *self.drops + 1;
+        }
+    }
+}
+
+impl Measurable for DropTracker {
+    fn measure(&self) -> u64 { self.val + 100 }
+}
+
+#[inline(never)]
+fn swap_and_score<T: Measurable>(mut a: T, mut b: T) -> u64 {
+    let tmp = a;
+    a = b;
+    b = tmp;
+    a.measure() + b.measure() * 10
+}
+
+#[no_mangle]
+pub fn main() -> u64 {
+    let mut drop_count: u64 = 0;
+    // ZST: a'=Zst(7), b'=Zst(7) -> 7 + 70 = 77
+    let s_zst = swap_and_score(Zst, Zst);
+    // u8: a=3 -> b'=3 (measure=4), b=5 -> a'=5 (measure=6) -> 6 + 4*10 = 46
+    let s_u8 = swap_and_score(3u8, 5u8);
+    // [u64; 3]: a=[1,2,3] (measure=1+4+9=14) -> b', b=[4,5,6] (measure=4+10+18=32) -> a'
+    // -> 32 + 14*10 = 172
+    let s_arr = swap_and_score([1u64, 2, 3], [4u64, 5, 6]);
+    // DropTracker: a=10 (measure=110) -> b', b=20 (measure=120) -> a'
+    // -> 120 + 110*10 = 1220, AND drop_count MUST be exactly 2!
+    let dp = &mut drop_count as *mut u64;
+    let s_drop = swap_and_score(
+        DropTracker { val: 10, drops: dp },
+        DropTracker { val: 20, drops: dp },
+    );
+    // Encode `(s_zst + s_u8 + s_arr + s_drop) + drop_count * 1_000_000` so both exact score
+    // and exact Drop count are verified atomically on hardware!
+    (s_zst + s_u8 + s_arr + s_drop) + drop_count * 1_000_000
+}
+"#;
+
+    let f = fixture(SRC);
+    let ids = ids_of(&f);
+    let swap_key = fn_named(&f, "swap_and_score");
+    let b = builder_fast();
+    let mut store = MemoryStore::new_in(alloc());
+    let mut maker = Maker::new(reader(&f), Some(ids.entry), &b, alloc());
+    let (walk, _counts): (Walk<'_>, Counts) =
+        walk_records(ids.entry, &ids, &mut store, &b, &producer(), &mut maker, alloc())
+            .expect("walk_records must compile Phase 3 by-value witness generics");
+
+    let stats = maker.poly_stats();
+    assert_eq!(
+        stats.unique_witness_bodies, 1,
+        "4 different-sized by-value concrete types (Zst, u8, [u64; 3], DropTracker) MUST share exactly 1 compiled witness body, got {stats:?}"
+    );
+    assert_eq!(
+        stats.witness_trampolines, 4,
+        "4 cold by-value concrete callers MUST emit 4 cold witness trampolines, got {stats:?}"
+    );
+    assert_eq!(
+        walk_has_witness_body_for(&walk, swap_key),
+        1,
+        "Walk must contain exactly 1 WITNESS_BODY_ITEM row for `swap_and_score`"
+    );
+    assert_eq!(
+        walk_concrete_rows_for(&walk, swap_key).len(),
+        4,
+        "Walk must declare 4 concrete trampoline slots for `swap_and_score`"
+    );
+
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    {
+        use blaze_launch_rt::run_mode::Memory as _;
+        let placed = native_harness::place_walk_natively(&walk, &store, false);
+        let entry_thunk = placed.mem.thunk(blaze_run::SlotId(0));
+        // SAFETY: `main` is `fn() -> u64` placed in `NativeMemory` on Apple Silicon ARM64.
+        let main_fn: extern "C" fn() -> u64 = unsafe { core::mem::transmute(entry_thunk as usize) };
+        let got = main_fn();
+        let expected_score: u64 = 77 + 46 + 172 + 1220; // = 1515
+        let expected_drops: u64 = 2;
+        assert_eq!(
+            got % 1_000_000,
+            expected_score,
+            "native ARM64 by-value witness swap_and_score score mismatch (raw={got})"
+        );
+        assert_eq!(
+            got / 1_000_000,
+            expected_drops,
+            "native ARM64 DropTracker drop count mismatch: expected exactly 2 drops (no double-drop, no leak), got {}",
+            got / 1_000_000
+        );
+    }
+}
+
+/// Phase 3 Test 3 (Rule 23 Causal + Native ARM64 Hot JIT Tier-Up + Proactive `BPG1` PGO for By-Value Generics):
+/// Calls by-value `swap_and_score::<u8>` hot (`>= 64` times — 100 calls) natively through `RunMode`
+/// + `ObserveKind::Count` + `NativeMemory`, while `swap_and_score::<[u64; 3]>` and
+/// `swap_and_score::<DropTracker>` stay cold:
+/// - Asserts `drain_hot_counters()` fires `TierUpUp::Request` for hot `swap_and_score::<u8>` only.
+/// - Specializes `swap_and_score::<u8>` into true monomorphic `EmitProfile::Opt` LIR with ZERO
+///   `WITNESS_BODY_ITEM`, ZERO `Op::CallIndirect`, ZERO `Op::DynAlloca`.
+/// - Promotes via `RunMode::promote()`: asserts `promoted_count() >= 1`, `TierState::Opt` for hot
+///   `u8`, `TierState::Cold` for cold types, and exact native execution results + Drop counts!
+/// - Proves proactive `BPG1` PGO specialization on cold `swap_and_score::<DropTracker>` too.
+#[test]
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+fn phase3_by_value_hot_jit_tier_up_and_bpg1_pgo_specialize_monomorphic_opt_natively() {
+    use blaze_launch::Slot;
+    use blaze_launch::wire::tier_up::TIER_UP_CALL_THRESHOLD;
+    use blaze_launch_rt::run_mode::{Memory as _, TierState};
+    use blaze_lir::Op;
+
+    const SRC: &str = r#"#![feature(no_core, lang_items)]
+#![no_core]
+#![no_main]
+
+#[lang = "sized"]
+trait Sized {}
+
+#[lang = "copy"]
+trait Copy {}
+
+#[lang = "drop"]
+trait Drop {
+    fn drop(&mut self);
+}
+
+#[lang = "drop_in_place"]
+pub unsafe fn drop_in_place<T: ?Sized>(_: *mut T) {}
+
+trait Measurable {
+    fn measure(&self) -> u64;
+}
+
+impl Measurable for u8 {
+    fn measure(&self) -> u64 { (*self as u64) + 1 }
+}
+
+impl Measurable for [u64; 3] {
+    fn measure(&self) -> u64 {
+        let [x, y, z] = *self;
+        x + y * 2 + z * 3
+    }
+}
+
+#[repr(C)]
+struct DropTracker {
+    val: u64,
+    drops: *mut u64,
+}
+
+impl Drop for DropTracker {
+    fn drop(&mut self) {
+        unsafe {
+            *self.drops = *self.drops + 1;
+        }
+    }
+}
+
+impl Measurable for DropTracker {
+    fn measure(&self) -> u64 { self.val + 100 }
+}
+
+#[inline(never)]
+fn swap_and_score<T: Measurable>(mut a: T, mut b: T) -> u64 {
+    let tmp = a;
+    a = b;
+    b = tmp;
+    a.measure() + b.measure() * 10
+}
+
+#[no_mangle]
+pub fn main() -> u64 {
+    let mut drops: u64 = 0;
+    let dp = &mut drops as *mut u64;
+    swap_and_score(2u8, 4u8)
+        + swap_and_score([1u64, 2, 3], [4u64, 5, 6])
+        + swap_and_score(DropTracker { val: 7, drops: dp }, DropTracker { val: 9, drops: dp })
+        + drops
+}
+"#;
+
+    let f = fixture(SRC);
+    let ids = ids_of(&f);
+    let swap_key = fn_named(&f, "swap_and_score");
+    let b = builder_fast();
+    let mut store = MemoryStore::new_in(alloc());
+    let mut maker_t0 = Maker::new(reader(&f), Some(ids.entry), &b, alloc());
+    let (walk, _counts) = walk_records(ids.entry, &ids, &mut store, &b, &producer(), &mut maker_t0, alloc())
+        .expect("Phase 3 Tier-0 by-value witness walk");
+    assert_eq!(maker_t0.poly_stats().unique_witness_bodies, 1);
+    assert_eq!(maker_t0.poly_stats().witness_trampolines, 3);
+
+    let witness_row = (0..walk.len())
+        .find(|&r| {
+            let name = walk.name(r);
+            name.len() >= 16 && ItemKey(u128::from_le_bytes(name[..16].try_into().unwrap())) == blaze_build::WITNESS_BODY_ITEM
+        })
+        .expect("witness body row");
+    let witness_sym = walk.symbol(witness_row);
+
+    let mut placed = native_harness::place_walk_natively(&walk, &store, true);
+
+    // Identify concrete trampoline rows (`u8`, `[u64; 3]`, `DropTracker`) by inspecting each row's
+    // encoded canonical name bytes (or via concrete type layout: u8 takes `(u8, u8)`, others take
+    // `(ptr, ptr)`). Locate the `u8` row by checking `PNode::Uint(U8)` tag via a dedicated wrapper,
+    // or simpler: identify by inspecting `walk.name(row)` against the entry's built LIR signature!
+    let concrete_rows = walk_concrete_rows_for(&walk, swap_key);
+    assert_eq!(concrete_rows.len(), 3);
+
+    // Build concrete LIR signatures via `Maker::build_lir_with_reach_in` or inspect encoded `CodeRecord`
+    // / trampoline signatures to distinguish `u8` (2 scalar args), `[u64; 3]` (2 ptr args), and `DropTracker`.
+    #[repr(C)]
+    struct HostDropTracker {
+        val: u64,
+        drops: *mut u64,
+    }
+
+    let shared_alloc = blaze_own::testing::heap().shared();
+    let mut maker_t1: Maker<'_, FixtureGrant, _> = Maker::of_start(
+        reader(&f),
+        Some(ids.entry),
+        MakerStart::ByRule,
+        SecondCheck,
+        &b,
+        None,
+        alloc(),
+    );
+
+    let mut row_u8 = None;
+    let mut row_arr = None;
+    let mut row_drop = None;
+    for &row in &concrete_rows {
+        let built = maker_t1
+            .build_lir_with_reach_in(&FixtureGrant, swap_key, walk.name(row), None, shared_alloc)
+            .expect("inspect concrete signature");
+        let sig = built.func.view().sig(blaze_lir::func::SigId(built.func.view().head.sig));
+        if sig.params.len() == 2 && sig.params[0].ty == blaze_lir::Ty::I8.0 {
+            row_u8 = Some((row, built));
+        } else {
+            // Probe whether this `(ptr, ptr) -> u64` row is `DropTracker` (increments drop count)
+            // or `[u64; 3]` (does not touch `drops` pointer).
+            let slot = placed.sym_to_slot[&walk.symbol(row).0];
+            let thunk = placed.mem.thunk(slot);
+            let mut drops: u64 = 0;
+            let mut a = HostDropTracker { val: 10, drops: &mut drops as *mut u64 };
+            let mut bb = HostDropTracker { val: 20, drops: &mut drops as *mut u64 };
+            // SAFETY: `[u64; 3]` and `DropTracker` both have 2-pointer Rust ABI `(*mut T, *mut T) -> u64`.
+            // Note: `[u64; 3]` reads 3 u64s (24B), so pass 3-u64-backed structs for safe probing!
+            #[repr(C)]
+            struct ProbeBuf([u64; 3]);
+            let mut pa = ProbeBuf([10, &mut drops as *mut u64 as u64, 3]);
+            let mut pb = ProbeBuf([20, &mut drops as *mut u64 as u64, 6]);
+            let _ = (&mut a, &mut bb);
+            let f_ptr: extern "C" fn(*mut ProbeBuf, *mut ProbeBuf) -> u64 =
+                unsafe { core::mem::transmute(thunk as usize) };
+            let _ = f_ptr(&mut pa as *mut ProbeBuf, &mut pb as *mut ProbeBuf);
+            if drops == 2 {
+                row_drop = Some((row, built));
+            } else {
+                row_arr = Some((row, built));
+            }
+        }
+    }
+
+    let (row_u8, built_u8) = row_u8.expect("row u8");
+    let (row_arr, _built_arr) = row_arr.expect("row [u64; 3]");
+    let (row_drop, built_drop) = row_drop.expect("row DropTracker");
+    let slot_u8 = placed.sym_to_slot[&walk.symbol(row_u8).0];
+    let slot_arr = placed.sym_to_slot[&walk.symbol(row_arr).0];
+    let slot_drop = placed.sym_to_slot[&walk.symbol(row_drop).0];
+
+    let fn_u8: extern "C" fn(u8, u8) -> u64 =
+        unsafe { core::mem::transmute(placed.mem.thunk(slot_u8) as usize) };
+    let fn_arr: extern "C" fn(*mut [u64; 3], *mut [u64; 3]) -> u64 =
+        unsafe { core::mem::transmute(placed.mem.thunk(slot_arr) as usize) };
+    let fn_drop: extern "C" fn(*mut HostDropTracker, *mut HostDropTracker) -> u64 =
+        unsafe { core::mem::transmute(placed.mem.thunk(slot_drop) as usize) };
+
+    // Call `swap_and_score::<u8>` hot (>= 64 calls: 100 calls) on its cold trampoline!
+    assert!(100 >= TIER_UP_CALL_THRESHOLD);
+    for i in 0..100u8 {
+        let a = i;
+        let bv = i.wrapping_add(3);
+        let want = (u64::from(bv) + 1) + (u64::from(a) + 1) * 10;
+        assert_eq!(fn_u8(a, bv), want, "cold trampoline swap_and_score::<u8>({a}, {bv}) mismatch");
+    }
+
+    let queued = placed.mode.poll_hot_counters(&mut placed.mem).expect("poll_hot_counters");
+    assert!(queued >= 1, "hot swap_and_score::<u8> must cross TIER_UP_CALL_THRESHOLD");
+    let reqs = native_harness::drain_tier_up_requests(&mut placed.mode);
+    assert!(
+        reqs.iter().any(|&(s, sym)| s == Slot(slot_u8.0) && sym == walk.symbol(row_u8).0),
+        "TierUpUp::Request must fire for hot swap_and_score::<u8>, got {reqs:?}"
+    );
+    assert!(
+        !reqs.iter().any(|&(s, _)| s == Slot(slot_arr.0)),
+        "cold swap_and_score::<[u64; 3]> must NOT trigger TierUpUp::Request"
+    );
+    assert_eq!(placed.mode.tier_state(slot_u8), TierState::Queued);
+    assert_eq!(placed.mode.tier_state(slot_arr), TierState::Cold);
+
+    // Assert Tier-1 monomorphic LIR for `swap_and_score::<u8>` has ZERO witness body, ZERO
+    // indirect calls, AND ZERO `Op::DynAlloca`!
+    assert!(
+        !built_u8.funcs.iter().any(|c| matches!(c, BuiltCallee::Symbol(s) if *s == witness_sym)),
+        "Tier-1 specialized swap_and_score::<u8> MUST NOT call 1× witness body"
+    );
+    assert!(
+        !built_u8
+            .func
+            .view()
+            .ops
+            .iter()
+            .any(|&op| op == Op::CallIndirect as u8 || op == Op::DynAlloca as u8),
+        "Tier-1 specialized swap_and_score::<u8> MUST devirtualize indirect call and eliminate Op::DynAlloca"
+    );
+
+    let opt_bytes_u8 = native_harness::compile_specialized_opt_record(&built_u8);
+    native_harness::promote_slot(&mut placed, Slot(slot_u8.0), walk.symbol(row_u8).0, opt_bytes_u8, 950);
+
+    let promoted = placed.mode.promoted_count();
+    assert!(promoted >= 1, "expected promoted_count() >= 1, got {promoted}");
+    assert_eq!(placed.mode.tier_state(slot_u8), TierState::Opt, "hot u8 must be promoted to Opt");
+    assert_eq!(placed.mode.tier_state(slot_arr), TierState::Cold, "cold [u64; 3] must stay on trampoline");
+
+    // Verify promoted `swap_and_score::<u8>` and cold `swap_and_score::<[u64; 3]>` natively!
+    assert_eq!(fn_u8(10, 25), (25 + 1) + (10 + 1) * 10);
+    let mut arr_a = [1u64, 2, 3];
+    let mut arr_b = [4u64, 5, 6];
+    assert_eq!(fn_arr(&mut arr_a, &mut arr_b), 32 + 14 * 10);
+
+    // Proactive `BPG1` PGO promotion directly on cold `swap_and_score::<DropTracker>`:
+    assert_eq!(placed.mode.tier_state(slot_drop), TierState::Cold);
+    let opt_bytes_drop = native_harness::compile_specialized_opt_record(&built_drop);
+    native_harness::promote_slot(&mut placed, Slot(slot_drop.0), walk.symbol(row_drop).0, opt_bytes_drop, 951);
+    assert_eq!(placed.mode.promoted_count(), promoted + 1);
+    assert_eq!(placed.mode.tier_state(slot_drop), TierState::Opt);
+    let mut drops_after: u64 = 0;
+    let mut d1 = HostDropTracker { val: 30, drops: &mut drops_after as *mut u64 };
+    let mut d2 = HostDropTracker { val: 40, drops: &mut drops_after as *mut u64 };
+    assert_eq!(fn_drop(&mut d1, &mut d2), (40 + 100) + (30 + 100) * 10);
+    assert_eq!(drops_after, 2, "promoted monomorphic DropTracker must invoke Drop exactly twice");
 }

@@ -307,3 +307,82 @@ fn pointers_into_one_slot_compare_by_offset() {
     let outcome = run_in(f.view(), &[], FUEL, TestHeap).expect("the evaluator runs it");
     assert_eq!(outcome, Outcome::<TestHeap>::Returned(vals![Val::Int(1), Val::Int(0)]));
 }
+
+#[test]
+fn dyn_alloca_stack_save_restore_and_zst_reference_eval() {
+    // Allocate ZST (size=0), 8B, 64B, over-aligned (align=64), and multi-page (8192B),
+    // verify verify_in + text round-trip + store/load/memcpy + StackSave/StackRestore.
+    let mut b = start(&[Ty::I64, Ty::I64], &[Ty::I64]);
+    let size = b.param(Ty::I64);
+    let align = b.param(Ty::I64);
+    let saved = b.stack_save();
+    let p = b.dyn_alloca(size, align);
+    let zero = b.iconst(Ty::I64, 0);
+    let is_zst = b.icmp(IntCond::Eq, size, zero);
+    let zst_blk = b.create_block(crate::BlockKind::Normal);
+    let rw_blk = b.create_block(crate::BlockKind::Normal);
+    let done_blk = b.create_block(crate::BlockKind::Normal);
+    b.br(Flags::NONE, is_zst, (zst_blk, &[]), (rw_blk, &[]));
+
+    b.begin(zst_blk);
+    let null = b.null();
+    let non_null = b.icmp(IntCond::Ne, p, null);
+    let zst_val = b.convert(Op::Zext, Flags::NONE, Ty::I64, non_null);
+    b.jump((done_blk, &[zst_val]));
+
+    b.begin(rw_blk);
+    let k1 = b.iconst(Ty::I64, 0x1122_3344_5566_7788u64 as u128);
+    let k2 = b.iconst(Ty::I64, 0x0102_0304_0506_0708u64 as u128);
+    b.store(Flags::NONE, k1, p, 0, MemAttrs::aligned(3));
+    let eight = b.iconst(Ty::I64, 8);
+    let last_off = b.binary(Op::Sub, Flags::NONE, size, eight);
+    let p_last = b.ptr_add(Flags::NONE, p, last_off);
+    b.store(Flags::NONE, k2, p_last, 0, MemAttrs::aligned(3));
+    let v1 = b.load(Ty::I64, Flags::NONE, p, 0, MemAttrs::aligned(3));
+    let v2 = b.load(Ty::I64, Flags::NONE, p_last, 0, MemAttrs::aligned(3));
+    let sum = b.binary(Op::Add, Flags::NONE, v1, v2);
+    b.jump((done_blk, &[sum]));
+
+    b.begin(done_blk);
+    let res = b.param(Ty::I64);
+    b.stack_restore(saved);
+    b.ret(&[res]);
+
+    let f = b.finish_checked().expect("dyn_alloca LIR builds");
+    let verified = crate::verify::verify_in(f.view(), TestHeap).expect("dyn_alloca LIR verifies");
+    let printed = crate::print(verified.view());
+    let parsed = crate::parse(&printed).expect("dyn_alloca text parses");
+    crate::verify::verify_in(parsed.view(), TestHeap).expect("parsed dyn_alloca verifies");
+
+    // ZST (size = 0, align = 1 and align = 64): returns non-null (1).
+    for align_v in [1u128, 8, 64] {
+        let out = run_in(f.view(), &[Val::Int(0), Val::Int(align_v)], FUEL, TestHeap).expect("eval zst");
+        assert_eq!(out, Outcome::<TestHeap>::Returned(vals![Val::Int(1)]));
+    }
+    // 8B (last_off == 0, overwrites with k2 -> 2*k2), 64B, align=64, 8192B (k1 + k2).
+    let k1: u64 = 0x1122_3344_5566_7788;
+    let k2: u64 = 0x0102_0304_0506_0708;
+    let out8 = run_in(f.view(), &[Val::Int(8), Val::Int(8)], FUEL, TestHeap).expect("eval 8B");
+    assert_eq!(out8, Outcome::<TestHeap>::Returned(vals![Val::Int(u128::from(k2.wrapping_add(k2)))]));
+    for (sz, al) in [(64u128, 8u128), (64, 64), (8192, 16), (8192, 64)] {
+        let out = run_in(f.view(), &[Val::Int(sz), Val::Int(al)], FUEL, TestHeap).expect("eval dyn");
+        assert_eq!(out, Outcome::<TestHeap>::Returned(vals![Val::Int(u128::from(k1.wrapping_add(k2)))]));
+    }
+}
+
+#[test]
+fn dyn_alloca_use_after_stack_restore_is_ub() {
+    let mut b = start(&[], &[Ty::I64]);
+    let saved = b.stack_save();
+    let sz = b.iconst(Ty::I64, 16);
+    let al = b.iconst(Ty::I64, 8);
+    let p = b.dyn_alloca(sz, al);
+    let v = b.iconst(Ty::I64, 42);
+    b.store(Flags::NONE, v, p, 0, MemAttrs::aligned(3));
+    b.stack_restore(saved);
+    let stale = b.load(Ty::I64, Flags::NONE, p, 0, MemAttrs::aligned(3));
+    b.ret(&[stale]);
+    let f = b.finish_checked().expect("f builds");
+    let out = run_in(f.view(), &[], FUEL, TestHeap).expect("eval runs");
+    assert!(matches!(out, Outcome::Undefined { .. }), "load after stack_restore must be UB, got {out:?}");
+}

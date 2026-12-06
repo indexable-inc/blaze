@@ -652,7 +652,10 @@ fn op_may_write_mem(view: &View<'_>, inst: usize, is_pure_callee: &impl Fn(u32) 
         | Op::TargetIntrinsic
         | Op::Suspend
         | Op::SlotLive
-        | Op::SlotDead => true,
+        | Op::SlotDead
+        | Op::DynAlloca
+        | Op::StackSave
+        | Op::StackRestore => true,
         Op::Load => crate::Flags(at_u8(view.flags, inst)).contains(crate::Flags::VOLATILE),
         Op::Call => {
             let at = to_idx(at_u32(view.data, inst));
@@ -703,6 +706,9 @@ fn op_may_trap_or_diverge(op: Op) -> bool {
             | Op::AsmBr
             | Op::TargetIntrinsic
             | Op::Suspend
+            | Op::DynAlloca
+            | Op::StackSave
+            | Op::StackRestore
             | Op::Assume
             | Op::Trap
             | Op::Unreachable

@@ -3783,7 +3783,13 @@ fn eliminate_self_tail_calls_if_any<A: Allocator + Copy>(
     let mut has_slot_dead: OwnVec<bool, A> = OwnVec::from_elem_in(false, view.slots.len(), alloc);
     for inst in 0..len {
         match view.op(inst) {
-            Op::Suspend | Op::FrameAddress | Op::ReturnAddress | Op::StackPointer => return Ok(None),
+            Op::Suspend
+            | Op::FrameAddress
+            | Op::ReturnAddress
+            | Op::StackPointer
+            | Op::DynAlloca
+            | Op::StackSave
+            | Op::StackRestore => return Ok(None),
             Op::SlotDead => set_at(&mut has_slot_dead, to_idx(at(view.data, inst, 0)), true),
             _ => {}
         }
