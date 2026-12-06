@@ -129,6 +129,9 @@ export type SoundFrame = {
  * `drip`: a drop into the puddle. Some are heard as nothing at all (`yawn`, `shake`, `poke-robot`, `relay`): no
  * synthesized voice for them passed as real.
  */
+/** The page's menu, in the scene's world (`HeroSound.ui`): a choice taken, the cursor moved. */
+export type UiKind = 'select' | 'tick';
+
 export type SoundKind =
 	| 'step-stone'
 	| 'step-grass'
@@ -199,6 +202,13 @@ export type HeroSound = {
 	frame(s: SoundFrame): void;
 	/** An instant at a place; a key's extras (which hand, how far ahead it lands) in `key`. */
 	event(kind: SoundKind, x: number, depth: number, strength: number, to?: number, key?: KeyCue): void;
+	/**
+	 * The page's menu (client/home.ts, through ear.ts): `select`, a choice taken, a relay pulling in with a soft rush of
+	 * air under the page's glide that dies away as it lands (`glide` seconds; none for 0); `tick`, the cursor moved,
+	 * smaller and quieter. Each time a different variant at a slightly different level and rate. Into the limiter beside
+	 * the scene, so the level, presence, the speaker button and the hidden tab hold it as they hold the scene.
+	 */
+	ui(kind: UiKind, glide?: number): void;
 	/** What is sounding (for `?hero-sound-debug` and the render script). */
 	debug(): SoundDebug;
 	/** Stops everything and closes a context it made. */
@@ -219,6 +229,10 @@ const MASTER = 0.48;
 const KEYS_LEVEL = 0.07;
 /** How far ahead of the audio clock frame-driven events are scheduled, seconds. */
 const LEAD = 0.012;
+/** The page's menu (`ui`), peaks before the master's level: the choice's relay, the cursor's tick, the air under the glide. */
+const UI_SELECT = 0.16;
+const UI_TICK = 0.045;
+const UI_AIR = 0.035;
 /** Seconds: the first start's fade in; the speaker button out and in; the tab hidden and back; presence's smoothing. */
 const START_IN = 1.5;
 const MUTE_OUT = 0.4;
@@ -518,6 +532,54 @@ function fadeOut(x: Float32Array, sr: number): Float32Array {
 	const n = Math.min(x.length, Math.round(0.003 * sr));
 	for (let i = 0; i < n; i++) x[x.length - 1 - i] *= i / n;
 	return x;
+}
+
+/**
+ * A relay pulling in, for the page's menu (`HeroSound.ui`), peak 1. `select`, a choice taken: a faint tick as the
+ * armature leaves its stop; 6 to 9 ms later it seats on the core, a hard short contact (the frame's and the contact
+ * spring's bright modes, gone in a few milliseconds) with the contacts' bounce (three more touches, each weaker, within
+ * 4 ms) over a dull knock of the housing (a low mode, 20 ms); then 35 to 55 ms on, the spring settles with a small
+ * second tick. `tick`, the cursor moving: one small dry contact, no housing. Warmed by a gentle low-pass and the peaks
+ * rounded (tanh), a little analog. Every number varies a few per cent with `r`, so each variant is its own.
+ */
+function relayOf(sr: number, r: Rand, kind: UiKind): Float32Array<ArrayBuffer> {
+	const v = () => 0.9 + 0.2 * r();
+	const out = new Float32Array(Math.round((kind === 'select' ? 0.2 : 0.04) * sr));
+	/** One part of the sound, made alone and put in at its own peak, so the balance is set here and not by the modes' gains. */
+	const part = (fill: (x: Float32Array) => void, peak: number) => {
+		const x = new Float32Array(out.length);
+		fill(x);
+		let m = 0;
+		for (const s of x) m = Math.max(m, Math.abs(s));
+		if (m > 0) for (let i = 0; i < x.length; i++) out[i] += (x[i] / m) * peak;
+	};
+	if (kind === 'tick') {
+		part((x) => collide(x, 0, sr, [{ f: 2600 * v(), tau: 0.0018, a: 1 }, { f: 4300 * v(), tau: 0.0012, a: 0.6 }, { f: 900 * v(), tau: 0.0025, a: 0.4 }], 0.0003, 0.3, r, 1), 0.8);
+		part((x) => grit(x, 0, sr, 0.0004, 1800, 8000, 1, r), 0.35);
+	} else {
+		const seat = Math.round((0.006 + 0.003 * r()) * sr);
+		const latch = seat + Math.round((0.035 + 0.02 * r()) * sr);
+		const bounce: [number, number][] = [
+			[0, 1],
+			[0.0011 * v(), 0.45],
+			[0.0025 * v(), 0.2],
+			[0.004 * v(), 0.07],
+		];
+		part((x) => grit(x, 0, sr, 0.0005, 2000, 7000, 1, r), 0.12);
+		part((x) => collide(x, seat, sr, [{ f: 1900 * v(), tau: 0.005, a: 1 }, { f: 3300 * v(), tau: 0.0035, a: 0.7 }, { f: 5200 * v(), tau: 0.002, a: 0.4 }], 0.00035, 0.35, r, 1, bounce), 0.75);
+		part((x) => collide(x, seat, sr, [{ f: 150 * v(), tau: 0.02, a: 1 }, { f: 430 * v(), tau: 0.009, a: 0.5 }], 0.0012, 0.2, r, 1), 0.55);
+		part((x) => grit(x, seat, sr, 0.0012, 1500, 9000, 1, r), 0.3);
+		part((x) => collide(x, latch, sr, [{ f: 2400 * v(), tau: 0.003, a: 1 }, { f: 4100 * v(), tau: 0.002, a: 0.6 }], 0.0003, 0.3, r, 1), 0.18);
+	}
+	biquad(out, 'lp', kind === 'select' ? 6500 : 8000, 0.6, sr);
+	let m = 0;
+	for (let i = 0; i < out.length; i++) {
+		out[i] = Math.tanh(1.8 * out[i]);
+		m = Math.max(m, Math.abs(out[i]));
+	}
+	if (m > 0) for (let i = 0; i < out.length; i++) out[i] /= m;
+	fadeOut(out, sr);
+	return out;
 }
 
 /** A key's sounds: presses (soft and hard) and releases, variants of each. */
@@ -897,6 +959,9 @@ export function createHeroSound(o: SoundOpts = {}): HeroSound {
 	const hideG = ctx.createGain();
 	glue.connect(limit).connect(level).connect(presLp).connect(split);
 	merge.connect(presG).connect(muteG).connect(hideG).connect(ctx.destination);
+	// The page's menu (`ui`) joins at the limiter: past the glue, which a click would pump.
+	const uiIn = ctx.createGain();
+	uiIn.connect(limit);
 	/** The reader's presence: its target, the two smoothing stages (`p` is what is heard), and when it last moved. */
 	const pres = { target: 1, mid: 1, p: 1, at: 0, near: true, zeroSince: Number.NaN };
 	const presNow = () => {
@@ -1572,6 +1637,75 @@ export function createHeroSound(o: SoundOpts = {}): HeroSound {
 		}
 	}
 
+	// The page's menu: its own random stream (the scene's stays as it would be without it) and four variants of each
+	// sound, made the first time one is wanted.
+	const uiRand = mulberry32(((o.seed ?? 0x5eed) ^ 0x7e1a) >>> 0);
+	const uiSpread = () => uiRand() + uiRand() - 1;
+	let uiSet: Record<UiKind, AudioBuffer[]> | null = null;
+	const uiLast: Record<UiKind, number> = { select: -1, tick: -1 };
+	const uiBuffer = (kind: UiKind) => {
+		uiSet ??= {
+			select: [0, 1, 2, 3].map(() => monoBuffer(relayOf(ctx.sampleRate, uiRand, 'select'))),
+			tick: [0, 1, 2, 3].map(() => monoBuffer(relayOf(ctx.sampleRate, uiRand, 'tick'))),
+		};
+		const set = uiSet[kind];
+		let i = Math.floor(uiRand() * set.length);
+		if (i === uiLast[kind]) i = (i + 1 + Math.floor(uiRand() * (set.length - 1))) % set.length;
+		uiLast[kind] = i;
+		return set[i];
+	};
+	const monoBuffer = (x: Float32Array<ArrayBuffer>) => {
+		const b = ctx.createBuffer(1, x.length, ctx.sampleRate);
+		b.copyToChannel(x, 0);
+		return b;
+	};
+	/** The air the page moves through on a glide: noise, darkening, up in 90 ms and gone by the landing. */
+	const glideAir = (t: number, glide: number) => {
+		if (!bufs) return;
+		const dur = glide + 0.1;
+		const s = ctx.createBufferSource();
+		s.buffer = bufs.noise;
+		const hp = ctx.createBiquadFilter();
+		hp.type = 'highpass';
+		hp.frequency.value = 160;
+		hp.Q.value = 0.6;
+		const lp = ctx.createBiquadFilter();
+		lp.type = 'lowpass';
+		lp.Q.value = 0.6;
+		lp.frequency.setValueAtTime(2400, t);
+		lp.frequency.exponentialRampToValueAtTime(450, t + glide);
+		const g = ctx.createGain();
+		const rise = 0.09;
+		const peak = UI_AIR * (0.85 + 0.3 * uiRand());
+		const curve = new Float32Array(64);
+		for (let i = 0; i < curve.length; i++) {
+			const u = (i / (curve.length - 1)) * dur;
+			curve[i] = peak * (u < rise ? Math.sin((Math.PI / 2) * (u / rise)) ** 2 : (1 - (u - rise) / (dur - rise)) ** 2);
+		}
+		g.gain.value = 0;
+		g.gain.setValueCurveAtTime(curve, t, dur);
+		s.connect(hp).connect(lp).connect(g).connect(uiIn);
+		s.start(t, uiRand() * (bufs.noise.duration - dur - 0.1));
+		s.stop(t + dur + 0.02);
+		s.onended = () => g.disconnect();
+	};
+	function ui(kind: UiKind, glide = 0) {
+		if (!live()) return;
+		const t = ctx.currentTime + 0.005;
+		const s = ctx.createBufferSource();
+		s.buffer = uiBuffer(kind);
+		s.playbackRate.value = 1 + 0.025 * uiSpread();
+		const g = ctx.createGain();
+		g.gain.value = (kind === 'select' ? UI_SELECT : UI_TICK) * (0.85 + 0.3 * uiRand());
+		const pan = ctx.createStereoPanner();
+		pan.pan.value = 0.12 * uiSpread();
+		s.connect(g).connect(pan).connect(uiIn);
+		s.start(t);
+		s.onended = () => pan.disconnect();
+		count(`ui-${kind}`);
+		if (kind === 'select' && glide > 0) glideAir(t, glide);
+	}
+
 	const fade = (g: GainNode, to: number, seconds: number) => {
 		const t = ctx.currentTime;
 		g.gain.cancelScheduledValues(t);
@@ -1646,6 +1780,7 @@ export function createHeroSound(o: SoundOpts = {}): HeroSound {
 		},
 		frame,
 		event,
+		ui,
 		debug() {
 			const now: Record<string, number> = {};
 			for (const [name, g] of Object.entries(loops)) now[name] = +g.gain.value.toFixed(4);

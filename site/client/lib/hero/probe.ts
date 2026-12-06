@@ -4,11 +4,12 @@
  * (scripts/hero-rain-check.ts, scripts/hero-air-check.ts); the page never loads it.
  */
 import { solidDist3 } from './body';
-import { Engine, type Frame } from './engine';
+import { Engine, type Frame, cameraAxes } from './engine';
 import { airSolids } from './flow';
 import { frameView } from './mount';
 import { buildModel } from './scene';
 import { type Spell, type Weather, envAt, weatherAt } from './sky';
+import { PLACES } from './world';
 
 let made: Engine | null = null;
 /** One engine for the page's whole frame, on a canvas nobody sees. `patch` (a planted bug) changes the probes' copy of the scene's shader only. */
@@ -245,7 +246,8 @@ const airKernel = (cards: number, leaves: number) => /* wgsl */ `
 }
 `;
 
-export type AirRun = { name?: string; sky: Sky; from: number; seconds: number; fps: number; plant?: boolean };
+/** plantDoor: the planted bug for the door test, the sparks the firebox once threw out through its door's top (no opening is there). */
+export type AirRun = { name?: string; sky: Sky; from: number; seconds: number; fps: number; plant?: boolean; plantDoor?: boolean };
 export type AirHit = { t: number; what: string; index: number; at: [number, number, number]; solid: string; depth: number };
 export type AirResult = {
 	frames: number;
@@ -260,6 +262,10 @@ export type AirResult = {
 	worst?: AirHit;
 	/** The nearest any came to a surface outside (metres): how much room is left. */
 	closest: number;
+	/** The fire's own cards (its light slot, 0) seen and tested against the firebox door's glass, and of them how many were drawn over it, in front: none may be. */
+	fireTested: number;
+	overDoor: number;
+	firstOverDoor?: AirHit;
 };
 /** How far into a solid a thing may be before it counts, metres. */
 export const SLACK = 0.005;
@@ -271,6 +277,10 @@ export async function airProbe(run: AirRun): Promise<AirResult> {
 	const model = e.modelOf();
 	const cards: number[] = [];
 	for (let i = 0; i < model.cards.length; i += 12) if ((CARRIED_KINDS as readonly number[]).includes(Math.round(model.cards[i + 4]))) cards.push(...model.cards.subarray(i, i + 12));
+	if (run.plantDoor) {
+		const d = PLACES.door;
+		for (let i = 0; i < 12; i++) cards.push(d[0] + 0.3 * Math.sin(i * 2.4), d[1] + 0.25, d[2] + 0.05, 0.04, 3, (i * 0.618) % 1, 0, 0, 0.93, 0.48, 0.17, 1);
+	}
 	const leaves: number[] = [];
 	for (let i = 0; i < model.plantInst.length; i += 12) if (model.plantInst[i + 7] > 1.5) leaves.push(...model.plantInst.subarray(i, i + 12));
 	const nc = cards.length / 12;
@@ -280,7 +290,19 @@ export async function airProbe(run: AirRun): Promise<AirResult> {
 	const view = frameView('wide', 1200, 675);
 	const solids = airSolids();
 	const n = Math.round(run.seconds * run.fps) + 1;
-	const r: AirResult = { frames: n, tested: {}, inside: 0, byWhat: {}, firstOf: {}, closest: 1e9 };
+	const r: AirResult = { frames: n, tested: {}, inside: 0, byWhat: {}, firstOf: {}, closest: 1e9, fireTested: 0, overDoor: 0 };
+	// Nothing of the fire (a card on its light, slot 0) is drawn over the firebox door's glass: in front of its plane
+	// and, followed along the eye's look onto that plane, inside its round. (The view only pans: its look is fixed.)
+	const [gx, gy, gr, gz] = PLACES.doorGlass;
+	const { fwd } = cameraAxes(view.yaw, view.pitch);
+	const overDoor = (t: number, what: string, index: number, p: [number, number, number]) => {
+		r.fireTested++;
+		if (p[2] <= gz) return;
+		const k = (gz - p[2]) / fwd[2];
+		if (Math.hypot(p[0] + fwd[0] * k - gx, p[1] + fwd[1] * k - gy) >= gr) return;
+		r.overDoor++;
+		r.firstOverDoor ??= { t, what, index, at: p, solid: 'the firebox door glass', depth: p[2] - gz };
+	};
 	const test = (t: number, what: string, index: number, p: [number, number, number]) => {
 		r.tested[what] = (r.tested[what] ?? 0) + 1;
 		let d = 1e9;
@@ -325,7 +347,11 @@ export async function airProbe(run: AirRun): Promise<AirResult> {
 						const q = b + (2 + k) * 4;
 						if (got[q + 3] > 0.5) test(times[fi], what, i, [got[q], got[q + 1], got[q + 2]]);
 					}
-				} else test(times[fi], what, i, [got[b], got[b + 1], got[b + 2]]);
+				} else {
+					const p: [number, number, number] = [got[b], got[b + 1], got[b + 2]];
+					test(times[fi], what, i, p);
+					if (i < nc && cards[i * 12 + 6] === 0) overDoor(times[fi], what, i, p);
+				}
 			}
 		}
 	}

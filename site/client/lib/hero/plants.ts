@@ -270,11 +270,10 @@ export type Dripper = { p: V3; key: number; open: number; ivy?: boolean };
 export function buildCards(r: Rng, crowns: Crown[], drippers: Dripper[]): Float32Array {
 	const out: number[] = [];
 	const card = (p: V3, size: number, kind: number, phase: number, lit: number, w: number, col: V3, strength = 1) => out.push(p[0], p[1], p[2], size, kind, phase, lit, w, col[0], col[1], col[2], strength);
-	// Embers through the grate, sparks out of the stack. (The fire behind the door's glass is the glass's own: the
-	// shader paints it there, shaders.wgsl.ts `flameAt`.)
-	const [fx, fy, fz] = PLACES.door;
-	// Sparks thrown out through the door's top.
-	for (let i = 0; i < 12; i++) card([fx + r.s() * 0.3, fy + 0.25, fz + 0.05], r.in(0.03, 0.045), 3, r(), 0, 0, r() < 0.5 ? C.ember : C.yellow);
+	// Embers through the grate, sparks out of the stack: the fire's sparks leave only by an opening there is. (The
+	// fire behind the door's glass is the glass's own: the shader paints it there, shaders.wgsl.ts `flameAt`, and
+	// nothing of the fire is drawn in front of that glass: hero-air-check.)
+	const [fx, , fz] = PLACES.door;
 	// Leaves a gust tears off the crowns as its front goes through.
 	const seen = crowns.filter((c) => !c.unseen && Math.hypot(c.c[0] + 1, c.c[2]) < 13);
 	for (let i = 0; i < 90 && seen.length; i++) {
@@ -325,7 +324,8 @@ export function buildCards(r: Rng, crowns: Crown[], drippers: Dripper[]): Float3
 	const roof = MACHINE_AIR.find((s) => s.name === 'firebox')!.h;
 	for (let i = 0; i < 9; i++) card([fx + r.s() * 0.8, roof + 0.1 + r() * 0.15, fz - 0.5 - r() * 0.9], r.in(0.11, 0.18), 2, r(), 18, 0.6, hex('#8793a0'));
 	for (let i = 0; i < 3; i++) card([PLACES.stackTop[0] + r.s() * 0.2, PLACES.stackTop[1], PLACES.stackTop[2] + r.s() * 0.2], r.in(0.14, 0.2), 2, r(), 18, 0.6, hex('#8793a0'));
-	for (let i = 0; i < 8; i++) card([PLACES.grate[0] + r.s() * 0.45, PLACES.grate[1], PLACES.grate[2] + 0.15], r.in(0.03, 0.05), 3, r(), 0, 0, C.ember);
+	// (Out through the grate's bars, low: they climb 0.3 m at most, under the door's glass; the shader's ember `w`.)
+	for (let i = 0; i < 8; i++) card([PLACES.grate[0] + r.s() * 0.45, PLACES.grate[1], PLACES.grate[2] + 0.15], r.in(0.03, 0.05), 3, r(), 0, 0.3, C.ember);
 	for (let i = 0; i < 22; i++) card([PLACES.stackTop[0] + r.s() * 0.2, PLACES.stackTop[1], PLACES.stackTop[2] + r.s() * 0.2], r.in(0.04, 0.07), 3, r(), 0, 0, r() < 0.5 ? C.ember : C.yellow);
 	// Smoke from the stack while the fire burns.
 	for (let i = 0; i < 9; i++) card(PLACES.stackTop, 0.3, 2, i / 9, 0, 2.6, hex(i % 2 ? '#59616e' : '#7c8794'));

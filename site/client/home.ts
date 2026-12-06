@@ -59,8 +59,13 @@ for (const cmd of document.querySelectorAll<HTMLElement>('code.cmd[data-copy]'))
 			return;
 		}
 		say(done?.textContent ?? 'Copied.', 'copied');
+		// The plate lights for a moment (styles/home.css `data-lit`; nothing where motion is reduced): restarted on each copy.
+		cmd.removeAttribute('data-lit');
+		void cmd.offsetWidth;
+		cmd.setAttribute('data-lit', '');
 		scene?.dispatchEvent(new CustomEvent('hero-copy'));
 	};
+	cmd.addEventListener('animationend', () => cmd.removeAttribute('data-lit'));
 	cmd.addEventListener('click', () => {
 		const sel = getSelection();
 		if (sel && !sel.isCollapsed && cmd.contains(sel.anchorNode)) return;
@@ -76,19 +81,113 @@ for (const cmd of document.querySelectorAll<HTMLElement>('code.cmd[data-copy]'))
 	});
 }
 
+/** The opening scene's figure: the menu tells it of a choice and of the cursor moving, for its sound (client/lib/hero/ear.ts). */
+const sceneFigure = document.querySelector<HTMLElement>('.hero figure.print');
+/** Reduced motion: the glides are jumps, the reveals and loops stop. */
+const calm = matchMedia('(prefers-reduced-motion: reduce)');
+
+/**
+ * A jump within the page, as a glide: the menu's choices and the rail's entries. The page eases down (or up) to the
+ * section, fast at first and settling (ease-out), in 0.6 s for a short way up to 0.9 s for a long one; it lands with
+ * the section's top at its `scroll-margin-top` (there is no fixed bar on this page), the address takes the hash with
+ * no jump of its own, and the focus moves to the section, so Tab goes on from there. A wheel, a touch, a key or a
+ * scroll by anything else stops it where it is, at once. Where motion is reduced it is the jump itself.
+ * Returns how long it takes, in seconds (0 for a jump).
+ */
+let gliding: (() => void) | null = null;
+function glideTo(el: HTMLElement): number {
+	gliding?.();
+	const id = el.id;
+	if (id && location.hash !== `#${id}`) history.pushState(null, '', `#${id}`);
+	if (!el.hasAttribute('tabindex')) el.tabIndex = -1;
+	el.dataset.glided = '';
+	el.focus({ preventScroll: true });
+	const at = () => {
+		const margin = Number.parseFloat(getComputedStyle(el).scrollMarginTop) || 0;
+		const most = document.documentElement.scrollHeight - window.innerHeight;
+		return Math.max(0, Math.min(most, el.getBoundingClientRect().top + window.scrollY - margin));
+	};
+	const from = window.scrollY;
+	const way = Math.abs(at() - from);
+	if (calm.matches || way < 2) {
+		window.scrollTo({ top: at(), behavior: 'instant' });
+		return 0;
+	}
+	const seconds = 0.6 + 0.3 * Math.min(1, way / (3 * window.innerHeight));
+	const t0 = performance.now();
+	let set = from;
+	let frame = 0;
+	const stop = () => {
+		cancelAnimationFrame(frame);
+		removeEventListener('wheel', stop);
+		removeEventListener('touchstart', stop);
+		removeEventListener('keydown', onKey, true);
+		removeEventListener('scroll', onScroll);
+		gliding = null;
+	};
+	const onKey = (e: KeyboardEvent) => {
+		if (!e.repeat) stop();
+	};
+	// Something else moved the page (the scroll bar dragged, a find in the page): it is the visitor's again.
+	const onScroll = () => {
+		if (Math.abs(window.scrollY - set) > 3) stop();
+	};
+	const step = (now: number) => {
+		const u = Math.min(1, (now - t0) / (seconds * 1000));
+		// Ease-out (cubic). The end is read again each frame, so a picture that loads above it cannot make it miss.
+		const k = 1 - (1 - u) ** 3;
+		set = Math.round(from + (at() - from) * k);
+		window.scrollTo({ top: set, behavior: 'instant' });
+		if (u < 1) frame = requestAnimationFrame(step);
+		else stop();
+	};
+	addEventListener('wheel', stop, { passive: true });
+	addEventListener('touchstart', stop, { passive: true });
+	addEventListener('keydown', onKey, true);
+	addEventListener('scroll', onScroll, { passive: true });
+	gliding = stop;
+	frame = requestAnimationFrame(step);
+	return seconds;
+}
+/** A plain click on an in-page link (a new tab or window keeps the browser's own behaviour): the target, or null. */
+const glideTarget = (e: MouseEvent, a: HTMLAnchorElement) => {
+	if (e.defaultPrevented || e.button !== 0 || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return null;
+	const id = a.hash.slice(1);
+	return a.pathname === location.pathname && id ? document.getElementById(decodeURIComponent(id)) : null;
+};
+
 // The title screen's menu (`nav.paths`): the cursor (`path-on`) stands at one choice. Pointing at a choice or
 // focusing it moves the cursor there; with the focus in the menu, Up and Down move it (and the focus) and Enter
 // follows the link, as it does on any link. Keys are read only inside the menu: the page's scrolling keys stay its own.
+// Following a choice (click, tap, Enter) glides to its section (`glideTo`); the scene hears it (`hero-select`, with
+// the glide's length) and the cursor moving (`hero-tick`), and plays them only when the visitor has its sound on.
 for (const menu of document.querySelectorAll<HTMLElement>('nav.paths')) {
 	const items = [...menu.querySelectorAll<HTMLAnchorElement>('a.path')];
+	// A tap focuses the choice it is about to follow (a touch's focus comes after its pointerup, before its click):
+	// that cursor move is the choice's sound, not a tick of its own. The press counts until its click, or 0.8 s.
+	let downAt = Number.NEGATIVE_INFINITY;
 	const put = (on: HTMLAnchorElement) => {
+		const moved = !on.classList.contains('path-on');
 		for (const a of items) a.classList.toggle('path-on', a === on);
+		if (moved && performance.now() - downAt > 800) sceneFigure?.dispatchEvent(new CustomEvent('hero-tick'));
 	};
+	menu.addEventListener('pointerdown', () => {
+		downAt = performance.now();
+	});
 	for (const a of items) {
 		a.addEventListener('pointerenter', (e) => {
 			if (e.pointerType !== 'touch') put(a);
 		});
 		a.addEventListener('focus', () => put(a));
+		a.addEventListener('click', (e) => {
+			const to = glideTarget(e, a);
+			put(a);
+			downAt = Number.NEGATIVE_INFINITY;
+			if (!to) return;
+			e.preventDefault();
+			const glide = glideTo(to);
+			sceneFigure?.dispatchEvent(new CustomEvent('hero-select', { detail: { glide } }));
+		});
 	}
 	menu.addEventListener('keydown', (e) => {
 		if (e.key !== 'ArrowDown' && e.key !== 'ArrowUp') return;
@@ -154,7 +253,6 @@ window.addEventListener(
 );
 
 // The page's small motions. Without this class nothing waits to be seen: every rule and bar is simply there.
-const calm = matchMedia('(prefers-reduced-motion: reduce)');
 if (!calm.matches && 'IntersectionObserver' in window) {
 	document.documentElement.classList.add('live');
 	// When one comes into view, every one at or above that line is shown: a jump down the page (a contents key, the
@@ -232,6 +330,15 @@ if (railLinks.length) {
 		}
 	};
 	updateRail();
+	// The rail's entries glide as the menu's choices do (`glideTo`), without a sound.
+	for (const t of targets) {
+		t.a.addEventListener('click', (e) => {
+			const to = glideTarget(e, t.a);
+			if (!to) return;
+			e.preventDefault();
+			glideTo(to);
+		});
+	}
 	window.addEventListener('scroll', updateRail, { passive: true });
 	window.addEventListener('resize', updateRail, { passive: true });
 }

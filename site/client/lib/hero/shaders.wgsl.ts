@@ -633,7 +633,13 @@ fn lightOn(alb: vec3f, n: vec3f, wpos: vec3f, bake: f32, wrap: f32) -> vec3f {
     let dance = 1.0 + 0.22 * at * at * sin(g.sunDir.w * 11.0 + f32(i) * 2.3) * sin(g.sunDir.w * 6.7 + f32(i));
     var reach = at * at * (0.3 + 0.7 * at) * nl * dance;
     // (A little of it comes round a thing by way of the ground and the air: a shadow in firelight is not black.)
-    if (i == 0u && reach * L.col.r > 0.02) { reach *= mix(0.14, 1.0, fireShade(wpos, L.pos.xyz)) * gutter(); }
+    if (i == 0u && reach * L.col.r > 0.02) {
+      reach *= mix(0.14, 1.0, fireShade(wpos, L.pos.xyz)) * gutter();
+      // (The fire is behind the door's glass and its light comes out through it: the face round the glass, the
+      // door's ring and bolts, the box's front, the gauges over it, stand beside its way out and get little of it.)
+      let v = wpos - vec3f(${f(PLACES.doorGlass[0])}, ${f(PLACES.doorGlass[1])}, ${f(PLACES.doorGlass[3])});
+      reach *= mix(0.15, 1.0, smoothstep(0.05, 0.35, v.z / max(length(v), 1e-3)));
+    }
     fire += L.col.rgb * reach;
   }
   // However hard a fire burns it lights the near ground most: the sum is pressed, so far ground is not washed flat.
@@ -682,6 +688,8 @@ fn waterLook(wpos: vec3f, n: vec3f) -> Water {
 // now (lit 0: story.ts, motion.ts flicker): the flame stands as high as that, so its light on the stone, its image
 // in the water and its sound all move with it. rgb: the colour (already encoded), a: 1 where there is flame.
 struct Flame { col: vec4f, heat: f32 };
+// How deep the bore through the firebox door's iron is, that the fire is seen through behind the glass (metres).
+const DOOR_BORE = 0.1;
 fn flameAt(q: vec2f, level: f32) -> Flame {
   var o: Flame;
   let lv = clamp(level, 0.0, 1.4);
@@ -905,12 +913,15 @@ fn glassAt(at: GlassAt, wpos: vec3f, n0: vec3f, behind: vec3f, runs: bool) -> Gl
   add = add * (1.0 - 0.6 * max(soot, dust)) + (g.lights[0].col.rgb * 0.05 + g.skyCol.rgb * 0.08) * soot + (g.skyCol.rgb * 0.12 + g.sunCol.rgb * 0.03) * dust + g.skyCol.rgb * 0.035 * B.z * framed * smoothstep(0.4, 0.8, gn);
   let soot2 = max(soot, dust);
   hl *= (1.0 - soot2) * (refl / 0.15) * (0.55 + 0.45 * pow(1.0 - c, 1.5));
+  // (The surface is over what is behind it: under a highlight less comes through, so it reads over a bright fire too.)
+  keep *= 1.0 - 0.6 * min(hl, 1.0);
   // (Pale whatever it lies over: the sky's colour, the sun's, and a little of what it reflects.)
   add += (g.skyCol.rgb * 1.3 + g.sunCol.rgb * 0.35 + env * 0.4 + vec3f(0.04)) * hl * 0.5;
   // A pale rim where the glass meets its frame, lit by the sky and by what shines through its thickness.
   if (B.w > 0.0) {
     let rim = step(0.9, edge) * step(edge, 0.975) * (0.4 + 0.6 * step(0.0, q.y - q.x));
     add += (env * 0.45 + behind * 0.3 + vec3f(0.02)) * rim * (refl / 0.15);
+    keep *= 1.0 - 0.45 * rim;
   }
   // Rain: beads on the outside, each dark round its edge with a bright point on its low side (it gathers the light
   // behind the glass, and the sky); in falling rain some run, a bright head and a trail that catches the light.
@@ -1059,12 +1070,36 @@ fn glassAt(at: GlassAt, wpos: vec3f, n0: vec3f, behind: vec3f, runs: bool) -> Gl
       emit = mix(toLinear(vec3f(0.3, 0.07, 0.07)), toLinear(vec3f(0.58, 0.14, 0.08)), band) * pow(clamp(burn, 0.0, 1.4), 0.55) * 0.8;
       spare = 0.02;
       alb = mix(alb, toLinear(vec3f(0.2, 0.06, 0.05)), clamp(k, 0.0, 1.0) * 0.9);
+      // The fire is not on the glass: it stands back in the box, seen through the bore in the door's iron (DOOR_BORE
+      // deep, as round as the glass). Each point of the glass looks along the eye's look (run: the step across the
+      // door for each metre into it), and where the look hits the bore's side before its far edge it sees that wall:
+      // a crescent on the side the eye looks past (low and left), the fire cut by it. (The look never turns, the
+      // view only pans, so the fire is placed where it shows through the glass's middle: no plane of its own.)
+      let c0 = vec2f(${f(PLACES.doorGlass[0])}, ${f(PLACES.doorGlass[1])});
+      let R = ${f(PLACES.doorGlass[2])};
+      let run = g.camFwd.xy / max(-g.camFwd.z, 0.2);
+      let d0 = i.wpos.xy - c0;
+      let rb = length(d0 + run * DOOR_BORE) / R;
       let fl0 = flameAt(i.wpos.xy - (g.fire.xy + vec2f(0.0, 0.12)), burn);
-      heat = fl0.heat;
       // Behind the flame, the box: dark, redder low down where the fire is, in two flat steps. (Painted, not lit: the
-      // fire's own light must not turn the dark behind it to brown.)
+      // fire's own light must not turn the dark behind it to brown.) Just past the bore's far edge the box is in the
+      // door's shadow, a step darker, and the flame with it.
       let back = mix(vec3f(0.1843, 0.1176, 0.1333), vec3f(0.2902, 0.1647, 0.149), step(0.45, band));
-      paint = vec4f(mix(back, fl0.col.rgb, fl0.col.a), max(fl0.col.a, clamp(burn * 5.0, 0.0, 1.0)));
+      var fire = mix(back, fl0.col.rgb, fl0.col.a) * (1.0 - 0.45 * step(0.86, rb));
+      heat = fl0.heat * (1.0 - step(0.86, rb));
+      if (rb > 1.0) {
+        // The bore's wall: dark iron, lit by the fire from within the deeper it goes (where on it the look lands:
+        // u, 0 at the glass, 1 at the far edge), in three flat steps, and a dark line along its far edge.
+        let A = dot(run, run);
+        let B = 2.0 * dot(d0, run);
+        let C = dot(d0, d0) - R * R;
+        let u = clamp((-B + sqrt(max(B * B - 4.0 * A * C, 0.0))) / (2.0 * A) / DOOR_BORE, 0.0, 1.0);
+        let lit = floor(u * 3.0) / 2.0 * pow(clamp(burn, 0.0, 1.4), 0.55);
+        fire = mix(vec3f(0.086, 0.063, 0.075), vec3f(0.36, 0.14, 0.09), clamp(lit, 0.0, 1.0) * 0.7);
+        if ((rb - 1.0) * R < 1.2 * g.camRight.w) { fire = vec3f(0.07, 0.05, 0.06); }
+        heat = 0.0;
+      }
+      paint = vec4f(fire, max(fl0.col.a, clamp(burn * 5.0, 0.0, 1.0)));
     }
   } else if (mat == 15u) {
     // A tape reel behind its window: a cream flange with three openings, the dark tape showing through them as far
@@ -1448,8 +1483,15 @@ fn carried(i0: vec4f, i1: vec4f, i2: vec4f) -> Carried {
     // (One thrown out in a gust streams off low and far downwind: how hard the gust was as it left.)
     let tore = gustWide(i0.xyz, s, 0.07) * min(g.wind.z, 1.8);
     let reach = 0.25 + 0.6 * tore;
-    let half = vec3f(0.0, 0.5 * ((1.9 + 1.2 * hash11(a + 1.0)) * s - 0.75 * s * s) * (1.0 - 0.45 * min(tore, 1.0)), 0.0);
-    let thrown = vec3f(sin(a), 0.0, cos(a)) * out * s * (1.0 - 0.4 * tore);
+    var half = vec3f(0.0, 0.5 * ((1.9 + 1.2 * hash11(a + 1.0)) * s - 0.75 * s * s) * (1.0 - 0.45 * min(tore, 1.0)), 0.0);
+    var way = vec3f(sin(a), 0.0, cos(a));
+    // (w: one out of an opening low in the firebox's face, the grate: thrown out through it, to the eye's side, and it
+    // climbs w metres at most. Higher it would cross the door's glass, and nothing of the fire is drawn over that.)
+    if (i1.w > 0.0) {
+      way = vec3f(0.7 * sin(a), 0.0, 0.4 + 0.6 * abs(cos(a)));
+      if (half.y > 0.0) { half.y = 0.5 * i1.w * (1.0 - exp(-2.0 * half.y / i1.w)); }
+    }
+    let thrown = way * out * s * (1.0 - 0.4 * tore);
     pos = carry(pos + thrown + half, s * (0.6 * tore + 0.6 * s) * reach) + half;
     let ko = keepOut(pos);
     pos = ko.xyz;

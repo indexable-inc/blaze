@@ -567,6 +567,19 @@ export function heroEar(figure: HTMLElement): Ear {
 	window.addEventListener('resize', onScroll, { passive: true });
 	const onVis = () => sync();
 	document.addEventListener('visibilitychange', onVis);
+	// The page's menu (client/home.ts): a choice taken (`hero-select`, with its glide's seconds) and the cursor moved
+	// (`hero-tick`). Heard only with the sound on and its clock awake; they never start it.
+	const onSelect = (e: Event) => {
+		if (!wanted || !sound?.awake) return;
+		const d: unknown = e instanceof CustomEvent ? e.detail : null;
+		const glide = typeof d === 'object' && d !== null && 'glide' in d && typeof d.glide === 'number' ? d.glide : 0;
+		sound.ui('select', glide);
+	};
+	const onTick = () => {
+		if (wanted && sound?.awake) sound.ui('tick');
+	};
+	figure.addEventListener('hero-select', onSelect);
+	figure.addEventListener('hero-tick', onTick);
 
 	return {
 		hear(f, input, view, stepT) {
@@ -598,6 +611,8 @@ export function heroEar(figure: HTMLElement): Ear {
 			document.removeEventListener('pointerdown', onPage, { capture: true });
 			document.removeEventListener('keydown', onPage, { capture: true });
 			document.removeEventListener('visibilitychange', onVis);
+			figure.removeEventListener('hero-select', onSelect);
+			figure.removeEventListener('hero-tick', onTick);
 			window.removeEventListener('scroll', onScroll);
 			window.removeEventListener('resize', onScroll);
 			sound?.close();

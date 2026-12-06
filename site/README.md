@@ -327,8 +327,10 @@ WebGPU (no `prefers-reduced-motion` gate).
   each does where it ends: crown, rebound drop and rings on water, specks on stone, a spatter on iron and wood.
   Wet stone and the pools are in `solidF`; the pools mirror the scene (`compose`, off on phones).
   Glass is one material with a level per kind (world.ts `GLASS`, `GLASS_KINDS`; the shader's `glassHere` and
-  `glassAt`): the firebox door (thick, sooted at the top, the fire set back behind the frame's shadow, two fixed
-  highlight streaks and a pale rim), the gauges (domed covers: a dot and an arc over the needle), the terminal's
+  `glassAt`): the firebox door (thick, sooted at the top, two fixed highlight streaks and a pale rim; the fire
+  behind it is seen along the eye's look through a bore `DOOR_BORE` deep in the door's iron, so the bore's wall cuts
+  it on the low left and the box past the bore's edge is in shadow; the glass's surface goes over it: under a streak or the rim less of the fire comes through;
+  the fire's light leaves by the glass, so the door's ring, its bolts and the face round it get little of it), the gauges (domed covers: a dot and an arc over the needle), the terminal's
   tube, the lamps (frosted), the tape unit's window, the robot's visor and the dead hardware (dusty). Each reflects
   at most `reflect` (0.15), weighted to grazing looks, of what the pools see: the sky, the ground, the lamps, the
   fire in front of it, and the robot or the fox standing close. In rain all of it beads; the door and the
@@ -488,13 +490,14 @@ bun scripts/hero-shot.ts --out shot.png [--phone] [--time 37.9] [--size 2400x135
 bun scripts/hero-shot.ts --out f.png --times 2,10,21,29   # f-00.png ...: one frame per second named, to judge motion
 bun scripts/hero-shot.ts --bench [--phone] [--size 2880x1800] [--dpr 2]   # GPU ms per drawn frame
 bun scripts/hero-shot.ts --burst 20,2,60 --out flips.png   # motion check: 2 s of frames at 60 a second from second 20
+bun scripts/hero-shot.ts --rev HEAD --out before.png --time 40 --fire --at -3.55,1.6,-1.6 --zoom 0,0,4   # the same shot of the client at a commit: the before of a change (or past half-written files)
 bun scripts/hero-shot.ts --burst 50,1,60 --follow robot --zoom 0,0,3 --ink --strip 12 --out w.png   # the ink on a walker: held close-up, inkFlicker (lines on-off-on where nothing moved), w-strip-00.png ...
 bun scripts/hero-shot.ts --out a.png --rehearse "stretch:1.5@edge:2.36;wave:1.4@edge" --times 15,16 --follow robot --zoom 0,0,6 --sheet 2   # the robot's acts, at a spot and facing, from second 0
 bun scripts/hero-nav-check.ts [--minutes 30] [--seeds 1,2,3,4] [--map nav.png] [--why] [--weather storm] [--fair] [--plant desk|tail|narrow|self] [--trace seed:from:to[:n]]   # the two never walk through anything
 bun scripts/hero-timeline.ts [--from 40] [--to 62] [--who fox] [--only trot] [--weather rain] [--near x,z,r] [--rehearse "..."]   # when each does what: the seconds to give --times (and hero-shot's --rehearse)
 bun run check:hero   # the three checks below, --quick (headless Chrome with WebGPU, the Mac; seconds)
 bun scripts/hero-rain-check.ts [--quick] [--plant]   # no drop ever moves up, at 30/60/120 fps, through onsets, storms and held switches
-bun scripts/hero-air-check.ts [--quick] [--plant]    # nothing the wind carries is drawn inside a solid, a day of fair and of storm
+bun scripts/hero-air-check.ts [--quick] [--plant] [--plant-door]   # nothing the wind carries is drawn inside a solid, nothing of the fire over the door's glass, a day of fair and of storm
 bun scripts/hero-select-check.ts [--quick] [--plant] # the pointer's line goes round exactly the thing hovered, closed, and a pick names it
 ```
 
@@ -502,6 +505,11 @@ The rain and air checks ask the page's own shaders (`client/lib/hero/probe.ts` t
 scene's WGSL; `scripts/hero-chrome.ts` runs them in Chrome), so they assert what is drawn. `--plant` puts the old bug
 back and the check must fail: the rain's speed tied to how hard it rains (drops jump up as it changes), and the wind
 blind to the world (`client/lib/hero/flow.ts`'s `carry`, `keepOut` and `insideAir` reduced to straight downwind).
+The air check also fails if a card on the fire's light (slot 0: the embers out of the grate and the stack, the
+stack's smoke) is drawn over the firebox door's glass, in front of it (followed along the eye's look onto the glass's
+plane, `PLACES.doorGlass`); the fire's sparks leave only by the stack and the grate (whose embers, the ember `w`,
+are thrown out through it and climb 0.3 m at most). `--plant-door` puts back the sparks once thrown out through the
+door's top, where there is no opening, and it must fail.
 The air (flow.ts) is solved once at the engine's start on the CPU: a potential flow round the tall things, a
 height field of what stands (rounded up, so a point above it is outside exactly) and, when the wind turns, the lee.
 Each card reads it in its vertex (`carried` in shaders.wgsl.ts), and the falling leaves and the grass in `plant`. The
