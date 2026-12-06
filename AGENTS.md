@@ -82,7 +82,7 @@ The 37 rules below apply to every task; all 91 live in `.agents/skills/<skill>/S
 
 ### Speed and tracing (skill `perf-and-tracing`)
 - **16. slow-is-p0-traced**: Slow/large is P0: trace vs speed-of-light/HW floor, replace wrong arch; quote cold/warm/inc+cores.
-- **88. sharpen-your-tools**: Shrink the feedback loop first (ms > seconds > minutes) — even via rearchitecture — before grinding.
+- **88. sharpen-your-tools**: Tightest loop first (ms > s > min; no_std/single-crate before full/AOT); rearchitect slow loops.
 - **100. pipeline-dont-barrier**: Min barriers (Max, never Sum): 0-RTT streams, Bloom/batch deltas, speculative racing, Kahn wake.
 
 ### Evidence and debugging (skill `debugging`)

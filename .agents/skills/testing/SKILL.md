@@ -111,6 +111,27 @@ See [docs/plan/design/formal-verification.md](../../../docs/plan/design/formal-v
 
 Merged into rule 43, `dst-not-review` (`testing` skill).
 
+## sharpen-your-tools (rule 88)
+
+**Tightest loop first (minimum reproducer before full-scale run; ms > seconds > minutes):** Never
+pay for a huge loop (compiling all of `std`, checking the full workspace, or building a standalone
+AOT/release binary) when a smaller loop (`#![no_std]` fixture, single-crate test, or filtered
+unit/DST/E2E check) proves the exact seam in milliseconds or seconds. Only escalate to the large
+loop (full `std`, full-workspace check, standalone AOT/release build, or real-project smoke) *after*
+the tight loop is green. Always optimize the edit-verify feedback loop before iterating on a bug,
+feature, or perf target: if verifying a single change takes minutes (e.g. a full AOT self-rebuild,
+cache-busting recompiles, or an end-to-end suite that fails only at the very end), STOP immediately
+and build a faster loop first — an isolated `#![no_std]`/unit/DST repro (ms), targeted single-crate
+test or `--jit` execution (seconds), fail-fast stage diagnostics, or fixing the
+cache-busting/architectural bottleneck — **even when doing so requires a substantial rearchitecture
+up front**. Never accept multi-minute blind loops when a smaller interval or rearchitecture can make
+verification fast. Reach for `blaze query`
+(`sigs`/`fields`/`item`/`callers`/`deps`/`rdeps`/`tests`), `blaze inspect`, `blaze codemod`, and
+`blaze prof` before grepping or paging large files; emit local Mach-O/ELF `N_SECT` function symbols
+so `sample`, `nm`, `objdump`, and `lldb` work out of the box, write clean textual IR dumpers
+(`mfmt`), and wire single-function diff/regression harnesses before grinding. Sharpening the loop
+pays for itself on iteration two and compounds across every agent that touches the tree.
+
 ## failing-e2e-first (rule 102)
 
 **No Unit-Tested Islands & Red-to-Green Vertical E2E Gate (all domains — compiler passes, runtime
@@ -170,7 +191,7 @@ Write few tests, each where it pays:
   test that runs in seconds, named for the property it breaks. That one is always allowed.
 - **Parsers of hostile bytes**: fuzzing (`crates/blaze-fuzz`).
 
-Keep suites small and focused on stable contracts (no bloat or brittle tests of internal shape), while starting every cross-layer feature or fix with one failing end-to-end acceptance test (`failing-e2e-first`) that proves the real path is wired end-to-end.
+Keep suites small and focused on stable contracts (no bloat or brittle tests of internal shape), while starting every cross-layer feature or fix with one failing end-to-end acceptance test (`failing-e2e-first`) that proves the real path is wired end-to-end. Always iterate in the **tightest loop first** (`sharpen-your-tools`): prove the exact seam with a `#![no_std]` fixture, single-crate test, or filtered unit/DST/E2E check in ms–s, and only escalate to full `std`, full-workspace, or standalone AOT runs *after* the tight loop is green.
 
 ## Property tests and simulations: `blaze-sim`
 
