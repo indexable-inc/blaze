@@ -1034,6 +1034,7 @@ A checked attribute and an obligation are counted, not listed.
 | blaze-scope | 0 | 0 | 1 | 0 | 0 | 0 | 0 | 0 |
 | blaze-sha256 | 0 | 0 | 2 | 0 | 0 | 0 | 0 | 0 |
 | blaze-shapes | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 1 |
+| blaze-silicon | 0 | 0 | 1 | 0 | 0 | 0 | 0 | 0 |
 | blaze-sim | 0 | 17 | 0 | 802 | 0 | 0 | 0 | 0 |
 | blaze-sort | 0 | 0 | 5 | 0 | 0 | 0 | 0 | 0 |
 | blaze-sql | 0 | 0 | 0 | 179 | 0 | 0 | 0 | 0 |
@@ -1047,7 +1048,7 @@ A checked attribute and an obligation are counted, not listed.
 | consts | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 1 |
 | defaults | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 1 |
 | derives | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 3 |
-| gpu | 0 | 0 | 3 | 0 | 0 | 0 | 0 | 0 |
+| gpu | 0 | 0 | 2 | 0 | 0 | 0 | 0 | 0 |
 | harness-browser | 0 | 0 | 3 | 0 | 0 | 0 | 0 | 0 |
 | harness-mach | 0 | 0 | 3 | 0 | 0 | 0 | 0 | 0 |
 | harness-native-api | 0 | 0 | 2 | 0 | 0 | 0 | 0 | 0 |

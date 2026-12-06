@@ -39,6 +39,92 @@ pub fn write_tape(out: &mut impl fmt::Write, values: &[u64]) -> fmt::Result {
     write_runs(out, values, LEAST_RUN)
 }
 
+/// Infallible [`write_tape`] into a [`blaze_own::String`].
+pub(crate) fn write_tape_in<A: Allocator>(out: &mut blaze_own::String<A>, mut values: &[u64]) {
+    while let Some((&0, rest)) = values.split_last() {
+        values = rest;
+    }
+    let mut first = true;
+    while let Some((&head, rest)) = values.split_first() {
+        if !first {
+            out.push(' ');
+        }
+        first = false;
+        let zeros = values.iter().take_while(|&&v| v == 0).count();
+        if zeros >= LEAST_RUN {
+            out.push_str(RUN_OF);
+            out.push('*');
+            push_decimal_usize(out, zeros);
+            values = values.get(zeros..).unwrap_or(&[]);
+        } else {
+            push_decimal_u64(out, head);
+            values = rest;
+        }
+    }
+}
+
+fn push_decimal_usize<A: Allocator>(out: &mut blaze_own::String<A>, mut n: usize) {
+    let mut buf = ['0'; 20];
+    let mut len = 0usize;
+    for slot in buf.iter_mut().rev() {
+        *slot = digit_char_usize(n % 10);
+        n /= 10;
+        len += 1;
+        if n == 0 {
+            break;
+        }
+    }
+    for &ch in buf.iter().skip(buf.len().saturating_sub(len)) {
+        out.push(ch);
+    }
+}
+
+fn push_decimal_u64<A: Allocator>(out: &mut blaze_own::String<A>, mut n: u64) {
+    let mut buf = ['0'; 20];
+    let mut len = 0usize;
+    for slot in buf.iter_mut().rev() {
+        *slot = digit_char_u64(n % 10);
+        n /= 10;
+        len += 1;
+        if n == 0 {
+            break;
+        }
+    }
+    for &ch in buf.iter().skip(buf.len().saturating_sub(len)) {
+        out.push(ch);
+    }
+}
+
+const fn digit_char_usize(d: usize) -> char {
+    match d {
+        0 => '0',
+        1 => '1',
+        2 => '2',
+        3 => '3',
+        4 => '4',
+        5 => '5',
+        6 => '6',
+        7 => '7',
+        8 => '8',
+        _ => '9',
+    }
+}
+
+const fn digit_char_u64(d: u64) -> char {
+    match d {
+        0 => '0',
+        1 => '1',
+        2 => '2',
+        3 => '3',
+        4 => '4',
+        5 => '5',
+        6 => '6',
+        7 => '7',
+        8 => '8',
+        _ => '9',
+    }
+}
+
 /// `print`, writing a run of zeros as `0*n` from `least_run` zeros on. `print` is 2; a control
 /// passes 1, the planted bug its test catches.
 #[blaze::pure(trusted = "fmt::write of u64/usize into &mut String never blocks, suspends, or mutates ambient state")]

@@ -39,12 +39,12 @@ fn any_in_takes_the_choices_any_takes() {
 fn a_text_replays_from_its_record() {
     let tape = Tape::new(&[], Tail::Calm, Tape::MOST_CHOICES);
     let mut record = Record::new();
-    let mut values = Vec::new();
+    let mut values = blaze_own::Vec::new_in(crate::Root::default());
     for seed in 0..100u64 {
         tape.reset(&[], Tail::Seeded(SplitMix64::new(seed)));
         let first: blaze_own::String<TestHeap> = AnyIn::any_in(&tape, "s", TestHeap);
         tape.finish(&mut record);
-        record.values_into(&mut values);
+        record.values_in(&mut values);
         tape.reset(&values, Tail::Calm);
         let again: blaze_own::String<TestHeap> = AnyIn::any_in(&tape, "s", TestHeap);
         assert_eq!(first.as_str(), again.as_str(), "seed {seed}");

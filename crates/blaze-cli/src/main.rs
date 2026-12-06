@@ -205,9 +205,16 @@ use bstd::{Cx, Io, entry::Error};
 use crate::phases::Phases;
 
 /// One-line experimental notice printed on stderr when running on Windows v0.2.
-#[cfg_attr(not(windows), allow(dead_code, reason = "printed on Windows hosts and asserted in tests"))]
+#[cfg_attr(all(not(windows), not(test)), expect(dead_code, reason = "printed on Windows hosts and asserted in tests"))]
 pub(crate) const WINDOWS_EXPERIMENTAL_BANNER: &str =
     "note: Windows support is experimental in v0.2 — please report issues on #1389 or https://discord.gg/KWnzdyJpZ3";
+
+/// Whether `subcommand` emits [`WINDOWS_EXPERIMENTAL_BANNER`] on stderr on Windows hosts.
+/// Machine-consumed and installer-hook commands (`__complete`, `rpc`, `mcp`, `toolchain`) stay clean.
+#[cfg_attr(all(not(windows), not(test)), expect(dead_code, reason = "called on Windows hosts and asserted in tests"))]
+pub(crate) fn show_windows_banner(subcommand: &str) -> bool {
+    !matches!(subcommand, "__complete" | "rpc" | "mcp" | "toolchain")
+}
 
 /// The variable `name` of the command's environment as read at its edge (rule 75): `None`
 /// when there is no environment grant or the variable is unset. A name that is no variable's,
@@ -1585,7 +1592,7 @@ fn command(
         return Err(parse_error_to_cli(cli_err));
     };
     #[cfg(windows)]
-    if !matches!(spec.name, "__complete" | "rpc" | "mcp" | "toolchain") {
+    if show_windows_banner(spec.name) {
         let _ = err.line(cx, WINDOWS_EXPERIMENTAL_BANNER);
     }
     if !matches!(spec.name, "warm-toolchain" | "__complete")
@@ -3925,5 +3932,33 @@ mod tests {
             parse_rerun(&["blaze", "run", "-p", "rg", "--bin", "rg", "--", "hello world"]),
             "run -p rg --bin rg -- 'hello world'"
         );
+    }
+
+    #[test]
+    fn windows_banner_suppression_and_user_home_resolution() {
+        assert!(WINDOWS_EXPERIMENTAL_BANNER.contains("Windows support is experimental in v0.2"));
+        assert!(WINDOWS_EXPERIMENTAL_BANNER.contains("#1389"));
+        assert!(!show_windows_banner("__complete"));
+        assert!(!show_windows_banner("rpc"));
+        assert!(!show_windows_banner("mcp"));
+        assert!(!show_windows_banner("toolchain"));
+        assert!(show_windows_banner("check"));
+        assert!(show_windows_banner("build"));
+        assert!(show_windows_banner("run"));
+        assert!(show_windows_banner("test"));
+
+        let mut world = SimWorld::new(1, Limits::USUAL);
+        world.env = vec![
+            ("HOME".into(), "".into()),
+            ("USERPROFILE".into(), r"C:\Users\runneradmin".into()),
+        ];
+        let io = Io::simulated(world);
+        let env = io.env();
+        let resolved = user_home(env.as_ref()).expect("user_home");
+        if cfg!(windows) {
+            assert_eq!(resolved, Some(r"C:\Users\runneradmin"));
+        } else {
+            assert_eq!(resolved, Some(""));
+        }
     }
 }

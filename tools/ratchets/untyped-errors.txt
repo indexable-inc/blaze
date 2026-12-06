@@ -24,7 +24,7 @@ blaze-launcher	3	0	0	0	0
 blaze-lir	0	15	0	0	1
 blaze-lower	0	1	0	0	0
 blaze-manifest	1	2	0	0	0
-blaze-proc-macro	22	5	0	0	1
+blaze-proc-macro	21	5	0	0	1
 blaze-remote	0	1	0	0	0
 blaze-scope	0	1	0	0	0
 blaze-script	23	0	0	0	0

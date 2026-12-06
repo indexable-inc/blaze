@@ -37,7 +37,7 @@ unsafe extern "C" {
 }
 
 /// Swapchain color format & Extended Dynamic Range (EDR/XDR) presentation mode for [`LiveMetalWindow`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub enum WindowColorMode {
     /// Standard 8-bit SDR swapchain (`MTLPixelFormatBGRA8Unorm = 80`).
     SdrBgra8,
@@ -244,7 +244,7 @@ unsafe fn msg_set_cgsize(obj: Id, s: Sel, w: f64, h: f64) {
 }
 
 /// Non-blocking input snapshot returned by [`LiveMetalWindow::poll_events`].
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Default)]
 pub struct WindowInputState {
     /// True when the user closed the window or pressed Escape (while unlocked) / Q.
     pub should_close: bool,
@@ -308,7 +308,7 @@ pub struct WindowInputState {
 }
 
 /// GPU timing reported for the previously completed swapchain frame (pipelined, zero CPU stall).
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Default)]
 pub struct FramePresentTiming {
     /// Hardware `GPUEndTime - GPUStartTime` in nanoseconds from the completed frame `N - 3` (`0` during warmup).
     pub last_gpu_elapsed_ns: u64,

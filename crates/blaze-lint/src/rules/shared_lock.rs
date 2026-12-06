@@ -46,10 +46,13 @@ const SHARED_LOCK: u8 = 0;
 #[inline]
 pub(crate) fn is_custom_lock_ident(s: &str) -> bool {
     let b = s.as_bytes();
-    if b.len() < 4 || !b[0].is_ascii_uppercase() {
+    let (Some(&first), Some(&last)) = (b.first(), b.last()) else {
+        return false;
+    };
+    if b.len() < 4 || !first.is_ascii_uppercase() {
         return false;
     }
-    match b[b.len() - 1] {
+    match last {
         b'x' => s.ends_with("Mutex"),
         b'k' => (s.ends_with("Lock") || s.ends_with("Spinlock")) && !is_non_shared_lock_type(s),
         b'd' => {

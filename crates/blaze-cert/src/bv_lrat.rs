@@ -885,26 +885,36 @@ pub fn trim_lrat_proof<'a>(
     // Backward-mark reachable derived clauses starting from the first empty-clause derivation.
     let mut used: AVec<'a, bool> = AVec::from_elem_in(false, empty_idx + 1, alloc);
     let mut work: AVec<'a, usize> = AVec::new_in(alloc);
-    used[empty_idx] = true;
+    if let Some(slot) = used.get_mut(empty_idx) {
+        *slot = true;
+    }
     work.push(empty_idx);
 
     while let Some(si) = work.pop() {
-        let step = steps[si];
+        let Some(&step) = steps.get(si) else {
+            return Err(AString::from_str_in("trim_lrat_proof: step index out of bounds", alloc));
+        };
         let h_start = idx(step.hint_start);
         let h_end = h_start + idx(step.hint_len);
-        for &h in &hint_pool.as_slice()[h_start..h_end] {
+        let Some(hints) = hint_pool.as_slice().get(h_start..h_end) else {
+            return Err(AString::from_str_in("trim_lrat_proof: hint slice out of bounds", alloc));
+        };
+        let prefix = steps.as_slice().get(..si).unwrap_or(&[]);
+        for &h in hints {
             if h <= num_orig_clauses {
                 continue;
             }
-            let Ok(dep_idx) = steps.as_slice()[..si].binary_search_by_key(&h, |s| s.orig_id) else {
+            let Ok(dep_idx) = prefix.binary_search_by_key(&h, |s| s.orig_id) else {
                 return Err(format_in!(
                     alloc,
                     "trim_lrat_proof: step {} references missing or non-preceding hint clause {h}",
                     step.orig_id
                 ));
             };
-            if !used[dep_idx] {
-                used[dep_idx] = true;
+            if let Some(slot) = used.get_mut(dep_idx)
+                && !*slot
+            {
+                *slot = true;
                 work.push(dep_idx);
             }
         }
@@ -914,42 +924,59 @@ pub fn trim_lrat_proof<'a>(
     let mut new_ids: AVec<'a, u32> = AVec::from_elem_in(0u32, empty_idx + 1, alloc);
     let mut next_id = num_orig_clauses;
     let mut trimmed_steps: u32 = 0;
-    for si in 0..=empty_idx {
-        if used[si] {
+    for (&is_used, id_slot) in used.iter().zip(new_ids.iter_mut()) {
+        if is_used {
             let Some(assigned) = next_id.checked_add(1) else {
                 return Err(format_in!(alloc, "trim_lrat_proof: LRAT clause ID overflow"));
             };
             next_id = assigned;
-            new_ids[si] = assigned;
+            *id_slot = assigned;
             trimmed_steps += 1;
         }
     }
 
     let mut out = AString::with_capacity_in(lrat_text.len(), alloc);
-    for si in 0..=empty_idx {
-        if !used[si] {
+    for (si, ((&is_used, &new_id), &step)) in
+        used.iter().zip(new_ids.iter()).zip(steps.iter()).enumerate()
+    {
+        if !is_used {
             continue;
         }
-        let step = steps[si];
-        push_u32(&mut out, new_ids[si]);
+        push_u32(&mut out, new_id);
         out.push(' ');
         let l_start = idx(step.lit_start);
         let l_end = l_start + idx(step.lit_len);
-        for &lit in &lit_pool.as_slice()[l_start..l_end] {
+        let Some(lits) = lit_pool.as_slice().get(l_start..l_end) else {
+            return Err(AString::from_str_in("trim_lrat_proof: literal slice out of bounds", alloc));
+        };
+        for &lit in lits {
             push_i32(&mut out, lit);
             out.push(' ');
         }
         out.push_str("0 ");
         let h_start = idx(step.hint_start);
         let h_end = h_start + idx(step.hint_len);
-        for &h in &hint_pool.as_slice()[h_start..h_end] {
+        let Some(hints) = hint_pool.as_slice().get(h_start..h_end) else {
+            return Err(AString::from_str_in("trim_lrat_proof: hint slice out of bounds", alloc));
+        };
+        let prefix = steps.as_slice().get(..si).unwrap_or(&[]);
+        for &h in hints {
             let mapped = if h <= num_orig_clauses {
                 h
             } else {
-                let dep_idx = steps.as_slice()[..si]
-                    .binary_search_by_key(&h, |s| s.orig_id)
-                    .expect("marked derived hint must precede step");
-                new_ids[dep_idx]
+                let Ok(dep_idx) = prefix.binary_search_by_key(&h, |s| s.orig_id) else {
+                    return Err(AString::from_str_in(
+                        "trim_lrat_proof: marked derived hint must precede step",
+                        alloc,
+                    ));
+                };
+                let Some(&mapped_id) = new_ids.get(dep_idx) else {
+                    return Err(AString::from_str_in(
+                        "trim_lrat_proof: mapped hint index out of bounds",
+                        alloc,
+                    ));
+                };
+                mapped_id
             };
             push_u32(&mut out, mapped);
             out.push(' ');
@@ -976,7 +1003,7 @@ pub fn trim_lrat_for_cnf<'a>(
 // =================================================================================================
 
 /// Internal SAT literal: `var = raw >> 1`, `is_neg = (raw & 1) != 0`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
 struct Lit(u32);
 
 impl Lit {

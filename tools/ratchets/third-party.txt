@@ -30,11 +30,10 @@ blaze-ladder	0	0	69
 blaze-launcher	0	0	69
 blaze-lint	0	0	69
 blaze-lower	0	0	69
-blaze-pqc	1	0	42
 blaze-proc-macro	0	0	69
 blaze-project	0	0	69
 blaze-project-ruby	0	0	69
-blaze-remote	1	0	56
+blaze-remote	0	0	56
 blaze-std	4	0	69
 blaze-sys	0	1	0
 blaze-tar	0	1	0
@@ -42,4 +41,4 @@ blaze-tts	0	0	69
 blaze-typeck	0	0	69
 blaze-world	0	0	69
 scripts	0	0	69
-(all)	8	6	69
+(all)	7	7	69

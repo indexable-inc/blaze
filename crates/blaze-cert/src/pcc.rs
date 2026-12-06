@@ -439,7 +439,10 @@ fn trim_lrat_for_pcc<'a>(
         Ok(trimmed) => trimmed,
         // Preserve unparseable/incomplete raw bytes so the TCB `verify_lrat_text` gate rejects
         // them loudly rather than silently masking malformed inputs during sealing.
-        Err(_) => (AString::from_str_in(lrat_text, alloc), LratTrimStats::default()),
+        Err(trim_err) => {
+            drop(trim_err);
+            (AString::from_str_in(lrat_text, alloc), LratTrimStats::default())
+        }
     }
 }
 

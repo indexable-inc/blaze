@@ -19,7 +19,7 @@ pub trait TexFormatMarker {
 }
 
 /// Zero-sized marker for `MTLPixelFormatRGBA32Float` (`125`) — 128-bit full-precision HDR/reservoir textures.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
 pub struct Rgba32F;
 
 impl TexFormatMarker for Rgba32F {
@@ -27,7 +27,7 @@ impl TexFormatMarker for Rgba32F {
 }
 
 /// Zero-sized marker for `MTLPixelFormatRGBA16Float` (`115`) — 64-bit linear HDR/temporal history textures.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
 pub struct Rgba16F;
 
 impl TexFormatMarker for Rgba16F {
@@ -35,7 +35,7 @@ impl TexFormatMarker for Rgba16F {
 }
 
 /// Zero-sized marker for `MTLPixelFormatRGBA8Unorm` (`70`) — 32-bit normalized RGBA textures.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
 pub struct Rgba8Unorm;
 
 impl TexFormatMarker for Rgba8Unorm {
@@ -43,7 +43,7 @@ impl TexFormatMarker for Rgba8Unorm {
 }
 
 /// Zero-sized marker for `MTLPixelFormatR32Float` (`55`) — 32-bit scalar float depth/moment/variance textures.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
 pub struct R32F;
 
 impl TexFormatMarker for R32F {
@@ -51,7 +51,7 @@ impl TexFormatMarker for R32F {
 }
 
 /// Zero-sized marker for `MTLPixelFormatRG16Float` (`65`) — 32-bit two-channel motion/normal textures.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
 pub struct Rg16F;
 
 impl TexFormatMarker for Rg16F {

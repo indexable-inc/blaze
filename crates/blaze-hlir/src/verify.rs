@@ -19,15 +19,108 @@
 //!    forged outside this module).
 
 use core::alloc::Allocator;
-use core::fmt;
 
 use blaze_blake3::{Engine, Hasher, Mode};
 use blaze_own::{BrandedAlloc, LinearGuard, UnmanagedVec};
 
 use crate::ir::{
-    AddrSpace, BinaryOp, EffectMask, EventId, EventOp, FusedSink, FusedStage, HlirModule, HlirTy,
-    NodeId, NodeKind, RegionId, RegionKind, ScalarTy, UnaryOp, Uniformity, ValDef, ValId,
+    AddrSpace, BinaryOp, EffectMask, EventId, EventOp, FusedSink, FusedStage, GpuBuiltinKind,
+    HlirModule, HlirTy, MonoidOp, NodeId, NodeKind, ProcKind, RegionId, RegionKind, ScalarTy,
+    UnaryOp, Uniformity, ValDef, ValId, u32_to_usize, usize_to_u32_sat,
 };
+
+#[inline]
+const fn region_kind_tag(rk: RegionKind) -> u8 {
+    match rk {
+        RegionKind::FuncRoot => 0,
+        RegionKind::IfThen => 1,
+        RegionKind::IfElse => 2,
+        RegionKind::SwitchArm => 3,
+        RegionKind::ForBody => 4,
+        RegionKind::WhileCond => 5,
+        RegionKind::WhileBody => 6,
+        RegionKind::Combinator => 7,
+        RegionKind::TileBody => 8,
+    }
+}
+
+#[inline]
+const fn uniformity_tag(u: Uniformity) -> u8 {
+    match u {
+        Uniformity::Uniform => 0,
+        Uniformity::SubgroupUniform => 1,
+        Uniformity::ThreadVarying => 2,
+    }
+}
+
+#[inline]
+const fn proc_kind_tag(p: ProcKind) -> u8 {
+    match p {
+        ProcKind::TmaCopy => 0,
+        ProcKind::Mma => 1,
+        ProcKind::Compute => 2,
+        ProcKind::CommPut => 3,
+    }
+}
+
+#[inline]
+const fn scalar_ty_tag(s: ScalarTy) -> u8 {
+    match s {
+        ScalarTy::Bool => 0,
+        ScalarTy::I32 => 1,
+        ScalarTy::U32 => 2,
+        ScalarTy::I64 => 3,
+        ScalarTy::U64 => 4,
+        ScalarTy::F32 => 5,
+        ScalarTy::F64 => 6,
+    }
+}
+
+#[inline]
+const fn binary_op_tag(op: BinaryOp) -> u8 {
+    match op {
+        BinaryOp::Add => 0,
+        BinaryOp::Sub => 1,
+        BinaryOp::Mul => 2,
+        BinaryOp::Div => 3,
+        BinaryOp::Rem => 4,
+        BinaryOp::Min => 5,
+        BinaryOp::Max => 6,
+        BinaryOp::And => 7,
+        BinaryOp::Or => 8,
+        BinaryOp::Xor => 9,
+        BinaryOp::Shl => 10,
+        BinaryOp::Shr => 11,
+        BinaryOp::Eq => 12,
+        BinaryOp::Ne => 13,
+        BinaryOp::Lt => 14,
+        BinaryOp::Le => 15,
+        BinaryOp::Gt => 16,
+        BinaryOp::Ge => 17,
+        BinaryOp::Pow => 18,
+        BinaryOp::Atan2 => 19,
+    }
+}
+
+#[inline]
+const fn gpu_builtin_tag(k: GpuBuiltinKind) -> u8 {
+    match k {
+        GpuBuiltinKind::GlobalId => 0,
+        GpuBuiltinKind::LocalId => 1,
+        GpuBuiltinKind::WorkgroupId => 2,
+        GpuBuiltinKind::NumWorkgroups => 3,
+    }
+}
+
+#[inline]
+const fn monoid_op_tag(op: MonoidOp) -> u8 {
+    match op {
+        MonoidOp::Add => 0,
+        MonoidOp::Mul => 1,
+        MonoidOp::Min => 2,
+        MonoidOp::Max => 3,
+    }
+}
 
 /// Maximum permitted RVSDG region nesting depth (Rule 18: bounded work).
 pub const MAX_REGION_DEPTH: usize = 64;
@@ -42,7 +135,7 @@ pub const DEFAULT_MAX_STATIC_ITERS: u64 = 1_048_576;
 pub const DEFAULT_GPU_LOOP_FUEL: u32 = 65_536;
 
 /// Typed error returned when [`verify_module`] rejects an [`HlirModule`].
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub enum HlirVerifyError {
     /// Module contains zero functions.
     EmptyModule,
@@ -90,115 +183,55 @@ pub enum HlirVerifyError {
     ZeroLoopFuel,
 }
 
-impl fmt::Display for HlirVerifyError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+impl HlirVerifyError {
+    /// Static human-readable description without `core::fmt`.
+    #[inline]
+    pub const fn describe(&self) -> &'static str {
         match *self {
-            Self::EmptyModule => f.write_str("HLIR module has no functions"),
-            Self::InvalidRegion { region } => write!(f, "HLIR invalid region r{}", region.0),
-            Self::InvalidNode { node } => write!(f, "HLIR invalid node n{}", node.0),
-            Self::OutOfScopeValue { region, val } => {
-                write!(f, "HLIR value v{} is out of lexical scope in region r{}", val.0, region.0)
+            Self::EmptyModule => "HLIR module has no functions",
+            Self::InvalidRegion { .. } => "HLIR invalid region",
+            Self::InvalidNode { .. } => "HLIR invalid node",
+            Self::OutOfScopeValue { .. } => "HLIR value is out of lexical scope",
+            Self::SharedRegion { .. } => "HLIR region is referenced by more than one parent",
+            Self::NestingTooDeep { .. } => "HLIR region nesting exceeded limit",
+            Self::TypeMismatch { what, .. } | Self::ArityMismatch { what, .. } => what,
+            Self::DuplicateStateUse { .. } => "HLIR linear state token consumed twice",
+            Self::NonUniformBarrier { .. } => {
+                "HLIR barrier executes inside non-uniform divergent control flow"
             }
-            Self::SharedRegion { region } => {
-                write!(f, "HLIR region r{} is referenced by more than one parent", region.0)
+            Self::ImpureCombinatorRegion { .. } => {
+                "HLIR combinator requires pure body region, but region has effects"
             }
-            Self::NestingTooDeep { limit } => {
-                write!(f, "HLIR region nesting exceeded limit {limit}")
+            Self::InvalidAxis { .. } => "HLIR GpuThreadId/GpuBuiltin has invalid axis",
+            Self::InvalidFuncIndex { .. } => "HLIR GPU safety: invalid function index",
+            Self::NonPodGpuType { .. } => {
+                "HLIR GPU safety: value has non-Pod/unsupported GPU scalar type"
             }
-            Self::TypeMismatch { region, node, what } => match node {
-                Some(n) => write!(f, "HLIR type mismatch at n{} in r{}: {what}", n.0, region.0),
-                None => write!(f, "HLIR type mismatch in r{}: {what}", region.0),
-            },
-            Self::ArityMismatch { region, node, what } => match node {
-                Some(n) => write!(f, "HLIR arity mismatch at n{} in r{}: {what}", n.0, region.0),
-                None => write!(f, "HLIR arity mismatch in r{}: {what}", region.0),
-            },
-            Self::DuplicateStateUse { region, state } => {
-                write!(f, "HLIR linear state token v{} consumed twice in r{}", state.0, region.0)
-            }
-            Self::NonUniformBarrier { region, node } => {
-                write!(
-                    f,
-                    "HLIR barrier n{} in r{} executes inside non-uniform divergent control flow",
-                    node.0, region.0
-                )
-            }
-            Self::ImpureCombinatorRegion { node, region } => {
-                write!(
-                    f,
-                    "HLIR combinator n{} requires pure body region, but r{} has effects",
-                    node.0, region.0
-                )
-            }
-            Self::InvalidAxis { node, axis } => {
-                write!(f, "HLIR GpuThreadId/GpuBuiltin n{} has invalid axis {axis} (expected 0..=2)", node.0)
-            }
-            Self::InvalidFuncIndex { index, count } => {
-                write!(f, "HLIR GPU safety: invalid function index {index} (module has {count})")
-            }
-            Self::NonPodGpuType { region, val, ty } => {
-                write!(
-                    f,
-                    "HLIR GPU safety: value v{} in r{} has non-Pod/unsupported GPU scalar type {ty:?}",
-                    val.0, region.0
-                )
-            }
-            Self::SharedMemoryLimitExceeded { bytes, limit } => {
-                write!(
-                    f,
-                    "HLIR GPU safety: shared memory {bytes} B exceeds policy limit {limit} B"
-                )
+            Self::SharedMemoryLimitExceeded { .. } => {
+                "HLIR GPU safety: shared memory exceeds policy limit"
             }
             Self::ZeroLoopFuel => {
-                f.write_str("HLIR GPU safety: dynamic loop requires non-zero loop_fuel budget")
+                "HLIR GPU safety: dynamic loop requires non-zero loop_fuel budget"
             }
-            Self::InvalidEventNode { event, node } => {
-                write!(
-                    f,
-                    "HLIR event e{} references invalid or unreachable node n{}",
-                    event.0, node.0
-                )
+            Self::InvalidEventNode { .. } => {
+                "HLIR event references invalid or unreachable node"
             }
-            Self::DuplicateEventSignal { event } => {
-                write!(f, "HLIR linear event e{} signaled more than once", event.0)
+            Self::DuplicateEventSignal { .. } => "HLIR linear event signaled more than once",
+            Self::UnawaitedEventSignal { .. } => {
+                "HLIR linear event signaled with no matching Wait"
             }
-            Self::UnawaitedEventSignal { event, producer_node } => {
-                write!(
-                    f,
-                    "HLIR linear event e{} signaled by n{} has no matching Wait (forgotten barrier/commit)",
-                    event.0, producer_node.0
-                )
-            }
-            Self::UndeclaredEventWait { event, consumer_node } => {
-                write!(
-                    f,
-                    "HLIR event Wait at n{} references undeclared event e{}",
-                    consumer_node.0, event.0
-                )
-            }
-            Self::CrossRegionEvent { event, producer_region, consumer_region } => {
-                write!(
-                    f,
-                    "HLIR event e{} crosses regions (producer in r{}, consumer in r{})",
-                    event.0, producer_region.0, consumer_region.0
-                )
-            }
-            Self::EventDeadlockCycle { region, node } => {
-                write!(
-                    f,
-                    "HLIR combined dataflow + EventArray graph has an async deadlock cycle involving n{} in r{}",
-                    node.0, region.0
-                )
+            Self::UndeclaredEventWait { .. } => "HLIR event Wait references undeclared event",
+            Self::CrossRegionEvent { .. } => "HLIR event crosses regions",
+            Self::EventDeadlockCycle { .. } => {
+                "HLIR combined dataflow + EventArray graph has an async deadlock cycle"
             }
         }
     }
 }
 
-impl core::error::Error for HlirVerifyError {}
-
 /// Unforgeable Rule-74 proof token witnessing that an [`HlirModule`] passed full RVSDG
 /// structural, lexical-scoping, type, state-linearity, and GPU uniformity verification.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub struct VerifiedHlir {
     func_count: u32,
     region_count: u32,
@@ -299,11 +332,10 @@ pub fn verify_module<'id, A: Allocator>(
                 frame.entered = true;
                 frame.scope_mark = scope_stack.len();
                 for &p in module.region_params(rid) {
-                    if p.index() >= v_count {
+                    let Some(slot) = in_scope.as_mut_slice().get_mut(p.index()) else {
                         return Err(HlirVerifyError::OutOfScopeValue { region: rid, val: p });
-                    }
-                    in_scope.as_mut_slice()[p.index()] =
-                        in_scope.as_slice()[p.index()].saturating_add(1);
+                    };
+                    *slot = slot.saturating_add(1);
                     scope_stack.push(alloc, p);
                 }
             }
@@ -312,17 +344,19 @@ pub fn verify_module<'id, A: Allocator>(
             let ctrl_unif = frame.ctrl_uniformity;
             let require_pure = frame.require_pure;
 
-            if frame.next_node < nodes.len() {
-                let nid = nodes[frame.next_node];
+            if let Some(&nid) = nodes.get(frame.next_node) {
                 frame.next_node += 1;
 
-                if nid.index() >= n_count {
+                let Some(nr_slot) = node_region.as_mut_slice().get_mut(nid.index()) else {
                     return Err(HlirVerifyError::InvalidNode { node: nid });
-                }
-                node_region.as_mut_slice()[nid.index()] = rid.0;
+                };
+                *nr_slot = rid.0;
 
-                let kind = module.node_kinds()[nid.index()];
-                let effects = module.node_effects()[nid.index()];
+                let (Some(&kind), Some(&effects)) =
+                    (module.node_kinds().get(nid.index()), module.node_effects().get(nid.index()))
+                else {
+                    return Err(HlirVerifyError::InvalidNode { node: nid });
+                };
                 let outputs = module.node_outputs(nid);
 
                 if require_pure && !effects.is_pure() {
@@ -348,41 +382,40 @@ pub fn verify_module<'id, A: Allocator>(
 
                 // Bring this node's outputs into scope for subsequent nodes in `rid`.
                 for &out_v in outputs {
-                    if out_v.index() >= v_count {
+                    let Some(slot) = in_scope.as_mut_slice().get_mut(out_v.index()) else {
                         return Err(HlirVerifyError::OutOfScopeValue { region: rid, val: out_v });
-                    }
-                    in_scope.as_mut_slice()[out_v.index()] =
-                        in_scope.as_slice()[out_v.index()].saturating_add(1);
+                    };
+                    *slot = slot.saturating_add(1);
                     scope_stack.push(alloc, out_v);
                 }
 
                 // Push child regions in reverse order so they verify in source order.
-                let mut ci = child_count;
-                while ci > 0 {
-                    ci -= 1;
-                    let (child_r, child_u, child_pure) = child_regions[ci];
-                    push_region_frame(
-                        module,
-                        child_r,
-                        child_u,
-                        child_pure,
-                        region_seen.as_mut_slice(),
-                        &mut stack,
-                        alloc,
-                    )?;
+                if let Some(children) = child_regions.get(..child_count) {
+                    for &(child_r, child_u, child_pure) in children.iter().rev() {
+                        push_region_frame(
+                            module,
+                            child_r,
+                            child_u,
+                            child_pure,
+                            region_seen.as_mut_slice(),
+                            &mut stack,
+                            alloc,
+                        )?;
+                    }
                 }
             } else {
                 // Finished all nodes in `rid`: verify every region result is in scope.
                 for &rv in module.region_results(rid) {
-                    if rv.index() >= v_count || in_scope.as_slice()[rv.index()] == 0 {
+                    if in_scope.as_slice().get(rv.index()).copied().unwrap_or(0) == 0 {
                         return Err(HlirVerifyError::OutOfScopeValue { region: rid, val: rv });
                     }
                 }
                 let mark = frame.scope_mark;
                 stack.pop();
                 while scope_stack.len() > mark {
-                    if let Some(v) = scope_stack.pop() {
-                        let slot = &mut in_scope.as_mut_slice()[v.index()];
+                    if let Some(v) = scope_stack.pop()
+                        && let Some(slot) = in_scope.as_mut_slice().get_mut(v.index())
+                    {
                         *slot = slot.saturating_sub(1);
                     }
                 }
@@ -394,10 +427,10 @@ pub fn verify_module<'id, A: Allocator>(
 
     let digest = compute_digest(module);
     Ok(VerifiedHlir {
-        func_count: module.func_count() as u32,
-        region_count: r_count as u32,
-        node_count: n_count as u32,
-        val_count: v_count as u32,
+        func_count: usize_to_u32_sat(module.func_count()),
+        region_count: usize_to_u32_sat(r_count),
+        node_count: usize_to_u32_sat(n_count),
+        val_count: usize_to_u32_sat(v_count),
         digest,
     })
 }
@@ -414,13 +447,16 @@ fn push_region_frame<'id, A: Allocator>(
     if region.index() >= module.region_count() {
         return Err(HlirVerifyError::InvalidRegion { region });
     }
-    if region_seen[region.index()] {
+    let Some(seen_slot) = region_seen.get_mut(region.index()) else {
+        return Err(HlirVerifyError::InvalidRegion { region });
+    };
+    if *seen_slot {
         return Err(HlirVerifyError::SharedRegion { region });
     }
     if stack.len() >= MAX_REGION_DEPTH {
         return Err(HlirVerifyError::NestingTooDeep { limit: MAX_REGION_DEPTH });
     }
-    region_seen[region.index()] = true;
+    *seen_slot = true;
     stack.push(
         alloc,
         VerifyFrame {
@@ -442,7 +478,7 @@ fn require_val(
     in_scope: &[u8],
     val: ValId,
 ) -> Result<HlirTy, HlirVerifyError> {
-    if val.index() >= in_scope.len() || in_scope[val.index()] == 0 {
+    if in_scope.get(val.index()).copied().unwrap_or(0) == 0 {
         return Err(HlirVerifyError::OutOfScopeValue { region, val });
     }
     module
@@ -467,10 +503,13 @@ fn consume_state(
             what: "expected State token",
         });
     }
-    if state_consumed[state.index()] {
+    let Some(slot) = state_consumed.get_mut(state.index()) else {
+        return Err(HlirVerifyError::OutOfScopeValue { region, val: state });
+    };
+    if *slot {
         return Err(HlirVerifyError::DuplicateStateUse { region, state });
     }
-    state_consumed[state.index()] = true;
+    *slot = true;
     Ok(())
 }
 
@@ -481,10 +520,10 @@ fn push_child(
     unif: Uniformity,
     require_pure: bool,
 ) -> Result<(), HlirVerifyError> {
-    if *count >= children.len() {
+    let Some(slot) = children.get_mut(*count) else {
         return Err(HlirVerifyError::NestingTooDeep { limit: children.len() });
-    }
-    children[*count] = (region, unif, require_pure);
+    };
+    *slot = (region, unif, require_pure);
     *count += 1;
     Ok(())
 }
@@ -740,14 +779,19 @@ fn verify_node(
                     what: "For body iv parameter must match start/end type",
                 });
             }
-            for (i, &iv) in inits.iter().enumerate() {
+            for (((&iv, &bp), &br), &ov) in inits
+                .iter()
+                .zip(body_params.get(1..).unwrap_or(&[]).iter())
+                .zip(body_results.iter())
+                .zip(outputs.iter())
+            {
                 let ty = require_val(module, region, in_scope, iv)?;
                 if ty.is_state() {
                     consume_state(module, region, node, in_scope, state_consumed, iv)?;
                 }
-                if module.val_ty(body_params[i + 1]) != Some(ty)
-                    || module.val_ty(body_results[i]) != Some(ty)
-                    || module.val_ty(outputs[i]) != Some(ty)
+                if module.val_ty(bp) != Some(ty)
+                    || module.val_ty(br) != Some(ty)
+                    || module.val_ty(ov) != Some(ty)
                 {
                     return Err(HlirVerifyError::TypeMismatch {
                         region,
@@ -1178,8 +1222,8 @@ fn verify_region_ports(
             what: "child region result arity mismatch",
         });
     }
-    for (i, &iv) in in_vals.iter().enumerate() {
-        if module.val_ty(params[i]) != module.val_ty(iv) {
+    for (&iv, &p) in in_vals.iter().zip(params.iter()) {
+        if module.val_ty(p) != module.val_ty(iv) {
             return Err(HlirVerifyError::TypeMismatch {
                 region: parent,
                 node: Some(node),
@@ -1187,8 +1231,8 @@ fn verify_region_ports(
             });
         }
     }
-    for (i, &ov) in outputs.iter().enumerate() {
-        if module.val_ty(results[i]) != module.val_ty(ov) {
+    for (&ov, &res) in outputs.iter().zip(results.iter()) {
+        if module.val_ty(res) != module.val_ty(ov) {
             return Err(HlirVerifyError::TypeMismatch {
                 region: parent,
                 node: Some(node),
@@ -1202,37 +1246,37 @@ fn verify_region_ports(
 fn compute_digest(module: &HlirModule<'_>) -> [u8; 32] {
     let mut h = Hasher::on(Engine::SCALAR, Mode::Hash);
     h.update(b"blaze-hlir-rvsdg-v1");
-    h.update(&(module.func_count() as u32).to_le_bytes());
-    h.update(&(module.region_count() as u32).to_le_bytes());
-    h.update(&(module.node_count() as u32).to_le_bytes());
-    h.update(&(module.val_count() as u32).to_le_bytes());
+    h.update(&usize_to_u32_sat(module.func_count()).to_le_bytes());
+    h.update(&usize_to_u32_sat(module.region_count()).to_le_bytes());
+    h.update(&usize_to_u32_sat(module.node_count()).to_le_bytes());
+    h.update(&usize_to_u32_sat(module.val_count()).to_le_bytes());
     for f in module.funcs.as_slice() {
         h.update(module.func_name(f).as_bytes());
         h.update(&f.root_region.0.to_le_bytes());
         h.update(&[u8::from(f.is_gpu_kernel)]);
     }
     for (&rk, &pr, &nr, &rr) in module.regions.iter() {
-        h.update(&[rk as u8]);
+        h.update(&[region_kind_tag(rk)]);
         h.update(&pr.len.to_le_bytes());
         h.update(&nr.len.to_le_bytes());
         h.update(&rr.len.to_le_bytes());
     }
     for (&kind, &outs, &eff, &unif, &pol) in module.nodes.iter() {
-        h.update(&[eff.0, unif as u8]);
+        h.update(&[eff.0, uniformity_tag(unif)]);
         h.update(&pol.to_bits().to_le_bytes());
         h.update(&outs.len.to_le_bytes());
         hash_node_kind(&mut h, kind);
     }
-    h.update(&(module.events.len() as u32).to_le_bytes());
+    h.update(&usize_to_u32_sat(module.events.len()).to_le_bytes());
     for &op in module.events.as_slice() {
         match op {
             EventOp::Signal { event, producer_node, proc_kind } => {
-                h.update(&[0u8, proc_kind as u8]);
+                h.update(&[0u8, proc_kind_tag(proc_kind)]);
                 h.update(&event.0.to_le_bytes());
                 h.update(&producer_node.0.to_le_bytes());
             }
             EventOp::Wait { event, consumer_node, proc_kind } => {
-                h.update(&[1u8, proc_kind as u8]);
+                h.update(&[1u8, proc_kind_tag(proc_kind)]);
                 h.update(&event.0.to_le_bytes());
                 h.update(&consumer_node.0.to_le_bytes());
             }
@@ -1310,7 +1354,9 @@ fn verify_events<'id, A: Allocator>(
             else {
                 return Err(HlirVerifyError::UndeclaredEventWait { event, consumer_node });
             };
-            let sig = &mut signals.as_mut_slice()[sig_idx];
+            let Some(sig) = signals.as_mut_slice().get_mut(sig_idx) else {
+                return Err(HlirVerifyError::UndeclaredEventWait { event, consumer_node });
+            };
             let consumer_region = RegionId(c_reg);
             if sig.region != consumer_region {
                 return Err(HlirVerifyError::CrossRegionEvent {
@@ -1357,27 +1403,32 @@ fn verify_events<'id, A: Allocator>(
         if v_reg == u32::MAX {
             continue;
         }
+        let Some(&kind) = node_kinds.get(v) else { continue };
         active_nodes += 1;
-        module.for_each_node_val(node_kinds[v], |val| {
+        module.for_each_node_val(kind, |val| {
             if let Some(&ValDef::NodeOutput { node: u, .. }) = val_defs.get(val.index()) {
                 let u_idx = u.index();
-                if u_idx < n_count && u_idx != v && node_region[u_idx] == v_reg {
-                    let od = &mut out_deg.as_mut_slice()[u_idx];
-                    *od = od.saturating_add(1);
-                    let id = &mut in_deg.as_mut_slice()[v];
-                    *id = id.saturating_add(1);
+                if u_idx != v && node_region.get(u_idx).copied() == Some(v_reg) {
+                    if let Some(od) = out_deg.as_mut_slice().get_mut(u_idx) {
+                        *od = od.saturating_add(1);
+                    }
+                    if let Some(id) = in_deg.as_mut_slice().get_mut(v) {
+                        *id = id.saturating_add(1);
+                    }
                     total_edges += 1;
                 }
             }
         });
     }
     for &(u_raw, v_raw) in event_edges.as_slice() {
-        let u_idx = u_raw as usize;
-        let v_idx = v_raw as usize;
-        let od = &mut out_deg.as_mut_slice()[u_idx];
-        *od = od.saturating_add(1);
-        let id = &mut in_deg.as_mut_slice()[v_idx];
-        *id = id.saturating_add(1);
+        let u_idx = u32_to_usize(u_raw);
+        let v_idx = u32_to_usize(v_raw);
+        if let Some(od) = out_deg.as_mut_slice().get_mut(u_idx) {
+            *od = od.saturating_add(1);
+        }
+        if let Some(id) = in_deg.as_mut_slice().get_mut(v_idx) {
+            *id = id.saturating_add(1);
+        }
         total_edges += 1;
     }
 
@@ -1385,16 +1436,20 @@ fn verify_events<'id, A: Allocator>(
         LinearGuard::new(UnmanagedVec::new(), |v: UnmanagedVec<'id, u32>| v.free(alloc));
     out_off.resize(alloc, n_count + 1, 0);
     let mut running = 0u32;
-    for (i, &deg) in out_deg.as_slice().iter().enumerate() {
-        out_off.as_mut_slice()[i] = running;
+    for (slot, &deg) in out_off.as_mut_slice().iter_mut().zip(out_deg.as_slice().iter()) {
+        *slot = running;
         running = running.saturating_add(deg);
     }
-    out_off.as_mut_slice()[n_count] = running;
+    if let Some(last) = out_off.as_mut_slice().get_mut(n_count) {
+        *last = running;
+    }
 
     let mut cursor =
         LinearGuard::new(UnmanagedVec::new(), |v: UnmanagedVec<'id, u32>| v.free(alloc));
     cursor.resize(alloc, n_count, 0);
-    cursor.as_mut_slice().copy_from_slice(&out_off.as_slice()[..n_count]);
+    if let Some(src) = out_off.as_slice().get(..n_count) {
+        cursor.as_mut_slice().copy_from_slice(src);
+    }
 
     let mut adj =
         LinearGuard::new(UnmanagedVec::new(), |v: UnmanagedVec<'id, u32>| v.free(alloc));
@@ -1404,46 +1459,58 @@ fn verify_events<'id, A: Allocator>(
         if v_reg == u32::MAX {
             continue;
         }
-        module.for_each_node_val(node_kinds[v], |val| {
+        let Some(&kind) = node_kinds.get(v) else { continue };
+        module.for_each_node_val(kind, |val| {
             if let Some(&ValDef::NodeOutput { node: u, .. }) = val_defs.get(val.index()) {
                 let u_idx = u.index();
-                if u_idx < n_count && u_idx != v && node_region[u_idx] == v_reg {
-                    let pos = cursor.as_slice()[u_idx] as usize;
-                    cursor.as_mut_slice()[u_idx] = (pos as u32).saturating_add(1);
-                    adj.as_mut_slice()[pos] = v as u32;
+                if u_idx != v && node_region.get(u_idx).copied() == Some(v_reg)
+                    && let Some(cur_slot) = cursor.as_mut_slice().get_mut(u_idx)
+                {
+                    let pos = u32_to_usize(*cur_slot);
+                    *cur_slot = cur_slot.saturating_add(1);
+                    if let Some(a) = adj.as_mut_slice().get_mut(pos) {
+                        *a = usize_to_u32_sat(v);
+                    }
                 }
             }
         });
     }
     for &(u_raw, v_raw) in event_edges.as_slice() {
-        let u_idx = u_raw as usize;
-        let pos = cursor.as_slice()[u_idx] as usize;
-        cursor.as_mut_slice()[u_idx] = (pos as u32).saturating_add(1);
-        adj.as_mut_slice()[pos] = v_raw;
+        let u_idx = u32_to_usize(u_raw);
+        if let Some(cur_slot) = cursor.as_mut_slice().get_mut(u_idx) {
+            let pos = u32_to_usize(*cur_slot);
+            *cur_slot = cur_slot.saturating_add(1);
+            if let Some(a) = adj.as_mut_slice().get_mut(pos) {
+                *a = v_raw;
+            }
+        }
     }
 
     let mut queue =
         LinearGuard::new(UnmanagedVec::new(), |v: UnmanagedVec<'id, u32>| v.free(alloc));
     for (v, (&v_reg, &deg)) in node_region.iter().zip(in_deg.as_slice().iter()).enumerate() {
         if v_reg != u32::MAX && deg == 0 {
-            queue.push(alloc, v as u32);
+            queue.push(alloc, usize_to_u32_sat(v));
         }
     }
 
     let mut head = 0usize;
     let mut visited = 0usize;
-    while head < queue.len() {
-        let u = queue.as_slice()[head] as usize;
+    while let Some(&u_raw) = queue.as_slice().get(head) {
+        let u = u32_to_usize(u_raw);
         head += 1;
         visited += 1;
-        let start = out_off.as_slice()[u] as usize;
-        let end = out_off.as_slice()[u + 1] as usize;
-        for &v_raw in &adj.as_slice()[start..end] {
-            let v = v_raw as usize;
-            let next_deg = in_deg.as_slice()[v].saturating_sub(1);
-            in_deg.as_mut_slice()[v] = next_deg;
-            if next_deg == 0 {
-                queue.push(alloc, v_raw);
+        let start = out_off.as_slice().get(u).copied().map_or(0, u32_to_usize);
+        let end = out_off.as_slice().get(u + 1).copied().map_or(0, u32_to_usize);
+        if let Some(neighbors) = adj.as_slice().get(start..end) {
+            for &v_raw in neighbors {
+                let v = u32_to_usize(v_raw);
+                if let Some(slot) = in_deg.as_mut_slice().get_mut(v) {
+                    *slot = slot.saturating_sub(1);
+                    if *slot == 0 {
+                        queue.push(alloc, v_raw);
+                    }
+                }
             }
         }
     }
@@ -1453,7 +1520,7 @@ fn verify_events<'id, A: Allocator>(
             if v_reg != u32::MAX && deg > 0 {
                 return Err(HlirVerifyError::EventDeadlockCycle {
                     region: RegionId(v_reg),
-                    node: NodeId(v as u32),
+                    node: NodeId(usize_to_u32_sat(v)),
                 });
             }
         }
@@ -1496,13 +1563,13 @@ fn hash_node_kind(h: &mut Hasher, kind: NodeKind) {
                 UnaryOp::Floor => 7,
                 UnaryOp::Fract => 8,
                 UnaryOp::Rsqrt => 9,
-                UnaryOp::Cast(s) => 16 + s as u8,
+                UnaryOp::Cast(s) => 16 + scalar_ty_tag(s),
             };
             h.update(&[tag]);
             h.update(&arg.0.to_le_bytes());
         }
         NodeKind::Binary { op, lhs, rhs } => {
-            h.update(&[6, op as u8]);
+            h.update(&[6, binary_op_tag(op)]);
             h.update(&lhs.0.to_le_bytes());
             h.update(&rhs.0.to_le_bytes());
         }
@@ -1536,7 +1603,7 @@ fn hash_node_kind(h: &mut Hasher, kind: NodeKind) {
             h.update(&[11, axis]);
         }
         NodeKind::GpuBuiltin { kind, axis } => {
-            h.update(&[25, kind as u8, axis]);
+            h.update(&[25, gpu_builtin_tag(kind), axis]);
         }
         NodeKind::Barrier { state } => {
             h.update(&[12]);
@@ -1567,7 +1634,7 @@ fn hash_node_kind(h: &mut Hasher, kind: NodeKind) {
             h.update(&body_region.0.to_le_bytes());
         }
         NodeKind::Source { buf, len, elem, state } => {
-            h.update(&[17, elem as u8]);
+            h.update(&[17, scalar_ty_tag(elem)]);
             h.update(&buf.0.to_le_bytes());
             h.update(&len.to_le_bytes());
             h.update(&state.0.to_le_bytes());
@@ -1588,12 +1655,12 @@ fn hash_node_kind(h: &mut Hasher, kind: NodeKind) {
             h.update(&rhs.0.to_le_bytes());
         }
         NodeKind::Reduce { input, op, init } => {
-            h.update(&[21, op as u8]);
+            h.update(&[21, monoid_op_tag(op)]);
             h.update(&input.0.to_le_bytes());
             h.update(&init.0.to_le_bytes());
         }
         NodeKind::Scan { input, op, init, out_buf, inclusive } => {
-            h.update(&[22, op as u8, u8::from(inclusive)]);
+            h.update(&[22, monoid_op_tag(op), u8::from(inclusive)]);
             h.update(&input.0.to_le_bytes());
             h.update(&init.0.to_le_bytes());
             h.update(&out_buf.0.to_le_bytes());
@@ -1607,7 +1674,7 @@ fn hash_node_kind(h: &mut Hasher, kind: NodeKind) {
             h.update(&body_region.0.to_le_bytes());
         }
         NodeKind::FusedPipeline { source_buf, rhs_buf, len, elem, state, stages, sink } => {
-            h.update(&[24, elem as u8]);
+            h.update(&[24, scalar_ty_tag(elem)]);
             h.update(&source_buf.0.to_le_bytes());
             h.update(&rhs_buf.map_or(u32::MAX, |v| v.0).to_le_bytes());
             h.update(&len.to_le_bytes());
@@ -1615,11 +1682,11 @@ fn hash_node_kind(h: &mut Hasher, kind: NodeKind) {
             h.update(&stages.len.to_le_bytes());
             match sink {
                 FusedSink::Reduce { op, init } => {
-                    h.update(&[0, op as u8]);
+                    h.update(&[0, monoid_op_tag(op)]);
                     h.update(&init.0.to_le_bytes());
                 }
                 FusedSink::Scan { op, init, out_buf, inclusive } => {
-                    h.update(&[1, op as u8, u8::from(inclusive)]);
+                    h.update(&[1, monoid_op_tag(op), u8::from(inclusive)]);
                     h.update(&init.0.to_le_bytes());
                     h.update(&out_buf.0.to_le_bytes());
                 }
@@ -1643,7 +1710,7 @@ pub const fn is_combinator_region_kind(kind: RegionKind) -> bool {
 // =================================================================================================
 
 /// Policy governing GPU kernel safety verification over a verified RVSDG [`HlirModule`].
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub struct GpuSafetyPolicy {
     /// Maximum static iteration count classified as statically bounded (exempt from loop fuel).
     pub max_static_iters: u64,
@@ -1668,7 +1735,7 @@ impl Default for GpuSafetyPolicy {
 }
 
 /// Deterministic BLAKE3-digested GPU safety certificate for one HLIR function.
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+#[derive(Copy, Clone, PartialEq, Eq)]
 pub struct HlirGpuSafetyCert {
     pub digest: [u8; 32],
     pub uniform_barriers: u32,
@@ -1680,7 +1747,7 @@ pub struct HlirGpuSafetyCert {
 
 /// Rule-74 unforgeable proof token witnessing that function `func_idx` of a [`VerifiedHlir`]
 /// module satisfies [`GpuSafetyPolicy`].
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+#[derive(Copy, Clone, PartialEq, Eq)]
 pub struct VerifiedSafeGpuHlir {
     verified: VerifiedHlir,
     func_idx: u32,
@@ -1708,8 +1775,8 @@ impl VerifiedSafeGpuHlir {
 
     /// Returns the verified function index within the module.
     #[inline]
-    pub const fn func_idx(&self) -> usize {
-        self.func_idx as usize
+    pub fn func_idx(&self) -> usize {
+        u32_to_usize(self.func_idx)
     }
 }
 
@@ -1772,8 +1839,7 @@ pub fn verify_safe_gpu_hlir<'id, A: Allocator>(
         let ctrl_u = top.ctrl_uniformity;
         let nodes = module.region_nodes(rid);
 
-        if top.next_node < nodes.len() {
-            let nid = nodes[top.next_node];
+        if let Some(&nid) = nodes.get(top.next_node) {
             top.next_node += 1;
 
             if policy.require_pod {
@@ -1782,7 +1848,7 @@ pub fn verify_safe_gpu_hlir<'id, A: Allocator>(
                 }
             }
 
-            let kind = module.node_kinds()[nid.index()];
+            let Some(&kind) = module.node_kinds().get(nid.index()) else { continue };
             match kind {
                 NodeKind::Barrier { .. } => {
                     if ctrl_u != Uniformity::Uniform {
@@ -1807,18 +1873,8 @@ pub fn verify_safe_gpu_hlir<'id, A: Allocator>(
                         module.val_uniformity(scrutinee).unwrap_or(Uniformity::ThreadVarying);
                     let arm_u = ctrl_u.join(sc_u);
                     push_safe_frame(&mut stack, default_region, arm_u, module, policy, alloc)?;
-                    let arm_slice = module.switch_arm_slice(arms);
-                    let mut i = arm_slice.len();
-                    while i > 0 {
-                        i -= 1;
-                        push_safe_frame(
-                            &mut stack,
-                            arm_slice[i].region,
-                            arm_u,
-                            module,
-                            policy,
-                            alloc,
-                        )?;
+                    for &arm in module.switch_arm_slice(arms).iter().rev() {
+                        push_safe_frame(&mut stack, arm.region, arm_u, module, policy, alloc)?;
                     }
                 }
 
@@ -1912,11 +1968,8 @@ pub fn verify_safe_gpu_hlir<'id, A: Allocator>(
                     if matches!(sink, FusedSink::Scan { .. } | FusedSink::Store { .. }) {
                         checked_memory_ops = checked_memory_ops.saturating_add(1);
                     }
-                    let stage_slice = module.fused_stage_slice(stages);
-                    let mut si = stage_slice.len();
-                    while si > 0 {
-                        si -= 1;
-                        let sr = match stage_slice[si] {
+                    for &stage in module.fused_stage_slice(stages).iter().rev() {
+                        let sr = match stage {
                             FusedStage::Map { region }
                             | FusedStage::ZipMap { region }
                             | FusedStage::Filter { region } => region,
@@ -1959,10 +2012,11 @@ pub fn verify_safe_gpu_hlir<'id, A: Allocator>(
         return Err(HlirVerifyError::ZeroLoopFuel);
     }
 
+    let func_idx_u32 = usize_to_u32_sat(func_idx);
     let mut h = Hasher::on(Engine::SCALAR, Mode::Hash);
     h.update(b"blaze.hlir.safe_gpu.cert.v1");
     h.update(&verified.digest());
-    h.update(&(func_idx as u32).to_le_bytes());
+    h.update(&func_idx_u32.to_le_bytes());
     h.update(&policy.max_static_iters.to_le_bytes());
     h.update(&policy.loop_fuel.to_le_bytes());
     h.update(&policy.max_shared_bytes.to_le_bytes());
@@ -1976,7 +2030,7 @@ pub fn verify_safe_gpu_hlir<'id, A: Allocator>(
 
     Ok(VerifiedSafeGpuHlir {
         verified: *verified,
-        func_idx: func_idx as u32,
+        func_idx: func_idx_u32,
         cert: HlirGpuSafetyCert {
             digest,
             uniform_barriers,
@@ -2059,9 +2113,12 @@ fn static_for_trip_count(
     }
     let span = e - s;
     let iters = (span + st - 1) / st;
-    u64::try_from(iters).ok()
+    let Ok(count) = u64::try_from(iters) else {
+        return None;
+    };
+    Some(count)
 }
 
-/// Suppress unused import warnings when `BinaryOp` is only matched via `op as u8`.
+/// Suppress unused import warnings for helper predicates referenced across crate modules.
 const _: fn(BinaryOp) -> bool = BinaryOp::is_comparison;
 const _: fn(EffectMask) -> bool = EffectMask::is_pure;

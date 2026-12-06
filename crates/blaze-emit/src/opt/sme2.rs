@@ -1064,7 +1064,7 @@ pub const fn ldr_zt0(rn: u32) -> u32 {
 }
 
 /// Reason why emitting a 32-lane `LUTI4` instruction was refused by [`M5Luti4Quirk`].
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Luti4GuardError {
     /// Host silicon has not been probed/verified for contiguous 32-lane `LUTI4` semantics.
     UnverifiedSilicon,
@@ -1072,15 +1072,17 @@ pub enum Luti4GuardError {
     AppleM5Split16LaneQuirk,
 }
 
-impl core::fmt::Display for Luti4GuardError {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        match *self {
-            Self::UnverifiedSilicon => f.write_str(
-                "refused unverified 32-lane SME2 LUTI4 emission: run silicon lane probe first (M5Luti4Quirk)",
-            ),
-            Self::AppleM5Split16LaneQuirk => f.write_str(
-                "refused 32-lane SME2 LUTI4 on Apple M5 silicon: hardware exhibits split 16-lane nibble quirk (0..8 & 16..24 only)",
-            ),
+impl Luti4GuardError {
+    /// Human-readable reason the 32-lane `LUTI4` emission was refused.
+    #[inline]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::UnverifiedSilicon => {
+                "refused unverified 32-lane SME2 LUTI4 emission: run silicon lane probe first (M5Luti4Quirk)"
+            }
+            Self::AppleM5Split16LaneQuirk => {
+                "refused 32-lane SME2 LUTI4 on Apple M5 silicon: hardware exhibits split 16-lane nibble quirk (0..8 & 16..24 only)"
+            }
         }
     }
 }
@@ -1097,7 +1099,7 @@ impl core::fmt::Display for Luti4GuardError {
 /// To prevent silent numerical corruption (Rule 3), 32-lane `LUTI4` encoding is gated behind this
 /// guard and refused unless [`M5Luti4Quirk::classify_probe_lanes`] observes all 32 contiguous lanes
 /// (`0xffff_ffff`) on live silicon.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub enum M5Luti4Quirk {
     /// Default safe state: silicon has not been verified, so 32-lane `LUTI4` is refused.
     Unverified,
@@ -1271,8 +1273,8 @@ pub const fn shll2_4s_8h_16(vd: u32, vn: u32) -> u32 {
 /// `movi vd.16b, #imm8`: splat 8-bit immediate across all 16 byte lanes of `vd`.
 #[inline]
 pub const fn movi_16b_imm(vd: u32, imm8: u8) -> u32 {
-    let abc = ((imm8 >> 5) as u32) & 0x7;
-    let defgh = (imm8 as u32) & 0x1f;
+    let abc = u32::from_le_bytes([imm8 >> 5, 0, 0, 0]) & 0x7;
+    let defgh = u32::from_le_bytes([imm8, 0, 0, 0]) & 0x1f;
     0x4f00_e400 | (abc << 16) | (defgh << 5) | (vd & 31)
 }
 
@@ -1313,8 +1315,8 @@ impl<'a> SmeBuf<'a> {
 
     #[inline]
     fn rel_words(at: usize, target: usize) -> Option<i32> {
-        let a = i32::try_from(at).ok()?;
-        let t = i32::try_from(target).ok()?;
+        let Ok(a) = i32::try_from(at) else { return None };
+        let Ok(t) = i32::try_from(target) else { return None };
         t.checked_sub(a)
     }
 
@@ -2991,7 +2993,7 @@ pub fn emit_sme2_gemm_f16_f32<'a>(alloc: Alloc<'a>) -> AVec<'a, u8> {
 ///
 /// Apple M4/M5 exhibits a 16× cliff between 1-vector SSVE (`31 GFLOPS`) and multi-vector SME2
 /// (`501 GFLOPS` at 4 vectors). Only 2-vector and 4-vector multi-vector encodings are representable.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Sme2EpilogueWidth {
     /// 2-vector multi-vector group (`{z0.s, z1.s}` / `VGx2`).
     TwoVec,
@@ -3000,7 +3002,7 @@ pub enum Sme2EpilogueWidth {
 }
 
 /// Register & slice assignment for an in-ZA multi-vector SME2 affine + ReLU epilogue.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub struct Sme2EpilogueConfig {
     /// Multi-vector width (`TwoVec` = `VGx2`, `FourVec` = `VGx4`).
     pub width: Sme2EpilogueWidth,
@@ -3481,33 +3483,33 @@ mod tests {
         assert_eq!(ldr_zt0(10), 0xe11f_8140);
         assert_eq!(ldr_zt0(31), 0xe11f_83e0);
 
-        assert_eq!(
-            M5Luti4Quirk::classify_probe_lanes(M5Luti4Quirk::APPLE_M5_SPLIT_16_LANE_MASK),
-            M5Luti4Quirk::AppleM5Split16Lane
+        assert!(
+            M5Luti4Quirk::classify_probe_lanes(M5Luti4Quirk::APPLE_M5_SPLIT_16_LANE_MASK)
+                == M5Luti4Quirk::AppleM5Split16Lane
         );
-        assert_eq!(
-            M5Luti4Quirk::classify_probe_lanes(M5Luti4Quirk::CONTIGUOUS_32_LANE_MASK),
-            M5Luti4Quirk::VerifiedContiguous32Lane
+        assert!(
+            M5Luti4Quirk::classify_probe_lanes(M5Luti4Quirk::CONTIGUOUS_32_LANE_MASK)
+                == M5Luti4Quirk::VerifiedContiguous32Lane
         );
-        assert_eq!(M5Luti4Quirk::classify_probe_lanes(0x0000_ffff), M5Luti4Quirk::Unverified);
+        assert!(M5Luti4Quirk::classify_probe_lanes(0x0000_ffff) == M5Luti4Quirk::Unverified);
 
-        assert_eq!(
-            M5Luti4Quirk::Unverified.try_emit_luti4_h_x1(0, 0, 0),
-            Err(Luti4GuardError::UnverifiedSilicon)
+        assert!(
+            M5Luti4Quirk::Unverified.try_emit_luti4_h_x1(0, 0, 0)
+                == Err(Luti4GuardError::UnverifiedSilicon)
         );
-        assert_eq!(
-            M5Luti4Quirk::AppleM5Split16Lane.try_emit_luti4_h_x4(0, 0, 0),
-            Err(Luti4GuardError::AppleM5Split16LaneQuirk)
+        assert!(
+            M5Luti4Quirk::AppleM5Split16Lane.try_emit_luti4_h_x4(0, 0, 0)
+                == Err(Luti4GuardError::AppleM5Split16LaneQuirk)
         );
 
         let verified = M5Luti4Quirk::VerifiedContiguous32Lane;
-        assert_eq!(verified.try_emit_luti4_h_x1(0, 0, 0), Ok(0xc0ca_1000));
-        assert_eq!(verified.try_emit_luti4_h_x1(21, 10, 5), Ok(0xc0cb_5155));
-        assert_eq!(verified.try_emit_luti4_h_x1(31, 31, 7), Ok(0xc0cb_d3ff));
-        assert_eq!(verified.try_emit_luti4_h_x2(20, 10, 2), Ok(0xc08b_5154));
-        assert_eq!(verified.try_emit_luti4_h_x2(30, 31, 3), Ok(0xc08b_d3fe));
-        assert_eq!(verified.try_emit_luti4_h_x4(20, 10, 1), Ok(0xc08b_9154));
-        assert_eq!(verified.try_emit_luti4_h_x4(28, 31, 1), Ok(0xc08b_93fc));
+        assert!(verified.try_emit_luti4_h_x1(0, 0, 0) == Ok(0xc0ca_1000));
+        assert!(verified.try_emit_luti4_h_x1(21, 10, 5) == Ok(0xc0cb_5155));
+        assert!(verified.try_emit_luti4_h_x1(31, 31, 7) == Ok(0xc0cb_d3ff));
+        assert!(verified.try_emit_luti4_h_x2(20, 10, 2) == Ok(0xc08b_5154));
+        assert!(verified.try_emit_luti4_h_x2(30, 31, 3) == Ok(0xc08b_d3fe));
+        assert!(verified.try_emit_luti4_h_x4(20, 10, 1) == Ok(0xc08b_9154));
+        assert!(verified.try_emit_luti4_h_x4(28, 31, 1) == Ok(0xc08b_93fc));
     }
 
     #[test]
@@ -3872,7 +3874,8 @@ mod tests {
             return;
         }
 
-        let code = emit_sme2_gemm_i8_i32(blaze_own::testing::heap().alloc());
+        let alloc = blaze_own::testing::heap().alloc();
+        let code = emit_sme2_gemm_i8_i32(alloc);
         let exec = blaze_launch_rt::exec::Executable::new(&code, 0)
             .expect("W^X executable mapping for SME2 i8->i32 SMOPA kernel must succeed");
         type GemmI8Fn = extern "C" fn(*mut i32, *const i8, *const i8, i64, i64, i64, i64);
@@ -3894,19 +3897,23 @@ mod tests {
         ];
 
         for &(m, n, k) in shapes {
-            let a: std::vec::Vec<i8> = (0..m * k)
-                .map(|idx| (((idx.wrapping_mul(37).wrapping_add(11)) % 251) as i32 - 125) as i8)
-                .collect();
-            let b: std::vec::Vec<i8> = (0..k * n)
-                .map(|idx| (((idx.wrapping_mul(53).wrapping_add(7)) % 241) as i32 - 120) as i8)
-                .collect();
+            let mut a: AVec<'static, i8> = Vec::with_capacity_in(m * k, alloc);
+            for idx in 0..m * k {
+                a.push((((idx.wrapping_mul(37).wrapping_add(11)) % 251) as i32 - 125) as i8);
+            }
+            let mut b: AVec<'static, i8> = Vec::with_capacity_in(k * n, alloc);
+            for idx in 0..k * n {
+                b.push((((idx.wrapping_mul(53).wrapping_add(7)) % 241) as i32 - 120) as i8);
+            }
 
             for &accum in &[false, true] {
-                let init_c: std::vec::Vec<i32> = (0..m * n)
-                    .map(|idx| ((idx.wrapping_mul(19).wrapping_add(3)) % 1009) as i32 - 500)
-                    .collect();
-                let mut got = init_c.clone();
-                let mut expected = init_c;
+                let mut got: AVec<'static, i32> = Vec::with_capacity_in(m * n, alloc);
+                let mut expected: AVec<'static, i32> = Vec::with_capacity_in(m * n, alloc);
+                for idx in 0..m * n {
+                    let v = ((idx.wrapping_mul(19).wrapping_add(3)) % 1009) as i32 - 500;
+                    got.push(v);
+                    expected.push(v);
+                }
 
                 let flags = if accum { SME2_GEMM_FLAG_ACCUM } else { 0 };
                 kernel(
@@ -3937,7 +3944,8 @@ mod tests {
             return;
         }
 
-        let code = emit_sme2_gemm_u8_u32(blaze_own::testing::heap().alloc());
+        let alloc = blaze_own::testing::heap().alloc();
+        let code = emit_sme2_gemm_u8_u32(alloc);
         let exec = blaze_launch_rt::exec::Executable::new(&code, 0)
             .expect("W^X executable mapping for SME2 u8->u32 UMOPA kernel must succeed");
         type GemmU8Fn = extern "C" fn(*mut u32, *const u8, *const u8, i64, i64, i64, i64);
@@ -3959,19 +3967,23 @@ mod tests {
         ];
 
         for &(m, n, k) in shapes {
-            let a: std::vec::Vec<u8> = (0..m * k)
-                .map(|idx| ((idx.wrapping_mul(37).wrapping_add(11)) % 251) as u8)
-                .collect();
-            let b: std::vec::Vec<u8> = (0..k * n)
-                .map(|idx| ((idx.wrapping_mul(53).wrapping_add(7)) % 241) as u8)
-                .collect();
+            let mut a: AVec<'static, u8> = Vec::with_capacity_in(m * k, alloc);
+            for idx in 0..m * k {
+                a.push(((idx.wrapping_mul(37).wrapping_add(11)) % 251) as u8);
+            }
+            let mut b: AVec<'static, u8> = Vec::with_capacity_in(k * n, alloc);
+            for idx in 0..k * n {
+                b.push(((idx.wrapping_mul(53).wrapping_add(7)) % 241) as u8);
+            }
 
             for &accum in &[false, true] {
-                let init_c: std::vec::Vec<u32> = (0..m * n)
-                    .map(|idx| ((idx.wrapping_mul(19).wrapping_add(3)) % 1009) as u32)
-                    .collect();
-                let mut got = init_c.clone();
-                let mut expected = init_c;
+                let mut got: AVec<'static, u32> = Vec::with_capacity_in(m * n, alloc);
+                let mut expected: AVec<'static, u32> = Vec::with_capacity_in(m * n, alloc);
+                for idx in 0..m * n {
+                    let v = ((idx.wrapping_mul(19).wrapping_add(3)) % 1009) as u32;
+                    got.push(v);
+                    expected.push(v);
+                }
 
                 let flags = if accum { SME2_GEMM_FLAG_ACCUM } else { 0 };
                 kernel(
