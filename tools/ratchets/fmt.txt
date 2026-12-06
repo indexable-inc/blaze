@@ -105,7 +105,7 @@ blaze-js	0	0	21	0	0
 blaze-json	5	2	19	12	27
 blaze-keyed	9	4	157	79	46
 blaze-kit	3	6	8	45	72
-blaze-ladder	135	8	627	2061	591
+blaze-ladder	135	8	627	2060	591
 blaze-launch	8	1	100	80	36
 blaze-launch-rt	35	1	140	294	150
 blaze-launcher	1	0	1	72	3
@@ -176,7 +176,7 @@ blaze-tar	5	1	17	22	21
 blaze-term-api	2	0	9	9	7
 blaze-text	0	0	14	25	9
 blaze-text-size	0	2	0	5	7
-blaze-tier	7	1	44	85	30
+blaze-tier	7	1	44	81	30
 blaze-tiling	0	0	13	0	0
 blaze-tokens	2	0	14	10	10
 blaze-toml	6	3	16	0	40

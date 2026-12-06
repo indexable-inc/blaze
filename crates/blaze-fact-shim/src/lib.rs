@@ -26,7 +26,7 @@ use std::{
 };
 use std::{
     io::{self, Write as _},
-    path::Path,
+    path::{Path, PathBuf},
 };
 
 use blaze_build_script::{
@@ -73,15 +73,15 @@ pub fn reply_digest(code: i32, stdout: &[u8], stderr: &[u8]) -> ContentId {
     let mut hash = blaze_ids::Hasher::new(blaze_build_script::c_tasks_probe::REPLY_DOMAIN);
     hash.update(&code.to_le_bytes());
     for part in [stdout, stderr] {
-        let len = u32::try_from(part.len()).unwrap_or(u32::MAX);
-        hash.update(&len.to_le_bytes()).update(part);
+        let [b0, b1, b2, b3, ..] = part.len().to_le_bytes();
+        hash.update(&[b0, b1, b2, b3]).update(part);
     }
     hash.finish()
 }
 
-/// Formats a `rustc` probe receipt subject (`rustc\narg1\narg2...`) in `alloc`.
-pub fn format_rustc_subject<'a>(args: &[&str], alloc: Alloc<'a>) -> AString<'a> {
-    let mut subject = String::from_str_in("rustc", alloc);
+/// Formats a `rustc` probe receipt subject (`rustc\narg1\narg2...`).
+pub fn format_rustc_subject(args: &[&str]) -> std::string::String {
+    let mut subject = std::string::String::from("rustc");
     for arg in args {
         subject.push('\n');
         subject.push_str(arg);
@@ -184,9 +184,9 @@ fn stdout_is_read() -> bool {
 #[derive(Debug)]
 pub enum RpcReadyError {
     /// Reading `<folder>/rpc/ready` failed.
-    Read { path: std::path::PathBuf, source: io::Error },
+    Read { path: PathBuf, source: io::Error },
     /// Decoding `<folder>/rpc/ready` bytes failed.
-    Decode { path: std::path::PathBuf, source: fact_shim::ShimError },
+    Decode { path: PathBuf, source: fact_shim::ShimError },
 }
 
 impl RpcReadyError {
@@ -250,7 +250,7 @@ pub fn rpc_ask_rustc_probe<'a>(
     snippet: &[u8],
     alloc: Alloc<'a>,
 ) -> fact_shim::Reply<'a> {
-    let raw_subject = format_rustc_subject(args, alloc);
+    let raw_subject = String::from_str_in(&format_rustc_subject(args), alloc);
     let fail = |why: &str| -> fact_shim::Reply<'a> {
         let stderr = blaze_own::format_in!(
             alloc,
@@ -438,7 +438,7 @@ pub fn rpc_ask_rustc_probe<'a>(
     _snippet: &[u8],
     alloc: Alloc<'a>,
 ) -> fact_shim::Reply<'a> {
-    let raw_subject = format_rustc_subject(args, alloc);
+    let raw_subject = String::from_str_in(&format_rustc_subject(args), alloc);
     let stderr = blaze_own::format_in!(
         alloc,
         "{SHIM_NAME}: `{}` probe RPC failed (rule 3): POSIX FIFO probe RPC is not supported on this OS\n",

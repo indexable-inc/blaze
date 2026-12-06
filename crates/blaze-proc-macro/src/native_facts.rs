@@ -436,8 +436,7 @@ fn handle_one_probe_rpc(
             write_rpc_response_and_wake(rpc_dir, id, &resp, alloc);
         }
         Err(err) => {
-            let subject_in = format_rustc_subject(req.args.as_slice(), alloc);
-            let subject = std::string::String::from(subject_in.as_str());
+            let subject = format_rustc_subject(req.args.as_slice());
             let why = err.to_string();
             let stderr = format!("{SHIM_NAME}: `{}` refused (rule 3): {why}\n", subject.replace('\n', " "));
             report.refused.push(ProbeRpcRefusal { subject, why });

@@ -146,7 +146,7 @@ blaze-sys	153	0	0	26	58	4	7	0	0	0
 blaze-sysmon	1	0	0	0	0	0	0	0	0	0
 blaze-tar	4	0	0	14	0	0	0	0	0	0
 blaze-text	5	0	0	0	0	0	0	0	0	0
-blaze-tier	7	1	0	5	0	0	0	0	0	0
+blaze-tier	6	0	0	0	0	0	0	0	0	0
 blaze-tokens	1	0	0	0	0	0	0	0	0	0
 blaze-toml	3	0	0	0	0	0	1	0	0	0
 blaze-trace	2	0	1	9	0	0	1	0	0	0

@@ -88,7 +88,7 @@ blaze-leb128	16
 blaze-lex	4
 blaze-lint	269
 blaze-lint-defs	26
-blaze-lir	1416
+blaze-lir	1320
 blaze-lower	325
 blaze-machine	17
 blaze-manifest	5
@@ -136,7 +136,7 @@ blaze-sysmon	3
 blaze-tar	42
 blaze-term-api	1
 blaze-text-size	2
-blaze-tier	114
+blaze-tier	108
 blaze-tiling	7
 blaze-toolchain	25
 blaze-trace	47

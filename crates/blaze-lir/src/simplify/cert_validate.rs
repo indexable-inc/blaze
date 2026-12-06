@@ -2847,9 +2847,9 @@ fn validate_canonical_loop_bv_lrat<'a>(
     let mut sym_phis: AVec<'a, BvVal> = AVec::with_capacity_in(k, alloc);
     for (j, &ty) in phi_tys.as_slice().iter().enumerate() {
         let Some(phi_name) = phi_label(j) else {
-            let mut reason = AString::new_in(alloc);
-            let _ = write!(&mut reason, "canonical loop `{pass_name}` phi {j} exceeds max {MAX_LOOP_PHIS}");
-            return BvTranslationVerdict::Refused { reason };
+            return BvTranslationVerdict::Refused {
+                reason: AString::from_str_in("canonical loop phi index exceeds max", alloc),
+            };
         };
         let pval = match ty {
             BvScalarTy::Bool => BvVal::Bool(step_bv.add_bool_var(phi_name)),
