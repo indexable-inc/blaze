@@ -101,3 +101,75 @@ fn a_dependency_is_not_linted() {
     assert_eq!(recursions(&checked), 1, "the member's finding alone: {:?}", checked.ids);
     std::println!("lints: nothing printed in dep/src/lib.rs");
 }
+
+/// Rule 23 + Rule 102 causal test: `skip_lints = true` (set by `check_for_start` in
+/// `blaze build`/`run`/`test`/`export`) skips `Stage::Lints` completely (`planned == 0`,
+/// `entered == 0`), certifies on repeat start runs, and sets `Printed::lints_skipped` so a
+/// subsequent `blaze check` (`skip_lints = false`) NEVER falsely certifies — it enters ONLY
+/// `Stage::Lints` while reusing standing `Heads` and `Bodies` (0 re-entered).
+#[test]
+fn skip_lints_omits_stage_lints_and_never_certifies_for_blaze_check() {
+    let io = workspace(44, LINTED);
+    let check_with_skip = |skip_lints: bool| {
+        check_opts::<fix::Atomic>(
+            &io,
+            &|| {
+                let mut opts = engine_check_tests::opts(&io, 2, false);
+                opts.skip_lints = skip_lints;
+                opts
+            },
+            View::Person,
+            None,
+        )
+    };
+
+    // 1. Cold check with `skip_lints = true` (as `check_for_start` runs): 0 Stage::Lints tasks!
+    let start_cold = check_with_skip(true);
+    assert_eq!((start_cold.failures, start_cold.errors), (0, 0), "{}", start_cold.profile);
+    assert_eq!(
+        start_cold.entered(blaze_engine::Stage::Lints),
+        0,
+        "skip_lints=true must enter 0 Stage::Lints tasks:\n{}",
+        start_cold.profile
+    );
+    assert_eq!(recursions(&start_cold), 0, "no lint findings when Stage::Lints is skipped");
+
+    // 2. Repeat with `skip_lints = true`: hits fast certificate path (0 tasks entered).
+    let start_repeat = check_with_skip(true);
+    assert_eq!(start_repeat.engine().entered, 0, "repeat skip_lints=true must hit certificate:\n{}", start_repeat.profile);
+    assert_eq!(start_repeat.entered(blaze_engine::Stage::Lints), 0);
+
+    // 3. Subsequent `blaze check` (`skip_lints = false`) on the SAME workspace & store MUST NOT
+    //    certify from the lint-skipped answer: it runs `Stage::Lints` (3 files) and surfaces the
+    //    `recursion` warning while reusing standing `Heads` and `Bodies` (0 re-entered!).
+    let full_check = check_with_skip(false);
+    assert_eq!((full_check.failures, full_check.errors), (0, 0), "{}", full_check.profile);
+    assert_eq!(
+        full_check.entered(blaze_engine::Stage::Lints),
+        3,
+        "blaze check after skip_lints=true must run Stage::Lints for all 3 files:\n{}",
+        full_check.profile
+    );
+    assert_eq!(
+        full_check.entered(blaze_engine::Stage::Bodies),
+        0,
+        "blaze check after skip_lints=true must reuse standing Bodies:\n{}",
+        full_check.profile
+    );
+    assert_eq!(
+        full_check.entered(blaze_engine::Stage::Heads),
+        0,
+        "blaze check after skip_lints=true must reuse standing Heads:\n{}",
+        full_check.profile
+    );
+    assert_eq!(recursions(&full_check), 1, "blaze check must surface recursion warning");
+
+    // 4. Subsequent `skip_lints = true` after full `blaze check` certifies immediately (0 entered).
+    let start_after_check = check_with_skip(true);
+    assert_eq!(
+        start_after_check.engine().entered,
+        0,
+        "skip_lints=true after full blaze check must certify immediately:\n{}",
+        start_after_check.profile
+    );
+}
