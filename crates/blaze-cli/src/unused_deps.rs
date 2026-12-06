@@ -981,6 +981,7 @@ fn member_checked_completely(
     finished: &blaze_engine::Finished<'_>,
     outlined: &[Outlined<'_>],
     skipped_roots: &[&str],
+    eager_bodies: Option<&crate::engine_check::ScopedUnits>,
 ) -> bool {
     let Some(member) = members.get(member_idx) else {
         return false;
@@ -1021,6 +1022,13 @@ fn member_checked_completely(
     for r in 0..count {
         if !list.member(r) || list.package(r) != member.package {
             continue;
+        }
+        // Under demand-driven dependency body checking (`CheckScope::Bin` via `check_for_start`),
+        // non-target transitive workspace dependencies skip eager `Stage::Bodies` even though
+        // their `CrateScope` succeeded: without body semantic-dep sidecars, unused-dependency
+        // detection would false-positive on every body-only dependency.
+        if eager_bodies.is_some_and(|eb| !eb.allows(r)) {
+            return false;
         }
         saw_member_crate = true;
         let scope_name = blaze_drive::key::crate_scope_name(&list.key(r));
@@ -1141,6 +1149,7 @@ pub(crate) fn collect(
     records: &crate::engine_check::RecordKeys<'_>,
     outlined: &[Outlined<'_>],
     skipped_roots: &[&str],
+    eager_bodies: Option<&crate::engine_check::ScopedUnits>,
     lines: &mut Lines<'_>,
     kept_keys: &mut blaze_engine::SVec<'_, Key>,
     frame: &Frame,
@@ -1235,7 +1244,6 @@ pub(crate) fn collect(
         if member.deps.is_empty() {
             continue;
         }
-
         // Fast early skip when the manifest explicitly allows `unused_dependency` (and crate roots
         // do not re-enable it), avoiding any `finished.answer` row queries for allowed members.
         let mut code_level_cache: Option<UnusedDepLevel> = None;
@@ -1276,7 +1284,7 @@ pub(crate) fn collect(
             }
         }
 
-        if !member_checked_completely(member_idx, members, names, finished, outlined, skipped_roots) {
+        if !member_checked_completely(member_idx, members, names, finished, outlined, skipped_roots, eager_bodies) {
             continue;
         }
 

@@ -306,6 +306,10 @@ impl<'a, P: FrontEnd> FrontEnd for Asked<'a, P> {
         r
     }
 
+    fn trait_of_method(&self, method: ItemKey) -> Option<ItemKey> {
+        self.inner.trait_of_method(method)
+    }
+
     fn object_table(&mut self, t: ItemKey) -> Result<bool, RunError> {
         let r = self.inner.object_table(t);
         self.note(format_args!("object_table {t:?}"), |o| match &r {
