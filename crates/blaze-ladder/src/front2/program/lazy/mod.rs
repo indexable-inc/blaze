@@ -290,57 +290,90 @@ pub type SharedLazyFrontHandle = std::sync::Arc<shared::SharedLazyFront, blaze_o
 
 type SharedFrontSlot = RefCell<Option<SharedLazyFrontHandle>>;
 
-/// Frame-allocated `Sync` bridge exposing an attached [`SharedLazyFront`] as
+const BRIDGE_EMPTY: u8 = 0;
+const BRIDGE_INITIALIZING: u8 = 1;
+const BRIDGE_ATTACHED: u8 = 2;
+const BRIDGE_CLEARED: u8 = 3;
+
+/// Frame-allocated lock-free `Sync` bridge exposing an attached [`SharedLazyFront`] as
 /// `&'n dyn VerifiedTextCache` for [`crate::front2::tables::head::FrozenImportCache::with_shared_verified`]
-/// with zero `unsafe`, zero lock overhead when unattached, zero nested locking, and deterministic
-/// `Arc` release on [`LazyProgram::drop`] (Rules 11, 12, 70, 74).
+/// with 1 `Acquire` load and 0 atomic RMWs per hot probe (no `ReadLock`, no `Arc::clone` per
+/// lookup) and deterministic `Arc` release on [`LazyProgram::drop`] (Rules 11, 12, 70, 74).
 pub(super) struct VerifiedTextsBridge {
-    attached: core::sync::atomic::AtomicBool,
-    slot: blaze_core::lock::ReadLock<Option<SharedLazyFrontHandle>>,
+    state: core::sync::atomic::AtomicU8,
+    ptr: core::sync::atomic::AtomicPtr<shared::SharedLazyFront>,
+    held: core::cell::UnsafeCell<core::mem::MaybeUninit<SharedLazyFrontHandle>>,
 }
+
+// SAFETY: `held` is written at most once by the sole CAS winner transitioning `state` from
+// `BRIDGE_EMPTY` to `BRIDGE_INITIALIZING` before `ptr` and `BRIDGE_ATTACHED` are published with
+// `Release`, never touched by `contains`/`insert`, and dropped at most once in `clear` during
+// exclusive `LazyProgram::drop` teardown. `SharedLazyFront` is `Sync`.
+unsafe impl Sync for VerifiedTextsBridge {}
 
 impl VerifiedTextsBridge {
     fn new() -> Self {
         Self {
-            attached: core::sync::atomic::AtomicBool::new(false),
-            slot: blaze_core::lock::ReadLock::new("lazy.verified_bridge", None),
+            state: core::sync::atomic::AtomicU8::new(BRIDGE_EMPTY),
+            ptr: core::sync::atomic::AtomicPtr::new(core::ptr::null_mut()),
+            held: core::cell::UnsafeCell::new(core::mem::MaybeUninit::uninit()),
         }
     }
 
     fn attach(&self, shared: &SharedLazyFrontHandle) {
-        let mut guard = self.slot.write();
-        if guard.is_none() {
-            *guard = Some(std::sync::Arc::clone(shared));
-            self.attached.store(true, core::sync::atomic::Ordering::Release);
+        use core::sync::atomic::Ordering;
+        if self
+            .state
+            .compare_exchange(BRIDGE_EMPTY, BRIDGE_INITIALIZING, Ordering::Acquire, Ordering::Relaxed)
+            .is_err()
+        {
+            return;
         }
+        let cloned = std::sync::Arc::clone(shared);
+        let raw = std::sync::Arc::as_ptr(&cloned);
+        // SAFETY: sole writer while `state == BRIDGE_INITIALIZING`; readers only observe `ptr`
+        // after the `Release` store below and never read `self.held`.
+        unsafe { (*self.held.get()).write(cloned) };
+        self.ptr.store(raw.cast_mut(), Ordering::Release);
+        self.state.store(BRIDGE_ATTACHED, Ordering::Release);
     }
 
     fn clear(&self) {
-        self.attached.store(false, core::sync::atomic::Ordering::Release);
-        let mut guard = self.slot.write();
-        let _ = guard.take();
+        use core::sync::atomic::Ordering;
+        if self.state.swap(BRIDGE_CLEARED, Ordering::AcqRel) == BRIDGE_ATTACHED {
+            self.ptr.store(core::ptr::null_mut(), Ordering::Release);
+            // SAFETY: `clear` runs exclusively from `LazyProgram::drop(&mut self)` after every
+            // handle borrowing this bridge (`shared_import_cache`, `seed`) has been dropped;
+            // `state` was `BRIDGE_ATTACHED` so `held` was initialized by `attach` and
+            // `swap(BRIDGE_CLEARED)` guarantees reclamation runs at most once.
+            unsafe { (*self.held.get()).assume_init_drop() };
+        }
     }
 }
 
 impl crate::front2::tables::head::VerifiedTextCache for VerifiedTextsBridge {
     #[inline]
     fn contains(&self, entry: crate::front2::tables::head::VerifiedTextKey) -> bool {
-        if !self.attached.load(core::sync::atomic::Ordering::Acquire) {
+        let ptr = self.ptr.load(core::sync::atomic::Ordering::Acquire);
+        if ptr.is_null() {
             return false;
         }
-        let shared = self.slot.read().clone();
-        shared.is_some_and(|s| crate::front2::tables::head::VerifiedTextCache::contains(&*s, entry))
+        // SAFETY: `ptr` is non-null only while `BRIDGE_ATTACHED` (before `LazyProgram::drop` calls
+        // `clear` after dropping all borrowers). The `Arc` refcount is held alive by `self` until
+        // `clear`, so `&*ptr` is valid for this call with 1 plain load and 0 RMWs.
+        let shared = unsafe { &*ptr };
+        crate::front2::tables::head::VerifiedTextCache::contains(shared, entry)
     }
 
     #[inline]
     fn insert(&self, entry: crate::front2::tables::head::VerifiedTextKey) {
-        if !self.attached.load(core::sync::atomic::Ordering::Acquire) {
+        let ptr = self.ptr.load(core::sync::atomic::Ordering::Acquire);
+        if ptr.is_null() {
             return;
         }
-        let shared = self.slot.read().clone();
-        if let Some(s) = shared {
-            crate::front2::tables::head::VerifiedTextCache::insert(&*s, entry);
-        }
+        // SAFETY: same as `contains`.
+        let shared = unsafe { &*ptr };
+        crate::front2::tables::head::VerifiedTextCache::insert(shared, entry);
     }
 }
 
@@ -1220,5 +1253,46 @@ impl<'n, S: PositionSource<'n>> LazyProgram<'n, S> {
             }
         }
         None
+    }
+}
+
+#[cfg(test)]
+mod verified_bridge_tests {
+    use super::*;
+    use crate::front2::tables::head::{VerifiedTextCache, VerifiedTextKey};
+
+    #[test]
+    fn lock_free_verified_texts_bridge_attach_lookup_and_clear_releases_arc() {
+        let alloc = blaze_own::testing::heap().shared();
+        let shared: SharedLazyFrontHandle =
+            std::sync::Arc::new_in(shared::SharedLazyFront::new_in(alloc), alloc);
+        let bridge = VerifiedTextsBridge::new();
+        let key: VerifiedTextKey = (ItemKey(42), None, [0xAB; 32], 128, 0x1234_5678);
+
+        // Unattached: plain null load, no-op insert/contains.
+        assert!(!bridge.contains(key));
+        bridge.insert(key);
+        assert!(!bridge.contains(key));
+        assert_eq!(std::sync::Arc::strong_count(&shared), 1);
+
+        // Attach once (idempotent on second call).
+        bridge.attach(&shared);
+        assert_eq!(std::sync::Arc::strong_count(&shared), 2);
+        bridge.attach(&shared);
+        assert_eq!(std::sync::Arc::strong_count(&shared), 2);
+
+        // Hot lookups and inserts route through lock-free AtomicPtr load.
+        assert!(!bridge.contains(key));
+        bridge.insert(key);
+        assert!(bridge.contains(key));
+
+        // Clear deterministically releases the held Arc refcount and makes subsequent calls no-ops.
+        bridge.clear();
+        assert_eq!(std::sync::Arc::strong_count(&shared), 1);
+        assert!(!bridge.contains(key));
+        // Double clear & attach-after-clear are safe no-ops.
+        bridge.clear();
+        bridge.attach(&shared);
+        assert_eq!(std::sync::Arc::strong_count(&shared), 1);
     }
 }

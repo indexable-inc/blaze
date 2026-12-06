@@ -28,15 +28,28 @@
 //! - [`Chan::close`] never waits: later sends get their value back as [`Closed`], and receivers
 //!   drain what is left before they see it.
 //! - Values come out in the order they went in, each once.
-//! - The logic is a sans-IO ring (`Queue`) under one named lock and two signals; its waits are
-//!   [`crate::sync`]'s one condition wait (virtual time on the simulation, the wall clock
-//!   between threads). Both kinds are this one type, told apart by its [`Messages`] parameter
+//! - The ring (`Queue`) is a lock-free bounded Vyukov MPMC atomic ring buffer (per-slot `AtomicUsize`
+//!   sequence number with `2 * pos` / `2 * pos + 1` encoding supporting any `NonZeroUsize` capacity
+//!   including 1, cache-line-padded `head`/`tail` cursors with `CLOSED_BIT` packed into `tail` for
+//!   linearizable close). Fast-path `send`/`recv`/`try_send`/`try_recv` never acquire a lock; the
+//!   slow-path `Signal` pair (`not_empty`/`not_full`) is touched only when the ring is full/empty
+//!   or a waiter is parked. Both kinds are this one type, told apart by its [`Messages`] parameter
 //!   (rule strategy-is-a-type-parameter): only the constructors differ.
-//! - Cost: one allocation of `capacity` slots when made; a send or receive is a lock, a copy of
-//!   the value into or out of its slot and, when the other side may wait, a notify.
+//! - Cost: one allocation of `capacity` slots when made; an uncontended send or receive is one
+//!   CAS, a copy/move of the value into or out of its slot, and an atomic load of the waiter count.
 
-use core::alloc::Allocator;
-use core::{fmt, marker::PhantomData, num::NonZeroUsize};
+use core::{
+    alloc::Allocator,
+    cell::UnsafeCell,
+    fmt,
+    marker::PhantomData,
+    mem::MaybeUninit,
+    num::NonZeroUsize,
+};
+#[cfg(blaze_check)]
+use blaze_check::sync::atomic::{AtomicUsize, Ordering, fence};
+#[cfg(not(blaze_check))]
+use core::sync::atomic::{AtomicUsize, Ordering, fence};
 
 use blaze_own::Vec;
 
@@ -44,7 +57,7 @@ use crate::{
     Plant, Stopped,
     cx::Cx,
     flat::Flat,
-    sync::{Lock, Signal, wait_ready},
+    sync::{CachePadded, Lock, Signal, SpinWait, wait_ready},
 };
 
 /// What a channel's messages may be: [`Copies`] (flat values, from [`bounded`]) or [`Moves`]
@@ -70,10 +83,16 @@ impl Messages for Moves {
     const KIND: &'static str = "owned";
 }
 
-/// A bounded channel. See the module's doc. Made by [`bounded`] (flat messages, the default
-/// `M`) or [`owned`] ([`OwnedChan`]).
+/// A bounded lock-free MPMC channel. See the module's doc. Made by [`bounded`] (flat messages,
+/// the default `M`) or [`owned`] ([`OwnedChan`]).
 pub struct Chan<T, A: Allocator, M: Messages = Copies> {
-    queue: Lock<Queue<T, A>>,
+    name: &'static str,
+    queue: Queue<T, A>,
+    /// Slow-path parking gate: never touched on the fast path unless a waiter is parked or the
+    /// channel is closing.
+    wait_lock: Lock<()>,
+    send_waiters: CachePadded<AtomicUsize>,
+    recv_waiters: CachePadded<AtomicUsize>,
     not_empty: Signal,
     not_full: Signal,
     messages: PhantomData<M>,
@@ -140,17 +159,67 @@ pub(crate) enum Slip {
     BackForgetsFront,
 }
 
-/// The channel's state: a sans-IO ring, its every step a function of it and its argument.
+/// Bit 0 of [`Queue::tail`] marks a closed channel so `close()` linearizes atomically against
+/// concurrent producer `tail` CASes without a lock.
+const CLOSED_BIT: usize = 1;
+
+/// One slot of the Vyukov bounded MPMC ring.
 ///
-/// Invariants: `slots.len()` is the capacity and never changes; the `len` slots from `front`,
-/// wrapping, hold values and every other slot holds none.
+/// Sequence invariant (`seq` starts at `2 * i` for slot `i`):
+/// - `seq == 2 * pos`: slot is empty and ready for producer `pos` to claim and write.
+/// - `seq == 2 * pos + 1`: slot holds an initialized `T` ready for consumer `pos` to claim and read.
+/// - After consumer `pos` reads `val`, it stores `seq = 2 * (pos + slots.len())` with `Release`.
+///
+/// Using `2 * pos` / `2 * pos + 1` keeps write-ready and read-ready sequence numbers disjoint even
+/// when `capacity == 1`.
+struct Slot<T> {
+    seq: AtomicUsize,
+    val: UnsafeCell<MaybeUninit<T>>,
+}
+
+/// Lock-free bounded Vyukov MPMC ring buffer.
+///
+/// Invariants: `slots.len()` never changes after construction; `tail >> 1` is the next producer
+/// ticket (bit 0 = [`CLOSED_BIT`]); `head` is the next consumer ticket; at most one thread owns
+/// `slot.val` at any instant, synchronized by Acquire/Release on `slot.seq`.
 pub(crate) struct Queue<T, A: Allocator> {
-    slots: Vec<Option<T>, A>,
-    front: usize,
-    len: usize,
-    closed: bool,
-    plant: Plant,
+    slots: Vec<Slot<T>, A>,
+    /// `slots.len() - 1` when `slots.len()` is a power of two, `usize::MAX` otherwise.
+    mask: usize,
+    tail: CachePadded<AtomicUsize>,
+    head: CachePadded<AtomicUsize>,
+    #[cfg(test)]
     slip: Slip,
+}
+
+// SAFETY: `Queue` transfers ownership of `T` between threads strictly via per-slot Acquire/Release
+// sequence numbers so at most one thread accesses `slot.val` at a time. `slots` is never
+// reallocated after construction and `alloc` is used only on drop.
+#[expect(unsafe_code, reason = "Vyukov MPMC ring enforces exclusive slot access via atomic sequence numbers")]
+unsafe impl<T: Send, A: Allocator + Send> Send for Queue<T, A> {}
+#[expect(unsafe_code, reason = "Vyukov MPMC ring enforces exclusive slot access via atomic sequence numbers")]
+unsafe impl<T: Send, A: Allocator + Send> Sync for Queue<T, A> {}
+
+impl<T, A: Allocator> Drop for Queue<T, A> {
+    fn drop(&mut self) {
+        if !core::mem::needs_drop::<T>() {
+            return;
+        }
+        let head = self.head.load(Ordering::Relaxed);
+        let tail = self.tail.load(Ordering::Relaxed) >> 1;
+        for pos in head..tail {
+            let idx = self.slot_index(pos);
+            let slot = &self.slots[idx];
+            if slot.seq.load(Ordering::Relaxed) == pos.wrapping_mul(2).wrapping_add(1) {
+                // SAFETY: `seq == 2*pos + 1` means this slot holds an initialized `T` that was
+                // never popped, and `&mut self` guarantees exclusive ownership on drop.
+                #[expect(unsafe_code, reason = "dropping unread initialized Vyukov ring slot on Queue drop")]
+                unsafe {
+                    (*slot.val.get()).assume_init_drop();
+                }
+            }
+        }
+    }
 }
 
 /// Why [`Queue::offer`] refused a value.
@@ -173,75 +242,216 @@ impl<T, A: Allocator> Queue<T, A> {
     }
 
     pub(crate) fn slipped(capacity: NonZeroUsize, alloc: A, plant: Plant, slip: Slip) -> Queue<T, A> {
-        let mut slots = Vec::with_capacity_in(capacity.get(), alloc);
-        slots.resize_with(capacity.get(), || None);
-        Queue { slots, front: 0, len: 0, closed: false, plant, slip }
+        let cap = match plant {
+            Plant::ChanPassesCapacity => capacity.get() + 1,
+            Plant::None | Plant::SubdirKeepsParent | Plant::OpenCreates | Plant::LexicalParent | Plant::WaitIgnoresDeadline | Plant::UntilWidens | Plant::WaitIgnoresCancel | Plant::ArenaUnlimited | Plant::SyncSkipped | Plant::EnvOnlyReplaces | Plant::CancelSkipsWait | Plant::CloseSkipsSync | Plant::JoinDropsFailure | Plant::OffersIgnored | Plant::OnlyWidens | Plant::KvPutUnsynced | Plant::LocalDropsChunk | Plant::HttpOnlyIgnored | Plant::BudgetCheckedAfter | Plant::KeyIgnoresLast | Plant::MemoNeverEvicts | Plant::MemoSharesPoints | Plant::NestedUnderGrandparent | Plant::PublishBeforeRename | Plant::DurableSkipsNameSync | Plant::UnsyncedRenameSyncs | Plant::FlushedBeforeFlush | Plant::StaleFlushedCloned | Plant::ParJoinsInRunOrder | Plant::FreezeLeaks | Plant::SwapFreesAtOnce | Plant::FlightComputesTwice | Plant::PublishOnceOverwrites | Plant::OrderTokenTwice | Plant::TaskMigrates | Plant::AncestorsUnbounded | Plant::SharedTemporary | Plant::ReplaceOnPublish => capacity.get(),
+        };
+        let mut slots = Vec::with_capacity_in(cap, alloc);
+        for i in 0..cap {
+            slots.push(Slot {
+                seq: AtomicUsize::new(i.wrapping_mul(2)),
+                val: UnsafeCell::new(MaybeUninit::uninit()),
+            });
+        }
+        let mask = if cap.is_power_of_two() { cap - 1 } else { usize::MAX };
+        #[cfg(not(test))]
+        let _ = slip;
+        Queue {
+            slots,
+            mask,
+            tail: CachePadded::new(AtomicUsize::new(0)),
+            head: CachePadded::new(AtomicUsize::new(0)),
+            #[cfg(test)]
+            slip,
+        }
     }
 
-    /// The slot `offset` places after the front, wrapping: `offset` is at most the capacity,
-    /// so one subtraction wraps it.
-    fn at(&self, offset: usize) -> usize {
-        let capacity = self.slots.len();
-        let at = self.front + offset;
-        match at >= capacity {
-            true => at - capacity,
-            false => at,
+    #[inline]
+    fn slot_index(&self, pos: usize) -> usize {
+        if self.mask != usize::MAX {
+            pos & self.mask
+        } else {
+            pos % self.slots.len()
         }
+    }
+
+    #[inline]
+    fn push_slot_index(&self, pos: usize) -> usize {
+        #[cfg(test)]
+        if self.slip == Slip::BackForgetsFront {
+            let head = self.head.load(Ordering::Relaxed);
+            return self.slot_index(pos.wrapping_sub(head));
+        }
+        self.slot_index(pos)
+    }
+
+    /// Lock-free MPMC enqueue: writes `value` into the next free slot if open and not full.
+    pub(crate) fn try_push(&self, value: T) -> Result<(), Offer<T>> {
+        let mut raw_tail = self.tail.load(Ordering::Relaxed);
+        loop {
+            if (raw_tail & CLOSED_BIT) != 0 {
+                return Err(Offer::Closed(value));
+            }
+            let pos = raw_tail >> 1;
+            let idx = self.push_slot_index(pos);
+            let slot = &self.slots[idx];
+            let seq = slot.seq.load(Ordering::Acquire);
+            let want = pos.wrapping_mul(2);
+            let diff = seq.wrapping_sub(want) as isize;
+            if diff == 0 {
+                let next_raw = pos.wrapping_add(1) << 1;
+                match self.tail.compare_exchange_weak(
+                    raw_tail,
+                    next_raw,
+                    Ordering::AcqRel,
+                    Ordering::Relaxed,
+                ) {
+                    Ok(_) => {
+                        // SAFETY: winning `tail` CAS grants exclusive write access to `slot` for
+                        // ticket `pos`; `Acquire` on `slot.seq` synchronized with the prior
+                        // consumer's `Release` store.
+                        #[expect(unsafe_code, reason = "exclusive write to claimed Vyukov ring slot")]
+                        unsafe {
+                            (*slot.val.get()).write(value);
+                        }
+                        slot.seq.store(want.wrapping_add(1), Ordering::Release);
+                        return Ok(());
+                    }
+                    Err(observed) => raw_tail = observed,
+                }
+            } else if diff < 0 {
+                let now_tail = self.tail.load(Ordering::Acquire);
+                if (now_tail & CLOSED_BIT) != 0 {
+                    return Err(Offer::Closed(value));
+                }
+                if now_tail != raw_tail {
+                    raw_tail = now_tail;
+                    continue;
+                }
+                return Err(Offer::Full(value));
+            } else {
+                let now_tail = self.tail.load(Ordering::Relaxed);
+                #[cfg(test)]
+                if self.slip == Slip::BackForgetsFront && now_tail == raw_tail {
+                    return Err(Offer::Full(value));
+                }
+                raw_tail = now_tail;
+            }
+        }
+    }
+
+    /// Lock-free MPMC dequeue: pops the oldest value, draining any in-flight producers before
+    /// reporting [`Take::Closed`].
+    pub(crate) fn try_pop(&self) -> Result<T, Take> {
+        let mut pos = self.head.load(Ordering::Acquire);
+        let mut spin = SpinWait::new();
+        loop {
+            let idx = self.slot_index(pos);
+            let slot = &self.slots[idx];
+            let seq = slot.seq.load(Ordering::Acquire);
+            let want = pos.wrapping_mul(2).wrapping_add(1);
+            let diff = seq.wrapping_sub(want) as isize;
+            if diff == 0 {
+                let next_pos = pos.wrapping_add(1);
+                match self.head.compare_exchange_weak(
+                    pos,
+                    next_pos,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                ) {
+                    Ok(_) => {
+                        // SAFETY: winning `head` CAS grants exclusive read access to `slot` for
+                        // ticket `pos`; `Acquire` on `slot.seq` synchronized with the producer's
+                        // `Release` store after writing `val`.
+                        #[expect(unsafe_code, reason = "exclusive read from claimed Vyukov ring slot")]
+                        let value = unsafe { (*slot.val.get()).assume_init_read() };
+                        let next_seq = pos.wrapping_add(self.slots.len()).wrapping_mul(2);
+                        slot.seq.store(next_seq, Ordering::Release);
+                        return Ok(value);
+                    }
+                    Err(observed) => pos = observed,
+                }
+            } else if diff < 0 {
+                let raw_tail = self.tail.load(Ordering::Acquire);
+                let tail_pos = raw_tail >> 1;
+                let closed = (raw_tail & CLOSED_BIT) != 0;
+                if (tail_pos.wrapping_sub(pos) as isize) <= 0 {
+                    let now_head = self.head.load(Ordering::Acquire);
+                    if now_head != pos {
+                        pos = now_head;
+                        continue;
+                    }
+                    return Err(if closed { Take::Closed } else { Take::Empty });
+                }
+                let now_head = self.head.load(Ordering::Acquire);
+                if now_head != pos {
+                    pos = now_head;
+                    continue;
+                }
+                if closed {
+                    // A producer claimed `pos` before `close()` and is finishing writing `T` +
+                    // publishing `slot.seq`. Yield until it publishes or another consumer pops it
+                    // so a closed channel never loses an in-flight message.
+                    if !spin.spin() {
+                        spin = SpinWait::new();
+                    }
+                    continue;
+                }
+                return Err(Take::Empty);
+            } else {
+                pos = self.head.load(Ordering::Acquire);
+            }
+        }
+    }
+
+    /// Marks the ring closed atomically so all subsequent pushes fail with [`Offer::Closed`].
+    pub(crate) fn close_concurrent(&self) {
+        self.tail.fetch_or(CLOSED_BIT, Ordering::AcqRel);
     }
 
     /// `value` in at the back, if there is room and the queue is open.
+    #[cfg(test)]
     pub(crate) fn offer(&mut self, value: T) -> Result<(), Offer<T>> {
-        if self.closed {
-            return Err(Offer::Closed(value));
-        }
-        let capacity = self.slots.len();
-        let room = match self.plant {
-            Plant::ChanPassesCapacity => self.len <= capacity,
-            Plant::None | Plant::SubdirKeepsParent | Plant::OpenCreates | Plant::LexicalParent | Plant::WaitIgnoresDeadline | Plant::UntilWidens | Plant::WaitIgnoresCancel | Plant::ArenaUnlimited | Plant::SyncSkipped | Plant::EnvOnlyReplaces | Plant::CancelSkipsWait | Plant::CloseSkipsSync | Plant::JoinDropsFailure | Plant::OffersIgnored | Plant::OnlyWidens | Plant::KvPutUnsynced | Plant::LocalDropsChunk | Plant::HttpOnlyIgnored | Plant::BudgetCheckedAfter | Plant::KeyIgnoresLast | Plant::MemoNeverEvicts | Plant::MemoSharesPoints | Plant::NestedUnderGrandparent | Plant::PublishBeforeRename | Plant::DurableSkipsNameSync | Plant::UnsyncedRenameSyncs | Plant::FlushedBeforeFlush | Plant::StaleFlushedCloned | Plant::ParJoinsInRunOrder | Plant::FreezeLeaks | Plant::SwapFreesAtOnce | Plant::FlightComputesTwice | Plant::PublishOnceOverwrites | Plant::OrderTokenTwice | Plant::TaskMigrates | Plant::AncestorsUnbounded | Plant::SharedTemporary | Plant::ReplaceOnPublish => self.len < capacity,
-        };
-        if !room {
-            return Err(Offer::Full(value));
-        }
-        let back = match self.slip {
-            Slip::None => self.at(self.len),
-            Slip::BackForgetsFront => self.len % capacity,
-        };
-        self.slots[back] = Some(value);
-        self.len += 1;
-        Ok(())
+        self.try_push(value)
     }
 
     /// The value at the front: once the queue is closed, what is left, then `Closed`.
+    #[cfg(test)]
     pub(crate) fn take(&mut self) -> Result<T, Take> {
-        if self.len == 0 {
-            return Err(match self.closed {
-                true => Take::Closed,
-                false => Take::Empty,
-            });
-        }
-        let front = self.front;
-        let value = self.slots[front].take();
-        self.front = self.at(1);
-        self.len -= 1;
-        match value {
-            Some(value) => Ok(value),
-            None => unreachable!("bstd::sync::chan: the ring's front slot {front} was empty with values held (its invariant)"),
-        }
+        self.try_pop()
     }
 
+    #[cfg(test)]
     pub(crate) fn close(&mut self) {
-        self.closed = true;
+        self.close_concurrent();
     }
 
     pub(crate) fn len(&self) -> usize {
-        self.len
+        let tail = self.tail.load(Ordering::Acquire) >> 1;
+        let head = self.head.load(Ordering::Acquire);
+        tail.saturating_sub(head).min(self.slots.len())
+    }
+}
+
+/// Decrements a parked waiter counter on every exit path (including cancellation, deadline, or
+/// unwind) so `send_waiters` / `recv_waiters` never leak.
+struct WaiterGuard<'a>(&'a AtomicUsize);
+
+impl Drop for WaiterGuard<'_> {
+    #[inline]
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
     }
 }
 
 impl<T, A: Allocator, M: Messages> Chan<T, A, M> {
     fn made(name: &'static str, capacity: NonZeroUsize, alloc: A, plant: Plant, slip: Slip) -> Chan<T, A, M> {
         Chan {
-            queue: Lock::new(name, Queue::slipped(capacity, alloc, plant, slip)),
+            name,
+            queue: Queue::slipped(capacity, alloc, plant, slip),
+            wait_lock: Lock::new(name, ()),
+            send_waiters: CachePadded::new(AtomicUsize::new(0)),
+            recv_waiters: CachePadded::new(AtomicUsize::new(0)),
             not_empty: Signal::new(name),
             not_full: Signal::new(name),
             messages: PhantomData,
@@ -262,17 +472,91 @@ impl<T, A: Allocator, M: Messages> Chan<T, A, M> {
 
     /// The channel's name: what its errors and its waits' spans say.
     pub fn name(&self) -> &'static str {
-        self.queue.name()
+        self.name
+    }
+
+    #[inline]
+    fn wake_receiver_if_waiting(&self) {
+        fence(Ordering::SeqCst);
+        if self.recv_waiters.load(Ordering::Relaxed) > 0 {
+            let _guard = self.wait_lock.lock_briefly();
+            self.not_empty.notify_one();
+        }
+    }
+
+    #[inline]
+    fn wake_sender_if_waiting(&self) {
+        fence(Ordering::SeqCst);
+        if self.send_waiters.load(Ordering::Relaxed) > 0 {
+            let _guard = self.wait_lock.lock_briefly();
+            self.not_full.notify_one();
+        }
     }
 
     /// Sends `value`, waiting for room until `cx`'s deadline or cancellation; a send that does
-    /// not deliver gives `value` back.
+    /// not deliver gives `value` back. Lock-free on the fast path.
     pub fn send(&self, cx: &Cx, value: T) -> Result<(), SendError<T>> {
         let chan = self.name();
-        let mut held = Some(value);
-        let sent = wait_ready(cx, &self.queue, &self.not_full, |queue| {
+        if let Err(stopped) = cx.check() {
+            return Err(SendError::Stopped { value, stopped });
+        }
+        // Fast path: 100% lock-free Vyukov CAS.
+        let mut held = match self.queue.try_push(value) {
+            Ok(()) => {
+                self.wake_receiver_if_waiting();
+                return Ok(());
+            }
+            Err(Offer::Closed(value)) => return Err(SendError::Closed(Closed { chan, value })),
+            Err(Offer::Full(value)) => Some(value),
+        };
+        let io = cx.io();
+        if io.with_sim(|_| ()).is_some() {
+            let sent = cx.wait_for(io, || {
+                let value = held.take()?;
+                match self.queue.try_push(value) {
+                    Ok(()) => Some(Ok(())),
+                    Err(Offer::Closed(value)) => Some(Err(value)),
+                    Err(Offer::Full(value)) => {
+                        held = Some(value);
+                        None
+                    }
+                }
+            });
+            return match (sent, held) {
+                (Ok(Ok(())), _) => Ok(()),
+                (Ok(Err(value)), _) => Err(SendError::Closed(Closed { chan, value })),
+                (Err(stopped), Some(value)) => Err(SendError::Stopped { value, stopped }),
+                (Err(stopped), None) => unreachable!("bstd::sync::chan {chan}: a stopped send kept its value ({stopped})"),
+            };
+        }
+        // Brief bounded spin before parking to catch tight producer/consumer handoffs lock-free.
+        let mut spin = SpinWait::new();
+        while spin.pause() {
+            if let Some(value) = held.take() {
+                match self.queue.try_push(value) {
+                    Ok(()) => {
+                        self.wake_receiver_if_waiting();
+                        return Ok(());
+                    }
+                    Err(Offer::Closed(value)) => return Err(SendError::Closed(Closed { chan, value })),
+                    Err(Offer::Full(value)) => held = Some(value),
+                }
+            }
+            if let Err(stopped) = cx.check() {
+                let value = match held {
+                    Some(v) => v,
+                    None => unreachable!("bstd::sync::chan {chan}: a stopped send kept its value ({stopped})"),
+                };
+                return Err(SendError::Stopped { value, stopped });
+            }
+        }
+        // Slow path: Dekker waiter registration + condition wait on `not_full`.
+        self.send_waiters.fetch_add(1, Ordering::SeqCst);
+        let waiter = WaiterGuard(&self.send_waiters);
+        fence(Ordering::SeqCst);
+        let sent = wait_ready(cx, &self.wait_lock, &self.not_full, |_| {
             let value = held.take()?;
-            match queue.offer(value) {
+            match self.queue.try_push(value) {
                 Ok(()) => Some(Ok(())),
                 Err(Offer::Closed(value)) => Some(Err(value)),
                 Err(Offer::Full(value)) => {
@@ -281,9 +565,10 @@ impl<T, A: Allocator, M: Messages> Chan<T, A, M> {
                 }
             }
         });
+        drop(waiter);
         match (sent, held) {
             (Ok(Ok(())), _) => {
-                self.not_empty.notify_one();
+                self.wake_receiver_if_waiting();
                 Ok(())
             }
             (Ok(Err(value)), _) => Err(SendError::Closed(Closed { chan, value })),
@@ -292,17 +577,12 @@ impl<T, A: Allocator, M: Messages> Chan<T, A, M> {
         }
     }
 
-    /// Sends `value` if there is room now; never waits.
+    /// Sends `value` if there is room now; never waits and never locks.
     pub fn try_send(&self, value: T) -> Result<(), SendError<T>> {
         let chan = self.name();
-        let Some(mut queue) = self.queue.try_lock() else {
-            return Err(SendError::Full { chan, value });
-        };
-        let offered = queue.offer(value);
-        drop(queue);
-        match offered {
+        match self.queue.try_push(value) {
             Ok(()) => {
-                self.not_empty.notify_one();
+                self.wake_receiver_if_waiting();
                 Ok(())
             }
             Err(Offer::Full(value)) => Err(SendError::Full { chan, value }),
@@ -311,17 +591,58 @@ impl<T, A: Allocator, M: Messages> Chan<T, A, M> {
     }
 
     /// The next value, waiting for one until `cx`'s deadline or cancellation; once the channel
-    /// is closed, what is left, then [`RecvError::Closed`].
+    /// is closed, what is left, then [`RecvError::Closed`]. Lock-free on the fast path.
     pub fn recv(&self, cx: &Cx) -> Result<T, RecvError> {
         let chan = self.name();
-        let got = wait_ready(cx, &self.queue, &self.not_empty, |queue| match queue.take() {
+        cx.check().map_err(RecvError::Stopped)?;
+        // Fast path: 100% lock-free Vyukov CAS.
+        match self.queue.try_pop() {
+            Ok(value) => {
+                self.wake_sender_if_waiting();
+                return Ok(value);
+            }
+            Err(Take::Closed) => return Err(RecvError::Closed { chan }),
+            Err(Take::Empty) => {}
+        }
+        let io = cx.io();
+        if io.with_sim(|_| ()).is_some() {
+            let got = cx.wait_for(io, || match self.queue.try_pop() {
+                Ok(value) => Some(Ok(value)),
+                Err(Take::Closed) => Some(Err(RecvError::Closed { chan })),
+                Err(Take::Empty) => None,
+            });
+            return match got {
+                Ok(Ok(value)) => Ok(value),
+                Ok(Err(closed)) => Err(closed),
+                Err(stopped) => Err(RecvError::Stopped(stopped)),
+            };
+        }
+        // Brief bounded spin before parking to catch tight producer/consumer handoffs lock-free.
+        let mut spin = SpinWait::new();
+        while spin.pause() {
+            match self.queue.try_pop() {
+                Ok(value) => {
+                    self.wake_sender_if_waiting();
+                    return Ok(value);
+                }
+                Err(Take::Closed) => return Err(RecvError::Closed { chan }),
+                Err(Take::Empty) => {}
+            }
+            cx.check().map_err(RecvError::Stopped)?;
+        }
+        // Slow path: Dekker waiter registration + condition wait on `not_empty`.
+        self.recv_waiters.fetch_add(1, Ordering::SeqCst);
+        let waiter = WaiterGuard(&self.recv_waiters);
+        fence(Ordering::SeqCst);
+        let got = wait_ready(cx, &self.wait_lock, &self.not_empty, |_| match self.queue.try_pop() {
             Ok(value) => Some(Ok(value)),
             Err(Take::Closed) => Some(Err(RecvError::Closed { chan })),
             Err(Take::Empty) => None,
         });
+        drop(waiter);
         match got {
             Ok(Ok(value)) => {
-                self.not_full.notify_one();
+                self.wake_sender_if_waiting();
                 Ok(value)
             }
             Ok(Err(closed)) => Err(closed),
@@ -329,17 +650,12 @@ impl<T, A: Allocator, M: Messages> Chan<T, A, M> {
         }
     }
 
-    /// The next value if there is one now; never waits.
+    /// The next value if there is one now; never waits and never locks.
     pub fn try_recv(&self) -> Result<T, RecvError> {
         let chan = self.name();
-        let Some(mut queue) = self.queue.try_lock() else {
-            return Err(RecvError::Empty { chan });
-        };
-        let taken = queue.take();
-        drop(queue);
-        match taken {
+        match self.queue.try_pop() {
             Ok(value) => {
-                self.not_full.notify_one();
+                self.wake_sender_if_waiting();
                 Ok(value)
             }
             Err(Take::Empty) => Err(RecvError::Empty { chan }),
@@ -347,17 +663,18 @@ impl<T, A: Allocator, M: Messages> Chan<T, A, M> {
         }
     }
 
-    /// Closes the channel; never waits beyond the queue's own lock, which is held only for a
-    /// move. Every sender and receiver waiting is woken to see it.
+    /// Closes the channel atomically and wakes every parked sender and receiver.
     pub fn close(&self) {
-        self.queue.lock_briefly().close();
+        self.queue.close_concurrent();
+        fence(Ordering::SeqCst);
+        let _guard = self.wait_lock.lock_briefly();
         self.not_empty.notify_all();
         self.not_full.notify_all();
     }
 
     /// How many values wait in it now.
     pub fn len(&self) -> usize {
-        self.queue.lock_briefly().len()
+        self.queue.len()
     }
 
     /// Whether none waits in it now.
@@ -393,5 +710,346 @@ impl core::error::Error for RecvError {}
 impl<T, A: Allocator, M: Messages> fmt::Debug for Chan<T, A, M> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Chan").field("name", &self.name()).field("messages", &M::KIND).finish()
+    }
+}
+
+#[cfg(test)]
+mod vyukov_tests {
+    use std::{
+        alloc::Global,
+        num::NonZeroUsize,
+        sync::{
+            Arc,
+            atomic::{AtomicUsize as StdAtomicUsize, Ordering as StdOrd},
+        },
+        thread,
+        vec::Vec as StdVec,
+    };
+
+    use super::*;
+    use crate::{
+        cx::Cx,
+        io::{Io, Limits, NativeWorld},
+    };
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    struct Tagged {
+        producer: u16,
+        seq: u32,
+    }
+
+    fn native_io() -> Io {
+        let root = std::env::temp_dir();
+        let world = NativeWorld {
+            root: &root,
+            threads: 2,
+            env: crate::env::Vars::given(StdVec::new()),
+            args: crate::args::ArgList::given(StdVec::new()),
+            host_name: Arc::from(""),
+            seed: Some(7),
+            above: 0,
+            limits: Limits::USUAL,
+        };
+        let heap = crate::mem::Heap::of(blaze_own::testing::heap());
+        Io::native_in_heap(blaze_core::testing::os(), world, heap).expect("native world")
+    }
+
+    fn native_cx(io: &Io) -> Cx {
+        Cx::root(None, 4096, io.clone())
+    }
+
+    /// Multi-producer / multi-consumer contention stress across capacities including 1 and
+    /// non-powers-of-two (1, 2, 3, 7, 16, 64): verifies exact delivery (zero loss, zero
+    /// duplication), strict per-producer FIFO order, and clean `close()` wakeups across blocking
+    /// `send`/`recv`.
+    #[test]
+    fn vyukov_mpmc_concurrent_fifo_no_loss_no_dup_and_clean_close() {
+        const PRODUCERS: usize = 4;
+        const CONSUMERS: usize = 4;
+        const PER_PRODUCER: u32 = 400;
+
+        let shared_io = native_io();
+        for cap in [1usize, 2, 3, 7, 16, 64] {
+            let chan = Arc::new(bounded::<Tagged, Global>(
+                "test.vyukov.mpmc",
+                NonZeroUsize::new(cap).expect("nonzero"),
+                Global,
+            ));
+            let producers_done = Arc::new(StdAtomicUsize::new(0));
+            let mut p_handles = StdVec::with_capacity(PRODUCERS);
+            for pid in 0..PRODUCERS {
+                let chan = Arc::clone(&chan);
+                let done = Arc::clone(&producers_done);
+                let io = shared_io.clone();
+                p_handles.push(thread::spawn(move || {
+                    let cx = native_cx(&io);
+                    for seq in 0..PER_PRODUCER {
+                        chan.send(&cx, Tagged { producer: pid as u16, seq }).expect("send");
+                    }
+                    if done.fetch_add(1, StdOrd::AcqRel) + 1 == PRODUCERS {
+                        chan.close();
+                    }
+                }));
+            }
+
+            let mut c_handles = StdVec::with_capacity(CONSUMERS);
+            for _ in 0..CONSUMERS {
+                let chan = Arc::clone(&chan);
+                let io = shared_io.clone();
+                c_handles.push(thread::spawn(move || {
+                    let cx = native_cx(&io);
+                    let mut got = StdVec::new();
+                    loop {
+                        match chan.recv(&cx) {
+                            Ok(msg) => got.push(msg),
+                            Err(RecvError::Closed { .. }) => break,
+                            Err(other) => panic!("cap={cap}: unexpected recv error: {other:?}"),
+                        }
+                    }
+                    got
+                }));
+            }
+
+            for h in p_handles {
+                h.join().expect("producer");
+            }
+            let mut seen = vec![vec![0u32; PER_PRODUCER as usize]; PRODUCERS];
+            let mut total = 0usize;
+            for h in c_handles {
+                let items = h.join().expect("consumer");
+                // Within each single consumer's stream, any two messages from the same producer
+                // must arrive in strictly increasing sequence order (FIFO).
+                let mut last_seq = [None::<u32>; PRODUCERS];
+                for msg in items {
+                    let p = usize::from(msg.producer);
+                    if let Some(prev) = last_seq[p] {
+                        assert!(
+                            msg.seq > prev,
+                            "cap={cap}: FIFO violation for producer {p}: {} after {prev}",
+                            msg.seq
+                        );
+                    }
+                    last_seq[p] = Some(msg.seq);
+                    seen[p][msg.seq as usize] += 1;
+                    total += 1;
+                }
+            }
+            assert_eq!(total, PRODUCERS * (PER_PRODUCER as usize), "cap={cap}: total received");
+            for (p, counts) in seen.iter().enumerate() {
+                for (seq, &count) in counts.iter().enumerate() {
+                    assert_eq!(count, 1, "cap={cap}: producer {p} seq {seq} received {count} times");
+                }
+            }
+            assert!(chan.is_empty());
+        }
+    }
+
+    /// Mid-flight `close()` race under concurrent MPMC traffic: every `Ok(())` send MUST be
+    /// received exactly once, every `Err(SendError::Closed)` MUST return its value, and every
+    /// owned `Drop` item MUST drop exactly once (zero double-drops, zero leaks).
+    #[test]
+    fn vyukov_concurrent_close_race_preserves_every_sent_and_rejected_owned_item() {
+        #[derive(Debug)]
+        struct DropTrack {
+            id: usize,
+            drops: Arc<StdAtomicUsize>,
+        }
+        impl Drop for DropTrack {
+            fn drop(&mut self) {
+                self.drops.fetch_add(1, StdOrd::Relaxed);
+            }
+        }
+
+        let shared_io = native_io();
+        for cap in [1usize, 3, 8] {
+            let drops = Arc::new(StdAtomicUsize::new(0));
+            let chan = Arc::new(owned::<DropTrack, Global>(
+                "test.vyukov.close_race",
+                NonZeroUsize::new(cap).expect("nonzero"),
+                Global,
+            ));
+            let sent_ok = Arc::new(StdAtomicUsize::new(0));
+            let rejected = Arc::new(StdAtomicUsize::new(0));
+            let created = Arc::new(StdAtomicUsize::new(0));
+
+            let mut p_handles = StdVec::new();
+            for pid in 0..4usize {
+                let chan = Arc::clone(&chan);
+                let drops = Arc::clone(&drops);
+                let sent_ok = Arc::clone(&sent_ok);
+                let rejected = Arc::clone(&rejected);
+                let created = Arc::clone(&created);
+                let io = shared_io.clone();
+                p_handles.push(thread::spawn(move || {
+                    let cx = native_cx(&io);
+                    for seq in 0..250usize {
+                        let id = pid * 1000 + seq;
+                        created.fetch_add(1, StdOrd::Relaxed);
+                        let item = DropTrack { id, drops: Arc::clone(&drops) };
+                        let res = if seq % 3 == 0 { chan.try_send(item) } else { chan.send(&cx, item) };
+                        match res {
+                            Ok(()) => {
+                                sent_ok.fetch_add(1, StdOrd::Relaxed);
+                            }
+                            Err(SendError::Closed(Closed { value, .. })) => {
+                                assert_eq!(value.id, id);
+                                rejected.fetch_add(1, StdOrd::Relaxed);
+                                break;
+                            }
+                            Err(SendError::Full { value, .. }) => {
+                                assert_eq!(value.id, id);
+                                rejected.fetch_add(1, StdOrd::Relaxed);
+                            }
+                            Err(other) => panic!("unexpected send error: {other:?}"),
+                        }
+                    }
+                }));
+            }
+
+            let mut c_handles = StdVec::new();
+            for _ in 0..2usize {
+                let chan = Arc::clone(&chan);
+                let io = shared_io.clone();
+                c_handles.push(thread::spawn(move || {
+                    let cx = native_cx(&io);
+                    let mut count = 0usize;
+                    loop {
+                        match chan.recv(&cx) {
+                            Ok(_item) => count += 1,
+                            Err(RecvError::Closed { .. }) => break,
+                            Err(other) => panic!("unexpected recv error: {other:?}"),
+                        }
+                    }
+                    count
+                }));
+            }
+
+            // Close mid-flight while producers and consumers are actively racing.
+            let closer = {
+                let chan = Arc::clone(&chan);
+                thread::spawn(move || {
+                    for _ in 0..100 {
+                        thread::yield_now();
+                    }
+                    chan.close();
+                })
+            };
+
+            closer.join().expect("closer");
+            for h in p_handles {
+                h.join().expect("producer");
+            }
+            let received: usize = c_handles.into_iter().map(|h| h.join().expect("consumer")).sum();
+            assert_eq!(
+                received,
+                sent_ok.load(StdOrd::Acquire),
+                "cap={cap}: every accepted send must be received before Closed"
+            );
+            assert_eq!(
+                sent_ok.load(StdOrd::Acquire) + rejected.load(StdOrd::Acquire),
+                created.load(StdOrd::Acquire),
+                "cap={cap}: every item accounted for"
+            );
+            drop(chan);
+            assert_eq!(
+                drops.load(StdOrd::Acquire),
+                created.load(StdOrd::Acquire),
+                "cap={cap}: every owned item dropped exactly once"
+            );
+        }
+    }
+
+    /// Dropping a non-empty `OwnedChan` after wrap-around drops every unread slot exactly once.
+    #[test]
+    fn vyukov_drop_with_unread_wrapped_items_drops_each_once() {
+        #[derive(Debug)]
+        struct CountDrop(Arc<StdAtomicUsize>);
+        impl Drop for CountDrop {
+            fn drop(&mut self) {
+                self.0.fetch_add(1, StdOrd::Relaxed);
+            }
+        }
+
+        for cap in [1usize, 3, 4] {
+            let drops = Arc::new(StdAtomicUsize::new(0));
+            let chan = owned::<CountDrop, Global>(
+                "test.vyukov.drop",
+                NonZeroUsize::new(cap).expect("nonzero"),
+                Global,
+            );
+            // Wrap cursors around several times first.
+            for _ in 0..(cap * 3 + 1) {
+                chan.try_send(CountDrop(Arc::clone(&drops))).expect("push");
+                let _ = chan.try_recv().expect("pop");
+            }
+            // Now fill to capacity and drop unread.
+            for _ in 0..cap {
+                chan.try_send(CountDrop(Arc::clone(&drops))).expect("push unread");
+            }
+            let expected = cap * 3 + 1 + cap;
+            drop(chan);
+            assert_eq!(drops.load(StdOrd::Acquire), expected, "cap={cap}: exact drop count");
+        }
+    }
+
+    /// Exhaustive `blaze-check` atomic interleaving model test (Rule 43): 2 producers, 1 consumer,
+    /// and a concurrent closer over a capacity-1 Vyukov `Queue`, verifying zero loss, zero
+    /// duplication, and clean close under every atomic schedule.
+    #[cfg(blaze_check)]
+    #[test]
+    fn vyukov_model_check_mpmc_and_close_interleavings() {
+        blaze_check::model(|| {
+            let q = Arc::new(Queue::<u32, Global>::new_in(
+                NonZeroUsize::new(1).expect("1"),
+                Global,
+                Plant::None,
+            ));
+            let q1 = Arc::clone(&q);
+            let q2 = Arc::clone(&q);
+            let p1 = blaze_check::thread::spawn(move || {
+                let mut sent = 0u32;
+                for v in [10u32, 11] {
+                    loop {
+                        match q1.try_push(v) {
+                            Ok(()) => {
+                                sent += 1;
+                                break;
+                            }
+                            Err(Offer::Closed(_)) => return sent,
+                            Err(Offer::Full(_)) => blaze_check::thread::yield_now(),
+                        }
+                    }
+                }
+                sent
+            });
+            let p2 = blaze_check::thread::spawn(move || {
+                let mut sent = 0u32;
+                for v in [20u32] {
+                    loop {
+                        match q2.try_push(v) {
+                            Ok(()) => {
+                                sent += 1;
+                                break;
+                            }
+                            Err(Offer::Closed(_)) => return sent,
+                            Err(Offer::Full(_)) => blaze_check::thread::yield_now(),
+                        }
+                    }
+                }
+                q2.close_concurrent();
+                sent
+            });
+            let mut got = StdVec::new();
+            loop {
+                match q.try_pop() {
+                    Ok(v) => got.push(v),
+                    Err(Take::Closed) => break,
+                    Err(Take::Empty) => blaze_check::thread::yield_now(),
+                }
+            }
+            let s1 = p1.join().expect("p1");
+            let s2 = p2.join().expect("p2");
+            assert_eq!(got.len() as u32, s1 + s2, "exact conservation under all schedules");
+        });
     }
 }
