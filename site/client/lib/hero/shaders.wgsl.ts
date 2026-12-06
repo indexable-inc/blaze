@@ -18,7 +18,7 @@
 import { EYE, REEL } from './motion';
 import { AIR_WGSL } from './flow';
 import { GUST, WIND_WGSL } from './wind';
-import { CATWALK, FLOOR, GLASS, GLASS_KINDS, MUD, PAD, PLACES, POOLS, PRINTS, ROOF, SLAB, SOLIDS, SPILLS } from './world';
+import { CATWALK, FLOOR, GLASS, GLASS_KINDS, MUD, PAD, PLACES, POOLS, PRINTS, ROBOT_PRINT, FOX_PRINT, ROOF, SLAB, SOLIDS, SPILLS } from './world';
 
 /** The big things that stand in the firebox's light and throw a shadow in it (world.ts SOLIDS, as boxes). */
 const BLOCKS = SOLIDS.filter((s) => ['machine', 'cabinets', 'socket', 'desk', 'crate', 'drum', 'drum-lying', 'stove', 'post', 'husk-terminal'].includes(s.name));
@@ -324,56 +324,64 @@ fn mudDeep(p: vec2f) -> f32 {
   return max(${f(MUD.base)}, clamp(g.wx.z * 1.5, 0.0, 1.0)) - rim;
 }
 // The footprints on the ground at p (g.prints: behave.ts Sim.print packs each): how much of a print is there, 0..1,
-// as one clean step (the dither keeps an edge, not a gradient). A shoe is a sole with a pointed toe and a separate
-// heel, mirrored for the right foot; a paw a pad and four toes. Each lasts about eight seconds (fourteen where it is
-// wet, sooner while rain falls on it), fading from its end of the trail; each walker keeps only its newest dozen.
+// with a clean edge. Each maker's trail is its own at a glance: the robot's a machine's boot stamped in two lines set
+// wide apart (tread bars and a square heel block), the fox's a neat single-file row of paws (a pad and four toes),
+// drawn larger than life. Each lasts about thirty seconds on dry ground (a minute in mud or after rain; rain falling washes
+// them sooner), whole for the first half, then fading smoothly away; each walker's trail is its newest two dozen,
+// the last few paler toward its end.
 fn printsAt(p: vec2f) -> f32 {
   let t = g.sunDir.w;
   let wet = smoothstep(0.1, 0.7, g.wx.y);
-  let life = (8.0 + 6.0 * wet) / (1.0 + 1.5 * smoothstep(0.02, 0.3, g.wx.x));
+  let wash = 1.0 + 1.5 * smoothstep(0.02, 0.3, g.wx.x);
   var dark = 0.0;
   var seen = vec2f(0.0);
   for (var k = 0u; k < ${PRINTS}u; k++) {
     let e = g.prints[k];
     let age = t - e.z;
-    if (age < 0.0 || age > life) { continue; }
     let code = u32(e.w);
+    let take = f32((code >> 1u) & 7u) / 7.0;
+    let life = mix(30.0, 60.0, max(wet, step(0.95, take))) / wash;
+    if (age < 0.0 || age > life) { continue; }
     let fox = (code & 1u) == 1u;
     // (Newest first: the count is how many of this walker's prints are newer.)
     let n = select(seen.x, seen.y, fox);
     seen += select(vec2f(1.0, 0.0), vec2f(0.0, 1.0), fox);
     let d = p - e.xy;
-    if (dot(d, d) > 0.03 || n >= 12.0) { continue; }
-    let take = f32((code >> 1u) & 7u) / 7.0;
+    if (dot(d, d) > 0.05 || n >= 24.0) { continue; }
     let yaw = f32((code >> 4u) & 255u) * ${f((2 * Math.PI) / 256)};
     let side = select(-1.0, 1.0, (code & 4096u) != 0u);
     let q = vec2f(dot(d, vec2f(cos(yaw), -sin(yaw))), side * dot(d, vec2f(sin(yaw), cos(yaw))));
     var m = 0.0;
     if (!fox) {
-      // (q.y > 0 is the inner side: the sole is straighter there and its toe points that way.)
-      let x = q.x - 0.04;
-      let w = 0.05 * clamp(1.0 - max(x - 0.03, 0.0) / 0.07, 0.0, 1.0) * clamp(1.0 + min(x, 0.0) * 4.0, 0.6, 1.0);
-      let y = q.y - 0.012 * clamp(x / 0.08, 0.0, 1.0);
-      let sole = step(abs(x - 0.025), 0.075) * step(abs(y), w);
-      let hv = (q - vec2f(-0.085, 0.004)) / vec2f(0.036, 0.034);
-      m = max(sole, step(dot(hv, hv), 1.0));
+      // A machine's boot, stamped: set out from the foot (a wide stance, q.y < 0 is outward), three straight tread
+      // bars across the fore sole with clear gaps between, its toe corners cut, and a separate square heel block.
+      let b = q + vec2f(0.0, ${f(ROBOT_PRINT.out)});
+      let fore = step(abs(b.x - 0.08), 0.08) * step(abs(b.y), 0.056 - 0.8 * max(b.x - 0.13, 0.0));
+      let bars = step(fract(b.x / 0.056), 0.6);
+      let heel = step(abs(b.x + 0.085), 0.04) * step(abs(b.y), 0.046);
+      m = max(fore * bars, heel);
     } else {
-      let pad = (q + vec2f(0.006, 0.0)) / vec2f(0.022, 0.026);
+      // A fox's paw, drawn larger than life so the trail reads from afar: an oval heel pad, two front toes ahead of
+      // two side toes, each with a claw nick past it. (Laid on the walk line: behave.ts puts them in single file.)
+      let k = q / ${f(FOX_PRINT.scale)};
+      let pad = (k + vec2f(0.012, 0.0)) / vec2f(0.022, 0.027);
       m = step(dot(pad, pad), 1.0);
       for (var j = 0; j < 4; j++) {
-        let toe = q - vec2f(select(0.026, 0.034, j == 1 || j == 2), (f32(j) - 1.5) * 0.017);
-        m = max(m, step(dot(toe, toe), 0.0001));
+        let front = j == 1 || j == 2;
+        let at = vec2f(select(0.024, 0.04, front), select(0.029, 0.011, front) * select(-1.0, 1.0, j >= 2));
+        let toe = (k - at) / vec2f(0.011, 0.009);
+        let claw = k - at - vec2f(0.017, 0.0);
+        m = max(m, max(step(dot(toe, toe), 1.0), step(dot(claw, claw), 0.000016)));
       }
     }
-    // (Fading in steps of a third, so a print goes paler as a whole, never a soft blur.)
-    let fade = min(1.0 - smoothstep(0.4 * life, life, age), clamp((12.0 - n) / 3.0, 0.0, 1.0));
-    dark = max(dark, m * take * ceil(fade * 3.0) / 3.0);
+    let fade = min(1.0 - smoothstep(0.5 * life, life, age), clamp((24.0 - n) / 5.0, 0.0, 1.0));
+    dark = max(dark, m * take * fade);
   }
-  return dark * mix(0.8, 0.95, wet);
+  return dark * mix(1.0, 1.1, wet);
 }
 // Ground with a print pressed in (amount from printsAt): its own colour, darker and a little greyer.
 fn printed(c: vec3f, a: f32) -> vec3f {
-  return mix(c, vec3f(dot(c, vec3f(0.3, 0.55, 0.15))), 0.5 * a) * (1.0 - 0.62 * a);
+  return mix(c, vec3f(dot(c, vec3f(0.3, 0.55, 0.15))), 0.5 * a) * (1.0 - 0.85 * min(a, 1.0));
 }
 // Whether a place is under the catwalk's deck, out of the rain (water.ts shelterAt knows the trees and the machine
 // too; the shader needs only this, for the stone).
@@ -814,7 +822,7 @@ fn waterLook(wpos: vec3f, n: vec3f) -> Water {
   return o;
 }
 
-// The fire behind the firebox door's glass is a fire in a box, seen through the glass: two split logs crossed on a
+// The fire behind the firebox door's glass is a fire in a box, seen through the glass: three split logs stacked on a
 // grate in a bed of coals, one fire standing up off them, and the box's firebrick round it all, bathed in its light.
 // Places are metres from the glass's middle (x right, y up) and s, how far behind the glass; the look through a
 // point d0 of the glass runs (d0 + run * s, s). All of it is in the palette's flat steps. level is the fire's
@@ -835,71 +843,73 @@ const FIRE_RED = vec3f(0.8392, 0.251, 0.1098);
 const FIRE_ORANGE = vec3f(0.9333, 0.4784, 0.1686);
 const FIRE_YELLOW = vec3f(0.9647, 0.7725, 0.3529);
 const FIRE_WHITE = vec3f(1.0, 0.9647, 0.8471);
-// One fire, drawn as a flat shape on a plane through it (p: metres from the middle of its foot; half: its half-width
-// there; H: its height). One body, wide on the logs, narrowing up into three tips that each stand taller and lower
-// on a slow beat of its own; licks run up it (the shape is pushed sideways by a wave that travels upward, and eaten
-// into by noise that rises), so what the eye follows goes up, and what comes away at a tip rises on and is gone.
-// Returns how far inside it the point is: 0 at its edge, 1 at the middle of its foot (below 0: outside).
-fn fireShape(p: vec2f, half: f32, H: f32, ph: f32) -> f32 {
-  let t = g.sunDir.w;
-  let dr = draught();
-  let h = max(H * (1.0 - 0.4 * dr.x + 0.3 * dr.y), 0.02);
-  let y = p.y / h;
-  if (y < -0.1 || y > 1.7) { return -1.0; }
-  let yy = max(y, 0.0);
-  let rise = t * 1.6;
-  // (A gust lays it over downwind; the wave that runs up it is what makes it lick.)
-  let lean = dr.x * 0.5 * g.wind.x * h * yy * yy;
-  let wave = (vnoise(vec2f(ph * 3.0, yy * 2.2 - rise)) - 0.5) * 0.5 * half * yy;
-  let x = (p.x - lean - wave) / half;
-  // The tips: three, the middle one tallest.
-  let a = 0.5 + 0.5 * sin(t * 1.7 + ph);
-  let b = 0.5 + 0.5 * sin(t * 2.3 + ph * 2.1 + 1.0);
-  let c = 0.5 + 0.5 * sin(t * 1.9 + ph * 1.3 + 2.0);
-  var top = 0.8 + 0.2 * b;
-  top = max(top * exp(-x * x / 0.18), (0.55 + 0.25 * a) * exp(-(x + 0.5) * (x + 0.5) / 0.06));
-  top = max(top, (0.5 + 0.25 * c) * exp(-(x - 0.48) * (x - 0.48) / 0.05));
-  let foot = sqrt(max(1.0 - x * x, 0.0));
-  let n = vnoise(vec2f(x * 2.0 + ph * 7.0, yy * 3.0 - rise * 1.3));
-  let inside = (top * foot - yy) / max(top * foot, 0.05) - (n - 0.45) * 0.55 * yy;
-  // (Above the body, what came away: a piece where the rising noise is strong, only near a tip.)
-  let torn = (n - 0.72) * 2.0 * step(0.75, yy) * (1.0 - smoothstep(1.0, 1.35, yy - top * foot + 0.75));
-  return max(inside, torn);
+// Width left inside a lick. The round heel sits down in the fuel and narrows to a point.
+fn flameLick(x: f32, y: f32, width: f32, height: f32) -> f32 {
+  let u = (y + 0.17) / (height + 0.17);
+  return width * (1.0 - u) * smoothstep(0.0, 0.2, u) - abs(x);
 }
-// Where the look (from o, along D) first meets a split log lying from c along ax (a unit, flat or tilted) for half
-// metres each way, r thick: a block of five faces round its length (a flat underside, two sides, the split face and
-// the bark), cut square at its ends. (s, its face's normal) or s 1e9.
-fn logHit(o: vec3f, D: vec3f, c: vec3f, ax: vec3f, half: f32, r: f32) -> vec4f {
-  let side = normalize(cross(ax, vec3f(0.0, 1.0, 0.0)));
-  let up = cross(side, ax);
+fn fireShape(p: vec2f, phase: f32) -> f32 {
+  let y = p.y;
+  if (y < -0.17 || y > 1.26) { return -1.0; }
+  let t = g.sunDir.w * 2.7 + phase;
+  let x = p.x - y * (0.10 + 0.29 * sin(6.6 * y - t));
+  let crown = 0.90 + 0.09 * sin(t * 0.72);
+  let middle = flameLick(x, y, 0.84, crown);
+  let left = flameLick(x + 0.53 + y * (0.18 + 0.22 * sin(t + 4.3 * y)), y, 0.48, 0.55 + 0.14 * sin(t + 2.0));
+  let right = flameLick(x - 0.50 - y * (0.17 + 0.18 * sin(5.2 * y - 0.77 * t)), y, 0.44, 0.63 + 0.12 * sin(0.83 * t));
+  // A ribbon drawn out of the central tip: overlaps at birth, narrows at the neck, shrinks to zero aloft.
+  let life = fract(t * 0.18);
+  let lift = y - (crown - 0.065 + life * 0.32);
+  let detached = 0.15 * (1.0 - life) * smoothstep(0.0, 0.15, life)
+    - length(vec2f(x - life * 0.14 - lift * 0.6, lift * 0.85));
+  let sides = max(left, right);
+  let neck = max(0.0, 0.45 - abs(middle - sides));
+  return max(max(middle, sides) + neck * neck / 1.8, detached);
+}
+// Log-local coordinates are across the bark, up through the split face, and along the fibres.
+struct Billet { center: vec3f, dir: vec3f, halfLen: f32, radius: f32 };
+const WOOD = array(
+  Billet(vec3f(-0.74, -0.651, 0.55), vec3f(0.28, 0.025, -0.96), 0.31, 0.099),
+  Billet(vec3f(-0.28, -0.645, 0.56), vec3f(0.08, 0.015, -1.0), 0.29, 0.109),
+  Billet(vec3f(-0.50, -0.524, 0.445), vec3f(1.0, 0.025, -0.12), 0.36, 0.098),
+  Billet(vec3f(-0.61, -0.507, 0.36), vec3f(-0.54, 0.42, -0.73), 0.065, 0.032),
+  Billet(vec3f(-0.28, -0.48, 0.45), vec3f(0.48, 0.75, 0.39), 0.058, 0.028)
+);
+fn logBasis(w: Billet) -> mat3x3f {
+  let axis = normalize(w.dir);
+  let side = normalize(cross(axis, vec3f(0.0, 1.0, 0.0)));
+  return mat3x3f(side, cross(side, axis), axis);
+}
+// Each plane clips the ray against a tapered wedge: one cleaved face, faceted bark, two cuts on the broken end.
+const LOG_PLANES = array(
+  vec4f(-0.26,  1.0, 0.0, 0.58), vec4f(-1.0,  0.22, 0.0, 0.86),
+  vec4f(-0.8,  -0.7, 0.0, 0.76), vec4f(0.1,  -1.0,  0.0, 0.76),
+  vec4f( 0.82, -0.6, 0.0, 0.88), vec4f(1.0,   0.36, 0.0, 0.85),
+  vec4f( 0.20,  0.30, 1.0, 0.0), vec4f(-0.55, -0.18, 1.0, 0.0),
+  vec4f( 0.13, -0.25,-1.0, 0.0)
+);
+fn logHit(o: vec3f, D: vec3f, w: Billet, limit: f32) -> vec2f {
   var s0 = 0.0;
-  var s1 = 1e9;
-  var nIn = vec3f(0.0);
-  for (var k = 0; k < 7; k++) {
-    var n = ax;
-    var d = half;
-    if (k == 0) { n = -up; d = 0.6 * r; }
-    if (k == 1) { n = -side; d = 0.85 * r; }
-    if (k == 2) { n = side; d = r; }
-    if (k == 3) { n = normalize(-0.6 * side + 0.8 * up); d = 0.7 * r; }
-    if (k == 4) { n = normalize(0.55 * side + 0.84 * up); d = 0.9 * r; }
-    if (k == 6) { n = -ax; }
-    let no = dot(n, o - c);
+  var s1 = limit;
+  var face = 0;
+  for (var k = 0; k < 9; k++) {
+    let plane = LOG_PLANES[k];
+    let shoulder = w.radius * plane.w;
+    let n = vec3f(plane.xy, plane.z + 0.19 * shoulder / w.halfLen);
+    let d = select(shoulder, w.halfLen, k >= 6);
+    let no = dot(n, o);
     let nd = dot(n, D);
-    if (abs(nd) < 1e-5) { if (no > d) { return vec4f(1e9, 0.0, 0.0, 0.0); } continue; }
+    if (abs(nd) < 1e-5) { if (no > d) { return vec2f(limit, 0.0); } continue; }
     let sk = (d - no) / nd;
-    if (nd < 0.0) { if (sk > s0) { s0 = sk; nIn = n; } } else { s1 = min(s1, sk); }
+    if (nd < 0.0) { if (sk > s0) { s0 = sk; face = k; } } else { s1 = min(s1, sk); }
+    if (s0 > s1) { return vec2f(limit, 0.0); }
   }
-  if (s0 > s1 || s0 <= 0.0) { return vec4f(1e9, 0.0, 0.0, 0.0); }
-  return vec4f(s0, nIn);
+  return vec2f(s0, f32(face));
 }
-const LOG_A = vec3f(-0.42, BOX_BED + 0.05, 0.32);
-const LOG_A_AX = vec3f(1.0, 0.0, 0.0);
-const LOG_B = vec3f(-0.62, BOX_BED + 0.11, 0.55);
-const LOG_B_AX = vec3f(0.6, 0.15, -0.78);
 fn fireBox(d0: vec2f, run: vec2f, level: f32) -> Flame {
   var o: Flame;
   let lv = clamp(level, 0.0, 1.4);
+  if (lv == 0.0) { return o; }
   let t = g.sunDir.w;
   let mpp = g.camRight.w;
   let dr = draught();
@@ -911,37 +921,46 @@ fn fireBox(d0: vec2f, run: vec2f, level: f32) -> Flame {
   var N = vec3f(0.0, 0.0, -1.0);
   if (run.x < 0.0) { let sl = (BOX_LEFT - d0.x) / run.x; if (sl < s) { s = sl; what = 1; N = vec3f(1.0, 0.0, 0.0); } }
   if (run.y < 0.0) { let sb = (BOX_BED - d0.y) / run.y; if (sb < s) { s = sb; what = 2; N = vec3f(0.0, 1.0, 0.0); } }
-  // Two split logs, crossed: one across the front, one laid over it back into the fire.
-  let la = logHit(O, D, LOG_A, LOG_A_AX, 0.42, 0.085);
-  if (la.x < s) { s = la.x; what = 3; N = la.yzw; }
-  let lb = logHit(O, D, LOG_B, normalize(LOG_B_AX), 0.42, 0.08);
-  if (lb.x < s) { s = lb.x; what = 4; N = lb.yzw; }
-  // The fire: its body on a plane through the logs' crossing, and behind it a second, wider and darker, a little
-  // later on the same clock, so the two read as one fire with depth. Whatever is nearer hides it (the front log
-  // its foot).
-  let tall = (0.45 + 0.55 * min(lv, 1.0)) * (1.0 + 0.25 * dr.y);
-  let heat = clamp(0.55 + 0.45 * lv, 0.0, 1.0);
-  for (var j = 0; j < 2; j++) {
-    let fs = select(0.5, 0.7, j == 1);
-    if (fs >= s) { continue; }
-    let root = select(vec2f(-0.5, BOX_BED + 0.16), vec2f(-0.64, BOX_BED + 0.12), j == 1);
-    let q = d0 + run * fs - root;
-    let half = select(0.34, 0.4, j == 1);
-    let H = select(0.78, 0.84, j == 1) * tall;
-    let ph = select(0.0, 2.6, j == 1);
-    let v = fireShape(q, half, H, ph);
-    if (v <= 0.0) { continue; }
-    // The bands are the same fire again, smaller, on the same foot and the same licks: each a clean shape inside
-    // the last, the hottest low in the middle (fewer in the fire behind, and in a low fire).
-    var band = 0;
-    if (j == 0) {
-      if (fireShape(q, 0.8 * half, 0.8 * H, ph) > 0.0) { band = 1; }
-      if (band == 1 && fireShape(q, 0.55 * half, 0.5 * H, ph) > 0.0) { band = 2; }
-      if (band == 2 && heat > 0.7 && fireShape(q, 0.3 * half, 0.26 * H, ph) > 0.0) { band = 3; }
+  var woodPos = vec3f(0.0);
+  var woodFace = 0;
+  for (var k = 0; k < 5; k++) {
+    let w = WOOD[k];
+    // Most glass pixels pass above the stack. Reject them before clipping against individual facets.
+    let offset = O - w.center;
+    let closest = offset + D * clamp(-dot(offset, D) / dot(D, D), 0.0, s);
+    if (dot(closest, closest) > (w.halfLen + w.radius) * (w.halfLen + w.radius)) { continue; }
+    let basis = logBasis(w);
+    let origin = offset * basis;
+    let ray = D * basis;
+    let hit = logHit(origin, ray, w, s);
+    if (hit.x < s) {
+      s = hit.x; what = 3 + k; woodFace = i32(hit.y);
+      woodPos = origin + ray * s;
+      N = normalize(basis * LOG_PLANES[woodFace].xyz);
     }
-    if (heat < 0.62) { band = min(band, 1); }
+  }
+  // Two ribbons rise out of the gap in the stack. The forward one curls around the crosspiece.
+  let tall = (0.42 + 0.52 * min(lv, 1.0)) * (1.0 + 0.25 * dr.y);
+  let heat = smoothstep(0.015, 0.24, lv);
+  for (var j = 0; j < 2; j++) {
+    let fs = select(0.53, 0.66, j == 1);
+    if (fs >= s) { continue; }
+    let root = select(vec2f(-0.53, BOX_BED + 0.18), vec2f(-0.73, BOX_BED + 0.10), j == 1);
+    let q = d0 + run * fs - root;
+    let half = select(0.32, 0.21, j == 1);
+    let H = select(0.78, 0.61, j == 1) * tall * (1.0 - 0.4 * dr.x + 0.3 * dr.y);
+    let ph = select(0.0, 2.6, j == 1);
+    let y = q.y / H;
+    let lean = dr.x * 0.5 * g.wind.x * H * max(y, 0.0) * max(y, 0.0);
+    let v = fireShape(vec2f((q.x - lean) / half * select(1.0, -1.0, j == 1), y), ph);
+    if (v <= 0.0) { continue; }
+    // Grade the very same silhouette from its edge in. The hottest band spreads across the low belly.
+    var band = i32(v > 0.035);
+    let belly = v + 0.30 * (1.0 - smoothstep(0.12, 0.62, y)) - 0.54 * (1.0 - heat);
+    if (v > 0.09 && belly > 0.24) { band = 2; }
+    if (v > 0.16 && belly > 0.45) { band = 3; }
+    if (j == 1) { band = min(band, 2); }
     var c = FIRE_RED;
-    if (j == 1 && v < 0.2) { c = vec3f(0.702, 0.1961, 0.1137); }
     if (band == 1) { c = FIRE_ORANGE; o.heat = 0.06; }
     if (band == 2) { c = FIRE_YELLOW; o.heat = 0.3; }
     if (band == 3) { c = FIRE_WHITE; o.heat = 0.8; }
@@ -949,7 +968,7 @@ fn fireBox(d0: vec2f, run: vec2f, level: f32) -> Flame {
     return o;
   }
   // Sparks off the fire: each rises in its own column on its plane, one art pixel, cooling as it goes.
-  {
+  if (s > 0.5) {
     let q = d0 + run * 0.5 - vec2f(-0.5, BOX_BED + 0.16);
     let cx = floor(q.x * 14.0);
     let h1 = hash11(cx * 7.3 + 1.0);
@@ -986,11 +1005,16 @@ fn fireBox(d0: vec2f, run: vec2f, level: f32) -> Flame {
     let bx = fract(along / 0.21 + 0.5 * fract(row * 0.5));
     let by = fract((P.y - BOX_BED) / 0.07);
     let joint = (step(bx, 0.06) + step(by, 0.14)) * step(mpp, 0.01);
-    c = vec3f(0.16, 0.07, 0.06);
-    if (lit > 0.2) { c = vec3f(0.478, 0.1216, 0.102); }
-    if (lit > 0.5) { c = FIRE_RED; }
-    if (lit > 0.8) { c = FIRE_ORANGE; }
-    c *= 1.0 - 0.25 * min(joint, 1.0);
+    let kiln = hash21(vec2f(floor(along / 0.21 + 0.5 * fract(row * 0.5)), row));
+    let wash = corner * (1.0 - smoothstep(0.30, 0.99, length((P - BOX_CORE) * vec3f(1.05, 0.93, 0.8))));
+    let brick = clamp(floor(0.7 + 4.1 * wash + 0.48 * kiln) / 4.0, 0.0, 1.0);
+    c = mix(vec3f(0.19, 0.09, 0.10), vec3f(1.0, 0.55, 0.21), brick);
+    c *= (1.0 - 0.21 * min(joint, 1.0)) * (0.46 + 0.54 * clamp(lv * 1.6, 0.0, 1.0));
+    if (what == 0) {
+      let smoke = P.y - BOX_BED + 0.09 * vnoise(P.xy * 9.0);
+      let soot = floor(3.0 * smoothstep(0.24, 0.47, smoke)) / 3.0;
+      c = mix(c, vec3f(0.14, 0.085, 0.10), 0.83 * soot);
+    }
   } else if (what == 2) {
     // The bed: coals between the grate's bars, glowing under the fire (each lump on its own slow beat, flaring a
     // little in a gust), grey ash where it is cool, the bars dark iron.
@@ -1007,17 +1031,39 @@ fn fireBox(d0: vec2f, run: vec2f, level: f32) -> Flame {
     if (coal > 0.45) { c = FIRE_YELLOW; o.heat = 0.25; }
     if (step(abs(fract(P.x / 0.13) - 0.5), 0.12) * step(P.z, 0.62) > 0.5) { c = select(vec3f(0.07, 0.05, 0.06), vec3f(0.3, 0.12, 0.08), lit > 0.5); o.heat = 0.0; }
   } else {
-    // The logs: charred black, the faces to the fire dark red; burning orange along their undersides on the coals,
-    // and along the cracks across them on the side to the fire, each crack on its own slow beat.
-    let ax = select(LOG_A_AX, normalize(LOG_B_AX), what == 4);
-    let a = dot(P - select(LOG_A, LOG_B, what == 4), ax);
-    c = vec3f(0.075, 0.055, 0.06);
-    if (lit > 0.8) { c = vec3f(0.26, 0.09, 0.075); }
-    let under = (1.0 - smoothstep(0.03, 0.07, P.y - BOX_BED)) * step(N.y, 0.3);
-    let crack = step(abs(fract(a * 4.5 + f32(what) * 0.37) - 0.5), 0.035) * step(0.25, dot(N, L / dl));
-    let glow = max(under * (0.7 + 0.3 * sin(t * 0.8 + a * 5.0)), crack * (0.5 + 0.5 * sin(t * 0.9 + floor(a * 4.5) * 2.0))) * clamp(lv * 2.0, 0.0, 1.0);
-    if (glow > 0.3) { c = FIRE_RED; }
-    if (glow > 0.65) { c = FIRE_ORANGE; o.heat = 0.06; }
+    let w = WOOD[what - 3];
+    let a = woodPos.z / w.halfLen;
+    let section = woodPos.xy / (w.radius * (1.0 - 0.19 * a));
+    let warp = vnoise(vec2f(woodPos.z * 7.0, f32(what)));
+    if (woodFace == 0) {
+      // Fibres sweep around a small knot on the split plane; a few torn fibres catch the light.
+      let knot = vec2f((a + 0.27) * 5.6, (section.x - 0.18) * 2.9);
+      let fibre = section.x * 2.1 + warp * 0.75 + 0.92 / (1.0 + dot(knot, knot));
+      c = vec3f(0.61, 0.34, 0.17);
+      if (fract(fibre) < 0.20 && warp > 0.20) { c = vec3f(0.43, 0.20, 0.11); }
+      if (section.x < -0.54 || (fract(fibre + 0.15) < 0.15 && warp > 0.42)) { c = vec3f(0.78, 0.48, 0.24); }
+      if (dot(knot, knot) < 0.13) { c = vec3f(0.32, 0.15, 0.10); }
+    } else if (woodFace >= 6) {
+      let pith = section - vec2f(0.21, 0.72);
+      let rings = length(pith * vec2f(1.0, 0.92)) + 0.04 * section.x;
+      c = select(vec3f(0.49, 0.28, 0.16), vec3f(0.38, 0.20, 0.13), woodFace == 7);
+      c *= 1.0 - 0.11 * step(fract(rings * 2.65), 0.19);
+      if (abs(pith.x + pith.y * 0.37) < 0.045 * rings || rings > 1.26 + 0.10 * section.x) { c *= 0.46; }
+    } else {
+      // Long bark plates broken by short checks. Only fissures facing the coals carry an ember.
+      let furrow = section.y * 1.65 + section.x * 0.53 + 0.63 * warp;
+      let plate = floor(furrow);
+      let check = fract(a * 1.65 + 0.21 * section.y + 0.60 * hash11(plate + f32(what)));
+      let seam = min(abs(fract(furrow) - 0.5), 1.7 * abs(check - 0.5));
+      c = select(vec3f(0.32, 0.19, 0.14), vec3f(0.22, 0.13, 0.12), woodFace == 2 || woodFace == 3);
+      if (fract(furrow) > 0.62 && warp > 0.28) { c += vec3f(0.09, 0.06, 0.035); }
+      if (seam < 0.12) { c = vec3f(0.125, 0.086, 0.09); }
+      if (seam < 0.085 && P.y < BOX_BED + 0.115 + 0.025 * warp) {
+        c = mix(FIRE_RED, FIRE_ORANGE, step(0.43, warp)) * clamp(lv * 1.8, 0.0, 1.0);
+        o.heat = 0.06 * min(lv, 1.0);
+      }
+    }
+    c *= 0.80 + 0.20 * min(lv * 1.45, 1.0);
   }
   o.col = vec4f(c, 1.0);
   return o;
@@ -1855,8 +1901,13 @@ fn carried(i0: vec4f, i1: vec4f, i2: vec4f) -> Carried {
     let a = t * 0.5 + i1.y * 40.0;
     pos += vec3f(sin(a * 1.3) * 1.3 + sin(a * 3.1) * 0.3, sin(a * 2.3) * 0.35 + 0.1 * sin(t * 6.0 + i1.y * 9.0), cos(a * 0.9) * 1.1 + cos(a * 2.7) * 0.3) * i2.w;
     pos = keepOut(pos).xyz;
-    flap = 0.25 + 0.75 * abs(sin(t * 11.0 + i1.y * 31.0));
+    // (The fox's butterfly flies on the CPU, strength 0: its phase is then its heading, and its beat its own.)
+    let led = i2.w == 0.0;
+    flap = 0.25 + 0.75 * abs(sin(t * 11.0 + select(i1.y * 31.0, 9.6, led)));
     size *= max(lit, i1.w);
+    // (Which way it flies, level: the loop's own heading, so it faces where it goes; cardV lays it along this.)
+    let fly = vec2f(1.69 * cos(a * 1.3) + 0.93 * cos(a * 3.1), -0.99 * sin(a * 0.9) - 0.81 * sin(a * 2.7)) * sign(i2.w);
+    seg = vec3f(select(normalize(fly + vec2f(0.0001, 0.0)), vec2f(cos(i1.y), sin(i1.y)), led), 0.0);
   }
   size *= 1.0 - smoothstep(0.15, 0.4, moved);
   // (Nothing that flies or falls crosses the quiet side.)
@@ -1892,6 +1943,15 @@ fn carried(i0: vec4f, i1: vec4f, i2: vec4f) -> Carried {
     let q = c.axis * v.corner.x + across * v.corner.y * c.thin;
     w = pos + (g.camRight.xyz * q.x + upv * q.y) * size;
     wp = pos + c.seg * v.corner.x * size;
+  }
+  if (v.i1.x > 4.5 && v.i1.x < 5.5) {
+    // A butterfly flies head first: its body lies level along its heading (uv.y, the head at +1), its wings out to
+    // either side (uv.x), and each beat folds them up over its back.
+    let head = vec3f(c.seg.x, 0.0, c.seg.y);
+    let side = vec3f(-c.seg.y, 0.0, c.seg.x);
+    let lift = sqrt(max(1.0 - c.flap * c.flap, 0.0));
+    w = pos + (side * v.corner.x * c.flap + vec3f(0.0, 1.0, 0.0) * abs(v.corner.x) * lift + head * v.corner.y) * size;
+    wp = w;
   }
   if (c.flat > 0.5) {
     // (Lying on the ground, turned its own way.)

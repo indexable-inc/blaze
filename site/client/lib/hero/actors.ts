@@ -1,11 +1,11 @@
 /**
  * The ones who live in the clearing of "First fire": the little robot, the fox with the flame on its tail, two
- * sparrows. The robot and the fox are jointed toys: every part is built at the origin in its own frame (forward +x,
+ * sparrows. Each part of the robot and fox is built at the origin in its own frame (forward +x,
  * up +y, right +z) on its own bone, to the sizes in rig.ts (`RB`, `FX`), and rig.ts puts the parts in the world each
  * frame. The sparrows are built where they perch.
  */
 import { BONE, C, GLASS } from './world';
-import { type V3, TAU, add, chain, hex, rotX, rotY, rotZ, translate } from './math';
+import { type V3, TAU, add, chain, cross, hex, mulS, norm, rotX, rotY, rotZ, sub, translate } from './math';
 import { MAT, type Mesh, WHO } from './mesh';
 import { ABONE, FX, RB, TAIL_LINK, TAIL_THICK } from './rig';
 
@@ -100,27 +100,72 @@ function robot(mb: Mesh) {
 }
 
 function fox(mb: Mesh) {
-	const fur = hex('#e08a3c');
-	const under = hex('#c9742f');
-	const sock = hex('#4a3a30');
-	// ---- the trunk: chest, belly and hips, three soft lumps that overlap; drawn as one ----
+	const fur = hex('#e38a3c');
+	const cream = C.cream;
+	const buff = hex('#edd1a5');
+	const sock = hex('#45352e');
+
+	// A cross-section is drawn in its bone's frame. The origin places that frame
+	// along the straight, unposed coat so both sides of a joint get the same normal.
+	type Frame = { bone: number; origin: number };
+	type Section = [x: number, y: number, height: number, width: number, border: number, frame?: Frame];
+	const pelt = (sections: Section[], under: V3, cheek?: (x: number, a: number) => V3) => {
+		const point = ([x, y, h, w, , frame]: Section, a: number): V3 => {
+			const p: V3 = [x + (frame?.origin ?? 0), y + h * Math.cos(a), w * Math.sin(a)];
+			return cheek ? add(p, cheek(x, a)) : p;
+		};
+		for (const upper of [true, false]) {
+			const steps = upper ? 8 : cheek ? 12 : 6;
+			let previousRow = 0;
+			for (const [i, section] of sections.entries()) {
+				const [x, y, h, w, border, frame] = section;
+				const prev = sections[Math.max(0, i - 1)], next = sections[Math.min(i + 1, sections.length - 1)];
+				const ps: V3[] = [], ns: V3[] = [], tris: number[] = [];
+				// Mesh.smooth adds its starting vertex to each index. Stitch back to
+				// the previous row so the joints can bend without opening a seam.
+				const back = previousRow - mb.nv;
+				previousRow = mb.nv;
+				for (let j = 0; j <= steps; j++) {
+					const a = upper ? border * (2 * j / steps - 1) : border + (TAU - 2 * border) * j / steps;
+					const p = point(section, a);
+					ps.push([p[0] - (frame?.origin ?? 0), p[1], p[2]]);
+					const tangent: V3 = cheek ? sub(point(section, a + 0.01), point(section, a - 0.01)) : [0, -h * Math.sin(a), w * Math.cos(a)];
+					ns.push(norm(cross(tangent, sub(point(next, a), point(prev, a)))));
+					if (i && j) tris.push(back + j - 1, back + j, j, back + j - 1, j, j - 1);
+				}
+				if (i === 0 || i === sections.length - 1) {
+					const centre = ps.length;
+					ps.push([x, y, 0]);
+					ns.push([i === 0 ? -1 : 1, 0, 0]);
+					for (let j = 0; j < steps; j++)
+						tris.push(centre, i === 0 ? j + 1 : j, i === 0 ? j : j + 1);
+				}
+				mb.with({ col: upper ? fur : under, bone: frame?.bone }, () => mb.smooth(ps, ns, tris));
+			}
+		}
+	};
+
 	mb.group(() => {
-		// (The belly is as deep as the two ends where it meets them and runs well into both: one body, not three.)
-		mb.with({ bone: ABONE.foxChest }, () => mb.blob([0.14, 0.124, 0.104], (d) => 1 + 0.05 * d[0], { col: fur, rings: 8, seg: 12 }));
-		mb.with({ bone: ABONE.foxBelly }, () => mb.blob([0.235, 0.121, 0.102], (d) => 1 - 0.06 * Math.max(0, -d[1]), { col: fur, rings: 8, seg: 12 }));
-		mb.with({ bone: ABONE.foxHips }, () => mb.blob([0.13, 0.116, 0.102], (d) => 1 - 0.04 * d[0], { col: fur, rings: 8, seg: 12 }));
-		// The neck: thick fur from the chest to the skull.
-		mb.with({ bone: ABONE.foxNeck }, () => mb.rod([-0.05, -0.012, 0], [FX.neck + 0.03, 0, 0], 0.088, 0.068, 10, { col: fur }));
-		// Shoulders and thighs: the upper legs, lost in the trunk's fur at their tops.
-		for (const bone of [ABONE.foxLFu, ABONE.foxRFu]) mb.with({ bone }, () => mb.rod([0, 0.02, 0], [0, -FX.front[0] - 0.012, 0], 0.046, 0.034, 7, { col: fur }));
+		const hips = { bone: ABONE.foxHips, origin: -FX.spine / 2 };
+		const belly = { bone: ABONE.foxBelly, origin: 0 };
+		const chest = { bone: ABONE.foxChest, origin: FX.spine / 2 };
+		// The underside marking widens over the brisket to make the bib.
+		pelt([[-0.135, 0.012, 0.034, 0.035, 2.65, hips], [-0.102, 0.005, 0.085, 0.077, 2.69, hips],
+			[-0.043, 0.002, 0.116, 0.104, 2.72, hips], [0.026, 0.005, 0.122, 0.109, 2.77, hips],
+			[-0.057, 0.009, 0.113, 0.101, 2.82, belly], [0.035, 0.012, 0.107, 0.094, 2.82, belly],
+			[-0.050, 0.007, 0.125, 0.101, 2.69, chest], [0.016, 0.001, 0.137, 0.105, 2.40, chest],
+			[0.077, -0.003, 0.134, 0.099, 1.95, chest], [0.116, 0.007, 0.113, 0.081, 1.54, chest],
+			[0.145, 0.024, 0.074, 0.055, 1.22, chest], [0.154, 0.03, 0.039, 0.033, 1.09, chest]], cream);
+		mb.with({ bone: ABONE.foxNeck }, () =>
+			mb.rod([-0.052, -0.009, 0], [FX.neck + 0.03, 0, 0], 0.09, 0.073, 12, { col: fur }));
+		for (const bone of [ABONE.foxLFu, ABONE.foxRFu])
+			mb.with({ bone }, () => mb.rod([0, 0.02, 0], [0, -FX.front[0] - 0.01, 0], 0.045, 0.032, 7, { col: fur }));
 		for (const bone of [ABONE.foxLHu, ABONE.foxRHu])
 			mb.with({ bone }, () => {
 				mb.at(translate(0.005, -0.02, 0), () => mb.blob([0.075, 0.085, 0.05], () => 1, { col: fur, rings: 5, seg: 8 }));
 				mb.rod([0, -0.02, 0], [0, -FX.hind[0] - 0.012, 0], 0.052, 0.036, 7, { col: fur });
 			});
 	});
-	// The bib: cream down the front of the chest.
-	mb.with({ bone: ABONE.foxChest }, () => mb.at(translate(0.07, -0.035, 0), () => mb.blob([0.07, 0.085, 0.076], () => 1, { col: C.cream, rings: 5, seg: 9, noline: true })));
 	// A red neckerchief, knotted in front.
 	mb.with({ bone: ABONE.foxNeck }, () => {
 		alongX(mb, [0.0, 0, 0], () => mb.lathe([[0.098, -0.03], [0.1, 0.005], [0.086, 0.04]], 12, { col: C.verm, squash: 0.95 }));
@@ -130,64 +175,85 @@ function fox(mb: Mesh) {
 	for (const [bone, len] of [[ABONE.foxLFl, FX.front[1]], [ABONE.foxRFl, FX.front[1]], [ABONE.foxLHl, FX.hind[1]], [ABONE.foxRHl, FX.hind[1]]] as const) {
 		mb.with({ bone }, () => {
 			mb.group(() => {
-				mb.blob([0.036, 0.036, 0.036], () => 1, { col: fur, rings: 4, seg: 7 });
-				mb.rod([0, 0, 0], [0, -len * 0.45, 0], 0.035, 0.03, 7, { col: fur });
+				mb.blob([0.032, 0.033, 0.032], () => 1, { col: fur, rings: 4, seg: 7 });
+				mb.rod([0, 0, 0], [0, -len * 0.35, 0], 0.032, 0.025, 7, { col: fur });
 			});
 			mb.group(() => {
-				mb.rod([0, -len * 0.4, 0], [0, -len, 0], 0.031, 0.027, 7, { col: sock });
-				mb.at(translate(0.018, -len - 0.004, 0), () => mb.blob([0.048, 0.03, 0.036], () => 1, { col: sock, rings: 4, seg: 8 }));
+				mb.rod([0, -len * 0.31, 0], [0, -len, 0], 0.026, 0.021, 7, { col: sock });
+				mb.at(translate(0.015, -len - 0.005, 0), () => mb.blob([0.041, 0.025, 0.029], () => 1, { col: sock, rings: 4, seg: 8 }));
 			});
 		});
 	}
-	// ---- the head ----
+
 	mb.with({ bone: ABONE.foxHead }, () => {
 		mb.group(() => {
-			// A wide skull with cheek ruffs; a short cream muzzle.
-			mb.blob([0.118, 0.102, 0.118], (d) => 1 + 0.28 * Math.max(0, Math.abs(d[2]) - 0.45) * (d[1] < 0.25 ? 1 : 0) - 0.05 * Math.max(0, d[0]), { col: fur, rings: 9, seg: 14 });
-			alongX(mb, [0.07, -0.02, 0], () => mb.at(rotX(0.0), () => mb.lathe([[0.072, 0], [0.06, 0.07], [0.036, 0.15], [0.0, 0.175]], 10, { col: C.cream, squash: 0.9 })));
+			// Sweep two broad lobes back under each ear as part of the skull surface.
+			// The scallops and the cheek marking then turn and shade together.
+			const ruff = (x: number, a: number): V3 => {
+				const side = Math.sin(a), up = Math.cos(a);
+				const bell = (t: number) => Math.exp(-t * t);
+				const rear = bell((x + 0.043) / 0.061);
+				const fullness = rear * (bell((up + 0.02) / 0.32) + 0.9 * bell((up + 0.64) / 0.24));
+				return mulS([-0.036, -0.008, 0.040 * side], fullness);
+			};
+			pelt([[-0.102, 0.004, 0.05, 0.062, 1.05], [-0.070, 0.007, 0.089, 0.105, 0.97],
+				[-0.038, 0.006, 0.101, 0.118, 1.08], [0.018, 0.002, 0.104, 0.12, 1.42],
+				[0.065, 0, 0.088, 0.099, 1.72], [0.10, -0.008, 0.062, 0.072, 1.47],
+				[0.146, -0.017, 0.042, 0.053, 1.10], [0.205, -0.022, 0.028, 0.033, 0.97],
+				[0.233, -0.023, 0.02, 0.023, 0.96]], cream, ruff);
 		});
-		// Cream cheeks under the eyes.
-		for (const s of [-1, 1]) mb.at(translate(0.045, -0.04, s * 0.075), () => mb.blob([0.06, 0.045, 0.055], () => 1, { col: C.cream, rings: 4, seg: 7, noline: true }));
-		mb.at(translate(0.25, -0.02, 0), () => mb.blob([0.026, 0.023, 0.028], () => 1, { col: C.sumi, rings: 4, seg: 6 }));
+		mb.at(translate(0.236, -0.02, 0), () => mb.blob([0.02, 0.018, 0.024], () => 1, { col: C.sumi, rings: 4, seg: 7 }));
 		// What shows when the mouth opens.
-		mb.box([0.12, -0.078, 0], [0.12, 0.016, 0.06], { col: hex('#7a2a2a'), noline: true });
+		alongX(mb, [0.074, -0.059, 0], () => mb.lathe([[0.043, 0], [0.027, 0.081], [0.009, 0.133]], 8, { col: hex('#753a32'), squash: 0.82, noline: true }));
 	});
-	mb.with({ bone: ABONE.foxJaw }, () => {
-		alongX(mb, [0.0, -0.012, 0], () => mb.lathe([[0.058, 0], [0.046, 0.08], [0.024, 0.15], [0.0, 0.165]], 8, { col: C.cream, squash: 0.95, thin: true }));
-	});
-	// The eyes: a warm dark brown (black ones read as holes), amber along the lower lid, and one speck of pale glass in
-	// the upper corner on the muzzle's side, which the light on the face makes a catchlight: bright in sun or firelight,
-	// a dull speck in the dark. On their own bone, so a blink (or a lid half down) shuts all of it. In each eye's frame
-	// x is out of the head, and the muzzle's side is -s along z. (The speck cannot yet move to the key light's side: that
-	// wants a bone of its own, and the engine's 48 are all taken.)
+	mb.with({ bone: ABONE.foxJaw }, () =>
+		alongX(mb, [0.0, -0.012, 0], () => mb.lathe([[0.054, -0.01], [0.047, 0.051], [0.023, 0.144], [0.009, 0.171]], 10, { col: cream, squash: 0.62, thin: true })));
+	// The highlight shares the blink with the eye. Its width is about one home art pixel.
 	mb.with({ bone: ABONE.foxEyes }, () => {
 		for (const s of [-1, 1])
-			mb.at(chain(translate(0.008, 0, s * 0.083), rotY(-s * 0.72)), () => {
-				mb.box([0, 0, 0], [0.016, 0.036, 0.046], { col: hex('#2b1810'), noline: true });
-				mb.box([0.0005, -0.0115, 0], [0.016, 0.013, 0.04], { col: hex('#8a4a1a'), noline: true });
-				mb.at(chain(translate(0.0085, 0.007, -s * 0.01), rotZ(0.35)), () => mb.box([0, 0, 0], [0.003, 0.01, 0.01], { col: hex('#f4e2bc'), noline: true }));
+			mb.at(chain(translate(0.008, 0.004, s * 0.085), rotY(-s * 0.83)), () => {
+				mb.blob([0.014, 0.027, 0.034], () => 1, { col: hex('#312018'), rings: 5, seg: 10, noline: true });
+				mb.at(chain(translate(0.014, 0.009, -s * 0.011), rotY(s * 0.13), rotZ(0.25)), () =>
+					mb.with({ col: cream, noline: true }, () =>
+						mb.quad([0, -0.010, -0.011], [0, 0.010, -0.011], [0, 0.010, 0.011], [0, -0.010, 0.011])));
 			});
 	});
 	for (const [bone, s] of [[ABONE.foxEarL, -1], [ABONE.foxEarR, 1]] as const) {
-		mb.with({ bone }, () => {
+		mb.with({ bone }, () => mb.group(() => {
 			mb.at(chain(rotX(s * 0.24), rotY(Math.PI / 2)), () => {
-				mb.lathe([[0.062, -0.02], [0.05, 0.07], [0.0, 0.185]], 8, { col: fur, squash: 0.5 });
-				mb.at(translate(0, 0.012, 0.016), () => mb.lathe([[0.042, 0], [0.034, 0.06], [0.0, 0.14]], 6, { col: C.cream, squash: 0.4, noline: true }));
-				mb.at(translate(0, 0.14, 0), () => mb.lathe([[0.017, 0], [0.0, 0.05]], 6, { col: C.sumi, squash: 0.55, noline: true }));
+				// A cupped pinna: russet rim seen from the muzzle, dark velvet seen from behind.
+				const rim: V3[] = [[-0.058, -0.013, 0.014], [0.059, -0.013, 0.014], [0.061, 0.047, 0.019], [-s * 0.012, 0.185, -0.013], [-0.059, 0.053, 0.019]];
+				const inside: V3[] = rim.map(([x, y, z]) => [x * 0.72, 0.026 + y * 0.69, z * 0.8]);
+				for (let i = 0; i < rim.length; i++) {
+					const j = (i + 1) % rim.length;
+					mb.with({ col: fur }, () => mb.quad(rim[i], rim[j], inside[j], inside[i]));
+					mb.with({ col: hex('#f6d5aa') }, () => mb.tri(inside[i], inside[j], [0, 0.057, -0.005]));
+					mb.with({ col: sock }, () => mb.tri(rim[j], rim[i], [0, 0.055, -0.038]));
+				}
 			});
-		});
+		}));
 	}
-	// ---- the tail: thick and brushy, in three lengths; the last is cream, and ends in fire ----
-	// (And a short link round each joint, rig.ts `TAIL_LINK`: the bend is shared out, so the tail curves.)
-	const seg = (len: number, r: (t: number) => number, col: V3) => mb.tube(Array.from({ length: 6 }, (_, i): V3 => [0.03 - (len + 0.03) * (i / 5), 0, 0]), r, 10, { col, caps: true });
+
+	// One brush skin through all five bones. The short joint bones carry the
+	// middle of each bend. The cream border sweeps up over the tip into the flame.
+	const tail: Section[] = [];
+	let origin = 0;
+	const brush = (bone: number, length: number, radius: (t: number) => number, samples: number[], tip = false) => {
+		const frame = { bone, origin };
+		for (const t of samples) {
+			const r = radius(t);
+			const border = tip ? 1.68 - 1.56 * Math.sin(t * Math.PI / 2) : 1.68;
+			tail.push([-length * t, 0, r * 1.14, r * 1.04, border, frame]);
+		}
+		origin -= length;
+	};
 	const k = TAIL_LINK;
-	mb.group(() => {
-		mb.with({ bone: ABONE.foxTail1 }, () => seg(FX.tail[0] - k + 0.02, TAIL_THICK.one, fur));
-		mb.with({ bone: ABONE.foxTailA }, () => seg(2 * k + 0.02, TAIL_THICK.linkA, fur));
-		mb.with({ bone: ABONE.foxTail2 }, () => seg(FX.tail[1] - 2 * k + 0.02, TAIL_THICK.two, under));
-		mb.with({ bone: ABONE.foxTailB }, () => seg(2 * k + 0.02, TAIL_THICK.linkB, under));
-	});
-	mb.with({ bone: ABONE.foxTail3 }, () => seg(FX.tail[2] - k, TAIL_THICK.three, C.cream));
+	brush(ABONE.foxTail1, FX.tail[0] - k, TAIL_THICK.one, [0, 0.45, 0.85]);
+	brush(ABONE.foxTailA, 2 * k, TAIL_THICK.linkA, [0.5]);
+	brush(ABONE.foxTail2, FX.tail[1] - 2 * k, TAIL_THICK.two, [0.13, 0.5, 0.86]);
+	brush(ABONE.foxTailB, 2 * k, TAIL_THICK.linkB, [0.5]);
+	brush(ABONE.foxTail3, FX.tail[2] - k, TAIL_THICK.three, [0.12, 0.38, 0.67, 0.88, 1], true);
+	mb.group(() => pelt(tail.reverse(), buff));
 }
 
 function bird(mb: Mesh, at: V3, yaw: number, body: number, head: number) {

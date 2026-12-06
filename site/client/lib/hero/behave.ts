@@ -33,7 +33,7 @@ import { CLEAR, DAY, type Weather } from './sky';
 import { windHere } from './wind';
 import { fillOf, inWater, shelterAt } from './water';
 import { ARM_RS, type Around, BARREL_R, type Ball, FOX_FEET, FOX_SPINE, Give, HEAD_AT, HEAD_HALF, HEAD_RS, armClear, armRoom, bodySolids, foxRoom, pushOut, selfPush, solidDist3, toLocal } from './body';
-import { DESK, DESK_YAW, FLOOR, FOX, M, PLACES, POOLS, PRINTS, ROBOT, SCREEN, SOLIDS, STOVE, type Solid, heightAt, onDesk, printTake, slabAt } from './world';
+import { DESK, DESK_YAW, FLOOR, FOX, FOX_PRINT, M, PLACES, POOLS, PRINTS, ROBOT, SCREEN, SOLIDS, STOVE, type Solid, heightAt, onDesk, printTake, slabAt } from './world';
 
 export const DT = 1 / 60;
 /** The fire story's beats, in seconds of its own clock. */
@@ -3266,8 +3266,12 @@ export class Fox extends Walker {
 		this.stepper.feet.forEach((f, i) => {
 			if (f.planted && !this.wasDown[i] && (m.v > 0.05 || this.airborne)) {
 				sim.emit({ kind: 'paw', x: f.x, z: f.z, time: sim.time, strength: clamp(0.3 + 0.4 * m.v) });
-				// (A print from the fore paws only: a fox's hind paw comes down in the fore paw's print.)
-				if (i < 2 && !inWater(f.x, f.z, sim.wx.pool)) sim.print(1, f.x, f.z, f.yaw, this.stepper.defs[i].side > 0);
+				// (A print from the fore paws only: a fox's hind paw comes down in the fore paw's print. And a fox walks a
+				// line, each paw set under its middle, so the print goes on the walk line: the trail is single file.)
+				if (i < 2 && !inWater(f.x, f.z, sim.wx.pool)) {
+					const lat = Math.sin(m.h) * (f.x - m.x) + Math.cos(m.h) * (f.z - m.z);
+					sim.print(1, f.x - Math.sin(m.h) * lat, f.z - Math.cos(m.h) * lat, f.yaw, this.stepper.defs[i].side > 0);
+				}
 			}
 			this.wasDown[i] = f.planted;
 		});
@@ -3811,7 +3815,7 @@ export class Sim {
 	pointer: V3 = [0, 0, 0];
 	attend = 0;
 	/** The butterfly the fox watches. */
-	fly = { x: 0.5, y: 0.6, z: 4.0, vx: 0, vy: 0, vz: 0, flee: 0 };
+	fly = { x: 0.5, y: 0.6, z: 4.0, vx: 0, vy: 0, vz: 0, flee: 0, heading: 0 };
 	/** The kettle's lid (0 shut to 1 jumping) and a knock on the gauge's glass. */
 	lid = 0;
 	kick = 0;
@@ -3877,9 +3881,12 @@ export class Sim {
 		this.events.push(e);
 		if (this.events.length > 24) this.events.shift();
 	}
-	/** The footprints on the ground, `PRINTS` of them in a ring, each x, z, when (seconds) and its code (`print`). */
+	/**
+	 * The footprints on the ground, each x, z, when (seconds) and its code (`print`): two rings of `PRINTS` / 2, the
+	 * robot's then the fox's, so the fox's quick paws never push the robot's trail out.
+	 */
 	private prints = new Float32Array(PRINTS * 4).fill(-1e9);
-	private printNext = 0;
+	private printNext = [0, 0];
 	/**
 	 * A foot or paw set down at (x, z) facing `yaw` leaves a print, where the ground takes one (world.ts `printTake`):
 	 * `kind` 0 the robot's shoe, 1 the fox's paw. The code packs the kind (bit 0), how well the ground took it (bits
@@ -3889,18 +3896,27 @@ export class Sim {
 	print(kind: 0 | 1, x: number, z: number, yaw: number, right: boolean) {
 		const take = printTake(x, z);
 		if (take <= 0) return;
+		// (The fox's quick paws: only one print for each `FOX_PRINT.gap` of its line.)
+		const last = (PRINTS / 2 + ((this.printNext[1] - 1 + PRINTS / 2) % (PRINTS / 2))) * 4;
+		if (kind === 1 && Math.hypot(x - this.prints[last], z - this.prints[last + 1]) < FOX_PRINT.gap) return;
 		const turn = Math.round((((yaw / (2 * Math.PI)) % 1) + 1) % 1 * 256) % 256;
-		this.prints.set([x, z, this.time, kind + 2 * Math.max(1, Math.round(take * 7)) + 16 * turn + (right ? 4096 : 0)], this.printNext * 4);
-		this.printNext = (this.printNext + 1) % PRINTS;
+		const half = PRINTS / 2;
+		this.prints.set([x, z, this.time, kind + 2 * Math.max(1, Math.round(take * 7)) + 16 * turn + (right ? 4096 : 0)], (kind * half + this.printNext[kind]) * 4);
+		this.printNext[kind] = (this.printNext[kind] + 1) % half;
 	}
 	private printsOut = new Float32Array(PRINTS * 4);
-	/** The prints, newest first (`Frame.prints`): one array, filled again each call (the engine copies it out). */
+	/**
+	 * The prints (`Frame.prints`): the robot's newest first, then the fox's newest first. One array, filled again
+	 * each call (the engine copies it out).
+	 */
 	printsNow(): Float32Array {
 		const out = this.printsOut;
-		for (let k = 0; k < PRINTS; k++) {
-			const i = (this.printNext - 1 - k + 2 * PRINTS) % PRINTS;
-			out.set(this.prints.subarray(i * 4, i * 4 + 4), k * 4);
-		}
+		const half = PRINTS / 2;
+		for (const kind of [0, 1])
+			for (let k = 0; k < half; k++) {
+				const i = kind * half + ((this.printNext[kind] - 1 - k + half) % half);
+				out.set(this.prints.subarray(i * 4, i * 4 + 4), (kind * half + k) * 4);
+			}
 		return out;
 	}
 	private seen = { pressed: -1e9, poked: [-1e9, -1e9] as [number, number], sent: -1e9, copied: -1e9 };
@@ -4206,6 +4222,12 @@ export class Sim {
 		f.x += f.vx * DT;
 		f.y += f.vy * DT;
 		f.z += f.vz * DT;
+		// It turns to face the way it flies, quickly when it flies fast, and holds its heading when it hovers.
+		const speed = Math.hypot(f.vx, f.vz);
+		if (speed > 0.02) {
+			const turn = Math.atan2(Math.sin(Math.atan2(f.vz, f.vx) - f.heading), Math.cos(Math.atan2(f.vz, f.vx) - f.heading));
+			f.heading += turn * Math.min(1, DT * 12 * Math.min(1, speed / 0.3));
+		}
 		this.lid = Math.max(0, this.lid - DT * 4);
 		this.kick = Math.max(0, this.kick - DT * 6);
 		// ---- the two of them: the robot first, the fox gives way ----

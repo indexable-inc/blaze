@@ -415,15 +415,19 @@ WebGPU (no `prefers-reduced-motion` gate).
   starts each dusk (`STORY_AT`, once both stand on their marks) and on a press of the terminal or the fox.
   `STILL_TIME` is the second the stills show, and where the live picture starts. `cues(from, to)` gives the sound its
   footfalls, keys, yawns, shakes and splashes.
-- Footprints: `Sim.print` (`behave.ts`) keeps the last `PRINTS` (64, `world.ts`) in a ring, one each time the robot
+- Footprints: `Sim.print` (`behave.ts`) keeps the last `PRINTS` / 2 of each walker (64 in all, `world.ts`) in two rings, so the fox's quick paws never push the robot's trail out, one each time the robot
   sets a shoe down while walking and the fox a fore paw (x, z, when, and a code of kind, how well the ground took it,
   the heading and the foot). `printTake` says how well: the mud and bare earth best, the trodden way as far as it is bare, the
-  slabs a little (their dust), never grass, machines or water. The frame carries them (`Frame.prints`, uniform
+  slabs' dust a little less, never grass, machines or water. The frame carries them (`Frame.prints`, uniform
   `prints`) and the shader presses them into the ground and slab tops (`printsAt`, `printed`: the ground's own
-  colour a little darker and greyer, darker when wet, one clean step so the dither keeps an edge). A shoe is a sole
-  with a pointed toe and a separate heel, mirrored for the right foot (code bit 12); a paw a pad and four toes. Each
-  lasts about 8 s dry, 14 s wet, sooner while rain falls, fading in thirds from the trail's end; only each walker's
-  newest dozen are drawn. No sound or puff of their own.
+  colour a little darker and greyer, darker when wet, strong enough to read at home zoom, still never a stain). Each maker's trail
+  is its own at a glance: the robot's boot is a machine's stamp, three straight tread bars and a separate square heel
+  block, set `ROBOT_PRINT.out` outward of each foot so the two lines stand wide apart (mirrored for the right foot,
+  code bit 12); the fox's paw is an oval pad and four toes (two ahead of two) with claw nicks, `FOX_PRINT.scale` times
+  life size, laid on its walk line (a fox's hind paw lands in its fore paw's print) at least `FOX_PRINT.gap` apart, so
+  its trail is a neat single-file row (both in `world.ts`). Each
+  lasts about 30 s on dry ground and 60 s in mud or after rain (rain falling washes them sooner), whole for the first
+  half and then fading smoothly away; each walker's newest two dozen are drawn, the last few paler toward the end. No sound or puff of their own.
 - The two who live there (`nav.ts`, `gait.ts`, `rig.ts`, `behave.ts`, `actors.ts`):
   - `nav.ts`: where a body can go. A 10 cm grid over `WALK` with every footprint of `SOLIDS` grown by the walker's
     radius; A* on it, then the path pulled straight; `clear()` is the exact test the mover asks before every step, so
@@ -496,6 +500,30 @@ WebGPU (no `prefers-reduced-motion` gate).
   put the still, the art-pixel size (3 device pixels at 2x on a desk), whole-pixel pan after the pointer and a slow
   drift. Bones move at 12 steps a second, like sprites; the wind in the grass and leaves, the flames, smoke, insects
   and cloud shadows run in the shaders on the smooth clock, so a frame is drawn every display frame while on screen.
+
+### How a model should look (read before changing any model, and paste into a modeller's brief)
+
+Beautiful, not detailed. The viewer's mind fills in what a few good shapes suggest; every extra detail takes that
+away. The owner, comparing the soft old fox with a detailed remodel (2026-12-05): "you want things to be beautiful,
+but you don't want things to be so detailed. It removes your brain filling in things." And: "some things can be
+detailed ... but things that are overly detailed look a little too realistic and not charming anymore." Detail is
+not banned; realism is the failure. Spend detail where it carries character or story (a face, the fire, the tape
+deck's reels, a glowing screen) and keep the rest simple, so the eye has somewhere to rest and somewhere to land. So:
+
+- Few, big, rounded shapes. A thing is three to five main volumes, and its silhouette must read at home zoom, which
+  is the view that counts. Close-ups are not the judge.
+- Suggest, do not describe. A single scallop of fur, one seam, one dent or one knot says "fur", "panel", "worn" or
+  "wood". Never cover a surface with tufts, screws, rings, cracks or planks. If a detail is smaller than about two art
+  pixels at home zoom, leave it out: it turns into noise or splinters.
+- Smooth, calm shading: two or three clean bands across a form. Facets must not each get their own band. No thin
+  pale shards or slivers along an edge.
+- Colour does the describing: markings are a few clean flat shapes (a cream muzzle, dark socks) with soft one-step
+  edges, never patches shaped like triangles.
+- Faces: big, clear, simple eyes with a catchlight. Charm comes before anatomy.
+- Match the scene. A model that looks more "3D" or more finished than its neighbours is wrong, even if it is better
+  on its own.
+- Judge it side by side: old against new at home zoom, day and night (`hero-shot.ts --beside`). When the new one is
+  busier, cut it back.
 
 Stills and measurements come from the same renderer, in a headless Chrome on Metal (no dev server needed):
 
