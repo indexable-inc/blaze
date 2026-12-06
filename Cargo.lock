@@ -1186,7 +1186,6 @@ dependencies = [
  "blaze-h1",
  "blaze-hex",
  "blaze-own",
- "blaze-pqc",
  "blaze-sha256",
  "blaze-sim",
  "blaze-url",
@@ -1653,7 +1652,6 @@ dependencies = [
  "blaze-blake3",
  "blaze-ed25519",
  "blaze-sha256",
- "rustls",
 ]
 
 [[package]]
@@ -1786,10 +1784,10 @@ dependencies = [
  "blaze-machine",
  "blaze-own",
  "blaze-paths",
+ "blaze-pqc",
  "blaze-sha256",
  "blaze-sim",
  "blaze-zstd",
- "ring",
 ]
 
 [[package]]
@@ -2928,6 +2926,10 @@ dependencies = [
 name = "rustls"
 version = "0.23.46"
 dependencies = [
+ "blaze-ed25519",
+ "blaze-pqc",
+ "blaze-sha256",
+ "blaze-sys",
  "once_cell",
  "ring",
  "rustls-pki-types",

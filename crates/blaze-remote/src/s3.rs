@@ -19,7 +19,6 @@
 use core::fmt::Write as _;
 
 use blaze_own::{Alloc, String, Vec, format_in};
-use ring::{digest, hmac};
 
 use crate::settings::Credentials;
 
@@ -31,15 +30,12 @@ pub struct Signed<'a> {
 }
 
 fn sha256_hex<'a>(bytes: &[u8], alloc: Alloc<'a>) -> String<Alloc<'a>> {
-    blaze_hex::encode_in(digest::digest(&digest::SHA256, bytes).as_ref(), alloc)
+    blaze_hex::encode_in(&blaze_sha256::digest(bytes), alloc)
 }
 
 /// HMAC-SHA256 of `message` under `key`: its 32-byte tag.
 fn hmac_sha256(key: &[u8], message: &[u8]) -> [u8; 32] {
-    let tag = hmac::sign(&hmac::Key::new(hmac::HMAC_SHA256, key), message);
-    let mut out = [0u8; 32];
-    out.copy_from_slice(tag.as_ref());
-    out
+    blaze_sha256::hmac(key, message)
 }
 
 /// RFC 3986 encoding as SigV4 wants it, appended to `out`: unreserved bytes kept, `/` kept when

@@ -228,7 +228,7 @@ fn tls_client_config(alloc: Alloc<'_>) -> io::Result<Arc<ClientConfig>> {
         ));
     }
     // Post-quantum hybrid TLS 1.3 default (`X25519MLKEM768` + 256-bit cipher suites).
-    let provider = Arc::new(blaze_pqc::rustls_provider::default_provider());
+    let provider = Arc::new(rustls::crypto::blaze_pqc::default_provider());
     let mut cfg = ClientConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
         .map_err(|e| io::Error::other(format!("rustls protocol versions: {e}")))?

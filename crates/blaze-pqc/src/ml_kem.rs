@@ -982,9 +982,10 @@ impl MlKem768KeyPair {
         &self.dk
     }
 
-    #[cfg(feature = "rustls")]
+    /// Split into owned encapsulation (public) and decapsulation (secret) keys.
     #[inline]
-    pub(crate) fn into_parts(self) -> (MlKem768EncapKey, MlKem768DecapKey) {
+    #[must_use]
+    pub fn into_parts(self) -> (MlKem768EncapKey, MlKem768DecapKey) {
         (self.ek, self.dk)
     }
 }
@@ -1145,9 +1146,10 @@ impl MlKem1024KeyPair {
         &self.dk
     }
 
-    #[cfg(feature = "rustls")]
+    /// Split into owned encapsulation (public) and decapsulation (secret) keys.
     #[inline]
-    pub(crate) fn into_parts(self) -> (MlKem1024EncapKey, MlKem1024DecapKey) {
+    #[must_use]
+    pub fn into_parts(self) -> (MlKem1024EncapKey, MlKem1024DecapKey) {
         (self.ek, self.dk)
     }
 }

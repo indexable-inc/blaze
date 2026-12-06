@@ -1,6 +1,6 @@
 [package]
 name = "blaze-pqc"
-description = "Pure no_std, zero-unsafe, sans-IO post-quantum and hybrid cryptography for blaze: FIPS 202 (SHA-3 / SHAKE), RFC 7748 (X25519), FIPS 203 (ML-KEM-768 / ML-KEM-1024), FIPS 205 (SLH-DSA-SHAKE-128s), X-Wing hybrid KEM, PSK defense-in-depth, hybrid Ed25519 + SLH-DSA verification, and an optional rustls post-quantum CryptoProvider"
+description = "Pure no_std, zero-unsafe, sans-IO post-quantum, hybrid, and classical cryptography for blaze: FIPS 202 (SHA-3 / SHAKE), RFC 7748 (X25519), FIPS 203 (ML-KEM-768 / ML-KEM-1024), FIPS 205 (SLH-DSA-SHAKE-128s), FrodoKEM-976, HQC-128, X-Wing, AES-128/256-GCM, ChaCha20-Poly1305, HMAC-SHA256/384, NIST P-256/P-384, Ed25519 signing, and RSA-2048..8192"
 publish = false
 
 version.workspace = true
@@ -17,11 +17,6 @@ doctest = false
 blaze-blake3.workspace = true
 blaze-ed25519.workspace = true
 blaze-sha256.workspace = true
-rustls = { workspace = true, optional = true }
-
-[features]
-default = []
-rustls = ["dep:rustls"]
 
 [lints]
 workspace = true

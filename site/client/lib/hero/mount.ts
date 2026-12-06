@@ -18,10 +18,12 @@ import { type V3, add, clamp, mulS } from './math';
 import { heroEar } from './ear';
 import { BIRD_NAMES, type BirdName, birdEye } from './birds';
 import { WHO, type Who } from './mesh';
-import { buildModel } from './scene';
+import { modelOff } from './modelwork';
+import { buildModel, layWorld } from './scene';
 import { type Env, type Spell, CLOUD_PACE, FLASH_CAP, ambient, envAt, weatherAt } from './sky';
-import { type Input, CLICKS, FPS, REST, STILL_TIME, at, canStart, holdFire } from './story';
+import { type Input, CLICKS, FPS, REST, STILL_TIME, at, canStart, holdFire, walk } from './story';
 import { inWater, leafDump } from './water';
+import { WIND_TURN } from './wind';
 import { BONE, DAY_DIAL, DESK, FLOOR, FOX, PLACES, ROBOT, WORLD_BONE } from './world';
 
 export const YAW = Math.PI / 4;
@@ -103,6 +105,16 @@ function stillRect(img: HTMLImageElement, canvas: HTMLCanvasElement, name: Frame
 const artPxFor = (dpr: number, phone: boolean) => Math.max(2, Math.round(dpr * (phone ? 1 : 1.5)));
 
 export type Handle = { stop(): void };
+
+/** How long the story walks at a time before the scene's first frame (`mount`): between slices the page and the GPU's set-up go on. */
+const SLICE_MS = 25;
+/** The next task, without setTimeout's clamp: what is queued behind the slice (a GPU promise, the page's own work) runs first. */
+const nextTask = () =>
+	new Promise<void>((r) => {
+		const c = new MessageChannel();
+		c.port1.onmessage = () => r();
+		c.port2.postMessage(null);
+	});
 
 /**
  * What can be pointed at and pressed, and where its middle is (for the sound of a press and a still's `follow`). Which
@@ -187,10 +199,9 @@ export function mount(figure: HTMLElement): Handle {
 	const name: FrameName = phone ? 'phone' : 'wide';
 
 	void (async () => {
-		// The model is a few hundred thousand vertices made in script: let the page paint first.
-		await new Promise((r) => setTimeout(r, 0));
-		if (stopped) return;
-		const model = buildModel(phone);
+		performance.mark('hero:mount');
+		const src = figure.dataset.hero;
+		if (!src) return console.warn('hero: the figure names no script (data-hero) to make the model with');
 		// Above white, on a screen that has the range (engine.ts `Engine.hdr`): the fire's core, sparks, a lamp's glass,
 		// the screen's letters, the brightest of a flash. `?hero-hdr=0` never, `?hero-hdr=1` whatever the screen says of
 		// itself, `?hero-hdr=map` shows in magenta where the lift is and `?hero-hdr=sim` the look with everything else
@@ -198,7 +209,51 @@ export function mount(figure: HTMLElement): Handle {
 		const wants = new URLSearchParams(location.search).get('hero-hdr');
 		const range = matchMedia('(dynamic-range: high)');
 		const hdr: Hdr = wants === 'map' || wants === 'sim' ? wants : wants === '0' ? 'off' : wants === '1' || range.matches ? 'on' : 'off';
-		const engine = await Engine.create(canvas, model, false, hdr);
+		// The scene's start is three things at once, none waiting on another (README "Opening scene", start-up): the
+		// model, a few hundred thousand vertices made in script, in a worker (modelwork.ts); the GPU's adapter, device
+		// and pipelines, which wait for the model only at the end (Engine.create); and here the story walked to the
+		// still's second, in slices, so the other two and the page go on between them. The first frame then only draws.
+		const off = modelOff(src, phone);
+		cleanup = off.stop;
+		let failed = false;
+		const made = Engine.create(canvas, off.model.then((m) => (performance.mark('hero:model'), m)), false, hdr).then((e) => ((failed = typeof e === 'string'), e));
+		// (The world laid here too: the story's shelter from rain reads its crowns, water.ts `setCanopy`.)
+		layWorld();
+		// The live picture starts at the moment the still shows, so nothing changes when it takes over.
+		let clock = STILL_TIME;
+		// For looking at another hour (scripts, by hand): `?hero-t=29` starts the clock there.
+		const asked = new URLSearchParams(location.search);
+		const from = Number(asked.get('hero-t'));
+		if (Number.isFinite(from) && from > 0) clock = from;
+		// This visit's weather: fair at the start (as the still is), then whatever its seed brings.
+		// `?hero-weather=rain|drizzle|storm|clearing|fog|clear` holds one weather; `?hero-seed=7` picks the seed.
+		// `?hero-fire=1` keeps the firebox lit at any hour (`?hero-weather=rain&hero-t=44&hero-fire=1`: the fire in the water).
+		// `?hero-age=30` says the visit is already that many seconds old (a seed's first shower starts at 36).
+		// Under prefers-reduced-motion (or `?hero-calm=1`) lightning never flashes: the scene only darkens a little, and
+		// the thunder is still heard (sky.ts `Spell.calm`). It is read once: a storm does not change its look mid-visit.
+		const held = asked.get('hero-weather');
+		const seed = Number(asked.get('hero-seed')) || Math.floor(Math.random() * 1e6);
+		const spell: Spell = {
+			seed,
+			origin: clock - (Number(asked.get('hero-age')) || 0),
+			// The wind's slow swing starts from the still's way now (sky.ts `Spell.turn`), one way or the other by the seed.
+			turn: (seed % 2) * Math.PI - clock * WIND_TURN.rate,
+			...(held === 'rain' || held === 'drizzle' || held === 'storm' || held === 'clearing' || held === 'fog' || held === 'clear' ? { force: held } : {}),
+			calm: asked.get('hero-calm') === '1' || matchMedia('(prefers-reduced-motion: reduce)').matches,
+		};
+		holdFire(asked.get('hero-fire') === '1');
+		const input: Input = { ...REST, poked: [-1e9, -1e9] };
+		// (The first frame's step and weather, as `tick` will ask for them.)
+		const first = Math.round(clock * FPS) / FPS;
+		Object.assign(input, { weather: weatherAt(first, spell) });
+		// (Not before the worker runs: its start needs this thread now and then, modelwork.ts.)
+		await off.started;
+		performance.mark('hero:worker');
+		while (!stopped && !failed && !walk(first, input, performance.now() + SLICE_MS)) await nextTask();
+		performance.mark('hero:story');
+		const engine = await made;
+		performance.mark('hero:engine');
+		if (typeof engine === 'string') console.warn('hero: the opening picture stays a still:', engine);
 		if (typeof engine !== 'string' && engine.hdr === 'on' && wants !== '1') {
 			// (The window moved to a screen without the range, or back: there the lift would only clip the fire's colour.)
 			range.addEventListener('change', () => (engine.hdr = range.matches ? 'on' : 'off'));
@@ -208,7 +263,6 @@ export function mount(figure: HTMLElement): Handle {
 			if (typeof engine !== 'string') engine.destroy();
 			return;
 		}
-		const input: Input = { ...REST, poked: [-1e9, -1e9] };
 		// The scene's sound (ear.ts): off until a click or the speaker button; it hears each drawn frame.
 		const ear = heroEar(figure);
 		let frame: Frame | null = null;
@@ -279,26 +333,6 @@ export function mount(figure: HTMLElement): Handle {
 			target.x = 0;
 			target.y = 0;
 		};
-		// The live picture starts at the moment the still shows, so nothing changes when it takes over.
-		let clock = STILL_TIME;
-		// For looking at another hour (scripts, by hand): `?hero-t=29` starts the clock there.
-		const asked = new URLSearchParams(location.search);
-		const from = Number(asked.get('hero-t'));
-		if (Number.isFinite(from) && from > 0) clock = from;
-		// This visit's weather: fair at the start (as the still is), then whatever its seed brings.
-		// `?hero-weather=rain|drizzle|storm|clearing|fog|clear` holds one weather; `?hero-seed=7` picks the seed.
-		// `?hero-fire=1` keeps the firebox lit at any hour (`?hero-weather=rain&hero-t=44&hero-fire=1`: the fire in the water).
-		// `?hero-age=30` says the visit is already that many seconds old (a seed's first shower starts at 36).
-		// Under prefers-reduced-motion (or `?hero-calm=1`) lightning never flashes: the scene only darkens a little, and
-		// the thunder is still heard (sky.ts `Spell.calm`). It is read once: a storm does not change its look mid-visit.
-		const held = asked.get('hero-weather');
-		const spell: Spell = {
-			seed: Number(asked.get('hero-seed')) || Math.floor(Math.random() * 1e6),
-			origin: clock - (Number(asked.get('hero-age')) || 0),
-			...(held === 'rain' || held === 'drizzle' || held === 'storm' || held === 'clearing' || held === 'fog' || held === 'clear' ? { force: held } : {}),
-			calm: asked.get('hero-calm') === '1' || matchMedia('(prefers-reduced-motion: reduce)').matches,
-		};
-		holdFire(asked.get('hero-fire') === '1');
 		let cloudTravel = clock * CLOUD_PACE;
 		const start = clock;
 		const onClick = async (e: MouseEvent) => {
@@ -374,8 +408,9 @@ export function mount(figure: HTMLElement): Handle {
 			// The view breathes: a slow drift of a few whole pixels, and a slide after the pointer.
 			const since = clock - start;
 			pan = driftAt(since, eased.x, eased.y);
-			// The sprites move in steps, like a game's; the wind, the fire and the air run on the smooth clock.
-			const s = Math.floor(clock * FPS);
+			// The sprites move in steps, like a game's; the wind, the fire and the air run on the smooth clock. The step is
+			// the nearest one, as the still's is (`still`): the first frame is the still's step, so the swap shows no jump.
+			const s = Math.round(clock * FPS);
 			if (s !== step || dirty || !frame) {
 				step = s;
 				dirty = false;
