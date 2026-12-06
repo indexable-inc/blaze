@@ -3036,7 +3036,7 @@ struct LiveCmp {
 }
 
 #[derive(Clone, Copy)]
-struct OsrHeaderSpec {
+pub(super) struct OsrHeaderSpec {
     lir_blk: u32,
     mblk: MBlock,
     live_start: u32,
