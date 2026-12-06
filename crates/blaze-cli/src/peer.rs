@@ -14,10 +14,11 @@
 use core::alloc::Allocator;
 use core::fmt;
 use core::net::{IpAddr, Ipv4Addr, SocketAddr};
-use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use core::time::Duration;
 
 use blaze_cas::plain::{Namespace, check_segment};
+use blaze_core::SharedByHash;
 use blaze_core::lock::Lock;
 use blaze_fetch::local::{CARGO_CACHE, crates_io_folder};
 use blaze_fetch::peer::{
@@ -25,7 +26,6 @@ use blaze_fetch::peer::{
     MAX_REQUEST_HEAD, MULTICAST_GROUP, PeerRequest, VERSION, decode_have, encode_has, error_response,
     is_lan_ip, parse_http_request, parse_lower_hex_32, sha256, write_ok_head,
 };
-use blaze_hash::{BuildKeyHasher, Map, MapOpts};
 use blaze_ids::ContentId;
 use blaze_own::{Arc, Share, Vec as OwnVec};
 use blaze_remote::wire_segment::{
@@ -716,71 +716,352 @@ fn open_udp(
     Ok((sock, false))
 }
 
-/// Bounded in-memory cache of `BZS1`-encoded payloads for `SegzKind::RawBlps` segments so
-/// repeated GETs never re-compress the same canonical `BLPS` segment (rule 18, rule 70).
-struct Bzs1CacheInner {
-    entries: Map<ContentId, Arc<OwnVec<u8, blaze_mem::Kept>, blaze_mem::Kept>, BuildKeyHasher, blaze_mem::Kept>,
-    order: OwnVec<(ContentId, usize), blaze_mem::Kept>,
-    bytes: usize,
-    #[cfg(test)]
-    encodes: u32,
+/// Sharded S3-FIFO (SOSP '23) cache parameters for `Bzs1Cache`:
+/// 4 cache-line-padded shards × 16 entries/shard = 64 total entries (`BZS1_CACHE_MAX_ENTRIES`),
+/// with a ~12.5% small FIFO (2 slots) filtering one-hit wonders into a 16-entry ghost ring while
+/// promoting re-accessed segments into the 14-slot main FIFO. Lookups are 100% lock-free via
+/// [`SharedByHash`] + 2-bit saturating [`AtomicU8`] frequency counters (0 locks, 0 RMWs once hot).
+const BZS1_CACHE_SHARDS: usize = 4;
+const BZS1_SHARD_RING_CAP: usize = 16;
+const BZS1_SHARD_MAX_ENTRIES: usize = BZS1_CACHE_MAX_ENTRIES / BZS1_CACHE_SHARDS;
+const BZS1_SHARD_SMALL_TARGET: usize = 2;
+const BZS1_SHARD_MAIN_TARGET: usize = BZS1_SHARD_MAX_ENTRIES - BZS1_SHARD_SMALL_TARGET;
+
+/// Fixed-capacity O(1) circular ring buffer (zero heap allocations, zero O(N) `remove_shift(0)`).
+struct FixedRing<T: Copy, const N: usize> {
+    buf: [Option<T>; N],
+    head: usize,
+    len: usize,
 }
 
+impl<T: Copy, const N: usize> FixedRing<T, N> {
+    const fn new() -> Self {
+        Self { buf: [None; N], head: 0, len: 0 }
+    }
+
+    #[inline]
+    fn len(&self) -> usize {
+        self.len
+    }
+
+    #[inline]
+    fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    #[inline]
+    fn push_back(&mut self, item: T) -> Option<T> {
+        if self.len == N {
+            let evicted = self.buf[self.head].replace(item);
+            self.head = (self.head + 1) & (N - 1);
+            evicted
+        } else {
+            let tail = (self.head + self.len) & (N - 1);
+            self.buf[tail] = Some(item);
+            self.len += 1;
+            None
+        }
+    }
+
+    #[inline]
+    fn pop_front(&mut self) -> Option<T> {
+        if self.len == 0 {
+            return None;
+        }
+        let item = self.buf[self.head].take();
+        self.head = (self.head + 1) & (N - 1);
+        self.len -= 1;
+        item
+    }
+}
+
+/// Fixed-capacity O(1) S3-FIFO ghost ring holding recently evicted `small`-queue digests.
+struct GhostRing<const N: usize> {
+    buf: [Option<ContentId>; N],
+    cursor: usize,
+}
+
+impl<const N: usize> GhostRing<N> {
+    const fn new() -> Self {
+        Self { buf: [None; N], cursor: 0 }
+    }
+
+    #[inline]
+    fn push(&mut self, id: ContentId) {
+        self.buf[self.cursor] = Some(id);
+        self.cursor = (self.cursor + 1) & (N - 1);
+    }
+
+    #[inline]
+    fn take(&mut self, id: &ContentId) -> bool {
+        for slot in &mut self.buf {
+            if slot.as_ref() == Some(id) {
+                *slot = None;
+                return true;
+            }
+        }
+        false
+    }
+}
+
+struct Bzs1Entry {
+    payload: Arc<OwnVec<u8, blaze_mem::Kept>, blaze_mem::Kept>,
+    /// 2-bit saturating S3-FIFO access frequency (`0..=3`), updated lock-free on cache hit.
+    freq: AtomicU8,
+}
+
+struct S3FifoShard {
+    small: FixedRing<(ContentId, usize), BZS1_SHARD_RING_CAP>,
+    main: FixedRing<(ContentId, usize), BZS1_SHARD_RING_CAP>,
+    ghost: GhostRing<BZS1_SHARD_RING_CAP>,
+}
+
+impl S3FifoShard {
+    const fn new() -> Self {
+        Self {
+            small: FixedRing::new(),
+            main: FixedRing::new(),
+            ghost: GhostRing::new(),
+        }
+    }
+
+    #[inline]
+    fn live_count(&self) -> usize {
+        self.small.len() + self.main.len()
+    }
+}
+
+/// Bounded in-memory cache of `BZS1`-encoded payloads for `SegzKind::RawBlps` segments backed by
+/// lock-free [`SharedByHash`] reads and sharded O(1) S3-FIFO ring eviction (zero locks and zero
+/// RMWs on hot cache hits, zero O(N) shifts; rule 18, rule 70).
 struct Bzs1Cache {
-    inner: Lock<Bzs1CacheInner>,
+    entries: SharedByHash<ContentId, Bzs1Entry, blaze_mem::Kept>,
+    shards: [CachePadded<Lock<S3FifoShard>>; BZS1_CACHE_SHARDS],
+    total_bytes: CachePadded<AtomicUsize>,
+    max_bytes: usize,
+    shard_max_entries: usize,
+    shard_small_target: usize,
+    shard_main_target: usize,
+    #[cfg(test)]
+    encodes: AtomicU32,
 }
 
 impl Bzs1Cache {
     fn new() -> Bzs1Cache {
+        Self::with_limits(
+            BZS1_CACHE_MAX_BYTES,
+            BZS1_SHARD_MAX_ENTRIES,
+            BZS1_SHARD_SMALL_TARGET,
+            BZS1_SHARD_MAIN_TARGET,
+        )
+    }
+
+    fn with_limits(
+        max_bytes: usize,
+        shard_max_entries: usize,
+        shard_small_target: usize,
+        shard_main_target: usize,
+    ) -> Bzs1Cache {
         Bzs1Cache {
-            inner: Lock::new(
-                "peer.bzs1_cache",
-                Bzs1CacheInner {
-                    entries: Map::new(MapOpts {
-                        hasher: BuildKeyHasher::default(),
-                        alloc: BZS1_CACHE_ALLOC,
-                        capacity: None,
-                    }),
-                    order: OwnVec::new_in(BZS1_CACHE_ALLOC),
-                    bytes: 0,
-                    #[cfg(test)]
-                    encodes: 0,
-                },
-            ),
+            entries: SharedByHash::new_in("peer.bzs1_cache.entries", BZS1_CACHE_ALLOC),
+            shards: core::array::from_fn(|_| {
+                CachePadded::new(Lock::new("peer.bzs1_cache.shard", S3FifoShard::new()))
+            }),
+            total_bytes: CachePadded::new(AtomicUsize::new(0)),
+            max_bytes,
+            shard_max_entries: shard_max_entries.min(BZS1_SHARD_RING_CAP),
+            shard_small_target,
+            shard_main_target,
+            #[cfg(test)]
+            encodes: AtomicU32::new(0),
         }
     }
 
+    #[inline]
+    fn shard_of(digest: &ContentId) -> usize {
+        usize::from(digest.0[0]) & (BZS1_CACHE_SHARDS - 1)
+    }
+
+    /// Lock-free lookup updating the 2-bit saturating S3-FIFO frequency counter (0 locks; 0 RMWs
+    /// once `freq == 3`).
     fn get(&self, digest: &ContentId) -> Option<Arc<OwnVec<u8, blaze_mem::Kept>, blaze_mem::Kept>> {
-        let guard = self.inner.lock();
-        guard.entries.get(digest).map(Share::share)
+        let pinned = self.entries.pin();
+        let entry = pinned.get(digest)?;
+        let freq = entry.freq.load(Ordering::Relaxed);
+        if freq < 3 {
+            let _ = entry.freq.compare_exchange(freq, freq + 1, Ordering::Relaxed, Ordering::Relaxed);
+        }
+        Some(Share::share(&entry.payload))
+    }
+
+    fn evict_main_in_shard(
+        &self,
+        shard: &mut S3FifoShard,
+        pinned: &blaze_hash::shared::Pinned<'_, ContentId, Bzs1Entry, blaze_hash::BuildKeyHasher, blaze_mem::Kept, blaze_core::lock::MapLock>,
+    ) -> bool {
+        let max_steps = shard.main.len().saturating_mul(4).saturating_add(4);
+        for _ in 0..max_steps {
+            let Some((cand_id, cand_len)) = shard.main.pop_front() else {
+                return false;
+            };
+            let Some(entry) = pinned.get(&cand_id) else {
+                continue;
+            };
+            let freq = entry.freq.load(Ordering::Relaxed);
+            if freq > 0 {
+                entry.freq.store(freq.saturating_sub(1), Ordering::Relaxed);
+                let _ = shard.main.push_back((cand_id, cand_len));
+            } else {
+                if pinned.remove(&cand_id).is_some() {
+                    self.total_bytes.fetch_sub(cand_len, Ordering::AcqRel);
+                }
+                return true;
+            }
+        }
+        false
+    }
+
+    fn evict_one_in_shard(
+        &self,
+        shard: &mut S3FifoShard,
+        pinned: &blaze_hash::shared::Pinned<'_, ContentId, Bzs1Entry, blaze_hash::BuildKeyHasher, blaze_mem::Kept, blaze_core::lock::MapLock>,
+    ) -> bool {
+        let max_steps = shard.live_count().saturating_mul(4).saturating_add(8);
+        for _ in 0..max_steps {
+            if shard.live_count() == 0 {
+                return false;
+            }
+            if shard.small.len() >= self.shard_small_target || shard.main.is_empty() {
+                let Some((cand_id, cand_len)) = shard.small.pop_front() else {
+                    continue;
+                };
+                let Some(entry) = pinned.get(&cand_id) else {
+                    continue;
+                };
+                if entry.freq.load(Ordering::Relaxed) > 0 {
+                    // Accessed while in `small`: promote to `main` (S3-FIFO SOSP '23).
+                    entry.freq.store(0, Ordering::Relaxed);
+                    let evicted = if shard.main.len() >= self.shard_main_target {
+                        self.evict_main_in_shard(shard, pinned)
+                    } else {
+                        false
+                    };
+                    let _ = shard.main.push_back((cand_id, cand_len));
+                    if evicted {
+                        return true;
+                    }
+                } else {
+                    // One-hit wonder: evict from `entries` and remember digest in `ghost`.
+                    if pinned.remove(&cand_id).is_some() {
+                        self.total_bytes.fetch_sub(cand_len, Ordering::AcqRel);
+                    }
+                    shard.ghost.push(cand_id);
+                    return true;
+                }
+            } else if self.evict_main_in_shard(shard, pinned) {
+                return true;
+            }
+        }
+        false
     }
 
     fn insert(&self, digest: ContentId, payload: Arc<OwnVec<u8, blaze_mem::Kept>, blaze_mem::Kept>) {
         let len = payload.len();
-        let mut guard = self.inner.lock();
         #[cfg(test)]
         {
-            guard.encodes = guard.encodes.saturating_add(1);
+            self.encodes.fetch_add(1, Ordering::Relaxed);
         }
-        if len > BZS1_CACHE_MAX_BYTES || guard.entries.contains_key(&digest) {
+        if len > self.max_bytes {
             return;
         }
-        while (guard.bytes.saturating_add(len) > BZS1_CACHE_MAX_BYTES || guard.order.len() >= BZS1_CACHE_MAX_ENTRIES)
-            && !guard.order.is_empty()
+        let pinned = self.entries.pin();
+        if pinned.contains_key(&digest) {
+            return;
+        }
+        let shard_idx = Self::shard_of(&digest);
+
+        // First evict locally in our own shard; only touch sibling shards (one lock at a time,
+        // never nested -> deadlock-free) if global bytes still exceed `max_bytes`.
+        let mut need_cross_shard = false;
         {
-            let (evict_id, evict_len) = guard.order.remove_shift(0);
-            if guard.entries.remove(&evict_id).is_some() {
-                guard.bytes = guard.bytes.saturating_sub(evict_len);
+            let mut shard = self.shards[shard_idx].lock();
+            if pinned.contains_key(&digest) {
+                return;
+            }
+            while shard.live_count() >= self.shard_max_entries
+                || (shard.live_count() > 0
+                    && self.total_bytes.load(Ordering::Relaxed).saturating_add(len) > self.max_bytes)
+            {
+                if !self.evict_one_in_shard(&mut shard, &pinned) {
+                    break;
+                }
+            }
+            if self.total_bytes.load(Ordering::Relaxed).saturating_add(len) > self.max_bytes {
+                need_cross_shard = true;
+            } else {
+                self.finish_insert_locked(&mut shard, &pinned, digest, payload, len);
+                return;
             }
         }
-        guard.entries.insert(digest, payload);
-        guard.order.push((digest, len));
-        guard.bytes = guard.bytes.saturating_add(len);
+
+        if need_cross_shard {
+            for step in 1..BZS1_CACHE_SHARDS {
+                let other = (shard_idx + step) & (BZS1_CACHE_SHARDS - 1);
+                let mut other_shard = self.shards[other].lock();
+                while other_shard.live_count() > 0
+                    && self.total_bytes.load(Ordering::Relaxed).saturating_add(len) > self.max_bytes
+                {
+                    if !self.evict_one_in_shard(&mut other_shard, &pinned) {
+                        break;
+                    }
+                }
+                if self.total_bytes.load(Ordering::Relaxed).saturating_add(len) <= self.max_bytes {
+                    break;
+                }
+            }
+        }
+
+        let mut shard = self.shards[shard_idx].lock();
+        if pinned.contains_key(&digest) {
+            return;
+        }
+        while shard.live_count() >= self.shard_max_entries {
+            if !self.evict_one_in_shard(&mut shard, &pinned) {
+                break;
+            }
+        }
+        if self.total_bytes.load(Ordering::Relaxed).saturating_add(len) > self.max_bytes {
+            return;
+        }
+        self.finish_insert_locked(&mut shard, &pinned, digest, payload, len);
+    }
+
+    fn finish_insert_locked(
+        &self,
+        shard: &mut S3FifoShard,
+        pinned: &blaze_hash::shared::Pinned<'_, ContentId, Bzs1Entry, blaze_hash::BuildKeyHasher, blaze_mem::Kept, blaze_core::lock::MapLock>,
+        digest: ContentId,
+        payload: Arc<OwnVec<u8, blaze_mem::Kept>, blaze_mem::Kept>,
+        len: usize,
+    ) {
+        let in_ghost = shard.ghost.take(&digest);
+        if in_ghost && shard.main.len() >= self.shard_main_target {
+            let _ = self.evict_main_in_shard(shard, pinned);
+        }
+        let entry = Bzs1Entry { payload, freq: AtomicU8::new(0) };
+        if pinned.try_insert(digest, entry).is_ok() {
+            self.total_bytes.fetch_add(len, Ordering::AcqRel);
+            if in_ghost {
+                let _ = shard.main.push_back((digest, len));
+            } else {
+                let _ = shard.small.push_back((digest, len));
+            }
+        }
     }
 
     #[cfg(test)]
     fn encodes(&self) -> u32 {
-        self.inner.lock().encodes
+        self.encodes.load(Ordering::Acquire)
     }
 }
 
@@ -2598,5 +2879,55 @@ mod tests {
             let _ = fs.root().remove(cx, &Path::new(seg2_rel.as_str()).expect("p"), Durable::No);
             let _ = fs.root().remove(cx, &Path::new(cargo_marker_rel.as_str()).expect("p"), Durable::No);
         });
+    }
+
+    #[test]
+    fn bzs1_s3_fifo_promotes_hot_entries_resists_scans_and_honors_ghost_and_caps() {
+        // Put all test digests into shard 0 so S3-FIFO small (2) / main (4) / ghost dynamics are
+        // exercised deterministically in a single shard.
+        let cache = Bzs1Cache::with_limits(6 * 16, 6, 2, 4);
+        let id = |k: u8| -> ContentId {
+            let mut b = [0u8; 32];
+            b[0] = 0; // shard 0
+            b[1] = k;
+            ContentId(b)
+        };
+        let payload = |k: u8| -> Arc<OwnVec<u8, blaze_mem::Kept>, blaze_mem::Kept> {
+            let mut v = OwnVec::with_capacity_in(16, BZS1_CACHE_ALLOC);
+            v.resize(16, k);
+            Arc::new_in(v, BZS1_CACHE_ALLOC)
+        };
+
+        // Insert `hot` and hit it twice so freq = 2 (> 0).
+        cache.insert(id(1), payload(1));
+        assert!(cache.get(&id(1)).is_some());
+        assert!(cache.get(&id(1)).is_some());
+
+        // Stream 12 one-hit-wonder scan items through the 6-entry shard: `hot` must be promoted
+        // from `small` to `main` and survive the scan while one-hit wonders evict out of `small`!
+        for k in 10..22u8 {
+            cache.insert(id(k), payload(k));
+        }
+        assert!(
+            cache.get(&id(1)).is_some(),
+            "re-accessed hot entry must promote to S3-FIFO main queue and survive one-hit scan"
+        );
+        assert!(
+            cache.total_bytes.load(Ordering::Acquire) <= 6 * 16,
+            "byte cap must hold strictly across O(1) ring evictions"
+        );
+
+        // One-hit wonder `id(10)` was evicted to `ghost`; re-inserting it promotes straight to `main`.
+        assert!(cache.get(&id(10)).is_none());
+        cache.insert(id(10), payload(10));
+        assert!(cache.get(&id(10)).is_some());
+        // Stream 4 more cold items through `small`: `id(10)` in `main` survives small evictions!
+        for k in 30..34u8 {
+            cache.insert(id(k), payload(k));
+        }
+        assert!(
+            cache.get(&id(10)).is_some(),
+            "ghost-promoted entry enters main FIFO directly and survives small-queue churn"
+        );
     }
 }
