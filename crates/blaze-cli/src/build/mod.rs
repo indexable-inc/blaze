@@ -510,6 +510,13 @@ fn export_program<'f>(
             let owner = run_names::Owner::At(at);
             let found = run_names::found_answered(cx, &answered, owner, &mut *standing.store, &mut facts.bodies, &mut read, heap, frame).map_err(CliError::RunNames)?;
             let program_found = found.program().ok_or_else(|| CliError::Start(StartError::NoProgram))?;
+            if let Some(list) = found.list() {
+                crate::engine_start::validate_crate_list_invariants(list, bump.alloc()).map_err(|error| {
+                    let shown = bstd::mem::format_in!(frame, "{error}").as_str().into();
+                    bstd::error::ignored(error, Ignore::KeptAsWords);
+                    CliError::Start(StartError::BodyIds { shown })
+                })?;
+            }
             let closure = program_found.closure_in(bump.alloc());
 
             // Native C image layout & C exports (returns `None` when the program links no C objects or
