@@ -3451,33 +3451,51 @@ fn read_socket(fd: i32, shared: std::sync::Arc<crate::table::Shared>) {
     let timeout = Timespec::from_duration(core::time::Duration::from_millis(TICK_MS as u64));
     let mut buffer = [0u8; 1 << 16];
     loop {
+        if shared.is_stopping() {
+            return;
+        }
         let mut poll = [io::PollFd::new(fd, io::PollEvents::IN)];
         // The wait "run mode: the parent's next bytes", bounded by the tick.
         match io::poll(&mut poll, Some(timeout)) {
             Ok(0) => {
+                if shared.is_stopping() {
+                    return;
+                }
                 shared.send(Queued::Frame(std::vec::Vec::new_in(blaze_launch::KEPT)));
                 continue;
             }
             Err(Errno::Intr) => continue,
             Err(err) => {
-                shared.send(Queued::Closed(format_errno("poll", i32::from(err.raw()))));
+                if !shared.is_stopping() {
+                    shared.send(Queued::Closed(format_errno("poll", i32::from(err.raw()))));
+                }
                 return;
             }
             Ok(_) => {}
         }
+        if shared.is_stopping() {
+            return;
+        }
         match io::read(fd, &mut buffer) {
             Ok(0) => {
-                shared.send(Queued::Closed(format_errno("read (the parent closed the socket)", 0)));
+                if !shared.is_stopping() {
+                    shared.send(Queued::Closed(format_errno("read (the parent closed the socket)", 0)));
+                }
                 return;
             }
             Ok(n) => {
+                if shared.is_stopping() {
+                    return;
+                }
                 let mut chunk = std::vec::Vec::with_capacity_in(n, blaze_launch::KEPT);
                 chunk.extend_from_slice(&buffer[..n]);
                 shared.send(Queued::Frame(chunk));
             }
             Err(Errno::Intr) => {}
             Err(err) => {
-                shared.send(Queued::Closed(format_errno("read", i32::from(err.raw()))));
+                if !shared.is_stopping() {
+                    shared.send(Queued::Closed(format_errno("read", i32::from(err.raw()))));
+                }
                 return;
             }
         }
@@ -3594,6 +3612,11 @@ pub fn run<S: RecordSource + RecordFiles + Sync, B: Bind + Send>(
         }
     };
     let boot_image_path: Option<&[u8]> = boot_image_len.and_then(|len| boot_image_buf.get(..len));
+    // Register the Linux `atexit` teardown barrier BEFORE any guest `dlopen`, initializers, or
+    // `main` run so glibc's LIFO `__exit_funcs` stack executes all guest `atexit` handlers first
+    // (with `blaze-run-control` still alive to resolve lazy stubs) and quiesces `blaze-run-control`
+    // strictly BEFORE `_dl_fini()` destroys `libgcc_s`'s unwind btrees (`release_registered_frames`).
+    crate::table::register_exit_quiesce();
     let eager_native = matches!(native, Some(NativeStart::Eager(_)));
     let open_ask: crate::sys::Handoff<Option<RecordId>> = crate::sys::Handoff::new();
     let open_ans: crate::sys::Handoff<Result<crate::native_lib::DlNatives, RunModeError>> = crate::sys::Handoff::new();
@@ -3620,6 +3643,7 @@ pub fn run<S: RecordSource + RecordFiles + Sync, B: Bind + Send>(
             Ok(me) => me,
             Err(_) => stop_with(format_args!("blaze: the program could not start: pthread_key_create failed")),
         };
+        let _exit_quiesce = shared.arm_exit_quiesce();
         // The native library's initializers, on this first thread, after the entry is numbered
         // and before it is called (native_lib.rs step 5): an executable's order. They may call
         // Rust words: each is a slot's thunk, served by the control thread, already in its loop.
@@ -3884,6 +3908,38 @@ fn control<S: RecordSource + RecordFiles, B: Bind>(
     use crate::stub_wait::Answer;
     use crate::table::Event as Queued;
 
+    /// Ensures the socket reader thread is woken and joined whenever `control` returns (both on
+    /// normal `Queued::Stop` / exit quiesce and on early startup error), BEFORE `NativeMemory`
+    /// and `_exit_guard` drop.
+    struct ReaderGuard<'a, F: FnOnce()> {
+        fd: i32,
+        shared: &'a crate::table::Shared,
+        join: Option<F>,
+    }
+
+    impl<F: FnOnce()> Drop for ReaderGuard<'_, F> {
+        fn drop(&mut self) {
+            self.shared.stop();
+            #[cfg(target_os = "linux")]
+            match blaze_sys::linux::shutdown(
+                blaze_sys::Fd::new(self.fd),
+                blaze_sys::linux::Shutdown::Read,
+            ) {
+                Ok(()) | Err(blaze_sys::Errno::NotConn | blaze_sys::Errno::BadF | blaze_sys::Errno::Inval) => {}
+                Err(err) => drop(err),
+            }
+            #[cfg(not(target_os = "linux"))]
+            let _ = self.fd;
+            if let Some(join) = self.join.take() {
+                join();
+            }
+        }
+    }
+
+    // Declared FIRST so it drops LAST, after `ReaderGuard`, `waiting`, `acts`, `mode`, and
+    // `memory` have finished tearing down — guaranteeing no `__register_frame` or heap write
+    // from `blaze-run-control` / `blaze-run-read` can overlap `_dl_fini()` -> `btree_destroy()`.
+    let mut _exit_guard: Option<crate::table::ControlExitGuard> = None;
     let mut open_gate = EagerOpenGate { bridge: open_bridge };
 
     // The one unwind registry, before any record is placed: the finder installed (macOS) and
@@ -3902,11 +3958,19 @@ fn control<S: RecordSource + RecordFiles, B: Bind>(
     // and `send`'s never interleave: `fault_report::hold_channel`).
     fault_report::channel(fd);
     let shared = std::sync::Arc::clone(&memory.shared);
+    _exit_guard = Some(shared.enter_control_thread());
     let reader_shared = std::sync::Arc::clone(&shared);
-    let reader = std::thread::Builder::new().name("blaze-run-read".to_owned()).spawn(move || read_socket(fd, reader_shared));
-    if reader.is_err() {
+    let Ok(reader) = std::thread::Builder::new().name("blaze-run-read".to_owned()).spawn(move || read_socket(fd, reader_shared)) else {
         return ready.put(Err(RunModeError::Thread { what: "socket reader" }));
-    }
+    };
+    let _reader_guard = ReaderGuard {
+        fd,
+        shared: &shared,
+        join: Some(move || match reader.join() {
+            Ok(()) => {}
+            Err(panic_payload) => drop(panic_payload),
+        }),
+    };
     let mut mode = RunMode::new(alloc);
     let mut acts: AVec<'_, Act> = Vec::new_in(alloc);
     let entry_symbol = entry;
@@ -3964,6 +4028,9 @@ fn control<S: RecordSource + RecordFiles, B: Bind>(
         // The wait "run mode: the next event" (a stub, the parent's bytes, a tick): bounded by
         // the reader's tick, [`TICK_MS`].
         let event = shared.wait();
+        if shared.is_stopping() {
+            return;
+        }
         let now = now();
         let told = match event {
             Queued::Need { slot, thread, row } => {
@@ -3994,6 +4061,11 @@ fn control<S: RecordSource + RecordFiles, B: Bind>(
         // A work list: a placement adds the wakes it makes.
         let mut next = 0;
         while next < acts.len() {
+            // If process exit teardown started while draining a speculative publish batch, stop
+            // immediately between completed `Act`s so `_dl_fini` is never delayed or raced.
+            if shared.is_stopping() {
+                return;
+            }
             let act = acts[next];
             next += 1;
             let carried = match act {
@@ -4075,6 +4147,9 @@ fn control<S: RecordSource + RecordFiles, B: Bind>(
             return ready.put(Err(RunModeError::Native(NativeError::NotSent { bound_ms: NATIVE_WAIT_MS })));
         }
         acts.clear();
+        if shared.is_stopping() {
+            return;
+        }
         if let Err(why) = mode.poll_hot_counters(&mut memory) {
             stop_with(format_args!("blaze: the program stopped: tier-up counter poll failed: {why}"));
         }

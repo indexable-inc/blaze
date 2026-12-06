@@ -1195,10 +1195,12 @@ pub(crate) fn main() {
         stop(CANNOT_RUN, &format!("the launcher could not install its fault handler: {why}"));
     }
     let shared = driver.shared();
+    blaze_launch_rt::table::register_exit_quiesce();
     let me = match blaze_launch_rt::threads::adopt(&shared) {
         Ok(me) => me,
         Err(errno) => stop(CANNOT_RUN, &format!("pthread_key_create failed with errno {errno}")),
     };
+    let _exit_quiesce = shared.arm_exit_quiesce();
     let (ready, start) = blaze_launch_rt::ready();
     // The control thread: the one writer of code, for the life of the process. It is never
     // joined: the process ends through the program's `main` or an `exit` of its own.

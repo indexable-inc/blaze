@@ -22,7 +22,7 @@ static ALLOC: blaze_alloc_count::Counting = blaze_alloc_count::Counting;
 
 /// The launcher's start chooses blaze-core's direct driver (a program thread has no wait
 /// ring); this binary does the same, once, before its first wait.
-fn direct() {
+pub(crate) fn direct() {
     static CHOSEN: Once = Once::new();
     CHOSEN.call_once(|| {
         #[cfg(target_os = "linux")]
@@ -62,6 +62,11 @@ fn pop_all<const N: usize>(waiters: &Waiters) -> [Waiting; N] {
 /// Eight threads claim rows for ONE slot and wait in the kernel; a control thread pops eight
 /// indices from the ring and answers BOUND once each: every waiter returns BOUND, the eight
 /// rows are distinct and each names the slot and its thread, and the ring is then empty.
+/// Runs `f` inside a `std::thread::scope` (shared across `blaze-launch-rt` unit tests).
+pub(crate) fn in_scope<'env, T>(f: impl for<'scope> FnOnce(&'scope std::thread::Scope<'scope, 'env>) -> T) -> T {
+    std::thread::scope(f)
+}
+
 /// Doc: "eight waiters on one slot, eight answers, none lost".
 /// Prints `test stub_wait::tests::eight_waiters_on_one_slot_eight_answers_none_lost ... ok`.
 #[test]
@@ -69,7 +74,7 @@ fn eight_waiters_on_one_slot_eight_answers_none_lost() {
     const SLOT: u32 = 41;
     direct();
     let waiters = rows(8);
-    let answers: [Result<Answer, Overran>; 8] = std::thread::scope(|scope| {
+    let answers: [Result<Answer, Overran>; 8] = in_scope(|scope| {
         let handles: [_; 8] = core::array::from_fn(|index| {
             let waiters = &waiters;
             scope.spawn(move || {
@@ -147,7 +152,7 @@ fn the_stub_path_allocates_nothing() {
     assert!(blaze_alloc_count::installed(), "the counting allocator is not this binary's: the count would be vacuous");
     let waiters = rows(4);
     let claimed = AtomicBool::new(false);
-    let (answer, used) = std::thread::scope(|scope| {
+    let (answer, used) = in_scope(|scope| {
         let waiter = scope.spawn(|| {
             blaze_alloc_count::measure(|| {
                 let clock = Monotonic::new();

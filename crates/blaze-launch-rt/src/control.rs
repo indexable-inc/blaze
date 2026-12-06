@@ -222,6 +222,9 @@ pub fn run(
     restart: fn(&str) -> String,
 ) -> (Driver, Result<(), ControlError>) {
     let shared = driver.shared();
+    // Declared FIRST so it drops LAST, after `control.end()` has shut down the socket and joined
+    // `blaze-launch-read`, waking any Linux `atexit` quiesce barrier before `_dl_fini()`.
+    let _exit_guard = shared.enter_control_thread();
     let holds = held.map(|it| it.check);
     let mut control = Control {
         driver,
