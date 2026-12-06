@@ -234,8 +234,8 @@ fn root_word(_key: u64) -> Result<u64, PlaceError> {
     Ok(offset | index::ROOT_OWN)
 }
 
-/// Any other system: the access sequence is AArch64's on macOS or Linux, and x86-64's on Linux.
-#[cfg(not(any(target_os = "macos", all(target_os = "linux", any(target_arch = "aarch64", target_arch = "x86_64")))))]
+/// Any other Unix system: the access sequence is AArch64's on macOS or Linux, and x86-64's on Linux.
+#[cfg(all(unix, not(any(target_os = "macos", all(target_os = "linux", any(target_arch = "aarch64", target_arch = "x86_64"))))))]
 fn root_word(_key: u64) -> Result<u64, PlaceError> {
     Err(PlaceError::NotThisMachine)
 }
@@ -244,6 +244,7 @@ fn root_word(_key: u64) -> Result<u64, PlaceError> {
 /// the function at `ender` (the ender's slot thunk) as the key's destructor, then writes the
 /// descriptor's `root`. Called once on the control thread after placement and before the
 /// entry runs, so no thread of the program reads the descriptor yet.
+#[cfg(unix)]
 pub fn create_key(desc: u64, ender: u64) -> Result<(), PlaceError> {
     let Ok(ender) = usize::try_from(ender) else { return Err(PlaceError::NoEnder) };
     if ender == 0 || desc == 0 || desc % 8 != 0 {
@@ -283,6 +284,12 @@ pub fn create_key(desc: u64, ender: u64) -> Result<(), PlaceError> {
     // this write by `pthread_create`).
     unsafe { ((desc + index::DESC_ROOT as u64) as *mut u64).write(root) };
     Ok(())
+}
+
+/// Non-Unix targets: indexed TLS descriptors require the Unix pthread/TP sequence.
+#[cfg(not(unix))]
+pub fn create_key(_desc: u64, _ender: u64) -> Result<(), PlaceError> {
+    Err(PlaceError::NotThisMachine)
 }
 
 /// The program's thread-local ender function: one a program.

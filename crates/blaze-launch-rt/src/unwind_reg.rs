@@ -426,11 +426,11 @@ unsafe fn os_add(span: Span) {
     unsafe { crate::unwind::register(span.eh_at as usize, 0) }
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "windows"))]
 unsafe fn os_add(_span: Span) {}
 
 /// Linux: the entry taken back from libgcc. macOS: libunwind's cached FDE rows of the record
-/// dropped.
+/// dropped. Windows: DWARF `.eh_frame` is unused (SEH uses `RtlAddFunctionTable`).
 ///
 /// # Safety
 ///
@@ -448,6 +448,9 @@ unsafe fn os_remove(span: Span) {
     // nothing at `p`. `p` is the `dso_base` the finder gave for this span.
     unsafe { macos::__deregister_frame(span.code_lo as *const u8) }
 }
+
+#[cfg(target_os = "windows")]
+unsafe fn os_remove(_span: Span) {}
 
 #[cfg(target_os = "macos")]
 pub use macos::{FINDER_SYMBOL, install};

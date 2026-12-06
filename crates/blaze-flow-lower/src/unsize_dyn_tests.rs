@@ -20,6 +20,7 @@ use crate::{AdtFacts, CallBounds, CalleeFacts, External, Facts, Need, Plant, Reg
 
 struct UnsizeFacts {
     adts: vec::Vec<(ItemKey, u32, bool)>,
+    adt_type_args: vec::Vec<(ItemKey, usize)>,
     traits: vec::Vec<(ItemKey, u32)>,
     aliases: vec::Vec<(ItemKey, Name, u32)>,
     fn_traits: [Option<ItemKey>; 3],
@@ -33,6 +34,7 @@ impl UnsizeFacts {
     fn new() -> Self {
         Self {
             adts: vec::Vec::new(),
+            adt_type_args: vec::Vec::new(),
             traits: vec::Vec::new(),
             aliases: vec::Vec::new(),
             fn_traits: [None; 3],
@@ -48,6 +50,24 @@ impl Facts for UnsizeFacts {
     fn adt(&self, k: ItemKey) -> Option<AdtFacts> {
         let (lifetimes, copy) = self.adts.iter().find(|&&(id, _, _)| id == k).map_or((0, false), |&(_, l, c)| (l, c));
         Some(AdtFacts { copy, drop_impl: false, needs_drop: false, lifetimes, union: false, is_enum: false, is_box: false })
+    }
+    fn drop_args(&self, k: ItemKey) -> Option<&[bool]> {
+        static TRUE2: [bool; 2] = [true, true];
+        let n = self.adt_type_args.iter().find(|&&(id, _)| id == k).map_or(0, |&(_, n)| n);
+        TRUE2.get(..n)
+    }
+    fn drop_strict(&self, k: ItemKey) -> Option<&[bool]> {
+        static FALSE2: [bool; 2] = [false, false];
+        let n = self.adt_type_args.iter().find(|&&(id, _)| id == k).map_or(0, |&(_, n)| n);
+        FALSE2.get(..n)
+    }
+    fn drop_lifetimes(&self, k: ItemKey) -> Option<&[bool]> {
+        static FALSE2: [bool; 2] = [false, false];
+        let lifetimes = self.adts.iter().find(|&&(id, _, _)| id == k).and_then(|&(_, l, _)| usize::try_from(l).ok()).unwrap_or(0);
+        FALSE2.get(..lifetimes)
+    }
+    fn inst_needs_drop(&self, _: PTy) -> Option<bool> {
+        Some(false)
     }
     fn callee(&self, _: ItemKey) -> Option<CalleeFacts> {
         Some(CalleeFacts { writes_lifetimes: false, self_ref: false, c_variadic: false })
@@ -581,6 +601,7 @@ fn unsize_made_once_closure_ties_signature_via_impl_where() {
 
         let mut facts = UnsizeFacts::new();
         facts.adts.push((made_k, 1, false));
+        facts.adt_type_args.push((made_k, 1));
         facts.traits.push((procs_tr, 1));
         facts.traits.push((fn_tr, 0));
         facts.traits.push((fn_mut, 0));
@@ -784,6 +805,7 @@ fn lay_written_param_treats_inferred_hole_as_owner_region() {
         let mut base = UnsizeFacts::new();
         base.adts.push((alloc_k, 1, true));
         base.adts.push((val_k, 0, false));
+        base.adt_type_args.push((val_k, 1));
         let regions = decls.lay(fx.t.view(), &mut ck.types);
         let with = region_fixture::WithRegions { base: &base, regions: &regions };
         let cf = lower_closure_external(&view, &ck, cl, &with, region_fixture::alloc()).expect("lower_closure_external");
@@ -1033,6 +1055,7 @@ fn unsize_box_closure_capturing_hrtb_dyn_fn_ignores_predicate_placeholders() {
     let mut facts = UnsizeFacts::new();
     facts.adts.push((info_k, 1, false));
     facts.adts.push((box_k, 0, false));
+    facts.adt_type_args.push((box_k, 1));
     facts.traits.push((fn_tr, 0));
     facts.traits.push((fn_mut, 0));
     facts.traits.push((fn_once, 0));
@@ -1343,6 +1366,8 @@ fn unsize_pin_box_async_move_separates_captures_from_output() {
         facts.adts.push((out_k, 1, false));
         facts.adts.push((box_k, 0, false));
         facts.adts.push((pin_k, 0, false));
+        facts.adt_type_args.push((box_k, 1));
+        facts.adt_type_args.push((pin_k, 1));
         facts.traits.push((fut_tr, 0));
         facts.aliases.push((fut_tr, Name::of("Output"), 0));
         facts.future_trait = Some(fut_tr);

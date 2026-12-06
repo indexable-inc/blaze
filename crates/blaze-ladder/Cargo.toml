@@ -126,6 +126,8 @@ blaze-expand.workspace = true
 # crates.rs `DirShelf`: the toolchain's packs mapped read-only (`blaze_core::Mapping`), never
 # copied to the heap.
 blaze-core.workspace = true
+# Canonical environment variable names (`BLAZE_STATS`) and home toolchain shelf path.
+blaze-paths.workspace = true
 # Pillar #1 Unified Typed IR (`BZIR01` / `BZCV01`): drop elaboration, direct body->LIR build,
 # and const evaluation wired into `borrows::lower_and_encode_bzir01` and `unified::*`.
 blaze-body-drops.workspace = true
@@ -149,8 +151,6 @@ blaze-alloc-count.workspace = true
 blaze-producers.workspace = true
 # tests/front2_do_defer_run.rs: effect polymorphism & syscall policy end-to-end tests.
 blaze-ty.workspace = true
-# Tests and examples: home toolchain shelf path (`blaze_paths::home::TOOLCHAIN`).
-blaze-paths.workspace = true
 
 [features]
 # D161 step 3's oracle over every body any test checks (front2 tables/task.rs `compare_asks`):

@@ -130,6 +130,16 @@ impl Facts for Boxed {
     fn adt(&self, k: ItemKey) -> Option<AdtFacts> {
         Some(AdtFacts { copy: false, drop_impl: false, needs_drop: true, lifetimes: 0, union: false, is_enum: false, is_box: self.known && k == self.boxed })
     }
+    fn inst_needs_drop(&self, _: PTy) -> Option<bool> {
+        Some(true)
+    }
+    fn drop_strict(&self, k: ItemKey) -> Option<&[bool]> {
+        static FALSE1: [bool; 1] = [false];
+        Some(if k == self.boxed { &FALSE1 } else { &[] })
+    }
+    fn drop_lifetimes(&self, _: ItemKey) -> Option<&[bool]> {
+        Some(&[])
+    }
     fn callee(&self, _: ItemKey) -> Option<CalleeFacts> {
         Some(CalleeFacts { writes_lifetimes: false, self_ref: false, c_variadic: false })
     }

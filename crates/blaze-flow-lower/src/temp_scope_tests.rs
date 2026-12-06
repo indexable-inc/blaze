@@ -108,6 +108,19 @@ impl Facts for World {
         let w = k == self.w;
         Some(AdtFacts { copy: false, drop_impl: false, needs_drop: w, lifetimes: u32::from(w), union: false, is_enum: false, is_box: false })
     }
+    fn inst_needs_drop(&self, _: blaze_typeck::PTy) -> Option<bool> {
+        Some(true)
+    }
+    fn drop_args(&self, _: ItemKey) -> Option<&[bool]> {
+        Some(&[])
+    }
+    fn drop_strict(&self, _: ItemKey) -> Option<&[bool]> {
+        Some(&[])
+    }
+    fn drop_lifetimes(&self, k: ItemKey) -> Option<&[bool]> {
+        static TRUE1: [bool; 1] = [true];
+        Some(if k == self.w { &TRUE1 } else { &[] })
+    }
     fn adt_variances(&self, adt: ItemKey) -> Option<&[Variance]> {
         if adt == self.w { Some(&CO) } else { None }
     }
@@ -557,6 +570,18 @@ impl Facts for Owner {
     }
     fn adt(&self, k: ItemKey) -> Option<AdtFacts> {
         self.world.adt(k)
+    }
+    fn inst_needs_drop(&self, ty: blaze_typeck::PTy) -> Option<bool> {
+        self.world.inst_needs_drop(ty)
+    }
+    fn drop_args(&self, k: ItemKey) -> Option<&[bool]> {
+        self.world.drop_args(k)
+    }
+    fn drop_strict(&self, k: ItemKey) -> Option<&[bool]> {
+        self.world.drop_strict(k)
+    }
+    fn drop_lifetimes(&self, k: ItemKey) -> Option<&[bool]> {
+        self.world.drop_lifetimes(k)
     }
     fn adt_variances(&self, adt: ItemKey) -> Option<&[Variance]> {
         self.world.adt_variances(adt)

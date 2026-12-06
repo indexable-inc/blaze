@@ -90,6 +90,16 @@ impl Facts for Var {
         // As tests.rs's `Plain`, `W` with its one lifetime.
         Some(AdtFacts { copy: false, drop_impl: false, needs_drop: true, lifetimes: u32::from(k == self.life), union: false, is_enum: false, is_box: false })
     }
+    fn inst_needs_drop(&self, _: blaze_typeck::PTy) -> Option<bool> {
+        Some(true)
+    }
+    fn drop_strict(&self, _: ItemKey) -> Option<&[bool]> {
+        Some(&[])
+    }
+    fn drop_lifetimes(&self, k: ItemKey) -> Option<&[bool]> {
+        static TRUE1: [bool; 1] = [true];
+        Some(if k == self.life { &TRUE1 } else { &[] })
+    }
     fn callee(&self, _: ItemKey) -> Option<CalleeFacts> {
         Some(CalleeFacts { writes_lifetimes: false, self_ref: false, c_variadic: false })
     }

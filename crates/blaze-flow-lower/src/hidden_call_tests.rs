@@ -105,6 +105,15 @@ impl Facts for Heads {
         // made: the parameter's `StorageDead` alone did not conflict; reported as its own gap.)
         Some(AdtFacts { copy: false, drop_impl: false, needs_drop: true, lifetimes: 0, union: false, is_enum: false, is_box: false })
     }
+    fn inst_needs_drop(&self, _: blaze_typeck::PTy) -> Option<bool> {
+        Some(true)
+    }
+    fn drop_strict(&self, _: ItemKey) -> Option<&[bool]> {
+        Some(&[])
+    }
+    fn drop_lifetimes(&self, _: ItemKey) -> Option<&[bool]> {
+        Some(&[])
+    }
     fn callee(&self, _: ItemKey) -> Option<CalleeFacts> {
         Some(CalleeFacts { writes_lifetimes: false, self_ref: false, c_variadic: false })
     }

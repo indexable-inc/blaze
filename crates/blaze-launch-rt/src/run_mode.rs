@@ -108,11 +108,11 @@ pub const MOST_OUTSIDE: u32 = 1 << 14;
 /// The most statics one run places, each a word holding its address (run.md, "Statics in the
 /// run").
 pub const MOST_STATICS: u32 = 1 << 16;
-/// The most threads waiting in stubs at once.
-pub const MOST_WAITERS: u32 = 1 << 12;
+/// The most threads waiting in stubs at once (single source of truth in `stub_wait`).
+pub const MOST_WAITERS: u32 = crate::stub_wait::MOST_WAITERS_COUNT;
 /// How long an ask may go unanswered before its waiters fail (rule 18): the parent's own
 /// compile has a shorter deadline, so this fires only when the parent is stuck.
-pub const ASK_BOUND: Nanos = Nanos(300_000_000_000);
+pub const ASK_BOUND: Nanos = Nanos(crate::stub_wait::ASK_BOUND_NS);
 /// The reader thread's wait for the parent's bytes: each one that passes gives the control
 /// thread a tick, so its own wait is bounded by this.
 pub const TICK_MS: i32 = 5;

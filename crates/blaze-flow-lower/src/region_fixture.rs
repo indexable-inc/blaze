@@ -377,9 +377,15 @@ impl Decls {
             heads.push(leak(adt, head));
         }
         for &(tr, count) in self.traits.iter() {
-            if !heads.iter().any(|r| r.0 == tr) {
+            if !self.refused.contains(&tr) && !heads.iter().any(|r| r.0 == tr) {
                 let head = HeadRegions::new_in(params_of(tr, count, &[], &[]), a);
                 heads.push(leak(tr, head));
+            }
+        }
+        for &(opaque, captures) in self.opaques.iter() {
+            if !self.refused.contains(&opaque) && !heads.iter().any(|r| r.0 == opaque) {
+                let head = HeadRegions::new_in(params_of(opaque, captures, &[], &[]), a);
+                heads.push(leak(opaque, head));
             }
         }
         let mut assocs: vec::Vec<(ItemKey, Name, &'static RegionCol<Alloc<'static>>)> = vec::Vec::new();
@@ -646,6 +652,21 @@ impl<F: Facts> Facts for WithRegions<'_, F> {
     }
     fn inst_needs_drop(&self, ty: PTy) -> Option<bool> {
         self.base.inst_needs_drop(ty)
+    }
+    fn drop_strict(&self, adt: ItemKey) -> Option<&[bool]> {
+        self.base.drop_strict(adt)
+    }
+    fn is_auto_trait(&self, trait_: ItemKey) -> bool {
+        self.base.is_auto_trait(trait_)
+    }
+    fn assoc_item(&self, trait_: ItemKey, name: Name) -> Option<ItemKey> {
+        self.base.assoc_item(trait_, name)
+    }
+    fn rpitit_opaque(&self, opaque: ItemKey) -> Option<crate::RpititOpaque> {
+        self.base.rpitit_opaque(opaque)
+    }
+    fn impl_fn(&self, imp: ItemKey, fn_name: Name) -> Option<ItemKey> {
+        self.base.impl_fn(imp, fn_name)
     }
     fn field_count(&self, adt: ItemKey, variant: u32) -> Option<u32> {
         self.base.field_count(adt, variant)

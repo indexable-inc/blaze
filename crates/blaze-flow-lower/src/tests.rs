@@ -82,6 +82,18 @@ impl Facts for Plain {
     fn adt(&self, _: ItemKey) -> Option<AdtFacts> {
         Some(AdtFacts { copy: false, drop_impl: false, needs_drop: true, lifetimes: 0, union: false, is_enum: false, is_box: false })
     }
+    fn drop_args(&self, _: ItemKey) -> Option<&[bool]> {
+        Some(&[])
+    }
+    fn inst_needs_drop(&self, _: PTy) -> Option<bool> {
+        Some(true)
+    }
+    fn drop_strict(&self, _: ItemKey) -> Option<&[bool]> {
+        Some(&[])
+    }
+    fn drop_lifetimes(&self, _: ItemKey) -> Option<&[bool]> {
+        Some(&[])
+    }
     fn callee(&self, _: ItemKey) -> Option<CalleeFacts> {
         Some(CalleeFacts { writes_lifetimes: false, self_ref: false, c_variadic: false })
     }
@@ -191,6 +203,18 @@ impl Facts for Sigs {
     }
     fn adt(&self, k: ItemKey) -> Option<AdtFacts> {
         Plain.adt(k)
+    }
+    fn drop_args(&self, k: ItemKey) -> Option<&[bool]> {
+        Plain.drop_args(k)
+    }
+    fn inst_needs_drop(&self, ty: PTy) -> Option<bool> {
+        Plain.inst_needs_drop(ty)
+    }
+    fn drop_strict(&self, k: ItemKey) -> Option<&[bool]> {
+        Plain.drop_strict(k)
+    }
+    fn drop_lifetimes(&self, k: ItemKey) -> Option<&[bool]> {
+        Plain.drop_lifetimes(k)
     }
     fn callee(&self, k: ItemKey) -> Option<CalleeFacts> {
         if self.callees_known { Plain.callee(k) } else { None }
@@ -887,6 +911,19 @@ impl Facts for Wide {
     }
     fn adt(&self, k: ItemKey) -> Option<AdtFacts> {
         Plain.adt(k).map(|f| AdtFacts { lifetimes: u32::from(Some(k) == self.life), ..f })
+    }
+    fn drop_args(&self, k: ItemKey) -> Option<&[bool]> {
+        Plain.drop_args(k)
+    }
+    fn inst_needs_drop(&self, ty: PTy) -> Option<bool> {
+        Plain.inst_needs_drop(ty)
+    }
+    fn drop_strict(&self, k: ItemKey) -> Option<&[bool]> {
+        Plain.drop_strict(k)
+    }
+    fn drop_lifetimes(&self, k: ItemKey) -> Option<&[bool]> {
+        static ONE: [bool; 1] = [true];
+        Some(if Some(k) == self.life { &ONE } else { &[] })
     }
     /// The ADT that declares a lifetime is `struct B<'x>(&'x S);`: covariant in `'x` (the
     /// Reference, "Subtyping and Variance"); every other fixture ADT has no parameter.

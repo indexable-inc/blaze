@@ -517,6 +517,67 @@ unsafe extern "system" {
         lpkerneltime: *mut super::foundation::FILETIME,
         lpusertime: *mut super::foundation::FILETIME,
     ) -> Bool;
+    /// `GetCurrentThreadStackLimits` (processthreadsapi.h): low and high bounds of the calling thread's stack.
+    ///
+    /// replaces windows_sys::Win32::System::Threading::GetCurrentThreadStackLimits
+    pub fn GetCurrentThreadStackLimits(pulowlimit: *mut usize, puhighlimit: *mut usize);
+    /// `AcquireSRWLockExclusive` (synchapi.h).
+    ///
+    /// replaces windows_sys::Win32::System::Threading::AcquireSRWLockExclusive
+    pub fn AcquireSRWLockExclusive(srwlock: *mut SRWLOCK);
+    /// `ReleaseSRWLockExclusive` (synchapi.h).
+    ///
+    /// replaces windows_sys::Win32::System::Threading::ReleaseSRWLockExclusive
+    pub fn ReleaseSRWLockExclusive(srwlock: *mut SRWLOCK);
+    /// `SleepConditionVariableSRW` (synchapi.h).
+    ///
+    /// replaces windows_sys::Win32::System::Threading::SleepConditionVariableSRW
+    pub fn SleepConditionVariableSRW(
+        conditionvariable: *mut CONDITION_VARIABLE,
+        srwlock: *mut SRWLOCK,
+        dwmilliseconds: u32,
+        flags: u32,
+    ) -> Bool;
+    /// `WakeConditionVariable` (synchapi.h).
+    ///
+    /// replaces windows_sys::Win32::System::Threading::WakeConditionVariable
+    pub fn WakeConditionVariable(conditionvariable: *mut CONDITION_VARIABLE);
+}
+
+/// `SRWLOCK` (synchapi.h): pointer-sized zero-initialized slim reader/writer lock.
+///
+/// replaces windows_sys::Win32::System::Threading::SRWLOCK
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct SRWLOCK {
+    pub Ptr: *mut c_void,
+}
+
+/// Zero-initializer for [`SRWLOCK`] (`SRWLOCK_INIT`).
+pub const SRWLOCK_INIT: SRWLOCK = SRWLOCK { Ptr: core::ptr::null_mut() };
+
+/// `CONDITION_VARIABLE` (synchapi.h): pointer-sized zero-initialized condition variable.
+///
+/// replaces windows_sys::Win32::System::Threading::CONDITION_VARIABLE
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct CONDITION_VARIABLE {
+    pub Ptr: *mut c_void,
+}
+
+/// Zero-initializer for [`CONDITION_VARIABLE`] (`CONDITION_VARIABLE_INIT`).
+pub const CONDITION_VARIABLE_INIT: CONDITION_VARIABLE =
+    CONDITION_VARIABLE { Ptr: core::ptr::null_mut() };
+
+/// `GetCurrentThreadStackLimits`: returns `(low, high)` stack bounds for the calling thread.
+#[blaze::noalloc]
+#[blaze::nopanic]
+pub fn current_thread_stack_limits() -> (usize, usize) {
+    let mut low = 0usize;
+    let mut high = 0usize;
+    // SAFETY: `low` and `high` are live stack outputs written by `GetCurrentThreadStackLimits`.
+    unsafe { GetCurrentThreadStackLimits(&raw mut low, &raw mut high) };
+    (low, high)
 }
 
 // windows-sys links these through the API set the Win32 reference names (kernelbase's exports).

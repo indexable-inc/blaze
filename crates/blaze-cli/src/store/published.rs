@@ -756,13 +756,13 @@ pub fn walk_test_receipts_from_state<'l, D: Driver>(
 #[cfg_attr(not(any(test, feature = "publish")), allow(dead_code, reason = "used by `blaze store publish` and tests"))]
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum ToolchainRecordKind {
-    /// Checked/typechecked body record (`bzchkd08` or `BZR1`-enveloped `Typed`).
+    /// Checked/typechecked body record (`CHECKED_RECORD_MAGIC` or `BZR1`-enveloped `Typed`).
     Typed,
     /// Unified MIR / body IR record (`BZIR01\0\0`).
     BodyIr,
     /// Pre-LTO verified LIR payload (`BLZLIR02`).
     Lir,
-    /// Sealed opt `CodeRecord` (`ReservedTag::Code` readable via `blaze_code::CodeView::read`).
+    /// Sealed opt `CodeRecord` (`ReservedTag::Code` readable via `blaze_tier::record::read`).
     OptCode,
     /// Code entry / index record (`bzcent01` or `BLZOLT01`).
     CodeEntry,
@@ -1487,11 +1487,11 @@ mod tests {
         let local_key = CasKey(ContentId([0x05; 32]));
         let ptr_key = CasKey(ContentId([0x06; 32]));
 
-        let mut typed_bytes = b"bzchkd08".to_vec();
+        let mut typed_bytes = blaze_typeck::checked_record::CHECKED_RECORD_MAGIC.to_vec();
         typed_bytes.extend_from_slice(b"std-typed-payload");
         let mut bzir_bytes = blaze_body::UNIFIED_MAGIC.to_vec();
         bzir_bytes.extend_from_slice(b"bstd-bzir-payload");
-        let mut lir_bytes = b"BLZLIR02".to_vec();
+        let mut lir_bytes = blaze_ladder::run::make_one::export_lto::BUILT_LIR_CACHE_MAGIC.to_vec();
         lir_bytes.extend_from_slice(b"std-bstd-lir-payload");
 
         let mut opt_rec = blaze_tier::record::Emitted::new_in(alloc);

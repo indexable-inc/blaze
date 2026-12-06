@@ -47,12 +47,112 @@ use core::{num::NonZeroU32, ptr, time::Duration};
 
 use blaze_core::wait::{Clock, Deadline};
 #[cfg(not(blaze_check))]
-use blaze_core::wait::{Waited, wait_shared, wake_shared};
+use blaze_core::wait::Waited;
+#[cfg(all(unix, not(blaze_check)))]
+use blaze_core::wait::{wait_shared, wake_shared};
+#[cfg(unix)]
 use blaze_sys::Fd;
+#[cfg(unix)]
 use blaze_sys::posix::io::{MapFlags, Prot, mmap, munmap, write};
+#[cfg(unix)]
 use blaze_sys::posix::signal::exit_now;
 
 use crate::sys::SysError;
+
+/// The error of [`wait_word`] on Unix (`blaze_core::wait::WaitError`) or Windows (`WinError`).
+#[cfg(not(blaze_check))]
+pub(crate) struct WordWaitError {
+    #[cfg(unix)]
+    inner: blaze_core::wait::WaitError,
+    #[cfg(windows)]
+    what: &'static str,
+    #[cfg(windows)]
+    win: blaze_sys::windows::WinError,
+}
+
+#[cfg(not(blaze_check))]
+impl WordWaitError {
+    pub(crate) fn raw_os_error(&self) -> Option<i32> {
+        #[cfg(unix)]
+        {
+            self.inner.io_error().and_then(std::io::Error::raw_os_error)
+        }
+        #[cfg(windows)]
+        {
+            Some(self.win.code().cast_signed())
+        }
+    }
+}
+
+#[cfg(not(blaze_check))]
+impl core::fmt::Display for WordWaitError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        #[cfg(unix)]
+        {
+            core::fmt::Display::fmt(&self.inner, f)
+        }
+        #[cfg(windows)]
+        {
+            write!(f, "{}: WaitOnAddress failed with Win32 error {}", self.what, self.win.code())
+        }
+    }
+}
+
+/// Waits on the low 32 bits of `word` while equal to `expected`, bounded by `deadline` on `clock`.
+/// Unix delegates to `blaze_core::wait::wait_shared`; Windows uses `WaitOnAddress`.
+#[cfg(not(blaze_check))]
+pub(crate) fn wait_word(
+    what: &'static str,
+    word: &AtomicU64,
+    expected: u32,
+    deadline: Deadline,
+    clock: &impl Clock,
+) -> Result<Waited<()>, WordWaitError> {
+    #[cfg(unix)]
+    {
+        wait_shared(what, word, expected, deadline, clock).map_err(|inner| WordWaitError { inner })
+    }
+    #[cfg(windows)]
+    {
+        const { assert!(cfg!(target_endian = "little"), "low 32 bits of AtomicU64 must sit at offset 0"); }
+        let left = deadline.left(clock.now());
+        if left.is_zero() {
+            return Ok(Waited::Deadline);
+        }
+        let clamped = left.as_millis().clamp(1, u128::from(u32::MAX - 1));
+        let [b0, b1, b2, b3, ..] = clamped.to_le_bytes();
+        let ms = u32::from_le_bytes([b0, b1, b2, b3]);
+        // SAFETY: `word` is an aligned 8-byte `AtomicU64` on little-endian Windows, so its low
+        // 4 bytes form a valid aligned `AtomicU32` for `WaitOnAddress`.
+        let low = unsafe { &*core::ptr::from_ref(word).cast::<AtomicU32>() };
+        match blaze_sys::windows::park(low, expected, ms) {
+            Ok(blaze_sys::windows::ParkOutcome::Woken) => Ok(Waited::Ready(())),
+            Ok(blaze_sys::windows::ParkOutcome::TimedOut) => {
+                if deadline.passed(clock.now()) {
+                    Ok(Waited::Deadline)
+                } else {
+                    Ok(Waited::Ready(()))
+                }
+            }
+            Err(win) => Err(WordWaitError { what, win }),
+        }
+    }
+}
+
+/// Wakes threads parked in [`wait_word`] on `word`.
+#[cfg(not(blaze_check))]
+pub(crate) fn wake_word(word: &AtomicU64) {
+    #[cfg(unix)]
+    wake_shared(word);
+    #[cfg(windows)]
+    {
+        const { assert!(cfg!(target_endian = "little"), "low 32 bits of AtomicU64 must sit at offset 0"); }
+        // SAFETY: `word` is an aligned 8-byte `AtomicU64` on little-endian Windows; its low 4
+        // bytes are the exact address passed to `WaitOnAddress` in `wait_word`.
+        let low = unsafe { &*core::ptr::from_ref(word).cast::<AtomicU32>() };
+        blaze_sys::windows::unpark_all(low);
+    }
+}
 
 /// A row no stub holds.
 pub const FREE: u64 = 0;
@@ -66,17 +166,20 @@ pub const REFUSED: u64 = 3;
 /// stops.
 pub const LOST: u64 = 4;
 
-/// The most threads waiting in stubs at once: run mode's FirstCall `Config::most_waiters`
-/// (`run_mode::MOST_WAITERS`), for the old daemon path's driver too.
-pub const MOST_WAITERS: NonZeroU32 = match NonZeroU32::new(crate::run_mode::MOST_WAITERS) {
-    Some(most) => most,
-    None => panic!("run_mode::MOST_WAITERS is 0: a stub could never wait"),
-};
+/// The most threads waiting in stubs at once (shared single source of truth with `run_mode`).
+pub const MOST_WAITERS_COUNT: u32 = 1 << 12;
+
+/// How long an ask may go unanswered before its waiters fail, in nanoseconds (rule 18).
+pub const ASK_BOUND_NS: u64 = 300_000_000_000;
+
+/// The most threads waiting in stubs at once: run mode's FirstCall `Config::most_waiters`,
+/// for the old daemon path's driver too.
+pub const MOST_WAITERS: NonZeroU32 = NonZeroU32::MIN.saturating_add(MOST_WAITERS_COUNT - 1);
 
 /// How long a stub waits for its code before the process stops (rule 18): FirstCall's
-/// `ask_bound` (`run_mode::ASK_BOUND`, after which the control thread fails the ask itself)
+/// `ask_bound` (after which the control thread fails the ask itself)
 /// and one second more, so the control thread's own answer comes first when it can.
-pub const STUB_BOUND: Duration = Duration::from_nanos(crate::run_mode::ASK_BOUND.0.saturating_add(1_000_000_000));
+pub const STUB_BOUND: Duration = Duration::from_nanos(ASK_BOUND_NS.saturating_add(1_000_000_000));
 
 /// What [`Waiters::wait`] names as the wait it is (rule 15).
 #[cfg(not(blaze_check))]
@@ -307,11 +410,35 @@ impl Waiters {
     pub fn reserve(most: NonZeroU32) -> Result<Waiters, SysError> {
         let count = most.get() as usize;
         let len = Waiters::bytes(count);
-        // SAFETY: an anonymous private mapping of `len` bytes, at an address the kernel picks;
-        // nothing else is named or changed.
-        let at = unsafe { mmap(None, len, Prot::READ | Prot::WRITE, MapFlags::PRIVATE | MapFlags::ANONYMOUS, None, 0) }
-            .map_err(|error| SysError { call: "mmap (the stub waiters' rows)", errno: i32::from(error.raw()), at: 0, len })?
-            .as_ptr();
+        #[cfg(unix)]
+        let at = {
+            // SAFETY: an anonymous private mapping of `len` bytes, at an address the kernel picks;
+            // nothing else is named or changed.
+            unsafe { mmap(None, len, Prot::READ | Prot::WRITE, MapFlags::PRIVATE | MapFlags::ANONYMOUS, None, 0) }
+                .map_err(|error| SysError { call: "mmap (the stub waiters' rows)", errno: i32::from(error.raw()), at: 0, len })?
+                .as_ptr()
+        };
+        #[cfg(windows)]
+        let at = {
+            use blaze_sys::windows::memory::{Allocation, Protect, virtual_alloc};
+            // SAFETY: null base allocates a fresh committed RW reservation for the waiters table.
+            unsafe {
+                virtual_alloc(
+                    core::ptr::null_mut(),
+                    len,
+                    Allocation::RESERVE | Allocation::COMMIT,
+                    Protect::ReadWrite,
+                )
+            }
+            .map_err(|error| SysError {
+                call: "VirtualAlloc (the stub waiters' rows)",
+                errno: error.code().cast_signed(),
+                at: 0,
+                len,
+            })?
+            .as_ptr()
+            .cast::<u8>()
+        };
         let rows = at.cast::<Row>();
         // The cells follow the rows: `count * size_of::<Row>()` is a multiple of 64 (a row's
         // alignment), so the cells' start is aligned for a `Cell` (at most 8).
@@ -413,7 +540,9 @@ impl Waiters {
             if state != WAITING {
                 return Ok(answered(row, state));
             }
-            match wait_shared(WHAT, &at.state, WAITING as u32, deadline, clock) {
+            const WAITING_U32: u32 = 1;
+            const { assert!(WAITING == 1); }
+            match wait_word(WHAT, &at.state, WAITING_U32, deadline, clock) {
                 // Woken, or the word moved: look again.
                 Ok(Waited::Ready(())) => {}
                 Ok(Waited::Deadline) => {
@@ -425,7 +554,7 @@ impl Waiters {
                     };
                 }
                 Err(why) => {
-                    let errno = why.io_error().and_then(std::io::Error::raw_os_error);
+                    let errno = why.raw_os_error();
                     return Err(Overran::Failed { slot, errno });
                 }
             }
@@ -454,7 +583,7 @@ impl Waiters {
             fault(row, "was answered while no thread waited in it", was);
         }
         #[cfg(not(blaze_check))]
-        wake_shared(&at.state);
+        wake_word(&at.state);
     }
 
     /// Frees row `row` once its thread read the answer: the stub's last step.
@@ -490,7 +619,15 @@ impl Drop for Waiters {
         // SAFETY: the one mapping `reserve` made, of `bytes(count)` bytes at the rows' start;
         // nothing refers into it any more. Its failure leaves the pages mapped, which only
         // holds memory: there is nothing else to undo.
+        #[cfg(unix)]
         let _ = unsafe { munmap(at.cast(), Waiters::bytes(count)) };
+        #[cfg(windows)]
+        let _ = unsafe {
+            blaze_sys::windows::memory::virtual_free(
+                at.cast(),
+                blaze_sys::windows::memory::MemFree::Release,
+            )
+        };
     }
 }
 
@@ -533,7 +670,18 @@ pub fn say_no_code(slot: u32, why: &str) {
 /// Ends the process after the control thread said why a slot has no code ([`say_no_code`]):
 /// the waiter's end on [`Answer::Refused`] or [`Answer::Lost`]. `_exit`, as a handler may.
 pub fn stop_said() -> ! {
-    exit_now(STOPPED)
+    exit_process_now(STOPPED)
+}
+
+fn exit_process_now(status: i32) -> ! {
+    #[cfg(unix)]
+    {
+        exit_now(status)
+    }
+    #[cfg(windows)]
+    {
+        blaze_sys::windows::threading::exit_process(status.cast_unsigned())
+    }
 }
 
 /// A line of text built on the stack, for a stop from a stub: no allocation, no lock, no
@@ -581,7 +729,7 @@ impl Line {
     /// Writes the line to descriptor 2 and ends the process with status 101.
     pub(crate) fn stop(&self) -> ! {
         self.say();
-        exit_now(STOPPED)
+        exit_process_now(STOPPED)
     }
 
     /// Writes the line to descriptor 2: no lock, no allocation (a stop's last words, or a
@@ -589,10 +737,46 @@ impl Line {
     /// line is said once, and what could not be written is lost (descriptor 2 is gone).
     pub(crate) fn say(&self) {
         let mut done = 0;
-        while done < self.len {
-            match write(Fd::STDERR, &self.bytes[done..self.len]) {
-                Ok(0) | Err(_) => break,
-                Ok(wrote) => done += wrote,
+        while let Some(chunk) = self.bytes.get(done..self.len) {
+            if chunk.is_empty() {
+                break;
+            }
+            let wrote = write_stderr_once(chunk);
+            if wrote == 0 {
+                break;
+            }
+            done += wrote;
+        }
+    }
+}
+
+fn write_stderr_once(chunk: &[u8]) -> usize {
+    #[cfg(unix)]
+    match write(Fd::STDERR, chunk) {
+        Ok(wrote) => wrote,
+        Err(err) => {
+            // Stop-path best-effort write to fd 2 right before `_exit`: descriptor 2 is gone.
+            core::mem::drop(err);
+            0
+        }
+    }
+    #[cfg(windows)]
+    {
+        use blaze_sys::windows::console::{StdStream, std_handle};
+        let stderr = match std_handle(StdStream::Error) {
+            Ok(Some(handle)) => handle,
+            Ok(None) => return 0,
+            Err(err) => {
+                // Stop-path best-effort write to stderr right before `ExitProcess`.
+                core::mem::drop(err);
+                return 0;
+            }
+        };
+        match blaze_sys::windows::fs::write_file_sync(stderr, chunk) {
+            Ok(wrote) => wrote,
+            Err(err) => {
+                core::mem::drop(err);
+                0
             }
         }
     }

@@ -513,6 +513,18 @@ enum ProbeResult<V> {
     TimedOut,
 }
 
+#[inline]
+fn current_thread_id() -> u64 {
+    #[cfg(unix)]
+    {
+        blaze_sys::posix::thread::thread_id()
+    }
+    #[cfg(windows)]
+    {
+        u64::from(blaze_sys::windows::threading::get_current_thread_id())
+    }
+}
+
 impl<K: Copy + Eq + core::hash::Hash> ShardedSingleflight<K> {
     fn new_in(lock_name: &'static str, sig_name: &'static str, alloc: SharedAlloc<'static>) -> Self {
         let mut shards = OwnVec::with_capacity_in(SHARDS, alloc);
@@ -557,7 +569,7 @@ impl<K: Copy + Eq + core::hash::Hash> ShardedSingleflight<K> {
             return FlightResult::Claimed;
         };
         let sf = &bucket.0;
-        let tid = blaze_sys::posix::thread::thread_id();
+        let tid = current_thread_id();
         let now = self.clock.now();
 
         let mut guard = sf.state.lock();
@@ -619,7 +631,7 @@ impl<K: Copy + Eq + core::hash::Hash> ShardedSingleflight<K> {
         if sf.active.load(Ordering::Acquire) == 0 {
             return ProbeResult::Miss;
         }
-        let tid = blaze_sys::posix::thread::thread_id();
+        let tid = current_thread_id();
         let now = self.clock.now();
         let mut guard = sf.state.lock();
         if let Some(&entry) = guard.get(key)
@@ -670,7 +682,7 @@ impl<K: Copy + Eq + core::hash::Hash> ShardedSingleflight<K> {
         if sf.active.load(Ordering::Acquire) == 0 {
             return;
         }
-        let tid = blaze_sys::posix::thread::thread_id();
+        let tid = current_thread_id();
         let mut guard = sf.state.lock();
         if guard.get(key).is_some_and(|e| e.owner == tid) {
             guard.remove(key);

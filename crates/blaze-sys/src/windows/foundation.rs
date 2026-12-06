@@ -422,6 +422,14 @@ pub(crate) fn check_ntstatus(status: NTSTATUS) -> Result<(), WinError> {
     if status >= 0 { Ok(()) } else { Err(WinError::from_ntstatus(status)) }
 }
 
+/// `SetLastError`: sets the calling thread's Win32 last-error code.
+#[blaze::noalloc]
+#[blaze::nopanic]
+pub fn set_last_error(code: u32) {
+    // SAFETY: `SetLastError` writes only the calling thread's own TEB last-error slot.
+    unsafe { SetLastError(code) }
+}
+
 /// `CloseHandle`: closes `handle`; the handle is gone afterwards whatever the result.
 ///
 /// # Safety

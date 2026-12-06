@@ -203,12 +203,12 @@ impl Builder {
 /// The target triple of the code `isa` describes.
 pub fn triple(isa: Isa) -> &'static str {
     match (isa.arch, isa.os) {
-        (blaze_emit::Arch::X86_64, Os::Linux) => "x86_64-unknown-linux-gnu",
+        (blaze_emit::Arch::X86_64, Os::Linux) => crate::crates::X86_64_LINUX,
         (blaze_emit::Arch::X86_64, Os::MacOs) => "x86_64-apple-darwin",
         (blaze_emit::Arch::Nvptx64, _) => "nvptx64-nvidia-cuda",
         (blaze_emit::Arch::Amdgpu, _) => "amdgcn-amd-amdhsa",
-        (blaze_emit::Arch::Arm64, Os::MacOs) => "aarch64-apple-darwin",
-        (blaze_emit::Arch::Arm64, Os::Linux) => "aarch64-unknown-linux-gnu",
+        (blaze_emit::Arch::Arm64, Os::MacOs) => crate::crates::AARCH64_DARWIN,
+        (blaze_emit::Arch::Arm64, Os::Linux) => crate::crates::AARCH64_LINUX,
     }
 }
 

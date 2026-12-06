@@ -41,6 +41,7 @@
 #![cfg(any(
     all(target_os = "macos", target_arch = "aarch64"),
     all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")),
+    all(target_os = "windows", any(target_arch = "x86_64", target_arch = "aarch64")),
 ))]
 #![feature(allocator_api, core_intrinsics)]
 #![expect(
@@ -62,43 +63,59 @@
 
 pub mod arch;
 pub mod code_unwind;
+#[cfg(unix)]
 pub mod control;
 pub mod drive;
 pub mod exec;
+#[cfg(unix)]
 pub mod fault;
 pub mod hot_blob;
+#[cfg(unix)]
 pub(crate) mod libc_interpose;
+#[cfg(unix)]
 pub mod native_lib;
+#[cfg(unix)]
 pub mod observe;
 pub mod poll;
+#[cfg(unix)]
 pub mod records;
 pub mod retired;
+#[cfg(unix)]
 pub mod run_mode;
+#[cfg(unix)]
 pub mod sample;
+#[cfg(unix)]
 pub mod signals;
 pub mod stub_wait;
 pub mod symbols;
 pub mod sys;
 pub mod table;
+#[cfg(unix)]
 pub mod telemetry;
+#[cfg(unix)]
 pub mod threads;
+#[cfg(unix)]
 pub mod tls;
 pub mod jit_debug;
 pub mod unwind;
 pub mod unwind_reg;
+#[cfg(unix)]
 pub mod viewer;
 pub mod waits;
+#[cfg(unix)]
 pub mod zygote;
 
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
 mod poll_tests;
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod unwind_pairs_tests;
 
+#[cfg(unix)]
 pub use control::{ControlError, Ready, Start, ready, run};
 pub use drive::{Config, Driver, EditError, Error, Place, REACH, Records};
+#[cfg(unix)]
 pub use records::Loaded;
 pub use stub_wait::{Answer, Waiters};
 pub use table::{Birth, Event, Mutator, Shared, Told};

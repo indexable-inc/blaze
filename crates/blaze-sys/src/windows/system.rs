@@ -227,3 +227,36 @@ pub fn system_time_precise() -> FILETIME {
     unsafe { GetSystemTimePreciseAsFileTime(&raw mut ft) };
     ft
 }
+
+/// Resolves an exported symbol across the current process's loaded modules in load order
+/// (`K32EnumProcessModules` + `GetProcAddress`), returning its address or `None`.
+#[blaze::noalloc]
+#[blaze::nopanic]
+pub fn find_process_symbol(name: &core::ffi::CStr) -> Option<usize> {
+    const { assert!(size_of::<usize>() >= size_of::<u32>(), "Windows targets are >= 32-bit"); }
+    let mut modules: [HMODULE; 256] = [core::ptr::null_mut(); 256];
+    let mut needed: u32 = 0;
+    let [b0, b1, b2, b3, ..] = size_of_val(&modules).to_le_bytes();
+    let buf_bytes = u32::from_le_bytes([b0, b1, b2, b3]);
+    // SAFETY: `Handle::INVALID` is the current-process pseudo-handle; `modules` has `buf_bytes`
+    // writable bytes and `needed` is a live output `u32`.
+    let ok = unsafe {
+        K32EnumProcessModules(Handle::INVALID, modules.as_mut_ptr(), buf_bytes, &raw mut needed)
+    };
+    if !ok.is_true() {
+        return None;
+    }
+    let [n0, n1, n2, n3] = needed.to_le_bytes();
+    let needed_usize = (usize::from(u16::from_le_bytes([n2, n3])) << 16)
+        | usize::from(u16::from_le_bytes([n0, n1]));
+    let count = (needed_usize / size_of::<HMODULE>()).min(modules.len());
+    for &module in modules.iter().take(count) {
+        // SAFETY: `module` is a live loaded `HMODULE` returned by `K32EnumProcessModules` and
+        // `name` is a valid NUL-terminated C string.
+        if let Some(proc_fn) = unsafe { GetProcAddress(module, name.as_ptr().cast::<u8>()) } {
+            let ptr: *const () = proc_fn as *const ();
+            return Some(ptr.addr());
+        }
+    }
+    None
+}

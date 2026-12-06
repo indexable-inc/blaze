@@ -6,6 +6,7 @@
 
 use core::ptr::NonNull;
 
+#[cfg(unix)]
 use blaze_sys::posix::io::{MapFlags, Prot, mmap, mprotect, munmap};
 
 use crate::sys::{SysError, flush_exec_icache, page};
@@ -15,6 +16,7 @@ use crate::sys::{SysError, flush_exec_icache, page};
 pub struct Executable {
     at: NonNull<u8>,
     code_pages: usize,
+    #[cfg_attr(windows, expect(dead_code, reason = "Windows VirtualFree(MEM_RELEASE) frees the whole reservation by base pointer"))]
     len: usize,
     data: usize,
 }
@@ -29,7 +31,15 @@ impl Drop for Executable {
     fn drop(&mut self) {
         // SAFETY: `at..at + len` is this `Executable`'s own private mapping; every slice borrowed
         // `self` or ended when `written`'s closure returned.
+        #[cfg(unix)]
         let _ = unsafe { munmap(self.at, self.len) };
+        #[cfg(windows)]
+        let _ = unsafe {
+            blaze_sys::windows::memory::virtual_free(
+                self.at.cast(),
+                blaze_sys::windows::memory::MemFree::Release,
+            )
+        };
     }
 }
 
@@ -50,18 +60,36 @@ impl Executable {
         let pg = page()?;
         let code_pages = code_len.max(1).next_multiple_of(pg);
         let len = code_pages + data_len.next_multiple_of(pg);
-        // SAFETY: anonymous private mapping with no fixed address hint; replaces no existing map.
-        let at = unsafe {
-            mmap(
-                None,
-                len,
-                Prot::READ | Prot::WRITE,
-                MapFlags::PRIVATE | MapFlags::ANONYMOUS,
-                None,
-                0,
-            )
-        }
-        .map_err(|e| SysError { call: "mmap", errno: i32::from(e.raw()), at: 0, len })?;
+        #[cfg(unix)]
+        let at = {
+            // SAFETY: anonymous private mapping with no fixed address hint; replaces no existing map.
+            unsafe {
+                mmap(
+                    None,
+                    len,
+                    Prot::READ | Prot::WRITE,
+                    MapFlags::PRIVATE | MapFlags::ANONYMOUS,
+                    None,
+                    0,
+                )
+            }
+            .map_err(|e| SysError { call: "mmap", errno: i32::from(e.raw()), at: 0, len })?
+        };
+        #[cfg(windows)]
+        let at = {
+            use blaze_sys::windows::memory::{Allocation, Protect, virtual_alloc};
+            // SAFETY: null base allocates a fresh committed RW reservation owned exclusively by `exec`.
+            unsafe {
+                virtual_alloc(
+                    core::ptr::null_mut(),
+                    len,
+                    Allocation::RESERVE | Allocation::COMMIT,
+                    Protect::ReadWrite,
+                )
+            }
+            .map_err(|e| SysError { call: "VirtualAlloc", errno: e.code().cast_signed(), at: 0, len })?
+            .cast::<u8>()
+        };
         let exec = Executable { at, code_pages, len, data: data_len };
         // SAFETY: `at..at + len` is freshly mapped RW and exclusively owned by `exec`;
         // `code_len <= code_pages` and `code_pages + data_len <= len`, so the two slices are
@@ -75,9 +103,24 @@ impl Executable {
         write(code_bytes, data_bytes);
         // SAFETY: code pages are no longer mutated after `write` returns; transitioning RW -> RX
         // maintains W^X.
+        #[cfg(unix)]
         unsafe { mprotect(exec.at, code_pages, Prot::READ | Prot::EXEC) }.map_err(|e| SysError {
             call: "mprotect",
             errno: i32::from(e.raw()),
+            at: exec.at.addr().get(),
+            len: code_pages,
+        })?;
+        #[cfg(windows)]
+        unsafe {
+            blaze_sys::windows::memory::virtual_protect(
+                exec.at.cast(),
+                code_pages,
+                blaze_sys::windows::memory::Protect::ExecuteRead,
+            )
+        }
+        .map_err(|e| SysError {
+            call: "VirtualProtect",
+            errno: e.code().cast_signed(),
             at: exec.at.addr().get(),
             len: code_pages,
         })?;
@@ -127,5 +170,32 @@ impl Executable {
     pub fn data(&mut self) -> &mut [u8] {
         // SAFETY: `at + code_pages .. at + code_pages + data` is writable and owned by `self`.
         unsafe { core::slice::from_raw_parts_mut(self.at.as_ptr().add(self.code_pages), self.data) }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Executable;
+
+    #[test]
+    fn executable_wx_runs_sealed_code_and_keeps_adjacent_data() {
+        #[cfg(target_arch = "x86_64")]
+        let code: [u8; 6] = [0xb8, 0x2a, 0x00, 0x00, 0x00, 0xc3]; // mov eax, 42; ret
+        #[cfg(target_arch = "aarch64")]
+        let code: [u8; 8] = {
+            let mov = (0x5280_0000u32 | (42u32 << 5)).to_le_bytes();
+            let ret = 0xd65f_03c0u32.to_le_bytes();
+            [mov[0], mov[1], mov[2], mov[3], ret[0], ret[1], ret[2], ret[3]]
+        };
+        let mut exec = Executable::written(code.len(), 16, |out, data| {
+            out.copy_from_slice(&code);
+            data[..4].copy_from_slice(&0x1234_5678u32.to_le_bytes());
+        })
+        .expect("W^X Executable mapping succeeds");
+        assert!(exec.data_address() > exec.code_address());
+        assert_eq!(&exec.data()[..4], &0x1234_5678u32.to_le_bytes());
+        // SAFETY: `code` implements `extern "C" fn() -> u32` returning 42 with no side effects.
+        let func: extern "C" fn() -> u32 = unsafe { exec.as_fn() };
+        assert_eq!(func(), 42);
     }
 }

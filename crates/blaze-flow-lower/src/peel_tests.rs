@@ -97,6 +97,28 @@ impl Facts for Peel {
         let is_enum = self.enums.iter().any(|(e, _)| *e == k);
         Some(AdtFacts { copy: false, drop_impl: false, needs_drop: true, lifetimes: 0, union: false, is_enum, is_box: false })
     }
+    fn inst_needs_drop(&self, _: PTy) -> Option<bool> {
+        Some(true)
+    }
+    fn drop_strict(&self, k: ItemKey) -> Option<&[bool]> {
+        static FALSE2: [bool; 2] = [false, false];
+        let mut n = 0usize;
+        if let Some((_, variants)) = self.enums.iter().find(|(e, _)| *e == k) {
+            for fields in variants {
+                for &lead in fields {
+                    if let FieldLead::Param(p) = lead {
+                        if let Ok(i) = usize::try_from(p) {
+                            n = n.max(i + 1);
+                        }
+                    }
+                }
+            }
+        }
+        FALSE2.get(..n)
+    }
+    fn drop_lifetimes(&self, _: ItemKey) -> Option<&[bool]> {
+        Some(&[])
+    }
     fn callee(&self, _: ItemKey) -> Option<CalleeFacts> {
         Some(CalleeFacts { writes_lifetimes: false, self_ref: false, c_variadic: false })
     }

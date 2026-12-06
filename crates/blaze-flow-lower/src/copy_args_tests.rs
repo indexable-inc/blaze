@@ -215,6 +215,10 @@ fn drop_args_controls_whether_type_arguments_trigger_drop_glue() {
         fn drop_args(&self, adt: ItemKey) -> Option<&[bool]> {
             if adt == self.w { self.drop_args } else { None }
         }
+        fn drop_strict(&self, adt: ItemKey) -> Option<&[bool]> {
+            static FALSE1: [bool; 1] = [false];
+            if adt == self.w { Some(&FALSE1) } else { Some(&[]) }
+        }
         fn param_copy(&self, _: u32) -> bool { false }
     }
 
@@ -265,8 +269,11 @@ fn drop_args_controls_whether_type_arguments_trigger_drop_glue() {
     assert_eq!(run_case(Some(&[false])), Ok(Default::default()), "drop_args=[false] has no drop glue");
     let drops_arg = run_case(Some(&[true])).expect("drop_args=[true] should check");
     assert!(!drops_arg.is_empty(), "drop_args=[true] must keep borrow alive for drop glue");
-    let default_drops = run_case(None).expect("drop_args=None should check");
-    assert!(!default_drops.is_empty(), "drop_args=None must conservatively drop type args");
+    let default_drops = run_case(None);
+    assert!(
+        matches!(default_drops, Err(crate::Refusal { form: crate::Form::DropFactUnread { fact: crate::DropFact::Args, .. }, .. })),
+        "drop_args=None must conservatively drop type args and refuse by name on a finding: {default_drops:?}"
+    );
 }
 
 /// Instantiated `needs_drop` via [`Facts::inst_needs_drop`]: when an ADT has structural
@@ -318,6 +325,10 @@ fn inst_needs_drop_overrides_structural_drop_only() {
         fn field_count(&self, _: ItemKey, _: u32) -> Option<u32> { None }
         fn copy_args(&self, _: ItemKey) -> Option<&[bool]> { None }
         fn inst_needs_drop(&self, _: blaze_typeck::PTy) -> Option<bool> { self.inst }
+        fn drop_lifetimes(&self, adt: ItemKey) -> Option<&[bool]> {
+            static TRUE1: [bool; 1] = [true];
+            if adt == self.split { Some(&TRUE1) } else { None }
+        }
         fn param_copy(&self, _: u32) -> bool { false }
     }
 
@@ -362,7 +373,11 @@ fn inst_needs_drop_overrides_structural_drop_only() {
 
     assert_eq!(run_case(false, Some(false)), Ok(Default::default()), "structural drop with inst_needs_drop=Some(false) drops nothing");
     assert!(!run_case(false, Some(true)).expect("checks").is_empty(), "inst_needs_drop=Some(true) keeps borrow alive for drop");
-    assert!(!run_case(false, None).expect("checks").is_empty(), "inst_needs_drop=None conservatively keeps borrow alive");
+    let unread_inst = run_case(false, None);
+    assert!(
+        matches!(unread_inst, Err(crate::Refusal { form: crate::Form::DropFactUnread { fact: crate::DropFact::Instance, .. }, .. })),
+        "inst_needs_drop=None conservatively keeps borrow alive and refuses by name on a finding: {unread_inst:?}"
+    );
     assert!(!run_case(true, Some(false)).expect("checks").is_empty(), "real Drop impl must never be overridden by inst_needs_drop=Some(false)");
 }
 

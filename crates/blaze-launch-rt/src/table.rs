@@ -13,7 +13,9 @@
 //! of its driver (`blaze_launch::launch`, "The driver's part").
 
 use core::cell::Cell;
-use core::ffi::{c_int, c_void};
+#[cfg(unix)]
+use core::ffi::c_int;
+use core::ffi::c_void;
 use core::marker::PhantomData;
 use core::ops::Range;
 use core::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
@@ -137,7 +139,10 @@ impl Shared {
             queue: SegQueue::new_in(alloc),
             bell: AtomicU64::new(0),
             waiters,
+            #[cfg(unix)]
             pid: blaze_sys::posix::thread::getpid().cast_unsigned(),
+            #[cfg(windows)]
+            pid: blaze_sys::windows::threading::get_current_process_id(),
             native_inits_base: AtomicU64::new(0),
             native_inits_at: AtomicU64::new(0),
             native_inits_count: AtomicU32::new(0),
@@ -147,6 +152,7 @@ impl Shared {
 
     /// Publishes a lazily loaded native library's initializer list so the waking mutator thread
     /// runs it once before executing the newly bound foreign function.
+    #[cfg(unix)]
     pub(crate) fn publish_lazy_inits(&self, loaded: crate::native_lib::Loaded) {
         if loaded.inits == 0 {
             return;
@@ -211,7 +217,7 @@ impl Shared {
     pub(crate) fn ring(&self) {
         // Release: what was pushed before is seen by the control thread's acquire of the bell.
         self.bell.fetch_add(1, Ordering::Release);
-        blaze_core::wait::wake_shared(&self.bell);
+        stub_wait::wake_word(&self.bell);
     }
 
     /// The next event, when one is there: the queue first (a thread's birth before its need),
@@ -241,7 +247,7 @@ impl Shared {
             // daemon's, the word to stop), to a look every `IDLE_LOOK`. The kernel compares
             // the bell's low half with `rung` as it blocks.
             let deadline = Deadline::after(clock.now(), Self::IDLE_LOOK);
-            let waited = blaze_core::wait::wait_shared(
+            let waited = stub_wait::wait_word(
                 "the launcher's control thread: its next event (table::Shared::wait)",
                 &self.bell,
                 rung as u32,
@@ -262,7 +268,7 @@ impl Shared {
     /// Signals completion of an [`Event::Flush`] request from the control thread.
     pub(crate) fn mark_flushed(&self) {
         self.flush_done.fetch_add(1, Ordering::Release);
-        blaze_core::wait::wake_shared(&self.flush_done);
+        stub_wait::wake_word(&self.flush_done);
     }
 
     /// Asks the control thread to flush hot counters & call-count heat to the parent socket and
@@ -273,7 +279,7 @@ impl Shared {
         let clock = Monotonic::new();
         let deadline = Deadline::after(clock.now(), timeout);
         while self.flush_done.load(Ordering::Acquire) == before {
-            if blaze_core::wait::wait_shared(
+            if stub_wait::wait_word(
                 "run mode: flush hot counters before exit (table::Shared::flush_and_wait)",
                 &self.flush_done,
                 before as u32,
@@ -385,78 +391,181 @@ const DEEPEST: usize = 1 << 16;
 /// lies in `area`, as an offset in it. Gives whether the walk reached the stack's outermost
 /// frame; a walk that did not holds everything, by the core's rule.
 ///
-/// The walk is right where every frame keeps a frame record (the caller's frame pointer,
-/// then the return address): always on AArch64 macOS, whose ABI requires one, and wherever
-/// the code under it is built to keep them. Step 3 of launcher.md replaces it with the
-/// records' unwind entries, which need no frame pointer.
+/// On Unix, walks frame-pointer records (`[fp]` = caller fp, `[fp + 8]` = return address).
+/// On Windows x86-64 MSVC, `rbp` is a general-purpose register rather than a frame-pointer
+/// chain, so the walk uses the ABI's `.pdata` unwind tables via `RtlCaptureContext` +
+/// `RtlLookupFunctionEntry` + `RtlVirtualUnwind`.
 #[inline(never)]
 pub(crate) fn walk(area: &Range<usize>, frames: &mut Vec<Frame>) -> bool {
     let Ok((low, high)) = sys::stack() else {
         return false;
     };
-    let mut record = sys::frame_pointer();
-    for _ in 0..DEEPEST {
-        // The thread's first frame has no caller: its record's frame pointer is zero.
-        if record == 0 {
-            return true;
+    #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+    {
+        use blaze_sys::windows::diagnostics::{
+            CONTEXT, RtlCaptureContext, RtlLookupFunctionEntry, RtlVirtualUnwind,
+            UNW_FLAG_NHANDLER, UNWIND_HISTORY_TABLE,
+        };
+
+        /// `RtlCaptureContext` stores XMM registers with aligned 16-byte moves; `CONTEXT` itself
+        /// is only 8-byte aligned in the raw binding.
+        #[repr(C, align(16))]
+        struct AlignedContext(CONTEXT);
+
+        // SAFETY: `CONTEXT` and `UNWIND_HISTORY_TABLE` are plain C POD structs valid when zeroed.
+        let mut ctx = AlignedContext(unsafe { core::mem::zeroed() });
+        // SAFETY: `ctx.0` is 16-byte aligned and writable for the full size of `CONTEXT`.
+        unsafe { RtlCaptureContext(&raw mut ctx.0) };
+        // SAFETY: `UNWIND_HISTORY_TABLE` is a POD cache struct initialized to all zeroes.
+        let mut history: UNWIND_HISTORY_TABLE = unsafe { core::mem::zeroed() };
+
+        for _ in 0..DEEPEST {
+            let rip = ctx.0.Rip;
+            let rsp = ctx.0.Rsp;
+            if rip == 0 {
+                return true;
+            }
+            let Ok(rip_usize) = usize::try_from(rip) else {
+                return false;
+            };
+            if area.start < rip_usize && rip_usize <= area.end {
+                let Ok(at) = u64::try_from(rip_usize - area.start) else {
+                    return false;
+                };
+                frames.push(Frame { at, kind: FrameKind::Return });
+            }
+            let mut image_base: u64 = 0;
+            // SAFETY: `image_base` and `history` are valid writable stack outputs.
+            let func = unsafe { RtlLookupFunctionEntry(rip, &raw mut image_base, &raw mut history) };
+            if func.is_null() {
+                // Leaf function (no `.pdata` entry): return address sits at `[rsp]`.
+                let Ok(rsp_usize) = usize::try_from(rsp) else {
+                    return false;
+                };
+                let aligned = rsp_usize % core::mem::align_of::<usize>() == 0;
+                if !aligned || rsp_usize < low || rsp_usize > high.saturating_sub(size_of::<usize>()) {
+                    return false;
+                }
+                // SAFETY: `rsp_usize` is 8-byte aligned inside this thread's live stack `[low, high)`.
+                let ret = unsafe { core::ptr::with_exposed_provenance::<u64>(rsp_usize).read_volatile() };
+                ctx.0.Rip = ret;
+                ctx.0.Rsp = rsp.saturating_add(8);
+            } else {
+                let mut handler_data: *mut c_void = core::ptr::null_mut();
+                let mut establisher_frame: u64 = 0;
+                // SAFETY: `func` was returned by `RtlLookupFunctionEntry` for `(image_base, rip)`
+                // and `ctx.0` is a valid 16-byte aligned `CONTEXT`.
+                let _handler = unsafe {
+                    RtlVirtualUnwind(
+                        UNW_FLAG_NHANDLER,
+                        image_base,
+                        rip,
+                        func,
+                        &raw mut ctx.0,
+                        &raw mut handler_data,
+                        &raw mut establisher_frame,
+                        core::ptr::null_mut(),
+                    )
+                };
+            }
+            // `RtlVirtualUnwind` terminates with `Rip == 0` at `ntdll!RtlUserThreadStart`.
+            if ctx.0.Rip == 0 {
+                return true;
+            }
+            if ctx.0.Rsp < rsp || (ctx.0.Rsp == rsp && ctx.0.Rip == rip) {
+                return false;
+            }
+            let Ok(next_rsp) = usize::try_from(ctx.0.Rsp) else {
+                return false;
+            };
+            if next_rsp < low || next_rsp > high {
+                return false;
+            }
         }
-        let aligned = record % core::mem::align_of::<usize>() == 0;
-        if !aligned || record < low || record > high.saturating_sub(16) {
-            return false;
-        }
-        let at = record as *const usize;
-        // SAFETY: `record..record + 16` is inside this thread's own stack (`low..high`,
-        // checked above) and aligned for a `usize`; a live thread's stack is mapped and
-        // readable for its whole length. Read volatile: other frames own these bytes.
-        let next = unsafe { at.read_volatile() };
-        // SAFETY: as above, for the record's second word.
-        let returns = unsafe { at.add(1).read_volatile() };
-        if area.start < returns && returns <= area.end {
-            let at = (returns - area.start) as u64;
-            frames.push(Frame { at, kind: FrameKind::Return });
-        }
-        // A caller's record is above its callee's: anything else is not a chain of records.
-        if next != 0 && next <= record {
-            return false;
-        }
-        record = next;
+        false
     }
-    false
+    #[cfg(not(all(target_os = "windows", target_arch = "x86_64")))]
+    {
+        let mut record = sys::frame_pointer();
+        for _ in 0..DEEPEST {
+            // The thread's first frame has no caller: its record's frame pointer is zero.
+            if record == 0 {
+                return true;
+            }
+            let aligned = record % core::mem::align_of::<usize>() == 0;
+            if !aligned || record < low || record > high.saturating_sub(16) {
+                return false;
+            }
+            let at = record as *const usize;
+            // SAFETY: `record..record + 16` is inside this thread's own stack (`low..high`,
+            // checked above) and aligned for a `usize`; a live thread's stack is mapped and
+            // readable for its whole length. Read volatile: other frames own these bytes.
+            let next = unsafe { at.read_volatile() };
+            // SAFETY: as above, for the record's second word.
+            let returns = unsafe { at.add(1).read_volatile() };
+            if area.start < returns && returns <= area.end {
+                let Ok(at) = u64::try_from(returns - area.start) else {
+                    return false;
+                };
+                frames.push(Frame { at, kind: FrameKind::Return });
+            }
+            // A caller's record is above its callee's: anything else is not a chain of records.
+            if next != 0 && next <= record {
+                return false;
+            }
+            record = next;
+        }
+        false
+    }
 }
 
-/// Saves the calling thread's `errno` on entry to [`resolve`] and restores it on exit so lazy
-/// stub resolution (whose `getpid`, kernel wait, socket, or native-init syscalls may overwrite
-/// `errno`) is invisible to a caller checking `errno` after a failed FFI call.
+/// Saves the calling thread's `errno` (or Win32 last-error on Windows) on entry to [`resolve`]
+/// and restores it on exit so lazy stub resolution is invisible to a caller checking OS error
+/// state after a failed FFI call.
 ///
-/// Async-signal-safe and allocation-free: reads and writes only the thread-local `errno` slot.
+/// Async-signal-safe and allocation-free: reads and writes only the thread-local error slot.
 struct ErrnoGuard {
+    #[cfg(unix)]
     ptr: *mut c_int,
+    #[cfg(unix)]
     saved: c_int,
+    #[cfg(windows)]
+    saved: u32,
 }
 
 impl ErrnoGuard {
     #[inline]
     fn save() -> Self {
-        #[cfg(target_os = "macos")]
-        let ptr = blaze_sys::posix::signal::errno_ptr();
-        #[cfg(target_os = "linux")]
-        // SAFETY: `__errno_location()` returns a valid, aligned pointer to the calling thread's
-        // `errno` slot for the lifetime of the thread and is async-signal-safe.
-        let ptr = unsafe { blaze_sys::posix::signal::__errno_location() };
-        // SAFETY: `ptr` is the calling thread's live `errno` slot returned above.
-        let saved = unsafe { *ptr };
-        Self { ptr, saved }
+        #[cfg(unix)]
+        {
+            #[cfg(target_os = "macos")]
+            let ptr = blaze_sys::posix::signal::errno_ptr();
+            #[cfg(target_os = "linux")]
+            // SAFETY: `__errno_location()` returns a valid, aligned pointer to the calling thread's
+            // `errno` slot for the lifetime of the thread and is async-signal-safe.
+            let ptr = unsafe { blaze_sys::posix::signal::__errno_location() };
+            // SAFETY: `ptr` is the calling thread's live `errno` slot returned above.
+            let saved = unsafe { *ptr };
+            Self { ptr, saved }
+        }
+        #[cfg(windows)]
+        {
+            Self { saved: blaze_sys::windows::WinError::last().code() }
+        }
     }
 }
 
 impl Drop for ErrnoGuard {
     #[inline]
     fn drop(&mut self) {
+        #[cfg(unix)]
         // SAFETY: `self.ptr` is the calling thread's live `errno` slot captured in `save()`, and
         // `ErrnoGuard` is `!Send` on `resolve`'s stack so it always drops on the same thread.
         unsafe {
             *self.ptr = self.saved;
         }
+        #[cfg(windows)]
+        blaze_sys::windows::foundation::set_last_error(self.saved);
     }
 }
 
@@ -481,6 +590,7 @@ pub(crate) extern "C" fn resolve(stub: usize, context: *const c_void) -> *const 
     // never called; binding in the child is not built).
     // `getpid` is one system call (Linux) or a cold-table call already bound when `Shared::new`
     // read it (macOS; a fork keeps the table): no lock, no allocation.
+    #[cfg(unix)]
     if blaze_sys::posix::thread::getpid().cast_unsigned() != shared.pid {
         const WHY: &[u8] = b"blaze: a function was first called in a forked child of the program, \
             which has no control thread to ask the daemon for its code (the launcher does not \
@@ -517,6 +627,7 @@ pub(crate) extern "C" fn resolve(stub: usize, context: *const c_void) -> *const 
             // this stub, run its C initializers once here on the mutator thread before entering
             // the newly bound function (the control thread is free to serve any Rust word stubs
             // the initializers call).
+            #[cfg(unix)]
             if shared.native_inits_count.load(Ordering::Acquire) != 0 {
                 let inits = shared.native_inits_count.swap(0, Ordering::AcqRel);
                 if inits > 0 {
@@ -561,7 +672,7 @@ fn stop(slot: usize, why: &str) -> ! {
 
 /// The control thread's kernel wait failed: no stub could be answered any more, so the
 /// process stops, naming the wait (rule 18). The control thread is no signal handler.
-fn stop_control(why: &blaze_core::wait::WaitError) -> ! {
+fn stop_control(why: &stub_wait::WordWaitError) -> ! {
     use core::fmt::Write as _;
 
     let mut line = stub_wait::Line::new();

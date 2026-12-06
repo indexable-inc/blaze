@@ -67,6 +67,7 @@ use core::sync::atomic::{AtomicU64, Ordering};
 
 use blaze_own::perm_token::{Executable, TypedCodeWindow, WindowBoundsError, Writable};
 use blaze_sys::Errno;
+#[cfg(unix)]
 use blaze_sys::posix::thread;
 
 #[cfg(test)]
@@ -108,10 +109,13 @@ pub(crate) fn errno() -> i32 {
     // SAFETY: the calling thread's own `errno` cell, live and aligned for the thread's life.
     #[cfg(target_os = "linux")]
     let at = unsafe { *blaze_sys::posix::signal::__errno_location() };
+    #[cfg(target_os = "windows")]
+    let at = blaze_sys::windows::WinError::last().code().cast_signed();
     at
 }
 
 /// Converts a `usize` to `u64` without an unchecked `as` cast.
+#[cfg(unix)]
 fn checked_u64(call: &'static str, value: usize, at: usize, len: usize) -> Result<u64, SysError> {
     u64::try_from(value).map_err(|_| SysError { call, errno: Errno::Inval.raw().into(), at, len })
 }
@@ -136,8 +140,14 @@ pub fn page() -> Result<usize, SysError> {
         const SC_PAGESIZE: core::ffi::c_int = 30;
         thread::sysconf(SC_PAGESIZE)
     };
+    #[cfg(target_os = "windows")]
+    let size = blaze_sys::windows::system::get_system_info().dwPageSize;
+    #[cfg(target_os = "windows")]
+    const CALL: &str = "GetSystemInfo(dwPageSize)";
+    #[cfg(not(target_os = "windows"))]
+    const CALL: &str = "sysconf(_SC_PAGESIZE)";
     usize::try_from(size).ok().filter(|it| it.is_power_of_two()).ok_or(SysError {
-        call: "sysconf(_SC_PAGESIZE)",
+        call: CALL,
         errno: 0,
         at: 0,
         len: 0,
@@ -233,6 +243,17 @@ pub(crate) fn flush_exec_icache(exec: NonNull<u8>, len: usize) -> Result<(), Sys
     linux::icache(exec.addr().get(), len);
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     let _ = exec;
+    #[cfg(target_os = "windows")]
+    // SAFETY: `exec..exec + len` is a live mapped executable code range owned by this process.
+    unsafe {
+        blaze_sys::windows::diagnostics::flush_current_instruction_cache(exec.as_ptr().cast(), len)
+    }
+    .map_err(|err| SysError {
+        call: "FlushInstructionCache",
+        errno: err.code().cast_signed(),
+        at: exec.addr().get(),
+        len,
+    })?;
     Ok(())
 }
 
@@ -280,6 +301,10 @@ pub struct Code {
     /// The memfd, open for the life of the process, as its mappings are.
     #[cfg(target_os = "linux")]
     fd: blaze_sys::linux::OwnedFd,
+    /// The anonymous pagefile section, kept open for the life of the process.
+    #[cfg(target_os = "windows")]
+    #[expect(dead_code, reason = "section handle is intentionally retained for the process lifetime beside its unmapped views")]
+    section: blaze_sys::windows::Handle,
     /// The code's bytes, a whole number of pages.
     len: usize,
     /// The data's bytes, from `exec + len`.
@@ -1050,27 +1075,313 @@ impl Code {
     }
 }
 
+#[cfg(target_os = "windows")]
+impl Code {
+    /// Reserves `len` bytes of code then `data` bytes of data (each a whole number of pages),
+    /// and makes the code's two W^X views over one anonymous pagefile-backed section.
+    ///
+    /// - `data == 0`: maps the run view with `FILE_MAP_READ | FILE_MAP_EXECUTE` (RX-only ceiling)
+    ///   and the write view with `FILE_MAP_READ | FILE_MAP_WRITE` (RW-only ceiling).
+    /// - `data > 0` and `len` is aligned to `dwAllocationGranularity` (64 KiB, true for every
+    ///   `Driver` reservation): reserves a `len + data` placeholder with `VirtualAlloc2`, splits
+    ///   it at `len` with `VirtualFreeEx(MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER)`, maps the run
+    ///   view (`PAGE_EXECUTE_READ`) into the code placeholder via `MapViewOfFile3`, and commits
+    ///   the data placeholder (`PAGE_READWRITE`) via `VirtualAlloc2` — never creating an RWX page.
+    /// - `data > 0` with sub-granularity `len` (e.g. single-page unit tests): maps the combined
+    ///   `len + data` view from the section and immediately tightens `0..len` to
+    ///   `PAGE_EXECUTE_READ` and `len..len + data` to `PAGE_READWRITE` before returning `Code`.
+    pub fn map_with_data(len: usize, data: usize) -> Result<Code, SysError> {
+        use blaze_sys::windows::Handle;
+        use blaze_sys::windows::foundation::close_handle;
+        use blaze_sys::windows::memory::{
+            FILE_MAP_EXECUTE, FILE_MAP_READ, FILE_MAP_WRITE, MEM_COMMIT,
+            MEM_PRESERVE_PLACEHOLDER, MEM_RELEASE, MEM_REPLACE_PLACEHOLDER, MEM_RESERVE,
+            MEM_RESERVE_PLACEHOLDER, MapViewOfFile3, PAGE_EXECUTE_READ, PAGE_NOACCESS,
+            PAGE_READWRITE, Protect, VirtualAlloc2, VirtualFreeEx, create_pagefile_mapping,
+            map_view_with_access, unmap_view, virtual_protect,
+        };
+        use blaze_sys::windows::system::get_system_info;
+
+        struct SectionGuard(Handle);
+        impl SectionGuard {
+            fn into_inner(self) -> Handle {
+                let handle = self.0;
+                core::mem::forget(self);
+                handle
+            }
+        }
+        impl Drop for SectionGuard {
+            fn drop(&mut self) {
+                // SAFETY: `self.0` was created in `map_with_data` and not yet disarmed.
+                let _closed = unsafe { close_handle(self.0) };
+            }
+        }
+        struct ViewGuard(NonNull<core::ffi::c_void>);
+        impl ViewGuard {
+            fn into_inner(self) -> NonNull<core::ffi::c_void> {
+                let base = self.0;
+                core::mem::forget(self);
+                base
+            }
+        }
+        impl Drop for ViewGuard {
+            fn drop(&mut self) {
+                // SAFETY: `self.0` was mapped in `map_with_data` and never exposed.
+                let _unmapped = unsafe { unmap_view(self.0) };
+            }
+        }
+
+        let whole = Code::layout(len, data)?;
+        let gran = usize::try_from(get_system_info().dwAllocationGranularity)
+            .map_err(|_err| SysError {
+                call: "GetSystemInfo(dwAllocationGranularity)",
+                errno: Errno::Inval.raw().into(),
+                at: 0,
+                len: whole,
+            })?
+            .max(1);
+        let use_placeholder = data > 0 && len % gran == 0 && whole % gran == 0;
+        let section_len = if data == 0 || use_placeholder { len } else { whole };
+
+        let section_raw =
+            create_pagefile_mapping(section_len, Protect::ExecuteReadWrite).map_err(|err| {
+                SysError {
+                    call: "CreateFileMappingW(code and data)",
+                    errno: err.code().cast_signed(),
+                    at: 0,
+                    len: section_len,
+                }
+            })?;
+        let section = SectionGuard(section_raw);
+
+        let exec_raw = if data == 0 {
+            map_view_with_access(section_raw, FILE_MAP_READ | FILE_MAP_EXECUTE, 0, len).map_err(
+                |err| SysError {
+                    call: "MapViewOfFile(the run view)",
+                    errno: err.code().cast_signed(),
+                    at: 0,
+                    len,
+                },
+            )?
+        } else if use_placeholder {
+            let current = Handle::INVALID;
+            // SAFETY: null base reserves a fresh uncommitted placeholder of `whole` bytes.
+            let placeholder = unsafe {
+                VirtualAlloc2(
+                    current,
+                    core::ptr::null(),
+                    whole,
+                    MEM_RESERVE | MEM_RESERVE_PLACEHOLDER,
+                    PAGE_NOACCESS,
+                    core::ptr::null_mut(),
+                    0,
+                )
+            };
+            let Some(placeholder) = NonNull::new(placeholder) else {
+                let err = blaze_sys::windows::WinError::last();
+                return Err(SysError {
+                    call: "VirtualAlloc2(placeholder)",
+                    errno: err.code().cast_signed(),
+                    at: 0,
+                    len: whole,
+                });
+            };
+            // SAFETY: `len` is a nonzero multiple of `dwAllocationGranularity` strictly inside
+            // `placeholder..placeholder + whole`, splitting it into `[0..len)` and `[len..whole)`.
+            let split_ok = unsafe {
+                VirtualFreeEx(
+                    current,
+                    placeholder.as_ptr(),
+                    len,
+                    MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER,
+                )
+            };
+            if !split_ok.is_true() {
+                let err = blaze_sys::windows::WinError::last();
+                let _freed = unsafe { VirtualFreeEx(current, placeholder.as_ptr(), 0, MEM_RELEASE) };
+                return Err(SysError {
+                    call: "VirtualFreeEx(split placeholder)",
+                    errno: err.code().cast_signed(),
+                    at: 0,
+                    len,
+                });
+            }
+            // SAFETY: replaces the `[0..len)` placeholder with an RX view of `section_raw`.
+            let view = unsafe {
+                MapViewOfFile3(
+                    section_raw,
+                    current,
+                    placeholder.as_ptr(),
+                    0,
+                    len,
+                    MEM_REPLACE_PLACEHOLDER,
+                    PAGE_EXECUTE_READ,
+                    core::ptr::null_mut(),
+                    0,
+                )
+            };
+            let Some(exec_ptr) = NonNull::new(view.Value) else {
+                let err = blaze_sys::windows::WinError::last();
+                let _freed_code = unsafe { VirtualFreeEx(current, placeholder.as_ptr(), 0, MEM_RELEASE) };
+                let data_ph = unsafe { placeholder.cast::<u8>().add(len).as_ptr().cast() };
+                let _freed_data = unsafe { VirtualFreeEx(current, data_ph, 0, MEM_RELEASE) };
+                return Err(SysError {
+                    call: "MapViewOfFile3(the run view)",
+                    errno: err.code().cast_signed(),
+                    at: 0,
+                    len,
+                });
+            };
+            // SAFETY: replaces the `[len..whole)` placeholder with committed zeroed RW data.
+            let data_ph = unsafe { placeholder.cast::<u8>().add(len).as_ptr().cast() };
+            let data_mem = unsafe {
+                VirtualAlloc2(
+                    current,
+                    data_ph,
+                    data,
+                    MEM_RESERVE | MEM_COMMIT | MEM_REPLACE_PLACEHOLDER,
+                    PAGE_READWRITE,
+                    core::ptr::null_mut(),
+                    0,
+                )
+            };
+            if data_mem.is_null() {
+                let err = blaze_sys::windows::WinError::last();
+                let _unmapped = unsafe { unmap_view(exec_ptr) };
+                let _freed = unsafe { VirtualFreeEx(current, data_ph, 0, MEM_RELEASE) };
+                return Err(SysError {
+                    call: "VirtualAlloc2(the code data suffix)",
+                    errno: err.code().cast_signed(),
+                    at: len,
+                    len: data,
+                });
+            }
+            exec_ptr
+        } else {
+            let combined = map_view_with_access(
+                section_raw,
+                FILE_MAP_READ | FILE_MAP_WRITE | FILE_MAP_EXECUTE,
+                0,
+                whole,
+            )
+            .map_err(|err| SysError {
+                call: "MapViewOfFile(code and data)",
+                errno: err.code().cast_signed(),
+                at: 0,
+                len: whole,
+            })?;
+            let guard = ViewGuard(combined);
+            // SAFETY: `combined` is brand-new and unexposed; tighten `0..len` to RX and
+            // `len..whole` to RW before returning `Code`.
+            unsafe { virtual_protect(combined, len, Protect::ExecuteRead) }.map_err(|err| {
+                SysError {
+                    call: "VirtualProtect(the run view)",
+                    errno: err.code().cast_signed(),
+                    at: 0,
+                    len,
+                }
+            })?;
+            let data_ptr = unsafe { combined.cast::<u8>().add(len).cast() };
+            unsafe { virtual_protect(data_ptr, data, Protect::ReadWrite) }.map_err(|err| {
+                SysError {
+                    call: "VirtualProtect(the code data suffix)",
+                    errno: err.code().cast_signed(),
+                    at: len,
+                    len: data,
+                }
+            })?;
+            guard.into_inner()
+        };
+        let exec_guard = ViewGuard(exec_raw);
+
+        let write_raw = map_view_with_access(section_raw, FILE_MAP_READ | FILE_MAP_WRITE, 0, len)
+            .map_err(|err| SysError {
+                call: "MapViewOfFile(the write view)",
+                errno: err.code().cast_signed(),
+                at: 0,
+                len,
+            })?;
+
+        let section = section.into_inner();
+        let exec = exec_guard.into_inner().cast::<u8>();
+        let write = write_raw.cast::<u8>();
+        Ok(Code { exec, write, section, len, data })
+    }
+
+    /// Marks retired whole pages `PAGE_NOACCESS` in both views so any stray fetch or write faults.
+    pub fn decommit(&mut self, at: usize, len: usize) -> Result<(), SysError> {
+        use blaze_sys::windows::memory::{Protect, virtual_protect};
+
+        self.within("VirtualProtect(PAGE_NOACCESS)", at, len)?;
+        let pg = page()?;
+        if at % pg != 0 || len % pg != 0 {
+            return Err(SysError {
+                call: "VirtualProtect(PAGE_NOACCESS)",
+                errno: Errno::Inval.raw().into(),
+                at,
+                len,
+            });
+        }
+        if len == 0 {
+            return Ok(());
+        }
+        // SAFETY: `at + len <= self.len` (`within` checked above); no thread executes or writes
+        // retired ranges (the core's invariant). Protect the run view first.
+        let exec_at = unsafe { self.exec.add(at) }.cast();
+        unsafe { virtual_protect(exec_at, len, Protect::NoAccess) }.map_err(|err| SysError {
+            call: "VirtualProtect(retire run view)",
+            errno: err.code().cast_signed(),
+            at,
+            len,
+        })?;
+        let write_at = unsafe { self.write.add(at) }.cast();
+        unsafe { virtual_protect(write_at, len, Protect::NoAccess) }.map_err(|err| SysError {
+            call: "VirtualProtect(retire write view)",
+            errno: err.code().cast_signed(),
+            at,
+            len,
+        })?;
+        Ok(())
+    }
+}
+
 /// The calling thread's stack: its low and its high end.
 pub fn stack() -> Result<(usize, usize), SysError> {
-    #[cfg(target_os = "macos")]
-    const CALL: &str = "pthread_get_stackaddr_np";
-    #[cfg(target_os = "linux")]
-    const CALL: &str = "this_thread_stack";
-    let range = thread::this_thread_stack().map_err(|err| SysError {
-        call: CALL,
-        errno: err.raw().into(),
-        at: 0,
-        len: 0,
-    })?;
-    if range.high <= range.low {
-        return Err(SysError {
-            call: CALL,
-            errno: 0,
-            at: range.high,
-            len: 0,
-        });
+    #[cfg(target_os = "windows")]
+    {
+        let (low, high) = blaze_sys::windows::threading::current_thread_stack_limits();
+        if high <= low {
+            return Err(SysError {
+                call: "GetCurrentThreadStackLimits",
+                errno: 0,
+                at: high,
+                len: 0,
+            });
+        }
+        return Ok((low, high));
     }
-    Ok((range.low, range.high))
+    #[cfg(unix)]
+    {
+        #[cfg(target_os = "macos")]
+        const CALL: &str = "pthread_get_stackaddr_np";
+        #[cfg(target_os = "linux")]
+        const CALL: &str = "this_thread_stack";
+        let range = thread::this_thread_stack().map_err(|err| SysError {
+            call: CALL,
+            errno: err.raw().into(),
+            at: 0,
+            len: 0,
+        })?;
+        if range.high <= range.low {
+            return Err(SysError {
+                call: CALL,
+                errno: 0,
+                at: range.high,
+                len: 0,
+            });
+        }
+        Ok((range.low, range.high))
+    }
 }
 
 /// The frame pointer of the function this is inlined into: the address of its frame record
@@ -1106,6 +1417,9 @@ pub struct Data {
     len: usize,
     /// The offset the next range begins at or after.
     end: usize,
+    /// Windows commits pages inside the reservation on demand as `reserve` advances.
+    #[cfg(windows)]
+    committed: usize,
 }
 
 // SAFETY: a `Data` is the sole owner of its mapping, and nothing in it is tied to a thread.
@@ -1114,17 +1428,36 @@ unsafe impl Send for Data {}
 impl Data {
     /// Reserves `len` bytes. Nothing is committed until written.
     pub fn map(len: usize) -> Result<Data, SysError> {
-        use blaze_sys::posix::io::{MapFlags, Prot, mmap};
+        #[cfg(unix)]
+        {
+            use blaze_sys::posix::io::{MapFlags, Prot, mmap};
 
-        #[cfg(target_os = "linux")]
-        let flags = MapFlags::PRIVATE | MapFlags::ANONYMOUS | MapFlags::NO_RESERVE;
-        #[cfg(target_os = "macos")]
-        let flags = MapFlags::PRIVATE | MapFlags::ANONYMOUS;
-        let protection = Prot::READ | Prot::WRITE;
-        // SAFETY: an anonymous private mapping at no fixed address replaces nothing live.
-        let base = unsafe { mmap(None, len, protection, flags, None, 0) }
-            .map_err(|err| SysError { call: "mmap(the program's data)", errno: err.raw().into(), at: 0, len })?;
-        Ok(Data { base, len, end: 0 })
+            #[cfg(target_os = "linux")]
+            let flags = MapFlags::PRIVATE | MapFlags::ANONYMOUS | MapFlags::NO_RESERVE;
+            #[cfg(target_os = "macos")]
+            let flags = MapFlags::PRIVATE | MapFlags::ANONYMOUS;
+            let protection = Prot::READ | Prot::WRITE;
+            // SAFETY: an anonymous private mapping at no fixed address replaces nothing live.
+            let base = unsafe { mmap(None, len, protection, flags, None, 0) }
+                .map_err(|err| SysError { call: "mmap(the program's data)", errno: err.raw().into(), at: 0, len })?;
+            Ok(Data { base, len, end: 0 })
+        }
+        #[cfg(windows)]
+        {
+            use blaze_sys::windows::memory::{Allocation, Protect, virtual_alloc};
+            // SAFETY: null base reserves fresh uncommitted address space; pages commit in `reserve`.
+            let base = unsafe {
+                virtual_alloc(core::ptr::null_mut(), len, Allocation::RESERVE, Protect::NoAccess)
+            }
+            .map_err(|err| SysError {
+                call: "VirtualAlloc(the program's data)",
+                errno: err.code().cast_signed(),
+                at: 0,
+                len,
+            })?
+            .cast::<u8>();
+            Ok(Data { base, len, end: 0, committed: 0 })
+        }
     }
 
     /// The address of the mapping's first byte.
@@ -1146,6 +1479,24 @@ impl Data {
         let base = self.base.addr().get();
         let at = (base + self.end).checked_next_multiple_of(align.max(1)).ok_or(full)? - base;
         let end = at.checked_add(size.max(1)).filter(|end| *end <= self.len).ok_or(full)?;
+        #[cfg(windows)]
+        if end > self.committed {
+            use blaze_sys::windows::memory::{Allocation, Protect, virtual_alloc};
+            let pg = page()?;
+            let want = end.next_multiple_of(pg).min(self.len);
+            let commit_bytes = want - self.committed;
+            // SAFETY: `self.committed..want` lies inside this `Data`'s own reservation and was
+            // uncommitted (`PAGE_NOACCESS`), so committing it RW violates no live reference.
+            let ptr = unsafe { self.base.add(self.committed) }.as_ptr().cast();
+            unsafe { virtual_alloc(ptr, commit_bytes, Allocation::COMMIT, Protect::ReadWrite) }
+                .map_err(|err| SysError {
+                    call: "VirtualAlloc(commit program data)",
+                    errno: err.code().cast_signed(),
+                    at: self.committed,
+                    len: commit_bytes,
+                })?;
+            self.committed = want;
+        }
         self.end = end;
         Ok(base + at)
     }
@@ -1173,26 +1524,34 @@ impl Data {
     }
 }
 
+#[cfg(unix)]
 use blaze_sys::posix::thread as os_pthread;
 
 /// One value handed from a thread to another that waits for it, with nothing of the Rust
-/// runtime under it: a pthread mutex and condition variable.
+/// runtime under it: a pthread mutex and condition variable on Unix, or `SRWLOCK` +
+/// `CONDITION_VARIABLE` on Windows.
 ///
 /// Why not a channel or `std::sync`: a program thread waits here (a stub's wait for its
 /// code) and says things to the control thread at any point of its life, its end included,
 /// where the launcher's own thread-locals for that thread may be gone. A channel finds a
 /// waiting receiver through the sender's thread id, which lives in a thread-local, and
 /// `std::thread::current()` panics once that is destroyed (found on Linux: a function
-/// first called while a thread was ending aborted the program). pthread's primitives need
+/// first called while a thread was ending aborted the program). OS primitives need
 /// no thread-local.
 pub struct Handoff<T> {
+    #[cfg(unix)]
     lock: core::cell::UnsafeCell<os_pthread::pthread_mutex_t>,
+    #[cfg(unix)]
     cond: core::cell::UnsafeCell<os_pthread::pthread_cond_t>,
+    #[cfg(windows)]
+    lock: core::cell::UnsafeCell<blaze_sys::windows::threading::SRWLOCK>,
+    #[cfg(windows)]
+    cond: core::cell::UnsafeCell<blaze_sys::windows::threading::CONDITION_VARIABLE>,
     /// Read and written only with `lock` held.
     value: core::cell::UnsafeCell<Option<T>>,
 }
 
-// SAFETY: `value` is touched only under the pthread mutex, which makes a `Handoff<T>` a
+// SAFETY: `value` is touched only under the OS mutex/SRWLOCK, which makes a `Handoff<T>` a
 // lock around an `Option<T>`: shared between threads when `T` may be sent between them.
 unsafe impl<T: Send> Send for Handoff<T> {}
 // SAFETY: as above.
@@ -1211,36 +1570,62 @@ impl<T> HandoffGuard<'_, T> {
     }
 
     fn wait(&mut self) {
+        #[cfg(unix)]
         // SAFETY: the mutex is held by this guard and both `cond` and `lock` are statically
         // initialized at fixed addresses (`Handoff::new`'s contract); `pthread_cond_wait`
         // releases the mutex while sleeping and returns with it held.
         unsafe { os_pthread::pthread_cond_wait(self.handoff.cond.get(), self.handoff.lock.get()) };
+        #[cfg(windows)]
+        // SAFETY: `lock` is held exclusively by this guard and both `cond` and `lock` live at
+        // fixed addresses; `SleepConditionVariableSRW` releases and re-acquires `lock`.
+        let _slept = unsafe {
+            blaze_sys::windows::threading::SleepConditionVariableSRW(
+                self.handoff.cond.get(),
+                self.handoff.lock.get(),
+                blaze_sys::windows::threading::INFINITE,
+                0,
+            )
+        };
     }
 }
 
 impl<T> Drop for HandoffGuard<'_, T> {
     fn drop(&mut self) {
+        #[cfg(unix)]
         // SAFETY: held by this thread, acquired in `Handoff::lock`.
         unsafe { os_pthread::pthread_mutex_unlock(self.handoff.lock.get()) };
+        #[cfg(windows)]
+        // SAFETY: held exclusively by this thread, acquired in `Handoff::lock`.
+        unsafe { blaze_sys::windows::threading::ReleaseSRWLockExclusive(self.handoff.lock.get()) };
     }
 }
 
 impl<T> Handoff<T> {
-    /// Empty. A `Handoff` must not be moved once a thread uses it (pthread's objects are
+    /// Empty. A `Handoff` must not be moved once a thread uses it (the OS primitives are
     /// tied to their address): every user keeps it behind an `Arc` or in a value that stays.
     pub const fn new() -> Handoff<T> {
         Handoff {
+            #[cfg(unix)]
             lock: core::cell::UnsafeCell::new(os_pthread::PTHREAD_MUTEX_INITIALIZER),
+            #[cfg(unix)]
             cond: core::cell::UnsafeCell::new(os_pthread::PTHREAD_COND_INITIALIZER),
+            #[cfg(windows)]
+            lock: core::cell::UnsafeCell::new(blaze_sys::windows::threading::SRWLOCK_INIT),
+            #[cfg(windows)]
+            cond: core::cell::UnsafeCell::new(blaze_sys::windows::threading::CONDITION_VARIABLE_INIT),
             value: core::cell::UnsafeCell::new(None),
         }
     }
 
-    /// Acquires the pthread mutex and returns an RAII guard that unlocks on drop.
+    /// Acquires the lock and returns an RAII guard that unlocks on drop.
     fn lock(&self) -> HandoffGuard<'_, T> {
+        #[cfg(unix)]
         // SAFETY: the mutex was statically initialized and is at a fixed address (`new`'s
         // contract); locking it is sound from any thread.
         unsafe { os_pthread::pthread_mutex_lock(self.lock.get()) };
+        #[cfg(windows)]
+        // SAFETY: `SRWLOCK_INIT` is statically initialized at a fixed address.
+        unsafe { blaze_sys::windows::threading::AcquireSRWLockExclusive(self.lock.get()) };
         HandoffGuard { handoff: self }
     }
 
@@ -1250,8 +1635,12 @@ impl<T> Handoff<T> {
             let mut guard = self.lock();
             *guard.value_mut() = Some(value);
         }
+        #[cfg(unix)]
         // SAFETY: a statically initialized condition variable at a fixed address.
         unsafe { os_pthread::pthread_cond_signal(self.cond.get()) };
+        #[cfg(windows)]
+        // SAFETY: a statically initialized Windows `CONDITION_VARIABLE` at a fixed address.
+        unsafe { blaze_sys::windows::threading::WakeConditionVariable(self.cond.get()) };
     }
 
     /// Waits for a value and takes it. The wait has no clock: it ends when another thread
