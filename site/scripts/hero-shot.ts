@@ -39,7 +39,11 @@
  * drifts as the page's does, k times as fast, and `viewMoved` says how far the picture as a whole (the cabinets, which
  * stand still) moved between frames: worst must be 1 pixel or less, a glide. With --drift, --pan also sends the pointer
  * to one corner, then the far one, then away, and --resize makes the canvas smaller halfway. --art n sets the art pixel's side in
- * picture pixels (3 on a desk screen at 2x; the default follows --size).
+ * picture pixels (3 on a desk screen at 2x; the default follows --size). --zoom u,v,k with --follow fox|robot or --at x,y,z
+ * holds a closer look (placed at `from`) for the whole burst, and the parts are then `all` and `middle`; --strip k also
+ * writes the first k frames as `<out>-strip-00.png` on: the ink on a walker, frame by frame. --ink draws each frame
+ * again without its lines (Engine.inkOff) and adds `inkMean` (ink pixels per thousand) and `inkFlickerMean`/`Worst`
+ * (of the ink, per thousand, what went on-off-on over three frames where the picture without ink held still).
  * Needs Google Chrome (headless, WebGPU on Metal). Prints a JSON line per file.
  */
 import { mkdir } from 'node:fs/promises';
@@ -137,7 +141,9 @@ try {
 		const phone = has('phone');
 		const [width, height] = arg('size') ? sizeOf(phone) : phone ? [600, 750] : [1200, 675];
 		// Parts of the wide frame, as left, top, right, bottom shares: what should sway slowly or hold still.
-		const PARTS: Record<string, [number, number, number, number]> = {
+		// With --zoom (and --follow or --at) the closer look is held still: then the parts are the whole and its middle.
+		const burstZoom = arg('zoom')?.split(',').map(Number) as [number, number, number] | undefined;
+		const PARTS: Record<string, [number, number, number, number]> = burstZoom ? { all: [0, 0, 1, 1], middle: [0.3, 0.2, 0.7, 0.8] } : {
 			all: [0, 0, 1, 1],
 			crowns: [0.62, 0.02, 1, 0.78],
 			backwood: [0, 0, 0.28, 0.3],
@@ -150,20 +156,23 @@ try {
 			async ([o]) => {
 				const m = await import('/hero.js' as string);
 				const canvas = document.getElementById('c') as HTMLCanvasElement;
-				const parts = await m.burst(canvas, o);
-				if (typeof parts === 'string') return { err: parts as string };
-				return { parts, png: canvas.toDataURL('image/png').split(',')[1] };
+				const got = await m.burst(canvas, o);
+				if (typeof got === 'string') return { err: got as string };
+				return { parts: { ...got.parts, ...(got.shift ? { shift: got.shift } : {}) }, frames: got.frames as string[], png: canvas.toDataURL('image/png').split(',')[1] };
 			},
-			[{ phone, width, height, from, n: Math.round(seconds * fps) + 1, fps, parts: PARTS, weather, ...(arg('art') ? { art: Number(arg('art')) } : {}), ...(arg('drift') ? { drift: Number(arg('drift')), still: [0.375, 0.37, 0.465, 0.6] as [number, number, number, number], pan: process.argv.includes('--pan'), resize: process.argv.includes('--resize') } : {}) }] as const,
+			[{ phone, width, height, from, n: Math.round(seconds * fps) + 1, fps, parts: PARTS, weather, zoom: burstZoom, follow, at: lookAt, keep: Number(arg('strip') ?? 0), ink: has('ink'), ...(arg('art') ? { art: Number(arg('art')) } : {}), ...(arg('drift') ? { drift: Number(arg('drift')), still: [0.375, 0.37, 0.465, 0.6] as [number, number, number, number], pan: process.argv.includes('--pan'), resize: process.argv.includes('--resize') } : {}) }] as const,
 		);
 		await ctx.close();
 		if ('err' in res) throw new Error(`burst: ${res.err}; ${errors.join('; ')}`);
 		const out = arg('out');
 		if (out) await Bun.write(path.resolve(out), Buffer.from(res.png, 'base64'));
+		// --strip k: the first k frames, `<out>-strip-00.png` on.
+		if (out)
+			for (const [i, f] of res.frames.entries()) await Bun.write(path.resolve(`${out.slice(0, -path.extname(out).length)}-strip-${String(i).padStart(2, '0')}.png`), Buffer.from(f.split(',')[1], 'base64'));
 		const sum = (xs: number[]) => xs.reduce((a, b) => a + b, 0);
 		const r2 = (x: number) => Math.round(x * 100) / 100;
 		const rows: Record<string, unknown> = {};
-		const { shift, ...parts } = res.parts as Record<string, { changed: number[]; flips: number[]; lum: number[] }> & { shift?: { moved: [number, number][]; resizedAt?: number } };
+		const { shift, ...parts } = res.parts as Record<string, { changed: number[]; flips: number[]; lum: number[]; ink?: number[]; inkFlicker?: number[] }> & { shift?: { moved: [number, number][]; resizedAt?: number } };
 		if (shift) {
 			// How far the cabinets (which stand still in the world) moved from each frame to the next, in pixels.
 			const tally: Record<string, number> = {};
@@ -184,6 +193,8 @@ try {
 				lumNet: r2(p.lum[p.lum.length - 1] - p.lum[0]),
 				lumPath: r2(sum(d.map(Math.abs))),
 				lumWorstStep: r2(Math.max(...d.map(Math.abs))),
+				// --ink: how much of the part is ink, and of the ink, per thousand, what flickered where nothing moved
+				...(p.ink && p.inkFlicker ? { inkMean: r2(sum(p.ink) / p.ink.length), inkFlickerMean: r2(sum(p.inkFlicker) / p.inkFlicker.length), inkFlickerWorst: Math.max(...p.inkFlicker) } : {}),
 				...(has('series') ? { changed: p.changed, flips: p.flips, lum: p.lum } : {}),
 			};
 		}

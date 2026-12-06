@@ -9,7 +9,7 @@
  */
 import { type Rng, type V3, TAU, add, chain, clamp, fbm2, hex, lerp, lerp3, mulS, noise2, norm, rng, rotX, rotY, rotZ, smooth, spline, sub, translate } from './math';
 import { SUN } from './engine';
-import { MAT, type Mesh } from './mesh';
+import { MAT, type Mesh, WHO } from './mesh';
 
 export const BONE = {
 	robotBody: 1, robotHead: 2, robotArmL: 3, robotArmR: 4, robotKey: 5,
@@ -462,26 +462,29 @@ function machine(mb: Mesh, r: Rng) {
 		mb.box([x, (fy0 + fy1) / 2, fz1 + 0.012], [0.1, fy1 - fy0, 0.03], { col: C.ironDark, mat: MAT.iron, param: 140, thin: true });
 		rivets(mb, [x, fy0 + 0.2, fz1 + 0.035], [x, fy1 - 0.2, fz1 + 0.035], 12);
 	}
-	// The door: a thick ring of bolts round dark glass, a hinge, a wheel handle.
-	facing(mb, DOOR, () => {
-		mb.lathe([[0.78, 0], [0.78, 0.1], [0.66, 0.16], [0.56, 0.12], [0.56, 0]], 24, { col: C.ironDark, mat: MAT.iron, param: 60 });
-		mb.lathe([[0, 0.05], [PLACES.doorGlass[2], 0.05]], 24, { col: C.glass, mat: MAT.glow, param: 0, noline: true, caps: false });
-		for (let i = 0; i < 12; i++) {
-			const a = (i / 12) * TAU;
-			mb.box([Math.cos(a) * 0.7, 0.13, Math.sin(a) * 0.7], [0.07, 0.06, 0.07], { col: C.brass, noline: true });
-		}
-	});
-	mb.box([DOOR[0] - 0.84, DOOR[1], DOOR[2] + 0.08], [0.16, 0.5, 0.12], { col: C.ironDark });
-	facing(mb, [DOOR[0] + 0.86, DOOR[1], DOOR[2] + 0.1], () => {
-		mb.lathe([[0.15, 0], [0.15, 0.04], [0.11, 0.04], [0.11, 0]], 10, { col: C.red });
-		mb.rod([0, 0, 0], [0, 0.1, 0], 0.03, 0.03, 6, { col: C.ironDark });
+	// The door: a thick ring of bolts round dark glass, a hinge, a wheel handle (what the pointer presses: WHO.firebox).
+	mb.with({ who: WHO.firebox }, () => {
+		facing(mb, DOOR, () => {
+			mb.lathe([[0.78, 0], [0.78, 0.1], [0.66, 0.16], [0.56, 0.12], [0.56, 0]], 24, { col: C.ironDark, mat: MAT.iron, param: 60 });
+			mb.lathe([[0, 0.05], [PLACES.doorGlass[2], 0.05]], 24, { col: C.glass, mat: MAT.glow, param: 0, noline: true, caps: false });
+			for (let i = 0; i < 12; i++) {
+				const a = (i / 12) * TAU;
+				mb.box([Math.cos(a) * 0.7, 0.13, Math.sin(a) * 0.7], [0.07, 0.06, 0.07], { col: C.brass, noline: true });
+			}
+		});
+		mb.box([DOOR[0] - 0.84, DOOR[1], DOOR[2] + 0.08], [0.16, 0.5, 0.12], { col: C.ironDark });
+		facing(mb, [DOOR[0] + 0.86, DOOR[1], DOOR[2] + 0.1], () => {
+			mb.lathe([[0.15, 0], [0.15, 0.04], [0.11, 0.04], [0.11, 0]], 10, { col: C.red });
+			mb.rod([0, 0, 0], [0, 0.1, 0], 0.03, 0.03, 6, { col: C.ironDark });
+		});
 	});
 	// The ash grate under it: bars with the embers behind.
 	mb.box([DOOR[0], 0.75, fz1 + 0.01], [1.1, 0.34, 0.04], { col: hex('#2f1e22'), mat: MAT.glow, param: 1, noline: true });
 	for (let i = 0; i < 9; i++) mb.box([DOOR[0] - 0.5 + i * 0.125, 0.75, fz1 + 0.05], [0.045, 0.38, 0.05], { col: C.ironDark, thin: true });
 	mb.box([DOOR[0], 0.54, fz1 + 0.12], [1.3, 0.06, 0.26], { col: C.ironDark });
 	// Gauges: cream dials in brass, each needle on its own bone.
-	PLACES.needles.forEach((g, i) => {
+	// (The day dial is one thing to point at: WHO.dial, its brass, face and needle.)
+	PLACES.needles.forEach((g, i) => mb.with({ who: i === DAY_DIAL ? WHO.dial : 0 }, () => {
 		facing(mb, g, () => {
 			mb.lathe([[0.22, -0.04], [0.22, 0.05], [0.17, 0.07], [0.17, 0.03]], 14, { col: C.brass });
 			mb.lathe([[0, 0.03], [0.17, 0.03]], 14, { col: C.cream, mat: MAT.glass, param: GLASS.gauge, noline: true, caps: false });
@@ -512,7 +515,7 @@ function machine(mb: Mesh, r: Rng) {
 			mb.with({ bone: [BONE.needleA, BONE.needleB, BONE.needleC][i] }, () => mb.box([g[0], g[1] + 0.07, g[2] + 0.045], [0.022, 0.15, 0.012], { col: C.red, noline: true }));
 			mb.box([g[0], g[1], g[2] + 0.05], [0.04, 0.04, 0.02], { col: C.sumi, noline: true });
 		});
-	});
+	}));
 	// The stack: rings, a flared lip, rungs up its front.
 	mb.at(translate(STACK[0], STACK[1], STACK[2]), () => {
 		mb.lathe([[0.78, 0], [0.78, 0.14], [0.56, 0.26], [0.5, 1.2], [0.47, 1.72], [0.56, 1.77], [0.62, 1.92], [0.5, 1.95]], 16, { ...iron, param: 150 });
@@ -711,22 +714,25 @@ function terminal(mb: Mesh, r: Rng) {
 	mb.at(chain(translate(DESK[0], 0, DESK[2]), rotY(DESK_YAW)), () => {
 		const x = 0;
 		const z = 0;
-		mb.group(() => {
-			mb.box([x, top + 0.06, z - 0.12], [0.6, 0.12, 0.5], { col: C.beigeDark });
-			mb.box([x, top + 0.4, z - 0.14], [0.7, 0.58, 0.48], { col: C.beige, top: [0.94, 0.8] });
-		});
-		mb.box([x, top + 0.4, z + 0.085], [0.72, 0.6, 0.04], { col: C.beigePale });
-		mb.box([x - 0.03, top + 0.43, z + 0.105], [0.56, 0.46, 0.012], { col: C.sumi, noline: true });
-		const s: V3 = [x - 0.03, top + 0.43, z + 0.113];
-		mb.with({ mat: MAT.screen, noline: true, col: C.sumi }, () => mb.quad([s[0] - 0.25, s[1] - 0.2, s[2]], [s[0] + 0.25, s[1] - 0.2, s[2]], [s[0] + 0.25, s[1] + 0.2, s[2]], [s[0] - 0.25, s[1] + 0.2, s[2]], [0, 1, 1, 1, 1, 0, 0, 0]));
-		mb.box([x + 0.3, top + 0.2, z + 0.107], [0.05, 0.05, 0.012], { col: C.verm, noline: true });
-		mb.box([x + 0.3, top + 0.3, z + 0.107], [0.05, 0.02, 0.012], { col: C.sumi, noline: true });
-		for (let k = 0; k < 5; k++) mb.box([x, top + 0.72, z - 0.3 + k * 0.08], [0.5, 0.012, 0.04], { col: C.beigeDark, noline: true });
-		// The keyboard, squarely before the screen: a wedge with rows of keys, its lead into the terminal's front.
-		mb.at(translate(0, top, 0.33), () => {
-			mb.box([0, 0.035, 0], [0.62, 0.07, 0.24], { col: C.beigePale, top: [1, 0.9] });
-			for (let row = 0; row < 3; row++) for (let k = 0; k < 9; k++) mb.box([-0.26 + k * 0.065, 0.08, -0.07 + row * 0.065], [0.048, 0.03, 0.048], { col: row === 2 && k > 6 ? C.verm : C.cream, noline: true });
-			mb.tube([[-0.2, 0.04, -0.12], [-0.25, 0.016, -0.155], [-0.2, 0.05, -0.2]], 0.014, 4, { col: C.sumi, noline: true });
+		// (The box, its screen and the keyboard are what the pointer presses: WHO.terminal; not the mug or the cards.)
+		mb.with({ who: WHO.terminal }, () => {
+			mb.group(() => {
+				mb.box([x, top + 0.06, z - 0.12], [0.6, 0.12, 0.5], { col: C.beigeDark });
+				mb.box([x, top + 0.4, z - 0.14], [0.7, 0.58, 0.48], { col: C.beige, top: [0.94, 0.8] });
+			});
+			mb.box([x, top + 0.4, z + 0.085], [0.72, 0.6, 0.04], { col: C.beigePale });
+			mb.box([x - 0.03, top + 0.43, z + 0.105], [0.56, 0.46, 0.012], { col: C.sumi, noline: true });
+			const s: V3 = [x - 0.03, top + 0.43, z + 0.113];
+			mb.with({ mat: MAT.screen, noline: true, col: C.sumi }, () => mb.quad([s[0] - 0.25, s[1] - 0.2, s[2]], [s[0] + 0.25, s[1] - 0.2, s[2]], [s[0] + 0.25, s[1] + 0.2, s[2]], [s[0] - 0.25, s[1] + 0.2, s[2]], [0, 1, 1, 1, 1, 0, 0, 0]));
+			mb.box([x + 0.3, top + 0.2, z + 0.107], [0.05, 0.05, 0.012], { col: C.verm, noline: true });
+			mb.box([x + 0.3, top + 0.3, z + 0.107], [0.05, 0.02, 0.012], { col: C.sumi, noline: true });
+			for (let k = 0; k < 5; k++) mb.box([x, top + 0.72, z - 0.3 + k * 0.08], [0.5, 0.012, 0.04], { col: C.beigeDark, noline: true });
+			// The keyboard, squarely before the screen: a wedge with rows of keys, its lead into the terminal's front.
+			mb.at(translate(0, top, 0.33), () => {
+				mb.box([0, 0.035, 0], [0.62, 0.07, 0.24], { col: C.beigePale, top: [1, 0.9] });
+				for (let row = 0; row < 3; row++) for (let k = 0; k < 9; k++) mb.box([-0.26 + k * 0.065, 0.08, -0.07 + row * 0.065], [0.048, 0.03, 0.048], { col: row === 2 && k > 6 ? C.verm : C.cream, noline: true });
+				mb.tube([[-0.2, 0.04, -0.12], [-0.25, 0.016, -0.155], [-0.2, 0.05, -0.2]], 0.014, 4, { col: C.sumi, noline: true });
+			});
 		});
 		// A mug at the left hand, and a stack of punched cards at the right.
 		mb.at(translate(x - 0.47, top, z + 0.24), () => mb.lathe([[0.05, 0], [0.055, 0.11], [0.045, 0.11], [0.045, 0.02]], 8, { col: C.verm, thin: true }));

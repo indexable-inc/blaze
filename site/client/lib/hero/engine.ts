@@ -105,6 +105,17 @@ const MAX_LIGHTS = 12;
 const SHADOW_SIZE = 2048;
 const MAX_DYN_CARDS = 64;
 const DEPTH_RANGE = 40;
+/** The scene's second target: view-space normal xy, a spare, and the outline id plus 256 times the WHO (SCENE `markOf`). */
+const MARK_FORMAT: GPUTextureFormat = 'rgba16float';
+/** A pick reads this many art pixels a side round the pointer. */
+const PICK = 5;
+/** A half float's value (the mark target's channels, read back). */
+function half(b: number): number {
+	const e = (b >> 10) & 31;
+	const f = b & 1023;
+	const v = e === 0 ? f * 2 ** -24 : e === 31 ? Infinity : (1 + f / 1024) * 2 ** (e - 15);
+	return b & 0x8000 ? -v : v;
+}
 
 /** To the sun: low, from the front left, so the faces toward the left of the picture are in gold. */
 /** Where the sun stands in the afternoon: what the wood's unseen crowns and the leaves' baked shading are laid out for. */
@@ -144,6 +155,12 @@ export class Engine {
 	private mark: GPUTexture | null = null;
 	private depth: GPUTexture | null = null;
 	private comp: GPUTexture | null = null;
+	/** The thing under the pointer drawn alone (r8: 1 where any of it is), for its outline: SCENE `selV`. */
+	private sel: GPUTexture | null = null;
+	/** A pick asked for (`pick`): the canvas pixel, and who waits for the answer. One buffer, one read at a time. */
+	private pickAsk: { x: number; y: number; wait: ((who: number) => void)[] } | null = null;
+	private pickBuf: GPUBuffer | null = null;
+	private picking = false;
 	private g0: GPUBindGroup;
 	/** The air round the solids (flow.ts): the flow (A), what is solid (B), and the lee for the wind now (C). */
 	private air: Air;
@@ -287,16 +304,18 @@ export class Engine {
 	private targets(w: number, h: number) {
 		if (w === this.iw && h === this.ih) return;
 		const d = this.device;
-		for (const t of [this.col, this.mark, this.depth, this.comp, this.mirCol, this.mirMark, this.mirDepth]) t?.destroy();
+		for (const t of [this.col, this.mark, this.depth, this.comp, this.sel, this.mirCol, this.mirMark, this.mirDepth]) t?.destroy();
 		const T = GPUTextureUsage;
-		const mk = (format: GPUTextureFormat) => d.createTexture({ size: [w, h], format, usage: T.RENDER_ATTACHMENT | T.TEXTURE_BINDING });
+		const mk = (format: GPUTextureFormat) => d.createTexture({ size: [w, h], format, usage: T.RENDER_ATTACHMENT | T.TEXTURE_BINDING | T.COPY_SRC });
 		this.col = mk('rgba8unorm');
-		this.mark = mk('rgba8unorm');
+		// (rgba16float: its w is the outline id plus 256 times the WHO, whole numbers: SCENE `markOf`.)
+		this.mark = mk(MARK_FORMAT);
 		this.depth = mk('depth32float');
 		this.comp = mk('rgba8unorm');
+		this.sel = mk('r8unorm');
 		// The mirror image: the same size, so a pixel of it is a pixel of the water.
 		this.mirCol = mk('rgba8unorm');
-		this.mirMark = mk('rgba8unorm');
+		this.mirMark = mk(MARK_FORMAT);
 		this.mirDepth = mk('depth32float');
 		this.iw = w;
 		this.ih = h;
@@ -307,6 +326,7 @@ export class Engine {
 				{ binding: 1, resource: this.mark.createView() },
 				{ binding: 2, resource: this.depth.createView() },
 				{ binding: 3, resource: this.mirCol.createView() },
+				{ binding: 4, resource: this.sel.createView() },
 			],
 		});
 		this.gPresent = d.createBindGroup({
@@ -373,10 +393,8 @@ export class Engine {
 		u.set([this.hdr === 'on' ? HDR_PEAK - 1 : 0, this.hdr === 'map' ? 1 : this.hdr === 'sim' ? 2 : 0, HDR_PEAK, near], U.hdr);
 		u.set([f.scroll, f.typed, (2 * this.model.radius) / SHADOW_SIZE, 0.5], U.misc);
 		u.set([view.shadow[0], env.shafts, view.shadow[1], view.shadow[2]], U.shade);
-		const h = env.hover;
-		u.set(h ? [...h.at, 1] : [0, 0, 0, 0], U.hover);
-		u.set(h ? [...h.half, 0] : [0, 0, 0, 0], U.hoverR);
-		u[U.hoverR + 3] = w.petals;
+		u.set([env.hover, this.plantSel ? 1 : 0, this.inkOff ? 1 : 0, 0], U.hover);
+		u.set([0, 0, 0, w.petals], U.hoverR);
 		u.set([...this.model.fire, 0], U.fire);
 		if (this.model.roof) u.set(this.model.roof, U.roof);
 		for (let i = 0; i < 16; i++) u[U.lit + i] = f.lit[i] ?? 0;
@@ -514,6 +532,30 @@ export class Engine {
 			}
 			pass.end();
 		}
+		if (env.hover > 0) {
+			// The thing under the pointer alone, whole: compose draws its outline round this (SCENE `selV`).
+			const pass = enc.beginRenderPass({ colorAttachments: [{ view: this.sel!.createView(), clearValue: [0, 0, 0, 0], loadOp: 'clear', storeOp: 'store' }] });
+			pass.setPipeline(p.sel);
+			pass.setBindGroup(0, this.g0);
+			pass.setVertexBuffer(0, this.vBuf);
+			pass.setIndexBuffer(this.iBuf, 'uint32');
+			pass.drawIndexed(m.indices.length);
+			pass.end();
+		}
+		const ask = this.picking ? null : this.pickAsk;
+		if (ask) {
+			// What is under a canvas pixel, read from this frame's mark target: the 5 x 5 art pixels round it.
+			const [side, sx, sy] = view.shadow;
+			const cx = Math.floor((ask.x + sx) / side);
+			const cy = Math.floor((ask.y + sy) / side);
+			const ox = Math.min(Math.max(0, cx - 2), Math.max(0, iw - PICK));
+			const oy = Math.min(Math.max(0, cy - 2), Math.max(0, ih - PICK));
+			this.pickBuf ??= d.createBuffer({ size: 256 * PICK, usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST });
+			enc.copyTextureToBuffer({ texture: this.mark!, origin: [ox, oy] }, { buffer: this.pickBuf, bytesPerRow: 256 }, [Math.min(PICK, iw), Math.min(PICK, ih)]);
+			this.pickAsk = null;
+			this.picking = true;
+			this.pickAt = { ox, oy, cx, cy, wait: ask.wait };
+		}
 		{
 			const pass = enc.beginRenderPass({ colorAttachments: [{ view: this.comp!.createView(), clearValue: [0, 0, 0, 0], loadOp: 'clear', storeOp: 'store' }] });
 			pass.setPipeline(p.compose);
@@ -538,6 +580,7 @@ export class Engine {
 			enc.copyBufferToBuffer(this.queryBuf!, 0, this.queryRead!, 0, 16);
 		}
 		d.queue.submit([enc.finish()]);
+		if (this.pickAt) this.readPick();
 		if (timed) {
 			this.reading = true;
 			const rb = this.queryRead!;
@@ -626,6 +669,89 @@ export class Engine {
 		return got;
 	}
 
+	/** Draw the selection line off the thing (compose reads the selection two art pixels over): the plant of scripts/hero-select-check.ts, which must fail. */
+	plantSel = false;
+	/** Draw without the ink lines and crease lights (hero-shot --burst --ink draws each frame both ways). */
+	inkOff = false;
+	private pickAt: { ox: number; oy: number; cx: number; cy: number; wait: ((who: number) => void)[] } | null = null;
+	/**
+	 * What is drawn at a pixel of the canvas (device pixels from its top left): its WHO (mesh.ts), 0 for nothing.
+	 * Read from the next frame drawn, from the same mark target the outline is drawn from, so what the pointer is over
+	 * is what gets outlined. The pixel itself, or else the nearest thing within two art pixels of it (a fox's ear,
+	 * a needle, is hard to hit exactly). A newer ask before the frame replaces the older; both get its answer.
+	 */
+	pick(x: number, y: number): Promise<number> {
+		return new Promise((done) => {
+			const wait = this.pickAsk?.wait ?? [];
+			wait.push(done);
+			this.pickAsk = { x, y, wait };
+		});
+	}
+	private readPick() {
+		const at = this.pickAt!;
+		this.pickAt = null;
+		const buf = this.pickBuf!;
+		const finish = (who: number) => {
+			this.picking = false;
+			for (const w of at.wait) w(who);
+		};
+		buf.mapAsync(GPUMapMode.READ).then(
+			() => {
+				const h = new Uint16Array(buf.getMappedRange().slice(0));
+				buf.unmap();
+				let best = 0;
+				let bd = Infinity;
+				for (let j = 0; j < PICK; j++) {
+					for (let i = 0; i < PICK; i++) {
+						const who = Math.floor(half(h[j * 128 + i * 4 + 3]) / 256);
+						const dd = (at.ox + i - at.cx) ** 2 + (at.oy + j - at.cy) ** 2;
+						if (who > 0 && dd <= 4.5 && dd < bd) {
+							bd = dd;
+							best = who;
+						}
+					}
+				}
+				finish(best);
+			},
+			() => finish(0),
+		);
+	}
+	/**
+	 * The last frame's internal targets, for the checks (scripts/hero-select-check.ts): the composed picture (rgba8),
+	 * each pixel's WHO (from the mark target) and the selection pass's mask (1 where the thing under the pointer is,
+	 * whole; drawn only while something is).
+	 */
+	async readTargets(): Promise<{ w: number; h: number; comp: Uint8Array; who: Uint8Array; sel: Uint8Array }> {
+		const d = this.device;
+		const w = this.iw;
+		const h = this.ih;
+		const row = (bpp: number) => Math.ceil((w * bpp) / 256) * 256;
+		const take = async (tex: GPUTexture, bpp: number) => {
+			const buf = d.createBuffer({ size: row(bpp) * h, usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST });
+			const enc = d.createCommandEncoder();
+			enc.copyTextureToBuffer({ texture: tex }, { buffer: buf, bytesPerRow: row(bpp) }, [w, h]);
+			d.queue.submit([enc.finish()]);
+			await buf.mapAsync(GPUMapMode.READ);
+			const got = new Uint8Array(buf.getMappedRange().slice(0));
+			buf.unmap();
+			buf.destroy();
+			return got;
+		};
+		const [c, m, s] = await Promise.all([take(this.comp!, 4), take(this.mark!, 8), take(this.sel!, 1)]);
+		const comp = new Uint8Array(w * h * 4);
+		const who = new Uint8Array(w * h);
+		const sel = new Uint8Array(w * h);
+		const m16 = new Uint16Array(m.buffer);
+		for (let y = 0; y < h; y++) {
+			comp.set(c.subarray(y * row(4), y * row(4) + w * 4), y * w * 4);
+			for (let x = 0; x < w; x++) {
+				who[y * w + x] = Math.floor(half(m16[(y * row(8)) / 2 + x * 4 + 3]) / 256);
+				sel[y * w + x] = s[y * row(1) + x] > 127 ? 1 : 0;
+			}
+		}
+		return { w, h, comp, who, sel };
+	}
+
 	/** The model drawn (the checks read its cards). */
 	modelOf(): Model {
 		return this.model;
@@ -638,7 +764,8 @@ export class Engine {
 
 	destroy() {
 		this.lost = true;
-		for (const t of [this.col, this.mark, this.depth, this.comp, this.shadowTex, this.atlasTex]) t?.destroy();
+		for (const t of [this.col, this.mark, this.depth, this.comp, this.sel, this.shadowTex, this.atlasTex]) t?.destroy();
+		this.pickBuf?.destroy();
 		this.device.destroy();
 	}
 }
@@ -672,6 +799,7 @@ async function pipelines(d: GPUDevice, format: GPUTextureFormat) {
 			{ binding: 1, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: 'float' } },
 			{ binding: 2, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: 'depth' } },
 			{ binding: 3, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: 'float' } },
+			{ binding: 4, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: 'float' } },
 		],
 	});
 	const lPresent = d.createBindGroupLayout({
@@ -712,9 +840,9 @@ async function pipelines(d: GPUDevice, format: GPUTextureFormat) {
 	const sceneLayout = d.createPipelineLayout({ bindGroupLayouts: [l0, lScene] });
 	const depthShadow: GPUDepthStencilState = { format: 'depth32float', depthWriteEnabled: true, depthCompare: 'less', depthBias: 2, depthBiasSlopeScale: 2 };
 	const depthScene: GPUDepthStencilState = { format: 'depth32float', depthWriteEnabled: true, depthCompare: 'less' };
-	const targets: GPUColorTargetState[] = [{ format: 'rgba8unorm' }, { format: 'rgba8unorm' }];
+	const targets: GPUColorTargetState[] = [{ format: 'rgba8unorm' }, { format: MARK_FORMAT }];
 	const make = (desc: GPURenderPipelineDescriptor) => d.createRenderPipelineAsync(desc);
-	const [shadowSolid, shadowPlant, solid, plant, card, composeP, presentP] = await Promise.all([
+	const [shadowSolid, shadowPlant, solid, plant, card, composeP, presentP, sel] = await Promise.all([
 		make({ layout: shadowLayout, vertex: { module: shadow, entryPoint: 'solid', buffers: [solidBuf] }, primitive: { cullMode: 'none' }, depthStencil: depthShadow }),
 		make({ layout: shadowLayout, vertex: { module: shadow, entryPoint: 'plantV', buffers: plantBufs }, primitive: { cullMode: 'none' }, depthStencil: depthShadow }),
 		make({
@@ -748,6 +876,12 @@ async function pipelines(d: GPUDevice, format: GPUTextureFormat) {
 			vertex: { module: present, entryPoint: 'fullV' },
 			fragment: { module: present, entryPoint: 'presentF', targets: [{ format }] },
 		}),
+		make({
+			layout: shadowLayout,
+			vertex: { module: scene, entryPoint: 'selV', buffers: [solidBuf] },
+			fragment: { module: scene, entryPoint: 'selF', targets: [{ format: 'r8unorm' }] },
+			primitive: { cullMode: 'none' },
+		}),
 	]);
-	return { l0, lScene, lCompose, lPresent, shadowSolid, shadowPlant, solid, plant, card, compose: composeP, present: presentP };
+	return { l0, lScene, lCompose, lPresent, shadowSolid, shadowPlant, solid, plant, card, compose: composeP, present: presentP, sel };
 }

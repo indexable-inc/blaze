@@ -39,8 +39,8 @@ export type Env = {
 	shafts: number;
 	/** How dark the hour is, 0 by day to 1 in the dark (`hour`). */
 	night: number;
-	/** The thing under the pointer, to be drawn round: its middle and its half-sizes along x, y and z. */
-	hover: { at: V3; half: V3 } | null;
+	/** The thing under the pointer, to be drawn round: its WHO (mesh.ts), 0 for nothing. */
+	hover: number;
 	/** The weather this light was worked out under. */
 	weather: Weather;
 	/**
@@ -309,7 +309,7 @@ export function envAt(time: number, w: Weather = CLEAR): Env {
 		down: [sky.down[0] * bounce * (1 - 0.1 * w.cloud) * (1 - 0.6 * gl) * dazed + lit * 0.2, sky.down[1] * bounce * (1 - 0.6 * gl) * dazed + lit * 0.2, sky.down[2] * bounce * (1 + 0.15 * w.cloud) * (1 - 0.5 * gl) * dazed + lit * 0.28],
 		shafts: dip * (0.4 + 0.6 * clamp(gold)) * (1 - 0.65 * night) * (1 - w.cloud) * (1 + 1.3 * w.mist),
 		night,
-		hover: null,
+		hover: 0,
 		weather: w,
 		cloudTravel: time * CLOUD_PACE,
 	};

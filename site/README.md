@@ -96,7 +96,7 @@ routes):
 
 To ship, use `bun scripts/site-ship.ts [--commit <rev>]`: it deploys one commit (never the working tree, so
 unfinished edits cannot go out), checks the live page in Chrome and the curl installer, rolls `blaze-site` back if the
-check fails, then lands the same tree on main by PR and admin merge (`--no-land` to skip, `--smoke-only` to only
+check fails, then lands its changes on main (three-way, keeping what others changed there) by PR and admin merge (`--no-land` to skip, `--smoke-only` to only
 check). `bun run deploy` deploys `blaze-site` from the working tree, unchecked. Check it after a deploy:
 
 ```
@@ -468,6 +468,13 @@ WebGPU (no `prefers-reduced-motion` gate).
   marks and depth; `compose` (outlines, lit creases, haze, 4x4 ordered dither, nearest colour of `PALETTE`); `present`
   (each art pixel enlarged to whole device pixels, unfiltered). `mesh.ts` and `math.ts` are the mesh builder and
   vector helpers.
+- What the pointer is over is read from the picture, never from boxes: each thing that can be pointed at (`mesh.ts`
+  `WHO`: the robot, the fox, the terminal, the firebox's door, the day dial) carries its WHO in the top three bits of
+  every vertex's material byte, the scene writes it with the outline id into the mark target (rgba16float, w = id +
+  256 x WHO), `Engine.pick` reads it under the pointer from the next frame, and the uniform `hover.x` names it.
+  While something is hovered a selection pass (SCENE `selV`) draws that thing alone into `sel`, and compose inks
+  the ring just outside it: solid where the edge is seen, dotted where it is behind something, with what of it is
+  hidden faintly lit. To make a new thing pointable, give it a `WHO` and wrap its parts in `mb.with({ who })`.
 - `mount.ts`: the two frames (`FRAMES`: wide 2400x1350, phone 1200x1500), the camera worked out from where the browser
   put the still, the art-pixel size (3 device pixels at 2x on a desk), whole-pixel pan after the pointer and a slow
   drift. Bones move at 12 steps a second, like sprites; the wind in the grass and leaves, the flames, smoke, insects
@@ -481,15 +488,17 @@ bun scripts/hero-shot.ts --out shot.png [--phone] [--time 37.9] [--size 2400x135
 bun scripts/hero-shot.ts --out f.png --times 2,10,21,29   # f-00.png ...: one frame per second named, to judge motion
 bun scripts/hero-shot.ts --bench [--phone] [--size 2880x1800] [--dpr 2]   # GPU ms per drawn frame
 bun scripts/hero-shot.ts --burst 20,2,60 --out flips.png   # motion check: 2 s of frames at 60 a second from second 20
+bun scripts/hero-shot.ts --burst 50,1,60 --follow robot --zoom 0,0,3 --ink --strip 12 --out w.png   # the ink on a walker: held close-up, inkFlicker (lines on-off-on where nothing moved), w-strip-00.png ...
 bun scripts/hero-shot.ts --out a.png --rehearse "stretch:1.5@edge:2.36;wave:1.4@edge" --times 15,16 --follow robot --zoom 0,0,6 --sheet 2   # the robot's acts, at a spot and facing, from second 0
 bun scripts/hero-nav-check.ts [--minutes 30] [--seeds 1,2,3,4] [--map nav.png] [--why] [--weather storm] [--fair] [--plant desk|tail|narrow|self] [--trace seed:from:to[:n]]   # the two never walk through anything
 bun scripts/hero-timeline.ts [--from 40] [--to 62] [--who fox] [--only trot] [--weather rain] [--near x,z,r] [--rehearse "..."]   # when each does what: the seconds to give --times (and hero-shot's --rehearse)
-bun run check:hero   # both checks below, --quick (headless Chrome with WebGPU, the Mac; seconds)
+bun run check:hero   # the three checks below, --quick (headless Chrome with WebGPU, the Mac; seconds)
 bun scripts/hero-rain-check.ts [--quick] [--plant]   # no drop ever moves up, at 30/60/120 fps, through onsets, storms and held switches
 bun scripts/hero-air-check.ts [--quick] [--plant]    # nothing the wind carries is drawn inside a solid, a day of fair and of storm
+bun scripts/hero-select-check.ts [--quick] [--plant] # the pointer's line goes round exactly the thing hovered, closed, and a pick names it
 ```
 
-Both checks ask the page's own shaders (`client/lib/hero/probe.ts` through `Engine.probe`, a compute pass over the
+The rain and air checks ask the page's own shaders (`client/lib/hero/probe.ts` through `Engine.probe`, a compute pass over the
 scene's WGSL; `scripts/hero-chrome.ts` runs them in Chrome), so they assert what is drawn. `--plant` puts the old bug
 back and the check must fail: the rain's speed tied to how hard it rains (drops jump up as it changes), and the wind
 blind to the world (`client/lib/hero/flow.ts`'s `carry`, `keepOut` and `insideAir` reduced to straight downwind).
@@ -499,6 +508,13 @@ Each card reads it in its vertex (`carried` in shaders.wgsl.ts), and the falling
 air knows the machine and the trees by their true masses (world.ts `MACHINE_AIR`, `TRUNKS_AIR`), not the walkers'
 step-arounds. Run hero-air-check after changing those, `SOLIDS`, or what a card does; hero-shot's `:visit` weather
 (`--times 53.8:visit`) is a visit's own weather from second 0, for the rain's onsets.
+
+`hero-select-check` draws each pointable thing close up with the pointer over it and without, reads the engine's own
+targets back (`Engine.readTargets`, `client/lib/hero/select-probe.ts`) and fails if a pixel of the thing seen is
+not selected or is changed, if anything is changed that is not the selection or beside it, if the line round what is
+seen has a gap, or if a pick at the middle of what is seen names something else. Its `--plant` reads the selection
+two art pixels off. The firebox and the dial are checked with the fire out: the heat above it wobbles the picture,
+the line with it, and the read-back would not line up.
 
 `hero-nav-check` runs the behaviour headless (no browser) with weather, presses and pokes thrown at it, and fails if
 at any step a body overlaps a footprint or the other body, leaves `WALK`, moves faster than its top speed, a planted
@@ -558,7 +574,7 @@ move more than one pixel a frame. `--weather rain|storm|clearing|fog` holds a we
 `--times 0,12,42:rain,60:fog --sheet 4` renders a frame per second named (each may name its weather) and joins them
 into one sheet, four to a row.
 `--zoom 0,0,8 --follow fox|robot` keeps the closer look on that one at each frame's second, so a sheet of a walk stays
-on the walker (how the character sheets are made). `--hover terminal|fox|robot|firebox` draws the pointer's outline; `--src <dir>` bundles a pinned copy of `client/`.
+on the walker (how the character sheets are made). `--hover terminal|fox|robot|firebox|dial` draws the pointer's outline; `--src <dir>` bundles a pinned copy of `client/`.
 The weather sheet, after any change to wet, fog, mood or the ground's shading: `--times 30:rain,30:storm,30:fog,30:clearing
 --zoom 0,0,5 --follow robot --sheet 4 --size 800x600`. Look at the fog frame most: the robot and the ground there must be
 even, with no blocks (the rain's first spots once showed through fog's damp as a fixed grey camouflage).
