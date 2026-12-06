@@ -35,7 +35,7 @@ const ALIGN_WORD: i32 = 16;
 
 /// `x` rounded up to a multiple of the power of two `align` (both `i64`): `(x + align - 1) &
 /// -align`.
-fn round_up<LA: Allocator + Clone, S: Sink>(b: &mut Builder<LA, S>, x: Value, align: Value) -> Value {
+fn round_up<LA: Allocator + Clone, S: Sink<LA>>(b: &mut Builder<LA, S>, x: Value, align: Value) -> Value {
     let one = b.iconst(Ty::I64, 1);
     let mask = b.binary(Op::Sub, Flags::NONE, align, one);
     let up = b.binary(Op::Add, Flags::NONE, x, mask);
@@ -45,7 +45,7 @@ fn round_up<LA: Allocator + Clone, S: Sink>(b: &mut Builder<LA, S>, x: Value, al
 }
 
 /// `max(1 << level.align, a)`: the alignment of a value of `level` whose tail's is `a`.
-fn level_align<LA: Allocator + Clone, S: Sink>(b: &mut Builder<LA, S>, level: DynPrefix, a: Value) -> Value {
+fn level_align<LA: Allocator + Clone, S: Sink<LA>>(b: &mut Builder<LA, S>, level: DynPrefix, a: Value) -> Value {
     let sized = b.iconst(Ty::I64, 1u128 << level.align);
     b.binary(Op::Umax, Flags::NONE, sized, a)
 }
@@ -53,7 +53,7 @@ fn level_align<LA: Allocator + Clone, S: Sink>(b: &mut Builder<LA, S>, level: Dy
 /// The offset of the outermost level's tail (the next level, or the trait object itself) in
 /// the value whose vtable is `vtable` (an `i64`): `round_up(tail_at, align_of_val(tail))`,
 /// the tail's alignment the larger of its own level's static one and the vtable's.
-pub(crate) fn tail_offset<LA: Allocator + Clone, S: Sink>(b: &mut Builder<LA, S>, chain: DynChain, vtable: Value) -> Value {
+pub(crate) fn tail_offset<LA: Allocator + Clone, S: Sink<LA>>(b: &mut Builder<LA, S>, chain: DynChain, vtable: Value) -> Value {
     let levels = chain.levels();
     let mut a = b.load(Ty::I64, Flags::NONE, vtable, ALIGN_WORD, MemAttrs::aligned(3));
     if let Some(&tail) = levels.get(1) {
@@ -67,7 +67,7 @@ pub(crate) fn tail_offset<LA: Allocator + Clone, S: Sink>(b: &mut Builder<LA, S>
 /// `size_and_align_of_dst` level by level from the innermost, each `size = round_up(tail_at +
 /// tail_size, align)` (the tail's size a multiple of its alignment, so rounding its offset
 /// first gives the same) and `align = max(static, tail_align)`.
-pub(crate) fn size_and_align<LA: Allocator + Clone, S: Sink>(b: &mut Builder<LA, S>, chain: DynChain, vtable: Value) -> (Value, Value) {
+pub(crate) fn size_and_align<LA: Allocator + Clone, S: Sink<LA>>(b: &mut Builder<LA, S>, chain: DynChain, vtable: Value) -> (Value, Value) {
     let mut size = b.load(Ty::I64, Flags::NONE, vtable, SIZE_WORD, MemAttrs::aligned(3));
     let mut align = b.load(Ty::I64, Flags::NONE, vtable, ALIGN_WORD, MemAttrs::aligned(3));
     for &level in chain.levels().iter().rev() {
@@ -92,7 +92,7 @@ pub(crate) fn size_and_align<LA: Allocator + Clone, S: Sink>(b: &mut Builder<LA,
 /// `size_and_align_of_dst`, `round_up(tail_at + len * stride, align)`, the run-time form of
 /// `Layouts::size_of_val`. Here only `len` is a run-time value, so the rounding is the same one
 /// the `dyn` tail takes with the vtable's alignment.
-pub(crate) fn slice_size<LA: Allocator + Clone, S: Sink>(b: &mut Builder<LA, S>, tail_at: u64, stride: u64, align: u8, len: Value) -> Value {
+pub(crate) fn slice_size<LA: Allocator + Clone, S: Sink<LA>>(b: &mut Builder<LA, S>, tail_at: u64, stride: u64, align: u8, len: Value) -> Value {
     let stride = b.iconst(Ty::I64, u128::from(stride));
     let tail = b.binary(Op::Mul, Flags::NONE, len, stride);
     let at = b.iconst(Ty::I64, u128::from(tail_at));

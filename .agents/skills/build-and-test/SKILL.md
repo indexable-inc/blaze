@@ -1,6 +1,6 @@
 ---
 name: build-and-test
-description: "How blaze is built, checked, tested and measured, and how a lane runs: our pinned nightly rustc (`pins/toolchain`) builds, checks and tests the core compiler in seconds while blaze builds, checks and tests everything else (user projects, demos, extension crates, and self-host verification — default `blaze build` is lazy JIT+PGO with zero stubs, `--compile-all` eagerly compiles all reachable `CodeRecord`s in parallel with zero AOT linking, and `--aot-experimental` is standalone Mach-O/ELF/PE export), all agent work on the Mac (no VM, no AWS host), single-runner cross-compile invariant in CI (never spin up slow OS-specific `macos-*`/`windows-*` build matrices when `--target` + `Sysroot::Pinned` cross-compiles every target in parallel on ONE fast `ix-cpu-32` runner; reserve OS runners strictly for native kernel execution checks), a timeout on every command and a skeptical pre-mortem auditing every seam before launching and while waiting on any >2 min slow loop (CI, releases, full builds, deploys, long benchmarks), preferring all lanes writing and committing in one directory (allowing at most one temporary parallel worktree removed immediately on merge when the primary checkout is locked by an active integration/smoke/merge pass), while the root coordinator delegates purely to subagents (write-only coding lanes — including code-only `bunx @openai/codex@latest --yolo -m gpt-6.2-sol` fast-mode workers in an isolated git worktree for large multi-file refactors with zero git push/merge/PR/CI/Cloudflare/deploy actions — plus a dedicated verifier/builder subagent that builds once and admits each piece onto the last green head, cleaning up and measuring the exact tree). How tests are written (property tests, deterministic simulation, testing a causal claim) is the `testing` skill; the smoke run before a merge is the `landing` skill. Load before any build, check, test run, CI/release/deploy/benchmark slow loop, bisect or measurement, before running any command that can hang, before splitting work across subagents, and when starting or ending a lane."
+description: "How blaze is built, checked, tested and measured, and how a lane runs: our pinned nightly rustc (`pins/toolchain`) builds, checks and tests the core compiler in seconds while blaze builds, checks and tests everything else (user projects, demos, extension crates, and self-host verification — default `blaze build` is lazy JIT+PGO with zero stubs, `--compile-all` eagerly compiles all reachable `CodeRecord`s in parallel with zero AOT linking, and `--aot-experimental` is standalone Mach-O/ELF/PE export), fail-fast by cost order (cheapest falsifier first across compiler, CI/release, protocol, test, and agent loops: µs/ms graph/hash/schema -> ms syntax/sigs -> s unit/check -> min build/release; never hide a cheap check behind an expensive stage), all agent work on the Mac (no VM, no AWS host), single-runner cross-compile invariant in CI (never spin up slow OS-specific `macos-*`/`windows-*` build matrices when `--target` + `Sysroot::Pinned` cross-compiles every target in parallel on ONE fast `ix-cpu-32` runner; reserve OS runners strictly for native kernel execution checks), a timeout on every command and a skeptical pre-mortem auditing every seam before launching and while waiting on any >2 min slow loop (CI, releases, full builds, deploys, long benchmarks), preferring all lanes writing and committing in one directory (allowing at most one temporary parallel worktree removed immediately on merge when the primary checkout is locked by an active integration/smoke/merge pass), while the root coordinator delegates purely to subagents (write-only coding lanes — including code-only `bunx @openai/codex@latest --yolo -m gpt-6.2-sol` fast-mode workers in an isolated git worktree for large multi-file refactors with zero git push/merge/PR/CI/Cloudflare/deploy actions — plus a dedicated verifier/builder subagent that builds once and admits each piece onto the last green head, cleaning up and measuring the exact tree). How tests are written (property tests, deterministic simulation, testing a causal claim) is the `testing` skill; the smoke run before a merge is the `landing` skill. Load before any build, check, test run, CI/release/deploy/benchmark slow loop, bisect or measurement, before running any command that can hang, before splitting work across subagents, and when starting or ending a lane."
 ---
 
 # Building, testing and measuring blaze
@@ -263,19 +263,25 @@ case in one run (key every crate of std, check every item), then fix what it lis
 
 ## sharpen-your-tools (rule 88)
 
-**Tightest loop first (minimum reproducer before full-scale run; ms > seconds > minutes):** Never
-pay for a huge loop (compiling all of `std`, checking the full workspace, or building a standalone
-AOT/release binary) when a smaller loop (`#![no_std]` fixture, single-crate test, or filtered
-unit/DST/E2E check) proves the exact seam in milliseconds or seconds. Only escalate to the large
-loop (full `std`, full-workspace check, standalone AOT/release build, or real-project smoke) *after*
-the tight loop is green. Always optimize the edit-verify feedback loop before iterating on a bug,
-feature, or perf target: if verifying a single change takes minutes (e.g. a full AOT self-rebuild,
-cache-busting recompiles, or an end-to-end suite that fails only at the very end), STOP immediately
-and build a faster loop first — an isolated `#![no_std]`/unit/DST repro (ms), targeted single-crate
-test or `--jit` execution (seconds), fail-fast stage diagnostics, or fixing the
-cache-busting/architectural bottleneck — **even when doing so requires a substantial rearchitecture
-up front**. Never accept multi-minute blind loops when a smaller interval or rearchitecture can make
-verification fast. Reach for `blaze query`
+**Fail-Fast by Cost Order (Cheapest Falsifier First) & Tightest Loop (`µs/ms -> ms -> s -> min`):**
+In every pipeline — compiler phases, CI/release workflows, network/storage protocols, test suites,
+and agent edit-verify loops — order checks strictly by ascending cost (**µs/ms
+graph/hash/schema/version/pin/flag invariants -> ms syntax/signatures/wire framing -> s targeted
+unit/DST/check -> min full build/release/real-project run**) so cheap invariants fail at millisecond
+0. **Never hide a cheap check behind an expensive stage** (e.g. never wait for a full `std` compile,
+workspace build, or multi-minute release job to discover a broken dependency graph, mismatched
+pin/hash/schema, bad CLI flag, unwired caller, or syntax/signature error that a µs/ms check catches
+up front). Never pay for a huge loop (compiling all of `std`, checking the full workspace, or
+building a standalone AOT/release binary) when a smaller loop (`#![no_std]` fixture, single-crate
+test, or filtered unit/DST/E2E check) proves the exact seam in milliseconds or seconds; escalate to
+the large loop only *after* cheaper falsifiers and the tight loop are green. Always optimize the
+edit-verify feedback loop before iterating on a bug, feature, or perf target: if verifying a single
+change takes minutes (e.g. a full AOT self-rebuild, cache-busting recompiles, or an end-to-end suite
+that fails only at the very end), STOP immediately and build a faster loop first — an isolated
+`#![no_std]`/unit/DST repro (ms), targeted single-crate test or `--jit` execution (seconds),
+fail-fast stage diagnostics, or fixing the cache-busting/architectural bottleneck — **even when
+doing so requires a substantial rearchitecture up front**. Never accept multi-minute blind loops
+when a smaller interval or rearchitecture can make verification fast. Reach for `blaze query`
 (`sigs`/`fields`/`item`/`callers`/`deps`/`rdeps`/`tests`), `blaze inspect`, `blaze codemod`, and
 `blaze prof` before grepping or paging large files; emit local Mach-O/ELF `N_SECT` function symbols
 so `sample`, `nm`, `objdump`, and `lldb` work out of the box, write clean textual IR dumpers
@@ -381,10 +387,13 @@ From [docs/contributing.md#working-in-parallel](../../../docs/contributing.md#wo
   release `blaze`.
 - Before a merge: the hello-world smoke of a release blaze built from the exact merge commit
   (`proof-before-merge`, the `landing` skill).
-- **Tightest loop first (`sharpen-your-tools`):** Never pay for a full `std` compile, full-workspace
-  check, or standalone AOT binary when a `#![no_std]` fixture, single-crate test, or filtered
-  unit/E2E check proves the exact seam in ms–s. Only escalate to the large loop *after* the tight
-  loop is green.
+- **Fail-fast by cost order & tightest loop first (`sharpen-your-tools`):** Order checks strictly
+  by cost in every pipeline — compiler, CI/release, protocol, test, and agent loops
+  (**µs/ms graph/hash/schema -> ms syntax/sigs -> s unit/check -> min build/release**) — so cheap
+  invariants fail at millisecond 0; **never hide a cheap check behind an expensive stage**. Never
+  pay for a full `std` compile, full-workspace check, or standalone AOT binary when a `#![no_std]`
+  fixture, single-crate test, or filtered unit/E2E check proves the exact seam in ms–s. Escalate to
+  the large loop only *after* cheaper falsifiers and the tight loop are green.
 - Checking a change fast, per commit
   ([docs/contributing.md#checking-a-change-fast](../../../docs/contributing.md#checking-a-change-fast)):
   `blaze check`, then

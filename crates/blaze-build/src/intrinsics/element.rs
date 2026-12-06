@@ -37,7 +37,7 @@ impl Entry {
     }
 }
 
-impl<LA: Allocator + Clone, S: Sink, A: Allocator + Clone> B<'_, '_, '_, '_, LA, S, A> {
+impl<LA: Allocator + Clone, S: Sink<LA>, A: Allocator + Clone> B<'_, '_, '_, '_, LA, S, A> {
     /// The element type call `c` steps by, read where its table row says.
     pub(super) fn element(&self, c: &Call<'_>) -> Result<PTy, IntrinsicError> {
         match c.which.entry().element {

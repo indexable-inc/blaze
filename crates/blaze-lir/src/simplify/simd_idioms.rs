@@ -2928,7 +2928,7 @@ pub fn lower_sorting_networks<A: Allocator + Copy>(
 
 /// Emits a single branchless compare-exchange `(min(a, b), max(a, b))` into `b`.
 #[inline]
-fn emit_cas<A: Allocator + Copy, S: Sink>(
+fn emit_cas<A: Allocator + Copy, S: Sink<A>>(
     b: &mut Builder<A, S>,
     a: Value,
     c: Value,
@@ -2946,7 +2946,7 @@ fn emit_cas<A: Allocator + Copy, S: Sink>(
 
 /// Emits the optimal 5-comparator (depth-3) branchless sorting network on 4 integer scalar or
 /// vector SSA values into `b`.
-pub fn emit_sort4_values<A: Allocator + Copy, S: Sink>(
+pub fn emit_sort4_values<A: Allocator + Copy, S: Sink<A>>(
     b: &mut Builder<A, S>,
     vals: [Value; 4],
     signed: bool,
@@ -2965,7 +2965,7 @@ pub fn emit_sort4_values<A: Allocator + Copy, S: Sink>(
 
 /// Emits the optimal 19-comparator (depth-6) Batcher odd-even merge branchless sorting network on
 /// 8 integer scalar or vector SSA values into `b`.
-pub fn emit_sort8_values<A: Allocator + Copy, S: Sink>(
+pub fn emit_sort8_values<A: Allocator + Copy, S: Sink<A>>(
     b: &mut Builder<A, S>,
     vals: [Value; 8],
     signed: bool,

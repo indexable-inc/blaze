@@ -13,8 +13,8 @@ use blaze_sim::{Config, Tape};
 
 use crate::{
     builder::{
-        AsmOperand, AsmPiece, BuildError, Builder, DataReloc, Facts, Full, MemAttrs, Param, RegKind,
-        RequestsOnly, Sink, Variadic,
+        AsmOperand, AsmPiece, BuildError, Builder, DataReloc, DefaultSink, Facts, Full, MemAttrs,
+        Param, RegKind, RequestsOnly, Sink, Variadic,
     },
     flags::{AtomicRmw, FlagClass, Flags, FloatCond, IntCond, Ordering},
     func::{
@@ -114,7 +114,7 @@ struct Tables {
 }
 
 /// Builds a plan into a sink.
-struct Gen<S: Sink> {
+struct Gen<S: Sink<TestHeap>> {
     b: Builder<TestHeap, S>,
     pool: Vec<(Value, Ty)>,
     /// How many of `pool` are the entry block's, which dominate every block.
@@ -125,7 +125,7 @@ struct Gen<S: Sink> {
     rets: Vec<Ty>,
 }
 
-impl<S: Sink> Gen<S> {
+impl<S: DefaultSink<TestHeap>> Gen<S> {
     fn new(plan: &Plan) -> Gen<S> {
         let mut b = Builder::<TestHeap, S>::new_in(plan.ptr_bits, TestHeap);
         let params: Vec<Param> = plan.params.iter().map(|&w| param(pick(&TYS, w), w)).collect();
@@ -589,7 +589,7 @@ fn param(ty: Ty, word: u32) -> Param {
     param
 }
 
-fn build<S: Sink>(plan: &Plan) -> Builder<TestHeap, S> {
+fn build<S: DefaultSink<TestHeap>>(plan: &Plan) -> Builder<TestHeap, S> {
     let mut made = Gen::<S>::new(plan);
     for i in 0..plan.blocks.len() {
         made.block(plan, i);

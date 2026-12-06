@@ -131,10 +131,13 @@ pub mod tenant_cert;
 pub mod ty;
 pub mod verify;
 
-pub use builder::{BuildError, Builder, DataPosition, Full, Requests, RequestsOnly, Sink};
+pub use builder::{
+    BuildError, Builder, DataPosition, DefaultSink, Full, FuncSink, LirSink, Requests,
+    RequestsOnly, RequestsSink, Sink,
+};
 pub use func::PositionField;
 pub use flags::{AtomicRmw, FlagClass, FlagKind, Flags, FloatCond, IntCond, Ordering};
-pub use func::{Block, BlockKind, Func, Head, Value, View};
+pub use func::{Block, BlockKind, Func, Head, LirTables, LirTablesView, Value, View};
 pub use op::{
     End, Field, GpuBuiltinKind, GpuDerivKind, Info, Layout, Op, Operands, RayQueryKind, Res, SubgroupKind,
     TexSampleKind, gpu_barrier,
