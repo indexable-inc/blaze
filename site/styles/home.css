@@ -521,6 +521,9 @@ a:focus-visible, button:focus-visible, [tabindex]:focus-visible {
   height: 100%;
 }
 .print-still img, .print-live { object-fit: cover; }
+/* The still is pixel art, enlarged as the live picture is: in whole art pixels, never smoothed (smoothing greys its
+   dither, and the swap to the live picture would show it; scripts/hero-startup-check.ts `swap`). */
+.print-still img { image-rendering: pixelated; }
 .print-live { opacity: 0; transition: opacity 0.8s ease; }
 .print[data-live] .print-live { opacity: 1; }
 /* The live picture is the same picture: once it is fully in, the still under it goes, so nothing shows twice. */

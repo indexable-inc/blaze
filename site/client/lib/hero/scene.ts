@@ -24,8 +24,34 @@ export function layWorld() {
 	return { mb, r, crowns, ivy };
 }
 
+/** The model without what only the page's thread can hold (the atlas, a canvas; `mirrored`, a function): plain data, which a worker can make and send (modelwork.ts). */
+export type ModelData = Omit<Model, 'atlas' | 'mirrored'>;
+
 /** `shift`: the cards' layout shift (plants.ts `buildCards`; 0 on the page, others for hero-wind-check --shift). */
 export function buildModel(phone: boolean, shift = 0): Model {
+	return withPage(modelData(phone, shift));
+}
+
+/** The model from its data: the atlas painted here and the mirror's places. */
+export function withPage(data: ModelData): Model {
+	return { ...data, atlas: paintAtlas(), mirrored };
+}
+
+/** The hollows that hold water now, each by the corners of its box; and the whole pad once the stone is wet. */
+function mirrored(pool: number, wet: number): [number, number][] {
+	const out: [number, number][] = [];
+	for (const h of POOLS) {
+		const fill = fillOf(h, pool);
+		if (fill <= 0) continue;
+		const rr = Math.max(h.rx, h.rz) * Math.sqrt(fill) * 1.2;
+		out.push([h.x - rr, h.z - rr], [h.x + rr, h.z - rr], [h.x - rr, h.z + rr], [h.x + rr, h.z + rr]);
+	}
+	if (wet > 0.03) out.push([-6.2, -1.46], [3.4, -1.46], [-6.2, 3.34], [3.4, 3.34]);
+	return out;
+}
+
+/** The model's data: everything made from the seed. */
+export function modelData(phone: boolean, shift = 0): ModelData {
 	const { mb, r, crowns, ivy } = layWorld();
 	buildActors(mb, PLACES.perches);
 	const { vertices, indices } = mb.finish();
@@ -52,7 +78,6 @@ export function buildModel(phone: boolean, shift = 0): Model {
 		plantInst: plants.inst,
 		plantDraws: plants.draws,
 		cards: buildCards(r, crowns, plants.drippers, shift),
-		atlas: paintAtlas(),
 		centre: [1.5, 2, -1.5],
 		radius: 16,
 		fire: PLACES.door,
@@ -61,17 +86,5 @@ export function buildModel(phone: boolean, shift = 0): Model {
 		strands: ivy.strands,
 		ivySolids: ivy.solids,
 		water: FLOOR,
-		// The hollows that hold water now, each by the corners of its box; and the whole pad once the stone is wet.
-		mirrored: (pool, wet) => {
-			const out: [number, number][] = [];
-			for (const h of POOLS) {
-				const fill = fillOf(h, pool);
-				if (fill <= 0) continue;
-				const rr = Math.max(h.rx, h.rz) * Math.sqrt(fill) * 1.2;
-				out.push([h.x - rr, h.z - rr], [h.x + rr, h.z - rr], [h.x - rr, h.z + rr], [h.x + rr, h.z + rr]);
-			}
-			if (wet > 0.03) out.push([-6.2, -1.46], [3.4, -1.46], [-6.2, 3.34], [3.4, 3.34]);
-			return out;
-		},
 	};
 }

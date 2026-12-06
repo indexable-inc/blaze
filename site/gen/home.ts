@@ -600,6 +600,19 @@ function renderBar(href: (p: string) => string, ycSvg: string, here: 'home' | 'c
   </header>`;
 }
 
+/**
+ * The opening picture's still, asked for before anything else: it is the page's first picture and stands in for the
+ * scene until the scene's first frame (client/lib/hero/mount.ts), so it is fetched first and at high priority, the
+ * phone's or the wide one as the `<picture>` below picks (the same media query). The scene's script is asked for
+ * at the end of the head (`modulepreload`), so it loads while the page does rather than after home.js has run.
+ * scripts/hero-startup-check.ts measures both and fails without them.
+ */
+function stillFirst(href: (p: string) => string): string {
+	const phone = '(max-width: 700px)';
+	return `<link rel="preload" href="${esc(href('/brand/first-fire-phone.webp'))}" as="image" type="image/webp" media="${phone}" fetchpriority="high" />
+<link rel="preload" href="${esc(href('/brand/first-fire.webp'))}" as="image" type="image/webp" media="not all and ${phone}" fetchpriority="high" />`;
+}
+
 /** What both pages' heads share after their titles: the faces to fetch early (the pixel face sets the logo; `title` adds the home title's face) and the sheet. */
 function headAssets(href: (p: string) => string, title: boolean): string {
 	const jersey = title
@@ -842,8 +855,10 @@ ${canonical}<meta property="og:type" content="video.other" />
 <meta name="twitter:title" content="${esc(pageTitle)}" />
 <meta name="twitter:description" content="${esc(description)}" />
 <meta name="twitter:image" content="${esc(ogImage)}" />
+${stillFirst(href)}
 ${headAssets(href, true)}
 <script type="module" src="${esc(href('/js/home.js'))}"></script>
+<link rel="modulepreload" href="${esc(href('/js/hero.js'))}" />
 </head>
 <body class="home">
 ${renderDefs()}
@@ -855,7 +870,7 @@ ${renderDefs()}
     <figure class="print" data-hero="${esc(href('/js/hero.js'))}" data-igniter="${esc(href('/sound/igniter.wav'))}">
       <picture class="print-still">
         <source media="(max-width: 700px)" srcset="${esc(href('/brand/first-fire-phone.webp'))}" width="1200" height="1500" />
-        <img src="${esc(href('/brand/first-fire.webp'))}" width="2400" height="1350" alt="An isometric pixel-art scene: in an overgrown clearing a small robot types at an old terminal wired to a huge sleeping furnace-engine covered in vines. A little fox with a flame on its tail sits beside it." />
+        <img src="${esc(href('/brand/first-fire.webp'))}" width="2400" height="1350" fetchpriority="high" alt="An isometric pixel-art scene: in an overgrown clearing a small robot types at an old terminal wired to a huge sleeping furnace-engine covered in vines. A little fox with a flame on its tail sits beside it." />
       </picture>
       <canvas class="print-live" aria-hidden="true"></canvas>
       <span class="print-shade" aria-hidden="true"></span>

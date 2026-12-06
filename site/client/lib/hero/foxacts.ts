@@ -25,6 +25,14 @@ export const DIG = { ease: 0.3, stroke: 15 } as const;
 export const SNEEZE = { at: 0.32, snap: 0.09 } as const;
 /** A pounce's leap (the `leap` act): the spring off the hind legs at the act's start, the landing `air` seconds on. */
 export const POUNCE = { air: 0.4 } as const;
+/**
+ * A jump up or down the machine (behave.ts `Fox.jump`, world.ts `HOPS`): the crouch before it `crouch` long; in the air
+ * the fore paws drawn up `foreTuck` and the hind `hindTuck` (metres), the body tipped up the arc (nose up going up,
+ * down coming down) by no more than `pitch` metres each way at the fore and hind paws; down on the fore paws (the
+ * `land` act, `land` long), the hind coming down `tuck` after. It crouches facing its way within `twist` radians (or
+ * goes back to its mark and round again first).
+ */
+export const JUMP = { crouch: 0.45, land: 0.5, tuck: 0.16, foreTuck: 0.12, hindTuck: 0.15, pitch: 0.09, twist: 0.12 } as const;
 
 // ---- the scenes' acts (behave.ts `SceneName`), and when each of their moments is told (`SimEvent` kind `scene`) ----
 /** Asking to be petted, sat close and looking up: the tail sweeps the ground at `sweep` radians a second; a whine (`fox_beg`) at `whine`, `whineDur` long. */

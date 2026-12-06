@@ -23,7 +23,8 @@ import { type Room, solidDist3 } from './body';
 import { type M4, type V3 } from './math';
 import { Mesh, STRIDE } from './mesh';
 import { ABONE } from './rig';
-import { BONE, FLOOR, PLACES, type Solid, heightAt, slabGap } from './world';
+import { type Bounds, inset, solidDist, within } from './nav';
+import { BONE, FLOOR, PLACES, SURFACES, type Solid, TOP_DEPTH, heightAt, slabGap, topAt } from './world';
 
 /** Who a capsule belongs to. */
 export const WHO_HULL = { robot: 0, fox: 1, birdA: 2, birdB: 3 } as const;
@@ -523,6 +524,8 @@ export function segSeg(ax: number, ay: number, az: number, bx: number, by: numbe
 }
 
 const PHI = (Math.sqrt(5) - 1) / 2;
+/** How far a raised place's top goes past where a body's middle may be on it (world.ts `Surface.at`, a few cm in from its edge): its edge. */
+const OVERHANG = 0.05;
 
 /** A touch between two capsules, or a capsule and a solid or the ground: `depth` > 0 is how far one is into the other. */
 export type Contact = { i: number; j: number; solid: Solid | null; depth: number; p: V3; n: V3 };
@@ -580,6 +583,14 @@ export class Hull {
 	readonly on: boolean[];
 	private tree: Node | null = null;
 	private solids: readonly Solid[] = [];
+	/** The raised places to stand (world.ts `SURFACES` past the ground): where a body over them may be (`OVERHANG` past where a body's middle may), and their tops. */
+	private raised: { at: Bounds; top: number }[] = [];
+	/** The raised places each ground solid holds up (the machine its deck and roof, a drum its lid). */
+	private readonly holds = new Map<Solid, { at: Bounds; top: number }[]>();
+	/** Where each raised place's solids stand from (its top, less its plate): they are not there under it (a rail post on the deck, not down to the ground). */
+	private readonly floors = new Map<Solid, number>();
+	/** The ground's solids (the rest stand on a raised place). */
+	private grounded = new Set<Solid>();
 	private readonly tmp = new Float64Array(2);
 	constructor(fit: HullFit = hullFit()) {
 		this.caps = fit.caps;
@@ -597,11 +608,65 @@ export class Hull {
 		this.bodyBox = new Float64Array(HULL_WHO.length * 6);
 		this.on = HULL_WHO.map(() => false);
 	}
-	/** The world's solids (body.ts `bodySolids`: each with its height), in a tree of boxes built once. */
-	setWorld(solids: readonly Solid[]): this {
-		this.solids = solids;
-		this.tree = buildTree(solids);
+	/**
+	 * The world's solids (body.ts `bodySolids`: each with its height) and its raised places to stand (world.ts
+	 * `SURFACES`: the drum's lid, the catwalk's deck, the firebox's roof) with what stands on each, in a tree of boxes
+	 * built once. A ground solid that holds a raised place up stands as a block to its height for those on the ground (the
+	 * machine's to 5 m); up where the places are, it is what is under them (`solidAt`). Over a place and above its top
+	 * (less `TOP_DEPTH`, its plate) a point is in no ground solid but on the place, where what is there is the place's
+	 * own solids and its top is the floor (`floorAt`). So a body up on the roof stands on it, not 1.9 m into the
+	 * machine, and is held to the stack, the steam chest and the pipes up there, and to the firebox's side under the roof.
+	 */
+	setWorld(solids: readonly Solid[], surfaces: readonly { at: Bounds; solids: readonly Solid[] }[] = SURFACES): this {
+		this.raised = surfaces.slice(1).map((p, i) => ({ at: inset(p.at, -OVERHANG), top: topAt(i + 1, (p.at.x0 + p.at.x1) / 2, (p.at.z0 + p.at.z1) / 2) }));
+		this.holds.clear();
+		this.grounded = new Set(solids);
+		for (const g of solids) {
+			const held = this.raised.filter((r, i) => solidDist(g, (surfaces[i + 1].at.x0 + surfaces[i + 1].at.x1) / 2, (surfaces[i + 1].at.z0 + surfaces[i + 1].at.z1) / 2) < 0 && g.h >= r.top - TOP_DEPTH);
+			if (held.length) this.holds.set(g, held);
+		}
+		this.floors.clear();
+		surfaces.slice(1).forEach((p, i) => {
+			for (const q of p.solids) this.floors.set(q, this.raised[i].top - TOP_DEPTH);
+		});
+		this.solids = [...solids, ...surfaces.slice(1).flatMap((p) => p.solids)];
+		this.tree = buildTree(this.solids);
 		return this;
+	}
+	/** The level (world.ts `SURFACES`) whose top is the floor under (x, y, z): the highest raised place it is over and not under (`TOP_DEPTH`), else 0, the ground. */
+	levelAt(x: number, y: number, z: number): number {
+		let top = -Infinity;
+		let level = 0;
+		this.raised.forEach((r, i) => {
+			if (r.top > top && y > r.top - TOP_DEPTH && within(r.at, x, z, 0)) [top, level] = [r.top, i + 1];
+		});
+		return level;
+	}
+	/** The floor under (x, y, z): the top of its level (`levelAt`), or on the ground `groundAt`'s. */
+	floorAt(groundAt: (x: number, z: number) => number, x: number, y: number, z: number): number {
+		const l = this.levelAt(x, y, z);
+		return l ? this.raised[l - 1].top : groundAt(x, z);
+	}
+	/**
+	 * The signed distance from a point to solid `s`. A raised place's own solid stands on its top (`floors`). A ground solid is not there over a raised place above its plate
+	 * (`levelAt`: the place's own solids are). One that holds places up (`holds`) is its block as the ground's walkers
+	 * meet it up to under the lowest of them; above that it is what is under the places, a block under each down from
+	 * its plate (the firebox under the roof), for the block's height is a stand-in for the ways round it.
+	 */
+	private solidAt(s: Solid, p: V3): number {
+		const [x, y, z] = p;
+		const from = this.floors.get(s);
+		if (from !== undefined) return Math.max(solidDist3(s, p), from - y);
+		if (this.grounded.has(s) && this.levelAt(x, y, z)) return 1;
+		const h = this.holds.get(s);
+		if (!h || y <= Math.min(...h.map((r) => r.top)) - TOP_DEPTH) return solidDist3(s, p);
+		let d = Infinity;
+		for (const r of h) {
+			const dx = Math.max(r.at.x0 - x, x - r.at.x1), dz = Math.max(r.at.z0 - z, z - r.at.z1), dy = y - (r.top - TOP_DEPTH);
+			const out = Math.hypot(Math.max(dx, 0), Math.max(dy, 0), Math.max(dz, 0));
+			d = Math.min(d, out > 0 ? out : Math.max(dx, dy, dz));
+		}
+		return d;
 	}
 	/** Each capsule of the bodies named (all by default) put where `bones` has its bones. */
 	pose(bones: readonly M4[], who: readonly number[] = [0, 1, 2, 3]): this {
@@ -848,13 +913,13 @@ export class Hull {
 			const m = this.mats[i];
 			if (!m || !this.on[this.pieces[i].who] || !which(i)) continue;
 			// (Only a piece whose box reaches down near the ground.)
-			if (this.pbox[i * 6 + 1] > groundAt(this.pbox[i * 6], this.pbox[i * 6 + 2]) + 0.4) continue;
+			if (this.pbox[i * 6 + 1] > this.floorAt(groundAt, this.pbox[i * 6], this.pbox[i * 6 + 1], this.pbox[i * 6 + 2]) + 0.4) continue;
 			const at = this.pieces[i].at;
 			for (let s = 0; s < at.length; s += 3) {
 				const x = m[0] * at[s] + m[4] * at[s + 1] + m[8] * at[s + 2] + m[12];
 				const y = m[1] * at[s] + m[5] * at[s + 1] + m[9] * at[s + 2] + m[13];
 				const z = m[2] * at[s] + m[6] * at[s + 1] + m[10] * at[s + 2] + m[14];
-				const d = groundAt(x, z) - y;
+				const d = this.floorAt(groundAt, x, y, z) - y;
 				if (d > best.depth) best = { depth: d, a: i, p: [x, y, z] };
 			}
 		}
@@ -896,7 +961,7 @@ export class Hull {
 			const x = m[0] * at[k] + m[4] * at[k + 1] + m[8] * at[k + 2] + m[12];
 			const y = m[1] * at[k] + m[5] * at[k + 1] + m[9] * at[k + 2] + m[13];
 			const z = m[2] * at[k] + m[6] * at[k + 1] + m[10] * at[k + 2] + m[14];
-			const d = -solidDist3(s, [x, y, z]);
+			const d = -this.solidAt(s, [x, y, z]);
 			if (d > best.depth) best = { depth: d, p: [x, y, z] };
 		}
 		return best;
@@ -959,7 +1024,7 @@ export class Hull {
 	capSolid(i: number, s: Solid): Contact {
 		const A = this.at;
 		const o = i * 7;
-		const f = (t: number) => solidDist3(s, [A[o] + (A[o + 3] - A[o]) * t, A[o + 1] + (A[o + 4] - A[o + 1]) * t, A[o + 2] + (A[o + 5] - A[o + 2]) * t]);
+		const f = (t: number) => this.solidAt(s, [A[o] + (A[o + 3] - A[o]) * t, A[o + 1] + (A[o + 4] - A[o + 1]) * t, A[o + 2] + (A[o + 5] - A[o + 2]) * t]);
 		// (The signed distance of a convex thing is convex along a line: golden section finds its least.)
 		let lo = 0;
 		let hi = 1;
@@ -990,7 +1055,7 @@ export class Hull {
 		if (e1 < d) [t, d] = [1, e1];
 		const p: V3 = [A[o] + (A[o + 3] - A[o]) * t, A[o + 1] + (A[o + 4] - A[o + 1]) * t, A[o + 2] + (A[o + 5] - A[o + 2]) * t];
 		const E = 1e-3;
-		const g: V3 = [solidDist3(s, [p[0] + E, p[1], p[2]]) - solidDist3(s, [p[0] - E, p[1], p[2]]), solidDist3(s, [p[0], p[1] + E, p[2]]) - solidDist3(s, [p[0], p[1] - E, p[2]]), solidDist3(s, [p[0], p[1], p[2] + E]) - solidDist3(s, [p[0], p[1], p[2] - E])];
+		const g: V3 = [this.solidAt(s, [p[0] + E, p[1], p[2]]) - this.solidAt(s, [p[0] - E, p[1], p[2]]), this.solidAt(s, [p[0], p[1] + E, p[2]]) - this.solidAt(s, [p[0], p[1] - E, p[2]]), this.solidAt(s, [p[0], p[1], p[2] + E]) - this.solidAt(s, [p[0], p[1], p[2] - E])];
 		const l = Math.hypot(g[0], g[1], g[2]) || 1;
 		return { i, j: -1, solid: s, depth: A[o + 6] - d, p, n: [g[0] / l, g[1] / l, g[2] / l] };
 	}
@@ -1041,7 +1106,7 @@ export class Hull {
 				const x = A[o] + (A[o + 3] - A[o]) * t;
 				const y = A[o + 1] + (A[o + 4] - A[o + 1]) * t;
 				const z = A[o + 2] + (A[o + 5] - A[o + 2]) * t;
-				const d = A[o + 6] - (y - groundAt(x, z));
+				const d = A[o + 6] - (y - this.floorAt(groundAt, x, y, z));
 				if (d > worst) {
 					worst = d;
 					at = [x, y, z];
