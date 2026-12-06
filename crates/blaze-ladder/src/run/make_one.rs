@@ -1382,6 +1382,9 @@ pub(super) fn static_fn_tabled<P: FrontEnd>(program: &P, mut instance: Instance,
     if let Some(target) = blaze_build::reify_shim_of(instance, ground) {
         return target.item;
     }
+    if let Some(target) = blaze_build::mono_outline_of(instance, ground) {
+        return target.owner;
+    }
     if let Ok([first, _]) = ground.list(instance.args)
         && let Some(closure) = blaze_build::closure_of(ground, *first)
     {
@@ -2335,7 +2338,8 @@ fn pull_constants<P: FrontEnd>(program: &mut P, core: &mut MakerCore, i: usize, 
                 if shim.is_some()
                     || blaze_build::reify_shim_of(instance, work.ground.view()).is_some()
                     || blaze_build::vtable_shim_of(instance, work.ground.view()).is_some()
-                    || blaze_build::test_report_shim_of(instance, work.ground.view()).is_some() =>
+                    || blaze_build::test_report_shim_of(instance, work.ground.view()).is_some()
+                    || blaze_build::mono_outline_of(instance, work.ground.view()).is_some() =>
             {
                 Ok(None)
             }
@@ -3545,17 +3549,22 @@ fn build_lir_phase<'f, P: FrontEnd>(
     } else {
         blaze_build::test_report_shim_of(instance, work.ground.view())
     };
-    let coroutine = if instance.item == function.key || vtable_shim.is_some() || reify.is_some() || test_report.is_some() {
+    let mono_outline = if instance.item == function.key || vtable_shim.is_some() || reify.is_some() || test_report.is_some() {
+        None
+    } else {
+        blaze_build::mono_outline_of(instance, work.ground.view())
+    };
+    let coroutine = if instance.item == function.key || vtable_shim.is_some() || reify.is_some() || test_report.is_some() || mono_outline.is_some() {
         None
     } else {
         crate::front2::coroutines::part_of(&adts, instance, &work.ground)
     };
-    let shim = if vtable_shim.is_some() || reify.is_some() || test_report.is_some() || coroutine.is_some() {
+    let shim = if vtable_shim.is_some() || reify.is_some() || test_report.is_some() || mono_outline.is_some() || coroutine.is_some() {
         None
     } else {
         crate::fn_shim::fn_shim_for(&adts, instance, &work.ground, is_own_instance).map_err(shim_refused)?
     };
-    let closure = if instance.item == function.key || vtable_shim.is_some() || reify.is_some() || test_report.is_some() || shim.is_some() || coroutine.is_some() {
+    let closure = if instance.item == function.key || vtable_shim.is_some() || reify.is_some() || test_report.is_some() || mono_outline.is_some() || shim.is_some() || coroutine.is_some() {
         None
     } else {
         let first = work.ground.view().list(instance.args).map_err(malformed)?.first().copied();
@@ -3572,7 +3581,7 @@ fn build_lir_phase<'f, P: FrontEnd>(
         plan.owner_args
     } else if let Some(target) = reify {
         target.args
-    } else if test_report.is_some() {
+    } else if test_report.is_some() || mono_outline.is_some() {
         List::EMPTY
     } else {
         match shim {
@@ -3686,7 +3695,9 @@ fn build_lir_phase<'f, P: FrontEnd>(
         } else if let Some(variant) = ctor_row {
             blaze_build::build_ctor_fn(function.key, variant, &program.sig(i), &mut subst, &adts, g)
         } else if let Some((view, done)) = view.as_ref() {
-            if let Some((of, which)) = closure {
+            if let Some(target) = mono_outline {
+                blaze_build::build_mono_outline(view, done, &program.sig(i), target.region_index, &mut subst, &adts, g)
+            } else if let Some((of, which)) = closure {
                 let is_own_closure_body = done
                     .closures
                     .column::<1>()

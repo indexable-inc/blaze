@@ -44,7 +44,7 @@ blaze-ids	18
 blaze-json	9
 blaze-keyed	4
 blaze-kit	15
-blaze-ladder	53
+blaze-ladder	51
 blaze-launch	4
 blaze-launch-rt	5
 blaze-launcher	3
@@ -82,7 +82,7 @@ blaze-swiss	3
 blaze-tar	13
 blaze-text	4
 blaze-toml	17
-blaze-trace	2
+blaze-trace	1
 blaze-typeck	20
 blaze-unit-graph	52
 blaze-url	1

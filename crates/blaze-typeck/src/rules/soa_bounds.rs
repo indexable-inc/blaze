@@ -10,15 +10,21 @@
 //! - Control-flow guards (`for i in 0..soa.len()`, `if idx < col_a.len()`) lexically narrow an
 //!   index local into [`LenRefinedIdx`] (`T is 0..LEN`), automatically popped on scope exit and
 //!   invalidated on index reassignment or container mutation.
-//! - [`check_soa_column_index`] verifies `target[index_local]` via
-//!   [`blaze_ty::pat_ty::proves_in_bounds`] and emits a [`BoundsCheckElided`] proof witness for
-//!   LIR lowering whenever statically in bounds.
+//! - [`check_soa_column_index`] and [`check_trait_index_bounds`] verify `target[index_local]` via
+//!   [`blaze_ty::pat_ty::proves_in_bounds`] and Flux POPL '25 Generic Associated Refinements
+//!   ([`AssocRefinement`], [`TraitIndexRefinement`], [`IndexBoundProof`]), emitting
+//!   [`BoundsCheckElided`] witnesses and [`AssumeBoundsHint`] payloads for LIR `Op::Assume`
+//!   lowering whenever statically in bounds.
 
 use core::alloc::Allocator;
 use core::fmt;
 
 use blaze_own::{Alloc, Vec, blaze_int::Cast};
-use blaze_ty::pat_ty::{IdxIntTy, LenRefinedIdx, SoaColumnLayout, SymLen, proves_in_bounds};
+use blaze_ty::pat_ty::{
+    AssocRefinement, AssumeBoundsHint, IdxIntTy, IndexBoundError, IndexBoundProof,
+    IndexRefinementArg, IntInterval, IntPatTy, LenRefinedIdx, SoaColumnLayout, SymLen,
+    TraitIndexRefinement, domain_bounds, proves_in_bounds,
+};
 use blaze_ty::soa_ty::{SoaColStorage, SoaFieldDesc, SoaLayoutPlan};
 
 use crate::body::{BinOp, Expr, Lit, Pat, UnOp};
@@ -50,6 +56,8 @@ pub enum RefinementOrigin {
     ExplicitAnnotation,
     /// Closure-free path-dependent `for i in col.indices()` binding (`i: Idx<col>`).
     ForIndices,
+    /// Flux POPL '25 Generic Associated Refinement (`TraitIndexRefinement` -> `IndexBoundProof`).
+    TraitAssocRefinement,
 }
 
 /// Closure-free path-dependent index type `Idx<col>` tied directly to a container's root place
@@ -178,16 +186,22 @@ struct NarrowEntry {
 /// Tracks `Soa<T>` shared-length equalities (`col_a.len == col_b.len == soa.len`), narrows
 /// control-flow guards into [`LenRefinedIdx`], and accumulates [`BoundsCheckElided`] witnesses
 /// for LIR. All allocations come from the caller-supplied [`Alloc<'a>`].
-#[derive(Debug)]
 pub struct SoaLenEnv<'a> {
     /// Iterative union-find parent table indexed by `SymLen.0`.
     parents: Vec<u32, Alloc<'a>>,
+    /// Statically known inclusive minimum length per canonical `SymLen` class (`0` when unknown).
+    min_lens: Vec<u128, Alloc<'a>>,
+    /// Statically known exact compile-time length per canonical `SymLen` class (e.g. `[T; N]`).
+    exact_lens: Vec<Option<u128>, Alloc<'a>>,
     /// Current symbolic length for each tracked container or `Soa<T>` column.
     containers: Vec<(ContainerRef, SymLen), Alloc<'a>>,
     /// Lexical stack of index narrowings and invalidations.
     narrowings: Vec<NarrowEntry, Alloc<'a>>,
-    /// Proof witnesses emitted by [`check_soa_column_index`] for LIR lowering.
+    /// Proof witnesses emitted by [`check_soa_column_index`] and Flux [`TraitIndexRefinement`]
+    /// discharge for LIR lowering.
     witnesses: Vec<BoundsCheckElided, Alloc<'a>>,
+    /// LIR `Op::Assume` hints consumed from discharged Flux [`IndexBoundProof`] tokens.
+    assume_hints: Vec<(ExprId, AssumeBoundsHint), Alloc<'a>>,
 }
 
 impl<'a> SoaLenEnv<'a> {
@@ -195,9 +209,12 @@ impl<'a> SoaLenEnv<'a> {
     pub fn new_in(alloc: Alloc<'a>) -> Self {
         Self {
             parents: Vec::new_in(alloc),
+            min_lens: Vec::new_in(alloc),
+            exact_lens: Vec::new_in(alloc),
             containers: Vec::new_in(alloc),
             narrowings: Vec::new_in(alloc),
             witnesses: Vec::new_in(alloc),
+            assume_hints: Vec::new_in(alloc),
         }
     }
 
@@ -206,6 +223,8 @@ impl<'a> SoaLenEnv<'a> {
         let id = u32::try_from(self.parents.len()).unwrap_or(u32::MAX);
         if id < u32::MAX {
             self.parents.push(id);
+            self.min_lens.push(0);
+            self.exact_lens.push(None);
         }
         SymLen(id)
     }
@@ -239,9 +258,22 @@ impl<'a> SoaLenEnv<'a> {
         // Always attach the larger root under the smaller root for deterministic representatives
         // and strictly acyclic parent chains.
         let (root, child) = if ra.0 < rb.0 { (ra, rb) } else { (rb, ra) };
+        let root_idx = Cast::<u32, usize>::widen(root.0);
         let child_idx = Cast::<u32, usize>::widen(child.0);
         if let Some(slot) = self.parents.get_mut(child_idx) {
             *slot = root.0;
+        }
+        let child_min = self.min_lens.get(child_idx).copied().unwrap_or(0);
+        if let Some(slot) = self.min_lens.get_mut(root_idx)
+            && child_min > *slot
+        {
+            *slot = child_min;
+        }
+        let child_exact = self.exact_lens.get(child_idx).copied().flatten();
+        if let (Some(exact), Some(slot)) = (child_exact, self.exact_lens.get_mut(root_idx))
+            && slot.is_none()
+        {
+            *slot = Some(exact);
         }
         root
     }
@@ -476,16 +508,92 @@ impl<'a> SoaLenEnv<'a> {
         None
     }
 
+    /// Monotonically refines the statically known inclusive minimum length of `container`'s
+    /// canonical [`SymLen`] class (e.g. after proving `v.len() >= k`).
+    pub fn set_min_len(&mut self, container: ContainerRef, min_len: u128) -> Option<SymLen> {
+        let sym = self.len_of(container)?;
+        let idx = Cast::<u32, usize>::widen(sym.0);
+        if let Some(slot) = self.min_lens.get_mut(idx)
+            && min_len > *slot
+        {
+            *slot = min_len;
+        }
+        Some(sym)
+    }
+
+    /// Records a statically known exact length for `container`'s canonical [`SymLen`] class
+    /// (e.g. fixed-length array `[T; N]`), also raising `known_min_len` monotonically.
+    pub fn set_exact_len(&mut self, container: ContainerRef, exact_len: u128) -> Option<SymLen> {
+        let sym = self.len_of(container)?;
+        let idx = Cast::<u32, usize>::widen(sym.0);
+        if let Some(slot) = self.exact_lens.get_mut(idx) {
+            *slot = Some(exact_len);
+        }
+        if let Some(slot) = self.min_lens.get_mut(idx)
+            && exact_len > *slot
+        {
+            *slot = exact_len;
+        }
+        Some(sym)
+    }
+
+    /// Returns the statically known inclusive minimum length of `container` (`0` when unknown).
+    pub fn min_len_of(&self, container: ContainerRef) -> u128 {
+        self.len_of(container)
+            .and_then(|sym| self.min_lens.get(Cast::<u32, usize>::widen(sym.0)).copied())
+            .unwrap_or(0)
+    }
+
+    /// Returns the statically known exact length of `container`, if any.
+    pub fn exact_len_of(&self, container: ContainerRef) -> Option<u128> {
+        self.len_of(container)
+            .and_then(|sym| self.exact_lens.get(Cast::<u32, usize>::widen(sym.0)).copied().flatten())
+    }
+
     /// All [`BoundsCheckElided`] proof witnesses emitted so far for LIR lowering.
     #[inline]
     pub fn witnesses(&self) -> &[BoundsCheckElided] {
         &self.witnesses
     }
 
+    /// All Flux [`AssumeBoundsHint`] payloads consumed from discharged [`IndexBoundProof`]s.
+    #[inline]
+    pub fn assume_hints(&self) -> &[(ExprId, AssumeBoundsHint)] {
+        &self.assume_hints
+    }
+
     /// Appends a verified [`BoundsCheckElided`] witness for LIR consumption.
     #[inline]
     pub fn record_witness(&mut self, witness: BoundsCheckElided) {
         self.witnesses.push(witness);
+    }
+
+    /// Consumes a verified Flux [`IndexBoundProof`] via [`IndexBoundProof::assume_bounds_hint`],
+    /// recording both its [`AssumeBoundsHint`] payload and a [`BoundsCheckElided`] witness so
+    /// `Checked::bounds_elided` lowers `expr` to `Op::Assume` and no proof is discarded unread.
+    pub fn record_index_proof(
+        &mut self,
+        expr: ExprId,
+        index_local: PatId,
+        target: ContainerRef,
+        proof: &IndexBoundProof,
+        origin: RefinementOrigin,
+    ) -> BoundsCheckElided {
+        let hint = proof.assume_bounds_hint();
+        let base = IdxIntTy::from_ty(hint.index_ty).unwrap_or(IdxIntTy::USIZE);
+        let proven_len = self.canonical_len(hint.sym_len);
+        let refined_idx = LenRefinedIdx::new(base, proven_len);
+        let witness = BoundsCheckElided {
+            expr,
+            index_local,
+            target,
+            proven_len,
+            refined_idx,
+            origin,
+        };
+        self.assume_hints.push((expr, hint));
+        self.witnesses.push(witness);
+        witness
     }
 }
 
@@ -538,6 +646,54 @@ pub fn check_soa_column_index(
     let witness = verify_soa_column_index(env, expr, target, index_local)?;
     env.record_witness(witness);
     Ok(witness)
+}
+
+/// Discharges an indexing expression against a Flux POPL '25 [`TraitIndexRefinement`] contract
+/// (`Slice`, fixed `Array`, `Vec`, or `Soa`) from either a [`LenRefinedIdx`] or an [`IntPatTy`],
+/// consuming [`IndexBoundProof::assume_bounds_hint`] and recording the resulting
+/// [`BoundsCheckElided`] witness into `env`.
+pub fn check_trait_index_bounds(
+    env: &mut SoaLenEnv<'_>,
+    expr: ExprId,
+    target: ContainerRef,
+    index_local: PatId,
+    contract: &TraitIndexRefinement,
+    idx: IndexRefinementArg<'_, '_>,
+) -> Result<BoundsCheckElided, IndexBoundError> {
+    let proof = contract.discharge(idx)?;
+    Ok(env.record_index_proof(expr, index_local, target, &proof, RefinementOrigin::TraitAssocRefinement))
+}
+
+/// Discharges a `Soa<C>` column indexing expression (`soa.col[idx]`) through
+/// [`TraitIndexRefinement::discharge_soa_column`] / [`TraitIndexRefinement::discharge_soa_column_int_pat`],
+/// consuming [`IndexBoundProof::assume_bounds_hint`] and recording the resulting
+/// [`BoundsCheckElided`] witness into `env`.
+pub fn check_soa_column_trait_bounds(
+    env: &mut SoaLenEnv<'_>,
+    expr: ExprId,
+    soa: PatId,
+    field: Name,
+    index_local: PatId,
+    contract: &TraitIndexRefinement,
+    layout: &SoaColumnLayout<'_, '_>,
+    column_name: &str,
+    idx: IndexRefinementArg<'_, '_>,
+) -> Result<BoundsCheckElided, IndexBoundError> {
+    let proof = match idx {
+        IndexRefinementArg::LenRefined(ref refined) => {
+            contract.discharge_soa_column(layout, column_name, refined)?
+        }
+        IndexRefinementArg::IntPat(int_pat) => {
+            contract.discharge_soa_column_int_pat(layout, column_name, int_pat)?
+        }
+    };
+    Ok(env.record_index_proof(
+        expr,
+        index_local,
+        ContainerRef::SoaField { soa, field },
+        &proof,
+        RefinementOrigin::TraitAssocRefinement,
+    ))
 }
 
 /// One column access `soa.<field>[index_local]` participating in a simultaneous split-column borrow.
@@ -777,6 +933,37 @@ fn is_length_mutating_method(name: Name) -> bool {
         || name == Name::of("dedup")
 }
 
+/// Static column names used when materializing a [`SoaColumnLayout`] from compiler-planned
+/// `Soa<T>` field ordinals (`Name` is a 64-bit hash inside `blaze-typeck`).
+const SOA_COL_LABELS: [&str; 32] = [
+    "f0", "f1", "f2", "f3", "f4", "f5", "f6", "f7", "f8", "f9", "f10", "f11", "f12", "f13", "f14",
+    "f15", "f16", "f17", "f18", "f19", "f20", "f21", "f22", "f23", "f24", "f25", "f26", "f27",
+    "f28", "f29", "f30", "f31",
+];
+
+/// Decodes a `TyView::ConstValue` bit pattern into a validated `i128` endpoint within the base
+/// integer domain of `(bit_width, signed)`.
+fn decode_pat_bound(bits: u128, bit_width: u8, signed: bool) -> Option<i128> {
+    let domain = domain_bounds(bit_width, signed).ok()?;
+    if signed {
+        let raw = i128::from_ne_bytes(bits.to_ne_bytes());
+        if domain.contains(raw) {
+            return Some(raw);
+        }
+        if bit_width < 128 {
+            let shift = 128u32.saturating_sub(u32::from(bit_width));
+            let extended = (raw << shift) >> shift;
+            if domain.contains(extended) {
+                return Some(extended);
+            }
+        }
+        None
+    } else {
+        let val = i128::try_from(bits).ok()?;
+        domain.contains(val).then_some(val)
+    }
+}
+
 /// Row shape backing a compiler-planned SoA container: either a named struct (`#[blaze::soa]`
 /// struct or `Soa<Struct, A>`) or a structural record (`Soa<{ x: f32, y: f32, active: bool }, A>`).
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -821,6 +1008,86 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         };
         let sym = u32::try_from(bits).ok()?;
         Some(LenRefinedIdx::new(base_int, SymLen(sym)))
+    }
+
+    /// Decodes a canonical integer range pattern type (`IntPatTy`) interned as
+    /// `TyView::Pat(base, [lo_0, hi_0, lo_1, hi_1, ...])` with even length `>= 2`.
+    pub(crate) fn decode_int_pat_ty(&mut self, ty: Ty) -> Option<IntPatTy<'a>> {
+        let ty = self.ty.shallow_resolve(ty);
+        let TyView::Pat(base, list) = self.view(ty) else {
+            return None;
+        };
+        let n = self.ty.list_len(list);
+        if n < 2 || n % 2 != 0 {
+            return None;
+        }
+        let resolved_base = self.ty.shallow_resolve(base);
+        let base_int = match self.view(resolved_base) {
+            TyView::Uint(u) => idx_int_from_uint(u),
+            TyView::Int(i) => idx_int_from_int(i),
+            _ => return None,
+        };
+        let bit_width = base_int.bit_width();
+        let signed = base_int.is_signed();
+        let pair_count = Cast::<u32, usize>::widen(n / 2);
+        let mut ranges: Vec<IntInterval, Alloc<'a>> = Vec::with_capacity_in(pair_count, self.alloc);
+        let mut i = 0u32;
+        while i < n {
+            let lo_elem = self.ty.list_get(list, i);
+            let hi_elem = self.ty.list_get(list, i + 1);
+            let TyView::ConstValue { bits: lo_bits, .. } = self.view(lo_elem) else {
+                return None;
+            };
+            let TyView::ConstValue { bits: hi_bits, .. } = self.view(hi_elem) else {
+                return None;
+            };
+            let lo = decode_pat_bound(lo_bits, bit_width, signed)?;
+            let hi = decode_pat_bound(hi_bits, bit_width, signed)?;
+            ranges.push(IntInterval::new(lo, hi).ok()?);
+            i += 2;
+        }
+        IntPatTy::from_ranges(base_int.to_ty(), bit_width, signed, ranges.as_slice(), self.alloc)
+            .ok()
+    }
+
+    /// Extracts the exact compile-time length `N` if `ty` (peeling `&`/`&mut`) is `[T; N]`.
+    fn array_exact_len_of_ty(&mut self, ty: Ty) -> Option<u128> {
+        let mut cur = self.ty.shallow_resolve(ty);
+        for _ in 0..8 {
+            match self.view(cur) {
+                TyView::Ref(_, inner) => cur = self.ty.shallow_resolve(inner),
+                _ => break,
+            }
+        }
+        let TyView::Array(_, len_ty) = self.view(cur) else {
+            return None;
+        };
+        let resolved_len = self.ty.shallow_resolve(len_ty);
+        match self.view(resolved_len) {
+            TyView::ConstValue { bits, .. } => Some(bits),
+            _ => None,
+        }
+    }
+
+    /// Lowers a primitive `blaze-typeck` [`Ty`] into a preset [`blaze_ty::Ty`] without arena
+    /// allocation, defaulting composite types to [`blaze_ty::Ty::UNIT`].
+    fn lower_prim_to_blaze_ty(&mut self, ty: Ty) -> blaze_ty::Ty {
+        let ty = self.ty.shallow_resolve(ty);
+        match self.view(ty) {
+            TyView::Bool => blaze_ty::Ty::BOOL,
+            TyView::Char => blaze_ty::Ty::CHAR,
+            TyView::Str => blaze_ty::Ty::STR,
+            TyView::Never => blaze_ty::Ty::NEVER,
+            TyView::Int(i) => idx_int_from_int(i).to_ty(),
+            TyView::Uint(u) => idx_int_from_uint(u).to_ty(),
+            TyView::Float(f) => blaze_ty::Ty::float(match f {
+                FloatTy::F16 => blaze_ty::FloatTy::F16,
+                FloatTy::F32 => blaze_ty::FloatTy::F32,
+                FloatTy::F64 => blaze_ty::FloatTy::F64,
+                FloatTy::F128 => blaze_ty::FloatTy::F128,
+            }),
+            _ => blaze_ty::Ty::UNIT,
+        }
     }
 
     /// Extracts the [`IdxIntTy`] of an integer or length-refined index type.
@@ -1383,6 +1650,9 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         // 6. Independent slice / array / `Vec`-like container.
         if self.is_trackable_container_ty(ty)? {
             self.soa_len_env.register_container(ContainerRef::Local(pat));
+            if let Some(exact_len) = self.array_exact_len_of_ty(ty) {
+                self.soa_len_env.set_exact_len(ContainerRef::Local(pat), exact_len);
+            }
         }
         Ok(())
     }
@@ -1661,10 +1931,177 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         Ok(())
     }
 
-    /// Verifies an indexing expression `base[index]` against `soa_len_env` and `SoaSplitBorrowCheck`
-    /// (`rules/field.rs` `expr_index`), recording a [`BoundsCheckElided`] witness when statically
-    /// proven in bounds and emitting [`DiagCode::SoaSplitBorrowConflict`] on conflicting
-    /// simultaneous column borrows (such as two bit-packed `bool`s in the same `word_col`).
+    /// Discharges `base[index]` through a Flux POPL '25 [`TraitIndexRefinement`] contract
+    /// (`AssocRefinement::soa` / `array` / `slice` / `vec`), consuming
+    /// [`IndexBoundProof::assume_bounds_hint`] into `soa_len_env` (`Checked::bounds_elided`).
+    fn try_discharge_flux_index_refinement(
+        &mut self,
+        e: ExprId,
+        base_ty: Ty,
+        target_opt: Option<ContainerRef>,
+        soa_col: Option<(PatId, Name, u16, bool)>,
+        idx_local: Option<PatId>,
+        arg: IndexRefinementArg<'_, '_>,
+        origin: RefinementOrigin,
+    ) -> Result<bool, Stop> {
+        let arg = match arg {
+            IndexRefinementArg::LenRefined(refined) => IndexRefinementArg::LenRefined(
+                LenRefinedIdx::new(refined.base, self.soa_len_env.canonical_len(refined.bound)),
+            ),
+            IndexRefinementArg::IntPat(int_pat) => IndexRefinementArg::IntPat(int_pat),
+        };
+        let trait_key = self.lang(LangItem::Index)?.unwrap_or(ItemKey(0));
+        let mut tys = blaze_ty::Tys::with_capacity_in(64, self.alloc);
+        let trait_def = tys.def(crate::infer::item_key(trait_key.0));
+
+        // 1. `Soa<C>` / `UnmanagedSoa<'id, C>` / `#[blaze::soa]` column indexing.
+        if let Some((soa_pat, field_name, field_id, is_mut)) = soa_col {
+            let col_ref = ContainerRef::SoaField { soa: soa_pat, field: field_name };
+            let Some(sym_len) = self.soa_len_env.len_of(col_ref) else {
+                return Ok(false);
+            };
+            let mut col_specs: Vec<(&'static str, blaze_ty::Ty), Alloc<'a>> =
+                Vec::new_in(self.alloc);
+            let col_label = if let Some(&(_, row)) =
+                self.soa_locals.iter().rev().find(|&&(p, _)| p == soa_pat)
+                && let Some((_plan, fields)) = self.soa_layout_for_row(row)?
+                && usize::from(field_id) < SOA_COL_LABELS.len()
+                && fields.len() <= SOA_COL_LABELS.len()
+            {
+                for (i, &(_, fty)) in fields.as_slice().iter().enumerate() {
+                    let bty = self.lower_prim_to_blaze_ty(fty);
+                    col_specs.push((SOA_COL_LABELS[i], bty));
+                }
+                SOA_COL_LABELS[usize::from(field_id)]
+            } else {
+                let elem_bty = self.lower_prim_to_blaze_ty(base_ty);
+                col_specs.push(("col", elem_bty));
+                "col"
+            };
+            let Ok(layout) = SoaColumnLayout::new(
+                blaze_ty::Ty::UNIT,
+                sym_len,
+                col_specs.as_slice(),
+                self.alloc,
+            ) else {
+                return Ok(false);
+            };
+            let mut assoc = AssocRefinement::soa(trait_def, &layout);
+            let min_len = self.soa_len_env.min_len_of(col_ref);
+            if min_len > 0 {
+                assoc = assoc.with_min_len(min_len);
+            }
+            if let Some(exact_len) = self.soa_len_env.exact_len_of(col_ref) {
+                assoc = assoc.with_exact_len(exact_len);
+            }
+            let contract = if is_mut {
+                TraitIndexRefinement::index_mut(assoc, blaze_ty::Ty::UNIT)
+            } else {
+                TraitIndexRefinement::index(assoc, blaze_ty::Ty::UNIT)
+            };
+            let proof_res = match arg {
+                IndexRefinementArg::LenRefined(ref refined) => {
+                    contract.discharge_soa_column(&layout, col_label, refined)
+                }
+                IndexRefinementArg::IntPat(int_pat) => {
+                    contract.discharge_soa_column_int_pat(&layout, col_label, int_pat)
+                }
+            };
+            if let Ok(proof) = proof_res {
+                let _witness = self.soa_len_env.record_index_proof(
+                    e,
+                    idx_local.unwrap_or(PatId(0)),
+                    target_opt.unwrap_or(col_ref),
+                    &proof,
+                    origin,
+                );
+                return Ok(true);
+            }
+            return Ok(false);
+        }
+
+        // 2. Fixed array `[T; N]`, slice `[T]`, or `Vec<T>` / ADT container indexing.
+        let mut peeled = self.ty.shallow_resolve(base_ty);
+        let mut is_mut_ref = false;
+        for _ in 0..8 {
+            match self.view(peeled) {
+                TyView::Ref(mutbl, inner) => {
+                    if mutbl == Mutbl::Mut {
+                        is_mut_ref = true;
+                    }
+                    peeled = self.ty.shallow_resolve(inner);
+                }
+                _ => break,
+            }
+        }
+        let tracked_sym = target_opt.and_then(|t| self.soa_len_env.len_of(t));
+        if matches!(arg, IndexRefinementArg::LenRefined(_)) && tracked_sym.is_none() {
+            return Ok(false);
+        }
+        let sym_len = tracked_sym.unwrap_or(SymLen(u32::MAX));
+
+        let (mut assoc, out_bty) = match self.view(peeled) {
+            TyView::Array(elem, len_ty) => {
+                let elem_bty = self.lower_prim_to_blaze_ty(elem);
+                let resolved_len = self.ty.shallow_resolve(len_ty);
+                if let TyView::ConstValue { bits, .. } = self.view(resolved_len) {
+                    let arr_bty = tys.array_n(elem_bty, u64::try_from(bits).unwrap_or(u64::MAX));
+                    (AssocRefinement::array(trait_def, arr_bty, sym_len, bits), elem_bty)
+                } else {
+                    (AssocRefinement::slice(trait_def, tys.slice(elem_bty), sym_len), elem_bty)
+                }
+            }
+            TyView::Slice(elem) => {
+                let elem_bty = self.lower_prim_to_blaze_ty(elem);
+                (AssocRefinement::slice(trait_def, tys.slice(elem_bty), sym_len), elem_bty)
+            }
+            TyView::Adt(k, args) => {
+                let adt_def = tys.def(crate::infer::item_key(k.0));
+                let recv_bty = tys.adt(adt_def, blaze_ty::List::EMPTY);
+                let out_bty = if self.ty.list_len(args) > 0 {
+                    self.lower_prim_to_blaze_ty(self.ty.list_get(args, 0))
+                } else {
+                    blaze_ty::Ty::UNIT
+                };
+                (AssocRefinement::vec(trait_def, recv_bty, sym_len), out_bty)
+            }
+            _ => return Ok(false),
+        };
+
+        if let Some(target) = target_opt {
+            let min_len = self.soa_len_env.min_len_of(target);
+            if min_len > 0 {
+                assoc = assoc.with_min_len(min_len);
+            }
+            if let Some(exact_len) = self.soa_len_env.exact_len_of(target) {
+                assoc = assoc.with_exact_len(exact_len);
+            }
+        }
+
+        let contract = if is_mut_ref {
+            TraitIndexRefinement::index_mut(assoc, out_bty)
+        } else {
+            TraitIndexRefinement::index(assoc, out_bty)
+        };
+        if let Ok(proof) = contract.discharge(arg) {
+            let _witness = self.soa_len_env.record_index_proof(
+                e,
+                idx_local.unwrap_or(PatId(0)),
+                target_opt.unwrap_or(ContainerRef::Local(PatId(0))),
+                &proof,
+                origin,
+            );
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
+    /// Verifies an indexing expression `base[index]` against `soa_len_env`, Flux
+    /// [`TraitIndexRefinement`] associated refinements, and `SoaSplitBorrowCheck`
+    /// (`rules/field.rs` `expr_index`), recording a [`BoundsCheckElided`] witness (and
+    /// consuming [`IndexBoundProof::assume_bounds_hint`]) when statically proven in bounds and
+    /// emitting [`DiagCode::SoaSplitBorrowConflict`] on conflicting simultaneous column borrows
+    /// (such as two bit-packed `bool`s in the same `word_col`).
     pub(crate) fn check_index_for_soa_bounds(
         &mut self,
         e: ExprId,
@@ -1672,15 +2109,13 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         index: ExprId,
         idx_ty: Ty,
     ) -> Result<(), Stop> {
-        let Some(target) = self.container_ref_of_expr(base)? else {
-            return Ok(());
-        };
+        let target_opt = self.container_ref_of_expr(base)?;
         let idx_local = self.local_of_expr(index, true)?;
+        let base_ty = self.expr_ty.get(base.ix()).copied().unwrap_or(self.common.err);
 
         // If `base` is a `Soa` column slice, run `SoaSplitBorrowCheck` against active borrows.
-        if let Some((soa_pat, field_name, field_id, is_mut, owner, src_call)) =
-            self.soa_column_of_expr(base)?
-        {
+        let soa_col_full = self.soa_column_of_expr(base)?;
+        if let Some((soa_pat, field_name, field_id, is_mut, owner, src_call)) = soa_col_full {
             let acc = SoaColumnAccess {
                 expr: e,
                 field_id,
@@ -1700,27 +2135,59 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                 self.soa_stmt_borrows.push((soa_pat, acc));
             }
         }
+        let soa_col = soa_col_full.map(|(soa_pat, field_name, field_id, is_mut, _, _)| {
+            (soa_pat, field_name, field_id, is_mut)
+        });
 
-        // Try local refinement proof (`SoaLenEnv::lookup_idx` via `check_soa_column_index`).
-        if let Some(idx_pat) = idx_local {
-            if check_soa_column_index(&mut self.soa_len_env, e, target, idx_pat).is_ok() {
-                return Ok(());
-            }
+        // 1. Flow-sensitive local narrowing (`for i in col.indices()`, `if i < v.len()`,
+        //    `if 0 <= i && i < v.len()`, or explicit `LenRefinedIdx` local) discharged through
+        //    Flux `TraitIndexRefinement` (`discharge_len_refined` / `discharge_soa_column`).
+        if let Some(idx_pat) = idx_local
+            && let Some((refined, origin)) = self.soa_len_env.lookup_idx(idx_pat)
+            && self.try_discharge_flux_index_refinement(
+                e,
+                base_ty,
+                target_opt,
+                soa_col,
+                Some(idx_pat),
+                IndexRefinementArg::LenRefined(refined),
+                origin,
+            )?
+        {
+            return Ok(());
         }
 
-        // Also accept an expression directly typed as `LenRefinedIdx` (`TyView::Pat`).
+        // 2. Direct `LenRefinedIdx` (`TyView::Pat(base, [sym_len])`) expression discharged through
+        //    Flux `TraitIndexRefinement`.
         if let Some(refined) = self.decode_len_refined_idx(idx_ty)
-            && let Some(target_len) = self.soa_len_env.len_of(target)
-            && proves_in_bounds(&refined, target_len)
+            && self.try_discharge_flux_index_refinement(
+                e,
+                base_ty,
+                target_opt,
+                soa_col,
+                idx_local,
+                IndexRefinementArg::LenRefined(refined),
+                RefinementOrigin::TraitAssocRefinement,
+            )?
         {
-            self.soa_len_env.record_witness(BoundsCheckElided {
-                expr: e,
-                index_local: idx_local.unwrap_or(PatId(0)),
-                target,
-                proven_len: target_len,
-                refined_idx: refined,
-                origin: RefinementOrigin::ExplicitAnnotation,
-            });
+            return Ok(());
+        }
+
+        // 3. Direct `IntPatTy` (`TyView::Pat(base, [lo_0, hi_0, ...])`) expression discharged
+        //    through Flux `TraitIndexRefinement::discharge_int_pat` / `discharge_soa_column_int_pat`
+        //    against fixed-array lengths (`[T; N]`) or `SoaLenEnv` `known_min_len` bounds.
+        if let Some(int_pat) = self.decode_int_pat_ty(idx_ty)
+            && self.try_discharge_flux_index_refinement(
+                e,
+                base_ty,
+                target_opt,
+                soa_col,
+                idx_local,
+                IndexRefinementArg::IntPat(&int_pat),
+                RefinementOrigin::TraitAssocRefinement,
+            )?
+        {
+            return Ok(());
         }
         Ok(())
     }
@@ -2790,5 +3257,407 @@ mod tests {
             "expected SoaSplitBorrowConflict for simultaneous alive_mut + visible_mut on #[blaze::soa], got {:?}",
             checked_bad.diags
         );
+    }
+
+    #[test]
+    fn flux_trait_index_refinement_discharges_slice_vec_array_and_soa_and_rejects_oob() {
+        let h = heap();
+        let a = h.alloc();
+        let mut env = SoaLenEnv::new_in(a);
+        let mut tys = blaze_ty::Tys::with_capacity_in(64, a);
+
+        let index_def = tys.def(crate::infer::item_key(100));
+        let index_mut_def = tys.def(crate::infer::item_key(101));
+        let vec_def = tys.def(crate::infer::item_key(200));
+        let soa_def = tys.def(crate::infer::item_key(201));
+        let vec_bty = tys.adt(vec_def, blaze_ty::List::EMPTY);
+        let soa_row_bty = tys.adt(soa_def, blaze_ty::List::EMPTY);
+        let u32_bty = Ty::uint(UintTy::U32);
+        let u64_bty = Ty::uint(UintTy::U64);
+        let i32_bty = Ty::int(IntTy::I32);
+        let usize_bty = Ty::uint(UintTy::Usize);
+        let slice_bty = tys.slice(u32_bty);
+        let arr16_bty = tys.array_n(u32_bty, 16);
+
+        let slice_ref = ContainerRef::Local(PatId(50));
+        let arr_ref = ContainerRef::Local(PatId(51));
+        let vec_ref = ContainerRef::Local(PatId(52));
+        let soa_pat = PatId(53);
+        let slice_len = env.register_container(slice_ref);
+        let arr_len = env.register_container(arr_ref);
+        let vec_len = env.register_container(vec_ref);
+        let soa_len = env.register_soa(soa_pat, &[Name::of("pos"), Name::of("vel")]);
+        assert_eq!(env.set_exact_len(arr_ref, 16), Some(arr_len));
+        assert_eq!(env.set_min_len(vec_ref, 8), Some(vec_len));
+        assert_eq!(env.set_min_len(ContainerRef::Local(soa_pat), 4), Some(soa_len));
+
+        // 1. Slice `&[u32]` with symbolic `LenRefinedIdx`.
+        let slice_contract = TraitIndexRefinement::index(
+            AssocRefinement::slice(index_def, slice_bty, slice_len),
+            u32_bty,
+        );
+        let slice_idx = LenRefinedIdx::uint(UintTy::Usize, slice_len);
+        let slice_w = check_trait_index_bounds(
+            &mut env,
+            ExprId(300),
+            slice_ref,
+            PatId(60),
+            &slice_contract,
+            IndexRefinementArg::LenRefined(slice_idx),
+        )
+        .expect("symbolic slice index must discharge");
+        assert_eq!(slice_w.origin, RefinementOrigin::TraitAssocRefinement);
+        assert_eq!(slice_w.proven_len, slice_len);
+
+        // 2. Fixed array `[u32; 16]` with in-bounds `IntPatTy` (`0..=15`) vs OOB (`0..=16`).
+        let arr_contract = TraitIndexRefinement::index(
+            AssocRefinement::array(index_def, arr16_bty, arr_len, 16),
+            u32_bty,
+        );
+        let pat_0_15 =
+            IntPatTy::from_ranges(usize_bty, 64, false, &[IntInterval { lo: 0, hi: 15 }], a)
+                .expect("0..=15");
+        let pat_0_16 =
+            IntPatTy::from_ranges(usize_bty, 64, false, &[IntInterval { lo: 0, hi: 16 }], a)
+                .expect("0..=16");
+        let arr_w = check_trait_index_bounds(
+            &mut env,
+            ExprId(301),
+            arr_ref,
+            PatId(61),
+            &arr_contract,
+            IndexRefinementArg::IntPat(&pat_0_15),
+        )
+        .expect("0..=15 must discharge against [u32; 16]");
+        assert_eq!(arr_w.proven_len, arr_len);
+        assert_eq!(
+            check_trait_index_bounds(
+                &mut env,
+                ExprId(302),
+                arr_ref,
+                PatId(62),
+                &arr_contract,
+                IndexRefinementArg::IntPat(&pat_0_16),
+            ),
+            Err(IndexBoundError::StaticUpperOutOfBounds { max_value: 16, known_min_len: 16 })
+        );
+
+        // 3. `Vec<u32>` with `min_len == 8`: `0..=7` discharges; `0..=8` and `-1..=3` rejected.
+        let vec_contract = TraitIndexRefinement::index_mut(
+            AssocRefinement::vec(index_mut_def, vec_bty, vec_len).with_min_len(env.min_len_of(vec_ref)),
+            u32_bty,
+        );
+        let pat_0_7 =
+            IntPatTy::from_ranges(usize_bty, 64, false, &[IntInterval { lo: 0, hi: 7 }], a)
+                .expect("0..=7");
+        let pat_0_8 =
+            IntPatTy::from_ranges(usize_bty, 64, false, &[IntInterval { lo: 0, hi: 8 }], a)
+                .expect("0..=8");
+        let pat_neg =
+            IntPatTy::from_ranges(i32_bty, 32, true, &[IntInterval { lo: -1, hi: 3 }], a)
+                .expect("-1..=3");
+        let vec_w = check_trait_index_bounds(
+            &mut env,
+            ExprId(303),
+            vec_ref,
+            PatId(63),
+            &vec_contract,
+            IndexRefinementArg::IntPat(&pat_0_7),
+        )
+        .expect("0..=7 must discharge against Vec with min_len 8");
+        assert_eq!(vec_w.proven_len, vec_len);
+        assert_eq!(
+            check_trait_index_bounds(
+                &mut env,
+                ExprId(304),
+                vec_ref,
+                PatId(64),
+                &vec_contract,
+                IndexRefinementArg::IntPat(&pat_0_8),
+            ),
+            Err(IndexBoundError::StaticUpperOutOfBounds { max_value: 8, known_min_len: 8 })
+        );
+        assert_eq!(
+            check_trait_index_bounds(
+                &mut env,
+                ExprId(305),
+                vec_ref,
+                PatId(65),
+                &vec_contract,
+                IndexRefinementArg::IntPat(&pat_neg),
+            ),
+            Err(IndexBoundError::NegativeIndex { min_value: -1 })
+        );
+
+        // 4. `Soa<C>` columns via `check_soa_column_trait_bounds` (`discharge_soa_column` + `discharge_soa_column_int_pat`).
+        let soa_layout =
+            SoaColumnLayout::new(soa_row_bty, soa_len, &[("pos", u32_bty), ("vel", u64_bty)], a)
+                .expect("valid SoaColumnLayout");
+        let soa_contract = TraitIndexRefinement::index_mut(
+            AssocRefinement::soa(index_mut_def, &soa_layout)
+                .with_min_len(env.min_len_of(ContainerRef::Local(soa_pat))),
+            soa_row_bty,
+        );
+        let soa_sym_idx = soa_layout.index_ty(IdxIntTy::U32);
+        let pat_0_3 =
+            IntPatTy::from_ranges(u32_bty, 32, false, &[IntInterval { lo: 0, hi: 3 }], a)
+                .expect("0..=3");
+        let pos_w = check_soa_column_trait_bounds(
+            &mut env,
+            ExprId(306),
+            soa_pat,
+            Name::of("pos"),
+            PatId(66),
+            &soa_contract,
+            &soa_layout,
+            "pos",
+            IndexRefinementArg::LenRefined(soa_sym_idx),
+        )
+        .expect("Soa pos symbolic index must discharge");
+        assert_eq!(pos_w.proven_len, soa_len);
+        let vel_w = check_soa_column_trait_bounds(
+            &mut env,
+            ExprId(307),
+            soa_pat,
+            Name::of("vel"),
+            PatId(67),
+            &soa_contract,
+            &soa_layout,
+            "vel",
+            IndexRefinementArg::IntPat(&pat_0_3),
+        )
+        .expect("Soa vel 0..=3 must discharge against min_len 4");
+        assert_eq!(vel_w.proven_len, soa_len);
+
+        // Foreign SymLen & OOB IntPatTy against Soa column MUST be rejected.
+        assert_eq!(
+            check_soa_column_trait_bounds(
+                &mut env,
+                ExprId(308),
+                soa_pat,
+                Name::of("pos"),
+                PatId(68),
+                &soa_contract,
+                &soa_layout,
+                "pos",
+                IndexRefinementArg::LenRefined(slice_idx),
+            ),
+            Err(IndexBoundError::SymbolicLenMismatch { idx_len: slice_len, receiver_len: soa_len })
+        );
+        assert_eq!(
+            check_soa_column_trait_bounds(
+                &mut env,
+                ExprId(309),
+                soa_pat,
+                Name::of("vel"),
+                PatId(69),
+                &soa_contract,
+                &soa_layout,
+                "vel",
+                IndexRefinementArg::IntPat(&pat_0_7),
+            ),
+            Err(IndexBoundError::StaticUpperOutOfBounds { max_value: 7, known_min_len: 4 })
+        );
+
+        // Exactly 5 discharged proofs recorded in BOTH `witnesses()` and `assume_hints()`.
+        assert_eq!(env.witnesses().len(), 5);
+        assert_eq!(env.assume_hints().len(), 5);
+        assert_eq!(env.assume_hints()[0].0, ExprId(300));
+        assert_eq!(env.assume_hints()[0].1.known_max_idx, None);
+        assert_eq!(env.assume_hints()[1].0, ExprId(301));
+        assert_eq!(env.assume_hints()[1].1.known_max_idx, Some(15));
+        assert_eq!(env.assume_hints()[1].1.known_min_len, 16);
+        assert_eq!(env.assume_hints()[2].0, ExprId(303));
+        assert_eq!(env.assume_hints()[2].1.known_max_idx, Some(7));
+        assert_eq!(env.assume_hints()[2].1.known_min_len, 8);
+        assert_eq!(env.assume_hints()[4].0, ExprId(307));
+        assert_eq!(env.assume_hints()[4].1.known_max_idx, Some(3));
+        assert_eq!(env.assume_hints()[4].1.known_min_len, 4);
+    }
+
+    #[test]
+    fn typeck_flux_int_pat_ty_and_len_refined_discharge_array_vec_slice_soa_into_bounds_elided() {
+        use crate::fixture::Bb;
+        use crate::ids::IntTy as TcIntTy;
+        use crate::infer::InferCtx;
+        use crate::portable::PNode;
+        use crate::world::Needs;
+        use crate::{Outcome, check};
+
+        let (mut fx, _row20_k, ref_mut_soa, ref_slice_u32, usize_) =
+            setup_row20_unmanaged_soa_world();
+        let unit = fx.unit();
+        let u32_ = fx.u32();
+        let i32_ = fx.ty(PNode::Int(TcIntTy::I32));
+        let p0 = fx.param(0);
+        let p1 = fx.param(1);
+
+        // Register `Index` lang item + impls for `Vec<T>` and `[u32; 16]`.
+        let index_tr = fx.tr("Index", 2, Default::default(), &["Output"]);
+        fx.lang(LangItem::Index, index_tr);
+
+        let vec_k = fx.strukt("Vec", 1, &[]);
+        let vec_t = crate::fixture::Fx::adt(&mut fx, vec_k, &[p0]);
+        let vec_u32 = crate::fixture::Fx::adt(&mut fx, vec_k, &[u32_]);
+        let vec_imp = fx.imp(
+            "impl<T, I> Index<I> for Vec<T>",
+            2,
+            vec_t,
+            Some((index_tr, &[p1])),
+            &[("Output", p0)],
+            Default::default(),
+        );
+        fx.unsized_param(vec_imp, 1);
+
+        let len16 = fx.ty(PNode::ConstValue { ty: usize_, bits: 16 });
+        let arr_u32_16 = fx.ty(PNode::Array(u32_, len16));
+        let arr_imp = fx.imp(
+            "impl<I> Index<I> for [u32; 16]",
+            1,
+            arr_u32_16,
+            Some((index_tr, &[p0])),
+            &[("Output", u32_)],
+            Default::default(),
+        );
+        fx.unsized_param(arr_imp, 0);
+
+        // Concrete `IntPatTy` pattern types: `usize is 0..=15`, `usize is 0..=16`, `i32 is -1..=3`.
+        let c0 = fx.ty(PNode::ConstValue { ty: usize_, bits: 0 });
+        let c15 = fx.ty(PNode::ConstValue { ty: usize_, bits: 15 });
+        let c16 = fx.ty(PNode::ConstValue { ty: usize_, bits: 16 });
+        let list_0_15 = fx.t.intern_list(&[c0, c15]).expect("0..=15 list");
+        let list_0_16 = fx.t.intern_list(&[c0, c16]).expect("0..=16 list");
+        let pat_0_15 = fx.ty(PNode::Pat(usize_, list_0_15));
+        let pat_0_16 = fx.ty(PNode::Pat(usize_, list_0_16));
+
+        let neg1_bits = u128::from_ne_bytes((-1i128).to_ne_bytes());
+        let c_neg1 = fx.ty(PNode::ConstValue { ty: i32_, bits: neg1_bits });
+        let c3 = fx.ty(PNode::ConstValue { ty: i32_, bits: 3 });
+        let list_neg = fx.t.intern_list(&[c_neg1, c3]).expect("-1..=3 list");
+        let pat_neg = fx.ty(PNode::Pat(i32_, list_neg));
+
+        // Symbolic `LenRefinedIdx` pattern types matching params 1 (`vec`), 2 (`slice`), 3 (`soa`).
+        let sym1 = fx.ty(PNode::ConstValue { ty: u32_, bits: 1 });
+        let sym2 = fx.ty(PNode::ConstValue { ty: u32_, bits: 2 });
+        let sym3 = fx.ty(PNode::ConstValue { ty: u32_, bits: 3 });
+        let sym1_l = fx.t.intern_list(&[sym1]).expect("sym1 list");
+        let sym2_l = fx.t.intern_list(&[sym2]).expect("sym2 list");
+        let sym3_l = fx.t.intern_list(&[sym3]).expect("sym3 list");
+        let vec_len_idx_ty = fx.ty(PNode::Pat(usize_, sym1_l));
+        let slice_len_idx_ty = fx.ty(PNode::Pat(usize_, sym2_l));
+        let soa_len_idx_ty = fx.ty(PNode::Pat(usize_, sym3_l));
+
+        let owner = fx.func(
+            "flux_assoc_refinement_bounds",
+            0,
+            &[
+                arr_u32_16,       // SymLen(0), exact_len = 16
+                vec_u32,          // SymLen(1)
+                ref_slice_u32,    // SymLen(2)
+                ref_mut_soa,      // SymLen(3)
+                pat_0_15,
+                pat_0_16,
+                pat_neg,
+                vec_len_idx_ty,
+                slice_len_idx_ty,
+                soa_len_idx_ty,
+            ],
+            unit,
+            Default::default(),
+        );
+        fx.finish();
+
+        let mut b = Bb::new();
+        let arr_p = b.param("arr");
+        let vec_p = b.param("vec");
+        let slice_p = b.param("slice");
+        let soa_p = b.param("soa");
+        let i_0_15 = b.param("i_0_15");
+        let i_0_16 = b.param("i_0_16");
+        let i_neg = b.param("i_neg");
+        let i_vec = b.param("i_vec");
+        let i_slice = b.param("i_slice");
+        let i_soa = b.param("i_soa");
+
+        // 1. `arr[i_0_15]` -> ELIDED (`0..=15 < 16`)
+        let a1 = b.local(arr_p);
+        let idx1 = b.local(i_0_15);
+        let e_arr_ok = b.index(a1, idx1);
+
+        // 2. `arr[i_0_16]` -> NOT elided (`16 >= 16` OOB!)
+        let a2 = b.local(arr_p);
+        let idx2 = b.local(i_0_16);
+        let e_arr_oob = b.index(a2, idx2);
+
+        // 3. `arr[i_neg]` -> NOT elided (`-1 < 0` negative lower bound!)
+        let a3 = b.local(arr_p);
+        let idx3 = b.local(i_neg);
+        let e_arr_neg = b.index(a3, idx3);
+
+        // 4. `vec[i_vec]` -> ELIDED (`LenRefinedIdx` matches `Vec`'s `SymLen(1)`)
+        let v1 = b.local(vec_p);
+        let idx4 = b.local(i_vec);
+        let e_vec_ok = b.index(v1, idx4);
+
+        // 5. `vec[i_0_15]` -> NOT elided (`Vec` has `known_min_len == 0`)
+        let v2 = b.local(vec_p);
+        let idx5 = b.local(i_0_15);
+        let e_vec_oob = b.index(v2, idx5);
+
+        // 6. `slice[i_slice]` -> ELIDED (`LenRefinedIdx` matches slice's `SymLen(2)`)
+        let s1 = b.local(slice_p);
+        let idx6 = b.local(i_slice);
+        let e_slice_ok = b.index(s1, idx6);
+
+        // 7. `slice[i_vec]` -> NOT elided (`SymLen(1) != SymLen(2)`)
+        let s2 = b.local(slice_p);
+        let idx7 = b.local(i_vec);
+        let e_slice_mismatch = b.index(s2, idx7);
+
+        // 8. `soa.col_a()[i_soa]` -> ELIDED (`Soa<C>` column discharges via `discharge_soa_column`)
+        let n1 = b.local(soa_p);
+        let col_a = b.method(n1, "col_a", &[]);
+        let idx8 = b.local(i_soa);
+        let e_soa_ok = b.index(col_a, idx8);
+
+        // 9. `soa.col_b()[i_vec]` -> NOT elided (`SymLen(1) != SymLen(3)`)
+        let n2 = b.local(soa_p);
+        let col_b = b.method(n2, "col_b", &[]);
+        let idx9 = b.local(i_vec);
+        let e_soa_mismatch = b.index(col_b, idx9);
+
+        let stmts = [
+            b.semi(e_arr_ok),
+            b.semi(e_arr_oob),
+            b.semi(e_arr_neg),
+            b.semi(e_vec_ok),
+            b.semi(e_vec_oob),
+            b.semi(e_slice_ok),
+            b.semi(e_slice_mismatch),
+            b.semi(e_soa_ok),
+            b.semi(e_soa_mismatch),
+        ];
+        let root = b.block(&stmts, None);
+
+        let h = blaze_own::testing::heap();
+        let alloc = h.alloc();
+        let mut cx = InferCtx::new_in(alloc);
+        let checked = match check(&b.view(owner, root), &fx, &mut cx, &Needs::new_in(alloc), alloc) {
+            Ok(Outcome::Done(c)) => c,
+            Ok(Outcome::Need(n)) => panic!("unexpected Need: {:?}", n.questions),
+            Err(e) => panic!("check failed: {e:?}"),
+        };
+
+        assert!(checked.diags.is_empty(), "expected 0 diags, got {:?}", checked.diags);
+        assert!(checked.is_bounds_elided(e_arr_ok), "[u32; 16][usize is 0..=15] must elide bounds check");
+        assert!(!checked.is_bounds_elided(e_arr_oob), "[u32; 16][usize is 0..=16] OOB must NOT elide");
+        assert!(!checked.is_bounds_elided(e_arr_neg), "[u32; 16][i32 is -1..=3] negative must NOT elide");
+        assert!(checked.is_bounds_elided(e_vec_ok), "Vec<u32>[usize is 0..vec.len] must elide bounds check");
+        assert!(!checked.is_bounds_elided(e_vec_oob), "Vec<u32>[usize is 0..=15] with min_len 0 must NOT elide");
+        assert!(checked.is_bounds_elided(e_slice_ok), "&[u32][usize is 0..slice.len] must elide bounds check");
+        assert!(!checked.is_bounds_elided(e_slice_mismatch), "&[u32][usize is 0..vec.len] mismatch must NOT elide");
+        assert!(checked.is_bounds_elided(e_soa_ok), "Soa.col_a()[usize is 0..soa.len] must elide bounds check");
+        assert!(!checked.is_bounds_elided(e_soa_mismatch), "Soa.col_b()[usize is 0..vec.len] mismatch must NOT elide");
+        assert_eq!(checked.bounds_elided.len(), 4);
     }
 }

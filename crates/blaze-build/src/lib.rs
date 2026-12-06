@@ -245,9 +245,12 @@ use blaze_lir::VerifyError;
 use blaze_typeck::{Adt, BodyView, Checked, Expr, ExprId, FmtTrait, FnSig, ItemKey, LangItem, List, Mutbl, PTy, PTys, PatId, PortableTys};
 
 pub use instance::{
-    Instance, InstanceKey, REIFY_SHIM_ITEM, TEST_REPORT_SHIM_ITEM, VTABLE_SHIM_ITEM, closure_method_key_args, copy_written, ground, ground_own, instance_key, instance_key_normalized,
-    instance_key_normalized_own, reify_shim_instance,
+    Instance, InstanceKey, MONO_OUTLINE_ITEM, MonoOutlineTarget, REIFY_SHIM_ITEM, TEST_REPORT_SHIM_ITEM, VTABLE_SHIM_ITEM, closure_method_key_args, copy_written, ground, ground_own, instance_key, instance_key_normalized,
+    instance_key_normalized_own, mono_outline_instance, mono_outline_key_args, mono_outline_of, reify_shim_instance,
     reify_shim_key_args, reify_shim_of, test_report_shim_instance, test_report_shim_key_args, test_report_shim_of, vtable_shim_instance, vtable_shim_key_args, vtable_shim_of,
+};
+pub use walk::mono_outline::{
+    LiveIn, MonoOutlinePlan, MonoOutlineStats, MonoRegion, MonoRegionKind, plan_mono_outlines,
 };
 pub use walk::arith_checks::PanicConst;
 pub use walk::coroutine::{
@@ -1443,6 +1446,29 @@ pub fn build<A: Allocator + Copy>(
         return Err(BuildError::Malformed { what: "an instance whose argument count is not its fn's generic count" });
     }
     walk::build(body, checked, sig, subst, adts, walk::Kind::Body, alloc)
+}
+
+/// Builds standalone monomorphic helper `region_index` outlined from generic `body`
+/// (Phase 1A: `walk/mono_outline.rs`, named by [`MONO_OUTLINE_ITEM`]).
+///
+/// Built with **zero generic arguments** (`subst.args` must be empty): every monomorphization of
+/// `body.owner` shares this exact single compiled helper.
+pub fn build_mono_outline<A: Allocator + Copy>(
+    body: &BodyView<'_>,
+    checked: &Checked<'_>,
+    sig: &FnSig<'_>,
+    region_index: u32,
+    subst: &mut Subst<'_, '_>,
+    adts: &dyn Adts,
+    alloc: A,
+) -> Result<Built<A>, BuildError> {
+    if !checked.diags.is_empty() {
+        return Err(BuildError::Diagnostics { count: u32::try_from(checked.diags.len()).unwrap_or(u32::MAX) });
+    }
+    if !subst.args.is_empty() {
+        return Err(BuildError::Malformed { what: "a monomorphic outlined helper built with non-empty generic arguments" });
+    }
+    walk::build(body, checked, sig, subst, adts, walk::Kind::MonoOutline(region_index), alloc)
 }
 
 /// Builds the instance of trait method `which` at the `ordinal`-th closure written in `body`

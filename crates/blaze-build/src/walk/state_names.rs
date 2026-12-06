@@ -173,6 +173,7 @@ pub(super) fn task_expr(t: &Task) -> Option<ExprId> {
         | Task::DerefPlace
         | Task::AsmLabelEnd(_)
         | Task::AsmJoin(_)
+        | Task::CallMonoOutline(_)
         | Task::Ref => None,
     }
 }

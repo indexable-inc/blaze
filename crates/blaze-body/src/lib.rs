@@ -23,6 +23,7 @@ pub mod body;
 pub mod build;
 pub mod code;
 pub mod kept;
+pub mod mono_outline;
 pub mod record;
 pub mod text;
 pub mod unified;
@@ -40,6 +41,11 @@ pub use body::{
 };
 pub use build::{AsmOpInput, AsmPieceInput, BodyBuilder, BuildError};
 pub use kept::{KEPT_VERSION, Kept, KeptColumn, KeptError, KeptRoot, TableId};
+pub use mono_outline::{
+    MONO_OUTLINE_DOMAIN_HI, MONO_OUTLINE_DOMAIN_LO, OutlineError, OutlineOpts, OutlineResult,
+    OutlineStats, OutlinedRegion, hash_structural_ty, is_concrete_ty, is_concrete_ty_in_ptys,
+    is_trivially_copy_ty_in_ptys, mono_region_key, outline_monomorphic_regions,
+};
 pub use record::{EncodeError, OpenError, VERSION, encode, open, try_encode};
 pub use text::{ParseError, ParseWhat, PrintError, parse, print};
 pub use unified::{

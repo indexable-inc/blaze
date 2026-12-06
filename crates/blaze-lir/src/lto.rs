@@ -35,16 +35,17 @@ use crate::{
     pgo::{IndirectSiteEntry, PgoSiteTable},
     simplify::{
         AllocRole, EscapeSummary, IndirectTarget, RegBudget, SimplifyError, SsaRegPlan,
-        SuperoptOpts, apply_semantic_proofs_auto, auto_vectorize_loops, dead,
+        SuperoptOpts, aegraph_optimize, apply_semantic_proofs_auto, auto_vectorize_loops, dead,
         devirt::{
             DirectTarget, direct_devirt, find_direct_func_addr_site, find_vtable_load_base,
             sig_fingerprint,
         },
-        eliminate_redundant_checks, fuse_streams, if_convert, memopt::scalarize_small_memops,
-        opt_optimize_fixpoint, optimize_memory, plan_opportunistic_inlining, plan_ssa_regalloc,
-        promote_heap_to_stack, propagate, rewrite_local_aos_to_soa, scalar_replace, schedule_dag,
-        slp_vectorize, speculative_devirt, summarize_escape, superopt_a64, tail_duplicate_dispatch,
-        thread_jumps, unroll_scalar_loops, unswitch_loops, vectorize_memchr_loops,
+        eliminate_redundant_checks, fuse_streams, hoist_loop_invariants, if_convert,
+        memopt::scalarize_small_memops, optimize_memory, plan_opportunistic_inlining,
+        plan_ssa_regalloc, promote_heap_to_stack, propagate, rewrite_local_aos_to_soa,
+        scalar_replace, schedule_dag, slp_vectorize, speculative_devirt, summarize_escape,
+        superopt_a64, tail_duplicate_dispatch, thread_jumps, unroll_scalar_loops, unswitch_loops,
+        vectorize_memchr_loops,
     },
     summary::FnSummary,
 };
@@ -2618,7 +2619,6 @@ impl IndirectProfiles for NoIndirectProfiles {}
 #[derive(Clone, Copy, Debug)]
 pub struct OptLtoOpts {
     pub reg_budget: RegBudget,
-    pub max_aegraph_rounds: u32,
     pub min_devirt_hit_percent: u8,
     pub auto_vectorize: bool,
     pub scalar_unroll: bool,
@@ -2629,7 +2629,6 @@ impl Default for OptLtoOpts {
     fn default() -> Self {
         Self {
             reg_budget: RegBudget::AARCH64,
-            max_aegraph_rounds: 3,
             min_devirt_hit_percent: 80,
             auto_vectorize: true,
             scalar_unroll: true,
@@ -2677,12 +2676,13 @@ fn stamp_pure_call_flags<A: Allocator>(
 }
 
 /// Runs the full cross-function post-inline optimizer pipeline on one body:
-/// `SROA -> prop -> if_convert(4) -> thread_jumps -> prop -> DCE -> stream_fusion -> semproof -> aegraph fixpoint -> BCE -> Loop Unswitching -> if_convert(32) -> Memory LICM/DSE -> local AoS->SoA -> 4x SIMD Auto-Vectorization -> 4x Scalar Unrolling -> Bounded E-Graph Superopt`.
+/// `SROA -> prop -> if_convert(4) -> thread_jumps -> prop -> DCE -> stream_fusion -> semproof -> aegraph -> LICM -> BCE -> Loop Unswitching -> if_convert(32) -> Memory LICM/DSE -> local AoS->SoA -> 4x SIMD Auto-Vectorization -> 4x Scalar Unrolling -> Bounded E-Graph Superopt`.
 fn opt_optimize_body<A: Allocator + Copy>(
     view: View<'_>,
     opts: OptLtoOpts,
     alloc: A,
 ) -> Result<Func<A>, SimplifyError> {
+    let _ = opts.reg_budget;
     let mut cur = if !view.slots.is_empty() {
         scalar_replace(view, alloc)?
     } else {
@@ -2720,9 +2720,15 @@ fn opt_optimize_body<A: Allocator + Copy>(
     {
         cur = sp.func;
     }
-    let ae = opt_optimize_fixpoint(cur.view(), opts.reg_budget, opts.max_aegraph_rounds, |_| 1, alloc)?;
+    let ae = aegraph_optimize(cur.view(), alloc)?;
     let has_loops = ae.stats.loops.natural_loops > 0;
     cur = ae.func;
+    if has_loops {
+        let (hoisted, hoisted_count) = hoist_loop_invariants(cur.view(), alloc)?;
+        if hoisted_count > 0 {
+            cur = hoisted;
+        }
+    }
     let bce_changed = if cur.view().blocks() > 1 {
         let bce = eliminate_redundant_checks(cur.view(), alloc)?;
         let changed = bce.stats.checks_eliminated > 0;
@@ -2754,7 +2760,7 @@ fn opt_optimize_body<A: Allocator + Copy>(
         false
     };
     if bce_changed || unsw_changed || ifc_changed {
-        cur = opt_optimize_fixpoint(cur.view(), opts.reg_budget, 2, |_| 1, alloc)?.func;
+        cur = aegraph_optimize(cur.view(), alloc)?.func;
     }
     let stores = (0..cur.view().len()).filter(|&i| cur.view().op(i) == Op::Store).count();
     if has_loops || stores >= 2 {
