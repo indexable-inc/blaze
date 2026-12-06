@@ -13488,24 +13488,48 @@ fn select_mfunc_ssa<'a>(
             tier: TIER,
             what: "outgoing byval copies",
         })?;
-    let mut slot_off: Vec<u32, Alloc<'a>> = Vec::with_capacity_in(view.slots.len(), alloc);
-    let mut cursor = byval_end;
-    let mut most_slot_align: u32 = 16;
-    for slot in view.slots {
-        let align = 1u32 << u32::from(slot.align);
-        if align > most_slot_align {
-            most_slot_align = align;
+    let raw_slot_bytes: u64 = view.slots.iter().map(|s| u64::from(s.size)).sum();
+    let (slot_off, cursor, most_slot_align) = if view.slots.len() > 1 && raw_slot_bytes > 1024 {
+        let packed = crate::pass::frame::pack_slots(
+            *view,
+            u64::from(byval_end),
+            u64::from(u32::MAX),
+            alloc,
+        )
+        .map_err(|_| TierError::TooLarge {
+            tier: TIER,
+            what: "local stack slots",
+        })?;
+        let end_u32 = u32::try_from(packed.end).map_err(|_| TierError::TooLarge {
+            tier: TIER,
+            what: "local stack slots",
+        })?;
+        let align_u32 = u32::try_from(packed.most_align).map_err(|_| TierError::TooLarge {
+            tier: TIER,
+            what: "local stack slots",
+        })?;
+        (packed.slot_at, end_u32, align_u32)
+    } else {
+        let mut slot_off: Vec<u32, Alloc<'a>> = Vec::with_capacity_in(view.slots.len(), alloc);
+        let mut cursor = byval_end;
+        let mut most_slot_align: u32 = 16;
+        for slot in view.slots {
+            let align = 1u32 << u32::from(slot.align);
+            if align > most_slot_align {
+                most_slot_align = align;
+            }
+            let at = align_up_u32(cursor, align).ok_or(TierError::TooLarge {
+                tier: TIER,
+                what: "local stack slots",
+            })?;
+            slot_off.push(at);
+            cursor = at.checked_add(slot.size).ok_or(TierError::TooLarge {
+                tier: TIER,
+                what: "local stack slots",
+            })?;
         }
-        let at = align_up_u32(cursor, align).ok_or(TierError::TooLarge {
-            tier: TIER,
-            what: "local stack slots",
-        })?;
-        slot_off.push(at);
-        cursor = at.checked_add(slot.size).ok_or(TierError::TooLarge {
-            tier: TIER,
-            what: "local stack slots",
-        })?;
-    }
+        (slot_off, cursor, most_slot_align)
+    };
     let spill_base_off = align_up_u32(cursor, 16).ok_or(TierError::TooLarge {
         tier: TIER,
         what: "stack frame",

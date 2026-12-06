@@ -51,7 +51,7 @@ pub(crate) const BRK_DIV_OVERFLOW: u32 = blaze_code::trap::DIV_OVERFLOW;
 pub(crate) const BRK_UNREACHABLE: u32 = blaze_code::trap::UNREACHABLE;
 
 /// The frame's bound: every `sp` offset is reached by at most two `add`s of 12 bits.
-const FRAME_LIMIT: u64 = 1 << 24;
+pub(crate) const FRAME_LIMIT: u64 = 1 << 24;
 
 /// The register a memory access past its immediate's reach is addressed through: a frame
 /// cell or slot past `sp + 32 KiB` (the 2048th value's cell on), and `mem`'s far offsets.
@@ -212,7 +212,7 @@ pub(crate) fn run<A: Allocator>(
     // variadic register save area (`x0..x7` + `q0..q7`), then the staging words; `sp` aligned to
     // the most any slot asks (pass/frame.rs).
     let cells = frame::layout_cells(view, scratch)?;
-    let slots = frame::pack_slots(view, cells.end, scratch)?;
+    let slots = frame::pack_slots(view, cells.end, FRAME_LIMIT, scratch)?;
     let va_save_at = if !is_naked && is_variadic && isa.os == crate::Os::Linux {
         Some(slots.end.next_multiple_of(16))
     } else {

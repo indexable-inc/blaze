@@ -2284,7 +2284,7 @@ mod std_readiness_tests {
             b.finish_checked().unwrap()
         };
 
-        let packed = crate::pass::frame::pack_slots(func.view(), 0, alloc).expect("packs");
+        let packed = crate::pass::frame::pack_slots(func.view(), 0, crate::pass::FRAME_LIMIT, alloc).expect("packs");
         assert!(
             packed.end <= 2048,
             "32x1KiB dead temps + 2x2KiB disjoint arms must pack into <= 2048 B, got {} B",
@@ -2322,7 +2322,7 @@ mod std_readiness_tests {
             b2.finish_checked().unwrap()
         };
 
-        let packed2 = crate::pass::frame::pack_slots(func2.view(), 0, alloc).expect("packs");
+        let packed2 = crate::pass::frame::pack_slots(func2.view(), 0, crate::pass::FRAME_LIMIT, alloc).expect("packs");
         assert_ne!(packed2.slot_at[0], packed2.slot_at[1], "live slots must not overlap");
         let code2 = crate::tests::emitted(func2.view(), &[]).expect("emits");
         let exec2 = crate::tests::run::place(&code2, |_: crate::Fixup| 0);
@@ -2430,7 +2430,7 @@ mod std_readiness_tests {
             b.finish_checked().unwrap()
         };
 
-        let packed = crate::pass::frame::pack_slots(func.view(), 0, alloc).expect("packs");
+        let packed = crate::pass::frame::pack_slots(func.view(), 0, crate::pass::FRAME_LIMIT, alloc).expect("packs");
         assert_ne!(
             packed.slot_at[0], packed.slot_at[1],
             "loop-carried live slots must never share an offset"
@@ -2473,7 +2473,7 @@ mod std_readiness_tests {
             b.finish_checked().unwrap()
         };
 
-        let packed_big = crate::pass::frame::pack_slots(func_big.view(), 0, alloc).expect("packs 2048 slots");
+        let packed_big = crate::pass::frame::pack_slots(func_big.view(), 0, crate::pass::FRAME_LIMIT, alloc).expect("packs 2048 slots");
         assert_eq!(packed_big.end, (n_slots as u64) * 8);
         let mut seen = blaze_own::Vec::with_capacity_in(n_slots, alloc);
         for &off in packed_big.slot_at.iter() {
@@ -2514,12 +2514,78 @@ mod std_readiness_tests {
             b.finish_checked().unwrap()
         };
 
-        let packed_gap = crate::pass::frame::pack_slots(func_gap.view(), 0, alloc).expect("packs gap");
+        let packed_gap = crate::pass::frame::pack_slots(func_gap.view(), 0, crate::pass::FRAME_LIMIT, alloc).expect("packs gap");
         assert_eq!(packed_gap.slot_at[0], 0);
         assert_eq!(packed_gap.slot_at[1], 64);
         assert_eq!(packed_gap.slot_at[2], 0);
         assert_eq!(packed_gap.slot_at[3], 32, "s3 must first-fit into the 32..64 gap between s2 and s1");
         assert_eq!(packed_gap.end, 128);
+    }
+
+    /// Regression test: `EmitProfile::Fast` (AArch64 `misel` + x86-64 `emit_opt_x64`) must pack
+    /// disjoint large stack slots via `pack_slots` instead of laying them out linearly so loop-free
+    /// dispatchers compiled without SROA never overflow Linux's 8 MiB main stack.
+    #[test]
+    fn fast_tier_packs_disjoint_large_stack_slots() {
+        let alloc = test_alloc();
+        let func = {
+            let mut b = Builder::<Alloc<'static>, Full>::new_in(64, alloc);
+            let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::I64)], &[Param::of(Ty::I64)]);
+            b.set_signature(sig);
+            let entry = b.create_block(BlockKind::Normal);
+            b.begin(entry);
+            let mut acc = b.param(Ty::I64);
+            // 32 sequential 1 KiB temporaries bounded by SlotLive/SlotDead = 32 KiB raw, 1 KiB packed.
+            for i in 0u64..32 {
+                let s = b.slot(1024, 4, SlotKind::Temp);
+                b.slot_live(s);
+                let p = b.slot_addr(s);
+                let k = b.iconst(Ty::I64, u128::from(i + 1));
+                b.store(Flags::NONE, k, p, 0, MemAttrs::aligned(3));
+                let v = b.load(Ty::I64, Flags::NONE, p, 0, MemAttrs::aligned(3));
+                acc = b.binary(Op::Add, Flags::NONE, acc, v);
+                b.slot_dead(s);
+            }
+            b.ret(&[acc]);
+            b.finish_checked().unwrap()
+        };
+
+        let verified = verify(func.view()).expect("LIR verifies");
+        let a64 = crate::opt::Optimizer::fast()
+            .emit(verified, &NoNames, MAC_ARM64, alloc)
+            .expect("AArch64 Fast-tier emits");
+        // Verify AArch64 prologue allocates <= 4 KiB (not 32 KiB): scan for `sub sp, sp, #imm12`
+        // (encoded as `0xd100_03ff` | `(imm12 << 10)` or shifted by 12 with `shift=1` `0xd140_03ff`).
+        let mut max_sub_sp = 0u32;
+        for chunk in a64.code.chunks_exact(4) {
+            let w = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+            if (w & 0xff80_03ff) == 0xd100_03ff {
+                let imm12 = (w >> 10) & 0xfff;
+                let shift = if (w & (1 << 22)) != 0 { 12 } else { 0 };
+                max_sub_sp = max_sub_sp.max(imm12 << shift);
+            }
+        }
+        assert!(
+            max_sub_sp < 4096,
+            "AArch64 Fast-tier must pack 32x1KiB disjoint slots below 4 KiB frame, got sub sp #{max_sub_sp}"
+        );
+        #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+        {
+            let (exec, _) = load_exec(a64);
+            // SAFETY: `func` has signature `extern "C" fn(u64) -> u64`.
+            let f = unsafe { exec.as_fn::<extern "C" fn(u64) -> u64>() };
+            assert_eq!(f(10), 10 + 528);
+        }
+
+        let x64 = crate::opt::x86_64::emit_opt_x64(
+            func.view(),
+            &NoNames,
+            crate::opt::CallMode::DirectBl,
+            0,
+            alloc,
+        )
+        .expect("x86-64 emits packed disjoint slots");
+        assert!(!x64.code.is_empty());
     }
 
     /// Regression test for the `crypto_bigint::Uint::<4>::from_be_slice` infinite loop:
