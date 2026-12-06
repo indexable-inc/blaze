@@ -648,7 +648,7 @@ fn assoc_type_name_str<'n, S: NamesSource<'n>>(names: S, keys: &Keys, trait_: It
 }
 
 /// Extracts the `impl ...` header before `{` from a body-local `impl`'s text.
-fn local_impl_header(text: &str) -> Option<&str> {
+pub(crate) fn local_impl_header(text: &str) -> Option<&str> {
     let head = text.split('{').next()?;
     let at = head.match_indices("impl").map(|(i, _)| i).find(|&i| {
         let before = head.get(..i).and_then(|s| s.chars().next_back());

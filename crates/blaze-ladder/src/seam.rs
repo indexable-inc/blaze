@@ -490,6 +490,12 @@ pub trait FrontEnd {
         let t = self.function(i).text;
         (!t.is_empty()).then_some(t)
     }
+    /// Enclosing `impl<...> ...` header text (before `{`) for an impl method row `i`, available
+    /// purely from immutable head metadata without checking any body. Returns `None` for free
+    /// functions, trait declarations, constructors, and synthetic/textless rows.
+    fn impl_header_text(&self, _i: usize) -> Option<&str> {
+        None
+    }
     /// Optional command-scoped shared lazy front-end cache (for sharing converged polymorphization
     /// summaries across parallel export workers and worker epoch resets).
     fn shared_front(&self) -> Option<crate::front2::program::lazy::SharedLazyFrontHandle> {
