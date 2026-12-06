@@ -1487,6 +1487,29 @@ impl<'f> Looked<'f> {
         (index != NO_LOOK).then(|| self.looks.get(index as usize)).flatten()
     }
 
+    /// Settled [`Stamp`] extracted directly from row `i`'s batched `Look` (zero extra stat
+    /// syscall) when the look saw a plain file or directory (`EntryKind::File | EntryKind::Dir`)
+    /// with a non-zero inode and `stamps.look_proves` accepts it.
+    fn settled_stamp(&self, stamps: &impl Stamps, i: usize) -> Option<Stamp> {
+        let look = self.look(i, 0)?;
+        let dir = match look.kind {
+            bstd::fs::EntryKind::File => false,
+            bstd::fs::EntryKind::Dir => true,
+            _ => return None,
+        };
+        if look.ino == 0 {
+            return None;
+        }
+        let stamp = Stamp {
+            len: look.len,
+            mtime_ns: look.modified_ns,
+            ctime_ns: look.changed_ns,
+            ino: look.ino,
+            dev: look.dev,
+        };
+        stamps.look_proves(stamp, look, dir).then_some(stamp)
+    }
+
     /// Row `old`'s (at `i`) state as the table has it, when its looks prove it stands; `None`:
     /// the loop's own path decides it.
     fn proves<W: Walk>(&self, stamps: &impl Stamps, i: usize, old: &Leaf) -> Option<(u8, Option<Stamp>, ContentId)> {
@@ -1807,7 +1830,15 @@ impl<S: Stamps> Follow<S> {
                             });
                             let before_stamp = match kind {
                                 crate::engine_script_reads::ReadKind::File | crate::engine_script_reads::ReadKind::Listing => {
-                                    crate::engine_script_reads::settled_path_stamp(&cx, root, &self.stamps, self.plant, path)
+                                    // Reuse the already-completed batched `facts_of` look when
+                                    // available (zero extra serial `stat`), falling back to a
+                                    // direct stat only when no look was fetched (serial walk or
+                                    // non-`DIRECT_PATH` row).
+                                    if looked.look(i, 0).is_some() {
+                                        looked.settled_stamp(&self.stamps, i)
+                                    } else {
+                                        crate::engine_script_reads::settled_path_stamp(&cx, root, &self.stamps, self.plant, path)
+                                    }
                                 }
                                 crate::engine_script_reads::ReadKind::Stat | crate::engine_script_reads::ReadKind::Git => None,
                             };
@@ -1825,17 +1856,23 @@ impl<S: Stamps> Follow<S> {
                                 asked.event("asked");
                                 let (flags, _, id) = checkout.row(kind, path)?;
                                 asked.event("answered");
-                                let stamp = match crate::engine_script_reads::settled_meta_stamp(&cx, root, &self.stamps, self.plant, kind, path, id) {
-                                    Some(stamp) => Some(stamp),
-                                    None if matches!(kind, crate::engine_script_reads::ReadKind::File | crate::engine_script_reads::ReadKind::Listing)
-                                        && before_stamp.is_some()
-                                        && id != crate::engine_script_reads::NONE
-                                        && id != crate::engine_script_reads::DENIED =>
-                                    {
-                                        let after_stamp = crate::engine_script_reads::settled_path_stamp(&cx, root, &self.stamps, self.plant, path);
-                                        (after_stamp == before_stamp).then_some(before_stamp).flatten()
-                                    }
-                                    None => None,
+                                let meta_only = match kind {
+                                    crate::engine_script_reads::ReadKind::Stat => true,
+                                    crate::engine_script_reads::ReadKind::File => id == crate::engine_script_reads::NOT_A_FILE,
+                                    crate::engine_script_reads::ReadKind::Listing => id == crate::engine_script_reads::NOT_A_FOLDER,
+                                    crate::engine_script_reads::ReadKind::Git => false,
+                                };
+                                let stamp = if meta_only {
+                                    crate::engine_script_reads::settled_meta_stamp(&cx, root, &self.stamps, self.plant, kind, path, id)
+                                } else if matches!(kind, crate::engine_script_reads::ReadKind::File | crate::engine_script_reads::ReadKind::Listing)
+                                    && before_stamp.is_some()
+                                    && id != crate::engine_script_reads::NONE
+                                    && id != crate::engine_script_reads::DENIED
+                                {
+                                    let after_stamp = crate::engine_script_reads::settled_meta_stamp(&cx, root, &self.stamps, self.plant, kind, path, id);
+                                    (after_stamp == before_stamp).then_some(before_stamp).flatten()
+                                } else {
+                                    None
                                 };
                                 (flags, stamp, id)
                             }
@@ -2692,6 +2729,95 @@ mod tests {
         assert!(stat_checkout_entry(&cx, &root, "../../../../nope.rs").ok().is_some_and(|m| m.is_none()));
         let missing = read_checkout_file(&cx, &root, "../../../../nope.rs", &mut buf);
         assert!(matches!(missing, Err(Unread::Fs(ref e)) if e.kind == FsKind::NotFound));
+    }
+
+    /// Causal regression test (Rule 23):
+    /// 1. `settled_meta_stamp` stamps settled regular `ReadKind::File` and `ReadKind::Listing`
+    ///    reads (and returns `None` for racy/unsettled, kind-mismatched, `NONE`, or `DENIED` reads).
+    /// 2. Batched `Follow::follow_served` proves unchanged `DIRECT_PATH` `ScriptFile` and
+    ///    `ScriptListing` rows via `Looked::proves` (`looks.proved == 2`) without touching
+    ///    `CheckoutSweep::row` (verified causally by giving `Tree::Mem` canary bytes that are NOT
+    ///    read while the stamp holds).
+    /// 3. When the file's stamp changes, `Looked::proves` rejects it (`looks.proved == 1`),
+    ///    `CheckoutSweep::row` re-hashes the new bytes, and `followed.changed` reports the edit.
+    #[test]
+    fn served_script_file_and_listing_rows_validate_by_batched_stamp_and_rehash_on_edit() {
+        use core::time::Duration;
+        use crate::engine_script_reads::{CheckoutSweep, DENIED, NONE, NOT_A_FILE, NOT_A_FOLDER, ReadKind, settled_meta_stamp};
+        use blaze_proc_macro::script_sandbox::{self, Tree};
+
+        let io = Io::simulated(SimWorld::new(1101, Limits::USUAL));
+        let cx = io.cx(BUDGET, TASK_FRAME).expect("root cx");
+        let fs = io.need_fs().expect("fs");
+        let clock = io.need_clock().expect("clock");
+        let root = fs.open_dir(&cx, &Path::new("ws").expect("ws")).expect("open ws");
+
+        let v1_bytes = b"version-one-payload\n";
+        let v2_bytes = b"version-two-edited-payload!\n";
+        root.publish(&cx, &Path::new("crates/pkg/data.txt").expect("data"), Content::bytes(v1_bytes), Durable::No).expect("write v1");
+
+        // Racy (unsettled) stamp right after write must return `None` (zero TOCTOU).
+        let racy_stamps = FromMeta::now(&clock);
+        let v1_digest = script_sandbox::file_answer(v1_bytes);
+        let dir_digest = script_sandbox::listing_answer([(b"data.txt".as_slice(), false)].into_iter());
+        assert_eq!(settled_meta_stamp(&cx, &root, &racy_stamps, Plant::None, ReadKind::File, "crates/pkg/data.txt", v1_digest), None, "racy file must not be stamped");
+        assert_eq!(settled_meta_stamp(&cx, &root, &racy_stamps, Plant::None, ReadKind::Listing, "crates/pkg", dir_digest), None, "racy dir must not be stamped");
+
+        // Advance past clock granularity so stamps settle.
+        clock.sleep(&cx, Duration::from_millis(50)).expect("tick 1");
+        let settled_stamps = FromMeta::now(&clock);
+        let file_stamp = settled_meta_stamp(&cx, &root, &settled_stamps, Plant::None, ReadKind::File, "crates/pkg/data.txt", v1_digest)
+            .expect("settled regular ScriptFile must receive a Stamp");
+        let dir_stamp = settled_meta_stamp(&cx, &root, &settled_stamps, Plant::None, ReadKind::Listing, "crates/pkg", dir_digest)
+            .expect("settled ScriptListing dir must receive a Stamp");
+
+        // Kind mismatches, NONE, and DENIED must return `None`.
+        assert_eq!(settled_meta_stamp(&cx, &root, &settled_stamps, Plant::None, ReadKind::File, "crates/pkg/data.txt", NOT_A_FILE), None);
+        assert_eq!(settled_meta_stamp(&cx, &root, &settled_stamps, Plant::None, ReadKind::Listing, "crates/pkg", NOT_A_FOLDER), None);
+        assert_eq!(settled_meta_stamp(&cx, &root, &settled_stamps, Plant::None, ReadKind::File, "crates/pkg/data.txt", NONE), None);
+        assert_eq!(settled_meta_stamp(&cx, &root, &settled_stamps, Plant::None, ReadKind::File, "crates/pkg/data.txt", DENIED), None);
+
+        let frame = cx.frame();
+        let mut initial = Rows::new_in(frame);
+        initial.push(LeafKind::ScriptFile, DIRECT_PATH, "crates/pkg/data.txt", Some(file_stamp), v1_digest);
+        initial.push(LeafKind::ScriptListing, DIRECT_PATH, "crates/pkg", Some(dir_stamp), dir_digest);
+        let table_bytes = Leaves::bytes_in(&initial, frame).expect("encode leaves");
+        let (leaves, _) = Leaves::of(&table_bytes).expect("parse leaves");
+
+        // Causal canary: `Tree::Mem` holds DIFFERENT bytes (`canary`). Because both rows have
+        // settled matching stamps, `Looked::proves` must prove both (`looks.proved == 2`) and
+        // NEVER invoke `CheckoutSweep::row` (keeping `v1_digest`, not `canary`).
+        let canary_tree = Tree::Mem {
+            files: std::sync::Arc::new(std::vec![(std::string::String::from("crates/pkg/data.txt"), b"CANARY-MUST-NOT-BE-READ".to_vec())]),
+            submodules: std::sync::Arc::from([]),
+            git: None,
+        };
+        let mut canary_sweep = CheckoutSweep::new(canary_tree, blaze_own::testing::heap().alloc(), frame);
+        let follow = Follow { stamps: settled_stamps, plant: Plant::None };
+        let (unchanged, _) = follow.follow_served(&cx, &root, None, &leaves, None, Some(&mut canary_sweep), frame).expect("follow unchanged");
+        assert_eq!(unchanged.looks.proved, 2, "both ScriptFile and ScriptListing must be proved by batched facts_of without re-hashing");
+        assert!(!unchanged.changed(0) && !unchanged.changed(1), "unchanged rows must not move");
+        assert_eq!(unchanged.now.rows[0].id, v1_digest, "batched stamp proof must skip served-tree re-hash");
+
+        // Now edit `crates/pkg/data.txt` so its stamp moves; `Looked::proves` must reject it and
+        // `CheckoutSweep::row` must re-hash the new bytes (`v2_bytes`), while the untouched
+        // `ScriptListing` row still validates via `Looked::proves`.
+        root.publish(&cx, &Path::new("crates/pkg/data.txt").expect("data"), Content::bytes(v2_bytes), Durable::No).expect("write v2");
+        clock.sleep(&cx, Duration::from_millis(50)).expect("tick 2");
+        let v2_digest = script_sandbox::file_answer(v2_bytes);
+        let edited_tree = Tree::Mem {
+            files: std::sync::Arc::new(std::vec![(std::string::String::from("crates/pkg/data.txt"), v2_bytes.to_vec())]),
+            submodules: std::sync::Arc::from([]),
+            git: None,
+        };
+        let mut edited_sweep = CheckoutSweep::new(edited_tree, blaze_own::testing::heap().alloc(), frame);
+        let follow2 = Follow { stamps: FromMeta::now(&clock), plant: Plant::None };
+        let (edited, _) = follow2.follow_served(&cx, &root, None, &leaves, None, Some(&mut edited_sweep), frame).expect("follow edited");
+        assert_eq!(edited.looks.proved, 1, "only the untouched ScriptListing proves; edited ScriptFile must miss and re-hash");
+        assert!(edited.changed(0), "edited ScriptFile must be marked changed");
+        assert_eq!(edited.now.rows[0].id, v2_digest, "edited ScriptFile must re-hash new bytes");
+        assert!(edited.now.rows[0].stamp.is_some(), "re-hashed settled ScriptFile must capture new stamp");
+        assert!(!edited.changed(1), "untouched ScriptListing must stay unchanged");
     }
 }
 

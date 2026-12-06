@@ -999,6 +999,10 @@ fn check_x64_subset(view: &View<'_>, has_fma: bool, has_avx2: bool, has_avx512: 
                     | Op::Sub
                     | Op::Neg
                     | Op::Mul
+                    | Op::UaddSat
+                    | Op::UsubSat
+                    | Op::SaddSat
+                    | Op::SsubSat
                     | Op::And
                     | Op::Or
                     | Op::Xor
@@ -1006,6 +1010,14 @@ fn check_x64_subset(view: &View<'_>, has_fma: bool, has_avx2: bool, has_avx512: 
                     | Op::Shl
                     | Op::Lshr
                     | Op::Ashr
+                    | Op::Bswap
+                    | Op::Clz
+                    | Op::Ctz
+                    | Op::Popcnt
+                    | Op::Umin
+                    | Op::Umax
+                    | Op::Smin
+                    | Op::Smax
                     | Op::Zext
                     | Op::Sext
                     | Op::Select
@@ -1016,7 +1028,7 @@ fn check_x64_subset(view: &View<'_>, has_fma: bool, has_avx2: bool, has_avx512: 
                     | Op::InvokeIndirect
                     | Op::TailCall
                     | Op::TailCallIndirect
-            );
+            ) || (func_abi == X64Abi::SysV64 && matches!(op, Op::Udiv | Op::Sdiv | Op::Urem | Op::Srem));
             if !ok_128 {
                 return Err(TierError::Refused { tier: TIER, inst: Some(u32_of(inst)), what: "unsupported x86-64 i128 op" });
             }
@@ -1162,7 +1174,12 @@ fn check_x64_subset(view: &View<'_>, has_fma: bool, has_avx2: bool, has_avx512: 
                     return Err(TierError::Refused { tier: TIER, inst: Some(u32_of(inst)), what: "unsupported x86-64 overflow op" });
                 }
             }
-            Op::UaddSat | Op::SaddSat | Op::UsubSat | Op::SsubSat | Op::Bitrev => {
+            Op::UaddSat | Op::SaddSat | Op::UsubSat | Op::SsubSat => {
+                if (!matches!(ty.bits(64), 8 | 16 | 32 | 64) && !is_i128_ty(ty)) || is_fp_ty(ty).is_some() {
+                    return Err(TierError::Refused { tier: TIER, inst: Some(u32_of(inst)), what: "unsupported x86-64 sat/bitrev width" });
+                }
+            }
+            Op::Bitrev => {
                 if !matches!(ty.bits(64), 8 | 16 | 32 | 64) || is_fp_ty(ty).is_some() {
                     return Err(TierError::Refused { tier: TIER, inst: Some(u32_of(inst)), what: "unsupported x86-64 sat/bitrev width" });
                 }
@@ -2681,6 +2698,8 @@ fn emit_opt_x64_inner<'a>(
                     call_sites.push((inst, func_abi));
                 } else if matches!(op, Op::TlsAddr | Op::Resume | Op::Asm) {
                     call_sites.push((inst, func_abi));
+                } else if is_i128_ty(ty_at(view.tys, inst)) && matches!(op, Op::Udiv | Op::Sdiv | Op::Urem | Op::Srem) {
+                    call_sites.push((inst, func_abi));
                 }
                 if let Some(slot) = use_weight.get_mut(inst) {
                     *slot = slot.saturating_add(bw);
@@ -3515,7 +3534,8 @@ fn emit_x64_body<'a>(
                 inst += 1;
                 continue;
             }
-            let (next_code, i128_handled) = emit_x64_i128_inst(&ctx, code, inst, op, ty, bits)?;
+            let (next_code, i128_handled) =
+                emit_x64_i128_inst(&ctx, code, &mut out, &mut gpr_moves, inst, op, ty, bits)?;
             code = next_code;
             if i128_handled {
                 inst += 1;
@@ -4620,11 +4640,17 @@ fn emit_x64_vec_inst<'a>(
 
 /// Emits native x86-64 2-GPR (`GprPair` / `PairSpill`) machine code for `Ty::I128` instructions:
 /// constants, `Add` (`add+adc`), `Sub` (`sub+sbb`), `Neg`, `Mul` (`mul` + cross `imul`),
-/// `And`/`Or`/`Xor`/`Not`, `Shl`/`Lshr`/`Ashr` (`shld`/`shrd` + shift >= 64), `Icmp` (signed &
-/// unsigned 128-bit compare), `Zext`/`Sext`/`Trunc`, `Select`, and 128-bit `Load`/`Store`.
+/// `Udiv`/`Sdiv`/`Urem`/`Srem` (with traps + SysV64 `__udivti3`/`__divti3`/`__umodti3`/`__modti3`),
+/// `UaddSat`/`UsubSat`/`SaddSat`/`SsubSat`, `And`/`Or`/`Xor`/`Not`, `Shl`/`Lshr`/`Ashr`
+/// (`shld`/`shrd` + shift >= 64), `Bswap`, `Clz`/`Ctz`/`Popcnt`, `Umin`/`Umax`/`Smin`/`Smax`,
+/// `Icmp` (signed & unsigned 128-bit compare), `Zext`/`Sext`/`Trunc`, `Select`, and 128-bit
+/// `Load`/`Store`.
+#[expect(clippy::too_many_arguments, reason = "i128 opcode emission in Phase 4")]
 fn emit_x64_i128_inst<'a>(
     ctx: &X64EmitCtx<'_, 'a>,
     mut code: Vec<u8, Alloc<'a>>,
+    out: &mut Emitted<'a>,
+    gpr_moves: &mut Vec<(X64Loc, X64Loc), Alloc<'a>>,
     inst: usize,
     op: Op,
     ty: Ty,
@@ -4748,9 +4774,11 @@ fn emit_x64_i128_inst<'a>(
         return Ok((code, false));
     }
 
-    // 4. All instructions producing a `Ty::I128` result (calls are handled by `emit_x64_fp_call_ctrl_inst`).
+    // 4. All instructions producing a `Ty::I128` result (calls/invokes are handled by `emit_x64_fp_call_ctrl_inst`).
     match op {
-        Op::Call | Op::CallIndirect | Op::TailCall | Op::TailCallIndirect => return Ok((code, false)),
+        Op::Call | Op::CallIndirect | Op::Invoke | Op::InvokeIndirect | Op::TailCall | Op::TailCallIndirect => {
+            return Ok((code, false));
+        }
         Op::Param => {}
         Op::Uninit => {
             x64::mov_imm64(&mut code, R10, 0);
@@ -5128,6 +5156,285 @@ fn emit_x64_i128_inst<'a>(
             }
             x64::mov_rr(&mut code, true, R11, R10);
             x64::shift_ri(&mut code, true, 7, R11, 63);
+            ctx.store_pair_from_scratch(&mut code, dst_loc, R10, R11);
+        }
+        Op::Udiv | Op::Sdiv | Op::Urem | Op::Srem => {
+            let at = to_idx(at_u32(view.data, inst));
+            let (lhs, rhs) = (at_u32(view.extra, at), at_u32(view.extra, at + 1));
+            gpr_moves.clear();
+            for (v, r_lo, r_hi) in [(lhs, RDI, RSI), (rhs, RDX, RCX)] {
+                match at_loc(loc_of, to_idx(v)) {
+                    X64Loc::GprPair(s_lo, s_hi) => {
+                        gpr_moves.push((X64Loc::Gpr(r_lo), X64Loc::Gpr(s_lo)));
+                        gpr_moves.push((X64Loc::Gpr(r_hi), X64Loc::Gpr(s_hi)));
+                    }
+                    X64Loc::PairSpill(s0, s1) => {
+                        gpr_moves.push((X64Loc::Gpr(r_lo), X64Loc::GprSpill(s0)));
+                        gpr_moves.push((X64Loc::Gpr(r_hi), X64Loc::GprSpill(s1)));
+                    }
+                    _ => {
+                        return Err(TierError::Refused { tier: TIER, inst: Some(v), what: "expected x64 i128 pair" });
+                    }
+                }
+            }
+            emit_parallel_x64_gpr(&mut code, gpr_moves, spill_base);
+            // 1. Divisor-is-zero trap (`(RDX | RCX) == 0 -> ud2`).
+            x64::mov_rr(&mut code, true, R10, RDX);
+            x64::alu_rr(&mut code, true, 0x09, R10, RCX);
+            x64::jcc_rel8(&mut code, Cc::Ne, 2);
+            out.traps.push(TrapRow {
+                at: u32_of(code.len()),
+                kind: TrapKind::Intrinsic,
+                site: None,
+                held: Held::Unknown,
+                subject: None,
+            });
+            x64::ud2(&mut code);
+            // 2. Signed `i128::MIN / -1` overflow trap (`Sdiv` only; `Srem` of `MIN % -1` is 0).
+            if op == Op::Sdiv {
+                x64::mov_rr(&mut code, true, R10, RDX);
+                x64::alu_rr(&mut code, true, 0x21, R10, RCX);
+                x64::alu_ri(&mut code, true, 7, R10, -1);
+                let skip_ovf = x64::jcc_rel32(&mut code, Cc::Ne);
+                x64::mov_imm64(&mut code, R10, 1u64 << 63);
+                x64::alu_rr(&mut code, true, 0x31, R10, RSI);
+                x64::alu_rr(&mut code, true, 0x09, R10, RDI);
+                x64::jcc_rel8(&mut code, Cc::Ne, 2);
+                out.traps.push(TrapRow {
+                    at: u32_of(code.len()),
+                    kind: TrapKind::Intrinsic,
+                    site: None,
+                    held: Held::Unknown,
+                    subject: None,
+                });
+                x64::ud2(&mut code);
+                let ok_off = code.len();
+                patch_rel32(&mut code, skip_ovf, ok_off);
+            }
+            let rname = match op {
+                Op::Udiv => "__udivti3",
+                Op::Urem => "__umodti3",
+                Op::Sdiv => "__divti3",
+                _ => "__modti3",
+            };
+            let target = resolve_x64_c_routine(rname, out);
+            let call_start = u32_of(code.len());
+            match ctx.call_mode {
+                CallMode::DirectBl => {
+                    let disp_at = u32_of(x64::call_rel32(&mut code));
+                    out.relocs.push(Reloc { at: disp_at, in_relro: false, kind: RelocKind::Pc32, target, addend: -4 });
+                }
+                CallMode::GotSlot => {
+                    let disp_at = u32_of(x64::call_rip_got(&mut code));
+                    out.relocs.push(Reloc { at: disp_at, in_relro: false, kind: RelocKind::GotPc32, target, addend: -4 });
+                }
+            }
+            let call_len = u32_of(code.len()) - call_start;
+            if ctx.has_landing {
+                out.unwind.push(blaze_code::unwind::Row {
+                    start: call_start,
+                    len: call_len,
+                    landing: 0,
+                    action: blaze_code::unwind::Action::Continue,
+                });
+            }
+            match dst_loc {
+                X64Loc::GprPair(d_lo, d_hi) => {
+                    gpr_moves.clear();
+                    gpr_moves.push((X64Loc::Gpr(d_lo), X64Loc::Gpr(RAX)));
+                    gpr_moves.push((X64Loc::Gpr(d_hi), X64Loc::Gpr(RDX)));
+                    emit_parallel_x64_gpr(&mut code, gpr_moves, spill_base);
+                }
+                X64Loc::PairSpill(s0, s1) => {
+                    x64::store_disp(&mut code, 8, RAX, RSP, spill_off(spill_base, s0));
+                    x64::store_disp(&mut code, 8, RDX, RSP, spill_off(spill_base, s1));
+                }
+                _ => {}
+            }
+        }
+        Op::UaddSat | Op::UsubSat | Op::SaddSat | Op::SsubSat => {
+            let at = to_idx(at_u32(view.data, inst));
+            let (lhs, rhs) = (at_u32(view.extra, at), at_u32(view.extra, at + 1));
+            let is_sub = matches!(op, Op::UsubSat | Op::SsubSat);
+            let ra_lo = ctx.load_pair_half(&mut code, lhs, false, R10, 0)?;
+            if ra_lo != R10 {
+                x64::mov_rr(&mut code, true, R10, ra_lo);
+            }
+            let rb_lo = ctx.load_pair_half(&mut code, rhs, false, R11, 0)?;
+            x64::alu_rr(&mut code, true, if is_sub { 0x29 } else { 0x01 }, R10, rb_lo);
+            let ra_hi = ctx.load_pair_half(&mut code, lhs, true, R11, 0)?;
+            if ra_hi != R11 {
+                x64::mov_rr(&mut code, true, R11, ra_hi);
+            }
+            match at_loc(loc_of, to_idx(rhs)) {
+                X64Loc::GprPair(_, rb_hi) => {
+                    if is_sub {
+                        x64::sbb_rr(&mut code, R11, rb_hi);
+                    } else {
+                        x64::adc_rr(&mut code, R11, rb_hi);
+                    }
+                }
+                X64Loc::PairSpill(_, sb_hi) => {
+                    let off = spill_off(spill_base, sb_hi);
+                    if is_sub {
+                        x64::sbb_rm(&mut code, R11, RSP, off);
+                    } else {
+                        x64::adc_rm(&mut code, R11, RSP, off);
+                    }
+                }
+                _ => {
+                    return Err(TierError::Refused { tier: TIER, inst: Some(rhs), what: "expected x64 i128 pair" });
+                }
+            }
+            match op {
+                Op::UaddSat => {
+                    let done = x64::jcc_rel32(&mut code, Cc::Ae);
+                    x64::mov_imm64(&mut code, R10, u64::MAX);
+                    x64::mov_imm64(&mut code, R11, u64::MAX);
+                    let done_off = code.len();
+                    patch_rel32(&mut code, done, done_off);
+                }
+                Op::UsubSat => {
+                    let done = x64::jcc_rel32(&mut code, Cc::Ae);
+                    x64::mov_imm64(&mut code, R10, 0);
+                    x64::mov_imm64(&mut code, R11, 0);
+                    let done_off = code.len();
+                    patch_rel32(&mut code, done, done_off);
+                }
+                _ => {
+                    let no_ovf = x64::jcc_rel32(&mut code, Cc::No);
+                    // Signed overflow: SF==1 means wrapped negative => positive overflow => i128::MAX.
+                    let to_pos = x64::jcc_rel32(&mut code, Cc::S);
+                    x64::mov_imm64(&mut code, R10, 0);
+                    x64::mov_imm64(&mut code, R11, 1u64 << 63);
+                    let to_done = x64::jmp_rel32(&mut code);
+                    let pos_off = code.len();
+                    patch_rel32(&mut code, to_pos, pos_off);
+                    x64::mov_imm64(&mut code, R10, u64::MAX);
+                    x64::mov_imm64(&mut code, R11, i64::MAX.cast_unsigned());
+                    let done_off = code.len();
+                    patch_rel32(&mut code, no_ovf, done_off);
+                    patch_rel32(&mut code, to_done, done_off);
+                }
+            }
+            ctx.store_pair_from_scratch(&mut code, dst_loc, R10, R11);
+        }
+        Op::Bswap => {
+            let src_v = at_u32(view.data, inst);
+            let r_hi = ctx.load_pair_half(&mut code, src_v, true, R10, 0)?;
+            if r_hi != R10 {
+                x64::mov_rr(&mut code, true, R10, r_hi);
+            }
+            let r_lo = ctx.load_pair_half(&mut code, src_v, false, R11, 0)?;
+            if r_lo != R11 {
+                x64::mov_rr(&mut code, true, R11, r_lo);
+            }
+            x64::bswap(&mut code, true, R10);
+            x64::bswap(&mut code, true, R11);
+            ctx.store_pair_from_scratch(&mut code, dst_loc, R10, R11);
+        }
+        Op::Clz => {
+            let src_v = at_u32(view.data, inst);
+            let r_hi = ctx.load_pair_half(&mut code, src_v, true, R10, 0)?;
+            x64::test_rr(&mut code, true, r_hi, r_hi);
+            let hi_zero = x64::jcc_rel32(&mut code, Cc::E);
+            x64::bsr(&mut code, true, R10, r_hi);
+            x64::alu_ri(&mut code, true, 6, R10, 63);
+            let to_done1 = x64::jmp_rel32(&mut code);
+            let hi_zero_off = code.len();
+            patch_rel32(&mut code, hi_zero, hi_zero_off);
+            let r_lo = ctx.load_pair_half(&mut code, src_v, false, R10, 0)?;
+            x64::test_rr(&mut code, true, r_lo, r_lo);
+            let lo_zero = x64::jcc_rel32(&mut code, Cc::E);
+            x64::bsr(&mut code, true, R10, r_lo);
+            x64::alu_ri(&mut code, true, 6, R10, 63);
+            x64::alu_ri(&mut code, true, 0, R10, 64);
+            let to_done2 = x64::jmp_rel32(&mut code);
+            let lo_zero_off = code.len();
+            patch_rel32(&mut code, lo_zero, lo_zero_off);
+            x64::mov_imm64(&mut code, R10, 128);
+            let done_off = code.len();
+            patch_rel32(&mut code, to_done1, done_off);
+            patch_rel32(&mut code, to_done2, done_off);
+            x64::mov_imm64(&mut code, R11, 0);
+            ctx.store_pair_from_scratch(&mut code, dst_loc, R10, R11);
+        }
+        Op::Ctz => {
+            let src_v = at_u32(view.data, inst);
+            let r_lo = ctx.load_pair_half(&mut code, src_v, false, R10, 0)?;
+            x64::test_rr(&mut code, true, r_lo, r_lo);
+            let lo_zero = x64::jcc_rel32(&mut code, Cc::E);
+            x64::bsf(&mut code, true, R10, r_lo);
+            let to_done1 = x64::jmp_rel32(&mut code);
+            let lo_zero_off = code.len();
+            patch_rel32(&mut code, lo_zero, lo_zero_off);
+            let r_hi = ctx.load_pair_half(&mut code, src_v, true, R10, 0)?;
+            x64::test_rr(&mut code, true, r_hi, r_hi);
+            let hi_zero = x64::jcc_rel32(&mut code, Cc::E);
+            x64::bsf(&mut code, true, R10, r_hi);
+            x64::alu_ri(&mut code, true, 0, R10, 64);
+            let to_done2 = x64::jmp_rel32(&mut code);
+            let hi_zero_off = code.len();
+            patch_rel32(&mut code, hi_zero, hi_zero_off);
+            x64::mov_imm64(&mut code, R10, 128);
+            let done_off = code.len();
+            patch_rel32(&mut code, to_done1, done_off);
+            patch_rel32(&mut code, to_done2, done_off);
+            x64::mov_imm64(&mut code, R11, 0);
+            ctx.store_pair_from_scratch(&mut code, dst_loc, R10, R11);
+        }
+        Op::Popcnt => {
+            let src_v = at_u32(view.data, inst);
+            let r_lo = ctx.load_pair_half(&mut code, src_v, false, R10, 0)?;
+            x64::popcnt(&mut code, true, R10, r_lo);
+            let r_hi = ctx.load_pair_half(&mut code, src_v, true, R11, 0)?;
+            x64::popcnt(&mut code, true, R11, r_hi);
+            x64::alu_rr(&mut code, true, 0x01, R10, R11);
+            x64::mov_imm64(&mut code, R11, 0);
+            ctx.store_pair_from_scratch(&mut code, dst_loc, R10, R11);
+        }
+        Op::Umin | Op::Umax | Op::Smin | Op::Smax => {
+            let at = to_idx(at_u32(view.data, inst));
+            let (a_v, b_v) = (at_u32(view.extra, at), at_u32(view.extra, at + 1));
+            let (hi_cc, lo_cc) = match op {
+                Op::Umin => (Cc::B, Cc::B),
+                Op::Umax => (Cc::A, Cc::A),
+                Op::Smin => (Cc::L, Cc::B),
+                _ => (Cc::G, Cc::A),
+            };
+            let r_ahi = ctx.load_pair_half(&mut code, a_v, true, R10, 0)?;
+            let r_bhi = ctx.load_pair_half(&mut code, b_v, true, R11, 0)?;
+            x64::alu_rr(&mut code, true, 0x39, r_ahi, r_bhi);
+            let pick_a_hi = x64::jcc_rel32(&mut code, hi_cc);
+            let pick_b_hi = x64::jcc_rel32(&mut code, Cc::Ne);
+            let r_alo = ctx.load_pair_half(&mut code, a_v, false, R10, 0)?;
+            let r_blo = ctx.load_pair_half(&mut code, b_v, false, R11, 0)?;
+            x64::alu_rr(&mut code, true, 0x39, r_alo, r_blo);
+            let pick_a_lo = x64::jcc_rel32(&mut code, lo_cc);
+            let pick_b_off = code.len();
+            patch_rel32(&mut code, pick_b_hi, pick_b_off);
+            let b_lo = ctx.load_pair_half(&mut code, b_v, false, R10, 0)?;
+            if b_lo != R10 {
+                x64::mov_rr(&mut code, true, R10, b_lo);
+            }
+            let b_hi = ctx.load_pair_half(&mut code, b_v, true, R11, 0)?;
+            if b_hi != R11 {
+                x64::mov_rr(&mut code, true, R11, b_hi);
+            }
+            let to_done = x64::jmp_rel32(&mut code);
+            let pick_a_off = code.len();
+            patch_rel32(&mut code, pick_a_hi, pick_a_off);
+            patch_rel32(&mut code, pick_a_lo, pick_a_off);
+            let a_lo = ctx.load_pair_half(&mut code, a_v, false, R10, 0)?;
+            if a_lo != R10 {
+                x64::mov_rr(&mut code, true, R10, a_lo);
+            }
+            let a_hi = ctx.load_pair_half(&mut code, a_v, true, R11, 0)?;
+            if a_hi != R11 {
+                x64::mov_rr(&mut code, true, R11, a_hi);
+            }
+            let done_off = code.len();
+            patch_rel32(&mut code, to_done, done_off);
             ctx.store_pair_from_scratch(&mut code, dst_loc, R10, R11);
         }
         Op::Select => {
@@ -9799,6 +10106,127 @@ mod tests {
             let func = b.finish_checked().expect("i128 icmp LIR");
             let emitted = emit_opt_x64(func.view(), &NoNames, CallMode::DirectBl, 0, alloc)
                 .expect("i128 icmp emits");
+            assert_eq!(emitted.code.last().copied(), Some(0xc3));
+        }
+
+        // 6. `Udiv`/`Sdiv`/`Urem`/`Srem` on `Ty::I128` (SysV64): traps at ud2 + C-ABI runtime call +
+        //    live value preserved across the call.
+        for (op, expected_sym, expected_traps) in [
+            (Op::Udiv, "__udivti3", 1usize),
+            (Op::Urem, "__umodti3", 1),
+            (Op::Sdiv, "__divti3", 2),
+            (Op::Srem, "__modti3", 1),
+        ] {
+            let mut b = Builder::<Alloc<'static>, Full>::new_in(64, alloc);
+            let sig = b.sig(
+                Conv::SysV64,
+                Variadic::No,
+                &[Param::of(Ty::I128), Param::of(Ty::I128), Param::of(Ty::I128)],
+                &[Param::of(Ty::I128)],
+            );
+            b.set_signature(sig);
+            let entry = b.create_block(BlockKind::Normal);
+            b.begin(entry);
+            let a = b.param(Ty::I128);
+            let bv = b.param(Ty::I128);
+            let c = b.param(Ty::I128);
+            let q = b.binary(op, Flags::NONE, a, bv);
+            let sum = b.binary(Op::Add, Flags::NONE, q, c);
+            b.ret(&[sum]);
+            let func = b.finish_checked().expect("i128 div/rem LIR");
+            let emitted = emit_opt_x64(func.view(), &NoNames, CallMode::GotSlot, 0, alloc)
+                .expect("i128 div/rem emits");
+            assert_eq!(emitted.traps.len(), expected_traps, "{op:?} trap count");
+            for trap in emitted.traps.iter() {
+                let off = usize::try_from(trap.at).unwrap_or(0);
+                assert_eq!(emitted.code.get(off..off + 2), Some(&[0x0f, 0x0b][..]), "{op:?} trap must point at ud2");
+            }
+            assert!(
+                emitted.targets.iter().any(|t| t.symbol == Symbol::of_name(expected_sym)),
+                "{op:?} must call {expected_sym}"
+            );
+            assert!(emitted.unwind_frame.is_some(), "i128 div/rem call must emit frame metadata");
+            assert_eq!(emitted.code.last().copied(), Some(0xc3));
+        }
+
+        // 7. `Op::Invoke` returning `Ty::I128`.
+        {
+            struct CalleeNames;
+            impl Names for CalleeNames {
+                fn name(&self, of: Outside) -> Option<Named<'_>> {
+                    match of {
+                        Outside::Func(0) => Some(Named::Symbol(Symbol::of_name("make_i128"))),
+                        _ => None,
+                    }
+                }
+                fn routines(&self) -> RoutinePlaces {
+                    RoutinePlaces::NONE
+                }
+            }
+            let mut b = Builder::<Alloc<'static>, Full>::new_in(64, alloc);
+            let sig = b.sig(Conv::SysV64, Variadic::No, &[Param::of(Ty::I128)], &[Param::of(Ty::I128)]);
+            b.set_signature(sig);
+            let callee = b.reference(RefKind::Func, 0);
+            let entry = b.create_block(BlockKind::Normal);
+            let normal = b.create_block(BlockKind::Normal);
+            let unwind = b.create_block(BlockKind::Cleanup);
+            b.begin(entry);
+            let x = b.param(Ty::I128);
+            let res = b.invoke(Flags::NONE, callee, sig, &[x], normal, unwind);
+            b.begin(normal);
+            let sum = b.binary(Op::Add, Flags::NONE, res, x);
+            b.ret(&[sum]);
+            b.begin(unwind);
+            let exc = b.param(Ty::PTR);
+            b.resume(exc);
+            let func = b.finish_checked().expect("i128 invoke LIR");
+            let emitted = emit_opt_x64(func.view(), &CalleeNames, CallMode::GotSlot, 0, alloc)
+                .expect("i128 invoke emits");
+            assert!(!emitted.unwind.is_empty(), "i128 invoke must record unwind row");
+        }
+
+        // 8. `UaddSat`/`UsubSat`/`SaddSat`/`SsubSat`, `Bswap`, `Clz`/`Ctz`/`Popcnt`, `Umin`/`Umax`/`Smin`/`Smax`.
+        for op in [
+            Op::UaddSat,
+            Op::UsubSat,
+            Op::SaddSat,
+            Op::SsubSat,
+            Op::Umin,
+            Op::Umax,
+            Op::Smin,
+            Op::Smax,
+        ] {
+            let mut b = Builder::<Alloc<'static>, Full>::new_in(64, alloc);
+            let sig = b.sig(
+                Conv::SysV64,
+                Variadic::No,
+                &[Param::of(Ty::I128), Param::of(Ty::I128)],
+                &[Param::of(Ty::I128)],
+            );
+            b.set_signature(sig);
+            let entry = b.create_block(BlockKind::Normal);
+            b.begin(entry);
+            let a = b.param(Ty::I128);
+            let bv = b.param(Ty::I128);
+            let r = b.binary(op, Flags::NONE, a, bv);
+            b.ret(&[r]);
+            let func = b.finish_checked().expect("i128 binary LIR");
+            let emitted = emit_opt_x64(func.view(), &NoNames, CallMode::DirectBl, 0, alloc)
+                .expect("i128 sat/minmax emits");
+            assert_eq!(emitted.code.last().copied(), Some(0xc3));
+        }
+        for op in [Op::Bswap, Op::Clz, Op::Ctz, Op::Popcnt] {
+            let mut b = Builder::<Alloc<'static>, Full>::new_in(64, alloc);
+            let sig = b.sig(Conv::SysV64, Variadic::No, &[Param::of(Ty::I128)], &[Param::of(Ty::I128)]);
+            b.set_signature(sig);
+            let entry = b.create_block(BlockKind::Normal);
+            b.begin(entry);
+            let a = b.param(Ty::I128);
+            let r = b.unary(op, Flags::NONE, a);
+            b.ret(&[r]);
+            let func = b.finish_checked().expect("i128 unary LIR");
+            let emitted = emit_opt_x64(func.view(), &NoNames, CallMode::DirectBl, 0, alloc)
+                .expect("i128 bitop emits");
             assert_eq!(emitted.code.last().copied(), Some(0xc3));
         }
     }

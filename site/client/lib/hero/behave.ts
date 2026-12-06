@@ -28,18 +28,18 @@
 import { type Foot, Spring, Stepper, WADDLE, ease, easeAngle, foxGait, placeOf } from './gait';
 import { type M4, type Rng, type V3, add, chain, clamp, fbm2, lerp, lerp3, mul, rng, rotX, rotY, rotZ, scale, smooth, sub, translate, xform } from './math';
 import { type Disc, Field, Grid, type P2, type Pose, clear, dirOf, headingOf, inset, turnTo, pathLength, poseSearch, solidDist, within } from './nav';
-import { ABONE, type Arm, FX, type FoxPose, POLE, RB, type Reach, type RobotPose, TAIL_RS, armAngles, armPlaces, elbowAt, foxBones, foxHead, robotArm, robotBody, robotBones, robotHead, tailPoints, tailTo } from './rig';
+import { ABONE, type Arm, FX, type FoxPose, POLE, RB, type Reach, type RobotPose, TAIL_RS, TAIL_THICK, armAngles, armPlaces, elbowAt, foxBones, foxHead, robotArm, robotBody, robotBones, robotHead, tailPoints, tailTo } from './rig';
 import { CLEAR, DAY, type Weather } from './sky';
 import { windHere } from './wind';
 import { BARK, GROWL, HACKLES, VISITOR } from './foxacts';
 import { fillOf, inWater, shelterAt } from './water';
 import { BEG, BIRD_CREEP, DIG, EXCITED, HAPPY, HOPEFUL, JUMP, LEAN, NUDGE, PAWLIFT, POUNCE, PRESS, REAR, SAD, SHAKE, SHIVER, SIGH, SNEEZE, SNIFF, SNUGGLE, TAIL_FIRE, THORN, WIGGLE, YAWN } from './foxacts';
 import { type BirdMove, MOVES_S, TRUST, birdAbout, birdEvents, birdEye, birdFid, birdLeaving, birdLegs, birdPose, groundBirds, robotVisitClear, robotVisitFlight } from './birds';
-import { Hull, WHO_HULL } from './hull';
+import { Hull, WHO_HULL, boneBalls, boneSupport } from './hull';
 import { airSolids } from './flow';
 import { type Collider, colliderDist } from './ivy';
 import { ARM_RS, type Around, BARREL_R, type Ball, FOX_FEET, FOX_SPINE, Give, HEAD_AT, HEAD_HALF, HEAD_RS, armClear, armRoom, bodySolids, foxRoom, pushOut, selfPush, solidDist3, toLocal } from './body';
-import { DESK, DESK_YAW, FINDS, FLOOR, FOX, FOX_PRINT, type FindName, M, PLACES, POOLS, PRINTS, ROBOT, SCREEN, SOLIDS, STOVE, SURFACES, TOP_DEPTH, type Leap, type Level, type PerchSpot, type Solid, groundAt, grows, heightAt, hopRoute, hopsFrom, levelOf, ivySolids, onDesk, pathAt, printTake, slabAt, topAt, wireAt } from './world';
+import { DESK, DESK_YAW, FINDS, FLOOR, FOX, FOX_PRINT, type FindName, M, PLACES, POOLS, PRINTS, ROBOT, SCREEN, SOLIDS, STOVE, SURFACES, TOP_DEPTH, type Leap, type Level, type PerchSpot, type Solid, drawnGroundAt, groundAt, grows, heightAt, hopRoute, hopsFrom, levelOf, ivySolids, onDesk, pathAt, printTake, slabAt, topAt, wireAt } from './world';
 
 export const DT = 1 / 60;
 /** The fire story's beats, in seconds of its own clock. */
@@ -1201,6 +1201,11 @@ const GRIP = 0.06;
 export const KETTLE_GRIP: V3 = xform(chain(translate(STOVE[0], STOVE[1], STOVE[2]), rotY(0.21)), [0, 0.692, 0.046]);
 /** The kettle's spout as it stands (world.ts `KETTLE_SPOUT`'s mouth). */
 export const KETTLE_MOUTH: V3 = [STOVE[0] + 0.229, STOVE[1] + 0.603, STOVE[2] - 0.035];
+/**
+ * Where a hand at the kettle's grip or knob is sent as it comes and goes (by how little of the way it is), from there
+ * in the robot's own frame: up, and out to its side past the kettle's rim (the kettle stands at its barrel, so not back).
+ */
+const OFF_KETTLE = { up: 0.15, out: 0.3 } as const;
 /** Carrying the kettle: the right hand out before it and to its side, the kettle hanging clear of the barrel. */
 const ARM_KETTLE = reach(0.36, 0.46, 0.46);
 
@@ -2332,10 +2337,13 @@ export class Robot extends Walker {
 		const headIn = this.pose ? robotHead(this.pose, IDENT) : IDENT;
 		// ---- the scenes' acts ----
 		sim.touch = null;
-		/** Sends the lead hand to a place in the world (kept before its shoulder: played where the place is out of reach, it reaches toward it). */
-		const handTo = (p: V3, k: number, pole: V3 = [-0.2, 0.3, 1]) => {
+		/**
+		 * Sends the lead hand to a place in the world (kept before its shoulder: played where the place is out of reach, it
+		 * reaches toward it), `off` from it in its own frame (forward, up, out to the hand's side).
+		 */
+		const handTo = (p: V3, k: number, pole: V3 = [-0.2, 0.3, 1], off: V3 = [0, 0, 0]) => {
 			const q = toLocal(body, p);
-			const r: V3 = [clamp(q[0], 0.18, 0.62), clamp(q[1], 0.12, 0.85), clamp(q[2] * ls, 0.22, 0.66)];
+			const r: V3 = [clamp(q[0] + off[0], 0.18, 0.62), clamp(q[1] + off[1], 0.12, 0.85), clamp(q[2] * ls + off[2], 0.22, 0.66)];
 			lead(elbowAt(1, r, pole), k);
 		};
 		/** Turns its head to look at a place (yaw and pitch from its body), by `k`. */
@@ -2642,8 +2650,10 @@ export class Robot extends Walker {
 					this.holding = true;
 					this.kettleYaw = 0;
 				}
-				// (The hand's middle a grip's depth over the grip's middle: there the kettle hangs as it stood.)
-				handTo([KETTLE_GRIP[0], KETTLE_GRIP[1] + GRIP - 0.02 + 0.14 * up, KETTLE_GRIP[2]], out);
+				// (The hand's middle a grip's depth over the grip's middle: there the kettle hangs as it stood. It comes in
+				// over the kettle and down onto the grip as it closes, not up from beside it through the kettle.)
+				const over = 0.12 * (1 - smooth(0.3, 0.7, at));
+				handTo([KETTLE_GRIP[0], KETTLE_GRIP[1] + GRIP - 0.02 + over + 0.14 * up, KETTLE_GRIP[2]], out);
 				// (Leant well in: it stands a hand's breadth back from the stove, `SPOTS.kettle`.)
 				lean += 0.34 * out - 0.1 * up;
 				hp += -0.3 * out;
@@ -2651,10 +2661,13 @@ export class Robot extends Walker {
 				break;
 			}
 			case 'kettlePut': {
-				// Down on the stove where it stood, and the hand off it.
+				// Down on the stove where it stood, and the hand off it: up and out past the rim (`OFF_KETTLE`) as it goes back
+				// to hang, not down through the kettle.
+				// (Let go at 0.75 s, it goes up and out by D - 0.25, and only then back to hang.)
 				const D = this.actDur;
-				const k = span(at, 0.0, D, 0.4);
-				handTo([KETTLE_GRIP[0], KETTLE_GRIP[1] + GRIP - 0.02 + 0.14 * (1 - smooth(0.1, 0.7, at)) + 0.1 * smooth(0.8, D, at), KETTLE_GRIP[2]], k);
+				const k = smooth(0, 0.4, at) * (1 - smooth(D - 0.25, D, at));
+				const off = Math.max(1 - smooth(0.15, 0.4, at), smooth(0.75, D - 0.25, at));
+				handTo([KETTLE_GRIP[0], KETTLE_GRIP[1] + GRIP - 0.02 + 0.14 * (1 - smooth(0.1, 0.7, at)) + 0.1 * smooth(0.8, D, at), KETTLE_GRIP[2]], k, undefined, [0, OFF_KETTLE.up * off, OFF_KETTLE.out * off]);
 				if (at >= 0.75) this.holding = false;
 				lean += 0.34 * k;
 				hp += -0.3 * k;
@@ -2774,7 +2787,9 @@ export class Robot extends Walker {
 			}
 			case 'kettleLid': {
 				// A hand out to the lid, and it is lifted: steam, the lid rattles, the robot rocks back; then down again.
-				const out = span(at, 0.0, this.actDur - 0.1, 0.45);
+				// (The lid down by D - 0.6, the hand goes up and out by D - 0.4, and only then back to hang.)
+				const D = this.actDur;
+				const out = smooth(0, 0.45, at) * (1 - smooth(D - 0.4, D - 0.1, at));
 				const up = span(at, 0.55, this.actDur - 0.6, 0.2);
 				this.sim.lid = 0.9 * up;
 				const back = bump(at, 0.95, 0.22);
@@ -2784,8 +2799,11 @@ export class Robot extends Walker {
 				// The right hand goes to the knob itself, wherever the lean has put the shoulder, and lifts the lid with it.
 				// (Kept in front of the right shoulder: played anywhere but at the stove, or before the robot has come
 				// round to it, the knob may be behind it, and a hand sent there goes through its own barrel.)
+				// It comes to the knob and goes from it up and out past the rim (`OFF_KETTLE`): blended back to hang from over
+				// the lid, the hand would drop through it.
 				const knob = toLocal(body, [KNOB[0], KNOB[1] + GRIP + 0.07 * up, KNOB[2]]);
-				const lid: V3 = [Math.max(0.35, knob[0]), clamp(knob[1], 0.35, 0.9), clamp(knob[2], 0.2, 0.6)];
+				const off = Math.max(1 - smooth(0.25, 0.55, at), smooth(D - 0.6, D - 0.4, at));
+				const lid: V3 = [Math.max(0.35, knob[0]), clamp(knob[1] + OFF_KETTLE.up * off, 0.35, 0.9), clamp(knob[2] + OFF_KETTLE.out * off, 0.2, 0.66)];
 				aR = mixArm(aR, elbowAt(1, lid, [-0.2, 0.3, 1]), out);
 				lookFree = 0;
 				break;
@@ -3084,10 +3102,11 @@ export class Robot extends Walker {
 	}
 	/** Its elbows, forearms and hands as of its last pose, as balls. */
 	limbs: Ball[] = [];
-	/** Its barrel where its lean and sway have it, and its shoes, as balls. */
+	/** Its barrel where its lean and sway have it, as balls. */
 	barrel: Ball[] = [];
 	/** Its wind-up key as of its last pose, as a ball (`KEY_BALL`). */
 	keyBall: Ball = { p: [0, 0, 0], r: 0 };
+	/** Its shoes and legs as drawn this step (hull.ts `boneBalls`; set by the Sim once it is posed). */
 	shoes: Ball[] = [];
 	private readonly lean = new Give([0.0005, 0.002], 0.05);
 	private readonly arms = [new Give([0.001, 0.001, 0.001, 0.001], 0.04), new Give([0.001, 0.001, 0.001, 0.001], 0.04)];
@@ -3130,7 +3149,6 @@ export class Robot extends Walker {
 			);
 			if (b) [pose.lean, pose.sway] = b;
 		}
-		this.shoes = pose.feet.map((ft, i) => ({ p: [ft.x, pose.ground[i] + ft.y + 0.075, ft.z] as V3, r: 0.075 }));
 		const body = robotBody(pose);
 		// (Its head in its body's frame: what an arm is kept out of, with the barrel.)
 		const headIn = robotHead(pose, IDENT);
@@ -3411,6 +3429,22 @@ const SLEEP_BREATH = 0.28;
  */
 const ROOF = { every: 300, near: 3, need: 26, odds: 0.35, cloud: 0.3, sun: 9 } as const;
 /** The ways a tail may lie out from its root: straight behind, or swung round to a side so far. */
+/**
+ * The ears as the head's fit has them (behave.ts `fitTail`): each ear's middle and tip (hull.ts's balls for the ear's
+ * mesh, rig.ts `FX.ear`), posed on the head as rig.ts `foxBones` poses them, turned and laid back as the pose has
+ * them. With the skull, the muzzle and the nose (`HEAD_RS`), what the head is kept out of things by: an ear stands a
+ * hand's breadth over the skull, and a head kept clear of an arm by its skull alone leaves its ears in the arm.
+ */
+const EAR_AT: [V3, V3] = [[-0.01, 0.075, 0.02], [-0.012, 0.14, 0.04]];
+const HEAD_FIT_RS = [...HEAD_RS, 0.055, 0.03, 0.055, 0.03];
+function earPoints(head: M4, earL: readonly [number, number], earR: readonly [number, number]): V3[] {
+	const out: V3[] = [];
+	for (const [ear, side] of [[earL, -1], [earR, 1]] as const) {
+		const m = chain(head, translate(FX.ear[0], FX.ear[1], side * FX.ear[2]), rotY(-side * ear[0]), rotZ(0.9 * ear[1]), rotX(side * 0.25 * ear[1]));
+		for (const l of EAR_AT) out.push(xform(m, [l[0], l[1], side * l[2]]));
+	}
+	return out;
+}
 const TAIL_WAYS = [0, 1.25, -1.25, 1.8, -1.8];
 /** A lying tail, as places down it from its root and the room each needs. */
 const TAIL_LIE: [number, number][] = [
@@ -3419,6 +3453,25 @@ const TAIL_LIE: [number, number][] = [
 	[0.52, 0.09],
 	[0.64, 0.05],
 ];
+/**
+ * The room a tail lying out behind a fox at (x, z) facing `h` has, swung so far round at its root from straight
+ * behind (`TAIL_LIE`'s places down it, each with the room it needs): the least, over those places, of how far the
+ * nearest solid is (`dist`) and how far the robot at `rm` is less its `reach` (its barrel and a hand's breadth, as the tail is fitted; its arms out, as a place is chosen), less that room. Below 0,
+ * it would lie in something.
+ */
+function lieRoom(x: number, z: number, h: number, swing: number, dist: (x: number, z: number) => number, rm: { x: number; z: number }, reach: number, lie: readonly (readonly [number, number])[] = TAIL_LIE): number {
+	const bx = x - Math.cos(h) * 0.29;
+	const bz = z + Math.sin(h) * 0.29;
+	const c = -Math.cos(h + swing);
+	const s = Math.sin(h + swing);
+	let room = Infinity;
+	for (const [d, r] of lie) {
+		const px = bx + c * d;
+		const pz = bz + s * d;
+		room = Math.min(room, dist(px, pz) - r, Math.hypot(px - rm.x, pz - rm.z) - reach - r);
+	}
+	return room;
+}
 type Posture = 'stand' | 'sit' | 'lie' | 'curl';
 const ORDER: Posture[] = ['stand', 'sit', 'lie', 'curl'];
 /** Where the paws rest in each posture: [forward, right] of the middle; left fore, right fore, left hind, right hind. */
@@ -3671,20 +3724,9 @@ export class Fox extends Walker {
 		for (const swing of TAIL_WAYS) if (this.tailRoom(x, z, h, swing) >= 0) return true;
 		return false;
 	};
-	/** The room a tail has at a pose, lying out from its root swung so far round from straight behind. */
+	/** The room a tail has at a pose, lying out from its root swung so far round from straight behind (`lieRoom`, among the solids of its level and by the robot where it is). */
 	private tailRoom(x: number, z: number, h: number, swing: number, lie: readonly (readonly [number, number])[] = TAIL_LIE): number {
-		const rm = this.robotNear;
-		const bx = x - Math.cos(h) * 0.29;
-		const bz = z + Math.sin(h) * 0.29;
-		const c = -Math.cos(h + swing);
-		const s = Math.sin(h + swing);
-		let room = Infinity;
-		for (const [d, r] of lie) {
-			const px = bx + c * d;
-			const pz = bz + s * d;
-			room = Math.min(room, this.deck.walls.at(px, pz) - r, Math.hypot(px - rm.x, pz - rm.z) - BARREL_R - 0.05 - r);
-		}
-		return room;
+		return lieRoom(x, z, h, swing, (px, pz) => this.deck.walls.at(px, pz), this.robotNear, BARREL_R + 0.05, lie);
 	}
 	/**
 	 * How far to its right the tail lies now, metres (to its left, negative): the middle and end of it, off the line
@@ -3698,8 +3740,9 @@ export class Fox extends Walker {
 		const s = Math.sin(m.h);
 		const c = Math.cos(m.h);
 		let lat = 0;
-		for (let j = 2; j < pts.length; j++) lat += (pts[j][0] - m.x) * s + (pts[j][2] - m.z) * c;
-		return lat / (pts.length - 2);
+		// (From the middle of its second length: `tailFitPoints`.)
+		for (let j = 4; j < pts.length; j++) lat += (pts[j][0] - m.x) * s + (pts[j][2] - m.z) * c;
+		return lat / (pts.length - 4);
 	}
 	/**
 	 * The tail of a fox sat or lain down, round to its side: swung so far at the root and at each joint, and at the
@@ -3731,6 +3774,12 @@ export class Fox extends Walker {
 	 * way it has while that has room.
 	 */
 	private tailWay = 0;
+	/**
+	 * Being made at its place (the constructor's first poses): its tail lies whichever way has room from the first,
+	 * there being no swing round from straight behind it to sweep. (Made by a wall, a tail swung only through open
+	 * air has no way out from behind it, and would go up over its back and thrash.)
+	 */
+	private placing = true;
 	/** How far round at the root a sitting or lying fox's tail is held, where that is further than its curl asks. */
 	private curled = 0;
 	private tailHold(): number {
@@ -3745,7 +3794,7 @@ export class Fox extends Walker {
 		// open it goes up over its back, and comes down from there.)
 		const from = now !== now ? 0 : this.tail.ang ? clamp(this.tail.ang[0] + this.tail.ang[1], -1.8, 1.8) : now;
 		const open = (w: number) => {
-			if (now !== now) return true;
+			if (now !== now || this.placing) return true;
 			const n = Math.ceil(Math.abs(w - from) / 0.3);
 			for (let i = 1; i < n; i++) if (of(from + ((w - from) * i) / n) < -0.02) return false;
 			return true;
@@ -3980,6 +4029,37 @@ export class Fox extends Walker {
 	private tBase: V3 = [0, 0, 0];
 	private tHead = 0;
 	private tailScratch: M4[] = [];
+	/** The trunk's two ends raised off the ground (`FoxPose.lift`: chest, hips), as `fitBody` eases them. */
+	private lift0: [number, number] = [0, 0];
+	/**
+	 * Each end of the trunk raised to clear the ground under it, where it lies, sits or curls over a slab's step or a
+	 * rise its feet are not on (rig.ts `FoxPose.lift`): the lowest places of the chest and the upper fore legs (the
+	 * front end), the hips and the upper hind legs (the back), and the belly (both; hull.ts `boneSupport`), kept 2 mm
+	 * over the ground as drawn there (world.ts `drawnGroundAt`, what the picture and the collide check have; up on a
+	 * level or in a leap, the level's top, `floorAt`). One rule for every posture: a standing body is well clear and
+	 * nothing is raised. Up at once (a lift asked is a part in the ground now), down slowly.
+	 */
+	private fitBody(pose: FoxPose, dt: number) {
+		const m0 = this.mover;
+		// (Posed with the lift it has: what is asked is on top of that.)
+		foxBones(pose, this.tailScratch);
+		const want: [number, number] = [-Infinity, -Infinity];
+		for (const [bone, ends] of [[ABONE.foxChest, [0]], [ABONE.foxLFu, [0]], [ABONE.foxRFu, [0]], [ABONE.foxBelly, [0, 1]], [ABONE.foxHips, [1]], [ABONE.foxLHu, [1]], [ABONE.foxRHu, [1]]] as const) {
+			const sup = boneSupport(bone);
+			const m = this.tailScratch[bone];
+			for (let k = 0; k < sup.length; k += 3) {
+				const p = xform(m, [sup[k], sup[k + 1], sup[k + 2]]);
+				const short = (m0.level || m0.flight ? this.floorAt(p) : drawnGroundAt(p[0], p[2])) + 0.002 - p[1];
+				for (const e of ends) want[e] = Math.max(want[e], short);
+			}
+		}
+		for (const e of [0, 1]) {
+			const cur = this.lift0[e];
+			const goal = Math.max(0, cur + want[e]);
+			this.lift0[e] = goal > cur ? ease(cur, goal, dt, 0.008) : ease(cur, goal, dt, 0.25);
+		}
+		pose.lift = [this.lift0[0], this.lift0[1]];
+	}
 	/**
 	 * The tail meets things: where it would lie in a solid, in the robot or under the ground it swings round its
 	 * root and lifts until it is clear (the least change that clears it, eased, started a few centimetres early so
@@ -4021,9 +4101,9 @@ export class Fox extends Walker {
 			[1.6, 1, 1],
 			(a) => {
 				const f = foxHead(base.neckBase, base.chestH, base.pitch, { headYaw: a[0], headPitch: a[1], neck: a[2], headRoll: pose.headRoll, bobF: pose.bobF });
-				return [f.hp, [f.hp[0] + (f.nose[0] - f.hp[0]) * 0.6, f.hp[1] + (f.nose[1] - f.hp[1]) * 0.6, f.hp[2] + (f.nose[2] - f.hp[2]) * 0.6], f.nose];
+				return [f.hp, [f.hp[0] + (f.nose[0] - f.hp[0]) * 0.6, f.hp[1] + (f.nose[1] - f.hp[1]) * 0.6, f.hp[2] + (f.nose[2] - f.hp[2]) * 0.6], f.nose, ...earPoints(f.head, pose.earL, pose.earR)];
 			},
-			(p, j, slack) => pushOut(p, HEAD_RS[j] + slack, around, this.floorAt(p) + HEAD_RS[j] * 0.6),
+			(p, j, slack) => pushOut(p, HEAD_FIT_RS[j] + slack, around, this.floorAt(p) + HEAD_FIT_RS[j] * 0.6),
 			near.length > 0 || robot,
 			moved,
 		);
@@ -4055,11 +4135,11 @@ export class Fox extends Walker {
 			[...pose.tailYaw, ...pose.tailUp],
 			[-2.6, -2.4, -2.4, -1.3, -1.3, -1.3],
 			[2.6, 2.4, 2.4, 1.45, 1.45, 1.45],
-			(a) => tailPoints(tb, hH, [a[0], a[1], a[2]], [a[3], a[4], a[5]]),
+			(a) => tailFitPoints(tailPoints(tb, hH, [a[0], a[1], a[2]], [a[3], a[4], a[5]])),
 			(p, j, slack) => {
-				const R = TAIL_RS[j] * pose.fluff + slack;
+				const R = TAIL_FIT_RS[j] * pose.fluff + slack;
 				const d = pushOut(p, R, around, this.floorAt(p) + Math.min(R * 0.5, 0.04));
-				if (j < 2) return d;
+				if (j < 3) return d;
 				const q: V3 = d ? [p[0] + d[0], p[1] + d[1], p[2] + d[2]] : p;
 				const e = pushOut(q, R, own, null);
 				return e ? (d ? [d[0] + e[0], d[1] + e[1], d[2] + e[2]] : e) : d;
@@ -4075,7 +4155,7 @@ export class Fox extends Walker {
 			pose.tailYaw = [th[0], th[1], th[2]];
 			pose.tailUp = [th[3], th[4], th[5]];
 		}
-		this.tailBalls = (tail.pts ?? []).map((p, j) => ({ p, r: TAIL_RS[j] * pose.fluff }));
+		this.tailBalls = (tail.pts ?? []).map((p, j) => ({ p, r: TAIL_FIT_RS[j] * pose.fluff }));
 	}
 	override get tall(): number {
 		return 0.6;
@@ -4145,11 +4225,14 @@ export class Fox extends Walker {
 	/** Lying close and curled round, as it does to watch the rain. */
 	snug = false;
 
-	constructor(sim: Sim, at: Spot) {
+	/** Made at `at`, as `posture` has it (`Sim`'s `Starts`): its first poses made there (`placing`). */
+	constructor(sim: Sim, at: Spot, posture: Posture) {
 		super(sim, { r: FX.radius, top: 2.2, accel: 3.2, decel: 4.5, omega: 4.6, alpha: 26 }, at, FX.feet, 23);
+		this.posture = posture;
 		this.lagH = [at.face, at.face, at.face];
 		this.pose = this.makePose(DT);
 		for (let i = 0; i < 120; i++) this.pose = this.makePose(DT);
+		this.placing = false;
 	}
 	other(): Walker {
 		return this.sim.robot;
@@ -6691,6 +6774,7 @@ export class Fox extends Walker {
 			fluff: sp.fluff.to(fluff + (HACKLES.fluff - 1) * this.hackles0, dt),
 			breath,
 			hackles: this.hackles0,
+			lift: [this.lift0[0], this.lift0[1]],
 		};
 		pose.breath += 0.075 * heave;
 		if (aim) this.aim = aim;
@@ -6705,12 +6789,34 @@ export class Fox extends Walker {
 				tailYaw[i] = lerp(tailYaw[i], to.yaw[i], this.aimW);
 			}
 		}
+		this.fitBody(pose, dt);
 		this.fitTail(pose, dt);
 		return pose;
 	}
 }
 
 // ---------------------------------------------------------------- the places
+
+/**
+ * The tail as its solver holds it (`Fox.fitTail`): rig.ts `tailPoints`' seven places and one between each two. Seven
+ * balls leave a waist between each two that a shoe or a crate's edge slips into, in the tail as drawn; thirteen
+ * leave none worth the name.
+ */
+function tailFitPoints(p: readonly V3[]): V3[] {
+	const out: V3[] = [p[0]];
+	for (let i = 1; i < p.length; i++) out.push([(p[i - 1][0] + p[i][0]) / 2, (p[i - 1][1] + p[i][1]) / 2, (p[i - 1][2] + p[i][2]) / 2], p[i]);
+	return out;
+}
+/**
+ * The radius of each of `tailFitPoints`' balls (before the fluff): rig.ts `TAIL_RS` at its seven places, and between
+ * them the drawn tail's own thickness there (rig.ts `TAIL_THICK`; on the last length, which tapers, the share of it
+ * `TAIL_RS` keeps there, so a ball does not stick out past the point).
+ */
+const TAIL_FIT_RS = (() => {
+	const taper = TAIL_RS[4] / TAIL_THICK.three(0.5);
+	const between = [TAIL_THICK.one(0.8), TAIL_THICK.two(0.25), TAIL_THICK.two(0.75), taper * TAIL_THICK.three(0.25), taper * TAIL_THICK.three(0.625), taper * TAIL_THICK.three(0.875)];
+	return TAIL_RS.flatMap((r, i) => (i ? [between[i - 1], r] : [r]));
+})();
 
 /** A spot as near (x, z) as a body of radius `r` can stand. */
 function stand(x: number, z: number, face: number, r: number): Spot {
@@ -6721,6 +6827,23 @@ function stand(x: number, z: number, face: number, r: number): Spot {
 			if (clear(x + Math.cos(a) * d, z + Math.sin(a) * d, r + 0.01)) return { x: x + Math.cos(a) * d, z: z + Math.sin(a) * d, face };
 		}
 	return { x, z, face };
+}
+/**
+ * A place of the fox's: as near (x, z) as it can stand (`stand`), turned from `face` as little as gives its tail room
+ * lying straight out behind it (`lieRoom`: 3 cm, clear of the solids and of the robot at its keys with an upper arm held straight out, which its acts swing through), within a quarter turn
+ * either way. A fox is put there and comes there standing, its tail out behind it, and sits, lies and curls there
+ * from that: a tail with no room behind starts in the crate or the robot beside it, and is swung out of it only as
+ * the solver can reach in a step.
+ */
+function foxSpot(x: number, z: number, face: number): Spot {
+	const at = stand(x, z, face, FX.radius);
+	const dist = (px: number, pz: number) => SOLIDS.reduce((d, k) => Math.min(d, solidDist(k, px, pz)), Infinity);
+	const rm = { x: ROBOT[0], z: ROBOT[2] };
+	for (let k = 0; k <= 62; k++) {
+		const turn = (k % 2 ? 1 : -1) * Math.ceil(k / 2) * 0.05;
+		if (lieRoom(at.x, at.z, face + turn, 0, dist, rm, RB.shoulder[2] + RB.upper) >= 0.03) return { ...at, face: face + turn };
+	}
+	throw new Error(`foxSpot: no way to face at (${x.toFixed(2)}, ${z.toFixed(2)}) gives the tail room behind`);
 }
 /** The fox's place at find `n`: `dx`, `dz` off it, facing the point `tx`, `tz` off it. */
 function atFind(n: FindName, dx: number, dz: number, tx = 0, tz = 0): Spot {
@@ -6820,7 +6943,7 @@ export const SPOTS = {
 	// (Straight back from the keys: far enough toward the eye that it no longer covers the fire's image in the pool.)
 	back: stand(onDesk(0.25, 0, 1.52)[0], onDesk(0.25, 0, 1.52)[2], 0, RB.radius),
 	// (At the robot's right hand, toward the eye: when the robot looks round at it, its face shows.)
-	beside: stand(FOX[0], FOX[2], -0.4, FX.radius),
+	beside: foxSpot(FOX[0], FOX[2], -0.4),
 	mark: stand(MARK[0], MARK[1], headingOf(MARK[0] - TERMINAL_FRONT[0], MARK[1] - TERMINAL_FRONT[2]), FX.radius),
 	// (Where it steps out to from its mark to turn to the fire: straight on the way it stood, in the open.)
 	markOut: stand(MARK[0] + 0.55 * (MARK[0] - TERMINAL_FRONT[0]) / Math.hypot(MARK[0] - TERMINAL_FRONT[0], MARK[1] - TERMINAL_FRONT[2]), MARK[1] + 0.55 * (MARK[1] - TERMINAL_FRONT[2]) / Math.hypot(MARK[0] - TERMINAL_FRONT[0], MARK[1] - TERMINAL_FRONT[2]), 0, FX.radius),
@@ -6852,6 +6975,10 @@ export const SPOTS = {
 type Deck = { solids: readonly Solid[]; tall: (s: Solid) => boolean; walls: Field; lows: Field };
 /** Where the robot is to a fox up on another level: nowhere near. */
 const AWAY = { x: 1e4, z: 1e4 } as const;
+/** Where the robot and the fox are at a `Sim`'s first step, and how the fox is (`Fox`'s constructor). */
+export type Starts = { robot: Spot; fox: Spot; foxPosture: Posture };
+/** The opening: the robot at its keys, the fox sat beside it. */
+export const OPENING: Starts = { robot: SPOTS.terminal, fox: SPOTS.beside, foxPosture: 'sit' };
 export class Sim {
 	tick = 0;
 	time = 0;
@@ -7105,10 +7232,15 @@ export class Sim {
 	/** The igniter's own stream: its ticks are drawn from nothing else's. */
 	private lightR: Rng;
 
-	/** `solids`: the footprints the two know of (all of them; the nav check leaves one out to see itself fail). */
+	/**
+	 * `solids`: the footprints the two know of (all of them; the nav check leaves one out to see itself fail). `at`:
+	 * where each stands at the first step (`OPENING`, the robot at its keys and the fox beside it; a check's part puts
+	 * them where its act is, so that it does not hang on how a walk from the opening went).
+	 */
 	constructor(
 		seed = 1,
 		readonly solids: readonly Solid[] = SOLIDS,
+		at: Starts = OPENING,
 	) {
 		this.r = rng(seed * 7919 + 13);
 		this.lightR = rng(seed * 15485863 + 31);
@@ -7116,8 +7248,8 @@ export class Sim {
 		this.thornR = rng(seed * 49979687 + 59);
 		this.spellR = rng(seed * 49979687 + 53);
 		this.stalkR = rng(seed * 67867967 + 59);
-		this.robot = new Robot(this, SPOTS.terminal);
-		this.fox = new Fox(this, SPOTS.beside);
+		this.robot = new Robot(this, at.robot);
+		this.fox = new Fox(this, at.fox, at.foxPosture);
 		this.robot.r = rng(seed * 104729 + 11);
 		this.fox.r = rng(seed * 1299709 + 23);
 	}
@@ -8348,6 +8480,10 @@ export class Sim {
 		if (!this.plant.hull) {
 			robotBones(this.robot.pose, this.hullBones);
 			this.hull.pose(this.hullBones, [WHO_HULL.robot]);
+			// (Its shoes and legs as drawn, for the fox to keep its head and tail out of.)
+			const sb: number[] = [];
+			for (const b of [ABONE.robotFootL, ABONE.robotFootR, ABONE.robotArmL, ABONE.robotArmR]) boneBalls(b, this.hullBones[b], sb);
+			this.robot.shoes = Array.from({ length: sb.length / 4 }, (_, k): Ball => ({ p: [sb[4 * k], sb[4 * k + 1], sb[4 * k + 2]], r: sb[4 * k + 3] }));
 		}
 		this.fox.update(DT);
 		if (!this.plant.hull) {

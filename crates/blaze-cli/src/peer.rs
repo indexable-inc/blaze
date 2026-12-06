@@ -1797,13 +1797,7 @@ pub(crate) fn probe_lan_segz(
     for attempt in 0..PORT_TRIES {
         let candidate = EPHEMERAL_START.wrapping_add((start_offset.wrapping_add(attempt)) % EPHEMERAL_SPAN);
         let Ok(hp) = HostPort::new(bind_ip, candidate) else { continue };
-        let opts = DgramOptions {
-            tuning: UdpOptions {
-                reuse_address: Ask::WhereAvailable(true),
-                ..UdpOptions::DEFAULT
-            },
-            ..DgramOptions::default()
-        };
+        let opts = DgramOptions::default();
         match net.bind_datagrams(cx, &hp, &opts) {
             Ok(bound) => {
                 sock = Some(bound);
@@ -1835,6 +1829,10 @@ pub(crate) fn probe_lan_segz(
             }
             let Some(has) = decode_has_segz(raw) else { continue };
             if has.nonce != nonce {
+                continue;
+            }
+            let valid_mask = if digests.len() >= 32 { u32::MAX } else { (1u32 << digests.len()) - 1 };
+            if has.mask == 0 || (has.mask & !valid_mask) != 0 {
                 continue;
             }
             let candidate = DiscoveredSegzPeer {
@@ -2293,7 +2291,7 @@ mod tests {
                 .publish(cx, &Path::new(cargo_marker_rel.as_str()).expect("cargo marker"), Content::bytes(b""), Durable::No)
                 .expect("mkdir client cargo");
 
-            let short_cx = cx.until(clock.after(Duration::from_secs(5)));
+            let short_cx = cx.until(clock.after(Duration::from_secs(15)));
             let cx = &short_cx;
             let stop = AtomicBool::new(false);
             let (ready_tx, ready_rx) = blaze_core::chan::bounded::<SocketAddr>(1);
@@ -2341,6 +2339,7 @@ mod tests {
                     )
                 })
                 .expect("spawn peer task on worker pool");
+            let _stop_on_drop = StopOnDrop(&stop);
 
             let udp_addr = ready_rx.recv_timeout(Duration::from_secs(5)).expect("peer started");
 
@@ -2536,6 +2535,15 @@ mod tests {
         (raw, wire, desc.digest, records)
     }
 
+    /// Ensures a loopback peer worker always receives its stop signal on panic unwind BEFORE
+    /// `Scope::drop` waits to abandon the task (preventing `bstd::task` hang aborts).
+    struct StopOnDrop<'a>(&'a AtomicBool);
+    impl Drop for StopOnDrop<'_> {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::Relaxed);
+        }
+    }
+
     /// What the loopback peer does with the one segment it advertises.
     #[derive(Clone, Copy, PartialEq, Eq)]
     enum Serving {
@@ -2581,7 +2589,7 @@ mod tests {
                 .publish(cx, &Path::new(segz_rel.as_str()).expect("segz path"), Content::bytes(wire.as_slice()), Durable::No)
                 .expect("write segz file");
 
-            let short_cx = cx.until(clock.after(Duration::from_secs(5)));
+            let short_cx = cx.until(clock.after(Duration::from_secs(15)));
             let cx = &short_cx;
             let stop = AtomicBool::new(false);
             let (ready_tx, ready_rx) = blaze_core::chan::bounded::<SocketAddr>(1);
@@ -2631,9 +2639,14 @@ mod tests {
                     )
                 })
                 .expect("spawn peer segz task");
+            let _stop_on_drop = StopOnDrop(&stop);
 
             let udp_addr = ready_rx.recv_timeout(Duration::from_secs(5)).expect("peer started");
-            let found = probe_lan_segz(cx, &net, &clock, rng.next_u64(), rng.next_u64(), &[udp_addr], &[digest], Duration::from_secs(2))
+            // `bstd::test::native` fixes `Io::rng` seed at 0; mix `udp_port` so parallel loopback
+            // tests never reuse an identical probe nonce or ephemeral port start offset.
+            let nonce = rng.next_u64() ^ (u64::from(udp_port).wrapping_mul(0x9e37_79b9_7f4a_7c15));
+            let port_seed = rng.next_u64() ^ u64::from(udp_port);
+            let found = probe_lan_segz(cx, &net, &clock, nonce, port_seed, &[udp_addr], &[digest], Duration::from_secs(2))
                 .expect("probe_lan_segz")
                 .expect("peer must answer HAS_SEGZ");
             assert_eq!(found.mask, 1);
@@ -2826,9 +2839,12 @@ mod tests {
                     })
                 })
                 .expect("spawn peer ka server");
+            let _stop_on_drop = StopOnDrop(&stop);
 
             let udp_addr = ready_rx.recv_timeout(Duration::from_secs(5)).expect("peer started");
-            let found = probe_lan_segz(cx, &net, &clock, rng.next_u64(), rng.next_u64(), &[udp_addr], &[digest1, digest2], Duration::from_secs(2))
+            let nonce = rng.next_u64() ^ (u64::from(udp_port).wrapping_mul(0x9e37_79b9_7f4a_7c15));
+            let port_seed = rng.next_u64() ^ u64::from(udp_port);
+            let found = probe_lan_segz(cx, &net, &clock, nonce, port_seed, &[udp_addr], &[digest1, digest2], Duration::from_secs(2))
                 .expect("probe_lan_segz")
                 .expect("peer must answer HAS_SEGZ");
             assert_eq!(found.mask, 0b11, "peer must advertise both raw BLPS segments");

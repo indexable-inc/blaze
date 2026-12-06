@@ -700,6 +700,9 @@ fn c_abi_hfa_fn_ptr_and_direct_calls_execute() {
         fn abi(&self, item: ItemKey) -> Option<Abi> {
             Some(if item == CALLEE { self.callee_abi } else { self.abi })
         }
+        fn drop_impl(&self, _: PTy, _: &mut PortableTys<'_>) -> Result<Option<ItemKey>, blaze_build::BuildError> {
+            Ok(None)
+        }
     }
 
     let c_header = FnPtrHeader { abi: blaze_typeck::Abi::C, ..FnPtrHeader::RUST };
@@ -3349,6 +3352,176 @@ fn lir_oracle_elided_slice_index_has_zero_bounds_checks_and_emits_op_assume() {
     assert_eq!(assume_count, u_assume_count + 1, "elided slice index must emit exactly 1 extra Op::Assume over control");
     assert_eq!(u_br_count, 1, "control: unelided slice index must emit 1 bounds-check Op::Br");
     assert_eq!(u_cold_blocks, 1, "control: unelided slice index must emit 1 cold panic block");
+}
+
+/// Regression for `blaze-own` `NOT RUN` tests (`frame_vec`, `unmanaged_dod`, `unmanaged_str`):
+/// `blaze-build/src/layout.rs` lays out `PNode::Closure` as a 1-field struct `[env_tuple]`,
+/// whereas `blaze-body` constructs closures via `AggregateKind::Closure` with `N` operands and
+/// reads captures via `Proj::Field { index: 0..N }`. Capturing 2+ items (such as `(&counting,
+/// Brand)` ZST) previously failed with `"a field past its layout"` on capture index >= 1.
+#[test]
+fn closure_aggregate_and_field_proj_with_brand_zst_and_multi_capture() {
+    use blaze_body::{AggregateKind, BlockKind as BodyBlockKind, BodyBuilder, LocalDecl, LocalKind, Operand, Proj, Span, StmtKind, Value};
+    use blaze_build::layout::{ClosureFacts, LayoutFacts, Missing, ReprAttrs, ValidRange};
+    use blaze_build::{Abi, Adts, OverflowChecks, Panic, Subst};
+    use blaze_typeck::{Adt, AdtKind, CtorKind, FnPtrHeader, ItemKey, List, Mutbl, Name, PNode, PTy, PortableTys, UintTy, Variant};
+
+    const OWNER: ItemKey = ItemKey(0xC105_0001);
+    const BRAND_ADT: ItemKey = ItemKey(0xC105_0002);
+
+    struct ClosureWorld {
+        env_tys: PortableTys<'static>,
+        env_2: PTy,
+        env_3: PTy,
+        sig_ty: PTy,
+        brand_variants: [Variant; 1],
+    }
+
+    impl LayoutFacts for ClosureWorld {
+        fn adt(&self, key: ItemKey) -> Option<Adt<'_>> {
+            if key == BRAND_ADT {
+                Some(Adt {
+                    kind: AdtKind::Struct,
+                    generics: 0,
+                    variants: &self.brand_variants,
+                    fields: &[],
+                    types: self.env_tys.view(),
+                })
+            } else {
+                None
+            }
+        }
+        fn repr(&self, _: ItemKey) -> Result<ReprAttrs, Missing> {
+            Ok(ReprAttrs::RUST)
+        }
+        fn closure(&self, owner: ItemKey, ordinal: u32) -> Option<ClosureFacts<'_>> {
+            if owner != OWNER {
+                return None;
+            }
+            let env = match ordinal {
+                0 => self.env_2,
+                1 => self.env_3,
+                _ => return None,
+            };
+            Some(ClosureFacts { types: self.env_tys.view(), env, sig: self.sig_ty, kind: blaze_build::FnTrait::FnOnce })
+        }
+        fn discriminant(&self, _: ItemKey, _: u32) -> Result<Option<i128>, Missing> { Ok(None) }
+        fn valid_range(&self, _: ItemKey) -> Result<ValidRange, Missing> { Ok(ValidRange::default()) }
+    }
+
+    impl Adts for ClosureWorld {
+        fn adt(&self, key: ItemKey) -> Option<Adt<'_>> { <Self as LayoutFacts>::adt(self, key) }
+        fn facts(&self) -> &dyn LayoutFacts { self }
+        fn panic(&self) -> Panic { Panic::Abort }
+        fn overflow_checks(&self) -> OverflowChecks { OverflowChecks::Off }
+        fn ub_checks(&self) -> blaze_build::UbChecks { blaze_build::UbChecks::Off }
+        fn abi(&self, _: ItemKey) -> Option<Abi> { Some(Abi::Rust) }
+        fn drop_impl(&self, _: PTy, _: &mut PortableTys<'_>) -> Result<Option<ItemKey>, blaze_build::BuildError> { Ok(None) }
+    }
+
+    let mut env_tys = PortableTys::new_in(heap());
+    let u64_e = env_tys.intern(PNode::Uint(UintTy::U64)).unwrap();
+    let i64_e = env_tys.intern(PNode::Int(IntTy::I64)).unwrap();
+    let empty_e = env_tys.intern_list(&[]).unwrap();
+    let brand_e = env_tys.intern(PNode::Adt(BRAND_ADT, empty_e)).unwrap();
+    let unit_e = env_tys.intern(PNode::Tuple(empty_e)).unwrap();
+    let sig_list = env_tys.intern_list(&[unit_e]).unwrap();
+    let sig_ty = env_tys.intern(PNode::FnPtr(sig_list, FnPtrHeader::RUST)).unwrap();
+    let env2_list = env_tys.intern_list(&[u64_e, brand_e]).unwrap();
+    let env_2 = env_tys.intern(PNode::Tuple(env2_list)).unwrap();
+    let env3_list = env_tys.intern_list(&[u64_e, brand_e, i64_e]).unwrap();
+    let env_3 = env_tys.intern(PNode::Tuple(env3_list)).unwrap();
+
+    let world = ClosureWorld {
+        env_tys,
+        env_2,
+        env_3,
+        sig_ty,
+        brand_variants: [Variant { key: BRAND_ADT, name: Name::of("Brand"), ctor: CtorKind::Unit, fields: List::EMPTY }],
+    };
+
+    // Case 1: 2-capture value-local closure `(u64, Brand)` (Held::One, ZST at capture index 1).
+    {
+        let mut from = PortableTys::new_in(heap());
+        let u64_t = from.intern(PNode::Uint(UintTy::U64)).unwrap();
+        let empty = from.intern_list(&[]).unwrap();
+        let brand_t = from.intern(PNode::Adt(BRAND_ADT, empty)).unwrap();
+        let clo_t = from.intern(PNode::Closure { owner: OWNER, ordinal: 0, args: empty }).unwrap();
+
+        let mut bb = BodyBuilder::new_in(heap());
+        let ret = bb.new_local(LocalDecl { ty: u64_t, kind: LocalKind::Return, mutbl: Mutbl::Mut });
+        let a0 = bb.new_local(LocalDecl { ty: u64_t, kind: LocalKind::Arg(0), mutbl: Mutbl::Not });
+        let a1 = bb.new_local(LocalDecl { ty: brand_t, kind: LocalKind::Arg(1), mutbl: Mutbl::Not });
+        let clo = bb.new_local(LocalDecl { ty: clo_t, kind: LocalKind::Binding(blaze_typeck::PatId(0)), mutbl: Mutbl::Not });
+        let b_out = bb.new_local(LocalDecl { ty: brand_t, kind: LocalKind::Binding(blaze_typeck::PatId(1)), mutbl: Mutbl::Mut });
+
+        let entry = bb.new_block(BodyBlockKind::Normal);
+        bb.start(entry);
+        let clo_p = bb.local_place(clo);
+        let a0_p = bb.local_place(a0);
+        let a1_p = bb.local_place(a1);
+        let b_out_p = bb.local_place(b_out);
+        let ret_p = bb.local_place(ret);
+        let ops = bb.operands(&[Operand::Copy(a0_p), Operand::Copy(a1_p)]);
+        bb.assign(clo_p, Value::Aggregate { kind: AggregateKind::Closure, ty: clo_t, operands: ops }, Span::default());
+        let cap0 = bb.project(clo_p, Proj::Field { index: 0, ty: u64_t });
+        let cap1 = bb.project(clo_p, Proj::Field { index: 1, ty: brand_t });
+        bb.assign(b_out_p, Value::Use(Operand::Copy(cap1)), Span::default());
+        bb.assign(ret_p, Value::Use(Operand::Copy(cap0)), Span::default());
+        bb.terminate(StmtKind::Return, Span::default());
+
+        let body = bb.finish().expect("valid 2-capture closure body");
+        let verified = blaze_body::verify(&body).expect("2-capture closure body verifies");
+        let mut g = PortableTys::new_in(heap());
+        let built = build(verified, from.view(), OWNER, &mut Subst { args: &[], ground: &mut g, scratch: heap() }, &world, heap())
+            .expect("2-capture (u64, Brand) closure must build without 'a field past its layout'");
+        blaze_lir::verify(built.func.view()).expect("2-capture closure LIR verifies");
+    }
+
+    // Case 2: 3-capture closure `(u64, Brand, i64)` (in-memory slot + ZST capture + third capture).
+    {
+        let mut from = PortableTys::new_in(heap());
+        let u64_t = from.intern(PNode::Uint(UintTy::U64)).unwrap();
+        let i64_t = from.intern(PNode::Int(IntTy::I64)).unwrap();
+        let empty = from.intern_list(&[]).unwrap();
+        let brand_t = from.intern(PNode::Adt(BRAND_ADT, empty)).unwrap();
+        let clo_t = from.intern(PNode::Closure { owner: OWNER, ordinal: 1, args: empty }).unwrap();
+
+        let mut bb = BodyBuilder::new_in(heap());
+        let ret = bb.new_local(LocalDecl { ty: i64_t, kind: LocalKind::Return, mutbl: Mutbl::Mut });
+        let a0 = bb.new_local(LocalDecl { ty: u64_t, kind: LocalKind::Arg(0), mutbl: Mutbl::Not });
+        let a1 = bb.new_local(LocalDecl { ty: brand_t, kind: LocalKind::Arg(1), mutbl: Mutbl::Not });
+        let a2 = bb.new_local(LocalDecl { ty: i64_t, kind: LocalKind::Arg(2), mutbl: Mutbl::Not });
+        let clo = bb.new_local(LocalDecl { ty: clo_t, kind: LocalKind::Binding(blaze_typeck::PatId(0)), mutbl: Mutbl::Not });
+        let b_out = bb.new_local(LocalDecl { ty: brand_t, kind: LocalKind::Binding(blaze_typeck::PatId(1)), mutbl: Mutbl::Mut });
+
+        let entry = bb.new_block(BodyBlockKind::Normal);
+        bb.start(entry);
+        let clo_p = bb.local_place(clo);
+        let a0_p = bb.local_place(a0);
+        let a1_p = bb.local_place(a1);
+        let a2_p = bb.local_place(a2);
+        let b_out_p = bb.local_place(b_out);
+        let ret_p = bb.local_place(ret);
+        let ops = bb.operands(&[
+            Operand::Copy(a0_p),
+            Operand::Copy(a1_p),
+            Operand::Copy(a2_p),
+        ]);
+        bb.assign(clo_p, Value::Aggregate { kind: AggregateKind::Closure, ty: clo_t, operands: ops }, Span::default());
+        let cap1 = bb.project(clo_p, Proj::Field { index: 1, ty: brand_t });
+        let cap2 = bb.project(clo_p, Proj::Field { index: 2, ty: i64_t });
+        bb.assign(b_out_p, Value::Use(Operand::Copy(cap1)), Span::default());
+        bb.assign(ret_p, Value::Use(Operand::Copy(cap2)), Span::default());
+        bb.terminate(StmtKind::Return, Span::default());
+
+        let body = bb.finish().expect("valid 3-capture closure body");
+        let verified = blaze_body::verify(&body).expect("3-capture closure body verifies");
+        let mut g = PortableTys::new_in(heap());
+        let built = build(verified, from.view(), OWNER, &mut Subst { args: &[], ground: &mut g, scratch: heap() }, &world, heap())
+            .expect("3-capture (u64, Brand, i64) closure must build without 'a field past its layout'");
+        blaze_lir::verify(built.func.view()).expect("3-capture closure LIR verifies");
+    }
 }
 
 mod become_refusals;
