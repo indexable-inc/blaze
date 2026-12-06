@@ -133,7 +133,13 @@ pub use crate::process::linked;
 pub mod linked {
     pub use crate::linked_types::{Exit, LinkError, LinkOp, OsError, Waited};
     pub mod channel {
-        pub use crate::linked_types::{ChannelError, ChannelOp};
+        pub use crate::linked_types::{
+            CHILD_FD, ChannelError, ChannelOp, ChannelReady, Message, PREFIX, PollReady, Read, WakePipe, Write,
+            whole_messages,
+        };
+    }
+    pub mod run {
+        pub use crate::linked_types::{Input, Output, ParentDeath, Streams};
     }
 }
 /// The children the drivers started and have not reaped, for a stall report to name

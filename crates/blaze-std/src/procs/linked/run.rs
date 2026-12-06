@@ -24,6 +24,7 @@
 //! Every wait is capped by the task's deadline, which, passing first, is
 //! [`RunFault::Stopped`].
 
+#[cfg(unix)]
 use alloc::{string::String, vec::Vec};
 use core::alloc::Allocator;
 use core::{fmt, time::Duration};
@@ -32,6 +33,7 @@ pub use blaze_core::linked::{
     channel::{CHILD_FD, ChannelError, ChannelReady, Message, PREFIX, PollReady, Read, WakePipe, Write, whole_messages},
     run::{Input, Output, ParentDeath, Streams},
 };
+#[cfg(unix)]
 use blaze_core::{
     Command, Sandbox,
     linked::{
@@ -39,18 +41,18 @@ use blaze_core::{
         channel::{self, Channel, DeadlineFd},
         run::{RunLink, start_run},
     },
-    wait::Deadline,
 };
+use blaze_core::wait::Deadline;
 
-use super::{DriverClock, Exit, Spawner, Waited};
-use crate::{
-    Stopped,
-    cx::Cx,
-    io::Io,
-    procs::ProcId,
-};
+#[cfg(unix)]
+use super::DriverClock;
+use super::{Exit, Spawner, Waited};
+#[cfg(unix)]
+use crate::{Stopped, io::Io};
+use crate::{cx::Cx, procs::ProcId};
 
 /// The span a run child's waits are named by in a [`Stopped::Deadline`].
+#[cfg(unix)]
 const RUN_SPAN: &str = "bstd::procs run child";
 
 /// What to start: the program (a path, or a name found on `env`'s `PATH`), its `argv[0]`
@@ -216,14 +218,23 @@ pub trait RunChild: Sized {
 
 /// A started run child with no channel, running while this value lives. Dropped before its
 /// end, it is killed and reaped (blaze-core's `LinkedChild`).
+#[cfg(unix)]
 pub struct Run {
     child: LinkedChild,
     own_group: bool,
     rest: Rest,
 }
 
+/// Unconstructible run child on non-Unix targets until native linked-process spawning lands
+/// (issue `#1389`).
+#[cfg(not(unix))]
+pub struct Run {
+    never: core::convert::Infallible,
+}
+
 /// What of a run outlives its end: its id, the driver's clock and the starting task's deadline
 /// (every wait is capped by it).
+#[cfg(unix)]
 struct Rest {
     proc: ProcId,
     io: Io,
@@ -232,24 +243,48 @@ struct Rest {
 
 /// A run started with its channel ([`Spawner::start_served`]): the only child the channel steps
 /// are offered on.
+#[cfg(unix)]
 pub struct Served {
     run: Run,
     channel: Channel,
 }
 
+/// Unconstructible served child on non-Unix targets until native served-process channels land
+/// (issue `#1389`).
+#[cfg(not(unix))]
+pub struct Served {
+    never: core::convert::Infallible,
+}
+
 /// What a served child leaves at its end: its channel's parent end, still read for what the
 /// child wrote before it ended (then [`Message::Closed`]), and the clock.
+#[cfg(unix)]
 pub struct ServedEnd {
     channel: Channel,
     rest: Rest,
 }
 
+/// Unconstructible served-child end on non-Unix targets until native served-process channels land
+/// (issue `#1389`).
+#[cfg(not(unix))]
+pub struct ServedEnd {
+    never: core::convert::Infallible,
+}
+
 /// The read end of a piped standard output or error ([`Output::Pipe`]), read by deadline.
+#[cfg(unix)]
 pub struct OutPipe {
     fd: DeadlineFd,
     proc: ProcId,
     io: Io,
     task: Deadline,
+}
+
+/// Unconstructible output pipe on non-Unix targets until native piped child streams land
+/// (issue `#1389`).
+#[cfg(not(unix))]
+pub struct OutPipe {
+    never: core::convert::Infallible,
 }
 
 /// The read ends of a run's streams asked as [`Output::Pipe`], given once, with the child.
@@ -264,6 +299,7 @@ pub struct Started<C> {
     pub pipes: Pipes,
 }
 
+#[cfg(unix)]
 fn make_command(program: &str, args: &[&str], env: &[(&str, &str)], dir: &str) -> Command {
     // blaze-core's `Command` holds std's path and string types, made here from text through
     // `From<String>`: the allocator is the global one its fields name.
@@ -278,6 +314,7 @@ fn make_command(program: &str, args: &[&str], env: &[(&str, &str)], dir: &str) -
     }
 }
 
+#[cfg(unix)]
 impl Spawner {
     /// `spec` started with no channel: its streams as named, its group its own where asked.
     /// Refused before it starts when the task's deadline has passed; what blaze-core refuses by
@@ -409,6 +446,7 @@ impl Spawner {
     }
 }
 
+#[cfg(unix)]
 impl Rest {
     fn error(&self, step: RunStep, fault: RunFault) -> RunError {
         RunError { step, proc: Some(self.proc), fault }
@@ -435,6 +473,7 @@ impl Rest {
     }
 }
 
+#[cfg(unix)]
 impl Run {
     /// Its process id; also its group's where it leads one.
     pub fn id(&self) -> ProcId {
@@ -489,6 +528,7 @@ impl Run {
     }
 }
 
+#[cfg(unix)]
 impl Served {
     /// Its process id; also its group's where it leads one.
     pub fn id(&self) -> ProcId {
@@ -496,6 +536,7 @@ impl Served {
     }
 }
 
+#[cfg(unix)]
 impl RunChild for Served {
     type Left = ServedEnd;
 
@@ -585,6 +626,7 @@ impl RunChild for Served {
     }
 }
 
+#[cfg(unix)]
 impl ServedEnd {
     /// The ended child's id (its pid is reaped: nothing is sent to it).
     pub fn id(&self) -> ProcId {
@@ -603,6 +645,7 @@ impl ServedEnd {
     }
 }
 
+#[cfg(unix)]
 impl OutPipe {
     /// Up to `into.len()` bytes by `deadline` (capped by the starting task's): [`Read::Closed`]
     /// once the child and all it started have closed the pipe.
@@ -620,19 +663,193 @@ impl OutPipe {
 }
 
 impl fmt::Debug for Run {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "Run({})", self.rest.proc)
+    fn fmt(&self, #[cfg_attr(not(unix), expect(unused_variables, reason = "Run is unconstructible off Unix"))] f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        #[cfg(unix)]
+        {
+            write!(f, "Run({})", self.rest.proc)
+        }
+        #[cfg(not(unix))]
+        match self.never {}
     }
 }
 
 impl fmt::Debug for Served {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "Served({})", self.run.rest.proc)
+    fn fmt(&self, #[cfg_attr(not(unix), expect(unused_variables, reason = "Served is unconstructible off Unix"))] f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        #[cfg(unix)]
+        {
+            write!(f, "Served({})", self.run.rest.proc)
+        }
+        #[cfg(not(unix))]
+        match self.never {}
     }
 }
 
 impl fmt::Debug for ServedEnd {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "ServedEnd({})", self.rest.proc)
+    fn fmt(&self, #[cfg_attr(not(unix), expect(unused_variables, reason = "ServedEnd is unconstructible off Unix"))] f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        #[cfg(unix)]
+        {
+            write!(f, "ServedEnd({})", self.rest.proc)
+        }
+        #[cfg(not(unix))]
+        match self.never {}
+    }
+}
+
+#[cfg(not(unix))]
+impl Spawner {
+    /// Refuses loudly on non-Unix targets until native linked-child spawning is implemented (`#1389`).
+    pub fn start(&self, _cx: &Cx, _spec: &RunSpec<'_>) -> Result<Started<Run>, RunError> {
+        Err(RunError {
+            step: RunStep::Start,
+            proc: None,
+            fault: RunFault::Host {
+                what: "bstd::procs::Spawner::start is not yet implemented on this OS (issue #1389)",
+                os: 0,
+            },
+        })
+    }
+
+    /// Refuses loudly on non-Unix targets until native detached-child spawning is implemented (`#1389`).
+    pub fn start_detached(&self, _cx: &Cx, _spec: &DetachedSpec<'_>) -> Result<ProcId, RunError> {
+        Err(RunError {
+            step: RunStep::Start,
+            proc: None,
+            fault: RunFault::Host {
+                what: "bstd::procs::Spawner::start_detached is not yet implemented on this OS (issue #1389)",
+                os: 0,
+            },
+        })
+    }
+
+    /// Refuses loudly on non-Unix targets until native served-child channels are implemented (`#1389`).
+    pub fn start_served(&self, _cx: &Cx, _spec: &RunSpec<'_>) -> Result<Started<Served>, RunError> {
+        Err(RunError {
+            step: RunStep::Start,
+            proc: None,
+            fault: RunFault::Host {
+                what: "bstd::procs::Spawner::start_served is not yet implemented on this OS (issue #1389)",
+                os: 0,
+            },
+        })
+    }
+}
+
+#[cfg(not(unix))]
+impl Run {
+    pub fn id(&self) -> ProcId {
+        match self.never {}
+    }
+
+    pub fn now(&self) -> Duration {
+        match self.never {}
+    }
+
+    pub fn wait(self, _deadline: Deadline) -> Result<Waited<Run>, RunError> {
+        match self.never {}
+    }
+
+    pub fn kill(self) -> Result<Exit, RunError> {
+        match self.never {}
+    }
+
+    pub fn terminate(&mut self) -> Result<(), RunError> {
+        match self.never {}
+    }
+}
+
+#[cfg(not(unix))]
+impl Served {
+    pub fn id(&self) -> ProcId {
+        match self.never {}
+    }
+}
+
+#[cfg(not(unix))]
+impl RunChild for Served {
+    type Left = ServedEnd;
+
+    fn now(&self) -> Duration {
+        match self.never {}
+    }
+
+    fn recv_message<A: Allocator>(
+        &mut self,
+        _into: &mut blaze_own::Vec<u8, A>,
+        _most: u32,
+        _deadline: Deadline,
+    ) -> Result<Message, RunError> {
+        match self.never {}
+    }
+
+    fn send(&mut self, _bytes: &[u8], _deadline: Deadline) -> Result<(), RunError> {
+        match self.never {}
+    }
+
+    fn send_some(&mut self, _bytes: &[u8], _deadline: Deadline) -> Result<Write, RunError> {
+        match self.never {}
+    }
+
+    fn wait_ready(&mut self, _want_read: bool, _want_write: bool, _deadline: Deadline) -> Result<ChannelReady, RunError> {
+        match self.never {}
+    }
+
+    fn wait_ready_or_wake(
+        &mut self,
+        _want_read: bool,
+        _want_write: bool,
+        _wake: Option<&WakePipe>,
+        _deadline: Deadline,
+    ) -> Result<(ChannelReady, bool), RunError> {
+        match self.never {}
+    }
+
+    fn wait_ready_or_wake_fd(
+        &mut self,
+        _want_read: bool,
+        _want_write: bool,
+        _wake: Option<&WakePipe>,
+        _extra_read: Option<blaze_sys::Fd>,
+        _deadline: Deadline,
+    ) -> Result<PollReady, RunError> {
+        match self.never {}
+    }
+
+    fn wait(self, _deadline: Deadline) -> Result<RunWaited<Served>, RunError> {
+        match self.never {}
+    }
+
+    fn kill(self) -> Result<Reaped<ServedEnd>, RunError> {
+        match self.never {}
+    }
+
+    fn terminate(&mut self) -> Result<(), RunError> {
+        match self.never {}
+    }
+}
+
+#[cfg(not(unix))]
+impl ServedEnd {
+    pub fn id(&self) -> ProcId {
+        match self.never {}
+    }
+
+    pub fn now(&self) -> Duration {
+        match self.never {}
+    }
+
+    pub fn recv_message<A: Allocator>(
+        &mut self,
+        _into: &mut blaze_own::Vec<u8, A>,
+        _most: u32,
+        _deadline: Deadline,
+    ) -> Result<Message, RunError> {
+        match self.never {}
+    }
+}
+
+#[cfg(not(unix))]
+impl OutPipe {
+    pub fn read(&self, _into: &mut [u8], _deadline: Deadline) -> Result<Read, RunError> {
+        match self.never {}
     }
 }

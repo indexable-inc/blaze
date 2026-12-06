@@ -3187,7 +3187,7 @@ impl<'c> Launched<'c, '_, '_, '_, '_, '_, '_> {
             self.spawner.start_served_test(cx, &spec, &sandbox).map_err(OneError::Start)?
         };
         #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-        let Started { child: mut run, pipes: given } = {
+        let Started { child: mut run, pipes: given }: Started<bstd::procs::Served> = {
             let _ = (vars, signals);
             return Err(OneError::Profile { why: Box::from("no test sandbox is built for this host") });
         };

@@ -238,5 +238,18 @@ pub fn system<A: Allocator + Clone>(places: Places<'_>, alloc: A) -> Result<Root
     linux::roots(places, alloc)
 }
 
+/// Non-Linux/macOS targets refuse loudly until native OS root-store enumeration is wired
+/// (Windows CryptoAPI `CertOpenSystemStoreW`, issue `#1389`).
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+pub fn system<A: Allocator + Clone>(_places: Places<'_>, _alloc: A) -> Result<Roots<A>, TrustError> {
+    Err(TrustError {
+        looked: [Looked {
+            place: Place::System("Windows CryptoAPI root certificate store (not yet implemented, issue #1389)"),
+            why: Why::Missing { symbol: None },
+        }]
+        .into(),
+    })
+}
+
 #[cfg(test)]
 mod tests;

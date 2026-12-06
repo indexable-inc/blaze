@@ -77,7 +77,6 @@ const HANGUP_WAIT: Duration = Duration::from_millis(10);
 
 /// Arguments passed to the detached `blaze` child: `journal-helper` alone (cwd is set to the
 /// checkout root, since `blaze journal-helper` takes a relative bstd `Path` or defaults to cwd).
-#[cfg(unix)]
 const HELPER_ARGS: [&str; 1] = ["journal-helper"];
 
 /// Whether a command whose ask found no helper (or a dead one) starts one.
@@ -86,7 +85,6 @@ pub(crate) enum HelperStart<'a> {
     None,
     /// Starts `blaze journal-helper` (with cwd set to `root`) detached in its own session
     /// (`/dev/null` stdio, zero inherited descriptors) when no live helper answered.
-    #[cfg(unix)]
     Detached {
         spawner: bstd::procs::Spawner,
         exe: &'a str,
@@ -98,18 +96,11 @@ pub(crate) enum HelperStart<'a> {
 impl<'a> HelperStart<'a> {
     /// Detached helper start when this host offers a native spawner and knows its own executable
     /// and the checkout's resolved root; otherwise [`HelperStart::None`].
-    #[cfg(unix)]
     pub(crate) fn detached(host: &bstd::host::Host, exe: Option<&'a str>, root: Option<&'a str>, home: Option<&'a str>) -> HelperStart<'a> {
         match (host.spawner(), exe, root) {
             (Ok(spawner), Some(exe), Some(root)) => HelperStart::Detached { spawner, exe, root, home },
             _ => HelperStart::None,
         }
-    }
-
-    /// Detached helper start is unavailable off Unix.
-    #[cfg(not(unix))]
-    pub(crate) fn detached(_host: &bstd::host::Host, _exe: Option<&'a str>, _root: Option<&'a str>, _home: Option<&'a str>) -> HelperStart<'a> {
-        HelperStart::None
     }
 
     /// Starts a detached helper if `outcome` indicates no live helper is serving this checkout.
@@ -126,7 +117,6 @@ impl<'a> HelperStart<'a> {
         }
         match self {
             HelperStart::None => StartedHelper::None,
-            #[cfg(unix)]
             HelperStart::Detached { spawner, exe, root, home } => {
                 let env_pair = home.map(|home| [("HOME", home)]);
                 let env: &[(&str, &str)] = match &env_pair {
@@ -152,9 +142,7 @@ impl<'a> HelperStart<'a> {
 enum StartedHelper {
     NotWanted,
     None,
-    #[cfg(unix)]
     Started(bstd::procs::ProcId),
-    #[cfg(unix)]
     Failed(bstd::procs::RunError),
 }
 
@@ -361,10 +349,7 @@ impl ChangedSince for Asked<'_> {
         // Spawn a detached helper before any fallback replay so helper startup overlaps with the
         // replay instead of running serially after it.
         let started = self.start.maybe_start(&cx, &asked.outcome);
-        #[cfg(unix)]
         let started_helper = matches!(started, StartedHelper::Started(_));
-        #[cfg(not(unix))]
-        let started_helper = false;
         let skip_replay = self.replay.skip_fallback_replay(stored.has_checkout_cursor(), started_helper);
         let mut replayed = false;
         let names = match asked.outcome {
@@ -768,9 +753,7 @@ fn write_said(out: &mut Said, asked: &AskedOnce<'_>, started: &StartedHelper, di
     match started {
         StartedHelper::NotWanted => {}
         StartedHelper::None => out.write_str("; a helper would be started (HelperStart::None: none is; `blaze journal-helper` runs one)")?,
-        #[cfg(unix)]
         StartedHelper::Started(pid) => write!(out, "; started detached journal helper (pid {pid})")?,
-        #[cfg(unix)]
         StartedHelper::Failed(error) => write!(out, "; starting detached journal helper failed: {error}")?,
     }
     match &asked.detail {

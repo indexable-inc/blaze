@@ -9,13 +9,11 @@
 
 use core::fmt;
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
 use blaze_own::Alloc;
 
 use crate::tls::Tls;
 
 /// Where [`system`] looks on Linux, from the caller's environment (rule 75).
-#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub use blaze_core::trust::Places;
 pub use blaze_pqc::rustls_provider::TlsPolicy;
 
@@ -25,7 +23,6 @@ pub enum TlsSetup {
     /// No root was given to check servers with.
     NoRoots,
     /// The machine's store gave no root, or would not read: every place looked.
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
     Untrusted(blaze_core::trust::TrustError),
     /// rustls with blaze-pqc refused its safe default TLS versions: why.
     Versions(rustls::Error),
@@ -37,7 +34,6 @@ impl fmt::Display for TlsSetup {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             TlsSetup::NoRoots => f.write_str("no root certificate was given to check servers with"),
-            #[cfg(any(target_os = "linux", target_os = "macos"))]
             TlsSetup::Untrusted(error) => write!(f, "{error}"),
             TlsSetup::BadRoot { at, why } => write!(f, "root {at} of the trust anchors given is refused: {why}"),
             TlsSetup::Versions(why) => {
@@ -55,7 +51,6 @@ impl core::error::Error for TlsSetup {}
 /// bundles `places` and the standard paths name on Linux), the roots as read held in `alloc`
 /// until rustls has taken them (then freed). Call it when a client first connects, never at
 /// start; a store that gives no root is [`TlsSetup::Untrusted`] naming every place looked.
-#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub fn system(places: blaze_core::trust::Places<'_>, alloc: Alloc<'_>) -> Result<Tls, TlsSetup> {
     let roots = blaze_core::trust::system(places, alloc).map_err(TlsSetup::Untrusted)?;
     with_der(roots.each())

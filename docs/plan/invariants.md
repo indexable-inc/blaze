@@ -997,7 +997,7 @@ Every promise of a doc comment or an effect attribute and how it is held
 `Evidence:` or `Unverified:`, an effect attribute, a `# Safety` obligation, a proved contract.
 A checked attribute and an obligation are counted, not listed.
 
-6272 claims. By level: 30 none, 479 unverified, 422 obligation, 5294 checked, 7 tested, 2 simulated, 0 model-checked, 38 proved.
+6279 claims. By level: 30 none, 479 unverified, 425 obligation, 5298 checked, 7 tested, 2 simulated, 0 model-checked, 38 proved.
 
 ### Totals
 
@@ -1028,7 +1028,7 @@ A checked attribute and an obligation are counted, not listed.
 | blaze-mem | 0 | 0 | 30 | 0 | 0 | 0 | 0 | 0 |
 | blaze-own | 20 | 22 | 84 | 143 | 7 | 0 | 0 | 0 |
 | blaze-pg | 0 | 0 | 0 | 185 | 0 | 0 | 0 | 0 |
-| blaze-proc-macro | 0 | 0 | 4 | 0 | 0 | 0 | 0 | 0 |
+| blaze-proc-macro | 0 | 0 | 5 | 0 | 0 | 0 | 0 | 0 |
 | blaze-queue | 0 | 0 | 1 | 0 | 0 | 0 | 0 | 0 |
 | blaze-radix | 0 | 0 | 3 | 0 | 0 | 0 | 0 | 0 |
 | blaze-scope | 0 | 0 | 1 | 0 | 0 | 0 | 0 | 0 |
@@ -1040,7 +1040,7 @@ A checked attribute and an obligation are counted, not listed.
 | blaze-sqlite | 4 | 0 | 1 | 6 | 0 | 0 | 0 | 0 |
 | blaze-std | 0 | 70 | 19 | 1628 | 0 | 0 | 0 | 0 |
 | blaze-surface | 0 | 0 | 3 | 0 | 0 | 0 | 0 | 0 |
-| blaze-sys | 0 | 357 | 110 | 2257 | 0 | 0 | 0 | 0 |
+| blaze-sys | 0 | 357 | 112 | 2261 | 0 | 0 | 0 | 0 |
 | blaze-text | 0 | 0 | 4 | 0 | 0 | 0 | 0 | 0 |
 | blaze-trace | 0 | 0 | 1 | 0 | 0 | 0 | 0 | 0 |
 | blaze-url | 0 | 5 | 0 | 53 | 0 | 0 | 0 | 0 |

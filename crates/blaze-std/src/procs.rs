@@ -259,21 +259,23 @@ impl fmt::Display for RunError {
 
 impl core::error::Error for RunError {}
 
-// Children started linked to this process (test zygote, run parent): a native world's only.
-#[cfg(unix)]
+// Children started linked to this process (test zygote, run parent): platform-independent
+// value types and traits are shared across all targets; native spawning is Unix-only until
+// Windows linked/served process support lands (issue #1389).
 mod linked;
 #[cfg(target_os = "linux")]
 pub use self::linked::run::{TestSandbox, UNWOUND_FD, UnwoundChannel};
+pub use self::linked::run::{
+    CHILD_FD, ChannelReady, DetachedSpec, Input, Message, OutPipe, Output, PREFIX, ParentDeath, Pipes, PollReady,
+    Read, Reaped, Run, RunChild, RunSpec, RunWaited, Served, ServedEnd, Started, Streams, WakePipe, Write,
+    whole_messages,
+};
 #[cfg(unix)]
 pub use self::linked::{
     BorrowedFd, Linked, LinkedSpec,
     output::{
         Collect, CollectPlant, Collected, Collector, Got, OutStream, OutputError, OutputFault, OutputOpts, OutputSpec, Part, PartFault,
         SLICE as OUTPUT_SLICE, Step as CollectStep,
-    },
-    run::{
-        CHILD_FD, ChannelReady, DetachedSpec, Input, Message, OutPipe, Output, PREFIX, ParentDeath, Pipes, PollReady, Read, Reaped, Run,
-        RunChild, RunSpec, RunWaited, Served, ServedEnd, Started, Streams, WakePipe, Write, whole_messages,
     },
     sim_child::{Act, MOST_DELAY, SimChild},
     sim_term::{OnTerminate, SIGTERM, TermChild},

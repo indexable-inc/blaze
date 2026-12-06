@@ -1360,11 +1360,9 @@ impl<'a> Index<'a> {
 
 /// Racy-stamp margin for comparing external linked-worktree gitdir timestamps against
 /// `stored.taken_wall_ns()` (matches `sweep::RACY_NS`).
-#[cfg(unix)]
 const GITDIR_RACY_NS: u64 = 2_000_000_000;
 
 /// Maximum bytes read from `.git`, `HEAD`, or `commondir` when inspecting a linked git worktree.
-#[cfg(unix)]
 const GIT_FILE_MAX_BYTES: usize = 4096;
 
 /// Parses a linked worktree/submodule `.git` file (`gitdir: <path>`) into its trimmed target path.
@@ -1376,7 +1374,6 @@ fn parse_gitdir(bytes: &[u8]) -> Option<&str> {
 }
 
 /// Parsed contents of a git `HEAD` file.
-#[cfg(any(unix, test))]
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum HeadRef<'a> {
     /// Symbolic ref (e.g. `ref: refs/heads/main`), validated to be a plain relative ref path.
@@ -1387,7 +1384,6 @@ enum HeadRef<'a> {
     Malformed,
 }
 
-#[cfg(any(unix, test))]
 fn parse_head_ref(bytes: &[u8]) -> HeadRef<'_> {
     let Ok(text) = core::str::from_utf8(bytes) else {
         return HeadRef::Malformed;
@@ -1436,7 +1432,6 @@ fn normalize_rel_inside_checkout<'f>(base: &str, rel: &str, frame: &'f Frame) ->
 }
 
 /// Resolves `target` (absolute or relative to `base_abs`) into a normalized absolute path.
-#[cfg(any(unix, test))]
 fn resolve_abs_path<'f>(base_abs: &str, target: &str, frame: &'f Frame) -> Option<blaze_own::String<&'f Frame>> {
     if !base_abs.starts_with('/') && !target.starts_with('/') {
         return None;

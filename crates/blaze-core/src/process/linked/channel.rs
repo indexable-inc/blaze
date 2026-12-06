@@ -34,12 +34,6 @@ use core::sync::atomic::{AtomicBool, Ordering};
 
 use crate::wait::{Clock, Deadline, Waited};
 
-/// The descriptor the child's end is given as.
-pub const CHILD_FD: u32 = 3;
-
-/// The length prefix of a message: its body's length, big-endian.
-pub const PREFIX: usize = 4;
-
 /// The most bytes one read asks for.
 const READ_MOST: usize = 64 << 10;
 
@@ -50,46 +44,9 @@ const READ_MOST: usize = 64 << 10;
 /// past `kern.ipc.maxsockbuf`, 8 MiB by default.)
 const SOCKET_BUF: c_int = 256 << 10;
 
-pub use crate::linked_types::{ChannelError, ChannelOp};
-
-/// How a read by deadline went.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum Read {
-    /// This many bytes came.
-    Bytes(usize),
-    /// The writer's end is closed and nothing is left.
-    Closed,
-    /// The deadline passed with nothing to read.
-    Deadline,
-}
-
-/// How an incremental non-blocking/bounded write went.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum Write {
-    /// This many bytes were written into the channel.
-    Bytes(usize),
-    /// The deadline passed with the channel's send buffer still full (0 bytes written).
-    Deadline,
-}
-
-/// Which directions of a [`Channel`] became ready in [`Channel::wait_ready`].
-#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
-pub struct ChannelReady {
-    pub readable: bool,
-    pub writable: bool,
-}
-
-/// How [`Channel::recv_message`] went.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum Message {
-    /// The inbox starts with a whole message of `len` bytes, its prefix counted (more bytes may
-    /// follow it: a read takes what is there).
-    Whole { len: usize },
-    /// The deadline passed first; what came is in the inbox.
-    Deadline,
-    /// The child's end is closed at a message boundary, with nothing left.
-    Closed,
-}
+pub use crate::linked_types::{
+    CHILD_FD, ChannelError, ChannelOp, ChannelReady, Message, PREFIX, PollReady, Read, Write, whole_messages,
+};
 
 /// The child's end, until the child is started with it: then dropped, so the parent holds the
 /// one end and sees the child's close.
@@ -288,15 +245,6 @@ impl DeadlineFd {
     fn ready(&self, events: PollEvents, deadline: Deadline, clock: &impl Clock) -> Result<bool, ChannelError> {
         Ok(self.poll_events(events, deadline, clock)?.is_some())
     }
-}
-
-/// Readiness outcome of [`Channel::wait_ready_or_wake_fd`] across the channel, an optional
-/// [`WakePipe`], and an optional extra readable descriptor (e.g. a child PTY master fd).
-#[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
-pub struct PollReady {
-    pub channel: ChannelReady,
-    pub woken: bool,
-    pub extra_readable: bool,
 }
 
 impl Channel {
@@ -544,19 +492,6 @@ impl Channel {
         }
         Ok(())
     }
-}
-
-/// Where the last whole message at the front of `bytes` ends (a work list over the prefixes).
-pub fn whole_messages(bytes: &[u8]) -> usize {
-    let mut at = 0;
-    while let Some(prefix) = bytes[at..].first_chunk::<PREFIX>() {
-        let end = at + PREFIX + u32::from_be_bytes(*prefix) as usize;
-        if end > bytes.len() {
-            break;
-        }
-        at = end;
-    }
-    at
 }
 
 fn sys(op: ChannelOp, errno: Errno) -> ChannelError {

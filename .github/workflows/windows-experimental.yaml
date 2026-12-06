@@ -20,9 +20,8 @@ on:
       - 'crates/blaze-ladder/**'
       - 'crates/blaze-launcher/**'
       - 'crates/blaze-proc-macro/**'
-      - 'crates/blaze-cli/src/launcher_stub.rs'
-      - 'crates/blaze-cli/src/graph.rs'
-      - 'crates/blaze-cli/src/main.rs'
+      - 'crates/blaze-http/**'
+      - 'crates/blaze-cli/**'
       - 'site/install.ps1'
       - '.github/workflows/windows-experimental.yaml'
   release:
@@ -135,13 +134,16 @@ jobs:
         uses: Swatinem/rust-cache@v2
         with:
           key: windows-check
-      - name: Compile-check Windows OS, paths, world, core, export, launch-rt, ladder, proc-macro, and launcher crates
+      - name: Compile-check Windows OS, core, std, http, proc-macro, launcher, and blaze-cli crates
         shell: pwsh
         timeout-minutes: 15
         run: |
-          cargo "+$env:PINNED_TC" check --locked -p blaze-sys -p blaze-paths -p blaze-world -p blaze-launcher -p blaze-export -p blaze-core -p blaze-cas -p blaze-scope -p blaze-sim -p blaze-std -p blaze-launch-rt -p blaze-ladder
+          cargo "+$env:PINNED_TC" check --locked -p blaze-sys -p blaze-paths -p blaze-world -p blaze-launcher -p blaze-export -p blaze-core -p blaze-cas -p blaze-scope -p blaze-sim -p blaze-std -p blaze-launch-rt -p blaze-ladder -p blaze-http
           cargo "+$env:PINNED_TC" check --locked -p blaze-proc-macro --no-default-features
           cargo "+$env:PINNED_TC" check --locked -p blaze-proc-macro --no-default-features --features runtime
+          cargo "+$env:PINNED_TC" check --locked -p blaze-cli --bin blaze --no-default-features
+          cargo "+$env:PINNED_TC" check --locked -p blaze-cli --bin blaze --bin blaze-fact-shim --no-default-features --features sandbox
+          cargo "+$env:PINNED_TC" check --locked -p blaze-cli --bin blaze --bin blaze-fact-shim
           cargo "+$env:PINNED_TC" test --locked -p blaze-sys -p blaze-paths -p blaze-world -p blaze-export -p blaze-launch-rt --lib
 
   build-experimental-release:
@@ -202,7 +204,7 @@ jobs:
         run: |
           $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
           [System.IO.File]::WriteAllText((Resolve-Path 'crates/blaze-cli/RELEASE').Path, "$($env:BLAZE_RELEASE)`n", $utf8NoBom)
-          cargo "+$env:PINNED_TC" build --locked --release -p blaze-cli --bin blaze --no-default-features --features fetch
+          cargo "+$env:PINNED_TC" build --locked --release -p blaze-cli --bin blaze --bin blaze-fact-shim
           cargo "+$env:PINNED_TC" build --locked --release -p blaze-launcher --bin blaze-launcher
       - name: Package experimental ZIP and SHA-256 checksum
         shell: pwsh

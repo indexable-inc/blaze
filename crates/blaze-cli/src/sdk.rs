@@ -754,6 +754,7 @@ pub(crate) struct Host {
 }
 
 /// Ns since the epoch of a status's seconds and nanoseconds; 0 before it.
+#[cfg(unix)]
 fn ns_of(secs: i64, nanos: i64) -> u64 {
     u64::try_from(secs).map_or(0, |secs| secs.saturating_mul(1_000_000_000).saturating_add(u64::try_from(nanos).unwrap_or(0)))
 }
@@ -774,19 +775,31 @@ fn not_there(error: &std::io::Error) -> bool {
 // (`Fs::home`); these are fixed absolute paths of the system, read at the command's edge.
 // The records are bstd's ([`Answers`]).
 impl Machine for Host {
-    fn stat(&self, path: &str, follow: bool, _frame: &Frame) -> Result<Option<Stat>, Unseen> {
-        use std::os::unix::fs::MetadataExt as _;
-        let read = if follow { std::fs::metadata(path) } else { std::fs::symlink_metadata(path) };
-        match read {
-            Ok(meta) => Ok(Some(Stat {
-                dev: meta.dev(),
-                ino: meta.ino(),
-                mode: meta.mode(),
-                mtime_ns: ns_of(meta.mtime(), meta.mtime_nsec()),
-                ctime_ns: ns_of(meta.ctime(), meta.ctime_nsec()),
-            })),
-            Err(error) if not_there(&error) => Ok(None),
-            Err(error) => Err(unseen(&error)),
+    fn stat(
+        &self,
+        #[cfg_attr(not(unix), expect(unused_variables, reason = "macOS SDK stat is Unix-only"))] path: &str,
+        #[cfg_attr(not(unix), expect(unused_variables, reason = "macOS SDK stat is Unix-only"))] follow: bool,
+        _frame: &Frame,
+    ) -> Result<Option<Stat>, Unseen> {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt as _;
+            let read = if follow { std::fs::metadata(path) } else { std::fs::symlink_metadata(path) };
+            match read {
+                Ok(meta) => Ok(Some(Stat {
+                    dev: meta.dev(),
+                    ino: meta.ino(),
+                    mode: meta.mode(),
+                    mtime_ns: ns_of(meta.mtime(), meta.mtime_nsec()),
+                    ctime_ns: ns_of(meta.ctime(), meta.ctime_nsec()),
+                })),
+                Err(error) if not_there(&error) => Ok(None),
+                Err(error) => Err(unseen(&error)),
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            Err(Unseen { errno: blaze_sys::Errno::NoSys.raw() })
         }
     }
 
