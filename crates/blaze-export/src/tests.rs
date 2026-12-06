@@ -4,9 +4,11 @@
 //! signature's page hashes taken before the last fixup is written) caught; the refusals named.
 //! Each test prints the line its doc comment names.
 
+use core::fmt::Write as _;
+
 use blaze_code::a64::{adrp_add_target, adrp_ldr_target, bl_target, read32};
 use blaze_code::record::{Space, Symbol, Target};
-use blaze_own::{AVec, Alloc, Vec};
+use blaze_own::{AString, AVec, Alloc, String, Vec};
 use blaze_tier::record::{
     Declare, DeclaredKind, Declares, Emitted, RecordView, Reloc, RelocKind, declare, encode,
     read as read_record, seal,
@@ -1843,21 +1845,21 @@ fn export_par_scaling_benchmark() {
     // 8,000 functions × ~8 KiB = ~64 MiB Mach-O binary (~16,400 4 KiB sign pages, 32 reloc splits).
     let num_fns = 8_000usize;
     let (records, owned_names) = make_synthetic_export_records(num_fns, 2040, alloc);
-    let funcs: std::vec::Vec<RecordFunction<'_>> = records
-        .iter()
-        .map(|(s, bytes)| RecordFunction {
+    let mut funcs: AVec<'_, RecordFunction<'_>> = Vec::with_capacity_in(records.len(), alloc);
+    for (s, bytes) in records.iter() {
+        funcs.push(RecordFunction {
             symbol: *s,
             record: read_v2(bytes.as_slice()),
             tier: Tier::Fast,
-        })
-        .collect();
-    let sym_names: std::vec::Vec<(Symbol, &str)> = owned_names
-        .iter()
-        .map(|(s, name)| (*s, name.as_str()))
-        .collect();
+        });
+    }
+    let mut sym_names: AVec<'_, (Symbol, &str)> = Vec::with_capacity_in(owned_names.len(), alloc);
+    for (s, name) in owned_names.iter() {
+        sym_names.push((*s, name.as_str()));
+    }
     let prog = RecordsProgramIn {
         name: "bench_64m",
-        functions: &funcs,
+        functions: funcs.as_slice(),
         data: &[],
         entry: Entry::CMain { main: sym("main") },
         panic: Panic::Abort,
@@ -1868,7 +1870,7 @@ fn export_par_scaling_benchmark() {
         exports: &[],
         inits: &[],
         bootstrap_init: None,
-        symbol_names: &sym_names,
+        symbol_names: sym_names.as_slice(),
         producer: None,
     };
 
@@ -1903,7 +1905,7 @@ fn export_par_scaling_benchmark() {
             );
         }
         let speedup = seq_ms / elapsed_ms;
-        let line = std::format!(
+        eprintln!(
             "export_par ({num_fns} fns, {mb:.1} MiB) workers={workers:>2}: wall={elapsed_ms:6.1}ms ({speedup:4.2}x) | {mb_per_s_total:7.1} MB/s ({mb_per_s_per_core:6.1} MB/s/core) | eh_room={:.1}ms order={:.1}ms fold={:.1}ms reloc={:.1}ms fixups={:.1}ms eh={:.1}ms write={:.1}ms uuid={:.1}ms sign={:.1}ms",
             times.eh_room_ns as f64 / 1e6,
             times.order_ns as f64 / 1e6,
@@ -1915,13 +1917,6 @@ fn export_par_scaling_benchmark() {
             times.uuid_ns as f64 / 1e6,
             times.sign_ns as f64 / 1e6,
         );
-        std::eprintln!("{line}");
-        if let Ok(path) = std::env::var("BLAZE_EXPORT_BENCH_OUT") {
-            use std::io::Write;
-            if let Ok(mut file) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
-                let _ = writeln!(file, "{line}");
-            }
-        }
     }
 }
 
@@ -1947,12 +1942,12 @@ fn par_blake3_seeded_matches_sequential_exact_boundaries() {
         5 * STRIPE + 17,
     ];
     let max_len = *lengths.iter().max().unwrap();
-    let mut payload = std::vec::Vec::with_capacity(max_len);
+    let mut payload: AVec<'_, u8> = Vec::with_capacity_in(max_len, alloc);
     for i in 0..max_len {
         payload.push(((i.wrapping_mul(131) ^ (i >> 7)) & 0xFF) as u8);
     }
     for &len in &lengths {
-        let slice = &payload[..len];
+        let slice = &payload.as_slice()[..len];
         let mut h = blaze_ids::Hasher::new("blaze-export par blake3 test 1");
         h.update(&seed);
         h.update(slice);
@@ -1977,19 +1972,22 @@ fn par_blake3_seeded_matches_sequential_exact_boundaries() {
 fn par_prefix_sum_matches_sequential_exact() {
     let alloc = blaze_own::testing::heap().alloc();
     for len in [0usize, 1, 7, 511, 512, 513, 1024, 2500, 4099] {
-        let values: std::vec::Vec<u64> = (0..len).map(|i| ((i as u64 * 37 + 16) % 4096) & !15u64).collect();
-        let mut expected = std::vec::Vec::with_capacity(len);
+        let mut values: AVec<'_, u64> = Vec::with_capacity_in(len, alloc);
+        for i in 0..len {
+            values.push(((i as u64 * 37 + 16) % 4096) & !15u64);
+        }
+        let mut expected: AVec<'_, u64> = Vec::with_capacity_in(len, alloc);
         let mut acc = 0u64;
-        for &v in &values {
+        for &v in values.iter() {
             expected.push(acc);
             acc += v;
         }
         for workers in [1usize, 4, 8] {
             let runner = ThreadExportRunner::new_forced(workers);
-            let mut got = std::vec![0u64; len];
-            let total = crate::par::parallel_prefix_sum_u64(&values, &mut got, &runner, alloc);
+            let mut got: AVec<'_, u64> = Vec::from_elem_in(0u64, len, alloc);
+            let total = crate::par::parallel_prefix_sum_u64(values.as_slice(), got.as_mut_slice(), &runner, alloc);
             assert_eq!(total, acc, "prefix sum total mismatch at len={len}, workers={workers}");
-            assert_eq!(got, expected, "prefix sum offsets mismatch at len={len}, workers={workers}");
+            assert_eq!(got.as_slice(), expected.as_slice(), "prefix sum offsets mismatch at len={len}, workers={workers}");
         }
     }
 }
@@ -1998,19 +1996,20 @@ fn make_synthetic_x86_64_records(
     num_fns: usize,
     nops_per_fn: usize,
     alloc: Alloc<'static>,
-) -> (std::vec::Vec<(Symbol, AVec<'static, u8>)>, std::vec::Vec<(Symbol, std::string::String)>) {
-    let mut records = std::vec::Vec::with_capacity(num_fns);
-    let mut names = std::vec::Vec::with_capacity(num_fns);
-    let syms: std::vec::Vec<Symbol> = (0..num_fns)
-        .map(|i| {
-            if i == 0 {
-                sym("main")
-            } else {
-                let name = std::format!("x64_bench::mod_{}::func_{i}", i % 32);
-                Symbol::of_name(&name)
-            }
-        })
-        .collect();
+) -> (AVec<'static, (Symbol, AVec<'static, u8>)>, AVec<'static, (Symbol, AString<'static>)>) {
+    let mut records: AVec<'static, (Symbol, AVec<'static, u8>)> = Vec::with_capacity_in(num_fns, alloc);
+    let mut names: AVec<'static, (Symbol, AString<'static>)> = Vec::with_capacity_in(num_fns, alloc);
+    let mut syms: AVec<'static, Symbol> = Vec::with_capacity_in(num_fns, alloc);
+    let mut scratch: AString<'static> = String::new_in(alloc);
+    for i in 0..num_fns {
+        if i == 0 {
+            syms.push(sym("main"));
+        } else {
+            scratch.clear();
+            let _ = write!(&mut scratch, "x64_bench::mod_{}::func_{i}", i % 32);
+            syms.push(Symbol::of_name(scratch.as_str()));
+        }
+    }
     for i in 0..num_fns {
         let mut r = Emitted::new_in(alloc);
         // Every 6th function (for i >= 6, i % 6 == 0) is an exact ICF duplicate of `i - 3`
@@ -2059,7 +2058,9 @@ fn make_synthetic_x86_64_records(
         let mut encoded = Vec::new_in(alloc);
         encode(&sealed, &mut encoded);
         records.push((syms[i], encoded));
-        names.push((syms[i], std::format!("x64::m{}::fn_{i}", i % 32)));
+        let mut label: AString<'static> = String::new_in(alloc);
+        let _ = write!(&mut label, "x64::m{}::fn_{i}", i % 32);
+        names.push((syms[i], label));
     }
     (records, names)
 }
@@ -2081,21 +2082,21 @@ fn mold_parallel_linker_bit_identical_macho_arm64_elf_arm64_and_elf_x86_64() {
         dup.extend_from_slice(records[i - 10].1.as_slice());
         records[i].1 = dup;
     }
-    let funcs: std::vec::Vec<RecordFunction<'_>> = records
-        .iter()
-        .map(|(s, bytes)| RecordFunction {
+    let mut funcs: AVec<'_, RecordFunction<'_>> = Vec::with_capacity_in(records.len(), alloc);
+    for (s, bytes) in records.iter() {
+        funcs.push(RecordFunction {
             symbol: *s,
             record: read_v2(bytes.as_slice()),
             tier: Tier::Fast,
-        })
-        .collect();
-    let sym_names: std::vec::Vec<(Symbol, &str)> = owned_names
-        .iter()
-        .map(|(s, name)| (*s, name.as_str()))
-        .collect();
+        });
+    }
+    let mut sym_names: AVec<'_, (Symbol, &str)> = Vec::with_capacity_in(owned_names.len(), alloc);
+    for (s, name) in owned_names.iter() {
+        sym_names.push((*s, name.as_str()));
+    }
     let prog = RecordsProgramIn {
         name: "mold_par_det_a64",
-        functions: &funcs,
+        functions: funcs.as_slice(),
         data: &[],
         entry: Entry::CMain { main: sym("main") },
         panic: Panic::Abort,
@@ -2106,7 +2107,7 @@ fn mold_parallel_linker_bit_identical_macho_arm64_elf_arm64_and_elf_x86_64() {
         exports: &[],
         inits: &[],
         bootstrap_init: None,
-        symbol_names: &sym_names,
+        symbol_names: sym_names.as_slice(),
         producer: None,
     };
 
@@ -2132,21 +2133,21 @@ fn mold_parallel_linker_bit_identical_macho_arm64_elf_arm64_and_elf_x86_64() {
     // 2. ELF x86-64 with 1,200 functions (`Pc32`, `GotPc32` GOTPCRELX relax, PLT stub, exact ICF
     //    duplicates + same-code/different-callee non-duplicates).
     let (x64_records, x64_names) = make_synthetic_x86_64_records(1_200, 256, alloc);
-    let x64_funcs: std::vec::Vec<RecordFunction<'_>> = x64_records
-        .iter()
-        .map(|(s, bytes)| RecordFunction {
+    let mut x64_funcs: AVec<'_, RecordFunction<'_>> = Vec::with_capacity_in(x64_records.len(), alloc);
+    for (s, bytes) in x64_records.iter() {
+        x64_funcs.push(RecordFunction {
             symbol: *s,
             record: read_v2(bytes.as_slice()),
             tier: Tier::Optimized,
-        })
-        .collect();
-    let x64_sym_names: std::vec::Vec<(Symbol, &str)> = x64_names
-        .iter()
-        .map(|(s, name)| (*s, name.as_str()))
-        .collect();
+        });
+    }
+    let mut x64_sym_names: AVec<'_, (Symbol, &str)> = Vec::with_capacity_in(x64_names.len(), alloc);
+    for (s, name) in x64_names.iter() {
+        x64_sym_names.push((*s, name.as_str()));
+    }
     let x64_prog = RecordsProgramIn {
         name: "mold_par_det_x64",
-        functions: &x64_funcs,
+        functions: x64_funcs.as_slice(),
         data: &[],
         entry: Entry::CMain { main: sym("main") },
         panic: Panic::Abort,
@@ -2157,7 +2158,7 @@ fn mold_parallel_linker_bit_identical_macho_arm64_elf_arm64_and_elf_x86_64() {
         exports: &[],
         inits: &[],
         bootstrap_init: None,
-        symbol_names: &x64_sym_names,
+        symbol_names: x64_sym_names.as_slice(),
         producer: None,
     };
     let mut x64_out_1 = Vec::new_in(alloc);

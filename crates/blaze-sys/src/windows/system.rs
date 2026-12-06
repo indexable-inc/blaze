@@ -155,6 +155,19 @@ unsafe extern "system" {
     /// `IsProcessorFeaturePresent` (processthreadsapi.h): nonzero if processor feature `PF_*` is supported.
     /// replaces windows_sys::Win32::System::Threading::IsProcessorFeaturePresent
     pub fn IsProcessorFeaturePresent(processorfeature: u32) -> Bool;
+
+    /// `GetCommandLineW` (processenv.h): NUL-terminated UTF-16 command line of the current process.
+    /// replaces windows_sys::Win32::System::Environment::GetCommandLineW
+    pub fn GetCommandLineW() -> PCWSTR;
+
+    /// `GetEnvironmentStringsW` (processenv.h): double-NUL-terminated UTF-16 environment block;
+    /// release with [`FreeEnvironmentStringsW`].
+    /// replaces windows_sys::Win32::System::Environment::GetEnvironmentStringsW
+    pub fn GetEnvironmentStringsW() -> *mut u16;
+
+    /// `FreeEnvironmentStringsW` (processenv.h): frees a block returned by [`GetEnvironmentStringsW`].
+    /// replaces windows_sys::Win32::System::Environment::FreeEnvironmentStringsW
+    pub fn FreeEnvironmentStringsW(penv: *mut u16) -> Bool;
 }
 
 /// `PF_ARM_V8_INSTRUCTIONS_AVAILABLE` (winnt.h): ARMv8-A base instructions.

@@ -74,16 +74,99 @@ impl Drop for OwnedEvent {
     }
 }
 
-/// Converts a [`FrameAllocError`] into a descriptive [`SiliconError`].
+/// Converts a [`FrameAllocError`] into a descriptive [`SiliconError`] without `core::fmt`.
 fn map_frame_alloc_error(err: FrameAllocError) -> SiliconError {
+    let mut msg = ErrorMsg::new();
     match err {
-        FrameAllocError::InvalidAlignment { .. } | FrameAllocError::SizeMismatch { .. } => {
-            SiliconError::InvalidArgument(ErrorMsg::from_fmt(format_args!("{err}")))
+        FrameAllocError::InvalidAlignment { align } => {
+            msg.push_str("invalid GPU frame alignment ");
+            msg.push_usize(align);
+            msg.push_str(" (must be a power of two)");
+            SiliconError::InvalidArgument(msg)
         }
-        FrameAllocError::OutOfMemory { .. } | FrameAllocError::AddressOverflow => {
-            SiliconError::MetalBufferFailed(ErrorMsg::from_fmt(format_args!("{err}")))
+        FrameAllocError::SizeMismatch { expected, actual } => {
+            msg.push_str("GPU root byte length mismatch: expected ");
+            msg.push_usize(expected);
+            msg.push_str(" bytes, got ");
+            msg.push_usize(actual);
+            SiliconError::InvalidArgument(msg)
+        }
+        FrameAllocError::OutOfMemory { requested, available } => {
+            msg.push_str("GPU frame allocator out of memory: requested ");
+            msg.push_usize(requested);
+            msg.push_str(" bytes, only ");
+            msg.push_usize(available);
+            msg.push_str(" available");
+            SiliconError::MetalBufferFailed(msg)
+        }
+        FrameAllocError::AddressOverflow => {
+            SiliconError::MetalBufferFailed(ErrorMsg::from_str_trunc(err.describe()))
         }
     }
+}
+
+#[inline]
+fn cmd_err_msg(idx: usize, suffix: &str) -> ErrorMsg {
+    let mut msg = ErrorMsg::from_str_trunc("cmd[");
+    msg.push_usize(idx);
+    msg.push_str("] ");
+    msg.push_str(suffix);
+    msg
+}
+
+#[inline]
+fn duplicate_key_err(key: PipelineKey) -> SiliconError {
+    let mut msg = ErrorMsg::from_str_trunc("duplicate PipelineKey ");
+    msg.push_hex_u64(key.raw());
+    msg.push_str(" in unified pipeline table");
+    SiliconError::InvalidArgument(msg)
+}
+
+#[inline]
+fn u64_to_usize_checked(v: u64) -> Option<usize> {
+    let [b0, b1, b2, b3, b4, b5, b6, b7] = v.to_le_bytes();
+    let p0 = usize::from(u16::from_le_bytes([b0, b1]));
+    let p1 = usize::from(u16::from_le_bytes([b2, b3]));
+    let p2 = usize::from(u16::from_le_bytes([b4, b5]));
+    let p3 = usize::from(u16::from_le_bytes([b6, b7]));
+    #[cfg(target_pointer_width = "64")]
+    {
+        Some(p0 | (p1 << 16) | (p2 << 32) | (p3 << 48))
+    }
+    #[cfg(not(target_pointer_width = "64"))]
+    {
+        if p2 == 0 && p3 == 0 {
+            Some(p0 | (p1 << 16))
+        } else {
+            None
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[inline]
+fn u32_to_usize(v: u32) -> usize {
+    let [b0, b1, b2, b3] = v.to_le_bytes();
+    let lo = usize::from(u16::from_le_bytes([b0, b1]));
+    let hi = usize::from(u16::from_le_bytes([b2, b3]));
+    lo | (hi << 16)
+}
+
+#[cfg(target_os = "macos")]
+#[inline]
+fn f64_nonneg_to_u64(val: f64) -> u64 {
+    let bits = val.to_bits();
+    let sign = bits >> 63;
+    let exp_bits = (bits >> 52) & 0x7FF;
+    if sign != 0 || exp_bits < 1023 {
+        return 0;
+    }
+    let exp = exp_bits - 1023;
+    if exp >= 64 {
+        return u64::MAX;
+    }
+    let mant = (bits & ((1u64 << 52) - 1)) | (1u64 << 52);
+    if exp >= 52 { mant << (exp - 52) } else { mant >> (52 - exp) }
 }
 
 /// Per-frame unified-memory GPU bump arena backed by a live `StorageModeShared` [`MetalBuffer`].
@@ -261,7 +344,7 @@ impl<'frame> MetalFrameScope<'frame> {
     #[inline]
     pub fn offset_of(&self, addr: GpuAddr) -> Option<usize> {
         let delta = addr.raw().checked_sub(self.base_gpu_addr.raw())?;
-        let offset = usize::try_from(delta).ok()?;
+        let offset = u64_to_usize_checked(delta)?;
         (offset < self.alloc.used()).then_some(offset)
     }
 
@@ -314,7 +397,7 @@ impl<'a> UnifiedPipeline<'a> {
 }
 
 /// Pure sans-IO pipeline metadata used by [`validate_unified_plan`] (sandbox-safe, zero FFI).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub struct UnifiedPipelineMeta {
     pub key: PipelineKey,
     pub threads_per_tg: [usize; 3],
@@ -342,7 +425,7 @@ impl UnifiedPipelineMeta {
 }
 
 /// Execution guardrails for [`MetalUnifiedRunner`] and [`validate_unified_plan`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub struct UnifiedExecConfig {
     /// Maximum number of [`UnifiedCmd::SpawnWave`] dispatches allowed in one command buffer.
     ///
@@ -364,7 +447,7 @@ impl Default for UnifiedExecConfig {
 }
 
 /// Deterministic sans-IO summary produced by [`validate_unified_plan`].
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
 pub struct UnifiedPlanSummary {
     pub dispatches: u32,
     pub waves: u32,
@@ -377,7 +460,7 @@ pub struct UnifiedPlanSummary {
 }
 
 /// Execution telemetry returned after a [`UnifiedCmdBuf`] completes on Apple Silicon Metal.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub struct UnifiedExecStats {
     pub dispatches_encoded: u32,
     pub waves_spawned: u32,
@@ -411,27 +494,32 @@ pub fn resolve_root_offset(
         )));
     }
     let Some(delta) = root.raw().checked_sub(frame_base.raw()) else {
-        return Err(SiliconError::InvalidArgument(ErrorMsg::from_fmt(format_args!(
-            "root GpuAddr 0x{:016x} precedes frame buffer base 0x{:016x}",
-            root.raw(),
-            frame_base.raw()
-        ))));
+        let mut msg = ErrorMsg::from_str_trunc("root GpuAddr ");
+        msg.push_hex_u64(root.raw());
+        msg.push_str(" precedes frame buffer base ");
+        msg.push_hex_u64(frame_base.raw());
+        return Err(SiliconError::InvalidArgument(msg));
     };
     let Ok(offset) = usize::try_from(delta) else {
-        return Err(SiliconError::InvalidArgument(ErrorMsg::from_fmt(format_args!(
-            "root offset {delta} overflows usize"
-        ))));
+        let mut msg = ErrorMsg::from_str_trunc("root offset ");
+        msg.push_u64(delta);
+        msg.push_str(" overflows usize");
+        return Err(SiliconError::InvalidArgument(msg));
     };
     if offset >= frame_len_bytes {
-        return Err(SiliconError::InvalidArgument(ErrorMsg::from_fmt(format_args!(
-            "root GpuAddr 0x{:016x} (offset {offset}) exceeds frame buffer length {frame_len_bytes}",
-            root.raw()
-        ))));
+        let mut msg = ErrorMsg::from_str_trunc("root GpuAddr ");
+        msg.push_hex_u64(root.raw());
+        msg.push_str(" (offset ");
+        msg.push_usize(offset);
+        msg.push_str(") exceeds frame buffer length ");
+        msg.push_usize(frame_len_bytes);
+        return Err(SiliconError::InvalidArgument(msg));
     }
     if !offset.is_multiple_of(4) {
-        return Err(SiliconError::InvalidArgument(ErrorMsg::from_fmt(format_args!(
-            "root offset {offset} is not 4-byte aligned for Metal buffer(0) binding"
-        ))));
+        let mut msg = ErrorMsg::from_str_trunc("root offset ");
+        msg.push_usize(offset);
+        msg.push_str(" is not 4-byte aligned for Metal buffer(0) binding");
+        return Err(SiliconError::InvalidArgument(msg));
     }
     Ok(offset)
 }
@@ -455,13 +543,10 @@ pub fn validate_unified_plan(
     pipelines: &[UnifiedPipelineMeta],
     config: UnifiedExecConfig,
 ) -> Result<UnifiedPlanSummary, SiliconError> {
-    for i in 0..pipelines.len() {
-        for j in (i + 1)..pipelines.len() {
-            if pipelines[i].key == pipelines[j].key {
-                return Err(SiliconError::InvalidArgument(ErrorMsg::from_fmt(format_args!(
-                    "duplicate PipelineKey 0x{:016x} in unified pipeline table",
-                    pipelines[i].key.raw()
-                ))));
+    for (i, pi) in pipelines.iter().enumerate() {
+        for pj in pipelines.iter().skip(i + 1) {
+            if pi.key == pj.key {
+                return Err(duplicate_key_err(pi.key));
             }
         }
     }
@@ -480,22 +565,37 @@ fn validate_pipeline_threads(
     label: &str,
 ) -> Result<(), SiliconError> {
     if groups[0] == 0 || groups[1] == 0 || groups[2] == 0 {
-        return Err(SiliconError::InvalidArgument(ErrorMsg::from_fmt(format_args!(
-            "{label} requires non-zero workgroup grid (got {groups:?})"
-        ))));
+        let mut msg = ErrorMsg::from_str_trunc(label);
+        msg.push_str(" requires non-zero workgroup grid (got [");
+        msg.push_u64(u64::from(groups[0]));
+        msg.push_str(", ");
+        msg.push_u64(u64::from(groups[1]));
+        msg.push_str(", ");
+        msg.push_u64(u64::from(groups[2]));
+        msg.push_str("])");
+        return Err(SiliconError::InvalidArgument(msg));
     }
     let tg = meta.threads_per_tg;
     if tg[0] == 0 || tg[1] == 0 || tg[2] == 0 {
-        return Err(SiliconError::InvalidArgument(ErrorMsg::from_fmt(format_args!(
-            "{label} requires non-zero threads_per_tg (got {tg:?})"
-        ))));
+        let mut msg = ErrorMsg::from_str_trunc(label);
+        msg.push_str(" requires non-zero threads_per_tg (got [");
+        msg.push_usize(tg[0]);
+        msg.push_str(", ");
+        msg.push_usize(tg[1]);
+        msg.push_str(", ");
+        msg.push_usize(tg[2]);
+        msg.push_str("])");
+        return Err(SiliconError::InvalidArgument(msg));
     }
     let total_tg = tg[0].saturating_mul(tg[1]).saturating_mul(tg[2]);
     if meta.max_threads_per_tg == 0 || total_tg > meta.max_threads_per_tg {
-        return Err(SiliconError::InvalidArgument(ErrorMsg::from_fmt(format_args!(
-            "{label} threads_per_tg ({total_tg}) exceeds pipeline max ({})",
-            meta.max_threads_per_tg
-        ))));
+        let mut msg = ErrorMsg::from_str_trunc(label);
+        msg.push_str(" threads_per_tg (");
+        msg.push_usize(total_tg);
+        msg.push_str(") exceeds pipeline max (");
+        msg.push_usize(meta.max_threads_per_tg);
+        msg.push_str(")");
+        return Err(SiliconError::InvalidArgument(msg));
     }
     Ok(())
 }
@@ -531,10 +631,9 @@ where
         match *cmd {
             UnifiedCmd::Dispatch { pipeline_id, root, groups } => {
                 let meta = lookup_pipeline(pipeline_id).ok_or_else(|| {
-                    SiliconError::InvalidArgument(ErrorMsg::from_fmt(format_args!(
-                        "cmd[{idx}] Dispatch references unknown PipelineKey 0x{:016x}",
-                        pipeline_id.raw()
-                    )))
+                    let mut msg = cmd_err_msg(idx, "Dispatch references unknown PipelineKey ");
+                    msg.push_hex_u64(pipeline_id.raw());
+                    SiliconError::InvalidArgument(msg)
                 })?;
                 validate_pipeline_threads(&meta, groups, "Dispatch")?;
                 let _offset = resolve_root_offset(root, frame_base, frame_len_bytes)?;
@@ -546,16 +645,16 @@ where
             }
             UnifiedCmd::SpawnWave { kernel_id, root, budget_remaining: _ } => {
                 if config.max_spawn_waves == 0 || summary.waves >= config.max_spawn_waves {
-                    return Err(SiliconError::InvalidArgument(ErrorMsg::from_fmt(format_args!(
-                        "cmd[{idx}] SpawnWave refused: wave budget exhausted (max_spawn_waves={})",
-                        config.max_spawn_waves
-                    ))));
+                    let mut msg =
+                        cmd_err_msg(idx, "SpawnWave refused: wave budget exhausted (max_spawn_waves=");
+                    msg.push_u64(u64::from(config.max_spawn_waves));
+                    msg.push_str(")");
+                    return Err(SiliconError::InvalidArgument(msg));
                 }
                 let meta = lookup_pipeline(kernel_id).ok_or_else(|| {
-                    SiliconError::InvalidArgument(ErrorMsg::from_fmt(format_args!(
-                        "cmd[{idx}] SpawnWave references unknown PipelineKey 0x{:016x}",
-                        kernel_id.raw()
-                    )))
+                    let mut msg = cmd_err_msg(idx, "SpawnWave references unknown PipelineKey ");
+                    msg.push_hex_u64(kernel_id.raw());
+                    SiliconError::InvalidArgument(msg)
                 })?;
                 validate_pipeline_threads(&meta, meta.wave_groups, "SpawnWave")?;
                 let _offset = resolve_root_offset(root, frame_base, frame_len_bytes)?;
@@ -572,41 +671,44 @@ where
             }
             UnifiedCmd::SignalAfter(sig) => {
                 if sig.counter_addr.is_null() {
-                    return Err(SiliconError::InvalidArgument(ErrorMsg::from_fmt(format_args!(
-                        "cmd[{idx}] SignalAfter has null counter_addr"
-                    ))));
+                    return Err(SiliconError::InvalidArgument(cmd_err_msg(
+                        idx,
+                        "SignalAfter has null counter_addr",
+                    )));
                 }
                 if sig.stage.is_empty() {
-                    return Err(SiliconError::InvalidArgument(ErrorMsg::from_fmt(format_args!(
-                        "cmd[{idx}] SignalAfter has empty StageFlags"
-                    ))));
+                    return Err(SiliconError::InvalidArgument(cmd_err_msg(
+                        idx,
+                        "SignalAfter has empty StageFlags",
+                    )));
                 }
                 if let Some(slot) =
-                    timeline_state[..timeline_count].iter_mut().find(|entry| {
+                    timeline_state.iter_mut().take(timeline_count).find(|entry| {
                         matches!(entry, Some((addr, _)) if *addr == sig.counter_addr)
                     })
                 {
                     if let Some((_, prev_token)) = slot {
                         if sig.token < *prev_token {
-                            return Err(SiliconError::InvalidArgument(ErrorMsg::from_fmt(
-                                format_args!(
-                                    "cmd[{idx}] SignalAfter token {} regresses below prior token {} on 0x{:016x}",
-                                    sig.token,
-                                    *prev_token,
-                                    sig.counter_addr.raw()
-                                ),
-                            )));
+                            let mut msg = cmd_err_msg(idx, "SignalAfter token ");
+                            msg.push_u64(sig.token);
+                            msg.push_str(" regresses below prior token ");
+                            msg.push_u64(*prev_token);
+                            msg.push_str(" on ");
+                            msg.push_hex_u64(sig.counter_addr.raw());
+                            return Err(SiliconError::InvalidArgument(msg));
                         }
                         *prev_token = sig.token;
                     }
                 } else {
-                    if timeline_count >= MAX_TIMELINE_COUNTERS {
-                        return Err(SiliconError::InvalidArgument(ErrorMsg::from_fmt(format_args!(
-                            "cmd[{idx}] exceeded MAX_TIMELINE_COUNTERS ({MAX_TIMELINE_COUNTERS})"
-                        ))));
-                    }
-                    timeline_state[timeline_count] = Some((sig.counter_addr, sig.token));
+                    let Some(slot) = timeline_state.get_mut(timeline_count) else {
+                        let mut msg = cmd_err_msg(idx, "exceeded MAX_TIMELINE_COUNTERS (");
+                        msg.push_usize(MAX_TIMELINE_COUNTERS);
+                        msg.push_str(")");
+                        return Err(SiliconError::InvalidArgument(msg));
+                    };
+                    *slot = Some((sig.counter_addr, sig.token));
                     timeline_count += 1;
+                    summary.unique_timeline_counters += 1;
                 }
                 if sig.token > summary.max_timeline_token {
                     summary.max_timeline_token = sig.token;
@@ -616,61 +718,71 @@ where
             }
             UnifiedCmd::WaitBefore(sig) => {
                 if sig.counter_addr.is_null() {
-                    return Err(SiliconError::InvalidArgument(ErrorMsg::from_fmt(format_args!(
-                        "cmd[{idx}] WaitBefore has null counter_addr"
-                    ))));
+                    return Err(SiliconError::InvalidArgument(cmd_err_msg(
+                        idx,
+                        "WaitBefore has null counter_addr",
+                    )));
                 }
                 if sig.stage.is_empty() {
-                    return Err(SiliconError::InvalidArgument(ErrorMsg::from_fmt(format_args!(
-                        "cmd[{idx}] WaitBefore has empty StageFlags"
-                    ))));
+                    return Err(SiliconError::InvalidArgument(cmd_err_msg(
+                        idx,
+                        "WaitBefore has empty StageFlags",
+                    )));
                 }
-                let signaled = timeline_state[..timeline_count]
+                let signaled = timeline_state
                     .iter()
+                    .take(timeline_count)
                     .find_map(|entry| match *entry {
                         Some((addr, tok)) if addr == sig.counter_addr => Some(tok),
                         _ => None,
                     })
                     .unwrap_or(0);
                 if sig.token > signaled {
-                    return Err(SiliconError::InvalidArgument(ErrorMsg::from_fmt(format_args!(
-                        "cmd[{idx}] WaitBefore token {} on 0x{:016x} exceeds last SignalAfter ({signaled}) — refusing to prevent GPU hang",
-                        sig.token,
-                        sig.counter_addr.raw()
-                    ))));
+                    let mut msg = cmd_err_msg(idx, "WaitBefore token ");
+                    msg.push_u64(sig.token);
+                    msg.push_str(" on ");
+                    msg.push_hex_u64(sig.counter_addr.raw());
+                    msg.push_str(" exceeds last SignalAfter (");
+                    msg.push_u64(signaled);
+                    msg.push_str(") — refusing to prevent GPU hang");
+                    return Err(SiliconError::InvalidArgument(msg));
                 }
                 encoder_open = false;
                 summary.timeline_waits += 1;
             }
             UnifiedCmd::DrawIndirect { .. } => {
-                return Err(SiliconError::InvalidArgument(ErrorMsg::from_fmt(format_args!(
-                    "cmd[{idx}] DrawIndirect requires a raster render pass (unsupported by compute UnifiedCmdBuf executor)"
-                ))));
+                return Err(SiliconError::InvalidArgument(cmd_err_msg(
+                    idx,
+                    "DrawIndirect requires a raster render pass (unsupported by compute UnifiedCmdBuf executor)",
+                )));
             }
             UnifiedCmd::KickMeshlets { .. } => {
-                return Err(SiliconError::InvalidArgument(ErrorMsg::from_fmt(format_args!(
-                    "cmd[{idx}] KickMeshlets requires a mesh/raster render pass (unsupported by compute UnifiedCmdBuf executor)"
-                ))));
+                return Err(SiliconError::InvalidArgument(cmd_err_msg(
+                    idx,
+                    "KickMeshlets requires a mesh/raster render pass (unsupported by compute UnifiedCmdBuf executor)",
+                )));
             }
             UnifiedCmd::SetDynamicState(_) => {
-                return Err(SiliconError::InvalidArgument(ErrorMsg::from_fmt(format_args!(
-                    "cmd[{idx}] SetDynamicState is raster-only state (unsupported by compute UnifiedCmdBuf executor)"
-                ))));
+                return Err(SiliconError::InvalidArgument(cmd_err_msg(
+                    idx,
+                    "SetDynamicState is raster-only state (unsupported by compute UnifiedCmdBuf executor)",
+                )));
             }
             UnifiedCmd::SetDepthStencil(_) => {
-                return Err(SiliconError::InvalidArgument(ErrorMsg::from_fmt(format_args!(
-                    "cmd[{idx}] SetDepthStencil is raster-only state (unsupported by compute UnifiedCmdBuf executor)"
-                ))));
+                return Err(SiliconError::InvalidArgument(cmd_err_msg(
+                    idx,
+                    "SetDepthStencil is raster-only state (unsupported by compute UnifiedCmdBuf executor)",
+                )));
             }
             UnifiedCmd::SetBlendState(_) => {
-                return Err(SiliconError::InvalidArgument(ErrorMsg::from_fmt(format_args!(
-                    "cmd[{idx}] SetBlendState is raster-only state (unsupported by compute UnifiedCmdBuf executor)"
-                ))));
+                return Err(SiliconError::InvalidArgument(cmd_err_msg(
+                    idx,
+                    "SetBlendState is raster-only state (unsupported by compute UnifiedCmdBuf executor)",
+                )));
             }
         }
     }
 
-    summary.unique_timeline_counters = timeline_count as u32;
     Ok(summary)
 }
 
@@ -862,13 +974,10 @@ impl MetalDevice {
     ) -> Result<UnifiedExecStats, SiliconError> {
         let FrameBacking { raw: frame_raw, base: frame_base, len_bytes: frame_len_bytes } = frame;
         // Reject duplicate PipelineKeys up front so dispatch lookup is always unambiguous.
-        for i in 0..pipelines.len() {
-            for j in (i + 1)..pipelines.len() {
-                if pipelines[i].key == pipelines[j].key {
-                    return Err(SiliconError::InvalidArgument(ErrorMsg::from_fmt(format_args!(
-                        "duplicate PipelineKey 0x{:016x} in unified pipeline table",
-                        pipelines[i].key.raw()
-                    ))));
+        for (i, pi) in pipelines.iter().enumerate() {
+            for pj in pipelines.iter().skip(i + 1) {
+                if pi.key == pj.key {
+                    return Err(duplicate_key_err(pi.key));
                 }
             }
         }
@@ -962,18 +1071,19 @@ impl MetalDevice {
                                             MAX_TIMELINE_COUNTERS],
                                    event_count: &mut usize|
          -> Result<Id, SiliconError> {
-            for slot in &shared_events[..*event_count] {
+            for slot in shared_events.iter().take(*event_count) {
                 if let Some((addr, ev)) = slot
                     && *addr == counter_addr
                 {
                     return Ok(ev.0);
                 }
             }
-            if *event_count >= MAX_TIMELINE_COUNTERS {
-                return Err(SiliconError::InvalidArgument(ErrorMsg::from_fmt(format_args!(
-                    "exceeded MAX_TIMELINE_COUNTERS ({MAX_TIMELINE_COUNTERS}) live MTLSharedEvents"
-                ))));
-            }
+            let Some(dest_slot) = shared_events.get_mut(*event_count) else {
+                let mut msg = ErrorMsg::from_str_trunc("exceeded MAX_TIMELINE_COUNTERS (");
+                msg.push_usize(MAX_TIMELINE_COUNTERS);
+                msg.push_str(") live MTLSharedEvents");
+                return Err(SiliconError::InvalidArgument(msg));
+            };
             // SAFETY: `self.raw_device()` is a valid `id<MTLDevice>`; `-newSharedEvent` returns
             // an owned (+1) `id<MTLSharedEvent>` or nil.
             let raw_ev: Id = unsafe { msg0(self.raw_device(), sel(c"newSharedEvent")) };
@@ -982,7 +1092,7 @@ impl MetalDevice {
                     "MTLDevice::newSharedEvent returned nil",
                 )));
             }
-            shared_events[*event_count] = Some((counter_addr, OwnedEvent(raw_ev)));
+            *dest_slot = Some((counter_addr, OwnedEvent(raw_ev)));
             *event_count += 1;
             Ok(raw_ev)
         };
@@ -1005,9 +1115,9 @@ impl MetalDevice {
                     };
                     let enc = ensure_encoder(&mut active_enc, &mut encoders_opened)?;
                     let tg_grid = MtlSize {
-                        width: groups[0] as usize,
-                        height: groups[1] as usize,
-                        depth: groups[2] as usize,
+                        width: u32_to_usize(groups[0]),
+                        height: u32_to_usize(groups[1]),
+                        depth: u32_to_usize(groups[2]),
                     };
                     let tg_size = MtlSize {
                         width: pipeline.threads_per_tg[0],
@@ -1054,9 +1164,9 @@ impl MetalDevice {
                     };
                     let enc = ensure_encoder(&mut active_enc, &mut encoders_opened)?;
                     let tg_grid = MtlSize {
-                        width: pipeline.wave_groups[0] as usize,
-                        height: pipeline.wave_groups[1] as usize,
-                        depth: pipeline.wave_groups[2] as usize,
+                        width: u32_to_usize(pipeline.wave_groups[0]),
+                        height: u32_to_usize(pipeline.wave_groups[1]),
+                        depth: u32_to_usize(pipeline.wave_groups[2]),
                     };
                     let tg_size = MtlSize {
                         width: pipeline.threads_per_tg[0],
@@ -1164,7 +1274,10 @@ impl MetalDevice {
             let desc = unsafe {
                 error_description(err_obj, "UnifiedCmdBuf Metal command buffer did not complete")
             };
-            let full = ErrorMsg::from_fmt(format_args!("status={status}: {desc}"));
+            let mut full = ErrorMsg::from_str_trunc("status=");
+            full.push_usize(status);
+            full.push_str(": ");
+            full.push_str(desc.as_str());
             return Err(SiliconError::MetalExecutionFailed(full));
         }
 
@@ -1172,13 +1285,13 @@ impl MetalDevice {
         let gpu_start: f64 = unsafe { msg0(cmd_buf, sel(c"GPUStartTime")) };
         let gpu_end: f64 = unsafe { msg0(cmd_buf, sel(c"GPUEndTime")) };
         let gpu_elapsed_ns = if gpu_end > gpu_start && gpu_start > 0.0 {
-            ((gpu_end - gpu_start) * 1_000_000_000.0) as u64
+            f64_nonneg_to_u64((gpu_end - gpu_start) * 1_000_000_000.0)
         } else {
             0
         };
 
         let mut last_signaled_token = 0u64;
-        for slot in &shared_events[..event_count] {
+        for slot in shared_events.iter().take(event_count) {
             if let Some((_, ev)) = slot {
                 // SAFETY: `ev.0` is a live `id<MTLSharedEvent>`; `-signaledValue` returns `uint64_t`.
                 let val: u64 = unsafe { msg0(ev.0, sel(c"signaledValue")) };

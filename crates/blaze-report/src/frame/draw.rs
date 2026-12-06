@@ -212,12 +212,18 @@ pub(super) fn frames(
         if at > 0 {
             pen.end();
         }
-        group(&mut pen, input, &order[at..end], file_lines, counts, alloc, plant, true, 0);
+        let Some(slice) = order.get(at..end) else {
+            break;
+        };
+        group(&mut pen, input, slice, file_lines, counts, alloc, plant, true, 0);
         // Emit each unique lint FixBox once beneath the frame group it applies to.
         let mut shown_shared_lock = false;
         let mut shown_prefer_expect = false;
-        for &idx in &order[at..end] {
-            let rule = input.findings[idx as usize].rule;
+        for &idx in slice {
+            let Some(finding) = input.findings.get(idx as usize) else {
+                continue;
+            };
+            let rule = finding.rule;
             if let Some(callout) = super::lint_fix_box(rule) {
                 let dup = match rule.as_bytes() {
                     b"shared-lock" => core::mem::replace(&mut shown_shared_lock, true),

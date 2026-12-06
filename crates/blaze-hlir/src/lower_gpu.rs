@@ -8,25 +8,24 @@
 //! Strictly `#![no_std]`, zero stored allocators, zero recursion (`UnmanagedString<'id>` output).
 
 use core::alloc::Allocator;
-use core::fmt::{self, Write as _};
 
 use blaze_own::{BrandedAlloc, LinearGuard, UnmanagedString, UnmanagedVec};
 
 use crate::ir::{
     AddrSpace, BinaryOp, FusedSink, FusedStage, GpuBuiltinKind, HlirModule, HlirTy, MonoidOp,
-    NodeId, NodeKind, RangeU32, RegionId, ScalarTy, UnaryOp, ValDef, ValId,
+    NodeId, NodeKind, RangeU32, RegionId, ScalarTy, UnaryOp, ValDef, ValId, u32_to_usize, u64_low_u8,
 };
 use crate::verify::{MAX_REGION_DEPTH, VerifiedHlir};
 
 /// Target GPU shading language.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum GpuLang {
     Msl,
     Wgsl,
 }
 
 /// GPU kernel buffer/argument ABI convention.
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Default)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum GpuAbiMode {
     /// Individual buffer / uniform bind slots (`[[buffer(0..N)]]` in MSL, `@binding(0..N)` in WGSL).
     #[default]
@@ -37,7 +36,7 @@ pub enum GpuAbiMode {
 }
 
 /// Target Metal Shading Language version for [`emit_msl`].
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Default)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum MslTargetVersion {
     /// Metal 3.2 (`-std=metal3.2`, default structured MSL lowering).
     #[default]
@@ -62,7 +61,7 @@ impl MslTargetVersion {
 }
 
 /// Options controlling direct structured MSL/WGSL/SPIR-V emission.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub struct GpuEmitOpts<'a> {
     /// Entry-point function name override (if `None`, uses the HLIR function's own name).
     pub entry_name: Option<&'a str>,
@@ -121,7 +120,7 @@ impl Default for GpuEmitOpts<'_> {
 }
 
 /// Typed error returned by [`emit_msl`] and [`emit_wgsl`].
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub enum LowerGpuError {
     /// Function index is out of bounds.
     InvalidFuncIndex { index: usize, count: usize },
@@ -135,29 +134,21 @@ pub enum LowerGpuError {
     UnsupportedMslCoopChain { what: &'static str },
 }
 
-impl fmt::Display for LowerGpuError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+impl LowerGpuError {
+    /// Static human-readable description without `core::fmt`.
+    #[inline]
+    pub const fn describe(&self) -> &'static str {
         match *self {
-            Self::InvalidFuncIndex { index, count } => {
-                write!(f, "HLIR->GPU: invalid function index {index} (module has {count})")
+            Self::InvalidFuncIndex { .. } => "HLIR->GPU: invalid function index",
+            Self::UnfusedStreamNode { .. } => {
+                "HLIR->GPU: unfused stream node must be fused before GPU emission"
             }
-            Self::UnfusedStreamNode { node } => {
-                write!(f, "HLIR->GPU: unfused stream node n{} must be fused before GPU emission", node.0)
-            }
-            Self::NestingTooDeep { limit } => {
-                write!(f, "HLIR->GPU: region nesting exceeded limit {limit}")
-            }
-            Self::UnsupportedType { ty, target } => {
-                write!(f, "HLIR->GPU: scalar type {ty:?} is unsupported on {target}")
-            }
-            Self::UnsupportedMslCoopChain { what } => {
-                write!(f, "HLIR->GPU Metal 4.1 cooperative_tensor chain refused: {what}")
-            }
+            Self::NestingTooDeep { .. } => "HLIR->GPU: region nesting exceeded limit",
+            Self::UnsupportedType { .. } => "HLIR->GPU: scalar type is unsupported on target",
+            Self::UnsupportedMslCoopChain { what } => what,
         }
     }
 }
-
-impl core::error::Error for LowerGpuError {}
 
 /// Maximum number of directly chained `NodeKind::Tile` matmul stages supported in one
 /// Metal 4.1 register-resident cooperative-tensor pipeline.
@@ -165,7 +156,7 @@ pub const MAX_HLIR_COOP_CHAIN_STAGES: usize = 4;
 
 /// Register-resident elementwise/reduction bridge detected between two chained HLIR [`NodeKind::Tile`]
 /// matmul stages (applied in cooperative-tensor registers with zero `threadgroup` spills).
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub enum HlirCoopBridgeOp {
     /// Direct cooperative-tensor handoff with no intermediate transform.
     Identity,
@@ -176,7 +167,7 @@ pub enum HlirCoopBridgeOp {
 }
 
 /// One detected [`NodeKind::Tile`] matmul stage inside a chained HLIR pipeline.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub struct HlirCoopMatmulStage {
     pub tile_node: NodeId,
     pub m: u32,
@@ -201,7 +192,7 @@ impl HlirCoopMatmulStage {
 
 /// Detected chained HLIR matmul-bridge-matmul pipeline eligible for Metal 4.1 register-resident
 /// `cooperative_tensor` chaining (`is_compatible_as_left_input` + `get_left_input_cooperative_tensor`).
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub struct HlirCoopMatmulChain {
     pub stage_count: usize,
     pub stages: [HlirCoopMatmulStage; MAX_HLIR_COOP_CHAIN_STAGES],
@@ -855,13 +846,13 @@ fn emit_gpu<'id, A: Allocator>(
                     out.push_str(alloc, "    constant Root& root [[buffer(0)]],\n");
                 }
             }
-            if used_builtins[GpuBuiltinKind::LocalId as usize] {
+            if used_builtins.local_id {
                 out.push_str(alloc, "    uint3 lid [[thread_position_in_threadgroup]],\n");
             }
-            if used_builtins[GpuBuiltinKind::WorkgroupId as usize] {
+            if used_builtins.workgroup_id {
                 out.push_str(alloc, "    uint3 wgid [[threadgroup_position_in_grid]],\n");
             }
-            if used_builtins[GpuBuiltinKind::NumWorkgroups as usize] {
+            if used_builtins.num_workgroups {
                 out.push_str(alloc, "    uint3 nwg [[threadgroups_per_grid]],\n");
             }
             out.push_str(alloc, "    uint3 gid [[thread_position_in_grid]])\n{\n");
@@ -962,13 +953,13 @@ fn emit_gpu<'id, A: Allocator>(
             out.push_str(alloc, ")\nfn ");
             out.push_str(alloc, entry_name);
             out.push_str(alloc, "(@builtin(global_invocation_id) gid: vec3<u32>");
-            if used_builtins[GpuBuiltinKind::LocalId as usize] {
+            if used_builtins.local_id {
                 out.push_str(alloc, ", @builtin(local_invocation_id) lid: vec3<u32>");
             }
-            if used_builtins[GpuBuiltinKind::WorkgroupId as usize] {
+            if used_builtins.workgroup_id {
                 out.push_str(alloc, ", @builtin(workgroup_id) wgid: vec3<u32>");
             }
-            if used_builtins[GpuBuiltinKind::NumWorkgroups as usize] {
+            if used_builtins.num_workgroups {
                 out.push_str(alloc, ", @builtin(num_workgroups) nwg: vec3<u32>");
             }
             out.push_str(alloc, ") {\n");
@@ -1005,12 +996,12 @@ fn emit_gpu<'id, A: Allocator>(
         let indent = top.indent;
         let nodes = module.region_nodes(rid);
 
-        if top.next_node < nodes.len() {
-            let nid = nodes[top.next_node];
+        if let Some(&nid) = nodes.get(top.next_node) {
             top.next_node += 1;
-            let kind = module.node_kinds()[nid.index()];
+            let Some(&kind) = module.node_kinds().get(nid.index()) else { continue };
             let outs = module.node_outputs(nid);
-            let out_range = module.node_output_ranges()[nid.index()];
+            let out_range =
+                module.node_output_ranges().get(nid.index()).copied().unwrap_or(RangeU32::EMPTY);
 
             match kind {
                 NodeKind::If { cond, inputs, then_region, else_region } => {
@@ -1348,8 +1339,7 @@ fn emit_gpu<'id, A: Allocator>(
                     out.push_str(alloc, "}\n");
 
                     let arm_slice = module.switch_arm_slice(arms);
-                    if next_arm < arm_slice.len() {
-                        let arm = arm_slice[next_arm];
+                    if let Some(&arm) = arm_slice.get(next_arm) {
                         push_indent(&mut out, alloc, frame.indent - 1);
                         out.push_str(alloc, "case ");
                         push_u64(&mut out, alloc, arm.value);
@@ -1769,7 +1759,7 @@ fn emit_pure_region_stmts<'id, A: Allocator>(
     alloc: &BrandedAlloc<'id, A>,
 ) -> Result<(), LowerGpuError> {
     for &nid in module.region_nodes(region) {
-        let kind = module.node_kinds()[nid.index()];
+        let Some(&kind) = module.node_kinds().get(nid.index()) else { continue };
         let outs = module.node_outputs(nid);
         emit_simple_stmt(module, out, kind, outs, indent, lang, alloc)?;
     }
@@ -2263,15 +2253,20 @@ fn push_u64<'id, A: Allocator>(
         out.push(alloc, '0');
         return;
     }
-    let mut buf = [0u8; 20];
-    let mut i = buf.len();
-    while v > 0 {
-        i -= 1;
-        buf[i] = b'0' + (v % 10) as u8;
+    let mut buf = ['0'; 20];
+    let mut len = 0usize;
+    for slot in buf.iter_mut() {
+        if v == 0 {
+            break;
+        }
+        *slot = char::from(b'0' + u64_low_u8(v % 10));
         v /= 10;
+        len += 1;
     }
-    if let Ok(s) = core::str::from_utf8(&buf[i..]) {
-        out.push_str(alloc, s);
+    if let Some(digits) = buf.get(..len) {
+        for &ch in digits.iter().rev() {
+            out.push(alloc, ch);
+        }
     }
 }
 
@@ -2291,31 +2286,40 @@ fn push_i64<'id, A: Allocator>(
 ) {
     if v < 0 {
         out.push(alloc, '-');
-        push_u64(out, alloc, v.unsigned_abs());
-    } else {
-        push_u64(out, alloc, v as u64);
     }
+    push_u64(out, alloc, v.unsigned_abs());
+}
+
+#[derive(Clone, Copy, Default)]
+struct UsedBuiltins {
+    global_id: bool,
+    local_id: bool,
+    workgroup_id: bool,
+    num_workgroups: bool,
 }
 
 fn scan_used_gpu_builtins<'id, A: Allocator>(
     module: &HlirModule<'id>,
     root: RegionId,
     alloc: &BrandedAlloc<'id, A>,
-) -> Result<[bool; 4], LowerGpuError> {
-    let mut used = [false; 4];
+) -> Result<UsedBuiltins, LowerGpuError> {
+    let mut used = UsedBuiltins::default();
     let mut stack =
         LinearGuard::new(UnmanagedVec::new(), |v: UnmanagedVec<'id, RegionId>| v.free(alloc));
     stack.push(alloc, root);
     while let Some(rid) = stack.pop() {
         for &nid in module.region_nodes(rid) {
-            let kind = module.node_kinds()[nid.index()];
+            let Some(&kind) = module.node_kinds().get(nid.index()) else { continue };
             match kind {
                 NodeKind::GpuThreadId { .. } => {
-                    used[GpuBuiltinKind::GlobalId as usize] = true;
+                    used.global_id = true;
                 }
-                NodeKind::GpuBuiltin { kind: bk, .. } => {
-                    used[bk as usize] = true;
-                }
+                NodeKind::GpuBuiltin { kind: bk, .. } => match bk {
+                    GpuBuiltinKind::GlobalId => used.global_id = true,
+                    GpuBuiltinKind::LocalId => used.local_id = true,
+                    GpuBuiltinKind::WorkgroupId => used.workgroup_id = true,
+                    GpuBuiltinKind::NumWorkgroups => used.num_workgroups = true,
+                },
                 NodeKind::If { then_region, else_region, .. } => {
                     if stack.len() + 2 > MAX_REGION_DEPTH * 2 {
                         return Err(LowerGpuError::NestingTooDeep { limit: MAX_REGION_DEPTH });
@@ -2370,36 +2374,155 @@ fn emit_fuel_check<'id, A: Allocator>(
     }
 }
 
-struct StackBuf {
-    buf: [u8; 64],
-    len: usize,
+/// Computes `x * 10^exp` in `f64` using binary exponentiation without `std`/`core::fmt`.
+fn scale_pow10_f64(x: f64, exp: i32) -> f64 {
+    let mut e = exp.unsigned_abs();
+    let mut base = 10.0_f64;
+    let mut p = 1.0_f64;
+    while e > 0 {
+        if (e & 1) != 0 {
+            p *= base;
+        }
+        e >>= 1;
+        if e > 0 {
+            base *= base;
+        }
+    }
+    if exp >= 0 { x * p } else { x / p }
 }
 
-impl StackBuf {
-    #[inline]
-    const fn new() -> Self {
-        Self { buf: [0; 64], len: 0 }
+/// Extracts a 9-digit decimal integer `100_000_000 <= n <= 999_999_999` from `scaled` in `[1e8, 1e9)`
+/// rounded to nearest integer, using zero `as` casts.
+fn f64_to_u32_9digits(mut x: f64) -> u32 {
+    x += 0.5;
+    let places: [u32; 9] = [
+        100_000_000,
+        10_000_000,
+        1_000_000,
+        100_000,
+        10_000,
+        1_000,
+        100,
+        10,
+        1,
+    ];
+    let mut acc = 0u32;
+    for place in places {
+        let pf = f64::from(place);
+        let mut d = 0u32;
+        for _ in 0..9 {
+            if x >= pf {
+                x -= pf;
+                d += 1;
+            } else {
+                break;
+            }
+        }
+        acc += d * place;
     }
-
-    #[inline]
-    fn as_str(&self) -> &str {
-        core::str::from_utf8(&self.buf[..self.len]).unwrap_or("0.0")
-    }
+    acc
 }
 
-impl fmt::Write for StackBuf {
-    fn write_str(&mut self, s: &str) -> fmt::Result {
-        let bytes = s.as_bytes();
-        let avail = self.buf.len().saturating_sub(self.len);
-        let n = bytes.len().min(avail);
-        self.buf[self.len..self.len + n].copy_from_slice(&bytes[..n]);
-        self.len += n;
-        Ok(())
+/// Returns `(mantissa, exp10_of_msd)` where `mantissa` has no trailing zeros and is the shortest
+/// decimal representation that rounds back to positive finite `v: f32`.
+fn shortest_f32_decimal(v: f32) -> (u32, i32) {
+    let bits = v.to_bits();
+    let accept_bounds = (bits & 1) == 0;
+    let xf = f64::from(v);
+    let prev = f64::from(f32::from_bits(bits - 1));
+    let lo = 0.5 * (prev + xf);
+    let hi = if bits == f32::MAX.to_bits() {
+        xf + 0.5 * (xf - prev)
+    } else {
+        0.5 * (xf + f64::from(f32::from_bits(bits + 1)))
+    };
+
+    // Find decimal exponent `e10` such that `1.0 <= xf * 10^(-e10) < 10.0`.
+    let mut e10: i32 = 0;
+    let mut norm = xf;
+    while norm >= 1e8 {
+        norm *= 1e-8;
+        e10 += 8;
     }
+    while norm < 1e-7 {
+        norm *= 1e8;
+        e10 -= 8;
+    }
+    while norm >= 10.0 {
+        norm *= 0.1;
+        e10 += 1;
+    }
+    while norm < 1.0 {
+        norm *= 10.0;
+        e10 -= 1;
+    }
+
+    let scaled = scale_pow10_f64(xf, 8 - e10);
+    let mut mant = f64_to_u32_9digits(scaled);
+    if mant >= 1_000_000_000 {
+        mant /= 10;
+        e10 += 1;
+    }
+
+    // Try progressively shorter prefixes (1..=9 digits), picking the shortest one inside the
+    // rounding interval `(lo, hi)` (or `[lo, hi]` when `accept_bounds`).
+    let divs: [(i32, u32); 9] = [
+        (0, 100_000_000),
+        (1, 10_000_000),
+        (2, 1_000_000),
+        (3, 100_000),
+        (4, 10_000),
+        (5, 1_000),
+        (6, 100),
+        (7, 10),
+        (8, 1),
+    ];
+    for (idx, div) in divs {
+        let q = mant / div;
+        let exp_of_q = e10 - idx;
+        let mut best: Option<(u32, f64)> = None;
+        for cand in [q, q + 1] {
+            if cand == 0 {
+                continue;
+            }
+            let val = scale_pow10_f64(f64::from(cand), exp_of_q);
+            let inside = if accept_bounds { val >= lo && val <= hi } else { val > lo && val < hi };
+            if inside {
+                let err = (val - xf).abs();
+                let take = match best {
+                    None => true,
+                    Some((prev_c, prev_err)) => {
+                        err < prev_err || (err == prev_err && (cand & 1) == 0 && (prev_c & 1) != 0)
+                    }
+                };
+                if take {
+                    best = Some((cand, err));
+                }
+            }
+        }
+        if let Some((cand, _)) = best {
+            let mut m = cand;
+            let mut e = e10;
+            // Check if rounding carried into an extra digit (e.g. 999 -> 1000).
+            let threshold = 1_000_000_000 / div;
+            if m >= threshold {
+                e += 1;
+            }
+            while m > 0 && m % 10 == 0 {
+                m /= 10;
+            }
+            return (m, e);
+        }
+    }
+
+    while mant > 0 && mant % 10 == 0 {
+        mant /= 10;
+    }
+    (mant, e10)
 }
 
 /// Zero-alloc exact lossless IEEE-754 shortest round-trip formatter for `f32` literals
-/// (plus `±INFINITY` / `NaN` guards).
+/// (plus `±INFINITY` / `NaN` guards), with zero `core::fmt`.
 fn push_f32_lit<'id, A: Allocator>(
     out: &mut UnmanagedString<'id>,
     alloc: &BrandedAlloc<'id, A>,
@@ -2418,13 +2541,77 @@ fn push_f32_lit<'id, A: Allocator>(
         }
         return;
     }
-    let mut sb = StackBuf::new();
-    let _ = write!(&mut sb, "{v:?}");
-    let s = sb.as_str();
-    out.push_str(alloc, s);
-    if !s.contains('.') && !s.contains('e') && !s.contains('E') {
-        out.push_str(alloc, ".0");
+    if v.is_sign_negative() {
+        out.push(alloc, '-');
     }
+    let abs_v = v.abs();
+    if abs_v == 0.0 {
+        out.push_str(alloc, "0.0");
+        if lang == GpuLang::Msl {
+            out.push(alloc, 'f');
+        }
+        return;
+    }
+
+    let (mant, e10) = shortest_f32_decimal(abs_v);
+    let mut digits = ['0'; 10];
+    let mut ndigits = 0usize;
+    let mut tmp = mant;
+    for slot in digits.iter_mut() {
+        if tmp == 0 {
+            break;
+        }
+        *slot = char::from(b'0' + u64_low_u8(u64::from(tmp % 10)));
+        tmp /= 10;
+        ndigits += 1;
+    }
+    if let Some(d) = digits.get_mut(..ndigits) {
+        d.reverse();
+    }
+    let dslice = digits.get(..ndigits).unwrap_or(&[]);
+
+    // Match Rust's Debug float notation: fixed for -4 <= e10 <= 6, scientific otherwise.
+    if (-4..=6).contains(&e10) {
+        if e10 < 0 {
+            out.push_str(alloc, "0.");
+            let zeros = e10.unsigned_abs().saturating_sub(1);
+            for _ in 0..zeros {
+                out.push(alloc, '0');
+            }
+            for &ch in dslice {
+                out.push(alloc, ch);
+            }
+        } else {
+            let int_digits = u32_to_usize(e10.unsigned_abs() + 1);
+            if int_digits >= ndigits {
+                for &ch in dslice {
+                    out.push(alloc, ch);
+                }
+                for _ in ndigits..int_digits {
+                    out.push(alloc, '0');
+                }
+                out.push_str(alloc, ".0");
+            } else {
+                for (i, &ch) in dslice.iter().enumerate() {
+                    if i == int_digits {
+                        out.push(alloc, '.');
+                    }
+                    out.push(alloc, ch);
+                }
+            }
+        }
+    } else if let Some((&first, rest)) = dslice.split_first() {
+        out.push(alloc, first);
+        if !rest.is_empty() {
+            out.push(alloc, '.');
+            for &ch in rest {
+                out.push(alloc, ch);
+            }
+        }
+        out.push(alloc, 'e');
+        push_i64(out, alloc, i64::from(e10));
+    }
+
     if lang == GpuLang::Msl {
         out.push(alloc, 'f');
     }
@@ -2621,7 +2808,7 @@ mod tests {
             let chain = detect_hlir_coop_matmul_chain(&m_relu, 0)
                 .expect("chained Tile matmul-bridge-matmul pipeline detected");
             assert_eq!(chain.stage_count, 2);
-            assert_eq!(chain.stages()[0].bridge_after, HlirCoopBridgeOp::Relu);
+            assert!(chain.stages()[0].bridge_after == HlirCoopBridgeOp::Relu);
 
             let opts41 = GpuEmitOpts::new().with_msl_version(MslTargetVersion::V4_1);
             let msl_direct = emit_hlir_msl41_coop_chain(&m_relu, &ver_relu, 0, opts41, &alloc)

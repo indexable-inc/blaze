@@ -3,6 +3,7 @@
 //! `{MSL + live Metal GPU, WGSL, SPIR-V 1.6, PTX sm_90a, CPU LIR}` with ZERO `gpu-macros` and
 //! ZERO hand-built HLIR.
 
+#![no_std]
 #![feature(allocator_api)]
 
 use blaze_body_lower::BodyFacts;
@@ -261,22 +262,22 @@ fn gpu_kernel_world() -> (Fx, ItemKey, ItemKey) {
     let ref_slice_f32 = fx.r(Mutbl::Not, slice_f32);
     let mut_slice_f32 = fx.r(Mutbl::Mut, slice_f32);
 
-    fx.func("gpu_global_id_x", 0, &[], u32_ty, Vec::new());
-    fx.func("workgroup_barrier", 0, &[], unit, Vec::new());
+    fx.func("gpu_global_id_x", 0, &[], u32_ty, Default::default());
+    fx.func("workgroup_barrier", 0, &[], unit, Default::default());
 
     let saxpy = fx.func(
         "saxpy_relu_kernel",
         0,
         &[ref_slice_f32, ref_slice_f32, mut_slice_f32, f32_ty, u32_ty],
         unit,
-        Vec::new(),
+        Default::default(),
     );
     let div_bar = fx.func(
         "divergent_barrier_kernel",
         0,
         &[mut_slice_f32, u32_ty],
         unit,
-        Vec::new(),
+        Default::default(),
     );
     fx.finish();
     (fx, saxpy, div_bar)
@@ -431,7 +432,9 @@ fn e2e_rust_source_to_hlir_all_four_gpu_backends_and_cpu_lir_oracle() {
             [64, 1, 1],
             &alloc,
         )
-        .expect("real Rust saxpy_relu_kernel must lower to verified HLIR");
+        .unwrap_or_else(|e| {
+            panic!("real Rust saxpy_relu_kernel must lower to verified HLIR: {}", e.describe())
+        });
 
         // Assert structured RVSDG `NodeKind::If` and `NodeKind::While` exist (zero Relooper!).
         assert_eq!(module.func_count(), 1);
@@ -452,8 +455,8 @@ fn e2e_rust_source_to_hlir_all_four_gpu_backends_and_cpu_lir_oracle() {
         );
 
         // 2. Tree-level fusion pass.
-        let (fused, fused_ver, _stats) =
-            fuse_module(&module, &verified, &alloc).expect("HLIR fusion must succeed");
+        let (fused, fused_ver, _stats) = fuse_module(&module, &verified, &alloc)
+            .unwrap_or_else(|_| panic!("HLIR fusion must succeed"));
 
         // 3. GPU safety verification & certification.
         let safe_gpu = verify_safe_gpu_hlir(
@@ -463,12 +466,14 @@ fn e2e_rust_source_to_hlir_all_four_gpu_backends_and_cpu_lir_oracle() {
             GpuSafetyPolicy::default(),
             &alloc,
         )
-        .expect("safe GPU HLIR verification must pass");
+        .unwrap_or_else(|_| panic!("safe GPU HLIR verification must pass"));
         let safe_cert = safe_gpu.cert();
         assert_ne!(safe_cert.digest, [0u8; 32], "safety certificate BLAKE3 digest must be non-zero");
         assert!(
             safe_cert.fuel_instrumented_loops >= 1 || safe_cert.statically_bounded_loops >= 1,
-            "while loop must be fuel-instrumented or statically bounded: {safe_cert:?}"
+            "while loop must be fuel-instrumented or statically bounded (fuel={}, bounded={})",
+            safe_cert.fuel_instrumented_loops,
+            safe_cert.statically_bounded_loops
         );
 
         let opts = GpuEmitOpts::new()
@@ -476,7 +481,8 @@ fn e2e_rust_source_to_hlir_all_four_gpu_backends_and_cpu_lir_oracle() {
             .with_workgroup_size(64, 1, 1);
 
         // 4a. Emit structured MSL + live Apple Silicon Metal execution (when Metal GPU available).
-        let msl = emit_msl(&fused, &fused_ver, 0, opts, &alloc).expect("emit MSL");
+        let msl = emit_msl(&fused, &fused_ver, 0, opts, &alloc)
+            .unwrap_or_else(|_| panic!("emit MSL failed"));
         let msl_s = msl.as_str();
         assert!(msl_s.contains("kernel void saxpy_relu_kernel"), "missing MSL entry:\n{msl_s}");
         assert!(msl_s.contains("if ("), "missing structured if in MSL:\n{msl_s}");
@@ -486,8 +492,12 @@ fn e2e_rust_source_to_hlir_all_four_gpu_backends_and_cpu_lir_oracle() {
 
         const N: usize = 256;
         let alpha: f32 = 1.5;
-        let a_data: Vec<f32> = (0..N).map(|i| ((i as i32) - 128) as f32 * 0.25).collect();
-        let b_data: Vec<f32> = (0..N).map(|i| ((i % 7) as f32 - 3.0) * 0.5).collect();
+        let mut a_data = [0.0f32; N];
+        let mut b_data = [0.0f32; N];
+        for i in 0..N {
+            a_data[i] = ((i as i32) - 128) as f32 * 0.25;
+            b_data[i] = ((i % 7) as f32 - 3.0) * 0.5;
+        }
 
         if let Ok(dev) = MetalDevice::system_default() {
             let kernel = dev
@@ -523,11 +533,11 @@ fn e2e_rust_source_to_hlir_all_four_gpu_backends_and_cpu_lir_oracle() {
                     "Metal GPU mismatch at i={i}: got={got}, expected={expected}"
                 );
             }
-            eprintln!("LIVE APPLE SILICON METAL GPU VERIFIED: {N} elements matched analytical oracle");
         }
 
         // 4b. Emit structured WGSL.
-        let wgsl = emit_wgsl(&fused, &fused_ver, 0, opts, &alloc).expect("emit WGSL");
+        let wgsl = emit_wgsl(&fused, &fused_ver, 0, opts, &alloc)
+            .unwrap_or_else(|_| panic!("emit WGSL failed"));
         let wgsl_s = wgsl.as_str();
         assert!(wgsl_s.contains("@compute"), "missing @compute in WGSL:\n{wgsl_s}");
         assert!(
@@ -542,19 +552,23 @@ fn e2e_rust_source_to_hlir_all_four_gpu_backends_and_cpu_lir_oracle() {
         assert!(!wgsl_s.contains("_bz_state"), "Relooper _bz_state leaked into WGSL:\n{wgsl_s}");
 
         // 4c. Emit and validate structured SPIR-V 1.6 binary.
-        let spirv = emit_spirv(&fused, &fused_ver, 0, opts, &alloc).expect("emit SPIR-V");
+        let spirv = emit_spirv(&fused, &fused_ver, 0, opts, &alloc)
+            .unwrap_or_else(|_| panic!("emit SPIR-V failed"));
         let spv_words = spirv.as_words();
         assert!(spv_words.len() >= 5, "SPIR-V binary too short");
         assert_eq!(spv_words[0], 0x0723_0203, "SPIR-V magic mismatch");
         assert_eq!(spv_words[1], 0x0001_0600, "SPIR-V version must be 1.6");
-        let spv_stats = validate_spirv(spv_words, &alloc).expect("SPIR-V binary must validate");
+        let spv_stats = validate_spirv(spv_words, &alloc)
+            .unwrap_or_else(|_| panic!("SPIR-V binary must validate"));
         assert!(
             spv_stats.selection_merges >= 1,
-            "SPIR-V must emit OpSelectionMerge for structured if: {spv_stats:?}"
+            "SPIR-V must emit OpSelectionMerge for structured if (got {})",
+            spv_stats.selection_merges
         );
         assert!(
             spv_stats.loop_merges >= 1,
-            "SPIR-V must emit OpLoopMerge for structured while: {spv_stats:?}"
+            "SPIR-V must emit OpLoopMerge for structured while (got {})",
+            spv_stats.loop_merges
         );
 
         // 4d. Emit NVIDIA PTX (`sm_90a` Hopper).
@@ -562,7 +576,8 @@ fn e2e_rust_source_to_hlir_all_four_gpu_backends_and_cpu_lir_oracle() {
             .with_entry_name("saxpy_relu_kernel")
             .with_target(PtxTarget::Sm90aHopper)
             .with_workgroup_size(64, 1, 1);
-        let ptx = emit_ptx(&fused, &fused_ver, 0, ptx_opts, &alloc).expect("emit PTX");
+        let ptx = emit_ptx(&fused, &fused_ver, 0, ptx_opts, &alloc)
+            .unwrap_or_else(|_| panic!("emit PTX failed"));
         let ptx_s = ptx.as_str();
         assert!(
             ptx_s.contains(".version 8.7") || ptx_s.contains(".version 8.4"),
@@ -577,7 +592,7 @@ fn e2e_rust_source_to_hlir_all_four_gpu_backends_and_cpu_lir_oracle() {
 
         // 5. Lower to CPU LIR and verify bit-exact match with analytical oracle for sample indices.
         let lir_func = lower_func_to_lir(&fused, &fused_ver, 0, &alloc, TestHeap)
-            .expect("fused HLIR must lower to verified CPU LIR");
+            .unwrap_or_else(|_| panic!("fused HLIR must lower to verified CPU LIR"));
         for &idx in &[0usize, 1, 7, 15, 63, 128, 199, 255] {
             let expected = analytical_saxpy_relu(a_data[idx], b_data[idx], alpha);
             let got = eval_saxpy_relu_cpu_lir(&lir_func, a_data[idx], b_data[idx], alpha, 1);
@@ -630,7 +645,8 @@ fn e2e_divergent_workgroup_barrier_rejected_by_hlir_verifier() {
             }
             Err(other) => {
                 panic!(
-                    "expected HlirLowerError::Verify(HlirVerifyError::NonUniformBarrier), got {other:?}"
+                    "expected HlirLowerError::Verify(HlirVerifyError::NonUniformBarrier), got: {}",
+                    other.describe()
                 );
             }
         }
@@ -657,24 +673,31 @@ fn e2e_zero_memory_leak_under_counting_allocator() {
             [64, 1, 1],
             &alloc,
         )
-        .expect("lower to HLIR");
-        let (fused, fused_ver, _) = fuse_module(&module, &verified, &alloc).expect("fuse HLIR");
+        .unwrap_or_else(|e| panic!("lower to HLIR failed: {}", e.describe()));
+        let (fused, fused_ver, _) =
+            fuse_module(&module, &verified, &alloc).unwrap_or_else(|_| panic!("fuse HLIR failed"));
         let _cert = verify_safe_gpu_hlir(&fused, &fused_ver, 0, GpuSafetyPolicy::default(), &alloc)
-            .expect("verify safe GPU HLIR");
+            .unwrap_or_else(|_| panic!("verify safe GPU HLIR failed"));
 
         let opts = GpuEmitOpts::new()
             .with_entry_name("saxpy_relu_kernel")
             .with_workgroup_size(64, 1, 1);
-        let msl = emit_msl(&fused, &fused_ver, 0, opts, &alloc).expect("emit MSL");
-        let wgsl = emit_wgsl(&fused, &fused_ver, 0, opts, &alloc).expect("emit WGSL");
-        let spirv = emit_spirv(&fused, &fused_ver, 0, opts, &alloc).expect("emit SPIR-V");
-        let _spv_stats = validate_spirv(spirv.as_words(), &alloc).expect("validate SPIR-V");
+        let msl =
+            emit_msl(&fused, &fused_ver, 0, opts, &alloc).unwrap_or_else(|_| panic!("emit MSL"));
+        let wgsl =
+            emit_wgsl(&fused, &fused_ver, 0, opts, &alloc).unwrap_or_else(|_| panic!("emit WGSL"));
+        let spirv = emit_spirv(&fused, &fused_ver, 0, opts, &alloc)
+            .unwrap_or_else(|_| panic!("emit SPIR-V"));
+        let _spv_stats = validate_spirv(spirv.as_words(), &alloc)
+            .unwrap_or_else(|_| panic!("validate SPIR-V"));
         let ptx_opts = PtxEmitOpts::new()
             .with_entry_name("saxpy_relu_kernel")
             .with_target(PtxTarget::Sm90aHopper)
             .with_workgroup_size(64, 1, 1);
-        let ptx = emit_ptx(&fused, &fused_ver, 0, ptx_opts, &alloc).expect("emit PTX");
-        let _lir = lower_func_to_lir(&fused, &fused_ver, 0, &alloc, TestHeap).expect("lower LIR");
+        let ptx = emit_ptx(&fused, &fused_ver, 0, ptx_opts, &alloc)
+            .unwrap_or_else(|_| panic!("emit PTX"));
+        let _lir = lower_func_to_lir(&fused, &fused_ver, 0, &alloc, TestHeap)
+            .unwrap_or_else(|_| panic!("lower LIR"));
 
         ptx.drop_with(&alloc);
         spirv.drop_with(&alloc);

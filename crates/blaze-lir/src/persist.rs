@@ -12,7 +12,6 @@
 //! once measured (docs/plan/design/lir.md, open question 3): this is the record that is kept
 //! then, and what the round-trip tests hold to its bytes now.
 
-use alloc::vec::Vec;
 use core::mem::offset_of;
 
 use blaze_format::{
@@ -104,14 +103,6 @@ impl core::error::Error for ReadError {}
 /// `view` written into `out`, a writer of [`SCHEMA`]: where its root is.
 pub fn write<P: WriterIn>(view: &View<'_>, out: &mut Writer<P>) -> u64 {
     write_columns(view, out)
-}
-
-/// `view` as a buffer of its own.
-pub fn to_bytes(view: &View<'_>) -> Vec<u8> {
-    // Compatibility (D170): the global heap until blaze-lir's conversion passes an allocator.
-    let mut out = Writer::on_the_global_heap_until_ported(SCHEMA);
-    let root = write(view, &mut out);
-    out.finish(root)
 }
 
 /// `view` encoded into an explicit caller allocator (`blaze_own::Vec<u8, A>`).

@@ -7,7 +7,6 @@
 //! - Runs [`blaze_lir::verify_in`] on every generated function before returning.
 
 use core::alloc::Allocator;
-use core::fmt;
 
 use blaze_lir::builder::{BuildError, Builder, Full, MemAttrs, Param, Variadic};
 use blaze_lir::flags::{Flags, FloatCond, IntCond};
@@ -19,7 +18,7 @@ use blaze_own::{BrandedAlloc, LinearGuard, UnmanagedVec};
 
 use crate::ir::{
     BinaryOp, FusedSink, FusedStage, HlirModule, HlirTy, MonoidOp, NodeId, NodeKind, NumericPolicy,
-    RegionId, ScalarTy, UnaryOp, ValId,
+    RangeU32, RegionId, ScalarTy, UnaryOp, ValId,
 };
 use crate::verify::{MAX_REGION_DEPTH, VerifiedHlir};
 
@@ -29,7 +28,7 @@ const MAX_PORTS: usize = 64;
 const MAX_SWITCH_ARMS: usize = 32;
 
 /// Typed error returned by [`lower_func_to_lir`].
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub enum LowerLirError {
     /// Function index is out of bounds.
     InvalidFuncIndex { index: usize, count: usize },
@@ -45,24 +44,22 @@ pub enum LowerLirError {
     Verify(VerifyError),
 }
 
-impl fmt::Display for LowerLirError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+impl LowerLirError {
+    /// Static human-readable description without `core::fmt`.
+    #[inline]
+    pub const fn describe(&self) -> &'static str {
         match *self {
-            Self::InvalidFuncIndex { index, count } => {
-                write!(f, "HLIR->LIR: invalid function index {index} (module has {count})")
+            Self::InvalidFuncIndex { .. } => "HLIR->LIR: invalid function index",
+            Self::UnfusedStreamNode { .. } => {
+                "HLIR->LIR: unfused stream node must be fused before LIR lowering"
             }
-            Self::UnfusedStreamNode { node } => {
-                write!(f, "HLIR->LIR: unfused stream node n{} must be fused before LIR lowering", node.0)
-            }
-            Self::LimitExceeded { what } => write!(f, "HLIR->LIR: exceeded limit for {what}"),
-            Self::MissingValue { val } => write!(f, "HLIR->LIR: missing LIR value for v{}", val.0),
-            Self::Build(e) => write!(f, "HLIR->LIR builder error: {e}"),
-            Self::Verify(e) => write!(f, "HLIR->LIR verification failed: {e}"),
+            Self::LimitExceeded { what } => what,
+            Self::MissingValue { .. } => "HLIR->LIR: missing LIR value",
+            Self::Build(_) => "HLIR->LIR builder error",
+            Self::Verify(_) => "HLIR->LIR verification failed",
         }
     }
 }
-
-impl core::error::Error for LowerLirError {}
 
 #[inline]
 fn scalar_to_lir_ty(s: ScalarTy) -> Ty {
@@ -175,10 +172,10 @@ pub fn lower_func_to_lir<'id, A: Allocator, B: Allocator + Copy>(
     let mut sp_len = 0usize;
     for &p in root_params {
         if let Some(lty) = module.val_ty(p).and_then(hlir_to_lir_ty) {
-            if sp_len >= MAX_PORTS {
+            let Some(slot) = sig_params.get_mut(sp_len) else {
                 return Err(LowerLirError::LimitExceeded { what: "function params" });
-            }
-            sig_params[sp_len] = Param::of(lty);
+            };
+            *slot = Param::of(lty);
             sp_len += 1;
         }
     }
@@ -187,16 +184,21 @@ pub fn lower_func_to_lir<'id, A: Allocator, B: Allocator + Copy>(
     let mut sr_len = 0usize;
     for &r in root_results {
         if let Some(lty) = module.val_ty(r).and_then(hlir_to_lir_ty) {
-            if sr_len >= MAX_PORTS {
+            let Some(slot) = sig_rets.get_mut(sr_len) else {
                 return Err(LowerLirError::LimitExceeded { what: "function returns" });
-            }
-            sig_rets[sr_len] = Param::of(lty);
+            };
+            *slot = Param::of(lty);
             sr_len += 1;
         }
     }
 
     let mut b = Builder::<B, Full>::new_in(64, lir_alloc);
-    let sig = b.sig(Conv::C, Variadic::No, &sig_params[..sp_len], &sig_rets[..sr_len]);
+    let sig = b.sig(
+        Conv::C,
+        Variadic::No,
+        sig_params.get(..sp_len).unwrap_or(&[]),
+        sig_rets.get(..sr_len).unwrap_or(&[]),
+    );
     b.set_signature(sig);
 
     let entry = b.create_block(BlockKind::Normal);
@@ -208,7 +210,7 @@ pub fn lower_func_to_lir<'id, A: Allocator, B: Allocator + Copy>(
     for &p in root_params {
         if let Some(lty) = module.val_ty(p).and_then(hlir_to_lir_ty) {
             let lv = b.param(lty);
-            val_map.as_mut_slice()[p.index()] = lv;
+            set_val(val_map.as_mut_slice(), p, lv);
         }
     }
 
@@ -221,14 +223,15 @@ pub fn lower_func_to_lir<'id, A: Allocator, B: Allocator + Copy>(
     while let Some(top) = stack.as_mut_slice().last_mut() {
         let rid = top.region;
         let nodes = module.region_nodes(rid);
-        if top.next_node < nodes.len() {
-            let nid = nodes[top.next_node];
+        if let Some(&nid) = nodes.get(top.next_node) {
             top.next_node += 1;
 
-            let kind = module.node_kinds()[nid.index()];
-            let policy = module.node_policies()[nid.index()];
+            let Some(&kind) = module.node_kinds().get(nid.index()) else { continue };
+            let policy =
+                module.node_policies().get(nid.index()).copied().unwrap_or(NumericPolicy::STRICT);
             let outputs = module.node_outputs(nid);
-            let out_range = module.node_output_ranges()[nid.index()];
+            let out_range =
+                module.node_output_ranges().get(nid.index()).copied().unwrap_or(RangeU32::EMPTY);
 
             match kind {
                 NodeKind::If { cond, inputs, then_region, else_region } => {
@@ -269,14 +272,16 @@ pub fn lower_func_to_lir<'id, A: Allocator, B: Allocator + Copy>(
                     }
                     let mut arm_blocks = [Block(0); MAX_SWITCH_ARMS];
                     let mut cases = [(0u128, (Block(0), &[][..])); MAX_SWITCH_ARMS];
-                    for (i, arm) in arm_slice.iter().enumerate() {
+                    for ((arm, ab), cs) in
+                        arm_slice.iter().zip(arm_blocks.iter_mut()).zip(cases.iter_mut())
+                    {
                         let bb = b.create_block(BlockKind::Normal);
-                        arm_blocks[i] = bb;
-                        cases[i] = (u128::from(arm.value), (bb, &[]));
+                        *ab = bb;
+                        *cs = (u128::from(arm.value), (bb, &[]));
                     }
                     let default_bb = b.create_block(BlockKind::Normal);
                     let merge_bb = b.create_block(BlockKind::Normal);
-                    b.switch(sc_v, (default_bb, &[]), &cases[..arm_slice.len()]);
+                    b.switch(sc_v, (default_bb, &[]), cases.get(..arm_slice.len()).unwrap_or(&[]));
 
                     if stack.len() >= MAX_REGION_DEPTH {
                         return Err(LowerLirError::LimitExceeded { what: "region nesting" });
@@ -333,22 +338,24 @@ pub fn lower_func_to_lir<'id, A: Allocator, B: Allocator + Copy>(
 
                     let inits = module.val_slice(init_vals);
                     let mut jump_args = [Value(0); MAX_PORTS + 1];
-                    let mut arg_len = 0usize;
-                    jump_args[arg_len] = start_v;
-                    arg_len += 1;
+                    jump_args[0] = start_v;
+                    let mut arg_len = 1usize;
 
                     let mut carried_tys = [Ty::I32; MAX_PORTS];
                     let mut carried_count = 0usize;
                     for &iv in inits {
                         if let Some(lty) = module.val_ty(iv).and_then(hlir_to_lir_ty) {
-                            if carried_count >= MAX_PORTS {
+                            let (Some(ja), Some(ct)) = (
+                                jump_args.get_mut(arg_len),
+                                carried_tys.get_mut(carried_count),
+                            ) else {
                                 return Err(LowerLirError::LimitExceeded {
                                     what: "For carried values",
                                 });
-                            }
-                            jump_args[arg_len] = lookup_val(val_map.as_slice(), iv)?;
+                            };
+                            *ja = lookup_val(val_map.as_slice(), iv)?;
                             arg_len += 1;
-                            carried_tys[carried_count] = lty;
+                            *ct = lty;
                             carried_count += 1;
                         }
                     }
@@ -356,13 +363,15 @@ pub fn lower_func_to_lir<'id, A: Allocator, B: Allocator + Copy>(
                     let hdr_bb = b.create_block(BlockKind::Normal);
                     let body_bb = b.create_block(BlockKind::Normal);
                     let exit_bb = b.create_block(BlockKind::Normal);
-                    b.jump((hdr_bb, &jump_args[..arg_len]));
+                    b.jump((hdr_bb, jump_args.get(..arg_len).unwrap_or(&[])));
 
                     b.begin(hdr_bb);
                     let iv_lir = b.param(iv_ty);
                     let mut carried_hdr = [Value(0); MAX_PORTS];
-                    for i in 0..carried_count {
-                        carried_hdr[i] = b.param(carried_tys[i]);
+                    for (dst, &lty) in
+                        carried_hdr.iter_mut().zip(carried_tys.iter()).take(carried_count)
+                    {
+                        *dst = b.param(lty);
                     }
                     let cmp_cond = if iv_scalar.is_signed_int() { IntCond::Slt } else { IntCond::Ult };
                     let loop_cond = b.icmp(cmp_cond, iv_lir, end_v);
@@ -370,12 +379,16 @@ pub fn lower_func_to_lir<'id, A: Allocator, B: Allocator + Copy>(
 
                     b.begin(body_bb);
                     let bp = module.region_params(body_region);
-                    val_map.as_mut_slice()[bp[0].index()] = iv_lir;
-                    let mut ci = 0usize;
-                    for &p in &bp[1..] {
-                        if module.val_ty(p).and_then(hlir_to_lir_ty).is_some() {
-                            val_map.as_mut_slice()[p.index()] = carried_hdr[ci];
-                            ci += 1;
+                    if let Some((&iv_param, rest_params)) = bp.split_first() {
+                        set_val(val_map.as_mut_slice(), iv_param, iv_lir);
+                        let mut ci = 0usize;
+                        for &p in rest_params {
+                            if module.val_ty(p).and_then(hlir_to_lir_ty).is_some()
+                                && let Some(&hv) = carried_hdr.get(ci)
+                            {
+                                set_val(val_map.as_mut_slice(), p, hv);
+                                ci += 1;
+                            }
                         }
                     }
 
@@ -407,13 +420,16 @@ pub fn lower_func_to_lir<'id, A: Allocator, B: Allocator + Copy>(
                     let mut carried_count = 0usize;
                     for &iv in inits {
                         if let Some(lty) = module.val_ty(iv).and_then(hlir_to_lir_ty) {
-                            if carried_count >= MAX_PORTS {
+                            let (Some(ja), Some(ct)) = (
+                                jump_args.get_mut(carried_count),
+                                carried_tys.get_mut(carried_count),
+                            ) else {
                                 return Err(LowerLirError::LimitExceeded {
                                     what: "While carried values",
                                 });
-                            }
-                            jump_args[carried_count] = lookup_val(val_map.as_slice(), iv)?;
-                            carried_tys[carried_count] = lty;
+                            };
+                            *ja = lookup_val(val_map.as_slice(), iv)?;
+                            *ct = lty;
                             carried_count += 1;
                         }
                     }
@@ -421,18 +437,22 @@ pub fn lower_func_to_lir<'id, A: Allocator, B: Allocator + Copy>(
                     let cond_bb = b.create_block(BlockKind::Normal);
                     let body_bb = b.create_block(BlockKind::Normal);
                     let exit_bb = b.create_block(BlockKind::Normal);
-                    b.jump((cond_bb, &jump_args[..carried_count]));
+                    b.jump((cond_bb, jump_args.get(..carried_count).unwrap_or(&[])));
 
                     b.begin(cond_bb);
                     let mut carried_hdr = [Value(0); MAX_PORTS];
-                    for i in 0..carried_count {
-                        carried_hdr[i] = b.param(carried_tys[i]);
+                    for (dst, &lty) in
+                        carried_hdr.iter_mut().zip(carried_tys.iter()).take(carried_count)
+                    {
+                        *dst = b.param(lty);
                     }
                     let cp = module.region_params(cond_region);
                     let mut ci = 0usize;
                     for &p in cp {
-                        if module.val_ty(p).and_then(hlir_to_lir_ty).is_some() {
-                            val_map.as_mut_slice()[p.index()] = carried_hdr[ci];
+                        if module.val_ty(p).and_then(hlir_to_lir_ty).is_some()
+                            && let Some(&hv) = carried_hdr.get(ci)
+                        {
+                            set_val(val_map.as_mut_slice(), p, hv);
                             ci += 1;
                         }
                     }
@@ -520,17 +540,22 @@ pub fn lower_func_to_lir<'id, A: Allocator, B: Allocator + Copy>(
                     let mut rc = 0usize;
                     for &rv in results {
                         if module.val_ty(rv).and_then(hlir_to_lir_ty).is_some() {
-                            rets[rc] = lookup_val(val_map.as_slice(), rv)?;
+                            let Some(slot) = rets.get_mut(rc) else {
+                                return Err(LowerLirError::LimitExceeded {
+                                    what: "function returns",
+                                });
+                            };
+                            *slot = lookup_val(val_map.as_slice(), rv)?;
                             rc += 1;
                         }
                     }
-                    b.ret(&rets[..rc]);
+                    b.ret(rets.get(..rc).unwrap_or(&[]));
                 }
 
                 RegionFinish::IfThen { else_region, else_bb, merge_bb, inputs, node_outputs } => {
                     let mut edge_vals = [Value(0); MAX_PORTS];
                     let ec = collect_non_state_vals(module, results, val_map.as_slice(), &mut edge_vals)?;
-                    b.jump((merge_bb, &edge_vals[..ec]));
+                    b.jump((merge_bb, edge_vals.get(..ec).unwrap_or(&[])));
 
                     b.begin(else_bb);
                     bind_region_inputs(module, else_region, inputs, val_map.as_mut_slice())?;
@@ -548,12 +573,13 @@ pub fn lower_func_to_lir<'id, A: Allocator, B: Allocator + Copy>(
                 | RegionFinish::SwitchDefault { merge_bb, node_outputs } => {
                     let mut edge_vals = [Value(0); MAX_PORTS];
                     let ec = collect_non_state_vals(module, results, val_map.as_slice(), &mut edge_vals)?;
-                    b.jump((merge_bb, &edge_vals[..ec]));
+                    b.jump((merge_bb, edge_vals.get(..ec).unwrap_or(&[])));
 
                     b.begin(merge_bb);
                     for &ov in module.val_slice(node_outputs) {
                         if let Some(lty) = module.val_ty(ov).and_then(hlir_to_lir_ty) {
-                            val_map.as_mut_slice()[ov.index()] = b.param(lty);
+                            let pv = b.param(lty);
+                            set_val(val_map.as_mut_slice(), ov, pv);
                         }
                     }
                 }
@@ -570,21 +596,18 @@ pub fn lower_func_to_lir<'id, A: Allocator, B: Allocator + Copy>(
                 } => {
                     let mut edge_vals = [Value(0); MAX_PORTS];
                     let ec = collect_non_state_vals(module, results, val_map.as_slice(), &mut edge_vals)?;
-                    b.jump((merge_bb, &edge_vals[..ec]));
+                    b.jump((merge_bb, edge_vals.get(..ec).unwrap_or(&[])));
 
                     let arm_slice = module.switch_arm_slice(arms);
-                    if next_arm < arm_slice.len() {
-                        b.begin(arm_blocks[next_arm]);
-                        bind_region_inputs(
-                            module,
-                            arm_slice[next_arm].region,
-                            inputs,
-                            val_map.as_mut_slice(),
-                        )?;
+                    if let (Some(&arm), Some(&arm_bb)) =
+                        (arm_slice.get(next_arm), arm_blocks.get(next_arm))
+                    {
+                        b.begin(arm_bb);
+                        bind_region_inputs(module, arm.region, inputs, val_map.as_mut_slice())?;
                         stack.push(
                             branded,
                             LowerFrame {
-                                region: arm_slice[next_arm].region,
+                                region: arm.region,
                                 next_node: 0,
                                 finish: RegionFinish::SwitchArm {
                                     arms,
@@ -630,13 +653,16 @@ pub fn lower_func_to_lir<'id, A: Allocator, B: Allocator + Copy>(
                         val_map.as_slice(),
                         &mut back_args[1..],
                     )?;
-                    b.jump((hdr_bb, &back_args[..1 + ec]));
+                    b.jump((hdr_bb, back_args.get(..1 + ec).unwrap_or(&[])));
 
                     b.begin(exit_bb);
                     let mut ci = 0usize;
                     for &ov in module.val_slice(node_outputs) {
-                        if module.val_ty(ov).and_then(hlir_to_lir_ty).is_some() && ci < carried_count {
-                            val_map.as_mut_slice()[ov.index()] = carried_hdr[ci];
+                        if module.val_ty(ov).and_then(hlir_to_lir_ty).is_some()
+                            && ci < carried_count
+                            && let Some(&hv) = carried_hdr.get(ci)
+                        {
+                            set_val(val_map.as_mut_slice(), ov, hv);
                             ci += 1;
                         }
                     }
@@ -658,8 +684,11 @@ pub fn lower_func_to_lir<'id, A: Allocator, B: Allocator + Copy>(
                     let bp = module.region_params(body_region);
                     let mut ci = 0usize;
                     for &p in bp {
-                        if module.val_ty(p).and_then(hlir_to_lir_ty).is_some() && ci < carried_count {
-                            val_map.as_mut_slice()[p.index()] = carried_hdr[ci];
+                        if module.val_ty(p).and_then(hlir_to_lir_ty).is_some()
+                            && ci < carried_count
+                            && let Some(&hv) = carried_hdr.get(ci)
+                        {
+                            set_val(val_map.as_mut_slice(), p, hv);
                             ci += 1;
                         }
                     }
@@ -689,13 +718,16 @@ pub fn lower_func_to_lir<'id, A: Allocator, B: Allocator + Copy>(
                     let mut back_args = [Value(0); MAX_PORTS];
                     let ec =
                         collect_non_state_vals(module, results, val_map.as_slice(), &mut back_args)?;
-                    b.jump((cond_bb, &back_args[..ec]));
+                    b.jump((cond_bb, back_args.get(..ec).unwrap_or(&[])));
 
                     b.begin(exit_bb);
                     let mut ci = 0usize;
                     for &ov in module.val_slice(node_outputs) {
-                        if module.val_ty(ov).and_then(hlir_to_lir_ty).is_some() && ci < carried_count {
-                            val_map.as_mut_slice()[ov.index()] = carried_hdr[ci];
+                        if module.val_ty(ov).and_then(hlir_to_lir_ty).is_some()
+                            && ci < carried_count
+                            && let Some(&hv) = carried_hdr.get(ci)
+                        {
+                            set_val(val_map.as_mut_slice(), ov, hv);
                             ci += 1;
                         }
                     }
@@ -709,6 +741,13 @@ pub fn lower_func_to_lir<'id, A: Allocator, B: Allocator + Copy>(
     let func = b.finish().map_err(LowerLirError::Build)?;
     let _verified = verify_in(func.view(), lir_alloc).map_err(LowerLirError::Verify)?;
     Ok(func)
+}
+
+#[inline]
+fn set_val(val_map: &mut [Value], v: ValId, lv: Value) {
+    if let Some(slot) = val_map.get_mut(v.index()) {
+        *slot = lv;
+    }
 }
 
 #[inline]
@@ -727,7 +766,8 @@ fn bind_region_inputs(
     let in_vals = module.val_slice(inputs);
     for (p, &iv) in params.iter().zip(in_vals.iter()) {
         if module.val_ty(*p).and_then(hlir_to_lir_ty).is_some() {
-            val_map[p.index()] = lookup_val(val_map, iv)?;
+            let lv = lookup_val(val_map, iv)?;
+            set_val(val_map, *p, lv);
         }
     }
     Ok(())
@@ -742,10 +782,10 @@ fn collect_non_state_vals(
     let mut n = 0usize;
     for &v in vals {
         if module.val_ty(v).and_then(hlir_to_lir_ty).is_some() {
-            if n >= out.len() {
+            let Some(slot) = out.get_mut(n) else {
                 return Err(LowerLirError::LimitExceeded { what: "region edge arguments" });
-            }
-            out[n] = lookup_val(val_map, v)?;
+            };
+            *slot = lookup_val(val_map, v)?;
             n += 1;
         }
     }
@@ -835,7 +875,9 @@ fn lower_fused_pipeline<A: Allocator + Copy>(
         match stage {
             FusedStage::Map { region } => {
                 let ps = module.region_params(region);
-                val_map[ps[0].index()] = cur_val;
+                if let Some(&p0) = ps.first() {
+                    set_val(val_map, p0, cur_val);
+                }
                 lower_pure_inline_region(module, b, val_map, region)?;
                 let res_v = module.region_results(region)[0];
                 cur_val = lookup_val(val_map, res_v)?;
@@ -845,9 +887,11 @@ fn lower_fused_pipeline<A: Allocator + Copy>(
             }
             FusedStage::ZipMap { region } => {
                 let ps = module.region_params(region);
-                val_map[ps[0].index()] = cur_val;
-                if let Some(rv) = rhs_val {
-                    val_map[ps[1].index()] = rv;
+                if let Some(&p0) = ps.first() {
+                    set_val(val_map, p0, cur_val);
+                }
+                if let (Some(rv), Some(&p1)) = (rhs_val, ps.get(1)) {
+                    set_val(val_map, p1, rv);
                 }
                 lower_pure_inline_region(module, b, val_map, region)?;
                 let res_v = module.region_results(region)[0];
@@ -858,7 +902,9 @@ fn lower_fused_pipeline<A: Allocator + Copy>(
             }
             FusedStage::Filter { region } => {
                 let ps = module.region_params(region);
-                val_map[ps[0].index()] = cur_val;
+                if let Some(&p0) = ps.first() {
+                    set_val(val_map, p0, cur_val);
+                }
                 lower_pure_inline_region(module, b, val_map, region)?;
                 let pred = lookup_val(val_map, module.region_results(region)[0])?;
                 let pass_bb = b.create_block(BlockKind::Normal);
@@ -900,7 +946,7 @@ fn lower_fused_pipeline<A: Allocator + Copy>(
 
     b.begin(exit_bb);
     if let Some(&ov) = outputs.first() {
-        val_map[ov.index()] = acc;
+        set_val(val_map, ov, acc);
     }
     Ok(())
 }
@@ -912,8 +958,9 @@ fn lower_pure_inline_region<A: Allocator + Copy>(
     region: RegionId,
 ) -> Result<(), LowerLirError> {
     for &nid in module.region_nodes(region) {
-        let kind = module.node_kinds()[nid.index()];
-        let policy = module.node_policies()[nid.index()];
+        let Some(&kind) = module.node_kinds().get(nid.index()) else { continue };
+        let policy =
+            module.node_policies().get(nid.index()).copied().unwrap_or(NumericPolicy::STRICT);
         let outs = module.node_outputs(nid);
         lower_simple_node(module, b, val_map, kind, policy, outs)?;
     }
@@ -977,9 +1024,9 @@ fn lower_simple_node<A: Allocator + Copy>(
 ) -> Result<(), LowerLirError> {
     let ff = float_flags(policy);
     let out_v = match kind {
-        NodeKind::ConstI32(v) => Some(b.iconst(Ty::I32, u128::from(v as u32))),
+        NodeKind::ConstI32(v) => Some(b.iconst(Ty::I32, u128::from(v.cast_unsigned()))),
         NodeKind::ConstU32(v) => Some(b.iconst(Ty::I32, u128::from(v))),
-        NodeKind::ConstI64(v) => Some(b.iconst(Ty::I64, u128::from(v as u64))),
+        NodeKind::ConstI64(v) => Some(b.iconst(Ty::I64, u128::from(v.cast_unsigned()))),
         NodeKind::ConstF32(bits) => Some(b.fconst(Ty::F32, u128::from(bits))),
         NodeKind::ConstBool(v) => Some(b.iconst(Ty::I1, u128::from(u8::from(v)))),
         NodeKind::GpuThreadId { .. } | NodeKind::GpuBuiltin { .. } => Some(b.iconst(Ty::I32, 0)),
@@ -988,11 +1035,11 @@ fn lower_simple_node<A: Allocator + Copy>(
         NodeKind::Unary { op, arg } => {
             let av = lookup_val(val_map, arg)?;
             let src_s = module.val_ty(arg).and_then(HlirTy::scalar).unwrap_or(ScalarTy::F32);
-            let f_const = |b: &mut Builder<A, Full>, x: f64| -> Value {
+            let f_const = |b: &mut Builder<A, Full>, x64: f64, x32: f32| -> Value {
                 if src_s == ScalarTy::F64 {
-                    b.fconst(Ty::F64, u128::from(x.to_bits()))
+                    b.fconst(Ty::F64, u128::from(x64.to_bits()))
                 } else {
-                    b.fconst(Ty::F32, u128::from((x as f32).to_bits()))
+                    b.fconst(Ty::F32, u128::from(x32.to_bits()))
                 }
             };
             let res = match op {
@@ -1017,8 +1064,8 @@ fn lower_simple_node<A: Allocator + Copy>(
                 UnaryOp::Sqrt => b.unary(Op::Sqrt, ff, av),
                 UnaryOp::Exp => {
                     // Polynomial approximation `1 + x + 0.5*x^2` for pure LIR evaluation.
-                    let one = f_const(b, 1.0);
-                    let half = f_const(b, 0.5);
+                    let one = f_const(b, 1.0, 1.0);
+                    let half = f_const(b, 0.5, 0.5);
                     let x2 = b.binary(Op::Fmul, ff, av, av);
                     let hx2 = b.binary(Op::Fmul, ff, half, x2);
                     let t1 = b.binary(Op::Fadd, ff, one, av);
@@ -1026,7 +1073,7 @@ fn lower_simple_node<A: Allocator + Copy>(
                 }
                 UnaryOp::Sin => {
                     // Cubic Taylor approximation `x - x^3 / 6` for pure LIR evaluation.
-                    let inv6 = f_const(b, 1.0 / 6.0);
+                    let inv6 = f_const(b, 1.0 / 6.0, 1.0 / 6.0);
                     let x2 = b.binary(Op::Fmul, ff, av, av);
                     let x3 = b.binary(Op::Fmul, ff, x2, av);
                     let term = b.binary(Op::Fmul, ff, x3, inv6);
@@ -1034,8 +1081,8 @@ fn lower_simple_node<A: Allocator + Copy>(
                 }
                 UnaryOp::Cos => {
                     // Quadratic Taylor approximation `1 - 0.5 * x^2` for pure LIR evaluation.
-                    let one = f_const(b, 1.0);
-                    let half = f_const(b, 0.5);
+                    let one = f_const(b, 1.0, 1.0);
+                    let half = f_const(b, 0.5, 0.5);
                     let x2 = b.binary(Op::Fmul, ff, av, av);
                     let term = b.binary(Op::Fmul, ff, half, x2);
                     b.binary(Op::Fsub, ff, one, term)
@@ -1046,7 +1093,7 @@ fn lower_simple_node<A: Allocator + Copy>(
                     b.binary(Op::Fsub, ff, av, fl)
                 }
                 UnaryOp::Rsqrt => {
-                    let one = f_const(b, 1.0);
+                    let one = f_const(b, 1.0, 1.0);
                     let sq = b.unary(Op::Sqrt, ff, av);
                     b.binary(Op::Fdiv, ff, one, sq)
                 }
@@ -1187,7 +1234,7 @@ fn lower_simple_node<A: Allocator + Copy>(
     };
 
     if let (Some(lv), Some(&ov)) = (out_v, outputs.first()) {
-        val_map[ov.index()] = lv;
+        set_val(val_map, ov, lv);
     }
     Ok(())
 }

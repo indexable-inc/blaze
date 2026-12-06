@@ -215,9 +215,10 @@ fn hlir_delegated_backends_emit_valid_wgsl_msl_spirv_and_ptx_zero_leaks() {
     with_brand(|brand| {
         let alloc = BrandedAlloc::new(&counting, brand);
         let module = build_structured_compute_kernel(0.25, 8, &alloc);
-        let verified = verify_module(&module, &alloc).expect("verify HLIR module");
+        let verified = verify_module(&module, &alloc)
+            .unwrap_or_else(|e| panic!("verify HLIR module: {}", e.describe()));
         let safe = verify_safe_gpu_hlir(&module, &verified, 0, GpuSafetyPolicy::default(), &alloc)
-            .expect("verify safe GPU HLIR");
+            .unwrap_or_else(|e| panic!("verify safe GPU HLIR: {}", e.describe()));
 
         let cert = safe.cert();
         assert!(cert.digest.iter().any(|&b| b != 0), "non-zero BLAKE3 safety cert digest");
@@ -232,7 +233,7 @@ fn hlir_delegated_backends_emit_valid_wgsl_msl_spirv_and_ptx_zero_leaks() {
 
         // 1. Direct WGSL
         let wgsl = emit_wgsl(&module, safe.verified(), safe.func_idx(), emit_opts, &alloc)
-            .expect("emit WGSL");
+            .unwrap_or_else(|e| panic!("emit WGSL: {}", e.describe()));
         assert!(wgsl.as_str().contains("@compute"));
         assert!(wgsl.as_str().contains("accum_kernel"));
         assert!(wgsl.as_str().contains("for ("));
@@ -240,17 +241,18 @@ fn hlir_delegated_backends_emit_valid_wgsl_msl_spirv_and_ptx_zero_leaks() {
 
         // 2. Direct MSL
         let msl = emit_msl(&module, safe.verified(), safe.func_idx(), emit_opts, &alloc)
-            .expect("emit MSL");
+            .unwrap_or_else(|e| panic!("emit MSL: {}", e.describe()));
         assert!(msl.as_str().contains("kernel void accum_kernel"));
         assert!(msl.as_str().contains("for ("));
         msl.free(&alloc);
 
         // 3. Direct SPIR-V 1.6 + built-in validator
         let spv = emit_spirv(&module, safe.verified(), safe.func_idx(), emit_opts, &alloc)
-            .expect("emit SPIR-V 1.6");
+            .unwrap_or_else(|e| panic!("emit SPIR-V 1.6: {}", e.describe()));
         assert_eq!(spv.as_words()[0], SPIRV_MAGIC);
         assert_eq!(spv.as_words()[1], SPIRV_VERSION_1_6);
-        let stats = validate_spirv(spv.as_words(), &alloc).expect("validate SPIR-V 1.6");
+        let stats = validate_spirv(spv.as_words(), &alloc)
+            .unwrap_or_else(|e| panic!("validate SPIR-V 1.6: {}", e.describe()));
         assert!(stats.word_count > 5);
         assert_eq!(stats.function_count, 1);
         assert_eq!(stats.loop_merges, 1);
@@ -267,7 +269,7 @@ fn hlir_delegated_backends_emit_valid_wgsl_msl_spirv_and_ptx_zero_leaks() {
                 .with_workgroup_size(32, 1, 1),
             &alloc,
         )
-        .expect("emit PTX 8.7");
+        .unwrap_or_else(|e| panic!("emit PTX 8.7: {}", e.describe()));
         assert!(ptx.as_str().contains(".version 8.7"));
         assert!(ptx.as_str().contains(".target sm_90a"));
         assert!(ptx.as_str().contains(".visible .entry accum_kernel"));
@@ -289,7 +291,7 @@ fn hlir_delegated_backends_emit_valid_wgsl_msl_spirv_and_ptx_zero_leaks() {
             )
             .expect("compile_shader_blob");
             assert!(!blob.source_bytes.is_empty());
-            assert_eq!(blob.safety_cert, *cert);
+            assert!(blob.safety_cert == *cert);
             blob.free(&alloc);
         }
 
@@ -321,16 +323,22 @@ fn hlir_safety_refuses_non_pod_f64_and_zero_fuel_dynamic_loops_zero_leaks() {
         let s0 = f64_mod.region_params(root)[1];
         f64_mod.seal_region(&alloc, root, &[], &[s0]);
         f64_mod.push_func(&alloc, "f64_kernel", root, true, [64, 1, 1]);
-        let verified_f64 = verify_module(&f64_mod, &alloc).expect("verify f64 module");
+        let verified_f64 = verify_module(&f64_mod, &alloc)
+            .unwrap_or_else(|e| panic!("verify f64 module: {}", e.describe()));
 
-        let err = compile_shader_blob(
+        let err = match compile_shader_blob(
             &f64_mod,
             &verified_f64,
             0,
             ShaderBlobOpts::compute("bad::f64", ShaderTarget::Wgsl, "f64_kernel"),
             &alloc,
-        )
-        .expect_err("f64 must be refused under require_pod=true");
+        ) {
+            Err(err) => err,
+            Ok(blob) => {
+                blob.free(&alloc);
+                panic!("f64 must be refused under require_pod=true");
+            }
+        };
         assert!(matches!(
             err,
             EmitError::Safety(HlirVerifyError::NonPodGpuType { ty: ScalarTy::F64, .. })
@@ -401,13 +409,19 @@ fn hlir_safety_refuses_non_pod_f64_and_zero_fuel_dynamic_loops_zero_leaks() {
         );
         dyn_mod.seal_region(&alloc, root, &[c0, c1, loop_n], &[s0]);
         dyn_mod.push_func(&alloc, "dyn_loop", root, true, [64, 1, 1]);
-        let verified_dyn = verify_module(&dyn_mod, &alloc).expect("verify dyn_loop");
+        let verified_dyn = verify_module(&dyn_mod, &alloc)
+            .unwrap_or_else(|e| panic!("verify dyn_loop: {}", e.describe()));
 
         let mut zero_fuel_opts =
             ShaderBlobOpts::compute("bad::dyn_loop", ShaderTarget::Msl, "dyn_loop");
         zero_fuel_opts.safety_policy = GpuSafetyPolicy { loop_fuel: 0, ..GpuSafetyPolicy::default() };
-        let err = compile_shader_blob(&dyn_mod, &verified_dyn, 0, zero_fuel_opts, &alloc)
-            .expect_err("zero fuel on dynamic loop must fail");
+        let err = match compile_shader_blob(&dyn_mod, &verified_dyn, 0, zero_fuel_opts, &alloc) {
+            Err(err) => err,
+            Ok(blob) => {
+                blob.free(&alloc);
+                panic!("zero fuel on dynamic loop must fail");
+            }
+        };
         assert_eq!(err, EmitError::Safety(HlirVerifyError::ZeroLoopFuel));
         dyn_mod.free(&alloc);
     });
@@ -421,8 +435,10 @@ fn binary_archive_key_is_deterministic_and_device_and_target_sensitive_zero_leak
         let alloc = BrandedAlloc::new(&counting, brand);
         let m1 = build_structured_compute_kernel(0.25, 8, &alloc);
         let m2 = build_structured_compute_kernel(0.50, 8, &alloc);
-        let v1 = verify_module(&m1, &alloc).unwrap();
-        let v2 = verify_module(&m2, &alloc).unwrap();
+        let v1 = verify_module(&m1, &alloc)
+            .unwrap_or_else(|e| panic!("verify m1: {}", e.describe()));
+        let v2 = verify_module(&m2, &alloc)
+            .unwrap_or_else(|e| panic!("verify m2: {}", e.describe()));
 
         let msl_v1 = compile_shader_blob(
             &m1,

@@ -796,33 +796,36 @@ fn write_image_par<'a, R: ExportRunner>(
     // once, then write 24-byte `Elf64_Rela` entries into disjoint slices in parallel via `runner`.
     const RELA_BLOCK: usize = 512;
     let num_fblocks = prog_fixups.len().div_ceil(RELA_BLOCK);
-    let mut block_counts: AVec<'_, (usize, usize)> = Vec::from_elem_in((0, 0), num_fblocks, alloc);
+    let mut block_counts: AVec<'_, Result<(usize, usize), ExportError>> =
+        Vec::from_elem_in(Ok((0, 0)), num_fblocks, alloc);
     runner.for_each_chunk_mut(block_counts.as_mut_slice(), 1, |start_b, chunk| {
         for (k, slot) in chunk.iter_mut().enumerate() {
             let b = start_b + k;
             let lo = b * RELA_BLOCK;
             let hi = (lo + RELA_BLOCK).min(prog_fixups.len());
-            let mut rel_c = 0usize;
-            let mut bind_c = 0usize;
-            if let Some(slice) = prog_fixups.get(lo..hi) {
-                for f in slice {
-                    match f.to {
-                        FixTo::Rebase { .. } => rel_c += 1,
-                        FixTo::Bind { import } => {
-                            let is_direct = usize::try_from(import)
-                                .ok()
-                                .and_then(|i| direct_of_slice.get(i).copied().flatten())
-                                .is_some();
-                            if is_direct {
-                                rel_c += 1;
-                            } else {
-                                bind_c += 1;
+            *slot = (|| -> Result<(usize, usize), ExportError> {
+                let mut rel_c = 0usize;
+                let mut bind_c = 0usize;
+                if let Some(slice) = prog_fixups.get(lo..hi) {
+                    for f in slice {
+                        match f.to {
+                            FixTo::Rebase { .. } => rel_c += 1,
+                            FixTo::Bind { import } => {
+                                let idx = usize::try_from(import).map_err(|_| ExportError::TooLarge {
+                                    what: "a program import index",
+                                    len: u64::from(import),
+                                })?;
+                                if direct_of_slice.get(idx).copied().flatten().is_some() {
+                                    rel_c += 1;
+                                } else {
+                                    bind_c += 1;
+                                }
                             }
                         }
                     }
                 }
-            }
-            *slot = (rel_c, bind_c);
+                Ok((rel_c, bind_c))
+            })();
         }
     });
     let mut rel_splits: AVec<'_, usize> = Vec::with_capacity_in(num_fblocks + 1, alloc);
@@ -831,7 +834,8 @@ fn write_image_par<'a, R: ExportRunner>(
     bind_splits.push(0);
     let mut prog_rel_total = 0usize;
     let mut prog_bind_total = 0usize;
-    for &(rc, bc) in block_counts.iter() {
+    for res in block_counts {
+        let (rc, bc) = res?;
         prog_rel_total += rc;
         prog_bind_total += bc;
         rel_splits.push(prog_rel_total * 24);
@@ -843,7 +847,7 @@ fn write_image_par<'a, R: ExportRunner>(
     resize_zero(&mut meta, rela_start_usize + total_rela_entries * 24);
 
     if prog_rel_total > 0 {
-        let mut done: AVec<'_, Option<()>> = Vec::from_elem_in(None, num_fblocks, alloc);
+        let mut done: AVec<'_, Option<Result<(), ExportError>>> = Vec::from_elem_in(None, num_fblocks, alloc);
         let rel_bytes = prog_rel_total * 24;
         if let Some(rel_region) = meta.get_mut(rela_start_usize..rela_start_usize + rel_bytes) {
             runner.map_splits_mut(rel_region, rel_splits.as_slice(), done.as_mut_slice(), |b, slice| {
@@ -854,9 +858,13 @@ fn write_image_par<'a, R: ExportRunner>(
                     for f in fslice {
                         let target_opt = match f.to {
                             FixTo::Rebase { target } => Some(target),
-                            FixTo::Bind { import } => usize::try_from(import)
-                                .ok()
-                                .and_then(|i| direct_of_slice.get(i).copied().flatten()),
+                            FixTo::Bind { import } => {
+                                let idx = usize::try_from(import).map_err(|_| ExportError::TooLarge {
+                                    what: "a program import index",
+                                    len: u64::from(import),
+                                })?;
+                                direct_of_slice.get(idx).copied().flatten()
+                            }
                         };
                         if let Some(target) = target_opt {
                             if let Some(cell) = slice.get_mut(pos..pos + 24) {
@@ -868,7 +876,11 @@ fn write_image_par<'a, R: ExportRunner>(
                         }
                     }
                 }
+                Ok(())
             });
+        }
+        for res in done.into_iter().flatten() {
+            res?;
         }
     }
     let mut cur_rela = rela_start_usize + prog_rel_total * 24;
@@ -892,15 +904,13 @@ fn write_image_par<'a, R: ExportRunner>(
                 let mut pos = 0usize;
                 if let Some(fslice) = prog_fixups.get(lo..hi) {
                     for f in fslice {
-                        if let FixTo::Bind { import } = f.to
-                            && usize::try_from(import)
-                                .ok()
-                                .and_then(|i| direct_of_slice.get(i).copied().flatten())
-                                .is_none()
-                        {
-                            let kind = if f.at >= got_at && f.at < got_end { rel_glob_dat } else { rel_abs64 };
+                        if let FixTo::Bind { import } = f.to {
                             let idx = usize::try_from(import)
                                 .map_err(|_| ExportError::TooLarge { what: "a program import index", len: u64::from(import) })?;
+                            if direct_of_slice.get(idx).copied().flatten().is_some() {
+                                continue;
+                            }
+                            let kind = if f.at >= got_at && f.at < got_end { rel_glob_dat } else { rel_abs64 };
                             let Some(&row) = row_of_slice.get(idx) else {
                                 return Err(ExportError::TooLarge { what: "a program import index", len: u64::from(import) });
                             };

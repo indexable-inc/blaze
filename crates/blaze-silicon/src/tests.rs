@@ -223,9 +223,9 @@ fn pipeline_cache_stats_fields_and_equality() {
     assert!(warm.cache_hit);
     assert_eq!(cold.archive_bytes, warm.archive_bytes);
     assert!(warm.compile_elapsed_ns < cold.compile_elapsed_ns);
-    assert_ne!(cold, warm);
+    assert!(cold != warm);
     let copied = warm;
-    assert_eq!(copied, warm);
+    assert!(copied == warm);
 }
 
 #[test]
@@ -413,9 +413,9 @@ fn window_color_mode_and_frame_ring_len() {
     assert_eq!(crate::FRAME_RING_LEN, 3);
     assert_eq!(crate::WindowColorMode::SdrBgra8.raw_pixel_format(), 80);
     assert_eq!(crate::WindowColorMode::HdrRgba16FloatEdr.raw_pixel_format(), 115);
-    assert_ne!(crate::WindowColorMode::SdrBgra8, crate::WindowColorMode::HdrRgba16FloatEdr);
+    assert!(crate::WindowColorMode::SdrBgra8 != crate::WindowColorMode::HdrRgba16FloatEdr);
     let copied = crate::WindowColorMode::HdrRgba16FloatEdr;
-    assert_eq!(copied, crate::WindowColorMode::HdrRgba16FloatEdr);
+    assert!(copied == crate::WindowColorMode::HdrRgba16FloatEdr);
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -472,7 +472,8 @@ fn pipeline_cache_content_hash_determinism_and_input_sensitivity() {
             assert_ne!(
                 ver_hashes[i], ver_hashes[j],
                 "language versions {:?} and {:?} must hash distinctly",
-                versions[i], versions[j]
+                versions[i].raw_value(),
+                versions[j].raw_value()
             );
         }
     }
@@ -506,7 +507,7 @@ fn pipeline_cache_content_hash_determinism_and_input_sensitivity() {
     let cache = MetalPipelineCache::new("/tmp/blaze_agx_cache///", base_ver)
         .expect("valid cache directory");
     assert_eq!(cache.cache_dir(), "/tmp/blaze_agx_cache");
-    assert_eq!(cache.language_version(), base_ver);
+    assert!(cache.language_version() == base_ver);
 
     let archive = cache
         .archive_path(base_src, "trace/primary", base_dev)
@@ -525,11 +526,11 @@ fn pipeline_cache_content_hash_determinism_and_input_sensitivity() {
 
 #[test]
 fn graph_format_markers_and_readback_ring_slot_math() {
-    assert_eq!(Rgba32F::FORMAT, MetalTexFormat::Rgba32Float);
-    assert_eq!(Rgba16F::FORMAT, MetalTexFormat::Rgba16Float);
-    assert_eq!(Rgba8Unorm::FORMAT, MetalTexFormat::Rgba8Unorm);
-    assert_eq!(R32F::FORMAT, MetalTexFormat::R32Float);
-    assert_eq!(Rg16F::FORMAT, MetalTexFormat::Rg16Float);
+    assert!(Rgba32F::FORMAT == MetalTexFormat::Rgba32Float);
+    assert!(Rgba16F::FORMAT == MetalTexFormat::Rgba16Float);
+    assert!(Rgba8Unorm::FORMAT == MetalTexFormat::Rgba8Unorm);
+    assert!(R32F::FORMAT == MetalTexFormat::R32Float);
+    assert!(Rg16F::FORMAT == MetalTexFormat::Rg16Float);
 
     let empty_graph: PassGraph<'_, 4> = PassGraph::new();
     assert_eq!(empty_graph.len(), 0);
@@ -926,18 +927,18 @@ fn abi_driver_validate_plan_multi_pass_barriers_timeline_and_waves() {
         UnifiedExecConfig::DEFAULT,
     )
     .expect("valid multi-pass unified plan must pass sans-IO validation");
-    assert_eq!(
-        summary,
-        UnifiedPlanSummary {
-            dispatches: 2,
-            waves: 1,
-            barriers: 1,
-            timeline_signals: 1,
-            timeline_waits: 1,
-            max_timeline_token: 7,
-            unique_timeline_counters: 1,
-            encoders_needed: 2,
-        }
+    assert!(
+        summary
+            == UnifiedPlanSummary {
+                dispatches: 2,
+                waves: 1,
+                barriers: 1,
+                timeline_signals: 1,
+                timeline_waits: 1,
+                max_timeline_token: 7,
+                unique_timeline_counters: 1,
+                encoders_needed: 2,
+            }
     );
 }
 

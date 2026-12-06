@@ -26,6 +26,9 @@ const MAX_DEPTH: usize = 16;
 const MAX_STEPS: usize = 4096;
 /// Maximum depth when checking whether a type is uninhabited (Rule 18).
 const MAX_UNINHAB_DEPTH: usize = 8;
+/// Maximum total node evaluations per `is_uninhabited` query (prevents exponential blowup
+/// on wide/recursive ADTs, Rule 18).
+const MAX_UNINHAB_STEPS: usize = 256;
 
 /// One cell in a Maranget pattern matrix.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -159,27 +162,55 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
 
     /// Conservatively checks whether `ty` is proven uninhabited (`!`, 0-variant enum, or a
     /// tuple/struct with an uninhabited field — e.g. `Result<T, Infallible>`'s `Err` payload).
-    /// Uses an explicit iterative worklist (zero direct recursion per Rule 18).
+    /// Uses an explicit iterative worklist with cycle detection, memoization, and a hard step
+    /// budget (zero direct recursion, bounded time & memory per Rule 18).
     fn is_uninhabited(&mut self, root_ty: Ty, root_depth: usize) -> Result<bool, Stop> {
         enum UninhabStep<'a> {
-            /// True iff ANY remaining type is uninhabited.
-            Or { rest: Vec<Ty, Alloc<'a>>, depth: usize },
+            /// True iff ANY remaining type is uninhabited. When `owner` is `Some(t)` (Tuple/Struct),
+            /// `t` is popped from `active` and memoized when this frame completes; when `None` (one
+            /// variant's field list inside an `Enum`), the enclosing `And { owner }` manages `active`/`memo`.
+            Or { owner: Option<Ty>, rest: Vec<Ty, Alloc<'a>>, depth: usize },
             /// True iff EVERY remaining variant's field list has an uninhabited field.
-            And { rest: Vec<Vec<Ty, Alloc<'a>>, Alloc<'a>>, depth: usize },
+            And { owner: Ty, rest: Vec<Vec<Ty, Alloc<'a>>, Alloc<'a>>, depth: usize },
+        }
+        enum UninhabState {
+            Eval(Ty, usize),
+            Done(bool),
         }
 
         let mut steps: Vec<UninhabStep<'a>, Alloc<'a>> = Vec::new_in(self.alloc);
-        let mut cur: Option<(Ty, usize)> = Some((root_ty, root_depth));
+        let mut active: Vec<Ty, Alloc<'a>> = Vec::new_in(self.alloc);
+        let mut memo: Vec<(Ty, bool), Alloc<'a>> = Vec::new_in(self.alloc);
+        let mut state = UninhabState::Eval(root_ty, root_depth);
+        let mut eval_steps = 0usize;
+        let mut depth_truncated = false;
 
         loop {
-            let mut result: Option<bool> = None;
-            if let Some((ty, depth)) = cur.take() {
-                if depth >= MAX_UNINHAB_DEPTH {
-                    result = Some(false);
-                } else {
+            match state {
+                UninhabState::Eval(ty, depth) => {
+                    eval_steps += 1;
+                    if eval_steps > MAX_UNINHAB_STEPS {
+                        // Hard step budget hit: conservatively inhabited without further work.
+                        return Ok(false);
+                    }
+                    if depth >= MAX_UNINHAB_DEPTH {
+                        depth_truncated = true;
+                        state = UninhabState::Done(false);
+                        continue;
+                    }
                     let t = self.peel_refs_resolved(ty);
+                    if let Some(&(_, cached)) = memo.iter().find(|&&(k, _)| k == t) {
+                        state = UninhabState::Done(cached);
+                        continue;
+                    }
+                    if active.contains(&t) {
+                        // Recursive type cycle: conservatively treat as inhabited so we never
+                        // drop arms or loop indefinitely.
+                        state = UninhabState::Done(false);
+                        continue;
+                    }
                     match self.view(t) {
-                        TyView::Never => result = Some(true),
+                        TyView::Never => state = UninhabState::Done(true),
                         TyView::Tuple(elems) => {
                             let n = self.ty.list_len(elems);
                             let mut rest: Vec<Ty, Alloc<'a>> = Vec::new_in(self.alloc);
@@ -187,15 +218,18 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                                 rest.push(self.ty.list_get(elems, i));
                             }
                             if let Some(first) = rest.pop() {
-                                steps.push(UninhabStep::Or { rest, depth: depth + 1 });
-                                cur = Some((first, depth + 1));
+                                active.push(t);
+                                steps.push(UninhabStep::Or { owner: Some(t), rest, depth: depth + 1 });
+                                state = UninhabState::Eval(first, depth + 1);
                             } else {
-                                result = Some(false);
+                                memo.push((t, false));
+                                state = UninhabState::Done(false);
                             }
                         }
                         TyView::Adt(k, args) => {
                             let Some(adt) = self.reads.adt(k)? else {
-                                result = Some(false);
+                                memo.push((t, false));
+                                state = UninhabState::Done(false);
                                 continue;
                             };
                             let kind = adt.kind;
@@ -209,7 +243,13 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                             match kind {
                                 AdtKind::Enum => {
                                     if v_field_ranges.is_empty() {
-                                        result = Some(true);
+                                        memo.push((t, true));
+                                        state = UninhabState::Done(true);
+                                    } else if v_field_ranges.iter().any(|&(start, end)| start == end) {
+                                        // Any 0-field variant is immediately inhabited (e.g. `Option::None`),
+                                        // avoiding lowering fields of other variants.
+                                        memo.push((t, false));
+                                        state = UninhabState::Done(false);
                                     } else {
                                         let mut variants: Vec<Vec<Ty, Alloc<'a>>, Alloc<'a>> =
                                             Vec::with_capacity_in(v_field_ranges.len(), self.alloc);
@@ -233,18 +273,20 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                                             variants.push(f_tys);
                                         }
                                         if abort_unknown {
-                                            result = Some(false);
+                                            memo.push((t, false));
+                                            state = UninhabState::Done(false);
                                         } else if let Some(mut first_var) = variants.pop() {
-                                            steps.push(UninhabStep::And { rest: variants, depth: depth + 1 });
+                                            active.push(t);
+                                            steps.push(UninhabStep::And { owner: t, rest: variants, depth: depth + 1 });
                                             if let Some(first_f) = first_var.pop() {
-                                                steps.push(UninhabStep::Or { rest: first_var, depth: depth + 1 });
-                                                cur = Some((first_f, depth + 1));
+                                                steps.push(UninhabStep::Or { owner: None, rest: first_var, depth: depth + 1 });
+                                                state = UninhabState::Eval(first_f, depth + 1);
                                             } else {
-                                                // A 0-field variant is inhabited, so the enum is inhabited.
-                                                result = Some(false);
+                                                state = UninhabState::Done(false);
                                             }
                                         } else {
-                                            result = Some(true);
+                                            memo.push((t, true));
+                                            state = UninhabState::Done(true);
                                         }
                                     }
                                 }
@@ -264,56 +306,82 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                                             rest.push(ft);
                                         }
                                         if abort_unknown {
-                                            result = Some(false);
+                                            memo.push((t, false));
+                                            state = UninhabState::Done(false);
                                         } else if let Some(first) = rest.pop() {
-                                            steps.push(UninhabStep::Or { rest, depth: depth + 1 });
-                                            cur = Some((first, depth + 1));
+                                            active.push(t);
+                                            steps.push(UninhabStep::Or { owner: Some(t), rest, depth: depth + 1 });
+                                            state = UninhabState::Eval(first, depth + 1);
                                         } else {
-                                            result = Some(false);
+                                            memo.push((t, false));
+                                            state = UninhabState::Done(false);
                                         }
                                     } else {
-                                        result = Some(false);
+                                        memo.push((t, false));
+                                        state = UninhabState::Done(false);
                                     }
                                 }
-                                AdtKind::Union => result = Some(false),
+                                AdtKind::Union => {
+                                    memo.push((t, false));
+                                    state = UninhabState::Done(false);
+                                }
                             }
                         }
-                        _ => result = Some(false),
+                        _ => state = UninhabState::Done(false),
                     }
                 }
-            }
-
-            while let Some(val) = result {
-                match steps.pop() {
+                UninhabState::Done(val) => match steps.pop() {
                     None => return Ok(val),
-                    Some(UninhabStep::Or { mut rest, depth }) => {
+                    Some(UninhabStep::Or { owner, mut rest, depth }) => {
                         if val {
-                            result = Some(true);
+                            if let Some(o) = owner {
+                                if active.last() == Some(&o) {
+                                    active.pop();
+                                }
+                                memo.push((o, true));
+                            }
+                            state = UninhabState::Done(true);
                         } else if let Some(next_ty) = rest.pop() {
-                            steps.push(UninhabStep::Or { rest, depth });
-                            cur = Some((next_ty, depth));
-                            result = None;
+                            steps.push(UninhabStep::Or { owner, rest, depth });
+                            state = UninhabState::Eval(next_ty, depth);
                         } else {
-                            result = Some(false);
+                            if let Some(o) = owner {
+                                if active.last() == Some(&o) {
+                                    active.pop();
+                                }
+                                if !depth_truncated {
+                                    memo.push((o, false));
+                                }
+                            }
+                            state = UninhabState::Done(false);
                         }
                     }
-                    Some(UninhabStep::And { mut rest, depth }) => {
+                    Some(UninhabStep::And { owner, mut rest, depth }) => {
                         if !val {
-                            result = Some(false);
+                            if active.last() == Some(&owner) {
+                                active.pop();
+                            }
+                            if !depth_truncated {
+                                memo.push((owner, false));
+                            }
+                            state = UninhabState::Done(false);
                         } else if let Some(mut next_var) = rest.pop() {
-                            steps.push(UninhabStep::And { rest, depth });
+                            steps.push(UninhabStep::And { owner, rest, depth });
                             if let Some(first_f) = next_var.pop() {
-                                steps.push(UninhabStep::Or { rest: next_var, depth });
-                                cur = Some((first_f, depth));
-                                result = None;
+                                steps.push(UninhabStep::Or { owner: None, rest: next_var, depth });
+                                state = UninhabState::Eval(first_f, depth);
                             } else {
-                                result = Some(false);
+                                state = UninhabState::Done(false);
                             }
                         } else {
-                            result = Some(true);
+                            if active.last() == Some(&owner) {
+                                active.pop();
+                            }
+                            memo.push((owner, true));
+                            state = UninhabState::Done(true);
                         }
                     }
-                }
+                },
             }
         }
     }

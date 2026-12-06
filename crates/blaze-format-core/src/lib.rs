@@ -29,9 +29,8 @@
 //! `unsafe_code` declares, writes ([`Writer`]`<`[`Own`]`<A>>`, made by [`Writer::new`] with the
 //! allocator named, into `blaze_own::Vec<u8, A>`), persists ([`Persist`], [`to_bytes`]) and
 //! reads records. The `alloc` feature adds `alloc`'s `Vec<u8, A>` as a writer's buffer, still in
-//! a named allocator, for the crates not yet moved off it, and the two deprecated items on the
-//! global heap that callers not yet ported use (`Writer::on_the_global_heap_until_ported`,
-//! `Aligned`).
+//! a named allocator, for the crates not yet moved off it, and the deprecated item on the
+//! global heap that callers not yet ported use (`Aligned`).
 //!
 //! The core is sans-IO: it reaches no clock, environment or IO. `#![blaze::sans_io]` is on each
 //! module, not the root, for the reason the root's comment gives; `declared.rs` and
@@ -57,7 +56,7 @@
 // defines no exported macro (as blaze-sim does).
 #![deny(blaze::sans_io_core)]
 
-// Only `alloc`'s `Vec<u8, A>` as a writer's buffer and the two deprecated global-heap items.
+// Only `alloc`'s `Vec<u8, A>` as a writer's buffer and the deprecated global-heap `Aligned`.
 #[cfg(feature = "alloc")]
 extern crate alloc;
 // Tests use std's collections and printing; the crate itself never sees `std`.

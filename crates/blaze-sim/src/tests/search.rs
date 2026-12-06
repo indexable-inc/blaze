@@ -68,12 +68,12 @@ fn least_unsorted(m: usize) -> Vec<u64> {
 }
 
 /// The values a verdict's least tape holds, trailing zeros cut, or why there is none.
-fn least_of(verdict: &Verdict) -> Result<Vec<u64>, String> {
+fn least_of(verdict: &Verdict) -> Result<blaze_own::Vec<u64, crate::Root>, String> {
     let Verdict::Failed(failed) = verdict else {
         return Err(format!("the search did not end `Failed`: {verdict:?}"));
     };
-    let mut values = Vec::new();
-    failed.least.values_into(&mut values);
+    let mut values = blaze_own::Vec::new_in(crate::Root::default());
+    failed.least.values_in(&mut values);
     Ok(values)
 }
 
@@ -183,7 +183,7 @@ fn replays_exactly(plant: Plant, t: u64) -> Result<(), String> {
         return Err(format!("the search did not end `Failed`: {found:?}"));
     };
     let values = least_of(&found)?;
-    let config = Config::DEFAULT.given(Given { seed: None, seeds: None, tape: Some(values) });
+    let config = Config::DEFAULT.given(Given { seed: None, seeds: None, tape: Some(values.to_vec()) });
     let replay = search(config, |inner| at_least(inner, t));
     let Verdict::Failed(again) = &replay else {
         return Err(format!("the least tape, given back, did not fail: {replay:?}"));
@@ -329,7 +329,7 @@ fn a_given_seed_runs_alone_and_is_shrunk() {
     assert_eq!(phases.last(), Some(&Phase::Final));
     let Verdict::Failed(failed) = &verdict else { panic!("{verdict:?}") };
     assert_eq!((failed.seed, failed.case, failed.cases), (Some(7), 1, 1));
-    assert_eq!(least_of(&verdict).unwrap(), vec![1]);
+    assert_eq!(least_of(&verdict).unwrap(), [1]);
 }
 
 #[test]
@@ -339,7 +339,7 @@ fn a_given_tape_runs_alone_with_no_shrinking() {
     assert_eq!(phases, vec![Phase::Given]);
     let Verdict::Failed(failed) = &verdict else { panic!("{verdict:?}") };
     assert_eq!((failed.seed, failed.case, failed.cases, failed.shrink_runs), (None, 1, 1, 0));
-    assert_eq!(least_of(&verdict).unwrap(), vec![0, 5]);
+    assert_eq!(least_of(&verdict).unwrap(), [0, 5]);
 }
 
 #[test]

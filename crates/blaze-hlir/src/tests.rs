@@ -15,27 +15,108 @@ use blaze_own::testing::{Counting, TestHeap};
 use blaze_own::{BrandedAlloc, DropWith, with_brand};
 
 use crate::cir_bridge::{
-    CirElemOp, CirGraphSource, CirMonoidOp, CirNodeDesc, CirNumericPolicy, CirOpDesc, CirScalarTy,
-    CirShape, lower_cir_to_hlir,
+    CirBridgeError, CirElemOp, CirGraphSource, CirMonoidOp, CirNodeDesc, CirNumericPolicy,
+    CirOpDesc, CirScalarTy, CirShape, lower_cir_to_hlir,
 };
 use crate::fuse::{
-    MemLevel, TargetMemHierarchy, TileEdge, TileTrafficPlan, fuse_module, fuse_module_for_target,
-    propagate_tile_sizes, score_fusion_traffic, select_best_mem_level, set_connect,
+    FuseError, MemLevel, TargetMemHierarchy, TileEdge, TileTrafficPlan, fuse_module,
+    fuse_module_for_target, propagate_tile_sizes, score_fusion_traffic, select_best_mem_level,
+    set_connect,
 };
 use crate::ir::{
     AddrSpace, BinaryOp, EffectMask, EventId, EventOp, GpuBuiltinKind, HlirModule, HlirTy,
     MonoidOp, NodeId, NodeKind, NumericPolicy, ProcKind, RegionKind, ScalarTy, SwitchArm, UnaryOp,
     Uniformity,
 };
-use crate::lower_gpu::{GpuAbiMode, GpuEmitOpts, emit_msl, emit_wgsl};
-use crate::lower_lir::lower_func_to_lir;
+use crate::lower_gpu::{GpuAbiMode, GpuEmitOpts, LowerGpuError, emit_msl, emit_wgsl};
+use crate::lower_lir::{LowerLirError, lower_func_to_lir};
 use crate::lower_ptx::{PtxEmitOpts, PtxTarget, emit_ptx};
 use crate::lower_spirv::{
-    SPIRV_MAGIC, SPIRV_VERSION_1_6, SpirvValidationError, emit_spirv, validate_spirv,
+    SPIRV_MAGIC, SPIRV_VERSION_1_6, SpirvStats, SpirvValidationError, emit_spirv, validate_spirv,
 };
 use crate::verify::{
-    DEFAULT_GPU_LOOP_FUEL, GpuSafetyPolicy, HlirVerifyError, verify_module, verify_safe_gpu_hlir,
+    DEFAULT_GPU_LOOP_FUEL, GpuSafetyPolicy, HlirVerifyError, VerifiedHlir, VerifiedSafeGpuHlir,
+    verify_module, verify_safe_gpu_hlir,
 };
+
+impl core::fmt::Debug for CirBridgeError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str(self.describe())
+    }
+}
+
+impl core::fmt::Debug for FuseError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str(self.describe())
+    }
+}
+
+impl core::fmt::Debug for HlirVerifyError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str(self.describe())
+    }
+}
+
+impl core::fmt::Debug for LowerGpuError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str(self.describe())
+    }
+}
+
+impl core::fmt::Debug for LowerLirError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str(self.describe())
+    }
+}
+
+impl core::fmt::Debug for SpirvValidationError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str(self.describe())
+    }
+}
+
+impl core::fmt::Debug for MemLevel {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match *self {
+            Self::Register => f.write_str("Register"),
+            Self::Tmem => f.write_str("Tmem"),
+            Self::Smem => f.write_str("Smem"),
+            Self::Hbm => f.write_str("Hbm"),
+        }
+    }
+}
+
+impl core::fmt::Debug for NodeKind {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str("NodeKind")
+    }
+}
+
+impl core::fmt::Debug for SpirvStats {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        write!(
+            f,
+            "SpirvStats {{ words: {}, fns: {}, blocks: {}, sel: {}, loop: {} }}",
+            self.word_count,
+            self.function_count,
+            self.block_count,
+            self.selection_merges,
+            self.loop_merges
+        )
+    }
+}
+
+impl core::fmt::Debug for VerifiedHlir {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        write!(f, "VerifiedHlir({} fns, {} nodes)", self.func_count(), self.node_count())
+    }
+}
+
+impl core::fmt::Debug for VerifiedSafeGpuHlir {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        write!(f, "VerifiedSafeGpuHlir(fn={})", self.func_idx())
+    }
+}
 
 /// Builds a 3-stage RVSDG pipeline:
 /// `Source(in_buf, len=6, f32) -> Map(x * 2.0) -> Filter(x > 5.0) -> Reduce(Add, 0.0)`

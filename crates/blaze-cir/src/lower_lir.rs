@@ -7,7 +7,7 @@ use core::fmt;
 use blaze_hw_probe::SynthesizedSchedule;
 use blaze_lir::builder::{BuildError, Builder, Full, MemAttrs, Param, Variadic};
 use blaze_lir::flags::{Flags, IntCond};
-use blaze_lir::func::{BlockKind, Conv, Func, SlotKind, Value};
+use blaze_lir::func::{Block, BlockKind, Conv, Func, SlotKind, Value};
 use blaze_lir::numeric::{
     FloatContractViolation, NumericContractMask, NumericPassStats, apply_numeric_contract,
     verify_float_contract,
@@ -1290,7 +1290,7 @@ fn emit_stencil2d<A: Allocator + Clone>(
 /// Lowers a Finch [`LoopletProgram`] (supporting all 8 primitives: `Lookup`, `Run`, `Spike`,
 /// `Switch`, `Thunk`, `Sequence`, `Stepper`, `Jumper`, plus sparse two-pointer co-iteration
 /// intersection) into a structurally valid, contract-verified CPU [`blaze_lir::Func`].
-pub fn lower_looplet_program_to_lir<A: Allocator + Clone>(
+pub fn lower_looplet_program_to_lir<A: Allocator + Copy>(
     program: &LoopletProgram<'_>,
     policy: NumericPolicy,
     alloc: A,
@@ -1300,11 +1300,14 @@ pub fn lower_looplet_program_to_lir<A: Allocator + Clone>(
     if nodes.len() > MAX_LOWER_NODES {
         return Err(LirLowerError::CapacityExceeded { kind: "Looplet nodes", max: MAX_LOWER_NODES });
     }
+    let nodes_len_u32 = u32::try_from(nodes.len()).map_err(|_| {
+        LirLowerError::CapacityExceeded { kind: "Looplet nodes", max: MAX_LOWER_NODES }
+    })?;
     if root.index() >= nodes.len() {
         return Err(LirLowerError::InvalidGraph(CirError::InvalidNodeRef {
             consumer: None,
             target: NodeId(root.0),
-            node_count: nodes.len() as u32,
+            node_count: nodes_len_u32,
         }));
     }
 
@@ -1315,20 +1318,25 @@ pub fn lower_looplet_program_to_lir<A: Allocator + Clone>(
     }
 
     let mut params = [Param::of(Ty::PTR); MAX_LIR_PARAMS];
-    for p in &mut params[..param_count] {
-        *p = Param::of(Ty::PTR);
+    if let Some(param_slice) = params.get_mut(..param_count) {
+        for p in param_slice {
+            *p = Param::of(Ty::PTR);
+        }
     }
 
-    let mut b = Builder::<A, Full>::new_in(64, alloc.clone());
-    let sig = b.sig(Conv::C, Variadic::No, &params[..param_count], &[]);
+    let mut b = Builder::<A, Full>::new_in(64, alloc);
+    let sig_params = params.get(..param_count).unwrap_or(&[]);
+    let sig = b.sig(Conv::C, Variadic::No, sig_params, &[]);
     b.set_signature(sig);
 
     let entry = b.create_block(BlockKind::Normal);
     b.begin(entry);
 
     let mut input_ptrs = [Value(0); MAX_LIR_PARAMS];
-    for ptr in &mut input_ptrs[..input_slot_count] {
-        *ptr = b.param(Ty::PTR);
+    if let Some(in_slice) = input_ptrs.get_mut(..input_slot_count) {
+        for ptr in in_slice {
+            *ptr = b.param(Ty::PTR);
+        }
     }
     let out_ptr = b.param(Ty::PTR);
 
@@ -1346,21 +1354,27 @@ pub fn lower_looplet_program_to_lir<A: Allocator + Clone>(
     let mut temp_ptrs = [Value(0); MAX_LOWER_NODES];
     let mut has_temp = [false; MAX_LOWER_NODES];
     for (idx, node) in nodes.iter().enumerate() {
+        let idx_u32 = u32::try_from(idx).map_err(|_| {
+            LirLowerError::CapacityExceeded { kind: "Looplet nodes", max: MAX_LOWER_NODES }
+        })?;
         if let LoopletKind::Thunk { expr_op, lhs, rhs } = node.kind
             && !is_sparse_coiter_pair(nodes, expr_op, lhs, rhs)
         {
             for child_opt in [Some(lhs), rhs] {
                 if let Some(cid) = child_opt
-                    && cid.index() < nodes.len()
-                    && !has_temp[cid.index()]
+                    && let Some(cnode) = nodes.get(cid.index())
+                    && let Some(flag) = has_temp.get_mut(cid.index())
+                    && !*flag
                 {
-                    let len = u64::from(nodes[cid.index()].hi.max(node.hi).max(1));
+                    let len = u64::from(cnode.hi.max(node.hi).max(1));
                     let bytes = len.saturating_mul(4);
                     let size_u32 = u32::try_from(bytes)
-                        .map_err(|_| LirLowerError::BufferSizeOverflow { node: NodeId(idx as u32) })?;
+                        .map_err(|_| LirLowerError::BufferSizeOverflow { node: NodeId(idx_u32) })?;
                     let slot = b.slot(size_u32, 2, SlotKind::Temp);
-                    temp_ptrs[cid.index()] = b.slot_addr(slot);
-                    has_temp[cid.index()] = true;
+                    if let Some(tp) = temp_ptrs.get_mut(cid.index()) {
+                        *tp = b.slot_addr(slot);
+                    }
+                    *flag = true;
                 }
             }
         }
@@ -1368,12 +1382,12 @@ pub fn lower_looplet_program_to_lir<A: Allocator + Clone>(
 
     let ctx = LoopletLowerCtx {
         nodes,
-        input_ptrs: &input_ptrs[..input_slot_count],
-        temp_ptrs: &temp_ptrs[..nodes.len()],
+        input_ptrs: input_ptrs.get(..input_slot_count).unwrap_or(&[]),
+        temp_ptrs: temp_ptrs.get(..nodes.len()).unwrap_or(&[]),
         contract_fma: policy.contract_fma,
         consts: &consts,
     };
-    emit_looplet_node(&mut b, &ctx, root, out_ptr, 0);
+    emit_looplet_iter(&mut b, &ctx, root, out_ptr, alloc);
 
     b.ret(&[]);
     let mut func = b.finish().map_err(LirLowerError::Build)?;
@@ -1420,7 +1434,7 @@ fn is_sparse_coiter_pair(
 }
 
 #[inline]
-fn emit_load_u32_as_i64<A: Allocator + Clone>(
+fn emit_load_u32_as_i64<A: Allocator + Copy>(
     b: &mut Builder<A, Full>,
     base_ptr: Value,
     elem_idx: Value,
@@ -1431,195 +1445,286 @@ fn emit_load_u32_as_i64<A: Allocator + Clone>(
     b.convert(Op::Zext, Flags::NONE, Ty::I64, raw)
 }
 
-fn emit_looplet_node<A: Allocator + Clone>(
+fn emit_looplet_iter<A: Allocator + Copy>(
     b: &mut Builder<A, Full>,
     ctx: &LoopletLowerCtx<'_>,
-    id: LoopletId,
-    dst_ptr: Value,
-    depth: usize,
+    root: LoopletId,
+    root_dst: Value,
+    alloc: A,
 ) {
-    if depth >= 64 {
-        return;
+    enum EmitWork {
+        Visit {
+            id: LoopletId,
+            dst_ptr: Value,
+            depth: usize,
+        },
+        SpikeTail {
+            last_coord: u32,
+            tail_bits: u32,
+            dst_ptr: Value,
+        },
+        SwitchToElse {
+            else_blk: Block,
+            merge_blk: Block,
+        },
+        FinishSwitch {
+            merge_blk: Block,
+        },
+        FinishThunk {
+            lo: u32,
+            hi: u32,
+            expr_op: ElemOp,
+            lhs_tmp: Value,
+            rhs_tmp: Value,
+            dst_ptr: Value,
+        },
     }
-    let Some(&node) = ctx.nodes.get(id.index()) else {
-        return;
-    };
-    if node.lo >= node.hi {
-        return;
-    }
+
     let c = ctx.consts;
+    let mut stack = blaze_own::Vec::new_in(alloc);
+    stack.push(EmitWork::Visit { id: root, dst_ptr: root_dst, depth: 0 });
 
-    match node.kind {
-        LoopletKind::Run { value_bits } => {
-            let c_lo = b.iconst(Ty::I64, u128::from(node.lo));
-            let c_hi = b.iconst(Ty::I64, u128::from(node.hi));
-            let c_val = b.fconst(Ty::F32, u128::from(value_bits));
-
-            let hdr = b.create_block(BlockKind::Normal);
-            let body = b.create_block(BlockKind::Normal);
-            let done = b.create_block(BlockKind::Normal);
-
-            b.jump((hdr, &[c_lo]));
-            b.begin(hdr);
-            let i = b.param(Ty::I64);
-            let cond = b.icmp(IntCond::Ult, i, c_hi);
-            b.br(Flags::NONE, cond, (body, &[]), (done, &[]));
-
-            b.begin(body);
-            emit_store_at(b, c_val, dst_ptr, i, c);
-            let next = b.binary(Op::Add, Flags::NONE, i, c.i_one);
-            b.jump((hdr, &[next]));
-
-            b.begin(done);
-        }
-
-        LoopletKind::Lookup { buf_slot, stride, offset } => {
-            let src_ptr = ctx.input_ptrs[usize::from(buf_slot)];
-            let c_lo = b.iconst(Ty::I64, u128::from(node.lo));
-            let c_hi = b.iconst(Ty::I64, u128::from(node.hi));
-            let c_stride = b.iconst(Ty::I64, u128::from(stride));
-            let c_off = b.iconst(Ty::I64, u128::from(offset));
-
-            let hdr = b.create_block(BlockKind::Normal);
-            let body = b.create_block(BlockKind::Normal);
-            let done = b.create_block(BlockKind::Normal);
-
-            b.jump((hdr, &[c_lo]));
-            b.begin(hdr);
-            let i = b.param(Ty::I64);
-            let cond = b.icmp(IntCond::Ult, i, c_hi);
-            b.br(Flags::NONE, cond, (body, &[]), (done, &[]));
-
-            b.begin(body);
-            let scaled = b.binary(Op::Mul, Flags::NONE, i, c_stride);
-            let src_idx = b.binary(Op::Add, Flags::NONE, c_off, scaled);
-            let val = emit_load_at(b, src_ptr, src_idx, c);
-            emit_store_at(b, val, dst_ptr, i, c);
-            let next = b.binary(Op::Add, Flags::NONE, i, c.i_one);
-            b.jump((hdr, &[next]));
-
-            b.begin(done);
-        }
-
-        LoopletKind::Spike { body, tail_bits } => {
-            if node.hi > node.lo.saturating_add(1) {
-                emit_looplet_node(b, ctx, body, dst_ptr, depth + 1);
+    while let Some(step) = stack.pop() {
+        match step {
+            EmitWork::SpikeTail { last_coord, tail_bits, dst_ptr } => {
+                let c_tail_idx = b.iconst(Ty::I64, u128::from(last_coord));
+                let c_tail_val = b.fconst(Ty::F32, u128::from(tail_bits));
+                emit_store_at(b, c_tail_val, dst_ptr, c_tail_idx, c);
             }
-            let c_tail_idx = b.iconst(Ty::I64, u128::from(node.hi - 1));
-            let c_tail_val = b.fconst(Ty::F32, u128::from(tail_bits));
-            emit_store_at(b, c_tail_val, dst_ptr, c_tail_idx, c);
-        }
-
-        LoopletKind::Sequence { first, second, .. } => {
-            emit_looplet_node(b, ctx, first, dst_ptr, depth + 1);
-            emit_looplet_node(b, ctx, second, dst_ptr, depth + 1);
-        }
-
-        LoopletKind::Switch { cond_slot, threshold, then_branch, else_branch } => {
-            let cond_ptr = ctx.input_ptrs[usize::from(cond_slot)];
-            let cond_val = emit_load_u32_as_i64(b, cond_ptr, c.i_zero, c);
-            let c_thresh = b.iconst(Ty::I64, u128::from(threshold));
-            let pred = b.icmp(IntCond::Ult, cond_val, c_thresh);
-
-            let then_blk = b.create_block(BlockKind::Normal);
-            let else_blk = b.create_block(BlockKind::Normal);
-            let merge_blk = b.create_block(BlockKind::Normal);
-
-            b.br(Flags::NONE, pred, (then_blk, &[]), (else_blk, &[]));
-
-            b.begin(then_blk);
-            emit_looplet_node(b, ctx, then_branch, dst_ptr, depth + 1);
-            b.jump((merge_blk, &[]));
-
-            b.begin(else_blk);
-            emit_looplet_node(b, ctx, else_branch, dst_ptr, depth + 1);
-            b.jump((merge_blk, &[]));
-
-            b.begin(merge_blk);
-        }
-
-        LoopletKind::Stepper { idx_slot, val_slot, pos, nnz, .. } => {
-            emit_looplet_sparse_scan(
-                b,
-                ctx.input_ptrs[usize::from(idx_slot)],
-                ctx.input_ptrs[usize::from(val_slot)],
-                dst_ptr,
-                node.lo,
-                node.hi,
-                pos,
-                nnz,
-                1,
-                c,
-            );
-        }
-
-        LoopletKind::Jumper { idx_slot, val_slot, pos, nnz, stride_hint } => {
-            emit_looplet_sparse_scan(
-                b,
-                ctx.input_ptrs[usize::from(idx_slot)],
-                ctx.input_ptrs[usize::from(val_slot)],
-                dst_ptr,
-                node.lo,
-                node.hi,
-                pos,
-                nnz,
-                stride_hint.max(1),
-                c,
-            );
-        }
-
-        LoopletKind::Thunk { expr_op, lhs, rhs } => {
-            if is_sparse_coiter_pair(ctx.nodes, expr_op, lhs, rhs)
-                && let Some(rhs_id) = rhs
-            {
-                emit_looplet_sparse_coiter_mul(b, ctx, lhs, rhs_id, dst_ptr, node.lo, node.hi);
-                return;
+            EmitWork::SwitchToElse { else_blk, merge_blk } => {
+                b.jump((merge_blk, &[]));
+                b.begin(else_blk);
             }
-            let lhs_tmp = ctx.temp_ptrs[lhs.index()];
-            emit_looplet_node(b, ctx, lhs, lhs_tmp, depth + 1);
-            let rhs_tmp = match rhs {
-                Some(r) => {
-                    let rp = ctx.temp_ptrs[r.index()];
-                    emit_looplet_node(b, ctx, r, rp, depth + 1);
-                    rp
+            EmitWork::FinishSwitch { merge_blk } => {
+                b.jump((merge_blk, &[]));
+                b.begin(merge_blk);
+            }
+            EmitWork::FinishThunk { lo, hi, expr_op, lhs_tmp, rhs_tmp, dst_ptr } => {
+                let c_lo = b.iconst(Ty::I64, u128::from(lo));
+                let c_hi = b.iconst(Ty::I64, u128::from(hi));
+                let hdr = b.create_block(BlockKind::Normal);
+                let body = b.create_block(BlockKind::Normal);
+                let done = b.create_block(BlockKind::Normal);
+
+                b.jump((hdr, &[c_lo]));
+                b.begin(hdr);
+                let i = b.param(Ty::I64);
+                let cond = b.icmp(IntCond::Ult, i, c_hi);
+                b.br(Flags::NONE, cond, (body, &[]), (done, &[]));
+
+                b.begin(body);
+                let va = emit_load_at(b, lhs_tmp, i, c);
+                let res = emit_elem_op(
+                    b,
+                    va,
+                    Some((rhs_tmp, i)),
+                    expr_op,
+                    Some(c_hi),
+                    ctx.contract_fma,
+                    c,
+                );
+                emit_store_at(b, res, dst_ptr, i, c);
+                let next = b.binary(Op::Add, Flags::NONE, i, c.i_one);
+                b.jump((hdr, &[next]));
+
+                b.begin(done);
+            }
+            EmitWork::Visit { id, dst_ptr, depth } => {
+                if depth >= 64 {
+                    continue;
                 }
-                None => lhs_tmp,
-            };
+                let Some(&node) = ctx.nodes.get(id.index()) else {
+                    continue;
+                };
+                if node.lo >= node.hi {
+                    continue;
+                }
 
-            let c_lo = b.iconst(Ty::I64, u128::from(node.lo));
-            let c_hi = b.iconst(Ty::I64, u128::from(node.hi));
-            let hdr = b.create_block(BlockKind::Normal);
-            let body = b.create_block(BlockKind::Normal);
-            let done = b.create_block(BlockKind::Normal);
+                match node.kind {
+                    LoopletKind::Run { value_bits } => {
+                        let c_lo = b.iconst(Ty::I64, u128::from(node.lo));
+                        let c_hi = b.iconst(Ty::I64, u128::from(node.hi));
+                        let c_val = b.fconst(Ty::F32, u128::from(value_bits));
 
-            b.jump((hdr, &[c_lo]));
-            b.begin(hdr);
-            let i = b.param(Ty::I64);
-            let cond = b.icmp(IntCond::Ult, i, c_hi);
-            b.br(Flags::NONE, cond, (body, &[]), (done, &[]));
+                        let hdr = b.create_block(BlockKind::Normal);
+                        let body = b.create_block(BlockKind::Normal);
+                        let done = b.create_block(BlockKind::Normal);
 
-            b.begin(body);
-            let va = emit_load_at(b, lhs_tmp, i, c);
-            let res = emit_elem_op(
-                b,
-                va,
-                Some((rhs_tmp, i)),
-                expr_op,
-                Some(c_hi),
-                ctx.contract_fma,
-                c,
-            );
-            emit_store_at(b, res, dst_ptr, i, c);
-            let next = b.binary(Op::Add, Flags::NONE, i, c.i_one);
-            b.jump((hdr, &[next]));
+                        b.jump((hdr, &[c_lo]));
+                        b.begin(hdr);
+                        let i = b.param(Ty::I64);
+                        let cond = b.icmp(IntCond::Ult, i, c_hi);
+                        b.br(Flags::NONE, cond, (body, &[]), (done, &[]));
 
-            b.begin(done);
+                        b.begin(body);
+                        emit_store_at(b, c_val, dst_ptr, i, c);
+                        let next = b.binary(Op::Add, Flags::NONE, i, c.i_one);
+                        b.jump((hdr, &[next]));
+
+                        b.begin(done);
+                    }
+
+                    LoopletKind::Lookup { buf_slot, stride, offset } => {
+                        let Some(&src_ptr) = ctx.input_ptrs.get(usize::from(buf_slot)) else {
+                            continue;
+                        };
+                        let c_lo = b.iconst(Ty::I64, u128::from(node.lo));
+                        let c_hi = b.iconst(Ty::I64, u128::from(node.hi));
+                        let c_stride = b.iconst(Ty::I64, u128::from(stride));
+                        let c_off = b.iconst(Ty::I64, u128::from(offset));
+
+                        let hdr = b.create_block(BlockKind::Normal);
+                        let body = b.create_block(BlockKind::Normal);
+                        let done = b.create_block(BlockKind::Normal);
+
+                        b.jump((hdr, &[c_lo]));
+                        b.begin(hdr);
+                        let i = b.param(Ty::I64);
+                        let cond = b.icmp(IntCond::Ult, i, c_hi);
+                        b.br(Flags::NONE, cond, (body, &[]), (done, &[]));
+
+                        b.begin(body);
+                        let scaled = b.binary(Op::Mul, Flags::NONE, i, c_stride);
+                        let src_idx = b.binary(Op::Add, Flags::NONE, c_off, scaled);
+                        let val = emit_load_at(b, src_ptr, src_idx, c);
+                        emit_store_at(b, val, dst_ptr, i, c);
+                        let next = b.binary(Op::Add, Flags::NONE, i, c.i_one);
+                        b.jump((hdr, &[next]));
+
+                        b.begin(done);
+                    }
+
+                    LoopletKind::Spike { body, tail_bits } => {
+                        stack.push(EmitWork::SpikeTail {
+                            last_coord: node.hi - 1,
+                            tail_bits,
+                            dst_ptr,
+                        });
+                        if node.hi > node.lo.saturating_add(1) {
+                            stack.push(EmitWork::Visit {
+                                id: body,
+                                dst_ptr,
+                                depth: depth + 1,
+                            });
+                        }
+                    }
+
+                    LoopletKind::Sequence { first, second, .. } => {
+                        stack.push(EmitWork::Visit { id: second, dst_ptr, depth: depth + 1 });
+                        stack.push(EmitWork::Visit { id: first, dst_ptr, depth: depth + 1 });
+                    }
+
+                    LoopletKind::Switch { cond_slot, threshold, then_branch, else_branch } => {
+                        let Some(&cond_ptr) = ctx.input_ptrs.get(usize::from(cond_slot)) else {
+                            continue;
+                        };
+                        let cond_val = emit_load_u32_as_i64(b, cond_ptr, c.i_zero, c);
+                        let c_thresh = b.iconst(Ty::I64, u128::from(threshold));
+                        let pred = b.icmp(IntCond::Ult, cond_val, c_thresh);
+
+                        let then_blk = b.create_block(BlockKind::Normal);
+                        let else_blk = b.create_block(BlockKind::Normal);
+                        let merge_blk = b.create_block(BlockKind::Normal);
+
+                        b.br(Flags::NONE, pred, (then_blk, &[]), (else_blk, &[]));
+                        b.begin(then_blk);
+
+                        stack.push(EmitWork::FinishSwitch { merge_blk });
+                        stack.push(EmitWork::Visit {
+                            id: else_branch,
+                            dst_ptr,
+                            depth: depth + 1,
+                        });
+                        stack.push(EmitWork::SwitchToElse { else_blk, merge_blk });
+                        stack.push(EmitWork::Visit {
+                            id: then_branch,
+                            dst_ptr,
+                            depth: depth + 1,
+                        });
+                    }
+
+                    LoopletKind::Stepper { idx_slot, val_slot, pos, nnz, .. } => {
+                        let (Some(&idx_ptr), Some(&val_ptr)) = (
+                            ctx.input_ptrs.get(usize::from(idx_slot)),
+                            ctx.input_ptrs.get(usize::from(val_slot)),
+                        ) else {
+                            continue;
+                        };
+                        emit_looplet_sparse_scan(
+                            b, idx_ptr, val_ptr, dst_ptr, node.lo, node.hi, pos, nnz, 1, c,
+                        );
+                    }
+
+                    LoopletKind::Jumper { idx_slot, val_slot, pos, nnz, stride_hint } => {
+                        let (Some(&idx_ptr), Some(&val_ptr)) = (
+                            ctx.input_ptrs.get(usize::from(idx_slot)),
+                            ctx.input_ptrs.get(usize::from(val_slot)),
+                        ) else {
+                            continue;
+                        };
+                        emit_looplet_sparse_scan(
+                            b,
+                            idx_ptr,
+                            val_ptr,
+                            dst_ptr,
+                            node.lo,
+                            node.hi,
+                            pos,
+                            nnz,
+                            stride_hint.max(1),
+                            c,
+                        );
+                    }
+
+                    LoopletKind::Thunk { expr_op, lhs, rhs } => {
+                        if is_sparse_coiter_pair(ctx.nodes, expr_op, lhs, rhs)
+                            && let Some(rhs_id) = rhs
+                        {
+                            emit_looplet_sparse_coiter_mul(
+                                b, ctx, lhs, rhs_id, dst_ptr, node.lo, node.hi,
+                            );
+                            continue;
+                        }
+                        let Some(&lhs_tmp) = ctx.temp_ptrs.get(lhs.index()) else {
+                            continue;
+                        };
+                        let rhs_tmp = match rhs {
+                            Some(r) => match ctx.temp_ptrs.get(r.index()) {
+                                Some(&rp) => rp,
+                                None => continue,
+                            },
+                            None => lhs_tmp,
+                        };
+
+                        stack.push(EmitWork::FinishThunk {
+                            lo: node.lo,
+                            hi: node.hi,
+                            expr_op,
+                            lhs_tmp,
+                            rhs_tmp,
+                            dst_ptr,
+                        });
+                        if let Some(r) = rhs {
+                            stack.push(EmitWork::Visit {
+                                id: r,
+                                dst_ptr: rhs_tmp,
+                                depth: depth + 1,
+                            });
+                        }
+                        stack.push(EmitWork::Visit {
+                            id: lhs,
+                            dst_ptr: lhs_tmp,
+                            depth: depth + 1,
+                        });
+                    }
+                }
+            }
         }
     }
 }
 
 #[allow(clippy::too_many_arguments)]
-fn emit_looplet_sparse_scan<A: Allocator + Clone>(
+fn emit_looplet_sparse_scan<A: Allocator + Copy>(
     b: &mut Builder<A, Full>,
     idx_ptr: Value,
     val_ptr: Value,
@@ -1692,7 +1797,7 @@ fn emit_looplet_sparse_scan<A: Allocator + Clone>(
 /// Emits a two-pointer sparse co-iteration intersection loop (`Stepper` x `Jumper`) in verified
 /// SSA LIR: only multiplies and stores at matching sorted coordinates `coord_a == coord_b` within
 /// `[lo, hi)`.
-fn emit_looplet_sparse_coiter_mul<A: Allocator + Clone>(
+fn emit_looplet_sparse_coiter_mul<A: Allocator + Copy>(
     b: &mut Builder<A, Full>,
     ctx: &LoopletLowerCtx<'_>,
     lhs_id: LoopletId,
@@ -1702,21 +1807,31 @@ fn emit_looplet_sparse_coiter_mul<A: Allocator + Clone>(
     hi: u32,
 ) {
     let c = ctx.consts;
-    let (a_idx_slot, a_val_slot, a_pos, a_nnz) = match ctx.nodes[lhs_id.index()].kind {
+    let Some(lhs_node) = ctx.nodes.get(lhs_id.index()) else {
+        return;
+    };
+    let Some(rhs_node) = ctx.nodes.get(rhs_id.index()) else {
+        return;
+    };
+    let (a_idx_slot, a_val_slot, a_pos, a_nnz) = match lhs_node.kind {
         LoopletKind::Stepper { idx_slot, val_slot, pos, nnz, .. }
         | LoopletKind::Jumper { idx_slot, val_slot, pos, nnz, .. } => (idx_slot, val_slot, pos, nnz),
         _ => return,
     };
-    let (b_idx_slot, b_val_slot, b_pos, b_nnz) = match ctx.nodes[rhs_id.index()].kind {
+    let (b_idx_slot, b_val_slot, b_pos, b_nnz) = match rhs_node.kind {
         LoopletKind::Stepper { idx_slot, val_slot, pos, nnz, .. }
         | LoopletKind::Jumper { idx_slot, val_slot, pos, nnz, .. } => (idx_slot, val_slot, pos, nnz),
         _ => return,
     };
 
-    let a_idx_ptr = ctx.input_ptrs[usize::from(a_idx_slot)];
-    let a_val_ptr = ctx.input_ptrs[usize::from(a_val_slot)];
-    let b_idx_ptr = ctx.input_ptrs[usize::from(b_idx_slot)];
-    let b_val_ptr = ctx.input_ptrs[usize::from(b_val_slot)];
+    let (Some(&a_idx_ptr), Some(&a_val_ptr), Some(&b_idx_ptr), Some(&b_val_ptr)) = (
+        ctx.input_ptrs.get(usize::from(a_idx_slot)),
+        ctx.input_ptrs.get(usize::from(a_val_slot)),
+        ctx.input_ptrs.get(usize::from(b_idx_slot)),
+        ctx.input_ptrs.get(usize::from(b_val_slot)),
+    ) else {
+        return;
+    };
 
     let c_pa0 = b.iconst(Ty::I64, u128::from(a_pos));
     let c_pb0 = b.iconst(Ty::I64, u128::from(b_pos));

@@ -101,13 +101,3 @@ fn a_record_is_the_same_bytes_in_any_allocator() {
     let aligned = AlignedIn::copy_from(&on_heap, heap);
     assert_eq!(Note::read(&aligned), Ok((&note.spans[..], note.text, note.id)), "read back in place");
 }
-
-/// The deprecated global-heap writer the unported callers use writes the same bytes too.
-#[cfg(feature = "alloc")]
-#[test]
-fn the_global_heap_writer_writes_the_same_bytes() {
-    let note = note();
-    let mut out = Writer::on_the_global_heap_until_ported(Note::SCHEMA);
-    let root = note.write(&mut out);
-    assert_eq!(&out.finish(root)[..], &pinned()[..]);
-}
