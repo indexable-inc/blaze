@@ -2173,7 +2173,6 @@ dependencies = [
  "blaze-lir",
  "blaze-own",
  "blaze-run",
- "target-features",
 ]
 
 [[package]]

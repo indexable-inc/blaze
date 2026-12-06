@@ -204,11 +204,6 @@ crates/blaze-lir/src/pgo.rs	PGO_MAGIC	test bpg1_v2_indirect_site_round_trip_deca
 crates/blaze-lir/src/pgo.rs	PGO_VERSION	test bpg1_v2_indirect_site_round_trip_decay_and_previous_version_magic_rejection
 crates/blaze-lir/src/simplify/mach_egraph.rs	CACHE_MAGIC	none
 crates/blaze-lir/src/simplify/mach_egraph.rs	CACHE_VERSION	none
-crates/blaze-lir/src/slice_frame.rs	MANIFEST_VERSION	none
-crates/blaze-lir/src/slice_frame.rs	SAFEPOINT_SCHEMA_VERSION	none
-crates/blaze-lir/src/slice_frame.rs	SAFEPOINT_TABLE_VERSION	none
-crates/blaze-lir/src/slice_frame.rs	SLICE_MAGIC	none
-crates/blaze-lir/src/slice_frame.rs	SLICE_VERSION	none
 crates/blaze-lower/src/form.rs	ROW_FORMAT	none
 crates/blaze-native/src/descriptor.rs	MAGIC	none
 crates/blaze-native/src/descriptor.rs	MAGIC_BNL1	none

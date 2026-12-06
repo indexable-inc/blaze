@@ -350,11 +350,6 @@ By level: 242 tested, 92 simulated, 1 model-checked, 16 proved.
 - **`mpsc_ring_delivers_whole_events_with_exact_drop_accounting`** *tested* (`crates/blaze-launch-rt/src/telemetry.rs`): the lock-free MPSC telemetry ring delivers whole events without tearing or out-of-turn reads and accounts for every dropped event exactly.
   Controls: `skip_turn_check`.
 
-### blaze-lir
-
-- **`fsm_min_256_seed_dst_trace_equivalence_minimality_and_idempotence`** *tested* (`crates/blaze-lir/src/fsm_min.rs`): 256-seed random FSM DST proving: - exact observable I/O trace equivalence (`orig.run(w) == min.run(w)`), - Myhill-Nerode minimality (pairwise distinguishability of all quotient states), - strict canonical idempotence (`minimize(minimize(M)) == minimize(M)`).
-  Controls: `wrong_state_merge`, `skipped_hopcroft_refinement`.
-
 ### blaze-machine
 
 - **`durable_journal_hibernate_drop_restore_replay_matches_uninterrupted_run`** *tested* (`crates/blaze-machine/src/durable.rs`): running a `#![blaze::sans_io]` Machine for N steps, serializing its `DurableJournal` to canonical CBOR, dropping the machine completely (scale-to-zero / crash), restoring from bytes, replaying via `DurableReplayHandler`, and continuing to completion produces bit-for-bit identical output AND identical final CBOR journal bytes to an uninterrupted run — with zero duplicate calls to the live handler for steps `0..N`.

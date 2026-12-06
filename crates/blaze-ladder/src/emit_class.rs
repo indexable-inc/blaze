@@ -65,7 +65,6 @@ fn tier_class(error: blaze_tier::TierError) -> String {
         blaze_tier::TierError::Machine { tier: _, machine } => {
             format!("does not compile for {:?} on {:?}", machine.arch, machine.os)
         }
-        blaze_tier::TierError::Table { tier: _, error } => format!("its table: {}", variant(&error)),
         blaze_tier::TierError::TooLarge { tier: _, what } => format!("too large: {what}"),
         blaze_tier::TierError::Record { tier: _, error } => format!("its record: {}", variant(&error)),
         blaze_tier::TierError::Pass { tier: _, pass, error } => format!("BUG: pass `{pass}` failed: {}", simplify_class(error)),

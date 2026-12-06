@@ -1024,7 +1024,7 @@ impl HazardTracker {
 pub const MAX_COLOR_ATTACHMENTS: usize = 8;
 
 /// Color render-target pixel format baked into a thin raster PSO.
-#[derive(Copy, Clone, PartialEq, Eq, Hash)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 pub enum PixelFormat {
     Rgba8Unorm,
     Rgba8Srgb,
@@ -1059,7 +1059,7 @@ impl PixelFormat {
 }
 
 /// Depth/stencil render-target format baked into a thin raster PSO.
-#[derive(Copy, Clone, PartialEq, Eq, Hash)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 pub enum DepthFormat {
     Depth16Unorm,
     Depth32Float,
@@ -1082,7 +1082,7 @@ impl DepthFormat {
 /// Minimal hardware state baked into a raster PSO — everything else (culling, winding, viewport,
 /// scissor, stencil ref, depth-stencil, blend) is set dynamically on the command buffer so
 /// mirroring a mesh or toggling blend never compiles a new PSO.
-#[derive(Copy, Clone, PartialEq, Eq, Hash)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 pub struct ThinRasterDesc {
     pub color_formats: [Option<PixelFormat>; MAX_COLOR_ATTACHMENTS],
     pub color_count: u8,

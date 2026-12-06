@@ -1422,51 +1422,54 @@ fn layout_swizzle_bank_conflicts_and_async_dma_round_trip() {
     assert_eq!((Global::NAME, Shared::NAME, TensorMem::NAME, Reg::NAME), ("global", "shared", "tmem", "reg"));
 
     // 2. Row-major vs col-major, transpose, and bounds checks.
-    let rm = Layout::row_major(4, 8);
+    let rm = CuteLayout::row_major(4, 8);
     assert_eq!(rm.span_elems(), 32);
     assert_eq!(rm.offset(2, 5), Some(21));
     assert_eq!(rm.offset(4, 0), None);
     assert_eq!(rm.offset(0, 8), None);
 
-    let cm = Layout::col_major(4, 8);
+    let cm = CuteLayout::col_major(4, 8);
     assert_eq!(cm.span_elems(), 32);
     assert_eq!(cm.offset(2, 5), Some(22));
 
-    let rm_t = rm.transpose();
-    assert_eq!((rm_t.rows, rm_t.cols), (8, 4));
+    let rm_t = rm.transpose_2d().expect("2D transpose");
+    assert_eq!((rm_t.rows(), rm_t.cols()), (8, 4));
     for r in 0..4 {
         for c in 0..8 {
             assert_eq!(rm_t.offset(c, r), rm.offset(r, c));
         }
     }
 
-    // 3. Naive 32x32 row-major tile: 1-way on rows, 32-way bank conflict on columns.
-    let naive32 = Layout::row_major(32, 32);
-    assert!(crate::check_bank_conflicts(naive32, 4, AccessAxis::Row, BankConfig::NVIDIA_32).is_ok());
-    assert!(crate::check_bank_conflicts(naive32, 4, AccessAxis::Row, BankConfig::AMD_32).is_ok());
-    assert!(crate::check_bank_conflicts(naive32, 4, AccessAxis::Row, BankConfig::APPLE_32).is_ok());
+    // 3. Naive 32x32 row-major tile: 1-way on rows (1x32), 32-way bank conflict on columns.
+    assert!(CuteLayout::row_major(1, 32).check_bank_conflicts(4, BankConfig::NVIDIA_32).is_ok());
+    let naive32 = CuteLayout::row_major(32, 32);
     assert_eq!(
-        crate::check_bank_conflicts(naive32, 4, AccessAxis::Col, BankConfig::NVIDIA_32),
+        naive32.check_bank_conflicts(4, BankConfig::NVIDIA_32),
+        Err(crate::BankConflict { access_axis: AccessAxis::Col, worst_way: 32, bank: 0 })
+    );
+    assert_eq!(
+        naive32.check_bank_conflicts(4, BankConfig::AMD_32),
+        Err(crate::BankConflict { access_axis: AccessAxis::Col, worst_way: 32, bank: 0 })
+    );
+    assert_eq!(
+        naive32.check_bank_conflicts(4, BankConfig::APPLE_32),
         Err(crate::BankConflict { access_axis: AccessAxis::Col, worst_way: 32, bank: 0 })
     );
 
     // 4. XOR swizzle (5, 0, 5) proves BOTH row and column accesses 1-way conflict-free at compile time!
-    const SWIZZLED32: Layout = Layout::row_major(32, 32).with_swizzle(Swizzle::xor(5, 0, 5));
-    const ROW_PROOF: crate::ConflictFreeProof =
-        match crate::check_bank_conflicts(SWIZZLED32, 4, AccessAxis::Row, BankConfig::NVIDIA_32) {
+    const SWIZZLED32: CuteLayout = CuteLayout::row_major(32, 32).with_swizzle(Swizzle::xor(5, 0, 5));
+    const NVIDIA_PROOF: crate::ConflictFreeProof =
+        match SWIZZLED32.check_bank_conflicts(4, BankConfig::NVIDIA_32) {
             Ok(proof) => proof,
-            Err(_) => panic!("swizzled 32x32 row access must be conflict-free"),
+            Err(_) => panic!("swizzled 32x32 must be conflict-free on NVIDIA"),
         };
-    const COL_PROOF: crate::ConflictFreeProof =
-        match crate::check_bank_conflicts(SWIZZLED32, 4, AccessAxis::Col, BankConfig::NVIDIA_32) {
+    const APPLE_PROOF: crate::ConflictFreeProof =
+        match SWIZZLED32.check_bank_conflicts(4, BankConfig::APPLE_32) {
             Ok(proof) => proof,
-            Err(_) => panic!("swizzled 32x32 col access must be conflict-free"),
+            Err(_) => panic!("swizzled 32x32 must be conflict-free on Apple"),
         };
-    assert_eq!(ROW_PROOF, COL_PROOF);
-    assert!(crate::check_bank_conflicts(SWIZZLED32, 4, AccessAxis::Row, BankConfig::AMD_32).is_ok());
-    assert!(crate::check_bank_conflicts(SWIZZLED32, 4, AccessAxis::Col, BankConfig::AMD_32).is_ok());
-    assert!(crate::check_bank_conflicts(SWIZZLED32, 4, AccessAxis::Row, BankConfig::APPLE_32).is_ok());
-    assert!(crate::check_bank_conflicts(SWIZZLED32, 4, AccessAxis::Col, BankConfig::APPLE_32).is_ok());
+    assert_eq!(NVIDIA_PROOF, APPLE_PROOF);
+    assert!(SWIZZLED32.check_bank_conflicts(4, BankConfig::AMD_32).is_ok());
 
     // Swizzle is a strict bijection on 0..1024.
     assert_eq!(SWIZZLED32.span_elems(), 1024);
@@ -1489,7 +1492,7 @@ fn layout_swizzle_bank_conflicts_and_async_dma_round_trip() {
     let g_view = TileView::<u32, Global>::new(&src, naive32).expect("global tile view");
     assert_eq!(g_view.space(), SpaceKind::Global);
     assert_eq!(g_view.get(7, 13), Some(&713));
-    assert_eq!(g_view.transpose().get(13, 7), Some(&713));
+    assert_eq!(g_view.transpose().expect("2D tile transpose").get(13, 7), Some(&713));
 
     let mut smem = [0u32; 1024];
     let tok = crate::start_async_copy(&src, &mut smem, SWIZZLED32, 2).expect("async copy starts");
@@ -2333,7 +2336,7 @@ fn dex_index_set_dps_out_and_dispatch_indexed_e2e() {
 fn exo_rewrites_helion_bind_config_and_scheduled_gemm_bit_exact_e2e() {
     use blaze_hw_probe::{HardwareProfile, MatrixUnit, MemKind, MemLevel, ProblemSpec, SynthGoal, synthesize_schedule};
     use crate::cpu::execute_scheduled_gemm;
-    use crate::layout::{Layout, SpaceKind, Swizzle};
+    use crate::layout::{CuteLayout, SpaceKind, Swizzle};
     use crate::schedule::{
         AxisBinding, ConfigSpace, LateConfig, LoopCursor, LoopNest, OptGoal, RewriteError,
         Schedule, TargetModel, bind_config, verify_schedule,
@@ -2393,12 +2396,12 @@ fn exo_rewrites_helion_bind_config_and_scheduled_gemm_bit_exact_e2e() {
     assert_eq!(nest.get(n_refused).unwrap().extent, 64);
 
     // stage_mem refuses bank-conflicting naive 32x32 shared tile and accepts XOR-swizzled tile.
-    let naive_a = Layout::row_major(32, 32).to_cute();
+    let naive_a = CuteLayout::row_major(32, 32);
     assert!(matches!(
         nest.stage_mem("bad_a", SpaceKind::Shared, naive_a, 4, 1, &TargetModel::APPLE_M4),
         Err(RewriteError::BankConflict(_))
     ));
-    let swizzled_a = Layout::row_major(32, 32).with_swizzle(Swizzle::xor(5, 0, 5)).to_cute();
+    let swizzled_a = CuteLayout::row_major(32, 32).with_swizzle(Swizzle::xor(5, 0, 5));
     nest.stage_mem("tile_a", SpaceKind::Shared, swizzled_a, 4, 2, &TargetModel::APPLE_M4)
         .expect("swizzled tile_a fits M4 SRAM without bank conflicts");
     assert!(matches!(
@@ -2421,7 +2424,7 @@ fn exo_rewrites_helion_bind_config_and_scheduled_gemm_bit_exact_e2e() {
         goal: OptGoal::MaxThroughput,
     };
     let verified = verify_schedule(sched, &TargetModel::APPLE_M4).expect("verify_schedule M4");
-    assert_eq!(verified.tile_a_cute(), swizzled_a);
+    assert_eq!(verified.tile_a_layout(), swizzled_a);
     let tv = verified.tv_layout().expect("tv_layout");
     assert_eq!(tv.num_threads() * tv.vals_per_thread(), 32 * 32);
     let sol = verified.infer_tile_graph(&TargetModel::APPLE_M4).expect("infer_tile_graph");
@@ -2587,7 +2590,7 @@ fn emit_lir_bound_kernel_verified_msl41_wgsl_spirv16_e2e() {
     use blaze_gpu_emit::{SPIRV_MAGIC, SPIRV_VERSION_1_6};
     use blaze_own::{BrandedAlloc, Inline, with_brand};
     use crate::emit_lir::{GpuBackendTarget, compile_bound_kernel_verified};
-    use crate::layout::{Layout, SpaceKind, Swizzle};
+    use crate::layout::{CuteLayout, SpaceKind, Swizzle};
     use crate::schedule::{
         AxisBinding, LateConfig, LoopNest, OptGoal, Schedule, TargetModel, bind_config,
     };
@@ -2612,7 +2615,7 @@ fn emit_lir_bound_kernel_verified_msl41_wgsl_spirv16_e2e() {
     let (m_blk, m_thr) = nest.split(m_cur, 32, "m_blk", "m_thr").unwrap();
     nest.bind(m_blk, AxisBinding::GridX).unwrap();
     nest.bind(m_thr, AxisBinding::BlockX).unwrap();
-    let tile_a = Layout::row_major(32, 32).with_swizzle(swizzle).to_cute();
+    let tile_a = CuteLayout::row_major(32, 32).with_swizzle(swizzle);
     nest.stage_mem("tile_a", SpaceKind::Shared, tile_a, 4, 2, &TargetModel::APPLE_M4)
         .unwrap();
     let bound = bind_config(&nest, LateConfig::from_schedule(sched), &TargetModel::APPLE_M4)
