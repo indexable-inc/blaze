@@ -74,6 +74,7 @@ bun run check    # tsc over worker/, client/, gen/ and content/
 bun run check:wgsl  # every film shader module and pipeline compiled in headless Chrome (the Mac; about 4 s)
 bun scripts/hero-nav-check.ts   # the home scene's robot and fox: 30 simulated minutes x 4 seeds, about 50 s
 bun scripts/commit-hunks.ts -m "msg" <file>[:marker...|@from-to,...]  # commit only your hunks in a tree other lanes edit (--dry lists)
+bun scripts/pictures.ts          # fails naming each picture from the scene that is stale (site-ship re-renders them)
 bun run dev      # wrangler dev: rebuilds on change
 bun run deploy   # build + wrangler deploy
 ```
@@ -96,7 +97,8 @@ routes):
 | `https://ix.dev/blaze/?site=next` | clears the cookie: back to the default, this tree |
 
 To ship, use `bun scripts/site-ship.ts [--commit <rev>]`: it deploys one commit (never the working tree, so
-unfinished edits cannot go out), checks the live page in Chrome and the curl installer, rolls `blaze-site` back if the
+unfinished edits cannot go out), first re-rendering from that commit any picture from the scene that is stale for it
+and committing them on it (the commit that ships; `scripts/pictures.ts`), checks the live page in Chrome and the curl installer, rolls `blaze-site` back if the
 check fails, then lands its changes on main (three-way, keeping what others changed there) by PR and admin merge (`--no-land` to skip, `--smoke-only` to only
 check). `bun run deploy` deploys `blaze-site` from the working tree, unchecked. Check it after a deploy:
 
@@ -258,11 +260,18 @@ scene's pixel grid (next point).
   Then **the ending** (`section.ending#install`): the scene lane's night still
   (`static/brand/first-fire-night*.webp`) edge to edge carrying "Install blaze", the same console and the founder's
   note (`#sign`), and the footer on the same night.
-- **Pictures from the scene:** `bun scripts/world-art.ts [--only tapes,og] [--sheet <dir>]` renders the manual's art
-  (each a closer look at one thing in the scene, by day and by firelight, through `scripts/hero-shot.ts`; its `ARTS`
-  table holds each one's point and zoom) and `static/og.png`, the 1200x630 link preview (the night still, the logo
-  and the headline in the page's faces; keep its `HEADLINE` the same as the page's). Re-run it whenever the scene
-  changes, so the opening and these pictures show the same world.
+- **Pictures from the scene, never stale:** the opening's and the ending's stills (`hero-shot.ts --brand`), the
+  manual's art (`world-art.ts`: each a closer look at one thing in the scene, by day and by firelight) and
+  `static/og.png`, the 1200x630 link preview (the night still, the logo and the headline in the page's faces; keep
+  world-art's `HEADLINE` the same as the page's). Their recipes are one table, `PICTURES` in `scripts/pictures.ts`;
+  the generators record each picture in `scripts/pictures.json` with the digest of exactly its inputs (the files the
+  bundle of `client/hero.ts` reads, the shot scripts, its recipe; for og the fonts, the logo and the night still's
+  bytes) and the bytes it made. `bun scripts/pictures.ts` (first in `check:hero`) fails naming each picture whose
+  inputs changed since, and why; site-ship re-renders those from the commit it ships and commits them before it
+  deploys (`--pictures-only` does only that), so a picture on the site is always of the scene it ships with. All 17
+  take about 35 to 50 s and only the stale ones are rendered; the same inputs give the same bytes. Render only from a
+  commit (site-ship does): a render in the working tree takes in other lanes' half-written hero files, and
+  `record` refuses one whose inputs moved while it ran.
 - **Parts drawn once:** the pixel drawings (flame, check, cross, sprout, play, star) are symbols and the dither three
   patterns in one hidden `<svg>` (`renderDefs`), each written as rows of characters, one per pixel (`pixelPaths`);
   borders, bevels, keys and rules are CSS. No inline style or script (strict CSP).
@@ -541,7 +550,8 @@ deck's reels, a glowing screen) and keep the rest simple, so the eye has somewhe
 Stills and measurements come from the same renderer, in a headless Chrome on Metal (no dev server needed):
 
 ```sh
-bun scripts/hero-shot.ts --brand                 # static/brand/first-fire.webp and first-fire-phone.webp (lossless)
+bun scripts/pictures.ts                         # which pictures from the scene are stale, and why (site-ship re-renders them)
+bun scripts/hero-shot.ts --brand [first-fire]    # the four stills the page ships (lossless; recipes in scripts/pictures.ts)
 bun scripts/hero-shot.ts --out shot.png [--phone] [--time 37.9] [--size 2400x1350] [--zoom u,v,k]
 bun scripts/hero-shot.ts --out f.png --times 2,10,21,29   # f-00.png ...: one frame per second named, to judge motion
 bun scripts/hero-shot.ts --bench [--phone] [--size 2880x1800] [--dpr 2]   # GPU ms per drawn frame
