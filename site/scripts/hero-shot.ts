@@ -20,6 +20,8 @@
  * --follow fox|robot centres --zoom's look on that one at each frame's own second (`--zoom 0,0,8 --follow fox`): a
  * contact sheet of a walk stays on the walker. --at x,y,z centres it on a point of the world instead (metres; the
  * pad's top is y 0.1), e.g. `--at -1.7,0.1,0.15 --zoom 0,0,5` is the water before the firebox door.
+ * --rev <git rev> renders the client as it is at that commit (`--rev HEAD`: the before of an uncommitted change, or
+ * past another lane's half-written files); --src <dir> renders <dir>/client instead.
  * --mirror draws the water's mirror image in a --phone still too (the phone's live scene has none).
  * --fire keeps the firebox lit in a still at any hour (the page's `?hero-fire=1`).
  * --rehearse "6=stretch:2.2@gauge;wave:2@edge" puts the robot through acts of its own from second 0, for a still of
@@ -46,7 +48,8 @@
  * (of the ink, per thousand, what went on-off-on over three frames where the picture without ink held still).
  * Needs Google Chrome (headless, WebGPU on Metal). Prints a JSON line per file.
  */
-import { mkdir } from 'node:fs/promises';
+import { mkdir, mkdtemp } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { chromium } from 'playwright-core';
 
@@ -105,7 +108,18 @@ if (has('brand')) {
 }
 
 // --src <dir>: bundle <dir>/client/hero.ts, a pinned copy of the client (to measure while files here are mid-edit).
-const built = await Bun.build({ entrypoints: [path.join(arg('src') ?? root, 'client/hero.ts')], target: 'browser', format: 'esm', minify: false });
+// --rev <git rev>: the client as it is at that commit (git archive into a temporary folder): `--rev HEAD` for the
+// "before" of a change, or to render past another lane's half-written files; `--rev HEAD~3` further back.
+let src = arg('src');
+const rev = arg('rev');
+if (rev) {
+	src = await mkdtemp(path.join(tmpdir(), 'hero-rev-'));
+	const top = (await Bun.$`git -C ${root} rev-parse --show-toplevel`.text()).trim();
+	const sub = path.relative(top, root);
+	await Bun.$`git -C ${top} archive ${rev} ${sub}/client | tar -x -C ${src}`;
+	src = path.join(src, sub);
+}
+const built = await Bun.build({ entrypoints: [path.join(src ?? root, 'client/hero.ts')], target: 'browser', format: 'esm', minify: false });
 if (!built.success) throw new AggregateError(built.logs, 'client/hero.ts did not bundle');
 const js = await built.outputs[0].text();
 const page_html = '<!doctype html><meta charset="utf-8"><style>html,body{margin:0;background:#f4ecd8}canvas{display:block}</style><canvas id="c"></canvas>';
