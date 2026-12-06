@@ -189,6 +189,42 @@ fn ty_at(view: &View<'_>, i: usize) -> Ty {
     view.tys.get(i).copied().map_or(Ty::NONE, Ty)
 }
 
+#[inline]
+fn view_iconst_u64(view: &View<'_>, v: Value) -> Option<u64> {
+    let idx = v.index();
+    if idx >= view.len() {
+        return None;
+    }
+    let ty = ty_at(view, idx);
+    let mut o = view.operands(idx);
+    match view.op(idx) {
+        Op::Iconst => {
+            let bits = int_bits(ty);
+            if bits == 0 || bits > 64 {
+                return None;
+            }
+            let raw = o.imm();
+            let val = if bits == 64 {
+                i64::from(raw.cast_signed()).cast_unsigned()
+            } else {
+                u64::from(raw) & bit_mask(bits)
+            };
+            Some(val)
+        }
+        Op::IconstWide => {
+            let bits = int_bits(ty);
+            if bits == 0 || bits > 64 {
+                return None;
+            }
+            let words = o.constant();
+            let w0 = words.first().copied().unwrap_or(0);
+            let w1 = words.get(1).copied().unwrap_or(0);
+            Some((u64::from(w0) | (u64::from(w1) << 32)) & bit_mask(bits))
+        }
+        _ => None,
+    }
+}
+
 // -----------------------------------------------------------------------------
 // Public Options, Statistics & Entry Point (Rules 83, 85)
 // -----------------------------------------------------------------------------
@@ -1776,14 +1812,32 @@ pub(crate) fn check_misel_subset(
                             .iter()
                             .all(|a| matches!(splat_kind_for_ty(view.ty(a)), Some(SplatKind::Int { elem_size: 2 })))
                 });
-                let sme2_ok = matches!(
+                let sme2_gemm_ok = matches!(
                     name,
                     b"blaze.sme2.gemm_f32"
                         | b"blaze.sme2.gemm_f64"
                         | b"blaze.sme2.gemm_i8_i32"
                         | b"blaze.sme2.gemm_u8_u32"
+                        | b"blaze.sme2.gemm_bf16_f32"
+                        | b"blaze.sme2.gemm_f16_f32"
                 ) && args.len() == 7
                     && res_ty == Ty::NONE;
+                let sme2_epilogue_scale_ok = args.iter().nth(4).is_some_and(|scale| {
+                    let st = view.ty(scale);
+                    st == Ty::F32 || is_scalar_int_or_ptr(st)
+                });
+                let sme2_epilogue_ok = res_ty == Ty::NONE
+                    && sme2_epilogue_scale_ok
+                    && ((name == b"blaze.sme2.epilogue_f32"
+                        && (args.len() == 5
+                            || (args.len() == 6
+                                && args
+                                    .iter()
+                                    .nth(5)
+                                    .and_then(|v| view_iconst_u64(view, v))
+                                    .is_some())))
+                        || (name == b"blaze.sme2.epilogue_f32_relu" && args.len() == 5));
+                let sme2_ok = sme2_gemm_ok || sme2_epilogue_ok;
                 let vec_kind = splat_kind_for_ty(res_ty);
                 let neon_ok = match vec_kind {
                     Some(SplatKind::Int { elem_size: 0 }) => {
@@ -5136,7 +5190,7 @@ impl<'a, 'v, 's, 'id> Selector<'a, 'v, 's, 'id> {
                 MInstFlags::PINNED,
             );
             self.mfunc.set_vflag_use(mi, vf);
-            if sfi.policy.requires_slh() && Flags(self.view.flags[inst]).contains(Flags::UNPREDICTABLE) {
+            if sfi.uses_slh_mem_guard() && Flags(self.view.flags[inst]).contains(Flags::UNPREDICTABLE) {
                 self.push_op(
                     MOp::RawWord {
                         word: crate::aarch64_spectre::CSDB,
@@ -11758,6 +11812,8 @@ impl<'a, 'v, 's, 'id> Selector<'a, 'v, 's, 'id> {
             b"blaze.sme2.gemm_f64" => Some(LocalStubKind::Sme2GemmF64),
             b"blaze.sme2.gemm_i8_i32" => Some(LocalStubKind::Sme2GemmI8I32),
             b"blaze.sme2.gemm_u8_u32" => Some(LocalStubKind::Sme2GemmU8U32),
+            b"blaze.sme2.gemm_bf16_f32" => Some(LocalStubKind::Sme2GemmBf16F32),
+            b"blaze.sme2.gemm_f16_f32" => Some(LocalStubKind::Sme2GemmF16F32),
             _ => None,
         } {
             scratch_pairs.clear();
@@ -11768,6 +11824,63 @@ impl<'a, 'v, 's, 'id> Selector<'a, 'v, 's, 'id> {
                 let sr = self.get_val(arg_val, true);
                 scratch_pairs.push((MReg::gpr(k), sr));
             }
+            self.mfunc.push_parallel_copy(scratch_pairs, MInstFlags::NONE);
+            self.has_calls = true;
+            self.live_cmp = None;
+            let bl = self.push_op(MOp::Bl, MInstFlags::CALL.union(MInstFlags::PINNED));
+            self.mfunc.attach_note(
+                bl,
+                MNoteKind::CallClobbers { mask: CallClobbers::C_ABI_ARM64.clobbered.0 },
+            );
+            self.mfunc.attach_note(bl, MNoteKind::LocalStub { kind: stub_kind });
+            return Ok(());
+        }
+        if matches!(name, b"blaze.sme2.epilogue_f32" | b"blaze.sme2.epilogue_f32_relu") {
+            let (Some(out_v), Some(src_v), Some(bias_v), Some(len_v), Some(scale_v)) =
+                (it.next(), it.next(), it.next(), it.next(), it.next())
+            else {
+                return Err(refuse(Some(inst), "sme2 epilogue_f32 missing args"));
+            };
+            let apply_relu = if name == b"blaze.sme2.epilogue_f32_relu" {
+                true
+            } else if let Some(relu_v) = it.next() {
+                let Some(flag) = self.inst_sel.const_u64s().get(relu_v.index()).copied().flatten()
+                else {
+                    return Err(refuse(Some(inst), "sme2 epilogue_f32 relu flag must be constant"));
+                };
+                flag != 0
+            } else {
+                false
+            };
+            let stub_kind = if apply_relu {
+                LocalStubKind::Sme2EpilogueF32Relu
+            } else {
+                LocalStubKind::Sme2EpilogueF32
+            };
+            let scale_reg = if self.view.ty(scale_v) == Ty::F32 {
+                let sf = self.get_val(scale_v, false);
+                let tmp = self.mfunc.alloc_vreg(VRegClass::Gpr32);
+                self.push_op(
+                    MOp::FpAlu {
+                        op: FpAluOp::MovToGpr,
+                        dst: MReg::V(tmp),
+                        rn: sf,
+                        rm: None,
+                        ra: None,
+                        double: false,
+                    },
+                    MInstFlags::NONE,
+                );
+                MReg::V(tmp)
+            } else {
+                self.get_val(scale_v, true)
+            };
+            scratch_pairs.clear();
+            scratch_pairs.push((MReg::gpr(0), self.get_val(out_v, true)));
+            scratch_pairs.push((MReg::gpr(1), self.get_val(src_v, true)));
+            scratch_pairs.push((MReg::gpr(2), self.get_val(bias_v, true)));
+            scratch_pairs.push((MReg::gpr(3), self.get_val(len_v, true)));
+            scratch_pairs.push((MReg::gpr(4), scale_reg));
             self.mfunc.push_parallel_copy(scratch_pairs, MInstFlags::NONE);
             self.has_calls = true;
             self.live_cmp = None;
@@ -15493,9 +15606,14 @@ fn sfi_addr_uses_preg(addr: AddrMode, p: PReg) -> bool {
     }
 }
 
-/// Emits SFI slice-masking (`and scratch, <addr>, x25`) and, when `sfi.policy.requires_slh()`,
-/// the exact Lean-4 4-word Spectre v1 SLH bounds guard (`cmp scratch, x24; b.hs trap_blk;
-/// csel scratch, scratch, xzr, lo; csdb`), returning `[x26, scratch]` (`shift: 0`).
+/// Emits SFI tenant addressing according to `sfi.spectre_mode`:
+/// - `SpectreMitigationMode::Uxtw4GiB`: LFI-style zero-mask `[x26, wN, uxtw]` (`S = 0`,
+///   `option = 0b010`) with zero preceding `and` instruction and zero 4-word SLH sequence.
+/// - `SpectreMitigationMode::AndMaskPht`: Monocle dataflow `and scratch, <addr>, x25` returning
+///   `[x26, scratch]` (`shift: 0`) without the 4-word SLH sequence.
+/// - `SpectreMitigationMode::CselSlh`: `and scratch, <addr>, x25` + the exact Lean-4 4-word
+///   Spectre v1 SLH bounds guard (`cmp scratch, x24; b.hs trap_blk; csel scratch, scratch, xzr, lo;
+///   csdb`), returning `[x26, scratch]` (`shift: 0`).
 fn emit_sfi_tenant_addr(
     out: &mut MFunc<'_>,
     active_blk: &mut MBlock,
@@ -15507,6 +15625,188 @@ fn emit_sfi_tenant_addr(
     let sc = MReg::p(scratch);
     let mask_reg = MReg::gpr(sfi.slice_mask_reg);
     let base_reg = MReg::gpr(sfi.slice_base_reg);
+
+    if matches!(sfi.spectre_mode, crate::aarch64_spectre::SpectreMitigationMode::Uxtw4GiB) {
+        let is_uxtw_direct_idx = |reg: MReg| -> bool {
+            match reg {
+                MReg::P(PReg::Gpr(n)) => !matches!(n, 23..=27 | 30) && n != sfi.slice_base_reg,
+                MReg::P(PReg::Xzr) => true,
+                _ => false,
+            }
+        };
+        let idx_reg = match addr {
+            AddrMode::BaseOff { base, off } => {
+                let eff_base = if base == base_reg { MReg::XZR } else { base };
+                if off == 0 {
+                    if is_uxtw_direct_idx(eff_base) {
+                        eff_base
+                    } else {
+                        out.push_inst(
+                            MOp::AddImm {
+                                dst: sc,
+                                rn: eff_base,
+                                imm12: 0,
+                                shift12: false,
+                                wide: true,
+                                sets_flags: false,
+                            },
+                            MInstFlags::PINNED,
+                        );
+                        sc
+                    }
+                } else if off > 0 && off < 4096 {
+                    let imm12 = u16::try_from(off).unwrap_or(0);
+                    out.push_inst(
+                        MOp::AddImm {
+                            dst: sc,
+                            rn: eff_base,
+                            imm12,
+                            shift12: false,
+                            wide: true,
+                            sets_flags: false,
+                        },
+                        MInstFlags::PINNED,
+                    );
+                    sc
+                } else if off < 0 && -off < 4096 {
+                    let imm12 = u16::try_from(-off).unwrap_or(0);
+                    out.push_inst(
+                        MOp::SubImm {
+                            dst: sc,
+                            rn: eff_base,
+                            imm12,
+                            shift12: false,
+                            wide: true,
+                            sets_flags: false,
+                        },
+                        MInstFlags::PINNED,
+                    );
+                    sc
+                } else {
+                    push_sfi_mov_imm64(out, sfi_preg_gpr_num(scratch), i64::from(off).cast_unsigned());
+                    out.push_inst(
+                        MOp::AddReg {
+                            dst: sc,
+                            rn: eff_base,
+                            rm: sc,
+                            shift: None,
+                            wide: true,
+                            sets_flags: false,
+                        },
+                        MInstFlags::PINNED,
+                    );
+                    sc
+                }
+            }
+            AddrMode::ScaledIdx { base, idx, shift } => {
+                if shift == 0 {
+                    if base == base_reg && is_uxtw_direct_idx(idx) {
+                        idx
+                    } else {
+                        let eff_base = if base == base_reg { MReg::XZR } else { base };
+                        out.push_inst(
+                            MOp::AddReg {
+                                dst: sc,
+                                rn: eff_base,
+                                rm: idx,
+                                shift: None,
+                                wide: true,
+                                sets_flags: false,
+                            },
+                            MInstFlags::PINNED,
+                        );
+                        sc
+                    }
+                } else {
+                    push_sfi_mov_imm64(out, sfi_preg_gpr_num(scratch), u64::from(shift));
+                    out.push_inst(
+                        MOp::ShiftVar { dst: sc, rn: idx, rm: sc, kind: ShiftKind::Lsl, wide: true },
+                        MInstFlags::PINNED,
+                    );
+                    if base != base_reg {
+                        out.push_inst(
+                            MOp::AddReg {
+                                dst: sc,
+                                rn: base,
+                                rm: sc,
+                                shift: None,
+                                wide: true,
+                                sets_flags: false,
+                            },
+                            MInstFlags::PINNED,
+                        );
+                    }
+                    sc
+                }
+            }
+            AddrMode::UxtwIdx { base, idx, shift } => {
+                if shift == 0 && base == base_reg && is_uxtw_direct_idx(idx) {
+                    idx
+                } else {
+                    push_sfi_mov_imm64(out, sfi_preg_gpr_num(scratch), 0xffff_ffff);
+                    out.push_inst(
+                        MOp::LogicalReg {
+                            dst: sc,
+                            rn: idx,
+                            rm: sc,
+                            shift: None,
+                            invert_rm: false,
+                            kind: LogicalKind::And,
+                            wide: true,
+                        },
+                        MInstFlags::PINNED,
+                    );
+                    for _ in 0..shift {
+                        out.push_inst(
+                            MOp::AddReg {
+                                dst: sc,
+                                rn: sc,
+                                rm: sc,
+                                shift: None,
+                                wide: true,
+                                sets_flags: false,
+                            },
+                            MInstFlags::PINNED,
+                        );
+                    }
+                    if base != base_reg {
+                        out.push_inst(
+                            MOp::AddReg {
+                                dst: sc,
+                                rn: base,
+                                rm: sc,
+                                shift: None,
+                                wide: true,
+                                sets_flags: false,
+                            },
+                            MInstFlags::PINNED,
+                        );
+                    }
+                    sc
+                }
+            }
+            AddrMode::PostIdx { base, .. } | AddrMode::PreIdx { base, .. } => {
+                let eff_base = if base == base_reg { MReg::XZR } else { base };
+                if is_uxtw_direct_idx(eff_base) {
+                    eff_base
+                } else {
+                    out.push_inst(
+                        MOp::AddImm {
+                            dst: sc,
+                            rn: eff_base,
+                            imm12: 0,
+                            shift12: false,
+                            wide: true,
+                            sets_flags: false,
+                        },
+                        MInstFlags::PINNED,
+                    );
+                    sc
+                }
+            }
+        };
+        return AddrMode::UxtwIdx { base: base_reg, idx: idx_reg, shift: 0 };
+    }
 
     match addr {
         AddrMode::BaseOff { base, off } => {
@@ -15637,23 +15937,26 @@ fn emit_sfi_tenant_addr(
             }
         }
         AddrMode::UxtwIdx { base, idx, shift } => {
+            push_sfi_mov_imm64(out, sfi_preg_gpr_num(scratch), 0xffff_ffff);
             out.push_inst(
-                MOp::Ubfm { dst: sc, rn: idx, immr: 0, imms: 31, wide: false },
+                MOp::LogicalReg {
+                    dst: sc,
+                    rn: idx,
+                    rm: sc,
+                    shift: None,
+                    invert_rm: false,
+                    kind: LogicalKind::And,
+                    wide: true,
+                },
                 MInstFlags::PINNED,
             );
-            if shift != 0 {
+            for _ in 0..shift {
                 out.push_inst(
-                    MOp::AddReg {
-                        dst: sc,
-                        rn: base,
-                        rm: sc,
-                        shift: Some(MShift::Lsl(shift)),
-                        wide: true,
-                        sets_flags: false,
-                    },
+                    MOp::AddReg { dst: sc, rn: sc, rm: sc, shift: None, wide: true, sets_flags: false },
                     MInstFlags::PINNED,
                 );
-            } else if base != base_reg {
+            }
+            if base != base_reg {
                 out.push_inst(
                     MOp::AddReg { dst: sc, rn: base, rm: sc, shift: None, wide: true, sets_flags: false },
                     MInstFlags::PINNED,
@@ -15688,7 +15991,7 @@ fn emit_sfi_tenant_addr(
         }
     }
 
-    if sfi.policy.requires_slh()
+    if sfi.uses_slh_mem_guard()
         && let Some(tblk) = trap_blk
     {
         // Lean-4 verified 4-word Spectre v1 SLH bounds guard:
@@ -15805,7 +16108,7 @@ fn lower_sfi_mfunc<'a>(
                     }
                 }
                 MOp::Ldr { addr, size, .. } => {
-                    if sfi.policy.requires_slh()
+                    if sfi.uses_slh_mem_guard()
                         && !is_sp_stack_addr(addr, size)
                         && !is_hostcall_ldr(op, next_op)
                     {
@@ -15813,7 +16116,7 @@ fn lower_sfi_mfunc<'a>(
                     }
                 }
                 MOp::Str { addr, size, .. } => {
-                    if sfi.policy.requires_slh() && !is_sp_stack_addr(addr, size) {
+                    if sfi.uses_slh_mem_guard() && !is_sp_stack_addr(addr, size) {
                         need_trap_blk = true;
                     }
                 }
@@ -15889,7 +16192,6 @@ fn lower_sfi_mfunc<'a>(
                 MOp::MovImm { dst, imm, wide } => {
                     let rd = match dst {
                         MReg::P(p) => sfi_preg_gpr_num(p),
-                        MReg::XZR => 31,
                         _ => 17,
                     };
                     let val = if wide { imm } else { imm & 0xffff_ffff };
@@ -16286,8 +16588,16 @@ fn lower_sfi_mfunc<'a>(
                     } else {
                         let scratch = if sfi_addr_uses_preg(addr, PReg::X17) { PReg::X16 } else { PReg::X17 };
                         let safe_addr = emit_sfi_tenant_addr(&mut framed, &mut active_blk, sfi, addr, scratch, trap_blk);
+                        let eff_size = match sfi.spectre_mode {
+                            crate::aarch64_spectre::SpectreMitigationMode::Uxtw4GiB
+                            | crate::aarch64_spectre::SpectreMitigationMode::AndMaskPht => match size {
+                                MemSize::B8 | MemSize::H16 | MemSize::W32 | MemSize::X64 => size,
+                                _ => MemSize::X64,
+                            },
+                            crate::aarch64_spectre::SpectreMitigationMode::CselSlh => MemSize::X64,
+                        };
                         let mi = framed.push_inst(
-                            MOp::Ldr { dst, addr: safe_addr, size: MemSize::X64, signed: false },
+                            MOp::Ldr { dst, addr: safe_addr, size: eff_size, signed: false },
                             fl,
                         );
                         copy_note(&mut framed, mi);
@@ -16306,8 +16616,16 @@ fn lower_sfi_mfunc<'a>(
                             PReg::X17
                         };
                         let safe_addr = emit_sfi_tenant_addr(&mut framed, &mut active_blk, sfi, addr, scratch, trap_blk);
+                        let eff_size = match sfi.spectre_mode {
+                            crate::aarch64_spectre::SpectreMitigationMode::Uxtw4GiB
+                            | crate::aarch64_spectre::SpectreMitigationMode::AndMaskPht => match size {
+                                MemSize::B8 | MemSize::H16 | MemSize::W32 | MemSize::X64 => size,
+                                _ => MemSize::X64,
+                            },
+                            crate::aarch64_spectre::SpectreMitigationMode::CselSlh => MemSize::X64,
+                        };
                         let mi = framed.push_inst(
-                            MOp::Str { src, addr: safe_addr, size: MemSize::X64 },
+                            MOp::Str { src, addr: safe_addr, size: eff_size },
                             fl,
                         );
                         copy_note(&mut framed, mi);
@@ -22534,6 +22852,300 @@ mod tests {
                 assert_eq!(ra, rb, "flipped layout must preserve exact return value for ({cx}, {yv})");
                 assert_eq!(buf_a, buf_b, "flipped layout must preserve exact memory writes");
             }
+        }
+    }
+
+    #[test]
+    fn sfi_uxtw_4gib_and_and_mask_pht_pass_verifier_and_shrink_code_size() {
+        use blaze_sfi_verify::{SfiVerifyPolicy, verify_aarch64_blob};
+
+        let alloc = test_alloc();
+        let build_mem_fn = || {
+            let mut b: Builder<_, Full> = Builder::new_in(64, alloc);
+            let sig = b.sig(
+                Conv::C,
+                Variadic::No,
+                &[Param::of(Ty::PTR), Param::of(Ty::PTR), Param::of(Ty::I64)],
+                &[Param::of(Ty::I64)],
+            );
+            b.set_signature(sig);
+            let entry = b.create_block(BlockKind::Normal);
+            b.begin(entry);
+            let src_ptr = b.param(Ty::PTR);
+            let dst_ptr = b.param(Ty::PTR);
+            let addend = b.param(Ty::I64);
+            let v64 = b.load(Ty::I64, Flags::NONE, src_ptr, 0, MemAttrs::aligned(3));
+            let sum = b.binary(Op::Add, Flags::NONE, v64, addend);
+            b.store(Flags::NONE, sum, dst_ptr, 0, MemAttrs::aligned(3));
+            b.ret(&[sum]);
+            b.finish_checked().expect("sfi mem fn builds")
+        };
+
+        let func = build_mem_fn();
+        let verified = verify(func.view()).expect("sfi mem fn verifies");
+
+        let collect_words = |code: &[u8]| -> Vec<u32, Alloc<'static>> {
+            assert_eq!(code.len() % 4, 0, "AArch64 code must be 4-byte aligned");
+            let mut words = Vec::with_capacity_in(code.len() / 4, alloc);
+            for ch in code.chunks_exact(4) {
+                words.push(u32::from_le_bytes([ch[0], ch[1], ch[2], ch[3]]));
+            }
+            words
+        };
+
+        let (em_uxtw, clob_uxtw, _) =
+            crate::emit_sota_sfi_a64(verified, &NoNames, MAC_ARM64, crate::SfiEmitConfig::uxtw_4gib(), alloc)
+                .expect("Uxtw4GiB SFI emit must succeed");
+        let (em_mask, clob_mask, _) = crate::emit_sota_sfi_a64(
+            verified,
+            &NoNames,
+            MAC_ARM64,
+            crate::SfiEmitConfig::and_mask_pht(),
+            alloc,
+        )
+        .expect("AndMaskPht SFI emit must succeed");
+        let (em_slh, _, _) =
+            crate::emit_sota_sfi_a64(verified, &NoNames, MAC_ARM64, crate::SfiEmitConfig::slh(), alloc)
+                .expect("SLH SFI emit must succeed");
+
+        let pinned_mask = (1u64 << 23) | (1u64 << 24) | (1u64 << 25) | (1u64 << 26);
+        assert_eq!(clob_uxtw.clobbered.0 & pinned_mask, 0);
+        assert_eq!(clob_mask.clobbered.0 & pinned_mask, 0);
+
+        let uxtw_words = collect_words(&em_uxtw.code);
+        let mask_words = collect_words(&em_mask.code);
+        let slh_words = collect_words(&em_slh.code);
+
+        let proof_uxtw =
+            verify_aarch64_blob(uxtw_words.as_slice(), SfiVerifyPolicy::Uxtw4GiB).unwrap_or_else(|e| {
+                panic!(
+                    "Uxtw4GiB blob failed verifier at word {} (0x{:08x}): {}",
+                    e.word_index(),
+                    e.word(),
+                    e.reason()
+                )
+            });
+        let proof_mask = verify_aarch64_blob(mask_words.as_slice(), SfiVerifyPolicy::AndMaskPht)
+            .unwrap_or_else(|e| {
+                panic!(
+                    "AndMaskPht blob failed verifier at word {} (0x{:08x}): {}",
+                    e.word_index(),
+                    e.word(),
+                    e.reason()
+                )
+            });
+        let proof_slh = verify_aarch64_blob(slh_words.as_slice(), SfiVerifyPolicy::Slh).unwrap_or_else(|e| {
+            panic!(
+                "SLH blob failed verifier at word {} (0x{:08x}): {}",
+                e.word_index(),
+                e.word(),
+                e.reason()
+            )
+        });
+
+        assert_eq!(proof_uxtw.tenant_mem_count(), 2, "Uxtw4GiB must verify load + store");
+        assert_eq!(proof_mask.tenant_mem_count(), 2, "AndMaskPht must verify load + store");
+        assert_eq!(proof_slh.tenant_mem_count(), 2, "SLH must verify load + store");
+
+        // Zero-mask Uxtw4GiB must emit zero `and _, _, x25` instructions and strictly fewer words
+        // than Monocle `AndMaskPht`, which in turn emits zero `CSDB` and strictly fewer words than `Slh`.
+        let is_and_x25 = |w: u32| -> bool {
+            (w & 0xffe0_fc00) == 0x8a00_0000 && ((w >> 16) & 31) == 25
+        };
+        assert!(
+            !uxtw_words.iter().any(|&w| is_and_x25(w)),
+            "Uxtw4GiB must emit ZERO `and _, _, x25` mask instructions"
+        );
+        assert!(
+            mask_words.iter().filter(|&&w| is_and_x25(w)).count() >= 2,
+            "AndMaskPht must guard both tenant accesses with `and _, _, x25`"
+        );
+        assert!(
+            !uxtw_words.iter().any(|&w| w == crate::aarch64_spectre::CSDB),
+            "Uxtw4GiB must not emit CSDB barriers"
+        );
+        assert!(
+            !mask_words.iter().any(|&w| w == crate::aarch64_spectre::CSDB),
+            "AndMaskPht must not emit 4-word SLH CSDB barriers"
+        );
+        assert!(
+            uxtw_words.len() < mask_words.len(),
+            "Uxtw4GiB ({} words) must be strictly smaller than AndMaskPht ({} words)",
+            uxtw_words.len(),
+            mask_words.len(),
+        );
+        assert!(
+            mask_words.len() < slh_words.len(),
+            "AndMaskPht ({} words) must be strictly smaller than SLH ({} words)",
+            mask_words.len(),
+            slh_words.len(),
+        );
+
+        // Also verify narrow `u8`/`u16`/`u32` tenant loads & stores pass both `Uxtw4GiB` and `AndMaskPht`.
+        let mut bn: Builder<_, Full> = Builder::new_in(64, alloc);
+        let nsig = bn.sig(Conv::C, Variadic::No, &[Param::of(Ty::PTR), Param::of(Ty::PTR)], &[Param::of(Ty::I32)]);
+        bn.set_signature(nsig);
+        let nentry = bn.create_block(BlockKind::Normal);
+        bn.begin(nentry);
+        let p0 = bn.param(Ty::PTR);
+        let p1 = bn.param(Ty::PTR);
+        let b8 = bn.load(Ty::I8, Flags::NONE, p0, 0, MemAttrs::aligned(0));
+        bn.store(Flags::NONE, b8, p1, 0, MemAttrs::aligned(0));
+        let w32 = bn.load(Ty::I32, Flags::NONE, p0, 0, MemAttrs::aligned(2));
+        bn.store(Flags::NONE, w32, p1, 0, MemAttrs::aligned(2));
+        bn.ret(&[w32]);
+        let nfunc = bn.finish_checked().expect("narrow sfi fn builds");
+        let nver = verify(nfunc.view()).expect("narrow sfi fn verifies");
+
+        for (label, cfg, pol) in [
+            ("uxtw_4gib", crate::SfiEmitConfig::uxtw_4gib(), SfiVerifyPolicy::Uxtw4GiB),
+            ("and_mask_pht", crate::SfiEmitConfig::and_mask_pht(), SfiVerifyPolicy::AndMaskPht),
+        ] {
+            let (em, _, _) = crate::emit_sota_sfi_a64(nver, &NoNames, MAC_ARM64, cfg, alloc)
+                .expect("narrow SFI emit succeeds");
+            let ws = collect_words(&em.code);
+            let proof = verify_aarch64_blob(ws.as_slice(), pol).unwrap_or_else(|e| {
+                panic!(
+                    "narrow SFI ({label}) failed verifier at word {} (0x{:08x}): {}",
+                    e.word_index(),
+                    e.word(),
+                    e.reason()
+                )
+            });
+            assert!(proof.tenant_mem_count() >= 4, "narrow SFI ({label}) must verify all 4 accesses");
+        }
+    }
+
+    #[test]
+    fn misel_lowers_sme2_widening_bf16_f16_and_multivec_epilogue_stubs() {
+        let alloc = test_alloc();
+        let collect_words = |code: &[u8]| -> Vec<u32, Alloc<'static>> {
+            assert_eq!(code.len() % 4, 0);
+            let mut words = Vec::with_capacity_in(code.len() / 4, alloc);
+            for ch in code.chunks_exact(4) {
+                words.push(u32::from_le_bytes([ch[0], ch[1], ch[2], ch[3]]));
+            }
+            words
+        };
+
+        // 1. Widening `bf16 -> f32` (`BFMOPA`) and `f16 -> f32` (`FMOPA`) GEMM stubs.
+        for (intr_name, expected_mask, expected_bits) in [
+            ("blaze.sme2.gemm_bf16_f32", 0xffe0_001cu32, 0x8180_0000u32),
+            ("blaze.sme2.gemm_f16_f32", 0xffe0_001cu32, 0x81a0_0000u32),
+        ] {
+            let mut b: Builder<_, Full> = Builder::new_in(64, alloc);
+            let sig = b.sig(
+                Conv::C,
+                Variadic::No,
+                &[
+                    Param::of(Ty::PTR),
+                    Param::of(Ty::PTR),
+                    Param::of(Ty::PTR),
+                    Param::of(Ty::I64),
+                    Param::of(Ty::I64),
+                    Param::of(Ty::I64),
+                    Param::of(Ty::I64),
+                ],
+                &[],
+            );
+            b.set_signature(sig);
+            let entry = b.create_block(BlockKind::Normal);
+            b.begin(entry);
+            let args = [
+                b.param(Ty::PTR),
+                b.param(Ty::PTR),
+                b.param(Ty::PTR),
+                b.param(Ty::I64),
+                b.param(Ty::I64),
+                b.param(Ty::I64),
+                b.param(Ty::I64),
+            ];
+            let intr = b.intrinsic(intr_name, sig);
+            let _ = b.target_intrinsic(intr, &args);
+            b.ret(&[]);
+            let func = b.finish_checked().expect("sme2 widening gemm LIR finishes");
+            let verified = verify(func.view()).expect("sme2 widening gemm LIR verifies");
+            let (emitted, _, _) = emit_mfunc_ssa_a64(verified, &NoNames, default_opts(), alloc)
+                .unwrap_or_else(|e| panic!("misel must lower {intr_name}: {e:?}"));
+            assert!(emitted.relocs.is_empty(), "{intr_name} must lower as local PC-relative stub");
+            let words = collect_words(&emitted.code);
+            assert!(
+                words.contains(&super::super::sme2::smstart()),
+                "{intr_name} stub missing smstart"
+            );
+            assert!(
+                words.contains(&super::super::sme2::smstop()),
+                "{intr_name} stub missing smstop"
+            );
+            assert!(
+                words.iter().any(|&w| (w & expected_mask) == expected_bits),
+                "{intr_name} stub missing widening outer-product instruction"
+            );
+        }
+
+        // 2. Multi-vector 4V SME2 affine + optional ReLU epilogue (`blaze.sme2.epilogue_f32`
+        //    with both 5-arg non-ReLU and 6-arg ReLU=1 forms).
+        for with_relu in [false, true] {
+            let mut b: Builder<_, Full> = Builder::new_in(64, alloc);
+            let fn_sig = b.sig(
+                Conv::C,
+                Variadic::No,
+                &[
+                    Param::of(Ty::PTR),
+                    Param::of(Ty::PTR),
+                    Param::of(Ty::PTR),
+                    Param::of(Ty::I64),
+                    Param::of(Ty::F32),
+                ],
+                &[],
+            );
+            b.set_signature(fn_sig);
+            let entry = b.create_block(BlockKind::Normal);
+            b.begin(entry);
+            let out_p = b.param(Ty::PTR);
+            let src_p = b.param(Ty::PTR);
+            let bias_p = b.param(Ty::PTR);
+            let len = b.param(Ty::I64);
+            let scale = b.param(Ty::F32);
+            if with_relu {
+                let intr_sig = b.sig(
+                    Conv::C,
+                    Variadic::No,
+                    &[
+                        Param::of(Ty::PTR),
+                        Param::of(Ty::PTR),
+                        Param::of(Ty::PTR),
+                        Param::of(Ty::I64),
+                        Param::of(Ty::F32),
+                        Param::of(Ty::I64),
+                    ],
+                    &[],
+                );
+                let relu_flag = b.iconst(Ty::I64, 1);
+                let intr = b.intrinsic("blaze.sme2.epilogue_f32", intr_sig);
+                let _ = b.target_intrinsic(intr, &[out_p, src_p, bias_p, len, scale, relu_flag]);
+            } else {
+                let intr = b.intrinsic("blaze.sme2.epilogue_f32", fn_sig);
+                let _ = b.target_intrinsic(intr, &[out_p, src_p, bias_p, len, scale]);
+            }
+            b.ret(&[]);
+            let func = b.finish_checked().expect("sme2 epilogue LIR finishes");
+            let verified = verify(func.view()).expect("sme2 epilogue LIR verifies");
+            let (emitted, _, _) = emit_mfunc_ssa_a64(verified, &NoNames, default_opts(), alloc)
+                .expect("misel must lower blaze.sme2.epilogue_f32");
+            assert!(emitted.relocs.is_empty(), "sme2 epilogue must emit as local PC-relative stub");
+            let words = collect_words(&emitted.code);
+            assert!(words.contains(&super::super::sme2::smstart()));
+            assert!(words.contains(&super::super::sme2::smstop()));
+            assert!(
+                words.contains(&super::super::sme2::fmla_za_s_vgx4_single(0, 0, 0, 12)),
+                "epilogue stub must use 4-vector FMLA ZA.S VGx4"
+            );
+            assert_eq!(
+                words.contains(&super::super::sme2::fmax_s_x4_single(0, 13)),
+                with_relu,
+                "4-vector FMAX ReLU presence must match with_relu={with_relu}"
+            );
         }
     }
 }

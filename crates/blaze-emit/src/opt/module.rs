@@ -33,8 +33,6 @@ use blaze_lir::{
     superopt::SuperoptOpts,
     verify_in,
 };
-#[cfg(test)]
-use blaze_lir::verify;
 use blaze_own::{Alloc, Vec};
 use blaze_tier::{
     Arch, CallClobbers, Emitted, Machine, Named, Names, Outside, Reg, RegSet, RoutinePlaces,
@@ -44,9 +42,12 @@ use blaze_tier::{
 use super::{
     CallMode, Optimizer,
     abi::{AbiFnInput, CallConvKind, ZeroAbiOpts, ZeroAbiStats, plan_module_abi},
-    bolt::{BoltCallEdge, BoltFn, BoltLayoutStats, BoltOpts, PlacedFn, pack_module_pages},
+    bolt::{
+        BoltCallEdge, BoltFn, BoltLayoutStats, BoltOpts, Bpg2BodyKey, Bpg2View, PlacedFn,
+        pack_module_pages,
+    },
     MidendError, MidendPass, Plant, Staged, is_mega_fn, is_tiny_backend_fast_fn, misel,
-    optimize_opt_midend,
+    optimize_opt_midend_with_bpg2,
 };
 
 /// One input function in a whole-program / crate optimizing compilation batch.
@@ -409,6 +410,23 @@ pub fn compile_module_a64_with_profiles<'a, 'f>(
     opts: OptModuleOpts,
     alloc: Alloc<'a>,
 ) -> Result<OptModuleOut<'a>, TierError> {
+    compile_module_a64_with_bpg2(fns, datums, weights, indirect, None, opts, alloc)
+}
+
+/// Whole-module optimizing compilation with explicit vtable/static [`ModuleDatum`]s, `BPG1`
+/// [`IndirectProfiles`], and optional `BPG2` hardware branch-entropy / block-frequency profile
+/// ([`Bpg2View`]) threaded straight into mid-end `if_convert_with_opts`
+/// (`Bpg2View::should_if_convert_block`), backend `misel::emit_mfunc_ssa_a64_with_bpg2`
+/// (Ext-TSP hot-block layout), and BOLT `pack_module_pages` function weights.
+pub fn compile_module_a64_with_bpg2<'a, 'f>(
+    fns: &[ModuleFn<'f>],
+    datums: &[ModuleDatum<'f>],
+    weights: &dyn SiteWeights,
+    indirect: &dyn IndirectProfiles,
+    bpg2: Option<Bpg2View<'_>>,
+    opts: OptModuleOpts,
+    alloc: Alloc<'a>,
+) -> Result<OptModuleOut<'a>, TierError> {
     if opts.machine.arch != Arch::Arm64 {
         return Err(TierError::Refused {
             tier: TierName::Optimizer,
@@ -469,7 +487,9 @@ pub fn compile_module_a64_with_profiles<'a, 'f>(
             lto_bodies: &lto.bodies,
             by_sym: &input_bodies.by_sym,
         };
-        let staged = optimize_opt_midend(
+        let body_bpg2 = bpg2
+            .and_then(|prof| fns.get(body_idx).map(|f| (prof, Bpg2BodyKey::from(f.symbol))));
+        let staged = optimize_opt_midend_with_bpg2(
             inlined,
             Some(&names),
             opts.machine,
@@ -477,6 +497,7 @@ pub fn compile_module_a64_with_profiles<'a, 'f>(
             opts.auto_vectorize,
             opts.superopt,
             Plant::None,
+            body_bpg2,
             alloc,
         )
         .map_err(MidendError::into_tier)?;
@@ -666,6 +687,10 @@ pub fn compile_module_a64_with_profiles<'a, 'f>(
             let fn_plan = abi_plan.plans.get(idx);
             let scratch_gpr_order = fn_plan.map(|p| p.scratch_gpr_order);
             let preserve_all_cold = fn_plan.is_some_and(|p| p.conv == CallConvKind::ColdPreserveAll);
+            let body_bpg2 = bpg2
+                .and_then(|prof| fns.get(idx).map(|f| (prof, Bpg2BodyKey::from(f.symbol))));
+            let has_bpg2_branches =
+                body_bpg2.is_some_and(|(prof, key)| !prof.body_branches(key).is_empty());
 
             let misel_opts = misel::MIseOpts {
                 machine: opts.machine,
@@ -675,11 +700,17 @@ pub fn compile_module_a64_with_profiles<'a, 'f>(
                 call_clobbers: misel_call_clobs.as_slice(),
                 internal_fast: false,
                 internal_fast_calls: &[],
-                fast_mode: is_mega_fn(view) || is_tiny_backend_fast_fn(view),
+                fast_mode: is_mega_fn(view) || (!has_bpg2_branches && is_tiny_backend_fast_fn(view)),
                 sfi: None,
             };
-            let emit_res = misel::emit_mfunc_ssa_a64(verified, &names, misel_opts, alloc)
-                .map(|(emitted, clobbers, _stats)| (emitted, clobbers));
+            let emit_res = misel::emit_mfunc_ssa_a64_with_bpg2(
+                verified,
+                &names,
+                misel_opts,
+                body_bpg2,
+                alloc,
+            )
+            .map(|(emitted, clobbers, _stats)| (emitted, clobbers));
 
             // `misel` is the module path's one selector: its refusal is the module's error.
             let (emitted, mut clobbers) = emit_res?;
@@ -739,8 +770,16 @@ pub fn compile_module_a64_with_profiles<'a, 'f>(
     // 6. 16 KB Apple Silicon BOLT page-exact layout & hot/cold section packing over the compiled
     //    module's code sizes and post-inline weighted call graph.
     let mut fn_weights: Vec<u64, Alloc<'a>> = Vec::with_capacity_in(n, alloc);
-    for _ in 0..n {
-        fn_weights.push(1);
+    for idx in 0..n {
+        let mut base_w = 1u64;
+        if let Some(prof) = bpg2
+            && let Some(f) = fns.get(idx)
+        {
+            for entry in prof.body_branches(f.symbol) {
+                base_w = base_w.saturating_add(entry.total());
+            }
+        }
+        fn_weights.push(base_w);
     }
     let mut bolt_edges: Vec<BoltCallEdge, Alloc<'a>> = Vec::with_capacity_in(adj.len(), alloc);
     for (idx, opt_func) in opt_funcs.iter().enumerate() {
@@ -834,6 +873,30 @@ impl Optimizer {
             min_devirt_hit_percent: 80,
         };
         compile_module_a64(fns, weights, opts, alloc)
+    }
+
+    /// Whole-program / crate optimizing compilation with an optional `BPG2` profile threaded into
+    /// mid-end `if_convert`, backend Ext-TSP layout (`misel::emit_mfunc_ssa_a64_with_bpg2`), and
+    /// BOLT `pack_module_pages`.
+    pub fn compile_module_a64_with_bpg2<'a, 'f>(
+        &self,
+        fns: &[ModuleFn<'f>],
+        weights: &dyn SiteWeights,
+        bpg2: Option<Bpg2View<'_>>,
+        machine: Machine,
+        policy: InlinePolicy,
+        alloc: Alloc<'a>,
+    ) -> Result<OptModuleOut<'a>, TierError> {
+        let opts = OptModuleOpts {
+            machine,
+            call_mode: self.call_mode,
+            policy,
+            superopt: self.superopt,
+            auto_vectorize: self.auto_vectorize,
+            max_rounds: self.max_rounds,
+            min_devirt_hit_percent: 80,
+        };
+        compile_module_a64_with_bpg2(fns, &[], weights, &NoIndirectProfiles, bpg2, opts, alloc)
     }
 }
 
@@ -1738,6 +1801,249 @@ mod tests {
         assert!(
             !decode_words(&root_out.emitted.code).any(|w| (w & 0xffff_fc1f) == 0xd63f_0000),
             "devirtualized root must contain zero indirect `blr` calls"
+        );
+    }
+
+    #[test]
+    fn compile_module_a64_with_bpg2_flips_block_layout_and_drives_if_convert_entropy() {
+        use blaze_lir::lto::NoIndirectProfiles;
+        use blaze_own::testing::TestHeap;
+
+        use crate::opt::{
+            OptRecordAbiOpts,
+            bolt::{Bpg2BodyKey, Bpg2Profile, BranchEntropyEntry},
+            emit_opt_record_for_machine_with_abi_and_bpg2,
+        };
+
+        let alloc = test_alloc();
+        let empty_names = TableNames(&[]);
+
+        // Part A: Diamond with side-effecting stores so `if_convert` keeps the branch intact
+        // while `compile_module_a64_with_bpg2` threads `Bpg2View` straight into
+        // `misel::emit_mfunc_ssa_a64_with_bpg2` to flip hot-block layout!
+        let sym_layout = Symbol::of_name("opt_bpg2_test::layout_diamond");
+        let (layout_func, layout_br_inst) = {
+            let mut b = Builder::<Alloc<'static>, Full>::new_in(64, alloc);
+            let sig = b.sig(
+                Conv::C,
+                Variadic::No,
+                &[Param::of(Ty::I64), Param::of(Ty::I64), Param::of(Ty::PTR)],
+                &[Param::of(Ty::I64)],
+            );
+            b.set_signature(sig);
+            let [entry, arm_a, arm_b, merge] = [(); 4].map(|_| b.create_block(BlockKind::Normal));
+            b.begin(entry);
+            let cond_x = b.param(Ty::I64);
+            let y = b.param(Ty::I64);
+            let ptr = b.param(Ty::PTR);
+            let zero = b.iconst(Ty::I64, 0);
+            let cmp = b.icmp(IntCond::Ne, cond_x, zero);
+            b.br(Flags::NONE, cmp, (arm_a, &[]), (arm_b, &[]));
+
+            b.begin(arm_a);
+            let k_a = b.iconst(Ty::I64, 0x1357);
+            let a1 = b.binary(Op::Add, Flags::NONE, y, k_a);
+            b.store(Flags::NONE, a1, ptr, 0, MemAttrs::aligned(3));
+            let a2 = b.binary(Op::Xor, Flags::NONE, a1, k_a);
+            b.jump((merge, &[a2]));
+
+            b.begin(arm_b);
+            let k_b = b.iconst(Ty::I64, 0x2469);
+            let b1 = b.binary(Op::Add, Flags::NONE, y, k_b);
+            b.store(Flags::NONE, b1, ptr, 8, MemAttrs::aligned(3));
+            let b2 = b.binary(Op::Xor, Flags::NONE, b1, k_b);
+            b.jump((merge, &[b2]));
+
+            b.begin(merge);
+            let out = b.param(Ty::I64);
+            b.ret(&[out]);
+
+            let f = b.finish_checked().expect("layout diamond builds");
+            let br_inst = u32::try_from(f.view().terminator(entry)).expect("br inst fits u32");
+            (f, br_inst)
+        };
+
+        let prof_favor_a = Bpg2Profile::new_in(
+            &[BranchEntropyEntry {
+                body: sym_layout.0,
+                br_inst: layout_br_inst,
+                taken: 9_950,
+                not_taken: 50,
+                mispredicts: 10,
+            }],
+            &[],
+            TestHeap,
+        );
+        let prof_favor_b = Bpg2Profile::new_in(
+            &[BranchEntropyEntry {
+                body: sym_layout.0,
+                br_inst: layout_br_inst,
+                taken: 50,
+                not_taken: 9_950,
+                mispredicts: 10,
+            }],
+            &[],
+            TestHeap,
+        );
+
+        let mod_opts = OptModuleOpts::for_export(MAC_ARM64);
+        let fns_layout = [ModuleFn {
+            symbol: sym_layout,
+            func: verify(layout_func.view()).expect("layout diamond verifies"),
+            names: &empty_names,
+        }];
+        let out_a = super::compile_module_a64_with_bpg2(
+            &fns_layout,
+            &[],
+            &NoWeights,
+            &NoIndirectProfiles,
+            Some(prof_favor_a.as_view()),
+            mod_opts,
+            alloc,
+        )
+        .expect("compile_module_a64_with_bpg2 (favor_a) succeeds");
+        let out_b = super::compile_module_a64_with_bpg2(
+            &fns_layout,
+            &[],
+            &NoWeights,
+            &NoIndirectProfiles,
+            Some(prof_favor_b.as_view()),
+            mod_opts,
+            alloc,
+        )
+        .expect("compile_module_a64_with_bpg2 (favor_b) succeeds");
+
+        let find_movz_imm = |code: &[u8], imm16: u32| -> usize {
+            decode_words(code)
+                .position(|w| (w & 0x7fe0_0000) == 0x5280_0000 && ((w >> 5) & 0xffff) == imm16)
+                .unwrap_or_else(|| panic!("missing AArch64 MOVZ #{imm16:#x} in emitted code"))
+        };
+        let a_pos_a = find_movz_imm(&out_a.functions[0].emitted.code, 0x1357);
+        let a_pos_b = find_movz_imm(&out_a.functions[0].emitted.code, 0x2469);
+        assert!(
+            a_pos_a < a_pos_b,
+            "module BPG2 favoring arm_a must emit 0x1357 ({a_pos_a}) before 0x2469 ({a_pos_b})"
+        );
+        let b_pos_a = find_movz_imm(&out_b.functions[0].emitted.code, 0x1357);
+        let b_pos_b = find_movz_imm(&out_b.functions[0].emitted.code, 0x2469);
+        assert!(
+            b_pos_b < b_pos_a,
+            "module BPG2 favoring arm_b must emit 0x2469 ({b_pos_b}) before 0x1357 ({b_pos_a})"
+        );
+
+        // Part B: Pure multi-op diamond (`> TRIVIAL_PREDICTABLE_OPS` per arm) proves
+        // `Bpg2View::should_if_convert_block` drives mid-end `if_convert_with_opts`:
+        // - Low-mispredict predictable branch -> branch preserved (TAGE-friendly).
+        // - High-mispredict unpredictable branch -> converted to branchless `csel`.
+        let sym_ifc = Symbol::of_name("opt_bpg2_test::entropy_ifconv");
+        let (ifc_func, ifc_br_inst) = {
+            let mut b = Builder::<Alloc<'static>, Full>::new_in(64, alloc);
+            let sig = b.sig(
+                Conv::C,
+                Variadic::No,
+                &[Param::of(Ty::I64), Param::of(Ty::I64), Param::of(Ty::I64)],
+                &[Param::of(Ty::I64)],
+            );
+            b.set_signature(sig);
+            let [entry, arm_a, arm_b, merge] = [(); 4].map(|_| b.create_block(BlockKind::Normal));
+            b.begin(entry);
+            let cond_x = b.param(Ty::I64);
+            let x = b.param(Ty::I64);
+            let y = b.param(Ty::I64);
+            let zero = b.iconst(Ty::I64, 0);
+            let cmp = b.icmp(IntCond::Ne, cond_x, zero);
+            b.br(Flags::NONE, cmp, (arm_a, &[]), (arm_b, &[]));
+
+            b.begin(arm_a);
+            let a1 = b.binary(Op::Mul, Flags::NONE, x, y);
+            let a2 = b.binary(Op::Xor, Flags::NONE, a1, x);
+            let a3 = b.binary(Op::Add, Flags::NONE, a2, y);
+            let a4 = b.binary(Op::Mul, Flags::NONE, a3, a1);
+            let a5 = b.binary(Op::Xor, Flags::NONE, a4, a2);
+            b.jump((merge, &[a5]));
+
+            b.begin(arm_b);
+            let b1 = b.binary(Op::Add, Flags::NONE, x, y);
+            let b2 = b.binary(Op::Mul, Flags::NONE, b1, y);
+            let b3 = b.binary(Op::Xor, Flags::NONE, b2, x);
+            let b4 = b.binary(Op::Sub, Flags::NONE, b3, b1);
+            let b5 = b.binary(Op::Add, Flags::NONE, b4, b2);
+            b.jump((merge, &[b5]));
+
+            b.begin(merge);
+            let out = b.param(Ty::I64);
+            b.ret(&[out]);
+
+            let f = b.finish_checked().expect("entropy diamond builds");
+            let br_inst = u32::try_from(f.view().terminator(entry)).expect("br inst fits u32");
+            (f, br_inst)
+        };
+
+        let prof_predictable = Bpg2Profile::new_in(
+            &[BranchEntropyEntry {
+                body: sym_ifc.0,
+                br_inst: ifc_br_inst,
+                taken: 9_950,
+                not_taken: 50,
+                mispredicts: 0,
+            }],
+            &[],
+            TestHeap,
+        );
+        let prof_unpredictable = Bpg2Profile::new_in(
+            &[BranchEntropyEntry {
+                body: sym_ifc.0,
+                br_inst: ifc_br_inst,
+                taken: 5_000,
+                not_taken: 5_000,
+                mispredicts: 2_500,
+            }],
+            &[],
+            TestHeap,
+        );
+
+        let ifc_verified = verify(ifc_func.view()).expect("entropy diamond verifies");
+        let (rec_pred, _, _, _) = emit_opt_record_for_machine_with_abi_and_bpg2(
+            ifc_verified,
+            &empty_names,
+            &RoutinePlaces::NONE,
+            OptRecordAbiOpts::for_machine(MAC_ARM64),
+            &[],
+            Some((prof_predictable.as_view(), Bpg2BodyKey::from(sym_ifc))),
+            alloc,
+        )
+        .expect("record emit with predictable BPG2 succeeds");
+        let (rec_unpred, _, _, _) = emit_opt_record_for_machine_with_abi_and_bpg2(
+            ifc_verified,
+            &empty_names,
+            &RoutinePlaces::NONE,
+            OptRecordAbiOpts::for_machine(MAC_ARM64),
+            &[],
+            Some((prof_unpredictable.as_view(), Bpg2BodyKey::from(sym_ifc))),
+            alloc,
+        )
+        .expect("record emit with unpredictable BPG2 succeeds");
+
+        let is_cond_branch = |w: u32| -> bool {
+            // `b.cond` (`0x5400_0000`), `cbz`/`cbnz` (`0x3400_0000` / `0x3500_0000` / `0xb4...`/`0xb5...`),
+            // `tbz`/`tbnz` (`0x3600_0000` / `0x3700_0000` / `0xb6...`/`0xb7...`).
+            (w & 0xff00_0010) == 0x5400_0000
+                || (w & 0x7e00_0000) == 0x3400_0000
+                || (w & 0x7e00_0000) == 0x3600_0000
+        };
+        let is_csel = |w: u32| -> bool { (w & 0x7fe0_0c00) == 0x1a80_0000 };
+
+        assert!(
+            decode_words(&rec_pred.code).any(is_cond_branch),
+            "predictable BPG2 branch (0 mispredicts) must be preserved as a conditional branch"
+        );
+        assert!(
+            !decode_words(&rec_unpred.code).any(is_cond_branch),
+            "unpredictable BPG2 branch (25% mispredicts) must be if-converted to branchless code"
+        );
+        assert!(
+            decode_words(&rec_unpred.code).any(is_csel),
+            "if-converted unpredictable diamond must emit AArch64 csel"
         );
     }
 }

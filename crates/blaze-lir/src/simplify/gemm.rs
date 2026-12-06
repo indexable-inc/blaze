@@ -33,7 +33,7 @@ use super::{
     dce::{Item, NONE, ValFixup, copy_remapped_with_fixups, each, filled, for_each_use},
 };
 use crate::{
-    Block, BlockKind, Flags, Func, IntCond, Op, Ty, View,
+    Block, BlockKind, Flags, FloatCond, Func, IntCond, Op, Ty, View,
     arith::{iconst_value, wide_value},
     cfg::CfgAnalysis,
     func::{Conv, Ext, IntrinsicId, IntrinsicRec, ParamKind, ParamRec, SigId, SigRec},
@@ -55,6 +55,18 @@ pub const SME2_GEMM_I8_I32_INTRINSIC: &str = "blaze.sme2.gemm_i8_i32";
 /// Target intrinsic name emitted for hardware SME2 unsigned `u8 -> u32` (`UMOPA`) GEMM:
 /// `(c: ptr, a: ptr, b: ptr, m: i64, n: i64, k: i64, flags: i64) -> ()`.
 pub const SME2_GEMM_U8_U32_INTRINSIC: &str = "blaze.sme2.gemm_u8_u32";
+
+/// Target intrinsic name emitted for hardware SME2 widening `bf16 -> f32` (`BFMOPA`) GEMM:
+/// `(c: ptr, a: ptr, b: ptr, m: i64, n: i64, k: i64, flags: i64) -> ()`.
+pub const SME2_GEMM_BF16_F32_INTRINSIC: &str = "blaze.sme2.gemm_bf16_f32";
+
+/// Target intrinsic name emitted for hardware SME2 widening `f16 -> f32` (`FMOPA`) GEMM:
+/// `(c: ptr, a: ptr, b: ptr, m: i64, n: i64, k: i64, flags: i64) -> ()`.
+pub const SME2_GEMM_F16_F32_INTRINSIC: &str = "blaze.sme2.gemm_f16_f32";
+
+/// Target intrinsic name emitted for hardware SME2 4-vector multi-vector `f32` affine+ReLU
+/// epilogue: `(out: ptr, src: ptr, bias: ptr, len: i64, scale_bits: i32) -> ()`.
+pub const SME2_EPILOGUE_F32_RELU_INTRINSIC: &str = "blaze.sme2.epilogue_f32_relu";
 
 /// Maximum number of disjoint GEMM nests lowered per function in a single pass.
 const MAX_GEMMS_PER_FUNC: usize = 8;
@@ -338,6 +350,10 @@ fn is_pure_op(op: Op) -> bool {
             | Op::Fadd
             | Op::Fsub
             | Op::Fmul
+            | Op::FminNum
+            | Op::FmaxNum
+            | Op::Fminimum
+            | Op::Fmaximum
             | Op::Fneg
             | Op::Fabs
             | Op::Fma
@@ -528,27 +544,22 @@ fn push_target_intrinsic<A: Allocator>(func: &mut Func<A>, intrinsic: IntrinsicI
     push_inst(func, Op::TargetIntrinsic, Flags::NONE, Ty::NONE, pos, 0)
 }
 
-/// Ensures `"blaze.sme2.gemm_f32"` or `"blaze.sme2.gemm_f64"` with signature
-/// `(c: ptr, a: ptr, b: ptr, m: i64, n: i64, k: i64, flags: i64) -> ()` exists in
-/// `func.intrinsics`, preserving canonical CSR tiling of `sigs`/`sig_params` and
+/// Ensures an SME2 target intrinsic `name` with void-returning C-ABI signature `expected_tys`
+/// exists in `func.intrinsics`, preserving canonical CSR tiling of `sigs`/`sig_params` and
 /// `intrinsics`/`names`.
-fn ensure_sme2_intrinsic<A: Allocator>(func: &mut Func<A>, name: &str) -> IntrinsicId {
+fn ensure_sme2_intrinsic_sig<A: Allocator>(
+    func: &mut Func<A>,
+    name: &str,
+    expected_tys: &[u16],
+) -> IntrinsicId {
     let want = name.as_bytes();
-    let expected_tys: [u16; 7] = [
-        Ty::PTR.0,
-        Ty::PTR.0,
-        Ty::PTR.0,
-        Ty::I64.0,
-        Ty::I64.0,
-        Ty::I64.0,
-        Ty::I64.0,
-    ];
+    let param_count = u16::try_from(expected_tys.len()).unwrap_or(0);
     let c_conv = conv_byte(Conv::C);
     let no_ext = ext_byte(Ext::None);
     let val_kind = param_kind_byte(ParamKind::Value);
 
     let sig_matches = |s: SigRec, params: &[ParamRec]| -> bool {
-        if s.conv != c_conv || s.bits != 0 || s.params != 7 || s.rets != 0 {
+        if s.conv != c_conv || s.bits != 0 || s.params != param_count || s.rets != 0 {
             return false;
         }
         let start = to_idx(s.first);
@@ -585,7 +596,7 @@ fn ensure_sme2_intrinsic<A: Allocator>(func: &mut Func<A>, name: &str) -> Intrin
         Some(row) => row,
         None => {
             let first = to_u32(func.sig_params.len());
-            for &ty in &expected_tys {
+            for &ty in expected_tys {
                 func.sig_params.push(ParamRec {
                     facts: 0,
                     ty,
@@ -596,7 +607,7 @@ fn ensure_sme2_intrinsic<A: Allocator>(func: &mut Func<A>, name: &str) -> Intrin
             let row = to_u32(func.sigs.len());
             func.sigs.push(SigRec {
                 first,
-                params: 7,
+                params: param_count,
                 rets: 0,
                 conv: c_conv,
                 bits: 0,
@@ -615,6 +626,36 @@ fn ensure_sme2_intrinsic<A: Allocator>(func: &mut Func<A>, name: &str) -> Intrin
         sig: sig_row,
     });
     IntrinsicId(id)
+}
+
+/// Ensures an SME2 GEMM intrinsic (`f32`/`f64`/`i8_i32`/`u8_u32`/`bf16_f32`/`f16_f32`) with
+/// signature `(c: ptr, a: ptr, b: ptr, m: i64, n: i64, k: i64, flags: i64) -> ()` exists in
+/// `func.intrinsics`.
+fn ensure_sme2_intrinsic<A: Allocator>(func: &mut Func<A>, name: &str) -> IntrinsicId {
+    const GEMM_TYS: [u16; 7] = [
+        Ty::PTR.0,
+        Ty::PTR.0,
+        Ty::PTR.0,
+        Ty::I64.0,
+        Ty::I64.0,
+        Ty::I64.0,
+        Ty::I64.0,
+    ];
+    ensure_sme2_intrinsic_sig(func, name, &GEMM_TYS)
+}
+
+/// Ensures `"blaze.sme2.epilogue_f32_relu"` with signature
+/// `(out: ptr, src: ptr, bias: ptr, len: i64, scale_bits: i32) -> ()` exists in
+/// `func.intrinsics` (matching `blaze_emit::opt::sme2::emit_sme2_epilogue_f32_kernel_words`).
+fn ensure_sme2_epilogue_intrinsic<A: Allocator>(func: &mut Func<A>, name: &str) -> IntrinsicId {
+    const EPILOGUE_TYS: [u16; 5] = [
+        Ty::PTR.0,
+        Ty::PTR.0,
+        Ty::PTR.0,
+        Ty::I64.0,
+        Ty::I32.0,
+    ];
+    ensure_sme2_intrinsic_sig(func, name, &EPILOGUE_TYS)
 }
 
 /// Copies `outer_preheader`'s terminator (`Op::Jump` or `Op::Br`), redirecting the edge targeting
@@ -1869,13 +1910,17 @@ enum GemmElem {
     I8ToI32,
     /// Widening unsigned `u8 * u8 -> u32` GEMM (`UMOPA`).
     U8ToU32,
+    /// Widening `bf16 * bf16 -> f32` GEMM (`BFMOPA`).
+    Bf16ToF32,
+    /// Widening `f16 * f16 -> f32` GEMM (`FMOPA`).
+    F16ToF32,
 }
 
 impl GemmElem {
     #[inline]
     const fn acc_ty(self) -> Ty {
         match self {
-            Self::F32 => Ty::F32,
+            Self::F32 | Self::Bf16ToF32 | Self::F16ToF32 => Ty::F32,
             Self::F64 => Ty::F64,
             Self::I32 | Self::I8ToI32 | Self::U8ToU32 => Ty::I32,
         }
@@ -1885,7 +1930,7 @@ impl GemmElem {
     const fn acc_bytes(self) -> u64 {
         match self {
             Self::F64 => 8,
-            Self::F32 | Self::I32 | Self::I8ToI32 | Self::U8ToU32 => 4,
+            Self::F32 | Self::Bf16ToF32 | Self::F16ToF32 | Self::I32 | Self::I8ToI32 | Self::U8ToU32 => 4,
         }
     }
 
@@ -1893,7 +1938,7 @@ impl GemmElem {
     const fn acc_shift(self) -> u32 {
         match self {
             Self::F64 => 3,
-            Self::F32 | Self::I32 | Self::I8ToI32 | Self::U8ToU32 => 2,
+            Self::F32 | Self::Bf16ToF32 | Self::F16ToF32 | Self::I32 | Self::I8ToI32 | Self::U8ToU32 => 2,
         }
     }
 
@@ -1902,6 +1947,7 @@ impl GemmElem {
         match self {
             Self::F64 => 8,
             Self::F32 | Self::I32 => 4,
+            Self::Bf16ToF32 | Self::F16ToF32 => 2,
             Self::I8ToI32 | Self::U8ToU32 => 1,
         }
     }
@@ -1911,6 +1957,7 @@ impl GemmElem {
         match self {
             Self::F64 => 3,
             Self::F32 | Self::I32 => 2,
+            Self::Bf16ToF32 | Self::F16ToF32 => 1,
             Self::I8ToI32 | Self::U8ToU32 => 0,
         }
     }
@@ -1922,6 +1969,8 @@ impl GemmElem {
             Self::F64 => Some(SME2_GEMM_F64_INTRINSIC),
             Self::I8ToI32 => Some(SME2_GEMM_I8_I32_INTRINSIC),
             Self::U8ToU32 => Some(SME2_GEMM_U8_U32_INTRINSIC),
+            Self::Bf16ToF32 => Some(SME2_GEMM_BF16_F32_INTRINSIC),
+            Self::F16ToF32 => Some(SME2_GEMM_F16_F32_INTRINSIC),
             Self::I32 => None,
         }
     }
@@ -1929,6 +1978,14 @@ impl GemmElem {
     #[inline]
     const fn supports_neon_4x16(self) -> bool {
         matches!(self, Self::F32 | Self::F64 | Self::I32)
+    }
+
+    /// Widening 16-bit float products (`bf16*bf16` = 16-bit significand, `f16*f16` = 22-bit
+    /// significand) are exact in `f32` (24-bit significand), so `Fadd(acc, Fmul(a, b))` and
+    /// `Fma(a, b, acc)` are both valid inputs to widening SME2 `BFMOPA`/`FMOPA`.
+    #[inline]
+    const fn is_widening_float(self) -> bool {
+        matches!(self, Self::Bf16ToF32 | Self::F16ToF32)
     }
 }
 
@@ -2291,9 +2348,96 @@ fn affine_to_elem_strides(aff: AffinePtr, elem_bytes: u64) -> Option<[DimStride;
     Some([s0, s1, s2])
 }
 
+/// Matches a `bf16 -> f32` widening load sequence inside `in_outer`:
+/// `Bitcast(f32, Shl(i32, Zext|Sext(i32, Load(i16)), 16))` -> returns the `Load(i16)` SSA value.
+fn extract_bf16_load(
+    view: &View<'_>,
+    val: u32,
+    in_outer: &[bool],
+    inst_block: &[u32],
+) -> Option<u32> {
+    let vi = to_idx(val);
+    if !at(in_outer, to_idx(at(inst_block, vi)))
+        || view.op(vi) != Op::Bitcast
+        || Ty(at(view.tys, vi)) != Ty::F32
+    {
+        return None;
+    }
+    let shl_v = at(view.data, vi);
+    let si = to_idx(shl_v);
+    if !at(in_outer, to_idx(at(inst_block, si)))
+        || view.op(si) != Op::Shl
+        || Ty(at(view.tys, si)) != Ty::I32
+    {
+        return None;
+    }
+    let spos = to_idx(at(view.data, si));
+    let ext_v = at(view.extra, spos);
+    let amt_v = at(view.extra, spos + 1);
+    if const_u64(view, to_idx(amt_v)) != Some(16) {
+        return None;
+    }
+    let ei = to_idx(ext_v);
+    if !at(in_outer, to_idx(at(inst_block, ei)))
+        || !matches!(view.op(ei), Op::Zext | Op::Sext)
+        || Ty(at(view.tys, ei)) != Ty::I32
+    {
+        return None;
+    }
+    let ld_v = at(view.data, ei);
+    let li = to_idx(ld_v);
+    if at(in_outer, to_idx(at(inst_block, li)))
+        && view.op(li) == Op::Load
+        && Ty(at(view.tys, li)) == Ty::I16
+    {
+        Some(ld_v)
+    } else {
+        None
+    }
+}
+
+/// Matches an `f16 -> f32` widening load sequence inside `in_outer`:
+/// either `Fpext(f32, Load(f16))` or `Fpext(f32, Bitcast(f16, Load(i16)))` -> returns the `Load`.
+fn extract_f16_load(
+    view: &View<'_>,
+    val: u32,
+    in_outer: &[bool],
+    inst_block: &[u32],
+) -> Option<u32> {
+    let vi = to_idx(val);
+    if !at(in_outer, to_idx(at(inst_block, vi)))
+        || view.op(vi) != Op::Fpext
+        || Ty(at(view.tys, vi)) != Ty::F32
+    {
+        return None;
+    }
+    let src_v = at(view.data, vi);
+    let si = to_idx(src_v);
+    if !at(in_outer, to_idx(at(inst_block, si))) || Ty(at(view.tys, si)) != Ty::F16 {
+        return None;
+    }
+    match view.op(si) {
+        Op::Load => Some(src_v),
+        Op::Bitcast => {
+            let ld_v = at(view.data, si);
+            let li = to_idx(ld_v);
+            if at(in_outer, to_idx(at(inst_block, li)))
+                && view.op(li) == Op::Load
+                && Ty(at(view.tys, li)) == Ty::I16
+            {
+                Some(ld_v)
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
 /// Extracts `(elem_kind, lhs_load, rhs_load)` from the two multiplicands of `match_mac`,
-/// supporting uniform `f32`/`f64`/`i32` loads as well as widening `Sext(load i8)` (`i8 -> i32`)
-/// and `Zext(load i8)` (`u8 -> u32`) inputs.
+/// supporting uniform `f32`/`f64`/`i32` loads as well as widening `Sext(load i8)` (`i8 -> i32`),
+/// `Zext(load i8)` (`u8 -> u32`), `bf16 -> f32` (`u16` load + `shl 16` + `bitcast f32`), and
+/// `f16 -> f32` (`fpext` of `load f16` or `bitcast(f16, load i16)`).
 fn extract_gemm_input_loads(
     view: &View<'_>,
     lhs_val: u32,
@@ -2317,6 +2461,20 @@ fn extract_gemm_input_loads(
             && Ty(at(view.tys, ri)) == Ty::F32
         {
             return Some((GemmElem::F32, lhs_val, rhs_val));
+        }
+        if let (Some(l_ld), Some(r_ld)) = (
+            extract_bf16_load(view, lhs_val, in_outer, inst_block),
+            extract_bf16_load(view, rhs_val, in_outer, inst_block),
+        ) && l_ld != r_ld
+        {
+            return Some((GemmElem::Bf16ToF32, l_ld, r_ld));
+        }
+        if let (Some(l_ld), Some(r_ld)) = (
+            extract_f16_load(view, lhs_val, in_outer, inst_block),
+            extract_f16_load(view, rhs_val, in_outer, inst_block),
+        ) && l_ld != r_ld
+        {
+            return Some((GemmElem::F16ToF32, l_ld, r_ld));
         }
         return None;
     }
@@ -3481,18 +3639,471 @@ fn emit_gemm_lowered<A: Allocator + Copy>(
 }
 
 // ---------------------------------------------------------------------------
+// Post-GEMM 1D `f32` Affine + ReLU Epilogue Recognition & SME2 Lowering
+// ---------------------------------------------------------------------------
+
+/// Recognized 1D `f32` affine+ReLU epilogue loop:
+/// `for i in 0..len { out[i] = max(0.0f32, src[i] * scale + bias[i]); }` (supporting both
+/// in-place `out == src` and disjoint `out != src`).
+struct EpilogueKernel<A: Allocator> {
+    out_ptr: u32,
+    out_const_off: i64,
+    src_ptr: u32,
+    src_const_off: i64,
+    bias_ptr: u32,
+    bias_const_off: i64,
+    scale_val: u32,
+    len_dim: u32,
+    len_ty: Ty,
+    len_signed: bool,
+    in_place_src: bool,
+    in_place_bias: bool,
+    preheader: u32,
+    header: u32,
+    exit: u32,
+    pre_args: Vec<u32, A>,
+    exit_args: Vec<u32, A>,
+    in_loop: Vec<bool, A>,
+}
+
+#[derive(Clone, Copy)]
+struct EpiloguePlan {
+    check_out_src: bool,
+    check_out_bias: bool,
+    dispatch_blk: u32,
+}
+
+#[inline]
+const fn epilogue_planned_blocks(needs_alias: bool) -> u32 {
+    // dim_guard + [alias_guard] + sme2_epilogue_call
+    if needs_alias { 3 } else { 2 }
+}
+
+/// Extracts `x` from `max(0.0f32, x)` encoded as `FmaxNum`/`Fmaximum` or `Select(Fcmp(x, 0.0), ...)`.
+fn match_f32_relu(view: &View<'_>, val: u32) -> Option<u32> {
+    let vi = to_idx(val);
+    if Ty(at(view.tys, vi)) != Ty::F32 {
+        return None;
+    }
+    match view.op(vi) {
+        Op::FmaxNum | Op::Fmaximum => {
+            let pos = to_idx(at(view.data, vi));
+            let a = at(view.extra, pos);
+            let b = at(view.extra, pos + 1);
+            if is_zero_elem_const(view, to_idx(b), Ty::F32) {
+                Some(a)
+            } else if is_zero_elem_const(view, to_idx(a), Ty::F32) {
+                Some(b)
+            } else {
+                None
+            }
+        }
+        Op::Select => {
+            let pos = to_idx(at(view.data, vi));
+            let cond = at(view.extra, pos);
+            let t_val = at(view.extra, pos + 1);
+            let f_val = at(view.extra, pos + 2);
+            let ci = to_idx(cond);
+            if view.op(ci) != Op::Fcmp {
+                return None;
+            }
+            let cpos = to_idx(at(view.data, ci));
+            let fcond = FloatCond::from_word(at(view.extra, cpos))?;
+            let ca = at(view.extra, cpos + 1);
+            let cb = at(view.extra, cpos + 2);
+            if is_zero_elem_const(view, to_idx(cb), Ty::F32) {
+                let pick_t = matches!(
+                    fcond,
+                    FloatCond::Ogt | FloatCond::Oge | FloatCond::Ugt | FloatCond::Uge
+                );
+                let pick_f = matches!(
+                    fcond,
+                    FloatCond::Olt | FloatCond::Ole | FloatCond::Ult | FloatCond::Ule
+                );
+                if pick_t && t_val == ca && is_zero_elem_const(view, to_idx(f_val), Ty::F32) {
+                    return Some(ca);
+                }
+                if pick_f && f_val == ca && is_zero_elem_const(view, to_idx(t_val), Ty::F32) {
+                    return Some(ca);
+                }
+            } else if is_zero_elem_const(view, to_idx(ca), Ty::F32) {
+                let pick_t = matches!(
+                    fcond,
+                    FloatCond::Olt | FloatCond::Ole | FloatCond::Ult | FloatCond::Ule
+                );
+                let pick_f = matches!(
+                    fcond,
+                    FloatCond::Ogt | FloatCond::Oge | FloatCond::Ugt | FloatCond::Uge
+                );
+                if pick_t && t_val == cb && is_zero_elem_const(view, to_idx(f_val), Ty::F32) {
+                    return Some(cb);
+                }
+                if pick_f && f_val == cb && is_zero_elem_const(view, to_idx(t_val), Ty::F32) {
+                    return Some(cb);
+                }
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
+/// Attempts to recognize a single-level counted `f32` affine+ReLU epilogue loop at `counted[idx]`.
+fn detect_epilogue_loop<A: Allocator + Copy>(
+    view: &View<'_>,
+    cfg: &CfgInfo<A>,
+    counted: &[CountedLoop<A>],
+    all_natural_loops: &[(u32, u32)],
+    idx: usize,
+    alloc: A,
+) -> Option<EpilogueKernel<A>> {
+    let lp = counted.get(idx)?;
+    let blocks = view.blocks();
+
+    // 1. Canonical single-level loop shape (1 block if rotated, 2 if HeaderBody), no inner loops.
+    if lp.is_rotated {
+        if lp.block_count != 1 || lp.header != lp.latch {
+            return None;
+        }
+    } else if lp.block_count != 2
+        || lp.body_entry != lp.latch
+        || !view.params(Block(lp.body_entry)).is_empty()
+    {
+        return None;
+    }
+    for &(h, l) in all_natural_loops {
+        if at(&lp.in_loop, to_idx(h)) && (h != lp.header || l != lp.latch) {
+            return None;
+        }
+    }
+
+    // 2. Bound & exit args must be defined outside `lp` and dominate `lp.preheader`; no SSA value
+    //    defined inside `lp` may escape outside `lp`.
+    let bound_blk = at(&cfg.inst_block, to_idx(lp.bound));
+    if at(&lp.in_loop, to_idx(bound_blk)) || !cfg.dominates(bound_blk, lp.preheader) {
+        return None;
+    }
+    for &arg in &lp.exit_args {
+        let ab = at(&cfg.inst_block, to_idx(arg));
+        if at(&lp.in_loop, to_idx(ab)) || !cfg.dominates(ab, lp.preheader) {
+            return None;
+        }
+    }
+    for b in 0..blocks {
+        let b32 = to_u32(b);
+        if at(&lp.in_loop, b) {
+            if view.block_kind(Block(b32)) != BlockKind::Normal {
+                return None;
+            }
+            let term = view.terminator(Block(b32));
+            let op = view.op(term);
+            let allowed_br = (b32 == lp.header && !lp.is_rotated) || (b32 == lp.latch && lp.is_rotated);
+            if op == Op::Br {
+                if !allowed_br {
+                    return None;
+                }
+            } else if op != Op::Jump {
+                return None;
+            }
+            let mut exit_ok = true;
+            each(view, term, |item| {
+                if let Item::Edge(edge) = item
+                    && !at(&lp.in_loop, to_idx(edge.block))
+                    && edge.block != lp.exit
+                {
+                    exit_ok = false;
+                }
+            });
+            if !exit_ok {
+                return None;
+            }
+        } else {
+            for inst in view.block(Block(b32)) {
+                let mut bad = false;
+                for_each_use(view, inst, |v| {
+                    if at(&lp.in_loop, to_idx(at(&cfg.inst_block, to_idx(v)))) {
+                        bad = true;
+                    }
+                });
+                if bad {
+                    return None;
+                }
+            }
+        }
+    }
+
+    // 3. Collect all memory ops inside `lp`: require exactly 2 `f32` loads and 1 `f32` store.
+    let mut loads: Vec<u32, A> = Vec::new_in(alloc);
+    let mut stores: Vec<u32, A> = Vec::new_in(alloc);
+    for b in 0..blocks {
+        if !at(&lp.in_loop, b) {
+            continue;
+        }
+        for inst in view.block(Block(to_u32(b))) {
+            let op = view.op(inst);
+            match op {
+                Op::Param | Op::Jump | Op::Br => {}
+                Op::Load => {
+                    if view.flags(inst).contains(Flags::VOLATILE) {
+                        return None;
+                    }
+                    loads.push(to_u32(inst));
+                }
+                Op::Store => {
+                    if view.flags(inst).contains(Flags::VOLATILE) {
+                        return None;
+                    }
+                    stores.push(to_u32(inst));
+                }
+                _ => {
+                    if !is_pure_op(op) {
+                        return None;
+                    }
+                }
+            }
+        }
+    }
+    if stores.len() != 1 || loads.len() != 2 {
+        return None;
+    }
+
+    let store_out = at(&stores, 0);
+    let st_i = to_idx(store_out);
+    let st_pos = to_idx(at(view.data, st_i));
+    let store_val = at(view.extra, st_pos);
+    let store_ptr = at(view.extra, st_pos + 1);
+    let store_off = at(view.extra, st_pos + 2).cast_signed();
+    if Ty(at(view.tys, to_idx(store_val))) != Ty::F32 {
+        return None;
+    }
+
+    // 4. Match `max(0.0f32, src[i] * scale + bias[i])`.
+    let affine_val = match_f32_relu(view, store_val)?;
+    let (mul_a, mul_b, add_c, _fl, _fused) = match_mac(view, affine_val, Ty::F32)?;
+    let bias_load = add_c;
+    let bi = to_idx(bias_load);
+    if !at(&lp.in_loop, to_idx(at(&cfg.inst_block, bi)))
+        || view.op(bi) != Op::Load
+        || Ty(at(view.tys, bi)) != Ty::F32
+    {
+        return None;
+    }
+
+    let is_loop_f32_load = |v: u32| -> bool {
+        let vi = to_idx(v);
+        at(&lp.in_loop, to_idx(at(&cfg.inst_block, vi)))
+            && view.op(vi) == Op::Load
+            && Ty(at(view.tys, vi)) == Ty::F32
+    };
+    let is_inv_f32 = |v: u32| -> bool {
+        let vi = to_idx(v);
+        let vb = at(&cfg.inst_block, vi);
+        Ty(at(view.tys, vi)) == Ty::F32 && !at(&lp.in_loop, to_idx(vb)) && cfg.dominates(vb, lp.preheader)
+    };
+    let (src_load, scale_val) = if is_loop_f32_load(mul_a) && is_inv_f32(mul_b) {
+        (mul_a, mul_b)
+    } else if is_loop_f32_load(mul_b) && is_inv_f32(mul_a) {
+        (mul_b, mul_a)
+    } else {
+        return None;
+    };
+
+    if src_load == bias_load {
+        return None;
+    }
+    for &ld in &loads {
+        if ld != src_load && ld != bias_load {
+            return None;
+        }
+    }
+
+    // 5. Verify unit-stride contiguous `f32` affine addresses for `out[i]`, `src[i]`, `bias[i]`.
+    let ep_nest = NestRef {
+        loops: [lp, lp, lp],
+        in_outer: &lp.in_loop,
+        inst_block: &cfg.inst_block,
+    };
+    let out_aff = eval_affine_ptr(view, store_ptr, store_off, &ep_nest)?;
+    let eval_ld = |ld: u32| -> Option<AffinePtr> {
+        let li = to_idx(ld);
+        let lp_pos = to_idx(at(view.data, li));
+        eval_affine_ptr(view, at(view.extra, lp_pos), at(view.extra, lp_pos + 1).cast_signed(), &ep_nest)
+    };
+    let src_aff = eval_ld(src_load)?;
+    let bias_aff = eval_ld(bias_load)?;
+
+    let unit_1d = [DimStride::Const(1), DimStride::Zero, DimStride::Zero];
+    if affine_to_elem_strides(out_aff, 4)? != unit_1d
+        || affine_to_elem_strides(src_aff, 4)? != unit_1d
+        || affine_to_elem_strides(bias_aff, 4)? != unit_1d
+    {
+        return None;
+    }
+
+    // Reject statically shifted same-base aliasing (exact `out_aff == src_aff` in-place is safe).
+    if out_aff.base == src_aff.base && out_aff.off.const_off != src_aff.off.const_off {
+        return None;
+    }
+    if out_aff.base == bias_aff.base && out_aff.off.const_off != bias_aff.off.const_off {
+        return None;
+    }
+    for &ptr_v in &[out_aff.base, src_aff.base, bias_aff.base] {
+        let pb = at(&cfg.inst_block, to_idx(ptr_v));
+        if at(&lp.in_loop, to_idx(pb)) || !cfg.dominates(pb, lp.preheader) {
+            return None;
+        }
+    }
+
+    Some(EpilogueKernel {
+        out_ptr: out_aff.base,
+        out_const_off: out_aff.off.const_off,
+        src_ptr: src_aff.base,
+        src_const_off: src_aff.off.const_off,
+        bias_ptr: bias_aff.base,
+        bias_const_off: bias_aff.off.const_off,
+        scale_val,
+        len_dim: lp.bound,
+        len_ty: lp.iv_ty,
+        len_signed: lp.is_signed,
+        in_place_src: out_aff == src_aff,
+        in_place_bias: out_aff == bias_aff,
+        preheader: lp.preheader,
+        header: lp.header,
+        exit: lp.exit,
+        pre_args: copy_u32_vec(&lp.pre_args, alloc),
+        exit_args: copy_u32_vec(&lp.exit_args, alloc),
+        in_loop: copy_bool_vec(&lp.in_loop, alloc),
+    })
+}
+
+/// Emits the runtime guard(s) and guarded `"blaze.sme2.epilogue_f32_relu"` call for an `EpilogueKernel`.
+fn emit_epilogue_lowered<A: Allocator + Copy>(
+    ep: &EpilogueKernel<A>,
+    opts: GemmOpts,
+    plan: EpiloguePlan,
+    val_map: &[u32],
+    func: &mut Func<A>,
+    alloc: A,
+) -> Result<(), SimplifyError> {
+    let min_len = opts.min_sme2_dim.max(1);
+    let needs_alias = plan.check_out_src || plan.check_out_bias;
+
+    let mut pre_args_new: Vec<u32, A> = Vec::with_capacity_in(ep.pre_args.len(), alloc);
+    for &a in &ep.pre_args {
+        pre_args_new.push(at(val_map, to_idx(a)));
+    }
+    let mut exit_args_new: Vec<u32, A> = Vec::with_capacity_in(ep.exit_args.len(), alloc);
+    for &a in &ep.exit_args {
+        exit_args_new.push(at(val_map, to_idx(a)));
+    }
+
+    let mut next_blk = plan.dispatch_blk;
+    let _dim_guard_blk = next_blk;
+    next_blk += 1;
+    let alias_guard_blk = if needs_alias {
+        let b = next_blk;
+        next_blk += 1;
+        b
+    } else {
+        NONE
+    };
+    let sme2_call_blk = next_blk;
+    next_blk += 1;
+
+    let after_dim_target = if needs_alias { alias_guard_blk } else { sme2_call_blk };
+
+    // --- Block: `dim_guard_blk` ---
+    let _ = begin_block(func, BlockKind::Normal);
+    let out_base = emit_ptr_with_const_off(func, at(val_map, to_idx(ep.out_ptr)), ep.out_const_off);
+    let src_base = if ep.in_place_src {
+        out_base
+    } else {
+        emit_ptr_with_const_off(func, at(val_map, to_idx(ep.src_ptr)), ep.src_const_off)
+    };
+    let bias_base = if ep.in_place_bias {
+        out_base
+    } else {
+        emit_ptr_with_const_off(func, at(val_map, to_idx(ep.bias_ptr)), ep.bias_const_off)
+    };
+    let len_raw = at(val_map, to_idx(ep.len_dim));
+    let len64 = emit_i64_from_val(func, len_raw, ep.len_ty);
+
+    let k_min = push_iconst(func, Ty::I64, min_len);
+    let k_max = push_iconst(func, Ty::I64, MAX_SAFE_DIM);
+    let ok_min = push_icmp(func, IntCond::Uge, len64, k_min);
+    let ok_max = push_icmp(func, IntCond::Ule, len64, k_max);
+    let mut safe = push_bin(func, Op::And, Flags::NONE, Ty::I1, ok_min, ok_max);
+    if ep.len_signed {
+        let z = push_iconst(func, ep.len_ty, 0);
+        let ok_pos = push_icmp(func, IntCond::Sgt, len_raw, z);
+        safe = push_bin(func, Op::And, Flags::NONE, Ty::I1, safe, ok_pos);
+    }
+    push_br(func, safe, after_dim_target, &[], ep.header, &pre_args_new);
+
+    // --- Optional Block: `alias_guard_blk` ---
+    if needs_alias {
+        let _ = begin_block(func, BlockKind::Normal);
+        let sh2 = push_iconst(func, Ty::I64, 2);
+        let bytes = push_bin(func, Op::Shl, Flags::NONE, Ty::I64, len64, sh2);
+        let out_addr = push_inst(func, Op::PtrAddr, Flags::NONE, Ty::I64, out_base, 0);
+        let mut alias_ok = NONE;
+        if plan.check_out_src {
+            let src_addr = push_inst(func, Op::PtrAddr, Flags::NONE, Ty::I64, src_base, 0);
+            let d_os = push_bin(func, Op::Sub, Flags::NONE, Ty::I64, out_addr, src_addr);
+            let d_so = push_inst(func, Op::Neg, Flags::NONE, Ty::I64, d_os, 0);
+            let dist_os = push_bin(func, Op::Umin, Flags::NONE, Ty::I64, d_os, d_so);
+            alias_ok = push_icmp(func, IntCond::Uge, dist_os, bytes);
+        }
+        if plan.check_out_bias {
+            let bias_addr = push_inst(func, Op::PtrAddr, Flags::NONE, Ty::I64, bias_base, 0);
+            let d_ob = push_bin(func, Op::Sub, Flags::NONE, Ty::I64, out_addr, bias_addr);
+            let d_bo = push_inst(func, Op::Neg, Flags::NONE, Ty::I64, d_ob, 0);
+            let dist_ob = push_bin(func, Op::Umin, Flags::NONE, Ty::I64, d_ob, d_bo);
+            let ok_ob = push_icmp(func, IntCond::Uge, dist_ob, bytes);
+            alias_ok = if alias_ok == NONE {
+                ok_ob
+            } else {
+                push_bin(func, Op::And, Flags::NONE, Ty::I1, alias_ok, ok_ob)
+            };
+        }
+        push_br(func, alias_ok, sme2_call_blk, &[], ep.header, &pre_args_new);
+    }
+
+    // --- Block: `sme2_call_blk` ---
+    let _ = begin_block(func, BlockKind::Normal);
+    let intr_id = ensure_sme2_epilogue_intrinsic(func, SME2_EPILOGUE_F32_RELU_INTRINSIC);
+    let scale_remapped = at(val_map, to_idx(ep.scale_val));
+    let scale_bits = push_inst(func, Op::Bitcast, Flags::NONE, Ty::I32, scale_remapped, 0);
+    push_target_intrinsic(func, intr_id, &[out_base, src_base, bias_base, len64, scale_bits]);
+    push_jump(func, ep.exit, &exit_args_new);
+
+    if to_u32(func.block_starts.len()) != next_blk {
+        return Err(SimplifyError::Refused {
+            inst: to_idx(ep.header),
+            what: "SME2 epilogue lowering block count mismatch",
+        });
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
 // Public Entrypoint
 // ---------------------------------------------------------------------------
 
-/// Detects triple-nested GEMM loops (`i-k-j` and `i-j-k`, `f32`/`f64`/`i32`) and lowers them to
-/// a guarded hardware SME2 intrinsic (`"blaze.sme2.gemm_f32"` / `"blaze.sme2.gemm_f64"`) and/or
-/// a universal 4x16 NEON register-blocked micro-kernel (`16` 128-bit vector accumulators).
+/// Detects triple-nested GEMM loops (`i-k-j` and `i-j-k`, `f32`/`f64`/`i32`/`i8`/`u8`/`bf16`/`f16`)
+/// and post-GEMM 1D `f32` affine+ReLU epilogue loops, lowering them to guarded hardware SME2
+/// intrinsics (`"blaze.sme2.gemm_*"` / `"blaze.sme2.epilogue_f32_relu"`) and/or a universal 4x16 NEON
+/// register-blocked micro-kernel (`16` 128-bit vector accumulators).
 pub fn optimize_gemm_loops<A: Allocator + Copy>(
     view: View<'_>,
     opts: GemmOpts,
     alloc: A,
 ) -> Result<GemmOutput<A>, SimplifyError> {
-    if view.head.ptr_bits != 64 || view.blocks() < 4 || (!opts.enable_sme2 && !opts.enable_neon_4x16) {
+    if view.head.ptr_bits != 64
+        || (!opts.enable_sme2 && !opts.enable_neon_4x16)
+        || view.blocks() < 2
+        || (!opts.enable_sme2 && view.blocks() < 4)
+    {
         return Ok(GemmOutput {
             func: view.to_func_in(alloc),
             stats: GemmStats::default(),
@@ -3501,7 +4112,7 @@ pub fn optimize_gemm_loops<A: Allocator + Copy>(
 
     let cfg = CfgInfo::build(&view, alloc);
     let (counted, all_natural_loops) = discover_counted_loops(&view, &cfg, alloc);
-    if counted.len() < 3 {
+    if counted.is_empty() || (!opts.enable_sme2 && counted.len() < 3) {
         return Ok(GemmOutput {
             func: view.to_func_in(alloc),
             stats: GemmStats::default(),
@@ -3514,44 +4125,80 @@ pub fn optimize_gemm_loops<A: Allocator + Copy>(
     let mut claimed_preheaders = filled(blocks, false, &alloc);
     let mut kernels: Vec<GemmKernel<A>, A> = Vec::new_in(alloc);
 
-    for outer_idx in 0..counted.len() {
-        if kernels.len() >= MAX_GEMMS_PER_FUNC {
-            break;
-        }
-        let Some(k) = detect_gemm_nest(&view, &cfg, &counted, &all_natural_loops, outer_idx, alloc) else {
-            continue;
-        };
-        if at(&claimed_preheaders, to_idx(k.outer_preheader)) {
-            continue;
-        }
-        let mut overlaps = false;
-        for b in 0..blocks {
-            if at(&k.outer_blocks, b) && at(&claimed_blocks, b) {
-                overlaps = true;
+    if counted.len() >= 3 {
+        for outer_idx in 0..counted.len() {
+            if kernels.len() >= MAX_GEMMS_PER_FUNC {
                 break;
             }
-        }
-        if overlaps {
-            continue;
-        }
-        set_at(&mut claimed_preheaders, to_idx(k.outer_preheader), true);
-        for b in 0..blocks {
-            if at(&k.outer_blocks, b) {
-                set_at(&mut claimed_blocks, b, true);
+            let Some(k) = detect_gemm_nest(&view, &cfg, &counted, &all_natural_loops, outer_idx, alloc) else {
+                continue;
+            };
+            if at(&claimed_preheaders, to_idx(k.outer_preheader)) {
+                continue;
             }
+            let mut overlaps = false;
+            for b in 0..blocks {
+                if at(&k.outer_blocks, b) && at(&claimed_blocks, b) {
+                    overlaps = true;
+                    break;
+                }
+            }
+            if overlaps {
+                continue;
+            }
+            set_at(&mut claimed_preheaders, to_idx(k.outer_preheader), true);
+            for b in 0..blocks {
+                if at(&k.outer_blocks, b) {
+                    set_at(&mut claimed_blocks, b, true);
+                }
+            }
+            kernels.push(k);
         }
-        kernels.push(k);
     }
 
-    if kernels.is_empty() {
+    // When SME2 is enabled, also collect disjoint 1D `f32` affine+ReLU epilogue loops.
+    let mut epilogues: Vec<EpilogueKernel<A>, A> = Vec::new_in(alloc);
+    if opts.enable_sme2 {
+        for idx in 0..counted.len() {
+            if epilogues.len() >= MAX_GEMMS_PER_FUNC {
+                break;
+            }
+            let Some(ep) = detect_epilogue_loop(&view, &cfg, &counted, &all_natural_loops, idx, alloc) else {
+                continue;
+            };
+            if at(&claimed_preheaders, to_idx(ep.preheader)) {
+                continue;
+            }
+            let mut overlaps = false;
+            for b in 0..blocks {
+                if at(&ep.in_loop, b) && at(&claimed_blocks, b) {
+                    overlaps = true;
+                    break;
+                }
+            }
+            if overlaps {
+                continue;
+            }
+            set_at(&mut claimed_preheaders, to_idx(ep.preheader), true);
+            for b in 0..blocks {
+                if at(&ep.in_loop, b) {
+                    set_at(&mut claimed_blocks, b, true);
+                }
+            }
+            epilogues.push(ep);
+        }
+    }
+
+    if kernels.is_empty() && epilogues.is_empty() {
         return Ok(GemmOutput {
             func: view.to_func_in(alloc),
             stats: GemmStats::default(),
         });
     }
 
-    // Plan lowering paths and compute exact appended block indices for every selected GEMM.
+    // Plan lowering paths and compute exact appended block indices for every selected GEMM & epilogue.
     let mut plans: Vec<LowerPlan, A> = Vec::with_capacity_in(kernels.len(), alloc);
+    let mut ep_plans: Vec<EpiloguePlan, A> = Vec::with_capacity_in(epilogues.len(), alloc);
     let mut stats = GemmStats::default();
     let mut next_blk = to_u32(blocks);
     let mut preheader_redirect = filled(blocks, NONE, &alloc);
@@ -3561,7 +4208,8 @@ pub fn optimize_gemm_loops<A: Allocator + Copy>(
         let compact_strides = k.lda.matches_bound(&view, k.k_dim)
             && k.ldb.matches_bound(&view, k.n_dim)
             && k.ldc.matches_bound(&view, k.n_dim);
-        let sme2_rounding_ok = !k.elem.acc_ty().is_float() || k.use_fused_fma;
+        let sme2_rounding_ok =
+            !k.elem.acc_ty().is_float() || k.use_fused_fma || k.elem.is_widening_float();
         let emit_sme2 =
             opts.enable_sme2 && k.elem.sme2_intrinsic().is_some() && compact_strides && sme2_rounding_ok;
         let emit_neon = opts.enable_neon_4x16 && k.elem.supports_neon_4x16();
@@ -3598,7 +4246,26 @@ pub fn optimize_gemm_loops<A: Allocator + Copy>(
         });
     }
 
-    if stats.gemms_detected == 0 {
+    let mut epilogues_planned = 0u32;
+    for ep in &epilogues {
+        let check_out_src = !ep.in_place_src && !provably_noalias_bases(&view, ep.out_ptr, ep.src_ptr);
+        let check_out_bias =
+            !ep.in_place_bias && !provably_noalias_bases(&view, ep.out_ptr, ep.bias_ptr);
+        let dispatch_blk = next_blk;
+        next_blk += epilogue_planned_blocks(check_out_src || check_out_bias);
+        stats.sme2_lowered += 1;
+        epilogues_planned += 1;
+
+        set_at(&mut preheader_redirect, to_idx(ep.preheader), dispatch_blk);
+        set_at(&mut preheader_old_header, to_idx(ep.preheader), ep.header);
+        ep_plans.push(EpiloguePlan {
+            check_out_src,
+            check_out_bias,
+            dispatch_blk,
+        });
+    }
+
+    if stats.gemms_detected == 0 && epilogues_planned == 0 {
         return Ok(GemmOutput {
             func: view.to_func_in(alloc),
             stats,
@@ -3649,6 +4316,13 @@ pub fn optimize_gemm_loops<A: Allocator + Copy>(
     for (k, &plan) in kernels.iter().zip(plans.iter()) {
         if plan.dispatch_blk != NONE {
             emit_gemm_lowered(&view, k, opts, plan, &val_map, &mut func, alloc)?;
+        }
+    }
+
+    // Append lowered SME2 multi-vector epilogue blocks for each selected affine+ReLU loop.
+    for (ep, &plan) in epilogues.iter().zip(ep_plans.iter()) {
+        if plan.dispatch_blk != NONE {
+            emit_epilogue_lowered(ep, opts, plan, &val_map, &mut func, alloc)?;
         }
     }
 
@@ -4823,5 +5497,409 @@ mod tests {
         assert_eq!(fma_out.stats.sme2_lowered, 1);
         let fma_args = find_intrinsic_call(fma_out.func.view(), SME2_GEMM_F32_INTRINSIC).unwrap();
         assert_eq!(const_u64(&fma_out.func.view(), fma_args[6] as usize), Some(0));
+    }
+
+    /// Builds `fn gemm_bf16_f32(c: *mut f32, a: *const u16, b: *const u16, m: u64, n: u64, k: u64)`
+    /// computing `C[i*n + j] += bf16_to_f32(A[i*k + kk]) * bf16_to_f32(B[kk*n + j])` where
+    /// `bf16_to_f32(u) = f32::from_bits((u as u32) << 16)`.
+    fn build_ikj_bf16_f32_gemm(c_noalias: bool) -> Func<TestHeap> {
+        let mut b = Builder::<TestHeap, Full>::new_in(64, TestHeap);
+        let mut c_param = Param::of(Ty::PTR);
+        if c_noalias {
+            c_param.facts = Facts {
+                bits: ParamFactsRec::NOALIAS,
+                ..Facts::default()
+            };
+        }
+        let sig = b.sig(
+            Conv::C,
+            Variadic::No,
+            &[
+                c_param,
+                Param::of(Ty::PTR),
+                Param::of(Ty::PTR),
+                Param::of(Ty::I64),
+                Param::of(Ty::I64),
+                Param::of(Ty::I64),
+            ],
+            &[],
+        );
+        b.set_signature(sig);
+
+        let entry = b.create_block(BlockKind::Normal);
+        let i_hdr = b.create_block(BlockKind::Normal);
+        let i_body = b.create_block(BlockKind::Normal);
+        let k_hdr = b.create_block(BlockKind::Normal);
+        let k_body = b.create_block(BlockKind::Normal);
+        let j_hdr = b.create_block(BlockKind::Normal);
+        let j_body = b.create_block(BlockKind::Normal);
+        let k_latch = b.create_block(BlockKind::Normal);
+        let i_latch = b.create_block(BlockKind::Normal);
+        let exit = b.create_block(BlockKind::Normal);
+
+        b.begin(entry);
+        let pc = b.param(Ty::PTR);
+        let pa = b.param(Ty::PTR);
+        let pb = b.param(Ty::PTR);
+        let m = b.param(Ty::I64);
+        let n = b.param(Ty::I64);
+        let k_dim = b.param(Ty::I64);
+        let zero = b.iconst(Ty::I64, 0);
+        let one = b.iconst(Ty::I64, 1);
+        let two = b.iconst(Ty::I64, 2);
+        let sh16 = b.iconst(Ty::I32, 16);
+        b.jump((i_hdr, &[zero]));
+
+        b.begin(i_hdr);
+        let i = b.param(Ty::I64);
+        let cond_i = b.icmp(IntCond::Ult, i, m);
+        b.br(Flags::NONE, cond_i, (i_body, &[]), (exit, &[]));
+
+        b.begin(i_body);
+        let i_k = b.binary(Op::Mul, Flags::NONE, i, k_dim);
+        let i_n = b.binary(Op::Mul, Flags::NONE, i, n);
+        b.jump((k_hdr, &[zero]));
+
+        b.begin(k_hdr);
+        let k = b.param(Ty::I64);
+        let cond_k = b.icmp(IntCond::Ult, k, k_dim);
+        b.br(Flags::NONE, cond_k, (k_body, &[]), (i_latch, &[]));
+
+        b.begin(k_body);
+        let a_idx = b.binary(Op::Add, Flags::NONE, i_k, k);
+        let a_off = b.binary(Op::Shl, Flags::NONE, a_idx, one);
+        let a_ptr = b.ptr_add(Flags::NONE, pa, a_off);
+        let a_u16 = b.load(Ty::I16, Flags::NONE, a_ptr, 0, MemAttrs::aligned(1));
+        let a_u32 = b.convert(Op::Zext, Flags::NONE, Ty::I32, a_u16);
+        let a_shl = b.binary(Op::Shl, Flags::NONE, a_u32, sh16);
+        let a_f32 = b.convert(Op::Bitcast, Flags::NONE, Ty::F32, a_shl);
+        let k_n = b.binary(Op::Mul, Flags::NONE, k, n);
+        b.jump((j_hdr, &[zero]));
+
+        b.begin(j_hdr);
+        let j = b.param(Ty::I64);
+        let cond_j = b.icmp(IntCond::Ult, j, n);
+        b.br(Flags::NONE, cond_j, (j_body, &[]), (k_latch, &[]));
+
+        b.begin(j_body);
+        let b_idx = b.binary(Op::Add, Flags::NONE, k_n, j);
+        let b_off = b.binary(Op::Shl, Flags::NONE, b_idx, one);
+        let b_ptr = b.ptr_add(Flags::NONE, pb, b_off);
+        let b_u16 = b.load(Ty::I16, Flags::NONE, b_ptr, 0, MemAttrs::aligned(1));
+        let b_u32 = b.convert(Op::Zext, Flags::NONE, Ty::I32, b_u16);
+        let b_shl = b.binary(Op::Shl, Flags::NONE, b_u32, sh16);
+        let b_f32 = b.convert(Op::Bitcast, Flags::NONE, Ty::F32, b_shl);
+        let c_idx = b.binary(Op::Add, Flags::NONE, i_n, j);
+        let c_off = b.binary(Op::Shl, Flags::NONE, c_idx, two);
+        let c_ptr = b.ptr_add(Flags::NONE, pc, c_off);
+        let c_val = b.load(Ty::F32, Flags::NONE, c_ptr, 0, MemAttrs::aligned(2));
+        let prod = b.binary(Op::Fmul, Flags::NONE, a_f32, b_f32);
+        let c_new = b.binary(Op::Fadd, Flags::NONE, c_val, prod);
+        b.store(Flags::NONE, c_new, c_ptr, 0, MemAttrs::aligned(2));
+        let j2 = b.binary(Op::Add, Flags::NONE, j, one);
+        b.jump((j_hdr, &[j2]));
+
+        b.begin(k_latch);
+        let k2 = b.binary(Op::Add, Flags::NONE, k, one);
+        b.jump((k_hdr, &[k2]));
+
+        b.begin(i_latch);
+        let i2 = b.binary(Op::Add, Flags::NONE, i, one);
+        b.jump((i_hdr, &[i2]));
+
+        b.begin(exit);
+        b.ret(&[]);
+        b.finish_checked().unwrap()
+    }
+
+    /// Builds `fn gemm_f16_f32(c: *mut f32, a: *const f16, b: *const f16, m: u64, n: u64, k: u64)`
+    /// computing `C[i*n + j] += fpext(A[i*k + kk]) * fpext(B[kk*n + j])` (via direct `Load(F16)`
+    /// or `Bitcast(F16, Load(I16))`).
+    fn build_ikj_f16_f32_gemm(bitcast_u16: bool) -> Func<TestHeap> {
+        let mut b = Builder::<TestHeap, Full>::new_in(64, TestHeap);
+        let mut c_param = Param::of(Ty::PTR);
+        c_param.facts = Facts {
+            bits: ParamFactsRec::NOALIAS,
+            ..Facts::default()
+        };
+        let sig = b.sig(
+            Conv::C,
+            Variadic::No,
+            &[
+                c_param,
+                Param::of(Ty::PTR),
+                Param::of(Ty::PTR),
+                Param::of(Ty::I64),
+                Param::of(Ty::I64),
+                Param::of(Ty::I64),
+            ],
+            &[],
+        );
+        b.set_signature(sig);
+
+        let entry = b.create_block(BlockKind::Normal);
+        let i_hdr = b.create_block(BlockKind::Normal);
+        let i_body = b.create_block(BlockKind::Normal);
+        let k_hdr = b.create_block(BlockKind::Normal);
+        let k_body = b.create_block(BlockKind::Normal);
+        let j_hdr = b.create_block(BlockKind::Normal);
+        let j_body = b.create_block(BlockKind::Normal);
+        let k_latch = b.create_block(BlockKind::Normal);
+        let i_latch = b.create_block(BlockKind::Normal);
+        let exit = b.create_block(BlockKind::Normal);
+
+        b.begin(entry);
+        let pc = b.param(Ty::PTR);
+        let pa = b.param(Ty::PTR);
+        let pb = b.param(Ty::PTR);
+        let m = b.param(Ty::I64);
+        let n = b.param(Ty::I64);
+        let k_dim = b.param(Ty::I64);
+        let zero = b.iconst(Ty::I64, 0);
+        let one = b.iconst(Ty::I64, 1);
+        let two = b.iconst(Ty::I64, 2);
+        b.jump((i_hdr, &[zero]));
+
+        b.begin(i_hdr);
+        let i = b.param(Ty::I64);
+        let cond_i = b.icmp(IntCond::Ult, i, m);
+        b.br(Flags::NONE, cond_i, (i_body, &[]), (exit, &[]));
+
+        b.begin(i_body);
+        let i_k = b.binary(Op::Mul, Flags::NONE, i, k_dim);
+        let i_n = b.binary(Op::Mul, Flags::NONE, i, n);
+        b.jump((k_hdr, &[zero]));
+
+        b.begin(k_hdr);
+        let k = b.param(Ty::I64);
+        let cond_k = b.icmp(IntCond::Ult, k, k_dim);
+        b.br(Flags::NONE, cond_k, (k_body, &[]), (i_latch, &[]));
+
+        b.begin(k_body);
+        let a_idx = b.binary(Op::Add, Flags::NONE, i_k, k);
+        let a_off = b.binary(Op::Shl, Flags::NONE, a_idx, one);
+        let a_ptr = b.ptr_add(Flags::NONE, pa, a_off);
+        let a_f16 = if bitcast_u16 {
+            let a_raw = b.load(Ty::I16, Flags::NONE, a_ptr, 0, MemAttrs::aligned(1));
+            b.convert(Op::Bitcast, Flags::NONE, Ty::F16, a_raw)
+        } else {
+            b.load(Ty::F16, Flags::NONE, a_ptr, 0, MemAttrs::aligned(1))
+        };
+        let a_f32 = b.convert(Op::Fpext, Flags::NONE, Ty::F32, a_f16);
+        let k_n = b.binary(Op::Mul, Flags::NONE, k, n);
+        b.jump((j_hdr, &[zero]));
+
+        b.begin(j_hdr);
+        let j = b.param(Ty::I64);
+        let cond_j = b.icmp(IntCond::Ult, j, n);
+        b.br(Flags::NONE, cond_j, (j_body, &[]), (k_latch, &[]));
+
+        b.begin(j_body);
+        let b_idx = b.binary(Op::Add, Flags::NONE, k_n, j);
+        let b_off = b.binary(Op::Shl, Flags::NONE, b_idx, one);
+        let b_ptr = b.ptr_add(Flags::NONE, pb, b_off);
+        let b_f16 = if bitcast_u16 {
+            let b_raw = b.load(Ty::I16, Flags::NONE, b_ptr, 0, MemAttrs::aligned(1));
+            b.convert(Op::Bitcast, Flags::NONE, Ty::F16, b_raw)
+        } else {
+            b.load(Ty::F16, Flags::NONE, b_ptr, 0, MemAttrs::aligned(1))
+        };
+        let b_f32 = b.convert(Op::Fpext, Flags::NONE, Ty::F32, b_f16);
+        let c_idx = b.binary(Op::Add, Flags::NONE, i_n, j);
+        let c_off = b.binary(Op::Shl, Flags::NONE, c_idx, two);
+        let c_ptr = b.ptr_add(Flags::NONE, pc, c_off);
+        let c_val = b.load(Ty::F32, Flags::NONE, c_ptr, 0, MemAttrs::aligned(2));
+        let c_new = b.ternary(Op::Fma, Flags::NONE, a_f32, b_f32, c_val);
+        b.store(Flags::NONE, c_new, c_ptr, 0, MemAttrs::aligned(2));
+        let j2 = b.binary(Op::Add, Flags::NONE, j, one);
+        b.jump((j_hdr, &[j2]));
+
+        b.begin(k_latch);
+        let k2 = b.binary(Op::Add, Flags::NONE, k, one);
+        b.jump((k_hdr, &[k2]));
+
+        b.begin(i_latch);
+        let i2 = b.binary(Op::Add, Flags::NONE, i, one);
+        b.jump((i_hdr, &[i2]));
+
+        b.begin(exit);
+        b.ret(&[]);
+        b.finish_checked().unwrap()
+    }
+
+    /// Builds a 1D `f32` affine+ReLU epilogue loop:
+    /// `for i in 0..len { out[i] = max(0.0, src[i] * scale + bias[i]); }`.
+    fn build_f32_epilogue(in_place: bool, use_select_relu: bool, noalias: bool) -> Func<TestHeap> {
+        let mut b = Builder::<TestHeap, Full>::new_in(64, TestHeap);
+        let mut out_param = Param::of(Ty::PTR);
+        if noalias {
+            out_param.facts = Facts {
+                bits: ParamFactsRec::NOALIAS,
+                ..Facts::default()
+            };
+        }
+        let sig = if in_place {
+            b.sig(
+                Conv::C,
+                Variadic::No,
+                &[out_param, Param::of(Ty::PTR), Param::of(Ty::I64), Param::of(Ty::F32)],
+                &[],
+            )
+        } else {
+            b.sig(
+                Conv::C,
+                Variadic::No,
+                &[
+                    out_param,
+                    Param::of(Ty::PTR),
+                    Param::of(Ty::PTR),
+                    Param::of(Ty::I64),
+                    Param::of(Ty::F32),
+                ],
+                &[],
+            )
+        };
+        b.set_signature(sig);
+
+        let entry = b.create_block(BlockKind::Normal);
+        let hdr = b.create_block(BlockKind::Normal);
+        let body = b.create_block(BlockKind::Normal);
+        let exit = b.create_block(BlockKind::Normal);
+
+        b.begin(entry);
+        let pout = b.param(Ty::PTR);
+        let psrc = if in_place { pout } else { b.param(Ty::PTR) };
+        let pbias = b.param(Ty::PTR);
+        let len = b.param(Ty::I64);
+        let scale = b.param(Ty::F32);
+        let zero = b.iconst(Ty::I64, 0);
+        let one = b.iconst(Ty::I64, 1);
+        let two = b.iconst(Ty::I64, 2);
+        let zero_f = b.fconst(Ty::F32, 0);
+        b.jump((hdr, &[zero]));
+
+        b.begin(hdr);
+        let i = b.param(Ty::I64);
+        let keep = b.icmp(IntCond::Ult, i, len);
+        b.br(Flags::NONE, keep, (body, &[]), (exit, &[]));
+
+        b.begin(body);
+        let off = b.binary(Op::Shl, Flags::NONE, i, two);
+        let src_ptr = b.ptr_add(Flags::NONE, psrc, off);
+        let bias_ptr = b.ptr_add(Flags::NONE, pbias, off);
+        let out_ptr = if in_place { src_ptr } else { b.ptr_add(Flags::NONE, pout, off) };
+        let x = b.load(Ty::F32, Flags::NONE, src_ptr, 0, MemAttrs::aligned(2));
+        let bias = b.load(Ty::F32, Flags::NONE, bias_ptr, 0, MemAttrs::aligned(2));
+        let scaled = b.binary(Op::Fmul, Flags::NONE, x, scale);
+        let aff = b.binary(Op::Fadd, Flags::NONE, scaled, bias);
+        let relu = if use_select_relu {
+            let gt = b.fcmp(FloatCond::Ogt, aff, zero_f);
+            b.select(Flags::NONE, gt, aff, zero_f)
+        } else {
+            b.binary(Op::FmaxNum, Flags::NONE, aff, zero_f)
+        };
+        b.store(Flags::NONE, relu, out_ptr, 0, MemAttrs::aligned(2));
+        let i2 = b.binary(Op::Add, Flags::NONE, i, one);
+        b.jump((hdr, &[i2]));
+
+        b.begin(exit);
+        b.ret(&[]);
+        b.finish_checked().unwrap()
+    }
+
+    #[test]
+    fn bf16_f32_gemm_lowers_to_sme2_bfmopa() {
+        // 1. bf16 -> f32 widening GEMM (`u16` load -> `zext i32` -> `shl 16` -> `bitcast f32`)
+        //    lowers to `"blaze.sme2.gemm_bf16_f32"` with 7 C-ABI args `(c, a, b, m, n, k, flags)`.
+        let bf16_fn = build_ikj_bf16_f32_gemm(false);
+        let out = optimize_gemm_loops(bf16_fn.view(), GemmOpts::sme2(), TestHeap).unwrap();
+        verify(out.func.view()).unwrap();
+        assert_eq!(out.stats.gemms_detected, 1);
+        assert_eq!(out.stats.sme2_lowered, 1);
+        assert_eq!(out.stats.neon_blocked, 0);
+        let args = find_intrinsic_call(out.func.view(), SME2_GEMM_BF16_F32_INTRINSIC)
+            .expect("SME2 bf16->f32 intrinsic emitted");
+        assert_eq!(args.len(), 7);
+        assert_eq!(const_u64(&out.func.view(), args[6] as usize), Some(1));
+        assert!(
+            (0..out.func.view().len()).filter(|&i| out.func.view().op(i) == Op::Umin).count() >= 2,
+            "runtime alias guard must check C vs A and C vs B"
+        );
+
+        // 2. NOALIAS C skips runtime alias guards.
+        let noalias_fn = build_ikj_bf16_f32_gemm(true);
+        let noalias_out = optimize_gemm_loops(noalias_fn.view(), GemmOpts::sme2(), TestHeap).unwrap();
+        verify(noalias_out.func.view()).unwrap();
+        assert_eq!(noalias_out.stats.sme2_lowered, 1);
+        assert_eq!(
+            (0..noalias_out.func.view().len()).filter(|&i| noalias_out.func.view().op(i) == Op::Umin).count(),
+            0
+        );
+
+        // 3. Without SME2 (`GemmOpts::neon()`), widening bf16->f32 stays untouched.
+        let neon_only = optimize_gemm_loops(bf16_fn.view(), GemmOpts::neon(), TestHeap).unwrap();
+        assert_eq!(neon_only.stats.gemms_detected, 0);
+    }
+
+    #[test]
+    fn f16_f32_gemm_lowers_to_sme2_fmopa() {
+        for bitcast_u16 in [false, true] {
+            let f16_fn = build_ikj_f16_f32_gemm(bitcast_u16);
+            let out = optimize_gemm_loops(f16_fn.view(), GemmOpts::sme2(), TestHeap).unwrap();
+            verify(out.func.view()).unwrap();
+            assert_eq!(out.stats.gemms_detected, 1);
+            assert_eq!(out.stats.sme2_lowered, 1);
+            let args = find_intrinsic_call(out.func.view(), SME2_GEMM_F16_F32_INTRINSIC)
+                .expect("SME2 f16->f32 intrinsic emitted");
+            assert_eq!(args.len(), 7);
+            assert_eq!(const_u64(&out.func.view(), args[6] as usize), Some(1));
+        }
+    }
+
+    #[test]
+    fn f32_scale_bias_relu_epilogue_lowers_to_sme2_epilogue() {
+        // 1. In-place `c[i] = max(0.0, c[i] * scale + bias[i])` using `Op::FmaxNum`.
+        let inplace_fmax = build_f32_epilogue(true, false, false);
+        let out1 = optimize_gemm_loops(inplace_fmax.view(), GemmOpts::sme2(), TestHeap).unwrap();
+        verify(out1.func.view()).unwrap();
+        assert_eq!(out1.stats.sme2_lowered, 1);
+        let args1 = find_intrinsic_call(out1.func.view(), SME2_EPILOGUE_F32_RELU_INTRINSIC)
+            .expect("SME2 f32 ReLU epilogue intrinsic emitted for in-place FmaxNum");
+        assert_eq!(args1.len(), 5, "exact 5-arg C ABI: (out, src, bias, len, scale_bits)");
+        assert_eq!(args1[0], args1[1], "in-place epilogue passes out == src");
+        assert_eq!(Ty(out1.func.view().tys[args1[4] as usize]), Ty::I32);
+        // Only `out` vs `bias` alias check is needed (in-place `out == src` needs no self-check).
+        assert_eq!(
+            (0..out1.func.view().len()).filter(|&i| out1.func.view().op(i) == Op::Umin).count(),
+            1
+        );
+
+        // 2. Out-of-place `out[i] = if (src[i] * scale + bias[i]) > 0.0 { ... } else { 0.0 }` (`Fcmp + Select`).
+        let oop_select = build_f32_epilogue(false, true, false);
+        let out2 = optimize_gemm_loops(oop_select.view(), GemmOpts::sme2(), TestHeap).unwrap();
+        verify(out2.func.view()).unwrap();
+        assert_eq!(out2.stats.sme2_lowered, 1);
+        let args2 = find_intrinsic_call(out2.func.view(), SME2_EPILOGUE_F32_RELU_INTRINSIC)
+            .expect("SME2 f32 ReLU epilogue intrinsic emitted for Fcmp+Select ReLU");
+        assert_eq!(args2.len(), 5);
+        assert_ne!(args2[0], args2[1]);
+        assert_eq!(
+            (0..out2.func.view().len()).filter(|&i| out2.func.view().op(i) == Op::Umin).count(),
+            2,
+            "out-of-place epilogue checks out vs src and out vs bias"
+        );
+
+        // 3. NOALIAS out skips runtime alias guards; NEON-only opts leaves epilogue untouched.
+        let noalias_ep = build_f32_epilogue(true, false, true);
+        let out3 = optimize_gemm_loops(noalias_ep.view(), GemmOpts::sme2(), TestHeap).unwrap();
+        verify(out3.func.view()).unwrap();
+        assert_eq!(out3.stats.sme2_lowered, 1);
+        assert_eq!(
+            (0..out3.func.view().len()).filter(|&i| out3.func.view().op(i) == Op::Umin).count(),
+            0
+        );
+        let neon_only = optimize_gemm_loops(inplace_fmax.view(), GemmOpts::neon(), TestHeap).unwrap();
+        assert_eq!(neon_only.stats.sme2_lowered, 0);
+        assert!(find_intrinsic_call(neon_only.func.view(), SME2_EPILOGUE_F32_RELU_INTRINSIC).is_none());
     }
 }

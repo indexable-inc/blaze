@@ -54,7 +54,7 @@ pub use lir_helpers::ScratchOrder;
 
 pub use module::{
     CompiledModuleFn, ModuleDatum, ModuleFn, OptModuleOpts, OptModuleOut, compile_module_a64,
-    compile_module_a64_with_profiles,
+    compile_module_a64_with_bpg2, compile_module_a64_with_profiles,
 };
 
 #[cfg(test)]
@@ -76,7 +76,7 @@ use blaze_lir::{
     escape::{AllocRole, promote_heap_to_stack},
     func::{FnAttrs, RefId, RefKind},
     gemm::{GemmOpts, optimize_gemm_loops},
-    ifconv::if_convert,
+    ifconv::{BranchProfile, IfConvOpts, IfConvTarget, if_convert, if_convert_with_opts},
     loopnest::{fuse_adjacent_loops, interchange_and_tile_loops},
     mach_egraph::{MachEGraphOpts, optimize_mach_egraph_hot},
     memopt::{optimize_memory, scalarize_small_memops},
@@ -102,7 +102,7 @@ use blaze_lir::{
     simplify::{SimplifyError, dead_strip_assumes},
 };
 use blaze_own::Alloc;
-use blaze_tier::{Arch, CallClobbers, Emitted, Machine, Names, RelocKind, Tier, TierError, TierName};
+use blaze_tier::{Arch, CallClobbers, Emitted, Machine, Names, Tier, TierError, TierName};
 
 use crate::{BULK_INLINE_MOST, Called, EmitError, Isa, RecordEmitError, RoutinePlaces, record::emit_record_sourced};
 
@@ -229,6 +229,9 @@ pub enum CallMode {
 pub struct SfiEmitConfig {
     /// Hardware Spectre hardening policy (`Off`, `Slh`, `Strict`).
     pub policy: blaze_lir::tenant_cert::SpectrePolicy,
+    /// Memory-access sandboxing & Spectre v1 mitigation lowering mode (`CselSlh`, `AndMaskPht`,
+    /// or `Uxtw4GiB`).
+    pub spectre_mode: crate::aarch64_spectre::SpectreMitigationMode,
     /// Pinned read-only hostcall jump-table base register (default: `x23`).
     pub hostcall_reg: u8,
     /// Pinned tenant slice base address register aligned to `2^k` (default: `x26`).
@@ -241,12 +244,24 @@ pub struct SfiEmitConfig {
     pub fuel_reg: u8,
 }
 
+impl Default for SfiEmitConfig {
+    fn default() -> Self {
+        Self::slh()
+    }
+}
+
 impl SfiEmitConfig {
     /// Standard Lean-4-verified AArch64 SFI register ABI (`x23` hostcall table, `x24` slice len,
     /// `x25` slice mask, `x26` slice base, `x27` fuel counter).
     pub const fn new(policy: blaze_lir::tenant_cert::SpectrePolicy) -> Self {
+        let spectre_mode = if policy.requires_slh() {
+            crate::aarch64_spectre::SpectreMitigationMode::CselSlh
+        } else {
+            crate::aarch64_spectre::SpectreMitigationMode::AndMaskPht
+        };
         Self {
             policy,
+            spectre_mode,
             hostcall_reg: 23,
             slice_base_reg: 26,
             slice_mask_reg: 25,
@@ -264,6 +279,43 @@ impl SfiEmitConfig {
     /// hardening, `MSR SSBS, #1` + `SB` exit).
     pub const fn strict() -> Self {
         Self::new(blaze_lir::tenant_cert::SpectrePolicy::Strict)
+    }
+
+    /// LFI-style 4 GiB hardware zero-extension SFI configuration (`[x26, wN, uxtw]` with zero
+    /// preceding `and` mask and zero 4-word SLH sequence; verified under
+    /// `blaze_sfi_verify::SfiVerifyPolicy::Uxtw4GiB`).
+    pub const fn uxtw_4gib() -> Self {
+        Self {
+            policy: blaze_lir::tenant_cert::SpectrePolicy::Off,
+            spectre_mode: crate::aarch64_spectre::SpectreMitigationMode::Uxtw4GiB,
+            hostcall_reg: 23,
+            slice_base_reg: 26,
+            slice_mask_reg: 25,
+            slice_len_reg: 24,
+            fuel_reg: 27,
+        }
+    }
+
+    /// Monocle-style dataflow `AND`-mask SFI configuration (`and rm, rn, x25; ldr/str [x26, rm]`
+    /// without the 4-word `cmp/b.hs/csel/csdb` SLH sequence; verified under
+    /// `blaze_sfi_verify::SfiVerifyPolicy::AndMaskPht`).
+    pub const fn and_mask_pht() -> Self {
+        Self {
+            policy: blaze_lir::tenant_cert::SpectrePolicy::Off,
+            spectre_mode: crate::aarch64_spectre::SpectreMitigationMode::AndMaskPht,
+            hostcall_reg: 23,
+            slice_base_reg: 26,
+            slice_mask_reg: 25,
+            slice_len_reg: 24,
+            fuel_reg: 27,
+        }
+    }
+
+    /// Returns `true` when tenant memory accesses require the 4-word `cmp/b.hs/csel/csdb` SLH
+    /// guard sequence (`SpectreMitigationMode::CselSlh`).
+    #[inline]
+    pub const fn uses_slh_mem_guard(self) -> bool {
+        matches!(self.spectre_mode, crate::aarch64_spectre::SpectreMitigationMode::CselSlh)
     }
 
     /// Bitmask of pinned GPRs (`x23..=x27` under default ABI) excluded from general allocation.
@@ -1048,6 +1100,7 @@ fn run_opt_loop_and_late_passes<'a>(
         auto_vectorize,
         superopt,
         has_loops,
+        None,
         alloc,
     )
 }
@@ -1056,6 +1109,7 @@ fn run_opt_loop_and_late_passes<'a>(
 /// `AegraphStats::loops.natural_loops > 0` or `has_cfg_cycle`). When `!has_loops`, short-circuits
 /// all 15 loop-only passes, the redundant post-loop BCE pass, and both 1024-enode e-graph /
 /// superopt passes while keeping all straight-line passes intact.
+#[expect(clippy::too_many_arguments, reason = "internal mid-end stage helper threading explicit loop and BPG2 state")]
 fn run_opt_loop_and_late_passes_with_loops<'a>(
     st: &mut Staged<'_, 'a>,
     machine: Machine,
@@ -1063,6 +1117,7 @@ fn run_opt_loop_and_late_passes_with_loops<'a>(
     auto_vectorize: bool,
     superopt: Option<SuperoptOpts>,
     has_loops: bool,
+    bpg2: Option<(bolt::Bpg2View<'_>, bolt::Bpg2BodyKey)>,
     alloc: Alloc<'a>,
 ) -> Result<(), MidendError> {
     let default_super_arch = match machine.arch {
@@ -1092,8 +1147,11 @@ fn run_opt_loop_and_late_passes_with_loops<'a>(
     // Stage 1a-ii: Post-SROA/threading algebraic stream canonicalization (`fuse_streams`) +
     // semantic proofs (`apply_semantic_proofs_auto`) so `Option`-tagged iterator loops and pure
     // filter diamonds collapse into canonical `HeaderBody`/`SingleBlock` loops BEFORE BCE
-    // hoisting, loop fusion, and auto-vectorization inspect the CFG!
-    if has_loops || st.view().blocks() >= 3 || st.plants(MidendPass::StreamFusion) {
+    // hoisting, loop fusion, and auto-vectorization inspect the CFG.
+    // When `BPG2` carries branch-entropy measurements for this body, defer pure-diamond
+    // flattening to entropy-gated `if_convert_with_opts` below so predictable branches stay intact.
+    let has_bpg2_branches = bpg2.is_some_and(|(prof, key)| !prof.body_branches(key).is_empty());
+    if (!has_bpg2_branches && (has_loops || st.view().blocks() >= 3)) || st.plants(MidendPass::StreamFusion) {
         let sf = st.ran(MidendPass::StreamFusion, fuse_streams(st.view(), alloc))?;
         if sf.stats.tag_checks_folded > 0
             || sf.stats.branches_canonicalized > 0
@@ -1179,7 +1237,43 @@ fn run_opt_loop_and_late_passes_with_loops<'a>(
         false
     };
     let ifc_changed = if st.view().blocks() >= 3 || st.plants(MidendPass::IfConvert) {
-        let o = st.ran(MidendPass::IfConvert, if_convert(st.view(), 32, alloc))?;
+        let cur_view = st.view();
+        let o = if let Some((prof, body_key)) = bpg2
+            && !prof.body_branches(body_key).is_empty()
+        {
+            let mut taken_permille: blaze_own::Vec<u16, Alloc<'a>> =
+                blaze_own::Vec::with_capacity_in(cur_view.blocks(), alloc);
+            for b in 0..cur_view.blocks() {
+                let permille = if let Some(entry) = prof.block_branch_policy(&cur_view, body_key, b)
+                    && entry.total() > 0
+                {
+                    if prof.should_if_convert_block(
+                        &cur_view,
+                        body_key,
+                        b,
+                        bolt::DEFAULT_IF_CONVERT_PERMILLE,
+                    ) {
+                        let tp = u16::try_from(entry.taken_permille()).unwrap_or(500);
+                        if (101..=899).contains(&tp) { tp } else { 500 }
+                    } else if entry.taken >= entry.not_taken {
+                        u16::try_from(entry.taken_permille().max(950)).unwrap_or(1000)
+                    } else {
+                        u16::try_from(entry.taken_permille().min(50)).unwrap_or(0)
+                    }
+                } else {
+                    u16::MAX
+                };
+                taken_permille.push(permille);
+            }
+            let opts = IfConvOpts {
+                max_rounds: 32,
+                target: IfConvTarget::APPLE_M5,
+                profile: BranchProfile { taken_permille_by_block: taken_permille.as_slice() },
+            };
+            st.ran(MidendPass::IfConvert, if_convert_with_opts(cur_view, opts, alloc))?
+        } else {
+            st.ran(MidendPass::IfConvert, if_convert(cur_view, 32, alloc))?
+        };
         let changed = o.stats.branches_converted > 0;
         if changed || st.plants(MidendPass::IfConvert) {
             st.take(MidendPass::IfConvert, o.func)?;
@@ -1643,7 +1737,7 @@ pub(crate) fn optimize_midopt_midend_with_verify<'i, 'a>(
 
 /// Canonical opt mid-end optimization stack shared by single-function `Optimizer::emit`,
 /// `emit_opt_record_measured`, and whole-program `compile_module_a64`.
-#[expect(clippy::too_many_arguments, reason = "internal mid-end driver taking explicit target, tuning, plant, and allocator")]
+#[expect(clippy::too_many_arguments, reason = "canonical mid-end entry point threading machine, passes, plant, and allocator")]
 pub(crate) fn optimize_opt_midend<'i, 'a>(
     input: Verified<'i>,
     names: Option<&dyn Names>,
@@ -1654,7 +1748,7 @@ pub(crate) fn optimize_opt_midend<'i, 'a>(
     plant: Plant,
     alloc: Alloc<'a>,
 ) -> Result<Staged<'i, 'a>, MidendError> {
-    optimize_opt_midend_with_verify(
+    optimize_opt_midend_inner(
         input,
         names,
         machine,
@@ -1663,6 +1757,35 @@ pub(crate) fn optimize_opt_midend<'i, 'a>(
         superopt,
         plant,
         cfg!(debug_assertions),
+        None,
+        alloc,
+    )
+}
+
+/// [`optimize_opt_midend`] with optional `BPG2` branch-entropy profile driving entropy-gated
+/// `if_convert_with_opts` (`Bpg2View::should_if_convert_block`).
+#[expect(clippy::too_many_arguments, reason = "canonical BPG2-guided mid-end entry point")]
+pub(crate) fn optimize_opt_midend_with_bpg2<'i, 'a>(
+    input: Verified<'i>,
+    names: Option<&dyn Names>,
+    machine: Machine,
+    max_rounds: u32,
+    auto_vectorize: bool,
+    superopt: Option<SuperoptOpts>,
+    plant: Plant,
+    bpg2: Option<(bolt::Bpg2View<'_>, bolt::Bpg2BodyKey)>,
+    alloc: Alloc<'a>,
+) -> Result<Staged<'i, 'a>, MidendError> {
+    optimize_opt_midend_inner(
+        input,
+        names,
+        machine,
+        max_rounds,
+        auto_vectorize,
+        superopt,
+        plant,
+        cfg!(debug_assertions),
+        bpg2,
         alloc,
     )
 }
@@ -1670,7 +1793,7 @@ pub(crate) fn optimize_opt_midend<'i, 'a>(
 /// Inner opt mid-end with explicit `verify_each_pass` control (default: `cfg!(debug_assertions)`).
 /// In release builds (`verify_each_pass == false`), intermediate passes defer IR verification and
 /// [`Staged::finalize`] runs [`VerifiedFunc::new`] once at mid-end exit (zero soundness loss).
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments, reason = "mid-end verification test entry point")]
 pub(crate) fn optimize_opt_midend_with_verify<'i, 'a>(
     input: Verified<'i>,
     names: Option<&dyn Names>,
@@ -1680,6 +1803,33 @@ pub(crate) fn optimize_opt_midend_with_verify<'i, 'a>(
     superopt: Option<SuperoptOpts>,
     plant: Plant,
     verify_each_pass: bool,
+    alloc: Alloc<'a>,
+) -> Result<Staged<'i, 'a>, MidendError> {
+    optimize_opt_midend_inner(
+        input,
+        names,
+        machine,
+        max_rounds,
+        auto_vectorize,
+        superopt,
+        plant,
+        verify_each_pass,
+        None,
+        alloc,
+    )
+}
+
+#[expect(clippy::too_many_arguments, reason = "shared mid-end pipeline implementation threading verification and BPG2")]
+fn optimize_opt_midend_inner<'i, 'a>(
+    input: Verified<'i>,
+    names: Option<&dyn Names>,
+    machine: Machine,
+    max_rounds: u32,
+    auto_vectorize: bool,
+    superopt: Option<SuperoptOpts>,
+    plant: Plant,
+    verify_each_pass: bool,
+    bpg2: Option<(bolt::Bpg2View<'_>, bolt::Bpg2BodyKey)>,
     alloc: Alloc<'a>,
 ) -> Result<Staged<'i, 'a>, MidendError> {
     let reg_budget = match machine.arch {
@@ -1765,7 +1915,8 @@ pub(crate) fn optimize_opt_midend_with_verify<'i, 'a>(
         return Ok(st);
     }
 
-    if st.view().blocks() >= 3 || st.plants(MidendPass::StreamFusion) {
+    let has_bpg2_branches = bpg2.is_some_and(|(prof, key)| !prof.body_branches(key).is_empty());
+    if (!has_bpg2_branches && st.view().blocks() >= 3) || st.plants(MidendPass::StreamFusion) {
         let sf = st.ran(MidendPass::StreamFusion, fuse_streams(st.view(), alloc))?;
         if sf.stats.tag_checks_folded > 0
             || sf.stats.branches_canonicalized > 0
@@ -1857,6 +2008,7 @@ pub(crate) fn optimize_opt_midend_with_verify<'i, 'a>(
         auto_vectorize,
         superopt,
         has_loops,
+        bpg2,
         alloc,
     )?;
     st.finalize()?;
@@ -2445,6 +2597,7 @@ fn try_emit_opt_a64_core<'a>(
     profile: EmitProfile,
     traps: &[TrapSource],
     plant: Plant,
+    bpg2: Option<(bolt::Bpg2View<'_>, bolt::Bpg2BodyKey)>,
     alloc: Alloc<'a>,
 ) -> Result<CoreOut<'a>, RecordEmitError> {
     let machine = opts.machine;
@@ -2453,17 +2606,25 @@ fn try_emit_opt_a64_core<'a>(
     let fast_mode = effective_profile == EmitProfile::Fast;
 
     // Mid-end: off in `EmitProfile::Fast`, lean (`aegraph` + LICM + BCE) in `EmitProfile::MidOpt`,
-    // and full 25-pass stack (`optimize_opt_midend`) in `EmitProfile::Opt`. Vectorized code `misel`
-    // cannot select under `InternalFast` is that selector's refusal below, never a second mid-end
-    // run without vectorization.
+    // and full 25-pass stack (`optimize_opt_midend_with_bpg2`) in `EmitProfile::Opt`. Vectorized code
+    // `misel` cannot select under `InternalFast` is that selector's refusal below, never a second
+    // mid-end run without vectorization.
     let mut st = match effective_profile {
         EmitProfile::Fast => Staged::new(func, plant),
         EmitProfile::MidOpt => optimize_midopt_midend(func, machine, plant, alloc)
             .map_err(MidendError::into_record)?,
-        EmitProfile::Opt => {
-            optimize_opt_midend(func, Some(names), machine, 3, true, Some(SuperoptOpts::apple_silicon()), plant, alloc)
-                .map_err(MidendError::into_record)?
-        }
+        EmitProfile::Opt => optimize_opt_midend_with_bpg2(
+            func,
+            Some(names),
+            machine,
+            3,
+            true,
+            Some(SuperoptOpts::apple_silicon()),
+            plant,
+            bpg2,
+            alloc,
+        )
+        .map_err(MidendError::into_record)?,
     };
 
     // After all mid-end LIR analyses have consumed `Op::Assume` facts, strip `Op::Assume` and
@@ -2498,7 +2659,10 @@ fn try_emit_opt_a64_core<'a>(
     }
     let misel_fast_calls = collect_misel_fast_calls(full_view, opts.internal_fast_callees, alloc);
     let must_use_misel = opts.internal_fast || !misel_fast_calls.is_empty();
-    let backend_fast_mode = fast_mode || is_mega_fn(full_view) || is_tiny_backend_fast_fn(full_view);
+    let has_bpg2_branches = bpg2.is_some_and(|(prof, key)| !prof.body_branches(key).is_empty());
+    let backend_fast_mode = fast_mode
+        || is_mega_fn(full_view)
+        || (!has_bpg2_branches && is_tiny_backend_fast_fn(full_view));
     let misel_opts = misel::MIseOpts {
         machine,
         call_mode: CallMode::GotSlot,
@@ -2521,9 +2685,11 @@ fn try_emit_opt_a64_core<'a>(
         return Err(selector_refused(selector, None, PLANTED_SELECTOR));
     }
     let (mut emitted, mut clobbers) = match choice {
-        SelectorChoice::Misel => misel::emit_mfunc_ssa_a64(emit_v, names, misel_opts, alloc)
-            .map(|(emitted, clobbers, _stats)| (emitted, clobbers))
-            .map_err(|error| selector_refused(Selector::Misel, Some(full_view), error))?,
+        SelectorChoice::Misel => {
+            misel::emit_mfunc_ssa_a64_with_bpg2(emit_v, names, misel_opts, bpg2, alloc)
+                .map(|(emitted, clobbers, _stats)| (emitted, clobbers))
+                .map_err(|error| selector_refused(Selector::Misel, Some(full_view), error))?
+        }
         // `a64_covers` chooses between the AArch64 selectors only.
         SelectorChoice::X64 => {
             return Err(selector_refused(Selector::X64, None, TierError::Machine { tier: TierName::Optimizer, machine }));
@@ -2569,6 +2735,45 @@ pub fn emit_opt_record_for_machine_with_abi<'a>(
     Ok((made.record, made.insts, made.called, made.clobbers))
 }
 
+/// [`emit_opt_record_for_machine_with_abi`] with an optional `BPG2` branch-entropy profile
+/// threaded straight into both mid-end `if_convert_with_opts` (`should_if_convert_block`) and
+/// `misel::emit_mfunc_ssa_a64_with_bpg2` (Ext-TSP hot-block layout).
+pub fn emit_opt_record_for_machine_with_abi_and_bpg2<'a>(
+    func: Verified<'_>,
+    names: &dyn Names,
+    routines: &RoutinePlaces,
+    opts: OptRecordAbiOpts<'_>,
+    traps: &[TrapSource],
+    bpg2: Option<(bolt::Bpg2View<'_>, bolt::Bpg2BodyKey)>,
+    alloc: Alloc<'a>,
+) -> Result<(Emitted<'a>, u32, Called, CallClobbers), RecordEmitError> {
+    let made = emit_opt_record_routed_with_bpg2(func, names, routines, opts, traps, bpg2, alloc)?;
+    Ok((made.record, made.insts, made.called, made.clobbers))
+}
+
+/// [`emit_opt_record_routed`] with an optional `BPG2` branch-entropy profile.
+pub fn emit_opt_record_routed_with_bpg2<'a>(
+    func: Verified<'_>,
+    names: &dyn Names,
+    routines: &RoutinePlaces,
+    opts: OptRecordAbiOpts<'_>,
+    traps: &[TrapSource],
+    bpg2: Option<(bolt::Bpg2View<'_>, bolt::Bpg2BodyKey)>,
+    alloc: Alloc<'a>,
+) -> Result<OptRecordMade<'a>, RecordEmitError> {
+    emit_opt_record_planted_with_bpg2(
+        func,
+        names,
+        routines,
+        opts,
+        opts.emit_profile(),
+        traps,
+        Plant::None,
+        bpg2,
+        alloc,
+    )
+}
+
 /// Explicit-`Machine` + explicit-[`EmitProfile`] + Zero-ABI / IPRA `bzcode10` record emitter.
 pub fn emit_opt_record_for_machine_with_profile_and_abi<'a>(
     func: Verified<'_>,
@@ -2608,6 +2813,21 @@ pub(crate) fn emit_opt_record_planted<'a>(
     plant: Plant,
     alloc: Alloc<'a>,
 ) -> Result<OptRecordMade<'a>, RecordEmitError> {
+    emit_opt_record_planted_with_bpg2(func, names, routines, opts, profile, traps, plant, None, alloc)
+}
+
+#[expect(clippy::too_many_arguments, reason = "internal record emitter threading profile, plant, and optional BPG2 view")]
+fn emit_opt_record_planted_with_bpg2<'a>(
+    func: Verified<'_>,
+    names: &dyn Names,
+    routines: &RoutinePlaces,
+    opts: OptRecordAbiOpts<'_>,
+    profile: EmitProfile,
+    traps: &[TrapSource],
+    plant: Plant,
+    bpg2: Option<(bolt::Bpg2View<'_>, bolt::Bpg2BodyKey)>,
+    alloc: Alloc<'a>,
+) -> Result<OptRecordMade<'a>, RecordEmitError> {
     let machine = opts.machine;
     if machine.arch == Arch::X86_64 {
         let effective_profile = if is_mega_fn(func.view()) { EmitProfile::Fast } else { profile };
@@ -2628,7 +2848,7 @@ pub(crate) fn emit_opt_record_planted<'a>(
             EmitProfile::Fast => Staged::new(input, plant),
             EmitProfile::MidOpt => optimize_midopt_midend(input, machine, plant, alloc)
                 .map_err(MidendError::into_record)?,
-            EmitProfile::Opt => optimize_opt_midend(input, Some(names), machine, 3, true, None, plant, alloc)
+            EmitProfile::Opt => optimize_opt_midend_with_bpg2(input, Some(names), machine, 3, true, None, plant, bpg2, alloc)
                 .map_err(MidendError::into_record)?,
         };
         if (0..st.view().len()).any(|i| st.view().op(i) == Op::Assume) {
@@ -2712,7 +2932,7 @@ pub(crate) fn emit_opt_record_planted<'a>(
         Some(vf) => vf.verified(),
         None => pruned.finalize_verified().map_err(MidendError::into_record)?,
     };
-    match try_emit_opt_a64_core(work_v, names, opts, profile, traps, plant, alloc)? {
+    match try_emit_opt_a64_core(work_v, names, opts, profile, traps, plant, bpg2, alloc)? {
         CoreOut::Made { record, insts, clobbers, choice } => {
             Ok(OptRecordMade { record, insts, called, clobbers, tier: RecordTier::Opt(choice) })
         }

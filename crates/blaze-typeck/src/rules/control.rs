@@ -249,6 +249,13 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
             self.push_expr(req, Expectation::HasType(bool_), Then::Coerce { to: bool_, two_phase: false })?;
         }
         let params = self.body.params;
+        for (i, &p) in params.iter().enumerate() {
+            let t = match inputs.get(i) {
+                Some(&t) => t,
+                None => self.common.err,
+            };
+            self.register_soa_binding(p, t, None)?;
+        }
         for (i, &p) in params.iter().enumerate().rev() {
             let t = match inputs.get(i) {
                 Some(&t) => t,
@@ -257,7 +264,6 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
             if self.in_device_body {
                 self.record_pat_uniformity(p, t, None)?;
             }
-            self.register_soa_binding(p, t, None)?;
             self.push_pat(p, t, 0)?;
         }
         Ok(output)
