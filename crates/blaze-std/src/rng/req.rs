@@ -45,10 +45,19 @@ mod tests {
                 "caller DmaBuf must reside strictly in stack Inline buffer"
             );
 
-            let filled = cx
-                .run("bstd.rng.fill", &mut handler, FillRandom::new(FillRandomOpts { buf }))
-                .expect("handler perform fill_random")
-                .expect("fill_random ok");
+            let filled = match cx.run(
+                "bstd.rng.fill",
+                &mut handler,
+                FillRandom::new(FillRandomOpts { buf }),
+            ) {
+                Ok(Ok(buf)) => buf,
+                Ok(Err(err)) => {
+                    let why = err.error;
+                    err.buf.release();
+                    panic!("fill_random ok: {why:?}");
+                }
+                Err(err) => panic!("handler perform fill_random: {err:?}"),
+            };
 
             assert_eq!(filled.len(), 32);
             assert_eq!(

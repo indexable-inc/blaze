@@ -662,23 +662,27 @@ mod tests {
         let counting = Counting::new(TestHeap);
         with_brand(|brand| {
             let alloc = BrandedAlloc::new(&counting, brand);
+            let expect_invalid = |spec: &MslCoopMatmulSpec<'_>| match emit_msl41_coop_matmul_chain(spec, &alloc) {
+                Err(MslCoopError::InvalidSpec { .. }) => {}
+                Ok(msl) => {
+                    msl.free(&alloc);
+                    panic!("expected InvalidSpec for {}", spec.kernel_name);
+                }
+            };
 
             // Chaining on Metal 4.0 must be refused cleanly (Rule 3: zero silent fallbacks).
             let v40_chained = MslCoopMatmulSpec::chained_attention("attn_v40", qk, pv)
                 .with_version(MslVersion::V4_0);
-            let err = emit_msl41_coop_matmul_chain(&v40_chained, &alloc).unwrap_err();
-            assert!(matches!(err, MslCoopError::InvalidSpec { .. }), "{err:?}");
+            expect_invalid(&v40_chained);
 
             // Chaining on Metal 3.2 must be refused cleanly.
             let v32_chained = MslCoopMatmulSpec::chained_attention("attn_v32", qk, pv)
                 .with_version(MslVersion::V3_2);
-            let err = emit_msl41_coop_matmul_chain(&v32_chained, &alloc).unwrap_err();
-            assert!(matches!(err, MslCoopError::InvalidSpec { .. }), "{err:?}");
+            expect_invalid(&v32_chained);
 
             // Single matmul2d on Metal 3.2 must be refused cleanly (MPP requires Metal 4.0+).
             let v32_single = MslCoopMatmulSpec::single("gemm_v32", qk).with_version(MslVersion::V3_2);
-            let err = emit_msl41_coop_matmul_chain(&v32_single, &alloc).unwrap_err();
-            assert!(matches!(err, MslCoopError::InvalidSpec { .. }), "{err:?}");
+            expect_invalid(&v32_single);
 
             // Single matmul2d on Metal 4.0 succeeds.
             let v40_single = MslCoopMatmulSpec::single("gemm_v40", qk).with_version(MslVersion::V4_0);
@@ -688,25 +692,14 @@ mod tests {
 
             // Multi-simdgroup direct chaining must be refused (`get_left_input_cooperative_tensor` requires `execution_simdgroup`).
             let bad_sg = MslCoopMatmulSpec::chained_attention("attn_sg4", qk, pv).with_simdgroups(4);
-            let err = emit_msl41_coop_matmul_chain(&bad_sg, &alloc).unwrap_err();
-            assert!(matches!(err, MslCoopError::InvalidSpec { .. }), "{err:?}");
+            expect_invalid(&bad_sg);
 
             // Mismatched chained M or K dimensions must be refused.
             let bad_m = MslCoopMatmulStage::new(16, 64, 32, MslCoopElemTy::F16, MslCoopElemTy::F16, MslCoopElemTy::F32);
-            let err = emit_msl41_coop_matmul_chain(
-                &MslCoopMatmulSpec::chained_attention("attn_bad_m", qk, bad_m),
-                &alloc,
-            )
-            .unwrap_err();
-            assert!(matches!(err, MslCoopError::InvalidSpec { .. }), "{err:?}");
+            expect_invalid(&MslCoopMatmulSpec::chained_attention("attn_bad_m", qk, bad_m));
 
             let bad_k = MslCoopMatmulStage::new(32, 64, 16, MslCoopElemTy::F16, MslCoopElemTy::F16, MslCoopElemTy::F32);
-            let err = emit_msl41_coop_matmul_chain(
-                &MslCoopMatmulSpec::chained_attention("attn_bad_k", qk, bad_k),
-                &alloc,
-            )
-            .unwrap_err();
-            assert!(matches!(err, MslCoopError::InvalidSpec { .. }), "{err:?}");
+            expect_invalid(&MslCoopMatmulSpec::chained_attention("attn_bad_k", qk, bad_k));
         });
         counting.assert_empty();
     }
