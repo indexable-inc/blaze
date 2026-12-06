@@ -2228,3 +2228,49 @@ fn frontend_parses_fft2d_ifft2d_stencil2d_and_grad() {
         assert!((gx_out.output(0).unwrap()[i] - exp_f32(xv)).abs() < 1e-5);
     }
 }
+
+#[test]
+fn cir_graph_roundtrips_through_unified_hlir_to_lir_msl_and_wgsl() {
+    use blaze_own::testing::{Counting, TestHeap};
+    use blaze_own::{BrandedAlloc, DropWith, with_brand};
+    use crate::hlir_bridge::{
+        emit_cir_msl_via_hlir, emit_cir_wgsl_via_hlir, lower_graph_via_hlir_to_lir,
+    };
+
+    let alloc = test_alloc();
+    let mut g = ComputeGraph::new(alloc);
+    let x = g.input(0, Shape::d1(16), ScalarTy::F32, NumericPolicy::STRICT);
+    let scaled = g.map_unary(x, ElemOp::scale(2.5), NumericPolicy::STRICT);
+    let total = g.reduce(scaled, MonoidOp::Add, 0, NumericPolicy::STRICT);
+    g.set_output(total);
+    g.verify().expect("CIR graph must verify");
+
+    let counting = Counting::new(TestHeap);
+    with_brand(|brand| {
+        let b_alloc = BrandedAlloc::new(&counting, brand);
+
+        let (_lir_func, lir_stats) =
+            lower_graph_via_hlir_to_lir(&g, "cir_hlir_scale_sum", &b_alloc, TestHeap)
+                .expect("ComputeGraph -> blaze-hlir -> blaze-lir must succeed");
+        assert_eq!(lir_stats.fused_stages, 2);
+        assert_eq!(lir_stats.loops_eliminated, 1);
+
+        let (msl, msl_stats) = emit_cir_msl_via_hlir(&g, "cir_hlir_scale_sum", &b_alloc)
+            .expect("ComputeGraph -> blaze-hlir -> MSL must succeed");
+        assert_eq!(msl_stats.loops_eliminated, 1);
+        assert!(msl.as_str().contains("kernel void cir_hlir_scale_sum"));
+        assert!(msl.as_str().contains("for ("));
+        assert!(!msl.as_str().contains("switch"));
+        msl.drop_with(&b_alloc);
+
+        let (wgsl, wgsl_stats) = emit_cir_wgsl_via_hlir(&g, "cir_hlir_scale_sum", &b_alloc)
+            .expect("ComputeGraph -> blaze-hlir -> WGSL must succeed");
+        assert_eq!(wgsl_stats.loops_eliminated, 1);
+        assert!(wgsl.as_str().contains("@compute"));
+        assert!(wgsl.as_str().contains("fn cir_hlir_scale_sum"));
+        assert!(wgsl.as_str().contains("for ("));
+        assert!(!wgsl.as_str().contains("switch"));
+        wgsl.drop_with(&b_alloc);
+    });
+    assert_eq!(counting.live(), 0, "zero leaks in CIR->HLIR bridge");
+}
