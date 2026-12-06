@@ -530,6 +530,10 @@ pub enum LocalStubKind {
     Sme2GemmF64,
     Sme2GemmI8I32,
     Sme2GemmU8U32,
+    Sme2GemmBf16F32,
+    Sme2GemmF16F32,
+    Sme2EpilogueF32,
+    Sme2EpilogueF32Relu,
 }
 
 /// Scalar floating-point operation selector for [`MOp::FpAlu`].
@@ -2878,6 +2882,10 @@ pub(crate) fn mencode_preverified<'a>(
             LocalStubKind::Sme2GemmF64,
             LocalStubKind::Sme2GemmI8I32,
             LocalStubKind::Sme2GemmU8U32,
+            LocalStubKind::Sme2GemmBf16F32,
+            LocalStubKind::Sme2GemmF16F32,
+            LocalStubKind::Sme2EpilogueF32,
+            LocalStubKind::Sme2EpilogueF32Relu,
         ] {
             if !local_stub_sites.iter().any(|&(k, _)| k == kind) {
                 continue;
@@ -2891,6 +2899,14 @@ pub(crate) fn mencode_preverified<'a>(
                 LocalStubKind::Sme2GemmF64 => super::sme2::emit_sme2_gemm_f64_words(alloc),
                 LocalStubKind::Sme2GemmI8I32 => super::sme2::emit_sme2_gemm_i8_i32_words(alloc),
                 LocalStubKind::Sme2GemmU8U32 => super::sme2::emit_sme2_gemm_u8_u32_words(alloc),
+                LocalStubKind::Sme2GemmBf16F32 => super::sme2::emit_sme2_gemm_bf16_f32_words(alloc),
+                LocalStubKind::Sme2GemmF16F32 => super::sme2::emit_sme2_gemm_f16_f32_words(alloc),
+                LocalStubKind::Sme2EpilogueF32 => {
+                    super::sme2::emit_sme2_epilogue_f32_kernel_words(false, alloc)
+                }
+                LocalStubKind::Sme2EpilogueF32Relu => {
+                    super::sme2::emit_sme2_epilogue_f32_kernel_words(true, alloc)
+                }
             };
             words.extend_from_slice(&stub_words);
             for &(site_kind, bl_w) in local_stub_sites.iter() {

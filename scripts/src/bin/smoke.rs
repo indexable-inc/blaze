@@ -537,6 +537,36 @@ fn one_test_passed(output: &str) -> bool {
     output.lines().any(|line| line.starts_with("test result: ok. ran 1: 1 passed, 0 failed; 0 reused from kept results;"))
 }
 
+/// The checkout `.blaze/` trace files archived beside each step's `.out`/`.err` logs so later
+/// steps do not overwrite earlier profiles (notably `hello cold`).
+const STEP_TRACES: [(&str, &str); 2] = [
+    (blaze_paths::checkout::PROFILE, blaze_paths::checkout::names::PROFILE),
+    (blaze_paths::checkout::START, blaze_paths::checkout::names::START),
+];
+
+/// `<log>.<name>`, e.g. `logs/hello-cold.profile.txt` for `log = logs/hello-cold` and
+/// `name = "profile.txt"`.
+fn archived_trace_path(log: &Path, name: &str) -> PathBuf {
+    let mut path = OsString::with_capacity(log.as_os_str().len() + 1 + name.len());
+    path.push(log);
+    path.push(".");
+    path.push(name);
+    PathBuf::from(path)
+}
+
+/// Copies the project's `.blaze/profile.txt` and `.blaze/start.txt` (when present) beside `log`
+/// so later steps in the same checkout directory do not overwrite earlier steps' profiles.
+fn archive_step_traces(dir: &Path, log: &Path) -> Result<(), String> {
+    for (rel, name) in STEP_TRACES {
+        let src = dir.join(rel);
+        if src.is_file() {
+            let dst = archived_trace_path(log, name);
+            std::fs::copy(&src, &dst).map_err(|e| format!("could not archive {} to {}: {e}", src.display(), dst.display()))?;
+        }
+    }
+    Ok(())
+}
+
 /// What every step of the run shares.
 struct Smoke {
     blaze: PathBuf,
@@ -596,11 +626,16 @@ impl Smoke {
             _ => &["run"],
         };
         let log = self.log(project, step.word());
-        let ran = child::run_logged(&self.argv(words), dir, &self.env(home), &log, step.limit());
-        let measured = match ran {
+        let ran = match child::run_logged(&self.argv(words), dir, &self.env(home), &log, step.limit()) {
+            Ok(ended) => ended,
             Err(why) => return (Outcome::Failed(why), None),
-            Ok(Ended::TimedOut { after }) => return (Outcome::TimedOut(after), Some(after)),
-            Ok(Ended::Exited(measured)) => measured,
+        };
+        if let Err(why) = archive_step_traces(dir, &log) {
+            eprintln!("{SCRIPT}: {project} {}: {why}", step.word());
+        }
+        let measured = match ran {
+            Ended::TimedOut { after } => return (Outcome::TimedOut(after), Some(after)),
+            Ended::Exited(measured) => measured,
         };
         let wall = Duration::from_nanos(measured.wall_ns);
         let outcome = match (step, measured.status) {
@@ -997,5 +1032,37 @@ mod tests {
         assert!(source("hello", 1, true).starts_with(COMMENT_LINE) && source("hello", 1, true).contains("+ 1\n"));
         assert_eq!(tenths(Duration::from_millis(31_249)), 312);
         assert_eq!(tenths_text(Duration::from_secs(180)), "180.0");
+    }
+
+    #[test]
+    fn step_traces_are_archived_before_later_steps_overwrite_them() {
+        let tmp = blaze_script::TempDir::new("smoke-traces-").expect("temp dir");
+        let project = tmp.path().join("hello");
+        let logs = tmp.path().join("logs");
+        let blaze_dir = project.join(blaze_paths::checkout::STATE);
+        std::fs::create_dir_all(&blaze_dir).expect("create .blaze dir");
+        std::fs::create_dir_all(&logs).expect("create logs dir");
+
+        let profile = project.join(blaze_paths::checkout::PROFILE);
+        let start = project.join(blaze_paths::checkout::START);
+        std::fs::write(&profile, "cold profile\n").expect("write cold profile");
+        std::fs::write(&start, "cold start\n").expect("write cold start");
+        assert_eq!(archive_step_traces(&project, &logs.join("hello-cold")), Ok(()));
+
+        // A later step overwrites `.blaze/profile.txt` and has no `.blaze/start.txt`.
+        std::fs::write(&profile, "no-op profile\n").expect("write no-op profile");
+        std::fs::remove_file(&start).expect("remove start");
+        assert_eq!(archive_step_traces(&project, &logs.join("hello-no-op")), Ok(()));
+
+        assert_eq!(std::fs::read_to_string(logs.join("hello-cold.profile.txt")).expect("read cold profile"), "cold profile\n");
+        assert_eq!(std::fs::read_to_string(logs.join("hello-cold.start.txt")).expect("read cold start"), "cold start\n");
+        assert_eq!(std::fs::read_to_string(logs.join("hello-no-op.profile.txt")).expect("read no-op profile"), "no-op profile\n");
+        assert!(!logs.join("hello-no-op.start.txt").exists());
+
+        // A step that produced neither file is not an error.
+        let empty = tmp.path().join("empty");
+        assert_eq!(archive_step_traces(&empty, &logs.join("hello-check")), Ok(()));
+        assert!(!logs.join("hello-check.profile.txt").exists());
+        assert!(!logs.join("hello-check.start.txt").exists());
     }
 }

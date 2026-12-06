@@ -14,7 +14,7 @@ use blaze_own::{BrandedAlloc, LinearGuard, UnmanagedString, UnmanagedVec};
 
 use crate::ir::{
     AddrSpace, BinaryOp, FusedSink, FusedStage, GpuBuiltinKind, HlirModule, HlirTy, MonoidOp,
-    NodeId, NodeKind, RangeU32, RegionId, ScalarTy, UnaryOp, ValId,
+    NodeId, NodeKind, RangeU32, RegionId, ScalarTy, UnaryOp, ValDef, ValId,
 };
 use crate::verify::{MAX_REGION_DEPTH, VerifiedHlir};
 
@@ -36,6 +36,31 @@ pub enum GpuAbiMode {
     RootPointer,
 }
 
+/// Target Metal Shading Language version for [`emit_msl`].
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Default)]
+pub enum MslTargetVersion {
+    /// Metal 3.2 (`-std=metal3.2`, default structured MSL lowering).
+    #[default]
+    V3_2,
+    /// Metal 4.0 (`-std=metal4.0`, `metal::tensor` + `mpp::tensor_ops`).
+    V4_0,
+    /// Metal 4.1 (`-std=metal4.1`, direct register-resident `cooperative_tensor` chaining via
+    /// `is_compatible_as_left_input` + `get_left_input_cooperative_tensor`).
+    V4_1,
+}
+
+impl MslTargetVersion {
+    /// Returns the Apple `metal` compiler `-std=...` flag for this target version.
+    #[inline]
+    pub const fn std_flag(self) -> &'static str {
+        match self {
+            Self::V3_2 => "-std=metal3.2",
+            Self::V4_0 => "-std=metal4.0",
+            Self::V4_1 => "-std=metal4.1",
+        }
+    }
+}
+
 /// Options controlling direct structured MSL/WGSL/SPIR-V emission.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct GpuEmitOpts<'a> {
@@ -47,6 +72,9 @@ pub struct GpuEmitOpts<'a> {
     pub abi_mode: GpuAbiMode,
     /// Optional per-thread GPU loop fuel budget (`Some(65_536)` emits `_bz_gpu_fuel` guards in loops).
     pub loop_fuel: Option<u32>,
+    /// Target Metal Shading Language version (`MslTargetVersion::V3_2` default; `V4_1` enables
+    /// direct register-resident `cooperative_tensor` chaining for chained `Tile` matmul pipelines).
+    pub msl_version: MslTargetVersion,
 }
 
 impl<'a> GpuEmitOpts<'a> {
@@ -56,6 +84,7 @@ impl<'a> GpuEmitOpts<'a> {
             workgroup_size: [64, 1, 1],
             abi_mode: GpuAbiMode::BindSlots,
             loop_fuel: None,
+            msl_version: MslTargetVersion::V3_2,
         }
     }
 
@@ -78,6 +107,11 @@ impl<'a> GpuEmitOpts<'a> {
         self.loop_fuel = loop_fuel;
         self
     }
+
+    pub const fn with_msl_version(mut self, msl_version: MslTargetVersion) -> Self {
+        self.msl_version = msl_version;
+        self
+    }
 }
 
 impl Default for GpuEmitOpts<'_> {
@@ -97,6 +131,8 @@ pub enum LowerGpuError {
     NestingTooDeep { limit: usize },
     /// Scalar type has no representation in the chosen shading language (e.g. `f64` in WGSL).
     UnsupportedType { ty: ScalarTy, target: &'static str },
+    /// Metal 4.1 cooperative-tensor direct-chaining lowering refused an invalid target/pipeline.
+    UnsupportedMslCoopChain { what: &'static str },
 }
 
 impl fmt::Display for LowerGpuError {
@@ -114,13 +150,532 @@ impl fmt::Display for LowerGpuError {
             Self::UnsupportedType { ty, target } => {
                 write!(f, "HLIR->GPU: scalar type {ty:?} is unsupported on {target}")
             }
+            Self::UnsupportedMslCoopChain { what } => {
+                write!(f, "HLIR->GPU Metal 4.1 cooperative_tensor chain refused: {what}")
+            }
         }
     }
 }
 
 impl core::error::Error for LowerGpuError {}
 
+/// Maximum number of directly chained `NodeKind::Tile` matmul stages supported in one
+/// Metal 4.1 register-resident cooperative-tensor pipeline.
+pub const MAX_HLIR_COOP_CHAIN_STAGES: usize = 4;
+
+/// Register-resident elementwise/reduction bridge detected between two chained HLIR [`NodeKind::Tile`]
+/// matmul stages (applied in cooperative-tensor registers with zero `threadgroup` spills).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum HlirCoopBridgeOp {
+    /// Direct cooperative-tensor handoff with no intermediate transform.
+    Identity,
+    /// In-register ReLU (`max(x, 0)`) over cooperative-tensor lanes.
+    Relu,
+    /// In-register scaled softmax (`exp(x * scale - row_max) / row_sum`) for fused `QK^T -> softmax -> PV`.
+    ScaleSoftmax { scale_bits: u32 },
+}
+
+/// One detected [`NodeKind::Tile`] matmul stage inside a chained HLIR pipeline.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct HlirCoopMatmulStage {
+    pub tile_node: NodeId,
+    pub m: u32,
+    pub n: u32,
+    pub k: u32,
+    pub input_elem: ScalarTy,
+    pub output_elem: ScalarTy,
+    pub bridge_after: HlirCoopBridgeOp,
+}
+
+impl HlirCoopMatmulStage {
+    const EMPTY: Self = Self {
+        tile_node: NodeId(0),
+        m: 0,
+        n: 0,
+        k: 0,
+        input_elem: ScalarTy::F32,
+        output_elem: ScalarTy::F32,
+        bridge_after: HlirCoopBridgeOp::Identity,
+    };
+}
+
+/// Detected chained HLIR matmul-bridge-matmul pipeline eligible for Metal 4.1 register-resident
+/// `cooperative_tensor` chaining (`is_compatible_as_left_input` + `get_left_input_cooperative_tensor`).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct HlirCoopMatmulChain {
+    pub stage_count: usize,
+    pub stages: [HlirCoopMatmulStage; MAX_HLIR_COOP_CHAIN_STAGES],
+}
+
+impl HlirCoopMatmulChain {
+    /// Returns the active slice of detected chained stages (`len >= 2`).
+    #[inline]
+    pub fn stages(&self) -> &[HlirCoopMatmulStage] {
+        self.stages.get(..self.stage_count).unwrap_or(&[])
+    }
+}
+
+#[inline]
+fn extract_elem_scalar(ty: HlirTy) -> Option<ScalarTy> {
+    match ty {
+        HlirTy::Scalar(s) | HlirTy::Ptr { elem: s, .. } | HlirTy::Stream { elem: s, .. } => Some(s),
+        HlirTy::ZippedStream { lhs, .. } => Some(lhs),
+        HlirTy::State => None,
+    }
+}
+
+#[inline]
+fn is_zero_f32_node(module: &HlirModule<'_>, v: ValId) -> bool {
+    let Some(ValDef::NodeOutput { node, .. }) = module.val_defs().get(v.index()).copied() else {
+        return false;
+    };
+    matches!(module.node_kind(node), Some(NodeKind::ConstF32(0)))
+}
+
+#[inline]
+fn const_f32_bits(module: &HlirModule<'_>, v: ValId) -> Option<u32> {
+    let ValDef::NodeOutput { node, .. } = module.val_defs().get(v.index()).copied()? else {
+        return None;
+    };
+    match module.node_kind(node)? {
+        NodeKind::ConstF32(bits) => Some(bits),
+        _ => None,
+    }
+}
+
+/// Inspects a pure `Map` body region to classify a register-resident bridge (`Relu` or
+/// `ScaleSoftmax`, or `Identity`).
+fn classify_map_bridge_region(module: &HlirModule<'_>, body_region: RegionId) -> HlirCoopBridgeOp {
+    let mut has_relu = false;
+    let mut has_exp = false;
+    let mut scale_bits = 1.0_f32.to_bits();
+
+    for &nid in module.region_nodes(body_region) {
+        let Some(kind) = module.node_kind(nid) else {
+            continue;
+        };
+        match kind {
+            NodeKind::Binary { op: BinaryOp::Max, lhs, rhs } => {
+                if is_zero_f32_node(module, lhs) || is_zero_f32_node(module, rhs) {
+                    has_relu = true;
+                }
+            }
+            NodeKind::Select { if_true, if_false, .. } => {
+                if is_zero_f32_node(module, if_true) || is_zero_f32_node(module, if_false) {
+                    has_relu = true;
+                }
+            }
+            NodeKind::Binary { op: BinaryOp::Mul, lhs, rhs } => {
+                if let Some(bits) = const_f32_bits(module, rhs).or_else(|| const_f32_bits(module, lhs)) {
+                    scale_bits = bits;
+                }
+            }
+            NodeKind::Unary { op: UnaryOp::Exp, .. } => {
+                has_exp = true;
+            }
+            _ => {}
+        }
+    }
+
+    if has_exp {
+        HlirCoopBridgeOp::ScaleSoftmax { scale_bits }
+    } else if has_relu {
+        HlirCoopBridgeOp::Relu
+    } else {
+        HlirCoopBridgeOp::Identity
+    }
+}
+
+/// Walks from a `Tile`'s `input` backwards through zero or more pure bridge nodes (`Map` / `Unary` /
+/// `Binary` / `Select`) until reaching `prev_out`, returning the classified [`HlirCoopBridgeOp`].
+fn trace_chain_bridge(
+    module: &HlirModule<'_>,
+    mut cur: ValId,
+    prev_out: ValId,
+) -> Option<HlirCoopBridgeOp> {
+    let mut bridge = HlirCoopBridgeOp::Identity;
+    for _ in 0..8 {
+        if cur == prev_out {
+            return Some(bridge);
+        }
+        let ValDef::NodeOutput { node, .. } = module.val_defs().get(cur.index()).copied()? else {
+            return None;
+        };
+        match module.node_kind(node)? {
+            NodeKind::Map { input, body_region } => {
+                let detected = classify_map_bridge_region(module, body_region);
+                if detected != HlirCoopBridgeOp::Identity {
+                    bridge = detected;
+                }
+                cur = input;
+            }
+            NodeKind::Unary { op: UnaryOp::Exp, arg } => {
+                if !matches!(bridge, HlirCoopBridgeOp::ScaleSoftmax { .. }) {
+                    bridge = HlirCoopBridgeOp::ScaleSoftmax { scale_bits: 1.0_f32.to_bits() };
+                }
+                cur = arg;
+            }
+            NodeKind::Binary { op: BinaryOp::Max, lhs, rhs } => {
+                if is_zero_f32_node(module, rhs) {
+                    bridge = HlirCoopBridgeOp::Relu;
+                    cur = lhs;
+                } else if is_zero_f32_node(module, lhs) {
+                    bridge = HlirCoopBridgeOp::Relu;
+                    cur = rhs;
+                } else {
+                    return None;
+                }
+            }
+            NodeKind::Binary { op: BinaryOp::Mul, lhs, rhs } => {
+                if let Some(bits) = const_f32_bits(module, rhs) {
+                    if matches!(bridge, HlirCoopBridgeOp::ScaleSoftmax { .. }) {
+                        bridge = HlirCoopBridgeOp::ScaleSoftmax { scale_bits: bits };
+                    }
+                    cur = lhs;
+                } else if let Some(bits) = const_f32_bits(module, lhs) {
+                    if matches!(bridge, HlirCoopBridgeOp::ScaleSoftmax { .. }) {
+                        bridge = HlirCoopBridgeOp::ScaleSoftmax { scale_bits: bits };
+                    }
+                    cur = rhs;
+                } else {
+                    return None;
+                }
+            }
+            _ => return None,
+        }
+    }
+    None
+}
+
+/// Detects a chained HLIR `Tile` matmul-bridge-matmul pipeline (`len >= 2`) in function `func_idx`
+/// eligible for Metal 4.1 direct register-resident `cooperative_tensor` chaining.
+pub fn detect_hlir_coop_matmul_chain(
+    module: &HlirModule<'_>,
+    func_idx: usize,
+) -> Option<HlirCoopMatmulChain> {
+    let func = module.funcs.as_slice().get(func_idx)?;
+    let root_nodes = module.region_nodes(func.root_region);
+
+    let mut stages = [HlirCoopMatmulStage::EMPTY; MAX_HLIR_COOP_CHAIN_STAGES];
+    let mut stage_count = 0usize;
+    let mut prev_out: Option<ValId> = None;
+
+    for &nid in root_nodes {
+        let Some(NodeKind::Tile { input, tile_m, tile_n, tile_k, .. }) = module.node_kind(nid) else {
+            continue;
+        };
+        let m = u32::from(tile_m);
+        let n = u32::from(tile_n);
+        let k = u32::from(tile_k);
+        if m == 0 || n == 0 || k == 0 {
+            return None;
+        }
+        let in_elem = module.val_ty(input).and_then(extract_elem_scalar)?;
+        let out_val = module.first_output(nid)?;
+        let out_elem = module.val_ty(out_val).and_then(extract_elem_scalar)?;
+        if !matches!(in_elem, ScalarTy::F32 | ScalarTy::I32)
+            || !matches!(out_elem, ScalarTy::F32 | ScalarTy::I32)
+        {
+            return None;
+        }
+
+        if let Some(p_out) = prev_out {
+            let bridge = trace_chain_bridge(module, input, p_out)?;
+            if stage_count == 0 || stage_count >= MAX_HLIR_COOP_CHAIN_STAGES {
+                return None;
+            }
+            let prev = stages[stage_count - 1];
+            // Direct left-input handoff requires matching M and stage[s-1].N == stage[s].K.
+            if prev.m != m || prev.n != k {
+                return None;
+            }
+            stages[stage_count - 1].bridge_after = bridge;
+        } else if stage_count >= MAX_HLIR_COOP_CHAIN_STAGES {
+            return None;
+        }
+
+        stages[stage_count] = HlirCoopMatmulStage {
+            tile_node: nid,
+            m,
+            n,
+            k,
+            input_elem: in_elem,
+            output_elem: out_elem,
+            bridge_after: HlirCoopBridgeOp::Identity,
+        };
+        stage_count += 1;
+        prev_out = Some(out_val);
+    }
+
+    if stage_count < 2 {
+        return None;
+    }
+
+    Some(HlirCoopMatmulChain { stage_count, stages })
+}
+
+#[inline]
+fn msl_coop_elem_name(ty: ScalarTy) -> Result<&'static str, LowerGpuError> {
+    match ty {
+        ScalarTy::F32 => Ok("float"),
+        ScalarTy::I32 => Ok("int"),
+        other => Err(LowerGpuError::UnsupportedType { ty: other, target: "MSL 4.1 cooperative_tensor" }),
+    }
+}
+
+/// Emits a live Metal 4.1 (`-std=metal4.1`) direct-chained `cooperative_tensor` kernel from a
+/// verified HLIR chained [`NodeKind::Tile`] matmul-bridge-matmul pipeline using
+/// `is_compatible_as_left_input` + `get_left_input_cooperative_tensor` with zero `threadgroup` spills.
+pub fn emit_hlir_msl41_coop_chain<'id, A: Allocator>(
+    module: &HlirModule<'id>,
+    _verified: &VerifiedHlir,
+    func_idx: usize,
+    opts: GpuEmitOpts<'_>,
+    alloc: &BrandedAlloc<'id, A>,
+) -> Result<UnmanagedString<'id>, LowerGpuError> {
+    if opts.msl_version != MslTargetVersion::V4_1 {
+        return Err(LowerGpuError::UnsupportedMslCoopChain {
+            what: "Metal 4.1 (MslTargetVersion::V4_1) required for direct cooperative_tensor chaining",
+        });
+    }
+    let Some(&func) = module.funcs.as_slice().get(func_idx) else {
+        return Err(LowerGpuError::InvalidFuncIndex {
+            index: func_idx,
+            count: module.func_count(),
+        });
+    };
+    let Some(chain) = detect_hlir_coop_matmul_chain(module, func_idx) else {
+        return Err(LowerGpuError::UnsupportedMslCoopChain {
+            what: "function does not contain a valid chained HLIR Tile matmul pipeline",
+        });
+    };
+
+    let entry_name = opts.entry_name.unwrap_or_else(|| {
+        let n = module.func_name(&func);
+        if n.is_empty() { "hlir_msl41_coop_chain" } else { n }
+    });
+    let stages = chain.stages();
+    let first = stages[0];
+    let last = stages[stages.len() - 1];
+    let first_in_ty = msl_coop_elem_name(first.input_elem)?;
+    let last_out_ty = msl_coop_elem_name(last.output_elem)?;
+    let has_softmax = stages
+        .iter()
+        .any(|st| matches!(st.bridge_after, HlirCoopBridgeOp::ScaleSoftmax { .. }));
+
+    let mut out = LinearGuard::new(UnmanagedString::new(), |s: UnmanagedString<'id>| s.free(alloc));
+
+    out.push_str(
+        alloc,
+        "// Generated directly by blaze-hlir (RVSDG -> Metal 4.1 cooperative_tensor chain, -std=metal4.1, zero threadgroup spills)\n",
+    );
+    out.push_str(alloc, "#include <metal_stdlib>\n");
+    out.push_str(alloc, "#include <metal_tensor>\n");
+    out.push_str(alloc, "#include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>\n");
+    out.push_str(alloc, "using namespace metal;\n\n");
+
+    out.push_str(alloc, "kernel void ");
+    out.push_str(alloc, entry_name);
+    out.push_str(alloc, "(\n");
+    out.push_str(alloc, "    tensor<device ");
+    out.push_str(alloc, first_in_ty);
+    out.push_str(alloc, ", dextents<int32_t, 2>> t_lhs [[buffer(0)]],\n");
+
+    let mut buf_slot = 1u32;
+    for (idx, st) in stages.iter().enumerate() {
+        let rhs_ty = msl_coop_elem_name(st.input_elem)?;
+        out.push_str(alloc, "    tensor<device ");
+        out.push_str(alloc, rhs_ty);
+        out.push_str(alloc, ", dextents<int32_t, 2>> t_rhs_");
+        let idx_u32 = u32::try_from(idx).unwrap_or(0);
+        push_u32(&mut out, alloc, idx_u32);
+        out.push_str(alloc, " [[buffer(");
+        push_u32(&mut out, alloc, buf_slot);
+        out.push_str(alloc, ")]],\n");
+        buf_slot += 1;
+    }
+
+    out.push_str(alloc, "    tensor<device ");
+    out.push_str(alloc, last_out_ty);
+    out.push_str(alloc, ", dextents<int32_t, 2>> t_out [[buffer(");
+    push_u32(&mut out, alloc, buf_slot);
+    out.push_str(alloc, ")]],\n");
+    buf_slot += 1;
+
+    if has_softmax {
+        out.push_str(alloc, "    constant float& _bz_scale [[buffer(");
+        push_u32(&mut out, alloc, buf_slot);
+        out.push_str(alloc, ")]],\n");
+    }
+    out.push_str(alloc, "    uint2 _bz_gid [[threadgroup_position_in_grid]]\n");
+    out.push_str(alloc, ") {\n");
+    out.push_str(alloc, "    (void)_bz_gid;\n");
+
+    for (idx, st) in stages.iter().enumerate() {
+        let idx_u32 = u32::try_from(idx).unwrap_or(0);
+        let acc_ty = msl_coop_elem_name(st.output_elem)?;
+        out.push_str(alloc, "    constexpr auto _bz_desc_");
+        push_u32(&mut out, alloc, idx_u32);
+        out.push_str(alloc, " = mpp::tensor_ops::matmul2d_descriptor(\n        ");
+        push_u32(&mut out, alloc, st.m);
+        out.push_str(alloc, ", ");
+        push_u32(&mut out, alloc, st.n);
+        out.push_str(alloc, ", ");
+        push_u32(&mut out, alloc, st.k);
+        out.push_str(
+            alloc,
+            ", false, false, false, mpp::tensor_ops::matmul2d_descriptor::mode::multiply);\n",
+        );
+        out.push_str(alloc, "    mpp::tensor_ops::matmul2d<_bz_desc_");
+        push_u32(&mut out, alloc, idx_u32);
+        out.push_str(alloc, ", mpp::tensor_ops::execution_simdgroup> _bz_mm_");
+        push_u32(&mut out, alloc, idx_u32);
+        out.push_str(alloc, ";\n");
+
+        if idx == 0 {
+            out.push_str(alloc, "    auto _bz_ct_0 = _bz_mm_0.get_destination_cooperative_tensor<decltype(t_lhs), decltype(t_rhs_0), ");
+            out.push_str(alloc, acc_ty);
+            out.push_str(alloc, ">();\n");
+            out.push_str(alloc, "    _bz_mm_0.run(t_lhs, t_rhs_0, _bz_ct_0);\n");
+        } else {
+            let prev_u32 = u32::try_from(idx - 1).unwrap_or(0);
+            out.push_str(alloc, "    static_assert(_bz_mm_");
+            push_u32(&mut out, alloc, idx_u32);
+            out.push_str(alloc, ".is_compatible_as_left_input(_bz_ct_");
+            push_u32(&mut out, alloc, prev_u32);
+            out.push_str(
+                alloc,
+                "), \"Metal 4.1 direct cooperative_tensor handoff requires layout compatibility\");\n",
+            );
+            out.push_str(alloc, "    auto _bz_ct_left_");
+            push_u32(&mut out, alloc, idx_u32);
+            out.push_str(alloc, " = _bz_mm_");
+            push_u32(&mut out, alloc, idx_u32);
+            out.push_str(alloc, ".get_left_input_cooperative_tensor(_bz_ct_");
+            push_u32(&mut out, alloc, prev_u32);
+            out.push_str(alloc, ");\n");
+            out.push_str(alloc, "    auto _bz_ct_");
+            push_u32(&mut out, alloc, idx_u32);
+            out.push_str(alloc, " = _bz_mm_");
+            push_u32(&mut out, alloc, idx_u32);
+            out.push_str(alloc, ".get_destination_cooperative_tensor<decltype(_bz_ct_left_");
+            push_u32(&mut out, alloc, idx_u32);
+            out.push_str(alloc, "), decltype(t_rhs_");
+            push_u32(&mut out, alloc, idx_u32);
+            out.push_str(alloc, "), ");
+            out.push_str(alloc, acc_ty);
+            out.push_str(alloc, ">();\n");
+            out.push_str(alloc, "    _bz_mm_");
+            push_u32(&mut out, alloc, idx_u32);
+            out.push_str(alloc, ".run(_bz_ct_left_");
+            push_u32(&mut out, alloc, idx_u32);
+            out.push_str(alloc, ", t_rhs_");
+            push_u32(&mut out, alloc, idx_u32);
+            out.push_str(alloc, ", _bz_ct_");
+            push_u32(&mut out, alloc, idx_u32);
+            out.push_str(alloc, ");\n");
+        }
+
+        if idx + 1 < stages.len() {
+            match st.bridge_after {
+                HlirCoopBridgeOp::Identity => {}
+                HlirCoopBridgeOp::Relu => {
+                    out.push_str(alloc, "    #pragma clang loop unroll(full)\n");
+                    out.push_str(alloc, "    for (int _bz_i = 0; _bz_i < _bz_ct_");
+                    push_u32(&mut out, alloc, idx_u32);
+                    out.push_str(alloc, ".get_capacity(); ++_bz_i) {\n");
+                    out.push_str(alloc, "        _bz_ct_");
+                    push_u32(&mut out, alloc, idx_u32);
+                    out.push_str(alloc, "[_bz_i] = metal::max(_bz_ct_");
+                    push_u32(&mut out, alloc, idx_u32);
+                    out.push_str(alloc, "[_bz_i], ");
+                    out.push_str(alloc, acc_ty);
+                    out.push_str(alloc, "(0));\n    }\n");
+                }
+                HlirCoopBridgeOp::ScaleSoftmax { scale_bits } => {
+                    let scale_f = f32::from_bits(scale_bits);
+                    out.push_str(alloc, "    float _bz_local_max_");
+                    push_u32(&mut out, alloc, idx_u32);
+                    out.push_str(alloc, " = -INFINITY;\n");
+                    out.push_str(alloc, "    for (int _bz_i = 0; _bz_i < _bz_ct_");
+                    push_u32(&mut out, alloc, idx_u32);
+                    out.push_str(alloc, ".get_capacity(); ++_bz_i) {\n");
+                    out.push_str(alloc, "        float _bz_s = float(_bz_ct_");
+                    push_u32(&mut out, alloc, idx_u32);
+                    out.push_str(alloc, "[_bz_i]) * (_bz_scale * ");
+                    push_f32_lit(&mut out, alloc, scale_f, GpuLang::Msl);
+                    out.push_str(alloc, ");\n");
+                    out.push_str(alloc, "        _bz_ct_");
+                    push_u32(&mut out, alloc, idx_u32);
+                    out.push_str(alloc, "[_bz_i] = ");
+                    out.push_str(alloc, acc_ty);
+                    out.push_str(alloc, "(_bz_s);\n");
+                    out.push_str(alloc, "        _bz_local_max_");
+                    push_u32(&mut out, alloc, idx_u32);
+                    out.push_str(alloc, " = metal::max(_bz_local_max_");
+                    push_u32(&mut out, alloc, idx_u32);
+                    out.push_str(alloc, ", _bz_s);\n    }\n");
+                    out.push_str(alloc, "    float _bz_row_max_");
+                    push_u32(&mut out, alloc, idx_u32);
+                    out.push_str(alloc, " = simd_max(_bz_local_max_");
+                    push_u32(&mut out, alloc, idx_u32);
+                    out.push_str(alloc, ");\n");
+                    out.push_str(alloc, "    float _bz_local_sum_");
+                    push_u32(&mut out, alloc, idx_u32);
+                    out.push_str(alloc, " = 0.0f;\n");
+                    out.push_str(alloc, "    for (int _bz_i = 0; _bz_i < _bz_ct_");
+                    push_u32(&mut out, alloc, idx_u32);
+                    out.push_str(alloc, ".get_capacity(); ++_bz_i) {\n");
+                    out.push_str(alloc, "        float _bz_e = metal::exp(float(_bz_ct_");
+                    push_u32(&mut out, alloc, idx_u32);
+                    out.push_str(alloc, "[_bz_i]) - _bz_row_max_");
+                    push_u32(&mut out, alloc, idx_u32);
+                    out.push_str(alloc, ");\n");
+                    out.push_str(alloc, "        _bz_ct_");
+                    push_u32(&mut out, alloc, idx_u32);
+                    out.push_str(alloc, "[_bz_i] = ");
+                    out.push_str(alloc, acc_ty);
+                    out.push_str(alloc, "(_bz_e);\n");
+                    out.push_str(alloc, "        _bz_local_sum_");
+                    push_u32(&mut out, alloc, idx_u32);
+                    out.push_str(alloc, " += _bz_e;\n    }\n");
+                    out.push_str(alloc, "    float _bz_inv_sum_");
+                    push_u32(&mut out, alloc, idx_u32);
+                    out.push_str(alloc, " = 1.0f / simd_sum(_bz_local_sum_");
+                    push_u32(&mut out, alloc, idx_u32);
+                    out.push_str(alloc, ");\n");
+                    out.push_str(alloc, "    for (int _bz_i = 0; _bz_i < _bz_ct_");
+                    push_u32(&mut out, alloc, idx_u32);
+                    out.push_str(alloc, ".get_capacity(); ++_bz_i) {\n");
+                    out.push_str(alloc, "        _bz_ct_");
+                    push_u32(&mut out, alloc, idx_u32);
+                    out.push_str(alloc, "[_bz_i] = ");
+                    out.push_str(alloc, acc_ty);
+                    out.push_str(alloc, "(float(_bz_ct_");
+                    push_u32(&mut out, alloc, idx_u32);
+                    out.push_str(alloc, "[_bz_i]) * _bz_inv_sum_");
+                    push_u32(&mut out, alloc, idx_u32);
+                    out.push_str(alloc, ");\n    }\n");
+                }
+            }
+        }
+    }
+
+    let last_u32 = u32::try_from(stages.len() - 1).unwrap_or(0);
+    out.push_str(alloc, "    _bz_ct_");
+    push_u32(&mut out, alloc, last_u32);
+    out.push_str(alloc, ".store(t_out);\n");
+    out.push_str(alloc, "}\n");
+
+    Ok(out.into_inner())
+}
+
 /// Emits clean structured Metal Shading Language (**MSL**) directly from verified RVSDG `module`.
+///
+/// When `opts.msl_version == MslTargetVersion::V4_1` and the function contains a chained
+/// [`NodeKind::Tile`] matmul-bridge-matmul pipeline, lowers directly through
+/// [`emit_hlir_msl41_coop_chain`] into register-resident `get_left_input_cooperative_tensor`
+/// Metal 4.1 MSL with zero `threadgroup` spills.
 pub fn emit_msl<'id, A: Allocator>(
     module: &HlirModule<'id>,
     verified: &VerifiedHlir,
@@ -128,6 +683,11 @@ pub fn emit_msl<'id, A: Allocator>(
     opts: GpuEmitOpts<'_>,
     alloc: &BrandedAlloc<'id, A>,
 ) -> Result<UnmanagedString<'id>, LowerGpuError> {
+    if opts.msl_version == MslTargetVersion::V4_1
+        && detect_hlir_coop_matmul_chain(module, func_idx).is_some()
+    {
+        return emit_hlir_msl41_coop_chain(module, verified, func_idx, opts, alloc);
+    }
     emit_gpu(module, verified, func_idx, opts, GpuLang::Msl, alloc)
 }
 
@@ -1864,5 +2424,252 @@ fn push_f32_lit<'id, A: Allocator>(
     }
     if lang == GpuLang::Msl {
         out.push(alloc, 'f');
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use blaze_own::testing::{Counting, TestHeap};
+    use blaze_own::{BrandedAlloc, DropWith, with_brand};
+
+    use super::{
+        GpuEmitOpts, HlirCoopBridgeOp, LowerGpuError, MslTargetVersion,
+        detect_hlir_coop_matmul_chain, emit_hlir_msl41_coop_chain, emit_msl,
+    };
+    use crate::ir::{
+        AddrSpace, BinaryOp, EffectMask, HlirModule, HlirTy, NodeKind, NumericPolicy, RegionKind,
+        ScalarTy, UnaryOp, Uniformity,
+    };
+    use crate::verify::verify_module;
+
+    fn build_chained_tile_matmul<'id, A: core::alloc::Allocator>(
+        alloc: &BrandedAlloc<'id, A>,
+        use_softmax_bridge: bool,
+    ) -> HlirModule<'id> {
+        let mut m = HlirModule::new();
+        let root = m.create_region(
+            alloc,
+            RegionKind::FuncRoot,
+            &[
+                (
+                    HlirTy::Ptr { elem: ScalarTy::F32, space: AddrSpace::Device },
+                    Uniformity::Uniform,
+                    EffectMask::PURE,
+                ),
+                (HlirTy::State, Uniformity::Uniform, EffectMask::PURE),
+            ],
+        );
+        let in_buf = m.region_params(root)[0];
+        let s0 = m.region_params(root)[1];
+
+        let src = m.push_node(
+            alloc,
+            NodeKind::Source { buf: in_buf, len: 256, elem: ScalarTy::F32, state: s0 },
+            EffectMask::READ_MEM,
+            Uniformity::Uniform,
+            NumericPolicy::STRICT,
+            &[
+                (HlirTy::Stream { elem: ScalarTy::F32, len: 256 }, Uniformity::Uniform, EffectMask::PURE),
+                (HlirTy::State, Uniformity::Uniform, EffectMask::READ_MEM),
+            ],
+        );
+        let stream0 = m.node_outputs(src)[0];
+        let s1 = m.node_outputs(src)[1];
+
+        let tile0_body = m.create_region(alloc, RegionKind::TileBody, &[]);
+        m.seal_region(alloc, tile0_body, &[], &[]);
+        let tile0 = m.push_node(
+            alloc,
+            NodeKind::Tile {
+                input: stream0,
+                tile_m: 16,
+                tile_n: 16,
+                tile_k: 16,
+                body_region: tile0_body,
+            },
+            EffectMask::PURE,
+            Uniformity::Uniform,
+            NumericPolicy::STRICT,
+            &[(HlirTy::Stream { elem: ScalarTy::F32, len: 256 }, Uniformity::Uniform, EffectMask::PURE)],
+        );
+        let t0_out = m.node_outputs(tile0)[0];
+
+        // Pure bridge `Map` region between stage 0 (`Tile(16, 16, 16)`) and stage 1 (`Tile(16, 16, 16)`).
+        let bridge_r = m.create_region(
+            alloc,
+            RegionKind::Combinator,
+            &[(HlirTy::F32, Uniformity::Uniform, EffectMask::PURE)],
+        );
+        let bx = m.region_params(bridge_r)[0];
+        let bridge_val = if use_softmax_bridge {
+            let scale_c = m.push_node(
+                alloc,
+                NodeKind::ConstF32(0.25_f32.to_bits()),
+                EffectMask::PURE,
+                Uniformity::Uniform,
+                NumericPolicy::STRICT,
+                &[(HlirTy::F32, Uniformity::Uniform, EffectMask::PURE)],
+            );
+            let scaled = m.push_node(
+                alloc,
+                NodeKind::Binary { op: BinaryOp::Mul, lhs: bx, rhs: m.node_outputs(scale_c)[0] },
+                EffectMask::PURE,
+                Uniformity::Uniform,
+                NumericPolicy::STRICT,
+                &[(HlirTy::F32, Uniformity::Uniform, EffectMask::PURE)],
+            );
+            let exp_n = m.push_node(
+                alloc,
+                NodeKind::Unary { op: UnaryOp::Exp, arg: m.node_outputs(scaled)[0] },
+                EffectMask::PURE,
+                Uniformity::Uniform,
+                NumericPolicy::STRICT,
+                &[(HlirTy::F32, Uniformity::Uniform, EffectMask::PURE)],
+            );
+            let res = m.node_outputs(exp_n)[0];
+            m.seal_region(alloc, bridge_r, &[scale_c, scaled, exp_n], &[res]);
+            res
+        } else {
+            let zero_c = m.push_node(
+                alloc,
+                NodeKind::ConstF32(0.0_f32.to_bits()),
+                EffectMask::PURE,
+                Uniformity::Uniform,
+                NumericPolicy::STRICT,
+                &[(HlirTy::F32, Uniformity::Uniform, EffectMask::PURE)],
+            );
+            let relu_n = m.push_node(
+                alloc,
+                NodeKind::Binary { op: BinaryOp::Max, lhs: bx, rhs: m.node_outputs(zero_c)[0] },
+                EffectMask::PURE,
+                Uniformity::Uniform,
+                NumericPolicy::STRICT,
+                &[(HlirTy::F32, Uniformity::Uniform, EffectMask::PURE)],
+            );
+            let res = m.node_outputs(relu_n)[0];
+            m.seal_region(alloc, bridge_r, &[zero_c, relu_n], &[res]);
+            res
+        };
+        let _ = bridge_val;
+
+        let bridge_map = m.push_node(
+            alloc,
+            NodeKind::Map { input: t0_out, body_region: bridge_r },
+            EffectMask::PURE,
+            Uniformity::Uniform,
+            NumericPolicy::STRICT,
+            &[(HlirTy::Stream { elem: ScalarTy::F32, len: 256 }, Uniformity::Uniform, EffectMask::PURE)],
+        );
+        let bridged = m.node_outputs(bridge_map)[0];
+
+        let tile1_body = m.create_region(alloc, RegionKind::TileBody, &[]);
+        m.seal_region(alloc, tile1_body, &[], &[]);
+        let tile1 = m.push_node(
+            alloc,
+            NodeKind::Tile {
+                input: bridged,
+                tile_m: 16,
+                tile_n: 16,
+                tile_k: 16,
+                body_region: tile1_body,
+            },
+            EffectMask::PURE,
+            Uniformity::Uniform,
+            NumericPolicy::STRICT,
+            &[(HlirTy::Stream { elem: ScalarTy::F32, len: 256 }, Uniformity::Uniform, EffectMask::PURE)],
+        );
+        let t1_out = m.node_outputs(tile1)[0];
+
+        m.seal_region(alloc, root, &[src, tile0, bridge_map, tile1], &[t1_out, s1]);
+        m.push_func(
+            alloc,
+            if use_softmax_bridge { "fused_attention_chain" } else { "fused_mlp_chain" },
+            root,
+            true,
+            [32, 1, 1],
+        );
+        m
+    }
+
+    fn braces_balanced(s: &str) -> bool {
+        let mut depth = 0i32;
+        for b in s.bytes() {
+            if b == b'{' {
+                depth += 1;
+            } else if b == b'}' {
+                depth -= 1;
+                if depth < 0 {
+                    return false;
+                }
+            }
+        }
+        depth == 0
+    }
+
+    #[test]
+    fn hlir_chained_matmul_lowers_to_msl41_direct_coop_tensor_without_threadgroup_spills() {
+        let alloc_raw = Counting::new(TestHeap);
+        with_brand(|brand| {
+            let alloc = BrandedAlloc::new(&alloc_raw, brand);
+
+            // 1. Matmul -> ReLU -> Matmul chained HLIR pipeline.
+            let m_relu = build_chained_tile_matmul(&alloc, false);
+            let ver_relu = verify_module(&m_relu, &alloc).expect("chained Tile HLIR verifies");
+            let chain = detect_hlir_coop_matmul_chain(&m_relu, 0)
+                .expect("chained Tile matmul-bridge-matmul pipeline detected");
+            assert_eq!(chain.stage_count, 2);
+            assert_eq!(chain.stages()[0].bridge_after, HlirCoopBridgeOp::Relu);
+
+            let opts41 = GpuEmitOpts::new().with_msl_version(MslTargetVersion::V4_1);
+            let msl_direct = emit_hlir_msl41_coop_chain(&m_relu, &ver_relu, 0, opts41, &alloc)
+                .expect("direct MSL 4.1 coop chain emit succeeds");
+            let msl_via_emit = emit_msl(&m_relu, &ver_relu, 0, opts41, &alloc)
+                .expect("emit_msl dispatches Metal 4.1 coop chain");
+            assert_eq!(msl_direct.as_str(), msl_via_emit.as_str());
+
+            let s = msl_via_emit.as_str();
+            assert!(braces_balanced(s), "unbalanced braces in MSL 4.1:\n{s}");
+            assert!(s.contains("-std=metal4.1"), "missing -std=metal4.1:\n{s}");
+            assert!(s.contains("#include <metal_tensor>"), "missing metal_tensor:\n{s}");
+            assert!(
+                s.contains("#include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>"),
+                "missing MPP header:\n{s}"
+            );
+            assert!(s.contains("is_compatible_as_left_input"), "missing layout check:\n{s}");
+            assert!(
+                s.contains("get_left_input_cooperative_tensor"),
+                "missing Metal 4.1 direct left-input chaining:\n{s}"
+            );
+            assert!(s.contains("metal::max("), "missing register-resident ReLU bridge:\n{s}");
+            assert!(
+                !s.contains("threadgroup "),
+                "direct cooperative_tensor chaining must have ZERO threadgroup spills:\n{s}"
+            );
+
+            // Negative control: pre-Metal 4.1 refuses direct cooperative_tensor chaining loudly.
+            assert!(matches!(
+                emit_hlir_msl41_coop_chain(&m_relu, &ver_relu, 0, GpuEmitOpts::new(), &alloc),
+                Err(LowerGpuError::UnsupportedMslCoopChain { .. })
+            ));
+
+            msl_direct.drop_with(&alloc);
+            msl_via_emit.drop_with(&alloc);
+            m_relu.drop_with(&alloc);
+
+            // 2. Matmul -> ScaleSoftmax -> Matmul (fused QK^T -> softmax -> PV).
+            let m_attn = build_chained_tile_matmul(&alloc, true);
+            let ver_attn = verify_module(&m_attn, &alloc).expect("chained attention HLIR verifies");
+            let attn_msl = emit_msl(&m_attn, &ver_attn, 0, opts41, &alloc)
+                .expect("emit_msl lowers fused attention chain to MSL 4.1");
+            let sa = attn_msl.as_str();
+            assert!(braces_balanced(sa), "unbalanced braces in attention MSL 4.1:\n{sa}");
+            assert!(sa.contains("get_left_input_cooperative_tensor"));
+            assert!(sa.contains("simd_max(") && sa.contains("simd_sum("));
+            assert!(!sa.contains("threadgroup "));
+
+            attn_msl.drop_with(&alloc);
+            m_attn.drop_with(&alloc);
+        });
+        assert_eq!(alloc_raw.live(), 0, "zero leaks");
     }
 }
