@@ -136,8 +136,9 @@ jobs:
           key: windows-check
       - name: Compile-check Windows OS, core, std, http, proc-macro, launcher, and blaze-cli crates
         shell: pwsh
-        timeout-minutes: 15
+        timeout-minutes: 25
         run: |
+          $PSNativeCommandUseErrorActionPreference = $true
           cargo "+$env:PINNED_TC" check --locked -p blaze-sys -p blaze-paths -p blaze-world -p blaze-launcher -p blaze-export -p blaze-core -p blaze-cas -p blaze-scope -p blaze-sim -p blaze-std -p blaze-launch-rt -p blaze-ladder -p blaze-http
           cargo "+$env:PINNED_TC" check --locked -p blaze-proc-macro --no-default-features
           cargo "+$env:PINNED_TC" check --locked -p blaze-proc-macro --no-default-features --features runtime
@@ -145,6 +146,9 @@ jobs:
           cargo "+$env:PINNED_TC" check --locked -p blaze-cli --bin blaze --bin blaze-fact-shim --no-default-features --features sandbox
           cargo "+$env:PINNED_TC" check --locked -p blaze-cli --bin blaze --bin blaze-fact-shim
           cargo "+$env:PINNED_TC" test --locked -p blaze-sys -p blaze-paths -p blaze-world -p blaze-export -p blaze-launch-rt --lib
+          cargo "+$env:PINNED_TC" test --locked -p blaze-core --lib trust::
+          cargo "+$env:PINNED_TC" test --locked -p blaze-core --lib win_linked::
+          cargo "+$env:PINNED_TC" test --locked -p blaze-std --features testing --test windows_procs
 
   build-experimental-release:
     name: build experimental Windows archive (x86_64-pc-windows-msvc)

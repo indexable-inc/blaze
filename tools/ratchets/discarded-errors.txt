@@ -57,13 +57,13 @@ blaze-cunit	1
 blaze-data	21
 blaze-deflate	3
 blaze-diag-parse	1
-blaze-drive	10
+blaze-drive	6
 blaze-dust	3
 blaze-ecs	459
 blaze-ecs-wasm	8
 blaze-ed25519	3
 blaze-emit	235
-blaze-engine	287
+blaze-engine	267
 blaze-env	7
 blaze-expand	59
 blaze-export	206

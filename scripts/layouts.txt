@@ -397,7 +397,7 @@ crates/blaze-body/src/unified.rs	UNIFIED_VERSION	none
 crates/blaze-cli/src/boot_image.rs	MAGIC	none
 crates/blaze-cli/src/boot_image.rs	VERSION	none
 crates/blaze-cli/src/engine_check.rs	RESPLIT_SIDECAR_MAGIC	none
-crates/blaze-engine/src/task_table.rs	TASK_CHUNK_MAGIC	none
+crates/blaze-engine/src/task_table.rs	TASK_CHUNK_MAGIC	test previous_task_chunk_magic_bext_is_rejected
 crates/blaze-export/src/layout.rs	SLOT_TABLE_MAGIC	none
 crates/blaze-export/src/layout.rs	SLOT_TABLE_VERSION	none
 crates/blaze-format-core/src/derive_record.rs	MAGIC	none
