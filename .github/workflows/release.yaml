@@ -43,7 +43,7 @@ env:
 jobs:
   prepare:
     name: prepare release
-    runs-on: [self-hosted, arm64, ix, ix-cpu-32]
+    runs-on: ubuntu-26.04-arm
     timeout-minutes: 45
     outputs:
       tag: ${{ steps.meta.outputs.tag }}
@@ -105,6 +105,9 @@ jobs:
       - name: Archive standard library tree and cut pinned v2 toolchain shelf (parallel)
         run: |
           set -euo pipefail
+          if ! command -v xz >/dev/null 2>&1; then
+            sudo apt-get update -qq && sudo apt-get install -y -qq --no-install-recommends xz-utils
+          fi
           lib_log="$RUNNER_TEMP/library_archive.log"
           tc_log="$RUNNER_TEMP/toolchain_cut.log"
 
@@ -176,7 +179,7 @@ jobs:
           # - aarch64-unknown-linux-gnu: v0.20261203.1 hit misel UndefinedVReg during --opt-all LTO
           # x86_64-unknown-linux-gnu follows in v0.20261205.1 once bzcode10 store/JIT unification lands.
           - { target: aarch64-apple-darwin, os: [macos-15], stage0: true }
-          - { target: aarch64-unknown-linux-gnu, os: [self-hosted, arm64, ix, ix-cpu-32], stage0: true }
+          - { target: aarch64-unknown-linux-gnu, os: [ubuntu-26.04-arm], stage0: true }
     env:
       NAME: blaze-v${{ needs.prepare.outputs.version }}-${{ matrix.target }}
       BLAZE_RELEASE: ${{ needs.prepare.outputs.version }}
@@ -188,13 +191,20 @@ jobs:
           set -euo pipefail
           if [ "${RUNNER_ENVIRONMENT:-}" != self-hosted ] && [ ! -f /swapfile-blaze ]; then
             avail_gb=$(df -BG --output=avail / | tail -n 1 | tr -dc '0-9')
-            if [ "${avail_gb:-0}" -ge 24 ]; then
-              sudo fallocate -l 16G /swapfile-blaze
+            swap_gb=0
+            if [ "${avail_gb:-0}" -ge 40 ]; then
+              swap_gb=16
+            elif [ "${avail_gb:-0}" -ge 20 ]; then
+              swap_gb=8
+            fi
+            if [ "$swap_gb" -gt 0 ]; then
+              sudo fallocate -l "${swap_gb}G" /swapfile-blaze
               sudo chmod 600 /swapfile-blaze
               sudo mkswap /swapfile-blaze
               sudo swapon /swapfile-blaze
               sudo sysctl -w vm.swappiness=10
               free -h
+              df -h /
             fi
           fi
       - uses: actions/download-artifact@v8
@@ -344,7 +354,7 @@ jobs:
   publish:
     name: publish release and channels
     needs: [prepare, build]
-    runs-on: [self-hosted, arm64, ix, ix-cpu-32]
+    runs-on: ubuntu-26.04-arm
     timeout-minutes: 20
     permissions:
       contents: write
