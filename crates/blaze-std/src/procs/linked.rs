@@ -18,7 +18,7 @@
 
 #[cfg(unix)]
 use alloc::{string::String, vec::Vec};
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 use core::time::Duration;
 
 #[cfg(unix)]
@@ -31,12 +31,13 @@ use blaze_core::{
     wait::Deadline,
 };
 
+#[cfg(any(unix, windows))]
+use crate::io::Io;
 #[cfg(unix)]
 use crate::{
     Stopped,
     cx::Cx,
     hosted::Refused,
-    io::Io,
     procs::{ProcId, ProcsError, ProcsOp},
 };
 use crate::procs::Spawner;
@@ -45,7 +46,7 @@ use crate::procs::Spawner;
 mod tests;
 
 /// A program run to its end with its output kept: `Spawner::output`, std's `Command::output`.
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 pub mod output;
 /// A child run under a parent that serves it: streams chosen, a channel on descriptor 3, the
 /// `RunChild` seam a driver loop is written against.
@@ -86,10 +87,10 @@ pub struct Linked {
 }
 
 /// The driver's clock, which a task's deadline is on.
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 struct DriverClock<'a>(&'a Io);
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 impl blaze_core::wait::Clock for DriverClock<'_> {
     fn now(&self) -> Duration {
         self.0.now()

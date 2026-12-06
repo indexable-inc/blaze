@@ -182,21 +182,21 @@ pub use blaze_core::linked::{Exit, Waited, channel::ChannelError};
 /// The authority to start child processes: from [`crate::host::Host::spawner`].
 #[derive(Clone)]
 pub struct Spawner {
-    #[cfg_attr(not(unix), expect(dead_code, reason = "only Unix linked/run spawners read io"))]
+    #[cfg_attr(not(any(unix, windows)), expect(dead_code, reason = "only Unix and Windows spawners read io"))]
     pub(in crate::procs) io: Io,
 }
 
 impl Spawner {
-    /// The native world's spawner on Unix; the simulation and non-Unix targets refuse it by name.
+    /// The native world's spawner on Unix and Windows; the simulation and other targets refuse it by name.
     pub(crate) fn of(io: &Io) -> Result<Spawner, crate::io::Missing> {
-        #[cfg(unix)]
+        #[cfg(any(unix, windows))]
         {
             match io.is_sim() {
                 true => Err(crate::io::Missing { capability: "spawner" }),
                 false => Ok(Spawner { io: io.clone() }),
             }
         }
-        #[cfg(not(unix))]
+        #[cfg(not(any(unix, windows)))]
         {
             let _ = io;
             Err(crate::io::Missing { capability: "spawner" })
@@ -270,13 +270,14 @@ pub use self::linked::run::{
     Read, Reaped, Run, RunChild, RunSpec, RunWaited, Served, ServedEnd, Started, Streams, WakePipe, Write,
     whole_messages,
 };
+#[cfg(any(unix, windows))]
+pub use self::linked::output::{
+    Collect, CollectPlant, Collected, Collector, Got, OutStream, OutputError, OutputFault, OutputOpts, OutputSpec, Part, PartFault,
+    SLICE as OUTPUT_SLICE, Step as CollectStep,
+};
 #[cfg(unix)]
 pub use self::linked::{
     BorrowedFd, Linked, LinkedSpec,
-    output::{
-        Collect, CollectPlant, Collected, Collector, Got, OutStream, OutputError, OutputFault, OutputOpts, OutputSpec, Part, PartFault,
-        SLICE as OUTPUT_SLICE, Step as CollectStep,
-    },
     sim_child::{Act, MOST_DELAY, SimChild},
     sim_term::{OnTerminate, SIGTERM, TermChild},
 };

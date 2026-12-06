@@ -145,6 +145,9 @@ jobs:
           cargo "+$env:PINNED_TC" check --locked -p blaze-cli --bin blaze --bin blaze-fact-shim --no-default-features --features sandbox
           cargo "+$env:PINNED_TC" check --locked -p blaze-cli --bin blaze --bin blaze-fact-shim
           cargo "+$env:PINNED_TC" test --locked -p blaze-sys -p blaze-paths -p blaze-world -p blaze-export -p blaze-launch-rt --lib
+          cargo "+$env:PINNED_TC" test --locked -p blaze-core --lib trust::
+          cargo "+$env:PINNED_TC" test --locked -p blaze-core --lib win_linked::
+          cargo "+$env:PINNED_TC" test --locked -p blaze-std --features testing --test windows_procs
 
   build-experimental-release:
     name: build experimental Windows archive (x86_64-pc-windows-msvc)

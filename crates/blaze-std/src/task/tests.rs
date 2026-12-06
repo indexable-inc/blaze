@@ -670,6 +670,7 @@ fn threads_now() -> u32 {
 }
 
 /// Set in the child that [`a_program_that_spawns_nothing_starts_no_thread`] runs.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 const NO_THREAD_CHILD: &str = "BSTD_TEST_NO_THREAD_CHILD";
 
 /// A program of the blaze edition that spawns nothing starts no thread: its world is made
@@ -678,6 +679,7 @@ const NO_THREAD_CHILD: &str = "BSTD_TEST_NO_THREAD_CHILD";
 /// platform's count of threads is the same at the end of `main` as before the world. The
 /// entry exits the process, so the program runs in a child: this test binary again, running
 /// only this test on one test thread, its status saying the counts matched.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
 fn a_program_that_spawns_nothing_starts_no_thread() {
     if std::env::var_os(NO_THREAD_CHILD).is_some() {
