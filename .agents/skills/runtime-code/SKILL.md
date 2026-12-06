@@ -436,33 +436,38 @@ See [docs/plan/design/std.md](../../../docs/plan/design/std.md).
 ## pipeline-dont-barrier (rule 100)
 
 **Open your third eye to barriers — speed-of-light streaming (`Max(stages)`, never `Sum(stages)`):**
-Eliminate stop-the-world barriers (`for level in levels`, fetch-all-then-run, compile-all-then-link,
-finish-all-then-upload, sequential probes, multi-RTT handshakes) across network, disk, CPU, build
-phases, and agent coordination so idle cores and blocking RTTs converge to zero whenever
-dependencies exist only at item, key, or edge granularity. Apply this across every pipeline domain:
-(1) **Remote CAS, CI & network protocols (rethink clean-slate to the silicon & speed-of-light
-floor):** never default to generic TCP/HTTP, legacy cache tarballs, sequential probes, or multi-RTT
-handshakes when the hardware can do better; exploit kernel-bypass NIC rings (`io_uring`
-`SEND_ZC`/GSO, `AF_XDP`, Mellanox `mlx5` Direct Verbs / `BlueFlame` MMIO / 1-sided RDMA on lossy
-switches), custom 0-RTT UDP + FEC, pre-registered zero-copy DMA/NVMe, overlapped prefetch while
-scanning/parsing locally, single-flight framed streams, content-addressed Bloom/batch deltas,
-speculative multi-source racing with proactive cancellation, cooperative BDP work-stealing, and
-in-flight CAS/index delta pushes as items finish (under bounded concurrency) instead of uploading
-only after the whole build or test suite completes. (2) **Compiler, LTO & DAG phases:** schedule
-multi-item front-end, typeck, codegen, and bottom-up SCC LTO work with Kahn in-degree ready queues
-and forward-wake notifications (each item wakes its immediate dependents the moment `in_degree ==
-0`) instead of lock-step topological level barriers where one straggler stalls every worker. (3)
-**Build scripts, subprocesses, OS IO & agent coordination:** drive independent `build.rs`/macro
-runs, directory walks, file reads, `io_uring`/`kqueue`/`IOCP` submissions, and disjoint parallel
-agent task DAGs through non-blocking FIFO queues and readiness rings so CPUs and lanes stay busy
-while kernel/disk/socket/peer operations are in flight. (4) **Type-level streaming interfaces
-(mechanism over prose):** expose streaming contracts (`Need` parks, `machine` state machines,
-`#[repr(wire)]` zero-copy frames, push-only `Sink`/drain-only queue views, per-item callbacks or
-ready-item channels) rather than stop-the-world batch signatures (`fn phase(all: Vec<A>) -> Vec<B>`)
-so callers cannot accidentally materialize a phase barrier. Synchronize only on a true semantic
-dependency (an item's exact inputs, an atomic commit/generation flip, or a user-requested final
-summary), and confirm in `.blaze/profile.txt` spans that IO/network waits overlap CPU busy time
-instead of stacking sequentially.
+Eliminate stop-the-world barriers (`for level in levels`, fixed-size batch wavefronts,
+fetch-all-then-run, compile-all-then-link, finish-all-then-upload, sequential probes, multi-RTT
+handshakes) across network, disk, CPU, build phases, and agent coordination so idle cores and
+blocking RTTs converge to zero whenever dependencies exist only at item, key, or edge granularity.
+Apply this across every pipeline domain: (1) **Remote CAS, CI & network protocols (rethink
+clean-slate to the silicon & speed-of-light floor):** never default to generic TCP/HTTP, legacy
+cache tarballs, sequential probes, or multi-RTT handshakes when the hardware can do better; exploit
+kernel-bypass NIC rings (`io_uring` `SEND_ZC`/GSO, `AF_XDP`, Mellanox `mlx5` Direct Verbs /
+`BlueFlame` MMIO / 1-sided RDMA on lossy switches), custom 0-RTT UDP + FEC, pre-registered zero-copy
+DMA/NVMe, overlapped prefetch while scanning/parsing locally, single-flight framed streams,
+content-addressed Bloom/batch deltas, speculative multi-source racing with proactive cancellation,
+cooperative BDP work-stealing, and in-flight CAS/index delta pushes as items finish (under bounded
+concurrency) instead of uploading only after the whole build or test suite completes. (2)
+**Compiler, LTO & parallel DAG phases — beware of stragglers (no fixed batch barriers + LPT
+heaviest-first):** Fixed-size batches (such as 4096-item wavefronts) and lock-step topological level
+barriers stall every other core waiting on the slowest straggler. Always schedule multi-item
+front-end, typeck, codegen, bottom-up SCC LTO, and parallel batch work with continuous Kahn
+in-degree ready queues and forward-wake notifications (zero batch barriers: each item wakes its
+immediate dependents the moment `in_degree == 0`) **AND** dispatch the heaviest/largest items first
+(**LPT — Longest-Processing-Time-first**, ordered by size, IR/AST weight, or prior profile cost) so
+tiny items fill the tail gaps instead of one giant straggler hanging off the tail. (3) **Build
+scripts, subprocesses, OS IO & agent coordination:** drive independent `build.rs`/macro runs,
+directory walks, file reads, `io_uring`/`kqueue`/`IOCP` submissions, and disjoint parallel agent
+task DAGs through non-blocking FIFO/LPT queues and readiness rings so CPUs and lanes stay busy while
+kernel/disk/socket/peer operations are in flight. (4) **Type-level streaming interfaces (mechanism
+over prose):** expose streaming contracts (`Need` parks, `machine` state machines, `#[repr(wire)]`
+zero-copy frames, push-only `Sink`/drain-only queue views, per-item callbacks or ready-item
+channels) rather than stop-the-world batch signatures (`fn phase(all: Vec<A>) -> Vec<B>`) so callers
+cannot accidentally materialize a phase barrier. Synchronize only on a true semantic dependency (an
+item's exact inputs, an atomic commit/generation flip, or a user-requested final summary), and
+confirm in `.blaze/profile.txt` spans that IO/network waits overlap CPU busy time and tail
+utilization stays high instead of stalling behind one straggler.
 
 ## failing-e2e-first (rule 102)
 

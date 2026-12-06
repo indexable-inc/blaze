@@ -1,6 +1,6 @@
 ---
 name: perf-and-tracing
-description: "How a slow thing is found and fixed: open your third eye to the literal silicon & speed-of-light floor on any hardware given — design zero-cost sans-IO cores so the exact same codebase hits the literal speed-of-light floor (min RTTs, 0-RTT UDP+FEC/overlapped prefetch, single-flight streams, wire bytes) and silicon floor (commodity NIC -> `io_uring` `SEND_ZC`/GSO / `AF_XDP` -> ConnectX `mlx5` Direct Verbs/`BlueFlame` MMIO/1-sided RDMA on lossy switches -> ZNS/NVMe-oF/CXL/SME2/GPU/SmartNIC, pre-registered zero-copy DMA/NVMe, HW SIMD/crypto, L1/L2 cache-line-dense SoA, zero stray syscalls/allocs) instead of defaulting to generic TCP/HTTP/tarballs/kernel copies/scalar loops; explicitly call out which exact hot-path bottleneck (inline line-rate BLAKE3+FEC, `IXTP01` framing, hardware SFI/bounds, CAS lookup) wins on custom FPGA/SmartNIC or custom ASIC AND the concrete scale threshold where it pays off; a span names every stretch of worker time, `self_cpu_ns` is filled, and `.blaze/profile.txt` plus stack samples answer which item took the time; before tuning, compare against the physical floor and replace flawed architectures/protocols clean-slate (single-flight framed streams, content-addressed Bloom/batch deltas, speculative multi-source racing + proactive cancel, cooperative BDP work-stealing, Kahn forward-wake DAGs, zero-copy wire layouts); eliminate phase barriers (`Max`, never `Sum`); and quote before/after from spans (cold/warm/incremental + per-core). Querying the profile to find out why a build did what it did is the `debugging` skill. Load before investigating anything slow, optimizing anything, designing or rethinking protocols/transports/storage/kernels, scheduling pipelines/IO/caches, adding tracing, or making a speed claim."
+description: "How a slow thing is found and fixed: open your third eye to the literal silicon & speed-of-light floor on any hardware given — design zero-cost sans-IO cores so the exact same codebase hits the literal speed-of-light floor (min RTTs, 0-RTT UDP+FEC/overlapped prefetch, single-flight streams, wire bytes) and silicon floor (commodity NIC -> `io_uring` `SEND_ZC`/GSO / `AF_XDP` -> ConnectX `mlx5` Direct Verbs/`BlueFlame` MMIO/1-sided RDMA on lossy switches -> ZNS/NVMe-oF/CXL/SME2/GPU/SmartNIC, pre-registered zero-copy DMA/NVMe, HW SIMD/crypto, L1/L2 cache-line-dense SoA, zero stray syscalls/allocs) instead of defaulting to generic TCP/HTTP/tarballs/kernel copies/scalar loops; explicitly call out which exact hot-path bottleneck (inline line-rate BLAKE3+FEC, `IXTP01` framing, hardware SFI/bounds, CAS lookup) wins on custom FPGA/SmartNIC or custom ASIC AND the concrete scale threshold where it pays off; a span names every stretch of worker time, `self_cpu_ns` is filled, and `.blaze/profile.txt` plus stack samples answer which item took the time; before tuning, compare against the physical floor and replace flawed architectures/protocols clean-slate (single-flight framed streams, content-addressed Bloom/batch deltas, speculative multi-source racing + proactive cancel, cooperative BDP work-stealing, Kahn forward-wake DAGs + LPT heaviest-first scheduling to eliminate fixed-batch/wavefront stragglers, zero-copy wire layouts); eliminate phase barriers (`Max`, never `Sum`); and quote before/after from spans (cold/warm/incremental + per-core). Querying the profile to find out why a build did what it did is the `debugging` skill. Load before investigating anything slow, optimizing anything, designing or rethinking protocols/transports/storage/kernels, scheduling pipelines/IO/caches, adding tracing, or making a speed claim."
 ---
 
 # Performance and tracing
@@ -184,33 +184,38 @@ See [docs/plan/design/std.md](../../../docs/plan/design/std.md).
 ## pipeline-dont-barrier (rule 100)
 
 **Open your third eye to barriers — speed-of-light streaming (`Max(stages)`, never `Sum(stages)`):**
-Eliminate stop-the-world barriers (`for level in levels`, fetch-all-then-run, compile-all-then-link,
-finish-all-then-upload, sequential probes, multi-RTT handshakes) across network, disk, CPU, build
-phases, and agent coordination so idle cores and blocking RTTs converge to zero whenever
-dependencies exist only at item, key, or edge granularity. Apply this across every pipeline domain:
-(1) **Remote CAS, CI & network protocols (rethink clean-slate to the silicon & speed-of-light
-floor):** never default to generic TCP/HTTP, legacy cache tarballs, sequential probes, or multi-RTT
-handshakes when the hardware can do better; exploit kernel-bypass NIC rings (`io_uring`
-`SEND_ZC`/GSO, `AF_XDP`, Mellanox `mlx5` Direct Verbs / `BlueFlame` MMIO / 1-sided RDMA on lossy
-switches), custom 0-RTT UDP + FEC, pre-registered zero-copy DMA/NVMe, overlapped prefetch while
-scanning/parsing locally, single-flight framed streams, content-addressed Bloom/batch deltas,
-speculative multi-source racing with proactive cancellation, cooperative BDP work-stealing, and
-in-flight CAS/index delta pushes as items finish (under bounded concurrency) instead of uploading
-only after the whole build or test suite completes. (2) **Compiler, LTO & DAG phases:** schedule
-multi-item front-end, typeck, codegen, and bottom-up SCC LTO work with Kahn in-degree ready queues
-and forward-wake notifications (each item wakes its immediate dependents the moment `in_degree ==
-0`) instead of lock-step topological level barriers where one straggler stalls every worker. (3)
-**Build scripts, subprocesses, OS IO & agent coordination:** drive independent `build.rs`/macro
-runs, directory walks, file reads, `io_uring`/`kqueue`/`IOCP` submissions, and disjoint parallel
-agent task DAGs through non-blocking FIFO queues and readiness rings so CPUs and lanes stay busy
-while kernel/disk/socket/peer operations are in flight. (4) **Type-level streaming interfaces
-(mechanism over prose):** expose streaming contracts (`Need` parks, `machine` state machines,
-`#[repr(wire)]` zero-copy frames, push-only `Sink`/drain-only queue views, per-item callbacks or
-ready-item channels) rather than stop-the-world batch signatures (`fn phase(all: Vec<A>) -> Vec<B>`)
-so callers cannot accidentally materialize a phase barrier. Synchronize only on a true semantic
-dependency (an item's exact inputs, an atomic commit/generation flip, or a user-requested final
-summary), and confirm in `.blaze/profile.txt` spans that IO/network waits overlap CPU busy time
-instead of stacking sequentially.
+Eliminate stop-the-world barriers (`for level in levels`, fixed-size batch wavefronts,
+fetch-all-then-run, compile-all-then-link, finish-all-then-upload, sequential probes, multi-RTT
+handshakes) across network, disk, CPU, build phases, and agent coordination so idle cores and
+blocking RTTs converge to zero whenever dependencies exist only at item, key, or edge granularity.
+Apply this across every pipeline domain: (1) **Remote CAS, CI & network protocols (rethink
+clean-slate to the silicon & speed-of-light floor):** never default to generic TCP/HTTP, legacy
+cache tarballs, sequential probes, or multi-RTT handshakes when the hardware can do better; exploit
+kernel-bypass NIC rings (`io_uring` `SEND_ZC`/GSO, `AF_XDP`, Mellanox `mlx5` Direct Verbs /
+`BlueFlame` MMIO / 1-sided RDMA on lossy switches), custom 0-RTT UDP + FEC, pre-registered zero-copy
+DMA/NVMe, overlapped prefetch while scanning/parsing locally, single-flight framed streams,
+content-addressed Bloom/batch deltas, speculative multi-source racing with proactive cancellation,
+cooperative BDP work-stealing, and in-flight CAS/index delta pushes as items finish (under bounded
+concurrency) instead of uploading only after the whole build or test suite completes. (2)
+**Compiler, LTO & parallel DAG phases — beware of stragglers (no fixed batch barriers + LPT
+heaviest-first):** Fixed-size batches (such as 4096-item wavefronts) and lock-step topological level
+barriers stall every other core waiting on the slowest straggler. Always schedule multi-item
+front-end, typeck, codegen, bottom-up SCC LTO, and parallel batch work with continuous Kahn
+in-degree ready queues and forward-wake notifications (zero batch barriers: each item wakes its
+immediate dependents the moment `in_degree == 0`) **AND** dispatch the heaviest/largest items first
+(**LPT — Longest-Processing-Time-first**, ordered by size, IR/AST weight, or prior profile cost) so
+tiny items fill the tail gaps instead of one giant straggler hanging off the tail. (3) **Build
+scripts, subprocesses, OS IO & agent coordination:** drive independent `build.rs`/macro runs,
+directory walks, file reads, `io_uring`/`kqueue`/`IOCP` submissions, and disjoint parallel agent
+task DAGs through non-blocking FIFO/LPT queues and readiness rings so CPUs and lanes stay busy while
+kernel/disk/socket/peer operations are in flight. (4) **Type-level streaming interfaces (mechanism
+over prose):** expose streaming contracts (`Need` parks, `machine` state machines, `#[repr(wire)]`
+zero-copy frames, push-only `Sink`/drain-only queue views, per-item callbacks or ready-item
+channels) rather than stop-the-world batch signatures (`fn phase(all: Vec<A>) -> Vec<B>`) so callers
+cannot accidentally materialize a phase barrier. Synchronize only on a true semantic dependency (an
+item's exact inputs, an atomic commit/generation flip, or a user-requested final summary), and
+confirm in `.blaze/profile.txt` spans that IO/network waits overlap CPU busy time and tail
+utilization stays high instead of stalling behind one straggler.
 
 ## author-lints-vs-optimizer (rule 103)
 
@@ -259,4 +264,15 @@ Before writing or optimizing any hot kernel (codecs, parsers, hashers, scanners,
 4. **Profile before tuning**: run `sample` (or read `.blaze/profile.txt`) to confirm the true
    top-of-stack bottleneck before changing algorithms, and benchmark back-to-back with the C
    reference in the same host load window.
+
+## Beware of stragglers (no batch barriers + LPT heaviest-first)
+
+In every parallel or batched phase (typeck, codegen, LTO, fetching, hashing, test suites, agent waves):
+
+- **No fixed-size batch barriers:** fixed-size batches (like 4096-item wavefronts) and lock-step
+  level barriers stall all other cores waiting on the slowest straggler. Drive ready work through a
+  continuous Kahn forward-wake DAG so each finished item immediately unlocks its dependents.
+- **Schedule heaviest/largest items first (LPT — Longest-Processing-Time-first):** order ready work
+  by descending cost (body/IR/SCC size, file length, or prior profile duration) so small items fill
+  the tail gaps instead of leaving one giant straggler hanging off the end on a single core.
 
