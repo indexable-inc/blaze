@@ -14,6 +14,12 @@
 //!   gradient $\nabla_p f(p)$ in one vectorized forward pass (shared primals, zero dead zero-terms).
 //! - **Forward-mode JVP**: [`emit_msl_symbolic_jvp`] and [`emit_wgsl_symbolic_jvp`] emit
 //!   `jvp_<fn>(<primals...>, <tangents...>)`.
+//! - **Reverse-mode AD (`bwd_diff` + [`Accum`] + [`PrimalTape`])**: [`emit_msl_bwd_diff`],
+//!   [`emit_wgsl_bwd_diff`], [`emit_msl_bwd_diff_with`], [`emit_wgsl_bwd_diff_with`], and
+//!   [`eval_bwd_diff_fn`] record SSA-versioned primals (`_t0, _t1, ...`), branch predicates, and
+//!   bounded `ForRange` loops (`<= MAX_UNROLL_ITERS`) on a fixed-capacity `#![no_std]` tape,
+//!   emitting all parameter gradients in one reverse sweep (`AccumMode::LocalStruct` or
+//!   `AccumMode::AtomicBuffer`) while refusing unbounded loops with [`DiffError::UnboundedReverseLoop`].
 //! - **Expression-level `#![no_std]` symbolic arena**: [`DiffArena`] + [`DiffArena::differentiate_expr`]
 //!   with constant folding, zero/identity elimination (`0 * x -> 0`, `1 * x -> x`, `x + 0 -> x`,
 //!   `x - x -> 0`, basis-vector `dot`/swizzle collapsing), MSL/WGSL emission, and `#![no_std]`
@@ -51,6 +57,11 @@ pub enum DiffError {
     UnsupportedCall { name: [u8; 32], len: u8 },
     /// Underlying [`core::fmt::Write`] sink returned [`fmt::Error`].
     FormatError,
+    /// Reverse-mode AD encountered a `while` loop, dynamic `ForRange` bound, `break`/`continue`,
+    /// or constant trip count exceeding [`MAX_UNROLL_ITERS`].
+    UnboundedReverseLoop,
+    /// Fixed-capacity `#![no_std]` [`PrimalTape`] exceeded its statement, slot, branch, or phi limit.
+    TapeOverflow,
 }
 
 impl DiffError {
@@ -96,6 +107,12 @@ impl fmt::Display for DiffError {
                 write!(f, "gpu::diff: unsupported call with non-zero derivative (`{s}`)")
             }
             Self::FormatError => f.write_str("gpu::diff: formatting error"),
+            Self::UnboundedReverseLoop => f.write_str(
+                "gpu::diff: unbounded or dynamic loop cannot be differentiated in reverse mode (requires constant bounds <= MAX_UNROLL_ITERS)",
+            ),
+            Self::TapeOverflow => {
+                f.write_str("gpu::diff: reverse-mode primal tape capacity exceeded")
+            }
         }
     }
 }
@@ -131,6 +148,10 @@ pub enum SymNode<'a> {
     /// Reference to a tangent variable (`d_<name>` when `channel == None`, or
     /// `dx_<name>`/`dy_<name>`/`dz_<name>`/`dw_<name>` when `channel == Some(0..4)`).
     DVar(&'a str, Option<u8>),
+    /// Reference to a recorded SSA primal tape slot (`_t0`, `_t1`, ...).
+    TapeVar(u16),
+    /// Reference to an adjoint variable for a recorded tape slot (`d__t0`, `d__t1`, ...).
+    AdjVar(u16),
     Unary(IrUnaryOp, SymId),
     Binary(IrBinOp, SymId, SymId),
     Field(SymId, &'a str),
@@ -501,6 +522,35 @@ impl<'a> DiffArena<'a> {
         self.push(SymNode::DVar(name, channel), ty)
     }
 
+    #[inline]
+    pub fn tape_var(&mut self, slot: u16, ty: IrTy) -> Result<SymId, DiffError> {
+        self.push(SymNode::TapeVar(slot), ty)
+    }
+
+    #[inline]
+    pub fn adj_var(&mut self, slot: u16, ty: IrTy) -> Result<SymId, DiffError> {
+        self.push(SymNode::AdjVar(slot), ty)
+    }
+
+    /// Reduces a vector expression to `IrTy::F32` by summing components via `dot(v, VecN(1.0))`
+    /// when pulling back a scalar operand broadcast to a vector, or splats/passes through when
+    /// types already match.
+    pub fn reduce_to_ty(&mut self, id: SymId, target_ty: IrTy) -> Result<SymId, DiffError> {
+        let src_ty = self.ty(id);
+        if src_ty == target_ty {
+            return Ok(id);
+        }
+        if target_ty == IrTy::F32 && is_vec_ty(src_ty) {
+            if self.is_zero(id) {
+                self.simplifications += 1;
+                return self.lit_f32(0.0);
+            }
+            let ones = self.one(src_ty)?;
+            return self.call("dot", &[id, ones], IrTy::F32);
+        }
+        self.splat_if_needed(id, target_ty)
+    }
+
     /// Constructs an exact zero value of type `ty`.
     pub fn zero(&mut self, ty: IrTy) -> Result<SymId, DiffError> {
         match ty {
@@ -601,6 +651,8 @@ impl<'a> DiffArena<'a> {
             (SymNode::LitI32(x), SymNode::LitI32(y)) => x == y,
             (SymNode::Var(x), SymNode::Var(y)) => x == y,
             (SymNode::DVar(x, cx), SymNode::DVar(y, cy)) => x == y && cx == cy,
+            (SymNode::TapeVar(x), SymNode::TapeVar(y)) => x == y,
+            (SymNode::AdjVar(x), SymNode::AdjVar(y)) => x == y,
             (SymNode::Unary(ox, ix), SymNode::Unary(oy, iy)) => {
                 ox == oy && self.sym_eq_depth(ix, iy, depth - 1)
             }
@@ -629,6 +681,18 @@ impl<'a> DiffArena<'a> {
                         .iter()
                         .zip(self.args_slice(oy, cy).iter())
                         .all(|(&x, &y)| self.sym_eq_depth(x, y, depth - 1))
+            }
+            (SymNode::Cast(tx, ix), SymNode::Cast(ty, iy)) => {
+                tx == ty && self.sym_eq_depth(ix, iy, depth - 1)
+            }
+            (
+                SymNode::Select { kind: kx, cond: cx, then_val: tx, else_val: ex },
+                SymNode::Select { kind: ky, cond: cy, then_val: ty, else_val: ey },
+            ) => {
+                kx == ky
+                    && self.sym_eq_depth(cx, cy, depth - 1)
+                    && self.sym_eq_depth(tx, ty, depth - 1)
+                    && self.sym_eq_depth(ex, ey, depth - 1)
             }
             _ => false,
         }
@@ -1017,9 +1081,16 @@ impl<'a> DiffArena<'a> {
                 let a = self.lower_expr(inner, env)?;
                 self.push(SymNode::Cast(*ty, a), *ty)
             }
+            IrExpr::Select { cond, then_val, else_val } => {
+                let c = self.lower_expr(cond, env)?;
+                let t = self.lower_expr(then_val, env)?;
+                let f = self.lower_expr(else_val, env)?;
+                self.select(SymSelectKind::ScalarCond, c, t, f)
+            }
             IrExpr::Index(_, _) => Err(DiffError::UnsupportedExpr("index")),
             IrExpr::Sample2d { .. } => Err(DiffError::UnsupportedExpr("sample2d")),
             IrExpr::Load2d { .. } => Err(DiffError::UnsupportedExpr("load2d")),
+            IrExpr::LoadTexel2d { .. } => Err(DiffError::UnsupportedExpr("load_texel2d")),
             IrExpr::Store2d { .. } => Err(DiffError::UnsupportedExpr("store2d")),
             IrExpr::TraceClosest { .. } | IrExpr::TraceOccluded { .. } => {
                 Err(DiffError::UnsupportedExpr("ray_query"))
@@ -1171,9 +1242,18 @@ impl<'a> DiffArena<'a> {
                 Ok((p, d))
             }
             IrExpr::Call(name, args) => self.differentiate_call(name, args, env, seeds),
+            IrExpr::Select { cond, then_val, else_val } => {
+                let c = self.lower_expr(cond, env)?;
+                let (pt, dt) = self.differentiate_expr(then_val, env, seeds)?;
+                let (pf, df) = self.differentiate_expr(else_val, env, seeds)?;
+                let p = self.select(SymSelectKind::ScalarCond, c, pt, pf)?;
+                let d = self.select(SymSelectKind::ScalarCond, c, dt, df)?;
+                Ok((p, d))
+            }
             IrExpr::Index(_, _) => Err(DiffError::UnsupportedExpr("index")),
             IrExpr::Sample2d { .. } => Err(DiffError::UnsupportedExpr("sample2d")),
             IrExpr::Load2d { .. } => Err(DiffError::UnsupportedExpr("load2d")),
+            IrExpr::LoadTexel2d { .. } => Err(DiffError::UnsupportedExpr("load_texel2d")),
             IrExpr::Store2d { .. } => Err(DiffError::UnsupportedExpr("store2d")),
             IrExpr::TraceClosest { .. } | IrExpr::TraceOccluded { .. } => {
                 Err(DiffError::UnsupportedExpr("ray_query"))
@@ -1500,6 +1580,8 @@ impl<'a> DiffArena<'a> {
                 out.write_str(channel_prefix(ch))?;
                 out.write_str(name)
             }
+            SymNode::TapeVar(slot) => write!(out, "_t{slot}"),
+            SymNode::AdjVar(slot) => write!(out, "d__t{slot}"),
             SymNode::Unary(op, inner) => {
                 let sym = match op {
                     IrUnaryOp::Neg => "-",
@@ -1605,6 +1687,7 @@ impl<'a> DiffArena<'a> {
                 .find(|(k, c, _)| *k == name && *c == ch)
                 .map(|(_, _, v)| *v)
                 .ok_or(DiffError::UnknownParam),
+            SymNode::TapeVar(_) | SymNode::AdjVar(_) => Err(DiffError::UnknownParam),
             SymNode::Unary(op, inner) => {
                 let v = self.eval_with_tangents(inner, primals, tangents)?;
                 eval_unary(op, v)
@@ -1642,6 +1725,71 @@ impl<'a> DiffArena<'a> {
                 let c = self.eval_with_tangents(cond, primals, tangents)?;
                 let t = self.eval_with_tangents(then_val, primals, tangents)?;
                 let f = self.eval_with_tangents(else_val, primals, tangents)?;
+                eval_select(c, t, f)
+            }
+        }
+    }
+
+    fn eval_with_tape(
+        &self,
+        id: SymId,
+        tape: &PrimalTape<'_>,
+        slot_vals: &[EvalVal],
+        adj_vals: &[EvalVal],
+    ) -> Result<EvalVal, DiffError> {
+        match self.nodes[id.index()] {
+            SymNode::LitF32(v) => Ok(EvalVal::F32(v)),
+            SymNode::LitBool(b) => Ok(EvalVal::Bool(b)),
+            SymNode::LitU32(v) => Ok(EvalVal::U32(v)),
+            SymNode::LitI32(v) => Ok(EvalVal::I32(v)),
+            SymNode::Var(name) => {
+                let slot = tape.slot_of_param(name).ok_or(DiffError::UnknownParam)?;
+                Ok(slot_vals[slot as usize])
+            }
+            SymNode::DVar(name, None) => {
+                let slot = tape.slot_of_param(name).ok_or(DiffError::UnknownParam)?;
+                Ok(adj_vals[slot as usize])
+            }
+            SymNode::DVar(_, Some(_)) => Err(DiffError::UnsupportedExpr("channel dvar in tape")),
+            SymNode::TapeVar(slot) => Ok(slot_vals[slot as usize]),
+            SymNode::AdjVar(slot) => Ok(adj_vals[slot as usize]),
+            SymNode::Unary(op, inner) => {
+                let v = self.eval_with_tape(inner, tape, slot_vals, adj_vals)?;
+                eval_unary(op, v)
+            }
+            SymNode::Binary(op, lhs, rhs) => {
+                let a = self.eval_with_tape(lhs, tape, slot_vals, adj_vals)?;
+                let b = self.eval_with_tape(rhs, tape, slot_vals, adj_vals)?;
+                eval_binary(op, a, b)
+            }
+            SymNode::Field(base, field) => {
+                let v = self.eval_with_tape(base, tape, slot_vals, adj_vals)?;
+                eval_field(v, field)
+            }
+            SymNode::Construct(ty, off, cnt) => {
+                let mut vals = [EvalVal::F32(0.0); 8];
+                let sl = self.args_slice(off, cnt);
+                for (i, &a) in sl.iter().enumerate() {
+                    vals[i] = self.eval_with_tape(a, tape, slot_vals, adj_vals)?;
+                }
+                eval_construct(ty, &vals[..sl.len()])
+            }
+            SymNode::Call(name, off, cnt) => {
+                let mut vals = [EvalVal::F32(0.0); 8];
+                let sl = self.args_slice(off, cnt);
+                for (i, &a) in sl.iter().enumerate() {
+                    vals[i] = self.eval_with_tape(a, tape, slot_vals, adj_vals)?;
+                }
+                eval_call(name, &vals[..sl.len()])
+            }
+            SymNode::Cast(ty, inner) => {
+                let v = self.eval_with_tape(inner, tape, slot_vals, adj_vals)?;
+                eval_cast(ty, v)
+            }
+            SymNode::Select { cond, then_val, else_val, .. } => {
+                let c = self.eval_with_tape(cond, tape, slot_vals, adj_vals)?;
+                let t = self.eval_with_tape(then_val, tape, slot_vals, adj_vals)?;
+                let f = self.eval_with_tape(else_val, tape, slot_vals, adj_vals)?;
                 eval_select(c, t, f)
             }
         }
@@ -2511,6 +2659,48 @@ fn eval_stmts<'a>(
                     return Ok(res);
                 }
             }
+            IrStmt::ForRange { var, start, end, body } => {
+                let s_id = arena.lower_expr(start, &env)?;
+                let s_val = arena.eval_with_tangents(
+                    s_id,
+                    frame.primals_slice(),
+                    frame.tangents_slice(),
+                )?;
+                arena.clear();
+                let e_id = arena.lower_expr(end, &env)?;
+                let e_val = arena.eval_with_tangents(
+                    e_id,
+                    frame.primals_slice(),
+                    frame.tangents_slice(),
+                )?;
+                match (s_val, e_val) {
+                    (EvalVal::U32(sv), EvalVal::U32(ev)) => {
+                        for k in sv..ev {
+                            let mut loop_scope = *scope;
+                            loop_scope.set(var, IrTy::U32, [VarDiff::Zero; 4])?;
+                            frame.set_primal(var, EvalVal::U32(k))?;
+                            if let Some(r) =
+                                eval_stmts(body, &mut loop_scope, frame, arena, ret_ty, false)?
+                            {
+                                return Ok(Some(r));
+                            }
+                        }
+                    }
+                    (EvalVal::I32(sv), EvalVal::I32(ev)) => {
+                        for k in sv..ev {
+                            let mut loop_scope = *scope;
+                            loop_scope.set(var, IrTy::I32, [VarDiff::Zero; 4])?;
+                            frame.set_primal(var, EvalVal::I32(k))?;
+                            if let Some(r) =
+                                eval_stmts(body, &mut loop_scope, frame, arena, ret_ty, false)?
+                            {
+                                return Ok(Some(r));
+                            }
+                        }
+                    }
+                    _ => return Err(DiffError::UnsupportedExpr("for range bounds")),
+                }
+            }
             IrStmt::Return(Some(expr)) => {
                 return Ok(Some(eval_return_deriv(expr, &env, scope, frame, arena, ret_ty)?));
             }
@@ -2832,6 +3022,30 @@ fn eval_binary(op: IrBinOp, a: EvalVal, b: EvalVal) -> Result<EvalVal, DiffError
 
         (IrBinOp::And, EvalVal::Bool(x), EvalVal::Bool(y)) => Ok(EvalVal::Bool(x && y)),
         (IrBinOp::Or, EvalVal::Bool(x), EvalVal::Bool(y)) => Ok(EvalVal::Bool(x || y)),
+
+        (IrBinOp::Add, EvalVal::U32(x), EvalVal::U32(y)) => Ok(EvalVal::U32(x.wrapping_add(y))),
+        (IrBinOp::Sub, EvalVal::U32(x), EvalVal::U32(y)) => Ok(EvalVal::U32(x.wrapping_sub(y))),
+        (IrBinOp::Mul, EvalVal::U32(x), EvalVal::U32(y)) => Ok(EvalVal::U32(x.wrapping_mul(y))),
+        (IrBinOp::Div, EvalVal::U32(x), EvalVal::U32(y)) if y != 0 => Ok(EvalVal::U32(x / y)),
+        (IrBinOp::Rem, EvalVal::U32(x), EvalVal::U32(y)) if y != 0 => Ok(EvalVal::U32(x % y)),
+        (IrBinOp::Lt, EvalVal::U32(x), EvalVal::U32(y)) => Ok(EvalVal::Bool(x < y)),
+        (IrBinOp::Le, EvalVal::U32(x), EvalVal::U32(y)) => Ok(EvalVal::Bool(x <= y)),
+        (IrBinOp::Gt, EvalVal::U32(x), EvalVal::U32(y)) => Ok(EvalVal::Bool(x > y)),
+        (IrBinOp::Ge, EvalVal::U32(x), EvalVal::U32(y)) => Ok(EvalVal::Bool(x >= y)),
+        (IrBinOp::Eq, EvalVal::U32(x), EvalVal::U32(y)) => Ok(EvalVal::Bool(x == y)),
+        (IrBinOp::Ne, EvalVal::U32(x), EvalVal::U32(y)) => Ok(EvalVal::Bool(x != y)),
+
+        (IrBinOp::Add, EvalVal::I32(x), EvalVal::I32(y)) => Ok(EvalVal::I32(x.wrapping_add(y))),
+        (IrBinOp::Sub, EvalVal::I32(x), EvalVal::I32(y)) => Ok(EvalVal::I32(x.wrapping_sub(y))),
+        (IrBinOp::Mul, EvalVal::I32(x), EvalVal::I32(y)) => Ok(EvalVal::I32(x.wrapping_mul(y))),
+        (IrBinOp::Div, EvalVal::I32(x), EvalVal::I32(y)) if y != 0 => Ok(EvalVal::I32(x / y)),
+        (IrBinOp::Rem, EvalVal::I32(x), EvalVal::I32(y)) if y != 0 => Ok(EvalVal::I32(x % y)),
+        (IrBinOp::Lt, EvalVal::I32(x), EvalVal::I32(y)) => Ok(EvalVal::Bool(x < y)),
+        (IrBinOp::Le, EvalVal::I32(x), EvalVal::I32(y)) => Ok(EvalVal::Bool(x <= y)),
+        (IrBinOp::Gt, EvalVal::I32(x), EvalVal::I32(y)) => Ok(EvalVal::Bool(x > y)),
+        (IrBinOp::Ge, EvalVal::I32(x), EvalVal::I32(y)) => Ok(EvalVal::Bool(x >= y)),
+        (IrBinOp::Eq, EvalVal::I32(x), EvalVal::I32(y)) => Ok(EvalVal::Bool(x == y)),
+        (IrBinOp::Ne, EvalVal::I32(x), EvalVal::I32(y)) => Ok(EvalVal::Bool(x != y)),
         _ => Err(DiffError::UnsupportedExpr("eval binary")),
     }
 }
@@ -2973,6 +3187,13 @@ fn map_binary_f32(a: EvalVal, b: EvalVal, f: fn(f32, f32) -> f32) -> Result<Eval
         (EvalVal::Vec4(x), EvalVal::F32(s)) => {
             Ok(EvalVal::Vec4(vec4(f(x.x, s), f(x.y, s), f(x.z, s), f(x.w, s))))
         }
+        (EvalVal::F32(s), EvalVal::Vec2(x)) => Ok(EvalVal::Vec2(vec2(f(s, x.x), f(s, x.y)))),
+        (EvalVal::F32(s), EvalVal::Vec3(x)) => {
+            Ok(EvalVal::Vec3(vec3(f(s, x.x), f(s, x.y), f(s, x.z))))
+        }
+        (EvalVal::F32(s), EvalVal::Vec4(x)) => {
+            Ok(EvalVal::Vec4(vec4(f(s, x.x), f(s, x.y), f(s, x.z), f(s, x.w))))
+        }
         _ => Err(DiffError::UnsupportedExpr("eval binary fn")),
     }
 }
@@ -2999,6 +3220,7 @@ fn eval_call(name: &str, args: &[EvalVal]) -> Result<EvalVal, DiffError> {
         ("pow", 2) => map_binary_f32(args[0], args[1], math::pow),
         ("max", 2) => map_binary_f32(args[0], args[1], f32::max),
         ("min", 2) => map_binary_f32(args[0], args[1], f32::min),
+        ("step", 2) => map_binary_f32(args[0], args[1], math::step),
         ("clamp", 3) => {
             let hi_clamped = map_binary_f32(args[0], args[2], f32::min)?;
             map_binary_f32(hi_clamped, args[1], f32::max)
@@ -3016,6 +3238,36 @@ fn eval_call(name: &str, args: &[EvalVal]) -> Result<EvalVal, DiffError> {
             (EvalVal::F32(e0), EvalVal::F32(e1), EvalVal::F32(x)) => {
                 Ok(EvalVal::F32(math::smoothstep(e0, e1, x)))
             }
+            (EvalVal::Vec2(e0), EvalVal::Vec2(e1), EvalVal::Vec2(x)) => Ok(EvalVal::Vec2(vec2(
+                math::smoothstep(e0.x, e1.x, x.x),
+                math::smoothstep(e0.y, e1.y, x.y),
+            ))),
+            (EvalVal::Vec3(e0), EvalVal::Vec3(e1), EvalVal::Vec3(x)) => Ok(EvalVal::Vec3(vec3(
+                math::smoothstep(e0.x, e1.x, x.x),
+                math::smoothstep(e0.y, e1.y, x.y),
+                math::smoothstep(e0.z, e1.z, x.z),
+            ))),
+            (EvalVal::Vec4(e0), EvalVal::Vec4(e1), EvalVal::Vec4(x)) => Ok(EvalVal::Vec4(vec4(
+                math::smoothstep(e0.x, e1.x, x.x),
+                math::smoothstep(e0.y, e1.y, x.y),
+                math::smoothstep(e0.z, e1.z, x.z),
+                math::smoothstep(e0.w, e1.w, x.w),
+            ))),
+            (EvalVal::F32(e0), EvalVal::F32(e1), EvalVal::Vec2(x)) => Ok(EvalVal::Vec2(vec2(
+                math::smoothstep(e0, e1, x.x),
+                math::smoothstep(e0, e1, x.y),
+            ))),
+            (EvalVal::F32(e0), EvalVal::F32(e1), EvalVal::Vec3(x)) => Ok(EvalVal::Vec3(vec3(
+                math::smoothstep(e0, e1, x.x),
+                math::smoothstep(e0, e1, x.y),
+                math::smoothstep(e0, e1, x.z),
+            ))),
+            (EvalVal::F32(e0), EvalVal::F32(e1), EvalVal::Vec4(x)) => Ok(EvalVal::Vec4(vec4(
+                math::smoothstep(e0, e1, x.x),
+                math::smoothstep(e0, e1, x.y),
+                math::smoothstep(e0, e1, x.z),
+                math::smoothstep(e0, e1, x.w),
+            ))),
             _ => Err(DiffError::UnsupportedExpr("eval smoothstep")),
         },
         ("dot", 2) => match (args[0], args[1]) {
@@ -3054,6 +3306,2753 @@ fn eval_call(name: &str, args: &[EvalVal]) -> Result<EvalVal, DiffError> {
         },
         _ => Err(DiffError::unsupported_call(name)),
     }
+}
+
+// ============================================================================
+// Reverse-Mode Automatic Differentiation (`bwd_diff`, `Accum`, `PrimalTape`)
+// ============================================================================
+
+/// Maximum number of recorded primal statements in a fixed-capacity `#![no_std]` [`PrimalTape`].
+pub const MAX_TAPE_STMTS: usize = 128;
+
+/// Maximum constant trip count allowed for bounded `ForRange` loops in reverse-mode AD.
+/// Loops with dynamic or larger bounds fail loudly with [`DiffError::UnboundedReverseLoop`].
+pub const MAX_UNROLL_ITERS: usize = 32;
+
+/// Maximum number of parameters stored in [`BwdGrads`].
+pub const MAX_BWD_PARAMS: usize = 16;
+
+const MAX_TAPE_SLOTS: usize = 192;
+const MAX_TAPE_CONDS: usize = 32;
+const MAX_TAPE_PHIS: usize = 64;
+const TAPE_NONE: u16 = u16::MAX;
+
+/// Associative gradient accumulation effect (`0` identity, `+=` combine) used by reverse-mode
+/// automatic differentiation (`bwd_diff`) for fan-out variables, vector swizzle scatter-add,
+/// and parallel GPU gradient reductions.
+pub trait Accum: Copy {
+    fn zero() -> Self;
+    fn accum(&mut self, delta: Self);
+}
+
+impl Accum for f32 {
+    #[inline]
+    fn zero() -> Self {
+        0.0
+    }
+
+    #[inline]
+    fn accum(&mut self, delta: Self) {
+        *self += delta;
+    }
+}
+
+impl Accum for Vec2 {
+    #[inline]
+    fn zero() -> Self {
+        Vec2::splat(0.0)
+    }
+
+    #[inline]
+    fn accum(&mut self, delta: Self) {
+        *self += delta;
+    }
+}
+
+impl Accum for Vec3 {
+    #[inline]
+    fn zero() -> Self {
+        Vec3::splat(0.0)
+    }
+
+    #[inline]
+    fn accum(&mut self, delta: Self) {
+        *self += delta;
+    }
+}
+
+impl Accum for Vec4 {
+    #[inline]
+    fn zero() -> Self {
+        Vec4::splat(0.0)
+    }
+
+    #[inline]
+    fn accum(&mut self, delta: Self) {
+        *self += delta;
+    }
+}
+
+/// Strategy used by generated GPU reverse-mode helpers to emit accumulated parameter gradients.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum AccumMode {
+    /// Return all parameter gradients in a generated `BwdGrad_<fn>` struct (register-local).
+    LocalStruct,
+    /// Accumulate thread-local gradients into a shared global atomic float gradient buffer.
+    AtomicBuffer,
+}
+
+/// Fixed-capacity `#![no_std]` parameter gradient map returned by [`eval_bwd_diff_fn`].
+#[derive(Copy, Clone, Debug)]
+pub struct BwdGrads<'a> {
+    entries: [(&'a str, EvalVal); MAX_BWD_PARAMS],
+    len: usize,
+}
+
+impl<'a> BwdGrads<'a> {
+    #[inline]
+    pub const fn new() -> Self {
+        Self { entries: [("", EvalVal::F32(0.0)); MAX_BWD_PARAMS], len: 0 }
+    }
+
+    fn push(&mut self, name: &'a str, val: EvalVal) -> Result<(), DiffError> {
+        if self.len >= MAX_BWD_PARAMS {
+            return Err(DiffError::TapeOverflow);
+        }
+        self.entries[self.len] = (name, val);
+        self.len += 1;
+        Ok(())
+    }
+
+    /// Looks up the reverse-mode gradient for parameter `name`.
+    #[inline]
+    pub fn get(&self, name: &str) -> Option<EvalVal> {
+        for i in 0..self.len {
+            if self.entries[i].0 == name {
+                return Some(self.entries[i].1);
+            }
+        }
+        None
+    }
+
+    /// Accumulates the scalar `f32` gradient for `name` into `target` via [`Accum::accum`].
+    /// Returns `true` if `name` was found with an `f32` gradient.
+    #[inline]
+    pub fn accum_into_f32(&self, name: &str, target: &mut f32) -> bool {
+        if let Some(EvalVal::F32(v)) = self.get(name) {
+            target.accum(v);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Accumulates the `Vec2` gradient for `name` into `target` via [`Accum::accum`].
+    #[inline]
+    pub fn accum_into_vec2(&self, name: &str, target: &mut Vec2) -> bool {
+        if let Some(EvalVal::Vec2(v)) = self.get(name) {
+            target.accum(v);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Accumulates the `Vec3` gradient for `name` into `target` via [`Accum::accum`].
+    #[inline]
+    pub fn accum_into_vec3(&self, name: &str, target: &mut Vec3) -> bool {
+        if let Some(EvalVal::Vec3(v)) = self.get(name) {
+            target.accum(v);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Accumulates the `Vec4` gradient for `name` into `target` via [`Accum::accum`].
+    #[inline]
+    pub fn accum_into_vec4(&self, name: &str, target: &mut Vec4) -> bool {
+        if let Some(EvalVal::Vec4(v)) = self.get(name) {
+            target.accum(v);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Number of differentiable parameter gradients stored.
+    #[inline]
+    pub const fn len(&self) -> usize {
+        self.len
+    }
+
+    #[inline]
+    pub const fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    /// Slice view over all `(param_name, grad)` entries.
+    #[inline]
+    pub fn iter(&self) -> &[(&'a str, EvalVal)] {
+        &self.entries[..self.len]
+    }
+}
+
+impl Default for BwdGrads<'_> {
+    #[inline]
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+fn accum_eval_val(target: &mut EvalVal, delta: EvalVal) -> Result<(), DiffError> {
+    match (target, delta) {
+        (EvalVal::F32(t), EvalVal::F32(d)) => {
+            t.accum(d);
+            Ok(())
+        }
+        (EvalVal::Vec2(t), EvalVal::Vec2(d)) => {
+            t.accum(d);
+            Ok(())
+        }
+        (EvalVal::Vec3(t), EvalVal::Vec3(d)) => {
+            t.accum(d);
+            Ok(())
+        }
+        (EvalVal::Vec4(t), EvalVal::Vec4(d)) => {
+            t.accum(d);
+            Ok(())
+        }
+        _ => Err(DiffError::UnsupportedExpr("accum type mismatch")),
+    }
+}
+
+fn accum_eval_comp(target: &mut EvalVal, comp: u8, delta: f32) -> Result<(), DiffError> {
+    match (target, comp) {
+        (EvalVal::Vec2(t), 0) => {
+            t.x.accum(delta);
+            Ok(())
+        }
+        (EvalVal::Vec2(t), 1) => {
+            t.y.accum(delta);
+            Ok(())
+        }
+        (EvalVal::Vec3(t), 0) => {
+            t.x.accum(delta);
+            Ok(())
+        }
+        (EvalVal::Vec3(t), 1) => {
+            t.y.accum(delta);
+            Ok(())
+        }
+        (EvalVal::Vec3(t), 2) => {
+            t.z.accum(delta);
+            Ok(())
+        }
+        (EvalVal::Vec4(t), 0) => {
+            t.x.accum(delta);
+            Ok(())
+        }
+        (EvalVal::Vec4(t), 1) => {
+            t.y.accum(delta);
+            Ok(())
+        }
+        (EvalVal::Vec4(t), 2) => {
+            t.z.accum(delta);
+            Ok(())
+        }
+        (EvalVal::Vec4(t), 3) => {
+            t.w.accum(delta);
+            Ok(())
+        }
+        _ => Err(DiffError::UnsupportedExpr("accum comp mismatch")),
+    }
+}
+
+fn eval_val_matches_ty(val: EvalVal, ty: IrTy) -> bool {
+    matches!(
+        (val, ty),
+        (EvalVal::F32(_), IrTy::F32)
+            | (EvalVal::Vec2(_), IrTy::Vec2)
+            | (EvalVal::Vec3(_), IrTy::Vec3)
+            | (EvalVal::Vec4(_), IrTy::Vec4)
+            | (EvalVal::Bool(_), IrTy::Bool)
+            | (EvalVal::U32(_), IrTy::U32)
+            | (EvalVal::I32(_), IrTy::I32)
+    )
+}
+
+#[derive(Copy, Clone, Debug)]
+struct TapeParam<'a> {
+    name: &'a str,
+    ty: IrTy,
+    slot: u16,
+    diff: bool,
+}
+
+#[derive(Copy, Clone, Debug)]
+struct TapeSlot<'a> {
+    ty: IrTy,
+    param_name: Option<&'a str>,
+    hoisted: bool,
+}
+
+#[derive(Copy, Clone, Debug)]
+struct TapeBlock {
+    head: u16,
+    tail: u16,
+}
+
+impl TapeBlock {
+    const EMPTY: Self = Self { head: TAPE_NONE, tail: TAPE_NONE };
+}
+
+#[derive(Copy, Clone, Debug)]
+struct TapePhi {
+    phi_slot: u16,
+    then_slot: u16,
+    else_slot: u16,
+}
+
+#[derive(Copy, Clone, Debug)]
+enum TapeStmt {
+    Bind {
+        dst: u16,
+        expr: SymId,
+    },
+    Branch {
+        cond_id: u16,
+        cond_expr: SymId,
+        cond_hoisted: bool,
+        then_block: TapeBlock,
+        else_block: TapeBlock,
+        phi_start: u16,
+        phi_len: u16,
+    },
+}
+
+#[derive(Copy, Clone, Debug)]
+struct TapeVarScope<'a> {
+    entries: [(&'a str, u16); 64],
+    len: usize,
+}
+
+impl<'a> TapeVarScope<'a> {
+    const fn new() -> Self {
+        Self { entries: [("", 0); 64], len: 0 }
+    }
+
+    fn push(&mut self, name: &'a str, slot: u16) -> Result<(), DiffError> {
+        if self.len >= self.entries.len() {
+            return Err(DiffError::ScopeFull);
+        }
+        self.entries[self.len] = (name, slot);
+        self.len += 1;
+        Ok(())
+    }
+
+    fn get(&self, name: &str) -> Option<u16> {
+        for i in (0..self.len).rev() {
+            if self.entries[i].0 == name {
+                return Some(self.entries[i].1);
+            }
+        }
+        None
+    }
+
+    fn assign(&mut self, name: &str, slot: u16) -> Result<(), DiffError> {
+        for i in (0..self.len).rev() {
+            if self.entries[i].0 == name {
+                self.entries[i].1 = slot;
+                return Ok(());
+            }
+        }
+        Err(DiffError::UnknownParam)
+    }
+}
+
+#[derive(Copy, Clone, Debug)]
+struct ConstIntScope<'a> {
+    entries: [(&'a str, i64, IrTy); 32],
+    len: usize,
+}
+
+impl<'a> ConstIntScope<'a> {
+    const fn new() -> Self {
+        Self { entries: [("", 0, IrTy::U32); 32], len: 0 }
+    }
+
+    fn set(&mut self, name: &'a str, val: i64, ty: IrTy) -> Result<(), DiffError> {
+        for i in 0..self.len {
+            if self.entries[i].0 == name {
+                self.entries[i].1 = val;
+                self.entries[i].2 = ty;
+                return Ok(());
+            }
+        }
+        if self.len >= self.entries.len() {
+            return Err(DiffError::ScopeFull);
+        }
+        self.entries[self.len] = (name, val, ty);
+        self.len += 1;
+        Ok(())
+    }
+
+    fn get(&self, name: &str) -> Option<(i64, IrTy)> {
+        for i in (0..self.len).rev() {
+            if self.entries[i].0 == name {
+                return Some((self.entries[i].1, self.entries[i].2));
+            }
+        }
+        None
+    }
+
+    fn remove(&mut self, name: &str) {
+        for i in (0..self.len).rev() {
+            if self.entries[i].0 == name {
+                self.len -= 1;
+                self.entries[i] = self.entries[self.len];
+                return;
+            }
+        }
+    }
+}
+
+fn eval_const_int(
+    expr: &IrExpr<'_>,
+    loop_consts: &ConstIntScope<'_>,
+    let_consts: &ConstIntScope<'_>,
+) -> Option<(i64, IrTy)> {
+    match expr {
+        IrExpr::LitU32(v) => Some((i64::from(*v), IrTy::U32)),
+        IrExpr::LitI32(v) => Some((i64::from(*v), IrTy::I32)),
+        IrExpr::Var(name) => loop_consts.get(name).or_else(|| let_consts.get(name)),
+        IrExpr::Unary(IrUnaryOp::Neg, inner) => {
+            let (v, ty) = eval_const_int(inner, loop_consts, let_consts)?;
+            Some((v.checked_neg()?, ty))
+        }
+        IrExpr::Binary(op, lhs, rhs) => {
+            let (a, ta) = eval_const_int(lhs, loop_consts, let_consts)?;
+            let (b, _) = eval_const_int(rhs, loop_consts, let_consts)?;
+            let res = match op {
+                IrBinOp::Add => a.checked_add(b)?,
+                IrBinOp::Sub => a.checked_sub(b)?,
+                IrBinOp::Mul => a.checked_mul(b)?,
+                IrBinOp::Div if b != 0 => a.checked_div(b)?,
+                IrBinOp::Rem if b != 0 => a.checked_rem(b)?,
+                _ => return None,
+            };
+            Some((res, ta))
+        }
+        _ => None,
+    }
+}
+
+fn block_always_returns(stmts: &[IrStmt<'_>]) -> bool {
+    match stmts.last() {
+        Some(IrStmt::Return(_)) => true,
+        Some(IrStmt::If { then_body, else_body, .. }) => {
+            !else_body.is_empty()
+                && block_always_returns(then_body)
+                && block_always_returns(else_body)
+        }
+        _ => false,
+    }
+}
+
+/// Fixed-capacity `#![no_std]` SSA-versioned primal tape for reverse-mode AD.
+///
+/// Records every `Let`, SSA-versioned `Assign` (`_t0`, `_t1`, ...), `If` branch predicate +
+/// phi joins, and statically unrolled bounded `ForRange` (`<= MAX_UNROLL_ITERS`) while loudly
+/// refusing unbounded/dynamic reverse loops with [`DiffError::UnboundedReverseLoop`].
+pub struct PrimalTape<'a> {
+    fn_name: &'a str,
+    ret_ty: IrTy,
+    params: [TapeParam<'a>; MAX_BWD_PARAMS],
+    param_len: usize,
+    slots: [TapeSlot<'a>; MAX_TAPE_SLOTS],
+    slot_len: usize,
+    stmts: [TapeStmt; MAX_TAPE_STMTS],
+    next: [u16; MAX_TAPE_STMTS],
+    prev: [u16; MAX_TAPE_STMTS],
+    stmt_len: usize,
+    phis: [TapePhi; MAX_TAPE_PHIS],
+    phi_len: usize,
+    cond_count: u16,
+    root_block: TapeBlock,
+    ret_slot: Option<u16>,
+    arena: DiffArena<'a>,
+}
+
+impl<'a> PrimalTape<'a> {
+    /// Records `func` into a fixed-capacity `#![no_std]` SSA primal tape.
+    pub fn record(func: &IrFn<'a>) -> Result<Self, DiffError> {
+        if !is_diff_ty(func.ret) {
+            return Err(DiffError::NonDifferentiableReturn);
+        }
+        if func.params.len() > MAX_BWD_PARAMS {
+            return Err(DiffError::TapeOverflow);
+        }
+
+        let mut tape = Self {
+            fn_name: func.name,
+            ret_ty: func.ret,
+            params: [TapeParam { name: "", ty: IrTy::Void, slot: 0, diff: false }; MAX_BWD_PARAMS],
+            param_len: 0,
+            slots: [TapeSlot { ty: IrTy::Void, param_name: None, hoisted: false }; MAX_TAPE_SLOTS],
+            slot_len: 0,
+            stmts: [TapeStmt::Bind { dst: 0, expr: SymId(0) }; MAX_TAPE_STMTS],
+            next: [TAPE_NONE; MAX_TAPE_STMTS],
+            prev: [TAPE_NONE; MAX_TAPE_STMTS],
+            stmt_len: 0,
+            phis: [TapePhi { phi_slot: 0, then_slot: 0, else_slot: 0 }; MAX_TAPE_PHIS],
+            phi_len: 0,
+            cond_count: 0,
+            root_block: TapeBlock::EMPTY,
+            ret_slot: None,
+            arena: DiffArena::new(),
+        };
+
+        let mut scope = TapeVarScope::new();
+        let mut any_diff_param = false;
+        for p in func.params {
+            let slot = tape.alloc_slot(p.ty, Some(p.name), false)?;
+            let diff = is_diff_ty(p.ty);
+            if diff {
+                any_diff_param = true;
+            }
+            tape.params[tape.param_len] = TapeParam { name: p.name, ty: p.ty, slot, diff };
+            tape.param_len += 1;
+            scope.push(p.name, slot)?;
+        }
+        if !any_diff_param {
+            return Err(DiffError::NonDifferentiableParam);
+        }
+
+        let mut loop_consts = ConstIntScope::new();
+        let mut let_consts = ConstIntScope::new();
+        let (root, ret_slot) =
+            tape.record_block(func.body, &mut scope, &mut loop_consts, &mut let_consts, true, false)?;
+        tape.root_block = root;
+        tape.ret_slot = ret_slot;
+        if tape.ret_slot.is_none() {
+            return Err(DiffError::NonDifferentiableReturn);
+        }
+        Ok(tape)
+    }
+
+    /// Number of recorded primal tape statements (`Bind` + `Branch`).
+    #[inline]
+    pub const fn stmt_count(&self) -> usize {
+        self.stmt_len
+    }
+
+    /// Total number of SSA slots (parameters + intermediate `_t0, _t1, ...` + phi slots).
+    #[inline]
+    pub const fn slot_count(&self) -> usize {
+        self.slot_len
+    }
+
+    /// Number of recorded boolean branch predicates (`_c0, _c1, ...`).
+    #[inline]
+    pub const fn branch_count(&self) -> usize {
+        self.cond_count as usize
+    }
+
+    #[inline]
+    fn slot_of_param(&self, name: &str) -> Option<u16> {
+        for i in 0..self.param_len {
+            if self.params[i].name == name {
+                return Some(self.params[i].slot);
+            }
+        }
+        None
+    }
+
+    fn alloc_slot(
+        &mut self,
+        ty: IrTy,
+        param_name: Option<&'a str>,
+        hoisted: bool,
+    ) -> Result<u16, DiffError> {
+        if self.slot_len >= MAX_TAPE_SLOTS {
+            return Err(DiffError::TapeOverflow);
+        }
+        let id = self.slot_len as u16;
+        self.slots[self.slot_len] = TapeSlot { ty, param_name, hoisted };
+        self.slot_len += 1;
+        Ok(id)
+    }
+
+    fn push_stmt(&mut self, block: &mut TapeBlock, stmt: TapeStmt) -> Result<u16, DiffError> {
+        if self.stmt_len >= MAX_TAPE_STMTS {
+            return Err(DiffError::TapeOverflow);
+        }
+        let id = self.stmt_len as u16;
+        self.stmts[self.stmt_len] = stmt;
+        self.next[self.stmt_len] = TAPE_NONE;
+        self.prev[self.stmt_len] = block.tail;
+        if block.tail != TAPE_NONE {
+            self.next[block.tail as usize] = id;
+        } else {
+            block.head = id;
+        }
+        block.tail = id;
+        self.stmt_len += 1;
+        Ok(id)
+    }
+
+    fn append_block(&mut self, dst: &mut TapeBlock, src: TapeBlock) {
+        if src.head == TAPE_NONE {
+            return;
+        }
+        if dst.head == TAPE_NONE {
+            *dst = src;
+            return;
+        }
+        self.next[dst.tail as usize] = src.head;
+        self.prev[src.head as usize] = dst.tail;
+        dst.tail = src.tail;
+    }
+
+    fn slot_primal_sym(&mut self, slot: u16) -> Result<SymId, DiffError> {
+        let info = self.slots[slot as usize];
+        match info.param_name {
+            Some(name) => self.arena.var(name, info.ty),
+            None => self.arena.tape_var(slot, info.ty),
+        }
+    }
+
+    fn lower_tape_expr(
+        &mut self,
+        expr: &IrExpr<'a>,
+        scope: &TapeVarScope<'a>,
+        loop_consts: &ConstIntScope<'a>,
+    ) -> Result<SymId, DiffError> {
+        match expr {
+            IrExpr::LitF32(v) => self.arena.lit_f32(*v),
+            IrExpr::LitU32(v) => self.arena.lit_u32(*v),
+            IrExpr::LitI32(v) => self.arena.lit_i32(*v),
+            IrExpr::LitBool(b) => self.arena.lit_bool(*b),
+            IrExpr::Var(name) => {
+                if let Some((val, ty)) = loop_consts.get(name) {
+                    return match ty {
+                        IrTy::U32 => self.arena.lit_u32(val as u32),
+                        IrTy::I32 => self.arena.lit_i32(val as i32),
+                        _ => self.arena.lit_u32(val as u32),
+                    };
+                }
+                let slot = scope.get(name).ok_or(DiffError::UnknownParam)?;
+                self.slot_primal_sym(slot)
+            }
+            IrExpr::Unary(op, inner) => {
+                let a = self.lower_tape_expr(inner, scope, loop_consts)?;
+                match op {
+                    IrUnaryOp::Neg => self.arena.neg(a),
+                    IrUnaryOp::Not => self.arena.push(SymNode::Unary(IrUnaryOp::Not, a), IrTy::Bool),
+                    IrUnaryOp::BitNot => {
+                        let ty = self.arena.ty(a);
+                        self.arena.push(SymNode::Unary(IrUnaryOp::BitNot, a), ty)
+                    }
+                }
+            }
+            IrExpr::Binary(op, lhs, rhs) => {
+                let mut a = self.lower_tape_expr(lhs, scope, loop_consts)?;
+                let mut b = self.lower_tape_expr(rhs, scope, loop_consts)?;
+                if matches!(op, IrBinOp::Add | IrBinOp::Sub) {
+                    let res_ty = combine_arith_ty(self.arena.ty(a), self.arena.ty(b));
+                    if is_vec_ty(res_ty) {
+                        a = self.arena.splat_if_needed(a, res_ty)?;
+                        b = self.arena.splat_if_needed(b, res_ty)?;
+                    }
+                }
+                self.arena.binary(*op, a, b)
+            }
+            IrExpr::Field(base, field) => {
+                let b = self.lower_tape_expr(base, scope, loop_consts)?;
+                self.arena.field(b, field)
+            }
+            IrExpr::Construct(ty, args) => {
+                let mut lowered = [SymId(0); 8];
+                if args.len() > lowered.len() {
+                    return Err(DiffError::UnsupportedExpr("constructor > 8 args"));
+                }
+                for (i, a) in args.iter().enumerate() {
+                    lowered[i] = self.lower_tape_expr(a, scope, loop_consts)?;
+                }
+                self.arena.construct(*ty, &lowered[..args.len()])
+            }
+            IrExpr::Call(name, args) => {
+                let mut lowered = [SymId(0); 8];
+                if args.len() > lowered.len() {
+                    return Err(DiffError::UnsupportedExpr("call > 8 args"));
+                }
+                for (i, a) in args.iter().enumerate() {
+                    lowered[i] = self.lower_tape_expr(a, scope, loop_consts)?;
+                }
+                let ret_ty = infer_call_ret_ty(name, &lowered[..args.len()], &self.arena);
+                // Splat scalar bounds/operands for vector `max`/`min`/`clamp` so both MSL and WGSL
+                // receive identically typed arguments.
+                if is_vec_ty(ret_ty) {
+                    match (*name, args.len()) {
+                        ("max" | "min", 2) => {
+                            lowered[0] = self.arena.splat_if_needed(lowered[0], ret_ty)?;
+                            lowered[1] = self.arena.splat_if_needed(lowered[1], ret_ty)?;
+                        }
+                        ("clamp", 3) => {
+                            lowered[1] = self.arena.splat_if_needed(lowered[1], ret_ty)?;
+                            lowered[2] = self.arena.splat_if_needed(lowered[2], ret_ty)?;
+                        }
+                        ("pow", 2) => {
+                            lowered[1] = self.arena.splat_if_needed(lowered[1], ret_ty)?;
+                        }
+                        _ => {}
+                    }
+                }
+                self.arena.call(name, &lowered[..args.len()], ret_ty)
+            }
+            IrExpr::Cast(ty, inner) => {
+                let a = self.lower_tape_expr(inner, scope, loop_consts)?;
+                self.arena.push(SymNode::Cast(*ty, a), *ty)
+            }
+            IrExpr::Select { cond, then_val, else_val } => {
+                let c = self.lower_tape_expr(cond, scope, loop_consts)?;
+                let t = self.lower_tape_expr(then_val, scope, loop_consts)?;
+                let f = self.lower_tape_expr(else_val, scope, loop_consts)?;
+                self.arena.select(SymSelectKind::ScalarCond, c, t, f)
+            }
+            IrExpr::Index(_, _) => Err(DiffError::UnsupportedExpr("index")),
+            IrExpr::Sample2d { .. } => Err(DiffError::UnsupportedExpr("sample2d")),
+            IrExpr::Load2d { .. } => Err(DiffError::UnsupportedExpr("load2d")),
+            IrExpr::LoadTexel2d { .. } => Err(DiffError::UnsupportedExpr("load_texel2d")),
+            IrExpr::Store2d { .. } => Err(DiffError::UnsupportedExpr("store2d")),
+            IrExpr::TraceClosest { .. } | IrExpr::TraceOccluded { .. } => {
+                Err(DiffError::UnsupportedExpr("ray_query"))
+            }
+            IrExpr::BufferLen(_) => Err(DiffError::UnsupportedExpr("buffer_len")),
+            IrExpr::ThreadGlobal(_) | IrExpr::ThreadLocal(_) | IrExpr::ThreadGroup(_) => {
+                Err(DiffError::UnsupportedExpr("thread_builtin"))
+            }
+        }
+    }
+
+    fn bind_return_expr(
+        &mut self,
+        expr: &IrExpr<'a>,
+        scope: &TapeVarScope<'a>,
+        loop_consts: &ConstIntScope<'a>,
+        block: &mut TapeBlock,
+        in_branch: bool,
+    ) -> Result<u16, DiffError> {
+        let expr_id = self.lower_tape_expr(expr, scope, loop_consts)?;
+        match self.arena.node(expr_id) {
+            SymNode::Var(name) => {
+                if let Some(slot) = self.slot_of_param(name) {
+                    return Ok(slot);
+                }
+            }
+            SymNode::TapeVar(slot) => return Ok(slot),
+            _ => {}
+        }
+        let dst = self.alloc_slot(self.ret_ty, None, in_branch)?;
+        self.push_stmt(block, TapeStmt::Bind { dst, expr: expr_id })?;
+        Ok(dst)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn record_block(
+        &mut self,
+        stmts: &'a [IrStmt<'a>],
+        scope: &mut TapeVarScope<'a>,
+        loop_consts: &mut ConstIntScope<'a>,
+        let_consts: &mut ConstIntScope<'a>,
+        is_top_level: bool,
+        in_branch: bool,
+    ) -> Result<(TapeBlock, Option<u16>), DiffError> {
+        let mut block = TapeBlock::EMPTY;
+        for (idx, stmt) in stmts.iter().enumerate() {
+            let is_last = is_top_level && idx + 1 == stmts.len();
+            match stmt {
+                IrStmt::Let { name, ty, mutable, init } => {
+                    let expr_id = self.lower_tape_expr(init, scope, loop_consts)?;
+                    let var_ty = ty.unwrap_or_else(|| self.arena.ty(expr_id));
+                    let dst = self.alloc_slot(var_ty, None, in_branch)?;
+                    self.push_stmt(&mut block, TapeStmt::Bind { dst, expr: expr_id })?;
+                    scope.push(name, dst)?;
+                    loop_consts.remove(name);
+                    if !*mutable {
+                        if let Some((cv, cty)) = eval_const_int(init, loop_consts, let_consts) {
+                            let_consts.set(name, cv, cty)?;
+                        } else {
+                            let_consts.remove(name);
+                        }
+                    } else {
+                        let_consts.remove(name);
+                    }
+                }
+                IrStmt::Assign { target, value } => match target {
+                    IrExpr::Var(name) => {
+                        let prev_slot = scope.get(name).ok_or(DiffError::UnknownParam)?;
+                        let var_ty = self.slots[prev_slot as usize].ty;
+                        let val_id = self.lower_tape_expr(value, scope, loop_consts)?;
+                        let dst = self.alloc_slot(var_ty, None, in_branch)?;
+                        self.push_stmt(&mut block, TapeStmt::Bind { dst, expr: val_id })?;
+                        scope.assign(name, dst)?;
+                        let_consts.remove(name);
+                    }
+                    IrExpr::Field(IrExpr::Var(name), field) => {
+                        let prev_slot = scope.get(name).ok_or(DiffError::UnknownParam)?;
+                        let vec_ty = self.slots[prev_slot as usize].ty;
+                        let n = vec_len(vec_ty)
+                            .ok_or(DiffError::UnsupportedExpr("non-vector field assign"))?
+                            as usize;
+                        let val_id = self.lower_tape_expr(value, scope, loop_consts)?;
+                        let prev_sym = self.slot_primal_sym(prev_slot)?;
+                        let mut comps = [SymId(0); 4];
+                        for (i, slot_c) in comps.iter_mut().enumerate().take(n) {
+                            *slot_c = self.arena.field(prev_sym, comp_name(i as u8))?;
+                        }
+                        let bytes = field.as_bytes();
+                        for (k, &ch) in bytes.iter().enumerate() {
+                            let ci = comp_index(ch)
+                                .ok_or(DiffError::UnsupportedExpr("invalid field assign"))?;
+                            if ci >= n {
+                                return Err(DiffError::UnsupportedExpr("field out of bounds"));
+                            }
+                            comps[ci] = if bytes.len() == 1 {
+                                val_id
+                            } else {
+                                self.arena.field(val_id, comp_name(k as u8))?
+                            };
+                        }
+                        let new_vec = self.arena.construct(vec_ty, &comps[..n])?;
+                        let dst = self.alloc_slot(vec_ty, None, in_branch)?;
+                        self.push_stmt(&mut block, TapeStmt::Bind { dst, expr: new_vec })?;
+                        scope.assign(name, dst)?;
+                    }
+                    _ => return Err(DiffError::UnsupportedExpr("complex assign target")),
+                },
+                IrStmt::If { cond, then_body, else_body } => {
+                    let cond_expr = self.lower_tape_expr(cond, scope, loop_consts)?;
+                    if self.cond_count as usize >= MAX_TAPE_CONDS {
+                        return Err(DiffError::TapeOverflow);
+                    }
+                    let cond_id = self.cond_count;
+                    self.cond_count += 1;
+
+                    let consume_tail_as_else = else_body.is_empty()
+                        && block_always_returns(then_body)
+                        && idx + 1 < stmts.len();
+                    let effective_else: &'a [IrStmt<'a>] = if consume_tail_as_else {
+                        &stmts[idx + 1..]
+                    } else {
+                        else_body
+                    };
+
+                    let outer_len = scope.len;
+                    let mut then_scope = *scope;
+                    let mut then_loop_c = *loop_consts;
+                    let mut then_let_c = *let_consts;
+                    let (then_block, then_ret) = self.record_block(
+                        then_body,
+                        &mut then_scope,
+                        &mut then_loop_c,
+                        &mut then_let_c,
+                        is_top_level,
+                        true,
+                    )?;
+
+                    let mut else_scope = *scope;
+                    let mut else_loop_c = *loop_consts;
+                    let mut else_let_c = *let_consts;
+                    let (else_block, else_ret) = self.record_block(
+                        effective_else,
+                        &mut else_scope,
+                        &mut else_loop_c,
+                        &mut else_let_c,
+                        is_top_level,
+                        true,
+                    )?;
+
+                    let phi_start = self.phi_len as u16;
+                    for i in 0..outer_len {
+                        let t_slot = then_scope.entries[i].1;
+                        let e_slot = else_scope.entries[i].1;
+                        if t_slot != e_slot {
+                            let pre_ty = self.slots[scope.entries[i].1 as usize].ty;
+                            let phi_slot = self.alloc_slot(pre_ty, None, true)?;
+                            if self.phi_len >= MAX_TAPE_PHIS {
+                                return Err(DiffError::TapeOverflow);
+                            }
+                            self.phis[self.phi_len] =
+                                TapePhi { phi_slot, then_slot: t_slot, else_slot: e_slot };
+                            self.phi_len += 1;
+                            scope.entries[i].1 = phi_slot;
+                            let_consts.remove(scope.entries[i].0);
+                        }
+                    }
+
+                    let branch_ret = match (then_ret, else_ret) {
+                        (Some(tr), Some(er)) => {
+                            let ret_phi = self.alloc_slot(self.ret_ty, None, true)?;
+                            if self.phi_len >= MAX_TAPE_PHIS {
+                                return Err(DiffError::TapeOverflow);
+                            }
+                            self.phis[self.phi_len] =
+                                TapePhi { phi_slot: ret_phi, then_slot: tr, else_slot: er };
+                            self.phi_len += 1;
+                            Some(ret_phi)
+                        }
+                        (None, None) => None,
+                        _ => {
+                            return Err(DiffError::UnsupportedExpr(
+                                "partial early return inside if/else",
+                            ));
+                        }
+                    };
+
+                    let phi_len = (self.phi_len as u16) - phi_start;
+                    self.push_stmt(
+                        &mut block,
+                        TapeStmt::Branch {
+                            cond_id,
+                            cond_expr,
+                            cond_hoisted: in_branch,
+                            then_block,
+                            else_block,
+                            phi_start,
+                            phi_len,
+                        },
+                    )?;
+
+                    if branch_ret.is_some() || consume_tail_as_else {
+                        return Ok((block, branch_ret));
+                    }
+                }
+                IrStmt::ForRange { var, start, end, body } => {
+                    let Some((s_val, s_ty)) = eval_const_int(start, loop_consts, let_consts) else {
+                        return Err(DiffError::UnboundedReverseLoop);
+                    };
+                    let Some((e_val, _)) = eval_const_int(end, loop_consts, let_consts) else {
+                        return Err(DiffError::UnboundedReverseLoop);
+                    };
+                    if e_val > s_val {
+                        let trips = (e_val - s_val) as u64;
+                        if trips > MAX_UNROLL_ITERS as u64 {
+                            return Err(DiffError::UnboundedReverseLoop);
+                        }
+                        let saved_loop_consts = *loop_consts;
+                        for k in s_val..e_val {
+                            let iter_scope_len = scope.len;
+                            let mut iter_loop_c = saved_loop_consts;
+                            iter_loop_c.set(var, k, s_ty)?;
+                            let mut iter_let_c = *let_consts;
+                            let (iter_block, iter_ret) = self.record_block(
+                                body,
+                                scope,
+                                &mut iter_loop_c,
+                                &mut iter_let_c,
+                                false,
+                                in_branch,
+                            )?;
+                            scope.len = iter_scope_len;
+                            self.append_block(&mut block, iter_block);
+                            if iter_ret.is_some() {
+                                *loop_consts = saved_loop_consts;
+                                return Ok((block, iter_ret));
+                            }
+                        }
+                        *loop_consts = saved_loop_consts;
+                    }
+                }
+                IrStmt::While { .. } | IrStmt::Break | IrStmt::Continue => {
+                    return Err(DiffError::UnboundedReverseLoop);
+                }
+                IrStmt::Return(Some(expr)) => {
+                    let slot =
+                        self.bind_return_expr(expr, scope, loop_consts, &mut block, in_branch)?;
+                    return Ok((block, Some(slot)));
+                }
+                IrStmt::Expr(expr) if is_last && self.ret_ty != IrTy::Void => {
+                    let slot =
+                        self.bind_return_expr(expr, scope, loop_consts, &mut block, in_branch)?;
+                    return Ok((block, Some(slot)));
+                }
+                IrStmt::Expr(expr) => {
+                    let _ = self.lower_tape_expr(expr, scope, loop_consts)?;
+                }
+                IrStmt::SharedArray { .. } => {
+                    return Err(DiffError::UnsupportedExpr("workgroup shared array"));
+                }
+                IrStmt::Return(None) | IrStmt::WorkgroupBarrier | IrStmt::Discard => {
+                    return Err(DiffError::UnsupportedExpr("non-differentiable control statement"));
+                }
+            }
+        }
+        Ok((block, None))
+    }
+}
+
+// ----------------------------------------------------------------------------
+// Symbolic Reverse-Mode VJP Pullback Engine (Shared by MSL, WGSL & CPU Eval)
+// ----------------------------------------------------------------------------
+
+#[derive(Copy, Clone, Debug)]
+struct SlotContrib {
+    slot: u16,
+    full: Option<SymId>,
+    comps: [Option<SymId>; 4],
+}
+
+struct PullbackContribs {
+    entries: [SlotContrib; 16],
+    len: usize,
+}
+
+impl PullbackContribs {
+    const fn new() -> Self {
+        Self {
+            entries: [SlotContrib { slot: 0, full: None, comps: [None; 4] }; 16],
+            len: 0,
+        }
+    }
+
+    fn clear(&mut self) {
+        self.len = 0;
+    }
+
+    fn slot_entry(&mut self, slot: u16) -> Result<&mut SlotContrib, DiffError> {
+        for i in 0..self.len {
+            if self.entries[i].slot == slot {
+                return Ok(&mut self.entries[i]);
+            }
+        }
+        if self.len >= self.entries.len() {
+            return Err(DiffError::TapeOverflow);
+        }
+        let idx = self.len;
+        self.entries[idx] = SlotContrib { slot, full: None, comps: [None; 4] };
+        self.len += 1;
+        Ok(&mut self.entries[idx])
+    }
+
+    fn add_full<'a>(
+        &mut self,
+        slot: u16,
+        delta: SymId,
+        arena: &mut DiffArena<'a>,
+    ) -> Result<(), DiffError> {
+        if arena.is_zero(delta) {
+            return Ok(());
+        }
+        let entry = self.slot_entry(slot)?;
+        entry.full = Some(match entry.full {
+            None => delta,
+            Some(prev) => arena.add(prev, delta)?,
+        });
+        Ok(())
+    }
+
+    fn add_comp<'a>(
+        &mut self,
+        slot: u16,
+        comp: u8,
+        delta: SymId,
+        arena: &mut DiffArena<'a>,
+    ) -> Result<(), DiffError> {
+        if arena.is_zero(delta) {
+            return Ok(());
+        }
+        let entry = self.slot_entry(slot)?;
+        let c = comp as usize;
+        entry.comps[c] = Some(match entry.comps[c] {
+            None => delta,
+            Some(prev) => arena.add(prev, delta)?,
+        });
+        Ok(())
+    }
+
+    fn slice(&self) -> &[SlotContrib] {
+        &self.entries[..self.len]
+    }
+}
+
+fn swizzle_range(offset: usize, len: u8) -> Result<&'static str, DiffError> {
+    match (offset, len) {
+        (0, 2) => Ok("xy"),
+        (1, 2) => Ok("yz"),
+        (2, 2) => Ok("zw"),
+        (0, 3) => Ok("xyz"),
+        (1, 3) => Ok("yzw"),
+        (0, 4) => Ok("xyzw"),
+        _ => Err(DiffError::UnsupportedExpr("vector constructor layout")),
+    }
+}
+
+fn copy_sym_to<'a>(
+    src: &DiffArena<'a>,
+    id: SymId,
+    dst: &mut DiffArena<'a>,
+) -> Result<SymId, DiffError> {
+    let ty = src.ty(id);
+    match src.node(id) {
+        SymNode::LitF32(v) => dst.lit_f32(v),
+        SymNode::LitBool(b) => dst.lit_bool(b),
+        SymNode::LitU32(v) => dst.lit_u32(v),
+        SymNode::LitI32(v) => dst.lit_i32(v),
+        SymNode::Var(name) => dst.var(name, ty),
+        SymNode::DVar(name, ch) => dst.dvar(name, ch, ty),
+        SymNode::TapeVar(slot) => dst.tape_var(slot, ty),
+        SymNode::AdjVar(slot) => dst.adj_var(slot, ty),
+        SymNode::Unary(op, inner) => {
+            let a = copy_sym_to(src, inner, dst)?;
+            match op {
+                IrUnaryOp::Neg => dst.neg(a),
+                IrUnaryOp::Not => dst.push(SymNode::Unary(IrUnaryOp::Not, a), IrTy::Bool),
+                IrUnaryOp::BitNot => dst.push(SymNode::Unary(IrUnaryOp::BitNot, a), ty),
+            }
+        }
+        SymNode::Binary(op, lhs, rhs) => {
+            let a = copy_sym_to(src, lhs, dst)?;
+            let b = copy_sym_to(src, rhs, dst)?;
+            dst.binary(op, a, b)
+        }
+        SymNode::Field(base, field) => {
+            let b = copy_sym_to(src, base, dst)?;
+            dst.field(b, field)
+        }
+        SymNode::Construct(cty, off, cnt) => {
+            let mut items = [SymId(0); 8];
+            let sl = src.args_slice(off, cnt);
+            for (i, &a) in sl.iter().enumerate() {
+                items[i] = copy_sym_to(src, a, dst)?;
+            }
+            dst.construct(cty, &items[..sl.len()])
+        }
+        SymNode::Call(name, off, cnt) => {
+            let mut items = [SymId(0); 8];
+            let sl = src.args_slice(off, cnt);
+            for (i, &a) in sl.iter().enumerate() {
+                items[i] = copy_sym_to(src, a, dst)?;
+            }
+            dst.call(name, &items[..sl.len()], ty)
+        }
+        SymNode::Cast(cty, inner) => {
+            let a = copy_sym_to(src, inner, dst)?;
+            dst.push(SymNode::Cast(cty, a), cty)
+        }
+        SymNode::Select { kind, cond, then_val, else_val } => {
+            let c = copy_sym_to(src, cond, dst)?;
+            let t = copy_sym_to(src, then_val, dst)?;
+            let f = copy_sym_to(src, else_val, dst)?;
+            dst.select(kind, c, t, f)
+        }
+    }
+}
+
+fn has_diff_dep(tape: &PrimalTape<'_>, id: SymId) -> bool {
+    match tape.arena.node(id) {
+        SymNode::LitF32(_) | SymNode::LitBool(_) | SymNode::LitU32(_) | SymNode::LitI32(_) => {
+            false
+        }
+        SymNode::Var(name) => {
+            tape.slot_of_param(name).is_some_and(|s| is_diff_ty(tape.slots[s as usize].ty))
+        }
+        SymNode::TapeVar(slot) => is_diff_ty(tape.slots[slot as usize].ty),
+        SymNode::DVar(_, _) | SymNode::AdjVar(_) => false,
+        SymNode::Unary(IrUnaryOp::Neg, inner) | SymNode::Field(inner, _) => {
+            has_diff_dep(tape, inner)
+        }
+        SymNode::Unary(_, _) => false,
+        SymNode::Binary(op, lhs, rhs) => match op {
+            IrBinOp::Add | IrBinOp::Sub | IrBinOp::Mul | IrBinOp::Div => {
+                has_diff_dep(tape, lhs) || has_diff_dep(tape, rhs)
+            }
+            _ => false,
+        },
+        SymNode::Construct(ty, off, cnt) => {
+            is_diff_ty(ty) && tape.arena.args_slice(off, cnt).iter().any(|&a| has_diff_dep(tape, a))
+        }
+        SymNode::Call(name, off, cnt) => {
+            !matches!(name, "floor" | "ceil" | "round" | "trunc" | "sign" | "step")
+                && tape.arena.args_slice(off, cnt).iter().any(|&a| has_diff_dep(tape, a))
+        }
+        SymNode::Cast(ty, inner) => ty == IrTy::F32 && has_diff_dep(tape, inner),
+        SymNode::Select { then_val, else_val, .. } => {
+            has_diff_dep(tape, then_val) || has_diff_dep(tape, else_val)
+        }
+    }
+}
+
+fn mark_expr_active(tape: &PrimalTape<'_>, id: SymId, active: &mut [bool; MAX_TAPE_SLOTS]) {
+    match tape.arena.node(id) {
+        SymNode::Var(name) => {
+            if let Some(s) = tape.slot_of_param(name)
+                && is_diff_ty(tape.slots[s as usize].ty)
+            {
+                active[s as usize] = true;
+            }
+        }
+        SymNode::TapeVar(slot) => {
+            if is_diff_ty(tape.slots[slot as usize].ty) {
+                active[slot as usize] = true;
+            }
+        }
+        SymNode::Unary(IrUnaryOp::Neg, inner) | SymNode::Field(inner, _) => {
+            mark_expr_active(tape, inner, active);
+        }
+        SymNode::Binary(op, lhs, rhs)
+            if matches!(op, IrBinOp::Add | IrBinOp::Sub | IrBinOp::Mul | IrBinOp::Div) =>
+        {
+            mark_expr_active(tape, lhs, active);
+            mark_expr_active(tape, rhs, active);
+        }
+        SymNode::Construct(ty, off, cnt) if is_diff_ty(ty) => {
+            for &a in tape.arena.args_slice(off, cnt) {
+                mark_expr_active(tape, a, active);
+            }
+        }
+        SymNode::Call(name, off, cnt)
+            if !matches!(name, "floor" | "ceil" | "round" | "trunc" | "sign" | "step") =>
+        {
+            for &a in tape.arena.args_slice(off, cnt) {
+                mark_expr_active(tape, a, active);
+            }
+        }
+        SymNode::Cast(IrTy::F32, inner) => mark_expr_active(tape, inner, active),
+        SymNode::Select { then_val, else_val, .. } => {
+            mark_expr_active(tape, then_val, active);
+            mark_expr_active(tape, else_val, active);
+        }
+        _ => {}
+    }
+}
+
+fn compute_active_block(
+    tape: &PrimalTape<'_>,
+    block: TapeBlock,
+    active: &mut [bool; MAX_TAPE_SLOTS],
+) {
+    let mut cur = block.tail;
+    while cur != TAPE_NONE {
+        match tape.stmts[cur as usize] {
+            TapeStmt::Bind { dst, expr } => {
+                if active[dst as usize] && is_diff_ty(tape.slots[dst as usize].ty) {
+                    mark_expr_active(tape, expr, active);
+                }
+            }
+            TapeStmt::Branch { then_block, else_block, phi_start, phi_len, .. } => {
+                let start = phi_start as usize;
+                let end = start + phi_len as usize;
+                for phi in &tape.phis[start..end] {
+                    if active[phi.phi_slot as usize]
+                        && is_diff_ty(tape.slots[phi.phi_slot as usize].ty)
+                    {
+                        active[phi.then_slot as usize] = true;
+                        active[phi.else_slot as usize] = true;
+                    }
+                }
+                compute_active_block(tape, then_block, active);
+                compute_active_block(tape, else_block, active);
+            }
+        }
+        cur = tape.prev[cur as usize];
+    }
+}
+
+fn compute_active_adjoints(tape: &PrimalTape<'_>) -> [bool; MAX_TAPE_SLOTS] {
+    let mut active = [false; MAX_TAPE_SLOTS];
+    if let Some(ret) = tape.ret_slot {
+        active[ret as usize] = true;
+    }
+    compute_active_block(tape, tape.root_block, &mut active);
+    active
+}
+
+fn slot_adj_sym<'a>(
+    tape: &PrimalTape<'a>,
+    slot: u16,
+    scratch: &mut DiffArena<'a>,
+) -> Result<SymId, DiffError> {
+    let info = tape.slots[slot as usize];
+    match info.param_name {
+        Some(name) => scratch.dvar(name, None, info.ty),
+        None => scratch.adj_var(slot, info.ty),
+    }
+}
+
+fn pullback_bind<'a>(
+    tape: &PrimalTape<'a>,
+    dst: u16,
+    expr: SymId,
+    scratch: &mut DiffArena<'a>,
+    contribs: &mut PullbackContribs,
+) -> Result<(), DiffError> {
+    scratch.clear();
+    contribs.clear();
+    let dst_ty = tape.slots[dst as usize].ty;
+    if !is_diff_ty(dst_ty) {
+        return Ok(());
+    }
+    let adj = slot_adj_sym(tape, dst, scratch)?;
+    let top_primal = match tape.slots[dst as usize].param_name {
+        Some(name) => scratch.var(name, dst_ty)?,
+        None => scratch.tape_var(dst, dst_ty)?,
+    };
+    pullback_sym(tape, expr, adj, Some(top_primal), scratch, contribs)
+}
+
+fn pullback_sym<'a>(
+    tape: &PrimalTape<'a>,
+    expr: SymId,
+    adj: SymId,
+    top_primal: Option<SymId>,
+    scratch: &mut DiffArena<'a>,
+    contribs: &mut PullbackContribs,
+) -> Result<(), DiffError> {
+    if scratch.is_zero(adj) {
+        return Ok(());
+    }
+    match tape.arena.node(expr) {
+        SymNode::LitF32(_)
+        | SymNode::LitBool(_)
+        | SymNode::LitU32(_)
+        | SymNode::LitI32(_)
+        | SymNode::DVar(_, _)
+        | SymNode::AdjVar(_) => Ok(()),
+        SymNode::Var(name) => {
+            if let Some(slot) = tape.slot_of_param(name)
+                && is_diff_ty(tape.slots[slot as usize].ty)
+            {
+                contribs.add_full(slot, adj, scratch)?;
+            }
+            Ok(())
+        }
+        SymNode::TapeVar(slot) => {
+            if is_diff_ty(tape.slots[slot as usize].ty) {
+                contribs.add_full(slot, adj, scratch)?;
+            }
+            Ok(())
+        }
+        SymNode::Unary(IrUnaryOp::Neg, inner) => {
+            let neg_adj = scratch.neg(adj)?;
+            pullback_sym(tape, inner, neg_adj, None, scratch, contribs)
+        }
+        SymNode::Unary(_, _) => Ok(()),
+        SymNode::Binary(op, lhs, rhs) => {
+            let lty = tape.arena.ty(lhs);
+            let rty = tape.arena.ty(rhs);
+            let aty = scratch.ty(adj);
+            match op {
+                IrBinOp::Add => {
+                    if has_diff_dep(tape, lhs) {
+                        let da = scratch.reduce_to_ty(adj, lty)?;
+                        pullback_sym(tape, lhs, da, None, scratch, contribs)?;
+                    }
+                    if has_diff_dep(tape, rhs) {
+                        let db = scratch.reduce_to_ty(adj, rty)?;
+                        pullback_sym(tape, rhs, db, None, scratch, contribs)?;
+                    }
+                    Ok(())
+                }
+                IrBinOp::Sub => {
+                    if has_diff_dep(tape, lhs) {
+                        let da = scratch.reduce_to_ty(adj, lty)?;
+                        pullback_sym(tape, lhs, da, None, scratch, contribs)?;
+                    }
+                    if has_diff_dep(tape, rhs) {
+                        let na = scratch.neg(adj)?;
+                        let db = scratch.reduce_to_ty(na, rty)?;
+                        pullback_sym(tape, rhs, db, None, scratch, contribs)?;
+                    }
+                    Ok(())
+                }
+                IrBinOp::Mul => {
+                    if has_diff_dep(tape, lhs) {
+                        let b_c = copy_sym_to(&tape.arena, rhs, scratch)?;
+                        let da = if is_vec_ty(aty) && lty == IrTy::F32 && is_vec_ty(rty) {
+                            scratch.call("dot", &[adj, b_c], IrTy::F32)?
+                        } else {
+                            let p = scratch.mul(adj, b_c)?;
+                            scratch.reduce_to_ty(p, lty)?
+                        };
+                        pullback_sym(tape, lhs, da, None, scratch, contribs)?;
+                    }
+                    if has_diff_dep(tape, rhs) {
+                        let a_c = copy_sym_to(&tape.arena, lhs, scratch)?;
+                        let db = if is_vec_ty(aty) && rty == IrTy::F32 && is_vec_ty(lty) {
+                            scratch.call("dot", &[adj, a_c], IrTy::F32)?
+                        } else {
+                            let p = scratch.mul(adj, a_c)?;
+                            scratch.reduce_to_ty(p, rty)?
+                        };
+                        pullback_sym(tape, rhs, db, None, scratch, contribs)?;
+                    }
+                    Ok(())
+                }
+                IrBinOp::Div => {
+                    if has_diff_dep(tape, lhs) {
+                        let b_c = copy_sym_to(&tape.arena, rhs, scratch)?;
+                        let q = scratch.div(adj, b_c)?;
+                        let da = scratch.reduce_to_ty(q, lty)?;
+                        pullback_sym(tape, lhs, da, None, scratch, contribs)?;
+                    }
+                    if has_diff_dep(tape, rhs) {
+                        let a_c = copy_sym_to(&tape.arena, lhs, scratch)?;
+                        let b_c = copy_sym_to(&tape.arena, rhs, scratch)?;
+                        let b2 = scratch.mul(b_c, b_c)?;
+                        let db = if is_vec_ty(aty) && rty == IrTy::F32 && is_vec_ty(lty) {
+                            let dp = scratch.call("dot", &[adj, a_c], IrTy::F32)?;
+                            let ndp = scratch.neg(dp)?;
+                            scratch.div(ndp, b2)?
+                        } else {
+                            let prod = scratch.mul(adj, a_c)?;
+                            let nprod = scratch.neg(prod)?;
+                            let q = scratch.div(nprod, b2)?;
+                            scratch.reduce_to_ty(q, rty)?
+                        };
+                        pullback_sym(tape, rhs, db, None, scratch, contribs)?;
+                    }
+                    Ok(())
+                }
+                _ => Ok(()),
+            }
+        }
+        SymNode::Field(base, field) => {
+            let base_ty = tape.arena.ty(base);
+            let Some(n) = vec_len(base_ty) else {
+                return Ok(());
+            };
+            let bytes = field.as_bytes();
+            let direct_slot = match tape.arena.node(base) {
+                SymNode::Var(name) => tape.slot_of_param(name),
+                SymNode::TapeVar(s) => Some(s),
+                _ => None,
+            };
+            if let Some(slot) = direct_slot
+                && is_diff_ty(tape.slots[slot as usize].ty)
+            {
+                for (k, &ch) in bytes.iter().enumerate() {
+                    let ci = comp_index(ch).ok_or(DiffError::UnsupportedExpr("swizzle pullback"))?;
+                    let comp_adj = if bytes.len() == 1 {
+                        adj
+                    } else {
+                        scratch.field(adj, comp_name(k as u8))?
+                    };
+                    contribs.add_comp(slot, ci as u8, comp_adj, scratch)?;
+                }
+                return Ok(());
+            }
+
+            let mut comps = [SymId(0); 4];
+            for c in comps.iter_mut().take(n as usize) {
+                *c = scratch.lit_f32(0.0)?;
+            }
+            for (k, &ch) in bytes.iter().enumerate() {
+                let ci = comp_index(ch).ok_or(DiffError::UnsupportedExpr("swizzle pullback"))?;
+                if ci >= n as usize {
+                    return Err(DiffError::UnsupportedExpr("swizzle out of range"));
+                }
+                let comp_adj = if bytes.len() == 1 {
+                    adj
+                } else {
+                    scratch.field(adj, comp_name(k as u8))?
+                };
+                comps[ci] = scratch.add(comps[ci], comp_adj)?;
+            }
+            let base_adj = scratch.construct(base_ty, &comps[..n as usize])?;
+            pullback_sym(tape, base, base_adj, None, scratch, contribs)
+        }
+        SymNode::Construct(ty, off, cnt) => {
+            if !is_vec_ty(ty) {
+                return Ok(());
+            }
+            let mut arg_ids = [SymId(0); 8];
+            let sl = tape.arena.args_slice(off, cnt);
+            arg_ids[..sl.len()].copy_from_slice(sl);
+            let argc = sl.len();
+            if argc == 1 && tape.arena.ty(arg_ids[0]) == IrTy::F32 {
+                let adj_s = scratch.reduce_to_ty(adj, IrTy::F32)?;
+                return pullback_sym(tape, arg_ids[0], adj_s, None, scratch, contribs);
+            }
+            let mut offset = 0usize;
+            for &a in &arg_ids[..argc] {
+                let aty = tape.arena.ty(a);
+                match vec_len(aty) {
+                    None => {
+                        let comp_adj = scratch.field(adj, comp_name(offset as u8))?;
+                        pullback_sym(tape, a, comp_adj, None, scratch, contribs)?;
+                        offset += 1;
+                    }
+                    Some(m) => {
+                        let sub_adj = if offset == 0 && Some(m) == vec_len(ty) {
+                            adj
+                        } else {
+                            let swiz = swizzle_range(offset, m)?;
+                            scratch.field(adj, swiz)?
+                        };
+                        pullback_sym(tape, a, sub_adj, None, scratch, contribs)?;
+                        offset += m as usize;
+                    }
+                }
+            }
+            Ok(())
+        }
+        SymNode::Cast(ty, inner) => {
+            if ty == IrTy::F32 && tape.arena.ty(inner) == IrTy::F32 {
+                pullback_sym(tape, inner, adj, None, scratch, contribs)
+            } else {
+                Ok(())
+            }
+        }
+        SymNode::Select { kind, cond, then_val, else_val } => {
+            let c_c = copy_sym_to(&tape.arena, cond, scratch)?;
+            let z = scratch.zero(scratch.ty(adj))?;
+            if has_diff_dep(tape, then_val) {
+                let at = scratch.select(kind, c_c, adj, z)?;
+                pullback_sym(tape, then_val, at, None, scratch, contribs)?;
+            }
+            if has_diff_dep(tape, else_val) {
+                let af = scratch.select(kind, c_c, z, adj)?;
+                pullback_sym(tape, else_val, af, None, scratch, contribs)?;
+            }
+            Ok(())
+        }
+        SymNode::Call(name, off, cnt) => {
+            pullback_call(tape, name, off, cnt, adj, top_primal, scratch, contribs)
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn pullback_call<'a>(
+    tape: &PrimalTape<'a>,
+    name: &'a str,
+    off: u16,
+    cnt: u8,
+    adj: SymId,
+    top_primal: Option<SymId>,
+    scratch: &mut DiffArena<'a>,
+    contribs: &mut PullbackContribs,
+) -> Result<(), DiffError> {
+    let mut arg_ids = [SymId(0); 8];
+    let sl = tape.arena.args_slice(off, cnt);
+    arg_ids[..sl.len()].copy_from_slice(sl);
+    let argc = sl.len();
+
+    if !arg_ids[..argc].iter().any(|&a| has_diff_dep(tape, a)) {
+        return Ok(());
+    }
+
+    let ret_ty = scratch.ty(adj);
+    match (name, argc) {
+        ("sin", 1) => {
+            let u = copy_sym_to(&tape.arena, arg_ids[0], scratch)?;
+            let c = scratch.call("cos", &[u], ret_ty)?;
+            let du = scratch.mul(adj, c)?;
+            pullback_sym(tape, arg_ids[0], du, None, scratch, contribs)
+        }
+        ("cos", 1) => {
+            let u = copy_sym_to(&tape.arena, arg_ids[0], scratch)?;
+            let s = scratch.call("sin", &[u], ret_ty)?;
+            let ns = scratch.neg(s)?;
+            let du = scratch.mul(adj, ns)?;
+            pullback_sym(tape, arg_ids[0], du, None, scratch, contribs)
+        }
+        ("tan", 1) => {
+            let u = copy_sym_to(&tape.arena, arg_ids[0], scratch)?;
+            let c = scratch.call("cos", &[u], ret_ty)?;
+            let c2 = scratch.mul(c, c)?;
+            let du = scratch.div(adj, c2)?;
+            pullback_sym(tape, arg_ids[0], du, None, scratch, contribs)
+        }
+        ("exp", 1) => {
+            let p = match top_primal {
+                Some(tp) => tp,
+                None => {
+                    let u = copy_sym_to(&tape.arena, arg_ids[0], scratch)?;
+                    scratch.call("exp", &[u], ret_ty)?
+                }
+            };
+            let du = scratch.mul(adj, p)?;
+            pullback_sym(tape, arg_ids[0], du, None, scratch, contribs)
+        }
+        ("exp2", 1) => {
+            let p = match top_primal {
+                Some(tp) => tp,
+                None => {
+                    let u = copy_sym_to(&tape.arena, arg_ids[0], scratch)?;
+                    scratch.call("exp2", &[u], ret_ty)?
+                }
+            };
+            let ln2 = scratch.lit_f32(core::f32::consts::LN_2)?;
+            let k = scratch.mul(p, ln2)?;
+            let du = scratch.mul(adj, k)?;
+            pullback_sym(tape, arg_ids[0], du, None, scratch, contribs)
+        }
+        ("log" | "ln", 1) => {
+            let u = copy_sym_to(&tape.arena, arg_ids[0], scratch)?;
+            let du = scratch.div(adj, u)?;
+            pullback_sym(tape, arg_ids[0], du, None, scratch, contribs)
+        }
+        ("log2", 1) => {
+            let u = copy_sym_to(&tape.arena, arg_ids[0], scratch)?;
+            let ln2 = scratch.lit_f32(core::f32::consts::LN_2)?;
+            let denom = scratch.mul(u, ln2)?;
+            let du = scratch.div(adj, denom)?;
+            pullback_sym(tape, arg_ids[0], du, None, scratch, contribs)
+        }
+        ("sqrt", 1) => {
+            let p = match top_primal {
+                Some(tp) => tp,
+                None => {
+                    let u = copy_sym_to(&tape.arena, arg_ids[0], scratch)?;
+                    scratch.call("sqrt", &[u], ret_ty)?
+                }
+            };
+            let half = scratch.lit_f32(0.5)?;
+            let num = scratch.mul(half, adj)?;
+            let du = scratch.div(num, p)?;
+            pullback_sym(tape, arg_ids[0], du, None, scratch, contribs)
+        }
+        ("rsqrt", 1) => {
+            let u = copy_sym_to(&tape.arena, arg_ids[0], scratch)?;
+            let neg_half = scratch.lit_f32(-0.5)?;
+            let num = scratch.mul(neg_half, adj)?;
+            let sq = scratch.call("sqrt", &[u], ret_ty)?;
+            let denom = scratch.mul(u, sq)?;
+            let du = scratch.div(num, denom)?;
+            pullback_sym(tape, arg_ids[0], du, None, scratch, contribs)
+        }
+        ("abs", 1) => {
+            let u = copy_sym_to(&tape.arena, arg_ids[0], scratch)?;
+            let s = scratch.call("sign", &[u], ret_ty)?;
+            let du = scratch.mul(s, adj)?;
+            pullback_sym(tape, arg_ids[0], du, None, scratch, contribs)
+        }
+        ("pow", 2) => {
+            let (u_src, v_src) = (arg_ids[0], arg_ids[1]);
+            let uty = tape.arena.ty(u_src);
+            let vty = tape.arena.ty(v_src);
+            if has_diff_dep(tape, u_src) {
+                let u = copy_sym_to(&tape.arena, u_src, scratch)?;
+                let v = copy_sym_to(&tape.arena, v_src, scratch)?;
+                let one = scratch.one(scratch.ty(v))?;
+                let vm1 = scratch.sub(v, one)?;
+                let up = scratch.call("pow", &[u, vm1], ret_ty)?;
+                let t = scratch.mul(v, up)?;
+                let p = scratch.mul(adj, t)?;
+                let du = scratch.reduce_to_ty(p, uty)?;
+                pullback_sym(tape, u_src, du, None, scratch, contribs)?;
+            }
+            if has_diff_dep(tape, v_src) {
+                let u = copy_sym_to(&tape.arena, u_src, scratch)?;
+                let p = match top_primal {
+                    Some(tp) => tp,
+                    None => {
+                        let v = copy_sym_to(&tape.arena, v_src, scratch)?;
+                        scratch.call("pow", &[u, v], ret_ty)?
+                    }
+                };
+                let lu = scratch.call("log", &[u], ret_ty)?;
+                let t = scratch.mul(p, lu)?;
+                let prod = scratch.mul(adj, t)?;
+                let dv = scratch.reduce_to_ty(prod, vty)?;
+                pullback_sym(tape, v_src, dv, None, scratch, contribs)?;
+            }
+            Ok(())
+        }
+        ("max", 2) => {
+            let (a_src, b_src) = (arg_ids[0], arg_ids[1]);
+            let kind = if is_vec_ty(ret_ty) {
+                SymSelectKind::ComponentCond
+            } else {
+                SymSelectKind::ScalarCond
+            };
+            let a_c = copy_sym_to(&tape.arena, a_src, scratch)?;
+            let b_c = copy_sym_to(&tape.arena, b_src, scratch)?;
+            let a_v = scratch.splat_if_needed(a_c, ret_ty)?;
+            let b_v = scratch.splat_if_needed(b_c, ret_ty)?;
+            let cond = scratch.binary(IrBinOp::Ge, a_v, b_v)?;
+            let zero = scratch.zero(ret_ty)?;
+            if has_diff_dep(tape, a_src) {
+                let sel = scratch.select(kind, cond, adj, zero)?;
+                let da = scratch.reduce_to_ty(sel, tape.arena.ty(a_src))?;
+                pullback_sym(tape, a_src, da, None, scratch, contribs)?;
+            }
+            if has_diff_dep(tape, b_src) {
+                let sel = scratch.select(kind, cond, zero, adj)?;
+                let db = scratch.reduce_to_ty(sel, tape.arena.ty(b_src))?;
+                pullback_sym(tape, b_src, db, None, scratch, contribs)?;
+            }
+            Ok(())
+        }
+        ("min", 2) => {
+            let (a_src, b_src) = (arg_ids[0], arg_ids[1]);
+            let kind = if is_vec_ty(ret_ty) {
+                SymSelectKind::ComponentCond
+            } else {
+                SymSelectKind::ScalarCond
+            };
+            let a_c = copy_sym_to(&tape.arena, a_src, scratch)?;
+            let b_c = copy_sym_to(&tape.arena, b_src, scratch)?;
+            let a_v = scratch.splat_if_needed(a_c, ret_ty)?;
+            let b_v = scratch.splat_if_needed(b_c, ret_ty)?;
+            let cond = scratch.binary(IrBinOp::Le, a_v, b_v)?;
+            let zero = scratch.zero(ret_ty)?;
+            if has_diff_dep(tape, a_src) {
+                let sel = scratch.select(kind, cond, adj, zero)?;
+                let da = scratch.reduce_to_ty(sel, tape.arena.ty(a_src))?;
+                pullback_sym(tape, a_src, da, None, scratch, contribs)?;
+            }
+            if has_diff_dep(tape, b_src) {
+                let sel = scratch.select(kind, cond, zero, adj)?;
+                let db = scratch.reduce_to_ty(sel, tape.arena.ty(b_src))?;
+                pullback_sym(tape, b_src, db, None, scratch, contribs)?;
+            }
+            Ok(())
+        }
+        ("clamp", 3) => {
+            let (x_src, lo_src, hi_src) = (arg_ids[0], arg_ids[1], arg_ids[2]);
+            let kind = if is_vec_ty(ret_ty) {
+                SymSelectKind::ComponentCond
+            } else {
+                SymSelectKind::ScalarCond
+            };
+            let x_c = copy_sym_to(&tape.arena, x_src, scratch)?;
+            let lo_raw = copy_sym_to(&tape.arena, lo_src, scratch)?;
+            let hi_raw = copy_sym_to(&tape.arena, hi_src, scratch)?;
+            let lo_c = scratch.splat_if_needed(lo_raw, ret_ty)?;
+            let hi_c = scratch.splat_if_needed(hi_raw, ret_ty)?;
+            let zero = scratch.zero(ret_ty)?;
+
+            if has_diff_dep(tape, x_src) {
+                let dx = if is_vec_ty(ret_ty) {
+                    let gt_lo = scratch.binary(IrBinOp::Gt, x_c, lo_c)?;
+                    let lt_hi = scratch.binary(IrBinOp::Lt, x_c, hi_c)?;
+                    let inner = scratch.select(SymSelectKind::ComponentCond, gt_lo, adj, zero)?;
+                    scratch.select(SymSelectKind::ComponentCond, lt_hi, inner, zero)?
+                } else {
+                    let gt_lo = scratch.binary(IrBinOp::Gt, x_c, lo_c)?;
+                    let lt_hi = scratch.binary(IrBinOp::Lt, x_c, hi_c)?;
+                    let in_range = scratch.binary(IrBinOp::And, gt_lo, lt_hi)?;
+                    scratch.select(SymSelectKind::ScalarCond, in_range, adj, zero)?
+                };
+                pullback_sym(tape, x_src, dx, None, scratch, contribs)?;
+            }
+            if has_diff_dep(tape, lo_src) {
+                let le_lo = scratch.binary(IrBinOp::Le, x_c, lo_c)?;
+                let sel = scratch.select(kind, le_lo, adj, zero)?;
+                let dlo = scratch.reduce_to_ty(sel, tape.arena.ty(lo_src))?;
+                pullback_sym(tape, lo_src, dlo, None, scratch, contribs)?;
+            }
+            if has_diff_dep(tape, hi_src) {
+                let le_lo = scratch.binary(IrBinOp::Le, x_c, lo_c)?;
+                let ge_hi = scratch.binary(IrBinOp::Ge, x_c, hi_c)?;
+                let hi_sel = scratch.select(kind, ge_hi, adj, zero)?;
+                let masked = scratch.select(kind, le_lo, zero, hi_sel)?;
+                let dhi = scratch.reduce_to_ty(masked, tape.arena.ty(hi_src))?;
+                pullback_sym(tape, hi_src, dhi, None, scratch, contribs)?;
+            }
+            Ok(())
+        }
+        ("saturate", 1) => {
+            let x_src = arg_ids[0];
+            let x_c = copy_sym_to(&tape.arena, x_src, scratch)?;
+            let zero = scratch.zero(ret_ty)?;
+            let one = scratch.one(ret_ty)?;
+            let dx = if is_vec_ty(ret_ty) {
+                let gt0 = scratch.binary(IrBinOp::Gt, x_c, zero)?;
+                let lt1 = scratch.binary(IrBinOp::Lt, x_c, one)?;
+                let inner = scratch.select(SymSelectKind::ComponentCond, gt0, adj, zero)?;
+                scratch.select(SymSelectKind::ComponentCond, lt1, inner, zero)?
+            } else {
+                let gt0 = scratch.binary(IrBinOp::Gt, x_c, zero)?;
+                let lt1 = scratch.binary(IrBinOp::Lt, x_c, one)?;
+                let in_range = scratch.binary(IrBinOp::And, gt0, lt1)?;
+                scratch.select(SymSelectKind::ScalarCond, in_range, adj, zero)?
+            };
+            pullback_sym(tape, x_src, dx, None, scratch, contribs)
+        }
+        ("mix" | "lerp", 3) => {
+            let (a_src, b_src, t_src) = (arg_ids[0], arg_ids[1], arg_ids[2]);
+            let t_ty = tape.arena.ty(t_src);
+            if has_diff_dep(tape, a_src) {
+                let t_c = copy_sym_to(&tape.arena, t_src, scratch)?;
+                let one = scratch.one(t_ty)?;
+                let omt = scratch.sub(one, t_c)?;
+                let prod = scratch.mul(adj, omt)?;
+                let da = scratch.reduce_to_ty(prod, tape.arena.ty(a_src))?;
+                pullback_sym(tape, a_src, da, None, scratch, contribs)?;
+            }
+            if has_diff_dep(tape, b_src) {
+                let t_c = copy_sym_to(&tape.arena, t_src, scratch)?;
+                let prod = scratch.mul(adj, t_c)?;
+                let db = scratch.reduce_to_ty(prod, tape.arena.ty(b_src))?;
+                pullback_sym(tape, b_src, db, None, scratch, contribs)?;
+            }
+            if has_diff_dep(tape, t_src) {
+                let a_c = copy_sym_to(&tape.arena, a_src, scratch)?;
+                let b_c = copy_sym_to(&tape.arena, b_src, scratch)?;
+                let bma = scratch.sub(b_c, a_c)?;
+                let dt = if is_vec_ty(ret_ty) && t_ty == IrTy::F32 {
+                    scratch.call("dot", &[adj, bma], IrTy::F32)?
+                } else {
+                    let prod = scratch.mul(adj, bma)?;
+                    scratch.reduce_to_ty(prod, t_ty)?
+                };
+                pullback_sym(tape, t_src, dt, None, scratch, contribs)?;
+            }
+            Ok(())
+        }
+        ("fma", 3) => {
+            let (a_src, b_src, c_src) = (arg_ids[0], arg_ids[1], arg_ids[2]);
+            let aty = tape.arena.ty(a_src);
+            let bty = tape.arena.ty(b_src);
+            let cty = tape.arena.ty(c_src);
+            if has_diff_dep(tape, a_src) {
+                let b_c = copy_sym_to(&tape.arena, b_src, scratch)?;
+                let da = if is_vec_ty(ret_ty) && aty == IrTy::F32 && is_vec_ty(bty) {
+                    scratch.call("dot", &[adj, b_c], IrTy::F32)?
+                } else {
+                    let p = scratch.mul(adj, b_c)?;
+                    scratch.reduce_to_ty(p, aty)?
+                };
+                pullback_sym(tape, a_src, da, None, scratch, contribs)?;
+            }
+            if has_diff_dep(tape, b_src) {
+                let a_c = copy_sym_to(&tape.arena, a_src, scratch)?;
+                let db = if is_vec_ty(ret_ty) && bty == IrTy::F32 && is_vec_ty(aty) {
+                    scratch.call("dot", &[adj, a_c], IrTy::F32)?
+                } else {
+                    let p = scratch.mul(adj, a_c)?;
+                    scratch.reduce_to_ty(p, bty)?
+                };
+                pullback_sym(tape, b_src, db, None, scratch, contribs)?;
+            }
+            if has_diff_dep(tape, c_src) {
+                let dc = scratch.reduce_to_ty(adj, cty)?;
+                pullback_sym(tape, c_src, dc, None, scratch, contribs)?;
+            }
+            Ok(())
+        }
+        ("smoothstep", 3) => {
+            let (e0_src, e1_src, x_src) = (arg_ids[0], arg_ids[1], arg_ids[2]);
+            let e0_raw = copy_sym_to(&tape.arena, e0_src, scratch)?;
+            let e1_raw = copy_sym_to(&tape.arena, e1_src, scratch)?;
+            let x_c = copy_sym_to(&tape.arena, x_src, scratch)?;
+            let e0_c = scratch.splat_if_needed(e0_raw, ret_ty)?;
+            let e1_c = scratch.splat_if_needed(e1_raw, ret_ty)?;
+            let span = scratch.sub(e1_c, e0_c)?;
+            let xme0 = scratch.sub(x_c, e0_c)?;
+            let raw_t = scratch.div(xme0, span)?;
+            let z = scratch.zero(ret_ty)?;
+            let o = scratch.one(ret_ty)?;
+            let t = scratch.call("clamp", &[raw_t, z, o], ret_ty)?;
+            let six = scratch.lit_f32(6.0)?;
+            let omt = scratch.sub(o, t)?;
+            let st = scratch.mul(six, t)?;
+            let slope = scratch.mul(st, omt)?;
+            let dt = scratch.mul(adj, slope)?;
+            let g = scratch.div(dt, span)?;
+
+            if has_diff_dep(tape, x_src) {
+                let dx = scratch.reduce_to_ty(g, tape.arena.ty(x_src))?;
+                pullback_sym(tape, x_src, dx, None, scratch, contribs)?;
+            }
+            if has_diff_dep(tape, e0_src) {
+                let tm1 = scratch.sub(t, o)?;
+                let ge0 = scratch.mul(g, tm1)?;
+                let de0 = scratch.reduce_to_ty(ge0, tape.arena.ty(e0_src))?;
+                pullback_sym(tape, e0_src, de0, None, scratch, contribs)?;
+            }
+            if has_diff_dep(tape, e1_src) {
+                let gt = scratch.mul(g, t)?;
+                let ngt = scratch.neg(gt)?;
+                let de1 = scratch.reduce_to_ty(ngt, tape.arena.ty(e1_src))?;
+                pullback_sym(tape, e1_src, de1, None, scratch, contribs)?;
+            }
+            Ok(())
+        }
+        ("dot", 2) => {
+            let (a_src, b_src) = (arg_ids[0], arg_ids[1]);
+            if has_diff_dep(tape, a_src) {
+                let b_c = copy_sym_to(&tape.arena, b_src, scratch)?;
+                let da = scratch.mul(b_c, adj)?;
+                pullback_sym(tape, a_src, da, None, scratch, contribs)?;
+            }
+            if has_diff_dep(tape, b_src) {
+                let a_c = copy_sym_to(&tape.arena, a_src, scratch)?;
+                let db = scratch.mul(a_c, adj)?;
+                pullback_sym(tape, b_src, db, None, scratch, contribs)?;
+            }
+            Ok(())
+        }
+        ("length", 1) => {
+            let v_src = arg_ids[0];
+            let v_c = copy_sym_to(&tape.arena, v_src, scratch)?;
+            let len_p = match top_primal {
+                Some(tp) => tp,
+                None => scratch.call("length", &[v_c], IrTy::F32)?,
+            };
+            let eps = scratch.lit_f32(1e-12)?;
+            let safe_len = scratch.call("max", &[len_p, eps], IrTy::F32)?;
+            let scale = scratch.div(adj, safe_len)?;
+            let dv = scratch.mul(v_c, scale)?;
+            pullback_sym(tape, v_src, dv, None, scratch, contribs)
+        }
+        ("distance", 2) => {
+            let (a_src, b_src) = (arg_ids[0], arg_ids[1]);
+            let a_c = copy_sym_to(&tape.arena, a_src, scratch)?;
+            let b_c = copy_sym_to(&tape.arena, b_src, scratch)?;
+            let diff = scratch.sub(a_c, b_c)?;
+            let dist_p = match top_primal {
+                Some(tp) => tp,
+                None => scratch.call("length", &[diff], IrTy::F32)?,
+            };
+            let eps = scratch.lit_f32(1e-12)?;
+            let safe_len = scratch.call("max", &[dist_p, eps], IrTy::F32)?;
+            let scale = scratch.div(adj, safe_len)?;
+            let g = scratch.mul(diff, scale)?;
+            if has_diff_dep(tape, a_src) {
+                pullback_sym(tape, a_src, g, None, scratch, contribs)?;
+            }
+            if has_diff_dep(tape, b_src) {
+                let ng = scratch.neg(g)?;
+                pullback_sym(tape, b_src, ng, None, scratch, contribs)?;
+            }
+            Ok(())
+        }
+        ("normalize", 1) => {
+            let v_src = arg_ids[0];
+            let v_c = copy_sym_to(&tape.arena, v_src, scratch)?;
+            let v_hat = match top_primal {
+                Some(tp) => tp,
+                None => scratch.call("normalize", &[v_c], ret_ty)?,
+            };
+            let raw_len = scratch.call("length", &[v_c], IrTy::F32)?;
+            let eps = scratch.lit_f32(1e-12)?;
+            let safe_len = scratch.call("max", &[raw_len, eps], IrTy::F32)?;
+            let proj = scratch.call("dot", &[v_hat, adj], IrTy::F32)?;
+            let proj_vec = scratch.mul(v_hat, proj)?;
+            let perp = scratch.sub(adj, proj_vec)?;
+            let dv = scratch.div(perp, safe_len)?;
+            pullback_sym(tape, v_src, dv, None, scratch, contribs)
+        }
+        ("cross", 2) => {
+            let (a_src, b_src) = (arg_ids[0], arg_ids[1]);
+            if has_diff_dep(tape, a_src) {
+                let b_c = copy_sym_to(&tape.arena, b_src, scratch)?;
+                let da = scratch.call("cross", &[b_c, adj], IrTy::Vec3)?;
+                pullback_sym(tape, a_src, da, None, scratch, contribs)?;
+            }
+            if has_diff_dep(tape, b_src) {
+                let a_c = copy_sym_to(&tape.arena, a_src, scratch)?;
+                let db = scratch.call("cross", &[adj, a_c], IrTy::Vec3)?;
+                pullback_sym(tape, b_src, db, None, scratch, contribs)?;
+            }
+            Ok(())
+        }
+        ("reflect", 2) => {
+            let (i_src, n_src) = (arg_ids[0], arg_ids[1]);
+            let n_c = copy_sym_to(&tape.arena, n_src, scratch)?;
+            let yn = scratch.call("dot", &[adj, n_c], IrTy::F32)?;
+            let two = scratch.lit_f32(2.0)?;
+            if has_diff_dep(tape, i_src) {
+                let two_yn = scratch.mul(two, yn)?;
+                let scaled_n = scratch.mul(n_c, two_yn)?;
+                let di = scratch.sub(adj, scaled_n)?;
+                pullback_sym(tape, i_src, di, None, scratch, contribs)?;
+            }
+            if has_diff_dep(tape, n_src) {
+                let i_c = copy_sym_to(&tape.arena, i_src, scratch)?;
+                let ni = scratch.call("dot", &[n_c, i_c], IrTy::F32)?;
+                let t1 = scratch.mul(i_c, yn)?;
+                let t2 = scratch.mul(adj, ni)?;
+                let sum = scratch.add(t1, t2)?;
+                let neg_two = scratch.lit_f32(-2.0)?;
+                let dn = scratch.mul(neg_two, sum)?;
+                pullback_sym(tape, n_src, dn, None, scratch, contribs)?;
+            }
+            Ok(())
+        }
+        ("fract" | "frac", 1) => pullback_sym(tape, arg_ids[0], adj, None, scratch, contribs),
+        ("floor" | "ceil" | "round" | "trunc" | "sign" | "step", _) => Ok(()),
+        _ => Err(DiffError::unsupported_call(name)),
+    }
+}
+
+// ----------------------------------------------------------------------------
+// MSL & WGSL Reverse-Mode AD Emission (`emit_msl_bwd_diff`, `emit_wgsl_bwd_diff`)
+// ----------------------------------------------------------------------------
+
+/// Emits a **Metal Shading Language (MSL 3.2)** reverse-mode AD function (`bwd_<name>` +
+/// `struct BwdGrad_<name>`) using [`AccumMode::LocalStruct`].
+pub fn emit_msl_bwd_diff(func: &IrFn<'_>, out: &mut dyn Write) -> Result<(), DiffError> {
+    emit_bwd_diff_inner(DiffLang::Msl, func, AccumMode::LocalStruct, out)
+}
+
+/// Emits a **WGSL** reverse-mode AD function (`fn bwd_<name>` + `struct BwdGrad_<name>`) using
+/// [`AccumMode::LocalStruct`].
+pub fn emit_wgsl_bwd_diff(func: &IrFn<'_>, out: &mut dyn Write) -> Result<(), DiffError> {
+    emit_bwd_diff_inner(DiffLang::Wgsl, func, AccumMode::LocalStruct, out)
+}
+
+/// Emits a **Metal Shading Language (MSL 3.2)** reverse-mode AD function with explicit [`AccumMode`].
+pub fn emit_msl_bwd_diff_with(
+    func: &IrFn<'_>,
+    mode: AccumMode,
+    out: &mut dyn Write,
+) -> Result<(), DiffError> {
+    emit_bwd_diff_inner(DiffLang::Msl, func, mode, out)
+}
+
+/// Emits a **WGSL** reverse-mode AD function with explicit [`AccumMode`].
+pub fn emit_wgsl_bwd_diff_with(
+    func: &IrFn<'_>,
+    mode: AccumMode,
+    out: &mut dyn Write,
+) -> Result<(), DiffError> {
+    emit_bwd_diff_inner(DiffLang::Wgsl, func, mode, out)
+}
+
+fn write_zero_lit(lang: DiffLang, out: &mut dyn Write, ty: IrTy) -> fmt::Result {
+    match (lang, ty) {
+        (DiffLang::Msl, IrTy::F32) => out.write_str("0.0f"),
+        (DiffLang::Wgsl, IrTy::F32) => out.write_str("0.0"),
+        (DiffLang::Msl, IrTy::Vec2) => out.write_str("float2(0.0f)"),
+        (DiffLang::Wgsl, IrTy::Vec2) => out.write_str("vec2<f32>(0.0)"),
+        (DiffLang::Msl, IrTy::Vec3) => out.write_str("float3(0.0f)"),
+        (DiffLang::Wgsl, IrTy::Vec3) => out.write_str("vec3<f32>(0.0)"),
+        (DiffLang::Msl, IrTy::Vec4) => out.write_str("float4(0.0f)"),
+        (DiffLang::Wgsl, IrTy::Vec4) => out.write_str("vec4<f32>(0.0)"),
+        (_, IrTy::Bool) => out.write_str("false"),
+        (_, IrTy::U32) => out.write_str("0u"),
+        (DiffLang::Msl, IrTy::I32) => out.write_str("0"),
+        (DiffLang::Wgsl, IrTy::I32) => out.write_str("0i"),
+        (DiffLang::Msl, _) => out.write_str("0.0f"),
+        (DiffLang::Wgsl, _) => out.write_str("0.0"),
+    }
+}
+
+fn write_slot_primal_name(tape: &PrimalTape<'_>, slot: u16, out: &mut dyn Write) -> fmt::Result {
+    match tape.slots[slot as usize].param_name {
+        Some(name) => out.write_str(name),
+        None => write!(out, "_t{slot}"),
+    }
+}
+
+fn write_slot_adj_name(tape: &PrimalTape<'_>, slot: u16, out: &mut dyn Write) -> fmt::Result {
+    match tape.slots[slot as usize].param_name {
+        Some(name) => write!(out, "d_{name}"),
+        None => write!(out, "d__t{slot}"),
+    }
+}
+
+fn emit_bwd_diff_inner(
+    lang: DiffLang,
+    func: &IrFn<'_>,
+    mode: AccumMode,
+    out: &mut dyn Write,
+) -> Result<(), DiffError> {
+    let tape = PrimalTape::record(func)?;
+    let active = compute_active_adjoints(&tape);
+    let ret_slot = tape.ret_slot.ok_or(DiffError::NonDifferentiableReturn)?;
+
+    // 1. Emit result struct (`LocalStruct`) or WGSL CAS atomic-add helper (`AtomicBuffer`).
+    match (lang, mode) {
+        (DiffLang::Msl, AccumMode::LocalStruct) => {
+            writeln!(out, "struct BwdGrad_{} {{", tape.fn_name)?;
+            for p in &tape.params[..tape.param_len] {
+                if p.diff {
+                    write_indent(out, 1)?;
+                    write_ty(lang, out, p.ty)?;
+                    writeln!(out, " d_{};", p.name)?;
+                }
+            }
+            writeln!(out, "}};")?;
+            writeln!(out)?;
+        }
+        (DiffLang::Wgsl, AccumMode::LocalStruct) => {
+            writeln!(out, "struct BwdGrad_{} {{", tape.fn_name)?;
+            for p in &tape.params[..tape.param_len] {
+                if p.diff {
+                    write_indent(out, 1)?;
+                    write!(out, "d_{}: ", p.name)?;
+                    write_ty(lang, out, p.ty)?;
+                    writeln!(out, ",")?;
+                }
+            }
+            writeln!(out, "}}")?;
+            writeln!(out)?;
+        }
+        (DiffLang::Msl, AccumMode::AtomicBuffer) => {}
+        (DiffLang::Wgsl, AccumMode::AtomicBuffer) => {
+            writeln!(
+                out,
+                "fn _bwd_{}_atomic_add_f32(slot: ptr<storage, atomic<u32>, read_write>, delta: f32) {{",
+                tape.fn_name
+            )?;
+            writeln!(out, "    if (delta == 0.0) {{ return; }}")?;
+            writeln!(out, "    var expected: u32 = atomicLoad(slot);")?;
+            writeln!(out, "    loop {{")?;
+            writeln!(out, "        let next: u32 = bitcast<u32>(bitcast<f32>(expected) + delta);")?;
+            writeln!(out, "        let res = atomicCompareExchangeWeak(slot, expected, next);")?;
+            writeln!(out, "        if (res.exchanged) {{ break; }}")?;
+            writeln!(out, "        expected = res.old_value;")?;
+            writeln!(out, "    }}")?;
+            writeln!(out, "}}")?;
+            writeln!(out)?;
+        }
+    }
+
+    // 2. Emit function signature.
+    match (lang, mode) {
+        (DiffLang::Msl, AccumMode::LocalStruct) => {
+            write!(out, "BwdGrad_{} bwd_{}(", tape.fn_name, tape.fn_name)?;
+            for p in &tape.params[..tape.param_len] {
+                write_ty(lang, out, p.ty)?;
+                write!(out, " {}, ", p.name)?;
+            }
+            write_ty(lang, out, tape.ret_ty)?;
+            writeln!(out, " d_out) {{")?;
+        }
+        (DiffLang::Msl, AccumMode::AtomicBuffer) => {
+            write!(out, "void bwd_{}_atomic(", tape.fn_name)?;
+            for p in &tape.params[..tape.param_len] {
+                write_ty(lang, out, p.ty)?;
+                write!(out, " {}, ", p.name)?;
+            }
+            write_ty(lang, out, tape.ret_ty)?;
+            writeln!(
+                out,
+                " d_out, device atomic<float>* grad_buf, uint base_offset) {{"
+            )?;
+        }
+        (DiffLang::Wgsl, AccumMode::LocalStruct) => {
+            write!(out, "fn bwd_{}(", tape.fn_name)?;
+            for p in &tape.params[..tape.param_len] {
+                write!(out, "{}: ", p.name)?;
+                write_ty(lang, out, p.ty)?;
+                out.write_str(", ")?;
+            }
+            out.write_str("d_out: ")?;
+            write_ty(lang, out, tape.ret_ty)?;
+            writeln!(out, ") -> BwdGrad_{} {{", tape.fn_name)?;
+        }
+        (DiffLang::Wgsl, AccumMode::AtomicBuffer) => {
+            write!(out, "fn bwd_{}_atomic(", tape.fn_name)?;
+            for p in &tape.params[..tape.param_len] {
+                write!(out, "{}: ", p.name)?;
+                write_ty(lang, out, p.ty)?;
+                out.write_str(", ")?;
+            }
+            out.write_str("d_out: ")?;
+            write_ty(lang, out, tape.ret_ty)?;
+            writeln!(
+                out,
+                ", grad_buf: ptr<storage, array<atomic<u32>>, read_write>, base_offset: u32) {{"
+            )?;
+        }
+    }
+
+    // 3. Hoist branch-local primal tape slots and nested branch predicates so they remain in scope
+    //    during the reverse pass.
+    for slot_idx in 0..tape.slot_len {
+        let info = tape.slots[slot_idx];
+        if info.param_name.is_none() && info.hoisted {
+            write_indent(out, 1)?;
+            match lang {
+                DiffLang::Msl => {
+                    write_ty(lang, out, info.ty)?;
+                    write!(out, " _t{slot_idx} = ")?;
+                }
+                DiffLang::Wgsl => {
+                    write!(out, "var _t{slot_idx}: ")?;
+                    write_ty(lang, out, info.ty)?;
+                    out.write_str(" = ")?;
+                }
+            }
+            write_zero_lit(lang, out, info.ty)?;
+            writeln!(out, ";")?;
+        }
+    }
+    emit_hoisted_cond_decls(lang, &tape, tape.root_block, out)?;
+
+    // 4. Emit forward primal pass.
+    emit_tape_forward_block(lang, &tape, tape.root_block, 1, out)?;
+
+    // 5. Declare adjoint variables (all differentiable params + active intermediate tape slots).
+    for p in &tape.params[..tape.param_len] {
+        if !p.diff {
+            continue;
+        }
+        write_indent(out, 1)?;
+        match lang {
+            DiffLang::Msl => {
+                write_ty(lang, out, p.ty)?;
+                write!(out, " d_{} = ", p.name)?;
+            }
+            DiffLang::Wgsl => {
+                write!(out, "var d_{}: ", p.name)?;
+                write_ty(lang, out, p.ty)?;
+                out.write_str(" = ")?;
+            }
+        }
+        if p.slot == ret_slot {
+            out.write_str("d_out")?;
+        } else {
+            write_zero_lit(lang, out, p.ty)?;
+        }
+        writeln!(out, ";")?;
+    }
+    for slot_idx in 0..tape.slot_len {
+        let info = tape.slots[slot_idx];
+        if info.param_name.is_some() || !active[slot_idx] || !is_diff_ty(info.ty) {
+            continue;
+        }
+        write_indent(out, 1)?;
+        match lang {
+            DiffLang::Msl => {
+                write_ty(lang, out, info.ty)?;
+                write!(out, " d__t{slot_idx} = ")?;
+            }
+            DiffLang::Wgsl => {
+                write!(out, "var d__t{slot_idx}: ")?;
+                write_ty(lang, out, info.ty)?;
+                out.write_str(" = ")?;
+            }
+        }
+        if slot_idx as u16 == ret_slot {
+            out.write_str("d_out")?;
+        } else {
+            write_zero_lit(lang, out, info.ty)?;
+        }
+        writeln!(out, ";")?;
+    }
+
+    // 6. Emit backward reverse-mode pullback pass.
+    let mut scratch = DiffArena::new();
+    let mut contribs = PullbackContribs::new();
+    emit_tape_backward_block(
+        lang,
+        &tape,
+        tape.root_block,
+        &active,
+        &mut scratch,
+        &mut contribs,
+        1,
+        out,
+    )?;
+
+    // 7. Emit gradient return (`LocalStruct`) or associative atomic flush (`AtomicBuffer`).
+    match (lang, mode) {
+        (DiffLang::Msl, AccumMode::LocalStruct) => {
+            write_indent(out, 1)?;
+            writeln!(out, "BwdGrad_{} _grads;", tape.fn_name)?;
+            for p in &tape.params[..tape.param_len] {
+                if p.diff {
+                    write_indent(out, 1)?;
+                    writeln!(out, "_grads.d_{} = d_{};", p.name, p.name)?;
+                }
+            }
+            write_indent(out, 1)?;
+            writeln!(out, "return _grads;")?;
+        }
+        (DiffLang::Wgsl, AccumMode::LocalStruct) => {
+            write_indent(out, 1)?;
+            write!(out, "return BwdGrad_{}(", tape.fn_name)?;
+            let mut first = true;
+            for p in &tape.params[..tape.param_len] {
+                if p.diff {
+                    if !first {
+                        out.write_str(", ")?;
+                    }
+                    first = false;
+                    write!(out, "d_{}", p.name)?;
+                }
+            }
+            writeln!(out, ");")?;
+        }
+        (DiffLang::Msl, AccumMode::AtomicBuffer) => {
+            let mut offset = 0u32;
+            for p in &tape.params[..tape.param_len] {
+                if !p.diff {
+                    continue;
+                }
+                match vec_len(p.ty) {
+                    None => {
+                        write_indent(out, 1)?;
+                        writeln!(
+                            out,
+                            "atomic_fetch_add_explicit(&grad_buf[base_offset + {offset}u], d_{}, memory_order_relaxed);",
+                            p.name
+                        )?;
+                        offset += 1;
+                    }
+                    Some(n) => {
+                        for c in 0..n {
+                            write_indent(out, 1)?;
+                            writeln!(
+                                out,
+                                "atomic_fetch_add_explicit(&grad_buf[base_offset + {offset}u], d_{}.{}, memory_order_relaxed);",
+                                p.name,
+                                comp_name(c)
+                            )?;
+                            offset += 1;
+                        }
+                    }
+                }
+            }
+        }
+        (DiffLang::Wgsl, AccumMode::AtomicBuffer) => {
+            let mut offset = 0u32;
+            for p in &tape.params[..tape.param_len] {
+                if !p.diff {
+                    continue;
+                }
+                match vec_len(p.ty) {
+                    None => {
+                        write_indent(out, 1)?;
+                        writeln!(
+                            out,
+                            "_bwd_{}_atomic_add_f32(&(*grad_buf)[base_offset + {offset}u], d_{});",
+                            tape.fn_name, p.name
+                        )?;
+                        offset += 1;
+                    }
+                    Some(n) => {
+                        for c in 0..n {
+                            write_indent(out, 1)?;
+                            writeln!(
+                                out,
+                                "_bwd_{}_atomic_add_f32(&(*grad_buf)[base_offset + {offset}u], d_{}.{});",
+                                tape.fn_name,
+                                p.name,
+                                comp_name(c)
+                            )?;
+                            offset += 1;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    writeln!(out, "}}")?;
+    Ok(())
+}
+
+fn emit_hoisted_cond_decls(
+    lang: DiffLang,
+    tape: &PrimalTape<'_>,
+    block: TapeBlock,
+    out: &mut dyn Write,
+) -> fmt::Result {
+    let mut cur = block.head;
+    while cur != TAPE_NONE {
+        if let TapeStmt::Branch { cond_id, cond_hoisted, then_block, else_block, .. } =
+            tape.stmts[cur as usize]
+        {
+            if cond_hoisted {
+                write_indent(out, 1)?;
+                match lang {
+                    DiffLang::Msl => writeln!(out, "bool _c{cond_id} = false;")?,
+                    DiffLang::Wgsl => writeln!(out, "var _c{cond_id}: bool = false;")?,
+                }
+            }
+            emit_hoisted_cond_decls(lang, tape, then_block, out)?;
+            emit_hoisted_cond_decls(lang, tape, else_block, out)?;
+        }
+        cur = tape.next[cur as usize];
+    }
+    Ok(())
+}
+
+fn emit_tape_forward_block(
+    lang: DiffLang,
+    tape: &PrimalTape<'_>,
+    block: TapeBlock,
+    depth: usize,
+    out: &mut dyn Write,
+) -> fmt::Result {
+    let mut cur = block.head;
+    while cur != TAPE_NONE {
+        match tape.stmts[cur as usize] {
+            TapeStmt::Bind { dst, expr } => {
+                let info = tape.slots[dst as usize];
+                write_indent(out, depth)?;
+                if info.hoisted {
+                    write!(out, "_t{dst} = ")?;
+                } else {
+                    match lang {
+                        DiffLang::Msl => {
+                            out.write_str("const ")?;
+                            write_ty(lang, out, info.ty)?;
+                            write!(out, " _t{dst} = ")?;
+                        }
+                        DiffLang::Wgsl => {
+                            write!(out, "let _t{dst}: ")?;
+                            write_ty(lang, out, info.ty)?;
+                            out.write_str(" = ")?;
+                        }
+                    }
+                }
+                tape.arena.emit_expr(lang, expr, out)?;
+                writeln!(out, ";")?;
+            }
+            TapeStmt::Branch {
+                cond_id,
+                cond_expr,
+                cond_hoisted,
+                then_block,
+                else_block,
+                phi_start,
+                phi_len,
+            } => {
+                write_indent(out, depth)?;
+                if cond_hoisted {
+                    write!(out, "_c{cond_id} = ")?;
+                } else {
+                    match lang {
+                        DiffLang::Msl => write!(out, "const bool _c{cond_id} = ")?,
+                        DiffLang::Wgsl => write!(out, "let _c{cond_id}: bool = ")?,
+                    }
+                }
+                tape.arena.emit_expr(lang, cond_expr, out)?;
+                writeln!(out, ";")?;
+
+                let p_start = phi_start as usize;
+                let p_end = p_start + phi_len as usize;
+                let has_else = else_block.head != TAPE_NONE || phi_len > 0;
+
+                write_indent(out, depth)?;
+                writeln!(out, "if (_c{cond_id}) {{")?;
+                emit_tape_forward_block(lang, tape, then_block, depth + 1, out)?;
+                for phi in &tape.phis[p_start..p_end] {
+                    write_indent(out, depth + 1)?;
+                    write!(out, "_t{} = ", phi.phi_slot)?;
+                    write_slot_primal_name(tape, phi.then_slot, out)?;
+                    writeln!(out, ";")?;
+                }
+                write_indent(out, depth)?;
+                if has_else {
+                    writeln!(out, "}} else {{")?;
+                    emit_tape_forward_block(lang, tape, else_block, depth + 1, out)?;
+                    for phi in &tape.phis[p_start..p_end] {
+                        write_indent(out, depth + 1)?;
+                        write!(out, "_t{} = ", phi.phi_slot)?;
+                        write_slot_primal_name(tape, phi.else_slot, out)?;
+                        writeln!(out, ";")?;
+                    }
+                    write_indent(out, depth)?;
+                }
+                writeln!(out, "}}")?;
+            }
+        }
+        cur = tape.next[cur as usize];
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_tape_backward_block<'a>(
+    lang: DiffLang,
+    tape: &PrimalTape<'a>,
+    block: TapeBlock,
+    active: &[bool; MAX_TAPE_SLOTS],
+    scratch: &mut DiffArena<'a>,
+    contribs: &mut PullbackContribs,
+    depth: usize,
+    out: &mut dyn Write,
+) -> Result<(), DiffError> {
+    let mut cur = block.tail;
+    while cur != TAPE_NONE {
+        match tape.stmts[cur as usize] {
+            TapeStmt::Bind { dst, expr } => {
+                if active[dst as usize] && is_diff_ty(tape.slots[dst as usize].ty) {
+                    pullback_bind(tape, dst, expr, scratch, contribs)?;
+                    for entry in contribs.slice() {
+                        if let Some(full_id) = entry.full
+                            && !scratch.is_zero(full_id)
+                        {
+                            write_indent(out, depth)?;
+                            write_slot_adj_name(tape, entry.slot, out)?;
+                            out.write_str(" += ")?;
+                            scratch.emit_expr(lang, full_id, out)?;
+                            writeln!(out, ";")?;
+                        }
+                        for (c, opt_id) in entry.comps.iter().enumerate() {
+                            if let Some(cid) = *opt_id
+                                && !scratch.is_zero(cid)
+                            {
+                                write_indent(out, depth)?;
+                                write_slot_adj_name(tape, entry.slot, out)?;
+                                write!(out, ".{} += ", comp_name(c as u8))?;
+                                scratch.emit_expr(lang, cid, out)?;
+                                writeln!(out, ";")?;
+                            }
+                        }
+                    }
+                }
+            }
+            TapeStmt::Branch {
+                cond_id,
+                then_block,
+                else_block,
+                phi_start,
+                phi_len,
+                ..
+            } => {
+                let p_start = phi_start as usize;
+                let p_end = p_start + phi_len as usize;
+                let has_else = else_block.head != TAPE_NONE || phi_len > 0;
+
+                write_indent(out, depth)?;
+                writeln!(out, "if (_c{cond_id}) {{")?;
+                for phi in tape.phis[p_start..p_end].iter().rev() {
+                    if active[phi.phi_slot as usize]
+                        && is_diff_ty(tape.slots[phi.phi_slot as usize].ty)
+                    {
+                        write_indent(out, depth + 1)?;
+                        write_slot_adj_name(tape, phi.then_slot, out)?;
+                        out.write_str(" += ")?;
+                        write_slot_adj_name(tape, phi.phi_slot, out)?;
+                        writeln!(out, ";")?;
+                    }
+                }
+                emit_tape_backward_block(
+                    lang,
+                    tape,
+                    then_block,
+                    active,
+                    scratch,
+                    contribs,
+                    depth + 1,
+                    out,
+                )?;
+                write_indent(out, depth)?;
+                if has_else {
+                    writeln!(out, "}} else {{")?;
+                    for phi in tape.phis[p_start..p_end].iter().rev() {
+                        if active[phi.phi_slot as usize]
+                            && is_diff_ty(tape.slots[phi.phi_slot as usize].ty)
+                        {
+                            write_indent(out, depth + 1)?;
+                            write_slot_adj_name(tape, phi.else_slot, out)?;
+                            out.write_str(" += ")?;
+                            write_slot_adj_name(tape, phi.phi_slot, out)?;
+                            writeln!(out, ";")?;
+                        }
+                    }
+                    emit_tape_backward_block(
+                        lang,
+                        tape,
+                        else_block,
+                        active,
+                        scratch,
+                        contribs,
+                        depth + 1,
+                        out,
+                    )?;
+                    write_indent(out, depth)?;
+                }
+                writeln!(out, "}}")?;
+            }
+        }
+        cur = tape.prev[cur as usize];
+    }
+    Ok(())
+}
+
+// ----------------------------------------------------------------------------
+// #![no_std] CPU Reverse-Mode Evaluator (`eval_bwd_diff_fn`)
+// ----------------------------------------------------------------------------
+
+/// Evaluates reverse-mode automatic differentiation of `func` on CPU (`#![no_std]`) at `bindings`
+/// with upstream cotangent `d_out`, executing the exact same [`PrimalTape`] and VJP pullbacks
+/// emitted by [`emit_msl_bwd_diff`] and [`emit_wgsl_bwd_diff`].
+pub fn eval_bwd_diff_fn<'a>(
+    func: &IrFn<'a>,
+    bindings: &[(&str, EvalVal)],
+    d_out: EvalVal,
+) -> Result<BwdGrads<'a>, DiffError> {
+    let tape = PrimalTape::record(func)?;
+    if !eval_val_matches_ty(d_out, tape.ret_ty) {
+        return Err(DiffError::NonDifferentiableReturn);
+    }
+    let ret_slot = tape.ret_slot.ok_or(DiffError::NonDifferentiableReturn)?;
+
+    let mut slot_vals = [EvalVal::F32(0.0); MAX_TAPE_SLOTS];
+    let mut adj_vals = [EvalVal::F32(0.0); MAX_TAPE_SLOTS];
+    for i in 0..tape.slot_len {
+        let z = EvalVal::zero_of(tape.slots[i].ty);
+        slot_vals[i] = z;
+        adj_vals[i] = z;
+    }
+
+    for p in &tape.params[..tape.param_len] {
+        let val = bindings
+            .iter()
+            .rev()
+            .find(|(k, _)| *k == p.name)
+            .map(|(_, v)| *v)
+            .ok_or(DiffError::UnknownParam)?;
+        slot_vals[p.slot as usize] = val;
+    }
+
+    // 1. Forward pass: evaluate primal tape & record branch choices.
+    let mut cond_vals = [false; MAX_TAPE_CONDS];
+    eval_tape_forward_block(&tape, tape.root_block, &mut slot_vals, &mut cond_vals)?;
+
+    // 2. Backward pass: seed return cotangent & walk tape in reverse with `Accum::accum`.
+    let mut adj_active = [false; MAX_TAPE_SLOTS];
+    adj_vals[ret_slot as usize] = d_out;
+    adj_active[ret_slot as usize] = true;
+
+    let mut scratch = DiffArena::new();
+    let mut contribs = PullbackContribs::new();
+    eval_tape_backward_block(
+        &tape,
+        tape.root_block,
+        &slot_vals,
+        &cond_vals,
+        &mut adj_vals,
+        &mut adj_active,
+        &mut scratch,
+        &mut contribs,
+    )?;
+
+    // 3. Collect all differentiable parameter gradients into `BwdGrads`.
+    let mut grads = BwdGrads::new();
+    for p in &tape.params[..tape.param_len] {
+        if p.diff {
+            grads.push(p.name, adj_vals[p.slot as usize])?;
+        }
+    }
+    Ok(grads)
+}
+
+fn eval_tape_forward_block(
+    tape: &PrimalTape<'_>,
+    block: TapeBlock,
+    slot_vals: &mut [EvalVal; MAX_TAPE_SLOTS],
+    cond_vals: &mut [bool; MAX_TAPE_CONDS],
+) -> Result<(), DiffError> {
+    let empty_adj = [EvalVal::F32(0.0); 1];
+    let mut cur = block.head;
+    while cur != TAPE_NONE {
+        match tape.stmts[cur as usize] {
+            TapeStmt::Bind { dst, expr } => {
+                slot_vals[dst as usize] =
+                    tape.arena.eval_with_tape(expr, tape, slot_vals, &empty_adj)?;
+            }
+            TapeStmt::Branch {
+                cond_id,
+                cond_expr,
+                then_block,
+                else_block,
+                phi_start,
+                phi_len,
+                ..
+            } => {
+                let c_val = tape.arena.eval_with_tape(cond_expr, tape, slot_vals, &empty_adj)?;
+                let taken = matches!(c_val, EvalVal::Bool(true));
+                cond_vals[cond_id as usize] = taken;
+                let p_start = phi_start as usize;
+                let p_end = p_start + phi_len as usize;
+                if taken {
+                    eval_tape_forward_block(tape, then_block, slot_vals, cond_vals)?;
+                    for phi in &tape.phis[p_start..p_end] {
+                        slot_vals[phi.phi_slot as usize] = slot_vals[phi.then_slot as usize];
+                    }
+                } else {
+                    eval_tape_forward_block(tape, else_block, slot_vals, cond_vals)?;
+                    for phi in &tape.phis[p_start..p_end] {
+                        slot_vals[phi.phi_slot as usize] = slot_vals[phi.else_slot as usize];
+                    }
+                }
+            }
+        }
+        cur = tape.next[cur as usize];
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn eval_tape_backward_block<'a>(
+    tape: &PrimalTape<'a>,
+    block: TapeBlock,
+    slot_vals: &[EvalVal; MAX_TAPE_SLOTS],
+    cond_vals: &[bool; MAX_TAPE_CONDS],
+    adj_vals: &mut [EvalVal; MAX_TAPE_SLOTS],
+    adj_active: &mut [bool; MAX_TAPE_SLOTS],
+    scratch: &mut DiffArena<'a>,
+    contribs: &mut PullbackContribs,
+) -> Result<(), DiffError> {
+    let mut cur = block.tail;
+    while cur != TAPE_NONE {
+        match tape.stmts[cur as usize] {
+            TapeStmt::Bind { dst, expr } => {
+                if adj_active[dst as usize] && is_diff_ty(tape.slots[dst as usize].ty) {
+                    pullback_bind(tape, dst, expr, scratch, contribs)?;
+                    for entry in contribs.slice() {
+                        if let Some(full_id) = entry.full
+                            && !scratch.is_zero(full_id)
+                        {
+                            let delta = scratch.eval_with_tape(full_id, tape, slot_vals, adj_vals)?;
+                            accum_eval_val(&mut adj_vals[entry.slot as usize], delta)?;
+                            adj_active[entry.slot as usize] = true;
+                        }
+                        for (c, opt_id) in entry.comps.iter().enumerate() {
+                            if let Some(cid) = *opt_id
+                                && !scratch.is_zero(cid)
+                            {
+                                let delta = scratch
+                                    .eval_with_tape(cid, tape, slot_vals, adj_vals)?
+                                    .as_f32()
+                                    .ok_or(DiffError::UnsupportedExpr("non-scalar comp delta"))?;
+                                accum_eval_comp(&mut adj_vals[entry.slot as usize], c as u8, delta)?;
+                                adj_active[entry.slot as usize] = true;
+                            }
+                        }
+                    }
+                }
+            }
+            TapeStmt::Branch {
+                cond_id,
+                then_block,
+                else_block,
+                phi_start,
+                phi_len,
+                ..
+            } => {
+                let p_start = phi_start as usize;
+                let p_end = p_start + phi_len as usize;
+                if cond_vals[cond_id as usize] {
+                    for phi in tape.phis[p_start..p_end].iter().rev() {
+                        if adj_active[phi.phi_slot as usize]
+                            && is_diff_ty(tape.slots[phi.phi_slot as usize].ty)
+                        {
+                            let v = adj_vals[phi.phi_slot as usize];
+                            accum_eval_val(&mut adj_vals[phi.then_slot as usize], v)?;
+                            adj_active[phi.then_slot as usize] = true;
+                        }
+                    }
+                    eval_tape_backward_block(
+                        tape, then_block, slot_vals, cond_vals, adj_vals, adj_active, scratch,
+                        contribs,
+                    )?;
+                } else {
+                    for phi in tape.phis[p_start..p_end].iter().rev() {
+                        if adj_active[phi.phi_slot as usize]
+                            && is_diff_ty(tape.slots[phi.phi_slot as usize].ty)
+                        {
+                            let v = adj_vals[phi.phi_slot as usize];
+                            accum_eval_val(&mut adj_vals[phi.else_slot as usize], v)?;
+                            adj_active[phi.else_slot as usize] = true;
+                        }
+                    }
+                    eval_tape_backward_block(
+                        tape, else_block, slot_vals, cond_vals, adj_vals, adj_active, scratch,
+                        contribs,
+                    )?;
+                }
+            }
+        }
+        cur = tape.prev[cur as usize];
+    }
+    Ok(())
 }
 
 // ============================================================================
@@ -3452,5 +6451,619 @@ mod tests {
             - reflect(vec3(vv.x - h, vv.y, vv.z), normalize(nv)))
             / (2.0 * h);
         assert!(vec3_err(sym_r, fd_r) < 1e-3, "reflect deriv: {sym_r:?} vs {fd_r:?}");
+    }
+}
+
+#[cfg(test)]
+#[allow(dead_code)]
+mod bwd_tests {
+    use super::*;
+    use crate::prelude::*;
+
+    #[gpu::helper]
+    fn fresnel_schlick_bwd(cos_t: f32, f0: Vec3) -> Vec3 {
+        let m: f32 = (1.0 - cos_t).clamp(0.0, 1.0);
+        let m2: f32 = m * m;
+        let m5: f32 = m2 * m2 * m;
+        f0 + (Vec3::splat(1.0) - f0) * m5
+    }
+
+    #[gpu::helper]
+    fn ggx_ndf_geom_bwd(n: Vec3, v: Vec3, l: Vec3, rough: f32) -> f32 {
+        let h: Vec3 = normalize(v + l);
+        let ndh: f32 = dot(n, h).max(0.0);
+        let ndv: f32 = dot(n, v).max(0.001);
+        let ndl: f32 = dot(n, l).max(0.0);
+        let r: f32 = rough.max(0.045);
+        let a: f32 = r * r;
+        let a2: f32 = a * a;
+        let denom: f32 = ndh * ndh * (a2 - 1.0) + 1.0;
+        let d: f32 = a2 / (3.14159265 * denom * denom + 0.0001);
+        let k: f32 = (r + 1.0) * (r + 1.0) * 0.125;
+        let g: f32 = (ndv / (ndv * (1.0 - k) + k)) * (ndl / (ndl * (1.0 - k) + k));
+        d * g / (4.0 * ndv * ndl + 0.0001)
+    }
+
+    #[gpu::helper]
+    fn torus_sdf_bwd(p: Vec3, t: Vec2) -> f32 {
+        let q_x: f32 = length(vec2(p.x, p.z)) - t.x;
+        let q: Vec2 = vec2(q_x, p.y);
+        length(q) - t.y
+    }
+
+    #[allow(unused_assignments)]
+    #[gpu::helper]
+    fn piecewise_branch_bwd(x: f32) -> f32 {
+        let mut y: f32 = 0.0;
+        if x > 0.0 {
+            y = x * x + 1.0;
+        } else {
+            y = sin(x) - 2.0 * x;
+        }
+        y = y * x;
+        y
+    }
+
+    #[gpu::helper]
+    fn ssa_overwrite_chain(x: f32, y: f32) -> f32 {
+        let mut a: f32 = x + y;
+        let b: f32 = a * a;
+        a = a * 2.0 + 1.0;
+        if x > 0.5 {
+            a = a * a;
+        }
+        a * b
+    }
+
+    #[gpu::helper]
+    fn bounded_horner_loop(x: f32, c: f32) -> f32 {
+        let mut acc: f32 = x;
+        for i in 0u32..5u32 {
+            let w: f32 = to_f32(i + 1u32) * 0.25;
+            acc = acc * c + x * w;
+        }
+        acc
+    }
+
+    #[gpu::helper]
+    fn fanout_diamond(x: f32, y: f32) -> f32 {
+        let u: f32 = sin(x) + y * 0.7;
+        let a: f32 = u * u;
+        let b: f32 = exp(u * 0.5);
+        let c: f32 = u / (y + 2.0);
+        a + b + c
+    }
+
+    #[gpu::helper]
+    fn ops_kitchen_sink(a: Vec3, b: Vec3, x: f32, t: f32) -> f32 {
+        let c: Vec3 = cross(a, b);
+        let nr: Vec3 = normalize(c + a * 0.25);
+        let r: Vec3 = reflect(b, nr);
+        let m: Vec3 = mix(a, r, saturate(t));
+        let d0: f32 = dot(m, a) + distance(a, b);
+        let s0: f32 = smoothstep(0.1, 0.9, t);
+        let e0: f32 = fma(sin(x), cos(x), tan(x * 0.3));
+        let e1: f32 = exp(x * 0.2) + exp2(x * 0.15) + ln(x + 2.0) + log2(x + 3.0);
+        let e2: f32 = sqrt(x + 2.0) + rsqrt(x + 2.0) + pow(x + 1.5, 2.3) + abs(x - 0.8);
+        let e3: f32 = x.min(1.5).max(-0.5) + fract(x * 0.7) + step(0.2, x);
+        let pick: f32 = select(x > 0.0, e0 + e1, e2 - e3);
+        d0 + s0 * pick + e2 + e3
+    }
+
+    #[gpu::helper]
+    fn unbounded_while_fn(x: f32) -> f32 {
+        let mut acc: f32 = x;
+        while acc < 4.0 {
+            acc = acc + 1.0;
+        }
+        acc
+    }
+
+    #[gpu::helper]
+    fn dynamic_for_fn(x: f32, n: u32) -> f32 {
+        let mut acc: f32 = x;
+        for _i in 0u32..n {
+            acc = acc * 1.1 + x;
+        }
+        acc
+    }
+
+    #[gpu::helper]
+    fn over_limit_for_fn(x: f32) -> f32 {
+        let mut acc: f32 = x;
+        for _i in 0u32..40u32 {
+            acc = acc + x * 0.01;
+        }
+        acc
+    }
+
+    #[gpu::helper]
+    fn tape_overflow_fn(x: f32) -> f32 {
+        let mut acc: f32 = x;
+        for _i in 0u32..32u32 {
+            let a: f32 = acc * 1.01;
+            let b: f32 = a + 0.01;
+            let c: f32 = b * 0.99;
+            let d: f32 = c + x * 0.02;
+            acc = d;
+        }
+        acc
+    }
+
+    fn vec2_err(a: Vec2, b: Vec2) -> f32 {
+        math::abs(a.x - b.x).max(math::abs(a.y - b.y))
+    }
+
+    fn vec3_err(a: Vec3, b: Vec3) -> f32 {
+        math::abs(a.x - b.x)
+            .max(math::abs(a.y - b.y))
+            .max(math::abs(a.z - b.z))
+    }
+
+    #[test]
+    fn bwd_accum_trait_laws() {
+        let mut s = f32::zero();
+        s.accum(1.5);
+        s.accum(-0.25);
+        assert!((s - 1.25).abs() < 1e-6);
+
+        let mut v2 = Vec2::zero();
+        v2.accum(vec2(1.0, 2.0));
+        v2.accum(vec2(-0.5, 3.5));
+        assert!(vec2_err(v2, vec2(0.5, 5.5)) < 1e-6);
+
+        let mut v3 = Vec3::zero();
+        v3.accum(vec3(1.0, 2.0, 3.0));
+        v3.accum(vec3(4.0, -1.0, 0.5));
+        assert!(vec3_err(v3, vec3(5.0, 1.0, 3.5)) < 1e-6);
+
+        let mut v4 = Vec4::zero();
+        v4.accum(vec4(1.0, 2.0, 3.0, 4.0));
+        v4.accum(vec4(-1.0, 0.5, -0.5, 2.0));
+        assert!((v4.x - 0.0).abs() < 1e-6);
+        assert!((v4.y - 2.5).abs() < 1e-6);
+        assert!((v4.z - 2.5).abs() < 1e-6);
+        assert!((v4.w - 6.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn bwd_fresnel_and_ggx_match_forward_and_fd() {
+        // 1. Fresnel Schlick: vector output with arbitrary upstream cotangent `d_out`.
+        let cos_t = 0.42_f32;
+        let f0 = vec3(0.04, 0.24, 0.86);
+        let d_out = vec3(0.7, -0.4, 1.3);
+        let grads = eval_bwd_diff_fn(
+            &fresnel_schlick_bwd::IR,
+            &[("cos_t", EvalVal::F32(cos_t)), ("f0", EvalVal::Vec3(f0))],
+            EvalVal::Vec3(d_out),
+        )
+        .expect("bwd fresnel_schlick");
+        assert_eq!(grads.len(), 2);
+
+        let bwd_cos = grads.get("cos_t").unwrap().as_f32().unwrap();
+        let bwd_f0 = grads.get("f0").unwrap().as_vec3().unwrap();
+
+        let fwd_cos = eval_symbolic_grad_fn(
+            &fresnel_schlick_bwd::IR,
+            "cos_t",
+            &[("cos_t", EvalVal::F32(cos_t)), ("f0", EvalVal::Vec3(f0))],
+        )
+        .unwrap()
+        .as_vec3()
+        .unwrap();
+        let expected_cos = dot(d_out, fwd_cos);
+        assert!(
+            (bwd_cos - expected_cos).abs() < 1e-5,
+            "Fresnel bwd cos_t={bwd_cos} vs fwd dot={expected_cos}"
+        );
+
+        let h = 1e-3_f32;
+        let fd_cos = dot(
+            d_out,
+            (fresnel_schlick_bwd(cos_t + h, f0) - fresnel_schlick_bwd(cos_t - h, f0)) / (2.0 * h),
+        );
+        assert!((bwd_cos - fd_cos).abs() < 1e-3, "Fresnel bwd vs FD: {bwd_cos} vs {fd_cos}");
+
+        let fd_f0 = vec3(
+            dot(
+                d_out,
+                (fresnel_schlick_bwd(cos_t, vec3(f0.x + h, f0.y, f0.z))
+                    - fresnel_schlick_bwd(cos_t, vec3(f0.x - h, f0.y, f0.z)))
+                    / (2.0 * h),
+            ),
+            dot(
+                d_out,
+                (fresnel_schlick_bwd(cos_t, vec3(f0.x, f0.y + h, f0.z))
+                    - fresnel_schlick_bwd(cos_t, vec3(f0.x, f0.y - h, f0.z)))
+                    / (2.0 * h),
+            ),
+            dot(
+                d_out,
+                (fresnel_schlick_bwd(cos_t, vec3(f0.x, f0.y, f0.z + h))
+                    - fresnel_schlick_bwd(cos_t, vec3(f0.x, f0.y, f0.z - h)))
+                    / (2.0 * h),
+            ),
+        );
+        assert!(vec3_err(bwd_f0, fd_f0) < 1e-3, "Fresnel bwd f0={bwd_f0:?} vs FD={fd_f0:?}");
+
+        // 2. GGX NDF * Geometry: 4 parameters (10 scalars) in ONE reverse pass!
+        let n = normalize(vec3(0.1, 0.96, 0.25));
+        let v = normalize(vec3(0.32, 0.84, 0.43));
+        let l = normalize(vec3(-0.24, 0.91, 0.34));
+        let rough = 0.28_f32;
+        let ggx_grads = eval_bwd_diff_fn(
+            &ggx_ndf_geom_bwd::IR,
+            &[
+                ("n", EvalVal::Vec3(n)),
+                ("v", EvalVal::Vec3(v)),
+                ("l", EvalVal::Vec3(l)),
+                ("rough", EvalVal::F32(rough)),
+            ],
+            EvalVal::F32(1.0),
+        )
+        .expect("bwd ggx_ndf_geom");
+        assert_eq!(ggx_grads.len(), 4);
+
+        let mut acc_rough = 0.0_f32;
+        assert!(ggx_grads.accum_into_f32("rough", &mut acc_rough));
+        let fwd_rough = eval_symbolic_grad_fn(
+            &ggx_ndf_geom_bwd::IR,
+            "rough",
+            &[
+                ("n", EvalVal::Vec3(n)),
+                ("v", EvalVal::Vec3(v)),
+                ("l", EvalVal::Vec3(l)),
+                ("rough", EvalVal::F32(rough)),
+            ],
+        )
+        .unwrap()
+        .as_f32()
+        .unwrap();
+        assert!(
+            (acc_rough - fwd_rough).abs() < 1e-4,
+            "GGX rough bwd={acc_rough} vs fwd={fwd_rough}"
+        );
+
+        let bwd_v = ggx_grads.get("v").unwrap().as_vec3().unwrap();
+        let fwd_v = eval_symbolic_grad_fn(
+            &ggx_ndf_geom_bwd::IR,
+            "v",
+            &[
+                ("n", EvalVal::Vec3(n)),
+                ("v", EvalVal::Vec3(v)),
+                ("l", EvalVal::Vec3(l)),
+                ("rough", EvalVal::F32(rough)),
+            ],
+        )
+        .unwrap()
+        .as_vec3()
+        .unwrap();
+        assert!(vec3_err(bwd_v, fwd_v) < 1e-4, "GGX v bwd={bwd_v:?} vs fwd={fwd_v:?}");
+
+        let bwd_n = ggx_grads.get("n").unwrap().as_vec3().unwrap();
+        let fd_n = vec3(
+            (ggx_ndf_geom_bwd(vec3(n.x + h, n.y, n.z), v, l, rough)
+                - ggx_ndf_geom_bwd(vec3(n.x - h, n.y, n.z), v, l, rough))
+                / (2.0 * h),
+            (ggx_ndf_geom_bwd(vec3(n.x, n.y + h, n.z), v, l, rough)
+                - ggx_ndf_geom_bwd(vec3(n.x, n.y - h, n.z), v, l, rough))
+                / (2.0 * h),
+            (ggx_ndf_geom_bwd(vec3(n.x, n.y, n.z + h), v, l, rough)
+                - ggx_ndf_geom_bwd(vec3(n.x, n.y, n.z - h), v, l, rough))
+                / (2.0 * h),
+        );
+        assert!(vec3_err(bwd_n, fd_n) < 5e-3, "GGX n bwd={bwd_n:?} vs FD={fd_n:?}");
+    }
+
+    #[test]
+    fn bwd_sdf_and_all_expr_ops_match_forward_and_fd() {
+        // Torus SDF: both `d_p` (Vec3 surface normal) and `d_t` (Vec2 radii sensitivities).
+        let p = vec3(1.2, 0.35, 0.9);
+        let t = vec2(1.5, 0.45);
+        let sdf_grads = eval_bwd_diff_fn(
+            &torus_sdf_bwd::IR,
+            &[("p", EvalVal::Vec3(p)), ("t", EvalVal::Vec2(t))],
+            EvalVal::F32(1.0),
+        )
+        .expect("bwd torus_sdf");
+        let dp = sdf_grads.get("p").unwrap().as_vec3().unwrap();
+        let dt = sdf_grads.get("t").unwrap().as_vec2().unwrap();
+        let fwd_dp = eval_symbolic_grad_fn(
+            &torus_sdf_bwd::IR,
+            "p",
+            &[("p", EvalVal::Vec3(p)), ("t", EvalVal::Vec2(t))],
+        )
+        .unwrap()
+        .as_vec3()
+        .unwrap();
+        assert!(vec3_err(dp, fwd_dp) < 1e-5, "torus dp bwd={dp:?} vs fwd={fwd_dp:?}");
+        assert!((length(dp) - 1.0).abs() < 1e-4, "Eikonal violated: {}", length(dp));
+
+        let h = 1e-3_f32;
+        let fd_dt = vec2(
+            (torus_sdf_bwd(p, vec2(t.x + h, t.y)) - torus_sdf_bwd(p, vec2(t.x - h, t.y)))
+                / (2.0 * h),
+            (torus_sdf_bwd(p, vec2(t.x, t.y + h)) - torus_sdf_bwd(p, vec2(t.x, t.y - h)))
+                / (2.0 * h),
+        );
+        assert!(vec2_err(dt, fd_dt) < 1e-3, "torus dt bwd={dt:?} vs FD={fd_dt:?}");
+
+        // Kitchen sink covering cross, normalize, reflect, mix, saturate, distance, smoothstep,
+        // fma, trig, exp/exp2/ln/log2, sqrt/rsqrt/pow, abs/min/max/fract/step, and select.
+        let a = vec3(0.6, -0.4, 0.8);
+        let b = vec3(-0.3, 0.7, 0.5);
+        let x = 0.55_f32;
+        let u = 0.45_f32;
+        let ks = eval_bwd_diff_fn(
+            &ops_kitchen_sink::IR,
+            &[
+                ("a", EvalVal::Vec3(a)),
+                ("b", EvalVal::Vec3(b)),
+                ("x", EvalVal::F32(x)),
+                ("t", EvalVal::F32(u)),
+            ],
+            EvalVal::F32(1.0),
+        )
+        .expect("bwd ops_kitchen_sink");
+
+        let bwd_x = ks.get("x").unwrap().as_f32().unwrap();
+        let fd_x = (ops_kitchen_sink(a, b, x + h, u) - ops_kitchen_sink(a, b, x - h, u)) / (2.0 * h);
+        assert!((bwd_x - fd_x).abs() < 5e-3, "kitchen_sink x: bwd={bwd_x} fd={fd_x}");
+
+        let bwd_t = ks.get("t").unwrap().as_f32().unwrap();
+        let fd_t = (ops_kitchen_sink(a, b, x, u + h) - ops_kitchen_sink(a, b, x, u - h)) / (2.0 * h);
+        assert!((bwd_t - fd_t).abs() < 5e-3, "kitchen_sink t: bwd={bwd_t} fd={fd_t}");
+
+        let bwd_a = ks.get("a").unwrap().as_vec3().unwrap();
+        let fd_a = vec3(
+            (ops_kitchen_sink(vec3(a.x + h, a.y, a.z), b, x, u)
+                - ops_kitchen_sink(vec3(a.x - h, a.y, a.z), b, x, u))
+                / (2.0 * h),
+            (ops_kitchen_sink(vec3(a.x, a.y + h, a.z), b, x, u)
+                - ops_kitchen_sink(vec3(a.x, a.y - h, a.z), b, x, u))
+                / (2.0 * h),
+            (ops_kitchen_sink(vec3(a.x, a.y, a.z + h), b, x, u)
+                - ops_kitchen_sink(vec3(a.x, a.y, a.z - h), b, x, u))
+                / (2.0 * h),
+        );
+        assert!(vec3_err(bwd_a, fd_a) < 5e-3, "kitchen_sink a: bwd={bwd_a:?} fd={fd_a:?}");
+
+        let bwd_b = ks.get("b").unwrap().as_vec3().unwrap();
+        let fd_b = vec3(
+            (ops_kitchen_sink(a, vec3(b.x + h, b.y, b.z), x, u)
+                - ops_kitchen_sink(a, vec3(b.x - h, b.y, b.z), x, u))
+                / (2.0 * h),
+            (ops_kitchen_sink(a, vec3(b.x, b.y + h, b.z), x, u)
+                - ops_kitchen_sink(a, vec3(b.x, b.y - h, b.z), x, u))
+                / (2.0 * h),
+            (ops_kitchen_sink(a, vec3(b.x, b.y, b.z + h), x, u)
+                - ops_kitchen_sink(a, vec3(b.x, b.y, b.z - h), x, u))
+                / (2.0 * h),
+        );
+        assert!(vec3_err(bwd_b, fd_b) < 5e-3, "kitchen_sink b: bwd={bwd_b:?} fd={fd_b:?}");
+    }
+
+    #[test]
+    fn bwd_if_branches_ssa_overwrites_bounded_loop_and_fanout_match_forward_and_fd() {
+        let h = 1e-3_f32;
+
+        // 1. If/else branching + post-branch self-referential overwrite.
+        for &x in &[-1.3_f32, -0.4, 0.65, 1.8] {
+            let bwd = eval_bwd_diff_fn(
+                &piecewise_branch_bwd::IR,
+                &[("x", EvalVal::F32(x))],
+                EvalVal::F32(1.0),
+            )
+            .expect("bwd piecewise_branch")
+            .get("x")
+            .unwrap()
+            .as_f32()
+            .unwrap();
+            let fwd = eval_symbolic_grad_fn(
+                &piecewise_branch_bwd::IR,
+                "x",
+                &[("x", EvalVal::F32(x))],
+            )
+            .unwrap()
+            .as_f32()
+            .unwrap();
+            let fd = (piecewise_branch_bwd(x + h) - piecewise_branch_bwd(x - h)) / (2.0 * h);
+            assert!((bwd - fwd).abs() < 1e-5, "branch x={x}: bwd={bwd} fwd={fwd}");
+            assert!((bwd - fd).abs() < 2e-3, "branch x={x}: bwd={bwd} fd={fd}");
+        }
+
+        // 2. SSA overwrite chain + one-sided `if` without `else`.
+        for &(x, y) in &[(0.2_f32, 0.7_f32), (1.1, 0.4)] {
+            let g = eval_bwd_diff_fn(
+                &ssa_overwrite_chain::IR,
+                &[("x", EvalVal::F32(x)), ("y", EvalVal::F32(y))],
+                EvalVal::F32(1.0),
+            )
+            .expect("bwd ssa_overwrite_chain");
+            let bx = g.get("x").unwrap().as_f32().unwrap();
+            let by = g.get("y").unwrap().as_f32().unwrap();
+            let fx = (ssa_overwrite_chain(x + h, y) - ssa_overwrite_chain(x - h, y)) / (2.0 * h);
+            let fy = (ssa_overwrite_chain(x, y + h) - ssa_overwrite_chain(x, y - h)) / (2.0 * h);
+            assert!((bx - fx).abs() < 5e-3, "ssa_chain dx at ({x},{y}): {bx} vs {fx}");
+            assert!((by - fy).abs() < 5e-3, "ssa_chain dy at ({x},{y}): {by} vs {fy}");
+        }
+
+        // 3. Bounded `ForRange` (5 iterations) matching forward mode AND finite differences.
+        let (x, c) = (0.75_f32, 0.6_f32);
+        let loop_g = eval_bwd_diff_fn(
+            &bounded_horner_loop::IR,
+            &[("x", EvalVal::F32(x)), ("c", EvalVal::F32(c))],
+            EvalVal::F32(1.0),
+        )
+        .expect("bwd bounded_horner_loop");
+        let bwd_lx = loop_g.get("x").unwrap().as_f32().unwrap();
+        let bwd_lc = loop_g.get("c").unwrap().as_f32().unwrap();
+        let fwd_lx = eval_symbolic_grad_fn(
+            &bounded_horner_loop::IR,
+            "x",
+            &[("x", EvalVal::F32(x)), ("c", EvalVal::F32(c))],
+        )
+        .unwrap()
+        .as_f32()
+        .unwrap();
+        let fwd_lc = eval_symbolic_grad_fn(
+            &bounded_horner_loop::IR,
+            "c",
+            &[("x", EvalVal::F32(x)), ("c", EvalVal::F32(c))],
+        )
+        .unwrap()
+        .as_f32()
+        .unwrap();
+        let fd_lx = (bounded_horner_loop(x + h, c) - bounded_horner_loop(x - h, c)) / (2.0 * h);
+        let fd_lc = (bounded_horner_loop(x, c + h) - bounded_horner_loop(x, c - h)) / (2.0 * h);
+        assert!((bwd_lx - fwd_lx).abs() < 1e-5, "loop dx bwd={bwd_lx} vs fwd={fwd_lx}");
+        assert!((bwd_lc - fwd_lc).abs() < 1e-5, "loop dc bwd={bwd_lc} vs fwd={fwd_lc}");
+        assert!((bwd_lx - fd_lx).abs() < 1e-3, "loop dx bwd={bwd_lx} vs fd={fd_lx}");
+        assert!((bwd_lc - fd_lc).abs() < 1e-3, "loop dc bwd={bwd_lc} vs fd={fd_lc}");
+
+        // 4. Shared fan-out diamond variable accumulating across 3 branches via `Accum`.
+        let (dx_in, dy_in) = (0.8_f32, 0.45_f32);
+        let fan_g = eval_bwd_diff_fn(
+            &fanout_diamond::IR,
+            &[("x", EvalVal::F32(dx_in)), ("y", EvalVal::F32(dy_in))],
+            EvalVal::F32(2.0),
+        )
+        .expect("bwd fanout_diamond");
+        let bwd_fx = fan_g.get("x").unwrap().as_f32().unwrap();
+        let bwd_fy = fan_g.get("y").unwrap().as_f32().unwrap();
+        let fwd_fx = 2.0
+            * eval_symbolic_grad_fn(
+                &fanout_diamond::IR,
+                "x",
+                &[("x", EvalVal::F32(dx_in)), ("y", EvalVal::F32(dy_in))],
+            )
+            .unwrap()
+            .as_f32()
+            .unwrap();
+        let fwd_fy = 2.0
+            * eval_symbolic_grad_fn(
+                &fanout_diamond::IR,
+                "y",
+                &[("x", EvalVal::F32(dx_in)), ("y", EvalVal::F32(dy_in))],
+            )
+            .unwrap()
+            .as_f32()
+            .unwrap();
+        assert!((bwd_fx - fwd_fx).abs() < 1e-5, "fanout dx bwd={bwd_fx} vs fwd={fwd_fx}");
+        assert!((bwd_fy - fwd_fy).abs() < 1e-5, "fanout dy bwd={bwd_fy} vs fwd={fwd_fy}");
+    }
+
+    #[test]
+    fn bwd_refuses_unbounded_and_dynamic_loops_loudly() {
+        assert_eq!(
+            eval_bwd_diff_fn(&unbounded_while_fn::IR, &[("x", EvalVal::F32(1.0))], EvalVal::F32(1.0))
+                .unwrap_err(),
+            DiffError::UnboundedReverseLoop
+        );
+        assert_eq!(
+            eval_bwd_diff_fn(
+                &dynamic_for_fn::IR,
+                &[("x", EvalVal::F32(1.0)), ("n", EvalVal::U32(4))],
+                EvalVal::F32(1.0),
+            )
+            .unwrap_err(),
+            DiffError::UnboundedReverseLoop
+        );
+        assert_eq!(
+            eval_bwd_diff_fn(&over_limit_for_fn::IR, &[("x", EvalVal::F32(1.0))], EvalVal::F32(1.0))
+                .unwrap_err(),
+            DiffError::UnboundedReverseLoop
+        );
+        assert_eq!(
+            eval_bwd_diff_fn(&tape_overflow_fn::IR, &[("x", EvalVal::F32(1.0))], EvalVal::F32(1.0))
+                .unwrap_err(),
+            DiffError::TapeOverflow
+        );
+
+        let mut sink = StackWriter::<1024>::new();
+        assert_eq!(
+            emit_msl_bwd_diff(&unbounded_while_fn::IR, &mut sink),
+            Err(DiffError::UnboundedReverseLoop)
+        );
+        assert_eq!(
+            emit_wgsl_bwd_diff(&dynamic_for_fn::IR, &mut sink),
+            Err(DiffError::UnboundedReverseLoop)
+        );
+    }
+
+    #[test]
+    fn bwd_msl_and_wgsl_codegen_local_struct_and_atomic_buffer() {
+        // 1. MSL LocalStruct on multi-param GGX & branching function.
+        let mut msl_local = StackWriter::<16384>::new();
+        emit_msl_bwd_diff(&ggx_ndf_geom_bwd::IR, &mut msl_local).expect("MSL bwd ggx");
+        let s = msl_local.as_str();
+        assert!(s.contains("struct BwdGrad_ggx_ndf_geom_bwd {"), "missing struct:\n{s}");
+        assert!(
+            s.contains(
+                "BwdGrad_ggx_ndf_geom_bwd bwd_ggx_ndf_geom_bwd(float3 n, float3 v, float3 l, float rough, float d_out)"
+            ),
+            "bad MSL signature:\n{s}"
+        );
+        assert!(s.contains("_grads.d_rough = d_rough;"), "missing d_rough return:\n{s}");
+        assert!(!s.contains("0.0f *"), "dead 0.0f * emitted:\n{s}");
+        assert!(!s.contains("+ 0.0f"), "dead + 0.0f emitted:\n{s}");
+
+        // 2. MSL AtomicBuffer on Torus SDF.
+        let mut msl_atomic = StackWriter::<8192>::new();
+        emit_msl_bwd_diff_with(&torus_sdf_bwd::IR, AccumMode::AtomicBuffer, &mut msl_atomic)
+            .expect("MSL atomic bwd torus");
+        let sa = msl_atomic.as_str();
+        assert!(
+            sa.contains("void bwd_torus_sdf_bwd_atomic(float3 p, float2 t, float d_out, device atomic<float>* grad_buf, uint base_offset)"),
+            "bad MSL atomic signature:\n{sa}"
+        );
+        assert!(
+            sa.contains("atomic_fetch_add_explicit(&grad_buf[base_offset + 0u], d_p.x, memory_order_relaxed);"),
+            "missing atomic add p.x:\n{sa}"
+        );
+        assert!(
+            sa.contains("atomic_fetch_add_explicit(&grad_buf[base_offset + 4u], d_t.y, memory_order_relaxed);"),
+            "missing atomic add t.y:\n{sa}"
+        );
+
+        // 3. MSL branching tape (`_c0` recorded forward & replayed reversed).
+        let mut msl_branch = StackWriter::<8192>::new();
+        emit_msl_bwd_diff(&piecewise_branch_bwd::IR, &mut msl_branch).expect("MSL bwd branch");
+        let sb = msl_branch.as_str();
+        assert!(sb.contains("const bool _c0 ="), "missing forward branch predicate:\n{sb}");
+        assert!(sb.matches("if (_c0)").count() == 2, "expected forward + backward if (_c0):\n{sb}");
+
+        // 4. WGSL LocalStruct on Fresnel Schlick.
+        let mut wgsl_local = StackWriter::<8192>::new();
+        emit_wgsl_bwd_diff(&fresnel_schlick_bwd::IR, &mut wgsl_local).expect("WGSL bwd fresnel");
+        let wl = wgsl_local.as_str();
+        assert!(wl.contains("struct BwdGrad_fresnel_schlick_bwd {"), "missing WGSL struct:\n{wl}");
+        assert!(
+            wl.contains("fn bwd_fresnel_schlick_bwd(cos_t: f32, f0: vec3<f32>, d_out: vec3<f32>) -> BwdGrad_fresnel_schlick_bwd"),
+            "bad WGSL signature:\n{wl}"
+        );
+        assert!(
+            wl.contains("return BwdGrad_fresnel_schlick_bwd(d_cos_t, d_f0);"),
+            "missing WGSL struct return:\n{wl}"
+        );
+
+        // 5. WGSL AtomicBuffer on bounded `ForRange` loop.
+        let mut wgsl_atomic = StackWriter::<16384>::new();
+        emit_wgsl_bwd_diff_with(
+            &bounded_horner_loop::IR,
+            AccumMode::AtomicBuffer,
+            &mut wgsl_atomic,
+        )
+        .expect("WGSL atomic bwd loop");
+        let wa = wgsl_atomic.as_str();
+        assert!(
+            wa.contains("fn _bwd_bounded_horner_loop_atomic_add_f32("),
+            "missing WGSL CAS atomic helper:\n{wa}"
+        );
+        assert!(wa.contains("atomicCompareExchangeWeak("), "missing CAS op:\n{wa}");
+        assert!(
+            wa.contains("fn bwd_bounded_horner_loop_atomic(x: f32, c: f32, d_out: f32, grad_buf: ptr<storage, array<atomic<u32>>, read_write>, base_offset: u32)"),
+            "bad WGSL atomic signature:\n{wa}"
+        );
     }
 }

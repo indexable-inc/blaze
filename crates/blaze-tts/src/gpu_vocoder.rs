@@ -24,12 +24,13 @@ use core::alloc::Allocator;
 use blaze_gpu_emit::{
     BufferSpec, GpuSafetyCert, GpuSafetyPolicy, MslOpts, ShaderId, ShaderStage, ShaderTarget,
     UniformFieldSpec, UniformSchemaHash, WgslOpts, emit_msl, emit_wgsl, hash_uniform_layout,
+    uniformity::{CalleeUniformitySummary, analyze_module_uniformity},
     verify_and_harden_gpu_kernel,
 };
 use blaze_lir::{
     AddrSpace, BlockKind, Builder, Flags, GpuBuiltinKind, IntCond, Op, Scalar, Ty,
     builder::{Full, MemAttrs, Param, Variadic},
-    func::{Conv, FnAttrs},
+    func::{Conv, FnAttrs, RefKind},
     verify_in,
 };
 use blaze_own::{
@@ -308,23 +309,69 @@ pub struct VocoderKernelBundle {
     pub istft: VerifiedStageKernel,
 }
 
+/// Shared `Conv::GpuDevice` activation/gain helper reference ID (`RefId(0)`) called by vocoder
+/// kernels and summarized via `blaze_gpu_emit::uniformity::analyze_module_uniformity`.
+const VOCODER_ACTIVATION_GAIN_HELPER_REF: u32 = 0;
+
 impl VocoderKernelBundle {
     /// Builds, verifies, and hardens all 5 vocoder GPU compute kernels via `blaze-lir` +
-    /// `blaze-gpu-emit`, returning sealed `bstd::gpu::SafeKernelRef` tokens carrying real
-    /// `GpuSafetyCert` digests.
+    /// `blaze-gpu-emit` (including interprocedural `CalleeUniformitySummary` analysis of the
+    /// shared `Conv::GpuDevice` activation/gain helper), returning sealed
+    /// `bstd::gpu::SafeKernelRef` tokens carrying real `GpuSafetyCert` digests.
     pub fn compile_and_verify<'id, A: Allocator + Copy>(
         alloc: &BrandedAlloc<'id, A>,
         raw_alloc: A,
         max_gpu_fuel: u32,
     ) -> Result<Self, TtsError> {
-        let conv1d = compile_stage_kernel(VocoderStage::Conv1D, 4, 8, alloc, raw_alloc, max_gpu_fuel)?;
-        let layer_norm =
-            compile_stage_kernel(VocoderStage::LayerNorm, 4, 8, alloc, raw_alloc, max_gpu_fuel)?;
-        let gelu = compile_stage_kernel(VocoderStage::Gelu, 3, 1, alloc, raw_alloc, max_gpu_fuel)?;
+        let helper_func = build_activation_gain_helper_lir(raw_alloc)?;
+        let helper_verified = verify_in(helper_func.view(), raw_alloc).map_err(|_| {
+            TtsError::KernelVerificationFailed {
+                stage: "vocoder_activation_gain_helper",
+            }
+        })?;
+        let module_helpers = [(VOCODER_ACTIVATION_GAIN_HELPER_REF, helper_verified.view())];
+        let callee_summaries = LinearGuard::new(
+            analyze_module_uniformity(&module_helpers, alloc).map_err(|_| {
+                TtsError::KernelVerificationFailed {
+                    stage: "vocoder_activation_gain_helper",
+                }
+            })?,
+            |v: UnmanagedVec<'id, CalleeUniformitySummary>| v.free(alloc),
+        );
+        let summaries = callee_summaries.as_slice();
+
+        let conv1d = compile_stage_kernel(
+            VocoderStage::Conv1D,
+            4,
+            8,
+            summaries,
+            alloc,
+            raw_alloc,
+            max_gpu_fuel,
+        )?;
+        let layer_norm = compile_stage_kernel(
+            VocoderStage::LayerNorm,
+            4,
+            8,
+            summaries,
+            alloc,
+            raw_alloc,
+            max_gpu_fuel,
+        )?;
+        let gelu = compile_stage_kernel(
+            VocoderStage::Gelu,
+            3,
+            1,
+            summaries,
+            alloc,
+            raw_alloc,
+            max_gpu_fuel,
+        )?;
         let harmonic_osc = compile_stage_kernel(
             VocoderStage::HarmonicOscillatorBank,
             3,
             8,
+            summaries,
             alloc,
             raw_alloc,
             max_gpu_fuel,
@@ -333,6 +380,7 @@ impl VocoderKernelBundle {
             VocoderStage::OverlapAddIstft,
             4,
             16,
+            summaries,
             alloc,
             raw_alloc,
             max_gpu_fuel,
@@ -370,9 +418,43 @@ impl<'id, 'a, A: Allocator> DropWith<&'a BrandedAlloc<'id, A>> for EmittedStageS
     }
 }
 
+/// Builds a shared `Conv::GpuDevice` activation/gain helper `(x: f32, gain: f32) -> f32`
+/// analyzed by `blaze_gpu_emit::uniformity::analyze_module_uniformity` to produce an exact
+/// interprocedural `CalleeUniformitySummary`.
+fn build_activation_gain_helper_lir<A: Allocator + Clone>(
+    raw_alloc: A,
+) -> Result<blaze_lir::Func<A>, TtsError> {
+    let mut b = Builder::<A, Full>::new_in(32, raw_alloc);
+    let sig = b.sig(
+        Conv::GpuDevice,
+        Variadic::No,
+        &[Param::of(Ty::F32), Param::of(Ty::F32)],
+        &[Param::of(Ty::F32)],
+    );
+    b.set_signature(sig);
+    b.set_attrs(FnAttrs(FnAttrs::NOUNWIND));
+
+    let entry = b.create_block(BlockKind::Normal);
+    b.begin(entry);
+    let x = b.param(Ty::F32);
+    let gain = b.param(Ty::F32);
+    let scaled = b.binary(Op::Fmul, Flags::NONE, x, gain);
+    let bias = b.fconst(Ty::F32, u128::from(0.125_f32.to_bits()));
+    let out = b.binary(Op::Fadd, Flags::NONE, scaled, bias);
+    b.ret(&[out]);
+
+    b.finish().map_err(|_| TtsError::KernelVerificationFailed {
+        stage: "vocoder_activation_gain_helper",
+    })
+}
+
 /// Builds a real `Conv::GpuKernel` LIR function modeling `stage`'s buffer bindings, uniform load,
 /// and statically bounded accumulation loop (`static_iters`), verifies it with `blaze-lir`, and
 /// hardens it with `blaze-gpu-emit`.
+///
+/// The `VocoderStage::Gelu` activation kernel invokes the shared `Conv::GpuDevice` activation/gain
+/// helper inside a lane-varying branch, exercising live interprocedural `CalleeUniformitySummary`
+/// verification through `GpuSafetyPolicy::callee_summaries`.
 fn build_stage_lir<A: Allocator + Clone>(
     stage: VocoderStage,
     num_bufs: usize,
@@ -388,6 +470,18 @@ fn build_stage_lir<A: Allocator + Clone>(
     }
     params[num_bufs] = Param::of(Ty::ptr_in(AddrSpace::Constant));
     let sig = b.sig(Conv::GpuKernel, Variadic::No, &params[..total_params], &[]);
+    let helper_call = if matches!(stage, VocoderStage::Gelu) {
+        let helper_sig = b.sig(
+            Conv::GpuDevice,
+            Variadic::No,
+            &[Param::of(Ty::F32), Param::of(Ty::F32)],
+            &[Param::of(Ty::F32)],
+        );
+        let helper_ref = b.reference(RefKind::Func, VOCODER_ACTIVATION_GAIN_HELPER_REF);
+        Some((helper_ref, helper_sig))
+    } else {
+        None
+    };
     b.set_signature(sig);
     b.set_attrs(FnAttrs(FnAttrs::NOUNWIND | FnAttrs::GPU_CONVERGENT));
 
@@ -405,7 +499,7 @@ fn build_stage_lir<A: Allocator + Clone>(
     let p_uniform = b.param(Ty::ptr_in(AddrSpace::Constant));
 
     let gid = b.gpu_builtin(Ty::vector(Scalar::I32, 4).unwrap(), GpuBuiltinKind::GlobalId);
-    let _gx = b.extract(gid, 0);
+    let gx = b.extract(gid, 0);
     let u0 = b.load(Ty::F32, Flags::NONE, p_uniform, 0, MemAttrs::default());
     let x0 = b.load(Ty::F32, Flags::NONE, p_in, 0, MemAttrs::default());
     let init = b.binary(Op::Fadd, Flags::NONE, x0, u0);
@@ -432,8 +526,25 @@ fn build_stage_lir<A: Allocator + Clone>(
 
     b.begin(exit_bb);
     let final_val = b.param(Ty::F32);
-    b.store(Flags::NONE, final_val, p_out, 0, MemAttrs::default());
-    b.ret(&[]);
+    if let Some((helper_ref, helper_sig)) = helper_call {
+        let act_bb = b.create_block(BlockKind::Normal);
+        let store_bb = b.create_block(BlockKind::Normal);
+        let lane_bit = b.binary(Op::And, Flags::NONE, gx, one);
+        let is_even = b.icmp(IntCond::Eq, lane_bit, zero);
+        b.br(Flags::NONE, is_even, (act_bb, &[]), (store_bb, &[final_val]));
+
+        b.begin(act_bb);
+        let activated = b.call(Flags::NONE, helper_ref, helper_sig, &[final_val, step_scale]);
+        b.jump((store_bb, &[activated]));
+
+        b.begin(store_bb);
+        let out_val = b.param(Ty::F32);
+        b.store(Flags::NONE, out_val, p_out, 0, MemAttrs::default());
+        b.ret(&[]);
+    } else {
+        b.store(Flags::NONE, final_val, p_out, 0, MemAttrs::default());
+        b.ret(&[]);
+    }
 
     b.finish().map_err(|_| TtsError::KernelVerificationFailed {
         stage: stage.entry_name(),
@@ -454,6 +565,7 @@ fn compile_stage_kernel<'id, A: Allocator + Copy>(
     stage: VocoderStage,
     num_bufs: usize,
     static_iters: i32,
+    callee_summaries: &[CalleeUniformitySummary],
     alloc: &BrandedAlloc<'id, A>,
     raw_alloc: A,
     max_gpu_fuel: u32,
@@ -470,7 +582,8 @@ fn compile_stage_kernel<'id, A: Allocator + Copy>(
     ];
     let policy = GpuSafetyPolicy::DEFAULT
         .with_dynamic_loop_fuel(max_gpu_fuel)
-        .with_buffer_specs(&buf_specs);
+        .with_buffer_specs(&buf_specs)
+        .with_callee_summaries(callee_summaries);
     let safe_kernel = verify_and_harden_gpu_kernel(verified, policy, alloc).map_err(|_| {
         TtsError::KernelVerificationFailed {
             stage: stage.entry_name(),
@@ -512,17 +625,33 @@ pub fn emit_verified_stage_shaders<'id, A: Allocator + Copy>(
         VocoderStage::HarmonicOscillatorBank => (3, 8),
         VocoderStage::OverlapAddIstft => (4, 16),
     };
+    let helper_func = build_activation_gain_helper_lir(raw_alloc)?;
+    let helper_verified = verify_in(helper_func.view(), raw_alloc).map_err(|_| {
+        TtsError::KernelVerificationFailed {
+            stage: "vocoder_activation_gain_helper",
+        }
+    })?;
+    let module_helpers = [(VOCODER_ACTIVATION_GAIN_HELPER_REF, helper_verified.view())];
+    let callee_summaries = LinearGuard::new(
+        analyze_module_uniformity(&module_helpers, alloc).map_err(|_| {
+            TtsError::KernelVerificationFailed {
+                stage: "vocoder_activation_gain_helper",
+            }
+        })?,
+        |v: UnmanagedVec<'id, CalleeUniformitySummary>| v.free(alloc),
+    );
     let func = build_stage_lir(stage, num_bufs, static_iters, raw_alloc)?;
     let verified = verify_in(func.view(), raw_alloc).map_err(|_| {
         TtsError::KernelVerificationFailed {
             stage: stage.entry_name(),
         }
     })?;
-    let safe = verify_and_harden_gpu_kernel(verified, GpuSafetyPolicy::DEFAULT, alloc).map_err(
-        |_| TtsError::KernelVerificationFailed {
+    let policy = GpuSafetyPolicy::DEFAULT.with_callee_summaries(callee_summaries.as_slice());
+    let safe = verify_and_harden_gpu_kernel(verified, policy, alloc).map_err(|_| {
+        TtsError::KernelVerificationFailed {
             stage: stage.entry_name(),
-        },
-    )?;
+        }
+    })?;
     let safety_cert = safe.cert();
     let wgsl = match emit_wgsl(&safe, WgslOpts::new(stage.entry_name()), alloc) {
         Ok(s) => s,

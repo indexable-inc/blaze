@@ -1,10 +1,16 @@
 //! Multi-vendor accelerator capability models ([`TargetModel`]), declarative `#![no_std]` kernel
-//! schedules ([`Schedule`]), and compile-time/static verification ([`verify_schedule`] →
-//! [`VerifiedSchedule`]).
+//! schedules ([`Schedule`]), static verification ([`verify_schedule`] → [`VerifiedSchedule`]),
+//! Exo 2-style semantics-preserving loop rewrites ([`LoopNest`], [`LoopCursor`]), Helion-style
+//! late config binding ([`LateConfig`], [`ConfigSpace`], [`bind_config`] → [`BoundKernel`]), and
+//! Futhark-style incremental flattening ([`FlattenedKernelSet`], [`FlattenVersion`]).
 //!
 //! Strictly `#![no_std]`, zero heap allocations, and zero `unsafe`.
 
-use crate::layout::{AccessAxis, BankConfig, BankConflict, Layout, Swizzle, check_bank_conflicts};
+use crate::layout::{
+    AccessAxis, BankConfig, BankConflict, CuteLayout, Layout, LayoutAlgebraError,
+    LayoutConstraintKind, LayoutEdgeKind, LayoutGraph, LayoutInferError, LayoutNode,
+    LayoutSolution, SpaceKind, Swizzle, TvLayout, check_bank_conflicts, infer_tile_layouts,
+};
 
 /// Hardware vendor family for a compute target.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -176,6 +182,7 @@ pub enum ScheduleError {
     UnalignedToWarp,
     BankConflict(BankConflict),
     ExceedsMaxThreads { requested: u32, max: u32 },
+    BufferTooSmall { required: usize, actual: usize },
 }
 
 /// Unforgeable proof token produced by [`verify_schedule`] certifying that `schedule` satisfies
@@ -224,6 +231,86 @@ impl VerifiedSchedule {
     pub const fn tile_b_layout(&self) -> Layout {
         Layout::row_major(self.schedule.tile_n, self.schedule.tile_k).with_swizzle(self.schedule.swizzle)
     }
+
+    /// Hierarchical CuTe layout for the `M × K` operand tile `A`.
+    #[inline]
+    pub const fn tile_a_cute(&self) -> CuteLayout {
+        self.tile_a_layout().to_cute()
+    }
+
+    /// Hierarchical CuTe layout for the `N × K` operand tile `B`.
+    #[inline]
+    pub const fn tile_b_cute(&self) -> CuteLayout {
+        self.tile_b_layout().to_cute()
+    }
+
+    /// Computes a conflict-free 2D Thread-Value ([`TvLayout`]) partition of this schedule's
+    /// `tile_m × tile_n` output tile across [`Self::total_threads`].
+    pub fn tv_layout(&self) -> Result<TvLayout, LayoutAlgebraError> {
+        let (thr_m, thr_n, val_m, val_n) =
+            partition_2d_threads(self.schedule.tile_m, self.schedule.tile_n, self.total_threads);
+        TvLayout::from_2d_partition(thr_m, thr_n, val_m, val_n)
+    }
+
+    /// Runs TileLang 3-stage layout inference ([`infer_tile_layouts`]) over the `(A, B, C)` tile
+    /// graph pinned by this verified schedule against `target`.
+    pub fn infer_tile_graph(&self, target: &TargetModel) -> Result<LayoutSolution, LayoutInferError> {
+        let mut graph = LayoutGraph::new();
+        let node_a = graph.add_node(LayoutNode {
+            rows: self.schedule.tile_m,
+            cols: self.schedule.tile_k,
+            elem_bytes: self.schedule.elem_bytes,
+            space: SpaceKind::Shared,
+            constraint: LayoutConstraintKind::Strict(self.tile_a_cute()),
+        })?;
+        let node_b = graph.add_node(LayoutNode {
+            rows: self.schedule.tile_n,
+            cols: self.schedule.tile_k,
+            elem_bytes: self.schedule.elem_bytes,
+            space: SpaceKind::Shared,
+            constraint: LayoutConstraintKind::Strict(self.tile_b_cute()),
+        })?;
+        let node_c = graph.add_node(LayoutNode {
+            rows: self.schedule.tile_m,
+            cols: self.schedule.tile_n,
+            elem_bytes: self.schedule.elem_bytes,
+            space: SpaceKind::Global,
+            constraint: LayoutConstraintKind::Free,
+        })?;
+        graph.add_edge(node_a, node_c, LayoutEdgeKind::MatMulA)?;
+        graph.add_edge(node_b, node_c, LayoutEdgeKind::MatMulB)?;
+        infer_tile_layouts(&graph, target)
+    }
+}
+
+fn partition_2d_threads(tile_m: u32, tile_n: u32, max_threads: u32) -> (u32, u32, u32, u32) {
+    let cap = max_threads.max(1);
+    let mut best_tm = 1u32;
+    let mut best_tn = 1u32;
+    let mut best_prod = 1u32;
+
+    let tn_limit = tile_n.min(cap);
+    let mut tn = 1u32;
+    while tn <= tn_limit {
+        if tile_n.is_multiple_of(tn) {
+            let tm_cap = tile_m.min(cap / tn);
+            let mut tm = tm_cap;
+            while tm > 1 && !tile_m.is_multiple_of(tm) {
+                tm -= 1;
+            }
+            let tm = tm.max(1);
+            let prod = tm.saturating_mul(tn);
+            let better = prod > best_prod
+                || (prod == best_prod && tn <= 32 && (best_tn > 32 || tn > best_tn));
+            if better {
+                best_tm = tm;
+                best_tn = tn;
+                best_prod = prod;
+            }
+        }
+        tn += 1;
+    }
+    (best_tm, best_tn, tile_m / best_tm, tile_n / best_tn)
 }
 
 /// Number of warps/wavefronts composing one warpgroup (4 warps = 128 threads on 32-lane GPUs).
@@ -313,4 +400,903 @@ pub const fn verify_schedule(s: Schedule, target: &TargetModel) -> Result<Verifi
         shared_bytes_used: required as u32,
         total_threads,
     })
+}
+
+// ===========================================================================
+// Exo 2-Style Schedule IR & Semantics-Preserving Cursors (`LoopNest`, `LoopCursor`)
+// ===========================================================================
+
+/// Fixed maximum number of nested loops in a `#![no_std]` zero-allocation [`LoopNest`].
+pub const MAX_LOOPS: usize = 16;
+
+/// Fixed maximum number of staged memory buffers in a `#![no_std]` [`LoopNest`].
+pub const MAX_BUFFERS: usize = 8;
+
+/// Hardware execution axis to which a [`LoopAxis`] is bound.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub enum AxisBinding {
+    GridX,
+    GridY,
+    BlockX,
+    BlockY,
+    Warp,
+    Lane,
+    #[default]
+    Seq,
+}
+
+/// One loop dimension inside an Exo 2-style [`LoopNest`].
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct LoopAxis {
+    pub name: &'static str,
+    pub extent: u32,
+    pub step: u32,
+    pub binding: AxisBinding,
+    pub vector_width: u8,
+    /// `true` when iterations carry a sequential data dependency (forbidding unsafe reorders,
+    /// vectorization, or parallel axis bindings across this loop).
+    pub carries_dep: bool,
+}
+
+impl LoopAxis {
+    /// Constructs a sequential loop `0..extent` with unit step and vector width `1`.
+    #[inline]
+    pub const fn seq(name: &'static str, extent: u32, carries_dep: bool) -> Self {
+        Self {
+            name,
+            extent,
+            step: 1,
+            binding: AxisBinding::Seq,
+            vector_width: 1,
+            carries_dep,
+        }
+    }
+}
+
+/// One explicitly staged tile buffer inside a [`LoopNest`], verified against SRAM capacity and
+/// bank conflicts at staging time.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct StagedBuf {
+    pub name: &'static str,
+    pub space: SpaceKind,
+    pub layout: CuteLayout,
+    pub elem_bytes: u32,
+    pub stages: u8,
+}
+
+impl StagedBuf {
+    /// Total byte footprint across all pipeline stages.
+    #[inline]
+    pub const fn footprint_bytes(&self) -> u64 {
+        (self.layout.span_elems() as u64)
+            .saturating_mul(self.elem_bytes as u64)
+            .saturating_mul(self.stages as u64)
+    }
+}
+
+/// Dense cursor addressing one loop level inside a [`LoopNest`].
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub struct LoopCursor(pub u8);
+
+impl LoopCursor {
+    #[inline]
+    pub const fn index(self) -> usize {
+        self.0 as usize
+    }
+}
+
+/// Typed refusal returned by Exo 2-style [`LoopNest`] schedule rewrites.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum RewriteError {
+    InvalidCursor(LoopCursor),
+    TooManyLoops,
+    TooManyBuffers,
+    ZeroFactor,
+    NonDivisibleSplit { extent: u32, factor: u32 },
+    LoopCarriedDependency { outer: LoopCursor, inner: LoopCursor },
+    NonAdjacentFuse { first: LoopCursor, second: LoopCursor },
+    IncompatibleBindings { first: AxisBinding, second: AxisBinding },
+    InvalidVectorWidth { width: u8, extent: u32 },
+    SharedMemExceeded { required: u64, available: u32 },
+    BankConflict(BankConflict),
+    DuplicateAxisBinding(AxisBinding),
+}
+
+/// Fixed-capacity `#![no_std]` Exo 2-style loop nest supporting semantics-preserving scheduling
+/// rewrites (`split`, `reorder`, `fuse`, `stage_mem`, `vectorize`, `bind`).
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct LoopNest {
+    pub loops: [Option<LoopAxis>; MAX_LOOPS],
+    pub num_loops: u8,
+    pub buffers: [Option<StagedBuf>; MAX_BUFFERS],
+    pub num_buffers: u8,
+}
+
+impl Default for LoopNest {
+    #[inline]
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl LoopNest {
+    /// Creates an empty [`LoopNest`].
+    #[inline]
+    pub const fn new() -> Self {
+        Self {
+            loops: [None; MAX_LOOPS],
+            num_loops: 0,
+            buffers: [None; MAX_BUFFERS],
+            num_buffers: 0,
+        }
+    }
+
+    /// Appends a loop axis to the innermost position and returns its [`LoopCursor`].
+    pub fn push_loop(&mut self, axis: LoopAxis) -> Result<LoopCursor, RewriteError> {
+        if axis.extent == 0 || axis.step == 0 || axis.vector_width == 0 {
+            return Err(RewriteError::ZeroFactor);
+        }
+        let idx = self.num_loops as usize;
+        if idx >= MAX_LOOPS {
+            return Err(RewriteError::TooManyLoops);
+        }
+        self.loops[idx] = Some(axis);
+        self.num_loops += 1;
+        Ok(LoopCursor(idx as u8))
+    }
+
+    /// Constructs the canonical 3-loop GEMM nest `(m, n, k)` where `m` and `n` are parallel
+    /// output axes (`carries_dep = false`) and `k` is the reduction axis (`carries_dep = true`).
+    pub fn matmul_canonical(m: u32, n: u32, k: u32) -> Result<Self, RewriteError> {
+        let mut nest = Self::new();
+        nest.push_loop(LoopAxis::seq("m", m, false))?;
+        nest.push_loop(LoopAxis::seq("n", n, false))?;
+        nest.push_loop(LoopAxis::seq("k", k, true))?;
+        Ok(nest)
+    }
+
+    /// Reads the [`LoopAxis`] at `cursor`, if in bounds.
+    #[inline]
+    pub const fn get(&self, cursor: LoopCursor) -> Option<LoopAxis> {
+        let idx = cursor.0 as usize;
+        if idx < self.num_loops as usize && idx < MAX_LOOPS {
+            self.loops[idx]
+        } else {
+            None
+        }
+    }
+
+    /// Finds the first loop matching `name`.
+    pub fn cursor_by_name(&self, name: &str) -> Option<LoopCursor> {
+        for i in 0..(self.num_loops as usize) {
+            if let Some(axis) = self.loops[i]
+                && axis.name == name
+            {
+                return Some(LoopCursor(i as u8));
+            }
+        }
+        None
+    }
+
+    /// Total staged workgroup-shared SRAM footprint across all [`SpaceKind::Shared`] buffers.
+    pub fn total_shared_bytes(&self) -> u64 {
+        let mut total = 0u64;
+        for i in 0..(self.num_buffers as usize) {
+            if let Some(buf) = self.buffers[i]
+                && buf.space == SpaceKind::Shared
+            {
+                total = total.saturating_add(buf.footprint_bytes());
+            }
+        }
+        total
+    }
+
+    /// Splits the loop at `cursor` into `(outer, inner)` where `inner.extent == factor` and
+    /// `outer.extent == axis.extent / factor`. Refuses non-divisible splits loudly.
+    pub fn split(
+        &mut self,
+        cursor: LoopCursor,
+        factor: u32,
+        outer_name: &'static str,
+        inner_name: &'static str,
+    ) -> Result<(LoopCursor, LoopCursor), RewriteError> {
+        if factor == 0 {
+            return Err(RewriteError::ZeroFactor);
+        }
+        let idx = cursor.0 as usize;
+        let len = self.num_loops as usize;
+        let Some(axis) = self.get(cursor) else {
+            return Err(RewriteError::InvalidCursor(cursor));
+        };
+        if !axis.extent.is_multiple_of(factor) {
+            return Err(RewriteError::NonDivisibleSplit { extent: axis.extent, factor });
+        }
+        if len >= MAX_LOOPS {
+            return Err(RewriteError::TooManyLoops);
+        }
+
+        // Shift inner loops right by 1 to insert `(outer, inner)` in place.
+        let mut i = len;
+        while i > idx + 1 {
+            self.loops[i] = self.loops[i - 1];
+            i -= 1;
+        }
+        let outer = LoopAxis {
+            name: outer_name,
+            extent: axis.extent / factor,
+            step: axis.step.saturating_mul(factor),
+            binding: axis.binding,
+            vector_width: 1,
+            carries_dep: axis.carries_dep,
+        };
+        let inner = LoopAxis {
+            name: inner_name,
+            extent: factor,
+            step: axis.step,
+            binding: AxisBinding::Seq,
+            vector_width: axis.vector_width,
+            carries_dep: axis.carries_dep,
+        };
+        self.loops[idx] = Some(outer);
+        self.loops[idx + 1] = Some(inner);
+        self.num_loops += 1;
+        Ok((LoopCursor(idx as u8), LoopCursor((idx + 1) as u8)))
+    }
+
+    /// Swaps two loop levels `a` and `b`.
+    ///
+    /// Refuses loudly with [`RewriteError::LoopCarriedDependency`] if either loop (or any loop
+    /// between them) carries a loop-carried dependency.
+    pub fn reorder(&mut self, a: LoopCursor, b: LoopCursor) -> Result<(), RewriteError> {
+        let Some(la) = self.get(a) else {
+            return Err(RewriteError::InvalidCursor(a));
+        };
+        let Some(lb) = self.get(b) else {
+            return Err(RewriteError::InvalidCursor(b));
+        };
+        if a == b {
+            return Ok(());
+        }
+        let (lo, hi) = if a.0 < b.0 { (a, b) } else { (b, a) };
+        if la.carries_dep || lb.carries_dep {
+            return Err(RewriteError::LoopCarriedDependency { outer: lo, inner: hi });
+        }
+        for i in (lo.0 as usize)..=(hi.0 as usize) {
+            if let Some(mid) = self.loops[i]
+                && mid.carries_dep
+            {
+                return Err(RewriteError::LoopCarriedDependency { outer: lo, inner: hi });
+            }
+        }
+        self.loops.swap(a.0 as usize, b.0 as usize);
+        Ok(())
+    }
+
+    /// Fuses two adjacent loops `first` and `second` (`first.0 + 1 == second.0`) into one loop of
+    /// extent `first.extent * second.extent`.
+    pub fn fuse(
+        &mut self,
+        first: LoopCursor,
+        second: LoopCursor,
+        fused_name: &'static str,
+    ) -> Result<LoopCursor, RewriteError> {
+        let Some(a) = self.get(first) else {
+            return Err(RewriteError::InvalidCursor(first));
+        };
+        let Some(b) = self.get(second) else {
+            return Err(RewriteError::InvalidCursor(second));
+        };
+        if first.0.saturating_add(1) != second.0 {
+            return Err(RewriteError::NonAdjacentFuse { first, second });
+        }
+        if b.binding != AxisBinding::Seq && a.binding != b.binding {
+            return Err(RewriteError::IncompatibleBindings { first: a.binding, second: b.binding });
+        }
+
+        let fused = LoopAxis {
+            name: fused_name,
+            extent: a.extent.saturating_mul(b.extent),
+            step: b.step,
+            binding: a.binding,
+            vector_width: b.vector_width,
+            carries_dep: a.carries_dep || b.carries_dep,
+        };
+        let idx = first.0 as usize;
+        let len = self.num_loops as usize;
+        self.loops[idx] = Some(fused);
+        for i in (idx + 1)..(len - 1) {
+            self.loops[i] = self.loops[i + 1];
+        }
+        self.loops[len - 1] = None;
+        self.num_loops -= 1;
+        Ok(first)
+    }
+
+    /// Stages a tile buffer into `space` with CuTe `layout`, statically verifying SRAM bank
+    /// conflicts ([`CuteLayout::check_bank_conflicts`]) and hardware SRAM/TMEM capacity on
+    /// `target`.
+    pub fn stage_mem(
+        &mut self,
+        name: &'static str,
+        space: SpaceKind,
+        layout: CuteLayout,
+        elem_bytes: u32,
+        stages: u8,
+        target: &TargetModel,
+    ) -> Result<u8, RewriteError> {
+        if elem_bytes == 0 || stages == 0 || layout.size() == 0 {
+            return Err(RewriteError::ZeroFactor);
+        }
+        let idx = self.num_buffers as usize;
+        if idx >= MAX_BUFFERS {
+            return Err(RewriteError::TooManyBuffers);
+        }
+
+        let buf = StagedBuf { name, space, layout, elem_bytes, stages };
+        match space {
+            SpaceKind::Shared => {
+                if target.banks > 0 {
+                    layout
+                        .check_bank_conflicts(elem_bytes, target.bank_config())
+                        .map_err(RewriteError::BankConflict)?;
+                }
+                let required = self.total_shared_bytes().saturating_add(buf.footprint_bytes());
+                if required > u64::from(target.shared_mem_bytes) {
+                    return Err(RewriteError::SharedMemExceeded {
+                        required,
+                        available: target.shared_mem_bytes,
+                    });
+                }
+            }
+            SpaceKind::TensorMem => {
+                let required = buf.footprint_bytes();
+                if required > u64::from(target.tensor_mem_bytes) {
+                    return Err(RewriteError::SharedMemExceeded {
+                        required,
+                        available: target.tensor_mem_bytes,
+                    });
+                }
+            }
+            SpaceKind::Global | SpaceKind::Reg => {}
+        }
+
+        self.buffers[idx] = Some(buf);
+        self.num_buffers += 1;
+        Ok(idx as u8)
+    }
+
+    /// Vectorizes the loop at `cursor` to SIMD/vector width `width` (must be power of two dividing
+    /// `axis.extent`, with no loop-carried dependency when `width > 1`).
+    pub fn vectorize(&mut self, cursor: LoopCursor, width: u8) -> Result<(), RewriteError> {
+        let Some(mut axis) = self.get(cursor) else {
+            return Err(RewriteError::InvalidCursor(cursor));
+        };
+        if width == 0
+            || !width.is_power_of_two()
+            || !axis.extent.is_multiple_of(u32::from(width))
+        {
+            return Err(RewriteError::InvalidVectorWidth { width, extent: axis.extent });
+        }
+        if width > 1 && axis.carries_dep {
+            return Err(RewriteError::LoopCarriedDependency { outer: cursor, inner: cursor });
+        }
+        axis.vector_width = width;
+        self.loops[cursor.0 as usize] = Some(axis);
+        Ok(())
+    }
+
+    /// Binds the loop at `cursor` to hardware axis `binding`.
+    ///
+    /// Refuses duplicate non-sequential bindings and refuses parallelizing a loop that carries a
+    /// loop-carried dependency.
+    pub fn bind(&mut self, cursor: LoopCursor, binding: AxisBinding) -> Result<(), RewriteError> {
+        let Some(mut axis) = self.get(cursor) else {
+            return Err(RewriteError::InvalidCursor(cursor));
+        };
+        if binding != AxisBinding::Seq {
+            if axis.carries_dep {
+                return Err(RewriteError::LoopCarriedDependency { outer: cursor, inner: cursor });
+            }
+            for i in 0..(self.num_loops as usize) {
+                if i != cursor.0 as usize
+                    && let Some(other) = self.loops[i]
+                    && other.binding == binding
+                {
+                    return Err(RewriteError::DuplicateAxisBinding(binding));
+                }
+            }
+        }
+        axis.binding = binding;
+        self.loops[cursor.0 as usize] = Some(axis);
+        Ok(())
+    }
+}
+
+// ===========================================================================
+// Helion-Style Late Config Binding (`LateConfig`, `ConfigSpace`, `BoundKernel`)
+// ===========================================================================
+
+/// Fixed capacity for enumerated valid candidates inside [`ConfigSpace`].
+pub const MAX_CONFIG_CANDIDATES: usize = 32;
+
+/// Finds a 1-way bank-conflict-free element-space [`Swizzle`] for both `A (tile_m × tile_k)` and
+/// `B (tile_n × tile_k)` under `cfg`, returning `Swizzle::NONE` when unswizzled is already
+/// conflict-free or the target has no SRAM banks.
+fn synthesize_ab_swizzle(
+    tile_m: u32,
+    tile_n: u32,
+    tile_k: u32,
+    elem_bytes: u32,
+    cfg: BankConfig,
+) -> Option<Swizzle> {
+    if cfg.banks <= 1 || elem_bytes == 0 {
+        return Some(Swizzle::NONE);
+    }
+    let tile_a = Layout::row_major(tile_m, tile_k);
+    let tile_b = Layout::row_major(tile_n, tile_k);
+    let is_clean = |sw: Swizzle| -> bool {
+        let la = tile_a.with_swizzle(sw);
+        let lb = tile_b.with_swizzle(sw);
+        check_bank_conflicts(la, elem_bytes, AccessAxis::Row, cfg).is_ok()
+            && check_bank_conflicts(la, elem_bytes, AccessAxis::Col, cfg).is_ok()
+            && check_bank_conflicts(lb, elem_bytes, AccessAxis::Row, cfg).is_ok()
+            && check_bank_conflicts(lb, elem_bytes, AccessAxis::Col, cfg).is_ok()
+    };
+
+    if is_clean(Swizzle::NONE) {
+        return Some(Swizzle::NONE);
+    }
+
+    let elems_per_word = (cfg.word_bytes / elem_bytes.max(1)).max(1);
+    let default_base = elems_per_word.trailing_zeros().min(3) as u8;
+    let bases = [default_base, 0u8, 1u8, 2u8, 3u8];
+    let max_bits = cfg.banks.trailing_zeros().min(6) as u8;
+
+    for &base in &bases {
+        let mut bits = max_bits;
+        while bits >= 1 {
+            for shift in bits..=10u8 {
+                let sw = Swizzle::xor(bits, base, shift);
+                if is_clean(sw) {
+                    return Some(sw);
+                }
+            }
+            bits -= 1;
+        }
+    }
+    None
+}
+
+/// Helion-style late-bound tiling & execution configuration decoupled from the algorithm's
+/// [`LoopNest`], bound and verified against a concrete [`TargetModel`] via [`bind_config`].
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct LateConfig {
+    pub tile_m: u32,
+    pub tile_n: u32,
+    pub tile_k: u32,
+    pub elem_bytes: u32,
+    pub pipeline_stages: u8,
+    pub async_copy: bool,
+    pub producer_warpgroups: u8,
+    pub consumer_warpgroups: u8,
+    pub vector_width: u8,
+    pub swizzle: Swizzle,
+    pub goal: OptGoal,
+}
+
+impl LateConfig {
+    /// Converts this late config into a declarative [`Schedule`].
+    #[inline]
+    pub const fn to_schedule(self) -> Schedule {
+        Schedule {
+            tile_m: self.tile_m,
+            tile_n: self.tile_n,
+            tile_k: self.tile_k,
+            elem_bytes: self.elem_bytes,
+            pipeline_stages: self.pipeline_stages,
+            async_copy: self.async_copy,
+            producer_warpgroups: self.producer_warpgroups,
+            consumer_warpgroups: self.consumer_warpgroups,
+            vector_width: self.vector_width,
+            swizzle: self.swizzle,
+            goal: self.goal,
+        }
+    }
+
+    /// Lifts a declarative [`Schedule`] into a [`LateConfig`].
+    #[inline]
+    pub const fn from_schedule(s: Schedule) -> Self {
+        Self {
+            tile_m: s.tile_m,
+            tile_n: s.tile_n,
+            tile_k: s.tile_k,
+            elem_bytes: s.elem_bytes,
+            pipeline_stages: s.pipeline_stages,
+            async_copy: s.async_copy,
+            producer_warpgroups: s.producer_warpgroups,
+            consumer_warpgroups: s.consumer_warpgroups,
+            vector_width: s.vector_width,
+            swizzle: s.swizzle,
+            goal: s.goal,
+        }
+    }
+
+    /// Lifts a live-probed [`blaze_hw_probe::SynthesizedSchedule`] into a Helion [`LateConfig`],
+    /// translating warp counts to warpgroups and synthesizing a bank-conflict-free element-space
+    /// [`Swizzle`] matching `synth.proof.bank_count()`.
+    pub fn from_synthesized(
+        synth: &blaze_hw_probe::SynthesizedSchedule,
+        elem_bytes: u32,
+        goal: OptGoal,
+    ) -> Self {
+        let banks = u32::from(synth.proof.bank_count());
+        let bank_cfg = BankConfig {
+            banks,
+            word_bytes: 4,
+            warp_lanes: if banks == 0 { 0 } else { banks.min(32) },
+        };
+        let swizzle = synthesize_ab_swizzle(synth.tile_m, synth.tile_n, synth.tile_k, elem_bytes, bank_cfg)
+            .unwrap_or_else(|| {
+                if synth.swizzle_bits > 0 && synth.swizzle_shift > 0 {
+                    Swizzle::xor(synth.swizzle_bits, 0, synth.swizzle_shift)
+                } else {
+                    Swizzle::NONE
+                }
+            });
+        let producer_warpgroups = if synth.producer_warps == 0 {
+            0
+        } else {
+            synth.producer_warps.div_ceil(4)
+        };
+        let consumer_warpgroups = synth.consumer_warps.div_ceil(4).max(1);
+        Self {
+            tile_m: synth.tile_m,
+            tile_n: synth.tile_n,
+            tile_k: synth.tile_k,
+            elem_bytes,
+            pipeline_stages: synth.pipeline_stages.max(1),
+            async_copy: synth.use_async_dma,
+            producer_warpgroups,
+            consumer_warpgroups,
+            vector_width: synth.vector_width.max(1),
+            swizzle,
+            goal,
+        }
+    }
+}
+
+/// Fixed-capacity `#![no_std]` enumerated space of verified [`LateConfig`] candidates for a
+/// concrete problem geometry and [`TargetModel`].
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct ConfigSpace {
+    pub configs: [Option<LateConfig>; MAX_CONFIG_CANDIDATES],
+    pub len: u8,
+}
+
+impl ConfigSpace {
+    /// Enumerates up to [`MAX_CONFIG_CANDIDATES`] statically verified [`LateConfig`] candidates
+    /// that pass [`verify_schedule`] on `target` for problem `(m, n, k, elem_bytes, goal)`.
+    pub fn enumerate_valid(
+        m: u32,
+        n: u32,
+        k: u32,
+        elem_bytes: u32,
+        goal: OptGoal,
+        target: &TargetModel,
+    ) -> Self {
+        let mut space = Self { configs: [None; MAX_CONFIG_CANDIDATES], len: 0 };
+        if m == 0 || n == 0 || k == 0 || elem_bytes == 0 {
+            return space;
+        }
+        let bank_cfg = target.bank_config();
+        let tile_pool: [u32; 5] = [16, 32, 64, 128, 8];
+        let k_pool: [u32; 4] = [16, 32, 64, 8];
+        let max_stages: u8 = if target.has_async_copy { 3 } else { 2 };
+
+        for &tm in &tile_pool {
+            if tm > m && m >= 16 {
+                continue;
+            }
+            for &tn in &tile_pool {
+                if tn > n && n >= 16 {
+                    continue;
+                }
+                for &tk in &k_pool {
+                    if tk > k && k >= 16 {
+                        continue;
+                    }
+                    let Some(swizzle) = synthesize_ab_swizzle(tm, tn, tk, elem_bytes, bank_cfg) else {
+                        continue;
+                    };
+                    for stages in 1u8..=max_stages {
+                        let async_copy = target.has_async_copy && stages >= 2;
+                        let producer_wg = if target.has_warp_specialization && async_copy { 1 } else { 0 };
+                        let vec_w = if (tk * elem_bytes).is_multiple_of(16) {
+                            (16 / elem_bytes).clamp(1, 8) as u8
+                        } else {
+                            1
+                        };
+                        let cfg = LateConfig {
+                            tile_m: tm,
+                            tile_n: tn,
+                            tile_k: tk,
+                            elem_bytes,
+                            pipeline_stages: stages,
+                            async_copy,
+                            producer_warpgroups: producer_wg,
+                            consumer_warpgroups: 1,
+                            vector_width: vec_w,
+                            swizzle,
+                            goal,
+                        };
+                        if verify_schedule(cfg.to_schedule(), target).is_ok() {
+                            if (space.len as usize) >= MAX_CONFIG_CANDIDATES {
+                                return space;
+                            }
+                            space.configs[space.len as usize] = Some(cfg);
+                            space.len += 1;
+                        }
+                    }
+                }
+            }
+        }
+        space
+    }
+
+    #[inline]
+    pub const fn len(&self) -> usize {
+        self.len as usize
+    }
+
+    #[inline]
+    pub const fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    #[inline]
+    pub const fn get(&self, idx: usize) -> Option<LateConfig> {
+        if idx < self.len as usize && idx < MAX_CONFIG_CANDIDATES {
+            self.configs[idx]
+        } else {
+            None
+        }
+    }
+
+    /// Selects the highest-scoring valid [`LateConfig`] according to its [`OptGoal`].
+    pub fn best(&self) -> Option<LateConfig> {
+        let mut best_cfg: Option<LateConfig> = None;
+        let mut best_score = 0u64;
+        for i in 0..self.len() {
+            let Some(cfg) = self.configs[i] else {
+                continue;
+            };
+            let area = u64::from(cfg.tile_m).saturating_mul(u64::from(cfg.tile_n));
+            let sram_elems = u64::from(cfg.tile_m)
+                .saturating_mul(u64::from(cfg.tile_k))
+                .saturating_add(u64::from(cfg.tile_k).saturating_mul(u64::from(cfg.tile_n)))
+                .max(1);
+            let score = match cfg.goal {
+                OptGoal::MaxThroughput => area.saturating_mul(u64::from(cfg.pipeline_stages)),
+                OptGoal::MinLatency => {
+                    let stage_bonus = u64::from(4u8.saturating_sub(cfg.pipeline_stages.min(3)));
+                    stage_bonus.saturating_mul(100_000).saturating_add(area)
+                }
+                OptGoal::MinEnergy => {
+                    let flops = area.saturating_mul(u64::from(cfg.tile_k)).saturating_mul(2);
+                    flops.saturating_mul(100) / sram_elems
+                }
+            };
+            if best_cfg.is_none() || score > best_score {
+                best_cfg = Some(cfg);
+                best_score = score;
+            }
+        }
+        best_cfg
+    }
+}
+
+/// Verified, hardware-bound kernel combining an Exo [`LoopNest`], Helion [`LateConfig`],
+/// [`VerifiedSchedule`] proof, concrete [`TargetModel`], and CuTe operand/TV layouts.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct BoundKernel {
+    nest: LoopNest,
+    config: LateConfig,
+    verified: VerifiedSchedule,
+    target: TargetModel,
+    tile_a: CuteLayout,
+    tile_b: CuteLayout,
+    tv: TvLayout,
+}
+
+impl BoundKernel {
+    #[inline]
+    pub const fn nest(&self) -> &LoopNest {
+        &self.nest
+    }
+
+    #[inline]
+    pub const fn config(&self) -> LateConfig {
+        self.config
+    }
+
+    #[inline]
+    pub const fn verified(&self) -> VerifiedSchedule {
+        self.verified
+    }
+
+    #[inline]
+    pub const fn target(&self) -> TargetModel {
+        self.target
+    }
+
+    #[inline]
+    pub const fn tile_a(&self) -> CuteLayout {
+        self.tile_a
+    }
+
+    #[inline]
+    pub const fn tile_b(&self) -> CuteLayout {
+        self.tile_b
+    }
+
+    #[inline]
+    pub const fn tv_layout(&self) -> TvLayout {
+        self.tv
+    }
+
+    /// Verified shared-memory footprint in bytes from [`VerifiedSchedule`].
+    #[inline]
+    pub const fn shared_bytes_used(&self) -> u32 {
+        self.verified.shared_bytes_used()
+    }
+
+    /// 3D compute workgroup launch geometry `[x, y, z]` respecting 256-thread X-axis portability
+    /// while preserving exact `total_threads()`.
+    #[inline]
+    pub const fn workgroup_size(&self) -> [u32; 3] {
+        let total = self.verified.total_threads();
+        if total > 256 && total.is_multiple_of(256) {
+            [256, total / 256, 1]
+        } else {
+            [total, 1, 1]
+        }
+    }
+}
+
+/// Helion-style late config binding: statically verifies `cfg` and every staged buffer in `nest`
+/// against `target`, producing a proof-carrying [`BoundKernel`].
+pub fn bind_config(
+    nest: &LoopNest,
+    cfg: LateConfig,
+    target: &TargetModel,
+) -> Result<BoundKernel, ScheduleError> {
+    if nest.num_loops == 0 {
+        return Err(ScheduleError::ZeroTileDim);
+    }
+    let verified = verify_schedule(cfg.to_schedule(), target)?;
+
+    let staged_shared = nest.total_shared_bytes();
+    if staged_shared > u64::from(target.shared_mem_bytes) {
+        return Err(ScheduleError::SharedMemExceeded {
+            required: staged_shared,
+            available: target.shared_mem_bytes,
+        });
+    }
+    if target.banks > 0 {
+        let bank_cfg = target.bank_config();
+        for i in 0..(nest.num_buffers as usize) {
+            if let Some(buf) = nest.buffers[i]
+                && buf.space == SpaceKind::Shared
+                && let Err(conflict) = buf.layout.check_bank_conflicts(buf.elem_bytes, bank_cfg)
+            {
+                return Err(ScheduleError::BankConflict(conflict));
+            }
+        }
+    }
+
+    let tile_a = verified.tile_a_cute();
+    let tile_b = verified.tile_b_cute();
+    let tv = verified.tv_layout().map_err(|_| ScheduleError::UnalignedToWarp)?;
+
+    Ok(BoundKernel {
+        nest: *nest,
+        config: cfg,
+        verified,
+        target: *target,
+        tile_a,
+        tile_b,
+        tv,
+    })
+}
+
+// ===========================================================================
+// Futhark-Style Incremental Flattening (`FlattenVersion`, `FlattenedKernelSet`)
+// ===========================================================================
+
+/// Futhark-style incremental flattening execution variant for nested `(outer, inner)` parallelism.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum FlattenVersion {
+    /// Map one workgroup per outer segment and reduce the inner dimension inside shared SRAM.
+    IntraGroupShared,
+    /// Map one thread per outer segment and loop sequentially over short inner dimensions
+    /// (zero workgroup barriers, maximal outer occupancy).
+    SequentialInner,
+    /// Flatten `outer × inner` across the full global grid with segmented parallel reduction
+    /// when `inner_len` exceeds single-workgroup / shared-memory capacity.
+    FlatSegmented,
+}
+
+/// Pre-verified Futhark-style multi-version flattening table selecting the optimal
+/// [`FlattenVersion`] at dispatch time without recompilation.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct FlattenedKernelSet {
+    pub outer_max: u32,
+    pub inner_max: u32,
+    pub elem_bytes: u32,
+    pub intra_group_inner_cap: u32,
+    pub seq_outer_threshold: u32,
+    pub target: &'static str,
+}
+
+impl FlattenedKernelSet {
+    /// Builds and verifies flattening capacity thresholds for `(outer_max, inner_max, elem_bytes)`
+    /// on `target`.
+    pub fn build(
+        outer_max: u32,
+        inner_max: u32,
+        elem_bytes: u32,
+        target: &TargetModel,
+    ) -> Result<Self, ScheduleError> {
+        if outer_max == 0 || inner_max == 0 || elem_bytes == 0 {
+            return Err(ScheduleError::ZeroTileDim);
+        }
+        if target.warp_size == 0 || target.max_threads_per_group == 0 {
+            return Err(ScheduleError::UnalignedToWarp);
+        }
+        let sram_elem_cap = (target.shared_mem_bytes / elem_bytes).min(target.max_threads_per_group);
+        if sram_elem_cap == 0 {
+            return Err(ScheduleError::SharedMemExceeded {
+                required: u64::from(elem_bytes),
+                available: target.shared_mem_bytes,
+            });
+        }
+        let intra_group_inner_cap = sram_elem_cap.min(inner_max).max(1);
+        let seq_outer_threshold = target.max_threads_per_group.max(target.warp_size.saturating_mul(4));
+        Ok(Self {
+            outer_max,
+            inner_max,
+            elem_bytes,
+            intra_group_inner_cap,
+            seq_outer_threshold,
+            target: target.name,
+        })
+    }
+
+    /// Selects the optimal [`FlattenVersion`] for dynamic problem dimensions `(outer_len, inner_len)`
+    /// on `target`.
+    pub fn select_version(
+        &self,
+        outer_len: u32,
+        inner_len: u32,
+        target: &TargetModel,
+    ) -> Result<FlattenVersion, ScheduleError> {
+        if outer_len == 0 || inner_len == 0 {
+            return Err(ScheduleError::ZeroTileDim);
+        }
+        if target.warp_size == 0 || target.max_threads_per_group == 0 {
+            return Err(ScheduleError::UnalignedToWarp);
+        }
+        let live_sram_cap = (target.shared_mem_bytes / self.elem_bytes.max(1))
+            .min(target.max_threads_per_group)
+            .min(self.intra_group_inner_cap);
+        let inner_bytes = u64::from(inner_len).saturating_mul(u64::from(self.elem_bytes));
+
+        if outer_len >= self.seq_outer_threshold && inner_len <= target.warp_size {
+            return Ok(FlattenVersion::SequentialInner);
+        }
+        if inner_len <= live_sram_cap && inner_bytes <= u64::from(target.shared_mem_bytes) {
+            return Ok(FlattenVersion::IntraGroupShared);
+        }
+        Ok(FlattenVersion::FlatSegmented)
+    }
 }

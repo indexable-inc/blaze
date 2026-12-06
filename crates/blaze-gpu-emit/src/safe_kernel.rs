@@ -30,7 +30,7 @@ use crate::{
     gpu_fuel::{LoopFuelPlan, analyze_gpu_loops_planted},
     plant::SafetyPlant,
     structurize::{StructuredCfg, StructurizeError, structurize},
-    uniformity::{Uniformity, UniformityReport, verify_uniformity_planted},
+    uniformity::{CalleeUniformitySummary, Uniformity, UniformityReport, verify_uniformity_planted},
 };
 
 /// Default hardware workgroup-shared SRAM budget in bytes (32 KiB for Apple Silicon / WGSL).
@@ -151,6 +151,9 @@ pub struct GpuSafetyPolicy<'a> {
     /// Optional list of `RefId` indices known to be convergent callees even when
     /// `treat_calls_as_convergent` is `false`.
     pub convergent_callees: &'a [u32],
+    /// Interprocedural uniformity summaries for called `Conv::GpuDevice` helpers, computed via
+    /// [`crate::uniformity::analyze_module_uniformity`].
+    pub callee_summaries: &'a [CalleeUniformitySummary],
 }
 
 impl<'a> GpuSafetyPolicy<'a> {
@@ -167,6 +170,7 @@ impl<'a> GpuSafetyPolicy<'a> {
         max_shared_bytes: DEFAULT_MAX_SHARED_BYTES,
         treat_calls_as_convergent: true,
         convergent_callees: &[],
+        callee_summaries: &[],
     };
 
     #[inline]
@@ -208,6 +212,15 @@ impl<'a> GpuSafetyPolicy<'a> {
     #[inline]
     pub const fn with_convergent_callees(mut self, convergent_callees: &'a [u32]) -> Self {
         self.convergent_callees = convergent_callees;
+        self
+    }
+
+    #[inline]
+    pub const fn with_callee_summaries(
+        mut self,
+        callee_summaries: &'a [CalleeUniformitySummary],
+    ) -> Self {
+        self.callee_summaries = callee_summaries;
         self
     }
 }
@@ -636,6 +649,22 @@ fn compute_safety_cert_digest(
     h.update(&(policy.convergent_callees.len() as u32).to_le_bytes());
     for &callee in policy.convergent_callees {
         h.update(&callee.to_le_bytes());
+    }
+    h.update(&(policy.callee_summaries.len() as u32).to_le_bytes());
+    for summary in policy.callee_summaries {
+        h.update(&summary.callee.to_le_bytes());
+        let cf_tag = match summary.required_cf {
+            None => 0u8,
+            Some(u) => (u as u8).saturating_add(1),
+        };
+        h.update(&[cf_tag, summary.ret_base as u8, summary.ret_param_dep_mask]);
+        for pr in summary.param_required {
+            let p_tag = match pr {
+                None => 0u8,
+                Some(u) => (u as u8).saturating_add(1),
+            };
+            h.update(&[p_tag]);
+        }
     }
     h.update(&policy.max_shared_bytes.to_le_bytes());
     h.update(&(policy.shared_buffers.len() as u32).to_le_bytes());

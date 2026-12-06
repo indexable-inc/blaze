@@ -80,7 +80,9 @@ use blaze_lir::{
     mach_egraph::{MachEGraphOpts, optimize_mach_egraph_hot},
     memopt::{optimize_memory, scalarize_small_memops},
     modulo_sched::{ModuloSchedOpts, swing_modulo_schedule},
+    pre::{PreOpts, eliminate_partial_redundancies_with_opts},
     prefetch::insert_software_prefetch,
+    rvsdg::{PortCostModel, co_optimize_regions},
     sched::schedule_dag,
     semproof::apply_semantic_proofs_auto,
     simd_idioms::{SimdIdiomOpts, lower_simd_idioms},
@@ -527,6 +529,7 @@ pub enum MidendPass {
     StreamFusion,
     ApplySemanticProofs,
     OptOptimizeFixpoint,
+    EliminatePartialRedundancies,
     EliminateRedundantChecks,
     HoistLoopBoundsChecks,
     OptimizeGemmLoops,
@@ -547,6 +550,7 @@ pub enum MidendPass {
     InsertSoftwarePrefetch,
     SwingModuloSchedule,
     TailDuplicateDispatch,
+    CoOptimizeRegions,
     OptimizeMachEGraph,
     SuperoptA64,
     ScheduleDag,
@@ -572,6 +576,7 @@ impl MidendPass {
             MidendPass::StreamFusion => "fuse_streams",
             MidendPass::ApplySemanticProofs => "apply_semantic_proofs",
             MidendPass::OptOptimizeFixpoint => "opt_optimize_fixpoint",
+            MidendPass::EliminatePartialRedundancies => "eliminate_partial_redundancies",
             MidendPass::EliminateRedundantChecks => "eliminate_redundant_checks",
             MidendPass::HoistLoopBoundsChecks => "hoist_loop_bounds_checks",
             MidendPass::OptimizeGemmLoops => "optimize_gemm_loops",
@@ -592,6 +597,7 @@ impl MidendPass {
             MidendPass::InsertSoftwarePrefetch => "insert_software_prefetch",
             MidendPass::SwingModuloSchedule => "swing_modulo_schedule",
             MidendPass::TailDuplicateDispatch => "tail_duplicate_dispatch",
+            MidendPass::CoOptimizeRegions => "co_optimize_regions",
             MidendPass::OptimizeMachEGraph => "optimize_mach_egraph",
             MidendPass::SuperoptA64 => "superopt_a64",
             MidendPass::ScheduleDag => "schedule_dag",
@@ -1317,13 +1323,48 @@ fn run_opt_loop_and_late_passes_with_loops<'a>(
         }
     }
 
-    // Stage 1e: Joint Apple-M5 Machine-Op E-Graph + Bounded Multi-Round Superoptimization.
+    // Stage 1e: Hot-loop RVSDG multi-trajectory region co-optimizer + Joint Apple-M5 Machine-Op
+    // E-Graph + Bounded Multi-Round Superoptimization.
     // Gated to loop blocks (`loop_depth > 0`) on loop-bearing functions; loop-free functions with
-    // no PGO-hot blocks skip both 1024-enode e-graph passes completely.
+    // no PGO-hot blocks skip these passes completely.
     if has_loops && (machine.arch == Arch::Arm64 || superopt.is_some()) {
         let loop_info = blaze_lir::cfg::CfgAnalysis::build(&st.view(), alloc).loops(alloc);
         let any_loop_block = loop_info.depth.iter().any(|&d| d > 0);
         if any_loop_block {
+            let mut rvsdg_changed = false;
+            if superopt.is_some()
+                && !did_gemm
+                && !did_simd_idiom
+                && !did_amac
+                && !did_modulo
+                && !did_taildup
+                && st.view().blocks() <= 64
+                && st.view().len() <= 512
+            {
+                let port_model = match machine.arch {
+                    Arch::Arm64 => PortCostModel::apple_silicon(),
+                    Arch::X86_64 | Arch::Nvptx64 | Arch::Amdgpu => PortCostModel {
+                        vec_width_bytes: vec_bytes,
+                        has_fma: (machine.features & Machine::FMA) != 0,
+                        ..PortCostModel::x86_64_zen5()
+                    },
+                };
+                let o = st.ran(
+                    MidendPass::CoOptimizeRegions,
+                    co_optimize_regions(st.view(), port_model, alloc),
+                )?;
+                if o.stats.final_cost < o.stats.initial_cost
+                    || st.plants(MidendPass::CoOptimizeRegions)
+                {
+                    rvsdg_changed = true;
+                    st.take(MidendPass::CoOptimizeRegions, o.func)?;
+                }
+            }
+            let loop_info = if rvsdg_changed {
+                blaze_lir::cfg::CfgAnalysis::build(&st.view(), alloc).loops(alloc)
+            } else {
+                loop_info
+            };
             let mut mach_changed = false;
             if machine.arch == Arch::Arm64 {
                 let mut mopts = MachEGraphOpts::apple_m5();
@@ -1567,6 +1608,38 @@ pub(crate) fn optimize_opt_midend_with_verify<'i, 'a>(
     if is_mega_fn(st.view()) {
         st.finalize()?;
         return Ok(st);
+    }
+
+    // Stage 1-pre: GVN-PRE / Knoop-Rüthing-Steffen Lazy Code Motion over pure non-trapping
+    // expressions on multi-block functions (`3..=256` blocks). Bounded to `<= 256` blocks to keep
+    // compile time linear; defers output verification in release to `Staged::finalize`.
+    const PRE_MAX_BLOCKS: usize = 256;
+    let pre_blocks = st.view().blocks();
+    if (3..=PRE_MAX_BLOCKS).contains(&pre_blocks) {
+        let pre_opts = PreOpts {
+            max_blocks: 256,
+            verify_output: cfg!(debug_assertions),
+            ..PreOpts::default()
+        };
+        let (pre_func, pre_stats) = st.ran(
+            MidendPass::EliminatePartialRedundancies,
+            eliminate_partial_redundancies_with_opts(st.view(), pre_opts, alloc),
+        )?;
+        if pre_stats.redundancies_eliminated > 0
+            || st.plants(MidendPass::EliminatePartialRedundancies)
+        {
+            st.take(MidendPass::EliminatePartialRedundancies, pre_func)?;
+            if pre_stats.redundancies_eliminated > 0 {
+                let d = st.ran(MidendPass::Dead, dead(st.view(), alloc))?;
+                if !views_equal(d.view(), st.view()) || st.plants(MidendPass::Dead) {
+                    st.take(MidendPass::Dead, d)?;
+                }
+                let c = st.ran(MidendPass::CoalesceCfg, coalesce_cfg(st.view(), alloc))?;
+                if !views_equal(c.view(), st.view()) || st.plants(MidendPass::CoalesceCfg) {
+                    st.take(MidendPass::CoalesceCfg, c)?;
+                }
+            }
+        }
     }
 
     let has_loops = aegraph_stats.loops.natural_loops > 0;

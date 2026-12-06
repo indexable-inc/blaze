@@ -22,6 +22,11 @@ pub enum SafetyPlant {
     SkipMutableLoadTaint,
     /// Skips checking convergent `Op::Call` sites under divergent control flow.
     SkipConvergentCallCheck,
+    /// Skips the non-terminating / infinite-loop successor post-dominator fix (reintroduces the
+    /// TinyWGSL deadlock false negative where an exit-less branch lets a post-branch barrier pass).
+    SkipInfiniteLoopPostdomFix,
+    /// Skips propagating divergent `branch_lvl` onto outgoing edge block parameters of `Br`/`Switch`.
+    SkipBranchEdgeTaint,
     /// Skips the `Pod` / raw-pointer / buffer-bounds verification & clamping plan pass.
     SkipBoundsAndPodCheck,
     /// Skips the GPU loop-fuel / static-bound instrumentation pass.

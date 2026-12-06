@@ -551,12 +551,22 @@ pub(crate) fn isa() -> Result<Isa, ParentError> {
 /// STRATEGY: `panic`, the program's one panic strategy, the profile's `panic` (UNWIND.md 3.1),
 /// passed in by the caller; it enters the code key here, and the maker reads it from there
 /// (make_one.rs `Maker::new`). `overflow` is the profile's `overflow-checks` (D101). The tier is
-/// the emitter's that makes every entry (code_records.rs `EMITTING`, checked by `emits`), the
-/// toolchain the pinned one, `producer` the code builder's identity (D105), `edition` the
-/// program package's as its manifest writes it.
+/// [`TierName::Fast`] (matching `make_entry_with_vtables` -> `EmitProfile::Fast` / `FastTier`
+/// cold JIT emission; PGO-hot tier-up and AOT export opt into `EmitProfile::Opt` /
+/// `TierName::Optimizer`), the toolchain the pinned one, `producer` the code builder's identity
+/// (D105), `edition` the program package's as its manifest writes it.
 pub(crate) fn builder_for(edition: &str, overflow: OverflowChecks, panic: blaze_ladder::run::Panic, producer: ProducerId<CodeBuilder>, isa: Isa) -> Result<Builder, ParentError> {
     let edition = edition::PackageEdition::of_manifest(edition).map_err(|_| ParentError::Build(RunError::Edition { written: Box::from(edition) }))?;
-    Builder { isa, tier: TierName::Reference, settings: Settings::baseline(overflow, panic), toolchain: blaze_toolchain::PINNED, producer, edition }.emits().map_err(ParentError::NotEmitting)
+    Builder {
+        isa,
+        tier: TierName::Fast,
+        settings: Settings::baseline(overflow, panic),
+        toolchain: blaze_toolchain::PINNED,
+        producer,
+        edition,
+    }
+    .emits()
+    .map_err(ParentError::NotEmitting)
 }
 
 /// The launcher run mode's environment: the command's own (`env`, each pair in the world's
@@ -6922,6 +6932,7 @@ fn unified_catalog_fast_path_lowers_bzir01_and_counts_hits_vs_legacy_fallback() 
         Isa { arch: blaze_emit::Arch::Arm64, lse: true, os: Os::MacOs },
     )
     .unwrap_or_else(|e| panic!("builder_for: {e}"));
+    assert_eq!(builder.tier, TierName::Fast, "cold JIT builder must record TierName::Fast");
 
     let mut add_name = Vec::new_in(alloc);
     encode_instance(K_ADD, List::EMPTY, PTys::EMPTY, alloc, &mut add_name)

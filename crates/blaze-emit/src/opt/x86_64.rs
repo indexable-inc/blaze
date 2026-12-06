@@ -27,10 +27,11 @@ use blaze_own::{Alloc, BrandedAlloc, LinearGuard, Vec, soa, with_brand};
 use blaze_tier::{Emitted, Named, Names, Outside, Reloc, RelocKind, TierError, TierName};
 
 use super::CallMode;
+use super::bolt::{Bpg2BodyKey, Bpg2View};
 use super::enc_x64::{
     self as x64, Cc, R8, R9, R10, R11, R12, R13, R14, R15, RAX, RBP, RBX, RCX, RDI, RDX, RSI, RSP, XReg,
 };
-use super::layout::compute_block_layout;
+use super::layout::{compute_block_layout, compute_block_layout_with_pgo};
 use super::lir_helpers::{self, is_fp_ty, is_vec128_ty, is_vec256_ty, is_vec512_ty, is_vec_mask_ty};
 use super::release_opts::{MagicUdiv64, compute_magic_udiv64, dense_switch_plan, detect_tail_calls_x64};
 
@@ -1956,6 +1957,48 @@ pub(crate) fn emit_opt_x64<'a>(
     features: u64,
     alloc: Alloc<'a>,
 ) -> Result<Emitted<'a>, TierError> {
+    emit_opt_x64_inner(view, names, call_mode, features, None, None, alloc)
+}
+
+/// Emits native x86-64 machine code using optional PGO branch weights
+/// `branch_weights(src_block, then_target) -> Option<(taken, not_taken)>` to drive `Ext-TSP`
+/// basic-block layout (`compute_block_layout_with_pgo`).
+#[cfg_attr(not(test), expect(dead_code, reason = "ready for Wave 2 BPG2 wiring in opt/mod.rs"))]
+pub(crate) fn emit_opt_x64_with_pgo<'a>(
+    view: View<'_>,
+    names: &dyn Names,
+    call_mode: CallMode,
+    features: u64,
+    branch_weights: Option<&dyn Fn(usize, usize) -> Option<(u64, u64)>>,
+    alloc: Alloc<'a>,
+) -> Result<Emitted<'a>, TierError> {
+    emit_opt_x64_inner(view, names, call_mode, features, branch_weights, None, alloc)
+}
+
+/// Emits native x86-64 machine code using an optional persisted `BPG2` profile (`Bpg2View`,
+/// `Bpg2BodyKey`) to drive `Ext-TSP` basic-block layout, remapping `br_inst` indices through
+/// `reorder_blocks_rpo` when the input CFG was not already dominator-ordered.
+#[cfg_attr(not(test), expect(dead_code, reason = "ready for Wave 2 BPG2 wiring in opt/mod.rs"))]
+pub(crate) fn emit_opt_x64_with_bpg2<'a>(
+    view: View<'_>,
+    names: &dyn Names,
+    call_mode: CallMode,
+    features: u64,
+    bpg2: Option<(Bpg2View<'_>, Bpg2BodyKey)>,
+    alloc: Alloc<'a>,
+) -> Result<Emitted<'a>, TierError> {
+    emit_opt_x64_inner(view, names, call_mode, features, None, bpg2, alloc)
+}
+
+fn emit_opt_x64_inner<'a>(
+    view: View<'_>,
+    names: &dyn Names,
+    call_mode: CallMode,
+    features: u64,
+    branch_weights: Option<&dyn Fn(usize, usize) -> Option<(u64, u64)>>,
+    bpg2: Option<(Bpg2View<'_>, Bpg2BodyKey)>,
+    alloc: Alloc<'a>,
+) -> Result<Emitted<'a>, TierError> {
     let has_bmi2 = features & blaze_tier::Machine::BMI2 != 0;
     let has_fma = features & blaze_tier::Machine::FMA != 0;
     let has_avx2 = features & blaze_tier::Machine::AVX2 != 0;
@@ -2002,7 +2045,27 @@ pub(crate) fn emit_opt_x64<'a>(
             }
         }
     }
-    let block_order = compute_block_layout(&view, alloc).order;
+    let block_order = if let Some(cb) = branch_weights {
+        compute_block_layout_with_pgo(&view, Some(cb), alloc).order
+    } else if let Some((profile, body)) = bpg2 {
+        let cb = |src_block: usize, _then_target: usize| -> Option<(u64, u64)> {
+            if src_block >= view.blocks() {
+                return None;
+            }
+            let term = view.terminator(Block(u32_of(src_block)));
+            if view.op(term) != Op::Br {
+                return None;
+            }
+            let orig_inst = rpo_owned
+                .as_ref()
+                .and_then(|r| r.old_inst_of_new.get(term).copied())
+                .unwrap_or(term);
+            profile.branch_counts(body, u32_of(orig_inst))
+        };
+        compute_block_layout_with_pgo(&view, Some(&cb), alloc).order
+    } else {
+        compute_block_layout(&view, alloc).order
+    };
 
     // Precompute outgoing call area size (Win64 32B home space + max stacked outgoing args)
     // and Win64 caller-local `ParamKind::Byval` copy area.
@@ -9583,5 +9646,142 @@ mod tests {
             let sealed = blaze_tier::record::seal(emitted).expect("framed x86-64 record must seal cleanly");
             assert!(sealed.record().unwind_frame.is_some());
         }
+    }
+
+    #[test]
+    fn emits_x64_bpg2_branch_weights_flip_emitted_block_order() {
+        use blaze_own::testing::TestHeap;
+
+        use super::{emit_opt_x64_with_bpg2, emit_opt_x64_with_pgo};
+        use super::super::bolt::{Bpg2BodyKey, Bpg2Profile, BranchEntropyEntry};
+
+        // Symmetric side-effecting diamond with distinct 32-bit immediates
+        // (`0x1357_2469` in `arm_a` storing to `[ptr + 0]` vs `0x2469_1357` in `arm_b` storing to
+        // `[ptr + 8]`): flipping `BPG2` branch weights on `entry`'s `Op::Br` must flip which arm
+        // is emitted first in the x86-64 machine code (Rule 23: test the cause directly).
+        let alloc = test_alloc();
+        let mut b = Builder::<Alloc<'static>, Full>::new_in(64, alloc);
+        let sig = b.sig(
+            Conv::SysV64,
+            Variadic::No,
+            &[Param::of(Ty::I64), Param::of(Ty::I64), Param::of(Ty::PTR)],
+            &[Param::of(Ty::I64)],
+        );
+        b.set_signature(sig);
+        let entry = b.create_block(BlockKind::Normal);
+        let arm_a = b.create_block(BlockKind::Normal);
+        let arm_b = b.create_block(BlockKind::Normal);
+        let merge = b.create_block(BlockKind::Normal);
+
+        b.begin(entry);
+        let cond_x = b.param(Ty::I64);
+        let y = b.param(Ty::I64);
+        let ptr = b.param(Ty::PTR);
+        let c0 = b.iconst(Ty::I64, 0);
+        let is_zero = b.icmp(blaze_lir::IntCond::Eq, cond_x, c0);
+        b.br(Flags::NONE, is_zero, (arm_a, &[]), (arm_b, &[]));
+
+        b.begin(arm_a);
+        let k_a = b.iconst(Ty::I64, 0x1357_2469);
+        let a1 = b.binary(Op::Add, Flags::NONE, y, k_a);
+        b.store(Flags::NONE, a1, ptr, 0, MemAttrs::aligned(3));
+        let a2 = b.binary(Op::Xor, Flags::NONE, a1, k_a);
+        b.jump((merge, &[a2]));
+
+        b.begin(arm_b);
+        let k_b = b.iconst(Ty::I64, 0x2469_1357);
+        let b1 = b.binary(Op::Add, Flags::NONE, y, k_b);
+        b.store(Flags::NONE, b1, ptr, 8, MemAttrs::aligned(3));
+        let b2 = b.binary(Op::Xor, Flags::NONE, b1, k_b);
+        b.jump((merge, &[b2]));
+
+        b.begin(merge);
+        let out = b.param(Ty::I64);
+        b.ret(&[out]);
+
+        let func = b.finish_checked().expect("bpg2 x64 diamond LIR builds");
+        let view = func.view();
+        let entry_br = u32::try_from(view.terminator(entry)).expect("entry br fits u32");
+        let sym = Symbol::of_name("x86_64::bpg2_diamond");
+
+        let prof_favor_a = Bpg2Profile::new_in(
+            &[BranchEntropyEntry {
+                body: sym.0,
+                br_inst: entry_br,
+                taken: 9_950,
+                not_taken: 50,
+                mispredicts: 10,
+            }],
+            &[],
+            TestHeap,
+        );
+        let prof_favor_b = Bpg2Profile::new_in(
+            &[BranchEntropyEntry {
+                body: sym.0,
+                br_inst: entry_br,
+                taken: 50,
+                not_taken: 9_950,
+                mispredicts: 10,
+            }],
+            &[],
+            TestHeap,
+        );
+
+        let em_a = emit_opt_x64_with_bpg2(
+            view,
+            &NoNames,
+            CallMode::DirectBl,
+            0,
+            Some((prof_favor_a.as_view(), Bpg2BodyKey::from(sym))),
+            alloc,
+        )
+        .expect("x64 emit favoring arm_a succeeds");
+        let em_b = emit_opt_x64_with_bpg2(
+            view,
+            &NoNames,
+            CallMode::DirectBl,
+            0,
+            Some((prof_favor_b.as_view(), Bpg2BodyKey::from(sym))),
+            alloc,
+        )
+        .expect("x64 emit favoring arm_b succeeds");
+
+        let tag_a = 0x1357_2469u32.to_le_bytes();
+        let tag_b = 0x2469_1357u32.to_le_bytes();
+        let find_tag = |code: &[u8], tag: [u8; 4]| -> usize {
+            code.windows(4)
+                .position(|w| w == tag)
+                .unwrap_or_else(|| panic!("missing x86-64 immediate tag {tag:02x?} in emitted code"))
+        };
+
+        let a_pos_a = find_tag(&em_a.code, tag_a);
+        let a_pos_b = find_tag(&em_a.code, tag_b);
+        assert!(
+            a_pos_a < a_pos_b,
+            "BPG2 favoring then-arm must emit arm_a (byte {a_pos_a}) before arm_b (byte {a_pos_b})"
+        );
+
+        let b_pos_a = find_tag(&em_b.code, tag_a);
+        let b_pos_b = find_tag(&em_b.code, tag_b);
+        assert!(
+            b_pos_b < b_pos_a,
+            "BPG2 favoring else-arm must emit arm_b (byte {b_pos_b}) before arm_a (byte {b_pos_a})"
+        );
+        assert_ne!(em_a.code.as_slice(), em_b.code.as_slice());
+
+        // Callback entry point produces identical bytes to BPG2 entry point.
+        let cb_favor_b = |src: usize, then_tgt: usize| -> Option<(u64, u64)> {
+            if src == 0 && then_tgt == 1 { Some((50, 9_950)) } else { None }
+        };
+        let em_cb = emit_opt_x64_with_pgo(
+            view,
+            &NoNames,
+            CallMode::DirectBl,
+            0,
+            Some(&cb_favor_b),
+            alloc,
+        )
+        .expect("x64 emit_with_pgo succeeds");
+        assert_eq!(em_cb.code.as_slice(), em_b.code.as_slice());
     }
 }

@@ -1,14 +1,65 @@
-//! The Reference tier behind piece 0's seam (WAVE-BACKEND.md piece A; backend-next.md D97 point
-//! 1): today's cell emitter ([`emit_record`]) with its `bzcode01` record carried into the one new
-//! form by `blaze_tier::record::from_v1` (D100 point 11), so every tier hands the harness, the
-//! placer and the run path the same [`Emitted`]. It is the oracle tier: the tier equality harness
-//! (tier_tests.rs) runs it and every other tier against LIR's evaluator.
+//! The Reference and Fast tiers behind piece 0's seam (WAVE-BACKEND.md piece A; backend-next.md
+//! D97 point 1):
+//!
+//! - [`Reference`]: today's cell emitter ([`emit_record`]) with its `bzcode01` record carried into
+//!   the one new form by `blaze_tier::record::from_v1` (D100 point 11), so every tier hands the
+//!   harness, the placer and the run path the same [`Emitted`]. It is the oracle tier: the tier
+//!   equality harness (`tier_tests.rs`) runs it and every other tier against LIR's evaluator.
+//! - [`FastTier`]: the zero-midend, RPO-layout, single-pass bitmask linear-scan cold JIT tier
+//!   (`TierName::Fast`) delegating directly to [`crate::Optimizer::fast`] (`EmitProfile::Fast`)
+//!   with zero runtime overhead.
 
 use blaze_lir::Verified;
 use blaze_own::Alloc;
 use blaze_tier::{Arch, Emitted, Machine, Names, Tier, TierError, TierName};
 
 use crate::{EmitError, Isa, Os, RecordEmitError, emit_record};
+
+/// The Fast tier: zero-midend, RPO-layout, single-pass bitmask linear-scan cold JIT codegen
+/// (`Optimizer::fast()` / `EmitProfile::Fast`) for AArch64 and x86-64.
+///
+/// Delegates directly to [`crate::Optimizer::fast`] with zero mid-end rounds and zero runtime
+/// overhead, retagging any [`TierError`] to [`TierName::Fast`] so every refusal obeys the seam
+/// contract ("Every variant names the tier").
+pub struct FastTier;
+
+impl Tier for FastTier {
+    const NAME: TierName = TierName::Fast;
+
+    #[inline]
+    fn emit<'a>(
+        &self,
+        func: Verified<'_>,
+        names: &dyn Names,
+        machine: Machine,
+        alloc: Alloc<'a>,
+    ) -> Result<Emitted<'a>, TierError> {
+        if machine.os == blaze_tier::Os::Device {
+            return Err(TierError::Machine { tier: Self::NAME, machine });
+        }
+        crate::Optimizer::fast()
+            .emit(func, names, machine, alloc)
+            .map_err(|err| retag_tier_error(err, Self::NAME))
+    }
+}
+
+/// Retags a [`TierError`] raised inside [`crate::Optimizer::fast`] so every refusal emitted by
+/// [`FastTier`] names `tier` (`TierName::Fast`).
+#[inline]
+fn retag_tier_error(err: TierError, tier: TierName) -> TierError {
+    match err {
+        TierError::Refused { inst, what, .. } => TierError::Refused { tier, inst, what },
+        TierError::NoName { of, .. } => TierError::NoName { tier, of },
+        TierError::Machine { machine, .. } => TierError::Machine { tier, machine },
+        TierError::Table { error, .. } => TierError::Table { tier, error },
+        TierError::TooLarge { what, .. } => TierError::TooLarge { tier, what },
+        TierError::Record { error, .. } => TierError::Record { tier, error },
+        TierError::Pass { pass, error, .. } => TierError::Pass { tier, pass, error },
+        TierError::PassBrokeVerify { pass, why, .. } => {
+            TierError::PassBrokeVerify { tier, pass, why }
+        }
+    }
+}
 
 /// The Reference tier: every value in its stack cell, arm64 only.
 pub struct Reference;
@@ -98,6 +149,94 @@ pub(crate) fn legalize_refused(tier: TierName, why: blaze_lir::legalize::Legaliz
         blaze_lir::legalize::LegalizeError::Full { table } => TierError::TooLarge { tier, what: table },
         blaze_lir::legalize::LegalizeError::Verify(_) => {
             TierError::Refused { tier, inst: None, what: "legalize's output does not verify (a bug of blaze-lir's legalize)" }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use blaze_lir::verify;
+    use blaze_own::{Alloc, Vec};
+    use blaze_tier::record::{encode, read, seal};
+    use blaze_tier::{Arch, Machine, Named, Names, Os, Outside, RoutinePlaces, Tier, TierError, TierName, first_tier};
+
+    use super::FastTier;
+
+    struct Nameless;
+
+    impl Names for Nameless {
+        fn name(&self, _: Outside) -> Option<Named<'_>> {
+            None
+        }
+
+        fn routines(&self) -> RoutinePlaces {
+            RoutinePlaces::NONE
+        }
+    }
+
+    #[test]
+    fn fast_tier_compiles_real_lir_to_code_record_arm64_and_x86_64() {
+        assert_eq!(FastTier::NAME, TierName::Fast);
+
+        let func = crate::tests::sum_func();
+        let verified = verify(func.view()).expect("sum_func must be verified LIR");
+
+        let arm64 = Machine {
+            arch: Arch::Arm64,
+            os: if cfg!(target_os = "macos") { Os::MacOs } else { Os::Linux },
+            features: Machine::LSE,
+        };
+        assert_eq!(first_tier(func.view(), arm64, false), FastTier::NAME);
+        let a64_emitted = FastTier
+            .emit(verified, &Nameless, arm64, Alloc::global())
+            .expect("FastTier must emit verified arm64 LIR");
+        assert!(!a64_emitted.code.is_empty(), "FastTier arm64 code must be non-empty");
+        assert!(!a64_emitted.is_x86_64, "arm64 record must not set is_x86_64");
+        let a64_sealed = seal(a64_emitted).expect("FastTier arm64 Emitted must seal");
+        let mut a64_bytes = Vec::new_in(Alloc::global());
+        encode(&a64_sealed, &mut a64_bytes);
+        let a64_view = read(a64_bytes.as_slice()).expect("sealed FastTier arm64 CodeRecord must read");
+        assert!(!a64_view.code().is_empty());
+        assert!(!a64_view.is_x86_64());
+
+        let x64 = Machine {
+            arch: Arch::X86_64,
+            os: Os::Linux,
+            features: Machine::X64_LEVEL,
+        };
+        assert_eq!(first_tier(func.view(), x64, false), FastTier::NAME);
+        let x64_emitted = FastTier
+            .emit(verified, &Nameless, x64, Alloc::global())
+            .expect("FastTier must emit verified x86-64 LIR");
+        assert!(!x64_emitted.code.is_empty(), "FastTier x86-64 code must be non-empty");
+        assert!(x64_emitted.is_x86_64, "x86-64 record must set is_x86_64");
+        let x64_sealed = seal(x64_emitted).expect("FastTier x86-64 Emitted must seal");
+        let mut x64_bytes = Vec::new_in(Alloc::global());
+        encode(&x64_sealed, &mut x64_bytes);
+        let x64_view = read(x64_bytes.as_slice()).expect("sealed FastTier x86-64 CodeRecord must read");
+        assert!(!x64_view.code().is_empty());
+        assert!(x64_view.is_x86_64());
+    }
+
+    #[test]
+    fn fast_tier_refuses_gpu_and_device_machines_naming_fast() {
+        let func = crate::tests::sum_func();
+        let verified = verify(func.view()).expect("sum_func must be verified LIR");
+
+        for machine in [
+            Machine { arch: Arch::Nvptx64, os: Os::Device, features: 0 },
+            Machine { arch: Arch::Amdgpu, os: Os::Device, features: 0 },
+            Machine { arch: Arch::Arm64, os: Os::Device, features: 0 },
+        ] {
+            let err = FastTier
+                .emit(verified, &Nameless, machine, Alloc::global())
+                .err()
+                .expect("FastTier must refuse GPU and Device machines");
+            assert_eq!(
+                err,
+                TierError::Machine { tier: TierName::Fast, machine },
+                "FastTier refusal must name TierName::Fast, never leak Optimizer"
+            );
         }
     }
 }

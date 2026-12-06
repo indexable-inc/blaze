@@ -16,15 +16,27 @@
 //!   [`GpuFrameAlloc`], 32-bit bindless [`TexId`] [`DescriptorHeap`], compile-time inferred
 //!   [`BarrierCmd`]s & [`TimelineSignal`]s, thin PSOs ([`ThinRasterDesc`], [`PipelineKey`]), and
 //!   bounded unified-kernel [`UnifiedCmdBuf`] (`spawn_wave`, `kick_meshlet`).
-//! - [`compute`]: safe disjoint output views ([`compute::Out`], [`Chunks`], [`Tiles`]), dispatch
-//!   verification ([`Grid`], [`LaunchProof`], [`check_launch`]), and phased workgroup shared memory
-//!   ([`SharedMem`], [`SharedWrite`] → `.barrier()` → [`SharedRead`]).
-//! - [`mod@layout`]: CuTe-style 2D tile layouts ([`Layout`], [`Swizzle`]), sealed address-space markers
-//!   ([`Global`], [`Shared`], [`TensorMem`], [`Reg`]), static bank-conflict proofs
-//!   ([`check_bank_conflicts`] → [`ConflictFreeProof`]), typed [`TileView`]s, and linear async DMA
-//!   tokens ([`AsyncCopyToken`] → `.wait()` → `TileView<Shared>`).
+//! - [`compute`]: safe disjoint output views ([`compute::Out`], [`Chunks`], [`Tiles`]), Dex-style
+//!   typed index sets ([`IndexSet`], [`RangeIx`], [`ProdIx`], [`TiledIx`], [`IxSlice`]),
+//!   write-once Destination-Passing Style ([`DpsOut`]), dispatch verification ([`Grid`],
+//!   [`LaunchProof`], [`check_launch`]), and phased workgroup shared memory ([`SharedMem`],
+//!   [`SharedWrite`] → `.barrier()` → [`SharedRead`]).
+//! - [`mod@layout`]: CuTe-style 2D and hierarchical N-D tile layouts ([`Layout`], [`CuteLayout`],
+//!   [`TvLayout`], [`Swizzle`]), TileLang 3-stage layout inference ([`infer_tile_layouts`]),
+//!   sealed address-space markers ([`Global`], [`Shared`], [`TensorMem`], [`Reg`]), static
+//!   bank-conflict proofs ([`check_bank_conflicts`] → [`ConflictFreeProof`]), typed [`TileView`]s,
+//!   and linear async DMA tokens ([`AsyncCopyToken`] → `.wait()` → `TileView<Shared>`).
 //! - [`schedule`]: multi-vendor accelerator capability models ([`TargetModel`]), declarative
-//!   [`Schedule`] IR, and static verification ([`verify_schedule`] → [`VerifiedSchedule`]).
+//!   [`Schedule`] IR, static verification ([`verify_schedule`] → [`VerifiedSchedule`]), Exo 2
+//!   schedule rewrites ([`LoopNest`], [`LoopCursor`]), Helion late config binding ([`LateConfig`],
+//!   [`ConfigSpace`], [`bind_config`] → [`BoundKernel`]), and Futhark incremental flattening
+//!   ([`FlattenedKernelSet`], [`FlattenVersion`]).
+//! - [`spmd`]: zero-cost SPMD uniformity wrappers ([`Uniform`], [`SubgroupUniform`],
+//!   [`spmd::Varying`]) matching `blaze-typeck`'s 3-level join-semilattice.
+//! - [`diff`]: zero-allocation forward-mode JVP and reverse-mode AD (`bwd_diff`, [`Accum`],
+//!   [`PrimalTape`]) over [`emit::IrFn`] shaders.
+//! - [`emit_lir`]: real [`BoundKernel`] → `blaze_lir::Func` → `blaze-gpu-emit` verified
+//!   Metal 4 / MSL 4.1, WGSL, and SPIR-V 1.6 lowering bridge carrying [`blaze_gpu_emit::GpuSafetyCert`].
 //! - [`worklist`]: algebraic [`Monoid`] tree reductions ([`reduce_tree`], [`reduce_seq`]), bounded
 //!   `#![no_std]` persistent wavefront [`Worklist`]s ([`run_worklist`]), and fused online-softmax
 //!   [`flash_attention_f32`] vs [`naive_attention_f32`].
@@ -49,6 +61,7 @@ pub mod cpu;
 pub mod diff;
 pub mod emit;
 pub mod emit_abi;
+pub mod emit_lir;
 pub mod entry;
 pub mod fft;
 pub mod intrinsic;
@@ -58,6 +71,7 @@ pub mod math;
 pub mod ray;
 pub mod schedule;
 pub mod slug;
+pub mod spmd;
 pub mod vec;
 pub mod vessel_blueprint;
 pub mod worklist;
@@ -69,12 +83,22 @@ pub use abi::{
     StageWriteKind, TexDesc256, TexId, ThinRasterDesc, TimelineSignal, UnifiedCmd, UnifiedCmdBuf, Viewport,
 };
 pub use compute::{
-    Chunks, Grid, LaunchError, LaunchProof, SharedMem, SharedRead, SharedWrite, Tiles, check_launch,
-    check_launch_covered, check_launch_entry_covered, check_launch_grid, workgroup_barrier,
-    workgroup_shared,
+    Chunks, DpsOut, Grid, IndexSet, IxSlice, LaunchError, LaunchProof, ProdIx, RangeIx, SharedMem,
+    SharedRead, SharedWrite, TiledIx, Tiles, check_launch, check_launch_covered,
+    check_launch_entry_covered, check_launch_grid, workgroup_barrier, workgroup_shared,
+};
+pub use diff::{
+    Accum, AccumMode, BwdGrads, DiffArena, DiffError, DiffLang, EvalVal, MAX_BWD_PARAMS,
+    MAX_TAPE_STMTS, MAX_UNROLL_ITERS, PrimalTape, emit_msl_bwd_diff, emit_msl_bwd_diff_with,
+    emit_msl_symbolic_grad, emit_msl_symbolic_jvp, emit_wgsl_bwd_diff, emit_wgsl_bwd_diff_with,
+    emit_wgsl_symbolic_grad, emit_wgsl_symbolic_jvp, eval_bwd_diff_fn, eval_symbolic_grad_fn,
 };
 pub use emit_abi::{
     RootField, RootFieldTy, UnifiedKernelDesc, UnifiedKernelKind, emit_unified_msl, emit_unified_wgsl,
+};
+pub use emit_lir::{
+    CompiledGpuKernel, GpuBackendTarget, LowerGpuError, compile_bound_kernel_verified,
+    lower_bound_kernel_to_lir,
 };
 pub use entry::{
     AddressMode, Code, Entries, Entry, EntryDesc, Field, FieldKind, Filter, Flat, HostTexture2d,
@@ -87,12 +111,21 @@ pub use entry::{
 };
 pub use gpu_macros::{Pod, ShaderStruct, Varyings, fragment, helper, kernel, vertex};
 pub use layout::{
-    AccessAxis, AsyncCopyToken, BankConfig, BankConflict, ConflictFreeProof, Global, Layout, MemorySpace, Reg, Shared,
-    SpaceKind, Swizzle, TensorMem, TileView, check_bank_conflicts, start_async_copy,
+    AccessAxis, AsyncCopyToken, BankConfig, BankConflict, ConflictFreeProof, CuteLayout, Global,
+    Layout, LayoutAlgebraError, LayoutConstraintKind, LayoutEdge, LayoutEdgeKind, LayoutGraph,
+    LayoutInferError, LayoutNode, LayoutSolution, MAX_EDGES, MAX_MODES, MAX_NODES, MemorySpace,
+    Mode, Reg, Shared, SpaceKind, Swizzle, TensorMem, TileView, TvLayout, check_bank_conflicts,
+    infer_tile_layouts, make_tv_layout, start_async_copy,
 };
 pub use mat::{Mat2, Mat3, Mat4};
 pub use ray::{Candidate, Hit, HostTlas, ProceduralAabb, Ray, RayFlags, RayQuery, RtHit, Tlas, Triangle};
-pub use schedule::{OptGoal, Schedule, ScheduleError, TargetModel, Vendor, VerifiedSchedule, verify_schedule};
+pub use schedule::{
+    AxisBinding, BoundKernel, ConfigSpace, FlattenVersion, FlattenedKernelSet, LateConfig,
+    LoopAxis, LoopCursor, LoopNest, MAX_BUFFERS as MAX_SCHEDULE_BUFFERS, MAX_CONFIG_CANDIDATES,
+    MAX_LOOPS, OptGoal, RewriteError, Schedule, ScheduleError, StagedBuf, TargetModel, Vendor,
+    VerifiedSchedule, bind_config, verify_schedule,
+};
+pub use spmd::{SubgroupUniform, Uniform, Varying as SpmdVarying};
 pub use worklist::{
     AddF32, AddU32, AttentionError, MaxF32, MinF32, Monoid, Worklist, WorklistFull, WorklistStats,
     flash_attention_f32, naive_attention_f32, reduce_seq, reduce_tree, run_worklist,
@@ -101,7 +134,8 @@ pub use worklist::{
 /// What a shader module starts with: `use gpu::prelude::*;`.
 pub mod prelude {
     pub use crate::compute::{
-        Chunks, Grid, SharedMem, SharedRead, SharedWrite, Tiles, workgroup_barrier, workgroup_shared,
+        Chunks, DpsOut, Grid, IndexSet, IxSlice, ProdIx, RangeIx, SharedMem, SharedRead,
+        SharedWrite, TiledIx, Tiles, workgroup_barrier, workgroup_shared,
     };
     pub use crate::entry::{
         AddressMode, Filter, Flat, InstanceIndex, Linear, Position, RawOut, Sampler, Texture2d,
@@ -109,8 +143,9 @@ pub mod prelude {
     };
     pub use crate::intrinsic::{discard, dpdx, dpdy, fwidth};
     pub use crate::layout::{
-        AccessAxis, AsyncCopyToken, BankConfig, Global, Layout, MemorySpace, Reg, Shared, SpaceKind, Swizzle,
-        TensorMem, TileView,
+        AccessAxis, AsyncCopyToken, BankConfig, CuteLayout, Global, Layout, LayoutConstraintKind,
+        LayoutEdgeKind, LayoutGraph, LayoutNode, MemorySpace, Mode, Reg, Shared, SpaceKind,
+        Swizzle, TensorMem, TileView, TvLayout, infer_tile_layouts,
     };
     pub use crate::mat::{Mat2, Mat3, Mat4};
     pub use crate::math::{
@@ -119,7 +154,12 @@ pub mod prelude {
         rsqrt, saturate, select, sign, sin, smoothstep, sqrt, step, tan, to_f32, to_u32, trunc,
     };
     pub use crate::ray::{Candidate, Hit, ProceduralAabb, Ray, RayFlags, RayQuery, RtHit, Tlas, Triangle};
-    pub use crate::schedule::{OptGoal, Schedule, TargetModel, Vendor, VerifiedSchedule};
+    pub use crate::schedule::{
+        AxisBinding, BoundKernel, ConfigSpace, FlattenVersion, FlattenedKernelSet, LateConfig,
+        LoopAxis, LoopCursor, LoopNest, OptGoal, Schedule, TargetModel, Vendor, VerifiedSchedule,
+        bind_config,
+    };
+    pub use crate::spmd::{SubgroupUniform, Uniform, Varying as SpmdVarying};
     pub use crate::vec::{
         IVec2, IVec3, IVec4, UVec2, UVec3, UVec4, Vec2, Vec3, Vec4, ivec2, ivec3, ivec4, uvec2, uvec3, uvec4, vec2,
         vec3, vec4,

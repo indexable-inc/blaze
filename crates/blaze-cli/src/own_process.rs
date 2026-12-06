@@ -3115,6 +3115,7 @@ bstd::soa::soa! {
     struct SymbolTierRow, SymbolTierCols, SymbolTierRef {
         symbol: [u8; 32] => symbols / symbols_mut,
         flags: SymbolTierFlags => flags / flags_mut,
+        tier: TierName => tiers / tiers_mut,
         pgo_weight: u64 => pgo_weights / pgo_weights_mut,
         observed_heat: u32 => observed_heats / observed_heats_mut,
         promoted_idx: u32 => promoted_indices / promoted_indices_mut,
@@ -3171,6 +3172,7 @@ impl<'id, 't> SymbolTierTable<'id, 't> {
             SymbolTierRow {
                 symbol: sym,
                 flags: SymbolTierFlags::EMPTY,
+                tier: TierName::Fast,
                 pgo_weight: 0,
                 observed_heat: 0,
                 promoted_idx: PROMOTED_NONE,
@@ -3209,11 +3211,30 @@ impl<'id, 't> SymbolTierTable<'id, 't> {
 
     fn mark_loaded_opt<A: Allocator>(&mut self, alloc: &BrandedAlloc<'id, A>, sym: [u8; 32]) {
         let row = self.ensure_row(alloc, sym);
+        self.cols.tiers_mut()[row] = TierName::Optimizer;
         let flags = &mut self.cols.flags_mut()[row];
         if (*flags & SymbolTierFlags::LOADED_OPT).is_empty() {
             *flags |= SymbolTierFlags::LOADED_OPT;
             self.loaded_opt_count = self.loaded_opt_count.saturating_add(1);
         }
+    }
+
+    /// Records that `sym` was compiled/published on the cold [`TierName::Fast`] JIT path,
+    /// preserving [`TierName::Optimizer`] if `sym` was already loaded or promoted at opt tier.
+    fn record_fast_compiled<A: Allocator>(&mut self, alloc: &BrandedAlloc<'id, A>, sym: [u8; 32]) {
+        let row = self.ensure_row(alloc, sym);
+        let flags = self.cols.flags()[row];
+        if (flags & (SymbolTierFlags::LOADED_OPT | SymbolTierFlags::HAS_PROMOTED)).is_empty()
+            && self.cols.tiers()[row] != TierName::Optimizer
+        {
+            self.cols.tiers_mut()[row] = TierName::Fast;
+        }
+    }
+
+    #[cfg(test)]
+    #[inline]
+    fn active_tier(&self, sym: &[u8; 32]) -> Option<TierName> {
+        self.row_of(sym).map(|r| self.cols.tiers()[r])
     }
 
     #[inline]
@@ -3262,6 +3283,7 @@ impl<'id, 't> SymbolTierTable<'id, 't> {
         prom: OptPromoted<'t>,
     ) {
         let row = self.ensure_row(alloc, sym);
+        self.cols.tiers_mut()[row] = TierName::Optimizer;
         let pidx = self.cols.promoted_indices()[row];
         if pidx == PROMOTED_NONE {
             let new_idx = u32::try_from(self.promoted.len()).expect("promoted opt index fits u32");
@@ -5218,6 +5240,9 @@ where
                                     new_cached_ready,
                                 );
                                 *served = served.saturating_add(1);
+                                if !lazy.image_sources().0.is_opt_served_on_first_need(&symbol.0) {
+                                    tier_table.record_fast_compiled(brand_alloc, symbol.0);
+                                }
                                 dock.record_symbol(JitTier::Jit, elapsed_ms_of(child.now()));
                                 if !dock.handles_jit_ui() {
                                     lazy.watch().see(Step::Answers);
@@ -5328,6 +5353,9 @@ where
                                 .map_err(LoopError::Parent)?;
                             if published {
                                 *served = served.saturating_add(1);
+                                if !lazy.image_sources().0.is_opt_served_on_first_need(&symbol.0) {
+                                    tier_table.record_fast_compiled(brand_alloc, symbol.0);
+                                }
                                 dock.record_symbol(JitTier::Jit, elapsed_ms_of(child.now()));
                                 if !dock.handles_jit_ui() {
                                     lazy.watch().see(Step::Answers);
@@ -5520,6 +5548,9 @@ where
                     .map_err(LoopError::Parent)?;
                 if published {
                     *served = served.saturating_add(1);
+                    if !lazy.image_sources().0.is_opt_served_on_first_need(&sym) {
+                        tier_table.record_fast_compiled(brand_alloc, sym);
+                    }
                     dock.record_symbol(JitTier::Jit, elapsed_ms_of(child.now()));
                     if !dock.handles_jit_ui() {
                         lazy.watch().see(Step::Answers);
@@ -5835,6 +5866,7 @@ where
                         )
                         .map_err(LoopError::Parent)?;
                     let _ = finished;
+                    tier_table.record_fast_compiled(brand_alloc, done.symbol);
                     true
                 }
                 Err(refusal) => {
@@ -6343,6 +6375,9 @@ where
                                                                 &mut new_cached_ready,
                                                             );
                                                             served = served.saturating_add(1);
+                                                            if !lazy.image_sources().0.is_opt_served_on_first_need(&sym.0) {
+                                                                tier_table.record_fast_compiled(brand_alloc, sym.0);
+                                                            }
                                                             dock.record_symbol(JitTier::Jit, elapsed_ms_of(child.now()));
                                                             if !dock.handles_jit_ui() {
                                                                 lazy.watch().see(Step::Answers);
@@ -7535,7 +7570,7 @@ mod tests {
                 grace: Duration::from_secs(2),
             };
             let mut child = SimChild::new(&acts, seed, ProcId(99));
-            let (ran, promoted_a, promoted_b) = with_brand(|brand| {
+            let (ran, promoted_a, promoted_b, tier_main, tier_a, tier_b) = with_brand(|brand| {
                 let brand_alloc = BrandedAlloc::new(alloc, brand);
                 let mut tier_table = LinearGuard::new(SymbolTierTable::new(), |t: SymbolTierTable<'_, '_>| {
                     t.drop_with(&brand_alloc);
@@ -7566,7 +7601,10 @@ mod tests {
                 .unwrap_or_else(|e| panic!("seed {seed} failed: {e:?}"));
                 let promoted_a = tier_table.promoted_of(&sym_of(M_A)).is_some();
                 let promoted_b = tier_table.promoted_of(&sym_of(M_B)).is_some();
-                (ran, promoted_a, promoted_b)
+                let tier_main = tier_table.active_tier(&sym_of(M_MAIN));
+                let tier_a = tier_table.active_tier(&sym_of(M_A));
+                let tier_b = tier_table.active_tier(&sym_of(M_B));
+                (ran, promoted_a, promoted_b, tier_main, tier_a, tier_b)
             });
 
             assert_eq!(ran.status, 0, "seed {seed}: clean exit");
@@ -7583,7 +7621,11 @@ mod tests {
             if pool.max_concurrent_compiles >= 2 {
                 saw_parallel = true;
             }
-            // A succeeded Tier-1 opt promotion; B failed and emitted Skip cleanly.
+            // Cold symbols record TierName::Fast; A succeeded Tier-1 opt promotion to
+            // TierName::Optimizer; B failed tier-up and emitted Skip cleanly, staying at Fast.
+            assert_eq!(tier_main, Some(TierName::Fast), "seed {seed}: MAIN must record TierName::Fast");
+            assert_eq!(tier_a, Some(TierName::Optimizer), "seed {seed}: promoted A must record TierName::Optimizer");
+            assert_eq!(tier_b, Some(TierName::Fast), "seed {seed}: unpromoted B must stay TierName::Fast");
             assert!(promoted_a, "seed {seed}: A must be promoted to opt");
             assert!(!promoted_b, "seed {seed}: B failed and must not be in promoted_opt");
             assert_eq!(pool.tier_up_dispatches, 2, "seed {seed}: both A and B dispatched to Tier-1 pool");
@@ -9107,6 +9149,11 @@ mod tests {
             let sym0 = blaze_blake3::hash(&0u32.to_le_bytes());
             let sym12 = blaze_blake3::hash(&12u32.to_le_bytes());
             let sym1 = blaze_blake3::hash(&1u32.to_le_bytes());
+            table.record_fast_compiled(&alloc, sym1);
+            table.record_fast_compiled(&alloc, sym12);
+            assert_eq!(table.active_tier(&sym1), Some(TierName::Fast));
+            assert_eq!(table.active_tier(&sym12), Some(TierName::Optimizer));
+            assert_eq!(table.active_tier(&sym0), Some(TierName::Optimizer));
             assert_eq!(table.weight(&sym12), 120);
             assert!(table.should_skip_tier_up(&sym0));
             assert!(!table.should_skip_tier_up(&sym1));

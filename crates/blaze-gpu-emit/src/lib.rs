@@ -78,6 +78,7 @@ pub use structurize::{
     SwitchArm, structurize, structurize_planted,
 };
 pub use uniformity::{
-    Uniformity, UniformityReport, verify_uniformity, verify_uniformity_planted,
+    CalleeUniformitySummary, Uniformity, UniformityReport, analyze_module_uniformity,
+    tighten_requirement, verify_uniformity, verify_uniformity_planted,
 };
 pub use wgsl::{WgslOpts, emit_wgsl, emit_wgsl_safe, emit_wgsl_unchecked_opt_out};

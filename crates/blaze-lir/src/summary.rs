@@ -50,6 +50,11 @@ pub struct FnSummary {
     /// one non-volatile `load` or `store`, and is used solely by non-volatile loads/stores and
     /// constant-offset `ptr_add`s — passing a `slot_addr` unlocks post-inline SROA.
     pub sroa_ptr_param_mask: u64,
+    /// Bit `i` is set if entry parameter `i` (`i < 64`) may escape the function (stored as a
+    /// value into memory, returned, cast to integer, or passed to an unknown/escaping callee).
+    /// `u64::MAX` when the function has >64 entry parameters or a malformed view; `0` means
+    /// every entry parameter is proven non-escaping.
+    pub escape_mask: u64,
     /// Canonical BLAKE3 digest over all summary fields for incremental ThinLTO early cutoff.
     pub summary_hash: [u8; 32],
 }
@@ -90,9 +95,30 @@ impl FnSummary {
         compute_impl(view, true, alloc)
     }
 
+    /// Returns `true` iff entry parameter `param_idx` is proven not to escape this function.
+    #[inline]
+    pub const fn param_non_escaping(&self, param_idx: usize) -> bool {
+        param_idx < 64 && (self.escape_mask & (1u64 << param_idx)) == 0
+    }
+
+    /// Returns `true` iff every entry parameter is proven not to escape this function.
+    #[inline]
+    pub const fn all_params_non_escaping(&self) -> bool {
+        self.escape_mask == 0
+    }
+
+    /// Returns a copy of this summary with `escape_mask` replaced (e.g. after bottom-up
+    /// interprocedural SCC refinement) and `summary_hash` recomputed.
+    #[inline]
+    pub fn with_escape_mask(mut self, escape_mask: u64) -> Self {
+        self.escape_mask = escape_mask;
+        self.summary_hash = self.compute_hash();
+        self
+    }
+
     /// Computes the canonical BLAKE3 hash over all summary fields (excluding `summary_hash`).
     fn compute_hash(&self) -> [u8; 32] {
-        let mut h = blaze_ids::Hasher::new("blaze v2 lir fn_summary 1");
+        let mut h = blaze_ids::Hasher::new("blaze v2 lir fn_summary 2");
         h.update(&self.insts.to_le_bytes());
         h.update(&self.blocks.to_le_bytes());
         let flags: u8 = (self.has_loops as u8)
@@ -105,6 +131,7 @@ impl FnSummary {
         h.update(&[flags, self.inline_attr as u8]);
         h.update(&self.const_param_mask.to_le_bytes());
         h.update(&self.sroa_ptr_param_mask.to_le_bytes());
+        h.update(&self.escape_mask.to_le_bytes());
         h.finish().0
     }
 }
@@ -225,6 +252,7 @@ fn compute_impl<A: Allocator>(
     let mut ptr_escaped = 0u64;
     let mut saw_back_or_self_edge = false;
     let mut saw_forward_val_ref = false;
+    let mut saw_malformed = false;
 
     // Single linear pass over blocks and their instructions.
     for b in 0..blocks {
@@ -258,6 +286,9 @@ fn compute_impl<A: Allocator>(
                         }
                     }
                     Word::Block(to) => {
+                        if (to as usize) >= blocks {
+                            saw_malformed = true;
+                        }
                         if (to as usize) <= b {
                             saw_back_or_self_edge = true;
                         }
@@ -302,6 +333,7 @@ fn compute_impl<A: Allocator>(
                         }
                         is_closed = false;
                         saw_back_or_self_edge = true;
+                        saw_malformed = true;
                     }
                 }
             }
@@ -473,6 +505,13 @@ fn compute_impl<A: Allocator>(
     };
 
     let sroa_ptr_param_mask = (ptr_candidate & ptr_used) & !ptr_escaped;
+    let escape_mask = if saw_malformed || entry_params.len() > 64 {
+        u64::MAX
+    } else if tracked_params == 0 {
+        0
+    } else {
+        crate::simplify::escape::summarize_escape(view, alloc).param_escapes
+    };
 
     let mut summary = FnSummary {
         insts: len as u32,
@@ -487,6 +526,7 @@ fn compute_impl<A: Allocator>(
         inline_attr: attrs.inline(),
         const_param_mask,
         sroa_ptr_param_mask,
+        escape_mask,
         summary_hash: [0u8; 32],
     };
     summary.summary_hash = summary.compute_hash();
@@ -586,4 +626,63 @@ fn is_acyclic_kahn<A: Allocator>(
         }
     }
     Ok(done == blocks)
+}
+
+#[cfg(test)]
+mod tests {
+    use blaze_own::testing::TestHeap;
+
+    use super::*;
+    use crate::{
+        BlockKind,
+        builder::{Builder, Full, MemAttrs, Param, Variadic},
+        func::Conv,
+    };
+
+    #[test]
+    fn summary_tracks_non_escaping_vs_escaping_params_and_updates_hash() {
+        // Non-escaping pointer consumer: fn(p: ptr) -> i64 { return load p; }
+        let mut b = Builder::<TestHeap, Full>::new_in(32, TestHeap);
+        let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::PTR)], &[Param::of(Ty::I64)]);
+        b.set_signature(sig);
+        let entry = b.create_block(BlockKind::Normal);
+        b.begin(entry);
+        let p = b.param(Ty::PTR);
+        let v = b.load(Ty::I64, Flags::NONE, p, 0, MemAttrs::default());
+        b.ret(&[v]);
+        let func = b.finish_checked().unwrap();
+
+        let sum = FnSummary::compute(func.view(), &TestHeap);
+        assert_eq!(sum.escape_mask, 0);
+        assert!(sum.param_non_escaping(0));
+        assert!(sum.all_params_non_escaping());
+
+        let refined = sum.with_escape_mask(1);
+        assert_eq!(refined.escape_mask, 1);
+        assert!(!refined.param_non_escaping(0));
+        assert!(!refined.all_params_non_escaping());
+        assert_ne!(
+            refined.summary_hash, sum.summary_hash,
+            "escape_mask must participate in FnSummary::summary_hash"
+        );
+
+        // Escaping pointer consumer: fn(p: ptr, out: ptr) { store p into out; }
+        let mut b2 = Builder::<TestHeap, Full>::new_in(32, TestHeap);
+        let sig2 = b2.sig(Conv::C, Variadic::No, &[Param::of(Ty::PTR), Param::of(Ty::PTR)], &[]);
+        b2.set_signature(sig2);
+        let e2 = b2.create_block(BlockKind::Normal);
+        b2.begin(e2);
+        let p0 = b2.param(Ty::PTR);
+        let out = b2.param(Ty::PTR);
+        b2.store(Flags::NONE, p0, out, 0, MemAttrs::default());
+        b2.ret(&[]);
+        let func2 = b2.finish_checked().unwrap();
+
+        let sum2 = FnSummary::compute(func2.view(), &TestHeap);
+        assert_eq!(sum2.escape_mask & 1, 1, "stored pointer param 0 must be marked escaping");
+        assert_eq!(sum2.escape_mask & 2, 0, "destination address param 1 must stay non-escaping");
+        assert!(!sum2.param_non_escaping(0));
+        assert!(sum2.param_non_escaping(1));
+        assert!(!sum2.all_params_non_escaping());
+    }
 }

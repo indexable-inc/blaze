@@ -480,18 +480,22 @@ pub fn specialize_guarded_value<A: Allocator + Copy>(
 
 /// **Speculative Runtime Alias Guarding (unlocking SIMD on ambiguous-alias pointer loops)**:
 ///
-/// Emits an O(1) 4-instruction unsigned wraparound non-overlap check at entry:
+/// First attempts [`auto_vectorize_loops`]; if zero loops vectorize, returns the original function
+/// unchanged without cloning or inserting a guard. Otherwise emits an O(1) overflow-safe unsigned
+/// wraparound non-overlap check at entry:
 /// ```text
 /// d_addr     = ptr_addr(dst)
 /// s_addr     = ptr_addr(src)
-/// bytes      = len * elem_bytes          (or `len << log2(elem_bytes)` for power-of-2)
+/// no_ovf     = len <= (ptr_max / elem_bytes)     (omitted when `elem_bytes == 1`)
+/// bytes      = len * elem_bytes                  (or `len << log2(elem_bytes)` for power-of-2)
 /// diff1      = d_addr - s_addr
 /// diff2      = s_addr - d_addr
-/// no_overlap = (diff1 >= bytes) & (diff2 >= bytes)
+/// fast_cond  = no_ovf & (diff1 >= bytes) & (diff2 >= bytes)
 /// ```
-/// Over modulo-2^W arithmetic, `(d - s) >= bytes && (s - d) >= bytes` holds if and only if
-/// `[dst, dst + bytes)` and `[src, src + bytes)` are completely disjoint (or `bytes == 0`):
-/// overlapping ranges (including `dst == src` and partial overlaps `dst = src + 4`) fail the
+/// Over modulo-2^W arithmetic, `no_ovf && (d - s) >= bytes && (s - d) >= bytes` holds if and only
+/// if `len * elem_bytes` does not overflow pointer width AND `[dst, dst + bytes)` and
+/// `[src, src + bytes)` are completely disjoint (or `bytes == 0`): overlapping ranges (including
+/// `dst == src` and partial overlaps `dst = src + 4`) or overflowing `len * elem_bytes` fail the
 /// check and execute the untouched scalar fallback arm, while disjoint ranges branch into the
 /// auto-vectorized fast arm.
 pub fn guard_alias_for_simd<A: Allocator + Copy>(
@@ -504,7 +508,14 @@ pub fn guard_alias_for_simd<A: Allocator + Copy>(
 ) -> Result<SpeculateOutput<A>, SimplifyError> {
     let entry_params = view.params(Block(0));
     let param_count = entry_params.len();
+    let ptr_bits = view.head.ptr_bits;
+    let ptr_max: u64 = if ptr_bits >= 64 {
+        u64::MAX
+    } else {
+        (1u64 << ptr_bits) - 1
+    };
     if elem_bytes == 0
+        || elem_bytes > ptr_max
         || dst_param >= param_count
         || src_param >= param_count
         || len_param >= param_count
@@ -516,7 +527,6 @@ pub fn guard_alias_for_simd<A: Allocator + Copy>(
         });
     }
 
-    let ptr_bits = view.head.ptr_bits;
     let ptr_int = Ty::int(ptr_bits).unwrap_or(Ty::I64);
     let dst_ty = view.ty(Value(to_u32(entry_params.start + dst_param)));
     let src_ty = view.ty(Value(to_u32(entry_params.start + src_param)));
@@ -534,7 +544,14 @@ pub fn guard_alias_for_simd<A: Allocator + Copy>(
     }
 
     // Build the vectorized fast-path candidate (shares identical metadata tables with `view`).
+    // If vectorization did not transform any loop, return immediately without cloning the body!
     let fast_vec = auto_vectorize_loops(view, alloc)?;
+    if fast_vec.stats.loops_vectorized == 0 {
+        return Ok(SpeculateOutput {
+            func: fast_vec.func,
+            stats: SpeculateStats::default(),
+        });
+    }
     let fast_view = fast_vec.func.view();
     let fast_entry = 1u32;
     let slow_entry = 1u32 + to_u32(fast_view.blocks());
@@ -542,7 +559,7 @@ pub fn guard_alias_for_simd<A: Allocator + Copy>(
     let mut func = view.to_func_in(alloc);
     clear_code_columns(&mut func);
 
-    // Block 0: O(1) runtime non-overlap alias guard.
+    // Block 0: O(1) overflow-safe runtime non-overlap alias guard.
     func.block_starts.push(0);
     func.block_kinds.push(block_kind_byte(BlockKind::Normal));
     let mut new_params: Vec<u32, A> = Vec::with_capacity_in(param_count, alloc);
@@ -558,6 +575,12 @@ pub fn guard_alias_for_simd<A: Allocator + Copy>(
     } else {
         push_inst(&mut func, Op::Zext, Flags::NONE, ptr_int, at(&new_params, len_param), 0)
     };
+    let no_ovf = if elem_bytes > 1 {
+        let k_max_len = push_iconst(&mut func, ptr_int, ptr_max / elem_bytes);
+        Some(push_icmp(&mut func, IntCond::Ule, len_w, k_max_len))
+    } else {
+        None
+    };
     let bytes = if elem_bytes == 1 {
         len_w
     } else if elem_bytes.is_power_of_two() {
@@ -572,7 +595,11 @@ pub fn guard_alias_for_simd<A: Allocator + Copy>(
     let ok1 = push_icmp(&mut func, IntCond::Uge, diff1, bytes);
     let ok2 = push_icmp(&mut func, IntCond::Uge, diff2, bytes);
     let no_overlap = push_bin(&mut func, Op::And, Flags::NONE, Ty::I1, ok1, ok2);
-    push_br(&mut func, Flags::NONE, no_overlap, fast_entry, &[], slow_entry, &[]);
+    let fast_cond = match no_ovf {
+        Some(ok_ovf) => push_bin(&mut func, Op::And, Flags::NONE, Ty::I1, ok_ovf, no_overlap),
+        None => no_overlap,
+    };
+    push_br(&mut func, Flags::NONE, fast_cond, fast_entry, &[], slow_entry, &[]);
 
     // Blocks 1..1+fast_blocks: vectorized fast body.
     splice_body_clone(&fast_view, &new_params, fast_entry, &mut func, &alloc);
@@ -818,14 +845,14 @@ mod tests {
         }
     }
 
-    #[test]
-    fn guard_alias_for_simd_vectorizes_fast_path_and_checks_overlap_with_eval() {
-        // 1. Real map/store loop: verify fast path gets 4x SIMD vectorized while slow path stays scalar.
+    /// Builds a countable unit-stride XOR map loop `for i in 0..n { dst[i] = src[i] ^ key; }`
+    /// with element type `elem_ty` (`1 << elem_shift` bytes).
+    fn build_vectorizable_map_fn(elem_ty: Ty, elem_shift: u64, align_log2: u8) -> Func<TestHeap> {
         let mut b = Builder::<TestHeap, Full>::new_in(64, TestHeap);
         let sig = b.sig(
             Conv::C,
             Variadic::No,
-            &[Param::of(Ty::PTR), Param::of(Ty::PTR), Param::of(Ty::I64), Param::of(Ty::I32)],
+            &[Param::of(Ty::PTR), Param::of(Ty::PTR), Param::of(Ty::I64), Param::of(elem_ty)],
             &[],
         );
         b.set_signature(sig);
@@ -834,7 +861,7 @@ mod tests {
         let dst = b.param(Ty::PTR);
         let src = b.param(Ty::PTR);
         let n = b.param(Ty::I64);
-        let key = b.param(Ty::I32);
+        let key = b.param(elem_ty);
         let zero = b.iconst(Ty::I64, 0);
         b.jump((header, &[zero]));
         b.begin(header);
@@ -842,19 +869,98 @@ mod tests {
         let cond = b.icmp(IntCond::Ult, i, n);
         b.br(Flags::NONE, cond, (body, &[]), (exit, &[]));
         b.begin(body);
-        let k2 = b.iconst(Ty::I64, 2);
-        let off = b.binary(Op::Shl, Flags::NONE, i, k2);
+        let k_sh = b.iconst(Ty::I64, u128::from(elem_shift));
+        let off = b.binary(Op::Shl, Flags::NONE, i, k_sh);
         let sp = b.ptr_add(Flags::NONE, src, off);
         let dp = b.ptr_add(Flags::NONE, dst, off);
-        let val = b.load(Ty::I32, Flags::NONE, sp, 0, MemAttrs::aligned(2));
+        let val = b.load(elem_ty, Flags::NONE, sp, 0, MemAttrs::aligned(align_log2));
         let xored = b.binary(Op::Xor, Flags::NONE, val, key);
-        b.store(Flags::NONE, xored, dp, 0, MemAttrs::aligned(2));
+        b.store(Flags::NONE, xored, dp, 0, MemAttrs::aligned(align_log2));
         let one = b.iconst(Ty::I64, 1);
         let i2 = b.binary(Op::Add, Flags::NONE, i, one);
         b.jump((header, &[i2]));
         b.begin(exit);
         b.ret(&[]);
-        let map_fn = b.finish_checked().unwrap();
+        b.finish_checked().unwrap()
+    }
+
+    /// Extracts block 0's exact emitted alias guard from `guarded` into a 3-block observer whose
+    /// fast target returns `1` and whose slow fallback target returns `0`.
+    fn build_guard_observer(guarded: &Func<TestHeap>) -> Func<TestHeap> {
+        let gv = guarded.view();
+        let term = gv.terminator(Block(0));
+        assert_eq!(gv.op(term), Op::Br, "guard block must terminate in Op::Br");
+        let mut ops = gv.operands(term);
+        let _cond = ops.value();
+        let fast_blk = to_idx(ops.target().block.0);
+        let slow_blk = to_idx(ops.target().block.0);
+
+        let mut guard_obs = gv.to_func_in(TestHeap);
+        clear_code_columns(&mut guard_obs);
+
+        // Give `guard_obs` the same parameter list with an `I64` return value (`1` = fast, `0` = slow).
+        let orig_sig = gv.sig(SigId(gv.head.sig));
+        let new_sig_idx = to_u32(guard_obs.sigs.len());
+        let sig_first = to_u32(guard_obs.sig_params.len());
+        for &p in orig_sig.params {
+            guard_obs.sig_params.push(p);
+        }
+        guard_obs.sig_params.push(ParamRec {
+            facts: 0,
+            ty: Ty::I64.0,
+            ext: ext_byte(Ext::None),
+            kind: param_kind_byte(ParamKind::Value),
+        });
+        guard_obs.sigs.push(SigRec {
+            first: sig_first,
+            params: u16::try_from(orig_sig.params.len()).unwrap(),
+            rets: 1,
+            conv: orig_sig.conv,
+            bits: orig_sig.bits,
+            pad: [0; 2],
+        });
+        guard_obs.head.sig = new_sig_idx;
+
+        let mut obs_val_map: Vec<u32, TestHeap> = Vec::with_capacity_in(gv.len(), TestHeap);
+        for i in 0..gv.len() {
+            obs_val_map.push(to_u32(i));
+        }
+        let mut obs_blk_map: Vec<u32, TestHeap> = Vec::from_elem_in(0u32, gv.blocks(), TestHeap);
+        set_at(&mut obs_blk_map, 0, 0);
+        set_at(&mut obs_blk_map, fast_blk, 1);
+        set_at(&mut obs_blk_map, slow_blk, 2);
+
+        // Block 0: exact emitted guard from `guard_alias_for_simd`.
+        guard_obs.block_starts.push(0);
+        guard_obs.block_kinds.push(block_kind_byte(BlockKind::Normal));
+        for inst in gv.block(Block(0)) {
+            copy_inst_remapped(&gv, inst, &obs_val_map, &obs_blk_map, &mut guard_obs);
+        }
+        // Block 1 (fast_entry): return 1.
+        guard_obs.block_starts.push(to_u32(guard_obs.ops.len()));
+        guard_obs.block_kinds.push(block_kind_byte(BlockKind::Normal));
+        let k1 = push_iconst(&mut guard_obs, Ty::I64, 1);
+        let r1_at = to_u32(guard_obs.extra.len());
+        guard_obs.extra.push(1);
+        guard_obs.extra.push(k1);
+        push_inst(&mut guard_obs, Op::Return, Flags::NONE, Ty::NONE, r1_at, 0);
+        // Block 2 (slow_entry): return 0.
+        guard_obs.block_starts.push(to_u32(guard_obs.ops.len()));
+        guard_obs.block_kinds.push(block_kind_byte(BlockKind::Normal));
+        let k0 = push_iconst(&mut guard_obs, Ty::I64, 0);
+        let r0_at = to_u32(guard_obs.extra.len());
+        guard_obs.extra.push(1);
+        guard_obs.extra.push(k0);
+        push_inst(&mut guard_obs, Op::Return, Flags::NONE, Ty::NONE, r0_at, 0);
+
+        verify(guard_obs.view()).unwrap();
+        guard_obs
+    }
+
+    #[test]
+    fn guard_alias_for_simd_vectorizes_fast_path_and_checks_overlap_with_eval() {
+        // 1. Real map/store loop: verify fast path gets 4x SIMD vectorized while slow path stays scalar.
+        let map_fn = build_vectorizable_map_fn(Ty::I32, 2, 2);
 
         let guarded_map = guard_alias_for_simd(map_fn.view(), 0, 1, 2, 4, TestHeap).unwrap();
         assert_eq!(guarded_map.stats.alias_guards_inserted, 1);
@@ -863,67 +969,9 @@ mod tests {
             .any(|i| gv.op(i) == Op::Store && Ty(gv.tys[gv.extra[gv.data[i] as usize] as usize]).is_vector());
         assert!(has_vec_store, "fast path must contain vectorized SIMD stores");
 
-        // 2. Verify exact O(1) overlap vs non-overlap guard behavior via `eval::run_in`!
-        let mut b2 = Builder::<TestHeap, Full>::new_in(64, TestHeap);
-        let sig2 = b2.sig(
-            Conv::C,
-            Variadic::No,
-            &[Param::of(Ty::PTR), Param::of(Ty::PTR), Param::of(Ty::I64)],
-            &[Param::of(Ty::I64)],
-        );
-        b2.set_signature(sig2);
-        let e2 = b2.create_block(BlockKind::Normal);
-        b2.begin(e2);
-        let d2 = b2.param(Ty::PTR);
-        let s2 = b2.param(Ty::PTR);
-        let n2 = b2.param(Ty::I64);
-        let da = b2.convert(Op::PtrAddr, Flags::NONE, Ty::I64, d2);
-        let sa = b2.convert(Op::PtrAddr, Flags::NONE, Ty::I64, s2);
-        let mix = b2.binary(Op::Xor, Flags::NONE, da, sa);
-        let res = b2.binary(Op::Add, Flags::NONE, mix, n2);
-        b2.ret(&[res]);
-        let probe_fn = b2.finish_checked().unwrap();
-
-        let guarded_probe = guard_alias_for_simd(probe_fn.view(), 0, 1, 2, 4, TestHeap).unwrap();
-        assert_eq!(guarded_probe.stats.alias_guards_inserted, 1);
-
-        // Also build a branch-observing copy of `guarded_probe` whose block 0 is UNCHANGED
-        // (exact emitted LIR alias guard) while block 1 returns `1` (fast) and block 2 returns `0` (slow),
-        // proving via `eval::run_in` which arm the emitted LIR guard takes on every input!
-        let gp_v = guarded_probe.func.view();
-        let mut guard_obs = gp_v.to_func_in(TestHeap);
-        clear_code_columns(&mut guard_obs);
-        let mut obs_val_map: Vec<u32, TestHeap> = Vec::with_capacity_in(gp_v.len(), TestHeap);
-        for i in 0..gp_v.len() as u32 {
-            obs_val_map.push(i);
-        }
-        let mut obs_blk_map: Vec<u32, TestHeap> = Vec::with_capacity_in(gp_v.blocks(), TestHeap);
-        for i in 0..gp_v.blocks() as u32 {
-            obs_blk_map.push(i);
-        }
-        // Block 0: exact emitted guard from `guard_alias_for_simd`.
-        guard_obs.block_starts.push(0);
-        guard_obs.block_kinds.push(BlockKind::Normal as u8);
-        for inst in gp_v.block(Block(0)) {
-            copy_inst_remapped(&gp_v, inst, &obs_val_map, &obs_blk_map, &mut guard_obs);
-        }
-        // Block 1 (fast_entry): return 1.
-        guard_obs.block_starts.push(guard_obs.ops.len() as u32);
-        guard_obs.block_kinds.push(BlockKind::Normal as u8);
-        let k1 = push_iconst(&mut guard_obs, Ty::I64, 1);
-        let r1_at = guard_obs.extra.len() as u32;
-        guard_obs.extra.push(1);
-        guard_obs.extra.push(k1);
-        push_inst(&mut guard_obs, Op::Return, Flags::NONE, Ty::NONE, r1_at, 0);
-        // Block 2 (slow_entry): return 0.
-        guard_obs.block_starts.push(guard_obs.ops.len() as u32);
-        guard_obs.block_kinds.push(BlockKind::Normal as u8);
-        let k0 = push_iconst(&mut guard_obs, Ty::I64, 0);
-        let r0_at = guard_obs.extra.len() as u32;
-        guard_obs.extra.push(1);
-        guard_obs.extra.push(k0);
-        push_inst(&mut guard_obs, Op::Return, Flags::NONE, Ty::NONE, r0_at, 0);
-        verify(guard_obs.view()).unwrap();
+        // 2. Verify exact O(1) overlap vs non-overlap guard behavior via `eval::run_in` on the
+        //    actual emitted alias guard from `guarded_map`!
+        let guard_obs = build_guard_observer(&guarded_map.func);
 
         let src_base = 0x10000i128;
         let cases: &[(i128, u128, u128)] = &[
@@ -942,16 +990,87 @@ mod tests {
                 Val::Ptr { slot: Val::NO_SLOT, offset: dst_addr },
                 Val::Ptr { slot: Val::NO_SLOT, offset: src_base },
                 Val::Int(len),
+                Val::Int(0x55aa),
             ];
-            let orig = eval::run_in(probe_fn.view(), &args, FUEL, TestHeap).unwrap();
-            let spec = eval::run_in(guarded_probe.func.view(), &args, FUEL, TestHeap).unwrap();
-            assert_eq!(orig, spec, "eval mismatch for dst={dst_addr:#x}, len={len}");
-
             let Outcome::Returned(branch) = eval::run_in(guard_obs.view(), &args, FUEL, TestHeap).unwrap() else {
                 panic!("guard observer did not return");
             };
             assert_eq!(&branch[..], &[Val::Int(expect_fast)], "wrong branch for dst={dst_addr:#x}, len={len}");
         }
+    }
+
+    #[test]
+    fn guard_alias_for_simd_overflowing_len_routes_to_safe_slow_path() {
+        // Negative-control soundness test for Bug 1:
+        // With `elem_bytes = 8` and `len = (1 << 61) + 1`, modulo-2^64 `len * 8` wraps to `8`.
+        // For overlapping pointers `dst = src + 8`, `(dst - src) == 8 >= 8` would falsely enter
+        // the SIMD fast path without the overflow check `len <= u64::MAX / elem_bytes`!
+        let map_fn = build_vectorizable_map_fn(Ty::I64, 3, 3);
+        let guarded = guard_alias_for_simd(map_fn.view(), 0, 1, 2, 8, TestHeap).unwrap();
+        assert_eq!(guarded.stats.alias_guards_inserted, 1);
+
+        let guard_obs = build_guard_observer(&guarded.func);
+        let src_base = 0x10000i128;
+        let overflow_plus_one: u128 = (1u128 << 61) + 1;
+        let overflow_exact: u128 = 1u128 << 61;
+        let max_valid_len: u128 = (1u128 << 61) - 1;
+
+        let cases: &[(i128, u128, u128, &str)] = &[
+            (src_base + 8, overflow_plus_one, 0, "overflowing len=(1<<61)+1 with dst=src+8 must take slow path"),
+            (src_base, overflow_exact, 0, "overflowing len=1<<61 (bytes wraps to 0) with dst==src must take slow path"),
+            (src_base + 0x10000, overflow_plus_one, 0, "overflowing len=(1<<61)+1 even with far pointers must take slow path"),
+            (src_base + 8, u128::from(u64::MAX), 0, "overflowing len=u64::MAX must take slow path"),
+            (src_base + 8, max_valid_len, 0, "max non-overflowing len with overlapping dst=src+8 must take slow path"),
+            (src_base + 8, 16, 0, "normal overlapping dst=src+8, len=16 must take slow path"),
+            (src_base + 128, 16, 1, "normal disjoint dst=src+128, len=16 must take fast path"),
+        ];
+        for &(dst_addr, len, expect_fast, msg) in cases {
+            let args = [
+                Val::Ptr { slot: Val::NO_SLOT, offset: dst_addr },
+                Val::Ptr { slot: Val::NO_SLOT, offset: src_base },
+                Val::Int(len),
+                Val::Int(0x1234_5678),
+            ];
+            let Outcome::Returned(branch) = eval::run_in(guard_obs.view(), &args, FUEL, TestHeap).unwrap() else {
+                panic!("guard observer did not return");
+            };
+            assert_eq!(&branch[..], &[Val::Int(expect_fast)], "{msg}");
+        }
+
+        // `elem_bytes == 0` must be rejected cleanly without inserting a guard or cloning blocks.
+        let rejected = guard_alias_for_simd(map_fn.view(), 0, 1, 2, 0, TestHeap).unwrap();
+        assert_eq!(rejected.stats.alias_guards_inserted, 0);
+        assert_eq!(rejected.func.view().blocks(), map_fn.view().blocks());
+    }
+
+    #[test]
+    fn guard_alias_for_simd_skips_cloning_non_vectorizable_fn() {
+        // Bug 2 regression: when `auto_vectorize_loops` vectorizes 0 loops, `guard_alias_for_simd`
+        // must return the original function unchanged (no 2x block clone, no alias guard).
+        let mut b = Builder::<TestHeap, Full>::new_in(64, TestHeap);
+        let sig = b.sig(
+            Conv::C,
+            Variadic::No,
+            &[Param::of(Ty::PTR), Param::of(Ty::PTR), Param::of(Ty::I64)],
+            &[Param::of(Ty::I64)],
+        );
+        b.set_signature(sig);
+        let entry = b.create_block(BlockKind::Normal);
+        b.begin(entry);
+        let dst = b.param(Ty::PTR);
+        let src = b.param(Ty::PTR);
+        let n = b.param(Ty::I64);
+        let da = b.convert(Op::PtrAddr, Flags::NONE, Ty::I64, dst);
+        let sa = b.convert(Op::PtrAddr, Flags::NONE, Ty::I64, src);
+        let mix = b.binary(Op::Xor, Flags::NONE, da, sa);
+        let res = b.binary(Op::Add, Flags::NONE, mix, n);
+        b.ret(&[res]);
+        let non_vec_fn = b.finish_checked().unwrap();
+
+        let out = guard_alias_for_simd(non_vec_fn.view(), 0, 1, 2, 4, TestHeap).unwrap();
+        assert_eq!(out.stats.alias_guards_inserted, 0);
+        assert_eq!(out.func.view().blocks(), non_vec_fn.view().blocks());
+        assert_eq!(out.func.view().len(), non_vec_fn.view().len());
     }
 
     #[test]

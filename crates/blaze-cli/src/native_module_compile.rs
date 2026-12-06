@@ -2169,7 +2169,7 @@ fn native_builder(id: ToolchainId, producers: &Producers) -> Result<Builder, Sel
         .map_err(|_| SelfCompileError::Failed(std::string::String::from("missing 2024 edition")))?;
     Ok(Builder {
         isa,
-        tier: TierName::Reference,
+        tier: TierName::Fast,
         settings: Settings::baseline(OverflowChecks::Off, blaze_ladder::run::Panic::Unwind),
         toolchain: id,
         producer,

@@ -40,7 +40,9 @@ use crate::{
     WgslOpts, binary_archive_key, compile_shader_blob, emit_msl, emit_msl_safe,
     emit_msl_unchecked_opt_out, emit_spirv, emit_spirv_safe, emit_wgsl, emit_wgsl_safe,
     spirv::STORAGE_WORKGROUP, structurize, structurize_planted, validate_spirv,
+    uniformity::{CalleeUniformitySummary, analyze_module_uniformity},
     verify_and_harden_gpu_kernel, verify_and_harden_gpu_kernel_planted, verify_uniformity,
+    verify_uniformity_planted,
 };
 
 // =================================================================================================
@@ -2719,6 +2721,735 @@ fn binary_archive_key_is_deterministic_and_device_and_target_sensitive_zero_leak
         msl_v1.free(&alloc);
         msl_v2.free(&alloc);
         wgsl_v1.free(&alloc);
+    });
+    counting.assert_empty();
+}
+
+// =================================================================================================
+// 9. Wave 1E: TinyWGSL Uniformity Soundness Fixes, Planted Controls & Interprocedural RPO Summaries
+// =================================================================================================
+
+#[test]
+fn tinywgsl_infinite_loop_branch_barrier_is_rejected_and_planted_control_slips_through() {
+    // Bug 1a: `if local_id == 0 { loop {} } workgroup_barrier();`
+    // Without the non-terminating postdom fix, `postdom.idom(block0) == block2`, so `block2`
+    // falsely looks uniform and the barrier slips through (GPU deadlock!).
+    let inf_loop_branch_lir = r#"
+func ptr64 sig s0 attrs [nounwind] features ""
+sig s0 = gpu_kernel () -> ()
+block0 normal:
+  v0 = gpu_builtin i32 1
+  v1 = iconst i32 0
+  v2 = icmp i1 eq, v0, v1
+  br v2, block1(), block2()
+block1 normal:
+  jump block1()
+block2 normal:
+  gpu_barrier.acq_rel 5
+  return ()
+"#;
+    let parsed = blaze_lir::parse::parse_in(inf_loop_branch_lir, TestHeap)
+        .expect("parse infinite-loop branch LIR");
+
+    // `blaze-lir`'s built-in `verify_gpu_convergence` MUST also reject this deadlock!
+    assert!(
+        verify_in(parsed.view(), TestHeap).is_err(),
+        "expected blaze_lir::verify_in to reject post-infinite-loop divergent barrier"
+    );
+
+    let counting = Counting::new(TestHeap);
+    with_brand(|brand| {
+        let alloc = BrandedAlloc::new(&counting, brand);
+        let err = verify_uniformity(parsed.view(), GpuSafetyPolicy::DEFAULT, &alloc);
+        assert!(
+            matches!(
+                err,
+                Err(GpuSafetyError::DivergentBarrier {
+                    block: Block(2),
+                    op: Op::GpuBarrier,
+                    required: Uniformity::Uniform,
+                    actual: Uniformity::Varying,
+                    ..
+                })
+            ),
+            "expected DivergentBarrier after non-terminating branch, got {err:?}"
+        );
+        if let Ok(r) = err {
+            r.free(&alloc);
+        }
+
+        // Planted-bug control (Rule 43): `SkipInfiniteLoopPostdomFix` lets the deadlock slip through!
+        let planted = verify_uniformity_planted(
+            parsed.view(),
+            GpuSafetyPolicy::DEFAULT,
+            Plant(SafetyPlant::SkipInfiniteLoopPostdomFix),
+            &alloc,
+        )
+        .expect("planted SkipInfiniteLoopPostdomFix must miss post-infinite-loop barrier deadlock");
+        assert_eq!(planted.block_uniformity(Block(2)), Uniformity::Uniform);
+        planted.free(&alloc);
+    });
+    counting.assert_empty();
+
+    // Bug 1b: Divergent branch inside an exit-less loop (`!postdom.is_reachable(block1)`) with a
+    // barrier in the branch body -> rejected by both `verify_in` and `verify_uniformity`!
+    let exitless_loop_lir = r#"
+func ptr64 sig s0 attrs [nounwind] features ""
+sig s0 = gpu_kernel () -> ()
+block0 normal:
+  v0 = gpu_builtin i32 1
+  v1 = iconst i32 0
+  jump block1()
+block1 normal:
+  v3 = icmp i1 eq, v0, v1
+  br v3, block2(), block1()
+block2 normal:
+  gpu_barrier.acq_rel 5
+  jump block1()
+"#;
+    let parsed_exitless = blaze_lir::parse::parse_in(exitless_loop_lir, TestHeap)
+        .expect("parse exit-less loop branch LIR");
+    assert!(
+        verify_in(parsed_exitless.view(), TestHeap).is_err(),
+        "expected blaze_lir::verify_in to reject divergent barrier inside exit-less loop"
+    );
+    with_brand(|brand| {
+        let alloc = BrandedAlloc::new(&counting, brand);
+        let err = verify_uniformity(parsed_exitless.view(), GpuSafetyPolicy::DEFAULT, &alloc);
+        assert!(
+            matches!(
+                err,
+                Err(GpuSafetyError::DivergentBarrier {
+                    block: Block(2),
+                    op: Op::GpuBarrier,
+                    required: Uniformity::Uniform,
+                    actual: Uniformity::Varying,
+                    ..
+                })
+            ),
+            "expected DivergentBarrier inside exit-less loop, got {err:?}"
+        );
+        if let Ok(r) = err {
+            r.free(&alloc);
+        }
+    });
+    counting.assert_empty();
+
+    // Bug 1c: End-to-end `verify_and_harden_gpu_kernel` with a mutable global load guarding an
+    // infinite loop vs post-branch barrier -> rejected normally, slips through planted control!
+    let mut b = Builder::<TestHeap, Full>::new_in(64, TestHeap);
+    let sig = b.sig(Conv::GpuKernel, Variadic::No, &[Param::of(Ty::ptr_in(AddrSpace::Global))], &[]);
+    b.set_signature(sig);
+    let b0 = b.create_block(BlockKind::Normal);
+    let b_inf = b.create_block(BlockKind::Normal);
+    let b_bar = b.create_block(BlockKind::Normal);
+    b.begin(b0);
+    let buf = b.param(Ty::ptr_in(AddrSpace::Global));
+    let flag = b.load(Ty::I32, Flags::NONE, buf, 0, MemAttrs::default());
+    let zero = b.iconst(Ty::I32, 0);
+    let cond = b.icmp(IntCond::Ne, flag, zero);
+    b.br(Flags::NONE, cond, (b_inf, &[]), (b_bar, &[]));
+    b.begin(b_inf);
+    b.jump((b_inf, &[]));
+    b.begin(b_bar);
+    b.gpu_barrier(
+        Flags::NONE.with_ordering(Ordering::AcqRel),
+        gpu_barrier::SCOPE_WORKGROUP | gpu_barrier::MEM_SHARED,
+    );
+    b.ret(&[]);
+    let func = b.finish().expect("build mutable-load infinite-loop barrier kernel");
+    let verified = verify_in(func.view(), TestHeap).expect("verify_in accepts mutable load");
+
+    with_brand(|brand| {
+        let alloc = BrandedAlloc::new(&counting, brand);
+        let err = verify_and_harden_gpu_kernel(verified, GpuSafetyPolicy::DEFAULT, &alloc);
+        assert!(
+            matches!(
+                err,
+                Err(GpuSafetyError::DivergentBarrier {
+                    block: Block(2),
+                    op: Op::GpuBarrier,
+                    required: Uniformity::Uniform,
+                    actual: Uniformity::Varying,
+                    ..
+                })
+            ),
+            "expected verify_and_harden_gpu_kernel to reject post-infinite-loop barrier, got {err:?}"
+        );
+        if let Ok(k) = err {
+            k.free(&alloc);
+        }
+
+        let planted = verify_and_harden_gpu_kernel_planted(
+            verified,
+            GpuSafetyPolicy::DEFAULT,
+            Plant(SafetyPlant::SkipInfiniteLoopPostdomFix),
+            &alloc,
+        )
+        .expect("planted SkipInfiniteLoopPostdomFix must slip through full pipeline");
+        planted.free(&alloc);
+    });
+    counting.assert_empty();
+}
+
+#[test]
+fn tinywgsl_direct_branch_edge_param_taint_and_addrspace_cast_provenance() {
+    // Bug 2a: Direct divergent `br cond, block1(const_0), block1(const_1)` into merge block1(p),
+    // followed by `if p != 0 { workgroup_barrier(); }`.
+    let direct_merge_lir = r#"
+func ptr64 sig s0 attrs [nounwind] features ""
+sig s0 = gpu_kernel () -> ()
+block0 normal:
+  v0 = gpu_builtin i32 1
+  v1 = iconst i32 0
+  v2 = iconst i32 1
+  v3 = icmp i1 eq, v0, v1
+  br v3, block1(v1), block1(v2)
+block1 normal:
+  v5 = param i32
+  v6 = icmp i1 ne, v5, v1
+  br v6, block2(), block3()
+block2 normal:
+  gpu_barrier.acq_rel 5
+  jump block3()
+block3 normal:
+  return ()
+"#;
+    let parsed = blaze_lir::parse::parse_in(direct_merge_lir, TestHeap)
+        .expect("parse direct branch-to-merge LIR");
+
+    // `blaze-lir`'s built-in `verify_gpu_convergence` MUST also reject this!
+    assert!(
+        verify_in(parsed.view(), TestHeap).is_err(),
+        "expected blaze_lir::verify_in to taint direct branch-to-merge block param"
+    );
+
+    let counting = Counting::new(TestHeap);
+    with_brand(|brand| {
+        let alloc = BrandedAlloc::new(&counting, brand);
+        let err = verify_uniformity(parsed.view(), GpuSafetyPolicy::DEFAULT, &alloc);
+        assert!(
+            matches!(
+                err,
+                Err(GpuSafetyError::DivergentBarrier {
+                    block: Block(2),
+                    op: Op::GpuBarrier,
+                    required: Uniformity::Uniform,
+                    actual: Uniformity::Varying,
+                    ..
+                })
+            ),
+            "expected DivergentBarrier via tainted direct-branch merge param, got {err:?}"
+        );
+        if let Ok(r) = err {
+            r.free(&alloc);
+        }
+
+        // Planted-bug control: `SkipBranchEdgeTaint` drops `branch_lvl` on block1's param v5!
+        let planted = verify_uniformity_planted(
+            parsed.view(),
+            GpuSafetyPolicy::DEFAULT,
+            Plant(SafetyPlant::SkipBranchEdgeTaint),
+            &alloc,
+        )
+        .expect("planted SkipBranchEdgeTaint must leave direct-branch block param uniform");
+        assert_eq!(planted.value_uniformity(5), Uniformity::Uniform);
+        planted.free(&alloc);
+    });
+    counting.assert_empty();
+
+    // Bug 2b: Direct divergent branch to a non-`ipdom` merge block (another arm exits early, so
+    // `postdom.idom(b_div) == virtual_exit`, NOT `b_merge`) MUST still taint `b_merge`'s param!
+    let mut bm = Builder::<TestHeap, Full>::new_in(64, TestHeap);
+    let sig_m = bm.sig(Conv::GpuKernel, Variadic::No, &[Param::of(Ty::I32)], &[]);
+    bm.set_signature(sig_m);
+    let b_entry = bm.create_block(BlockKind::Normal);
+    let b_div = bm.create_block(BlockKind::Normal);
+    let b_unif = bm.create_block(BlockKind::Normal);
+    let b_early = bm.create_block(BlockKind::Normal);
+    let b_merge = bm.create_block(BlockKind::Normal);
+
+    bm.begin(b_entry);
+    let u_flag = bm.param(Ty::I32);
+    let k0 = bm.iconst(Ty::I32, 0);
+    let k1 = bm.iconst(Ty::I32, 1);
+    let u_cond = bm.icmp(IntCond::Ne, u_flag, k0);
+    bm.br(Flags::NONE, u_cond, (b_div, &[]), (b_unif, &[]));
+
+    bm.begin(b_div);
+    let lid = bm.gpu_builtin(Ty::I32, GpuBuiltinKind::LocalId);
+    let v_cond = bm.icmp(IntCond::Eq, lid, k0);
+    bm.br(Flags::NONE, v_cond, (b_merge, &[k0]), (b_early, &[]));
+
+    bm.begin(b_unif);
+    bm.jump((b_merge, &[k1]));
+
+    bm.begin(b_early);
+    bm.ret(&[]);
+
+    bm.begin(b_merge);
+    let merge_p = bm.param(Ty::I32);
+    let _use_p = bm.binary(Op::Add, Flags::NONE, merge_p, k1);
+    bm.ret(&[]);
+
+    let non_ipdom_func = bm.finish().expect("build non-ipdom direct-branch merge kernel");
+    let _ = verify_in(non_ipdom_func.view(), TestHeap).expect("verify non-ipdom merge kernel");
+
+    with_brand(|brand| {
+        let alloc = BrandedAlloc::new(&counting, brand);
+        let report = verify_uniformity(non_ipdom_func.view(), GpuSafetyPolicy::DEFAULT, &alloc)
+            .expect("no barrier in non-ipdom merge kernel");
+        assert_eq!(
+            report.value_uniformity(merge_p.index()),
+            Uniformity::Varying,
+            "direct divergent branch into non-ipdom merge block must taint block param"
+        );
+        report.free(&alloc);
+
+        let planted = verify_uniformity_planted(
+            non_ipdom_func.view(),
+            GpuSafetyPolicy::DEFAULT,
+            Plant(SafetyPlant::SkipBranchEdgeTaint),
+            &alloc,
+        )
+        .expect("planted non-ipdom check");
+        assert_eq!(
+            planted.value_uniformity(merge_p.index()),
+            Uniformity::Uniform,
+            "planted SkipBranchEdgeTaint must miss non-ipdom branch-edge param taint"
+        );
+        planted.free(&alloc);
+    });
+    counting.assert_empty();
+
+    // Bug 3: `Op::AddrSpaceCast` provenance (`ptr(global)` cast to `ptr(constant)` then loaded)
+    // MUST still taint the load `Varying` and reject a barrier guarded by it!
+    let mut bc = Builder::<TestHeap, Full>::new_in(64, TestHeap);
+    let sig_c = bc.sig(
+        Conv::GpuKernel,
+        Variadic::No,
+        &[Param::of(Ty::ptr_in(AddrSpace::Global))],
+        &[],
+    );
+    bc.set_signature(sig_c);
+    let c0 = bc.create_block(BlockKind::Normal);
+    let c1 = bc.create_block(BlockKind::Normal);
+    let c2 = bc.create_block(BlockKind::Normal);
+    bc.begin(c0);
+    let gptr = bc.param(Ty::ptr_in(AddrSpace::Global));
+    let cast_ptr = bc.addrspace_cast(Ty::ptr_in(AddrSpace::Constant), gptr);
+    let loaded_flag = bc.load(Ty::I32, Flags::NONE, cast_ptr, 0, MemAttrs::default());
+    let zero = bc.iconst(Ty::I32, 0);
+    let cond = bc.icmp(IntCond::Ne, loaded_flag, zero);
+    bc.br(Flags::NONE, cond, (c1, &[]), (c2, &[]));
+    bc.begin(c1);
+    bc.gpu_barrier(
+        Flags::NONE.with_ordering(Ordering::AcqRel),
+        gpu_barrier::SCOPE_WORKGROUP | gpu_barrier::MEM_SHARED,
+    );
+    bc.jump((c2, &[]));
+    bc.begin(c2);
+    bc.ret(&[]);
+    let cast_func = bc.finish().expect("build addrspace_cast provenance kernel");
+    let _ = verify_in(cast_func.view(), TestHeap).expect("verify addrspace_cast kernel");
+
+    with_brand(|brand| {
+        let alloc = BrandedAlloc::new(&counting, brand);
+        let err = verify_uniformity(cast_func.view(), GpuSafetyPolicy::DEFAULT, &alloc);
+        assert!(
+            matches!(
+                err,
+                Err(GpuSafetyError::DivergentBarrier {
+                    block: Block(1),
+                    op: Op::GpuBarrier,
+                    required: Uniformity::Uniform,
+                    actual: Uniformity::Varying,
+                    ..
+                })
+            ),
+            "expected DivergentBarrier on AddrSpaceCast(Global -> Constant) load, got {err:?}"
+        );
+        if let Ok(r) = err {
+            r.free(&alloc);
+        }
+
+        let planted = verify_uniformity_planted(
+            cast_func.view(),
+            GpuSafetyPolicy::DEFAULT,
+            Plant(SafetyPlant::SkipMutableLoadTaint),
+            &alloc,
+        )
+        .expect("planted SkipMutableLoadTaint must miss AddrSpaceCast mutable load");
+        planted.free(&alloc);
+    });
+    counting.assert_empty();
+}
+
+#[test]
+fn interprocedural_rpo_callee_summaries_enforce_convergence_and_preserve_uniform_returns() {
+    use blaze_lir::flags::FloatCond;
+    use blaze_lir::func::RefKind;
+
+    // Helper 0 (`ref 0`): Pure `Conv::GpuDevice` math helper `(x: f32, gain: f32) -> f32` (NO barriers).
+    let mut h0_b = Builder::<TestHeap, Full>::new_in(32, TestHeap);
+    let h0_sig = h0_b.sig(
+        Conv::GpuDevice,
+        Variadic::No,
+        &[Param::of(Ty::F32), Param::of(Ty::F32)],
+        &[Param::of(Ty::F32)],
+    );
+    h0_b.set_signature(h0_sig);
+    let h0_e = h0_b.create_block(BlockKind::Normal);
+    h0_b.begin(h0_e);
+    let x = h0_b.param(Ty::F32);
+    let gain = h0_b.param(Ty::F32);
+    let prod = h0_b.binary(Op::Fmul, Flags::NONE, x, gain);
+    let half = h0_b.fconst(Ty::F32, u128::from(0.5_f32.to_bits()));
+    let res = h0_b.binary(Op::Fadd, Flags::NONE, prod, half);
+    h0_b.ret(&[res]);
+    let h0_func = h0_b.finish().expect("build pure gain_add helper");
+
+    // Helper 1 (`ref 1`): Conditional-barrier `Conv::GpuDevice` helper `(flag: i32, data: i32) -> i32`.
+    // Executes `workgroup_barrier` inside `if flag != 0`, and returns `data` (depends ONLY on param 1).
+    let mut h1_b = Builder::<TestHeap, Full>::new_in(64, TestHeap);
+    let h1_sig = h1_b.sig(
+        Conv::GpuDevice,
+        Variadic::No,
+        &[Param::of(Ty::I32), Param::of(Ty::I32)],
+        &[Param::of(Ty::I32)],
+    );
+    h1_b.set_signature(h1_sig);
+    let h1_e = h1_b.create_block(BlockKind::Normal);
+    let h1_then = h1_b.create_block(BlockKind::Normal);
+    let h1_merge = h1_b.create_block(BlockKind::Normal);
+    h1_b.begin(h1_e);
+    let flag = h1_b.param(Ty::I32);
+    let data = h1_b.param(Ty::I32);
+    let zero = h1_b.iconst(Ty::I32, 0);
+    let cond = h1_b.icmp(IntCond::Ne, flag, zero);
+    h1_b.br(Flags::NONE, cond, (h1_then, &[]), (h1_merge, &[]));
+    h1_b.begin(h1_then);
+    h1_b.gpu_barrier(
+        Flags::NONE.with_ordering(Ordering::AcqRel),
+        gpu_barrier::SCOPE_WORKGROUP | gpu_barrier::MEM_SHARED,
+    );
+    h1_b.jump((h1_merge, &[]));
+    h1_b.begin(h1_merge);
+    h1_b.ret(&[data]);
+    let h1_func = h1_b.finish().expect("build cond_sync helper");
+
+    // Helper 2 (`ref 2`): Transitive wrapper calling `ref 1` (`cond_sync(flag, data)`).
+    let mut h2_b = Builder::<TestHeap, Full>::new_in(32, TestHeap);
+    let h2_sig = h2_b.sig(
+        Conv::GpuDevice,
+        Variadic::No,
+        &[Param::of(Ty::I32), Param::of(Ty::I32)],
+        &[Param::of(Ty::I32)],
+    );
+    let h1_ref_in_h2 = h2_b.reference(RefKind::Func, 0); // RefId(0) — we map ref id 0 to h1? No: match exact RefId!
+    let _ = h1_ref_in_h2;
+    let h1_ref = h2_b.reference(RefKind::Func, 1); // RefId(1) matches `callee == 1`!
+    h2_b.set_signature(h2_sig);
+    let h2_e = h2_b.create_block(BlockKind::Normal);
+    h2_b.begin(h2_e);
+    let w_flag = h2_b.param(Ty::I32);
+    let w_data = h2_b.param(Ty::I32);
+    let w_out = h2_b.call(Flags::NONE, h1_ref, h2_sig, &[w_flag, w_data]);
+    h2_b.ret(&[w_out]);
+    let h2_func = h2_b.finish().expect("build wrap_sync helper");
+
+    // Mutual-recursion cycle (`ref 10 <-> ref 11`) to prove conservative SCC convergence!
+    let build_cycle_fn = |target_ref_slot: u32| -> Func<TestHeap> {
+        let mut cb = Builder::<TestHeap, Full>::new_in(32, TestHeap);
+        let csig = cb.sig(Conv::GpuDevice, Variadic::No, &[Param::of(Ty::I32)], &[Param::of(Ty::I32)]);
+        // Fill slots up to `target_ref_slot` so `RefId(target_ref_slot)` matches callee ID.
+        let mut target_ref = cb.reference(RefKind::Func, 0);
+        for slot in 1..=target_ref_slot {
+            target_ref = cb.reference(RefKind::Func, slot);
+        }
+        cb.set_signature(csig);
+        let ce = cb.create_block(BlockKind::Normal);
+        cb.begin(ce);
+        let p = cb.param(Ty::I32);
+        let r = cb.call(Flags::NONE, target_ref, csig, &[p]);
+        cb.ret(&[r]);
+        cb.finish().expect("build cyclic helper")
+    };
+    let cyc_a = build_cycle_fn(11);
+    let cyc_b = build_cycle_fn(10);
+
+    let counting = Counting::new(TestHeap);
+    with_brand(|brand| {
+        let alloc = BrandedAlloc::new(&counting, brand);
+
+        // Pass functions in REVERSE topological order `(2, 1, 0)` to prove bottom-up Tarjan ordering!
+        let module = [(2u32, h2_func.view()), (1u32, h1_func.view()), (0u32, h0_func.view())];
+        let summaries = analyze_module_uniformity(&module, &alloc)
+            .expect("analyze_module_uniformity succeeds");
+        assert_eq!(summaries.len(), 3);
+
+        let s2 = summaries.as_slice()[0];
+        let s1 = summaries.as_slice()[1];
+        let s0 = summaries.as_slice()[2];
+
+        assert_eq!(
+            s0,
+            CalleeUniformitySummary {
+                callee: 0,
+                required_cf: None,
+                param_required: [None; 8],
+                ret_base: Uniformity::Uniform,
+                ret_param_dep_mask: 0b11,
+            }
+        );
+        assert_eq!(s1.callee, 1);
+        assert_eq!(s1.required_cf, Some(Uniformity::Uniform));
+        assert_eq!(s1.param_required[0], Some(Uniformity::Uniform));
+        assert_eq!(s1.param_required[1], None);
+        assert_eq!(s1.ret_base, Uniformity::Uniform);
+        assert_eq!(s1.ret_param_dep_mask, 0b10);
+
+        // Transitive wrapper `wrap_sync` inherits `cond_sync`'s exact requirements bottom-up!
+        assert_eq!(s2.callee, 2);
+        assert_eq!(s2.required_cf, Some(Uniformity::Uniform));
+        assert_eq!(s2.param_required[0], Some(Uniformity::Uniform));
+        assert_eq!(s2.param_required[1], None);
+        assert_eq!(s2.ret_base, Uniformity::Uniform);
+        assert_eq!(s2.ret_param_dep_mask, 0b10);
+
+        // Cyclic SCC (`10 <-> 11`) converges conservatively with `required_cf == Some(Uniform)`!
+        let cyc_module = [(10u32, cyc_a.view()), (11u32, cyc_b.view())];
+        let cyc_summaries = analyze_module_uniformity(&cyc_module, &alloc)
+            .expect("cyclic module converges conservatively");
+        assert_eq!(cyc_summaries.as_slice()[0].required_cf, Some(Uniformity::Uniform));
+        assert_eq!(cyc_summaries.as_slice()[1].required_cf, Some(Uniformity::Uniform));
+        cyc_summaries.free(&alloc);
+
+        // Caller A: Calls pure `gain_add(u_x, u_gain)` (both `Uniform`) and branches on its return
+        // value to guard a `workgroup_barrier`!
+        // - WITH `callee_summaries`: return value stays `Uniform` -> ACCEPTED!
+        // - WITHOUT `callee_summaries`: opaque call returns `Varying` -> REJECTED!
+        let mut ka = Builder::<TestHeap, Full>::new_in(64, TestHeap);
+        let ka_sig = ka.sig(
+            Conv::GpuKernel,
+            Variadic::No,
+            &[Param::of(Ty::F32), Param::of(Ty::F32)],
+            &[],
+        );
+        let h0_call_sig = ka.sig(
+            Conv::GpuDevice,
+            Variadic::No,
+            &[Param::of(Ty::F32), Param::of(Ty::F32)],
+            &[Param::of(Ty::F32)],
+        );
+        let ref0 = ka.reference(RefKind::Func, 0);
+        ka.set_signature(ka_sig);
+        let ka0 = ka.create_block(BlockKind::Normal);
+        let ka1 = ka.create_block(BlockKind::Normal);
+        let ka2 = ka.create_block(BlockKind::Normal);
+        ka.begin(ka0);
+        let ux = ka.param(Ty::F32);
+        let ug = ka.param(Ty::F32);
+        let call_res = ka.call(Flags::NONE, ref0, h0_call_sig, &[ux, ug]);
+        let fzero = ka.fconst(Ty::F32, 0);
+        let is_pos = ka.fcmp(FloatCond::Ogt, call_res, fzero);
+        ka.br(Flags::NONE, is_pos, (ka1, &[]), (ka2, &[]));
+        ka.begin(ka1);
+        ka.gpu_barrier(
+            Flags::NONE.with_ordering(Ordering::AcqRel),
+            gpu_barrier::SCOPE_WORKGROUP | gpu_barrier::MEM_SHARED,
+        );
+        ka.jump((ka2, &[]));
+        ka.begin(ka2);
+        ka.ret(&[]);
+        let ka_func = ka.finish().expect("build uniform-return caller kernel");
+        let ka_verified = verify_in(ka_func.view(), TestHeap).expect("verify caller A");
+
+        let policy_with_summaries =
+            GpuSafetyPolicy::DEFAULT.with_callee_summaries(summaries.as_slice());
+        let safe_a = verify_and_harden_gpu_kernel(ka_verified, policy_with_summaries, &alloc)
+            .expect("pure helper with uniform inputs must preserve Uniform return");
+        assert_eq!(
+            safe_a.uniformity().value_uniformity(call_res.index()),
+            Uniformity::Uniform
+        );
+        assert_eq!(safe_a.cert().uniform_barriers, 1);
+
+        // Without callee summaries, the opaque call taints `call_res` Varying and rejects the barrier!
+        let err_no_sum =
+            verify_and_harden_gpu_kernel(ka_verified, GpuSafetyPolicy::DEFAULT, &alloc);
+        assert!(
+            matches!(err_no_sum, Err(GpuSafetyError::DivergentBarrier { op: Op::GpuBarrier, .. })),
+            "without callee_summaries, opaque call return must be Varying; got {err_no_sum:?}"
+        );
+        if let Ok(k) = err_no_sum {
+            k.free(&alloc);
+        }
+
+        // Cert digest MUST depend on `policy.callee_summaries` (Rule 21)!
+        let policy_subset =
+            GpuSafetyPolicy::DEFAULT.with_callee_summaries(&summaries.as_slice()[2..]);
+        let safe_a_subset = verify_and_harden_gpu_kernel(ka_verified, policy_subset, &alloc)
+            .expect("subset summary still verifies caller A");
+        assert_ne!(
+            safe_a.cert().digest,
+            safe_a_subset.cert().digest,
+            "GpuSafetyCert digest must hash policy.callee_summaries"
+        );
+        safe_a_subset.free(&alloc);
+        safe_a.free(&alloc);
+
+        // Caller B: Calls pure `gain_add(varying, uniform)` inside a divergent branch -> ACCEPTED
+        // with `callee_summaries` (proving `required_cf == None` overrides opaque conservatism)!
+        let mut kb = Builder::<TestHeap, Full>::new_in(64, TestHeap);
+        let kb_sig = kb.sig(Conv::GpuKernel, Variadic::No, &[Param::of(Ty::F32)], &[]);
+        let kb_hsig = kb.sig(
+            Conv::GpuDevice,
+            Variadic::No,
+            &[Param::of(Ty::F32), Param::of(Ty::F32)],
+            &[Param::of(Ty::F32)],
+        );
+        let kb_ref0 = kb.reference(RefKind::Func, 0);
+        kb.set_signature(kb_sig);
+        let kb0 = kb.create_block(BlockKind::Normal);
+        let kb1 = kb.create_block(BlockKind::Normal);
+        let kb2 = kb.create_block(BlockKind::Normal);
+        kb.begin(kb0);
+        let gain_p = kb.param(Ty::F32);
+        let lid = kb.gpu_builtin(Ty::I32, GpuBuiltinKind::LocalId);
+        let z = kb.iconst(Ty::I32, 0);
+        let is_zero = kb.icmp(IntCond::Eq, lid, z);
+        let lid_f = kb.convert(Op::SitoFp, Flags::NONE, Ty::F32, lid);
+        kb.br(Flags::NONE, is_zero, (kb1, &[]), (kb2, &[]));
+        kb.begin(kb1);
+        let div_call = kb.call(Flags::NONE, kb_ref0, kb_hsig, &[lid_f, gain_p]);
+        kb.jump((kb2, &[]));
+        kb.begin(kb2);
+        kb.ret(&[]);
+        let kb_func = kb.finish().expect("build divergent pure-helper caller");
+        let kb_verified = verify_in(kb_func.view(), TestHeap).expect("verify caller B");
+
+        let safe_b = verify_and_harden_gpu_kernel(kb_verified, policy_with_summaries, &alloc)
+            .expect("non-convergent helper must be allowed in divergent branch");
+        assert_eq!(
+            safe_b.uniformity().value_uniformity(div_call.index()),
+            Uniformity::Varying
+        );
+        safe_b.free(&alloc);
+
+        // Caller C: Helper with conditional barrier (`cond_sync`, `ref 1` / `wrap_sync`, `ref 2`):
+        // - C1: `cond_sync(uniform_flag, varying_tid)` in uniform CF -> ACCEPTED!
+        // - C2: `cond_sync(varying_tid, uniform_data)` in uniform CF -> REJECTED (`param_required[0]`)!
+        // - C3: `cond_sync(uniform_flag, uniform_data)` in divergent CF -> REJECTED (`required_cf`)!
+        // - C4: `wrap_sync(varying_tid, uniform_data)` in uniform CF -> REJECTED (transitive)!
+        let build_sync_caller = |callee_slot: u32, varying_flag: bool, divergent_cf: bool| -> Func<TestHeap> {
+            let mut kc = Builder::<TestHeap, Full>::new_in(64, TestHeap);
+            let kc_sig = kc.sig(
+                Conv::GpuKernel,
+                Variadic::No,
+                &[Param::of(Ty::I32), Param::of(Ty::I32)],
+                &[],
+            );
+            let kc_hsig = kc.sig(
+                Conv::GpuDevice,
+                Variadic::No,
+                &[Param::of(Ty::I32), Param::of(Ty::I32)],
+                &[Param::of(Ty::I32)],
+            );
+            let mut cref = kc.reference(RefKind::Func, 0);
+            for slot in 1..=callee_slot {
+                cref = kc.reference(RefKind::Func, slot);
+            }
+            kc.set_signature(kc_sig);
+            let e = kc.create_block(BlockKind::Normal);
+            kc.begin(e);
+            let u_flag = kc.param(Ty::I32);
+            let u_data = kc.param(Ty::I32);
+            let lid = kc.gpu_builtin(Ty::I32, GpuBuiltinKind::LocalId);
+            let arg0 = if varying_flag { lid } else { u_flag };
+            let arg1 = if varying_flag { u_data } else { lid };
+            if divergent_cf {
+                let t = kc.create_block(BlockKind::Normal);
+                let m = kc.create_block(BlockKind::Normal);
+                let z = kc.iconst(Ty::I32, 0);
+                let c = kc.icmp(IntCond::Eq, lid, z);
+                kc.br(Flags::NONE, c, (t, &[]), (m, &[]));
+                kc.begin(t);
+                let _ = kc.call(Flags::NONE, cref, kc_hsig, &[arg0, arg1]);
+                kc.jump((m, &[]));
+                kc.begin(m);
+                kc.ret(&[]);
+            } else {
+                let _ = kc.call(Flags::NONE, cref, kc_hsig, &[arg0, arg1]);
+                kc.ret(&[]);
+            }
+            kc.finish().expect("build sync caller")
+        };
+
+        let c1 = build_sync_caller(1, false, false);
+        let c1_v = verify_in(c1.view(), TestHeap).expect("verify C1");
+        let safe_c1 = verify_and_harden_gpu_kernel(c1_v, policy_with_summaries, &alloc)
+            .expect("cond_sync(uniform_flag, varying_tid) in uniform CF must succeed");
+        safe_c1.free(&alloc);
+
+        let c2 = build_sync_caller(1, true, false);
+        let c2_v = verify_in(c2.view(), TestHeap).expect("verify C2");
+        let err_c2 = verify_and_harden_gpu_kernel(c2_v, policy_with_summaries, &alloc);
+        assert!(
+            matches!(
+                err_c2,
+                Err(GpuSafetyError::DivergentBarrier {
+                    op: Op::Call,
+                    required: Uniformity::Uniform,
+                    actual: Uniformity::Varying,
+                    ..
+                })
+            ),
+            "expected DivergentBarrier on varying param 0 to cond_sync, got {err_c2:?}"
+        );
+        if let Ok(k) = err_c2 {
+            k.free(&alloc);
+        }
+
+        let c3 = build_sync_caller(1, false, true);
+        let c3_v = verify_in(c3.view(), TestHeap).expect("verify C3");
+        let err_c3 = verify_and_harden_gpu_kernel(c3_v, policy_with_summaries, &alloc);
+        assert!(
+            matches!(
+                err_c3,
+                Err(GpuSafetyError::DivergentBarrier {
+                    op: Op::Call,
+                    required: Uniformity::Uniform,
+                    actual: Uniformity::Varying,
+                    ..
+                })
+            ),
+            "expected DivergentBarrier on divergent CF call to cond_sync, got {err_c3:?}"
+        );
+        if let Ok(k) = err_c3 {
+            k.free(&alloc);
+        }
+
+        let c4 = build_sync_caller(2, true, false);
+        let c4_v = verify_in(c4.view(), TestHeap).expect("verify C4");
+        let err_c4 = verify_and_harden_gpu_kernel(c4_v, policy_with_summaries, &alloc);
+        assert!(
+            matches!(
+                err_c4,
+                Err(GpuSafetyError::DivergentBarrier {
+                    op: Op::Call,
+                    required: Uniformity::Uniform,
+                    actual: Uniformity::Varying,
+                    ..
+                })
+            ),
+            "expected transitive DivergentBarrier on varying param 0 to wrap_sync, got {err_c4:?}"
+        );
+        if let Ok(k) = err_c4 {
+            k.free(&alloc);
+        }
+
+        summaries.free(&alloc);
     });
     counting.assert_empty();
 }

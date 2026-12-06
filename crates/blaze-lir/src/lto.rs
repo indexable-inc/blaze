@@ -17,32 +17,34 @@
 
 use alloc::vec::Vec;
 use core::alloc::Allocator;
+use core::convert::Infallible;
 
 use blaze_hash::{FixedState, Map, MapOpts};
 use blaze_own::{Alloc, SharedAlloc, Vec as OwnVec};
 
 use crate::{
-    Flags, Op, Ty, View,
+    Block, Flags, Op, Ty, View,
     body::{Bodies, BodyId, Datum, DatumId, Target},
-    defunc::{ClosedDefault, DEFAULT_MAX_AUTO_TARGETS, defunctionalize_auto},
+    defunc::{ClosedDefault, DEFAULT_MAX_AUTO_TARGETS, DefuncSite, defunctionalize, defunctionalize_auto},
     func::{FnAttrs, Func, RefId, RefKind, RefRec, SigId},
     inline::{
         ImportedRef, InlineError, InlinePolicy, SiteWeights, SummaryLookup,
         inline_guided_with_base_cache, inline_guided_with_cache,
     },
+    op::{Field, Layout, Word, walk},
     pgo::{IndirectSiteEntry, PgoSiteTable},
     simplify::{
-        RegBudget, SimplifyError, SuperoptOpts, apply_semantic_proofs_auto, auto_vectorize_loops,
-        dead,
+        AllocRole, EscapeSummary, IndirectTarget, RegBudget, SimplifyError, SsaRegPlan,
+        SuperoptOpts, apply_semantic_proofs_auto, auto_vectorize_loops, dead,
         devirt::{
             DirectTarget, direct_devirt, find_direct_func_addr_site, find_vtable_load_base,
             sig_fingerprint,
         },
         eliminate_redundant_checks, fuse_streams, if_convert, memopt::scalarize_small_memops,
-        optimize_memory, propagate, rewrite_local_aos_to_soa, scalar_replace, schedule_dag,
-        slp_vectorize, opt_optimize_fixpoint, speculative_devirt, superopt_a64,
-        tail_duplicate_dispatch, thread_jumps, unroll_scalar_loops, unswitch_loops,
-        vectorize_memchr_loops, IndirectTarget,
+        opt_optimize_fixpoint, optimize_memory, plan_opportunistic_inlining, plan_ssa_regalloc,
+        promote_heap_to_stack, propagate, rewrite_local_aos_to_soa, scalar_replace, schedule_dag,
+        slp_vectorize, speculative_devirt, summarize_escape, superopt_a64, tail_duplicate_dispatch,
+        thread_jumps, unroll_scalar_loops, unswitch_loops, vectorize_memchr_loops,
     },
     summary::FnSummary,
 };
@@ -571,15 +573,554 @@ fn build_module_call_graph<A: Allocator + Copy>(
     (adj_offsets, adj)
 }
 
-/// Performs deterministic bottom-up SCC ThinLTO optimization over all functions in `module`.
+/// Register-pressure-aware inlining plan combining [`plan_ssa_regalloc`] and
+/// [`plan_opportunistic_inlining`] for a loop-bearing caller body.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct RegPressureInlinePlan {
+    pub reg_plan: SsaRegPlan,
+    pub effective_policy: InlinePolicy,
+    pub gpr_headroom: u16,
+    pub fpr_headroom: u16,
+    pub max_allowed_callee_insts: u32,
+    pub loop_call_sites: u32,
+    pub boosted: bool,
+    pub throttled: bool,
+}
+
+/// Computes a register-pressure-aware [`InlinePolicy`] for `view` using [`plan_ssa_regalloc`]
+/// and [`plan_opportunistic_inlining`].
+///
+/// - When the caller is near or above `budget` (`estimated_gpr_spills > 0`,
+///   `estimated_fpr_spills > 0`, or `gpr_headroom <= 2`), monotonically tightens
+///   `cost_threshold`, `max_callee_insts`, `hot_multiplier`, and `max_growth` (`<= base_policy`)
+///   so over-inlining does not trigger hot-loop spills.
+/// - When the caller has ample register headroom (`gpr_headroom >= 6 && fpr_headroom >= 6`) and
+///   opportunistic loop call sites exist, raises `cost_threshold` and `max_growth` within
+///   `plan_opportunistic_inlining`'s `allowed_callee_insts` budget (while keeping
+///   `max_callee_insts` bounded by `base_policy.max_callee_insts`) so tiny hot/cold loop callees
+///   inline eagerly without inducing register spills.
+pub fn plan_reg_pressure_inline<A: Allocator + Copy>(
+    view: View<'_>,
+    caller_id: BodyId,
+    weights: &dyn SiteWeights,
+    base_policy: InlinePolicy,
+    budget: RegBudget,
+    alloc: A,
+) -> RegPressureInlinePlan {
+    let reg_plan = plan_ssa_regalloc(view, budget, alloc);
+    let gpr_headroom = budget.gprs.saturating_sub(reg_plan.peak_gprs);
+    let fpr_headroom = budget.fprs.saturating_sub(reg_plan.peak_fprs);
+    let sites = plan_opportunistic_inlining(
+        view,
+        reg_plan,
+        budget,
+        |inst| weights.weight(caller_id, u32_of(inst)),
+        alloc,
+    );
+    let mut max_allowed_callee_insts = 0u32;
+    let mut loop_call_sites = 0u32;
+    for site in sites.iter() {
+        if site.allowed_callee_insts > max_allowed_callee_insts {
+            max_allowed_callee_insts = site.allowed_callee_insts;
+        }
+        if site.loop_depth > 0 {
+            loop_call_sites = loop_call_sites.saturating_add(1);
+        }
+    }
+
+    let mut effective_policy = base_policy;
+    let mut boosted = false;
+    let mut throttled = false;
+
+    if reg_plan.estimated_gpr_spills > 0 || reg_plan.estimated_fpr_spills > 0 {
+        let cap_cost = (base_policy.cost_threshold / 4).max(8);
+        let cap_callee = (base_policy.max_callee_insts / 4).clamp(6, 12);
+        let cap_growth = (base_policy.max_growth / 4).max(16);
+        effective_policy.cost_threshold = base_policy.cost_threshold.min(cap_cost);
+        effective_policy.max_callee_insts = base_policy.max_callee_insts.min(cap_callee);
+        effective_policy.max_growth = base_policy.max_growth.min(cap_growth);
+        effective_policy.hot_multiplier = base_policy.hot_multiplier.min(1);
+        throttled = true;
+    } else if gpr_headroom <= 2 {
+        effective_policy.cost_threshold = base_policy.cost_threshold / 2;
+        effective_policy.max_callee_insts = base_policy.max_callee_insts / 2;
+        effective_policy.max_growth = base_policy.max_growth / 2;
+        effective_policy.hot_multiplier = base_policy.hot_multiplier.min(2);
+        throttled = true;
+    } else if gpr_headroom >= 6
+        && fpr_headroom >= 6
+        && loop_call_sites > 0
+        && max_allowed_callee_insts > 0
+    {
+        let boost = max_allowed_callee_insts.min(base_policy.max_callee_insts.max(24));
+        let boosted_cost = base_policy
+            .cost_threshold
+            .saturating_add(boost)
+            .min(base_policy.cost_threshold.saturating_mul(2).max(boost));
+        let boosted_growth = base_policy
+            .max_growth
+            .saturating_add(boost.saturating_mul(2))
+            .min(base_policy.max_growth.saturating_mul(2).max(boost.saturating_mul(2)));
+        if boosted_cost > effective_policy.cost_threshold
+            || boosted_growth > effective_policy.max_growth
+        {
+            effective_policy.cost_threshold = boosted_cost;
+            effective_policy.max_growth = boosted_growth;
+            boosted = true;
+        }
+    }
+
+    RegPressureInlinePlan {
+        reg_plan,
+        effective_policy,
+        gpr_headroom,
+        fpr_headroom,
+        max_allowed_callee_insts,
+        loop_call_sites,
+        boosted,
+        throttled,
+    }
+}
+
+#[inline]
+fn has_direct_call_like(view: View<'_>) -> bool {
+    (0..view.len()).any(|i| matches!(view.op(i), Op::Call | Op::Invoke | Op::TailCall))
+}
+
+#[inline]
+fn is_scalar_non_ptr(ty: Ty) -> bool {
+    matches!(
+        ty,
+        Ty::I1
+            | Ty::I8
+            | Ty::I16
+            | Ty::I32
+            | Ty::I64
+            | Ty::I128
+            | Ty::F16
+            | Ty::F32
+            | Ty::F64
+            | Ty::F128
+    )
+}
+
+#[inline]
+fn propagate_escape_target(
+    view: View<'_>,
+    target: crate::op::Target<'_>,
+    taint: &mut [u64],
+    changed: &mut bool,
+) {
+    let params = view.params(target.block);
+    for (k, arg) in target.args.iter().enumerate() {
+        let param = params.start.saturating_add(k);
+        let arg_taint = taint.get(arg.index()).copied().unwrap_or(0);
+        if let Some(slot) = taint.get_mut(param) {
+            let next = *slot | arg_taint;
+            if next != *slot {
+                *slot = next;
+                *changed = true;
+            }
+        }
+    }
+}
+
+/// Computes an interprocedural bottom-up [`EscapeSummary`] over `view`, consulting finalized
+/// lower-SCC callee escape masks via `callee_escape_mask(ref_id) -> Option<u64>`.
+///
+/// Bit `k` (`0 <= k < 64`) of `param_escapes` is set iff entry parameter `k` may escape to
+/// memory, a return value, an unknown/escaping call, or an integer/address cast. When a direct
+/// `Op::Call`, `Op::Invoke`, or `Op::TailCall` targets a callee with known `callee_mask`, only
+/// arguments whose parameter bit is set in `callee_mask` (or `arg_idx >= 64`) escape.
+pub fn summarize_escape_with_callees<A: Allocator + Copy>(
+    view: View<'_>,
+    callee_escape_mask: impl Fn(RefId) -> Option<u64>,
+    alloc: A,
+) -> EscapeSummary {
+    let blocks = view.blocks();
+    let len = view.len();
+    if blocks == 0 || len == 0 {
+        return EscapeSummary::default();
+    }
+    let entry_params = view.params(Block(0));
+    if entry_params.len() > 64 {
+        return EscapeSummary { param_escapes: u64::MAX, returns_fresh_alloc: false };
+    }
+
+    let base = summarize_escape(view, alloc);
+    if base.param_escapes == 0 || !has_direct_call_like(view) {
+        return base;
+    }
+
+    let mut taint: OwnVec<u64, A> = OwnVec::from_elem_in(0u64, len, alloc);
+    for (k, inst) in entry_params.enumerate() {
+        if k < 64
+            && let Some(slot) = taint.get_mut(inst)
+        {
+            *slot = 1u64 << k;
+        }
+    }
+
+    for _ in 0..=len {
+        let mut changed = false;
+        for inst in 0..len {
+            match view.op(inst) {
+                Op::PtrAdd | Op::PtrWithAddr => {
+                    let base_val = view.operands(inst).value();
+                    let next = taint.get(inst).copied().unwrap_or(0)
+                        | taint.get(base_val.index()).copied().unwrap_or(0);
+                    if let Some(slot) = taint.get_mut(inst)
+                        && next != *slot
+                    {
+                        *slot = next;
+                        changed = true;
+                    }
+                }
+                Op::Freeze => {
+                    let v = view.operands(inst).value();
+                    let next = taint.get(inst).copied().unwrap_or(0)
+                        | taint.get(v.index()).copied().unwrap_or(0);
+                    if let Some(slot) = taint.get_mut(inst)
+                        && next != *slot
+                    {
+                        *slot = next;
+                        changed = true;
+                    }
+                }
+                Op::Select => {
+                    let mut o = view.operands(inst);
+                    let _cond = o.value();
+                    let a = o.value();
+                    let b = o.value();
+                    let next = taint.get(inst).copied().unwrap_or(0)
+                        | taint.get(a.index()).copied().unwrap_or(0)
+                        | taint.get(b.index()).copied().unwrap_or(0);
+                    if let Some(slot) = taint.get_mut(inst)
+                        && next != *slot
+                    {
+                        *slot = next;
+                        changed = true;
+                    }
+                }
+                Op::Jump => {
+                    let mut o = view.operands(inst);
+                    propagate_escape_target(view, o.target(), taint.as_mut_slice(), &mut changed);
+                }
+                Op::Br => {
+                    let mut o = view.operands(inst);
+                    let _cond = o.value();
+                    propagate_escape_target(view, o.target(), taint.as_mut_slice(), &mut changed);
+                    propagate_escape_target(view, o.target(), taint.as_mut_slice(), &mut changed);
+                }
+                Op::Switch => {
+                    let mut o = view.operands(inst);
+                    let scrut = o.value();
+                    propagate_escape_target(view, o.target(), taint.as_mut_slice(), &mut changed);
+                    for (_, tgt) in o.cases(scrut) {
+                        propagate_escape_target(view, tgt, taint.as_mut_slice(), &mut changed);
+                    }
+                }
+                _ => {}
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+
+    let mut param_escapes = 0u64;
+    for inst in 0..len {
+        let op = view.op(inst);
+        match op {
+            Op::Load | Op::AtomicLoad | Op::MaskedLoad => {}
+            Op::Store | Op::AtomicStore | Op::MaskedStore => {
+                let val = view.operands(inst).value();
+                param_escapes |= taint.get(val.index()).copied().unwrap_or(0);
+            }
+            Op::AtomicRmw => {
+                let mut o = view.operands(inst);
+                let _rmw = o.word();
+                let _addr = o.value();
+                let opnd = o.value();
+                param_escapes |= taint.get(opnd.index()).copied().unwrap_or(0);
+            }
+            Op::Cmpxchg => {
+                let mut o = view.operands(inst);
+                let _addr = o.value();
+                let _expected = o.value();
+                let new_val = o.value();
+                param_escapes |= taint.get(new_val.index()).copied().unwrap_or(0);
+            }
+            Op::Memcpy
+            | Op::Memmove
+            | Op::Memset
+            | Op::Memcmp
+            | Op::PtrAdd
+            | Op::Freeze
+            | Op::PtrWithAddr
+            | Op::Select
+            | Op::Icmp
+            | Op::Fcmp
+            | Op::Assume
+            | Op::Jump
+            | Op::Br
+            | Op::Switch
+            | Op::Add
+            | Op::Sub
+            | Op::Mul
+            | Op::Neg
+            | Op::Udiv
+            | Op::Sdiv
+            | Op::Urem
+            | Op::Srem
+            | Op::And
+            | Op::Or
+            | Op::Xor
+            | Op::Not
+            | Op::Shl
+            | Op::Lshr
+            | Op::Ashr
+            | Op::Rotl
+            | Op::Rotr
+            | Op::Umulhi
+            | Op::Smulhi
+            | Op::UaddSat
+            | Op::SaddSat
+            | Op::UsubSat
+            | Op::SsubSat
+            | Op::Umin
+            | Op::Umax
+            | Op::Smin
+            | Op::Smax
+            | Op::UaddOverflow
+            | Op::SaddOverflow
+            | Op::UsubOverflow
+            | Op::SsubOverflow
+            | Op::UmulOverflow
+            | Op::SmulOverflow
+            | Op::Clz
+            | Op::Ctz
+            | Op::Popcnt
+            | Op::Bswap
+            | Op::Bitrev
+            | Op::Zext
+            | Op::Sext
+            | Op::Trunc
+            | Op::Fpext
+            | Op::Fptrunc
+            | Op::FptoUi
+            | Op::FptoSi
+            | Op::UitoFp
+            | Op::SitoFp
+            | Op::Bitcast
+            | Op::Fadd
+            | Op::Fsub
+            | Op::Fmul
+            | Op::Fdiv
+            | Op::Frem
+            | Op::FminNum
+            | Op::FmaxNum
+            | Op::Fminimum
+            | Op::Fmaximum
+            | Op::Fcopysign
+            | Op::Fneg
+            | Op::Fabs
+            | Op::Sqrt
+            | Op::Floor
+            | Op::Ceil
+            | Op::Ftrunc
+            | Op::Nearest
+            | Op::Fround
+            | Op::Fma
+            | Op::Fmuladd => {}
+            Op::Call | Op::TailCall => {
+                let mut o = view.operands(inst);
+                let callee = o.reference();
+                let _sig = o.sig();
+                let args = o.values();
+                if let Some(mask) = callee_escape_mask(callee) {
+                    for (k, arg) in args.iter().enumerate() {
+                        if k >= 64 || (mask & (1u64 << k)) != 0 {
+                            param_escapes |= taint.get(arg.index()).copied().unwrap_or(0);
+                        }
+                    }
+                } else {
+                    for arg in args.iter() {
+                        param_escapes |= taint.get(arg.index()).copied().unwrap_or(0);
+                    }
+                }
+            }
+            Op::Invoke => {
+                let mut o = view.operands(inst);
+                let callee = o.reference();
+                let _sig = o.sig();
+                let _norm = o.block();
+                let _unw = o.block();
+                let args = o.values();
+                if let Some(mask) = callee_escape_mask(callee) {
+                    for (k, arg) in args.iter().enumerate() {
+                        if k >= 64 || (mask & (1u64 << k)) != 0 {
+                            param_escapes |= taint.get(arg.index()).copied().unwrap_or(0);
+                        }
+                    }
+                } else {
+                    for arg in args.iter() {
+                        param_escapes |= taint.get(arg.index()).copied().unwrap_or(0);
+                    }
+                }
+            }
+            _ => match op.info().layout {
+                Layout::None => {}
+                Layout::Data(Field::Value) => {
+                    let v = to_idx(view.data.get(inst).copied().unwrap_or(0));
+                    param_escapes |= taint.get(v).copied().unwrap_or(0);
+                }
+                Layout::Data(_) => {}
+                Layout::Extra(fields) => {
+                    if let Some(start) = view.data.get(inst).copied().and_then(|d| usize::try_from(d).ok())
+                        && let Some(words) = view.extra.get(start..)
+                    {
+                        let _ = walk(
+                            words,
+                            fields,
+                            Ty(view.tys.get(inst).copied().unwrap_or(0)),
+                            view.tys,
+                            &mut |word| -> Result<(), Infallible> {
+                                if let Word::Value(v) = word {
+                                    param_escapes |= taint.get(to_idx(v)).copied().unwrap_or(0);
+                                }
+                                Ok(())
+                            },
+                        );
+                    }
+                }
+            },
+        }
+    }
+
+    EscapeSummary {
+        param_escapes: param_escapes & base.param_escapes,
+        returns_fresh_alloc: false,
+    }
+}
+
+/// Promotes fixed-size non-escaping heap allocations in `view` to local stack slots using
+/// [`promote_heap_to_stack`], feeding interprocedural lower-SCC `callee_escape_mask` summaries so
+/// allocations passed to proven non-escaping internal callees are stack-promoted, then runs
+/// [`simplify_body`] when any allocation was promoted so the new slot folds into registers.
+///
+/// Returns `Ok(None)` when `view` contains no `AllocRole::Alloc` call or when no allocation could
+/// be promoted (zero IR churn).
+pub fn promote_body_heap_to_stack_with_escape<A: Allocator + Copy>(
+    view: View<'_>,
+    classify_alloc: impl Fn(RefId) -> Option<AllocRole>,
+    callee_escape_mask: impl Fn(RefId) -> Option<u64>,
+    alloc: A,
+) -> Result<Option<(Func<A>, u32)>, SimplifyError> {
+    let len = view.len();
+    let mut has_alloc = false;
+    for inst in 0..len {
+        if view.op(inst) == Op::Call {
+            let callee = view.operands(inst).reference();
+            if matches!(classify_alloc(callee), Some(AllocRole::Alloc { .. })) {
+                has_alloc = true;
+                break;
+            }
+        }
+    }
+    if !has_alloc {
+        return Ok(None);
+    }
+
+    let n_refs = view.refs.len();
+    let mut roles: OwnVec<AllocRole, A> =
+        OwnVec::from_elem_in(AllocRole::EscapingCall, n_refs, alloc);
+    let mut masks: OwnVec<Option<u64>, A> = OwnVec::from_elem_in(None, n_refs, alloc);
+    for r in 0..n_refs {
+        let rid = RefId(u32_of(r));
+        if let Some(role) = classify_alloc(rid) {
+            if let Some(slot) = roles.get_mut(r) {
+                *slot = role;
+            }
+        } else if let Some(mask) = callee_escape_mask(rid)
+            && mask != u64::MAX
+        {
+            if let Some(mslot) = masks.get_mut(r) {
+                *mslot = Some(mask);
+            }
+            if let Some(slot) = roles.get_mut(r) {
+                *slot = AllocRole::NonEscapingCall;
+            }
+        }
+    }
+
+    // Soundness check per `Op::Call`: a callee may be `AllocRole::NonEscapingCall` iff every
+    // pointer (or non-scalar) argument passed to it across all call sites in `view` has its bit
+    // clear in `callee_escape_mask`. Pure scalar arguments (e.g. `len: usize` in `(&[T])`) cannot
+    // carry `Origin::Cand` pointers and therefore do not block stack promotion of pointer args.
+    for inst in 0..len {
+        if view.op(inst) != Op::Call {
+            continue;
+        }
+        let mut o = view.operands(inst);
+        let callee = o.reference();
+        let _sig = o.sig();
+        let args = o.values();
+        let r = callee.index();
+        if roles.get(r).copied() != Some(AllocRole::NonEscapingCall) {
+            continue;
+        }
+        let Some(mask) = masks.get(r).copied().flatten() else {
+            continue;
+        };
+        for (k, arg) in args.iter().enumerate() {
+            let ty = Ty(view.tys.get(arg.index()).copied().unwrap_or(0));
+            if !is_scalar_non_ptr(ty) && (k >= 64 || (mask & (1u64 << k)) != 0) {
+                if let Some(slot) = roles.get_mut(r) {
+                    *slot = AllocRole::EscapingCall;
+                }
+                break;
+            }
+        }
+    }
+
+    let out = promote_heap_to_stack(
+        view,
+        |r| roles.get(to_idx(r)).copied().unwrap_or(AllocRole::EscapingCall),
+        alloc,
+    )?;
+    if out.stats.promoted_to_stack == 0 {
+        return Ok(None);
+    }
+    let simplified = simplify_body(out.func.view(), alloc)?;
+    Ok(Some((simplified, out.stats.promoted_to_stack)))
+}
+
+/// Performs deterministic bottom-up SCC ThinLTO optimization over all functions in `module` using
+/// the default [`RegBudget::AARCH64`] register budget for loop-bearing callers.
 ///
 /// Every callee SCC is simplified and summarized before its callers run PGO-guided inlining
 /// (`inline_guided_with_cache`), followed by post-inline SROA + constant/copy propagation + DCE.
 pub fn lto_optimize_module<A: Allocator + Copy>(
+    module: OwnVec<ModuleBody<A>, A>,
+    external: &dyn Bodies,
+    weights: &dyn SiteWeights,
+    policy: InlinePolicy,
+    alloc: A,
+) -> Result<ModuleLto<A>, SimplifyError> {
+    lto_optimize_module_with_budget(module, external, weights, policy, RegBudget::AARCH64, alloc)
+}
+
+/// Same as [`lto_optimize_module`], parameterized by target [`RegBudget`] so loop-bearing callers
+/// scale inlining headroom via [`plan_reg_pressure_inline`] (`plan_ssa_regalloc` +
+/// `plan_opportunistic_inlining`) and bottom-up SCC [`FnSummary::escape_mask`] propagation runs
+/// across call edges.
+pub fn lto_optimize_module_with_budget<A: Allocator + Copy>(
     mut module: OwnVec<ModuleBody<A>, A>,
     external: &dyn Bodies,
     weights: &dyn SiteWeights,
     policy: InlinePolicy,
+    reg_budget: RegBudget,
     alloc: A,
 ) -> Result<ModuleLto<A>, SimplifyError> {
     let n = module.len();
@@ -597,6 +1138,15 @@ pub fn lto_optimize_module<A: Allocator + Copy>(
 
     // Condense call graph into reverse-topological SCCs (callees before callers).
     let sccs = tarjan_sccs(n, &adj_offsets, &adj, alloc);
+    let mut node_scc: OwnVec<u32, A> = OwnVec::from_elem_in(0u32, n, alloc);
+    for scc_idx in 0..sccs.len() {
+        let scc_u32 = u32_of(scc_idx);
+        for &node in sccs.component(scc_idx) {
+            if let Some(slot) = node_scc.get_mut(to_idx(node)) {
+                *slot = scc_u32;
+            }
+        }
+    }
 
     // Phase 0 + Phase 1 (100% intra-procedural): compute initial summaries for early-cutoff
     // comparison, run pre-inline `simplify_body` on every module body, and refresh summaries.
@@ -657,9 +1207,23 @@ pub fn lto_optimize_module<A: Allocator + Copy>(
                 continue;
             }
 
+            let phase1_has_loops = phase1_summaries.get(idx).is_some_and(|s| s.has_loops);
             let mut changed = false;
             if has_ci {
                 let inlined = if let Some(mb) = module.get(idx) {
+                    let caller_policy = if phase1_has_loops {
+                        plan_reg_pressure_inline(
+                            mb.func.view(),
+                            body_id,
+                            weights,
+                            policy,
+                            reg_budget,
+                            alloc,
+                        )
+                        .effective_policy
+                    } else {
+                        policy
+                    };
                     let overlay = ModuleBodies {
                         bodies: &module,
                         imports: &imports,
@@ -672,7 +1236,7 @@ pub fn lto_optimize_module<A: Allocator + Copy>(
                             body_id,
                             &overlay,
                             weights,
-                            policy,
+                            caller_policy,
                             &mut summaries,
                             alloc,
                         )
@@ -740,10 +1304,40 @@ pub fn lto_optimize_module<A: Allocator + Copy>(
                 simplify_stats.simplify_rounds_skipped_unchanged += 1;
             }
 
-            if changed
-                && let Some(mb) = module.get(idx)
-            {
-                let final_summary = FnSummary::compute(mb.func.view(), &alloc);
+            if let Some(mb) = module.get(idx) {
+                let final_view = mb.func.view();
+                let mut final_summary = if changed {
+                    FnSummary::compute(final_view, &alloc)
+                } else {
+                    phase1_summaries
+                        .get(idx)
+                        .copied()
+                        .unwrap_or_else(|| FnSummary::compute(final_view, &alloc))
+                };
+                if final_summary.escape_mask != 0 && has_direct_call_like(final_view) {
+                    let my_scc = node_scc.get(idx).copied().unwrap_or(0);
+                    let overlay = ModuleBodies {
+                        bodies: &module,
+                        imports: &imports,
+                        id_to_index: &id_to_index,
+                        external,
+                    };
+                    let refined = summarize_escape_with_callees(
+                        final_view,
+                        |ref_id| {
+                            let (callee_id, _) = overlay.callee(body_id, ref_id)?;
+                            let &c_idx = id_to_index.get(&callee_id)?;
+                            if node_scc.get(c_idx).copied() == Some(my_scc) {
+                                return None;
+                            }
+                            summaries.get(&callee_id).map(|s| s.escape_mask)
+                        },
+                        alloc,
+                    );
+                    if refined.param_escapes != final_summary.escape_mask {
+                        final_summary = final_summary.with_escape_mask(refined.param_escapes);
+                    }
+                }
                 summaries.insert(body_id, final_summary);
             }
             continue;
@@ -790,6 +1384,19 @@ pub fn lto_optimize_module<A: Allocator + Copy>(
             let mut imp_vec = None;
 
             if has_ci {
+                let caller_policy = if phase1_summary.has_loops {
+                    plan_reg_pressure_inline(
+                        phase1_view,
+                        body_id,
+                        weights,
+                        policy,
+                        reg_budget,
+                        alloc,
+                    )
+                    .effective_policy
+                } else {
+                    policy
+                };
                 let mut local_sums: Map<BodyId, FnSummary, FixedState, A> = Map::new(MapOpts {
                     hasher: FixedState,
                     alloc,
@@ -807,7 +1414,7 @@ pub fn lto_optimize_module<A: Allocator + Copy>(
                         body_id,
                         &overlay,
                         weights,
-                        policy,
+                        caller_policy,
                         Some(&summaries),
                         &mut local_sums,
                         alloc,
@@ -860,12 +1467,38 @@ pub fn lto_optimize_module<A: Allocator + Copy>(
                 simplify_stats.simplify_rounds_skipped_unchanged += 1;
             }
 
-            let final_summary = if changed {
-                let final_view = cur_owned.as_ref().map_or(phase1_view, |f| f.view());
+            let final_view = cur_owned.as_ref().map_or(phase1_view, |f| f.view());
+            let mut final_summary = if changed {
                 FnSummary::compute(final_view, &alloc)
             } else {
                 phase1_summary
             };
+            if final_summary.escape_mask != 0 && has_direct_call_like(final_view) {
+                let my_scc = node_scc.get(idx).copied().unwrap_or(0);
+                let overlay = SelfImpModuleBodies {
+                    self_id: body_id,
+                    self_imports: imp_vec.as_ref().map_or(&[], |v| v.as_slice()),
+                    bodies: &module,
+                    imports: &imports,
+                    id_to_index: &id_to_index,
+                    external,
+                };
+                let refined = summarize_escape_with_callees(
+                    final_view,
+                    |ref_id| {
+                        let (callee_id, _) = overlay.callee(body_id, ref_id)?;
+                        let &c_idx = id_to_index.get(&callee_id)?;
+                        if node_scc.get(c_idx).copied() == Some(my_scc) {
+                            return None;
+                        }
+                        summaries.get(&callee_id).map(|s| s.escape_mask)
+                    },
+                    alloc,
+                );
+                if refined.param_escapes != final_summary.escape_mask {
+                    final_summary = final_summary.with_escape_mask(refined.param_escapes);
+                }
+            }
             deferred.push(DeferredSccNode {
                 idx,
                 func: cur_owned,
@@ -1433,10 +2066,36 @@ pub fn lto_optimize_module_par<R: LtoRunner>(
 /// worker execution for live worker-utilization telemetry (Rule 16).
 #[expect(clippy::too_many_arguments, reason = "parallel Kahn-DAG ThinLTO over module, external bodies, PGO weights, policy, allocator, runner, and progress watch")]
 pub fn lto_optimize_module_par_with_watch<R: LtoRunner>(
+    module: OwnVec<ModuleBody<SharedAlloc<'static>>, SharedAlloc<'static>>,
+    external: &(dyn Bodies + Sync),
+    weights: &(dyn SiteWeights + Sync),
+    policy: InlinePolicy,
+    alloc: SharedAlloc<'static>,
+    runner: &R,
+    watch: &dyn LtoNodeWatch,
+) -> Result<ModuleLto<SharedAlloc<'static>>, SimplifyError> {
+    lto_optimize_module_par_with_budget_and_watch(
+        module,
+        external,
+        weights,
+        policy,
+        RegBudget::AARCH64,
+        alloc,
+        runner,
+        watch,
+    )
+}
+
+/// Same as [`lto_optimize_module_par_with_watch`], parameterized by target [`RegBudget`] so
+/// loop-bearing callers apply [`plan_reg_pressure_inline`] bit-identically with
+/// [`lto_optimize_module_with_budget`].
+#[expect(clippy::too_many_arguments, reason = "parallel Kahn-DAG ThinLTO over module, external bodies, PGO weights, policy, reg budget, allocator, runner, and progress watch")]
+pub fn lto_optimize_module_par_with_budget_and_watch<R: LtoRunner>(
     mut module: OwnVec<ModuleBody<SharedAlloc<'static>>, SharedAlloc<'static>>,
     external: &(dyn Bodies + Sync),
     weights: &(dyn SiteWeights + Sync),
     policy: InlinePolicy,
+    reg_budget: RegBudget,
     alloc: SharedAlloc<'static>,
     runner: &R,
     watch: &dyn LtoNodeWatch,
@@ -1704,7 +2363,21 @@ pub fn lto_optimize_module_par_with_watch<R: LtoRunner>(
             let mut read_shared: OwnVec<BodyId, SharedAlloc<'static>> = OwnVec::new_in(alloc);
             let mut imp_shared: OwnVec<ImportedRef, SharedAlloc<'static>> = OwnVec::new_in(alloc);
 
+            let phase1_has_loops = phase1_ref.get(task_idx).is_some_and(|s| s.has_loops);
             if has_ci {
+                let caller_policy = if phase1_has_loops {
+                    plan_reg_pressure_inline(
+                        phase1_view,
+                        body_id,
+                        weights,
+                        policy,
+                        reg_budget,
+                        scratch,
+                    )
+                    .effective_policy
+                } else {
+                    policy
+                };
                 let overlay = ParDagBodies {
                     my_scc,
                     self_id: body_id,
@@ -1732,7 +2405,7 @@ pub fn lto_optimize_module_par_with_watch<R: LtoRunner>(
                     body_id,
                     &overlay,
                     weights,
-                    policy,
+                    caller_policy,
                     Some(&base_sums),
                     &mut local_sums,
                     scratch,
@@ -1784,7 +2457,7 @@ pub fn lto_optimize_module_par_with_watch<R: LtoRunner>(
                 node_stats.simplify_rounds_skipped_unchanged += 1;
             }
 
-            let (func_out, final_summary) = if changed
+            let (func_out, mut final_summary) = if changed
                 && let Some(ref f) = cur_scratch
             {
                 let sum = FnSummary::compute(f.view(), &scratch);
@@ -1796,6 +2469,37 @@ pub fn lto_optimize_module_par_with_watch<R: LtoRunner>(
                     .unwrap_or_else(|| FnSummary::compute(phase1_view, &scratch));
                 (None, sum)
             };
+            let final_view = cur_scratch.as_ref().map_or(phase1_view, |f| f.view());
+            if final_summary.escape_mask != 0 && has_direct_call_like(final_view) {
+                let esc_overlay = ParDagBodies {
+                    my_scc,
+                    self_id: body_id,
+                    self_imports: Some(imp_shared.as_slice()),
+                    node_scc: node_scc_ref,
+                    base_bodies: module_ref,
+                    completed,
+                    id_to_index: id_to_index_ref,
+                    external,
+                };
+                let refined = summarize_escape_with_callees(
+                    final_view,
+                    |ref_id| {
+                        let (callee_id, _) = esc_overlay.callee(body_id, ref_id)?;
+                        let &c_idx = id_to_index_ref.get(&callee_id)?;
+                        if node_scc_ref.get(c_idx).copied() == Some(my_scc) {
+                            return None;
+                        }
+                        match completed.get(c_idx) {
+                            Some(Ok(Some(done))) => Some(done.summary.escape_mask),
+                            _ => None,
+                        }
+                    },
+                    scratch,
+                );
+                if refined.param_escapes != final_summary.escape_mask {
+                    final_summary = final_summary.with_escape_mask(refined.param_escapes);
+                }
+            }
             Ok(Some(SccNodeResult {
                 func: func_out,
                 summary: final_summary,
@@ -4243,6 +4947,139 @@ fn devirt_module_cha_and_pgo<A: Allocator + Copy>(
                 }
             }
         }
+
+        // Step 2d: Whole-program closed-set defunctionalization (`defunc::defunctionalize`) for
+        // remaining non-cold `Op::CallIndirect` sites whose dynamic vtable slot or address-taken
+        // signature has `2..=16` reachable module-graph implementers. Always uses
+        // `ClosedDefault::ColdIndirectFallback` so any external/FFI-supplied callee remains 100%
+        // sound.
+        const MAX_WHOLE_PROG_DEFUNC_TARGETS: usize = 16;
+        struct PendingDefunc {
+            inst_u32: u32,
+            sig_id: SigId,
+            cand_start: usize,
+            cand_len: usize,
+        }
+        let mut pending_defunc: OwnVec<PendingDefunc, A> = OwnVec::new_in(alloc);
+        let mut pending_entries: OwnVec<ChaImplEntry, A> = OwnVec::new_in(alloc);
+        {
+            let view = mb.func.view();
+            for inst in 0..view.len() {
+                if view.op(inst) != Op::CallIndirect
+                    || Flags(view.flags.get(inst).copied().unwrap_or(0)).contains(Flags::COLD)
+                {
+                    continue;
+                }
+                let Ok(inst_u32) = u32::try_from(inst) else {
+                    continue;
+                };
+                let Some(es) = view.data.get(inst).and_then(|&d| usize::try_from(d).ok()) else {
+                    continue;
+                };
+                let Some(&sig_word) = view.extra.get(es.saturating_add(1)) else {
+                    continue;
+                };
+                let sig_id = SigId(sig_word);
+                let Some(fp) = sig_fingerprint(view, sig_id) else {
+                    continue;
+                };
+
+                let cand_start = pending_entries.len();
+                let mut overflowed = false;
+                let mut handled_vtable = false;
+                if let Some((_, None, byte_off, _)) = find_vtable_load_base(view, inst) {
+                    handled_vtable = true;
+                    let mut seen_ids: OwnVec<BodyId, A> = OwnVec::new_in(alloc);
+                    for &ve in vtable_slots.iter() {
+                        if ve.slot_offset == byte_off && ve.sig_fp == fp {
+                            if !seen_ids.contains(&ve.callee_id) {
+                                if seen_ids.len() >= MAX_WHOLE_PROG_DEFUNC_TARGETS {
+                                    overflowed = true;
+                                    break;
+                                }
+                                let Some(entry) = cha_entry_for_callee(
+                                    &impls,
+                                    id_to_index,
+                                    &body_sig_fps,
+                                    ve.callee_id,
+                                    fp,
+                                ) else {
+                                    overflowed = true;
+                                    break;
+                                };
+                                seen_ids.push(ve.callee_id);
+                                pending_entries.push(entry);
+                            }
+                        }
+                    }
+                }
+                if !handled_vtable {
+                    let start = impls.partition_point(|e| e.sig_fp < fp);
+                    let mut end = start;
+                    while impls.get(end).is_some_and(|e| e.sig_fp == fp) {
+                        end += 1;
+                    }
+                    let count = end.saturating_sub(start);
+                    if (2..=MAX_WHOLE_PROG_DEFUNC_TARGETS).contains(&count) {
+                        for &entry in &impls[start..end] {
+                            pending_entries.push(entry);
+                        }
+                    }
+                }
+                let cand_len = pending_entries.len().saturating_sub(cand_start);
+                if !overflowed && (2..=MAX_WHOLE_PROG_DEFUNC_TARGETS).contains(&cand_len) {
+                    pending_defunc.push(PendingDefunc { inst_u32, sig_id, cand_start, cand_len });
+                } else {
+                    pending_entries.truncate(cand_start);
+                }
+            }
+        }
+        if !pending_defunc.is_empty() {
+            let mut resolved_refs: OwnVec<RefId, A> =
+                OwnVec::with_capacity_in(pending_entries.len(), alloc);
+            let mut site_ranges: OwnVec<(u32, SigId, usize, usize), A> =
+                OwnVec::with_capacity_in(pending_defunc.len(), alloc);
+            for p in pending_defunc.iter() {
+                let ref_start = resolved_refs.len();
+                let mut all_ok = true;
+                for &entry in &pending_entries[p.cand_start..p.cand_start + p.cand_len] {
+                    if let Some(r) = ensure_cha_callee_ref(mb.id, &mut mb.func, entry, external, imps)
+                    {
+                        if !resolved_refs[ref_start..].contains(&r) {
+                            resolved_refs.push(r);
+                        }
+                    } else {
+                        all_ok = false;
+                        break;
+                    }
+                }
+                let ref_len = resolved_refs.len().saturating_sub(ref_start);
+                if all_ok && ref_len >= 2 {
+                    site_ranges.push((p.inst_u32, p.sig_id, ref_start, ref_len));
+                } else {
+                    resolved_refs.truncate(ref_start);
+                }
+            }
+            if !site_ranges.is_empty() {
+                let mut sites: OwnVec<DefuncSite<'_>, A> =
+                    OwnVec::with_capacity_in(site_ranges.len(), alloc);
+                for &(inst_u32, sig_id, start, len) in site_ranges.iter() {
+                    sites.push(
+                        DefuncSite::from_callee_set(
+                            inst_u32,
+                            sig_id,
+                            &resolved_refs[start..start + len],
+                        )
+                        .with_default_policy(ClosedDefault::ColdIndirectFallback),
+                    );
+                }
+                let (def_func, def_stats) =
+                    defunctionalize(mb.func.view(), sites.as_slice(), alloc)?;
+                if def_stats.sites_defunctionalized > 0 || def_stats.sites_devirt_direct > 0 {
+                    mb.func = def_func;
+                }
+            }
+        }
     }
 
     Ok(cha_imports)
@@ -4262,12 +5099,39 @@ fn devirt_module_cha_and_pgo<A: Allocator + Copy>(
 ///    LICM/DSE -> 4x SIMD Auto-Vectorization -> 4x Scalar Unrolling -> Superopt`) over the merged
 ///    multi-function body!
 pub fn lto_optimize_module_opt<A: Allocator + Copy>(
+    module: OwnVec<ModuleBody<A>, A>,
+    external: &dyn Bodies,
+    weights: &dyn SiteWeights,
+    indirect: &dyn IndirectProfiles,
+    policy: InlinePolicy,
+    opts: OptLtoOpts,
+    alloc: A,
+) -> Result<ModuleLto<A>, SimplifyError> {
+    lto_optimize_module_opt_with_alloc_classifier(
+        module,
+        external,
+        weights,
+        indirect,
+        policy,
+        opts,
+        |_, _| None,
+        alloc,
+    )
+}
+
+/// Same as [`lto_optimize_module_opt`], additionally accepting an allocator/deallocator reference
+/// classifier (`classify_alloc(body_id, ref_id)`) so fixed-size heap allocations passed to
+/// bottom-up-proven non-escaping internal callees are promoted to stack slots
+/// ([`promote_body_heap_to_stack_with_escape`]) before SROA and the cross-function optimizer.
+#[expect(clippy::too_many_arguments, reason = "full-optimizer LTO entry point with allocator classifier for interprocedural escape promotion")]
+pub fn lto_optimize_module_opt_with_alloc_classifier<A: Allocator + Copy>(
     mut module: OwnVec<ModuleBody<A>, A>,
     external: &dyn Bodies,
     weights: &dyn SiteWeights,
     indirect: &dyn IndirectProfiles,
     policy: InlinePolicy,
     opts: OptLtoOpts,
+    classify_alloc: impl Fn(BodyId, RefId) -> Option<AllocRole>,
     alloc: A,
 ) -> Result<ModuleLto<A>, SimplifyError> {
     // Phase 0a: Whole-program automatic defunctionalization (`defunctionalize_auto`) BEFORE
@@ -4313,8 +5177,10 @@ pub fn lto_optimize_module_opt<A: Allocator + Copy>(
         external,
     };
 
-    // Phase 1: Bottom-up Tarjan SCC multi-function PGO inlining (reusing `lto_optimize_module`).
-    let mut lto = lto_optimize_module(module, &cha_overlay, weights, policy, alloc)?;
+    // Phase 1: Bottom-up Tarjan SCC multi-function PGO inlining with reg-pressure headroom and
+    // bottom-up SCC escape summaries.
+    let mut lto =
+        lto_optimize_module_with_budget(module, &cha_overlay, weights, policy, opts.reg_budget, alloc)?;
 
     // Merge any CHA-synthesized `ImportedRef` entries into each `OptimizedBody::imported_refs`
     // so downstream callers resolving `RefId`s see them identically to inline-imported refs.
@@ -4439,10 +5305,39 @@ pub fn lto_optimize_module_opt<A: Allocator + Copy>(
         }
     }
 
-    // Phase 2: Self-tail-call elimination (TCE) + full cross-function optimizer over every
-    // merged body so newly formed loops get full SROA/aegraph/BCE/unswitch/memory-LICM/SIMD/unroll/
-    // superopt treatment!
+    // Phase 2: Interprocedural escape-guided heap-to-stack promotion + self-tail-call elimination
+    // (TCE) + full cross-function optimizer over every merged body so newly promoted slots and
+    // newly formed loops get full SROA/aegraph/BCE/unswitch/memory-LICM/SIMD/unroll/superopt!
     for idx in 0..lto.bodies.len() {
+        let promoted = if let Some(ob) = lto.bodies.get(idx) {
+            let body_id = ob.id;
+            let overlay = OptimizedBodies {
+                bodies: &lto.bodies,
+                id_to_index: &id_to_index,
+                external,
+            };
+            promote_body_heap_to_stack_with_escape(
+                ob.func.view(),
+                |ref_id| classify_alloc(body_id, ref_id),
+                |ref_id| {
+                    let (callee_id, _) = overlay.callee(body_id, ref_id)?;
+                    let &c_idx = id_to_index.get(&callee_id)?;
+                    if c_idx == idx {
+                        return None;
+                    }
+                    lto.bodies.get(c_idx).map(|b| b.summary.escape_mask)
+                },
+                alloc,
+            )?
+        } else {
+            None
+        };
+        if let Some((prom_func, _)) = promoted
+            && let Some(ob) = lto.bodies.get_mut(idx)
+        {
+            ob.func = prom_func;
+        }
+
         let pre_tce = if let Some(ob) = lto.bodies.get(idx) {
             let overlay = OptimizedBodies {
                 bodies: &lto.bodies,
@@ -4474,7 +5369,12 @@ pub fn lto_optimize_module_opt<A: Allocator + Copy>(
             if let Some((tce_func, _)) = post_tce {
                 ob.func = opt_optimize_body(tce_func.view(), opts, alloc)?;
             }
-            ob.summary = FnSummary::compute(ob.func.view(), &alloc);
+            let prev_refined_escape = ob.summary.escape_mask;
+            let mut sum = FnSummary::compute(ob.func.view(), &alloc);
+            if sum.escape_mask != 0 && (prev_refined_escape & !sum.escape_mask) == 0 && prev_refined_escape < sum.escape_mask {
+                sum = sum.with_escape_mask(prev_refined_escape);
+            }
+            ob.summary = sum;
             ob.summary_changed = ob.summary.summary_hash != ob.prev_summary.summary_hash;
         }
     }
@@ -6049,5 +6949,607 @@ mod tests {
             assert_eq!(p.func.view().extra, s.func.view().extra);
             verify(p.func.view()).unwrap();
         }
+    }
+
+    #[test]
+    fn reg_pressure_aware_inlining_boosts_with_headroom_and_throttles_near_spill() {
+        let alloc = blaze_own::testing::heap().alloc();
+
+        // 30-instruction pure non-folding leaf `work(x: i64) -> i64`.
+        let work_func = {
+            let mut b = Builder::<_, Full>::new_in(64, alloc);
+            let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::I64)], &[Param::of(Ty::I64)]);
+            b.set_signature(sig);
+            let entry = b.create_block(BlockKind::Normal);
+            b.begin(entry);
+            let x = b.param(Ty::I64);
+            let c1 = b.iconst(Ty::I64, 1);
+            let mut a = x;
+            let mut bv = b.binary(Op::Add, Flags::NONE, x, c1);
+            for _ in 0..13 {
+                let na = b.binary(Op::Xor, Flags::NONE, a, bv);
+                let nb = b.binary(Op::Add, Flags::NONE, bv, na);
+                a = na;
+                bv = nb;
+            }
+            b.ret(&[bv]);
+            b.finish_checked().unwrap()
+        };
+        assert!(work_func.view().len() >= 28 && work_func.view().len() <= 36);
+
+        // Low-pressure loop caller: only ~4 live GPRs across `call work(acc)` -> ample headroom!
+        let (low_func, low_to_work) = {
+            let mut b = Builder::<_, Full>::new_in(64, alloc);
+            let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::I64)], &[Param::of(Ty::I64)]);
+            b.set_signature(sig);
+            let w_ref = b.reference(RefKind::Func, 0);
+            let [entry, hdr, body, exit] = [(); 4].map(|_| b.create_block(BlockKind::Normal));
+            b.begin(entry);
+            let n = b.param(Ty::I64);
+            let zero = b.iconst(Ty::I64, 0);
+            b.jump((hdr, &[zero, zero]));
+            b.begin(hdr);
+            let i = b.param(Ty::I64);
+            let acc = b.param(Ty::I64);
+            let cond = b.icmp(IntCond::Slt, i, n);
+            b.br(Flags::NONE, cond, (body, &[]), (exit, &[]));
+            b.begin(body);
+            let w = b.call(Flags::NONE, w_ref, sig, &[acc]);
+            let one = b.iconst(Ty::I64, 1);
+            let ni = b.binary(Op::Add, Flags::NONE, i, one);
+            let nacc = b.binary(Op::Add, Flags::NONE, acc, w);
+            b.jump((hdr, &[ni, nacc]));
+            b.begin(exit);
+            b.ret(&[acc]);
+            (b.finish_checked().unwrap(), w_ref)
+        };
+
+        // High-pressure loop caller: 20 live GPR parameters carried across `call work(acc)` ->
+        // exceeds `RegBudget::AARCH64.gprs == 18`, triggering `estimated_gpr_spills > 0`!
+        let (high_func, high_to_work) = {
+            let mut b = Builder::<_, Full>::new_in(128, alloc);
+            let params_sig = [Param::of(Ty::I64); 21];
+            let sig = b.sig(Conv::C, Variadic::No, &params_sig, &[Param::of(Ty::I64)]);
+            let work_sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::I64)], &[Param::of(Ty::I64)]);
+            b.set_signature(sig);
+            let w_ref = b.reference(RefKind::Func, 0);
+            let [entry, hdr, body, exit] = [(); 4].map(|_| b.create_block(BlockKind::Normal));
+            b.begin(entry);
+            let n = b.param(Ty::I64);
+            let mut live = [n; 20];
+            for slot in &mut live {
+                *slot = b.param(Ty::I64);
+            }
+            let zero = b.iconst(Ty::I64, 0);
+            b.jump((hdr, &[zero, zero]));
+            b.begin(hdr);
+            let i = b.param(Ty::I64);
+            let acc = b.param(Ty::I64);
+            let cond = b.icmp(IntCond::Slt, i, n);
+            b.br(Flags::NONE, cond, (body, &[]), (exit, &[]));
+            b.begin(body);
+            let w = b.call(Flags::NONE, w_ref, work_sig, &[acc]);
+            let one = b.iconst(Ty::I64, 1);
+            let ni = b.binary(Op::Add, Flags::NONE, i, one);
+            let nacc = b.binary(Op::Add, Flags::NONE, acc, w);
+            b.jump((hdr, &[ni, nacc]));
+            b.begin(exit);
+            let mut sum = acc;
+            for p in live {
+                sum = b.binary(Op::Add, Flags::NONE, sum, p);
+            }
+            b.ret(&[sum]);
+            (b.finish_checked().unwrap(), w_ref)
+        };
+
+        let work_id = BodyId([0x41; 32]);
+        let low_id = BodyId([0x42; 32]);
+        let high_id = BodyId([0x43; 32]);
+
+        let base_policy = InlinePolicy {
+            cost_threshold: 16,
+            max_callee_insts: 48,
+            hot_multiplier: 1,
+            max_growth: 128,
+            ..InlinePolicy::default()
+        };
+
+        let low_plan =
+            plan_reg_pressure_inline(low_func.view(), low_id, &NoWeights, base_policy, RegBudget::AARCH64, alloc);
+        let high_plan =
+            plan_reg_pressure_inline(high_func.view(), high_id, &NoWeights, base_policy, RegBudget::AARCH64, alloc);
+
+        assert!(low_plan.boosted && !low_plan.throttled, "low-pressure loop must boost headroom: {low_plan:?}");
+        assert!(low_plan.gpr_headroom >= 6);
+        assert!(low_plan.effective_policy.cost_threshold > base_policy.cost_threshold);
+
+        assert!(high_plan.throttled && !high_plan.boosted, "spilling loop must throttle: {high_plan:?}");
+        assert!(high_plan.reg_plan.estimated_gpr_spills > 0);
+        assert!(high_plan.effective_policy.max_callee_insts <= 12);
+
+        struct RegBank<'a> {
+            work_id: BodyId,
+            low_id: BodyId,
+            high_id: BodyId,
+            low_to_work: RefId,
+            high_to_work: RefId,
+            work_view: View<'a>,
+        }
+        impl Bodies for RegBank<'_> {
+            fn callee(&self, from: BodyId, reference: RefId) -> Option<(BodyId, View<'_>)> {
+                if (from == self.low_id && reference == self.low_to_work)
+                    || (from == self.high_id && reference == self.high_to_work)
+                {
+                    return Some((self.work_id, self.work_view));
+                }
+                None
+            }
+            fn target(&self, from: BodyId, reference: RefId) -> Option<Target> {
+                self.callee(from, reference).map(|(id, _)| Target::Func(id))
+            }
+        }
+        let bank = RegBank {
+            work_id,
+            low_id,
+            high_id,
+            low_to_work,
+            high_to_work,
+            work_view: work_func.view(),
+        };
+
+        let mut module = OwnVec::with_capacity_in(3, alloc);
+        module.push(ModuleBody { id: low_id, func: low_func.view().to_func_in(alloc) });
+        module.push(ModuleBody { id: high_id, func: high_func.view().to_func_in(alloc) });
+        module.push(ModuleBody { id: work_id, func: work_func.view().to_func_in(alloc) });
+
+        let lto = lto_optimize_module_with_budget(
+            module,
+            &bank,
+            &NoWeights,
+            base_policy,
+            RegBudget::AARCH64,
+            alloc,
+        )
+        .unwrap();
+
+        let opt_low = &lto.bodies[0];
+        let opt_high = &lto.bodies[1];
+        verify(opt_low.func.view()).unwrap();
+        verify(opt_high.func.view()).unwrap();
+
+        assert!(
+            opt_low.read.contains(&work_id),
+            "ample-headroom loop caller must inline 30-inst callee"
+        );
+        assert_eq!(
+            (0..opt_low.func.view().len()).filter(|&i| opt_low.func.view().op(i) == Op::Call).count(),
+            0,
+            "inlined low-pressure loop must have zero remaining calls"
+        );
+        assert!(
+            opt_high.read.is_empty(),
+            "spilling loop caller must throttle inlining of 30-inst callee"
+        );
+        assert_eq!(
+            (0..opt_high.func.view().len()).filter(|&i| opt_high.func.view().op(i) == Op::Call).count(),
+            1,
+            "throttled high-pressure loop must retain its call to avoid spills"
+        );
+
+        let before = eval::run_calls_in(low_func.view(), low_id, &[Val::Int(4)], 100_000, &bank, alloc).unwrap();
+        let after = eval::run_in(opt_low.func.view(), &[Val::Int(4)], 100_000, alloc).unwrap();
+        assert_eq!(before, after);
+    }
+
+    #[test]
+    fn bottom_up_escape_summary_propagates_and_promotes_heap_to_stack() {
+        let alloc = blaze_own::testing::heap().alloc();
+        let never_inline = FnAttrs::default().with_inline(crate::func::Inline::Never);
+
+        // 1. Leaf `leaf_read(p: ptr) -> i64 { return load p; }` (#[inline(never)], non-escaping).
+        let leaf_func = {
+            let mut b = Builder::<_, Full>::new_in(32, alloc);
+            let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::PTR)], &[Param::of(Ty::I64)]);
+            b.set_signature(sig);
+            b.set_attrs(never_inline);
+            let entry = b.create_block(BlockKind::Normal);
+            b.begin(entry);
+            let p = b.param(Ty::PTR);
+            let v = b.load(Ty::I64, Flags::NONE, p, 0, MemAttrs::aligned(3));
+            b.ret(&[v]);
+            b.finish_checked().unwrap()
+        };
+
+        // 2. Wrapper `mid_read(p: ptr, bias: i64) -> i64 { return leaf_read(p) + bias; }`
+        //    Tests BOTH 2-hop bottom-up escape propagation (`leaf -> mid`) AND mixed `(ptr, i64)`
+        //    parameters where `bias` contributes to return while `p` stays non-escaping!
+        let (mid_func, mid_to_leaf) = {
+            let mut b = Builder::<_, Full>::new_in(32, alloc);
+            let sig = b.sig(
+                Conv::C,
+                Variadic::No,
+                &[Param::of(Ty::PTR), Param::of(Ty::I64)],
+                &[Param::of(Ty::I64)],
+            );
+            let leaf_sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::PTR)], &[Param::of(Ty::I64)]);
+            b.set_signature(sig);
+            b.set_attrs(never_inline);
+            let lref = b.reference(RefKind::Func, 0);
+            let entry = b.create_block(BlockKind::Normal);
+            b.begin(entry);
+            let p = b.param(Ty::PTR);
+            let bias = b.param(Ty::I64);
+            let lv = b.call(Flags::NONE, lref, leaf_sig, &[p]);
+            let sum = b.binary(Op::Add, Flags::NONE, lv, bias);
+            b.ret(&[sum]);
+            (b.finish_checked().unwrap(), lref)
+        };
+
+        // 3. Planted escaping control `leak_ptr(p: ptr, sink: ptr) { store p into sink; }`.
+        let leak_func = {
+            let mut b = Builder::<_, Full>::new_in(32, alloc);
+            let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::PTR), Param::of(Ty::PTR)], &[]);
+            b.set_signature(sig);
+            b.set_attrs(never_inline);
+            let entry = b.create_block(BlockKind::Normal);
+            b.begin(entry);
+            let p = b.param(Ty::PTR);
+            let sink = b.param(Ty::PTR);
+            b.store(Flags::NONE, p, sink, 0, MemAttrs::aligned(3));
+            b.ret(&[]);
+            b.finish_checked().unwrap()
+        };
+
+        // 4. Good caller: allocates 16 bytes, stores `x`, passes `p` to `mid_read(p, 7)`, deallocs.
+        let (good_func, good_alloc_ref, good_dealloc_ref, good_mid_ref) = {
+            let mut b = Builder::<_, Full>::new_in(64, alloc);
+            let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::I64)], &[Param::of(Ty::I64)]);
+            let alloc_sig = b.sig(
+                Conv::C,
+                Variadic::No,
+                &[Param::of(Ty::I64), Param::of(Ty::I64)],
+                &[Param::of(Ty::PTR)],
+            );
+            let dealloc_sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::PTR)], &[]);
+            let mid_sig = b.sig(
+                Conv::C,
+                Variadic::No,
+                &[Param::of(Ty::PTR), Param::of(Ty::I64)],
+                &[Param::of(Ty::I64)],
+            );
+            b.set_signature(sig);
+            let r_alloc = b.reference(RefKind::Func, 0);
+            let r_dealloc = b.reference(RefKind::Func, 1);
+            let r_mid = b.reference(RefKind::Func, 2);
+            let entry = b.create_block(BlockKind::Normal);
+            b.begin(entry);
+            let x = b.param(Ty::I64);
+            let sz = b.iconst(Ty::I64, 16);
+            let al = b.iconst(Ty::I64, 8);
+            let p = b.call(Flags::NONE, r_alloc, alloc_sig, &[sz, al]);
+            b.store(Flags::NONE, x, p, 0, MemAttrs::aligned(3));
+            let c7 = b.iconst(Ty::I64, 7);
+            let res = b.call(Flags::NONE, r_mid, mid_sig, &[p, c7]);
+            let _ = b.call(Flags::NONE, r_dealloc, dealloc_sig, &[p]);
+            b.ret(&[res]);
+            (b.finish_checked().unwrap(), r_alloc, r_dealloc, r_mid)
+        };
+
+        // 5. Escaping caller (planted control): passes `p` to `leak_ptr(p, sink)` -> MUST NOT promote!
+        let (bad_func, bad_alloc_ref, bad_dealloc_ref, bad_leak_ref) = {
+            let mut b = Builder::<_, Full>::new_in(64, alloc);
+            let sig = b.sig(
+                Conv::C,
+                Variadic::No,
+                &[Param::of(Ty::I64), Param::of(Ty::PTR)],
+                &[Param::of(Ty::I64)],
+            );
+            let alloc_sig = b.sig(
+                Conv::C,
+                Variadic::No,
+                &[Param::of(Ty::I64), Param::of(Ty::I64)],
+                &[Param::of(Ty::PTR)],
+            );
+            let dealloc_sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::PTR)], &[]);
+            let leak_sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::PTR), Param::of(Ty::PTR)], &[]);
+            b.set_signature(sig);
+            let r_alloc = b.reference(RefKind::Func, 0);
+            let r_dealloc = b.reference(RefKind::Func, 1);
+            let r_leak = b.reference(RefKind::Func, 2);
+            let entry = b.create_block(BlockKind::Normal);
+            b.begin(entry);
+            let x = b.param(Ty::I64);
+            let sink = b.param(Ty::PTR);
+            let sz = b.iconst(Ty::I64, 16);
+            let al = b.iconst(Ty::I64, 8);
+            let p = b.call(Flags::NONE, r_alloc, alloc_sig, &[sz, al]);
+            b.store(Flags::NONE, x, p, 0, MemAttrs::aligned(3));
+            let _ = b.call(Flags::NONE, r_leak, leak_sig, &[p, sink]);
+            let _ = b.call(Flags::NONE, r_dealloc, dealloc_sig, &[p]);
+            b.ret(&[x]);
+            (b.finish_checked().unwrap(), r_alloc, r_dealloc, r_leak)
+        };
+
+        let leaf_id = BodyId([0x51; 32]);
+        let mid_id = BodyId([0x52; 32]);
+        let leak_id = BodyId([0x53; 32]);
+        let good_id = BodyId([0x54; 32]);
+        let bad_id = BodyId([0x55; 32]);
+
+        struct EscBank<'a> {
+            leaf_id: BodyId,
+            mid_id: BodyId,
+            leak_id: BodyId,
+            good_id: BodyId,
+            bad_id: BodyId,
+            mid_to_leaf: RefId,
+            good_mid_ref: RefId,
+            bad_leak_ref: RefId,
+            leaf_view: View<'a>,
+            mid_view: View<'a>,
+            leak_view: View<'a>,
+        }
+        impl Bodies for EscBank<'_> {
+            fn callee(&self, from: BodyId, reference: RefId) -> Option<(BodyId, View<'_>)> {
+                if from == self.mid_id && reference == self.mid_to_leaf {
+                    return Some((self.leaf_id, self.leaf_view));
+                }
+                if from == self.good_id && reference == self.good_mid_ref {
+                    return Some((self.mid_id, self.mid_view));
+                }
+                if from == self.bad_id && reference == self.bad_leak_ref {
+                    return Some((self.leak_id, self.leak_view));
+                }
+                None
+            }
+            fn target(&self, from: BodyId, reference: RefId) -> Option<Target> {
+                self.callee(from, reference).map(|(id, _)| Target::Func(id))
+            }
+        }
+        let bank = EscBank {
+            leaf_id,
+            mid_id,
+            leak_id,
+            good_id,
+            bad_id,
+            mid_to_leaf,
+            good_mid_ref,
+            bad_leak_ref,
+            leaf_view: leaf_func.view(),
+            mid_view: mid_func.view(),
+            leak_view: leak_func.view(),
+        };
+
+        let mut module = OwnVec::with_capacity_in(5, alloc);
+        module.push(ModuleBody { id: good_id, func: good_func.view().to_func_in(alloc) });
+        module.push(ModuleBody { id: bad_id, func: bad_func.view().to_func_in(alloc) });
+        module.push(ModuleBody { id: mid_id, func: mid_func.view().to_func_in(alloc) });
+        module.push(ModuleBody { id: leaf_id, func: leaf_func.view().to_func_in(alloc) });
+        module.push(ModuleBody { id: leak_id, func: leak_func.view().to_func_in(alloc) });
+
+        let lto = lto_optimize_module_opt_with_alloc_classifier(
+            module,
+            &bank,
+            &NoWeights,
+            &NoIndirectProfiles,
+            InlinePolicy::default(),
+            OptLtoOpts {
+                auto_vectorize: false,
+                scalar_unroll: false,
+                superopt: None,
+                ..OptLtoOpts::default()
+            },
+            |body_id, ref_id| {
+                if (body_id == good_id && ref_id == good_alloc_ref)
+                    || (body_id == bad_id && ref_id == bad_alloc_ref)
+                {
+                    return Some(AllocRole::Alloc { size_arg: 0, align_arg: Some(1) });
+                }
+                if (body_id == good_id && ref_id == good_dealloc_ref)
+                    || (body_id == bad_id && ref_id == bad_dealloc_ref)
+                {
+                    return Some(AllocRole::Dealloc { ptr_arg: 0 });
+                }
+                None
+            },
+            alloc,
+        )
+        .unwrap();
+
+        let opt_good = &lto.bodies[0];
+        let opt_bad = &lto.bodies[1];
+        let opt_mid = &lto.bodies[2];
+        let opt_leaf = &lto.bodies[3];
+        let opt_leak = &lto.bodies[4];
+
+        assert!(opt_leaf.summary.param_non_escaping(0), "leaf_read param 0 must be non-escaping");
+        assert!(
+            opt_mid.summary.param_non_escaping(0),
+            "mid_read param 0 must be refined bottom-up to non-escaping via leaf_read (mask={:#x})",
+            opt_mid.summary.escape_mask
+        );
+        assert!(!opt_leak.summary.param_non_escaping(0), "leak_ptr param 0 must remain escaping");
+
+        // Good caller promoted alloc -> stack slot and elided dealloc (only `mid_read` call remains!).
+        let gv = opt_good.func.view();
+        verify(gv).unwrap();
+        let good_calls = (0..gv.len()).filter(|&i| gv.op(i) == Op::Call).count();
+        assert_eq!(good_calls, 1, "alloc + dealloc must be promoted/elided, leaving only mid_read");
+        assert!(
+            (0..gv.len()).any(|i| gv.op(i) == Op::SlotAddr),
+            "promoted allocation must become a local Op::SlotAddr"
+        );
+
+        // Planted control: bad caller still has alloc + leak_ptr + dealloc (3 calls, 0 SlotAddr).
+        let bv = opt_bad.func.view();
+        verify(bv).unwrap();
+        let bad_calls = (0..bv.len()).filter(|&i| bv.op(i) == Op::Call).count();
+        assert_eq!(bad_calls, 3, "escaping allocation passed to leak_ptr must NOT be promoted");
+        assert!(
+            !(0..bv.len()).any(|i| bv.op(i) == Op::SlotAddr),
+            "escaping allocation must not create a stack slot"
+        );
+    }
+
+    #[test]
+    fn whole_program_defunctionalize_3_targets_with_cold_indirect_fallback() {
+        let alloc = blaze_own::testing::heap().alloc();
+        let never_inline = FnAttrs::default().with_inline(crate::func::Inline::Never);
+
+        let build_target = |delta: u128| {
+            let mut b = Builder::<_, Full>::new_in(32, alloc);
+            let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::I64)], &[Param::of(Ty::I64)]);
+            b.set_signature(sig);
+            let entry = b.create_block(BlockKind::Normal);
+            b.begin(entry);
+            let x = b.param(Ty::I64);
+            let c = b.iconst(Ty::I64, delta);
+            let r = b.binary(Op::Add, Flags::NONE, x, c);
+            b.ret(&[r]);
+            b.finish_checked().unwrap()
+        };
+        let f0 = build_target(10);
+        let f1 = build_target(20);
+        let f2 = build_target(30);
+
+        // Open-parameter indirect dispatcher: `fp` comes from param 0 so `defunctionalize_auto`
+        // cannot close it locally, and 3 address-taken targets exceed Step 2c's mono/bi guard ->
+        // Step 2d invokes `defunc::defunctionalize(..., ClosedDefault::ColdIndirectFallback)`!
+        let dispatch_func = {
+            let mut b = Builder::<_, Full>::new_in(32, alloc);
+            let sig = b.sig(
+                Conv::C,
+                Variadic::No,
+                &[Param::of(Ty::PTR), Param::of(Ty::I64)],
+                &[Param::of(Ty::I64)],
+            );
+            let fn_sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::I64)], &[Param::of(Ty::I64)]);
+            b.set_signature(sig);
+            b.set_attrs(never_inline);
+            let entry = b.create_block(BlockKind::Normal);
+            b.begin(entry);
+            let fp = b.param(Ty::PTR);
+            let x = b.param(Ty::I64);
+            let r = b.call_indirect(Flags::NONE, fp, fn_sig, &[x]);
+            b.ret(&[r]);
+            b.finish_checked().unwrap()
+        };
+
+        // Helper taking addresses of all 3 implementers so whole-program CHA discovers all 3.
+        let (reg_func, r0, r1, r2) = {
+            let mut b = Builder::<_, Full>::new_in(64, alloc);
+            let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::I64)], &[Param::of(Ty::PTR)]);
+            b.set_signature(sig);
+            let rf0 = b.reference(RefKind::Func, 0);
+            let rf1 = b.reference(RefKind::Func, 1);
+            let rf2 = b.reference(RefKind::Func, 2);
+            let entry = b.create_block(BlockKind::Normal);
+            b.begin(entry);
+            let which = b.param(Ty::I64);
+            let p0 = b.func_addr(rf0);
+            let p1 = b.func_addr(rf1);
+            let p2 = b.func_addr(rf2);
+            let z = b.iconst(Ty::I64, 0);
+            let o = b.iconst(Ty::I64, 1);
+            let is0 = b.icmp(IntCond::Eq, which, z);
+            let is1 = b.icmp(IntCond::Eq, which, o);
+            let s1 = b.select(Flags::NONE, is1, p1, p2);
+            let res = b.select(Flags::NONE, is0, p0, s1);
+            b.ret(&[res]);
+            (b.finish_checked().unwrap(), rf0, rf1, rf2)
+        };
+
+        let f0_id = BodyId([0x60; 32]);
+        let f1_id = BodyId([0x61; 32]);
+        let f2_id = BodyId([0x62; 32]);
+        let disp_id = BodyId([0x63; 32]);
+        let reg_id = BodyId([0x64; 32]);
+
+        struct ThreeTargetBank<'a> {
+            reg_id: BodyId,
+            r0: RefId,
+            r1: RefId,
+            r2: RefId,
+            f0_id: BodyId,
+            f1_id: BodyId,
+            f2_id: BodyId,
+            f0_v: View<'a>,
+            f1_v: View<'a>,
+            f2_v: View<'a>,
+        }
+        impl Bodies for ThreeTargetBank<'_> {
+            fn callee(&self, from: BodyId, reference: RefId) -> Option<(BodyId, View<'_>)> {
+                if from == self.reg_id {
+                    if reference == self.r0 {
+                        return Some((self.f0_id, self.f0_v));
+                    }
+                    if reference == self.r1 {
+                        return Some((self.f1_id, self.f1_v));
+                    }
+                    if reference == self.r2 {
+                        return Some((self.f2_id, self.f2_v));
+                    }
+                }
+                None
+            }
+            fn target(&self, from: BodyId, reference: RefId) -> Option<Target> {
+                self.callee(from, reference).map(|(id, _)| Target::Func(id))
+            }
+        }
+        let bank = ThreeTargetBank {
+            reg_id,
+            r0,
+            r1,
+            r2,
+            f0_id,
+            f1_id,
+            f2_id,
+            f0_v: f0.view(),
+            f1_v: f1.view(),
+            f2_v: f2.view(),
+        };
+
+        let mut module = OwnVec::with_capacity_in(5, alloc);
+        module.push(ModuleBody { id: disp_id, func: dispatch_func.view().to_func_in(alloc) });
+        module.push(ModuleBody { id: reg_id, func: reg_func.view().to_func_in(alloc) });
+        module.push(ModuleBody { id: f0_id, func: f0.view().to_func_in(alloc) });
+        module.push(ModuleBody { id: f1_id, func: f1.view().to_func_in(alloc) });
+        module.push(ModuleBody { id: f2_id, func: f2.view().to_func_in(alloc) });
+
+        let lto = lto_optimize_module_opt(
+            module,
+            &bank,
+            &NoWeights,
+            &NoIndirectProfiles,
+            InlinePolicy::default(),
+            OptLtoOpts {
+                auto_vectorize: false,
+                scalar_unroll: false,
+                superopt: None,
+                ..OptLtoOpts::default()
+            },
+            alloc,
+        )
+        .unwrap();
+
+        let dv = lto.bodies[0].func.view();
+        verify(dv).unwrap();
+        assert!(
+            (0..dv.len()).any(|i| dv.op(i) == Op::Switch),
+            "3-target whole-program site must defunctionalize into dense Op::Switch"
+        );
+        let cold_indirects = (0..dv.len())
+            .filter(|&i| dv.op(i) == Op::CallIndirect && Flags(dv.flags[i]).contains(Flags::COLD))
+            .count();
+        assert_eq!(
+            cold_indirects, 1,
+            "open-world defunctionalization must retain 1 Flags::COLD Op::CallIndirect fallback"
+        );
+        assert!(
+            lto.bodies[0].read.contains(&f0_id)
+                && lto.bodies[0].read.contains(&f1_id)
+                && lto.bodies[0].read.contains(&f2_id),
+            "all 3 defunctionalized direct arms must inline into dispatch"
+        );
     }
 }
