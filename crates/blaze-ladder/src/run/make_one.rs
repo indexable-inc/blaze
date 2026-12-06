@@ -199,6 +199,12 @@ pub struct PolyCanonStats {
     pub shared_hits: u64,
     /// Distinct canonical layout-erased generic instantiations compiled in this maker session.
     pub unique_instances: u64,
+    /// Concrete generic instantiations lowered as 2-instruction cold witness trampolines
+    /// (Phase 2 ref/Box witness-table generics).
+    pub witness_trampolines: u64,
+    /// Distinct 1× witness-parameterized generic bodies compiled in this maker session
+    /// (`WITNESS_BODY_ITEM`).
+    pub unique_witness_bodies: u64,
 }
 
 /// A made function at or past this many bytes of code or of estimated frame is reported
@@ -1394,6 +1400,9 @@ pub(super) fn static_fn_tabled<P: FrontEnd>(program: &P, mut instance: Instance,
     if let Some(target) = blaze_build::mono_outline_of(instance, ground) {
         return target.owner;
     }
+    if let Some(target) = blaze_build::witness_body_of(instance, ground) {
+        return target.owner;
+    }
     if let Ok([first, _]) = ground.list(instance.args)
         && let Some(closure) = blaze_build::closure_of(ground, *first)
     {
@@ -1546,6 +1555,13 @@ fn run_instance_loop<'a, 'f, P: FrontEnd, T: Typing<P>, A: core::alloc::Allocato
         BuildSink::Entry { lir_capture: Some(EntryLirCapture { mode: EmitMode::LirOnly, .. }), .. } => PolySink::Entry(2),
     };
     let poly_plan = prepare_poly_instance_reuse(program, typing, core, checks, i, tabled, instance, poly_sink, fn_alloc)?;
+    let witness_trampoline = if matches!(poly_sink, PolySink::Entry(0 | 1))
+        && matches!(poly_plan, PolyReusePlan::Direct { .. })
+    {
+        prepare_witness_trampoline_plan(program, core, i, tabled, instance, fn_alloc)?
+    } else {
+        None
+    };
     let (instance, pending_poly_cache, count_unique_after) = match poly_plan {
         PolyReusePlan::Hit { cache_key, rep_instance, extra_reads } => {
             if let (Some(cached_entry), BuildSink::Entry { entry, lir_capture }) =
@@ -1571,17 +1587,21 @@ fn run_instance_loop<'a, 'f, P: FrontEnd, T: Typing<P>, A: core::alloc::Allocato
         PolyReusePlan::Direct { count_unique } => (instance, None, count_unique),
     };
     let mut pull_owners = 0usize;
-    let (build_i, build_instance) = prepare_instance_build(
-        program,
-        typing,
-        core,
-        fn_alloc,
-        checks,
-        i,
-        tabled,
-        instance,
-        &mut pull_owners,
-    )?;
+    let (build_i, build_instance) = if witness_trampoline.is_some() {
+        (i, instance)
+    } else {
+        prepare_instance_build(
+            program,
+            typing,
+            core,
+            fn_alloc,
+            checks,
+            i,
+            tabled,
+            instance,
+            &mut pull_owners,
+        )?
+    };
     let mut owners = 0usize;
     let built_phase = run_build_phase1(
         program,
@@ -1592,6 +1612,7 @@ fn run_instance_loop<'a, 'f, P: FrontEnd, T: Typing<P>, A: core::alloc::Allocato
         tabled,
         build_i,
         build_instance,
+        witness_trampoline.as_ref(),
         &mut owners,
         &mut pull_owners,
     )?;
@@ -1609,6 +1630,7 @@ fn run_instance_loop<'a, 'f, P: FrontEnd, T: Typing<P>, A: core::alloc::Allocato
         build_i,
         build_instance,
         built_phase,
+        witness_trampoline.is_some(),
         &mut owners,
         sink,
     )?;
@@ -1658,6 +1680,11 @@ fn run_instance_loop<'a, 'f, P: FrontEnd, T: Typing<P>, A: core::alloc::Allocato
                     .map_err(|error| RunError::CodeRecord { function: program.function(i).named(), error })?;
             }
         }
+    }
+    if witness_trampoline.is_some() {
+        core.work.poly_stats.witness_trampolines += 1;
+    } else if build_instance.item == blaze_build::WITNESS_BODY_ITEM {
+        core.work.poly_stats.unique_witness_bodies += 1;
     }
     if count_unique_after {
         core.work.poly_stats.unique_instances += 1;
@@ -1844,7 +1871,7 @@ fn prepare_instance_build<P: FrontEnd, T: Typing<P>>(
 /// [`BuiltPhase<Alloc<'f>>`] inside `fn_alloc`. Any missing fact (`Missing` /
 /// `OpaqueOwnerUnchecked` / `NoTrait` / `Check` / `PullConstants`) retries only Phase 1.
 #[inline(never)]
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments, reason = "Phase 1 build loop threads front end, core state, witness trampoline plan, and retry counters")]
 fn run_build_phase1<'f, P: FrontEnd, T: Typing<P>>(
     program: &mut P,
     typing: &mut T,
@@ -1854,6 +1881,7 @@ fn run_build_phase1<'f, P: FrontEnd, T: Typing<P>>(
     tabled: ItemKey,
     build_i: usize,
     build_instance: Instance,
+    witness_trampoline: Option<&WitnessTrampolinePlan>,
     owners: &mut usize,
     pull_owners: &mut usize,
 ) -> Result<BuiltPhase<Alloc<'f>>, RunError> {
@@ -1862,7 +1890,7 @@ fn run_build_phase1<'f, P: FrontEnd, T: Typing<P>>(
         let MakerCore { checked, tables, work, .. } = &mut *core;
         let t = tables.take().ok_or_else(|| tables_gone(tabled))?;
         let bodies = Bodies { checked: &checked[..], closures: t.closures, coroutines: t.coroutines, const_at: t.const_at, overflow: work.overflow, ub: work.ub, panic: work.panic, alloc: fn_alloc };
-        let step = build_lir_phase(&*program, &bodies, work, build_i, build_instance, fn_alloc);
+        let step = build_lir_phase(&*program, &bodies, work, build_i, build_instance, witness_trampoline, fn_alloc);
         *tables = Some(Tables { closures: bodies.closures, coroutines: bodies.coroutines, const_at: bodies.const_at });
         match step {
             Ok(Phase1::Built(built)) => return Ok(built),
@@ -1930,6 +1958,7 @@ fn run_resolve_and_emit_phase2<'a, 'f, P: FrontEnd, T: Typing<P>, A: core::alloc
     build_i: usize,
     build_instance: Instance,
     built_phase: BuiltPhase<Alloc<'f>>,
+    skip_lir_capture: bool,
     owners: &mut usize,
     sink: &mut BuildSink<'_, 'a, A>,
 ) -> Result<(), RunError> {
@@ -1950,6 +1979,7 @@ fn run_resolve_and_emit_phase2<'a, 'f, P: FrontEnd, T: Typing<P>, A: core::alloc
             build_i,
             build_instance,
             &mut built_phase,
+            skip_lir_capture,
             fn_alloc,
             sink,
         );
@@ -2338,6 +2368,8 @@ fn pull_constants<P: FrontEnd>(program: &mut P, core: &mut MakerCore, i: usize, 
     // the ground table) is kept until the tables are put back, then returned.
     let at: Result<Option<List>, RunError> = if instance.item == function.key {
         Ok(Some(instance.args))
+    } else if let Some(target) = blaze_build::witness_body_of(instance, work.ground.view()) {
+        Ok(Some(target.erased_args))
     } else if let Some((of, _)) = crate::front2::coroutines::part_of(&facts, instance, &work.ground) {
         Ok(Some(of.owner_args))
     } else {
@@ -3497,10 +3529,41 @@ fn build_lir_phase<'f, P: FrontEnd>(
     work: &mut Work,
     i: usize,
     instance: Instance,
+    witness_trampoline: Option<&WitnessTrampolinePlan>,
     fn_alloc: Alloc<'f>,
 ) -> Result<Phase1<'f>, RunError> {
     let function = program.function(i);
     let name = || function.named();
+    if let Some(trampoline) = witness_trampoline {
+        let malformed = |_| RunError::Build {
+            function: name(),
+            error: BuildError::Malformed { what: "a witness trampoline's arguments past the ground table" },
+            range: None,
+        };
+        work.reads.clear();
+        let asking = Asking::new(program, i, &work.langs, bodies, &work.query_cache, &work.reads);
+        let adts = asking.world();
+        work.reads.ask_poly_body_text(function.key, trampoline.poly_digest);
+        let tables = &trampoline.tables[..usize::from(trampoline.table_count)];
+        for &table in tables {
+            let _ = adts.object_trait(table.principal);
+        }
+        let mut args: AVec<'_, PTy> = blaze_own::Vec::new_in(fn_alloc);
+        args.extend_from_slice(work.ground.view().list(instance.args).map_err(malformed)?);
+        let mut subst = Subst { args: &args, ground: &mut work.ground, scratch: fn_alloc };
+        let built = blaze_build::build_witness_trampoline(
+            function.key,
+            &program.sig(i),
+            trampoline.witness_target,
+            tables,
+            &mut subst,
+            &adts,
+            fn_alloc,
+        )
+        .map_err(|error| build_refusal(program, name(), None, error))?;
+        let owned = BuiltPhase { own: Some(built), from_coroutine: None };
+        return Ok(Phase1::Built(owned));
+    }
     let ctor_row = match (function.kind, function.body) {
         (FnKind::Ctor, None) => program.ctor_of(function.key).map(|(_, variant)| variant),
         _ => None,
@@ -3564,17 +3627,22 @@ fn build_lir_phase<'f, P: FrontEnd>(
     } else {
         blaze_build::mono_outline_of(instance, work.ground.view())
     };
-    let coroutine = if instance.item == function.key || vtable_shim.is_some() || reify.is_some() || test_report.is_some() || mono_outline.is_some() {
+    let witness_body = if instance.item == function.key || vtable_shim.is_some() || reify.is_some() || test_report.is_some() || mono_outline.is_some() {
+        None
+    } else {
+        blaze_build::witness_body_of(instance, work.ground.view())
+    };
+    let coroutine = if instance.item == function.key || vtable_shim.is_some() || reify.is_some() || test_report.is_some() || mono_outline.is_some() || witness_body.is_some() {
         None
     } else {
         crate::front2::coroutines::part_of(&adts, instance, &work.ground)
     };
-    let shim = if vtable_shim.is_some() || reify.is_some() || test_report.is_some() || mono_outline.is_some() || coroutine.is_some() {
+    let shim = if vtable_shim.is_some() || reify.is_some() || test_report.is_some() || mono_outline.is_some() || witness_body.is_some() || coroutine.is_some() {
         None
     } else {
         crate::fn_shim::fn_shim_for(&adts, instance, &work.ground, is_own_instance).map_err(shim_refused)?
     };
-    let closure = if instance.item == function.key || vtable_shim.is_some() || reify.is_some() || test_report.is_some() || mono_outline.is_some() || shim.is_some() || coroutine.is_some() {
+    let closure = if instance.item == function.key || vtable_shim.is_some() || reify.is_some() || test_report.is_some() || mono_outline.is_some() || witness_body.is_some() || shim.is_some() || coroutine.is_some() {
         None
     } else {
         let first = work.ground.view().list(instance.args).map_err(malformed)?.first().copied();
@@ -3593,6 +3661,8 @@ fn build_lir_phase<'f, P: FrontEnd>(
         target.args
     } else if test_report.is_some() || mono_outline.is_some() {
         List::EMPTY
+    } else if let Some(target) = witness_body {
+        target.erased_args
     } else {
         match shim {
             Some(s) => s.item.map_or(List::EMPTY, |(_, fn_args)| fn_args),
@@ -3707,6 +3777,8 @@ fn build_lir_phase<'f, P: FrontEnd>(
         } else if let Some((view, done)) = view.as_ref() {
             if let Some(target) = mono_outline {
                 blaze_build::build_mono_outline(view, done, &program.sig(i), target.region_index, &mut subst, &adts, g)
+            } else if let Some(target) = witness_body {
+                blaze_build::build_witness_body(view, done, &program.sig(i), target.bounds(), &mut subst, &adts, g)
             } else if let Some((of, which)) = closure {
                 let is_own_closure_body = done
                     .closures
@@ -3898,6 +3970,7 @@ fn resolve_and_emit_phase<'a, 'f, P: FrontEnd, A: core::alloc::Allocator + Copy>
     i: usize,
     instance: Instance,
     built_slot: &mut Option<BuiltPhase<Alloc<'f>>>,
+    skip_lir_capture: bool,
     fn_alloc: Alloc<'f>,
     sink: &mut BuildSink<'_, 'a, A>,
 ) -> Result<Phase2<'f>, RunError> {
@@ -4167,7 +4240,11 @@ fn resolve_and_emit_phase<'a, 'f, P: FrontEnd, A: core::alloc::Allocator + Copy>
         BuildSink::Entry { entry, lir_capture } => {
             // Capture pre-LTO `BLZLIR02` BEFORE `bound.bind(&mut funcs)` appends soft-float
             // routines, producing byte-identical bytes to `build_lir_with_reach_in` (Rule 25).
-            if let Some(cap) = lir_capture.as_mut() {
+            // Skip capture for Phase 2 cold witness trampolines (`skip_lir_capture`) so Tier-1
+            // hot promotion (`TierUpWork::LowerAndOptimize` / `BPG1` PGO) always lowers the true
+            // monomorphic devirtualized body via `BuildSink::Lir` instead of optimizing the
+            // 2-instruction trampoline!
+            if !skip_lir_capture && let Some(cap) = lir_capture.as_mut() {
                 let built_owned = build_owned_lir(cap.shared);
                 match (cap.mode, built_owned) {
                     (EmitMode::LirOnly, Err(err)) => return Err(err),
@@ -5748,6 +5825,290 @@ fn finish_poly_summary<P: FrontEnd>(
     }
     core.work.poly_cache.insert(root_key, PolyCached { usage, deps, adt_deps, can_canon, analyzed: true });
     Ok(())
+}
+
+/// Phase 2 cold witness-trampoline plan prepared for one concrete generic instantiation
+/// `(tabled, concrete_args)` on `PolySink::Entry(0)` (default cold JIT).
+struct WitnessTrampolinePlan {
+    witness_target: Instance,
+    tables: [blaze_build::vtable::VtableRef; blaze_build::vtable::MAX_WITNESS_BOUNDS],
+    table_count: u8,
+    poly_digest: Option<ContentId>,
+}
+
+/// Checks whether concrete generic instantiation `(tabled, instance.args)` is eligible for Phase 2
+/// reference/Box witness-table generics (`fn<T: Tr>(&T | &mut T | *const T | *mut T | &Box<T>)`)
+/// on the cold JIT path, returning the 1× `WITNESS_BODY_ITEM` target and concrete witness tables.
+fn prepare_witness_trampoline_plan<'f, P: FrontEnd>(
+    program: &mut P,
+    core: &mut MakerCore,
+    i: usize,
+    tabled: ItemKey,
+    instance: Instance,
+    fn_alloc: Alloc<'f>,
+) -> Result<Option<WitnessTrampolinePlan>, RunError> {
+    use blaze_build::vtable::{MAX_WITNESS_BOUNDS, PolyWitnessBound, VtableRef};
+    use crate::front2::poly_canon::{
+        AnalysisFacts, CanonLevel, OPAQUE_THIN_FOREIGN_KEY, ParamKind, analyze_witness_plan,
+    };
+
+    if instance.item != tabled || instance.args == List::EMPTY {
+        return Ok(None);
+    }
+    if core.work.read_plant != ReadPlant::None {
+        return Ok(None);
+    }
+    let (abi, tracked) = {
+        let f = program.function(i);
+        if f.body.is_none()
+            || program.item_text(i).is_none()
+            || !matches!(f.kind, FnKind::Free | FnKind::Impl(_))
+            || program.has_inline_for(i)
+            || Some(tabled) == program.fn_lang(FnLang::DropInPlace)
+            || program.ctor_of(tabled).is_some()
+            || program.intrinsic(tabled).is_some()
+        {
+            return Ok(None);
+        }
+        (f.abi, program.track_caller(tabled) == Some(true))
+    };
+
+    // Pre-ensure `ObjectTrait` tables for every trait whose method is called inside `i`'s body
+    // (head-only D194 ask, zero extra body checks), so `analyze_witness_plan` can verify slots
+    // even when the program never constructed `dyn Trait`.
+    let mut traits_to_load: AVec<'f, ItemKey> = AVec::new_in(fn_alloc);
+    if let (Some((body, _)), Some(done)) = (
+        program.function(i).body,
+        core.checked.get(i).and_then(Option::as_ref),
+    ) {
+        let view = body.view(program.body_types(i));
+        let checked_tys = done.types.view();
+        for &callee in done.callees.column::<1>() {
+            if let Some(tr) = program.trait_of_method(callee)
+                && program.object_trait(tr).is_none()
+                && !traits_to_load.contains(&tr)
+            {
+                traits_to_load.push(tr);
+            }
+        }
+        for &expr in view.exprs.iter() {
+            if let blaze_typeck::Expr::Call { callee, .. } = expr
+                && let Some(&ty) = done.expr_ty.get(callee.ix())
+                && let Ok(PNode::FnDef(k, _)) = checked_tys.node(ty)
+                && let Some(tr) = program.trait_of_method(k)
+                && program.object_trait(tr).is_none()
+                && !traits_to_load.contains(&tr)
+            {
+                traits_to_load.push(tr);
+            }
+        }
+    }
+    for &tr in traits_to_load.iter() {
+        let _ = program.object_table(tr)?;
+    }
+
+    let phantom_data = program.lang_item(LangItem::PhantomData).map_err(RunError::Lang)?;
+    let manually_drop = program.lang_item(LangItem::ManuallyDrop).map_err(RunError::Lang)?;
+    let own_box = program.lang_item(LangItem::OwnedBox).map_err(RunError::Lang)?;
+
+    struct WitnessFacts<'p, P> {
+        program: &'p P,
+        phantom_data: Option<ItemKey>,
+        manually_drop: Option<ItemKey>,
+        own_box: Option<ItemKey>,
+    }
+    impl<P: FrontEnd> AnalysisFacts for WitnessFacts<'_, P> {
+        fn phantom_data(&self) -> Option<ItemKey> { self.phantom_data }
+        fn manually_drop(&self) -> Option<ItemKey> { self.manually_drop }
+        fn own_box(&self) -> Option<ItemKey> { self.own_box }
+        fn intrinsic_which(&self, item: ItemKey) -> Option<blaze_build::intrinsics::Which> {
+            self.program.intrinsic(item).and_then(|intr| match intr {
+                blaze_build::Intrinsic::Table(w) => Some(w),
+                _ => None,
+            })
+        }
+        fn is_trait_method(&self, item: ItemKey) -> bool {
+            self.program.trait_of_method(item).is_some()
+        }
+        fn trait_of_method(&self, item: ItemKey) -> Option<ItemKey> {
+            self.program.trait_of_method(item)
+        }
+        fn object_trait(&self, trait_: ItemKey) -> Option<blaze_build::vtable::ObjectTrait<'_>> {
+            self.program.object_trait(trait_)
+        }
+        fn trait_method_direct_witness_ok(&self, item: ItemKey) -> bool {
+            let Some(row) = self.program.fn_index(item) else {
+                return false;
+            };
+            let f = self.program.function(row);
+            let sig = self.program.sig(row);
+            f.abi == blaze_build::Abi::Rust
+                && !sig.c_variadic
+                && sig.using_params.is_empty()
+                && self.program.track_caller(item) != Some(true)
+        }
+    }
+
+    let plan = {
+        let Some((body, _)) = program.function(i).body else {
+            return Ok(None);
+        };
+        let Some(done) = core.checked.get(i).and_then(Option::as_ref) else {
+            return Ok(None);
+        };
+        let sig = program.sig(i);
+        let view = body.view(program.body_types(i));
+        let wfacts = WitnessFacts { program: &*program, phantom_data, manually_drop, own_box };
+        match analyze_witness_plan(
+            tabled,
+            &sig,
+            abi,
+            tracked,
+            &view,
+            done,
+            program.has_inline_for(i),
+            &wfacts,
+            fn_alloc,
+        ) {
+            Ok(Some(plan)) => plan,
+            Ok(None) | Err(_) => return Ok(None),
+        }
+    };
+
+    let mut raw_args: AVec<'f, PTy> = AVec::new_in(fn_alloc);
+    match core.work.ground.view().list(instance.args) {
+        Ok(list) => raw_args.extend_from_slice(list),
+        Err(_) => return Ok(None),
+    }
+    if raw_args.len() != plan.levels.len() {
+        return Ok(None);
+    }
+
+    // Verify each `WitnessRef` parameter's concrete argument is a thin pointee (`Tail::Sized` or
+    // `PNode::Foreign`); unsized DST concrete args stay concrete.
+    let mut active_witness: AVec<'f, bool> = AVec::with_capacity_in(raw_args.len(), fn_alloc);
+    active_witness.resize(raw_args.len(), false);
+    {
+        let MakerCore { checked, tables, work, .. } = &mut *core;
+        let t = tables.take().ok_or_else(|| tables_gone(tabled))?;
+        let bodies = Bodies {
+            checked: &checked[..],
+            closures: t.closures,
+            coroutines: t.coroutines,
+            const_at: t.const_at,
+            overflow: work.overflow,
+            ub: work.ub,
+            panic: work.panic,
+            alloc: fn_alloc,
+        };
+        {
+            work.ref_reads.clear();
+            let asking = Asking::new(&*program, i, &work.langs, &bodies, &work.query_cache, &work.ref_reads);
+            let world = asking.world();
+            let mut layouts: Layouts<Alloc<'f>> = Layouts::new_in(fn_alloc);
+            let fn_name = || program.function(i).named();
+            for (idx, (&ty, &lvl)) in raw_args.iter().zip(plan.levels.iter()).enumerate() {
+                if lvl != CanonLevel::WitnessRef {
+                    continue;
+                }
+                if let Ok(info) = poly_arg_info(
+                    ty,
+                    CanonLevel::OpaquePtr,
+                    &*program,
+                    &world,
+                    &mut work.ground,
+                    &mut layouts,
+                    fn_alloc,
+                    &fn_name,
+                ) && info.kind == ParamKind::Type
+                    && info.thin_pointee
+                {
+                    active_witness[idx] = true;
+                }
+            }
+        }
+        *tables = Some(Tables { closures: bodies.closures, coroutines: bodies.coroutines, const_at: bodies.const_at });
+    }
+
+    if !active_witness.iter().any(|&a| a) {
+        return Ok(None);
+    }
+
+    let Ok(opaque_thin) = core.work.ground.intern(PNode::Foreign(OPAQUE_THIN_FOREIGN_KEY)) else {
+        return Ok(None);
+    };
+    let mut erased_args: AVec<'f, PTy> = AVec::with_capacity_in(raw_args.len(), fn_alloc);
+    for (idx, &ty) in raw_args.iter().enumerate() {
+        erased_args.push(if active_witness[idx] { opaque_thin } else { ty });
+    }
+    let Ok(erased_list) = core.work.ground.intern_list(erased_args.as_slice()) else {
+        return Ok(None);
+    };
+
+    let checked_tys = match core.checked.get(i).and_then(Option::as_ref) {
+        Some(done) => done.types.view(),
+        None => return Ok(None),
+    };
+    let mut poly_bounds: AVec<'f, PolyWitnessBound> = AVec::with_capacity_in(plan.bounds.len(), fn_alloc);
+    let mut vtable_refs = [VtableRef { concrete: PTy(0), principal: ItemKey(0), args: List::EMPTY }; MAX_WITNESS_BOUNDS];
+    let mut table_count: usize = 0;
+
+    for &b in plan.bounds.iter() {
+        if !active_witness.get(b.param_index as usize).copied().unwrap_or(false) {
+            continue;
+        }
+        if table_count >= MAX_WITNESS_BOUNDS {
+            return Ok(None);
+        }
+        let b_slice = plan.bound_args(b);
+        let grounded_args = if b_slice.is_empty() {
+            List::EMPTY
+        } else {
+            let mut copied: AVec<'f, PTy> = AVec::with_capacity_in(b_slice.len(), fn_alloc);
+            for &arg_ty in b_slice {
+                match core.work.ground.copy_from(checked_tys, arg_ty, None) {
+                    Ok(g) => copied.push(g),
+                    Err(_) => return Ok(None),
+                }
+            }
+            match core.work.ground.intern_list(copied.as_slice()) {
+                Ok(l) => l,
+                Err(_) => return Ok(None),
+            }
+        };
+        let bound = PolyWitnessBound {
+            param_index: b.param_index,
+            principal: b.trait_,
+            args: grounded_args,
+        };
+        let Ok(vref) = blaze_build::vtable::PolyWitness::vtable_ref_for(bound, raw_args.as_slice()) else {
+            return Ok(None);
+        };
+        poly_bounds.push(bound);
+        vtable_refs[table_count] = vref;
+        table_count += 1;
+    }
+    if table_count == 0 {
+        return Ok(None);
+    }
+
+    let Ok(witness_target) = blaze_build::witness_body_instance(
+        tabled,
+        erased_list,
+        poly_bounds.as_slice(),
+        &mut core.work.ground,
+    ) else {
+        return Ok(None);
+    };
+    let poly_digest = cached_poly_body_text_digest(program, &core.work.query_cache, tabled, i, fn_alloc)
+        .map_err(|error| RunError::Poly { function: program.function(i).named(), error })?;
+
+    Ok(Some(WitnessTrampolinePlan {
+        witness_target,
+        tables: vtable_refs,
+        table_count: table_count as u8,
+        poly_digest,
+    }))
 }
 
 /// Sink classification for [`prepare_poly_instance_reuse`].

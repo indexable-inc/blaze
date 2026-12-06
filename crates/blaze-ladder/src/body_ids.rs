@@ -996,6 +996,7 @@ pub fn is_synthetic_shim_item(item: ItemKey) -> bool {
         || item == blaze_build::VTABLE_SHIM_ITEM
         || item == blaze_build::TEST_REPORT_SHIM_ITEM
         || item == blaze_build::MONO_OUTLINE_ITEM
+        || item == blaze_build::WITNESS_BODY_ITEM
 }
 
 pub fn each_item(name: &[u8], mut each: impl FnMut(ItemKey)) -> Result<(), NameError> {
