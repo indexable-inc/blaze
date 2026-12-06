@@ -1029,6 +1029,21 @@ fn drawing<'a>(
     Ok(drawn)
 }
 
+/// What the terminal behind `out` can draw (`blaze_report::frame::detect`), from the command's
+/// environment: the one place the CLI decides frames vs lines and colour for a stream. Every
+/// variable `detect` inspects is read first, so a refused read fails here through `?`.
+pub(crate) fn report_caps(env: Option<&bstd::env::Env>, out: &Out, color: blaze_report::frame::Choice) -> Result<Caps, CliError> {
+    const NAMES: [&str; 14] = [
+        "TERM", "TERM_PROGRAM", "CLICOLOR_FORCE", "CI", "NO_COLOR", "COLORTERM", "TMUX", "STY", "KITTY_WINDOW_ID", "LC_ALL", "LC_CTYPE", "LANG", "WT_SESSION", "COLORFGBG",
+    ];
+    let mut values: [Option<&str>; 14] = [None; 14];
+    for (value, name) in values.iter_mut().zip(NAMES) {
+        *value = crate::env_var(env, name)?;
+    }
+    let var = |name: &str| NAMES.iter().position(|&n| n == name).and_then(|at| values[at]);
+    Ok(blaze_report::frame::detect(&var, out.is_terminal(), out.size().map(|size| size.cols), color))
+}
+
 /// A note about the command, not about a place in a file: one quiet line after the findings,
 /// drawn by blaze-report (`frame::note`), in the findings' stream.
 pub fn note(cx: &Cx, words: &str, shown: &Shown<'_>, frame: &Frame, out: &impl RenderOutput) -> Result<(), CliError> {

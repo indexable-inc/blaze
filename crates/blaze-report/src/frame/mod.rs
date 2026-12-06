@@ -634,6 +634,36 @@ pub fn note(out: &mut AString<'_>, words: &str, caps: Caps) {
     pen.end();
 }
 
+/// A message about the command, not about a place in a file (a prebuilt refused, a fetch that
+/// failed): `level: headline` with the level word in its colour and the headline bold, then each
+/// of `details` on its own indented dim line. `` `code` `` spans in either are drawn bold (with
+/// the backticks kept only where there is no colour). Pair it with [`fix_box`] for the remedy.
+/// No escapes in the [`Form::Lines`] form.
+///
+/// ```text
+/// warning: no attested prebuilt of `ripgrep`; building it from source
+///   github-release: no release attested by GitHub Actions for this commit
+/// ```
+pub fn message(out: &mut AString<'_>, severity: Severity, headline: &str, details: &[&str], caps: Caps) {
+    let caps = if caps.form == Form::Lines { Caps::LINES } else { caps };
+    let ink = match severity {
+        Severity::Error => Ink::Error,
+        Severity::Warning => Ink::Warning,
+        Severity::Note => Ink::Note,
+    };
+    let label = severity.label();
+    let mut pen = Pen::new(out, caps);
+    pen.put(Style { bold: true, ..Style { fg: ink.colour(), ..Style::PLAIN } }, label, label.len() as u32);
+    pen.put(Style::BOLD, ": ", 2);
+    pen.inline_rich(headline, Style::BOLD, Style::BOLD);
+    pen.end();
+    for &detail in details {
+        pen.spaces(2);
+        pen.inline_rich(detail, Style::DIM, Style::PLAIN);
+        pen.end();
+    }
+}
+
 /// Why [`help`] drew nothing: the caller's fix does not fit its text.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum HelpError {

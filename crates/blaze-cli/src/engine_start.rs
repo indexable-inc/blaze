@@ -418,6 +418,8 @@ pub(crate) fn command(
     let mut configured_peers: blaze_own::Vec<crate::prebuilt_run::ConfiguredSwarmPeer, &bstd::mem::Frame> =
         blaze_own::Vec::new_in(cx.frame());
     let mut prebuilt_resolved_early = false;
+    // How `blaze run` draws a refused or missing prebuilt on stderr (prebuilt_run.rs `render_unattested`).
+    let prebuilt_caps = crate::print::report_caps(env, err, flags.color)?;
     if command == Command::Run {
         // Parse & retain configured P2P chunk swarm peers (`--peer` / `BLAZE_PEERS`) up front
         // (Rule 3) so they feed directly into `BootStreamSession` / `StreamExecDriver`.
@@ -471,6 +473,7 @@ pub(crate) fn command(
                         &mut transport,
                         Some(&mut chunk_store),
                         cx.frame(),
+                        prebuilt_caps,
                     )?
                 }
                 None => crate::prebuilt_run::resolve_for_run::<bstd::io::LentDriver>(
@@ -489,6 +492,7 @@ pub(crate) fn command(
                     &mut transport,
                     None,
                     cx.frame(),
+                    prebuilt_caps,
                 )?,
             };
             match early_decision {
@@ -601,6 +605,7 @@ pub(crate) fn command(
                             &mut transport,
                             Some(&mut chunk_store),
                             frame,
+                            prebuilt_caps,
                         )? {
                             crate::prebuilt_run::LivePrebuiltDecision::RunVerifiedPrebuilt {
                                 source,

@@ -1,7 +1,7 @@
 //! Attested minimal-prebuilt resolution driver for `blaze run`.
 //!
 //! Wires [`blaze_fetch::attested::PrebuiltRunResolver`] and
-//! [`blaze_fetch::attested::write_unattested_warning`] into `blaze run`:
+//! [`render_unattested`] (blaze-report `frame::message` + `frame::fix_box`) into `blaze run`:
 //!
 //! - Local workspace runs (`blaze run --bin ...` inside a local Cargo workspace) bypass prebuilt
 //!   probing and compile/run locally with zero warning.
@@ -12,7 +12,7 @@
 //!     verified GitHub Actions OIDC SLSA v1 minimal prebuilt is available).
 //!   - Default -> [`PrebuiltPolicy::PreferPrebuilt`] (accept ONLY verified GitHub Actions OIDC
 //!     SLSA v1 minimal prebuilts; on unattested/missing, NEVER run an unattested binary, print
-//!     `write_unattested_warning` with copy-paste workflow snippet, and compile safely from source).
+//!     [`render_unattested`]: a coloured warning and a fix box with the publish workflow step, and compile safely from source).
 //!   - Tampered/forged attestations ALWAYS abort immediately with
 //!     [`PrebuiltResolveError::SecurityRefusal`] (zero fallback, Rule 3).
 //!
@@ -31,8 +31,9 @@ use blaze_fetch::attested::{
     MinimalEntry, OidcSlsaAttestation, OidcSlsaInput, PrebuiltPolicy, PrebuiltResolveError,
     PrebuiltRunResolver, PrebuiltSource, PrebuiltStep, PrebuiltTargetInput, PrebuiltTargetSpec,
     ProbeTransportError, UnattestedReason, UnattestedWarning, VerifiedPrebuiltArtifact,
-    write_unattested_warning,
 };
+use blaze_report::Severity;
+use blaze_report::frame::{Caps, FixBox, FixOption, fix_box, message};
 use blaze_fetch::digest::Blake3;
 use blaze_fetch::github::{RemoteRev, is_remote_spec, parse_remote_spec};
 use blaze_fetch::p2p_swarm::{
@@ -48,7 +49,7 @@ use blaze_fetch::stream_exec::{
 };
 use blaze_keyed::kind::ReservedTag;
 use blaze_own::fixed::FixedString;
-use blaze_own::{BrandedAlloc, DropWith, LinearGuard, UnmanagedVec, with_brand};
+use blaze_own::{AString, BrandedAlloc, DropWith, LinearGuard, UnmanagedVec, with_brand};
 use blaze_text::{Put, Show, Writes};
 use bstd::Cx;
 use bstd::clock::Clock;
@@ -67,9 +68,6 @@ use crate::store::plain_place::StoreAlloc;
 /// Maximum state-machine steps for [`PrebuiltRunResolver`] (`LocalCas -> IxEdgeR2 ->
 /// GitHubRelease -> terminal`; Rule 18).
 const MAX_RESOLVE_STEPS: usize = 8;
-
-/// Maximum byte length of a formatted `PrebuiltRun` warning message rendered to stderr.
-const MAX_WARNING_BYTES: usize = 2048;
 
 /// Host target triple used when probing attested prebuilt artifacts.
 pub(crate) const fn host_target_triple() -> &'static str {
@@ -378,12 +376,59 @@ where
     Err(PrebuiltResolveError::ProtocolViolation)
 }
 
-/// Formats [`UnattestedWarning`] into a bounded inline [`FixedString`] via
-/// [`write_unattested_warning`] (zero `core::fmt`, zero heap allocation).
-pub(crate) fn format_unattested_warning(warning: &UnattestedWarning) -> FixedString<MAX_WARNING_BYTES> {
-    let mut out = FixedString::<MAX_WARNING_BYTES>::new();
-    write_unattested_warning(warning, &mut out);
-    out
+/// Draws why `blaze run` is not running a prebuilt of `run_target`: a `warning` (building from
+/// source instead) or, when `refused` (`--require-attested`), an `error`; then the reason, and a
+/// green fix box with the copy-paste command and the publish workflow step, whose `with:` keys
+/// are `.github/actions/publish-artifact/action.yml`'s inputs 1-to-1. Colour, box and width come
+/// from `caps`; `Form::Lines` draws the same words with no escapes and no box (blaze-report).
+pub(crate) fn render_unattested(out: &mut AString<'_>, warning: &UnattestedWarning, refused: bool, run_target: &str, caps: Caps) {
+    let (package, bin, target) = (warning.package.as_str(), warning.bin.as_str(), warning.target.as_str());
+    let mut headline = FixedString::<384>::new();
+    let _ = headline.str("no attested prebuilt of `").str(bin).str("` for ").str(target);
+    let _ = if refused {
+        headline.str(", and `--require-attested` refuses to build it from source")
+    } else {
+        headline.str("; building it from source")
+    };
+    let mut why = FixedString::<256>::new();
+    let _ = why.show(&warning.source).str(": ").str(warning.reason.summary());
+    let details = [why.as_str(), "`blaze run` only runs prebuilts that GitHub Actions attested (OIDC, SLSA v1 provenance)"];
+    message(out, if refused { Severity::Error } else { Severity::Warning }, headline.as_str(), &details, caps);
+
+    let mut command = FixedString::<256>::new();
+    let _ = if refused { command.str("blaze run ") } else { command.str("blaze run --from-source ") };
+    let _ = command.str(run_target);
+    let (mut package_line, mut bin_line, mut target_line) = (FixedString::<128>::new(), FixedString::<128>::new(), FixedString::<128>::new());
+    let _ = package_line.str("      package: ").str(package);
+    let _ = bin_line.str("      bin: ").str(bin);
+    let _ = target_line.str("      target: ").str(target);
+    let workflow = [
+        "permissions:",
+        "  contents: write",
+        "  id-token: write",
+        "  attestations: write",
+        "steps:",
+        "  - uses: indexable-inc/blaze/.github/actions/publish-artifact@main",
+        "    with:",
+        package_line.as_str(),
+        bin_line.as_str(),
+        target_line.as_str(),
+    ];
+    let options = [
+        FixOption {
+            label: if refused { "Build it from source" } else { "Build from source on purpose (no warning)" },
+            file_hint: "",
+            command: command.as_str(),
+            code_lines: &[],
+        },
+        FixOption {
+            label: "Publish an attested prebuilt (repo owner)",
+            file_hint: ".github/workflows/release.yml",
+            command: "",
+            code_lines: &workflow,
+        },
+    ];
+    fix_box(out, &FixBox { title: "fix", options: &options }, caps);
 }
 
 /// Computes the `~/.blaze/store` CAS key for a verified `BZPA01` prebuilt envelope.
@@ -716,7 +761,7 @@ pub(crate) fn decode_prebuilt_envelope<'a>(
 /// - Remote runs drive [`PrebuiltRunResolver`] against `LocalCas -> IxEdgeR2 -> GitHubRelease`:
 ///   - Verified GitHub Actions SLSA v1 minimal prebuilt -> persists the verified `BZPA01` envelope
 ///     into `chunk_store` and returns `Ok(LivePrebuiltDecision::RunVerifiedPrebuilt { .. })`.
-///   - Missing / unattested under `PreferPrebuilt` -> prints [`write_unattested_warning`] to `err`
+///   - Missing / unattested under `PreferPrebuilt` -> prints [`render_unattested`] to `err`
 ///     (unless `quiet`) and returns `Ok(LivePrebuiltDecision::CompileFromSource { .. })`.
 ///   - Missing / unattested under `--require-attested` -> prints refusal + workflow setup snippet
 ///     to `err` and returns `Err(CliError::Prebuilt(_))` (exits non-zero).
@@ -739,6 +784,7 @@ pub(crate) fn resolve_for_run<D: Driver>(
     transport: &mut HttpStreamTransport<'_>,
     chunk_store: Option<&mut LocalCasChunkStore<'_, D>>,
     frame: &Frame,
+    caps: Caps,
 ) -> Result<LivePrebuiltDecision, CliError> {
     let effective_origin = origin_override
         .map(str::trim)
@@ -780,6 +826,8 @@ pub(crate) fn resolve_for_run<D: Driver>(
         transport,
         chunk_store,
         frame,
+        dir_arg.unwrap_or(""),
+        caps,
     )
 }
 
@@ -797,6 +845,8 @@ pub(crate) fn resolve_spec_live<D: Driver, T: StreamTransport>(
     transport: &mut T,
     mut chunk_store: Option<&mut LocalCasChunkStore<'_, D>>,
     frame: &Frame,
+    run_target: &str,
+    caps: Caps,
 ) -> Result<LivePrebuiltDecision, CliError> {
     let cas_key = envelope_cas_key(&spec);
     let erased = blaze_own::Erased::new(frame);
@@ -960,21 +1010,29 @@ pub(crate) fn resolve_spec_live<D: Driver, T: StreamTransport>(
         Err(PrebuiltResolveError::ProtocolViolation)
     });
 
+    let erased_out = blaze_own::Erased::new(frame);
+    let mut drawn = AString::new_in(erased_out.handle());
     match resolved {
         Ok(LivePrebuiltDecision::CompileFromSource { reason, warning }) => {
             if let Some(ref w) = warning
                 && !quiet
             {
-                let text = format_unattested_warning(w);
-                err.write_all(cx, text.as_bytes()).map_err(CliError::Out)?;
+                render_unattested(&mut drawn, w, false, run_target, caps);
+                err.write_all(cx, drawn.as_str().as_bytes()).map_err(CliError::Out)?;
             }
             Ok(LivePrebuiltDecision::CompileFromSource { reason, warning })
         }
         Ok(other) => Ok(other),
         Err(resolve_err) => {
-            let mut full = FixedString::<MAX_WARNING_BYTES>::new();
-            let _ = full.show(&resolve_err).str("\n");
-            let _ = err.write_all(cx, full.as_bytes());
+            match resolve_err {
+                PrebuiltResolveError::UnattestedRefusal(ref w) => render_unattested(&mut drawn, w, true, run_target, caps),
+                _ => {
+                    let mut text = FixedString::<1024>::new();
+                    let _ = text.show(&resolve_err);
+                    message(&mut drawn, Severity::Error, text.as_str(), &[], caps);
+                }
+            }
+            let _ = err.write_all(cx, drawn.as_str().as_bytes());
             Err(to_cli_error(&PrebuiltRunError::Resolve(resolve_err)))
         }
     }
@@ -3618,12 +3676,28 @@ mod tests {
         let Some(warning) = warning else {
             panic!("unattested warning must be emitted");
         };
-        let rendered = format_unattested_warning(&warning);
-        let text = rendered.as_str();
-        assert!(text.contains("uses: indexable-inc/blaze/.github/actions/publish-artifact@main"));
-        assert!(text.contains("--from-source"));
-        assert!(text.contains("--require-attested"));
-        assert!(text.contains("demo-cli"));
+        let heap = blaze_own::testing::heap();
+        // A person's terminal: a bold yellow `warning`, the reason, and the green fix box.
+        let mut rich = AString::new_in(heap.alloc());
+        render_unattested(&mut rich, &warning, false, "github:indexable-inc/demo-cli", Caps { width: 100, ..Caps::RICH });
+        let rich = rich.as_str();
+        assert!(rich.contains('\x1b') && rich.contains('╭') && rich.contains("warning"), "{rich}");
+        // A pipe or CI: the same words, no escapes, no box.
+        let mut lines = AString::new_in(heap.alloc());
+        render_unattested(&mut lines, &warning, false, "github:indexable-inc/demo-cli", Caps::LINES);
+        let text = lines.as_str();
+        assert!(!text.contains('\x1b') && !text.contains('╭') && !text.contains('│'), "{text}");
+        assert!(text.starts_with("warning: no attested prebuilt of `demo-cli` for "), "{text}");
+        assert!(text.contains("uses: indexable-inc/blaze/.github/actions/publish-artifact@main"), "{text}");
+        assert!(text.contains("blaze run --from-source github:indexable-inc/demo-cli"), "{text}");
+        assert!(text.contains("package: demo-cli") && text.contains("bin: demo-cli"), "{text}");
+        // The fix it prints parses: `--from-source` is a `blaze run` flag (main.rs `parse_flags`).
+        // `--require-attested`: an error, and the fix drops the flag.
+        let mut refused = AString::new_in(heap.alloc());
+        render_unattested(&mut refused, &warning, true, "github:indexable-inc/demo-cli", Caps::LINES);
+        let refused = refused.as_str();
+        assert!(refused.starts_with("error: ") && refused.contains("`--require-attested` refuses"), "{refused}");
+        assert!(refused.contains(": blaze run github:indexable-inc/demo-cli\n"), "{refused}");
     }
 
     #[test]
@@ -5146,6 +5220,7 @@ mod tests {
                 &mut transport,
                 Some(&mut chunk_store),
                 &frame,
+                Caps::LINES,
             ),
             "live loopback resolve_for_run (BZBT01) must succeed",
         );
@@ -5198,6 +5273,7 @@ mod tests {
                 &mut transport,
                 Some(&mut chunk_store),
                 &frame,
+                Caps::LINES,
             ),
             "2nd resolve_for_run must hit LocalCas",
         );
@@ -5227,6 +5303,7 @@ mod tests {
                 &mut transport,
                 Some(&mut chunk_store),
                 &frame,
+                Caps::LINES,
             ),
             "live loopback resolve_for_run (BZST01 + P2P) must succeed",
         );
@@ -5307,6 +5384,7 @@ mod tests {
                 &mut transport,
                 Some(&mut chunk_store),
                 &frame,
+                Caps::LINES,
             ),
             "tampered loopback attestation MUST abort with SecurityRefusal",
         );
