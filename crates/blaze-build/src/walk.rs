@@ -315,6 +315,11 @@ enum Shape {
     /// discriminants), its variants' fields in `layout_variants[first..first + len]`, each a
     /// range of `layout_fields` at their offsets in the enum.
     Enum { id: LayoutId, first: u32, len: u32 },
+    /// Phase 3 by-value witness-erased generic parameter (`param_index` into `witness_params`):
+    /// runtime `size` at `witness + 8`, runtime `align` at `witness + 16`, nullable `drop_in_place`
+    /// at `witness + 0`. Allocated with `Op::DynAlloca`, copied with `Op::Memcpy`, dropped via
+    /// `dyn_glue`.
+    WitnessByVal { param_index: u32 },
 }
 
 /// Where a binding lives: its own slot, or memory it was given (a caller's copy of an
@@ -745,6 +750,9 @@ struct Walk<'x, 'c, 't, 'id, A: Allocator + Copy> {
     /// Active hidden `*const PolyWitness` parameters `(bound, ssa_value)` while building a 1×
     /// witness-parameterized generic body (`build_witness_body`); empty for all other builds.
     witness_params: Vec<(crate::vtable::PolyWitnessBound, Value), A>,
+    /// Witness bounds declared for the current `build_witness_body` (populated before signature
+    /// lowering so `repr`/`pass`/`needs_drop` can recognize `WitnessByVal` params before `entry`).
+    witness_bounds_spec: Vec<crate::vtable::PolyWitnessBound, A>,
 }
 
 fn unsupported(expr: ExprId, what: &'static str) -> BuildError {
@@ -1140,6 +1148,7 @@ impl<'x, 'c, 't, 'id, A: Allocator + Copy> Walk<'x, 'c, 't, 'id, A> {
         cleanup_share: unwind_share::CleanupShare::new_in(alloc),
         track: track_caller::Track::No,
         witness_params: Vec::new_in(alloc),
+        witness_bounds_spec: Vec::new_in(alloc),
     }
     }
 
@@ -1331,8 +1340,17 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, '_, A> {
             PNode::Str => return Err(TyErr::Unsupported("str")),
             PNode::Slice(_) => return Err(TyErr::Unsupported("a slice")),
             PNode::Dynamic(_) => return Err(TyErr::Unsupported("a trait object (`dyn`)")),
-            // Unsized with no metadata: only ever behind a (thin) pointer.
-            PNode::Foreign(_) => return Err(TyErr::Malformed("an extern type held by value: it has no size")),
+            // Unsized with no metadata: only ever behind a (thin) pointer, except Phase 3
+            // by-value witness-erased generic parameters (`Shape::WitnessByVal`).
+            PNode::Foreign(key) => {
+                if let Some(param_index) = crate::vtable::witness_byval_param_index(key)
+                    && self.has_witness_bound_for(param_index)
+                {
+                    Repr::Agg(self.witness_byval_layout(g, param_index))
+                } else {
+                    return Err(TyErr::Malformed("an extern type held by value: it has no size"));
+                }
+            }
             PNode::ExTrait(..) | PNode::ExProj { .. } | PNode::ExAuto(_) => {
                 return Err(TyErr::Malformed("a trait object's predicate row as a type"));
             }
@@ -1416,6 +1434,9 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, '_, A> {
             PNode::Ref(..) | PNode::OutRef(_) | PNode::Ptr(..) => {
                 let id = self.ls_of(g)?;
                 self.ls.get(id).pair.is_some()
+            }
+            PNode::Foreign(key) => {
+                crate::vtable::witness_byval_param_index(key).is_some_and(|p| self.has_witness_bound_for(p))
             }
             _ => false,
         })
@@ -1514,6 +1535,12 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, '_, A> {
     fn layout(&mut self, g: PTy) -> Result<u32, TyErr> {
         if let Some(found) = self.find_layout(g) {
             return Ok(found);
+        }
+        if let PNode::Foreign(key) = self.ground_node(g)?
+            && let Some(param_index) = crate::vtable::witness_byval_param_index(key)
+            && self.has_witness_bound_for(param_index)
+        {
+            return Ok(self.witness_byval_layout(g, param_index));
         }
         let too_big = || TyErr::Unsupported("an aggregate of 2 GiB or more");
         let mut todo = Vec::new_in(self.alloc);
@@ -1980,6 +2007,9 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, '_, A> {
         match v {
             V::Place(p, off) => Ok((p, off)),
             V::None if !self.live => {
+                if self.witness_byval_param(repr).is_some() {
+                    return Ok((self.b.null(), 0));
+                }
                 let (size, align) = self.size_align(repr);
                 let slot = self.b.slot(size, align, SlotKind::Temp);
                 Ok((self.b.slot_addr(slot), 0))
@@ -2027,6 +2057,9 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, '_, A> {
     /// produces a real `SlotAddr` instead of hiding the slot behind a block parameter.
     fn join_slot(&mut self, repr: Repr) -> Option<SlotId> {
         let Repr::Agg(_) = repr else { return None };
+        if self.witness_byval_param(repr).is_some() {
+            return None;
+        }
         let (size, align) = self.size_align(repr);
         let slot = self.b.slot(size, align, SlotKind::Temp);
         self.name_temp(slot);
@@ -2136,6 +2169,27 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, '_, A> {
     /// avoids exploding nested enums into exponential per-variant switch trees, and lets LIR's
     /// `sroa`/`memopt` and the backends lower small constant-length copies to loads and stores.
     fn copy_bytes(&mut self, l: u32, from: (Value, i32), to: (Value, i32)) {
+        if let Shape::WitnessByVal { param_index } = self.layouts[l as usize].shape {
+            if self.same_place(from, to) {
+                return;
+            }
+            let Some(witness) = self.witness_val_for_opt(param_index) else {
+                return;
+            };
+            let size = self.b.load(Ty::I64, Flags::NONE, witness, crate::vtable::WITNESS_SIZE_OFFSET, MemAttrs::aligned(3));
+            // Skip memcpy completely for ZSTs (size == 0).
+            let zero = self.b.iconst(Ty::I64, 0);
+            let non_zero = self.b.icmp(IntCond::Ne, size, zero);
+            let do_copy = self.create();
+            let done = self.create();
+            self.br(non_zero, (do_copy, &[]), (done, &[]));
+            self.begin(do_copy);
+            let (src, dst) = (self.address(from), self.address(to));
+            self.b.bulk(Op::Memcpy, Flags::NONE, dst, src, size, MemAttrs::aligned(0));
+            self.jump(done, &[]);
+            self.begin(done);
+            return;
+        }
         // The walk's `Layout::size` is a `u32`; its `align` and `MemAttrs::align` are both log2
         // of the alignment in bytes.
         let (size, align) = (self.layouts[l as usize].size, self.layouts[l as usize].align);
@@ -2209,8 +2263,11 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, '_, A> {
         (i, fp, tp, header, exit)
     }
 
-    /// A fresh slot for `repr`.
+    /// A fresh slot (or `Op::DynAlloca` scratch for `Shape::WitnessByVal`) for `repr`.
     fn temp(&mut self, repr: Repr) -> (Value, i32) {
+        if let Some(param_index) = self.witness_byval_param(repr) {
+            return (self.dyn_alloc_witness_raw(param_index), 0);
+        }
         let (size, align) = self.size_align(repr);
         let slot = self.b.slot(size, align, SlotKind::Temp);
         self.name_temp(slot);
@@ -2529,6 +2586,12 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, '_, A> {
             return Ok(found);
         }
         let repr = self.local_repr(p)?;
+        if let Some(param_index) = self.witness_byval_param(repr) {
+            let ptr = self.dyn_alloc_witness(param_index)?;
+            let home = Home::At(ptr, 0);
+            self.pat_state.slots_mut()[p.ix()] = Some((home, repr));
+            return Ok((home, repr));
+        }
         let (size, align) = self.size_align(repr);
         let slot = self.b.slot(size, align, SlotKind::Named);
         self.name_slot(slot, blaze_flow_lower::identity::Identity::Binding(p));
@@ -2755,7 +2818,9 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, '_, A> {
                             parts.push((i * stride, elem));
                         }
                     }
-                    Shape::Enum { .. } => return Err(malformed("a tuple or array pattern of an enum")),
+                    Shape::Enum { .. } | Shape::WitnessByVal { .. } => {
+                        return Err(malformed("a tuple or array pattern of an enum or witness type"))
+                    }
                 },
                 _ => return Err(malformed("a tuple or array pattern of a scalar")),
             }
@@ -2825,6 +2890,12 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, '_, A> {
         for _ in 0..64 {
             match self.ground_node(g)? {
                 PNode::Dynamic(_) | PNode::Coroutine { .. } => return Ok(true),
+                PNode::Foreign(key)
+                    if crate::vtable::witness_byval_param_index(key)
+                        .is_some_and(|p| self.has_witness_bound_for(p)) =>
+                {
+                    return Ok(true);
+                }
                 PNode::Slice(elem) => g = elem,
                 _ => break,
             }
@@ -2850,6 +2921,14 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, '_, A> {
     /// Drop glue (`Kind::DropGlue`) always takes the plain one-pointer ABI `(ptr) -> ()`
     /// with no hidden `Location` parameter. Elides the call statically when `!needs_drop::<g>()`.
     fn drop_at(&mut self, g: PTy, at: (Value, i32)) -> Result<(), BuildError> {
+        if let Ok(PNode::Foreign(key)) = self.ground_node(g)
+            && let Some(param_index) = crate::vtable::witness_byval_param_index(key)
+            && self.has_witness_bound_for(param_index)
+        {
+            let witness = self.witness_val_for(param_index)?;
+            let p = self.address(at);
+            return self.dyn_glue(p, witness);
+        }
         if !self.needs_drop(g).map_err(|error| match error {
             TyErr::Unsupported(what) => BuildError::UnsupportedSig { what },
             TyErr::Malformed(what) => malformed(what),
@@ -3989,6 +4068,8 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, '_, A> {
         witness_bounds: &[crate::vtable::PolyWitnessBound],
     ) -> Result<(), BuildError> {
         let owner = self.body.owner;
+        self.witness_bounds_spec.clear();
+        self.witness_bounds_spec.extend_from_slice(witness_bounds);
         let c_variadic = kind == Kind::Body && self.adts.c_variadic(owner).is_some();
         // A method's `self` is its first input and its body's first parameter, like any other.
         // A C-variadic fn definition carries one extra body parameter (`mut rest: ...` -> `VaList`).
@@ -4169,6 +4250,7 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, '_, A> {
             let passed = self.take_passed(repr, pass, &mut next)?;
             if matches!(pass, Pass::Ref | Pass::Memory { .. })
                 && let V::Place(at, 0) = passed
+                && self.witness_byval_param(repr).is_none()
             {
                 let (size, align) = self.size_align(repr);
                 self.ref_params.push((at, size, align));
@@ -4323,6 +4405,7 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, '_, A> {
             let passed = self.take_passed(repr, pass, &mut next)?;
             if matches!(pass, Pass::Ref | Pass::Memory { .. })
                 && let V::Place(at, 0) = passed
+                && self.witness_byval_param(repr).is_none()
             {
                 let (size, align) = self.size_align(repr);
                 self.ref_params.push((at, size, align));
@@ -4500,6 +4583,9 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, '_, A> {
             Repr::None => Pass::Ignore,
             Repr::Agg(row) => {
                 let row = &self.layouts[row as usize];
+                if matches!(row.shape, Shape::WitnessByVal { .. }) {
+                    return Ok(Pass::Ref);
+                }
                 self.ls.get(row.id).rust_pass(self.ground.view())
                     .map_err(|why| signature_error(layout_err(LayoutError { ty: row.ty, why })))?
             }
@@ -8528,6 +8614,73 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, '_, A> {
     /// of a trait above it, with `Self` (its first argument) a trait object. The checker records
     /// no other mark (codegen.md, "Trait objects"). A trait implemented for a `dyn` type by an
     /// impl, or a generic fn at `T = dyn Tr`, has no slot there: an ordinary call.
+    /// Returns `true` iff `param_index` has at least one active `*const PolyWitness` bound in
+    /// this `build_witness_body` session.
+    fn has_witness_bound_for(&self, param_index: u32) -> bool {
+        self.witness_bounds_spec.iter().any(|b| b.param_index == param_index)
+    }
+
+    /// Returns the hidden `*const PolyWitness` SSA value for `param_index` in the current
+    /// witness-parameterized body.
+    fn witness_val_for_opt(&self, param_index: u32) -> Option<Value> {
+        self.witness_params.iter().find(|&&(b, _)| b.param_index == param_index).map(|&(_, v)| v)
+    }
+
+    fn witness_val_for(&self, param_index: u32) -> Result<Value, BuildError> {
+        self.witness_val_for_opt(param_index)
+            .ok_or(malformed("a by-value witness parameter missing its hidden witness table"))
+    }
+
+    /// If `repr` is a Phase 3 by-value witness-erased generic parameter (`Shape::WitnessByVal`),
+    /// returns its `param_index`.
+    fn witness_byval_param(&self, repr: Repr) -> Option<u32> {
+        let Repr::Agg(l) = repr else { return None };
+        match self.layouts[l as usize].shape {
+            Shape::WitnessByVal { param_index } => Some(param_index),
+            _ => None,
+        }
+    }
+
+    /// Interns a dynamic-size `Shape::WitnessByVal` layout row for ground type `g` and
+    /// `param_index`.
+    fn witness_byval_layout(&mut self, g: PTy, param_index: u32) -> u32 {
+        if let Some(found) = self.find_layout(g) {
+            return found;
+        }
+        let idx = self.layouts.len() as u32;
+        self.layouts.push(Layout {
+            id: LayoutId(u32::MAX),
+            ty: g,
+            size: 0,
+            align: 0,
+            leaves: u64::MAX,
+            shape: Shape::WitnessByVal { param_index },
+            needs_drop: true,
+            placed: true,
+            drop_fn: None,
+            is_union: false,
+        });
+        idx
+    }
+
+    /// Emits `Op::DynAlloca(witness.size, witness.align)` for by-value witness parameter
+    /// `param_index` (handling ZST `size == 0` with zero stack movement inside `Op::DynAlloca`).
+    fn dyn_alloc_witness(&mut self, param_index: u32) -> Result<Value, BuildError> {
+        let witness = self.witness_val_for(param_index)?;
+        let size = self.b.load(Ty::I64, Flags::NONE, witness, crate::vtable::WITNESS_SIZE_OFFSET, MemAttrs::aligned(3));
+        let align = self.b.load(Ty::I64, Flags::NONE, witness, crate::vtable::WITNESS_ALIGN_OFFSET, MemAttrs::aligned(3));
+        Ok(self.b.dyn_alloca(size, align))
+    }
+
+    fn dyn_alloc_witness_raw(&mut self, param_index: u32) -> Value {
+        let Some(witness) = self.witness_val_for_opt(param_index) else {
+            return self.b.null();
+        };
+        let size = self.b.load(Ty::I64, Flags::NONE, witness, crate::vtable::WITNESS_SIZE_OFFSET, MemAttrs::aligned(3));
+        let align = self.b.load(Ty::I64, Flags::NONE, witness, crate::vtable::WITNESS_ALIGN_OFFSET, MemAttrs::aligned(3));
+        self.b.dyn_alloca(size, align)
+    }
+
     /// Resolves a trait method call inside a 1× witness-parameterized generic body (`build_witness_body`)
     /// to `(hidden_witness_ptr, vtable_slot)`. Returns `Ok(None)` for ordinary non-witness calls.
     fn witness_call_slot(&mut self, e: ExprId, instance: Instance) -> Result<Option<(Value, u32)>, BuildError> {

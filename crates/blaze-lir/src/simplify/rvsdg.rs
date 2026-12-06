@@ -386,7 +386,10 @@ fn inst_port_cost(
         | Op::Project
         | Op::FrameAddress
         | Op::ReturnAddress
-        | Op::StackPointer => alu_unit * hw_vec_ops,
+        | Op::StackPointer
+        | Op::StackSave
+        | Op::StackRestore => alu_unit * hw_vec_ops,
+        Op::DynAlloca => alu_unit.saturating_mul(12),
 
         Op::Xor => {
             if is_sha3_fused(view, inst, block_start, model) {

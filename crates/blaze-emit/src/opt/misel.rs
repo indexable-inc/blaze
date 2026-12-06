@@ -1470,13 +1470,15 @@ fn emit_mfunc_ssa_a64_inner<'a>(
     // 7. Linear-time SSA register allocation (fast single-pass bitmask scan in fast/SFI mode;
     // remat, cold-exit split, coalescing, IPRA, X29 leaf, ParallelCopy in full opt mode).
     let mra_opts = MRaOpts {
-        allow_x29_leaf: opts.sfi.is_none() && !sel.has_calls && !sel.uses_fp && !has_osr_loops,
+        allow_x29_leaf: opts.sfi.is_none() && !sel.has_calls && !sel.uses_fp && !has_osr_loops && !sel.has_dyn_alloca,
         scratch_gpr_order: opts.scratch_gpr_order,
         block_weights: if fast_or_sfi { &[] } else { &sel.block_weights },
         call_clobbers: &mfunc_call_clobbers,
         spill_base_off: sel.spill_base_off,
+        spill_base_reg: if sel.has_dyn_alloca { PReg::X28 } else { PReg::Sp },
         fast_mode: fast_or_sfi,
-        reserved_gprs: opts.sfi.map_or(0, super::SfiEmitConfig::reserved_gpr_mask),
+        reserved_gprs: opts.sfi.map_or(0, super::SfiEmitConfig::reserved_gpr_mask)
+            | if sel.has_dyn_alloca { 1u32 << 28 } else { 0 },
         verify_ir: verify_intermediate,
     };
     if verify_intermediate {
@@ -1502,6 +1504,7 @@ fn emit_mfunc_ssa_a64_inner<'a>(
         sel.most_slot_align,
         sel.has_calls && opts.sfi.is_none(),
         has_osr_loops,
+        sel.has_dyn_alloca,
         opts.preserve_all_cold && !sel.has_landing_blocks && opts.sfi.is_none(),
         sel.ret_gpr_mask,
         sel.ret_fp_mask,
@@ -3513,6 +3516,24 @@ pub(crate) fn check_misel_subset(
                     return Err(refuse(Some(inst), "resume operand is not ptr"));
                 }
             }
+            Op::DynAlloca => {
+                let size = o.value();
+                let align = o.value();
+                if res_ty != Ty::PTR || view.ty(size) != Ty::I64 || view.ty(align) != Ty::I64 {
+                    return Err(refuse(Some(inst), "dyn_alloca operand/result type"));
+                }
+            }
+            Op::StackSave => {
+                if res_ty != Ty::PTR {
+                    return Err(refuse(Some(inst), "stack_save result is not ptr"));
+                }
+            }
+            Op::StackRestore => {
+                let saved = o.value();
+                if view.ty(saved) != Ty::PTR {
+                    return Err(refuse(Some(inst), "stack_restore operand is not ptr"));
+                }
+            }
             _ => {
                 return Err(refuse(Some(inst), op.name()));
             }
@@ -4083,6 +4104,7 @@ struct SelectOut<'a> {
     most_slot_align: u32,
     has_calls: bool,
     has_landing_blocks: bool,
+    has_dyn_alloca: bool,
     uses_fp: bool,
     ret_gpr_mask: u32,
     ret_fp_mask: u32,
@@ -4325,9 +4347,10 @@ pub(super) fn emit_materialize_fp_const(mfunc: &mut MFunc<'_>, bits: u64, double
     dst
 }
 
-/// Emits `dst = SP + off` for any frame offset ([`super::FrameOffForm`]) into any [`MInstSink`].
-fn emit_sp_plus_off_sink<'a, S: MInstSink<'a>>(
+/// Emits `dst = base + off` for any frame offset ([`super::FrameOffForm`]) into any [`MInstSink`].
+fn emit_base_plus_off_sink<'a, S: MInstSink<'a>>(
     sink: &mut S,
+    base: MReg,
     dst: MReg,
     off: u32,
 ) -> Result<(), S::Error> {
@@ -4337,18 +4360,32 @@ fn emit_sp_plus_off_sink<'a, S: MInstSink<'a>>(
         super::FrameOffForm::Reg(_) => MReg::V(sink.alloc_temp_vreg(VRegClass::Gpr32, 1)),
         super::FrameOffForm::Low(_) | super::FrameOffForm::High(_) => dst,
     };
-    let (ops, len) = super::frame_off_ops(dst, MReg::SP, off, mid, false);
-    let flags = if form.needs_mid() { MInstFlags::NONE } else { MInstFlags::REMATERIALIZABLE };
+    let (ops, len) = super::frame_off_ops(dst, base, off, mid, false);
+    let flags = if base == MReg::SP && !form.needs_mid() { MInstFlags::REMATERIALIZABLE } else { MInstFlags::NONE };
     for &op in ops.iter().take(len) {
         sink.emit_inst(op, flags, &[])?;
     }
     Ok(())
 }
 
+/// Emits `dst = SP + off` for any frame offset ([`super::FrameOffForm`]) into any [`MInstSink`].
+fn emit_sp_plus_off_sink<'a, S: MInstSink<'a>>(
+    sink: &mut S,
+    dst: MReg,
+    off: u32,
+) -> Result<(), S::Error> {
+    emit_base_plus_off_sink(sink, MReg::SP, dst, off)
+}
+
+/// Emits `dst = base + off` for any frame offset ([`super::FrameOffForm`]).
+pub(super) fn emit_base_plus_off_raw(mfunc: &mut MFunc<'_>, base: MReg, dst: MReg, off: u32) {
+    let Ok(()) = emit_base_plus_off_sink(&mut MFuncRefSink::new(mfunc), base, dst, off);
+}
+
 /// Emits `dst = SP + off` for any frame offset ([`super::FrameOffForm`]): one `AddImm`
 /// (marked `REMATERIALIZABLE`) when it encodes, else two instructions through a fresh vreg.
 pub(super) fn emit_sp_plus_off_raw(mfunc: &mut MFunc<'_>, dst: MReg, off: u32) {
-    let Ok(()) = emit_sp_plus_off_sink(&mut MFuncRefSink::new(mfunc), dst, off);
+    emit_base_plus_off_raw(mfunc, MReg::SP, dst, off);
 }
 
 /// Emits `dst = base + off` (signed 64-bit byte offset) into any [`MInstSink`].
@@ -7044,6 +7081,8 @@ struct Selector<'a, 'v, 's, 'id> {
     slot_off: Vec<u32, Alloc<'a>>,
     /// Base `SP`-relative byte offset of the outgoing `ParamKind::Byval` copy area.
     byval_base_off: u32,
+    /// Outgoing stacked call-argument area at `[SP + 0..outgoing_args_bytes)`.
+    outgoing_args_bytes: u32,
     /// Currently open `MBlock` during lowering.
     cur_blk: MBlock,
     /// Currently lowering LIR block index.
@@ -7078,6 +7117,8 @@ struct Selector<'a, 'v, 's, 'id> {
     has_calls: bool,
     /// Whether the function has any unwind landing block (`Cleanup | Catch | Terminate`).
     has_landing_blocks: bool,
+    /// Whether the function contains any dynamic stack allocation (`Op::DynAlloca` / `StackSave` / `StackRestore`).
+    has_dyn_alloca: bool,
 }
 
 impl<'a, 'v, 's, 'id> Selector<'a, 'v, 's, 'id> {
@@ -7623,10 +7664,17 @@ impl<'a, 'v, 's, 'id> Selector<'a, 'v, 's, 'id> {
         Ok(())
     }
 
-    /// Emits `dst = SP + off` for any frame offset ([`super::FrameOffForm`]): one `AddImm`
-    /// (marked `REMATERIALIZABLE`) when it encodes, else two instructions through a fresh vreg.
+    /// Fixed frame base register: `X28` when the function moves `SP` dynamically (`Op::DynAlloca`),
+    /// `SP` otherwise.
+    #[inline]
+    const fn frame_base_reg(&self) -> MReg {
+        if self.has_dyn_alloca { MReg::p(PReg::X28) } else { MReg::SP }
+    }
+
+    /// Emits `dst = frame_base + off` for any frame offset ([`super::FrameOffForm`]).
     fn emit_sp_plus_off(&mut self, dst: MReg, off: u32) {
-        emit_sp_plus_off_raw(&mut self.mfunc, dst, off);
+        let base = self.frame_base_reg();
+        emit_base_plus_off_raw(&mut self.mfunc, base, dst, off);
     }
 
     /// Emits `dst = rn + off` (signed 64-bit byte offset), choosing `AddImm`/`SubImm` when small.
@@ -8659,7 +8707,7 @@ impl<'a, 'v, 's, 'id> Selector<'a, 'v, 's, 'id> {
         let (addr_lo, addr_hi) = match pat {
             // `MemSp` was matched at `Q128` (scaled reach 65520): past the `X64` reach of 32760
             // the halves' address is formed once from `SP`.
-            SelPattern::MemSp { off: sp_off } => self.addr_pair_x64(MReg::SP, i64::from(sp_off)),
+            SelPattern::MemSp { off: sp_off } => self.addr_pair_x64(self.frame_base_reg(), i64::from(sp_off)),
             SelPattern::MemBaseOff { base, off: comb_off } => {
                 let br = self.get_val(Value(base), false);
                 self.addr_pair_x64(br, i64::from(comb_off))
@@ -10163,6 +10211,26 @@ impl<'a, 'v, 's, 'id> Selector<'a, 'v, 's, 'id> {
                 let off = at(&self.slot_off, slot.index(), 0);
                 let dst = self.alloc_res_vreg(inst, Ty::PTR);
                 self.emit_sp_plus_off(MReg::V(dst), off);
+            }
+
+            Op::StackSave => {
+                let dst = self.alloc_res_vreg(inst, Ty::PTR);
+                self.push_op(MOp::MovSp { dst: MReg::V(dst), src: MReg::SP }, MInstFlags::PINNED);
+            }
+
+            Op::StackRestore => {
+                let saved = self.get_val(o.value(), false);
+                self.push_op(
+                    MOp::MovSp { dst: MReg::SP, src: saved },
+                    MInstFlags::PINNED.union(MInstFlags::MEM_WRITE),
+                );
+            }
+
+            Op::DynAlloca => {
+                let size_v = self.get_val(o.value(), false);
+                let align_v = self.get_val(o.value(), false);
+                let dst = self.alloc_res_vreg(inst, Ty::PTR);
+                self.lower_dyn_alloca(dst, size_v, align_v);
             }
 
             Op::PtrAdd => {
@@ -12049,7 +12117,7 @@ impl<'a, 'v, 's, 'id> Selector<'a, 'v, 's, 'id> {
 
     fn select_mem_addr(&mut self, ptr: Value, off: i32, size: MemSize, pat: SelPattern) -> AddrMode {
         match pat {
-            SelPattern::MemSp { off: sp_off } => AddrMode::BaseOff { base: MReg::SP, off: sp_off },
+            SelPattern::MemSp { off: sp_off } => AddrMode::BaseOff { base: self.frame_base_reg(), off: sp_off },
             SelPattern::MemBaseOff { base, off: comb_off } => {
                 let br = self.get_val(Value(base), false);
                 AddrMode::BaseOff { base: br, off: comb_off }
@@ -13023,6 +13091,186 @@ impl<'a, 'v, 's, 'id> Selector<'a, 'v, 's, 'id> {
             self.live_cmp = None;
         }
         emit_scalar_fp_to_int_raw(&mut self.mfunc, &mut self.next_vflag, dst, op, ar, double, dst_bits);
+    }
+
+    /// Lowers `Op::DynAlloca(size_v, align_v) -> dst` on AArch64:
+    /// - ZST (`size == 0`): returns `max(align, 1)` without modifying `SP`.
+    /// - Non-zero (`size > 0`): aligns `(SP - size)` down to `max(align, 16)` (preserving AArch64
+    ///   16-byte hardware SP alignment + arbitrary over-alignment `align > 16`), reserves
+    ///   `outgoing_args_bytes` below the buffer when needed, and probes every 4 KiB guard page.
+    fn lower_dyn_alloca(&mut self, dst: VReg, size_v: MReg, align_v: MReg) {
+        self.live_cmp = None;
+        let zst_blk = self.new_mblock(false, 1);
+        let alloc_blk = self.new_mblock(false, self.cur_weight);
+        let probe_loop = self.new_mblock(false, 1);
+        let probe_step = self.new_mblock(false, 1);
+        let probe_done = self.new_mblock(false, self.cur_weight);
+        let join_blk = self.new_mblock(false, self.cur_weight);
+
+        // cur_blk: branch to ZST fast path when size == 0.
+        self.push_op(MOp::Cbz { rt: size_v, target: zst_blk, wide: true }, MInstFlags::TERMINATOR);
+        self.push_op(MOp::B { target: alloc_blk }, MInstFlags::TERMINATOR);
+        self.mfunc.end_block(self.cur_blk);
+
+        // zst_blk: return max(align, 1) as a non-null aligned dangling pointer, leaving SP intact.
+        self.mfunc.begin_block(zst_blk);
+        self.cur_blk = zst_blk;
+        self.live_cmp = None;
+        let one = self.mfunc.alloc_vreg(VRegClass::Gpr64);
+        self.push_op(MOp::MovImm { dst: MReg::V(one), imm: 1, wide: true }, MInstFlags::NONE);
+        let (_, vf_zst) = self.push_flag_writer(
+            MOp::CmpImm { rn: align_v, imm12: 1, shift12: false, wide: true },
+            MInstFlags::NONE,
+        );
+        let zst_ptr = self.mfunc.alloc_vreg(VRegClass::Gpr64);
+        let csel_zst = self.push_op(
+            MOp::Csel { dst: MReg::V(zst_ptr), rn: align_v, rm: MReg::V(one), cond: MCond::Hs, wide: true },
+            MInstFlags::NONE,
+        );
+        self.mfunc.set_vflag_use(csel_zst, vf_zst);
+        self.mfunc.push_parallel_copy(&[(MReg::V(dst), MReg::V(zst_ptr))], MInstFlags::NONE);
+        self.push_op(MOp::B { target: join_blk }, MInstFlags::TERMINATOR);
+        self.mfunc.end_block(zst_blk);
+
+        // alloc_blk: compute eff_align = max(align, 16), aligned_ptr = (SP - size) & !(eff_align - 1).
+        self.mfunc.begin_block(alloc_blk);
+        self.cur_blk = alloc_blk;
+        self.live_cmp = None;
+        let sixteen = self.mfunc.alloc_vreg(VRegClass::Gpr64);
+        self.push_op(MOp::MovImm { dst: MReg::V(sixteen), imm: 16, wide: true }, MInstFlags::NONE);
+        let (_, vf_al) = self.push_flag_writer(
+            MOp::CmpImm { rn: align_v, imm12: 16, shift12: false, wide: true },
+            MInstFlags::NONE,
+        );
+        let eff_align = self.mfunc.alloc_vreg(VRegClass::Gpr64);
+        let csel_al = self.push_op(
+            MOp::Csel {
+                dst: MReg::V(eff_align),
+                rn: align_v,
+                rm: MReg::V(sixteen),
+                cond: MCond::Hi,
+                wide: true,
+            },
+            MInstFlags::NONE,
+        );
+        self.mfunc.set_vflag_use(csel_al, vf_al);
+        let mask = self.mfunc.alloc_vreg(VRegClass::Gpr64);
+        self.push_op(
+            MOp::SubImm {
+                dst: MReg::V(mask),
+                rn: MReg::V(eff_align),
+                imm12: 1,
+                shift12: false,
+                wide: true,
+                sets_flags: false,
+            },
+            MInstFlags::NONE,
+        );
+        let cur_sp = self.mfunc.alloc_vreg(VRegClass::Gpr64);
+        self.push_op(MOp::MovSp { dst: MReg::V(cur_sp), src: MReg::SP }, MInstFlags::PINNED);
+        let raw_sp = self.mfunc.alloc_vreg(VRegClass::Gpr64);
+        self.push_op(
+            MOp::SubReg {
+                dst: MReg::V(raw_sp),
+                rn: MReg::V(cur_sp),
+                rm: size_v,
+                shift: None,
+                wide: true,
+                sets_flags: false,
+            },
+            MInstFlags::NONE,
+        );
+        let aligned_ptr = self.mfunc.alloc_vreg(VRegClass::Gpr64);
+        self.push_op(
+            MOp::LogicalReg {
+                dst: MReg::V(aligned_ptr),
+                rn: MReg::V(raw_sp),
+                rm: MReg::V(mask),
+                shift: None,
+                invert_rm: true,
+                kind: LogicalKind::And,
+                wide: true,
+            },
+            MInstFlags::NONE,
+        );
+        let final_sp = if self.outgoing_args_bytes == 0 {
+            aligned_ptr
+        } else {
+            let fsp = self.mfunc.alloc_vreg(VRegClass::Gpr64);
+            self.emit_ptr_add_const(MReg::V(fsp), MReg::V(aligned_ptr), -i64::from(self.outgoing_args_bytes));
+            fsp
+        };
+        self.push_op(MOp::B { target: probe_loop }, MInstFlags::TERMINATOR);
+        self.mfunc.end_block(alloc_blk);
+
+        // probe_loop: step SP downward in 4 KiB pages until (SP - 4096) <= final_sp.
+        self.mfunc.begin_block(probe_loop);
+        self.cur_blk = probe_loop;
+        self.live_cmp = None;
+        let next_sp = self.mfunc.alloc_vreg(VRegClass::Gpr64);
+        self.push_op(
+            MOp::SubImm {
+                dst: MReg::V(next_sp),
+                rn: MReg::SP,
+                imm12: 1,
+                shift12: true,
+                wide: true,
+                sets_flags: false,
+            },
+            MInstFlags::PINNED,
+        );
+        let (_, vf_pr) = self.push_flag_writer(
+            MOp::CmpReg { rn: MReg::V(next_sp), rm: MReg::V(final_sp), shift: None, wide: true },
+            MInstFlags::NONE,
+        );
+        let br_done = self.push_op(MOp::BCond { cond: MCond::Ls, target: probe_done }, MInstFlags::TERMINATOR);
+        self.mfunc.set_vflag_use(br_done, vf_pr);
+        self.push_op(MOp::B { target: probe_step }, MInstFlags::TERMINATOR);
+        self.mfunc.end_block(probe_loop);
+
+        // probe_step: commit 4 KiB step and touch the new guard page.
+        self.mfunc.begin_block(probe_step);
+        self.cur_blk = probe_step;
+        self.live_cmp = None;
+        self.push_op(
+            MOp::MovSp { dst: MReg::SP, src: MReg::V(next_sp) },
+            MInstFlags::PINNED.union(MInstFlags::MEM_WRITE),
+        );
+        self.push_op(
+            MOp::Str {
+                src: MReg::XZR,
+                addr: AddrMode::BaseOff { base: MReg::SP, off: 0 },
+                size: MemSize::X64,
+            },
+            MInstFlags::PINNED.union(MInstFlags::MEM_WRITE),
+        );
+        self.push_op(MOp::B { target: probe_loop }, MInstFlags::TERMINATOR);
+        self.mfunc.end_block(probe_step);
+
+        // probe_done: commit final SP (<= 4096B below last probe) and touch the lowest word.
+        self.mfunc.begin_block(probe_done);
+        self.cur_blk = probe_done;
+        self.live_cmp = None;
+        self.push_op(
+            MOp::MovSp { dst: MReg::SP, src: MReg::V(final_sp) },
+            MInstFlags::PINNED.union(MInstFlags::MEM_WRITE),
+        );
+        self.push_op(
+            MOp::Str {
+                src: MReg::XZR,
+                addr: AddrMode::BaseOff { base: MReg::SP, off: 0 },
+                size: MemSize::X64,
+            },
+            MInstFlags::PINNED.union(MInstFlags::MEM_WRITE),
+        );
+        self.mfunc.push_parallel_copy(&[(MReg::V(dst), MReg::V(aligned_ptr))], MInstFlags::NONE);
+        self.push_op(MOp::B { target: join_blk }, MInstFlags::TERMINATOR);
+        self.mfunc.end_block(probe_done);
+
+        // join_blk: resume normal instruction selection.
+        self.mfunc.begin_block(join_blk);
+        self.cur_blk = join_blk;
+        self.live_cmp = None;
     }
 
     fn lower_bulk(
@@ -14270,6 +14518,7 @@ fn compute_use_counts(view: &View<'_>, uses: &mut [u32]) {
             | Op::SlotAddr
             | Op::SlotLive
             | Op::SlotDead
+            | Op::StackSave
             | Op::DataAddr
             | Op::FuncAddr
             | Op::TlsAddr
@@ -14292,6 +14541,7 @@ fn compute_use_counts(view: &View<'_>, uses: &mut [u32]) {
             | Op::FromExposed
             | Op::Freeze
             | Op::Assume
+            | Op::StackRestore
             | Op::Fneg
             | Op::Fabs
             | Op::Sqrt
@@ -14353,6 +14603,7 @@ fn compute_use_counts(view: &View<'_>, uses: &mut [u32]) {
             | Op::SmulOverflow
             | Op::PtrAdd
             | Op::PtrWithAddr
+            | Op::DynAlloca
             | Op::Fadd
             | Op::Fsub
             | Op::Fmul
@@ -16401,6 +16652,9 @@ fn select_mfunc_ssa<'a>(
         what: "stack frame",
     })?;
 
+    let has_dyn_alloca = (0..n_insts)
+        .any(|i| matches!(view.op(i), Op::DynAlloca | Op::StackSave | Op::StackRestore));
+
     let mut sel = Selector {
         view,
         names,
@@ -16422,6 +16676,7 @@ fn select_mfunc_ssa<'a>(
         call_ret_vregs: Vec::new_in(alloc),
         slot_off,
         byval_base_off,
+        outgoing_args_bytes,
         cur_blk: MBlock(0),
         cur_lir_blk: 0,
         cur_weight: 1,
@@ -16439,6 +16694,7 @@ fn select_mfunc_ssa<'a>(
         div_ovf_trap_blk: None,
         has_calls: has_landing_blocks,
         has_landing_blocks,
+        has_dyn_alloca,
     };
 
     for b in 0..n_blocks {
@@ -16734,7 +16990,8 @@ fn select_mfunc_ssa<'a>(
         most_slot_align,
         has_calls: sel.has_calls,
         has_landing_blocks: sel.has_landing_blocks,
-        uses_fp: most_slot_align > 16,
+        has_dyn_alloca: sel.has_dyn_alloca,
+        uses_fp: most_slot_align > 16 || sel.has_dyn_alloca,
         ret_gpr_mask,
         ret_fp_mask,
     })
@@ -17286,6 +17543,7 @@ pub(super) fn insert_prologue_epilogue<'a>(
     most_slot_align: u32,
     has_calls: bool,
     has_osr_loops: bool,
+    has_dyn_alloca: bool,
     preserve_all_cold: bool,
     ret_gpr_mask: u32,
     ret_fp_mask: u32,
@@ -17293,6 +17551,7 @@ pub(super) fn insert_prologue_epilogue<'a>(
     alloc: Alloc<'a>,
 ) -> Result<FrameOut, TierError> {
     let needs_dynamic_align = most_slot_align > 16;
+    let fp_anchored_sp = needs_dynamic_align || has_dyn_alloca;
     // 1. Collect registers to save/restore.
     let mut gprs_to_save: Vec<u8, Alloc<'a>> = Vec::new_in(alloc);
     let mut fps_to_save: Vec<u8, Alloc<'a>> = Vec::new_in(alloc);
@@ -17411,17 +17670,22 @@ pub(super) fn insert_prologue_epilogue<'a>(
         clobbered: RegSet(mra_out.clobbers.clobbered.0 & !saved_full_mask),
     };
 
-    // Fast path: frameless leaf with zero incoming stack params, <=16B stack align, and no OSR polls.
-    if frame_size == 0 && incoming_stack_params.is_empty() && !needs_dynamic_align && !has_osr_loops {
+    // Fast path: frameless leaf with zero incoming stack params, <=16B stack align, no OSR polls,
+    // and no dynamic stack allocations.
+    if frame_size == 0 && incoming_stack_params.is_empty() && !fp_anchored_sp && !has_osr_loops {
         return Ok(FrameOut { unwind_frame: None, frame_bytes: 0, final_clobbers });
     }
 
-    // For calling functions (`has_calls`), over-aligned frames (`most_slot_align > 16`), or
-    // OSR-polled fast-tier functions (`has_osr_loops`, which `poll.rs::loop_exit` unwinds through
-    // the canonical FP-anchored frame record!), emit the canonical ARM64 compact-unwind frame:
+    // For calling functions (`has_calls`), over-aligned frames (`most_slot_align > 16`),
+    // dynamic-alloca frames (`has_dyn_alloca`), or OSR-polled fast-tier functions (`has_osr_loops`,
+    // which `poll.rs::loop_exit` unwinds through the canonical FP-anchored frame record!), emit
+    // the canonical ARM64 compact-unwind frame:
     // `stp x29, x30, [sp, #-16]!`; `add x29, sp, #0`; `stp x(20+2k), x(19+2k), [sp, #-16]!`;
     // `stp d(9+2k), d(8+2k), [sp, #-16]!`; `sub sp, sp, #local_and_cold_bytes`.
-    if has_calls || needs_dynamic_align || has_osr_loops {
+    if has_calls || fp_anchored_sp || has_osr_loops {
+        if has_dyn_alloca {
+            saved_gpr_mask |= 1u32 << 28;
+        }
         let mut x_pairs: u8 = 0;
         let mut d_pairs: u8 = 0;
         let mut canonical_saved_gpr_mask: u32 = (1u32 << 29) | (1u32 << 30);
@@ -17628,6 +17892,12 @@ pub(super) fn insert_prologue_epilogue<'a>(
                         );
                     }
                 }
+                if has_dyn_alloca {
+                    framed.push_inst(
+                        MOp::MovSp { dst: MReg::p(PReg::X28), src: MReg::SP },
+                        MInstFlags::PINNED,
+                    );
+                }
                 emit_save_entries(&mut framed, &cold_save_entries, false);
             }
 
@@ -17652,7 +17922,7 @@ pub(super) fn insert_prologue_epilogue<'a>(
                     } = op
                 {
                     if param.size == size {
-                        if needs_dynamic_align {
+                        if fp_anchored_sp {
                             let fp_off = 16u32
                                 .checked_add(param.caller_off)
                                 .ok_or(TierError::TooLarge { tier: TIER, what: "incoming stack param offset" })?;
@@ -17679,8 +17949,14 @@ pub(super) fn insert_prologue_epilogue<'a>(
                 if matches!(op, MOp::Ret | MOp::BExt)
                     || (matches!(op, MOp::Br { .. }) && fl.contains(MInstFlags::CALL))
                 {
+                    if has_dyn_alloca {
+                        framed.push_inst(
+                            MOp::MovSp { dst: MReg::SP, src: MReg::p(PReg::X28) },
+                            MInstFlags::PINNED,
+                        );
+                    }
                     emit_save_entries(&mut framed, &cold_save_entries, true);
-                    if needs_dynamic_align {
+                    if fp_anchored_sp {
                         if saved_below_fp == 0 {
                             framed.push_inst(
                                 MOp::MovSp { dst: MReg::SP, src: MReg::p(PReg::FP) },
@@ -20754,6 +21030,7 @@ mod tests {
                 block_weights: &sel.block_weights,
                 call_clobbers: &[],
                 spill_base_off: sel.spill_base_off,
+                spill_base_reg: super::PReg::Sp,
                 fast_mode: false,
                 reserved_gprs: 0,
                 verify_ir: true,
@@ -20768,6 +21045,7 @@ mod tests {
             sel.spill_base_off,
             sel.most_slot_align,
             sel.has_calls,
+            false,
             false,
             false,
             sel.ret_gpr_mask,

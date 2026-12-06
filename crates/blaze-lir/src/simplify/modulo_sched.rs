@@ -903,6 +903,9 @@ fn find_pipelinable_loop<A: Allocator + Copy>(
                 | Op::StackPointer
                 | Op::SlotLive
                 | Op::SlotDead
+                | Op::DynAlloca
+                | Op::StackSave
+                | Op::StackRestore
                 | Op::Sdiv
                 | Op::Srem => {
                     body_ok = false;

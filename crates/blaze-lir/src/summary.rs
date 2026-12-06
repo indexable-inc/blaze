@@ -267,7 +267,10 @@ fn compute_impl<A: Allocator>(
                 | Op::Asm
                 | Op::AsmBr
                 | Op::FrameAddress
-                | Op::ReturnAddress => has_forbidden_ops = true,
+                | Op::ReturnAddress
+                | Op::DynAlloca
+                | Op::StackSave
+                | Op::StackRestore => has_forbidden_ops = true,
                 Op::Return => has_return = true,
                 _ => {}
             }

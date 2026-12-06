@@ -332,6 +332,41 @@ impl<A: Allocator + Clone> Run<'_, A> {
                 self.restart(inst, o.slot(), op == Op::SlotLive)?;
                 return Ok(Ok(None));
             }
+            Op::DynAlloca => {
+                let (size, _) = self.int(inst, o.value())?;
+                let (align, _) = self.int(inst, o.value())?;
+                if align == 0 || !align.is_power_of_two() || align > (1u128 << 30) {
+                    return undefined("`dyn_alloca` alignment is not a valid power of two");
+                }
+                let Ok(size_u32) = u32::try_from(size) else {
+                    return Err(EvalError::Unsupported {
+                        inst,
+                        op,
+                        what: "a `dyn_alloca` larger than u32::MAX bytes",
+                    });
+                };
+                let align_log2 = align.trailing_zeros() as u8;
+                let Some(slot) = self.memory.dyn_alloc(size_u32, align_log2) else {
+                    return Err(EvalError::Unsupported {
+                        inst,
+                        op,
+                        what: "a `dyn_alloca` past the evaluator's slot id limit",
+                    });
+                };
+                Val::Ptr { slot, offset: 0 }
+            }
+            Op::StackSave => Val::Ptr { slot: Val::NO_SLOT, offset: i128::from(self.memory.next) },
+            Op::StackRestore => {
+                let Val::Ptr { slot: Val::NO_SLOT, offset } = self.get(inst, o.value())? else {
+                    return undefined("`stack_restore` pointer did not come from `stack_save`");
+                };
+                let min_watermark = self.base.saturating_add(self.view.slots.len() as u32);
+                if offset < i128::from(min_watermark) || offset > i128::from(self.memory.next) {
+                    return undefined("`stack_restore` pointer does not belong to the active frame");
+                }
+                self.memory.close(offset as u32);
+                return Ok(Ok(None));
+            }
             Op::PtrAdd => {
                 let Val::Ptr { slot, offset } = self.get(inst, o.value())? else {
                     return Err(EvalError::Unsupported { inst, op, what: "a pointer not into a slot" });

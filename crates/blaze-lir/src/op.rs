@@ -479,6 +479,16 @@ ops! {
     TexSample = "tex_sample": Layout::Extra(&[Field::Imm, Field::Value, Field::Value, Field::Values]), Some, None, None, No;
     /// Inline hardware ray query (`RayQueryKind` immediate + values starting with `tlas`).
     RayQuery = "ray_query": Layout::Extra(&[Field::Imm, Field::Values]), Some, None, None, No;
+
+    // Dynamic stack allocation (`156..=158`, appended after `RayQuery = 155` for zero byte churn).
+    /// Allocates `size` (`i64` / ptr-width int) bytes on the stack aligned to `align` (power of
+    /// two >= 1), probing every 4 KiB page. When `size == 0`, returns a non-null aligned dangling
+    /// pointer without moving `SP`.
+    DynAlloca = "dyn_alloca": VV, Some, None, None, No;
+    /// Captures the current stack pointer (`ptr`) for a matching [`Op::StackRestore`].
+    StackSave = "stack_save": NONE, Some, None, None, No;
+    /// Restores the stack pointer to a pointer previously returned by [`Op::StackSave`].
+    StackRestore = "stack_restore": V, None, None, None, No;
 }
 
 /// Immediate sub-op for [`Op::SubgroupOp`].

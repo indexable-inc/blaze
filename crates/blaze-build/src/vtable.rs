@@ -500,6 +500,31 @@ pub const WITNESS_ALIGN_OFFSET: i32 = 16;
 /// (Rule 18: guarantees witness pointers fit in registers alongside normal arguments).
 pub const MAX_WITNESS_BOUNDS: usize = 4;
 
+/// Synthetic foreign `ItemKey` prefix for Phase 3 by-value witness-erased generic type parameters.
+///
+/// The low 32 bits encode the erased generic parameter index (`0..MAX_GENERIC_PARAMS`) so distinct
+/// by-value witness parameters (`fn foo<T: A, U: B>(x: T, y: U)`) each bind to their own
+/// `*const PolyWitness` table while preserving `PNode::Foreign` thin-pointer semantics everywhere.
+pub const WITNESS_BYVAL_KEY_PREFIX: u128 = 0xB1A2_E000_5754_4256_0000_0000_0000_0000;
+
+/// Constructs the synthetic [`ItemKey`] representing by-value witness-erased generic parameter
+/// `param_index` inside a 1× compiled [`crate::WITNESS_BODY_ITEM`] body.
+#[inline]
+pub const fn witness_byval_foreign_key(param_index: u32) -> ItemKey {
+    ItemKey(WITNESS_BYVAL_KEY_PREFIX | (param_index as u128))
+}
+
+/// If `key` is a synthetic by-value witness-erased parameter key from
+/// [`witness_byval_foreign_key`], returns its `param_index`.
+#[inline]
+pub const fn witness_byval_param_index(key: ItemKey) -> Option<u32> {
+    if (key.0 & !0xFFFF_FFFFu128) == WITNESS_BYVAL_KEY_PREFIX {
+        Some((key.0 & 0xFFFF_FFFF) as u32)
+    } else {
+        None
+    }
+}
+
 /// One trait bound carried by a hidden `*const PolyWitness` parameter into a 1× witness-erased
 /// generic function body (`fn<T: Tr1 + Tr2>(&T | &mut T | *const T | *mut T | &Box<T>)`).
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
