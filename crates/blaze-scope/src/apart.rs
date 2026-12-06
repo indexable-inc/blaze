@@ -25,7 +25,7 @@ use crate::expansions::KeptExpansions;
 use crate::graph::{CrateId, Sysroot};
 use crate::prepares::Prepares;
 use crate::resolve::{Built, CrateInput, CrateNames, Names, NamesError, SourceTexts, graph_of, resolve_one};
-use crate::task::{First, Par};
+use crate::task::Par;
 
 /// Why a set was not resolved with one crate apart.
 #[derive(Clone, Debug)]
@@ -84,13 +84,12 @@ pub struct Apart<'a> {
     whole: AVec<'a, Option<&'a CrateNames<'a>>>,
     by_prefix: HashMap<[u8; 8], usize, Alloc<'a>>,
     prepares: &'a Prepares<'a>,
-    first: First,
     alloc: Bump<'a>,
 }
 
 impl<'a> Apart<'a> {
     /// The names of every crate of `crates` but `crates[apart]`, each after its dependencies,
-    /// as [`resolve_crates_with`](crate::resolve::resolve_crates_with) resolves them.
+    /// as [`resolve_crates`](crate::resolve::resolve_crates) resolves them.
     /// `crates[apart]` stands in for the crate [`Apart::finish`] is given: its name, key,
     /// edition, implicit crates, features, dependencies and cfg are read (the graph's node); its
     /// texts are not.
@@ -100,7 +99,6 @@ impl<'a> Apart<'a> {
         sysroot: Sysroot,
         sources: &S,
         par: &P,
-        first: First,
         bump: Bump<'a>,
     ) -> Result<Apart<'a>, ApartError<'a>> {
         let alloc = bump.alloc();
@@ -133,7 +131,7 @@ impl<'a> Apart<'a> {
                 };
                 let done = {
                     let built = Built { crates: &finished, by_prefix: &by_prefix, asked: None };
-                    resolve_one::<S, P>(&graph, input, id, id.index(), &built, sources, par, first, prepares, &KeptExpansions::none(alloc), bump)?
+                    resolve_one::<S, P>(&graph, input, id, id.index(), &built, sources, par, prepares, &KeptExpansions::none(alloc), bump)?
                 };
                 let done: &'a CrateNames<'a> = bump.alloc_val(done);
                 by_prefix.insert(done.key.prefix(), id.index());
@@ -146,7 +144,7 @@ impl<'a> Apart<'a> {
                 return Err(ApartError::Names(NamesError::NotResolved { krate: crates[at].name }));
             }
         }
-        Ok(Apart { apart, stand_in, sysroot, finished, whole, by_prefix, prepares, first, alloc: bump })
+        Ok(Apart { apart, stand_in, sysroot, finished, whole, by_prefix, prepares, alloc: bump })
     }
 
     /// The index of the crate left out.
@@ -194,7 +192,7 @@ impl<'a> Apart<'a> {
         let id = CrateId(self.apart as u32);
         let done = {
             let built = Built { crates: &self.finished, by_prefix: &self.by_prefix, asked: None };
-            resolve_one::<S, P>(&graph, &input, id, self.apart, &built, sources, par, self.first, self.prepares, &KeptExpansions::none(alloc), self.alloc)?
+            resolve_one::<S, P>(&graph, &input, id, self.apart, &built, sources, par, self.prepares, &KeptExpansions::none(alloc), self.alloc)?
         };
         let done: &'a CrateNames<'a> = self.alloc.alloc_val(done);
         let mut all: AVec<'a, &'a CrateNames<'a>> = AVec::with_capacity_in(crates.len(), alloc);

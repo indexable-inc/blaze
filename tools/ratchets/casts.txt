@@ -110,7 +110,7 @@ blaze-remote	313
 blaze-report	133
 blaze-rng	3
 blaze-run	133
-blaze-scope	922
+blaze-scope	757
 blaze-screen	69
 blaze-script	11
 blaze-search	13

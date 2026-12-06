@@ -1799,9 +1799,8 @@ impl<'a, N: crate::Name> Cells<'a, N> {
     }
 
     /// Loads the modules under `tops` not made yet, with their texts: the modules no `mod` line
-    /// names (a block's module, made beside its body's module), which the caller is told of as
-    /// the old fill is (`FillEnv::made`). Their imports and calls are queued: the caller runs
-    /// again. How many were made.
+    /// names (such as a block's module, made beside its body's module). Returns the number
+    /// loaded and queues their imports and calls for the next run.
     pub(crate) fn load_more<F: ScopeFacts<Name = N>>(&mut self, facts: &F, tops: &[ItemKey]) -> Result<usize, CellError> {
         self.load_more_at(facts, tops, &|_| None)
     }

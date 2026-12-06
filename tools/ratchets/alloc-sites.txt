@@ -59,7 +59,7 @@ blaze-radix	1	0	0	6
 blaze-reclaim	3	0	0	0
 blaze-record	3	0	0	0
 blaze-report	36	0	0	44
-blaze-scope	0	0	0	46
+blaze-scope	0	0	0	20
 blaze-script	0	0	17	144
 blaze-shell	0	0	7	236
 blaze-sim	0	0	0	31

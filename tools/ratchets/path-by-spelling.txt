@@ -14,6 +14,6 @@ blaze-lint	145
 blaze-lir	5
 blaze-lower	4
 blaze-proc-macro	99
-blaze-scope	90
+blaze-scope	69
 blaze-solve	40
 blaze-typeck	30
