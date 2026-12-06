@@ -2204,18 +2204,17 @@ fn record_pat_decl_info(
                     }
                 }
             }
-                Pat::Struct { fields, .. } | Pat::Record { fields, .. } => {
-                    if let Ok(list) = body.field_pat_list(fields) {
-                        for fp in list {
-                            if sp < stack.len() {
-                                stack[sp] = fp.pat;
-                                sp += 1;
-                            }
+            Pat::Struct { fields, .. } | Pat::Record { fields, .. } => {
+                if let Ok(list) = body.field_pat_list(fields) {
+                    for fp in list {
+                        if sp < stack.len() {
+                            stack[sp] = fp.pat;
+                            sp += 1;
                         }
                     }
                 }
-                _ => {}
             }
+            _ => {}
         }
     }
 }

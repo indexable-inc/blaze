@@ -87,7 +87,7 @@ const fn trunc_u32(v: u64) -> u32 {
 }
 
 #[inline]
-const fn shift_bits(shift: Option<MShift>) -> u32 {
+fn shift_bits(shift: Option<MShift>) -> u32 {
     match shift {
         Some(sh) => (sh.kind_bits() << 22) | ((u32::from(sh.amount()) & 63) << 10),
         None => 0,
@@ -1302,7 +1302,11 @@ impl<'a> DirectEncodeSink<'a> {
         let mut i = 0;
         while i < self.moves.len() {
             if self.moves[i].0 == self.moves[i].1 {
-                self.moves.swap_remove(i);
+                if let Some(last) = self.moves.pop()
+                    && i < self.moves.len()
+                {
+                    self.moves[i] = last;
+                }
             } else {
                 i += 1;
             }
@@ -1313,7 +1317,12 @@ impl<'a> DirectEncodeSink<'a> {
                 !self.moves.iter().any(|&(_, src)| src == dst)
             });
             if let Some(idx) = ready {
-                let (dst, src) = self.moves.swap_remove(idx);
+                let (dst, src) = self.moves[idx];
+                if let Some(last) = self.moves.pop()
+                    && idx < self.moves.len()
+                {
+                    self.moves[idx] = last;
+                }
                 self.emit_single_move(dst, src);
             } else {
                 let saved = self.moves[0].0;

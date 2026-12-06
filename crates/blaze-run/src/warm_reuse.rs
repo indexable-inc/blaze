@@ -223,7 +223,7 @@ impl<'b, 'id, A: Allocator> DropWith<&'b BrandedAlloc<'id, A>> for WarmLaunchPla
 
 /// Typed planted-bug controls for deterministic simulation verification (Rule 43).
 #[cfg(test)]
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum WarmReusePlant {
     None,
     /// Omits the `sota_tier_epoch` equality check on `DirectMmap` and SOTA carry-forward.

@@ -195,7 +195,7 @@ fn carry(
             Act::Place { slot, record } => mode.place(slot, record, source, memory, plant, acts).expect("the record places"),
             Act::Promote { slot, record } => mode.promote(slot, record, source, memory, plant).expect("the record promotes"),
             Act::InstallOsr { slot, header, record } => {
-                mode.install_osr(slot, header, record, source, memory, plant).expect("the OSR record installs")
+                mode.install_osr(slot, header, record, source, memory).expect("the OSR record installs")
             }
             Act::Wake { thread, slot } => woken.push((thread, slot, memory.stored.get(slot.index()).copied().unwrap_or(false))),
             Act::Stop(stop) => panic!("the run stopped: {stop:?}"),

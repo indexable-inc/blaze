@@ -2334,7 +2334,9 @@ mod tests {
                 | JitEffect::FinishSpeculative { .. }
                 | JitEffect::AbandonSpeculative { .. }
                 | JitEffect::EvictSpeculative { .. }
-                | JitEffect::AbandonQueued { .. } => {}
+                | JitEffect::AbandonQueued { .. }
+                | JitEffect::DispatchOsr { .. }
+                | JitEffect::EmitOsrReady { .. } => {}
             }
         }
         Ok(())
@@ -2771,7 +2773,9 @@ mod tests {
                             | JitEffect::ResumeBlockedDemand { .. }
                             | JitEffect::DispatchTierUp { .. }
                             | JitEffect::EmitTierUpReady { .. }
-                            | JitEffect::EmitTierUpSkip { .. } => {}
+                            | JitEffect::EmitTierUpSkip { .. }
+                            | JitEffect::DispatchOsr { .. }
+                            | JitEffect::EmitOsrReady { .. } => {}
                         }
                     }
                 }
@@ -2846,7 +2850,9 @@ mod tests {
                     | JitEffect::ResumeBlockedDemand { .. }
                     | JitEffect::DispatchTierUp { .. }
                     | JitEffect::EmitTierUpReady { .. }
-                    | JitEffect::EmitTierUpSkip { .. } => {}
+                    | JitEffect::EmitTierUpSkip { .. }
+                    | JitEffect::DispatchOsr { .. }
+                    | JitEffect::EmitOsrReady { .. } => {}
                 }
             }
             if sched.speculative_busy() > max_spec_workers {

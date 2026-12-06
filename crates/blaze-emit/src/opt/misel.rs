@@ -13940,8 +13940,7 @@ fn for_each_lir_value_operand(view: &View<'_>, inst: usize, mut visit: impl FnMu
         | Op::AtomicLoad
         | Op::Resume
         | Op::Project
-        | Op::PtrToInt
-        | Op::IntToPtr
+        | Op::PtrAddr
         | Op::FromExposed => visit(o.value()),
         Op::Add
         | Op::Sub
@@ -13984,7 +13983,6 @@ fn for_each_lir_value_operand(view: &View<'_>, inst: usize, mut visit: impl FnMu
         | Op::Fminimum
         | Op::Fmaximum
         | Op::PtrAdd
-        | Op::PtrDiff
         | Op::Insert
         | Op::Shuffle
         | Op::ReduceFadd => {
@@ -14002,7 +14000,7 @@ fn for_each_lir_value_operand(view: &View<'_>, inst: usize, mut visit: impl FnMu
             visit(o.value());
         }
         Op::AtomicRmw => {
-            let _ = o.atomic_rmw();
+            let _ = o.rmw();
             visit(o.value());
             visit(o.value());
         }
@@ -14150,7 +14148,7 @@ fn plan_osr_loops<'a>(
     let mut osr_cell_off: Vec<u32, Alloc<'a>> = vec_filled(n_insts, NONE_U32, alloc);
 
     let fn_sig = view.sig(SigId(view.head.sig));
-    if fn_sig.variadic != 0 || n_blocks <= 1 {
+    if (fn_sig.bits & SigRec::VARIADIC) != 0 || n_blocks <= 1 {
         return Ok((osr_headers, osr_live_keys, is_osr_hdr, osr_cell_off));
     }
 
@@ -19191,7 +19189,7 @@ mod tests {
         layout.order.push(1); // b_def
         layout.order.push(3); // b_alt
 
-        let mut sel = super::select_mfunc_ssa(&view, &NoNames, &layout, default_opts(), alloc)
+        let mut sel = super::select_mfunc_ssa(&view, &NoNames, &layout, default_opts(), false, alloc)
             .expect("select_mfunc_ssa with dominated-before-dominator order must succeed");
         super::mverify(&sel.mfunc).expect("pre-mopt mverify must succeed");
 
@@ -19224,6 +19222,7 @@ mod tests {
             sel.most_slot_align,
             sel.has_calls,
             false,
+            false,
             sel.ret_gpr_mask,
             sel.ret_fp_mask,
             &sel.incoming_stack_params,
@@ -19236,6 +19235,7 @@ mod tests {
         super::mverify(&sel.mfunc).expect("post-RA mverify must succeed");
         let encoded = super::mencode(&sel.mfunc, alloc).expect("mencode must succeed");
         let emitted = super::build_emitted(
+            &sel.mfunc,
             &encoded,
             frame_info.unwind_frame,
             frame_info.frame_bytes,
@@ -19243,6 +19243,12 @@ mod tests {
             sel.relro,
             &sel.trap_kinds,
             &sel.unwind_entries,
+            &[],
+            &[],
+            &[],
+            &[],
+            None,
+            view.len(),
             alloc,
         )
         .expect("build_emitted must succeed");
@@ -19521,7 +19527,7 @@ mod tests {
             let verified = verify(func.view()).expect("shl+and63 LIR verifies");
             let view = verified.view();
             let layout = super::compute_block_layout(&view, alloc);
-            let sel = super::select_mfunc_ssa(&view, &NoNames, &layout, default_opts(), alloc)
+            let sel = super::select_mfunc_ssa(&view, &NoNames, &layout, default_opts(), false, alloc)
                 .expect("select_mfunc_ssa must succeed");
             let and_count = sel
                 .mfunc
@@ -19587,7 +19593,7 @@ mod tests {
             let verified = verify(func.view()).expect("lshr+zext+and63 LIR verifies");
             let view = verified.view();
             let layout = super::compute_block_layout(&view, alloc);
-            let sel = super::select_mfunc_ssa(&view, &NoNames, &layout, default_opts(), alloc)
+            let sel = super::select_mfunc_ssa(&view, &NoNames, &layout, default_opts(), false, alloc)
                 .expect("select_mfunc_ssa must succeed");
             let and_count = sel
                 .mfunc
@@ -19651,7 +19657,7 @@ mod tests {
             let verified = verify(func.view()).expect("shl+and31 LIR verifies");
             let view = verified.view();
             let layout = super::compute_block_layout(&view, alloc);
-            let sel = super::select_mfunc_ssa(&view, &NoNames, &layout, default_opts(), alloc)
+            let sel = super::select_mfunc_ssa(&view, &NoNames, &layout, default_opts(), false, alloc)
                 .expect("select_mfunc_ssa must succeed");
             let and_count = sel
                 .mfunc
@@ -19719,7 +19725,7 @@ mod tests {
             let verified = verify(func.view()).expect("shared-icmp select LIR verifies");
             let view = verified.view();
             let layout = super::compute_block_layout(&view, alloc);
-            let sel = super::select_mfunc_ssa(&view, &NoNames, &layout, default_opts(), alloc)
+            let sel = super::select_mfunc_ssa(&view, &NoNames, &layout, default_opts(), false, alloc)
                 .expect("select_mfunc_ssa must succeed");
             let cmp_count = sel
                 .mfunc
@@ -19778,7 +19784,7 @@ mod tests {
             let verified = verify(func.view()).expect("sibling-icmp LIR verifies");
             let view = verified.view();
             let layout = super::compute_block_layout(&view, alloc);
-            let sel = super::select_mfunc_ssa(&view, &NoNames, &layout, default_opts(), alloc)
+            let sel = super::select_mfunc_ssa(&view, &NoNames, &layout, default_opts(), false, alloc)
                 .expect("select_mfunc_ssa must succeed");
             let cmp_count = sel
                 .mfunc
@@ -19857,7 +19863,7 @@ mod tests {
             let verified = verify(func.view()).expect("br+load+icmp LIR verifies");
             let view = verified.view();
             let layout = super::compute_block_layout(&view, alloc);
-            let sel = super::select_mfunc_ssa(&view, &NoNames, &layout, default_opts(), alloc)
+            let sel = super::select_mfunc_ssa(&view, &NoNames, &layout, default_opts(), false, alloc)
                 .expect("select_mfunc_ssa must succeed");
 
             let csinc_count = sel
@@ -19943,7 +19949,7 @@ mod tests {
         // Verify ZERO incoming stack params and ZERO `Ldr` instructions in the `InternalFast` callee!
         let callee_view = callee_verified.view();
         let callee_layout = super::compute_block_layout(&callee_view, alloc);
-        let callee_sel = super::select_mfunc_ssa(&callee_view, &NoNames, &callee_layout, callee_opts, alloc)
+        let callee_sel = super::select_mfunc_ssa(&callee_view, &NoNames, &callee_layout, callee_opts, false, alloc)
             .expect("InternalFast callee select_mfunc_ssa must succeed");
         assert!(
             callee_sel.incoming_stack_params.is_empty(),
@@ -20054,6 +20060,7 @@ mod tests {
             &InternalCalleeNames,
             &caller_layout,
             caller_opts,
+            false,
             alloc,
         )
         .expect("InternalFast caller select_mfunc_ssa must succeed");
@@ -20167,7 +20174,7 @@ mod tests {
             let verified = verify(func.view()).expect("multi-use scaled-idx LIR verifies");
             let view = verified.view();
             let layout = super::compute_block_layout(&view, alloc);
-            let sel = super::select_mfunc_ssa(&view, &NoNames, &layout, default_opts(), alloc)
+            let sel = super::select_mfunc_ssa(&view, &NoNames, &layout, default_opts(), false, alloc)
                 .expect("select_mfunc_ssa must succeed");
 
             let add_count = sel
@@ -20268,7 +20275,7 @@ mod tests {
             let verified = verify(func.view()).expect("multi-use base-off LIR verifies");
             let view = verified.view();
             let layout = super::compute_block_layout(&view, alloc);
-            let sel = super::select_mfunc_ssa(&view, &NoNames, &layout, default_opts(), alloc)
+            let sel = super::select_mfunc_ssa(&view, &NoNames, &layout, default_opts(), false, alloc)
                 .expect("select_mfunc_ssa must succeed");
 
             let add_count = sel
@@ -20425,7 +20432,7 @@ mod tests {
             let verified = verify(func.view()).expect("and-mask-zero branch LIR verifies");
             let view = verified.view();
             let layout = super::compute_block_layout(&view, alloc);
-            let sel = super::select_mfunc_ssa(&view, &NoNames, &layout, default_opts(), alloc)
+            let sel = super::select_mfunc_ssa(&view, &NoNames, &layout, default_opts(), false, alloc)
                 .expect("select_mfunc_ssa must succeed");
 
             let logical_imm_count = sel
@@ -22400,7 +22407,7 @@ mod tests {
         {
             let layout = super::compute_block_layout(&verified.view(), alloc);
             let mut sel_out =
-                super::select_mfunc_ssa(&verified.view(), &TwoCalleeNames, &layout, opts, alloc)
+                super::select_mfunc_ssa(&verified.view(), &TwoCalleeNames, &layout, opts, false, alloc)
                     .expect("select_mfunc_ssa must succeed");
             let collect_call_reloc_targets = |mf: &crate::opt::mfunc::MFunc<'_>| -> [u32; 2] {
                 let mut out = [u32::MAX; 2];
