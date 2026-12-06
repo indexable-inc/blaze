@@ -18,7 +18,7 @@
 import { EYE, REEL } from './motion';
 import { AIR_WGSL } from './flow';
 import { GUST, WIND_WGSL } from './wind';
-import { CATWALK, FLOOR, GLASS, GLASS_KINDS, MUD, PAD, PLACES, POOLS, PRINTS, ROOF, SLAB, SOLIDS, SPILLS } from './world';
+import { CATWALK, FLOOR, GLASS, GLASS_KINDS, MUD, PAD, PLACES, POOLS, PRINTS, ROBOT_PRINT, FOX_PRINT, ROOF, SLAB, SOLIDS, SPILLS } from './world';
 
 /** The big things that stand in the firebox's light and throw a shadow in it (world.ts SOLIDS, as boxes). */
 const BLOCKS = SOLIDS.filter((s) => ['machine', 'cabinets', 'socket', 'desk', 'crate', 'drum', 'drum-lying', 'stove', 'post', 'husk-terminal'].includes(s.name));
@@ -324,8 +324,9 @@ fn mudDeep(p: vec2f) -> f32 {
   return max(${f(MUD.base)}, clamp(g.wx.z * 1.5, 0.0, 1.0)) - rim;
 }
 // The footprints on the ground at p (g.prints: behave.ts Sim.print packs each): how much of a print is there, 0..1,
-// with a clean edge. A shoe is a sole with a pointed toe and a separate heel, mirrored for the right foot; a paw a pad
-// and four toes. Each lasts about thirty seconds on dry ground (a minute in mud or after rain; rain falling washes
+// with a clean edge. Each maker's trail is its own at a glance: the robot's a machine's boot stamped in two lines set
+// wide apart (tread bars and a square heel block), the fox's a neat single-file row of paws (a pad and four toes),
+// drawn larger than life. Each lasts about thirty seconds on dry ground (a minute in mud or after rain; rain falling washes
 // them sooner), whole for the first half, then fading smoothly away; each walker's trail is its newest two dozen,
 // the last few paler toward its end.
 fn printsAt(p: vec2f) -> f32 {
@@ -346,25 +347,31 @@ fn printsAt(p: vec2f) -> f32 {
     let n = select(seen.x, seen.y, fox);
     seen += select(vec2f(1.0, 0.0), vec2f(0.0, 1.0), fox);
     let d = p - e.xy;
-    if (dot(d, d) > 0.03 || n >= 24.0) { continue; }
+    if (dot(d, d) > 0.05 || n >= 24.0) { continue; }
     let yaw = f32((code >> 4u) & 255u) * ${f((2 * Math.PI) / 256)};
     let side = select(-1.0, 1.0, (code & 4096u) != 0u);
     let q = vec2f(dot(d, vec2f(cos(yaw), -sin(yaw))), side * dot(d, vec2f(sin(yaw), cos(yaw))));
     var m = 0.0;
     if (!fox) {
-      // (q.y > 0 is the inner side: the sole is straighter there and its toe points that way.)
-      let x = q.x - 0.04;
-      let w = 0.05 * clamp(1.0 - max(x - 0.03, 0.0) / 0.07, 0.0, 1.0) * clamp(1.0 + min(x, 0.0) * 4.0, 0.6, 1.0);
-      let y = q.y - 0.012 * clamp(x / 0.08, 0.0, 1.0);
-      let sole = step(abs(x - 0.025), 0.075) * step(abs(y), w);
-      let hv = (q - vec2f(-0.085, 0.004)) / vec2f(0.036, 0.034);
-      m = max(sole, step(dot(hv, hv), 1.0));
+      // A machine's boot, stamped: set out from the foot (a wide stance, q.y < 0 is outward), three straight tread
+      // bars across the fore sole with clear gaps between, its toe corners cut, and a separate square heel block.
+      let b = q + vec2f(0.0, ${f(ROBOT_PRINT.out)});
+      let fore = step(abs(b.x - 0.08), 0.08) * step(abs(b.y), 0.056 - 0.8 * max(b.x - 0.13, 0.0));
+      let bars = step(fract(b.x / 0.056), 0.6);
+      let heel = step(abs(b.x + 0.085), 0.04) * step(abs(b.y), 0.046);
+      m = max(fore * bars, heel);
     } else {
-      let pad = (q + vec2f(0.006, 0.0)) / vec2f(0.022, 0.026);
+      // A fox's paw, drawn larger than life so the trail reads from afar: an oval heel pad, two front toes ahead of
+      // two side toes, each with a claw nick past it. (Laid on the walk line: behave.ts puts them in single file.)
+      let k = q / ${f(FOX_PRINT.scale)};
+      let pad = (k + vec2f(0.012, 0.0)) / vec2f(0.022, 0.027);
       m = step(dot(pad, pad), 1.0);
       for (var j = 0; j < 4; j++) {
-        let toe = q - vec2f(select(0.026, 0.034, j == 1 || j == 2), (f32(j) - 1.5) * 0.017);
-        m = max(m, step(dot(toe, toe), 0.0001));
+        let front = j == 1 || j == 2;
+        let at = vec2f(select(0.024, 0.04, front), select(0.029, 0.011, front) * select(-1.0, 1.0, j >= 2));
+        let toe = (k - at) / vec2f(0.011, 0.009);
+        let claw = k - at - vec2f(0.017, 0.0);
+        m = max(m, max(step(dot(toe, toe), 1.0), step(dot(claw, claw), 0.000016)));
       }
     }
     let fade = min(1.0 - smoothstep(0.5 * life, life, age), clamp((24.0 - n) / 5.0, 0.0, 1.0));
