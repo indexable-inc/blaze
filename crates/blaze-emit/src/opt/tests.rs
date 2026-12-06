@@ -1964,6 +1964,40 @@ mod std_readiness_tests {
             assert_eq!(f_bfxil(d, s), (d & !0xFF) | (s & 0xFF), "bfxil mismatch for ({d:#x}, {s:#x})");
         }
 
+        // 2b. Regression for `blaze_sys::posix::proc::status::major` on Linux ARM64:
+        // `((dev >> 8) & 0xfff) | ((dev >> 32) & !0xfff)` must NOT let `Bfxil` fold an `And`
+        // child that already fused its `Lshr` operand into `Ubfx` (`SKIP`), which previously
+        // caused `MRaError::UndefinedVReg`.
+        let major_fn = {
+            let mut b = Builder::<Alloc<'static>, Full>::new_in(64, alloc);
+            let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::I64)], &[Param::of(Ty::I32)]);
+            b.set_signature(sig);
+            let entry = b.create_block(BlockKind::Normal);
+            b.begin(entry);
+            let dev = b.param(Ty::I64);
+            let s8 = b.iconst(Ty::I64, 8);
+            let s32 = b.iconst(Ty::I64, 32);
+            let lo_mask = b.iconst(Ty::I64, 0xfff);
+            let hi_mask = b.iconst(Ty::I64, (!0xfffu64) as u128);
+            let sh_lo = b.binary(Op::Lshr, Flags::NONE, dev, s8);
+            let lo = b.binary(Op::And, Flags::NONE, sh_lo, lo_mask);
+            let sh_hi = b.binary(Op::Lshr, Flags::NONE, dev, s32);
+            let hi = b.binary(Op::And, Flags::NONE, sh_hi, hi_mask);
+            let combined = b.binary(Op::Or, Flags::NONE, lo, hi);
+            let out = b.convert(Op::Trunc, Flags::NONE, Ty::I32, combined);
+            b.ret(&[out]);
+            b.finish_checked().unwrap()
+        };
+        let em_major = Optimizer::standalone()
+            .emit(verify(major_fn.view()).unwrap(), &NoNames, MAC_ARM64, alloc)
+            .expect("Optimizer must not fail with UndefinedVReg on Bfxil over Ubfx child");
+        let (ex_major, _k2b) = load_exec_with_syms(em_major, &[]);
+        let f_major: extern "C" fn(u64) -> u32 = unsafe { ex_major.as_fn() };
+        for &dev in &[0u64, u64::MAX, 0x0000_0008_0000_0100u64, 0x1234_5678_9ABC_DEF0u64] {
+            let want = (((dev >> 8) & 0xfff) | ((dev >> 32) & !0xfff)) as u32;
+            assert_eq!(f_major(dev), want, "major mismatch for dev={dev:#x}");
+        }
+
         // 3. Simple loop with 16-byte loop-header alignment: executes cleanly & backward branches land on 16B boundary.
         let loop_fn = {
             let mut b = Builder::<Alloc<'static>, Full>::new_in(64, alloc);
