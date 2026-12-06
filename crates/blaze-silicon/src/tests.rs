@@ -12,6 +12,17 @@ use blaze_hw_probe::{
     calibrate_profile,
 };
 
+use crate::abi::{
+    BarrierCmd, BlendState, CmdError, DepthStencilState, DynamicDrawState, GpuAddr, GpuFrameAlloc,
+    HazardFlags, PipelineKey, Pod, StageFlags, StageReadKind, StageWriteKind, TimelineSignal,
+    UnifiedCmd, UnifiedCmdBuf,
+};
+use crate::abi_driver::{
+    MTL_BARRIER_SCOPE_BUFFERS_AND_TEXTURES, UnifiedExecConfig, UnifiedPipelineMeta,
+    UnifiedPlanSummary, barrier_metal_scope, resolve_root_offset, validate_unified_plan,
+};
+#[cfg(target_os = "macos")]
+use crate::abi_driver::{MetalFrameBuffer, MetalUnifiedRunner, UnifiedPipeline};
 use crate::error::{ERROR_MSG_CAP, ErrorMsg, SiliconError};
 use crate::fp16::{f16_slice_to_f32, f16_to_f32, f32_slice_to_f16, f32_to_f16};
 use crate::graph::{
@@ -797,5 +808,452 @@ kernel void sum_tex_pair_to_u32(
                 "GPU sum mismatch at pixel ({x}, {y})"
             );
         }
+    }
+}
+
+/// 32-byte zero-padding single-root-pointer struct matching MSL 3.2 `struct TwoPassRoot`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct TwoPassRoot {
+    in_ptr: u64,
+    mid_ptr: u64,
+    out_ptr: u64,
+    scale: f32,
+    len: u32,
+}
+
+const _: () = assert!(
+    core::mem::size_of::<TwoPassRoot>() == 32 && core::mem::align_of::<TwoPassRoot>() == 8
+);
+
+// SAFETY: `#[repr(C)]` with 3×u64 + f32 + u32 = 32 bytes, zero padding, all bit patterns valid.
+unsafe impl Pod for TwoPassRoot {}
+
+#[test]
+fn abi_driver_resolve_root_offset_and_barrier_scope() {
+    let base = GpuAddr::new(0x0001_0000_0000);
+    assert_eq!(resolve_root_offset(base, base, 256), Ok(0));
+    assert_eq!(resolve_root_offset(GpuAddr::new(base.raw() + 16), base, 256), Ok(16));
+    assert_eq!(resolve_root_offset(GpuAddr::new(base.raw() + 252), base, 256), Ok(252));
+
+    // Refuses null base/root, zero length, out-of-bounds, and misaligned offsets.
+    assert!(matches!(
+        resolve_root_offset(GpuAddr::NULL, base, 256),
+        Err(SiliconError::InvalidArgument(_))
+    ));
+    assert!(matches!(
+        resolve_root_offset(base, GpuAddr::NULL, 256),
+        Err(SiliconError::InvalidArgument(_))
+    ));
+    assert!(matches!(
+        resolve_root_offset(base, base, 0),
+        Err(SiliconError::InvalidArgument(_))
+    ));
+    assert!(matches!(
+        resolve_root_offset(GpuAddr::new(base.raw() - 16), base, 256),
+        Err(SiliconError::InvalidArgument(_))
+    ));
+    assert!(matches!(
+        resolve_root_offset(GpuAddr::new(base.raw() + 256), base, 256),
+        Err(SiliconError::InvalidArgument(_))
+    ));
+    assert!(matches!(
+        resolve_root_offset(GpuAddr::new(base.raw() + 2), base, 256),
+        Err(SiliconError::InvalidArgument(_))
+    ));
+
+    // Barrier scope mapping: noop -> 0, active barrier -> Buffers | Textures.
+    assert_eq!(barrier_metal_scope(BarrierCmd::NOOP), 0);
+    let compute_barrier =
+        BarrierCmd::new(StageFlags::COMPUTE, StageFlags::COMPUTE, HazardFlags::NONE);
+    assert_eq!(barrier_metal_scope(compute_barrier), MTL_BARRIER_SCOPE_BUFFERS_AND_TEXTURES);
+    let desc_barrier =
+        BarrierCmd::new(StageFlags::COMPUTE, StageFlags::COMPUTE, HazardFlags::DESCRIPTOR);
+    assert_eq!(barrier_metal_scope(desc_barrier), MTL_BARRIER_SCOPE_BUFFERS_AND_TEXTURES);
+}
+
+#[test]
+fn abi_driver_validate_plan_multi_pass_barriers_timeline_and_waves() {
+    let base = GpuAddr::new(0x0002_0000_0000);
+    let counter_addr = GpuAddr::new(0x0003_0000_0000);
+    let mut frame_bytes = [0u8; 256];
+    let mut alloc = GpuFrameAlloc::new(&mut frame_bytes, base);
+
+    let pass1_key = PipelineKey::for_compute(0x1001);
+    let pass2_key = PipelineKey::for_compute(0x1002);
+    let wave_key = PipelineKey::for_compute(0x1003);
+
+    let root1 = alloc
+        .alloc(&TwoPassRoot { in_ptr: 0xA000, mid_ptr: 0xB000, out_ptr: 0xC000, scale: 2.0, len: 256 })
+        .expect("alloc root1");
+    let root2 = alloc
+        .alloc(&TwoPassRoot { in_ptr: 0xA000, mid_ptr: 0xB000, out_ptr: 0xC000, scale: 2.0, len: 256 })
+        .expect("alloc root2");
+    let root3 = alloc
+        .alloc(&TwoPassRoot { in_ptr: 0xA000, mid_ptr: 0xB000, out_ptr: 0xC000, scale: 2.0, len: 256 })
+        .expect("alloc root3");
+    assert_eq!(root1.raw() - base.raw(), 0);
+    assert_eq!(root2.raw() - base.raw(), 32);
+    assert_eq!(root3.raw() - base.raw(), 64);
+
+    let mut cmd: UnifiedCmdBuf<'_, 16> = UnifiedCmdBuf::for_frame(&alloc);
+    cmd.dispatch(pass1_key, root1, [4, 1, 1]).expect("record pass1");
+    cmd.hazards_mut().record_write(StageFlags::COMPUTE, StageWriteKind::ComputeBuffer);
+    let inferred = cmd
+        .auto_barrier(StageFlags::COMPUTE, StageReadKind::ComputeBuffer)
+        .expect("record auto barrier");
+    assert_eq!(
+        inferred,
+        Some(BarrierCmd::new(StageFlags::COMPUTE, StageFlags::COMPUTE, HazardFlags::NONE))
+    );
+    cmd.dispatch(pass2_key, root2, [4, 1, 1]).expect("record pass2");
+    cmd.signal_after(StageFlags::COMPUTE, counter_addr, 7).expect("record signal");
+    cmd.wait_before(StageFlags::COMPUTE, counter_addr, 7).expect("record wait");
+    let rem = cmd.spawn_wave(wave_key, root3, 2).expect("record bounded wave");
+    assert_eq!(rem, 1);
+
+    let pipelines = [
+        UnifiedPipelineMeta::compute(pass1_key, [64, 1, 1], 1024),
+        UnifiedPipelineMeta::compute(pass2_key, [64, 1, 1], 1024),
+        UnifiedPipelineMeta::compute(wave_key, [64, 1, 1], 1024).with_wave_groups([4, 1, 1]),
+    ];
+
+    let summary = validate_unified_plan(
+        cmd.commands(),
+        base,
+        alloc.capacity(),
+        &pipelines,
+        UnifiedExecConfig::DEFAULT,
+    )
+    .expect("valid multi-pass unified plan must pass sans-IO validation");
+    assert_eq!(
+        summary,
+        UnifiedPlanSummary {
+            dispatches: 2,
+            waves: 1,
+            barriers: 1,
+            timeline_signals: 1,
+            timeline_waits: 1,
+            max_timeline_token: 7,
+            unique_timeline_counters: 1,
+            encoders_needed: 2,
+        }
+    );
+}
+
+#[test]
+fn abi_driver_refuses_invalid_and_unsupported_commands() {
+    let base = GpuAddr::new(0x0004_0000_0000);
+    let counter_addr = GpuAddr::new(0x0005_0000_0000);
+    let mut frame_bytes = [0u8; 128];
+    let mut alloc = GpuFrameAlloc::new(&mut frame_bytes, base);
+    let root = alloc.alloc(&42u32).expect("alloc root");
+    let k1 = PipelineKey::for_compute(0xAA01);
+    let k_unknown = PipelineKey::for_compute(0xDEAD);
+    let pipes = [UnifiedPipelineMeta::compute(k1, [64, 1, 1], 256)];
+
+    // 1. Empty command stream refused.
+    assert!(matches!(
+        validate_unified_plan(&[], base, 128, &pipes, UnifiedExecConfig::DEFAULT),
+        Err(SiliconError::InvalidArgument(_))
+    ));
+
+    // 2. Duplicate PipelineKey refused.
+    let dup_pipes = [pipes[0], pipes[0]];
+    let mut cmd_ok: UnifiedCmdBuf<'_, 4> = UnifiedCmdBuf::for_frame(&alloc);
+    cmd_ok.dispatch(k1, root, [1, 1, 1]).expect("record");
+    assert!(matches!(
+        validate_unified_plan(cmd_ok.commands(), base, 128, &dup_pipes, UnifiedExecConfig::DEFAULT),
+        Err(SiliconError::InvalidArgument(_))
+    ));
+
+    // 3. Unknown PipelineKey refused.
+    let mut cmd_unk: UnifiedCmdBuf<'_, 4> = UnifiedCmdBuf::for_frame(&alloc);
+    cmd_unk.dispatch(k_unknown, root, [1, 1, 1]).expect("record");
+    assert!(matches!(
+        validate_unified_plan(cmd_unk.commands(), base, 128, &pipes, UnifiedExecConfig::DEFAULT),
+        Err(SiliconError::InvalidArgument(_))
+    ));
+
+    // 4. threads_per_tg > max_threads_per_tg refused.
+    let bad_tg_pipes = [UnifiedPipelineMeta::compute(k1, [512, 1, 1], 256)];
+    assert!(matches!(
+        validate_unified_plan(
+            cmd_ok.commands(),
+            base,
+            128,
+            &bad_tg_pipes,
+            UnifiedExecConfig::DEFAULT,
+        ),
+        Err(SiliconError::InvalidArgument(_))
+    ));
+
+    // 5. Wave budget enforcement: record-time budget 0 AND runner-time max_spawn_waves = 0 / exceeded.
+    let mut cmd_wave: UnifiedCmdBuf<'_, 4> = UnifiedCmdBuf::for_frame(&alloc);
+    assert_eq!(cmd_wave.spawn_wave(k1, root, 0), Err(CmdError::WaveBudgetExhausted));
+    cmd_wave.spawn_wave(k1, root, 2).expect("wave 1");
+    cmd_wave.spawn_wave(k1, root, 1).expect("wave 2");
+    assert!(matches!(
+        validate_unified_plan(
+            cmd_wave.commands(),
+            base,
+            128,
+            &pipes,
+            UnifiedExecConfig { max_spawn_waves: 0 },
+        ),
+        Err(SiliconError::InvalidArgument(_))
+    ));
+    assert!(matches!(
+        validate_unified_plan(
+            cmd_wave.commands(),
+            base,
+            128,
+            &pipes,
+            UnifiedExecConfig { max_spawn_waves: 1 },
+        ),
+        Err(SiliconError::InvalidArgument(_))
+    ));
+    assert!(
+        validate_unified_plan(
+            cmd_wave.commands(),
+            base,
+            128,
+            &pipes,
+            UnifiedExecConfig { max_spawn_waves: 2 },
+        )
+        .is_ok()
+    );
+
+    // 6. Un-signaled WaitBefore refused (prevents GPU deadlock) and non-monotonic SignalAfter refused.
+    let wait_only = [UnifiedCmd::WaitBefore(TimelineSignal::wait_before(
+        StageFlags::COMPUTE,
+        counter_addr,
+        5,
+    ))];
+    assert!(matches!(
+        validate_unified_plan(&wait_only, base, 128, &pipes, UnifiedExecConfig::DEFAULT),
+        Err(SiliconError::InvalidArgument(_))
+    ));
+    let regressed_signal = [
+        UnifiedCmd::SignalAfter(TimelineSignal::signal_after(StageFlags::COMPUTE, counter_addr, 5)),
+        UnifiedCmd::SignalAfter(TimelineSignal::signal_after(StageFlags::COMPUTE, counter_addr, 4)),
+    ];
+    assert!(matches!(
+        validate_unified_plan(&regressed_signal, base, 128, &pipes, UnifiedExecConfig::DEFAULT),
+        Err(SiliconError::InvalidArgument(_))
+    ));
+
+    // 7. Raster-only commands refused loudly (Rule 3: zero silent fallbacks).
+    let unsupported: [UnifiedCmd; 5] = [
+        UnifiedCmd::DrawIndirect {
+            pipeline_id: k1,
+            root: root.addr(),
+            indirect_addr: GpuAddr::new(0x0006_0000_0000),
+        },
+        UnifiedCmd::KickMeshlets {
+            pipeline_id: k1,
+            root: root.addr(),
+            meshlet_count: 8,
+            max_prims: 126,
+        },
+        UnifiedCmd::SetDynamicState(DynamicDrawState::default()),
+        UnifiedCmd::SetDepthStencil(DepthStencilState::REVERSE_Z),
+        UnifiedCmd::SetBlendState(BlendState::OPAQUE),
+    ];
+    for cmd in unsupported {
+        assert!(
+            matches!(
+                validate_unified_plan(&[cmd], base, 128, &pipes, UnifiedExecConfig::DEFAULT),
+                Err(SiliconError::InvalidArgument(_))
+            ),
+            "raster command {cmd:?} must be refused loudly"
+        );
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn live_unified_cmd_buf_two_pass_and_spawn_wave_on_metal() {
+    let Ok(metal) = MetalDevice::system_default() else {
+        // Under macOS Seatbelt sandboxing, Metal device discovery is blocked; sans-IO coverage
+        // above runs unconditionally and live execution runs on Apple Silicon hardware.
+        return;
+    };
+
+    const MSL_SRC: &str = r#"
+#include <metal_stdlib>
+using namespace metal;
+
+struct TwoPassRoot {
+    const device float* in_ptr;
+    device float* mid_ptr;
+    device float* out_ptr;
+    float scale;
+    uint len;
+};
+
+kernel void pass1_scale(
+    constant TwoPassRoot& root [[buffer(0)]],
+    uint gid [[thread_position_in_grid]])
+{
+    if (gid >= root.len) {
+        return;
+    }
+    root.mid_ptr[gid] = root.in_ptr[gid] * root.scale + 1.5f;
+}
+
+kernel void pass2_square_add(
+    constant TwoPassRoot& root [[buffer(0)]],
+    uint gid [[thread_position_in_grid]])
+{
+    if (gid >= root.len) {
+        return;
+    }
+    float v = root.mid_ptr[gid];
+    root.out_ptr[gid] = v * v + 0.25f;
+}
+
+kernel void pass3_wave_bias(
+    constant TwoPassRoot& root [[buffer(0)]],
+    uint gid [[thread_position_in_grid]])
+{
+    if (gid >= root.len) {
+        return;
+    }
+    root.out_ptr[gid] = root.out_ptr[gid] + 10.0f;
+}
+"#;
+
+    let pass1_kernel = metal
+        .compile_msl_with_version(MSL_SRC, "pass1_scale", MetalLanguageVersion::V3_2)
+        .expect("compile Metal 3.2 pass1_scale");
+    let pass2_kernel = metal
+        .compile_msl_with_version(MSL_SRC, "pass2_square_add", MetalLanguageVersion::V3_2)
+        .expect("compile Metal 3.2 pass2_square_add");
+    let pass3_kernel = metal
+        .compile_msl_with_version(MSL_SRC, "pass3_wave_bias", MetalLanguageVersion::V3_2)
+        .expect("compile Metal 3.2 pass3_wave_bias");
+
+    const LEN: usize = 256;
+    let mut init_in = [0.0f32; LEN];
+    for (i, slot) in init_in.iter_mut().enumerate() {
+        // Exact binary IEEE-754 quarter-steps so all intermediate results are exact (bit-exact across FMA).
+        *slot = (i as f32) * 0.25;
+    }
+
+    let in_buf = metal.new_typed_buffer_from_slice(&init_in).expect("allocate in_buf");
+    let mid_buf = metal.new_typed_buffer::<f32>(LEN).expect("allocate mid_buf");
+    let out_buf = metal.new_typed_buffer::<f32>(LEN).expect("allocate out_buf");
+    let timeline_buf = metal.new_typed_buffer::<u64>(1).expect("allocate timeline_buf");
+
+    // Verify real 64-bit Apple Silicon GPU virtual addresses from `-[MTLBuffer gpuAddress]`.
+    assert_ne!(in_buf.gpu_address(), 0, "in_buf must have live 64-bit GPU VA");
+    assert_ne!(mid_buf.gpu_address(), 0, "mid_buf must have live 64-bit GPU VA");
+    assert_ne!(out_buf.gpu_address(), 0, "out_buf must have live 64-bit GPU VA");
+    assert_ne!(timeline_buf.gpu_address(), 0, "timeline_buf must have live 64-bit GPU VA");
+
+    let mut frame_buf = MetalFrameBuffer::new(&metal, 4096).expect("allocate MetalFrameBuffer");
+    assert_ne!(frame_buf.gpu_address(), 0, "MetalFrameBuffer must have live 64-bit GPU VA");
+    assert_eq!(frame_buf.capacity(), 4096);
+
+    let pass1_key = PipelineKey::for_compute(0xA110_0001);
+    let pass2_key = PipelineKey::for_compute(0xA110_0002);
+    let pass3_key = PipelineKey::for_compute(0xA110_0003);
+
+    let root_payload = TwoPassRoot {
+        in_ptr: in_buf.gpu_address(),
+        mid_ptr: mid_buf.gpu_address(),
+        out_ptr: out_buf.gpu_address(),
+        scale: 2.0,
+        len: LEN as u32,
+    };
+
+    let pipelines = [
+        UnifiedPipeline::compute(pass1_key, &pass1_kernel, [64, 1, 1]),
+        UnifiedPipeline::compute(pass2_key, &pass2_kernel, [64, 1, 1]),
+        UnifiedPipeline::compute(pass3_key, &pass3_kernel, [64, 1, 1]).with_wave_groups([4, 1, 1]),
+    ];
+    let resident = [in_buf.raw_buffer_ref(), mid_buf.raw_buffer_ref(), out_buf.raw_buffer_ref()];
+
+    let mut scope = frame_buf.begin_frame();
+    let (off1, root1) = scope.alloc_with_offset(&root_payload).expect("alloc root1");
+    let (off2, root2) = scope.alloc_with_offset(&root_payload).expect("alloc root2");
+    let (off3, root3) = scope.alloc_with_offset(&root_payload).expect("alloc root3");
+    assert_eq!(off1, 0);
+    assert_eq!(off2, 32);
+    assert_eq!(off3, 64);
+    assert!(root1.addr().is_aligned(16));
+    assert!(root2.addr().is_aligned(16));
+    assert!(root3.addr().is_aligned(16));
+    assert_eq!(scope.used(), 96);
+
+    let mut cmd: UnifiedCmdBuf<'_, 16> = scope.cmd_buf();
+    // Pass 1: reads in_ptr, writes mid_ptr via single 64-bit RootPtr at [[buffer(0)]].
+    cmd.dispatch(pass1_key, root1, [4, 1, 1]).expect("dispatch pass1");
+    cmd.hazards_mut().record_write(StageFlags::COMPUTE, StageWriteKind::ComputeBuffer);
+
+    // HazardTracker infers minimal BarrierCmd -> live `memoryBarrierWithScope:` inside the same encoder.
+    let barrier = cmd
+        .auto_barrier(StageFlags::COMPUTE, StageReadKind::ComputeBuffer)
+        .expect("auto_barrier between pass1 and pass2");
+    assert_eq!(
+        barrier,
+        Some(BarrierCmd::new(StageFlags::COMPUTE, StageFlags::COMPUTE, HazardFlags::NONE))
+    );
+
+    // Pass 2: reads mid_ptr, writes out_ptr (using non-zero frame buffer offset 32).
+    cmd.dispatch(pass2_key, root2, [4, 1, 1]).expect("dispatch pass2");
+
+    // Hardware MTLSharedEvent timeline split-barrier inside the SAME MTLCommandBuffer.
+    cmd.signal_after(StageFlags::COMPUTE, timeline_buf.gpu_addr(), 42).expect("signal_after");
+    cmd.wait_before(StageFlags::COMPUTE, timeline_buf.gpu_addr(), 42).expect("wait_before");
+
+    // Pass 3: bounded SpawnWave post-pass adding +10.0 to out_ptr (using frame buffer offset 64).
+    let remaining_budget = cmd.spawn_wave(pass3_key, root3, 2).expect("spawn_wave pass3");
+    assert_eq!(remaining_budget, 1);
+
+    // Zero wave budget must refuse loudly even against live Metal pipelines.
+    let zero_wave_runner =
+        MetalUnifiedRunner::with_config(&metal, UnifiedExecConfig { max_spawn_waves: 0 });
+    assert!(matches!(
+        zero_wave_runner.execute(&cmd, &scope, &pipelines, &resident),
+        Err(SiliconError::InvalidArgument(_))
+    ));
+
+    // Execute the full UnifiedCmdBuf in ONE Apple Silicon Metal command buffer!
+    let stats = metal
+        .execute_unified_cmds(&cmd, &scope, &pipelines, &resident)
+        .expect("live UnifiedCmdBuf execution on Apple Silicon Metal must succeed");
+
+    assert_eq!(stats.dispatches_encoded, 2);
+    assert_eq!(stats.waves_spawned, 1);
+    assert_eq!(stats.barriers_encoded, 1);
+    assert_eq!(stats.timeline_signals, 1);
+    assert_eq!(stats.timeline_waits, 1);
+    assert_eq!(
+        stats.last_signaled_token, 42,
+        "live MTLSharedEvent::signaledValue must confirm hardware timeline token 42"
+    );
+    assert_eq!(stats.encoders_opened, 2);
+
+    // Bit-exact verification across all 256 elements for both intermediate and final GPU outputs.
+    let mid_out = mid_buf.as_slice();
+    let final_out = out_buf.as_slice();
+    for i in 0..LEN {
+        let x = init_in[i];
+        let expected_mid = x * 2.0 + 1.5;
+        let expected_out = expected_mid * expected_mid + 0.25 + 10.0;
+        assert_eq!(
+            mid_out[i].to_bits(),
+            expected_mid.to_bits(),
+            "Pass 1 mid_buf[{i}] mismatch: got {}, expected {expected_mid}",
+            mid_out[i]
+        );
+        assert_eq!(
+            final_out[i].to_bits(),
+            expected_out.to_bits(),
+            "Pass 2+3 out_buf[{i}] mismatch: got {}, expected {expected_out}",
+            final_out[i]
+        );
     }
 }

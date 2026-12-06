@@ -308,6 +308,16 @@ pub enum MonoidOp {
     Max = 3,
 }
 
+/// GPU execution-grid builtin coordinate identifier.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
+#[repr(u8)]
+pub enum GpuBuiltinKind {
+    GlobalId = 0,
+    LocalId = 1,
+    WorkgroupId = 2,
+    NumWorkgroups = 3,
+}
+
 /// Unary scalar operation.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum UnaryOp {
@@ -316,6 +326,11 @@ pub enum UnaryOp {
     Abs,
     Sqrt,
     Exp,
+    Sin,
+    Cos,
+    Floor,
+    Fract,
+    Rsqrt,
     Cast(ScalarTy),
 }
 
@@ -341,6 +356,8 @@ pub enum BinaryOp {
     Le = 15,
     Gt = 16,
     Ge = 17,
+    Pow = 18,
+    Atan2 = 19,
 }
 
 impl BinaryOp {
@@ -430,6 +447,8 @@ pub enum NodeKind {
     SoaField { base: ValId, field_index: u16, idx: ValId, state: ValId },
     /// GPU global invocation ID along axis `0 = x`, `1 = y`, `2 = z` (`Uniformity::ThreadVarying`).
     GpuThreadId { axis: u8 },
+    /// GPU execution-grid builtin coordinate along axis `0 = x`, `1 = y`, `2 = z`.
+    GpuBuiltin { kind: GpuBuiltinKind, axis: u8 },
     /// Workgroup execution & memory barrier (`state -> state`; requires `Uniform` control context).
     Barrier { state: ValId },
     /// Structured Gamma conditional (`If`): runs `then_region` or `else_region` on `inputs`.

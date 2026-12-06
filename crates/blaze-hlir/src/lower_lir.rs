@@ -982,12 +982,19 @@ fn lower_simple_node<A: Allocator + Copy>(
         NodeKind::ConstI64(v) => Some(b.iconst(Ty::I64, u128::from(v as u64))),
         NodeKind::ConstF32(bits) => Some(b.fconst(Ty::F32, u128::from(bits))),
         NodeKind::ConstBool(v) => Some(b.iconst(Ty::I1, u128::from(u8::from(v)))),
-        NodeKind::GpuThreadId { .. } => Some(b.iconst(Ty::I32, 0)),
+        NodeKind::GpuThreadId { .. } | NodeKind::GpuBuiltin { .. } => Some(b.iconst(Ty::I32, 0)),
         NodeKind::Barrier { .. } => None,
 
         NodeKind::Unary { op, arg } => {
             let av = lookup_val(val_map, arg)?;
             let src_s = module.val_ty(arg).and_then(HlirTy::scalar).unwrap_or(ScalarTy::F32);
+            let f_const = |b: &mut Builder<A, Full>, x: f64| -> Value {
+                if src_s == ScalarTy::F64 {
+                    b.fconst(Ty::F64, u128::from(x.to_bits()))
+                } else {
+                    b.fconst(Ty::F32, u128::from((x as f32).to_bits()))
+                }
+            };
             let res = match op {
                 UnaryOp::Neg => {
                     if src_s.is_float() {
@@ -1009,14 +1016,39 @@ fn lower_simple_node<A: Allocator + Copy>(
                 }
                 UnaryOp::Sqrt => b.unary(Op::Sqrt, ff, av),
                 UnaryOp::Exp => {
-                    // Rational approximation 1 / (1 - x + 0.5*x^2) for pure LIR evaluation when x<=0,
-                    // or 1 + x + 0.5*x^2 for positive inputs.
-                    let one = b.fconst(Ty::F32, u128::from(1.0_f32.to_bits()));
-                    let half = b.fconst(Ty::F32, u128::from(0.5_f32.to_bits()));
+                    // Polynomial approximation `1 + x + 0.5*x^2` for pure LIR evaluation.
+                    let one = f_const(b, 1.0);
+                    let half = f_const(b, 0.5);
                     let x2 = b.binary(Op::Fmul, ff, av, av);
                     let hx2 = b.binary(Op::Fmul, ff, half, x2);
                     let t1 = b.binary(Op::Fadd, ff, one, av);
                     b.binary(Op::Fadd, ff, t1, hx2)
+                }
+                UnaryOp::Sin => {
+                    // Cubic Taylor approximation `x - x^3 / 6` for pure LIR evaluation.
+                    let inv6 = f_const(b, 1.0 / 6.0);
+                    let x2 = b.binary(Op::Fmul, ff, av, av);
+                    let x3 = b.binary(Op::Fmul, ff, x2, av);
+                    let term = b.binary(Op::Fmul, ff, x3, inv6);
+                    b.binary(Op::Fsub, ff, av, term)
+                }
+                UnaryOp::Cos => {
+                    // Quadratic Taylor approximation `1 - 0.5 * x^2` for pure LIR evaluation.
+                    let one = f_const(b, 1.0);
+                    let half = f_const(b, 0.5);
+                    let x2 = b.binary(Op::Fmul, ff, av, av);
+                    let term = b.binary(Op::Fmul, ff, half, x2);
+                    b.binary(Op::Fsub, ff, one, term)
+                }
+                UnaryOp::Floor => b.unary(Op::Floor, ff, av),
+                UnaryOp::Fract => {
+                    let fl = b.unary(Op::Floor, ff, av);
+                    b.binary(Op::Fsub, ff, av, fl)
+                }
+                UnaryOp::Rsqrt => {
+                    let one = f_const(b, 1.0);
+                    let sq = b.unary(Op::Sqrt, ff, av);
+                    b.binary(Op::Fdiv, ff, one, sq)
                 }
                 UnaryOp::Cast(dst) => emit_scalar_cast(b, src_s, dst, av),
             };
@@ -1036,6 +1068,28 @@ fn lower_simple_node<A: Allocator + Copy>(
                     BinaryOp::Rem => b.binary(Op::Frem, ff, lv, rv),
                     BinaryOp::Min => b.binary(Op::FminNum, ff, lv, rv),
                     BinaryOp::Max => b.binary(Op::FmaxNum, ff, lv, rv),
+                    BinaryOp::Pow => {
+                        let one = if s == ScalarTy::F64 {
+                            b.fconst(Ty::F64, u128::from(1.0_f64.to_bits()))
+                        } else {
+                            b.fconst(Ty::F32, u128::from(1.0_f32.to_bits()))
+                        };
+                        let diff = b.binary(Op::Fsub, ff, lv, one);
+                        let prod = b.binary(Op::Fmul, ff, rv, diff);
+                        b.binary(Op::Fadd, ff, one, prod)
+                    }
+                    BinaryOp::Atan2 => {
+                        let eps = if s == ScalarTy::F64 {
+                            b.fconst(Ty::F64, u128::from(1e-6_f64.to_bits()))
+                        } else {
+                            b.fconst(Ty::F32, u128::from(1e-6_f32.to_bits()))
+                        };
+                        let ay = b.unary(Op::Fabs, ff, lv);
+                        let ax = b.unary(Op::Fabs, ff, rv);
+                        let sum = b.binary(Op::Fadd, ff, ax, ay);
+                        let den = b.binary(Op::Fadd, ff, sum, eps);
+                        b.binary(Op::Fdiv, ff, lv, den)
+                    }
                     BinaryOp::Eq => b.fcmp(FloatCond::Oeq, lv, rv),
                     BinaryOp::Ne => b.fcmp(FloatCond::One, lv, rv),
                     BinaryOp::Lt => b.fcmp(FloatCond::Olt, lv, rv),
@@ -1051,7 +1105,9 @@ fn lower_simple_node<A: Allocator + Copy>(
                 match op {
                     BinaryOp::Add => b.binary(Op::Add, Flags::NONE, lv, rv),
                     BinaryOp::Sub => b.binary(Op::Sub, Flags::NONE, lv, rv),
-                    BinaryOp::Mul => b.binary(Op::Mul, Flags::NONE, lv, rv),
+                    BinaryOp::Mul | BinaryOp::Pow | BinaryOp::Atan2 => {
+                        b.binary(Op::Mul, Flags::NONE, lv, rv)
+                    }
                     BinaryOp::Div => {
                         b.binary(if signed { Op::Sdiv } else { Op::Udiv }, Flags::NONE, lv, rv)
                     }

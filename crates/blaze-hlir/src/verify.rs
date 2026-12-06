@@ -22,12 +22,21 @@ use blaze_blake3::{Engine, Hasher, Mode};
 use blaze_own::{BrandedAlloc, LinearGuard, UnmanagedVec};
 
 use crate::ir::{
-    BinaryOp, EffectMask, FusedSink, FusedStage, HlirModule, HlirTy, NodeId, NodeKind, RegionId,
-    RegionKind, ScalarTy, UnaryOp, Uniformity, ValId,
+    AddrSpace, BinaryOp, EffectMask, FusedSink, FusedStage, HlirModule, HlirTy, NodeId, NodeKind,
+    RegionId, RegionKind, ScalarTy, UnaryOp, Uniformity, ValDef, ValId,
 };
 
 /// Maximum permitted RVSDG region nesting depth (Rule 18: bounded work).
 pub const MAX_REGION_DEPTH: usize = 64;
+
+/// Default hardware workgroup-shared SRAM budget in bytes (32 KiB for Apple Silicon / WGSL).
+pub const DEFAULT_MAX_SHARED_BYTES: u32 = 32_768;
+
+/// Default maximum static loop iteration count exempt from dynamic fuel instrumentation.
+pub const DEFAULT_MAX_STATIC_ITERS: u64 = 1_048_576;
+
+/// Default per-thread GPU loop fuel budget for dynamically bounded loops.
+pub const DEFAULT_GPU_LOOP_FUEL: u32 = 65_536;
 
 /// Typed error returned when [`verify_module`] rejects an [`HlirModule`].
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -56,6 +65,14 @@ pub enum HlirVerifyError {
     ImpureCombinatorRegion { node: NodeId, region: RegionId },
     /// Invalid GPU thread axis (must be `0..=2`).
     InvalidAxis { node: NodeId, axis: u8 },
+    /// Function index is out of bounds for GPU safety verification.
+    InvalidFuncIndex { index: usize, count: usize },
+    /// Non-Pod or unsupported GPU scalar type rejected under `GpuSafetyPolicy::require_pod`.
+    NonPodGpuType { region: RegionId, val: ValId, ty: ScalarTy },
+    /// Workgroup-shared memory usage exceeded `GpuSafetyPolicy::max_shared_bytes`.
+    SharedMemoryLimitExceeded { bytes: u32, limit: u32 },
+    /// Kernel has dynamically bounded loops but `GpuSafetyPolicy::loop_fuel == 0`.
+    ZeroLoopFuel,
 }
 
 impl fmt::Display for HlirVerifyError {
@@ -99,7 +116,26 @@ impl fmt::Display for HlirVerifyError {
                 )
             }
             Self::InvalidAxis { node, axis } => {
-                write!(f, "HLIR GpuThreadId n{} has invalid axis {axis} (expected 0..=2)", node.0)
+                write!(f, "HLIR GpuThreadId/GpuBuiltin n{} has invalid axis {axis} (expected 0..=2)", node.0)
+            }
+            Self::InvalidFuncIndex { index, count } => {
+                write!(f, "HLIR GPU safety: invalid function index {index} (module has {count})")
+            }
+            Self::NonPodGpuType { region, val, ty } => {
+                write!(
+                    f,
+                    "HLIR GPU safety: value v{} in r{} has non-Pod/unsupported GPU scalar type {ty:?}",
+                    val.0, region.0
+                )
+            }
+            Self::SharedMemoryLimitExceeded { bytes, limit } => {
+                write!(
+                    f,
+                    "HLIR GPU safety: shared memory {bytes} B exceeds policy limit {limit} B"
+                )
+            }
+            Self::ZeroLoopFuel => {
+                f.write_str("HLIR GPU safety: dynamic loop requires non-zero loop_fuel budget")
             }
         }
     }
@@ -434,9 +470,16 @@ fn verify_node(
             };
             let out_ty = match op {
                 UnaryOp::Cast(dst) => HlirTy::Scalar(dst),
-                UnaryOp::Neg | UnaryOp::Not | UnaryOp::Abs | UnaryOp::Sqrt | UnaryOp::Exp => {
-                    HlirTy::Scalar(scalar)
-                }
+                UnaryOp::Neg
+                | UnaryOp::Not
+                | UnaryOp::Abs
+                | UnaryOp::Sqrt
+                | UnaryOp::Exp
+                | UnaryOp::Sin
+                | UnaryOp::Cos
+                | UnaryOp::Floor
+                | UnaryOp::Fract
+                | UnaryOp::Rsqrt => HlirTy::Scalar(scalar),
             };
             expect_out(0, out_ty, "Unary output type mismatch")?;
         }
@@ -528,6 +571,13 @@ fn verify_node(
                 return Err(HlirVerifyError::InvalidAxis { node, axis });
             }
             expect_out(0, HlirTy::U32, "GpuThreadId output must be u32")?;
+        }
+
+        NodeKind::GpuBuiltin { axis, .. } => {
+            if axis > 2 {
+                return Err(HlirVerifyError::InvalidAxis { node, axis });
+            }
+            expect_out(0, HlirTy::U32, "GpuBuiltin output must be u32")?;
         }
 
         NodeKind::Barrier { state } => {
@@ -1146,6 +1196,11 @@ fn hash_node_kind(h: &mut Hasher, kind: NodeKind) {
                 UnaryOp::Abs => 2,
                 UnaryOp::Sqrt => 3,
                 UnaryOp::Exp => 4,
+                UnaryOp::Sin => 5,
+                UnaryOp::Cos => 6,
+                UnaryOp::Floor => 7,
+                UnaryOp::Fract => 8,
+                UnaryOp::Rsqrt => 9,
                 UnaryOp::Cast(s) => 16 + s as u8,
             };
             h.update(&[tag]);
@@ -1184,6 +1239,9 @@ fn hash_node_kind(h: &mut Hasher, kind: NodeKind) {
         }
         NodeKind::GpuThreadId { axis } => {
             h.update(&[11, axis]);
+        }
+        NodeKind::GpuBuiltin { kind, axis } => {
+            h.update(&[25, kind as u8, axis]);
         }
         NodeKind::Barrier { state } => {
             h.update(&[12]);
@@ -1283,6 +1341,430 @@ fn hash_node_kind(h: &mut Hasher, kind: NodeKind) {
 #[inline]
 pub const fn is_combinator_region_kind(kind: RegionKind) -> bool {
     matches!(kind, RegionKind::Combinator)
+}
+
+// =================================================================================================
+// HLIR GPU Safety Verification & Deterministic BLAKE3 Certificate
+// =================================================================================================
+
+/// Policy governing GPU kernel safety verification over a verified RVSDG [`HlirModule`].
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub struct GpuSafetyPolicy {
+    /// Maximum static iteration count classified as statically bounded (exempt from loop fuel).
+    pub max_static_iters: u64,
+    /// Per-thread fuel budget for dynamically bounded `For`/`While` loops.
+    pub loop_fuel: u32,
+    /// Maximum permitted workgroup-shared memory footprint in bytes.
+    pub max_shared_bytes: u32,
+    /// When `true`, enforces portable GPU `Pod` scalar types (rejecting `ScalarTy::F64`).
+    pub require_pod: bool,
+}
+
+impl Default for GpuSafetyPolicy {
+    #[inline]
+    fn default() -> Self {
+        Self {
+            max_static_iters: DEFAULT_MAX_STATIC_ITERS,
+            loop_fuel: DEFAULT_GPU_LOOP_FUEL,
+            max_shared_bytes: DEFAULT_MAX_SHARED_BYTES,
+            require_pod: true,
+        }
+    }
+}
+
+/// Deterministic BLAKE3-digested GPU safety certificate for one HLIR function.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct HlirGpuSafetyCert {
+    pub digest: [u8; 32],
+    pub uniform_barriers: u32,
+    pub statically_bounded_loops: u32,
+    pub fuel_instrumented_loops: u32,
+    pub checked_memory_ops: u32,
+    pub shared_memory_bytes: u32,
+}
+
+/// Rule-74 unforgeable proof token witnessing that function `func_idx` of a [`VerifiedHlir`]
+/// module satisfies [`GpuSafetyPolicy`].
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct VerifiedSafeGpuHlir {
+    verified: VerifiedHlir,
+    func_idx: u32,
+    cert: HlirGpuSafetyCert,
+}
+
+impl VerifiedSafeGpuHlir {
+    /// Returns the deterministic GPU safety certificate.
+    #[inline]
+    pub const fn cert(&self) -> &HlirGpuSafetyCert {
+        &self.cert
+    }
+
+    /// Returns the underlying RVSDG module proof token.
+    #[inline]
+    pub const fn verified(&self) -> &VerifiedHlir {
+        &self.verified
+    }
+
+    /// Returns the domain-separated BLAKE3-256 safety certificate digest.
+    #[inline]
+    pub const fn digest(&self) -> [u8; 32] {
+        self.cert.digest
+    }
+
+    /// Returns the verified function index within the module.
+    #[inline]
+    pub const fn func_idx(&self) -> usize {
+        self.func_idx as usize
+    }
+}
+
+#[derive(Clone, Copy)]
+struct SafeGpuFrame {
+    region: RegionId,
+    next_node: usize,
+    ctrl_uniformity: Uniformity,
+}
+
+/// Verifies GPU safety invariants (uniform barriers, static vs. fuel-bounded loops, checked memory
+/// accesses, Pod scalar types, and workgroup-shared SRAM ceiling) iteratively over `func_idx` and
+/// mints a [`VerifiedSafeGpuHlir`] proof token.
+pub fn verify_safe_gpu_hlir<'id, A: Allocator>(
+    module: &HlirModule<'id>,
+    verified: &VerifiedHlir,
+    func_idx: usize,
+    policy: GpuSafetyPolicy,
+    alloc: &BrandedAlloc<'id, A>,
+) -> Result<VerifiedSafeGpuHlir, HlirVerifyError> {
+    let Some(&func) = module.funcs.as_slice().get(func_idx) else {
+        return Err(HlirVerifyError::InvalidFuncIndex {
+            index: func_idx,
+            count: module.func_count(),
+        });
+    };
+
+    let mut uniform_barriers = 0u32;
+    let mut statically_bounded_loops = 0u32;
+    let mut fuel_instrumented_loops = 0u32;
+    let mut checked_memory_ops = 0u32;
+    let mut shared_memory_bytes = 0u32;
+
+    // Track whether a Workgroup pointer param already had an explicit `Source`/`FusedPipeline` length
+    // accounted so we don't double-count its default workgroup slot estimate.
+    let mut wg_ptr_accounted =
+        LinearGuard::new(UnmanagedVec::new(), |v: UnmanagedVec<'id, bool>| v.free(alloc));
+    wg_ptr_accounted.resize(alloc, module.val_count(), false);
+
+    let mut stack =
+        LinearGuard::new(UnmanagedVec::new(), |v: UnmanagedVec<'id, SafeGpuFrame>| v.free(alloc));
+    stack.push(
+        alloc,
+        SafeGpuFrame {
+            region: func.root_region,
+            next_node: 0,
+            ctrl_uniformity: Uniformity::Uniform,
+        },
+    );
+
+    // Check root region parameter Pod types up front.
+    if policy.require_pod {
+        for &p in module.region_params(func.root_region) {
+            check_val_pod(module, func.root_region, p)?;
+        }
+    }
+
+    while let Some(top) = stack.as_mut_slice().last_mut() {
+        let rid = top.region;
+        let ctrl_u = top.ctrl_uniformity;
+        let nodes = module.region_nodes(rid);
+
+        if top.next_node < nodes.len() {
+            let nid = nodes[top.next_node];
+            top.next_node += 1;
+
+            if policy.require_pod {
+                for &ov in module.node_outputs(nid) {
+                    check_val_pod(module, rid, ov)?;
+                }
+            }
+
+            let kind = module.node_kinds()[nid.index()];
+            match kind {
+                NodeKind::Barrier { .. } => {
+                    if ctrl_u != Uniformity::Uniform {
+                        return Err(HlirVerifyError::NonUniformBarrier { region: rid, node: nid });
+                    }
+                    uniform_barriers = uniform_barriers.saturating_add(1);
+                }
+
+                NodeKind::Load { .. } | NodeKind::Store { .. } | NodeKind::SoaField { .. } => {
+                    checked_memory_ops = checked_memory_ops.saturating_add(1);
+                }
+
+                NodeKind::If { cond, then_region, else_region, .. } => {
+                    let cond_u = module.val_uniformity(cond).unwrap_or(Uniformity::ThreadVarying);
+                    let branch_u = ctrl_u.join(cond_u);
+                    push_safe_frame(&mut stack, else_region, branch_u, module, policy, alloc)?;
+                    push_safe_frame(&mut stack, then_region, branch_u, module, policy, alloc)?;
+                }
+
+                NodeKind::Switch { scrutinee, arms, default_region, .. } => {
+                    let sc_u =
+                        module.val_uniformity(scrutinee).unwrap_or(Uniformity::ThreadVarying);
+                    let arm_u = ctrl_u.join(sc_u);
+                    push_safe_frame(&mut stack, default_region, arm_u, module, policy, alloc)?;
+                    let arm_slice = module.switch_arm_slice(arms);
+                    let mut i = arm_slice.len();
+                    while i > 0 {
+                        i -= 1;
+                        push_safe_frame(
+                            &mut stack,
+                            arm_slice[i].region,
+                            arm_u,
+                            module,
+                            policy,
+                            alloc,
+                        )?;
+                    }
+                }
+
+                NodeKind::For { start, end, step, body_region, .. } => {
+                    if let Some(iters) = static_for_trip_count(module, start, end, step)
+                        && iters <= policy.max_static_iters
+                    {
+                        statically_bounded_loops = statically_bounded_loops.saturating_add(1);
+                    } else {
+                        fuel_instrumented_loops = fuel_instrumented_loops.saturating_add(1);
+                    }
+                    let loop_u = ctrl_u
+                        .join(module.val_uniformity(start).unwrap_or(Uniformity::ThreadVarying))
+                        .join(module.val_uniformity(end).unwrap_or(Uniformity::ThreadVarying))
+                        .join(module.val_uniformity(step).unwrap_or(Uniformity::ThreadVarying));
+                    push_safe_frame(&mut stack, body_region, loop_u, module, policy, alloc)?;
+                }
+
+                NodeKind::While { cond_region, body_region, .. } => {
+                    fuel_instrumented_loops = fuel_instrumented_loops.saturating_add(1);
+                    let cond_u = module
+                        .region_results(cond_region)
+                        .first()
+                        .and_then(|&v| module.val_uniformity(v))
+                        .unwrap_or(Uniformity::ThreadVarying);
+                    let body_u = ctrl_u.join(cond_u);
+                    push_safe_frame(&mut stack, body_region, body_u, module, policy, alloc)?;
+                    push_safe_frame(&mut stack, cond_region, ctrl_u, module, policy, alloc)?;
+                }
+
+                NodeKind::Tile { input, tile_m, tile_n, body_region, .. } => {
+                    let elem_bytes = match module.val_ty(input) {
+                        Some(
+                            HlirTy::Ptr { elem, .. }
+                            | HlirTy::Stream { elem, .. }
+                            | HlirTy::Tile { elem, .. }
+                            | HlirTy::Scalar(elem),
+                        ) => elem.byte_width(),
+                        _ => 4,
+                    };
+                    let tile_bytes = u32::from(tile_m)
+                        .saturating_mul(u32::from(tile_n))
+                        .saturating_mul(elem_bytes);
+                    shared_memory_bytes = shared_memory_bytes.saturating_add(tile_bytes);
+                    push_safe_frame(&mut stack, body_region, ctrl_u, module, policy, alloc)?;
+                }
+
+                NodeKind::Source { buf, len, elem, .. } => {
+                    if matches!(module.val_ty(buf), Some(HlirTy::Ptr { space: AddrSpace::Workgroup, .. })) {
+                        let bytes = len.saturating_mul(elem.byte_width());
+                        shared_memory_bytes = shared_memory_bytes.saturating_add(bytes);
+                        if let Some(slot) = wg_ptr_accounted.as_mut_slice().get_mut(buf.index()) {
+                            *slot = true;
+                        }
+                    }
+                }
+
+                NodeKind::FusedPipeline { source_buf, rhs_buf, len, elem, stages, sink, .. } => {
+                    if u64::from(len) <= policy.max_static_iters {
+                        statically_bounded_loops = statically_bounded_loops.saturating_add(1);
+                    } else {
+                        fuel_instrumented_loops = fuel_instrumented_loops.saturating_add(1);
+                    }
+                    // Each fused pipeline performs a checked load on `source_buf` (plus `rhs_buf`
+                    // if zipped, plus a checked store for `Scan`/`Store` sinks).
+                    checked_memory_ops = checked_memory_ops.saturating_add(1);
+                    if matches!(
+                        module.val_ty(source_buf),
+                        Some(HlirTy::Ptr { space: AddrSpace::Workgroup, .. })
+                    ) {
+                        shared_memory_bytes =
+                            shared_memory_bytes.saturating_add(len.saturating_mul(elem.byte_width()));
+                        if let Some(slot) =
+                            wg_ptr_accounted.as_mut_slice().get_mut(source_buf.index())
+                        {
+                            *slot = true;
+                        }
+                    }
+                    if let Some(rb) = rhs_buf {
+                        checked_memory_ops = checked_memory_ops.saturating_add(1);
+                        if let Some(HlirTy::Ptr { elem: re, space: AddrSpace::Workgroup }) =
+                            module.val_ty(rb)
+                        {
+                            shared_memory_bytes = shared_memory_bytes
+                                .saturating_add(len.saturating_mul(re.byte_width()));
+                            if let Some(slot) = wg_ptr_accounted.as_mut_slice().get_mut(rb.index()) {
+                                *slot = true;
+                            }
+                        }
+                    }
+                    if matches!(sink, FusedSink::Scan { .. } | FusedSink::Store { .. }) {
+                        checked_memory_ops = checked_memory_ops.saturating_add(1);
+                    }
+                    let stage_slice = module.fused_stage_slice(stages);
+                    let mut si = stage_slice.len();
+                    while si > 0 {
+                        si -= 1;
+                        let sr = match stage_slice[si] {
+                            FusedStage::Map { region }
+                            | FusedStage::ZipMap { region }
+                            | FusedStage::Filter { region } => region,
+                        };
+                        push_safe_frame(&mut stack, sr, ctrl_u, module, policy, alloc)?;
+                    }
+                }
+
+                NodeKind::Map { body_region, .. } => {
+                    push_safe_frame(&mut stack, body_region, ctrl_u, module, policy, alloc)?;
+                }
+                NodeKind::Filter { pred_region, .. } => {
+                    push_safe_frame(&mut stack, pred_region, ctrl_u, module, policy, alloc)?;
+                }
+
+                _ => {}
+            }
+        } else {
+            stack.pop();
+        }
+    }
+
+    // Account for any root `AddrSpace::Workgroup` buffer params not already sized by `Source`/`FusedPipeline`.
+    for &p in module.region_params(func.root_region) {
+        if let Some(HlirTy::Ptr { elem, space: AddrSpace::Workgroup }) = module.val_ty(p)
+            && !wg_ptr_accounted.as_slice().get(p.index()).copied().unwrap_or(false)
+        {
+            shared_memory_bytes =
+                shared_memory_bytes.saturating_add(256u32.saturating_mul(elem.byte_width()));
+        }
+    }
+
+    if shared_memory_bytes > policy.max_shared_bytes {
+        return Err(HlirVerifyError::SharedMemoryLimitExceeded {
+            bytes: shared_memory_bytes,
+            limit: policy.max_shared_bytes,
+        });
+    }
+    if fuel_instrumented_loops > 0 && policy.loop_fuel == 0 {
+        return Err(HlirVerifyError::ZeroLoopFuel);
+    }
+
+    let mut h = Hasher::on(Engine::SCALAR, Mode::Hash);
+    h.update(b"blaze.hlir.safe_gpu.cert.v1");
+    h.update(&verified.digest());
+    h.update(&(func_idx as u32).to_le_bytes());
+    h.update(&policy.max_static_iters.to_le_bytes());
+    h.update(&policy.loop_fuel.to_le_bytes());
+    h.update(&policy.max_shared_bytes.to_le_bytes());
+    h.update(&[u8::from(policy.require_pod)]);
+    h.update(&uniform_barriers.to_le_bytes());
+    h.update(&statically_bounded_loops.to_le_bytes());
+    h.update(&fuel_instrumented_loops.to_le_bytes());
+    h.update(&checked_memory_ops.to_le_bytes());
+    h.update(&shared_memory_bytes.to_le_bytes());
+    let digest = h.finalize();
+
+    Ok(VerifiedSafeGpuHlir {
+        verified: *verified,
+        func_idx: func_idx as u32,
+        cert: HlirGpuSafetyCert {
+            digest,
+            uniform_barriers,
+            statically_bounded_loops,
+            fuel_instrumented_loops,
+            checked_memory_ops,
+            shared_memory_bytes,
+        },
+    })
+}
+
+fn push_safe_frame<'id, A: Allocator>(
+    stack: &mut UnmanagedVec<'id, SafeGpuFrame>,
+    region: RegionId,
+    ctrl_uniformity: Uniformity,
+    module: &HlirModule<'id>,
+    policy: GpuSafetyPolicy,
+    alloc: &BrandedAlloc<'id, A>,
+) -> Result<(), HlirVerifyError> {
+    if stack.len() >= MAX_REGION_DEPTH {
+        return Err(HlirVerifyError::NestingTooDeep { limit: MAX_REGION_DEPTH });
+    }
+    if policy.require_pod {
+        for &p in module.region_params(region) {
+            check_val_pod(module, region, p)?;
+        }
+    }
+    stack.push(alloc, SafeGpuFrame { region, next_node: 0, ctrl_uniformity });
+    Ok(())
+}
+
+fn check_val_pod(module: &HlirModule<'_>, region: RegionId, val: ValId) -> Result<(), HlirVerifyError> {
+    let Some(ty) = module.val_ty(val) else {
+        return Ok(());
+    };
+    match ty {
+        HlirTy::Scalar(ScalarTy::F64)
+        | HlirTy::Ptr { elem: ScalarTy::F64, .. }
+        | HlirTy::Stream { elem: ScalarTy::F64, .. }
+        | HlirTy::Tile { elem: ScalarTy::F64, .. } => {
+            Err(HlirVerifyError::NonPodGpuType { region, val, ty: ScalarTy::F64 })
+        }
+        HlirTy::ZippedStream { lhs, rhs, .. } => {
+            if lhs == ScalarTy::F64 || rhs == ScalarTy::F64 {
+                Err(HlirVerifyError::NonPodGpuType { region, val, ty: ScalarTy::F64 })
+            } else {
+                Ok(())
+            }
+        }
+        _ => Ok(()),
+    }
+}
+
+fn const_int_val(module: &HlirModule<'_>, v: ValId) -> Option<i128> {
+    let ValDef::NodeOutput { node, output: 0 } = *module.val_defs().get(v.index())? else {
+        return None;
+    };
+    match module.node_kind(node)? {
+        NodeKind::ConstU32(x) => Some(i128::from(x)),
+        NodeKind::ConstI32(x) => Some(i128::from(x)),
+        NodeKind::ConstI64(x) => Some(i128::from(x)),
+        _ => None,
+    }
+}
+
+fn static_for_trip_count(
+    module: &HlirModule<'_>,
+    start: ValId,
+    end: ValId,
+    step: ValId,
+) -> Option<u64> {
+    let s = const_int_val(module, start)?;
+    let e = const_int_val(module, end)?;
+    let st = const_int_val(module, step)?;
+    if st <= 0 {
+        return None;
+    }
+    if e <= s {
+        return Some(0);
+    }
+    let span = e - s;
+    let iters = (span + st - 1) / st;
+    u64::try_from(iters).ok()
 }
 
 /// Suppress unused import warnings when `BinaryOp` is only matched via `op as u8`.

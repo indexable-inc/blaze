@@ -271,7 +271,11 @@ version = "0.0.0"
 dependencies = [
  "blaze-body",
  "blaze-flow-lower",
+ "blaze-hlir",
+ "blaze-lir",
+ "blaze-lower",
  "blaze-own",
+ "blaze-silicon",
  "blaze-typeck",
 ]
 
@@ -1100,10 +1104,8 @@ name = "blaze-gpu-emit"
 version = "0.0.0"
 dependencies = [
  "blaze-blake3",
- "blaze-fixed",
- "blaze-lir",
+ "blaze-hlir",
  "blaze-own",
- "blaze-sim",
 ]
 
 [[package]]
@@ -2210,7 +2212,7 @@ name = "blaze-tts"
 version = "0.0.0"
 dependencies = [
  "blaze-gpu-emit",
- "blaze-lir",
+ "blaze-hlir",
  "blaze-own",
  "blaze-std",
 ]

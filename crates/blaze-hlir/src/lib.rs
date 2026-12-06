@@ -30,6 +30,8 @@ pub mod fuse;
 pub mod ir;
 pub mod lower_gpu;
 pub mod lower_lir;
+pub mod lower_ptx;
+pub mod lower_spirv;
 pub mod verify;
 
 #[cfg(test)]
@@ -41,10 +43,19 @@ pub use cir_bridge::{
 };
 pub use fuse::{FuseError, FusionStats, fuse_module};
 pub use ir::{
-    AddrSpace, BinaryOp, EffectMask, FusedSink, FusedStage, HlirFunc, HlirModule, HlirTy,
-    MonoidOp, NodeId, NodeKind, NumericPolicy, RangeU32, RegionId, RegionKind, ScalarTy,
+    AddrSpace, BinaryOp, EffectMask, FusedSink, FusedStage, GpuBuiltinKind, HlirFunc, HlirModule,
+    HlirTy, MonoidOp, NodeId, NodeKind, NumericPolicy, RangeU32, RegionId, RegionKind, ScalarTy,
     SwitchArm, UnaryOp, Uniformity, ValDef, ValId,
 };
-pub use lower_gpu::{GpuEmitOpts, LowerGpuError, emit_msl, emit_wgsl};
+pub use lower_gpu::{GpuAbiMode, GpuEmitOpts, LowerGpuError, emit_msl, emit_wgsl};
 pub use lower_lir::{LowerLirError, lower_func_to_lir};
-pub use verify::{HlirVerifyError, VerifiedHlir, verify_module};
+pub use lower_ptx::{PtxEmitOpts, PtxTarget, emit_ptx};
+pub use lower_spirv::{
+    SPIRV_MAGIC, SPIRV_VERSION_1_6, SpirvModule, SpirvStats, SpirvValidationError, emit_spirv,
+    validate_spirv,
+};
+pub use verify::{
+    DEFAULT_GPU_LOOP_FUEL, DEFAULT_MAX_SHARED_BYTES, DEFAULT_MAX_STATIC_ITERS, GpuSafetyPolicy,
+    HlirGpuSafetyCert, HlirVerifyError, VerifiedHlir, VerifiedSafeGpuHlir, verify_module,
+    verify_safe_gpu_hlir,
+};
