@@ -6,8 +6,8 @@ import '../client/lib/hero/mount';
 import { DT, Sim, askedScenes } from '../client/lib/hero/behave';
 import { layWorld } from '../client/lib/hero/scene';
 import { type Spell, weatherAt } from '../client/lib/hero/sky';
-import { order } from '../client/lib/hero/state';
-import { REST } from '../client/lib/hero/story';
+import { order, unheldFn } from '../client/lib/hero/state';
+import { REST, SIM_FNS } from '../client/lib/hero/story';
 
 type Force = NonNullable<Spell['force']>;
 
@@ -31,7 +31,11 @@ class Hash {
 	hex = () => this.h.toString(16).padStart(8, '0');
 }
 
-/** Every number, string and flag the simulation's graph holds (state.ts `order`), hashed in that order. */
+/**
+ * Every number, string and flag the simulation's graph holds (state.ts `order`), hashed in that order. Throws on a
+ * function under a key the opening's record cannot hold (state.ts `unheldFn`): found here, early in check:hero, not
+ * at hero-state-check after the record is made again.
+ */
 export function stateHash(s: Sim): string {
 	const h = new Hash();
 	for (const o of order(s)) {
@@ -48,6 +52,10 @@ export function stateHash(s: Sim): string {
 			else if (typeof v === 'boolean') h.word(v ? 1 : 2);
 			else if (v === undefined) h.word(3);
 			else if (v === null) h.word(4);
+			else if (typeof v === 'function' && typeof k === 'string') {
+				const why = unheldFn(k, SIM_FNS);
+				if (why) throw new Error(`state: in a ${o.constructor?.name ?? 'thing'}: ${why}`);
+			}
 		}
 	}
 	return h.hex();

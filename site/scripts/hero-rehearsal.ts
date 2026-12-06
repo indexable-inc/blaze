@@ -3,8 +3,8 @@
  * directly, from a fresh start where it is played, the other body held still, nobody touching anything. So what a
  * part measures depends on its act alone, not on where the random minutes happen to have taken the two.
  */
-import { CRUMB, OPENING, ROBOT_ACTS, SPELL, type Rehearsed, SPOTS, type Sim, type Starts, askedScenes } from '../client/lib/hero/behave';
-import { WORKS_ACTS, worksRehearse } from '../client/lib/hero/projects';
+import { CRUMB, OPENING, ROBOT_ACTS, SPELL, type Rehearsed, SPOTS, type Sim, type Starts, THORN_HANDS, askedScenes } from '../client/lib/hero/behave';
+import { PROJECTS, WORKS_ACTS, worksRehearse } from '../client/lib/hero/projects';
 
 /**
  * A part of the rehearsal: which, how long at most, where the two stand at its first step (`at`, built for its act:
@@ -30,10 +30,12 @@ export const foxHeld = (sim: Sim) => {
 /**
  * Each of the robot's acts (behave.ts `ROBOT_ACTS`), at its place or as it stands at its keys, the fox sat beside it.
  * Not the works' (projects.ts `WORKS_ACTS`): they are played at the works' stands only, `worksParts` (rummaged by the
- * desk, its hands would dig at a heap that is not there).
+ * desk, its hands would dig at a heap that is not there). Nor the thorn's (behave.ts `THORN_HANDS`): they are played
+ * in their scene only, `sceneParts(['thorn'])`, bowed to the fox's paw where there is room (`Sim.thornRoom`); at the
+ * keys the paw it bowed to was in the desk, its hands asked into the crate.
  */
 export const robotActParts = (): Part[] =>
-	Object.entries(ROBOT_ACTS).filter(([act]) => !(act in WORKS_ACTS)).map(([act, a]): Part => ({
+	Object.entries(ROBOT_ACTS).filter(([act]) => !(act in WORKS_ACTS) && !THORN_HANDS.includes(act)).map(([act, a]): Part => ({
 		name: `robot ${act}`,
 		secs: 40,
 		at: { ...OPENING, robot: a.spot ? SPOTS[a.spot] : OPENING.robot },
@@ -103,18 +105,17 @@ export const sceneParts = (names: readonly string[]): Part[] =>
 		},
 	}));
 /**
- * What the robot builds (projects.ts): the feeder from its start to its end, every beat one after another, the fox
- * sat beside the robot's keys; the post stood up from the heap, and (`laid`) laid by the others first and taken up
- * again, as on a morning too short to stand it up.
+ * What the robot builds (projects.ts): each project from its start to its end, every beat one after another, the fox
+ * sat beside the robot's keys.
  */
 export const worksParts = (): Part[] =>
-	([false, true] as const).map((laid): Part => ({
-		name: laid ? 'works feeder laid' : 'works feeder',
+	PROJECTS.map((p, n): Part => ({
+		name: `works ${p.name}`,
 		secs: 150,
 		at: OPENING,
 		start: (sim) => {
 			foxHeld(sim);
-			sim.robot.interrupt(worksRehearse(sim.robot, 0, laid));
-			return () => sim.works.project > 0;
+			sim.robot.interrupt(worksRehearse(sim.robot, n));
+			return () => sim.works.project > n;
 		},
 	}));

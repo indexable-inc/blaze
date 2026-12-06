@@ -13,6 +13,7 @@
  * held down), from which it springs back: a damped spring of about a second, each blade a little after its
  * neighbour and at its own stiffness, or, pressed long (lain on), a slow rise over half a minute: a nest.
  */
+import { FROND, FROND_DY, FROND_LEAFLETS } from './frond';
 
 /** Rooted plants never go into a body by more than this (metres): the solve's margin is wider. */
 export const TRAMPLE_SKIN = 0.004;
@@ -23,15 +24,19 @@ export const TRAMPLE_FLOOR = 0.015;
  * longer than the second, all slowly (a nest: half a minute).
  */
 export const TRAMPLE_NEST = [0.6, 3] as const;
+/** How many bodies `bodyCaps` has room for (hull.ts `HULL_WHO`: the robot, the fox, the two birds, the squirrel). */
+export const TRAMPLE_BODIES = 5;
 
-// Layout of `bodyCaps` (trample.ts `Trample.data`): [0] the time, the step since the last frame, how many capsules, 1 to
-// forget; [1 + k] body k's bounding sphere (centre, radius; radius < 0: not there); [5 + k] its capsules, first and
-// how many; [9 + 2 i] capsule i's end a and radius, [10 + 2 i] its end b and whose.
+// Layout of `bodyCaps` (trample.ts `Trample.data`), N = TRAMPLE_BODIES: [0] the time, the step since the last frame,
+// how many capsules, 1 to forget; [1 + k] body k's bounding sphere (centre, radius; radius < 0: not there); [1 + N + k]
+// its capsules, first and how many; [1 + 2N + 2 i] capsule i's end a and radius, [2 + 2N + 2 i] its end b and whose.
 export const TRAMPLE_VS = /* wgsl */ `
 @group(0) @binding(7) var<storage, read> bodyCaps: array<vec4f>;
 // Each rooted plant's bend now: the way on the ground (x, z), the angle, and how much of it is at the root (trFold),
 // plus 2 if a body is within reach of it; then what it remembers (TRAMPLE_CS).
 @group(0) @binding(8) var<storage, read> trampled: array<vec4f>;
+const TR_N = ${TRAMPLE_BODIES}u;
+const TR_CAP0 = ${1 + 2 * TRAMPLE_BODIES}u;
 const TR_SKIN = ${TRAMPLE_SKIN};
 const TR_FLOOR = ${TRAMPLE_FLOOR};
 // Lain flat, a blade's height over the ground: half the floor, so the ground's dips between two of its vertices (a
@@ -99,36 +104,40 @@ fn trSegSeg(p0: vec3f, p1: vec3f, q0: vec3f, q1: vec3f) -> f32 {
 // Which bodies (a bit each) are within reach of a point, reach metres round it.
 fn trNear(p: vec3f, reach: f32) -> u32 {
   var near = 0u;
-  for (var k = 0u; k < 4u; k++) {
+  for (var k = 0u; k < TR_N; k++) {
     let s = bodyCaps[1u + k];
     if (s.w >= 0.0 && distance(p, s.xyz) < s.w + reach) { near |= 1u << k; }
   }
   return near;
 }
-// A rooted plant's vertex (after plant: p) bent as TRAMPLE_CS has its bend, then put out of the bodies. ix: the
-// instance; i0, i1 as plant had them.
-fn trample(p: Plant, i0: vec4f, i1: vec4f, ix: u32) -> Plant {
-  if (i1.w >= 0.5) { return p; }
+// A rooted plant's vertex (after plant: p) bent as TRAMPLE_CS has its bend, not yet put out of the bodies (trample
+// does that; the grass check's --why shows a vertex both ways). ix: the instance; i0, i1 as plant had them.
+fn trBent(p: Plant, i0: vec4f, i1: vec4f, ix: u32) -> Plant {
   let bend = trampled[ix * 2u];
-  let near = bend.w > 1.5;
-  if (bend.z < 1e-4 && !near) { return p; }
-  let r = bend.w - select(0.0, 2.0, near);
+  if (i1.w >= 0.5 || bend.z < 1e-4) { return p; }
+  let r = bend.w - select(0.0, 2.0, bend.w > 1.5);
   var o = p;
   let H = i0.w;
   // (What is across the blade, or round a flower's middle, is kept level; its middle line is bent. Across as plant
   // drew it, a shut head's petals drawn in: what is left is the middle line's, bent as the solve bent it.)
   let side = p.side;
   let c = p.pos - i0.xyz - side;
-  if (bend.z >= 1e-4) {
-    let d = bend.xy;
-    o.pos = i0.xyz + trBend(c, H, d, bend.z, r) + side;
-    // Lying, it lies on the ground as the ground goes (down a slope from its root, not over it in the air).
-    o.pos.y += trDrape(o.pos, i0.xyz, groundAt(i0.xz).x);
-    let f = trTurn(c, H, bend.z, r);
-    let nd = dot(o.nrm.xz, d);
-    let nr = vec2f(nd * cos(f) + o.nrm.y * sin(f), -nd * sin(f) + o.nrm.y * cos(f));
-    o.nrm = vec3f(o.nrm.x + (nr.x - nd) * d.x, nr.y, o.nrm.z + (nr.x - nd) * d.y);
-  }
+  let d = bend.xy;
+  o.pos = i0.xyz + trBend(c, H, d, bend.z, r) + side;
+  // Lying, it lies on the ground as the ground goes (down a slope from its root, not over it in the air).
+  o.pos.y += trDrape(o.pos, i0.xyz, groundAt(i0.xz).x);
+  let f = trTurn(c, H, bend.z, r);
+  let nd = dot(o.nrm.xz, d);
+  let nr = vec2f(nd * cos(f) + o.nrm.y * sin(f), -nd * sin(f) + o.nrm.y * cos(f));
+  o.nrm = vec3f(o.nrm.x + (nr.x - nd) * d.x, nr.y, o.nrm.z + (nr.x - nd) * d.y);
+  return o;
+}
+// The vertex bent (trBent), then put out of the bodies near it.
+fn trample(p: Plant, i0: vec4f, i1: vec4f, ix: u32) -> Plant {
+  if (i1.w >= 0.5) { return p; }
+  var o = trBent(p, i0, i1, ix);
+  let H = i0.w;
+  let near = trampled[ix * 2u].w > 1.5;
   if (near) {
     // The shorter way out: off the capsule, or down onto the ground (lying under a body, where the ground falls away
     // from its root, say). Low under a body's middle it goes down whichever is shorter: put out sideways, it would
@@ -141,12 +150,12 @@ fn trample(p: Plant, i0: vec4f, i1: vec4f, ix: u32) -> Plant {
     let g = groundAt(o.pos.xz).x;
     let bodies = trNear(o.pos, 0.02);
     for (var twice = 0; twice < 2; twice++) {
-      for (var k = 0u; k < 4u; k++) {
+      for (var k = 0u; k < TR_N; k++) {
         if ((bodies & (1u << k)) == 0u) { continue; }
-        let rg = bodyCaps[5u + k];
+        let rg = bodyCaps[1u + TR_N + k];
         for (var i = u32(rg.x); i < u32(rg.x + rg.y); i++) {
-          let A = bodyCaps[9u + 2u * i];
-          let B = bodyCaps[10u + 2u * i];
+          let A = bodyCaps[TR_CAP0 + 2u * i];
+          let B = bodyCaps[TR_CAP0 + 1u + 2u * i];
           let q = trOnSeg(o.pos, A.xyz, B.xyz);
           let dv = o.pos - q;
           let dl = length(dv);
@@ -183,6 +192,17 @@ const TR_MARGIN = 0.012;
 // there (trBend).
 const TR_OVER = 0.3;
 const TR_NEST = vec2f(${TRAMPLE_NEST[0]}, ${TRAMPLE_NEST[1]});
+// A fern's frond as plants.ts draws it (frond.ts): each pair of leaflets, its foot on the stem and its length.
+const TR_LEAVES = ${FROND.n}u;
+const TR_LEAF = array<vec2f, ${FROND.n}>(${FROND_LEAFLETS.map((f) => `vec2f(${f.y}, ${f.l})`).join(', ')});
+const TR_LEAF_DY = ${FROND_DY};
+const TR_ARCH = ${FROND.arch};
+const TR_LIFT = ${FROND.lift};
+// What trInside keeps out of the bodies: the plant's middle line (a third, two thirds, the tip, from the root), how
+// far across it reaches each way at the root and at each of those, its flower's head (its half-width, of the height;
+// 0 for none); and a frond's leaflets as drawn (frond: each pair's foot, tip and end on the stem, from the root, as
+// the wind has them, unbent; across: the way across it, of its height).
+struct TrShape { pts: array<vec3f, 3>, side: array<vec3f, 4>, head: f32, fern: bool, frond: array<vec3f, ${3 * FROND.n}>, across: vec3f };
 // Whether p (on the plane of a triangle p0 p1 p2 with normal n) is inside it.
 fn trInTri(p: vec3f, p0: vec3f, p1: vec3f, p2: vec3f, n: vec3f) -> bool {
   return dot(cross(p1 - p0, p - p0), n) >= 0.0 && dot(cross(p2 - p1, p - p1), n) >= 0.0 && dot(cross(p0 - p2, p - p2), n) >= 0.0;
@@ -210,39 +230,94 @@ fn trSegQuad(a: vec3f, b: vec3f, l0: vec3f, r0: vec3f, r1: vec3f, l1: vec3f) -> 
 }
 // Whether a quad goes into a body named in near (within its capsules and TR_MARGIN).
 fn trQuadIn(l0: vec3f, r0: vec3f, r1: vec3f, l1: vec3f, near: u32) -> bool {
-  for (var k = 0u; k < 4u; k++) {
+  for (var k = 0u; k < TR_N; k++) {
     if ((near & (1u << k)) == 0u) { continue; }
-    let rg = bodyCaps[5u + k];
+    let rg = bodyCaps[1u + TR_N + k];
     for (var i = u32(rg.x); i < u32(rg.x + rg.y); i++) {
-      let A = bodyCaps[9u + 2u * i];
-      if (trSegQuad(A.xyz, bodyCaps[10u + 2u * i].xyz, l0, r0, r1, l1) < A.w + TR_MARGIN) { return true; }
+      let A = bodyCaps[TR_CAP0 + 2u * i];
+      if (trSegQuad(A.xyz, bodyCaps[TR_CAP0 + 1u + 2u * i].xyz, l0, r0, r1, l1) < A.w + TR_MARGIN) { return true; }
     }
   }
   return false;
 }
-// Whether the plant, bent by th toward d, goes into a body named in near, above gy: its middle line (root, then pts)
-// as a ribbon, side across from it each way at the root and at each of pts (kept level, as the bend keeps it), and a
-// flower's head (head: its half-width, of the height; 0 for none) as a level square round the tip. (A ribbon, not
-// lines: a leg goes between a blade's middle and its edge, and an arm between a frond's.)
-fn trInside(root: vec3f, pts: array<vec3f, 3>, side: array<vec3f, 4>, head: f32, H: f32, d: vec2f, th: f32, flat: f32, near: u32, g0: f32) -> bool {
-  // Its middle line bent and lying on the ground as TRAMPLE_VS draws it, and the floor: the lowest under any of it
-  // (the ground steps up at a slab's edge, and what is over the ground on this side of it is over the floor).
-  var line: array<vec3f, 4>;
-  line[0] = root;
+// Whether the triangle p0 p1 p2 goes into a body named in near, above gy (what is under it cut off).
+fn trTriIn(p0: vec3f, p1: vec3f, p2: vec3f, gy: f32, near: u32) -> bool {
+  let p = array<vec3f, 3>(p0, p1, p2);
+  var o: array<vec3f, 4>;
+  var n = 0u;
+  for (var j = 0u; j < 3u; j++) {
+    let a = p[j];
+    let b = p[(j + 1u) % 3u];
+    let ha = a.y - gy;
+    let hb = b.y - gy;
+    if (ha > 0.0) { o[n] = a; n++; }
+    if ((ha > 0.0) != (hb > 0.0)) { o[n] = mix(a, b, ha / (ha - hb)); n++; }
+  }
+  if (n < 3u) { return false; }
+  return trQuadIn(o[0], o[1], o[2], o[min(n, 4u) - 1u], near);
+}
+// Whether a fern's frond, bent by th toward d (fold r), goes into a body named in near: each of its leaflets as
+// TRAMPLE_VS draws it (its corners bent about the root as the vertex stage bends them, each lying on the ground as it
+// goes, the floor the lowest ground under any of them), so it clears a body as drawn, tips standing off the stem too.
+fn trFrondIn(root: vec3f, sh: TrShape, H: f32, d: vec2f, th: f32, r: f32, near: u32, g0: f32) -> bool {
+  var q: array<vec3f, ${4 * FROND.n}>;
   var low = g0;
+  for (var k = 0u; k < TR_LEAVES; k++) {
+    let w = sh.across * TR_LEAF[k].y;
+    let tip = root + trBend(sh.frond[3u * k + 1u], H, d, th, r);
+    q[4u * k] = root + trBend(sh.frond[3u * k], H, d, th, r);
+    q[4u * k + 1u] = tip - w;
+    q[4u * k + 2u] = tip + w;
+    q[4u * k + 3u] = root + trBend(sh.frond[3u * k + 2u], H, d, th, r);
+    for (var j = 4u * k; j < 4u * k + 4u; j++) {
+      if (th >= 1e-4) { q[j].y += trDrape(q[j], root, g0); }
+      low = min(low, groundAt(q[j].xz).x);
+    }
+  }
+  let gy = low + TR_FLOOR;
+  for (var k = 0u; k < TR_LEAVES; k++) {
+    let a = q[4u * k];
+    let e = q[4u * k + 3u];
+    if (trTriIn(a, q[4u * k + 1u], e, gy, near) || trTriIn(a, q[4u * k + 2u], e, gy, near)) { return true; }
+  }
+  return false;
+}
+// Whether the plant (sh), bent by th toward d, goes into a body named in near, above gy: a frond as its leaflets
+// (trFrondIn); else its middle line (root, then pts) as a ribbon, side across from it each way at the root and at
+// each of pts (kept level, as the bend keeps it), and a flower's head (head: its half-width, of the height; 0 for
+// none) as a level square round the tip. (A ribbon, not lines: a leg goes between a blade's middle and its edge.)
+fn trInside(root: vec3f, sh: TrShape, H: f32, d: vec2f, th: f32, flat: f32, near: u32, g0: f32) -> bool {
   let r = trFold(th, flat);
-  for (var j = 1u; j < 4u; j++) {
-    line[j] = root + trBend(pts[j - 1u], H, d, th, r);
-    let g = groundAt(line[j].xz).x;
-    line[j].y += min(g - g0, 0.0) * (1.0 - smoothstep(TR_LIE, 3.0 * TR_LIE, line[j].y - root.y));
-    low = min(low, g);
+  if (sh.fern) { return trFrondIn(root, sh, H, d, th, r, near, g0); }
+  let pts = sh.pts;
+  let side = sh.side;
+  let head = sh.head;
+  // Its edges as TRAMPLE_VS draws them (trBent): the middle line bent, across it kept level, each corner lying on the
+  // ground under it as it goes (standing, not bent, it does not); and the floor: the lowest ground under any corner
+  // (the ground steps up at a slab's edge, and an edge hanging off it is over the floor down there, not up here).
+  var el: array<vec3f, 4>;
+  var er: array<vec3f, 4>;
+  var tip = root;
+  var low = g0;
+  for (var j = 0u; j < 4u; j++) {
+    var m = root;
+    if (j > 0u) { m += trBend(pts[j - 1u], H, d, th, r); }
+    el[j] = m - side[j];
+    er[j] = m + side[j];
+    if (th >= 1e-4) {
+      m.y += trDrape(m, root, g0);
+      el[j].y += trDrape(el[j], root, g0);
+      er[j].y += trDrape(er[j], root, g0);
+    }
+    tip = m;
+    low = min(low, min(groundAt(el[j].xz).x, groundAt(er[j].xz).x));
   }
   let gy = low + TR_FLOOR;
   for (var j = 0u; j < 3u; j++) {
-    var l0 = line[j] - side[j];
-    var r0 = line[j] + side[j];
-    var l1 = line[j + 1u] - side[j + 1u];
-    var r1 = line[j + 1u] + side[j + 1u];
+    var l0 = el[j];
+    var r0 = er[j];
+    var l1 = el[j + 1u];
+    var r1 = er[j + 1u];
     // (What is under the floor is cut off: each edge from where it rises over it. hl0 and the rest: how far over.)
     let hl0 = l0.y - gy;
     let hr0 = r0.y - gy;
@@ -255,10 +330,10 @@ fn trInside(root: vec3f, pts: array<vec3f, 3>, side: array<vec3f, 4>, head: f32,
     if (hr1 < 0.0) { r1 = mix(r1, r0, clamp(-hr1 / max(hr0 - hr1, 1e-6), 0.0, 1.0)); }
     if (trQuadIn(l0, r0, r1, l1, near)) { return true; }
   }
-  if (head > 0.0 && line[3].y > gy - 0.03 * H) {
+  if (head > 0.0 && tip.y > gy - 0.03 * H) {
     let u = normalize(side[1]) * H * head;
     let v = vec3f(-u.z, 0.0, u.x);
-    let c = line[3] + vec3f(0.0, 0.02 * H, 0.0);
+    let c = tip + vec3f(0.0, 0.02 * H, 0.0);
     if (trQuadIn(c - u - v, c + u - v, c + u + v, c - u + v, near)) { return true; }
   }
   return false;
@@ -319,29 +394,44 @@ fn trRecover(age: f32, dwell: f32, key: f32) -> f32 {
   for (var j = 0u; j < 3u; j++) {
     let s = select(f32(j + 1u) / 3.0, array<f32, 3>(0.333, 0.667, 0.994)[j], fern);
     let w = select(s, array<f32, 3>(0.229, 0.614, 0.871)[j], fern);
-    pts[j] = plant(vec4f(0.0, s, select(0.0, 0.55 * s * s, fern), w), i0, i1, i2, 1.0).pos - root;
+    pts[j] = plant(vec4f(0.0, s, select(0.0, TR_ARCH * s * s, fern), w), i0, i1, i2, 1.0).pos - root;
   }
   var flat = trFlat(pts, H, dn);
   if (near != 0u) {
     // How far across it reaches at the root, a third, two thirds and the tip, of its height (plants.ts: a blade
-    // narrowing to its tip; a frond's leaflets, widest in its middle), and a stem's flower round its tip.
-    var wide = array<f32, 4>(0.13, 0.105, 0.059, 0.026);
-    if (fern) { wide = array<f32, 4>(0.0, 0.34, 0.34, 0.2); }
-    let head = select(0.0, 0.125, i2.w >= 0.7 && i2.w < 0.95);
+    // narrowing to its tip), and a stem's flower round its tip. A frond: its leaflets as drawn (frond.ts), each
+    // corner where plant puts it (its foot on the stem, its tip standing off the arch, its end), as the wind has it
+    // now: each leaflet sways as its foot on the stem does (its corners' w).
+    let wide = array<f32, 4>(0.13, 0.105, 0.059, 0.026);
     let across = vec3f(cos(i1.x), 0.0, -sin(i1.x)) * H;
-    let side = array<vec3f, 4>(across * wide[0], across * wide[1], across * wide[2], across * wide[3]);
+    var shape: TrShape;
+    shape.pts = pts;
+    shape.side = array<vec3f, 4>(across * wide[0], across * wide[1], across * wide[2], across * wide[3]);
+    shape.head = select(0.0, 0.125, i2.w >= 0.7 && i2.w < 0.95);
+    shape.fern = fern;
+    shape.across = across;
+    if (fern) {
+      for (var k = 0u; k < TR_LEAVES; k++) {
+        let y = TR_LEAF[k].x;
+        let b = y + TR_LEAF_DY * 0.5;
+        let e = y + TR_LEAF_DY * 0.95;
+        shape.frond[3u * k] = plant(vec4f(0.0, y, TR_ARCH * y * y, y), i0, i1, i2, 1.0).pos - root;
+        shape.frond[3u * k + 1u] = plant(vec4f(0.0, b, TR_ARCH * b * b + TR_LIFT, y), i0, i1, i2, 1.0).pos - root;
+        shape.frond[3u * k + 2u] = plant(vec4f(0.0, e, TR_ARCH * e * e, y), i0, i1, i2, 1.0).pos - root;
+      }
+    }
 
     // The way away from the body: from the nearest points of the capsules' middles, the nearer the more.
     let mid = root + 0.5 * (pts[0] + pts[1]);
     var away = vec2f(0.0);
     var core = vec2f(0.0);
-    for (var k = 0u; k < 4u; k++) {
+    for (var k = 0u; k < TR_N; k++) {
       if ((near & (1u << k)) == 0u) { continue; }
-      let rg = bodyCaps[5u + k];
+      let rg = bodyCaps[1u + TR_N + k];
       core += mid.xz - bodyCaps[1u + k].xz;
       for (var i = u32(rg.x); i < u32(rg.x + rg.y); i++) {
-        let A = bodyCaps[9u + 2u * i];
-        let dv = mid - trOnSeg(mid, A.xyz, bodyCaps[10u + 2u * i].xyz);
+        let A = bodyCaps[TR_CAP0 + 2u * i];
+        let dv = mid - trOnSeg(mid, A.xyz, bodyCaps[TR_CAP0 + 1u + 2u * i].xyz);
         let w = max(A.w + 0.6 * H + TR_MARGIN - length(dv), 0.0);
         away += normalize(dv.xz + 1e-4 * normalize(mid.xz - bodyCaps[1u + k].xz + vec2f(1e-5, 0.0))) * w * w;
       }
@@ -351,23 +441,23 @@ fn trRecover(age: f32, dwell: f32, key: f32) -> f32 {
     let top = trFlat(pts, H, d);
     let gy = groundAt(root.xz).x;
     let gn = gy;
-    if (trInside(root, pts, side, head, H, d, 0.0, top, near, gy)) {
+    if (trInside(root, shape, H, d, 0.0, top, near, gy)) {
       // The least bend that clears it; none does (the body is over its root), flat (under the floor's last
       // centimetre and a half, where a body lying is on the grass).
       var lo = 0.0;
       var hi = top + TR_OVER;
       for (var t = 0.06; t < top; t += 0.06) {
-        if (!trInside(root, pts, side, head, H, d, t, top, near, gy)) { hi = t; break; }
+        if (!trInside(root, shape, H, d, t, top, near, gy)) { hi = t; break; }
         lo = t;
       }
       for (var it = 0; it < 5; it++) {
         let m = 0.5 * (lo + hi);
-        if (trInside(root, pts, side, head, H, d, m, top, near, gy)) { lo = m; } else { hi = m; }
+        if (trInside(root, shape, H, d, m, top, near, gy)) { lo = m; } else { hi = m; }
       }
       // Held further already (it was bent more), and clear that way: it stays as it was while the body is on it. Not
       // clear that way, it goes the body's way, bent as far as it was if that is clear too (no jump up).
-      if (hi >= hl || trInside(root, pts, side, head, H, dn, hl, flat, near, gn)) {
-        th = select(hi, min(hl, top + TR_OVER), hl > hi && !trInside(root, pts, side, head, H, d, min(hl, top + TR_OVER), top, near, gy));
+      if (hi >= hl || trInside(root, shape, H, dn, hl, flat, near, gn)) {
+        th = select(hi, min(hl, top + TR_OVER), hl > hi && !trInside(root, shape, H, d, min(hl, top + TR_OVER), top, near, gy));
         dn = d;
         flat = top;
         // (How long it was held down counts from when it was last up: forgetting it as it comes up would change how
@@ -377,18 +467,18 @@ fn trRecover(age: f32, dwell: f32, key: f32) -> f32 {
         // (Held as it is: the body is still on it, and it does not spring back from under it.)
         mem = vec4f(dn * hl, hd.x, mem.w + hd.y * step(1.0, hl));
       }
-    } else if (hl > 1e-4 && trInside(root, pts, side, head, H, dn, hl, flat, near, gn)) {
+    } else if (hl > 1e-4 && trInside(root, shape, H, dn, hl, flat, near, gn)) {
       // Clear standing, but a body has come down on it as it lies bent (a foot on a blade still springing back): it is
       // pressed further down its own way, to clear it, or flat.
       var lo = hl;
       var hi = flat + TR_OVER;
       for (var t = hl + 0.06; t < flat; t += 0.06) {
-        if (!trInside(root, pts, side, head, H, dn, t, flat, near, gn)) { hi = t; break; }
+        if (!trInside(root, shape, H, dn, t, flat, near, gn)) { hi = t; break; }
         lo = t;
       }
       for (var it = 0; it < 5; it++) {
         let m = 0.5 * (lo + hi);
-        if (trInside(root, pts, side, head, H, dn, m, flat, near, gn)) { lo = m; } else { hi = m; }
+        if (trInside(root, shape, H, dn, m, flat, near, gn)) { lo = m; } else { hi = m; }
       }
       th = hi;
       mem = vec4f(dn * th, hd.x, mem.w + hd.y * step(1.0, th));

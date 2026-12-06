@@ -15,11 +15,14 @@
 import { Math } from './dmath';
 import { HULL_WHO, hullFit } from './hull';
 import { type M4 } from './math';
+import { TRAMPLE_BODIES } from './trample.wgsl';
 
 /** Most capsules handed to the GPU (hull.ts fits about a hundred; the buffer is 5 KB). */
 export const TRAMPLE_CAPS = 160;
-/** Floats in `Trample.data`: a header, four bodies' spheres and ranges, then two vec4s a capsule (trample.wgsl.ts). */
-export const TRAMPLE_FLOATS = 4 * (9 + 2 * TRAMPLE_CAPS);
+/** Floats in `Trample.data`: a header, each body's sphere and range, then two vec4s a capsule (trample.wgsl.ts). */
+export const TRAMPLE_FLOATS = 4 * (1 + 2 * TRAMPLE_BODIES + 2 * TRAMPLE_CAPS);
+/** Where capsule 0 is in `Trample.data`, in vec4s. */
+const CAP0 = 1 + 2 * TRAMPLE_BODIES;
 /** A step longer than this between frames (or one back) and what the plants remember is forgotten: a still, a seek. */
 const FORGET = 0.5;
 
@@ -35,14 +38,14 @@ export class Trample {
 	private last = Number.NaN;
 	constructor() {
 		if (this.caps.length > TRAMPLE_CAPS) throw new Error(`trample: ${this.caps.length} capsules, room for ${TRAMPLE_CAPS}`);
-		if (HULL_WHO.length > 4) throw new Error('trample: room for four bodies');
+		if (HULL_WHO.length > TRAMPLE_BODIES) throw new Error(`trample: ${HULL_WHO.length} bodies, room for ${TRAMPLE_BODIES} (trample.wgsl.ts TRAMPLE_BODIES)`);
 		const first: number[] = HULL_WHO.map(() => -1);
 		const count: number[] = HULL_WHO.map(() => 0);
 		this.caps.forEach((c, i) => {
 			if (first[c.who] < 0) first[c.who] = i;
 			count[c.who]++;
 		});
-		for (let k = 0; k < 4; k++) this.data.set([Math.max(0, first[k] ?? 0), count[k] ?? 0, 0, 0], (5 + k) * 4);
+		for (let k = 0; k < TRAMPLE_BODIES; k++) this.data.set([Math.max(0, first[k] ?? 0), count[k] ?? 0, 0, 0], (1 + TRAMPLE_BODIES + k) * 4);
 	}
 	/** The capsules where `bones` have them, and the step from the frame before (its second `time`). */
 	frame(bones: readonly M4[], time: number): Float32Array {
@@ -51,13 +54,13 @@ export class Trample {
 		const forget = !(dt >= 0 && dt < FORGET);
 		this.last = time;
 		D.set([time, forget ? 0 : dt, this.caps.length, forget ? 1 : 0], 0);
-		const lo = [0, 0, 0, 0].map(() => [Infinity, Infinity, Infinity]);
-		const hi = [0, 0, 0, 0].map(() => [-Infinity, -Infinity, -Infinity]);
-		const big = [0, 0, 0, 0];
+		const lo = Array.from({ length: TRAMPLE_BODIES }, () => [Infinity, Infinity, Infinity]);
+		const hi = Array.from({ length: TRAMPLE_BODIES }, () => [-Infinity, -Infinity, -Infinity]);
+		const big = Array.from({ length: TRAMPLE_BODIES }, () => 0);
 		this.caps.forEach((c, i) => {
 			const ma = bones[c.bone];
 			const mb = bones[c.bone2];
-			const o = (9 + 2 * i) * 4;
+			const o = (CAP0 + 2 * i) * 4;
 			if (!ma || !mb) {
 				D.set([0, -1e3, 0, 0, 0, -1e3, 0, c.who], o);
 				return;
@@ -73,7 +76,7 @@ export class Trample {
 			}
 		});
 		// Each body's sphere round its capsules' box; a body with nothing posed (a still without the walkers) is not there.
-		for (let k = 0; k < 4; k++) {
+		for (let k = 0; k < TRAMPLE_BODIES; k++) {
 			if (big[k] < 1e-4) {
 				D.set([0, -1e3, 0, -1], (1 + k) * 4);
 				continue;

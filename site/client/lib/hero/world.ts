@@ -26,6 +26,8 @@ export const BONE = {
 	birdBArmL: 54, birdBHandL: 55, birdBArmR: 56, birdBHandR: 57, birdBTail: 58, birdBFeet: 59,
 	// The thorn (behave.ts scene `thorn`): the sliver, the strip wound on the paw, and the strip loose (story.ts poses them).
 	thornSliver: 60, thornBand: 61, thornStrip: 62,
+	// The red squirrel (squirrel.ts): its body, head, tail in three, fore legs, haunches, the nut, the crumbs falling.
+	sqBody: 63, sqHead: 64, sqTailA: 65, sqTailB: 66, sqTailC: 67, sqFore: 68, sqHind: 69, sqNut: 70, sqCrumbs: 71,
 	// What the robot builds (projects.ts), each part on its own bone wherever it is (on the scrap heap, in its hands,
 	// laid out at its place, fitted): the bird feeder's post, tray, seed tin and seeds; 76.. the later works.
 	feederPost: 72, feederTray: 73, feederTin: 74, feederSeeds: 75,
@@ -227,7 +229,7 @@ const CAB_Z = -1.03;
 /** The cabinets in a row along the boiler's front: left edge, width, height. Their faces are at z = CAB_Z. */
 const CABS = [{ x0: -2.05, w: 1.15, h: 1.75 }, { x0: -0.88, w: 0.95, h: 1.95 }, { x0: 0.1, w: 0.72, h: 1.4 }] as const;
 /** Crates: centre, size (w along its own x, d along its own z), turn, and the height it stands at above the floor. */
-const CRATES = [
+export const CRATES = [
 	{ x: -4.25, z: 1.15, w: 0.9, h: 0.62, d: 0.9, yaw: 0.2, up: 0 },
 	{ x: -4.3, z: 1.2, w: 0.62, h: 0.42, d: 0.6, yaw: -0.3, up: 0.65 },
 	{ x: -3.3, z: 0.7, w: 0.7, h: 0.5, d: 0.7, yaw: 0.5, up: 0 },

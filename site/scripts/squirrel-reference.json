@@ -1,0 +1,24 @@
+{
+	"about": "Recordings of a red squirrel's calls and of a hazelnut cracked, from Freesound, each stated CC0 on its page. static/sound/squirrel.wav, the home page scene's squirrel (client/lib/hero/sound.ts SQUIRREL_BANK), is cut from their HQ previews (mp3) by scripts/squirrel-bank.ts.",
+	"licence": "CC0 1.0 (http://creativecommons.org/publicdomain/zero/1.0/), each as stated on its Freesound page",
+	"sources": [
+		{
+			"id": "111393",
+			"url": "https://freesound.org/people/philberts/sounds/111393/",
+			"author": "philberts",
+			"title": "Red_Squirrel_chatter.wav",
+			"preview": "https://cdn.freesound.org/previews/111/111393_835438-hq.mp3",
+			"sha256": "b8ffa6e66e6c73f4fc3bf3e85fc6f51b2f8d96a062f2a9f559a0c4a65eb019ce",
+			"use": "reference"
+		},
+		{
+			"id": "371544",
+			"url": "https://freesound.org/people/rolle%20Andersson/sounds/371544/",
+			"author": "rolle Andersson",
+			"title": "ckracking a hazelnut stereo.wav",
+			"preview": "https://cdn.freesound.org/previews/371/371544_1860061-hq.mp3",
+			"sha256": "6c97a485593b99f9f02ab5702e7f50b6e23c2c8fd26dc638984f233ee6ea9b73",
+			"use": "reference"
+		}
+	]
+}

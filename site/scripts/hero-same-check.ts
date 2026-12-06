@@ -9,6 +9,8 @@
  * whole second. On a difference it narrows to the first step apart and prints the first values that differ there.
  * It also refuses, in the simulation's modules, a global `Math` (no dmath import) and a `**` whose exponent is not a
  * whole number (the operator is the engine's own pow: write `Math.pow`).
+ * And its walk of the state refuses a function under a key the opening's record cannot hold (state.ts `unheldFn`),
+ * so such a field fails here, early, and not only at hero-state-check once the record is made again.
  *
  *   bun scripts/hero-same-check.ts                       # 'clear' and 'rain' with the thorn at 150 s, to 300 s
  *   bun scripts/hero-same-check.ts --to 600 --scene thorn@150 --weather clear

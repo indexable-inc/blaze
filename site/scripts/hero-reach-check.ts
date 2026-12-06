@@ -136,7 +136,7 @@ if (AT !== undefined) {
 		const body = robotBody(pose);
 		const head = robotHead(pose, translate(0, 0, 0));
 		const solids = sim.bodySolids.filter(armGivesTo);
-		console.log(`${t.toFixed(2)} s ${r.act}: robot at (${r.mover.x.toFixed(2)}, ${r.mover.z.toFixed(2)}) h ${r.mover.h.toFixed(2)}, lean ${pose.lean.toFixed(2)}, squat ${pose.squat.toFixed(2)}, twist ${pose.twist.toFixed(2)}`);
+		console.log(`${t.toFixed(2)} s ${r.act}: robot at (${r.mover.x.toFixed(2)}, ${r.mover.z.toFixed(2)}) h ${r.mover.h.toFixed(2)}, lean ${pose.lean.toFixed(2)}, squat ${pose.squat.toFixed(2)}, twist ${pose.twist.toFixed(2)}, leading hand ${r.leadR ? 'R' : 'L'}`);
 		for (let i = 0; i < 2; i++) {
 			const side = i ? 1 : -1;
 			const a = r.asked[i];
@@ -146,9 +146,12 @@ if (AT !== undefined) {
 				return [l[0], l[1], side * l[2]];
 			};
 			const room = armRoom(1, { hand: local(a.hand), elbow: local(a.elbow) }, head, []);
-			console.log(`   hand ${HANDS[i]} off ${cm(off(r, i))}: asked ${f3(a.hand)} drawn ${f3(r.limbs[i * 3 + 2].p)}; elbow asked ${f3(a.elbow)} drawn ${f3(r.limbs[i * 3].p)}; asked arm's room from its barrel and head ${cm(room)}`);
-			const pushes = (['elbow', 'forearm', 'hand'] as const).map((n, j) => {
-				const q = r.limbs[i * 3 + j].p;
+			// (Where its solver was sent: the asked arm put clear of its own barrel and head, `armClear`.)
+			const posed = r.armGives[i].posedPts()?.[2];
+			console.log(`   hand ${HANDS[i]} off ${cm(off(r, i))}: asked ${f3(a.hand)} posed ${posed ? f3(posed) : '-'} drawn ${f3(r.limbs[i * 3 + 2].p)}; elbow asked ${f3(a.elbow)} drawn ${f3(r.limbs[i * 3].p)}; asked arm's room from its barrel and head ${cm(room)}`);
+			// (Each ball of the arm as drawn, and as asked for: what the asked one is in is what holds the drawn one off.)
+			const mid = (u: V3, v: V3): V3 => [(u[0] + v[0]) / 2, (u[1] + v[1]) / 2, (u[2] + v[2]) / 2];
+			const gaps = (n: string, j: number, q: V3) => {
 				let solid = '';
 				let gap = Infinity;
 				for (const s of solids) {
@@ -158,8 +161,10 @@ if (AT !== undefined) {
 				let fox = Infinity;
 				for (const b of sim.fox.balls) fox = Math.min(fox, Math.hypot(b.p[0] - q[0], b.p[1] - q[1], b.p[2] - q[2]) - b.r - ARM_RS[j]);
 				return `${n}: ${solid ? `${solid} ${cm(gap)}` : 'no solid'}, fox ${cm(fox)}`;
-			});
-			console.log(`      drawn ${pushes.join('; ')}`);
+			};
+			const parts = ['elbow', 'forearm', 'hand'];
+			console.log(`      drawn ${parts.map((n, j) => gaps(n, j, r.limbs[i * 3 + j].p)).join('; ')}`);
+			console.log(`      asked ${parts.map((n, j) => gaps(n, j, [a.elbow, mid(a.elbow, a.hand), a.hand][j])).join('; ')}`);
 		}
 	});
 	if (!seen) throw new Error(`--at ${AT}: part "${p.name}" never played it`);

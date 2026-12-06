@@ -152,6 +152,15 @@ export type WriteOpts = {
 	drop?: string;
 };
 
+/**
+ * Why a function under `key` in the graph cannot be in a record, or null when `fns` names it (story.ts `SIM_FNS`).
+ * The one home of the rule, for `write` and for scripts/hero-same-page.ts, which walks a simulation early in
+ * check:hero, long before the record is made again. (Not a type: a function in a private field, as body.ts `Give`
+ * had one, is in no `keyof`, and a method is a function-valued key like any other.)
+ */
+export function unheldFn(key: string, fns: Fns): string | null {
+	return key in fns ? null : `a function under the key "${key}", which the record cannot hold (it keeps the reader's own, and cannot see what that one has closed over): keep its state in own keys, or hand it in each call, or name the key in story.ts \`SIM_FNS\` with why`;
+}
 /** `w` as a record against `o.ref`; throws naming the place of anything it cannot hold. */
 export function write(w: object, o: WriteOpts): Uint8Array {
 	const refOrder = order(o.ref);
@@ -228,7 +237,8 @@ export function write(w: object, o: WriteOpts): Uint8Array {
 		const fresh = own ? 0 : NEW;
 		if (typeof v === 'function') {
 			const key = path[path.length - 1]!;
-			if (!(key in o.fns)) fail(`a function under the key "${key}", which the record cannot hold (it keeps the reader's own, and cannot see what that one has closed over): keep its state in own keys and name the key in story.ts \`SIM_FNS\` with why`);
+			const why = unheldFn(key, o.fns);
+			if (why) fail(why);
 			if (!own) fail(`a function (key "${key}") the reader's reference has none of at this place`);
 			tags.byte(FN);
 			return keys(v, own);
