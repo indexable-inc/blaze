@@ -28,6 +28,7 @@
 extern crate std;
 
 pub mod hot_gpu;
+pub mod msl_coop;
 
 #[cfg(test)]
 mod tests;
@@ -38,6 +39,10 @@ pub use blaze_hlir::{
     PtxTarget, SPIRV_MAGIC, SPIRV_VERSION_1_6, SpirvModule, SpirvStats, SpirvValidationError,
     VerifiedHlir, VerifiedSafeGpuHlir, emit_msl, emit_ptx, emit_spirv, emit_wgsl, validate_spirv,
     verify_module, verify_safe_gpu_hlir,
+};
+pub use msl_coop::{
+    MSL_STD_FLAG, MslCoopBridgeOp, MslCoopElemTy, MslCoopError, MslCoopMatmulMode,
+    MslCoopMatmulSpec, MslCoopMatmulStage, MslVersion, emit_msl41_coop_matmul_chain,
 };
 pub use hot_gpu::{
     BINARY_ARCHIVE_KEY_DOMAIN, COMPTIME_CONST_DOMAIN, CompiledShaderBlob, ComptimeConstBlob,

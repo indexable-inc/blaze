@@ -21,8 +21,8 @@ use blaze_own::planted::{NoPlant, Planted};
 use blaze_own::{Alloc, BrandedAlloc, DropWith, LinearGuard, UnmanagedVec, Vec as OwnVec};
 
 use crate::ir::{
-    Expr, ExprId, FnContract, Pred, PredId, StepBudget, Stmt, StmtId, VarId, VcId, VerifyError,
-    VerifyIr,
+    Expr, ExprId, FnContract, FuncSymId, Pred, PredId, StepBudget, Stmt, StmtId, VarId, VcId,
+    VerifyError, VerifyIr,
 };
 use crate::plant::VerifyPlant;
 
@@ -43,6 +43,8 @@ pub enum VcKind {
     Overflow { label: u32 },
     /// Explicit user `assert` obligation.
     Assertion { label: u32 },
+    /// Post-borrow `&mut` prophecy resolution invariant check (Thrust PLDI '25).
+    ProphecyResolution { label: u32 },
 }
 
 impl VcKind {
@@ -57,8 +59,150 @@ impl VcKind {
             VcKind::DisjointIndex { .. } => "disjoint_index",
             VcKind::Overflow { .. } => "overflow",
             VcKind::Assertion { .. } => "assertion",
+            VcKind::ProphecyResolution { .. } => "prophecy_resolution",
         }
     }
+}
+
+/// Statistics recorded by Verus-style unreachable-context pruning (SOSP '24).
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub struct PruneStats {
+    /// Hypothesis/assumption conjuncts kept because they are transitively reachable from the goal
+    /// formula (or ground/closed) and compatible with the isolated theory slice.
+    pub kept_assumptions: u32,
+    /// Unrelated or out-of-theory hypothesis/assumption conjuncts pruned prior to solving or
+    /// SMT-LIB2 emission.
+    pub pruned_assumptions: u32,
+}
+
+impl PruneStats {
+    /// Zero kept and zero pruned assumptions.
+    pub const ZERO: PruneStats = PruneStats { kept_assumptions: 0, pruned_assumptions: 0 };
+
+    /// Accumulates two [`PruneStats`] counters saturating on overflow.
+    #[inline]
+    pub const fn add(self, other: PruneStats) -> PruneStats {
+        PruneStats {
+            kept_assumptions: self.kept_assumptions.saturating_add(other.kept_assumptions),
+            pruned_assumptions: self.pruned_assumptions.saturating_add(other.pruned_assumptions),
+        }
+    }
+}
+
+/// Isolated SMT/solver theory slice for a verification obligation or sub-query (Verus SOSP '24).
+///
+/// Partitioning obligations into isolated theory slices ensures linear/difference-logic goals
+/// never drag nonlinear multiplication or bitvector axioms into the solver, and SMT-LIB2
+/// emission selects minimal logic headers (`QF_LIA` vs `QF_BV` vs `QF_NIA`).
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
+pub enum TheorySlice {
+    /// Quantifier-free linear/difference integer arithmetic (`QF_LIA` / `QF_UFLIA`).
+    LinearInt,
+    /// Quantifier-free fixed-width bitvector arithmetic (`QF_BV` / `QF_UFBV`).
+    BitVector,
+    /// Quantifier-free nonlinear integer arithmetic (`QF_NIA` / `QF_UFNIA`).
+    NonlinearArith,
+}
+
+impl TheorySlice {
+    /// Minimal pure SMT-LIB2 logic header for this isolated theory slice.
+    #[inline]
+    pub const fn smt_logic_header(self) -> &'static str {
+        match self {
+            TheorySlice::LinearInt => "QF_LIA",
+            TheorySlice::BitVector => "QF_BV",
+            TheorySlice::NonlinearArith => "QF_NIA",
+        }
+    }
+
+    /// Minimal SMT-LIB2 logic header accounting for uninterpreted functions in the slice.
+    #[inline]
+    pub const fn smt_logic_header_with_uf(self, has_uf: bool) -> &'static str {
+        match (self, has_uf) {
+            (TheorySlice::LinearInt, false) => "QF_LIA",
+            (TheorySlice::LinearInt, true) => "QF_UFLIA",
+            (TheorySlice::BitVector, false) => "QF_BV",
+            (TheorySlice::BitVector, true) => "QF_UFBV",
+            (TheorySlice::NonlinearArith, false) => "QF_NIA",
+            (TheorySlice::NonlinearArith, true) => "QF_UFNIA",
+        }
+    }
+
+    /// Short static diagnostic tag.
+    #[inline]
+    pub const fn tag(self) -> &'static str {
+        match self {
+            TheorySlice::LinearInt => "linear_int",
+            TheorySlice::BitVector => "bit_vector",
+            TheorySlice::NonlinearArith => "nonlinear_arith",
+        }
+    }
+}
+
+/// Read-only view of an obligation after Verus-style unreachable-context pruning and sound
+/// theory isolation (allocates only temporary scratch vectors in `scratch`, zero IR mutation).
+pub struct PrunedObligation<'alloc> {
+    /// Kept hypothesis conjuncts in deterministic original order.
+    pub kept_assumptions: OwnVec<PredId, Alloc<'alloc>>,
+    /// Goal formula after stripping top-level implication premises.
+    pub goal: PredId,
+    /// Exact kept/pruned assumption counts.
+    pub stats: PruneStats,
+    /// Isolated theory slice required by `goal`.
+    pub slice: TheorySlice,
+}
+
+/// Partition of verification obligations into isolated [`TheorySlice`] buckets (Verus SOSP '24).
+pub struct TheoryPartition<'alloc> {
+    pub linear_int: OwnVec<VcObligation, Alloc<'alloc>>,
+    pub bit_vector: OwnVec<VcObligation, Alloc<'alloc>>,
+    pub nonlinear_arith: OwnVec<VcObligation, Alloc<'alloc>>,
+}
+
+impl<'alloc> TheoryPartition<'alloc> {
+    /// Total number of obligations across all three theory slices.
+    #[inline]
+    pub fn total_len(&self) -> usize {
+        self.linear_int.len() + self.bit_vector.len() + self.nonlinear_arith.len()
+    }
+}
+
+/// Freshly synthesized `&mut` borrow prophecy variables (`*r` and `^r`) for `owner`
+/// (Thrust PLDI '25).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct ProphecyHandle {
+    /// Borrowed owner variable whose post-borrow state receives `prophecy`.
+    pub owner: VarId,
+    /// Dereference variable (`*r`) holding the live value during the borrow.
+    pub current: VarId,
+    /// Prophecy variable (`^r`) naming `*r`'s final value when the borrow expires.
+    pub prophecy: VarId,
+}
+
+impl ProphecyHandle {
+    /// Attaches a post-borrow refined invariant relating `current` (`*r`) and `prophecy` (`^r`),
+    /// producing a [`ProphecyBinding`] for VC lowering or propagation.
+    #[inline]
+    pub const fn with_invariant(self, post_invariant: PredId) -> ProphecyBinding {
+        ProphecyBinding {
+            owner: self.owner,
+            current: self.current,
+            prophecy: self.prophecy,
+            post_invariant,
+        }
+    }
+}
+
+/// Lightweight prophecy-variable binding for a `&mut` borrow post-state (Thrust PLDI '25).
+///
+/// Propagates refined post-borrow invariants back to `owner` purely with scalar variables,
+/// avoiding heap-array modeling blowup.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct ProphecyBinding {
+    pub owner: VarId,
+    pub current: VarId,
+    pub prophecy: VarId,
+    pub post_invariant: PredId,
 }
 
 /// One standalone verification obligation produced by [`generate_vcs`].
@@ -587,4 +731,529 @@ impl<'a, 'id> VcGen<'a, 'id> {
             }
         }
     }
+}
+
+// ============================================================================
+// Verus-style Unreachable-Context Pruning & Sound Theory Isolation (SOSP '24)
+// ============================================================================
+
+/// Returns `true` if `name` is a built-in SMT-LIB2 bitvector operator supported natively
+/// under `QF_BV` without an uninterpreted function declaration.
+#[inline]
+pub(crate) fn is_builtin_smt_bv_op(name: &str) -> bool {
+    matches!(
+        name,
+        "bvand"
+            | "bvor"
+            | "bvxor"
+            | "bvnot"
+            | "bvshl"
+            | "bvlshr"
+            | "bvashr"
+            | "bvadd"
+            | "bvsub"
+            | "bvmul"
+            | "bvudiv"
+            | "bvurem"
+            | "bvsdiv"
+            | "bvsrem"
+    )
+}
+
+/// Returns `true` if `name` denotes a bitvector operator for [`TheorySlice::BitVector`]
+/// classification.
+#[inline]
+pub(crate) fn is_bitvector_func_name(name: &str) -> bool {
+    is_builtin_smt_bv_op(name)
+        || matches!(name, "bitand" | "bitor" | "bitxor" | "shl" | "shr" | "rotl" | "rotr")
+        || name.starts_with("bv_")
+}
+
+/// Returns `true` iff `expr` evaluates solely from integer constants (no variables, lengths, or
+/// function calls), so multiplying by it remains strictly linear.
+pub(crate) fn is_const_expr(
+    ir: &VerifyIr<'_>,
+    expr: ExprId,
+    depth: u32,
+    max_depth: u32,
+) -> Result<bool, VerifyError> {
+    if depth > max_depth {
+        return Err(VerifyError::DepthExceeded { depth, limit: max_depth });
+    }
+    match ir.expr(expr)? {
+        Expr::Const(_) => Ok(true),
+        Expr::Neg(a) => is_const_expr(ir, a, depth + 1, max_depth),
+        Expr::Add(a, b) | Expr::Sub(a, b) | Expr::Mul(a, b) => {
+            Ok(is_const_expr(ir, a, depth + 1, max_depth)?
+                && is_const_expr(ir, b, depth + 1, max_depth)?)
+        }
+        Expr::Var(_) | Expr::Len(_) | Expr::App { .. } | Expr::App2 { .. } => Ok(false),
+    }
+}
+
+/// Classifies `pred` into its minimal required [`TheorySlice`].
+pub fn classify_pred_theory(ir: &VerifyIr<'_>, pred: PredId) -> Result<TheorySlice, VerifyError> {
+    let max_depth = ir.limits().max_depth;
+    let mut has_nonlinear = false;
+    let mut has_bv = false;
+    scan_pred_theory(ir, pred, 0, max_depth, &mut has_nonlinear, &mut has_bv)?;
+    if has_nonlinear {
+        Ok(TheorySlice::NonlinearArith)
+    } else if has_bv {
+        Ok(TheorySlice::BitVector)
+    } else {
+        Ok(TheorySlice::LinearInt)
+    }
+}
+
+fn scan_pred_theory(
+    ir: &VerifyIr<'_>,
+    pred: PredId,
+    depth: u32,
+    max_depth: u32,
+    has_nonlinear: &mut bool,
+    has_bv: &mut bool,
+) -> Result<(), VerifyError> {
+    if depth > max_depth {
+        return Err(VerifyError::DepthExceeded { depth, limit: max_depth });
+    }
+    match ir.pred(pred)? {
+        Pred::True | Pred::False => Ok(()),
+        Pred::Cmp { lhs, rhs, .. } => {
+            scan_expr_theory(ir, lhs, depth + 1, max_depth, has_nonlinear, has_bv)?;
+            scan_expr_theory(ir, rhs, depth + 1, max_depth, has_nonlinear, has_bv)
+        }
+        Pred::Not(p) => scan_pred_theory(ir, p, depth + 1, max_depth, has_nonlinear, has_bv),
+        Pred::And(a, b) | Pred::Or(a, b) | Pred::Implies(a, b) => {
+            scan_pred_theory(ir, a, depth + 1, max_depth, has_nonlinear, has_bv)?;
+            scan_pred_theory(ir, b, depth + 1, max_depth, has_nonlinear, has_bv)
+        }
+    }
+}
+
+fn scan_expr_theory(
+    ir: &VerifyIr<'_>,
+    expr: ExprId,
+    depth: u32,
+    max_depth: u32,
+    has_nonlinear: &mut bool,
+    has_bv: &mut bool,
+) -> Result<(), VerifyError> {
+    if depth > max_depth {
+        return Err(VerifyError::DepthExceeded { depth, limit: max_depth });
+    }
+    match ir.expr(expr)? {
+        Expr::Const(_) | Expr::Var(_) | Expr::Len(_) => Ok(()),
+        Expr::Neg(a) => scan_expr_theory(ir, a, depth + 1, max_depth, has_nonlinear, has_bv),
+        Expr::Add(a, b) | Expr::Sub(a, b) => {
+            scan_expr_theory(ir, a, depth + 1, max_depth, has_nonlinear, has_bv)?;
+            scan_expr_theory(ir, b, depth + 1, max_depth, has_nonlinear, has_bv)
+        }
+        Expr::Mul(a, b) => {
+            let a_const = is_const_expr(ir, a, depth + 1, max_depth)?;
+            let b_const = is_const_expr(ir, b, depth + 1, max_depth)?;
+            if !a_const && !b_const {
+                *has_nonlinear = true;
+            }
+            scan_expr_theory(ir, a, depth + 1, max_depth, has_nonlinear, has_bv)?;
+            scan_expr_theory(ir, b, depth + 1, max_depth, has_nonlinear, has_bv)
+        }
+        Expr::App { func, arg } => {
+            if is_bitvector_func_name(ir.func_name(func)) {
+                *has_bv = true;
+            }
+            scan_expr_theory(ir, arg, depth + 1, max_depth, has_nonlinear, has_bv)
+        }
+        Expr::App2 { func, lhs, rhs } => {
+            if is_bitvector_func_name(ir.func_name(func)) {
+                *has_bv = true;
+            }
+            scan_expr_theory(ir, lhs, depth + 1, max_depth, has_nonlinear, has_bv)?;
+            scan_expr_theory(ir, rhs, depth + 1, max_depth, has_nonlinear, has_bv)
+        }
+    }
+}
+
+#[inline]
+const fn hypothesis_compatible_with_slice(hyp: TheorySlice, target: TheorySlice) -> bool {
+    match target {
+        TheorySlice::LinearInt => matches!(hyp, TheorySlice::LinearInt),
+        TheorySlice::BitVector => matches!(hyp, TheorySlice::LinearInt | TheorySlice::BitVector),
+        TheorySlice::NonlinearArith => {
+            matches!(hyp, TheorySlice::LinearInt | TheorySlice::NonlinearArith)
+        }
+    }
+}
+
+/// Strips top-level `Implies` wrappers from `pred`, returning the conclusion goal formula.
+pub(crate) fn unwrap_goal(ir: &VerifyIr<'_>, pred: PredId) -> Result<PredId, VerifyError> {
+    let max_depth = ir.limits().max_depth;
+    let mut cur = pred;
+    let mut depth = 0u32;
+    while let Pred::Implies(_, rhs) = ir.pred(cur)? {
+        if depth > max_depth {
+            return Err(VerifyError::DepthExceeded { depth, limit: max_depth });
+        }
+        cur = rhs;
+        depth += 1;
+    }
+    Ok(cur)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum ReachSym {
+    Var(VarId),
+    Func(FuncSymId),
+}
+
+fn push_unique_sym_from(
+    syms: &mut OwnVec<ReachSym, Alloc<'_>>,
+    start: usize,
+    sym: ReachSym,
+) -> Result<(), VerifyError> {
+    if !syms.as_slice()[start..].contains(&sym) {
+        syms.try_push(sym).map_err(|_| VerifyError::AllocFailure)?;
+    }
+    Ok(())
+}
+
+fn shares_any_sym(a: &[ReachSym], b: &[ReachSym]) -> bool {
+    let mut i = 0;
+    while i < a.len() {
+        if b.contains(&a[i]) {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+fn flatten_and_conjuncts(
+    ir: &VerifyIr<'_>,
+    pred: PredId,
+    out: &mut OwnVec<PredId, Alloc<'_>>,
+    depth: u32,
+    max_depth: u32,
+) -> Result<(), VerifyError> {
+    if depth > max_depth {
+        return Err(VerifyError::DepthExceeded { depth, limit: max_depth });
+    }
+    match ir.pred(pred)? {
+        Pred::True => Ok(()),
+        Pred::And(a, b) => {
+            flatten_and_conjuncts(ir, a, out, depth + 1, max_depth)?;
+            flatten_and_conjuncts(ir, b, out, depth + 1, max_depth)
+        }
+        _ => out.try_push(pred).map_err(|_| VerifyError::AllocFailure),
+    }
+}
+
+fn collect_pred_syms(
+    ir: &VerifyIr<'_>,
+    pred: PredId,
+    out: &mut OwnVec<ReachSym, Alloc<'_>>,
+    start: usize,
+    depth: u32,
+    max_depth: u32,
+) -> Result<(), VerifyError> {
+    if depth > max_depth {
+        return Err(VerifyError::DepthExceeded { depth, limit: max_depth });
+    }
+    match ir.pred(pred)? {
+        Pred::True | Pred::False => Ok(()),
+        Pred::Cmp { lhs, rhs, .. } => {
+            collect_expr_syms(ir, lhs, out, start, depth + 1, max_depth)?;
+            collect_expr_syms(ir, rhs, out, start, depth + 1, max_depth)
+        }
+        Pred::Not(p) => collect_pred_syms(ir, p, out, start, depth + 1, max_depth),
+        Pred::And(a, b) | Pred::Or(a, b) | Pred::Implies(a, b) => {
+            collect_pred_syms(ir, a, out, start, depth + 1, max_depth)?;
+            collect_pred_syms(ir, b, out, start, depth + 1, max_depth)
+        }
+    }
+}
+
+fn collect_expr_syms(
+    ir: &VerifyIr<'_>,
+    expr: ExprId,
+    out: &mut OwnVec<ReachSym, Alloc<'_>>,
+    start: usize,
+    depth: u32,
+    max_depth: u32,
+) -> Result<(), VerifyError> {
+    if depth > max_depth {
+        return Err(VerifyError::DepthExceeded { depth, limit: max_depth });
+    }
+    match ir.expr(expr)? {
+        Expr::Const(_) => Ok(()),
+        Expr::Var(v) | Expr::Len(v) => push_unique_sym_from(out, start, ReachSym::Var(v)),
+        Expr::Neg(a) => collect_expr_syms(ir, a, out, start, depth + 1, max_depth),
+        Expr::Add(a, b) | Expr::Sub(a, b) | Expr::Mul(a, b) => {
+            collect_expr_syms(ir, a, out, start, depth + 1, max_depth)?;
+            collect_expr_syms(ir, b, out, start, depth + 1, max_depth)
+        }
+        Expr::App { func, arg } => {
+            push_unique_sym_from(out, start, ReachSym::Func(func))?;
+            collect_expr_syms(ir, arg, out, start, depth + 1, max_depth)
+        }
+        Expr::App2 { func, lhs, rhs } => {
+            push_unique_sym_from(out, start, ReachSym::Func(func))?;
+            collect_expr_syms(ir, lhs, out, start, depth + 1, max_depth)?;
+            collect_expr_syms(ir, rhs, out, start, depth + 1, max_depth)
+        }
+    }
+}
+
+/// Decomposes `pred` into `(assumptions ==> goal)`, classifies `goal`'s [`TheorySlice`],
+/// prunes all unreachable and out-of-slice assumptions by transitive variable/function
+/// reachability (Verus SOSP '24), and returns the isolated [`PrunedObligation`].
+pub fn prune_and_isolate_context<'alloc>(
+    ir: &VerifyIr<'_>,
+    pred: PredId,
+    scratch: Alloc<'alloc>,
+) -> Result<PrunedObligation<'alloc>, VerifyError> {
+    let goal = unwrap_goal(ir, pred)?;
+    let slice = classify_pred_theory(ir, goal)?;
+    prune_context_for_slice(ir, pred, slice, scratch)
+}
+
+/// Decomposes `pred` into `(assumptions ==> goal)` and prunes all assumptions unreachable from
+/// `goal` or incompatible with `target_slice` (Verus SOSP '24).
+pub fn prune_context_for_slice<'alloc>(
+    ir: &VerifyIr<'_>,
+    pred: PredId,
+    target_slice: TheorySlice,
+    scratch: Alloc<'alloc>,
+) -> Result<PrunedObligation<'alloc>, VerifyError> {
+    let max_depth = ir.limits().max_depth;
+    let mut all_assumptions: OwnVec<PredId, Alloc<'alloc>> = OwnVec::new_in(scratch);
+
+    let mut cur = pred;
+    let mut depth = 0u32;
+    while let Pred::Implies(lhs, rhs) = ir.pred(cur)? {
+        if depth > max_depth {
+            return Err(VerifyError::DepthExceeded { depth, limit: max_depth });
+        }
+        flatten_and_conjuncts(ir, lhs, &mut all_assumptions, depth + 1, max_depth)?;
+        cur = rhs;
+        depth += 1;
+    }
+    let goal = cur;
+
+    let m = all_assumptions.len();
+    if m == 0 {
+        return Ok(PrunedObligation {
+            kept_assumptions: OwnVec::new_in(scratch),
+            goal,
+            stats: PruneStats::ZERO,
+            slice: target_slice,
+        });
+    }
+
+    // Seed reachable symbols from the goal formula.
+    let mut reachable: OwnVec<ReachSym, Alloc<'alloc>> = OwnVec::new_in(scratch);
+    collect_pred_syms(ir, goal, &mut reachable, 0, 0, max_depth)?;
+    let goal_is_ground = reachable.is_empty();
+
+    // Collect symbol spans and theory eligibility for every assumption conjunct.
+    let mut hyp_syms: OwnVec<ReachSym, Alloc<'alloc>> = OwnVec::new_in(scratch);
+    let mut hyp_spans: OwnVec<(usize, usize), Alloc<'alloc>> = OwnVec::new_in(scratch);
+    let mut eligible: OwnVec<u8, Alloc<'alloc>> = OwnVec::new_in(scratch);
+    let mut kept_flags: OwnVec<u8, Alloc<'alloc>> = OwnVec::new_in(scratch);
+    hyp_spans.try_reserve(m).map_err(|_| VerifyError::AllocFailure)?;
+    eligible.try_reserve(m).map_err(|_| VerifyError::AllocFailure)?;
+    kept_flags.try_reserve(m).map_err(|_| VerifyError::AllocFailure)?;
+
+    let mut i = 0;
+    while i < m {
+        let h = all_assumptions[i];
+        let h_slice = classify_pred_theory(ir, h)?;
+        let is_ok = hypothesis_compatible_with_slice(h_slice, target_slice);
+        eligible.try_push(if is_ok { 1 } else { 0 }).map_err(|_| VerifyError::AllocFailure)?;
+
+        let start = hyp_syms.len();
+        collect_pred_syms(ir, h, &mut hyp_syms, start, 0, max_depth)?;
+        let len = hyp_syms.len() - start;
+        hyp_spans.try_push((start, len)).map_err(|_| VerifyError::AllocFailure)?;
+
+        // Always keep eligible ground assumptions (e.g. `false` or `1 == 2`) and all eligible
+        // assumptions when the goal itself has zero symbols (contradiction proof).
+        let keep_init = is_ok && (len == 0 || goal_is_ground);
+        kept_flags
+            .try_push(if keep_init { 1 } else { 0 })
+            .map_err(|_| VerifyError::AllocFailure)?;
+        i += 1;
+    }
+
+    // Transitive variable/predicate reachability fixpoint from `goal`.
+    if !goal_is_ground {
+        let mut changed = true;
+        while changed {
+            changed = false;
+            let mut idx = 0;
+            while idx < m {
+                if eligible[idx] != 0 && kept_flags[idx] == 0 {
+                    let (start, len) = hyp_spans[idx];
+                    let slice_syms = &hyp_syms.as_slice()[start..start + len];
+                    if shares_any_sym(slice_syms, reachable.as_slice()) {
+                        kept_flags[idx] = 1;
+                        let mut s = 0;
+                        while s < len {
+                            push_unique_sym_from(&mut reachable, 0, hyp_syms[start + s])?;
+                            s += 1;
+                        }
+                        changed = true;
+                    }
+                }
+                idx += 1;
+            }
+        }
+    }
+
+    let mut kept_assumptions: OwnVec<PredId, Alloc<'alloc>> = OwnVec::new_in(scratch);
+    let mut kept_count = 0u32;
+    let mut pruned_count = 0u32;
+    let mut k = 0;
+    while k < m {
+        if kept_flags[k] != 0 {
+            kept_assumptions
+                .try_push(all_assumptions[k])
+                .map_err(|_| VerifyError::AllocFailure)?;
+            kept_count = kept_count.saturating_add(1);
+        } else {
+            pruned_count = pruned_count.saturating_add(1);
+        }
+        k += 1;
+    }
+
+    Ok(PrunedObligation {
+        kept_assumptions,
+        goal,
+        stats: PruneStats { kept_assumptions: kept_count, pruned_assumptions: pruned_count },
+        slice: target_slice,
+    })
+}
+
+/// Partitions `obligations` into isolated [`TheorySlice`] buckets based on each obligation's
+/// goal formula (ignoring unrelated/out-of-slice outer hypotheses).
+pub fn partition_obligations_by_theory<'alloc>(
+    ir: &VerifyIr<'_>,
+    obligations: &[VcObligation],
+    scratch: Alloc<'alloc>,
+) -> Result<TheoryPartition<'alloc>, VerifyError> {
+    let mut part = TheoryPartition {
+        linear_int: OwnVec::new_in(scratch),
+        bit_vector: OwnVec::new_in(scratch),
+        nonlinear_arith: OwnVec::new_in(scratch),
+    };
+    let mut i = 0;
+    while i < obligations.len() {
+        let ob = obligations[i];
+        let goal = unwrap_goal(ir, ob.pred)?;
+        let slice = classify_pred_theory(ir, goal)?;
+        match slice {
+            TheorySlice::LinearInt => {
+                part.linear_int.try_push(ob).map_err(|_| VerifyError::AllocFailure)?;
+            }
+            TheorySlice::BitVector => {
+                part.bit_vector.try_push(ob).map_err(|_| VerifyError::AllocFailure)?;
+            }
+            TheorySlice::NonlinearArith => {
+                part.nonlinear_arith.try_push(ob).map_err(|_| VerifyError::AllocFailure)?;
+            }
+        }
+        i += 1;
+    }
+    Ok(part)
+}
+
+// ============================================================================
+// Thrust-style Prophecy Variable Support for `&mut` Borrows (PLDI '25)
+// ============================================================================
+
+/// Synthesizes fresh `(current, prophecy)` variables (`*r`, `^r`) with `owner`'s exact
+/// [`crate::ir::IntSort`] to model `let r = &mut owner;` without heap modeling.
+pub fn bind_mut_borrow_prophecy<'id>(
+    ir: &mut VerifyIr<'id>,
+    owner: VarId,
+    alloc: &BrandedAlloc<'id, Alloc<'_>>,
+) -> Result<ProphecyHandle, VerifyError> {
+    let current = ir.add_synthetic_var(owner, "_cur", alloc)?;
+    let prophecy = ir.add_synthetic_var(owner, "_proph", alloc)?;
+    Ok(ProphecyHandle { owner, current, prophecy })
+}
+
+/// Lowers a contract-summarized `&mut` borrow call (`callee(&mut owner)` establishing
+/// `binding.post_invariant` over `binding.current` (`*r`) and `binding.prophecy` (`^r`))
+/// into a pure prophecy-resolved [`StmtId`] sequence (`current = owner; assume(inv); owner = prophecy`).
+pub fn lower_mut_borrow_call<'id>(
+    ir: &mut VerifyIr<'id>,
+    binding: ProphecyBinding,
+    alloc: &BrandedAlloc<'id, Alloc<'_>>,
+) -> Result<StmtId, VerifyError> {
+    let owner_e = ir.var(binding.owner, alloc)?;
+    let proph_e = ir.var(binding.prophecy, alloc)?;
+    let init_cur = ir.assign(binding.current, owner_e, alloc)?;
+    let assume_inv = ir.assume_stmt(binding.post_invariant, alloc)?;
+    let resolve_owner = ir.assign(binding.owner, proph_e, alloc)?;
+    ir.seq(&[init_cur, assume_inv, resolve_owner], alloc)
+}
+
+/// Lowers an inline `&mut` borrow scope whose `borrow_body` mutates `binding.current` (`*r`)
+/// into a verified prophecy-resolution [`StmtId`] sequence:
+/// `current = owner; borrow_body; prophecy = current; assert(post_invariant, label); owner = prophecy`.
+pub fn lower_mut_borrow_scope<'id>(
+    ir: &mut VerifyIr<'id>,
+    binding: ProphecyBinding,
+    borrow_body: StmtId,
+    label: u32,
+    alloc: &BrandedAlloc<'id, Alloc<'_>>,
+) -> Result<StmtId, VerifyError> {
+    let owner_e = ir.var(binding.owner, alloc)?;
+    let cur_e = ir.var(binding.current, alloc)?;
+    let proph_e = ir.var(binding.prophecy, alloc)?;
+    let init_cur = ir.assign(binding.current, owner_e, alloc)?;
+    let resolve_proph = ir.assign(binding.prophecy, cur_e, alloc)?;
+    let check_inv = ir.assert_stmt(binding.post_invariant, label, alloc)?;
+    let write_back = ir.assign(binding.owner, proph_e, alloc)?;
+    ir.seq(&[init_cur, borrow_body, resolve_proph, check_inv, write_back], alloc)
+}
+
+/// Propagates a sequence of resolved `&mut` borrow [`ProphecyBinding`]s backward through
+/// `post_pred` (Thrust PLDI '25 WP rule): for each binding in reverse order, substitutes
+/// `owner := prophecy` in `post_pred` and guards by `post_invariant[current := owner]`.
+pub fn propagate_prophecy_bindings<'id>(
+    ir: &mut VerifyIr<'id>,
+    bindings: &[ProphecyBinding],
+    post_pred: PredId,
+    alloc: &BrandedAlloc<'id, Alloc<'_>>,
+) -> Result<PredId, VerifyError> {
+    let limits = ir.limits();
+    let mut budget = StepBudget::new(limits.max_steps);
+    let mut vc_gen = VcGen { ir, budget: &mut budget, plant_drop_inductive: false };
+    let mut cur_pred = post_pred;
+    let mut i = bindings.len();
+    while i > 0 {
+        i -= 1;
+        let b = bindings[i];
+        let proph_e = vc_gen.ir.var(b.prophecy, alloc)?;
+        let owner_e = vc_gen.ir.var(b.owner, alloc)?;
+        let renamed_post = vc_gen.subst_var_in_pred(cur_pred, b.owner, proph_e, 0, alloc)?;
+        let bound_inv = vc_gen.subst_var_in_pred(b.post_invariant, b.current, owner_e, 0, alloc)?;
+        cur_pred = vc_gen.ir.implies(bound_inv, renamed_post, alloc)?;
+    }
+    Ok(cur_pred)
+}
+
+/// Generates all unbounded inductive VCs for `contract` after propagating post-body `&mut` borrow
+/// [`ProphecyBinding`]s into `contract.ensures`.
+pub fn generate_vcs_with_prophecies<'id>(
+    ir: &mut VerifyIr<'id>,
+    contract: &FnContract,
+    prophecies: &[ProphecyBinding],
+    alloc: &BrandedAlloc<'id, Alloc<'_>>,
+) -> Result<VcSet<'id>, VerifyError> {
+    let propagated_ensures = propagate_prophecy_bindings(ir, prophecies, contract.ensures, alloc)?;
+    let resolved_contract = FnContract { ensures: propagated_ensures, ..*contract };
+    generate_vcs(ir, &resolved_contract, alloc)
 }

@@ -3,10 +3,10 @@
 
 use blaze_own::Inline;
 
-use crate::flow::{BorrowKind, Bound, Flow, FlowBuilder, Loan, Local, Operand, Place, Point, Span, Stmt};
+use crate::flow::{BorrowKind, Bound, Flow, FlowBuilder, Loan, Local, Operand, Place, Point, Proj, Span, Stmt, StmtKind};
 use crate::record::Plant;
 
-use super::solver::{LIMIT, Meter, solve};
+use super::solver::{LIMIT, Meter, solve, solve_with_stats};
 use super::{BorrowFinding, TierOne, facts, tier_one, tier_two_oracle, tier_two_oracle_counted};
 
 const SPAN: Span = Span { lo: 4, hi: 7 };
@@ -532,4 +532,311 @@ fn nested_chain_origins_scale_without_n5_blowup_and_stay_sound() {
         .expect("dead-end dead chain must be pruned in O(L + D), not O(L * D) = ~16,384 steps");
     assert!(out.is_empty(), "dead-end dead chain emits no projected edges");
     assert!(proj_meter.used() < 2_000, "pruned project steps={} must stay linear", proj_meter.used());
+}
+
+/// Polonius Alpha test (a): NLL Problem Case #3 (conditional `&mut` return).
+///
+/// `match map.get_mut(&key) { Some(v) => return v, None => { map.insert(..); map.get_mut(..) } }`
+/// Location-insensitive Tier 1 refuses because the loan flows into `'m` on `Some`, while Polonius
+/// Alpha's lazy localized `(origin, point)` traversal proves `o_res` is dead on entry to `None`,
+/// skips the `None` branch completely for `L0`, and accepts with zero findings.
+#[test]
+fn polonius_alpha_nll_problem_case_3_conditional_mut_return() {
+    let mut b = FlowBuilder::new_in(7, 1, crate::test_alloc());
+    let om = b.origin(true);
+    let (o1, o_res, o2, o3) = (b.origin(false), b.origin(false), b.origin(false), b.origin(false));
+    b.mentions(0, om);
+    b.mentions(1, om);
+    b.mentions(2, o1);
+    b.mentions(3, o_res);
+    b.mentions(4, o2);
+    b.mentions(6, o3);
+    let star = b.project(Place(1), Proj::Deref);
+    let (entry, some_blk, none_blk, exit_blk) = (b.block(), b.block(), b.block(), b.block());
+
+    b.start(entry);
+    b.borrow(Place(2), BorrowKind::Mut, star, o1, SPAN);
+    b.subset(om, o1);
+    b.call(&[Operand::Move(Place(2))], Place(3), SPAN);
+    b.subset(o1, o_res);
+    b.switch(Place(3), &[some_blk, none_blk], SPAN);
+
+    b.start(some_blk);
+    b.assign(Place(0), Operand::Move(Place(3)), SPAN);
+    b.subset(o_res, om);
+    b.goto(exit_blk, SPAN);
+
+    b.start(none_blk);
+    let ins = b.borrow(Place(4), BorrowKind::TwoPhase, star, o2, SPAN);
+    b.stmt(StmtKind::Activate(ins), SPAN);
+    b.call(&[Operand::Move(Place(4)), Operand::Const], Place(5), SPAN);
+    b.borrow(Place(6), BorrowKind::Mut, star, o3, SPAN);
+    b.call(&[Operand::Move(Place(6))], Place(0), SPAN);
+    b.subset(o3, om);
+    b.goto(exit_blk, SPAN);
+
+    b.start(exit_blk);
+    b.ret(SPAN);
+
+    let flow = b.finish().expect("NLL problem case #3 flow builds");
+    let f = facts(&flow, crate::test_alloc()).expect("facts converge");
+    assert_eq!(tier_one(&flow, &f, Plant::None, crate::test_alloc()), Ok(TierOne::Refused));
+
+    let mut meter = Meter::new(LIMIT);
+    let (found, stats) = solve_with_stats("nll_problem_case_3", &flow, &f, Plant::None, crate::test_alloc(), &mut meter)
+        .expect("lazy Polonius Alpha solver converges");
+    let oracle = tier_two_oracle(&flow, &f, Plant::None, crate::test_alloc()).expect("oracle converges");
+    assert_eq!(found.as_slice(), oracle.as_slice());
+    assert!(found.is_empty(), "conditional &mut return must be accepted by Polonius Alpha: {found:?}");
+    assert!(stats.loans_traversed >= 1, "at least one candidate loan must be lazily traversed");
+    assert!(stats.visited_states > 0);
+
+    let cartesian = (2 * flow.stmts.len()) * (flow.origins as usize);
+    assert!(
+        (stats.visited_states as usize) < cartesian,
+        "lazy traversal visited={} must stay strictly below full cartesian product={cartesian}",
+        stats.visited_states
+    );
+    assert!(
+        crate::soundness_oracle::check_flow_soundness_against_oracle(&flow, crate::test_alloc()).is_sound(),
+        "soundness oracle must agree on NLL problem case #3"
+    );
+    let rec = crate::check(&flow, crate::test_alloc()).expect("full check succeeds");
+    assert!(rec.proof.is_some(), "clean conditional &mut return must mint proof");
+}
+
+/// Polonius Alpha test (b): lending-iterator / mutable-cursor advancement loop.
+///
+/// Each iteration borrows `(*cursor).value` (escaping to `'a`) and `(*cursor).next`, then
+/// reassigns `cursor = next_node` on the loop backedge — killing both loans before the next
+/// iteration reborrows `*cursor`. Tier 1 refuses (ignores kills); Polonius Alpha accepts via
+/// GEN/KILL pruning on the lazy `(origin, point)` walk.
+#[test]
+fn polonius_alpha_lending_iterator_loop_pattern() {
+    let mut b = FlowBuilder::new_in(6, 1, crate::test_alloc());
+    let oa = b.origin(true);
+    let (o_cur, o_val, o_next, o_opt) = (
+        b.origin(false),
+        b.origin(false),
+        b.origin(false),
+        b.origin(false),
+    );
+    b.mentions(0, oa);
+    b.mentions(1, o_cur);
+    b.mentions(2, o_val);
+    b.mentions(3, o_next);
+    b.mentions(4, o_opt);
+    let star = b.project(Place(1), Proj::Deref);
+    let value_p = b.project(star, Proj::Field(0));
+    let next_p = b.project(star, Proj::Field(1));
+    let (entry, head, step, out) = (b.block(), b.block(), b.block(), b.block());
+
+    b.start(entry);
+    b.assign(Place(0), Operand::Const, SPAN);
+    b.goto(head, SPAN);
+
+    b.start(head);
+    b.borrow(Place(2), BorrowKind::Mut, value_p, o_val, SPAN);
+    b.subset(o_cur, o_val);
+    b.call(&[Operand::Move(Place(2))], Place(5), SPAN);
+    b.subset(o_val, oa);
+    b.borrow(Place(3), BorrowKind::Mut, next_p, o_next, SPAN);
+    b.subset(o_cur, o_next);
+    b.call(&[Operand::Move(Place(3))], Place(4), SPAN);
+    b.subset(o_next, o_opt);
+    b.switch(Place(4), &[step, out], SPAN);
+
+    b.start(step);
+    // Reassigning `Place(1)` kills both loans on `(*_1).value` and `(*_1).next`.
+    b.assign(Place(1), Operand::Move(Place(4)), SPAN);
+    b.subset(o_opt, o_cur);
+    b.goto(head, SPAN);
+
+    b.start(out);
+    b.ret(SPAN);
+
+    let flow = b.finish().expect("lending iterator flow builds");
+    let f = facts(&flow, crate::test_alloc()).expect("facts converge");
+    assert_eq!(tier_one(&flow, &f, Plant::None, crate::test_alloc()), Ok(TierOne::Refused));
+
+    let mut meter = Meter::new(LIMIT);
+    let (found, stats) = solve_with_stats("lending_iterator_next", &flow, &f, Plant::None, crate::test_alloc(), &mut meter)
+        .expect("lazy Polonius Alpha solver converges on lending iterator loop");
+    let oracle = tier_two_oracle(&flow, &f, Plant::None, crate::test_alloc()).expect("oracle converges");
+    assert_eq!(found.as_slice(), oracle.as_slice());
+    assert!(found.is_empty(), "lending iterator loop must be accepted: {found:?}");
+    assert!(stats.loans_traversed >= 1);
+    assert!(stats.visited_states > 0);
+    assert!(
+        crate::soundness_oracle::check_flow_soundness_against_oracle(&flow, crate::test_alloc()).is_sound(),
+        "soundness oracle must agree on lending iterator loop"
+    );
+    let rec = crate::check(&flow, crate::test_alloc()).expect("full check succeeds");
+    assert!(rec.proof.is_some(), "lending iterator loop must mint proof");
+}
+
+/// Polonius Alpha test (c): lazy traversal skips unreachable dead `(region, point)` pairs.
+///
+/// Builds a body with 64 unrelated/dead origins spanning 64 CFG blocks (`> 30,000` Cartesian
+/// `(origin, point)` pairs) alongside one active short-lived conflicting loan in a separate
+/// branch. Proves `stats.visited_states` stays tiny (`<= 8`), strictly skipping all dead pairs.
+#[test]
+fn polonius_alpha_lazy_traversal_skips_unreachable_dead_region_point_pairs() {
+    const DEAD_ORIGINS: u32 = 64;
+    const DEAD_BLOCKS: usize = 64;
+
+    // Locals: 0 = ret, 1 = borrowed arg, 2 = active ref, 3 = branch discr, 4..4+DEAD_ORIGINS = dead locals.
+    let mut b = FlowBuilder::new_in(4 + DEAD_ORIGINS, 3, crate::test_alloc());
+    let o_active = b.origin(false);
+    b.mentions(2, o_active);
+
+    let mut dead_origins = std::vec::Vec::with_capacity(DEAD_ORIGINS as usize);
+    for i in 0..DEAD_ORIGINS {
+        let od = b.origin(false);
+        b.mentions(4 + i, od);
+        dead_origins.push(od);
+    }
+
+    let entry = b.block();
+    let active_blk = b.block();
+    let mut dead_blks = std::vec::Vec::with_capacity(DEAD_BLOCKS);
+    for _ in 0..DEAD_BLOCKS {
+        dead_blks.push(b.block());
+    }
+    let exit_blk = b.block();
+
+    b.start(entry);
+    b.assign(Place(0), Operand::Const, SPAN);
+    b.switch(Place(3), &[active_blk, dead_blks[0]], SPAN);
+
+    // Active branch: borrow `Place(1)`, immediately overwrite (conflict + kill), then use ref.
+    b.start(active_blk);
+    let active_loan = b.borrow(Place(2), BorrowKind::Shared, Place(1), o_active, SPAN);
+    let conflict_stmt = b.assign(Place(1), Operand::Const, SPAN);
+    b.call(&[Operand::Copy(Place(2))], Place(0), SPAN);
+    b.goto(exit_blk, SPAN);
+
+    // 64 blocks full of unrelated subset chains across 64 origins that `active_loan` never reaches.
+    for bi in 0..DEAD_BLOCKS {
+        b.start(dead_blks[bi]);
+        let oi = bi % (DEAD_ORIGINS as usize - 1);
+        let local_a = 4 + oi as u32;
+        let local_b = 4 + (oi as u32) + 1;
+        b.assign(Place(local_a), Operand::Const, SPAN);
+        b.subset(dead_origins[oi], dead_origins[oi + 1]);
+        b.assign(Place(local_b), Operand::Copy(Place(local_a)), SPAN);
+        b.subset(dead_origins[oi + 1], dead_origins[oi]);
+        let next = if bi + 1 == DEAD_BLOCKS { exit_blk } else { dead_blks[bi + 1] };
+        b.goto(next, SPAN);
+    }
+
+    b.start(exit_blk);
+    b.ret(SPAN);
+
+    let flow = b.finish().expect("sparse lazy-skip flow builds");
+    let f = facts(&flow, crate::test_alloc()).expect("facts converge");
+    assert_eq!(tier_one(&flow, &f, Plant::None, crate::test_alloc()), Ok(TierOne::Refused));
+
+    let mut meter = Meter::new(LIMIT);
+    let (found, stats) = solve_with_stats("lazy_skip_dead_pairs", &flow, &f, Plant::None, crate::test_alloc(), &mut meter)
+        .expect("lazy traversal succeeds");
+    let oracle = tier_two_oracle(&flow, &f, Plant::None, crate::test_alloc()).expect("oracle converges");
+    assert_eq!(found.as_slice(), oracle.as_slice());
+    assert_eq!(
+        found.as_slice(),
+        &[BorrowFinding::Invalidated {
+            at: Point::start(conflict_stmt),
+            loan: active_loan,
+            span: SPAN,
+            returned: false,
+        }]
+    );
+
+    let cartesian = (2 * flow.stmts.len()) * (flow.origins as usize);
+    assert!(cartesian > 25_000, "test must exercise a large Cartesian (origin, point) space: {cartesian}");
+    assert_eq!(stats.loans_traversed, 1, "only the single active loan should be traversed");
+    assert!(
+        stats.visited_states > 0 && stats.visited_states <= 8,
+        "lazy traversal must visit only reachable states on the active loan path (visited={}, cartesian={cartesian})",
+        stats.visited_states
+    );
+}
+
+/// Polonius Alpha test (d): opaque/escaping dead-region soundness negative control (`rust-lang/rust#150551`).
+///
+/// A local borrow `L0` of `x` flows at `Mid(s1)` through a completely DEAD intermediate bridge
+/// origin `o_dead_bridge` into an opaque/escaping placeholder origin `o_opaque` (not mentioned by
+/// any local at intermediate statements). The borrowing temporary `_2` dies immediately after `s1`.
+/// Subsequent conflicting `&mut x` and `StorageDead(x)` MUST BOTH be caught as `Invalidated`
+/// (`returned: true`) — never silently dropped when `o_loan` and `o_dead_bridge` go dead!
+#[test]
+fn polonius_alpha_opaque_escaping_region_dead_bridge_soundness_negative_control() {
+    // Locals: 0 = opaque return value (`o_ret`), 1 = stack local `x`, 2 = dead borrow temp `r`,
+    // 3 = conflicting `&mut x` temp.
+    let mut b = FlowBuilder::new_in(4, 0, crate::test_alloc());
+    let o_opaque = b.origin(true); // Escaping opaque-type lifetime (no local mentions it directly).
+    let o_loan = b.origin(false);
+    let o_dead_bridge = b.origin(false); // Mentioned by NO local anywhere (dead bridge!).
+    let o_ret = b.origin(false);
+    let o_mut = b.origin(false);
+    b.mentions(0, o_ret);
+    b.mentions(2, o_loan);
+    b.mentions(3, o_mut);
+
+    let blk = b.block();
+    b.start(blk);
+    b.stmt(StmtKind::StorageLive(Local(1)), SPAN);
+    b.assign(Place(1), Operand::Const, SPAN);
+    // `r = &x [L0 in o_loan]`, escaping through dead bridge `o_dead_bridge` into `o_opaque`.
+    let escaping_loan = b.borrow(Place(2), BorrowKind::Shared, Place(1), o_loan, SPAN);
+    b.subset(o_loan, o_dead_bridge);
+    b.subset(o_dead_bridge, o_opaque);
+    // `_2` is never used again: both `o_loan` and `o_dead_bridge` are DEAD from here on!
+    // Conflicting `&mut x` (non-killing invalidation) while `o_opaque` holds `escaping_loan`.
+    let mut_loan = b.borrow(Place(3), BorrowKind::Mut, Place(1), o_mut, SPAN);
+    // Opaque return value captures `o_opaque` into return place `_0`.
+    b.assign(Place(0), Operand::Const, SPAN);
+    b.subset(o_opaque, o_ret);
+    // `x` goes out of scope while borrowed by the escaping opaque return!
+    let dead_conflict = b.stmt(StmtKind::StorageDead(Local(1)), SPAN);
+    b.ret(SPAN);
+
+    let flow = b.finish().expect("opaque dead-region soundness control builds");
+    let mut_conflict = flow.loan(mut_loan).at;
+    let f = facts(&flow, crate::test_alloc()).expect("facts converge");
+    assert_eq!(tier_one(&flow, &f, Plant::None, crate::test_alloc()), Ok(TierOne::Refused));
+
+    let mut meter = Meter::new(LIMIT);
+    let (found, stats) = solve_with_stats("opaque_dead_region_control", &flow, &f, Plant::None, crate::test_alloc(), &mut meter)
+        .expect("lazy solver converges on opaque dead-region control");
+    let oracle = tier_two_oracle(&flow, &f, Plant::None, crate::test_alloc()).expect("oracle converges");
+    assert_eq!(found.as_slice(), oracle.as_slice());
+    assert_eq!(
+        found.as_slice(),
+        &[
+            BorrowFinding::Invalidated {
+                at: Point::start(mut_conflict),
+                loan: escaping_loan,
+                span: SPAN,
+                returned: true,
+            },
+            BorrowFinding::Invalidated {
+                at: Point::start(dead_conflict),
+                loan: escaping_loan,
+                span: SPAN,
+                returned: true,
+            },
+        ],
+        "opaque/escaping region guard must catch both conflicting &mut and StorageDead"
+    );
+    assert!(
+        stats.opaque_guard_preservations > 0,
+        "opaque/escaping placeholder guard must fire across intermediate CFG edges"
+    );
+    assert!(
+        crate::soundness_oracle::check_flow_soundness_against_oracle(&flow, crate::test_alloc()).is_sound(),
+        "soundness oracle must confirm no soundness hole on opaque escaping region"
+    );
+    let rec = crate::check(&flow, crate::test_alloc()).expect("full check runs");
+    assert!(rec.proof.is_none(), "dangling opaque-region borrow MUST be refused");
 }
