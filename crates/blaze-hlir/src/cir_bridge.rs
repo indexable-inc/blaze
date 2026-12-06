@@ -6,13 +6,13 @@
 //! eliminating duplicate CPU/GPU lowering backends.
 
 use core::alloc::Allocator;
-use core::fmt;
 
 use blaze_own::{BrandedAlloc, LinearGuard, UnmanagedVec};
 
 use crate::ir::{
     AddrSpace, BinaryOp, EffectMask, FusedSink, FusedStage, HlirModule, HlirTy, MonoidOp, NodeId,
-    NodeKind, NumericPolicy, RegionKind, ScalarTy, UnaryOp, Uniformity, ValId,
+    NodeKind, NumericPolicy, RegionKind, ScalarTy, UnaryOp, Uniformity, ValId, u32_to_usize,
+    u64_from_u32, u64_low_u32, usize_to_u32_sat,
 };
 use crate::verify::{HlirVerifyError, VerifiedHlir, verify_module};
 
@@ -20,7 +20,7 @@ use crate::verify::{HlirVerifyError, VerifiedHlir, verify_module};
 pub const MAX_CIR_INPUTS: usize = 32;
 
 /// Tensor shape descriptor mirrored from `blaze-cir`.
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub struct CirShape {
     pub dims: [u32; 4],
     pub rank: u8,
@@ -29,19 +29,26 @@ pub struct CirShape {
 impl CirShape {
     #[inline]
     pub const fn elem_count(self) -> u32 {
-        let r = if self.rank <= 4 { self.rank as usize } else { 4 };
+        let [d0, d1, d2, d3] = self.dims;
         let mut total: u64 = 1;
-        let mut i = 0;
-        while i < r {
-            total = total.saturating_mul(self.dims[i] as u64);
-            i += 1;
+        if self.rank >= 1 {
+            total = total.saturating_mul(u64_from_u32(d0));
         }
-        if total > u32::MAX as u64 { u32::MAX } else { total as u32 }
+        if self.rank >= 2 {
+            total = total.saturating_mul(u64_from_u32(d1));
+        }
+        if self.rank >= 3 {
+            total = total.saturating_mul(u64_from_u32(d2));
+        }
+        if self.rank >= 4 {
+            total = total.saturating_mul(u64_from_u32(d3));
+        }
+        if total > u64_from_u32(u32::MAX) { u32::MAX } else { u64_low_u32(total) }
     }
 }
 
 /// Scalar type descriptor bridged from `blaze-cir`.
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub enum CirScalarTy {
     F32,
     F64,
@@ -64,7 +71,7 @@ impl CirScalarTy {
 }
 
 /// Elementwise operator descriptor bridged from `blaze-cir`.
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub enum CirElemOp {
     Add,
     Sub,
@@ -75,7 +82,7 @@ pub enum CirElemOp {
 }
 
 /// Associative reduction monoid descriptor bridged from `blaze-cir`.
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub enum CirMonoidOp {
     Add,
     Mul,
@@ -106,7 +113,7 @@ impl CirMonoidOp {
 }
 
 /// Numeric policy descriptor bridged from `blaze-cir`.
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub struct CirNumericPolicy {
     pub reassociate: bool,
     pub contract_fma: bool,
@@ -127,7 +134,7 @@ impl CirNumericPolicy {
 }
 
 /// Structured CIR compute operation bridged into RVSDG `blaze-hlir`.
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub enum CirOpDesc {
     Input { slot: u16 },
     Map { inputs: [u32; 2], arity: u8, op: CirElemOp },
@@ -137,7 +144,7 @@ pub enum CirOpDesc {
 }
 
 /// One live CIR node handed to [`lower_cir_to_hlir`].
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub struct CirNodeDesc {
     pub op: CirOpDesc,
     pub shape: CirShape,
@@ -157,7 +164,7 @@ pub trait CirGraphSource {
 }
 
 /// Typed error returned by [`lower_cir_to_hlir`].
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub enum CirBridgeError {
     /// CIR graph has no primary output node.
     EmptyGraph,
@@ -171,25 +178,21 @@ pub enum CirBridgeError {
     Verify(HlirVerifyError),
 }
 
-impl fmt::Display for CirBridgeError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+impl CirBridgeError {
+    /// Static human-readable description without `core::fmt`.
+    #[inline]
+    pub const fn describe(&self) -> &'static str {
         match *self {
-            Self::EmptyGraph => f.write_str("CIR->HLIR bridge: graph has no output"),
-            Self::UnsupportedNode { node_idx } => {
-                write!(f, "CIR->HLIR bridge: node {node_idx} is missing or unsupported")
+            Self::EmptyGraph => "CIR->HLIR bridge: graph has no output",
+            Self::UnsupportedNode { .. } => "CIR->HLIR bridge: node is missing or unsupported",
+            Self::TooManyInputs { .. } => "CIR->HLIR bridge: exceeded max input buffers",
+            Self::InvalidProducer { .. } => {
+                "CIR->HLIR bridge: consumer references invalid producer"
             }
-            Self::TooManyInputs { max } => {
-                write!(f, "CIR->HLIR bridge: exceeded max {max} input buffers")
-            }
-            Self::InvalidProducer { consumer, producer } => {
-                write!(f, "CIR->HLIR bridge: node {consumer} references invalid producer {producer}")
-            }
-            Self::Verify(e) => write!(f, "CIR->HLIR bridge produced invalid HLIR: {e}"),
+            Self::Verify(ref e) => e.describe(),
         }
     }
 }
-
-impl core::error::Error for CirBridgeError {}
 
 /// Translates any [`CirGraphSource`] into a verified RVSDG [`HlirModule`].
 ///
@@ -208,7 +211,7 @@ pub fn lower_cir_to_hlir<'id, A: Allocator>(
     let Some(primary_out_u32) = source.cir_primary_output() else {
         return Err(CirBridgeError::EmptyGraph);
     };
-    let primary_out = primary_out_u32 as usize;
+    let primary_out = u32_to_usize(primary_out_u32);
     if primary_out >= n_count {
         return Err(CirBridgeError::UnsupportedNode { node_idx: primary_out });
     }
@@ -225,10 +228,10 @@ pub fn lower_cir_to_hlir<'id, A: Allocator>(
         }
         if let CirOpDesc::Input { slot } = desc.op {
             let s = usize::from(slot);
-            if s >= MAX_CIR_INPUTS {
+            let Some(slot_ty) = input_slot_tys.get_mut(s) else {
                 return Err(CirBridgeError::TooManyInputs { max: MAX_CIR_INPUTS });
-            }
-            input_slot_tys[s] = desc.ty.to_hlir();
+            };
+            *slot_ty = desc.ty.to_hlir();
             max_slot = max_slot.max(s + 1);
         }
     }
@@ -242,27 +245,32 @@ pub fn lower_cir_to_hlir<'id, A: Allocator>(
     // Function params: (in0, ..., in_{K-1}, out_buf, state0)
     // Function returns: (result_scalar_or_u32, final_state)
     let mut param_specs = [(HlirTy::State, Uniformity::Uniform, EffectMask::PURE); MAX_CIR_INPUTS + 2];
-    for s in 0..max_slot {
-        param_specs[s] = (
-            HlirTy::Ptr { elem: input_slot_tys[s], space: ptr_space },
+    for (dst, &slot_ty) in param_specs.iter_mut().zip(input_slot_tys.iter()).take(max_slot) {
+        *dst = (HlirTy::Ptr { elem: slot_ty, space: ptr_space }, Uniformity::Uniform, EffectMask::PURE);
+    }
+    let out_buf_param_idx = max_slot;
+    if let Some(slot) = param_specs.get_mut(out_buf_param_idx) {
+        *slot = (
+            HlirTy::Ptr { elem: out_elem_ty, space: ptr_space },
             Uniformity::Uniform,
             EffectMask::PURE,
         );
     }
-    let out_buf_param_idx = max_slot;
-    param_specs[out_buf_param_idx] =
-        (HlirTy::Ptr { elem: out_elem_ty, space: ptr_space }, Uniformity::Uniform, EffectMask::PURE);
     let state_param_idx = max_slot + 1;
-    param_specs[state_param_idx] = (HlirTy::State, Uniformity::Uniform, EffectMask::PURE);
+    if let Some(slot) = param_specs.get_mut(state_param_idx) {
+        *slot = (HlirTy::State, Uniformity::Uniform, EffectMask::PURE);
+    }
 
     let mut module = LinearGuard::new(HlirModule::new(), |m: HlirModule<'id>| m.free(alloc));
-    let root = module.create_region(
-        alloc,
-        RegionKind::FuncRoot,
-        &param_specs[..=state_param_idx],
-    );
-    let out_buf_val = module.region_params(root)[out_buf_param_idx];
-    let mut cur_state = module.region_params(root)[state_param_idx];
+    let param_slice = param_specs.get(..=state_param_idx).unwrap_or(&param_specs);
+    let root = module.create_region(alloc, RegionKind::FuncRoot, param_slice);
+    let Some(&out_buf_val) = module.region_params(root).get(out_buf_param_idx) else {
+        return Err(CirBridgeError::TooManyInputs { max: MAX_CIR_INPUTS });
+    };
+    let Some(&init_cur_state) = module.region_params(root).get(state_param_idx) else {
+        return Err(CirBridgeError::TooManyInputs { max: MAX_CIR_INPUTS });
+    };
+    let mut cur_state = init_cur_state;
 
     let mut root_nodes = LinearGuard::new(UnmanagedVec::new(), |v: UnmanagedVec<'id, NodeId>| v.free(alloc));
     let mut node_vals = LinearGuard::new(UnmanagedVec::new(), |v: UnmanagedVec<'id, ValId>| v.free(alloc));
@@ -283,11 +291,15 @@ pub fn lower_cir_to_hlir<'id, A: Allocator>(
 
         match desc.op {
             CirOpDesc::Input { slot } => {
-                let ptr_val = module.region_params(root)[usize::from(slot)];
-                node_buf_vals.as_mut_slice()[idx] = ptr_val;
+                let Some(&ptr_val) = module.region_params(root).get(usize::from(slot)) else {
+                    return Err(CirBridgeError::TooManyInputs { max: MAX_CIR_INPUTS });
+                };
+                if let Some(entry) = node_buf_vals.as_mut_slice().get_mut(idx) {
+                    *entry = ptr_val;
+                }
                 // Only materialize a `Source` stream if a stream consumer will use it; always safe
                 // when the input feeds `Map`/`Reduce`. For `MatMul`-only inputs we still record `ptr_val`.
-                let used_by_stream = is_used_by_stream_op(source, idx as u32);
+                let used_by_stream = is_used_by_stream_op(source, usize_to_u32_sat(idx));
                 if used_by_stream {
                     let src_n = module.push_node(
                         alloc,
@@ -301,15 +313,17 @@ pub fn lower_cir_to_hlir<'id, A: Allocator>(
                         ],
                     );
                     root_nodes.push(alloc, src_n);
-                    node_vals.as_mut_slice()[idx] = module.node_outputs(src_n)[0];
+                    if let Some(entry) = node_vals.as_mut_slice().get_mut(idx) {
+                        *entry = module.node_outputs(src_n)[0];
+                    }
                     cur_state = module.node_outputs(src_n)[1];
-                } else {
-                    node_vals.as_mut_slice()[idx] = ptr_val;
+                } else if let Some(entry) = node_vals.as_mut_slice().get_mut(idx) {
+                    *entry = ptr_val;
                 }
             }
 
             CirOpDesc::Map { inputs, arity, op } => {
-                let a_idx = inputs[0] as usize;
+                let a_idx = u32_to_usize(inputs[0]);
                 let a_val = node_vals.as_slice().get(a_idx).copied().unwrap_or(ValId(u32::MAX));
                 if a_val.0 == u32::MAX {
                     return Err(CirBridgeError::InvalidProducer {
@@ -319,7 +333,7 @@ pub fn lower_cir_to_hlir<'id, A: Allocator>(
                 }
 
                 let (map_input, body_r) = if arity >= 2 && inputs[0] != inputs[1] {
-                    let b_idx = inputs[1] as usize;
+                    let b_idx = u32_to_usize(inputs[1]);
                     let b_val = node_vals.as_slice().get(b_idx).copied().unwrap_or(ValId(u32::MAX));
                     if b_val.0 == u32::MAX {
                         return Err(CirBridgeError::InvalidProducer {
@@ -356,12 +370,14 @@ pub fn lower_cir_to_hlir<'id, A: Allocator>(
                     &[(HlirTy::Stream { elem, len }, Uniformity::Uniform, EffectMask::PURE)],
                 );
                 root_nodes.push(alloc, map_n);
-                node_vals.as_mut_slice()[idx] = module.node_outputs(map_n)[0];
+                if let Some(entry) = node_vals.as_mut_slice().get_mut(idx) {
+                    *entry = module.node_outputs(map_n)[0];
+                }
             }
 
             CirOpDesc::Reduce { input, op, .. } => {
                 let in_val =
-                    node_vals.as_slice().get(input as usize).copied().unwrap_or(ValId(u32::MAX));
+                    node_vals.as_slice().get(u32_to_usize(input)).copied().unwrap_or(ValId(u32::MAX));
                 if in_val.0 == u32::MAX {
                     return Err(CirBridgeError::InvalidProducer { consumer: idx, producer: input });
                 }
@@ -378,19 +394,22 @@ pub fn lower_cir_to_hlir<'id, A: Allocator>(
                     &[(HlirTy::Scalar(elem), Uniformity::Uniform, EffectMask::PURE)],
                 );
                 root_nodes.push(alloc, red_n);
-                node_vals.as_mut_slice()[idx] = module.node_outputs(red_n)[0];
+                if let Some(entry) = node_vals.as_mut_slice().get_mut(idx) {
+                    *entry = module.node_outputs(red_n)[0];
+                }
             }
 
             CirOpDesc::FusedMapReduce { input, map_op, reduce_op, .. } => {
                 let src_buf = node_buf_vals
                     .as_slice()
-                    .get(input as usize)
+                    .get(u32_to_usize(input))
                     .copied()
                     .unwrap_or(ValId(u32::MAX));
                 if src_buf.0 == u32::MAX {
                     return Err(CirBridgeError::InvalidProducer { consumer: idx, producer: input });
                 }
-                let in_len = source.cir_node(input as usize).map_or(len, |d| d.shape.elem_count().max(1));
+                let in_len =
+                    source.cir_node(u32_to_usize(input)).map_or(len, |d| d.shape.elem_count().max(1));
                 let init_n = push_monoid_identity(&mut module, reduce_op, elem, policy, alloc);
                 root_nodes.push(alloc, init_n);
                 let init_v = module.node_outputs(init_n)[0];
@@ -417,19 +436,21 @@ pub fn lower_cir_to_hlir<'id, A: Allocator>(
                     ],
                 );
                 root_nodes.push(alloc, fused_n);
-                node_vals.as_mut_slice()[idx] = module.node_outputs(fused_n)[0];
+                if let Some(entry) = node_vals.as_mut_slice().get_mut(idx) {
+                    *entry = module.node_outputs(fused_n)[0];
+                }
                 cur_state = module.node_outputs(fused_n)[1];
             }
 
             CirOpDesc::MatMul { lhs, rhs, m, n, k, transpose_rhs } => {
                 let lhs_buf = node_buf_vals
                     .as_slice()
-                    .get(lhs as usize)
+                    .get(u32_to_usize(lhs))
                     .copied()
                     .unwrap_or(ValId(u32::MAX));
                 let rhs_buf = node_buf_vals
                     .as_slice()
-                    .get(rhs as usize)
+                    .get(u32_to_usize(rhs))
                     .copied()
                     .unwrap_or(ValId(u32::MAX));
                 if lhs_buf.0 == u32::MAX {
@@ -454,12 +475,16 @@ pub fn lower_cir_to_hlir<'id, A: Allocator>(
                     alloc,
                 );
                 cur_state = mm_state;
-                node_vals.as_mut_slice()[idx] = zero_val;
+                if let Some(entry) = node_vals.as_mut_slice().get_mut(idx) {
+                    *entry = zero_val;
+                }
             }
         }
     }
 
-    let primary_val = node_vals.as_slice()[primary_out];
+    let Some(&primary_val) = node_vals.as_slice().get(primary_out) else {
+        return Err(CirBridgeError::UnsupportedNode { node_idx: primary_out });
+    };
     // If primary output is a scalar reduction result, also write it to `out_buf[0]` and return it.
     let final_res = if module.val_ty(primary_val).and_then(HlirTy::scalar).is_some()
         && !matches!(out_desc.op, CirOpDesc::MatMul { .. })
@@ -596,10 +621,8 @@ fn build_unary_elem_region<'id, A: Allocator>(
         &[(HlirTy::Scalar(elem), Uniformity::Uniform, EffectMask::PURE)],
     );
     let x = module.region_params(r)[0];
-    let mut nodes = [NodeId(0); 4];
-    let mut nc = 0usize;
 
-    let res = match op {
+    match op {
         CirElemOp::Scale(bits) => {
             let c = module.push_node(
                 alloc,
@@ -609,8 +632,6 @@ fn build_unary_elem_region<'id, A: Allocator>(
                 policy,
                 &[(HlirTy::F32, Uniformity::Uniform, EffectMask::PURE)],
             );
-            nodes[nc] = c;
-            nc += 1;
             let cv = module.node_outputs(c)[0];
             let m = module.push_node(
                 alloc,
@@ -620,9 +641,8 @@ fn build_unary_elem_region<'id, A: Allocator>(
                 policy,
                 &[(HlirTy::Scalar(elem), Uniformity::Uniform, EffectMask::PURE)],
             );
-            nodes[nc] = m;
-            nc += 1;
-            module.node_outputs(m)[0]
+            let res = module.node_outputs(m)[0];
+            module.seal_region(alloc, r, &[c, m], &[res]);
         }
         CirElemOp::Exp => {
             let e = module.push_node(
@@ -633,9 +653,8 @@ fn build_unary_elem_region<'id, A: Allocator>(
                 policy,
                 &[(HlirTy::Scalar(elem), Uniformity::Uniform, EffectMask::PURE)],
             );
-            nodes[nc] = e;
-            nc += 1;
-            module.node_outputs(e)[0]
+            let res = module.node_outputs(e)[0];
+            module.seal_region(alloc, r, &[e], &[res]);
         }
         CirElemOp::Add => {
             let n = module.push_node(
@@ -646,9 +665,8 @@ fn build_unary_elem_region<'id, A: Allocator>(
                 policy,
                 &[(HlirTy::Scalar(elem), Uniformity::Uniform, EffectMask::PURE)],
             );
-            nodes[nc] = n;
-            nc += 1;
-            module.node_outputs(n)[0]
+            let res = module.node_outputs(n)[0];
+            module.seal_region(alloc, r, &[n], &[res]);
         }
         CirElemOp::Mul => {
             let n = module.push_node(
@@ -659,9 +677,8 @@ fn build_unary_elem_region<'id, A: Allocator>(
                 policy,
                 &[(HlirTy::Scalar(elem), Uniformity::Uniform, EffectMask::PURE)],
             );
-            nodes[nc] = n;
-            nc += 1;
-            module.node_outputs(n)[0]
+            let res = module.node_outputs(n)[0];
+            module.seal_region(alloc, r, &[n], &[res]);
         }
         CirElemOp::Sub => {
             let n = module.push_node(
@@ -672,9 +689,8 @@ fn build_unary_elem_region<'id, A: Allocator>(
                 policy,
                 &[(HlirTy::Scalar(elem), Uniformity::Uniform, EffectMask::PURE)],
             );
-            nodes[nc] = n;
-            nc += 1;
-            module.node_outputs(n)[0]
+            let res = module.node_outputs(n)[0];
+            module.seal_region(alloc, r, &[n], &[res]);
         }
         CirElemOp::Cast => {
             let n = module.push_node(
@@ -685,12 +701,10 @@ fn build_unary_elem_region<'id, A: Allocator>(
                 policy,
                 &[(HlirTy::Scalar(elem), Uniformity::Uniform, EffectMask::PURE)],
             );
-            nodes[nc] = n;
-            nc += 1;
-            module.node_outputs(n)[0]
+            let res = module.node_outputs(n)[0];
+            module.seal_region(alloc, r, &[n], &[res]);
         }
-    };
-    module.seal_region(alloc, r, &nodes[..nc], &[res]);
+    }
     r
 }
 

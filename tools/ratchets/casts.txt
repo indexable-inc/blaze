@@ -54,13 +54,13 @@ blaze-drive	41
 blaze-dust	5
 blaze-ed25519	5
 blaze-effects	4
-blaze-emit	244
+blaze-emit	238
 blaze-engine	106
 blaze-expand	284
-blaze-export	234
+blaze-export	227
 blaze-fetch	190
 blaze-file-items	111
-blaze-flow	353
+blaze-flow	334
 blaze-flow-lower	434
 blaze-fmt	73
 blaze-format	18
@@ -68,7 +68,7 @@ blaze-format-core	93
 blaze-git	371
 blaze-git-fetch	75
 blaze-git-meta	1
-blaze-gpu-emit	221
+blaze-gpu-emit	9
 blaze-h1	25
 blaze-h2	3
 blaze-hash	114
@@ -151,7 +151,7 @@ blaze-vt	153
 blaze-world	160
 blaze-ws-query	24
 edition	1
-gpu	561
+gpu	550
 harness/harness	47
 harness/harness-browser	45
 harness/harness-chat-library	18

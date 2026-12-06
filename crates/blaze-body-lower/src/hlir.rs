@@ -13,7 +13,6 @@
 //!   `Err` paths via [`LinearGuard`].
 
 use core::alloc::Allocator;
-use core::fmt;
 
 use blaze_hlir::{
     AddrSpace, BinaryOp, EffectMask, GpuBuiltinKind, HlirModule, HlirTy, HlirVerifyError, NodeId,
@@ -61,7 +60,7 @@ const NAME_POWF: Name = Name::of("powf");
 const NAME_ATAN2: Name = Name::of("atan2");
 
 /// Typed error returned by [`lower_to_hlir`].
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub enum HlirLowerError {
     /// Checked body or type tables are malformed or missing an expected row.
     Malformed { at: At, what: &'static str },
@@ -79,31 +78,20 @@ pub enum HlirLowerError {
     Verify(HlirVerifyError),
 }
 
-impl fmt::Display for HlirLowerError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+impl HlirLowerError {
+    /// Static human-readable summary of the lowering failure (zero `core::fmt`).
+    pub const fn describe(&self) -> &'static str {
         match *self {
-            Self::Malformed { at, what } => write!(f, "HLIR lower malformed at {at:?}: {what}"),
-            Self::Unsupported { at, what } => {
-                write!(f, "HLIR lower unsupported construct at {at:?}: {what}")
-            }
-            Self::NestingTooDeep { limit } => {
-                write!(f, "HLIR lower nesting exceeded limit {limit}")
-            }
-            Self::MissingLiteral { expr } => {
-                write!(f, "HLIR lower missing literal value for expr {:?}", expr)
-            }
-            Self::UnsupportedType { at, what } => {
-                write!(f, "HLIR lower unsupported type at {at:?}: {what}")
-            }
-            Self::UnboundLocal { expr, pat } => {
-                write!(f, "HLIR lower unbound local {pat:?} at {expr:?}")
-            }
-            Self::Verify(e) => write!(f, "HLIR verification failed: {e}"),
+            Self::Malformed { what, .. } => what,
+            Self::Unsupported { what, .. } => what,
+            Self::NestingTooDeep { .. } => "HLIR lower nesting exceeded limit",
+            Self::MissingLiteral { .. } => "HLIR lower missing literal value",
+            Self::UnsupportedType { what, .. } => what,
+            Self::UnboundLocal { .. } => "HLIR lower unbound local",
+            Self::Verify(_) => "HLIR verification failed",
         }
     }
 }
-
-impl core::error::Error for HlirLowerError {}
 
 /// Directly lowers a checked Rust function body into a verified RVSDG [`HlirModule`].
 ///
@@ -200,12 +188,13 @@ impl<'a, 'b, 'v, 'c, 'id, A: Allocator, F: BodyFacts> HlirLower<'a, 'b, 'v, 'c, 
             self.module.create_region(alloc, RegionKind::FuncRoot, param_specs.as_slice());
 
         for (i, &p) in param_pats.as_slice().iter().enumerate() {
-            let vid = self.module.region_params(root_region)[i];
+            let vid = self.region_param(root_region, i, At::Pat(p))?;
             if matches!(self.pat(p)?, Pat::Bind { .. }) {
                 self.bind_pat(p, vid);
             }
         }
-        let mut cur_state = self.module.region_params(root_region)[state_param_idx];
+        let mut cur_state =
+            self.region_param(root_region, state_param_idx, At::Expr(self.body.root))?;
 
         let mut root_nodes =
             LinearGuard::new(UnmanagedVec::new(), |v: UnmanagedVec<'id, NodeId>| v.free(alloc));
@@ -332,9 +321,75 @@ impl<'a, 'b, 'v, 'c, 'id, A: Allocator, F: BodyFacts> HlirLower<'a, 'b, 'v, 'c, 
         }
     }
 
+    #[inline]
+    fn region_param(&self, region: RegionId, idx: usize, at: At) -> Result<ValId, HlirLowerError> {
+        self.module.region_params(region).get(idx).copied().ok_or(HlirLowerError::Malformed {
+            at,
+            what: "region parameter index out of bounds",
+        })
+    }
+
+    fn bind_carried_outputs(
+        &mut self,
+        nid: NodeId,
+        carried_pats: &[PatId],
+        val_offset: usize,
+        at: At,
+    ) -> Result<(Option<ValId>, ValId), HlirLowerError> {
+        let outs = self.module.node_outputs(nid);
+        let ret_val = if val_offset > 0 {
+            Some(outs.first().copied().ok_or(HlirLowerError::Malformed {
+                at,
+                what: "structured node missing value output",
+            })?)
+        } else {
+            None
+        };
+        for (i, &p) in carried_pats.iter().enumerate() {
+            let ov = outs.get(val_offset + i).copied().ok_or(HlirLowerError::Malformed {
+                at,
+                what: "structured node missing carried local output",
+            })?;
+            if let Some(slot) = self.env.as_mut_slice().get_mut(p.ix()) {
+                *slot = Some(ov);
+            }
+        }
+        let next_state =
+            outs.get(val_offset + carried_pats.len()).copied().ok_or(HlirLowerError::Malformed {
+                at,
+                what: "structured node missing state output",
+            })?;
+        Ok((ret_val, next_state))
+    }
+
+    fn unwrap_pat_ty(&self, mut ty: PTy, at: At) -> Result<PNode, HlirLowerError> {
+        for _ in 0..MAX_DEPTH {
+            match self.node_of(ty, at)? {
+                PNode::Pat(base, _) => ty = base,
+                node => return Ok(node),
+            }
+        }
+        Err(HlirLowerError::NestingTooDeep { limit: MAX_DEPTH })
+    }
+
+    fn lower_scalar_ty(&self, ty: PTy, at: At) -> Result<Option<ScalarTy>, HlirLowerError> {
+        Ok(match self.unwrap_pat_ty(ty, at)? {
+            PNode::Bool => Some(ScalarTy::Bool),
+            PNode::Int(IntTy::I32) => Some(ScalarTy::I32),
+            PNode::Uint(UintTy::U32) => Some(ScalarTy::U32),
+            PNode::Int(IntTy::I64) => Some(ScalarTy::I64),
+            PNode::Uint(UintTy::U64) => Some(ScalarTy::U64),
+            PNode::Int(IntTy::Isize) => Some(self.isize_scalar()),
+            PNode::Uint(UintTy::Usize) => Some(self.usize_scalar()),
+            PNode::Float(FloatTy::F32) => Some(ScalarTy::F32),
+            PNode::Float(FloatTy::F64) => Some(ScalarTy::F64),
+            _ => None,
+        })
+    }
+
     /// Lowers a checked `PTy` to `Option<HlirTy>` (`None` for unit `()` or `!`).
     fn lower_ty(&self, ty: PTy, at: At) -> Result<Option<HlirTy>, HlirLowerError> {
-        match self.node_of(ty, at)? {
+        match self.unwrap_pat_ty(ty, at)? {
             PNode::Tuple(l) if l.len == 0 => Ok(None),
             PNode::Never => Ok(None),
             PNode::Bool => Ok(Some(HlirTy::BOOL)),
@@ -346,11 +401,10 @@ impl<'a, 'b, 'v, 'c, 'id, A: Allocator, F: BodyFacts> HlirLower<'a, 'b, 'v, 'c, 
             PNode::Uint(UintTy::Usize) => Ok(Some(HlirTy::Scalar(self.usize_scalar()))),
             PNode::Float(FloatTy::F32) => Ok(Some(HlirTy::F32)),
             PNode::Float(FloatTy::F64) => Ok(Some(HlirTy::F64)),
-            PNode::Pat(base, _) => self.lower_ty(base, at),
             PNode::Ref(_, inner) | PNode::Ptr(_, inner) | PNode::OutRef(inner) => {
-                match self.node_of(inner, at)? {
+                match self.unwrap_pat_ty(inner, at)? {
                     PNode::Slice(elem) | PNode::Array(elem, _) => {
-                        let Some(HlirTy::Scalar(s)) = self.lower_ty(elem, at)? else {
+                        let Some(s) = self.lower_scalar_ty(elem, at)? else {
                             return Err(HlirLowerError::UnsupportedType {
                                 at,
                                 what: "slice/array element must be scalar in HLIR",
@@ -359,7 +413,7 @@ impl<'a, 'b, 'v, 'c, 'id, A: Allocator, F: BodyFacts> HlirLower<'a, 'b, 'v, 'c, 
                         Ok(Some(HlirTy::Ptr { elem: s, space: self.ptr_space() }))
                     }
                     _ => {
-                        let Some(HlirTy::Scalar(s)) = self.lower_ty(inner, at)? else {
+                        let Some(s) = self.lower_scalar_ty(inner, at)? else {
                             return Err(HlirLowerError::UnsupportedType {
                                 at,
                                 what: "pointer target must be scalar or slice in HLIR",
@@ -370,7 +424,7 @@ impl<'a, 'b, 'v, 'c, 'id, A: Allocator, F: BodyFacts> HlirLower<'a, 'b, 'v, 'c, 
                 }
             }
             PNode::Slice(elem) | PNode::Array(elem, _) => {
-                let Some(HlirTy::Scalar(s)) = self.lower_ty(elem, at)? else {
+                let Some(s) = self.lower_scalar_ty(elem, at)? else {
                     return Err(HlirLowerError::UnsupportedType {
                         at,
                         what: "slice/array element must be scalar in HLIR",
@@ -423,11 +477,12 @@ impl<'a, 'b, 'v, 'c, 'id, A: Allocator, F: BodyFacts> HlirLower<'a, 'b, 'v, 'c, 
         bits: u128,
         at: At,
     ) -> Result<ValId, HlirLowerError> {
+        let [b0, b1, b2, b3, b4, b5, b6, b7, ..] = bits.to_le_bytes();
         match scalar {
             ScalarTy::I32 => {
                 let nid = self.emit_node(
                     nodes,
-                    NodeKind::ConstI32(bits as i32),
+                    NodeKind::ConstI32(i32::from_le_bytes([b0, b1, b2, b3])),
                     EffectMask::PURE,
                     Uniformity::Uniform,
                     &[(HlirTy::I32, Uniformity::Uniform, EffectMask::PURE)],
@@ -437,7 +492,7 @@ impl<'a, 'b, 'v, 'c, 'id, A: Allocator, F: BodyFacts> HlirLower<'a, 'b, 'v, 'c, 
             ScalarTy::U32 => {
                 let nid = self.emit_node(
                     nodes,
-                    NodeKind::ConstU32(bits as u32),
+                    NodeKind::ConstU32(u32::from_le_bytes([b0, b1, b2, b3])),
                     EffectMask::PURE,
                     Uniformity::Uniform,
                     &[(HlirTy::U32, Uniformity::Uniform, EffectMask::PURE)],
@@ -447,7 +502,7 @@ impl<'a, 'b, 'v, 'c, 'id, A: Allocator, F: BodyFacts> HlirLower<'a, 'b, 'v, 'c, 
             ScalarTy::I64 => {
                 let nid = self.emit_node(
                     nodes,
-                    NodeKind::ConstI64(bits as i64),
+                    NodeKind::ConstI64(i64::from_le_bytes([b0, b1, b2, b3, b4, b5, b6, b7])),
                     EffectMask::PURE,
                     Uniformity::Uniform,
                     &[(HlirTy::I64, Uniformity::Uniform, EffectMask::PURE)],
@@ -457,7 +512,7 @@ impl<'a, 'b, 'v, 'c, 'id, A: Allocator, F: BodyFacts> HlirLower<'a, 'b, 'v, 'c, 
             ScalarTy::U64 => {
                 let c64 = self.emit_node(
                     nodes,
-                    NodeKind::ConstI64(bits as i64),
+                    NodeKind::ConstI64(i64::from_le_bytes([b0, b1, b2, b3, b4, b5, b6, b7])),
                     EffectMask::PURE,
                     Uniformity::Uniform,
                     &[(HlirTy::I64, Uniformity::Uniform, EffectMask::PURE)],
@@ -483,18 +538,30 @@ impl<'a, 'b, 'v, 'c, 'id, A: Allocator, F: BodyFacts> HlirLower<'a, 'b, 'v, 'c, 
 
     fn lower_expr(
         &mut self,
-        e: ExprId,
+        mut e: ExprId,
         nodes: &mut UnmanagedVec<'id, NodeId>,
         cur_state: &mut ValId,
         eff: &mut EffectMask,
-        depth: usize,
+        mut depth: usize,
     ) -> Result<Option<ValId>, HlirLowerError> {
-        if depth >= MAX_DEPTH {
-            return Err(HlirLowerError::NestingTooDeep { limit: MAX_DEPTH });
-        }
-        match self.expr(e)? {
-            Expr::Paren(inner) => self.lower_expr(inner, nodes, cur_state, eff, depth + 1),
-
+        let kind = loop {
+            if depth >= MAX_DEPTH {
+                return Err(HlirLowerError::NestingTooDeep { limit: MAX_DEPTH });
+            }
+            match self.expr(e)? {
+                Expr::Paren(inner) => {
+                    e = inner;
+                    depth += 1;
+                }
+                Expr::Return { value: Some(v) } => {
+                    e = v;
+                    depth += 1;
+                }
+                Expr::Return { value: None } => return Ok(None),
+                other => break other,
+            }
+        };
+        match kind {
             Expr::Local(pat) => Ok(Some(self.lookup_pat(e, pat)?)),
 
             Expr::Lit(lit) => self.lower_lit(e, lit, nodes),
@@ -552,11 +619,6 @@ impl<'a, 'b, 'v, 'c, 'id, A: Allocator, F: BodyFacts> HlirLower<'a, 'b, 'v, 'c, 
                 self.lower_match(e, scrutinee, arms, nodes, cur_state, eff, depth + 1)
             }
 
-            Expr::Return { value } => match value {
-                Some(v) => self.lower_expr(v, nodes, cur_state, eff, depth + 1),
-                None => Ok(None),
-            },
-
             _ => Err(HlirLowerError::Unsupported {
                 at: At::Expr(e),
                 what: "expression kind not supported by structured HLIR lowering",
@@ -595,9 +657,10 @@ impl<'a, 'b, 'v, 'c, 'id, A: Allocator, F: BodyFacts> HlirLower<'a, 'b, 'v, 'c, 
                 };
                 match scalar {
                     ScalarTy::F32 => {
+                        let [b0, b1, b2, b3, ..] = bits.to_le_bytes();
                         let nid = self.emit_node(
                             nodes,
-                            NodeKind::ConstF32(bits as u32),
+                            NodeKind::ConstF32(u32::from_le_bytes([b0, b1, b2, b3])),
                             EffectMask::PURE,
                             Uniformity::Uniform,
                             &[(HlirTy::F32, Uniformity::Uniform, EffectMask::PURE)],
@@ -691,15 +754,20 @@ impl<'a, 'b, 'v, 'c, 'id, A: Allocator, F: BodyFacts> HlirLower<'a, 'b, 'v, 'c, 
         let arg_ty = self.val_ty(arg, At::Expr(operand))?;
         let arg_u = self.val_unif(arg);
         match op {
-            UnOp::Neg | UnOp::Not => {
-                let hlir_op = match op {
-                    UnOp::Neg => UnaryOp::Neg,
-                    UnOp::Not => UnaryOp::Not,
-                    UnOp::Deref => unreachable!(),
-                };
+            UnOp::Neg => {
                 let nid = self.emit_node(
                     nodes,
-                    NodeKind::Unary { op: hlir_op, arg },
+                    NodeKind::Unary { op: UnaryOp::Neg, arg },
+                    EffectMask::PURE,
+                    arg_u,
+                    &[(arg_ty, arg_u, EffectMask::PURE)],
+                );
+                Ok(Some(self.module.node_outputs(nid)[0]))
+            }
+            UnOp::Not => {
+                let nid = self.emit_node(
+                    nodes,
+                    NodeKind::Unary { op: UnaryOp::Not, arg },
                     EffectMask::PURE,
                     arg_u,
                     &[(arg_ty, arg_u, EffectMask::PURE)],
@@ -834,7 +902,7 @@ impl<'a, 'b, 'v, 'c, 'id, A: Allocator, F: BodyFacts> HlirLower<'a, 'b, 'v, 'c, 
         }
 
         let mut rhs_eff = EffectMask::PURE;
-        let (then_res_val, else_res_val, then_state_out, else_state_out);
+        let (then_res_val, else_res_val);
 
         let mut then_results =
             LinearGuard::new(UnmanagedVec::new(), |v: UnmanagedVec<'id, ValId>| v.free(alloc));
@@ -844,10 +912,10 @@ impl<'a, 'b, 'v, 'c, 'id, A: Allocator, F: BodyFacts> HlirLower<'a, 'b, 'v, 'c, 
         if op == BinOp::And {
             // `lhs && rhs` => `if lhs { rhs } else { false }`
             for (i, &p) in carried_pats.as_slice().iter().enumerate() {
-                let pv = self.module.region_params(then_region)[i];
+                let pv = self.region_param(then_region, i, At::Pat(p))?;
                 self.bind_pat(p, pv);
             }
-            let mut st = self.module.region_params(then_region)[state_slot];
+            let mut st = self.region_param(then_region, state_slot, At::Expr(e))?;
             let mut r_nodes =
                 LinearGuard::new(UnmanagedVec::new(), |v: UnmanagedVec<'id, NodeId>| v.free(alloc));
             let Some(rv) = self.lower_expr(rhs, &mut r_nodes, &mut st, &mut rhs_eff, depth + 1)?
@@ -858,7 +926,6 @@ impl<'a, 'b, 'v, 'c, 'id, A: Allocator, F: BodyFacts> HlirLower<'a, 'b, 'v, 'c, 
                 });
             };
             then_res_val = rv;
-            then_state_out = st;
             then_results.push(alloc, rv);
             for &p in carried_pats.as_slice() {
                 then_results.push(alloc, self.lookup_pat(e, p)?);
@@ -870,10 +937,10 @@ impl<'a, 'b, 'v, 'c, 'id, A: Allocator, F: BodyFacts> HlirLower<'a, 'b, 'v, 'c, 
                 LinearGuard::new(UnmanagedVec::new(), |v: UnmanagedVec<'id, NodeId>| v.free(alloc));
             let f_val = self.emit_const_bool(&mut e_nodes, false);
             else_res_val = f_val;
-            else_state_out = self.module.region_params(else_region)[state_slot];
+            let else_state_out = self.region_param(else_region, state_slot, At::Expr(e))?;
             else_results.push(alloc, f_val);
-            for i in 0..carried_pats.len() {
-                else_results.push(alloc, self.module.region_params(else_region)[i]);
+            for &pv in self.module.region_params(else_region).iter().take(carried_pats.len()) {
+                else_results.push(alloc, pv);
             }
             else_results.push(alloc, else_state_out);
             self.module.seal_region(alloc, else_region, e_nodes.as_slice(), else_results.as_slice());
@@ -883,19 +950,19 @@ impl<'a, 'b, 'v, 'c, 'id, A: Allocator, F: BodyFacts> HlirLower<'a, 'b, 'v, 'c, 
                 LinearGuard::new(UnmanagedVec::new(), |v: UnmanagedVec<'id, NodeId>| v.free(alloc));
             let t_val = self.emit_const_bool(&mut t_nodes, true);
             then_res_val = t_val;
-            then_state_out = self.module.region_params(then_region)[state_slot];
+            let then_state_out = self.region_param(then_region, state_slot, At::Expr(e))?;
             then_results.push(alloc, t_val);
-            for i in 0..carried_pats.len() {
-                then_results.push(alloc, self.module.region_params(then_region)[i]);
+            for &pv in self.module.region_params(then_region).iter().take(carried_pats.len()) {
+                then_results.push(alloc, pv);
             }
             then_results.push(alloc, then_state_out);
             self.module.seal_region(alloc, then_region, t_nodes.as_slice(), then_results.as_slice());
 
             for (i, &p) in carried_pats.as_slice().iter().enumerate() {
-                let pv = self.module.region_params(else_region)[i];
+                let pv = self.region_param(else_region, i, At::Pat(p))?;
                 self.bind_pat(p, pv);
             }
-            let mut st = self.module.region_params(else_region)[state_slot];
+            let mut st = self.region_param(else_region, state_slot, At::Expr(e))?;
             let mut r_nodes =
                 LinearGuard::new(UnmanagedVec::new(), |v: UnmanagedVec<'id, NodeId>| v.free(alloc));
             let Some(rv) = self.lower_expr(rhs, &mut r_nodes, &mut st, &mut rhs_eff, depth + 1)?
@@ -906,7 +973,6 @@ impl<'a, 'b, 'v, 'c, 'id, A: Allocator, F: BodyFacts> HlirLower<'a, 'b, 'v, 'c, 
                 });
             };
             else_res_val = rv;
-            else_state_out = st;
             else_results.push(alloc, rv);
             for &p in carried_pats.as_slice() {
                 else_results.push(alloc, self.lookup_pat(e, p)?);
@@ -916,9 +982,9 @@ impl<'a, 'b, 'v, 'c, 'id, A: Allocator, F: BodyFacts> HlirLower<'a, 'b, 'v, 'c, 
         }
 
         // Restore saved env slots before updating with `If` node outputs.
-        for (i, &p) in carried_pats.as_slice().iter().enumerate() {
+        for (&p, &old) in carried_pats.as_slice().iter().zip(saved.as_slice()) {
             if let Some(slot) = self.env.as_mut_slice().get_mut(p.ix()) {
-                *slot = saved.as_slice()[i];
+                *slot = old;
             }
         }
 
@@ -928,14 +994,17 @@ impl<'a, 'b, 'v, 'c, 'id, A: Allocator, F: BodyFacts> HlirLower<'a, 'b, 'v, 'c, 
         );
         let bool_u = cond_u.join(self.val_unif(then_res_val)).join(self.val_unif(else_res_val));
         out_specs.push(alloc, (HlirTy::BOOL, bool_u, EffectMask::PURE));
-        for i in 0..carried_pats.len() {
-            let tv = then_results.as_slice()[1 + i];
-            let ev = else_results.as_slice()[1 + i];
+        for (&tv, &ev) in then_results
+            .as_slice()
+            .iter()
+            .skip(1)
+            .zip(else_results.as_slice().iter().skip(1))
+            .take(carried_pats.len())
+        {
             let ty = self.val_ty(tv, At::Expr(e))?;
             let u = cond_u.join(self.val_unif(tv)).join(self.val_unif(ev));
             out_specs.push(alloc, (ty, u, EffectMask::PURE));
         }
-        let _ = (then_state_out, else_state_out);
         out_specs.push(alloc, (HlirTy::State, Uniformity::Uniform, rhs_eff));
 
         let inputs_range = self.module.push_val_list(alloc, in_vals.as_slice());
@@ -946,15 +1015,11 @@ impl<'a, 'b, 'v, 'c, 'id, A: Allocator, F: BodyFacts> HlirLower<'a, 'b, 'v, 'c, 
             cond_u,
             out_specs.as_slice(),
         );
-        let outs_start = self.module.node_output_ranges()[if_nid.index()].start as usize;
-        let out_bool = self.module.val_pool.as_slice()[outs_start];
-        for (i, &p) in carried_pats.as_slice().iter().enumerate() {
-            let ov = self.module.val_pool.as_slice()[outs_start + 1 + i];
-            self.bind_pat(p, ov);
-        }
-        *cur_state = self.module.val_pool.as_slice()[outs_start + 1 + carried_pats.len()];
+        let (out_bool, next_state) =
+            self.bind_carried_outputs(if_nid, carried_pats.as_slice(), 1, At::Expr(e))?;
+        *cur_state = next_state;
         *eff = *eff | rhs_eff;
-        Ok(Some(out_bool))
+        Ok(out_bool)
     }
 
     fn lower_cast(
@@ -1557,10 +1622,10 @@ impl<'a, 'b, 'v, 'c, 'id, A: Allocator, F: BodyFacts> HlirLower<'a, 'b, 'v, 'c, 
 
         // Lower `then_region`.
         for (i, &p) in carried_pats.as_slice().iter().enumerate() {
-            let pv = self.module.region_params(then_region)[i];
+            let pv = self.region_param(then_region, i, At::Pat(p))?;
             self.bind_pat(p, pv);
         }
-        let mut then_state = self.module.region_params(then_region)[state_slot];
+        let mut then_state = self.region_param(then_region, state_slot, At::Expr(e))?;
         let mut then_eff = EffectMask::PURE;
         let mut then_nodes =
             LinearGuard::new(UnmanagedVec::new(), |v: UnmanagedVec<'id, NodeId>| v.free(alloc));
@@ -1592,10 +1657,10 @@ impl<'a, 'b, 'v, 'c, 'id, A: Allocator, F: BodyFacts> HlirLower<'a, 'b, 'v, 'c, 
             LinearGuard::new(UnmanagedVec::new(), |v: UnmanagedVec<'id, ValId>| v.free(alloc));
         if let Some(ee) = else_e {
             for (i, &p) in carried_pats.as_slice().iter().enumerate() {
-                let pv = self.module.region_params(else_region)[i];
+                let pv = self.region_param(else_region, i, At::Pat(p))?;
                 self.bind_pat(p, pv);
             }
-            let mut else_state = self.module.region_params(else_region)[state_slot];
+            let mut else_state = self.region_param(else_region, state_slot, At::Expr(e))?;
             let mut else_nodes =
                 LinearGuard::new(UnmanagedVec::new(), |v: UnmanagedVec<'id, NodeId>| v.free(alloc));
             let else_val =
@@ -1626,8 +1691,8 @@ impl<'a, 'b, 'v, 'c, 'id, A: Allocator, F: BodyFacts> HlirLower<'a, 'b, 'v, 'c, 
                     what: "value-producing if expression missing else branch",
                 });
             }
-            for i in 0..in_vals.len() {
-                else_results.push(alloc, self.module.region_params(else_region)[i]);
+            for &pv in self.module.region_params(else_region).iter().take(in_vals.len()) {
+                else_results.push(alloc, pv);
             }
             self.module.seal_region(alloc, else_region, &[], else_results.as_slice());
         }
@@ -1647,9 +1712,13 @@ impl<'a, 'b, 'v, 'c, 'id, A: Allocator, F: BodyFacts> HlirLower<'a, 'b, 'v, 'c, 
                 .join(self.val_unif(else_results.as_slice()[0]));
             out_specs.push(alloc, (rt, u, EffectMask::PURE));
         }
-        for i in 0..carried_pats.len() {
-            let tv = then_results.as_slice()[val_offset + i];
-            let ev = else_results.as_slice()[val_offset + i];
+        for (&tv, &ev) in then_results
+            .as_slice()
+            .iter()
+            .skip(val_offset)
+            .zip(else_results.as_slice().iter().skip(val_offset))
+            .take(carried_pats.len())
+        {
             let ty = self.val_ty(tv, At::Expr(e))?;
             let u = cond_u.join(self.val_unif(tv)).join(self.val_unif(ev));
             out_specs.push(alloc, (ty, u, EffectMask::PURE));
@@ -1664,18 +1733,11 @@ impl<'a, 'b, 'v, 'c, 'id, A: Allocator, F: BodyFacts> HlirLower<'a, 'b, 'v, 'c, 
             cond_u,
             out_specs.as_slice(),
         );
-        let outs_start = self.module.node_output_ranges()[if_nid.index()].start as usize;
-        for (i, &p) in carried_pats.as_slice().iter().enumerate() {
-            let ov = self.module.val_pool.as_slice()[outs_start + val_offset + i];
-            self.bind_pat(p, ov);
-        }
-        *cur_state = self.module.val_pool.as_slice()[outs_start + val_offset + carried_pats.len()];
+        let (ret_val, next_state) =
+            self.bind_carried_outputs(if_nid, carried_pats.as_slice(), val_offset, At::Expr(e))?;
+        *cur_state = next_state;
         *eff = *eff | branch_eff;
-        if ret_ty.is_some() {
-            Ok(Some(self.module.val_pool.as_slice()[outs_start]))
-        } else {
-            Ok(None)
-        }
+        Ok(ret_val)
     }
 
     fn lower_loop(
@@ -1733,10 +1795,10 @@ impl<'a, 'b, 'v, 'c, 'id, A: Allocator, F: BodyFacts> HlirLower<'a, 'b, 'v, 'c, 
 
         // Lower `cond_region`.
         for (i, &p) in carried_pats.as_slice().iter().enumerate() {
-            let pv = self.module.region_params(cond_region)[i];
+            let pv = self.region_param(cond_region, i, At::Pat(p))?;
             self.bind_pat(p, pv);
         }
-        let mut cond_state = self.module.region_params(cond_region)[state_slot];
+        let mut cond_state = self.region_param(cond_region, state_slot, At::Expr(loop_expr))?;
         let mut cond_eff = EffectMask::PURE;
         let mut cond_nodes =
             LinearGuard::new(UnmanagedVec::new(), |v: UnmanagedVec<'id, NodeId>| v.free(alloc));
@@ -1768,10 +1830,10 @@ impl<'a, 'b, 'v, 'c, 'id, A: Allocator, F: BodyFacts> HlirLower<'a, 'b, 'v, 'c, 
 
         // Lower `body_region`.
         for (i, &p) in carried_pats.as_slice().iter().enumerate() {
-            let pv = self.module.region_params(body_region)[i];
+            let pv = self.region_param(body_region, i, At::Pat(p))?;
             self.bind_pat(p, pv);
         }
-        let mut body_state = self.module.region_params(body_region)[state_slot];
+        let mut body_state = self.region_param(body_region, state_slot, At::Expr(loop_expr))?;
         let mut body_eff = EffectMask::PURE;
         let mut body_nodes =
             LinearGuard::new(UnmanagedVec::new(), |v: UnmanagedVec<'id, NodeId>| v.free(alloc));
@@ -1791,13 +1853,17 @@ impl<'a, 'b, 'v, 'c, 'id, A: Allocator, F: BodyFacts> HlirLower<'a, 'b, 'v, 'c, 
         // Uniformity fixpoint: if a loop-carried variable becomes more varying across iterations,
         // promote the `cond_region` / `body_region` param uniformity and recompute `cond_region`.
         let mut param_promoted = false;
-        for i in 0..carried_pats.len() {
-            let res_u = self.val_unif(body_results.as_slice()[i]);
-            let cp = self.module.region_params(cond_region)[i];
-            let bp = self.module.region_params(body_region)[i];
+        for (i, &res_v) in body_results.as_slice().iter().take(carried_pats.len()).enumerate() {
+            let res_u = self.val_unif(res_v);
+            let cp = self.region_param(cond_region, i, At::Expr(loop_expr))?;
+            let bp = self.region_param(body_region, i, At::Expr(loop_expr))?;
             if res_u > self.val_unif(cp) {
-                self.module.vals.column_mut::<1>()[cp.index()] = res_u;
-                self.module.vals.column_mut::<1>()[bp.index()] = res_u;
+                if let Some(slot) = self.module.vals.column_mut::<1>().get_mut(cp.index()) {
+                    *slot = res_u;
+                }
+                if let Some(slot) = self.module.vals.column_mut::<1>().get_mut(bp.index()) {
+                    *slot = res_u;
+                }
                 param_promoted = true;
             }
         }
@@ -1811,9 +1877,9 @@ impl<'a, 'b, 'v, 'c, 'id, A: Allocator, F: BodyFacts> HlirLower<'a, 'b, 'v, 'c, 
             UnmanagedVec::new(),
             |v: UnmanagedVec<'id, (HlirTy, Uniformity, EffectMask)>| v.free(alloc),
         );
-        for i in 0..carried_pats.len() {
-            let iv = init_vals.as_slice()[i];
-            let rv = body_results.as_slice()[i];
+        for (&iv, &rv) in
+            init_vals.as_slice().iter().zip(body_results.as_slice()).take(carried_pats.len())
+        {
             let ty = self.val_ty(iv, At::Expr(loop_expr))?;
             let u = cond_u.join(self.val_unif(iv)).join(self.val_unif(rv));
             out_specs.push(alloc, (ty, u, EffectMask::PURE));
@@ -1828,12 +1894,9 @@ impl<'a, 'b, 'v, 'c, 'id, A: Allocator, F: BodyFacts> HlirLower<'a, 'b, 'v, 'c, 
             cond_u,
             out_specs.as_slice(),
         );
-        let outs_start = self.module.node_output_ranges()[while_nid.index()].start as usize;
-        for (i, &p) in carried_pats.as_slice().iter().enumerate() {
-            let ov = self.module.val_pool.as_slice()[outs_start + i];
-            self.bind_pat(p, ov);
-        }
-        *cur_state = self.module.val_pool.as_slice()[outs_start + carried_pats.len()];
+        let (_, next_state) =
+            self.bind_carried_outputs(while_nid, carried_pats.as_slice(), 0, At::Expr(loop_expr))?;
+        *cur_state = next_state;
         *eff = *eff | loop_eff;
         Ok(())
     }
@@ -1871,7 +1934,8 @@ impl<'a, 'b, 'v, 'c, 'id, A: Allocator, F: BodyFacts> HlirLower<'a, 'b, 'v, 'c, 
                 Expr::Paren(inner) => e = inner,
                 Expr::Block { stmts, tail: Some(t), .. } if stmts.len == 0 => e = t,
                 Expr::Block { stmts, tail: None, .. } if stmts.len == 1 => {
-                    let Some(&sid) = self.body.stmt_lists.get(stmts.start as usize) else {
+                    let Some(&sid) = self.body.stmt_lists.get(stmts.range()).and_then(|s| s.first())
+                    else {
                         break;
                     };
                     if let Stmt::Expr { expr, .. } = self.stmt(sid, e)? {
@@ -1975,7 +2039,8 @@ impl<'a, 'b, 'v, 'c, 'id, A: Allocator, F: BodyFacts> HlirLower<'a, 'b, 'v, 'c, 
                     at: At::Pat(arm.pat),
                     what: "missing integer pattern value in BodyFacts",
                 })?;
-                Some(bits as u64)
+                let [b0, b1, b2, b3, b4, b5, b6, b7, ..] = bits.to_le_bytes();
+                Some(u64::from_le_bytes([b0, b1, b2, b3, b4, b5, b6, b7]))
             } else {
                 return Err(HlirLowerError::Unsupported {
                     at: At::Pat(arm.pat),
@@ -1987,13 +2052,13 @@ impl<'a, 'b, 'v, 'c, 'id, A: Allocator, F: BodyFacts> HlirLower<'a, 'b, 'v, 'c, 
                 self.module.create_region(alloc, RegionKind::SwitchArm, param_specs.as_slice());
             self.env.as_mut_slice().copy_from_slice(saved_env.as_slice());
             for (i, &p) in carried_pats.as_slice().iter().enumerate() {
-                let pv = self.module.region_params(rid)[i];
+                let pv = self.region_param(rid, i, At::Pat(p))?;
                 self.bind_pat(p, pv);
             }
             if matches!(pat_kind, Pat::Bind { sub: None, .. }) {
                 self.bind_pat(arm.pat, sc_val);
             }
-            let mut arm_state = self.module.region_params(rid)[state_slot];
+            let mut arm_state = self.region_param(rid, state_slot, At::Expr(e))?;
             let mut arm_eff = EffectMask::PURE;
             let mut arm_nodes =
                 LinearGuard::new(UnmanagedVec::new(), |v: UnmanagedVec<'id, NodeId>| v.free(alloc));
@@ -2011,10 +2076,9 @@ impl<'a, 'b, 'v, 'c, 'id, A: Allocator, F: BodyFacts> HlirLower<'a, 'b, 'v, 'c, 
                 val_unif = val_unif.join(self.val_unif(av));
                 arm_results.push(alloc, av);
             }
-            for (i, &p) in carried_pats.as_slice().iter().enumerate() {
+            for (slot, &p) in carried_unifs.as_mut_slice().iter_mut().zip(carried_pats.as_slice()) {
                 let pv = self.lookup_pat(e, p)?;
-                carried_unifs.as_mut_slice()[i] =
-                    carried_unifs.as_slice()[i].join(self.val_unif(pv));
+                *slot = slot.join(self.val_unif(pv));
                 arm_results.push(alloc, pv);
             }
             arm_results.push(alloc, arm_state);
@@ -2043,8 +2107,8 @@ impl<'a, 'b, 'v, 'c, 'id, A: Allocator, F: BodyFacts> HlirLower<'a, 'b, 'v, 'c, 
                     self.module.create_region(alloc, RegionKind::SwitchArm, param_specs.as_slice());
                 let mut passthrough =
                     LinearGuard::new(UnmanagedVec::new(), |v: UnmanagedVec<'id, ValId>| v.free(alloc));
-                for i in 0..in_vals.len() {
-                    passthrough.push(alloc, self.module.region_params(r)[i]);
+                for &pv in self.module.region_params(r).iter().take(in_vals.len()) {
+                    passthrough.push(alloc, pv);
                 }
                 self.module.seal_region(alloc, r, &[], passthrough.as_slice());
                 r
@@ -2059,9 +2123,11 @@ impl<'a, 'b, 'v, 'c, 'id, A: Allocator, F: BodyFacts> HlirLower<'a, 'b, 'v, 'c, 
         if let Some(rt) = ret_ty {
             out_specs.push(alloc, (rt, val_unif, EffectMask::PURE));
         }
-        for i in 0..carried_pats.len() {
-            let ty = self.val_ty(in_vals.as_slice()[i], At::Expr(e))?;
-            out_specs.push(alloc, (ty, carried_unifs.as_slice()[i], EffectMask::PURE));
+        for (&iv, &cu) in
+            in_vals.as_slice().iter().zip(carried_unifs.as_slice()).take(carried_pats.len())
+        {
+            let ty = self.val_ty(iv, At::Expr(e))?;
+            out_specs.push(alloc, (ty, cu, EffectMask::PURE));
         }
         out_specs.push(alloc, (HlirTy::State, Uniformity::Uniform, all_eff));
 
@@ -2079,18 +2145,11 @@ impl<'a, 'b, 'v, 'c, 'id, A: Allocator, F: BodyFacts> HlirLower<'a, 'b, 'v, 'c, 
             sc_u,
             out_specs.as_slice(),
         );
-        let outs_start = self.module.node_output_ranges()[sw_nid.index()].start as usize;
-        for (i, &p) in carried_pats.as_slice().iter().enumerate() {
-            let ov = self.module.val_pool.as_slice()[outs_start + val_offset + i];
-            self.bind_pat(p, ov);
-        }
-        *cur_state = self.module.val_pool.as_slice()[outs_start + val_offset + carried_pats.len()];
+        let (ret_val, next_state) =
+            self.bind_carried_outputs(sw_nid, carried_pats.as_slice(), val_offset, At::Expr(e))?;
+        *cur_state = next_state;
         *eff = *eff | all_eff;
-        if ret_ty.is_some() {
-            Ok(Some(self.module.val_pool.as_slice()[outs_start]))
-        } else {
-            Ok(None)
-        }
+        Ok(ret_val)
     }
 
     // ---- Helpers ----
@@ -2106,102 +2165,110 @@ impl<'a, 'b, 'v, 'c, 'id, A: Allocator, F: BodyFacts> HlirLower<'a, 'b, 'v, 'c, 
         Ok(e)
     }
 
-    /// Scans `e` for every assignment to a `PatId` already bound in `self.env`.
+    /// Scans `e` for every assignment to a `PatId` already bound in `self.env` using an explicit
+    /// heap worklist (bounded depth, zero recursion).
     fn collect_assigned_outer_locals(
         &self,
-        e: ExprId,
+        root: ExprId,
         out: &mut UnmanagedVec<'id, PatId>,
-        depth: usize,
+        initial_depth: usize,
     ) -> Result<(), HlirLowerError> {
-        if depth >= MAX_DEPTH {
-            return Err(HlirLowerError::NestingTooDeep { limit: MAX_DEPTH });
-        }
-        match self.expr(e)? {
-            Expr::Paren(x)
-            | Expr::Unary { operand: x, .. }
-            | Expr::Cast { operand: x, .. }
-            | Expr::Loop { body: x }
-            | Expr::Ref { operand: x, .. }
-            | Expr::RawRef { operand: x, .. }
-            | Expr::OutRef { operand: x } => {
-                self.collect_assigned_outer_locals(x, out, depth + 1)?;
+        let alloc = self.alloc;
+        let mut stack = LinearGuard::new(
+            UnmanagedVec::new(),
+            |v: UnmanagedVec<'id, (ExprId, usize)>| v.free(alloc),
+        );
+        stack.push(alloc, (root, initial_depth));
+        while let Some((e, depth)) = stack.pop() {
+            if depth >= MAX_DEPTH {
+                return Err(HlirLowerError::NestingTooDeep { limit: MAX_DEPTH });
             }
-            Expr::Binary { lhs, rhs, .. } | Expr::Index { base: lhs, index: rhs } => {
-                self.collect_assigned_outer_locals(lhs, out, depth + 1)?;
-                self.collect_assigned_outer_locals(rhs, out, depth + 1)?;
-            }
-            Expr::Assign { lhs, rhs } | Expr::AssignOp { lhs, rhs, .. } => {
-                let target = self.unwrap_parens(lhs)?;
-                if let Expr::Local(pat) = self.expr(target)?
-                    && self.env.as_slice().get(pat.ix()).copied().flatten().is_some()
-                {
-                    out.push(self.alloc, pat);
-                } else {
-                    self.collect_assigned_outer_locals(lhs, out, depth + 1)?;
+            let next = depth + 1;
+            match self.expr(e)? {
+                Expr::Paren(x)
+                | Expr::Unary { operand: x, .. }
+                | Expr::Cast { operand: x, .. }
+                | Expr::Loop { body: x }
+                | Expr::Ref { operand: x, .. }
+                | Expr::RawRef { operand: x, .. }
+                | Expr::OutRef { operand: x } => {
+                    stack.push(alloc, (x, next));
                 }
-                self.collect_assigned_outer_locals(rhs, out, depth + 1)?;
-            }
-            Expr::Block { stmts, tail, .. } => {
-                if let Some(stmt_slice) = self.body.stmt_lists.get(stmts.range()) {
-                    for &sid in stmt_slice {
-                        match self.stmt(sid, e)? {
-                            Stmt::Item => {}
-                            Stmt::Expr { expr, .. } => {
-                                self.collect_assigned_outer_locals(expr, out, depth + 1)?;
-                            }
-                            Stmt::Let { init, else_, .. } => {
-                                if let Some(i) = init {
-                                    self.collect_assigned_outer_locals(i, out, depth + 1)?;
-                                }
-                                if let Some(el) = else_ {
-                                    self.collect_assigned_outer_locals(el, out, depth + 1)?;
+                Expr::Binary { lhs, rhs, .. } | Expr::Index { base: lhs, index: rhs } => {
+                    stack.push(alloc, (rhs, next));
+                    stack.push(alloc, (lhs, next));
+                }
+                Expr::Assign { lhs, rhs } | Expr::AssignOp { lhs, rhs, .. } => {
+                    stack.push(alloc, (rhs, next));
+                    let target = self.unwrap_parens(lhs)?;
+                    if let Expr::Local(pat) = self.expr(target)?
+                        && self.env.as_slice().get(pat.ix()).copied().flatten().is_some()
+                    {
+                        out.push(alloc, pat);
+                    } else {
+                        stack.push(alloc, (lhs, next));
+                    }
+                }
+                Expr::Block { stmts, tail, .. } => {
+                    if let Some(t) = tail {
+                        stack.push(alloc, (t, next));
+                    }
+                    if let Some(stmt_slice) = self.body.stmt_lists.get(stmts.range()) {
+                        for &sid in stmt_slice.iter().rev() {
+                            match self.stmt(sid, e)? {
+                                Stmt::Item => {}
+                                Stmt::Expr { expr, .. } => stack.push(alloc, (expr, next)),
+                                Stmt::Let { init, else_, .. } => {
+                                    if let Some(el) = else_ {
+                                        stack.push(alloc, (el, next));
+                                    }
+                                    if let Some(i) = init {
+                                        stack.push(alloc, (i, next));
+                                    }
                                 }
                             }
                         }
                     }
                 }
-                if let Some(t) = tail {
-                    self.collect_assigned_outer_locals(t, out, depth + 1)?;
+                Expr::If { cond, then, else_ } => {
+                    if let Some(el) = else_ {
+                        stack.push(alloc, (el, next));
+                    }
+                    stack.push(alloc, (then, next));
+                    stack.push(alloc, (cond, next));
                 }
-            }
-            Expr::If { cond, then, else_ } => {
-                self.collect_assigned_outer_locals(cond, out, depth + 1)?;
-                self.collect_assigned_outer_locals(then, out, depth + 1)?;
-                if let Some(el) = else_ {
-                    self.collect_assigned_outer_locals(el, out, depth + 1)?;
-                }
-            }
-            Expr::Match { scrutinee, arms } => {
-                self.collect_assigned_outer_locals(scrutinee, out, depth + 1)?;
-                if let Some(arm_slice) = self.body.arms.get(arms.range()) {
-                    for arm in arm_slice {
-                        if let Some(g) = arm.guard {
-                            self.collect_assigned_outer_locals(g, out, depth + 1)?;
+                Expr::Match { scrutinee, arms } => {
+                    if let Some(arm_slice) = self.body.arms.get(arms.range()) {
+                        for arm in arm_slice.iter().rev() {
+                            stack.push(alloc, (arm.body, next));
+                            if let Some(g) = arm.guard {
+                                stack.push(alloc, (g, next));
+                            }
                         }
-                        self.collect_assigned_outer_locals(arm.body, out, depth + 1)?;
                     }
+                    stack.push(alloc, (scrutinee, next));
                 }
-            }
-            Expr::Call { callee, args } => {
-                self.collect_assigned_outer_locals(callee, out, depth + 1)?;
-                if let Some(arg_slice) = self.body.expr_lists.get(args.range()) {
-                    for &a in arg_slice {
-                        self.collect_assigned_outer_locals(a, out, depth + 1)?;
+                Expr::Call { callee, args } => {
+                    if let Some(arg_slice) = self.body.expr_lists.get(args.range()) {
+                        for &a in arg_slice.iter().rev() {
+                            stack.push(alloc, (a, next));
+                        }
                     }
+                    stack.push(alloc, (callee, next));
                 }
-            }
-            Expr::MethodCall { receiver, args, .. } => {
-                self.collect_assigned_outer_locals(receiver, out, depth + 1)?;
-                if let Some(arg_slice) = self.body.expr_lists.get(args.range()) {
-                    for &a in arg_slice {
-                        self.collect_assigned_outer_locals(a, out, depth + 1)?;
+                Expr::MethodCall { receiver, args, .. } => {
+                    if let Some(arg_slice) = self.body.expr_lists.get(args.range()) {
+                        for &a in arg_slice.iter().rev() {
+                            stack.push(alloc, (a, next));
+                        }
                     }
+                    stack.push(alloc, (receiver, next));
                 }
+                Expr::Return { value: Some(v) } | Expr::Break { value: Some(v), .. } => {
+                    stack.push(alloc, (v, next));
+                }
+                _ => {}
             }
-            Expr::Return { value: Some(v) } | Expr::Break { value: Some(v), .. } => {
-                self.collect_assigned_outer_locals(v, out, depth + 1)?;
-            }
-            _ => {}
         }
         Ok(())
     }
@@ -2209,10 +2276,16 @@ impl<'a, 'b, 'v, 'c, 'id, A: Allocator, F: BodyFacts> HlirLower<'a, 'b, 'v, 'c, 
     /// Recomputes node/value uniformities in `region` in topological order after a region param's
     /// uniformity was promoted (e.g., loop-carried variable becoming `ThreadVarying`).
     fn recompute_region_uniformity(&mut self, region: RegionId) {
-        let range = self.module.region_node_ranges()[region.index()];
+        let Some(&range) = self.module.region_node_ranges().get(region.index()) else {
+            return;
+        };
         for idx in range.as_range() {
-            let nid = self.module.node_pool.as_slice()[idx];
-            let kind = self.module.node_kinds()[nid.index()];
+            let Some(&nid) = self.module.node_pool.as_slice().get(idx) else {
+                continue;
+            };
+            let Some(&kind) = self.module.node_kinds().get(nid.index()) else {
+                continue;
+            };
             let new_u = match kind {
                 NodeKind::Unary { arg, .. } => self.val_unif(arg),
                 NodeKind::Binary { lhs, rhs, .. } => self.val_unif(lhs).join(self.val_unif(rhs)),
@@ -2224,15 +2297,27 @@ impl<'a, 'b, 'v, 'c, 'id, A: Allocator, F: BodyFacts> HlirLower<'a, 'b, 'v, 'c, 
                 NodeKind::GpuBuiltin { kind: GpuBuiltinKind::LocalId, .. } => {
                     Uniformity::ThreadVarying
                 }
-                _ => self.module.node_uniformities()[nid.index()],
+                _ => self
+                    .module
+                    .node_uniformities()
+                    .get(nid.index())
+                    .copied()
+                    .unwrap_or(Uniformity::ThreadVarying),
             };
-            self.module.nodes.column_mut::<3>()[nid.index()] = new_u;
-            let out_range = self.module.node_output_ranges()[nid.index()];
+            if let Some(slot) = self.module.nodes.column_mut::<3>().get_mut(nid.index()) {
+                *slot = new_u;
+            }
+            let Some(&out_range) = self.module.node_output_ranges().get(nid.index()) else {
+                continue;
+            };
             for oi in out_range.as_range() {
-                let ov = self.module.val_pool.as_slice()[oi];
-                if !self.module.val_tys()[ov.index()].is_state() {
-                    let prev = self.module.vals.column::<1>()[ov.index()];
-                    self.module.vals.column_mut::<1>()[ov.index()] = prev.join(new_u);
+                let Some(&ov) = self.module.val_pool.as_slice().get(oi) else {
+                    continue;
+                };
+                if self.module.val_tys().get(ov.index()).is_some_and(|t| !t.is_state())
+                    && let Some(slot) = self.module.vals.column_mut::<1>().get_mut(ov.index())
+                {
+                    *slot = slot.join(new_u);
                 }
             }
         }
@@ -2243,9 +2328,16 @@ fn sort_dedup_pats(pats: &mut UnmanagedVec<'_, PatId>) {
     let slice = pats.as_mut_slice();
     slice.sort_unstable_by_key(|p| p.0);
     let mut write = 0usize;
+    let mut prev: Option<PatId> = None;
     for read in 0..slice.len() {
-        if write == 0 || slice[write - 1] != slice[read] {
-            slice[write] = slice[read];
+        let Some(&cur) = slice.get(read) else {
+            break;
+        };
+        if prev != Some(cur) {
+            if let Some(dst) = slice.get_mut(write) {
+                *dst = cur;
+            }
+            prev = Some(cur);
             write += 1;
         }
     }

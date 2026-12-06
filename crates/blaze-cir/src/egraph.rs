@@ -10,7 +10,9 @@
 //! - **Rule 3 (Dead Intermediate Elimination):** marks unreachable intermediate nodes dead so
 //!   eliminated $O(N^2)$ attention matrices and map temporaries drop out of HBM traffic.
 
-use blaze_own::{AVec, Alloc};
+use core::alloc::Allocator;
+
+use blaze_own::{AVec, Alloc, BrandedAlloc, DropWith, UnmanagedVec, with_brand};
 
 use crate::ir::{ComputeGraph, ComputeNode, ComputeOp, ElemOp, MonoidOp, NodeId, Shape};
 
@@ -509,7 +511,10 @@ fn eliminate_dead_intermediates(graph: &mut ComputeGraph<'_>) {
 fn should_run_inline_lax(graph: &ComputeGraph<'_>) -> bool {
     let mut max_elems = 0u64;
     for (idx, node) in graph.nodes().iter().enumerate() {
-        if !graph.is_dead(NodeId(idx as u32)) {
+        let Ok(raw_id) = u32::try_from(idx) else {
+            break;
+        };
+        if !graph.is_dead(NodeId(raw_id)) {
             max_elems = max_elems.max(node.shape.elem_count());
         }
     }
@@ -519,6 +524,24 @@ fn should_run_inline_lax(graph: &ComputeGraph<'_>) -> bool {
 // ============================================================================
 // Mirage Finite-Field LAX Probabilistic Verifier (OSDI '25, Z_227 x Z_113)
 // ============================================================================
+
+#[inline]
+const fn u16_to_u32(x: u16) -> u32 {
+    let [b0, b1] = x.to_le_bytes();
+    u32::from_le_bytes([b0, b1, 0, 0])
+}
+
+#[inline]
+const fn low_u16_from_u32(x: u32) -> u16 {
+    let [b0, b1, ..] = x.to_le_bytes();
+    u16::from_le_bytes([b0, b1])
+}
+
+#[inline]
+const fn low_u16_from_u64(x: u64) -> u16 {
+    let [b0, b1, ..] = x.to_le_bytes();
+    u16::from_le_bytes([b0, b1])
+}
 
 /// Outer prime field modulus `p = 227` (`p - 1 = 2 * 113`).
 pub const LAX_FIELD_P: u16 = 227;
@@ -536,12 +559,12 @@ pub const DEFAULT_LAX_TRIALS: u32 = 8;
 /// Modular exponentiation `base^exp mod modulus` in `u32` (overflow-free for `modulus <= 227`).
 #[inline]
 pub const fn lax_mod_pow(base: u16, mut exp: u32, modulus: u16) -> u16 {
-    let m = modulus as u32;
+    let m = u16_to_u32(modulus);
     if m <= 1 {
         return 0;
     }
     let mut acc: u32 = 1;
-    let mut b: u32 = (base as u32) % m;
+    let mut b: u32 = u16_to_u32(base) % m;
     while exp > 0 {
         if (exp & 1) != 0 {
             acc = (acc * b) % m;
@@ -549,12 +572,12 @@ pub const fn lax_mod_pow(base: u16, mut exp: u32, modulus: u16) -> u16 {
         b = (b * b) % m;
         exp >>= 1;
     }
-    acc as u16
+    low_u16_from_u32(acc)
 }
 
 /// Element of the Mirage LAX dual finite field `Z_227 x Z_113` with an explicit `-inf` mask bit
 /// so causal attention (`exp(-inf) == 0`) verifies identically.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub struct LaxVal {
     /// Residue in `Z_227` (carries algebraic + exponential results).
     pub p: u16,
@@ -582,7 +605,8 @@ impl LaxVal {
     pub const fn from_f32_dyadic(v: f32) -> Self {
         let bits = v.to_bits();
         let sign = (bits >> 31) != 0;
-        let exp_bits = ((bits >> 23) & 0xff) as i32;
+        let exp_raw = (bits >> 23) & 0xff;
+        let exp_bits = i32::from_le_bytes(exp_raw.to_le_bytes());
         let frac = bits & 0x7f_ffff;
 
         if exp_bits == 0xff {
@@ -598,19 +622,20 @@ impl LaxVal {
             ((1u32 << 23) | frac, exp_bits - 150)
         };
 
-        let sig_p = (sig % (LAX_FIELD_P as u32)) as u16;
-        let sig_q = (sig % (LAX_FIELD_Q as u32)) as u16;
+        let p_mod = u16_to_u32(LAX_FIELD_P);
+        let q_mod = u16_to_u32(LAX_FIELD_Q);
+        let sig_p = low_u16_from_u32(sig % p_mod);
+        let sig_q = low_u16_from_u32(sig % q_mod);
 
+        let e = exp2.unsigned_abs();
         let (pow2_p, pow2_q) = if exp2 >= 0 {
-            let e = exp2 as u32;
             (lax_mod_pow(2, e, LAX_FIELD_P), lax_mod_pow(2, e, LAX_FIELD_Q))
         } else {
-            let e = (-exp2) as u32;
             (lax_mod_pow(INV2_P, e, LAX_FIELD_P), lax_mod_pow(INV2_Q, e, LAX_FIELD_Q))
         };
 
-        let mut vp = ((sig_p as u32 * pow2_p as u32) % (LAX_FIELD_P as u32)) as u16;
-        let mut vq = ((sig_q as u32 * pow2_q as u32) % (LAX_FIELD_Q as u32)) as u16;
+        let mut vp = low_u16_from_u32((u16_to_u32(sig_p) * u16_to_u32(pow2_p)) % p_mod);
+        let mut vq = low_u16_from_u32((u16_to_u32(sig_q) * u16_to_u32(pow2_q)) % q_mod);
         if sign {
             if vp != 0 {
                 vp = LAX_FIELD_P - vp;
@@ -652,8 +677,8 @@ impl LaxVal {
             return Self::NEG_INF;
         }
         Self {
-            p: ((self.p as u32 * rhs.p as u32) % (LAX_FIELD_P as u32)) as u16,
-            q: ((self.q as u32 * rhs.q as u32) % (LAX_FIELD_Q as u32)) as u16,
+            p: low_u16_from_u32((u16_to_u32(self.p) * u16_to_u32(rhs.p)) % u16_to_u32(LAX_FIELD_P)),
+            q: low_u16_from_u32((u16_to_u32(self.q) * u16_to_u32(rhs.q)) % u16_to_u32(LAX_FIELD_Q)),
             is_neg_inf: false,
         }
     }
@@ -667,7 +692,7 @@ impl LaxVal {
         if self.is_neg_inf {
             return Self::ZERO;
         }
-        let ep = lax_mod_pow(LAX_OMEGA, self.q as u32, LAX_FIELD_P);
+        let ep = lax_mod_pow(LAX_OMEGA, u16_to_u32(self.q), LAX_FIELD_P);
         Self { p: ep, q: ep % LAX_FIELD_Q, is_neg_inf: false }
     }
 
@@ -678,7 +703,7 @@ impl LaxVal {
         if self.p == 0 {
             None
         } else {
-            Some(lax_mod_pow(self.p, (LAX_FIELD_P - 2) as u32, LAX_FIELD_P))
+            Some(lax_mod_pow(self.p, u16_to_u32(LAX_FIELD_P - 2), LAX_FIELD_P))
         }
     }
 
@@ -688,14 +713,14 @@ impl LaxVal {
         if denom_p == 0 {
             return None;
         }
-        let inv = lax_mod_pow(denom_p, (LAX_FIELD_P - 2) as u32, LAX_FIELD_P);
-        let p = ((self.p as u32 * inv as u32) % (LAX_FIELD_P as u32)) as u16;
+        let inv = lax_mod_pow(denom_p, u16_to_u32(LAX_FIELD_P - 2), LAX_FIELD_P);
+        let p = low_u16_from_u32((u16_to_u32(self.p) * u16_to_u32(inv)) % u16_to_u32(LAX_FIELD_P));
         Some(Self { p, q: p % LAX_FIELD_Q, is_neg_inf: false })
     }
 }
 
 /// Typed failure from evaluating a graph in [`LaxFieldEval`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub enum LaxEvalError {
     /// Graph failed structural verification or referenced an out-of-bounds input slot.
     InvalidGraph,
@@ -704,7 +729,7 @@ pub enum LaxEvalError {
 }
 
 /// Outcome of Mirage LAX probabilistic equivalence verification over `Z_227 x Z_113`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub enum LaxVerifyResult {
     /// Both graphs agreed across `trials_passed` independent deterministic finite-field trials.
     Equivalent { trials_passed: u32 },
@@ -736,8 +761,8 @@ impl LaxFieldEval {
             z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
             z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
             z ^= z >> 31;
-            let p = ((z & 0xffff) as u16) % LAX_FIELD_P;
-            let q = (((z >> 16) & 0xffff) as u16) % LAX_FIELD_Q;
+            let p = low_u16_from_u64(z) % LAX_FIELD_P;
+            let q = low_u16_from_u64(z >> 16) % LAX_FIELD_Q;
             out.push(LaxVal { p, q, is_neg_inf: false });
         }
         out
@@ -757,7 +782,8 @@ impl LaxFieldEval {
         let mut values: AVec<'a, AVec<'a, LaxVal>> = AVec::with_capacity_in(nodes.len(), alloc);
 
         for (idx, node) in nodes.iter().enumerate() {
-            let id = NodeId(idx as u32);
+            let raw_id = u32::try_from(idx).map_err(|_| LaxEvalError::InvalidGraph)?;
+            let id = NodeId(raw_id);
             if graph.is_dead(id) {
                 values.push(AVec::new_in(alloc));
                 continue;
@@ -820,7 +846,8 @@ impl LaxFieldEval {
             if passed >= target_trials {
                 break;
             }
-            let trial_seed = base_seed.wrapping_add((attempt as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15));
+            let trial_seed =
+                base_seed.wrapping_add(u64::from(attempt).wrapping_mul(0x9e37_79b9_7f4a_7c15));
             let Ok(owned_inputs) = build_seeded_lax_inputs_pair(lhs, rhs, trial_seed, alloc) else {
                 return LaxVerifyResult::EvalFailed(LaxEvalError::InvalidGraph);
             };
@@ -892,7 +919,8 @@ impl LaxFieldEval {
             if passed >= target_trials {
                 break;
             }
-            let trial_seed = base_seed.wrapping_add((attempt as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15));
+            let trial_seed =
+                base_seed.wrapping_add(u64::from(attempt).wrapping_mul(0x9e37_79b9_7f4a_7c15));
             let Ok(owned_inputs) = build_seeded_lax_inputs(graph, trial_seed, alloc) else {
                 return LaxVerifyResult::EvalFailed(LaxEvalError::InvalidGraph);
             };
@@ -901,15 +929,19 @@ impl LaxFieldEval {
                 slices.push(buf.as_slice());
             }
 
-            let mut values: AVec<'_, AVec<'_, LaxVal>> = AVec::with_capacity_in(target_id.index() + 1, alloc);
+            let mut values: AVec<'_, AVec<'_, LaxVal>> =
+                AVec::with_capacity_in(target_id.index() + 1, alloc);
             let mut zero_denom = false;
-            for idx in 0..target_id.index() {
-                let id = NodeId(idx as u32);
+            for (idx, cur_node) in nodes.iter().take(target_id.index()).enumerate() {
+                let Ok(raw_id) = u32::try_from(idx) else {
+                    return LaxVerifyResult::EvalFailed(LaxEvalError::InvalidGraph);
+                };
+                let id = NodeId(raw_id);
                 if graph.is_dead(id) {
                     values.push(AVec::new_in(alloc));
                     continue;
                 }
-                match eval_lax_node(nodes, &values, &nodes[idx], slices.as_slice(), alloc) {
+                match eval_lax_node(nodes, &values, cur_node, slices.as_slice(), alloc) {
                     Ok(v) => values.push(v),
                     Err(LaxEvalError::ZeroDenominator) => {
                         zero_denom = true;
@@ -966,7 +998,7 @@ impl LaxFieldEval {
         inputs: &[&[LaxVal]],
         alloc: Alloc<'a>,
     ) -> Result<(Shape, AVec<'a, LaxVal>), LaxEvalError> {
-        eval_abstract_expr_depth(pool, root, slot_shapes, inputs, alloc, 0)
+        eval_abstract_expr_iter(pool, root, slot_shapes, inputs, alloc)
     }
 
     /// Probabilistically verifies algebraic equivalence of two [`AbstractExprId`]s (including
@@ -989,15 +1021,18 @@ impl LaxFieldEval {
             if passed >= target_trials {
                 break;
             }
-            let trial_seed = base_seed.wrapping_add((attempt as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15));
+            let trial_seed =
+                base_seed.wrapping_add(u64::from(attempt).wrapping_mul(0x9e37_79b9_7f4a_7c15));
             let mut owned: AVec<'_, AVec<'_, LaxVal>> =
                 AVec::with_capacity_in(slot_shapes.len(), alloc);
             for (slot, &shape) in slot_shapes.iter().enumerate() {
-                let len = match usize::try_from(shape.elem_count()) {
-                    Ok(v) => v,
-                    Err(_) => return LaxVerifyResult::EvalFailed(LaxEvalError::InvalidGraph),
+                let Ok(len) = usize::try_from(shape.elem_count()) else {
+                    return LaxVerifyResult::EvalFailed(LaxEvalError::InvalidGraph);
                 };
-                let s_seed = trial_seed.wrapping_add((slot as u64).wrapping_mul(0xbf58_476d_1ce4_e5b9));
+                let Ok(slot_u64) = u64::try_from(slot) else {
+                    return LaxVerifyResult::EvalFailed(LaxEvalError::InvalidGraph);
+                };
+                let s_seed = trial_seed.wrapping_add(slot_u64.wrapping_mul(0xbf58_476d_1ce4_e5b9));
                 owned.push(Self::random_input(len, s_seed, alloc));
             }
             let mut slices: AVec<'_, &[LaxVal]> = AVec::with_capacity_in(owned.len(), alloc);
@@ -1043,251 +1078,354 @@ impl LaxFieldEval {
     }
 }
 
-fn eval_abstract_expr_depth<'a>(
+#[inline]
+fn lax_get(slice: &[LaxVal], idx: usize) -> Result<LaxVal, LaxEvalError> {
+    slice.get(idx).copied().ok_or(LaxEvalError::InvalidGraph)
+}
+
+#[inline]
+fn lax_set(slice: &mut [LaxVal], idx: usize, val: LaxVal) -> Result<(), LaxEvalError> {
+    let slot = slice.get_mut(idx).ok_or(LaxEvalError::InvalidGraph)?;
+    *slot = val;
+    Ok(())
+}
+
+#[inline]
+fn u32_to_usize(v: u32) -> Result<usize, LaxEvalError> {
+    usize::try_from(v).map_err(|_| LaxEvalError::InvalidGraph)
+}
+
+#[inline]
+fn usize_to_u32(v: usize) -> Result<u32, LaxEvalError> {
+    u32::try_from(v).map_err(|_| LaxEvalError::InvalidGraph)
+}
+
+fn eval_lax_softmax<'a>(
+    src: &[LaxVal],
+    rows: usize,
+    cols: usize,
+    axis: u8,
+    alloc: Alloc<'a>,
+) -> Result<AVec<'a, LaxVal>, LaxEvalError> {
+    let mut out = AVec::from_elem_in(LaxVal::ZERO, src.len(), alloc);
+    if rows == 1 || axis == 1 {
+        for r in 0..rows {
+            let base = r.checked_mul(cols).ok_or(LaxEvalError::InvalidGraph)?;
+            let mut sum_p: u16 = 0;
+            for c in 0..cols {
+                let w = lax_get(src, base + c)?.exp();
+                lax_set(&mut out, base + c, w)?;
+                sum_p = (sum_p + w.p) % LAX_FIELD_P;
+            }
+            if sum_p == 0 {
+                return Err(LaxEvalError::ZeroDenominator);
+            }
+            for c in 0..cols {
+                let cur = lax_get(&out, base + c)?;
+                let norm = cur.div_by_p(sum_p).ok_or(LaxEvalError::ZeroDenominator)?;
+                lax_set(&mut out, base + c, norm)?;
+            }
+        }
+    } else {
+        for c in 0..cols {
+            let mut sum_p: u16 = 0;
+            for r in 0..rows {
+                let idx = r.checked_mul(cols).and_then(|v| v.checked_add(c)).ok_or(LaxEvalError::InvalidGraph)?;
+                let w = lax_get(src, idx)?.exp();
+                lax_set(&mut out, idx, w)?;
+                sum_p = (sum_p + w.p) % LAX_FIELD_P;
+            }
+            if sum_p == 0 {
+                return Err(LaxEvalError::ZeroDenominator);
+            }
+            for r in 0..rows {
+                let idx = r.checked_mul(cols).and_then(|v| v.checked_add(c)).ok_or(LaxEvalError::InvalidGraph)?;
+                let cur = lax_get(&out, idx)?;
+                let norm = cur.div_by_p(sum_p).ok_or(LaxEvalError::ZeroDenominator)?;
+                lax_set(&mut out, idx, norm)?;
+            }
+        }
+    }
+    Ok(out)
+}
+
+fn eval_lax_matmul<'a>(
+    vl: &[LaxVal],
+    vr: &[LaxVal],
+    m: usize,
+    n: usize,
+    k: usize,
+    transpose_rhs: bool,
+    alloc: Alloc<'a>,
+) -> Result<AVec<'a, LaxVal>, LaxEvalError> {
+    let total = m.checked_mul(n).ok_or(LaxEvalError::InvalidGraph)?;
+    let mut out = AVec::from_elem_in(LaxVal::ZERO, total, alloc);
+    for i in 0..m {
+        for j in 0..n {
+            let mut acc = LaxVal::ZERO;
+            for p in 0..k {
+                let lv = lax_get(vl, i * k + p)?;
+                let rv = if transpose_rhs {
+                    lax_get(vr, j * k + p)?
+                } else {
+                    lax_get(vr, p * n + j)?
+                };
+                acc = acc.add(lv.mul(rv));
+            }
+            lax_set(&mut out, i * n + j, acc)?;
+        }
+    }
+    Ok(out)
+}
+
+fn eval_abstract_expr_iter<'a>(
     pool: &AbstractExprPool<'_>,
-    id: AbstractExprId,
+    root: AbstractExprId,
     slot_shapes: &[Shape],
     inputs: &[&[LaxVal]],
     alloc: Alloc<'a>,
-    depth: usize,
 ) -> Result<(Shape, AVec<'a, LaxVal>), LaxEvalError> {
-    if depth >= 64 {
-        return Err(LaxEvalError::InvalidGraph);
+    enum EvalWork {
+        Visit { id: AbstractExprId, depth: usize },
+        Finish(AbstractExpr),
     }
-    let expr = pool.get(id).ok_or(LaxEvalError::InvalidGraph)?;
-    match expr {
-        AbstractExpr::Var(slot) => {
-            let idx = usize::from(slot);
-            let shape = *slot_shapes.get(idx).ok_or(LaxEvalError::InvalidGraph)?;
-            let slice = *inputs.get(idx).ok_or(LaxEvalError::InvalidGraph)?;
-            let expected =
-                usize::try_from(shape.elem_count()).map_err(|_| LaxEvalError::InvalidGraph)?;
-            if slice.len() < expected {
-                return Err(LaxEvalError::InvalidGraph);
-            }
-            Ok((shape, AVec::from_slice_in(&slice[..expected], alloc)))
-        }
-        AbstractExpr::Add(a, b) => {
-            let (sa, va) = eval_abstract_expr_depth(pool, a, slot_shapes, inputs, alloc, depth + 1)?;
-            let (sb, vb) = eval_abstract_expr_depth(pool, b, slot_shapes, inputs, alloc, depth + 1)?;
-            if sa != sb || va.len() != vb.len() {
-                return Err(LaxEvalError::InvalidGraph);
-            }
-            let mut out = AVec::with_capacity_in(va.len(), alloc);
-            for (&x, &y) in va.iter().zip(vb.iter()) {
-                out.push(x.add(y));
-            }
-            Ok((sa, out))
-        }
-        AbstractExpr::Sub(a, b) => {
-            let (sa, va) = eval_abstract_expr_depth(pool, a, slot_shapes, inputs, alloc, depth + 1)?;
-            let (sb, vb) = eval_abstract_expr_depth(pool, b, slot_shapes, inputs, alloc, depth + 1)?;
-            if sa != sb || va.len() != vb.len() {
-                return Err(LaxEvalError::InvalidGraph);
-            }
-            let mut out = AVec::with_capacity_in(va.len(), alloc);
-            for (&x, &y) in va.iter().zip(vb.iter()) {
-                out.push(x.sub(y));
-            }
-            Ok((sa, out))
-        }
-        AbstractExpr::Mul(a, b) => {
-            let (sa, va) = eval_abstract_expr_depth(pool, a, slot_shapes, inputs, alloc, depth + 1)?;
-            let (sb, vb) = eval_abstract_expr_depth(pool, b, slot_shapes, inputs, alloc, depth + 1)?;
-            if sa != sb || va.len() != vb.len() {
-                return Err(LaxEvalError::InvalidGraph);
-            }
-            let mut out = AVec::with_capacity_in(va.len(), alloc);
-            for (&x, &y) in va.iter().zip(vb.iter()) {
-                out.push(x.mul(y));
-            }
-            Ok((sa, out))
-        }
-        AbstractExpr::Scale(a, bits) => {
-            let (sa, va) = eval_abstract_expr_depth(pool, a, slot_shapes, inputs, alloc, depth + 1)?;
-            let factor = f32::from_bits(bits);
-            let k = LaxVal::from_f32_dyadic(factor);
-            let mut out = AVec::with_capacity_in(va.len(), alloc);
-            for &x in va.iter() {
-                out.push(if x.is_neg_inf {
-                    if factor > 0.0 { LaxVal::NEG_INF } else { LaxVal::ZERO }
-                } else {
-                    x.mul(k)
-                });
-            }
-            Ok((sa, out))
-        }
-        AbstractExpr::Exp(a) => {
-            let (sa, va) = eval_abstract_expr_depth(pool, a, slot_shapes, inputs, alloc, depth + 1)?;
-            let mut out = AVec::with_capacity_in(va.len(), alloc);
-            for &x in va.iter() {
-                out.push(x.exp());
-            }
-            Ok((sa, out))
-        }
-        AbstractExpr::Mask(a) => {
-            let (sa, va) = eval_abstract_expr_depth(pool, a, slot_shapes, inputs, alloc, depth + 1)?;
-            let cols = (sa.dims[1] as usize).max(1);
-            let mut out = AVec::with_capacity_in(va.len(), alloc);
-            for (i, &x) in va.iter().enumerate() {
-                out.push(if (i % cols) > (i / cols) { LaxVal::NEG_INF } else { x });
-            }
-            Ok((sa, out))
-        }
-        AbstractExpr::MatMul { lhs, rhs, transpose_rhs } => {
-            let (sl, vl) = eval_abstract_expr_depth(pool, lhs, slot_shapes, inputs, alloc, depth + 1)?;
-            let (sr, vr) = eval_abstract_expr_depth(pool, rhs, slot_shapes, inputs, alloc, depth + 1)?;
-            if sl.rank != 2 || sr.rank != 2 {
-                return Err(LaxEvalError::InvalidGraph);
-            }
-            let (m, k) = (sl.dims[0] as usize, sl.dims[1] as usize);
-            let (n, rk) = if transpose_rhs {
-                (sr.dims[0] as usize, sr.dims[1] as usize)
-            } else {
-                (sr.dims[1] as usize, sr.dims[0] as usize)
-            };
-            if k != rk {
-                return Err(LaxEvalError::InvalidGraph);
-            }
-            let mut out = AVec::from_elem_in(LaxVal::ZERO, m * n, alloc);
-            for i in 0..m {
-                for j in 0..n {
-                    let mut acc = LaxVal::ZERO;
-                    for p in 0..k {
-                        let lv = vl[i * k + p];
-                        let rv = if transpose_rhs { vr[j * k + p] } else { vr[p * n + j] };
-                        acc = acc.add(lv.mul(rv));
-                    }
-                    out[i * n + j] = acc;
-                }
-            }
-            Ok((Shape::d2(m as u32, n as u32), out))
-        }
-        AbstractExpr::Softmax { input, axis } => {
-            let (si, vi) = eval_abstract_expr_depth(pool, input, slot_shapes, inputs, alloc, depth + 1)?;
-            let (rows, cols) = if si.rank == 2 {
-                (si.dims[0] as usize, si.dims[1] as usize)
-            } else {
-                (1usize, si.dims[0] as usize)
-            };
-            let mut out = AVec::from_elem_in(LaxVal::ZERO, vi.len(), alloc);
-            if rows == 1 || axis == 1 {
-                for r in 0..rows {
-                    let base = r * cols;
-                    let mut sum_p: u16 = 0;
-                    for c in 0..cols {
-                        let w = vi[base + c].exp();
-                        out[base + c] = w;
-                        sum_p = (sum_p + w.p) % LAX_FIELD_P;
-                    }
-                    if sum_p == 0 {
-                        return Err(LaxEvalError::ZeroDenominator);
-                    }
-                    for c in 0..cols {
-                        out[base + c] =
-                            out[base + c].div_by_p(sum_p).ok_or(LaxEvalError::ZeroDenominator)?;
-                    }
-                }
-            } else {
-                for c in 0..cols {
-                    let mut sum_p: u16 = 0;
-                    for r in 0..rows {
-                        let w = vi[r * cols + c].exp();
-                        out[r * cols + c] = w;
-                        sum_p = (sum_p + w.p) % LAX_FIELD_P;
-                    }
-                    if sum_p == 0 {
-                        return Err(LaxEvalError::ZeroDenominator);
-                    }
-                    for r in 0..rows {
-                        out[r * cols + c] =
-                            out[r * cols + c].div_by_p(sum_p).ok_or(LaxEvalError::ZeroDenominator)?;
-                    }
-                }
-            }
-            Ok((si, out))
-        }
-        AbstractExpr::Reduce { input, op, axis } => {
-            let (si, vi) = eval_abstract_expr_depth(pool, input, slot_shapes, inputs, alloc, depth + 1)?;
-            let out_shape = si.reduce_axis(axis).ok_or(LaxEvalError::InvalidGraph)?;
-            Ok((out_shape, eval_lax_reduce(vi.as_slice(), si, None, op, axis, alloc)))
-        }
-        AbstractExpr::Concat { lhs, rhs, axis } => {
-            let (sl, vl) = eval_abstract_expr_depth(pool, lhs, slot_shapes, inputs, alloc, depth + 1)?;
-            let (sr, vr) = eval_abstract_expr_depth(pool, rhs, slot_shapes, inputs, alloc, depth + 1)?;
-            if sl.rank != 2 || sr.rank != 2 {
-                return Err(LaxEvalError::InvalidGraph);
-            }
-            let (r1, c1) = (sl.dims[0] as usize, sl.dims[1] as usize);
-            let (r2, c2) = (sr.dims[0] as usize, sr.dims[1] as usize);
-            if axis == 0 {
-                if c1 != c2 {
+
+    let mut work: AVec<'a, EvalWork> = AVec::new_in(alloc);
+    let mut results: AVec<'a, (Shape, AVec<'a, LaxVal>)> = AVec::new_in(alloc);
+    work.push(EvalWork::Visit { id: root, depth: 0 });
+
+    while let Some(step) = work.pop() {
+        match step {
+            EvalWork::Visit { id, depth } => {
+                if depth >= 64 {
                     return Err(LaxEvalError::InvalidGraph);
                 }
-                let mut out = AVec::with_capacity_in((r1 + r2) * c1, alloc);
-                for &x in vl.iter() {
-                    out.push(x);
-                }
-                for &x in vr.iter() {
-                    out.push(x);
-                }
-                Ok((Shape::d2((r1 + r2) as u32, c1 as u32), out))
-            } else {
-                if r1 != r2 {
-                    return Err(LaxEvalError::InvalidGraph);
-                }
-                let mut out = AVec::with_capacity_in(r1 * (c1 + c2), alloc);
-                for i in 0..r1 {
-                    for &x in &vl[i * c1..(i + 1) * c1] {
-                        out.push(x);
+                let expr = pool.get(id).ok_or(LaxEvalError::InvalidGraph)?;
+                match expr {
+                    AbstractExpr::Var(slot) => {
+                        let idx = usize::from(slot);
+                        let shape = *slot_shapes.get(idx).ok_or(LaxEvalError::InvalidGraph)?;
+                        let slice = *inputs.get(idx).ok_or(LaxEvalError::InvalidGraph)?;
+                        let expected = usize::try_from(shape.elem_count())
+                            .map_err(|_| LaxEvalError::InvalidGraph)?;
+                        let head = slice.get(..expected).ok_or(LaxEvalError::InvalidGraph)?;
+                        results.push((shape, AVec::from_slice_in(head, alloc)));
                     }
-                    for &x in &vr[i * c2..(i + 1) * c2] {
-                        out.push(x);
+                    AbstractExpr::Add(a, b)
+                    | AbstractExpr::Sub(a, b)
+                    | AbstractExpr::Mul(a, b)
+                    | AbstractExpr::Concat { lhs: a, rhs: b, .. }
+                    | AbstractExpr::MatMul { lhs: a, rhs: b, .. } => {
+                        work.push(EvalWork::Finish(expr));
+                        work.push(EvalWork::Visit { id: b, depth: depth + 1 });
+                        work.push(EvalWork::Visit { id: a, depth: depth + 1 });
+                    }
+                    AbstractExpr::Scale(a, _)
+                    | AbstractExpr::Exp(a)
+                    | AbstractExpr::Mask(a)
+                    | AbstractExpr::Softmax { input: a, .. }
+                    | AbstractExpr::Reduce { input: a, .. }
+                    | AbstractExpr::RmsNorm(a)
+                    | AbstractExpr::Silu(a) => {
+                        work.push(EvalWork::Finish(expr));
+                        work.push(EvalWork::Visit { id: a, depth: depth + 1 });
                     }
                 }
-                Ok((Shape::d2(r1 as u32, (c1 + c2) as u32), out))
             }
-        }
-        AbstractExpr::RmsNorm(a) => {
-            let (sa, va) = eval_abstract_expr_depth(pool, a, slot_shapes, inputs, alloc, depth + 1)?;
-            let (rows, cols) = if sa.rank == 2 {
-                (sa.dims[0] as usize, sa.dims[1] as usize)
-            } else {
-                (1usize, sa.dims[0] as usize)
-            };
-            let mut out = AVec::from_elem_in(LaxVal::ZERO, va.len(), alloc);
-            for r in 0..rows {
-                let base = r * cols;
-                let mut sum_sq: u16 = 0;
-                for c in 0..cols {
-                    let sq = va[base + c].mul(va[base + c]);
-                    sum_sq = (sum_sq + sq.p) % LAX_FIELD_P;
+            EvalWork::Finish(expr) => match expr {
+                AbstractExpr::Var(_) => return Err(LaxEvalError::InvalidGraph),
+                AbstractExpr::Add(_, _) => {
+                    let (sb, vb) = results.pop().ok_or(LaxEvalError::InvalidGraph)?;
+                    let (sa, va) = results.pop().ok_or(LaxEvalError::InvalidGraph)?;
+                    if sa != sb || va.len() != vb.len() {
+                        return Err(LaxEvalError::InvalidGraph);
+                    }
+                    let mut out = AVec::with_capacity_in(va.len(), alloc);
+                    for (&x, &y) in va.iter().zip(vb.iter()) {
+                        out.push(x.add(y));
+                    }
+                    results.push((sa, out));
                 }
-                if sum_sq == 0 {
-                    return Err(LaxEvalError::ZeroDenominator);
+                AbstractExpr::Sub(_, _) => {
+                    let (sb, vb) = results.pop().ok_or(LaxEvalError::InvalidGraph)?;
+                    let (sa, va) = results.pop().ok_or(LaxEvalError::InvalidGraph)?;
+                    if sa != sb || va.len() != vb.len() {
+                        return Err(LaxEvalError::InvalidGraph);
+                    }
+                    let mut out = AVec::with_capacity_in(va.len(), alloc);
+                    for (&x, &y) in va.iter().zip(vb.iter()) {
+                        out.push(x.sub(y));
+                    }
+                    results.push((sa, out));
                 }
-                for c in 0..cols {
-                    out[base + c] =
-                        va[base + c].div_by_p(sum_sq).ok_or(LaxEvalError::ZeroDenominator)?;
+                AbstractExpr::Mul(_, _) => {
+                    let (sb, vb) = results.pop().ok_or(LaxEvalError::InvalidGraph)?;
+                    let (sa, va) = results.pop().ok_or(LaxEvalError::InvalidGraph)?;
+                    if sa != sb || va.len() != vb.len() {
+                        return Err(LaxEvalError::InvalidGraph);
+                    }
+                    let mut out = AVec::with_capacity_in(va.len(), alloc);
+                    for (&x, &y) in va.iter().zip(vb.iter()) {
+                        out.push(x.mul(y));
+                    }
+                    results.push((sa, out));
                 }
-            }
-            Ok((sa, out))
-        }
-        AbstractExpr::Silu(a) => {
-            let (sa, va) = eval_abstract_expr_depth(pool, a, slot_shapes, inputs, alloc, depth + 1)?;
-            let mut out = AVec::with_capacity_in(va.len(), alloc);
-            for &x in va.iter() {
-                let ex = x.exp();
-                let denom = (1 + ex.p) % LAX_FIELD_P;
-                if denom == 0 {
-                    return Err(LaxEvalError::ZeroDenominator);
+                AbstractExpr::Scale(_, bits) => {
+                    let (sa, va) = results.pop().ok_or(LaxEvalError::InvalidGraph)?;
+                    let factor = f32::from_bits(bits);
+                    let k = LaxVal::from_f32_dyadic(factor);
+                    let mut out = AVec::with_capacity_in(va.len(), alloc);
+                    for &x in va.iter() {
+                        out.push(if x.is_neg_inf {
+                            if factor > 0.0 { LaxVal::NEG_INF } else { LaxVal::ZERO }
+                        } else {
+                            x.mul(k)
+                        });
+                    }
+                    results.push((sa, out));
                 }
-                let num = x.mul(ex);
-                out.push(num.div_by_p(denom).ok_or(LaxEvalError::ZeroDenominator)?);
-            }
-            Ok((sa, out))
+                AbstractExpr::Exp(_) => {
+                    let (sa, va) = results.pop().ok_or(LaxEvalError::InvalidGraph)?;
+                    let mut out = AVec::with_capacity_in(va.len(), alloc);
+                    for &x in va.iter() {
+                        out.push(x.exp());
+                    }
+                    results.push((sa, out));
+                }
+                AbstractExpr::Mask(_) => {
+                    let (sa, va) = results.pop().ok_or(LaxEvalError::InvalidGraph)?;
+                    let cols = u32_to_usize(sa.dims[1])?.max(1);
+                    let mut out = AVec::with_capacity_in(va.len(), alloc);
+                    for (i, &x) in va.iter().enumerate() {
+                        out.push(if (i % cols) > (i / cols) { LaxVal::NEG_INF } else { x });
+                    }
+                    results.push((sa, out));
+                }
+                AbstractExpr::MatMul { transpose_rhs, .. } => {
+                    let (sr, vr) = results.pop().ok_or(LaxEvalError::InvalidGraph)?;
+                    let (sl, vl) = results.pop().ok_or(LaxEvalError::InvalidGraph)?;
+                    if sl.rank != 2 || sr.rank != 2 {
+                        return Err(LaxEvalError::InvalidGraph);
+                    }
+                    let m = u32_to_usize(sl.dims[0])?;
+                    let k = u32_to_usize(sl.dims[1])?;
+                    let (n, rk) = if transpose_rhs {
+                        (u32_to_usize(sr.dims[0])?, u32_to_usize(sr.dims[1])?)
+                    } else {
+                        (u32_to_usize(sr.dims[1])?, u32_to_usize(sr.dims[0])?)
+                    };
+                    if k != rk {
+                        return Err(LaxEvalError::InvalidGraph);
+                    }
+                    let out = eval_lax_matmul(&vl, &vr, m, n, k, transpose_rhs, alloc)?;
+                    results.push((Shape::d2(usize_to_u32(m)?, usize_to_u32(n)?), out));
+                }
+                AbstractExpr::Softmax { axis, .. } => {
+                    let (si, vi) = results.pop().ok_or(LaxEvalError::InvalidGraph)?;
+                    let (rows, cols) = if si.rank == 2 {
+                        (u32_to_usize(si.dims[0])?, u32_to_usize(si.dims[1])?)
+                    } else {
+                        (1usize, u32_to_usize(si.dims[0])?)
+                    };
+                    let out = eval_lax_softmax(&vi, rows, cols, axis, alloc)?;
+                    results.push((si, out));
+                }
+                AbstractExpr::Reduce { op, axis, .. } => {
+                    let (si, vi) = results.pop().ok_or(LaxEvalError::InvalidGraph)?;
+                    let out_shape = si.reduce_axis(axis).ok_or(LaxEvalError::InvalidGraph)?;
+                    let out = eval_lax_reduce(vi.as_slice(), si, None, op, axis, alloc)?;
+                    results.push((out_shape, out));
+                }
+                AbstractExpr::Concat { axis, .. } => {
+                    let (sr, vr) = results.pop().ok_or(LaxEvalError::InvalidGraph)?;
+                    let (sl, vl) = results.pop().ok_or(LaxEvalError::InvalidGraph)?;
+                    if sl.rank != 2 || sr.rank != 2 {
+                        return Err(LaxEvalError::InvalidGraph);
+                    }
+                    let r1 = u32_to_usize(sl.dims[0])?;
+                    let c1 = u32_to_usize(sl.dims[1])?;
+                    let r2 = u32_to_usize(sr.dims[0])?;
+                    let c2 = u32_to_usize(sr.dims[1])?;
+                    if axis == 0 {
+                        if c1 != c2 {
+                            return Err(LaxEvalError::InvalidGraph);
+                        }
+                        let mut out = AVec::with_capacity_in((r1 + r2) * c1, alloc);
+                        for &x in vl.iter() {
+                            out.push(x);
+                        }
+                        for &x in vr.iter() {
+                            out.push(x);
+                        }
+                        results.push((Shape::d2(usize_to_u32(r1 + r2)?, usize_to_u32(c1)?), out));
+                    } else {
+                        if r1 != r2 {
+                            return Err(LaxEvalError::InvalidGraph);
+                        }
+                        let mut out = AVec::with_capacity_in(r1 * (c1 + c2), alloc);
+                        for i in 0..r1 {
+                            let l_row = vl
+                                .get(i * c1..(i + 1) * c1)
+                                .ok_or(LaxEvalError::InvalidGraph)?;
+                            let r_row = vr
+                                .get(i * c2..(i + 1) * c2)
+                                .ok_or(LaxEvalError::InvalidGraph)?;
+                            for &x in l_row {
+                                out.push(x);
+                            }
+                            for &x in r_row {
+                                out.push(x);
+                            }
+                        }
+                        results.push((Shape::d2(usize_to_u32(r1)?, usize_to_u32(c1 + c2)?), out));
+                    }
+                }
+                AbstractExpr::RmsNorm(_) => {
+                    let (sa, va) = results.pop().ok_or(LaxEvalError::InvalidGraph)?;
+                    let (rows, cols) = if sa.rank == 2 {
+                        (u32_to_usize(sa.dims[0])?, u32_to_usize(sa.dims[1])?)
+                    } else {
+                        (1usize, u32_to_usize(sa.dims[0])?)
+                    };
+                    let mut out = AVec::from_elem_in(LaxVal::ZERO, va.len(), alloc);
+                    for r in 0..rows {
+                        let base = r * cols;
+                        let mut sum_sq: u16 = 0;
+                        for c in 0..cols {
+                            let v = lax_get(&va, base + c)?;
+                            let sq = v.mul(v);
+                            sum_sq = (sum_sq + sq.p) % LAX_FIELD_P;
+                        }
+                        if sum_sq == 0 {
+                            return Err(LaxEvalError::ZeroDenominator);
+                        }
+                        for c in 0..cols {
+                            let v = lax_get(&va, base + c)?;
+                            let norm = v.div_by_p(sum_sq).ok_or(LaxEvalError::ZeroDenominator)?;
+                            lax_set(&mut out, base + c, norm)?;
+                        }
+                    }
+                    results.push((sa, out));
+                }
+                AbstractExpr::Silu(_) => {
+                    let (sa, va) = results.pop().ok_or(LaxEvalError::InvalidGraph)?;
+                    let mut out = AVec::with_capacity_in(va.len(), alloc);
+                    for &x in va.iter() {
+                        let ex = x.exp();
+                        let denom = (1 + ex.p) % LAX_FIELD_P;
+                        if denom == 0 {
+                            return Err(LaxEvalError::ZeroDenominator);
+                        }
+                        let num = x.mul(ex);
+                        out.push(num.div_by_p(denom).ok_or(LaxEvalError::ZeroDenominator)?);
+                    }
+                    results.push((sa, out));
+                }
+            },
         }
     }
+
+    results.pop().ok_or(LaxEvalError::InvalidGraph)
 }
 
 fn build_seeded_lax_inputs<'a>(
@@ -1307,7 +1445,8 @@ fn build_seeded_lax_inputs_pair<'a>(
     let mut max_slots = 0usize;
     for g in [lhs, rhs] {
         for (idx, node) in g.nodes().iter().enumerate() {
-            if !g.is_dead(NodeId(idx as u32))
+            let raw_id = usize_to_u32(idx)?;
+            if !g.is_dead(NodeId(raw_id))
                 && let ComputeOp::Input { slot, .. } = node.op
             {
                 max_slots = max_slots.max(usize::from(slot) + 1);
@@ -1317,19 +1456,24 @@ fn build_seeded_lax_inputs_pair<'a>(
     let mut slot_lens = AVec::from_elem_in(0usize, max_slots, alloc);
     for g in [lhs, rhs] {
         for (idx, node) in g.nodes().iter().enumerate() {
-            if !g.is_dead(NodeId(idx as u32))
+            let raw_id = usize_to_u32(idx)?;
+            if !g.is_dead(NodeId(raw_id))
                 && let ComputeOp::Input { slot, shape, .. } = node.op
             {
                 let s = usize::from(slot);
-                let len = usize::try_from(shape.elem_count()).map_err(|_| LaxEvalError::InvalidGraph)?;
-                slot_lens[s] = slot_lens[s].max(len);
+                let len =
+                    usize::try_from(shape.elem_count()).map_err(|_| LaxEvalError::InvalidGraph)?;
+                if let Some(cur) = slot_lens.get_mut(s) {
+                    *cur = (*cur).max(len);
+                }
             }
         }
     }
 
     let mut owned: AVec<'a, AVec<'a, LaxVal>> = AVec::with_capacity_in(max_slots, alloc);
     for (slot, &len) in slot_lens.iter().enumerate() {
-        let s_seed = seed.wrapping_add((slot as u64).wrapping_mul(0xbf58_476d_1ce4_e5b9));
+        let slot_u64 = u64::try_from(slot).map_err(|_| LaxEvalError::InvalidGraph)?;
+        let s_seed = seed.wrapping_add(slot_u64.wrapping_mul(0xbf58_476d_1ce4_e5b9));
         owned.push(LaxFieldEval::random_input(len, s_seed, alloc));
     }
 
@@ -1348,10 +1492,8 @@ fn eval_lax_node<'a>(
             let expected =
                 usize::try_from(shape.elem_count()).map_err(|_| LaxEvalError::InvalidGraph)?;
             let slice = inputs.get(usize::from(slot)).ok_or(LaxEvalError::InvalidGraph)?;
-            if slice.len() < expected {
-                return Err(LaxEvalError::InvalidGraph);
-            }
-            Ok(AVec::from_slice_in(&slice[..expected], alloc))
+            let head = slice.get(..expected).ok_or(LaxEvalError::InvalidGraph)?;
+            Ok(AVec::from_slice_in(head, alloc))
         }
         ComputeOp::Map { inputs: [a_id, b_id], arity, kind, .. } => {
             let a = values.get(a_id.index()).ok_or(LaxEvalError::InvalidGraph)?.as_slice();
@@ -1360,7 +1502,7 @@ fn eval_lax_node<'a>(
             } else {
                 a
             };
-            let cols = (node.shape.dims[1] as usize).max(1);
+            let cols = u32_to_usize(node.shape.dims[1])?.max(1);
             let mut out = AVec::with_capacity_in(a.len(), alloc);
             for (i, &x) in a.iter().enumerate() {
                 let y = b.get(i).copied().unwrap_or(x);
@@ -1371,70 +1513,29 @@ fn eval_lax_node<'a>(
         ComputeOp::MatMul { lhs, rhs, m, n, k, transpose_rhs } => {
             let la = values.get(lhs.index()).ok_or(LaxEvalError::InvalidGraph)?.as_slice();
             let rb = values.get(rhs.index()).ok_or(LaxEvalError::InvalidGraph)?.as_slice();
-            let (m, n, k) = (m as usize, n as usize, k as usize);
-            let mut out = AVec::from_elem_in(LaxVal::ZERO, m * n, alloc);
-            for i in 0..m {
-                for j in 0..n {
-                    let mut acc = LaxVal::ZERO;
-                    for p in 0..k {
-                        let lv = la[i * k + p];
-                        let rv = if transpose_rhs { rb[j * k + p] } else { rb[p * n + j] };
-                        acc = acc.add(lv.mul(rv));
-                    }
-                    out[i * n + j] = acc;
-                }
-            }
-            Ok(out)
+            eval_lax_matmul(
+                la,
+                rb,
+                u32_to_usize(m)?,
+                u32_to_usize(n)?,
+                u32_to_usize(k)?,
+                transpose_rhs,
+                alloc,
+            )
         }
         ComputeOp::Softmax { input, axis, rows, cols } => {
             let src = values.get(input.index()).ok_or(LaxEvalError::InvalidGraph)?.as_slice();
-            let (rows, cols) = (rows as usize, cols as usize);
-            let mut out = AVec::from_elem_in(LaxVal::ZERO, src.len(), alloc);
-            if rows == 1 || axis == 1 {
-                for r in 0..rows {
-                    let base = r * cols;
-                    let mut sum_p: u16 = 0;
-                    for c in 0..cols {
-                        let w = src[base + c].exp();
-                        out[base + c] = w;
-                        sum_p = (sum_p + w.p) % LAX_FIELD_P;
-                    }
-                    if sum_p == 0 {
-                        return Err(LaxEvalError::ZeroDenominator);
-                    }
-                    for c in 0..cols {
-                        out[base + c] =
-                            out[base + c].div_by_p(sum_p).ok_or(LaxEvalError::ZeroDenominator)?;
-                    }
-                }
-            } else {
-                for c in 0..cols {
-                    let mut sum_p: u16 = 0;
-                    for r in 0..rows {
-                        let w = src[r * cols + c].exp();
-                        out[r * cols + c] = w;
-                        sum_p = (sum_p + w.p) % LAX_FIELD_P;
-                    }
-                    if sum_p == 0 {
-                        return Err(LaxEvalError::ZeroDenominator);
-                    }
-                    for r in 0..rows {
-                        out[r * cols + c] =
-                            out[r * cols + c].div_by_p(sum_p).ok_or(LaxEvalError::ZeroDenominator)?;
-                    }
-                }
-            }
-            Ok(out)
+            eval_lax_softmax(src, u32_to_usize(rows)?, u32_to_usize(cols)?, axis, alloc)
         }
         ComputeOp::Reduce { input, op, axis } => {
             let in_shape = nodes.get(input.index()).ok_or(LaxEvalError::InvalidGraph)?.shape;
             let src = values.get(input.index()).ok_or(LaxEvalError::InvalidGraph)?.as_slice();
-            Ok(eval_lax_reduce(src, in_shape, None, op, axis, alloc))
+            eval_lax_reduce(src, in_shape, None, op, axis, alloc)
         }
         ComputeOp::FusedMapReduce { input, map_op, reduce_op, axis } => {
             let in_shape = nodes.get(input.index()).ok_or(LaxEvalError::InvalidGraph)?.shape;
             let src = values.get(input.index()).ok_or(LaxEvalError::InvalidGraph)?.as_slice();
-            Ok(eval_lax_reduce(src, in_shape, Some(map_op), reduce_op, axis, alloc))
+            eval_lax_reduce(src, in_shape, Some(map_op), reduce_op, axis, alloc)
         }
         ComputeOp::FusedFlashAttention {
             q,
@@ -1449,7 +1550,8 @@ fn eval_lax_node<'a>(
             let qv = values.get(q.index()).ok_or(LaxEvalError::InvalidGraph)?.as_slice();
             let kv = values.get(k.index()).ok_or(LaxEvalError::InvalidGraph)?.as_slice();
             let vv = values.get(v.index()).ok_or(LaxEvalError::InvalidGraph)?.as_slice();
-            let (s, d) = (seq_len as usize, head_dim as usize);
+            let s = u32_to_usize(seq_len)?;
+            let d = u32_to_usize(head_dim)?;
             let scale = LaxVal::from_f32_dyadic(f32::from_bits(scale_bits));
             let mut out = AVec::from_elem_in(LaxVal::ZERO, s * d, alloc);
             let mut weights = AVec::from_elem_in(LaxVal::ZERO, s, alloc);
@@ -1458,14 +1560,14 @@ fn eval_lax_node<'a>(
                 let mut sum_p: u16 = 0;
                 for j in 0..s {
                     if causal && j > i {
-                        weights[j] = LaxVal::ZERO;
+                        lax_set(&mut weights, j, LaxVal::ZERO)?;
                     } else {
                         let mut dot = LaxVal::ZERO;
                         for dd in 0..d {
-                            dot = dot.add(qv[i * d + dd].mul(kv[j * d + dd]));
+                            dot = dot.add(lax_get(qv, i * d + dd)?.mul(lax_get(kv, j * d + dd)?));
                         }
                         let w = dot.mul(scale).exp();
-                        weights[j] = w;
+                        lax_set(&mut weights, j, w)?;
                         sum_p = (sum_p + w.p) % LAX_FIELD_P;
                     }
                 }
@@ -1477,24 +1579,32 @@ fn eval_lax_node<'a>(
                 for dd in 0..d {
                     let mut acc = LaxVal::ZERO;
                     for j in 0..s {
-                        let p_ij = weights[j].mul(inv_lax);
-                        acc = acc.add(p_ij.mul(vv[j * d + dd]));
+                        let p_ij = lax_get(&weights, j)?.mul(inv_lax);
+                        acc = acc.add(p_ij.mul(lax_get(vv, j * d + dd)?));
                     }
-                    out[i * d + dd] = acc;
+                    lax_set(&mut out, i * d + dd, acc)?;
                 }
             }
             Ok(out)
         }
         ComputeOp::Stencil2d { input, width, height, radius, boundary } => {
             let src = values.get(input.index()).ok_or(LaxEvalError::InvalidGraph)?.as_slice();
-            eval_lax_stencil2d(src, width as usize, height as usize, radius, boundary, None, alloc)
+            eval_lax_stencil2d(
+                src,
+                u32_to_usize(width)?,
+                u32_to_usize(height)?,
+                radius,
+                boundary,
+                None,
+                alloc,
+            )
         }
         ComputeOp::FusedMapStencil { input, map_op, width, height, radius, boundary } => {
             let src = values.get(input.index()).ok_or(LaxEvalError::InvalidGraph)?.as_slice();
             eval_lax_stencil2d(
                 src,
-                width as usize,
-                height as usize,
+                u32_to_usize(width)?,
+                u32_to_usize(height)?,
                 radius,
                 boundary,
                 Some(map_op),
@@ -1541,19 +1651,22 @@ fn eval_lax_reduce<'a>(
     reduce_op: MonoidOp,
     axis: u8,
     alloc: Alloc<'a>,
-) -> AVec<'a, LaxVal> {
-    let rank = (in_shape.rank as usize).min(4);
-    let ax = axis as usize;
+) -> Result<AVec<'a, LaxVal>, LaxEvalError> {
+    let rank = usize::from(in_shape.rank).min(4);
+    let ax = usize::from(axis);
+    let outer_dims = in_shape.dims.get(..ax).ok_or(LaxEvalError::InvalidGraph)?;
     let mut outer = 1usize;
-    for &d in &in_shape.dims[..ax] {
-        outer *= d as usize;
+    for &d in outer_dims {
+        outer *= u32_to_usize(d)?;
     }
-    let axis_len = in_shape.dims[ax] as usize;
+    let axis_dim = *in_shape.dims.get(ax).ok_or(LaxEvalError::InvalidGraph)?;
+    let axis_len = u32_to_usize(axis_dim)?;
+    let inner_dims = in_shape.dims.get((ax + 1)..rank).ok_or(LaxEvalError::InvalidGraph)?;
     let mut inner = 1usize;
-    for &d in &in_shape.dims[(ax + 1)..rank] {
-        inner *= d as usize;
+    for &d in inner_dims {
+        inner *= u32_to_usize(d)?;
     }
-    let cols_2d = (in_shape.dims[1] as usize).max(1);
+    let cols_2d = u32_to_usize(in_shape.dims[1])?.max(1);
     let mut out = AVec::from_elem_in(LaxVal::ZERO, outer * inner, alloc);
 
     for o in 0..outer {
@@ -1561,12 +1674,14 @@ fn eval_lax_reduce<'a>(
             let mut acc = match reduce_op {
                 MonoidOp::Add => LaxVal::ZERO,
                 MonoidOp::Mul => LaxVal::ONE,
-                MonoidOp::Min => LaxVal { p: LAX_FIELD_P - 1, q: LAX_FIELD_Q - 1, is_neg_inf: false },
+                MonoidOp::Min => {
+                    LaxVal { p: LAX_FIELD_P - 1, q: LAX_FIELD_Q - 1, is_neg_inf: false }
+                }
                 MonoidOp::Max => LaxVal::ZERO,
             };
             for a in 0..axis_len {
                 let idx = (o * axis_len + a) * inner + inn;
-                let raw = src[idx];
+                let raw = lax_get(src, idx)?;
                 let v = match map_op {
                     Some(op) => apply_lax_elem(op, raw, raw, idx / cols_2d, idx % cols_2d),
                     None => raw,
@@ -1582,10 +1697,10 @@ fn eval_lax_reduce<'a>(
                     }
                 };
             }
-            out[o * inner + inn] = acc;
+            lax_set(&mut out, o * inner + inn, acc)?;
         }
     }
-    out
+    Ok(out)
 }
 
 fn eval_lax_stencil2d<'a>(
@@ -1597,23 +1712,27 @@ fn eval_lax_stencil2d<'a>(
     fused_map: Option<ElemOp>,
     alloc: Alloc<'a>,
 ) -> Result<AVec<'a, LaxVal>, LaxEvalError> {
-    let diam = (2 * usize::from(radius) + 1) as u16;
-    let area_p = (diam * diam) % LAX_FIELD_P;
+    let diam = u16::from(radius).saturating_mul(2).saturating_add(1);
+    let area_p = diam.wrapping_mul(diam) % LAX_FIELD_P;
     let inv_area_p = LaxVal::new(area_p, 1).inv_p().ok_or(LaxEvalError::ZeroDenominator)?;
     let inv_area = LaxVal { p: inv_area_p, q: inv_area_p % LAX_FIELD_Q, is_neg_inf: false };
     let r = i32::from(radius);
+    let w_u32 = usize_to_u32(width)?;
+    let h_u32 = usize_to_u32(height)?;
     let mut out = AVec::from_elem_in(LaxVal::ZERO, width * height, alloc);
 
     for y in 0..height {
+        let y_i32 = i32::try_from(y).map_err(|_| LaxEvalError::InvalidGraph)?;
         for x in 0..width {
+            let x_i32 = i32::try_from(x).map_err(|_| LaxEvalError::InvalidGraph)?;
             let mut acc = LaxVal::ZERO;
             let mut dy = -r;
             while dy <= r {
-                let sy = boundary.resolve_index((y as i32) + dy, height as u32);
+                let sy = boundary.resolve_index(y_i32 + dy, h_u32);
                 let mut dx = -r;
                 while dx <= r {
-                    let sx = boundary.resolve_index((x as i32) + dx, width as u32);
-                    let raw = src[sy * width + sx];
+                    let sx = boundary.resolve_index(x_i32 + dx, w_u32);
+                    let raw = lax_get(src, sy * width + sx)?;
                     let v = match fused_map {
                         Some(op) => apply_lax_elem(op, raw, raw, sy, sx),
                         None => raw,
@@ -1623,7 +1742,7 @@ fn eval_lax_stencil2d<'a>(
                 }
                 dy += 1;
             }
-            out[y * width + x] = acc.mul(inv_area);
+            lax_set(&mut out, y * width + x, acc.mul(inv_area))?;
         }
     }
     Ok(out)
@@ -1634,20 +1753,20 @@ fn eval_lax_stencil2d<'a>(
 // ============================================================================
 
 /// Dense typed handle into an [`AbstractExprPool`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[repr(transparent)]
 pub struct AbstractExprId(pub u32);
 
 impl AbstractExprId {
     #[inline]
-    pub const fn index(self) -> usize {
-        self.0 as usize
+    pub fn index(self) -> usize {
+        if let Ok(v) = usize::try_from(self.0) { v } else { usize::MAX }
     }
 }
 
 /// Symbolic tensor expression capturing algebraic provenance without concrete values for Mirage
 /// prefix pruning and multi-op fusion discovery (LoRA, RMSNorm+MatMul, GatedMLP, FlashAttention).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub enum AbstractExpr {
     /// External tensor input slot.
     Var(u16),
@@ -1702,7 +1821,10 @@ impl AbstractExpr {
     fn for_each_child(self, mut f: impl FnMut(AbstractExprId)) {
         match self {
             Self::Var(_) => {}
-            Self::Add(a, b) | Self::Sub(a, b) | Self::Mul(a, b) | Self::Concat { lhs: a, rhs: b, .. } => {
+            Self::Add(a, b)
+            | Self::Sub(a, b)
+            | Self::Mul(a, b)
+            | Self::Concat { lhs: a, rhs: b, .. } => {
                 f(a);
                 f(b);
             }
@@ -1724,7 +1846,7 @@ impl AbstractExpr {
 }
 
 /// High-level multi-op fusion pattern discovered via abstract-expression matching.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub enum FusionPattern {
     /// Low-Rank Adaptation: `W @ X + B @ (A @ X)` (or concatenated `[W, B] @ [X; A @ X]`).
     Lora { w: AbstractExprId, x: AbstractExprId, a: AbstractExprId, b: AbstractExprId },
@@ -1741,22 +1863,34 @@ pub enum FusionPattern {
     FlashAttention { q: AbstractExprId, k: AbstractExprId, v: AbstractExprId },
 }
 
-/// Interning arena for canonicalized [`AbstractExpr`] DAGs (`#![no_std]`, explicit [`Alloc`]).
-#[derive(Debug)]
-pub struct AbstractExprPool<'a> {
-    exprs: AVec<'a, AbstractExpr>,
-    alloc: Alloc<'a>,
+/// Zero-stored-allocator interning pool for canonicalized [`AbstractExpr`] DAGs.
+pub struct AbstractExprPool<'id> {
+    exprs: UnmanagedVec<'id, AbstractExpr>,
 }
 
-impl<'a> AbstractExprPool<'a> {
+impl<'id, A: Allocator> DropWith<&BrandedAlloc<'id, A>> for AbstractExprPool<'id> {
     #[inline]
-    pub fn new(alloc: Alloc<'a>) -> Self {
-        Self { exprs: AVec::new_in(alloc), alloc }
+    fn drop_with(self, alloc: &BrandedAlloc<'id, A>) {
+        self.exprs.drop_with(alloc);
+    }
+}
+
+impl<'id> Default for AbstractExprPool<'id> {
+    #[inline]
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<'id> AbstractExprPool<'id> {
+    #[inline]
+    pub const fn new() -> Self {
+        Self { exprs: UnmanagedVec::new() }
     }
 
     #[inline]
     pub fn get(&self, id: AbstractExprId) -> Option<AbstractExpr> {
-        self.exprs.get(id.index()).copied()
+        self.exprs.as_slice().get(id.index()).copied()
     }
 
     #[inline]
@@ -1770,153 +1904,216 @@ impl<'a> AbstractExprPool<'a> {
     }
 
     /// Interns `expr` with commutativity canonicalization for `Add` and `Mul`.
-    pub fn intern(&mut self, expr: AbstractExpr) -> AbstractExprId {
+    pub fn intern<A: Allocator>(
+        &mut self,
+        expr: AbstractExpr,
+        alloc: &BrandedAlloc<'id, A>,
+    ) -> AbstractExprId {
         let canon = match expr {
             AbstractExpr::Add(a, b) if b < a => AbstractExpr::Add(b, a),
             AbstractExpr::Mul(a, b) if b < a => AbstractExpr::Mul(b, a),
             other => other,
         };
-        for (idx, &existing) in self.exprs.iter().enumerate() {
+        for (idx, &existing) in self.exprs.as_slice().iter().enumerate() {
             if existing == canon {
-                return AbstractExprId(idx as u32);
+                let raw = if let Ok(v) = u32::try_from(idx) { v } else { u32::MAX };
+                return AbstractExprId(raw);
             }
         }
-        let id = AbstractExprId(self.exprs.len() as u32);
-        self.exprs.push(canon);
+        let raw = if let Ok(v) = u32::try_from(self.exprs.len()) { v } else { u32::MAX };
+        let id = AbstractExprId(raw);
+        self.exprs.push(alloc, canon);
         id
     }
 
     #[inline]
-    pub fn var(&mut self, slot: u16) -> AbstractExprId {
-        self.intern(AbstractExpr::Var(slot))
+    pub fn var<A: Allocator>(&mut self, slot: u16, alloc: &BrandedAlloc<'id, A>) -> AbstractExprId {
+        self.intern(AbstractExpr::Var(slot), alloc)
     }
 
     #[inline]
-    pub fn add(&mut self, a: AbstractExprId, b: AbstractExprId) -> AbstractExprId {
-        self.intern(AbstractExpr::Add(a, b))
+    pub fn add<A: Allocator>(
+        &mut self,
+        a: AbstractExprId,
+        b: AbstractExprId,
+        alloc: &BrandedAlloc<'id, A>,
+    ) -> AbstractExprId {
+        self.intern(AbstractExpr::Add(a, b), alloc)
     }
 
     #[inline]
-    pub fn sub(&mut self, a: AbstractExprId, b: AbstractExprId) -> AbstractExprId {
-        self.intern(AbstractExpr::Sub(a, b))
+    pub fn sub<A: Allocator>(
+        &mut self,
+        a: AbstractExprId,
+        b: AbstractExprId,
+        alloc: &BrandedAlloc<'id, A>,
+    ) -> AbstractExprId {
+        self.intern(AbstractExpr::Sub(a, b), alloc)
     }
 
     #[inline]
-    pub fn mul(&mut self, a: AbstractExprId, b: AbstractExprId) -> AbstractExprId {
-        self.intern(AbstractExpr::Mul(a, b))
+    pub fn mul<A: Allocator>(
+        &mut self,
+        a: AbstractExprId,
+        b: AbstractExprId,
+        alloc: &BrandedAlloc<'id, A>,
+    ) -> AbstractExprId {
+        self.intern(AbstractExpr::Mul(a, b), alloc)
     }
 
     #[inline]
-    pub fn scale(&mut self, a: AbstractExprId, factor: f32) -> AbstractExprId {
-        self.intern(AbstractExpr::Scale(a, factor.to_bits()))
+    pub fn scale<A: Allocator>(
+        &mut self,
+        a: AbstractExprId,
+        factor: f32,
+        alloc: &BrandedAlloc<'id, A>,
+    ) -> AbstractExprId {
+        self.intern(AbstractExpr::Scale(a, factor.to_bits()), alloc)
     }
 
     #[inline]
-    pub fn exp(&mut self, a: AbstractExprId) -> AbstractExprId {
-        self.intern(AbstractExpr::Exp(a))
+    pub fn exp<A: Allocator>(
+        &mut self,
+        a: AbstractExprId,
+        alloc: &BrandedAlloc<'id, A>,
+    ) -> AbstractExprId {
+        self.intern(AbstractExpr::Exp(a), alloc)
     }
 
     #[inline]
-    pub fn matmul(
+    pub fn matmul<A: Allocator>(
         &mut self,
         lhs: AbstractExprId,
         rhs: AbstractExprId,
         transpose_rhs: bool,
+        alloc: &BrandedAlloc<'id, A>,
     ) -> AbstractExprId {
-        self.intern(AbstractExpr::MatMul { lhs, rhs, transpose_rhs })
+        self.intern(AbstractExpr::MatMul { lhs, rhs, transpose_rhs }, alloc)
     }
 
     #[inline]
-    pub fn softmax(&mut self, input: AbstractExprId, axis: u8) -> AbstractExprId {
-        self.intern(AbstractExpr::Softmax { input, axis })
+    pub fn softmax<A: Allocator>(
+        &mut self,
+        input: AbstractExprId,
+        axis: u8,
+        alloc: &BrandedAlloc<'id, A>,
+    ) -> AbstractExprId {
+        self.intern(AbstractExpr::Softmax { input, axis }, alloc)
     }
 
     #[inline]
-    pub fn reduce(&mut self, input: AbstractExprId, op: MonoidOp, axis: u8) -> AbstractExprId {
-        self.intern(AbstractExpr::Reduce { input, op, axis })
+    pub fn reduce<A: Allocator>(
+        &mut self,
+        input: AbstractExprId,
+        op: MonoidOp,
+        axis: u8,
+        alloc: &BrandedAlloc<'id, A>,
+    ) -> AbstractExprId {
+        self.intern(AbstractExpr::Reduce { input, op, axis }, alloc)
     }
 
     #[inline]
-    pub fn concat(&mut self, lhs: AbstractExprId, rhs: AbstractExprId, axis: u8) -> AbstractExprId {
-        self.intern(AbstractExpr::Concat { lhs, rhs, axis })
+    pub fn concat<A: Allocator>(
+        &mut self,
+        lhs: AbstractExprId,
+        rhs: AbstractExprId,
+        axis: u8,
+        alloc: &BrandedAlloc<'id, A>,
+    ) -> AbstractExprId {
+        self.intern(AbstractExpr::Concat { lhs, rhs, axis }, alloc)
     }
 
     #[inline]
-    pub fn rms_norm(&mut self, input: AbstractExprId) -> AbstractExprId {
-        self.intern(AbstractExpr::RmsNorm(input))
+    pub fn rms_norm<A: Allocator>(
+        &mut self,
+        input: AbstractExprId,
+        alloc: &BrandedAlloc<'id, A>,
+    ) -> AbstractExprId {
+        self.intern(AbstractExpr::RmsNorm(input), alloc)
     }
 
     #[inline]
-    pub fn silu(&mut self, input: AbstractExprId) -> AbstractExprId {
-        self.intern(AbstractExpr::Silu(input))
+    pub fn silu<A: Allocator>(
+        &mut self,
+        input: AbstractExprId,
+        alloc: &BrandedAlloc<'id, A>,
+    ) -> AbstractExprId {
+        self.intern(AbstractExpr::Silu(input), alloc)
     }
 
     /// Lowers a [`ComputeGraph`] into an [`AbstractExprPool`], returning the pool and the primary
     /// output's [`AbstractExprId`] (if any).
-    pub fn from_compute_graph(
+    pub fn from_compute_graph<A: Allocator>(
         graph: &ComputeGraph<'_>,
-        alloc: Alloc<'a>,
+        alloc: &BrandedAlloc<'id, A>,
     ) -> (Self, Option<AbstractExprId>) {
-        let mut pool = Self::new(alloc);
+        let mut pool = Self::new();
         let nodes = graph.nodes();
-        let mut map: AVec<'a, Option<AbstractExprId>> = AVec::from_elem_in(None, nodes.len(), alloc);
+        let mut map: UnmanagedVec<'id, Option<AbstractExprId>> = UnmanagedVec::new();
+        for _ in 0..nodes.len() {
+            map.push(alloc, None);
+        }
 
         for (idx, node) in nodes.iter().enumerate() {
-            let id = NodeId(idx as u32);
+            let Ok(raw_id) = u32::try_from(idx) else {
+                break;
+            };
+            let id = NodeId(raw_id);
             if graph.is_dead(id) {
                 continue;
             }
+            let get_mapped = |nid: NodeId| map.as_slice().get(nid.index()).copied().flatten();
             let expr_id = match node.op {
-                ComputeOp::Input { slot, .. } => Some(pool.var(slot)),
+                ComputeOp::Input { slot, .. } => Some(pool.var(slot, alloc)),
                 ComputeOp::Map { inputs: [a, b], arity, kind, .. } => {
-                    let ea = map[a.index()];
-                    let eb = if arity == 2 { map[b.index()] } else { ea };
+                    let ea = get_mapped(a);
+                    let eb = if arity == 2 { get_mapped(b) } else { ea };
                     match (ea, eb) {
                         (Some(la), Some(rb)) => Some(match kind {
-                            ElemOp::Add => pool.add(la, rb),
-                            ElemOp::Sub => pool.sub(la, rb),
-                            ElemOp::Mul => pool.mul(la, rb),
-                            ElemOp::Scale(bits) => pool.intern(AbstractExpr::Scale(la, bits)),
-                            ElemOp::Exp => pool.exp(la),
-                            ElemOp::NegInfMask => pool.intern(AbstractExpr::Mask(la)),
+                            ElemOp::Add => pool.add(la, rb, alloc),
+                            ElemOp::Sub => pool.sub(la, rb, alloc),
+                            ElemOp::Mul => pool.mul(la, rb, alloc),
+                            ElemOp::Scale(bits) => pool.intern(AbstractExpr::Scale(la, bits), alloc),
+                            ElemOp::Exp => pool.exp(la, alloc),
+                            ElemOp::NegInfMask => pool.intern(AbstractExpr::Mask(la), alloc),
                             ElemOp::Cast => la,
                         }),
                         _ => None,
                     }
                 }
                 ComputeOp::MatMul { lhs, rhs, transpose_rhs, .. } => {
-                    match (map[lhs.index()], map[rhs.index()]) {
-                        (Some(la), Some(rb)) => Some(pool.matmul(la, rb, transpose_rhs)),
+                    match (get_mapped(lhs), get_mapped(rhs)) {
+                        (Some(la), Some(rb)) => Some(pool.matmul(la, rb, transpose_rhs, alloc)),
                         _ => None,
                     }
                 }
                 ComputeOp::Softmax { input, axis, .. } => {
-                    map[input.index()].map(|i| pool.softmax(i, axis))
+                    get_mapped(input).map(|i| pool.softmax(i, axis, alloc))
                 }
                 ComputeOp::Reduce { input, op, axis } => {
-                    map[input.index()].map(|i| pool.reduce(i, op, axis))
+                    get_mapped(input).map(|i| pool.reduce(i, op, axis, alloc))
                 }
                 ComputeOp::FusedMapReduce { input, map_op, reduce_op, axis } => {
-                    map[input.index()].map(|i| {
+                    get_mapped(input).map(|i| {
                         let mapped = match map_op {
-                            ElemOp::Add => pool.add(i, i),
-                            ElemOp::Sub => pool.sub(i, i),
-                            ElemOp::Mul => pool.mul(i, i),
-                            ElemOp::Scale(bits) => pool.intern(AbstractExpr::Scale(i, bits)),
-                            ElemOp::Exp => pool.exp(i),
-                            ElemOp::NegInfMask => pool.intern(AbstractExpr::Mask(i)),
+                            ElemOp::Add => pool.add(i, i, alloc),
+                            ElemOp::Sub => pool.sub(i, i, alloc),
+                            ElemOp::Mul => pool.mul(i, i, alloc),
+                            ElemOp::Scale(bits) => pool.intern(AbstractExpr::Scale(i, bits), alloc),
+                            ElemOp::Exp => pool.exp(i, alloc),
+                            ElemOp::NegInfMask => pool.intern(AbstractExpr::Mask(i), alloc),
                             ElemOp::Cast => i,
                         };
-                        pool.reduce(mapped, reduce_op, axis)
+                        pool.reduce(mapped, reduce_op, axis, alloc)
                     })
                 }
                 ComputeOp::FusedFlashAttention { q, k, v, scale_bits, .. } => {
-                    match (map[q.index()], map[k.index()], map[v.index()]) {
+                    match (get_mapped(q), get_mapped(k), get_mapped(v)) {
                         (Some(eq), Some(ek), Some(ev)) => {
-                            let qk = pool.matmul(eq, ek, true);
-                            let sc = pool.intern(AbstractExpr::Scale(qk, scale_bits));
-                            let sm = pool.softmax(sc, 1);
-                            Some(pool.matmul(sm, ev, false))
+                            let qk = pool.matmul(eq, ek, true, alloc);
+                            let sc = pool.intern(AbstractExpr::Scale(qk, scale_bits), alloc);
+                            let sm = pool.softmax(sc, 1, alloc);
+                            Some(pool.matmul(sm, ev, false, alloc))
                         }
                         _ => None,
                     }
@@ -1924,78 +2121,118 @@ impl<'a> AbstractExprPool<'a> {
                 ComputeOp::Worklist { initial, .. }
                 | ComputeOp::Fft2d { input: initial, .. }
                 | ComputeOp::Stencil2d { input: initial, .. }
-                | ComputeOp::FusedMapStencil { input: initial, .. } => map[initial.index()],
+                | ComputeOp::FusedMapStencil { input: initial, .. } => get_mapped(initial),
             };
-            map[idx] = expr_id;
+            if let Some(slot) = map.as_mut_slice().get_mut(idx) {
+                *slot = expr_id;
+            }
         }
 
-        let root = graph.outputs().first().and_then(|&id| map.get(id.index()).copied().flatten());
+        let root =
+            graph.outputs().first().and_then(|&id| map.as_slice().get(id.index()).copied().flatten());
+        map.drop_with(alloc);
         (pool, root)
     }
 
     /// Returns a 64-bit mask of all `Var(slot)` inputs (`slot < 64`) reachable from `root`.
-    pub fn collect_var_mask(&self, root: AbstractExprId) -> u64 {
+    pub fn collect_var_mask<A: Allocator>(
+        &self,
+        root: AbstractExprId,
+        alloc: &BrandedAlloc<'id, A>,
+    ) -> u64 {
         let mut mask = 0u64;
-        let mut stack = AVec::new_in(self.alloc);
-        stack.push(root);
-        let mut visited = AVec::from_elem_in(false, self.exprs.len(), self.alloc);
+        let mut stack: UnmanagedVec<'id, AbstractExprId> = UnmanagedVec::new();
+        stack.push(alloc, root);
+        let mut visited: UnmanagedVec<'id, bool> = UnmanagedVec::new();
+        for _ in 0..self.exprs.len() {
+            visited.push(alloc, false);
+        }
         while let Some(id) = stack.pop() {
             let idx = id.index();
-            if idx >= visited.len() || visited[idx] {
+            let Some(seen) = visited.as_mut_slice().get_mut(idx) else {
+                continue;
+            };
+            if *seen {
                 continue;
             }
-            visited[idx] = true;
+            *seen = true;
             if let Some(expr) = self.get(id) {
                 if let AbstractExpr::Var(slot) = expr
                     && slot < 64
                 {
                     mask |= 1u64 << slot;
                 }
-                expr.for_each_child(|c| stack.push(c));
+                expr.for_each_child(|c| stack.push(alloc, c));
             }
         }
+        visited.drop_with(alloc);
+        stack.drop_with(alloc);
         mask
     }
 
     /// Returns a bitmask of all non-`Var` operator families present in `root`.
-    pub fn collect_op_mask(&self, root: AbstractExprId) -> u32 {
+    pub fn collect_op_mask<A: Allocator>(
+        &self,
+        root: AbstractExprId,
+        alloc: &BrandedAlloc<'id, A>,
+    ) -> u32 {
         let mut mask = 0u32;
-        let mut stack = AVec::new_in(self.alloc);
-        stack.push(root);
-        let mut visited = AVec::from_elem_in(false, self.exprs.len(), self.alloc);
+        let mut stack: UnmanagedVec<'id, AbstractExprId> = UnmanagedVec::new();
+        stack.push(alloc, root);
+        let mut visited: UnmanagedVec<'id, bool> = UnmanagedVec::new();
+        for _ in 0..self.exprs.len() {
+            visited.push(alloc, false);
+        }
         while let Some(id) = stack.pop() {
             let idx = id.index();
-            if idx >= visited.len() || visited[idx] {
+            let Some(seen) = visited.as_mut_slice().get_mut(idx) else {
+                continue;
+            };
+            if *seen {
                 continue;
             }
-            visited[idx] = true;
+            *seen = true;
             if let Some(expr) = self.get(id) {
                 mask |= expr.op_family_bit();
-                expr.for_each_child(|c| stack.push(c));
+                expr.for_each_child(|c| stack.push(alloc, c));
             }
         }
+        visited.drop_with(alloc);
+        stack.drop_with(alloc);
         mask
     }
 
     /// Collects all distinct non-`Var` sub-expressions reachable from `root`.
-    pub fn collect_non_var_subexprs(&self, root: AbstractExprId) -> AVec<'a, AbstractExprId> {
-        let mut out = AVec::new_in(self.alloc);
-        let mut stack = AVec::new_in(self.alloc);
-        stack.push(root);
-        let mut visited = AVec::from_elem_in(false, self.exprs.len(), self.alloc);
+    pub fn collect_non_var_subexprs<A: Allocator>(
+        &self,
+        root: AbstractExprId,
+        alloc: &BrandedAlloc<'id, A>,
+    ) -> UnmanagedVec<'id, AbstractExprId> {
+        let mut out: UnmanagedVec<'id, AbstractExprId> = UnmanagedVec::new();
+        let mut stack: UnmanagedVec<'id, AbstractExprId> = UnmanagedVec::new();
+        stack.push(alloc, root);
+        let mut visited: UnmanagedVec<'id, bool> = UnmanagedVec::new();
+        for _ in 0..self.exprs.len() {
+            visited.push(alloc, false);
+        }
         while let Some(id) = stack.pop() {
             let idx = id.index();
-            if idx >= visited.len() || visited[idx] {
+            let Some(seen) = visited.as_mut_slice().get_mut(idx) else {
+                continue;
+            };
+            if *seen {
                 continue;
             }
-            visited[idx] = true;
+            *seen = true;
             if let Some(expr) = self.get(id) {
                 if !matches!(expr, AbstractExpr::Var(_)) {
-                    out.push(id);
+                    out.push(alloc, id);
                 }
-                expr.for_each_child(|c| stack.push(c));
+                expr.for_each_child(|c| stack.push(alloc, c));
             }
         }
+        visited.drop_with(alloc);
+        stack.drop_with(alloc);
         out
     }
 }
@@ -2083,12 +2320,17 @@ pub fn discover_graph_fusion_pattern(
     graph: &ComputeGraph<'_>,
     alloc: Alloc<'_>,
 ) -> Option<FusionPattern> {
-    let (pool, root) = AbstractExprPool::from_compute_graph(graph, alloc);
-    discover_fusion_pattern(&pool, root?)
+    with_brand(|brand| {
+        let b_alloc = BrandedAlloc::new(alloc, brand);
+        let (pool, root) = AbstractExprPool::from_compute_graph(graph, &b_alloc);
+        let found = root.and_then(|r| discover_fusion_pattern(&pool, r));
+        pool.drop_with(&b_alloc);
+        found
+    })
 }
 
 /// Reason a candidate search prefix was pruned by [`PrefixPruner`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub enum PruneReason {
     /// One or more input variables required by the target expression are absent from the prefix.
     MissingRequiredInputs { missing_mask: u64 },
@@ -2099,7 +2341,7 @@ pub enum PruneReason {
 }
 
 /// Decision returned by [`PrefixPruner::check_prefix`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub enum PruneDecision {
     /// Prefix can still reach the target within `remaining_ops`.
     Keep { matched_subexprs: u16, min_ops_needed: u8 },
@@ -2119,22 +2361,33 @@ impl PruneDecision {
     }
 }
 
-/// Mirage abstract-expression prefix pruner (OSDI '25) for bounded multi-op fusion search.
-#[derive(Debug)]
-pub struct PrefixPruner<'a> {
+/// Zero-stored-allocator Mirage abstract-expression prefix pruner (OSDI '25) for bounded
+/// multi-op fusion search.
+pub struct PrefixPruner<'id> {
     target: AbstractExprId,
     required_vars: u64,
     allowed_op_mask: u32,
-    required_subexprs: AVec<'a, AbstractExprId>,
+    required_subexprs: UnmanagedVec<'id, AbstractExprId>,
     pattern: Option<FusionPattern>,
 }
 
-impl<'a> PrefixPruner<'a> {
+impl<'id, A: Allocator> DropWith<&BrandedAlloc<'id, A>> for PrefixPruner<'id> {
+    #[inline]
+    fn drop_with(self, alloc: &BrandedAlloc<'id, A>) {
+        self.required_subexprs.drop_with(alloc);
+    }
+}
+
+impl<'id> PrefixPruner<'id> {
     /// Compiles reachability invariants for `target` inside `pool`.
-    pub fn new(pool: &AbstractExprPool<'a>, target: AbstractExprId) -> Self {
-        let required_vars = pool.collect_var_mask(target);
-        let mut allowed_op_mask = pool.collect_op_mask(target);
-        let required_subexprs = pool.collect_non_var_subexprs(target);
+    pub fn new<A: Allocator>(
+        pool: &AbstractExprPool<'id>,
+        target: AbstractExprId,
+        alloc: &BrandedAlloc<'id, A>,
+    ) -> Self {
+        let required_vars = pool.collect_var_mask(target, alloc);
+        let mut allowed_op_mask = pool.collect_op_mask(target, alloc);
+        let required_subexprs = pool.collect_non_var_subexprs(target, alloc);
         let pattern = discover_fusion_pattern(pool, target);
 
         // Allow algebraic rewrite operators known to be equivalent for discovered patterns:
@@ -2159,16 +2412,17 @@ impl<'a> PrefixPruner<'a> {
 
     /// Checks whether a partial bottom-up search `prefix` can still construct `self.target` within
     /// `remaining_ops` additional operators.
-    pub fn check_prefix(
+    pub fn check_prefix<A: Allocator>(
         &self,
-        pool: &AbstractExprPool<'_>,
+        pool: &AbstractExprPool<'id>,
         prefix: &[AbstractExprId],
         remaining_ops: u8,
+        alloc: &BrandedAlloc<'id, A>,
     ) -> PruneDecision {
         // 1. Every input variable required by the target must be present in the prefix's inputs.
         let mut prefix_vars = 0u64;
         for &id in prefix {
-            prefix_vars |= pool.collect_var_mask(id);
+            prefix_vars |= pool.collect_var_mask(id, alloc);
         }
         let missing_vars = self.required_vars & !prefix_vars;
         if missing_vars != 0 {
@@ -2178,26 +2432,22 @@ impl<'a> PrefixPruner<'a> {
         }
 
         // 2. Direct match or algebraically equivalent pattern completion (e.g. LoRA concat form).
+        let req_len_u16 =
+            if let Ok(v) = u16::try_from(self.required_subexprs.len()) { v } else { u16::MAX };
         for &id in prefix {
             if id == self.target {
-                return PruneDecision::Keep {
-                    matched_subexprs: self.required_subexprs.len() as u16,
-                    min_ops_needed: 0,
-                };
+                return PruneDecision::Keep { matched_subexprs: req_len_u16, min_ops_needed: 0 };
             }
             if let Some(target_pat) = self.pattern
                 && discover_fusion_pattern(pool, id) == Some(target_pat)
             {
-                return PruneDecision::Keep {
-                    matched_subexprs: self.required_subexprs.len() as u16,
-                    min_ops_needed: 0,
-                };
+                return PruneDecision::Keep { matched_subexprs: req_len_u16, min_ops_needed: 0 };
             }
         }
 
         // 3. Reject prefixes that introduce an operator family unreachable from the target spec.
         for &id in prefix {
-            let op_mask = pool.collect_op_mask(id);
+            let op_mask = pool.collect_op_mask(id, alloc);
             let extra = op_mask & !self.allowed_op_mask;
             if extra != 0 {
                 return PruneDecision::Prune(PruneReason::UnreachableOpFamily {
@@ -2219,7 +2469,7 @@ impl<'a> PrefixPruner<'a> {
             }
         }
 
-        for &req in self.required_subexprs.iter() {
+        for &req in self.required_subexprs.as_slice() {
             if prefix.contains(&req) {
                 matched += 1;
             }
@@ -2234,7 +2484,8 @@ impl<'a> PrefixPruner<'a> {
         } else {
             raw_missing
         };
-        let min_ops_needed = min_needed_usize.min(usize::from(u8::MAX)) as u8;
+        let clamped = min_needed_usize.min(usize::from(u8::MAX));
+        let min_ops_needed = if let Ok(v) = u8::try_from(clamped) { v } else { u8::MAX };
 
         if min_ops_needed > remaining_ops {
             PruneDecision::Prune(PruneReason::InsufficientOpBudget {

@@ -1107,7 +1107,7 @@ impl<'a, 's> SoaColumnLayout<'a, 's> {
 // ============================================================================
 
 /// Indexing trait governed by an associated length refinement (`Index` vs `IndexMut`).
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum IndexTraitKind {
     /// Shared indexing (`core::ops::Index<Idx>`).
     Index,
@@ -1116,7 +1116,7 @@ pub enum IndexTraitKind {
 }
 
 /// Collection family providing a `Self::len(receiver)` associated refinement interpretation.
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum ContainerKind {
     /// Dynamically sized slice `&[T]` / `&mut [T]`.
     Slice,
@@ -1134,7 +1134,7 @@ pub enum ContainerKind {
 ///
 /// Generalizes [`SymLen`] onto trait-level contracts (`Index` / `IndexMut` for slices, arrays,
 /// `Vec`, and `Soa<C>`) with zero wrapper types and zero runtime layout overhead.
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub struct AssocRefinement {
     /// Canonical trait `Def` declaring this associated refinement (e.g. `Index` / `IndexMut`).
     pub trait_def: Def,
@@ -1241,7 +1241,7 @@ impl AssocRefinement {
 }
 
 /// Loud, typed refusal when an index cannot be statically proven `< Self::len(receiver)`.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub enum IndexBoundError {
     /// Index pattern type is empty (no valid integer values).
     EmptyIndexPattern,
@@ -1256,36 +1256,8 @@ pub enum IndexBoundError {
     UnknownSoaColumn,
 }
 
-impl fmt::Display for IndexBoundError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match *self {
-            IndexBoundError::EmptyIndexPattern => {
-                write!(f, "index pattern type has no valid values")
-            }
-            IndexBoundError::NegativeIndex { min_value } => {
-                write!(f, "index lower bound {min_value} is negative; indexing requires `0 <= idx`")
-            }
-            IndexBoundError::SymbolicLenMismatch { idx_len, receiver_len } => {
-                write!(
-                    f,
-                    "symbolic index bound `{idx_len}` does not match receiver associated length `{receiver_len}`"
-                )
-            }
-            IndexBoundError::StaticUpperOutOfBounds { max_value, known_min_len } => {
-                write!(
-                    f,
-                    "index upper bound {max_value} is not strictly less than receiver minimum length {known_min_len}"
-                )
-            }
-            IndexBoundError::UnknownSoaColumn => {
-                write!(f, "Soa<C> column does not exist or has a mismatched symbolic length")
-            }
-        }
-    }
-}
-
 /// Static evidence class justifying a minted [`IndexBoundProof`].
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub enum BoundProofKind {
     /// Discharged by matching symbolic lengths (`idx: T is 0..LEN` with `Self::len == LEN`).
     SymbolicLenMatch,
@@ -1295,7 +1267,7 @@ pub enum BoundProofKind {
 
 /// Zero-overhead lowering payload derived from [`IndexBoundProof`] for emitting
 /// `Op::Assume(0 <= idx && idx < len)` directly into LIR with zero wrapper types.
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub struct AssumeBoundsHint {
     /// Widened runtime base integer type of the index (`u32`, `usize`, ...).
     pub index_ty: Ty,
@@ -1313,7 +1285,7 @@ pub struct AssumeBoundsHint {
 /// Private fields ensure this token can ONLY be constructed by [`TraitIndexRefinement`] after
 /// statically discharging the associated refinement obligation. Downstream LIR lowering consumes
 /// [`IndexBoundProof::assume_bounds_hint`] to emit `Op::Assume(idx < len)` directly.
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub struct IndexBoundProof {
     trait_kind: IndexTraitKind,
     trait_def: Def,
@@ -1392,7 +1364,7 @@ impl IndexBoundProof {
 }
 
 /// Index refinement operand accepted by [`TraitIndexRefinement::discharge`].
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy)]
 pub enum IndexRefinementArg<'r, 'a> {
     /// Symbolic length-refined index (`base is 0..LEN`).
     LenRefined(LenRefinedIdx),
@@ -1402,7 +1374,7 @@ pub enum IndexRefinementArg<'r, 'a> {
 
 /// Trait-level indexing refinement contract (`Index<Idx>` / `IndexMut<Idx>`) generalizing
 /// [`SymLen`] across slices, arrays, `Vec<T>`, and `Soa<C>` (Flux POPL '25).
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub struct TraitIndexRefinement {
     /// Shared `Index` or mutable `IndexMut`.
     pub kind: IndexTraitKind,
@@ -1548,6 +1520,59 @@ mod tests {
     use super::*;
     use crate::ids::List;
     use crate::tys::TyKind;
+
+    impl fmt::Debug for IndexTraitKind {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            match self {
+                Self::Index => f.write_str("Index"),
+                Self::IndexMut => f.write_str("IndexMut"),
+            }
+        }
+    }
+
+    impl fmt::Debug for ContainerKind {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            match self {
+                Self::Slice => f.write_str("Slice"),
+                Self::Array { exact_len } => write!(f, "Array({exact_len})"),
+                Self::Vec => f.write_str("Vec"),
+                Self::Soa => f.write_str("Soa"),
+            }
+        }
+    }
+
+    impl fmt::Debug for IndexBoundError {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            match self {
+                Self::EmptyIndexPattern => f.write_str("EmptyIndexPattern"),
+                Self::NegativeIndex { min_value } => write!(f, "NegativeIndex({min_value})"),
+                Self::SymbolicLenMismatch { idx_len, receiver_len } => {
+                    write!(f, "SymbolicLenMismatch({idx_len}, {receiver_len})")
+                }
+                Self::StaticUpperOutOfBounds { max_value, known_min_len } => {
+                    write!(f, "StaticUpperOutOfBounds({max_value}, {known_min_len})")
+                }
+                Self::UnknownSoaColumn => f.write_str("UnknownSoaColumn"),
+            }
+        }
+    }
+
+    impl fmt::Debug for BoundProofKind {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            match self {
+                Self::SymbolicLenMatch => f.write_str("SymbolicLenMatch"),
+                Self::StaticRangeBelowMinLen { min_value, max_value, min_len } => {
+                    write!(f, "StaticRangeBelowMinLen({min_value}..={max_value} < {min_len})")
+                }
+            }
+        }
+    }
+
+    impl fmt::Debug for IndexBoundProof {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            write!(f, "IndexBoundProof({:?}, {:?})", self.trait_kind, self.container)
+        }
+    }
 
     #[test]
     fn int_pattern_type_replaces_int_wrapper_with_niche_and_interval_math() {

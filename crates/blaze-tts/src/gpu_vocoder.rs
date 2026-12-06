@@ -26,7 +26,7 @@ use blaze_gpu_emit::{
 };
 use blaze_hlir::{
     AddrSpace, BinaryOp, EffectMask, GpuEmitOpts, GpuSafetyPolicy, HlirGpuSafetyCert, HlirModule,
-    HlirTy, NodeKind, NumericPolicy, RegionKind, ScalarTy, Uniformity, emit_msl, emit_wgsl,
+    HlirTy, NodeKind, NumericPolicy, RegionKind, ScalarTy, Uniformity, ValId, emit_msl, emit_wgsl,
     verify_module, verify_safe_gpu_hlir,
 };
 use blaze_own::{
@@ -285,7 +285,7 @@ pub fn stage_uniform_schema_hash(stage: VocoderStage) -> UniformSchemaHash {
 // =================================================================================================
 
 /// Verified kernel metadata + Rule-74 proof certificate for one vocoder stage.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub struct VerifiedStageKernel {
     pub stage: VocoderStage,
     pub shader_id: ShaderId,
@@ -296,7 +296,7 @@ pub struct VerifiedStageKernel {
 
 /// Complete verified 5-stage neural TTS vocoder kernel bundle compiled through
 /// `blaze_hlir::{verify_module, verify_safe_gpu_hlir}` and sealed into `bstd::gpu::SafeKernelRef`.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub struct VocoderKernelBundle {
     pub conv1d: VerifiedStageKernel,
     pub layer_norm: VerifiedStageKernel,
@@ -341,7 +341,6 @@ impl VocoderKernelBundle {
 }
 
 /// Emitted structured WGSL & MSL shader source for a verified vocoder stage (zero Relooper).
-#[derive(Debug)]
 pub struct EmittedStageShaders<'id> {
     pub stage: VocoderStage,
     pub safety_cert: HlirGpuSafetyCert,
@@ -381,19 +380,25 @@ fn build_stage_hlir<'id, A: Allocator>(
         );
         6
     ];
-    let clamped_bufs = num_bufs.min(4).max(2);
-    param_specs[clamped_bufs] = (
-        HlirTy::Ptr { elem: ScalarTy::F32, space: AddrSpace::Uniform },
-        Uniformity::Uniform,
-        EffectMask::PURE,
-    );
-    param_specs[clamped_bufs + 1] = (HlirTy::State, Uniformity::Uniform, EffectMask::PURE);
+    let clamped_bufs = num_bufs.clamp(2, 4);
+    if let Some(slot) = param_specs.get_mut(clamped_bufs) {
+        *slot = (
+            HlirTy::Ptr { elem: ScalarTy::F32, space: AddrSpace::Uniform },
+            Uniformity::Uniform,
+            EffectMask::PURE,
+        );
+    }
+    if let Some(slot) = param_specs.get_mut(clamped_bufs + 1) {
+        *slot = (HlirTy::State, Uniformity::Uniform, EffectMask::PURE);
+    }
 
-    let root = m.create_region(alloc, RegionKind::FuncRoot, &param_specs[..clamped_bufs + 2]);
-    let p_in = m.region_params(root)[0];
-    let p_out = m.region_params(root)[clamped_bufs - 1];
-    let p_uniform = m.region_params(root)[clamped_bufs];
-    let s0 = m.region_params(root)[clamped_bufs + 1];
+    let spec_slice = param_specs.get(..clamped_bufs + 2).unwrap_or(&param_specs);
+    let root = m.create_region(alloc, RegionKind::FuncRoot, spec_slice);
+    let params = m.region_params(root);
+    let p_in = params.first().copied().unwrap_or(ValId(0));
+    let p_out = params.get(clamped_bufs - 1).copied().unwrap_or(ValId(0));
+    let p_uniform = params.get(clamped_bufs).copied().unwrap_or(ValId(0));
+    let s0 = params.get(clamped_bufs + 1).copied().unwrap_or(ValId(0));
 
     let gid = m.push_node(
         alloc,

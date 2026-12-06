@@ -232,7 +232,7 @@ pub fn estimate_energy_nj(est_ns: u64, power_mw: u32) -> u64 {
     }
     let pj = u128::from(est_ns).saturating_mul(u128::from(power_mw));
     let nj = pj.div_ceil(1_000);
-    u64::try_from(nj).unwrap_or(u64::MAX)
+    if nj >= u128::from(u64::MAX) { u64::MAX } else { low_u64_from_u128(nj) }
 }
 
 /// Estimates end-to-end execution latency on an NPU (`npu`) in nanoseconds using the same
@@ -297,28 +297,37 @@ pub fn choose_placement_3way(
 ) -> Placement3WayDecision {
     let mut host_caps = [HwKernelCap::Sme2Gemm; 4];
     let mut cap_len = 0usize;
-    if cpu.unified_memory && cpu.peak_gflops >= 256 {
-        host_caps[cap_len] = HwKernelCap::Sme2Gemm;
+    if cpu.unified_memory && cpu.peak_gflops >= 256
+        && let Some(slot) = host_caps.get_mut(cap_len)
+    {
+        *slot = HwKernelCap::Sme2Gemm;
         cap_len += 1;
     }
     if gpu.unified_memory && gpu.peak_gflops >= 10_000 {
-        host_caps[cap_len] = HwKernelCap::Metal4CoopMatmul;
-        cap_len += 1;
-    } else if !gpu.unified_memory && gpu.peak_gflops >= 20_000 {
-        host_caps[cap_len] = HwKernelCap::PtxTcgen05;
+        if let Some(slot) = host_caps.get_mut(cap_len) {
+            *slot = HwKernelCap::Metal4CoopMatmul;
+            cap_len += 1;
+        }
+    } else if !gpu.unified_memory && gpu.peak_gflops >= 20_000
+        && let Some(slot) = host_caps.get_mut(cap_len)
+    {
+        *slot = HwKernelCap::PtxTcgen05;
         cap_len += 1;
     }
-    if npu.peak_fp16_gflops >= 10_000 {
-        host_caps[cap_len] = HwKernelCap::AneMil;
+    if npu.peak_fp16_gflops >= 10_000
+        && let Some(slot) = host_caps.get_mut(cap_len)
+    {
+        *slot = HwKernelCap::AneMil;
         cap_len += 1;
     }
 
+    let caps_slice = host_caps.get(..cap_len).unwrap_or(&[]);
     let (decision, _) = choose_placement_3way_with_caps(
         graph,
         cpu,
         gpu,
         npu,
-        &host_caps[..cap_len],
+        caps_slice,
         None,
         goal,
     );
@@ -453,12 +462,48 @@ const fn max_u64(a: u64, b: u64) -> u64 {
     if a > b { a } else { b }
 }
 
+#[inline]
+const fn u32_to_u64(x: u32) -> u64 {
+    let [b0, b1, b2, b3] = x.to_le_bytes();
+    u64::from_le_bytes([b0, b1, b2, b3, 0, 0, 0, 0])
+}
+
+#[inline]
+const fn u32_to_u128(x: u32) -> u128 {
+    let [b0, b1, b2, b3] = x.to_le_bytes();
+    u128::from_le_bytes([b0, b1, b2, b3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0])
+}
+
+#[inline]
+const fn u64_to_u128(x: u64) -> u128 {
+    let [b0, b1, b2, b3, b4, b5, b6, b7] = x.to_le_bytes();
+    u128::from_le_bytes([b0, b1, b2, b3, b4, b5, b6, b7, 0, 0, 0, 0, 0, 0, 0, 0])
+}
+
+#[inline]
+const fn low_u32_from_u128(x: u128) -> u32 {
+    let [b0, b1, b2, b3, ..] = x.to_le_bytes();
+    u32::from_le_bytes([b0, b1, b2, b3])
+}
+
+#[inline]
+const fn low_u64_from_u128(x: u128) -> u64 {
+    let [b0, b1, b2, b3, b4, b5, b6, b7, ..] = x.to_le_bytes();
+    u64::from_le_bytes([b0, b1, b2, b3, b4, b5, b6, b7])
+}
+
+#[inline]
+const fn low_u32_from_u64(x: u64) -> u32 {
+    let [b0, b1, b2, b3, ..] = x.to_le_bytes();
+    u32::from_le_bytes([b0, b1, b2, b3])
+}
+
 /// Fixed-point unity in parts per million (`1_000_000 == 100.0%`).
 pub const PPM_ONE: u32 = 1_000_000;
 
 /// Galley two-level sparsity summary capturing scalar non-zero density, block occupancy density,
 /// and whether sparsity obeys hardware-exploitable structure (block-sparse / banded / 2:4).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub struct SparsityEstimate {
     /// Fraction of non-zero scalar elements in parts per million (`0..=1_000_000`).
     pub nnz_ratio_ppm: u32,
@@ -487,15 +532,21 @@ impl SparsityEstimate {
         if nnz >= domain {
             return Self::DENSE;
         }
-        let m = PPM_ONE as u128;
-        let ratio = ((nnz as u128) * m) / (domain as u128);
-        let nnz_ratio_ppm = if ratio == 0 { 1 } else if ratio > m { PPM_ONE } else { ratio as u32 };
+        let m = u32_to_u128(PPM_ONE);
+        let ratio = (u64_to_u128(nnz) * m) / u64_to_u128(domain);
+        let nnz_ratio_ppm = if ratio == 0 {
+            1
+        } else if ratio > m {
+            PPM_ONE
+        } else {
+            low_u32_from_u128(ratio)
+        };
 
         let block_density_ppm = if is_structured || block_size <= 1 {
             nnz_ratio_ppm
         } else {
             // Compute `1 - (1 - p)^B` in fixed-point ppm via binary exponentiation.
-            let q = m - (nnz_ratio_ppm as u128);
+            let q = m - u32_to_u128(nnz_ratio_ppm);
             let mut acc = m;
             let mut base = q;
             let mut exp = block_size;
@@ -507,12 +558,12 @@ impl SparsityEstimate {
                 exp >>= 1;
             }
             let occ = m.saturating_sub(acc);
-            if occ < (nnz_ratio_ppm as u128) {
+            if occ < u32_to_u128(nnz_ratio_ppm) {
                 nnz_ratio_ppm
             } else if occ > m {
                 PPM_ONE
             } else {
-                occ as u32
+                low_u32_from_u128(occ)
             }
         };
 
@@ -537,8 +588,10 @@ impl SparsityEstimate {
                 }
             }
             IndexSpace::Sparse { rows, nnz } => {
-                let domain = max_u64((rows as u64).saturating_mul(rows as u64), nnz as u64);
-                Self::from_nnz(nnz as u64, domain, 16, false)
+                let rows_u64 = u32_to_u64(rows);
+                let nnz_u64 = u32_to_u64(nnz);
+                let domain = max_u64(rows_u64.saturating_mul(rows_u64), nnz_u64);
+                Self::from_nnz(nnz_u64, domain, 16, false)
             }
         }
     }
@@ -549,20 +602,20 @@ impl SparsityEstimate {
         if domain_elems == 0 || self.nnz_ratio_ppm == 0 {
             return 0;
         }
-        let m = PPM_ONE as u128;
-        let p = if self.nnz_ratio_ppm > PPM_ONE { m } else { self.nnz_ratio_ppm as u128 };
-        let prod = (domain_elems as u128).saturating_mul(p);
+        let m = u32_to_u128(PPM_ONE);
+        let p = if self.nnz_ratio_ppm > PPM_ONE { m } else { u32_to_u128(self.nnz_ratio_ppm) };
+        let prod = u64_to_u128(domain_elems).saturating_mul(p);
         let est = prod.div_ceil(m);
-        if est > (domain_elems as u128) {
+        if est > u64_to_u128(domain_elems) {
             domain_elems
         } else {
-            est as u64
+            low_u64_from_u128(est)
         }
     }
 }
 
 /// Co-iteration algebraic combining mode for Galley cardinality estimation.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub enum CoiterCombineMode {
     /// Multiplicative intersection (`0 * x == 0`): non-zero iff BOTH operands are non-zero.
     Intersection,
@@ -571,7 +624,7 @@ pub enum CoiterCombineMode {
 }
 
 /// Output of [`estimate_coiter_nnz`]: expected non-zero count and propagated [`SparsityEstimate`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub struct CoiterCardinality {
     pub est_nnz: u64,
     pub output_sparsity: SparsityEstimate,
@@ -589,11 +642,11 @@ pub const fn estimate_coiter_nnz(
     rhs: SparsityEstimate,
     mode: CoiterCombineMode,
 ) -> CoiterCardinality {
-    let m = PPM_ONE as u128;
-    let p_a = if lhs.nnz_ratio_ppm > PPM_ONE { m } else { lhs.nnz_ratio_ppm as u128 };
-    let p_b = if rhs.nnz_ratio_ppm > PPM_ONE { m } else { rhs.nnz_ratio_ppm as u128 };
-    let b_a = if lhs.block_density_ppm > PPM_ONE { m } else { lhs.block_density_ppm as u128 };
-    let b_b = if rhs.block_density_ppm > PPM_ONE { m } else { rhs.block_density_ppm as u128 };
+    let m = u32_to_u128(PPM_ONE);
+    let p_a = if lhs.nnz_ratio_ppm > PPM_ONE { m } else { u32_to_u128(lhs.nnz_ratio_ppm) };
+    let p_b = if rhs.nnz_ratio_ppm > PPM_ONE { m } else { u32_to_u128(rhs.nnz_ratio_ppm) };
+    let b_a = if lhs.block_density_ppm > PPM_ONE { m } else { u32_to_u128(lhs.block_density_ppm) };
+    let b_b = if rhs.block_density_ppm > PPM_ONE { m } else { u32_to_u128(rhs.block_density_ppm) };
 
     let output_sparsity = match mode {
         CoiterCombineMode::Intersection => {
@@ -609,16 +662,16 @@ pub const fn estimate_coiter_nnz(
                 let p_out = min_u128(raw_p, min_p);
                 let b_clamped = max_u128(block_out, p_out);
                 SparsityEstimate {
-                    nnz_ratio_ppm: p_out as u32,
-                    block_density_ppm: b_clamped as u32,
+                    nnz_ratio_ppm: low_u32_from_u128(p_out),
+                    block_density_ppm: low_u32_from_u128(b_clamped),
                     is_structured: true,
                 }
             } else {
                 let p_out = (p_a * p_b) / m;
                 let block_out = max_u128((b_a * b_b) / m, p_out);
                 SparsityEstimate {
-                    nnz_ratio_ppm: p_out as u32,
-                    block_density_ppm: block_out as u32,
+                    nnz_ratio_ppm: low_u32_from_u128(p_out),
+                    block_density_ppm: low_u32_from_u128(block_out),
                     is_structured: false,
                 }
             }
@@ -627,8 +680,8 @@ pub const fn estimate_coiter_nnz(
             let p_out = min_u128((p_a + p_b).saturating_sub((p_a * p_b) / m), m);
             let block_out = max_u128(min_u128((b_a + b_b).saturating_sub((b_a * b_b) / m), m), p_out);
             SparsityEstimate {
-                nnz_ratio_ppm: p_out as u32,
-                block_density_ppm: block_out as u32,
+                nnz_ratio_ppm: low_u32_from_u128(p_out),
+                block_density_ppm: low_u32_from_u128(block_out),
                 is_structured: lhs.is_structured && rhs.is_structured,
             }
         }
@@ -643,7 +696,7 @@ pub const fn estimate_coiter_nnz(
 // ============================================================================
 
 /// Declarative hardware accelerator kernel capabilities matched by Mosaic-style placement.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub enum HwKernelCap {
     /// ARMv9 / Apple Silicon CPU SME2 outer-product matrix unit (`FMOPA`/`MOPA`).
     Sme2Gemm,
@@ -656,7 +709,7 @@ pub enum HwKernelCap {
 }
 
 /// Declarative capability contract describing one [`HwKernelCap`]'s silicon roofline and shape rules.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub struct HwCapDescriptor {
     pub cap: HwKernelCap,
     pub name: &'static str,
@@ -748,7 +801,7 @@ impl HwKernelCap {
 }
 
 /// Matched Mosaic hardware capability with explicit estimated latency, energy, and speedup.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub struct HwCapMatch {
     pub cap: HwKernelCap,
     pub placement: Placement,
@@ -856,9 +909,18 @@ fn evaluate_single_hw_cap(
             }
             _ => return None,
         },
-        HwKernelCap::AneMil => {
-            check_npu_eligible(graph, npu_sram_bytes).ok()?;
-        }
+        HwKernelCap::AneMil => match check_npu_eligible(graph, npu_sram_bytes) {
+            Ok(_proof) => {}
+            Err(
+                NpuIneligibleReason::ContainsDynamicWorklist { .. }
+                | NpuIneligibleReason::UnsupportedDynamicIndexSpace { .. }
+                | NpuIneligibleReason::ExceedsSramBudget { .. }
+                | NpuIneligibleReason::UnsupportedScalarTy { .. }
+                | NpuIneligibleReason::UnsupportedOp { .. }
+                | NpuIneligibleReason::EmptyGraph
+                | NpuIneligibleReason::UnverifiedGraph,
+            ) => return None,
+        },
         HwKernelCap::PtxTcgen05 => match out_node.op {
             ComputeOp::MatMul { m, n, k, .. } => {
                 if m < desc.min_m || n < desc.min_n || k < desc.min_k {
@@ -891,7 +953,8 @@ fn evaluate_single_hw_cap(
             let ratio = u64::from(sp.block_density_ppm.max(sp.nnz_ratio_ppm).max(50_000));
             flops = flops.saturating_mul(ratio) / u64::from(PPM_ONE);
             hbm_bytes = hbm_bytes.saturating_mul(ratio) / u64::from(PPM_ONE);
-            sparsity_speedup_x100 = ((u64::from(PPM_ONE) * 100) / ratio).min(2_000) as u32;
+            let speedup = ((u64::from(PPM_ONE) * 100) / ratio).min(2_000);
+            sparsity_speedup_x100 = low_u32_from_u64(speedup);
         }
     }
 
@@ -899,7 +962,10 @@ fn evaluate_single_hw_cap(
     // live non-zero graph presence.
     let mut has_live = false;
     for idx in 0..graph.nodes().len() {
-        if !graph.is_dead(NodeId(idx as u32)) {
+        let Ok(raw_id) = u32::try_from(idx) else {
+            break;
+        };
+        if !graph.is_dead(NodeId(raw_id)) {
             has_live = true;
             break;
         }

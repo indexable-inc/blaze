@@ -58,13 +58,13 @@ blaze-drive	19	0	0	33	0	0	0	0	0	0
 blaze-dust	1	0	0	0	0	0	0	0	0	0
 blaze-ed25519	5	3	0	16	0	0	0	0	0	0
 blaze-effects	3	0	0	2	0	0	0	0	0	0
-blaze-emit	136	0	0	63	6	18	9	2	0	0
+blaze-emit	136	0	0	57	6	18	9	2	0	0
 blaze-engine	17	0	4	240	0	2	1	0	0	0
 blaze-expand	40	8	0	80	0	0	0	0	0	0
-blaze-export	60	6	0	15	23	8	2	1	0	0
+blaze-export	57	6	0	13	23	8	2	1	0	0
 blaze-fetch	105	0	9	103	0	0	0	0	0	0
 blaze-file-items	50	5	0	82	6	0	0	0	0	0
-blaze-flow	69	0	0	57	0	4	0	0	0	0
+blaze-flow	68	0	0	56	0	4	0	0	0	0
 blaze-flow-lower	315	0	0	94	2	0	0	0	0	0
 blaze-fmt	4	1	0	25	2	0	0	0	0	1
 blaze-format	6	0	0	33	0	0	0	0	0	0
@@ -73,7 +73,7 @@ blaze-git	14	0	0	14	0	0	0	0	0	0
 blaze-git-fetch	2	0	0	15	0	0	0	0	0	0
 blaze-git-meta	1	0	0	0	0	0	0	0	0	0
 blaze-glob	12	0	0	7	0	0	0	0	0	0
-blaze-gpu-emit	23	0	0	1	1	0	0	0	0	0
+blaze-gpu-emit	1	0	0	0	0	0	0	0	0	0
 blaze-h1	2	0	0	0	0	0	0	0	0	0
 blaze-h2	2	0	0	0	0	0	0	0	0	0
 blaze-hash	58	0	0	102	0	2	3	1	1	0

@@ -1780,34 +1780,40 @@ fn write_image_par<'a, R: ExportRunner>(
         // `slots` is strictly sorted ascending by 8-byte aligned file offset `at < link_off`,
         // so partitioning `out[..link_off]` at chunk start offsets yields disjoint mutable slices.
         const SLOT_CHUNK: usize = 2048;
-        let active_slots = &slots[..written];
+        let active_slots = slots.get(..written).unwrap_or(&[]);
         let num_chunks = written.div_ceil(SLOT_CHUNK);
         let mut splits: AVec<'_, usize> = Vec::with_capacity_in(num_chunks + 1, alloc);
         splits.push(0);
         for c in 1..num_chunks {
-            let at = usize_of(active_slots[c * SLOT_CHUNK].0, "chained fixup slot")?;
-            splits.push(at);
+            if let Some(&(slot_at, _)) = active_slots.get(c * SLOT_CHUNK) {
+                splits.push(usize_of(slot_at, "chained fixup slot")?);
+            }
         }
         splits.push(link_off_usize);
-        let mut done: AVec<'_, Option<()>> = Vec::from_elem_in(None, num_chunks, alloc);
+        let mut done: AVec<'_, Option<Result<(), ExportError>>> = Vec::from_elem_in(None, num_chunks, alloc);
         let splits_slice = splits.as_slice();
         if let Some(pre_link) = out.get_mut(..link_off_usize) {
             runner.map_splits_mut(pre_link, splits_slice, done.as_mut_slice(), |part_idx, slice| {
-                let base = splits_slice[part_idx];
+                let base = splits_slice.get(part_idx).copied().unwrap_or(0);
                 let lo = part_idx * SLOT_CHUNK;
                 let hi = (lo + SLOT_CHUNK).min(written);
-                for &(at, value) in &active_slots[lo..hi] {
-                    if let Ok(off) = usize::try_from(at) {
+                if let Some(chunk_slots) = active_slots.get(lo..hi) {
+                    for &(at, value) in chunk_slots {
+                        let off = usize_of(at, "chained fixup slot")?;
                         let local = off.saturating_sub(base);
                         if let Some(cell) = slice.get_mut(local..local + 8) {
                             cell.copy_from_slice(&value.to_le_bytes());
                         }
                     }
                 }
+                Ok(())
             });
         }
-    } else {
-        for &(at, value) in slots[..written].iter() {
+        for res in done.into_iter().flatten() {
+            res?;
+        }
+    } else if let Some(active_slots) = slots.get(..written) {
+        for &(at, value) in active_slots {
             bytes::set64(out, usize_of(file_of(at), "chained fixup slot")?, value);
         }
     }
@@ -1816,7 +1822,8 @@ fn write_image_par<'a, R: ExportRunner>(
     // Parallel BLAKE3 Merkle subtree `LC_UUID` (bit-for-bit identical to sequential `Hasher::new`),
     // then parallel 4 KiB SHA-256 `LC_CODE_SIGNATURE`.
     let t_uuid = runner.now_ns();
-    let digest = parallel_blake3_seeded(UUID_DOMAIN, seed, &out[..code_limit_usize], alloc, runner);
+    let hash_input = out.get(..code_limit_usize).unwrap_or(&[]);
+    let digest = parallel_blake3_seeded(UUID_DOMAIN, seed, hash_input, alloc, runner);
     let mut uuid = [0u8; 16];
     uuid.copy_from_slice(&digest[..16]);
     if let Some(dst) = out.get_mut(uuid_at..uuid_at + 16) {

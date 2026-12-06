@@ -39,7 +39,7 @@ blaze-cbor	3
 blaze-cc	20
 blaze-cert	162
 blaze-check	2
-blaze-cir	9
+blaze-cir	8
 blaze-cli	2681
 blaze-cli-spec	17
 blaze-code	3
@@ -62,11 +62,11 @@ blaze-dust	3
 blaze-ecs	459
 blaze-ecs-wasm	8
 blaze-ed25519	3
-blaze-emit	235
+blaze-emit	233
 blaze-engine	267
 blaze-env	7
 blaze-expand	59
-blaze-export	206
+blaze-export	202
 blaze-fetch	106
 blaze-file-items	32
 blaze-flow	81
@@ -78,7 +78,7 @@ blaze-format-core	13
 blaze-git	53
 blaze-git-fetch	21
 blaze-git-meta	6
-blaze-gpu-emit	21
+blaze-gpu-emit	1
 blaze-h2	46
 blaze-hash	8
 blaze-html	27
@@ -150,7 +150,7 @@ blaze-tokens	8
 blaze-toml	1
 blaze-toolchain	8
 blaze-trace	4
-blaze-tts	28
+blaze-tts	27
 blaze-ty	55
 blaze-typeck	345
 blaze-ui	154
