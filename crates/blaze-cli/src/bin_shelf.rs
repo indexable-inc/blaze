@@ -13,7 +13,9 @@
 use core::fmt;
 use core::sync::atomic::{AtomicU64, Ordering};
 
-use blaze_own::{AString, Alloc, String as OwnString};
+use blaze_own::Alloc;
+use blaze_own::cap::String as CapString;
+use crate::guarded::{Guarded, guard};
 
 /// Number of recent binary snapshots retained by default in addition to `current` and `previous`.
 pub(crate) const DEFAULT_KEEP_RECENT: usize = 5;
@@ -429,7 +431,8 @@ pub(crate) fn resolve_canonical_blaze<'a>(
     blaze_exe: &str,
     store_home: &str,
     alloc: Alloc<'a>,
-) -> AString<'a> {
+) -> Guarded<'a, CapString> {
+    let copy = |text: &str| with alloc = alloc { guard(CapString::from_str(text), alloc) };
     let exe_path = std::path::Path::new(blaze_exe);
     let canonical = std::fs::canonicalize(exe_path).ok();
     let active_path = canonical.as_deref().unwrap_or(exe_path);
@@ -446,7 +449,7 @@ pub(crate) fn resolve_canonical_blaze<'a>(
             && leaf_os == BLAZE_BIN
             && let Some(s) = active_path.to_str()
         {
-            return OwnString::from_str_in(s, alloc);
+            return copy(s);
         }
     }
 
@@ -459,16 +462,16 @@ pub(crate) fn resolve_canonical_blaze<'a>(
         if cas_bin.is_file()
             && let Some(s) = cas_bin.to_str()
         {
-            return OwnString::from_str_in(s, alloc);
+            return copy(s);
         }
     }
 
     if let Some(ref canon) = canonical
         && let Some(s) = canon.to_str()
     {
-        return OwnString::from_str_in(s, alloc);
+        return copy(s);
     }
-    OwnString::from_str_in(blaze_exe, alloc)
+    copy(blaze_exe)
 }
 
 #[cfg(all(test, unix))]
@@ -631,11 +634,11 @@ mod tests {
         // 1. Symlink path (`~/.blaze/bins/current/blaze`) resolves to immutable `~/.blaze/bins/<hash>/blaze`.
         let current_bin = home.join(blaze_paths::home::BINS_CURRENT).join(BLAZE_BIN);
         let from_current = resolve_canonical_blaze(current_bin.to_str().expect("utf8"), home_str, alloc);
-        assert_eq!(from_current.as_str(), expected.to_str().expect("utf8"));
+        assert_eq!(from_current.0.as_str(), expected.to_str().expect("utf8"));
 
         // 2. Mutable `target/release/blaze` whose bytes match an active CAS snapshot also resolves
         //    to the immutable `~/.blaze/bins/<hash>/blaze` path!
         let from_mutable = resolve_canonical_blaze(mutable_blaze.to_str().expect("utf8"), home_str, alloc);
-        assert_eq!(from_mutable.as_str(), expected.to_str().expect("utf8"));
+        assert_eq!(from_mutable.0.as_str(), expected.to_str().expect("utf8"));
     }
 }

@@ -45,6 +45,8 @@ use blaze_ladder::run::special::{Roots, run_roots};
 use blaze_own::{AString, AVec, Alloc, String, Vec};
 use blaze_run::plan::NotKept;
 use blaze_screen::Watch;
+#[cfg(unix)]
+use blaze_sys::posix::io::{PollEvents, PollFd, poll};
 use blaze_sys::{Errno, Timespec};
 use bstd::Cx;
 use bstd::fs::{Content, Dir, Durable, FsError, ReadWrite};
@@ -53,6 +55,7 @@ use bstd::path::{Path, PathError};
 
 use crate::code_pool::{MultiSuiteError, MultiSuitePool, PoolClock, SuiteAsker, SuiteFront};
 use crate::code_store::HomeCodeStore;
+use crate::guarded::{Scratch, dedup_sorted};
 use crate::run_ids::ReadableRunIds;
 use crate::run_parent::{Codes, Needs, ParentError, Tally, WireOut, wire_out};
 use crate::store::CommandLent;
@@ -1643,7 +1646,7 @@ impl<'a, 'h, 'm, 'p, 's, 'n> BinServer<'a, 'h, 'm, 'p, 's, 'n> {
         lent: &CommandLent,
         certificate: &crate::start_list::Certificate,
     ) -> Result<(), DriveError> {
-        let mut toolchain_keys: AVec<'_, blaze_cas::Key> = Vec::new_in(self.alloc);
+        let mut toolchain_keys = with alloc = self.alloc { Scratch::new() };
         let mut toolchain_id = None;
         for bin in self.bins.iter() {
             {
@@ -1670,7 +1673,9 @@ impl<'a, 'h, 'm, 'p, 's, 'n> BinServer<'a, 'h, 'm, 'p, 's, 'n> {
                 )?;
                 toolchain_id = Some(sc.toolchain());
                 for key in sc.toolchain_code_keys() {
-                    toolchain_keys.push(key);
+                    with alloc = self.alloc {
+                        toolchain_keys.push(key);
+                    }
                 }
             }
             if let Some(root) = *bin.boot_root.borrow() {
@@ -1686,7 +1691,7 @@ impl<'a, 'h, 'm, 'p, 's, 'n> BinServer<'a, 'h, 'm, 'p, 's, 'n> {
             && let Some(tc) = toolchain_id
         {
             toolchain_keys.sort_unstable();
-            toolchain_keys.dedup();
+            dedup_sorted(&mut toolchain_keys);
             crate::store::roots::keep_toolchain(lent, tc, toolchain_keys.as_slice(), &[]).map_err(|e| {
                 DriveError::CacheStore {
                     what: "pinning binary stub toolchain code root",
@@ -2190,8 +2195,6 @@ impl<'a, 'h, 'm, 'p, 's, 'n> BinServer<'a, 'h, 'm, 'p, 's, 'n> {
         ids: &ReadableRunIds<'h>,
         watch: &dyn Watch,
     ) -> Result<bool, BinServeError> {
-        use blaze_sys::posix::io::{PollEvents, PollFd, poll};
-
         let mut any_progress = false;
         let zero = Some(Timespec { sec: 0, nsec: 0 });
         let mut read_buf = [0u8; READ_CHUNK];
@@ -2358,14 +2361,16 @@ impl<'a, 'h, 'm, 'p, 's, 'n> BinServer<'a, 'h, 'm, 'p, 's, 'n> {
                 }
             }
 
-            let mut reaped_bins: AVec<'_, usize> = Vec::new_in(self.alloc);
+            let mut reaped_bins = with alloc = self.alloc { Scratch::new() };
             let bins_ref = self.bins.as_slice();
             self.proto.reap_dead_with(|bin_id, session| {
                 release_session_parked(bins_ref, bin_id, session);
                 if let Some(id) = bin_id
                     && !reaped_bins.contains(&id)
                 {
-                    reaped_bins.push(id);
+                    with alloc = self.alloc {
+                        reaped_bins.push(id);
+                    }
                 }
             });
             if let Some(err) = serve_err {

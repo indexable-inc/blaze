@@ -34,6 +34,7 @@ use core::fmt;
 use blaze_ids::{ContentId, Hasher};
 use blaze_json::{Event, Limits, Reader, Str};
 use blaze_own::{AString, AVec, Alloc, String, Vec};
+use crate::guarded::Scratch;
 
 /// The table's path in a checkout (blaze-pins includes it).
 pub const PATH: &str = "pins/answers/clang.json";
@@ -504,10 +505,15 @@ pub struct Row<'a> {
 }
 
 /// The table, parsed.
-#[derive(Debug)]
 pub struct Table<'a> {
     id: ContentId,
-    rows: AVec<'a, Row<'a>>,
+    rows: Scratch<'a, Row<'a>>,
+}
+
+impl fmt::Debug for Table<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Table").field("id", &self.id).field("rows", &self.rows()).finish()
+    }
 }
 
 /// Why the table was refused: the byte offset in it and what was wrong there.
@@ -642,15 +648,19 @@ impl fmt::Display for ProbeDecodeError {
 
 /// Encodes a canonical [`ProbeAnswer`] into binary `bzcp` v1 format for CAS storage.
 pub fn encode_answer(ans: &ProbeAnswer<'_>, out: &mut AVec<'_, u8>) {
-    out.extend_from_slice(&ANSWER_MAGIC);
-    out.extend_from_slice(&ANSWER_VERSION.to_le_bytes());
-    out.extend_from_slice(&ans.code.to_le_bytes());
+    answer_chunks(ans, |chunk| out.extend_from_slice(chunk));
+}
+
+pub(super) fn answer_chunks(ans: &ProbeAnswer<'_>, mut write: impl FnMut(&[u8])) {
+    write(&ANSWER_MAGIC);
+    write(&ANSWER_VERSION.to_le_bytes());
+    write(&ans.code.to_le_bytes());
     let stdout = ans.stdout.as_bytes();
     let stderr = ans.stderr.as_bytes();
-    out.extend_from_slice(&u32::try_from(stdout.len()).unwrap_or(u32::MAX).to_le_bytes());
-    out.extend_from_slice(stdout);
-    out.extend_from_slice(&u32::try_from(stderr.len()).unwrap_or(u32::MAX).to_le_bytes());
-    out.extend_from_slice(stderr);
+    write(&u32::try_from(stdout.len()).unwrap_or(u32::MAX).to_le_bytes());
+    write(stdout);
+    write(&u32::try_from(stderr.len()).unwrap_or(u32::MAX).to_le_bytes());
+    write(stderr);
 }
 
 /// Decodes a binary `bzcp` v1 probe record into a canonical [`ProbeAnswer`].
@@ -738,18 +748,7 @@ impl<'b> CanonicalProbe<'b, '_> {
     /// into the script's guest paths in a single left-to-right pass, unescaping `$$` -> literal
     /// `$` so literal text like `$OUT_DIR` or `$IN0.c` emitted by Clang is preserved verbatim.
     pub fn unspell(&self, text: &str, spawn: &Spawn<'_>, alloc: Alloc<'b>) -> AString<'b> {
-        let mut pairs: AVec<'b, (&str, &str)> = Vec::new_in(alloc);
-        for (spelled, actual) in self.paths.iter() {
-            pairs.push((spelled.as_str(), *actual));
-        }
-        pairs.sort_unstable_by(|a, b| b.0.len().cmp(&a.0.len()).then_with(|| a.0.cmp(b.0)));
-        pairs.push((OUT_DIR, spawn.out_dir));
-        if !spawn.sdk.is_empty() {
-            pairs.push((SDKROOT, spawn.sdk));
-        }
-        if !spawn.mount.is_empty() {
-            pairs.push((MOUNT, spawn.mount));
-        }
+        let pairs = with alloc = alloc { spellings(&self.paths, spawn) };
         let mut out = String::new_in(alloc);
         let mut at = 0usize;
         'scan: while let Some(rest) = text.get(at..) {
@@ -959,11 +958,9 @@ fn contains_ident(text: &str, ident: &str) -> bool {
     false
 }
 
-/// Masks characters inside `"..."` and `'...'` literals with spaces while preserving quote
-/// delimiters so inert string tokens (e.g. `-DVERSION="__TIMESTAMP__"`) are not misclassified as
-/// active preprocessor operators.
-fn mask_quoted_literals<'a>(text: &str, alloc: Alloc<'a>) -> AString<'a> {
-    let mut out: AVec<'a, u8> = Vec::with_capacity_in(text.len(), alloc);
+/// Reports clock macros and disallowed operators after masking characters inside quoted literals.
+fn macro_tokens(text: &str) -> (bool, bool) using alloc: Alloc<'_> {
+    let mut out = Scratch::with_capacity(text.len());
     let src = text.as_bytes();
     let mut j = 0usize;
     let mut quote: Option<u8> = None;
@@ -1000,14 +997,14 @@ fn mask_quoted_literals<'a>(text: &str, alloc: Alloc<'a>) -> AString<'a> {
     // so the output of a `&str` is UTF-8; the unmasked text is never answered in its place.
     let masked = core::str::from_utf8(out.as_slice())
         .expect("invariant mask_keeps_utf8: masking a str's literals byte-wise leaves UTF-8");
-    String::from_str_in(masked, alloc)
+    (contains_clock_macro(masked), contains_disallowed_probe_token(masked))
 }
 
 /// Checks materialized `OUT_DIR` probe source bytes (after C translation phase 2 line-splicing
 /// and phase 3 comment stripping) for unkeyed file/header inclusions (`#include`, `#include_next`,
 /// `#import`, `__has_include`, `__has_include_next`, `__has_embed`) or host-timestamp macros
 /// (`__TIMESTAMP__`), returning the refusal reason if disallowed.
-fn disallowed_probe_source(bytes: &[u8], alloc: Alloc<'_>) -> Option<ProbeWhy> {
+fn disallowed_probe_source(bytes: &[u8]) -> Option<ProbeWhy> using alloc: Alloc<'_> {
     let Ok(raw_text) = core::str::from_utf8(bytes) else {
         return Some(ProbeWhy::PackageInput);
     };
@@ -1016,7 +1013,7 @@ fn disallowed_probe_source(bytes: &[u8], alloc: Alloc<'_>) -> Option<ProbeWhy> {
         return Some(ProbeWhy::PackageInput);
     }
     // Phase 2: remove `\\\n` and `\\\r\n` line splices.
-    let mut spliced: AVec<'_, u8> = Vec::with_capacity_in(bytes.len(), alloc);
+    let mut spliced = Scratch::with_capacity(bytes.len());
     let mut i = 0usize;
     while let Some(&b) = bytes.get(i) {
         if b == b'\\' {
@@ -1037,7 +1034,7 @@ fn disallowed_probe_source(bytes: &[u8], alloc: Alloc<'_>) -> Option<ProbeWhy> {
     // still parses while inert literal text like `"__has_include"` or `"__TIMESTAMP__"` is not
     // misclassified as an active preprocessor operator). An unclosed block comment is rejected
     // conservatively.
-    let mut norm: AVec<'_, u8> = Vec::with_capacity_in(spliced.len(), alloc);
+    let mut norm = Scratch::with_capacity(spliced.len());
     let mut j = 0usize;
     let mut quote: Option<u8> = None;
     let src = spliced.as_slice();
@@ -1192,13 +1189,12 @@ pub fn canonicalize<'b, 's>(
         }
         if let Some(prev) = prev_flag.take() {
             if prev == "-D" {
-                let masked_arg = mask_quoted_literals(arg, alloc);
-                let masked = masked_arg.as_str();
-                if contains_clock_macro(masked) {
+                let (clock, disallowed) = with alloc = alloc { macro_tokens(arg) };
+                if clock {
                     has_host_dep_arg = true;
                     break;
                 }
-                if contains_disallowed_probe_token(masked) {
+                if disallowed {
                     has_arg_package_input = true;
                     break;
                 }
@@ -1228,13 +1224,12 @@ pub fn canonicalize<'b, 's>(
         if let Some(macro_def) = arg.strip_prefix("-D")
             && !macro_def.is_empty()
         {
-            let masked_arg = mask_quoted_literals(macro_def, alloc);
-            let masked = masked_arg.as_str();
-            if contains_clock_macro(masked) {
+            let (clock, disallowed) = with alloc = alloc { macro_tokens(macro_def) };
+            if clock {
                 has_host_dep_arg = true;
                 break;
             }
-            if contains_disallowed_probe_token(masked) {
+            if disallowed {
                 has_arg_package_input = true;
                 break;
             }
@@ -1382,7 +1377,7 @@ pub fn resolve<'a, 'b>(
     })?;
     for (_, rel) in probe.input_rels.iter() {
         if let Some(bytes) = file_bytes(rel.as_str())
-            && let Some(why) = disallowed_probe_source(bytes, alloc)
+            && let Some(why) = (with alloc = alloc { disallowed_probe_source(bytes) })
         {
             let refused = ProbeRefused { why, row: row_json(&probe.row, alloc) };
             let mut msg = String::new_in(alloc);
@@ -1411,8 +1406,11 @@ pub fn resolve<'a, 'b>(
         }
         None => {
             let ans = answerer.answer(&probe, file_bytes, alloc)?;
-            let mut encoded: AVec<'a, u8> = Vec::new_in(alloc);
-            encode_answer(&ans, &mut encoded);
+            let encoded = with alloc = alloc {
+                let mut encoded = Scratch::new();
+                answer_chunks(&ans, |chunk| with alloc = alloc { encoded.extend_from_slice(chunk) });
+                encoded
+            };
             cache.put(&probe.key, encoded.as_slice(), alloc)?;
             ans
         }
@@ -1464,8 +1462,8 @@ impl<'a> Table<'a> {
     /// The table in `bytes`, every row checked: its shape, `form`, and no two rows with one key.
     pub fn parse(bytes: &[u8], alloc: Alloc<'a>) -> Result<Table<'a>, TableError> {
         let reader = Reader::new_in(bytes, Limits::SHIPPED, alloc).map_err(|e| TableError { at: e.at, why: TableWhy::Json(e.what) })?;
-        let mut parse = Parse { reader, alloc, at: 0 };
-        let mut rows: AVec<'a, Row<'a>> = Vec::new_in(alloc);
+        let mut parse = Parse { reader, at: 0 };
+        let mut rows = with alloc = alloc { Scratch::new() };
         parse.want_map()?;
         let mut seen = [false; 5];
         while let Some(key) = parse.key()? {
@@ -1488,20 +1486,20 @@ impl<'a> Table<'a> {
                 3 => {
                     parse.want_map()?;
                     while parse.key()?.is_some() {
-                        parse.text()?;
+                        with alloc = alloc { parse.text()?; }
                     }
                 }
                 4 => {
                     parse.want(Event::StartList, "a list of rows")?;
-                    while let Some(row) = parse.row()? {
+                    while let Some(row) = (with alloc = alloc { parse.row() })? {
                         if rows.iter().any(|it| same_key(it, &row)) {
                             return Err(parse.error(TableWhy::TwoRows { row: rows.len() }));
                         }
-                        rows.push(row);
+                        with alloc = alloc { rows.push(row); }
                     }
                 }
                 _ => {
-                    parse.text()?;
+                    with alloc = alloc { parse.text()?; }
                 }
             }
         }
@@ -1564,32 +1562,31 @@ impl<'b> Asked<'b, '_> {
     /// `text` (an answer as the table spells it) as the script's guest paths spell it: each
     /// placeholder, longest first (`$IN10` before `$IN1`), then the folders.
     fn unspell(&self, text: &str, spawn: &Spawn<'_>, alloc: Alloc<'b>) -> AString<'b> {
-        let mut pairs: AVec<'b, (&str, &str)> = Vec::new_in(alloc);
-        for (spelled, actual) in self.paths.iter() {
-            pairs.push((spelled.as_str(), *actual));
-        }
-        pairs.sort_unstable_by(|a, b| b.0.len().cmp(&a.0.len()).then_with(|| a.0.cmp(b.0)));
-        pairs.push((OUT_DIR, spawn.out_dir));
-        if !spawn.sdk.is_empty() {
-            pairs.push((SDKROOT, spawn.sdk));
-        }
-        if !spawn.mount.is_empty() {
-            pairs.push((MOUNT, spawn.mount));
-        }
+        let pairs = with alloc = alloc { spellings(&self.paths, spawn) };
         replaced(text, &pairs, alloc)
     }
 }
 
-fn asked<'b, 's>(clang: &str, spawn: &Spawn<'s>, file: &mut impl FnMut(&str) -> Option<[u8; 32]>, alloc: Alloc<'b>) -> Asked<'b, 's> {
-    let own = |text: &str| String::from_str_in(text, alloc);
-    let mut roots: AVec<'b, (&str, &str)> = Vec::new_in(alloc);
-    roots.push((spawn.out_dir, OUT_DIR));
+fn spellings<'a, 'p>(paths: &'p [(AString<'_>, &'p str)], spawn: &Spawn<'p>) -> Scratch<'a, (&'p str, &'p str)>
+using alloc: Alloc<'a> {
+    let mut pairs = Scratch::with_capacity(paths.len() + 3);
+    for (spelled, actual) in paths {
+        pairs.push((spelled.as_str(), *actual));
+    }
+    pairs.sort_unstable_by(|a, b| b.0.len().cmp(&a.0.len()).then_with(|| a.0.cmp(b.0)));
+    pairs.push((OUT_DIR, spawn.out_dir));
     if !spawn.sdk.is_empty() {
-        roots.push((spawn.sdk, SDKROOT));
+        pairs.push((SDKROOT, spawn.sdk));
     }
     if !spawn.mount.is_empty() {
-        roots.push((spawn.mount, MOUNT));
+        pairs.push((MOUNT, spawn.mount));
     }
+    pairs
+}
+
+fn asked<'b, 's>(clang: &str, spawn: &Spawn<'s>, file: &mut impl FnMut(&str) -> Option<[u8; 32]>, alloc: Alloc<'b>) -> Asked<'b, 's> {
+    let own = |text: &str| String::from_str_in(text, alloc);
+    let mut roots = [(spawn.out_dir, OUT_DIR), (spawn.sdk, SDKROOT), (spawn.mount, MOUNT)];
     roots.sort_unstable_by(|a, b| b.0.len().cmp(&a.0.len()));
     let mut args: AVec<'b, AString<'b>> = Vec::new_in(alloc);
     let mut exec_args: AVec<'b, AVec<'b, Segment<'b>>> = Vec::new_in(alloc);
@@ -1866,7 +1863,6 @@ fn row_json<'b>(row: &Row<'_>, alloc: Alloc<'b>) -> AString<'b> {
 /// The table's events, read with the offset of the last one kept for errors.
 struct Parse<'t, 'a> {
     reader: Reader<'t, Alloc<'a>>,
-    alloc: Alloc<'a>,
     at: usize,
 }
 
@@ -1907,13 +1903,13 @@ impl<'t, 'a> Parse<'t, 'a> {
         }
     }
 
-    fn own(&self, text: Str<'t>) -> AString<'a> {
-        let mut out = String::new_in(self.alloc);
+    fn own(&self, text: Str<'t>) -> AString<'a> using alloc: Alloc<'a> {
+        let mut out = String::new_in(alloc);
         text.decode_into(&mut out);
         out
     }
 
-    fn text(&mut self) -> Result<AString<'a>, TableError> {
+    fn text(&mut self) -> Result<AString<'a>, TableError> using alloc: Alloc<'a> {
         match self.next()? {
             Event::Text(text) => Ok(self.own(text)),
             _ => Err(self.shape("a string")),
@@ -1921,9 +1917,9 @@ impl<'t, 'a> Parse<'t, 'a> {
     }
 
     /// An object of strings to strings, its keys once each.
-    fn pairs(&mut self) -> Result<AVec<'a, (AString<'a>, AString<'a>)>, TableError> {
+    fn pairs(&mut self) -> Result<AVec<'a, (AString<'a>, AString<'a>)>, TableError> using alloc: Alloc<'a> {
         self.want_map()?;
-        let mut pairs: AVec<'a, (AString<'a>, AString<'a>)> = Vec::new_in(self.alloc);
+        let mut pairs: AVec<'a, (AString<'a>, AString<'a>)> = Vec::new_in(alloc);
         loop {
             let key = match self.next()? {
                 Event::Key(key) => self.own(key),
@@ -1939,7 +1935,7 @@ impl<'t, 'a> Parse<'t, 'a> {
     }
 
     /// The next row of the open list, or `None` at its end.
-    fn row(&mut self) -> Result<Option<Row<'a>>, TableError> {
+    fn row(&mut self) -> Result<Option<Row<'a>>, TableError> using alloc: Alloc<'a> {
         match self.next()? {
             Event::StartMap => {}
             Event::EndList => return Ok(None),
@@ -1952,7 +1948,7 @@ impl<'t, 'a> Parse<'t, 'a> {
                 "program" => program.replace(self.text()?).is_none(),
                 "args" => {
                     self.want(Event::StartList, "a list of arguments")?;
-                    let mut list: AVec<'a, AString<'a>> = Vec::new_in(self.alloc);
+                    let mut list: AVec<'a, AString<'a>> = Vec::new_in(alloc);
                     loop {
                         match self.next()? {
                             Event::Text(text) => list.push(self.own(text)),
@@ -1980,7 +1976,7 @@ impl<'t, 'a> Parse<'t, 'a> {
     }
 
     /// `"PENDING"` or `{code, stdout, stderr}`.
-    fn answer(&mut self) -> Result<Answer<'a>, TableError> {
+    fn answer(&mut self) -> Result<Answer<'a>, TableError> using alloc: Alloc<'a> {
         match self.next()? {
             Event::Text(text) if text.as_plain() == Some("PENDING") => return Ok(Answer::Pending),
             Event::StartMap => {}

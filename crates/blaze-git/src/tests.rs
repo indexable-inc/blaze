@@ -179,9 +179,7 @@ impl MemRepo {
                             let mut out = Vec::with_capacity_in(paths.len(), alloc);
                             for sp in paths.iter() {
                                 if let Some((_, data)) = self.lookup_file(sp.scope, sp.path.as_str()) {
-                                    let mut v = Vec::with_capacity_in(data.len(), alloc);
-                                    v.extend_from_slice(data);
-                                    out.push(Some(v));
+                                    out.push(Some(Vec::from_slice_in(data, alloc)));
                                 } else {
                                     out.push(None);
                                 }
@@ -193,9 +191,10 @@ impl MemRepo {
                             let mut out = Vec::with_capacity_in(paths.len(), alloc);
                             for sp in paths.iter() {
                                 if let Some((st, data)) = self.lookup_file(sp.scope, sp.path.as_str()) {
-                                    let mut v = Vec::with_capacity_in(data.len(), alloc);
-                                    v.extend_from_slice(data);
-                                    out.push(FileData { bytes: Some(v), stat: Some(*st) });
+                                    out.push(FileData {
+                                        bytes: Some(Vec::from_slice_in(data, alloc)),
+                                        stat: Some(*st),
+                                    });
                                 } else {
                                     out.push(FileData { bytes: None, stat: None });
                                 }
@@ -230,9 +229,7 @@ impl MemRepo {
                             let mut out = Vec::with_capacity_in(paths.len(), alloc);
                             for sp in paths.iter() {
                                 if let Some((_, data)) = self.links.get(sp.path.as_str()) {
-                                    let mut v = Vec::with_capacity_in(data.len(), alloc);
-                                    v.extend_from_slice(data);
-                                    out.push(Some(v));
+                                    out.push(Some(Vec::from_slice_in(data, alloc)));
                                 } else {
                                     out.push(None);
                                 }
@@ -246,9 +243,9 @@ impl MemRepo {
                                     let s = rr.offset as usize;
                                     let e = (s + rr.len as usize).min(data.len());
                                     if s <= e {
-                                        let mut v = Vec::with_capacity_in(e - s, alloc);
-                                        v.extend_from_slice(&data[s..e]);
-                                        out.push(RangeData { bytes: Some(v) });
+                                        out.push(RangeData {
+                                            bytes: Some(Vec::from_slice_in(&data[s..e], alloc)),
+                                        });
                                         continue;
                                     }
                                 }
@@ -1131,7 +1128,7 @@ fn config_parser_handles_branch_upstream_and_filemode() {
     assert!(!cfg.filemode);
     assert_eq!(cfg.autocrlf, crate::refs::AutoCrlf::Input);
     let up = cfg.upstream_ref(alloc).expect("upstream");
-    assert_eq!(up.remote.as_str(), "upstream");
-    assert_eq!(up.branch.as_str(), "develop");
-    assert_eq!(up.ref_path.as_str(), "refs/remotes/upstream/develop");
+    assert_eq!(up.remote.0.as_str(), "upstream");
+    assert_eq!(up.branch.0.as_str(), "develop");
+    assert_eq!(up.ref_path.0.as_str(), "refs/remotes/upstream/develop");
 }

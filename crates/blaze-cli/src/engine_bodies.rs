@@ -75,7 +75,7 @@ use std::alloc::Global;
 
 use crate::CliError;
 use crate::body_types::Kept;
-use crate::engine_body_plan::{BodyClaim, BodyIs, FileClaim, FileIs, Reach, TaskRow};
+use crate::engine_body_plan::{BodyClaim, BodyIs, Decision, FileClaim, FileIs, NO_CLAIM, NO_UNIT, Reach, TaskRow};
 use blaze_drive::view::{Production, ViewKey, ViewPlan, at_view};
 use crate::engine_check::EngineCheckError;
 use crate::engine_head_notes::{Cause, RootKind, Step, leak, root_cause};
@@ -4939,9 +4939,12 @@ fn outline_exists(outlines: &[Outlined<'_>], real: &str, alloc: blaze_own::Alloc
         return true;
     }
     let Some(stem) = real.strip_suffix("/mod.rs") else { return false };
-    let mut slot = blaze_own::AVec::from_slice_in(stem.as_bytes(), alloc);
-    slot.extend_from_slice(b".rs");
-    locate(Name::file(&slot))
+    with alloc = alloc {
+        let mut slot = crate::guarded::Scratch::with_capacity(stem.len() + 3);
+        slot.extend_from_slice(stem.as_bytes());
+        slot.extend_from_slice(b".rs");
+        locate(Name::file(slot.as_slice()))
+    }
 }
 
 /// Stretch-local [`blaze_ladder::front2::source::Load`] over [`crate::front_load::StoreLoad`]:
@@ -5020,9 +5023,12 @@ impl<'n> blaze_ladder::front2::source::Load<'n> for BodiesLoad<'n> {
                 let find = |path: &str| digests.binary_search_by(|(p, _)| p.as_str().cmp(path)).ok().and_then(|i| digests.get(i)).map(|row| row.1);
                 let expected = find(real).or_else(|| {
                     let stem = real.strip_suffix("/mod.rs")?;
-                    let mut slot = blaze_own::AString::from_str_in(stem, self.alloc);
-                    slot.push_str(".rs");
-                    find(slot.as_str())
+                    let alloc = self.alloc;
+                    with alloc = alloc {
+                        let mut slot = crate::guarded::guard(blaze_own::cap::String::from_str(stem), alloc);
+                        slot.0.push_str(".rs");
+                        find(slot.0.as_str())
+                    }
                 });
                 if let Some(saw) = expected
                     && saw != digest
@@ -6541,7 +6547,7 @@ impl<'f> BodiesStage<'f> {
                 body,
                 what: "a body task that is no unit's row of a body of its file under the plan's reach (engine_body_plan.rs `task_rows`): the plan and the Bodies setup disagree",
             })?,
-            None => Vec::new_in(heap.alloc()),
+            None => with alloc = heap.alloc() { crate::guarded::Scratch::new() },
         };
         // The rows of bodies two units or more hold, kept for the request's lines: each such
         // row's block names its body and units (engine_lines.rs `VIEW`, [`BodiesStage::lines`]).
@@ -6567,7 +6573,7 @@ impl<'f> BodiesStage<'f> {
         // path), or a member none of whose files moved taken from the members record (the ready
         // driver's, [`BodiesStage::stand_members`]).
         let standing = self.outlines_moved.is_some();
-        let entered = Entered { tasks, rows: &rows, reach: reach.as_ref() };
+        let entered = Entered { tasks, rows: rows.as_slice(), reach: reach.as_ref() };
         #[cfg(test)]
         let found = match (plants.open_whole, standing) {
             (true, _) => self.groups::<Whole, EveryMember>(&cx, store, read, handles, view, plants, listings, frame, snapshot, &expansion_keys, &owed, entered)?,
@@ -6617,7 +6623,6 @@ impl<'f> BodiesStage<'f> {
                 (Some((why, reads)), _) => (why, reads, ""),
                 (None, None) => ("the stage's crates were not read (engine_bodies.rs `groups`)", none, ""),
                 (None, Some(found)) => {
-                    use crate::engine_body_plan::{Decision, NO_CLAIM, NO_UNIT};
                     // THE ROW (D191): which body and which unit this task is; decided from that
                     // unit's claims alone, checked in that unit's world (its find's group).
                     let Some(reach) = reach.as_ref() else {
@@ -9331,7 +9336,7 @@ struct FrozenEntry {
 /// read into a frozen crate resolves directly to its single `Graph(crate_cell)` without hitting
 /// `ReadIds`, hashing `NameCell`/`crate_scope_name`, or expanding `Recorder::reads`.
 struct FrozenScope<'a> {
-    by_prefix: blaze_hash::Map<u64, FrozenEntry, blaze_hash::BuildKeyHasher, blaze_own::Alloc<'a>>,
+    by_prefix: crate::guarded::Guarded<'a, blaze_hash::cap::Map<u64, FrozenEntry, blaze_hash::BuildKeyHasher>>,
     count: u32,
 }
 
@@ -9343,11 +9348,7 @@ impl<'a> FrozenScope<'a> {
         alloc: blaze_own::Alloc<'a>,
     ) -> Self {
         let empty = || Self {
-            by_prefix: blaze_hash::Map::new(blaze_hash::MapOpts {
-                hasher: blaze_hash::BuildKeyHasher::default(),
-                alloc,
-                capacity: None,
-            }),
+            by_prefix: crate::guarded::guard(blaze_hash::cap::Map::with_hasher(blaze_hash::BuildKeyHasher::default()), alloc),
             count: 0,
         };
         if grains.frozen_count() == 0 {
@@ -9357,18 +9358,21 @@ impl<'a> FrozenScope<'a> {
         if crate_count == 0 {
             return empty();
         }
-        let mut keys: blaze_own::AVec<'a, (u64, blaze_id::CrateItemKey)> = blaze_own::AVec::with_capacity_in(crate_count, alloc);
-        for k in 0..crate_count {
-            if let Some(key) = records.crate_key(k) {
-                keys.push((u64::from_ne_bytes(key.prefix()), key));
-            }
-        }
+        let mut keys = with alloc = alloc {
+            let mut keys = crate::guarded::Scratch::with_capacity(crate_count);
+            keys.extend_from_iter((0..crate_count).filter_map(|k| {
+                records.crate_key(k).map(|key| (u64::from_ne_bytes(key.prefix()), key))
+            }));
+            keys
+        };
         keys.sort_unstable_by_key(|&(prefix, _)| prefix);
-        let mut by_prefix = blaze_hash::Map::new(blaze_hash::MapOpts {
-            hasher: blaze_hash::BuildKeyHasher::default(),
-            alloc,
-            capacity: Some(crate_count.min(usize::try_from(grains.frozen_count()).unwrap_or(crate_count))),
-        });
+        let capacity = crate_count.min(usize::try_from(grains.frozen_count()).unwrap_or(crate_count));
+        let mut by_prefix = with alloc = alloc {
+            crate::guarded::guard(
+                blaze_hash::cap::Map::with_capacity_and_hasher(capacity, blaze_hash::BuildKeyHasher::default()),
+                alloc,
+            )
+        };
         let mut count = 0u32;
         for i in 0..keys.len() {
             let Some(&(prefix_u64, key)) = keys.get(i) else { continue };
@@ -9393,7 +9397,7 @@ impl<'a> FrozenScope<'a> {
             }
             let slot = count;
             count = count.saturating_add(1);
-            by_prefix.insert(
+            with alloc = alloc { by_prefix.0.insert(
                 prefix_u64,
                 FrozenEntry {
                     slot,
@@ -9402,7 +9406,7 @@ impl<'a> FrozenScope<'a> {
                     placed: placed_cell_of(frozen.graph_cell),
                     tables_frozen: frozen.tables_frozen,
                 },
-            );
+            ); }
         }
         Self { by_prefix, count }
     }
@@ -9422,7 +9426,7 @@ impl<'a> FrozenScope<'a> {
         if self.count == 0 {
             return None;
         }
-        self.by_prefix.get(&prefix).copied()
+        self.by_prefix.0.get(&prefix).copied()
     }
 
     #[inline]
@@ -9497,8 +9501,8 @@ enum ForeignImplState {
 struct ImplBucketWidener<'w> {
     own_tables: Option<Name>,
     own_widened: bool,
-    own_buckets: blaze_own::AVec<'w, [u8; 16]>,
-    foreign: blaze_hash::Map<Name, ForeignImplState, blaze_hash::BuildKeyHasher, blaze_own::Alloc<'w>>,
+    own_buckets: crate::guarded::Scratch<'w, [u8; 16]>,
+    foreign: crate::guarded::Guarded<'w, blaze_hash::cap::Map<Name, ForeignImplState, blaze_hash::BuildKeyHasher>>,
     last_widened: Option<Name>,
     collapsed: u64,
 }
@@ -9508,12 +9512,8 @@ impl<'w> ImplBucketWidener<'w> {
         Self {
             own_tables,
             own_widened: false,
-            own_buckets: blaze_own::AVec::new_in(alloc),
-            foreign: blaze_hash::Map::new(blaze_hash::MapOpts {
-                hasher: blaze_hash::BuildKeyHasher::default(),
-                alloc,
-                capacity: None,
-            }),
+            own_buckets: with alloc = alloc { crate::guarded::Scratch::new() },
+            foreign: crate::guarded::guard(blaze_hash::cap::Map::with_hasher(blaze_hash::BuildKeyHasher::default()), alloc),
             last_widened: None,
             collapsed: 0,
         }
@@ -9532,7 +9532,7 @@ impl<'w> ImplBucketWidener<'w> {
         if self.last_widened == Some(of) {
             return true;
         }
-        matches!(self.foreign.get(&of), Some(ForeignImplState::Widened))
+        matches!(self.foreign.0.get(&of), Some(ForeignImplState::Widened))
     }
 
     #[inline]
@@ -9541,7 +9541,8 @@ impl<'w> ImplBucketWidener<'w> {
             self.own_widened = true;
             self.own_buckets.clear();
         } else {
-            self.foreign.insert(of, ForeignImplState::Widened);
+            let alloc = self.foreign.1;
+            with alloc = alloc { self.foreign.0.insert(of, ForeignImplState::Widened); }
             self.last_widened = Some(of);
         }
     }
@@ -9561,10 +9562,13 @@ impl<'w> ImplBucketWidener<'w> {
             }
             let limit = OWN_IMPL_WIDEN_THRESHOLD as usize;
             if self.own_buckets.len() < limit {
-                if self.own_buckets.capacity() == 0 {
-                    self.own_buckets.reserve_exact(limit);
+                let alloc = self.foreign.1;
+                with alloc = alloc {
+                    if self.own_buckets.capacity() == 0 {
+                        self.own_buckets.reserve_exact(limit);
+                    }
+                    self.own_buckets.push(bucket);
                 }
-                self.own_buckets.push(bucket);
                 return Cell(bucket);
             }
             self.own_widened = true;
@@ -9576,7 +9580,8 @@ impl<'w> ImplBucketWidener<'w> {
             self.collapsed = self.collapsed.saturating_add(1);
             return WHOLE;
         }
-        match self.foreign.get_mut(&of) {
+        let alloc = self.foreign.1;
+        match self.foreign.0.get_mut(&of) {
             Some(ForeignImplState::Widened) => {
                 self.last_widened = Some(of);
                 self.collapsed = self.collapsed.saturating_add(1);
@@ -9603,7 +9608,7 @@ impl<'w> ImplBucketWidener<'w> {
             None => {
                 let mut buckets = [[0u8; 16]; FOREIGN_IMPL_WIDEN_THRESHOLD as usize];
                 buckets[0] = bucket;
-                self.foreign.insert(of, ForeignImplState::Fine { buckets, len: 1 });
+                with alloc = alloc { self.foreign.0.insert(of, ForeignImplState::Fine { buckets, len: 1 }); }
                 Cell(bucket)
             }
         }
@@ -9619,7 +9624,7 @@ impl<'w> ImplBucketWidener<'w> {
                 }
             }
         }
-        for (&of, &state) in self.foreign.iter() {
+        for (&of, &state) in self.foreign.0.iter() {
             match state {
                 ForeignImplState::Widened => mem.place(wide, CellId { of, cell: WHOLE }),
                 ForeignImplState::Fine { buckets, len } => {
@@ -11050,7 +11055,7 @@ fn run_stretch_with<'d, 's, 'a, 'b, 'f, 'r, 'm, R: ?Sized + CellDigests>(
     let mut ids = ReadIds::new(tables, g);
     // Once per stretch: O(1) prefix index of immutable, graph-settled non-member crates present
     // in this stretch's `opened.records` (and absent from workspace-member `Subjects`).
-    let frozen_scope = FrozenScope::new(opened.records, shared.grains, shared.heads, fa);
+    let frozen_scope = FrozenScope::new(opened.records, shared.grains, shared.heads, g);
     // `First`: under `All` clap-root's `Cmd` was refused with a false cycle among core's
     // iterator traits (front2 heads.rs `Store::new`; lane FL).
     // The request's frozen heads (engine_seeds.rs): each head a body needs imported from them,

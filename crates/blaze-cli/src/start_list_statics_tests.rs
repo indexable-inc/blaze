@@ -44,8 +44,10 @@ fn model() -> std::vec::Vec<Line> {
 /// `lines` as a list under [`TODAY`], row by row (the planted writer, `encode_lines`): it
 /// writes malformed groups too, for the reader's refusals.
 fn bytes_of(lines: &[Line], alloc: Alloc<'_>) -> std::vec::Vec<u8> {
-    let mut bytes: AVec<'_, u8> = Vec::new_in(alloc);
-    encode_lines(&TODAY, HEAD_OF, lines, &mut bytes).expect("the model fits");
+    let mut bytes = with alloc = alloc { crate::guarded::Scratch::new() };
+    encode_lines_to(&TODAY, HEAD_OF, lines, |chunk| {
+        with alloc = alloc { bytes.extend_from_slice(chunk); }
+    }).expect("the model fits");
     bytes.as_slice().to_vec()
 }
 

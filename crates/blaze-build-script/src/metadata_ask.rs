@@ -28,6 +28,8 @@
 
 use blaze_own::{AVec, Alloc, Vec};
 
+use crate::guarded::{Scratch, dedup_sorted};
+
 /// The `--format-version` `cargo metadata` has (cargo's `metadata.rs`: "only version 1 is
 /// supported").
 pub const FORMAT_VERSION: &str = "1";
@@ -189,40 +191,49 @@ fn read<'s>(args: &[&'s str], at: usize) -> Result<(Flag, &'s str, usize), Refus
 
 /// Reads a spawn of `cargo` with `args` (after the program) as one `cargo metadata` question.
 pub fn classify<'a, 's>(program: &str, args: &[&'s str], alloc: Alloc<'a>) -> Result<MetadataAsk<'a, 's>, Refused> {
+    with alloc = alloc {
+        classify_args(program, args)
+    }
+}
+
+fn classify_args<'a, 's>(program: &str, args: &[&'s str]) -> Result<MetadataAsk<'a, 's>, Refused> using alloc: Alloc<'a> {
     if !is_cargo_metadata(program, args) {
         return Err(Refused { at: 0, why: Why::NotMetadata });
     }
-    let mut ask = MetadataAsk {
-        manifest_path: None,
-        features: FeatureAsk { all: false, no_default: false, listed: Vec::new_in(alloc.clone()) },
-        no_deps: false,
-        platforms: Vec::new_in(alloc),
-        format_given: false,
-    };
+    let mut manifest_path = None;
+    let (mut all, mut no_default, mut no_deps, mut format_given) = (false, false, false, false);
+    let mut listed = Scratch::new();
+    let mut platforms = Scratch::new();
     let mut at = 1;
     while at < args.len() {
         let (flag, value, took) = read(args, at)?;
         match flag {
-            Flag::AllFeatures => ask.features.all = true,
-            Flag::NoDefault => ask.features.no_default = true,
+            Flag::AllFeatures => all = true,
+            Flag::NoDefault => no_default = true,
             // Cargo's `--features`: "space or comma separated list of features".
-            Flag::Features => ask.features.listed.extend(value.split([',', ' ']).filter(|one| !one.is_empty())),
-            Flag::NoDeps => ask.no_deps = true,
-            Flag::Platform => ask.platforms.push(value),
-            Flag::ManifestPath if ask.manifest_path.is_some() => return Err(Refused { at, why: Why::Repeated }),
-            Flag::ManifestPath => ask.manifest_path = Some(value),
-            Flag::Format if ask.format_given => return Err(Refused { at, why: Why::Repeated }),
+            Flag::Features => listed.extend_from_iter(value.split([',', ' ']).filter(|one| !one.is_empty())),
+            Flag::NoDeps => no_deps = true,
+            Flag::Platform => platforms.push(value),
+            Flag::ManifestPath if manifest_path.is_some() => return Err(Refused { at, why: Why::Repeated }),
+            Flag::ManifestPath => manifest_path = Some(value),
+            Flag::Format if format_given => return Err(Refused { at, why: Why::Repeated }),
             Flag::Format if value != FORMAT_VERSION => return Err(Refused { at, why: Why::FormatVersion }),
-            Flag::Format => ask.format_given = true,
+            Flag::Format => format_given = true,
             Flag::Quiet => {}
         }
         at += took;
     }
-    ask.features.listed.sort_unstable();
-    ask.features.listed.dedup();
-    ask.platforms.sort_unstable();
-    ask.platforms.dedup();
-    Ok(ask)
+    listed.sort_unstable();
+    dedup_sorted(&mut listed);
+    platforms.sort_unstable();
+    dedup_sorted(&mut platforms);
+    Ok(MetadataAsk {
+        manifest_path,
+        features: FeatureAsk { all, no_default, listed: Vec::from_slice_in(listed.as_slice(), alloc) },
+        no_deps,
+        platforms: Vec::from_slice_in(platforms.as_slice(), alloc),
+        format_given,
+    })
 }
 
 /// Who reads a field of the answer.

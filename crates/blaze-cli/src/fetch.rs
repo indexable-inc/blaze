@@ -1109,12 +1109,16 @@ fn adopt_local_git<'c>(
             continue;
         };
         let objects_dir = db.join(&folder_path).join(&objects);
-        let mut tables: blaze_own::Vec<(&[u8], u64), Alloc<'static>> = blaze_own::Vec::new_in(env.heap.alloc());
-        for entry in packs.iter() {
+        let alloc = env.heap.alloc();
+        let tables = with alloc = alloc {
+            let mut tables = crate::guarded::Scratch::new();
+            for entry in packs.iter() {
+                tables
+                    .try_push((entry.idx_bytes.as_slice(), entry.pack_len))
+                    .map_err(|_| CliError::Text { what: "a cargo git pack table could not be allocated" })?;
+            }
             tables
-                .try_push((entry.idx_bytes.as_slice(), entry.pack_len))
-                .map_err(|_| CliError::Text { what: "a cargo git pack table could not be allocated" })?;
-        }
+        };
         let unpack_limits = if cx.is_simulated() {
             // Simulated `MappingWrite` backs reservations with a heap buffer, so bound simulation
             // reservations while keeping the exact same `Dir::reserve` + `pack::Fixed` path.

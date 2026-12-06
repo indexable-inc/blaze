@@ -84,6 +84,7 @@ use crate::code_pool::{
     SuiteSource,
 };
 use crate::code_store::HomeCodeStore;
+use crate::guarded::Scratch;
 use crate::run_names::{Found, TestRows, TestUnit};
 use crate::run_ids::{ReadableRunIds, RunIds};
 use crate::run_loop::LoopError as RunLoopError;
@@ -5016,6 +5017,19 @@ fn first_close(said: Result<bool, DriveError>, summed: Result<(), DriveError>, b
     }
 }
 
+/// Removes the command's temp directory even when setup fails before tests run.
+struct MineCleanup<'c, 't> {
+    cx: &'c Cx,
+    temps: &'t Dir<ReadWrite>,
+    path: &'t Path,
+}
+
+impl Drop for MineCleanup<'_, '_> {
+    fn drop(&mut self) {
+        let _ = crate::gc::remove_tree_best_effort(self.cx, self.temps, self.path);
+    }
+}
+
 #[expect(clippy::too_many_arguments, reason = "the command supplies the dirty test loop, records, and specific runtime capabilities")]
 fn run_dirty<'a, 'r, 'm, 'h, 'id: 'h, 'p, 's, 'n, D: blaze_core::Driver>(
     cx: &Cx,
@@ -5048,18 +5062,6 @@ fn run_dirty<'a, 'r, 'm, 'h, 'id: 'h, 'p, 's, 'n, D: blaze_core::Driver>(
     let command = bstd::mem::format_in!(frame, "{}-{}", host.pid(), clock.now().since_start().as_nanos());
     let command_path = Path::new(command.as_str()).map_err(|why| one(OneError::Path(why)))?;
     let mine = temps.make_dir(cx, &command_path, Durable::No).map_err(|why| one(OneError::Temp(why)))?;
-    // RAII guard ensures `<mine>` (`v2/test/tmp/<pid>-<ns>`) is removed even if any setup step
-    // below (launcher check, `BinServer::start`, etc.) returns an error before tests run.
-    struct MineCleanup<'c, 't> {
-        cx: &'c Cx,
-        temps: &'t Dir<ReadWrite>,
-        path: &'t Path,
-    }
-    impl Drop for MineCleanup<'_, '_> {
-        fn drop(&mut self) {
-            let _ = crate::gc::remove_tree_best_effort(self.cx, self.temps, self.path);
-        }
-    }
     let _mine_cleanup = MineCleanup { cx, temps: &temps, path: &command_path };
     let store = bstd::mem::format_in!(frame, "{home}/{RECORDS}");
     // 2. The launcher beside this binary, the spawner, the command's environment.
@@ -5197,8 +5199,11 @@ fn run_dirty<'a, 'r, 'm, 'h, 'id: 'h, 'p, 's, 'n, D: blaze_core::Driver>(
     signals.arm();
     let zygotes = OneEach::new(&launched, &signals, now, alloc, tables)?;
     let mut runner = Runner::new(zygotes, &config.plan, TestHost::THIS, alloc);
-    let mut verified_loaded: AVec<'_, bool> = Vec::with_capacity_in(suites.len(), alloc);
-    verified_loaded.resize(suites.len(), false);
+    let mut verified_loaded = with alloc = alloc {
+        let mut loaded = Scratch::with_capacity(suites.len());
+        loaded.resize(suites.len(), false);
+        loaded
+    };
     let mut on_run = |flat: u32, active_cache: &mut crate::test_cache::TestCache<'a, 'm, D>| {
         load_suite_verified_once(flat, active_cache, locations, verified_loaded.as_mut_slice(), suite_caches.as_slice())
     };

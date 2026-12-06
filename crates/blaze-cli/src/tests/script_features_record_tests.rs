@@ -86,9 +86,10 @@ fn hello() -> (World<'static>, ToolchainId) {
     let text = "version = 4\n\n[[package]]\nname = \"hello\"\nversion = \"0.1.0\"\n";
     let lock: &'static Lock<'static> = StdBox::leak(StdBox::new(Lock::read(text.as_bytes(), a()).expect("the lock reads")));
     let s = |text: &str| AString::from_str_in(text, a());
-    let mut cfg = AVec::new_in(a());
-    cfg.push(CfgAtom::pair("target_os", "macos", a()));
-    cfg.push(CfgAtom::flag("unix", a()));
+    let cfg = AVec::from_array_in([
+        CfgAtom::pair("target_os", "macos", a()),
+        CfgAtom::flag("unix", a()),
+    ], a());
     let member = Unit {
         package: lock.named("hello").next().expect("in the lock"),
         name: s("hello"),
@@ -105,8 +106,7 @@ fn hello() -> (World<'static>, ToolchainId) {
         build_script: None,
         links: None,
     };
-    let mut units = AVec::new_in(a());
-    units.push(member);
+    let units = AVec::from_array_in([member], a());
     let graph: &'static UnitGraph<'static> = StdBox::leak(StdBox::new(UnitGraph { units, resolver: Resolver::V2, meta: AVec::new_in(a()), left_out: AVec::new_in(a()) }));
     let (id, files) = blaze_world::fixture::shelf(TRIPLE, STAGED_STD, TARGET_CFG, a());
     let mut shelf = Memory(files.into_iter().collect());

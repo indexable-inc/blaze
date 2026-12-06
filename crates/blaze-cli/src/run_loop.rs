@@ -471,13 +471,16 @@ mod tests {
     //! pieces at seeded times, so each seed is another interleaving of the loop's reads and
     //! the child's writes.
 
-    use bstd::procs::{Act, Arrived, OnTerminate, ProcId, Scripted, SimChild, TermChild};
-    use blaze_launch::Thread;
-    use blaze_launch::wire::RecordId;
-    use blaze_launch::wire::run::{Needed, Symbol, Up};
+    use blaze_core::linked::channel::{self, Channel, DeadlineFd};
+    use blaze_core::wait::Clock;
     use blaze_ladder::code_records::CodeKey;
+    use blaze_launch::{Slot, Thread};
+    use blaze_launch::wire::{List, RecordId};
+    use blaze_launch::wire::run::{Declared, Down, Needed, Symbol, Up};
+    use bstd::procs::{Act, Arrived, OnTerminate, ProcId, Scripted, SimChild, TermChild};
 
     use super::*;
+    use crate::guarded::Scratch;
     use crate::run_parent::Resolved;
 
     /// Why these tests drop an error on purpose ([`bstd::error::ignored`]).
@@ -762,138 +765,135 @@ mod tests {
         println!("run loop: SIGINT and SIGQUIT during the waits leave the program its own end");
     }
 
+    struct StepClock(core::cell::Cell<u64>);
+
+    impl Clock for StepClock {
+        fn now(&self) -> Duration {
+            let n = self.0.get();
+            self.0.set(n + 1);
+            Duration::from_millis(n)
+        }
+    }
+
+    struct SocketChild<'a> {
+        parent: Channel,
+        peer: Option<Channel>,
+        clock: StepClock,
+        ahead_len: usize,
+        alloc: Alloc<'a>,
+        peer_got: Scratch<'a, u8>,
+        done: bool,
+    }
+
+    impl SocketChild<'_> {
+        fn pump_peer(&mut self, drain_all: bool) {
+            let Some(peer) = self.peer.as_ref() else {
+                return;
+            };
+            // Drain 16 KiB per step during backpressure (so the parent experiences repeated
+            // partial writes), or drain everything currently buffered once waiting for EOF.
+            let mut buf = [0u8; 16384];
+            loop {
+                match peer.end().read_some(&mut buf, Deadline::PASSED, &self.clock) {
+                    Ok(channel::Read::Bytes(n)) if n > 0 => {
+                        let alloc = self.alloc;
+                        with alloc = alloc {
+                            self.peer_got.extend_from_slice(&buf[..n]);
+                        }
+                        if !drain_all {
+                            break;
+                        }
+                    }
+                    _ => break,
+                }
+            }
+            if self.peer_got.len() >= self.ahead_len {
+                let mut at = self.ahead_len;
+                let mut frames_after_ahead = 0usize;
+                while let Some(prefix) = self.peer_got.get(at..).and_then(|s| s.first_chunk::<4>()) {
+                    let end = at + 4 + u32::from_be_bytes(*prefix) as usize;
+                    if end > self.peer_got.len() {
+                        break;
+                    }
+                    at = end;
+                    frames_after_ahead += 1;
+                }
+                if frames_after_ahead >= 6 {
+                    self.peer = None;
+                    self.done = true;
+                }
+            }
+        }
+    }
+
+    impl RunChild for &mut SocketChild<'_> {
+        type Left = ();
+
+        fn now(&self) -> Duration {
+            self.clock.now()
+        }
+
+        fn recv_message<A: Allocator>(
+            &mut self,
+            into: &mut blaze_own::Vec<u8, A>,
+            most: u32,
+            _deadline: Deadline,
+        ) -> Result<Message, RunError> {
+            self.pump_peer(true);
+            self.parent
+                .recv_message(into, most, Deadline::PASSED, &self.clock)
+                .map_err(|e| RunError { step: RunStep::Recv, proc: None, fault: RunFault::Channel(e) })
+        }
+
+        fn send(&mut self, bytes: &[u8], deadline: Deadline) -> Result<(), RunError> {
+            self.parent
+                .send(bytes, deadline, &self.clock)
+                .map_err(|e| RunError { step: RunStep::Send, proc: None, fault: RunFault::Channel(e) })
+        }
+
+        fn send_some(&mut self, bytes: &[u8], deadline: Deadline) -> Result<Write, RunError> {
+            self.parent
+                .send_some(bytes, deadline, &self.clock)
+                .map_err(|e| RunError { step: RunStep::Send, proc: None, fault: RunFault::Channel(e) })
+        }
+
+        fn wait_ready(
+            &mut self,
+            want_read: bool,
+            want_write: bool,
+            _deadline: Deadline,
+        ) -> Result<bstd::procs::ChannelReady, RunError> {
+            self.pump_peer(false);
+            let soon = Deadline::after(self.clock.now(), Duration::from_millis(5));
+            self.parent
+                .wait_ready(want_read, want_write, soon, &self.clock)
+                .map_err(|e| RunError { step: RunStep::Recv, proc: None, fault: RunFault::Channel(e) })
+        }
+
+        fn wait(self, _deadline: Deadline) -> Result<bstd::procs::RunWaited<Self>, RunError> {
+            self.pump_peer(true);
+            if self.done {
+                Ok(Waited::Ended(bstd::procs::Reaped { exit: Exit::Exited(0), left: () }))
+            } else {
+                Ok(Waited::Running(self))
+            }
+        }
+
+        fn kill(self) -> Result<bstd::procs::Reaped<()>, RunError> {
+            Ok(bstd::procs::Reaped { exit: Exit::Signaled(9), left: () })
+        }
+
+        fn terminate(&mut self) -> Result<(), RunError> {
+            Ok(())
+        }
+    }
+
     /// Sends a >1 MiB `ahead` batch across a REAL OS Unix stream socketpair (exceeding even a
     /// tuned 256 KiB kernel buffer by >4x) while the peer end has already written `Up::Need`
     /// requests before draining, proving `drive` interleaves `send_some`, `wait_ready`, and
     /// `recv_message` without deadlock.
     #[test]
     fn large_ahead_across_real_channel_never_deadlocks() {
-        use blaze_core::linked::channel::{self, Channel, DeadlineFd};
-        use blaze_core::wait::Clock;
-        use blaze_launch::Slot;
-        use blaze_launch::wire::List;
-        use blaze_launch::wire::run::{Declared, Down};
-        use blaze_own::AVec;
-
-        struct StepClock(core::cell::Cell<u64>);
-
-        impl Clock for StepClock {
-            fn now(&self) -> Duration {
-                let n = self.0.get();
-                self.0.set(n + 1);
-                Duration::from_millis(n)
-            }
-        }
-
-        struct SocketChild<'a> {
-            parent: Channel,
-            peer: Option<Channel>,
-            clock: StepClock,
-            ahead_len: usize,
-            peer_got: AVec<'a, u8>,
-            done: bool,
-        }
-
-        impl SocketChild<'_> {
-            fn pump_peer(&mut self, drain_all: bool) {
-                let Some(peer) = self.peer.as_ref() else {
-                    return;
-                };
-                // Drain 16 KiB per step during backpressure (so the parent experiences repeated
-                // partial writes), or drain everything currently buffered once waiting for EOF.
-                let mut buf = [0u8; 16384];
-                loop {
-                    match peer.end().read_some(&mut buf, Deadline::PASSED, &self.clock) {
-                        Ok(channel::Read::Bytes(n)) if n > 0 => {
-                            self.peer_got.extend_from_slice(&buf[..n]);
-                            if !drain_all {
-                                break;
-                            }
-                        }
-                        _ => break,
-                    }
-                }
-                if self.peer_got.len() >= self.ahead_len {
-                    let mut at = self.ahead_len;
-                    let mut frames_after_ahead = 0usize;
-                    while let Some(prefix) = self.peer_got.get(at..).and_then(|s| s.first_chunk::<4>()) {
-                        let end = at + 4 + u32::from_be_bytes(*prefix) as usize;
-                        if end > self.peer_got.len() {
-                            break;
-                        }
-                        at = end;
-                        frames_after_ahead += 1;
-                    }
-                    if frames_after_ahead >= 6 {
-                        self.peer = None;
-                        self.done = true;
-                    }
-                }
-            }
-        }
-
-        impl RunChild for &mut SocketChild<'_> {
-            type Left = ();
-
-            fn now(&self) -> Duration {
-                self.clock.now()
-            }
-
-            fn recv_message<A: Allocator>(
-                &mut self,
-                into: &mut blaze_own::Vec<u8, A>,
-                most: u32,
-                _deadline: Deadline,
-            ) -> Result<Message, RunError> {
-                self.pump_peer(true);
-                self.parent
-                    .recv_message(into, most, Deadline::PASSED, &self.clock)
-                    .map_err(|e| RunError { step: RunStep::Recv, proc: None, fault: RunFault::Channel(e) })
-            }
-
-            fn send(&mut self, bytes: &[u8], deadline: Deadline) -> Result<(), RunError> {
-                self.parent
-                    .send(bytes, deadline, &self.clock)
-                    .map_err(|e| RunError { step: RunStep::Send, proc: None, fault: RunFault::Channel(e) })
-            }
-
-            fn send_some(&mut self, bytes: &[u8], deadline: Deadline) -> Result<Write, RunError> {
-                self.parent
-                    .send_some(bytes, deadline, &self.clock)
-                    .map_err(|e| RunError { step: RunStep::Send, proc: None, fault: RunFault::Channel(e) })
-            }
-
-            fn wait_ready(
-                &mut self,
-                want_read: bool,
-                want_write: bool,
-                _deadline: Deadline,
-            ) -> Result<bstd::procs::ChannelReady, RunError> {
-                self.pump_peer(false);
-                let soon = Deadline::after(self.clock.now(), Duration::from_millis(5));
-                self.parent
-                    .wait_ready(want_read, want_write, soon, &self.clock)
-                    .map_err(|e| RunError { step: RunStep::Recv, proc: None, fault: RunFault::Channel(e) })
-            }
-
-            fn wait(self, _deadline: Deadline) -> Result<bstd::procs::RunWaited<Self>, RunError> {
-                self.pump_peer(true);
-                if self.done {
-                    Ok(Waited::Ended(bstd::procs::Reaped { exit: Exit::Exited(0), left: () }))
-                } else {
-                    Ok(Waited::Running(self))
-                }
-            }
-
-            fn kill(self) -> Result<bstd::procs::Reaped<()>, RunError> {
-                Ok(bstd::procs::Reaped { exit: Exit::Signaled(9), left: () })
-            }
-
-            fn terminate(&mut self) -> Result<(), RunError> {
-                Ok(())
-            }
-        }
-
         let frame = bstd::mem::Frame::with_reserve(1 << 23, bstd::mem::Tag::Other).expect("frame");
         let erased = blaze_own::Erased::new(&frame);
         let alloc = erased.handle();
@@ -908,14 +908,16 @@ mod tests {
 
         // Build >1 MiB of valid `Down::Declare` frames in `ahead` (exceeds even a 256 KiB buffer).
         let mut ahead = crate::run_parent::wire_out(alloc);
-        let mut pairs = AVec::with_capacity_in(64, alloc);
+        let mut pairs = with alloc = alloc { Scratch::with_capacity(64) };
         for batch in 0u32..500 {
             pairs.clear();
             for j in 0u32..64 {
                 let id = batch * 64 + j + 100;
                 let mut sym = [0u8; 32];
                 sym[..4].copy_from_slice(&id.to_le_bytes());
-                pairs.push(Declared { symbol: Symbol(sym), slot: Slot(id) });
+                with alloc = alloc {
+                    pairs.push(Declared { symbol: Symbol(sym), slot: Slot(id) });
+                }
             }
             Down::Declare { pairs: List::of(&pairs) }.encode(u64::from(batch) + 1, &mut ahead).expect("encode ahead");
         }
@@ -928,7 +930,8 @@ mod tests {
             peer: Some(peer_chan),
             clock,
             ahead_len: ahead.len(),
-            peer_got: AVec::with_capacity_in(ahead.len() + 1024, alloc),
+            alloc,
+            peer_got: with alloc = alloc { Scratch::with_capacity(ahead.len() + 1024) },
             done: false,
         };
         let mut signals = Scripted::new(&[]);

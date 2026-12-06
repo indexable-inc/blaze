@@ -1,27 +1,48 @@
 //! Unit and deterministic simulation tests for `blaze build`.
 
 use core::fmt;
+use core::num::NonZeroU32;
+use core::sync::atomic::{AtomicUsize, Ordering};
+use core::time::Duration;
 
+use blaze_cas::Key as CasKey;
+use blaze_cas::plain::{GRACE_NS, LEASE_NS, Liveness, Namespace, Settings as StoreSettings};
 use blaze_code::datum::{Datum, DatumView, OWN_DATUM, Place as DatumPlace};
 use blaze_code::record::{
     PositionField, PositionPart, PositionRow, Space, Symbol as CodeSymbol, Target,
 };
+use blaze_core::FileName;
+use blaze_core::sim::{Faults, Sim};
 use blaze_export::{
     DataPlace, DataWord, Entry, ExportLinkTimes, Panic, Platform, RecordDeclare,
     RecordDeclaredKind, RecordDeclares, RecordFunction, RecordsProgramIn, Tier, TierEmitted,
     TierReloc, TierRelocKind, declare_record, encode_record, read_record, seal_record,
+    seal_x86_64_record,
 };
+use blaze_ids::ContentId;
+use blaze_keyed::kind::ReservedTag;
 use blaze_ladder::body_ids::{LIR_STUB_MAGIC, RowKind};
 use blaze_ladder::code_records::{CodeKey, entry_of};
-use blaze_ladder::run::make_one::export_lto::ExportLtoTimes;
-use blaze_own::{AString, AVec, Alloc, Erased, SharedAlloc, String, Vec};
+use blaze_ladder::run::make_one::export_lto::{ExportLtoRunner, ExportLtoTimes};
+use blaze_lir::{
+    BlockKind, Flags, Op, Ty, View,
+    body::{Bodies, BodyId, Target as LirTarget},
+    builder::{Builder, Full, Param, Variadic},
+    func::{Conv, RefId, RefKind},
+    inline::{InlinePolicy, NoWeights},
+    lto::{ModuleBody, lto_optimize_module, lto_optimize_module_par},
+    verify,
+};
+use blaze_own::{AVec, Alloc, Erased, SharedAlloc, String, Vec};
 use blaze_typeck::ItemKey;
 use bstd::fs::{Content, Durable};
+use bstd::io::Io;
 use bstd::mem::Frame;
 use bstd::path::Path;
 
 use crate::code_store::HomeCodeStore;
 use crate::phases::Phases;
+use crate::store::plain_place::{Facts, after_answer, config, open, test_cx};
 use crate::{CliError, run_package};
 
 use super::*;
@@ -69,7 +90,11 @@ fn parse_build_target_and_shape_separate_all_five_targets() {
         let parsed = TargetTriple::resolve(Some(target.as_str())).expect("parse target");
         assert!(parsed == target);
     }
-    assert!(TargetTriple::resolve(Some("unknown-target-triple")).is_err());
+    match TargetTriple::resolve(Some("unknown-target-triple")) {
+        Err(CliError::Usage(message)) => assert!(message.starts_with("unsupported `--target` triple")),
+        Err(error) => Err::<(), _>(error).expect("unexpected target resolution error"),
+        Ok(_) => panic!("unknown target triple must be refused"),
+    }
 
     let picked = run_package::Program {
         package: "demo",
@@ -638,17 +663,16 @@ fn lir_only_code_store_intercepts_stubs_and_forwards_real_entries() {
 
 #[test]
 fn steal_next_lpt_batch_claims_heavy_head_one_by_one_and_covers_all_indices_once() {
-    use core::sync::atomic::AtomicUsize;
-
     let next = bstd::sync::CachePadded::new(AtomicUsize::new(0));
     let count = 40usize;
     let single_prefix = 8usize;
     let tail_batch = 4usize;
 
     let mut seen = [0u8; 40];
-    let mut ranges: AVec<'_, (usize, usize)> = Vec::new_in(blaze_own::testing::heap().alloc());
+    let alloc = blaze_own::testing::heap().alloc();
+    let mut ranges = with alloc = alloc { crate::guarded::Scratch::new() };
     while let Some((s, e)) = steal_next_lpt_batch(&next, single_prefix, tail_batch, count) {
-        ranges.push((s, e));
+        with alloc = alloc { ranges.push((s, e)); }
         for slot in &mut seen[s..e] {
             *slot += 1;
         }
@@ -967,22 +991,37 @@ fn cli_lto_scheduler_dst_catches_planted_bugs() {
     );
 }
 
+struct EightBodyBank<'a> {
+    leaf_ids: [BodyId; 4],
+    root_ids: [BodyId; 4],
+    root_refs: [(RefId, RefId); 4],
+    leaf_views: [View<'a>; 4],
+}
+
+impl Bodies for EightBodyBank<'_> {
+    fn callee(&self, from: BodyId, reference: RefId) -> Option<(BodyId, View<'_>)> {
+        for i in 0..4 {
+            if from == self.root_ids[i] {
+                let (r0, r1) = self.root_refs[i];
+                if reference == r0 {
+                    return Some((self.leaf_ids[i], self.leaf_views[i]));
+                }
+                if reference == r1 {
+                    let next = (i + 1) % 4;
+                    return Some((self.leaf_ids[next], self.leaf_views[next]));
+                }
+            }
+        }
+        None
+    }
+
+    fn target(&self, from: BodyId, reference: RefId) -> Option<LirTarget> {
+        self.callee(from, reference).map(|(id, _)| LirTarget::Func(id))
+    }
+}
+
 #[test]
 fn cli_lto_runner_parallel_workers_match_sequential_lto() {
-    use blaze_ladder::run::make_one::export_lto::ExportLtoRunner;
-    use blaze_lir::{
-        BlockKind, Flags, Op, Ty, View,
-        body::{Bodies, BodyId, Target},
-        builder::{Builder, Full, Param, Variadic},
-        func::{Conv, RefId, RefKind},
-        inline::{InlinePolicy, NoWeights},
-        lto::{ModuleBody, lto_optimize_module, lto_optimize_module_par},
-        verify,
-    };
-    use bstd::io::Io;
-    use core::num::NonZeroU32;
-    use core::sync::atomic::{AtomicUsize, Ordering};
-
     let shared = blaze_own::testing::heap().shared();
     let alloc = Alloc::from(shared);
     let io: Io = bstd::test::native("/tmp".as_ref()).expect("native test io");
@@ -1004,11 +1043,13 @@ fn cli_lto_runner_parallel_workers_match_sequential_lto() {
                 .par_map(count, shared, |idx, scratch| {
                     hits[idx].fetch_add(1, Ordering::Relaxed);
                     // Exercise per-worker scratch frame reset/allocation.
-                    let mut tmp: Vec<u64, Alloc<'_>> = Vec::with_capacity_in(16, scratch);
-                    for k in 0..16u64 {
-                        tmp.push(u64::try_from(idx).expect("idx").wrapping_mul(31).wrapping_add(k));
+                    with alloc = scratch {
+                        let mut tmp = crate::guarded::Scratch::with_capacity(16);
+                        for k in 0..16u64 {
+                            tmp.push(u64::try_from(idx).expect("idx").wrapping_mul(31).wrapping_add(k));
+                        }
+                        tmp.iter().copied().fold(0u64, u64::wrapping_add)
                     }
-                    tmp.iter().copied().fold(0u64, u64::wrapping_add)
                 })
                 .expect("par_map succeeds");
             assert_eq!(got.len(), count);
@@ -1068,35 +1109,6 @@ fn cli_lto_runner_parallel_workers_match_sequential_lto() {
             b.ret(&[bb]);
             root_refs[i] = (r0, r1);
             root_funcs.push(b.finish_checked().expect("root").view().to_func_in(shared));
-        }
-
-        struct EightBodyBank<'a> {
-            leaf_ids: [BodyId; 4],
-            root_ids: [BodyId; 4],
-            root_refs: [(RefId, RefId); 4],
-            leaf_views: [View<'a>; 4],
-        }
-
-        impl Bodies for EightBodyBank<'_> {
-            fn callee(&self, from: BodyId, reference: RefId) -> Option<(BodyId, View<'_>)> {
-                for i in 0..4 {
-                    if from == self.root_ids[i] {
-                        let (r0, r1) = self.root_refs[i];
-                        if reference == r0 {
-                            return Some((self.leaf_ids[i], self.leaf_views[i]));
-                        }
-                        if reference == r1 {
-                            let next = (i + 1) % 4;
-                            return Some((self.leaf_ids[next], self.leaf_views[next]));
-                        }
-                    }
-                }
-                None
-            }
-
-            fn target(&self, from: BodyId, reference: RefId) -> Option<Target> {
-                self.callee(from, reference).map(|(id, _)| Target::Func(id))
-            }
         }
 
         let bank = EightBodyBank {
@@ -1501,12 +1513,15 @@ fn export_scheduler_dst_eliminates_starvation_under_skewed_giant_workloads_and_c
 
         let mut sched: blaze_ladder::run::closure::AffinityScheduler<'_, usize> =
             blaze_ladder::run::closure::AffinityScheduler::new_in(workers, cap, low_water, alloc);
-        let mut running: Vec<Vec<usize, Alloc<'static>>, Alloc<'static>> = Vec::with_capacity_in(workers, alloc);
-        for _ in 0..workers {
-            running.push(Vec::new_in(alloc));
-        }
-        let mut completed: Vec<usize, Alloc<'static>> = Vec::with_capacity_in(total_jobs, alloc);
-        completed.resize(total_jobs, 0);
+        let (mut running, mut completed) = with alloc = alloc {
+            let mut running = crate::guarded::Scratch::with_capacity(workers);
+            for _ in 0..workers {
+                running.push(crate::guarded::Scratch::new());
+            }
+            let mut completed = crate::guarded::Scratch::with_capacity(total_jobs);
+            completed.resize(total_jobs, 0usize);
+            (running, completed)
+        };
 
         let mut next_job = 0usize;
         while next_job < total_jobs || sched.in_flight() > 0 || sched.queued() > 0 {
@@ -1526,11 +1541,11 @@ fn export_scheduler_dst_eliminates_starvation_under_skewed_giant_workloads_and_c
                 let job_id = next_job;
                 next_job += 1;
                 if let Some((w, id)) = sched.enqueue(tabled, job_id) {
-                    running[w].push(id);
+                    with alloc = alloc { running[w].push(id); }
                 }
             }
             while let Some((w, id)) = sched.next_refill() {
-                running[w].push(id);
+                with alloc = alloc { running[w].push(id); }
             }
 
             // Core zero-starvation invariant: whenever queued work exists, NO worker may sit
@@ -1547,10 +1562,10 @@ fn export_scheduler_dst_eliminates_starvation_under_skewed_giant_workloads_and_c
             }
 
             // Complete one job from a randomly chosen non-empty worker.
-            let mut busy: Vec<usize, Alloc<'static>> = Vec::with_capacity_in(workers, alloc);
+            let mut busy = with alloc = alloc { crate::guarded::Scratch::with_capacity(workers) };
             for w in 0..workers {
                 if !running[w].is_empty() {
-                    busy.push(w);
+                    with alloc = alloc { busy.push(w); }
                 }
             }
             if busy.is_empty() {
@@ -1562,10 +1577,10 @@ fn export_scheduler_dst_eliminates_starvation_under_skewed_giant_workloads_and_c
             completed[finished] += 1;
             sched.on_complete(w);
             while let Some(id) = sched.next_dispatch_for(w) {
-                running[w].push(id);
+                with alloc = alloc { running[w].push(id); }
             }
             while let Some((rw, id)) = sched.next_refill() {
-                running[rw].push(id);
+                with alloc = alloc { running[rw].push(id); }
             }
         }
 
@@ -1588,18 +1603,21 @@ fn export_scheduler_dst_eliminates_starvation_under_skewed_giant_workloads_and_c
             sched.disable_stealing_for_test();
         }
         let giant_key = ItemKey(0xDEAD_BEEF_CAFE_BABEu128);
-        let mut in_prog: Vec<blaze_own::VecDeque<(usize, usize), Alloc<'static>>, Alloc<'static>> = Vec::with_capacity_in(workers, alloc);
-        for _ in 0..workers {
-            in_prog.push(blaze_own::VecDeque::new_in(alloc));
-        }
+        let mut in_prog = with alloc = alloc {
+            let mut queues = crate::guarded::Scratch::with_capacity(workers);
+            for _ in 0..workers {
+                queues.push(crate::guarded::guard(blaze_own::cap::VecDeque::new(), alloc));
+            }
+            queues
+        };
         for id in 0..total {
             let dur = if id == 0 { 40usize } else { 1usize };
             if let Some((w, job)) = sched.enqueue(giant_key, (id, dur)) {
-                in_prog[w].push_back(job);
+                with alloc = alloc { in_prog[w].0.push_back(job); }
             }
         }
         while let Some((w, job)) = sched.next_refill() {
-            in_prog[w].push_back(job);
+            with alloc = alloc { in_prog[w].0.push_back(job); }
         }
         let mut ticks = 0usize;
         let mut idle_worker_ticks_while_queued = 0usize;
@@ -1608,26 +1626,26 @@ fn export_scheduler_dst_eliminates_starvation_under_skewed_giant_workloads_and_c
             ticks += 1;
             if sched.queued() > 0 {
                 for w in 0..workers {
-                    if in_prog[w].is_empty() {
+                    if in_prog[w].0.is_empty() {
                         idle_worker_ticks_while_queued += 1;
                     }
                 }
             }
             for w in 0..workers {
-                if let Some(front) = in_prog[w].front_mut() {
+                if let Some(front) = in_prog[w].0.front_mut() {
                     front.1 -= 1;
                     if front.1 == 0 {
-                        let _ = in_prog[w].pop_front();
+                        let _ = in_prog[w].0.pop_front();
                         done += 1;
                         sched.on_complete(w);
                         while let Some(job) = sched.next_dispatch_for(w) {
-                            in_prog[w].push_back(job);
+                            with alloc = alloc { in_prog[w].0.push_back(job); }
                         }
                     }
                 }
             }
             while let Some((w, job)) = sched.next_refill() {
-                in_prog[w].push_back(job);
+                with alloc = alloc { in_prog[w].0.push_back(job); }
             }
             assert!(ticks < 500, "bounded simulation progress");
         }
@@ -1973,6 +1991,12 @@ fn cli_export_runner_parallel_matches_sequential_macho_and_elf() {
 ///    split-brain immediately.
 #[test]
 fn lir_stub_write_before_publish_crash_resume_and_gc_dst() {
+    with alloc = blaze_own::testing::heap().alloc() {
+        run_lir_stub_write_before_publish_dst();
+    }
+}
+
+fn run_lir_stub_write_before_publish_dst() using alloc: Alloc<'static> {
     use core::time::Duration;
     use blaze_cas::Key as CasKey;
     use blaze_cas::plain::{GRACE_NS, LEASE_NS, Lent, Liveness, Namespace, Settings as StoreSettings};
@@ -1998,14 +2022,12 @@ fn lir_stub_write_before_publish_crash_resume_and_gc_dst() {
             }
         }
     }
-    fn told<#[blaze::linear] E: fmt::Display>(alloc: Alloc<'static>, what: &str, #[blaze::consumes] e: E) -> AString<'static> {
-        let words = bstd::mem::format_in!(alloc, "{what}: {e}");
+    fn told<#[blaze::linear] E: fmt::Display>(alloc: Alloc<'static>, what: &str, #[blaze::consumes] e: E) -> super::error::ErrorText {
+        let words = super::error::ErrorText::format(format_args!("{what}: {e}"), alloc);
         bstd::error::ignored(e, DstIgnore::OracleWords);
         words
     }
 
-    let heap = blaze_own::testing::heap();
-    let alloc = heap.alloc();
     let machine = export_lto_machine(Isa { arch: blaze_emit::Arch::Arm64, os: Os::MacOs, lse: true });
     let producer = [0xA5u8; 32];
     let reads = [Read { fact: [0x17; 32], digest: [0x29; 32] }];
@@ -2019,7 +2041,7 @@ fn lir_stub_write_before_publish_crash_resume_and_gc_dst() {
         };
     }
 
-    let open_reached = |sim: Sim, boot: u64, nonce: u64| -> Result<Lent<Sim, StoreAlloc>, AString<'static>> {
+    let open_reached = |sim: Sim, boot: u64, nonce: u64| -> Result<Lent<Sim, StoreAlloc>, super::error::ErrorText> {
         let mut settings = StoreSettings::default();
         settings.durable = true;
         let mut cfg = config(
@@ -2032,19 +2054,19 @@ fn lir_stub_write_before_publish_crash_resume_and_gc_dst() {
         Ok(dst_try!(open(sim, cfg, alloc), "open store"))
     };
 
-    let stub_for = |seed: u64, id: u32| -> AVec<'static, u8> {
-        let mut out = Vec::with_capacity_in(32, alloc);
+    let stub_for = |seed: u64, id: u32| -> crate::guarded::Scratch<'static, u8> {
+        let mut out = crate::guarded::Scratch::with_capacity(32);
         out.extend_from_slice(LIR_STUB_MAGIC);
         out.extend_from_slice(&seed.to_le_bytes());
         out.extend_from_slice(&id.to_le_bytes());
         out
     };
-    let lir_for = |seed: u64, id: u32| -> AVec<'static, u8> {
-        let mut out = Vec::with_capacity_in(48, alloc);
+    let lir_for = |seed: u64, id: u32| -> crate::guarded::Scratch<'static, u8> {
+        let mut out = crate::guarded::Scratch::with_capacity(48);
         out.extend_from_slice(b"BLZLIR02");
         out.extend_from_slice(&seed.to_le_bytes());
         out.extend_from_slice(&id.to_le_bytes());
-        out.extend((0..24u8).map(|k| k.wrapping_add(id as u8).wrapping_mul(19)));
+        out.extend_from_iter((0..24u8).map(|k| k.wrapping_add(id as u8).wrapping_mul(19)));
         out
     };
     let inst_key_for = |seed: u64, id: u32| -> CodeKey {
@@ -2066,7 +2088,7 @@ fn lir_stub_write_before_publish_crash_resume_and_gc_dst() {
         }
     };
 
-    let run_schedule = |seed: u64, plant_split_brain: bool| -> Result<(), AString<'static>> {
+    let run_schedule = |seed: u64, plant_split_brain: bool| -> Result<(), super::error::ErrorText> {
         let mut sim = Sim::new(seed, Faults::default());
         let mut boot = 1u64;
         let mut nonce = 1u64;
@@ -2148,10 +2170,10 @@ fn lir_stub_write_before_publish_crash_resume_and_gc_dst() {
                 if let Some(raw_target) = dst_try!(codes.pointed(lir_stub_ptr_key(inst)), "raw pointed") {
                     let lir_key = CasKey(ContentId(ctx.key_for(raw_target)));
                     let Some(lir_rec) = dst_try!(lent.get(&lir_key), "oracle read BLZLIR02") else {
-                        return Err(bstd::mem::format_in!(alloc, "seed {seed} id {id}: split-brain! published BLZLRS01 pointer without paired BLZLIR02"));
+                        return Err(super::error::ErrorText::format(format_args!("seed {seed} id {id}: split-brain! published BLZLRS01 pointer without paired BLZLIR02"), alloc));
                     };
                     if !ReservedTag::Code.is(lir_rec.tag) || lir_rec.bytes != lir.as_slice() {
-                        return Err(bstd::mem::format_in!(alloc, "seed {seed} id {id}: paired BLZLIR02 tag/bytes mismatch"));
+                        return Err(super::error::ErrorText::format(format_args!("seed {seed} id {id}: paired BLZLIR02 tag/bytes mismatch"), alloc));
                     }
                 }
 
@@ -2161,14 +2183,14 @@ fn lir_stub_write_before_publish_crash_resume_and_gc_dst() {
                 let got_target = dst_try!(store.pointed(inst), "resume pointed");
                 if should_be_committed {
                     if got_target != Some(expected_content) {
-                        return Err(bstd::mem::format_in!(alloc, "seed {seed} id {id}: expected committed BLZLRS01 hit, got {got_target:?}"));
+                        return Err(super::error::ErrorText::format(format_args!("seed {seed} id {id}: expected committed BLZLRS01 hit, got {got_target:?}"), alloc));
                     }
                     let got_stub = dst_try!(store.get(expected_content), "resume get stub");
                     if got_stub != Some(stub.as_slice()) {
-                        return Err(bstd::mem::format_in!(alloc, "seed {seed} id {id}: committed BLZLRS01 bytes mismatch"));
+                        return Err(super::error::ErrorText::format(format_args!("seed {seed} id {id}: committed BLZLRS01 bytes mismatch"), alloc));
                     }
                 } else if got_target.is_some() {
-                    return Err(bstd::mem::format_in!(alloc, "seed {seed} id {id}: uncommitted tail row survived crash unexpectedly"));
+                    return Err(super::error::ErrorText::format(format_args!("seed {seed} id {id}: uncommitted tail row survived crash unexpectedly"), alloc));
                 }
             }
 
@@ -2182,7 +2204,7 @@ fn lir_stub_write_before_publish_crash_resume_and_gc_dst() {
                 let ctx = ctx_for(seed, id);
                 let expected_lir_cas = CasKey(ContentId(ctx.key_for(expected_content)));
                 if !walked.contains(&expected_lir_cas) {
-                    return Err(bstd::mem::format_in!(alloc, "seed {seed} id {id}: warm pointed hit did not re-root BLZLIR02 in HomeCodeStore::reached"));
+                    return Err(super::error::ErrorText::format(format_args!("seed {seed} id {id}: warm pointed hit did not re-root BLZLIR02 in HomeCodeStore::reached"), alloc));
                 }
             }
             let tool_made = codes.toolchain_made();
@@ -2224,7 +2246,7 @@ fn lir_stub_write_before_publish_crash_resume_and_gc_dst() {
             let lent = open_reached(sim, boot, nonce)?;
             let canary_key = CasKey(ContentId::of("dst gc canary", &seed.to_le_bytes()));
             if dst_try!(lent.get(&canary_key), "check canary").is_some() {
-                return Err(bstd::mem::format_in!(alloc, "seed {seed}: unrooted canary was not swept by GC"));
+                return Err(super::error::ErrorText::format(format_args!("seed {seed}: unrooted canary was not swept by GC"), alloc));
             }
             let mut codes = HomeCodeStore::new(&lent);
             for id in (0..committed_rows).chain(core::iter::once(isolated_lir_id)) {
@@ -2236,17 +2258,17 @@ fn lir_stub_write_before_publish_crash_resume_and_gc_dst() {
                 let lir_key = CasKey(ContentId(ctx.key_for(expected_content)));
 
                 let Some(lir_rec) = dst_try!(lent.get(&lir_key), "post-gc read BLZLIR02") else {
-                    return Err(bstd::mem::format_in!(alloc, "seed {seed} id {id}: BLZLIR02 swept by GC despite warm pointed hit"));
+                    return Err(super::error::ErrorText::format(format_args!("seed {seed} id {id}: BLZLIR02 swept by GC despite warm pointed hit"), alloc));
                 };
                 if !ReservedTag::Code.is(lir_rec.tag) || lir_rec.bytes != lir.as_slice() {
-                    return Err(bstd::mem::format_in!(alloc, "seed {seed} id {id}: post-gc BLZLIR02 corrupt"));
+                    return Err(super::error::ErrorText::format(format_args!("seed {seed} id {id}: post-gc BLZLIR02 corrupt"), alloc));
                 }
                 let store = LirOnlyCodeStore::new(&mut codes, true, Some(ctx));
                 if dst_try!(store.pointed(inst), "post-gc pointed") != Some(expected_content) {
-                    return Err(bstd::mem::format_in!(alloc, "seed {seed} id {id}: BLZLRS01 lost after GC"));
+                    return Err(super::error::ErrorText::format(format_args!("seed {seed} id {id}: BLZLRS01 lost after GC"), alloc));
                 }
                 if dst_try!(store.get(expected_content), "post-gc get stub") != Some(stub.as_slice()) {
-                    return Err(bstd::mem::format_in!(alloc, "seed {seed} id {id}: BLZLRS01 bytes corrupt after GC"));
+                    return Err(super::error::ErrorText::format(format_args!("seed {seed} id {id}: BLZLRS01 bytes corrupt after GC"), alloc));
                 }
             }
 
@@ -2273,28 +2295,28 @@ fn lir_stub_write_before_publish_crash_resume_and_gc_dst() {
             {
                 let lir_store = LirOnlyCodeStore::new(&mut codes, true, Some(orphan_ctx));
                 if dst_try!(lir_store.pointed(orphan_inst), "orphan pointed").is_some() {
-                    return Err(bstd::mem::format_in!(alloc, "seed {seed}: legacy orphaned BLZLRS01 was not self-healed as None"));
+                    return Err(super::error::ErrorText::format(format_args!("seed {seed}: legacy orphaned BLZLRS01 was not self-healed as None"), alloc));
                 }
                 if dst_try!(lir_store.pointed(bzce_inst), "bzce pointed").is_some() {
-                    return Err(bstd::mem::format_in!(alloc, "seed {seed}: pointed BZCE leaked into LirOnlyCodeStore"));
+                    return Err(super::error::ErrorText::format(format_args!("seed {seed}: pointed BZCE leaked into LirOnlyCodeStore"), alloc));
                 }
                 if dst_try!(lir_store.get(bzce_content), "bzce get").is_some() {
-                    return Err(bstd::mem::format_in!(alloc, "seed {seed}: BZCE bytes leaked via LirOnlyCodeStore::get"));
+                    return Err(super::error::ErrorText::format(format_args!("seed {seed}: BZCE bytes leaked via LirOnlyCodeStore::get"), alloc));
                 }
                 if dst_try!(lir_store.pointed(bzce_direct), "bzce direct pointed").is_some() {
-                    return Err(bstd::mem::format_in!(alloc, "seed {seed}: direct BZCE leaked via pointed"));
+                    return Err(super::error::ErrorText::format(format_args!("seed {seed}: direct BZCE leaked via pointed"), alloc));
                 }
                 if dst_try!(lir_store.get(bzce_direct), "bzce direct get").is_some() {
-                    return Err(bstd::mem::format_in!(alloc, "seed {seed}: direct BZCE leaked via get after miss"));
+                    return Err(super::error::ErrorText::format(format_args!("seed {seed}: direct BZCE leaked via get after miss"), alloc));
                 }
             }
             if dst_try!(codes.pointed(bzce_inst), "raw bzce pointed") != Some(bzce_content) {
-                return Err(bstd::mem::format_in!(alloc, "seed {seed}: raw HomeCodeStore BZCE pointer corrupted"));
+                return Err(super::error::ErrorText::format(format_args!("seed {seed}: raw HomeCodeStore BZCE pointer corrupted"), alloc));
             }
             {
                 let full_store = LirOnlyCodeStore::new(&mut codes, false, None);
                 if dst_try!(full_store.pointed(bzce_inst), "full bzce pointed") != Some(bzce_content) {
-                    return Err(bstd::mem::format_in!(alloc, "seed {seed}: EmitMode::Full store failed to resolve BZCE"));
+                    return Err(super::error::ErrorText::format(format_args!("seed {seed}: EmitMode::Full store failed to resolve BZCE"), alloc));
                 }
             }
         }
@@ -2316,11 +2338,6 @@ fn lir_stub_write_before_publish_crash_resume_and_gc_dst() {
 
 #[test]
 fn walk_edge_cache_persists_separates_exact_cert_vs_closed_and_refuses_corrupt() {
-    use blaze_cas::plain::{Liveness, Namespace, Settings as StoreSettings};
-    use blaze_core::FileName;
-    use blaze_core::sim::{Faults, Sim};
-    use crate::store::plain_place::{Facts, config, open};
-
     let heap = blaze_own::testing::heap();
     let frame = Frame::with_reserve(1 << 20, bstd::mem::Tag::Other).expect("frame");
     let erased = Erased::new(&frame);
@@ -2343,7 +2360,7 @@ fn walk_edge_cache_persists_separates_exact_cert_vs_closed_and_refuses_corrupt()
     let closed_b = [0x44u8; 32];
     let producer = [0x55u8; 32];
     let verified = crate::test_cache::VerifiedCache::new(heap.alloc());
-    let mut roots: AVec<'_, blaze_cas::Key> = Vec::new_in(alloc);
+    let mut roots = with alloc = alloc { crate::guarded::Scratch::new() };
 
     // Cold load: empty cache.
     let mut rec = WalkEdgeRecorder::load_in(
@@ -2497,7 +2514,7 @@ fn lpt_assemble_dispatch_order_places_largest_first_with_deterministic_symbol_ti
         },
     ];
 
-    let order = lpt_assemble_dispatch_order(&inputs, alloc);
+    let order = with alloc = alloc { lpt_assemble_dispatch_order(&inputs) };
     // Row 3 (256B) first, then tie between row 2 (32B, sym_lo) before row 1 (32B, sym_hi),
     // then row 0 (8B) last.
     assert_eq!(order.as_slice(), &[3, 2, 1, 0]);
@@ -2675,15 +2692,6 @@ fn export_put_flusher_commits_at_batch_threshold_and_flushes_remainder() {
 
 #[test]
 fn jit_root_budget_commits_boot_tables_once() {
-    use core::time::Duration;
-    use blaze_cas::Key as CasKey;
-    use blaze_cas::plain::{GRACE_NS, LEASE_NS, Liveness, Settings as StoreSettings};
-    use blaze_core::FileName;
-    use blaze_core::sim::{Faults, Sim};
-    use blaze_ids::ContentId;
-    use blaze_keyed::kind::{Namespace, ReservedTag};
-    use crate::store::plain_place::{Facts, after_answer, config, open, test_cx};
-
     let run_jit_budget = |commit_budget: bool| -> (bool, bool, bool, bool, bool) {
         let heap = blaze_own::testing::heap();
         let alloc = heap.alloc();
@@ -2734,9 +2742,11 @@ fn jit_root_budget_commits_boot_tables_once() {
             name: crate::start_list::ListName::of(&jit_boot_shape),
             tables: [ids_table, native_cas],
         };
-        let mut extra_keys: AVec<'_, CasKey> = Vec::new_in(alloc);
-        extra_keys.push(pgo_ptr);
-        extra_keys.push(pgo_rec);
+        let extra_keys = with alloc = alloc {
+            let mut keys = crate::guarded::Scratch::with_capacity(2);
+            keys.extend_from_slice(&[pgo_ptr, pgo_rec]);
+            keys
+        };
 
         if commit_budget {
             let _committed: JitRootsCommitted =
@@ -2783,6 +2793,12 @@ fn jit_root_budget_commits_boot_tables_once() {
 /// `lent` by `HomeLtoCache` (`NoFallbackLirBuilder` never hits `ExportLtoError::MissingBuiltLir`).
 #[test]
 fn export_walk_blzlir02_survives_mid_walk_concurrent_gc_without_missing_built_lir() {
+    with alloc = blaze_own::testing::heap().alloc() {
+        run_export_walk_concurrent_gc_dst();
+    }
+}
+
+fn run_export_walk_concurrent_gc_dst() using alloc: Alloc<'static> {
     use core::time::Duration;
     use blaze_cas::Key as CasKey;
     use blaze_cas::plain::{GRACE_NS, LEASE_NS, Lent, Liveness, Settings as StoreSettings};
@@ -2831,14 +2847,12 @@ fn export_walk_blzlir02_survives_mid_walk_concurrent_gc_without_missing_built_li
             }
         }
     }
-    fn told<#[blaze::linear] E: fmt::Display>(alloc: Alloc<'static>, what: &str, #[blaze::consumes] e: E) -> AString<'static> {
-        let words = bstd::mem::format_in!(alloc, "{what}: {e}");
+    fn told<#[blaze::linear] E: fmt::Display>(alloc: Alloc<'static>, what: &str, #[blaze::consumes] e: E) -> super::error::ErrorText {
+        let words = super::error::ErrorText::format(format_args!("{what}: {e}"), alloc);
         bstd::error::ignored(e, DstIgnore::OracleWords);
         words
     }
 
-    let heap = blaze_own::testing::heap();
-    let alloc = heap.alloc();
     let machine = export_lto_machine(Isa { arch: blaze_emit::Arch::Arm64, os: Os::MacOs, lse: true });
     let producer = [0x5Au8; 32];
     let reads = [Read { fact: [0x11; 32], digest: [0x22; 32] }];
@@ -2852,7 +2866,7 @@ fn export_walk_blzlir02_survives_mid_walk_concurrent_gc_without_missing_built_li
         };
     }
 
-    let open_reached = |sim: &std::rc::Rc<core::cell::RefCell<Sim>>, boot: u64, nonce: u64| -> Result<Lent<SharedSim, StoreAlloc>, AString<'static>> {
+    let open_reached = |sim: &std::rc::Rc<core::cell::RefCell<Sim>>, boot: u64, nonce: u64| -> Result<Lent<SharedSim, StoreAlloc>, super::error::ErrorText> {
         let mut settings = StoreSettings::default();
         settings.durable = true;
         let mut cfg = config(
@@ -2865,18 +2879,18 @@ fn export_walk_blzlir02_survives_mid_walk_concurrent_gc_without_missing_built_li
         Ok(dst_try!(open(SharedSim(std::rc::Rc::clone(sim)), cfg, alloc), "open store"))
     };
 
-    let stub_for = |id: u32| -> AVec<'static, u8> {
-        let mut out = Vec::with_capacity_in(32, alloc);
+    let stub_for = |id: u32| -> crate::guarded::Scratch<'static, u8> {
+        let mut out = crate::guarded::Scratch::with_capacity(32);
         out.extend_from_slice(LIR_STUB_MAGIC);
         out.extend_from_slice(&id.to_le_bytes());
         out.extend_from_slice(b"export-walk-stub");
         out
     };
-    let lir_for = |id: u32| -> AVec<'static, u8> {
-        let mut out = Vec::with_capacity_in(64, alloc);
+    let lir_for = |id: u32| -> crate::guarded::Scratch<'static, u8> {
+        let mut out = crate::guarded::Scratch::with_capacity(64);
         out.extend_from_slice(b"BLZLIR02");
         out.extend_from_slice(&id.to_le_bytes());
-        out.extend((0..32u8).map(|k| k.wrapping_add(id as u8).wrapping_mul(13)));
+        out.extend_from_iter((0..32u8).map(|k| k.wrapping_add(id as u8).wrapping_mul(13)));
         out
     };
     let inst_key_for = |id: u32| -> CodeKey {
@@ -2892,7 +2906,7 @@ fn export_walk_blzlir02_survives_mid_walk_concurrent_gc_without_missing_built_li
         }
     };
 
-    let run_scenario = |seed: u64, plant_skip_lir_pinning: bool| -> Result<(), AString<'static>> {
+    let run_scenario = |seed: u64, plant_skip_lir_pinning: bool| -> Result<(), super::error::ErrorText> {
         let sim = std::rc::Rc::new(core::cell::RefCell::new(Sim::new(seed, Faults::default())));
         let boot = 1u64;
         let mut nonce = 1u64;
@@ -2948,7 +2962,7 @@ fn export_walk_blzlir02_survives_mid_walk_concurrent_gc_without_missing_built_li
         let mut flusher = ExportPutFlusher::new(2);
 
         // 1. Warm hits via `LirOnlyCodeStore::pointed` (`has_and_reach_code`).
-        let mut expected_lir_keys: AVec<'static, (u32, CasKey)> = Vec::new_in(alloc);
+        let mut expected_lir_keys = crate::guarded::Scratch::new();
         for id in warm_ids {
             let stub = stub_for(id);
             let expected_content = blaze_ladder::code_records::content_key(stub.as_slice());
@@ -2957,10 +2971,10 @@ fn export_walk_blzlir02_survives_mid_walk_concurrent_gc_without_missing_built_li
             let store = LirOnlyCodeStore::new(&mut codes, true, Some(ctx));
             let got = dst_try!(store.pointed(inst), "warm pointed");
             if got != Some(expected_content) {
-                return Err(bstd::mem::format_in!(alloc, "warm id {id}: expected hit {expected_content:?}, got {got:?}"));
+                return Err(super::error::ErrorText::format(format_args!("warm id {id}: expected hit {expected_content:?}, got {got:?}"), alloc));
             }
             let Some(lir_key) = store.resolved_lir_key() else {
-                return Err(bstd::mem::format_in!(alloc, "warm id {id}: missing resolved lir key"));
+                return Err(super::error::ErrorText::format(format_args!("warm id {id}: missing resolved lir key"), alloc));
             };
             expected_lir_keys.push((id, CasKey(ContentId(lir_key))));
         }
@@ -2986,7 +3000,7 @@ fn export_walk_blzlir02_survives_mid_walk_concurrent_gc_without_missing_built_li
                 dst_try!(store.put(CodeClass::Program, content, stub.as_slice()), "cold put");
                 dst_try!(store.point(CodeClass::Program, inst, content), "cold point");
                 let Some(lk) = store.resolved_lir_key() else {
-                    return Err(bstd::mem::format_in!(alloc, "cold id {id}: missing resolved lir key"));
+                    return Err(super::error::ErrorText::format(format_args!("cold id {id}: missing resolved lir key"), alloc));
                 };
                 lk
             };
@@ -3026,11 +3040,11 @@ fn export_walk_blzlir02_survives_mid_walk_concurrent_gc_without_missing_built_li
             let expected = lir_for(id);
             match dst_try!(lent_build.get(&lir_cas_key), "lto read BLZLIR02") {
                 Some(rec) if ReservedTag::Code.is(rec.tag) && rec.bytes == expected.as_slice() => {}
-                Some(_) => return Err(bstd::mem::format_in!(alloc, "id {id}: BLZLIR02 tag/bytes corrupt")),
+                Some(_) => return Err(super::error::ErrorText::format(format_args!("id {id}: BLZLIR02 tag/bytes corrupt"), alloc)),
                 None => {
-                    return Err(bstd::mem::format_in!(
+                    return Err(super::error::ErrorText::format(
+                        format_args!("id {id}: MissingBuiltLir — BLZLIR02 payload vanished across mid-walk concurrent GC"),
                         alloc,
-                        "id {id}: MissingBuiltLir — BLZLIR02 payload vanished across mid-walk concurrent GC"
                     ));
                 }
             }
@@ -3054,16 +3068,6 @@ fn export_walk_blzlir02_survives_mid_walk_concurrent_gc_without_missing_built_li
 
 #[test]
 fn x86_64_bzcode10_opt_cas_persists_positionless_and_rejects_position_slots() {
-    use blaze_cas::Key as CasKey;
-    use blaze_cas::plain::Settings as StoreSettings;
-    use blaze_core::FileName;
-    use blaze_core::sim::{Faults, Sim};
-    use blaze_export::seal_x86_64_record;
-    use blaze_ids::ContentId;
-    use blaze_keyed::kind::ReservedTag;
-
-    use crate::store::plain_place::{Facts, config, open};
-
     let frame = Frame::with_reserve(1 << 20, bstd::mem::Tag::Other).expect("frame");
     let erased = Erased::new(&frame);
     let bump = erased.bump();
@@ -3136,7 +3140,7 @@ fn x86_64_bzcode10_opt_cas_persists_positionless_and_rejects_position_slots() {
         heap.alloc(),
     );
     let lent = open(sim, cfg, heap.alloc()).expect("open sim store");
-    let mut dep_typed_toolchain: AVec<'static, CasKey> = Vec::new_in(heap.alloc());
+    let mut dep_typed_toolchain = with alloc = heap.alloc() { crate::guarded::Scratch::new() };
 
     let clean_key = CasKey(ContentId::of("test x64 opt cas clean", b"k1"));
     let saved = persist_public_toolchain_opt_record(

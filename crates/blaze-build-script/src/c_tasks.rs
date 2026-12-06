@@ -49,6 +49,7 @@
 use blaze_ids::{ContentId, Hasher};
 use blaze_own::{AString, AVec, Alloc, String, Vec};
 
+use crate::guarded::{Scratch, dedup_sorted};
 use crate::instr::SearchKind;
 use crate::outputs::OutputsRef;
 
@@ -380,8 +381,11 @@ const NOT_AN_OBJECT: &[&str] = &["-E", "-S", "-M", "-MM", "-?", "--version", "-d
 /// the `OUT_DIR` state `state`.
 pub fn read<'a, 'b>(request: u32, state: u32, text: &'b str, roots: &GuestRoots<'_>, alloc: Alloc<'a>) -> Result<Request<'a, 'b>, RequestError> {
     let refuse = |arg: usize, why: RequestWhy| RequestError { request, arg: arg as u32, why };
-    let mut argv: AVec<'a, &'b str> = Vec::new_in(alloc);
-    argv.extend(text.split('\0'));
+    let argv = with alloc = alloc {
+        let mut argv = Scratch::new();
+        argv.extend_from_iter(text.split('\0'));
+        argv
+    };
     let Some(program) = argv.first().copied().filter(|p| !p.is_empty()) else {
         return Err(refuse(0, RequestWhy::Empty));
     };
@@ -623,13 +627,12 @@ fn append<'a, 'b>(request: u32, argv: &[&'b str], roots: &GuestRoots<'_>, alloc:
     if roots.root_of(archive) != Some(GuestRoot::Out) {
         return Err(refuse(2, RequestWhy::OutputOutside));
     }
-    let mut members: AVec<'a, &'b str> = Vec::new_in(alloc);
     for (at, member) in argv.iter().enumerate().skip(3) {
         if roots.root_of(member) != Some(GuestRoot::Out) {
             return Err(refuse(at, RequestWhy::HostPath));
         }
-        members.push(*member);
     }
+    let members = Vec::from_slice_in(&argv[3..], alloc);
     Ok(Request::Archive(Append { request, archive, replace: replace && !append, members }))
 }
 
@@ -712,16 +715,19 @@ pub fn script_demand<'a, 'b>(outputs: &OutputsRef<'b>, alloc: Alloc<'a>) -> AVec
 /// them): the script's own, then a crate's `#[link]` declarations written the same way.
 pub fn link_demand<'a, 'l>(outputs: &OutputsRef<'_>, lines: &mut dyn Iterator<Item = &'l str>, alloc: Alloc<'a>) -> AVec<'a, AString<'a>> {
     let out = outputs.out_dir();
-    let mut dirs: AVec<'a, &str> = Vec::new_in(alloc);
-    for (kind, path) in outputs.link_search() {
-        if matches!(kind, SearchKind::Native | SearchKind::All | SearchKind::Unspecified) {
-            if path == out {
-                dirs.push("");
-            } else if let Some(rest) = path.strip_prefix(out).and_then(|r| r.strip_prefix('/')) {
-                dirs.push(rest.trim_end_matches('/'));
+    let dirs = with alloc = alloc {
+        let mut dirs = Scratch::new();
+        for (kind, path) in outputs.link_search() {
+            if matches!(kind, SearchKind::Native | SearchKind::All | SearchKind::Unspecified) {
+                if path == out {
+                    dirs.push("");
+                } else if let Some(rest) = path.strip_prefix(out).and_then(|r| r.strip_prefix('/')) {
+                    dirs.push(rest.trim_end_matches('/'));
+                }
             }
         }
-    }
+        dirs
+    };
     let mut demand: AVec<'a, AString<'a>> = Vec::new_in(alloc);
     for line in lines {
         let (head, name) = line.split_once('=').map_or((None, line), |(h, n)| (Some(h), n));
@@ -758,98 +764,100 @@ pub fn plan<'a, 'b>(outputs: &OutputsRef<'b>, roots: &GuestRoots<'_>, demand: &[
     let mut counts = Counts::default();
     // Every compile by its output: a well-formed one, or one refused (an error only if an
     // archive asks for its object: a flag check the script tried and dropped is no task).
-    let mut compiles: AVec<'a, (&'b str, Result<Option<Compile<'a, 'b>>, RequestError>)> = Vec::new_in(alloc);
-    let mut appends: AVec<'a, Append<'a, 'b>> = Vec::new_in(alloc);
-    let mut trees: AVec<'a, u32> = Vec::new_in(alloc);
-    for ((at, text), state) in outputs.c_requests().enumerate().zip(outputs.c_request_states()) {
-        if at >= MOST_REQUESTS {
-            return Err(PlanError::TooMany { requests: outputs.c_requests().count() });
-        }
-        counts.requests += 1;
-        match read(at as u32, state, text, roots, alloc) {
-            Ok(Request::Object(compile)) => compiles.push((compile.output, Ok(Some(compile)))),
-            Ok(Request::Archive(append)) => appends.push(append),
-            Ok(Request::Tree { request }) => {
-                counts.trees += 1;
-                trees.push(request);
+    with alloc = alloc {
+        let mut compiles = Scratch::new();
+        let mut appends = Scratch::new();
+        let mut trees: AVec<'a, u32> = Vec::new_in(alloc);
+        for ((at, text), state) in outputs.c_requests().enumerate().zip(outputs.c_request_states()) {
+            if at >= MOST_REQUESTS {
+                return Err(PlanError::TooMany { requests: outputs.c_requests().count() });
             }
-            Ok(Request::Probe { .. }) => counts.probes += 1,
-            Err(error) => match refused_output(text) {
-                Some(output) => compiles.push((output, Err(error))),
-                None => counts.probes += 1,
-            },
+            counts.requests += 1;
+            match read(at as u32, state, text, roots, alloc) {
+                Ok(Request::Object(compile)) => compiles.push((compile.output, Ok(Some(compile)))),
+                Ok(Request::Archive(append)) => appends.push(append),
+                Ok(Request::Tree { request }) => {
+                    counts.trees += 1;
+                    trees.push(request);
+                }
+                Ok(Request::Probe { .. }) => counts.probes += 1,
+                Err(error) => match refused_output(text) {
+                    Some(output) => compiles.push((output, Err(error))),
+                    None => counts.probes += 1,
+                },
+            }
         }
-    }
-    let out = outputs.out_dir();
-    let mut units: AVec<'a, Compile<'a, 'b>> = Vec::new_in(alloc);
-    let mut taken: AVec<'a, Option<u32>> = Vec::new_in(alloc);
-    taken.resize(compiles.len(), None);
-    let mut archives: AVec<'a, ArchivePlan<'a, 'b>> = Vec::new_in(alloc);
-    for wanted in demand {
-        // Every append to this archive, in order.
-        let mut members: AVec<'a, &'b str> = Vec::new_in(alloc);
-        let mut path = None;
+        let out = outputs.out_dir();
+        let mut units: AVec<'a, Compile<'a, 'b>> = Vec::new_in(alloc);
+        let mut taken = Scratch::new();
+        taken.resize(compiles.len(), None);
+        let mut archives: AVec<'a, ArchivePlan<'a, 'b>> = Vec::new_in(alloc);
+        for wanted in demand {
+            // Every append to this archive, in order.
+            let mut members = Scratch::new();
+            let mut path = None;
+            for append in appends.iter() {
+                let name = append.archive.get(out.len() + 1..).unwrap_or("");
+                if name != *wanted {
+                    continue;
+                }
+                path = Some((append.archive, name));
+                for member in append.members.iter().copied() {
+                    match members.iter().position(|m| *m == member) {
+                        Some(at) if append.replace => members[at] = member,
+                        _ => members.push(member),
+                    }
+                }
+            }
+            let Some((path, name)) = path else { continue };
+            let mut indices: AVec<'a, u32> = Vec::new_in(alloc);
+            for member in members.iter().copied() {
+                let mut writers = compiles.iter().enumerate().filter(|(_, (output, _))| *output == member);
+                let Some((at, _)) = writers.next() else {
+                    return Err(PlanError::MemberNotCompiled { archive: path, member });
+                };
+                if writers.next().is_some() {
+                    return Err(PlanError::TwoWriters { member });
+                }
+                let unit = match taken[at] {
+                    Some(unit) => unit,
+                    None => {
+                        let compile = match &mut compiles[at].1 {
+                            Err(error) => return Err(PlanError::Request { error: *error, text: request_text(outputs, error) }),
+                            Ok(compile) => compile.take().expect("c_tasks plan: a compile is taken once, `taken` says when"),
+                        };
+                        let unit = units.len() as u32;
+                        units.push(compile);
+                        taken[at] = Some(unit);
+                        unit
+                    }
+                };
+                indices.push(unit);
+            }
+            archives.push(ArchivePlan { path, name, members: indices });
+        }
+        let planned = units.len() as u32;
+        // The assumptions: compiles no `ar` request names, in spawn order.
+        let mut named = Scratch::new();
         for append in appends.iter() {
-            let name = append.archive.get(out.len() + 1..).unwrap_or("");
-            if name != *wanted {
+            named.extend_from_iter(append.members.iter().copied());
+        }
+        named.sort_unstable();
+        for (output, compile) in compiles.iter_mut() {
+            if named.binary_search(output).is_ok() {
                 continue;
             }
-            path = Some((append.archive, name));
-            for member in append.members.iter().copied() {
-                match members.iter().position(|m| *m == member) {
-                    Some(at) if append.replace => members[at] = member,
-                    _ => members.push(member),
-                }
+            match compile {
+                Err(error) => return Err(PlanError::Request { error: *error, text: request_text(outputs, error) }),
+                Ok(compile) => units.push(compile.take().expect("c_tasks plan: an unnamed compile is no member, so none took it")),
             }
         }
-        let Some((path, name)) = path else { continue };
-        let mut indices: AVec<'a, u32> = Vec::new_in(alloc);
-        for member in members.iter().copied() {
-            let mut writers = compiles.iter().enumerate().filter(|(_, (output, _))| *output == member);
-            let Some((at, _)) = writers.next() else {
-                return Err(PlanError::MemberNotCompiled { archive: path, member });
-            };
-            if writers.next().is_some() {
-                return Err(PlanError::TwoWriters { member });
-            }
-            let unit = match taken[at] {
-                Some(unit) => unit,
-                None => {
-                    let compile = match &mut compiles[at].1 {
-                        Err(error) => return Err(PlanError::Request { error: *error, text: request_text(outputs, error) }),
-                        Ok(compile) => compile.take().expect("c_tasks plan: a compile is taken once, `taken` says when"),
-                    };
-                    let unit = units.len() as u32;
-                    units.push(compile);
-                    taken[at] = Some(unit);
-                    unit
-                }
-            };
-            indices.push(unit);
-        }
-        archives.push(ArchivePlan { path, name, members: indices });
+        counts.objects = planned;
+        counts.archives = archives.len() as u32;
+        counts.assumed = units.len() as u32 - planned;
+        counts.unused = (compiles.len() - units.len()) as u32;
+        Ok(Plan { units, planned, archives, trees, counts })
     }
-    let planned = units.len() as u32;
-    // The assumptions: compiles no `ar` request names, in spawn order.
-    let mut named: AVec<'a, &'b str> = Vec::new_in(alloc);
-    for append in appends.iter() {
-        named.extend(append.members.iter().copied());
-    }
-    named.sort_unstable();
-    for (output, compile) in compiles.iter_mut() {
-        if named.binary_search(output).is_ok() {
-            continue;
-        }
-        match compile {
-            Err(error) => return Err(PlanError::Request { error: *error, text: request_text(outputs, error) }),
-            Ok(compile) => units.push(compile.take().expect("c_tasks plan: an unnamed compile is no member, so none took it")),
-        }
-    }
-    counts.objects = planned;
-    counts.archives = archives.len() as u32;
-    counts.assumed = units.len() as u32 - planned;
-    counts.unused = (compiles.len() - units.len()) as u32;
-    Ok(Plan { units, planned, archives, trees, counts })
 }
 
 /// The `-o` of a refused compile's text, if it has one: an archive may still ask for it.
@@ -931,7 +939,7 @@ pub fn path_set_key(pre: ContentId, slot: u32) -> ContentId {
 pub const PATH_SET_MAGIC: &[u8; 5] = b"BCPS1";
 
 /// Encodes a path set: `reads` and `listed` sorted and without repeats.
-pub fn encode_path_set(reads: &[&str], listed: &[&str], out: &mut AVec<'_, u8>) {
+fn encode_path_set(reads: &[&str], listed: &[&str], out: &mut blaze_own::cap::Vec<u8>) using alloc: Alloc<'_> {
     out.clear();
     out.extend_from_slice(PATH_SET_MAGIC);
     out.extend_from_slice(&(reads.len() as u32).to_le_bytes());
@@ -1107,7 +1115,7 @@ pub const AR_MAGIC: &[u8; 8] = b"!<arch>\n";
 /// member's data starts at a multiple of 8 from the archive's start, as Apple's `libtool`
 /// lays it; date, uid and gid 0, mode `644`; no symbol index (blaze-native indexes the
 /// members' own symbol tables and skips one). Equal members give equal bytes.
-pub fn write_archive(members: &[(&str, &[u8])], out: &mut AVec<'_, u8>) {
+pub fn write_archive(members: &[(&str, &[u8])], out: &mut blaze_own::cap::Vec<u8>) using alloc: Alloc<'_> {
     out.clear();
     out.extend_from_slice(AR_MAGIC);
     for (name, bytes) in members {
@@ -1319,46 +1327,53 @@ pub fn admit<'a, 'b>(
     store: &mut dyn CStore,
     alloc: Alloc<'a>,
 ) -> Result<(), TaskError<'a, 'b>> {
-    let mut files: AVec<'_, &str> = Vec::new_in(alloc);
-    let mut folders: AVec<'_, &str> = Vec::new_in(alloc);
-    folders.extend(unit.searched.iter().copied());
-    folders.push(parent(unit.source));
-    for read in reads {
-        let path = read.as_str();
-        if roots.root_of(path).is_none() {
-            return Err(TaskError::ReadOutside { package, source: unit.source, path: String::from_str_in(path, alloc) });
+    with alloc = alloc {
+        let mut files = Scratch::new();
+        let mut folders = Scratch::new();
+        for path in unit.searched.iter().copied().chain(core::iter::once(parent(unit.source))) {
+            if roots.root_of(path).is_some_and(|r| r != GuestRoot::Sysroot) {
+                folders.push(path);
+            }
         }
-        // The guest sysroot is in the toolchain's identity: its files are not listed one by one.
-        if path == unit.source || roots.root_of(path) == Some(GuestRoot::Sysroot) {
-            continue;
+        for read in reads {
+            let path = read.as_str();
+            if roots.root_of(path).is_none() {
+                return Err(TaskError::ReadOutside { package, source: unit.source, path: String::from_str_in(path, alloc) });
+            }
+            // The guest sysroot is in the toolchain's identity: its files are not listed one by one.
+            if path == unit.source || roots.root_of(path) == Some(GuestRoot::Sysroot) {
+                continue;
+            }
+            files.push(path);
+            let folder = parent(path);
+            if roots.root_of(folder).is_some_and(|r| r != GuestRoot::Sysroot) {
+                folders.push(folder);
+            }
         }
-        files.push(path);
-        folders.push(parent(path));
-    }
-    files.sort_unstable();
-    files.dedup();
-    folders.retain(|f| roots.root_of(f).is_some_and(|r| r != GuestRoot::Sysroot));
-    folders.sort_unstable();
-    folders.dedup();
-    let mut bytes = Vec::new_in(alloc);
-    encode_path_set(&files, &folders, &mut bytes);
-    let mut held = Vec::new_in(alloc);
-    let mut slot = free_slot;
-    for at in 0..free_slot {
-        if store.get(path_set_key(pre, at), &mut held).map_err(|_| TaskError::Store { package, what: "a path set" })? && held.as_slice() == bytes.as_slice() {
-            slot = at;
-            break;
+        files.sort_unstable();
+        dedup_sorted(&mut files);
+        folders.sort_unstable();
+        dedup_sorted(&mut folders);
+        let mut bytes = Scratch::new();
+        encode_path_set(&files, &folders, &mut bytes);
+        let mut held = Vec::new_in(alloc);
+        let mut slot = free_slot;
+        for at in 0..free_slot {
+            if store.get(path_set_key(pre, at), &mut held).map_err(|_| TaskError::Store { package, what: "a path set" })? && held.as_slice() == bytes.as_slice() {
+                slot = at;
+                break;
+            }
         }
+        if slot >= PATH_SETS {
+            return Err(TaskError::PathSets { package, source: unit.source });
+        }
+        if slot == free_slot {
+            store.put(path_set_key(pre, slot), &bytes).map_err(|_| TaskError::Store { package, what: "a path set" })?;
+        }
+        let Some(set) = PathSet::open(&bytes) else { return Err(TaskError::Damaged { package, key: path_set_key(pre, slot) }) };
+        let key = object_key(pre, &set, today).map_err(|error| TaskError::Fact { package, path: unit.source, error })?;
+        store.put(key, &encode_file_record(object)).map_err(|_| TaskError::Store { package, what: "an object" })
     }
-    if slot >= PATH_SETS {
-        return Err(TaskError::PathSets { package, source: unit.source });
-    }
-    if slot == free_slot {
-        store.put(path_set_key(pre, slot), &bytes).map_err(|_| TaskError::Store { package, what: "a path set" })?;
-    }
-    let Some(set) = PathSet::open(&bytes) else { return Err(TaskError::Damaged { package, key: path_set_key(pre, slot) }) };
-    let key = object_key(pre, &set, today).map_err(|error| TaskError::Fact { package, path: unit.source, error })?;
-    store.put(key, &encode_file_record(object)).map_err(|_| TaskError::Store { package, what: "an object" })
 }
 
 fn parent(path: &str) -> &str {
@@ -1384,35 +1399,37 @@ pub fn archive<'a, 'b>(
     store: &mut dyn CStore,
     alloc: Alloc<'_>,
 ) -> Result<(Made<'b>, bool), TaskError<'a, 'b>> {
-    let mut members: AVec<'_, (&str, FileRef)> = Vec::with_capacity_in(plan.members.len(), alloc);
-    for unit in plan.members.iter() {
-        let unit = *unit as usize;
-        members.push((file_name(units[unit].output), objects[unit]));
-    }
-    let key = archive_key(plan.name, &members);
-    let mut held = Vec::new_in(alloc);
-    if store.get(key, &mut held).map_err(|_| TaskError::Store { package, what: "an archive" })? {
-        match decode_verified_file_record(&held, area) {
-            VerifiedRecord::Present(file) => return Ok((Made { name: plan.name, file: file.file() }, false)),
-            VerifiedRecord::Evicted => {}
-            VerifiedRecord::Damaged => return Err(TaskError::Damaged { package, key }),
+    with alloc = alloc {
+        let mut members = Scratch::with_capacity(plan.members.len());
+        for unit in plan.members.iter() {
+            let unit = *unit as usize;
+            members.push((file_name(units[unit].output), objects[unit]));
         }
+        let key = archive_key(plan.name, &members);
+        let mut held = Vec::new_in(alloc);
+        if store.get(key, &mut held).map_err(|_| TaskError::Store { package, what: "an archive" })? {
+            match decode_verified_file_record(&held, area) {
+                VerifiedRecord::Present(file) => return Ok((Made { name: plan.name, file: file.file() }, false)),
+                VerifiedRecord::Evicted => {}
+                VerifiedRecord::Damaged => return Err(TaskError::Damaged { package, key }),
+            }
+        }
+        let mut bodies = Scratch::with_capacity(members.len());
+        for (_, file) in members.iter() {
+            let mut body = Vec::new_in(alloc);
+            area.read(*file, &mut body).map_err(|_| TaskError::Store { package, what: "an object's bytes" })?;
+            bodies.push(body);
+        }
+        let mut named = Scratch::with_capacity(members.len());
+        for (at, &(name, _)) in members.iter().enumerate() {
+            named.push((name, bodies[at].as_slice()));
+        }
+        let mut bytes = Scratch::new();
+        write_archive(&named, &mut bytes);
+        let file = area.put(&bytes).map_err(|_| TaskError::Store { package, what: "an archive's bytes" })?;
+        store.put(key, &encode_file_record(file)).map_err(|_| TaskError::Store { package, what: "an archive" })?;
+        Ok((Made { name: plan.name, file }, true))
     }
-    let mut bodies: AVec<'_, AVec<'_, u8>> = Vec::with_capacity_in(members.len(), alloc);
-    for (_, file) in members.iter() {
-        let mut body = Vec::new_in(alloc);
-        area.read(*file, &mut body).map_err(|_| TaskError::Store { package, what: "an object's bytes" })?;
-        bodies.push(body);
-    }
-    let mut named: AVec<'_, (&str, &[u8])> = Vec::with_capacity_in(members.len(), alloc);
-    for (at, &(name, _)) in members.iter().enumerate() {
-        named.push((name, bodies[at].as_slice()));
-    }
-    let mut bytes = Vec::new_in(alloc);
-    write_archive(&named, &mut bytes);
-    let file = area.put(&bytes).map_err(|_| TaskError::Store { package, what: "an archive's bytes" })?;
-    store.put(key, &encode_file_record(file)).map_err(|_| TaskError::Store { package, what: "an archive" })?;
-    Ok((Made { name: plan.name, file }, true))
 }
 
 fn file_name(path: &str) -> &str {
@@ -1551,37 +1568,39 @@ pub fn run_crate<'a, 'b, C: CCompiler>(
 ) -> Result<CrateRun<'a, 'b>, TaskError<'a, 'b>> {
     debug_assert!(toolchain.kind == C::KIND, "the toolchain's kind is the compiler's");
     let plan = plan(outputs, roots, demand, alloc).map_err(|why| TaskError::Plan { package, why })?;
-    let mut objects: AVec<'a, FileRef> = Vec::with_capacity_in(plan.units.len(), alloc);
-    let mut objects_ran = 0;
-    for (at, unit) in plan.units.iter().enumerate() {
-        let assumed = at as u32 >= plan.planned;
-        let today = todays.of(unit.state);
-        let file = match look(package, unit, toolchain, today, area, store, alloc)? {
-            Looked::Hit(file) => file.file(),
-            Looked::Miss { pre, free_slot } => {
-                objects_ran += 1;
-                match compiler.compile(unit, alloc) {
-                    Ok(Compiled::Made { object, reads }) => {
-                        admit(package, unit, pre, free_slot, object, &reads, roots, today, store, alloc)?;
-                        object
+    with alloc = alloc {
+        let mut objects = Scratch::with_capacity(plan.units.len());
+        let mut objects_ran = 0;
+        for (at, unit) in plan.units.iter().enumerate() {
+            let assumed = at as u32 >= plan.planned;
+            let today = todays.of(unit.state);
+            let file = match look(package, unit, toolchain, today, area, store, alloc)? {
+                Looked::Hit(file) => file.file(),
+                Looked::Miss { pre, free_slot } => {
+                    objects_ran += 1;
+                    match compiler.compile(unit, alloc) {
+                        Ok(Compiled::Made { object, reads }) => {
+                            admit(package, unit, pre, free_slot, object, &reads, roots, today, store, alloc)?;
+                            object
+                        }
+                        Ok(Compiled::Failed { status, first_lines }) if assumed => return Err(TaskError::Assumed { package, source: unit.source, status, first_lines }),
+                        Ok(Compiled::Failed { status, first_lines }) => return Err(TaskError::Compile { package, source: unit.source, status, first_lines }),
+                        Err(refused) => return Err(TaskError::Refused { package, source: unit.source, words: refused.words }),
                     }
-                    Ok(Compiled::Failed { status, first_lines }) if assumed => return Err(TaskError::Assumed { package, source: unit.source, status, first_lines }),
-                    Ok(Compiled::Failed { status, first_lines }) => return Err(TaskError::Compile { package, source: unit.source, status, first_lines }),
-                    Err(refused) => return Err(TaskError::Refused { package, source: unit.source, words: refused.words }),
                 }
-            }
-        };
-        objects.push(file);
+            };
+            objects.push(file);
+        }
+        let planned = plan.planned as usize;
+        let mut made = Vec::with_capacity_in(plan.archives.len(), alloc);
+        let mut archives_ran = 0;
+        for archive_plan in plan.archives.iter() {
+            let (one, ran) = archive(package, archive_plan, &plan.units[..planned], &objects[..planned], area, store, alloc)?;
+            archives_ran += ran as u32;
+            made.push(one);
+        }
+        Ok(CrateRun { made, counts: plan.counts, objects_ran, archives_ran })
     }
-    let planned = plan.planned as usize;
-    let mut made = Vec::with_capacity_in(plan.archives.len(), alloc);
-    let mut archives_ran = 0;
-    for archive_plan in plan.archives.iter() {
-        let (one, ran) = archive(package, archive_plan, &plan.units[..planned], &objects[..planned], area, store, alloc)?;
-        archives_ran += ran as u32;
-        made.push(one);
-    }
-    Ok(CrateRun { made, counts: plan.counts, objects_ran, archives_ran })
 }
 
 /// The script's outputs as the link reads them after its tasks ran: the record's own, its

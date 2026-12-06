@@ -31,6 +31,21 @@ use blaze_build_script::{
 };
 use blaze_ids::ContentId;
 use blaze_own::Alloc;
+use blaze_core::wait::Deadline;
+use blaze_own::cap::Vec as CapVec;
+use blaze_roots::{Digest, Mount, Root, RootId, RootKind, Roots};
+use bstd::{
+    mem::TASK_FRAME,
+    procs::{
+        Exit,
+        hermetic::{
+            Budget, Capture, ClockSpec, Hermetic, HermeticCapOpts, HermeticOpts, HermeticSpec,
+            HermeticStreams, Level, Program, ReportSpec,
+        },
+    },
+};
+
+use crate::guarded::guard;
 
 use crate::{
     module::sha256_hex,
@@ -516,20 +531,20 @@ fn run_native_build_script(
     env_vars: &[(&str, &str)],
     deadline_dur: Duration,
 ) -> Result<NativeScriptOutput, String> {
-    use blaze_core::wait::Deadline;
-    use blaze_own::{AVec, Vec as OVec};
-    use blaze_roots::{Digest, Mount, Root, RootId, RootKind, Roots};
-    use bstd::{
-        mem::TASK_FRAME,
-        procs::{
-            Exit,
-            hermetic::{
-                Budget, Capture, ClockSpec, Hermetic, HermeticCapOpts, HermeticOpts, HermeticSpec,
-                HermeticStreams, Level, Program, ReportSpec,
-            },
-        },
-    };
+    with alloc = Alloc::global() {
+        run_native_build_script_in(fs_root, binary, manifest_dir, out_dir, extra_read_dirs, env_vars, deadline_dur)
+    }
+}
 
+fn run_native_build_script_in(
+    fs_root: &bstd::fs::Dir<bstd::fs::ReadWrite>,
+    binary: &Path,
+    manifest_dir: &Path,
+    out_dir: &Path,
+    extra_read_dirs: &[&Path],
+    env_vars: &[(&str, &str)],
+    deadline_dur: Duration,
+) -> Result<NativeScriptOutput, String> using alloc: Alloc<'_> {
     fs::create_dir_all(out_dir).map_err(|e| format!("{}: {e}", out_dir.display()))?;
     let canon_bin = fs::canonicalize(binary).map_err(|e| format!("{}: {e}", binary.display()))?;
     let canon_manifest = fs::canonicalize(manifest_dir).map_err(|e| format!("{}: {e}", manifest_dir.display()))?;
@@ -618,30 +633,28 @@ fn run_native_build_script(
     let cx = world
         .cx(deadline_dur.saturating_add(Duration::from_secs(60)), TASK_FRAME)
         .map_err(|_| "hermetic world stopped".to_owned())?;
-    let alloc = Alloc::global();
-
     let tree = RootKind::Tree { tree: bin_digest };
-    let mut roots: AVec<'_, Root<'_>> = OVec::new_in(alloc);
-    let mut spellings: Vec<&str> = Vec::new();
-    roots.push(Root { name: "manifest_dir", kind: tree });
-    spellings.push(manifest_str);
+    let mut roots = guard(CapVec::new(), alloc);
+    let mut spellings = guard(CapVec::new(), alloc);
+    roots.0.push(Root { name: "manifest_dir", kind: tree });
+    spellings.0.push(manifest_str);
     for extra in &canon_extra {
-        if !spellings.contains(&extra.as_str()) && extra.as_str() != out_str {
-            roots.push(Root { name: "extra_read", kind: tree });
-            spellings.push(extra.as_str());
+        if !spellings.0.contains(&extra.as_str()) && extra.as_str() != out_str {
+            roots.0.push(Root { name: "extra_read", kind: tree });
+            spellings.0.push(extra.as_str());
         }
     }
     let roots_err = |e: blaze_roots::RootsError| format!("hermetic roots error: {e:?}");
-    let output_id = RootId::from_index(roots.len()).map_err(roots_err)?;
-    roots.push(Root { name: "OUT_DIR", kind: RootKind::Output });
-    spellings.push(out_str);
+    let output_id = RootId::from_index(roots.0.len()).map_err(roots_err)?;
+    let mut mounts = guard(CapVec::new(), alloc);
+    roots.0.push(Root { name: "OUT_DIR", kind: RootKind::Output });
+    spellings.0.push(out_str);
 
-    let mut mounts: AVec<'_, Mount<'_>> = OVec::new_in(alloc);
-    for (idx, spelling) in spellings.iter().enumerate() {
+    for (idx, spelling) in spellings.0.iter().enumerate() {
         let id = RootId::from_index(idx).map_err(roots_err)?;
-        mounts.push(Mount { spelling: spelling.as_bytes(), root: id });
+        mounts.0.push(Mount { spelling: spelling.as_bytes(), root: id });
     }
-    let roots = Roots::new(&roots).map_err(roots_err)?;
+    let roots = Roots::new(&roots.0).map_err(roots_err)?;
 
     let clock_spec = match dedup_env.iter().find(|(name, _)| *name == "SOURCE_DATE_EPOCH") {
         Some((_, value)) => value
@@ -655,7 +668,7 @@ fn run_native_build_script(
         args: &[],
         env: &dedup_env,
         roots,
-        mounts: &mounts,
+        mounts: &mounts.0,
         cwd: manifest_str,
         helpers: &helper_refs,
         helper_folders: &[],
@@ -1696,7 +1709,7 @@ fi
             Env,
             toolchain::{CInputs, Shelf},
         };
-        use blaze_own::{AString, AVec, String as OwnString, Vec as OwnVec};
+        use blaze_own::{String as OwnString, Vec as OwnVec};
 
         use crate::native_script::{NativeScript, run_script};
 
@@ -1741,7 +1754,7 @@ esac
         let program = canon(&script_bin);
 
         let alloc = blaze_own::testing::heap().alloc();
-        let mut vars: AVec<'_, (AString<'_>, AString<'_>)> = OwnVec::new_in(alloc);
+        let mut vars = OwnVec::new_in(alloc);
         for (k, v) in [
             ("CARGO_CFG_TARGET_ARCH", "aarch64"),
             ("CARGO_CFG_TARGET_OS", "macos"),

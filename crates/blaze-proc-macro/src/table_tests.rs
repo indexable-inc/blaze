@@ -29,9 +29,10 @@ fn key(k: u32) -> ContentId {
 
 /// `bytes` as a pending row holds them: one block of their length in the test's heap.
 fn held(bytes: Vec<u8>) -> super::Bytes {
-    let mut out = super::Bytes::with_capacity_in(bytes.len(), blaze_own::testing::heap().shared());
-    out.extend_from_slice(&bytes);
-    out
+    let shared = blaze_own::testing::heap().shared();
+    with alloc = shared.local() {
+        crate::guarded::shared_guard(blaze_own::cap::Vec::from_slice(&bytes), shared)
+    }
 }
 
 /// The crate's results opened as a command opens them, its rows in the test's heap.

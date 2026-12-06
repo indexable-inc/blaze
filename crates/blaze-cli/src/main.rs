@@ -40,6 +40,7 @@ mod fix;
 mod front_load;
 mod gc;
 mod grant_spec;
+mod guarded;
 mod home;
 mod jit_exec;
 mod job_texts;

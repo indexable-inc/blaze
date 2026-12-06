@@ -67,6 +67,7 @@ use bstd::fs::{Dir, ReadWrite};
 use bstd::mem::Frame;
 
 use crate::CliError;
+use crate::engine_script_reads::{self as reads, NoCell, READS_CAP, Subject};
 use crate::fetch::FetchEnv;
 use crate::store::Store;
 use crate::work::Record;
@@ -179,9 +180,11 @@ pub(crate) fn subject(graph: &UnitGraph<'_>, script: UnitId, side: Side, alloc: 
         return None;
     }
     let serves = &graph.units[script_unit::served(graph, script)?.index()];
-    let mut features: AVec<'_, &str> = AVec::with_capacity_in(serves.features.len(), alloc.clone());
-    features.extend(serves.features.iter().map(|f| f.as_str()));
-    Some(blaze_world::script_subject(serves.name.as_str(), serves.version.as_str(), side, &features, alloc))
+    with alloc = alloc {
+        let mut features = crate::guarded::Scratch::with_capacity(serves.features.len());
+        features.extend_from_iter(serves.features.iter().map(|f| f.as_str()));
+        Some(blaze_world::script_subject(serves.name.as_str(), serves.version.as_str(), side, features.as_slice(), alloc))
+    }
 }
 
 /// The `Script` name of the run of build-script unit `script` for `side`.
@@ -2421,30 +2424,30 @@ fn run(cx: &Cx, job: &ScriptJob<'_>, scratch: &Frame, checkout: &mut crate::engi
 /// Rebases a package-relative sandbox read subject (`file:`, `stat:`, `dir:`, `git:`) under
 /// `prefix` (checkout-relative external package dir) so `collect_reads` tracks the real checkout
 /// leaf path.
-fn rebase_read_subject<'a>(prefix: &str, subject: &str, alloc: Alloc<'a>) -> Option<blaze_own::AString<'a>> {
-    let mut out = blaze_own::AString::new_in(alloc);
+fn rebase_read_subject<'a>(prefix: &str, subject: &str) -> Option<crate::guarded::Guarded<'a, blaze_own::cap::String>> using alloc: Alloc<'a> {
+    let mut out = crate::guarded::guard(blaze_own::cap::String::new(), alloc);
     if let Some((tag, rel)) = subject.split_once(':') {
         match tag {
             "file" | "stat" | "dir" => {
-                out.push_str(tag);
-                out.push(':');
-                out.push_str(prefix);
+                out.0.push_str(tag);
+                out.0.push(':');
+                out.0.push_str(prefix);
                 if !rel.is_empty() {
-                    out.push('/');
-                    out.push_str(rel);
+                    out.0.push('/');
+                    out.0.push_str(rel);
                 }
                 return Some(out);
             }
             "git" => {
                 if let Some((folder, rest)) = rel.split_once('\n') {
-                    out.push_str("git:");
-                    out.push_str(prefix);
+                    out.0.push_str("git:");
+                    out.0.push_str(prefix);
                     if !folder.is_empty() {
-                        out.push('/');
-                        out.push_str(folder);
+                        out.0.push('/');
+                        out.0.push_str(folder);
                     }
-                    out.push('\n');
-                    out.push_str(rest);
+                    out.0.push('\n');
+                    out.0.push_str(rest);
                     return Some(out);
                 }
             }
@@ -2490,8 +2493,6 @@ pub(crate) fn admit_reads_with_probes<'a>(
     cells: &mut crate::engine_script_reads::ReadList,
     alloc: Alloc<'a>,
 ) -> Result<(), AdmitError<'a>> {
-    use crate::engine_script_reads::{self as reads, NoCell, READS_CAP, Subject};
-
     let result_alloc = *cells.allocator();
     if let Some(extra) = observed.get(READS_CAP) {
         let subject = extra.subject.strip_prefix("read-limit:").unwrap_or(&extra.subject);
@@ -2560,14 +2561,18 @@ pub(crate) fn admit_reads_with_probes<'a>(
     });
     match checkout_prefix {
         Some("") => reads::collect_reads(tree_reads, plant, status, cells).map_err(AdmitError::Unkept),
-        Some(prefix) => {
-            let mut rebased: AVec<'_, (blaze_own::AString<'_>, Option<ContentId>)> = AVec::new_in(alloc);
+        Some(prefix) => with alloc = alloc {
+            let mut rebased = crate::guarded::Scratch::new();
             for (subject, digest) in tree_reads {
-                let text = rebase_read_subject(prefix, subject, alloc).unwrap_or_else(|| blaze_own::AString::from_str_in(subject, alloc));
+                let text = rebase_read_subject(prefix, subject).unwrap_or_else(|| {
+                    with alloc = alloc {
+                        crate::guarded::guard(blaze_own::cap::String::from_str(subject), alloc)
+                    }
+                });
                 rebased.push((text, digest));
             }
-            reads::collect_reads(rebased.iter().map(|(s, d)| (s.as_str(), *d)), plant, status, cells).map_err(AdmitError::Unkept)
-        }
+            reads::collect_reads(rebased.iter().map(|(s, d)| (s.0.as_str(), *d)), plant, status, cells).map_err(AdmitError::Unkept)
+        },
         None => reads::pinned_reads(tree_reads, result_alloc).map_err(AdmitError::Unkept),
     }
 }

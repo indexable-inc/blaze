@@ -18,7 +18,7 @@ use blaze_ids::ContentId;
 use blaze_own::testing::Counting;
 use blaze_own::{Alloc, Erased, SharedAlloc};
 
-use super::{Bytes, answer_len, list_pieces, open, produced_of, row_bytes};
+use super::{answer_len, list_pieces, open, produced_of, row_bytes};
 use crate::record::{DirStore, native_world};
 
 const EDITION: Edition = Edition::E2024;
@@ -65,7 +65,10 @@ fn table_once_a_row_is_two_blocks_of_their_own_length() {
 
     // Control: a block made in the counter is counted, and freed.
     let before = counting.inner().allocations();
-    drop(Bytes::with_capacity_in(1, counting.shared()));
+    let shared = counting.shared();
+    with alloc = shared.local() {
+        drop(crate::guarded::shared_guard(blaze_own::cap::Vec::<u8>::with_capacity(1), shared));
+    }
     assert_eq!(counting.inner().allocations(), before + 1, "control: the counter does not count");
 
     let (before, live_before, bytes_before) = (counting.inner().allocations(), counting.inner().live(), counting.inner().live_bytes());
@@ -84,9 +87,9 @@ fn table_once_a_row_is_two_blocks_of_their_own_length() {
     let pending = results.pending(&store).unwrap_or_else(|error| panic!("pending: {error}"));
     let row = pending.rows.iter().find(|row| row.key == base).expect("the row is pending");
     let whole = row_bytes(&produced).expect("keepable");
-    let (list, answer) = whole.split_at(row.list.len());
-    assert!(list == row.list.as_slice() && answer == row.answer.as_slice(), "the row's bytes are not row_bytes'");
-    let back = produced_of(row.list.as_slice(), row.answer.as_slice(), EDITION, alloc).expect("the row decodes");
+    let (list, answer) = whole.split_at(row.list.0.len());
+    assert!(list == row.list.0.as_slice() && answer == row.answer.0.as_slice(), "the row's bytes are not row_bytes'");
+    let back = produced_of(row.list.0.as_slice(), row.answer.0.as_slice(), EDITION, alloc).expect("the row decodes");
     assert_eq!(row_bytes(&back).expect("keepable"), whole, "the row decoded and encoded again is other bytes");
     drop(pending);
     let _ = std::fs::remove_dir_all(&dir);

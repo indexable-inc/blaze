@@ -1607,19 +1607,21 @@ pub fn git_answer(tree: &Tree, folder: &str, words: &[&str], alloc: Alloc<'_>) -
 /// The nearest marker consumed by git.rs `find`, relative to the granted tree.
 /// A .git directory without a readable HEAD does not bind the question.
 pub fn status_scope<'f>(tree: &Tree, mut folder: &'f str, alloc: Alloc<'_>) -> &'f str {
-    let mut marker = blaze_own::String::new_in(alloc);
-    while !folder.is_empty() {
-        marker.clear();
-        marker.push_str(folder);
-        marker.push_str("/.git");
-        if !matches!(tree.file_bytes(&marker), Ok(None)) {
-            break;
+    let mut marker = crate::guarded::guard(blaze_own::cap::String::new(), alloc);
+    with alloc = alloc {
+        while !folder.is_empty() {
+            marker.0.clear();
+            marker.0.push_str(folder);
+            marker.0.push_str("/.git");
+            if !matches!(tree.file_bytes(&marker.0), Ok(None)) {
+                break;
+            }
+            marker.0.push_str("/HEAD");
+            if !matches!(tree.file_bytes(&marker.0), Ok(None)) {
+                break;
+            }
+            folder = folder.rsplit_once('/').map_or("", |(parent, _)| parent);
         }
-        marker.push_str("/HEAD");
-        if !matches!(tree.file_bytes(&marker), Ok(None)) {
-            break;
-        }
-        folder = folder.rsplit_once('/').map_or("", |(parent, _)| parent);
     }
     folder
 }
@@ -1658,7 +1660,7 @@ pub(crate) struct GitView<'s> {
     tree: &'s Tree,
     reads: Option<&'s mut Vec<Read>>,
     /// Folders (relative to the root) proven real by `lstat`; sorted by bytes.
-    real_folders: blaze_own::AVec<'s, blaze_own::AString<'s>>,
+    real_folders: crate::guarded::Guarded<'s, blaze_own::cap::Vec<crate::guarded::Guarded<'s, blaze_own::cap::String>>>,
     fault: Option<git::Refused>,
     counts: GitCounts,
 }
@@ -1686,7 +1688,13 @@ impl<'s> GitView<'s> {
     }
 
     fn for_fact(tree: &'s Tree, alloc: Alloc<'s>) -> Self {
-        GitView { tree, reads: None, real_folders: blaze_own::Vec::new_in(alloc), fault: None, counts: GitCounts::default() }
+        GitView {
+            tree,
+            reads: None,
+            real_folders: crate::guarded::guard(blaze_own::cap::Vec::new(), alloc),
+            fault: None,
+            counts: GitCounts::default(),
+        }
     }
 
     /// A read of `rel` counted when it is an ignore file.
@@ -1713,7 +1721,7 @@ impl<'s> GitView<'s> {
         }
         for (end, _) in rel.match_indices('/') {
             let folder = &rel[..end];
-            let Err(at) = self.real_folders.binary_search_by(|known| known.as_bytes().cmp(folder.as_bytes())) else { continue };
+            let Err(at) = self.real_folders.0.binary_search_by(|known| known.0.as_bytes().cmp(folder.as_bytes())) else { continue };
             match std::fs::symlink_metadata(root.join(folder)) {
                 Ok(meta) if meta.is_dir() => {}
                 Ok(meta) if meta.file_type().is_symlink() => return Reach::ThroughLink,
@@ -1724,8 +1732,11 @@ impl<'s> GitView<'s> {
                     return Reach::Absent;
                 }
             }
-            let alloc = *self.real_folders.allocator();
-            self.real_folders.insert_shift(at, blaze_own::String::from_str_in(folder, alloc));
+            let alloc = self.real_folders.1;
+            with alloc = alloc {
+                let known = crate::guarded::guard(blaze_own::cap::String::from_str(folder), alloc);
+                self.real_folders.0.insert_shift(at, known);
+            }
         }
         Reach::At(root.join(rel))
     }

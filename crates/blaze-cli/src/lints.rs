@@ -38,6 +38,7 @@ use blaze_drive::{Kind, Locate, Name, Part, Why};
 use blaze_ids::{ContentId, Hasher};
 use blaze_lint::{Findings, Geometry, Level, OwnHeads, OwnUnit, RootMarks, Rule, RuleSet, Scope, Span, Step, TestBits, UnitPlan, Units, Variants, VariantsView, is_fmt_impl_path, statics_of_path};
 use blaze_own::{AVec, Alloc, Vec};
+use crate::guarded::{Scratch, dedup_sorted};
 use std::alloc::Global;
 
 use crate::work::Record;
@@ -536,12 +537,15 @@ pub(crate) fn parts_with_battery_bound<K: UnitKey, A: core::alloc::Allocator + C
     let runs_battery = marked.runs(Rule::PreferBstdBattery);
     let none = RuleSet::only(&[]);
     let count = units.list.len();
-    let mut scopes: AVec<'_, Scope> = AVec::with_capacity_in(count, alloc);
     let mut root_scope = file_scope_in(marks, path, text);
     if runs_battery && base_battery_bound != 0 && root_scope.test == TestBits::NONE {
         root_scope = root_scope.with_battery_bound(root_scope.battery_bound | base_battery_bound);
     }
-    scopes.resize(count, root_scope);
+    let mut scopes = with alloc = alloc {
+        let mut scopes = crate::guarded::Scratch::with_capacity(count);
+        scopes.resize(count, root_scope);
+        scopes
+    };
     let variants = if marked.runs(Rule::VariantCount) && file_may_have_variant_count(text) {
         Some(Variants::gather(text, alloc).map_err(|_| UNGATHERED)?)
     } else {
@@ -765,8 +769,8 @@ fn segment_may_have_variant_count_site(
     seg_start: usize,
     seg_end: usize,
     file_len: usize,
-    toks: &mut AVec<'_, SiteTok>,
-) -> bool {
+    toks: &mut blaze_own::cap::Vec<SiteTok>,
+) -> bool using alloc: Alloc<'_> {
     if !seg.as_bytes().iter().any(u8::is_ascii_digit) {
         return false;
     }
@@ -923,7 +927,12 @@ fn segment_may_have_variant_count_site(
 
 /// Whether unit `plan` (with child `holes`) may contain a `Rule::VariantCount` counting site in
 /// its own bytes. Scans only the unit's own slices, never the untouched rest of the file.
-fn may_have_variant_count_site(text: &str, plan: UnitPlan, holes: &[Span], toks: &mut AVec<'_, SiteTok>) -> bool {
+fn may_have_variant_count_site(
+    text: &str,
+    plan: UnitPlan,
+    holes: &[Span],
+    toks: &mut blaze_own::cap::Vec<SiteTok>,
+) -> bool using alloc: Alloc<'_> {
     let Ok(base) = usize::try_from(plan.base) else { return true };
     let Ok(end) = usize::try_from(plan.end) else { return true };
     let Some(whole) = text.get(base..end) else { return true };
@@ -944,8 +953,8 @@ fn may_have_variant_count_site(text: &str, plan: UnitPlan, holes: &[Span], toks:
 /// Prepared unit plans, ancestor-derived scopes, holes, and optional `variant-count` facts shared
 /// by [`lint_units_in`] and [`lint_units_sparse`].
 struct PreparedUnits<'a> {
-    jobs: AVec<'a, (usize, usize)>,
-    lone: AVec<'a, (usize, Lone)>,
+    jobs: Scratch<'a, (usize, usize)>,
+    lone: Scratch<'a, (usize, Lone)>,
     holes: AVec<'a, Span>,
     variants: Option<Variants<'a>>,
 }
@@ -960,11 +969,10 @@ fn prepare_units<'a>(
     asked: &[AskedUnit],
     rules: &RuleSet,
     marks: RootMarks,
-    alloc: Alloc<'a>,
     counts: &mut LintCounts,
-) -> Result<PreparedUnits<'a>, SparseLintError> {
+) -> Result<PreparedUnits<'a>, SparseLintError> using alloc: Alloc<'a> {
     let text_len = u32::try_from(text.len()).map_err(|_| SparseLintError::Unplanned)?;
-    let mut jobs: AVec<'a, (usize, usize)> = AVec::with_capacity_in(asked.len(), alloc);
+    let mut jobs = Scratch::with_capacity(asked.len());
     for (task, (name, place)) in asked.iter().enumerate() {
         if let Some(unit) = unit_at(items, chain_of, file, *name, *place) {
             jobs.push((unit, task));
@@ -979,12 +987,12 @@ fn prepare_units<'a>(
     let none = RuleSet::only(&[]);
     let sparse_plan = jobs.len().saturating_mul(8) < items.len().saturating_add(1);
     let (lone, holes) = if jobs.is_empty() {
-        (AVec::new_in(alloc), AVec::new_in(alloc))
+        (Scratch::new(), AVec::new_in(alloc))
     } else if sparse_plan {
         // Sparse path: plan and scope ONLY the asked units and their ancestor chain — avoiding
         // O(items.len()) planning and scope/walked table allocations on large files.
-        let mut ancestors: AVec<'_, usize> = AVec::new_in(alloc);
-        let mut needed: AVec<'_, usize> = AVec::with_capacity_in(jobs.len().saturating_add(4), alloc);
+        let mut ancestors = Scratch::new();
+        let mut needed = Scratch::with_capacity(jobs.len().saturating_add(4));
         for &(unit, _) in jobs.iter() {
             needed.push(unit);
             let mut up = Units::parent_of(items, unit);
@@ -1000,10 +1008,10 @@ fn prepare_units<'a>(
             }
         }
         ancestors.sort_unstable();
-        ancestors.dedup();
+        dedup_sorted(&mut ancestors);
         needed.sort_unstable();
-        needed.dedup();
-        let mut scopes: AVec<'_, Option<Scope>> = AVec::with_capacity_in(needed.len(), alloc);
+        dedup_sorted(&mut needed);
+        let mut scopes = Scratch::with_capacity(needed.len());
         scopes.resize(needed.len(), None);
         if needed.first() == Some(&0)
             && let Some(slot) = scopes.first_mut()
@@ -1012,8 +1020,8 @@ fn prepare_units<'a>(
         }
         let mut findings = Findings::new_in(alloc);
         let mut scratch = blaze_lint::Scratch::new_in(alloc);
-        let mut parent_holes: AVec<'_, Span> = AVec::new_in(alloc);
-        let mut parent_children: AVec<'_, usize> = AVec::new_in(alloc);
+        let mut parent_holes = Scratch::new();
+        let mut parent_children = Scratch::new();
         for &parent in ancestors.iter() {
             let slot = needed.binary_search(&parent).map_err(|_| SparseLintError::Unscoped)?;
             let scope = scope_with_module_bindings(
@@ -1059,7 +1067,7 @@ fn prepare_units<'a>(
             counts.bytes_lexed += u64::try_from(own.text.len()).unwrap_or(u64::MAX);
         }
         let mut holes: AVec<'a, Span> = AVec::new_in(alloc);
-        let mut lone: AVec<'a, (usize, Lone)> = AVec::with_capacity_in(jobs.len(), alloc);
+        let mut lone = Scratch::with_capacity(jobs.len());
         for &(unit, task) in jobs.iter() {
             let name = asked.get(task).ok_or(SparseLintError::Unplanned)?.0;
             let (base, end) = unit_bounds(items, unit, text_len)?;
@@ -1089,15 +1097,15 @@ fn prepare_units<'a>(
         // Dense path (cold / whole-file lint): plan all units once into flat arrays.
         let units = Units::plan(items, text.len(), alloc).map_err(|_| SparseLintError::Unplanned)?;
         let count = units.list.len();
-        let mut scopes: AVec<'_, Option<Scope>> = AVec::with_capacity_in(count, alloc);
+        let mut scopes = Scratch::with_capacity(count);
         scopes.resize(count, None);
         if let Some(slot) = scopes.first_mut() {
             *slot = Some(root_scope);
         }
-        let mut walked: AVec<'_, bool> = AVec::with_capacity_in(count, alloc);
+        let mut walked = Scratch::with_capacity(count);
         walked.resize(count, false);
         let mut findings = Findings::new_in(alloc);
-        let mut stack: AVec<'_, usize> = AVec::new_in(alloc);
+        let mut stack = Scratch::new();
         let mut scratch = blaze_lint::Scratch::new_in(alloc);
         for &(unit, _) in jobs.iter() {
             stack.clear();
@@ -1134,7 +1142,7 @@ fn prepare_units<'a>(
                 counts.bytes_lexed += u64::try_from(own.text.len()).unwrap_or(u64::MAX);
             }
         }
-        let mut lone: AVec<'a, (usize, Lone)> = AVec::with_capacity_in(jobs.len(), alloc);
+        let mut lone = Scratch::with_capacity(jobs.len());
         for &(unit, task) in jobs.iter() {
             let name = asked.get(task).ok_or(SparseLintError::Unplanned)?.0;
             let plan = *units.list.get(unit).ok_or(SparseLintError::Unplanned)?;
@@ -1159,10 +1167,12 @@ fn prepare_units<'a>(
                 .map(|&(_, one)| usize::try_from(one.plan.end.saturating_sub(one.plan.base)).unwrap_or(usize::MAX))
                 .fold(0usize, usize::saturating_add);
             if asked_bytes < text.len() / 2 {
-                let mut tok_buf: AVec<'_, SiteTok> = AVec::new_in(alloc);
+                let mut tok_buf = with alloc = alloc { crate::guarded::Scratch::new() };
                 lone.iter().any(|&(_, one)| {
                     let unit_holes = blaze_lint::holes_in(one.plan, &holes);
-                    may_have_variant_count_site(text, one.plan, unit_holes, &mut tok_buf)
+                    with alloc = alloc {
+                        may_have_variant_count_site(text, one.plan, unit_holes, &mut tok_buf)
+                    }
                 })
             } else {
                 true
@@ -1208,7 +1218,9 @@ pub(crate) fn lint_units_in<S: Split>(
 ) -> Result<(), &'static str> {
     let marked = marks.rules(*rules);
     let rules = &marked;
-    let prepared = prepare_units(items, chain_of, text, path, file, asked, rules, marks, alloc, counts).map_err(SparseLintError::as_str)?;
+    let prepared = with alloc = alloc {
+        prepare_units(items, chain_of, text, path, file, asked, rules, marks, counts)
+    }.map_err(SparseLintError::as_str)?;
     let shared = Shared { text, holes: &prepared.holes, rules, variants: prepared.variants.as_ref().map(Variants::view) };
     // 4. The asked units linted, merged in unit order.
     let mut made: Vec<Record<Global>, Global> = Vec::with_capacity_in(prepared.lone.len(), Global);
@@ -1242,8 +1254,13 @@ pub(crate) fn lint_units_in<S: Split>(
     }
     counts.units_linted += u64::try_from(made.len()).unwrap_or(u64::MAX);
     // 5. Each answer in the order asked.
-    let mut answers: AVec<'_, Option<(usize, Record<Global>)>> = AVec::with_capacity_in(asked.len(), alloc);
-    answers.resize_with(asked.len(), || None);
+    let mut answers = with alloc = alloc {
+        let mut answers = crate::guarded::Scratch::with_capacity(asked.len());
+        for _ in asked {
+            answers.push(None);
+        }
+        answers
+    };
     for (&(unit, task), record) in prepared.jobs.iter().zip(made) {
         if let Some(slot) = answers.get_mut(task) {
             *slot = Some((unit, record));
@@ -1333,7 +1350,9 @@ pub(crate) fn lint_units_sparse<S: Split, A: core::alloc::Allocator + Copy + Sen
 ) -> Result<(), SparseLintError> {
     let marked = marks.rules(*rules);
     let rules = &marked;
-    let prepared = prepare_units(items, chain_of, text, path, file, asked, rules, marks, alloc, counts)?;
+    let prepared = with alloc = alloc {
+        prepare_units(items, chain_of, text, path, file, asked, rules, marks, counts)
+    }?;
     let shared = Shared { text, holes: &prepared.holes, rules, variants: prepared.variants.as_ref().map(Variants::view) };
     let mut made: AVec<'_, SparseUnit<A>> = AVec::with_capacity_in(prepared.lone.len(), alloc);
     match S::BATCH {
@@ -1365,8 +1384,13 @@ pub(crate) fn lint_units_sparse<S: Split, A: core::alloc::Allocator + Copy + Sen
         }
     }
     counts.units_linted += u64::try_from(made.len()).unwrap_or(u64::MAX);
-    let mut answers: AVec<'_, Option<SparseUnit<A>>> = AVec::with_capacity_in(asked.len(), alloc);
-    answers.resize_with(asked.len(), || None);
+    let mut answers = with alloc = alloc {
+        let mut answers = Scratch::with_capacity(asked.len());
+        for _ in asked {
+            answers.push(None);
+        }
+        answers
+    };
     for (&(_, task), unit) in prepared.jobs.iter().zip(made) {
         if let Some(slot) = answers.get_mut(task) {
             *slot = Some(unit);

@@ -168,18 +168,6 @@ pub fn decode_probes<'b, 'a>(bytes: &'b [u8], alloc: Alloc<'a>) -> Result<(&'b s
     Ok((host, rows))
 }
 
-fn push_hex32(bytes: &[u8; 32], out: &mut AString<'_>) {
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-    for &byte in bytes {
-        if let Some(&hi) = HEX.get(usize::from(byte >> 4)) {
-            out.push(char::from(hi));
-        }
-        if let Some(&lo) = HEX.get(usize::from(byte & 0x0f)) {
-            out.push(char::from(lo));
-        }
-    }
-}
-
 /// Checks whether a classified `rustc` try-compile invocation is strictly an exit-status-only
 /// compiler-capability probe (`autocfg`, `rustix`, `proc-macro2`, `thiserror`, `anyhow`, `eyre`):
 /// - `--crate-type` is explicitly `lib` or `rlib` (never `bin`, `cdylib`, `dylib`, `staticlib`,
@@ -239,10 +227,13 @@ fn compile_output_refusal(args: &[&str], compile: &probe_ask::Compile<'_, '_>) -
     None
 }
 
-fn refuse_rustc_probe<'a>(args: &[&str], why_parts: &[&str], subject: AString<'a>, alloc: Alloc<'a>) -> Reply<'a> {
+fn refuse_rustc_probe<'a>(args: &[&str], why_parts: &[&str], alloc: Alloc<'a>) -> Reply<'a> {
+    let mut subject = String::from_str_in("rustc", alloc);
     let mut stderr = String::from_str_in(SHIM_NAME, alloc);
     stderr.push_str(": `rustc");
     for arg in args {
+        subject.push('\n');
+        subject.push_str(arg);
         stderr.push(' ');
         stderr.push_str(arg);
     }
@@ -265,65 +256,64 @@ pub fn ask_rustc_probe<'a>(
     table: &Table<'_>,
     alloc: Alloc<'a>,
 ) -> Reply<'a> {
-    let mut raw_subject = String::from_str_in("rustc", alloc);
-    for arg in args {
-        raw_subject.push('\n');
-        raw_subject.push_str(arg);
-    }
     match probe_ask::classify(args, alloc) {
         Err(refused) => {
-            let mut at_dec = String::new_in(alloc);
-            push_decimal(refused.at, &mut at_dec);
-            refuse_rustc_probe(args, &["argument ", at_dec.as_str(), ": ", refused.why.words()], raw_subject, alloc)
+            let mut digits = [0; 20];
+            let at = decimal(refused.at, &mut digits);
+            refuse_rustc_probe(args, &["argument ", at, ": ", refused.why.words()], alloc)
         }
         Ok(Ask::Version { verbose }) => {
             let subject = facts::subject(&facts::Fact::RustcVersion { verbose }, alloc);
             Reply { code: 0, stdout: probe::version(verbose, host, alloc), stderr: String::new_in(alloc), answered: true, subject }
         }
         Ok(Ask::Print { what, .. }) => {
-            refuse_rustc_probe(args, &["`--print ", what, "` is not answered by the keyed probe table"], raw_subject, alloc)
+            refuse_rustc_probe(args, &["`--print ", what, "` is not answered by the keyed probe table"], alloc)
         }
         Ok(Ask::Compile(compile)) => {
             if let Some(why) = compile_output_refusal(args, &compile) {
-                return refuse_rustc_probe(args, &[why], raw_subject, alloc);
+                return refuse_rustc_probe(args, &[why], alloc);
             }
             let answered = probe_ask::answer(&compile, host, snippet, table);
-            let mut key_hex = String::new_in(alloc);
-            push_hex32(&answered.key.0, &mut key_hex);
-            let mut probe_subject = String::from_str_in(RUSTC_PROBE_PREFIX, alloc);
-            probe_subject.push_str(key_hex.as_str());
+            let mut hex = [0; 64];
+            let key_hex = blaze_hex::encode_array_str(&answered.key.0, &mut hex);
             match answered.verdict {
                 Verdict::Accepted(_) => Reply {
                     code: 0,
                     stdout: String::new_in(alloc),
                     stderr: String::new_in(alloc),
                     answered: true,
-                    subject: probe_subject,
+                    subject: probe_subject(key_hex, alloc),
                 },
                 Verdict::Rejected(rejection) => Reply {
                     code: 1,
                     stdout: String::new_in(alloc),
                     stderr: rejection.stderr(&compile, snippet, alloc),
                     answered: true,
-                    subject: probe_subject,
+                    subject: probe_subject(key_hex, alloc),
                 },
                 Verdict::Unanswered(open) => refuse_rustc_probe(
                     args,
                     &[
                         "try-compile probe ",
-                        key_hex.as_str(),
+                        key_hex,
                         " for `",
                         answered.target,
                         "` is not answered by the pinned probe table (",
                         open.words(),
                         ")",
                     ],
-                    raw_subject,
                     alloc,
                 ),
             }
         }
     }
+}
+
+fn probe_subject<'a>(key_hex: &str, alloc: Alloc<'a>) -> AString<'a> {
+    let mut out = String::with_capacity_in(RUSTC_PROBE_PREFIX.len() + key_hex.len(), alloc);
+    out.push_str(RUSTC_PROBE_PREFIX);
+    out.push_str(key_hex);
+    out
 }
 
 /// The pins file's text: [`NO_PINS`] when the command has none (each question is then refused
@@ -335,18 +325,18 @@ pub fn encode_pins(pins: Option<&Pins<'_>>, out: &mut AString<'_>) {
     };
     out.push_str(PINS_HEAD);
     let values = [pins.clang_version_text, pins.macos_product_version, pins.macos_build_version];
+    let mut digits = [0; 20];
     for (name, value) in FIELDS.iter().zip(values) {
         out.push_str(name);
         out.push(' ');
-        push_decimal(value.len(), out);
+        out.push_str(decimal(value.len(), &mut digits));
         out.push('\n');
         out.push_str(value);
         out.push('\n');
     }
 }
 
-fn push_decimal(mut n: usize, out: &mut AString<'_>) {
-    let mut digits = [0u8; 20];
+fn decimal(mut n: usize, digits: &mut [u8; 20]) -> &str {
     let mut at = digits.len();
     loop {
         at -= 1;
@@ -356,9 +346,7 @@ fn push_decimal(mut n: usize, out: &mut AString<'_>) {
             break;
         }
     }
-    for d in &digits[at..] {
-        out.push(*d as char);
-    }
+    core::str::from_utf8(&digits[at..]).expect("decimal digits are ASCII")
 }
 
 /// The pins a pins file holds; `None` for the no-pins file.

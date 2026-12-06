@@ -33,7 +33,9 @@
 use blaze_drive::{Kind, Locate, Name};
 use blaze_expand::{Delim, Edition, TokenKind, Tri, cfg_predicate_tri, lex};
 use blaze_ids::{ContentId, Hasher};
-use blaze_own::{AVec, Alloc, Vec};
+use blaze_own::Alloc;
+
+use crate::guarded::Scratch;
 use blaze_surface::{AttrKind, FileItemsView, Item};
 use blaze_world::crate_list::CrateList;
 
@@ -184,8 +186,8 @@ fn fold_cfgs(above: Option<ContentId>, view: &FileItemsView<'_>, item: Option<&I
 /// first byte (what a part's `place` is: blaze-cli work.rs), sorted.
 pub(crate) struct FileCuts<'g> {
     pub(crate) own: Cut,
-    at: AVec<'g, (u32, Cut)>,
-    cfgs: AVec<'g, (u32, ContentId)>,
+    at: Scratch<'g, (u32, Cut)>,
+    cfgs: Scratch<'g, (u32, ContentId)>,
 }
 
 impl FileCuts<'_> {
@@ -218,28 +220,30 @@ pub(crate) fn cuts_of_view<'g>(name: Name, view: &FileItemsView<'_>, edition: Ed
     let own = own_cut(view, None, edition, g);
     let own_cfg = fold_cfgs(None, view, None);
     // Each entry's chain, in the file's order: a parent comes before its entries.
-    let mut chain: AVec<'_, (Cut, Option<ContentId>)> = Vec::with_capacity_in(view.len(), g);
-    let mut at: AVec<'g, (u32, Cut)> = Vec::new_in(g);
-    let mut cfgs: AVec<'g, (u32, ContentId)> = Vec::new_in(g);
-    for entry in view.items() {
-        let (above, above_cfg) = entry.parent.and_then(|parent| chain.get(parent.at()).copied()).unwrap_or((own, own_cfg));
-        let cut = above.and(own_cut(view, Some(&entry.item), edition, g));
-        let cfg = fold_cfgs(above_cfg, view, Some(&entry.item));
-        chain.push((cut, cfg));
-        if cut != Cut::HOLDS {
-            at.push((entry.range.start, cut));
+    with alloc = g {
+        let mut chain = Scratch::with_capacity(view.len());
+        let mut at = Scratch::new();
+        let mut cfgs = Scratch::new();
+        for entry in view.items() {
+            let (above, above_cfg) = entry.parent.and_then(|parent| chain.get(parent.at()).copied()).unwrap_or((own, own_cfg));
+            let cut = above.and(own_cut(view, Some(&entry.item), edition, g));
+            let cfg = fold_cfgs(above_cfg, view, Some(&entry.item));
+            chain.push((cut, cfg));
+            if cut != Cut::HOLDS {
+                at.push((entry.range.start, cut));
+            }
+            if let Some(digest) = cfg {
+                cfgs.push((entry.range.start, digest));
+            }
         }
-        if let Some(digest) = cfg {
-            cfgs.push((entry.range.start, digest));
-        }
+        // Entries are in the file's order, each before those inside it (which start at or after
+        // it) and after its earlier siblings' (which end before it): their starts never go down,
+        // and of one start the deepest is last, as [`FileCuts::of`] reads them. A view that breaks
+        // it is the outline's fault, named (rule 20), never a cut read at the wrong entry.
+        assert!(at.is_sorted_by_key(|one| one.0), "outline {name:?} lists an entry that starts before the one above it (engine_plan_cfg.rs `cuts_of_view`)");
+        assert!(cfgs.is_sorted_by_key(|one| one.0), "outline {name:?} lists a cfg entry that starts before the one above it (engine_plan_cfg.rs `cuts_of_view`)");
+        FileCuts { own, at, cfgs }
     }
-    // Entries are in the file's order, each before those inside it (which start at or after
-    // it) and after its earlier siblings' (which end before it): their starts never go down,
-    // and of one start the deepest is last, as [`FileCuts::of`] reads them. A view that breaks
-    // it is the outline's fault, named (rule 20), never a cut read at the wrong entry.
-    assert!(at.is_sorted_by_key(|one| one.0), "outline {name:?} lists an entry that starts before the one above it (engine_plan_cfg.rs `cuts_of_view`)");
-    assert!(cfgs.is_sorted_by_key(|one| one.0), "outline {name:?} lists a cfg entry that starts before the one above it (engine_plan_cfg.rs `cuts_of_view`)");
-    FileCuts { own, at, cfgs }
 }
 
 /// The cuts of `one`'s outline, in `g`: `None` when its record lists no body and no file (a
@@ -277,15 +281,18 @@ pub(crate) fn part_cfg(cuts: Option<&FileCuts<'_>>, part: &blaze_drive::record::
 /// `groups`), so no unvisited file's outline payload is read or lexed (rule 77).
 pub(crate) struct PlanCuts<'o, 'h, 'g> {
     outlined: &'o [Outlined<'h>],
-    files: AVec<'g, core::cell::OnceCell<Option<FileCuts<'g>>>>,
+    files: Scratch<'g, core::cell::OnceCell<Option<FileCuts<'g>>>>,
     alloc: Alloc<'g>,
 }
 
 impl<'o, 'h, 'g> PlanCuts<'o, 'h, 'g> {
     /// A lazy cut table over `outlined`, in `g`: allocates only empty slots until a file is asked.
     pub(crate) fn of(outlined: &'o [Outlined<'h>], g: Alloc<'g>) -> PlanCuts<'o, 'h, 'g> {
-        let mut files: AVec<'g, core::cell::OnceCell<Option<FileCuts<'g>>>> = Vec::with_capacity_in(outlined.len(), g);
-        files.extend((0..outlined.len()).map(|_| core::cell::OnceCell::new()));
+        let files = with alloc = g {
+            let mut files = Scratch::with_capacity(outlined.len());
+            files.extend_from_iter((0..outlined.len()).map(|_| core::cell::OnceCell::new()));
+            files
+        };
         PlanCuts { outlined, files, alloc: g }
     }
 

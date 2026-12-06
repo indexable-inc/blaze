@@ -35,6 +35,7 @@ pub mod git;
 mod git_attributes;
 mod git_ignore;
 mod git_objects;
+mod guarded;
 pub mod host_tools;
 pub mod instr;
 pub mod key;

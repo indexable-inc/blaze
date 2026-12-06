@@ -28,6 +28,7 @@ use blaze_ladder::front2::body_host::Sourced;
 use blaze_ladder::front2::source::{Log, Records};
 use blaze_ladder::run::make_one::NamesRecords;
 use blaze_own::{AVec, Alloc, Vec};
+use blaze_hash::cap::Map;
 use blaze_core::SharedSet;
 use blaze_scope::items_record::ItemsRecordError;
 use blaze_scope::tests_record::{ShouldPanic, TestRow, TestsRecord, TestsRecordError};
@@ -39,6 +40,7 @@ use core::cell::RefCell;
 use std::alloc::Global;
 
 use crate::CliError;
+use crate::guarded::{Guarded, Scratch, dedup_sorted, guard};
 use crate::body_types::{Kept, PackHome, SharedTrees, SyncLazyTrees, SyncPackDirs, TreesSeen};
 use crate::engine_records::{EngineRecords, ReadCounts, ReadError};
 use crate::front_load::{CrateRecords, StoreLoad};
@@ -315,6 +317,7 @@ pub(crate) const TEST_INVENTORY_VERSION: u32 = 1;
 const TEST_INVENTORY_ALIGN: usize = 16;
 const TEST_INVENTORY_HEADER: usize = 16;
 const TEST_INVENTORY_ENTRY: usize = 80;
+const TEST_INVENTORY_ZERO_PAD: [u8; 16] = [0u8; 16];
 
 /// Zero-copy reader over a 16-byte-aligned `BZTI` delta cache buffer.
 pub(crate) struct TestsDeltaCache<'b> {
@@ -419,10 +422,21 @@ impl<'b> TestsDeltaCache<'b> {
         entries: &[(Key, blaze_id::CrateItemKey, &[u8])],
         alloc: Alloc<'a>,
     ) -> Option<AVec<'a, u8>> {
-        let mut sorted: AVec<'a, (Key, blaze_id::CrateItemKey, &[u8])> = AVec::with_capacity_in(entries.len(), alloc);
-        sorted.extend_from_slice(entries);
+        let mut sorted = with alloc = alloc {
+            let mut sorted = Scratch::with_capacity(entries.len());
+            sorted.extend_from_slice(entries);
+            sorted
+        };
         sorted.sort_unstable_by(|a, b| (a.0.0.0, a.1.0.0).cmp(&(b.0.0.0, b.1.0.0)));
-        sorted.dedup_by(|a, b| a.0 == b.0 && a.1 == b.1);
+        let mut kept = 0;
+        for read in 0..sorted.len() {
+            let row = sorted[read];
+            if kept == 0 || (sorted[kept - 1].0, sorted[kept - 1].1) != (row.0, row.1) {
+                sorted[kept] = row;
+                kept += 1;
+            }
+        }
+        sorted.truncate(kept);
         let count_u32 = u32::try_from(sorted.len()).ok()?;
         let dir_end = TEST_INVENTORY_HEADER.checked_add(sorted.len().checked_mul(TEST_INVENTORY_ENTRY)?)?;
         let mut total = dir_end;
@@ -452,8 +466,7 @@ impl<'b> TestsDeltaCache<'b> {
             let rem = slice.len() % TEST_INVENTORY_ALIGN;
             if rem != 0 {
                 let pad = TEST_INVENTORY_ALIGN - rem;
-                const ZERO_PAD: [u8; 16] = [0u8; 16];
-                out.extend_from_slice(ZERO_PAD.get(..pad)?);
+                out.extend_from_slice(TEST_INVENTORY_ZERO_PAD.get(..pad)?);
             }
         }
         Some(out)
@@ -629,10 +642,12 @@ pub(crate) fn encode<A: core::alloc::Allocator>(graph: Input, rows: &[(usize, In
     if rows.len() > MOST_ROWS {
         return Err(RunNamesError::Form(FormError::Rows { count: rows.len() }));
     }
-    let mut sorted: AVec<'_, (u32, Input)> = AVec::with_capacity_in(rows.len(), scratch);
+    let mut sorted = with alloc = scratch { Scratch::with_capacity(rows.len()) };
     for (at, input) in rows.iter() {
         let at = u32::try_from(*at).map_err(|_| RunNamesError::Form(FormError::Rows { count: *at }))?;
-        sorted.push((at, *input));
+        with alloc = scratch {
+            sorted.push((at, *input));
+        }
     }
     sorted.sort_unstable_by_key(|(at, _)| *at);
     out.extend_from_slice(&MAGIC);
@@ -919,8 +934,8 @@ enum MemberRowSlot {
 /// rows. Any unit or crate-list row that is not uniquely identified returns `None` from
 /// [`MemberUnitIndex::resolve`], falling back cleanly to [`unit_map`].
 pub(crate) struct MemberUnitIndex<'k, 'a> {
-    unit_counts: blaze_hash::Map<MemberUnitSig<'k>, u32, blaze_hash::FixedState, Alloc<'a>>,
-    by_sig: blaze_hash::Map<MemberUnitSig<'k>, MemberRowSlot, blaze_hash::FixedState, Alloc<'a>>,
+    unit_counts: Guarded<'a, Map<MemberUnitSig<'k>, u32>>,
+    by_sig: Guarded<'a, Map<MemberUnitSig<'k>, MemberRowSlot>>,
 }
 
 pub(crate) fn unit_member_sig<'a>(unit: &'a blaze_unit_graph::Unit<'_>) -> Option<MemberUnitSig<'a>> {
@@ -999,31 +1014,27 @@ impl<'k, 'a> MemberUnitIndex<'k, 'a> {
         rows_cap: usize,
         alloc: Alloc<'a>,
     ) -> Self {
-        let mut unit_counts: blaze_hash::Map<MemberUnitSig<'k>, u32, blaze_hash::FixedState, Alloc<'a>> = blaze_hash::Map::new(blaze_hash::MapOpts {
-            hasher: blaze_hash::FixedState,
-            alloc,
-            capacity: Some(units.len()),
-        });
+        let mut unit_counts = with alloc = alloc { guard(Map::<MemberUnitSig<'k>, u32>::with_capacity(units.len()), alloc) };
         for unit in units {
             if let Some(sig) = unit_member_sig(unit) {
-                match unit_counts.get_mut(&sig) {
+                match unit_counts.0.get_mut(&sig) {
                     Some(count) => *count = count.saturating_add(1),
                     None => {
-                        unit_counts.insert(sig, 1u32);
+                        with alloc = alloc {
+                            unit_counts.0.insert(sig, 1u32);
+                        }
                     }
                 }
             }
         }
-        let mut by_sig = blaze_hash::Map::new(blaze_hash::MapOpts {
-            hasher: blaze_hash::FixedState,
-            alloc,
-            capacity: Some(rows_cap),
-        });
+        let mut by_sig = with alloc = alloc { guard(Map::<MemberUnitSig<'k>, MemberRowSlot>::with_capacity(rows_cap), alloc) };
         for (r, sig) in rows {
-            match by_sig.get_mut(&sig) {
+            match by_sig.0.get_mut(&sig) {
                 Some(slot) => *slot = MemberRowSlot::Ambiguous,
                 None => {
-                    by_sig.insert(sig, MemberRowSlot::One(r));
+                    with alloc = alloc {
+                        by_sig.0.insert(sig, MemberRowSlot::One(r));
+                    }
                 }
             }
         }
@@ -1032,43 +1043,39 @@ impl<'k, 'a> MemberUnitIndex<'k, 'a> {
 
     pub(crate) fn resolve(&self, unit: &'k blaze_unit_graph::Unit<'_>) -> Option<usize> {
         let sig = unit_member_sig(unit)?;
-        if self.unit_counts.get(&sig).copied() != Some(1) {
+        if self.unit_counts.0.get(&sig).copied() != Some(1) {
             return None;
         }
-        match self.by_sig.get(&sig).copied() {
+        match self.by_sig.0.get(&sig).copied() {
             Some(MemberRowSlot::One(row)) => Some(row),
             Some(MemberRowSlot::Ambiguous) | None => None,
         }
     }
 
     pub(crate) fn build_scanned(units: &[blaze_unit_graph::record::ScannedUnit<'k>], list: &'k CrateList<'_>, alloc: Alloc<'a>) -> Self {
-        let mut unit_counts: blaze_hash::Map<MemberUnitSig<'k>, u32, blaze_hash::FixedState, Alloc<'a>> = blaze_hash::Map::new(blaze_hash::MapOpts {
-            hasher: blaze_hash::FixedState,
-            alloc,
-            capacity: Some(units.len()),
-        });
+        let mut unit_counts = with alloc = alloc { guard(Map::<MemberUnitSig<'k>, u32>::with_capacity(units.len()), alloc) };
         for unit in units {
             if let Some(sig) = scanned_unit_member_sig(unit) {
-                match unit_counts.get_mut(&sig) {
+                match unit_counts.0.get_mut(&sig) {
                     Some(count) => *count = count.saturating_add(1),
                     None => {
-                        unit_counts.insert(sig, 1u32);
+                        with alloc = alloc {
+                            unit_counts.0.insert(sig, 1u32);
+                        }
                     }
                 }
             }
         }
         let rows_cap = CrateGraph::len(list);
-        let mut by_sig = blaze_hash::Map::new(blaze_hash::MapOpts {
-            hasher: blaze_hash::FixedState,
-            alloc,
-            capacity: Some(rows_cap),
-        });
+        let mut by_sig = with alloc = alloc { guard(Map::<MemberUnitSig<'k>, MemberRowSlot>::with_capacity(rows_cap), alloc) };
         for r in 0..rows_cap {
             if let Some(sig) = list_member_sig(list, r) {
-                match by_sig.get_mut(&sig) {
+                match by_sig.0.get_mut(&sig) {
                     Some(slot) => *slot = MemberRowSlot::Ambiguous,
                     None => {
-                        by_sig.insert(sig, MemberRowSlot::One(r));
+                        with alloc = alloc {
+                            by_sig.0.insert(sig, MemberRowSlot::One(r));
+                        }
                     }
                 }
             }
@@ -1078,10 +1085,10 @@ impl<'k, 'a> MemberUnitIndex<'k, 'a> {
 
     pub(crate) fn resolve_scanned(&self, unit: &blaze_unit_graph::record::ScannedUnit<'k>) -> Option<usize> {
         let sig = scanned_unit_member_sig(unit)?;
-        if self.unit_counts.get(&sig).copied() != Some(1) {
+        if self.unit_counts.0.get(&sig).copied() != Some(1) {
             return None;
         }
-        match self.by_sig.get(&sig).copied() {
+        match self.by_sig.0.get(&sig).copied() {
             Some(MemberRowSlot::One(row)) => Some(row),
             Some(MemberRowSlot::Ambiguous) | None => None,
         }
@@ -1318,11 +1325,13 @@ fn tests_of<'s, 'f: 's, 'm: 's, 'c: 's>(
     let mut mapping: Option<&'f [u8]> = None;
     let snapshot = run_snapshot(store)?;
     let delta = prev_cache.and_then(TestsDeltaCache::open);
-    let mut delta_entries: AVec<'_, (Key, blaze_id::CrateItemKey, &'s [u8])> = AVec::new_in(erased.handle());
+    let scratch = erased.handle();
+    let mut delta_entries = with alloc = scratch { Scratch::new() };
     let mut delta_dirty = false;
     let mut suites = AVec::new_in(heap.alloc());
     let mut bins = AVec::new_in(heap.alloc());
-    let mut bin_packages: AVec<'_, &str> = AVec::new_in(heap.alloc());
+    let alloc = heap.alloc();
+    let mut bin_packages = with alloc = alloc { Scratch::new() };
     for unit in units.iter() {
         let index = unit.index;
         let Some((kind, target_name, harness)) = scanned_test_target(unit) else { continue };
@@ -1386,7 +1395,9 @@ fn tests_of<'s, 'f: 's, 'm: 's, 'c: 's>(
             if rows.key() != key {
                 return Err(RunNamesError::TestTarget { package, crate_name: name, why: "the tests record belongs to a different unit" });
             }
-            delta_entries.push((input.at, key, bytes));
+            with alloc = scratch {
+                delta_entries.push((input.at, key, bytes));
+            }
             (TestRows::Harness(rows), crate::units::syntax_of(unit.edition.syntax))
         } else {
             let records = read.records(cx, store, &input, key, heap.alloc()).map_err(|why| unread(name, why))?;
@@ -1402,7 +1413,9 @@ fn tests_of<'s, 'f: 's, 'm: 's, 'c: 's>(
             blaze_unit_graph::record::ScannedKind::IntegrationTest { .. } | blaze_unit_graph::record::ScannedKind::Bench { .. }
         );
         if expose_bins && !bin_packages.iter().any(|&p| p == package) {
-            bin_packages.push(package);
+            with alloc = alloc {
+                bin_packages.push(package);
+            }
         }
         suites.push((
             Found::Stood(answer, blaze_own::Share::share(&snapshot)),
@@ -1466,15 +1479,18 @@ fn tests_of<'s, 'f: 's, 'm: 's, 'c: 's>(
         // filtered `-p <pkg>` run updates one suite) while replacing stale entries for any
         // `crate_key` refreshed in this run.
         if let Some(prev) = delta {
-            let mut refreshed_keys: AVec<'_, blaze_id::CrateItemKey> = AVec::with_capacity_in(delta_entries.len(), erased.handle());
-            for &(_, ck, _) in delta_entries.iter() {
-                refreshed_keys.push(ck);
-            }
+            let mut refreshed_keys = with alloc = scratch {
+                let mut keys = Scratch::with_capacity(delta_entries.len());
+                keys.extend_from_iter(delta_entries.iter().map(|&(_, ck, _)| ck));
+                keys
+            };
             refreshed_keys.sort_unstable();
-            refreshed_keys.dedup();
+            dedup_sorted(&mut refreshed_keys);
             for (scope_at, ck, raw) in prev.iter() {
                 if refreshed_keys.binary_search(&ck).is_err() {
-                    delta_entries.push((scope_at, ck, raw));
+                    with alloc = scratch {
+                        delta_entries.push((scope_at, ck, raw));
+                    }
                 }
             }
         }
@@ -1987,15 +2003,16 @@ mod delta_tests {
     use blaze_drive::Key;
     use blaze_id::CrateItemKey;
     use blaze_ids::ContentId;
-    use blaze_own::AVec;
+    use blaze_own::cap::Vec;
     use blaze_scope::tests_record::TestsRecord;
 
     use super::{TEST_INVENTORY_MAGIC, TEST_INVENTORY_VERSION, TestsDeltaCache};
+    use crate::guarded::{Scratch, guard};
 
     /// Builds a valid 67-byte `BZTS` record (64-byte header + 3-byte strings tail, intentionally
     /// non-16-byte-multiple so inter-entry 16-byte padding in `BZTI` is exercised).
-    fn make_bzts<'a>(ck: CrateItemKey, alloc: blaze_own::Alloc<'a>) -> AVec<'a, u8> {
-        let mut out = AVec::with_capacity_in(67, alloc);
+    fn make_bzts<'a>(ck: CrateItemKey) -> Scratch<'a, u8> using alloc: blaze_own::Alloc<'a> {
+        let mut out = Scratch::with_capacity(67);
         out.extend_from_slice(b"BZTS");
         out.extend_from_slice(&1u32.to_le_bytes());
         out.extend_from_slice(&0u32.to_le_bytes()); // count = 0
@@ -2021,8 +2038,8 @@ mod delta_tests {
         let s1 = Key(ContentId::of("delta scope", b"s1"));
         let s1_new = Key(ContentId::of("delta scope", b"s1_new"));
 
-        let tr0 = make_bzts(ck0, alloc);
-        let tr1 = make_bzts(ck1, alloc);
+        let tr0 = with alloc = alloc { make_bzts(ck0) };
+        let tr1 = with alloc = alloc { make_bzts(ck1) };
 
         // Unsorted input must encode deterministically in sorted order.
         let enc_a = TestsDeltaCache::encode(&[(s1, ck1, tr1.as_slice()), (s0, ck0, tr0.as_slice())], alloc).expect("encode a");
@@ -2050,14 +2067,12 @@ mod delta_tests {
         assert_eq!(&empty[0..4], &TEST_INVENTORY_MAGIC);
         assert_eq!(u32::from_le_bytes([empty[4], empty[5], empty[6], empty[7]]), TEST_INVENTORY_VERSION);
 
-        let mut old_magic: AVec<'_, u8> = AVec::new_in(alloc);
-        old_magic.extend_from_slice(empty.as_slice());
-        old_magic[3] = b'0';
-        assert!(TestsDeltaCache::open(blaze_scope::resolve::aligned(old_magic.as_slice(), bump)).is_none(), "old magic must be refused");
+        let mut old_magic = with alloc = alloc { guard(Vec::from_slice(empty.as_slice()), alloc) };
+        old_magic.0[3] = b'0';
+        assert!(TestsDeltaCache::open(blaze_scope::resolve::aligned(old_magic.0.as_slice(), bump)).is_none(), "old magic must be refused");
 
-        let mut old_ver: AVec<'_, u8> = AVec::new_in(alloc);
-        old_ver.extend_from_slice(empty.as_slice());
-        old_ver[4..8].copy_from_slice(&0u32.to_le_bytes());
-        assert!(TestsDeltaCache::open(blaze_scope::resolve::aligned(old_ver.as_slice(), bump)).is_none(), "previous version 0 must be refused");
+        let mut old_ver = with alloc = alloc { guard(Vec::from_slice(empty.as_slice()), alloc) };
+        old_ver.0[4..8].copy_from_slice(&0u32.to_le_bytes());
+        assert!(TestsDeltaCache::open(blaze_scope::resolve::aligned(old_ver.0.as_slice(), bump)).is_none(), "previous version 0 must be refused");
     }
 }

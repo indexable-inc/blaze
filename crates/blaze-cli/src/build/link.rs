@@ -8,7 +8,7 @@ use blaze_export::{
     DeltaRefusal, DeltaResult, ExportLinkTimes, ExportRunner, Exported, Platform, RecordView,
     RecordsProgramIn, SequentialExportRunner, SlotTable, SlotTableCodecError,
 };
-use blaze_own::{AString, AVec, SharedAlloc, String, Vec};
+use blaze_own::{AVec, SharedAlloc, String, Vec};
 use bstd::Cx;
 use bstd::fs::{Content, Durable, Fs, FsKind};
 use bstd::mem::Frame;
@@ -336,7 +336,7 @@ impl ExportRunner for CliExportRunner<'_> {
 /// [`link_export_program`].
 pub(super) struct LinkedExport {
     pub(super) exe_bytes: AVec<'static, u8>,
-    pub(super) slot_path: Option<AString<'static>>,
+    pub(super) slot_path: Option<crate::guarded::Guarded<'static, blaze_own::cap::String>>,
     pub(super) next_slot_table_bytes: Option<AVec<'static, u8>>,
     pub(super) skip_exe_write: bool,
     pub(super) exported: Exported,
@@ -379,11 +379,7 @@ pub(super) fn link_export_program(
     let mut next_slot_table_bytes: Option<AVec<'static, u8>> = None;
     let mut skip_exe_write = false;
     let slot_path = (platform == Platform::MacosArm64).then(|| {
-        let mut p =
-            String::with_capacity_in(output_path.len().saturating_add(SLOTS_SIDECAR_SUFFIX.len()), heap.alloc());
-        p.push_str(output_path);
-        p.push_str(SLOTS_SIDECAR_SUFFIX);
-        p
+        crate::guarded::format_scratch(heap.alloc(), format_args!("{output_path}{SLOTS_SIDECAR_SUFFIX}"))
     });
     let (exported, link_times, delta_report) = if let Some(slot_path) = slot_path.as_ref() {
         let delta_runner = CliExportRunner {
@@ -398,7 +394,7 @@ pub(super) fn link_export_program(
             cx,
             fs,
             output_path,
-            slot_path.as_str(),
+            slot_path.0.as_str(),
             program_in,
             frame,
             heap,
@@ -505,9 +501,7 @@ impl OutputIoWorkerError {
             },
             #[cfg(unix)]
             OutputIoWorkerError::PreallocWrite { path, what, errno } => {
-                use core::fmt::Write as _;
-                let mut shown = String::new_in(heap.alloc());
-                let _ = write!(shown, "`{}`: {errno}", path.as_str()).ok();
+                let shown = super::error::ErrorText::format(format_args!("`{}`: {errno}", path.as_str()), heap.alloc());
                 ExportCliError::Decode { symbol: [0; 32], what, shown }
             }
             OutputIoWorkerError::Frame => ExportCliError::Frame,
@@ -695,7 +689,8 @@ pub(super) fn write_export_outputs(
     let exe_bytes = (!linked.skip_exe_write).then_some(linked.exe_bytes.as_slice());
     let slot_pair = linked
         .slot_path
-        .as_deref()
+        .as_ref()
+        .map(|path| path.0.as_str())
         .zip(linked.next_slot_table_bytes.as_deref());
     write_export_outputs_slices_send(cx, fs, output_path, exe_bytes, slot_pair, phases, heap.shared())
         .map_err(|err| err.into_cli_error(heap))
@@ -824,10 +819,11 @@ pub(super) enum MachoDeltaAttempt<'a> {
 fn scan_delta_changed_functions<'p>(
     functions: &[blaze_export::RecordFunction<'p>],
     prev_slots: &SlotTable<'_>,
-    shared: SharedAlloc<'static>,
-) -> Result<Vec<(CodeSymbol, RecordView<'p>), SharedAlloc<'static>>, DeltaSkipNote> {
-    let mut seen_slots: Vec<bool, SharedAlloc<'static>> = Vec::from_elem_in(false, prev_slots.slots().len(), shared);
-    let mut changed: Vec<(CodeSymbol, RecordView<'p>), SharedAlloc<'static>> = Vec::new_in(shared);
+) -> Result<crate::guarded::Scratch<'static, (CodeSymbol, RecordView<'p>)>, DeltaSkipNote>
+using alloc: blaze_own::Alloc<'static> {
+    let mut seen_slots = crate::guarded::Scratch::with_capacity(prev_slots.slots().len());
+    seen_slots.resize(prev_slots.slots().len(), false);
+    let mut changed = crate::guarded::Scratch::new();
     for f in functions {
         let Some(slot_idx) = prev_slots.slot_index(f.symbol) else {
             return Err(DeltaSkipNote::FunctionSetChanged);
@@ -941,7 +937,7 @@ pub(super) fn try_macho_delta_link<R: ExportRunner>(
                 ))
             },
         );
-        let scan_res = scan_delta_changed_functions(program_in.functions, &prev_slots, shared);
+        let scan_res = with alloc = shared.local() { scan_delta_changed_functions(program_in.functions, &prev_slots) };
         let bin_res = match bin_handle.join(cx) {
             Ok(res) => res.map_err(|e| e.into_cli_error(heap)),
             Err(_) => read_existing_output_shared(
@@ -966,7 +962,7 @@ pub(super) fn try_macho_delta_link<R: ExportRunner>(
             shared,
         )
         .map_err(|e| e.into_cli_error(heap));
-        let scan_res = scan_delta_changed_functions(program_in.functions, &prev_slots, shared);
+        let scan_res = with alloc = shared.local() { scan_delta_changed_functions(program_in.functions, &prev_slots) };
         (bin_res, scan_res)
     };
 

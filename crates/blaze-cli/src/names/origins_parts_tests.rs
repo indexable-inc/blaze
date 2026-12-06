@@ -17,12 +17,13 @@
 
 use blaze_ladder::front2::source::Load;
 use blaze_own::testing::Counting;
-use blaze_own::{AVec, Erased};
+use blaze_own::Erased;
 use blaze_scope::expansion_origins::OriginsView;
 use bstd::mem::{Frame, Tag};
 
 use super::tests::{Files, kept, payloads, scope_name, solved};
-use super::{CrateRecords, StoreLoad, crate_records};
+use super::{StoreLoad, crate_records};
+use crate::guarded::Scratch;
 
 #[test]
 fn a_store_loads_origins_are_two_parts_and_no_copy() {
@@ -34,21 +35,25 @@ fn a_store_loads_origins_are_two_parts_and_no_copy() {
     let alloc = bump.alloc();
     let payloads = payloads(&names);
     let snapshot = kept(&names, true);
-    let mut read: AVec<'_, CrateRecords<'_>> = AVec::with_capacity_in(names.crates().len(), alloc);
+    let mut read = with alloc = alloc { Scratch::with_capacity(names.crates().len()) };
     for (c, payload) in names.crates().iter().zip(payloads.iter()) {
-        read.push(match crate_records(scope_name(c.key), payload, c.key, bump) {
+        let records = match crate_records(scope_name(c.key), payload, c.key, bump) {
             Ok(records) => records,
             Err(e) => panic!("crate '{}': {e}", c.name),
-        });
+        };
+        with alloc = alloc { read.push(records); }
     }
-    let mut packages: AVec<'_, &str> = AVec::with_capacity_in(read.len(), alloc);
-    packages.resize(read.len(), "/");
+    let packages = with alloc = alloc {
+        let mut packages = Scratch::with_capacity(read.len());
+        packages.resize(read.len(), "/");
+        packages
+    };
     let counting = Erased::new(Counting::new(&frame));
     let load = StoreLoad::from_parts(&read[..], &packages[..], &Files, Some(&snapshot), None, None, bump, counting.handle());
 
     // Control: a block made in the counter is counted.
     let before = counting.inner().allocations();
-    let probe: AVec<'_, u8> = AVec::with_capacity_in(1, counting.handle());
+    let probe = with alloc = counting.handle() { Scratch::<u8>::with_capacity(1) };
     drop(probe);
     assert_eq!(counting.inner().allocations(), before + 1, "control: the counter does not count");
 

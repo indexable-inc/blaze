@@ -219,6 +219,17 @@ fn recv_one_frame(fd: i32, inbox: &mut std::vec::Vec<u8>) -> std::vec::Vec<u8> {
 /// 4. Hot-patch with mismatched `FnSigHash` (`v3 = 99`) returns `HotPatchUp::HotPatchRefused`
 ///    and leaves `v2` (`42`) intact!
 /// 5. `Down::UpdateBlob` atomically swaps a live blob readable in-process.
+fn copy_record_bytes(bytes: &[u8], alloc: Alloc<'static>) -> crate::guarded::Guarded<'static, cap::Vec<u8>> {
+    guard(
+        with alloc = alloc {
+            let mut owned = cap::Vec::with_capacity(bytes.len());
+            owned.extend_from_slice(bytes);
+            owned
+        },
+        alloc,
+    )
+}
+
 #[test]
 fn live_same_pid_hot_patch_swaps_v1_to_v2_refuses_sig_mismatch_and_updates_blob() {
     let alloc = Alloc::global();
@@ -229,11 +240,7 @@ fn live_same_pid_hot_patch_swaps_v1_to_v2_refuses_sig_mismatch_and_updates_blob(
 
     let mut records = super::HashIndexMap::new_in(Alloc::global());
     for (id, bytes) in [(entry_id, entry_bytes), (v1_id, v1_bytes), (v2_id, v2_bytes), (v3_id, v3_bytes)] {
-        let bytes = guard(with alloc = alloc {
-            let mut owned = cap::Vec::with_capacity(bytes.len());
-            owned.extend_from_iter(bytes);
-            owned
-        }, alloc);
+        let bytes = copy_record_bytes(bytes.as_slice(), alloc);
         records.insert(id.0, bytes);
     }
     let store = MemStore { records };

@@ -423,14 +423,16 @@ impl Members {
         let mut path_packages = Vec::with_capacity_in(self.path_packages.len(), alloc);
         // On the allocator the members' directories were made on (`Members::of`'s heap).
         let mut dirs = Vec::with_capacity_in(self.packages.len() + self.path_packages.len(), alloc);
-        let mut used: Vec<LockId, Alloc<'static>> = Vec::with_capacity_in(self.packages.len() + self.path_packages.len(), alloc);
+        let mut used = with alloc = alloc {
+            crate::guarded::Scratch::with_capacity(self.packages.len() + self.path_packages.len())
+        };
         for (package, dir) in self.packages.into_iter().zip(self.dirs) {
             let mut ids = lock.named(package.name.as_str()).filter(|id| matches!(lock.package(*id).source, LockSource::Path));
             let found = (ids.next(), ids.next());
             drop(ids);
             match found {
                 (Some(id), None) => {
-                    used.push(id);
+                    with alloc = alloc { used.push(id); }
                     members.push((id, package));
                     dirs.push(CheckoutDir { id, dir, kind: blaze_world::PathKind::Member });
                 }
@@ -464,7 +466,7 @@ impl Members {
                 }
             }
             if let (Some(id), 1) = (matched, count) {
-                used.push(id);
+                with alloc = alloc { used.push(id); }
                 path_packages.push((id, package));
                 dirs.push(CheckoutDir { id, dir, kind: blaze_world::PathKind::External });
             }

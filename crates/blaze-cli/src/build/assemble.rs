@@ -2,15 +2,19 @@
 //! `bzcode10` [`RecordView`] materialization, `DatumView` conversion, TLS detection/special
 //! emission, and parallel/serial row assembly into `RecordsProgramIn` slices.
 
+use core::fmt::Write as _;
+
 use blaze_code::datum::{DatumView, OWN_DATUM, Place as DatumPlace};
 use blaze_code::record::{Space, Symbol as CodeSymbol, Target};
 use blaze_export::{
     Data, DataPlace, DataWord, MaterializeRecordError, MaterializedRecord,
     RecordFunction, RecordView, Tier, TlsRuntime, materialize_record_bytes, read_record,
 };
-use blaze_hash::{FixedState, Map, MapOpts, Set, SetOpts};
+use blaze_hash::cap::Map as CapMap;
+use blaze_hash::{FixedState, Map, MapOpts};
 use blaze_ladder::body_ids::{RowKind, Walk};
 use blaze_ladder::code_records::{CodeKey, entry_of, statics};
+use blaze_ladder::front2::source::NamesSource as _;
 use blaze_ladder::run::closure::SharedTyping;
 use blaze_ladder::run::make_one::export_lto::decode_lto_scc_header;
 use blaze_ladder::run::make_one::{Maker, RecordsProgram, Typing};
@@ -41,7 +45,7 @@ pub(super) fn crate_name_of_item<'a>(list: &'a blaze_world::crate_list::CrateLis
     "<unknown>"
 }
 
-pub(super) fn crate_of_item(list: &blaze_world::crate_list::CrateList<'_>, item: ItemKey, alloc: Alloc<'static>) -> AString<'static> {
+pub(super) fn crate_of_item(list: &blaze_world::crate_list::CrateList<'_>, item: ItemKey, alloc: Alloc<'static>) -> super::error::ErrorText {
     owned_str(crate_name_of_item(list, item), alloc)
 }
 
@@ -72,7 +76,7 @@ pub(super) fn format_symbol_name_fast<'a, 'n, G, T, A>(
     records: &'n blaze_ladder::front2::source::Records<'n>,
     crate_names: &Map<[u8; 8], &str, FixedState, A>,
     item_paths: &mut Map<ItemKey, Option<&'a str>, FixedState, Alloc<'_>>,
-    lib_paths: &mut Map<ItemKey, Option<&'a str>, FixedState, Alloc<'_>>,
+    lib_paths: &mut crate::guarded::Guarded<'_, CapMap<ItemKey, Option<&'a str>>>,
     buf: &mut AString<'_>,
     sym_frame: &mut Frame,
     bump: Bump<'a>,
@@ -82,9 +86,6 @@ where
     T: Typing<RecordsProgram<'n>>,
     A: core::alloc::Allocator + Copy,
 {
-    use core::fmt::Write as _;
-    use blaze_ladder::front2::source::NamesSource as _;
-
     sym_frame.reset();
     let sym_erased = Erased::new(sym_frame);
     if let Some(formatted) = maker.format_instance_symbol(
@@ -97,11 +98,13 @@ where
     ) {
         return formatted;
     }
-    let lib_path = *lib_paths.entry(tabled).or_insert_with(|| {
-        let lib = records.key_beginning(tabled.0.to_be_bytes())?;
-        let item = blaze_ladder::front2::item_shown::ItemShown::of_lib(records, lib);
-        item.path().map(|p| &*bump.alloc_str(p))
-    });
+    let lib_path = with alloc = lib_paths.1 {
+        *lib_paths.0.entry(tabled).or_insert_with(|| {
+            let lib = records.key_beginning(tabled.0.to_be_bytes())?;
+            let item = blaze_ladder::front2::item_shown::ItemShown::of_lib(records, lib);
+            item.path().map(|p| &*bump.alloc_str(p))
+        })
+    };
     if let Some(path) = lib_path {
         return path;
     }
@@ -224,8 +227,8 @@ pub(super) fn materialize_positionless<'a, E: core::fmt::Display>(
 /// deduplication, fixing the quadratic `binary_search` + `insert_shift` bottleneck).
 #[expect(clippy::too_many_arguments, reason = "datum deduplication helper over caller-owned vectors, hash set, and allocators")]
 pub(super) fn push_datum<'a>(
-    data: &mut AVec<'_, Data<'a>>,
-    seen_data: &mut Set<Target, FixedState, Alloc<'_>>,
+    data: &mut crate::guarded::Scratch<'_, Data<'a>>,
+    seen_data: &mut blaze_hash::cap::Set<Target>,
     tls_count: &mut usize,
     target: Target,
     datum_bytes: &'a [u8],
@@ -233,11 +236,12 @@ pub(super) fn push_datum<'a>(
     bump: Bump<'a>,
     heap: &'static blaze_own::Heap,
 ) -> Result<(), CliError> {
-    if seen_data.insert(target) {
+    let first_datum = with alloc = heap.alloc() { seen_data.insert(target) };
+    if first_datum {
         let view = DatumView::read(datum_bytes)
             .map_err(|why| box_err(ExportCliError::Decode { symbol: target.symbol.0, what: "datum record", shown: owned_fmt(format_args!("{why}"), frame, heap.alloc()) }, heap))?;
         let datum = datum_to_export(target, &view, bump, heap).map_err(|e| box_err(e, heap))?;
-        data.push(datum);
+        with alloc = heap.alloc() { data.push(datum); }
         if target.space == Space::Tls {
             *tls_count += 1;
         }
@@ -304,9 +308,8 @@ impl AssemblePayload<'_> {
 /// so straggler functions and vtable-heavy records launch at `t = 0 ms`.
 pub(super) fn lpt_assemble_dispatch_order<'a>(
     inputs: &[AssembleRowInput<'_>],
-    alloc: Alloc<'a>,
-) -> AVec<'a, usize> {
-    let mut order: AVec<'a, usize> = Vec::with_capacity_in(inputs.len(), alloc);
+) -> crate::guarded::Scratch<'a, usize> using alloc: Alloc<'a> {
+    let mut order = crate::guarded::Scratch::with_capacity(inputs.len());
     for idx in 0..inputs.len() {
         order.push(idx);
     }
@@ -510,21 +513,16 @@ pub(super) fn format_symbol_name_lib_shared<'n>(
     tabled: ItemKey,
     records: &'n blaze_ladder::front2::source::Records<'n>,
     crate_names: &Map<[u8; 8], &str, FixedState, SharedAlloc<'static>>,
-    lib_paths: &mut Map<ItemKey, Option<String<SharedAlloc<'static>>>, FixedState, SharedAlloc<'static>>,
+    lib_paths: &mut CapMap<ItemKey, Option<String<SharedAlloc<'static>>>>,
     shared: SharedAlloc<'static>,
 ) -> String<SharedAlloc<'static>> {
-    use core::fmt::Write as _;
-    use blaze_ladder::front2::source::NamesSource as _;
-
-    let cached = lib_paths.entry(tabled).or_insert_with(|| {
-        let lib = records.key_beginning(tabled.0.to_be_bytes())?;
-        let item = blaze_ladder::front2::item_shown::ItemShown::of_lib(records, lib);
-        item.path().map(|p| {
-            let mut s = String::with_capacity_in(p.len(), shared);
-            s.push_str(p);
-            s
+    let cached = with alloc = shared.local() {
+        lib_paths.entry(tabled).or_insert_with(|| {
+            let lib = records.key_beginning(tabled.0.to_be_bytes())?;
+            let item = blaze_ladder::front2::item_shown::ItemShown::of_lib(records, lib);
+            item.path().map(|p| String::from_str_in(p, shared))
         })
-    });
+    };
     if let Some(path) = cached.as_ref() {
         let mut s = String::with_capacity_in(path.len(), shared);
         s.push_str(path.as_str());
@@ -550,8 +548,8 @@ pub(super) fn assemble_one_row<'a, 'n>(
     format_symbol: bool,
     records: &'n blaze_ladder::front2::source::Records<'n>,
     crate_names: &Map<[u8; 8], &str, FixedState, SharedAlloc<'static>>,
-    lib_paths: &mut Map<ItemKey, Option<String<SharedAlloc<'static>>>, FixedState, SharedAlloc<'static>>,
-    pos_cache: &mut Map<(ItemKey, u32), (u32, u32), FixedState, SharedAlloc<'static>>,
+    lib_paths: &mut CapMap<ItemKey, Option<String<SharedAlloc<'static>>>>,
+    pos_cache: &mut CapMap<(ItemKey, u32), (u32, u32)>,
     row_alloc: Alloc<'_>,
     shared: SharedAlloc<'static>,
 ) -> Result<AssembledRow<'a>, AssembleWorkerError> {
@@ -575,7 +573,7 @@ pub(super) fn assemble_one_row<'a, 'n>(
             return Ok(ans);
         }
         let ans = records.source_position(item, site, row_alloc)?;
-        pos_cache.insert((item, site), ans);
+        with alloc = shared.local() { pos_cache.insert((item, site), ans); }
         Ok(ans)
     };
     let decode_datum = |target: Target, datum_bytes: &'a [u8], datums: &mut Vec<AssembledDatum<'a>, SharedAlloc<'static>>| -> Result<(), AssembleWorkerError> {
@@ -710,15 +708,15 @@ pub(super) fn code_touches_tls(view: &RecordView<'_>, getter: CodeSymbol, descri
 
 /// Assembled `RecordsProgramIn` slices produced by [`assemble_export_rows`].
 pub(super) struct AssembledProgram<'p> {
-    pub(super) functions: AVec<'static, RecordFunction<'p>>,
-    pub(super) symbol_names: AVec<'static, (CodeSymbol, &'p str)>,
-    pub(super) data: AVec<'static, Data<'p>>,
+    pub(super) functions: crate::guarded::Scratch<'static, RecordFunction<'p>>,
+    pub(super) symbol_names: crate::guarded::Scratch<'static, (CodeSymbol, &'p str)>,
+    pub(super) data: crate::guarded::Scratch<'static, Data<'p>>,
     pub(super) tls_count: usize,
     pub(super) tls_runtime: Option<TlsRuntime>,
     /// Any late-emitted TLS special CAS keys (`program_reached`, `toolchain_made`) discovered
     /// during fused parallel assembly when no `RowKind::ThreadLocal` row existed in `walk`.
-    pub(super) late_tls_program_roots: AVec<'static, blaze_cas::Key>,
-    pub(super) late_tls_toolchain_roots: AVec<'static, blaze_cas::Key>,
+    pub(super) late_tls_program_roots: crate::guarded::Scratch<'static, blaze_cas::Key>,
+    pub(super) late_tls_toolchain_roots: crate::guarded::Scratch<'static, blaze_cas::Key>,
 }
 
 /// Emits the `Special::Getter` and `Special::Ender` TLS runtime records into `codes`.
@@ -783,10 +781,10 @@ pub(super) fn assemble_rows_parallel<'p, 'n>(
     assemble_began: bstd::clock::Instant,
     watch: &(dyn blaze_screen::Watch + Sync),
     bin_label: &str,
-    functions: &mut AVec<'static, RecordFunction<'p>>,
-    symbol_names: &mut AVec<'static, (CodeSymbol, &'p str)>,
-    data: &mut AVec<'static, Data<'p>>,
-    seen_data: &mut Set<Target, FixedState, Alloc<'static>>,
+    functions: &mut crate::guarded::Scratch<'static, RecordFunction<'p>>,
+    symbol_names: &mut crate::guarded::Scratch<'static, (CodeSymbol, &'p str)>,
+    data: &mut crate::guarded::Scratch<'static, Data<'p>>,
+    seen_data: &mut blaze_hash::cap::Set<Target>,
     tls_count: &mut usize,
     detected_tls: &mut bool,
     export_bump: Bump<'p>,
@@ -797,7 +795,7 @@ pub(super) fn assemble_rows_parallel<'p, 'n>(
     let shared = heap.shared();
     let inputs_slice = assemble_inputs;
     let row_count = inputs_slice.len();
-    let dispatch_order = lpt_assemble_dispatch_order(inputs_slice, heap.alloc());
+    let dispatch_order = with alloc = heap.alloc() { lpt_assemble_dispatch_order(inputs_slice) };
     let dispatch_slice = dispatch_order.as_slice();
     let format_symbols_in_workers = maker.program().is_none();
     let num_chunks = row_count.div_ceil(ASSEMBLE_CHUNK_SIZE);
@@ -848,10 +846,9 @@ pub(super) fn assemble_rows_parallel<'p, 'n>(
                     Ok(f) => f,
                     Err(_) => return Ok(Err(AssembleWorkerError::Frame)),
                 };
-                let mut lib_paths: Map<ItemKey, Option<String<SharedAlloc<'static>>>, FixedState, SharedAlloc<'static>> =
-                    Map::new(MapOpts { hasher: FixedState, alloc: shared, capacity: Some(256) });
-                let mut pos_cache: Map<(ItemKey, u32), (u32, u32), FixedState, SharedAlloc<'static>> =
-                    Map::new(MapOpts { hasher: FixedState, alloc: shared, capacity: Some(128) });
+                let alloc = shared.local();
+                let mut lib_paths = with alloc = alloc { crate::guarded::guard(CapMap::with_capacity(256), alloc) };
+                let mut pos_cache = with alloc = alloc { crate::guarded::guard(CapMap::with_capacity(128), alloc) };
                 let mut local: Vec<(usize, Result<AssembledRow<'p>, AssembleWorkerError>), SharedAlloc<'static>> =
                     Vec::with_capacity_in(est_per_worker, shared);
 
@@ -876,8 +873,8 @@ pub(super) fn assemble_rows_parallel<'p, 'n>(
                             format_symbols_in_workers,
                             worker_names.records,
                             crate_names_ref,
-                            &mut lib_paths,
-                            &mut pos_cache,
+                            &mut lib_paths.0,
+                            &mut pos_cache.0,
                             row_erased.handle(),
                             shared,
                         );
@@ -927,8 +924,10 @@ pub(super) fn assemble_rows_parallel<'p, 'n>(
         let mut sym_name_buf: AString<'_> = String::new_in(heap.alloc());
         let mut item_paths: Map<ItemKey, Option<&'p str>, FixedState, Alloc<'_>> =
             Map::new(MapOpts { hasher: FixedState, alloc: heap.alloc(), capacity: Some(row_count / 4) });
-        let mut lib_paths: Map<ItemKey, Option<&'p str>, FixedState, Alloc<'_>> =
-            Map::new(MapOpts { hasher: FixedState, alloc: heap.alloc(), capacity: Some(row_count / 8) });
+        let alloc = heap.alloc();
+        let mut lib_paths = with alloc = alloc {
+            crate::guarded::guard(CapMap::with_capacity(row_count / 8), alloc)
+        };
         for row in 0..row_count {
             if inputs_slice
                 .get(row)
@@ -952,7 +951,7 @@ pub(super) fn assemble_rows_parallel<'p, 'n>(
                     sym_frame,
                     export_bump,
                 );
-                symbol_names.push((symbol, sym_name));
+                with alloc = heap.alloc() { symbol_names.push((symbol, sym_name)); }
             }
         }
     }
@@ -1009,7 +1008,7 @@ pub(super) fn assemble_rows_parallel<'p, 'n>(
         }
         if let Some(name) = assembled.sym_name {
             let sym = inputs_slice.get(row_idx).map_or(CodeSymbol([0; 32]), |i| i.symbol);
-            symbol_names.push((sym, export_bump.alloc_str(name.as_str())));
+            with alloc = heap.alloc() { symbol_names.push((sym, export_bump.alloc_str(name.as_str()))); }
         }
         if let Some((sym, rec, tier)) = assembled.func {
             let view = match rec {
@@ -1031,20 +1030,16 @@ pub(super) fn assemble_rows_parallel<'p, 'n>(
                     view
                 }
             };
-            functions.push(RecordFunction { symbol: sym, record: view, tier });
+            with alloc = heap.alloc() { functions.push(RecordFunction { symbol: sym, record: view, tier }); }
         }
         for d in assembled.datums {
-            if seen_data.insert(d.target) {
+            let first_datum = with alloc = heap.alloc() { seen_data.insert(d.target) };
+            if first_datum {
                 let words = export_bump.alloc_slice_copy(d.words.as_slice());
                 let outside = export_bump.alloc_slice_copy(d.outside.as_slice());
-                data.push(Data {
-                    target: d.target,
-                    bytes: d.bytes,
-                    align: d.align,
-                    words,
-                    outside,
-                    place: d.place,
-                });
+                with alloc = heap.alloc() {
+                    data.push(Data { target: d.target, bytes: d.bytes, align: d.align, words, outside, place: d.place });
+                }
                 if d.target.space == Space::Tls {
                     *tls_count += 1;
                 }
@@ -1067,10 +1062,10 @@ pub(super) fn assemble_rows_serial<'p, 'n>(
     phases: &Phases,
     watch: &dyn blaze_screen::Watch,
     bin_label: &str,
-    functions: &mut AVec<'static, RecordFunction<'p>>,
-    symbol_names: &mut AVec<'static, (CodeSymbol, &'p str)>,
-    data: &mut AVec<'static, Data<'p>>,
-    seen_data: &mut Set<Target, FixedState, Alloc<'static>>,
+    functions: &mut crate::guarded::Scratch<'static, RecordFunction<'p>>,
+    symbol_names: &mut crate::guarded::Scratch<'static, (CodeSymbol, &'p str)>,
+    data: &mut crate::guarded::Scratch<'static, Data<'p>>,
+    seen_data: &mut blaze_hash::cap::Set<Target>,
     tls_count: &mut usize,
     detected_tls: &mut bool,
     export_bump: Bump<'p>,
@@ -1080,8 +1075,10 @@ pub(super) fn assemble_rows_serial<'p, 'n>(
     let mut sym_name_buf: AString<'_> = String::new_in(heap.alloc());
     let mut item_paths: Map<ItemKey, Option<&'p str>, FixedState, Alloc<'_>> =
         Map::new(MapOpts { hasher: FixedState, alloc: heap.alloc(), capacity: Some(assemble_inputs.len() / 4) });
-    let mut lib_paths: Map<ItemKey, Option<&'p str>, FixedState, Alloc<'_>> =
-        Map::new(MapOpts { hasher: FixedState, alloc: heap.alloc(), capacity: Some(assemble_inputs.len() / 8) });
+    let alloc = heap.alloc();
+    let mut lib_paths = with alloc = alloc {
+        crate::guarded::guard(CapMap::with_capacity(assemble_inputs.len() / 8), alloc)
+    };
     let mut sym_frame = Frame::with_reserve(16 << 20, bstd::mem::Tag::Other)
         .map_err(|_| box_err(ExportCliError::Frame, heap))?;
     let tls_getter_sym = blaze_ladder::symbols::tls_getter_symbol();
@@ -1118,7 +1115,7 @@ pub(super) fn assemble_rows_serial<'p, 'n>(
                 &mut sym_frame,
                 export_bump,
             );
-            symbol_names.push((symbol, sym_name));
+            with alloc = heap.alloc() { symbol_names.push((symbol, sym_name)); }
         }
         match input.payload {
             AssemblePayload::LtoCached { raw_lto_bytes } => {
@@ -1137,7 +1134,7 @@ pub(super) fn assemble_rows_serial<'p, 'n>(
                 if !*detected_tls && code_touches_tls(&view, tls_getter_sym, tls_desc_sym) {
                     *detected_tls = true;
                 }
-                functions.push(RecordFunction { symbol, record: view, tier: Tier::Optimized });
+                with alloc = heap.alloc() { functions.push(RecordFunction { symbol, record: view, tier: Tier::Optimized }); }
                 hdr.each_vtable(|vtable_sym, datum_bytes| {
                     push_datum(
                         data,
@@ -1165,7 +1162,7 @@ pub(super) fn assemble_rows_serial<'p, 'n>(
                 if !*detected_tls && code_touches_tls(&view, tls_getter_sym, tls_desc_sym) {
                     *detected_tls = true;
                 }
-                functions.push(RecordFunction { symbol, record: view, tier: Tier::Optimized });
+                with alloc = heap.alloc() { functions.push(RecordFunction { symbol, record: view, tier: Tier::Optimized }); }
                 for (vtable_sym, datum_bytes) in vtable_data.iter() {
                     push_datum(
                         data,
@@ -1193,7 +1190,7 @@ pub(super) fn assemble_rows_serial<'p, 'n>(
                 if !*detected_tls && code_touches_tls(&view, tls_getter_sym, tls_desc_sym) {
                     *detected_tls = true;
                 }
-                functions.push(RecordFunction { symbol, record: view, tier: Tier::Fast });
+                with alloc = heap.alloc() { functions.push(RecordFunction { symbol, record: view, tier: Tier::Fast }); }
             }
             AssemblePayload::DeadStripped => {}
             AssemblePayload::Entry { entry_bytes } => {
@@ -1214,7 +1211,7 @@ pub(super) fn assemble_rows_serial<'p, 'n>(
                         if !*detected_tls && code_touches_tls(&view, tls_getter_sym, tls_desc_sym) {
                             *detected_tls = true;
                         }
-                        functions.push(RecordFunction { symbol, record: view, tier: Tier::Fast });
+                        with alloc = heap.alloc() { functions.push(RecordFunction { symbol, record: view, tier: Tier::Fast }); }
                         statics::each_vtable_datum(
                             entry_bytes,
                             |vtable_sym, datum_bytes| {
@@ -1324,16 +1321,18 @@ pub(super) fn assemble_export_rows<'p, 'n, D: blaze_core::Driver>(
     frame: &Frame,
     heap: &'static blaze_own::Heap,
 ) -> Result<AssembledProgram<'p>, CliError> {
-    let mut functions: AVec<'static, RecordFunction<'p>> = Vec::with_capacity_in(outcomes.len() + 2, heap.alloc());
-    let mut symbol_names: AVec<'static, (CodeSymbol, &'p str)> = Vec::with_capacity_in(outcomes.len() + 2, heap.alloc());
+    let mut functions = with alloc = heap.alloc() { crate::guarded::Scratch::with_capacity(outcomes.len() + 2) };
+    let mut symbol_names = with alloc = heap.alloc() { crate::guarded::Scratch::with_capacity(outcomes.len() + 2) };
     let crate_names = build_crate_name_map(list, heap.shared());
-    let mut data: AVec<'static, Data<'p>> = Vec::new_in(heap.alloc());
-    let mut seen_data: Set<Target, FixedState, Alloc<'static>> =
-        Set::new(SetOpts { hasher: FixedState, alloc: heap.alloc(), capacity: Some(outcomes.len() / 4) });
+    let mut data = with alloc = heap.alloc() { crate::guarded::Scratch::new() };
+    let alloc = heap.alloc();
+    let mut seen_data = with alloc = alloc {
+        crate::guarded::guard(blaze_hash::cap::Set::with_capacity(outcomes.len() / 4), alloc)
+    };
     let mut tls_count = 0usize;
     let mut detected_tls = tls_keys.is_some();
 
-    let mut assemble_inputs: AVec<'_, AssembleRowInput<'p>> = Vec::with_capacity_in(outcomes.len(), heap.alloc());
+    let mut assemble_inputs = with alloc = alloc { crate::guarded::Scratch::with_capacity(outcomes.len()) };
     for (row, outcome) in outcomes.iter().enumerate() {
         let symbol = walk.symbol(row);
         let tabled = walk.tabled(row);
@@ -1370,7 +1369,9 @@ pub(super) fn assemble_export_rows<'p, 'n, D: blaze_core::Driver>(
                 ));
             }
         };
-        assemble_inputs.push(AssembleRowInput { symbol, tabled, kind, payload });
+        with alloc = alloc {
+            assemble_inputs.push(AssembleRowInput { symbol, tabled, kind, payload });
+        }
     }
 
     let assemble_workers = usize::try_from(workers.get().min(cx.workers())).unwrap_or(1);
@@ -1394,7 +1395,7 @@ pub(super) fn assemble_export_rows<'p, 'n, D: blaze_core::Driver>(
             &mut functions,
             &mut symbol_names,
             &mut data,
-            &mut seen_data,
+            &mut seen_data.0,
             &mut tls_count,
             &mut detected_tls,
             export_bump,
@@ -1415,7 +1416,7 @@ pub(super) fn assemble_export_rows<'p, 'n, D: blaze_core::Driver>(
             &mut functions,
             &mut symbol_names,
             &mut data,
-            &mut seen_data,
+            &mut seen_data.0,
             &mut tls_count,
             &mut detected_tls,
             export_bump,
@@ -1426,8 +1427,8 @@ pub(super) fn assemble_export_rows<'p, 'n, D: blaze_core::Driver>(
     drop(assemble_inputs);
     drop(seen_data);
 
-    let mut late_tls_program_roots: AVec<'static, blaze_cas::Key> = Vec::new_in(heap.alloc());
-    let mut late_tls_toolchain_roots: AVec<'static, blaze_cas::Key> = Vec::new_in(heap.alloc());
+    let mut late_tls_program_roots = with alloc = heap.alloc() { crate::guarded::Scratch::new() };
+    let mut late_tls_toolchain_roots = with alloc = heap.alloc() { crate::guarded::Scratch::new() };
     let tls_runtime = match tls_keys {
         Some((getter_key, ender_key)) => {
             let tls_getter_sym = blaze_ladder::symbols::tls_getter_symbol();
@@ -1452,8 +1453,8 @@ pub(super) fn assemble_export_rows<'p, 'n, D: blaze_core::Driver>(
                     heap,
                 )
                 .map_err(|e| box_err(e, heap))?;
-                functions.push(RecordFunction { symbol: sym, record: view, tier: Tier::Fast });
-                symbol_names.push((sym, sym_name));
+                with alloc = heap.alloc() { functions.push(RecordFunction { symbol: sym, record: view, tier: Tier::Fast }); }
+                with alloc = heap.alloc() { symbol_names.push((sym, sym_name)); }
             }
             Some(TlsRuntime { descriptor: tls_desc_sym, ender: tls_ender_sym })
         }
@@ -1487,11 +1488,11 @@ pub(super) fn assemble_export_rows<'p, 'n, D: blaze_core::Driver>(
                     heap,
                 )
                 .map_err(|e| box_err(e, heap))?;
-                functions.push(RecordFunction { symbol: sym, record: view, tier: Tier::Fast });
-                symbol_names.push((sym, sym_name));
+                with alloc = heap.alloc() { functions.push(RecordFunction { symbol: sym, record: view, tier: Tier::Fast }); }
+                with alloc = heap.alloc() { symbol_names.push((sym, sym_name)); }
             }
-            late_tls_program_roots.extend_from_slice(tls_codes.reached().as_slice());
-            late_tls_toolchain_roots.extend_from_slice(tls_codes.toolchain_made().as_slice());
+            with alloc = heap.alloc() { late_tls_program_roots.extend_from_slice(tls_codes.reached().as_slice()); }
+            with alloc = heap.alloc() { late_tls_toolchain_roots.extend_from_slice(tls_codes.toolchain_made().as_slice()); }
             Some(TlsRuntime { descriptor: tls_desc_sym, ender: tls_ender_sym })
         }
         None => None,

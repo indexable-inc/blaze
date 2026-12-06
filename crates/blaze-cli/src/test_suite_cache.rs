@@ -42,12 +42,14 @@ use blaze_launch::wire::RecordId;
 use blaze_launch::wire::data::Datum;
 use blaze_launch::wire::run::{BYTES_PART_MOST, Symbol};
 use blaze_own::{AString, AVec, Alloc, SharedAlloc, String, Vec};
+use crate::guarded::{Scratch as CapScratch, dedup_sorted, guard};
 use blaze_run::plan::NotKept;
 use blaze_run::postings::FnName;
 use blaze_screen::{Answered, Step, Watch};
 use blaze_typeck::ItemKey;
 use bstd::Cx;
 
+use crate::boot_image::{DatumInput, GroupInput, ImageView, NONE_U32, build_image};
 use crate::code_pool::{CodePool, SerialMaker, SuiteRequest};
 use crate::run_bytes::Sent;
 use crate::run_fault::{Named, Places, SiteShown};
@@ -1573,8 +1575,6 @@ impl<'h> SuiteCache<'h> {
         out_image: &mut AVec<'_, u8>,
         out_frontier: &mut AVec<'_, u8>,
     ) -> Result<usize, crate::boot_image::BootImageError> {
-        use crate::boot_image::{DatumInput, GroupInput, ImageView, NONE_U32, build_image};
-
         if self.warm_order.is_empty() {
             return Ok(0);
         }
@@ -1583,14 +1583,16 @@ impl<'h> SuiteCache<'h> {
 
         // Canonical deterministic ordering (Rule 25): entry symbol first (if warm), then every
         // other warm symbol sorted ascending and deduplicated.
-        let mut syms: AVec<'_, [u8; 32]> = Vec::with_capacity_in(self.warm_order.len(), scratch);
+        let mut syms = with alloc = scratch { CapScratch::with_capacity(self.warm_order.len()) };
         for &sym in self.warm_order.iter() {
             if self.pubs.contains_key(&sym.0) {
-                syms.push(sym.0);
+                with alloc = scratch {
+                    syms.push(sym.0);
+                }
             }
         }
         syms.sort_unstable();
-        syms.dedup();
+        dedup_sorted(&mut syms);
         if let Some(pos) = syms.iter().position(|&s| s == entry_sym)
             && pos != 0
         {
@@ -1598,11 +1600,10 @@ impl<'h> SuiteCache<'h> {
             syms[1..].sort_unstable();
         }
 
-        let mut flat_datums: AVec<'_, DatumInput<'_>> = Vec::new_in(scratch);
-        let mut group_meta: AVec<'_, ([u8; 32], usize, usize, bool)> = Vec::with_capacity_in(syms.len(), scratch);
-        let mut queue: AVec<'_, [u8; 32]> = Vec::new_in(scratch);
-        let mut seen_statics: Set<[u8; 32], BuildKeyHasher, Alloc<'_>> =
-            Set::new(SetOpts { hasher: BuildKeyHasher::default(), alloc: scratch, capacity: None });
+        let mut flat_datums = with alloc = scratch { CapScratch::new() };
+        let mut group_meta = with alloc = scratch { CapScratch::with_capacity(syms.len()) };
+        let mut queue = with alloc = scratch { CapScratch::new() };
+        let mut seen_statics = guard(blaze_hash::cap::Set::with_hasher(BuildKeyHasher::default()), scratch);
 
         for &sym in syms.iter() {
             let Some(entry) = self.pubs.get(&sym) else {
@@ -1616,12 +1617,14 @@ impl<'h> SuiteCache<'h> {
 
             let mut names_tls_desc = false;
             queue.clear();
-            seen_statics.clear();
+            seen_statics.0.clear();
             for &s in entry.named.iter() {
                 if s.0 == tls_desc_sym {
                     names_tls_desc = true;
                 } else {
-                    queue.push(s.0);
+                    with alloc = scratch {
+                        queue.push(s.0);
+                    }
                 }
             }
             for t in 0..code_view.targets() {
@@ -1629,13 +1632,17 @@ impl<'h> SuiteCache<'h> {
                 match target.space {
                     Space::Tls => {
                         names_tls_desc = true;
-                        queue.push(target.symbol.0);
+                        with alloc = scratch {
+                            queue.push(target.symbol.0);
+                        }
                     }
                     Space::Static | Space::Vtable => {
                         if target.symbol.0 == tls_desc_sym {
                             names_tls_desc = true;
                         } else {
-                            queue.push(target.symbol.0);
+                            with alloc = scratch {
+                                queue.push(target.symbol.0);
+                            }
                         }
                     }
                     Space::Func | Space::Outside | Space::WeakOutside => {}
@@ -1651,7 +1658,7 @@ impl<'h> SuiteCache<'h> {
                     names_tls_desc = true;
                     continue;
                 }
-                if !seen_statics.insert(static_sym) {
+                if !(with alloc = scratch { seen_statics.0.insert(static_sym) }) {
                     continue;
                 }
                 let Some(datum) = self.datums.get(&static_sym) else {
@@ -1660,12 +1667,16 @@ impl<'h> SuiteCache<'h> {
                 };
                 let dview = DatumView::read(datum.bytes.as_slice())
                     .map_err(|why| crate::boot_image::BootImageError::DecodeDatum { symbol: static_sym, why })?;
-                flat_datums.push(DatumInput { symbol: static_sym, bytes: datum.bytes.as_slice() });
+                with alloc = scratch {
+                    flat_datums.push(DatumInput { symbol: static_sym, bytes: datum.bytes.as_slice() });
+                }
                 for &s in datum.named.iter() {
                     if s.0 == tls_desc_sym {
                         names_tls_desc = true;
                     } else {
-                        queue.push(s.0);
+                        with alloc = scratch {
+                            queue.push(s.0);
+                        }
                     }
                 }
                 for t in 0..dview.targets() {
@@ -1674,7 +1685,9 @@ impl<'h> SuiteCache<'h> {
                         if target.symbol.0 == tls_desc_sym {
                             names_tls_desc = true;
                         } else {
-                            queue.push(target.symbol.0);
+                            with alloc = scratch {
+                                queue.push(target.symbol.0);
+                            }
                         }
                     }
                 }
@@ -1683,28 +1696,32 @@ impl<'h> SuiteCache<'h> {
                 flat_datums.truncate(datum_from);
                 continue;
             }
-            group_meta.push((sym, datum_from, flat_datums.len(), names_tls_desc));
+            with alloc = scratch {
+                group_meta.push((sym, datum_from, flat_datums.len(), names_tls_desc));
+            }
         }
 
         if group_meta.is_empty() {
             return Ok(0);
         }
 
-        let mut inputs: AVec<'_, GroupInput<'_>> = Vec::with_capacity_in(group_meta.len(), scratch);
+        let mut inputs = with alloc = scratch { CapScratch::with_capacity(group_meta.len()) };
         for &(sym, from, to, names_tls_desc) in group_meta.iter() {
             let Some(entry) = self.pubs.get(&sym) else {
                 continue;
             };
             let datums = flat_datums.get(from..to).unwrap_or(&[]);
-            inputs.push(GroupInput {
-                symbol: sym,
-                record_id: entry.record.0,
-                code_bytes: entry.bytes.as_slice(),
-                values: entry.values.as_slice(),
-                datums,
-                names_tls_desc,
-                slot_flags: 0,
-            });
+            with alloc = scratch {
+                inputs.push(GroupInput {
+                    symbol: sym,
+                    record_id: entry.record.0,
+                    code_bytes: entry.bytes.as_slice(),
+                    values: entry.values.as_slice(),
+                    datums,
+                    names_tls_desc,
+                    slot_flags: 0,
+                });
+            }
         }
         if inputs.is_empty() {
             return Ok(0);
@@ -1730,10 +1747,10 @@ impl<'h> SuiteCache<'h> {
         frontier_bytes: &[u8],
         scratch: Alloc<'_>,
     ) -> Result<bool, ParentError> {
-        let Some(rows) = decode_boot_frontier(frontier_bytes, scratch) else {
+        let Some(rows) = (with alloc = scratch { decode_boot_frontier(frontier_bytes) }) else {
             return Ok(false);
         };
-        let mut walk_rows: AVec<'_, usize> = Vec::with_capacity_in(rows.len(), scratch);
+        let mut walk_rows = with alloc = scratch { CapScratch::with_capacity(rows.len()) };
         for row in rows.iter() {
             let walk_row = match row.declarer {
                 None => self
@@ -1749,7 +1766,9 @@ impl<'h> SuiteCache<'h> {
                         .map_err(|why| ParentError::Walk { symbol: [0; 32], why })?
                 }
             };
-            walk_rows.push(walk_row);
+            with alloc = scratch {
+                walk_rows.push(walk_row);
+            }
         }
         Ok(true)
     }
@@ -1773,10 +1792,9 @@ fn encode_boot_frontier(
     scratch: Alloc<'_>,
     out: &mut AVec<'_, u8>,
 ) {
-    let mut row_to_idx: Map<usize, u32, FixedState, Alloc<'_>> =
-        Map::new(MapOpts { hasher: FixedState, alloc: scratch, capacity: None });
-    let mut ordered: AVec<'_, (usize, Option<u32>)> = Vec::new_in(scratch);
-    let mut chain: AVec<'_, usize> = Vec::new_in(scratch);
+    let mut row_to_idx = guard(blaze_hash::cap::Map::new(), scratch);
+    let mut ordered = with alloc = scratch { CapScratch::new() };
+    let mut chain = with alloc = scratch { CapScratch::new() };
 
     for i in 0..view.slot_count() {
         let slot = view.slot(i);
@@ -1786,29 +1804,33 @@ fn encode_boot_frontier(
         let Some(walk_row) = walk.row_of(&CodeSymbol(slot.symbol)) else {
             continue;
         };
-        if row_to_idx.contains_key(&walk_row) {
+        if row_to_idx.0.contains_key(&walk_row) {
             continue;
         }
         chain.clear();
         let mut cur = Some(walk_row);
         for _ in 0..BOOT_FRONTIER_MAX_CHAIN {
             let Some(r) = cur else { break };
-            if row_to_idx.contains_key(&r) {
+            if row_to_idx.0.contains_key(&r) {
                 break;
             }
-            chain.push(r);
+            with alloc = scratch {
+                chain.push(r);
+            }
             cur = walk.declarer(r);
         }
         for &r in chain.iter().rev() {
-            if row_to_idx.contains_key(&r) {
+            if row_to_idx.0.contains_key(&r) {
                 continue;
             }
-            let parent_idx = walk.declarer(r).and_then(|p| row_to_idx.get(&p).copied());
+            let parent_idx = walk.declarer(r).and_then(|p| row_to_idx.0.get(&p).copied());
             let Ok(idx) = u32::try_from(ordered.len()) else {
                 break;
             };
-            row_to_idx.insert(r, idx);
-            ordered.push((r, parent_idx));
+            with alloc = scratch {
+                row_to_idx.0.insert(r, idx);
+                ordered.push((r, parent_idx));
+            }
         }
     }
 
@@ -1836,7 +1858,7 @@ fn encode_boot_frontier(
     }
 }
 
-fn decode_boot_frontier<'b, 'a>(bytes: &'b [u8], scratch: Alloc<'a>) -> Option<AVec<'a, FrontierRow<'b>>> {
+fn decode_boot_frontier<'b, 'a>(bytes: &'b [u8]) -> Option<CapScratch<'a, FrontierRow<'b>>> using alloc: Alloc<'a> {
     if bytes.len() < BOOT_FRONTIER_HEADER_LEN || bytes.get(0..8) != Some(BOOT_FRONTIER_MAGIC.as_slice()) {
         return None;
     }
@@ -1852,7 +1874,7 @@ fn decode_boot_frontier<'b, 'a>(bytes: &'b [u8], scratch: Alloc<'a>) -> Option<A
         return None;
     }
 
-    let mut rows = Vec::with_capacity_in(count, scratch);
+    let mut rows = CapScratch::with_capacity(count);
     let mut at = BOOT_FRONTIER_HEADER_LEN;
     for row_idx in 0..count {
         let tabled_bytes: [u8; 16] = bytes.get(at..at + 16)?.try_into().ok()?;

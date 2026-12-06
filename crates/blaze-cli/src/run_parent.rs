@@ -69,6 +69,7 @@ use blaze_launch::wire::run::{BYTES_PART_MOST, Declared, Down, Failure, Needed, 
 use blaze_launch::wire::{List, RecordId, WireError, split};
 use blaze_launch::{Slot, Tier};
 use blaze_own::{AVec, Alloc, Vec};
+use blaze_own::cap::Vec as CapVec;
 use blaze_screen::{Answered, Stage, Step, Unwatched, Watch};
 use blaze_typeck::ItemKey;
 use bstd::Cx;
@@ -76,6 +77,7 @@ use bstd::fs::{Content, Dir, Durable, FsError, ReadWrite};
 use bstd::path::{Path, PathError};
 use bstd::procs::Exit;
 
+use crate::guarded::Scratch as CapScratch;
 use crate::run_bytes::{Kept, Sent, SentWhy};
 use crate::run_ids::{NotRunnable, ReadableRunIds, Runnable};
 use crate::start_list::{self, Row, TodayGroup, TodayRows};
@@ -3299,12 +3301,14 @@ impl<'r, 'a, F: Front, D: Folder> Lazy<'r, 'a, F, D> {
         let cold_max_bytes = if parent_depth == 0 { COLD_SPEC_MAX_TEXT_BYTES } else { COLD_DEPTH2_MAX_TEXT_BYTES };
         let next_depth = parent_depth.saturating_add(1);
 
-        let mut expand_queue: AVec<'_, usize> = Vec::new_in(self.alloc);
-        expand_queue.push(row);
+        let mut expand_queue = with alloc = self.alloc { CapScratch::new() };
+        with alloc = self.alloc {
+            expand_queue.push(row);
+        }
         let mut eq_idx = 0usize;
         let mut cached_steps = 0usize;
         let mut cold_begun = 0usize;
-        let mut callees: AVec<'_, (usize, [u8; 32], ItemKey, u64)> = Vec::new_in(self.alloc);
+        let mut callees = with alloc = self.alloc { CapScratch::new() };
 
         while eq_idx < expand_queue.len() {
             if out_callees.len() >= spec_limit
@@ -3326,7 +3330,9 @@ impl<'r, 'a, F: Front, D: Folder> Lazy<'r, 'a, F, D> {
                             continue;
                         }
                         let tabled = started.walk.tabled(idx);
-                        callees.push((idx, sym, tabled, weight));
+                        with alloc = self.alloc {
+                            callees.push((idx, sym, tabled, weight));
+                        }
                     }
                 }
             }
@@ -3352,7 +3358,9 @@ impl<'r, 'a, F: Front, D: Folder> Lazy<'r, 'a, F, D> {
                             out_cached_ready.push(sym);
                             if cached_steps < MAX_CACHED_PASSTHROUGH_STEPS {
                                 cached_steps += 1;
-                                expand_queue.push(callee);
+                                with alloc = self.alloc {
+                                    expand_queue.push(callee);
+                                }
                             }
                         }
                         SpeculativeBegin::Skipped => {}
@@ -3373,7 +3381,9 @@ impl<'r, 'a, F: Front, D: Folder> Lazy<'r, 'a, F, D> {
                             out_cached_ready.push(sym);
                             if cached_steps < MAX_CACHED_PASSTHROUGH_STEPS {
                                 cached_steps += 1;
-                                expand_queue.push(callee);
+                                with alloc = self.alloc {
+                                    expand_queue.push(callee);
+                                }
                             }
                         }
                         SpeculativeBegin::Skipped => {}
@@ -3438,9 +3448,11 @@ impl<'r, 'a, F: Front, D: Folder> Lazy<'r, 'a, F, D> {
 
         let mut planned_weights: ByHash<[u8; 32], u64, Alloc<'_>> = ByHash::new_in(alloc);
         if let Some(weights) = pgo_weights {
-            let mut raw: AVec<'_, ([u8; 32], u64)> = Vec::new_in(alloc);
+            let mut raw = with alloc = alloc { CapScratch::new() };
             weights.for_each(&mut |sym, weight| {
-                raw.push((sym, weight));
+                with alloc = alloc {
+                    raw.push((sym, weight));
+                }
             });
             let budget = blaze_run::pgo_warmup::WarmupBudget {
                 max_jobs: MAX_WARMUP_FRONTIER_STEPS,
@@ -3514,7 +3526,7 @@ impl<'r, 'a, F: Front, D: Folder> Lazy<'r, 'a, F, D> {
 
         // 2. Seed initial frontier from all visible waiting Instance rows in `pgo_weights` or `prior_symbols`.
         let mut seen_rows: ByHash<usize, (), Alloc<'_>> = ByHash::new_in(alloc);
-        let mut frontier: AVec<'_, (usize, [u8; 32], u64)> = Vec::new_in(alloc);
+        let mut frontier = with alloc = alloc { CapScratch::new() };
         if let Some(started) = self.started.as_ref() {
             for row in 0..started.walk.len() {
                 if started.walk.how(row) == How::Waiting && started.walk.kind(row) == RowKind::Instance {
@@ -3522,7 +3534,9 @@ impl<'r, 'a, F: Front, D: Folder> Lazy<'r, 'a, F, D> {
                     if let Some(weight) = eligible_weight(sym)
                         && seen_rows.insert(row, ()).is_none()
                     {
-                        frontier.push((row, sym, weight));
+                        with alloc = alloc {
+                            frontier.push((row, sym, weight));
+                        }
                     }
                 }
             }
@@ -3548,21 +3562,25 @@ impl<'r, 'a, F: Front, D: Folder> Lazy<'r, 'a, F, D> {
             match self.try_begin_speculative(row, 1, spec_limit, spec_limit, shared) {
                 SpeculativeBegin::CachedReady => {
                     out_cached_ready.push((sym, weight));
-                    let mut expand_queue: AVec<'_, usize> = Vec::new_in(alloc);
-                    expand_queue.push(row);
+                    let mut expand_queue = with alloc = alloc { CapScratch::new() };
+                    with alloc = alloc {
+                        expand_queue.push(row);
+                    }
                     let mut eq_idx = 0usize;
                     while eq_idx < expand_queue.len() && steps < MAX_WARMUP_FRONTIER_STEPS {
                         let parent_row = expand_queue[eq_idx];
                         eq_idx += 1;
-                        let mut newly_exposed: AVec<'_, usize> = Vec::new_in(alloc);
+                        let mut newly_exposed = with alloc = alloc { CapScratch::new() };
                         if let Some(started) = self.started.as_ref() {
                             for &callee in started.walk.declared(parent_row) {
                                 if let Ok(cidx) = usize::try_from(callee) {
-                                    newly_exposed.push(cidx);
+                                    with alloc = alloc {
+                                        newly_exposed.push(cidx);
+                                    }
                                 }
                             }
                         }
-                        for cidx in newly_exposed {
+                        for &cidx in newly_exposed.iter() {
                             if steps >= MAX_WARMUP_FRONTIER_STEPS {
                                 break;
                             }
@@ -3587,7 +3605,9 @@ impl<'r, 'a, F: Front, D: Folder> Lazy<'r, 'a, F, D> {
                                 ) {
                                     bstd::error::ignored(why, Ignore::SpeculativePrewarm);
                                 } else {
-                                    expand_queue.push(r);
+                                    with alloc = alloc {
+                                        expand_queue.push(r);
+                                    }
                                 }
                                 continue;
                             }
@@ -3595,7 +3615,9 @@ impl<'r, 'a, F: Front, D: Folder> Lazy<'r, 'a, F, D> {
                             if let Some(cweight) = eligible_weight(csym)
                                 && seen_rows.insert(cidx, ()).is_none()
                             {
-                                frontier.push((cidx, csym, cweight));
+                                with alloc = alloc {
+                                    frontier.push((cidx, csym, cweight));
+                                }
                             }
                         }
                     }
@@ -5474,7 +5496,7 @@ pub(crate) fn ahead_of<'b, F: Front, D: Folder, A: Allocator>(
     today: Option<TodayRows<'b>>,
     lazy: &mut Lazy<'_, '_, F, D>,
     needs: &mut Needs<'_>,
-    kept: &mut AVec<'_, TodayGroup<'b>>,
+    kept: &mut CapVec<TodayGroup<'b>>,
     out: &mut std::vec::Vec<u8, A>,
 ) -> Result<StartHead, ParentError> {
     let Some(today) = today else {
@@ -5499,7 +5521,7 @@ pub(crate) fn ahead_of_closed<'b, F: Front, D: Folder, A: Allocator>(
     closed: &crate::test_cache::VerifiedClosedContents<'_>,
     lazy: &mut Lazy<'_, '_, F, D>,
     needs: &mut Needs<'_>,
-    kept: &mut AVec<'_, TodayGroup<'b>>,
+    kept: &mut CapVec<TodayGroup<'b>>,
     out: &mut std::vec::Vec<u8, A>,
 ) -> Result<StartHead, ParentError> {
     let head = lazy.head()?;
@@ -5514,7 +5536,7 @@ fn place_groups<'b, F: Front, D: Folder, A: Allocator>(
     groups: impl Iterator<Item = TodayGroup<'b>>,
     lazy: &mut Lazy<'_, '_, F, D>,
     needs: &mut Needs<'_>,
-    kept: &mut AVec<'_, TodayGroup<'b>>,
+    kept: &mut CapVec<TodayGroup<'b>>,
     out: &mut std::vec::Vec<u8, A>,
 ) -> Result<(), ParentError> {
     let descriptor = blaze_ladder::symbols::tls_desc_symbol().0;
@@ -5522,10 +5544,12 @@ fn place_groups<'b, F: Front, D: Folder, A: Allocator>(
     let mut on: Set<[u8; 32], BuildKeyHasher, Alloc<'_>> = Set::new(SetOpts { hasher: BuildKeyHasher::default(), alloc: lazy.alloc, capacity: None });
     // Optional opt `(RecordId, values)` overrides aligned 1:1 with `kept` for groups whose
     // opt `CodeRecord` hits CAS (`Front::opt_record_for`), matching `Lazy::publication`.
-    let mut record_overrides: AVec<'_, Option<(RecordId, AVec<'_, u8>)>> = Vec::new_in(lazy.alloc);
-    for _ in 0..kept.len() {
-        record_overrides.push(None);
-    }
+    let alloc = lazy.alloc;
+    let mut record_overrides = with alloc = alloc {
+        let mut overrides = CapScratch::with_capacity(kept.len());
+        overrides.resize(kept.len(), None);
+        overrides
+    };
     for group in groups {
         let view = group.view();
         // Its names first: a group that does not stand is left out before any of its bytes
@@ -5539,7 +5563,7 @@ fn place_groups<'b, F: Front, D: Folder, A: Allocator>(
         // looked for through the folder (its file; or the store, queued to be sent inline),
         // the code row by its key (substituting a cached opt record — positioned or
         // position-free — when present and its position values resolve cleanly).
-        let Lazy { folder, front, store, opt_buf, alloc, .. } = &mut *lazy;
+        let Lazy { folder, front, store, opt_buf, .. } = &mut *lazy;
         folder.begin();
         let mut whole = true;
         for datum in view.data() {
@@ -5551,7 +5575,7 @@ fn place_groups<'b, F: Front, D: Folder, A: Allocator>(
             opt_buf.clear();
             if front.opt_record_for(code.symbol, code.key, opt_buf) && !opt_buf.is_empty() {
                 if let Ok(opt_view) = blaze_tier::record::read(opt_buf.as_slice()) {
-                    let mut opt_vals: AVec<'_, u8> = Vec::new_in(*alloc);
+                    let mut opt_vals: AVec<'_, u8> = Vec::new_in(alloc);
                     let want = opt_view.position_slots().checked_mul(4);
                     let vals_ok = if opt_view.position_slots() == 0 {
                         true
@@ -5585,8 +5609,10 @@ fn place_groups<'b, F: Front, D: Folder, A: Allocator>(
         for datum in view.data() {
             on.insert(datum.symbol.0);
         }
-        kept.push(group);
-        record_overrides.push(opt_override);
+        with alloc = alloc {
+            kept.push(group);
+            record_overrides.push(opt_override);
+        }
     }
     needs.place_ahead_with_records(kept.as_slice(), record_overrides.as_slice(), out)?;
     lazy.placed(kept.as_slice());
@@ -6203,10 +6229,12 @@ impl<'a> Needs<'a> {
         out: &mut WireOut<A>,
     ) -> Result<(), ParentError> {
         self.declare(out)?;
-        let mut all: AVec<'_, Declared> = Vec::with_capacity_in(words.len(), self.alloc);
+        let mut all = with alloc = self.alloc { CapScratch::with_capacity(words.len()) };
         for &symbol in words {
             let slot = self.slot_of(symbol)?;
-            all.push(Declared { symbol, slot });
+            with alloc = self.alloc {
+                all.push(Declared { symbol, slot });
+            }
         }
         let id = self.id();
         Down::Native { library, words: List::of(all.as_slice()) }.encode(id, out)?;

@@ -9,12 +9,15 @@ use std::sync::{Arc, Mutex};
 
 use blaze_build_script::key::CMode;
 use blaze_build_script::probe_check::fake::{FakeChecker, FakeRow, FakeVerdict};
-use blaze_build_script::probe_check::{CheckerId, ProbeAnswer, ProbeChecker, Question};
+use blaze_build_script::probe_check::{CheckerId, ProbeAnswer, ProbeChecker, ProbeKey, Question};
+use blaze_comptime::{Call, Effect, Event, Fuel, Host, HostOpts, Nanos, WireLimits, Words};
 use blaze_ids::ContentId;
-use blaze_own::Alloc;
+use blaze_mem::{Frame, Tag};
+use blaze_own::{Alloc, Erased};
 
-use crate::script_probes::{MemProbeStore, ScriptProbes};
-use crate::script_sandbox::{Refusal, Script, ScriptSandbox, SpawnRefusal};
+use crate::comptime_script::{ComptimeScriptError, TracedDriver, TracedGrantBacking, TracedGrantSlices};
+use crate::script_probes::{MemProbeStore, ProbeReply, ScriptProbes, answer_probe};
+use crate::script_sandbox::{Refusal, Script, ScriptRoot, ScriptSandbox, SpawnRefusal, Tree, dep_mount::DepViews};
 use crate::spawn_route::SpawnSetting;
 use crate::spawn_route_tests::{script, shim};
 
@@ -137,19 +140,21 @@ fn a_rustc_line_the_checker_does_not_model_is_refused_by_its_argument() {
 }
 
 /// `TracedDriver` (`comptime_script.rs`) delegates probes not answered by the fast static table
+fn encode_probe_args_words<'a>(probe_file: &str, alloc: Alloc<'a>) -> crate::guarded::Scratch<'a, u8> {
+    with alloc = alloc {
+        let mut args_buf = crate::guarded::Scratch::new();
+        for a in ["--crate-name", "autocfg_0", "--crate-type=lib", "--out-dir", "/out", "--emit=llvm-ir", "--target", HOST, probe_file] {
+            args_buf.extend_from_slice(a.as_bytes());
+            args_buf.push(0);
+        }
+        args_buf
+    }
+}
+
 /// to `ScriptProbes` (`script_probes::answer_probe`), caches the verdict in `ProbeStore`, and
 /// propagates `ProbeAnswer::Unknown` loudly rather than swallowing it (Issue #2909, Rule 3).
 #[test]
 fn traced_driver_answers_unpinned_probe_via_script_probes_and_caches_it() {
-    use blaze_build_script::probe_check::ProbeKey;
-    use blaze_comptime::{Call, Effect, Event, Fuel, Host, HostOpts, Nanos, WireLimits, Words};
-    use blaze_mem::{Frame, Tag};
-    use blaze_own::Erased;
-
-    use crate::comptime_script::{ComptimeScriptError, TracedDriver, TracedGrantBacking, TracedGrantSlices};
-    use crate::script_sandbox::{ScriptRoot, Tree, dep_mount::DepViews};
-    use crate::script_probes::{ProbeReply, answer_probe};
-
     let checker = Arc::new(Shared(Mutex::new(FakeChecker {
         id: CheckerId(ContentId([0x42; 32])),
         rows: &ROWS,
@@ -246,16 +251,12 @@ fn traced_driver_answers_unpinned_probe_via_script_probes_and_caches_it() {
         host.step(Nanos(1), Event::Frame(hello_body)).expect("step hello");
         driver.drain_effects(&mut host, Nanos(2), alloc, |_| Ok(()))?;
 
-        let mut args_buf = Vec::new();
-        for a in ["--crate-name", "autocfg_0", "--crate-type=lib", "--out-dir", "/out", "--emit=llvm-ir", "--target", HOST, probe_file] {
-            args_buf.extend_from_slice(a.as_bytes());
-            args_buf.push(0);
-        }
+        let args_buf = encode_probe_args_words(probe_file, alloc);
         let mut frame_buf = blaze_own::Vec::new_in(alloc);
         blaze_comptime::wire::write_call(
             &Call::Spawn {
                 program: b"rustc",
-                args: Words::new(&args_buf).expect("args words"),
+                args: Words::new(args_buf.as_slice()).expect("args words"),
                 env: Words::EMPTY,
                 cwd: b"/package",
             },

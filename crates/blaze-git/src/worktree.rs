@@ -22,12 +22,14 @@ use core::cmp::Ordering;
 
 use blaze_git_fetch::{Kind as ObjectKind, Oid, store::Commit};
 use blaze_own::{AString, AVec, Alloc, String, Vec};
+use blaze_own::cap::{String as CapString, Vec as CapVec};
 
 use crate::{
     ErrorKind, GitError, GitFile,
     commit_graph::CommitGraph,
+    guarded::{Guarded, Scratch, guard},
     merge::{
-        BlobMerge, MergeConflict, MergeLimits, MergeOpts, MergeStatus, find_merge_bases,
+        BlobMerge, MergeConflict, MergeLimits, MergeOpts, MergeStatus, find_merge_bases_in,
         merge_blobs, merge_commits,
     },
     objects::{TreeEntry, TreeIter},
@@ -73,10 +75,10 @@ pub fn encode_worktrees(records: &[WorktreeRecord<'_>], out: &mut AVec<'_, u8>) 
     out.extend_from_slice(&(records.len() as u32).to_le_bytes());
 
     for r in records {
-        put_str(out, r.name.as_str());
-        put_str(out, r.path.as_str());
-        put_str(out, r.branch.as_str());
-        put_str(out, r.track_branch.as_str());
+        for field in [&r.name, &r.path, &r.branch, &r.track_branch] {
+            out.extend_from_slice(&(field.len() as u32).to_le_bytes());
+            out.extend_from_slice(field.as_bytes());
+        }
         out.extend_from_slice(&r.base_commit.0);
         out.extend_from_slice(&r.head_commit.0);
         out.extend_from_slice(&r.head_tree.0);
@@ -141,10 +143,10 @@ pub fn decode_worktrees<'a>(
     let mut at = 12usize;
     let mut out = Vec::with_capacity_in(count, alloc);
     for _ in 0..count {
-        let name = read_str(bytes, &mut at, body_end, alloc)?;
-        let path = read_str(bytes, &mut at, body_end, alloc)?;
-        let branch = read_str(bytes, &mut at, body_end, alloc)?;
-        let track_branch = read_str(bytes, &mut at, body_end, alloc)?;
+        let name = read_str(bytes, &mut at, body_end)?;
+        let path = read_str(bytes, &mut at, body_end)?;
+        let branch = read_str(bytes, &mut at, body_end)?;
+        let track_branch = read_str(bytes, &mut at, body_end)?;
         if at + 61 > body_end {
             return Err(mal(at));
         }
@@ -158,10 +160,10 @@ pub fn decode_worktrees<'a>(
         at += 61;
 
         out.push(WorktreeRecord {
-            name,
-            path,
-            branch,
-            track_branch,
+            name: String::from_str_in(name, alloc),
+            path: String::from_str_in(path, alloc),
+            branch: String::from_str_in(branch, alloc),
+            track_branch: String::from_str_in(track_branch, alloc),
             base_commit: Oid(base_raw),
             head_commit: Oid(head_raw),
             head_tree: Oid(tree_raw),
@@ -172,17 +174,11 @@ pub fn decode_worktrees<'a>(
     Ok(out)
 }
 
-fn put_str(out: &mut AVec<'_, u8>, s: &str) {
-    out.extend_from_slice(&(s.len() as u32).to_le_bytes());
-    out.extend_from_slice(s.as_bytes());
-}
-
 fn read_str<'a>(
-    bytes: &[u8],
+    bytes: &'a [u8],
     at: &mut usize,
     end: usize,
-    alloc: Alloc<'a>,
-) -> Result<AString<'a>, GitError> {
+) -> Result<&'a str, GitError> {
     if *at + 4 > end {
         return Err(GitError {
             file: GitFile::Worktree,
@@ -205,7 +201,7 @@ fn read_str<'a>(
         kind: ErrorKind::Malformed,
     })?;
     *at += len;
-    Ok(String::from_str_in(s, alloc))
+    Ok(s)
 }
 
 // ---------------------------------------------------------------------------
@@ -224,8 +220,10 @@ pub fn is_ancestor<'a>(
     if ancestor == descendant {
         return Ok(true);
     }
-    let bases = find_merge_bases(store, graph, ancestor, descendant, limits, alloc)?;
-    Ok(bases.len() == 1 && bases[0] == ancestor)
+    with alloc = alloc {
+        let bases = find_merge_bases_in(store, graph, ancestor, descendant, limits)?;
+        Ok(bases.len() == 1 && bases[0] == ancestor)
+    }
 }
 
 /// Decision produced by [`evaluate_worktree_sync`] for one worktree.
@@ -266,8 +264,9 @@ pub fn commit_tree_oid<'a>(
     commit_oid: Oid,
     alloc: Alloc<'a>,
 ) -> Result<Oid, GitError> {
-    let mut raw = Vec::new_in(alloc);
-    let Some(kind) = store.read_object(&commit_oid, &mut raw)? else {
+    let mut raw = with alloc = alloc { Scratch::new() };
+    let kind = with alloc = alloc { store.read_object_into(&commit_oid, &mut raw) }?;
+    let Some(kind) = kind else {
         return Err(GitError {
             file: GitFile::CommitObject(commit_oid),
             at: 0,
@@ -466,17 +465,18 @@ where
         plan.subtrees_skipped = 1;
         return Ok(plan);
     }
-    diff_trees_for_fs(
-        store,
-        Some(base_tree),
-        Some(target_tree),
-        "",
-        0,
-        &mut read_disk,
-        opts,
-        alloc,
-        &mut plan,
-    )?;
+    with alloc = alloc {
+        diff_trees_for_fs(
+            store,
+            Some(base_tree),
+            Some(target_tree),
+            "",
+            0,
+            &mut read_disk,
+            opts,
+            &mut plan,
+        )
+    }?;
     Ok(plan)
 }
 
@@ -489,9 +489,8 @@ fn diff_trees_for_fs<'a, F>(
     depth: u16,
     read_disk: &mut F,
     opts: MergeOpts<'_>,
-    alloc: Alloc<'a>,
     plan: &mut WorktreeFsPlan<'a>,
-) -> Result<(), GitError>
+) -> Result<(), GitError> using alloc: Alloc<'a>
 where
     F: FnMut(&str) -> Option<DiskFile<'a>>,
 {
@@ -507,8 +506,8 @@ where
         });
     }
 
-    let mut base_raw = Vec::new_in(alloc);
-    let mut target_raw = Vec::new_in(alloc);
+    let mut base_raw = Scratch::new();
+    let mut target_raw = Scratch::new();
     if let Some(bt) = base_tree {
         read_tree_raw(store, bt, &mut base_raw)?;
     }
@@ -531,21 +530,21 @@ where
         match (next_b, next_t) {
             (None, None) => break,
             (Some(b), None) => {
-                handle_base_only(store, b, prefix, depth, read_disk, opts, alloc, plan)?;
+                handle_base_only(store, b, prefix, depth, read_disk, opts, plan)?;
                 next_b = bi.as_mut().unwrap().next_entry()?;
             }
             (None, Some(t)) => {
-                handle_target_only(store, t, prefix, depth, read_disk, opts, alloc, plan)?;
+                handle_target_only(store, t, prefix, depth, read_disk, opts, plan)?;
                 next_t = ti.as_mut().unwrap().next_entry()?;
             }
             (Some(b), Some(t)) => {
                 match git_tree_name_cmp(b.name, b.is_dir(), t.name, t.is_dir()) {
                     Ordering::Less => {
-                        handle_base_only(store, b, prefix, depth, read_disk, opts, alloc, plan)?;
+                        handle_base_only(store, b, prefix, depth, read_disk, opts, plan)?;
                         next_b = bi.as_mut().unwrap().next_entry()?;
                     }
                     Ordering::Greater => {
-                        handle_target_only(store, t, prefix, depth, read_disk, opts, alloc, plan)?;
+                        handle_target_only(store, t, prefix, depth, read_disk, opts, plan)?;
                         next_t = ti.as_mut().unwrap().next_entry()?;
                     }
                     Ordering::Equal => {
@@ -554,28 +553,27 @@ where
                                 plan.subtrees_skipped = plan.subtrees_skipped.saturating_add(1);
                             }
                         } else if b.is_dir() && t.is_dir() {
-                            let sub = join_rel(prefix, b.name, alloc)?;
+                            let sub = join_rel(prefix, b.name)?;
                             diff_trees_for_fs(
                                 store,
                                 Some(b.oid),
                                 Some(t.oid),
-                                sub.as_str(),
+                                sub.0.as_str(),
                                 depth + 1,
                                 read_disk,
                                 opts,
-                                alloc,
                                 plan,
                             )?;
                         } else if b.is_dir() && !t.is_dir() {
-                            handle_base_only(store, b, prefix, depth, read_disk, opts, alloc, plan)?;
-                            handle_target_only(store, t, prefix, depth, read_disk, opts, alloc, plan)?;
+                            handle_base_only(store, b, prefix, depth, read_disk, opts, plan)?;
+                            handle_target_only(store, t, prefix, depth, read_disk, opts, plan)?;
                         } else if !b.is_dir() && t.is_dir() {
-                            handle_base_only(store, b, prefix, depth, read_disk, opts, alloc, plan)?;
-                            handle_target_only(store, t, prefix, depth, read_disk, opts, alloc, plan)?;
+                            handle_base_only(store, b, prefix, depth, read_disk, opts, plan)?;
+                            handle_target_only(store, t, prefix, depth, read_disk, opts, plan)?;
                         } else {
-                            let path = join_rel(prefix, b.name, alloc)?;
+                            let path = join_rel(prefix, b.name)?;
                             reconcile_modified_file(
-                                store, path, b, t, read_disk, opts, alloc, plan,
+                                store, path.0.as_str(), b, t, read_disk, opts, plan,
                             )?;
                         }
                         next_b = bi.as_mut().unwrap().next_entry()?;
@@ -597,30 +595,30 @@ fn handle_base_only<'a, F>(
     depth: u16,
     read_disk: &mut F,
     opts: MergeOpts<'_>,
-    alloc: Alloc<'a>,
     plan: &mut WorktreeFsPlan<'a>,
-) -> Result<(), GitError>
+) -> Result<(), GitError> using alloc: Alloc<'a>
 where
     F: FnMut(&str) -> Option<DiskFile<'a>>,
 {
-    let path = join_rel(prefix, b.name, alloc)?;
+    let path = join_rel(prefix, b.name)?;
+    let path = path.0.as_str();
     if b.is_dir() {
         return diff_trees_for_fs(
             store,
             Some(b.oid),
             None,
-            path.as_str(),
+            path,
             depth + 1,
             read_disk,
             opts,
-            alloc,
             plan,
         );
     }
-    let Some(disk) = read_disk(path.as_str()) else {
+    let Some(disk) = read_disk(path) else {
         // Already deleted locally.
         return Ok(());
     };
+    let path = String::from_str_in(path, alloc);
     if Oid::of(ObjectKind::Blob, &disk.bytes) == b.oid {
         plan.actions.push(FsAction::DeleteFile { path });
     } else {
@@ -641,39 +639,40 @@ fn handle_target_only<'a, F>(
     depth: u16,
     read_disk: &mut F,
     opts: MergeOpts<'_>,
-    alloc: Alloc<'a>,
     plan: &mut WorktreeFsPlan<'a>,
-) -> Result<(), GitError>
+) -> Result<(), GitError> using alloc: Alloc<'a>
 where
     F: FnMut(&str) -> Option<DiskFile<'a>>,
 {
-    let path = join_rel(prefix, t.name, alloc)?;
+    let path = join_rel(prefix, t.name)?;
+    let path = path.0.as_str();
     if t.is_dir() {
         return diff_trees_for_fs(
             store,
             None,
             Some(t.oid),
-            path.as_str(),
+            path,
             depth + 1,
             read_disk,
             opts,
-            alloc,
             plan,
         );
     }
-    let mut t_bytes = Vec::new_in(alloc);
+    let mut t_bytes = Scratch::new();
     read_blob_raw(store, t.oid, &mut t_bytes)?;
-    if let Some(disk) = read_disk(path.as_str()) {
+    if let Some(disk) = read_disk(path) {
         if disk.bytes.as_slice() == t_bytes.as_slice() {
             return Ok(());
         }
         plan.conflicts.push(FsConflict {
-            path,
+            path: String::from_str_in(path, alloc),
             kind: FsConflictKind::UntrackedOverwrite,
             merged_with_markers: None,
         });
         return Ok(());
     }
+    let path = String::from_str_in(path, alloc);
+    let t_bytes = Vec::from_slice_in(&t_bytes, alloc);
     if (t.mode & 0o170000) == 0o120000 {
         plan.actions.push(FsAction::WriteSymlink { path, target: t_bytes });
     } else {
@@ -685,23 +684,22 @@ where
 #[allow(clippy::too_many_arguments)]
 fn reconcile_modified_file<'a, F>(
     store: &impl ObjectStore<'a>,
-    path: AString<'a>,
+    path: &str,
     b: TreeEntry<'_>,
     t: TreeEntry<'_>,
     read_disk: &mut F,
     opts: MergeOpts<'_>,
-    alloc: Alloc<'a>,
     plan: &mut WorktreeFsPlan<'a>,
-) -> Result<(), GitError>
+) -> Result<(), GitError> using alloc: Alloc<'a>
 where
     F: FnMut(&str) -> Option<DiskFile<'a>>,
 {
-    let mut t_bytes = Vec::new_in(alloc);
+    let mut t_bytes = Scratch::new();
     read_blob_raw(store, t.oid, &mut t_bytes)?;
 
-    let Some(disk) = read_disk(path.as_str()) else {
+    let Some(disk) = read_disk(path) else {
         plan.conflicts.push(FsConflict {
-            path,
+            path: String::from_str_in(path, alloc),
             kind: FsConflictKind::DeleteModify,
             merged_with_markers: None,
         });
@@ -715,6 +713,8 @@ where
     }
     // Untouched on disk relative to `base_tree` -> fast-path direct write!
     if disk_oid == b.oid {
+        let path = String::from_str_in(path, alloc);
+        let t_bytes = Vec::from_slice_in(&t_bytes, alloc);
         if (t.mode & 0o170000) == 0o120000 {
             plan.actions.push(FsAction::WriteSymlink { path, target: t_bytes });
         } else {
@@ -724,8 +724,9 @@ where
     }
 
     // Both local disk and upstream modified this file! Run 3-way line-level merge!
-    let mut b_bytes = Vec::new_in(alloc);
+    let mut b_bytes = Scratch::new();
     read_blob_raw(store, b.oid, &mut b_bytes)?;
+    let path = String::from_str_in(path, alloc);
     match merge_blobs(&b_bytes, &disk.bytes, &t_bytes, opts, alloc) {
         BlobMerge::Clean(merged) => {
             plan.auto_merged_files = plan.auto_merged_files.saturating_add(1);
@@ -734,13 +735,13 @@ where
             } else {
                 t.mode
             };
-            plan.actions.push(FsAction::WriteFile { path, mode, bytes: merged });
+            plan.actions.push(FsAction::WriteFile { path, mode, bytes: Vec::from_slice_in(&merged, alloc) });
         }
         BlobMerge::Conflicted(marked) => {
             plan.conflicts.push(FsConflict {
                 path,
                 kind: FsConflictKind::ContentConflict,
-                merged_with_markers: Some(marked),
+                merged_with_markers: Some(Vec::from_slice_in(&marked, alloc)),
             });
         }
         BlobMerge::BinaryConflict => {
@@ -765,9 +766,9 @@ fn normalize_mode(mode: u32) -> u32 {
 fn read_tree_raw<'a>(
     store: &impl ObjectStore<'a>,
     oid: Oid,
-    out: &mut AVec<'a, u8>,
-) -> Result<(), GitError> {
-    let Some(kind) = store.read_object(&oid, out)? else {
+    out: &mut CapVec<u8>,
+) -> Result<(), GitError> using alloc: Alloc<'a> {
+    let Some(kind) = store.read_object_into(&oid, out)? else {
         return Err(GitError {
             file: GitFile::TreeObject(oid),
             at: 0,
@@ -787,9 +788,9 @@ fn read_tree_raw<'a>(
 fn read_blob_raw<'a>(
     store: &impl ObjectStore<'a>,
     oid: Oid,
-    out: &mut AVec<'a, u8>,
-) -> Result<(), GitError> {
-    let Some(kind) = store.read_object(&oid, out)? else {
+    out: &mut CapVec<u8>,
+) -> Result<(), GitError> using alloc: Alloc<'a> {
+    let Some(kind) = store.read_object_into(&oid, out)? else {
         return Err(GitError {
             file: GitFile::LooseObject(oid),
             at: 0,
@@ -806,18 +807,19 @@ fn read_blob_raw<'a>(
     Ok(())
 }
 
-fn join_rel<'a>(prefix: &str, name: &[u8], alloc: Alloc<'a>) -> Result<AString<'a>, GitError> {
+fn join_rel<'a>(prefix: &str, name: &[u8]) -> Result<Guarded<'a, CapString>, GitError>
+using alloc: Alloc<'a> {
     let name_str = core::str::from_utf8(name).map_err(|_| GitError {
         file: GitFile::Worktree,
         at: 0,
         kind: ErrorKind::Malformed,
     })?;
     if prefix.is_empty() {
-        return Ok(String::from_str_in(name_str, alloc));
+        return Ok(guard(CapString::from_str(name_str), alloc));
     }
-    let mut s = String::with_capacity_in(prefix.len() + 1 + name_str.len(), alloc);
-    s.push_str(prefix);
-    s.push('/');
-    s.push_str(name_str);
+    let mut s = guard(CapString::with_capacity(prefix.len() + 1 + name_str.len()), alloc);
+    s.0.push_str(prefix);
+    s.0.push('/');
+    s.0.push_str(name_str);
     Ok(s)
 }

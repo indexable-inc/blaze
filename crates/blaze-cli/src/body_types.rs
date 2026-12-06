@@ -941,10 +941,9 @@ impl TreesSeen {
 impl<'n> LazyTrees<'n> {
     /// `trees` slots, none opened, in `frame`; counted in `seen`.
     pub(crate) fn new(opener: &'n dyn OpenTree, trees: usize, seen: &'n TreesSeen, frame: &'n Frame) -> LazyTrees<'n> {
-        let mut slots: Vec<TreeSlot, &'n Frame> = Vec::with_capacity_in(trees, frame);
-        slots.extend((0..trees).map(|_| TreeSlot::new()));
+        let slots = frame.alloc_slice_fill_with(trees, |_| TreeSlot::new());
         seen.trees.set(u32::try_from(trees).unwrap_or(u32::MAX));
-        LazyTrees { opener, slots: slots.into_bump_slice(), seen }
+        LazyTrees { opener, slots, seen }
     }
 
     /// Tree `k`'s pack (1-based), opened at its first ask; `None` for no such tree, or one that

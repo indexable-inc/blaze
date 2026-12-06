@@ -11,7 +11,7 @@
 //! Every failure returns a typed [`RemoteCheckoutError`] naming the exact specifier, URL, SHA, or
 //! path (rule 19, zero silent fallbacks).
 
-use core::fmt::{self, Write as _};
+use core::fmt;
 use core::sync::atomic::{AtomicU64, Ordering};
 #[cfg(feature = "fetch")]
 use core::time::Duration;
@@ -33,6 +33,8 @@ use blaze_fetch::unpack::{
 use blaze_fetch::Limits as FetchLimits;
 use blaze_fetch::NetFailure;
 use blaze_own::{AString, AVec, Alloc, Erased};
+use blaze_own::cap::String as CapString;
+use crate::guarded::{Guarded, Scratch, format_scratch, guard};
 use blaze_text::Writes as _;
 use bstd::cx::Cx;
 use bstd::fs::{Content, Dir, Durable, EntryKind, Fs, FsError, FsKind, ReadWrite, Unsynced};
@@ -131,26 +133,18 @@ impl fmt::Display for RemoteCheckoutError {
 impl core::error::Error for RemoteCheckoutError {}
 
 /// Pure path helper returning `.blaze/remote-checkouts/<40-hex>` in `alloc`.
-pub(crate) fn checkout_rel_dir<'a>(sha_hex: &str, alloc: Alloc<'a>) -> AString<'a> {
-    let mut out = AString::with_capacity_in(REMOTE_CHECKOUTS.len() + 1 + sha_hex.len(), alloc);
-    out.push_str(REMOTE_CHECKOUTS);
-    out.push('/');
-    out.push_str(sha_hex);
-    out
+pub(crate) fn checkout_rel_dir<'a>(sha_hex: &str, alloc: Alloc<'a>) -> Guarded<'a, CapString> {
+    format_scratch(alloc, format_args!("{REMOTE_CHECKOUTS}/{sha_hex}"))
 }
 
 /// Pure path helper returning `.blaze/remote-checkouts/.stage-<40-hex>-<pid>-<seq>` in `alloc`.
-pub(crate) fn stage_rel_dir<'a>(sha_hex: &str, pid: u32, seq: u64, alloc: Alloc<'a>) -> AString<'a> {
-    let mut out = AString::with_capacity_in(REMOTE_CHECKOUTS.len() + 8 + sha_hex.len() + 32, alloc);
-    let _ = write!(out, "{REMOTE_CHECKOUTS}/.stage-{sha_hex}-{pid}-{seq}");
-    out
+pub(crate) fn stage_rel_dir<'a>(sha_hex: &str, pid: u32, seq: u64, alloc: Alloc<'a>) -> Guarded<'a, CapString> {
+    format_scratch(alloc, format_args!("{REMOTE_CHECKOUTS}/.stage-{sha_hex}-{pid}-{seq}"))
 }
 
 /// Returns the leaf directory name `.stage-<sha_hex>-<pid>-<seq>` beneath [`REMOTE_CHECKOUTS`].
-fn stage_leaf_name<'a>(sha_hex: &str, pid: u32, seq: u64, alloc: Alloc<'a>) -> AString<'a> {
-    let mut out = AString::with_capacity_in(8 + sha_hex.len() + 32, alloc);
-    let _ = write!(out, ".stage-{sha_hex}-{pid}-{seq}");
-    out
+fn stage_leaf_name<'a>(sha_hex: &str, pid: u32, seq: u64, alloc: Alloc<'a>) -> Guarded<'a, CapString> {
+    format_scratch(alloc, format_args!(".stage-{sha_hex}-{pid}-{seq}"))
 }
 
 /// Abbreviated 12-character commit SHA for stderr resolution notes.
@@ -254,15 +248,15 @@ pub(crate) fn prepare_inner<'f>(
         why: format_owned(format_args!("{resolve_err}"), alloc),
     })?;
 
-    let mut last_url = AString::new_in(alloc);
+    let mut last_url = guard(CapString::new(), alloc);
     let mut printed_resolution = false;
     let mut resolved = None;
 
     for _ in 0..RESOLVE_STEPS_MOST {
         let next_event = match effect {
             RemoteEffect::HttpGet { url, headers, max_bytes } => {
-                last_url.clear();
-                last_url.push_str(url.as_str());
+                last_url.0.clear();
+                with alloc = alloc { last_url.0.push_str(url.as_str()); }
                 match http.execute(HttpMethod::Get, url.as_str(), headers, &[], max_bytes, true)? {
                     HttpReply::Response { status, body } => {
                         RemoteEvent::HttpResponse { status, body }
@@ -276,8 +270,8 @@ pub(crate) fn prepare_inner<'f>(
                 }
             }
             RemoteEffect::HttpPost { url, headers, body, max_bytes } => {
-                last_url.clear();
-                last_url.push_str(url.as_str());
+                last_url.0.clear();
+                with alloc = alloc { last_url.0.push_str(url.as_str()); }
                 match http.execute(HttpMethod::Post, url.as_str(), headers, body.as_slice(), max_bytes, true)? {
                     HttpReply::Response { status, body } => {
                         RemoteEvent::HttpResponse { status, body }
@@ -309,7 +303,7 @@ pub(crate) fn prepare_inner<'f>(
         };
 
         effect = machine.step(next_event).map_err(|resolve_err| {
-            map_resolve_error(resolve_err, raw, last_url.as_str(), alloc)
+            map_resolve_error(resolve_err, raw, last_url.0.as_str(), alloc)
         })?;
     }
 
@@ -328,10 +322,10 @@ pub(crate) fn prepare_inner<'f>(
     let checkout_rel = checkout_rel_dir(sha_hex, alloc);
 
     if let Some(archive) = tarball {
-        let download_url = if last_url.is_empty() {
+        let download_url = if last_url.0.is_empty() {
             blaze_fetch::github::tarball_url(spec, sha, alloc).unwrap_or_else(|_| owned_str(raw, alloc))
         } else {
-            owned_str(last_url.as_str(), alloc)
+            owned_str(last_url.0.as_str(), alloc)
         };
         materialize_tarball(
             cx,
@@ -345,7 +339,7 @@ pub(crate) fn prepare_inner<'f>(
         )?;
     }
 
-    open_located(cx, fs, home, checkout_rel.as_str(), alloc, frame)
+    open_located(cx, fs, home, checkout_rel.0.as_str(), alloc, frame)
 }
 
 /// Returns `true` only for explicit loopback plain-HTTP overrides (`http://127.0.0.1...`,
@@ -558,7 +552,7 @@ fn prepare_crate_checkout<'f>(
         )?;
     }
 
-    open_located(cx, fs, home, checkout_rel.as_str(), alloc, frame)
+    open_located(cx, fs, home, checkout_rel.0.as_str(), alloc, frame)
 }
 
 /// Maps a [`RemoteResolveError`] to [`RemoteCheckoutError::Http`] (when HTTP-caused) or
@@ -611,16 +605,13 @@ fn has_complete_checkout(
     sha_hex: &str,
     alloc: Alloc<'static>,
 ) -> Result<bool, RemoteCheckoutError> {
-    let mut sentinel_rel = AString::with_capacity_in(sha_hex.len() + 1 + COMPLETE_SENTINEL.len(), alloc);
-    sentinel_rel.push_str(sha_hex);
-    sentinel_rel.push('/');
-    sentinel_rel.push_str(COMPLETE_SENTINEL);
-    let sentinel_path = make_path(sentinel_rel.as_str(), alloc)?;
+    let sentinel_rel = format_scratch(alloc, format_args!("{sha_hex}/{COMPLETE_SENTINEL}"));
+    let sentinel_path = make_path(sentinel_rel.0.as_str(), alloc)?;
     match checkouts_dir.stat(cx, &sentinel_path) {
         Ok(Some(meta)) => Ok(!meta.dir),
         Ok(None) => Ok(false),
         Err(error) if matches!(error.kind, FsKind::NotFound | FsKind::NotADirectory) => Ok(false),
-        Err(error) => Err(RemoteCheckoutError::Fs { path: sentinel_rel, error }),
+        Err(error) => Err(RemoteCheckoutError::Fs { path: owned_str(sentinel_rel.0.as_str(), alloc), error }),
     }
 }
 
@@ -663,15 +654,15 @@ fn materialize_tarball(
     let pid = if cx.is_simulated() { 0 } else { std::process::id() };
     let seq = STAGE_SEQ.fetch_add(1, Ordering::Relaxed);
     let stage_leaf = stage_leaf_name(sha_hex, pid, seq, alloc);
-    let stage_leaf_path = make_path(stage_leaf.as_str(), alloc)?;
+    let stage_leaf_path = make_path(stage_leaf.0.as_str(), alloc)?;
     let stage_rel = stage_rel_dir(sha_hex, pid, seq, alloc);
 
     checkouts_dir
         .make_dir(cx, &stage_leaf_path, Durable::No)
-        .map_err(|error| RemoteCheckoutError::Fs { path: owned_str(stage_rel.as_str(), alloc), error })?;
+        .map_err(|error| RemoteCheckoutError::Fs { path: owned_str(stage_rel.0.as_str(), alloc), error })?;
 
     let stage_dir = checkouts_dir.subdir(&stage_leaf_path);
-    let abs_stage = bstd::mem::format_in!(frame, "{}/{}", home.trim_end_matches('/'), stage_rel.as_str());
+    let abs_stage = bstd::mem::format_in!(frame, "{}/{}", home.trim_end_matches('/'), stage_rel.0.as_str());
 
     let unpack_res = unpack_tarball_into_stage(
         cx,
@@ -690,17 +681,15 @@ fn materialize_tarball(
 
     // Write the completion sentinel LAST inside the stage directory before atomic publication.
     let sentinel_path = make_path(COMPLETE_SENTINEL, alloc)?;
-    let mut sentinel_body = AString::with_capacity_in(sha_hex.len() + 1, alloc);
-    sentinel_body.push_str(sha_hex);
-    sentinel_body.push('\n');
+    let sentinel_body = format_scratch(alloc, format_args!("{sha_hex}\n"));
     if let Err(error) = stage_dir.publish_unsynced(
         cx,
         &sentinel_path,
-        Content::bytes(sentinel_body.as_bytes()),
+        Content::bytes(sentinel_body.0.as_bytes()),
         Unsynced::No,
     ) {
         let _ = remove_dir_tree(cx, checkouts_dir, &stage_leaf_path, 0);
-        let mut full = owned_str(stage_rel.as_str(), alloc);
+        let mut full = owned_str(stage_rel.0.as_str(), alloc);
         full.push('/');
         full.push_str(COMPLETE_SENTINEL);
         return Err(RemoteCheckoutError::Fs { path: full, error });
@@ -720,7 +709,7 @@ fn materialize_tarball(
             } else {
                 let _ = remove_dir_tree(cx, checkouts_dir, &stage_leaf_path, 0);
                 Err(RemoteCheckoutError::Fs {
-                    path: checkout_rel_dir(sha_hex, alloc),
+                    path: format_owned(format_args!("{REMOTE_CHECKOUTS}/{sha_hex}"), alloc),
                     error: rename_err,
                 })
             }
@@ -856,9 +845,9 @@ struct StageUnpacker<'a> {
     sha_hex: &'a str,
     url: &'a str,
     alloc: Alloc<'static>,
-    pending_path: Option<AString<'static>>,
+    pending_path: Option<Guarded<'static, CapString>>,
     pending_exec: bool,
-    buf: AVec<'static, u8>,
+    buf: Scratch<'static, u8>,
 }
 
 impl<'a> StageUnpacker<'a> {
@@ -879,7 +868,7 @@ impl<'a> StageUnpacker<'a> {
             alloc,
             pending_path: None,
             pending_exec: false,
-            buf: AVec::new_in(alloc),
+            buf: with alloc = alloc { Scratch::new() },
         }
     }
 
@@ -895,13 +884,16 @@ impl<'a> StageUnpacker<'a> {
         self.flush_pending_file()?;
         self.buf.clear();
         if let Ok(cap) = usize::try_from(size) {
-            self.buf.try_reserve(cap).map_err(|alloc_err| RemoteCheckoutError::Unpack {
+            let reserved = with alloc = self.alloc { self.buf.try_reserve(cap) };
+            reserved.map_err(|alloc_err| RemoteCheckoutError::Unpack {
                 sha: owned_str(self.sha_hex, self.alloc),
                 url: owned_str(self.url, self.alloc),
                 why: format_owned(format_args!("reserving {size} bytes for `{rel_path}`: {alloc_err}"), self.alloc),
             })?;
         }
-        self.pending_path = Some(owned_str(rel_path, self.alloc));
+        self.pending_path = Some(with alloc = self.alloc {
+            guard(CapString::from_str(rel_path), self.alloc)
+        });
         self.pending_exec = (mode & 0o111) != 0;
         Ok(())
     }
@@ -910,7 +902,8 @@ impl<'a> StageUnpacker<'a> {
         if self.pending_path.is_none() || bytes.is_empty() {
             return Ok(());
         }
-        self.buf.try_extend_from_slice(bytes).map_err(|alloc_err| RemoteCheckoutError::Unpack {
+        let appended = with alloc = self.alloc { self.buf.try_extend_from_slice(bytes) };
+        appended.map_err(|alloc_err| RemoteCheckoutError::Unpack {
             sha: owned_str(self.sha_hex, self.alloc),
             url: owned_str(self.url, self.alloc),
             why: format_owned(format_args!("buffering file data: {alloc_err}"), self.alloc),
@@ -928,11 +921,8 @@ impl<'a> StageUnpacker<'a> {
         }
         #[cfg(unix)]
         if !self.cx.is_simulated() {
-            let mut abs_link = AString::with_capacity_in(self.abs_stage_dir.len() + 1 + rel_path.len(), self.alloc);
-            abs_link.push_str(self.abs_stage_dir);
-            abs_link.push('/');
-            abs_link.push_str(rel_path);
-            std::os::unix::fs::symlink(target, abs_link.as_str()).map_err(|io_err| {
+            let abs_link = format_scratch(self.alloc, format_args!("{}/{rel_path}", self.abs_stage_dir));
+            std::os::unix::fs::symlink(target, abs_link.0.as_str()).map_err(|io_err| {
                 RemoteCheckoutError::Unpack {
                     sha: owned_str(self.sha_hex, self.alloc),
                     url: owned_str(self.url, self.alloc),
@@ -965,21 +955,17 @@ impl<'a> StageUnpacker<'a> {
         let exec = self.pending_exec;
         self.pending_exec = false;
 
-        let path = make_path(rel_path.as_str(), self.alloc)?;
+        let path = make_path(rel_path.0.as_str(), self.alloc)?;
         self.stage_dir
             .publish_unsynced(self.cx, &path, Content::bytes(self.buf.as_slice()), Unsynced::No)
-            .map_err(|error| RemoteCheckoutError::Fs { path: owned_str(rel_path.as_str(), self.alloc), error })?;
+            .map_err(|error| RemoteCheckoutError::Fs { path: owned_str(rel_path.0.as_str(), self.alloc), error })?;
         self.buf.clear();
 
         if exec && !self.cx.is_simulated() {
             #[cfg(unix)]
             {
-                let mut abs_file =
-                    AString::with_capacity_in(self.abs_stage_dir.len() + 1 + rel_path.len(), self.alloc);
-                abs_file.push_str(self.abs_stage_dir);
-                abs_file.push('/');
-                abs_file.push_str(rel_path.as_str());
-                chmod_executable(abs_file.as_str(), self.sha_hex, self.url, self.alloc)?;
+                let abs_file = format_scratch(self.alloc, format_args!("{}/{}", self.abs_stage_dir, rel_path.0.as_str()));
+                chmod_executable(abs_file.0.as_str(), self.sha_hex, self.url, self.alloc)?;
             }
         }
         Ok(())
@@ -1253,7 +1239,7 @@ mod tests {
     fn checkout_rel_dir_formats_under_remote_checkouts() {
         let alloc = blaze_own::testing::heap().alloc();
         let rel = checkout_rel_dir(SHA_40, alloc);
-        assert_eq!(rel.as_str(), std::format!("{}/{SHA_40}", blaze_paths::home::REMOTE_CHECKOUTS));
+        assert_eq!(rel.0.as_str(), std::format!("{}/{SHA_40}", blaze_paths::home::REMOTE_CHECKOUTS));
     }
 
     #[test]
@@ -1261,7 +1247,7 @@ mod tests {
         let alloc = blaze_own::testing::heap().alloc();
         let rel = stage_rel_dir(SHA_40, 4242, 7, alloc);
         assert_eq!(
-            rel.as_str(),
+            rel.0.as_str(),
             std::format!("{}/.stage-{SHA_40}-4242-7", blaze_paths::home::REMOTE_CHECKOUTS)
         );
     }

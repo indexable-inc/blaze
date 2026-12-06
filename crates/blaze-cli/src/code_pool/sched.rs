@@ -17,7 +17,8 @@ use core::time::Duration;
 
 use blaze_engine::code_pool::relay::{self as code_relay, Relay as PoolRelay, RelayError, Reply};
 use blaze_engine::code_pool::{Affinity, Child, CodeKey as EngineCodeKey, Time, Worker};
-use blaze_engine::{SMap, SVec};
+use blaze_engine::SMap;
+use crate::guarded::Scratch;
 use blaze_ladder::code_records::CodeKey;
 use blaze_ladder::front2::program::lazy::SharedLazyFrontHandle;
 use blaze_ladder::run::closure::AffinityScheduler;
@@ -220,7 +221,7 @@ impl BatchWalkDriver {
         let active_slots = ActiveWorkerSlots::new_in(max_workers, reporter.is_active(), shared);
 
         let scope = cx.scope();
-        let mut tasks = Vec::with_capacity_in(max_workers, heap.alloc());
+        let mut tasks = with alloc = heap.alloc() { Scratch::with_capacity(max_workers) };
         for worker_id in 0..max_workers {
             let Some(jobs_ref) = inboxes.get(worker_id) else {
                 break;
@@ -253,7 +254,7 @@ impl BatchWalkDriver {
                     heap,
                 )
             }) {
-                Ok(task) => tasks.push(task),
+                Ok(task) => with alloc = heap.alloc() { tasks.push(task) },
                 Err(_) => break,
             }
         }
@@ -413,9 +414,11 @@ impl BatchWalkDriver {
         procs_relay.close();
         while done_ch.try_recv().is_ok() {}
         let ending = cx.until(pool_clock.deadline_after(config.end_wait));
-        for task in tasks {
+        while !tasks.is_empty() {
+            let task = tasks.remove_shift(0);
             let _ = task.join(&ending);
         }
+        drop(tasks);
         let _ = scope.join(&ending);
         run_res
     }
@@ -601,7 +604,7 @@ pub(crate) struct TieredJitPool<'s, 'n, 't, G, B> {
     channels: Arc<TieredJitChannels<'t, G, B>, SharedAlloc<'static>>,
     compile_spawned: usize,
     tier_up_spawned: usize,
-    tasks: Vec<Task<'s, ()>, Alloc<'static>>,
+    tasks: Scratch<'static, Task<'s, ()>>,
 }
 
 impl<G, B> Drop for TieredJitPool<'_, '_, '_, G, B> {
@@ -871,8 +874,7 @@ impl TieredJitDriver {
         let procs_side = ProcsSide::of(procs);
         let started_ns = clock.now_ns();
         let hand_wait = INTERACTIVE_HAND_WAIT;
-        let mut tasks: Vec<Task<'s, ()>, Alloc<'static>> =
-            Vec::with_capacity_in(total_slots, heap.alloc());
+        let mut tasks = with alloc = heap.alloc() { Scratch::with_capacity(total_slots) };
 
         let mut compile_spawned = 0usize;
         for w in 0..compile_want {
@@ -901,7 +903,7 @@ impl TieredJitDriver {
                 )
             }) {
                 Ok(task) => {
-                    tasks.push(task);
+                    with alloc = heap.alloc() { tasks.push(task) };
                     compile_spawned += 1;
                 }
                 Err(_) => break,
@@ -947,7 +949,7 @@ impl TieredJitDriver {
                 },
             ) {
                 Ok(task) => {
-                    tasks.push(task);
+                    with alloc = heap.alloc() { tasks.push(task) };
                     tier_up_spawned += 1;
                 }
                 Err(_) => break,
@@ -1014,7 +1016,7 @@ pub(crate) struct CachedLirTierPool<'s, 't> {
     shared: SharedAlloc<'static>,
     channels: Arc<CachedLirChannels<'t>, SharedAlloc<'static>>,
     spawned: usize,
-    tasks: Vec<Task<'s, ()>, Alloc<'static>>,
+    tasks: Scratch<'static, Task<'s, ()>>,
 }
 
 impl Drop for CachedLirTierPool<'_, '_> {
@@ -1150,7 +1152,7 @@ impl CachedLirTierDriver {
             },
             shared,
         );
-        let mut tasks: Vec<Task<'s, ()>, Alloc<'static>> = Vec::with_capacity_in(want, heap.alloc());
+        let mut tasks = with alloc = heap.alloc() { Scratch::with_capacity(want) };
         let mut spawned = 0usize;
         for tw in 0..want {
             let chans = Arc::clone(&channels);
@@ -1174,7 +1176,7 @@ impl CachedLirTierDriver {
                 },
             ) {
                 Ok(task) => {
-                    tasks.push(task);
+                    with alloc = heap.alloc() { tasks.push(task) };
                     spawned += 1;
                 }
                 Err(_) => break,
@@ -1301,9 +1303,9 @@ pub(crate) struct MultiSuitePool<'s, 'n> {
     channels: Arc<MultiSuiteChannels, SharedAlloc<'static>>,
     relay: RefCell<PoolRelay<'static, SuiteRequest, CodeRefusal>>,
     entry_suite: RefCell<SMap<'static, EngineCodeKey, SuiteId>>,
-    child_key: RefCell<SVec<'static, Option<EngineCodeKey>>>,
+    child_key: RefCell<Scratch<'static, Option<EngineCodeKey>>>,
     fault: Cell<Option<RelayError>>,
-    tasks: Vec<Task<'s, ()>, Alloc<'static>>,
+    tasks: Scratch<'static, Task<'s, ()>>,
 }
 
 impl Drop for MultiSuitePool<'_, '_> {
@@ -1526,8 +1528,7 @@ impl MultiSuiteDriver {
         let procs_side = ProcsSide::of(procs);
         let hand_wait = config.hand_wait;
 
-        let mut tasks: Vec<Task<'s, ()>, Alloc<'static>> =
-            Vec::with_capacity_in(want_workers, heap.alloc());
+        let mut tasks = with alloc = heap.alloc() { Scratch::with_capacity(want_workers) };
         for w in 0..want_workers {
             let chans = Arc::clone(&channels);
             match scope.must_overlap(
@@ -1551,7 +1552,7 @@ impl MultiSuiteDriver {
                     )
                 },
             ) {
-                Ok(task) => tasks.push(task),
+                Ok(task) => with alloc = heap.alloc() { tasks.push(task) },
                 Err(_) => break,
             }
         }
@@ -1578,7 +1579,8 @@ impl MultiSuiteDriver {
             Err(err) => {
                 channels.close();
                 let ending = cx.until(clock.deadline_after(INTERACTIVE_HAND_WAIT));
-                for task in tasks {
+                while !tasks.is_empty() {
+                    let task = tasks.remove_shift(0);
                     let _ = task.join(&ending);
                 }
                 return Err(MultiSuiteError::Relay(err));
@@ -1591,14 +1593,18 @@ impl MultiSuiteDriver {
             if let Err(err) = relay.exited(start_time, Child(c)) {
                 channels.close();
                 let ending = cx.until(clock.deadline_after(INTERACTIVE_HAND_WAIT));
-                for task in tasks {
+                while !tasks.is_empty() {
+                    let task = tasks.remove_shift(0);
                     let _ = task.join(&ending);
                 }
                 return Err(MultiSuiteError::Relay(err));
             }
         }
-        let mut child_key = SVec::with_capacity_in(config.children, shared);
-        child_key.resize(config.children, None);
+        let child_key = with alloc = heap.alloc() {
+            let mut keys = Scratch::with_capacity(config.children);
+            keys.resize(config.children, None);
+            keys
+        };
 
         Ok(MultiSuitePool {
             cx,

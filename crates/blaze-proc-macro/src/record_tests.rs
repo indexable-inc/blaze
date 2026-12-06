@@ -239,7 +239,7 @@ fn run_concurrent_repair_trial(plant: RecordPlant) -> Result<(), &'static str> {
     let frame = blaze_mem::Frame::new(blaze_mem::Tag::Other).map_err(|_| "frame")?;
     let erased = blaze_own::Erased::new(&frame);
     let f_alloc = erased.handle();
-    let repair_res = s_clean.repair_c_probe_after_invalid(&name, want_b, f_alloc);
+    let repair_res = with alloc = f_alloc { s_clean.repair_c_probe_after_invalid(&name, want_b) };
     let _ = std::fs::remove_dir_all(&dir_path);
     match repair_res {
         Err(FilesError::OtherBytes { .. }) => Ok(()),
@@ -303,7 +303,7 @@ fn c_probe_repair_sim_program(io: &Io, plant: RecordPlant) -> Result<(), FilesEr
         // commit MUST be rejected with `OtherBytes` once it enters the locked repair check.
         let mut conflict = std::vec::Vec::from(want);
         conflict.push(0x5A);
-        match store.repair_c_probe_after_invalid(&name, &conflict, alloc) {
+        match (with alloc = alloc { store.repair_c_probe_after_invalid(&name, &conflict) }) {
             Err(FilesError::OtherBytes { .. }) => {}
             Ok(()) => assert!(
                 false,
@@ -514,12 +514,14 @@ fn c_probe_cross_world_sim_program(io: &Io, planted_shared_temp: bool) -> Result
     };
     check_oracle(&store)?;
 
-    let seal_payload = |body: &[u8]| -> blaze_own::AVec<'_, u8> {
+    let seal_payload = |body: &[u8]| {
         let seal = blaze_ids::ContentId::of(super::SEAL, body).0;
-        let mut out = blaze_own::AVec::with_capacity_in(body.len() + seal.len(), alloc);
-        out.extend_from_slice(body);
-        out.extend_from_slice(&seal);
-        out
+        with alloc = alloc {
+            let mut out = crate::guarded::Scratch::with_capacity(body.len() + seal.len());
+            out.extend_from_slice(body);
+            out.extend_from_slice(&seal);
+            out
+        }
     };
 
     for k in 0..8u32 {
@@ -549,10 +551,10 @@ fn c_probe_cross_world_sim_program(io: &Io, planted_shared_temp: bool) -> Result
 
         // Both peers stage concurrently BEFORE either calls `Effect::Link`.
         let staged_a = dir_a
-            .stage_publish_if_absent(&cx_a, &rel, bstd::fs::Content::bytes(&sealed_a), bstd::fs::Durable::Yes)
+            .stage_publish_if_absent(&cx_a, &rel, bstd::fs::Content::bytes(sealed_a.as_slice()), bstd::fs::Durable::Yes)
             .map_err(|_| FilesError::NoTree)?;
         let staged_b = dir_b
-            .stage_publish_if_absent(&cx_b, &rel, bstd::fs::Content::bytes(&sealed_b), bstd::fs::Durable::Yes)
+            .stage_publish_if_absent(&cx_b, &rel, bstd::fs::Content::bytes(sealed_b.as_slice()), bstd::fs::Durable::Yes)
             .map_err(|_| FilesError::NoTree)?;
 
         // Exercise both finish interleavings across keys.
@@ -821,7 +823,7 @@ fn proc_macro_reuses_caller_sim_io_without_opening_native_worlds() {
         )
         .expect("fresh_folder on Sim");
         bstd::test::assert_eq!(out_folder.as_str(), "/work/out/k1");
-        guard.push_dir(blaze_own::AString::from_str_in("out/k1", alloc));
+        guard.push_dir("out/k1");
 
         // Write a file under `/work/out/k1/gen.h` through the same Sim Dir.
         let out_dir = super::subdir_for_abs(&fs_root, "/work/out/k1").expect("out dir");
@@ -836,7 +838,7 @@ fn proc_macro_reuses_caller_sim_io_without_opening_native_worlds() {
 
         let (_dirs, files) = crate::native_script::walk_tree(&out_dir, alloc).expect("walk_tree on Sim");
         bstd::test::assert_eq!(files.len(), 1);
-        bstd::test::assert_eq!(files[0].as_str(), "gen.h");
+        bstd::test::assert_eq!(files[0].0.as_str(), "gen.h");
 
         let mut outputs = blaze_build_script::Outputs::new_in("/target/out", alloc);
         let stored = crate::native_script::store_out_dir(

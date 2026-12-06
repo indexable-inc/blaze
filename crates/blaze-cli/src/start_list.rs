@@ -89,7 +89,7 @@ use blaze_ladder::run::special::{EntryForm, EntryLine, StartHead};
 use blaze_launch::wire::RecordId;
 use blaze_launch::wire::data::Datum;
 use blaze_launch::wire::run::Symbol;
-use blaze_own::{AVec, Alloc, Vec};
+use blaze_own::{AVec, Alloc};
 
 /// The list's magic: the form's name; its version follows it ([`VERSION`]).
 pub(crate) const MAGIC: [u8; 8] = *b"blzstart";
@@ -421,10 +421,10 @@ struct Spans {
 /// groups (each part in one arena), so a group is whole by construction: there is no row of
 /// data or names without its code row to push.
 pub(crate) struct Rows<'a> {
-    data: AVec<'a, Datum>,
-    named: AVec<'a, Symbol>,
-    values: AVec<'a, u8>,
-    groups: AVec<'a, Spans>,
+    data: crate::guarded::Scratch<'a, Datum>,
+    named: crate::guarded::Scratch<'a, Symbol>,
+    values: crate::guarded::Scratch<'a, u8>,
+    groups: crate::guarded::Guarded<'a, blaze_own::cap::Vec<Spans>>,
     /// The rows the groups take in a list.
     rows: usize,
 }
@@ -438,7 +438,15 @@ fn span(start: usize, end: usize) -> (u32, u32) {
 
 impl<'a> Rows<'a> {
     pub(crate) fn new_in(alloc: Alloc<'a>) -> Rows<'a> {
-        Rows { data: Vec::new_in(alloc), named: Vec::new_in(alloc), values: Vec::new_in(alloc), groups: Vec::new_in(alloc), rows: 0 }
+        with alloc = alloc {
+            Rows {
+                data: crate::guarded::Scratch::new(),
+                named: crate::guarded::Scratch::new(),
+                values: crate::guarded::Scratch::new(),
+                groups: crate::guarded::guard(blaze_own::cap::Vec::new(), alloc),
+                rows: 0,
+            }
+        }
     }
 
     /// A code row with no data and naming nothing, after the others; past [`MOST_ROWS`]
@@ -462,10 +470,18 @@ impl<'a> Rows<'a> {
             return Err(CapError::Full { symbol: row.symbol });
         }
         let at = (self.data.len(), self.named.len(), self.values.len());
-        self.data.extend_from_slice(data);
-        self.named.extend_from_slice(named);
-        self.values.extend_from_slice(values);
-        self.groups.push(Spans { data: span(at.0, self.data.len()), named: span(at.1, self.named.len()), values: span(at.2, self.values.len()), code: row });
+        let alloc = self.groups.1;
+        with alloc = alloc {
+            self.data.extend_from_slice(data);
+            self.named.extend_from_slice(named);
+            self.values.extend_from_slice(values);
+            self.groups.0.push(Spans {
+                data: span(at.0, self.data.len()),
+                named: span(at.1, self.named.len()),
+                values: span(at.2, self.values.len()),
+                code: row,
+            });
+        }
         self.rows += Rows::group_rows(data.len(), named.len(), values.len());
         Ok(())
     }
@@ -489,13 +505,13 @@ impl<'a> Rows<'a> {
     /// Whether no group was pushed.
     #[cfg(test)]
     pub(crate) fn is_empty(&self) -> bool {
-        self.groups.is_empty()
+        self.groups.0.is_empty()
     }
 
     /// The groups, in the order pushed.
     pub(crate) fn groups(&self) -> impl ExactSizeIterator<Item = Group<'_>> + Clone + '_ {
         let range = |(from, to): (u32, u32)| from as usize..to as usize;
-        self.groups.iter().map(move |at| Group { data: &self.data[range(at.data)], named: &self.named[range(at.named)], values: &self.values[range(at.values)], code: at.code })
+        self.groups.0.iter().map(move |at| Group { data: &self.data[range(at.data)], named: &self.named[range(at.named)], values: &self.values[range(at.values)], code: at.code })
     }
 
     /// Every row as a [`Line`], in list order: a test's view.
@@ -507,7 +523,7 @@ impl<'a> Rows<'a> {
     /// The groups as a list under `certificate` with the run's `head`, onto the end of `out`
     /// ([`encode`], with nothing gathered first).
     pub(crate) fn encode(&self, certificate: &Certificate, head: StartHead, out: &mut AVec<'_, u8>) -> Result<(), CapError> {
-        encode_groups(certificate, head, self.groups(), out)
+        encode_groups(certificate, head, self.groups(), |bytes| out.extend_from_slice(bytes))
     }
 }
 
@@ -516,10 +532,10 @@ impl<'a> Rows<'a> {
 /// row (a group's data rows, its named rows, its values rows, its code row). Groups past
 /// [`MOST_ROWS`] rows are refused, naming the first that does not fit, and nothing is written.
 pub(crate) fn encode(certificate: &Certificate, head: StartHead, groups: &[Group<'_>], out: &mut AVec<'_, u8>) -> Result<(), CapError> {
-    encode_groups(certificate, head, groups.iter().copied(), out)
+    encode_groups(certificate, head, groups.iter().copied(), |bytes| out.extend_from_slice(bytes))
 }
 
-fn encode_groups<'g>(certificate: &Certificate, head: StartHead, groups: impl Iterator<Item = Group<'g>> + Clone, out: &mut AVec<'_, u8>) -> Result<(), CapError> {
+fn encode_groups<'g>(certificate: &Certificate, head: StartHead, groups: impl Iterator<Item = Group<'g>> + Clone, mut out: impl FnMut(&[u8])) -> Result<(), CapError> {
     let mut count = 0usize;
     for group in groups.clone() {
         count += group.rows();
@@ -527,18 +543,18 @@ fn encode_groups<'g>(certificate: &Certificate, head: StartHead, groups: impl It
             return Err(CapError::Full { symbol: group.code.symbol });
         }
     }
-    put_head(certificate.bytes(), head, count, out);
+    put_head(certificate.bytes(), head, count, &mut out);
     for group in groups {
         for datum in group.data {
-            put_symbol_row(RowKind::Datum, datum.symbol, datum.record.0, [0u8; 32], out);
+            put_symbol_row(RowKind::Datum, datum.symbol, datum.record.0, [0u8; 32], &mut out);
         }
         for symbol in group.named {
-            put_symbol_row(RowKind::Named, *symbol, [0u8; 32], [0u8; 32], out);
+            put_symbol_row(RowKind::Named, *symbol, [0u8; 32], [0u8; 32], &mut out);
         }
         for chunk in Values::rows(group.values) {
-            put_values_row(chunk, out);
+            put_values_row(chunk, &mut out);
         }
-        put_symbol_row(RowKind::Code, group.code.symbol, group.code.key.0.0, group.code.record.0, out);
+        put_symbol_row(RowKind::Code, group.code.symbol, group.code.key.0.0, group.code.record.0, &mut out);
     }
     Ok(())
 }
@@ -549,55 +565,59 @@ fn encode_groups<'g>(certificate: &Certificate, head: StartHead, groups: impl It
 /// first row past the cap with a symbol, as [`encode`] does.
 #[cfg(test)]
 pub(crate) fn encode_lines<L: Copy + Into<Line>>(certificate: &Certificate, head: StartHead, rows: &[L], out: &mut AVec<'_, u8>) -> Result<(), CapError> {
+    encode_lines_to(certificate, head, rows, |bytes| out.extend_from_slice(bytes))
+}
+
+#[cfg(test)]
+fn encode_lines_to<L: Copy + Into<Line>>(certificate: &Certificate, head: StartHead, rows: &[L], mut out: impl FnMut(&[u8])) -> Result<(), CapError> {
     if rows.len() > MOST_ROWS {
         let past = rows[MOST_ROWS..].iter().find_map(|past| Into::<Line>::into(*past).symbol());
         return Err(CapError::Full { symbol: past.expect("a test's rows past the cap hold a row with a symbol") });
     }
-    put_head(certificate.bytes(), head, rows.len(), out);
+    put_head(certificate.bytes(), head, rows.len(), &mut out);
     for row in rows {
         match Into::<Line>::into(*row) {
-            Line::Code(row) => put_symbol_row(RowKind::Code, row.symbol, row.key.0.0, row.record.0, out),
-            Line::Datum(datum) => put_symbol_row(RowKind::Datum, datum.symbol, datum.record.0, [0u8; 32], out),
-            Line::Named(symbol) => put_symbol_row(RowKind::Named, symbol, [0u8; 32], [0u8; 32], out),
-            Line::Values(values) => put_values_row(values, out),
+            Line::Code(row) => put_symbol_row(RowKind::Code, row.symbol, row.key.0.0, row.record.0, &mut out),
+            Line::Datum(datum) => put_symbol_row(RowKind::Datum, datum.symbol, datum.record.0, [0u8; 32], &mut out),
+            Line::Named(symbol) => put_symbol_row(RowKind::Named, symbol, [0u8; 32], [0u8; 32], &mut out),
+            Line::Values(values) => put_values_row(values, &mut out),
         }
     }
     Ok(())
 }
 
 /// A row of kind `kind`: its symbol, then two words.
-fn put_symbol_row(kind: RowKind, symbol: Symbol, first: [u8; 32], second: [u8; 32], out: &mut AVec<'_, u8>) {
-    out.push(kind as u8);
-    out.extend_from_slice(&symbol.0);
-    out.extend_from_slice(&first);
-    out.extend_from_slice(&second);
+fn put_symbol_row(kind: RowKind, symbol: Symbol, first: [u8; 32], second: [u8; 32], out: &mut impl FnMut(&[u8])) {
+    out(&[kind as u8]);
+    out(&symbol.0);
+    out(&first);
+    out(&second);
 }
 
 /// A values row: its kind, its count, its bytes (the rest zero).
-fn put_values_row(values: Values, out: &mut AVec<'_, u8>) {
-    out.push(RowKind::Values as u8);
-    out.push(values.len);
-    out.extend_from_slice(&values.bytes);
+fn put_values_row(values: Values, out: &mut impl FnMut(&[u8])) {
+    out(&[RowKind::Values as u8, values.len]);
+    out(&values.bytes);
 }
 
 /// The head of a list of `rows` rows (at most [`MOST_ROWS`], checked by the caller).
-fn put_head(certificate: &[u8; 32], head: StartHead, rows: usize, out: &mut AVec<'_, u8>) {
+fn put_head(certificate: &[u8; 32], head: StartHead, rows: usize, out: &mut impl FnMut(&[u8])) {
     let entry = head.line;
-    out.extend_from_slice(&MAGIC);
-    out.extend_from_slice(&VERSION.to_le_bytes());
+    out(&MAGIC);
+    out(&VERSION.to_le_bytes());
     // At most MOST_ROWS (checked by the caller): fits in 32 bits.
-    out.extend_from_slice(&(rows as u32).to_le_bytes());
-    out.extend_from_slice(certificate);
-    out.extend_from_slice(&form_word(entry.form).to_le_bytes());
-    out.extend_from_slice(&entry.symbol.0);
+    out(&(rows as u32).to_le_bytes());
+    out(certificate);
+    out(&form_word(entry.form).to_le_bytes());
+    out(&entry.symbol.0);
     match head.personality {
         None => {
-            out.extend_from_slice(&0u32.to_le_bytes());
-            out.extend_from_slice(&[0u8; 32]);
+            out(&0u32.to_le_bytes());
+            out(&[0u8; 32]);
         }
         Some(symbol) => {
-            out.extend_from_slice(&1u32.to_le_bytes());
-            out.extend_from_slice(&symbol.0);
+            out(&1u32.to_le_bytes());
+            out(&symbol.0);
         }
     }
 }

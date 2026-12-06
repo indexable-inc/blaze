@@ -35,6 +35,8 @@ use blaze_ids::{ContentId, Hasher};
 use blaze_own::{AVec, Alloc};
 use blaze_record::{Kind, Store, Tally};
 
+#[cfg(feature = "runtime")]
+use crate::guarded::Scratch;
 use crate::module::Exported;
 
 /// What a record file ends in: the digest of every byte before it under this domain. A file
@@ -90,8 +92,7 @@ impl OnDir {
         name: &RecordName,
         max_bytes: u64,
         single_read_plant: bool,
-        alloc: Alloc<'a>,
-    ) -> Result<Option<AVec<'a, u8>>, FilesError> {
+    ) -> Result<Option<AVec<'a, u8>>, FilesError> using alloc: Alloc<'a> {
         let cx = self.cx(name)?;
         let file = match self.dir.open_read(&cx, &Self::path(name)?) {
             Ok(file) => file,
@@ -132,15 +133,9 @@ impl OnDir {
             return Err(FilesError::OtherBytes { name: *name });
         }
         bytes.truncate(filled);
-        let Some(body_len) = bytes.len().checked_sub(SEAL_LEN) else {
+        let Some(body_len) = unseal_record(bytes.as_slice()).map(<[u8]>::len) else {
             return Ok(None);
         };
-        let Some((body, seal)) = bytes.as_slice().split_at_checked(body_len) else {
-            return Ok(None);
-        };
-        if ContentId::of(SEAL, body).0 != seal {
-            return Ok(None);
-        }
         bytes.truncate(body_len);
         Ok(Some(bytes))
     }
@@ -198,33 +193,24 @@ impl OnDir {
         self.dir.lock_exclusive(&cx, &Self::path(name)?).map_err(FilesError::Effect)
     }
 
-    /// Reads and seal-verifies `name` (bounded at `max_bytes`) through `guard`'s opened root
-    /// capability so the read and lock always target the exact same directory inode.
-    fn read_sealed_bounded_under_lock<'a>(
+    /// Compares the seal-verified body of `name` with `expected` through the lock's opened
+    /// directory. A missing or invalid record has no body to compare.
+    #[cfg(feature = "runtime")]
+    fn compare_sealed_bounded_under_lock(
         &self,
         guard: &bstd::fs::FileLock,
         name: &RecordName,
         max_bytes: u64,
         single_read_plant: bool,
-        alloc: Alloc<'a>,
-    ) -> Result<Option<AVec<'a, u8>>, FilesError> {
+        expected: &[u8],
+    ) -> Result<Option<bool>, FilesError> using alloc: Alloc<'_> {
         let cx = self.cx(name)?;
-        let mut bytes = match guard.read_bounded(&cx, &Self::path(name)?, max_bytes, single_read_plant, alloc).map_err(FilesError::Effect)? {
+        let bytes = match guard.read_bounded(&cx, &Self::path(name)?, max_bytes, single_read_plant, alloc).map_err(FilesError::Effect)? {
             bstd::fs::BoundedRead::Absent | bstd::fs::BoundedRead::Oversized => return Ok(None),
             bstd::fs::BoundedRead::Grew => return Err(FilesError::OtherBytes { name: *name }),
             bstd::fs::BoundedRead::Whole(bytes) => bytes,
         };
-        let Some(body_len) = bytes.len().checked_sub(SEAL_LEN) else {
-            return Ok(None);
-        };
-        let Some((body, seal)) = bytes.as_slice().split_at_checked(body_len) else {
-            return Ok(None);
-        };
-        if ContentId::of(SEAL, body).0 != seal {
-            return Ok(None);
-        }
-        bytes.truncate(body_len);
-        Ok(Some(bytes))
+        Ok(unseal_record(bytes.as_slice()).map(|body| body == expected))
     }
 
     /// Atomically publishes `whole` at `name` through `guard`'s opened root capability so the
@@ -692,7 +678,9 @@ impl DirStore {
     #[cfg(feature = "runtime")]
     pub(crate) fn get_c_probe<'a>(&self, key: &ContentId, alloc: Alloc<'a>) -> Result<Option<AVec<'a, u8>>, FilesError> {
         let single_read = self.plant == RecordPlant::SingleReadCProbe;
-        self.files.read_sealed_bounded(&Self::named(b"c-probe/", key), crate::probe_clang::MAX_RECORD_BYTES, single_read, alloc)
+        with alloc = alloc {
+            self.files.read_sealed_bounded(&Self::named(b"c-probe/", key), crate::probe_clang::MAX_RECORD_BYTES, single_read)
+        }
     }
 
     /// Keeps a C compiler probe's answer record using atomic compare-and-publish
@@ -708,9 +696,7 @@ impl DirStore {
         let frame = blaze_mem::Frame::new(blaze_mem::Tag::Other).map_err(|_| FilesError::Stopped { name })?;
         let erased = blaze_own::Erased::new(&frame);
         let alloc = erased.handle();
-        let mut whole = blaze_own::Vec::with_capacity_in(bytes.len() + SEAL_LEN, alloc);
-        whole.extend_from_slice(bytes);
-        whole.extend_from_slice(&ContentId::of(SEAL, bytes).0);
+        let whole = with alloc = alloc { sealed_probe(bytes) };
         if self.plant == RecordPlant::BlindOverwrite {
             return self.files.publish(&name, whole.as_slice());
         }
@@ -718,20 +704,21 @@ impl DirStore {
             return Ok(());
         }
         let single_read = self.plant == RecordPlant::SingleReadCProbe;
-        if let Some(held) = self.files.read_sealed_bounded(&name, crate::probe_clang::MAX_RECORD_BYTES, single_read, alloc)? {
+        let held = with alloc = alloc {
+            self.files.read_sealed_bounded(&name, crate::probe_clang::MAX_RECORD_BYTES, single_read)?
+        };
+        if let Some(held) = held {
             return if held.as_slice() == bytes { Ok(()) } else { Err(FilesError::OtherBytes { name }) };
         }
-        self.repair_c_probe_after_invalid(&name, bytes, alloc)
+        with alloc = alloc { self.repair_c_probe_after_invalid(&name, bytes) }
     }
 
     /// Repair path taken after `publish_if_absent` saw an existing entry and the initial bounded
     /// read found it invalid (torn/corrupted/oversized): acquires `c-probe/.repair.lock`, re-checks
     /// under the lock so a concurrent valid repair is never overwritten, and atomically publishes.
     #[cfg(feature = "runtime")]
-    fn repair_c_probe_after_invalid(&self, name: &RecordName, bytes: &[u8], alloc: Alloc<'_>) -> Result<(), FilesError> {
-        let mut whole = blaze_own::Vec::with_capacity_in(bytes.len() + SEAL_LEN, alloc);
-        whole.extend_from_slice(bytes);
-        whole.extend_from_slice(&ContentId::of(SEAL, bytes).0);
+    fn repair_c_probe_after_invalid(&self, name: &RecordName, bytes: &[u8]) -> Result<(), FilesError> using alloc: Alloc<'_> {
+        let whole = sealed_probe(bytes);
         let lock_name = RecordName::from_ascii(b"c-probe/.repair.lock");
         let repair_guard = if self.plant == RecordPlant::UnserializedRepair {
             None
@@ -740,10 +727,12 @@ impl DirStore {
         };
         let single_read = self.plant == RecordPlant::SingleReadCProbe;
         let result = if let Some(guard) = repair_guard.as_ref() {
-            match self.files.read_sealed_bounded_under_lock(guard, name, crate::probe_clang::MAX_RECORD_BYTES, single_read, alloc) {
-                Ok(Some(held)) => {
-                    if held.as_slice() == bytes { Ok(()) } else { Err(FilesError::OtherBytes { name: *name }) }
-                }
+            let compared = self.files.compare_sealed_bounded_under_lock(
+                guard, name, crate::probe_clang::MAX_RECORD_BYTES, single_read, bytes,
+            );
+            match compared {
+                Ok(Some(true)) => Ok(()),
+                Ok(Some(false)) => Err(FilesError::OtherBytes { name: *name }),
                 Ok(None) => self.files.publish_under_lock(guard, name, whole.as_slice()),
                 Err(err) => Err(err),
             }
@@ -1266,6 +1255,14 @@ fn tail_of<'a>(mut c: Cursor<'_>, alloc: Alloc<'a>) -> Result<(AVec<'a, ProcDiag
         return Err(Corrupt("bytes after the record's end"));
     }
     Ok((diagnostics, text))
+}
+
+#[cfg(feature = "runtime")]
+fn sealed_probe<'a>(body: &[u8]) -> Scratch<'a, u8> using alloc: Alloc<'a> {
+    let mut whole = Scratch::with_capacity(body.len() + SEAL_LEN);
+    whole.extend_from_slice(body);
+    whole.extend_from_slice(&ContentId::of(SEAL, body).0);
+    whole
 }
 
 /// Why a record could not be read or kept.

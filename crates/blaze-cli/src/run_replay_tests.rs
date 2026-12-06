@@ -275,7 +275,7 @@ fn the_lazy_parent_replays_statics_with_no_front_end() {
     let (head, lines, built) = {
         let mut lazy = Lazy::new(&cx, ToyFront { calls: &calls, starts: &starts, clean: true, root: HUB }, &mut folder, &mut store, builder(), alloc);
         let mut needs = Needs::new(alloc);
-        let mut kept: AVec<'_, TodayGroup<'_>> = Vec::new_in(alloc);
+        let mut kept = with alloc = alloc { CapScratch::new() };
         let head = ahead_of(None, &mut lazy, &mut needs, &mut kept, &mut first).expect("the roots");
         needs.serve(&mut lazy, &inbox, &mut first).expect("run 1 served");
         (head, needs.first().lines().collect::<std::vec::Vec<Line>>(), lazy.built())
@@ -296,7 +296,7 @@ fn the_lazy_parent_replays_statics_with_no_front_end() {
         let start_list::Held::Today(today) = start_list::read(bytes.as_slice(), alloc).expect("the list reads").under(&TODAY) else { panic!("today's list read as another's") };
         let mut lazy = Lazy::new(&cx, ToyFront { calls: &calls, starts: &starts, clean: true, root: HUB }, &mut folder, &mut store, builder(), alloc);
         let mut needs = Needs::new(alloc);
-        let mut kept: AVec<'_, TodayGroup<'_>> = Vec::new_in(alloc);
+        let mut kept = with alloc = alloc { CapScratch::new() };
         let entry = ahead_of(Some(today), &mut lazy, &mut needs, &mut kept, &mut second).expect("placed");
         assert_eq!(entry, head, "the list's head is not run 1's");
         let kept_lines: std::vec::Vec<Line> = kept.iter().flat_map(|group| group.view().lines()).collect();
@@ -329,7 +329,7 @@ fn the_lazy_parent_replays_statics_with_no_front_end() {
         let start_list::Held::Today(today) = start_list::read(cut_bytes.as_slice(), alloc).expect("the cut list reads").under(&TODAY) else { panic!("today's list read as another's") };
         let mut lazy = Lazy::new(&cx, ToyFront { calls: &calls, starts: &starts, clean: true, root: HUB }, &mut folder, &mut store, builder(), alloc);
         let mut needs = Needs::new(alloc);
-        let mut kept: AVec<'_, TodayGroup<'_>> = Vec::new_in(alloc);
+        let mut kept = with alloc = alloc { CapScratch::new() };
         ahead_of(Some(today), &mut lazy, &mut needs, &mut kept, &mut third).expect("placed");
         needs.serve(&mut lazy, &inbox, &mut third).expect("run 3 served");
         assert!(!lazy.is_cold(), "run 3 resolved echo without building the front end");

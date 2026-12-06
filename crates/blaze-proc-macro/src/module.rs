@@ -25,6 +25,21 @@ use std::path::{Path, PathBuf};
 use blaze_build_script::served::{InPackage, in_package};
 use blaze_expand::ProcKind;
 use blaze_manifest::lock::{Checksum, Lock, LockSource};
+use blaze_own::Alloc;
+use blaze_own::cap::String as CapString;
+#[cfg(feature = "runtime")]
+use blaze_own::cap::Vec as CapVec;
+
+use crate::guarded::{Scratch, format_into, format_scratch, guard};
+#[cfg(feature = "runtime")]
+use crate::guarded::{Guarded, dedup_sorted};
+
+#[cfg(feature = "runtime")]
+#[derive(Clone, Copy)]
+enum MatchedRoot {
+    Exact(usize),
+    Superset(usize),
+}
 
 /// A proc-macro crate as the lock and the unit graph name it.
 #[derive(Clone, Debug)]
@@ -152,23 +167,27 @@ impl<'l, 'a, A: core::alloc::Allocator + Copy> LockedPackages<'l, 'a, A> {
             return Ok(Err(ClosureError::NotLocked { name: name.to_owned(), version: version.to_owned() }));
         };
         let alloc = self.alloc;
-        let mut seen = blaze_own::Vec::with_capacity_in(lock.packages.len(), alloc);
-        seen.resize(lock.packages.len(), false);
-        if let Some(slot) = seen.get_mut(root.index()) {
-            *slot = true;
-        }
-        let mut stack = blaze_own::Vec::new_in(alloc);
-        stack.push(root);
-        while let Some(at) = stack.pop() {
-            for dep in lock.package(at).deps.iter() {
-                if let Some(slot) = seen.get_mut(dep.index())
-                    && !*slot
-                {
-                    *slot = true;
-                    stack.push(*dep);
+        let scratch = blaze_own::Erased::new(alloc);
+        let seen = with alloc = scratch.handle() {
+            let mut seen = crate::guarded::Scratch::with_capacity(lock.packages.len());
+            seen.resize(lock.packages.len(), false);
+            if let Some(slot) = seen.get_mut(root.index()) {
+                *slot = true;
+            }
+            let mut stack = crate::guarded::Scratch::new();
+            stack.push(root);
+            while let Some(at) = stack.pop() {
+                for dep in lock.package(at).deps.iter() {
+                    if let Some(slot) = seen.get_mut(dep.index())
+                        && !*slot
+                    {
+                        *slot = true;
+                        stack.push(*dep);
+                    }
                 }
             }
-        }
+            seen
+        };
         let deps = seen
             .iter()
             .enumerate()
@@ -190,60 +209,60 @@ impl<'l, 'a, A: core::alloc::Allocator + Copy> LockedPackages<'l, 'a, A> {
         mut path_pin: impl FnMut(blaze_manifest::lock::LockId) -> Result<Option<D>, E>,
         alloc: B,
     ) -> Result<Result<blaze_own::String<B>, ClosureError>, E> {
-        use core::fmt::Write as _;
         let lock = self.lock;
-        let mut seen = blaze_own::Vec::with_capacity_in(lock.packages.len(), alloc);
-        seen.resize(lock.packages.len(), false);
-        for dep in dep_packages {
-            if let Some(slot) = seen.get_mut(dep.index()) {
-                *slot = true;
+        let scratch = blaze_own::Erased::new(alloc);
+        let scratch_alloc = scratch.handle();
+        let digest = with alloc = scratch_alloc {
+            let mut seen = Scratch::with_capacity(lock.packages.len());
+            seen.resize(lock.packages.len(), false);
+            for dep in dep_packages {
+                if let Some(slot) = seen.get_mut(dep.index()) {
+                    *slot = true;
+                }
             }
-        }
-        let mut lines = blaze_own::Vec::<blaze_own::String<B>, B>::new_in(alloc);
-        let mut version = blaze_own::String::new_in(alloc);
-        let mut owned_path_pin = blaze_own::String::new_in(alloc);
-        for (at, package) in lock.packages.iter().enumerate() {
-            if !seen.get(at).copied().unwrap_or(false) || at == root.index() {
-                continue;
-            }
-            // The version as the lock writes it: a parsed semver prints as its text (no
-            // leading zero, nothing dropped), so the line is the text the old reader cut out.
-            version.clear();
-            let _ = write!(version, "{}", package.version);
-            let pin: &str = match (&package.checksum, &package.source) {
-                (Checksum::Sha256(sum), _) => sum.as_str(),
-                (Checksum::Absent, LockSource::Path) => {
-                    let Some(id) = u32::try_from(at).ok().map(blaze_manifest::lock::LockId) else { continue };
-                    match path_pin(id)? {
-                        Some(files_sha256) => {
-                            owned_path_pin.clear();
-                            let _ = write!(owned_path_pin, "files:{}", files_sha256.as_ref());
-                            owned_path_pin.as_str()
-                        }
-                        None => {
-                            return Ok(Err(ClosureError::Unpinned {
-                                name: package.name.as_str().to_owned(),
-                                version: version.as_str().to_owned(),
-                            }));
+            let mut lines = Scratch::new();
+            let mut version = guard(CapString::new(), scratch_alloc);
+            let mut owned_path_pin = guard(CapString::new(), scratch_alloc);
+            for (at, package) in lock.packages.iter().enumerate() {
+                if !seen.get(at).copied().unwrap_or(false) || at == root.index() {
+                    continue;
+                }
+                // A parsed semver displays as the lock writes it.
+                version.0.clear();
+                format_into(&mut version.0, format_args!("{}", package.version));
+                let pin: &str = match (&package.checksum, &package.source) {
+                    (Checksum::Sha256(sum), _) => sum.as_str(),
+                    (Checksum::Absent, LockSource::Path) => {
+                        let Some(id) = u32::try_from(at).ok().map(blaze_manifest::lock::LockId) else { continue };
+                        match path_pin(id)? {
+                            Some(files_sha256) => {
+                                owned_path_pin.0.clear();
+                                format_into(&mut owned_path_pin.0, format_args!("files:{}", files_sha256.as_ref()));
+                                owned_path_pin.0.as_str()
+                            }
+                            None => {
+                                return Ok(Err(ClosureError::Unpinned {
+                                    name: package.name.as_str().to_owned(),
+                                    version: version.0.as_str().to_owned(),
+                                }));
+                            }
                         }
                     }
-                }
-                (Checksum::Absent, LockSource::Registry { .. } | LockSource::Git { .. }) => package.source_text.as_str(),
-            };
-            let pin = self.corrections.pin(package.name.as_str(), version.as_str(), pin);
-            let mut line = blaze_own::String::new_in(alloc);
-            let _ = write!(line, "{} {} {pin}", package.name, version.as_str());
-            lines.push(line);
-        }
-        lines.sort_unstable_by(|a, b| a.as_str().cmp(b.as_str()));
-        let mut joined = blaze_own::String::new_in(alloc);
-        for (i, line) in lines.iter().enumerate() {
-            if i > 0 {
-                joined.push('\n');
+                    (Checksum::Absent, LockSource::Registry { .. } | LockSource::Git { .. }) => package.source_text.as_str(),
+                };
+                let pin = self.corrections.pin(package.name.as_str(), version.0.as_str(), pin);
+                lines.push(format_scratch(scratch_alloc, format_args!("{} {} {pin}", package.name, version.0.as_str())));
             }
-            joined.push_str(line.as_str());
-        }
-        let digest = blaze_sha256::digest(joined.as_bytes());
+            lines.sort_unstable_by(|a, b| a.0.as_str().cmp(b.0.as_str()));
+            let mut joined = guard(CapString::new(), scratch_alloc);
+            for (i, line) in lines.iter().enumerate() {
+                if i > 0 {
+                    joined.0.push('\n');
+                }
+                joined.0.push_str(line.0.as_str());
+            }
+            blaze_sha256::digest(joined.0.as_bytes())
+        };
         Ok(Ok(blaze_hex::encode_in(&digest, alloc)))
     }
 }
@@ -347,15 +366,12 @@ fn io_err(path: &Path, error: IoError) -> ModuleError {
 /// Walks `dir` by the one package rule (`served::in_package`), collecting `(raw_rel_bytes, full_path)`
 /// for every regular file and sorting strictly by ascending `raw_rel_bytes` (`/`-separated raw
 /// encoded OS filename bytes, never lossy UTF-8) so ordering is unique and filesystem-independent.
-fn walk_package_entries<'f>(
+fn walk_package_entries<'a>(
     dir: &Path,
-    frame: &'f bstd::mem::Frame,
-) -> Result<blaze_own::Vec<(blaze_own::Vec<u8, &'f bstd::mem::Frame>, PathBuf), &'f bstd::mem::Frame>, ModuleError> {
-    let mut files: blaze_own::Vec<(blaze_own::Vec<u8, &'f bstd::mem::Frame>, PathBuf), &'f bstd::mem::Frame> =
-        blaze_own::Vec::new_in(frame);
-    let mut folders: blaze_own::Vec<(blaze_own::Vec<u8, &'f bstd::mem::Frame>, PathBuf), &'f bstd::mem::Frame> =
-        blaze_own::Vec::new_in(frame);
-    folders.push((blaze_own::Vec::new_in(frame), PathBuf::from(dir)));
+) -> Result<Scratch<'a, (Scratch<'a, u8>, PathBuf)>, ModuleError> using alloc: Alloc<'a> {
+    let mut files = Scratch::new();
+    let mut folders = Scratch::new();
+    folders.push((Scratch::new(), PathBuf::from(dir)));
     while let Some((relative, folder)) = folders.pop() {
         for entry in read_dir(&folder).map_err(|e| io_err(&folder, e))? {
             let entry = entry.map_err(|e| io_err(&folder, e))?;
@@ -367,7 +383,7 @@ fn walk_package_entries<'f>(
             if !in_package(raw_name, kind.is_dir(), place) {
                 continue;
             }
-            let mut at = blaze_own::Vec::with_capacity_in(relative.len() + usize::from(!relative.is_empty()) + raw_name.len(), frame);
+            let mut at = Scratch::with_capacity(relative.len() + usize::from(!relative.is_empty()) + raw_name.len());
             if !relative.is_empty() {
                 at.extend_from_slice(relative.as_slice());
                 at.push(b'/');
@@ -431,7 +447,8 @@ fn stream_file_into_hasher(
 pub fn package_files_digest_in<A: core::alloc::Allocator>(dir: &Path, alloc: A) -> Result<blaze_own::String<A>, ModuleError> {
     let frame = bstd::mem::Frame::new(bstd::mem::Tag::Other)
         .map_err(|_| io_err(dir, IoError::new(ErrorKind::OutOfMemory, "allocating package_files_digest_in frame")))?;
-    let files = walk_package_entries(dir, &frame)?;
+    let scratch = blaze_own::Erased::new(&frame);
+    let files = with alloc = scratch.handle() { walk_package_entries(dir)? };
     let mut hasher = FilesHasher::new();
     let mut chunk = [0u8; 64 * 1024];
     for (rel_bytes, full_path) in files.iter() {
@@ -450,7 +467,8 @@ pub fn package_files_digest_in<A: core::alloc::Allocator>(dir: &Path, alloc: A) 
 pub fn package_files(dir: &Path) -> Result<Vec<(String, Vec<u8>)>, ModuleError> {
     let frame = bstd::mem::Frame::new(bstd::mem::Tag::Other)
         .map_err(|_| io_err(dir, IoError::new(ErrorKind::OutOfMemory, "allocating package_files frame")))?;
-    let files = walk_package_entries(dir, &frame)?;
+    let scratch = blaze_own::Erased::new(&frame);
+    let files = with alloc = scratch.handle() { walk_package_entries(dir)? };
     let mut out = Vec::with_capacity(files.len());
     for (rel_bytes, path) in files.iter() {
         let at = core::str::from_utf8(rel_bytes.as_slice())
@@ -497,20 +515,14 @@ pub enum FeatureMatch {
 
 /// Classifies `unit.features` against `want_sorted_dedup` without global heap allocation.
 #[cfg(feature = "runtime")]
-pub fn classify_unit_features<A: core::alloc::Allocator + Copy>(
+pub(crate) fn classify_unit_features(
     unit: &blaze_unit_graph::Unit<'_>,
     want_sorted_dedup: &[&str],
-    alloc: A,
-) -> FeatureMatch {
+) -> FeatureMatch using alloc: Alloc<'_> {
     if unit.features.len() < want_sorted_dedup.len() {
         return FeatureMatch::Missing;
     }
-    let mut got = blaze_own::Vec::with_capacity_in(unit.features.len(), alloc);
-    for f in unit.features.iter() {
-        got.push(f.as_str());
-    }
-    got.sort_unstable();
-    got.dedup();
+    let got = sorted_unit_features(unit);
     if got.len() < want_sorted_dedup.len() {
         return FeatureMatch::Missing;
     }
@@ -535,6 +547,17 @@ pub fn classify_unit_features<A: core::alloc::Allocator + Copy>(
     }
 }
 
+#[cfg(feature = "runtime")]
+pub(crate) fn sorted_unit_features<'u, 'a>(
+    unit: &'u blaze_unit_graph::Unit<'_>,
+) -> Scratch<'a, &'u str> using alloc: Alloc<'a> {
+    let mut features = Scratch::with_capacity(unit.features.len());
+    features.extend_from_iter(unit.features.iter().map(|feature| feature.as_str()));
+    features.sort_unstable();
+    crate::guarded::dedup_sorted(&mut features);
+    features
+}
+
 /// Folds the resolved host unit-graph dependency closure's unified feature sets (bound to
 /// each package's source pin — registry checksum/source, git commit+URL, or path files digest)
 /// into a proc-macro crate's `deps` digest so enabling, removing, or swapping features across
@@ -557,194 +580,183 @@ pub fn deps_with_unit_features<S: AsRef<str>, D: AsRef<str>, A: core::alloc::All
     mut path_files: impl FnMut(blaze_manifest::lock::LockId) -> Option<D>,
     alloc: A,
 ) -> Result<blaze_own::String<A>, ClosureError> {
-    use core::fmt::Write as _;
-    let mut want_feats = blaze_own::Vec::with_capacity_in(features.len(), alloc);
-    for f in features {
-        want_feats.push(f.as_ref());
-    }
-    want_feats.sort_unstable();
-    want_feats.dedup();
-    let mut exact_idx: Option<usize> = None;
-    let mut exact_count: usize = 0;
-    let mut superset_idx: Option<usize> = None;
-    let mut superset_count: usize = 0;
-    for (i, u) in unit_graph.units.iter().enumerate() {
-        if u.package != package || u.kind != blaze_unit_graph::UnitKind::ProcMacro {
-            continue;
-        }
-        match classify_unit_features(u, want_feats.as_slice(), alloc) {
-            FeatureMatch::Missing => {}
-            FeatureMatch::Exact => {
-                exact_idx.get_or_insert(i);
-                exact_count += 1;
+    let scratch = blaze_own::Erased::new(alloc);
+    let scratch_alloc = scratch.handle();
+    let digest = with alloc = scratch_alloc {
+        let mut want_feats = Scratch::with_capacity(features.len());
+        want_feats.extend_from_iter(features.iter().map(|f| f.as_ref()));
+        want_feats.sort_unstable();
+        dedup_sorted(&mut want_feats);
+        let mut exact_idx: Option<usize> = None;
+        let mut exact_count: usize = 0;
+        let mut superset_idx: Option<usize> = None;
+        let mut superset_count: usize = 0;
+        for (i, u) in unit_graph.units.iter().enumerate() {
+            if u.package != package || u.kind != blaze_unit_graph::UnitKind::ProcMacro {
+                continue;
             }
-            FeatureMatch::Superset => {
-                superset_idx.get_or_insert(i);
-                superset_count += 1;
-            }
-        }
-    }
-    #[derive(Clone, Copy)]
-    enum MatchedRoot {
-        Exact(usize),
-        Superset(usize),
-    }
-    let matched = if exact_count == 1 {
-        exact_idx.map(MatchedRoot::Exact)
-    } else if exact_count == 0 && superset_count == 1 {
-        superset_idx.map(MatchedRoot::Superset)
-    } else {
-        None
-    };
-    let Some(matched_root) = matched else {
-        let root_pkg = lock.package(package);
-        let mut version = blaze_own::String::new_in(alloc);
-        let _ = write!(version, "{}", root_pkg.version);
-        return Err(ClosureError::ProcMacroRootMissing {
-            name: root_pkg.name.as_str().to_owned(),
-            version: version.as_str().to_owned(),
-        });
-    };
-    let root_idx = match matched_root {
-        MatchedRoot::Exact(i) | MatchedRoot::Superset(i) => i,
-    };
-    let mut visited = blaze_own::Vec::with_capacity_in(unit_graph.units.len(), alloc);
-    visited.resize(unit_graph.units.len(), false);
-    let mut stack = blaze_own::Vec::new_in(alloc);
-    let push_deps = |u: &blaze_unit_graph::Unit<'_>,
-                     visited: &mut blaze_own::Vec<bool, A>,
-                     stack: &mut blaze_own::Vec<usize, A>| {
-        for dep in u.deps.iter() {
-            let didx = dep.unit.index();
-            if unit_graph
-                .units
-                .get(didx)
-                .is_some_and(|du| matches!(du.kind, blaze_unit_graph::UnitKind::Lib | blaze_unit_graph::UnitKind::ProcMacro))
-                && let Some(slot) = visited.get_mut(didx)
-                && !*slot
-            {
-                *slot = true;
-                stack.push(didx);
+            match classify_unit_features(u, want_feats.as_slice()) {
+                FeatureMatch::Missing => {}
+                FeatureMatch::Exact => {
+                    exact_idx.get_or_insert(i);
+                    exact_count += 1;
+                }
+                FeatureMatch::Superset => {
+                    superset_idx.get_or_insert(i);
+                    superset_count += 1;
+                }
             }
         }
-    };
-    let push_build_script = |u: &blaze_unit_graph::Unit<'_>,
-                             visited: &mut blaze_own::Vec<bool, A>,
-                             stack: &mut blaze_own::Vec<usize, A>| {
-        if let Some(bs_id) = u.build_script
-            && let Some(slot) = visited.get_mut(bs_id.index())
-            && !*slot
-        {
-            *slot = true;
-            if let Some(bs_unit) = unit_graph.units.get(bs_id.index()) {
-                push_deps(bs_unit, visited, stack);
-            }
-        }
-    };
-    if let Some(slot) = visited.get_mut(root_idx) {
-        *slot = true;
-    }
-    if let Some(root_u) = unit_graph.units.get(root_idx) {
-        push_deps(root_u, &mut visited, &mut stack);
-        push_build_script(root_u, &mut visited, &mut stack);
-    }
-    let mut path_cache: blaze_own::Vec<Option<blaze_own::String<A>>, A> =
-        blaze_own::Vec::with_capacity_in(lock.packages.len(), alloc);
-    for _ in 0..lock.packages.len() {
-        path_cache.push(None);
-    }
-    let mut rows = blaze_own::Vec::<blaze_own::String<A>, A>::new_in(alloc);
-    if matches!(matched_root, MatchedRoot::Superset(_))
-        && let Some(root_u) = unit_graph.units.get(root_idx)
-    {
-        let mut rfeats = blaze_own::Vec::with_capacity_in(root_u.features.len(), alloc);
-        for f in root_u.features.iter() {
-            rfeats.push(f.as_str());
-        }
-        rfeats.sort_unstable();
-        rfeats.dedup();
-        let mut row = blaze_own::String::new_in(alloc);
-        row.push_str("root-unit-features ");
-        for (i, f) in rfeats.iter().enumerate() {
-            if i > 0 {
-                row.push(',');
-            }
-            row.push_str(f);
-        }
-        rows.push(row);
-    }
-    while let Some(idx) = stack.pop() {
-        let Some(u) = unit_graph.units.get(idx) else { continue };
-        push_deps(u, &mut visited, &mut stack);
-        push_build_script(u, &mut visited, &mut stack);
-        let mut ufeats = blaze_own::Vec::with_capacity_in(u.features.len(), alloc);
-        for f in u.features.iter() {
-            ufeats.push(f.as_str());
-        }
-        ufeats.sort_unstable();
-        ufeats.dedup();
-        let kind_word = match u.kind {
-            blaze_unit_graph::UnitKind::ProcMacro => "proc-macro",
-            _ => "lib",
+        let matched = if exact_count == 1 {
+            exact_idx.map(MatchedRoot::Exact)
+        } else if exact_count == 0 && superset_count == 1 {
+            superset_idx.map(MatchedRoot::Superset)
+        } else {
+            None
         };
-        let pkg = lock.package(u.package);
-        let mut row = blaze_own::String::new_in(alloc);
-        let _ = write!(row, "{} {} {} ", u.name.as_str(), u.version.as_str(), kind_word);
-        match (&pkg.checksum, &pkg.source) {
-            (Checksum::Sha256(sum), _) => {
-                let _ = write!(row, "checksum:{} {}", sum.as_str(), pkg.source_text.as_str());
-            }
-            (Checksum::Absent, LockSource::Path) => {
-                let cached = match path_cache.get_mut(u.package.index()) {
-                    Some(Some(hex)) => Some(hex.as_str()),
-                    Some(slot @ None) => match path_files(u.package) {
-                        Some(hex) => Some(slot.insert(blaze_own::String::from_str_in(hex.as_ref(), alloc)).as_str()),
-                        None => None,
-                    },
-                    None => None,
-                };
-                match cached {
-                    Some(hex) => {
-                        let _ = write!(row, "files:{hex}");
-                    }
-                    None => {
-                        let mut version = blaze_own::String::new_in(alloc);
-                        let _ = write!(version, "{}", pkg.version);
-                        return Err(ClosureError::Unpinned {
-                            name: pkg.name.as_str().to_owned(),
-                            version: version.as_str().to_owned(),
-                        });
+        let Some(matched_root) = matched else {
+            let root_pkg = lock.package(package);
+            let version = format_scratch(scratch_alloc, format_args!("{}", root_pkg.version));
+            return Err(ClosureError::ProcMacroRootMissing {
+                name: root_pkg.name.as_str().to_owned(),
+                version: version.0.as_str().to_owned(),
+            });
+        };
+        let root_idx = match matched_root {
+            MatchedRoot::Exact(i) | MatchedRoot::Superset(i) => i,
+        };
+        let mut visited = Scratch::with_capacity(unit_graph.units.len());
+        visited.resize(unit_graph.units.len(), false);
+        let mut stack = Scratch::new();
+        let push_deps = |u: &blaze_unit_graph::Unit<'_>,
+                         visited: &mut [bool],
+                         stack: &mut CapVec<usize>| {
+            with alloc = scratch_alloc {
+                for dep in u.deps.iter() {
+                    let didx = dep.unit.index();
+                    if unit_graph
+                        .units
+                        .get(didx)
+                        .is_some_and(|du| matches!(du.kind, blaze_unit_graph::UnitKind::Lib | blaze_unit_graph::UnitKind::ProcMacro))
+                        && let Some(slot) = visited.get_mut(didx)
+                        && !*slot
+                    {
+                        *slot = true;
+                        stack.push(didx);
                     }
                 }
             }
-            (Checksum::Absent, LockSource::Git { commit, .. }) => {
-                let _ = write!(row, "git:{} {}", commit.as_str(), pkg.source_text.as_str());
+        };
+        let push_build_script = |u: &blaze_unit_graph::Unit<'_>,
+                                 visited: &mut [bool],
+                                 stack: &mut CapVec<usize>| {
+            if let Some(bs_id) = u.build_script
+                && let Some(slot) = visited.get_mut(bs_id.index())
+                && !*slot
+            {
+                *slot = true;
+                if let Some(bs_unit) = unit_graph.units.get(bs_id.index()) {
+                    push_deps(bs_unit, visited, stack);
+                }
             }
-            (Checksum::Absent, LockSource::Registry { .. }) => {
-                let _ = write!(row, "source:{}", pkg.source_text.as_str());
+        };
+        if let Some(slot) = visited.get_mut(root_idx) {
+            *slot = true;
+        }
+        if let Some(root_u) = unit_graph.units.get(root_idx) {
+            push_deps(root_u, &mut visited, &mut stack);
+            push_build_script(root_u, &mut visited, &mut stack);
+        }
+        let mut path_cache: Scratch<'_, Option<Guarded<'_, CapString>>> =
+            Scratch::with_capacity(lock.packages.len());
+        for _ in 0..lock.packages.len() {
+            path_cache.push(None);
+        }
+        let mut rows = Scratch::new();
+        if matches!(matched_root, MatchedRoot::Superset(_))
+            && let Some(root_u) = unit_graph.units.get(root_idx)
+        {
+            let rfeats = sorted_unit_features(root_u);
+            let mut row = guard(CapString::from_str("root-unit-features "), scratch_alloc);
+            for (i, f) in rfeats.iter().enumerate() {
+                if i > 0 {
+                    row.0.push(',');
+                }
+                row.0.push_str(f);
             }
+            rows.push(row);
         }
-        row.push(' ');
-        for (i, f) in ufeats.iter().enumerate() {
-            if i > 0 {
-                row.push(',');
+        while let Some(idx) = stack.pop() {
+            let Some(u) = unit_graph.units.get(idx) else { continue };
+            push_deps(u, &mut visited, &mut stack);
+            push_build_script(u, &mut visited, &mut stack);
+            let ufeats = sorted_unit_features(u);
+            let kind_word = match u.kind {
+                blaze_unit_graph::UnitKind::ProcMacro => "proc-macro",
+                _ => "lib",
+            };
+            let pkg = lock.package(u.package);
+            let mut row = format_scratch(scratch_alloc, format_args!("{} {} {} ", u.name.as_str(), u.version.as_str(), kind_word));
+            match (&pkg.checksum, &pkg.source) {
+                (Checksum::Sha256(sum), _) => {
+                    format_into(&mut row.0, format_args!("checksum:{} {}", sum.as_str(), pkg.source_text.as_str()));
+                }
+                (Checksum::Absent, LockSource::Path) => {
+                    let cached = match path_cache.get_mut(u.package.index()) {
+                        Some(Some(hex)) => Some(hex.0.as_str()),
+                        Some(slot @ None) => match path_files(u.package) {
+                            Some(hex) => Some(slot.insert(guard(CapString::from_str(hex.as_ref()), scratch_alloc)).0.as_str()),
+                            None => None,
+                        },
+                        None => None,
+                    };
+                    match cached {
+                        Some(hex) => {
+                            format_into(&mut row.0, format_args!("files:{hex}"));
+                        }
+                        None => {
+                            let version = format_scratch(scratch_alloc, format_args!("{}", pkg.version));
+                            return Err(ClosureError::Unpinned {
+                                name: pkg.name.as_str().to_owned(),
+                                version: version.0.as_str().to_owned(),
+                            });
+                        }
+                    }
+                }
+                (Checksum::Absent, LockSource::Git { commit, .. }) => {
+                    format_into(&mut row.0, format_args!("git:{} {}", commit.as_str(), pkg.source_text.as_str()));
+                }
+                (Checksum::Absent, LockSource::Registry { .. }) => {
+                    format_into(&mut row.0, format_args!("source:{}", pkg.source_text.as_str()));
+                }
             }
-            row.push_str(f);
+            row.0.push(' ');
+            for (i, f) in ufeats.iter().enumerate() {
+                if i > 0 {
+                row.0.push(',');
+                }
+                row.0.push_str(f);
+            }
+            rows.push(row);
         }
-        rows.push(row);
-    }
-    rows.sort_unstable_by(|a, b| a.as_str().cmp(b.as_str()));
-    rows.dedup_by(|a, b| a.as_str() == b.as_str());
-    let mut joined = blaze_own::String::new_in(alloc);
-    joined.push_str(lock_deps);
-    joined.push_str("\nproc-macro-dep-features\n");
-    for (i, row) in rows.iter().enumerate() {
-        if i > 0 {
-            joined.push('\n');
+        rows.sort_unstable_by(|a, b| a.0.as_str().cmp(b.0.as_str()));
+        let mut joined = guard(CapString::new(), scratch_alloc);
+        joined.0.push_str(lock_deps);
+        joined.0.push_str("\nproc-macro-dep-features\n");
+        let mut previous = None;
+        for row in rows.iter() {
+            let row = row.0.as_str();
+            if previous == Some(row) {
+                continue;
+            }
+            if previous.is_some() {
+                joined.0.push('\n');
+            }
+            joined.0.push_str(row);
+            previous = Some(row);
         }
-        joined.push_str(row.as_str());
-    }
-    let digest = blaze_sha256::digest(joined.as_str().as_bytes());
+        blaze_sha256::digest(joined.0.as_bytes())
+    };
     Ok(blaze_hex::encode_in(&digest, alloc))
 }
 
@@ -1455,13 +1467,16 @@ mod header_tests {
             ("src/nested/mod.rs", &b"pub const X: &[u8] = b\"\x00\xff\";\n"[..]),
         ];
         expected_entries.sort_by(|a, b| a.0.as_bytes().cmp(b.0.as_bytes()));
-        let mut wire = blaze_own::Vec::new_in(alloc);
-        for (path, bytes) in &expected_entries {
-            wire.extend_from_slice(path.as_bytes());
-            wire.push(0);
-            wire.extend_from_slice(&(bytes.len() as u64).to_le_bytes());
-            wire.extend_from_slice(bytes);
-        }
+        let wire = with alloc = alloc {
+            let mut wire = crate::guarded::Scratch::new();
+            for (path, bytes) in &expected_entries {
+                wire.extend_from_slice(path.as_bytes());
+                wire.push(0);
+                wire.extend_from_slice(&(bytes.len() as u64).to_le_bytes());
+                wire.extend_from_slice(bytes);
+            }
+            wire
+        };
         let oracle = sha256_hex(wire.as_slice());
 
         // `files_digest` (unsorted input) must match oracle bit-for-bit.
@@ -1500,13 +1515,16 @@ mod header_tests {
             fs::write(dir.join(OsStr::from_bytes(raw)), body).expect("write non-utf8");
         }
 
-        let mut wire = blaze_own::Vec::new_in(alloc);
-        for (rel, bytes) in [(&b"bad_\xfe.rs"[..], &b"fe-bytes"[..]), (&b"bad_\xff.rs"[..], &b"ff-bytes"[..])] {
-            wire.extend_from_slice(rel);
-            wire.push(0);
-            wire.extend_from_slice(&(bytes.len() as u64).to_le_bytes());
-            wire.extend_from_slice(bytes);
-        }
+        let wire = with alloc = alloc {
+            let mut wire = crate::guarded::Scratch::new();
+            for (rel, bytes) in [(&b"bad_\xfe.rs"[..], &b"fe-bytes"[..]), (&b"bad_\xff.rs"[..], &b"ff-bytes"[..])] {
+                wire.extend_from_slice(rel);
+                wire.push(0);
+                wire.extend_from_slice(&(bytes.len() as u64).to_le_bytes());
+                wire.extend_from_slice(bytes);
+            }
+            wire
+        };
         let oracle = sha256_hex(wire.as_slice());
         assert_eq!(
             package_files_digest_in(&dir, alloc).expect("digest").as_str(),
@@ -1521,10 +1539,11 @@ mod header_tests {
     #[test]
     fn chunked_file_streaming_matches_update_file_bytes_and_detects_size_mismatch() {
         let alloc = blaze_own::testing::heap().alloc();
-        let mut payload = blaze_own::Vec::with_capacity_in(200_000, alloc);
-        for i in 0..200_000usize {
-            payload.push((i.wrapping_mul(31) & 0xff) as u8);
-        }
+        let payload = with alloc = alloc {
+            let mut payload = crate::guarded::Scratch::with_capacity(200_000);
+            payload.extend_from_iter((0..200_000usize).map(|i| (i.wrapping_mul(31) & 0xff) as u8));
+            payload
+        };
         let mut expected = FilesHasher::new();
         expected.update_file_bytes(b"assets/large.bin", payload.as_slice());
 

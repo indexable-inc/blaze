@@ -1214,13 +1214,15 @@ impl<'t, 'f> CheckoutSweep<'t, 'f> {
         };
         let answered = match &self.journal {
             Some(journal) => {
-                let mut paths: AVec<'_, &str> = blaze_own::Vec::new_in(alloc);
+                let mut paths = with alloc = alloc { crate::guarded::Scratch::new() };
                 let covered = journal.covered.as_ref().map(|(since, changed)| {
-                    paths.extend(changed.iter().map(|path| path.as_str()));
+                    with alloc = alloc {
+                        paths.extend_from_iter(changed.iter().map(|path| path.as_str()));
+                    }
                     *since
                 });
                 let proof = covered.map(|since| {
-                    let proof = git::CoveredSince::replayed(since, &paths);
+                    let proof = git::CoveredSince::replayed(since, paths.as_slice());
                     match journal.ignored {
                         Some(folder) => proof.ignoring(folder),
                         None => proof,

@@ -16,7 +16,9 @@ use blaze_cas::Key as CasKey;
 use blaze_cas::plain::{Lent, LentError, Namespace};
 use blaze_core::Driver;
 use blaze_emit::opt::bolt::{Bpg2Error, Bpg2Profile, BranchEntropyEntry, ValueProfileEntry};
-use blaze_hash::ByHash;
+use blaze_hash::{BuildKeyHasher, ByHash};
+use blaze_hash::cap::Map;
+use crate::guarded::{Scratch, guard};
 use blaze_ids::ContentId;
 use blaze_keyed::kind::ReservedTag;
 use blaze_lir::body::BodyId;
@@ -285,24 +287,27 @@ pub(crate) fn merge_jit_call_counts<'a>(
     hot_symbols: &[[u8; 32]],
     alloc: Alloc<'a>,
 ) -> Result<Vec<u8, Alloc<'a>>, PgoRecordError> {
-    let mut weights: ByHash<[u8; 32], u64, Alloc<'a>> = ByHash::new_in(alloc);
+    let mut weights = guard(Map::with_hasher(BuildKeyHasher::default()), alloc);
     for &(sym, calls) in call_counts {
         let w = weight_for_calls(calls);
         if w == 0 {
             continue;
         }
-        let prev = weights.get(&sym).copied().unwrap_or(0);
+        let prev = weights.0.get(&sym).copied().unwrap_or(0);
         if w > prev {
-            weights.insert(sym, w);
+            with alloc = alloc { weights.0.insert(sym, w); }
         }
     }
     for &sym in hot_symbols {
-        weights.insert(sym, JIT_HOT_BODY_WEIGHT);
+        with alloc = alloc { weights.0.insert(sym, JIT_HOT_BODY_WEIGHT); }
     }
-    let mut bodies = Vec::with_capacity_in(weights.len(), alloc);
-    for (&sym, &weight) in weights.iter() {
-        bodies.push(BodyWeight { body: BodyId(sym), weight });
-    }
+    let bodies = with alloc = alloc {
+        let mut bodies = Scratch::with_capacity(weights.0.len());
+        for (&sym, &weight) in weights.0.iter() {
+            bodies.push(BodyWeight { body: BodyId(sym), weight });
+        }
+        bodies
+    };
     let fresh = PgoSiteTable::new_in(&[], bodies.as_slice(), 1, alloc);
     let merged = match existing_bpg1 {
         Some(bytes) => {
@@ -489,17 +494,17 @@ pub(crate) fn project_blzpgo_body_weights<'a>(
             project_weights(&pgo, bucket_weights, &ba)?,
             |w: ProjectedPortableWeights<'_>| w.free(&ba),
         );
-        let mut by_sym: ByHash<[u8; 32], u64, Alloc<'a>> = ByHash::new_in(alloc);
+        let mut by_sym = guard(Map::with_hasher(BuildKeyHasher::default()), alloc);
         for row in projected.bodies() {
             if row.weight < PGO_WARMUP_MIN_WEIGHT {
                 continue;
             }
             let sym = row.key.item_body_digest;
-            let prev = by_sym.get(&sym).copied().unwrap_or(0);
-            by_sym.insert(sym, prev.saturating_add(row.weight));
+            let prev = by_sym.0.get(&sym).copied().unwrap_or(0u64);
+            with alloc = alloc { by_sym.0.insert(sym, prev.saturating_add(row.weight)); }
         }
-        let mut entries: AVec<'a, ([u8; 32], u64)> = Vec::with_capacity_in(by_sym.len(), alloc);
-        for (&sym, &weight) in by_sym.iter() {
+        let mut entries: AVec<'a, ([u8; 32], u64)> = Vec::with_capacity_in(by_sym.0.len(), alloc);
+        for (&sym, &weight) in by_sym.0.iter() {
             entries.push((sym, weight));
         }
         entries.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
@@ -521,7 +526,7 @@ pub(crate) fn project_blzpgo_body_weights_stale<'a>(
     bucket_weights: SourceBucketWeights,
     policy: StaleMatchPolicy,
     alloc: Alloc<'a>,
-) -> Result<(AVec<'a, ([u8; 32], u64)>, StaleMatchStats), PortablePgoError> {
+) -> Result<(Scratch<'a, ([u8; 32], u64)>, StaleMatchStats), PortablePgoError> {
     let verified = decode_blzpgo(blzpgo_bytes)?;
     with_brand(|brand| {
         let ba = BrandedAlloc::new(alloc, brand);
@@ -530,22 +535,25 @@ pub(crate) fn project_blzpgo_body_weights_stale<'a>(
             |w: ProjectedPortableWeights<'_>| w.free(&ba),
         );
         let mut stats = StaleMatchStats::ZERO;
-        let mut by_sym: ByHash<[u8; 32], u64, Alloc<'a>> = ByHash::new_in(alloc);
+        let mut by_sym = guard(Map::with_hasher(BuildKeyHasher::default()), alloc);
         for &query in queries {
             if let Some(m) = projected.match_body(query, policy, &mut stats)
                 && m.decayed_weight >= PGO_WARMUP_MIN_WEIGHT
             {
                 let sym = query.key.item_body_digest;
-                let prev = by_sym.get(&sym).copied().unwrap_or(0);
+                let prev = by_sym.0.get(&sym).copied().unwrap_or(0);
                 if m.decayed_weight > prev {
-                    by_sym.insert(sym, m.decayed_weight);
+                    with alloc = alloc { by_sym.0.insert(sym, m.decayed_weight); }
                 }
             }
         }
-        let mut entries: AVec<'a, ([u8; 32], u64)> = Vec::with_capacity_in(by_sym.len(), alloc);
-        for (&sym, &weight) in by_sym.iter() {
-            entries.push((sym, weight));
-        }
+        let mut entries = with alloc = alloc {
+            let mut entries = Scratch::with_capacity(by_sym.0.len());
+            for (&sym, &weight) in by_sym.0.iter() {
+                entries.push((sym, weight));
+            }
+            entries
+        };
         entries.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
         Ok((entries, stats))
     })
@@ -563,7 +571,7 @@ pub(crate) fn merge_bpg1_with_blzpgo<'a>(
 ) -> Result<Vec<u8, Alloc<'a>>, PgoStoreError> {
     let verified = decode_blzpgo(blzpgo_bytes)
         .map_err(|e| PgoStoreError::Portable(portable_pgo_error_label(e)))?;
-    let mut weights: ByHash<[u8; 32], u64, Alloc<'a>> = ByHash::new_in(alloc);
+    let mut weights = guard(Map::with_hasher(BuildKeyHasher::default()), alloc);
     let mut sites = Vec::new_in(alloc);
     let mut indirects = Vec::new_in(alloc);
     let mut identities = Vec::new_in(alloc);
@@ -575,51 +583,53 @@ pub(crate) fn merge_bpg1_with_blzpgo<'a>(
         identities.extend_from_slice(prev.identity_entries());
         for entry in prev.body_entries() {
             if entry.weight > 0 {
-                weights.insert(entry.body.0, entry.weight);
+                with alloc = alloc { weights.0.insert(entry.body.0, entry.weight); }
             }
         }
     }
 
-    let projected_rows: AVec<'a, (PortableBodyKey, u64)> = with_brand(|brand| {
+    let mut blzpgo_by_sym = guard(Map::with_hasher(BuildKeyHasher::default()), alloc);
+    with_brand(|brand| {
         let ba = BrandedAlloc::new(alloc, brand);
         let projected = LinearGuard::new(
             project_verified_weights(&verified, bucket_weights, &ba)?,
             |w: ProjectedPortableWeights<'_>| w.free(&ba),
         );
-        let mut rows = Vec::with_capacity_in(projected.bodies().len(), alloc);
-        for row in projected.bodies() {
-            if row.weight >= PGO_WARMUP_MIN_WEIGHT {
-                rows.push((row.key, row.weight));
+        with alloc = alloc {
+            for row in projected.bodies() {
+                if row.weight < PGO_WARMUP_MIN_WEIGHT {
+                    continue;
+                }
+                let sym = row.key.item_body_digest;
+                let prev = blzpgo_by_sym.0.get(&sym).copied().unwrap_or(0u64);
+                blzpgo_by_sym.0.insert(sym, prev.saturating_add(row.weight));
+                let id = BodyIdentity {
+                    body: BodyId(sym),
+                    item_path_hash: [0u8; 32],
+                    cfg_shape_digest: row.key.cfg_shape_digest,
+                };
+                if id.is_valid() {
+                    identities.push(id);
+                }
             }
         }
-        Ok(rows)
+        Ok(())
     })
     .map_err(|e| PgoStoreError::Portable(portable_pgo_error_label(e)))?;
 
-    let mut blzpgo_by_sym: ByHash<[u8; 32], u64, Alloc<'a>> = ByHash::new_in(alloc);
-    for (key, weight) in projected_rows {
-        let sym = key.item_body_digest;
-        let prev = blzpgo_by_sym.get(&sym).copied().unwrap_or(0);
-        blzpgo_by_sym.insert(sym, prev.saturating_add(weight));
-        let id = BodyIdentity {
-            body: BodyId(sym),
-            item_path_hash: [0u8; 32],
-            cfg_shape_digest: key.cfg_shape_digest,
-        };
-        if id.is_valid() {
-            identities.push(id);
+    let bodies = with alloc = alloc {
+        for (&sym, &weight) in blzpgo_by_sym.0.iter() {
+            let prev = weights.0.get(&sym).copied().unwrap_or(0);
+            if weight > prev {
+                weights.0.insert(sym, weight);
+            }
         }
-    }
-    for (&sym, &weight) in blzpgo_by_sym.iter() {
-        let prev = weights.get(&sym).copied().unwrap_or(0);
-        if weight > prev {
-            weights.insert(sym, weight);
+        let mut bodies = Scratch::with_capacity(weights.0.len());
+        for (&sym, &weight) in weights.0.iter() {
+            bodies.push(BodyWeight { body: BodyId(sym), weight });
         }
-    }
-    let mut bodies = Vec::with_capacity_in(weights.len(), alloc);
-    for (&sym, &weight) in weights.iter() {
-        bodies.push(BodyWeight { body: BodyId(sym), weight });
-    }
+        bodies
+    };
     let table = PgoSiteTable::new_with_identities_in(
         sites.as_slice(),
         bodies.as_slice(),
@@ -1111,37 +1121,41 @@ mod tests {
         let mut bad_magic = Vec::new_in(alloc);
         bad_magic.extend_from_slice(bytes1.as_slice());
         bad_magic[0] = b'Z';
-        assert!(matches!(
-            merge_bpg2_profiles(Some(bad_magic.as_slice()), &br1, &[], alloc),
-            Err(PgoStoreError::Bpg2(Bpg2Error::BadMagic))
-        ));
+        match merge_bpg2_profiles(Some(bad_magic.as_slice()), &br1, &[], alloc) {
+            Err(PgoStoreError::Bpg2(Bpg2Error::BadMagic)) => {}
+            Err(error) => panic!("bad BPG2 magic returned {error}"),
+            Ok(_) => panic!("bad BPG2 magic was accepted"),
+        }
 
         let mut bad_ver = Vec::new_in(alloc);
         bad_ver.extend_from_slice(bytes1.as_slice());
         bad_ver[4..8].copy_from_slice(&99u32.to_le_bytes());
-        assert!(matches!(
-            merge_bpg2_profiles(Some(bad_ver.as_slice()), &br1, &[], alloc),
-            Err(PgoStoreError::Bpg2(Bpg2Error::BadVersion(99)))
-        ));
+        match merge_bpg2_profiles(Some(bad_ver.as_slice()), &br1, &[], alloc) {
+            Err(PgoStoreError::Bpg2(Bpg2Error::BadVersion(99))) => {}
+            Err(error) => panic!("bad BPG2 version returned {error}"),
+            Ok(_) => panic!("bad BPG2 version was accepted"),
+        }
 
         let mut bad_digest = Vec::new_in(alloc);
         bad_digest.extend_from_slice(bytes1.as_slice());
         let last = bad_digest.len() - 1;
         bad_digest[last] ^= 0xFF;
-        assert!(matches!(
-            merge_bpg2_profiles(Some(bad_digest.as_slice()), &br1, &[], alloc),
-            Err(PgoStoreError::Bpg2(Bpg2Error::BadDigest))
-        ));
+        match merge_bpg2_profiles(Some(bad_digest.as_slice()), &br1, &[], alloc) {
+            Err(PgoStoreError::Bpg2(Bpg2Error::BadDigest)) => {}
+            Err(error) => panic!("bad BPG2 digest returned {error}"),
+            Ok(_) => panic!("bad BPG2 digest was accepted"),
+        }
 
         // Corrupt BPG2 persisted directly in CAS MUST be refused loudly on load_bpg2 (Rule 3).
         let corrupt_key = CasKey(ContentId::of("corrupt bpg2 test", bad_digest.as_slice()));
         let tag = ReservedTag::Drive.tag();
         must_ok!(lent.put(&corrupt_key, Namespace::LOCAL, tag, bad_digest.as_slice()), "put corrupt");
         must_ok!(lent.point(tag, &ptr, &corrupt_key), "point corrupt");
-        assert!(matches!(
-            load_bpg2(&lent, &ptr, alloc),
-            Err(PgoStoreError::Bpg2(Bpg2Error::BadDigest))
-        ));
+        match load_bpg2(&lent, &ptr, alloc) {
+            Err(PgoStoreError::Bpg2(Bpg2Error::BadDigest)) => {}
+            Err(error) => panic!("loading corrupt BPG2 returned {error}"),
+            Ok(_) => panic!("corrupt BPG2 was accepted from CAS"),
+        }
     }
 
     #[test]

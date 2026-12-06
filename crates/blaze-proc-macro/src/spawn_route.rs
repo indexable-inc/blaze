@@ -16,17 +16,21 @@ use std::sync::Arc;
 
 use blaze_build_script::c_tasks_probe;
 use blaze_build_script::facts::{self, Fact};
+use blaze_build_script::host_tools::{SPAWN_ANSWER, SPAWN_GRANT};
 use blaze_build_script::key::CMode;
 use blaze_build_script::probe;
 use blaze_format::cursor::{self, Put as _};
 use blaze_ids::ContentId;
-use blaze_own::Alloc;
+use blaze_own::{Alloc, cap::BTreeMap};
 use blaze_spawn::{Files, Input, MACHINE_V1, NoSandbox, Personality, SpawnAnswer, SpawnRefused, SpawnRequest, Status, Tool, Written};
 use crate::vfs::Stop;
 
 use blaze_expand::seen::SeenRoot;
 
+use crate::guarded::{Scratch, format_scratch, guard};
 use crate::script_sandbox::{Malformed, Refusal, STDERR_TAIL, Script, ScriptSandbox, SpawnRefusal, Tree, git_words};
+
+const MAX_TOOLS: usize = 1 << 16;
 
 /// One spawn as the shim encoded it, whole: what `decode` used to read past (the environment
 /// and the two output modes) is kept, because the executor's request holds the child's whole
@@ -303,13 +307,15 @@ impl SpawnSetting {
     /// script or its served tree. Guest paths identify immutable program images. A host
     /// checkout, deployment folder or search path never enters this identity.
     pub fn executor_id(&self, alloc: Alloc<'_>) -> Option<ContentId> {
-        const MAX_TOOLS: usize = 1 << 16;
         let userland = self.userland?;
         if !self.hvbox_allowed || self.tools.is_empty() || self.tools.len() > MAX_TOOLS {
             return None;
         }
-        let mut tools = blaze_own::Vec::with_capacity_in(self.tools.len(), alloc);
-        tools.extend(self.tools.iter());
+        let mut tools = with alloc = alloc {
+            let mut tools = Scratch::with_capacity(self.tools.len());
+            tools.extend_from_iter(self.tools.iter());
+            tools
+        };
         tools.sort_unstable_by(|a, b| a.guest_path.cmp(&b.guest_path));
         if tools.windows(2).any(|pair| pair[0].guest_path == pair[1].guest_path) {
             return None;
@@ -324,7 +330,7 @@ impl SpawnSetting {
         if let Some(pins) = &self.pins {
             hash.part(pins.clang_version_text.as_bytes()).part(pins.macos_product_version.as_bytes()).part(pins.macos_build_version.as_bytes());
         }
-        for tool in tools {
+        for tool in tools.iter() {
             let path = tool.guest_path.strip_prefix('/')?;
             if tool.name.is_empty() || tool.name.contains('/') || path.contains('\0') || path.split('/').any(|part| matches!(part, "" | "." | "..")) {
                 return None;
@@ -416,12 +422,12 @@ pub(crate) fn file_digest(bytes: &[u8]) -> ContentId {
 /// The served tree's digest, the coarse proof covering every file under `/workspace`: each
 /// file's path and its bytes' digest, in path order (the tree's files are sorted by path).
 pub(crate) fn tree_digest(files: &[(String, Vec<u8>)]) -> ContentId {
-    let mut bytes = Vec::with_capacity(files.len() * 48);
+    let mut hash = blaze_ids::Hasher::new(blaze_spawn::digest::TREE_DOMAIN);
     for (path, file) in files {
-        bytes.put_bytes_u32(path.as_bytes());
-        bytes.put_bytes(&file_digest(file).0);
+        let len = u32::try_from(path.len()).expect("at most u32::MAX bytes behind a u32 length");
+        hash.update(&len.to_le_bytes()).update(path.as_bytes()).id(&file_digest(file));
     }
-    ContentId::of(blaze_spawn::digest::TREE_DOMAIN, &bytes)
+    hash.finish()
 }
 
 
@@ -493,7 +499,10 @@ pub(crate) fn same_guest_dir(cwd_override: &str, mount: &str) -> bool {
 /// (collapsing trailing/duplicate `/` and `.` components, while rejecting empty, relative,
 /// NUL-containing, root-only `base`, prefix-confusion sibling, or `..`-traversing paths),
 /// returns its normalized `base`-relative path (e.g. `"out-c11"` or `"a/b"`).
-pub(crate) fn guest_dir_under_rel<'a>(cwd_override: &str, base: &str, alloc: Alloc<'a>) -> Option<blaze_own::AString<'a>> {
+pub(crate) fn guest_dir_under_rel<'a>(
+    cwd_override: &str,
+    base: &str,
+) -> Option<crate::guarded::Guarded<'a, blaze_own::cap::String>> using alloc: Alloc<'a> {
     if !cwd_override.starts_with('/')
         || !base.starts_with('/')
         || cwd_override.contains('\0')
@@ -517,37 +526,36 @@ pub(crate) fn guest_dir_under_rel<'a>(cwd_override: &str, base: &str, alloc: All
     if !saw_base {
         return None;
     }
-    let mut rel = blaze_own::String::new_in(alloc);
+    let mut rel = crate::guarded::guard(blaze_own::cap::String::new(), alloc);
     for cwd_seg in cwd_parts {
         if cwd_seg == ".." {
             return None;
         }
-        if !rel.is_empty() {
-            rel.push('/');
+        if !rel.0.is_empty() {
+            rel.0.push('/');
         }
-        rel.push_str(cwd_seg);
+        rel.0.push_str(cwd_seg);
     }
-    if rel.is_empty() {
+    if rel.0.is_empty() {
         return None;
     }
     Some(rel)
 }
 
 /// Classification of a compiler probe's `current_dir` override against `mount` and `out_dir`.
-#[derive(Debug, PartialEq, Eq)]
 pub(crate) enum ProbeCwd<'a> {
     /// Equal to the script's `mount` or `out_dir` itself (both always exist).
     MountOrOutDir,
     /// Clean, traversal-free subdirectory strictly under `out_dir`, normalized to its
     /// `OUT_DIR`-relative key (e.g. `"out-c11"` or `"a/b"`), which the caller must verify
     /// exists as a directory (`Some(None)`) in the in-memory `OUT_DIR`.
-    OutSubdir(blaze_own::AString<'a>),
+    OutSubdir(crate::guarded::Guarded<'a, blaze_own::cap::String>),
     /// Disallowed path (outside `mount`/`out_dir`, relative, NUL-containing, or traversing `..`).
     Disallowed,
 }
 
 /// Classifies `cwd_override` for a compiler probe against `mount` and `out_dir`.
-pub(crate) fn classify_probe_cwd<'a>(cwd_override: &str, mount: &str, out_dir: &str, alloc: Alloc<'a>) -> ProbeCwd<'a> {
+pub(crate) fn classify_probe_cwd<'a>(cwd_override: &str, mount: &str, out_dir: &str) -> ProbeCwd<'a> using alloc: Alloc<'a> {
     if same_guest_dir(cwd_override, mount) {
         return ProbeCwd::MountOrOutDir;
     }
@@ -560,7 +568,7 @@ pub(crate) fn classify_probe_cwd<'a>(cwd_override: &str, mount: &str, out_dir: &
     if same_guest_dir(cwd_override, out_dir) {
         return ProbeCwd::MountOrOutDir;
     }
-    match guest_dir_under_rel(cwd_override, out_dir, alloc) {
+    match guest_dir_under_rel(cwd_override, out_dir) {
         Some(rel) => ProbeCwd::OutSubdir(rel),
         None => ProbeCwd::Disallowed,
     }
@@ -665,9 +673,10 @@ impl ScriptSandbox {
         // clean subdirectories strictly under `out_dir` are hermetic probe working directories
         // (rule 21).
         if let Some(ref cwd_override) = spawned.cwd {
-            let bad_reason = match classify_probe_cwd(cwd_override.as_str(), mount.as_str(), out_dir, alloc) {
+            let cwd = with alloc = alloc { classify_probe_cwd(cwd_override.as_str(), mount.as_str(), out_dir) };
+            let bad_reason = match cwd {
                 ProbeCwd::MountOrOutDir => None,
-                ProbeCwd::OutSubdir(rel) => match self.out.get(rel.as_str()) {
+                ProbeCwd::OutSubdir(rel) => match self.out.get(rel.0.as_str()) {
                     Some(None) => None,
                     Some(Some(_)) => Some("is a regular file under OUT_DIR, not a directory"),
                     None => Some("does not exist under OUT_DIR"),
@@ -860,16 +869,17 @@ impl ScriptSandbox {
             }
         };
         self.apply_written(program, out_dir, answer.written.as_slice())?;
-        use blaze_build_script::host_tools::{SPAWN_ANSWER, SPAWN_GRANT};
         let key = blaze_hex::Hex(&key.0);
-        let subject = |prefix: &str| blaze_own::format_in!(alloc, "{prefix}{key}").as_str().to_owned();
+        let subject = |prefix: &str| format_scratch(alloc, format_args!("{prefix}{key}")).0.as_str().to_owned();
         self.record(subject(SPAWN_ANSWER), Some(answer.digest(alloc)));
         if let Some(grant) = setting.executor_id(alloc) {
             // The package pin covers a fetched tree (a registry crate's, or a git package's
             // repository at the locked commit, its submodules at their gitlinks' commits: D230).
             // A member's tree is mutable between commands, so reproduce the request's whole
             // read grant with checkout cells.
-            if matches!(script.root.seen(), SeenRoot::Package | SeenRoot::Git { .. }) || self.record_executor_tree(tree, alloc) {
+            if matches!(script.root.seen(), SeenRoot::Package | SeenRoot::Git { .. })
+                || (with alloc = alloc { self.record_executor_tree(tree) })
+            {
                 self.record(subject(SPAWN_GRANT), Some(grant));
             }
         }
@@ -880,7 +890,7 @@ impl ScriptSandbox {
     /// listing observations followed by the checkout sweep. Listings cover negative lookups
     /// (including an empty root); file digests cover edits under an unchanged directory.
     /// A noncanonical or too-large grant keeps the ordinary opaque spawn observation.
-    fn record_executor_tree(&mut self, tree: &[(String, Vec<u8>)], alloc: Alloc<'_>) -> bool {
+    fn record_executor_tree(&mut self, tree: &[(String, Vec<u8>)]) -> bool using alloc: Alloc<'_> {
         use crate::script_sandbox::{READS_CAP, file_answer, listing_answer};
         let room = READS_CAP.saturating_sub(self.reads.len());
         if room < 2 || tree.len() > room - 2 || tree.windows(2).any(|pair| pair[0].0 >= pair[1].0) {
@@ -888,7 +898,7 @@ impl ScriptSandbox {
         }
         // Every edge is one immediate directory entry. A well-formed tree with N edges
         // needs N + 1 observations (one per file or directory, including the root).
-        let mut entries = blaze_own::BTreeMap::new_in(alloc);
+        let mut entries = guard(BTreeMap::new(), alloc);
         for (path, _) in tree {
             if path.contains('\0') || path.split('/').any(|part| matches!(part, "" | "." | "..")) {
                 return false;
@@ -897,16 +907,16 @@ impl ScriptSandbox {
             let mut folder = false;
             loop {
                 let (parent, child) = at.rsplit_once('/').unwrap_or(("", at));
-                if let Some(previous) = entries.get(&(parent, child)) {
+                if let Some(previous) = entries.0.get(&(parent, child)) {
                     if *previous != folder {
                         return false;
                     }
                     break;
                 }
-                if entries.len() == room - 2 {
+                if entries.0.len() == room - 2 {
                     return false;
                 }
-                entries.insert((parent, child), folder);
+                entries.0.insert((parent, child), folder);
                 if parent.is_empty() {
                     break;
                 }
@@ -914,14 +924,14 @@ impl ScriptSandbox {
                 folder = true;
             }
         }
-        let tagged = |tag: &str, path: &str| blaze_own::format_in!(alloc, "{tag}{path}").as_str().to_owned();
+        let tagged = |tag: &str, path: &str| format_scratch(alloc, format_args!("{tag}{path}")).0.as_str().to_owned();
         for (path, bytes) in tree {
             self.record(tagged("file:", path), Some(file_answer(bytes)));
         }
-        if entries.is_empty() {
+        if entries.0.is_empty() {
             self.record("dir:".to_owned(), Some(listing_answer(core::iter::empty())));
         }
-        let mut entries = entries.iter().peekable();
+        let mut entries = entries.0.iter().peekable();
         while let Some((&(parent, _), _)) = entries.peek().copied() {
             let children = core::iter::from_fn(|| {
                 let (&(_, child), &is_dir) = entries.next_if(|((dir, _), _)| *dir == parent)?;

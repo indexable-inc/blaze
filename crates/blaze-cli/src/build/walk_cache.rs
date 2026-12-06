@@ -2,7 +2,7 @@
 //! unified `BZIR01` fast-path state, and bounded periodic CAS flushing for `blaze build`.
 
 use blaze_code::record::Symbol as CodeSymbol;
-use blaze_hash::{FixedState, Set, SetOpts};
+use blaze_hash::cap::Set;
 use blaze_ladder::body_ids::{
     self, BodyIds as _, LIR_STUB_MAGIC, LirStubView, RowKind, Scratch, Stepped, Walk, WalkEdgeCache,
 };
@@ -151,27 +151,29 @@ pub(super) fn export_lto_machine(isa: blaze_emit::Isa) -> ExportLtoMachine {
 pub(super) fn flush_worker_typed_batches<'a, D: blaze_core::Driver>(
     lent: &blaze_cas::plain::Lent<D, crate::store::plain_place::StoreAlloc>,
     batches: &mut Vec<crate::engine_body_record::WorkerTypedBatch, SharedAlloc<'static>>,
-    dep_typed_program: &mut AVec<'a, blaze_cas::Key>,
-    dep_typed_toolchain: &mut AVec<'a, blaze_cas::Key>,
+    dep_typed_program: &mut crate::guarded::Scratch<'a, blaze_cas::Key>,
+    dep_typed_toolchain: &mut crate::guarded::Scratch<'a, blaze_cas::Key>,
     frame: &Frame,
     heap: &'static blaze_own::Heap,
 ) -> Result<(), CliError> {
     if batches.is_empty() {
         return Ok(());
     }
-    let shared = heap.shared();
-    let mut seen_puts: Set<[u8; 32], FixedState, SharedAlloc<'static>> =
-        Set::new(SetOpts { hasher: FixedState, alloc: shared, capacity: Some(batches.len().saturating_mul(8)) });
+    let alloc = heap.alloc();
+    let mut seen_puts = with alloc = alloc {
+        crate::guarded::guard(Set::with_capacity(batches.len().saturating_mul(8)), alloc)
+    };
     for batch in batches.drain(..) {
-        dep_typed_program.extend_from_slice(batch.hit_program.as_slice());
-        dep_typed_toolchain.extend_from_slice(batch.hit_toolchain.as_slice());
+        with alloc = heap.alloc() { dep_typed_program.extend_from_slice(batch.hit_program.as_slice()); }
+        with alloc = heap.alloc() { dep_typed_toolchain.extend_from_slice(batch.hit_toolchain.as_slice()); }
         for put in batch.puts {
             let cas_key = blaze_cas::Key(put.key.0);
-            if !seen_puts.insert(put.key.0.0) {
+            let first_put = with alloc = alloc { seen_puts.0.insert(put.key.0.0) };
+            if !first_put {
                 match put.class {
-                    blaze_ladder::code_records::CodeClass::Program => dep_typed_program.push(cas_key),
+                    blaze_ladder::code_records::CodeClass::Program => with alloc = heap.alloc() { dep_typed_program.push(cas_key) },
                     blaze_ladder::code_records::CodeClass::Toolchain if crate::store::TRUSTED_BUILDER => {
-                        dep_typed_toolchain.push(cas_key);
+                        with alloc = heap.alloc() { dep_typed_toolchain.push(cas_key); }
                     }
                     blaze_ladder::code_records::CodeClass::Toolchain => {}
                 }
@@ -180,9 +182,9 @@ pub(super) fn flush_worker_typed_batches<'a, D: blaze_core::Driver>(
             let wrote = crate::engine_body_record::put_dep_typed_if_absent(lent, put.key, put.class, put.bytes.as_slice())
                 .map_err(|why| box_err(ExportCliError::KeepStore { class: "dep/toolchain typed body", why }, heap))?;
             match put.class {
-                blaze_ladder::code_records::CodeClass::Program => dep_typed_program.push(cas_key),
+                blaze_ladder::code_records::CodeClass::Program => with alloc = heap.alloc() { dep_typed_program.push(cas_key) },
                 blaze_ladder::code_records::CodeClass::Toolchain if wrote || crate::store::TRUSTED_BUILDER => {
-                    dep_typed_toolchain.push(cas_key);
+                    with alloc = heap.alloc() { dep_typed_toolchain.push(cas_key); }
                 }
                 blaze_ladder::code_records::CodeClass::Toolchain => {}
             }
@@ -197,8 +199,8 @@ pub(super) fn flush_worker_typed_batches<'a, D: blaze_core::Driver>(
 pub(super) fn flush_dep_body_ir_puts<'a, D: blaze_core::Driver>(
     lent: &blaze_cas::plain::Lent<D, crate::store::plain_place::StoreAlloc>,
     puts: &mut Vec<DepBodyIrRecord, SharedAlloc<'static>>,
-    dep_typed_program: &mut AVec<'a, blaze_cas::Key>,
-    dep_typed_toolchain: &mut AVec<'a, blaze_cas::Key>,
+    dep_typed_program: &mut crate::guarded::Scratch<'a, blaze_cas::Key>,
+    dep_typed_toolchain: &mut crate::guarded::Scratch<'a, blaze_cas::Key>,
     frame: &Frame,
     heap: &'static blaze_own::Heap,
 ) -> Result<(), CliError> {
@@ -233,9 +235,9 @@ pub(super) fn flush_dep_body_ir_puts<'a, D: blaze_core::Driver>(
             true
         };
         match put.class {
-            blaze_ladder::code_records::CodeClass::Program => dep_typed_program.push(put.key),
+            blaze_ladder::code_records::CodeClass::Program => with alloc = heap.alloc() { dep_typed_program.push(put.key) },
             blaze_ladder::code_records::CodeClass::Toolchain if wrote || crate::store::TRUSTED_BUILDER => {
-                dep_typed_toolchain.push(put.key);
+                with alloc = heap.alloc() { dep_typed_toolchain.push(put.key); }
             }
             blaze_ladder::code_records::CodeClass::Toolchain => {}
         }
@@ -249,21 +251,21 @@ pub(super) fn flush_dep_body_ir_puts<'a, D: blaze_core::Driver>(
 pub(super) fn persist_worker_typed_batch<'a, D: blaze_core::Driver>(
     lent: &blaze_cas::plain::Lent<D, crate::store::plain_place::StoreAlloc>,
     batch: Option<crate::engine_body_record::WorkerTypedBatch>,
-    dep_typed_program: &mut AVec<'a, blaze_cas::Key>,
-    dep_typed_toolchain: &mut AVec<'a, blaze_cas::Key>,
+    dep_typed_program: &mut crate::guarded::Scratch<'a, blaze_cas::Key>,
+    dep_typed_toolchain: &mut crate::guarded::Scratch<'a, blaze_cas::Key>,
     heap: &'static blaze_own::Heap,
 ) -> Result<(), CliError> {
     let Some(batch) = batch else { return Ok(()) };
-    dep_typed_program.extend_from_slice(batch.hit_program.as_slice());
-    dep_typed_toolchain.extend_from_slice(batch.hit_toolchain.as_slice());
+    with alloc = heap.alloc() { dep_typed_program.extend_from_slice(batch.hit_program.as_slice()); }
+    with alloc = heap.alloc() { dep_typed_toolchain.extend_from_slice(batch.hit_toolchain.as_slice()); }
     for put in batch.puts {
         let cas_key = blaze_cas::Key(put.key.0);
         let wrote = crate::engine_body_record::put_dep_typed_if_absent(lent, put.key, put.class, put.bytes.as_slice())
             .map_err(|why| box_err(ExportCliError::KeepStore { class: "dep/toolchain typed body", why }, heap))?;
         match put.class {
-            blaze_ladder::code_records::CodeClass::Program => dep_typed_program.push(cas_key),
+            blaze_ladder::code_records::CodeClass::Program => with alloc = heap.alloc() { dep_typed_program.push(cas_key) },
             blaze_ladder::code_records::CodeClass::Toolchain if wrote || crate::store::TRUSTED_BUILDER => {
-                dep_typed_toolchain.push(cas_key);
+                with alloc = heap.alloc() { dep_typed_toolchain.push(cas_key); }
             }
             blaze_ladder::code_records::CodeClass::Toolchain => {}
         }
@@ -813,7 +815,7 @@ pub(super) fn is_zero_read_row_closed(walk: &Walk<'_>, row: usize, ids: &crate::
 fn load_one_walk_edge_cache<'a, D: blaze_core::Driver>(
     lent: &blaze_cas::plain::Lent<D, crate::store::plain_place::StoreAlloc>,
     ptr_key: blaze_cas::Key,
-    dep_typed_program: &mut AVec<'_, blaze_cas::Key>,
+    dep_typed_program: &mut crate::guarded::Scratch<'_, blaze_cas::Key>,
     frame: &Frame,
     alloc: Alloc<'a>,
     heap: &'static blaze_own::Heap,
@@ -848,8 +850,8 @@ fn load_one_walk_edge_cache<'a, D: blaze_core::Driver>(
             heap,
         )
     })?;
-    dep_typed_program.push(ptr_key);
-    dep_typed_program.push(rec_key);
+    with alloc = heap.alloc() { dep_typed_program.push(ptr_key); }
+    with alloc = heap.alloc() { dep_typed_program.push(rec_key); }
     Ok(Some(decoded))
 }
 
@@ -860,7 +862,7 @@ fn save_one_walk_edge_cache<D: blaze_core::Driver>(
     lent: &blaze_cas::plain::Lent<D, crate::store::plain_place::StoreAlloc>,
     ptr_key: blaze_cas::Key,
     cache: &WalkEdgeCache<'_>,
-    dep_typed_program: &mut AVec<'_, blaze_cas::Key>,
+    dep_typed_program: &mut crate::guarded::Scratch<'_, blaze_cas::Key>,
     frame: &Frame,
     heap: &'static blaze_own::Heap,
 ) -> Result<(), CliError> {
@@ -894,8 +896,8 @@ fn save_one_walk_edge_cache<D: blaze_core::Driver>(
         lent.point(tag, &ptr_key, &rec_key)
             .map_err(|why| box_err(ExportCliError::KeepStore { class: "walk edge cache point", why }, heap))?;
     }
-    dep_typed_program.push(ptr_key);
-    dep_typed_program.push(rec_key);
+    with alloc = heap.alloc() { dep_typed_program.push(ptr_key); }
+    with alloc = heap.alloc() { dep_typed_program.push(rec_key); }
     Ok(())
 }
 
@@ -913,7 +915,7 @@ pub(super) struct WalkEdgeRecorder<'a> {
     pub(super) prev_closed_only: bool,
     pub(super) next_full: WalkEdgeCache<'a>,
     pub(super) next_closed: WalkEdgeCache<'a>,
-    closed_unders: Set<[u8; 32], FixedState, Alloc<'a>>,
+    closed_unders: crate::guarded::Guarded<'a, Set<[u8; 32]>>,
 }
 
 impl<'a> WalkEdgeRecorder<'a> {
@@ -925,7 +927,7 @@ impl<'a> WalkEdgeRecorder<'a> {
         closed_crates_digest: [u8; 32],
         producer_digest: [u8; 32],
         verified: &crate::test_cache::VerifiedCache,
-        dep_typed_program: &mut AVec<'_, blaze_cas::Key>,
+        dep_typed_program: &mut crate::guarded::Scratch<'_, blaze_cas::Key>,
         frame: &Frame,
         alloc: Alloc<'a>,
         heap: &'static blaze_own::Heap,
@@ -941,14 +943,13 @@ impl<'a> WalkEdgeRecorder<'a> {
                     None => (WalkEdgeCache::new_in(alloc), false),
                 }
             };
-        let mut closed_unders: Set<[u8; 32], FixedState, Alloc<'a>> = Set::new(SetOpts {
-            hasher: FixedState,
-            alloc,
-            capacity: Some(verified.closed.len()),
-        });
-        for &(_, under) in verified.closed.iter() {
-            closed_unders.insert(under);
-        }
+        let closed_unders = with alloc = alloc {
+            let mut closed_unders = crate::guarded::guard(Set::with_capacity(verified.closed.len()), alloc);
+            for &(_, under) in verified.closed.iter() {
+                closed_unders.0.insert(under);
+            }
+            closed_unders
+        };
         Ok(WalkEdgeRecorder {
             prev,
             prev_closed_only,
@@ -993,15 +994,15 @@ impl<'a> WalkEdgeRecorder<'a> {
         })?;
         let is_closed = match newly_closed {
             Some(true) => {
-                self.closed_unders.insert(under.0.0);
+                with alloc = self.closed_unders.1 { self.closed_unders.0.insert(under.0.0); }
                 true
             }
             Some(false) => false,
             None => {
-                if (was_edge_hit && self.prev_closed_only) || self.closed_unders.contains(&under.0.0) {
+                if (was_edge_hit && self.prev_closed_only) || self.closed_unders.0.contains(&under.0.0) {
                     true
                 } else if walk.kind(row) != RowKind::Instance && is_zero_read_row_closed(walk, row, ids) {
-                    self.closed_unders.insert(under.0.0);
+                    with alloc = self.closed_unders.1 { self.closed_unders.0.insert(under.0.0); }
                     true
                 } else {
                     false
@@ -1035,7 +1036,7 @@ impl<'a> WalkEdgeRecorder<'a> {
         cert: [u8; 32],
         closed_crates_digest: [u8; 32],
         producer_digest: [u8; 32],
-        dep_typed_program: &mut AVec<'_, blaze_cas::Key>,
+        dep_typed_program: &mut crate::guarded::Scratch<'_, blaze_cas::Key>,
         frame: &Frame,
         heap: &'static blaze_own::Heap,
     ) -> Result<(), CliError> {
@@ -1366,7 +1367,7 @@ impl blaze_ladder::code_records::CodeStore for VerifiedHitNoopStore {
 
 /// Records `key` at `row_lir_keys[row]`, growing with `None` as needed.
 #[inline]
-pub(super) fn set_row_lir_key(row_lir_keys: &mut Vec<Option<[u8; 32]>, SharedAlloc<'static>>, row: usize, key: [u8; 32]) {
+pub(super) fn set_row_lir_key(row_lir_keys: &mut crate::guarded::Scratch<'static, Option<[u8; 32]>>, row: usize, key: [u8; 32]) using alloc: Alloc<'_> {
     if row >= row_lir_keys.len() {
         row_lir_keys.resize(row.saturating_add(1), None);
     }

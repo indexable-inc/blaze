@@ -18,7 +18,9 @@
 
 #![blaze::sans_io]
 
-use blaze_own::{AString, Alloc, String, Vec};
+use blaze_own::{AString, Alloc, String};
+
+use crate::guarded::Scratch;
 
 use crate::probe;
 
@@ -234,27 +236,15 @@ enum ModuleParse {
     AfterVersion,
 }
 
-/// pkg-config 0.29.2's message for a module it cannot find: pkg.c's `internal_get_package`
-/// (the first three lines) and the `virtual:world` package's requirement check (the last).
-fn not_found(module: &str, out: &mut AString<'_>) {
-    out.push_str("Package ");
-    out.push_str(module);
-    out.push_str(" was not found in the pkg-config search path.\nPerhaps you should add the directory containing `");
-    out.push_str(module);
-    out.push_str(".pc'\nto the PKG_CONFIG_PATH environment variable\nPackage '");
-    out.push_str(module);
-    out.push_str("', required by 'virtual:world', not found\n");
-}
-
 /// `pkg-config` with `args`. The flags known: `--version`, `--exists`, `--libs`, `--cflags`,
 /// `--modversion`, `--static`, `--print-errors`, none taking a value; any other is refused.
 /// Positional arguments carry module names with optional version constraints (`=`, `<`, `<=`,
 /// `>`, `>=`, `!=`), comma- or space-separated, in single-arg (`"glib-2.0 >= 2.56"`) or
 /// split-arg (`"glib-2.0"`, `">="`, `"2.56"`) form. Newlines and malformed constraints are
 /// refused by name.
-fn pkg_config<'a>(args: &[&str], alloc: Alloc<'a>) -> Result<FactAnswer<'a>, FactRefused<'a>> {
+fn pkg_config<'a>(args: &[&str]) -> Result<FactAnswer<'a>, FactRefused<'a>> using alloc: Alloc<'a> {
     let (mut version, mut exists, mut output, mut print_errors) = (false, false, false, false);
-    let mut modules = Vec::new_in(alloc);
+    let mut modules = Scratch::new();
     let mut state = ModuleParse::Ready;
     let mut last_arg = "";
 
@@ -343,8 +333,16 @@ fn pkg_config<'a>(args: &[&str], alloc: Alloc<'a>) -> Result<FactAnswer<'a>, Fac
     let loud = print_errors || (output && !exists);
     let mut stderr = String::new_in(alloc);
     if loud {
-        for module in modules {
-            not_found(module, &mut stderr);
+        for &module in modules.iter() {
+            // pkg-config 0.29.2 prints the internal_get_package diagnostic followed by
+            // the virtual:world package's requirement check.
+            blaze_own::format_into!(
+                &mut stderr,
+                "Package {module} was not found in the pkg-config search path.\n\
+                 Perhaps you should add the directory containing `{module}.pc'\n\
+                 to the PKG_CONFIG_PATH environment variable\n\
+                 Package '{module}', required by 'virtual:world', not found\n",
+            );
         }
     }
     Ok(FactAnswer { code: 1, stdout: String::new_in(alloc), stderr })
@@ -364,7 +362,7 @@ fn joined<'a>(args: &[&str], by: char, alloc: Alloc<'a>) -> AString<'a> {
 /// Answers a derived fact from the pins.
 pub fn answer<'a>(fact: &Fact<'_>, pins: &Pins<'_>, alloc: Alloc<'a>) -> Result<FactAnswer<'a>, FactRefused<'a>> {
     match *fact {
-        Fact::PkgConfig { args } => pkg_config(args, alloc),
+        Fact::PkgConfig { args } => with alloc = alloc { pkg_config(args) },
         Fact::SwVers { args } => {
             if pins.macos_product_version.is_empty() || pins.macos_build_version.is_empty() {
                 return Err(FactRefused::NoAppleUserland);

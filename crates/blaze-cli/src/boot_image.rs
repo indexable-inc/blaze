@@ -39,7 +39,8 @@ use blaze_code::tls::{CAP as TLS_CAP, DESC_BYTES as TLS_DESC_BYTES, ROW_BYTES as
 use blaze_code::unwind::{self, UnwindError};
 use blaze_core::Driver;
 use blaze_emit::Isa;
-use blaze_hash::ByHash;
+use blaze_hash::{BuildKeyHasher, ByHash};
+use blaze_hash::cap::Map;
 use blaze_ids::{ContentId, Hasher};
 use blaze_keyed::kind::ReservedTag;
 use blaze_ladder::code_records::{CodeKey, CodeStore, EntryError, StoreError, entry_of};
@@ -47,9 +48,12 @@ use blaze_ladder::run::special::{EntryForm, StartHead};
 use blaze_launch::wire::RecordId;
 use blaze_launch::wire::data::Datum;
 use blaze_own::{AVec, Alloc, Vec};
+use blaze_own::cap::Vec as CapVec;
 use bstd::Cx;
 use bstd::fs::{Content, Dir, Durable, FsError, ReadWrite};
 use bstd::path::{Path, PathError};
+
+use crate::guarded::{Scratch, dedup_sorted, guard};
 
 use crate::run_bytes::{RECORD_OF, VTABLE_OF, pointer};
 use crate::run_parent::Front;
@@ -473,7 +477,7 @@ pub(crate) struct SlotEntry {
 /// Deterministic digest over a set of opt-promoted `(symbol, record_id)` pairs (sorted ascending),
 /// returning `[0; 32]` when empty. Shared by `build_image`, `ImageView::read`, and `own_process`
 /// upgrade checks so header comparison is exact.
-pub(crate) fn opt_digest_of(entries: &mut AVec<'_, ([u8; 32], [u8; 32])>) -> [u8; 32] {
+pub(crate) fn opt_digest_of(entries: &mut [([u8; 32], [u8; 32])]) -> [u8; 32] {
     if entries.is_empty() {
         return [0u8; 32];
     }
@@ -1120,9 +1124,9 @@ pub(crate) fn build_image(
     let tls_ender_sym = blaze_ladder::tls_index::tls_ender_symbol().0;
 
     // 1. Decode all code views & datum views upfront so every later step works on validated views.
-    let mut code_views: AVec<'_, RecordView<'_>> = Vec::with_capacity_in(groups.len(), alloc);
-    let mut all_datums: AVec<'_, (usize, [u8; 32], DatumView<'_>)> = Vec::new_in(alloc);
-    let mut datum_seen: ByHash<[u8; 32], usize, Alloc<'_>> = ByHash::new_in(alloc);
+    let mut code_views = with alloc = alloc { Scratch::with_capacity(groups.len()) };
+    let mut all_datums = with alloc = alloc { Scratch::new() };
+    let mut datum_seen = guard(Map::<[u8; 32], usize, _>::with_hasher(BuildKeyHasher::default()), alloc);
     let mut has_tls = false;
 
     for (gi, g) in groups.iter().enumerate() {
@@ -1136,13 +1140,17 @@ pub(crate) fn build_image(
                 has_tls = true;
             }
         }
-        code_views.push(view);
+        with alloc = alloc {
+            code_views.push(view);
+        }
         for d in g.datums {
-            if !datum_seen.contains_key(&d.symbol) {
+            if !datum_seen.0.contains_key(&d.symbol) {
                 let dview = DatumView::read(d.bytes).map_err(|why| BootImageError::DecodeDatum { symbol: d.symbol, why })?;
                 let idx = all_datums.len();
-                datum_seen.insert(d.symbol, idx);
-                all_datums.push((gi, d.symbol, dview));
+                with alloc = alloc {
+                    datum_seen.0.insert(d.symbol, idx);
+                    all_datums.push((gi, d.symbol, dview));
+                }
             }
         }
     }
@@ -1150,9 +1158,9 @@ pub(crate) fn build_image(
     // 2. Assign deterministic slot numbers:
     //    slot 0 = entry_symbol, then personality (if any), then tls_ender (if has_tls),
     //    then each group's code symbol, then every Space::Func target referenced anywhere.
-    let mut slot_list: AVec<'_, SlotEntry> = Vec::new_in(alloc);
-    let mut slot_map: ByHash<[u8; 32], u32, Alloc<'_>> = ByHash::new_in(alloc);
-    let ensure_slot = |sym: [u8; 32], list: &mut AVec<'_, SlotEntry>, map: &mut ByHash<[u8; 32], u32, Alloc<'_>>| -> Result<u32, BootImageError> {
+    let mut slot_list = with alloc = alloc { Scratch::<SlotEntry>::new() };
+    let mut slot_map = guard(Map::<[u8; 32], u32, _>::with_hasher(BuildKeyHasher::default()), alloc);
+    let ensure_slot = |sym: [u8; 32], list: &mut CapVec<SlotEntry>, map: &mut Map<[u8; 32], u32, BuildKeyHasher>| -> Result<u32, BootImageError> {
         if let Some(&idx) = map.get(&sym) {
             return Ok(idx);
         }
@@ -1160,36 +1168,40 @@ pub(crate) fn build_image(
             return Err(BootImageError::LimitExceeded { what: "slots", count: list.len() + 1, cap: MOST_SLOTS });
         }
         let idx = u32::try_from(list.len()).map_err(|_| BootImageError::Overflow { what: "slot index" })?;
-        list.push(SlotEntry { symbol: sym, record_id: [0; 32], code_off: NONE_U32, code_len: 0, relro_off: 0, relro_len: 0, flags: 0 });
-        map.insert(sym, idx);
+        with alloc = alloc {
+            list.push(SlotEntry { symbol: sym, record_id: [0; 32], code_off: NONE_U32, code_len: 0, relro_off: 0, relro_len: 0, flags: 0 });
+            map.insert(sym, idx);
+        }
         Ok(idx)
     };
 
-    let _entry_slot = ensure_slot(head.line.symbol.0, &mut slot_list, &mut slot_map)?;
+    let _entry_slot = ensure_slot(head.line.symbol.0, &mut slot_list, &mut slot_map.0)?;
     let personality_slot = match head.personality {
-        Some(p) => ensure_slot(p.0, &mut slot_list, &mut slot_map)?,
+        Some(p) => ensure_slot(p.0, &mut slot_list, &mut slot_map.0)?,
         None => NONE_U32,
     };
     let tls_ender_slot = if has_tls {
-        ensure_slot(tls_ender_sym, &mut slot_list, &mut slot_map)?
+        ensure_slot(tls_ender_sym, &mut slot_list, &mut slot_map.0)?
     } else {
         NONE_U32
     };
 
-    let mut group_slots: AVec<'_, u32> = Vec::with_capacity_in(groups.len(), alloc);
-    let mut bound_seen: ByHash<[u8; 32], (), Alloc<'_>> = ByHash::new_in(alloc);
+    let mut group_slots = with alloc = alloc { Scratch::with_capacity(groups.len()) };
+    let mut bound_seen = guard(Map::<[u8; 32], (), _>::with_hasher(BuildKeyHasher::default()), alloc);
     for g in groups {
-        if bound_seen.insert(g.symbol, ()).is_some() {
+        if (with alloc = alloc { bound_seen.0.insert(g.symbol, ()) }).is_some() {
             return Err(BootImageError::DuplicateSlot { symbol: g.symbol });
         }
-        let s = ensure_slot(g.symbol, &mut slot_list, &mut slot_map)?;
-        group_slots.push(s);
+        let s = ensure_slot(g.symbol, &mut slot_list, &mut slot_map.0)?;
+        with alloc = alloc {
+            group_slots.push(s);
+        }
     }
     for (_, _, dview) in all_datums.iter() {
         for t in 0..dview.targets() {
             let target = dview.target(t);
             if target.space == Space::Func {
-                let _ = ensure_slot(target.symbol.0, &mut slot_list, &mut slot_map)?;
+                let _ = ensure_slot(target.symbol.0, &mut slot_list, &mut slot_map.0)?;
             }
         }
     }
@@ -1197,19 +1209,21 @@ pub(crate) fn build_image(
         for t in 0..view.targets() {
             let target = view.target(t);
             if target.space == Space::Func {
-                let _ = ensure_slot(target.symbol.0, &mut slot_list, &mut slot_map)?;
+                let _ = ensure_slot(target.symbol.0, &mut slot_list, &mut slot_map.0)?;
             }
         }
     }
 
     // 3. Layout pass 1: executable code slab [0 .. code_exec_len).
     let mut code_cursor = 0usize;
-    let mut group_code_off: AVec<'_, u32> = Vec::with_capacity_in(groups.len(), alloc);
+    let mut group_code_off = with alloc = alloc { Scratch::with_capacity(groups.len()) };
     for view in code_views.iter() {
         let align = 1usize << usize::from(view.code_align());
         let off = code_cursor.checked_next_multiple_of(align).ok_or_else(|| BootImageError::Overflow { what: "code align" })?;
         let end = off.checked_add(view.code().len()).ok_or_else(|| BootImageError::Overflow { what: "code len" })?;
-        group_code_off.push(u32::try_from(off).map_err(|_| BootImageError::Overflow { what: "code_off" })?);
+        with alloc = alloc {
+            group_code_off.push(u32::try_from(off).map_err(|_| BootImageError::Overflow { what: "code_off" })?);
+        }
         code_cursor = end;
     }
     let code_exec_len = code_cursor.checked_next_multiple_of(16).ok_or_else(|| BootImageError::Overflow { what: "code_exec_len" })?;
@@ -1218,11 +1232,11 @@ pub(crate) fn build_image(
     let mut area_cursor = code_exec_len;
     let mut data_cursor = 0usize;
 
-    let mut static_list: AVec<'_, StaticEntry> = Vec::with_capacity_in(all_datums.len() + usize::from(has_tls), alloc);
-    let mut static_map: ByHash<[u8; 32], u32, Alloc<'_>> = ByHash::new_in(alloc);
+    let mut static_list = with alloc = alloc { Scratch::with_capacity(all_datums.len() + usize::from(has_tls)) };
+    let mut static_map = guard(Map::<[u8; 32], u32, _>::with_hasher(BuildKeyHasher::default()), alloc);
 
     // 4a. Read-only and initialized writable statics first.
-    let mut zeroed_indices: AVec<'_, (usize, usize)> = Vec::new_in(alloc);
+    let mut zeroed_indices = with alloc = alloc { Scratch::new() };
     for (di, &(_, sym, dview)) in all_datums.iter().enumerate() {
         if static_list.len() >= MOST_STATICS {
             return Err(BootImageError::LimitExceeded { what: "statics", count: static_list.len() + 1, cap: MOST_STATICS });
@@ -1237,22 +1251,30 @@ pub(crate) fn build_image(
                 let off = area_cursor.checked_next_multiple_of(align_usize).ok_or_else(|| BootImageError::Overflow { what: "ro static align" })?;
                 area_cursor = off.checked_add(len_usize.max(1)).ok_or_else(|| BootImageError::Overflow { what: "ro static len" })?;
                 let off_u32 = u32::try_from(off).map_err(|_| BootImageError::Overflow { what: "ro static off" })?;
-                static_list.push(StaticEntry { symbol: sym, off: off_u32, len: len_u32, align: align_u32, room: Slab::Area });
+                with alloc = alloc {
+                    static_list.push(StaticEntry { symbol: sym, off: off_u32, len: len_u32, align: align_u32, room: Slab::Area });
+                }
             }
             DatumPlace::Writable => {
                 let off = data_cursor.checked_next_multiple_of(align_usize).ok_or_else(|| BootImageError::Overflow { what: "rw static align" })?;
                 data_cursor = off.checked_add(len_usize.max(1)).ok_or_else(|| BootImageError::Overflow { what: "rw static len" })?;
                 let off_u32 = u32::try_from(off).map_err(|_| BootImageError::Overflow { what: "rw static off" })?;
-                static_list.push(StaticEntry { symbol: sym, off: off_u32, len: len_u32, align: align_u32, room: Slab::Data });
+                with alloc = alloc {
+                    static_list.push(StaticEntry { symbol: sym, off: off_u32, len: len_u32, align: align_u32, room: Slab::Data });
+                }
             }
             DatumPlace::Zeroed { .. } => {
                 // Placeholder offset; placed in demand-zero tail `[data_bytes_len .. data_reserved_len)` below.
                 let st_pos = static_list.len();
-                static_list.push(StaticEntry { symbol: sym, off: 0, len: len_u32, align: align_u32, room: Slab::Data });
-                zeroed_indices.push((di, st_pos));
+                with alloc = alloc {
+                    static_list.push(StaticEntry { symbol: sym, off: 0, len: len_u32, align: align_u32, room: Slab::Data });
+                }
+                with alloc = alloc {
+                    zeroed_indices.push((di, st_pos));
+                }
             }
         }
-        if static_map.insert(sym, idx).is_some() {
+        if (with alloc = alloc { static_map.0.insert(sym, idx) }).is_some() {
             return Err(BootImageError::DuplicateStatic { symbol: sym });
         }
     }
@@ -1269,15 +1291,19 @@ pub(crate) fn build_image(
     let data_reserved_len = data_reserved_cursor;
 
     // 4b. Relro parts.
-    let mut group_relro_off: AVec<'_, u32> = Vec::with_capacity_in(groups.len(), alloc);
+    let mut group_relro_off = with alloc = alloc { Scratch::with_capacity(groups.len()) };
     for view in code_views.iter() {
         if view.relro().is_empty() {
-            group_relro_off.push(0);
+            with alloc = alloc {
+                group_relro_off.push(0);
+            }
         } else {
             let align = 1usize << usize::from(view.relro_align());
             let off = area_cursor.checked_next_multiple_of(align).ok_or_else(|| BootImageError::Overflow { what: "relro align" })?;
             area_cursor = off.checked_add(view.relro().len()).ok_or_else(|| BootImageError::Overflow { what: "relro len" })?;
-            group_relro_off.push(u32::try_from(off).map_err(|_| BootImageError::Overflow { what: "relro off" })?);
+            with alloc = alloc {
+                group_relro_off.push(u32::try_from(off).map_err(|_| BootImageError::Overflow { what: "relro off" })?);
+            }
         }
     }
 
@@ -1287,12 +1313,14 @@ pub(crate) fn build_image(
     } else {
         None
     };
-    let mut group_eh_off: AVec<'_, u32> = Vec::with_capacity_in(groups.len(), alloc);
+    let mut group_eh_off = with alloc = alloc { Scratch::with_capacity(groups.len()) };
     let mut eh_scratch: AVec<'_, u8> = Vec::new_in(alloc);
     for ((view, g), &code_off) in code_views.iter().zip(groups.iter()).zip(group_code_off.iter()) {
         let uw = view.unwind().map_err(|why| BootImageError::Unwind { symbol: g.symbol, why })?;
         if uw.frame().is_none() {
-            group_eh_off.push(NONE_U32);
+            with alloc = alloc {
+                group_eh_off.push(NONE_U32);
+            }
             continue;
         }
         let code_at = u64::from(geometry.area_start) + u64::from(code_off);
@@ -1300,7 +1328,9 @@ pub(crate) fn build_image(
             .map_err(|why| BootImageError::Eh { symbol: g.symbol, why })?;
         let off = area_cursor.checked_next_multiple_of(8).ok_or_else(|| BootImageError::Overflow { what: "eh align" })?;
         area_cursor = off.checked_add(eh_scratch.len()).ok_or_else(|| BootImageError::Overflow { what: "eh len" })?;
-        group_eh_off.push(u32::try_from(off).map_err(|_| BootImageError::Overflow { what: "eh off" })?);
+        with alloc = alloc {
+            group_eh_off.push(u32::try_from(off).map_err(|_| BootImageError::Overflow { what: "eh off" })?);
+        }
     }
 
     // 4d. Thread-local descriptor and index words live in the virtual reserved tail
@@ -1308,25 +1338,27 @@ pub(crate) fn build_image(
     // sequence of `blaze-launch-rt/src/run_mode/thread_locals.rs` (`make_thread_locals` followed
     // by `Made::index_word` in canonical sorted order).
     let area_bytes_len = area_cursor;
-    let mut tls_symbols: AVec<'_, [u8; 32]> = Vec::new_in(alloc);
+    let mut tls_symbols = with alloc = alloc { Scratch::new() };
     if has_tls {
         for view in code_views.iter() {
             for t in 0..view.targets() {
                 let target = view.target(t);
                 if target.space == Space::Tls {
-                    tls_symbols.push(target.symbol.0);
+                    with alloc = alloc {
+                        tls_symbols.push(target.symbol.0);
+                    }
                 }
             }
         }
         tls_symbols.sort_unstable();
-        tls_symbols.dedup();
+        dedup_sorted(&mut tls_symbols);
         let tls_cap = usize::try_from(TLS_CAP).map_err(|_| BootImageError::Overflow { what: "tls_cap" })?;
         if tls_symbols.len() > tls_cap {
             return Err(BootImageError::LimitExceeded { what: "tls_vars", count: tls_symbols.len(), cap: tls_cap });
         }
     }
-    let mut tls_vars: AVec<'_, TlsVarEntry> = Vec::with_capacity_in(tls_symbols.len(), alloc);
-    let mut tls_var_map: ByHash<[u8; 32], u32, Alloc<'_>> = ByHash::new_in(alloc);
+    let mut tls_vars = with alloc = alloc { Scratch::with_capacity(tls_symbols.len()) };
+    let mut tls_var_map = guard(Map::<[u8; 32], u32, _>::with_hasher(BuildKeyHasher::default()), alloc);
     let (tls_desc_static_index, tls_desc_area_off, area_reserved_len) = if has_tls {
         if static_list.len() >= MOST_STATICS {
             return Err(BootImageError::LimitExceeded { what: "statics", count: static_list.len() + 1, cap: MOST_STATICS });
@@ -1336,34 +1368,42 @@ pub(crate) fn build_image(
             .checked_add(usize::try_from(TLS_CAP).map_err(|_| BootImageError::Overflow { what: "tls cap" })? * TLS_ROW_BYTES).ok_or_else(|| BootImageError::Overflow { what: "tls desc size" })?;
         let desc_end = desc_off.checked_add(desc_total).ok_or_else(|| BootImageError::Overflow { what: "tls desc end" })?;
         for (vi, &sym) in tls_symbols.iter().enumerate() {
-            let Some(&tpl_idx) = static_map.get(&sym) else {
+            let Some(&tpl_idx) = static_map.0.get(&sym) else {
                 return Err(BootImageError::MissingStatic { symbol: sym });
             };
             let word_off = desc_end
                 .checked_add(vi.checked_mul(8).ok_or_else(|| BootImageError::Overflow { what: "tls word off" })?).ok_or_else(|| BootImageError::Overflow { what: "tls word off" })?;
             let word_off_u32 = u32::try_from(word_off).map_err(|_| BootImageError::Overflow { what: "tls word off" })?;
             let var_index = u32::try_from(vi).map_err(|_| BootImageError::Overflow { what: "tls var index" })?;
-            tls_vars.push(TlsVarEntry {
-                symbol: sym,
-                template_static_index: tpl_idx,
-                index_word_off: word_off_u32,
-                var_index,
-            });
-            tls_var_map.insert(sym, word_off_u32);
+            with alloc = alloc {
+                tls_vars.push(TlsVarEntry {
+                    symbol: sym,
+                    template_static_index: tpl_idx,
+                    index_word_off: word_off_u32,
+                    var_index,
+                });
+            }
+            with alloc = alloc {
+                tls_var_map.0.insert(sym, word_off_u32);
+            }
         }
         let reserved = desc_end
             .checked_add(tls_symbols.len().checked_mul(8).ok_or_else(|| BootImageError::Overflow { what: "area_reserved_len" })?).ok_or_else(|| BootImageError::Overflow { what: "area_reserved_len" })?;
         let desc_off_u32 = u32::try_from(desc_off).map_err(|_| BootImageError::Overflow { what: "tls_desc_area_off" })?;
         let st_idx = u32::try_from(static_list.len()).map_err(|_| BootImageError::Overflow { what: "tls desc static index" })?;
         let desc_len_u32 = u32::try_from(TLS_DESC_BYTES).map_err(|_| BootImageError::Overflow { what: "tls desc len" })?;
-        static_list.push(StaticEntry {
-            symbol: tls_desc_sym,
-            off: desc_off_u32,
-            len: desc_len_u32,
-            align: 16,
-            room: Slab::Area,
-        });
-        static_map.insert(tls_desc_sym, st_idx);
+        with alloc = alloc {
+            static_list.push(StaticEntry {
+                symbol: tls_desc_sym,
+                off: desc_off_u32,
+                len: desc_len_u32,
+                align: 16,
+                room: Slab::Area,
+            });
+        }
+        with alloc = alloc {
+            static_map.0.insert(tls_desc_sym, st_idx);
+        }
         (st_idx, desc_off_u32, reserved)
     } else {
         (NONE_U32, 0u32, area_bytes_len)
@@ -1379,20 +1419,20 @@ pub(crate) fn build_image(
     }
 
     // 5. Pass 2: allocate slabs, fill datums, place code/relro/eh, record fixes & unwind spans.
-    let mut area_bytes: AVec<'_, u8> = Vec::from_elem_in(0, area_bytes_len, alloc);
-    let mut data_bytes: AVec<'_, u8> = Vec::from_elem_in(0, data_bytes_len, alloc);
-    let mut outside_list: AVec<'_, OutsideEntry> = Vec::new_in(alloc);
-    let mut outside_text: AVec<'_, u8> = Vec::new_in(alloc);
-    let mut outside_map: ByHash<[u8; 32], u32, Alloc<'_>> = ByHash::new_in(alloc);
-    let mut fixes: AVec<'_, FixEntry> = Vec::new_in(alloc);
-    let mut unwind_spans: AVec<'_, UnwindSpanEntry> = Vec::with_capacity_in(groups.len(), alloc);
+    let mut area_bytes = with alloc = alloc { guard(CapVec::from_elem(0u8, area_bytes_len), alloc) };
+    let mut data_bytes = with alloc = alloc { guard(CapVec::from_elem(0u8, data_bytes_len), alloc) };
+    let mut outside_list = with alloc = alloc { Scratch::<OutsideEntry>::new() };
+    let mut outside_text = with alloc = alloc { Scratch::<u8>::new() };
+    let mut outside_map = guard(Map::<[u8; 32], u32, _>::with_hasher(BuildKeyHasher::default()), alloc);
+    let mut fixes = with alloc = alloc { Scratch::<FixEntry>::new() };
+    let mut unwind_spans = with alloc = alloc { Scratch::with_capacity(groups.len()) };
 
     // Fill read-only and initialized writable datums.
     for &(_, sym, dview) in all_datums.iter() {
         if matches!(dview.place(), DatumPlace::Zeroed { .. }) {
             continue;
         }
-        let Some(&st_idx) = static_map.get(&sym) else {
+        let Some(&st_idx) = static_map.0.get(&sym) else {
             return Err(BootImageError::MissingStatic { symbol: sym });
         };
         let st_usize = usize::try_from(st_idx).map_err(|_| BootImageError::Overflow { what: "st_idx" })?;
@@ -1403,20 +1443,21 @@ pub(crate) fn build_image(
         let (base_at, dst_slice) = match st.room {
             Slab::Area => (
                 u64::from(geometry.area_start) + u64::from(st.off),
-                area_bytes.get_mut(off..end).ok_or_else(|| BootImageError::BadSection { what: "area static slice out of range" })?,
+                area_bytes.0.get_mut(off..end).ok_or_else(|| BootImageError::BadSection { what: "area static slice out of range" })?,
             ),
             Slab::Data => (
                 u64::from(st.off),
-                data_bytes.get_mut(off..end).ok_or_else(|| BootImageError::BadSection { what: "data static slice out of range" })?,
+                data_bytes.0.get_mut(off..end).ok_or_else(|| BootImageError::BadSection { what: "data static slice out of range" })?,
             ),
         };
         let mut binder = BuildBinder {
+            alloc,
             geometry,
-            slot_map: &slot_map,
-            static_map: &static_map,
+            slot_map: &slot_map.0,
+            static_map: &static_map.0,
             static_list: &static_list,
-            tls_var_map: &tls_var_map,
-            outside_map: &mut outside_map,
+            tls_var_map: &tls_var_map.0,
+            outside_map: &mut outside_map.0,
             outside_list: &mut outside_list,
             outside_text: &mut outside_text,
             names: BuildNames::Datum(dview),
@@ -1443,7 +1484,9 @@ pub(crate) fn build_image(
                     binder.fix_for_value(target)?
                 }
             };
-            push_fix(&mut fixes, FixEntry { offset: fix_off, index, slab: st.room, kind })?;
+            with alloc = alloc {
+                push_fix(&mut fixes, FixEntry { offset: fix_off, index, slab: st.room, kind })?;
+            }
         }
     }
 
@@ -1469,12 +1512,13 @@ pub(crate) fn build_image(
         };
 
         let mut binder = BuildBinder {
+            alloc,
             geometry,
-            slot_map: &slot_map,
-            static_map: &static_map,
+            slot_map: &slot_map.0,
+            static_map: &static_map.0,
             static_list: &static_list,
-            tls_var_map: &tls_var_map,
-            outside_map: &mut outside_map,
+            tls_var_map: &tls_var_map.0,
+            outside_map: &mut outside_map.0,
             outside_list: &mut outside_list,
             outside_text: &mut outside_text,
             names: BuildNames::Code(view),
@@ -1482,7 +1526,7 @@ pub(crate) fn build_image(
         };
         // Code slab is strictly below `code_exec_len` and relro slab is at/above `code_exec_len`,
         // so `split_at_mut(code_exec_len)` gives disjoint mutable slices with zero extra copy!
-        let (exec_slab, ro_slab) = area_bytes.split_at_mut(code_exec_len);
+        let (exec_slab, ro_slab) = area_bytes.0.split_at_mut(code_exec_len);
         let code_dst = exec_slab
             .get_mut(code_start..code_end).ok_or_else(|| BootImageError::BadSection { what: "code slice out of range" })?;
         let mut empty_relro = [0u8; 0];
@@ -1521,7 +1565,9 @@ pub(crate) fn build_image(
                     binder.fix_for_value(target)?
                 }
             };
-            push_fix(&mut fixes, FixEntry { offset: fix_off, index, slab: Slab::Area, kind })?;
+            with alloc = alloc {
+                push_fix(&mut fixes, FixEntry { offset: fix_off, index, slab: Slab::Area, kind })?;
+            }
         }
 
         // Update slot metadata.
@@ -1546,7 +1592,7 @@ pub(crate) fn build_image(
                 .map_err(|why| BootImageError::Eh { symbol: g.symbol, why })?;
             let eh_start = usize::try_from(eh_off).map_err(|_| BootImageError::Overflow { what: "eh_start" })?;
             let eh_end = eh_start + eh_scratch.len();
-            area_bytes
+            area_bytes.0
                 .get_mut(eh_start..eh_end).ok_or_else(|| BootImageError::BadSection { what: "eh slice out of range" })?
                 .copy_from_slice(&eh_scratch);
 
@@ -1556,14 +1602,18 @@ pub(crate) fn build_image(
                 if eh_scratch.get(19..27) != Some(&p_addr.to_le_bytes()) {
                     return Err(BootImageError::EhOffsetMismatch { symbol: g.symbol, what: "CIE personality" });
                 }
-                push_fix(&mut fixes, FixEntry { offset: eh_off + 19, index: 0, slab: Slab::Area, kind: FixKind::CodeBase })?;
+                with alloc = alloc {
+                    push_fix(&mut fixes, FixEntry { offset: eh_off + 19, index: 0, slab: Slab::Area, kind: FixKind::CodeBase })?;
+                }
             }
             let fde_code_off = parts.fde + 8;
             if eh_scratch.get(fde_code_off..fde_code_off + 8) != Some(&code_at.to_le_bytes()) {
                 return Err(BootImageError::EhOffsetMismatch { symbol: g.symbol, what: "FDE code_at" });
             }
             let fde_code_u32 = u32::try_from(fde_code_off).map_err(|_| BootImageError::Overflow { what: "fde_code_off" })?;
-            push_fix(&mut fixes, FixEntry { offset: eh_off + fde_code_u32, index: 0, slab: Slab::Area, kind: FixKind::CodeBase })?;
+            with alloc = alloc {
+                push_fix(&mut fixes, FixEntry { offset: eh_off + fde_code_u32, index: 0, slab: Slab::Area, kind: FixKind::CodeBase })?;
+            }
 
             if let Some(lsda_rel) = parts.lsda {
                 let fde_lsda_off = parts.fde + 25;
@@ -1573,7 +1623,9 @@ pub(crate) fn build_image(
                     return Err(BootImageError::EhOffsetMismatch { symbol: g.symbol, what: "FDE lsda" });
                 }
                 let fde_lsda_u32 = u32::try_from(fde_lsda_off).map_err(|_| BootImageError::Overflow { what: "fde_lsda_off" })?;
-                push_fix(&mut fixes, FixEntry { offset: eh_off + fde_lsda_u32, index: 0, slab: Slab::Area, kind: FixKind::CodeBase })?;
+                with alloc = alloc {
+                    push_fix(&mut fixes, FixEntry { offset: eh_off + fde_lsda_u32, index: 0, slab: Slab::Area, kind: FixKind::CodeBase })?;
+                }
             }
 
             let eh_len = u32::try_from(parts.lsda.unwrap_or(eh_scratch.len())).map_err(|_| BootImageError::Overflow { what: "eh_len" })?;
@@ -1581,22 +1633,26 @@ pub(crate) fn build_image(
                 if unwind_spans.len() >= MOST_UNWIND_SPANS {
                     return Err(BootImageError::LimitExceeded { what: "unwind_spans", count: unwind_spans.len() + 1, cap: MOST_UNWIND_SPANS });
                 }
-                unwind_spans.push(UnwindSpanEntry {
-                    code_lo_off: code_off,
-                    code_hi_off: code_off + code_len,
-                    eh_at_off: eh_off,
-                    eh_len,
-                    slot: slot_idx,
-                });
+                with alloc = alloc {
+                    unwind_spans.push(UnwindSpanEntry {
+                        code_lo_off: code_off,
+                        code_hi_off: code_off + code_len,
+                        eh_at_off: eh_off,
+                        eh_len,
+                        slot: slot_idx,
+                    });
+                }
             }
         }
     }
 
     // 6. Encode header + all sections canonically, then stamp BLAKE3 digest in [16..48].
-    let mut opt_entries: AVec<'_, ([u8; 32], [u8; 32])> = Vec::new_in(alloc);
+    let mut opt_entries = with alloc = alloc { Scratch::new() };
     for s in slot_list.iter() {
         if s.code_off != NONE_U32 && (s.flags & SLOT_FLAG_OPT) != 0 {
-            opt_entries.push((s.symbol, s.record_id));
+            with alloc = alloc {
+                opt_entries.push((s.symbol, s.record_id));
+            }
         }
     }
     let opt_slot_count = u32::try_from(opt_entries.len()).map_err(|_| BootImageError::Overflow { what: "opt_slot_count" })?;
@@ -1630,9 +1686,9 @@ pub(crate) fn build_image(
         tls_desc_static_index,
         tls_desc_area_off,
         to_u32(code_exec_len, "code_exec_len")?,
-        to_u32(area_bytes.len(), "area_bytes_len")?,
+        to_u32(area_bytes.0.len(), "area_bytes_len")?,
         to_u32(area_reserved_len, "area_reserved_len")?,
-        to_u32(data_bytes.len(), "data_bytes_len")?,
+        to_u32(data_bytes.0.len(), "data_bytes_len")?,
         to_u32(data_reserved_len, "data_reserved_len")?,
         to_u32(slot_list.len(), "slot_count")?,
         to_u32(static_list.len(), "static_count")?,
@@ -1665,11 +1721,11 @@ pub(crate) fn build_image(
     };
 
     // Section 1: area_bytes
-    out.extend_from_slice(&area_bytes);
+    out.extend_from_slice(&area_bytes.0);
     pad8(out, start_pos);
 
     // Section 2: data_bytes
-    out.extend_from_slice(&data_bytes);
+    out.extend_from_slice(&data_bytes.0);
     pad8(out, start_pos);
 
     // Section 3: slots (88 bytes each)
@@ -1754,7 +1810,7 @@ pub(crate) fn build_image(
     Ok(())
 }
 
-fn push_fix(fixes: &mut AVec<'_, FixEntry>, fix: FixEntry) -> Result<(), BootImageError> {
+fn push_fix(fixes: &mut CapVec<FixEntry>, fix: FixEntry) -> Result<(), BootImageError> using alloc: Alloc<'_> {
     if fixes.len() >= MOST_FIXES {
         return Err(BootImageError::LimitExceeded { what: "fixes", count: fixes.len() + 1, cap: MOST_FIXES });
     }
@@ -1778,14 +1834,15 @@ impl<'a> BuildNames<'a> {
 }
 
 struct BuildBinder<'b, 'a> {
+    alloc: Alloc<'a>,
     geometry: Geometry,
-    slot_map: &'b ByHash<[u8; 32], u32, Alloc<'a>>,
-    static_map: &'b ByHash<[u8; 32], u32, Alloc<'a>>,
+    slot_map: &'b Map<[u8; 32], u32, BuildKeyHasher>,
+    static_map: &'b Map<[u8; 32], u32, BuildKeyHasher>,
     static_list: &'b [StaticEntry],
-    tls_var_map: &'b ByHash<[u8; 32], u32, Alloc<'a>>,
-    outside_map: &'b mut ByHash<[u8; 32], u32, Alloc<'a>>,
-    outside_list: &'b mut AVec<'a, OutsideEntry>,
-    outside_text: &'b mut AVec<'a, u8>,
+    tls_var_map: &'b Map<[u8; 32], u32, BuildKeyHasher>,
+    outside_map: &'b mut Map<[u8; 32], u32, BuildKeyHasher>,
+    outside_list: &'b mut CapVec<OutsideEntry>,
+    outside_text: &'b mut CapVec<u8>,
     names: BuildNames<'b>,
     refused: Option<BootImageError>,
 }
@@ -1817,10 +1874,15 @@ impl BuildBinder<'_, '_> {
         }
         let name_off = u32::try_from(self.outside_text.len()).map_err(|_| BootImageError::Overflow { what: "outside_text off" })?;
         let name_len = u32::try_from(name.len()).map_err(|_| BootImageError::Overflow { what: "outside_text len" })?;
-        self.outside_text.extend_from_slice(name.as_bytes());
+        let alloc = self.alloc;
+        with alloc = alloc {
+            self.outside_text.extend_from_slice(name.as_bytes());
+        }
         let idx = u32::try_from(self.outside_list.len()).map_err(|_| BootImageError::Overflow { what: "outside index" })?;
-        self.outside_list.push(OutsideEntry { symbol: sym, name_off, name_len, weak });
-        self.outside_map.insert(sym, idx);
+        with alloc = alloc {
+            self.outside_list.push(OutsideEntry { symbol: sym, name_off, name_len, weak });
+            self.outside_map.insert(sym, idx);
+        }
         Ok(idx)
     }
 
@@ -2009,20 +2071,22 @@ pub(crate) fn rebase_buffers(
 pub(crate) fn filter_standing_groups<'b, 'a>(
     groups: impl Iterator<Item = TodayGroup<'b>>,
     alloc: Alloc<'a>,
-) -> AVec<'a, TodayGroup<'b>> {
+) -> Scratch<'a, TodayGroup<'b>> {
     let descriptor = blaze_ladder::symbols::tls_desc_symbol().0;
-    let mut on: ByHash<[u8; 32], (), Alloc<'a>> = ByHash::new_in(alloc);
-    let mut kept: AVec<'a, TodayGroup<'b>> = Vec::new_in(alloc);
+    let mut on = guard(Map::<[u8; 32], (), _>::with_hasher(BuildKeyHasher::default()), alloc);
+    let mut kept = with alloc = alloc { Scratch::new() };
     for group in groups {
         let view = group.view();
-        let stands = |sym: &[u8; 32]| *sym == descriptor || on.contains_key(sym) || view.data().any(|d| d.symbol.0 == *sym);
+        let stands = |sym: &[u8; 32]| *sym == descriptor || on.0.contains_key(sym) || view.data().any(|d| d.symbol.0 == *sym);
         if !view.named().all(|sym| stands(&sym.0)) {
             continue;
         }
-        for datum in view.data() {
-            on.insert(datum.symbol.0, ());
+        with alloc = alloc {
+            for datum in view.data() {
+                on.0.insert(datum.symbol.0, ());
+            }
+            kept.push(group);
         }
-        kept.push(group);
     }
     kept
 }
@@ -2043,6 +2107,17 @@ pub(crate) fn build_from_groups<'g, 'a, 'o, F: Front, I: Iterator<Item = Group<'
     build_from_groups_with_opt(head, groups, front, store, None, None, geometry, closed_prefix, alloc, out)
 }
 
+// Owns the gathered record slices since `store.get` borrows the store per call.
+struct StagedGroup<'a> {
+    symbol: [u8; 32],
+    record_id: [u8; 32],
+    code_bytes: AVec<'a, u8>,
+    values: AVec<'a, u8>,
+    datums: Scratch<'a, ([u8; 32], AVec<'a, u8>)>,
+    names_tls_desc: bool,
+    slot_flags: u32,
+}
+
 /// Like [`build_from_groups`], preferring any opt-promoted `CodeRecord` in `opt` over the
 /// group's `-O0` record so subsequent runs mmap-boot straight into opt machine code, and marking
 /// verified non-tierable symbols in `no_tierup` with [`SLOT_FLAG_NO_TIERUP`].
@@ -2060,18 +2135,7 @@ pub(crate) fn build_from_groups_with_opt<'g, 'a, 'o, F: Front, I: Iterator<Item 
     out: &mut AVec<'o, u8>,
 ) -> Result<bool, BootImageError> {
     let descriptor = blaze_ladder::symbols::tls_desc_symbol().0;
-    // Gather record slices owned in `alloc` (since `store.get` borrows `store` per call).
-    struct StagedGroup<'a> {
-        symbol: [u8; 32],
-        record_id: [u8; 32],
-        code_bytes: AVec<'a, u8>,
-        values: AVec<'a, u8>,
-        datums: AVec<'a, ([u8; 32], AVec<'a, u8>)>,
-        names_tls_desc: bool,
-        slot_flags: u32,
-    }
-
-    let mut staged: AVec<'_, StagedGroup<'_>> = Vec::new_in(alloc);
+    let mut staged = with alloc = alloc { Scratch::new() };
     for group in groups {
         let code = group.code;
         let (record_id, code_bytes, values, slot_flags) = if let Some(promoted) = opt.and_then(|map| map.get(&code.symbol.0))
@@ -2103,50 +2167,60 @@ pub(crate) fn build_from_groups_with_opt<'g, 'a, 'o, F: Front, I: Iterator<Item 
                 flags,
             )
         };
-        let mut datums: AVec<'_, ([u8; 32], AVec<'_, u8>)> = Vec::with_capacity_in(group.data.len(), alloc);
+        let mut datums = with alloc = alloc { Scratch::with_capacity(group.data.len()) };
         for d in group.data {
             let Some(datum_bytes) = fetch_datum_bytes(d, front, store, alloc)? else {
                 return Ok(false);
             };
-            datums.push((d.symbol.0, datum_bytes));
+            with alloc = alloc {
+                datums.push((d.symbol.0, datum_bytes));
+            }
         }
         let names_tls_desc = group.named.iter().any(|s| s.0 == descriptor);
-        staged.push(StagedGroup {
-            symbol: code.symbol.0,
-            record_id,
-            code_bytes,
-            values,
-            datums,
-            names_tls_desc,
-            slot_flags,
-        });
+        with alloc = alloc {
+            staged.push(StagedGroup {
+                symbol: code.symbol.0,
+                record_id,
+                code_bytes,
+                values,
+                datums,
+                names_tls_desc,
+                slot_flags,
+            });
+        }
     }
 
     if staged.is_empty() {
         return Ok(false);
     }
 
-    let mut flat_datums: AVec<'_, DatumInput<'_>> = Vec::new_in(alloc);
-    let mut datum_spans: AVec<'_, (usize, usize)> = Vec::with_capacity_in(staged.len(), alloc);
+    let mut flat_datums = with alloc = alloc { Scratch::new() };
+    let mut datum_spans = with alloc = alloc { Scratch::with_capacity(staged.len()) };
     for sg in staged.iter() {
         let from = flat_datums.len();
         for (sym, bytes) in sg.datums.iter() {
-            flat_datums.push(DatumInput { symbol: *sym, bytes: bytes.as_slice() });
+            with alloc = alloc {
+                flat_datums.push(DatumInput { symbol: *sym, bytes: bytes.as_slice() });
+            }
         }
-        datum_spans.push((from, flat_datums.len()));
+        with alloc = alloc {
+            datum_spans.push((from, flat_datums.len()));
+        }
     }
-    let mut inputs: AVec<'_, GroupInput<'_>> = Vec::with_capacity_in(staged.len(), alloc);
+    let mut inputs = with alloc = alloc { Scratch::with_capacity(staged.len()) };
     for (sg, &(from, to)) in staged.iter().zip(datum_spans.iter()) {
         let datums = flat_datums.get(from..to).ok_or_else(|| BootImageError::BadSection { what: "datum span out of range" })?;
-        inputs.push(GroupInput {
-            symbol: sg.symbol,
-            record_id: sg.record_id,
-            code_bytes: sg.code_bytes.as_slice(),
-            values: sg.values.as_slice(),
-            datums,
-            names_tls_desc: sg.names_tls_desc,
-            slot_flags: sg.slot_flags,
-        });
+        with alloc = alloc {
+            inputs.push(GroupInput {
+                symbol: sg.symbol,
+                record_id: sg.record_id,
+                code_bytes: sg.code_bytes.as_slice(),
+                values: sg.values.as_slice(),
+                datums,
+                names_tls_desc: sg.names_tls_desc,
+                slot_flags: sg.slot_flags,
+            });
+        }
     }
     build_image(head, inputs.as_slice(), geometry, closed_prefix, alloc, out)?;
     Ok(true)
@@ -2182,16 +2256,7 @@ pub(crate) fn build_from_today_groups_with_opt<F: Front>(
     out: &mut AVec<'_, u8>,
 ) -> Result<bool, BootImageError> {
     let descriptor = blaze_ladder::symbols::tls_desc_symbol().0;
-    struct StagedGroup<'a> {
-        symbol: [u8; 32],
-        record_id: [u8; 32],
-        code_bytes: AVec<'a, u8>,
-        values: AVec<'a, u8>,
-        datums: AVec<'a, ([u8; 32], AVec<'a, u8>)>,
-        names_tls_desc: bool,
-        slot_flags: u32,
-    }
-    let mut staged: AVec<'_, StagedGroup<'_>> = Vec::with_capacity_in(groups.len(), alloc);
+    let mut staged = with alloc = alloc { Scratch::with_capacity(groups.len()) };
     for group in groups {
         let code = group.code();
         let view = group.view();
@@ -2223,48 +2288,58 @@ pub(crate) fn build_from_today_groups_with_opt<F: Front>(
             };
             (code.record.0, Vec::from_slice_in(rec_bytes, alloc), values, flags)
         };
-        let mut datums: AVec<'_, ([u8; 32], AVec<'_, u8>)> = Vec::new_in(alloc);
+        let mut datums = with alloc = alloc { Scratch::new() };
         for d in view.data() {
             let Some(datum_bytes) = fetch_datum_bytes(&d, front, store, alloc)? else {
                 return Ok(false);
             };
-            datums.push((d.symbol.0, datum_bytes));
+            with alloc = alloc {
+                datums.push((d.symbol.0, datum_bytes));
+            }
         }
         let names_tls_desc = view.named().any(|s| s.0 == descriptor);
-        staged.push(StagedGroup {
-            symbol: code.symbol.0,
-            record_id,
-            code_bytes,
-            values,
-            datums,
-            names_tls_desc,
-            slot_flags,
-        });
+        with alloc = alloc {
+            staged.push(StagedGroup {
+                symbol: code.symbol.0,
+                record_id,
+                code_bytes,
+                values,
+                datums,
+                names_tls_desc,
+                slot_flags,
+            });
+        }
     }
     if staged.is_empty() {
         return Ok(false);
     }
-    let mut flat_datums: AVec<'_, DatumInput<'_>> = Vec::new_in(alloc);
-    let mut datum_spans: AVec<'_, (usize, usize)> = Vec::with_capacity_in(staged.len(), alloc);
+    let mut flat_datums = with alloc = alloc { Scratch::new() };
+    let mut datum_spans = with alloc = alloc { Scratch::with_capacity(staged.len()) };
     for sg in staged.iter() {
         let from = flat_datums.len();
         for (sym, bytes) in sg.datums.iter() {
-            flat_datums.push(DatumInput { symbol: *sym, bytes: bytes.as_slice() });
+            with alloc = alloc {
+                flat_datums.push(DatumInput { symbol: *sym, bytes: bytes.as_slice() });
+            }
         }
-        datum_spans.push((from, flat_datums.len()));
+        with alloc = alloc {
+            datum_spans.push((from, flat_datums.len()));
+        }
     }
-    let mut inputs: AVec<'_, GroupInput<'_>> = Vec::with_capacity_in(staged.len(), alloc);
+    let mut inputs = with alloc = alloc { Scratch::with_capacity(staged.len()) };
     for (sg, &(from, to)) in staged.iter().zip(datum_spans.iter()) {
         let datums = flat_datums.get(from..to).ok_or_else(|| BootImageError::BadSection { what: "datum span out of range" })?;
-        inputs.push(GroupInput {
-            symbol: sg.symbol,
-            record_id: sg.record_id,
-            code_bytes: sg.code_bytes.as_slice(),
-            values: sg.values.as_slice(),
-            datums,
-            names_tls_desc: sg.names_tls_desc,
-            slot_flags: sg.slot_flags,
-        });
+        with alloc = alloc {
+            inputs.push(GroupInput {
+                symbol: sg.symbol,
+                record_id: sg.record_id,
+                code_bytes: sg.code_bytes.as_slice(),
+                values: sg.values.as_slice(),
+                datums,
+                names_tls_desc: sg.names_tls_desc,
+                slot_flags: sg.slot_flags,
+            });
+        }
     }
     build_image(head, inputs.as_slice(), geometry, closed_prefix, alloc, out)?;
     Ok(true)

@@ -111,6 +111,7 @@ use blaze_world::crate_list::{CrateGraph, CrateList};
 use bstd::cx::Cx;
 
 use crate::CliError;
+use crate::guarded::{Scratch, dedup_sorted};
 use crate::store::Store;
 
 /// Why run_ids.rs drops an error on purpose ([`bstd::error::ignored`]): one variant per reason.
@@ -1034,74 +1035,76 @@ fn parts_of(edges: &[Edge], parent: Name) -> impl Iterator<Item = Name> + '_ {
 /// out-of-scope unit in the standing answer may hold rank 0 for a shared file.
 ///
 /// Sorted, one each, in `alloc`.
-fn views_of_for<'a>(edges: &[Edge], units: &[UnitRoot], from: WalkFrom, alloc: Alloc<'a>) -> AVec<'a, (Name, [u8; 8])> {
-    let mut asks: AVec<'a, (Name, [u8; 8])> = Vec::new_in(alloc);
-    if units.is_empty() {
-        return asks;
-    }
-    let mut by_root: AVec<'a, (Name, bool, usize, ViewKey, [u8; 8])> = Vec::with_capacity_in(units.len(), alloc);
-    for (idx, unit) in units.iter().enumerate() {
-        by_root.push((unit.root, unit.test_atom == blaze_expand::Tri::Yes, idx, unit.view, unit.prefix));
-    }
-    by_root.sort_unstable();
-
-    let mut file_holders: AVec<'a, (Name, bool, usize, ViewKey, [u8; 8])> = Vec::new_in(alloc);
-    let mut reached: AVec<'a, Name> = Vec::new_in(alloc);
-    let mut stack: AVec<'a, Name> = Vec::new_in(alloc);
-    let mut at = 0;
-    while at < by_root.len() {
-        let root = by_root[at].0;
-        let end = at + by_root[at..].partition_point(|entry| entry.0 == root);
-        let holders = &by_root[at..end];
-        reached.clear();
-        stack.clear();
-        stack.push(root);
-        while let Some(file) = stack.pop() {
-            let Err(slot) = reached.binary_search(&file) else { continue };
-            reached.insert_shift(slot, file);
-            for &(_, is_test, idx, view, prefix) in holders {
-                file_holders.push((file, is_test, idx, view, prefix));
-            }
-            for child in parts_of(edges, file) {
-                if child.kind == Kind::FileItems {
-                    stack.push(child);
-                }
-            }
+fn views_of_for<'a>(edges: &[Edge], units: &[UnitRoot], from: WalkFrom, alloc: Alloc<'a>) -> Scratch<'a, (Name, [u8; 8])> {
+    with alloc = alloc {
+        let mut asks = Scratch::new();
+        if units.is_empty() {
+            return asks;
         }
-        at = end;
-    }
-    file_holders.sort_unstable();
-    file_holders.dedup();
-
-    let mut f_at = 0;
-    while f_at < file_holders.len() {
-        let file = file_holders[f_at].0;
-        let f_end = f_at + file_holders[f_at..].partition_point(|entry| entry.0 == file);
-        let holders = &file_holders[f_at..f_end];
-        let active = match from {
-            WalkFrom::Workspace => {
-                if holders.len() <= 1 {
-                    &holders[0..0]
-                } else {
-                    let base_view = holders[0].3;
-                    let base_collides = holders[1..].iter().any(|h| h.3 == base_view);
-                    if base_collides { holders } else { &holders[1..] }
-                }
-            }
-            WalkFrom::UnitRoots => holders,
-        };
-        if !active.is_empty() {
-            for child in parts_of(edges, file) {
-                if child.kind == Kind::BodyCheck {
-                    asks.extend(active.iter().map(|&(_, _, _, view, prefix)| (at_view(child, UnitView::At(view)), prefix)));
-                }
-            }
+        let mut by_root = Scratch::with_capacity(units.len());
+        for (idx, unit) in units.iter().enumerate() {
+            by_root.push((unit.root, unit.test_atom == blaze_expand::Tri::Yes, idx, unit.view, unit.prefix));
         }
-        f_at = f_end;
+        by_root.sort_unstable();
+
+        let mut file_holders = Scratch::new();
+        let mut reached = Scratch::new();
+        let mut stack = Scratch::new();
+        let mut at = 0;
+        while at < by_root.len() {
+            let root = by_root[at].0;
+            let end = at + by_root[at..].partition_point(|entry| entry.0 == root);
+            let holders = &by_root[at..end];
+            reached.clear();
+            stack.clear();
+            stack.push(root);
+            while let Some(file) = stack.pop() {
+                let Err(slot) = reached.binary_search(&file) else { continue };
+                reached.insert_shift(slot, file);
+                for &(_, is_test, idx, view, prefix) in holders {
+                    file_holders.push((file, is_test, idx, view, prefix));
+                }
+                for child in parts_of(edges, file) {
+                    if child.kind == Kind::FileItems {
+                        stack.push(child);
+                    }
+                }
+            }
+            at = end;
+        }
+        file_holders.sort_unstable();
+        dedup_sorted(&mut file_holders);
+
+        let mut f_at = 0;
+        while f_at < file_holders.len() {
+            let file = file_holders[f_at].0;
+            let f_end = f_at + file_holders[f_at..].partition_point(|entry| entry.0 == file);
+            let holders = &file_holders[f_at..f_end];
+            let active = match from {
+                WalkFrom::Workspace => {
+                    if holders.len() <= 1 {
+                        &holders[0..0]
+                    } else {
+                        let base_view = holders[0].3;
+                        let base_collides = holders[1..].iter().any(|h| h.3 == base_view);
+                        if base_collides { holders } else { &holders[1..] }
+                    }
+                }
+                WalkFrom::UnitRoots => holders,
+            };
+            if !active.is_empty() {
+                for child in parts_of(edges, file) {
+                    if child.kind == Kind::BodyCheck {
+                        asks.extend_from_iter(active.iter().map(|&(_, _, _, view, prefix)| (at_view(child, UnitView::At(view)), prefix)));
+                    }
+                }
+            }
+            f_at = f_end;
+        }
+        asks.sort_unstable();
+        dedup_sorted(&mut asks);
+        asks
     }
-    asks.sort_unstable();
-    asks.dedup();
-    asks
 }
 
 /// Lazily-populated plan-time cfg cut verifier, instantiated ONLY on the rare path where a
@@ -6229,7 +6232,7 @@ mod delta_tests {
         // Whole-workspace: `b_lib` (1 holder `u_b`) produces 0 views; `a_lib` skips rank-0 `u_a`
         // (keeps `u_a_test`); `shared` skips rank-0 `u_a` (keeps `u_b` and `u_a_test`).
         let whole_views = views_of_for(edges.as_slice(), &units, WalkFrom::Workspace, alloc);
-        assert_eq!(whole_views.len(), 3, "expected 3 non-base views, got {whole_views:?}");
+        assert_eq!(whole_views.len(), 3, "expected 3 non-base views, got {:?}", whole_views.as_slice());
         assert!(whole_views.contains(&(at_view(chk_a, UnitView::At(u_a_test.view)), u_a_test.prefix)));
         assert!(whole_views.contains(&(at_view(chk_s, UnitView::At(u_a_test.view)), u_a_test.prefix)));
         assert!(whole_views.contains(&(at_view(chk_s, UnitView::At(u_b.view)), u_b.prefix)));
@@ -6245,7 +6248,7 @@ mod delta_tests {
         // Scoped `WalkFrom::UnitRoots`: never prunes even 1-unit files (another out-of-scope unit
         // may hold rank 0 in the standing answer).
         let scoped_views = views_of_for(edges.as_slice(), &[u_a_test], WalkFrom::UnitRoots, alloc);
-        assert_eq!(scoped_views.len(), 2, "scoped walk must retain all unit views: {scoped_views:?}");
+        assert_eq!(scoped_views.len(), 2, "scoped walk must retain all unit views: {:?}", scoped_views.as_slice());
     }
 
     #[test]

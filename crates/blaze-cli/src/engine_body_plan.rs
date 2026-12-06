@@ -624,14 +624,16 @@ pub(crate) struct FoundEdge {
 /// units may share `(root, test)` — for example a workspace library compiled for both
 /// `Side::Target` and `Side::Macro` (used by a member proc-macro) or under distinct feature sets.
 /// In `g`.
-pub(crate) fn found_units(list: &CrateList<'_>, scoped: Option<&crate::engine_check::ScopedUnits>, g: blaze_own::Alloc<'static>) -> AVec<'static, (Name, bool, Name)> {
-    let mut units: AVec<'static, (Name, bool, Name)> = Vec::new_in(g);
-    for at in (0..CrateGraph::len(list)).filter(|at| list.member(*at) && scoped.is_none_or(|s| s.allows(*at))) {
-        units.push((root_file(list, at), list.test(at), blaze_drive::key::crate_scope_name(&list.key(at))));
+pub(crate) fn found_units(list: &CrateList<'_>, scoped: Option<&crate::engine_check::ScopedUnits>, g: blaze_own::Alloc<'static>) -> crate::guarded::Scratch<'static, (Name, bool, Name)> {
+    with alloc = g {
+        let mut units = crate::guarded::Scratch::new();
+        for at in (0..CrateGraph::len(list)).filter(|at| list.member(*at) && scoped.is_none_or(|s| s.allows(*at))) {
+            units.push((root_file(list, at), list.test(at), blaze_drive::key::crate_scope_name(&list.key(at))));
+        }
+        units.sort_unstable();
+        crate::guarded::dedup_sorted(&mut units);
+        units
     }
-    units.sort_unstable();
-    units.dedup();
-    units
 }
 
 /// The edges of `unit` in `sorted` (sorted by unit, then file).
@@ -647,22 +649,24 @@ fn edges_of(sorted: &[FoundEdge], unit: Name) -> &[FoundEdge] {
 /// the edge so its reach includes the file, and any unit whose own cfg/items record does not hold
 /// it settles to `FileIs::NotHeld` (`Decision::NotHeld`). A flag whose `(root, test)` `list` no
 /// longer has is no edge (its file goes when no names row reads it). Sorted. In `g`.
-pub(crate) fn found_edges(units: &[(Name, bool, Name)], places: &[(Name, blaze_engine::pages::FilePlace)], g: blaze_own::Alloc<'static>) -> AVec<'static, FoundEdge> {
-    let mut edges: AVec<'static, FoundEdge> = Vec::new_in(g);
-    for (file, place) in places.iter() {
-        for test in [false, true] {
-            if place.flags & crate::engine_check::found_bit(test) == 0 {
-                continue;
-            }
-            let from = units.partition_point(|one| (one.0, one.1) < (place.unit, test));
-            for &(_, _, unit) in units.iter().skip(from).take_while(|one| (one.0, one.1) == (place.unit, test)) {
-                edges.push(FoundEdge { unit, file: *file });
+pub(crate) fn found_edges(units: &[(Name, bool, Name)], places: &[(Name, blaze_engine::pages::FilePlace)], g: blaze_own::Alloc<'static>) -> crate::guarded::Scratch<'static, FoundEdge> {
+    with alloc = g {
+        let mut edges = crate::guarded::Scratch::new();
+        for (file, place) in places.iter() {
+            for test in [false, true] {
+                if place.flags & crate::engine_check::found_bit(test) == 0 {
+                    continue;
+                }
+                let from = units.partition_point(|one| (one.0, one.1) < (place.unit, test));
+                for &(_, _, unit) in units.iter().skip(from).take_while(|one| (one.0, one.1) == (place.unit, test)) {
+                    edges.push(FoundEdge { unit, file: *file });
+                }
             }
         }
+        edges.sort_unstable();
+        crate::guarded::dedup_sorted(&mut edges);
+        edges
     }
-    edges.sort_unstable();
-    edges.dedup();
-    edges
 }
 
 /// Number of distinct file queries before [`LazyReach`] materializes the full sorted
@@ -682,44 +686,46 @@ enum ReachFiles {
 struct LazyReach {
     members: blaze_own::Rc<crate::engine_members_record::View<'static>, blaze_own::Alloc<'static>>,
     /// Crate-list index (`at: u32`) for each ranked unit `0..units.len()`, in rank order.
-    member_at: AVec<'static, u32>,
+    member_at: crate::guarded::Scratch<'static, u32>,
     cache: core::cell::RefCell<blaze_hash::Map<Name, &'static [(Name, u32)], blaze_hash::BuildKeyHasher, blaze_own::Alloc<'static>>>,
-    flat: core::cell::OnceCell<AVec<'static, (Name, u32)>>,
+    flat: core::cell::OnceCell<crate::guarded::Scratch<'static, (Name, u32)>>,
     alloc: blaze_own::Alloc<'static>,
 }
 
 impl LazyReach {
-    fn build_flat(&self) -> AVec<'static, (Name, u32)> {
-        let mut files: AVec<'static, (Name, u32)> = Vec::new_in(self.alloc);
-        for (rank_idx, &at) in self.member_at.iter().enumerate() {
-            let rank = u32::try_from(rank_idx).unwrap_or(u32::MAX);
-            let Some(kept) = self.members.member(at) else { continue };
-            match &kept.state {
-                crate::engine_members_record::MemberState::Held(held) => {
-                    files.extend(held.held.iter().map(|h| (h.slot, rank)));
+    fn build_flat(&self) -> crate::guarded::Scratch<'static, (Name, u32)> {
+        with alloc = self.alloc {
+            let mut files = crate::guarded::Scratch::new();
+            for (rank_idx, &at) in self.member_at.iter().enumerate() {
+                let rank = u32::try_from(rank_idx).unwrap_or(u32::MAX);
+                let Some(kept) = self.members.member(at) else { continue };
+                match &kept.state {
+                    crate::engine_members_record::MemberState::Held(held) => {
+                        files.extend_from_iter(held.held.iter().map(|h| (h.slot, rank)));
+                    }
+                    crate::engine_members_record::MemberState::CutScope(cut) => {
+                        files.extend_from_iter(cut.held.iter().map(|h| (h.slot, rank)));
+                    }
+                    crate::engine_members_record::MemberState::Refused(_) => {}
                 }
-                crate::engine_members_record::MemberState::CutScope(cut) => {
-                    files.extend(cut.held.iter().map(|h| (h.slot, rank)));
-                }
-                crate::engine_members_record::MemberState::Refused(_) => {}
+                files.extend_from_iter(kept.not_held.iter().map(|file| (*file, rank)));
             }
-            files.extend(kept.not_held.iter().map(|file| (*file, rank)));
+            files.sort_unstable();
+            crate::guarded::dedup_sorted(&mut files);
+            files
         }
-        files.sort_unstable();
-        files.dedup();
-        files
     }
 
     fn ranks(&self, file: Name) -> &[(Name, u32)] {
         if let Some(flat) = self.flat.get() {
-            return slice_ranks(flat, file);
+            return slice_ranks(flat.as_slice(), file);
         }
         if let Some(&cached) = self.cache.borrow().get(&file) {
             return cached;
         }
         if self.cache.borrow().len() >= LAZY_REACH_MATERIALIZE_AT {
             let flat = self.flat.get_or_init(|| self.build_flat());
-            return slice_ranks(flat, file);
+            return slice_ranks(flat.as_slice(), file);
         }
         let mut matched: AVec<'static, (Name, u32)> = Vec::new_in(self.alloc);
         for (rank_idx, &at) in self.member_at.iter().enumerate() {
@@ -907,11 +913,11 @@ impl Reach {
     ) -> Result<Reach, ReachUnknown> {
         let mut names: AVec<'static, u8> = Vec::new_in(g);
         let ranked = Reach::ranked(list, scoped, &mut names, g);
-        let mut member_at: AVec<'static, u32> = Vec::with_capacity_in(ranked.len(), g);
+        let mut member_at = with alloc = g { crate::guarded::Scratch::with_capacity(ranked.len()) };
         for (at, one) in ranked.iter() {
             let at_u32 = u32::try_from(*at).ok().ok_or(ReachUnknown { unit: one.unit })?;
             let _ = members.member(at_u32).filter(|kept| kept.unit.name == one.unit).ok_or(ReachUnknown { unit: one.unit })?;
-            member_at.push(at_u32);
+            with alloc = g { member_at.push(at_u32); }
         }
         let mut units: AVec<'static, Reacher> = Vec::with_capacity_in(ranked.len(), g);
         units.extend(ranked.iter().map(|(_, one)| *one));
@@ -1068,42 +1074,44 @@ pub(crate) struct TaskRow {
 /// `reach` exactly as the plan named them (engine_bodies.rs `plan_views` under the same `P`). A
 /// task that is no row of a body of its file under `reach` is the plan's and the setup's
 /// disagreement: `Err` with its name (rule 3). In `g`.
-pub(crate) fn task_rows<P: ViewPlan>(tasks: &[Task], outlined: &[Outlined<'_>], reach: &Reach, g: blaze_own::Alloc<'static>) -> Result<AVec<'static, TaskRow>, Name> {
-    let mut files: AVec<'static, Name> = Vec::with_capacity_in(tasks.len(), g);
-    files.extend(tasks.iter().map(|task| task.planned.file));
-    files.sort_unstable();
-    files.dedup();
-    let mut all: AVec<'static, TaskRow> = Vec::new_in(g);
-    let mut views: AVec<'static, ViewKey> = Vec::new_in(g);
-    let mut ranks: AVec<'static, u32> = Vec::new_in(g);
-    for file in files.iter().copied() {
-        let Ok(at) = outlined.binary_search_by(|one| one.name.cmp(&file)) else { continue };
-        let Ok(record) = &outlined[at].made else { continue };
-        let reached = !reach.ranks(file).is_empty();
-        let cuts = file_cuts(&outlined[at], g);
-        for part in record.parts.iter().filter(|part| matches!((part.name.kind, part.locate), (Kind::BodyCheck, Locate::Source(_)))) {
-            let cut = part_cut(cuts.as_ref(), part);
-            ranks.clear();
-            ranks.extend(reach.body_ranks(file, cut));
-            reach.views_into(file, cut, &mut views);
-            let rows = u32::try_from(ranks.len()).unwrap_or(u32::MAX);
-            if !reached {
-                all.push(TaskRow { name: part.name, base: part.name, file, rank: NO_UNIT, at: 0, cut, rows: 1 });
-            }
-            for (i, rank) in ranks.iter().enumerate() {
-                all.push(TaskRow { name: at_view(part.name, P::view_of(&views, i)), base: part.name, file, rank: *rank, at: u32::try_from(i).unwrap_or(u32::MAX), cut, rows });
+pub(crate) fn task_rows<P: ViewPlan>(tasks: &[Task], outlined: &[Outlined<'_>], reach: &Reach, g: blaze_own::Alloc<'static>) -> Result<crate::guarded::Scratch<'static, TaskRow>, Name> {
+    with alloc = g {
+        let mut files = crate::guarded::Scratch::with_capacity(tasks.len());
+        files.extend_from_iter(tasks.iter().map(|task| task.planned.file));
+        files.sort_unstable();
+        crate::guarded::dedup_sorted(&mut files);
+        let mut all = crate::guarded::Scratch::new();
+        let mut views: AVec<'static, ViewKey> = Vec::new_in(g);
+        let mut ranks = crate::guarded::Scratch::new();
+        for file in files.iter().copied() {
+            let Ok(at) = outlined.binary_search_by(|one| one.name.cmp(&file)) else { continue };
+            let Ok(record) = &outlined[at].made else { continue };
+            let reached = !reach.ranks(file).is_empty();
+            let cuts = file_cuts(&outlined[at], g);
+            for part in record.parts.iter().filter(|part| matches!((part.name.kind, part.locate), (Kind::BodyCheck, Locate::Source(_)))) {
+                let cut = part_cut(cuts.as_ref(), part);
+                ranks.clear();
+                ranks.extend_from_iter(reach.body_ranks(file, cut));
+                reach.views_into(file, cut, &mut views);
+                let rows = u32::try_from(ranks.len()).unwrap_or(u32::MAX);
+                if !reached {
+                    all.push(TaskRow { name: part.name, base: part.name, file, rank: NO_UNIT, at: 0, cut, rows: 1 });
+                }
+                for (i, rank) in ranks.iter().enumerate() {
+                    all.push(TaskRow { name: at_view(part.name, P::view_of(&views, i)), base: part.name, file, rank: *rank, at: u32::try_from(i).unwrap_or(u32::MAX), cut, rows });
+                }
             }
         }
+        all.sort_unstable_by_key(|row| row.name);
+        let mut rows = crate::guarded::Scratch::with_capacity(tasks.len());
+        for task in tasks.iter() {
+            let at = all.binary_search_by_key(&task.planned.name, |row| row.name).map_err(|_| task.planned.name)?;
+            rows.push(all[at]);
+        }
+        rows.sort_unstable_by_key(|row| row.name);
+        crate::guarded::dedup_sorted(&mut rows);
+        Ok(rows)
     }
-    all.sort_unstable_by_key(|row| row.name);
-    let mut rows: AVec<'static, TaskRow> = Vec::with_capacity_in(tasks.len(), g);
-    for task in tasks.iter() {
-        let at = all.binary_search_by_key(&task.planned.name, |row| row.name).map_err(|_| task.planned.name)?;
-        rows.push(all[at]);
-    }
-    rows.sort_unstable_by_key(|row| row.name);
-    rows.dedup_by_key(|row| row.name);
-    Ok(rows)
 }
 
 /// The row named `name` among `rows` (sorted by name: [`task_rows`]).
@@ -1557,6 +1565,7 @@ impl<'a> OpenedHeldBodies<'a> {
 mod tests {
     use super::*;
     use blaze_engine::pages::FilePlace;
+    use crate::engine_members_record as rec;
 
     #[test]
     fn found_edges_fans_out_to_all_units_sharing_root_and_kind() {
@@ -1608,7 +1617,6 @@ mod tests {
 
     #[test]
     fn lazy_reach_matches_flat_across_single_and_multi_file_queries() {
-        use crate::engine_members_record as rec;
         let g = blaze_own::testing::heap().alloc();
         let u0 = Name::new(Kind::CrateScope, ContentId([1; 32]));
         let u1 = Name::new(Kind::CrateScope, ContentId([2; 32]));
@@ -1644,9 +1652,11 @@ mod tests {
         let bytes: &'static [u8] = writer.finish().leak_static();
         let view = rec::View::open(bytes, g).expect("open members");
         let rc = blaze_own::Rc::new_in(view, g);
-        let mut member_at = AVec::new_in(g);
-        member_at.push(0);
-        member_at.push(1);
+        let member_at = with alloc = g {
+            let mut member_at = crate::guarded::Scratch::with_capacity(2);
+            member_at.extend_from_slice(&[0, 1]);
+            member_at
+        };
         let lazy = LazyReach {
             members: rc,
             member_at,
@@ -1660,11 +1670,11 @@ mod tests {
         };
         let flat = lazy.build_flat();
         // First query does NOT materialize `flat`.
-        assert_eq!(lazy.ranks(all_files[0]), slice_ranks(&flat, all_files[0]));
+        assert_eq!(lazy.ranks(all_files[0]), slice_ranks(flat.as_slice(), all_files[0]));
         assert!(lazy.flat.get().is_none(), "1-file query must stay lazy without sorting all files");
         // Querying across `LAZY_REACH_MATERIALIZE_AT` triggers materialization and keeps exact parity.
         for &file in all_files.iter() {
-            assert_eq!(lazy.ranks(file), slice_ranks(&flat, file), "lazy matches flat for {file:?}");
+            assert_eq!(lazy.ranks(file), slice_ranks(flat.as_slice(), file), "lazy matches flat for {file:?}");
         }
         assert!(lazy.flat.get().is_some(), "multi-file queries materialize flat table");
         assert_eq!(lazy.ranks(Name::file(b"crate/src/absent.rs")), &[]);

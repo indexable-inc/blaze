@@ -597,8 +597,8 @@ pub(crate) struct RowsNext<'v, 'a, 'm> {
     last: &'v AnswerView<'a>,
     commit: Commit<'v, 'a, 'm>,
     run: RunWriter<'m>,
-    reads: AVec<'m, CellNo>,
-    defines: AVec<'m, (CellNo, CellDigest)>,
+    reads: crate::guarded::Scratch<'m, CellNo>,
+    defines: crate::guarded::Scratch<'m, (CellNo, CellDigest)>,
     counts: Counts,
     alloc: Alloc<'m>,
 }
@@ -608,7 +608,9 @@ impl<'v, 'a, 'm> RowsNext<'v, 'a, 'm> {
     pub(crate) fn new(last: &'v AnswerView<'a>, counts: Counts, plant: Plant, alloc: Alloc<'m>) -> RowsNext<'v, 'a, 'm> {
         let commit = Commit::new(last, plant, alloc);
         let run = RunWriter::new(commit.serial(), alloc);
-        RowsNext { last, commit, run, reads: Vec::new_in(alloc), defines: Vec::new_in(alloc), counts, alloc }
+        with alloc = alloc {
+            RowsNext { last, commit, run, reads: crate::guarded::Scratch::new(), defines: crate::guarded::Scratch::new(), counts, alloc }
+        }
     }
 
     /// The running counts after the rows put so far: the next summary's files and findings.
@@ -642,19 +644,21 @@ impl<'v, 'a, 'm> RowsNext<'v, 'a, 'm> {
     /// The owed cells from this request on, whole, each with the request it moved in (engine
     /// `Work::owed_cells`): the owed cells segment (kind 8).
     pub(crate) fn owe_cells<I: IntoIterator<Item = (CellId, Serial)>>(&mut self, cells: I) -> Result<(), LastError> {
-        let mut given: AVec<'m, (CellNo, Serial)> = Vec::new_in(self.alloc);
-        for (id, at) in cells {
-            let of = self.commit.task(id.of)?;
-            given.push((self.commit.cell(of, id.cell)?, at));
+        with alloc = self.alloc {
+            let mut given = crate::guarded::Scratch::new();
+            for (id, at) in cells {
+                let of = self.commit.task(id.of)?;
+                given.push((self.commit.cell(of, id.cell)?, at));
+            }
+            Ok(self.commit.owe_cells(given.as_slice())?)
         }
-        Ok(self.commit.owe_cells(&given)?)
     }
 
     fn read_in(&mut self, cell: CellNo) -> Result<(), LastError> {
         if self.reads.len() >= MAX_READS_PER_ROW {
             return Err(AnswerError::Cap { what: "reads a row", cap: len64(MAX_READS_PER_ROW) }.into());
         }
-        self.reads.push(cell);
+        with alloc = self.alloc { self.reads.push(cell); }
         Ok(())
     }
 }
@@ -678,7 +682,7 @@ impl<'m> NextAnswer for RowsNext<'_, '_, 'm> {
             for cell in old.reads() {
                 self.read_in(cell)?;
             }
-            self.defines.extend(old.defines());
+            with alloc = self.alloc { self.defines.extend_from_iter(old.defines()); }
         }
         // Owed and never made: the row holds the plan alone (last.rs, `Flags::UNMADE`).
         let flags = Flags(old.map_or(Flags::UNMADE, |row| row.flags().0) | Flags::OWED);
@@ -693,7 +697,7 @@ impl<'m> NextAnswer for RowsNext<'_, '_, 'm> {
         // owed because a read moved would read as standing: a stale answer (lane RD9, history
         // test, request 2). A plan never made has no reads: this request's serial.
         let from = old.map_or(self.commit.serial(), |row| row.serial());
-        self.commit.put_row_from(task, &input, &self.reads, &self.defines, from)?;
+        self.commit.put_row_from(task, &input, self.reads.as_slice(), self.defines.as_slice(), from)?;
         // Its reads are its last row's: no reverse entry changes.
         self.recount(planned.name, old, Some((stage, flags, key, findings)))
     }
@@ -771,14 +775,14 @@ impl<'m> RowsNext<'_, '_, 'm> {
         self.defines.clear();
         for (cell, digest) in defines.iter() {
             let no = self.commit.cell(task, *cell)?;
-            self.defines.push((no, CellDigest::of(digest)));
+            with alloc = self.alloc { self.defines.push((no, CellDigest::of(digest))); }
         }
         let last = self.last;
         let old = last.row(task);
         let stage = stage_byte(row.phase.stage);
         let input = RowIn { key: row.key, out: row.out, file, stage, wave: row.phase.wave, flags: row.flags, source: row.source, findings: row.findings, record: row.record };
-        self.commit.put_row_from(task, &input, &self.reads, &self.defines, from)?;
-        self.run.row_reads(task, old, &self.reads);
+        self.commit.put_row_from(task, &input, self.reads.as_slice(), self.defines.as_slice(), from)?;
+        self.run.row_reads(task, old, self.reads.as_slice());
         self.recount(name, old, Some((stage, row.flags, row.key, row.findings)))
     }
 
@@ -797,10 +801,10 @@ impl<'m> RowsNext<'_, '_, 'm> {
             self.read_in(cell)?;
         }
         self.defines.clear();
-        self.defines.extend(old.defines());
+        with alloc = self.alloc { self.defines.extend_from_iter(old.defines()); }
         let flags = Flags(old.flags().0 & !Flags::OWED);
         let input = RowIn { key: old.key(), out: old.out(), file: old.file(), stage: old.stage(), wave: old.wave(), flags, source: old.source(), findings: old.findings(), record: old.record() };
-        self.commit.put_row_from(task, &input, &self.reads, &self.defines, old.serial())?;
+        self.commit.put_row_from(task, &input, self.reads.as_slice(), self.defines.as_slice(), old.serial())?;
         self.recount(name, Some(old), Some((old.stage(), flags, old.key(), old.findings())))
     }
 

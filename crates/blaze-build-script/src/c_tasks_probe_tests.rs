@@ -12,6 +12,7 @@
 //! (g) only probe-shaped compiler spawns are probes; and the table in the tree parses.
 
 use blaze_own::Alloc;
+use crate::guarded::Scratch;
 
 use crate::c_tasks_probe::{
     Answered, CanonicalProbe, MOUNT, ProbeAnswer, ProbeAnswerer, ProbeCache, ProbeKey, ProbeWhy, Spawn, Table, TableWhy,
@@ -331,6 +332,64 @@ fn binary_probe_answer_round_trips_and_resolves_once_via_cache() {
     assert_eq!(first.answered.stdout.as_str(), "ok /target/debug/build/zstd-sys-1/out/flag_check.c\n");
 }
 
+struct PanicAnswerer;
+impl ProbeAnswerer for PanicAnswerer {
+    fn id<'a>(&self, _alloc: Alloc<'a>) -> Result<blaze_ids::ContentId, blaze_own::AString<'a>> {
+        Ok(blaze_ids::ContentId([9; 32]))
+    }
+    fn answer<'a, 'b>(&self, _: &CanonicalProbe<'_, '_>, _: &mut dyn FnMut(&str) -> Option<&'b [u8]>, _: Alloc<'a>) -> Result<ProbeAnswer<'a>, blaze_own::AString<'a>> {
+        panic!("must not invoke answerer for #include probe");
+    }
+}
+
+struct NoCache;
+impl ProbeCache for NoCache {
+    fn get<'a>(&self, _: &ProbeKey, _: Alloc<'a>) -> Result<Option<blaze_own::AVec<'a, u8>>, blaze_own::AString<'a>> { Ok(None) }
+    fn put<'a>(&self, _: &ProbeKey, _: &[u8], _: Alloc<'a>) -> Result<(), blaze_own::AString<'a>> { Ok(()) }
+}
+
+struct OkAnswerer;
+impl ProbeAnswerer for OkAnswerer {
+    fn id<'a>(&self, _alloc: Alloc<'a>) -> Result<blaze_ids::ContentId, blaze_own::AString<'a>> {
+        Ok(blaze_ids::ContentId([10; 32]))
+    }
+    fn answer<'a, 'b>(&self, _: &CanonicalProbe<'_, '_>, _: &mut dyn FnMut(&str) -> Option<&'b [u8]>, alloc: Alloc<'a>) -> Result<ProbeAnswer<'a>, blaze_own::AString<'a>> {
+        Ok(ProbeAnswer { code: 0, stdout: blaze_own::String::new_in(alloc), stderr: blaze_own::String::new_in(alloc) })
+    }
+}
+
+struct SwitchingAnswerer {
+    calls: core::cell::Cell<u32>,
+}
+impl ProbeAnswerer for SwitchingAnswerer {
+    fn id<'a>(&self, _alloc: blaze_own::Alloc<'a>) -> Result<blaze_ids::ContentId, blaze_own::AString<'a>> {
+        let n = self.calls.get();
+        self.calls.set(n + 1);
+        let tag = if n == 0 { b"v1" } else { b"v2" };
+        Ok(blaze_ids::ContentId::of("switching-answerer-test", tag))
+    }
+    fn answer<'a, 'b>(
+        &self,
+        _probe: &CanonicalProbe<'_, '_>,
+        _input_bytes: &mut dyn FnMut(&str) -> Option<&'b [u8]>,
+        alloc: blaze_own::Alloc<'a>,
+    ) -> Result<ProbeAnswer<'a>, blaze_own::AString<'a>> {
+        Ok(ProbeAnswer { code: 0, stdout: blaze_own::String::new_in(alloc), stderr: blaze_own::String::new_in(alloc) })
+    }
+}
+
+struct HitCache(std::vec::Vec<u8>);
+impl ProbeCache for HitCache {
+    fn get<'a>(&self, _key: &ProbeKey, alloc: blaze_own::Alloc<'a>) -> Result<Option<blaze_own::AVec<'a, u8>>, blaze_own::AString<'a>> {
+        let mut out = blaze_own::AVec::with_capacity_in(self.0.len(), alloc);
+        out.extend_from_slice(&self.0);
+        Ok(Some(out))
+    }
+    fn put<'a>(&self, _key: &ProbeKey, _bytes: &[u8], _alloc: blaze_own::Alloc<'a>) -> Result<(), blaze_own::AString<'a>> {
+        Ok(())
+    }
+}
+
 #[test]
 fn header_search_and_package_paths_are_not_deferred_or_cached_unkeyed() {
     let alloc = blaze_own::testing::heap().alloc();
@@ -370,20 +429,6 @@ fn header_search_and_package_paths_are_not_deferred_or_cached_unkeyed() {
     assert_eq!(canonicalize(blaze_ids::ContentId([1; 32]), &CLANG_PIN, &sp_env, files, alloc).err().unwrap().why, ProbeWhy::PackageInput);
 
     // OUT_DIR source containing `#include` is refused in `resolve` before caching or running.
-    struct PanicAnswerer;
-    impl ProbeAnswerer for PanicAnswerer {
-        fn id<'a>(&self, _alloc: Alloc<'a>) -> Result<blaze_ids::ContentId, blaze_own::AString<'a>> {
-            Ok(blaze_ids::ContentId([9; 32]))
-        }
-        fn answer<'a, 'b>(&self, _: &CanonicalProbe<'_, '_>, _: &mut dyn FnMut(&str) -> Option<&'b [u8]>, _: Alloc<'a>) -> Result<ProbeAnswer<'a>, blaze_own::AString<'a>> {
-            panic!("must not invoke answerer for #include probe");
-        }
-    }
-    struct NoCache;
-    impl ProbeCache for NoCache {
-        fn get<'a>(&self, _: &ProbeKey, _: Alloc<'a>) -> Result<Option<blaze_own::AVec<'a, u8>>, blaze_own::AString<'a>> { Ok(None) }
-        fn put<'a>(&self, _: &ProbeKey, _: &[u8], _: Alloc<'a>) -> Result<(), blaze_own::AString<'a>> { Ok(()) }
-    }
     let sp_ok = Spawn { program: "cc", args: &ok_args, env: ENV, out_dir: OUT, sdk: SDK, mount: "/package", sdk_id: "macos-sdk 15.0", stdin: &[] };
     for bad_src in [
         b"#include \"local.h\"\nint main(void) { return 0; }\n".as_slice(),
@@ -406,15 +451,6 @@ fn header_search_and_package_paths_are_not_deferred_or_cached_unkeyed() {
     }
 
     // Inert tokens inside quoted string literals must NOT be rejected.
-    struct OkAnswerer;
-    impl ProbeAnswerer for OkAnswerer {
-        fn id<'a>(&self, _alloc: Alloc<'a>) -> Result<blaze_ids::ContentId, blaze_own::AString<'a>> {
-            Ok(blaze_ids::ContentId([10; 32]))
-        }
-        fn answer<'a, 'b>(&self, _: &CanonicalProbe<'_, '_>, _: &mut dyn FnMut(&str) -> Option<&'b [u8]>, alloc: Alloc<'a>) -> Result<ProbeAnswer<'a>, blaze_own::AString<'a>> {
-            Ok(ProbeAnswer { code: 0, stdout: blaze_own::String::new_in(alloc), stderr: blaze_own::String::new_in(alloc) })
-        }
-    }
     let inert_src = b"const char *a = \"__has_include\";\nconst char *b = \"__TIMESTAMP__\";\nint main(void) { return 0; }\n";
     let mut inert_bytes = |name: &str| (name == "flag_check.c").then_some(inert_src.as_slice());
     assert!(resolve(&OkAnswerer, &NoCache, &CLANG_PIN, &sp_ok, files, &mut inert_bytes, alloc).is_ok());
@@ -712,41 +748,14 @@ fn header_search_and_package_paths_are_not_deferred_or_cached_unkeyed() {
     assert!(can_tmp_a.exec_env.iter().all(|(k, _)| k.as_str() != "TMPDIR"), "host TMPDIR must not persist into exec_env");
 
     // Revalidating answerer.id() after a cache hit must reject a mid-lookup runtime-closure switch.
-    struct SwitchingAnswerer {
-        calls: core::cell::Cell<u32>,
-    }
-    impl ProbeAnswerer for SwitchingAnswerer {
-        fn id<'a>(&self, _alloc: blaze_own::Alloc<'a>) -> Result<blaze_ids::ContentId, blaze_own::AString<'a>> {
-            let n = self.calls.get();
-            self.calls.set(n + 1);
-            let tag = if n == 0 { b"v1" } else { b"v2" };
-            Ok(blaze_ids::ContentId::of("switching-answerer-test", tag))
-        }
-        fn answer<'a, 'b>(
-            &self,
-            _probe: &CanonicalProbe<'_, '_>,
-            _input_bytes: &mut dyn FnMut(&str) -> Option<&'b [u8]>,
-            alloc: blaze_own::Alloc<'a>,
-        ) -> Result<ProbeAnswer<'a>, blaze_own::AString<'a>> {
-            Ok(ProbeAnswer { code: 0, stdout: blaze_own::String::new_in(alloc), stderr: blaze_own::String::new_in(alloc) })
-        }
-    }
-    struct HitCache(std::vec::Vec<u8>);
-    impl ProbeCache for HitCache {
-        fn get<'a>(&self, _key: &ProbeKey, alloc: blaze_own::Alloc<'a>) -> Result<Option<blaze_own::AVec<'a, u8>>, blaze_own::AString<'a>> {
-            let mut out = blaze_own::AVec::with_capacity_in(self.0.len(), alloc);
-            out.extend_from_slice(&self.0);
-            Ok(Some(out))
-        }
-        fn put<'a>(&self, _key: &ProbeKey, _bytes: &[u8], _alloc: blaze_own::Alloc<'a>) -> Result<(), blaze_own::AString<'a>> {
-            Ok(())
-        }
-    }
-    let mut encoded_hit = blaze_own::AVec::new_in(alloc);
-    crate::c_tasks_probe::encode_answer(
-        &ProbeAnswer { code: 0, stdout: blaze_own::String::new_in(alloc), stderr: blaze_own::String::new_in(alloc) },
-        &mut encoded_hit,
-    );
+    let encoded_hit = with alloc = alloc {
+        let mut encoded_hit = Scratch::new();
+        crate::c_tasks_probe::answer_chunks(
+            &ProbeAnswer { code: 0, stdout: blaze_own::String::new_in(alloc), stderr: blaze_own::String::new_in(alloc) },
+            |chunk| with alloc = alloc { encoded_hit.extend_from_slice(chunk) },
+        );
+        encoded_hit
+    };
     let switching = SwitchingAnswerer { calls: core::cell::Cell::new(0) };
     let hit_cache = HitCache(encoded_hit.as_slice().to_vec());
     let mut no_bytes = |_: &str| None;

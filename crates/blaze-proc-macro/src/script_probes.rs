@@ -28,6 +28,7 @@ use std::{
 use blaze_build_script::probe_check::{self, CheckerId, Child, Line, ProbeChecker, ProbeKey, ProbeRecords, Stop as ProbeStop};
 use blaze_build_script::probe_ask::Snippet;
 use blaze_own::{AVec, Alloc};
+use crate::guarded::Scratch;
 use crate::vfs::Stop;
 
 use crate::record::{DirStore, FilesError};
@@ -84,11 +85,7 @@ impl core::fmt::Display for ProbeStoreError {
 impl ProbeStore for DirStore {
     fn get<'a>(&self, key: &ProbeKey, alloc: Alloc<'a>) -> Result<Option<AVec<'a, u8>>, ProbeStoreError> {
         let held = self.get_probe(&key.0).map_err(ProbeStoreError::Files)?;
-        Ok(held.map(|bytes| {
-            let mut out = AVec::with_capacity_in(bytes.len(), alloc);
-            out.extend_from_slice(&bytes);
-            out
-        }))
+        Ok(held.map(|bytes| AVec::from_slice_in(&bytes, alloc)))
     }
 
     fn put(&self, key: &ProbeKey, bytes: &[u8]) -> Result<(), ProbeStoreError> {
@@ -149,9 +146,7 @@ impl ProbeStore for MemProbeStore {
             // SAFETY: Published nodes live until `self` is dropped.
             let row = unsafe { &*cur };
             if row.key == *key {
-                let mut out = AVec::with_capacity_in(row.bytes.len(), alloc);
-                out.extend_from_slice(&row.bytes);
-                return Ok(Some(out));
+                return Ok(Some(AVec::from_slice_in(&row.bytes, alloc)));
             }
             cur = row.next;
         }
@@ -345,9 +340,13 @@ impl ScriptSandbox {
             Line::Version { .. } | Line::Print { .. } => &[],
         };
         let env = child_env(&self.script.env, spawned);
-        let env_refs: Vec<(&str, &str)> = env.iter().map(|(name, value)| (name.as_str(), value.as_str())).collect();
-        // Mode 2: the child's standard output is piped to the script, which can read it.
-        match answer_probe(probes, args_text, source, &self.script.host, &env_refs, spawned.modes[0] == 2) {
+        let reply = with alloc = alloc {
+            let mut env_refs = Scratch::with_capacity(env.len());
+            env_refs.extend_from_iter(env.iter().map(|(name, value)| (name.as_str(), value.as_str())));
+            // Mode 2: the child's standard output is piped to the script, which can read it.
+            answer_probe(probes, args_text, source, &self.script.host, env_refs.as_slice(), spawned.modes[0] == 2)
+        };
+        match reply {
             Ok(reply) => Ok((reply.code, reply.stdout, reply.stderr)),
             Err(ProbeRunError::NoFrame(why)) => {
                 Err(self.refuse(Refusal::Spawn(SpawnRefusal::Fact { program: "rustc".to_owned(), args: args.to_vec(), why })))

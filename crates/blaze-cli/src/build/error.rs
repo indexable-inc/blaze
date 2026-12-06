@@ -4,6 +4,9 @@ use core::fmt;
 
 use blaze_export::ExportError;
 use blaze_own::{AString, Alloc, Box, SharedAlloc, String};
+use blaze_own::cap::String as CapString;
+
+use crate::guarded::{Guarded, format_scratch, guard};
 use blaze_typeck::ItemKey;
 use bstd::fs::{FsError, HomeError};
 use bstd::mem::Frame;
@@ -70,14 +73,14 @@ pub enum ExportCliError {
     /// Could not reserve the export scratch frame.
     Frame,
     /// Native C image layout or export resolution failed.
-    Native { shown: AString<'static> },
+    Native { shown: ErrorText },
     /// Building the code builder configuration failed.
     Builder(crate::run_parent::ParentError),
     /// Computing the program's entry roots failed.
-    Roots { shown: AString<'static> },
+    Roots { shown: ErrorText },
     /// A reached workspace body did not check clean (the call/reachability gate, D151).
     NotChecked {
-        krate: AString<'static>,
+        krate: ErrorText,
         function: ItemKey,
         symbol: [u8; 32],
         row: usize,
@@ -87,7 +90,7 @@ pub enum ExportCliError {
         why: NotRunnable,
     },
     /// Stepping an instance/static/TLS row in the reachability walk failed.
-    Walk { symbol: [u8; 32], shown: AString<'static> },
+    Walk { symbol: [u8; 32], shown: ErrorText },
     /// One or more reached functions emitted unbuilt stubs (stubs are always refused).
     UnbuiltStubs { count: usize },
     /// Parallel code worker `worker` could not make its names records (run_names.rs `names_in`),
@@ -102,13 +105,13 @@ pub enum ExportCliError {
     /// `EXPORT_HAND_WAIT` (`stopped`): the worker's wait ends and its names records fail.
     ProcsAnswer { worker: usize, stopped: bstd::Stopped },
     /// Whole-program cross-function LIR inlining and LTO emission failed.
-    Lto { shown: AString<'static> },
+    Lto { shown: ErrorText },
     /// The local LTO cache's store refused (the first fault of the run, [`LtoCacheFault`]).
     LtoCache(LtoCacheFault),
     /// Making a special record (TLS getter or ender) failed.
-    Special { what: &'static str, shown: AString<'static> },
+    Special { what: &'static str, shown: ErrorText },
     /// Reading a code or datum entry from the store failed.
-    Store { symbol: [u8; 32], shown: AString<'static> },
+    Store { symbol: [u8; 32], shown: ErrorText },
     /// The store refused the read of the post-LTO record of `symbol` (`LtoCached` row).
     StoreRead { symbol: [u8; 32], why: blaze_cas::plain::LentError },
     /// Loading or saving the export's verified-body cache failed (`at`: `load` or `save`).
@@ -116,17 +119,17 @@ pub enum ExportCliError {
     /// A code or datum entry was missing from the store right after stepping.
     MissingEntry { symbol: [u8; 32] },
     /// Decoding a code entry, code record, or datum record failed.
-    Decode { symbol: [u8; 32], what: &'static str, shown: AString<'static> },
+    Decode { symbol: [u8; 32], what: &'static str, shown: ErrorText },
     /// Resolving an item-relative source position row failed.
-    Position { symbol: [u8; 32], shown: AString<'static> },
+    Position { symbol: [u8; 32], shown: ErrorText },
     /// Materializing a position-free code record failed.
-    Materialize { symbol: [u8; 32], shown: AString<'static> },
+    Materialize { symbol: [u8; 32], shown: ErrorText },
     /// `blaze_export::export` refused the program.
     Export(ExportError),
     /// Decoding or validating a `mode=jit-exec` manifest failed.
     JitManifest { shown: AString<'static> },
     /// Preparing or patching the JIT-on-call launcher executable failed.
-    JitLauncher { shown: AString<'static> },
+    JitLauncher { shown: ErrorText },
     /// The launcher beside the running blaze could not be named (own_process.rs `launcher_beside`).
     LauncherBeside(crate::own_process::OwnError),
     /// Reading the cross-run `BPG1` PGO profile failed: the store's refusal or the record's.
@@ -139,7 +142,7 @@ pub enum ExportCliError {
     /// The code store could not show its program code entries persisted.
     KeepCode(blaze_ladder::code_records::StoreError),
     /// Invalid output path supplied via `-o` / `--output`.
-    BadOutputPath { path: AString<'static>, why: OutputPathIssue },
+    BadOutputPath { path: ErrorText, why: OutputPathIssue },
     /// Opening the output folder failed.
     OutputHome(HomeError),
     /// Output path validation failed.
@@ -150,7 +153,7 @@ pub enum ExportCliError {
     WriteOutput(FsError),
     /// Marking the published file executable (`0o755`) failed.
     #[cfg(unix)]
-    Chmod { path: AString<'static>, errno: blaze_sys::Errno },
+    Chmod { path: ErrorText, errno: blaze_sys::Errno },
     /// Build interrupted by `SIGINT` or `SIGTERM`.
     Interrupted(bstd::procs::By),
 }
@@ -162,11 +165,11 @@ pub(crate) enum LtoCacheFault {
     /// The record under `key` is not a code record.
     Tag { key: [u8; 32], tag: blaze_keyed::kind::Tag },
     /// The store refused the read of `key`.
-    Read { key: [u8; 32], why: AString<'static> },
+    Read { key: [u8; 32], why: ErrorText },
     /// The store refused to commit the cache's arena.
-    Commit { why: AString<'static> },
+    Commit { why: ErrorText },
     /// The store refused the write of `key`.
-    Write { key: [u8; 32], why: AString<'static> },
+    Write { key: [u8; 32], why: ErrorText },
 }
 
 impl fmt::Display for LtoCacheFault {
@@ -257,19 +260,41 @@ impl fmt::Display for ExportCliError {
 
 impl core::error::Error for ExportCliError {}
 
-pub(super) fn owned_str(text: &str, alloc: Alloc<'static>) -> AString<'static> {
-    let mut s = String::new_in(alloc);
-    s.push_str(text);
-    s
+pub struct ErrorText(Guarded<'static, CapString>);
+
+impl ErrorText {
+    pub(super) fn format(args: fmt::Arguments<'_>, alloc: Alloc<'static>) -> Self {
+        Self(format_scratch(alloc, args))
+    }
+
+    pub(super) fn as_str(&self) -> &str {
+        self.0.0.as_str()
+    }
 }
 
-pub(super) fn owned_fmt(args: fmt::Arguments<'_>, frame: &Frame, alloc: Alloc<'static>) -> AString<'static> {
-    let formatted = bstd::mem::format_in!(frame, "{args}");
-    owned_str(formatted.as_str(), alloc)
+impl fmt::Display for ErrorText {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Display::fmt(self.as_str(), f)
+    }
+}
+
+impl fmt::Debug for ErrorText {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Debug::fmt(self.as_str(), f)
+    }
+}
+
+pub(super) fn owned_str(text: &str, alloc: Alloc<'static>) -> ErrorText {
+    with alloc = alloc { ErrorText(guard(CapString::from_str(text), alloc)) }
+}
+
+pub(super) fn owned_fmt(args: fmt::Arguments<'_>, _frame: &Frame, alloc: Alloc<'static>) -> ErrorText {
+    ErrorText::format(args, alloc)
 }
 
 pub(crate) fn owned_fmt_err(args: fmt::Arguments<'_>, frame: &Frame, alloc: Alloc<'static>) -> AString<'static> {
-    owned_fmt(args, frame, alloc)
+    let formatted = bstd::mem::format_in!(frame, "{args}");
+    String::from_str_in(formatted.as_str(), alloc)
 }
 
 pub(super) fn box_err(error: ExportCliError, heap: &'static blaze_own::Heap) -> CliError {

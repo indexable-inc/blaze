@@ -113,7 +113,7 @@ fn git_view_never_passes_through_a_linked_folder() {
     view.list("link", alloc, &mut names);
     assert!(names.is_empty());
     view.list("inner", alloc, &mut names);
-    assert_eq!(names.iter().map(|name| name.as_str()).collect::<Vec<_>>(), ["f", "last"]);
+    assert!(names.iter().map(|name| name.as_str()).eq(["f", "last"]));
     let mut bytes = blaze_own::Vec::new_in(alloc);
     assert!(!view.read_range("link/secret", 0, 7, &mut bytes));
     assert!(!view.read_range("inner/last", 0, 7, &mut bytes));

@@ -23,7 +23,7 @@ use bstd::clock::Clock;
 use bstd::cx::Cx;
 use bstd::entry::Status;
 use bstd::env::Env;
-use bstd::fs::{Dir, Fs, ReadWrite};
+use bstd::fs::{Dir, EntryKind, Fs, ReadWrite};
 use bstd::host::Host;
 use bstd::out::Out;
 use bstd::path::Path;
@@ -2248,7 +2248,6 @@ pub(crate) fn sweep_toolchain_packs(
 }
 
 fn sweep_toolchain_packs_ctx(cx: &Cx, blaze_dir: &Dir<ReadWrite>, pinned: blaze_toolchain::ToolchainId, ctx: &mut AuxSweepCtx) {
-    use bstd::fs::EntryKind;
     if ctx.exhausted() {
         return;
     }
@@ -2284,7 +2283,6 @@ fn sweep_toolchain_packs_ctx(cx: &Cx, blaze_dir: &Dir<ReadWrite>, pinned: blaze_
         ctx.summary.unread_one();
         return;
     };
-    let mut keep: blaze_own::Vec<[u8; 32], &bstd::mem::Frame> = blaze_own::Vec::new_in(frame);
     #[cfg(test)]
     let ignore_active = ctx.plant == AuxSweepPlant::IgnoreActiveToolchain;
     #[cfg(not(test))]
@@ -2292,14 +2290,18 @@ fn sweep_toolchain_packs_ctx(cx: &Cx, blaze_dir: &Dir<ReadWrite>, pinned: blaze_
         let _ = ctx.plant;
         false
     };
-    if !ignore_active {
-        keep.push(pinned.0);
-        for krate in view.crates() {
-            keep.push(krate.pack);
+    let keep = with alloc = blaze_own::Alloc::of(frame) {
+        let mut keep = crate::guarded::Scratch::new();
+        if !ignore_active {
+            keep.push(pinned.0);
+            for krate in view.crates() {
+                keep.push(krate.pack);
+            }
+            keep.sort_unstable();
+            crate::guarded::dedup_sorted(&mut keep);
         }
-        keep.sort_unstable();
-        keep.dedup();
-    }
+        keep
+    };
     let Ok(tc_root) = Path::new(TOOLCHAIN_DIR) else {
         return;
     };

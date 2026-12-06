@@ -24,7 +24,7 @@
 use core::fmt::{self, Write as _};
 
 use blaze_own::fixed::FixedString;
-use blaze_own::{AString, AVec, Alloc, String as OwnString, Vec as OwnVec};
+use blaze_own::{AString, AVec, Alloc, String as OwnString};
 
 /// Shared capability-grants wire grammar included verbatim from `library/std` so encoder
 /// (`blaze-cli`) and startup decoder (`library/std`) can never disagree.
@@ -324,14 +324,12 @@ pub fn load_grants_spec<'a>(raw: &str, alloc: Alloc<'a>) -> Result<GrantSpec<'a>
         GrantsInput::InlineJson(json) => parse_grants_json(json, alloc),
         GrantsInput::FilePath(path) => {
             let mut file = std::fs::File::open(path).map_err(|err| io_error(path, &err))?;
-            let text = read_bounded(&mut file, path, alloc)?;
-            parse_grants_json(text.as_str(), alloc)
+            parse_grants_reader(&mut file, path, alloc)
         }
         GrantsInput::Stdin => {
             let stdin = std::io::stdin();
             let mut locked = stdin.lock();
-            let text = read_bounded(&mut locked, "<stdin>", alloc)?;
-            parse_grants_json(text.as_str(), alloc)
+            parse_grants_reader(&mut locked, "<stdin>", alloc)
         }
     }
 }
@@ -567,98 +565,101 @@ impl<'a> GrantSpec<'a> {
             return OwnString::try_from_str_in("1:all", alloc).map_err(|_| GrantSpecError::Alloc);
         }
 
-        let mut tokens: AVec<'b, GrantToken<'_>> = AVec::new_in(alloc);
+        let tokens = with alloc = alloc {
+            let mut tokens = crate::guarded::Scratch::new();
 
-        // Filesystem tokens
-        if self.fs_all_rw {
-            tokens
-                .try_push(GrantToken::FsAll)
-                .map_err(|_| GrantSpecError::Alloc)?;
-        } else {
-            if self.fs_all_ro {
+            // Filesystem tokens
+            if self.fs_all_rw {
                 tokens
-                    .try_push(GrantToken::FsReadAll)
+                    .try_push(GrantToken::FsAll)
                     .map_err(|_| GrantSpecError::Alloc)?;
             } else {
-                for path in &self.fs_ro {
+                if self.fs_all_ro {
                     tokens
-                        .try_push(GrantToken::FsRead(path.as_str()))
+                        .try_push(GrantToken::FsReadAll)
+                        .map_err(|_| GrantSpecError::Alloc)?;
+                } else {
+                    for path in &self.fs_ro {
+                        tokens
+                            .try_push(GrantToken::FsRead(path.as_str()))
+                            .map_err(|_| GrantSpecError::Alloc)?;
+                    }
+                }
+                for path in &self.fs_rw {
+                    tokens
+                        .try_push(GrantToken::Fs(path.as_str()))
+                        .map_err(|_| GrantSpecError::Alloc)?;
+                }
+                if self.fs_all_wo {
+                    tokens
+                        .try_push(GrantToken::FsWriteAll)
+                        .map_err(|_| GrantSpecError::Alloc)?;
+                } else {
+                    for path in &self.fs_wo {
+                        tokens
+                            .try_push(GrantToken::FsWrite(path.as_str()))
+                            .map_err(|_| GrantSpecError::Alloc)?;
+                    }
+                }
+            }
+
+            // Network tokens
+            if self.net_all {
+                tokens
+                    .try_push(GrantToken::NetAll)
+                    .map_err(|_| GrantSpecError::Alloc)?;
+            } else {
+                for target in &self.net {
+                    let (host, port) = parse_net_target_strict(target.as_str())?;
+                    tokens
+                        .try_push(GrantToken::NetHost { host, port })
                         .map_err(|_| GrantSpecError::Alloc)?;
                 }
             }
-            for path in &self.fs_rw {
+
+            // Environment tokens
+            if self.env_all {
                 tokens
-                    .try_push(GrantToken::Fs(path.as_str()))
-                    .map_err(|_| GrantSpecError::Alloc)?;
-            }
-            if self.fs_all_wo {
-                tokens
-                    .try_push(GrantToken::FsWriteAll)
+                    .try_push(GrantToken::EnvAll)
                     .map_err(|_| GrantSpecError::Alloc)?;
             } else {
-                for path in &self.fs_wo {
+                for entry in &self.env {
+                    let token = match entry.as_str().strip_suffix('*') {
+                        Some(prefix) => GrantToken::EnvPrefix(prefix),
+                        None => GrantToken::EnvKey(entry.as_str()),
+                    };
                     tokens
-                        .try_push(GrantToken::FsWrite(path.as_str()))
+                        .try_push(token)
                         .map_err(|_| GrantSpecError::Alloc)?;
                 }
             }
-        }
-
-        // Network tokens
-        if self.net_all {
-            tokens
-                .try_push(GrantToken::NetAll)
-                .map_err(|_| GrantSpecError::Alloc)?;
-        } else {
-            for target in &self.net {
-                let (host, port) = parse_net_target_strict(target.as_str())?;
+            if self.env_write {
                 tokens
-                    .try_push(GrantToken::NetHost { host, port })
+                    .try_push(GrantToken::EnvWrite)
                     .map_err(|_| GrantSpecError::Alloc)?;
             }
-        }
 
-        // Environment tokens
-        if self.env_all {
-            tokens
-                .try_push(GrantToken::EnvAll)
-                .map_err(|_| GrantSpecError::Alloc)?;
-        } else {
-            for entry in &self.env {
-                let token = match entry.as_str().strip_suffix('*') {
-                    Some(prefix) => GrantToken::EnvPrefix(prefix),
-                    None => GrantToken::EnvKey(entry.as_str()),
-                };
+            // Subprocess tokens
+            if self.proc_all {
+                tokens
+                    .try_push(GrantToken::ProcAll)
+                    .map_err(|_| GrantSpecError::Alloc)?;
+            } else {
+                for prog in &self.proc {
+                    tokens
+                        .try_push(GrantToken::Proc(prog.as_str()))
+                        .map_err(|_| GrantSpecError::Alloc)?;
+                }
+            }
+
+            // Time token
+            if let Some(token) = encoded_time {
                 tokens
                     .try_push(token)
                     .map_err(|_| GrantSpecError::Alloc)?;
             }
-        }
-        if self.env_write {
             tokens
-                .try_push(GrantToken::EnvWrite)
-                .map_err(|_| GrantSpecError::Alloc)?;
-        }
-
-        // Subprocess tokens
-        if self.proc_all {
-            tokens
-                .try_push(GrantToken::ProcAll)
-                .map_err(|_| GrantSpecError::Alloc)?;
-        } else {
-            for prog in &self.proc {
-                tokens
-                    .try_push(GrantToken::Proc(prog.as_str()))
-                    .map_err(|_| GrantSpecError::Alloc)?;
-            }
-        }
-
-        // Time token
-        if let Some(token) = encoded_time {
-            tokens
-                .try_push(token)
-                .map_err(|_| GrantSpecError::Alloc)?;
-        }
+        };
 
         let mut out = OwnString::new_in(alloc);
         let mut writer = TryStringWriter {
@@ -1784,12 +1785,12 @@ fn io_error(source: &str, err: &std::io::Error) -> GrantSpecError {
     }
 }
 
-fn read_bounded<'a>(
+fn parse_grants_reader<'a>(
     reader: &mut impl std::io::Read,
     source: &str,
     alloc: Alloc<'a>,
-) -> Result<AString<'a>, GrantSpecError> {
-    let mut buf: OwnVec<u8, Alloc<'a>> = OwnVec::new_in(alloc);
+) -> Result<GrantSpec<'a>, GrantSpecError> {
+    let mut buf = with alloc = alloc { crate::guarded::Scratch::new() };
     let mut chunk = [0u8; 4096];
     loop {
         let n = reader.read(&mut chunk).map_err(|err| io_error(source, &err))?;
@@ -1802,13 +1803,15 @@ fn read_bounded<'a>(
                 limit: MAX_SPEC_BYTES,
             });
         }
-        buf.try_extend_from_slice(&chunk[..n])
-            .map_err(|_| GrantSpecError::Alloc)?;
+        with alloc = alloc {
+            buf.try_extend_from_slice(&chunk[..n]).map_err(|_| GrantSpecError::Alloc)?;
+        }
     }
-    OwnString::from_utf8(buf).map_err(|_| GrantSpecError::Io {
+    let text = core::str::from_utf8(buf.as_slice()).map_err(|_| GrantSpecError::Io {
         source: trunc_fixed(source),
         detail: trunc_fixed("grants specification is not valid UTF-8"),
-    })
+    })?;
+    parse_grants_json(text, alloc)
 }
 
 #[cfg(test)]

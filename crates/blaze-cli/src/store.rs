@@ -2934,22 +2934,29 @@ mod after_answer_commit_tests {
         );
 
         // 3. Invalid `BLAZE_HOME` (relative, root `/`, dotted) is refused loudly (rule 3).
-        for bad in ["relative/blaze", "/", "/tmp/.."] {
-            assert!(
-                matches!(
-                    Home::of(&cx, &fs, Some(HomeRoot::BlazeHome(bad))),
-                    Err(CliError::Store(StoreFailure::Home(_)))
-                ),
-                "invalid BLAZE_HOME `{bad}` must be refused as StoreFailure::Home"
-            );
+        for (bad, expected) in [
+            ("relative/blaze", bstd::fs::HomeWhy::NotAbsolute),
+            ("/", bstd::fs::HomeWhy::Dotted),
+            ("/tmp/..", bstd::fs::HomeWhy::Dotted),
+        ] {
+            match Home::of(&cx, &fs, Some(HomeRoot::BlazeHome(bad))) {
+                Err(CliError::Store(StoreFailure::Home(error))) => {
+                    let bstd::fs::HomeError { home, why } = error;
+                    assert_eq!(home.as_str(), bad);
+                    assert_eq!(why, expected);
+                }
+                Err(error) => Err::<(), _>(error).expect("unexpected BLAZE_HOME error"),
+                Ok(_) => panic!("invalid BLAZE_HOME `{bad}` must be refused"),
+            }
         }
 
         // 4. Both unset returns `StoreFailure::NoHome`.
         let vars_none = bstd::env::Vars::from_pairs_in(&[], heap.shared());
         let env_none = bstd::env::Env::from_vars(vars_none);
-        assert!(matches!(
-            Home::of_env(&cx, &fs, Some(&env_none)),
-            Err(CliError::Store(StoreFailure::NoHome))
-        ));
+        match Home::of_env(&cx, &fs, Some(&env_none)) {
+            Err(CliError::Store(StoreFailure::NoHome)) => {}
+            Err(error) => Err::<(), _>(error).expect("unexpected error with both home variables unset"),
+            Ok(_) => panic!("missing home variables must be refused"),
+        }
     }
 }

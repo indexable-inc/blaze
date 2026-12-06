@@ -12,7 +12,9 @@ use blaze_git_fetch::{
     Kind as ObjectKind, Oid, PackLimits,
     store::{self, Base},
 };
-use blaze_hash::{BuildKeyHasher, FixedState, Map, MapOpts};
+use blaze_hash::BuildKeyHasher;
+use blaze_hash::cap::Map;
+use blaze_own::cap::Vec as CapVec;
 use blaze_sha1::Sha1;
 use blaze_own::{
     AVec, Alloc, Vec,
@@ -21,9 +23,10 @@ use blaze_own::{
 
 use crate::{
     ErrorKind, GitError, GitFile,
+    guarded::{Guarded, Scratch, guard},
     merkle::{
         B3CommitInput, B3Id, B3TagInput, B3TreeBuildEntry, DualAsGitStore, DualObjectStore,
-        blob_dual_id, encode_b3_tree_planted, gitlink_b3,
+        blob_dual_id, encode_b3_tree_into_planted, gitlink_b3,
     },
     objects::TreeIter,
     plant::GitEnginePlant,
@@ -39,6 +42,32 @@ pub struct PackWriteOpts {
     pub deflate_level: DeflateLevel,
     /// Maximum objects allowed in one pack.
     pub most_objects: u32,
+}
+
+struct LastBase<'a> {
+    offset: u64,
+    bytes: Guarded<'a, CapVec<u8>>,
+}
+
+struct RawEntry<'a> {
+    offset: u64,
+    base: Base,
+    inflated: Guarded<'a, CapVec<u8>>,
+    resolved: Option<(ObjectKind, Oid)>,
+}
+
+struct RawDualEntry<'a> {
+    offset: u64,
+    base: Base,
+    inflated: Guarded<'a, CapVec<u8>>,
+    resolved: Option<(ObjectKind, Oid)>,
+}
+
+struct PendingObj<'a> {
+    oid: Oid,
+    kind: ObjectKind,
+    body: Guarded<'a, CapVec<u8>>,
+    closed: bool,
 }
 
 impl PackWriteOpts {
@@ -67,20 +96,22 @@ fn kind_to_pack_num(kind: ObjectKind) -> u8 {
 }
 
 /// Encodes Git's variable-length pack entry header: type (3 bits) + uncompressed size.
-pub fn write_pack_entry_header<'a>(type_num: u8, mut size: u64, out: &mut AVec<'a, u8>) {
+fn pack_entry_header(type_num: u8, mut size: u64, out: &mut [u8; 10]) -> &[u8] {
     let mut byte = ((type_num & 0x07) << 4) | ((size & 0x0f) as u8);
     size >>= 4;
+    let mut len = 0;
     while size > 0 {
-        out.push(byte | 0x80);
+        out[len] = byte | 0x80;
+        len += 1;
         byte = (size & 0x7f) as u8;
         size >>= 7;
     }
-    out.push(byte);
+    out[len] = byte;
+    &out[..=len]
 }
 
 /// Encodes Git's `OFS_DELTA` negative offset encoding (`((back + 1) << 7) | low` in reverse).
-pub fn write_ofs_back<'a>(mut back: u64, out: &mut AVec<'a, u8>) {
-    let mut buf = [0u8; 10];
+fn ofs_back(mut back: u64, buf: &mut [u8; 10]) -> &[u8] {
     let mut pos = buf.len() - 1;
     buf[pos] = (back & 0x7f) as u8;
     back >>= 7;
@@ -90,7 +121,7 @@ pub fn write_ofs_back<'a>(mut back: u64, out: &mut AVec<'a, u8>) {
         buf[pos] = 0x80 | ((back & 0x7f) as u8);
         back >>= 7;
     }
-    out.extend_from_slice(&buf[pos..]);
+    &buf[pos..]
 }
 
 
@@ -98,12 +129,11 @@ pub fn write_ofs_back<'a>(mut back: u64, out: &mut AVec<'a, u8>) {
 ///
 /// Uses a fast 16-byte block hash index over `base` so encoding runs in O(|base| + |target|)
 /// time with zero recursion. Returns `None` if the resulting delta is not smaller than `target`.
-pub fn encode_delta<'a>(
+pub fn encode_delta(
     base: &[u8],
     target: &[u8],
-    alloc: Alloc<'a>,
-    out: &mut AVec<'a, u8>,
-) -> bool {
+    out: &mut CapVec<u8>,
+) -> bool using alloc: Alloc<'_> {
     const BLOCK: usize = 16;
     if base.len() < BLOCK || target.len() < BLOCK || base.len() > (16 << 20) || target.len() > (16 << 20)
     {
@@ -112,20 +142,18 @@ pub fn encode_delta<'a>(
     out.clear();
     // The delta's base and target sizes: unsigned LEB128 (the entry header and `OFS_DELTA`
     // above are git's own forms).
-    blaze_leb128::write_u64_in(out, base.len() as u64);
-    blaze_leb128::write_u64_in(out, target.len() as u64);
+    let (base_size, base_size_len) = blaze_leb128::encode_u64(base.len() as u64);
+    let (target_size, target_size_len) = blaze_leb128::encode_u64(target.len() as u64);
+    out.extend_from_slice(&base_size[..base_size_len]);
+    out.extend_from_slice(&target_size[..target_size_len]);
 
     // Index non-overlapping 16-byte chunks of `base` by a fast 64-bit fingerprint.
-    let mut index: Map<u64, u32, FixedState, Alloc<'a>> = Map::new(MapOpts {
-        hasher: FixedState,
-        alloc,
-        capacity: Some((base.len() / BLOCK).min(65_536)),
-    });
+    let mut index = guard(Map::with_capacity((base.len() / BLOCK).min(65_536)), alloc);
     let mut bpos = 0usize;
     while bpos + BLOCK <= base.len() {
         let h = hash16(&base[bpos..bpos + BLOCK]);
-        if !index.contains_key(&h) {
-            index.insert(h, bpos as u32);
+        if !index.0.contains_key(&h) {
+            index.0.insert(h, bpos as u32);
         }
         bpos += BLOCK;
     }
@@ -140,7 +168,7 @@ pub fn encode_delta<'a>(
         }
         if tpos + BLOCK <= target.len() {
             let h = hash16(&target[tpos..tpos + BLOCK]);
-            if let Some(&b_off_u32) = index.get(&h) {
+            if let Some(&b_off_u32) = index.0.get(&h) {
                 let mut b_off = b_off_u32 as usize;
                 if &base[b_off..b_off + BLOCK] == &target[tpos..tpos + BLOCK] {
                     // Extend match backwards into pending literals!
@@ -190,7 +218,8 @@ fn hash16(b: &[u8]) -> u64 {
     lo.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ hi.rotate_left(29).wrapping_mul(0xBF58_476D_1CE4_E5B9)
 }
 
-fn flush_insert<'a>(target: &[u8], mut start: usize, mut len: usize, out: &mut AVec<'a, u8>) {
+fn flush_insert(target: &[u8], mut start: usize, mut len: usize, out: &mut CapVec<u8>)
+using alloc: Alloc<'_> {
     while len > 0 {
         let take = len.min(127);
         out.push(take as u8);
@@ -200,7 +229,7 @@ fn flush_insert<'a>(target: &[u8], mut start: usize, mut len: usize, out: &mut A
     }
 }
 
-fn emit_copy<'a>(offset: u32, size: u32, out: &mut AVec<'a, u8>) {
+fn emit_copy(offset: u32, size: u32, out: &mut CapVec<u8>) using alloc: Alloc<'_> {
     let mut cmd: u8 = 0x80;
     let mut extra = [0u8; 7];
     let mut elen = 0usize;
@@ -266,18 +295,15 @@ pub fn encode_pack_chunk<'a, S: ObjectStore<'a> + ?Sized>(
 ) -> Result<EncodedPackChunk<'a>, GitError> {
     let mut out = Vec::new_in(alloc);
     let mut entries: AVec<'a, WrittenPackEntry> = Vec::with_capacity_in(oids.len(), alloc);
-    let mut body = Vec::new_in(alloc);
-    let mut delta_buf = Vec::new_in(alloc);
+    let mut body = with alloc = alloc { Scratch::new() };
+    let mut delta_buf = with alloc = alloc { Scratch::new() };
 
-    struct LastBase<'a> {
-        offset: u64,
-        bytes: AVec<'a, u8>,
-    }
     let mut last_blob: Option<LastBase<'a>> = None;
     let mut last_tree: Option<LastBase<'a>> = None;
+    let mut header = [0; 10];
 
     for &oid in oids {
-        let Some(kind) = store.read_object(&oid, &mut body)? else {
+        let Some(kind) = (with alloc = alloc { store.read_object_into(&oid, &mut body) })? else {
             return Err(GitError {
                 file: GitFile::PackWrite,
                 at: out.len() as u64,
@@ -294,19 +320,19 @@ pub fn encode_pack_chunk<'a, S: ObjectStore<'a> + ?Sized>(
                 _ => None,
             };
             if let Some(base) = cand
-                && encode_delta(&base.bytes, &body, alloc, &mut delta_buf)
+                && (with alloc = alloc { encode_delta(&base.bytes.0, &body, &mut delta_buf) })
             {
                 // Chunk-relative backward distance equals final pack backward distance!
                 let back = (entry_start as u64) - base.offset;
-                write_pack_entry_header(6, delta_buf.len() as u64, &mut out);
-                write_ofs_back(back, &mut out);
+                out.extend_from_slice(pack_entry_header(6, delta_buf.len() as u64, &mut header));
+                out.extend_from_slice(ofs_back(back, &mut header));
                 zlib_append(&delta_buf, opts.deflate_level, alloc, &mut out)?;
                 wrote_delta = true;
             }
         }
 
         if !wrote_delta {
-            write_pack_entry_header(kind_to_pack_num(kind), body.len() as u64, &mut out);
+            out.extend_from_slice(pack_entry_header(kind_to_pack_num(kind), body.len() as u64, &mut header));
             zlib_append(&body, opts.deflate_level, alloc, &mut out)?;
             if opts.use_ofs_delta && body.len() <= (4 << 20) {
                 let slot = match kind {
@@ -315,8 +341,7 @@ pub fn encode_pack_chunk<'a, S: ObjectStore<'a> + ?Sized>(
                     _ => None,
                 };
                 if let Some(slot) = slot {
-                    let mut saved = Vec::with_capacity_in(body.len(), alloc);
-                    saved.extend_from_slice(&body);
+                    let saved = with alloc = alloc { guard(CapVec::from_slice(&body), alloc) };
                     *slot = Some(LastBase { offset: entry_start as u64, bytes: saved });
                 }
             }
@@ -398,16 +423,14 @@ pub fn write_pack_from_store_planted<'a, S: ObjectStore<'a> + ?Sized, P: Planted
 ) -> Result<AVec<'a, WrittenPackEntry>, GitError> {
     out.clear();
     // Deduplicate OIDs preserving order.
-    let mut seen: Map<Oid, (), BuildKeyHasher, Alloc<'a>> = Map::new(MapOpts {
-        hasher: BuildKeyHasher::default(),
-        alloc,
-        capacity: Some(oids.len()),
-    });
-    let mut uniq: AVec<'a, Oid> = Vec::with_capacity_in(oids.len(), alloc);
+    let mut seen = with alloc = alloc {
+        guard(Map::with_capacity_and_hasher(oids.len(), BuildKeyHasher::default()), alloc)
+    };
+    let mut uniq = with alloc = alloc { Scratch::with_capacity(oids.len()) };
     for &oid in oids {
-        if !seen.contains_key(&oid) {
-            seen.insert(oid, ());
-            uniq.push(oid);
+        if !seen.0.contains_key(&oid) {
+            with alloc = alloc { seen.0.insert(oid, ()); }
+            with alloc = alloc { uniq.push(oid); }
         }
     }
     let count = u32::try_from(uniq.len()).map_err(|_| GitError {
@@ -428,19 +451,16 @@ pub fn write_pack_from_store_planted<'a, S: ObjectStore<'a> + ?Sized, P: Planted
     out.extend_from_slice(&count.to_be_bytes());
 
     let mut entries: AVec<'a, WrittenPackEntry> = Vec::with_capacity_in(uniq.len(), alloc);
-    let mut body = Vec::new_in(alloc);
-    let mut delta_buf = Vec::new_in(alloc);
+    let mut body = with alloc = alloc { Scratch::new() };
+    let mut delta_buf = with alloc = alloc { Scratch::new() };
 
     // Keep the most recent whole object per kind as a quick OFS_DELTA candidate.
-    struct LastBase<'a> {
-        offset: u64,
-        bytes: AVec<'a, u8>,
-    }
     let mut last_blob: Option<LastBase<'a>> = None;
     let mut last_tree: Option<LastBase<'a>> = None;
+    let mut header = [0; 10];
 
-    for oid in uniq {
-        let Some(kind) = store.read_object(&oid, &mut body)? else {
+    for &oid in uniq.iter() {
+        let Some(kind) = (with alloc = alloc { store.read_object_into(&oid, &mut body) })? else {
             return Err(GitError {
                 file: GitFile::PackWrite,
                 at: out.len() as u64,
@@ -457,18 +477,18 @@ pub fn write_pack_from_store_planted<'a, S: ObjectStore<'a> + ?Sized, P: Planted
                 _ => None,
             };
             if let Some(base) = cand
-                && encode_delta(&base.bytes, &body, alloc, &mut delta_buf)
+                && (with alloc = alloc { encode_delta(&base.bytes.0, &body, &mut delta_buf) })
             {
                 let back = (entry_start as u64) - base.offset;
-                write_pack_entry_header(6, delta_buf.len() as u64, out);
-                write_ofs_back(back, out);
+                out.extend_from_slice(pack_entry_header(6, delta_buf.len() as u64, &mut header));
+                out.extend_from_slice(ofs_back(back, &mut header));
                 zlib_append(&delta_buf, opts.deflate_level, alloc, out)?;
                 wrote_delta = true;
             }
         }
 
         if !wrote_delta {
-            write_pack_entry_header(kind_to_pack_num(kind), body.len() as u64, out);
+            out.extend_from_slice(pack_entry_header(kind_to_pack_num(kind), body.len() as u64, &mut header));
             zlib_append(&body, opts.deflate_level, alloc, out)?;
             if opts.use_ofs_delta && body.len() <= (4 << 20) {
                 let slot = match kind {
@@ -477,8 +497,7 @@ pub fn write_pack_from_store_planted<'a, S: ObjectStore<'a> + ?Sized, P: Planted
                     _ => None,
                 };
                 if let Some(slot) = slot {
-                    let mut saved = Vec::with_capacity_in(body.len(), alloc);
-                    saved.extend_from_slice(&body);
+                    let saved = with alloc = alloc { guard(CapVec::from_slice(&body), alloc) };
                     *slot = Some(LastBase { offset: entry_start as u64, bytes: saved });
                 }
             }
@@ -532,12 +551,15 @@ pub fn encode_loose_object<'a>(
     };
     let mut len_buf = [0u8; 24];
     let len_slice = format_usize_dec(body.len(), &mut len_buf);
-    let mut raw = Vec::with_capacity_in(kind_str.len() + 1 + len_slice.len() + 1 + body.len(), alloc);
-    raw.extend_from_slice(kind_str);
-    raw.push(b' ');
-    raw.extend_from_slice(len_slice);
-    raw.push(0);
-    raw.extend_from_slice(body);
+    let raw = with alloc = alloc {
+        let mut raw = Scratch::with_capacity(kind_str.len() + 1 + len_slice.len() + 1 + body.len());
+        raw.extend_from_slice(kind_str);
+        raw.push(b' ');
+        raw.extend_from_slice(len_slice);
+        raw.push(0);
+        raw.extend_from_slice(body);
+        raw
+    };
     let oid = Oid(blaze_sha1::digest(&raw));
     out.clear();
     zlib_append(&raw, DeflateLevel::Fast, alloc, out)?;
@@ -572,9 +594,12 @@ pub fn write_pack_index_v2<'a>(
     }
     let pack_sha = &pack_bytes[pack_bytes.len() - 20..];
 
-    let mut sorted: AVec<'a, WrittenPackEntry> = Vec::with_capacity_in(entries.len(), alloc);
-    sorted.extend_from_slice(entries);
-    sorted.sort_by(|a, b| a.oid.cmp(&b.oid));
+    let mut sorted = with alloc = alloc {
+        let mut sorted = Scratch::with_capacity(entries.len());
+        sorted.extend_from_iter(entries.iter().enumerate());
+        sorted
+    };
+    sorted.sort_unstable_by_key(|&(index, entry)| (entry.oid, index));
 
     out.clear();
     out.extend_from_slice(&[0xff, b't', b'O', b'c']);
@@ -584,32 +609,32 @@ pub fn write_pack_index_v2<'a>(
     let mut running = 0u32;
     let mut idx = 0usize;
     for byte in 0..256usize {
-        while idx < sorted.len() && usize::from(sorted[idx].oid.0[0]) <= byte {
+        while idx < sorted.len() && usize::from(sorted[idx].1.oid.0[0]) <= byte {
             running += 1;
             idx += 1;
         }
         out.extend_from_slice(&running.to_be_bytes());
     }
     // Sorted OIDs.
-    for e in &sorted {
+    for &(_, e) in sorted.iter() {
         out.extend_from_slice(&e.oid.0);
     }
     // CRC-32 per entry.
-    for e in &sorted {
+    for &(_, e) in sorted.iter() {
         out.extend_from_slice(&e.crc32.to_be_bytes());
     }
     // 4-byte offsets + optional 8-byte large offsets.
-    let mut large_offsets: AVec<'a, u64> = Vec::new_in(alloc);
-    for e in &sorted {
+    let mut large_offsets = with alloc = alloc { Scratch::new() };
+    for &(_, e) in sorted.iter() {
         if e.offset < 0x8000_0000 {
             out.extend_from_slice(&(e.offset as u32).to_be_bytes());
         } else {
             let lidx = large_offsets.len() as u32;
-            large_offsets.push(e.offset);
+            with alloc = alloc { large_offsets.push(e.offset); }
             out.extend_from_slice(&(0x8000_0000 | lidx).to_be_bytes());
         }
     }
-    for loff in large_offsets {
+    for loff in large_offsets.iter() {
         out.extend_from_slice(&loff.to_be_bytes());
     }
     out.extend_from_slice(pack_sha);
@@ -678,20 +703,15 @@ pub fn unpack_pack_into_store_planted<'a, S: ObjectStore<'a> + ?Sized, P: Plante
         });
     }
 
-    struct RawEntry<'a> {
-        offset: u64,
-        base: Base,
-        inflated: AVec<'a, u8>,
-        resolved: Option<(ObjectKind, Oid)>,
-    }
-
-    let mut entries: AVec<'a, RawEntry<'a>> = Vec::with_capacity_in(count as usize, alloc);
-    let mut by_offset: Map<u64, usize, FixedState, Alloc<'a>> =
-        Map::new(MapOpts { hasher: FixedState, alloc, capacity: Some(count as usize) });
+    let mut entries = with alloc = alloc { Scratch::with_capacity(count as usize) };
+    let mut by_offset = with alloc = alloc {
+        guard(Map::with_capacity(count as usize), alloc)
+    };
 
     let mut pos = 12usize;
     let mut total_bytes = 0u64;
     let mut stats = UnpackStats::default();
+    let mut inflated = Vec::new_in(alloc);
 
     for i in 0..count as usize {
         if pos >= body_end {
@@ -715,7 +735,7 @@ pub fn unpack_pack_into_store_planted<'a, S: ObjectStore<'a> + ?Sized, P: Plante
                 kind: ErrorKind::BudgetExceeded,
             });
         }
-        let mut inflated = Vec::new_in(alloc);
+        inflated.clear();
         let zlimits = blaze_deflate::Limits {
             most_out: head.size,
             most_ratio: blaze_deflate::MAX_RATIO,
@@ -756,15 +776,21 @@ pub fn unpack_pack_into_store_planted<'a, S: ObjectStore<'a> + ?Sized, P: Plante
                     });
                 }
                 stats.objects_unpacked += 1;
-                // Free whole object bytes now that it is stored!
-                inflated.clear();
                 Some((kind, oid))
             }
             Base::Ofs { .. } | Base::Ref { .. } => None,
         };
-        by_offset.insert(entry_offset, i);
-        entries.push(RawEntry { offset: entry_offset, base: head.base, inflated, resolved });
+        with alloc = alloc {
+            let delta = if resolved.is_none() {
+                guard(CapVec::from_slice(&inflated), alloc)
+            } else {
+                guard(CapVec::new(), alloc)
+            };
+            by_offset.0.insert(entry_offset, i);
+            entries.push(RawEntry { offset: entry_offset, base: head.base, inflated: delta, resolved });
+        }
     }
+    drop(inflated);
 
     if pos != body_end {
         return Err(GitError {
@@ -775,7 +801,7 @@ pub fn unpack_pack_into_store_planted<'a, S: ObjectStore<'a> + ?Sized, P: Plante
     }
 
     // Resolve all OFS_DELTA and REF_DELTA entries iteratively in rounds (bounded by most_depth).
-    let mut base_buf = Vec::new_in(alloc);
+    let mut base_buf = with alloc = alloc { Scratch::new() };
     let mut result_buf = Vec::new_in(alloc);
     let mut unresolved = entries.iter().filter(|e| e.resolved.is_none()).count();
     let mut round = 0u16;
@@ -804,7 +830,7 @@ pub fn unpack_pack_into_store_planted<'a, S: ObjectStore<'a> + ?Sized, P: Plante
                             kind: ErrorKind::Malformed,
                         });
                     };
-                    let Some(&base_idx) = by_offset.get(&target_off) else {
+                    let Some(&base_idx) = by_offset.0.get(&target_off) else {
                         return Err(GitError {
                             file: GitFile::PackWrite,
                             at: entries[i].offset,
@@ -825,14 +851,16 @@ pub fn unpack_pack_into_store_planted<'a, S: ObjectStore<'a> + ?Sized, P: Plante
             let Some((base_oid, is_thin_ref)) = base_oid_opt else {
                 continue;
             };
-            let Some(kind) = store.read_object(&base_oid, &mut base_buf)? else {
+            let Some(kind) = (with alloc = alloc {
+                store.read_object_into(&base_oid, &mut base_buf)
+            })? else {
                 return Err(GitError {
                     file: GitFile::PackWrite,
                     at: entries[i].offset,
                     kind: ErrorKind::ObjectMissing(base_oid),
                 });
             };
-            store::apply_delta(&base_buf, &entries[i].inflated, limits.most_object, &mut result_buf)
+            store::apply_delta(&base_buf, &entries[i].inflated.0, limits.most_object, &mut result_buf)
                 .map_err(|why| GitError {
                     file: GitFile::PackWrite,
                     at: entries[i].offset,
@@ -847,7 +875,7 @@ pub fn unpack_pack_into_store_planted<'a, S: ObjectStore<'a> + ?Sized, P: Plante
                 });
             }
             let oid = store.write_object(kind, &result_buf)?;
-            entries[i].inflated.clear();
+            entries[i].inflated.0.clear();
             entries[i].resolved = Some((kind, oid));
             stats.objects_unpacked += 1;
             stats.deltas_resolved += 1;
@@ -934,34 +962,24 @@ pub fn unpack_pack_into_dual_store_planted<'a, S: DualObjectStore<'a> + ?Sized, 
         });
     }
 
-    struct RawDualEntry<'a> {
-        offset: u64,
-        base: Base,
-        inflated: AVec<'a, u8>,
-        resolved: Option<(ObjectKind, Oid)>,
-    }
-
-    struct PendingObj<'a> {
-        oid: Oid,
-        kind: ObjectKind,
-        body: AVec<'a, u8>,
-        closed: bool,
-    }
-
-    let mut entries: AVec<'a, RawDualEntry<'a>> = Vec::with_capacity_in(count as usize, alloc);
-    let mut by_offset: Map<u64, usize, FixedState, Alloc<'a>> =
-        Map::new(MapOpts { hasher: FixedState, alloc, capacity: Some(count as usize) });
-    let mut pending_non_blobs: AVec<'a, PendingObj<'a>> = Vec::new_in(alloc);
-    let mut pending_by_oid: Map<Oid, usize, BuildKeyHasher, Alloc<'a>> =
-        Map::new(MapOpts { hasher: BuildKeyHasher::default(), alloc, capacity: None });
+    let mut entries = with alloc = alloc { Scratch::with_capacity(count as usize) };
+    let mut by_offset = with alloc = alloc {
+        guard(Map::with_capacity(count as usize), alloc)
+    };
+    let mut pending_non_blobs = with alloc = alloc { Scratch::new() };
+    let mut pending_by_oid = with alloc = alloc {
+        guard(Map::with_hasher(BuildKeyHasher::default()), alloc)
+    };
 
     // Local cache of `(b3, subtree_files, subtree_bytes)` for blobs and already-closed trees.
-    let mut child_meta: Map<Oid, (B3Id, u32, u64), BuildKeyHasher, Alloc<'a>> =
-        Map::new(MapOpts { hasher: BuildKeyHasher::default(), alloc, capacity: Some(count as usize) });
+    let mut child_meta = with alloc = alloc {
+        guard(Map::with_capacity_and_hasher(count as usize, BuildKeyHasher::default()), alloc)
+    };
 
     let mut pos = 12usize;
     let mut total_bytes = 0u64;
     let mut stats = DualUnpackStats::default();
+    let mut inflated = Vec::new_in(alloc);
 
     // Pass 1a: inflate all entries; dual-hash & store whole blobs immediately!
     for i in 0..count as usize {
@@ -986,7 +1004,7 @@ pub fn unpack_pack_into_dual_store_planted<'a, S: DualObjectStore<'a> + ?Sized, 
                 kind: ErrorKind::BudgetExceeded,
             });
         }
-        let mut inflated = Vec::new_in(alloc);
+        inflated.clear();
         let zlimits = blaze_deflate::Limits {
             most_out: head.size,
             most_ratio: blaze_deflate::MAX_RATIO,
@@ -1031,24 +1049,31 @@ pub fn unpack_pack_into_dual_store_planted<'a, S: DualObjectStore<'a> + ?Sized, 
                     }
                     let blen = inflated.len() as u64;
                     store.write_raw_dual(dual, ObjectKind::Blob, &inflated)?;
-                    child_meta.insert(oid, (dual.b3, 1, blen));
+                    with alloc = alloc { child_meta.0.insert(oid, (dual.b3, 1, blen)); }
                     stats.blobs_unpacked += 1;
-                    inflated.clear();
-                } else if !pending_by_oid.contains_key(&oid) {
+                } else if !pending_by_oid.0.contains_key(&oid) {
                     let p_idx = pending_non_blobs.len();
-                    let body = core::mem::replace(&mut inflated, Vec::new_in(alloc));
-                    pending_non_blobs.push(PendingObj { oid, kind, body, closed: false });
-                    pending_by_oid.insert(oid, p_idx);
-                } else {
-                    inflated.clear();
+                    with alloc = alloc {
+                        let body = guard(CapVec::from_slice(&inflated), alloc);
+                        pending_non_blobs.push(PendingObj { oid, kind, body, closed: false });
+                        pending_by_oid.0.insert(oid, p_idx);
+                    }
                 }
                 Some((kind, oid))
             }
             Base::Ofs { .. } | Base::Ref { .. } => None,
         };
-        by_offset.insert(entry_offset, i);
-        entries.push(RawDualEntry { offset: entry_offset, base: head.base, inflated, resolved });
+        with alloc = alloc {
+            let delta = if resolved.is_none() {
+                guard(CapVec::from_slice(&inflated), alloc)
+            } else {
+                guard(CapVec::new(), alloc)
+            };
+            by_offset.0.insert(entry_offset, i);
+            entries.push(RawDualEntry { offset: entry_offset, base: head.base, inflated: delta, resolved });
+        }
     }
+    drop(inflated);
 
     if pos != body_end {
         return Err(GitError {
@@ -1088,7 +1113,7 @@ pub fn unpack_pack_into_dual_store_planted<'a, S: DualObjectStore<'a> + ?Sized, 
                             kind: ErrorKind::Malformed,
                         });
                     };
-                    let Some(&base_idx) = by_offset.get(&target_off) else {
+                    let Some(&base_idx) = by_offset.0.get(&target_off) else {
                         return Err(GitError {
                             file: GitFile::PackWrite,
                             at: entries[i].offset,
@@ -1098,8 +1123,8 @@ pub fn unpack_pack_into_dual_store_planted<'a, S: DualObjectStore<'a> + ?Sized, 
                     entries[base_idx].resolved.map(|(_, oid)| (oid, false))
                 }
                 Base::Ref { base } => {
-                    if pending_by_oid.contains_key(&base) || store.has_sha1(&base) {
-                        Some((base, !pending_by_oid.contains_key(&base)))
+                    if pending_by_oid.0.contains_key(&base) || store.has_sha1(&base) {
+                        Some((base, !pending_by_oid.0.contains_key(&base)))
                     } else {
                         None
                     }
@@ -1109,9 +1134,9 @@ pub fn unpack_pack_into_dual_store_planted<'a, S: DualObjectStore<'a> + ?Sized, 
                 continue;
             };
 
-            let kind = if let Some(&p_idx) = pending_by_oid.get(&base_oid) {
+            let kind = if let Some(&p_idx) = pending_by_oid.0.get(&base_oid) {
                 base_buf.clear();
-                base_buf.extend_from_slice(&pending_non_blobs[p_idx].body);
+                base_buf.extend_from_slice(&pending_non_blobs[p_idx].body.0);
                 pending_non_blobs[p_idx].kind
             } else if let Some(base_b3) = store.sha1_to_b3(&base_oid) {
                 let Some(k) = store.read_git_body_by_b3(&base_b3, alloc, &mut base_buf)? else {
@@ -1130,7 +1155,7 @@ pub fn unpack_pack_into_dual_store_planted<'a, S: DualObjectStore<'a> + ?Sized, 
                 });
             };
 
-            store::apply_delta(&base_buf, &entries[i].inflated, limits.most_object, &mut result_buf)
+            store::apply_delta(&base_buf, &entries[i].inflated.0, limits.most_object, &mut result_buf)
                 .map_err(|why| GitError {
                     file: GitFile::PackWrite,
                     at: entries[i].offset,
@@ -1149,16 +1174,17 @@ pub fn unpack_pack_into_dual_store_planted<'a, S: DualObjectStore<'a> + ?Sized, 
                 let dual = blob_dual_id(&result_buf);
                 let blen = result_buf.len() as u64;
                 store.write_raw_dual(dual, ObjectKind::Blob, &result_buf)?;
-                child_meta.insert(oid, (dual.b3, 1, blen));
+                with alloc = alloc { child_meta.0.insert(oid, (dual.b3, 1, blen)); }
                 stats.blobs_unpacked += 1;
-            } else if !pending_by_oid.contains_key(&oid) {
+            } else if !pending_by_oid.0.contains_key(&oid) {
                 let p_idx = pending_non_blobs.len();
-                let mut body = Vec::with_capacity_in(result_buf.len(), alloc);
-                body.extend_from_slice(&result_buf);
-                pending_non_blobs.push(PendingObj { oid, kind, body, closed: false });
-                pending_by_oid.insert(oid, p_idx);
+                with alloc = alloc {
+                    let body = guard(CapVec::from_slice(&result_buf), alloc);
+                    pending_non_blobs.push(PendingObj { oid, kind, body, closed: false });
+                    pending_by_oid.0.insert(oid, p_idx);
+                }
             }
-            entries[i].inflated.clear();
+            entries[i].inflated.0.clear();
             entries[i].resolved = Some((kind, oid));
             stats.objects_unpacked += 1;
             stats.deltas_resolved += 1;
@@ -1183,8 +1209,9 @@ pub fn unpack_pack_into_dual_store_planted<'a, S: DualObjectStore<'a> + ?Sized, 
         .filter(|o| o.kind == ObjectKind::Tree && !o.closed)
         .count();
     let mut tree_round = 0u16;
-    let mut b3_tree_buf = Vec::new_in(alloc);
-    let mut store_scratch = Vec::new_in(alloc);
+    let (mut b3_tree_buf, mut store_scratch) = with alloc = alloc {
+        (Scratch::new(), Scratch::new())
+    };
 
     while tree_pending > 0 {
         tree_round += 1;
@@ -1201,33 +1228,39 @@ pub fn unpack_pack_into_dual_store_planted<'a, S: DualObjectStore<'a> + ?Sized, 
                 continue;
             }
             // Check if all children are resolved.
-            let mut iter = TreeIter::new(obj.oid, &obj.body);
-            let mut build: AVec<'a, B3TreeBuildEntry<'_>> = Vec::new_in(alloc);
+            let mut iter = TreeIter::new(obj.oid, &obj.body.0);
+            let mut build = with alloc = alloc { Scratch::new() };
             let mut ready = true;
             while let Some(e) = iter.next_entry()? {
                 if e.mode == 0o160000 {
-                    build.push(B3TreeBuildEntry {
-                        mode: e.mode,
-                        name: e.name,
-                        child_b3: gitlink_b3(e.oid),
-                        child_sha1: e.oid,
-                        subtree_files: 1,
-                        subtree_bytes: 0,
-                    });
+                    with alloc = alloc {
+                        build.push(B3TreeBuildEntry {
+                            mode: e.mode,
+                            name: e.name,
+                            child_b3: gitlink_b3(e.oid),
+                            child_sha1: e.oid,
+                            subtree_files: 1,
+                            subtree_bytes: 0,
+                        });
+                    }
                     continue;
                 }
-                if let Some(&(cb3, cfiles, cbytes)) = child_meta.get(&e.oid) {
-                    build.push(B3TreeBuildEntry {
-                        mode: e.mode,
-                        name: e.name,
-                        child_b3: cb3,
-                        child_sha1: e.oid,
-                        subtree_files: cfiles,
-                        subtree_bytes: cbytes,
-                    });
+                if let Some(&(cb3, cfiles, cbytes)) = child_meta.0.get(&e.oid) {
+                    with alloc = alloc {
+                        build.push(B3TreeBuildEntry {
+                            mode: e.mode,
+                            name: e.name,
+                            child_b3: cb3,
+                            child_sha1: e.oid,
+                            subtree_files: cfiles,
+                            subtree_bytes: cbytes,
+                        });
+                    }
                 } else if let Some(cb3) = store.sha1_to_b3(&e.oid) {
                     let (cfiles, cbytes) = if e.is_dir() {
-                        let Some(view) = store.read_tree_b3(&cb3, &mut store_scratch)? else {
+                        let Some(view) = (with alloc = alloc {
+                            store.read_tree_b3_into(&cb3, &mut store_scratch)
+                        })? else {
                             return Err(GitError {
                                 file: GitFile::TreeObject(obj.oid),
                                 at: 0,
@@ -1239,15 +1272,17 @@ pub fn unpack_pack_into_dual_store_planted<'a, S: DualObjectStore<'a> + ?Sized, 
                         let blen = store.blob_len_b3(&cb3).unwrap_or(0);
                         (1, blen)
                     };
-                    child_meta.insert(e.oid, (cb3, cfiles, cbytes));
-                    build.push(B3TreeBuildEntry {
-                        mode: e.mode,
-                        name: e.name,
-                        child_b3: cb3,
-                        child_sha1: e.oid,
-                        subtree_files: cfiles,
-                        subtree_bytes: cbytes,
-                    });
+                    with alloc = alloc {
+                        child_meta.0.insert(e.oid, (cb3, cfiles, cbytes));
+                        build.push(B3TreeBuildEntry {
+                            mode: e.mode,
+                            name: e.name,
+                            child_b3: cb3,
+                            child_sha1: e.oid,
+                            subtree_files: cfiles,
+                            subtree_bytes: cbytes,
+                        });
+                    }
                 } else {
                     ready = false;
                     break;
@@ -1256,7 +1291,9 @@ pub fn unpack_pack_into_dual_store_planted<'a, S: DualObjectStore<'a> + ?Sized, 
             if !ready {
                 continue;
             }
-            let dual = encode_b3_tree_planted(&build, alloc, &mut b3_tree_buf, plant)?;
+            let dual = (with alloc = alloc {
+                encode_b3_tree_into_planted(&build, &mut b3_tree_buf, plant)
+            })?;
             if !plant.has(GitEnginePlant::WrongTreeSortOrder) && dual.sha1 != obj.oid {
                 return Err(GitError {
                     file: GitFile::TreeObject(obj.oid),
@@ -1266,15 +1303,15 @@ pub fn unpack_pack_into_dual_store_planted<'a, S: DualObjectStore<'a> + ?Sized, 
             }
             let mut sum_files = 0u32;
             let mut sum_bytes = 0u64;
-            for b in &build {
+            for b in build.iter() {
                 sum_files = sum_files.saturating_add(b.subtree_files);
                 sum_bytes = sum_bytes.saturating_add(b.subtree_bytes);
             }
             drop(build);
             store.write_raw_dual(dual, ObjectKind::Tree, &b3_tree_buf)?;
-            child_meta.insert(obj.oid, (dual.b3, sum_files, sum_bytes));
+            with alloc = alloc { child_meta.0.insert(obj.oid, (dual.b3, sum_files, sum_bytes)); }
             obj.closed = true;
-            obj.body.clear();
+            obj.body.0.clear();
             stats.trees_unpacked += 1;
             tree_pending -= 1;
             progressed += 1;
@@ -1295,7 +1332,7 @@ pub fn unpack_pack_into_dual_store_planted<'a, S: DualObjectStore<'a> + ?Sized, 
         .count();
     let max_commit_rounds = (commit_pending as u32).saturating_add(1);
     let mut commit_round = 0u32;
-    let mut parent_b3s: AVec<'a, B3Id> = Vec::new_in(alloc);
+    let mut parent_b3s = with alloc = alloc { Scratch::new() };
 
     while commit_pending > 0 {
         commit_round += 1;
@@ -1311,7 +1348,7 @@ pub fn unpack_pack_into_dual_store_planted<'a, S: DualObjectStore<'a> + ?Sized, 
             if obj.kind != ObjectKind::Commit || obj.closed {
                 continue;
             }
-            let parsed = store::Commit::parse(&obj.body).map_err(|(at, why)| GitError {
+            let parsed = store::Commit::parse(&obj.body.0).map_err(|(at, why)| GitError {
                 file: GitFile::CommitObject(obj.oid),
                 at,
                 kind: ErrorKind::CommitParse(why),
@@ -1327,8 +1364,8 @@ pub fn unpack_pack_into_dual_store_planted<'a, S: DualObjectStore<'a> + ?Sized, 
             let mut parents_ready = true;
             for p_oid in parsed.parents() {
                 if let Some(pb3) = store.sha1_to_b3(&p_oid) {
-                    parent_b3s.push(pb3);
-                } else if pending_by_oid.contains_key(&p_oid) {
+                    with alloc = alloc { parent_b3s.push(pb3); }
+                } else if pending_by_oid.0.contains_key(&p_oid) {
                     parents_ready = false;
                     break;
                 } else {
@@ -1345,7 +1382,7 @@ pub fn unpack_pack_into_dual_store_planted<'a, S: DualObjectStore<'a> + ?Sized, 
             let input = B3CommitInput {
                 tree_b3,
                 parent_b3s: &parent_b3s,
-                raw_git_commit: &obj.body,
+                raw_git_commit: &obj.body.0,
             };
             let dual = store.write_commit_planted(&input, alloc, plant)?;
             if !plant.has(GitEnginePlant::DropCommitExtraHeaders) && dual.sha1 != obj.oid {
@@ -1356,7 +1393,7 @@ pub fn unpack_pack_into_dual_store_planted<'a, S: DualObjectStore<'a> + ?Sized, 
                 });
             }
             obj.closed = true;
-            obj.body.clear();
+            obj.body.0.clear();
             stats.commits_unpacked += 1;
             commit_pending -= 1;
             progressed += 1;
@@ -1390,9 +1427,9 @@ pub fn unpack_pack_into_dual_store_planted<'a, S: DualObjectStore<'a> + ?Sized, 
             if obj.kind != ObjectKind::Tag || obj.closed {
                 continue;
             }
-            let tag = parse_tag(obj.oid, &obj.body)?;
+            let tag = parse_tag(obj.oid, &obj.body.0)?;
             let Some(target_b3) = store.sha1_to_b3(&tag.object) else {
-                if pending_by_oid.contains_key(&tag.object) {
+                if pending_by_oid.0.contains_key(&tag.object) {
                     continue;
                 }
                 return Err(GitError {
@@ -1401,7 +1438,7 @@ pub fn unpack_pack_into_dual_store_planted<'a, S: DualObjectStore<'a> + ?Sized, 
                     kind: ErrorKind::ObjectMissing(tag.object),
                 });
             };
-            let dual = store.write_tag(&B3TagInput { target_b3, raw_git_tag: &obj.body }, alloc)?;
+            let dual = store.write_tag(&B3TagInput { target_b3, raw_git_tag: &obj.body.0 }, alloc)?;
             if dual.sha1 != obj.oid {
                 return Err(GitError {
                     file: GitFile::TagObject(obj.oid),
@@ -1410,7 +1447,7 @@ pub fn unpack_pack_into_dual_store_planted<'a, S: DualObjectStore<'a> + ?Sized, 
                 });
             }
             obj.closed = true;
-            obj.body.clear();
+            obj.body.0.clear();
             stats.tags_unpacked += 1;
             tag_pending -= 1;
             progressed += 1;

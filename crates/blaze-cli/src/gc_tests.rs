@@ -27,12 +27,15 @@ fn key(n: u32) -> CasKey {
     CasKey(ContentId::of("blaze cli gc test key", &n.to_le_bytes()))
 }
 
-fn payload(n: u32, size: usize) -> blaze_own::Vec<u8, blaze_own::Alloc<'static>> {
-    let mut out = blaze_own::Vec::with_capacity_in(size, blaze_own::testing::heap().alloc());
-    for i in 0..size {
-        out.push(u8::try_from((usize::try_from(n).unwrap_or(0).wrapping_mul(29).wrapping_add(i)) & 0xff).unwrap_or(0));
+fn payload(n: u32, size: usize) -> crate::guarded::Scratch<'static, u8> {
+    let alloc = blaze_own::testing::heap().alloc();
+    with alloc = alloc {
+        let mut out = crate::guarded::Scratch::with_capacity(size);
+        for i in 0..size {
+            out.push(u8::try_from((usize::try_from(n).unwrap_or(0).wrapping_mul(29).wrapping_add(i)) & 0xff).unwrap_or(0));
+        }
+        out
     }
-    out
 }
 
 #[test]

@@ -1218,7 +1218,7 @@ impl<'a> JitBuildManifest<'a> {
     #[allow(dead_code, reason = "used by write_jit_launcher and tests")]
     pub(crate) fn encode_canonical(&self, out: &mut AString<'_>, alloc: Alloc<'_>) {
         let canonical = resolve_canonical_blaze_path(self.blaze.as_str(), self.store_home.as_str(), alloc);
-        self.encode_with_blaze(canonical.as_str(), out);
+        self.encode_with_blaze(canonical.0.as_str(), out);
     }
 
     fn encode_with_blaze(&self, blaze_path: &str, out: &mut AString<'_>) {
@@ -1360,7 +1360,7 @@ pub(crate) fn resolve_canonical_blaze_path<'a>(
     blaze_exe: &str,
     store_home: &str,
     alloc: Alloc<'a>,
-) -> AString<'a> {
+) -> crate::guarded::Guarded<'a, blaze_own::cap::String> {
     crate::bin_shelf::resolve_canonical_blaze(blaze_exe, store_home, alloc)
 }
 

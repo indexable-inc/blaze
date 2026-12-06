@@ -609,8 +609,9 @@ struct FailedRow {
 /// failures (R4's list, wave 2311). A task that did not fail adds
 /// nothing. A refused growth is a typed error ([`Failures::keep`]), never a panic.
 pub struct Failures<'h> {
-    rows: blaze_own::AVec<'h, FailedRow>,
-    text: blaze_own::AVec<'h, u8>,
+    rows: crate::guarded::Scratch<'h, FailedRow>,
+    text: crate::guarded::Scratch<'h, u8>,
+    heap: blaze_own::Alloc<'h>,
 }
 
 /// Why a failed task could not be kept for the closing note: the heap refused the table's growth.
@@ -619,7 +620,9 @@ pub(crate) const FAILURES_REFUSED: &str = "the command's table of failed tasks c
 impl<'h> Failures<'h> {
     /// An empty table on `heap`: nothing is taken until the first failure.
     pub fn new_in(heap: blaze_own::Alloc<'h>) -> Failures<'h> {
-        Failures { rows: Vec::new_in(heap), text: Vec::new_in(heap) }
+        with alloc = heap {
+            Failures { rows: crate::guarded::Scratch::new(), text: crate::guarded::Scratch::new(), heap }
+        }
     }
 
     /// Keeps `failure` with its file's `path` and its own `detail` words, both copied into the
@@ -633,8 +636,10 @@ impl<'h> Failures<'h> {
             Some(detail) => Some(self.text_of(detail.as_bytes())?),
             None => None,
         };
-        self.rows.try_reserve(1).map_err(|_| CliError::Text { what: FAILURES_REFUSED })?;
-        self.rows.push(FailedRow { failure, path, detail });
+        with alloc = self.heap {
+            self.rows.try_reserve(1).map_err(|_| CliError::Text { what: FAILURES_REFUSED })?;
+            self.rows.push(FailedRow { failure, path, detail });
+        }
         Ok(())
     }
 
@@ -644,7 +649,9 @@ impl<'h> Failures<'h> {
         let (Ok(from), Ok(to)) = (u32::try_from(at), u32::try_from(at + bytes.len())) else {
             return Err(CliError::Text { what: "the failed tasks' paths and words passed 4 GiB (work.rs `Failures`)" });
         };
-        self.text.try_extend_from_slice(bytes).map_err(|_| CliError::Text { what: FAILURES_REFUSED })?;
+        with alloc = self.heap {
+            self.text.try_extend_from_slice(bytes).map_err(|_| CliError::Text { what: FAILURES_REFUSED })?;
+        }
         Ok((from, to))
     }
 

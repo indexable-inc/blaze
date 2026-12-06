@@ -3,8 +3,9 @@
 //! empty crate, rustix 1.1.5's `LowerExp` snippet, each with the arguments the check printed),
 //! a refusal by name, one key for one question, and the decider agreeing with every row.
 
-use blaze_own::{AVec, Alloc};
+use blaze_own::Alloc;
 
+use crate::guarded::Scratch;
 use crate::pinned::{THISERROR_2_PROBE, TEMPO};
 use crate::probe::{Row, Table, pinned_rows};
 use crate::probe_ask::{Answered, Ask, By, Compile, Decided, Needs, Open, Refused, Rejection, Verdict, Why, answer, classify, decide, feature_rows, ships_rows};
@@ -15,10 +16,11 @@ const SYSROOT: &[&str] = &["alloc", "core", "proc_macro", "std"];
 
 /// A side's table as scripts.rs makes it: the pinned rows for `target` and its sysroot's
 /// ships facts, sorted.
-fn table_for<'a>(target: &str, sysroot: &[&str], alloc: Alloc<'a>) -> AVec<'a, Row> {
-    let mut rows = pinned_rows(target, TEMPO, alloc.clone());
+fn table_for<'a>(target: &str, sysroot: &[&str]) -> Scratch<'a, Row> using alloc: Alloc<'a> {
+    let mut rows = Scratch::with_capacity(TEMPO.len() + sysroot.len());
+    rows.extend_from_slice(&pinned_rows(target, TEMPO, alloc));
     rows.extend_from_slice(&ships_rows(target, sysroot.iter().copied(), alloc));
-    rows.sort_by(|a, b| a.key.cmp(&b.key));
+    rows.sort_unstable_by_key(|row| row.key);
     rows
 }
 
@@ -69,7 +71,7 @@ const RUSTIX_SNIPPET: &str = "fn a(x: &core::num::NonZeroI32, f: &mut core::fmt:
 #[test]
 fn probe_ask_tempos_three_real_probes_are_answered_for_the_macro_side() {
     let alloc = blaze_own::testing::heap().alloc();
-    let rows = table_for(WASM, SYSROOT, alloc.clone());
+    let rows = with alloc = alloc { table_for(WASM, SYSROOT) };
     let thiserror = answered(THISERROR, THISERROR_2_PROBE, &rows, alloc.clone());
     assert_eq!(thiserror.verdict, Verdict::Accepted(By::Table), "thiserror 2.0.21's probe");
     assert_eq!(thiserror.target, WASM);
@@ -79,7 +81,7 @@ fn probe_ask_tempos_three_real_probes_are_answered_for_the_macro_side() {
     assert_eq!(rustix.verdict, Verdict::Accepted(By::Table), "rustix's LowerExp probe");
     // The host's table answers none of the three: a row of one triple never answers another,
     // and it holds no ships fact for wasm32-wasip1, so not even the empty crate is decided.
-    let host_rows = table_for(HOST, SYSROOT, alloc.clone());
+    let host_rows = with alloc = alloc { table_for(HOST, SYSROOT) };
     assert!(matches!(answered(THISERROR, THISERROR_2_PROBE, &host_rows, alloc.clone()).verdict, Verdict::Unanswered(_)));
     assert!(matches!(answered(RUSTIX, RUSTIX_SNIPPET, &host_rows, alloc.clone()).verdict, Verdict::Unanswered(_)));
     assert_eq!(answered(NUM_TRAITS, "", &host_rows, alloc).verdict, Verdict::Unanswered(Open::Sysroot(Needs::Std)));
@@ -93,7 +95,7 @@ fn probe_ask_tempos_three_real_probes_are_answered_for_the_macro_side() {
 #[test]
 fn probe_ask_a_type_error_is_never_accepted_and_what_blaze_decides_is_exact() {
     let alloc = blaze_own::testing::heap().alloc();
-    let rows = table_for(HOST, SYSROOT, alloc.clone());
+    let rows = with alloc = alloc { table_for(HOST, SYSROOT) };
     let lib = ["--crate-type=lib", "--emit=metadata", "-"];
     let typed = answered(&lib, "pub fn f() -> u32 { \"x\" }\n", &rows, alloc.clone());
     assert_eq!(typed.verdict, Verdict::Unanswered(Open::Items { at: 0 }), "a type error is not decided here: {typed:?}");
@@ -197,13 +199,15 @@ fn probe_ask_the_same_question_is_one_key() {
 #[test]
 fn pinned_rows_read_as_try_compiles() {
     let alloc = blaze_own::testing::heap().alloc();
-    let rows = table_for(WASM, SYSROOT, alloc.clone());
+    let rows = with alloc = alloc { table_for(WASM, SYSROOT) };
     assert_eq!(rows.len(), TEMPO.len() + SYSROOT.len());
     for known in TEMPO {
-        let mut args = blaze_own::Vec::new_in(alloc.clone());
-        args.extend_from_slice(known.args);
-        args.push("-");
-        let c = compile(&args, alloc.clone());
+        let c = with alloc = alloc {
+            let mut args = Scratch::with_capacity(known.args.len() + 1);
+            args.extend_from_slice(known.args);
+            args.push("-");
+            compile(&args[..], alloc)
+        };
         assert!(c.target.is_none(), "{}: a row names no --target: it is keyed for its side's", known.probe);
         // Items, or an inner `cfg_attr` over them (anyhow's): both the item probe's.
         assert!(matches!(decide(&c, known.snippet.as_bytes()), Decided::Open(Open::Items { .. } | Open::Attribute { .. })), "{}: blaze decides this probe itself; its row is dead", known.probe);
@@ -222,10 +226,10 @@ const RUSTIX_FEATURE: &str = "#![allow(stable_features)]\n#![feature(wasi_ext)]\
 
 /// A side's table with its library listing for a std probe: `declared` and `mentioned` as
 /// blaze-scope's `lib_features` lists them (its tests read std's `os::wasi` under each cfg).
-fn listed_table<'a>(target: &str, declared: &[&str], mentioned: &[&str], alloc: Alloc<'a>) -> AVec<'a, Row> {
-    let mut rows = table_for(target, SYSROOT, alloc.clone());
+fn listed_table<'a>(target: &str, declared: &[&str], mentioned: &[&str]) -> Scratch<'a, Row> using alloc: Alloc<'a> {
+    let mut rows = table_for(target, SYSROOT);
     rows.extend_from_slice(&feature_rows(target, Needs::Std, declared, mentioned, alloc));
-    rows.sort_by(|a, b| a.key.cmp(&b.key));
+    rows.sort_unstable_by_key(|row| row.key);
     rows
 }
 
@@ -242,9 +246,9 @@ fn listed_table<'a>(target: &str, declared: &[&str], mentioned: &[&str], alloc: 
 #[test]
 fn probe_ask_features_are_answered_from_the_language_list_and_the_library_listing() {
     let alloc = blaze_own::testing::heap().alloc();
-    let wasm = listed_table(WASM, &["alloc_ffi", "core_c_str", "rust1", "wasi_ext"], &["in_macro_only"], alloc.clone());
-    let host = listed_table(HOST, &["alloc_ffi", "core_c_str", "rust1"], &["in_macro_only"], alloc.clone());
-    let bare = table_for(HOST, SYSROOT, alloc.clone());
+    let wasm = with alloc = alloc { listed_table(WASM, &["alloc_ffi", "core_c_str", "rust1", "wasi_ext"], &["in_macro_only"]) };
+    let host = with alloc = alloc { listed_table(HOST, &["alloc_ffi", "core_c_str", "rust1"], &["in_macro_only"]) };
+    let bare = with alloc = alloc { table_for(HOST, SYSROOT) };
     let lib = ["--crate-type=rlib", "--emit=metadata", "-"];
 
     // A language feature: decided from the language list alone.

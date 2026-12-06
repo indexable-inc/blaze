@@ -1268,35 +1268,37 @@ pub(crate) fn unit_has_dep_build_scripts(
     })?;
     let erased = Erased::new(&frame);
     let alloc = erased.handle();
-    let mut visited: AVec<'_, bool> = OwnVec::with_capacity_in(graph.units.len(), alloc);
-    visited.resize(graph.units.len(), false);
-    let mut stack: AVec<'_, UnitId> = OwnVec::new_in(alloc);
-    stack.push(root_unit);
-    while let Some(uid) = stack.pop() {
-        let Some(slot) = visited.get_mut(uid.index()) else {
-            continue;
-        };
-        if *slot {
-            continue;
-        }
-        *slot = true;
-        let Some(u) = graph.units.get(uid.index()) else {
-            continue;
-        };
-        if !(uid == root_unit && !is_proc_macro) && u.build_script.is_some() {
-            return Ok(true);
-        }
-        for dep in u.deps.iter() {
-            if graph
-                .units
-                .get(dep.unit.index())
-                .is_some_and(|du| matches!(du.kind, UnitKind::Lib | UnitKind::ProcMacro))
-            {
-                stack.push(dep.unit);
+    with alloc = alloc {
+        let mut visited = crate::guarded::Scratch::with_capacity(graph.units.len());
+        visited.resize(graph.units.len(), false);
+        let mut stack = crate::guarded::Scratch::new();
+        stack.push(root_unit);
+        while let Some(uid) = stack.pop() {
+            let Some(slot) = visited.get_mut(uid.index()) else {
+                continue;
+            };
+            if *slot {
+                continue;
+            }
+            *slot = true;
+            let Some(u) = graph.units.get(uid.index()) else {
+                continue;
+            };
+            if !(uid == root_unit && !is_proc_macro) && u.build_script.is_some() {
+                return Ok(true);
+            }
+            for dep in u.deps.iter() {
+                if graph
+                    .units
+                    .get(dep.unit.index())
+                    .is_some_and(|du| matches!(du.kind, UnitKind::Lib | UnitKind::ProcMacro))
+                {
+                    stack.push(dep.unit);
+                }
             }
         }
+        Ok(false)
     }
-    Ok(false)
 }
 
 /// Recorded safety classification published as `<module_dir>/safety` alongside `script.bin` /
@@ -3267,48 +3269,49 @@ fn compile_unit_to_native(
     let resolve_alloc = resolve_erased.handle();
 
     // Collect `root_unit` + transitive host dependency closure in deterministic sorted order (Rule 25).
-    let mut unit_order: AVec<'_, UnitId> = OwnVec::new_in(resolve_alloc);
-    let mut unit_to_pos: blaze_own::BTreeMap<UnitId, usize, Alloc<'_>> =
-        blaze_own::BTreeMap::new_in(resolve_alloc);
-    let mut stack: AVec<'_, UnitId> = OwnVec::new_in(resolve_alloc);
-    stack.push(root_unit);
-    while let Some(uid) = stack.pop() {
-        if unit_to_pos.contains_key(&uid) {
-            continue;
-        }
-        let pos = unit_order.len();
-        unit_to_pos.insert(uid, pos);
-        unit_order.push(uid);
-        let Some(u) = graph.units.get(uid.index()) else {
-            continue;
-        };
-        let mut child_deps: AVec<'_, (&str, &str, &str, &str, u8, UnitId)> =
-            OwnVec::new_in(resolve_alloc);
-        for dep in u.deps.iter() {
-            let Some(du) = graph.units.get(dep.unit.index()) else {
+    let (unit_order, unit_to_pos) = with alloc = resolve_alloc {
+        let mut unit_order = crate::guarded::Scratch::new();
+        let mut unit_to_pos = crate::guarded::guard(blaze_own::cap::BTreeMap::new(), resolve_alloc);
+        let mut stack = crate::guarded::Scratch::new();
+        stack.push(root_unit);
+        while let Some(uid) = stack.pop() {
+            if unit_to_pos.0.contains_key(&uid) {
+                continue;
+            }
+            let pos = unit_order.len();
+            unit_to_pos.0.insert(uid, pos);
+            unit_order.push(uid);
+            let Some(u) = graph.units.get(uid.index()) else {
                 continue;
             };
-            if matches!(du.kind, UnitKind::Lib | UnitKind::ProcMacro) {
-                let kind_ord = match du.kind {
-                    UnitKind::Lib => 0u8,
-                    UnitKind::ProcMacro => 1u8,
-                    _ => 2u8,
+            let mut child_deps = crate::guarded::Scratch::new();
+            for dep in u.deps.iter() {
+                let Some(du) = graph.units.get(dep.unit.index()) else {
+                    continue;
                 };
-                child_deps.push((
-                    dep.name.as_str(),
-                    du.name.as_str(),
-                    du.version.as_str(),
-                    du.crate_name.as_str(),
-                    kind_ord,
-                    dep.unit,
-                ));
+                if matches!(du.kind, UnitKind::Lib | UnitKind::ProcMacro) {
+                    let kind_ord = match du.kind {
+                        UnitKind::Lib => 0u8,
+                        UnitKind::ProcMacro => 1u8,
+                        _ => 2u8,
+                    };
+                    child_deps.push((
+                        dep.name.as_str(),
+                        du.name.as_str(),
+                        du.version.as_str(),
+                        du.crate_name.as_str(),
+                        kind_ord,
+                        dep.unit,
+                    ));
+                }
+            }
+            child_deps.sort_unstable_by(|a, b| (a.0, a.1, a.2, a.3, a.4).cmp(&(b.0, b.1, b.2, b.3, b.4)));
+            for &(_, _, _, _, _, dep_unit) in child_deps.iter().rev() {
+                stack.push(dep_unit);
             }
         }
-        child_deps.sort_unstable_by(|a, b| (a.0, a.1, a.2, a.3, a.4).cmp(&(b.0, b.1, b.2, b.3, b.4)));
-        for (_, _, _, _, _, dep_unit) in child_deps.into_iter().rev() {
-            stack.push(dep_unit);
-        }
-    }
+        (unit_order, unit_to_pos)
+    };
 
     // Ensure any dependency proc-macro crates are compiled and loaded into a per-compile `ProcMacros` runner.
     let mut dep_pm_records: AVec<
@@ -3440,7 +3443,7 @@ fn compile_unit_to_native(
         worker_budget_override,
         root_unit,
         unit_order.as_slice(),
-        &unit_to_pos,
+        &unit_to_pos.0,
         pm_hook.as_ref(),
         &dep_pm_keys_by_unit,
         mode,
@@ -3474,125 +3477,126 @@ fn compute_native_unit_keys<'a>(
     host_triple: &str,
     graph: &UnitGraph<'_>,
     unit_order: &[UnitId],
-    unit_to_pos: &blaze_own::BTreeMap<UnitId, usize, Alloc<'_>>,
+    unit_to_pos: &blaze_own::cap::BTreeMap<UnitId, usize>,
     dep_script_bytes: &HashMap<UnitId, &[u8]>,
     alloc: Alloc<'a>,
-) -> AVec<'a, CrateItemKey> {
-    let n = unit_order.len();
-    let mut keys: AVec<'_, Option<CrateItemKey>> = OwnVec::with_capacity_in(n, alloc);
-    keys.resize(n, None);
-    let mut visited: AVec<'_, u8> = OwnVec::with_capacity_in(n, alloc);
-    visited.resize(n, 0);
-    let mut stack: AVec<'_, (usize, bool)> = OwnVec::new_in(alloc);
+) -> crate::guarded::Scratch<'a, CrateItemKey> {
+    with alloc = alloc {
+        let n = unit_order.len();
+        let mut keys = crate::guarded::Scratch::<Option<CrateItemKey>>::with_capacity(n);
+        keys.resize(n, None);
+        let mut visited = crate::guarded::Scratch::with_capacity(n);
+        visited.resize(n, 0u8);
+        let mut stack = crate::guarded::Scratch::new();
 
-    for root_pos in 0..n {
-        if visited.get(root_pos) == Some(&2) {
-            continue;
-        }
-        stack.push((root_pos, false));
-        while let Some((pos, expanded)) = stack.pop() {
-            if expanded {
-                if keys.get(pos).is_some_and(Option::is_some) {
+        for root_pos in 0..n {
+            if visited.get(root_pos) == Some(&2) {
+                continue;
+            }
+            stack.push((root_pos, false));
+            while let Some((pos, expanded)) = stack.pop() {
+                if expanded {
+                    if keys.get(pos).is_some_and(Option::is_some) {
+                        if let Some(slot) = visited.get_mut(pos) {
+                            *slot = 2;
+                        }
+                        continue;
+                    }
+                    let Some(&uid) = unit_order.get(pos) else {
+                        continue;
+                    };
+                    let Some(u) = graph.units.get(uid.index()) else {
+                        continue;
+                    };
+                    let mut key_buf = crate::guarded::Scratch::new();
+                    key_buf.extend_from_slice(host_triple.as_bytes());
+                    key_buf.push(0);
+                    key_buf.extend_from_slice(u.name.as_str().as_bytes());
+                    key_buf.push(0);
+                    key_buf.extend_from_slice(u.version.as_str().as_bytes());
+                    key_buf.push(0);
+                    key_buf.extend_from_slice(u.crate_name.as_str().as_bytes());
+                    key_buf.push(0);
+                    let kind_byte: u8 = match u.kind {
+                        UnitKind::Lib => 1,
+                        UnitKind::ProcMacro => 2,
+                        UnitKind::BuildScript => 3,
+                        UnitKind::Bin(_) => 4,
+                        UnitKind::Test { .. } => 5,
+                        UnitKind::Example(_) => 6,
+                        UnitKind::Bench(_) => 7,
+                        _ => 8,
+                    };
+                    key_buf.push(kind_byte);
+                    key_buf.extend_from_slice(u.root.as_str().as_bytes());
+                    key_buf.push(0);
+                    let mut sorted_feats = crate::guarded::Scratch::with_capacity(u.features.len());
+                    for f in u.features.iter() {
+                        sorted_feats.push(f.as_str());
+                    }
+                    sorted_feats.sort_unstable();
+                    crate::guarded::dedup_sorted(&mut sorted_feats);
+                    for &f in sorted_feats.iter() {
+                        key_buf.push(0);
+                        key_buf.extend_from_slice(f.as_bytes());
+                    }
+                    if let Some(&script_bytes) = dep_script_bytes.get(&uid) {
+                        key_buf.push(1);
+                        key_buf.extend_from_slice(&blaze_blake3::hash(script_bytes));
+                    } else {
+                        key_buf.push(0);
+                    }
+                    let mut dep_entries = crate::guarded::Scratch::<(&str, [u8; 32])>::with_capacity(u.deps.len());
+                    for dep in u.deps.iter() {
+                        if let Some(&dep_pos) = unit_to_pos.get(&dep.unit)
+                            && let Some(dep_key) = keys.get(dep_pos).copied().flatten()
+                        {
+                            dep_entries.push((dep.name.as_str(), dep_key.0.0));
+                        }
+                    }
+                    dep_entries.sort_unstable();
+                    for &(dep_name, dep_id) in dep_entries.iter() {
+                        key_buf.push(0xfe);
+                        key_buf.extend_from_slice(dep_name.as_bytes());
+                        key_buf.push(0);
+                        key_buf.extend_from_slice(&dep_id);
+                    }
+                    if let Some(slot) = keys.get_mut(pos) {
+                        *slot = Some(CrateItemKey(ContentId::of("blaze native unit 1", key_buf.as_slice())));
+                    }
                     if let Some(slot) = visited.get_mut(pos) {
                         *slot = 2;
                     }
                     continue;
                 }
+                if visited.get(pos).copied().unwrap_or(1) != 0 {
+                    continue;
+                }
+                if let Some(slot) = visited.get_mut(pos) {
+                    *slot = 1;
+                }
+                stack.push((pos, true));
                 let Some(&uid) = unit_order.get(pos) else {
                     continue;
                 };
-                let Some(u) = graph.units.get(uid.index()) else {
-                    continue;
-                };
-                let mut key_buf: OwnVec<u8, Alloc<'_>> = OwnVec::new_in(alloc);
-                key_buf.extend_from_slice(host_triple.as_bytes());
-                key_buf.push(0);
-                key_buf.extend_from_slice(u.name.as_str().as_bytes());
-                key_buf.push(0);
-                key_buf.extend_from_slice(u.version.as_str().as_bytes());
-                key_buf.push(0);
-                key_buf.extend_from_slice(u.crate_name.as_str().as_bytes());
-                key_buf.push(0);
-                let kind_byte: u8 = match u.kind {
-                    UnitKind::Lib => 1,
-                    UnitKind::ProcMacro => 2,
-                    UnitKind::BuildScript => 3,
-                    UnitKind::Bin(_) => 4,
-                    UnitKind::Test { .. } => 5,
-                    UnitKind::Example(_) => 6,
-                    UnitKind::Bench(_) => 7,
-                    _ => 8,
-                };
-                key_buf.push(kind_byte);
-                key_buf.extend_from_slice(u.root.as_str().as_bytes());
-                key_buf.push(0);
-                let mut sorted_feats: OwnVec<&str, Alloc<'_>> = OwnVec::with_capacity_in(u.features.len(), alloc);
-                for f in u.features.iter() {
-                    sorted_feats.push(f.as_str());
-                }
-                sorted_feats.sort_unstable();
-                sorted_feats.dedup();
-                for f in sorted_feats {
-                    key_buf.push(0);
-                    key_buf.extend_from_slice(f.as_bytes());
-                }
-                if let Some(&script_bytes) = dep_script_bytes.get(&uid) {
-                    key_buf.push(1);
-                    key_buf.extend_from_slice(&blaze_blake3::hash(script_bytes));
-                } else {
-                    key_buf.push(0);
-                }
-                let mut dep_entries: OwnVec<(&str, [u8; 32]), Alloc<'_>> =
-                    OwnVec::with_capacity_in(u.deps.len(), alloc);
-                for dep in u.deps.iter() {
-                    if let Some(&dep_pos) = unit_to_pos.get(&dep.unit)
-                        && let Some(dep_key) = keys.get(dep_pos).copied().flatten()
-                    {
-                        dep_entries.push((dep.name.as_str(), dep_key.0.0));
-                    }
-                }
-                dep_entries.sort_unstable();
-                for (dep_name, dep_id) in dep_entries {
-                    key_buf.push(0xfe);
-                    key_buf.extend_from_slice(dep_name.as_bytes());
-                    key_buf.push(0);
-                    key_buf.extend_from_slice(&dep_id);
-                }
-                if let Some(slot) = keys.get_mut(pos) {
-                    *slot = Some(CrateItemKey(ContentId::of("blaze native unit 1", key_buf.as_slice())));
-                }
-                if let Some(slot) = visited.get_mut(pos) {
-                    *slot = 2;
-                }
-                continue;
-            }
-            if visited.get(pos).copied().unwrap_or(1) != 0 {
-                continue;
-            }
-            if let Some(slot) = visited.get_mut(pos) {
-                *slot = 1;
-            }
-            stack.push((pos, true));
-            let Some(&uid) = unit_order.get(pos) else {
-                continue;
-            };
-            if let Some(u) = graph.units.get(uid.index()) {
-                for dep in u.deps.iter() {
-                    if let Some(&dep_pos) = unit_to_pos.get(&dep.unit)
-                        && visited.get(dep_pos) == Some(&0)
-                    {
-                        stack.push((dep_pos, false));
+                if let Some(u) = graph.units.get(uid.index()) {
+                    for dep in u.deps.iter() {
+                        if let Some(&dep_pos) = unit_to_pos.get(&dep.unit)
+                            && visited.get(dep_pos) == Some(&0)
+                        {
+                            stack.push((dep_pos, false));
+                        }
                     }
                 }
             }
         }
-    }
 
-    let mut out: AVec<'a, CrateItemKey> = OwnVec::with_capacity_in(n, alloc);
-    for key in keys {
-        out.push(key.unwrap_or(CrateItemKey(ContentId([0; 32]))));
+        let mut out = crate::guarded::Scratch::with_capacity(n);
+        for &key in keys.iter() {
+            out.push(key.unwrap_or(CrateItemKey(ContentId([0; 32]))));
+        }
+        out
     }
-    out
 }
 
 #[expect(clippy::too_many_arguments, reason = "core native compile pipeline over graph, lock, checkout, unified sysroot, frames, and bump")]
@@ -3611,7 +3615,7 @@ fn compile_unit_in<'a, 'tc: 'a>(
     worker_budget_override: Option<usize>,
     root_unit: UnitId,
     unit_order: &[UnitId],
-    unit_to_pos: &blaze_own::BTreeMap<UnitId, usize, Alloc<'_>>,
+    unit_to_pos: &blaze_own::cap::BTreeMap<UnitId, usize>,
     pm_hook: Option<&'a blaze_proc_macro::hook::ProcMacros<'a>>,
     dep_pm_keys_by_unit: &blaze_own::BTreeMap<UnitId, CrateItemKey, Alloc<'_>>,
     mode: CompileMode,
@@ -4325,43 +4329,45 @@ fn compile_unit_in<'a, 'tc: 'a>(
 fn native_module_link_order<'a>(
     graph: &UnitGraph<'_>,
     unit_order: &[UnitId],
-    unit_to_pos: &blaze_own::BTreeMap<UnitId, usize, Alloc<'_>>,
+    unit_to_pos: &blaze_own::cap::BTreeMap<UnitId, usize>,
     alloc: Alloc<'a>,
-) -> AVec<'a, usize> {
-    let n = unit_order.len();
-    let mut seen: AVec<'_, bool> = OwnVec::with_capacity_in(n, alloc);
-    seen.resize(n, false);
-    let mut order: AVec<'a, usize> = OwnVec::with_capacity_in(n, alloc);
-    let mut stack: AVec<'_, (usize, bool)> = OwnVec::with_capacity_in(n.saturating_mul(2), alloc);
-    if n > 0 {
-        stack.push((0, false));
-    }
-    while let Some((pos, finished)) = stack.pop() {
-        if finished {
-            order.push(pos);
-            continue;
+) -> crate::guarded::Scratch<'a, usize> {
+    with alloc = alloc {
+        let n = unit_order.len();
+        let mut seen = crate::guarded::Scratch::with_capacity(n);
+        seen.resize(n, false);
+        let mut order = crate::guarded::Scratch::with_capacity(n);
+        let mut stack = crate::guarded::Scratch::with_capacity(n.saturating_mul(2));
+        if n > 0 {
+            stack.push((0, false));
         }
-        if seen.get(pos).copied().unwrap_or(true) {
-            continue;
-        }
-        if let Some(slot) = seen.get_mut(pos) {
-            *slot = true;
-        }
-        stack.push((pos, true));
-        if let Some(&uid) = unit_order.get(pos)
-            && let Some(u) = graph.units.get(uid.index())
-        {
-            for dep in u.deps.iter() {
-                if let Some(&dep_pos) = unit_to_pos.get(&dep.unit)
-                    && !seen.get(dep_pos).copied().unwrap_or(true)
-                {
-                    stack.push((dep_pos, false));
+        while let Some((pos, finished)) = stack.pop() {
+            if finished {
+                order.push(pos);
+                continue;
+            }
+            if seen.get(pos).copied().unwrap_or(true) {
+                continue;
+            }
+            if let Some(slot) = seen.get_mut(pos) {
+                *slot = true;
+            }
+            stack.push((pos, true));
+            if let Some(&uid) = unit_order.get(pos)
+                && let Some(u) = graph.units.get(uid.index())
+            {
+                for dep in u.deps.iter() {
+                    if let Some(&dep_pos) = unit_to_pos.get(&dep.unit)
+                        && !seen.get(dep_pos).copied().unwrap_or(true)
+                    {
+                        stack.push((dep_pos, false));
+                    }
                 }
             }
         }
+        order.reverse();
+        order
     }
-    order.reverse();
-    order
 }
 
 const NATIVE_TC_FACT_DOMAIN: &str = "blaze-cli native wave toolchain fact 1";
@@ -4387,7 +4393,7 @@ fn item_crate_prefix(item: ItemKey) -> [u8; 8] {
 ///   unkeyed (`reads: &[]`), so they are always compiled fresh per module with zero stale-cache risk.
 struct NativeToolchainBodyIds<'a> {
     /// Sorted by 8-byte crate prefix: `(prefix, crate_key, is_toolchain)`.
-    crates: AVec<'a, ([u8; 8], CrateItemKey, bool)>,
+    crates: crate::guarded::Scratch<'a, ([u8; 8], CrateItemKey, bool)>,
     tc_id: ToolchainId,
     producers_digest: ContentId,
     toolchain_read: BodyRead,
@@ -4403,12 +4409,13 @@ impl<'a> NativeToolchainBodyIds<'a> {
         partition: NativeCodePartition,
         alloc: Alloc<'a>,
     ) -> Self {
-        let mut crates: AVec<'a, ([u8; 8], CrateItemKey, bool)> =
-            OwnVec::with_capacity_in(keys.len(), alloc);
-        for (idx, &key) in keys.iter().enumerate() {
-            let is_tc = lang_crates.contains(&idx);
-            crates.push((key.prefix(), key, is_tc));
-        }
+        let mut crates = with alloc = alloc {
+            let mut crates = crate::guarded::Scratch::with_capacity(keys.len());
+            crates.extend_from_iter(keys.iter().enumerate().map(|(idx, &key)| {
+                (key.prefix(), key, lang_crates.contains(&idx))
+            }));
+            crates
+        };
         crates.sort_unstable_by_key(|&(prefix, _, _)| prefix);
 
         let mut prod_h = blaze_ids::Hasher::new(NATIVE_TC_DIGEST_DOMAIN);
@@ -6042,9 +6049,11 @@ mod tests {
         TierName,
     };
     use blaze_ladder::run::OverflowChecks;
+    use blaze_manifest::lock::LockId;
     use blaze_mem::{Frame, Tag};
     use blaze_own::{AVec, Alloc, Erased, Vec as OwnVec};
     use blaze_typeck::ItemKey;
+    use blaze_unit_graph::{HostFeatureSide, Text, Unit, UnitDep, UnitGraph, UnitId, UnitKind};
 
     fn make_outside_code_record<'a>(sym: &str, alloc: Alloc<'a>) -> AVec<'a, u8> {
         let mut rec = Emitted::new_in(alloc);
@@ -6745,9 +6754,6 @@ mod tests {
 
     #[test]
     fn native_module_link_order_places_dependents_before_dependencies_on_diamond() {
-        use blaze_manifest::lock::LockId;
-        use blaze_unit_graph::{HostFeatureSide, Text, Unit, UnitDep, UnitGraph, UnitId, UnitKind};
-
         let heap = blaze_own::testing::heap();
         let alloc = heap.alloc();
         let edition = edition::PackageEdition::of_manifest("2024").expect("2024 edition");
@@ -6791,15 +6797,17 @@ mod tests {
             left_out: OwnVec::new_in(alloc),
         };
         let unit_order = [UnitId(0), UnitId(1), UnitId(3), UnitId(2)];
-        let mut unit_to_pos: blaze_own::BTreeMap<UnitId, usize, Alloc<'_>> =
-            blaze_own::BTreeMap::new_in(alloc);
-        for (pos, &uid) in unit_order.iter().enumerate() {
-            unit_to_pos.insert(uid, pos);
-        }
-        let order = super::native_module_link_order(&graph, &unit_order, &unit_to_pos, alloc);
+        let unit_to_pos = with alloc = alloc {
+            let mut positions = crate::guarded::guard(blaze_own::cap::BTreeMap::new(), alloc);
+            for (pos, &uid) in unit_order.iter().enumerate() {
+                positions.0.insert(uid, pos);
+            }
+            positions
+        };
+        let order = super::native_module_link_order(&graph, &unit_order, &unit_to_pos.0, alloc);
         assert_eq!(order.len(), 4);
         let pos_of = |uid: UnitId| {
-            let p = unit_to_pos[&uid];
+            let p = *unit_to_pos.0.get(&uid).expect("unit position");
             order.iter().position(|&x| x == p).expect("present in link order")
         };
         assert_eq!(pos_of(UnitId(0)), 0, "root must come first");

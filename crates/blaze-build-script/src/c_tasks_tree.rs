@@ -37,6 +37,7 @@ use blaze_ids::{ContentId, Hasher};
 use blaze_own::{AString, AVec, Alloc, String, Vec};
 
 use crate::c_tasks::{Area, CStore, FORM, FileRef, GuestRoot, GuestRoots, LayError, Refused, Toolchain};
+use crate::guarded::Scratch;
 use crate::key::HostToolKey;
 use crate::outputs::{CTreeRef, FileMode, OutFileRef, OutputsRef, Snap, StoredFile};
 
@@ -306,7 +307,7 @@ pub fn tree_key(job: &TreeJob<'_, '_>, outputs: &OutputsRef<'_>, inputs: &TreeIn
 }
 
 /// `files` (sorted, checked) as a tree record into `out`.
-pub fn encode_tree(files: &[StoredFile<'_>], out: &mut AVec<'_, u8>) {
+fn encode_tree(files: &[StoredFile<'_>], out: &mut blaze_own::cap::Vec<u8>) using alloc: Alloc<'_> {
     out.clear();
     out.extend_from_slice(TREE_MAGIC);
     out.extend_from_slice(&(files.len() as u32).to_le_bytes());
@@ -356,7 +357,7 @@ fn word(bytes: &[u8]) -> Option<u32> {
 
 /// `files` sorted by name; the first name a record cannot hold (empty, absolute, a `.` or
 /// `..` or empty part), held twice, or past [`MOST_TREE_FILES`], refused.
-pub fn check_files<'f>(files: &'f mut AVec<'_, StoredFile<'_>>) -> Result<(), &'f str> {
+pub fn check_files<'f>(files: &'f mut [StoredFile<'_>]) -> Result<(), &'f str> {
     files.sort_unstable_by(|a, b| a.name.as_str().cmp(b.name.as_str()));
     let bad = |name: &str| name.is_empty() || name.starts_with('/') || name.split('/').any(|part| matches!(part, "" | "." | ".."));
     let mut fault: Option<usize> = None;
@@ -433,8 +434,11 @@ pub fn run_tree<'a, 'b>(
     if let Err(name) = check_files(&mut files) {
         return Err(TreeError::BadFile { package, name: String::from_str_in(name, alloc) });
     }
-    let mut bytes: AVec<'_, u8> = Vec::new_in(alloc);
-    encode_tree(&files, &mut bytes);
+    let bytes = with alloc = alloc {
+        let mut bytes = Scratch::new();
+        encode_tree(&files, &mut bytes);
+        bytes
+    };
     store.put(key, &bytes).map_err(|_| TreeError::Store { package })?;
     Ok(TreeDone { key, files, ran: true, left_out })
 }

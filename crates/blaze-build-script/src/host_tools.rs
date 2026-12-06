@@ -28,9 +28,9 @@
 #![blaze::sans_io]
 
 use blaze_own::{AString, AVec, Alloc, String, Vec};
-
 use blaze_pins::CLANG_PATH;
 
+use crate::guarded::Scratch;
 use crate::toolchain::{object, scalar};
 
 /// The mark's name, as reports and the origin's refusal print it.
@@ -167,10 +167,18 @@ impl core::fmt::Display for HostToolError<'_> {
 /// last field: the table's reader takes a key's first quoted occurrence, so a one-tool `names`
 /// value written before the tool's object would be taken for its key.
 pub fn host_tools<'t, 'a>(text: &'t str, target: &'t str, alloc: Alloc<'a>) -> Result<AVec<'a, HostTool<'t>>, HostToolError<'t>> {
+    let rows = with alloc = alloc { parse_tools(text, target) }?;
+    Ok(Vec::from_slice_in(&rows, alloc))
+}
+
+fn parse_tools<'t, 'a>(
+    text: &'t str,
+    target: &'t str,
+) -> Result<Scratch<'a, HostTool<'t>>, HostToolError<'t>> using alloc: Alloc<'a> {
     let (rows, _) = object(text, "host_tools", 0).ok_or(HostToolError::NoRow { target })?;
     let (row, _) = object(rows, target, 0).ok_or(HostToolError::NoRow { target })?;
     let names = scalar(row, "names").ok_or(HostToolError::Malformed { target, tool: "", field: "names" })?;
-    let mut out: AVec<'a, HostTool<'t>> = Vec::new_in(alloc);
+    let mut out = Scratch::with_capacity(names.split(' ').filter(|n| !n.is_empty()).count());
     let mut last: Option<&str> = None;
     for name in names.split(' ').filter(|n| !n.is_empty()) {
         if last.is_some_and(|l| l >= name) {
@@ -273,8 +281,8 @@ pub fn granted<'t, 'a>(tools: &[HostTool<'t>], package: &str, alloc: Alloc<'a>) 
 
 /// Top-level JSON object key names inside `{ ... }`, in order. Sans-IO helper for scanning every
 /// target row in `pins/clang.json`'s `host_tools` table without hardcoding target triples.
-fn top_level_keys<'t, 'a>(obj: &'t str, alloc: Alloc<'a>) -> AVec<'a, &'t str> {
-    let mut keys: AVec<'a, &'t str> = Vec::new_in(alloc);
+fn top_level_keys<'t, 'a>(obj: &'t str) -> Scratch<'a, &'t str> using alloc: Alloc<'a> {
+    let mut keys = Scratch::new();
     let bytes = obj.as_bytes();
     let mut depth = 0usize;
     let mut i = 0usize;
@@ -331,17 +339,17 @@ pub fn missing_for_target<'t, 'h, 'a>(
     alloc: Alloc<'a>,
 ) -> Result<Option<&'t str>, HostToolError<'h>> {
     let (rows, _) = object(text, "host_tools", 0).ok_or(HostToolError::NoRow { target })?;
-    let target_tools = host_tools(text, target, alloc).map_err(|_| HostToolError::NoRow { target })?;
-    let target_granted = granted(&target_tools, package, alloc);
-    for other_target in top_level_keys(rows, alloc) {
+    let target_tools = with alloc = alloc { parse_tools(text, target) }.map_err(|_| HostToolError::NoRow { target })?;
+    let keys = with alloc = alloc { top_level_keys(rows) };
+    for &other_target in keys.iter() {
         if other_target == target {
             continue;
         }
-        let Ok(other_tools) = host_tools(text, other_target, alloc) else {
+        let Ok(other_tools) = (with alloc = alloc { parse_tools(text, other_target) }) else {
             continue;
         };
-        for tool in granted(&other_tools, package, alloc) {
-            if !target_granted.iter().any(|g| g.name == tool.name) {
+        for tool in other_tools.iter().filter(|tool| tool.needed_by(package)) {
+            if !target_tools.iter().any(|g| g.name == tool.name && g.needed_by(package)) {
                 return Ok(Some(tool.name));
             }
         }

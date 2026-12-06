@@ -212,6 +212,15 @@ pub fn start(config: ViewerConfig) -> Result<ViewerHandle, ViewerError> {
 }
 
 /// Starts the loopback viewer server on `127.0.0.1:<config.port>`, its memory from `alloc` and
+fn watch_runs_dir(runs_dir: &Path, local_alloc: Alloc<'_>) -> Result<Watch, Result<io::Error, WatchError>> {
+    let mut dir = guard(with alloc = local_alloc { CapVec::from_slice(runs_dir.as_os_str().as_bytes()) }, local_alloc);
+    with alloc = local_alloc { dir.push(0); }
+    match CStr::from_bytes_with_nul(dir.as_slice()) {
+        Ok(dir) => Watch::new(dir).map_err(Err),
+        Err(_) => Err(Ok(io::Error::from(io::ErrorKind::InvalidInput))),
+    }
+}
+
 /// its time from `clock`.
 pub fn start_in<C: Clock + Send + 'static>(
     config: ViewerConfig,
@@ -232,18 +241,10 @@ pub fn start_in<C: Clock + Send + 'static>(
         .set_nonblocking(true)
         .map_err(|io| ViewerError::Listener { call: "fcntl(O_NONBLOCK) on the listener", io })?;
     // Made here, so a directory that cannot be watched is this call's error.
-    let local_alloc = alloc.local();
-    let watched = {
-        let mut dir = guard(with alloc = local_alloc { CapVec::from_slice(config.runs_dir.as_os_str().as_bytes()) }, local_alloc);
-        with alloc = local_alloc { dir.push(0); }
-        match CStr::from_bytes_with_nul(dir.as_slice()) {
-            Ok(dir) => Watch::new(dir),
-            Err(_) => return Err(ViewerError::RunsDir { path: config.runs_dir, io: io::Error::from(io::ErrorKind::InvalidInput) }),
-        }
-    };
-    let watch = match watched {
+    let watch = match watch_runs_dir(&config.runs_dir, alloc.local()) {
         Ok(watch) => watch,
-        Err(error) => return Err(ViewerError::Watch { path: config.runs_dir, error }),
+        Err(Ok(io)) => return Err(ViewerError::RunsDir { path: config.runs_dir, io }),
+        Err(Err(error)) => return Err(ViewerError::Watch { path: config.runs_dir, error }),
     };
     let shared = Arc::new_in(Shared { active_viewers: AtomicU32::new(0), stop: AtomicBool::new(false) }, alloc);
     let theirs = shared.share();

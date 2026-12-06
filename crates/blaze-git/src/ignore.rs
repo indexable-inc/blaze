@@ -8,36 +8,36 @@
 #![blaze::sans_io]
 
 use blaze_memchr::memchr;
-use blaze_own::{AString, AVec, Alloc, String, Vec, planted::Planted};
+use blaze_own::{Alloc, cap::{String, Vec}, planted::Planted};
 
+use crate::guarded::{Guarded, Scratch, guard};
 use crate::{GitStatusPlant, Limits};
 
 /// One compiled `.gitignore` rule.
-pub struct IgnoreRule<'a> {
-    pub negated: bool,
-    pub only_dir: bool,
-    pub anchored: bool,
+struct IgnoreRule<'a> {
+    negated: bool,
+    only_dir: bool,
+    anchored: bool,
     /// True if the pattern contains no glob metacharacters (`*`, `?`, `[`, `\`), enabling O(1)
     /// byte-equality fast path.
-    pub literal: bool,
+    literal: bool,
     /// The pattern's bytes as written (git matches ignore patterns bytewise; need not be UTF-8).
-    pub pattern: AVec<'a, u8>,
+    pattern: Scratch<'a, u8>,
 }
 
 /// Rules parsed from one `.gitignore` or `info/exclude` file, scoped to `base_dir` (`""` = root).
-pub struct IgnoreFile<'a> {
-    pub base_dir: AString<'a>,
-    pub rules: AVec<'a, IgnoreRule<'a>>,
+struct IgnoreFile<'a> {
+    base_dir: Guarded<'a, String>,
+    rules: Scratch<'a, IgnoreRule<'a>>,
 }
 
 /// Hierarchical ignore rule table for one status computation.
 pub struct IgnoreStack<'a> {
-    alloc: Alloc<'a>,
-    exclude: Option<AVec<'a, IgnoreRule<'a>>>,
+    exclude: Option<Scratch<'a, IgnoreRule<'a>>>,
     /// Global/config excludesfile rules if supplied by driver.
-    global_exclude: Option<AVec<'a, IgnoreRule<'a>>>,
+    global_exclude: Option<Scratch<'a, IgnoreRule<'a>>>,
     /// Per-folder `.gitignore` files, sorted by `base_dir` bytes.
-    folders: AVec<'a, IgnoreFile<'a>>,
+    folders: Guarded<'a, Vec<IgnoreFile<'a>>>,
     total_rules: u32,
     max_rules: u32,
     pub rules_capped: bool,
@@ -46,10 +46,9 @@ pub struct IgnoreStack<'a> {
 impl<'a> IgnoreStack<'a> {
     pub fn new(limits: Limits, alloc: Alloc<'a>) -> IgnoreStack<'a> {
         IgnoreStack {
-            alloc,
             exclude: None,
             global_exclude: None,
-            folders: Vec::new_in(alloc),
+            folders: guard(Vec::new(), alloc),
             total_rules: 0,
             max_rules: limits.most_ignore_rules,
             rules_capped: false,
@@ -57,12 +56,14 @@ impl<'a> IgnoreStack<'a> {
     }
 
     pub fn set_info_exclude(&mut self, bytes: &[u8], plant: impl Planted<GitStatusPlant>) {
-        let rules = self.parse_rules(bytes, plant);
+        let alloc = self.folders.1;
+        let rules = with alloc = alloc { self.parse_rules(bytes, plant) };
         self.exclude = Some(rules);
     }
 
     pub fn set_global_exclude(&mut self, bytes: &[u8], plant: impl Planted<GitStatusPlant>) {
-        let rules = self.parse_rules(bytes, plant);
+        let alloc = self.folders.1;
+        let rules = with alloc = alloc { self.parse_rules(bytes, plant) };
         self.global_exclude = Some(rules);
     }
 
@@ -72,14 +73,20 @@ impl<'a> IgnoreStack<'a> {
         bytes: &[u8],
         plant: impl Planted<GitStatusPlant>,
     ) {
-        let rules = self.parse_rules(bytes, plant);
-        match self.folders.binary_search_by(|f| f.base_dir.as_bytes().cmp(base_dir.as_bytes())) {
-            Ok(at) => self.folders[at].rules = rules,
-            Err(at) => {
-                self.folders.insert_shift(
-                    at,
-                    IgnoreFile { base_dir: String::from_str_in(base_dir, self.alloc), rules },
-                );
+        let alloc = self.folders.1;
+        with alloc = alloc {
+            let rules = self.parse_rules(bytes, plant);
+            match self.folders.0.binary_search_by(|f| f.base_dir.0.as_bytes().cmp(base_dir.as_bytes())) {
+                Ok(at) => self.folders.0[at].rules = rules,
+                Err(at) => {
+                    self.folders.0.insert_shift(
+                        at,
+                        IgnoreFile {
+                            base_dir: guard(String::from_str(base_dir), alloc),
+                            rules,
+                        },
+                    );
+                }
             }
         }
     }
@@ -88,8 +95,8 @@ impl<'a> IgnoreStack<'a> {
         &mut self,
         bytes: &[u8],
         plant: impl Planted<GitStatusPlant>,
-    ) -> AVec<'a, IgnoreRule<'a>> {
-        let mut out = Vec::new_in(self.alloc);
+    ) -> Scratch<'a, IgnoreRule<'a>> using alloc: Alloc<'a> {
+        let mut out = Scratch::new();
         let mut pos = 0;
         while pos < bytes.len() {
             let nl = memchr(b'\n', &bytes[pos..]).map_or(bytes.len(), |i| pos + i);
@@ -99,7 +106,7 @@ impl<'a> IgnoreStack<'a> {
             }
             pos = nl + 1;
 
-            if let Some(rule) = parse_rule_line(line, self.alloc, plant) {
+            if let Some(rule) = parse_rule_line(line, plant) {
                 if self.total_rules >= self.max_rules {
                     self.rules_capped = true;
                     break;
@@ -130,8 +137,8 @@ impl<'a> IgnoreStack<'a> {
 
         // Check root `.gitignore` (`base_dir == ""`), then each ancestor directory down to parent.
         let parent = path.rsplit_once('/').map_or("", |(p, _)| p);
-        if let Ok(at) = self.folders.binary_search_by(|f| f.base_dir.as_bytes().cmp(b""))
-            && let Some(val) = eval_rules(&self.folders[at].rules, "", path, is_dir)
+        if let Ok(at) = self.folders.0.binary_search_by(|f| f.base_dir.0.as_bytes().cmp(b""))
+            && let Some(val) = eval_rules(&self.folders.0[at].rules, "", path, is_dir)
         {
             ignored = val;
         }
@@ -142,8 +149,8 @@ impl<'a> IgnoreStack<'a> {
                 let end = memchr(b'/', &pb[at_slash..]).map_or(pb.len(), |i| at_slash + i);
                 let base = &parent[..end];
                 if let Ok(idx) =
-                    self.folders.binary_search_by(|f| f.base_dir.as_bytes().cmp(base.as_bytes()))
-                    && let Some(val) = eval_rules(&self.folders[idx].rules, base, path, is_dir)
+                    self.folders.0.binary_search_by(|f| f.base_dir.0.as_bytes().cmp(base.as_bytes()))
+                    && let Some(val) = eval_rules(&self.folders.0[idx].rules, base, path, is_dir)
                 {
                     ignored = val;
                 }
@@ -178,9 +185,8 @@ fn eval_rules(rules: &[IgnoreRule<'_>], base: &str, path: &str, is_dir: bool) ->
 
 fn parse_rule_line<'a>(
     raw: &[u8],
-    alloc: Alloc<'a>,
     plant: impl Planted<GitStatusPlant>,
-) -> Option<IgnoreRule<'a>> {
+) -> Option<IgnoreRule<'a>> using alloc: Alloc<'a> {
     // Strip UTF-8 BOM on line 1 if present.
     let raw = raw.strip_prefix(&[0xef, 0xbb, 0xbf]).unwrap_or(raw);
     if raw.is_empty() || raw[0] == b'#' {
@@ -234,7 +240,7 @@ fn parse_rule_line<'a>(
     }
 
     let literal = !stripped.iter().any(|&b| matches!(b, b'*' | b'?' | b'[' | b'\\'));
-    let mut pattern = Vec::new_in(alloc);
+    let mut pattern = Scratch::with_capacity(stripped.len());
     pattern.extend_from_slice(stripped);
     Some(IgnoreRule {
         negated,

@@ -29,12 +29,14 @@
 
 use core::fmt;
 
-use blaze_hash::{ByHash, ByHashSet};
+use blaze_hash::BuildKeyHasher;
+use blaze_hash::cap::{Map, Set};
 use blaze_ids::ContentId;
 use blaze_ladder::code_records::{CodeClass, CodeKey, CodeStore, ENTRY_FORM, EntryError, StoreError, entry_of};
 use blaze_launch::wire::RecordId;
 use blaze_launch::wire::run::{BYTES_RECORD_MOST, Symbol};
-use blaze_own::{AVec, Alloc, Vec};
+use blaze_own::Alloc;
+use crate::guarded::{Guarded, Scratch, guard};
 
 use crate::run_parent::{Folder, Front, ParentError, RecordsDir};
 
@@ -237,35 +239,42 @@ impl Folder for Chosen<'_, '_> {
 /// THE INLINE FOLDER (the module's doc), in the command's allocator: nothing it holds outlives
 /// the run.
 pub(crate) struct RunBytes<'a> {
-    sent: ByHashSet<[u8; 32], Alloc<'a>>,
+    sent: Guarded<'a, Set<[u8; 32], BuildKeyHasher>>,
     /// Queued since the last [`Folder::begin`]: each id and the end of its bytes in `bytes`.
-    queued: AVec<'a, ([u8; 32], usize)>,
-    bytes: AVec<'a, u8>,
+    queued: Scratch<'a, ([u8; 32], usize)>,
+    bytes: Scratch<'a, u8>,
     /// How many of `queued` the one writer took: the rest are dropped as not sent at `begin`.
     taken: usize,
-    codes: ByHash<[u8; 32], CodeKey, Alloc<'a>>,
+    codes: Guarded<'a, Map<[u8; 32], CodeKey, BuildKeyHasher>>,
     /// Pure content-addressed memo `CodeKey -> RecordId` (BLAKE3 of the entry's record payload),
     /// seeded from start-list rows, boot images, and prior `file_keyed` calls so CAS hits skip
     /// redundant full-record BLAKE3 hashing.
-    by_key: ByHash<[u8; 32], RecordId, Alloc<'a>>,
+    by_key: Guarded<'a, Map<[u8; 32], RecordId, BuildKeyHasher>>,
 }
 
 impl<'a> RunBytes<'a> {
     pub(crate) fn new(alloc: Alloc<'a>) -> RunBytes<'a> {
         RunBytes {
-            sent: ByHashSet::new_in(alloc),
-            queued: Vec::new_in(alloc),
-            bytes: Vec::new_in(alloc),
+            sent: guard(Set::with_hasher(BuildKeyHasher::default()), alloc),
+            queued: with alloc = alloc { Scratch::new() },
+            bytes: with alloc = alloc { Scratch::new() },
             taken: 0,
-            codes: ByHash::new_in(alloc),
-            by_key: ByHash::new_in(alloc),
+            codes: guard(Map::with_hasher(BuildKeyHasher::default()), alloc),
+            by_key: guard(Map::with_hasher(BuildKeyHasher::default()), alloc),
+        }
+    }
+
+    fn keep_code(&mut self, record: RecordId, key: CodeKey) {
+        let alloc = self.codes.1;
+        with alloc = alloc {
+            self.codes.0.insert(record.0, key);
         }
     }
 
     /// `bytes` queued as record `id`'s, once a run; a record no part can carry is refused by
     /// name before anything is queued (rule 3).
     fn queue(&mut self, id: [u8; 32], bytes: &[u8]) -> Result<(), ParentError> {
-        if self.sent.contains(&id) {
+        if self.sent.0.contains(&id) {
             return Ok(());
         }
         let refused = |why| ParentError::Sent { record: id, why };
@@ -275,11 +284,14 @@ impl<'a> RunBytes<'a> {
         if bytes.len() as u64 > BYTES_RECORD_MOST {
             return Err(refused(SentWhy::TooLong { len: bytes.len() }));
         }
-        self.bytes.try_reserve(bytes.len()).map_err(|_| refused(SentWhy::NoRoom { len: bytes.len() }))?;
-        self.queued.try_reserve(1).map_err(|_| refused(SentWhy::NoRoom { len: bytes.len() }))?;
-        self.bytes.extend_from_slice(bytes);
-        self.queued.push((id, self.bytes.len()));
-        self.sent.insert(id);
+        let alloc = self.sent.1;
+        with alloc = alloc {
+            self.bytes.try_reserve(bytes.len()).map_err(|_| refused(SentWhy::NoRoom { len: bytes.len() }))?;
+            self.queued.try_reserve(1).map_err(|_| refused(SentWhy::NoRoom { len: bytes.len() }))?;
+            self.bytes.extend_from_slice(bytes);
+            self.queued.push((id, self.bytes.len()));
+            self.sent.0.insert(id);
+        }
         Ok(())
     }
 }
@@ -287,7 +299,7 @@ impl<'a> RunBytes<'a> {
 impl Folder for RunBytes<'_> {
     fn begin(&mut self) {
         for (id, _) in &self.queued[self.taken..] {
-            self.sent.remove(id);
+            self.sent.0.remove(id);
         }
         self.queued.clear();
         self.bytes.clear();
@@ -302,34 +314,37 @@ impl Folder for RunBytes<'_> {
 
     fn file_keyed(&mut self, key: Option<CodeKey>, record: &[u8]) -> Result<RecordId, ParentError> {
         if let Some(key) = key
-            && let Some(&cached) = self.by_key.get(&key.0.0)
+            && let Some(&cached) = self.by_key.0.get(&key.0.0)
         {
             self.queue(cached.0, record)?;
             return Ok(cached);
         }
         let id = RecordId(blaze_blake3::hash(record));
         if let Some(key) = key {
-            self.by_key.insert(key.0.0, id);
+            self.seed_key_record(key, id);
         }
         self.queue(id.0, record)?;
         Ok(id)
     }
 
     fn seed_key_record(&mut self, key: CodeKey, record: RecordId) {
-        self.by_key.insert(key.0.0, record);
+        let alloc = self.by_key.1;
+        with alloc = alloc {
+            self.by_key.0.insert(key.0.0, record);
+        }
     }
 
     fn note_preloaded(&mut self, record: RecordId, code: Option<CodeKey>) {
         if let Some(key) = code {
-            self.codes.insert(record.0, key);
-            self.by_key.insert(key.0.0, record);
+            self.keep_code(record, key);
+            self.seed_key_record(key, record);
         }
     }
 
     fn kept(&mut self, record: RecordId, kept: Kept, store: &mut dyn CodeStore) -> Result<(), ParentError> {
         let (domain, under) = match kept {
             Kept::Code(key) => {
-                self.codes.insert(record.0, key);
+                self.keep_code(record, key);
                 return Ok(());
             }
             Kept::Static { under } => (RECORD_OF, under),
@@ -349,7 +364,7 @@ impl Folder for RunBytes<'_> {
     }
 
     fn ahead<F: Front>(&mut self, symbol: Symbol, record: &RecordId, code: Option<CodeKey>, front: &F, store: &dyn CodeStore) -> Result<bool, ParentError> {
-        if self.sent.contains(&record.0) {
+        if self.sent.0.contains(&record.0) {
             return Ok(true);
         }
         let stored = |why| ParentError::Sent { record: record.0, why: SentWhy::Store(why) };
@@ -365,9 +380,9 @@ impl Folder for RunBytes<'_> {
             if moves && blaze_blake3::hash(bytes) != record.0 {
                 return Ok(false);
             }
-            self.codes.insert(record.0, key);
+            self.keep_code(*record, key);
             if !moves {
-                self.by_key.insert(key.0.0, *record);
+                self.seed_key_record(key, *record);
             }
             self.queue(record.0, bytes)?;
             return Ok(true);
@@ -377,7 +392,7 @@ impl Folder for RunBytes<'_> {
             && let Some(entry) = store.get(under).map_err(stored)?
         {
             let bytes = front.record_of(entry).map_err(unread)?;
-            self.by_key.insert(under.0.0, *record);
+            self.seed_key_record(under, *record);
             self.queue(record.0, bytes)?;
             return Ok(true);
         }
@@ -406,7 +421,7 @@ impl Folder for RunBytes<'_> {
 
     fn read<F: Front>(&self, record: &RecordId, front: &F, store: &dyn CodeStore, into: &mut bstd::mem::Bytes<'_>) -> Result<(), ParentError> {
         let refused = |why| ParentError::Sent { record: record.0, why };
-        let Some(&key) = self.codes.get(&record.0) else { return Err(refused(SentWhy::NotKept)) };
+        let Some(&key) = self.codes.0.get(&record.0) else { return Err(refused(SentWhy::NotKept)) };
         let Some(entry) = entry_of(store, key).map_err(|why| refused(SentWhy::Store(why)))? else { return Err(refused(SentWhy::NotKept)) };
         let bytes = front.record_of(entry).map_err(|why| refused(SentWhy::Entry(why)))?;
         into.try_extend(bytes).map_err(|_| refused(SentWhy::NoRoom { len: bytes.len() }))

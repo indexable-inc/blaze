@@ -47,8 +47,11 @@ where
     if !c.files.iter().any(|file| file.path.starts_with("/0/")) {
         return own;
     }
-    let mut calls: blaze_own::AVec<'b, blaze_id::ItemKey> = blaze_own::AVec::new_in(bump.alloc());
-    calls.extend(c.expansions.iter().filter(|(_, e)| e.refused().is_some()).map(|(call, _)| *call));
+    let alloc = bump.alloc();
+    let mut calls = with alloc = alloc { crate::guarded::Scratch::new() };
+    with alloc = alloc {
+        calls.extend_from_iter(c.expansions.iter().filter(|(_, e)| e.refused().is_some()).map(|(call, _)| *call));
+    }
     calls.sort_unstable();
     for call in calls.iter() {
         let Some(row) = blaze_scope::names_record::refused_row(c, *call, bump) else { continue };

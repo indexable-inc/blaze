@@ -5,9 +5,12 @@
 
 use blaze_git_fetch::Oid;
 use blaze_memchr::{memchr, memchr_iter};
-use blaze_own::{AString, Alloc, String};
+use blaze_own::{Alloc, cap::String};
 
-use crate::{ErrorKind, GitError, GitFile, RepoState};
+use crate::{
+    ErrorKind, GitError, GitFile, RepoState,
+    guarded::{Guarded, guard},
+};
 
 /// Parsed content of `.git/HEAD`.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -157,17 +160,16 @@ pub fn count_stashes(stash_log: &[u8]) -> u32 {
 }
 
 /// Relevant subset of `.git/config` for Starship prompt and status computation.
-#[derive(PartialEq, Eq, Debug)]
 pub struct RepoConfig<'a> {
     pub filemode: bool,
     pub bare: bool,
     pub autocrlf: AutoCrlf,
     /// Configured upstream remote for the queried branch (`[branch "<name>"] remote = ...`).
-    pub branch_remote: Option<AString<'a>>,
+    pub branch_remote: Option<Guarded<'a, String>>,
     /// Configured upstream merge ref for the queried branch (`[branch "<name>"] merge = ...`).
-    pub branch_merge: Option<AString<'a>>,
+    pub branch_merge: Option<Guarded<'a, String>>,
     /// Optional `core.excludesfile` path if set in repo config.
-    pub excludes_file: Option<AString<'a>>,
+    pub excludes_file: Option<Guarded<'a, String>>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -192,41 +194,50 @@ impl<'a> RepoConfig<'a> {
     /// Resolve the local tracking ref path (e.g. `refs/remotes/origin/main`) and display
     /// `(remote, short_branch)` from `[branch "<current>"]` settings.
     pub fn upstream_ref(&self, alloc: Alloc<'a>) -> Option<UpstreamRef<'a>> {
-        let remote = self.branch_remote.as_ref()?;
-        let merge = self.branch_merge.as_ref()?;
-        let short_branch = merge.as_str().strip_prefix("refs/heads/").unwrap_or(merge.as_str());
-        let ref_path = if remote.as_str() == "." {
-            String::from_str_in(merge.as_str(), alloc)
-        } else if merge.as_str().starts_with("refs/heads/") {
-            let mut s = String::from_str_in("refs/remotes/", alloc);
-            s.push_str(remote.as_str());
-            s.push('/');
-            s.push_str(short_branch);
-            s
-        } else {
-            String::from_str_in(merge.as_str(), alloc)
-        };
-        if !ref_name_safe(ref_path.as_str()) {
-            return None;
+        let remote = self.branch_remote.as_ref()?.0.as_str();
+        let merge = self.branch_merge.as_ref()?.0.as_str();
+        let short_branch = merge.strip_prefix("refs/heads/").unwrap_or(merge);
+        with alloc = alloc {
+            let ref_path = if remote != "." && merge.starts_with("refs/heads/") {
+                let mut s = guard(String::from_str("refs/remotes/"), alloc);
+                s.0.push_str(remote);
+                s.0.push('/');
+                s.0.push_str(short_branch);
+                s
+            } else {
+                config_string(merge)
+            };
+            if !ref_name_safe(ref_path.0.as_str()) {
+                return None;
+            }
+            Some(UpstreamRef {
+                remote: config_string(remote),
+                branch: config_string(short_branch),
+                ref_path,
+            })
         }
-        Some(UpstreamRef {
-            remote: String::from_str_in(remote.as_str(), alloc),
-            branch: String::from_str_in(short_branch, alloc),
-            ref_path,
-        })
     }
 }
 
 /// Resolved upstream tracking reference.
-#[derive(PartialEq, Eq, Debug)]
 pub struct UpstreamRef<'a> {
-    pub remote: AString<'a>,
-    pub branch: AString<'a>,
-    pub ref_path: AString<'a>,
+    pub remote: Guarded<'a, String>,
+    pub branch: Guarded<'a, String>,
+    pub ref_path: Guarded<'a, String>,
+}
+
+fn config_string<'a>(value: &str) -> Guarded<'a, String> using alloc: Alloc<'a> {
+    guard(String::from_str(value), alloc)
 }
 
 /// Parse `.git/config` in a single pass, extracting `[core]` settings and `[branch "<branch>"]`.
 pub fn parse_config<'a>(bytes: &[u8], branch: Option<&str>, alloc: Alloc<'a>) -> RepoConfig<'a> {
+    with alloc = alloc {
+        parse_config_inner(bytes, branch)
+    }
+}
+
+fn parse_config_inner<'a>(bytes: &[u8], branch: Option<&str>) -> RepoConfig<'a> using alloc: Alloc<'a> {
     let mut cfg = RepoConfig::default_config();
 
     #[derive(Clone, Copy, PartialEq, Eq)]
@@ -299,18 +310,18 @@ pub fn parse_config<'a>(bytes: &[u8], branch: Option<&str>, alloc: Alloc<'a>) ->
                     && let Ok(s) = core::str::from_utf8(val)
                     && !s.is_empty()
                 {
-                    cfg.excludes_file = Some(String::from_str_in(s, alloc));
+                    cfg.excludes_file = Some(config_string(s));
                 }
             }
             Section::TargetBranch => {
                 if key.eq_ignore_ascii_case(b"remote") {
                     if let Ok(s) = core::str::from_utf8(val) {
-                        cfg.branch_remote = Some(String::from_str_in(s, alloc));
+                        cfg.branch_remote = Some(config_string(s));
                     }
                 } else if key.eq_ignore_ascii_case(b"merge")
                     && let Ok(s) = core::str::from_utf8(val)
                 {
-                    cfg.branch_merge = Some(String::from_str_in(s, alloc));
+                    cfg.branch_merge = Some(config_string(s));
                 }
             }
             Section::Other => {}

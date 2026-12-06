@@ -82,8 +82,10 @@ where
     let mut sym_name_buf: AString<'_> = String::new_in(heap.alloc());
     let mut item_paths: Map<ItemKey, Option<&str>, FixedState, Alloc<'_>> =
         Map::new(MapOpts { hasher: FixedState, alloc: heap.alloc(), capacity: Some(16) });
-    let mut lib_paths: Map<ItemKey, Option<&str>, FixedState, Alloc<'_>> =
-        Map::new(MapOpts { hasher: FixedState, alloc: heap.alloc(), capacity: Some(16) });
+    let alloc = heap.alloc();
+    let mut lib_paths = with alloc = alloc {
+        crate::guarded::guard(blaze_hash::cap::Map::with_capacity(16), alloc)
+    };
     for (offset, outcome) in slice.iter().enumerate() {
         let RowOutcome::UnbuiltStub(bytes) = outcome else {
             continue;
@@ -146,6 +148,863 @@ pub(super) fn entry_of_roots(roots: &Roots<'_>) -> Entry {
     }
 }
 
+struct ExportWalkHost<'h, 'a, 'f, 'n, 'uh, 'ut, 'c, 'i, 'l, D: blaze_core::Driver> {
+    start_row: usize,
+    root_count: usize,
+    used_parallel: bool,
+    snapshot: &'h crate::store::StoreSnapshot,
+    dep_bzir_pool: &'h DepBodyIrPool,
+    shared_front: &'h SharedLazyFrontHandle,
+    list: &'h blaze_world::crate_list::CrateList<'l>,
+    ids: &'h crate::run_ids::RunIds<'i>,
+    builder: &'h blaze_ladder::code_records::Builder,
+    walk: &'h mut Walk<'a>,
+    codes: &'h mut HomeCodeStore<'c, D>,
+    row_lir_keys: &'h mut crate::guarded::Scratch<'static, Option<[u8; 32]>>,
+    pending_typed_batches: &'h mut Vec<crate::engine_body_record::WorkerTypedBatch, SharedAlloc<'static>>,
+    pending_body_ir_puts: &'h mut Vec<DepBodyIrRecord, SharedAlloc<'static>>,
+    dep_typed_program: &'h mut crate::guarded::Scratch<'a, blaze_cas::Key>,
+    dep_typed_toolchain: &'h mut crate::guarded::Scratch<'a, blaze_cas::Key>,
+    maker: &'h mut SerialMaker<'n, crate::run_ids::Runnable, SharedTyping<crate::engine_body_record::StoreTyped<'n>>>,
+    unified: &'h mut ExportUnifiedState<'uh, 'ut, 'n>,
+    verified: &'h mut crate::test_cache::VerifiedCache,
+    edge_recorder: &'h mut WalkEdgeRecorder<'a>,
+    scratch: &'h mut Scratch<'a>,
+    made_buf: AVec<'static, u8>,
+    outcomes: &'h mut crate::guarded::Scratch<'a, RowOutcome>,
+    par_outcomes: crate::guarded::Scratch<'static, Option<RowOutcome>>,
+    pending_rows: crate::guarded::Scratch<'static, Option<blaze_ladder::body_ids::Pending>>,
+    row_has_verify: crate::guarded::Scratch<'static, bool>,
+    in_flight_verifies: usize,
+    verify_window_start: Option<bstd::clock::Instant>,
+    clock: &'h bstd::clock::Clock,
+    compiled: &'h mut usize,
+    cached: &'h mut usize,
+    unkeyed: &'h mut usize,
+    stubs: &'h mut usize,
+    verify_ns: &'h mut u64,
+    top_stats: Option<&'h mut CompileTopStats>,
+    lto_lir_capture: Option<(ExportLtoMachine, [u8; 32], EmitMode)>,
+    put_flusher: ExportPutFlusher,
+    store_failed: bool,
+    row_scratch: &'h mut Frame,
+    frame: &'f Frame,
+    heap: &'static blaze_own::Heap,
+}
+
+impl<D: blaze_core::Driver> ExportWalkHost<'_, '_, '_, '_, '_, '_, '_, '_, '_, D> {
+    fn record_staged_puts(&mut self, added: usize) -> Result<(), CliError> {
+        match self.put_flusher.record_and_maybe_flush(added, self.codes) {
+            Ok(_committed) => Ok(()),
+            Err(why) => {
+                self.store_failed = true;
+                Err(box_err(ExportCliError::KeepCode(why), self.heap))
+            }
+        }
+    }
+
+    fn flush_staged_puts(&mut self) -> Result<(), CliError> {
+        match self.put_flusher.flush(self.codes) {
+            Ok(_committed) => Ok(()),
+            Err(why) => {
+                self.store_failed = true;
+                Err(box_err(ExportCliError::KeepCode(why), self.heap))
+            }
+        }
+    }
+}
+
+impl<D: blaze_core::Driver> BatchWalkHost<crate::run_ids::Runnable, crate::engine_body_record::WorkerTypedBatch>
+    for ExportWalkHost<'_, '_, '_, '_, '_, '_, '_, '_, '_, D>
+{
+    type Error = CliError;
+
+    fn total_rows(&self) -> usize {
+        self.walk.len()
+    }
+
+    fn done_rows(&self) -> usize {
+        (*self.compiled)
+            .saturating_add(*self.cached)
+            .saturating_add(*self.unkeyed)
+            .saturating_add(*self.stubs)
+    }
+
+    fn run_serial_row(&mut self, row: usize) -> Result<(), CliError> {
+        let tabled = self.walk.tabled(row);
+        let symbol = self.walk.symbol(row);
+        let kind = self.walk.kind(row);
+        let proof = self.ids.runnable(tabled).map_err(|why| {
+            let krate = crate_of_item(self.list, tabled, self.heap.alloc());
+            box_err(
+                ExportCliError::NotChecked {
+                    krate,
+                    function: tabled,
+                    symbol: symbol.0,
+                    row,
+                    reached: self.walk.len(),
+                    compiled: *self.compiled,
+                    cached: *self.cached,
+                    why,
+                },
+                self.heap,
+            )
+        })?;
+        let enclosers = crate::test_drive::suite_cache::local_enclosers_of(self.walk, row, tabled);
+        let mut verify_maker = LazyVerifyMaker {
+            maker: self.maker,
+            shared: self.shared_front,
+            enclosers: &enclosers,
+            ids: self.ids,
+            verified: self.verified,
+            unified: Some(self.unified),
+            clock: self.clock,
+            prepared: false,
+            uncached_verifies: 0,
+            verify_ns: 0,
+            last_verified_closed: None,
+        };
+        let lir_only_instance =
+            kind == RowKind::Instance && matches!(self.lto_lir_capture, Some((_, _, EmitMode::LirOnly)));
+        let lir_key_ctx = lir_key_ctx_for(self.walk, row, self.ids, self.lto_lir_capture);
+        let step = step_row_serial_with_edges(
+            self.walk,
+            row,
+            self.ids,
+            self.codes,
+            lir_only_instance,
+            lir_key_ctx,
+            self.builder,
+            &mut verify_maker,
+            &proof,
+            &self.edge_recorder.prev,
+            MOST_WALKED,
+            self.scratch,
+            &mut self.made_buf,
+        );
+        *self.verify_ns = self.verify_ns.saturating_add(verify_maker.verify_ns);
+        let verified_closed = verify_maker.last_verified_closed;
+        drop(verify_maker);
+        match step {
+            Ok((Stepped::Found(key), was_edge_hit, resolved_lir_key, _)) => {
+                *self.cached += 1;
+                if let Some(lk) = resolved_lir_key {
+                    with alloc = self.heap.alloc() { set_row_lir_key(self.row_lir_keys, row, lk); }
+                }
+                let outcome = if was_edge_hit && lir_only_instance {
+                    RowOutcome::LirStubKeyed(key)
+                } else if was_edge_hit {
+                    RowOutcome::Keyed(key)
+                } else {
+                    found_outcome(self.codes, key)
+                };
+                self.edge_recorder.record_row(
+                    self.walk,
+                    row,
+                    key,
+                    was_edge_hit,
+                    verified_closed,
+                    self.ids,
+                    self.row_scratch,
+                    self.frame,
+                    self.heap,
+                )?;
+                with alloc = self.heap.alloc() { self.outcomes.push(outcome); }
+            }
+            Ok((Stepped::Made(key), _, resolved_lir_key, _)) => {
+                *self.compiled += 1;
+                if let Some(hit_key) = self.unified.take_hit_program_bzir() {
+                    with alloc = self.heap.alloc() { self.dep_typed_program.push(hit_key); }
+                }
+                if kind == RowKind::Instance
+                    && let Some((ir_key, class)) = self.ids.lookup().dep_body_ir_key(tabled)
+                {
+                    if snapshot_probe(self.snapshot, blaze_drive::Key(ir_key.0)).is_some() {
+                        if matches!(class, blaze_ladder::code_records::CodeClass::Program) {
+                            with alloc = self.heap.alloc() { self.dep_typed_program.push(ir_key); }
+                        }
+                    } else if self.dep_bzir_pool.try_claim(tabled)
+                        && let Some(bytes) = self.maker.encode_bzir01_in(tabled, self.heap.shared())
+                    {
+                        self.dep_bzir_pool.insert_bytes(tabled, bytes.as_slice());
+                        self.pending_body_ir_puts.push(DepBodyIrRecord {
+                            key: ir_key,
+                            class,
+                            bytes,
+                        });
+                    }
+                }
+                let made_bytes = self.made_buf.as_slice();
+                let is_stub = made_bytes.starts_with(LIR_STUB_MAGIC);
+                let is_closed = record_verified_made(
+                    self.verified,
+                    symbol,
+                    tabled,
+                    self.walk.name(row),
+                    made_bytes,
+                    key,
+                    self.ids,
+                    self.builder,
+                    self.row_scratch,
+                );
+                self.edge_recorder.record_row(
+                    self.walk,
+                    row,
+                    key,
+                    false,
+                    is_closed,
+                    self.ids,
+                    self.row_scratch,
+                    self.frame,
+                    self.heap,
+                )?;
+                if let Some(lk) = resolved_lir_key {
+                    with alloc = self.heap.alloc() { set_row_lir_key(self.row_lir_keys, row, lk); }
+                }
+                let staged_puts = if is_stub { 2usize } else { 1usize };
+                self.record_staged_puts(staged_puts)?;
+                if let Some(top) = self.top_stats.as_deref_mut()
+                    && let Some(sizes) = self.maker.take_last_make()
+                {
+                    top.record_sizes(&sizes);
+                }
+                if is_stub {
+                    with alloc = self.heap.alloc() { self.outcomes.push(RowOutcome::LirStubKeyed(key)); }
+                } else {
+                    with alloc = self.heap.alloc() { self.outcomes.push(RowOutcome::Keyed(key)); }
+                }
+            }
+            Ok((Stepped::Unkeyed(_), _, _, captured_lir)) => {
+                *self.unkeyed += 1;
+                if let Some(top) = self.top_stats.as_deref_mut()
+                    && let Some(sizes) = self.maker.take_last_make()
+                {
+                    top.record_sizes(&sizes);
+                }
+                let made_bytes = self.made_buf.as_slice();
+                let is_stub = made_bytes.starts_with(LIR_STUB_MAGIC);
+                if lir_only_instance && !is_stub {
+                    return Err(box_err(
+                        ExportCliError::Walk {
+                            symbol: symbol.0,
+                            shown: owned_fmt(
+                                format_args!("LIR-only export_walk produced non-BLZLRS01 entry for row {row} (Rule 3)"),
+                                self.frame,
+                                self.heap.alloc(),
+                            ),
+                        },
+                        self.heap,
+                    ));
+                }
+                let mut copied: Vec<u8, SharedAlloc<'static>> = Vec::with_capacity_in(made_bytes.len(), self.heap.shared());
+                copied.extend_from_slice(made_bytes);
+                if is_stub {
+                    if lir_only_instance && captured_lir.is_none() {
+                        return Err(box_err(
+                            ExportCliError::Walk {
+                                symbol: symbol.0,
+                                shown: owned_fmt(
+                                    format_args!("LIR-only export_walk produced unkeyed BLZLRS01 stub without BLZLIR02 payload for row {row} (Rule 3)"),
+                                    self.frame,
+                                    self.heap.alloc(),
+                                ),
+                            },
+                            self.heap,
+                        ));
+                    }
+                    with alloc = self.heap.alloc() { self.outcomes.push(RowOutcome::LirStub { stub: copied, lir: captured_lir }); }
+                } else {
+                    with alloc = self.heap.alloc() { self.outcomes.push(RowOutcome::Unkeyed(copied)); }
+                }
+            }
+            Err(why) if row >= self.root_count && kind == RowKind::Instance && why.scope() == blaze_ladder::scope::Scope::One => {
+                let stub_bytes = make_unbuilt_stub_record(
+                    self.builder.isa.arch,
+                    symbol,
+                    format_args!("blaze build: called unbuilt function: {why}"),
+                    self.row_scratch,
+                    self.heap,
+                )
+                .map_err(|e| box_err(e, self.heap))?;
+                *self.stubs += 1;
+                with alloc = self.heap.alloc() { self.outcomes.push(RowOutcome::UnbuiltStub(stub_bytes)); }
+            }
+            Err(why) => {
+                if matches!(why, blaze_ladder::body_ids::WalkError::Store(_)) {
+                    self.store_failed = true;
+                }
+                return Err(box_err(
+                    ExportCliError::Walk {
+                        symbol: symbol.0,
+                        shown: owned_fmt(format_args!("{why}"), self.frame, self.heap.alloc()),
+                    },
+                    self.heap,
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    fn begin_row(&mut self, row: usize) -> Result<BatchWalkBegin<crate::run_ids::Runnable>, CliError> {
+        self.used_parallel = true;
+        let need_len = self.walk.len().saturating_sub(self.start_row);
+        while self.par_outcomes.len() < need_len {
+            with alloc = self.heap.alloc() { self.par_outcomes.push(None); }
+        }
+        while self.pending_rows.len() < need_len {
+            with alloc = self.heap.alloc() { self.pending_rows.push(None); }
+        }
+        while self.row_has_verify.len() < need_len {
+            with alloc = self.heap.alloc() { self.row_has_verify.push(false); }
+        }
+        let rel = row.saturating_sub(self.start_row);
+        let tabled = self.walk.tabled(row);
+        let symbol = self.walk.symbol(row);
+        let kind = self.walk.kind(row);
+        let proof = self.ids.runnable(tabled).map_err(|why| {
+            let krate = crate_of_item(self.list, tabled, self.heap.alloc());
+            box_err(
+                ExportCliError::NotChecked {
+                    krate,
+                    function: tabled,
+                    symbol: symbol.0,
+                    row,
+                    reached: self.walk.len(),
+                    compiled: *self.compiled,
+                    cached: *self.cached,
+                    why,
+                },
+                self.heap,
+            )
+        })?;
+        let enclosers = crate::test_drive::suite_cache::local_enclosers_of(self.walk, row, tabled);
+        let mut verify_maker = DeferredVerifyMaker {
+            verified: self.verified,
+            shared: self.heap.shared(),
+            deferred: None,
+        };
+        let lir_only_instance =
+            kind == RowKind::Instance && matches!(self.lto_lir_capture, Some((_, _, EmitMode::LirOnly)));
+        let lir_key_ctx = lir_key_ctx_for(self.walk, row, self.ids, self.lto_lir_capture);
+        let hits_before = self.walk.edge_cache_hits();
+        let mut store = LirOnlyCodeStore::new(self.codes, lir_only_instance, lir_key_ctx);
+        let begun = self
+            .walk
+            .begin_from_cached_edges(
+                row,
+                self.ids,
+                &mut store,
+                self.builder,
+                &self.builder.producer,
+                &mut verify_maker,
+                &body_ids::EntryForm,
+                &self.edge_recorder.prev,
+                MOST_WALKED,
+                self.scratch,
+            )
+            .map(|b| match b {
+                blaze_ladder::body_ids::Begun::Stepped(one) => Ok(one.stepped),
+                blaze_ladder::body_ids::Begun::Make(pend) => Err(pend),
+            });
+        let resolved_lir_key = store.resolved_lir_key();
+        drop(store);
+        if let Some(lk) = resolved_lir_key {
+            with alloc = self.heap.alloc() { set_row_lir_key(self.row_lir_keys, row, lk); }
+        }
+        match begun {
+            Ok(Ok(stepped)) => {
+                let was_edge_hit = self.walk.edge_cache_hits() > hits_before;
+                match stepped {
+                    Stepped::Found(key) => {
+                        *self.cached += 1;
+                        let outcome = if was_edge_hit && lir_only_instance {
+                            RowOutcome::LirStubKeyed(key)
+                        } else if was_edge_hit {
+                            RowOutcome::Keyed(key)
+                        } else {
+                            found_outcome(self.codes, key)
+                        };
+                        self.edge_recorder.record_row(
+                            self.walk,
+                            row,
+                            key,
+                            was_edge_hit,
+                            None,
+                            self.ids,
+                            self.row_scratch,
+                            self.frame,
+                            self.heap,
+                        )?;
+                        if let Some(slot) = self.par_outcomes.get_mut(rel) {
+                            *slot = Some(outcome);
+                        }
+                    }
+                    Stepped::Made(key) => {
+                        *self.compiled += 1;
+                        let made_bytes = self.scratch.made();
+                        let is_stub = made_bytes.starts_with(LIR_STUB_MAGIC);
+                        let is_closed = record_verified_made(
+                            self.verified,
+                            symbol,
+                            tabled,
+                            self.walk.name(row),
+                            made_bytes,
+                            key,
+                            self.ids,
+                            self.builder,
+                            self.row_scratch,
+                        );
+                        self.edge_recorder.record_row(
+                            self.walk,
+                            row,
+                            key,
+                            false,
+                            is_closed,
+                            self.ids,
+                            self.row_scratch,
+                            self.frame,
+                            self.heap,
+                        )?;
+                        let outcome = if is_stub {
+                            RowOutcome::LirStubKeyed(key)
+                        } else {
+                            RowOutcome::Keyed(key)
+                        };
+                        if let Some(slot) = self.par_outcomes.get_mut(rel) {
+                            *slot = Some(outcome);
+                        }
+                        self.record_staged_puts(1)?;
+                    }
+                    Stepped::Unkeyed(_) => {
+                        *self.unkeyed += 1;
+                        let made_bytes = self.scratch.made();
+                        let is_stub = made_bytes.starts_with(LIR_STUB_MAGIC);
+                        let mut copied: Vec<u8, SharedAlloc<'static>> = Vec::with_capacity_in(made_bytes.len(), self.heap.shared());
+                        copied.extend_from_slice(made_bytes);
+                        let outcome = if is_stub {
+                            RowOutcome::LirStub { stub: copied, lir: None }
+                        } else {
+                            RowOutcome::Unkeyed(copied)
+                        };
+                        if let Some(slot) = self.par_outcomes.get_mut(rel) {
+                            *slot = Some(outcome);
+                        }
+                    }
+                }
+                Ok(BatchWalkBegin::Done)
+            }
+            Ok(Err(pend)) => {
+                let verify_candidate = verify_maker.deferred.take();
+                if verify_candidate.is_some() {
+                    if let Some(flag) = self.row_has_verify.get_mut(rel) {
+                        *flag = true;
+                    }
+                    if self.in_flight_verifies == 0 {
+                        self.verify_window_start = Some(self.clock.now());
+                    }
+                    self.in_flight_verifies = self.in_flight_verifies.saturating_add(1);
+                }
+                let name_slice = self.walk.name(row);
+                let mut name = Vec::with_capacity_in(name_slice.len(), self.heap.shared());
+                name.extend_from_slice(name_slice);
+                let lir_key_spec = self.lto_lir_capture.and_then(|(machine, producer_digest, _)| {
+                    let body = self.ids.body_check(tabled)?;
+                    if body.reads.is_empty() {
+                        return None;
+                    }
+                    let mut reads = Vec::with_capacity_in(body.reads.len(), self.heap.shared());
+                    reads.extend_from_slice(body.reads);
+                    Some(LirKeySpec {
+                        producer_digest,
+                        machine,
+                        symbol: symbol.0,
+                        body_key: body.key.0,
+                        reads,
+                    })
+                });
+                let job = CompileRequest {
+                    row,
+                    symbol: symbol.0,
+                    order: pend.order(),
+                    proof,
+                    name,
+                    enclosers,
+                    lir_key_spec,
+                    verify_candidate,
+                };
+                if let Some(slot) = self.pending_rows.get_mut(rel) {
+                    *slot = Some(pend);
+                }
+                Ok(BatchWalkBegin::Dispatch(job))
+            }
+            Err(why) if row >= self.root_count && kind == RowKind::Instance && why.scope() == blaze_ladder::scope::Scope::One => {
+                let stub_bytes = make_unbuilt_stub_record(
+                    self.builder.isa.arch,
+                    symbol,
+                    format_args!("blaze build: called unbuilt function: {why}"),
+                    self.row_scratch,
+                    self.heap,
+                )
+                .map_err(|e| box_err(e, self.heap))?;
+                *self.stubs += 1;
+                if let Some(slot) = self.par_outcomes.get_mut(rel) {
+                    *slot = Some(RowOutcome::UnbuiltStub(stub_bytes));
+                }
+                Ok(BatchWalkBegin::Done)
+            }
+            Err(why) => {
+                if matches!(why, blaze_ladder::body_ids::WalkError::Store(_)) {
+                    self.store_failed = true;
+                }
+                Err(box_err(
+                    ExportCliError::Walk {
+                        symbol: symbol.0,
+                        shown: owned_fmt(format_args!("{why}"), self.frame, self.heap.alloc()),
+                    },
+                    self.heap,
+                ))
+            }
+        }
+    }
+
+    fn finish_row(
+        &mut self,
+        done: CompileOutcome<crate::engine_body_record::WorkerTypedBatch>,
+    ) -> Result<(), CliError> {
+        // Buffer worker dep/toolchain `Typed` and `BZIR01` batches for a single deduplicated
+        // post-walk flush so the walk coordinator performs zero synchronous CAS writes.
+        if let Some(batch) = done.pending {
+            self.pending_typed_batches.push(batch);
+        }
+        if let Some(ir_put) = done.dep_body_ir {
+            self.pending_body_ir_puts.push(ir_put);
+        }
+        if let (Some(top), Some(sizes)) = (self.top_stats.as_deref_mut(), done.sizes.as_ref()) {
+            top.record_sizes(sizes);
+        }
+        let row = done.row;
+        let rel = row.saturating_sub(self.start_row);
+        let had_verify = self.row_has_verify.get_mut(rel).is_some_and(|flag| core::mem::replace(flag, false));
+        let pend = self.pending_rows.get_mut(rel).and_then(Option::take).ok_or_else(|| {
+            box_err(
+                ExportCliError::Walk {
+                    symbol: self.walk.symbol(row).0,
+                    shown: owned_fmt(
+                        format_args!("duplicate or unknown worker completion for row {row}"),
+                        self.frame,
+                        self.heap.alloc(),
+                    ),
+                },
+                self.heap,
+            )
+        })?;
+        let symbol = self.walk.symbol(row);
+        let kind = self.walk.kind(row);
+        match done.result {
+            Ok(CompileSuccess::VerifiedHit { key, under }) => {
+                let entry_bytes = match blaze_ladder::code_records::CodeStore::get(self.codes, under) {
+                    Ok(Some(bytes)) => bytes,
+                    Ok(None) => return Err(box_err(ExportCliError::MissingEntry { symbol: symbol.0 }, self.heap)),
+                    Err(why) => {
+                        self.store_failed = true;
+                        return Err(box_err(
+                            ExportCliError::Store {
+                                symbol: symbol.0,
+                                shown: owned_fmt(format_args!("{why}"), self.frame, self.heap.alloc()),
+                            },
+                            self.heap,
+                        ));
+                    }
+                };
+                let is_stub = entry_bytes.starts_with(LIR_STUB_MAGIC);
+                let is_closed = record_verified_any(
+                    self.verified,
+                    key,
+                    under,
+                    self.walk.tabled(row),
+                    self.walk.name(row),
+                    entry_bytes,
+                    self.ids,
+                );
+                let mut noop_store = VerifiedHitNoopStore;
+                let finished = self
+                    .walk
+                    .finish::<RunError>(
+                        pend,
+                        entry_bytes,
+                        self.ids,
+                        &mut noop_store,
+                        &body_ids::EntryForm,
+                        MOST_WALKED,
+                        self.scratch,
+                    )
+                    .map_err(|why| {
+                        box_err(
+                            ExportCliError::Walk {
+                                symbol: symbol.0,
+                                shown: owned_fmt(format_args!("{why}"), self.frame, self.heap.alloc()),
+                            },
+                            self.heap,
+                        )
+                    })?;
+                let found_key = match finished.stepped.key() {
+                    Some(content) if content == under => under,
+                    other => {
+                        return Err(box_err(
+                            ExportCliError::Walk {
+                                symbol: symbol.0,
+                                shown: owned_fmt(
+                                    format_args!("verified hit content key mismatch: expected {:?}, got {other:?}", under),
+                                    self.frame,
+                                    self.heap.alloc(),
+                                ),
+                            },
+                            self.heap,
+                        ));
+                    }
+                };
+                *self.cached += 1;
+                self.edge_recorder.record_row(
+                    self.walk,
+                    row,
+                    found_key,
+                    false,
+                    Some(is_closed),
+                    self.ids,
+                    self.row_scratch,
+                    self.frame,
+                    self.heap,
+                )?;
+                if let Some(slot) = self.par_outcomes.get_mut(rel) {
+                    *slot = Some(if is_stub {
+                        RowOutcome::LirStubKeyed(found_key)
+                    } else {
+                        RowOutcome::Keyed(found_key)
+                    });
+                }
+            }
+            Ok(CompileSuccess::Made(entry_bytes)) => {
+                let is_stub = entry_bytes.as_slice().starts_with(LIR_STUB_MAGIC);
+                let instance_key = pend.key();
+                let lir_only_instance =
+                    kind == RowKind::Instance && matches!(self.lto_lir_capture, Some((_, _, EmitMode::LirOnly)));
+                if lir_only_instance && (!is_stub || done.lir_bytes.is_none()) {
+                    let _ = self.walk.abandon::<RunError>(pend);
+                    return Err(box_err(
+                        ExportCliError::Walk {
+                            symbol: symbol.0,
+                            shown: owned_fmt(
+                                format_args!(
+                                    "LIR-only export_walk worker returned missing stub/BLZLIR02 for row {row} (is_stub={is_stub}, has_lir={}, Rule 3)",
+                                    done.lir_bytes.is_some()
+                                ),
+                                self.frame,
+                                self.heap.alloc(),
+                            ),
+                        },
+                        self.heap,
+                    ));
+                }
+                let lir_key_ctx = lir_key_ctx_for(self.walk, row, self.ids, self.lto_lir_capture);
+                let (finish_res, resolved_lir_key) = {
+                    let mut store = LirOnlyCodeStore::new(self.codes, lir_only_instance, lir_key_ctx);
+                    if let Some(lir_slice) = done.lir_bytes.as_deref() {
+                        store.stage_lir(done.built_lir_key, lir_slice);
+                    }
+                    let res = self.walk.finish::<RunError>(
+                        pend,
+                        entry_bytes.as_slice(),
+                        self.ids,
+                        &mut store,
+                        &body_ids::EntryForm,
+                        MOST_WALKED,
+                        self.scratch,
+                    );
+                    (res, store.resolved_lir_key())
+                };
+                let stepped = match finish_res {
+                    Ok(one) => one.stepped,
+                    Err(why) => {
+                        if matches!(why, blaze_ladder::body_ids::WalkError::Store(_)) {
+                            self.store_failed = true;
+                        }
+                        return Err(box_err(
+                            ExportCliError::Walk {
+                                symbol: symbol.0,
+                                shown: owned_fmt(format_args!("{why}"), self.frame, self.heap.alloc()),
+                            },
+                            self.heap,
+                        ));
+                    }
+                };
+                let outcome = match stepped {
+                    Stepped::Found(key) => {
+                        *self.cached += 1;
+                        if let Some(lk) = resolved_lir_key {
+                            with alloc = self.heap.alloc() { set_row_lir_key(self.row_lir_keys, row, lk); }
+                        }
+                        self.edge_recorder.record_row(
+                            self.walk,
+                            row,
+                            key,
+                            false,
+                            None,
+                            self.ids,
+                            self.row_scratch,
+                            self.frame,
+                            self.heap,
+                        )?;
+                        found_outcome(self.codes, key)
+                    }
+                    Stepped::Made(key) => {
+                        *self.compiled += 1;
+                        let is_closed = if let Some(ik) = instance_key {
+                            Some(record_verified_any(
+                                self.verified,
+                                ik,
+                                key,
+                                self.walk.tabled(row),
+                                self.walk.name(row),
+                                entry_bytes.as_slice(),
+                                self.ids,
+                            ))
+                        } else {
+                            record_verified_made(
+                                self.verified,
+                                symbol,
+                                self.walk.tabled(row),
+                                self.walk.name(row),
+                                entry_bytes.as_slice(),
+                                key,
+                                self.ids,
+                                self.builder,
+                                self.row_scratch,
+                            )
+                        };
+                        self.edge_recorder.record_row(
+                            self.walk,
+                            row,
+                            key,
+                            false,
+                            is_closed,
+                            self.ids,
+                            self.row_scratch,
+                            self.frame,
+                            self.heap,
+                        )?;
+                        if let Some(lk) = resolved_lir_key {
+                            with alloc = self.heap.alloc() { set_row_lir_key(self.row_lir_keys, row, lk); }
+                        }
+                        let staged_puts = if is_stub { 2usize } else { 1usize };
+                        self.record_staged_puts(staged_puts)?;
+                        if is_stub {
+                            RowOutcome::LirStubKeyed(key)
+                        } else {
+                            RowOutcome::Keyed(key)
+                        }
+                    }
+                    Stepped::Unkeyed(_) => {
+                        *self.unkeyed += 1;
+                        let mut copied: Vec<u8, SharedAlloc<'static>> = Vec::with_capacity_in(entry_bytes.len(), self.heap.shared());
+                        copied.extend_from_slice(entry_bytes.as_slice());
+                        if is_stub {
+                            RowOutcome::LirStub { stub: copied, lir: done.lir_bytes }
+                        } else {
+                            RowOutcome::Unkeyed(copied)
+                        }
+                    }
+                };
+                if let Some(slot) = self.par_outcomes.get_mut(rel) {
+                    *slot = Some(outcome);
+                }
+            }
+            Err(CompileError::Refused(refusal))
+                if row >= self.root_count && kind == RowKind::Instance =>
+            {
+                let _ = self.walk.abandon::<RunError>(pend);
+                let stub_bytes = make_unbuilt_stub_record(
+                    self.builder.isa.arch,
+                    symbol,
+                    format_args!("blaze build: called unbuilt function: {}", refusal.walk.as_str()),
+                    self.row_scratch,
+                    self.heap,
+                )
+                .map_err(|e| box_err(e, self.heap))?;
+                *self.stubs += 1;
+                if let Some(slot) = self.par_outcomes.get_mut(rel) {
+                    *slot = Some(RowOutcome::UnbuiltStub(stub_bytes));
+                }
+            }
+            Err(CompileError::Refused(refusal)) => {
+                let _ = self.walk.abandon::<RunError>(pend);
+                return Err(box_err(
+                    ExportCliError::Walk {
+                        symbol: symbol.0,
+                        shown: owned_fmt(format_args!("{}", refusal.walk.as_str()), self.frame, self.heap.alloc()),
+                    },
+                    self.heap,
+                ));
+            }
+            Err(CompileError::Fatal(why_str)) => {
+                let _ = self.walk.abandon::<RunError>(pend);
+                return Err(box_err(
+                    ExportCliError::Walk {
+                        symbol: symbol.0,
+                        shown: owned_fmt(format_args!("{}", why_str.as_str()), self.frame, self.heap.alloc()),
+                    },
+                    self.heap,
+                ));
+            }
+        }
+        if had_verify {
+            self.in_flight_verifies = self.in_flight_verifies.saturating_sub(1);
+            if self.in_flight_verifies == 0
+                && let Some(started) = self.verify_window_start.take()
+            {
+                let elapsed = self
+                    .clock
+                    .now()
+                    .since(started)
+                    .map_or(0, |d| u64::try_from(d.as_nanos()).unwrap_or(u64::MAX));
+                *self.verify_ns = self.verify_ns.saturating_add(elapsed);
+            }
+        }
+        Ok(())
+    }
+
+    fn format_row_label(&self, row: usize, out: &mut crate::engine_status::Label) {
+        if row < self.walk.len() {
+            format_item_short_label(
+                self.maker.records(),
+                self.walk.tabled(row),
+                48,
+                out,
+            );
+        }
+    }
+
+    fn infra_error(&self, msg: fmt::Arguments<'_>) -> CliError {
+        box_err(
+            ExportCliError::Walk {
+                symbol: [0; 32],
+                shown: owned_fmt(msg, self.frame, self.heap.alloc()),
+            },
+            self.heap,
+        )
+    }
+
+    fn cancelled(&self, by: bstd::procs::By) -> CliError {
+        box_err(ExportCliError::Interrupted(by), self.heap)
+    }
+}
+
+struct RefProcs<'r, 'p>(&'r dyn crate::job_texts::ProcsByNeed<'p>);
+impl<'r, 'p: 'r> crate::job_texts::ProcsByNeed<'r> for RefProcs<'r, 'p> {
+    fn procs(&self) -> crate::job_texts::MadeProcs<'r> {
+        self.0.procs()
+    }
+}
+
 /// Finishes walking the remaining rows of `walk` (`*next_row..`) using `worker_count` parallel
 /// codegen workers on `cx.scope()`, delegating scheduling, epoch budgets, panic isolation,
 /// proc-macro runner relay, and live per-item progress to [`CodePool::run_walk`] (Rule 30).
@@ -171,17 +1030,17 @@ pub(super) fn walk_remaining_parallel<'a, 'f, 'p, 'n, 'uh, 'ut, D: blaze_core::D
     next_row: &mut usize,
     _lent: &blaze_cas::plain::Lent<D, crate::store::plain_place::StoreAlloc>,
     codes: &mut HomeCodeStore<'_, D>,
-    row_lir_keys: &mut Vec<Option<[u8; 32]>, SharedAlloc<'static>>,
+    row_lir_keys: &mut crate::guarded::Scratch<'static, Option<[u8; 32]>>,
     pending_typed_batches: &mut Vec<crate::engine_body_record::WorkerTypedBatch, SharedAlloc<'static>>,
     pending_body_ir_puts: &mut Vec<DepBodyIrRecord, SharedAlloc<'static>>,
-    dep_typed_program: &mut AVec<'a, blaze_cas::Key>,
-    dep_typed_toolchain: &mut AVec<'a, blaze_cas::Key>,
+    dep_typed_program: &mut crate::guarded::Scratch<'a, blaze_cas::Key>,
+    dep_typed_toolchain: &mut crate::guarded::Scratch<'a, blaze_cas::Key>,
     maker: &mut SerialMaker<'n, crate::run_ids::Runnable, SharedTyping<crate::engine_body_record::StoreTyped<'n>>>,
     unified: &mut ExportUnifiedState<'uh, 'ut, 'n>,
     verified: &mut crate::test_cache::VerifiedCache,
     edge_recorder: &mut WalkEdgeRecorder<'a>,
     scratch: &mut Scratch<'a>,
-    outcomes: &mut AVec<'a, RowOutcome>,
+    outcomes: &mut crate::guarded::Scratch<'a, RowOutcome>,
     compiled: &mut usize,
     cached: &mut usize,
     unkeyed: &mut usize,
@@ -213,856 +1072,6 @@ pub(super) fn walk_remaining_parallel<'a, 'f, 'p, 'n, 'uh, 'ut, D: blaze_core::D
         heap,
     );
 
-    struct ExportWalkHost<'h, 'a, 'f, 'n, 'uh, 'ut, 'c, 'i, 'l, D: blaze_core::Driver> {
-        start_row: usize,
-        root_count: usize,
-        used_parallel: bool,
-        snapshot: &'h crate::store::StoreSnapshot,
-        dep_bzir_pool: &'h DepBodyIrPool,
-        shared_front: &'h SharedLazyFrontHandle,
-        list: &'h blaze_world::crate_list::CrateList<'l>,
-        ids: &'h crate::run_ids::RunIds<'i>,
-        builder: &'h blaze_ladder::code_records::Builder,
-        walk: &'h mut Walk<'a>,
-        codes: &'h mut HomeCodeStore<'c, D>,
-        row_lir_keys: &'h mut Vec<Option<[u8; 32]>, SharedAlloc<'static>>,
-        pending_typed_batches: &'h mut Vec<crate::engine_body_record::WorkerTypedBatch, SharedAlloc<'static>>,
-        pending_body_ir_puts: &'h mut Vec<DepBodyIrRecord, SharedAlloc<'static>>,
-        dep_typed_program: &'h mut AVec<'a, blaze_cas::Key>,
-        dep_typed_toolchain: &'h mut AVec<'a, blaze_cas::Key>,
-        maker: &'h mut SerialMaker<'n, crate::run_ids::Runnable, SharedTyping<crate::engine_body_record::StoreTyped<'n>>>,
-        unified: &'h mut ExportUnifiedState<'uh, 'ut, 'n>,
-        verified: &'h mut crate::test_cache::VerifiedCache,
-        edge_recorder: &'h mut WalkEdgeRecorder<'a>,
-        scratch: &'h mut Scratch<'a>,
-        made_buf: AVec<'static, u8>,
-        outcomes: &'h mut AVec<'a, RowOutcome>,
-        par_outcomes: AVec<'static, Option<RowOutcome>>,
-        pending_rows: AVec<'static, Option<blaze_ladder::body_ids::Pending>>,
-        row_has_verify: AVec<'static, bool>,
-        in_flight_verifies: usize,
-        verify_window_start: Option<bstd::clock::Instant>,
-        clock: &'h bstd::clock::Clock,
-        compiled: &'h mut usize,
-        cached: &'h mut usize,
-        unkeyed: &'h mut usize,
-        stubs: &'h mut usize,
-        verify_ns: &'h mut u64,
-        top_stats: Option<&'h mut CompileTopStats>,
-        lto_lir_capture: Option<(ExportLtoMachine, [u8; 32], EmitMode)>,
-        put_flusher: ExportPutFlusher,
-        store_failed: bool,
-        row_scratch: &'h mut Frame,
-        frame: &'f Frame,
-        heap: &'static blaze_own::Heap,
-    }
-
-    impl<D: blaze_core::Driver> ExportWalkHost<'_, '_, '_, '_, '_, '_, '_, '_, '_, D> {
-        fn record_staged_puts(&mut self, added: usize) -> Result<(), CliError> {
-            match self.put_flusher.record_and_maybe_flush(added, self.codes) {
-                Ok(_committed) => Ok(()),
-                Err(why) => {
-                    self.store_failed = true;
-                    Err(box_err(ExportCliError::KeepCode(why), self.heap))
-                }
-            }
-        }
-
-        fn flush_staged_puts(&mut self) -> Result<(), CliError> {
-            match self.put_flusher.flush(self.codes) {
-                Ok(_committed) => Ok(()),
-                Err(why) => {
-                    self.store_failed = true;
-                    Err(box_err(ExportCliError::KeepCode(why), self.heap))
-                }
-            }
-        }
-    }
-
-    impl<D: blaze_core::Driver> BatchWalkHost<crate::run_ids::Runnable, crate::engine_body_record::WorkerTypedBatch>
-        for ExportWalkHost<'_, '_, '_, '_, '_, '_, '_, '_, '_, D>
-    {
-        type Error = CliError;
-
-        fn total_rows(&self) -> usize {
-            self.walk.len()
-        }
-
-        fn done_rows(&self) -> usize {
-            (*self.compiled)
-                .saturating_add(*self.cached)
-                .saturating_add(*self.unkeyed)
-                .saturating_add(*self.stubs)
-        }
-
-        fn run_serial_row(&mut self, row: usize) -> Result<(), CliError> {
-            let tabled = self.walk.tabled(row);
-            let symbol = self.walk.symbol(row);
-            let kind = self.walk.kind(row);
-            let proof = self.ids.runnable(tabled).map_err(|why| {
-                let krate = crate_of_item(self.list, tabled, self.heap.alloc());
-                box_err(
-                    ExportCliError::NotChecked {
-                        krate,
-                        function: tabled,
-                        symbol: symbol.0,
-                        row,
-                        reached: self.walk.len(),
-                        compiled: *self.compiled,
-                        cached: *self.cached,
-                        why,
-                    },
-                    self.heap,
-                )
-            })?;
-            let enclosers = crate::test_drive::suite_cache::local_enclosers_of(self.walk, row, tabled);
-            let mut verify_maker = LazyVerifyMaker {
-                maker: self.maker,
-                shared: self.shared_front,
-                enclosers: &enclosers,
-                ids: self.ids,
-                verified: self.verified,
-                unified: Some(self.unified),
-                clock: self.clock,
-                prepared: false,
-                uncached_verifies: 0,
-                verify_ns: 0,
-                last_verified_closed: None,
-            };
-            let lir_only_instance =
-                kind == RowKind::Instance && matches!(self.lto_lir_capture, Some((_, _, EmitMode::LirOnly)));
-            let lir_key_ctx = lir_key_ctx_for(self.walk, row, self.ids, self.lto_lir_capture);
-            let step = step_row_serial_with_edges(
-                self.walk,
-                row,
-                self.ids,
-                self.codes,
-                lir_only_instance,
-                lir_key_ctx,
-                self.builder,
-                &mut verify_maker,
-                &proof,
-                &self.edge_recorder.prev,
-                MOST_WALKED,
-                self.scratch,
-                &mut self.made_buf,
-            );
-            *self.verify_ns = self.verify_ns.saturating_add(verify_maker.verify_ns);
-            let verified_closed = verify_maker.last_verified_closed;
-            drop(verify_maker);
-            match step {
-                Ok((Stepped::Found(key), was_edge_hit, resolved_lir_key, _)) => {
-                    *self.cached += 1;
-                    if let Some(lk) = resolved_lir_key {
-                        set_row_lir_key(self.row_lir_keys, row, lk);
-                    }
-                    let outcome = if was_edge_hit && lir_only_instance {
-                        RowOutcome::LirStubKeyed(key)
-                    } else if was_edge_hit {
-                        RowOutcome::Keyed(key)
-                    } else {
-                        found_outcome(self.codes, key)
-                    };
-                    self.edge_recorder.record_row(
-                        self.walk,
-                        row,
-                        key,
-                        was_edge_hit,
-                        verified_closed,
-                        self.ids,
-                        self.row_scratch,
-                        self.frame,
-                        self.heap,
-                    )?;
-                    self.outcomes.push(outcome);
-                }
-                Ok((Stepped::Made(key), _, resolved_lir_key, _)) => {
-                    *self.compiled += 1;
-                    if let Some(hit_key) = self.unified.take_hit_program_bzir() {
-                        self.dep_typed_program.push(hit_key);
-                    }
-                    if kind == RowKind::Instance
-                        && let Some((ir_key, class)) = self.ids.lookup().dep_body_ir_key(tabled)
-                    {
-                        if snapshot_probe(self.snapshot, blaze_drive::Key(ir_key.0)).is_some() {
-                            if matches!(class, blaze_ladder::code_records::CodeClass::Program) {
-                                self.dep_typed_program.push(ir_key);
-                            }
-                        } else if self.dep_bzir_pool.try_claim(tabled)
-                            && let Some(bytes) = self.maker.encode_bzir01_in(tabled, self.heap.shared())
-                        {
-                            self.dep_bzir_pool.insert_bytes(tabled, bytes.as_slice());
-                            self.pending_body_ir_puts.push(DepBodyIrRecord {
-                                key: ir_key,
-                                class,
-                                bytes,
-                            });
-                        }
-                    }
-                    let made_bytes = self.made_buf.as_slice();
-                    let is_stub = made_bytes.starts_with(LIR_STUB_MAGIC);
-                    let is_closed = record_verified_made(
-                        self.verified,
-                        symbol,
-                        tabled,
-                        self.walk.name(row),
-                        made_bytes,
-                        key,
-                        self.ids,
-                        self.builder,
-                        self.row_scratch,
-                    );
-                    self.edge_recorder.record_row(
-                        self.walk,
-                        row,
-                        key,
-                        false,
-                        is_closed,
-                        self.ids,
-                        self.row_scratch,
-                        self.frame,
-                        self.heap,
-                    )?;
-                    if let Some(lk) = resolved_lir_key {
-                        set_row_lir_key(self.row_lir_keys, row, lk);
-                    }
-                    let staged_puts = if is_stub { 2usize } else { 1usize };
-                    self.record_staged_puts(staged_puts)?;
-                    if let Some(top) = self.top_stats.as_deref_mut()
-                        && let Some(sizes) = self.maker.take_last_make()
-                    {
-                        top.record_sizes(&sizes);
-                    }
-                    if is_stub {
-                        self.outcomes.push(RowOutcome::LirStubKeyed(key));
-                    } else {
-                        self.outcomes.push(RowOutcome::Keyed(key));
-                    }
-                }
-                Ok((Stepped::Unkeyed(_), _, _, captured_lir)) => {
-                    *self.unkeyed += 1;
-                    if let Some(top) = self.top_stats.as_deref_mut()
-                        && let Some(sizes) = self.maker.take_last_make()
-                    {
-                        top.record_sizes(&sizes);
-                    }
-                    let made_bytes = self.made_buf.as_slice();
-                    let is_stub = made_bytes.starts_with(LIR_STUB_MAGIC);
-                    if lir_only_instance && !is_stub {
-                        return Err(box_err(
-                            ExportCliError::Walk {
-                                symbol: symbol.0,
-                                shown: owned_fmt(
-                                    format_args!("LIR-only export_walk produced non-BLZLRS01 entry for row {row} (Rule 3)"),
-                                    self.frame,
-                                    self.heap.alloc(),
-                                ),
-                            },
-                            self.heap,
-                        ));
-                    }
-                    let mut copied: Vec<u8, SharedAlloc<'static>> = Vec::with_capacity_in(made_bytes.len(), self.heap.shared());
-                    copied.extend_from_slice(made_bytes);
-                    if is_stub {
-                        if lir_only_instance && captured_lir.is_none() {
-                            return Err(box_err(
-                                ExportCliError::Walk {
-                                    symbol: symbol.0,
-                                    shown: owned_fmt(
-                                        format_args!("LIR-only export_walk produced unkeyed BLZLRS01 stub without BLZLIR02 payload for row {row} (Rule 3)"),
-                                        self.frame,
-                                        self.heap.alloc(),
-                                    ),
-                                },
-                                self.heap,
-                            ));
-                        }
-                        self.outcomes.push(RowOutcome::LirStub { stub: copied, lir: captured_lir });
-                    } else {
-                        self.outcomes.push(RowOutcome::Unkeyed(copied));
-                    }
-                }
-                Err(why) if row >= self.root_count && kind == RowKind::Instance && why.scope() == blaze_ladder::scope::Scope::One => {
-                    let stub_bytes = make_unbuilt_stub_record(
-                        self.builder.isa.arch,
-                        symbol,
-                        format_args!("blaze build: called unbuilt function: {why}"),
-                        self.row_scratch,
-                        self.heap,
-                    )
-                    .map_err(|e| box_err(e, self.heap))?;
-                    *self.stubs += 1;
-                    self.outcomes.push(RowOutcome::UnbuiltStub(stub_bytes));
-                }
-                Err(why) => {
-                    if matches!(why, blaze_ladder::body_ids::WalkError::Store(_)) {
-                        self.store_failed = true;
-                    }
-                    return Err(box_err(
-                        ExportCliError::Walk {
-                            symbol: symbol.0,
-                            shown: owned_fmt(format_args!("{why}"), self.frame, self.heap.alloc()),
-                        },
-                        self.heap,
-                    ));
-                }
-            }
-            Ok(())
-        }
-
-        fn begin_row(&mut self, row: usize) -> Result<BatchWalkBegin<crate::run_ids::Runnable>, CliError> {
-            self.used_parallel = true;
-            let need_len = self.walk.len().saturating_sub(self.start_row);
-            while self.par_outcomes.len() < need_len {
-                self.par_outcomes.push(None);
-            }
-            while self.pending_rows.len() < need_len {
-                self.pending_rows.push(None);
-            }
-            while self.row_has_verify.len() < need_len {
-                self.row_has_verify.push(false);
-            }
-            let rel = row.saturating_sub(self.start_row);
-            let tabled = self.walk.tabled(row);
-            let symbol = self.walk.symbol(row);
-            let kind = self.walk.kind(row);
-            let proof = self.ids.runnable(tabled).map_err(|why| {
-                let krate = crate_of_item(self.list, tabled, self.heap.alloc());
-                box_err(
-                    ExportCliError::NotChecked {
-                        krate,
-                        function: tabled,
-                        symbol: symbol.0,
-                        row,
-                        reached: self.walk.len(),
-                        compiled: *self.compiled,
-                        cached: *self.cached,
-                        why,
-                    },
-                    self.heap,
-                )
-            })?;
-            let enclosers = crate::test_drive::suite_cache::local_enclosers_of(self.walk, row, tabled);
-            let mut verify_maker = DeferredVerifyMaker {
-                verified: self.verified,
-                shared: self.heap.shared(),
-                deferred: None,
-            };
-            let lir_only_instance =
-                kind == RowKind::Instance && matches!(self.lto_lir_capture, Some((_, _, EmitMode::LirOnly)));
-            let lir_key_ctx = lir_key_ctx_for(self.walk, row, self.ids, self.lto_lir_capture);
-            let hits_before = self.walk.edge_cache_hits();
-            let mut store = LirOnlyCodeStore::new(self.codes, lir_only_instance, lir_key_ctx);
-            let begun = self
-                .walk
-                .begin_from_cached_edges(
-                    row,
-                    self.ids,
-                    &mut store,
-                    self.builder,
-                    &self.builder.producer,
-                    &mut verify_maker,
-                    &body_ids::EntryForm,
-                    &self.edge_recorder.prev,
-                    MOST_WALKED,
-                    self.scratch,
-                )
-                .map(|b| match b {
-                    blaze_ladder::body_ids::Begun::Stepped(one) => Ok(one.stepped),
-                    blaze_ladder::body_ids::Begun::Make(pend) => Err(pend),
-                });
-            let resolved_lir_key = store.resolved_lir_key();
-            drop(store);
-            if let Some(lk) = resolved_lir_key {
-                set_row_lir_key(self.row_lir_keys, row, lk);
-            }
-            match begun {
-                Ok(Ok(stepped)) => {
-                    let was_edge_hit = self.walk.edge_cache_hits() > hits_before;
-                    match stepped {
-                        Stepped::Found(key) => {
-                            *self.cached += 1;
-                            let outcome = if was_edge_hit && lir_only_instance {
-                                RowOutcome::LirStubKeyed(key)
-                            } else if was_edge_hit {
-                                RowOutcome::Keyed(key)
-                            } else {
-                                found_outcome(self.codes, key)
-                            };
-                            self.edge_recorder.record_row(
-                                self.walk,
-                                row,
-                                key,
-                                was_edge_hit,
-                                None,
-                                self.ids,
-                                self.row_scratch,
-                                self.frame,
-                                self.heap,
-                            )?;
-                            if let Some(slot) = self.par_outcomes.get_mut(rel) {
-                                *slot = Some(outcome);
-                            }
-                        }
-                        Stepped::Made(key) => {
-                            *self.compiled += 1;
-                            let made_bytes = self.scratch.made();
-                            let is_stub = made_bytes.starts_with(LIR_STUB_MAGIC);
-                            let is_closed = record_verified_made(
-                                self.verified,
-                                symbol,
-                                tabled,
-                                self.walk.name(row),
-                                made_bytes,
-                                key,
-                                self.ids,
-                                self.builder,
-                                self.row_scratch,
-                            );
-                            self.edge_recorder.record_row(
-                                self.walk,
-                                row,
-                                key,
-                                false,
-                                is_closed,
-                                self.ids,
-                                self.row_scratch,
-                                self.frame,
-                                self.heap,
-                            )?;
-                            let outcome = if is_stub {
-                                RowOutcome::LirStubKeyed(key)
-                            } else {
-                                RowOutcome::Keyed(key)
-                            };
-                            if let Some(slot) = self.par_outcomes.get_mut(rel) {
-                                *slot = Some(outcome);
-                            }
-                            self.record_staged_puts(1)?;
-                        }
-                        Stepped::Unkeyed(_) => {
-                            *self.unkeyed += 1;
-                            let made_bytes = self.scratch.made();
-                            let is_stub = made_bytes.starts_with(LIR_STUB_MAGIC);
-                            let mut copied: Vec<u8, SharedAlloc<'static>> = Vec::with_capacity_in(made_bytes.len(), self.heap.shared());
-                            copied.extend_from_slice(made_bytes);
-                            let outcome = if is_stub {
-                                RowOutcome::LirStub { stub: copied, lir: None }
-                            } else {
-                                RowOutcome::Unkeyed(copied)
-                            };
-                            if let Some(slot) = self.par_outcomes.get_mut(rel) {
-                                *slot = Some(outcome);
-                            }
-                        }
-                    }
-                    Ok(BatchWalkBegin::Done)
-                }
-                Ok(Err(pend)) => {
-                    let verify_candidate = verify_maker.deferred.take();
-                    if verify_candidate.is_some() {
-                        if let Some(flag) = self.row_has_verify.get_mut(rel) {
-                            *flag = true;
-                        }
-                        if self.in_flight_verifies == 0 {
-                            self.verify_window_start = Some(self.clock.now());
-                        }
-                        self.in_flight_verifies = self.in_flight_verifies.saturating_add(1);
-                    }
-                    let name_slice = self.walk.name(row);
-                    let mut name = Vec::with_capacity_in(name_slice.len(), self.heap.shared());
-                    name.extend_from_slice(name_slice);
-                    let lir_key_spec = self.lto_lir_capture.and_then(|(machine, producer_digest, _)| {
-                        let body = self.ids.body_check(tabled)?;
-                        if body.reads.is_empty() {
-                            return None;
-                        }
-                        let mut reads = Vec::with_capacity_in(body.reads.len(), self.heap.shared());
-                        reads.extend_from_slice(body.reads);
-                        Some(LirKeySpec {
-                            producer_digest,
-                            machine,
-                            symbol: symbol.0,
-                            body_key: body.key.0,
-                            reads,
-                        })
-                    });
-                    let job = CompileRequest {
-                        row,
-                        symbol: symbol.0,
-                        order: pend.order(),
-                        proof,
-                        name,
-                        enclosers,
-                        lir_key_spec,
-                        verify_candidate,
-                    };
-                    if let Some(slot) = self.pending_rows.get_mut(rel) {
-                        *slot = Some(pend);
-                    }
-                    Ok(BatchWalkBegin::Dispatch(job))
-                }
-                Err(why) if row >= self.root_count && kind == RowKind::Instance && why.scope() == blaze_ladder::scope::Scope::One => {
-                    let stub_bytes = make_unbuilt_stub_record(
-                        self.builder.isa.arch,
-                        symbol,
-                        format_args!("blaze build: called unbuilt function: {why}"),
-                        self.row_scratch,
-                        self.heap,
-                    )
-                    .map_err(|e| box_err(e, self.heap))?;
-                    *self.stubs += 1;
-                    if let Some(slot) = self.par_outcomes.get_mut(rel) {
-                        *slot = Some(RowOutcome::UnbuiltStub(stub_bytes));
-                    }
-                    Ok(BatchWalkBegin::Done)
-                }
-                Err(why) => {
-                    if matches!(why, blaze_ladder::body_ids::WalkError::Store(_)) {
-                        self.store_failed = true;
-                    }
-                    Err(box_err(
-                        ExportCliError::Walk {
-                            symbol: symbol.0,
-                            shown: owned_fmt(format_args!("{why}"), self.frame, self.heap.alloc()),
-                        },
-                        self.heap,
-                    ))
-                }
-            }
-        }
-
-        fn finish_row(
-            &mut self,
-            done: CompileOutcome<crate::engine_body_record::WorkerTypedBatch>,
-        ) -> Result<(), CliError> {
-            // Buffer worker dep/toolchain `Typed` and `BZIR01` batches for a single deduplicated
-            // post-walk flush so the walk coordinator performs zero synchronous CAS writes.
-            if let Some(batch) = done.pending {
-                self.pending_typed_batches.push(batch);
-            }
-            if let Some(ir_put) = done.dep_body_ir {
-                self.pending_body_ir_puts.push(ir_put);
-            }
-            if let (Some(top), Some(sizes)) = (self.top_stats.as_deref_mut(), done.sizes.as_ref()) {
-                top.record_sizes(sizes);
-            }
-            let row = done.row;
-            let rel = row.saturating_sub(self.start_row);
-            let had_verify = self.row_has_verify.get_mut(rel).is_some_and(|flag| core::mem::replace(flag, false));
-            let pend = self.pending_rows.get_mut(rel).and_then(Option::take).ok_or_else(|| {
-                box_err(
-                    ExportCliError::Walk {
-                        symbol: self.walk.symbol(row).0,
-                        shown: owned_fmt(
-                            format_args!("duplicate or unknown worker completion for row {row}"),
-                            self.frame,
-                            self.heap.alloc(),
-                        ),
-                    },
-                    self.heap,
-                )
-            })?;
-            let symbol = self.walk.symbol(row);
-            let kind = self.walk.kind(row);
-            match done.result {
-                Ok(CompileSuccess::VerifiedHit { key, under }) => {
-                    let entry_bytes = match blaze_ladder::code_records::CodeStore::get(self.codes, under) {
-                        Ok(Some(bytes)) => bytes,
-                        Ok(None) => return Err(box_err(ExportCliError::MissingEntry { symbol: symbol.0 }, self.heap)),
-                        Err(why) => {
-                            self.store_failed = true;
-                            return Err(box_err(
-                                ExportCliError::Store {
-                                    symbol: symbol.0,
-                                    shown: owned_fmt(format_args!("{why}"), self.frame, self.heap.alloc()),
-                                },
-                                self.heap,
-                            ));
-                        }
-                    };
-                    let is_stub = entry_bytes.starts_with(LIR_STUB_MAGIC);
-                    let is_closed = record_verified_any(
-                        self.verified,
-                        key,
-                        under,
-                        self.walk.tabled(row),
-                        self.walk.name(row),
-                        entry_bytes,
-                        self.ids,
-                    );
-                    let mut noop_store = VerifiedHitNoopStore;
-                    let finished = self
-                        .walk
-                        .finish::<RunError>(
-                            pend,
-                            entry_bytes,
-                            self.ids,
-                            &mut noop_store,
-                            &body_ids::EntryForm,
-                            MOST_WALKED,
-                            self.scratch,
-                        )
-                        .map_err(|why| {
-                            box_err(
-                                ExportCliError::Walk {
-                                    symbol: symbol.0,
-                                    shown: owned_fmt(format_args!("{why}"), self.frame, self.heap.alloc()),
-                                },
-                                self.heap,
-                            )
-                        })?;
-                    let found_key = match finished.stepped.key() {
-                        Some(content) if content == under => under,
-                        other => {
-                            return Err(box_err(
-                                ExportCliError::Walk {
-                                    symbol: symbol.0,
-                                    shown: owned_fmt(
-                                        format_args!("verified hit content key mismatch: expected {:?}, got {other:?}", under),
-                                        self.frame,
-                                        self.heap.alloc(),
-                                    ),
-                                },
-                                self.heap,
-                            ));
-                        }
-                    };
-                    *self.cached += 1;
-                    self.edge_recorder.record_row(
-                        self.walk,
-                        row,
-                        found_key,
-                        false,
-                        Some(is_closed),
-                        self.ids,
-                        self.row_scratch,
-                        self.frame,
-                        self.heap,
-                    )?;
-                    if let Some(slot) = self.par_outcomes.get_mut(rel) {
-                        *slot = Some(if is_stub {
-                            RowOutcome::LirStubKeyed(found_key)
-                        } else {
-                            RowOutcome::Keyed(found_key)
-                        });
-                    }
-                }
-                Ok(CompileSuccess::Made(entry_bytes)) => {
-                    let is_stub = entry_bytes.as_slice().starts_with(LIR_STUB_MAGIC);
-                    let instance_key = pend.key();
-                    let lir_only_instance =
-                        kind == RowKind::Instance && matches!(self.lto_lir_capture, Some((_, _, EmitMode::LirOnly)));
-                    if lir_only_instance && (!is_stub || done.lir_bytes.is_none()) {
-                        let _ = self.walk.abandon::<RunError>(pend);
-                        return Err(box_err(
-                            ExportCliError::Walk {
-                                symbol: symbol.0,
-                                shown: owned_fmt(
-                                    format_args!(
-                                        "LIR-only export_walk worker returned missing stub/BLZLIR02 for row {row} (is_stub={is_stub}, has_lir={}, Rule 3)",
-                                        done.lir_bytes.is_some()
-                                    ),
-                                    self.frame,
-                                    self.heap.alloc(),
-                                ),
-                            },
-                            self.heap,
-                        ));
-                    }
-                    let lir_key_ctx = lir_key_ctx_for(self.walk, row, self.ids, self.lto_lir_capture);
-                    let (finish_res, resolved_lir_key) = {
-                        let mut store = LirOnlyCodeStore::new(self.codes, lir_only_instance, lir_key_ctx);
-                        if let Some(lir_slice) = done.lir_bytes.as_deref() {
-                            store.stage_lir(done.built_lir_key, lir_slice);
-                        }
-                        let res = self.walk.finish::<RunError>(
-                            pend,
-                            entry_bytes.as_slice(),
-                            self.ids,
-                            &mut store,
-                            &body_ids::EntryForm,
-                            MOST_WALKED,
-                            self.scratch,
-                        );
-                        (res, store.resolved_lir_key())
-                    };
-                    let stepped = match finish_res {
-                        Ok(one) => one.stepped,
-                        Err(why) => {
-                            if matches!(why, blaze_ladder::body_ids::WalkError::Store(_)) {
-                                self.store_failed = true;
-                            }
-                            return Err(box_err(
-                                ExportCliError::Walk {
-                                    symbol: symbol.0,
-                                    shown: owned_fmt(format_args!("{why}"), self.frame, self.heap.alloc()),
-                                },
-                                self.heap,
-                            ));
-                        }
-                    };
-                    let outcome = match stepped {
-                        Stepped::Found(key) => {
-                            *self.cached += 1;
-                            if let Some(lk) = resolved_lir_key {
-                                set_row_lir_key(self.row_lir_keys, row, lk);
-                            }
-                            self.edge_recorder.record_row(
-                                self.walk,
-                                row,
-                                key,
-                                false,
-                                None,
-                                self.ids,
-                                self.row_scratch,
-                                self.frame,
-                                self.heap,
-                            )?;
-                            found_outcome(self.codes, key)
-                        }
-                        Stepped::Made(key) => {
-                            *self.compiled += 1;
-                            let is_closed = if let Some(ik) = instance_key {
-                                Some(record_verified_any(
-                                    self.verified,
-                                    ik,
-                                    key,
-                                    self.walk.tabled(row),
-                                    self.walk.name(row),
-                                    entry_bytes.as_slice(),
-                                    self.ids,
-                                ))
-                            } else {
-                                record_verified_made(
-                                    self.verified,
-                                    symbol,
-                                    self.walk.tabled(row),
-                                    self.walk.name(row),
-                                    entry_bytes.as_slice(),
-                                    key,
-                                    self.ids,
-                                    self.builder,
-                                    self.row_scratch,
-                                )
-                            };
-                            self.edge_recorder.record_row(
-                                self.walk,
-                                row,
-                                key,
-                                false,
-                                is_closed,
-                                self.ids,
-                                self.row_scratch,
-                                self.frame,
-                                self.heap,
-                            )?;
-                            if let Some(lk) = resolved_lir_key {
-                                set_row_lir_key(self.row_lir_keys, row, lk);
-                            }
-                            let staged_puts = if is_stub { 2usize } else { 1usize };
-                            self.record_staged_puts(staged_puts)?;
-                            if is_stub {
-                                RowOutcome::LirStubKeyed(key)
-                            } else {
-                                RowOutcome::Keyed(key)
-                            }
-                        }
-                        Stepped::Unkeyed(_) => {
-                            *self.unkeyed += 1;
-                            let mut copied: Vec<u8, SharedAlloc<'static>> = Vec::with_capacity_in(entry_bytes.len(), self.heap.shared());
-                            copied.extend_from_slice(entry_bytes.as_slice());
-                            if is_stub {
-                                RowOutcome::LirStub { stub: copied, lir: done.lir_bytes }
-                            } else {
-                                RowOutcome::Unkeyed(copied)
-                            }
-                        }
-                    };
-                    if let Some(slot) = self.par_outcomes.get_mut(rel) {
-                        *slot = Some(outcome);
-                    }
-                }
-                Err(CompileError::Refused(refusal))
-                    if row >= self.root_count && kind == RowKind::Instance =>
-                {
-                    let _ = self.walk.abandon::<RunError>(pend);
-                    let stub_bytes = make_unbuilt_stub_record(
-                        self.builder.isa.arch,
-                        symbol,
-                        format_args!("blaze build: called unbuilt function: {}", refusal.walk.as_str()),
-                        self.row_scratch,
-                        self.heap,
-                    )
-                    .map_err(|e| box_err(e, self.heap))?;
-                    *self.stubs += 1;
-                    if let Some(slot) = self.par_outcomes.get_mut(rel) {
-                        *slot = Some(RowOutcome::UnbuiltStub(stub_bytes));
-                    }
-                }
-                Err(CompileError::Refused(refusal)) => {
-                    let _ = self.walk.abandon::<RunError>(pend);
-                    return Err(box_err(
-                        ExportCliError::Walk {
-                            symbol: symbol.0,
-                            shown: owned_fmt(format_args!("{}", refusal.walk.as_str()), self.frame, self.heap.alloc()),
-                        },
-                        self.heap,
-                    ));
-                }
-                Err(CompileError::Fatal(why_str)) => {
-                    let _ = self.walk.abandon::<RunError>(pend);
-                    return Err(box_err(
-                        ExportCliError::Walk {
-                            symbol: symbol.0,
-                            shown: owned_fmt(format_args!("{}", why_str.as_str()), self.frame, self.heap.alloc()),
-                        },
-                        self.heap,
-                    ));
-                }
-            }
-            if had_verify {
-                self.in_flight_verifies = self.in_flight_verifies.saturating_sub(1);
-                if self.in_flight_verifies == 0
-                    && let Some(started) = self.verify_window_start.take()
-                {
-                    let elapsed = self
-                        .clock
-                        .now()
-                        .since(started)
-                        .map_or(0, |d| u64::try_from(d.as_nanos()).unwrap_or(u64::MAX));
-                    *self.verify_ns = self.verify_ns.saturating_add(elapsed);
-                }
-            }
-            Ok(())
-        }
-
-        fn format_row_label(&self, row: usize, out: &mut crate::engine_status::Label) {
-            if row < self.walk.len() {
-                format_item_short_label(
-                    self.maker.records(),
-                    self.walk.tabled(row),
-                    48,
-                    out,
-                );
-            }
-        }
-
-        fn infra_error(&self, msg: fmt::Arguments<'_>) -> CliError {
-            box_err(
-                ExportCliError::Walk {
-                    symbol: [0; 32],
-                    shown: owned_fmt(msg, self.frame, self.heap.alloc()),
-                },
-                self.heap,
-            )
-        }
-
-        fn cancelled(&self, by: bstd::procs::By) -> CliError {
-            box_err(ExportCliError::Interrupted(by), self.heap)
-        }
-    }
-
     let mut host = ExportWalkHost {
         start_row,
         root_count,
@@ -1087,9 +1096,9 @@ pub(super) fn walk_remaining_parallel<'a, 'f, 'p, 'n, 'uh, 'ut, D: blaze_core::D
         scratch,
         made_buf: Vec::new_in(heap.alloc()),
         outcomes,
-        par_outcomes: Vec::new_in(heap.alloc()),
-        pending_rows: Vec::new_in(heap.alloc()),
-        row_has_verify: Vec::new_in(heap.alloc()),
+        par_outcomes: with alloc = heap.alloc() { crate::guarded::Scratch::new() },
+        pending_rows: with alloc = heap.alloc() { crate::guarded::Scratch::new() },
+        row_has_verify: with alloc = heap.alloc() { crate::guarded::Scratch::new() },
         in_flight_verifies: 0,
         verify_window_start: None,
         clock,
@@ -1107,12 +1116,6 @@ pub(super) fn walk_remaining_parallel<'a, 'f, 'p, 'n, 'uh, 'ut, D: blaze_core::D
         heap,
     };
 
-    struct RefProcs<'r, 'p>(&'r dyn crate::job_texts::ProcsByNeed<'p>);
-    impl<'r, 'p: 'r> crate::job_texts::ProcsByNeed<'r> for RefProcs<'r, 'p> {
-        fn procs(&self) -> crate::job_texts::MadeProcs<'r> {
-            self.0.procs()
-        }
-    }
     let ref_procs = RefProcs(procs);
     let walk_res = CodePool::run_walk(
         cx,
@@ -1154,7 +1157,12 @@ pub(super) fn walk_remaining_parallel<'a, 'f, 'p, 'n, 'uh, 'ut, D: blaze_core::D
     }
 
     host.unified.merge_stats(source.unified_stats());
-    source.drain_hit_program_bzir(host.dep_typed_program);
+    let alloc = heap.alloc();
+    with alloc = alloc {
+        let mut worker_hits = Vec::new_in(alloc);
+        source.drain_hit_program_bzir(&mut worker_hits);
+        host.dep_typed_program.extend_from_slice(worker_hits.as_slice());
+    }
 
     if host.used_parallel {
         let need_len = host.walk.len().saturating_sub(start_row);
@@ -1173,7 +1181,7 @@ pub(super) fn walk_remaining_parallel<'a, 'f, 'p, 'n, 'uh, 'ut, D: blaze_core::D
                     heap,
                 )
             })?;
-            host.outcomes.push(outcome);
+            with alloc = heap.alloc() { host.outcomes.push(outcome); }
         }
     }
     Ok(())
@@ -1227,17 +1235,17 @@ pub(super) struct WalkState<'a, 'm, 'n, 'uh, 'ut, D: blaze_core::Driver> {
     pub(super) next_row: usize,
     pub(super) lent: &'m blaze_cas::plain::Lent<D, crate::store::plain_place::StoreAlloc>,
     pub(super) codes: HomeCodeStore<'m, D>,
-    pub(super) row_lir_keys: Vec<Option<[u8; 32]>, SharedAlloc<'static>>,
+    pub(super) row_lir_keys: crate::guarded::Scratch<'static, Option<[u8; 32]>>,
     pub(super) pending_typed_batches: Vec<crate::engine_body_record::WorkerTypedBatch, SharedAlloc<'static>>,
     pub(super) pending_body_ir_puts: Vec<DepBodyIrRecord, SharedAlloc<'static>>,
-    pub(super) dep_typed_program: AVec<'a, blaze_cas::Key>,
-    pub(super) dep_typed_toolchain: AVec<'a, blaze_cas::Key>,
+    pub(super) dep_typed_program: crate::guarded::Scratch<'a, blaze_cas::Key>,
+    pub(super) dep_typed_toolchain: crate::guarded::Scratch<'a, blaze_cas::Key>,
     pub(super) maker: SerialMaker<'n, crate::run_ids::Runnable, SharedTyping<crate::engine_body_record::StoreTyped<'n>>>,
     pub(super) unified: ExportUnifiedState<'uh, 'ut, 'n>,
     pub(super) verified: crate::test_cache::VerifiedCache,
     pub(super) edge_recorder: WalkEdgeRecorder<'a>,
     pub(super) scratch: Scratch<'a>,
-    pub(super) outcomes: AVec<'a, RowOutcome>,
+    pub(super) outcomes: crate::guarded::Scratch<'a, RowOutcome>,
     pub(super) counts: ExportWalkCounts,
     pub(super) top_stats: Option<CompileTopStats>,
     pub(super) row_scratch: Frame,
@@ -1380,7 +1388,7 @@ pub(super) fn run_export_walk_phase<D: blaze_core::Driver>(
                 Ok((Stepped::Found(key), was_edge_hit, resolved_lir_key, _)) => {
                     state.counts.cached += 1;
                     if let Some(lk) = resolved_lir_key {
-                        set_row_lir_key(&mut state.row_lir_keys, row, lk);
+                        with alloc = inputs.heap.alloc() { set_row_lir_key(&mut state.row_lir_keys, row, lk); }
                     }
                     let outcome = if was_edge_hit && lir_only_instance {
                         RowOutcome::LirStubKeyed(key)
@@ -1400,19 +1408,19 @@ pub(super) fn run_export_walk_phase<D: blaze_core::Driver>(
                         inputs.frame,
                         inputs.heap,
                     )?;
-                    state.outcomes.push(outcome);
+                    with alloc = inputs.heap.alloc() { state.outcomes.push(outcome); }
                 }
                 Ok((Stepped::Made(key), _, resolved_lir_key, _)) => {
                     state.counts.compiled += 1;
                     if let Some(hit_key) = state.unified.take_hit_program_bzir() {
-                        state.dep_typed_program.push(hit_key);
+                        with alloc = inputs.heap.alloc() { state.dep_typed_program.push(hit_key); }
                     }
                     if kind == RowKind::Instance
                         && let Some((ir_key, class)) = ids.lookup().dep_body_ir_key(tabled)
                     {
                         if snapshot_probe(inputs.crates.snapshot(), blaze_drive::Key(ir_key.0)).is_some() {
                             if matches!(class, blaze_ladder::code_records::CodeClass::Program) {
-                                state.dep_typed_program.push(ir_key);
+                                with alloc = inputs.heap.alloc() { state.dep_typed_program.push(ir_key); }
                             }
                         } else if inputs.dep_bzir_pool.try_claim(tabled)
                             && let Some(bytes) = state.maker.encode_bzir01_in(tabled, inputs.heap.shared())
@@ -1450,7 +1458,7 @@ pub(super) fn run_export_walk_phase<D: blaze_core::Driver>(
                         inputs.heap,
                     )?;
                     if let Some(lk) = resolved_lir_key {
-                        set_row_lir_key(&mut state.row_lir_keys, row, lk);
+                        with alloc = inputs.heap.alloc() { set_row_lir_key(&mut state.row_lir_keys, row, lk); }
                     }
                     if let Some(top) = state.top_stats.as_mut()
                         && let Some(sizes) = state.maker.take_last_make()
@@ -1458,9 +1466,9 @@ pub(super) fn run_export_walk_phase<D: blaze_core::Driver>(
                         top.record_sizes(&sizes);
                     }
                     if is_stub {
-                        state.outcomes.push(RowOutcome::LirStubKeyed(key));
+                        with alloc = inputs.heap.alloc() { state.outcomes.push(RowOutcome::LirStubKeyed(key)); }
                     } else {
-                        state.outcomes.push(RowOutcome::Keyed(key));
+                        with alloc = inputs.heap.alloc() { state.outcomes.push(RowOutcome::Keyed(key)); }
                     }
                 }
                 Ok((Stepped::Unkeyed(_), _, _, captured_lir)) => {
@@ -1491,9 +1499,9 @@ pub(super) fn run_export_walk_phase<D: blaze_core::Driver>(
                     let mut copied: Vec<u8, SharedAlloc<'static>> = Vec::with_capacity_in(made_bytes.len(), inputs.heap.shared());
                     copied.extend_from_slice(made_bytes);
                     if is_stub {
-                        state.outcomes.push(RowOutcome::LirStub { stub: copied, lir: captured_lir });
+                        with alloc = inputs.heap.alloc() { state.outcomes.push(RowOutcome::LirStub { stub: copied, lir: captured_lir }); }
                     } else {
-                        state.outcomes.push(RowOutcome::Unkeyed(copied));
+                        with alloc = inputs.heap.alloc() { state.outcomes.push(RowOutcome::Unkeyed(copied)); }
                     }
                 }
                 Err(why) if row >= inputs.root_count && kind == RowKind::Instance && why.scope() == blaze_ladder::scope::Scope::One => {
@@ -1506,7 +1514,7 @@ pub(super) fn run_export_walk_phase<D: blaze_core::Driver>(
                     )
                     .map_err(|e| box_err(e, inputs.heap))?;
                     state.counts.stubs += 1;
-                    state.outcomes.push(RowOutcome::UnbuiltStub(stub_bytes));
+                    with alloc = inputs.heap.alloc() { state.outcomes.push(RowOutcome::UnbuiltStub(stub_bytes)); }
                 }
                 Err(why) => {
                     return Err(box_err(
@@ -1589,12 +1597,13 @@ pub(super) fn seed_export_walk_roots(
     inits: &[(blaze_id::ItemKey, Option<u32>)],
     frame: &Frame,
     heap: &'static blaze_own::Heap,
-) -> Result<(Walk<'static>, AVec<'static, InitStatic>), CliError> {
+) -> Result<(Walk<'static>, crate::guarded::Scratch<'static, InitStatic>), CliError> {
     let mut walk = Walk::new_in(heap.alloc());
-    let mut root_order: AVec<'_, usize> = Vec::with_capacity_in(roots.len(), heap.alloc());
-    for i in 0..roots.len() {
-        root_order.push(i);
-    }
+    let mut root_order = with alloc = heap.alloc() {
+        let mut order = crate::guarded::Scratch::with_capacity(roots.len());
+        order.extend_from_iter(0..roots.len());
+        order
+    };
     root_order.sort_unstable_by(|&a, &b| {
         let (ta, na) = roots.row(a);
         let (tb, nb) = roots.row(b);
@@ -1613,7 +1622,7 @@ pub(super) fn seed_export_walk_roots(
         })?;
     }
     drop(root_order);
-    let mut rust_inits: AVec<'static, InitStatic> = Vec::with_capacity_in(inits.len(), heap.alloc());
+    let mut rust_inits = with alloc = heap.alloc() { crate::guarded::Scratch::with_capacity(inits.len()) };
     for &(init_item, priority) in inits.iter() {
         let checker_item = blaze_ladder::front2::keys::checker_of(init_item);
         let init_sym = blaze_ladder::symbols::static_symbol(checker_item);
@@ -1623,7 +1632,7 @@ pub(super) fn seed_export_walk_roots(
                 heap,
             )
         })?;
-        rust_inits.push(InitStatic { symbol: init_sym, priority });
+        with alloc = heap.alloc() { rust_inits.push(InitStatic { symbol: init_sym, priority }); }
     }
     Ok((walk, rust_inits))
 }

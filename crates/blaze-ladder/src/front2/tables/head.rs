@@ -1080,7 +1080,10 @@ fn text_edge_fingerprint(bytes: &[u8]) -> u64 {
 
 /// Allocator-generic core of [`FrozenImportCache`], also embedded inside [`SeededHeads`].
 struct FrozenImportCacheIn<'n, 'a> {
-    members: core::cell::RefCell<Covariant<'a, CapMap<(u8, LibKey, ItemKey), Covariant<'a, CapVec<MemberText<'n>>>>>>,
+    // Kept on `#[may_dangle]` `Map`/`Vec` so `FrozenImportCache<'n>` can be borrowed for `'n`
+    // inside `BodyFrame<'n>::heads` (`&'n dyn HeadSeed<'n>`) without dropck requiring `'n` to
+    // strictly outlive the cache (`MemberText<'n>` is `Copy`).
+    members: core::cell::RefCell<blaze_hash::Map<(u8, LibKey, ItemKey), blaze_own::Vec<MemberText<'n>, Alloc<'a>>, blaze_hash::FixedState, Alloc<'a>>>,
     verified: core::cell::RefCell<Covariant<'a, CapSet<VerifiedTextKey>>>,
     /// Cached `NamesSource::key_beginning` answers across frozen imports in this stretch/batch,
     /// eliminating repeated 3-table binary searches in `file_named_items` while preserving exact
@@ -1106,7 +1109,11 @@ impl<'n, 'a> FrozenImportCacheIn<'n, 'a> {
 
     fn with_shared_in(alloc: Alloc<'a>, shared_verified: Option<&'n dyn VerifiedTextCache>) -> Self {
         Self {
-            members: core::cell::RefCell::new(Covariant::new(CapMap::new(), alloc)),
+            members: core::cell::RefCell::new(blaze_hash::Map::new(blaze_hash::MapOpts {
+                hasher: blaze_hash::FixedState,
+                alloc,
+                capacity: None,
+            })),
             verified: core::cell::RefCell::new(Covariant::new(CapSet::new(), alloc)),
             beginnings: core::cell::RefCell::new(Covariant::new(CapMap::new(), alloc)),
             shared_verified,
@@ -1191,7 +1198,7 @@ impl<'n, 'a> FrozenImportCacheIn<'n, 'a> {
         if !hit {
             let mut list = members_of(names, cell, self.alloc);
             list.sort_unstable_by_key(|m| (m.key, m.kind != MemberKind::Type));
-            with alloc = self.alloc { self.members.borrow_mut().insert(key, list); }
+            self.members.borrow_mut().insert(key, list);
             // `members_of` just queried `names.each_member_matching(cell.key(), ...)` for
             // container cells, which already recorded `NameCell::Members { owner: cell.key() }`.
             if let Some(owner) = owner
@@ -1215,7 +1222,7 @@ impl<'n, 'a> FrozenImportCacheIn<'n, 'a> {
             self.note_owner_member_read(names, owner, cell.key());
         }
         let map = self.members.borrow();
-        let slice = map.get().0.get(&key).map_or(&[][..], |v| v.as_slice());
+        let slice = map.get(&key).map_or(&[][..], |v| v.as_slice());
         f(slice)
     }
 
@@ -1473,8 +1480,8 @@ struct MemberText<'n> {
 
 /// The members of `cell`'s item (a trait's or an impl's; none for another item), filtered to
 /// only the members and texts needed by [`fn_text`] and [`file_keys`].
-fn members_of<'n, 'a, N: NamesSource<'n>>(names: N, cell: Want, alloc: Alloc<'a>) -> Covariant<'a, CapVec<MemberText<'n>>> {
-    let mut out = Covariant::new(CapVec::new(), alloc);
+fn members_of<'n, 'a, N: NamesSource<'n>>(names: N, cell: Want, alloc: Alloc<'a>) -> blaze_own::Vec<MemberText<'n>, Alloc<'a>> {
+    let mut out = blaze_own::Vec::new_in(alloc);
     let container = checker_of(cell.key());
     match cell {
         Want::MemberFn(_, target_fn) => {
@@ -1492,7 +1499,7 @@ fn members_of<'n, 'a, N: NamesSource<'n>>(names: N, cell: Want, alloc: Alloc<'a>
                 },
                 &mut |m| {
                     let Some(name) = m.name else { return };
-                    with alloc = alloc { out.push(MemberText { key: target_fn, kind: MemberKind::Fn, name, text: m.text }); }
+                    out.push(MemberText { key: target_fn, kind: MemberKind::Fn, name, text: m.text });
                 },
             );
         }
@@ -1511,7 +1518,7 @@ fn members_of<'n, 'a, N: NamesSource<'n>>(names: N, cell: Want, alloc: Alloc<'a>
                         _ => return,
                     };
                     let Some(name) = m.name else { return };
-                    with alloc = alloc { out.push(MemberText { key: member_key_of(container, kind, name), kind, name, text: m.text }); }
+                    out.push(MemberText { key: member_key_of(container, kind, name), kind, name, text: m.text });
                 },
             );
         }
@@ -1531,7 +1538,7 @@ fn members_of<'n, 'a, N: NamesSource<'n>>(names: N, cell: Want, alloc: Alloc<'a>
                         _ => return,
                     };
                     let Some(name) = m.name else { return };
-                    with alloc = alloc { out.push(MemberText { key: member_key_of(container, kind, name), kind, name, text: m.text }); }
+                    out.push(MemberText { key: member_key_of(container, kind, name), kind, name, text: m.text });
                 },
             );
         }

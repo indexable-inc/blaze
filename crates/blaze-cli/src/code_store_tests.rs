@@ -289,6 +289,12 @@ fn a_key_without_an_input_is_caught_by_the_two_values_refusal() {
 /// process crashes, power cuts, a full fresh-open oracle, and 3 planted-bug controls (Rule 23).
 #[test]
 fn dst_lease_rearm_manifest_adoption_and_gc_protocol() {
+    with alloc = blaze_own::testing::heap().alloc() {
+        run_lease_rearm_manifest_adoption_and_gc_dst();
+    }
+}
+
+fn run_lease_rearm_manifest_adoption_and_gc_dst() using alloc: blaze_own::Alloc<'static> {
     use core::time::Duration;
     use blaze_cas::plain::{GRACE_NS, LEASE_NS, Liveness, ROOT_LIFE_NS};
     use blaze_ladder::code_records::entry_of;
@@ -339,7 +345,6 @@ fn dst_lease_rearm_manifest_adoption_and_gc_protocol() {
     let run_protocol_schedule = |seed: u64, plant: ProtocolPlant| -> Result<(), blaze_own::AString<'static>> {
         let mut rng = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
         let sim = std::rc::Rc::new(core::cell::RefCell::new(Sim::new(seed, Faults::default())));
-        let alloc = blaze_own::testing::heap().alloc();
         let mut next_nonce = 10u64;
         let mut boot_id = 1u64;
 
@@ -401,7 +406,7 @@ fn dst_lease_rearm_manifest_adoption_and_gc_protocol() {
             codes.disable_lent_entries_for_test();
         }
 
-        let mut stepped: blaze_own::AVec<'static, (u32, bool)> = blaze_own::Vec::new_in(alloc);
+        let mut stepped = crate::guarded::Scratch::new();
         let mut next_new_id = 10u32;
         let mut gc_runs = 0u32;
         let mut mid_commits = 0u32;

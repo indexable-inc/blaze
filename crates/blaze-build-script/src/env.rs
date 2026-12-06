@@ -43,8 +43,11 @@
 
 use blaze_expand::seen::SeenRoot;
 use blaze_ids::Hasher;
+use blaze_own::cap::String as CapString;
 use blaze_own::{AString, AVec, Alloc, String, Vec};
 use blaze_unit_graph::{CfgAtom, PackageMetaVars, Text};
+
+use crate::guarded::guard;
 
 /// The manifest's package facts a script is told (`CARGO_PKG_*`); an absent value is `""`.
 #[derive(Clone, Copy, Debug, Default)]
@@ -137,7 +140,7 @@ impl Env<'_> {
     /// ([`job_vars`]), sorted by name, each once. Never keyed: [`crate::key::KeyInputs`] takes an
     /// [`Env`], and this is a [`RunEnv`].
     pub fn for_run<'a>(&self, jobs: Jobs<'_>, alloc: Alloc<'a>) -> RunEnv<'a> {
-        let mut vars: AVec<'a, (AString<'a>, AString<'a>)> = Vec::with_capacity_in(self.vars.len() + 2, alloc);
+        let mut vars = Vec::with_capacity_in(self.vars.len() + 2, alloc);
         for (name, value) in self.vars.iter() {
             vars.push((String::from_str_in(name, alloc), String::from_str_in(value, alloc)));
         }
@@ -193,7 +196,7 @@ pub fn makeflags<'a>(fifo: &str, alloc: Alloc<'a>) -> AString<'a> {
 /// The job variables of `jobs`, sorted by name: `NUM_JOBS` (`1`, or the worker count) and, for a
 /// shared jobserver, `CARGO_MAKEFLAGS` ([`makeflags`]).
 pub fn job_vars<'a>(jobs: Jobs<'_>, alloc: Alloc<'a>) -> AVec<'a, (&'static str, AString<'a>)> {
-    let mut out: AVec<'a, (&'static str, AString<'a>)> = Vec::with_capacity_in(2, alloc);
+    let mut out = Vec::with_capacity_in(2, alloc);
     match jobs {
         Jobs::One => out.push(("NUM_JOBS", String::from_str_in("1", alloc))),
         Jobs::Shared { workers, fifo } => {
@@ -208,13 +211,10 @@ pub fn job_vars<'a>(jobs: Jobs<'_>, alloc: Alloc<'a>) -> AVec<'a, (&'static str,
 }
 
 /// `-` as `_`, uppercased: how Cargo spells a feature or cfg name in a variable's name.
-fn shout<'a>(prefix: &str, name: &str, alloc: Alloc<'a>) -> AString<'a> {
-    let mut out = String::with_capacity_in(prefix.len() + name.len(), alloc);
-    out.push_str(prefix);
+fn shout(out: &mut CapString, name: &str) using alloc: Alloc<'_> {
     for ch in name.chars() {
         out.push(if ch == '-' { '_' } else { ch.to_ascii_uppercase() });
     }
-    out
 }
 
 /// The 16 hex digits naming a configuration in `OUT_DIR`'s path: of the package's name and
@@ -243,69 +243,79 @@ fn version_parts(version: &str) -> (&str, &str, &str, &str) {
 
 /// The script's environment.
 pub fn env<'a>(given: &Given<'_, '_>, alloc: Alloc<'a>) -> Env<'a> {
-    let mut vars: AVec<'a, (AString<'a>, AString<'a>)> = Vec::new_in(alloc);
-    let mut set = |name: AString<'a>, value: &str| vars.push((name, String::from_str_in(value, alloc)));
-    let named = |name: &str| String::from_str_in(name, alloc);
+    with alloc = alloc { build_env(given) }
+}
+
+fn build_env<'a>(given: &Given<'_, '_>) -> Env<'a> using alloc: Alloc<'a> {
+    let mut vars = Vec::new_in(alloc);
+    let mut set = |name: &str, value: &str| vars.push((String::from_str_in(name, alloc), String::from_str_in(value, alloc)));
+    let mut text = guard(CapString::from_str(given.seen.mount()), alloc);
+    let mut name = guard(CapString::new(), alloc);
 
     // D96: the mount and the folder in it come from `SeenRoot`, their one home.
-    let mut dir = String::from_str_in(given.seen.mount(), alloc);
     if !given.seen.folder().is_empty() {
-        dir.push('/');
-        dir.push_str(given.seen.folder());
+        text.0.push('/');
+        text.0.push_str(given.seen.folder());
     }
-    let mut manifest = dir.clone_in(alloc);
-    manifest.push_str("/Cargo.toml");
-    set(named("CARGO_MANIFEST_DIR"), dir.as_str());
-    set(named("CARGO_MANIFEST_PATH"), manifest.as_str());
+    set("CARGO_MANIFEST_DIR", text.0.as_str());
+    text.0.push_str("/Cargo.toml");
+    set("CARGO_MANIFEST_PATH", text.0.as_str());
     if let Some(links) = given.package.links {
-        set(named("CARGO_MANIFEST_LINKS"), links);
+        set("CARGO_MANIFEST_LINKS", links);
     }
 
     for feature in given.features {
-        set(shout("CARGO_FEATURE_", feature, alloc), "1");
+        name.0.clear();
+        name.0.push_str("CARGO_FEATURE_");
+        shout(&mut name.0, feature);
+        set(name.0.as_str(), "1");
     }
 
     // `CARGO_CFG_*`: atoms of one name joined; the atoms are sorted, so a name's are adjacent.
     let mut at = 0;
     let cfg = given.target_cfg;
     while at < cfg.len() {
-        let name = cfg[at].name.as_str();
+        let cfg_name = cfg[at].name.as_str();
         let mut end = at;
-        let mut joined = String::new_in(alloc);
-        while end < cfg.len() && cfg[end].name.as_str() == name {
+        text.0.clear();
+        while end < cfg.len() && cfg[end].name.as_str() == cfg_name {
             if let Some(value) = &cfg[end].value {
-                if !joined.is_empty() {
-                    joined.push(',');
+                if !text.0.is_empty() {
+                    text.0.push(',');
                 }
-                joined.push_str(value);
+                text.0.push_str(value);
             }
             end += 1;
         }
-        if name != "test" && name != "proc_macro" {
-            set(shout("CARGO_CFG_", name, alloc), joined.as_str());
+        if cfg_name != "test" && cfg_name != "proc_macro" {
+            name.0.clear();
+            name.0.push_str("CARGO_CFG_");
+            shout(&mut name.0, cfg_name);
+            set(name.0.as_str(), text.0.as_str());
         }
         at = end;
     }
 
     let config = config(given);
-    let mut out_dir = String::from_str_in("/target/debug/build/", alloc);
-    out_dir.push_str(given.package.name);
-    out_dir.push('-');
-    out_dir.push_str(core::str::from_utf8(&config).unwrap_or(""));
-    out_dir.push_str("/out");
-    set(named("OUT_DIR"), out_dir.as_str());
-    set(named("TARGET"), given.target);
-    set(named("HOST"), given.host);
+    text.0.clear();
+    text.0.push_str("/target/debug/build/");
+    text.0.push_str(given.package.name);
+    text.0.push('-');
+    text.0.push_str(core::str::from_utf8(&config).unwrap_or(""));
+    text.0.push_str("/out");
+    set("OUT_DIR", text.0.as_str());
+    set("TARGET", given.target);
+    set("HOST", given.host);
     // No `NUM_JOBS` here: a job count is the machine's, never keyed (`Env::for_run` adds it).
-    set(named("OPT_LEVEL"), "0");
-    set(named("DEBUG"), "true");
-    set(named("PROFILE"), "debug");
-    set(named("RUSTC"), "rustc");
-    set(named("RUSTDOC"), "rustdoc");
-    set(named("CARGO"), "cargo");
-    set(named("CARGO_ENCODED_RUSTFLAGS"), "");
+    set("OPT_LEVEL", "0");
+    set("DEBUG", "true");
+    set("PROFILE", "debug");
+    set("RUSTC", "rustc");
+    set("RUSTDOC", "rustdoc");
+    set("CARGO", "cargo");
+    set("CARGO_ENCODED_RUSTFLAGS", "");
     if given.target.ends_with("-apple-darwin") {
-        set(named("MACOSX_DEPLOYMENT_TARGET"), crate::toolchain::MACOS_MIN);
+        set("MACOSX_DEPLOYMENT_TARGET", crate::toolchain::MACOS_MIN);
     }
 
     let p = &given.package;
@@ -318,31 +328,27 @@ pub fn env<'a>(given: &Given<'_, '_>, alloc: Alloc<'a>) -> Env<'a> {
         ("CARGO_PKG_VERSION_PATCH", patch),
         ("CARGO_PKG_VERSION_PRE", pre),
     ] {
-        set(named(name), value);
+        set(name, value);
     }
     if let Some(meta) = p.meta {
         for (name, value) in meta.pairs() {
-            set(named(name), value);
+            set(name, value);
         }
     }
 
     for dep in given.deps {
-        let mut name = shout("DEP_", dep.links, alloc);
-        name.push('_');
-        let key = shout("", dep.key, alloc);
-        name.push_str(&key);
-        set(name, dep.value);
+        name.0.clear();
+        name.0.push_str("DEP_");
+        shout(&mut name.0, dep.links);
+        name.0.push('_');
+        shout(&mut name.0, dep.key);
+        set(name.0.as_str(), dep.value);
     }
 
     // Sorted by name; a later value of one name (a `DEP_` pair printed twice) wins, as the
     // last `export` would.
-    vars.sort_by(|a, b| a.0.as_str().cmp(b.0.as_str()));
-    let mut kept: AVec<'a, (AString<'a>, AString<'a>)> = Vec::with_capacity_in(vars.len(), alloc);
-    for pair in vars {
-        match kept.last_mut() {
-            Some(last) if last.0 == pair.0 => *last = pair,
-            _ => kept.push(pair),
-        }
-    }
-    Env { vars: kept }
+    vars.reverse();
+    vars.sort_stable_by(|a, b| a.0.as_str().cmp(b.0.as_str()), alloc);
+    vars.dedup_by(|a, b| a.0 == b.0);
+    Env { vars }
 }

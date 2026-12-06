@@ -5,9 +5,10 @@
 //! 3. `BGWL` v1 WAL + `BGOB` v2 / `BGIX` v2 compaction + `BGWS` v1 crash-recovery tearing unsynced bytes
 
 use blaze_git_fetch::{Kind as ObjectKind, Oid, PackLimits};
-use blaze_hash::{BuildKeyHasher, Map, MapOpts};
+use blaze_hash::{BuildKeyHasher, cap::{Map, Set}};
 use blaze_own::{
-    AString, AVec, Alloc, String, Vec,
+    AVec, Alloc, String, Vec,
+    cap::{String as CapString, Vec as CapVec},
     planted::{NoPlant, Planted},
     testing::heap,
 };
@@ -15,12 +16,13 @@ use blaze_sim::{Config, check};
 
 use crate::{
     ErrorKind,
+    guarded::{Guarded, Scratch, guard},
     merge::MergeOpts,
     merkle::{
         B3Id, DualId, DualObjectStore, FILE_DOMAIN, SimDualStore, empty_tree_b3,
         empty_tree_dual, encode_git_tree_from_b3, file_b3,
     },
-    merkle_vfs::{MerkleDiffEntry, MerkleDiffKind, MerkleVfs, VfsTx},
+    merkle_vfs::{MerkleDiffKind, MerkleVfs, VfsTx},
     objects::TreeIter,
     pack_write::{
         PackWriteOpts, export_pack_from_dual_store, unpack_pack_into_dual_store_planted,
@@ -35,7 +37,7 @@ use crate::{
     },
     wal::{
         DualIndex, SlabV2Reader, WAL_HEADER_LEN, WalEntry, WalReader, WorkspaceSuperblock,
-        append_wal_record, compact_wal_to_slab_v2, write_wal_header,
+        compact_wal_to_slab_v2, encode_record_v2, wal_header,
     },
 };
 
@@ -60,22 +62,24 @@ fn run_bijective_dag_roundtrip<P: Planted<GitEnginePlant>>(plant: P) {
     let alloc = test_alloc();
     check(Config::cases(48), |tape| {
         let mut git_src = MemStore::new(alloc);
-        let mut all_src_oids: AVec<'_, Oid> = Vec::new_in(alloc);
+        let mut all_src_oids = with alloc = alloc { Scratch::new() };
 
         // Build tricky blobs (empty, text, binary, symlink target).
         let n_blobs = tape.int_in(3..=6, "blobs") as usize;
-        let mut blob_oids: AVec<'_, Oid> = Vec::new_in(alloc);
-        let mut blob_bodies: AVec<'_, AVec<'_, u8>> = Vec::new_in(alloc);
+        let mut blob_oids = with alloc = alloc { Scratch::new() };
+        let mut blob_bodies = with alloc = alloc { Scratch::new() };
         for i in 0..n_blobs {
             let len = if i == 0 { 0 } else { tape.int_in(1..=120, "blob_len") as usize };
-            let mut body = Vec::with_capacity_in(len, alloc);
-            for j in 0..len {
-                body.push(((i * 37 + j * 13 + tape.below(16, "b") as usize) & 0xff) as u8);
+            with alloc = alloc {
+                let mut body = Scratch::with_capacity(len);
+                for j in 0..len {
+                    body.push(((i * 37 + j * 13 + tape.below(16, "b") as usize) & 0xff) as u8);
+                }
+                let oid = git_src.write_object(ObjectKind::Blob, &body).expect("write blob");
+                blob_oids.push(oid);
+                blob_bodies.push(body);
+                all_src_oids.push(oid);
             }
-            let oid = git_src.write_object(ObjectKind::Blob, &body).expect("write blob");
-            blob_oids.push(oid);
-            blob_bodies.push(body);
-            all_src_oids.push(oid);
         }
 
         // Build nested subdirectory `a/` with tricky sibling names `a-b` and `a.txt` so
@@ -91,7 +95,7 @@ fn run_bijective_dag_roundtrip<P: Planted<GitEnginePlant>>(plant: P) {
         )
         .expect("encode sub tree");
         let sub_tree_oid = git_src.write_object(ObjectKind::Tree, &sub_tree_buf).expect("sub tree");
-        all_src_oids.push(sub_tree_oid);
+        with alloc = alloc { all_src_oids.push(sub_tree_oid); }
 
         let submod_oid = Oid([0x42u8; 20]);
         let mut root_tree_buf = Vec::new_in(alloc);
@@ -107,13 +111,13 @@ fn run_bijective_dag_roundtrip<P: Planted<GitEnginePlant>>(plant: P) {
         )
         .expect("encode root tree");
         let root_tree_oid = git_src.write_object(ObjectKind::Tree, &root_tree_buf).expect("root tree");
-        all_src_oids.push(root_tree_oid);
+        with alloc = alloc { all_src_oids.push(root_tree_oid); }
 
         // Commit 1 (initial) + Commit 2 (extra headers: encoding + gpgsig) + Commit 3 (merge).
         let mut c1_buf = Vec::new_in(alloc);
         encode_commit(root_tree_oid, &[], test_sig(1_700_000_001), test_sig(1_700_000_001), "init\n", &mut c1_buf);
         let c1_oid = git_src.write_object(ObjectKind::Commit, &c1_buf).expect("c1");
-        all_src_oids.push(c1_oid);
+        with alloc = alloc { all_src_oids.push(c1_oid); }
 
         // Commit 2 with extra headers (`encoding` + multiline `gpgsig`).
         let mut c2_buf = Vec::new_in(alloc);
@@ -127,7 +131,7 @@ fn run_bijective_dag_roundtrip<P: Planted<GitEnginePlant>>(plant: P) {
         c2_buf.extend_from_slice(b"gpgsig -----BEGIN SSH SIGNATURE-----\n U1NIU0lH\n -----END SSH SIGNATURE-----\n");
         c2_buf.extend_from_slice(b"\nsigned commit\n");
         let c2_oid = git_src.write_object(ObjectKind::Commit, &c2_buf).expect("c2");
-        all_src_oids.push(c2_oid);
+        with alloc = alloc { all_src_oids.push(c2_oid); }
 
         // Merge commit (2 parents: c2 and c1).
         let mut c3_buf = Vec::new_in(alloc);
@@ -140,7 +144,7 @@ fn run_bijective_dag_roundtrip<P: Planted<GitEnginePlant>>(plant: P) {
             &mut c3_buf,
         );
         let c3_oid = git_src.write_object(ObjectKind::Commit, &c3_buf).expect("c3");
-        all_src_oids.push(c3_oid);
+        with alloc = alloc { all_src_oids.push(c3_oid); }
 
         // Annotated tag pointing to c3.
         let mut tag_buf = Vec::new_in(alloc);
@@ -148,7 +152,7 @@ fn run_bijective_dag_roundtrip<P: Planted<GitEnginePlant>>(plant: P) {
         tag_buf.extend_from_slice(&c3_oid.hex());
         tag_buf.extend_from_slice(b"\ntype commit\ntag v1.0\ntagger Blaze <vfs@ix.dev> 1700000004 +0000\n\nrelease\n");
         let tag_oid = git_src.write_object(ObjectKind::Tag, &tag_buf).expect("tag");
-        all_src_oids.push(tag_oid);
+        with alloc = alloc { all_src_oids.push(tag_oid); }
 
         // Emit Git PACK v2 in reverse order (tag -> commits -> trees -> blobs) to stress 2-pass ingest!
         all_src_oids.reverse();
@@ -211,18 +215,16 @@ fn run_bijective_dag_roundtrip<P: Planted<GitEnginePlant>>(plant: P) {
             encode_git_tree_from_b3(&view, &mut edited_git_tree).expect("encode git tree");
             // Check canonical Git tree sort order invariant!
             let mut iter = TreeIter::new(edited_root.sha1, &edited_git_tree);
-            let mut prev: Option<(AVec<'_, u8>, bool)> = None;
+            let mut prev: Option<(&[u8], bool)> = None;
             while let Some(e) = iter.next_entry().expect("tree iter") {
-                if let Some((ref pn, pd)) = prev {
+                if let Some((pn, pd)) = prev {
                     assert!(
-                        git_tree_name_cmp(pn.as_slice(), pd, e.name, e.is_dir())
+                        git_tree_name_cmp(pn, pd, e.name, e.is_dir())
                             == core::cmp::Ordering::Less,
                         "tree entries violated git_tree_name_cmp order"
                     );
                 }
-                let mut n = Vec::with_capacity_in(e.name.len(), alloc);
-                n.extend_from_slice(e.name);
-                prev = Some((n, e.is_dir()));
+                prev = Some((e.name, e.is_dir()));
             }
         }
         assert_eq!(
@@ -273,10 +275,11 @@ fn run_bijective_dag_roundtrip<P: Planted<GitEnginePlant>>(plant: P) {
         // Export ALL objects from DualObjectStore via zero-rehash PACK v2 and unpack into fresh MemStore!
         let mut dual_ids = Vec::new_in(alloc);
         dual_store.list_dual_ids(&mut dual_ids).expect("list dual");
-        let mut export_oids: AVec<'_, Oid> = Vec::with_capacity_in(dual_ids.len(), alloc);
-        for d in &dual_ids {
-            export_oids.push(d.sha1);
-        }
+        let export_oids = with alloc = alloc {
+            let mut oids = Scratch::with_capacity(dual_ids.len());
+            oids.extend_from_iter(dual_ids.iter().map(|d| d.sha1));
+            oids
+        };
         let mut pack_out = Vec::new_in(alloc);
         export_pack_from_dual_store(&dual_store, &export_oids, PackWriteOpts::FAST, alloc, &mut pack_out)
             .expect("export pack");
@@ -288,7 +291,7 @@ fn run_bijective_dag_roundtrip<P: Planted<GitEnginePlant>>(plant: P) {
         // Oracle: every single exported object matches Oid::of AND original Git objects are bit-identical!
         let mut body_check = Vec::new_in(alloc);
         let mut orig_check = Vec::new_in(alloc);
-        for &oid in &all_src_oids {
+        for &oid in all_src_oids.iter() {
             let k1 = git_src.read_object(&oid, &mut orig_check).expect("src").expect("present");
             let k2 = git_dst.read_object(&oid, &mut body_check).expect("dst").expect("present");
             assert_eq!(k1, k2);
@@ -368,52 +371,54 @@ fn openssh_private_key_roundtrip_and_refuses_encrypted_or_hardware_keys() {
 // ---------------------------------------------------------------------------
 
 /// The reference model: flattens a `B3Tree` completely into sorted `(path, mode, b3)` rows.
+struct FlatRow<'a>(Guarded<'a, CapString>, u32, B3Id);
+
 fn naive_flatten_b3_tree<'a>(
     store: &SimDualStore<'a>,
     root: B3Id,
     prefix: &str,
-    alloc: Alloc<'a>,
-    out: &mut AVec<'a, (AString<'a>, u32, B3Id)>,
-) {
+    out: &mut CapVec<FlatRow<'a>>,
+) using alloc: Alloc<'a> {
     if root == empty_tree_b3() {
         return;
     }
-    let mut buf = Vec::new_in(alloc);
-    let Some(view) = store.read_tree_b3(&root, &mut buf).expect("read tree") else {
+    let mut buf = Scratch::new();
+    let Some(view) = store.read_tree_b3_into(&root, &mut buf).expect("read tree") else {
         return;
     };
     for i in 0..view.len() {
         let e = view.entry(i).expect("entry");
         let name = core::str::from_utf8(e.name).expect("utf8");
-        let mut full = String::with_capacity_in(prefix.len() + 1 + name.len(), alloc);
+        let mut full = guard(CapString::with_capacity(prefix.len() + 1 + name.len()), alloc);
         if !prefix.is_empty() {
-            full.push_str(prefix);
-            full.push('/');
+            full.0.push_str(prefix);
+            full.0.push('/');
         }
-        full.push_str(name);
+        full.0.push_str(name);
         if e.is_dir() {
-            naive_flatten_b3_tree(store, e.child_b3, full.as_str(), alloc, out);
+            naive_flatten_b3_tree(store, e.child_b3, full.0.as_str(), out);
         } else {
-            out.push((full, e.mode, e.child_b3));
+            out.push(FlatRow(full, e.mode, e.child_b3));
         }
     }
 }
 
 /// The refinement: `MerkleVfs::diff_trees(A, B)` equals the naive full-tree flatten diff over
 /// arbitrary random edits, mode flips, deletes, renames, and file<->dir swaps.
+const PATHS: [&str; 9] = [
+    "a",
+    "a-b",
+    "a/x.rs",
+    "a/y.rs",
+    "dir/sub/f1.txt",
+    "dir/sub/f2.txt",
+    "dir/other.sh",
+    "root.toml",
+    "sym",
+];
+
 fn run_merkle_diff_oracle<P: Planted<GitEnginePlant>>(plant: P) {
     let alloc = test_alloc();
-    const PATHS: [&str; 9] = [
-        "a",
-        "a-b",
-        "a/x.rs",
-        "a/y.rs",
-        "dir/sub/f1.txt",
-        "dir/sub/f2.txt",
-        "dir/other.sh",
-        "root.toml",
-        "sym",
-    ];
     check(Config::cases(80), |tape| {
         let mut store = SimDualStore::new(alloc);
         let mut root_a = empty_tree_dual();
@@ -479,24 +484,27 @@ fn run_merkle_diff_oracle<P: Planted<GitEnginePlant>>(plant: P) {
         }
 
         // Run fast MerkleVfs::diff_trees_planted.
-        let mut fast_diff: AVec<'_, MerkleDiffEntry<'_>> = Vec::new_in(alloc);
-        MerkleVfs::diff_trees_planted(&store, root_a.b3, root_b.b3, alloc, &mut fast_diff, plant)
-            .expect("diff_trees");
+        let fast_diff = with alloc = alloc {
+            let mut fast_diff = Scratch::new();
+            MerkleVfs::diff_trees_planted(&store, root_a.b3, root_b.b3, &mut fast_diff, plant)
+                .expect("diff_trees");
+            fast_diff
+        };
 
         // Compute naive full-tree flatten reference diff!
-        let mut flat_a = Vec::new_in(alloc);
-        let mut flat_b = Vec::new_in(alloc);
-        naive_flatten_b3_tree(&store, root_a.b3, "", alloc, &mut flat_a);
-        naive_flatten_b3_tree(&store, root_b.b3, "", alloc, &mut flat_b);
-        flat_a.sort_unstable_by(|x, y| x.0.as_str().cmp(y.0.as_str()));
-        flat_b.sort_unstable_by(|x, y| x.0.as_str().cmp(y.0.as_str()));
+        with alloc = alloc {
+        let mut flat_a = Scratch::new();
+        let mut flat_b = Scratch::new();
+        naive_flatten_b3_tree(&store, root_a.b3, "", &mut flat_a);
+        naive_flatten_b3_tree(&store, root_b.b3, "", &mut flat_b);
+        flat_a.sort_unstable_by(|x, y| x.0.0.as_str().cmp(y.0.0.as_str()));
+        flat_b.sort_unstable_by(|x, y| x.0.0.as_str().cmp(y.0.0.as_str()));
 
-        let mut expected: AVec<'_, (AString<'_>, MerkleDiffKind, u32, u32, Option<B3Id>, Option<B3Id>)> =
-            Vec::new_in(alloc);
+        let mut expected = Scratch::new();
         let (mut i, mut j) = (0usize, 0usize);
         while i < flat_a.len() || j < flat_b.len() {
             let ord = match (i < flat_a.len(), j < flat_b.len()) {
-                (true, true) => flat_a[i].0.as_str().cmp(flat_b[j].0.as_str()),
+                (true, true) => flat_a[i].0.0.as_str().cmp(flat_b[j].0.0.as_str()),
                 (true, false) => core::cmp::Ordering::Less,
                 (false, true) => core::cmp::Ordering::Greater,
                 (false, false) => break,
@@ -504,7 +512,7 @@ fn run_merkle_diff_oracle<P: Planted<GitEnginePlant>>(plant: P) {
             match ord {
                 core::cmp::Ordering::Less => {
                     expected.push((
-                        String::from_str_in(flat_a[i].0.as_str(), alloc),
+                        flat_a[i].0.0.as_str(),
                         MerkleDiffKind::Removed,
                         flat_a[i].1,
                         0,
@@ -515,7 +523,7 @@ fn run_merkle_diff_oracle<P: Planted<GitEnginePlant>>(plant: P) {
                 }
                 core::cmp::Ordering::Greater => {
                     expected.push((
-                        String::from_str_in(flat_b[j].0.as_str(), alloc),
+                        flat_b[j].0.0.as_str(),
                         MerkleDiffKind::Added,
                         0,
                         flat_b[j].1,
@@ -534,7 +542,7 @@ fn run_merkle_diff_oracle<P: Planted<GitEnginePlant>>(plant: P) {
                             MerkleDiffKind::Modified
                         };
                         expected.push((
-                            String::from_str_in(flat_a[i].0.as_str(), alloc),
+                            flat_a[i].0.0.as_str(),
                             kind,
                             flat_a[i].1,
                             flat_b[j].1,
@@ -550,12 +558,13 @@ fn run_merkle_diff_oracle<P: Planted<GitEnginePlant>>(plant: P) {
 
         assert_eq!(fast_diff.len(), expected.len(), "diff entry count mismatch");
         for (got, want) in fast_diff.iter().zip(expected.iter()) {
-            assert_eq!(got.path.as_str(), want.0.as_str());
+            assert_eq!(got.path.as_str(), want.0);
             assert_eq!(got.kind, want.1);
             assert_eq!(got.old_mode, want.2);
             assert_eq!(got.new_mode, want.3);
             assert_eq!(got.old_b3, want.4);
             assert_eq!(got.new_b3, want.5);
+        }
         }
     });
 }
@@ -610,50 +619,48 @@ fn merkle_merge_and_ustar_tar_export_work() {
 /// for `wal.bgwl`, `slab-NNNN.bgob`, `index.bgix`, and `vfs.bgws` (`BGWS` v1).
 struct SimCrashDisk<'a> {
     alloc: Alloc<'a>,
-    live_wal: AVec<'a, u8>,
-    durable_wal: AVec<'a, u8>,
-    live_bgws: AVec<'a, u8>,
-    durable_bgws: AVec<'a, u8>,
-    live_index: Option<AVec<'a, u8>>,
-    durable_index: Option<AVec<'a, u8>>,
-    durable_slabs: AVec<'a, (u16, AVec<'a, u8>)>,
+    live_wal: Scratch<'a, u8>,
+    durable_wal: Scratch<'a, u8>,
+    live_bgws: Scratch<'a, u8>,
+    durable_bgws: Scratch<'a, u8>,
+    live_index: Option<Scratch<'a, u8>>,
+    durable_index: Option<Scratch<'a, u8>>,
+    durable_slabs: Scratch<'a, (u16, Scratch<'a, u8>)>,
 }
 
 impl<'a> SimCrashDisk<'a> {
     fn new(alloc: Alloc<'a>) -> SimCrashDisk<'a> {
-        let mut wal = Vec::new_in(alloc);
-        write_wal_header(0, &mut wal);
         let empty_ws = WorkspaceSuperblock::empty("refs/heads/main", WAL_HEADER_LEN as u64, alloc);
         let mut bgws = Vec::new_in(alloc);
         empty_ws.encode(&mut bgws).expect("encode init bgws");
 
-        let mut durable_wal = Vec::with_capacity_in(wal.len(), alloc);
-        durable_wal.extend_from_slice(&wal);
-        let mut durable_bgws = Vec::with_capacity_in(bgws.len(), alloc);
-        durable_bgws.extend_from_slice(&bgws);
-
-        SimCrashDisk {
-            alloc,
-            live_wal: wal,
-            durable_wal,
-            live_bgws: bgws,
-            durable_bgws,
-            live_index: None,
-            durable_index: None,
-            durable_slabs: Vec::new_in(alloc),
+        with alloc = alloc {
+            let header = wal_header(0);
+            SimCrashDisk {
+                alloc,
+                live_wal: copy_bytes(&header),
+                durable_wal: copy_bytes(&header),
+                live_bgws: copy_bytes(&bgws),
+                durable_bgws: copy_bytes(&bgws),
+                live_index: None,
+                durable_index: None,
+                durable_slabs: Scratch::new(),
+            }
         }
     }
 
     fn sync_wal(&mut self) {
         self.durable_wal.clear();
-        self.durable_wal.extend_from_slice(&self.live_wal);
+        with alloc = self.alloc { self.durable_wal.extend_from_slice(&self.live_wal); }
     }
 
     fn commit_bgws_atomic(&mut self, bytes: &[u8]) {
         self.live_bgws.clear();
-        self.live_bgws.extend_from_slice(bytes);
         self.durable_bgws.clear();
-        self.durable_bgws.extend_from_slice(bytes);
+        with alloc = self.alloc {
+            self.live_bgws.extend_from_slice(bytes);
+            self.durable_bgws.extend_from_slice(bytes);
+        }
     }
 
     /// Simulates sudden power loss: tears unsynced WAL bytes to a random prefix `[durable..live]`
@@ -667,15 +674,20 @@ impl<'a> SimCrashDisk<'a> {
             self.live_wal[torn_len - 1] ^= 0xA5;
         }
         self.live_bgws.clear();
-        self.live_bgws.extend_from_slice(&self.durable_bgws);
-        if let Some(ref di) = self.durable_index {
-            let mut copy = Vec::with_capacity_in(di.len(), self.alloc);
-            copy.extend_from_slice(di);
-            self.live_index = Some(copy);
-        } else {
-            self.live_index = None;
+        let alloc = self.alloc;
+        with alloc = alloc {
+            self.live_bgws.extend_from_slice(&self.durable_bgws);
+            self.live_index = self.durable_index.as_ref().map(|di| {
+                with alloc = alloc { copy_bytes(di) }
+            });
         }
     }
+}
+
+fn copy_bytes<'a>(bytes: &[u8]) -> Scratch<'a, u8> using alloc: Alloc<'a> {
+    let mut copy = Scratch::with_capacity(bytes.len());
+    copy.extend_from_slice(bytes);
+    copy
 }
 
 /// Read-only recovered view over a `SimCrashDisk`, implementing `DualObjectStore` for verification.
@@ -683,8 +695,8 @@ struct RecoveredCrashStore<'d, 'a, P: Planted<GitEnginePlant>> {
     disk: &'d SimCrashDisk<'a>,
     alloc: Alloc<'a>,
     wal_valid_len: u64,
-    wal_by_b3: Map<B3Id, WalEntry, BuildKeyHasher, Alloc<'a>>,
-    wal_by_sha1: Map<Oid, B3Id, BuildKeyHasher, Alloc<'a>>,
+    wal_by_b3: Guarded<'a, Map<B3Id, WalEntry, BuildKeyHasher>>,
+    wal_by_sha1: Guarded<'a, Map<Oid, B3Id, BuildKeyHasher>>,
     plant: P,
 }
 
@@ -692,14 +704,17 @@ impl<'d, 'a, P: Planted<GitEnginePlant>> RecoveredCrashStore<'d, 'a, P> {
     fn open(disk: &'d SimCrashDisk<'a>, alloc: Alloc<'a>, plant: P) -> Result<(WorkspaceSuperblock<'a>, RecoveredCrashStore<'d, 'a, P>), crate::GitError> {
         let ws = WorkspaceSuperblock::decode(&disk.live_bgws, alloc)?;
         let wal = WalReader::parse(&disk.live_wal, ws.wal_valid_len)?;
-        let mut entries = Vec::new_in(alloc);
-        wal.scan_records_planted(&mut entries, plant)?;
-        let mut wal_by_b3 = Map::new(MapOpts { hasher: BuildKeyHasher::default(), alloc, capacity: Some(entries.len()) });
-        let mut wal_by_sha1 = Map::new(MapOpts { hasher: BuildKeyHasher::default(), alloc, capacity: Some(entries.len()) });
-        for e in entries {
-            wal_by_b3.insert(e.id.b3, e);
-            wal_by_sha1.insert(e.id.sha1, e.id.b3);
-        }
+        let (wal_by_b3, wal_by_sha1) = with alloc = alloc {
+            let mut entries = Scratch::new();
+            wal.scan_records_planted(&mut entries, plant)?;
+            let mut by_b3 = guard(Map::with_capacity_and_hasher(entries.len(), BuildKeyHasher::default()), alloc);
+            let mut by_sha1 = guard(Map::with_capacity_and_hasher(entries.len(), BuildKeyHasher::default()), alloc);
+            for &e in entries.iter() {
+                by_b3.0.insert(e.id.b3, e);
+                by_sha1.0.insert(e.id.sha1, e.id.b3);
+            }
+            (by_b3, by_sha1)
+        };
         let wal_valid_len = ws.wal_valid_len;
         Ok((ws, RecoveredCrashStore { disk, alloc, wal_valid_len, wal_by_b3, wal_by_sha1, plant }))
     }
@@ -712,29 +727,29 @@ impl<'d, 'a, P: Planted<GitEnginePlant>> RecoveredCrashStore<'d, 'a, P> {
 
 impl<'a, P: Planted<GitEnginePlant>> DualObjectStore<'a> for RecoveredCrashStore<'_, 'a, P> {
     fn has_b3(&self, id: &B3Id) -> bool {
-        self.wal_by_b3.contains_key(id) || self.dual_index().is_some_and(|idx| idx.lookup_b3(id).is_some())
+        self.wal_by_b3.0.contains_key(id) || self.dual_index().is_some_and(|idx| idx.lookup_b3(id).is_some())
     }
 
     fn has_sha1(&self, oid: &Oid) -> bool {
-        self.wal_by_sha1.contains_key(oid) || self.dual_index().is_some_and(|idx| idx.lookup_sha1(oid).is_some())
+        self.wal_by_sha1.0.contains_key(oid) || self.dual_index().is_some_and(|idx| idx.lookup_sha1(oid).is_some())
     }
 
     fn b3_to_sha1(&self, id: &B3Id) -> Option<Oid> {
-        if let Some(e) = self.wal_by_b3.get(id) {
+        if let Some(e) = self.wal_by_b3.0.get(id) {
             return Some(e.id.sha1);
         }
         self.dual_index().and_then(|idx| idx.lookup_b3(id)).map(|r| r.id.sha1)
     }
 
     fn sha1_to_b3(&self, oid: &Oid) -> Option<B3Id> {
-        if let Some(&b3) = self.wal_by_sha1.get(oid) {
+        if let Some(&b3) = self.wal_by_sha1.0.get(oid) {
             return Some(b3);
         }
         self.dual_index().and_then(|idx| idx.lookup_sha1(oid)).map(|r| r.id.b3)
     }
 
     fn read_b3<'s>(&'s self, id: &B3Id, out: &mut AVec<'a, u8>) -> Result<Option<(ObjectKind, SlabPayload<'s>)>, crate::GitError> {
-        if let Some(e) = self.wal_by_b3.get(id) {
+        if let Some(e) = self.wal_by_b3.0.get(id) {
             let wal = WalReader::parse(&self.disk.live_wal, self.wal_valid_len)?;
             let rec = wal.read_at_planted(e.offset, 16 << 20, self.alloc, out, self.plant)?;
             return Ok(Some((rec.kind, rec.payload)));
@@ -750,7 +765,7 @@ impl<'a, P: Planted<GitEnginePlant>> DualObjectStore<'a> for RecoveredCrashStore
     }
 
     fn blob_len_b3(&self, id: &B3Id) -> Option<u64> {
-        if let Some(e) = self.wal_by_b3.get(id) {
+        if let Some(e) = self.wal_by_b3.0.get(id) {
             return Some(u64::from(e.raw_len));
         }
         self.dual_index().and_then(|idx| idx.lookup_b3(id)).map(|r| u64::from(r.raw_len))
@@ -804,9 +819,10 @@ fn verify_reachable_tree<'a, P: Planted<GitEnginePlant>>(
 /// appends, `BGWS` v1 atomic superblock flips, and `BGOB` v2 / `BGIX` v2 compactions ALWAYS
 /// recovers cleanly to either the exact pre-op or post-op state with zero corrupt/missing objects,
 /// and any single-bit corruption inside a committed WAL record is refused by CRC-32.
+const FILES: [&str; 5] = ["src/a.rs", "src/b.rs", "Cargo.toml", "notes/x.md", "bin/run.sh"];
+
 fn run_wal_crash_recovery_dst<P: Planted<GitEnginePlant>>(plant: P) {
     let alloc = test_alloc();
-    const FILES: [&str; 5] = ["src/a.rs", "src/b.rs", "Cargo.toml", "notes/x.md", "bin/run.sh"];
 
     check(Config::cases(48), |tape| {
         let mut disk = SimCrashDisk::new(alloc);
@@ -828,11 +844,13 @@ fn run_wal_crash_recovery_dst<P: Planted<GitEnginePlant>>(plant: P) {
             // Capture newly written objects from `put_file` by diffing `mem` before/after!
             let mut before_ids = Vec::new_in(alloc);
             mem.list_dual_ids(&mut before_ids).expect("before");
-            let mut before_set: Map<B3Id, (), BuildKeyHasher, Alloc<'_>> =
-                Map::new(MapOpts { hasher: BuildKeyHasher::default(), alloc, capacity: Some(before_ids.len()) });
-            for d in &before_ids {
-                before_set.insert(d.b3, ());
-            }
+            let before_set = with alloc = alloc {
+                let mut set = guard(Set::with_capacity_and_hasher(before_ids.len(), BuildKeyHasher::default()), alloc);
+                for d in &before_ids {
+                    set.0.insert(d.b3);
+                }
+                set
+            };
 
             let new_root = MerkleVfs::put_file(&mut mem, committed_root.b3, path, mode, &body, alloc)
                 .expect("put_file");
@@ -840,18 +858,21 @@ fn run_wal_crash_recovery_dst<P: Planted<GitEnginePlant>>(plant: P) {
             // Append every newly created object to `live_wal` (unsynced yet!).
             let mut after_ids = Vec::new_in(alloc);
             mem.list_dual_ids(&mut after_ids).expect("after");
-            let mut obj_buf = Vec::new_in(alloc);
+            let mut obj_buf = with alloc = alloc { Scratch::new() };
             let comp = if tape.coin("zstd") {
                 SlabCompression::AutoZstd
             } else {
                 SlabCompression::RawOnly
             };
             for d in &after_ids {
-                if before_set.contains_key(&d.b3) {
+                if before_set.0.contains(&d.b3) {
                     continue;
                 }
-                let kind = mem.read_b3_into(&d.b3, &mut obj_buf).expect("read").expect("present");
-                append_wal_record(*d, kind, &obj_buf, comp, alloc, &mut disk.live_wal).expect("wal append");
+                with alloc = alloc {
+                    let kind = mem.read_canonical_into(&d.b3, &mut obj_buf).expect("read").expect("present");
+                    encode_record_v2(*d, kind, &obj_buf, comp, crate::GitFile::Wal, &mut disk.live_wal)
+                        .expect("wal append");
+                }
             }
             let new_wal_len = disk.live_wal.len() as u64;
 
@@ -914,13 +935,13 @@ fn run_wal_crash_recovery_dst<P: Planted<GitEnginePlant>>(plant: P) {
                 let wal_reader = WalReader::parse(&disk.durable_wal, ws_cur.wal_valid_len).expect("wal");
                 let compacted = compact_wal_to_slab_v2(existing_idx, wal_reader, next_slab_id, alloc)
                     .expect("compact");
-                disk.durable_slabs.push((next_slab_id, compacted.slab_bytes));
+                with alloc = alloc {
+                    disk.durable_slabs.push((next_slab_id, copy_bytes(&compacted.slab_bytes)));
+                    disk.live_index = Some(copy_bytes(&compacted.index_bytes));
+                    disk.durable_index = Some(copy_bytes(&compacted.index_bytes));
+                }
                 next_slab_id += 1;
-                let mut idx_copy = Vec::with_capacity_in(compacted.index_bytes.len(), alloc);
-                idx_copy.extend_from_slice(&compacted.index_bytes);
-                disk.live_index = Some(compacted.index_bytes);
-                disk.durable_index = Some(idx_copy);
-                disk.live_wal = compacted.fresh_wal_bytes;
+                disk.live_wal = with alloc = alloc { copy_bytes(&compacted.fresh_wal_bytes) };
                 disk.sync_wal();
                 let mut next_ws = ws_cur;
                 next_ws.wal_valid_len = WAL_HEADER_LEN as u64;

@@ -23,12 +23,15 @@ enum TestIgnore {
     /// The test made the refusal to read its printed line: the line is asserted and printed,
     /// and the refusal has no other use.
     LineAsserted,
+    /// The test injected ENOSPC and verified the closing commit refused.
+    ClosingCommitRefused,
 }
 
 impl bstd::error::Why for TestIgnore {
     fn id(self) -> &'static str {
         match self {
             TestIgnore::LineAsserted => "line-asserted: the test built the refusal to assert its printed line, which it did; the refusal has no other use",
+            TestIgnore::ClosingCommitRefused => "closing-commit-refused: the test verified that the closing commit failed with space exhausted",
         }
     }
 }
@@ -298,7 +301,8 @@ fn pending_roots_suppress_mid_transaction_auto_flush_under_enospc() {
     place.put(ptr_v2, false, &value(4)).expect("put ptr v2");
     place.pin("engine.ws", &[ptr_v2]).expect("stage head v2");
     drop(place);
-    assert!(after_answer(&test_cx(), &lent, 0).is_err(), "closing commit must fail on ENOSPC");
+    let error = after_answer(&test_cx(), &lent, 0).expect_err("closing commit must fail on ENOSPC");
+    bstd::error::ignored(error, TestIgnore::ClosingCommitRefused);
 
     // Free space and reopen: V1's head AND V1's reach root must BOTH still match V1 atomically!
     let mut sim = back(lent);

@@ -511,6 +511,8 @@ fn a_deferred_compile_keeps_each_version_of_a_rewritten_source() {
 #[test]
 fn compiler_probe_cwd_validation_accepts_out_dir_subdirs_and_rejects_escapes() {
     let alloc = blaze_own::testing::heap().alloc();
+    let relative = |cwd: &str, base: &str| with alloc = alloc { guest_dir_under_rel(cwd, base) };
+    let classify = |cwd: &str, mount: &str, out_dir: &str| with alloc = alloc { classify_probe_cwd(cwd, mount, out_dir) };
     let mount = "/package";
     let out_dir = "/target/debug/build/aws-lc-sys-0123456789abcdef/out";
 
@@ -523,15 +525,14 @@ fn compiler_probe_cwd_validation_accepts_out_dir_subdirs_and_rejects_escapes() {
         ("/target/debug/build/aws-lc-sys-0123456789abcdef/out/a/b/", "a/b"),
         ("/target/debug/build/aws-lc-sys-0123456789abcdef/out/./a//b/c", "a/b/c"),
     ] {
-        let rel = guest_dir_under_rel(ok_sub, out_dir, alloc)
+        let rel = relative(ok_sub, out_dir)
             .unwrap_or_else(|| panic!("guest_dir_under_rel must accept `{ok_sub}`"));
-        assert_eq!(rel.as_str(), want_rel, "normalized rel for `{ok_sub}`");
-        let rel_trail = guest_dir_under_rel(ok_sub, "/target/debug/build/aws-lc-sys-0123456789abcdef/out/", alloc)
+        assert_eq!(rel.0.as_str(), want_rel, "normalized rel for `{ok_sub}`");
+        let rel_trail = relative(ok_sub, "/target/debug/build/aws-lc-sys-0123456789abcdef/out/")
             .unwrap_or_else(|| panic!("trailing slash on base: `{ok_sub}`"));
-        assert_eq!(rel_trail.as_str(), want_rel);
-        assert_eq!(
-            classify_probe_cwd(ok_sub, mount, out_dir, alloc),
-            ProbeCwd::OutSubdir(blaze_own::String::from_str_in(want_rel, alloc)),
+        assert_eq!(rel_trail.0.as_str(), want_rel);
+        assert!(
+            matches!(classify(ok_sub, mount, out_dir), ProbeCwd::OutSubdir(path) if path.0.as_str() == want_rel),
             "classify_probe_cwd must return OutSubdir for `{ok_sub}`"
         );
     }
@@ -548,10 +549,9 @@ fn compiler_probe_cwd_validation_accepts_out_dir_subdirs_and_rejects_escapes() {
         "/target/debug/build/aws-lc-sys-0123456789abcdef/out/.",
         "/target/debug/build/aws-lc-sys-0123456789abcdef/out//",
     ] {
-        assert!(guest_dir_under_rel(ok_same, out_dir, alloc).is_none(), "guest_dir_under_rel must not treat `{ok_same}` as strict subdir");
-        assert_eq!(
-            classify_probe_cwd(ok_same, mount, out_dir, alloc),
-            ProbeCwd::MountOrOutDir,
+        assert!(relative(ok_same, out_dir).is_none(), "guest_dir_under_rel must not treat `{ok_same}` as strict subdir");
+        assert!(
+            matches!(classify(ok_same, mount, out_dir), ProbeCwd::MountOrOutDir),
             "classify_probe_cwd must accept `{ok_same}`"
         );
     }
@@ -578,21 +578,20 @@ fn compiler_probe_cwd_validation_accepts_out_dir_subdirs_and_rejects_escapes() {
         "/target/debug/build/aws-lc-sys-0123456789abcdef/out/out-c11\0",
         "/package\0",
     ] {
-        assert!(guest_dir_under_rel(bad, out_dir, alloc).is_none(), "guest_dir_under_rel must reject `{bad:?}`");
-        assert_eq!(
-            classify_probe_cwd(bad, mount, out_dir, alloc),
-            ProbeCwd::Disallowed,
+        assert!(relative(bad, out_dir).is_none(), "guest_dir_under_rel must reject `{bad:?}`");
+        assert!(
+            matches!(classify(bad, mount, out_dir), ProbeCwd::Disallowed),
             "classify_probe_cwd must reject `{bad:?}`"
         );
     }
 
     // Degenerate bases (root-only, empty, relative, NUL, traversal) must never match.
-    assert!(guest_dir_under_rel("/tmp", "/", alloc).is_none());
-    assert!(guest_dir_under_rel("/tmp", "///./", alloc).is_none());
-    assert!(guest_dir_under_rel("/out/sub", "", alloc).is_none());
-    assert!(guest_dir_under_rel("/out/sub", "out", alloc).is_none());
-    assert!(guest_dir_under_rel("/out/sub", "/out\0", alloc).is_none());
-    assert!(guest_dir_under_rel("/a/../out/sub", "/a/../out", alloc).is_none());
+    assert!(relative("/tmp", "/").is_none());
+    assert!(relative("/tmp", "///./").is_none());
+    assert!(relative("/out/sub", "").is_none());
+    assert!(relative("/out/sub", "out").is_none());
+    assert!(relative("/out/sub", "/out\0").is_none());
+    assert!(relative("/a/../out/sub", "/a/../out").is_none());
 }
 
 #[cfg(target_os = "linux")]

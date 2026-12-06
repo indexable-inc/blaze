@@ -7,6 +7,7 @@ use blaze_tier::record::read as read_record;
 use blaze_ladder::body_ids::{BodyIds as _, LIR_STUB_MAGIC, LirStubView, RowKind, Scratch, Walk};
 use blaze_ladder::code_records::{entry_of, statics};
 use blaze_ladder::front2::program::lazy::SharedLazyFrontHandle;
+use blaze_ladder::front2::source::NamesSource as _;
 use blaze_ladder::run::RunError;
 use blaze_ladder::run::closure::SharedTyping;
 use blaze_ladder::run::make_one::export_lto::{
@@ -16,7 +17,7 @@ use blaze_ladder::run::make_one::export_lto::{
     optimize_export_all_par_with_calls,
 };
 use blaze_ladder::run::make_one::{EmitMode, MOST_WALKED};
-use blaze_own::{AString, AVec, Alloc, Erased, SharedAlloc, Vec};
+use blaze_own::{AVec, Alloc, Erased, SharedAlloc, Vec};
 use blaze_typeck::ItemKey;
 use bstd::Cx;
 use bstd::mem::Frame;
@@ -1171,11 +1172,11 @@ impl<'c, 'm, 'w, 'o, 'i, 'id, 'p, 'f, 'r, 'g, D: blaze_core::Driver>
         why: &dyn core::fmt::Display,
         frame: &Frame,
         heap: &'static blaze_own::Heap,
-    ) -> AString<'static> {
+    ) -> super::error::ErrorText {
         owned_fmt(format_args!("{why}"), frame, heap.alloc())
     }
 
-    fn format_lent(&self, why: blaze_cas::plain::LentError) -> AString<'static> {
+    fn format_lent(&self, why: blaze_cas::plain::LentError) -> super::error::ErrorText {
         let shown = Self::format_display_in(&why, self.frame, self.heap);
         bstd::error::ignored(why, Ignore::KeptAsWords);
         shown
@@ -1516,7 +1517,7 @@ pub(super) fn persist_public_toolchain_opt_record<D: blaze_core::Driver>(
     lent: &blaze_cas::plain::Lent<D, crate::store::plain_place::StoreAlloc>,
     opt_key: blaze_cas::Key,
     record: &[u8],
-    dep_typed_toolchain: &mut AVec<'_, blaze_cas::Key>,
+    dep_typed_toolchain: &mut crate::guarded::Scratch<'_, blaze_cas::Key>,
     heap: &'static blaze_own::Heap,
 ) -> Result<bool, CliError> {
     if !is_positionless_opt_record(record) {
@@ -1530,7 +1531,7 @@ pub(super) fn persist_public_toolchain_opt_record<D: blaze_core::Driver>(
     let (saved, _) = crate::own_process::save_opt_cas_public(lent, opt_key, record).map_err(|why| {
         box_err(ExportCliError::KeepStore { class: "public toolchain opt code", why }, heap)
     })?;
-    dep_typed_toolchain.push(saved);
+    with alloc = heap.alloc() { dep_typed_toolchain.push(saved); }
     Ok(true)
 }
 
@@ -1572,15 +1573,15 @@ pub(super) fn prepare_export_pgo<'pgo, 'a, D: blaze_core::Driver>(
     build_shape: blaze_ids::ContentId,
     persisted_pgo: Option<AVec<'pgo, u8>>,
     current_identities: &[blaze_lir::pgo::BodyIdentity],
-    dep_typed_program: &mut AVec<'_, blaze_cas::Key>,
+    dep_typed_program: &mut crate::guarded::Scratch<'_, blaze_cas::Key>,
     alloc: Alloc<'a>,
     heap: &'static blaze_own::Heap,
 ) -> Result<PreparedExportPgo<'pgo, 'a>, CliError> {
     let bpg2_ptr = crate::pgo_store::bpg2_ptr_key(build_shape);
     let bpg2_loaded = match crate::pgo_store::load_bpg2(lent, &bpg2_ptr, alloc) {
         Ok(Some((bpg2_rec_key, _bpg2_bytes))) => {
-            dep_typed_program.push(bpg2_ptr);
-            dep_typed_program.push(bpg2_rec_key);
+            with alloc = heap.alloc() { dep_typed_program.push(bpg2_ptr); }
+            with alloc = heap.alloc() { dep_typed_program.push(bpg2_rec_key); }
             true
         }
         Ok(None) => false,
@@ -1639,6 +1640,11 @@ pub(super) struct ExportLtoPhaseOut {
     pub(super) unified_stats: crate::run_parent::UnifiedFastPathStats,
 }
 
+enum DirectCallSource<'r> {
+    Record(&'r [u8]),
+    LirStub(&'r [u8]),
+}
+
 /// Phase 2 of `export_program`: runs whole-program all-crate ThinLTO + host-ISA opt emission,
 /// persists walk-built `BLZLIR02` payloads, walks any post-LTO newly discovered symbols, flushes
 /// pending dep/toolchain records, and releases walk-only buffers before assembly/linking.
@@ -1675,19 +1681,19 @@ pub(super) fn run_export_lto_phase<'a, 'f, 'p, 'n, 'uh, 'ut, D: blaze_core::Driv
     next_row: &mut usize,
     lent: &blaze_cas::plain::Lent<D, crate::store::plain_place::StoreAlloc>,
     codes: &mut HomeCodeStore<'_, D>,
-    row_lir_keys: Vec<Option<[u8; 32]>, SharedAlloc<'static>>,
+    row_lir_keys: crate::guarded::Scratch<'static, Option<[u8; 32]>>,
     persisted_pgo: Option<AVec<'_, u8>>,
     mut pending_typed_batches: Vec<crate::engine_body_record::WorkerTypedBatch, SharedAlloc<'static>>,
     mut pending_body_ir_puts: Vec<DepBodyIrRecord, SharedAlloc<'static>>,
-    dep_typed_program: &mut AVec<'a, blaze_cas::Key>,
-    dep_typed_toolchain: &mut AVec<'a, blaze_cas::Key>,
+    dep_typed_program: &mut crate::guarded::Scratch<'a, blaze_cas::Key>,
+    dep_typed_toolchain: &mut crate::guarded::Scratch<'a, blaze_cas::Key>,
     maker: &mut SerialMaker<'n, crate::run_ids::Runnable, SharedTyping<crate::engine_body_record::StoreTyped<'n>>>,
     mut unified: ExportUnifiedState<'uh, 'ut, 'n>,
     mut verified: crate::test_cache::VerifiedCache,
     mut edge_recorder: WalkEdgeRecorder<'a>,
     mut scratch: Scratch<'a>,
     mut row_scratch: Frame,
-    outcomes: &mut AVec<'a, RowOutcome>,
+    outcomes: &mut crate::guarded::Scratch<'a, RowOutcome>,
     counts: &mut ExportWalkCounts,
     top_stats: Option<&mut CompileTopStats>,
     phases: &Phases,
@@ -1711,15 +1717,12 @@ pub(super) fn run_export_lto_phase<'a, 'f, 'p, 'n, 'uh, 'ut, D: blaze_core::Driv
         "thin-lto",
         0,
     );
-    enum DirectCallSource<'r> {
-        Record(&'r [u8]),
-        LirStub(&'r [u8]),
-    }
-    let mut eligible_rows: AVec<'_, usize> = Vec::with_capacity_in(outcomes.len(), heap.alloc());
-    let mut row_call_sources: AVec<'_, Option<DirectCallSource<'_>>> = Vec::with_capacity_in(outcomes.len(), heap.alloc());
+    let alloc = heap.alloc();
+    let mut eligible_rows = with alloc = alloc { crate::guarded::Scratch::with_capacity(outcomes.len()) };
+    let mut row_call_sources = with alloc = alloc { crate::guarded::Scratch::with_capacity(outcomes.len()) };
     for (row, outcome) in outcomes.iter().enumerate() {
         let call_src = if walk.kind(row) == RowKind::Instance && !matches!(outcome, RowOutcome::UnbuiltStub(_)) {
-            eligible_rows.push(row);
+            with alloc = alloc { eligible_rows.push(row); }
             match outcome {
                 RowOutcome::Keyed(key) => entry_of(&*codes, *key)
                     .ok()
@@ -1745,20 +1748,21 @@ pub(super) fn run_export_lto_phase<'a, 'f, 'p, 'n, 'uh, 'ut, D: blaze_core::Driv
         } else {
             None
         };
-        row_call_sources.push(call_src);
+        with alloc = alloc { row_call_sources.push(call_src); }
     }
-    let mut current_pgo_identities: AVec<'_, blaze_lir::pgo::BodyIdentity> = Vec::with_capacity_in(
-        if persisted_pgo.is_some() { eligible_rows.len() } else { 0 },
-        heap.alloc(),
-    );
+    let mut current_pgo_identities = with alloc = alloc {
+        crate::guarded::Scratch::with_capacity(if persisted_pgo.is_some() { eligible_rows.len() } else { 0 })
+    };
     if persisted_pgo.is_some() {
         for &row in eligible_rows.as_slice() {
             let sym = walk.symbol(row).0;
-            current_pgo_identities.push(blaze_lir::pgo::BodyIdentity {
-                body: blaze_lir::body::BodyId(sym),
-                item_path_hash: sym,
-                cfg_shape_digest: [0u8; 32],
-            });
+            with alloc = alloc {
+                current_pgo_identities.push(blaze_lir::pgo::BodyIdentity {
+                    body: blaze_lir::body::BodyId(sym),
+                    item_path_hash: sym,
+                    cfg_shape_digest: [0u8; 32],
+                });
+            }
         }
     }
     let prepared_pgo = prepare_export_pgo(
@@ -1848,7 +1852,6 @@ pub(super) fn run_export_lto_phase<'a, 'f, 'p, 'n, 'uh, 'ut, D: blaze_core::Driv
                 return box_err(ExportCliError::LtoCache(cache_err), heap);
             }
             let shown = if let blaze_ladder::run::make_one::export_lto::ExportLtoError::Record { symbol, .. } = &why {
-                use blaze_ladder::front2::source::NamesSource as _;
                 if let Some(lib) = (0..walk.len())
                     .find(|&r| walk.symbol(r).0 == *symbol)
                     .and_then(|r| records.key_beginning(walk.tabled(r).0.to_be_bytes()))
@@ -1876,7 +1879,7 @@ pub(super) fn run_export_lto_phase<'a, 'f, 'p, 'n, 'uh, 'ut, D: blaze_core::Driv
     drop(lto_progress);
     drop(row_lir_keys);
     let lto_touched_toolchain_any = !lto_touched_toolchain.is_empty();
-    dep_typed_toolchain.extend_from_slice(lto_touched_toolchain.as_slice());
+    with alloc = heap.alloc() { dep_typed_toolchain.extend_from_slice(lto_touched_toolchain.as_slice()); }
     let lto_times = lto_out.times;
     let lto_bodies = lto_out.optimized_bodies;
     let lto_inlined = lto_out.total_inlined;
@@ -1906,7 +1909,7 @@ pub(super) fn run_export_lto_phase<'a, 'f, 'p, 'n, 'uh, 'ut, D: blaze_core::Driv
                         })?
                         == Some(code_tag);
                     if already_saved {
-                        dep_typed_toolchain.push(opt_key);
+                        with alloc = heap.alloc() { dep_typed_toolchain.push(opt_key); }
                     } else {
                         let held = lent.get(&cas_key).map_err(|why| {
                             box_err(ExportCliError::KeepStore { class: "public toolchain opt code read", why }, heap)
@@ -2014,7 +2017,7 @@ pub(super) fn run_export_lto_phase<'a, 'f, 'p, 'n, 'uh, 'ut, D: blaze_core::Driv
         } else {
             0
         };
-        let mut extra_row_lir_keys: Vec<Option<[u8; 32]>, SharedAlloc<'static>> = Vec::new_in(heap.shared());
+        let mut extra_row_lir_keys = with alloc = heap.alloc() { crate::guarded::Scratch::new() };
         walk_remaining_parallel(
             cx,
             clock,
@@ -2110,7 +2113,27 @@ pub(super) fn run_export_lto_phase<'a, 'f, 'p, 'n, 'uh, 'ut, D: blaze_core::Driv
 
 #[cfg(test)]
 mod tests {
+    use blaze_cas::plain::{Liveness, Namespace, Settings as StoreSettings};
+    use blaze_core::FileName;
+    use blaze_core::sim::{Faults, Sim};
+    use blaze_emit::opt::bolt::BranchEntropyEntry;
+    use blaze_ids::ContentId;
+    use blaze_keyed::kind::ReservedTag;
+    use blaze_lir::body::BodyId;
+    use blaze_lir::pgo::{BodyIdentity, BodyWeight, PgoSiteTable};
+
+    use crate::store::plain_place::{Facts, config, open};
+
     use super::*;
+
+    #[derive(Clone, Copy)]
+    struct CorruptPgoRefused;
+
+    impl bstd::error::Why for CorruptPgoRefused {
+        fn id(self) -> &'static str {
+            "corrupt-pgo-refused: the test verified that corrupt profile data was rejected"
+        }
+    }
 
     #[test]
     fn lto_worker_scratch_reset_avoids_madvise_trim_below_ceiling() {
@@ -2125,9 +2148,11 @@ mod tests {
                 trims += 1;
             }
             let erased = Erased::new(&scratch);
-            let mut buf: Vec<u8, Alloc<'_>> = Vec::with_capacity_in(warm_bytes, erased.handle());
-            buf.resize(warm_bytes, 0x5A);
-            core::hint::black_box(buf.as_slice());
+            with alloc = erased.handle() {
+                let mut buf = crate::guarded::Scratch::with_capacity(warm_bytes);
+                buf.resize(warm_bytes, 0x5Au8);
+                core::hint::black_box(buf.as_slice());
+            }
         }
         bstd::test::assert_eq!(trims, 0, "worker scratch reset below 256 MiB must trigger zero per-fn madvise trims");
         assert!(
@@ -2140,9 +2165,11 @@ mod tests {
         {
             let erased = Erased::new(&scratch);
             let outlier = EXPORT_LTO_WORKER_TRIM.saturating_add(8 << 20);
-            let mut buf: Vec<u8, Alloc<'_>> = Vec::with_capacity_in(outlier, erased.handle());
-            buf.resize(outlier, 0xA5);
-            core::hint::black_box(buf.as_slice());
+            with alloc = erased.handle() {
+                let mut buf = crate::guarded::Scratch::with_capacity(outlier);
+                buf.resize(outlier, 0xA5u8);
+                core::hint::black_box(buf.as_slice());
+            }
         }
         assert!(
             reset_lto_worker_scratch(&mut scratch),
@@ -2173,17 +2200,6 @@ mod tests {
 
     #[test]
     fn prepare_export_pgo_resolves_stale_bpg1_loads_bpg2_and_refuses_corrupt() {
-        use blaze_cas::plain::{Liveness, Namespace, Settings as StoreSettings};
-        use blaze_core::FileName;
-        use blaze_core::sim::{Faults, Sim};
-        use blaze_emit::opt::bolt::BranchEntropyEntry;
-        use blaze_ids::ContentId;
-        use blaze_keyed::kind::ReservedTag;
-        use blaze_lir::body::BodyId;
-        use blaze_lir::pgo::{BodyIdentity, BodyWeight, PgoSiteTable};
-
-        use crate::store::plain_place::{Facts, config, open};
-
         let heap = blaze_own::testing::heap();
         let alloc = heap.alloc();
         let sim = Sim::new(55, Faults::default());
@@ -2260,7 +2276,7 @@ mod tests {
                 cfg_shape_digest: shape_bar,
             },
         ];
-        let mut rooted: AVec<'_, blaze_cas::Key> = Vec::new_in(alloc);
+        let mut rooted = with alloc = alloc { crate::guarded::Scratch::new() };
         let Ok(prepared) = prepare_export_pgo(
             &lent,
             shape,
@@ -2285,11 +2301,12 @@ mod tests {
         // Corrupt BPG1 must fail loudly.
         let mut bad_bpg1 = Vec::new_in(alloc);
         bad_bpg1.extend_from_slice(b"NOPE_CORRUPT");
-        assert!(
+        let Err(error) =
             prepare_export_pgo(&lent, shape, Some(bad_bpg1), &current_ids, &mut rooted, alloc, heap)
-                .is_err(),
-            "corrupt BPG1 must fail loudly"
-        );
+        else {
+            panic!("corrupt BPG1 must fail loudly");
+        };
+        bstd::error::ignored(error, CorruptPgoRefused);
 
         // Corrupt BPG2 sidecar in CAS must fail loudly rather than being silently ignored.
         let corrupt_bpg2 = b"BPG2_CORRUPT_SIDECAR_BYTES_INVALID_DIGEST_0000000000000000";
@@ -2301,10 +2318,11 @@ mod tests {
         let Ok(_) = lent.point(tag, &bpg2_ptr, &corrupt_key) else {
             panic!("point corrupt");
         };
-        assert!(
-            prepare_export_pgo(&lent, shape, None, &current_ids, &mut rooted, alloc, heap).is_err(),
-            "corrupt BPG2 sidecar must fail loudly"
-        );
+        let Err(error) = prepare_export_pgo(&lent, shape, None, &current_ids, &mut rooted, alloc, heap)
+        else {
+            panic!("corrupt BPG2 sidecar must fail loudly");
+        };
+        bstd::error::ignored(error, CorruptPgoRefused);
     }
 
     #[test]

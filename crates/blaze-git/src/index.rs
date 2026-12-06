@@ -14,6 +14,7 @@ use blaze_git_fetch::Oid;
 use blaze_memchr::memchr;
 use blaze_own::{AVec, Alloc, Vec, planted::Planted};
 
+use crate::guarded::Scratch;
 use crate::{ErrorKind, GitError, GitFile, GitStatusPlant, Limits};
 
 /// One entry in `.git/index`.
@@ -90,7 +91,7 @@ pub struct CacheTreeNode {
 
 /// Parsed recursive `TREE` cache-tree extension.
 pub struct CacheTree<'a> {
-    pub nodes: AVec<'a, CacheTreeNode>,
+    pub nodes: Scratch<'a, CacheTreeNode>,
 }
 
 impl<'a> CacheTree<'a> {
@@ -136,7 +137,7 @@ pub struct ParsedIndex<'i, 'a> {
     /// Original index bytes (used to slice v2/v3 paths and cache-tree names).
     raw: &'i [u8],
     /// Flat path buffer populated only for v4 prefix-compressed indexes.
-    v4_paths: AVec<'a, u8>,
+    v4_paths: Scratch<'a, u8>,
     is_v4: bool,
     /// Normal (stage 0) entries in sorted byte order.
     pub entries: AVec<'a, IndexEntry>,
@@ -302,49 +303,45 @@ impl<'a> IndexView<'a> {
 
 /// Owned parsed index parts (keeps raw bytes + parsed tables together so `.git/index` is parsed
 /// once per status run).
-pub struct OwnedIndex<'a> {
-    pub raw: AVec<'a, u8>,
-    pub v4_paths: AVec<'a, u8>,
-    pub is_v4: bool,
-    pub entries: AVec<'a, IndexEntry>,
-    pub conflicts: AVec<'a, ConflictEntry>,
-    pub conflicted_count: u32,
-    pub cache_tree: Option<CacheTree<'a>>,
-    pub version: u32,
+pub(crate) struct OwnedIndex<'a> {
+    raw: Scratch<'a, u8>,
+    v4_paths: Scratch<'a, u8>,
+    is_v4: bool,
+    entries: Scratch<'a, IndexEntry>,
+    conflicts: Scratch<'a, ConflictEntry>,
+    cache_tree: Option<CacheTree<'a>>,
 }
 
 impl<'a> OwnedIndex<'a> {
-    pub fn parse(
-        raw: AVec<'a, u8>,
+    pub(crate) fn parse(
+        raw: Scratch<'a, u8>,
         limits: Limits,
-        alloc: Alloc<'a>,
         plant: impl Planted<GitStatusPlant>,
-    ) -> Result<OwnedIndex<'a>, GitError> {
-        let parsed = parse_index(&raw, limits, alloc, plant)?;
-        let ParsedIndex {
+    ) -> Result<OwnedIndex<'a>, GitError> using alloc: Alloc<'a> {
+        let (version, count) = index_header(&raw, limits)?;
+        let mut entries = Scratch::with_capacity(count as usize);
+        let mut conflicts = Scratch::new();
+        let IndexMetadata {
             v4_paths,
-            is_v4,
-            entries,
-            conflicts,
-            conflicted_count,
             cache_tree,
-            version,
             ..
-        } = parsed;
+        } = parse_index_body(&raw, limits, version, count, plant, |entry| {
+            with alloc = alloc { entries.push(entry) }
+        }, |conflict| {
+            with alloc = alloc { conflicts.push(conflict) }
+        })?;
         Ok(OwnedIndex {
             raw,
             v4_paths,
-            is_v4,
+            is_v4: version == 4,
             entries,
             conflicts,
-            conflicted_count,
             cache_tree,
-            version,
         })
     }
 
     #[inline]
-    pub fn view(&self) -> IndexView<'_> {
+    pub(crate) fn view(&self) -> IndexView<'_> {
         IndexView {
             raw: &self.raw,
             v4_paths: &self.v4_paths,
@@ -398,6 +395,29 @@ pub fn parse_index<'i, 'a>(
     alloc: Alloc<'a>,
     plant: impl Planted<GitStatusPlant>,
 ) -> Result<ParsedIndex<'i, 'a>, GitError> {
+    let (version, count) = index_header(bytes, limits)?;
+    let mut entries = Vec::with_capacity_in(count as usize, alloc);
+    let mut conflicts = Vec::new_in(alloc);
+    let metadata = with alloc = alloc {
+        parse_index_body(bytes, limits, version, count, plant, |entry| {
+            entries.push(entry);
+        }, |conflict| {
+            conflicts.push(conflict);
+        })
+    }?;
+    Ok(ParsedIndex {
+        raw: bytes,
+        v4_paths: metadata.v4_paths,
+        is_v4: version == 4,
+        entries,
+        conflicts,
+        conflicted_count: metadata.conflicted_count,
+        cache_tree: metadata.cache_tree,
+        version,
+    })
+}
+
+fn index_header(bytes: &[u8], limits: Limits) -> Result<(u32, u32), GitError> {
     if bytes.len() < 12 + 20 || &bytes[..4] != b"DIRC" {
         return Err(err(0, ErrorKind::Malformed));
     }
@@ -410,17 +430,31 @@ pub fn parse_index<'i, 'a>(
         return Err(err(8, ErrorKind::TooManyEntries { count, most: limits.most_index_entries }));
     }
 
+    Ok((version, count))
+}
+
+struct IndexMetadata<'a> {
+    v4_paths: Scratch<'a, u8>,
+    conflicted_count: u32,
+    cache_tree: Option<CacheTree<'a>>,
+}
+
+fn parse_index_body<'a>(
+    bytes: &[u8],
+    limits: Limits,
+    version: u32,
+    count: u32,
+    plant: impl Planted<GitStatusPlant>,
+    mut entry_out: impl FnMut(IndexEntry),
+    mut conflict_out: impl FnMut(ConflictEntry),
+) -> Result<IndexMetadata<'a>, GitError> using alloc: Alloc<'a> {
     let end = bytes.len() - 20;
-    let mut entries = Vec::with_capacity_in(count as usize, alloc);
-    let mut conflicts: AVec<'a, ConflictEntry> = Vec::new_in(alloc);
     let is_v4 = version == 4;
-    let mut v4_paths: AVec<'a, u8> = Vec::new_in(alloc);
-    let mut prev_v4: AVec<'a, u8> = Vec::new_in(alloc);
+    let mut v4_paths = Scratch::new();
+    let mut prev_v4 = Scratch::new();
 
     let mut conflicted_count: u32 = 0;
-    let mut last_conflict_start: usize = 0;
-    let mut last_conflict_len: usize = 0;
-    let mut has_last_conflict = false;
+    let mut pending_conflict: Option<(usize, usize, u8)> = None;
 
     let mut at: usize = 12;
     for _ in 0..count {
@@ -476,7 +510,8 @@ pub fn parse_index<'i, 'a>(
             if drop > prev_v4.len() as u64 {
                 return Err(err(at, ErrorKind::Malformed));
             }
-            prev_v4.truncate(prev_v4.len() - drop as usize);
+            let kept = prev_v4.len() - drop as usize;
+            prev_v4.truncate(kept);
             let nul = memchr(0, &bytes[pos..end]).ok_or_else(|| err(pos, ErrorKind::Malformed))?;
             prev_v4.extend_from_slice(&bytes[pos..pos + nul]);
             at = pos + nul + 1;
@@ -514,34 +549,36 @@ pub fn parse_index<'i, 'a>(
         if stage > 0 {
             if !plant.has(GitStatusPlant::SkipConflictCount) {
                 let stage_bit = 1u8 << stage;
-                let same_as_last = has_last_conflict && {
+                let same_as_last = pending_conflict.is_some_and(|(start, len, _)| {
+                    let end = start + len;
                     let prev: &[u8] = if is_v4 {
-                        &v4_paths[last_conflict_start..last_conflict_start + last_conflict_len]
+                        &v4_paths[start..end]
                     } else {
-                        &bytes[last_conflict_start..last_conflict_start + last_conflict_len]
+                        &bytes[start..end]
                     };
                     prev == path_slice
-                };
+                });
                 if same_as_last {
-                    if let Some(last) = conflicts.last_mut() {
-                        last.stage_mask |= stage_bit;
+                    if let Some((_, _, mask)) = pending_conflict.as_mut() {
+                        *mask |= stage_bit;
                     }
                 } else {
                     conflicted_count = conflicted_count.saturating_add(1);
-                    conflicts.push(ConflictEntry {
-                        path_start: path_start as u32,
-                        path_len: path_len as u32,
-                        stage_mask: stage_bit,
-                    });
-                    last_conflict_start = path_start;
-                    last_conflict_len = path_len;
-                    has_last_conflict = true;
+                    if let Some((start, len, mask)) =
+                        pending_conflict.replace((path_start, path_len, stage_bit))
+                    {
+                        conflict_out(ConflictEntry {
+                            path_start: start as u32,
+                            path_len: len as u32,
+                            stage_mask: mask,
+                        });
+                    }
                 }
             }
             continue;
         }
 
-        entries.push(IndexEntry {
+        entry_out(IndexEntry {
             path_start: path_start as u32,
             path_len: path_len as u32,
             ctime_sec,
@@ -559,6 +596,13 @@ pub fn parse_index<'i, 'a>(
             assume_valid,
             skip_worktree,
             intent_to_add,
+        });
+    }
+    if let Some((start, len, mask)) = pending_conflict {
+        conflict_out(ConflictEntry {
+            path_start: start as u32,
+            path_len: len as u32,
+            stage_mask: mask,
         });
     }
 
@@ -580,22 +624,17 @@ pub fn parse_index<'i, 'a>(
         match sig {
             b"link" => return Err(err(at, ErrorKind::SplitIndexUnsupported)),
             b"TREE" => {
-                cache_tree = Some(parse_cache_tree(bytes, data_start, data_end, limits, alloc)?);
+                cache_tree = Some(parse_cache_tree(bytes, data_start, data_end, limits)?);
             }
             _ => {}
         }
         at = data_end;
     }
 
-    Ok(ParsedIndex {
-        raw: bytes,
+    Ok(IndexMetadata {
         v4_paths,
-        is_v4,
-        entries,
-        conflicts,
         conflicted_count,
         cache_tree,
-        version,
     })
 }
 
@@ -605,11 +644,10 @@ fn parse_cache_tree<'a>(
     start: usize,
     end: usize,
     limits: Limits,
-    alloc: Alloc<'a>,
-) -> Result<CacheTree<'a>, GitError> {
-    let mut nodes: AVec<'a, CacheTreeNode> = Vec::new_in(alloc);
+) -> Result<CacheTree<'a>, GitError> using alloc: Alloc<'a> {
+    let mut nodes = Scratch::<CacheTreeNode>::new();
     // Stack frames: (node_idx, remaining_children, last_child_idx).
-    let mut stack: AVec<'a, (u32, u32, u32)> = Vec::new_in(alloc);
+    let mut stack: Scratch<'a, (u32, u32, u32)> = Scratch::new();
     let mut pos = start;
 
     while pos < end {

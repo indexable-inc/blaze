@@ -29,7 +29,9 @@ use blaze_cap::{
     write_landlock_plan,
 };
 use blaze_own::fixed::FixedString;
-use blaze_own::{BrandedAlloc, DropWith, LinearGuard, UnmanagedVec, with_brand};
+use blaze_own::{Alloc, BrandedAlloc, DropWith, Erased, LinearGuard, UnmanagedVec, with_brand};
+use blaze_own::cap::Vec;
+use crate::guarded::guard;
 use blaze_text::{Put, Show, Writes};
 use bstd::Cx;
 use bstd::fs::{Content, Dir, Durable, Fs, FsError, HomeError, ReadWrite};
@@ -399,20 +401,20 @@ pub(crate) fn build_capability_policy<'id, A: Allocator>(
     }
 }
 
-/// Branded `Put` sink appending UTF-8 bytes into a borrowed [`UnmanagedVec`] (zero `core::fmt`,
-/// zero stored allocators, non-linear borrow so generic `<P: Put>` callers satisfy linear rule 4).
-struct UnmanagedBytePut<'b, 'id, 'a, A: Allocator> {
-    buf: &'b mut UnmanagedVec<'id, u8>,
-    alloc: &'a BrandedAlloc<'id, A>,
+/// Appends UTF-8 bytes to a capability vector and records allocation failure.
+struct BytePut<'b, 'a> {
+    buf: &'b mut Vec<u8>,
+    alloc: Alloc<'a>,
     failed: bool,
 }
 
-impl<'b, 'id, 'a, A: Allocator> Put for UnmanagedBytePut<'b, 'id, 'a, A> {
+impl Put for BytePut<'_, '_> {
     fn put_str(&mut self, text: &str) {
         if self.failed {
             return;
         }
-        if self.buf.try_extend_from_slice(self.alloc, text.as_bytes()).is_err() {
+        let appended = with alloc = self.alloc { self.buf.try_extend_from_slice(text.as_bytes()) };
+        if appended.is_err() {
             self.failed = true;
         }
     }
@@ -424,8 +426,8 @@ impl<'b, 'id, 'a, A: Allocator> Put for UnmanagedBytePut<'b, 'id, 'a, A> {
 pub(crate) struct PreparedCapBundle<'id> {
     pub(crate) manifest_bytes: UnmanagedVec<'id, u8>,
     pub(crate) manifest_digest: [u8; 32],
-    pub(crate) seatbelt_sbpl: UnmanagedVec<'id, u8>,
-    pub(crate) landlock_plan_text: UnmanagedVec<'id, u8>,
+    pub(crate) seatbelt_sbpl: Vec<u8>,
+    pub(crate) landlock_plan_text: Vec<u8>,
 }
 
 impl<'id> PreparedCapBundle<'id> {
@@ -433,8 +435,9 @@ impl<'id> PreparedCapBundle<'id> {
     #[blaze::consumes]
     pub(crate) fn free<A: Allocator>(self, alloc: &BrandedAlloc<'id, A>) {
         self.manifest_bytes.free(alloc);
-        self.seatbelt_sbpl.free(alloc);
-        self.landlock_plan_text.free(alloc);
+        let erased = Erased::new(alloc.alloc());
+        self.seatbelt_sbpl.drop_with(erased.handle());
+        self.landlock_plan_text.drop_with(erased.handle());
     }
 }
 
@@ -473,17 +476,13 @@ pub(crate) fn prepare_cap_bundle<'id, A: Allocator>(
     );
     let manifest_digest = blaze_blake3::hash(manifest_bytes.as_slice());
 
-    let mut seatbelt_sbpl = LinearGuard::new(
-        UnmanagedVec::new(),
-        move |v: UnmanagedVec<'id, u8>| v.free(alloc),
-    );
-    let mut landlock_plan_text = LinearGuard::new(
-        UnmanagedVec::new(),
-        move |v: UnmanagedVec<'id, u8>| v.free(alloc),
-    );
+    let erased = Erased::new(alloc.alloc());
+    let profile_alloc = erased.handle();
+    let mut seatbelt_sbpl = guard(Vec::new(), profile_alloc);
+    let mut landlock_plan_text = guard(Vec::new(), profile_alloc);
 
     if has_native_ffi {
-        let mut sbpl_sink = UnmanagedBytePut { buf: &mut *seatbelt_sbpl, alloc, failed: false };
+        let mut sbpl_sink = BytePut { buf: &mut seatbelt_sbpl.0, alloc: profile_alloc, failed: false };
         synthesize_macos_seatbelt(&policy_guard, &mut sbpl_sink);
         if sbpl_sink.failed {
             return Err(CapSandboxError::AllocFailure);
@@ -493,7 +492,7 @@ pub(crate) fn prepare_cap_bundle<'id, A: Allocator>(
             synthesize_linux_landlock(&policy_guard, alloc).map_err(CapSandboxError::Cap)?,
             move |p: LandlockPlan<'id>| p.free(alloc),
         );
-        let mut ll_sink = UnmanagedBytePut { buf: &mut *landlock_plan_text, alloc, failed: false };
+        let mut ll_sink = BytePut { buf: &mut landlock_plan_text.0, alloc: profile_alloc, failed: false };
         write_landlock_plan(&plan, &mut ll_sink);
         if ll_sink.failed {
             return Err(CapSandboxError::AllocFailure);
@@ -503,8 +502,8 @@ pub(crate) fn prepare_cap_bundle<'id, A: Allocator>(
     Ok(PreparedCapBundle {
         manifest_bytes: LinearGuard::dismiss(manifest_bytes),
         manifest_digest,
-        seatbelt_sbpl: LinearGuard::dismiss(seatbelt_sbpl),
-        landlock_plan_text: LinearGuard::dismiss(landlock_plan_text),
+        seatbelt_sbpl: seatbelt_sbpl.dismiss().0,
+        landlock_plan_text: landlock_plan_text.dismiss().0,
     })
 }
 

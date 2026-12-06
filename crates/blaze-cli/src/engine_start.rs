@@ -23,6 +23,7 @@ use blaze_drive::key::KINDS;
 use blaze_drive::{Command, Kind, Tool};
 use blaze_ids::ContentId;
 use blaze_own::Alloc;
+use blaze_world::crate_list::CrateGraph as _;
 use bstd::entry::Status;
 use bstd::out::Out;
 use bstd::Cx;
@@ -840,19 +841,17 @@ fn body_ids_last_ptr(
 /// Deterministic, checkout-path-free workspace identity derived from member `(name, /0/... root)`
 /// entries in `list`, shared across worktrees of the same repository (rules 25, 36).
 pub(crate) fn workspace_anchor_id(list: &blaze_world::crate_list::CrateList<'_>, alloc: Alloc<'_>) -> Option<ContentId> {
-    use blaze_world::crate_list::CrateGraph as _;
-
-    let mut members: blaze_own::AVec<'_, (&str, &str)> = blaze_own::Vec::new_in(alloc);
+    let mut members = with alloc = alloc { crate::guarded::Scratch::new() };
     for at in 0..list.len() {
         if list.member(at) {
-            members.push((list.name(at), list.root(at)));
+            with alloc = alloc { members.push((list.name(at), list.root(at))); }
         }
     }
     if members.is_empty() {
         return None;
     }
     members.sort_unstable();
-    members.dedup();
+    crate::guarded::dedup_sorted(&mut members);
     let mut h = blaze_ids::Hasher::new(WORKSPACE_ANCHOR_DOMAIN);
     h.update(&u64::try_from(members.len()).unwrap_or(u64::MAX).to_le_bytes());
     for (name, root) in members.iter() {
@@ -2763,17 +2762,18 @@ fn run_program_with(
 /// dependencies from it (native_image.rs `closure`, link order its own), so a crate the test
 /// does not reach is never read; the run's closure (run_names.rs `closure_in`) is a body walk's,
 /// which a test program has none of before its tests start. COST: O(crates) keys, per suite.
-fn suite_closure<'a>(list: &blaze_world::crate_list::CrateList<'_>, test: usize, alloc: Alloc<'a>) -> blaze_own::AVec<'a, crate::engine_seeds::CrateAt> {
-    use blaze_world::crate_list::CrateGraph as _;
+fn suite_closure<'a>(list: &blaze_world::crate_list::CrateList<'_>, test: usize, alloc: Alloc<'a>) -> crate::guarded::Scratch<'a, crate::engine_seeds::CrateAt> {
     // Only `key` is read (`image_for` checks the walk's crates against the keys handed).
     let at_of = |at: usize| {
         let key = list.key(at);
         crate::engine_seeds::CrateAt { prefix: key.prefix(), key, names_at: None, member: list.member(at), closed: !list.member(at), toolchain: list.toolchain(at) }
     };
-    let mut closure: blaze_own::AVec<'a, crate::engine_seeds::CrateAt> = blaze_own::Vec::with_capacity_in(list.len(), alloc);
-    closure.push(at_of(test));
-    closure.extend((0..list.len()).filter(|at| *at != test).map(at_of));
-    closure
+    with alloc = alloc {
+        let mut closure = crate::guarded::Scratch::with_capacity(list.len());
+        closure.push(at_of(test));
+        closure.extend_from_iter((0..list.len()).filter(|at| *at != test).map(at_of));
+        closure
+    }
 }
 
 /// Parses both `panic` and `overflow-checks` for `profile` (`[profile.dev]` or
@@ -3156,7 +3156,6 @@ pub(crate) fn run_tests_status(
             None => dev_profile_settings(cx, root, frame)?,
         };
         if let Some((test, dependency)) = abort_dependency(profile, list, inventory.suites.iter().map(|(_, unit)| unit.at)) {
-            use blaze_world::crate_list::CrateGraph as _;
             let shown = |at: usize| -> std::boxed::Box<str> { std::boxed::Box::from(bstd::mem::format_in!(frame, "{} {}", list.name(at), list.version(at)).as_str()) };
             return Err(CliError::Start(StartError::AbortTests { test: shown(test), dependency: shown(dependency) }));
         }
@@ -3207,7 +3206,9 @@ pub(crate) fn run_tests_status(
             specs.push(crate::test_drive::SuiteSpec { unit: *unit, builder, digests, grants_digest });
         }
         let bin_panic = blaze_ladder::panic_strategy::of_profile(profile);
-        let mut bin_digests: blaze_own::AVec<'_, (&str, [u8; 32])> = blaze_own::Vec::with_capacity_in(inventory.bins.len(), alloc);
+        let mut bin_digests = with alloc = alloc {
+            crate::guarded::Scratch::with_capacity(inventory.bins.len())
+        };
         for (_, bin_unit) in &inventory.bins {
             let bin_builder = crate::run_parent::builder_for(bin_unit.edition.name(), overflow, bin_panic, producer, isa).map_err(parent)?;
             let bin_digest = crate::test_cache::compute_unit_closure_digest(
@@ -3222,7 +3223,7 @@ pub(crate) fn run_tests_status(
                 &digest_ctx,
                 alloc,
             );
-            bin_digests.push((bin_unit.bin_name, bin_digest.suite_cert));
+            with alloc = alloc { bin_digests.push((bin_unit.bin_name, bin_digest.suite_cert)); }
         }
         drop(digest_ctx);
         drop(curr_root);
@@ -3302,7 +3303,7 @@ pub(crate) fn run_tests_status(
                         continue;
                     }
                     let closure = suite_closure(list, unit.at, alloc);
-                    let image = native_image_for_cached(cx, &mut standing, list, &closure, false, watch, frame)
+                    let image = native_image_for_cached(cx, &mut standing, list, closure.as_slice(), false, watch, frame)
                         .map(|image| image.send)
                         .map_err(|error| {
                             let refusal = crate::work::held_str(bstd::mem::format_in!(frame, "{error}").as_str(), frame);
@@ -3353,7 +3354,7 @@ pub(crate) fn run_tests_status(
                     }
                     let native = if crate::native_image::linked(list, bin_unit.at) {
                         let closure = suite_closure(list, bin_unit.at, alloc);
-                        match crate::engine_native::image_for(cx, &mut standing, &closure, watch) {
+                        match crate::engine_native::image_for(cx, &mut standing, closure.as_slice(), watch) {
                             Ok(image) => image.send,
                             Err(error) => {
                                 let shown = crate::work::held_str(
