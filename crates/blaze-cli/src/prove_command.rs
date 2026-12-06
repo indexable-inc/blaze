@@ -6052,9 +6052,9 @@ fn resolve_check_verify_scope<'a, 'f>(
         let mut root_has_workspace = false;
         let mut root_has_glob_members = false;
         match root.read_all(cx, &Path::new(manifest_rel)?, &mut root_bytes) {
-            Ok(_) => {
-                if let Ok(root_text) = core::str::from_utf8(root_bytes.as_slice())
-                    && let Err(e) = blaze_toml::Document::with_parsed(root_text, blaze_toml::Limits::CARGO, frame, |doc| {
+            Ok(_) => match core::str::from_utf8(root_bytes.as_slice()) {
+                Ok(root_text) => {
+                    if let Err(e) = blaze_toml::Document::with_parsed(root_text, blaze_toml::Limits::CARGO, frame, |doc| {
                         let tbl = doc.root();
                         if let Some(name) = tbl
                             .get("package")
@@ -6079,12 +6079,12 @@ fn resolve_check_verify_scope<'a, 'f>(
                                 }
                             }
                         }
-                        Ok::<(), CliError>(())
-                    })
-                {
-                    bstd::error::ignored(e, VerifyIgnore::FastManifestProbeFallback);
+                    }) {
+                        bstd::error::ignored(e, VerifyIgnore::FastManifestProbeFallback);
+                    }
                 }
-            }
+                Err(e) => bstd::error::ignored(e, VerifyIgnore::FastManifestProbeFallback),
+            },
             Err(e) => bstd::error::ignored(e, VerifyIgnore::FastManifestProbeFallback),
         }
 
@@ -6184,9 +6184,9 @@ fn resolve_check_verify_scope<'a, 'f>(
     let mut root_literal_members: OwnVec<&'f str, &'f Frame> = OwnVec::new_in(frame);
     let mut has_root_pkg = false;
     match root.read_all(cx, &Path::new(manifest_rel)?, &mut root_bytes) {
-        Ok(_) => {
-            if let Ok(root_text) = core::str::from_utf8(root_bytes.as_slice())
-                && let Err(e) = blaze_toml::Document::with_parsed(root_text, blaze_toml::Limits::CARGO, frame, |doc| {
+        Ok(_) => match core::str::from_utf8(root_bytes.as_slice()) {
+            Ok(root_text) => {
+                if let Err(e) = blaze_toml::Document::with_parsed(root_text, blaze_toml::Limits::CARGO, frame, |doc| {
                     let tbl = doc.root();
                     has_root_pkg = tbl.get("package").is_some();
                     if let Some(ws) = tbl.get("workspace") {
@@ -6207,12 +6207,12 @@ fn resolve_check_verify_scope<'a, 'f>(
                         }
                         all_literal_no_exclude = !any_glob && !has_exclude && !root_literal_members.is_empty();
                     }
-                    Ok::<(), CliError>(())
-                })
-            {
-                bstd::error::ignored(e, VerifyIgnore::FastManifestProbeFallback);
+                }) {
+                    bstd::error::ignored(e, VerifyIgnore::FastManifestProbeFallback);
+                }
             }
-        }
+            Err(e) => bstd::error::ignored(e, VerifyIgnore::FastManifestProbeFallback),
+        },
         Err(e) => bstd::error::ignored(e, VerifyIgnore::FastManifestProbeFallback),
     }
 
