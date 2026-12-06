@@ -33,6 +33,7 @@
 //!    check), never a second selector or the Reference tier.
 
 pub mod abi;
+pub mod aegraph;
 pub mod bolt;
 mod enc_x64;
 mod layout;
@@ -71,7 +72,7 @@ use blaze_lir::{
     bce_hoist::{BceHoistOpts, hoist_loop_bounds_checks},
     coldsplit::{partition_cold_blocks, reorder_blocks_rpo},
     defunc::{ClosedDefault, DEFAULT_MAX_AUTO_TARGETS, defunctionalize_auto},
-    egraph::{RegBudget, opt_optimize_fixpoint_core},
+    egraph::{RegBudget, hoist_loop_invariants},
     escape::{AllocRole, promote_heap_to_stack},
     func::{FnAttrs, RefId, RefKind},
     gemm::{GemmOpts, optimize_gemm_loops},
@@ -1125,11 +1126,13 @@ fn run_opt_loop_and_late_passes_with_loops<'a>(
     };
     if bce_changed || unsw_changed || ifc_changed {
         gemm_ir_changed = true;
-        let (func, _, _) = st.ran(
+        let out = st.ran(
             MidendPass::OptOptimizeFixpoint,
-            opt_optimize_fixpoint_core(st.view(), reg_budget, 2, alloc),
+            aegraph::aegraph_optimize(st.view(), aegraph::AegraphOpts::new(reg_budget.hardware_fma), alloc),
         )?;
-        st.take(MidendPass::OptOptimizeFixpoint, func)?;
+        if out.stats.any_change() || st.plants(MidendPass::OptOptimizeFixpoint) {
+            st.take(MidendPass::OptOptimizeFixpoint, out.func)?;
+        }
     }
 
     // Stage 1c: Alias-aware Memory LICM + Dead Store Elimination + post-memopt SROA/jump-thread
@@ -1240,11 +1243,13 @@ fn run_opt_loop_and_late_passes_with_loops<'a>(
                 }
             }
             if did_vectorize || did_gemm || did_simd_idiom {
-                let (func, _, _) = st.ran(
+                let out = st.ran(
                     MidendPass::OptOptimizeFixpoint,
-                    opt_optimize_fixpoint_core(st.view(), reg_budget, 2, alloc),
+                    aegraph::aegraph_optimize(st.view(), aegraph::AegraphOpts::new(reg_budget.hardware_fma), alloc),
                 )?;
-                st.take(MidendPass::OptOptimizeFixpoint, func)?;
+                if out.stats.any_change() || st.plants(MidendPass::OptOptimizeFixpoint) {
+                    st.take(MidendPass::OptOptimizeFixpoint, out.func)?;
+                }
             }
             for _ in 0..PASS_ROUNDS {
                 let o = st.ran(MidendPass::VectorizeMemchrLoops, vectorize_memchr_loops(st.view(), alloc))?;
@@ -1596,13 +1601,27 @@ pub(crate) fn optimize_opt_midend_with_verify<'i, 'a>(
         }
     }
 
-    // Stage 1: Fixed-point Aegraph + Reassociation + Strength Reduction + LICM + DCE.
-    let (optimized_func, aegraph_stats, _) = st.ran(
+    // Stage 1: Single-pass Cranelift-style Acyclic E-Graph (`aegraph`: dominator-scoped GVN +
+    // inline algebraic rewrites + constant folding + associative reassociation + strength
+    // reduction + FMA contraction + store-to-load forwarding + integrated DCE), followed by one
+    // LICM hoist pass only when natural loops exist (zero redundant multi-round fixpoint loops!).
+    let _ = max_rounds;
+    let aegraph_out = st.ran(
         MidendPass::OptOptimizeFixpoint,
-        opt_optimize_fixpoint_core(st.view(), reg_budget, max_rounds, alloc),
+        aegraph::aegraph_optimize(st.view(), aegraph::AegraphOpts::new(reg_budget.hardware_fma), alloc),
     )?;
-    if !views_equal(optimized_func.view(), st.view()) || st.plants(MidendPass::OptOptimizeFixpoint) {
-        st.take(MidendPass::OptOptimizeFixpoint, optimized_func)?;
+    let has_loops = aegraph_out.stats.natural_loops > 0;
+    if !views_equal(aegraph_out.func.view(), st.view()) || st.plants(MidendPass::OptOptimizeFixpoint) {
+        st.take(MidendPass::OptOptimizeFixpoint, aegraph_out.func)?;
+    }
+    if has_loops {
+        let (hoisted, hoisted_count) = st.ran(
+            MidendPass::OptOptimizeFixpoint,
+            hoist_loop_invariants(st.view(), alloc),
+        )?;
+        if hoisted_count > 0 {
+            st.take(MidendPass::OptOptimizeFixpoint, hoisted)?;
+        }
     }
 
     if is_mega_fn(st.view()) {
@@ -1641,8 +1660,6 @@ pub(crate) fn optimize_opt_midend_with_verify<'i, 'a>(
             }
         }
     }
-
-    let has_loops = aegraph_stats.loops.natural_loops > 0;
     run_opt_loop_and_late_passes_with_loops(
         &mut st,
         machine,

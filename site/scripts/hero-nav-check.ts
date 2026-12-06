@@ -6,7 +6,7 @@
  *
  *   overlap    its body circle is clear of every footprint (world.ts `SOLIDS`, the exact distance, nav.ts `solidDist`)
  *   apart      the two body circles do not overlap
- *   bounds     it is inside the walkable ground (`WALK`)
+ *   bounds     it is inside the walkable ground (`WALK`: the clearing, and the meadow up to the left of it)
  *   teleport   it moved no further than its top speed allows
  *   slide      a foot that is down stays where it was put down (the soles' places come from the same skeleton
  *              functions the picture uses, rig.ts): no more than `SLIDE` metres of drift while planted
@@ -19,6 +19,14 @@
  *   feet       a planted foot's sole is within `PIERCE` of the ground under it (slab tops, the path, pool floors)
  *   stuck      the fire story, once asked for, is not abandoned (both reach their marks)
  *   gave up    no more than `GIVE_UP` walk in half an hour is given up for want of a way
+ *   roamed     the fox out exploring (behave.ts `Fox.explore`) comes home: never up the meadow (outside the old
+ *              clearing, `MEADOW`) for more than `ROAM` seconds at a time, nor while the fire story plays
+ *   sent       the fox sent off exploring to each of the places worth finding (world.ts `FINDS`) in turn, of a dry
+ *              morning (behave.ts `Fox.explore`), from wherever it is then, nobody touching anything: it gets there,
+ *              and every check above holds on the way there and home, and through the fire story after
+ *   finds      over the run of seeds (10 minutes each or more), the fox went exploring of its own accord at all
+ *   meadow     before anything walks, the way to every find from every fox spot keeps `MEADOW_ROOM` beyond the
+ *              fox's body: nothing set down up the meadow may narrow it to a squeeze
  * and it fails (exit 1) if any seed breaks any of them, printing for each kind of breach how many steps broke it and
  * where and when the first was.
  *
@@ -32,6 +40,8 @@
  *   bun scripts/hero-nav-check.ts --plant self             the robot's arms not kept out of its own body, and its
  *                                                          stretch straight up over its head: the sweep must FAIL
  *   bun scripts/hero-nav-check.ts --weather storm          that weather the whole run (the fire story every minute)
+ *   bun scripts/hero-nav-check.ts --spans explore,atFind  each outing (or any Fox run named) printed as it ends, to
+ *                                                          place a failure's second in what the fox was doing
  *   bun scripts/hero-nav-check.ts --why                    with each breach, what the two were doing; and where the
  *                                                          steps inside something and the feet off the ground went
  *   bun scripts/hero-nav-check.ts --trace 2:290:290.5:1    one seed between two seconds, for looking into a moment:
@@ -50,15 +60,15 @@
 // module runs before `POOLS` exists.)
 import '../client/lib/hero/engine';
 import { cameraAxes } from '../client/lib/hero/engine';
-import { DT, type Fox, ROBOT_ACTS, type Rehearsed, type Robot, S, SPOTS, STORY_AT, Sim, type SimInput, groundAt, hidesFire } from '../client/lib/hero/behave';
+import { DT, Fox, ROBOT_ACTS, type Rehearsed, type Robot, S, SPOTS, STORY_AT, Sim, type SimInput, groundAt, hidesFire, seenTurned } from '../client/lib/hero/behave';
 import { type M4, type V3, rng } from '../client/lib/hero/math';
-import { CELL, Grid, nearest, pathLength } from '../client/lib/hero/nav';
+import { CELL, Grid, nearest, pathLength, within } from '../client/lib/hero/nav';
 import { ABONE, FX, RB, foxBones, robotBones } from '../client/lib/hero/rig';
 import { DAY, type Spell, weatherAt } from '../client/lib/hero/sky';
 import { BARREL_R, FOX_FEET, FOX_TRUNK, bodySolids, foxParts, foxRoom as spineRoom, handShown, robotParts, robotSelf, solidDist3 } from '../client/lib/hero/body';
 import { layWorld } from '../client/lib/hero/scene';
 import { fillOf } from '../client/lib/hero/water';
-import { POOLS, SOLIDS, WALK } from '../client/lib/hero/world';
+import { FINDS, type FindName, POOLS, SOLIDS, WALK } from '../client/lib/hero/world';
 
 const arg = (name: string): string | undefined => {
 	const i = process.argv.indexOf(`--${name}`);
@@ -81,10 +91,50 @@ const QUIET = has('quiet');
 /** Walks either may give up in half an hour (no way, or stopped four times on the way) before the check fails. */
 const GIVE_UP = 1;
 const WHY = process.argv.includes('--why');
+/**
+ * --spans explore,atFind: each call of those Fox methods (its runs: generators) printed as it ends, with its first
+ * argument, the seconds it ran and where the fox ended up, to set beside a failure's time (which outing it fell in).
+ */
+for (const name of arg('spans')?.split(',') ?? []) {
+	const proto = Fox.prototype as unknown as Record<string, (...a: unknown[]) => Generator<unknown, unknown, unknown>>;
+	const f = proto[name];
+	if (typeof f !== 'function') throw new Error(`--spans: Fox has no method ${name}`);
+	proto[name] = function* (this: { sim: Sim; mover: { x: number; z: number } }, ...a: unknown[]) {
+		const t0 = this.sim.time;
+		try {
+			return yield* f.apply(this, a);
+		} finally {
+			console.log(`  span ${name}(${a[0] ?? ''}) ${t0.toFixed(1)}..${this.sim.time.toFixed(1)} s, ending at (${this.mover.x.toFixed(2)}, ${this.mover.z.toFixed(2)})`);
+		}
+	};
+}
 const SLIDE = 0.012;
 /** No bone of the body, the head or a hand may move further than this in one step, beyond its walker's own step (3.6 m/s: a leap leaves the ground at 2); the ends of the long levers (the tail's tip, the hands) twice that. */
 const SNAP = 0.06;
 const EPS = 1e-6;
+/** The old clearing's far edges: left of `x` or behind `z` the fox is up the meadow, out exploring. */
+const MEADOW = { x: -7.4, z: -1.25 };
+/** The longest it may stay up the meadow at a time (two finds, the trails to them and the way back down), seconds. */
+const ROAM = 70;
+/** What the way to each find keeps beyond the fox's body (the `meadow` check). */
+const MEADOW_ROOM = 0.1;
+/** How often each find was reached, over all the seeds. */
+const FOUND = new Map<string, number>(Object.keys(FINDS).map((k) => [k, 0]));
+/** The fox's outings up the meadow over all the seeds. */
+let TRIPS = 0;
+/**
+ * A sent outing (the `sent` check): from the first moment after `SEND_AT` that both are awake and out of the story, of
+ * a dry morning, light (`Sim.night` under 0.2, as `Fox.mayRoam` asks), with the time for it before the gathering, the robot about its machine (within 3 m of its keys). A
+ * night scene still running on past dawn is called off by it (both interrupted: `Sim.direct` then ends it), so the send
+ * does not hang on how long other lanes' scenes last. The robot stands where it is meanwhile (`Robot.idle`, `SEND_IDLE`
+ * seconds), so that what is checked is the fox's own way there and back (the two meeting on the way is the seeds'
+ * part); the run lasts `SEND_MINUTES`, through the fire story after.
+ */
+const SEND_AT = 60;
+const SEND_MINUTES = 5;
+/** The seeds the outings are sent on, by turns (fixed: the moment each is sent is part of what is checked). */
+const SEND_SEEDS = [1, 2];
+const SEND_IDLE = 40;
 
 // The clearing as the page lays it (the crowns give the shelter the two look for in rain).
 layWorld();
@@ -92,7 +142,7 @@ layWorld();
 type Fail = { seed: number; time: number; who: string; what: string; detail: string; steps: number };
 type Track = { robot: [number, number][]; fox: [number, number][] };
 
-function run(seed: number, track: Track | null): { fails: Fail[]; stats: Record<string, number | string> } {
+function run(seed: number, track: Track | null, send: FindName | null = null): { fails: Fail[]; stats: Record<string, number | string> } {
 	const FAULT = PLANT === 'tail' || PLANT === 'narrow' || PLANT === 'self' ? PLANT : null;
 	const known = PLANT && !FAULT ? SOLIDS.filter((s) => s.name !== PLANT) : SOLIDS;
 	if (PLANT && !FAULT && known.length === SOLIDS.length) throw new Error(`no footprint is named ${PLANT}: ${[...new Set(SOLIDS.map((s) => s.name))].join(', ')}`);
@@ -114,14 +164,16 @@ function run(seed: number, track: Track | null): { fails: Fail[]; stats: Record<
 	const feetOff = new Map<string, { n: number; worst: number; at: string }>();
 	const r = rng(seed * 31 + 5);
 	const input: SimInput = { pointer: [0, -50, 0], push: 0, pressed: -1e9, poked: [-1e9, -1e9] };
-	let nextPress = 50 + 90 * r();
-	let nextPoke = 20 + 60 * r();
-	let nextCopy = 45 + 100 * r();
-	let nextSend = 15 + 40 * r();
+	// (A sent outing: nobody touches anything, in fair weather.)
+	let nextPress = send ? Infinity : 50 + 90 * r();
+	let nextPoke = send ? Infinity : 20 + 60 * r();
+	let nextCopy = send ? Infinity : 45 + 100 * r();
+	let nextSend = send ? Infinity : 15 + 40 * r();
 	let ptrUntil = 0;
-	let ptrFrom = 10;
+	let ptrFrom = send ? Infinity : 10;
+	let sentAt = -1;
 	const ptr: V3 = [0, 0.1, 2];
-	const steps = Math.round((MINUTES * 60) / DT);
+	const steps = Math.round(((send ? SEND_MINUTES : MINUTES) * 60) / DT);
 	const who = [
 		{ name: 'robot', w: sim.robot as Robot | Fox, r: RB.radius, top: sim.robot.cfg.top },
 		{ name: 'fox', w: sim.fox as Robot | Fox, r: FX.radius, top: sim.fox.cfg.top },
@@ -143,10 +195,17 @@ function run(seed: number, track: Track | null): { fails: Fail[]; stats: Record<
 		else fails.set(`${who} ${what}`, { seed, time: sim.time, who, what, detail, steps: 1 });
 	};
 	let phase = sim.story.phase;
+	/** The fox up the meadow: whether now, for how long this time, the longest, how many times it went, in all. */
+	const roam = { on: false, for: 0, most: 0, trips: 0, total: 0 };
 	for (let k = 0; k < steps; k++) {
 		const t = (k + 1) * DT;
 		// ---- what a visitor might do ----
-		if (!FAIR) input.weather = weatherAt(t, { seed, origin: 0, force: FORCE });
+		if (!FAIR && !send) input.weather = weatherAt(t, { seed, origin: 0, force: FORCE });
+		if (send && sentAt < 0 && t > SEND_AT && sim.night < 0.2 && sim.untilGather > 22 && sim.story.phase === 'none' && sim.robot.awake && !sim.robot.down && Math.hypot(sim.robot.mover.x - SPOTS.terminal.x, sim.robot.mover.z - SPOTS.terminal.z) < 3 && sim.fox.awake && !sim.fox.asleep) {
+			sim.robot.interrupt(sim.robot.idle(SEND_IDLE));
+			sim.fox.interrupt(sim.fox.explore([send]));
+			sentAt = t;
+		}
 		if (t > nextPress) {
 			input.pressed = t;
 			nextPress = t + 60 + 140 * r();
@@ -219,7 +278,7 @@ function run(seed: number, track: Track | null): { fails: Fail[]; stats: Record<
 				}
 			} else if (n.d < a.r - EPS) bad(a.name, 'overlap', `inside ${n.s?.name} by ${(a.r - n.d).toFixed(3)} m at (${m.x.toFixed(2)}, ${m.z.toFixed(2)})`);
 			const edge = a.name === 'fox' ? 0.12 : a.r;
-			if (m.x < WALK.x0 + edge - EPS || m.x > WALK.x1 - edge + EPS || m.z < WALK.z0 + edge - EPS || m.z > WALK.z1 - edge + EPS) bad(a.name, 'bounds', `(${m.x.toFixed(2)}, ${m.z.toFixed(2)})`);
+			if (!within(WALK, m.x, m.z, edge - EPS)) bad(a.name, 'bounds', `(${m.x.toFixed(2)}, ${m.z.toFixed(2)})`);
 			const moved = Math.hypot(m.x - last[i][0], m.z - last[i][1]);
 			const v = moved / DT;
 			if (i === 0) st.speedR = Math.max(st.speedR, v);
@@ -349,6 +408,19 @@ function run(seed: number, track: Track | null): { fails: Fail[]; stats: Record<
 				if (jump > (ENDS.includes(b) ? 2 * SNAP : SNAP)) bad(ROBOT_BONES.includes(b) ? 'robot' : 'fox', 'snap', `bone ${b} jumped ${(jump * 100).toFixed(1)} cm in one step, ${((a[12] - q[12] - mine[0]) * 100).toFixed(1)} / ${((a[13] - q[13]) * 100).toFixed(1)} / ${((a[14] - q[14] - mine[1]) * 100).toFixed(1)} cm in x / y / z (acts "${sim.robot.act}", "${sim.fox.act}", fox ${sim.fox.posture}; fox at (${fm.x.toFixed(2)}, ${fm.z.toFixed(2)}), the ground under its feet ${sim.fox.pose.ground.map((v) => (v * 100).toFixed(1)).join(' ')} cm, head ${sim.fox.head.ang ? `solved, ${(sim.fox.head.deep * 1000).toFixed(0)} mm in` : 'as posed'})`);
 			}
 		prevBones = bones.slice();
+		// Out exploring: up the meadow, and back.
+		if (fm.x < MEADOW.x || fm.z < MEADOW.z) {
+			if (!roam.on) roam.trips++;
+			roam.on = true;
+			roam.for += DT;
+			roam.total += DT;
+			roam.most = Math.max(roam.most, roam.for);
+			if (roam.for > ROAM) bad('fox', 'roamed', `up the meadow more than ${ROAM} s at a time, at (${fm.x.toFixed(2)}, ${fm.z.toFixed(2)}): ${sim.fox.posture} "${sim.fox.act}"; ${sim.fox.walkState}`);
+			if (sim.story.phase === 'run') bad('fox', 'roamed', `up the meadow while the fire story plays, at (${fm.x.toFixed(2)}, ${fm.z.toFixed(2)})`);
+		} else {
+			roam.on = false;
+			roam.for = 0;
+		}
 		// The story.
 		if (sim.story.phase !== phase) {
 			if (phase === 'gather' && sim.story.phase === 'none') {
@@ -363,6 +435,13 @@ function run(seed: number, track: Track | null): { fails: Fail[]; stats: Record<
 			track.robot.push([rm.x, rm.z]);
 			track.fox.push([fm.x, fm.z]);
 		}
+	}
+	if (send) {
+		if (sentAt < 0) bad('fox', 'sent', `never free to send to the ${send} after ${SEND_AT} s`);
+		else if (!sim.fox.done[`find ${send}`]) bad('fox', 'sent', `sent to the ${send} at ${sentAt.toFixed(1)} s, never got there`);
+	} else {
+		for (const name of Object.keys(FINDS)) FOUND.set(name, (FOUND.get(name) ?? 0) + (sim.fox.done[`find ${name}`] ?? 0));
+		TRIPS += roam.trips;
 	}
 	const did = (w: Robot | Fox) =>
 		Object.entries(w.done)
@@ -398,6 +477,7 @@ function run(seed: number, track: Track | null): { fails: Fail[]; stats: Record<
 			'fire stories played / abandoned': `${st.stories} / ${st.abandoned}`,
 			"the story's clock at the still's second": st.storyAtStill.toFixed(2),
 			'walks given up (no way), robot / fox': `${sim.robot.failed} / ${sim.fox.failed}`,
+			'the fox up the meadow: times, in all (s), longest at a time (s)': `${roam.trips}, ${roam.total.toFixed(0)}, ${roam.most.toFixed(1)}`,
 			'robot did': did(sim.robot),
 			'fox did': did(sim.fox),
 		},
@@ -438,7 +518,7 @@ async function draw(path: string, track: Track) {
 	line(track.fox, '#d5401c');
 	line(track.robot, '#1f5f8a');
 	for (const [name, s] of Object.entries(SPOTS)) {
-		const fox = ['beside', 'mark', 'warm', 'watch', 'nest', 'dry', 'pool'].includes(name);
+		const fox = ['beside', 'mark', 'warm', 'watch', 'nest', 'hearth', 'hearthDry', 'pool', ...Object.keys(FINDS)].includes(name);
 		const r = (fox ? FX.radius : RB.radius) * K;
 		const col = fox ? '#d5401c' : '#1f5f8a';
 		out.push(`<circle cx="${X(s.x)}" cy="${Z(s.z)}" r="${r}" fill="none" stroke="${col}" stroke-width="1.5" stroke-dasharray="4 3"/>`);
@@ -488,7 +568,8 @@ function selfSweep(): { fails: string[]; stats: Record<string, string> } {
 	const acting = names.filter((n) => ROBOT_ACTS[n].hands !== 'none');
 	const FACES = 8;
 	const second = parts.length;
-	for (let f = 0; f < FACES; f++) for (const a of acting) if (!ROBOT_ACTS[a].spot) parts.push({ act: a, dur: ROBOT_ACTS[a].dur, face: -Math.PI / 4 + (f * 2 * Math.PI) / FACES });
+	// (An act a scene places, at the facings it is placed at: `turned`.)
+	for (let f = 0; f < FACES; f++) for (const a of acting) if (!ROBOT_ACTS[a].spot && seenTurned(a, -Math.PI / 4 + (f * 2 * Math.PI) / FACES)) parts.push({ act: a, dur: ROBOT_ACTS[a].dur, face: -Math.PI / 4 + (f * 2 * Math.PI) / FACES });
 	for (const a of acting) {
 		const at = ROBOT_ACTS[a].spot;
 		if (at) parts.push({ act: a, dur: ROBOT_ACTS[a].dur, spot: SPOTS[at] });
@@ -576,7 +657,7 @@ if (!PLANT || PLANT === 'self') {
 }
 // Before anything walks: every named spot can be stood on, and every one of a walker's spots can be reached from every other.
 {
-	const FOXES = ['beside', 'mark', 'warm', 'watch', 'nest', 'hearth', 'hearthDry', 'pool'];
+	const FOXES = ['beside', 'mark', 'warm', 'watch', 'nest', 'hearth', 'hearthDry', 'pool', ...Object.keys(FINDS)];
 	const grids = { robot: new Grid(RB.radius), fox: new Grid(FX.radius) };
 	const names = Object.keys(SPOTS) as (keyof typeof SPOTS)[];
 	let longest = 0;
@@ -597,6 +678,14 @@ if (!PLANT || PLANT === 'self') {
 		}
 	}
 	console.log(`spots: ${names.length} named, all ${failed ? 'NOT ' : ''}clear and reachable; the robot's longest way between two of its own is ${longest.toFixed(1)} m`);
+	// The way up the meadow to each find, from each of the fox's own spots, has room to spare (MEADOW_ROOM beyond the
+	// fox's body): a thing set down near it, or a body grown a little, must not shut the meadow off.
+	const roomy = new Grid(FX.radius + MEADOW_ROOM);
+	const shut: string[] = [];
+	for (const f of Object.keys(FINDS) as (keyof typeof FINDS)[])
+		for (const a of FOXES) if (a !== f && !roomy.path([SPOTS[a as keyof typeof SPOTS].x, SPOTS[a as keyof typeof SPOTS].z], [SPOTS[f].x, SPOTS[f].z])) shut.push(`${a} -> ${f}`);
+	if (shut.length) failed = true;
+	console.log(`${shut.length ? 'FAIL' : 'ok  '} meadow: every find reached from every fox spot with ${MEADOW_ROOM * 100} cm to spare${shut.length ? `; not: ${shut.join(', ')}` : ''}`);
 }
 const track: Track = { robot: [], fox: [] };
 for (const [i, seed] of SEEDS.entries()) {
@@ -605,6 +694,23 @@ for (const [i, seed] of SEEDS.entries()) {
 	else console.log(`ok   seed ${seed}: ${MINUTES} simulated minutes, ${Math.round((MINUTES * 60) / DT)} steps`);
 	for (const f of fails) console.log(`FAIL seed ${seed}: ${f.who}: ${f.what} in ${f.steps} step(s), first at ${f.time.toFixed(2)} s (${(f.time / 60).toFixed(1)} min): ${f.detail}`);
 	if (!QUIET) for (const [k, v] of Object.entries(stats)) console.log(`       ${k}: ${v}`);
+}
+// The fox sent to each place worth finding in turn (seed by seed), of a dry morning; and over the seeds it went
+// exploring of its own accord (when they run long enough to give it its mornings).
+if (!PLANT) {
+	const names = Object.keys(FINDS) as FindName[];
+	for (const [i, name] of names.entries()) {
+		const seed = SEND_SEEDS[i % SEND_SEEDS.length];
+		const { fails, stats } = run(seed, null, name);
+		if (fails.length) failed = true;
+		else console.log(`ok   sent: seed ${seed}, to the ${name} and home, ${SEND_MINUTES} simulated minutes`);
+		for (const f of fails) console.log(`FAIL sent to the ${name}, seed ${seed}: ${f.who}: ${f.what} in ${f.steps} step(s), first at ${f.time.toFixed(2)} s: ${f.detail}`);
+		if (!QUIET) console.log(`       fox did: ${stats['fox did']}`);
+	}
+	if (MINUTES >= 10) {
+		if (!TRIPS) failed = true;
+		console.log(`${TRIPS ? 'ok  ' : 'FAIL'} finds: of its own accord ${TRIPS} outing(s) up the meadow; reached ${[...FOUND].map(([k, n]) => `${k} ${n}`).join(', ')}`);
+	}
 }
 if (MAP) await draw(MAP, track);
 console.log(`${failed ? 'FAIL' : 'PASS'}: ${SEEDS.length} seed(s) x ${MINUTES} min in ${((performance.now() - t0) / 1000).toFixed(1)} s${PLANT === 'tail' ? ' (the tail made to ignore solids: a FAIL is the right answer)' : PLANT === 'narrow' ? ' (routes and facings planned for a circle only: a FAIL is the right answer)' : PLANT ? ` (footprint "${PLANT}" left out of what the walkers know: a FAIL is the right answer)` : ''}`);

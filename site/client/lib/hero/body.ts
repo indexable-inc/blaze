@@ -120,8 +120,14 @@ export function robotParts(bones: M4[], pts: RobotPoints): Part[] {
 /** A ball something must stay out of, and a post (a round thing standing on the ground to `top`: the robot's barrel). */
 export type Ball = { p: V3; r: number };
 export type Post = { x: number; z: number; r: number; top: number };
-/** What a part must stay out of: solids with their heights, balls, posts, and the ground (a height the part's middle stays above; null for none). */
-export type Around = { solids: readonly Solid[]; balls: readonly Ball[]; posts: readonly Post[] };
+/**
+ * A body a part must stay out of, as its mesh is (hull.ts `Hull.body`): the least room a ball of radius `r` at
+ * (x, y, z) has from it (negative: that deep in), with the way out (a unit vector) written to `out`.
+ */
+export type Room = { room(x: number, y: number, z: number, r: number, out: Float64Array): number };
+/** What a part must stay out of: solids with their heights, balls, posts, bodies, and the ground (a height the part's middle stays above; null for none). */
+export type Around = { solids: readonly Solid[]; balls: readonly Ball[]; posts: readonly Post[]; bodies?: readonly Room[] };
+const WAY = new Float64Array(4);
 
 /**
  * How far a ball of radius `R` at `p` must move to be out of everything round it: null if it is out already. Out of a
@@ -187,6 +193,14 @@ export function pushOut(p: V3, R: number, a: Around, floor: number | null): V3 |
 		dx += x * f;
 		dy += y * f;
 		dz += z * f;
+		hit = true;
+	}
+	for (const b of a.bodies ?? []) {
+		const d = b.room(p[0] + dx, p[1] + dy, p[2] + dz, R, WAY);
+		if (d >= 0) continue;
+		dx -= WAY[0] * d;
+		dy -= WAY[1] * d;
+		dz -= WAY[2] * d;
 		hit = true;
 	}
 	return hit ? [dx, dy, dz] : null;

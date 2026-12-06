@@ -16,18 +16,17 @@
 import { type Frame, type Hdr, type Peak, type View, cameraAxes, Engine } from './engine';
 import { type V3, add, clamp, mulS } from './math';
 import { heroEar } from './ear';
+import { BIRD_NAMES, type BirdName, birdEye } from './birds';
 import { WHO, type Who } from './mesh';
 import { buildModel } from './scene';
 import { type Env, type Spell, CLOUD_PACE, FLASH_CAP, ambient, envAt, weatherAt } from './sky';
-import { type Input, CLICKS, REST, STILL_TIME, at, canStart, holdFire } from './story';
+import { type Input, CLICKS, FPS, REST, STILL_TIME, at, canStart, holdFire } from './story';
 import { inWater, leafDump } from './water';
-import { DAY_DIAL, DESK, FLOOR, FOX, PLACES, ROBOT } from './world';
+import { BONE, DAY_DIAL, DESK, FLOOR, FOX, PLACES, ROBOT, WORLD_BONE } from './world';
 
 export const YAW = Math.PI / 4;
 /** 30 degrees down: lines along the ground's axes climb one pixel for every two across. */
 export const PITCH = Math.PI / 6;
-/** Steps a second for everything on bones. */
-const FPS = 12;
 
 /**
  * The two frames the stills are rendered in. `aspect` is width over height; `halfH` is how many metres of the world
@@ -449,14 +448,16 @@ export type StillOpts = {
 	height: number;
 	/** Look closer: the frame point (0..1 from its left and top) to centre on, and how many times larger. */
 	zoom?: [number, number, number];
-	/** Centre the closer look on the fox or the robot, where it is at `time`, instead of on `zoom`'s point. */
-	follow?: 'fox' | 'robot';
+	/** Centre the closer look on the fox, the robot or a bird (its eye), where it is at `time`, instead of on `zoom`'s point. */
+	follow?: 'fox' | 'robot' | BirdName;
 	/** Centre `zoom`'s look on this point of the world (x, y, z). */
 	at?: V3;
 	/** Draw the water's mirror image in the phone's frame too. */
 	mirror?: boolean;
 	/** Leave the robot and the fox out (their bones are made nothing): to judge the place without them. */
 	noWalkers?: boolean;
+	/** Leave the birds out (their bones are made nothing): scripts/hero-bird-check.ts --render tells their pixels by it. */
+	noBirds?: boolean;
 	/** Keep the firebox lit at this second whatever the hour (story.ts `holdFire`). */
 	fire?: boolean;
 	/** Show where the picture goes above white ('map'), or its look with the rest dimmed ('sim'): engine.ts `Engine.hdr`. */
@@ -486,11 +487,14 @@ function rectOf(o: StillOpts, name: FrameName, t: number): ReturnType<typeof ful
 	let [u, v, k] = o.zoom;
 	if (o.follow || o.at) {
 		// Where that one is in the whole frame: the story is stepped to the second first, which places it.
-		at(Math.round(t * FPS) / FPS, { ...REST, weather: weatherAt(t, spellOf(o.weather, o)) });
+		const wx = weatherAt(t, spellOf(o.weather, o));
+		const f = at(Math.round(t * FPS) / FPS, { ...REST, weather: wx });
 		const art = o.art ?? Math.max(1, Math.round((FRAMES[name].art * o.width) / FRAMES[name].w));
 		const whole = viewFor(name, o.width, o.height, rect, art, art, [0, 0]);
 		const { right, up } = cameraAxes(whole.yaw, whole.pitch);
-		const aim = o.at ?? spots().find((c) => c.who === o.follow)?.at;
+		// (A bird is followed on the smooth clock, at the second itself: it moves a wingbeat's keys within a step.)
+		const bird = BIRD_NAMES.indexOf(o.follow as BirdName);
+		const aim = o.at ?? (bird >= 0 ? birdEye(bird, t, wx.wetAt, f.birdMoves) : spots().find((c) => c.who === o.follow)?.at);
 		if (aim) {
 			const d: V3 = [aim[0] - whole.centre[0], aim[1] - whole.centre[1], aim[2] - whole.centre[2]];
 			u = 0.5 + (d[0] * right[0] + d[1] * right[1] + d[2] * right[2]) / whole.upp / o.width;
@@ -527,6 +531,7 @@ export async function still(canvas: HTMLCanvasElement, o: StillOpts): Promise<st
 		f.rings = [];
 		f.prints = undefined;
 	}
+	if (o.noBirds) hideBirds(f.bones);
 	const env = envAt(t, weather);
 	if (o.hover) env.hover = WHO[o.hover];
 	engine.plantSel = !!o.plantSel;
@@ -585,11 +590,16 @@ export type BurstPart = {
  * to frame in each of `parts` (left, top, right, bottom as shares of the picture). Leaves `canvas` holding a map of
  * where pixels flipped back and forth (white: on most frames). The check that nothing buzzes and shadows move evenly.
  * `zoom` (with `follow` or `at`, placed at second `from`) holds a closer look still for the whole burst; `keep`
- * hands back the first that many frames as PNG data URLs (`frames`), to lay side by side.
+ * hands back that many frames from frame `keepFrom` (0 if not given) as PNG data URLs (`frames`), to lay side by side.
  */
+/** Make every bird's bones nothing (StillOpts `noBirds`). */
+function hideBirds(bones: Frame['bones']) {
+	for (const [name, b] of Object.entries(BONE)) if (name.startsWith('bird')) bones[b] = bones[b].map(() => 0) as (typeof bones)[number];
+}
+
 export async function burst(
 	canvas: HTMLCanvasElement,
-	o: StillOpts & { from: number; n: number; fps: number; parts: Record<string, [number, number, number, number]>; drift?: number; still?: [number, number, number, number]; pan?: boolean; resize?: boolean; keep?: number; ink?: boolean; rel?: boolean; plant?: boolean },
+	o: StillOpts & { from: number; n: number; fps: number; parts: Record<string, [number, number, number, number]>; drift?: number; still?: [number, number, number, number]; pan?: boolean; resize?: boolean; keep?: number; keepFrom?: number; ink?: boolean; rel?: boolean; plant?: boolean; track?: boolean },
 ): Promise<string | { parts: Record<string, BurstPart>; shift?: BurstPart & { moved: [number, number][]; resizedAt?: number }; frames: string[] }> {
 	const gl = document.createElement('canvas');
 	gl.width = o.width;
@@ -641,6 +651,7 @@ export async function burst(
 		const weather = weatherAt(t, spellOf(o.weather, o));
 		ambient(f, t, weather);
 		wade(f, t, weather.pool);
+		if (o.noBirds) hideBirds(f.bones);
 		// `pan`: the pointer goes to one corner of the picture, then the far one, then leaves, eased as the page eases
 		// it. `resize`: halfway, the canvas gets smaller, as when the window does (that one frame the picture is laid
 		// out anew: `resizedAt` names its pair, which is not a glide and not counted as one).
@@ -656,10 +667,12 @@ export async function burst(
 			resizedAt = moved.length;
 		}
 		if (o.drift || o.resize) view = viewFor(name, size[0], size[1], fullRect(size[0], size[1]), art, art, o.drift ? driftAt(since * o.drift, lean[0], lean[1]) : [0, 0]);
+		// `track`: the closer look follows `follow` frame by frame (a bird's flight on a strip), not held where it was at `from`.
+		else if (o.track && o.follow) view = viewFor(name, o.width, o.height, rectOf(o, name, t), art, art, [0, 0]);
 		engine.render(view, f, envAt(t, weather), view.internal);
 		// The canvas holds the frame only until it is presented: copy it now.
 		c2.drawImage(gl, 0, 0);
-		if (i < (o.keep ?? 0)) frames.push(canvas.toDataURL('image/png'));
+		if (i >= (o.keepFrom ?? 0) && i < (o.keepFrom ?? 0) + (o.keep ?? 0)) frames.push(canvas.toDataURL('image/png'));
 		const cur = new Uint32Array(c2.getImageData(0, 0, o.width, o.height).data.buffer);
 		if (o.ink) {
 			engine.inkOff = true;
@@ -746,6 +759,67 @@ export async function burst(
 	}
 	c2.putImageData(img, 0, 0);
 	return { parts: out, frames, ...(o.still ? { shift: { changed: [], flips: [], lum: [], moved, resizedAt } } : {}) };
+}
+
+/** What `film` draws: the whole wide picture (no closer look), `n` frames `1 / fps` apart from second `from`. */
+export type FilmOpts = { width: number; height: number; from: number; n: number; fps: number; weather?: Held; seed?: number; fire?: boolean; light?: number };
+/**
+ * Draws a run of frames as the page draws them in a row (the story's steps, the lamps eased between them, the weather
+ * and the water on the smooth clock, as `burst` steps them) and hands each to `sink` as it is drawn, `canvas` holding
+ * it: scripts/og-video.ts's link-preview loop. `fire` keeps the firebox lit (story.ts `holdFire`); `light` holds the
+ * sky's hour at that second (sky.ts `envAt`) and the day dial's needle with it, while all else runs on, so the loop's
+ * two ends are lit alike and the needle does not jump where it closes.
+ */
+export async function film(canvas: HTMLCanvasElement, o: FilmOpts, sink: (i: number) => Promise<void>): Promise<string | null> {
+	const gl = document.createElement('canvas');
+	gl.width = o.width;
+	gl.height = o.height;
+	const engine = await Engine.create(gl, buildModel(false));
+	if (typeof engine === 'string') return engine;
+	holdFire(!!o.fire);
+	const art = Math.max(1, Math.round((FRAMES.wide.art * o.width) / FRAMES.wide.w));
+	const view = viewFor('wide', o.width, o.height, fullRect(o.width, o.height), art, art, [0, 0]);
+	canvas.width = o.width;
+	canvas.height = o.height;
+	const c2 = canvas.getContext('2d');
+	if (!c2) return 'no 2d canvas';
+	const spell = spellOf(o.weather, o);
+	const calm = calmer();
+	let step = -1;
+	let f: Frame | null = null;
+	let dial: Frame['bones'][number] | undefined;
+	for (let i = 0; i < o.n; i++) {
+		const t = o.from + i / o.fps;
+		const s = Math.floor(t * FPS + 1e-6);
+		if (s !== step || !f) {
+			step = s;
+			f = at(s / FPS, { ...REST, weather: weatherAt(s / FPS, spell) });
+			calm.aim(f);
+		}
+		calm.ease(f, 1 / o.fps);
+		f.time = t;
+		const weather = weatherAt(t, spell);
+		if (o.light !== undefined && !dial) {
+			// The dial's needle at the held hour: the world's bones at that second, then the firebox's light put back
+			// (ambient scales it by this moment's flicker; the call for `t` below does that once).
+			const col = f.lights[0]?.col;
+			const lit = f.lit[0];
+			ambient(f, o.light, weather);
+			dial = f.bones[WORLD_BONE.dial];
+			if (f.lights[0] && col) f.lights[0].col = col;
+			if (lit !== undefined) f.lit[0] = lit;
+		}
+		ambient(f, t, weather);
+		if (dial) f.bones[WORLD_BONE.dial] = dial;
+		wade(f, t, weather.pool);
+		engine.render(view, f, envAt(o.light ?? t, weather), view.internal);
+		// The canvas holds the frame only until it is presented: copy it now.
+		c2.drawImage(gl, 0, 0);
+		await sink(i);
+		await engine.done();
+	}
+	engine.destroy();
+	return null;
 }
 
 /** Draws `frames` frames as the page would (canvas of `width` x `height` device pixels at `dpr`), and gives the GPU time of each in ms. */

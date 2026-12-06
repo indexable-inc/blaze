@@ -55,7 +55,9 @@ use super::mfunc::{
 };
 use super::mfunc::{MVerifyError, mverify};
 use super::mopt::{MOptStats, optimize_mfunc};
-use super::mra::{LivenessPhase, MRaError, MRaOpts, MRaOut, MRaStats, allocate_mfunc};
+use super::mra::{
+    LivenessPhase, MRaError, MRaOpts, MRaOut, MRaStats, allocate_mfunc, allocate_mfunc_fast,
+};
 use super::msched::{MSchedStats, TargetModel, schedule_mfunc};
 
 const TIER: TierName = TierName::Optimizer;
@@ -400,8 +402,12 @@ fn emit_mfunc_ssa_a64_inner<'a>(
     // selection's, so a refusal naming one names the LIR instruction it was selected for, and
     // `mra`'s input check is the first check of the selection's output.
     let mra_origin = if fast_or_sfi { Some(&sel.origin) } else { None };
-    let mra_out = allocate_mfunc(&mut sel.mfunc, mra_opts, alloc)
-        .map_err(|e| map_mra_err(e, fast_or_sfi, mra_origin))?;
+    let mra_out = if fast_or_sfi {
+        allocate_mfunc_fast(&mut sel.mfunc, mra_opts, alloc)
+    } else {
+        allocate_mfunc(&mut sel.mfunc, mra_opts, alloc)
+    }
+    .map_err(|e| map_mra_err(e, fast_or_sfi, mra_origin))?;
 
     // 8. Exact AAPCS64 / preserve_all_cold prologue & epilogue lowering + incoming stack-arg patching.
     let frame_info = insert_prologue_epilogue(
