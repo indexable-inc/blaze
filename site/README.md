@@ -327,9 +327,13 @@ WebGPU (no `prefers-reduced-motion` gate).
   each does where it ends: crown, rebound drop and rings on water, specks on stone, a spatter on iron and wood.
   Wet stone and the pools are in `solidF`; the pools mirror the scene (`compose`, off on phones).
   Glass is one material with a level per kind (world.ts `GLASS`, `GLASS_KINDS`; the shader's `glassHere` and
-  `glassAt`): the firebox door (thick, sooted at the top, two fixed highlight streaks and a pale rim; the fire
-  behind it is seen along the eye's look through a bore `DOOR_BORE` deep in the door's iron, so the bore's wall cuts
-  it on the low left and the box past the bore's edge is in shadow; the glass's surface goes over it: under a streak or the rim less of the fire comes through;
+  `glassAt`): the firebox door (thick, sooted at the top, two fixed highlight streaks and a pale rim; behind it
+  is a fire in a box, `fireBox`, traced along the eye's look: three split logs on a grate in a bed of coals that
+  beat slowly (ash where it is cool), five tongues of flame on planes through the logs at their own depths (the
+  back ones small and dark red, the front ones white at the foot; each sways, tears and is laid over by a gust on
+  its own beat), and the box's firebrick back and left walls lit by the fire in four steps, darker at the corners;
+  the level `lit 0` sets the flames' height and the light, so a fire that is out shows only the glass. It is seen
+  through a bore `DOOR_BORE` deep in the door's iron, so the bore's wall cuts it on the low left and the box past the bore's edge is in shadow; the glass's surface goes over it: under a streak or the rim less of the fire comes through;
   the fire's light leaves by the glass, so the door's ring, its bolts and the face round it get little of it), the gauges (domed covers: a dot and an arc over the needle), the terminal's
   tube, the lamps (frosted), the tape unit's window, the robot's visor and the dead hardware (dusty). Each reflects
   at most `reflect` (0.15), weighted to grazing looks, of what the pools see: the sky, the ground, the lamps, the
@@ -491,6 +495,7 @@ bun scripts/hero-shot.ts --out f.png --times 2,10,21,29   # f-00.png ...: one fr
 bun scripts/hero-shot.ts --bench [--phone] [--size 2880x1800] [--dpr 2]   # GPU ms per drawn frame
 bun scripts/hero-shot.ts --burst 20,2,60 --out flips.png   # motion check: 2 s of frames at 60 a second from second 20
 bun scripts/hero-shot.ts --rev HEAD --out before.png --time 40 --fire --at -3.55,1.6,-1.6 --zoom 0,0,4   # the same shot of the client at a commit: the before of a change (or past half-written files)
+bun scripts/hero-shot.ts --beside HEAD --out cmp.png --times 40,58 --fire --at -3.55,1.6,-1.6 --zoom 0,0,10   # each still at that commit | now, side by side (cmp-00.png ...)
 bun scripts/hero-shot.ts --burst 50,1,60 --follow robot --zoom 0,0,3 --ink --strip 12 --out w.png   # the ink on a walker: held close-up, inkFlicker (lines on-off-on where nothing moved), w-strip-00.png ...
 bun scripts/hero-shot.ts --out a.png --rehearse "stretch:1.5@edge:2.36;wave:1.4@edge" --times 15,16 --follow robot --zoom 0,0,6 --sheet 2   # the robot's acts, at a spot and facing, from second 0
 bun scripts/hero-nav-check.ts [--minutes 30] [--seeds 1,2,3,4] [--map nav.png] [--why] [--weather storm] [--fair] [--plant desk|tail|narrow|self] [--trace seed:from:to[:n]]   # the two never walk through anything

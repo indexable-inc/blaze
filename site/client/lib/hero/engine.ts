@@ -347,6 +347,10 @@ export class Engine {
 		return ortho(centre, sr, su, sf, radius, radius, radius * 1.6);
 	}
 
+	/** Whether the wind has turned far enough since the lee was last worked out that `fill` works it out again. */
+	private leeTurns(w: Weather): boolean {
+		return !(Math.abs(Math.atan2(w.windDir[1], w.windDir[0]) - this.leeDir) < TURN);
+	}
 	/** The uniform block for a frame (`render`'s, and a probe's): into `this.uni`. Says whether the mirror pass is drawn. */
 	private fill(view: View, f: Frame, env: Env, internal: [number, number]): boolean {
 		const [iw, ih] = internal;
@@ -367,9 +371,8 @@ export class Engine {
 		const w = env.weather;
 		u.set([w.windDir[0], w.windDir[1], f.wind * w.wind, 0], U.wind);
 		// (The lee follows the wind's direction, which drifts slowly: worked out again when it has turned TURN.)
-		const dir = Math.atan2(w.windDir[1], w.windDir[0]);
-		if (!(Math.abs(dir - this.leeDir) < TURN)) {
-			this.leeDir = dir;
+		if (this.leeTurns(w)) {
+			this.leeDir = Math.atan2(w.windDir[1], w.windDir[0]);
 			this.device.queue.writeTexture({ texture: this.leeTex }, shelterFor(this.air, w.windDir), { bytesPerRow: AIR_N * 4 }, [AIR_N, AIR_N]);
 		}
 		// The weather and the hour as a mood (composeF): how cold and heavy (a storm), how much relief (the light back
@@ -646,9 +649,15 @@ export class Engine {
 			inBuf = d.createBuffer({ size: Math.max(16, input.byteLength), usage: B.STORAGE | B.COPY_DST });
 			d.queue.writeBuffer(inBuf, 0, input.buffer, input.byteOffset, input.byteLength);
 		}
-		const enc = d.createCommandEncoder();
+		let enc = d.createCommandEncoder();
 		for (let i = 0; i < n; i++) {
 			const fr = frames[i];
+			// (A frame that turns the lee writes its texture on the queue at once: what is encoded so far goes first,
+			// so each frame is asked with the lee the page would draw it with.)
+			if (i > 0 && this.leeTurns(fr.env.weather)) {
+				d.queue.submit([enc.finish()]);
+				enc = d.createCommandEncoder();
+			}
 			this.fill(fr.view, fr.f, fr.env, fr.internal);
 			d.queue.writeBuffer(staging, i * UB, this.uni);
 			enc.copyBufferToBuffer(staging, i * UB, this.uBuf, 0, UB);
