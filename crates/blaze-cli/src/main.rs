@@ -1595,13 +1595,13 @@ fn command(
     } else {
         None
     };
-    let _manifest_guard = units::ActiveManifestGuard::enter(manifest_path);
+    let _manifest_guard = units::ActiveManifestGuard::enter(manifest_path, heap.shared());
     let selected_packages = if matches!(spec.name, "check" | "build" | "run" | "test") {
         extract_packages(args, cx.frame())
     } else {
         Vec::new_in(cx.frame())
     };
-    let _packages_guard = units::ActivePackagesGuard::enter(selected_packages.as_slice());
+    let _packages_guard = units::ActivePackagesGuard::enter(selected_packages.as_slice(), heap.shared());
     let _live_slot = live_slot::LiveSlotGuard::from_command_args(cx, fs, env, spec.name, args);
     match spec.name {
         // `check` IS the execution engine (check_command.rs over engine_check.rs): one checker
@@ -1683,7 +1683,7 @@ fn extract_packages<'a, 'f>(args: &'a Args, frame: &'f Frame) -> Vec<&'a str, &'
     let mut out = Vec::new_in(frame);
     let mut iter = args.each().skip(2).take_while(|a| *a != "--");
     while let Some(arg) = iter.next() {
-        if matches!(arg, "--workspace" | "--all") {
+        if arg == blaze_cli_spec::FLAG_WORKSPACE || arg == "--all" {
             out.clear();
             return out;
         }
@@ -3601,7 +3601,7 @@ mod tests {
         };
         let frame = Frame::new(bstd::mem::Tag::Other).expect("frame");
         let a = args_of(&["blaze", "check", "-p", "blaze-own", "--package", "blaze-int", "--package=blaze-sim", "-p=blaze-rng", "--", "-p", "ignored"]);
-        assert_eq!(extract_packages(&a, &frame).as_slice(), &["blaze-own", "blaze-int", "blaze-sim", "blaze-rng"]);
+        bstd::test::assert_eq!(extract_packages(&a, &frame).as_slice(), &["blaze-own", "blaze-int", "blaze-sim", "blaze-rng"]);
         let ws = args_of(&["blaze", "check", "-p", "blaze-own", "--workspace"]);
         assert!(extract_packages(&ws, &frame).is_empty(), "--workspace overrides -p");
         let none = args_of(&["blaze", "check"]);

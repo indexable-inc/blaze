@@ -1711,7 +1711,7 @@ fn execute_single_doctest(
         heap.shared(),
     );
 
-    let _manifest_guard = crate::units::ActiveManifestGuard::enter(Some(manifest_rel.as_str()));
+    let _manifest_guard = crate::units::ActiveManifestGuard::enter(Some(manifest_rel.as_str()), heap.shared());
     let is_check_only = matches!(dt.kind, DoctestKind::CompileFail { .. } | DoctestKind::NoRun);
     if is_check_only {
         let src = wrap_for_check(dt, alloc);

@@ -2663,39 +2663,39 @@ inner = { path = \"../../../libs/inner\" }
         let (h0, m0) = pkg_index_counts();
         let sel1 = test_selection(&cx, &root, asked(&["alpha"]), cx.frame()).expect("cold -p alpha");
         let (h1, m1) = pkg_index_counts();
-        assert_eq!(sel1.packages.as_slice(), ["alpha"]);
-        assert_eq!(sel1.total_members, 2);
-        assert_eq!(h1 - h0, 0, "cold call must not hit");
-        assert_eq!(m1 - m0, 1, "cold call must miss once");
+        bstd::test::assert_eq!(sel1.packages.as_slice(), ["alpha"]);
+        bstd::test::assert_eq!(sel1.total_members, 2);
+        bstd::test::assert_eq!(h1 - h0, 0, "cold call must not hit");
+        bstd::test::assert_eq!(m1 - m0, 1, "cold call must miss once");
 
         // 2. Same-tick repeat (no clock advance): racy stamps must NOT be trusted as a hit.
         let sel_racy = test_selection(&cx, &root, asked(&["alpha"]), cx.frame()).expect("racy repeat");
         let (h2, m2) = pkg_index_counts();
-        assert_eq!(sel_racy.packages.as_slice(), ["alpha"]);
-        assert_eq!(h2 - h1, 0, "racy same-tick write must not hit");
-        assert_eq!(m2 - m1, 1, "racy repeat must miss");
+        bstd::test::assert_eq!(sel_racy.packages.as_slice(), ["alpha"]);
+        bstd::test::assert_eq!(h2 - h1, 0, "racy same-tick write must not hit");
+        bstd::test::assert_eq!(m2 - m1, 1, "racy repeat must miss");
 
         // 3. Advance clock past granularity (50 ms): first call settles stamps on disk, then repeat HITS!
         clock.sleep(&cx, core::time::Duration::from_millis(50)).expect("advance clock");
         let sel_settle = test_selection(&cx, &root, asked(&["beta"]), cx.frame()).expect("settle -p beta");
-        assert_eq!(sel_settle.packages.as_slice(), ["beta"]);
+        bstd::test::assert_eq!(sel_settle.packages.as_slice(), ["beta"]);
         let (h3, m3) = pkg_index_counts();
-        assert_eq!(h3 - h2, 0, "re-indexing after racy write misses once to write settled stamps");
-        assert_eq!(m3 - m2, 1);
+        bstd::test::assert_eq!(h3 - h2, 0, "re-indexing after racy write misses once to write settled stamps");
+        bstd::test::assert_eq!(m3 - m2, 1);
 
         let sel_hit = test_selection(&cx, &root, asked(&["alpha"]), cx.frame()).expect("warm hit -p alpha");
         let (h4, m4) = pkg_index_counts();
-        assert_eq!(sel_hit.packages.as_slice(), ["alpha"]);
-        assert_eq!(sel_hit.total_members, 2);
-        assert_eq!(h4 - h3, 1, "warm settled repeat MUST hit BPI1 index");
-        assert_eq!(m4 - m3, 0, "warm settled repeat must not miss");
+        bstd::test::assert_eq!(sel_hit.packages.as_slice(), ["alpha"]);
+        bstd::test::assert_eq!(sel_hit.total_members, 2);
+        bstd::test::assert_eq!(h4 - h3, 1, "warm settled repeat MUST hit BPI1 index");
+        bstd::test::assert_eq!(m4 - m3, 0, "warm settled repeat must not miss");
 
         // `pick` also shares the exact same validated BPI1 index and hits!
         let picked_hit = pick(&cx, &root, Select { package: Some("alpha"), ..Select::NONE }, cx.frame()).expect("warm hit pick");
         let (h5, m5) = pkg_index_counts();
-        assert_eq!((picked_hit.package, picked_hit.bin, picked_hit.root), ("alpha", "alpha", "crates/a/src/main.rs"));
-        assert_eq!(h5 - h4, 1, "warm pick MUST hit BPI1 index");
-        assert_eq!(m5 - m4, 0);
+        bstd::test::assert_eq!((picked_hit.package, picked_hit.bin, picked_hit.root), ("alpha", "alpha", "crates/a/src/main.rs"));
+        bstd::test::assert_eq!(h5 - h4, 1, "warm pick MUST hit BPI1 index");
+        bstd::test::assert_eq!(m5 - m4, 0);
 
         // 4. Negative control: edit member Cargo.toml (rename package) -> immediate invalidation!
         clock.sleep(&cx, core::time::Duration::from_millis(50)).expect("advance clock");
@@ -2704,16 +2704,16 @@ inner = { path = \"../../../libs/inner\" }
         clock.sleep(&cx, core::time::Duration::from_millis(50)).expect("settle rename");
         let sel_renamed = test_selection(&cx, &root, asked(&["alpha-renamed"]), cx.frame()).expect("renamed pkg");
         let (h6, m6) = pkg_index_counts();
-        assert_eq!(sel_renamed.packages.as_slice(), ["alpha-renamed"]);
-        assert_eq!(h6 - h5, 0, "manifest edit MUST invalidate BPI1 index");
-        assert_eq!(m6 - m5, 1);
+        bstd::test::assert_eq!(sel_renamed.packages.as_slice(), ["alpha-renamed"]);
+        bstd::test::assert_eq!(h6 - h5, 0, "manifest edit MUST invalidate BPI1 index");
+        bstd::test::assert_eq!(m6 - m5, 1);
 
         // Next call after settled refresh hits again.
         let sel_hit2 = test_selection(&cx, &root, asked(&["alpha-renamed"]), cx.frame()).expect("warm hit after rename");
         let (h7, m7) = pkg_index_counts();
-        assert_eq!(sel_hit2.packages.as_slice(), ["alpha-renamed"]);
-        assert_eq!(h7 - h6, 1);
-        assert_eq!(m7 - m6, 0);
+        bstd::test::assert_eq!(sel_hit2.packages.as_slice(), ["alpha-renamed"]);
+        bstd::test::assert_eq!(h7 - h6, 1);
+        bstd::test::assert_eq!(m7 - m6, 0);
 
         // 5. Negative control: add a new member directory under `crates/*` glob -> immediate invalidation!
         let c_toml = package("gamma");
@@ -2722,28 +2722,28 @@ inner = { path = \"../../../libs/inner\" }
         clock.sleep(&cx, core::time::Duration::from_millis(50)).expect("settle new crate");
         let sel_gamma = test_selection(&cx, &root, asked(&["gamma"]), cx.frame()).expect("new glob member");
         let (h8, m8) = pkg_index_counts();
-        assert_eq!(sel_gamma.packages.as_slice(), ["gamma"]);
-        assert_eq!(sel_gamma.total_members, 3);
-        assert_eq!(h8 - h7, 0, "new glob directory MUST invalidate BPI1 index");
-        assert_eq!(m8 - m7, 1);
+        bstd::test::assert_eq!(sel_gamma.packages.as_slice(), ["gamma"]);
+        bstd::test::assert_eq!(sel_gamma.total_members, 3);
+        bstd::test::assert_eq!(h8 - h7, 0, "new glob directory MUST invalidate BPI1 index");
+        bstd::test::assert_eq!(m8 - m7, 1);
 
         // 6. Negative control: edit root Cargo.toml `default-members` -> immediate invalidation!
         write("Cargo.toml", "[workspace]\nmembers = [\"crates/*\"]\ndefault-members = [\"crates/b\"]\n");
         clock.sleep(&cx, core::time::Duration::from_millis(50)).expect("settle defaults edit");
         let sel_defaults = test_selection(&cx, &root, Select::NONE, cx.frame()).expect("default-members");
         let (h9, m9) = pkg_index_counts();
-        assert_eq!(sel_defaults.packages.as_slice(), ["beta"]);
-        assert_eq!(sel_defaults.total_members, 3);
-        assert_eq!(h9 - h8, 0, "root Cargo.toml edit MUST invalidate BPI1 index");
-        assert_eq!(m9 - m8, 1);
+        bstd::test::assert_eq!(sel_defaults.packages.as_slice(), ["beta"]);
+        bstd::test::assert_eq!(sel_defaults.total_members, 3);
+        bstd::test::assert_eq!(h9 - h8, 0, "root Cargo.toml edit MUST invalidate BPI1 index");
+        bstd::test::assert_eq!(m9 - m8, 1);
 
         // 7. Negative control: corrupt/older magic on disk -> cleanly misses and rebuilds!
         let idx_path = Path::new(PKG_INDEX_DEFAULT.as_str()).expect("index path");
         root.publish(&cx, &idx_path, Content::bytes(b"BPI0corrupt"), Durable::No).expect("corrupt index");
         let sel_rebuilt = test_selection(&cx, &root, asked(&["gamma"]), cx.frame()).expect("rebuilt after corrupt");
         let (h10, m10) = pkg_index_counts();
-        assert_eq!(sel_rebuilt.packages.as_slice(), ["gamma"]);
-        assert_eq!(h10 - h9, 0, "corrupt/older magic must miss and rebuild");
-        assert_eq!(m10 - m9, 1);
+        bstd::test::assert_eq!(sel_rebuilt.packages.as_slice(), ["gamma"]);
+        bstd::test::assert_eq!(h10 - h9, 0, "corrupt/older magic must miss and rebuild");
+        bstd::test::assert_eq!(m10 - m9, 1);
     }
 }

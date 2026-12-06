@@ -36,7 +36,7 @@ blaze-cc	17
 blaze-cert	14
 blaze-check	105
 blaze-cir	152
-blaze-cli	782
+blaze-cli	781
 blaze-cli-spec	9
 blaze-code	99
 blaze-code-db	109
@@ -61,7 +61,7 @@ blaze-export	234
 blaze-fetch	190
 blaze-file-items	111
 blaze-flow	353
-blaze-flow-lower	435
+blaze-flow-lower	434
 blaze-fmt	73
 blaze-format	18
 blaze-format-core	93

@@ -716,26 +716,26 @@ mod tests {
             ("src/a/x.rs", b"pub const SLASH: u8 = 2;\n"),
             ("src/lib.rs", b"pub mod a;\n"),
         ];
+        let frame = Frame::new(bstd::mem::Tag::Other).expect("frame");
         for &(rel, body) in entries {
-            let p = std::format!("mac/{rel}");
-            root.publish(&cx, &Path::new(&p).expect("path"), bstd::fs::Content::bytes(body), bstd::fs::Durable::No)
+            let p = bstd::mem::format_in!(&frame, "mac/{rel}");
+            root.publish(&cx, &Path::new(p.as_str()).expect("path"), bstd::fs::Content::bytes(body), bstd::fs::Durable::No)
                 .expect("write");
         }
         root.publish(&cx, &Path::new("mac/target/ignored.rs").expect("path"), bstd::fs::Content::bytes(b"ignored"), bstd::fs::Durable::No)
             .expect("write ignored");
 
-        let frame = Frame::new(bstd::mem::Tag::Other).expect("frame");
         let mut rows = Rows::new_in(&frame);
         read_row(&cx, &root, &crate::sweep::FromMeta { swept_at_ns: 0 }, "mac", &mut rows, &frame).expect("read_row");
         let got = member_hex(&rows, "mac").expect("mac MacroFiles row");
 
-        let mut raw: std::vec::Vec<(String, std::vec::Vec<u8, Global>), Global> = std::vec::Vec::new_in(Global);
+        let mut hasher = blaze_proc_macro::module::FilesHasher::new();
         for &(rel, body) in entries {
-            let mut b = std::vec::Vec::new_in(Global);
-            b.extend_from_slice(body);
-            raw.push((String::from(rel), b));
+            hasher.update_file(rel, body);
         }
-        let want = blaze_proc_macro::module::files_digest(&mut raw);
-        assert_eq!(got, want, "streaming read_row must produce the exact files_digest wire hash");
+        let digest = hasher.finish();
+        let mut hex_buf = [0u8; 64];
+        let want = blaze_hex::encode_into(&digest, &mut hex_buf).expect("hex");
+        bstd::test::assert_eq!(got, want, "streaming read_row must produce the exact files_digest wire hash");
     }
 }

@@ -1576,10 +1576,11 @@ fn ms(d: Duration) -> f64 {
 }
 
 fn main() -> blaze_proc_macro::bstd::entry::Exit {
-    blaze_proc_macro::bstd::entry::run_with(blaze_proc_macro::bstd::entry::Os::process(), run_names)
+    let heap = blaze_own::Heap::process();
+    blaze_proc_macro::bstd::entry::run_with(blaze_proc_macro::bstd::entry::Os::process(), |cx, io| run_names(cx, io, heap))
 }
 
-fn run_names(cx: &blaze_proc_macro::bstd::cx::Cx, io: blaze_proc_macro::bstd::io::Io) -> Result<(), blaze_proc_macro::bstd::fs::HomeError> {
+fn run_names(cx: &blaze_proc_macro::bstd::cx::Cx, io: blaze_proc_macro::bstd::io::Io, heap: &'static blaze_own::Heap) -> Result<(), blaze_proc_macro::bstd::fs::HomeError> {
     let args: Vec<String> = std::env::args().collect();
     // The example's build identity (D105): its own bytes, from the path it was started by
     // (`args[0]`), read once here and handed to the producers' table below.
@@ -1702,7 +1703,7 @@ fn run_names(cx: &blaze_proc_macro::bstd::cx::Cx, io: blaze_proc_macro::bstd::io
         Some(store) => {
             let out = flag("--procs-out").unwrap_or_else(|| panic!("--procs needs --procs-out <dir>"));
             let fs_root = blaze_proc_macro::record::open_fs_root_from_io(cx, &io, "/")?;
-            let built = procs_of(FsPath::new(&store), FsPath::new(&out), &root, world, graph, lock, &paths, &mut packages, blaze_own::Heap::process(), &fs_root)?;
+            let built = procs_of(FsPath::new(&store), FsPath::new(&out), &root, world, graph, lock, &paths, &mut packages, heap, &fs_root)?;
             let procs: &'static Procs = Box::leak(Box::new(built));
         // Every module compiled or loaded from its compiled record before resolution starts:
         // no worker waits on a compile. With `--records` a module is loaded by the first call

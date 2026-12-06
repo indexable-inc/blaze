@@ -572,7 +572,7 @@ fn is_js_pkg_value_flag(flag: &str) -> bool {
             | "--cwd"
             | "--filter"
             | "-F"
-            | "--workspace"
+            | crate::FLAG_WORKSPACE
             | "-w"
             | "--tag"
             | "--config"

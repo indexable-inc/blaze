@@ -44,21 +44,34 @@ pub const STD_NOT_BSTD: u16 = 49;
 /// The workspace's lock, at its root.
 const LOCK: &str = "Cargo.lock";
 
+type ScopeStr = blaze_own::String<blaze_own::SharedAlloc<'static>>;
+type ScopeList = blaze_own::Vec<ScopeStr, blaze_own::SharedAlloc<'static>>;
+
+struct ActiveCliScope {
+    manifest_path: Option<ScopeStr>,
+    packages: Option<ScopeList>,
+}
+
+impl ActiveCliScope {
+    const fn new() -> Self {
+        Self { manifest_path: None, packages: None }
+    }
+}
+
 std::thread_local! {
-    static ACTIVE_MANIFEST_PATH: core::cell::RefCell<Option<std::boxed::Box<str>>> = const { core::cell::RefCell::new(None) };
-    static ACTIVE_PACKAGES: core::cell::RefCell<std::vec::Vec<std::boxed::Box<str>>> = const { core::cell::RefCell::new(std::vec::Vec::new()) };
+    static ACTIVE_CLI_SCOPE: core::cell::RefCell<ActiveCliScope> = const { core::cell::RefCell::new(ActiveCliScope::new()) };
 }
 
 /// RAII guard binding `--manifest-path` for the duration of a single CLI command on the current
 /// thread, restoring the previous value on drop (including early return or panic).
 pub(crate) struct ActiveManifestGuard {
-    prev: Option<std::boxed::Box<str>>,
+    prev: Option<ScopeStr>,
 }
 
 impl ActiveManifestGuard {
-    pub(crate) fn enter(manifest_path: Option<&str>) -> Self {
-        let next = manifest_path.map(std::boxed::Box::<str>::from);
-        let prev = ACTIVE_MANIFEST_PATH.with(|cell| core::mem::replace(&mut *cell.borrow_mut(), next));
+    pub(crate) fn enter(manifest_path: Option<&str>, shared: blaze_own::SharedAlloc<'static>) -> Self {
+        let next = manifest_path.map(|s| blaze_own::String::from_str_in(s, shared));
+        let prev = ACTIVE_CLI_SCOPE.with(|cell| core::mem::replace(&mut cell.borrow_mut().manifest_path, next));
         Self { prev }
     }
 }
@@ -66,44 +79,55 @@ impl ActiveManifestGuard {
 impl Drop for ActiveManifestGuard {
     fn drop(&mut self) {
         let prev = self.prev.take();
-        ACTIVE_MANIFEST_PATH.with(|cell| *cell.borrow_mut() = prev);
+        ACTIVE_CLI_SCOPE.with(|cell| cell.borrow_mut().manifest_path = prev);
     }
 }
 
 /// Returns the active command's `--manifest-path` copied into `frame`, if set.
 pub(crate) fn active_manifest_path<'f>(frame: &'f Frame) -> Option<&'f str> {
-    ACTIVE_MANIFEST_PATH.with(|cell| cell.borrow().as_deref().map(|s| &*frame.alloc_str(s)))
+    ACTIVE_CLI_SCOPE.with(|cell| cell.borrow().manifest_path.as_deref().map(|s| &*frame.alloc_str(s)))
 }
 
 /// RAII guard binding explicit `-p` / `--package` selections for the duration of a single CLI
 /// command on the current thread, restoring the previous selection on drop.
 pub(crate) struct ActivePackagesGuard {
-    prev: std::vec::Vec<std::boxed::Box<str>>,
+    prev: Option<ScopeList>,
 }
 
 impl ActivePackagesGuard {
-    pub(crate) fn enter(packages: &[&str]) -> Self {
-        let next: std::vec::Vec<std::boxed::Box<str>> = packages.iter().map(|s| std::boxed::Box::<str>::from(*s)).collect();
-        let prev = ACTIVE_PACKAGES.with(|cell| core::mem::replace(&mut *cell.borrow_mut(), next));
+    pub(crate) fn enter(packages: &[&str], shared: blaze_own::SharedAlloc<'static>) -> Self {
+        let next = if packages.is_empty() {
+            None
+        } else {
+            let mut list = blaze_own::Vec::with_capacity_in(packages.len(), shared);
+            for s in packages {
+                list.push(blaze_own::String::from_str_in(s, shared));
+            }
+            Some(list)
+        };
+        let prev = ACTIVE_CLI_SCOPE.with(|cell| core::mem::replace(&mut cell.borrow_mut().packages, next));
         Self { prev }
     }
 }
 
 impl Drop for ActivePackagesGuard {
     fn drop(&mut self) {
-        let prev = core::mem::take(&mut self.prev);
-        ACTIVE_PACKAGES.with(|cell| *cell.borrow_mut() = prev);
+        let prev = self.prev.take();
+        ACTIVE_CLI_SCOPE.with(|cell| cell.borrow_mut().packages = prev);
     }
 }
 
 /// Returns the active command's `-p` / `--package` selections copied into `frame`, empty when
 /// the whole workspace is selected.
 pub(crate) fn active_packages<'f>(frame: &'f Frame) -> Vec<&'f str, &'f Frame> {
-    ACTIVE_PACKAGES.with(|cell| {
+    ACTIVE_CLI_SCOPE.with(|cell| {
         let borrowed = cell.borrow();
-        let mut out = Vec::with_capacity_in(borrowed.len(), frame);
-        for pkg in borrowed.iter() {
-            out.push(&*frame.alloc_str(pkg));
+        let Some(pkgs) = borrowed.packages.as_ref() else {
+            return Vec::new_in(frame);
+        };
+        let mut out = Vec::with_capacity_in(pkgs.len(), frame);
+        for pkg in pkgs.iter() {
+            out.push(&*frame.alloc_str(pkg.as_str()));
         }
         out
     })
@@ -127,23 +151,29 @@ pub(crate) fn package_selector_matches(spec: &str, name: &str) -> bool {
 fn glob_match(pat: &[u8], text: &[u8]) -> bool {
     let (mut p, mut t) = (0usize, 0usize);
     let (mut star_p, mut star_t) = (None, 0usize);
-    while t < text.len() {
-        if p < pat.len() && (pat[p] == b'?' || pat[p] == text[t]) {
-            p += 1;
-            t += 1;
-        } else if p < pat.len() && pat[p] == b'*' {
-            star_p = Some(p);
-            p += 1;
-            star_t = t;
-        } else if let Some(sp) = star_p {
-            p = sp + 1;
-            star_t += 1;
-            t = star_t;
-        } else {
-            return false;
+    while let Some(&tb) = text.get(t) {
+        match pat.get(p).copied() {
+            Some(pb) if pb == b'?' || pb == tb => {
+                p += 1;
+                t += 1;
+            }
+            Some(b'*') => {
+                star_p = Some(p);
+                p += 1;
+                star_t = t;
+            }
+            _ => {
+                if let Some(sp) = star_p {
+                    p = sp + 1;
+                    star_t += 1;
+                    t = star_t;
+                } else {
+                    return false;
+                }
+            }
         }
     }
-    while p < pat.len() && pat[p] == b'*' {
+    while pat.get(p) == Some(&b'*') {
         p += 1;
     }
     p == pat.len()
@@ -545,8 +575,10 @@ fn reachable_for_selected_packages<'a, 'f>(
     let mut stack: Vec<(bool, usize, bool), &Frame> = Vec::new_in(frame);
     let mut root_count = 0usize;
     for (idx, m) in units.members.iter().enumerate() {
-        if selected.iter().any(|sel| package_selector_matches(sel, m.name.as_str())) {
-            reach_members[idx] = true;
+        if selected.iter().any(|sel| package_selector_matches(sel, m.name.as_str()))
+            && let Some(slot) = reach_members.get_mut(idx)
+        {
+            *slot = true;
             stack.push((false, idx, true));
             root_count += 1;
         }
@@ -1019,11 +1051,33 @@ fn build_dep_package_names<'f>(
         s.push_str("Cargo.toml");
         s
     };
-    let path = bstd::path::Path::new(manifest_rel.as_str()).ok()?;
+    #[derive(Clone, Copy)]
+    struct BuildDepScanIgnore;
+    impl bstd::error::Why for BuildDepScanIgnore {
+        fn id(self) -> &'static str {
+            "units-build-dep-scan: optional build-dependencies manifest scan fell back to conservative lock closure on read/parse error"
+        }
+    }
+    let path = match bstd::path::Path::new(manifest_rel.as_str()) {
+        Ok(p) => p,
+        Err(err) => {
+            bstd::error::ignored(err, BuildDepScanIgnore);
+            return None;
+        }
+    };
     let mut bytes = Bytes::new_in(frame, "build-dependencies manifest scan");
-    root.read_all(cx, &path, &mut bytes).ok()?;
-    let text = core::str::from_utf8(bytes.as_slice()).ok()?;
-    let (mut names, workspace_keys) = blaze_toml::Document::with_parsed(text, blaze_toml::Limits::CARGO, frame, |doc| {
+    if let Err(err) = root.read_all(cx, &path, &mut bytes) {
+        bstd::error::ignored(err, BuildDepScanIgnore);
+        return None;
+    }
+    let text = match core::str::from_utf8(bytes.as_slice()) {
+        Ok(t) => t,
+        Err(err) => {
+            bstd::error::ignored(err, BuildDepScanIgnore);
+            return None;
+        }
+    };
+    let (mut names, workspace_keys) = match blaze_toml::Document::with_parsed(text, blaze_toml::Limits::CARGO, frame, |doc| {
         let mut names: blaze_own::BTreeSet<&'f str, &'f Frame> = blaze_own::BTreeSet::new_in(frame);
         let mut ws_keys: Vec<&'f str, &'f Frame> = Vec::new_in(frame);
         let mut collect = |table: blaze_toml::Item<'_, '_, '_>| {
@@ -1050,25 +1104,39 @@ fn build_dep_package_names<'f>(
             }
         }
         (names, ws_keys)
-    })
-    .ok()?;
+    }) {
+        Ok(v) => v,
+        Err(err) => {
+            bstd::error::ignored(err, BuildDepScanIgnore);
+            return None;
+        }
+    };
     if !workspace_keys.is_empty() {
         let ws_manifest = active_manifest_path(frame).unwrap_or("Cargo.toml");
-        if let Ok(ws_path) = bstd::path::Path::new(ws_manifest) {
-            let mut ws_bytes = Bytes::new_in(frame, "workspace dependencies alias scan");
-            if root.read_all(cx, &ws_path, &mut ws_bytes).is_ok()
-                && let Ok(ws_text) = core::str::from_utf8(ws_bytes.as_slice())
-            {
-                let _ = blaze_toml::Document::with_parsed(ws_text, blaze_toml::Limits::CARGO, frame, |doc| {
-                    if let Some(ws_deps) = doc.root().get("workspace").and_then(|w| w.get("dependencies")) {
-                        for &key in workspace_keys.iter() {
-                            if let Some(pkg) = ws_deps.get(key).and_then(|d| d.get("package")).and_then(|p| p.as_str()) {
-                                names.insert(&*frame.alloc_str(pkg));
+        match bstd::path::Path::new(ws_manifest) {
+            Ok(ws_path) => {
+                let mut ws_bytes = Bytes::new_in(frame, "workspace dependencies alias scan");
+                match root.read_all(cx, &ws_path, &mut ws_bytes) {
+                    Ok(_) => match core::str::from_utf8(ws_bytes.as_slice()) {
+                        Ok(ws_text) => {
+                            if let Err(err) = blaze_toml::Document::with_parsed(ws_text, blaze_toml::Limits::CARGO, frame, |doc| {
+                                if let Some(ws_deps) = doc.root().get("workspace").and_then(|w| w.get("dependencies")) {
+                                    for &key in workspace_keys.iter() {
+                                        if let Some(pkg) = ws_deps.get(key).and_then(|d| d.get("package")).and_then(|p| p.as_str()) {
+                                            names.insert(&*frame.alloc_str(pkg));
+                                        }
+                                    }
+                                }
+                            }) {
+                                bstd::error::ignored(err, BuildDepScanIgnore);
                             }
                         }
-                    }
-                });
+                        Err(err) => bstd::error::ignored(err, BuildDepScanIgnore),
+                    },
+                    Err(err) => bstd::error::ignored(err, BuildDepScanIgnore),
+                }
             }
+            Err(err) => bstd::error::ignored(err, BuildDepScanIgnore),
         }
     }
     Some(names)
@@ -3284,7 +3352,7 @@ version = \"0.1.0\"
 
         // Verify ActiveManifestGuard routes `lay(...)` to `apps/Cargo.toml` and restores on drop.
         {
-            let _guard = ActiveManifestGuard::enter(Some("apps/Cargo.toml"));
+            let _guard = ActiveManifestGuard::enter(Some("apps/Cargo.toml"), heap.shared());
             let mut guarded_rows = Rows::new_in(frame);
             let guarded = lay(
                 &cx,
@@ -3619,17 +3687,17 @@ build-helper = { path = \"../build-helper\" }
             let frame = cx.frame();
             let erased = blaze_own::Erased::new(frame);
             let mut rows = Rows::new_in(frame);
-            let _guard = ActivePackagesGuard::enter(&["leaf"]);
+            let _guard = ActivePackagesGuard::enter(&["leaf"], heap.shared());
             let mut laid = lay(&cx, &root, &FromMeta { swept_at_ns: 0 }, &mut rows, blaze_toolchain::ToolchainId([0; 32]), heap, frame, erased.handle()).expect("laid leaf");
-            assert_eq!(rows.of(sweep::LeafKind::MacroFiles).count(), 0, "leaf selection must scan 0 proc-macro crates");
-            assert_eq!(rows.of(sweep::LeafKind::MacroFile).count(), 0, "leaf selection must scan 0 macro/build-script files");
+            bstd::test::assert_eq!(rows.of(sweep::LeafKind::MacroFiles).count(), 0, "leaf selection must scan 0 proc-macro crates");
+            bstd::test::assert_eq!(rows.of(sweep::LeafKind::MacroFile).count(), 0, "leaf selection must scan 0 macro/build-script files");
             let source = sweep::units_source(rows.rows.iter().map(|leaf| (rows.path(leaf), leaf)), frame);
             let parts = laid.parts.take().expect("parts");
             let lock = laid.lock.as_ref().expect("lock");
             let graph = crate::graph::Graph::new(parts, lock, source, desc(heap), desc(heap), true, heap, frame);
-            assert_eq!(graph.inputs().ask.roots.len(), 1, "scoped Graph::new must have exactly 1 root for -p leaf");
+            bstd::test::assert_eq!(graph.inputs().ask.roots.len(), 1, "scoped Graph::new must have exactly 1 root for -p leaf");
             let root_id = graph.inputs().ask.roots[0];
-            assert_eq!(lock.lock.package(root_id).name.as_str(), "leaf");
+            bstd::test::assert_eq!(lock.lock.package(root_id).name.as_str(), "leaf");
         }
 
         // 2. Negative control (`-p macro-user`): scans crates/mac + crates/mac-dep, skips build-helper,
@@ -3640,23 +3708,26 @@ build-helper = { path = \"../build-helper\" }
             let frame = cx.frame();
             let erased = blaze_own::Erased::new(frame);
             let mut rows = Rows::new_in(frame);
-            let _guard = ActivePackagesGuard::enter(&["macro-user"]);
+            let _guard = ActivePackagesGuard::enter(&["macro-user"], heap.shared());
             let mut laid = lay(&cx, &root, &FromMeta { swept_at_ns: 0 }, &mut rows, blaze_toolchain::ToolchainId([0; 32]), heap, frame, erased.handle()).expect("laid macro-user");
-            let dirs: std::vec::Vec<std::string::String> = rows.of(sweep::LeafKind::MacroFiles).map(|l| std::string::String::from(rows.path(l))).collect();
-            assert!(dirs.iter().any(|d| d == "crates/mac"), "selected macro-user must scan reachable crates/mac: {dirs:?}");
-            assert!(dirs.iter().any(|d| d == "crates/mac-dep"), "selected macro-user must scan transitive crates/mac-dep: {dirs:?}");
-            assert!(!dirs.iter().any(|d| d == "crates/build-helper"), "selected macro-user must skip unrelated crates/build-helper: {dirs:?}");
+            let mut dirs = Vec::new_in(frame);
+            for leaf in rows.of(sweep::LeafKind::MacroFiles) {
+                dirs.push(rows.path(leaf));
+            }
+            assert!(dirs.iter().any(|&d| d == "crates/mac"), "selected macro-user must scan reachable crates/mac");
+            assert!(dirs.iter().any(|&d| d == "crates/mac-dep"), "selected macro-user must scan transitive crates/mac-dep");
+            assert!(!dirs.iter().any(|&d| d == "crates/build-helper"), "selected macro-user must skip unrelated crates/build-helper");
             let source = sweep::units_source(rows.rows.iter().map(|leaf| (rows.path(leaf), leaf)), frame);
             let parts = laid.parts.take().expect("parts");
             let lock = laid.lock.as_ref().expect("lock");
             let graph = crate::graph::Graph::new(parts, lock, source, desc(heap), desc(heap), true, heap, frame);
-            assert_eq!(graph.inputs().ask.roots.len(), 1);
-            assert_eq!(lock.lock.package(graph.inputs().ask.roots[0]).name.as_str(), "macro-user");
+            bstd::test::assert_eq!(graph.inputs().ask.roots.len(), 1);
+            bstd::test::assert_eq!(lock.lock.package(graph.inputs().ask.roots[0]).name.as_str(), "macro-user");
             source
         };
         let mac_src_a = run_macro_user("pub fn m1() {}");
         let mac_src_b = run_macro_user("pub fn m2() {}");
-        assert_ne!(mac_src_a, mac_src_b, "editing reachable proc-macro crate must invalidate units_source (Rule 21)");
+        bstd::test::assert_ne!(mac_src_a, mac_src_b, "editing reachable proc-macro crate must invalidate units_source (Rule 21)");
 
         // 3. Whole-workspace `script_closure_digests`: scans ONLY [build-dependencies] (`crates/build-helper`),
         //    never normal `[dependencies]` (`crates/normal-dep`).
@@ -3684,15 +3755,18 @@ build-helper = { path = \"../build-helper\" }
             )
             .expect("io")
             .expect("locked");
-            let dirs: std::vec::Vec<std::string::String> = rows.of(sweep::LeafKind::MacroFiles).map(|l| std::string::String::from(rows.path(l))).collect();
-            assert!(dirs.iter().any(|d| d == "crates/build-helper"), "build-dep must be scanned: {dirs:?}");
-            assert!(!dirs.iter().any(|d| d == "crates/normal-dep"), "normal dep of script-pkg must NOT be scanned as build-script closure: {dirs:?}");
+            let mut dirs = Vec::new_in(frame);
+            for leaf in rows.of(sweep::LeafKind::MacroFiles) {
+                dirs.push(rows.path(leaf));
+            }
+            assert!(dirs.iter().any(|&d| d == "crates/build-helper"), "build-dep must be scanned");
+            assert!(!dirs.iter().any(|&d| d == "crates/normal-dep"), "normal dep of script-pkg must NOT be scanned as build-script closure");
             digests[0].1
         };
         let d_base = run_script_closure("pub fn bh1() {}", "pub fn nd1() {}");
         let d_normal_edit = run_script_closure("pub fn bh1() {}", "pub fn nd2_edited() {}");
         let d_build_edit = run_script_closure("pub fn bh2_edited() {}", "pub fn nd1() {}");
-        assert_eq!(d_base, d_normal_edit, "editing normal dep must NOT change build-script closure digest (Rule 60)");
-        assert_ne!(d_base, d_build_edit, "editing build-dep MUST change build-script closure digest (Rule 21)");
+        bstd::test::assert_eq!(d_base, d_normal_edit, "editing normal dep must NOT change build-script closure digest (Rule 60)");
+        bstd::test::assert_ne!(d_base, d_build_edit, "editing build-dep MUST change build-script closure digest (Rule 21)");
     }
 }

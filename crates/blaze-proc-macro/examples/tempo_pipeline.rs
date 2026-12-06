@@ -657,10 +657,11 @@ fn add(into: &mut FileStats, s: FileStats) {
 }
 
 fn main() -> bstd::entry::Exit {
-    bstd::entry::run_with(bstd::entry::Os::process(), |cx, io| run_pipeline(cx, io).map_err(|e| e.0))
+    let heap = blaze_own::Heap::process();
+    bstd::entry::run_with(bstd::entry::Os::process(), |cx, io| run_pipeline(cx, io, heap).map_err(|e| e.0))
 }
 
-fn run_pipeline(cx: &bstd::cx::Cx, io: bstd::io::Io) -> Result<(), RunError> {
+fn run_pipeline(cx: &bstd::cx::Cx, io: bstd::io::Io, heap: &'static blaze_own::Heap) -> Result<(), RunError> {
     let args: Vec<String> = std::env::args().collect();
     // `--no-proc-macros`: register no macro crate, so every procedural macro call is left
     // unresolved: the "before" of the bodies' check.
@@ -673,7 +674,6 @@ fn run_pipeline(cx: &bstd::cx::Cx, io: bstd::io::Io) -> Result<(), RunError> {
     // The process heap, named once at the entry: the runtime's, and every allocator the file
     // loop hands down.
     let read_text = |path: &Path| fs::read_to_string(path);
-    let heap = blaze_own::Heap::process();
     let lock_text = read_text(&checkout.join("Cargo.lock")).expect("the checkout's lock");
     let lock = read_lock(&lock_text);
     // The module keys' closures walk the lock blaze-manifest's one reader read (rule 30); the
@@ -788,7 +788,7 @@ fn run_pipeline(cx: &bstd::cx::Cx, io: bstd::io::Io) -> Result<(), RunError> {
                             Uses::default()
                         });
                         let resolve = Resolve { names: &names, member, uses: &uses };
-                        let cx = Counted { cx: ProcCx { inner: Host { package: Arc::clone(&package), alloc: heap.alloc() }, procs: &procs, package, edition }, labels: &labels, tally: &tally, panics: &panics };
+                        let counted = Counted { cx: ProcCx { inner: Host { package: Arc::clone(&package), alloc: heap.alloc() }, procs: &procs, package, edition }, labels: &labels, tally: &tally, panics: &panics };
                         let rules: &[(&str, blaze_expand::Prepared<'_>)] = &[];
                         let at = DefAt {
                             site: DefSite { krate: CrateItemKey(blaze_ids::ContentId([1; 32])), module: None },
@@ -798,7 +798,7 @@ fn run_pipeline(cx: &bstd::cx::Cx, io: bstd::io::Io) -> Result<(), RunError> {
                             transparency: None,
                         };
                         let lists = Lists { rules, builtin_at: at, then: Some(&resolve) };
-                        let mut by_name = Noted { inner: ByName::with_names(&lists, cx, heap.alloc()), failed: &failed, attrs: BTreeMap::new() };
+                        let mut by_name = Noted { inner: ByName::with_names(&lists, counted, heap.alloc()), failed: &failed, attrs: BTreeMap::new() };
                         let mut sink = Records(0, 0, Bodies::default(), heap.alloc());
                         let stats = lower_file(&text, edition, &mut HostCfg, &mut blaze_lower::NoModule, &mut by_name, &mut sink, heap.alloc());
                         // `#[tokio::test` written in the file (doc comments aside) against the calls expanded.

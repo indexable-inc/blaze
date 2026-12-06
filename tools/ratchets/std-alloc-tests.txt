@@ -41,7 +41,7 @@ blaze-cbor	3	0	0	0	0	0	1	0	0	0
 blaze-cc	6	0	0	1	0	0	0	0	0	0
 blaze-cert	7	0	0	2	0	0	0	0	0	2
 blaze-check	2	0	0	31	0	0	48	0	0	0
-blaze-cli	1605	29	0	939	361	100	10	7	0	0
+blaze-cli	1604	29	0	939	360	100	10	7	0	0
 blaze-cli-spec	1	0	0	0	0	0	0	0	0	0
 blaze-columns	30	0	0	35	0	0	0	0	0	0
 blaze-comptime	2	0	0	26	0	0	0	0	0	0
@@ -88,7 +88,7 @@ blaze-int	4	0	0	1	0	0	0	0	0	0
 blaze-json	3	0	0	0	0	0	1	0	0	0
 blaze-keyed	5	0	1	126	0	0	0	0	0	0
 blaze-kit	2	0	0	0	0	0	0	0	0	0
-blaze-ladder	821	302	0	2512	58	57	24	290	0	108
+blaze-ladder	820	302	0	2511	58	57	24	290	0	108
 blaze-launch	20	0	8	168	0	0	0	0	0	1
 blaze-launch-rt	191	2	0	135	34	7	20	1	0	3
 blaze-launcher	22	1	0	22	8	0	0	1	0	0
@@ -112,7 +112,7 @@ blaze-pg	9	0	2	142	0	0	0	0	0	0
 blaze-phf	5	0	0	9	0	0	0	0	0	1
 blaze-pqc	10	0	0	9	0	0	0	0	0	0
 blaze-preview	3	0	0	2	0	0	0	0	0	0
-blaze-proc-macro	598	5	0	424	294	5	4	22	0	1
+blaze-proc-macro	598	5	0	424	293	5	4	22	0	1
 blaze-query	1	0	0	0	0	0	0	0	0	0
 blaze-queue	3	0	0	26	0	0	4	0	0	0
 blaze-radix	10	0	0	30	0	0	1	0	0	0
