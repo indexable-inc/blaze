@@ -48,6 +48,8 @@ jobs:
     name: x86-64 Linux hardware oracle & runtime checks
     runs-on: ubuntu-26.04
     timeout-minutes: 60
+    env:
+      RUSTFLAGS: "--cfg blaze_stage0_rustc"
     steps:
       - uses: actions/checkout@v7
         with:
@@ -67,15 +69,34 @@ jobs:
           tc="$(tr -d '[:space:]' < pins/toolchain)"
           timeout -k 30 600 rustup toolchain install "$tc" --profile minimal --no-self-update
           echo "PINNED_TC=$tc" >> "$GITHUB_ENV"
+          echo "RUSTUP_TOOLCHAIN=$tc" >> "$GITHUB_ENV"
+      - name: restore Rust build cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: x86_64-linux
       - name: run x86-64 hardware execution oracle, eh_out, asm, launch-rt, and consteval tests
         timeout-minutes: 35
-        env:
-          RUSTFLAGS: "--cfg blaze_stage0_rustc"
         run: |
           set -euo pipefail
-          timeout -k 30 900 cargo +"$PINNED_TC" test --locked -p blaze-emit --lib opt::x64_run_tests
-          timeout -k 30 600 cargo +"$PINNED_TC" test --locked -p blaze-emit --lib opt::x86_64
-          timeout -k 30 600 cargo +"$PINNED_TC" test --locked -p blaze-export --lib eh_out
-          timeout -k 30 600 cargo +"$PINNED_TC" test --locked -p blaze-build --lib asm
-          timeout -k 30 600 cargo +"$PINNED_TC" test --locked -p blaze-consteval --lib
+          # Compile all 4 test binaries in ONE unified cargo graph (zero sequential compile barriers
+          # and zero feature-unification recompilation across packages).
+          build_json="$RUNNER_TEMP/x64-tests.jsonl"
+          timeout -k 30 900 cargo +"$PINNED_TC" test --locked --no-run --message-format=json-render-diagnostics \
+            -p blaze-emit -p blaze-export -p blaze-build -p blaze-consteval --lib > "$build_json"
+
+          test_bin() {
+            jq -r --arg pkg "$1" 'select(.reason == "compiler-artifact" and .target.kind == ["lib"] and .profile.test == true and .executable != null and (.target.name == $pkg or .target.name == ($pkg | gsub("-"; "_")))) | .executable' "$build_json" | tail -n 1
+          }
+          emit_bin=$(test_bin blaze-emit)
+          export_bin=$(test_bin blaze-export)
+          build_bin=$(test_bin blaze-build)
+          consteval_bin=$(test_bin blaze-consteval)
+          for bin in "$emit_bin" "$export_bin" "$build_bin" "$consteval_bin"; do
+            [ -x "$bin" ] || { echo "::error::missing compiled test binary: ${bin:-<empty>}" >&2; exit 1; }
+          done
+
+          timeout -k 30 300 "$emit_bin" opt::x64_run_tests opt::x86_64
+          timeout -k 30 300 "$export_bin" eh_out
+          timeout -k 30 300 "$build_bin" asm
+          timeout -k 30 300 "$consteval_bin"
           timeout -k 30 600 cargo +"$PINNED_TC" check --locked -p blaze-launch-rt -p blaze-ladder -p blaze-cli
