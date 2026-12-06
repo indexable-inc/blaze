@@ -4659,7 +4659,7 @@ mod tests {
     }
 
     #[test]
-    fn stream_exec_the_oracle_catches_skip_merkle_proof_check() {
+    fn the_oracle_catches_stream_exec_skip_merkle_proof_check() {
         blaze_sim::control(
             Config::cases(256),
             "none",
@@ -4670,7 +4670,7 @@ mod tests {
     }
 
     #[test]
-    fn stream_exec_the_oracle_catches_launch_before_startup_spine_complete() {
+    fn the_oracle_catches_stream_exec_launch_before_startup_spine_complete() {
         blaze_sim::control(
             Config::cases(256),
             "none",
@@ -4681,7 +4681,7 @@ mod tests {
     }
 
     #[test]
-    fn stream_exec_the_oracle_catches_download_sibling_monorepo_packages() {
+    fn the_oracle_catches_stream_exec_download_sibling_monorepo_packages() {
         blaze_sim::control(
             Config::cases(256),
             "none",
@@ -4692,7 +4692,7 @@ mod tests {
     }
 
     #[test]
-    fn stream_exec_the_oracle_catches_skip_header_attestation_check() {
+    fn the_oracle_catches_stream_exec_skip_header_attestation_check() {
         blaze_sim::control(
             Config::cases(256),
             "none",

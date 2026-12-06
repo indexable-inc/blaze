@@ -200,10 +200,12 @@ fn the_native_script_gets_the_pinned_version() {
 fn probe_child() {
     let out_dir = std::env::var("OUT_DIR").expect("OUT_DIR");
     let pkg_dir = std::env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR");
+    // asks blaze: probe_child spawns blaze-fact-shim via $RUSTC, not rustc
     let rustc = std::env::var("RUSTC").expect("RUSTC");
     let mode = std::env::var(PROBE_CHILD).expect("PROBE_CHILD");
 
     let run_rustc = |args: &[&str], bootstrap: Option<&str>| -> std::string::String {
+        // asks blaze: probe_child spawns blaze-fact-shim via $RUSTC, not rustc
         let mut cmd = std::process::Command::new(&rustc);
         cmd.args(args);
         match bootstrap {

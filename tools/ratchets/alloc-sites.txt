@@ -9,7 +9,7 @@
 # crate	comments	expects	global	signatures
 bgit	0	0	4	74
 blaze-alloc-count	0	0	0	2
-blaze-audit	0	0	133	27
+blaze-audit	0	0	169	33
 blaze-blake3	0	0	0	7
 blaze-bstd-convert	0	0	0	69
 blaze-build	0	0	3	0
@@ -18,10 +18,10 @@ blaze-bytes	0	0	0	3
 blaze-cad-out	0	0	0	1
 blaze-cas	8	0	36	60
 blaze-check	54	0	0	37
-blaze-cli	1	0	312	152
+blaze-cli	1	0	332	152
 blaze-columns	0	0	0	3
 blaze-consteval	0	0	0	3
-blaze-core	799	0	236	232
+blaze-core	809	0	245	237
 blaze-cunit	0	0	9	0
 blaze-drive	0	0	0	1
 blaze-effects	0	0	7	0
@@ -34,11 +34,11 @@ blaze-fmt	21	0	4	257
 blaze-format-core	1	0	5	5
 blaze-gpu-emit	0	0	4	0
 blaze-hash	0	0	6	1
-blaze-http	0	0	0	12
+blaze-http	0	0	0	13
 blaze-ids	21	0	0	2
 blaze-keyed	0	0	8	11
 blaze-kit	0	0	0	2
-blaze-ladder	0	0	439	205
+blaze-ladder	0	0	420	197
 blaze-launch	0	0	2	1
 blaze-launch-rt	49	0	0	35
 blaze-launcher	3	0	0	5
@@ -51,8 +51,9 @@ blaze-manifest	0	0	0	1
 blaze-mem	2	0	0	1
 blaze-native	0	0	5	0
 blaze-new	0	0	9	7
-blaze-own	0	0	42	21
-blaze-proc-macro	0	0	31	211
+blaze-own	0	0	24	20
+blaze-pqc	0	0	0	1
+blaze-proc-macro	0	0	31	233
 blaze-queue	0	0	8	0
 blaze-radix	1	0	0	6
 blaze-reclaim	3	0	0	0
@@ -64,12 +65,14 @@ blaze-shell	0	0	7	236
 blaze-sim	0	0	0	31
 blaze-solve	0	0	0	16
 blaze-sqlite	0	0	15	5
-blaze-std	181	0	38	71
+blaze-std	182	0	44	74
 blaze-trace	0	0	0	2
+blaze-tts	0	0	4	0
 blaze-typeck	0	0	0	15
 blaze-url	12	0	0	0
 blaze-vt	0	0	0	3
 blaze-world	0	0	2	11
+gpu	0	0	5	82
 gpu-macros	0	0	0	4
 harness/harness	2	0	0	154
 harness/harness-browser	0	0	0	1

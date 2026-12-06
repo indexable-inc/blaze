@@ -1062,7 +1062,7 @@ pub fn verify_archive_member<'a>(bytes: &'a [u8]) -> Result<CoffArchiveMember<'a
 
 // ---- Zero-Allocation Windows `.lib` Archive Reader ----
 
-const AR_MAGIC: &[u8; 8] = b"!<arch>\n";
+use crate::ar::GLOBAL_HEADER as AR_MAGIC;
 const AR_HEADER_LEN: usize = 60;
 const AR_FMAG: &[u8; 2] = b"`\n";
 

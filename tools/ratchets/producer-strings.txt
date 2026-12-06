@@ -11,5 +11,6 @@ blaze-cad-mesh	1
 blaze-cli	7
 blaze-comptime	3
 blaze-cond	1
+blaze-proc-macro	2
 blaze-roots	3
 blaze-run	2

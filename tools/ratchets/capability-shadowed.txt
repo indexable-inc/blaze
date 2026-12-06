@@ -1,7 +1,7 @@
 # The bindings that hide a capability parameter, test code too, by crate (its directory under
 # crates/): blaze-lint's `capability-shadowed` findings (identity-not-spelling.md). Only
-# shrinks; a crate with no row is held to 0. Written by scripts/src/bin/spelling.rs
-# (`{"command": "write"}`), checked in CI.
+# shrinks; a crate with no row is held to 0. Written by scripts/src/bin/lint_ratchet.rs
+# (`{"command": "write", "suite": "spelling"}`), checked in CI.
 # crate	sites
 blaze-algebra	9
 blaze-arrow-ipc	2
@@ -14,12 +14,12 @@ blaze-cad-field	1
 blaze-cad-out	1
 blaze-cas	6
 blaze-cbor	2
-blaze-cli	174
+blaze-cli	176
 blaze-consteval	5
 blaze-core	1
 blaze-data	1
 blaze-deflate	1
-blaze-emit	22
+blaze-emit	9
 blaze-engine	9
 blaze-expand	7
 blaze-export	1
@@ -28,14 +28,14 @@ blaze-flow	2
 blaze-flow-lower	3
 blaze-glob	1
 blaze-gpu-emit	6
-blaze-hash	1
-blaze-ladder	33
+blaze-hash	2
+blaze-ladder	32
 blaze-launch-rt	2
 blaze-lint	1
-blaze-lir	64
+blaze-lir	66
 blaze-manifest	1
 blaze-mcp	1
-blaze-own	5
+blaze-own	7
 blaze-parquet	13
 blaze-record	1
 blaze-scope	2

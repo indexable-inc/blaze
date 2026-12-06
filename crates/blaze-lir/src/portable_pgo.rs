@@ -211,7 +211,7 @@ pub enum PortablePgoError {
 
 /// Typed planted-bug controls for deterministic simulation verification (Rule 43).
 #[cfg(test)]
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PortablePgoPlant {
     None,
     /// Non-idempotent merge mutant: adds counts instead of taking pointwise `max`.

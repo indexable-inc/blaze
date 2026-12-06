@@ -15,7 +15,7 @@
 use core::alloc::Allocator;
 
 use blaze_code_db::nbe::{
-    NbeArena, NbeEngine, NbeError, NbeLimits, NbeTerm, NbeTermField, NormalTerm, TermId,
+    FieldTag, NbeArena, NbeEngine, NbeError, NbeLimits, NbeTerm, NbeTermField, NormalTerm, TermId,
 };
 use blaze_code_db::semantic_id::{IntKind, SemanticItemId};
 use blaze_own::{Alloc, BrandedAlloc, LinearGuard, UnmanagedVec, with_brand};
@@ -143,6 +143,15 @@ fn format_hex_u64(val: u64) -> [u8; 16] {
     buf
 }
 
+#[derive(Clone, Copy)]
+enum LowerOp {
+    Eval(PTy, u32),
+    FinishTuple(usize),
+    FinishArray,
+    FinishRecord { tag_start: usize, count: usize },
+    FinishFnPtr(usize),
+}
+
 /// Lowers a `blaze-typeck` portable type [`PTy`] into an [`NbeArena`] type-level [`TermId`].
 pub fn lower_pty_to_nbe<'id, A: Allocator>(
     tys: PTys<'_>,
@@ -150,91 +159,166 @@ pub fn lower_pty_to_nbe<'id, A: Allocator>(
     arena: &mut NbeArena<'id>,
     alloc: &BrandedAlloc<'id, A>,
 ) -> Result<TermId, NbeNormError> {
-    lower_pty_rec(tys, root, arena, 0, alloc)
-}
+    let mut ops = LinearGuard::new(UnmanagedVec::<LowerOp>::new(), |v| v.free(alloc));
+    let mut vals = LinearGuard::new(UnmanagedVec::<TermId>::new(), |v| v.free(alloc));
+    let mut tags = LinearGuard::new(UnmanagedVec::<FieldTag>::new(), |v| v.free(alloc));
+    let mut nbe_fields = LinearGuard::new(UnmanagedVec::<NbeTermField>::new(), |v| v.free(alloc));
 
-fn lower_pty_rec<'id, A: Allocator>(
-    tys: PTys<'_>,
-    ty: PTy,
-    arena: &mut NbeArena<'id>,
-    depth: u32,
-    alloc: &BrandedAlloc<'id, A>,
-) -> Result<TermId, NbeNormError> {
-    if depth >= MAX_PTY_LOWER_DEPTH {
-        return Err(NbeNormError::DepthExceeded);
-    }
-    let next_depth = depth.checked_add(1).ok_or(NbeNormError::DepthExceeded)?;
-    let node = tys.get(ty).copied().ok_or(NbeNormError::MissingPortableType(ty))?;
+    ops.try_push(alloc, LowerOp::Eval(root, 0)).map_err(|_| NbeError::AllocFailure)?;
 
-    match node {
-        PNode::Bool => Ok(arena.add_term(NbeTerm::TyBool, alloc)?),
-        PNode::Int(k) => Ok(arena.add_term(NbeTerm::TyInt(int_ty_to_kind(k)), alloc)?),
-        PNode::Uint(k) => Ok(arena.add_term(NbeTerm::TyInt(uint_ty_to_kind(k)), alloc)?),
-        PNode::Tuple(list) => {
-            let elems = tys.list(list).map_err(|_| NbeNormError::MissingPortableType(ty))?;
-            if elems.is_empty() {
-                return Ok(arena.add_term(NbeTerm::TyUnit, alloc)?);
-            }
-            let mut terms =
-                LinearGuard::new(UnmanagedVec::<TermId>::new(), |v| v.free(alloc));
-            for &elem in elems {
-                let t = lower_pty_rec(tys, elem, arena, next_depth, alloc)?;
-                terms.try_push(alloc, t).map_err(|_| NbeError::AllocFailure)?;
-            }
-            Ok(arena.ty_level_tuple(terms.as_slice(), alloc)?)
-        }
-        PNode::Array(elem, len) => {
-            let e = lower_pty_rec(tys, elem, arena, next_depth, alloc)?;
-            let l = lower_pty_rec(tys, len, arena, next_depth, alloc)?;
-            Ok(arena.add_term(NbeTerm::TyArray { elem: e, len: l }, alloc)?)
-        }
-        PNode::Record(schema, fields) => {
-            let field_tys = tys.list(fields).map_err(|_| NbeNormError::MissingPortableType(ty))?;
-            let names_opt = tys.record_names(schema);
-            let mut nbe_fields =
-                LinearGuard::new(UnmanagedVec::<NbeTermField>::new(), |v| v.free(alloc));
-            for (idx, &fty) in field_tys.iter().enumerate() {
-                let hash_val = match names_opt.and_then(|ns| ns.get(idx).copied()) {
-                    Some(name) => name.0,
-                    None => u64::try_from(idx).unwrap_or(u64::MAX),
-                };
-                let hex = format_hex_u64(hash_val);
-                let label_str = core::str::from_utf8(&hex).map_err(|_| NbeError::InvalidUtf8)?;
-                let tag = arena.intern_field(label_str, alloc)?;
-                let term = lower_pty_rec(tys, fty, arena, next_depth, alloc)?;
-                nbe_fields
-                    .try_push(alloc, NbeTermField { label: tag, term })
-                    .map_err(|_| NbeError::AllocFailure)?;
-            }
-            Ok(arena.ty_level_record(nbe_fields.as_slice(), alloc)?)
-        }
-        PNode::ConstValue { ty: val_ty, bits } => {
-            match tys.get(val_ty).copied() {
-                Some(PNode::Bool) => Ok(arena.add_term(NbeTerm::Bool(bits != 0), alloc)?),
-                Some(PNode::Int(_) | PNode::Uint(_)) => {
-                    let signed = i64::try_from(bits).unwrap_or(i64::MAX);
-                    Ok(arena.add_term(NbeTerm::Int(signed), alloc)?)
+    while let Some(op) = ops.pop() {
+        match op {
+            LowerOp::Eval(ty, depth) => {
+                if depth >= MAX_PTY_LOWER_DEPTH {
+                    return Err(NbeNormError::DepthExceeded);
                 }
-                _ => Err(NbeNormError::UnsupportedPortableNode(ty)),
+                let next_depth = depth.checked_add(1).ok_or(NbeNormError::DepthExceeded)?;
+                let node = tys.get(ty).copied().ok_or(NbeNormError::MissingPortableType(ty))?;
+                match node {
+                    PNode::Bool => {
+                        let t = arena.add_term(NbeTerm::TyBool, alloc)?;
+                        vals.try_push(alloc, t).map_err(|_| NbeError::AllocFailure)?;
+                    }
+                    PNode::Int(k) => {
+                        let t = arena.add_term(NbeTerm::TyInt(int_ty_to_kind(k)), alloc)?;
+                        vals.try_push(alloc, t).map_err(|_| NbeError::AllocFailure)?;
+                    }
+                    PNode::Uint(k) => {
+                        let t = arena.add_term(NbeTerm::TyInt(uint_ty_to_kind(k)), alloc)?;
+                        vals.try_push(alloc, t).map_err(|_| NbeError::AllocFailure)?;
+                    }
+                    PNode::Tuple(list) => {
+                        let elems =
+                            tys.list(list).map_err(|_| NbeNormError::MissingPortableType(ty))?;
+                        if elems.is_empty() {
+                            let t = arena.add_term(NbeTerm::TyUnit, alloc)?;
+                            vals.try_push(alloc, t).map_err(|_| NbeError::AllocFailure)?;
+                        } else {
+                            ops.try_push(alloc, LowerOp::FinishTuple(elems.len()))
+                                .map_err(|_| NbeError::AllocFailure)?;
+                            for &elem in elems.iter().rev() {
+                                ops.try_push(alloc, LowerOp::Eval(elem, next_depth))
+                                    .map_err(|_| NbeError::AllocFailure)?;
+                            }
+                        }
+                    }
+                    PNode::Array(elem, len) => {
+                        ops.try_push(alloc, LowerOp::FinishArray)
+                            .map_err(|_| NbeError::AllocFailure)?;
+                        ops.try_push(alloc, LowerOp::Eval(len, next_depth))
+                            .map_err(|_| NbeError::AllocFailure)?;
+                        ops.try_push(alloc, LowerOp::Eval(elem, next_depth))
+                            .map_err(|_| NbeError::AllocFailure)?;
+                    }
+                    PNode::Record(schema, fields) => {
+                        let field_tys =
+                            tys.list(fields).map_err(|_| NbeNormError::MissingPortableType(ty))?;
+                        let names_opt = tys.record_names(schema);
+                        let tag_start = tags.len();
+                        for (idx, &_fty) in field_tys.iter().enumerate() {
+                            let hash_val = match names_opt.and_then(|ns| ns.get(idx).copied()) {
+                                Some(name) => name.0,
+                                None => u64::try_from(idx).unwrap_or(u64::MAX),
+                            };
+                            let hex = format_hex_u64(hash_val);
+                            let label_str =
+                                core::str::from_utf8(&hex).map_err(|_| NbeError::InvalidUtf8)?;
+                            let tag = arena.intern_field(label_str, alloc)?;
+                            tags.try_push(alloc, tag).map_err(|_| NbeError::AllocFailure)?;
+                        }
+                        ops.try_push(
+                            alloc,
+                            LowerOp::FinishRecord { tag_start, count: field_tys.len() },
+                        )
+                        .map_err(|_| NbeError::AllocFailure)?;
+                        for &fty in field_tys.iter().rev() {
+                            ops.try_push(alloc, LowerOp::Eval(fty, next_depth))
+                                .map_err(|_| NbeError::AllocFailure)?;
+                        }
+                    }
+                    PNode::ConstValue { ty: val_ty, bits } => {
+                        let t = match tys.get(val_ty).copied() {
+                            Some(PNode::Bool) => arena.add_term(NbeTerm::Bool(bits != 0), alloc)?,
+                            Some(PNode::Int(_) | PNode::Uint(_)) => {
+                                let signed = i64::try_from(bits).unwrap_or(i64::MAX);
+                                arena.add_term(NbeTerm::Int(signed), alloc)?
+                            }
+                            _ => return Err(NbeNormError::UnsupportedPortableNode(ty)),
+                        };
+                        vals.try_push(alloc, t).map_err(|_| NbeError::AllocFailure)?;
+                    }
+                    PNode::Param(idx) | PNode::ConstParam(idx) => {
+                        let t = arena.add_term(NbeTerm::Var(idx), alloc)?;
+                        vals.try_push(alloc, t).map_err(|_| NbeError::AllocFailure)?;
+                    }
+                    PNode::FnPtr(sig_list, _) => {
+                        let items =
+                            tys.list(sig_list).map_err(|_| NbeNormError::MissingPortableType(ty))?;
+                        let Some((&out_ty, in_tys)) = items.split_last() else {
+                            return Err(NbeNormError::MissingPortableType(ty));
+                        };
+                        ops.try_push(alloc, LowerOp::FinishFnPtr(in_tys.len()))
+                            .map_err(|_| NbeError::AllocFailure)?;
+                        for &dom_ty in in_tys {
+                            ops.try_push(alloc, LowerOp::Eval(dom_ty, next_depth))
+                                .map_err(|_| NbeError::AllocFailure)?;
+                        }
+                        ops.try_push(alloc, LowerOp::Eval(out_ty, next_depth))
+                            .map_err(|_| NbeError::AllocFailure)?;
+                    }
+                    _ => return Err(NbeNormError::UnsupportedPortableNode(ty)),
+                }
+            }
+            LowerOp::FinishTuple(count) => {
+                let start = vals.len().checked_sub(count).ok_or(NbeNormError::DepthExceeded)?;
+                let slice = vals.as_slice().get(start..).ok_or(NbeNormError::DepthExceeded)?;
+                let t = arena.ty_level_tuple(slice, alloc)?;
+                vals.truncate(start);
+                vals.try_push(alloc, t).map_err(|_| NbeError::AllocFailure)?;
+            }
+            LowerOp::FinishArray => {
+                let l = vals.pop().ok_or(NbeNormError::DepthExceeded)?;
+                let e = vals.pop().ok_or(NbeNormError::DepthExceeded)?;
+                let t = arena.add_term(NbeTerm::TyArray { elem: e, len: l }, alloc)?;
+                vals.try_push(alloc, t).map_err(|_| NbeError::AllocFailure)?;
+            }
+            LowerOp::FinishRecord { tag_start, count } => {
+                let val_start = vals.len().checked_sub(count).ok_or(NbeNormError::DepthExceeded)?;
+                let val_slice =
+                    vals.as_slice().get(val_start..).ok_or(NbeNormError::DepthExceeded)?;
+                let tag_slice = tags
+                    .as_slice()
+                    .get(tag_start..tag_start.saturating_add(count))
+                    .ok_or(NbeNormError::DepthExceeded)?;
+                nbe_fields.clear();
+                for (&label, &term) in tag_slice.iter().zip(val_slice.iter()) {
+                    nbe_fields
+                        .try_push(alloc, NbeTermField { label, term })
+                        .map_err(|_| NbeError::AllocFailure)?;
+                }
+                let t = arena.ty_level_record(nbe_fields.as_slice(), alloc)?;
+                vals.truncate(val_start);
+                tags.truncate(tag_start);
+                vals.try_push(alloc, t).map_err(|_| NbeError::AllocFailure)?;
+            }
+            LowerOp::FinishFnPtr(dom_count) => {
+                let total = dom_count.saturating_add(1);
+                let start = vals.len().checked_sub(total).ok_or(NbeNormError::DepthExceeded)?;
+                let slice = vals.as_slice().get(start..).ok_or(NbeNormError::DepthExceeded)?;
+                let Some((&first_cod, doms)) = slice.split_first() else {
+                    return Err(NbeNormError::DepthExceeded);
+                };
+                let mut cod = first_cod;
+                for &dom in doms {
+                    cod = arena.add_term(NbeTerm::TyPi { domain: dom, codomain_body: cod }, alloc)?;
+                }
+                vals.truncate(start);
+                vals.try_push(alloc, cod).map_err(|_| NbeError::AllocFailure)?;
             }
         }
-        PNode::Param(idx) | PNode::ConstParam(idx) => {
-            Ok(arena.add_term(NbeTerm::Var(idx), alloc)?)
-        }
-        PNode::FnPtr(sig_list, _) => {
-            let items = tys.list(sig_list).map_err(|_| NbeNormError::MissingPortableType(ty))?;
-            let Some((&out_ty, in_tys)) = items.split_last() else {
-                return Err(NbeNormError::MissingPortableType(ty));
-            };
-            let mut cod = lower_pty_rec(tys, out_ty, arena, next_depth, alloc)?;
-            for &dom_ty in in_tys.iter().rev() {
-                let dom = lower_pty_rec(tys, dom_ty, arena, next_depth, alloc)?;
-                cod = arena.add_term(NbeTerm::TyPi { domain: dom, codomain_body: cod }, alloc)?;
-            }
-            Ok(cod)
-        }
-        _ => Err(NbeNormError::UnsupportedPortableNode(ty)),
     }
+
+    vals.pop().ok_or(NbeNormError::DepthExceeded)
 }
 
 /// Normalizes two [`NbeTerm`]s inside `arena` through [`NbeEngine`] and unifies them

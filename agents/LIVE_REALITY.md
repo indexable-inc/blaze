@@ -4,10 +4,10 @@
 Code-generated ground truth (strictly <= 60 lines; verify with `blaze run -q -p scripts --bin reality -- '{"command": "check"}'`).
 
 ## Workspace Inventory & Roles
-- **Members (262):** W1 `Cargo.toml` (Stage-0 compiler) 172 · W2 `apps/Cargo.toml` 90
-- **Roles:** `crates/*` 209 · `crates/harness/*` 40 · `tools/astlog/*` 6 · `site/*` 5 · `scripts` 2
-- **`std` hygiene (`Cargo.toml` + `apps/Cargo.toml`):** `bstd`-clean 158 · `std-allow-rust` 103 · `std-vendored-upstream` 1
-- **Governance ledgers:** `tools/homes.txt` 38 concepts · `tools/switches.txt` 22 active switches · `tools/ratchets/orphans.txt` 21 orphans
+- **Members (259):** W1 `Cargo.toml` (Stage-0 compiler) 172 · W2 `apps/Cargo.toml` 87
+- **Roles:** `crates/*` 209 · `crates/harness/*` 40 · `tools/astlog/*` 6 · `site/*` 2 · `scripts` 2
+- **`std` hygiene (`Cargo.toml` + `apps/Cargo.toml`):** `bstd`-clean 158 · `std-allow-rust` 100 · `std-vendored-upstream` 1
+- **Governance ledgers:** `tools/homes.txt` 38 concepts · `tools/switches.txt` 22 active switches · `tools/ratchets/orphans.txt` 19 orphans
 
 ## Codegen Tiers (`TierName` × `impl Tier` × CLI-Wired)
 | Tier | Defined | `impl Tier` | CLI-Wired |
