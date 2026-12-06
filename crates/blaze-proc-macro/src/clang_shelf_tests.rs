@@ -437,19 +437,7 @@ fn real_tar_xz_fetch_verify_atomic_unpack_and_idempotent_second_call() {
     }
 
     let archive_path = work.join("LLVM-23.1.4-macOS-ARM64.tar.xz");
-    #[cfg(target_os = "macos")]
-    let tar_bin = "/usr/bin/tar";
-    #[cfg(not(target_os = "macos"))]
-    let tar_bin = "tar";
-    #[expect(clippy::disallowed_methods, reason = "test creates a tiny synthetic .tar.xz with explicit current_dir")]
-    let status = std::process::Command::new(tar_bin)
-        .current_dir(&src_root)
-        .args(["-cJf"])
-        .arg(&archive_path)
-        .arg("LLVM-23.1.4-macOS-ARM64")
-        .status()
-        .expect("run tar -cJf");
-    assert!(status.success(), "tar -cJf failed: {status}");
+    pack_tar_xz(&src_root, &archive_path, "LLVM-23.1.4-macOS-ARM64");
 
     let archive_bytes = fs::read(&archive_path).expect("read synthetic .tar.xz");
     let table = build_synthetic_macos_pin_table(
@@ -948,4 +936,119 @@ fn escaping_symlink_and_symlink_cycle_are_refused_and_cleaned_up() {
     assert!(!Path::new(&paths_cycle.dir).exists());
     assert_no_leftover_temps(Path::new(&paths_cycle.root));
     let _ = fs::remove_dir_all(&home_cycle);
+}
+
+fn pack_tar_xz(src_root: &Path, archive_path: &Path, top_dir: &str) {
+    #[cfg(target_os = "macos")]
+    let tar_bin = "/usr/bin/tar";
+    #[cfg(not(target_os = "macos"))]
+    let tar_bin = "tar";
+    #[expect(clippy::disallowed_methods, reason = "test creates a tiny synthetic .tar.xz with explicit current_dir")]
+    let status = std::process::Command::new(tar_bin)
+        .current_dir(src_root)
+        .args(["-cJf"])
+        .arg(archive_path)
+        .arg(top_dir)
+        .status()
+        .expect("run tar -cJf");
+    assert!(status.success(), "tar -cJf failed: {status}");
+}
+
+#[test]
+fn cross_sysroot_fetches_verifies_sha256_before_unpack_and_hits_fast_path() {
+    use crate::clang_shelf::{
+        SYSROOT_ARCHIVE_STAMP, TarXzUnpacker, ensure_cross_sysroot_with, resolve_cross_sysroot_paths,
+        resolve_cross_sysroot_paths_in_table,
+    };
+
+    // 1. Live `pins/clang.json` resolves the public `aarch64-apple-darwin` sysroot URL + SHA-256.
+    let live_home = fresh_temp_dir("cross-sysroot-live-pin");
+    let live_paths = resolve_cross_sysroot_paths(
+        live_home.to_str().expect("utf8"),
+        "aarch64-apple-darwin",
+    )
+    .expect("live aarch64-apple-darwin cross-sysroot pin");
+    assert!(live_paths.url.starts_with("https://"), "{}", live_paths.url);
+    assert!(live_paths.dir.ends_with("/.blaze/sysroots/aarch64-apple-darwin"), "{}", live_paths.dir);
+    assert_eq!(live_paths.marker, "SDKSettings.json");
+    let _ = fs::remove_dir_all(&live_home);
+
+    // 2. Build a tiny real `.tar.xz` Darwin sysroot archive to prove the full state machine.
+    let work = fresh_temp_dir("cross-sysroot-e2e");
+    let src_root = work.join("src");
+    let top = src_root.join("blaze-sysroot-aarch64-apple-darwin-15.0");
+    fs::create_dir_all(top.join("System/Library/CoreServices")).expect("coreservices");
+    fs::create_dir_all(top.join("usr/lib")).expect("usr/lib");
+    fs::write(top.join("SDKSettings.json"), br#"{"Version":"15.0"}"#).expect("settings");
+    fs::write(
+        top.join("System/Library/CoreServices/SystemVersion.plist"),
+        b"<plist><dict><key>ProductBuildVersion</key><string>BlazePublic15</string></dict></plist>",
+    )
+    .expect("plist");
+    fs::write(
+        top.join("usr/lib/libSystem.B.tbd"),
+        b"--- !tapi-tbd\ntbd-version: 4\ntargets: [ arm64-macos ]\ninstall-name: '/usr/lib/libSystem.B.dylib'\n...\n",
+    )
+    .expect("tbd");
+
+    let archive_path = work.join("sysroot.tar.xz");
+    pack_tar_xz(&src_root, &archive_path, "blaze-sysroot-aarch64-apple-darwin-15.0");
+    let archive_bytes = fs::read(&archive_path).expect("read archive");
+    let archive_sha = blaze_sha256::digest(&archive_bytes);
+    let mut hex_buf = [0u8; 64];
+    let archive_hex = blaze_hex::encode_array_str::<32, 64>(&archive_sha, &mut hex_buf);
+    let table = format!(
+        r#"{{"cross_sysroots": {{"aarch64-apple-darwin": {{"env_var": "BLAZE_SYSROOT_AARCH64_APPLE_DARWIN", "rel_dir": ".blaze/sysroots/aarch64-apple-darwin", "format": "mach-o", "marker": "SDKSettings.json", "url": "https://example.invalid/sysroot.tar.xz", "size": {}, "sha256": "{archive_hex}"}}}}}}"#,
+        archive_bytes.len()
+    );
+
+    let home = work.join("home");
+    let home_s = home.to_str().expect("utf8");
+    let paths = resolve_cross_sysroot_paths_in_table(&table, home_s, "aarch64-apple-darwin").expect("paths");
+
+    // 3. Offline refusal before any network or disk mutations.
+    let mut offline_fetcher = BytesFetcher::new(archive_bytes.clone(), 64);
+    let mut offline_unpacker = CountingUnpacker::new(|_, _, _| panic!("must not unpack offline"));
+    let err = ensure_cross_sysroot_with(&paths, ShelfMode::Offline, &mut offline_fetcher, &mut offline_unpacker)
+        .expect_err("offline missing cross-sysroot must fail");
+    assert!(matches!(err, ClangShelfError::Offline { .. }), "{err}");
+    assert_eq!(offline_fetcher.calls, 0);
+    assert!(!Path::new(&paths.dir).exists());
+
+    // 4. Tampered archive bytes are refused BEFORE unpacking, leaving zero partial directory.
+    let mut tampered = archive_bytes.clone();
+    tampered[0] ^= 0xFF;
+    let mut bad_fetcher = BytesFetcher::new(tampered, 64);
+    let mut never_unpack = CountingUnpacker::new(|_, _, _| panic!("must NEVER unpack tampered archive"));
+    let bad_err = ensure_cross_sysroot_with(&paths, ShelfMode::Online, &mut bad_fetcher, &mut never_unpack)
+        .expect_err("tampered sysroot must be refused before unpacking");
+    assert!(matches!(bad_err, ClangShelfError::SizeOrDigestMismatch { .. }), "{bad_err}");
+    assert_eq!(never_unpack.calls, 0);
+    assert!(!Path::new(&paths.dir).exists());
+    assert_no_leftover_temps(Path::new(&paths.root));
+
+    // 5. Valid online fetch verifies SHA-256, unpacks atomically via TarXzUnpacker, and writes stamp.
+    let mut good_fetcher = BytesFetcher::new(archive_bytes, 1024);
+    let mut real_unpacker = TarXzUnpacker;
+    let outcome = ensure_cross_sysroot_with(&paths, ShelfMode::Online, &mut good_fetcher, &mut real_unpacker)
+        .expect("valid sysroot fetch + unpack must succeed");
+    assert!(matches!(outcome, EnsureOutcome::Fetched { ref shelf_dir, .. } if shelf_dir == &paths.dir));
+    assert!(Path::new(&paths.dir).join("SDKSettings.json").is_file());
+    assert!(Path::new(&paths.dir).join("usr/lib/libSystem.B.tbd").is_file());
+    assert_eq!(
+        fs::read_to_string(Path::new(&paths.dir).join(SYSROOT_ARCHIVE_STAMP))
+            .expect("stamp")
+            .trim(),
+        archive_hex
+    );
+    assert_no_leftover_temps(Path::new(&paths.root));
+
+    // 6. Second call hits fast path even under ShelfMode::Offline with 0 network/unpack calls.
+    let hit = ensure_cross_sysroot_with(&paths, ShelfMode::Offline, &mut offline_fetcher, &mut offline_unpacker)
+        .expect("second call must hit fast path");
+    assert_eq!(hit, EnsureOutcome::Hit { shelf_dir: paths.dir.clone() });
+    assert_eq!(offline_fetcher.calls, 0);
+    assert_eq!(offline_unpacker.calls, 0);
+
+    let _ = fs::remove_dir_all(&work);
 }

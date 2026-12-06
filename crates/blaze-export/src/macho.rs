@@ -665,17 +665,115 @@ fn resolve_direct_macho(laid: &Laid<'_, '_>, native: Option<&Merged<'_, '_>>, is
         .and_then(|imp| laid.resolve_synthetic(crate::input::Platform::MacosArm64, is_dylib, imp.name))
 }
 
+/// Strips a single leading `_` (or `VERBATIM` `\x01` + `_`) from a Mach-O symbol name so C and
+/// Rust import names can be matched uniformly against known pure-C dylib symbol namespaces.
+fn strip_macho_sym_prefix(name: &[u8]) -> &[u8] {
+    let name = name.strip_prefix(&[blaze_native::resolve::VERBATIM]).unwrap_or(name);
+    name.strip_prefix(b"_").unwrap_or(name)
+}
+
+/// Returns true if any undefined symbol in `kept` (program imports) or `native` (C object imports)
+/// satisfies `pred` on its unprefixed C symbol name.
+fn any_undef_symbol(
+    laid: &Laid<'_, '_>,
+    kept: &[u32],
+    native: Option<&Merged<'_, '_>>,
+    mut pred: impl FnMut(&[u8]) -> bool,
+) -> bool {
+    for &k in kept {
+        if let Ok(idx) = usize::try_from(k)
+            && let Some(imp) = laid.imports.get(idx)
+            && pred(strip_macho_sym_prefix(imp.name.as_bytes()))
+        {
+            return true;
+        }
+    }
+    if let Some(m) = native {
+        for imp in m.imports.iter() {
+            if pred(strip_macho_sym_prefix(imp.name)) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Dead-strips provably unused `LC_LOAD_DYLIB` entries from `native.libraries` (analogous to
+/// `ld64 -dead_strip_dylibs`; `/usr/lib/libSystem.B.dylib` is always emitted first by `tail` /
+/// `tail_dylib`):
+/// - When the image has zero undefined external symbols at all (`kept.is_empty()` and
+///   `native.imports.is_empty()`), no extra dylib can satisfy a bind, so all extra dylibs are
+///   dropped.
+/// - Pure-C system dylibs with closed symbol namespaces (`libiconv`, `libz`, `libresolv`) are
+///   dropped unless at least one undefined symbol actually references that library's namespace
+///   (eliminating the stray 0-symbol `/usr/lib/libiconv.2.dylib` pulled in by `libc`'s unused
+///   `#[link(name = "iconv")]`).
+/// - Objective-C dylibs, frameworks, and unknown third-party dylibs are preserved whenever the
+///   image has undefined imports, since ObjC classes may be looked up dynamically at runtime.
+fn dead_strip_libraries<'a>(
+    laid: &Laid<'_, '_>,
+    kept: &[u32],
+    native: Option<&Merged<'_, '_>>,
+    alloc: Alloc<'a>,
+) -> AVec<'a, AString<'a>> {
+    let mut out: AVec<'a, AString<'a>> = Vec::new_in(alloc);
+    let Some(m) = native else {
+        return out;
+    };
+    if m.libraries.is_empty() {
+        return out;
+    }
+    if kept.is_empty() && m.imports.is_empty() {
+        return out;
+    }
+    for lib in m.libraries.iter() {
+        let keep = match lib.as_str() {
+            "/usr/lib/libiconv.2.dylib" | "/usr/lib/libiconv.dylib" => any_undef_symbol(laid, kept, native, |s| {
+                s.starts_with(b"iconv") || s.starts_with(b"libiconv") || s.starts_with(b"_libiconv")
+            }),
+            "/usr/lib/libz.1.dylib" | "/usr/lib/libz.dylib" => any_undef_symbol(laid, kept, native, |s| {
+                s.starts_with(b"deflate")
+                    || s.starts_with(b"inflate")
+                    || s.starts_with(b"adler32")
+                    || s.starts_with(b"crc32")
+                    || s.starts_with(b"compress")
+                    || s.starts_with(b"uncompress")
+                    || s.starts_with(b"gz")
+                    || s.starts_with(b"zlib")
+                    || s == b"zError"
+                    || s == b"get_crc_table"
+            }),
+            "/usr/lib/libresolv.9.dylib" | "/usr/lib/libresolv.dylib" => any_undef_symbol(laid, kept, native, |s| {
+                s.starts_with(b"res_")
+                    || s.starts_with(b"dn_")
+                    || s.starts_with(b"ns_")
+                    || s.starts_with(b"__res_")
+                    || s.starts_with(b"b64_")
+                    || s.starts_with(b"p_")
+                    || s.starts_with(b"sym_")
+            }),
+            _ => true,
+        };
+        if keep {
+            out.push(blaze_own::String::from_str_in(lib.as_str(), alloc));
+        }
+    }
+    out
+}
+
 /// The chained fixups blob, and each fixup slot's encoded value by image offset: the
 /// program's imports are named with the platform's `_` and bind to libSystem (ordinal 1) when
 /// libSystem is the sole dylib, or by flat lookup (`FLAT_LOOKUP`, `BIND_SPECIAL_DYLIB_FLAT_LOOKUP`)
-/// across all `LC_LOAD_DYLIB`s when a merged native image brings additional libraries (e.g.
+/// across all `LC_LOAD_DYLIB`s when a merged native image brings additional live libraries (e.g.
 /// `libobjc.A.dylib`, frameworks); a native image's own imports (native_merge.rs) follow, by flat
-/// lookup, with their addends (`Addend64` rows then).
+/// lookup (or ordinal 1 when all extra dylibs were dead-stripped), with their addends (`Addend64` rows then).
+/// Populates `active_libraries` with the live non-libSystem `LC_LOAD_DYLIB` install names.
 fn chained_par<'a, R: ExportRunner>(
     laid: &Laid<'_, '_>,
     native: Option<&Merged<'_, '_>>,
     is_dylib: bool,
     segs: &[Seg],
+    active_libraries: &mut AVec<'a, AString<'a>>,
     alloc: Alloc<'a>,
     runner: &R,
 ) -> Result<(AVec<'a, u8>, AVec<'a, (u64, u64)>, AVec<'a, u32>, AVec<'a, Option<u32>>), ExportError> {
@@ -752,13 +850,15 @@ fn chained_par<'a, R: ExportRunner>(
             }
         }
     }
+    *active_libraries = dead_strip_libraries(laid, &kept, native, alloc);
     let (rows, count) = match native {
         None => (ImportRows::Plain, kept.len()),
         Some(m) => (ImportRows::Addend64, kept.len() + m.imports.len()),
     };
-    let program_ordinal = match native {
-        Some(m) if !m.libraries.is_empty() => FLAT_LOOKUP,
-        _ => 1,
+    let program_ordinal = if !active_libraries.is_empty() {
+        FLAT_LOOKUP
+    } else {
+        1
     };
     let mut all_imports: AVec<'a, ChainImport<'_>> = Vec::with_capacity_in(count, alloc);
     for &k in kept.iter() {
@@ -769,7 +869,13 @@ fn chained_par<'a, R: ExportRunner>(
         all_imports.push(ChainImport { lead, name, ordinal: program_ordinal, weak: imp.weak, addend: 0 });
     }
     if let Some(m) = native {
-        all_imports.extend_from_slice(&m.imports);
+        if active_libraries.is_empty() {
+            for &imp in m.imports.iter() {
+                all_imports.push(ChainImport { ordinal: 1, ..imp });
+            }
+        } else {
+            all_imports.extend_from_slice(&m.imports);
+        }
     }
     let (blob, slots) = chained_fixups_par(&all, |c: &(u64, Chain)| *c, &chain_segs, rows, &all_imports, alloc, runner)
         .map_err(|e| ExportError::TooLarge { what: e.what, len: e.len })?;
@@ -1202,8 +1308,16 @@ fn write_image_par<'a, R: ExportRunner>(
     }
 
     // `__LINKEDIT`'s pieces, at offsets from its start.
-    let (fixups_blob, slots, kept_imports, import_row_of) =
-        chained_par(laid, native, is_dylib, &segs_with_linkedit(&segs, vm_end, alloc), alloc, runner)?;
+    let mut active_libraries: AVec<'_, AString<'_>> = Vec::new_in(alloc);
+    let (fixups_blob, slots, kept_imports, import_row_of) = chained_par(
+        laid,
+        native,
+        is_dylib,
+        &segs_with_linkedit(&segs, vm_end, alloc),
+        &mut active_libraries,
+        alloc,
+        runner,
+    )?;
     let mut link: AVec<'_, u8> = Vec::new_in(alloc);
     let link_off = file_end;
     let fixups_at = u64_of(link.len(), "fixups offset")?;
@@ -1349,7 +1463,7 @@ fn write_image_par<'a, R: ExportRunner>(
         let kept_slice = kept_imports.as_slice();
         let imports_slice = laid.imports.as_slice();
         let extdef_end = n_local.saturating_add(n_extdef);
-        let import_ordinal_desc = if native.is_some_and(|m| !m.libraries.is_empty()) {
+        let import_ordinal_desc = if !active_libraries.is_empty() {
             DYNAMIC_LOOKUP_ORDINAL
         } else {
             LIBSYSTEM_ORDINAL
@@ -1569,10 +1683,7 @@ fn write_image_par<'a, R: ExportRunner>(
         starts: (link_off + starts_at, starts_len),
         signature: (code_limit, sig_len),
     };
-    let libraries: &[AString<'_>] = match native {
-        Some(m) => &m.libraries,
-        None => &[],
-    };
+    let libraries: &[AString<'_>] = active_libraries.as_slice();
     let (header, what_header) = match kind {
         OutputKind::Executable => {
             tail(&t, libraries, |command| cmds.push(command));

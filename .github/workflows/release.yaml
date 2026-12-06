@@ -175,13 +175,17 @@ jobs:
         include:
           # One-time Stage-0 bootstrap hop until v0.20261205.0 publishes and `.github/blaze-cli-version`
           # is bumped (removed immediately in the post-release bump PR).
-          # Zero macOS runners: aarch64-apple-darwin will cross-compile on Linux (`--target aarch64-apple-darwin`)
-          # once a private macOS SDK sysroot archive is provisioned via `BLAZE_SYSROOT_AARCH64_APPLE_DARWIN`.
-          - { target: aarch64-unknown-linux-gnu, os: [self-hosted, arm64, ix, ix-cpu-32], stage0: true }
-          - { target: x86_64-unknown-linux-gnu, os: [ubuntu-26.04], stage0: true }
+          # Zero macOS runners: aarch64-apple-darwin cross-compiles directly on Linux (`ix-cpu-32`)
+          # using Blaze's public open-source Darwin sysroot (auto-fetched & SHA-256 verified from
+          # pins/clang.json; zero Apple Xcode SDK and zero private secrets).
+          - { target: aarch64-unknown-linux-gnu, os: [self-hosted, arm64, ix, ix-cpu-32], stage0: true, cross: false }
+          - { target: aarch64-apple-darwin, os: [self-hosted, arm64, ix, ix-cpu-32], stage0: true, cross: true }
+          - { target: x86_64-unknown-linux-gnu, os: [ubuntu-26.04], stage0: true, cross: false }
     env:
       NAME: blaze-v${{ needs.prepare.outputs.version }}-${{ matrix.target }}
       BLAZE_RELEASE: ${{ needs.prepare.outputs.version }}
+      TARGET: ${{ matrix.target }}
+      CROSS: ${{ matrix.cross }}
     steps:
       - uses: actions/checkout@v7
       - name: configure swap headroom on 16 GiB hosted runner
@@ -285,18 +289,26 @@ jobs:
           # Stamp crates/blaze-cli/RELEASE so hermetic self-hosted `blaze build` embeds the exact
           # release version (blaze does not expose ambient host env vars to `option_env!`).
           printf '%s\n' "$BLAZE_RELEASE" > crates/blaze-cli/RELEASE
-          run_bounded 12000 blaze build --aot-experimental -p blaze-cli --bin blaze -o target/release/blaze
-          # Build `blaze-fact-shim` FIRST with `blaze` so `target/release/blaze-fact-shim` sits
-          # beside `target/release/blaze` before invoking `./target/release/blaze` below (native
-          # build scripts for `ring`/`libc`/`blaze-std` look for `blaze-fact-shim` beside `blaze`).
-          run_bounded 3600 blaze build --aot-experimental -p blaze-cli --bin blaze-fact-shim -o target/release/blaze-fact-shim
-          chmod 755 target/release/blaze target/release/blaze-fact-shim
-          # Stage the freshly cut toolchain shelf and build `blaze-launcher` with the newly built
-          # `target/release/blaze` so `blaze-launcher` immediately inherits this release's own
-          # `blaze-export` ABI (e.g. 2-slot Linux `PT_TLS`).
+          # Stage the freshly cut toolchain shelf before building so cross-target std/core packs
+          # (e.g. aarch64-apple-darwin on Linux) are present under `$HOME/.blaze/toolchain`.
           mkdir -p "$HOME/.blaze/toolchain"
           cp -R "$RUNNER_TEMP/toolchain-shelf/." "$HOME/.blaze/toolchain/"
-          run_bounded 3600 ./target/release/blaze build --aot-experimental -p blaze-launcher --bin blaze-launcher -o target/release/blaze-launcher
+          if [ "${CROSS:-false}" = "true" ]; then
+            run_bounded 12000 blaze build --aot-experimental --target "$TARGET" -p blaze-cli --bin blaze -o target/release/blaze
+            run_bounded 3600 blaze build --aot-experimental --target "$TARGET" -p blaze-cli --bin blaze-fact-shim -o target/release/blaze-fact-shim
+            run_bounded 3600 blaze build --aot-experimental --target "$TARGET" -p blaze-launcher --bin blaze-launcher -o target/release/blaze-launcher
+            chmod 755 target/release/blaze target/release/blaze-fact-shim target/release/blaze-launcher
+          else
+            run_bounded 12000 blaze build --aot-experimental -p blaze-cli --bin blaze -o target/release/blaze
+            # Build `blaze-fact-shim` FIRST with `blaze` so `target/release/blaze-fact-shim` sits
+            # beside `target/release/blaze` before invoking `./target/release/blaze` below (native
+            # build scripts for `ring`/`libc`/`blaze-std` look for `blaze-fact-shim` beside `blaze`).
+            run_bounded 3600 blaze build --aot-experimental -p blaze-cli --bin blaze-fact-shim -o target/release/blaze-fact-shim
+            chmod 755 target/release/blaze target/release/blaze-fact-shim
+            # Build `blaze-launcher` with the newly built `target/release/blaze` so `blaze-launcher`
+            # immediately inherits this release's own `blaze-export` ABI (e.g. 2-slot Linux `PT_TLS`).
+            run_bounded 3600 ./target/release/blaze build --aot-experimental -p blaze-launcher --bin blaze-launcher -o target/release/blaze-launcher
+          fi
       - name: Archive and checksum
         run: |
           set -euo pipefail
@@ -321,42 +333,63 @@ jobs:
           chmod 644 "$NAME/toolchain/"*
           pinned="$(tr -d '[:space:]' < crates/blaze-toolchain/PINNED)"
           [ -f "$NAME/toolchain/$pinned" ] || { echo "::error::bundled toolchain shelf missing pinned manifest $pinned" >&2; exit 1; }
-          ver_line="$("$NAME/blaze" --version)"
-          echo "$ver_line"
-          case "$ver_line" in
-            "blaze ${BLAZE_RELEASE} "*) ;;
-            *) echo "::error::built blaze --version ($ver_line) does not match BLAZE_RELEASE (${BLAZE_RELEASE})" >&2; exit 1 ;;
-          esac
-          "$NAME/blaze" toolchain
-          # Smoke-test the packaged `blaze` + sibling `blaze-launcher` end-to-end on a minimal
-          # hello-world crate before archiving and publishing (catches broken launcher ABI or SIGILL).
-          smoke_dir="$RUNNER_TEMP/release-smoke"
-          rm -rf "$smoke_dir"
-          mkdir -p "$smoke_dir/src"
-          cp harness/versus/hello/Cargo.toml harness/versus/hello/Cargo.lock "$smoke_dir/"
-          printf 'fn main() { println!("blaze-release-smoke-ok"); }\n' > "$smoke_dir/src/main.rs"
-          blaze_bin="$PWD/$NAME/blaze"
-          smoke_out="$(cd "$smoke_dir" && run_bounded 180 "$blaze_bin" run -q --offline)"
-          rm -rf "$smoke_dir"
-          printf '%s\n' "$smoke_out" | grep -qx "blaze-release-smoke-ok" || {
-            echo "::error::packaged release smoke failed; expected 'blaze-release-smoke-ok', got: $smoke_out" >&2
-            exit 1
-          }
-          # Guard site/install.sh's glibc_floor=34 contract on Linux binaries (unversioned or <= 2.34,
-          # zero strong __isoc23_* imports from newer runner headers).
-          if [ "$(uname -s)" = "Linux" ] && command -v readelf >/dev/null 2>&1; then
-            for elf_bin in "$NAME/blaze-${BLAZE_RELEASE}" "$NAME/blaze-launcher" "$NAME/blaze-fact-shim"; do
-              bad_ver="$(readelf -V "$elf_bin" 2>/dev/null | grep -E 'Name: GLIBC_2\.(3[5-9]|[4-9][0-9])' || true)"
-              if [ -n "$bad_ver" ]; then
-                echo "::error::$elf_bin requires glibc > 2.34 (breaks site/install.sh glibc_floor=34): $bad_ver" >&2
+          if [ "${CROSS:-false}" = "true" ]; then
+            # Cross-compiled Mach-O arm64 binary cannot execute on Linux; verify Mach-O 64-bit arm64
+            # magic + CPU type, `/usr/lib/libSystem.B.dylib`, and zero stray `libiconv.2.dylib`.
+            for macho_bin in "$NAME/blaze-${BLAZE_RELEASE}" "$NAME/blaze-launcher" "$NAME/blaze-fact-shim"; do
+              hdr="$(od -An -tx1 -N8 "$macho_bin" | tr -d ' \n')"
+              if [ "$hdr" != "cffaedfe0c000001" ]; then
+                echo "::error::$macho_bin is not an arm64 Mach-O 64-bit image (header=$hdr)" >&2
                 exit 1
               fi
-              bad_sym="$(readelf -D -sW "$elf_bin" 2>/dev/null | awk '$5 == "GLOBAL" && $7 == "UND" && $8 ~ /^__isoc23_/ { print $8 }' || true)"
-              if [ -n "$bad_sym" ]; then
-                echo "::error::$elf_bin has strong glibc 2.38+ __isoc23_* import(s) (breaks site/install.sh glibc_floor=34): $bad_sym" >&2
+              if ! grep -aFq "/usr/lib/libSystem.B.dylib" "$macho_bin"; then
+                echo "::error::$macho_bin does not link /usr/lib/libSystem.B.dylib" >&2
+                exit 1
+              fi
+              if grep -aFq "/usr/lib/libiconv.2.dylib" "$macho_bin"; then
+                echo "::error::$macho_bin links stray unused /usr/lib/libiconv.2.dylib" >&2
                 exit 1
               fi
             done
+            echo "Verified cross-compiled arm64 Mach-O release binaries for ${TARGET}"
+          else
+            ver_line="$("$NAME/blaze" --version)"
+            echo "$ver_line"
+            case "$ver_line" in
+              "blaze ${BLAZE_RELEASE} "*) ;;
+              *) echo "::error::built blaze --version ($ver_line) does not match BLAZE_RELEASE (${BLAZE_RELEASE})" >&2; exit 1 ;;
+            esac
+            "$NAME/blaze" toolchain
+            # Smoke-test the packaged `blaze` + sibling `blaze-launcher` end-to-end on a minimal
+            # hello-world crate before archiving and publishing (catches broken launcher ABI or SIGILL).
+            smoke_dir="$RUNNER_TEMP/release-smoke"
+            rm -rf "$smoke_dir"
+            mkdir -p "$smoke_dir/src"
+            cp harness/versus/hello/Cargo.toml harness/versus/hello/Cargo.lock "$smoke_dir/"
+            printf 'fn main() { println!("blaze-release-smoke-ok"); }\n' > "$smoke_dir/src/main.rs"
+            blaze_bin="$PWD/$NAME/blaze"
+            smoke_out="$(cd "$smoke_dir" && run_bounded 180 "$blaze_bin" run -q --offline)"
+            rm -rf "$smoke_dir"
+            printf '%s\n' "$smoke_out" | grep -qx "blaze-release-smoke-ok" || {
+              echo "::error::packaged release smoke failed; expected 'blaze-release-smoke-ok', got: $smoke_out" >&2
+              exit 1
+            }
+            # Guard site/install.sh's glibc_floor=34 contract on Linux binaries (unversioned or <= 2.34,
+            # zero strong __isoc23_* imports from newer runner headers).
+            if [ "$(uname -s)" = "Linux" ] && command -v readelf >/dev/null 2>&1; then
+              for elf_bin in "$NAME/blaze-${BLAZE_RELEASE}" "$NAME/blaze-launcher" "$NAME/blaze-fact-shim"; do
+                bad_ver="$(readelf -V "$elf_bin" 2>/dev/null | grep -E 'Name: GLIBC_2\.(3[5-9]|[4-9][0-9])' || true)"
+                if [ -n "$bad_ver" ]; then
+                  echo "::error::$elf_bin requires glibc > 2.34 (breaks site/install.sh glibc_floor=34): $bad_ver" >&2
+                  exit 1
+                fi
+                bad_sym="$(readelf -D -sW "$elf_bin" 2>/dev/null | awk '$5 == "GLOBAL" && $7 == "UND" && $8 ~ /^__isoc23_/ { print $8 }' || true)"
+                if [ -n "$bad_sym" ]; then
+                  echo "::error::$elf_bin has strong glibc 2.38+ __isoc23_* import(s) (breaks site/install.sh glibc_floor=34): $bad_sym" >&2
+                  exit 1
+                fi
+              done
+            fi
           fi
           if ! command -v xz >/dev/null 2>&1; then
             if command -v brew >/dev/null 2>&1; then

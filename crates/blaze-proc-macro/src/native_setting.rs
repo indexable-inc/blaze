@@ -1263,8 +1263,9 @@ pub fn probe_pinned_sysroot_sha256(path: &str, marker: &str, alloc: Alloc<'_>) -
 
 /// Resolves and verifies a [`Sysroot::Pinned`] directory for `target` via
 /// `BLAZE_SYSROOT_<TRIPLE>` (if set) or `<home>/.blaze/sysroots/<target>`, checking the marker
-/// from `pins/clang.json` (`cross_sysroots`) and verifying against the pinned SHA-256 when set
-/// (Rule 74). Returns `(canonical_path, verified_proof)`.
+/// from `pins/clang.json` (`cross_sysroots`) and, for Blaze-managed sysroots under
+/// `~/.blaze/sysroots/<target>` carrying `.blaze-archive.sha256`, verifying that the unpacked
+/// archive digest matches `pins/clang.json` (Rule 74). Returns `(canonical_path, content_sha256, source)`.
 pub fn resolve_verified_pinned_sysroot<'t, 'a>(
     target: &'t str,
     env_override: Option<&str>,
@@ -1277,26 +1278,52 @@ where
     let pin = toolchain::cross_sysroot_pin(CLANG_JSON, target).map_err(NativeSettingError::Pin)?;
     let (candidate, source) = toolchain::resolve_pinned_sysroot_path(target, env_override, home, alloc)
         .map_err(|err| NativeSettingError::PinnedSysrootInvalid { words: err.format_message(alloc) })?;
-    let expected_or_observed = match pin.sha256 {
-        Some(expected) => expected,
-        None => match probe_pinned_sysroot_sha256(candidate.as_str(), pin.marker, alloc) {
-            Some(digest) => digest,
-            None => {
-                let err = toolchain::PinnedSysrootError::Missing {
-                    target,
-                    path: candidate.as_str(),
-                    source,
-                };
-                return Err(NativeSettingError::PinnedSysrootInvalid { words: err.format_message(alloc) });
-            }
-        },
+    let Some(content_sha) = probe_pinned_sysroot_sha256(candidate.as_str(), pin.marker, alloc) else {
+        let err = toolchain::PinnedSysrootError::Missing {
+            target,
+            path: candidate.as_str(),
+            source,
+        };
+        return Err(NativeSettingError::PinnedSysrootInvalid { words: err.format_message(alloc) });
     };
+    if source == toolchain::PinnedSysrootSource::HomeDefault
+        && let Some(expected_archive_sha) = pin.sha256
+    {
+        let stamp_path = text(
+            &[candidate.as_str().trim_end_matches('/'), "/", crate::clang_shelf::SYSROOT_ARCHIVE_STAMP],
+            alloc,
+        );
+        if stat_meta(stamp_path.as_str()).is_ok_and(|m| m.is_file()) {
+            let stamp_bytes = fs::read(stamp_path.as_str()).map_err(|error| NativeSettingError::NoSdk {
+                path: stamp_path.clone_in(alloc),
+                error,
+            })?;
+            let stamp_text = core::str::from_utf8(&stamp_bytes).map_err(|err| NativeSettingError::NoSdk {
+                path: stamp_path.clone_in(alloc),
+                error: io::Error::new(io::ErrorKind::InvalidData, err),
+            })?;
+            let got_archive_sha = blaze_hex::decode_array::<32>(stamp_text.trim().as_bytes()).map_err(|err| {
+                NativeSettingError::NoSdk {
+                    path: stamp_path,
+                    error: io::Error::new(io::ErrorKind::InvalidData, err),
+                }
+            })?;
+            let _archive_proof = toolchain::verify_pinned_sysroot(
+                target,
+                candidate.as_str(),
+                source,
+                expected_archive_sha,
+                |_| Some(got_archive_sha),
+            )
+            .map_err(|err| NativeSettingError::PinnedSysrootInvalid { words: err.format_message(alloc) })?;
+        }
+    }
     let verified = toolchain::verify_pinned_sysroot(
         target,
         candidate.as_str(),
         source,
-        expected_or_observed,
-        |p| probe_pinned_sysroot_sha256(p, pin.marker, alloc),
+        content_sha,
+        |_| Some(content_sha),
     )
     .map_err(|err| NativeSettingError::PinnedSysrootInvalid { words: err.format_message(alloc) })?;
     let real = resolved(&candidate, |path, error| NativeSettingError::NoSdk { path, error }, alloc)?;
