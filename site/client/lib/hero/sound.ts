@@ -60,7 +60,7 @@
  */
 import { mulberry32 } from '../film-voices';
 import type { FoxAct } from './behave';
-import { HAPPY, SHAKE, SHIVER, SNEEZE, SNIFF, YAWN } from './foxacts';
+import { BARK, GROWL, HAPPY, SHAKE, SHIVER, SNEEZE, SNIFF, YAWN } from './foxacts';
 import type { V3 } from './math';
 import type { Strike, Weather } from './sky';
 import { Bed, type BedAt, type EarLaw, type Head, type Spot, Voice, dirSpot, lateral, spotOf, strikeDir } from './space';
@@ -183,6 +183,9 @@ const FAMILY_OF: Record<SoundKind, Family> = {
 	sneeze: 'life',
 	pounce: 'life',
 	rear: 'life',
+	hackles: 'life',
+	growl: 'life',
+	bark: 'life',
 	hop: 'life',
 	alert: 'life',
 	happy: 'life',
@@ -277,7 +280,7 @@ const KEYS_LEVEL = 0.07;
  */
 /** The firebox's igniter (the gas, the ticks, the catch), its peak before its place: as quiet as the fox's voice. */
 const IGNITER_LEVEL = 0.05;
-const FOX_LEVEL = { yawn: 0.042, sniff: 0.045, breath: 0.018, shake: 0.055, shiver: 0.018, huff: 0.039, yip: 0.045, chirp: 0.037, happy: 0.034, sleepy: 0.025, whimper: 0.022 } as const;
+const FOX_LEVEL = { growl: 0.035, bark: 0.13, yawn: 0.042, sniff: 0.045, breath: 0.018, shake: 0.055, shiver: 0.018, huff: 0.039, yip: 0.045, chirp: 0.037, happy: 0.034, sleepy: 0.025, whimper: 0.022 } as const;
 /** How far ahead of the audio clock frame-driven events are scheduled, seconds. */
 const LEAD = 0.012;
 /** The page's menu (`ui`), peaks before the master's level: the choice's relay, the cursor's tick, the air under the glide. */
@@ -754,7 +757,7 @@ function tick(sr: number, r: Rand, modes: readonly number[], tau: number): Float
 }
 /** The short whines (each a few tenths of a second): a press noticed, the happy bounce's, a sleepy grumble, a dream's whimper. */
 type Whine = 'chirp' | 'happy' | 'sleepy' | 'whimper';
-function whineOf(sr: number, r: Rand, kind: Whine): Float32Array {
+export function whineOf(sr: number, r: Rand, kind: Whine): Float32Array {
 	const f = 0.88 + 0.24 * r();
 	const d = 0.9 + 0.2 * r();
 	const F = (t: number, a: number, b: number): { f: Knots; bw: number; g: number }[] => [
@@ -794,7 +797,7 @@ function huffOf(sr: number, r: Rand, sharp: boolean): Float32Array {
 	return out;
 }
 /** A fox's bark is a short hoarse "wow": a single soft one, after a little huff. `high`, a startled yip. */
-function yipOf(sr: number, r: Rand, high: boolean): Float32Array {
+export function yipOf(sr: number, r: Rand, high: boolean): Float32Array {
 	const f = (high ? 1.7 : 1) * (0.9 + 0.2 * r());
 	const T = (high ? 0.1 : 0.16) * (0.9 + 0.2 * r());
 	const out = new Float32Array(Math.round((T + 0.08) * sr));
@@ -814,6 +817,76 @@ function yipOf(sr: number, r: Rand, high: boolean): Float32Array {
 		tilt: 1.1,
 	});
 	put(out, voice, 0.03, 1, sr);
+	return out;
+}
+/**
+ * A growl (foxacts.ts `GROWL`, at a night visitor): low and quiet, a threat meant for one close by, made to what red
+ * foxes' growls measure (scripts/fox-voice-reference.json; Newton-Fisher et al. 1993, Bioacoustics 5: 1-31: 1.17 s, the
+ * lowest band 120 Hz, the loudest 190 Hz, its energy under 375 Hz; Gogoleva et al. 2008: 180..200 Hz, pulsed 22..35
+ * times a second). A rough low voice through a nearly shut mouth (the tract's first resonance low, the higher ones
+ * faint), breath under it, and its loudness beaten into pulses (the "churr"), each a little different; it swells in and
+ * dies away on the pose's ease. `scripts/fox-voice-check.ts` holds it to the range.
+ */
+export function growlOf(sr: number, r: Rand): Float32Array {
+	const T = GROWL.dur - 0.05;
+	const f = 0.92 + 0.16 * r();
+	const v = throat(sr, r, {
+		dur: T,
+		f0: [[0, 135 * f], [0.18, 165 * f], [T * 0.7, 150 * f], [T, 125 * f]],
+		amp: [[0, 0], [GROWL.ease, 1], [T - GROWL.ease, 0.85], [T, 0]],
+		air: [[0, 0.45], [T, 0.55]],
+		formants: [
+			{ f: [[0, 260], [T, 230]], bw: 200, g: 1 },
+			{ f: [[0, 650]], bw: 320, g: 0.35 },
+			{ f: [[0, 1500]], bw: 600, g: 0.12 },
+		],
+		jitter: 0.06,
+		rough: 0.45,
+		tilt: 1.9,
+	});
+	const rate = 27 * (0.9 + 0.2 * r());
+	let ph = 0;
+	let depth = 0.8;
+	for (let i = 0; i < v.length; i++) {
+		ph += (rate * (0.97 + 0.06 * Math.sin(i / sr * 5.1))) / sr;
+		if (ph >= 1) {
+			ph -= 1;
+			depth = 0.7 + 0.25 * r();
+		}
+		v[i] *= 1 - depth + depth * (0.5 - 0.5 * Math.cos(TAU * ph)) ** 1.4;
+	}
+	const out = new Float32Array(Math.round((T + 0.05) * sr));
+	put(out, v, 0.02, 1, sr);
+	return out;
+}
+/**
+ * The alarm bark (foxacts.ts `BARK`): one harsh "wow", loud for a fox, as its jaw drops; made to what real ones
+ * measure (scripts/fox-voice-reference.json: three CC0 and public-domain recordings of red foxes barking, each bark's
+ * pitch 1.0..1.17 kHz and its loudest band there too, 0.17..0.57 s; Newton-Fisher et al. 1993: the lowest band 0.95 kHz,
+ * the loudest 1.02 kHz). A strained voice rising a little and falling, harsh as theirs is (much breath, the periods
+ * uneven and every other one low: the noisy band over 1..2 kHz a real bark's spectrogram shows) through an open
+ * mouth, a push of breath at its start.
+ */
+export function barkOf(sr: number, r: Rand): Float32Array {
+	const f = 0.93 + 0.14 * r();
+	const T = (0.2 + 0.06 * r()) * (BARK.open / 0.16);
+	const out = new Float32Array(Math.round((T + 0.06) * sr));
+	put(out, huffOf(sr, r, true), 0, 0.3, sr);
+	const v = throat(sr, r, {
+		dur: T,
+		f0: [[0, 920 * f], [T * 0.25, 1120 * f], [T * 0.7, 1060 * f], [T, 880 * f]],
+		amp: [[0, 0], [0.012, 1], [T * 0.5, 0.8], [T, 0]],
+		air: [[0, 0.6], [T, 0.7]],
+		formants: [
+			{ f: [[0, 1100], [T * 0.3, 1250], [T, 1050]], bw: 520, g: 1 },
+			{ f: [[0, 1900]], bw: 650, g: 0.5 },
+			{ f: [[0, 3200]], bw: 800, g: 0.15 },
+		],
+		jitter: 0.09,
+		rough: 0.75,
+		tilt: 1.5,
+	});
+	put(out, v, 0.015, 1, sr);
 	return out;
 }
 /**
@@ -2087,6 +2160,14 @@ export function createHeroSound(o: SoundOpts = {}): HeroSound {
 				break;
 			case 'chirp':
 				voice(whineOf(sr, fr, 'chirp'), FOX_LEVEL.chirp, t0 + 0.03 * fr());
+				break;
+			case 'growl':
+				// At a night visitor (behave.ts `Fox.visitorPart`), on the pose's clock.
+				voice(growlOf(sr, fr), FOX_LEVEL.growl);
+				break;
+			case 'bark':
+				// The one alarm bark, as the jaw drops (`BARK.at`).
+				voice(barkOf(sr, fr), FOX_LEVEL.bark, t0 + BARK.at - 0.015);
 				break;
 			case 'sneeze':
 				// (A stand-in until it has its own: a sharp huff as the head snaps down.)

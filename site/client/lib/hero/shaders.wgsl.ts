@@ -1926,7 +1926,11 @@ fn carried(i0: vec4f, i1: vec4f, i2: vec4f) -> Carried {
     // (How far through its life: it cools as it goes, cardF.)
     prog = u;
   }
-  if (i1.x > 10.5) {
+  if (i1.x > 12.5) {
+    // A worm (birds.ts wormCards): it lies where it is put; cardV lays the card along it.
+  } else if (i1.x > 11.5) {
+    // A night visitor's eye (story.ts TAPETUM): it stays where it is put.
+  } else if (i1.x > 10.5) {
     // Dust off the dry path as a front crosses it: a few grains skitter up and downwind, low, and settle; none once
     // the path is wet.
     let fr = frontAt(pos);
@@ -2097,6 +2101,29 @@ fn carried(i0: vec4f, i1: vec4f, i2: vec4f) -> Carried {
   // (A wind line carries its own shape's number and its size, to draw its stroke an art pixel wide.)
   if (c.thin < 0.99) { o.k = vec4f(v.i1.x, c.prog, hash11(v.i1.y * 3.1), size); }
   o.col = v.i2;
+  if (v.i1.x > 12.5) {
+    // A worm (birds.ts wormCards): a stroke from its tail (the card's place, at its burrow) along its run (the
+    // colour) to its head. The card is laid along the run as the picture shows it, as long as it and as wide as the worm
+    // (i1.w, at least an art pixel and a half) with a pixel's margin, and drawn a little toward the eye (it lies on the
+    // ground). k: the kind, its own phase, the card's half length and half width; col: its length across the picture,
+    // its width, how loose it lies (1 crawling on the ground, 0 taut in a beak).
+    let run = v.i2.xyz;
+    let a = vec2f(dot(run, g.camRight.xyz), dot(run, upv));
+    let len = max(length(a), 1e-5);
+    let ax = a / len;
+    let px = g.camRight.w;
+    let wid = max(v.i1.w, 1.5 * px);
+    let hw = 0.5 * wid + px;
+    let hl = 0.5 * len + hw;
+    let q = (ax * v.corner.x * hl + vec2f(-ax.y, ax.x) * v.corner.y * hw) * step(1e-6, size);
+    let mid = pos + run * 0.5;
+    w = mid + g.camRight.xyz * q.x + upv * q.y;
+    o.clip = clipOf(w - fw * 0.06);
+    o.wp = w;
+    o.dep = o.clip.z / o.clip.w;
+    o.k = vec4f(v.i1.x, v.i1.y, hl, hw);
+    o.col = vec4f(len, wid, v.i2.w, 0.0);
+  }
   return o;
 }
 
@@ -2196,6 +2223,39 @@ fn cardShade(i: COut) -> FOut {
   let r = length(i.uv);
   // The light a mark drawn on the air is seen by: pale in the day, faint at night, warm near the fire.
   let seen = clamp(dot(g.skyCol.rgb, vec3f(1.03)) * 1.5 + 0.2, 0.25, 1.0);
+  if (kind > 12.5) {
+    // A worm: pink-brown, its saddle (the clitellum) a little paler two thirds of the way to its head, a few art
+    // pixels long and one or two wide. Loose on the ground it crawls: a wave of narrowing and swelling runs back along
+    // it (peristalsis) and its body sways a little; taut in a beak it is drawn straight and thin. Both ends taper.
+    let len = i.col.x;
+    let wid = i.col.y;
+    let loose = i.col.z;
+    let px = g.camRight.w;
+    let s = (i.uv.x * i.k.z + 0.5 * len) / len;
+    if (s < 0.0 || s > 1.0) { discard; }
+    let y = i.uv.y * i.k.w;
+    let ph = i.k.y * 6.2831853;
+    let mid = loose * 0.35 * wid * sin(s * 9.0 - t * 2.3 + ph) * smoothstep(0.0, 0.3, s);
+    let pulse = 1.0 + 0.3 * loose * sin(s * 18.0 + t * 5.0 + ph);
+    let taper = mix(0.45, 1.0, smoothstep(0.0, 0.15, s) * smoothstep(1.0, 0.8, s));
+    let half = max(0.5 * wid * taper * pulse * mix(0.8, 1.0, loose), 0.5 * px);
+    let off = abs(y - mid);
+    if (off > half) { discard; }
+    let saddle = smoothstep(0.6, 0.63, s) * smoothstep(0.73, 0.7, s);
+    var c = mix(vec3f(0.62, 0.36, 0.33), vec3f(0.78, 0.5, 0.45), saddle);
+    // (Rounder in the middle: the lit side a touch paler, the far edge a touch darker.)
+    c *= 0.86 + 0.14 * (1.0 - off / half);
+    o.col = vec4f(c * seen, 1.0);
+    o.mark = vec4f(0.5, 0.5, 0.0, 0.0);
+    return o;
+  }
+  if (kind > 11.5) {
+    // A night visitor's eye: a round point of the light it throws back, flat, no line round it, never above white.
+    if (r > 1.0) { discard; }
+    o.col = vec4f(i.col.rgb, 1.0);
+    o.mark = vec4f(0.5, 0.5, 0.0, 0.0);
+    return o;
+  }
   if (kind > 10.5) {
     // A grain of dust.
     if (r > 0.75) { discard; }

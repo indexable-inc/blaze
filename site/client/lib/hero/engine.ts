@@ -115,7 +115,7 @@ const U_FLOATS = U.prints + PRINTS * 4;
 const NO_PRINTS = new Float32Array(PRINTS * 4).fill(-1e9);
 const MAX_LIGHTS = 12;
 const SHADOW_SIZE = 2048;
-const MAX_DYN_CARDS = 64;
+const MAX_DYN_CARDS = 96;
 const DEPTH_RANGE = 40;
 /** The scene's second target: view-space normal xy, a spare, and the outline id plus 256 times the WHO (SCENE `markOf`). */
 const MARK_FORMAT: GPUTextureFormat = 'rgba16float';

@@ -580,6 +580,16 @@ the scene only darkens a little after a stroke, and the thunder still sounds; `?
     are `fox` events (`excited`; `rear` and `hop` at each spring), the bird's a `bird` event (`hop` or
     `flutter`); the timings are foxacts.ts `EXCITED`, `BIRD_CREEP`, `REAR`, `HOPEFUL`. `--scene bird@600`
     (hero-timeline, hero-shot, hero-collide-check) asks for one at the first moment it fits from that second on.
+  - The robot's quiet spells (`Robot.spellPart`, chosen by `Sim.direct` like a scene, `Robot.spellWanted`; about
+    two an hour, at least ten minutes apart, `SPELL`): `still`, it settles where it stands and holds still, its
+    breath and the sway of its weight slower and smaller (`stillK`, on its own clock `calmT`, so nothing jumps);
+    `palm`, it holds a crumb out on its open palm for a bird (`CRUMB`; a step back from the desk if it is at it),
+    the head turned to it and tipped, the palm a pale cup rolled in toward it with the crumb in it (world.ts
+    `BONE.crumb`, from `Robot.crumb`). Only by day, dry, free of the story and scenes, with the fox not after a bird
+    (`Fox.stalking`) and over `SPELL.clear` metres off; the fox within `SPELL.stay` calls it off, the arm lowered as
+    slowly as at its end. Planned whole as it begins (`Sim.robotSpell`): birds read `Sim.robotStill(t)` (settled,
+    `{from, to}`) and `Sim.palmOut(t)` (also `perch`, the top of the hand as drawn, hull.ts `Hull.perch`, each
+    step). `--scene still@300` or `palm@300` asks for one, and no scene starts while it waits.
   - To add a behaviour: a spot in `SPOTS` (the nav check refuses one that is not clear or not reachable), a routine
     that walks there with `goTo` and plays named acts, and a `case` for each act in `makePose`. Then run the check.
 - `engine.ts` + `shaders.wgsl.ts`: four passes: a sun shadow map; the scene at art resolution into colour, outline
@@ -637,6 +647,7 @@ bun scripts/hero-shot.ts --prints --out p.png --times 270 --weather clearing   #
 bun scripts/hero-shot.ts --burst 50,1,60 --follow robot --zoom 0,0,3 --ink --strip 12 --out w.png   # the ink on a walker: held close-up, inkFlicker (lines on-off-on where nothing moved), w-strip-00.png ...
 bun scripts/hero-shot.ts --out a.png --rehearse "stretch:1.5@edge:2.36;wave:1.4@edge" --times 15,16 --follow robot --zoom 0,0,6 --sheet 2   # the robot's acts, at a spot and facing, from second 0
 bun scripts/hero-nav-check.ts [--minutes 30] [--seeds 1,2,3,4] [--map nav.png] [--why] [--weather storm] [--fair] [--plant desk|tail|narrow|self] [--trace seed:from:to[:n]]   # the two never walk through anything
+bun scripts/hero-collide-check.ts [--ratchet [--shrink]] [--quick] [--minutes 10] [--seeds 1,2,3,4] [--plant tail] [--why]   # the meshes as drawn: no part of either body into the other, a solid or the ground, no pop or shake from the giving way; check:hero runs --ratchet
 bun scripts/hero-timeline.ts [--from 40] [--to 62] [--who fox] [--only trot] [--weather rain] [--near x,z,r] [--rehearse "..."]   # when each does what: the seconds to give --times (and hero-shot's --rehearse)
 bun scripts/hero-timeline.ts --strikes --weather storm --to 1100 [--seed 1] [--near-m 1200] [--bolt]   # the lightning: each stroke's second, hour, distance, return strokes, ahead/side/behind the eye, and bolt (where across) / sheet / light only; hand --times <second + 0.01>:storm
 bun scripts/hero-timeline.ts --sparks --weather storm --to 600 [--seed 1] [--double]   # the splice's fizzes: second, hour, cracks, size, rain and wetness, the nearest stroke; hand --times <s + 0.02>:storm
@@ -686,6 +697,19 @@ over standing water. It lays the world first (`scene.ts` `layWorld`), so the she
 what the walkers know: the check must then fail (run it once after changing the check). `--map` draws the grid, the
 footprints, the spots and the paths walked from above. Run it after any change to `SOLIDS`, `WALK`, `SPOTS` or the
 behaviour.
+
+`hero-collide-check` holds the bodies as drawn, where hero-nav-check holds their balls: each bone's capsules,
+fitted round its mesh (`client/lib/hero/hull.ts` `Hull`, posed each step as `Sim.hull`: `hull.caps` is every
+capsule of the robot, the fox and the birds, the one place a lane that pushes on them, the grass, reads them), then
+the meshes themselves where the capsules meet. A breach is a part of one into a part of the other, a solid or the
+ground by more than 2 mm, or a pop or a shake the giving way adds to a part's pose; each is reported with how bad,
+where and every act it happened in. Today's bodies still have breaches, so check:hero runs it as a ratchet:
+`scripts/hero-collide-baseline.json` lists the breaches of 3 minutes of seeds 1 and 2 when it was set, and the check
+fails on a part into something it was never into, on one deeper than its entry by more than a tenth (any change to
+what the two do sends their minutes another way), and on an entry that no longer happens: take it out with
+`--ratchet --shrink`, which never adds one. Fix an entry where it comes from (the act's pose keys, timing or
+approach), one a commit, and shrink the file in the same commit. `--plant tail` (the tail blind to the solids,
+`Sim.fault('tail')`) must fail it. Without `--ratchet` it fails on any breach at all.
 
 Collision is about the whole body, not a circle at the root, and the bar is 5 mm: no part of either body further
 than that into a solid, the ground or the other one in any step, and no planted foot further than that off the ground

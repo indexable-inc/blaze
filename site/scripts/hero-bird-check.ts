@@ -19,6 +19,26 @@
  *   bun scripts/hero-bird-check.ts            (about a second)
  *   bun scripts/hero-bird-check.ts --plant    a planted trunk across the robin's way out: must FAIL
  *
+ * The same probes hold on the ground and on a post's side as in the air: every pose of every round, sat, running, at
+ * a worm, clinging. And there the feet must be on what they stand on: on the ground (or the pad) between `LIMIT` in
+ * and `TOUCH` above it, or, clinging, as near the part they grip. Then the worms (worms.ts, birds.ts `wormsAt`):
+ *
+ *   wetness  the mean number up over 48 rounds, at five steady wetnesses, rises with the wet, and none is up dry
+ *   eaten    a worm the robin came down for (worms.ts `fate`, `boutWorm`) is never up again after its round, at its
+ *            burrow or within `NEAR` of it for a minute, under rain that comes and goes; and the robin eats some
+ *   bouts    after rain the robin works the lawn a minute or two at a time (`BOUT_WET` s), stabbing at least
+ *            `BOUT_STABS` times (grubs, worms); dry, only a short look (under `BOUT_DRY` s); a bout asked for (a
+ *            `forage` move) keeps it down about as long as asked, wet or dry
+ *
+ * and a Sim in rain (behave.ts, `SIM_S` seconds, the fox about): every step, each bird's body and wing tips against
+ * the fox's parts and the robot's (body.ts `foxParts`, `robotParts`), which it must keep out of. It flushes before
+ * the fox reaches it (birds.ts `birdFid`). The planted bugs, each must FAIL:
+ *
+ *   --plant-stance   a 5 cm box on the ground where the robin takes its first worm
+ *   --plant-worm     worms listed by how wet it is alone (`wormOut`), as if none were ever eaten
+ *   --plant-wet      worms listed as if it were always wet
+ *   --plant-bout     the bouts after rain looked for in dry weather
+ *
  * --render instead holds a flying bird to its own colours. Each bird's flight is drawn close, followed frame by frame
  * (hero-shot --burst --follow --track, `RENDER_S` seconds a sixtieth apart), once as it is and once with the birds
  * left out (--no-birds); the pixels round the middle that differ, with their four neighbours (a lone pixel of the
@@ -33,15 +53,19 @@
  */
 // (engine.ts first: world.ts and shaders.wgsl.ts import each other through it.)
 import '../client/lib/hero/engine';
-import { BIRD_BONES, BIRD_KINDS, type BirdMove, SAFE, WING_TIP, birdBones, birdLegs, birdPose } from '../client/lib/hero/birds';
+import { BIRD_BONES, BIRD_KINDS, type BirdMove, SAFE, WING_TIP, birdBones, birdLegs, birdPose, wormsAt } from '../client/lib/hero/birds';
+import { DT, Sim } from '../client/lib/hero/behave';
 import { BIRD_PALETTE } from '../client/lib/hero/shaders.wgsl';
-import { solidDist3 } from '../client/lib/hero/body';
+import { type Part, foxParts, robotParts, solidDist3 } from '../client/lib/hero/body';
 import { airSolids } from '../client/lib/hero/flow';
 import { colliderDist } from '../client/lib/hero/ivy';
 import { type M4, type V3, chain, ident, rotY, translate, xform } from '../client/lib/hero/math';
 import { layWorld } from '../client/lib/hero/scene';
-import { FLOOR, PLACES, type Solid, heightAt, ivySolids, slabAt } from '../client/lib/hero/world';
-import type { WetAt } from '../client/lib/hero/worms';
+import { foxBones, robotBones } from '../client/lib/hero/rig';
+import { weatherAt } from '../client/lib/hero/sky';
+import { REST } from '../client/lib/hero/story';
+import { PLACES, type Solid, ivySolids, soilAt } from '../client/lib/hero/world';
+import { ROUND, type WetAt, WORMS, boutWorm, wormOut, wormsNear } from '../client/lib/hero/worms';
 
 const LIMIT = 0.005;
 const TOUCH = 0.02;
@@ -50,6 +74,12 @@ const R = 0.075;
 const MID: V3 = [0, 0.1, 0];
 const TIP_R = 0.01;
 const plant = process.argv.includes('--plant');
+/** The other planted bugs (each must FAIL): a box under the robin's first worm, eaten worms back, worms deaf to the weather. */
+const plantStance = process.argv.includes('--plant-stance');
+const plantWorm = process.argv.includes('--plant-worm');
+const plantWet = process.argv.includes('--plant-wet');
+const plantBout = process.argv.includes('--plant-bout');
+const planted = plant || plantStance || plantWorm || plantWet || plantBout;
 
 /** --render: each bird's flight, from these seconds (its daily trip out, in the air). */
 const FLIGHTS: [string, number][] = [['robin', 21.0], ['tit', 2.0]];
@@ -113,6 +143,8 @@ if (process.argv.includes('--render')) {
 	process.exit(bad ? 1 : 0);
 }
 
+const DRY: WetAt = () => 0;
+const WET: WetAt = () => 1;
 layWorld();
 const solids: Solid[] = airSolids();
 const machine = ivySolids();
@@ -122,7 +154,15 @@ if (plant) {
 	const at = birdPose(0, 21.5, DRY).at;
 	solids.push({ name: 'planted', x: at[0], z: at[2], hx: 0.4, hz: 0.4, yaw: 0, r: 0.4, h: 12 });
 }
-const ground = (x: number, z: number) => (slabAt(x, z) ? FLOOR : heightAt(x, z));
+/** The ground as drawn (world.ts `soilAt`: the slabs as the shader draws them, else the earth). */
+const ground = soilAt;
+if (plantStance) {
+	const eat = birdLegs(0, 36 * 24, () => 1).find((l) => l.kind === 'eat');
+	const first = [...Array(24).keys()].map((c) => birdLegs(0, c * ROUND + 9, () => 1).find((l) => l.kind === 'eat')).find((l) => l) ?? eat;
+	if (!first) throw new Error('--plant-stance: the robin takes no worm in 24 rounds after rain');
+	const at = first.from.at;
+	solids.push({ name: 'planted box', x: at[0], z: at[2], hx: 0.08, hz: 0.08, yaw: 0, r: 0.08, h: ground(at[0], at[2]) + 0.05 });
+}
 
 type Hit = { depth: number; what: string; t: number; bird: number; case: string; at: V3 };
 let worst: Hit | null = null;
@@ -148,21 +188,83 @@ const probe = (p: V3, r: number, t: number, bird: number, c: string) => {
 	if (g < 0) note(-g, 'ground', t, bird, c, p);
 };
 /** Dry ground (no worm is up: the robin keeps to its wire), and after rain (worms.ts: up wherever they come). */
-const DRY: WetAt = () => 0;
-const WET: WetAt = () => 1;
+/**
+ * The feet: on the ground (or gripping it, crouched to go: `onGround` is the fox's word, and a bird about to fly is
+ * not its quarry), between LIMIT in and TOUCH over it; clinging (gripping, well off the ground), as near the part held.
+ */
+let still = 0;
+let feet = 0;
+const feetRange = { ground: [Infinity, -Infinity], cling: [Infinity, -Infinity] };
+/** The ground a bird's feet stand on at (x, z): the highest under its toes, which spread `TOES` (on a slab's lip, the slab). */
+const TOES = 0.03;
+const underToes = (x: number, z: number) => Math.max(ground(x, z), ...[[TOES, 0], [-TOES, 0], [0, TOES], [0, -TOES]].map(([dx, dz]) => ground(x + dx, z + dz)));
+/** The most a hop where it stands lifts the feet (birds.ts `BirdPose.lift`), m. */
+const HOP = 0.08;
+const stance = (feetAt: V3, lift: number, onGround: boolean, grip: boolean, t: number, bird: number, c: string) => {
+	let h: number;
+	let on: string;
+	let at = feetAt;
+	if (lift < 0 || lift > HOP) {
+		feet++;
+		console.log(`FAIL feet lifted ${lift.toFixed(3)} m in a hop (0..${HOP}), bird ${bird} at t ${t.toFixed(3)} (${c})`);
+	}
+	if (onGround || (grip && at[1] - ground(at[0], at[2]) < 0.3)) {
+		h = at[1] - lift - underToes(at[0], at[2]);
+		on = 'ground';
+		for (const s of solids) {
+			const d = solidDist3(s, at);
+			if (d < 0 && -d > LIMIT) [h, on] = [d, `solid ${s.name}`];
+		}
+	} else if (grip) {
+		h = Infinity;
+		on = 'cling';
+		at = [at[0], at[1] - lift, at[2]];
+		for (const [k, m] of machine.entries()) {
+			const d = colliderDist(m, at[0], at[1], at[2]);
+			if (d < h) [h, on] = [d, `machine #${k} ${m.k}`];
+		}
+		// (Or a trunk's bark.)
+		for (const s of solids) {
+			const d = solidDist3(s, at);
+			if (d < h) [h, on] = [d, `solid ${s.name}`];
+		}
+	} else return;
+	const r = feetRange[on === 'cling' || on.startsWith('machine') || (on.startsWith('solid') && h > 0) ? 'cling' : 'ground'];
+	r[0] = Math.min(r[0], h);
+	r[1] = Math.max(r[1], h);
+	if (h < -LIMIT || h > TOUCH) {
+		feet++;
+		if (feet <= 3) console.log(`FAIL feet ${h < 0 ? `${(-h).toFixed(3)} m into` : `${h.toFixed(3)} m over`} ${on}, bird ${bird} at t ${t.toFixed(3)} (${c}) at (${at.map((v) => v.toFixed(3)).join(', ')})`);
+	}
+};
 const bones: M4[] = Array.from({ length: 64 }, () => ident());
-const run = (bird: number, from: number, to: number, moves: BirdMove[], c: string, wet: WetAt = DRY) => {
+/** A fox standing at a threat's place, a ball round its trunk and head (rig.ts `FX`: 0.28 m round, its back 0.3 up). */
+const FOX_BALL = { up: 0.3, r: 0.3 };
+const run = (bird: number, from: number, to: number, moves: BirdMove[], c: string, wet: WetAt = DRY, fox: V3 | null = null) => {
 	// The mesh is built at the home perch: a bone takes it from there.
 	const { at, yaw } = PLACES.perches[bird];
 	const built = chain(translate(at[0], at[1], at[2]), rotY(yaw));
 	const B = BIRD_BONES[bird];
 	for (let t = from; t < to; t += 1 / 60) {
 		const p = birdPose(bird, t, wet, moves);
-		if (!p.flying) continue;
-		samples++;
-		probe(xform(p.body, MID), R, t, bird, c);
+		if (p.flying) samples++;
+		else {
+			still++;
+			stance(p.at, p.lift, p.onGround, p.grip !== null, t, bird, c);
+		}
+		const mid = xform(p.body, MID);
+		probe(mid, R, t, bird, c);
 		birdBones(bones, t, wet, moves);
-		for (const s of [-1, 1]) probe(xform(bones[s < 0 ? B.handL : B.handR], xform(built, WING_TIP(s))), TIP_R, t, bird, `${c}, ${s < 0 ? 'left' : 'right'} wing tip`);
+		const tips = ([-1, 1] as const).map((s) => xform(bones[s < 0 ? B.handL : B.handR], xform(built, WING_TIP(s))));
+		tips.forEach((q, k) => probe(q, TIP_R, t, bird, `${c}, ${k ? 'right' : 'left'} wing tip`));
+		if (fox) {
+			const f: V3 = [fox[0], ground(fox[0], fox[2]) + FOX_BALL.up, fox[2]];
+			for (const [q, r, what] of [[mid, R, 'body'], [tips[0], TIP_R, 'left wing tip'], [tips[1], TIP_R, 'right wing tip']] as const) {
+				const d = Math.hypot(q[0] - f[0], q[1] - f[1], q[2] - f[2]) - r - FOX_BALL.r;
+				closest = Math.min(closest, d);
+				if (d < 0) note(-d, `the fox (${what})`, t, bird, c, q);
+			}
+		}
 	}
 };
 
@@ -180,6 +282,34 @@ for (const bird of [0, 1]) {
 			}
 		run(bird, at, at + 3, [{ bird, at, kind: 'flutter' }], `flutter at ${at}`);
 		run(bird, at, at + 2, [{ bird, at, kind: 'hop' }], `hop at ${at}`);
+	}
+}
+// The fox stalking the robin at a worm: a flush from each of 12 bearings, 1 m off (inside its flight distance), as it
+// cocks its head, as it stabs, as it tugs, in its first three bouts after rain; the fox stands where the threat is.
+let stalks = 0;
+for (let c = 0; c < 12 && stalks < 3; c++) {
+	const eat = birdLegs(0, c * ROUND + 9, WET).find((l) => l.kind === 'eat' && l.t0 <= c * ROUND + 9);
+	if (!eat) continue;
+	stalks++;
+	const at0 = eat.from.at;
+	for (const into of [0.3, 0.6, 1.4])
+		for (let k = 0; k < 12; k++) {
+			const a = (k / 12) * 2 * Math.PI;
+			const from: V3 = [at0[0] + Math.cos(a), 0, at0[2] + Math.sin(a)];
+			from[1] = ground(from[0], from[2]);
+			const at = eat.t0 + into;
+			run(0, at, at + 12, [{ bird: 0, at, kind: 'flush', from }], `flushed off a worm ${into} s in, from bearing ${k * 30}° 1 m`, WET, from);
+		}
+}
+if (stalks < 3) throw new Error(`hero-bird-check: the robin came down for a worm in only ${stalks} of 12 rounds after rain`);
+// A bout asked for (a `forage` move), from home and from the lawn, wet and dry; and a flush as it comes down to it.
+const FORAGE_S = 60;
+for (const [at, wet, w] of [[4, DRY, 'dry'], [100, DRY, 'dry'], [40, WET, 'wet'], [250, WET, 'wet']] as const) {
+	run(0, at, at + FORAGE_S + 30, [{ bird: 0, at, kind: 'forage', stay: FORAGE_S }], `a bout asked for at ${at} (${w})`, wet);
+	const down = birdLegs(0, at + 5, wet, [{ bird: 0, at, kind: 'forage', stay: FORAGE_S }]).find((l) => l.kind === 'fly' && l.to.ground && l.t0 >= at);
+	if (down) {
+		const at2 = down.t0 + down.dur - 0.5;
+		run(0, at2, at2 + 24, [{ bird: 0, at, kind: 'forage', stay: FORAGE_S }, { bird: 0, at: at2, kind: 'flush', from: down.to.at }], `flushed coming down to a bout at ${at} (${w})`, wet);
 	}
 }
 
@@ -201,9 +331,126 @@ for (const [name, at] of perches) {
 	console.log(`${ok ? 'ok  ' : 'FAIL'} perch ${name.padEnd(8)} (${at.map(f).join(', ')}): ${onWire ? 'on the wire (placed on its mesh, world.ts props)' : onPost ? "on the lamp post's tip (placed on its mesh)" : `feet ${f(near)} m over ${by}`}`);
 }
 
+// ---- the worms ----
+type WormList = (t: number, wet: WetAt) => { P: V3; k: number }[];
+const listOf: WormList = plantWorm
+	? (t, wet) => wormsNear(t).filter((w) => wormOut(w, t, wet) > 0.02).map((w) => ({ P: w.at, k: w.k }))
+	: plantWet
+		? (t) => wormsAt(t, WET)
+		: (t, wet) => wormsAt(t, wet);
+let wormBad = 0;
+const levels = [0, 0.25, 0.5, 0.75, 1];
+const means = levels.map((v) => {
+	const wet: WetAt = () => v;
+	let n = 0;
+	let k = 0;
+	for (let t = 0; t < ROUND * 48; t += 3, k++) n += listOf(t, wet).length;
+	return n / k;
+});
+const rising = means.every((m, i) => i === 0 || m >= means[i - 1]) && means[0] === 0 && means[4] > means[2] && means[4] >= 3;
+if (!rising) wormBad++;
+console.log(`${rising ? 'ok  ' : 'FAIL'} worms by wetness: mean up ${means.map((m, i) => `${m.toFixed(2)} at ${levels[i]}`).join(', ')} (of ${WORMS} places; none dry, more the wetter)`);
+// Rain that comes and goes (a wet spell every 400 s): each worm the robin came for is never up again near its burrow.
+const NEAR = 0.25;
+const spells: WetAt = (t) => 0.5 + 0.5 * Math.sin((2 * Math.PI * t) / 400);
+let came = 0;
+let eaten = 0;
+let back = 0;
+for (let c = 0; c < 48; c++) {
+	const w = boutWorm(c, spells);
+	if (!w) continue;
+	came++;
+	if (birdLegs(0, c * ROUND + 9, spells).some((l) => l.kind === 'eat' && l.worm === w)) eaten++;
+	for (let t = (c + 1) * ROUND; t < (c + 1) * ROUND + 60; t += 0.5)
+		for (const o of listOf(t, spells))
+			if (Math.hypot(o.P[0] - w.at[0], o.P[2] - w.at[2]) < NEAR) {
+				back++;
+				if (back <= 3) console.log(`FAIL worm back: slot ${w.k}'s worm the robin came for in round ${c} (burrow ${w.at.map((v) => v.toFixed(2)).join(', ')}), a worm up ${Math.hypot(o.P[0] - w.at[0], o.P[2] - w.at[2]).toFixed(2)} m from it at t ${t.toFixed(1)}`);
+				t = Infinity;
+				break;
+			}
+}
+if (back || eaten < 3) wormBad++;
+console.log(`${back || eaten < 3 ? 'FAIL' : 'ok  '} worms eaten: the robin came down for ${came} in 48 rounds of passing rain, ate ${eaten} (at least 3); ${back} up again within ${NEAR} m of one in the minute after its round`);
+
+// ---- the robin's bouts on the ground ----
+/** How long a bout after rain lasts, s; the most a dry one does; the fewest stabs in one after rain. */
+const BOUT_WET = [30, 150] as const;
+const BOUT_DRY = 25;
+const BOUT_STABS = 3;
+/** The robin's bouts from 0 to `to`: from a flight down to the ground off a perch to one up off the ground. */
+const boutsOf = (wet: WetAt, moves: BirdMove[], to: number) => {
+	const legs = new Map<string, ReturnType<typeof birdLegs>[number]>();
+	for (let s = 0; s <= to + 40; s += 12) for (const l of birdLegs(0, s, wet, moves)) legs.set(`${l.kind}:${l.t0.toFixed(4)}`, l);
+	const out: { down: number; up: number; stabs: number }[] = [];
+	let cur: { down: number; up: number; stabs: number } | null = null;
+	for (const l of [...legs.values()].sort((a, b) => a.t0 - b.t0)) {
+		if (l.t0 > to) break;
+		if (l.kind === 'fly' && l.to.ground && !l.from.ground) cur = { down: l.t0 + l.dur, up: 0, stabs: 0 };
+		else if (cur && l.kind === 'eat') cur.stabs++;
+		else if (cur && l.kind === 'fly' && l.from.ground && !l.to.ground) {
+			cur.up = l.t0;
+			out.push(cur);
+			cur = null;
+		}
+	}
+	return out;
+};
+let boutBad = 0;
+{
+	const wetBouts = boutsOf(plantBout ? DRY : WET, [], 36 * 40);
+	const lens = wetBouts.map((b) => b.up - b.down);
+	const short = wetBouts.filter((b) => b.up - b.down < BOUT_WET[0] || b.up - b.down > BOUT_WET[1] || b.stabs < BOUT_STABS).length;
+	const okWet = wetBouts.length >= 4 && short === 0;
+	const dryBouts = boutsOf(DRY, [], 36 * 40);
+	const longDry = dryBouts.filter((b) => b.up - b.down > BOUT_DRY).length;
+	const asked = [[300, DRY], [300, WET]].map(([at, wet]) => {
+		const b = boutsOf(wet as WetAt, [{ bird: 0, at: at as number, kind: 'forage', stay: FORAGE_S }], (at as number) + FORAGE_S + 40).find((x) => x.down >= (at as number) && x.down < (at as number) + 8);
+		return b ? b.up - b.down : 0;
+	});
+	const okAsked = asked.every((s) => s > FORAGE_S - 8 && s < FORAGE_S + 25);
+	if (!okWet) boutBad++;
+	if (longDry) boutBad++;
+	if (!okAsked) boutBad++;
+	console.log(`${okWet ? 'ok  ' : 'FAIL'} bouts after rain: ${wetBouts.length} in 40 rounds, ${lens.map((s) => Math.round(s)).join('/')} s (${BOUT_WET[0]}..${BOUT_WET[1]}), stabs ${wetBouts.map((b) => b.stabs).join('/')} (at least ${BOUT_STABS}); ${short} out of bounds`);
+	console.log(`${longDry ? 'FAIL' : 'ok  '} bouts dry: ${dryBouts.length} in 40 rounds, ${dryBouts.map((b) => Math.round(b.up - b.down)).join('/')} s (at most ${BOUT_DRY})`);
+	console.log(`${okAsked ? 'ok  ' : 'FAIL'} a bout asked for (${FORAGE_S} s): down ${asked.map((s) => s.toFixed(0)).join(' s dry, ')} s wet`);
+}
+
+// ---- the Sim: the birds kept out of the fox and the robot ----
+const SIM_S = 240;
+const sim = new Sim(1);
+const simBones: M4[] = Array.from({ length: 64 }, () => ident());
+let bodyBad = 0;
+let nearBody = Infinity;
+let simFlush = 0;
+let worstBody = '';
+const wetSim = weatherAt(0, { seed: 1, origin: 0, force: 'rain' });
+while (sim.time < SIM_S) {
+	sim.step({ ...REST, weather: weatherAt(sim.time, { seed: 1, origin: 0, force: 'rain' }) });
+	const parts: Part[] = [...foxParts(simBones, foxBones(sim.fox.pose, simBones)), ...robotParts(simBones, robotBones(sim.robot.pose, simBones)).map((q) => ({ ...q, name: `robot ${q.name}` }))];
+	for (const bird of [0, 1]) {
+		const p = birdPose(bird, sim.time, wetSim.wetAt, sim.birdMoves);
+		const { at, yaw } = PLACES.perches[bird];
+		const built = chain(translate(at[0], at[1], at[2]), rotY(yaw));
+		birdBones(bones, sim.time, wetSim.wetAt, sim.birdMoves);
+		const B = BIRD_BONES[bird];
+		const balls: [V3, number, string][] = [[xform(p.body, MID), R, 'body'], ...([-1, 1] as const).map((s): [V3, number, string] => [xform(bones[s < 0 ? B.handL : B.handR], xform(built, WING_TIP(s))), TIP_R, `${s < 0 ? 'left' : 'right'} wing tip`])];
+		for (const [q, r, what] of balls)
+			for (const part of parts) {
+				const d = Math.hypot(q[0] - part.p[0], q[1] - part.p[1], q[2] - part.p[2]) - r - part.r;
+				if (d < nearBody) [nearBody, worstBody] = [d, `bird ${bird}'s ${what} and the ${part.name} at t ${sim.time.toFixed(2)}`];
+				if (d < -LIMIT) bodyBad++;
+			}
+	}
+}
+simFlush = sim.birdMoves.filter((m) => m.kind === 'flush').length;
+console.log(`${bodyBad ? 'FAIL' : 'ok  '} fox and robot: ${Math.round(SIM_S / DT)} steps of a Sim in rain, ${bodyBad} bird parts more than ${LIMIT} m into the fox or the robot; nearest ${nearBody.toFixed(3)} m (${worstBody}); ${simFlush} flushes kept`);
+console.log(`${feet ? 'FAIL' : 'ok  '} feet: ${still} poses not flying; on the ground ${feetRange.ground.map((v) => v.toFixed(3)).join('..')} m over it, clinging ${feetRange.cling.map((v) => v.toFixed(3)).join('..')} m off the part; ${feet} outside -${LIMIT}..${TOUCH}`);
+
 const w = worst as Hit | null;
-console.log(`${breaches ? 'FAIL' : 'ok  '} flight: ${samples} poses in the air, body and wing tips (bird kinds ${BIRD_KINDS.length}), ${breaches} more than ${LIMIT} m into anything; nearest a surface ${f(closest)} m`);
+console.log(`${breaches ? 'FAIL' : 'ok  '} bodies: ${samples} poses in the air and ${still} not, body and wing tips (bird kinds ${BIRD_KINDS.length}), ${breaches} more than ${LIMIT} m into anything; nearest a surface ${f(closest)} m`);
 if (w) console.log(`       deepest: ${f(w.depth)} m into ${w.what}, bird ${w.bird} at t ${f(w.t)} (${w.case}) at (${w.at.map(f).join(', ')})`);
-const bad = breaches + badPerch;
-console.log(`hero-bird-check${plant ? ' --plant' : ''}: ${bad ? `${bad} breaches` : 'the birds fly clear and sit on their perches'} (${Math.round(performance.now() - t0)} ms)`);
+const bad = breaches + badPerch + feet + wormBad + boutBad + bodyBad;
+console.log(`hero-bird-check${planted ? ' (planted)' : ''}: ${bad ? `${bad} breaches` : 'the birds fly clear, stand on what they stand on, keep out of the fox, the worms come with the wet and stay eaten, and the robin works the lawn after rain'} (${Math.round(performance.now() - t0)} ms)`);
 process.exit(bad ? 1 : 0);

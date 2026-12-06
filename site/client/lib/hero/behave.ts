@@ -26,14 +26,16 @@
  * No DOM and no GPU: scripts/hero-nav-check.ts runs it for hours and asserts that nobody walks through anything.
  */
 import { Spring, Stepper, WADDLE, ease, easeAngle, foxGait, placeOf } from './gait';
-import { type M4, type Rng, type V3, add, chain, clamp, lerp, lerp3, mul, rng, rotY, rotZ, smooth, sub, translate, xform } from './math';
+import { type M4, type Rng, type V3, add, chain, clamp, lerp, lerp3, mul, rng, rotX, rotY, rotZ, scale, smooth, sub, translate, xform } from './math';
 import { type Disc, Field, Grid, type P2, type Pose, clear, dirOf, headingOf, turnTo, pathLength, poseSearch, solidDist, within } from './nav';
 import { ABONE, type Arm, FX, type FoxPose, POLE, RB, type Reach, type RobotPose, TAIL_RS, armAngles, armPlaces, elbowAt, foxBones, foxHead, robotArm, robotBody, robotBones, robotHead, tailPoints, tailTo } from './rig';
 import { CLEAR, DAY, type Weather } from './sky';
 import { windHere } from './wind';
+import { BARK, GROWL, HACKLES, VISITOR } from './foxacts';
 import { fillOf, inWater, shelterAt } from './water';
 import { BEG, BIRD_CREEP, DIG, EXCITED, HAPPY, HOPEFUL, LEAN, NUDGE, PAWLIFT, POUNCE, PRESS, REAR, SAD, SHAKE, SHIVER, SIGH, SNEEZE, SNIFF, SNUGGLE, TAIL_FIRE, WIGGLE, YAWN } from './foxacts';
-import { type BirdMove, birdEvents, birdEye, birdFid, birdLeaving, birdLegs, birdPose, groundBirds } from './birds';
+import { type BirdMove, MOVES_S, birdEvents, birdEye, birdFid, birdLeaving, birdLegs, birdPose, groundBirds } from './birds';
+import { Hull, WHO_HULL } from './hull';
 import { ARM_RS, type Around, BARREL_R, type Ball, FOX_FEET, FOX_SPINE, Give, HEAD_AT, HEAD_HALF, HEAD_RS, armClear, armRoom, bodySolids, foxRoom, pushOut, selfPush, solidDist3, toLocal } from './body';
 import { DESK, DESK_YAW, FINDS, FLOOR, FOX, FOX_PRINT, type FindName, M, PLACES, POOLS, PRINTS, ROBOT, SCREEN, SOLIDS, STOVE, type Solid, groundAt, heightAt, onDesk, printTake, slabAt, wireAt } from './world';
 
@@ -75,17 +77,19 @@ export type SimInput = {
  * tail going: an excited whine), at each of its two springs `rear` (up on its hind legs, `dur` till it lands:
  * little yips) and `hop` (the hind paws off the ground, `dur` in the air).
  */
-export type FoxAct = 'yawn' | 'shake' | 'shiver' | 'sniff' | 'alert' | 'happy' | 'sleepyLook' | 'chirp' | 'flinch' | 'breath' | 'pawLift' | 'dig' | 'sneeze' | 'pounce' | 'excited' | 'rear' | 'hop';
-const FOX_ACTS: ReadonlySet<string> = new Set<FoxAct>(['yawn', 'shake', 'shiver', 'sniff', 'alert', 'happy', 'sleepyLook', 'pawLift', 'dig', 'sneeze', 'excited']);
+export type FoxAct = 'yawn' | 'shake' | 'shiver' | 'sniff' | 'alert' | 'happy' | 'sleepyLook' | 'chirp' | 'flinch' | 'breath' | 'pawLift' | 'dig' | 'sneeze' | 'pounce' | 'excited' | 'rear' | 'hop' | 'hackles' | 'growl' | 'bark';
+const FOX_ACTS: ReadonlySet<string> = new Set<FoxAct>(['yawn', 'shake', 'shiver', 'sniff', 'alert', 'happy', 'sleepyLook', 'pawLift', 'dig', 'sneeze', 'excited', 'growl', 'bark']);
 /**
  * Something that happened, for the picture and the ear: a foot set down (`step`; `splash` in a puddle), a fox's paw
  * (`paw`), a key struck (`key`: which hand landed on it, 0 left, 1 right; none for a line's last key, Enter), a fox's
  * moment (`fox`: which, and for how long its act runs), the firebox's burner lit (`igniter`: from the gas opening, the
  * igniter's ticks and the catch `dur` seconds on, `Igniter`), a perched bird stirred by the fox (`bird`: which, 0 the
  * wire's and 1 the rail's, and how, `BirdStir`, over `dur` seconds; at its perch), a scene's moment (`scene`: `Beat`, which scene, whose, how
- * long it lasts: 0 for an instant).
+ * long it lasts: 0 for an instant), a night visitor's eyes (`visitor`: `on` as they first glint in the dark, `off` as they
+ * go, at the eyes, `y` their height; `Sim.visitor`). The fox at it: `hackles` (up, stood stiff and staring: no voice),
+ * `growl`, `bark` (one sharp alarm bark), each a `fox` moment (foxacts.ts `HACKLES`, `GROWL`, `BARK`).
  */
-export type SimEvent = { x: number; z: number; time: number; strength: number } & ({ kind: 'step' | 'paw' | 'splash' } | { kind: 'key'; hand?: 0 | 1 } | { kind: 'fox'; act: FoxAct; dur: number } | ({ kind: 'igniter' } & Igniter) | { kind: 'bird'; bird: 0 | 1; what: BirdStir; dur: number } | { kind: 'scene'; beat: Beat; scene: SceneName; who: 'fox' | 'robot'; dur: number });
+export type SimEvent = { x: number; z: number; time: number; strength: number } & ({ kind: 'step' | 'paw' | 'splash' } | { kind: 'key'; hand?: 0 | 1 } | { kind: 'fox'; act: FoxAct; dur: number } | ({ kind: 'igniter' } & Igniter) | { kind: 'bird'; bird: 0 | 1; what: BirdStir; dur: number } | { kind: 'scene'; beat: Beat; scene: SceneName; who: 'fox' | 'robot'; dur: number } | { kind: 'visitor'; what: 'on' | 'off'; y: number });
 /**
  * How a perched bird the fox has stirred moves (`Sim.stirBird`; the ear: a startled chirp, a flutter of wings):
  * `hop` along its perch, `flutter` up to a higher place.
@@ -122,8 +126,12 @@ export function igniter(r: Rng, span: number): Igniter {
  *   tailFire  rare (once in a long visit, never in the wet): its tail's flame sets a dry tuft alight; the fox jumps
  *             back; the robot hurries for the kettle and puts it out (hiss, steam, a scorch that fades); a sheepish fox,
  *             a forgiving pat
+ *   visitor   rare (a dry night now and then, never two running): two eyes glint low in the dark at the meadow's edge,
+ *             a coyote's, the fire's light thrown back dim and gold (`Sim.visitor`); the fox sees them, hackles up,
+ *             and growls; they come a little nearer and it barks once and backs off to the robot; the robot turns its
+ *             lamps on them, they flare, blink and are gone; the fox shakes it off and gets a pat
  */
-export type SceneName = 'pet' | 'comfort' | 'greet' | 'sleep' | 'tailFire';
+export type SceneName = 'pet' | 'comfort' | 'greet' | 'sleep' | 'tailFire' | 'visitor';
 /**
  * A scene's moments, told as they happen (`SimEvent` kind `scene`), for the ear (sound.ts: a whine, a sigh, a
  * contented rumble, the hiss) and the timeline (scripts/hero-timeline.ts). The fox's are timed by foxacts.ts.
@@ -133,7 +141,8 @@ export type Beat =
 	| 'fox_sad' | 'fox_sigh' | 'robot_come' | 'comfort_touch' | 'fox_press' | 'comfort_end'
 	| 'fox_wiggle' | 'greet_pat'
 	| 'fox_snuggle' | 'goodnight_touch'
-	| 'tail_ignite' | 'fire_grow' | 'fox_startle' | 'robot_alarm' | 'kettle_grab' | 'douse' | 'steam' | 'fox_sheepish' | 'forgive_pat' | 'kettle_back';
+	| 'tail_ignite' | 'fire_grow' | 'fox_startle' | 'robot_alarm' | 'kettle_grab' | 'douse' | 'steam' | 'fox_sheepish' | 'forgive_pat' | 'kettle_back'
+	| 'robot_lamp' | 'visitor_pat';
 /** Whether the hand on the eye's side of the robot facing `h` is its right (its right, when it is turned squarely to or from the eye). */
 export function eyeSideRight(h: number): boolean {
 	return Math.sin(h) + Math.cos(h) > -0.25;
@@ -956,6 +965,11 @@ export const ROBOT_ACTS: Record<string, { dur: number; hands: 'lead' | 'right' |
 	wipe: { dur: 1.8, hands: 'lead' },
 	handOut: { dur: 1.9, hands: 'lead' },
 	peek: { dur: 2, hands: 'lead' },
+	// Its quiet spells (`Robot.spellPart`): held still where it stands; a crumb held out on its palm for a bird. (A
+	// spell plays them as long as it lasts, `SPELL.hold`, `CRUMB.hold`: these are a rehearsal's, the crumb's out and
+	// back with a moment held between.)
+	still: { dur: 2.5, hands: 'none' },
+	crumb: { dur: 4.5, hands: 'lead' },
 	// The scenes' (`SceneName`): a hand on the fox (to its head, or its back, wherever it is; out before the lead
 	// shoulder when it is not near), a held look down at it, a start at a fire, the kettle.
 	notice: { dur: 1.3, hands: 'none' },
@@ -967,6 +981,40 @@ export const ROBOT_ACTS: Record<string, { dur: number; hands: 'lead' | 'right' |
 	kettleGrab: { dur: 1.2, hands: 'right', spot: 'kettle' },
 	douse: { dur: 2.6, hands: 'right', turned: [-45, 135] },
 	kettlePut: { dur: 1.2, hands: 'right', spot: 'kettle' },
+	// (A visitor: its head round to the eyes in the dark and held there, its lamps up.)
+	lamp: { dur: 4, hands: 'none' },
+};
+/**
+ * A quiet spell (`Robot.spellPart`): at least `gap` seconds after the last, then `odds` a chance each time
+ * `Sim.direct` asks (twice a second); held `hold` seconds (a range), settled into and out of over `settle`; the head a
+ * little down. Begun only with the fox `clear` metres off and not after a bird; called
+ * off, as gently, if it comes within `stay` or goes after one.
+ */
+/**
+ * A quiet spell planned whole as it begins (`Sim.robotSpell`): settled at `from`, moving again from `to`, done at
+ * `end`; for `palm`, the perch on its hand where the crumb is, this step (`Sim.palmOut`).
+ */
+export type RobotSpell = { kind: 'still' | 'palm'; from: number; to: number; end: number; perch: { at: V3; up: V3 } | null };
+/** How far across from the hand's middle `Hull.perch` looks for the top of the hand (the mitten's mesh is coarse). */
+const CRUMB_REACH = 0.04;
+export const SPELL = { gap: 600, odds: 0.01, hold: [9, 15], settle: 1.2, clear: 1.5, stay: 0.8 } as const;
+/**
+ * The crumb held out for a bird (`Robot.spellPart` kind `palm`, the act `crumb`), where it stands, or a step back
+ * from the desk if it is within `desk` metres of it: the
+ * lead hand out before it at `hand` (its body's frame, as for the right arm: forward, up, out), the elbow toward
+ * `pole`, raised over `out` seconds and lowered over `lower`, slowly; held `hold` seconds in all (a range: long
+ * enough for the grey tit to come down to it); the head turned to it and tipped `tilt`; the palm (the cup the crumb
+ * lies in, actors.ts) rolled `roll` radians in toward it.
+ */
+export const CRUMB: { hand: V3; pole: V3; out: number; lower: number; hold: readonly [number, number]; desk: number; tilt: number; roll: number } = {
+	hand: [0.38, 0.5, 0.5],
+	pole: [-0.3, -1, 0.4],
+	out: 1.6,
+	lower: 1.8,
+	hold: [12, 17],
+	desk: 1.5,
+	tilt: 0.16,
+	roll: 0.35,
 };
 /** The kettle's knob (the lid's top), and how far a hand's middle rides over what it holds. */
 const KNOB: V3 = [STOVE[0], STOVE[1] + 0.63, STOVE[2]];
@@ -1026,6 +1074,17 @@ export class Robot extends Walker {
 	private kettleTilt = 0;
 	/** How hard it pours (0..1): the water story.ts draws from the spout. */
 	pouring = 0;
+	/** The crumb on its palm (`palmOut`): where it lies, as drawn (world.ts `BONE.crumb`), or null. */
+	crumb: M4 | null = null;
+	/** How far into a quiet spell it is (0..1, eased): its breath and the sway of its weight slow and shrink with it. */
+	private stillK = 0;
+	/**
+	 * How far its idle breath and sway have fallen behind the Sim's clock: they keep `t - calmLag`, slower in a quiet
+	 * spell, so their phase never jumps; out of one, the Sim's own time, as before there were spells.
+	 */
+	private calmLag = 0;
+	/** When its last quiet spell began. */
+	private spellLast = Number.NEGATIVE_INFINITY;
 	/** The hand a scene's touch is made with: its right if the fox is on its right (`foxRight`), chosen as it turns to it. */
 	private leadFox: boolean | null = null;
 	private readonly foxBuf: M4[] = [];
@@ -1188,6 +1247,108 @@ export class Robot extends Walker {
 			}
 			yield;
 		}
+	}
+	/**
+	 * A quiet spell now? (`Sim.direct` asks twice a second, as for a scene.) `still`: it holds still where it stands;
+	 * `palm`: a step back from the desk it holds a crumb out on its palm for a bird (`CRUMB`). Rare (`SPELL`), by day
+	 * and dry, the robot free, the fox well off and not after a bird; one asked for (`still@second`, `palm@second`) at
+	 * the first moment it may. Its length is chosen now, and the whole of it ends before the story's gathering.
+	 */
+	spellWanted(): { kind: 'still' | 'palm'; dur: number; step: boolean } | null {
+		const sim = this.sim;
+		const asked = sim.spellAsked && sim.spellAsked.at <= sim.time ? sim.spellAsked.kind : null;
+		if (!this.spellMay(SPELL.clear)) return null;
+		// (Its own draws, `Sim.spellR`: asking twice a second leaves the robot's other chances as they were.)
+		if (!asked && (sim.time - this.spellLast < SPELL.gap || sim.spellR() > SPELL.odds)) return null;
+		const kind = asked ?? (sim.spellR() < 0.45 ? 'palm' : 'still');
+		const [lo, hi] = kind === 'palm' ? CRUMB.hold : SPELL.hold;
+		const dur = lo + (hi - lo) * sim.spellR();
+		// (At the desk, the palm is held out a step back from it; elsewhere, where it stands.)
+		const s = SPOTS.back;
+		const far = Math.hypot(this.mover.x - s.x, this.mover.z - s.z);
+		const step = kind === 'palm' && far < CRUMB.desk;
+		const walk = step ? far / 0.45 + 2 : 0;
+		if (sim.untilGather < walk + dur + 3 || (step && !this.open(s))) return null;
+		return { kind, dur, step };
+	}
+	/** Whether a quiet spell may go on, or (`clear` metres from the fox) begin. */
+	private spellMay(clear: number): boolean {
+		const sim = this.sim;
+		const f = sim.fox;
+		if (sim.isNight || sim.raining || sim.storm || !this.calm || this.holding || this.inScene || sim.scene.name || this.down) return false;
+		return !f.stalking && Math.hypot(f.mover.x - this.mover.x, f.mover.z - this.mover.z) > clear;
+	}
+	/**
+	 * A quiet spell (`spellWanted`): planned whole as it begins (`Sim.robotSpell`, read by `Sim.robotStill` and
+	 * `Sim.palmOut`), so a bird may come to it knowing how long it has. It settles, the hands at rest (or the crumb held
+	 * out), the head a little down and the lamps low, its breath slowing; it looks round now and then, slowly. Called off
+	 * (the fox near, or after a bird; rain), it comes out of it as slowly as it would have at the end.
+	 */
+	*spellPart(w: { kind: 'still' | 'palm'; dur: number; step: boolean }): Run {
+		const sim = this.sim;
+		const palm = w.kind === 'palm';
+		sim.spellAsked = null;
+		this.spellLast = sim.time;
+		if (w.step) {
+			const s = SPOTS.back;
+			if (Math.hypot(this.mover.x - s.x, this.mover.z - s.z) > 0.1 && !(yield* this.goTo(s.x, s.z, s.face, 0.5))) return;
+			if (!this.spellMay(SPELL.clear)) return;
+		}
+		this.count(palm ? 'palmOut' : 'stillSpell');
+		this.rest();
+		const into = palm ? CRUMB.out : SPELL.settle;
+		const outOf = palm ? CRUMB.lower : SPELL.settle;
+		const spell: RobotSpell = { kind: w.kind, from: sim.time + into, to: sim.time + w.dur - outOf, end: sim.time + w.dur, perch: null };
+		sim.robotSpell = spell;
+		this.act = palm ? 'crumb' : 'still';
+		this.actT = 0;
+		this.actDur = w.dur;
+		while (this.actT < this.actDur) {
+			if (this.actT < this.actDur - outOf && !this.spellMay(SPELL.stay)) {
+				this.actDur = this.actT + outOf;
+				spell.to = Math.min(spell.to, sim.time);
+				spell.end = sim.time + outOf;
+			} else if (!palm && !this.gaze && this.r() < 0.002) this.look(sim.randomSight(this.mover), 2.5 + 2 * this.r());
+			yield;
+		}
+		this.act = '';
+		if (sim.robotSpell === spell) sim.robotSpell = null;
+	}
+	interrupt(first?: Run) {
+		// (Called away in a quiet spell: it is over from now, the arm down on its springs.)
+		const s = this.sim.robotSpell;
+		if (s) {
+			s.to = Math.min(s.to, this.sim.time);
+			s.end = Math.min(s.end, this.sim.time);
+			this.sim.robotSpell = null;
+		}
+		super.interrupt(first);
+	}
+	/**
+	 * The crumb on its palm while the palm is out (act `crumb`): on the top of the hand as drawn (hull.ts `Hull.perch`,
+	 * as last posed), and the spell's perch with it (`Sim.palmOut`).
+	 */
+	private placeCrumb() {
+		const sim = this.sim;
+		const s = sim.robotSpell;
+		const out = this.act === 'crumb' && this.actT > 0.8 * CRUMB.out && this.actT < this.actDur - 0.3 * CRUMB.lower;
+		let perch: { at: V3; up: V3 } | null = null;
+		if (out) {
+			const b = robotBones(this.pose, this.boneBuf);
+			const hand = this.leadR ? b.handR : b.handL;
+			perch = sim.hull.perch(this.leadR ? ABONE.robotForeR : ABONE.robotForeL, hand[0], hand[2], CRUMB_REACH);
+		}
+		if (s && s.kind === 'palm') s.perch = perch;
+		if (!perch) return void (this.crumb = null);
+		// (The palm, and the crumb in it, square to the top of the hand, and rolled in toward the robot: palm up.)
+		const h = this.mover.h;
+		const fwd = xform(rotY(h), [1, 0, 0]);
+		const side = xform(rotY(h), [0, 0, 1]);
+		const u = perch.up;
+		const uy = Math.max(0.2, u[1]);
+		const ux = u[0] * fwd[0] + u[2] * fwd[2];
+		const uz = u[0] * side[0] + u[2] * side[2];
+		this.crumb = chain(translate(perch.at[0], perch.at[1], perch.at[2]), rotY(h), rotZ(-Math.atan2(ux, uy)), rotX(Math.atan2(uz, uy) - CRUMB.roll * (this.leadR ? 1 : -1)));
 	}
 	*idle(sec: number): Run {
 		this.rest();
@@ -1421,6 +1582,7 @@ export class Robot extends Walker {
 		else if (name === 'comfort') yield* this.comfortPart();
 		else if (name === 'greet') yield* this.greetPart();
 		else if (name === 'sleep') yield* this.sleepPart();
+		else if (name === 'visitor') yield* this.visitorPart();
 		else yield* this.dousePart();
 		this.leadFox = null;
 		this.inScene = null;
@@ -1591,6 +1753,56 @@ export class Robot extends Walker {
 		this.look([fm.x, 0.25, fm.z], 2.2);
 		yield* this.wait(2.2);
 	}
+	/**
+	 * A visitor in the dark: it works on till the fox growls; a look down at it, then round the way it stares, and it
+	 * watches the dark; once the fox has come back to its side (or a while after its bark), its lamps turned up and
+	 * held on what is out there (`lamp`; `Sim.visitor` `lampOn`) till it is gone; and a pat for the fox once it has
+	 * shaken it off.
+	 */
+	private *visitorPart(): Run {
+		const sim = this.sim;
+		const sc = sim.scene;
+		const v = sim.visitor;
+		const on = () => this.playing('visitor');
+		const roused = () => sc.phase === 'growl' || sc.phase === 'bark' || sc.phase === 'back' || sc.phase === 'by';
+		while (on() && !roused() && sim.visitorHere) {
+			this.keepBusy();
+			yield;
+		}
+		if (!on() || !sim.visitorHere) return;
+		this.rest();
+		yield* this.playBeats('notice', 0.9, [[0.25, 'robot_notice']]);
+		if (!on()) return;
+		const at = sim.visitorLook();
+		this.look(at, 2);
+		if (sim.visitorHere) yield* this.turnTo(headingOf(at[0] - this.mover.x, at[2] - this.mover.z));
+		const since = sim.time;
+		while (on() && sim.visitorHere && sc.phase !== 'by' && sim.time - since < 7) {
+			this.look(sim.visitorLook(), 0.3);
+			yield;
+		}
+		if (!on()) return;
+		if (sim.visitorHere) {
+			v.lampOn = true;
+			sim.beat(this, 'robot_lamp', VISITOR.lampUp);
+			this.hold('lamp');
+			yield* this.until(() => !on() || !sim.visitorHere, 14);
+			this.rest();
+		}
+		if (!on()) return;
+		// It watches the dark a moment more, then the fox.
+		const fm = sim.fox.mover;
+		yield* this.wait(0.6);
+		this.look([fm.x, 0.4, fm.z], 3);
+		if (!(yield* this.until(() => !on() || sc.phase === 'calm', 10)) || !on()) return;
+		if (Math.hypot(fm.x - this.mover.x, fm.z - this.mover.z) > VISITOR_REACH) return;
+		const right = handSide('pat', headingOf(fm.x - this.mover.x, fm.z - this.mover.z), 0.75) ?? this.foxRight();
+		yield* this.turnFor(fm.x, fm.z, right, 0.75);
+		this.leadFox = right;
+		sc.phase = 'pat';
+		yield* this.playBeats('pat', ROBOT_ACTS.pat.dur, [[0.95, 'visitor_pat'], [1.6, 'visitor_pat']]);
+		sc.phase = 'done';
+	}
 	/** The tuft alight: a start, the kettle, the fire put out; then a look at the fox, and a forgiving pat. */
 	private *dousePart(): Run {
 		const sim = this.sim;
@@ -1663,6 +1875,7 @@ export class Robot extends Walker {
 		});
 		this.pose = this.makePose(dt);
 		this.carryKettle(dt);
+		this.placeCrumb();
 	}
 	/**
 	 * The kettle, held: it hangs from the hand by its grip, turned with the robot as it walks (its spout ahead; eased
@@ -1747,9 +1960,13 @@ export class Robot extends Walker {
 		}
 		hp += -0.05 * moving + 0.03 * (liftL + liftR);
 		// Standing: a slow breath, the weight easing from foot to foot.
-		const idle = 1 - moving;
-		lean += 0.012 * Math.sin(t * 1.9) * idle;
-		hr += 0.02 * Math.sin(t * 0.7 + 1) * idle;
+		// (In a quiet spell, `stillK`, slower and smaller.)
+		this.stillK = ease(this.stillK, sim.robotSpell && t < sim.robotSpell.end ? 1 : 0, dt, 0.9);
+		this.calmLag += dt * 0.6 * this.stillK;
+		const calmT = t - this.calmLag;
+		const idle = (1 - moving) * (1 - 0.6 * this.stillK);
+		lean += 0.012 * Math.sin(calmT * 1.9) * idle;
+		hr += 0.02 * Math.sin(calmT * 0.7 + 1) * idle;
 		if (this.down) {
 			hp = -0.42 + 0.03 * Math.sin(t * 1.1);
 			hr = 0.08;
@@ -1983,6 +2200,16 @@ export class Robot extends Walker {
 				hop = 0.04 * bump(at, 0.15, 0.08);
 				lean -= 0.1 * st;
 				eyes = 1.25;
+				lookFree = 0;
+				break;
+			}
+			case 'lamp': {
+				// Its head round to the eyes in the dark and held on them, leant a little toward them, both hands low by
+				// its sides; its lamps turned up full (the eyes out there catch them: `Sim.visitor` `lamp`).
+				const k = smooth(0, 0.5, at);
+				if (sim.visitorHere) lookAt(sim.visitorLook(), k);
+				lean += 0.05 * k;
+				eyes = 1 + 0.35 * smooth(0, VISITOR.lampUp, at);
 				lookFree = 0;
 				break;
 			}
@@ -2324,6 +2551,24 @@ export class Robot extends Walker {
 				lookFree = 0;
 				break;
 			}
+			case 'still': {
+				// A quiet spell (`spellPart`): the hands at rest, the head a little down.
+				const k = span(at, 0, this.actDur, SPELL.settle);
+				hp -= 0.08 * k;
+				break;
+			}
+			case 'crumb': {
+				// A crumb held out on its palm for a bird: the hand out before it, slowly, and still; the head turned to it
+				// and tipped; down as slowly at the end.
+				const k = smooth(0, CRUMB.out, at) * (1 - smooth(this.actDur - CRUMB.lower, this.actDur, at));
+				const h = CRUMB.hand;
+				lead(reach(h[0], h[1], h[2], CRUMB.pole), k);
+				show(k);
+				lookAt(xform(body, [h[0], h[1] + 0.3, ls * h[2]]), 0.85 * k);
+				hr += CRUMB.tilt * ls * k;
+				lookFree = 1 - k;
+				break;
+			}
 			case 'peek': {
 				// Woken in the night: the head lifts, the eyes come up half way, a small wave, and down again.
 				const k = span(at, 0, this.actDur, 0.4);
@@ -2400,7 +2645,7 @@ export class Robot extends Walker {
 			ground: this.footing.update(this.stepper.feet, dt) as [number, number],
 			feet: this.stepper.feet,
 			sway: this.sway,
-			bob: this.bob + sp.hop.to(hop, dt) + 0.004 * Math.sin(t * 1.9) * idle,
+			bob: this.bob + sp.hop.to(hop, dt) + 0.004 * Math.sin(calmT * 1.9) * idle,
 			squat: sp.squat.to(squat + 0.25 * flash * (this.down ? 0 : 1), dt),
 			lean: sp.lean.to(lean, dt),
 			roll: this.roll,
@@ -3528,6 +3773,10 @@ export class Fox extends Walker {
 	get calm() {
 		return this.sim.story.phase === 'none' || this.sim.story.foxDone;
 	}
+	/** After a bird (`birdPart`): the robot's quiet spells keep off while it is. */
+	get stalking(): boolean {
+		return this.sim.birdHold > this.sim.time;
+	}
 
 	/** Sits and looks about for `sec` seconds: at the robot, at what flies, at the pointer; a yawn, an ear turned. */
 	*idleSit(sec: number, posture: Posture = 'sit'): Run {
@@ -4322,7 +4571,9 @@ export class Fox extends Walker {
 		else if (name === 'comfort') yield* this.lowPart();
 		else if (name === 'greet') yield* this.greetPart();
 		else if (name === 'sleep') yield* this.sleepPart();
+		else if (name === 'visitor') yield* this.visitorPart();
 		else yield* this.firePart();
+		this.hackled = false;
 		this.inScene = null;
 	}
 	private on(name: SceneName): boolean {
@@ -4417,6 +4668,66 @@ export class Fox extends Walker {
 		yield* this.play('happy', 1.5);
 	}
 	/** Of a morning: runs to the robot, all of its back end wagging; patted; a bounce. */
+	/** Its hackles are up (`visitorPart`): the fur along its back raised, the tail bushed. */
+	private hackled = false;
+	/** How far they are up, eased (rig.ts `FoxPose.hackles`): up fast, down slowly (`HACKLES`). */
+	private hackles0 = 0;
+	/**
+	 * A visitor's eyes in the dark (`Sim.visitor`): it sees them, stands, turns to them stiff and staring, hackles up,
+	 * tail low and bushed; growls, low; when they come nearer, one sharp bark, and it backs off to the robot (as foxes
+	 * do from a coyote) and stares on from there till they are gone; then a shake, and to the robot for a pat.
+	 */
+	private *visitorPart(): Run {
+		const sim = this.sim;
+		const sc = sim.scene;
+		const v = sim.visitor;
+		const on = () => this.on('visitor');
+		const here = () => on() && sim.visitorHere;
+		sc.phase = 'eyes';
+		this.look(sim.visitorLook(), VISITOR.notice + 0.5);
+		yield* this.wait(VISITOR.notice);
+		if (!here()) return;
+		if (this.posture !== 'stand') yield* this.settle('stand');
+		const at = sim.visitorLook();
+		yield* this.turnTo(headingOf(at[0] - this.mover.x, at[2] - this.mover.z));
+		if (!here()) return;
+		sc.phase = 'hackles';
+		this.hackled = true;
+		this.voice('hackles', HACKLES.rise);
+		this.hold('hackles');
+		yield* this.wait(VISITOR.growl);
+		if (!here()) return;
+		sc.phase = 'growl';
+		yield* this.play('growl', GROWL.dur);
+		this.hold('hackles');
+		// Nearer: a bark, and back to the robot.
+		yield* this.until(() => !here() || v.near > VISITOR.barkAt, 8);
+		if (here()) {
+			sc.phase = 'bark';
+			yield* this.play('bark', BARK.dur);
+			sc.phase = 'back';
+			const n = sim.sceneSpot('shelter', this);
+			if (n) yield* this.goTo(n.x, n.z, n.face, 0.9);
+			if (on()) sc.phase = 'by';
+			this.hold('hackles');
+			yield* this.until(() => !here(), 12);
+		}
+		if (!on()) return;
+		// Gone: a long look after them, the fur going down; a shake.
+		yield* this.wait(0.9);
+		this.hackled = false;
+		this.rest();
+		yield* this.wait(0.5);
+		yield* this.play('shake', 1.0);
+		// And to the robot for a pat, if it is not in reach already (by it, from the shelter).
+		const rm = sim.robot.mover;
+		const n = on() && Math.hypot(rm.x - this.mover.x, rm.z - this.mover.z) > VISITOR_REACH - 0.1 ? sim.sceneSpot('near', this) : null;
+		if (n && !(yield* this.goTo(n.x, n.z, n.face, 0.62))) return;
+		if (!on()) return;
+		sc.phase = 'calm';
+		yield* this.until(() => !on() || sc.phase === 'done', 6);
+		yield* this.play('content', 1.5);
+	}
 	private *greetPart(): Run {
 		const sim = this.sim;
 		const sc = sim.scene;
@@ -4944,6 +5255,38 @@ export class Fox extends Walker {
 				lookFree = 0;
 				break;
 			}
+			case 'hackles':
+			case 'growl':
+			case 'bark': {
+				// At the eyes in the dark (`visitorPart`): stood stiff, a little crouched, the head level and thrust at them,
+				// ears pricked forward, the tail held low and still, bushed. A growl: the head lower, the lips drawn back a
+				// little, ears half back, the jaw working with it. A bark: the head jerked up and forward, the mouth snapped
+				// open and shut.
+				const k = smooth(0, 0.25, at);
+				if (sim.visitorHere) toward(sim.visitorLook(), k);
+				neck = lerp(neck, 0.55, k);
+				hunker = 0.14 * k;
+				earBack = 0;
+				earTurn = [0, 0];
+				tu = [-0.62, 0.02, 0.06];
+				wag = 0;
+				if (a === 'growl') {
+					const g = span(at, 0, this.actDur, GROWL.ease);
+					hp -= 0.14 * g;
+					neck = lerp(neck, 0.4, g);
+					earBack = 0.35 * g;
+					jaw = (0.05 + 0.025 * Math.sin(at * 31) * Math.sin(at * 7)) * g;
+					hunker += 0.08 * g;
+				} else if (a === 'bark') {
+					const b = bump(at, BARK.at, BARK.open);
+					hp += 0.22 * b;
+					neck = lerp(neck, 0.8, b);
+					jaw = 0.32 * b;
+					hunker = Math.max(0, hunker - 0.1 * b);
+				}
+				lookFree = 0;
+				break;
+			}
 			case 'alert': {
 				neck = 1;
 				earTurn = [0, 0];
@@ -5228,6 +5571,7 @@ export class Fox extends Walker {
 			tailUp[i] = sp.tu[i].to(tu[i] + (standing ? 0.14 * moving * Math.sin(2 * ph - 0.6 - i * 1.1) - 0.2 * hard : 0) + (i === 2 ? 0.25 * tw : 0), dt);
 			prevLag = lag;
 		}
+		this.hackles0 += clamp((this.hackled ? 1 : 0) - this.hackles0, -dt / HACKLES.fall, dt / HACKLES.rise);
 		// ---- the lids: shut asleep; half down against rain; a little down, soft, sitting by the robot ----
 		if (this.asleep) shut = 1;
 		shut = Math.max(shut, 0.5 * clamp(sim.wx.rain * 2.5), 0.45 * hard);
@@ -5262,8 +5606,9 @@ export class Fox extends Walker {
 			earR: [ears[1], ears[3]],
 			tailYaw,
 			tailUp,
-			fluff: sp.fluff.to(fluff, dt),
+			fluff: sp.fluff.to(fluff + (HACKLES.fluff - 1) * this.hackles0, dt),
 			breath,
+			hackles: this.hackles0,
 		};
 		pose.breath += 0.075 * heave;
 		if (aim) this.aim = aim;
@@ -5343,19 +5688,37 @@ export function rehearsal(text: string): Rehearsed[] {
 		return { act, dur: Number(dur), spot: where, face: face === undefined ? undefined : Number(face), at: at === undefined ? undefined : Number(at) };
 	});
 }
-const SCENE_NAMES: readonly SceneName[] = ['pet', 'comfort', 'greet', 'sleep', 'tailFire'];
+const SCENE_NAMES: readonly SceneName[] = ['pet', 'comfort', 'greet', 'sleep', 'tailFire', 'visitor'];
+/**
+ * Where the night visitor's eyes may first glint (`Sim.visitor`): in the long grass under the wood just past the
+ * meadow's far edge (world.ts `WALK`), between the trunks, up the picture's left where the night is darkest.
+ */
+const VISITOR_SPOTS: readonly P2[] = [[-10.6, -4.9], [-9.7, -6.1], [-10.9, -3.6]];
+/**
+ * A coyote's eyes: their height over the ground with its head up, about level with its back (shoulder height 0.58 to
+ * 0.66 m); how far the head comes down for a sniff; how far apart they are, middle to middle (a coyote's are about
+ * 6 cm: a little more, so that at the page's art pixel they are two points, not one).
+ */
+const VISITOR_EYE_Y = 0.52;
+const VISITOR_DIP = 0.2;
+const VISITOR_EYES = 0.085;
+/** How near the fox must be (metres, centre to centre) for the robot's pat after the visitor: its hand's reach. */
+const VISITOR_REACH = 1.15;
 /**
  * Scenes asked for at seconds, written as text (`Sim.asked`): `name@second`, `,` between. `pet@130,tailFire@300`
  * starts the pet scene at the first moment from second 130 that one may start (nothing else acted, no story, no
  * storm), and the tail fire from 300. `bird@second` sends the fox after a perched bird then (`Fox.birdPart`, not a
  * scene of the two: the robot goes on as it was). (scripts/hero-timeline.ts and hero-shot.ts `--scene`.)
  */
-export function askedScenes(text: string): { name: SceneName | 'bird'; at: number }[] {
+/** What `--scene` may ask for: a scene, the fox after a bird, or one of the robot's quiet spells. */
+export type AskedName = SceneName | 'bird' | 'still' | 'palm';
+export function askedScenes(text: string): { name: AskedName; at: number }[] {
 	return text.split(',').filter((t) => t.trim()).map((t) => {
 		const [, name, at] = /^\s*([A-Za-z]+)@([0-9.]+)\s*$/.exec(t) ?? [];
 		if (!name) throw new Error(`--scene: "${t}" is not name@second`);
-		if (name !== 'bird' && !SCENE_NAMES.includes(name as SceneName)) throw new Error(`--scene: no scene is named ${name}: ${SCENE_NAMES.join(', ')}, bird`);
-		return { name: name as SceneName | 'bird', at: Number(at) };
+		const others = ['bird', 'still', 'palm'];
+		if (!others.includes(name) && !SCENE_NAMES.includes(name as SceneName)) throw new Error(`--scene: no scene is named ${name}: ${[...SCENE_NAMES, ...others].join(', ')}`);
+		return { name: name as AskedName, at: Number(at) };
 	});
 }
 export const SPOTS = {
@@ -5407,7 +5770,7 @@ export class Sim {
 	night = 0;
 	/**
 	 * What the walkers have asked of the birds, oldest first (birds.ts `BirdMove`: a flush away from the fox, a hop or
-	 * a flutter off a perch): birds.ts plays each from its second. Push one with `moveBird`; keep the last minute's.
+	 * a flutter off a perch): birds.ts plays each from its second. Push one with `moveBird`; keep the last `MOVES_S`'s.
 	 */
 	birdMoves: BirdMove[] = [];
 	robot: Robot;
@@ -5432,8 +5795,23 @@ export class Sim {
 	screen = { lines: 0, at: -1e9, typed: 1 };
 	/** The weather now; whether it rains (it must fairly start and fairly stop); 0..1 eased; the wind this moment. */
 	wx: Weather = CLEAR;
-	/** Faults put in on purpose, for the nav check to find: the tail ignores solids; routes and facings are a circle's; the robot's arms are not kept out of its own body (and its stretch is the old one, hands straight up). */
-	plant = { tail: false, narrow: false, self: false };
+	/**
+	 * Faults put in on purpose, for the nav check to find: the tail ignores solids; routes and facings are a circle's;
+	 * the robot's arms are not kept out of its own body (and its stretch is the old one, hands straight up); the
+	 * bodies as drawn (`hull`) put out (scripts/hero-collide-check.ts).
+	 */
+	plant = { tail: false, narrow: false, self: false, hull: false };
+	/**
+	 * Both bodies as drawn (hull.ts), with the world's solids: where a part of either is, what it touches, where a
+	 * crumb may perch on it. Each is posed in it as soon as it has moved in a step (the robot first, then the fox).
+	 * `fault('hull')` leaves it unposed.
+	 */
+	get hull(): Hull {
+		this.hull3 ??= new Hull().setWorld(this.bodySolids);
+		return this.hull3;
+	}
+	private hull3: Hull | null = null;
+	private hullBones: M4[] = [];
 	/** The solids as bodies meet them (body.ts). */
 	get bodySolids(): Solid[] {
 		this.body3 ??= bodySolids(this.solids);
@@ -5560,10 +5938,25 @@ export class Sim {
 	};
 	/** The tail fire: where it caught, when, and when it was put out (the scorch fades a minute after; story.ts draws it). */
 	blaze = { x: 0, z: 0, lit: -1e9, out: -1e9 };
+	/**
+	 * The night visitor (scene `visitor`): a coyote at the meadow's edge, of which only its eyes are ever seen, by the
+	 * light they throw back (`visitorEyes`, story.ts). Where it first stood (`from`) and where it comes to (`to`, `near`
+	 * of the way there, 0..1), its head's height (`y`, less `dip` with the head lowered), which way it looks (`face`), when
+	 * its eyes first glinted (`on`) and when it turned away (`off`); `lamp`, how far the robot's lamps are on it (`lampOn`, the
+	 * robot's part has turned them on it), and
+	 * `shine`, how much light its eyes throw back now (both eased: they come up gradually, never in a step); its next
+	 * blink, and how far its lids are shut. `on` -1e9: none.
+	 */
+	visitor = { on: -1e9, off: -1e9, from: [0, 0] as P2, to: [0, 0] as P2, near: 0, y: 0, dip: 0, face: 0, lamp: 0, lampOn: false, shine: 0, blinkAt: 0, shut: 0, sway: 0 };
+	/** The visitor's own stream: whether it comes, where from, its blinks (the scenes' dice stay as they were without it). */
+	private visitR: Rng;
+	/** The draws for the robot's quiet spells (`Robot.spellWanted`) and the fox's stalks (`Fox.stalkWanted`): theirs alone, so asking for them leaves every other chance in the Sim as it was. */
+	readonly spellR: Rng;
+	readonly stalkR: Rng;
 	/** A hand of the robot's on the fox (0 left, 1 right), and the fox's parts it rests on: kept out of each other's way-giving. */
 	touch: { hand: 0 | 1; on: readonly string[] } | null = null;
 	/** Scenes asked for at a second (scripts' `--scene name@second`): started then, whatever the dice say. */
-	asked: { name: SceneName | 'bird'; at: number }[] = [];
+	asked: { name: AskedName; at: number }[] = [];
 	/** The day (counted from the first dawn) of the last day scene and which it was, of the last night scene, and of the morning after a night asleep together. */
 	sceneDay = { day: -1, last: null as SceneName | null, night: -1, slept: -1 };
 	private r: Rng;
@@ -5577,6 +5970,9 @@ export class Sim {
 	) {
 		this.r = rng(seed * 7919 + 13);
 		this.lightR = rng(seed * 15485863 + 31);
+		this.visitR = rng(seed * 32452843 + 47);
+		this.spellR = rng(seed * 49979687 + 53);
+		this.stalkR = rng(seed * 67867967 + 59);
 		this.robot = new Robot(this, SPOTS.terminal);
 		this.fox = new Fox(this, SPOTS.beside);
 		this.robot.r = rng(seed * 104729 + 11);
@@ -5610,7 +6006,7 @@ export class Sim {
 	 * For the nav check: puts a fault in (the tail ignores solids; routes and facings are a circle's, shortest way; or
 	 * the robot's arms are not kept out of its own body, and its stretch goes up over its head).
 	 */
-	fault(which: 'tail' | 'narrow' | 'self') {
+	fault(which: 'tail' | 'narrow' | 'self' | 'hull') {
 		this.plant[which] = true;
 		if (which === 'narrow') {
 			this.robot.grid.comfort = 0;
@@ -5637,9 +6033,9 @@ export class Sim {
 		this.emit({ kind: 'scene', beat: b, scene: name, who: w === this.fox ? 'fox' : 'robot', x: w.mover.x, z: w.mover.z, time: this.time, dur, strength });
 	}
 	/** How long each scene may run at most before it is called off (sleep: through the night and the lie-in after). */
-	private static readonly SCENE_MAX: Record<SceneName, number> = { pet: 34, comfort: 40, greet: 20, sleep: 40, tailFire: 44 };
+	private static readonly SCENE_MAX: Record<SceneName, number> = { pet: 34, comfort: 40, greet: 20, sleep: 40, tailFire: 44, visitor: 28 };
 	/** How long before the two set out for the fire story each must be begun (about how long each takes; for pet, up to its look back, which their setting out may cut short). */
-	private static readonly SCENE_ROOM: Record<SceneName, number> = { pet: 17, comfort: 31, greet: 11, sleep: 0, tailFire: 46 };
+	private static readonly SCENE_ROOM: Record<SceneName, number> = { pet: 17, comfort: 31, greet: 11, sleep: 0, tailFire: 46, visitor: 0 };
 	/**
 	 * Picks the scenes (twice a second). Each night, once their parts in the fire story are done: in the rain the fox
 	 * lies low and the robot comes to shelter it; once in a long visit, on a dry night by the fire, the tail fire; else
@@ -5663,13 +6059,16 @@ export class Sim {
 		// (At night the story's fire burns on after its two parts are done: they may settle down then.)
 		const free = st.phase === 'none' || (this.isNight && st.phase === 'run' && st.robotDone && st.foxDone);
 		if (this.rehearsing || !free || this.storm || this.birdHold > this.time) return;
-		const asked = this.asked.find((a) => this.time >= a.at);
+		const asked = this.asked.find((a) => this.time >= a.at && (a.name !== 'visitor' || this.visitorMay));
 		if (asked) {
 			this.asked = this.asked.filter((a) => a !== asked);
 			if (asked.name === 'bird') this.birdAsked = this.time;
+			else if (asked.name === 'still' || asked.name === 'palm') this.spellAsked = { kind: asked.name, at: this.time };
 			else this.startScene(asked.name);
 			return;
 		}
+		// (The robot in a quiet spell: nothing starts till it is over.)
+		if (this.robotSpell) return;
 		// The fox and a bird out of reach (`Fox.birdWanted`): whatever it was at, it leaves for this.
 		if (!this.isNight) {
 			const bird = f.birdWanted();
@@ -5677,6 +6076,14 @@ export class Sim {
 				f.interrupt(f.birdPart(bird));
 				return;
 			}
+			// The robot's quiet spells (`Robot.spellWanted`): held still, or a crumb held out for a bird.
+			const spell = r.spellWanted();
+			if (spell) {
+				r.interrupt(r.spellPart(spell));
+				return;
+			}
+			// (One asked for and not yet begun: no scene takes the time it waits for.)
+			if (this.spellAsked) return;
 		}
 		const day = Math.floor((this.time - DAWN) / DAY);
 		const dry = !this.raining && this.wx.rain < 0.05;
@@ -5686,6 +6093,8 @@ export class Sim {
 			this.sceneDay.night = day;
 			if (this.raining && this.wx.rain < 0.8) this.startScene('comfort');
 			else if (dry && this.wx.pool < 0.15 && this.time > 150 && sc.played.tailFire === undefined && this.r() < 0.3) this.startScene('tailFire');
+			// (Now and then, on a dry night, a visitor at the meadow's edge: never two nights running.)
+			else if (dry && this.time > 150 && this.time - (sc.played.visitor ?? -1e9) > 2 * DAY && this.visitR() < 0.25) this.startScene('visitor');
 			// (Most dry nights; on the others each sleeps where it likes, and the morning may bring a greeting.)
 			else if (dry && this.r() < 0.7) this.startScene('sleep');
 			return;
@@ -5733,6 +6142,7 @@ export class Sim {
 		// (The last one played, night ones too: the same is never played twice running, and a night between is a scene.)
 		this.sceneDay.last = name;
 		sc.poked = [-1e9, -1e9];
+		if (name === 'visitor') this.visitorCome();
 		this.robot.interrupt(this.robot.scenePart(name));
 		this.fox.interrupt(this.fox.scenePart(name));
 		this.robot.inScene = name;
@@ -5746,11 +6156,129 @@ export class Sim {
 		this.fox.inScene = null;
 		// A fire nobody put out goes out by itself (it never spreads past its spot).
 		if (this.blaze.lit > this.blaze.out) this.blaze.out = this.time;
+		// Nor does a visitor stay on once its scene is over: it turns away.
+		if (this.visitor.on > this.visitor.off) this.visitorGo();
 		sc.last = sc.name;
 		sc.name = null;
 		sc.phase = '';
 		sc.ended = this.time;
 		this.touch = null;
+	}
+	/** A visitor may come now: the night, before the small hours, both of them up. */
+	get visitorMay(): boolean {
+		return this.isNight && this.d < 54 && !this.robot.down && !this.fox.asleep;
+	}
+	/**
+	 * Its eyes glint at one of `VISITOR_SPOTS` (just outside the meadow the two walk, in the long grass under the wood),
+	 * looking at the fox; it will come `VISITOR.closer` metres toward it.
+	 */
+	private visitorCome() {
+		const v = this.visitor;
+		const [x, z] = VISITOR_SPOTS[Math.floor(this.visitR() * VISITOR_SPOTS.length)];
+		const f = this.fox.mover;
+		const d = Math.hypot(f.x - x, f.z - z) || 1;
+		v.from = [x, z];
+		v.to = [x + ((f.x - x) / d) * VISITOR.closer, z + ((f.z - z) / d) * VISITOR.closer];
+		v.near = 0;
+		v.dip = 0;
+		v.y = heightAt(x, z) + VISITOR_EYE_Y;
+		v.face = headingOf(f.x - x, f.z - z);
+		v.on = this.time;
+		v.off = -1e9;
+		v.lamp = 0;
+		v.lampOn = false;
+		v.shine = 0;
+		v.shut = 0;
+		v.blinkAt = this.time + VISITOR.rise + this.visitR() * VISITOR.blinkMore;
+		this.emit({ kind: 'visitor', what: 'on', x, z, y: v.y, time: this.time, strength: 1 });
+	}
+	/** It turns away into the dark: its eyes go as its head comes round. */
+	private visitorGo() {
+		const v = this.visitor;
+		v.off = this.time;
+		const [x, z] = this.visitorAt();
+		this.emit({ kind: 'visitor', what: 'off', x, z, y: v.y, time: this.time, strength: 1 });
+	}
+	/** Whether the visitor is there still (its eyes may be shut a moment). */
+	get visitorHere(): boolean {
+		return this.visitor.on > this.visitor.off;
+	}
+	/** The middle of its eyes, where a look at it goes. */
+	visitorLook(): V3 {
+		const [x, z] = this.visitorAt();
+		return [x, this.visitor.y - VISITOR_DIP * this.visitor.dip, z];
+	}
+	/** Where it stands now (its head, over the ground). */
+	visitorAt(): P2 {
+		const v = this.visitor;
+		return [lerp(v.from[0], v.to[0], v.near), lerp(v.from[1], v.to[1], v.near)];
+	}
+	/**
+	 * The visitor, a step: it comes nearer at its time, its head dipped once on the way (a sniff of the ground); it
+	 * keeps its eyes on the fox, swaying a little as it stands; it blinks now and then. Its eyes throw back the fire's
+	 * light, dim, and the robot's lamps once they are on it (`lamp`, up over `VISITOR.lampUp` once `lampOn`);
+	 * `VISITOR.stare` seconds in the full of them and it turns away (and after `VISITOR.most` whatever happens). `shine`
+	 * follows at a bounded rate, so the eyes come up and go gradually: no flash.
+	 */
+	private stepVisitor() {
+		const v = this.visitor;
+		if (v.on < 0) return;
+		const t = this.time;
+		const since = t - v.on;
+		const gone = v.off >= v.on;
+		if (gone && t - v.off > VISITOR.turnAway + 1) {
+			v.on = -1e9;
+			v.shine = 0;
+			return;
+		}
+		const u = clamp((since - VISITOR.approach) / VISITOR.approachDur);
+		v.near = u * u * (3 - 2 * u);
+		v.dip = Math.sin(Math.PI * clamp((u - 0.25) / 0.5)) ** 2;
+		v.sway = 0.04 * Math.sin(t * 0.7) + 0.02 * Math.sin(t * 1.9 + 1);
+		const [x, z] = this.visitorAt();
+		const f = this.fox.mover;
+		// Its look: on the fox, turned slowly; going, round away from the light.
+		const want = gone ? headingOf(x - f.x, z - f.z) + 0.6 : headingOf(f.x - x, f.z - z) + 0.12 * Math.sin(t * 0.45);
+		v.face = easeAngle(v.face, want, DT, gone ? VISITOR.turnAway / 3 : 0.8);
+		v.lamp = clamp(v.lamp + (v.lampOn && !gone ? DT : -DT) / VISITOR.lampUp);
+		if (v.lamp < 1) this.visitorLit = t;
+		if (!gone && (t - this.visitorLit > VISITOR.stare || since > VISITOR.most)) this.visitorGo();
+		// Blinks: a quick shut and open (a little slower than a fox's), now and then twice; one as it turns to go.
+		if (t > v.blinkAt + 0.24) v.blinkAt = t + (this.visitR() < 0.2 ? 0.1 : VISITOR.blinkEvery + this.visitR() * VISITOR.blinkMore);
+		v.shut = t >= v.blinkAt ? Math.sin((Math.PI * (t - v.blinkAt)) / 0.24) : 0;
+		// How much light comes back: the fire's (low), the lamps' (all of it), never more than a step's worth at once.
+		const want2 = gone ? 0 : (this.fireLit ? 0.45 : 0.3) * smooth(0, VISITOR.rise, since) + 0.55 * v.lamp;
+		v.shine += clamp(want2 - v.shine, -DT / 0.6, DT / 0.5);
+	}
+	/** When the lamps last came up full on the visitor (`stepVisitor`). */
+	private visitorLit = 0;
+	/**
+	 * The visitor's eyes as they are seen: each eye's place and how much light it throws back (0..1: `shine`, less as
+	 * its lids shut, as the head turns that eye from the light, and with the head down), and how much of the light is
+	 * the lamps' (the rest the fire's: what colour comes back, story.ts). Null with no visitor, or once it is gone.
+	 */
+	visitorEyes(): { eyes: [V3, V3]; glow: [number, number]; lamp: number } | null {
+		const v = this.visitor;
+		if (v.on < 0) return null;
+		const [x0, z0] = this.visitorAt();
+		const fwd: V3 = [Math.cos(v.face), 0, -Math.sin(v.face)];
+		const right: V3 = [Math.sin(v.face), 0, Math.cos(v.face)];
+		const x = x0 + right[0] * v.sway;
+		const z = z0 + right[2] * v.sway;
+		const y = v.y - VISITOR_DIP * v.dip + 0.012 * Math.sin(this.time * 1.3);
+		// (The light comes from the clearing: the robot, the fire and the eye all lie that way.)
+		const rm = this.robot.mover;
+		const lx = rm.x - x;
+		const lz = rm.z - z;
+		const ll = Math.hypot(lx, lz) || 1;
+		const eyes: [V3, V3] = [-1, 1].map((sd) => [x + (right[0] * sd * VISITOR_EYES) / 2 + fwd[0] * 0.01, y, z + (right[2] * sd * VISITOR_EYES) / 2 + fwd[2] * 0.01] as V3) as [V3, V3];
+		const glow = [-1, 1].map((sd) => {
+			// Each eye looks a little out to its own side; it throws the light back while it faces it.
+			const a = v.face - sd * 0.3;
+			const c = (Math.cos(a) * lx - Math.sin(a) * lz) / ll;
+			return v.shine * (1 - v.shut) * smooth(0.15, 0.75, c) * (1 - 0.45 * v.dip);
+		}) as [number, number];
+		return { eyes, glow, lamp: v.lamp };
 	}
 	/** The tail fire's flames now, 0 to 1: caught, growing over a few seconds; smothered quickly once put out. */
 	get blazeSize(): number {
@@ -5763,7 +6291,8 @@ export class Sim {
 	 * A place for a part of a scene (null where there is none): beside the robot, a fox's length off and turned to it
 	 * (`near`: for asking, greeting, sleeping at its feet); beside the fox, for the robot to settle by (`comfort`); a
 	 * step from the fire (`douse`); or, for the fox, a dry open place a way off from the robot and from everything
-	 * that could catch, for the tail fire (`fire`). Seen from the camera where there is a choice.
+	 * that could catch, for the tail fire (`fire`); or, for the fox, by the robot's side or behind it from a visitor's
+	 * eyes and facing them, nearest where it is (`shelter`). Seen from the camera where there is a choice.
 	 */
 	/**
 	 * Where the robot settles for the night: near where it stands (the night is short, and a long walk would spend
@@ -5806,7 +6335,7 @@ export class Sim {
 		}
 		return best;
 	}
-	sceneSpot(kind: 'near' | 'curl' | 'low' | 'comfort' | 'douse' | 'fire', w: Walker): Spot | null {
+	sceneSpot(kind: 'near' | 'curl' | 'low' | 'comfort' | 'douse' | 'fire' | 'shelter', w: Walker): Spot | null {
 		const r = this.robot.mover;
 		const fm = this.fox.mover;
 		const me = w.mover;
@@ -5836,6 +6365,19 @@ export class Sim {
 					const z = r.z - Math.sin(a) * d;
 					const face = headingOf(r.x - x, r.z - z);
 					tryAt(x, z, face, 0.35 * (Math.cos(a) * Math.SQRT1_2 - Math.sin(a) * Math.SQRT1_2) - 0.2 * Math.hypot(x - me.x, z - me.z) - 2 * (d - 0.76) - 0.3 * Math.abs(k / 10));
+				}
+			}
+		} else if (kind === 'shelter') {
+			// Round the robot about a fox's length off (in reach of its hand after), not out before it toward the eyes; turned to them.
+			const e = this.visitorLook();
+			const el = Math.hypot(e[0] - r.x, e[2] - r.z) || 1;
+			for (let k = 0; k < 24; k++) {
+				const a = (k / 24) * Math.PI * 2;
+				for (const d of [0.85, 0.95, 1.05]) {
+					const x = r.x + Math.cos(a) * d;
+					const z = r.z - Math.sin(a) * d;
+					const ahead = ((x - r.x) * (e[0] - r.x) + (z - r.z) * (e[2] - r.z)) / (el * d);
+					tryAt(x, z, headingOf(e[0] - x, e[2] - z), -0.8 * Math.max(0, ahead) - 0.45 * Math.hypot(x - me.x, z - me.z) - 0.5 * (d - 0.85));
 				}
 			}
 		} else if (kind === 'low') {
@@ -6040,7 +6582,7 @@ export class Sim {
 	}
 	/** Asks a bird to move now (birds.ts plays it; a bird in the air ignores it): `flush` from `from`, `hop` or `flutter` (to `to`). */
 	moveBird(bird: number, kind: BirdMove['kind'], o: { from?: V3; to?: V3 } = {}) {
-		this.birdMoves = this.birdMoves.filter((m) => m.at > this.time - 60);
+		this.birdMoves = this.birdMoves.filter((m) => m.at > this.time - MOVES_S);
 		this.birdMoves.push({ bird, at: this.time, kind, ...o });
 	}
 	/** Where bird `i`'s head is now (birds.ts `birdEye`, with what the walkers asked of it): what the fox looks up at. */
@@ -6063,6 +6605,27 @@ export class Sim {
 	}
 	/** A bird vignette asked for at a second (`askedScenes` `bird@second`): the fox goes after a bird at home at the first moment it may, whatever the dice say. */
 	birdAsked = Infinity;
+	/** The robot's quiet spell under way (`Robot.spellPart`), or null. */
+	robotSpell: RobotSpell | null = null;
+	/** A quiet spell asked for (`askedScenes` `still@second`, `palm@second`): begun at the first moment it may. */
+	spellAsked: { kind: 'still' | 'palm'; at: number } | null = null;
+	/**
+	 * Whether the robot holds still at second `t` (now, or later in the spell under way): from when it has settled to
+	 * when it starts to move again, as planned when the spell began; cut short (`to` now) if it is called off. For the
+	 * birds: one may come near it then.
+	 */
+	robotStill(t = this.time): { from: number; to: number } | null {
+		const s = this.robotSpell;
+		return s && t >= s.from && t < s.to ? { from: s.from, to: s.to } : null;
+	}
+	/**
+	 * Whether its palm is out and still at second `t` with a crumb on it (`CRUMB`), as `robotStill`, and where a bird
+	 * would stand on it: `perch`, the top of the hand as drawn (hull.ts `Hull.perch`) this step (null till it is out).
+	 */
+	palmOut(t = this.time): { from: number; to: number; perch: { at: V3; up: V3 } | null } | null {
+		const s = this.robotSpell;
+		return s && s.kind === 'palm' && t >= s.from && t < s.to ? { from: s.from, to: s.to, perch: s.perch } : null;
+	}
 	/** Until when the robot keeps still for the fox at a bird (`Fox.birdPart`, `Robot.watchBird`) and no scene starts. */
 	birdHold = -1;
 	/** When a bird was last stirred by the fox (`stirBird`): the robot's head comes round to it. */
@@ -6295,11 +6858,20 @@ export class Sim {
 		if (ms > 0.02) o.heading += Math.atan2(Math.sin(Math.atan2(o.vz, o.vx) - o.heading), Math.cos(Math.atan2(o.vz, o.vx) - o.heading)) * Math.min(1, DT * 12 * Math.min(1, ms / 0.3));
 		this.lid = Math.max(0, this.lid - DT * 4);
 		this.kick = Math.max(0, this.kick - DT * 6);
+		this.stepVisitor();
 		this.stepBirds();
 		// ---- the scenes ----
 		this.direct();
 		// ---- the two of them: the robot first, the fox gives way ----
 		this.robot.update(DT);
+		if (!this.plant.hull) {
+			robotBones(this.robot.pose, this.hullBones);
+			this.hull.pose(this.hullBones, [WHO_HULL.robot]);
+		}
 		this.fox.update(DT);
+		if (!this.plant.hull) {
+			foxBones(this.fox.pose, this.hullBones);
+			this.hull.pose(this.hullBones, [WHO_HULL.fox]);
+		}
 	}
 }
