@@ -136,7 +136,7 @@ blaze-spawn	27
 blaze-sqlite	1
 blaze-ssh	1
 blaze-state	72
-blaze-std	497
+blaze-std	496
 blaze-surface	12
 blaze-swiss	1
 blaze-sys	70

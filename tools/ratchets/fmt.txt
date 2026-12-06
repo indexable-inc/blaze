@@ -45,7 +45,7 @@ blaze-cc	0	0	39	0	0
 blaze-cert	7	0	114	15	23
 blaze-check	6	15	29	56	85
 blaze-cir	14	0	50	2065	95
-blaze-cli	274	3	789	3179	1224
+blaze-cli	274	3	789	3178	1224
 blaze-cli-spec	1	0	17	14	9
 blaze-code	8	0	30	47	31
 blaze-code-db	1	0	147	17	4
@@ -130,7 +130,7 @@ blaze-paths	1	1	0	0	8
 blaze-pbr	0	0	14	0	0
 blaze-pg	16	2	33	82	57
 blaze-pins	0	0	3	1	0
-blaze-pqc	10	25	30	13	115
+blaze-pqc	10	25	28	13	115
 blaze-preview	0	0	13	14	1
 blaze-proc-macro	49	6	171	1245	201
 blaze-producers	1	0	4	13	4
@@ -184,7 +184,7 @@ blaze-toolchain	10	0	27	30	35
 blaze-trace	5	5	28	17	47
 blaze-tts	0	0	29	0	0
 blaze-ty	47	2	212	152	167
-blaze-typeck	22	8	426	176	113
+blaze-typeck	22	8	425	176	113
 blaze-ui	0	0	50	30	22
 blaze-unit-graph	5	0	41	26	21
 blaze-units	0	0	9	0	1

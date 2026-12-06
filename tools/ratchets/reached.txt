@@ -23,7 +23,7 @@ crates/blaze-body-eval	0	crates/blaze-body,crates/blaze-build,crates/blaze-const
 crates/blaze-body-flow	0	crates/blaze-algebra,crates/blaze-body,crates/blaze-body-lower,crates/blaze-flow,crates/blaze-flow-lower,crates/blaze-math,crates/blaze-own
 crates/blaze-body-lower	0	crates/blaze-body,crates/blaze-flow-lower,crates/blaze-hlir,crates/blaze-own,crates/blaze-typeck
 crates/blaze-borrow	0	crates/blaze-flow,crates/blaze-own,crates/blaze-query,crates/blaze-typeck
-crates/blaze-build	0	crates/blaze-code,crates/blaze-emit,crates/blaze-flow-lower,crates/blaze-format-core,crates/blaze-ids,crates/blaze-launch-rt,crates/blaze-lir,crates/blaze-own,crates/blaze-state,crates/blaze-typeck
+crates/blaze-build	0	crates/blaze-body,crates/blaze-code,crates/blaze-emit,crates/blaze-flow-lower,crates/blaze-format-core,crates/blaze-ids,crates/blaze-launch-rt,crates/blaze-lir,crates/blaze-own,crates/blaze-state,crates/blaze-typeck
 crates/blaze-build-script	0	crates/blaze-expand,crates/blaze-git-fetch,crates/blaze-hex,crates/blaze-ids,crates/blaze-json,crates/blaze-own,crates/blaze-pins,crates/blaze-spawn,crates/blaze-surface,crates/blaze-unit-graph
 crates/blaze-bytes	0	crates/blaze-mem
 crates/blaze-bzip2	0	crates/blaze-own,crates/blaze-text

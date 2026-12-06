@@ -3305,6 +3305,7 @@ mod tests {
             &slice_contract,
             IndexRefinementArg::LenRefined(slice_idx),
         )
+        .ok()
         .expect("symbolic slice index must discharge");
         assert_eq!(slice_w.origin, RefinementOrigin::TraitAssocRefinement);
         assert_eq!(slice_w.proven_len, slice_len);
@@ -3328,9 +3329,10 @@ mod tests {
             &arr_contract,
             IndexRefinementArg::IntPat(&pat_0_15),
         )
+        .ok()
         .expect("0..=15 must discharge against [u32; 16]");
         assert_eq!(arr_w.proven_len, arr_len);
-        assert_eq!(
+        assert!(
             check_trait_index_bounds(
                 &mut env,
                 ExprId(302),
@@ -3338,8 +3340,7 @@ mod tests {
                 PatId(62),
                 &arr_contract,
                 IndexRefinementArg::IntPat(&pat_0_16),
-            ),
-            Err(IndexBoundError::StaticUpperOutOfBounds { max_value: 16, known_min_len: 16 })
+            ) == Err(IndexBoundError::StaticUpperOutOfBounds { max_value: 16, known_min_len: 16 })
         );
 
         // 3. `Vec<u32>` with `min_len == 8`: `0..=7` discharges; `0..=8` and `-1..=3` rejected.
@@ -3364,9 +3365,10 @@ mod tests {
             &vec_contract,
             IndexRefinementArg::IntPat(&pat_0_7),
         )
+        .ok()
         .expect("0..=7 must discharge against Vec with min_len 8");
         assert_eq!(vec_w.proven_len, vec_len);
-        assert_eq!(
+        assert!(
             check_trait_index_bounds(
                 &mut env,
                 ExprId(304),
@@ -3374,10 +3376,9 @@ mod tests {
                 PatId(64),
                 &vec_contract,
                 IndexRefinementArg::IntPat(&pat_0_8),
-            ),
-            Err(IndexBoundError::StaticUpperOutOfBounds { max_value: 8, known_min_len: 8 })
+            ) == Err(IndexBoundError::StaticUpperOutOfBounds { max_value: 8, known_min_len: 8 })
         );
-        assert_eq!(
+        assert!(
             check_trait_index_bounds(
                 &mut env,
                 ExprId(305),
@@ -3385,8 +3386,7 @@ mod tests {
                 PatId(65),
                 &vec_contract,
                 IndexRefinementArg::IntPat(&pat_neg),
-            ),
-            Err(IndexBoundError::NegativeIndex { min_value: -1 })
+            ) == Err(IndexBoundError::NegativeIndex { min_value: -1 })
         );
 
         // 4. `Soa<C>` columns via `check_soa_column_trait_bounds` (`discharge_soa_column` + `discharge_soa_column_int_pat`).
@@ -3413,6 +3413,7 @@ mod tests {
             "pos",
             IndexRefinementArg::LenRefined(soa_sym_idx),
         )
+        .ok()
         .expect("Soa pos symbolic index must discharge");
         assert_eq!(pos_w.proven_len, soa_len);
         let vel_w = check_soa_column_trait_bounds(
@@ -3426,11 +3427,12 @@ mod tests {
             "vel",
             IndexRefinementArg::IntPat(&pat_0_3),
         )
+        .ok()
         .expect("Soa vel 0..=3 must discharge against min_len 4");
         assert_eq!(vel_w.proven_len, soa_len);
 
         // Foreign SymLen & OOB IntPatTy against Soa column MUST be rejected.
-        assert_eq!(
+        assert!(
             check_soa_column_trait_bounds(
                 &mut env,
                 ExprId(308),
@@ -3441,10 +3443,9 @@ mod tests {
                 &soa_layout,
                 "pos",
                 IndexRefinementArg::LenRefined(slice_idx),
-            ),
-            Err(IndexBoundError::SymbolicLenMismatch { idx_len: slice_len, receiver_len: soa_len })
+            ) == Err(IndexBoundError::SymbolicLenMismatch { idx_len: slice_len, receiver_len: soa_len })
         );
-        assert_eq!(
+        assert!(
             check_soa_column_trait_bounds(
                 &mut env,
                 ExprId(309),
@@ -3455,8 +3456,7 @@ mod tests {
                 &soa_layout,
                 "vel",
                 IndexRefinementArg::IntPat(&pat_0_7),
-            ),
-            Err(IndexBoundError::StaticUpperOutOfBounds { max_value: 7, known_min_len: 4 })
+            ) == Err(IndexBoundError::StaticUpperOutOfBounds { max_value: 7, known_min_len: 4 })
         );
 
         // Exactly 5 discharged proofs recorded in BOTH `witnesses()` and `assume_hints()`.

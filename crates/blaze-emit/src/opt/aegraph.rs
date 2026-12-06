@@ -64,7 +64,6 @@ impl AegraphOpts {
 
 /// Telemetry emitted by [`aegraph_optimize`] (Rule 23 causal proof counters).
 #[derive(Clone, Copy, PartialEq, Eq, Default)]
-#[cfg_attr(test, derive(Debug))]
 pub struct AegraphStats {
     pub insts_before: u32,
     pub insts_after: u32,
@@ -6000,8 +5999,10 @@ mod tests {
         // Causal proof: dead trap block, branch, and redundant zero checks are all eliminated.
         assert!(
             out.stats.branches_folded >= 1,
-            "expected redundant zero-check branch folded: {:?}",
-            out.stats
+            "expected redundant zero-check branch folded: branches_folded={}, insts={}->{}",
+            out.stats.branches_folded,
+            out.stats.insts_before,
+            out.stats.insts_after,
         );
         assert!(
             !(0..ov.len()).any(|i| ov.op(i) == Op::Trap),

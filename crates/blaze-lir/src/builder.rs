@@ -158,11 +158,6 @@ pub trait DefaultSink<A: Allocator + Clone>: Sink<A> {
     fn new_state(alloc: A) -> Self::State;
 }
 
-impl<A: Allocator + Clone, T: LirSink<A>> Sink<A> for T {
-    const MAKES: Makes = T::MAKES;
-    type State = T;
-}
-
 /// The sink marker that builds the full columnar [`Func<A>`] via [`FuncSink<A>`].
 #[derive(Clone, Copy, Debug)]
 pub struct Full;
@@ -415,6 +410,16 @@ impl<A: Allocator + Clone> LirSink<A> for RequestsSink<A> {
             Vec::new_in(alloc),
         )))
     }
+}
+
+impl<A: Allocator + Clone> Sink<A> for FuncSink<A> {
+    const MAKES: Makes = Makes::Code;
+    type State = Self;
+}
+
+impl<A: Allocator + Clone> Sink<A> for RequestsSink<A> {
+    const MAKES: Makes = Makes::Requests;
+    type State = Self;
 }
 
 impl<A: Allocator + Clone> Sink<A> for Full {
@@ -693,7 +698,7 @@ impl<A: Allocator + Clone, S: DefaultSink<A>> Builder<A, S> {
     }
 }
 
-impl<A: Allocator + Clone, S: LirSink<A>> Builder<A, S> {
+impl<A: Allocator + Clone, S: LirSink<A> + Sink<A, State = S>> Builder<A, S> {
     /// A builder backed by an explicit stateful [`LirSink`] (`S` inferred directly from `sink`).
     pub fn with_sink(ptr_bits: u32, alloc: A, sink: S) -> Builder<A, S> {
         Builder::from_state(ptr_bits, alloc, sink)
@@ -2150,6 +2155,11 @@ mod ptr_width_tests {
             slots: u32,
             ops: u32,
             tys: Vec<Ty>,
+        }
+
+        impl<A: core::alloc::Allocator + Clone> super::Sink<A> for CountingSink {
+            const MAKES: Makes = Makes::Code;
+            type State = Self;
         }
 
         impl<A: core::alloc::Allocator + Clone> LirSink<A> for CountingSink {

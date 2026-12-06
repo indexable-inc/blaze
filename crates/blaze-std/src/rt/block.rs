@@ -233,24 +233,24 @@ pub(crate) fn read() -> Result<&'static Block, String> {
     // alloc: once per process, one pointer and length per argument.
     let mut args = Vec::new();
     let mut env = Vec::new();
-    let mut bad_arg: Option<(usize, Option<&'static CStr>)> = None;
+    let mut bad_arg: Option<(usize, Option<(&'static CStr, usize)>)> = None;
 
     #[cfg(not(windows))]
     {
         let (argc, argv, envp) = raw()?;
-        let count = usize::try_from(argc).unwrap_or(0);
-        args.reserve(count);
-        for at in 0..count {
+        let mut at = 0usize;
+        for _ in 0..argc {
             // SAFETY: `argv` holds `argc` pointers, each to a NUL-terminated string on the initial
             // stack, alive until exit (the module's doc).
             let arg: &'static CStr = unsafe { CStr::from_ptr(*argv.add(at)) };
             match arg.to_str() {
                 Ok(text) => args.push(text),
-                Err(_) => {
-                    bad_arg = Some((at, Some(arg)));
+                Err(err) => {
+                    bad_arg = Some((at, Some((arg, err.valid_up_to()))));
                     break;
                 }
             }
+            at += 1;
         }
         if bad_arg.is_none() && !envp.is_null() {
             let mut at = 0;
@@ -336,7 +336,12 @@ pub(crate) fn read() -> Result<&'static Block, String> {
                     let mut valid = true;
                     for decoded in core::char::decode_utf16(entry.iter().copied()) {
                         match decoded {
-                            Ok('\0') | Err(_) => {
+                            Ok('\0') => {
+                                valid = false;
+                                break;
+                            }
+                            Err(err) => {
+                                let _unpaired: u16 = err.unpaired_surrogate();
                                 valid = false;
                                 break;
                             }
@@ -383,13 +388,13 @@ pub(crate) fn read() -> Result<&'static Block, String> {
     }
 
     if let Some((at, bad)) = bad_arg {
-        let shown = match bad {
-            Some(arg) => arg,
-            None => c"unpaired UTF-16 surrogate",
+        let (shown, offset) = match bad {
+            Some((arg, valid_up_to)) => (arg, valid_up_to),
+            None => (c"unpaired UTF-16 surrogate", 0),
         };
         // alloc: an error's message.
         return Err(format!(
-            "bstd::entry: argument {at} of the command line is not UTF-8 ({}): `Args` holds text",
+            "bstd::entry: argument {at} of the command line is not UTF-8 at byte {offset} ({}): `Args` holds text",
             shown.to_string_lossy()
         ));
     }
@@ -419,54 +424,95 @@ mod tests {
 
     #[test]
     fn windows_cmd_line_and_env_block_parsers() {
-        fn parse_args(cmd: &str) -> alloc::vec::Vec<alloc::string::String> {
-            let units: alloc::vec::Vec<u16> = cmd.encode_utf16().collect();
-            let mut out = alloc::vec::Vec::new();
-            let mut cur = alloc::vec::Vec::new();
-            super::parse_windows_cmd_line(&units, |ev, _| {
+        fn assert_args(cmd: &str, expected: &[&str]) {
+            let mut units = [0u16; 256];
+            let mut n_units = 0usize;
+            for u in cmd.encode_utf16() {
+                units[n_units] = u;
+                n_units += 1;
+            }
+            let mut cur = [0u16; 128];
+            let mut cur_len = 0usize;
+            let mut bytes = [0u8; 256];
+            let mut byte_len = 0usize;
+            let mut spans = [(0usize, 0usize); 16];
+            let mut n_args = 0usize;
+            super::parse_windows_cmd_line(&units[..n_units], |ev, _| {
                 match ev {
-                    Some(u) => cur.push(u),
+                    Some(u) => {
+                        cur[cur_len] = u;
+                        cur_len += 1;
+                    }
                     None => {
-                        out.push(alloc::string::String::from_utf16(&cur).expect("utf16"));
-                        cur.clear();
+                        let start = byte_len;
+                        let mut utf8 = [0u8; 4];
+                        for ch in core::char::decode_utf16(cur[..cur_len].iter().copied()) {
+                            let encoded = ch.expect("utf16").encode_utf8(&mut utf8).as_bytes();
+                            bytes[byte_len..byte_len + encoded.len()].copy_from_slice(encoded);
+                            byte_len += encoded.len();
+                        }
+                        spans[n_args] = (start, byte_len);
+                        n_args += 1;
+                        cur_len = 0;
                     }
                 }
                 Ok(())
             })
             .expect("valid cmd");
-            out
+            assert_eq!(n_args, expected.len());
+            for (i, want) in expected.iter().enumerate() {
+                let (s, e) = spans[i];
+                assert_eq!(core::str::from_utf8(&bytes[s..e]).expect("utf8"), *want);
+            }
         }
 
-        assert_eq!(
-            parse_args(r#""C:\Program Files\blaze\blaze.exe" check --dir "C:\a b\" --msg "hi ""win""" plain"#),
-            alloc::vec![
+        assert_args(
+            r#""C:\Program Files\blaze\blaze.exe" check --dir "C:\a b\" --msg "hi ""win""" plain"#,
+            &[
                 r"C:\Program Files\blaze\blaze.exe",
                 "check",
                 "--dir",
                 r#"C:\a b" --msg hi"#,
                 r#"win""#,
                 "plain",
-            ]
+            ],
         );
-        assert_eq!(
-            parse_args(r#""C:\blaze\bin\blaze.exe" check --offline --dir "C:\Users\runneradmin\hello\\""#),
-            alloc::vec![
+        assert_args(
+            r#""C:\blaze\bin\blaze.exe" check --offline --dir "C:\Users\runneradmin\hello\\""#,
+            &[
                 r"C:\blaze\bin\blaze.exe",
                 "check",
                 "--offline",
                 "--dir",
                 r"C:\Users\runneradmin\hello\",
-            ]
+            ],
         );
 
-        let mut env_units: alloc::vec::Vec<u16> = "=C:=C:\\work\0Path=C:\\Windows\0USERPROFILE=C:\\Users\\me\0\0"
-            .encode_utf16()
-            .collect();
-        env_units.push(0);
-        let mut entries = alloc::vec::Vec::new();
-        super::parse_windows_env_block(&env_units, |e| {
-            entries.push(alloc::string::String::from_utf16(e).expect("utf16"));
+        let mut env_units = [0u16; 128];
+        let mut n_env = 0usize;
+        for u in "=C:=C:\\work\0Path=C:\\Windows\0USERPROFILE=C:\\Users\\me\0\0".encode_utf16() {
+            env_units[n_env] = u;
+            n_env += 1;
+        }
+        env_units[n_env] = 0;
+        n_env += 1;
+        let mut bytes = [0u8; 128];
+        let mut byte_len = 0usize;
+        let mut spans = [(0usize, 0usize); 8];
+        let mut n_entries = 0usize;
+        super::parse_windows_env_block(&env_units[..n_env], |e| {
+            let start = byte_len;
+            let mut utf8 = [0u8; 4];
+            for ch in core::char::decode_utf16(e.iter().copied()) {
+                let encoded = ch.expect("utf16").encode_utf8(&mut utf8).as_bytes();
+                bytes[byte_len..byte_len + encoded.len()].copy_from_slice(encoded);
+                byte_len += encoded.len();
+            }
+            spans[n_entries] = (start, byte_len);
+            n_entries += 1;
         });
-        assert_eq!(entries, alloc::vec!["Path=C:\\Windows", "USERPROFILE=C:\\Users\\me"]);
+        assert_eq!(n_entries, 2);
+        assert_eq!(core::str::from_utf8(&bytes[spans[0].0..spans[0].1]).expect("utf8"), "Path=C:\\Windows");
+        assert_eq!(core::str::from_utf8(&bytes[spans[1].0..spans[1].1]).expect("utf8"), "USERPROFILE=C:\\Users\\me");
     }
 }

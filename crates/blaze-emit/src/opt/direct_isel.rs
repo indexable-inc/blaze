@@ -22,7 +22,7 @@ use core::fmt;
 use blaze_code::record::{Held, Space, TrapKind};
 use blaze_lir::{
     Block, BlockKind, BuildError, Flags, FloatCond, IntCond, LirSink, LirTables, LirTablesView,
-    Op, Ty, Value,
+    Op, Sink, Ty, Value,
     builder::Makes,
     func::{Conv, DataId, ParamKind, RefId, RefKind, SigId, SlotId, SlotKind, SlotRec},
 };
@@ -1201,6 +1201,11 @@ impl<'a> DirectFastIselSink<'a> {
         self.cur_block_open = true;
         self.mfunc.begin_block(mblk);
     }
+}
+
+impl<'a, A: Allocator + Clone> Sink<A> for DirectFastIselSink<'a> {
+    const MAKES: Makes = Makes::Code;
+    type State = Self;
 }
 
 impl<'a, A: Allocator + Clone> LirSink<A> for DirectFastIselSink<'a> {
@@ -2621,6 +2626,10 @@ mod tests {
                 Outside::Func(0) => Some(Named::C("helper_add")),
                 _ => None,
             }
+        }
+
+        fn routines(&self) -> blaze_tier::RoutinePlaces {
+            blaze_tier::RoutinePlaces::NONE
         }
     }
 
