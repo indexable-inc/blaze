@@ -158,6 +158,11 @@ fn a_tar_bz2_makes_the_same_tree_as_the_same_tar_gzipped() {
     flipped[mid] ^= 0x20;
     let got = record(&flipped, &named_pin("dist.tar.bz2", &flipped, TreePin::Blake3(tree)));
     assert!(matches!(got, Err(NativeError::Bzip2(_))), "{:?}", got.map(|r| r.len()));
+    // Control: a valid multi-block bzip2 stream whose tar has an escaping entry still surfaces
+    // the unpack error after verifying the in-progress bzip2 block's CRC.
+    let escaping = tar_bz2(&[(TOP, None), ("elsewhere/evil.h", Some(b"x")), (&lib, Some(&big))]);
+    let got = record(&escaping, &named_pin("dist.tar.bz2", &escaping, TreePin::Pending));
+    assert!(matches!(got, Err(NativeError::Unpack(UnpackError::Outside { .. }))), "{:?}", got.map(|r| r.len()));
 }
 
 #[test]
