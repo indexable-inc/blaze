@@ -59,7 +59,7 @@ blaze-cunit	41
 blaze-data	55
 blaze-deflate	228
 blaze-diag-parse	33
-blaze-drive	154
+blaze-drive	92
 blaze-dust	1
 blaze-ed25519	59
 blaze-effects	56

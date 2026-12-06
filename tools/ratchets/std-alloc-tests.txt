@@ -54,7 +54,7 @@ blaze-cunit	2	0	0	0	0	0	0	0	0	0
 blaze-data	7	0	0	3	0	0	2	0	0	0
 blaze-deflate	10	0	0	3	0	0	0	0	0	0
 blaze-diag-parse	1	0	0	0	0	0	0	0	0	0
-blaze-drive	23	0	0	37	0	0	0	0	0	0
+blaze-drive	22	0	0	37	0	0	0	0	0	0
 blaze-dust	1	0	0	0	0	0	0	0	0	0
 blaze-ed25519	5	3	0	16	0	0	0	0	0	0
 blaze-effects	3	0	0	2	0	0	0	0	0	0

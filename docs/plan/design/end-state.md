@@ -4,7 +4,7 @@ summary: "The end state the audits of 2026-11-20 agree on, as three switches to 
 date: 2026-11-20
 phase: partial
 built: [crates/blaze-borrow, crates/blaze-engine/src/kinds.rs, crates/blaze-answer, crates/blaze-scope/src/cells]
-switches: [crates/blaze-cli/src/engine_check.rs -> crates/blaze-engine/src/kinds.rs, crates/blaze-drive/src/answers.rs -> crates/blaze-answer, crates/blaze-engine/src/pages.rs -> crates/blaze-answer, crates/blaze-scope/src/resolve.rs -> crates/blaze-scope/src/cells]
+switches: [crates/blaze-cli/src/engine_check.rs -> crates/blaze-engine/src/kinds.rs, crates/blaze-engine/src/pages.rs -> crates/blaze-answer, crates/blaze-scope/src/resolve.rs -> crates/blaze-scope/src/cells]
 ---
 # The end state: the switches to complete (D156 to D159)
 

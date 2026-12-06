@@ -114,10 +114,7 @@ crates/blaze-code-db/src/store.rs	WAL_TX_MAGIC	none
 crates/blaze-code-db/src/sync.rs	SIGNED_REF_MAGIC	none
 crates/blaze-code-db/src/sync.rs	SYNC_MSG_MAGIC	not persisted: decentralized sync wire protocol message magic
 crates/blaze-cunit/src/index.rs	INDEX_MAGIC	none
-crates/blaze-drive/src/answers.rs	LAST_MAGIC	none
-crates/blaze-drive/src/answers.rs	PAGE_MAGIC	none
-crates/blaze-drive/src/answers.rs	ROOT_MAGIC	none
-crates/blaze-drive/src/lib.rs	FORMATS	none
+crates/blaze-drive/src/lib.rs	FORMATS	test previous_drive_formats_are_not_listed
 crates/blaze-drive/src/record.rs	MAGIC	none
 crates/blaze-emit/src/opt/bolt.rs	BPG2_MAGIC	none
 crates/blaze-emit/src/opt/bolt.rs	BPG2_VERSION	none
@@ -400,7 +397,7 @@ crates/blaze-body/src/unified.rs	UNIFIED_VERSION	none
 crates/blaze-cli/src/boot_image.rs	MAGIC	none
 crates/blaze-cli/src/boot_image.rs	VERSION	none
 crates/blaze-cli/src/engine_check.rs	RESPLIT_SIDECAR_MAGIC	none
-crates/blaze-engine/src/task_table.rs	TASK_CHUNK_MAGIC	none
+crates/blaze-engine/src/task_table.rs	TASK_CHUNK_MAGIC	test previous_task_chunk_magic_bext_is_rejected
 crates/blaze-export/src/layout.rs	SLOT_TABLE_MAGIC	none
 crates/blaze-export/src/layout.rs	SLOT_TABLE_VERSION	none
 crates/blaze-format-core/src/derive_record.rs	MAGIC	none
