@@ -11800,7 +11800,7 @@ mod tests {
         };
         let WitnessFreePlan::Usage { usage, .. } = analyze_witness_free_plan(
             &sig,
-            Abi::Rust,
+            blaze_build::Abi::Rust,
             true,
             "fn deref(&self) -> &T { &self.lock.data }",
             Some("impl<T: ?Sized> Deref for ReentrantLockGuard<'_, T>"),
