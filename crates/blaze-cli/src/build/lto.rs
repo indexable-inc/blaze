@@ -860,7 +860,7 @@ impl LtoProgressSink for CliLtoProgress<'_> {
 /// workers (`BLZOLT01` SCC probes, zero-copy `BLZLIR02` parallel decode, and `InlineBody`
 /// frontier reloads; Rule 16, Rule 51).
 struct HomeLtoSyncReader {
-    snapshot: blaze_cas::plain::Snapshot<crate::store::plain_place::StoreAlloc>,
+    snapshot: blaze_cas::plain::Snapshot<blaze_own::SharedAlloc<'static>>,
 }
 
 impl ExportLtoSyncReader for HomeLtoSyncReader {
@@ -930,7 +930,7 @@ impl<'c, 'm, 'w, 'o, 'i, 'id, 'p, 'f, 'r, 'g, D: blaze_core::Driver>
         let mut init_fault: Option<LtoCacheFault> = None;
         let par = crate::store::CxPar::with_workers(cx, workers);
         let sync_reader = match lent.map_all_par(&par) {
-            Ok(()) => match lent.snapshot_in(*lent.alloc()) {
+            Ok(()) => match lent.snapshot_in(heap.shared()) {
                 Ok(snapshot) => Some(HomeLtoSyncReader { snapshot }),
                 Err(why) => {
                     let shown = Self::format_display_in(&why, frame, heap);
