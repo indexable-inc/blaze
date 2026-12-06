@@ -944,3 +944,173 @@ pub extern "C" fn main() -> i32 {
         "expected ArrayLoop [Elem; 512] + Gate G4 composite MiniVec<Elem>/MiniVec<MiniVec<Elem>>/LinearWrap<Elem> => 77: {got:?}"
     );
 }
+
+#[test]
+fn auto_drop_with_consumes_methods_partial_open_const_new_and_linear_guard_drop() {
+    let got = run_main(
+        r#"
+#[lang = "drop"]
+trait Drop {
+    fn drop(&mut self);
+}
+#[lang = "drop_in_place"]
+unsafe fn drop_in_place<T: ?Sized>(_to_drop: *mut T) {}
+#[lang = "manually_drop"]
+#[repr(transparent)]
+struct ManuallyDrop<T> {
+    value: T,
+}
+
+#[blaze::linear]
+struct MiniList {
+    a: Buf,
+    b: Buf,
+}
+
+impl MiniList {
+    // Two linear field calls with NO `Ctx` parameter in scope (matches `UnmanagedLists::new()`).
+    const fn new() -> Self {
+        Self { a: Self::mk(1), b: Self::mk(2) }
+    }
+    const fn mk(id: u32) -> Buf {
+        Buf { id }
+    }
+    // `#[blaze::consumes]` method with `(self, cx)` that moves `self.a` and `self.b` into calls.
+    #[blaze::consumes]
+    fn free(self, cx: &Ctx) {
+        self.a.drop_with(cx);
+        self.b.drop_with(cx);
+    }
+    // `#[blaze::consumes]` method modifying `self` in place without moving `self` out
+    // (matches `UnmanagedVecIdx::free_elements_with`).
+    #[blaze::consumes]
+    fn free_in_place(mut self, cx: &Ctx) {
+        self.a.id = 0;
+        self.b.id = 0;
+        cx.drops.set(cx.drops.get() + 10);
+    }
+}
+
+impl<'a> DropWith<&'a Ctx> for MiniList {
+    #[blaze::consumes]
+    fn drop_with(self, cx: &'a Ctx) {
+        // Direct call moving `self` without destructuring first (matches `UnmanagedVecIdx::drop_with`).
+        self.free(cx);
+    }
+}
+
+// Explicit `impl Drop` wrapper over a linear type (matches `LinearGuard<T, F>`):
+// MUST run `Drop::drop` and NEVER be structurally elided!
+struct Guard<'a> {
+    val: ManuallyDrop<Buf>,
+    cx: &'a Ctx,
+}
+impl<'a> Guard<'a> {
+    fn new(#[blaze::consumes] v: Buf, cx: &'a Ctx) -> Self {
+        Self { val: ManuallyDrop { value: v }, cx }
+    }
+}
+impl Drop for Guard<'_> {
+    fn drop(&mut self) {
+        self.cx.drops.set(self.cx.drops.get() + 100);
+    }
+}
+
+// Helper with NO `Ctx` in scope using `?` on `Res<Buf, u32>` (tests `DropKind::Open` +
+// `KnownDiscr` narrowing on the `Err`/`Break` arm).
+fn forward_res(r: Res<Buf, u32>) -> Res<Buf, u32> {
+    let b = r?;
+    Res::Ok(b)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn main() -> i32 {
+    let cx = Ctx::new();
+    let list1 = MiniList::new();
+    list1.free(&cx);
+    let list2 = MiniList::new();
+    list2.free_in_place(&cx);
+    let list3 = MiniList::new();
+    list3.drop_with(&cx);
+    match forward_res(Res::Ok(Buf { id: 5 })) {
+        Res::Ok(b) => b.drop_with(&cx),
+        Res::Err(_) => return 91,
+    }
+    match forward_res(Res::Err(7)) {
+        Res::Ok(b) => {
+            b.drop_with(&cx);
+            return 92;
+        }
+        Res::Err(e) => {
+            if e != 7 {
+                return 93;
+            }
+        }
+    }
+    {
+        let _g = Guard::new(Buf { id: 9 }, &cx);
+    }
+    // Expected `cx.drops`:
+    // - list1.free: +2
+    // - list2.free_in_place: +10
+    // - list3.drop_with: +2
+    // - forward_res(Ok): +1
+    // - Guard::drop: +100
+    // Total = 115
+    cx.drops.get() as i32
+}
+"#,
+    );
+    assert_eq!(
+        got,
+        Ok(115),
+        "expected consumes/const-new/partial-open/Guard::drop E2E => 115: {got:?}"
+    );
+}
+
+#[test]
+fn auto_drop_with_soundness_control_refuses_missing_ctx_on_scope_exit() {
+    // Control 1: normal scope-exit drop of a linear `DropWith` value with NO context in scope MUST fail.
+    let missing_scope = run_main(
+        r#"
+fn leak_without_ctx() {
+    let _b = Buf { id: 1 };
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn main() -> i32 {
+    leak_without_ctx();
+    0
+}
+"#,
+    );
+    assert!(
+        missing_scope.is_err(),
+        "soundness control: dropping Buf with no Ctx in scope MUST be refused, got {missing_scope:?}"
+    );
+}
+
+#[test]
+fn auto_drop_with_soundness_control_refuses_missing_ctx_on_try() {
+    // Control 2: `?` early exit dropping a live `Buf` with NO context in scope MUST fail.
+    let missing_try = run_main(
+        r#"
+fn leak_on_try(r: Res<u32, u32>) -> Res<u32, u32> {
+    let b = Buf { id: 1 };
+    let v = r?;
+    let _ = consume_without_ctx(b);
+    Res::Ok(v)
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn main() -> i32 {
+    match leak_on_try(Res::Err(1)) {
+        Res::Ok(v) => v as i32,
+        Res::Err(_) => 0,
+    }
+}
+"#,
+    );
+    assert!(
+        missing_try.is_err(),
+        "soundness control: dropping live Buf on `?` with no Ctx in scope MUST be refused, got {missing_try:?}"
+    );
+}

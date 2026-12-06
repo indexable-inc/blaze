@@ -1532,6 +1532,15 @@ impl<'h> SuiteCache<'h> {
         {
             return StdPurityGrant::StdFdWrite;
         }
+        if self.names.records.name_of(lib) == Some("register")
+            && self
+                .names
+                .records
+                .home_of(lib)
+                .is_some_and(|m| module_is(m, &["std", "sys", "thread_local", "destructors", "linux_like"]))
+        {
+            return StdPurityGrant::StdLinuxTlsDtor;
+        }
         StdPurityGrant::None
     }
 

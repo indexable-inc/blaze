@@ -1450,19 +1450,32 @@ pub(crate) fn format_purity_detail(detail: PurityDetail<'_>, alloc: Alloc<'stati
 ///   enters `open`/`openat`/`socket`/`pipe` (`Foreign`/`Network`), so a pure test reaches
 ///   `FileDesc::write` only via `Stdout`/`Stderr` (`println!`/`eprintln!`/`dbg!`), writing solely
 ///   to its own captured test pipes.
+/// - [`StdPurityGrant::StdLinuxTlsDtor`] (`std::sys::thread_local::destructors::linux_like::register`
+///   in the pinned toolchain): permits weak extern `__cxa_thread_atexit_impl`. Linux `std` links
+///   `__cxa_thread_atexit_impl` weakly solely to register thread-local destructors with glibc
+///   (falling back to `super::list::register` on older glibc) and never exposes host libc
+///   presence to user code.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum StdPurityGrant {
     None,
     StdEnvEnviron,
     StdFdWrite,
+    StdLinuxTlsDtor,
 }
 
 impl StdPurityGrant {
     fn permits(self, symbol: &str) -> bool {
         match self {
-            StdPurityGrant::None => false,
+            StdPurityGrant::None | StdPurityGrant::StdLinuxTlsDtor => false,
             StdPurityGrant::StdEnvEnviron => matches!(symbol, "_NSGetEnviron" | "environ"),
             StdPurityGrant::StdFdWrite => matches!(symbol, "write" | "writev"),
+        }
+    }
+
+    fn permits_weak(self, symbol: &str) -> bool {
+        match self {
+            StdPurityGrant::StdLinuxTlsDtor => symbol == "__cxa_thread_atexit_impl",
+            StdPurityGrant::None | StdPurityGrant::StdEnvEnviron | StdPurityGrant::StdFdWrite => false,
         }
     }
 }
@@ -1495,17 +1508,15 @@ pub(crate) fn check_record_purity_with_grant<'a>(
         match target.space {
             // Weak extern symbol presence normally depends on the host libc/runtime version, so a
             // test can branch on whether the weak address is null even for allowlisted names.
-            // Exception: `__dso_handle` is unconditionally synthesized non-null by Blaze's own
-            // launcher/linker (`is_synthesized_dso_symbol`), never host-libc-dependent.
-            Space::WeakOutside => {
-                if let Some(name) = view.name(target.symbol) {
-                    if is_synthesized_dso_symbol(name) {
-                        continue;
-                    }
-                    return Err((NotKept::Untraced, PurityDetail::WeakOutside(name)));
-                }
-                return Err((NotKept::Untraced, PurityDetail::UnnamedOutside));
-            }
+            // Exceptions:
+            // - `__dso_handle` is unconditionally synthesized non-null by Blaze's own
+            //   launcher/linker (`is_synthesized_dso_symbol`), never host-libc-dependent.
+            // - Explicitly permitted under a narrow audited `StdPurityGrant` (`grant.permits_weak`).
+            Space::WeakOutside => match view.name(target.symbol) {
+                Some(name) if is_synthesized_dso_symbol(name) || grant.permits_weak(name) => {}
+                Some(name) => return Err((NotKept::Untraced, PurityDetail::WeakOutside(name))),
+                None => return Err((NotKept::Untraced, PurityDetail::UnnamedOutside)),
+            },
             Space::Outside => {
                 let Some(name) = view.name(target.symbol) else {
                     return Err((NotKept::Foreign, PurityDetail::UnnamedOutside));
@@ -4007,6 +4018,39 @@ mod tests {
                 check_record_purity_with_grant(&rec, StdPurityGrant::StdFdWrite),
                 Err((NotKept::Foreign, PurityDetail::Symbol(refused))),
                 "StdFdWrite must never permit `{refused}`"
+            );
+        }
+
+        // 5. `StdPurityGrant::StdLinuxTlsDtor` permits ONLY weak extern `__cxa_thread_atexit_impl`,
+        //    never unrelated weak externs or ungranted strong foreign symbols; other grants still
+        //    reject weak extern `__cxa_thread_atexit_impl`.
+        let weak_tls_dtor = build_weak_record("__cxa_thread_atexit_impl");
+        assert_eq!(
+            check_record_purity_with_grant(&weak_tls_dtor, StdPurityGrant::StdLinuxTlsDtor),
+            Ok(()),
+            "StdLinuxTlsDtor must permit weak extern `__cxa_thread_atexit_impl`"
+        );
+        for other_grant in [StdPurityGrant::None, StdPurityGrant::StdEnvEnviron, StdPurityGrant::StdFdWrite] {
+            assert_eq!(
+                check_record_purity_with_grant(&weak_tls_dtor, other_grant),
+                Err((NotKept::Untraced, PurityDetail::WeakOutside("__cxa_thread_atexit_impl"))),
+                "{other_grant:?} must still reject weak extern `__cxa_thread_atexit_impl`"
+            );
+        }
+        for refused_weak in ["getrandom", "memcpy", "blaze_poll_page", "__blaze_environ_walked"] {
+            let rec = build_weak_record(refused_weak);
+            assert_eq!(
+                check_record_purity_with_grant(&rec, StdPurityGrant::StdLinuxTlsDtor),
+                Err((NotKept::Untraced, PurityDetail::WeakOutside(refused_weak))),
+                "StdLinuxTlsDtor must never permit unrelated weak extern `{refused_weak}`"
+            );
+        }
+        for refused_strong in ["write", "environ", "open", "getenv", "pcre2_compile_8"] {
+            let rec = build_record(refused_strong);
+            assert_eq!(
+                check_record_purity_with_grant(&rec, StdPurityGrant::StdLinuxTlsDtor),
+                Err((NotKept::Foreign, PurityDetail::Symbol(refused_strong))),
+                "StdLinuxTlsDtor must never permit strong foreign symbol `{refused_strong}`"
             );
         }
     }

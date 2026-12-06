@@ -121,6 +121,10 @@ pub struct BodyDropWithPlans<'a> {
     pub fields: AVec<'a, StructuralField>,
     pub arms: AVec<'a, StructuralArm>,
     pub tys: tc::PortableTys<'a>,
+    /// Sorted list of `BlockKind::Cleanup` `StmtKind::Drop` statements whose dropped local is
+    /// definitely uninitialized on every unwind edge reaching that cleanup block (e.g. moved out
+    /// in a `Call`'s arguments before the callee could unwind).
+    pub cleanup_uninit_drops: AVec<'a, bd::Stmt>,
 }
 
 impl<'a> BodyDropWithPlans<'a> {
@@ -131,6 +135,7 @@ impl<'a> BodyDropWithPlans<'a> {
             fields: AVec::new_in(alloc),
             arms: AVec::new_in(alloc),
             tys: tc::PortableTys::new_in(alloc),
+            cleanup_uninit_drops: AVec::new_in(alloc),
         }
     }
 
@@ -143,6 +148,10 @@ impl<'a> BodyDropWithPlans<'a> {
             Ok(idx) => self.plans[idx].1,
             Err(_) => DropWithPlan::Normal,
         }
+    }
+
+    pub fn is_cleanup_uninit(&self, stmt: bd::Stmt) -> bool {
+        self.cleanup_uninit_drops.binary_search_by_key(&stmt.0, |s| s.0).is_ok()
     }
 
     pub fn tree(&self) -> StructuralDropTree<'_> {
@@ -1174,6 +1183,25 @@ fn local_placeholders_in_flow<'a, A: core::alloc::Allocator + Copy>(
                 stack.push(a);
             }
         }
+        // Equate placeholder brands proven equal by mutual `known` outlives bounds (`a: b` and
+        // `b: a`), while keeping distinct/one-way placeholders strictly incompatible.
+        for &(a, b) in flow.known.iter() {
+            if a == cur
+                && let Some(slot) = seen.get_mut(b.index())
+                && !*slot
+                && flow.known.iter().any(|&(x, y)| x == b && y == a)
+            {
+                *slot = true;
+                stack.push(b);
+            } else if b == cur
+                && let Some(slot) = seen.get_mut(a.index())
+                && !*slot
+                && flow.known.iter().any(|&(x, y)| x == b && y == a)
+            {
+                *slot = true;
+                stack.push(a);
+            }
+        }
     }
     out
 }
@@ -1193,6 +1221,217 @@ fn brand_compatible_in_flow<A: core::alloc::Allocator + Copy>(
         return true;
     }
     dp.iter().any(|o| cp.contains(o))
+}
+
+/// Checks whether the token range `lexed[start..end]` (the inside of `#[...]`) is a bare
+/// `blaze::consumes` (or `::blaze::consumes`) attribute path.
+fn attr_tokens_is_blaze_consumes(lexed: &parser::LexedStr<'_>, start: usize, end: usize) -> bool {
+    use parser::SyntaxKind as K;
+    let mut parts: [&str; 4] = [""; 4];
+    let mut count = 0usize;
+    let mut i = start;
+    while i < end {
+        let k = lexed.kind(i);
+        if matches!(k, K::WHITESPACE | K::COMMENT) {
+            i += 1;
+            continue;
+        }
+        if k == K::COLON && i + 1 < end && lexed.kind(i + 1) == K::COLON {
+            i += 2;
+            continue;
+        }
+        if k == K::IDENT && lexed.error(i).is_none() {
+            let Some(slot) = parts.get_mut(count) else {
+                return false;
+            };
+            *slot = lexed.text(i);
+            count += 1;
+            i += 1;
+            continue;
+        }
+        return false;
+    }
+    count == 2 && parts[0] == "blaze" && parts[1] == "consumes"
+}
+
+/// Tokenizes a function item's signature prefix with `parser::LexedStr` (never scanning past the
+/// parameter list's closing `)`) to read `(owner_consumes, consumes_params_mask)` for
+/// `#[blaze::consumes]` on the function itself or on individual parameters (`Arg(idx)`).
+fn fn_consumes_mask(text: &str) -> (bool, u64) {
+    use parser::SyntaxKind as K;
+    if text.is_empty() || !text.contains("consumes") {
+        return (false, 0);
+    }
+    let lexed = parser::LexedStr::new(parser::Edition::Edition2024, text);
+    let len = lexed.len();
+    let mut owner_consumes = false;
+    let mut consumes_params = 0u64;
+    let mut i = 0usize;
+
+    // 1. Scan outer attributes before `fn`.
+    while i < len {
+        let k = lexed.kind(i);
+        if matches!(k, K::WHITESPACE | K::COMMENT) {
+            i += 1;
+            continue;
+        }
+        if k == K::POUND {
+            let mut j = i + 1;
+            while j < len && matches!(lexed.kind(j), K::WHITESPACE | K::COMMENT) {
+                j += 1;
+            }
+            if j < len && lexed.kind(j) == K::L_BRACK {
+                let inner_start = j + 1;
+                let mut depth = 1usize;
+                j += 1;
+                while j < len && depth > 0 {
+                    match lexed.kind(j) {
+                        K::L_BRACK => depth += 1,
+                        K::R_BRACK => depth -= 1,
+                        _ => {}
+                    }
+                    j += 1;
+                }
+                if depth == 0 && attr_tokens_is_blaze_consumes(&lexed, inner_start, j - 1) {
+                    owner_consumes = true;
+                }
+                i = j;
+                continue;
+            }
+        }
+        if k == K::FN_KW {
+            i += 1;
+            break;
+        }
+        i += 1;
+    }
+
+    // 2. Skip fn name and optional generic parameter list `<...>` up to `(`.
+    let mut angle_depth = 0usize;
+    while i < len {
+        match lexed.kind(i) {
+            K::L_ANGLE => angle_depth += 1,
+            K::R_ANGLE => angle_depth = angle_depth.saturating_sub(1),
+            K::L_PAREN if angle_depth == 0 => {
+                i += 1;
+                break;
+            }
+            K::L_CURLY | K::SEMICOLON if angle_depth == 0 => return (owner_consumes, 0),
+            _ => {}
+        }
+        i += 1;
+    }
+
+    // 3. Scan top-level parameter list `(...)` for per-parameter `#[blaze::consumes]`.
+    let mut param_idx = 0usize;
+    let mut paren_depth = 1usize;
+    let mut brack_depth = 0usize;
+    let mut curly_depth = 0usize;
+    let mut param_angle_depth = 0usize;
+    while i < len && paren_depth > 0 {
+        let k = lexed.kind(i);
+        if paren_depth == 1 && brack_depth == 0 && curly_depth == 0 && param_angle_depth == 0 {
+            if k == K::POUND {
+                let mut j = i + 1;
+                while j < len && matches!(lexed.kind(j), K::WHITESPACE | K::COMMENT) {
+                    j += 1;
+                }
+                if j < len && lexed.kind(j) == K::L_BRACK {
+                    let inner_start = j + 1;
+                    let mut depth = 1usize;
+                    j += 1;
+                    while j < len && depth > 0 {
+                        match lexed.kind(j) {
+                            K::L_BRACK => depth += 1,
+                            K::R_BRACK => depth -= 1,
+                            _ => {}
+                        }
+                        j += 1;
+                    }
+                    if depth == 0
+                        && param_idx < 64
+                        && attr_tokens_is_blaze_consumes(&lexed, inner_start, j - 1)
+                    {
+                        consumes_params |= 1u64 << param_idx;
+                    }
+                    i = j;
+                    continue;
+                }
+            } else if k == K::COMMA {
+                param_idx += 1;
+                i += 1;
+                continue;
+            }
+        }
+        match k {
+            K::L_PAREN => paren_depth += 1,
+            K::R_PAREN => paren_depth -= 1,
+            K::L_BRACK => brack_depth += 1,
+            K::R_BRACK => brack_depth = brack_depth.saturating_sub(1),
+            K::L_CURLY => curly_depth += 1,
+            K::R_CURLY => curly_depth = curly_depth.saturating_sub(1),
+            K::L_ANGLE => param_angle_depth += 1,
+            K::R_ANGLE => param_angle_depth = param_angle_depth.saturating_sub(1),
+            _ => {}
+        }
+        i += 1;
+    }
+
+    (owner_consumes, consumes_params)
+}
+
+/// Forward lattice of provably known active enum discriminant for a local across `Switch` arms
+/// (e.g. `Err` arm of `match res { Ok(v) => v, Err(e) => ... }` or `Break` arm of `?`).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum KnownDiscr {
+    Unreached,
+    Exact(u128),
+    Not(u128),
+    Unknown,
+}
+
+#[inline]
+fn bit_get(words: &[u64], idx: usize) -> bool {
+    words.get(idx / 64).is_some_and(|&w| (w & (1u64 << (idx % 64))) != 0)
+}
+
+#[inline]
+fn bit_set(words: &mut [u64], idx: usize) {
+    if let Some(w) = words.get_mut(idx / 64) {
+        *w |= 1u64 << (idx % 64);
+    }
+}
+
+#[inline]
+fn bit_clear(words: &mut [u64], idx: usize) {
+    if let Some(w) = words.get_mut(idx / 64) {
+        *w &= !(1u64 << (idx % 64));
+    }
+}
+
+impl KnownDiscr {
+    fn meet(self, other: Self) -> Self {
+        match (self, other) {
+            (KnownDiscr::Unreached, x) | (x, KnownDiscr::Unreached) => x,
+            (KnownDiscr::Exact(a), KnownDiscr::Exact(b)) if a == b => KnownDiscr::Exact(a),
+            (KnownDiscr::Not(a), KnownDiscr::Not(b)) if a == b => KnownDiscr::Not(a),
+            (KnownDiscr::Exact(a), KnownDiscr::Not(b))
+            | (KnownDiscr::Not(b), KnownDiscr::Exact(a))
+                if a != b =>
+            {
+                KnownDiscr::Not(b)
+            }
+            _ => KnownDiscr::Unknown,
+        }
+    }
+
+    fn allows(self, discr: u128) -> bool {
+        match self {
+            KnownDiscr::Unreached | KnownDiscr::Unknown => true,
+            KnownDiscr::Exact(want) => discr == want,
+            KnownDiscr::Not(excl) => discr != excl,
+        }
+    }
 }
 
 /// Computes per-`StmtKind::Drop` [`DropWithPlan`]s and the flat structural teardown arena for a
@@ -1219,6 +1458,31 @@ pub fn compute_body_drop_with_plans<'a, P: crate::seam::FrontEnd, A: core::alloc
     local_region_owners: &[(tc::PatId, tc::PatId)],
     alloc: Alloc<'a>,
 ) -> Result<BodyDropWithPlans<'a>, tc::ResolveError> {
+    compute_body_drop_with_plans_inner(
+        program,
+        fn_index,
+        body,
+        tys,
+        proj,
+        body_params,
+        local_region_owners,
+        false,
+        alloc,
+    )
+}
+
+#[expect(clippy::too_many_arguments, reason = "front-end context, body, types, projected flow, explicit region owners, closure flag, and allocator")]
+fn compute_body_drop_with_plans_inner<'a, P: crate::seam::FrontEnd, A: core::alloc::Allocator + Copy>(
+    program: &P,
+    fn_index: usize,
+    body: bd::Verified<'_>,
+    tys: tc::PTys<'_>,
+    proj: &blaze_body_flow::Projected<A>,
+    body_params: &[tc::PatId],
+    local_region_owners: &[(tc::PatId, tc::PatId)],
+    is_closure: bool,
+    alloc: Alloc<'a>,
+) -> Result<BodyDropWithPlans<'a>, tc::ResolveError> {
     let mut out = BodyDropWithPlans::empty_in(alloc);
     let Some((dw_tr, Some(dw_fn))) = program.drop_with_trait() else {
         return Ok(out);
@@ -1239,6 +1503,26 @@ pub fn compute_body_drop_with_plans<'a, P: crate::seam::FrontEnd, A: core::alloc
         return Ok(out);
     }
 
+    // For non-closure function bodies, read `#[blaze::consumes]` on the function or individual
+    // parameters (matching `blaze-flow-lower/src/linear.rs`: consumed by-value parameters are not
+    // linear inside the body and must not auto-elaborate into `DropWith::drop_with`).
+    let (owner_consumes, consumes_params) = if is_closure {
+        (false, 0u64)
+    } else {
+        program.item_text(fn_index).map_or((false, 0u64), fn_consumes_mask)
+    };
+    let is_consumed_param = |loc: bd::Local| -> bool {
+        if is_closure {
+            return false;
+        }
+        match body.local(loc).kind {
+            bd::LocalKind::Arg(idx) => {
+                owner_consumes || (idx < 64 && (consumes_params & (1u64 << idx)) != 0)
+            }
+            _ => false,
+        }
+    };
+
     // Build move-init + active-loan facts on the projected normal flow.
     let Ok(loan_facts) = fl::loans::facts(&proj.flow, *proj.flow.stmts.allocator()) else {
         return Ok(out);
@@ -1250,6 +1534,8 @@ pub fn compute_body_drop_with_plans<'a, P: crate::seam::FrontEnd, A: core::alloc
     let mut live_in: AVec<'a, AVec<'a, u64>> = AVec::with_capacity_in(nb, alloc);
     let mut cleanup_init_in: AVec<'a, AVec<'a, u64>> = AVec::with_capacity_in(nb, alloc);
     let mut cleanup_maybe_init_in: AVec<'a, AVec<'a, u64>> = AVec::with_capacity_in(nb, alloc);
+    let mut cleanup_any_init_in: AVec<'a, AVec<'a, u64>> = AVec::with_capacity_in(nb, alloc);
+    let mut discr_in: AVec<'a, AVec<'a, KnownDiscr>> = AVec::with_capacity_in(nb, alloc);
     for _ in 0..nb {
         let mut r1 = AVec::with_capacity_in(words, alloc);
         r1.resize(words, 0u64);
@@ -1260,27 +1546,49 @@ pub fn compute_body_drop_with_plans<'a, P: crate::seam::FrontEnd, A: core::alloc
         let mut r3 = AVec::with_capacity_in(words, alloc);
         r3.resize(words, 0u64);
         cleanup_maybe_init_in.push(r3);
+        let mut r4 = AVec::with_capacity_in(words, alloc);
+        r4.resize(words, 0u64);
+        cleanup_any_init_in.push(r4);
+        let mut r5 = AVec::with_capacity_in(n_locals, alloc);
+        r5.resize(n_locals, KnownDiscr::Unreached);
+        discr_in.push(r5);
     }
     let mut reached = AVec::with_capacity_in(nb, alloc);
     reached.resize(nb, false);
     let mut cleanup_init_reached = AVec::with_capacity_in(nb, alloc);
     cleanup_init_reached.resize(nb, false);
 
-    if nb > 0 {
-        let arg_end = (body.args() as usize).min(n_locals.saturating_sub(1));
-        for l_idx in 1..=arg_end {
-            live_in[0][l_idx / 64] |= 1u64 << (l_idx % 64);
-        }
-        for l_idx in 0..n_locals {
-            if matches!(body.local(bd::Local(l_idx as u32)).kind, bd::LocalKind::Arg(_)) {
-                live_in[0][l_idx / 64] |= 1u64 << (l_idx % 64);
-            }
-        }
-        reached[0] = true;
+    // Precompute whether each local's type needs any Rust drop (cached once per local).
+    let mut local_needs_drop = AVec::with_capacity_in(n_locals, alloc);
+    for l_idx in 0..n_locals {
+        let l_ty = body.local(bd::Local(blaze_own::blaze_int::Int::saturate::<u32>(l_idx))).ty;
+        local_needs_drop.push(
+            classify_needs_drop_simple(program, fn_index, body, tys, l_ty, alloc, 0)
+                != blaze_body_drops::NeedsDrop::No,
+        );
     }
 
-    // Forward dataflow for `live_in` (all blocks including `Cleanup`) and `cleanup_init_in`
-    // (definitely-initialized locals on entry to each `Cleanup` block).
+    if let (Some(live0), Some(discr0), Some(r0)) =
+        (live_in.first_mut(), discr_in.first_mut(), reached.first_mut())
+    {
+        let arg_end = blaze_own::blaze_int::idx(body.args()).min(n_locals.saturating_sub(1));
+        for l_idx in 1..=arg_end {
+            bit_set(live0.as_mut_slice(), l_idx);
+        }
+        for l_idx in 0..n_locals {
+            if matches!(
+                body.local(bd::Local(blaze_own::blaze_int::Int::saturate::<u32>(l_idx))).kind,
+                bd::LocalKind::Arg(_)
+            ) {
+                bit_set(live0.as_mut_slice(), l_idx);
+            }
+        }
+        discr0.fill(KnownDiscr::Unknown);
+        *r0 = true;
+    }
+
+    // Forward dataflow for `live_in` (all blocks including `Cleanup`), `discr_in` (known enum
+    // discriminants on `Switch` arms), and `cleanup_{init,maybe_init,any_init}_in`.
     let mut work: AVec<'a, usize> = AVec::with_capacity_in(nb, alloc);
     if nb > 0 {
         work.push(0);
@@ -1291,6 +1599,15 @@ pub fn compute_body_drop_with_plans<'a, P: crate::seam::FrontEnd, A: core::alloc
     cur_init.resize(words, 0u64);
     let mut cur_maybe_init = AVec::with_capacity_in(words, alloc);
     cur_maybe_init.resize(words, 0u64);
+    let mut cur_any_init = AVec::with_capacity_in(words, alloc);
+    cur_any_init.resize(words, 0u64);
+    let mut cur_discr: AVec<'a, KnownDiscr> = AVec::with_capacity_in(n_locals, alloc);
+    cur_discr.resize(n_locals, KnownDiscr::Unknown);
+    let mut discr_source: AVec<'a, Option<usize>> = AVec::with_capacity_in(n_locals, alloc);
+    discr_source.resize(n_locals, None);
+    let mut call_moved_whole: AVec<'a, u64> = AVec::with_capacity_in(words, alloc);
+    call_moved_whole.resize(words, 0u64);
+    let mut call_moved_fields: AVec<'a, (usize, u32)> = AVec::new_in(alloc);
 
     let max_steps = nb.saturating_mul(n_locals.saturating_add(4)).saturating_add(32);
     let mut steps = 0usize;
@@ -1299,19 +1616,19 @@ pub fn compute_body_drop_with_plans<'a, P: crate::seam::FrontEnd, A: core::alloc
                           reached: &mut [bool],
                           live_in: &mut [AVec<'a, u64>],
                           work: &mut AVec<'a, usize>| {
-        if sb >= reached.len() {
+        let (Some(r), Some(dst)) = (reached.get_mut(sb), live_in.get_mut(sb)) else {
             return;
-        }
-        if !reached[sb] {
-            reached[sb] = true;
-            live_in[sb].copy_from_slice(src);
+        };
+        if !*r {
+            *r = true;
+            dst.copy_from_slice(src);
             work.push(sb);
         } else {
             let mut changed = false;
-            for w in 0..src.len() {
-                let next = live_in[sb][w] & src[w];
-                if next != live_in[sb][w] {
-                    live_in[sb][w] = next;
+            for (d, &s) in dst.iter_mut().zip(src.iter()) {
+                let next = *d & s;
+                if next != *d {
+                    *d = next;
                     changed = true;
                 }
             }
@@ -1320,32 +1637,73 @@ pub fn compute_body_drop_with_plans<'a, P: crate::seam::FrontEnd, A: core::alloc
             }
         }
     };
+    let propagate_discr = |sb: usize,
+                           src: &[KnownDiscr],
+                           override_one: Option<(usize, KnownDiscr)>,
+                           discr_in: &mut [AVec<'a, KnownDiscr>],
+                           work: &mut AVec<'a, usize>| {
+        let Some(dst) = discr_in.get_mut(sb) else {
+            return;
+        };
+        let mut changed = false;
+        for (l_idx, (d, &v)) in dst.iter_mut().zip(src.iter()).enumerate() {
+            let eff = match override_one {
+                Some((ov_l, ov_v)) if ov_l == l_idx => ov_v,
+                _ => v,
+            };
+            let next = d.meet(eff);
+            if next != *d {
+                *d = next;
+                changed = true;
+            }
+        }
+        if changed {
+            work.push(sb);
+        }
+    };
     let propagate_cleanup_init = |sb: usize,
                                   src_def: &[u64],
                                   src_maybe: &[u64],
+                                  src_any: &[u64],
                                   init_reached: &mut [bool],
                                   init_in: &mut [AVec<'a, u64>],
                                   maybe_in: &mut [AVec<'a, u64>],
+                                  any_in: &mut [AVec<'a, u64>],
                                   work: &mut AVec<'a, usize>| {
-        if sb >= init_reached.len() {
+        let (Some(ir), Some(dst_def), Some(dst_maybe), Some(dst_any)) = (
+            init_reached.get_mut(sb),
+            init_in.get_mut(sb),
+            maybe_in.get_mut(sb),
+            any_in.get_mut(sb),
+        ) else {
             return;
-        }
-        if !init_reached[sb] {
-            init_reached[sb] = true;
-            init_in[sb].copy_from_slice(src_def);
-            maybe_in[sb].copy_from_slice(src_maybe);
+        };
+        if !*ir {
+            *ir = true;
+            dst_def.copy_from_slice(src_def);
+            dst_maybe.copy_from_slice(src_maybe);
+            dst_any.copy_from_slice(src_any);
             work.push(sb);
         } else {
             let mut changed = false;
-            for w in 0..src_def.len() {
-                let next_def = init_in[sb][w] & src_def[w];
-                if next_def != init_in[sb][w] {
-                    init_in[sb][w] = next_def;
+            for (d, &s) in dst_def.iter_mut().zip(src_def.iter()) {
+                let next_def = *d & s;
+                if next_def != *d {
+                    *d = next_def;
                     changed = true;
                 }
-                let next_maybe = maybe_in[sb][w] | src_maybe[w];
-                if next_maybe != maybe_in[sb][w] {
-                    maybe_in[sb][w] = next_maybe;
+            }
+            for (d, &s) in dst_maybe.iter_mut().zip(src_maybe.iter()) {
+                let next_maybe = *d | s;
+                if next_maybe != *d {
+                    *d = next_maybe;
+                    changed = true;
+                }
+            }
+            for (d, &s) in dst_any.iter_mut().zip(src_any.iter()) {
+                let next_any = *d | s;
+                if next_any != *d {
+                    *d = next_any;
                     changed = true;
                 }
             }
@@ -1360,15 +1718,29 @@ pub fn compute_body_drop_with_plans<'a, P: crate::seam::FrontEnd, A: core::alloc
         if steps > max_steps {
             break;
         }
-        let blk_row = body.block(bd::Block(b as u32));
-        cur_live.copy_from_slice(live_in[b].as_slice());
+        let blk_row = body.block(bd::Block(blaze_own::blaze_int::Int::saturate::<u32>(b)));
+        if let Some(li_row) = live_in.get(b) {
+            cur_live.copy_from_slice(li_row.as_slice());
+        }
+        if let Some(di_row) = discr_in.get(b) {
+            cur_discr.copy_from_slice(di_row.as_slice());
+        }
+        discr_source.fill(None);
         let is_cleanup = blk_row.kind == bd::BlockKind::Cleanup;
-        if is_cleanup && cleanup_init_reached[b] {
-            cur_init.copy_from_slice(cleanup_init_in[b].as_slice());
-            cur_maybe_init.copy_from_slice(cleanup_maybe_init_in[b].as_slice());
+        if is_cleanup && cleanup_init_reached.get(b).copied().unwrap_or(false) {
+            if let Some(r) = cleanup_init_in.get(b) {
+                cur_init.copy_from_slice(r.as_slice());
+            }
+            if let Some(r) = cleanup_maybe_init_in.get(b) {
+                cur_maybe_init.copy_from_slice(r.as_slice());
+            }
+            if let Some(r) = cleanup_any_init_in.get(b) {
+                cur_any_init.copy_from_slice(r.as_slice());
+            }
         } else {
             cur_init.fill(0);
             cur_maybe_init.fill(0);
+            cur_any_init.fill(0);
         }
         for s_idx in blk_row.stmts.start..blk_row.stmts.end {
             let stmt = bd::Stmt(s_idx);
@@ -1376,39 +1748,167 @@ pub fn compute_body_drop_with_plans<'a, P: crate::seam::FrontEnd, A: core::alloc
                 bd::StmtKind::StorageLive(l) => {
                     let li = l.index();
                     if li < n_locals {
-                        cur_live[li / 64] |= 1u64 << (li % 64);
+                        bit_set(cur_live.as_mut_slice(), li);
+                        if let Some(slot) = cur_discr.get_mut(li) {
+                            *slot = KnownDiscr::Unknown;
+                        }
+                        if let Some(slot) = discr_source.get_mut(li) {
+                            *slot = None;
+                        }
+                        for ds in discr_source.iter_mut() {
+                            if *ds == Some(li) {
+                                *ds = None;
+                            }
+                        }
                     }
                 }
                 bd::StmtKind::StorageDead(l) => {
                     let li = l.index();
                     if li < n_locals {
-                        cur_live[li / 64] &= !(1u64 << (li % 64));
-                        cur_init[li / 64] &= !(1u64 << (li % 64));
-                        cur_maybe_init[li / 64] &= !(1u64 << (li % 64));
+                        bit_clear(cur_live.as_mut_slice(), li);
+                        bit_clear(cur_init.as_mut_slice(), li);
+                        bit_clear(cur_maybe_init.as_mut_slice(), li);
+                        bit_clear(cur_any_init.as_mut_slice(), li);
+                        if let Some(slot) = cur_discr.get_mut(li) {
+                            *slot = KnownDiscr::Unknown;
+                        }
+                        if let Some(slot) = discr_source.get_mut(li) {
+                            *slot = None;
+                        }
+                        for ds in discr_source.iter_mut() {
+                            if *ds == Some(li) {
+                                *ds = None;
+                            }
+                        }
+                    }
+                }
+                bd::StmtKind::Assign { dest, value } => {
+                    let dl = body.place(dest).local.index();
+                    if dl < n_locals {
+                        if let Some(slot) = cur_discr.get_mut(dl) {
+                            *slot = KnownDiscr::Unknown;
+                        }
+                        if let Some(slot) = discr_source.get_mut(dl) {
+                            *slot = None;
+                        }
+                        for ds in discr_source.iter_mut() {
+                            if *ds == Some(dl) {
+                                *ds = None;
+                            }
+                        }
+                        if body.place(dest).proj.is_none()
+                            && let bd::Value::Discriminant(src) = value
+                            && body.place(src).proj.is_none()
+                        {
+                            let sl = body.place(src).local.index();
+                            if sl < n_locals
+                                && let Some(slot) = discr_source.get_mut(dl)
+                            {
+                                *slot = Some(sl);
+                            }
+                        }
+                    }
+                    if let bd::Value::Borrow {
+                        kind: bd::BorrowKind::Mut | bd::BorrowKind::TwoPhase | bd::BorrowKind::Out,
+                        place,
+                        ..
+                    } = value
+                    {
+                        let bl = body.place(place).local.index();
+                        if bl < n_locals {
+                            if let Some(slot) = cur_discr.get_mut(bl) {
+                                *slot = KnownDiscr::Unknown;
+                            }
+                            for ds in discr_source.iter_mut() {
+                                if *ds == Some(bl) {
+                                    *ds = None;
+                                }
+                            }
+                        }
+                    }
+                }
+                bd::StmtKind::SetDiscriminant { place, .. } | bd::StmtKind::Deinit(place) => {
+                    let pl = body.place(place).local.index();
+                    if pl < n_locals {
+                        if let Some(slot) = cur_discr.get_mut(pl) {
+                            *slot = KnownDiscr::Unknown;
+                        }
+                        for ds in discr_source.iter_mut() {
+                            if *ds == Some(pl) {
+                                *ds = None;
+                            }
+                        }
                     }
                 }
                 bd::StmtKind::Goto(t) => {
                     propagate_live(t.index(), &cur_live, &mut reached, &mut live_in, &mut work);
-                    if is_cleanup && cleanup_init_reached[b] {
+                    propagate_discr(t.index(), &cur_discr, None, &mut discr_in, &mut work);
+                    if is_cleanup && cleanup_init_reached.get(b).copied().unwrap_or(false) {
                         propagate_cleanup_init(
                             t.index(),
                             &cur_init,
                             &cur_maybe_init,
+                            &cur_any_init,
                             &mut cleanup_init_reached,
                             &mut cleanup_init_in,
                             &mut cleanup_maybe_init_in,
+                            &mut cleanup_any_init_in,
                             &mut work,
                         );
                     }
                 }
-                bd::StmtKind::Switch { cases, otherwise, .. } => {
-                    for (_, t) in body.cases(cases) {
+                bd::StmtKind::Switch { on, cases, otherwise } => {
+                    let switched_enum = match on {
+                        bd::Operand::Copy(p) | bd::Operand::Move(p) if body.place(p).proj.is_none() => {
+                            let dl = body.place(p).local.index();
+                            discr_source.get(dl).copied().flatten()
+                        }
+                        _ => None,
+                    };
+                    let mut case_count = 0usize;
+                    let mut sole_val = 0u128;
+                    for (val, t) in body.cases(cases) {
+                        case_count += 1;
+                        sole_val = val;
                         propagate_live(t.index(), &cur_live, &mut reached, &mut live_in, &mut work);
+                        propagate_discr(
+                            t.index(),
+                            &cur_discr,
+                            switched_enum.map(|el| (el, KnownDiscr::Exact(val))),
+                            &mut discr_in,
+                            &mut work,
+                        );
                     }
                     propagate_live(otherwise.index(), &cur_live, &mut reached, &mut live_in, &mut work);
+                    let oth_override = if case_count == 1 {
+                        switched_enum.map(|el| (el, KnownDiscr::Not(sole_val)))
+                    } else {
+                        None
+                    };
+                    propagate_discr(otherwise.index(), &cur_discr, oth_override, &mut discr_in, &mut work);
                 }
-                bd::StmtKind::Call { target, unwind, .. }
-                | bd::StmtKind::InlineAsm { target, unwind, .. } => {
+                bd::StmtKind::Call { args, dest, target, unwind, .. } => {
+                    call_moved_whole.fill(0);
+                    call_moved_fields.clear();
+                    for op in body.ops(args) {
+                        if let bd::Operand::Move(ap) = op {
+                            let row = body.place(ap);
+                            let li = row.local.index();
+                            if li < n_locals {
+                                match (row.parent, row.proj) {
+                                    (_, None) => {
+                                        bit_set(call_moved_whole.as_mut_slice(), li);
+                                    }
+                                    (Some(parent), Some(bd::Proj::Field { index, .. }))
+                                        if body.place(parent).proj.is_none() =>
+                                    {
+                                        call_moved_fields.push((li, index));
+                                    }
+                                    _ => {}
+                                }
+                            }
+                        }
+                    }
                     if let bd::Unwind::Cleanup(cb) = unwind {
                         propagate_live(cb.index(), &cur_live, &mut reached, &mut live_in, &mut work);
                         if !is_cleanup
@@ -1417,16 +1917,85 @@ pub fn compute_body_drop_with_plans<'a, P: crate::seam::FrontEnd, A: core::alloc
                         {
                             cur_init.fill(0);
                             cur_maybe_init.fill(0);
+                            cur_any_init.fill(0);
                             for l_idx in 1..n_locals {
-                                let fl_l = proj.flow_local(bd::Local(l_idx as u32));
-                                if (fl_l.0 as u32) < proj.flow.locals {
+                                if bit_get(call_moved_whole.as_slice(), l_idx) {
+                                    continue;
+                                }
+                                let bd_l = bd::Local(blaze_own::blaze_int::Int::saturate::<u32>(l_idx));
+                                let fl_l = proj.flow_local(bd_l);
+                                if fl_l.0 < proj.flow.locals {
+                                    let fl_p = proj.flow.local_place(fl_l);
+                                    let (init, uninit) = loan_facts.init.place_state_at(&proj.flow, fl_b, fl_s, fl_p);
+                                    let has_moved_field = call_moved_fields.iter().any(|&(li, _)| li == l_idx);
+                                    if init && !uninit && !has_moved_field {
+                                        bit_set(cur_init.as_mut_slice(), l_idx);
+                                    }
+                                    if init {
+                                        bit_set(cur_any_init.as_mut_slice(), l_idx);
+                                        let l_ty = body.local(bd_l).ty;
+                                        if place_has_live_linear_parts_excluding(
+                                            program,
+                                            body,
+                                            tys,
+                                            &proj.flow,
+                                            &loan_facts.init,
+                                            fl_s,
+                                            fl_p,
+                                            l_ty,
+                                            l_idx,
+                                            call_moved_fields.as_slice(),
+                                            0,
+                                        ) {
+                                            bit_set(cur_maybe_init.as_mut_slice(), l_idx);
+                                        }
+                                    }
+                                }
+                            }
+                            propagate_cleanup_init(
+                                cb.index(),
+                                &cur_init,
+                                &cur_maybe_init,
+                                &cur_any_init,
+                                &mut cleanup_init_reached,
+                                &mut cleanup_init_in,
+                                &mut cleanup_maybe_init_in,
+                                &mut cleanup_any_init_in,
+                                &mut work,
+                            );
+                        }
+                    }
+                    if let Some(t) = target {
+                        let dest_override = dest.and_then(|dp| {
+                            let dl = body.place(dp).local.index();
+                            (dl < n_locals).then_some((dl, KnownDiscr::Unknown))
+                        });
+                        propagate_live(t.index(), &cur_live, &mut reached, &mut live_in, &mut work);
+                        propagate_discr(t.index(), &cur_discr, dest_override, &mut discr_in, &mut work);
+                    }
+                }
+                bd::StmtKind::InlineAsm { target, unwind, .. } => {
+                    if let bd::Unwind::Cleanup(cb) = unwind {
+                        propagate_live(cb.index(), &cur_live, &mut reached, &mut live_in, &mut work);
+                        if !is_cleanup
+                            && let Some(fl_s) = proj.flow_stmt(stmt)
+                            && let Some(&fl_b) = proj.flow.stmt_block.get(fl_s.index())
+                        {
+                            cur_init.fill(0);
+                            cur_maybe_init.fill(0);
+                            cur_any_init.fill(0);
+                            for l_idx in 1..n_locals {
+                                let bd_l = bd::Local(blaze_own::blaze_int::Int::saturate::<u32>(l_idx));
+                                let fl_l = proj.flow_local(bd_l);
+                                if fl_l.0 < proj.flow.locals {
                                     let fl_p = proj.flow.local_place(fl_l);
                                     let (init, uninit) = loan_facts.init.place_state_at(&proj.flow, fl_b, fl_s, fl_p);
                                     if init && !uninit {
-                                        cur_init[l_idx / 64] |= 1u64 << (l_idx % 64);
+                                        bit_set(cur_init.as_mut_slice(), l_idx);
                                     }
                                     if init {
-                                        let l_ty = body.local(bd::Local(l_idx as u32)).ty;
+                                        bit_set(cur_any_init.as_mut_slice(), l_idx);
+                                        let l_ty = body.local(bd_l).ty;
                                         if place_has_live_linear_parts(
                                             program,
                                             body,
@@ -1438,7 +2007,7 @@ pub fn compute_body_drop_with_plans<'a, P: crate::seam::FrontEnd, A: core::alloc
                                             l_ty,
                                             0,
                                         ) {
-                                            cur_maybe_init[l_idx / 64] |= 1u64 << (l_idx % 64);
+                                            bit_set(cur_maybe_init.as_mut_slice(), l_idx);
                                         }
                                     }
                                 }
@@ -1447,15 +2016,18 @@ pub fn compute_body_drop_with_plans<'a, P: crate::seam::FrontEnd, A: core::alloc
                                 cb.index(),
                                 &cur_init,
                                 &cur_maybe_init,
+                                &cur_any_init,
                                 &mut cleanup_init_reached,
                                 &mut cleanup_init_in,
                                 &mut cleanup_maybe_init_in,
+                                &mut cleanup_any_init_in,
                                 &mut work,
                             );
                         }
                     }
                     if let Some(t) = target {
                         propagate_live(t.index(), &cur_live, &mut reached, &mut live_in, &mut work);
+                        propagate_discr(t.index(), &cur_discr, None, &mut discr_in, &mut work);
                     }
                 }
                 bd::StmtKind::Assert { target, unwind, .. } => {
@@ -1467,16 +2039,19 @@ pub fn compute_body_drop_with_plans<'a, P: crate::seam::FrontEnd, A: core::alloc
                         {
                             cur_init.fill(0);
                             cur_maybe_init.fill(0);
+                            cur_any_init.fill(0);
                             for l_idx in 1..n_locals {
-                                let fl_l = proj.flow_local(bd::Local(l_idx as u32));
-                                if (fl_l.0 as u32) < proj.flow.locals {
+                                let bd_l = bd::Local(blaze_own::blaze_int::Int::saturate::<u32>(l_idx));
+                                let fl_l = proj.flow_local(bd_l);
+                                if fl_l.0 < proj.flow.locals {
                                     let fl_p = proj.flow.local_place(fl_l);
                                     let (init, uninit) = loan_facts.init.place_state_at(&proj.flow, fl_b, fl_s, fl_p);
                                     if init && !uninit {
-                                        cur_init[l_idx / 64] |= 1u64 << (l_idx % 64);
+                                        bit_set(cur_init.as_mut_slice(), l_idx);
                                     }
                                     if init {
-                                        let l_ty = body.local(bd::Local(l_idx as u32)).ty;
+                                        bit_set(cur_any_init.as_mut_slice(), l_idx);
+                                        let l_ty = body.local(bd_l).ty;
                                         if place_has_live_linear_parts(
                                             program,
                                             body,
@@ -1488,7 +2063,7 @@ pub fn compute_body_drop_with_plans<'a, P: crate::seam::FrontEnd, A: core::alloc
                                             l_ty,
                                             0,
                                         ) {
-                                            cur_maybe_init[l_idx / 64] |= 1u64 << (l_idx % 64);
+                                            bit_set(cur_maybe_init.as_mut_slice(), l_idx);
                                         }
                                     }
                                 }
@@ -1497,41 +2072,51 @@ pub fn compute_body_drop_with_plans<'a, P: crate::seam::FrontEnd, A: core::alloc
                                 cb.index(),
                                 &cur_init,
                                 &cur_maybe_init,
+                                &cur_any_init,
                                 &mut cleanup_init_reached,
                                 &mut cleanup_init_in,
                                 &mut cleanup_maybe_init_in,
+                                &mut cleanup_any_init_in,
                                 &mut work,
                             );
                         }
                     }
                     propagate_live(target.index(), &cur_live, &mut reached, &mut live_in, &mut work);
+                    propagate_discr(target.index(), &cur_discr, None, &mut discr_in, &mut work);
                 }
                 bd::StmtKind::Drop { place, target, unwind } => {
                     if let bd::Unwind::Cleanup(cb) = unwind {
                         let dropped_l = body.place(place).local.index();
-                        let prev_live = cur_live[dropped_l / 64];
-                        cur_live[dropped_l / 64] &= !(1u64 << (dropped_l % 64));
+                        let was_live = bit_get(cur_live.as_slice(), dropped_l);
+                        if local_needs_drop.get(dropped_l).copied().unwrap_or(false) {
+                            bit_clear(cur_live.as_mut_slice(), dropped_l);
+                        }
                         propagate_live(cb.index(), &cur_live, &mut reached, &mut live_in, &mut work);
-                        cur_live[dropped_l / 64] = prev_live;
+                        if was_live {
+                            bit_set(cur_live.as_mut_slice(), dropped_l);
+                        }
                         if !is_cleanup
                             && let Some(fl_s) = proj.flow_stmt(stmt)
                             && let Some(&fl_b) = proj.flow.stmt_block.get(fl_s.index())
                         {
                             cur_init.fill(0);
                             cur_maybe_init.fill(0);
+                            cur_any_init.fill(0);
                             for l_idx in 1..n_locals {
                                 if l_idx == dropped_l {
                                     continue;
                                 }
-                                let fl_l = proj.flow_local(bd::Local(l_idx as u32));
-                                if (fl_l.0 as u32) < proj.flow.locals {
+                                let bd_l = bd::Local(blaze_own::blaze_int::Int::saturate::<u32>(l_idx));
+                                let fl_l = proj.flow_local(bd_l);
+                                if fl_l.0 < proj.flow.locals {
                                     let fl_p = proj.flow.local_place(fl_l);
                                     let (init, uninit) = loan_facts.init.place_state_at(&proj.flow, fl_b, fl_s, fl_p);
                                     if init && !uninit {
-                                        cur_init[l_idx / 64] |= 1u64 << (l_idx % 64);
+                                        bit_set(cur_init.as_mut_slice(), l_idx);
                                     }
                                     if init {
-                                        let l_ty = body.local(bd::Local(l_idx as u32)).ty;
+                                        bit_set(cur_any_init.as_mut_slice(), l_idx);
+                                        let l_ty = body.local(bd_l).ty;
                                         if place_has_live_linear_parts(
                                             program,
                                             body,
@@ -1543,7 +2128,7 @@ pub fn compute_body_drop_with_plans<'a, P: crate::seam::FrontEnd, A: core::alloc
                                             l_ty,
                                             0,
                                         ) {
-                                            cur_maybe_init[l_idx / 64] |= 1u64 << (l_idx % 64);
+                                            bit_set(cur_maybe_init.as_mut_slice(), l_idx);
                                         }
                                     }
                                 }
@@ -1552,9 +2137,11 @@ pub fn compute_body_drop_with_plans<'a, P: crate::seam::FrontEnd, A: core::alloc
                                 cb.index(),
                                 &cur_init,
                                 &cur_maybe_init,
+                                &cur_any_init,
                                 &mut cleanup_init_reached,
                                 &mut cleanup_init_in,
                                 &mut cleanup_maybe_init_in,
+                                &mut cleanup_any_init_in,
                                 &mut work,
                             );
                         }
@@ -1562,27 +2149,38 @@ pub fn compute_body_drop_with_plans<'a, P: crate::seam::FrontEnd, A: core::alloc
                     if is_cleanup {
                         let dropped_l = body.place(place).local.index();
                         if dropped_l < n_locals {
-                            cur_live[dropped_l / 64] &= !(1u64 << (dropped_l % 64));
-                            cur_init[dropped_l / 64] &= !(1u64 << (dropped_l % 64));
-                            cur_maybe_init[dropped_l / 64] &= !(1u64 << (dropped_l % 64));
+                            // A `!needs_drop` reference or `Copy` handle (`&BrandedAlloc`, `Alloc`)
+                            // has its `Drop` elaborated to a no-op `Goto`, so it stays live and
+                            // initialized for earlier parameters dropped later in the cleanup chain.
+                            if local_needs_drop.get(dropped_l).copied().unwrap_or(false) {
+                                bit_clear(cur_live.as_mut_slice(), dropped_l);
+                                bit_clear(cur_init.as_mut_slice(), dropped_l);
+                            }
+                            bit_clear(cur_maybe_init.as_mut_slice(), dropped_l);
+                            bit_clear(cur_any_init.as_mut_slice(), dropped_l);
                         }
-                        if cleanup_init_reached[b] {
+                        if cleanup_init_reached.get(b).copied().unwrap_or(false) {
                             propagate_cleanup_init(
                                 target.index(),
                                 &cur_init,
                                 &cur_maybe_init,
+                                &cur_any_init,
                                 &mut cleanup_init_reached,
                                 &mut cleanup_init_in,
                                 &mut cleanup_maybe_init_in,
+                                &mut cleanup_any_init_in,
                                 &mut work,
                             );
                         }
                     }
                     propagate_live(target.index(), &cur_live, &mut reached, &mut live_in, &mut work);
+                    propagate_discr(target.index(), &cur_discr, None, &mut discr_in, &mut work);
                 }
                 bd::StmtKind::Suspend { resume, cancel } | bd::StmtKind::Do { resume, cancel, .. } => {
                     propagate_live(resume.index(), &cur_live, &mut reached, &mut live_in, &mut work);
                     propagate_live(cancel.index(), &cur_live, &mut reached, &mut live_in, &mut work);
+                    propagate_discr(resume.index(), &cur_discr, None, &mut discr_in, &mut work);
+                    propagate_discr(cancel.index(), &cur_discr, None, &mut discr_in, &mut work);
                 }
                 _ => {}
             }
@@ -1757,38 +2355,91 @@ pub fn compute_body_drop_with_plans<'a, P: crate::seam::FrontEnd, A: core::alloc
     let mut needs_buf: AVec<'a, MatchedNeed> = AVec::new_in(alloc);
 
     for b in 0..nb {
-        if !reached[b] {
+        if !reached.get(b).copied().unwrap_or(false) {
             continue;
         }
-        let blk_row = body.block(bd::Block(b as u32));
+        let blk_row = body.block(bd::Block(blaze_own::blaze_int::Int::saturate::<u32>(b)));
         let is_cleanup = blk_row.kind == bd::BlockKind::Cleanup;
-        cur_live.copy_from_slice(live_in[b].as_slice());
+        if let Some(li_row) = live_in.get(b) {
+            cur_live.copy_from_slice(li_row.as_slice());
+        }
+        if let Some(di_row) = discr_in.get(b) {
+            cur_discr.copy_from_slice(di_row.as_slice());
+        }
         for s_idx in blk_row.stmts.start..blk_row.stmts.end {
             let stmt = bd::Stmt(s_idx);
             match body.stmt(stmt).kind {
                 bd::StmtKind::StorageLive(l) => {
                     let li = l.index();
                     if li < n_locals {
-                        cur_live[li / 64] |= 1u64 << (li % 64);
+                        bit_set(cur_live.as_mut_slice(), li);
+                        if let Some(slot) = cur_discr.get_mut(li) {
+                            *slot = KnownDiscr::Unknown;
+                        }
                     }
                 }
                 bd::StmtKind::StorageDead(l) => {
                     let li = l.index();
                     if li < n_locals {
-                        cur_live[li / 64] &= !(1u64 << (li % 64));
+                        bit_clear(cur_live.as_mut_slice(), li);
+                        if let Some(slot) = cur_discr.get_mut(li) {
+                            *slot = KnownDiscr::Unknown;
+                        }
+                    }
+                }
+                bd::StmtKind::Assign { dest, value } => {
+                    let dl = body.place(dest).local.index();
+                    if let Some(slot) = cur_discr.get_mut(dl) {
+                        *slot = KnownDiscr::Unknown;
+                    }
+                    if let bd::Value::Borrow {
+                        kind: bd::BorrowKind::Mut | bd::BorrowKind::TwoPhase | bd::BorrowKind::Out,
+                        place,
+                        ..
+                    } = value
+                    {
+                        let bl = body.place(place).local.index();
+                        if let Some(slot) = cur_discr.get_mut(bl) {
+                            *slot = KnownDiscr::Unknown;
+                        }
+                    }
+                }
+                bd::StmtKind::SetDiscriminant { place, .. } | bd::StmtKind::Deinit(place) => {
+                    let pl = body.place(place).local.index();
+                    if let Some(slot) = cur_discr.get_mut(pl) {
+                        *slot = KnownDiscr::Unknown;
                     }
                 }
                 bd::StmtKind::Drop { place, .. } => {
+                    let dropped_local = body.place(place).local;
+                    if is_cleanup
+                        && cleanup_init_reached.get(b).copied().unwrap_or(false)
+                        && let Some(any_row) = cleanup_any_init_in.get(b)
+                    {
+                        let dl = dropped_local.index();
+                        if dl < n_locals && !bit_get(any_row.as_slice(), dl) {
+                            out.cleanup_uninit_drops.push(stmt);
+                            continue;
+                        }
+                    }
                     let Some(pty) = owned_place_ty(body, place) else {
                         continue;
                     };
                     if !ty_mentions_linear(program, body, tys, pty, 0) {
                         continue;
                     }
-                    let dropped_local = body.place(place).local;
-                    if is_cleanup && cleanup_init_reached[b] {
+                    // Parameters of `#[blaze::consumes]` functions (or parameters marked
+                    // `#[blaze::consumes]`) are consumed by this body itself and exempt from
+                    // automatic `DropWith<C>` elaboration (matching `linear.rs`).
+                    if is_consumed_param(dropped_local) {
+                        continue;
+                    }
+                    if is_cleanup
+                        && cleanup_init_reached.get(b).copied().unwrap_or(false)
+                        && let Some(maybe_row) = cleanup_maybe_init_in.get(b)
+                    {
                         let dl = dropped_local.index();
-                        if dl < n_locals && (cleanup_maybe_init_in[b][dl / 64] & (1u64 << (dl % 64))) == 0 {
+                        if dl < n_locals && !bit_get(maybe_row.as_slice(), dl) {
                             continue;
                         }
                     }
@@ -1816,6 +2467,11 @@ pub fn compute_body_drop_with_plans<'a, P: crate::seam::FrontEnd, A: core::alloc
                         continue;
                     }
                     let is_partial_open = top_dk == Some(fl::DropKind::Open);
+                    let top_known_discr = if !is_cleanup && body.place(place).proj.is_none() {
+                        cur_discr.get(dropped_local.index()).copied().unwrap_or(KnownDiscr::Unknown)
+                    } else {
+                        KnownDiscr::Unknown
+                    };
 
                     let Some(pty_tree) = copy_ty_into_portable(Some(body), tys, pty, &[], &mut out.tys, alloc, 0) else {
                         continue;
@@ -1824,7 +2480,7 @@ pub fn compute_body_drop_with_plans<'a, P: crate::seam::FrontEnd, A: core::alloc
                     let local_pat = |loc: bd::Local| -> Option<tc::PatId> {
                         match body.local(loc).kind {
                             bd::LocalKind::Binding(pat) => Some(pat),
-                            bd::LocalKind::Arg(idx) => body_params.get(idx as usize).copied(),
+                            bd::LocalKind::Arg(idx) => body_params.get(blaze_own::blaze_int::idx(idx)).copied(),
                             _ => None,
                         }
                     };
@@ -1832,7 +2488,7 @@ pub fn compute_body_drop_with_plans<'a, P: crate::seam::FrontEnd, A: core::alloc
 
                     candidates.clear();
                     for l_idx in 1..n_locals {
-                        let l = bd::Local(l_idx as u32);
+                        let l = bd::Local(blaze_own::blaze_int::Int::saturate::<u32>(l_idx));
                         if l == dropped_local {
                             continue;
                         }
@@ -1844,19 +2500,25 @@ pub fn compute_body_drop_with_plans<'a, P: crate::seam::FrontEnd, A: core::alloc
                         {
                             continue;
                         }
-                        if cur_live[l_idx / 64] & (1u64 << (l_idx % 64)) == 0 {
+                        if !bit_get(cur_live.as_slice(), l_idx) {
                             continue;
                         }
-                        // For parameters at scope exit, reverse declaration order drops later params first.
+                        let Some((_, base_ty, form)) = local_tree_ty.get(l_idx).copied().flatten() else {
+                            continue;
+                        };
+                        // For parameters at scope exit, reverse declaration order drops later
+                        // owned dropping params first (so an owned `Arena: Drop` after `self` is
+                        // already destroyed before `self` drops). Reference and `!needs_drop`
+                        // `Copy` params (e.g. `fn f(self, alloc: &BrandedAlloc<'id, A>)`) have
+                        // no-op `Drop`s and remain valid until the frame returns.
                         if matches!(body.local(dropped_local).kind, bd::LocalKind::Arg(_))
                             && matches!(body.local(l).kind, bd::LocalKind::Arg(_))
                             && l.0 > dropped_local.0
+                            && form == BindingForm::Owned
+                            && local_needs_drop.get(l_idx).copied().unwrap_or(false)
                         {
                             continue;
                         }
-                        let Some((_, base_ty, form)) = local_tree_ty[l_idx] else {
-                            continue;
-                        };
                         if !brand_compatible_in_flow(
                             &proj.flow,
                             proj.flow_local(dropped_local),
@@ -1876,8 +2538,11 @@ pub fn compute_body_drop_with_plans<'a, P: crate::seam::FrontEnd, A: core::alloc
                             } else {
                                 false
                             }
-                        } else if is_cleanup && cleanup_init_reached[b] {
-                            cleanup_init_in[b][l_idx / 64] & (1u64 << (l_idx % 64)) != 0
+                        } else if is_cleanup
+                            && cleanup_init_reached.get(b).copied().unwrap_or(false)
+                            && let Some(init_row) = cleanup_init_in.get(b)
+                        {
+                            bit_get(init_row.as_slice(), l_idx)
                         } else {
                             matches!(body.local(l).kind, bd::LocalKind::Arg(_))
                         };
@@ -1907,13 +2572,15 @@ pub fn compute_body_drop_with_plans<'a, P: crate::seam::FrontEnd, A: core::alloc
                     }
 
                     // 1. Check direct `DropWith<C>` impls (G3: test ALL matching impls!).
-                    //    Skipped when `is_partial_open` so partially-moved composites/enums (e.g.
-                    //    `Result<Vec, E>` after `Ok(v)` moved out `v`) decompose structurally.
-                    if !is_partial_open {
+                    //    Skipped when `is_partial_open` or when `top_known_discr` narrows an enum
+                    //    arm (e.g. `Err`/`Break`/`None` arm of `match`/`?`) so dead variants decompose
+                    //    structurally and elide cleanly.
+                    let has_discr_narrow = !matches!(top_known_discr, KnownDiscr::Unreached | KnownDiscr::Unknown);
+                    if !is_partial_open && !has_discr_narrow {
                         needs_buf.clear();
                         resolve_all_needs(&lookup, store_tys, out.tys.view(), pty_tree, &mut needs_buf, alloc);
                         if !needs_buf.is_empty() {
-                            let plan = match select_need_for_candidates(
+                            let plan_opt = match select_need_for_candidates(
                                 needs_buf.as_slice(),
                                 candidates.as_slice(),
                                 store_tys,
@@ -1941,7 +2608,7 @@ pub fn compute_body_drop_with_plans<'a, P: crate::seam::FrontEnd, A: core::alloc
                                             && payload_needs_drop(program, fn_index, out.tys.view(), pty_tree, alloc, 0)
                                                 == blaze_body_drops::NeedsDrop::No
                                         {
-                                            DropWithPlan::Elide
+                                            Some(DropWithPlan::Elide)
                                         } else {
                                             let ctx_ty = match (matched.kind, form) {
                                                 (NeedKind::Shared, BindingForm::SharedRef) => DropWithCtxTy::Direct(ctx_l_ty),
@@ -1951,32 +2618,40 @@ pub fn compute_body_drop_with_plans<'a, P: crate::seam::FrontEnd, A: core::alloc
                                                 (NeedKind::ByValue, _) => DropWithCtxTy::Direct(base_ty),
                                             };
                                             match context_pass_for(form, matched.kind, None) {
-                                                Some(pass) => DropWithPlan::Elaborate {
+                                                Some(pass) => Some(DropWithPlan::Elaborate {
                                                     callee: DropWithCallee::Method { key: dw_fn, self_ty: pty, ctx_ty },
                                                     context_local: ctx_local,
                                                     pass,
                                                     unit_ty: None,
-                                                },
-                                                None => DropWithPlan::MissingContext { required_ty: pty },
+                                                }),
+                                                None => (!is_cleanup).then_some(DropWithPlan::MissingContext { required_ty: pty }),
                                             }
                                         }
                                     } else {
-                                        DropWithPlan::MissingContext { required_ty: pty }
+                                        (!is_cleanup).then_some(DropWithPlan::MissingContext { required_ty: pty })
                                     }
                                 }
                                 MultiResolveOutcome::Ambiguous { first, second } => {
-                                    DropWithPlan::AmbiguousContext {
+                                    Some(DropWithPlan::AmbiguousContext {
                                         first: bd::Local(first),
                                         second: bd::Local(second),
-                                    }
+                                    })
                                 }
-                                MultiResolveOutcome::Missing
-                                | MultiResolveOutcome::BlockedByBorrow { .. }
-                                | MultiResolveOutcome::Uninitialized { .. } => {
-                                    DropWithPlan::MissingContext { required_ty: pty }
+                                MultiResolveOutcome::BlockedByBorrow { .. } => {
+                                    Some(DropWithPlan::MissingContext { required_ty: pty })
+                                }
+                                // On panic unwind (`is_cleanup`), if no initialized context binding
+                                // exists in scope at all (e.g. `UnmanagedLists::new()` constructing
+                                // two empty vecs with no allocator param), fall back to normal Rust
+                                // unwind abandonment (`linear.md` Rule 3). Every normal exit STILL
+                                // strictly refuses `MissingContext`!
+                                MultiResolveOutcome::Missing | MultiResolveOutcome::Uninitialized { .. } => {
+                                    (!is_cleanup).then_some(DropWithPlan::MissingContext { required_ty: pty })
                                 }
                             };
-                            out.plans.push((stmt, plan));
+                            if let Some(plan) = plan_opt {
+                                out.plans.push((stmt, plan));
+                            }
                             continue;
                         }
                     }
@@ -1998,6 +2673,7 @@ pub fn compute_body_drop_with_plans<'a, P: crate::seam::FrontEnd, A: core::alloc
                         local_tree_ty.as_slice(),
                         &mut scratch_bindings,
                         top_flow_info.map(|(fs, fp)| (&proj.flow, &loan_facts.init, fs, fp)),
+                        top_known_discr,
                         &mut out,
                         alloc,
                         0,
@@ -2019,7 +2695,9 @@ pub fn compute_body_drop_with_plans<'a, P: crate::seam::FrontEnd, A: core::alloc
                             ));
                         }
                         StructuralBuild::Missing => {
-                            out.plans.push((stmt, DropWithPlan::MissingContext { required_ty: pty }));
+                            if !is_cleanup {
+                                out.plans.push((stmt, DropWithPlan::MissingContext { required_ty: pty }));
+                            }
                         }
                     }
                 }
@@ -2028,6 +2706,8 @@ pub fn compute_body_drop_with_plans<'a, P: crate::seam::FrontEnd, A: core::alloc
         }
     }
     out.plans.sort_unstable_by_key(|&(s, _)| s.0);
+    out.cleanup_uninit_drops.sort_unstable_by_key(|s| s.0);
+    out.cleanup_uninit_drops.dedup();
     Ok(out)
 }
 
@@ -2054,10 +2734,11 @@ fn child_flow_place<A: core::alloc::Allocator>(
     None
 }
 
-/// Returns `false` when `fl_p` is partially moved (`DropKind::Open`) and every linear /
-/// `DropWith`-bearing field of its composite type is already definitely uninitialized
-/// (`DropKind::Nothing`) at `fl_s`, so an unwind cleanup drop of the composite needs no
-/// `DropWith<C>` teardown. Conservatively returns `true` for any generic, enum, or non-empty case.
+/// Returns `false` when `fl_p` is partially moved (`DropKind::Open`) — or has top-level fields
+/// moved in a `Call`'s arguments (`excluded_fields`) — and every linear / `DropWith`-bearing field
+/// of its composite type is already definitely uninitialized (`DropKind::Nothing`) at `fl_s`, so
+/// an unwind cleanup drop of the composite needs no `DropWith<C>` teardown. Conservatively returns
+/// `true` for any generic, enum, or non-empty case.
 fn place_has_live_linear_parts<P: crate::seam::FrontEnd, A: core::alloc::Allocator>(
     program: &P,
     body: bd::Verified<'_>,
@@ -2069,10 +2750,28 @@ fn place_has_live_linear_parts<P: crate::seam::FrontEnd, A: core::alloc::Allocat
     ty: tc::PTy,
     depth: u32,
 ) -> bool {
+    place_has_live_linear_parts_excluding(program, body, tys, flow, inits, fl_s, fl_p, ty, usize::MAX, &[], depth)
+}
+
+#[expect(clippy::too_many_arguments, reason = "checks live linear parts at a flow statement excluding fields moved in a call's arguments")]
+fn place_has_live_linear_parts_excluding<P: crate::seam::FrontEnd, A: core::alloc::Allocator>(
+    program: &P,
+    body: bd::Verified<'_>,
+    tys: tc::PTys<'_>,
+    flow: &fl::Flow<A>,
+    inits: &fl::moves::Inits<A>,
+    fl_s: fl::Stmt,
+    fl_p: fl::Place,
+    ty: tc::PTy,
+    root_local: usize,
+    excluded_fields: &[(usize, u32)],
+    depth: u32,
+) -> bool {
+    let has_excluded = depth == 0 && excluded_fields.iter().any(|&(li, _)| li == root_local);
     match fl::moves::drop_kind(flow, inits, fl_s, fl_p) {
         fl::DropKind::Nothing => return false,
-        fl::DropKind::Static | fl::DropKind::Flag => return true,
-        fl::DropKind::Open => {}
+        fl::DropKind::Static | fl::DropKind::Flag if !has_excluded => return true,
+        fl::DropKind::Static | fl::DropKind::Flag | fl::DropKind::Open => {}
     }
     if depth > MAX_STRUCTURAL_DEPTH {
         return true;
@@ -2086,10 +2785,14 @@ fn place_has_live_linear_parts<P: crate::seam::FrontEnd, A: core::alloc::Allocat
                 return true;
             };
             for (fi, fty) in elems.iter().enumerate() {
+                let fidx = blaze_own::blaze_int::Int::saturate::<u32>(fi);
+                if depth == 0 && excluded_fields.contains(&(root_local, fidx)) {
+                    continue;
+                }
                 if !ty_mentions_linear(program, body, tys, fty, 0) {
                     continue;
                 }
-                let Some(cfp) = child_flow_place(flow, fl_p, fl::Proj::Field(fi as u32)) else {
+                let Some(cfp) = child_flow_place(flow, fl_p, fl::Proj::Field(fidx)) else {
                     return true;
                 };
                 if place_has_live_linear_parts(program, body, tys, flow, inits, fl_s, cfp, fty, depth + 1) {
@@ -2099,7 +2802,7 @@ fn place_has_live_linear_parts<P: crate::seam::FrontEnd, A: core::alloc::Allocat
             false
         }
         tc::PNode::Adt(k, _) => {
-            if program.adt_is_linear(k) {
+            if program.adt_is_linear(k) && !has_excluded {
                 return true;
             }
             let Some(info) = program.adt(k) else {
@@ -2108,19 +2811,25 @@ fn place_has_live_linear_parts<P: crate::seam::FrontEnd, A: core::alloc::Allocat
             if !matches!(info.kind, tc::AdtKind::Struct) || info.variants.len() != 1 {
                 return true;
             }
-            let v = &info.variants[0];
-            let f_start = v.fields.start as usize;
-            let f_len = v.fields.len as usize;
+            let Some(v) = info.variants.first() else {
+                return true;
+            };
+            let f_start = blaze_own::blaze_int::idx(v.fields.start);
+            let f_len = blaze_own::blaze_int::idx(v.fields.len);
             let Some(fields) = info.fields.get(f_start..f_start + f_len) else {
                 return true;
             };
             for (fi, f) in fields.iter().enumerate() {
+                let fidx = blaze_own::blaze_int::Int::saturate::<u32>(fi);
+                if depth == 0 && excluded_fields.contains(&(root_local, fidx)) {
+                    continue;
+                }
                 let maybe_linear = matches!(info.types.node(f.ty), Ok(tc::PNode::Param(_)))
                     || ptys_holds_linear(program, info.types, f.ty, 0);
                 if !maybe_linear {
                     continue;
                 }
-                let Some(cfp) = child_flow_place(flow, fl_p, fl::Proj::Field(fi as u32)) else {
+                let Some(cfp) = child_flow_place(flow, fl_p, fl::Proj::Field(fidx)) else {
                     return true;
                 };
                 if fl::moves::drop_kind(flow, inits, fl_s, cfp) != fl::DropKind::Nothing {
@@ -2145,6 +2854,7 @@ fn build_structural_plan_node<'a, 'p, P, F, A>(
     local_tree_ty: &[Option<(tc::PTy, tc::PTy, BindingForm)>],
     scratch_bindings: &mut AVec<'a, ScopeBinding>,
     flow_ctx: Option<(&fl::Flow<A>, &fl::moves::Inits<A>, fl::Stmt, fl::Place)>,
+    known_discr: KnownDiscr,
     out: &mut BodyDropWithPlans<'a>,
     alloc: Alloc<'a>,
     depth: u32,
@@ -2162,10 +2872,12 @@ where
         flow_ctx,
         Some((flow, inits, fs, fp)) if fl::moves::drop_kind(flow, inits, fs, fp) == fl::DropKind::Open
     );
+    let has_discr_narrow = !matches!(known_discr, KnownDiscr::Unreached | KnownDiscr::Unknown);
 
     // 1. Direct `DropWith<C>` impl on `ty` (handles leaves and explicit composite impls when whole).
-    //    Skip when `node_is_open` so partially-moved sub-composites decompose structurally.
-    if !node_is_open {
+    //    Skip when `node_is_open` or `has_discr_narrow` so partially-moved / arm-narrowed
+    //    sub-composites decompose structurally.
+    if !node_is_open && !has_discr_narrow {
         let mut needs: AVec<'a, MatchedNeed> = AVec::new_in(alloc);
         resolve_all_needs(lookup, store_tys, out.tys.view(), ty, &mut needs, alloc);
         if !needs.is_empty() {
@@ -2275,6 +2987,7 @@ where
                     local_tree_ty,
                     scratch_bindings,
                     child_flow,
+                    KnownDiscr::Unknown,
                     out,
                     alloc,
                     depth + 1,
@@ -2326,6 +3039,7 @@ where
                 local_tree_ty,
                 scratch_bindings,
                 None,
+                KnownDiscr::Unknown,
                 out,
                 alloc,
                 depth + 1,
@@ -2384,6 +3098,20 @@ where
             // cannot be decomposed through raw pointers.
             if is_holds_adt {
                 return Ok(StructuralBuild::NotDropWith);
+            }
+            // Any ADT with an explicit `impl Drop` (e.g. `LinearGuard<T, F>`, `DropGuard<T, F>`)
+            // MUST run its `Drop::drop` implementation rather than being structurally decomposed
+            // into its `ManuallyDrop` fields (which would silently skip `Drop::drop`!).
+            if let Some((drop_trait, _)) = program.drop_trait()
+                && program.adt_drop_impl(fn_index, drop_trait, adt_k, alloc)?.is_some()
+            {
+                return if depth == 0 {
+                    Ok(StructuralBuild::NotDropWith)
+                } else {
+                    let node_id = blaze_own::blaze_int::Int::saturate::<u32>(out.nodes.len());
+                    out.nodes.push(StructuralDropNode::NormalDrop);
+                    Ok(StructuralBuild::Node(node_id))
+                };
             }
             let mut subst_args: AVec<'a, tc::PTy> = AVec::new_in(alloc);
             if let Ok(sl) = out.tys.view().list(adt_args) {
@@ -2467,6 +3195,7 @@ where
                         local_tree_ty,
                         scratch_bindings,
                         child_flow,
+                        KnownDiscr::Unknown,
                         out,
                         alloc,
                         depth + 1,
@@ -2555,6 +3284,9 @@ where
                         .flatten()
                         .unwrap_or_else(|| i128::from(v_idx));
                     let discr = raw_d.cast_unsigned() & mask;
+                    if !known_discr.allows(discr) {
+                        continue;
+                    }
                     let f_start = variant.fields.start as usize;
                     let f_len = variant.fields.len as usize;
                     let Some(fields) = info.fields.get(f_start..f_start + f_len) else {
@@ -2608,6 +3340,7 @@ where
                             local_tree_ty,
                             scratch_bindings,
                             child_flow,
+                            KnownDiscr::Unknown,
                             out,
                             alloc,
                             depth + 1,
@@ -2637,7 +3370,7 @@ where
                     }
                 }
                 if arm_entries.is_empty() {
-                    return Ok(if is_linear_adt && !node_is_open {
+                    return Ok(if is_linear_adt && !node_is_open && !has_discr_narrow {
                         StructuralBuild::NotDropWith
                     } else {
                         StructuralBuild::Elide
@@ -2853,6 +3586,297 @@ fn map_body_build_error(owner: tc::ItemKey, err: blaze_body_build::BuildError) -
     }
 }
 
+/// Precomputed per-`StmtKind::Drop` drop state backing [`DropWithBodyFacts`], preserving
+/// `fl::DropKind::Open` as real `DropState::Partial` / `DropState::Enum` instead of collapsing
+/// partially-moved composites into `MoveInitState::Maybe`.
+enum PreDropState {
+    Init,
+    Uninit,
+    Maybe,
+    Partial { start: u32, end: u32 },
+    Enum { discr_ty: tc::PTy, start: u32, end: u32 },
+}
+
+/// Full [`blaze_body_drops::DropFacts`] adapter for [`build_drop_with_body_if_needed`] over
+/// `blaze_body_flow::Projected` + `blaze_flow::moves::inits` + [`BodyDropWithPlans`].
+struct DropWithBodyFacts<'a, F> {
+    body: bd::Verified<'a>,
+    tys: tc::PTys<'a>,
+    bool_ty: tc::PTy,
+    states: &'a [(bd::Stmt, PreDropState)],
+    parts: &'a [blaze_body_drops::Part<'a>],
+    variants: &'a [blaze_body_drops::VariantDrop<'a>],
+    dw_plans: &'a BodyDropWithPlans<'a>,
+    classify_needs_drop: F,
+}
+
+impl<F: Fn(tc::PTy) -> blaze_body_drops::NeedsDrop> blaze_body_drops::DropFacts
+    for DropWithBodyFacts<'_, F>
+{
+    fn at(&self, drop: bd::Stmt) -> blaze_body_drops::DropState<'_> {
+        match self.states.binary_search_by_key(&drop.0, |&(s, _)| s.0) {
+            Ok(i) => match self.states.get(i).map(|(_, st)| st) {
+                Some(PreDropState::Init) => blaze_body_drops::DropState::Init,
+                Some(PreDropState::Uninit) => blaze_body_drops::DropState::Uninit,
+                Some(PreDropState::Maybe) | None => blaze_body_drops::DropState::Maybe,
+                Some(PreDropState::Partial { start, end }) => {
+                    blaze_body_drops::DropState::Partial(
+                        self.parts
+                            .get(blaze_own::blaze_int::idx(*start)..blaze_own::blaze_int::idx(*end))
+                            .unwrap_or(&[]),
+                    )
+                }
+                Some(PreDropState::Enum { discr_ty, start, end }) => {
+                    blaze_body_drops::DropState::Enum {
+                        discr_ty: *discr_ty,
+                        variants: self
+                            .variants
+                            .get(blaze_own::blaze_int::idx(*start)..blaze_own::blaze_int::idx(*end))
+                            .unwrap_or(&[]),
+                    }
+                }
+            },
+            Err(_) => {
+                if self.dw_plans.is_cleanup_uninit(drop) {
+                    blaze_body_drops::DropState::Uninit
+                } else {
+                    blaze_body_drops::DropState::Maybe
+                }
+            }
+        }
+    }
+
+    fn needs_drop(&self, ty: tc::PTy) -> blaze_body_drops::NeedsDrop {
+        (self.classify_needs_drop)(ty)
+    }
+
+    fn bool_ty(&self) -> tc::PTy {
+        self.bool_ty
+    }
+
+    fn type_table(&self) -> Option<tc::PTys<'_>> {
+        Some(self.tys)
+    }
+
+    fn project_ty(&self, parent_ty: tc::PTy, proj: bd::Proj) -> Option<tc::PTy> {
+        project_body_ty(self.body, self.tys, parent_ty, proj)
+    }
+
+    fn drop_with(&self, drop: bd::Stmt) -> DropWithPlan {
+        self.dw_plans.plan_for(drop)
+    }
+
+    fn structural_drops(&self) -> StructuralDropTree<'_> {
+        self.dw_plans.tree()
+    }
+}
+
+fn find_node_in_body(body: bd::Verified<'_>, tys: tc::PTys<'_>, want: tc::PNode) -> Option<tc::PTy> {
+    for (idx, n) in tys.nodes().enumerate() {
+        if *n == want
+            && let Ok(idx_u32) = u32::try_from(idx)
+        {
+            return Some(tc::PTy(idx_u32));
+        }
+    }
+    if let Some(base) = body.body().ty_base() {
+        for off in 0..body.own_tys() {
+            let t = tc::PTy(base.saturating_add(off));
+            if matches!(body.own_ty(t), Ok(Some(n)) if n == want) {
+                return Some(t);
+            }
+        }
+    }
+    None
+}
+
+fn child_body_field_ty(body: bd::Verified<'_>, parent: bd::Place, fidx: u32) -> Option<(bd::Place, tc::PTy)> {
+    for idx in 0..body.places() {
+        let qp = bd::Place(idx);
+        let row = body.place(qp);
+        if row.parent == Some(parent)
+            && let Some(bd::Proj::Field { index, ty }) = row.proj
+            && index == fidx
+        {
+            return Some((qp, ty));
+        }
+    }
+    None
+}
+
+fn child_body_downcast(body: bd::Verified<'_>, parent: bd::Place, variant: u32) -> Option<bd::Place> {
+    for idx in 0..body.places() {
+        let qp = bd::Place(idx);
+        let row = body.place(qp);
+        if row.parent == Some(parent) && row.proj == Some(bd::Proj::Downcast(variant)) {
+            return Some(qp);
+        }
+    }
+    None
+}
+
+fn resolve_adt_field_ty_in_body(
+    body: bd::Verified<'_>,
+    tys: tc::PTys<'_>,
+    info_types: tc::PTys<'_>,
+    field_ty: tc::PTy,
+    adt_args: tc::List,
+) -> Option<tc::PTy> {
+    let Ok(fnode) = info_types.node(field_ty) else {
+        return None;
+    };
+    match fnode {
+        tc::PNode::Param(pidx) => {
+            let Ok(list) = body.body().ty_list(&tys, adt_args) else {
+                return None;
+            };
+            list.iter().nth(blaze_own::blaze_int::idx(pidx))
+        }
+        other => find_node_in_body(body, tys, other),
+    }
+}
+
+/// Recursively collects remaining initialized/maybe parts under `(fp, ty)` for a partially-moved
+/// composite (`fl::DropKind::Open`) into flat `field_buf` and `part_spans` `(start, end, state)`.
+/// Returns `false` if a remaining dropping field's type could not be resolved in `tys`.
+#[expect(clippy::too_many_arguments, reason = "recursive partial-drop collector over flow inits and body types")]
+fn collect_open_parts<'a, P: crate::seam::FrontEnd, A: core::alloc::Allocator>(
+    program: &P,
+    fn_index: usize,
+    body: bd::Verified<'_>,
+    tys: tc::PTys<'_>,
+    flow: &fl::Flow<A>,
+    inits: &fl::moves::Inits<A>,
+    fs: fl::Stmt,
+    fp: Option<fl::Place>,
+    bp: Option<bd::Place>,
+    parent_kind: fl::DropKind,
+    ty: tc::PTy,
+    prefix: &mut AVec<'a, blaze_body_drops::Field>,
+    field_buf: &mut AVec<'a, blaze_body_drops::Field>,
+    part_spans: &mut AVec<'a, (u32, u32, blaze_body_drops::PartState)>,
+    alloc: Alloc<'a>,
+    depth: u32,
+) -> bool {
+    use blaze_body_drops::{Field, NeedsDrop, PartState};
+    if depth > MAX_STRUCTURAL_DEPTH {
+        return false;
+    }
+    let Ok(node) = body.body().ty(&tys, ty) else {
+        return false;
+    };
+    let mut field_entries: AVec<'a, (u32, Option<tc::PTy>, Option<bd::Place>, bool)> = AVec::new_in(alloc);
+    match node {
+        tc::PNode::Tuple(l) | tc::PNode::Record(_, l) => {
+            let Ok(entries) = body.body().ty_list(&tys, l) else {
+                return false;
+            };
+            for (fi, sub) in entries.iter().enumerate() {
+                let fidx = blaze_own::blaze_int::Int::saturate::<u32>(fi);
+                let cbp = bp.and_then(|p| child_body_field_ty(body, p, fidx).map(|(q, _)| q));
+                let nd = classify_needs_drop_simple(program, fn_index, body, tys, sub, alloc, 0) != NeedsDrop::No;
+                field_entries.push((fidx, Some(sub), cbp, nd));
+            }
+        }
+        tc::PNode::Adt(adt_key, adt_args) => {
+            let Some(info) = program.adt(adt_key) else {
+                return false;
+            };
+            if !matches!(info.kind, tc::AdtKind::Struct) {
+                return false;
+            }
+            let Some(v0) = info.variants.first() else {
+                return true;
+            };
+            let f_start = blaze_own::blaze_int::idx(v0.fields.start);
+            let f_len = blaze_own::blaze_int::idx(v0.fields.len);
+            let Some(fields) = info.fields.get(f_start..f_start + f_len) else {
+                return false;
+            };
+            for (fi, f) in fields.iter().enumerate() {
+                let fidx = blaze_own::blaze_int::Int::saturate::<u32>(fi);
+                let from_body = bp.and_then(|p| child_body_field_ty(body, p, fidx));
+                let cbp = from_body.map(|(q, _)| q);
+                let mapped = from_body
+                    .map(|(_, t)| t)
+                    .or_else(|| resolve_adt_field_ty_in_body(body, tys, info.types, f.ty, adt_args));
+                let nd = match mapped {
+                    Some(mt) => classify_needs_drop_simple(program, fn_index, body, tys, mt, alloc, 0) != NeedsDrop::No,
+                    None => classify_needs_drop_portable(program, fn_index, info.types, f.ty, alloc, 0) != NeedsDrop::No,
+                };
+                field_entries.push((fidx, mapped, cbp, nd));
+            }
+        }
+        _ => return false,
+    }
+
+    for &(fidx, fty_opt, cbp, needs_drop) in field_entries.iter() {
+        let cfp = fp.and_then(|p| child_flow_place(flow, p, fl::Proj::Field(fidx)));
+        let ckind = match cfp {
+            Some(q) => fl::moves::drop_kind(flow, inits, fs, q),
+            None => match parent_kind {
+                fl::DropKind::Nothing => fl::DropKind::Nothing,
+                fl::DropKind::Flag => fl::DropKind::Flag,
+                fl::DropKind::Static | fl::DropKind::Open => fl::DropKind::Static,
+            },
+        };
+        if ckind == fl::DropKind::Nothing {
+            continue;
+        }
+        let Some(fty) = fty_opt else {
+            if needs_drop {
+                return false;
+            }
+            continue;
+        };
+        prefix.push(Field { index: fidx, ty: fty });
+        match ckind {
+            fl::DropKind::Nothing => {}
+            fl::DropKind::Static => {
+                if needs_drop {
+                    let start = blaze_own::blaze_int::Int::saturate::<u32>(field_buf.len());
+                    field_buf.extend_from_slice(prefix.as_slice());
+                    let end = blaze_own::blaze_int::Int::saturate::<u32>(field_buf.len());
+                    part_spans.push((start, end, PartState::Init));
+                }
+            }
+            fl::DropKind::Flag => {
+                if needs_drop {
+                    let start = blaze_own::blaze_int::Int::saturate::<u32>(field_buf.len());
+                    field_buf.extend_from_slice(prefix.as_slice());
+                    let end = blaze_own::blaze_int::Int::saturate::<u32>(field_buf.len());
+                    part_spans.push((start, end, PartState::Maybe));
+                }
+            }
+            fl::DropKind::Open => {
+                if !collect_open_parts(
+                    program,
+                    fn_index,
+                    body,
+                    tys,
+                    flow,
+                    inits,
+                    fs,
+                    cfp,
+                    cbp,
+                    ckind,
+                    fty,
+                    prefix,
+                    field_buf,
+                    part_spans,
+                    alloc,
+                    depth + 1,
+                ) {
+                    prefix.pop();
+                    return false;
+                }
+            }
+        }
+        prefix.pop();
+    }
+    true
+}
+
 /// If `view` / `done` (a normal fn body when `closure_ordinal` is `None`, or a closure body when
 /// `Some(ordinal)`) has any automatic `DropWith<C>` elaboration plans, lowers and elaborates it
 /// through `blaze-body-lower` -> `blaze-body-flow` -> `blaze-body-drops` -> `blaze-body-build`
@@ -2863,7 +3887,7 @@ fn map_body_build_error(owner: tc::ItemKey, err: blaze_body_build::BuildError) -
 /// and `Err(BuildError::NoAbi { .. })` directly so the driver's demand-driven retry loops fulfill
 /// `DropWith` impls and the `DropWith::drop_with` method head automatically.
 #[expect(clippy::too_many_arguments, reason = "front-end context, body/closure identity, subst, adts, and allocators")]
-pub fn build_drop_with_body_if_needed<'a, P: crate::seam::FrontEnd, A: core::alloc::Allocator + Copy>(
+pub fn build_drop_with_body_if_needed<P: crate::seam::FrontEnd, A: core::alloc::Allocator + Copy>(
     program: &P,
     fn_index: usize,
     owner: tc::ItemKey,
@@ -2889,7 +3913,7 @@ pub fn build_drop_with_body_if_needed<'a, P: crate::seam::FrontEnd, A: core::all
     };
     let raw = match closure_ordinal {
         Some(ordinal) => {
-            let Some(&ce) = done.closures.column::<0>().get(ordinal as usize) else {
+            let Some(&ce) = done.closures.column::<0>().get(blaze_own::blaze_int::idx(ordinal)) else {
                 return Ok(None);
             };
             blaze_body_lower::lower_closure(view, done, &facts, ce, scratch)
@@ -2903,7 +3927,7 @@ pub fn build_drop_with_body_if_needed<'a, P: crate::seam::FrontEnd, A: core::all
     let proj = blaze_body_flow::project(verified, scratch)
         .map_err(|_| blaze_build::BuildError::Malformed { what: "blaze-body-flow project refused DropWith body" })?;
     let tys = done.types.view();
-    let dw_plans = compute_body_drop_with_plans(
+    let dw_plans = compute_body_drop_with_plans_inner(
         program,
         fn_index,
         verified,
@@ -2911,52 +3935,291 @@ pub fn build_drop_with_body_if_needed<'a, P: crate::seam::FrontEnd, A: core::all
         &proj,
         view.params,
         done.local_region_owners.as_slice(),
+        closure_ordinal.is_some(),
         scratch,
     )
-        .map_err(blaze_build::BuildError::Select)?;
+    .map_err(blaze_build::BuildError::Select)?;
     if dw_plans.is_empty() {
         return Ok(None);
     }
 
-    let raw_drops = proj
-        .drop_kinds(scratch)
+    let inits = fl::moves::inits(&proj.flow, fl::record::Plant::None, scratch)
         .map_err(|_| blaze_build::BuildError::Malformed { what: "drop_kinds refused DropWith body" })?;
-    let mut drop_states: AVec<'_, (bd::Stmt, blaze_body_drops::MoveInitState)> =
-        AVec::with_capacity_in(raw_drops.len(), scratch);
-    for &(stmt, kind) in raw_drops.iter() {
-        let st = match kind {
-            fl::DropKind::Static => blaze_body_drops::MoveInitState::Init,
-            fl::DropKind::Nothing => blaze_body_drops::MoveInitState::Uninit,
-            fl::DropKind::Flag | fl::DropKind::Open => blaze_body_drops::MoveInitState::Maybe,
+    let bool_ty = find_bool_ty(verified, tys);
+
+    // Phase 1: collect flat `Field` paths, `(field_start, field_end, PartState)` spans, and
+    // `(variant, discr, part_start, part_end)` spans for every `fl::DropKind::Open` drop so we
+    // hand real `DropState::Partial` / `DropState::Enum` to `blaze-body-drops::elaborate`.
+    let mut field_buf: AVec<'_, blaze_body_drops::Field> = AVec::new_in(scratch);
+    let mut part_spans: AVec<'_, (u32, u32, blaze_body_drops::PartState)> = AVec::new_in(scratch);
+    let mut variant_spans: AVec<'_, (u32, u128, u32, u32)> = AVec::new_in(scratch);
+    let mut prefix: AVec<'_, blaze_body_drops::Field> = AVec::new_in(scratch);
+    let mut drop_states: AVec<'_, (bd::Stmt, PreDropState)> = AVec::new_in(scratch);
+
+    for s_idx in 0..verified.stmts() {
+        let stmt = bd::Stmt(s_idx);
+        let bd::StmtKind::Drop { place, .. } = verified.stmt(stmt).kind else {
+            continue;
         };
-        drop_states.push((stmt, st));
+        let (Some(fs), Some(fp)) = (proj.flow_stmt(stmt), proj.flow_place(place)) else {
+            continue;
+        };
+        let kind = fl::moves::drop_kind(&proj.flow, &inits, fs, fp);
+        let pre = match kind {
+            fl::DropKind::Static => PreDropState::Init,
+            fl::DropKind::Nothing => PreDropState::Uninit,
+            fl::DropKind::Flag => PreDropState::Maybe,
+            fl::DropKind::Open => {
+                // For `DropWithPlan::Structural`, `blaze-body-drops` already drops per-field from
+                // `dw_plans.tree()` and uses `DropState::Partial(_)` to suppress a whole-place
+                // drop flag (`elaborate.rs:609`).
+                if matches!(dw_plans.plan_for(stmt), DropWithPlan::Structural { .. }) {
+                    PreDropState::Partial { start: 0, end: 0 }
+                } else if let Some(pty) = owned_place_ty(verified, place)
+                    && let Ok(node) = verified.body().ty(&tys, pty)
+                {
+                    if let tc::PNode::Adt(adt_key, adt_args) = node
+                        && let Some(info) = program.adt(adt_key)
+                        && matches!(info.kind, tc::AdtKind::Enum)
+                    {
+                        if let Ok(repr) = program.repr(adt_key) {
+                            let (discr_node, width): (tc::PNode, u32) = match repr.int {
+                                Some(blaze_build::layout::IntRepr::Signed(it)) => {
+                                    let w = match it {
+                                        tc::IntTy::I8 => 8,
+                                        tc::IntTy::I16 => 16,
+                                        tc::IntTy::I32 => 32,
+                                        tc::IntTy::I64 | tc::IntTy::Isize => 64,
+                                        tc::IntTy::I128 => 128,
+                                    };
+                                    (tc::PNode::Int(it), w)
+                                }
+                                Some(blaze_build::layout::IntRepr::Unsigned(ut)) => {
+                                    let w = match ut {
+                                        tc::UintTy::U8 => 8,
+                                        tc::UintTy::U16 => 16,
+                                        tc::UintTy::U32 => 32,
+                                        tc::UintTy::U64 | tc::UintTy::Usize => 64,
+                                        tc::UintTy::U128 => 128,
+                                    };
+                                    (tc::PNode::Uint(ut), w)
+                                }
+                                None => (tc::PNode::Int(tc::IntTy::Isize), 64),
+                            };
+                            let mask = if width == 128 { u128::MAX } else { (1u128 << width) - 1 };
+                            let discr_ty = find_node_in_body(verified, tys, discr_node).unwrap_or(bool_ty);
+                            let v_start = blaze_own::blaze_int::Int::saturate::<u32>(variant_spans.len());
+                            let mut all_ok = true;
+                            for (vi, variant) in info.variants.iter().enumerate() {
+                                let v_idx = blaze_own::blaze_int::Int::saturate::<u32>(vi);
+                                let vfp = child_flow_place(&proj.flow, fp, fl::Proj::Downcast(v_idx));
+                                let vkind = match vfp {
+                                    Some(q) => fl::moves::drop_kind(&proj.flow, &inits, fs, q),
+                                    None => fl::DropKind::Static,
+                                };
+                                if vkind == fl::DropKind::Nothing {
+                                    continue;
+                                }
+                                let vbp = child_body_downcast(verified, place, v_idx);
+                                let Ok(raw_d_opt) = program.discriminant(adt_key, v_idx) else {
+                                    all_ok = false;
+                                    break;
+                                };
+                                let raw_d = raw_d_opt.unwrap_or_else(|| i128::from(v_idx));
+                                let discr = raw_d.cast_unsigned() & mask;
+                                let f_start = blaze_own::blaze_int::idx(variant.fields.start);
+                                let f_len = blaze_own::blaze_int::idx(variant.fields.len);
+                                let Some(fields) = info.fields.get(f_start..f_start + f_len) else {
+                                    all_ok = false;
+                                    break;
+                                };
+                                let p_start = blaze_own::blaze_int::Int::saturate::<u32>(part_spans.len());
+                                for (fi, f) in fields.iter().enumerate() {
+                                    let fidx = blaze_own::blaze_int::Int::saturate::<u32>(fi);
+                                    let cfp = vfp.and_then(|p| child_flow_place(&proj.flow, p, fl::Proj::Field(fidx)));
+                                    let ckind = match cfp {
+                                        Some(q) => fl::moves::drop_kind(&proj.flow, &inits, fs, q),
+                                        None => match vkind {
+                                            fl::DropKind::Nothing => fl::DropKind::Nothing,
+                                            fl::DropKind::Flag => fl::DropKind::Flag,
+                                            fl::DropKind::Static | fl::DropKind::Open => fl::DropKind::Static,
+                                        },
+                                    };
+                                    if ckind == fl::DropKind::Nothing {
+                                        continue;
+                                    }
+                                    let from_body = vbp.and_then(|p| child_body_field_ty(verified, p, fidx));
+                                    let cbp = from_body.map(|(q, _)| q);
+                                    let mapped = from_body.map(|(_, t)| t).or_else(|| {
+                                        resolve_adt_field_ty_in_body(verified, tys, info.types, f.ty, adt_args)
+                                    });
+                                    let nd = match mapped {
+                                        Some(mt) => {
+                                            classify_needs_drop_simple(program, fn_index, verified, tys, mt, scratch, 0)
+                                                != blaze_body_drops::NeedsDrop::No
+                                        }
+                                        None => {
+                                            classify_needs_drop_portable(program, fn_index, info.types, f.ty, scratch, 0)
+                                                != blaze_body_drops::NeedsDrop::No
+                                        }
+                                    };
+                                    let Some(fty) = mapped else {
+                                        if nd {
+                                            all_ok = false;
+                                            break;
+                                        }
+                                        continue;
+                                    };
+                                    prefix.clear();
+                                    prefix.push(blaze_body_drops::Field { index: fidx, ty: fty });
+                                    match ckind {
+                                        fl::DropKind::Nothing => {}
+                                        fl::DropKind::Static => {
+                                            if nd {
+                                                let s = blaze_own::blaze_int::Int::saturate::<u32>(field_buf.len());
+                                                field_buf.extend_from_slice(prefix.as_slice());
+                                                let e = blaze_own::blaze_int::Int::saturate::<u32>(field_buf.len());
+                                                part_spans.push((s, e, blaze_body_drops::PartState::Init));
+                                            }
+                                        }
+                                        fl::DropKind::Flag => {
+                                            if nd {
+                                                let s = blaze_own::blaze_int::Int::saturate::<u32>(field_buf.len());
+                                                field_buf.extend_from_slice(prefix.as_slice());
+                                                let e = blaze_own::blaze_int::Int::saturate::<u32>(field_buf.len());
+                                                part_spans.push((s, e, blaze_body_drops::PartState::Maybe));
+                                            }
+                                        }
+                                        fl::DropKind::Open => {
+                                            if !collect_open_parts(
+                                                program,
+                                                fn_index,
+                                                verified,
+                                                tys,
+                                                &proj.flow,
+                                                &inits,
+                                                fs,
+                                                cfp,
+                                                cbp,
+                                                ckind,
+                                                fty,
+                                                &mut prefix,
+                                                &mut field_buf,
+                                                &mut part_spans,
+                                                scratch,
+                                                1,
+                                            ) {
+                                                all_ok = false;
+                                                break;
+                                            }
+                                        }
+                                    }
+                                }
+                                if !all_ok {
+                                    break;
+                                }
+                                let p_end = blaze_own::blaze_int::Int::saturate::<u32>(part_spans.len());
+                                if p_start < p_end {
+                                    variant_spans.push((v_idx, discr, p_start, p_end));
+                                }
+                            }
+                            let v_end = blaze_own::blaze_int::Int::saturate::<u32>(variant_spans.len());
+                            if !all_ok {
+                                PreDropState::Maybe
+                            } else if v_start == v_end {
+                                PreDropState::Uninit
+                            } else {
+                                PreDropState::Enum { discr_ty, start: v_start, end: v_end }
+                            }
+                        } else {
+                            PreDropState::Maybe
+                        }
+                    } else {
+                        let p_start = blaze_own::blaze_int::Int::saturate::<u32>(part_spans.len());
+                        prefix.clear();
+                        let ok = collect_open_parts(
+                            program,
+                            fn_index,
+                            verified,
+                            tys,
+                            &proj.flow,
+                            &inits,
+                            fs,
+                            Some(fp),
+                            Some(place),
+                            kind,
+                            pty,
+                            &mut prefix,
+                            &mut field_buf,
+                            &mut part_spans,
+                            scratch,
+                            0,
+                        );
+                        let p_end = blaze_own::blaze_int::Int::saturate::<u32>(part_spans.len());
+                        if !ok {
+                            PreDropState::Maybe
+                        } else if p_start == p_end {
+                            PreDropState::Uninit
+                        } else {
+                            PreDropState::Partial { start: p_start, end: p_end }
+                        }
+                    }
+                } else {
+                    PreDropState::Maybe
+                }
+            }
+        };
+        drop_states.push((stmt, pre));
     }
     drop_states.sort_unstable_by_key(|&(s, _)| s.0);
 
-    let bool_ty = find_bool_ty(verified, tys);
-    let elab = blaze_body_drops::elaborate_with_inits_drop_with(
-        verified,
-        drop_states.as_slice(),
-        bool_ty,
+    // Phase 2: freeze `field_buf` -> build `parts` -> freeze `parts` -> build `variants`.
+    let field_slice = field_buf.as_slice();
+    let mut parts: AVec<'_, blaze_body_drops::Part<'_>> = AVec::with_capacity_in(part_spans.len(), scratch);
+    for &(s, e, state) in part_spans.iter() {
+        parts.push(blaze_body_drops::Part {
+            path: field_slice
+                .get(blaze_own::blaze_int::idx(s)..blaze_own::blaze_int::idx(e))
+                .unwrap_or(&[]),
+            state,
+        });
+    }
+    let part_slice = parts.as_slice();
+    let mut variants: AVec<'_, blaze_body_drops::VariantDrop<'_>> =
+        AVec::with_capacity_in(variant_spans.len(), scratch);
+    for &(variant, discr, ps, pe) in variant_spans.iter() {
+        variants.push(blaze_body_drops::VariantDrop {
+            variant,
+            discr,
+            parts: part_slice
+                .get(blaze_own::blaze_int::idx(ps)..blaze_own::blaze_int::idx(pe))
+                .unwrap_or(&[]),
+        });
+    }
+
+    let drop_facts = DropWithBodyFacts {
+        body: verified,
         tys,
-        |ty| classify_needs_drop_simple(program, fn_index, verified, tys, ty, scratch, 0),
-        |ty, proj_step| project_body_ty(verified, tys, ty, proj_step),
-        |stmt| dw_plans.plan_for(stmt),
-        dw_plans.tree(),
-        scratch,
-    )
-    .map_err(|err| blaze_build::BuildError::Malformed {
-        what: match err {
-            blaze_body_drops::ElabError::Copy { .. } => "blaze-body-drops elaborate refused DropWith body: Copy",
-            blaze_body_drops::ElabError::Build(_) => "blaze-body-drops elaborate refused DropWith body: Build",
-            blaze_body_drops::ElabError::PlaceType { .. } => "blaze-body-drops elaborate refused DropWith body: PlaceType",
-            blaze_body_drops::ElabError::BadPart { .. } => "blaze-body-drops elaborate refused DropWith body: BadPart",
-            blaze_body_drops::ElabError::EntryReentered { .. } => "blaze-body-drops elaborate refused DropWith body: EntryReentered",
-            blaze_body_drops::ElabError::Row(_) => "blaze-body-drops elaborate refused DropWith body: Row",
-            blaze_body_drops::ElabError::DropWithMissingContext { .. } => "blaze-body-drops elaborate refused DropWith body: MissingContext",
-            blaze_body_drops::ElabError::DropWithAmbiguousContext { .. } => "blaze-body-drops elaborate refused DropWith body: AmbiguousContext",
-        },
-    })?;
+        bool_ty,
+        states: drop_states.as_slice(),
+        parts: part_slice,
+        variants: variants.as_slice(),
+        dw_plans: &dw_plans,
+        classify_needs_drop: |ty| classify_needs_drop_simple(program, fn_index, verified, tys, ty, scratch, 0),
+    };
+    let elab = blaze_body_drops::elaborate(verified, &drop_facts, scratch)
+        .map_err(|err| blaze_build::BuildError::Malformed {
+            what: match err {
+                blaze_body_drops::ElabError::Copy { .. } => "blaze-body-drops elaborate refused DropWith body: Copy",
+                blaze_body_drops::ElabError::Build(_) => "blaze-body-drops elaborate refused DropWith body: Build",
+                blaze_body_drops::ElabError::PlaceType { .. } => "blaze-body-drops elaborate refused DropWith body: PlaceType",
+                blaze_body_drops::ElabError::BadPart { .. } => "blaze-body-drops elaborate refused DropWith body: BadPart",
+                blaze_body_drops::ElabError::EntryReentered { .. } => "blaze-body-drops elaborate refused DropWith body: EntryReentered",
+                blaze_body_drops::ElabError::Row(_) => "blaze-body-drops elaborate refused DropWith body: Row",
+                blaze_body_drops::ElabError::DropWithMissingContext { .. } => "blaze-body-drops elaborate refused DropWith body: MissingContext",
+                blaze_body_drops::ElabError::DropWithAmbiguousContext { .. } => "blaze-body-drops elaborate refused DropWith body: AmbiguousContext",
+            },
+        })?;
 
     let elab_verified = bd::verify(&elab)
         .map_err(|_| blaze_build::BuildError::Malformed { what: "elaborated DropWith body failed verify" })?;
@@ -3140,5 +4403,103 @@ mod tests {
         needs.clear();
         resolve_all_needs(&lookup, store.view(), store.view(), vec_txn, &mut needs, alloc);
         assert!(needs.is_empty(), "Vec<Txn> (no DropWith on Txn) must NOT match");
+    }
+
+    #[test]
+    fn brand_compatible_in_flow_equates_mutual_known_and_rejects_distinct_brands() {
+        let heap = blaze_own::testing::heap();
+        let alloc = heap.alloc();
+
+        let span = fl::Span { lo: 0, hi: 0 };
+
+        // 1. Distinct un-equated placeholders: MUST be rejected (soundness control).
+        let mut b1 = fl::FlowBuilder::new_in(4, 2, alloc);
+        let o0 = b1.origin(true);
+        let o1 = b1.origin(true);
+        let o2 = b1.origin(true);
+        b1.mentions(1, o0);
+        b1.mentions(2, o1);
+        b1.mentions(3, o2);
+        let bb1 = b1.block();
+        b1.start(bb1);
+        let _ = b1.ret(span);
+        let flow_none = b1.finish().expect("flow_none valid");
+        assert!(
+            !brand_compatible_in_flow(&flow_none, fl::Local(1), fl::Local(2), alloc),
+            "distinct placeholder brands with no equality bound must be incompatible"
+        );
+
+        // 2. One-way outlives (`o0: o1` without `o1: o0`): MUST still be rejected (invariant brands).
+        let mut b2 = fl::FlowBuilder::new_in(4, 2, alloc);
+        let o0 = b2.origin(true);
+        let o1 = b2.origin(true);
+        b2.mentions(1, o0);
+        b2.mentions(2, o1);
+        b2.known(o0, o1);
+        let bb2 = b2.block();
+        b2.start(bb2);
+        let _ = b2.ret(span);
+        let flow_one_way = b2.finish().expect("flow_one_way valid");
+        assert!(
+            !brand_compatible_in_flow(&flow_one_way, fl::Local(1), fl::Local(2), alloc),
+            "one-way outlives bound must NOT equate distinct invariant brands"
+        );
+
+        // 3. Mutual `known` equality (`o0: o1` AND `o1: o0`): MUST equate `o0` and `o1` while still
+        //    rejecting unrelated brand `o2`.
+        let mut b3 = fl::FlowBuilder::new_in(4, 2, alloc);
+        let o0 = b3.origin(true);
+        let o1 = b3.origin(true);
+        let o2 = b3.origin(true);
+        b3.mentions(1, o0);
+        b3.mentions(2, o1);
+        b3.mentions(3, o2);
+        b3.known(o0, o1);
+        b3.known(o1, o0);
+        let bb3 = b3.block();
+        b3.start(bb3);
+        let _ = b3.ret(span);
+        let flow_eq = b3.finish().expect("flow_eq valid");
+        assert!(
+            brand_compatible_in_flow(&flow_eq, fl::Local(1), fl::Local(2), alloc),
+            "mutually equated placeholder brands must be compatible"
+        );
+        assert!(
+            !brand_compatible_in_flow(&flow_eq, fl::Local(1), fl::Local(3), alloc),
+            "unrelated third brand must remain incompatible"
+        );
+    }
+
+    #[test]
+    fn fn_consumes_mask_parses_fn_and_param_attrs_and_ignores_comments_and_body() {
+        assert_eq!(
+            fn_consumes_mask("#[inline]\n#[blaze::consumes]\npub fn free<A: Allocator>(self, alloc: &BrandedAlloc<'id, A>) {}"),
+            (true, 0),
+        );
+        assert_eq!(
+            fn_consumes_mask("pub fn close(#[blaze::consumes] self) {}"),
+            (false, 0b1),
+        );
+        assert_eq!(
+            fn_consumes_mask("pub fn take<T>(a: u32, #[blaze::consumes] b: Vec<(u8, u16)>, c: u32) {}"),
+            (false, 0b10),
+        );
+        // Negative controls: doc comments and string literals inside body must NEVER trigger consumes.
+        assert_eq!(
+            fn_consumes_mask("/// #[blaze::consumes]\npub fn plain(self, cx: &Ctx) { let _ = \"#[blaze::consumes]\"; }"),
+            (false, 0),
+        );
+    }
+
+    #[test]
+    fn known_discr_lattice_meet_and_allows() {
+        assert!(KnownDiscr::Exact(1).allows(1));
+        assert!(!KnownDiscr::Exact(1).allows(0));
+        assert!(KnownDiscr::Not(1).allows(0));
+        assert!(!KnownDiscr::Not(1).allows(1));
+        assert!(KnownDiscr::Exact(0).meet(KnownDiscr::Exact(1)) == KnownDiscr::Unknown);
+        assert!(KnownDiscr::Exact(0).meet(KnownDiscr::Not(1)) == KnownDiscr::Not(1));
+        assert!(KnownDiscr::Unreached.meet(KnownDiscr::Exact(2)) == KnownDiscr::Exact(2));
+        assert!(KnownDiscr::Unknown.allows(0) && KnownDiscr::Unknown.allows(1));
     }
 }
