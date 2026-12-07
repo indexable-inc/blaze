@@ -3712,20 +3712,27 @@ impl<'a, A: Allocator + Clone> LirSink<A> for DirectFastIselSink<'a> {
         u32_of(self.vals.len()).unwrap_or(u32::MAX)
     }
 
-    fn finish(mut self, _tables: LirTables<A>, _places: &[u32]) -> Result<Self::Out, BuildError> {
+    fn finish(self, _tables: LirTables<A>, _places: &[u32]) -> Result<Self::Out, BuildError> {
+        Ok(self.finish_selection())
+    }
+}
+
+impl<'a> DirectFastIselSink<'a> {
+    /// Finish after consuming the instruction stream and its borrowed tables.
+    pub fn finish_selection(mut self) -> Result<DirectIselOut<'a>, DirectIselError> {
         if let Some(err) = self.error {
-            return Ok(Err(err));
+            return Err(err);
         }
         if self.cur_block_open {
             self.mfunc.end_block(self.cur_mblk);
             self.cur_block_open = false;
         }
         if self.mfunc.block_order.is_empty() {
-            return Ok(Err(DirectIselError::UnsupportedOp {
+            return Err(DirectIselError::UnsupportedOp {
                 op: Op::Return,
                 inst: 0,
                 what: "empty function with no begun blocks",
-            }));
+            });
         }
 
         // 1. Finalize blocks and deferred address recipes with the outgoing argument area known.
@@ -3741,17 +3748,17 @@ impl<'a, A: Allocator + Clone> LirSink<A> for DirectFastIselSink<'a> {
         {
             Some(v) => v,
             None => {
-                return Ok(Err(DirectIselError::Tier(TierError::TooLarge {
+                return Err(DirectIselError::Tier(TierError::TooLarge {
                     tier: TierName::Optimizer,
                     what: "stack frame",
-                })));
+                }));
             }
         };
 
         // 2. Bind per-call IPRA CallClobbers & run single-pass bitmask fast register allocator.
         let mfunc_call_clobbers = match bind_call_clobbers(&self.mfunc, self.alloc) {
             Ok(c) => c,
-            Err(e) => return Ok(Err(DirectIselError::Tier(e))),
+            Err(e) => return Err(DirectIselError::Tier(e)),
         };
         let mut mverify_runs: u32 = 0;
         let mra_opts = MRaOpts {
@@ -3781,7 +3788,7 @@ impl<'a, A: Allocator + Clone> LirSink<A> for DirectFastIselSink<'a> {
         };
         let (mra_out, traffic) = match allocation {
             Ok(o) => o,
-            Err(e) => return Ok(Err(DirectIselError::Tier(map_mra_err(e, true, None)))),
+            Err(e) => return Err(DirectIselError::Tier(map_mra_err(e, true, None))),
         };
 
         // 3. Insert exact AAPCS64 prologue/epilogue & patch incoming stack-arg offsets.
@@ -3800,17 +3807,17 @@ impl<'a, A: Allocator + Clone> LirSink<A> for DirectFastIselSink<'a> {
             self.alloc,
         ) {
             Ok(f) => f,
-            Err(e) => return Ok(Err(DirectIselError::Tier(e))),
+            Err(e) => return Err(DirectIselError::Tier(e)),
         };
 
         // 4. Mandatory PostRa structural verification + 1-pass preverified binary encoding.
         mverify_runs += 1;
         if let Err(e) = mverify(&self.mfunc) {
-            return Ok(Err(DirectIselError::Tier(mverify_refusal(VerifyStage::PostRa, e, None))));
+            return Err(DirectIselError::Tier(mverify_refusal(VerifyStage::PostRa, e, None)));
         }
         let encoded = match mencode_preverified(&self.mfunc, self.alloc) {
             Ok(e) => e,
-            Err(e) => return Ok(Err(DirectIselError::Tier(map_encode_err(e)))),
+            Err(e) => return Err(DirectIselError::Tier(map_encode_err(e))),
         };
 
         // 5. Assemble final `Emitted<'a>` code record.
@@ -3832,10 +3839,10 @@ impl<'a, A: Allocator + Clone> LirSink<A> for DirectFastIselSink<'a> {
             self.alloc,
         ) {
             Ok(em) => em,
-            Err(e) => return Ok(Err(DirectIselError::Tier(e))),
+            Err(e) => return Err(DirectIselError::Tier(e)),
         };
 
-        Ok(Ok(DirectIselOut {
+        Ok(DirectIselOut {
             emitted,
             clobbers: frame_info.final_clobbers,
             stats: DirectIselStats {
@@ -3854,7 +3861,7 @@ impl<'a, A: Allocator + Clone> LirSink<A> for DirectFastIselSink<'a> {
                 folded_addrs: self.folded_addrs,
                 folded_imms: self.folded_imms,
             },
-        }))
+        })
     }
 }
 

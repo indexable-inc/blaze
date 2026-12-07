@@ -5,7 +5,7 @@
 # by scripts/src/bin/thirdparty.rs (`{"command": "write"}`), and its `check` refuses a
 # list that is not as `write` writes it; read by the ambient tool's no_std check (D173).
 # crate	third_party	depends_on
-crates/blaze-air	0	crates/blaze-code,crates/blaze-emit,crates/blaze-format,crates/blaze-ids,crates/blaze-launch-rt,crates/blaze-lir,crates/blaze-own,crates/blaze-tier,crates/blaze-zir
+crates/blaze-air	0	crates/blaze-emit,crates/blaze-format,crates/blaze-ids,crates/blaze-launch-rt,crates/blaze-lir,crates/blaze-own,crates/blaze-tier,crates/blaze-zir
 crates/blaze-algebra	0	crates/blaze-hash,crates/blaze-math,crates/blaze-own
 crates/blaze-alloc-count	0	-
 crates/blaze-answer	0	crates/blaze-drive,crates/blaze-id,crates/blaze-own
@@ -17,13 +17,8 @@ crates/blaze-base-tools	0	crates/blaze-blake3,crates/blaze-data,crates/blaze-hex
 crates/blaze-base64	0	crates/blaze-own
 crates/blaze-bitflags	0	-
 crates/blaze-blake3	0	crates/blaze-int
-crates/blaze-body	0	crates/blaze-format-core,crates/blaze-hash,crates/blaze-hex,crates/blaze-own,crates/blaze-typeck
-crates/blaze-body-build	0	crates/blaze-body,crates/blaze-build,crates/blaze-lir,crates/blaze-own,crates/blaze-typeck
-crates/blaze-body-drops	0	crates/blaze-air,crates/blaze-body,crates/blaze-flow,crates/blaze-own
-crates/blaze-body-eval	0	crates/blaze-body,crates/blaze-build,crates/blaze-consteval,crates/blaze-ids,crates/blaze-own,crates/blaze-typeck
-crates/blaze-body-lower	0	crates/blaze-body,crates/blaze-own,crates/blaze-typeck
 crates/blaze-borrow	0	crates/blaze-air,crates/blaze-flow,crates/blaze-own,crates/blaze-query,crates/blaze-typeck
-crates/blaze-build	0	crates/blaze-body,crates/blaze-borrow,crates/blaze-code,crates/blaze-emit,crates/blaze-format-core,crates/blaze-ids,crates/blaze-launch-rt,crates/blaze-lir,crates/blaze-own,crates/blaze-state,crates/blaze-typeck
+crates/blaze-build	0	crates/blaze-air,crates/blaze-borrow,crates/blaze-code,crates/blaze-emit,crates/blaze-flow,crates/blaze-format-core,crates/blaze-ids,crates/blaze-launch-rt,crates/blaze-lir,crates/blaze-own,crates/blaze-state,crates/blaze-typeck
 crates/blaze-build-script	0	crates/blaze-expand,crates/blaze-git-fetch,crates/blaze-hex,crates/blaze-ids,crates/blaze-json,crates/blaze-own,crates/blaze-pins,crates/blaze-spawn,crates/blaze-surface,crates/blaze-unit-graph
 crates/blaze-bytes	0	crates/blaze-mem
 crates/blaze-bzip2	0	crates/blaze-own,crates/blaze-text
@@ -40,7 +35,7 @@ crates/blaze-causal	0	crates/blaze-columns,crates/blaze-data,crates/blaze-int,cr
 crates/blaze-cbor	0	crates/blaze-data,crates/blaze-own
 crates/blaze-cert	0	crates/blaze-blake3,crates/blaze-int,crates/blaze-own,crates/blaze-solve
 crates/blaze-check	0	crates/blaze-rng,crates/blaze-sys
-crates/blaze-cli	0	crates/blaze-answer,crates/blaze-api,crates/blaze-apple-sdk,crates/blaze-blake3,crates/blaze-body,crates/blaze-build-script,crates/blaze-cap,crates/blaze-cas,crates/blaze-causal,crates/blaze-cert,crates/blaze-cli-spec,crates/blaze-code,crates/blaze-code-db,crates/blaze-codemod,crates/blaze-comptime-sys,crates/blaze-core,crates/blaze-data,crates/blaze-drive,crates/blaze-emit,crates/blaze-engine,crates/blaze-env,crates/blaze-expand,crates/blaze-export,crates/blaze-fetch,crates/blaze-git,crates/blaze-git-fetch,crates/blaze-h1,crates/blaze-hash,crates/blaze-hex,crates/blaze-http,crates/blaze-id,crates/blaze-ids,crates/blaze-keyed,crates/blaze-ladder,crates/blaze-launch,crates/blaze-lex,crates/blaze-lint,crates/blaze-lir,crates/blaze-manifest,crates/blaze-mcp,crates/blaze-mem,crates/blaze-meter,crates/blaze-native,crates/blaze-own,crates/blaze-paths,crates/blaze-proc-macro,crates/blaze-remote,crates/blaze-repl,crates/blaze-report,crates/blaze-run,crates/blaze-scope,crates/blaze-screen,crates/blaze-sha256,crates/blaze-std,crates/blaze-surface,crates/blaze-sys,crates/blaze-text,crates/blaze-tier,crates/blaze-toml,crates/blaze-toolchain,crates/blaze-typeck,crates/blaze-unit-graph,crates/blaze-world,crates/blaze-ws-query,crates/blaze-zir,crates/edition,crates/parser
+crates/blaze-cli	0	crates/blaze-air,crates/blaze-answer,crates/blaze-api,crates/blaze-apple-sdk,crates/blaze-blake3,crates/blaze-build-script,crates/blaze-cap,crates/blaze-cas,crates/blaze-causal,crates/blaze-cert,crates/blaze-cli-spec,crates/blaze-code,crates/blaze-code-db,crates/blaze-codemod,crates/blaze-comptime-sys,crates/blaze-core,crates/blaze-data,crates/blaze-drive,crates/blaze-emit,crates/blaze-engine,crates/blaze-env,crates/blaze-expand,crates/blaze-export,crates/blaze-fetch,crates/blaze-git,crates/blaze-git-fetch,crates/blaze-h1,crates/blaze-hash,crates/blaze-hex,crates/blaze-http,crates/blaze-id,crates/blaze-ids,crates/blaze-keyed,crates/blaze-ladder,crates/blaze-launch,crates/blaze-lex,crates/blaze-lint,crates/blaze-lir,crates/blaze-manifest,crates/blaze-mcp,crates/blaze-mem,crates/blaze-meter,crates/blaze-native,crates/blaze-own,crates/blaze-paths,crates/blaze-proc-macro,crates/blaze-remote,crates/blaze-repl,crates/blaze-report,crates/blaze-run,crates/blaze-scope,crates/blaze-screen,crates/blaze-sha256,crates/blaze-std,crates/blaze-surface,crates/blaze-sys,crates/blaze-text,crates/blaze-tier,crates/blaze-toml,crates/blaze-toolchain,crates/blaze-typeck,crates/blaze-unit-graph,crates/blaze-world,crates/blaze-ws-query,crates/blaze-zir,crates/edition,crates/parser
 crates/blaze-cli-spec	0	crates/blaze-own,crates/blaze-std
 crates/blaze-code	0	crates/blaze-hex,crates/blaze-ids,crates/blaze-leb128,crates/blaze-own
 crates/blaze-code-db	0	crates/blaze-blake3,crates/blaze-codemod,crates/blaze-git,crates/blaze-git-fetch,crates/blaze-id,crates/blaze-item-merkle,crates/blaze-lex,crates/blaze-own,crates/blaze-std,crates/blaze-surface,crates/blaze-world,crates/blaze-zir
@@ -57,7 +52,7 @@ crates/blaze-deflate	0	crates/blaze-own
 crates/blaze-drive	0	crates/blaze-fetch,crates/blaze-hash,crates/blaze-hex,crates/blaze-id,crates/blaze-ids,crates/blaze-manifest,crates/blaze-own,crates/blaze-text,crates/blaze-unit-graph
 crates/blaze-ecs	0	crates/blaze-data,crates/blaze-hex,crates/blaze-int,crates/blaze-json,crates/blaze-math,crates/blaze-own,crates/blaze-tab
 crates/blaze-ed25519	0	crates/blaze-int,crates/blaze-own
-crates/blaze-effects	0	crates/blaze-body,crates/blaze-cap,crates/blaze-int,crates/blaze-own,crates/blaze-ty
+crates/blaze-effects	0	crates/blaze-air,crates/blaze-cap,crates/blaze-ids,crates/blaze-int,crates/blaze-own,crates/blaze-ty
 crates/blaze-emit	0	crates/blaze-blake3,crates/blaze-code,crates/blaze-lir,crates/blaze-own,crates/blaze-sfi-verify,crates/blaze-tier
 crates/blaze-engine	0	crates/blaze-answer,crates/blaze-drive,crates/blaze-hash,crates/blaze-id,crates/blaze-own,crates/blaze-sort
 crates/blaze-env	0	crates/blaze-blake3,crates/blaze-hex,crates/blaze-lex,crates/blaze-own,crates/blaze-sha256,crates/blaze-text
@@ -87,7 +82,7 @@ crates/blaze-item-merkle	0	crates/blaze-blake3,crates/blaze-id,crates/blaze-lex,
 crates/blaze-json	0	crates/blaze-base64,crates/blaze-data,crates/blaze-own,crates/blaze-text
 crates/blaze-keyed	0	crates/blaze-format,crates/blaze-hex,crates/blaze-ids
 crates/blaze-kit	0	crates/blaze-hash,crates/blaze-int,crates/blaze-leb128,crates/blaze-own
-crates/blaze-ladder	0	crates/blaze-ask,crates/blaze-body,crates/blaze-body-build,crates/blaze-body-drops,crates/blaze-body-eval,crates/blaze-body-lower,crates/blaze-borrow,crates/blaze-build,crates/blaze-build-script,crates/blaze-code,crates/blaze-consteval,crates/blaze-core,crates/blaze-drive,crates/blaze-effects,crates/blaze-emit,crates/blaze-engine,crates/blaze-expand,crates/blaze-export,crates/blaze-fetch,crates/blaze-flow,crates/blaze-hash,crates/blaze-hex,crates/blaze-id,crates/blaze-ids,crates/blaze-impls,crates/blaze-launch,crates/blaze-launch-rt,crates/blaze-lir,crates/blaze-lower,crates/blaze-manifest,crates/blaze-mem,crates/blaze-native,crates/blaze-own,crates/blaze-paths,crates/blaze-run,crates/blaze-scope,crates/blaze-solve,crates/blaze-std,crates/blaze-surface,crates/blaze-sys,crates/blaze-tier,crates/blaze-toolchain,crates/blaze-typeck,crates/blaze-unit-graph,crates/blaze-zir,crates/edition,crates/parser
+crates/blaze-ladder	0	crates/blaze-air,crates/blaze-ask,crates/blaze-borrow,crates/blaze-build,crates/blaze-build-script,crates/blaze-code,crates/blaze-consteval,crates/blaze-core,crates/blaze-drive,crates/blaze-effects,crates/blaze-emit,crates/blaze-engine,crates/blaze-expand,crates/blaze-export,crates/blaze-fetch,crates/blaze-flow,crates/blaze-format,crates/blaze-hash,crates/blaze-hex,crates/blaze-id,crates/blaze-ids,crates/blaze-impls,crates/blaze-launch,crates/blaze-launch-rt,crates/blaze-lir,crates/blaze-lower,crates/blaze-manifest,crates/blaze-mem,crates/blaze-native,crates/blaze-own,crates/blaze-paths,crates/blaze-run,crates/blaze-scope,crates/blaze-solve,crates/blaze-std,crates/blaze-surface,crates/blaze-sys,crates/blaze-tier,crates/blaze-toolchain,crates/blaze-typeck,crates/blaze-unit-graph,crates/blaze-zir,crates/edition,crates/parser
 crates/blaze-launch	0	crates/blaze-cbor,crates/blaze-hex,crates/blaze-leb128,crates/blaze-own
 crates/blaze-launch-rt	0	crates/blaze-base64,crates/blaze-blake3,crates/blaze-check,crates/blaze-code,crates/blaze-comptime-sys,crates/blaze-core,crates/blaze-hex,crates/blaze-launch,crates/blaze-leb128,crates/blaze-native,crates/blaze-own,crates/blaze-paths,crates/blaze-queue,crates/blaze-run,crates/blaze-sha1,crates/blaze-sys,crates/blaze-tier
 crates/blaze-launcher	0	crates/blaze-comptime,crates/blaze-comptime-sys,crates/blaze-core,crates/blaze-export,crates/blaze-hex,crates/blaze-launch,crates/blaze-launch-rt,crates/blaze-own,crates/blaze-std,crates/blaze-sys,crates/blaze-text

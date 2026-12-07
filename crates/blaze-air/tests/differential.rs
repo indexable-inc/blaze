@@ -24,7 +24,8 @@ use blaze_air::{
     compile,
 };
 use blaze_sim::{Broken, Config, Planted, Tape};
-use blaze_zir::{Alloc, DropWith, Heap, LinearGuard, ZirFile};
+use blaze_own::{Alloc, DropWith, Heap, LinearGuard};
+use blaze_zir::ZirFile;
 
 #[derive(Debug)]
 struct Observation {

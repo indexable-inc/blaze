@@ -1016,6 +1016,13 @@ macro_rules! define_tables {
             }
         }
 
+        impl<'a> View<'a> {
+            /// Borrows the metadata for an instruction sink without copying its tables.
+            pub fn tables(&self) -> LirTablesView<'a> {
+                LirTablesView { head: self.head, $( $name: self.$name, )* }
+            }
+        }
+
         impl<A: Allocator> Func<A> {
             /// Zero-copy assembly of a full [`Func<A>`] from [`LirTables<A>`] and the 9
             /// per-instruction/block op columns.

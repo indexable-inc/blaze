@@ -18,6 +18,8 @@
 //! An attribute's name stands right after its `[`, inside `unsafe(..)`, and after each comma of
 //! a `cfg_attr(..)`'s arguments past the predicate, at any nesting of `cfg_attr`.
 
+#![blaze::spelling_table = "builtin attributes classified directly from the token stream"]
+
 use blaze_surface::ItemFlags;
 use blaze_surface::tool_attrs::TOOLS;
 use parser::SyntaxKind::{self, *};

@@ -44,8 +44,8 @@ pub struct AirToSink;
 
 impl AirToSink {
     /// Walks the block directory and instruction columns exactly once.
-    /// Requires a prior verification proof. Adapter state is entirely on
-    /// the stack and all variable-length payloads are borrowed slices.
+    /// Requires a prior verification proof. This walk allocates nothing and
+    /// borrows every variable-length payload from AIR.
     pub fn emit<S: SsaSink>(air: &VerifiedAir<'_, StageB>, sink: &mut S) -> Result<(), S::Error> {
         let f = air.func;
         sink.begin_function(AirLayout {

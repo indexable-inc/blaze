@@ -87,12 +87,15 @@ const RECURSION_NEW_LAYER: [&str; 15] = [
 ];
 
 const COMPILER: &[&str] = &[
+    "blaze-air",
+    "blaze-zir",
     "blaze-lower",
     "blaze-scope",
     "blaze-expand",
     "blaze-typeck",
     "blaze-solve",
     "blaze-borrow",
+    "blaze-flow",
     "blaze-build",
     "blaze-ladder",
     "blaze-emit",
@@ -100,11 +103,10 @@ const COMPILER: &[&str] = &[
     "blaze-export",
     "blaze-lint",
     "blaze-proc-macro",
-    "blaze-body",
 ];
 
 fn compiler(krate: &str) -> bool {
-    COMPILER.contains(&krate) || krate.starts_with("blaze-body-")
+    COMPILER.contains(&krate)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]

@@ -4,7 +4,9 @@
 # `none`, persisted with no such test yet, so a change of its value is refused until one is written and named;
 # or `not persisted: <why>`. Checked by scripts/src/bin/layouts.rs in CI.
 # file	const	verdict
-crates/blaze-air/src/record.rs	MAGIC	none
+crates/blaze-air/src/record.rs	STAGE_B_SCHEMA	none
+crates/blaze-air/src/tys.rs	BZAIR_MAGIC	none
+crates/blaze-air/src/tys.rs	BZAIR_VERSION	none
 crates/blaze-answer/src/lib.rs	FORMAT	none
 crates/blaze-answer/src/lib.rs	ROOT_MAGIC	none
 crates/blaze-answer/src/lib.rs	SEGMENT_MAGIC	none
@@ -13,8 +15,6 @@ crates/blaze-arrow-ipc/src/lib.rs	MAGIC	none
 crates/blaze-arrow-ipc/src/write.rs	SCHEMA	none
 crates/blaze-arrow-ipc/src/write.rs	VERSION	none
 crates/blaze-audit/src/report.rs	VERSION	none
-crates/blaze-body/src/kept.rs	KEPT_VERSION	none
-crates/blaze-body/src/record.rs	VERSION	test rejects_previous_version
 crates/blaze-build-script/src/c_tasks.rs	AR_MAGIC	none
 crates/blaze-build-script/src/c_tasks.rs	FILE_RECORD_MAGIC	none
 crates/blaze-build-script/src/c_tasks.rs	PATH_SET_MAGIC	none
@@ -35,8 +35,6 @@ crates/blaze-cad/src/check.rs	CHECK_SCHEMA	none
 crates/blaze-cas/src/elias_fano.rs	MAGIC	none
 crates/blaze-cas/src/iblt.rs	MAGIC	not persisted: ephemeral reconciliation sketch on the remote wire
 crates/blaze-cas/src/iblt.rs	VERSION	not persisted: ephemeral reconciliation sketch on the remote wire
-crates/blaze-cas/src/plain/bloom.rs	MAGIC	test previous_bloom_version_is_ignored
-crates/blaze-cas/src/plain/bloom.rs	VERSION	test previous_bloom_version_is_ignored
 crates/blaze-cas/src/plain/bottom.rs	MAGIC	none
 crates/blaze-cas/src/plain/format.rs	COMPRESSED_MANIFEST_MAGIC	none
 crates/blaze-cas/src/plain/format.rs	FORMAT	test a_previous_layout_is_refused_by_name
@@ -48,6 +46,8 @@ crates/blaze-cas/src/plain/format.rs	SEGMENT_FORMAT	test refuses_previous_segmen
 crates/blaze-cas/src/plain/format.rs	SEGMENT_MAGIC	none
 crates/blaze-cas/src/plain/image.rs	FORMAT	none
 crates/blaze-cas/src/plain/image.rs	MAGIC	none
+crates/blaze-cas/src/plain/sidecar.rs	MAGIC	none
+crates/blaze-cas/src/plain/sidecar.rs	VERSION	none
 crates/blaze-cas/src/re_pgm.rs	MAGIC	none
 crates/blaze-cert/src/derivation.rs	MAGIC	none
 crates/blaze-cert/src/derivation.rs	VERSION	none
@@ -167,7 +167,6 @@ crates/blaze-fetch/src/remote_spec.rs	MAX_VERSION_BYTES	not persisted: in-memory
 crates/blaze-fetch/src/stream_exec.rs	BOOT_STREAM_MAGIC	none
 crates/blaze-fetch/src/stream_exec.rs	STREAM_MAGIC	none
 crates/blaze-fetch/src/stream_exec.rs	STREAM_VERSION	none
-crates/blaze-file-items/src/bp_tree.rs	MAGIC	none
 crates/blaze-fmt/src/cargo_fmt.rs	MESSAGE_FORMATS	not persisted: the values a flag takes
 crates/blaze-fmt/src/lib.rs	RUSTFMT_VERSION	not persisted: the rustfmt release followed
 crates/blaze-format-core/src/declared.rs	SCHEMA	none
@@ -310,6 +309,7 @@ crates/blaze-std/src/telemetry/sampler/symbols.rs	MH_MAGIC_64	none
 crates/blaze-std/src/wire.rs	VERSION	none
 crates/blaze-std/src/zip.rs	VERSION_MADE_BY_UNIX_20	not persisted: PKZIP archive header version constant
 crates/blaze-std/src/zip.rs	VERSION_NEEDED_20	not persisted: PKZIP archive header version constant
+crates/blaze-zir/src/bp_tree.rs	MAGIC	none
 crates/blaze-zir/src/record.rs	MAGIC	none
 crates/blaze-zir/src/record.rs	SCHEMA	none
 crates/blaze-zstd/src/lib.rs	SKIPPABLE_MAGIC_MAX	not persisted: RFC 8878 Zstandard frame format constant
@@ -401,11 +401,6 @@ crates/blaze-item-merkle/src/node.rs	NODE_MAGIC	none
 crates/blaze-item-merkle/src/node.rs	NODE_VERSION	none
 crates/blaze-item-merkle/src/tree.rs	TREE_MAGIC	none
 crates/blaze-item-merkle/src/tree.rs	TREE_VERSION	none
-crates/blaze-body-eval/src/bzcv.rs	BZCV_MAGIC	none
-crates/blaze-body-eval/src/bzcv.rs	BZCV_VERSION	none
-crates/blaze-body/src/code.rs	FORMAT_ARGS	none
-crates/blaze-body/src/unified.rs	UNIFIED_MAGIC	none
-crates/blaze-body/src/unified.rs	UNIFIED_VERSION	none
 crates/blaze-cli/src/boot_image.rs	MAGIC	none
 crates/blaze-cli/src/boot_image.rs	VERSION	none
 crates/blaze-cli/src/engine_check.rs	RESPLIT_SIDECAR_MAGIC	none

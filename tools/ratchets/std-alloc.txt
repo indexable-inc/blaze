@@ -11,8 +11,6 @@ blaze-air	4	0	14	90
 blaze-alloc-count	5	1	0	6
 blaze-audit	0	0	30	173
 blaze-blake3	2	0	0	19
-blaze-body-build	0	0	2	0
-blaze-body-eval	0	0	3	2
 blaze-bstd-convert	6	0	13	435
 blaze-build	1	1	0	141
 blaze-build-script	15	1	0	71

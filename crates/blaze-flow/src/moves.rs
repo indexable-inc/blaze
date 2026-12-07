@@ -1382,7 +1382,6 @@ fn maybe_uninit_at<A: Allocator>(flow: &Flow<A>, st: &Inits<A>, blk: Block, stmt
 
 /// Checks one statement `stmt` in reachable block `blk` against `st` and appends any findings to
 /// `out`, tracking intra-statement moved operands without copying full-place bitsets.
-#[allow(clippy::too_many_arguments)]
 fn check_stmt<A: Allocator>(
     flow: &Flow<A>,
     st: &Inits<A>,

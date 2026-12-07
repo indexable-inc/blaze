@@ -319,7 +319,6 @@ pub struct ComputeGraph<'a> {
     outputs: AVec<'a, ComputeNodeId>,
     dead: AVec<'a, bool>,
     tiles: AVec<'a, (ComputeNodeId, CuteTileAnnotation)>,
-    alloc: Alloc<'a>,
 }
 
 impl<'a> ComputeGraph<'a> {
@@ -331,14 +330,13 @@ impl<'a> ComputeGraph<'a> {
             outputs: AVec::new_in(alloc),
             dead: AVec::new_in(alloc),
             tiles: AVec::new_in(alloc),
-            alloc,
         }
     }
 
     /// Allocator handle backing this graph.
     #[inline]
     pub const fn allocator(&self) -> Alloc<'a> {
-        self.alloc
+        *self.nodes.allocator()
     }
 
     /// All nodes in topological insertion order (including dead nodes retained for stable IDs).

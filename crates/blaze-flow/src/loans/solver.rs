@@ -170,7 +170,6 @@ impl<A: Allocator + Copy> EdgeInputs<A> {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn deliver_edges<A: Allocator + Copy>(
     p: usize,
     q: usize,
@@ -633,7 +632,6 @@ fn is_origin_live_at<A: Allocator>(
 /// Polonius Alpha lazy unified-graph traversal for kept loans: explores reachable `(origin, point)`
 /// states strictly on demand from each kept loan's issue point `(row.origin, Mid(row.at))`,
 /// checking GEN/KILL conflicts at `Start(s)` and skipping unreachable dead `(origin, point)` pairs.
-#[allow(clippy::too_many_arguments)]
 fn lazy_traverse_loans<A: Allocator + Copy>(
     flow: &Flow<A>,
     facts: &Facts<A>,

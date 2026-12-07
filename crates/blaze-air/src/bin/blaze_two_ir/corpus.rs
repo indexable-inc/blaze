@@ -9,8 +9,8 @@ use blaze_air::{AirFunc, AirInstruction, AirLayout, AirToSink, SsaSink, StageB, 
 use blaze_air::native::{DirectAArch64Sink, NativeEmitError};
 use blaze_air::tys::{AirRecordInput, AirRecordView, encode_air_record, open_air_record};
 use blaze_emit::opt::direct_isel::DirectIselError;
-use blaze_own::{AVec, SharedAlloc, format_in};
-use blaze_zir::{Alloc, DropWith, Heap, ItemKind, LinearGuard, NONE, ZirFile, ZirView};
+use blaze_own::{AVec, Alloc, DropWith, Heap, LinearGuard, SharedAlloc, format_in};
+use blaze_zir::{ItemKind, NONE, ZirFile, ZirView};
 
 pub const RUNG3_CRATES: &[&str] = &["blaze-cli", "blaze-emit", "blaze-export"];
 

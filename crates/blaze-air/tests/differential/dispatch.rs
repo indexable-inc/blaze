@@ -1,7 +1,7 @@
 use super::{Divergence, Observation, compare, compile_fixture, control::ReplayStream, execute, lower_in_place, observe, reject_air, rejected};
 use blaze_air::{AirFunc, AirToSink, Error, Op, StageB};
 use blaze_sim::{Broken, Config, Planted, Tape};
-use blaze_zir::{Heap, LinearGuard};
+use blaze_own::{Heap, LinearGuard};
 
 #[path = "closures.rs"]
 mod closures;

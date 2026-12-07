@@ -51,7 +51,7 @@ fn controls_detect_wrong_closure_capture() {
 #[test]
 fn closure_capture_loans_and_moves_are_checked() {
     use crate::{Error, evaluate};
-    use blaze_zir::{Heap, LinearGuard};
+    use blaze_own::{Heap, LinearGuard};
 
     let mutable = "fn fixture(mut x: i64) -> i64 { let mut f = |n| { x = x + n; x }; f(2); f(3) }";
     assert_eq!(evaluate(mutable, &[10]).expect("exclusive capture").value, 15);

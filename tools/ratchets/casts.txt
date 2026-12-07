@@ -14,11 +14,6 @@ blaze-audit	6
 blaze-base-tools	1
 blaze-base64	3
 blaze-blake3	17
-blaze-body	195
-blaze-body-build	19
-blaze-body-drops	31
-blaze-body-eval	6
-blaze-body-lower	22
 blaze-borrow	43
 blaze-bstd-convert	9
 blaze-build	830

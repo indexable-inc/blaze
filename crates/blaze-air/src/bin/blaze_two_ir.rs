@@ -12,7 +12,8 @@ use blaze_air::{AirFunc, AirToSink, StageB, compile};
 use blaze_air::native::DirectAArch64Sink;
 #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
 use blaze_air::native::NativeFunction;
-use blaze_zir::{Alloc, DropWith, Heap, ItemKind, LinearGuard, ZirFile, ZirInst, ZirTag};
+use blaze_own::{Alloc, DropWith, Heap, LinearGuard};
+use blaze_zir::{ItemKind, ZirFile, ZirInst, ZirTag};
 
 #[path = "blaze_two_ir/corpus.rs"]
 mod corpus;

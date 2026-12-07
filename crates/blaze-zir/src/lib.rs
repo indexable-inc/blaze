@@ -4,7 +4,8 @@
 //!
 //! [`ZirFile::parse`] is the eager AIR entry point; [`lower_file`] outlines function bodies
 //! as raw token rows. [`ZirFile::lower_body`] produces a separate immutable body slab on demand.
-//! All growing operations take the caller's allocator capability and store no allocator.
+//! The file's ZIR columns grow with the caller's allocator capability and store no allocator.
+//! Declaration outlines and parser scratch still use allocator-carrying collections.
 #![no_std]
 #![feature(register_tool, custom_inner_attributes, portable_simd)]
 #![register_tool(blaze)]
@@ -30,7 +31,7 @@ mod syntax;
 mod tests;
 
 use blaze_own::cap::Vec;
-pub use blaze_own::{Alloc, DropWith, Heap, LinearGuard};
+pub use blaze_own::{Alloc, DropWith, LinearGuard};
 pub use blaze_tokens::{Ctx, CtxNode, NodeRow};
 pub use bp_tree::{BpTree, BpTreeBuilder, BpTreeError, BpTreeView};
 pub use expand::{ExpansionInput, RenderedItems};
@@ -362,7 +363,7 @@ pub struct ZirFile {
 }
 
 impl ZirFile {
-    /// AIR compatibility entry: only an explicit source argument; allocation is a capability.
+    /// Eagerly lower a source file, including its function bodies.
     pub fn parse(text: &str) -> Result<Self, ParseError> using alloc: Alloc<'_> {
         lower::parse(text, Edition::CURRENT, Extensions::NONE, false, false)
     }

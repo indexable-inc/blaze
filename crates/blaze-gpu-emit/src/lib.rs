@@ -13,8 +13,9 @@
 //! and minimal live shader + `#[comptime]` LUT hot-reload deltas ([`compile_shader_blob`],
 //! [`diff_shader_blobs`], [`diff_shader_and_const_blobs`]).
 //!
-//! Strictly `#![no_std]`, `#![blaze::sans_io]`, `#![forbid(unsafe_code)]`, zero third-party deps,
-//! and **zero stored allocators**.
+//! The emitter is `#![no_std]`, `#![blaze::sans_io]`, and `#![forbid(unsafe_code)]`.
+//! Structured GPU emission uses branded buffers. Compute optimization, differentiation, and
+//! reference evaluation still use allocator-carrying Blaze collections.
 
 #![no_std]
 #![feature(register_tool, custom_inner_attributes, allocator_api)]

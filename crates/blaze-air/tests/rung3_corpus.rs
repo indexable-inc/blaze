@@ -3,7 +3,7 @@
 #[path = "../src/bin/blaze_two_ir/corpus.rs"]
 mod corpus;
 
-use blaze_zir::Heap;
+use blaze_own::Heap;
 
 #[test]
 fn every_rung3_source_passes_and_real_functions_emit_native_code() {

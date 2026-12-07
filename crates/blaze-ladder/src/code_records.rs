@@ -50,13 +50,14 @@ use core::fmt;
 use std::boxed::Box;
 
 use blaze_air::lower_stage_b::VerifiedStageB;
-use blaze_air::sink_bridge::{SinkBridgeError, select_stage_b_cold_direct_isel, stage_b_hot_func_sink};
+use blaze_air::sink_bridge::{SinkBridgeError, select_stage_b_cold_direct_isel};
 use blaze_build::tls;
 use blaze_code::record::{Space, Symbol, Target, TrapRow, TrapSource};
 use blaze_emit::opt::direct_isel::{DirectFastIselSink, DirectIselError, DirectIselOpts};
 use blaze_emit::{AddressWord, CallMode, EmitError, EmitProfile, Isa, Named, Names, Os, Outside, RecordEmitError, emit_opt_record_measured, no_address_word};
 use blaze_ids::producer::{CodeBuilder, ProducerId};
 use blaze_ids::{ContentId, Hasher};
+use blaze_lir::func::{Conv, SigId, SigRec};
 use blaze_lir::{Block, Op, Ty, Verified};
 use blaze_own::cap::Vec as CapVec;
 use blaze_own::{AVec, Alloc, Vec};
@@ -809,21 +810,13 @@ impl<'a> CodeBody<'a> {
             Self::Lir(lir) => lir,
         }
     }
-
-    fn hot_lir<'out>(self, alloc: Alloc<'out>) -> Result<blaze_lir::VerifiedFunc<Alloc<'out>>, CodeRecordError> {
-        match self {
-            Self::Air(air) => stage_b_hot_func_sink(air, alloc),
-            Self::Lir(lir) => stage_b_hot_func_sink(&lir, alloc),
-        }.map_err(sink_error)
-    }
 }
 
 fn sink_error(error: SinkBridgeError) -> CodeRecordError {
     match error {
-        SinkBridgeError::Direct(DirectIselError::Tier(error)) | SinkBridgeError::Machine(error) => {
+        SinkBridgeError::Direct(DirectIselError::Tier(error)) => {
             tier_err_to_code_record(error)
         }
-        SinkBridgeError::Record(error) => CodeRecordError::Seal(error),
         error => CodeRecordError::AirSink(error),
     }
 }
@@ -862,10 +855,8 @@ pub(crate) fn try_emit_direct_fast_isel_a64<'a>(
     {
         return Ok(None);
     }
-    let fn_sig = view.sig(blaze_lir::func::SigId(view.head.sig));
-    if fn_sig.conv != blaze_lir::func::Conv::C as u8
-        || (fn_sig.bits & blaze_lir::func::SigRec::VARIADIC) != 0
-    {
+    let fn_sig = view.sig(SigId(view.head.sig));
+    if fn_sig.conv != Conv::C as u8 || (fn_sig.bits & SigRec::VARIADIC) != 0 {
         return Ok(None);
     }
 
@@ -892,6 +883,16 @@ pub(crate) fn try_emit_direct_fast_isel_a64<'a>(
                 | Op::ReduceUmin | Op::ReduceUmax | Op::ReduceSmin | Op::ReduceSmax
                 | Op::ReduceFadd | Op::ReduceFmul | Op::ReduceFmin | Op::ReduceFmax) {
                 return Ok(None);
+            }
+            if op == Op::Select && view.ty(view.operands(inst).value()) != Ty::I1 {
+                return Ok(None);
+            }
+            if matches!(op, Op::Call | Op::CallIndirect) {
+                let mut operands = view.operands(inst);
+                operands.word(); // Direct or indirect callee.
+                if view.sig(operands.sig()).bits & SigRec::VARIADIC != 0 {
+                    return Ok(None);
+                }
             }
             backward_edge |= has_back_edge_target(view, inst, op, block.0);
             let mut forward = false;
@@ -977,8 +978,7 @@ pub(crate) fn make_body_entry_with_vtables<'a, 'd>(
         )? {
             Some((rec, insts, _clobbers)) => (rec, insts, blaze_emit::Called::NONE, DirectIselAttempt::Hit),
             None => {
-                let lir = body.hot_lir(alloc)?;
-                let (rec, insts, called) = emit_opt_record_measured(lir.verified(), names, routines.places(), isa, traps, alloc)
+                let (rec, insts, called) = emit_opt_record_measured(body.verified(), names, routines.places(), isa, traps, alloc)
                     .map_err(|why| routines.refusal(why))?;
                 (rec, insts, called, DirectIselAttempt::Unsupported)
             }
@@ -1175,10 +1175,9 @@ pub fn emit_code_record_for_machine_with_profile_and_abi_tracked<'a, 'd>(
         match direct_res {
             Some((rec, _insts, clob)) => (rec, blaze_emit::Called::NONE, clob, Some(DirectIselAttempt::Hit)),
             None => {
-                let lir = CodeBody::Lir(func).hot_lir(alloc)?;
                 let (rec, _insts, called, clob) =
                     blaze_emit::emit_opt_record_for_machine_with_profile_and_abi(
-                        lir.verified(),
+                        func,
                         names,
                         routines.places(),
                         profile,
@@ -1191,12 +1190,6 @@ pub fn emit_code_record_for_machine_with_profile_and_abi_tracked<'a, 'd>(
             }
         }
     } else {
-        let lir = if abi_opts.machine.arch == Arch::Arm64 {
-            Some(CodeBody::Lir(func).hot_lir(alloc)?)
-        } else {
-            None
-        };
-        let func = lir.as_ref().map_or(func, blaze_lir::VerifiedFunc::verified);
         let (rec, _insts, called, clob) =
             blaze_emit::emit_opt_record_for_machine_with_profile_and_abi(
                 func,
@@ -1856,10 +1849,46 @@ impl<'s> RecordRun<'s> {
 }
 
 #[cfg(test)]
-mod x86_64_entry_tests {
-    use super::{EntryView, make_getter_entry, statics};
+mod entry_tests {
+    use super::{
+        DirectIselAttempt, EntryView, InstanceNames, emit_code_record_for_machine_with_profile_and_abi_tracked,
+        make_getter_entry, read_record, statics,
+    };
+    use crate::front2::builtins_shim::Routines;
     use crate::tls_index::make_ender_entry;
-    use blaze_emit::{Arch, Isa, Os};
+    use blaze_emit::{Arch, EmitProfile, Isa, Machine, OptRecordAbiOpts, Os};
+    use blaze_lir::builder::{MemAttrs, Param, Variadic};
+    use blaze_lir::func::Conv;
+    use blaze_lir::{BlockKind, Builder, Flags, IntCond, Scalar, Ty};
+
+    #[test]
+    fn aarch64_vector_predicate_select_uses_the_general_selector() {
+        let alloc = blaze_own::testing::heap().alloc();
+        let mut builder = Builder::new_in(64, alloc);
+        let sig = builder.sig(Conv::C, Variadic::No, &[Param::of(Ty::PTR), Param::of(Ty::PTR)], &[Param::of(Ty::I64)]);
+        builder.set_signature(sig);
+        let entry = builder.create_block(BlockKind::Normal);
+        builder.begin(entry);
+        let lhs = builder.param(Ty::PTR);
+        let rhs = builder.param(Ty::PTR);
+        let ty = Ty::vector(Scalar::I64, 2).expect("two i64 lanes");
+        let lhs = builder.load(ty, Flags::NONE, lhs, 0, MemAttrs::aligned(0));
+        let rhs = builder.load(ty, Flags::NONE, rhs, 0, MemAttrs::aligned(0));
+        let lanes = builder.icmp(IntCond::Sgt, lhs, rhs);
+        let selected = builder.select(Flags::NONE, lanes, lhs, rhs);
+        let result = builder.extract(selected, 1);
+        builder.ret(&[result]);
+        let func = builder.finish_verified().expect("verified vector select");
+
+        let machine = Machine { arch: Arch::Arm64, os: blaze_tier::Os::MacOs, features: 0 };
+        let names = InstanceNames { funcs: &[], statics: &[], c_statics: &[], vtables: &[], tls: &[] };
+        let (record, _, _, attempt) = emit_code_record_for_machine_with_profile_and_abi_tracked(
+            func.verified(), &names, Routines::NONE, &[], EmitProfile::Fast,
+            OptRecordAbiOpts::for_machine_fast(machine), alloc,
+        ).expect("general selector emits the vector-predicate function");
+        assert_eq!(attempt, Some(DirectIselAttempt::Unsupported));
+        assert!(!read_record(&record).expect("sealed AArch64 record").code().is_empty());
+    }
 
     #[test]
     fn x86_64_entries_emit_and_decode_as_bzcode10() {

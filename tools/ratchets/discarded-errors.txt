@@ -12,11 +12,6 @@ blaze-answer	4
 blaze-apple-sdk	2
 blaze-arrow-ipc	18
 blaze-audit	27
-blaze-body	56
-blaze-body-build	64
-blaze-body-drops	12
-blaze-body-eval	68
-blaze-body-lower	26
 blaze-borrow	68
 blaze-bstd-convert	355
 blaze-build	143

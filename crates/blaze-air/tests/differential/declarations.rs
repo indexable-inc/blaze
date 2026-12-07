@@ -1,7 +1,8 @@
 use super::{CheckStream, Divergence, Observation, compare, evaluate, guard_air, observe, reject_air, reject_record, rejected};
 use blaze_air::{AirFunc, AirToSink, StageB, compile};
 use blaze_sim::{Broken, Config, Tape};
-use blaze_zir::{DropWith, Heap, ItemKind, LinearGuard, ZirFile, blaze_flags, repr_flags};
+use blaze_own::{DropWith, Heap, LinearGuard};
+use blaze_zir::{ItemKind, ZirFile, blaze_flags, repr_flags};
 
 fn signatures(source: &str) -> Result<Vec<[u8; 32]>, Broken<Divergence>> {
     let alloc = Heap::process().alloc();

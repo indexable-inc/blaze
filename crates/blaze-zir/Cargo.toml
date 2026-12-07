@@ -22,8 +22,7 @@ blaze-ids.workspace = true
 blaze-leb128.workspace = true
 blaze-lex.workspace = true
 blaze-memchr.workspace = true
-# Heap is part of the AIR entry point's public API.
-blaze-own = { workspace = true, features = ["std"] }
+blaze-own.workspace = true
 blaze-surface.workspace = true
 blaze-tokens.workspace = true
 

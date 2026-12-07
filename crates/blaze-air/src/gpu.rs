@@ -1,7 +1,8 @@
 //! Stage A AIR GPU/ANE kernel RVSDG and shared compute vocabulary.
 //!
-//! All tables use zero-stored-allocator SoA storage ([`UnmanagedSoa`], [`UnmanagedVec`],
+//! RVSDG module tables use branded SoA storage ([`UnmanagedSoa`], [`UnmanagedVec`],
 //! [`UnmanagedString`]) with explicit [`BrandedAlloc`] growth and [`DropWith`] teardown.
+//! The separate [`ComputeGraph`] still uses allocator-carrying columns.
 
 #![blaze::sans_io]
 #![deny(blaze::sans_io_core)]

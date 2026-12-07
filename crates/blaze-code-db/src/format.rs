@@ -327,6 +327,8 @@ pub enum CodeDbError {
     LengthMismatch { declared: u64, actual: usize },
     /// UTF-8 path, ref name, or text field was not valid UTF-8.
     InvalidUtf8,
+    /// ZIR could not produce a Rust source item directory for ingest.
+    SourceOutline { what: &'static str },
     /// Sorted table in a record was not strictly ascending and unique.
     NotStrictlySorted,
     /// Wire enum tag was unrecognized.
@@ -408,6 +410,7 @@ impl fmt::Display for CodeDbError {
                 write!(f, "blaze-code-db: length mismatch (declared {declared}, actual {actual})")
             }
             CodeDbError::InvalidUtf8 => f.write_str("blaze-code-db: invalid UTF-8 in record"),
+            CodeDbError::SourceOutline { what } => write!(f, "blaze-code-db: {what}"),
             CodeDbError::NotStrictlySorted => {
                 f.write_str("blaze-code-db: record table is not strictly sorted and unique")
             }

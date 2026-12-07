@@ -37,7 +37,6 @@ dependencies = [
 name = "blaze-air"
 version = "0.0.0"
 dependencies = [
- "blaze-code",
  "blaze-emit",
  "blaze-format",
  "blaze-ids",

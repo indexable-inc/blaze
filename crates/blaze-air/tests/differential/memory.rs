@@ -2,8 +2,8 @@ use super::{
     Divergence, Observation, compare, evaluate, execute, lower_fixture, reject_air, rejected,
 };
 use blaze_air::{Error, Op};
+use blaze_own::{DropWith, Heap};
 use blaze_sim::{Broken, Config, Planted, Tape};
-use blaze_zir::{DropWith, Heap};
 
 blaze_sim::plants! {
     enum ArrayPlant breaks Divergence {

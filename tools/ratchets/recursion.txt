@@ -7,8 +7,6 @@
 bgit	9
 blaze-air	3
 blaze-blake3	2
-blaze-body-drops	3
-blaze-body-lower	1
 blaze-bstd-convert	5
 blaze-build-script	3
 blaze-c	4

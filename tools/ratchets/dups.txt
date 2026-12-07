@@ -13,10 +13,6 @@ blaze-ask	4
 blaze-audit	4
 blaze-base-tools	4
 blaze-blake3	7
-blaze-body	21
-blaze-body-build	16
-blaze-body-eval	9
-blaze-body-lower	21
 blaze-borrow	9
 blaze-bstd-convert	10
 blaze-build	60

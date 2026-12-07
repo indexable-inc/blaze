@@ -50,18 +50,22 @@ impl fmt::Display for SinkBridgeError {
 impl core::error::Error for SinkBridgeError {}
 
 mod proof {
-    use super::{CoroutineDrop, StageB, Verified, VerifiedAir, VerifiedStageB};
+    use super::{StageB, Verified, VerifiedAir, VerifiedStageB};
 
     pub trait Sealed {}
     impl Sealed for Verified<'_> {}
     impl Sealed for VerifiedStageB<'_> {}
     impl Sealed for VerifiedAir<'_, StageB> {}
-    impl Sealed for CoroutineDrop<'_> {}
 }
 
 /// A checked AIR body that can feed a stateful LIR consumer.
 pub trait AirLirStream: proof::Sealed {
     fn pointer_width(&self) -> u32;
+
+    /// Full Stage B and rewritten LIR already have a complete, verified stream.
+    fn verified_lir(&self) -> Option<Verified<'_>> {
+        None
+    }
 
     fn stream_lir<'a, S: LirSink<Alloc<'a>>>(
         &self,
@@ -95,6 +99,10 @@ impl AirLirStream for VerifiedStageB<'_> {
         self.verified().view().head.ptr_bits
     }
 
+    fn verified_lir(&self) -> Option<Verified<'_>> {
+        Some(self.verified())
+    }
+
     fn stream_lir<'a, S: LirSink<Alloc<'a>>>(
         &self,
         sink: S,
@@ -111,35 +119,16 @@ impl AirLirStream for Verified<'_> {
         self.view().head.ptr_bits
     }
 
+    fn verified_lir(&self) -> Option<Verified<'_>> {
+        Some(*self)
+    }
+
     fn stream_lir<'a, S: LirSink<Alloc<'a>>>(
         &self,
         sink: S,
         alloc: Alloc<'a>,
     ) -> Result<S::Out, SinkBridgeError> {
         stream_verified_lir(*self, sink, alloc, alloc)
-    }
-}
-
-struct CoroutineDrop<'a>(Verified<'a>);
-
-impl VerifiedStageB<'_> {
-    /// The split drop entry uses the same emission policies as the poll entry.
-    pub fn drop_lir_stream(&self) -> Option<impl AirLirStream + '_> {
-        self.drop_glue().map(CoroutineDrop)
-    }
-}
-
-impl AirLirStream for CoroutineDrop<'_> {
-    fn pointer_width(&self) -> u32 {
-        self.0.view().head.ptr_bits
-    }
-
-    fn stream_lir<'a, S: LirSink<Alloc<'a>>>(
-        &self,
-        sink: S,
-        alloc: Alloc<'a>,
-    ) -> Result<S::Out, SinkBridgeError> {
-        stream_verified_lir(self.0, sink, alloc, alloc)
     }
 }
 
@@ -242,9 +231,24 @@ fn stream_verified_lir<A: Allocator + Copy, S: LirSink<A>>(
     alloc: Alloc<'_>,
 ) -> Result<S::Out, SinkBridgeError> {
     let view = verified.view();
+    replay_verified_lir::<true, A, S>(view, &mut sink, alloc)?;
     let tables = copy_lir_tables(view, output);
-    let table_view = tables.view();
+    let mut places = LinearGuard::new(
+        with alloc = alloc {
+            Vec::with_capacity(view.blocks())
+        },
+        |places: Vec<u32>| places.drop_with(alloc),
+    );
+    with alloc = alloc { places.extend_from_iter((0..view.blocks()).map(|index| index as u32)) };
+    sink.finish(tables, &places).map_err(SinkBridgeError::Builder)
+}
 
+fn replay_verified_lir<const FIXUPS: bool, A: Allocator + Clone, S: LirSink<A>>(
+    view: View<'_>,
+    sink: &mut S,
+    alloc: Alloc<'_>,
+) -> Result<(), SinkBridgeError> {
+    let table_view = view.tables();
     for (index, &slot) in table_view.slots.iter().enumerate() {
         let expected = SlotId(index as u32);
         let actual = sink.push_slot(slot);
@@ -252,10 +256,6 @@ fn stream_verified_lir<A: Allocator + Copy, S: LirSink<A>>(
             return Err(SinkBridgeError::SinkSlot { expected, actual });
         }
     }
-    let mut places = LinearGuard::new(
-        with alloc = alloc { Vec::with_capacity(view.blocks()) },
-        |places: Vec<u32>| places.drop_with(alloc),
-    );
     let mut fixups = LinearGuard::new(Vec::new(), |fixups: Vec<u32>| fixups.drop_with(alloc));
     for index in 0..view.blocks() {
         let expected = Block(index as u32);
@@ -263,10 +263,9 @@ fn stream_verified_lir<A: Allocator + Copy, S: LirSink<A>>(
         if actual != expected {
             return Err(SinkBridgeError::SinkBlock { expected, actual });
         }
-        with alloc = alloc { places.push(actual.0) };
     }
-    for &index in places.iter() {
-        let block = Block(index);
+    for index in 0..view.blocks() {
+        let block = Block(index as u32);
         sink.begin_block_with_tables(block, &table_view);
         for inst in view.block(block) {
             let val = Value(inst as u32);
@@ -278,9 +277,11 @@ fn stream_verified_lir<A: Allocator + Copy, S: LirSink<A>>(
                 Layout::Data(_) => (view.data[inst], &[][..]),
                 Layout::Extra(fields) => {
                     let start = view.data[inst] as usize;
-                    let used = with alloc = alloc {
-                        extra_words(view, inst, fields, &mut fixups)
-                    }?;
+                    let used = extra_words(view, inst, fields, |offset| {
+                        if FIXUPS {
+                            with alloc = alloc { fixups.push(offset) };
+                        }
+                    })?;
                     (0, &view.extra[start..start + used])
                 }
             };
@@ -290,7 +291,7 @@ fn stream_verified_lir<A: Allocator + Copy, S: LirSink<A>>(
             );
         }
     }
-    sink.finish(tables, &places).map_err(SinkBridgeError::Builder)
+    Ok(())
 }
 
 // Decode field extents through the LIR operand reader. Block creation and
@@ -300,8 +301,8 @@ fn extra_words(
     view: View<'_>,
     inst: usize,
     fields: &[Field],
-    fixups: &mut Vec<u32>,
-) -> Result<usize, SinkBridgeError> using alloc: Alloc<'_> {
+    mut fixup: impl FnMut(u32),
+) -> Result<usize, SinkBridgeError> {
     let mut operands = view.operands(inst);
     let mut last_value = None;
     for &field in fields {
@@ -309,17 +310,17 @@ fn extra_words(
         match field {
             Field::Value => last_value = Some(operands.value()),
             Field::Block => {
-                fixups.push(at as u32);
+                fixup(at as u32);
                 operands.block();
             }
             Field::Target => {
-                fixups.push(at as u32);
+                fixup(at as u32);
                 operands.target();
             }
             Field::Blocks => {
                 let blocks = operands.blocks();
                 for block in 0..blocks.len() {
-                    fixups.push((at + 1 + block) as u32);
+                    fixup((at + 1 + block) as u32);
                 }
             }
             Field::Cases => {
@@ -327,7 +328,7 @@ fn extra_words(
                 let mut next = at + 1;
                 for (value, target) in operands.cases(scrutinee) {
                     next += value.len();
-                    fixups.push(next as u32);
+                    fixup(next as u32);
                     next += 2 + target.args.len();
                 }
             }
@@ -449,8 +450,17 @@ pub fn select_stage_b_cold_direct_isel<'a>(
     alloc: Alloc<'a>,
 ) -> Result<DirectIselOut<'a>, SinkBridgeError> {
     check_machine(air, opts.machine)?;
-    let sink = DirectFastIselSink::new(names, opts, alloc);
-    let out = AirToSink::emit_lir(air, sink, alloc)?.map_err(SinkBridgeError::Direct)?;
+    let mut sink = DirectFastIselSink::new(names, opts, alloc);
+    let selected = match air.verified_lir() {
+        Some(lir) => {
+            // Verified LIR block IDs are already in layout order. This sink
+            // consumes metadata by reference and ignores the fixup directory.
+            replay_verified_lir::<false, Alloc<'a>, _>(lir.view(), &mut sink, alloc)?;
+            sink.finish_selection()
+        }
+        None => AirToSink::emit_lir(air, sink, alloc)?,
+    };
+    let out = selected.map_err(SinkBridgeError::Direct)?;
     if out.stats.lir_op_allocs != 0 {
         return Err(SinkBridgeError::LirOpAllocations(out.stats.lir_op_allocs));
     }
@@ -582,7 +592,7 @@ mod tests {
         let result = builder.param(Ty::I64);
         builder.ret(&[result]);
         let verified = builder.finish_verified().expect("verify switch fixture");
-        let output = stream_verified_lir(verified.verified(), FuncSink::new_in(alloc), alloc)
+        let output = stream_verified_lir(verified.verified(), FuncSink::new_in(alloc), alloc, alloc)
             .expect("stream switch fixture");
         assert_eq!(output.view(), verified.view());
     }

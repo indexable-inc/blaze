@@ -2260,9 +2260,8 @@ impl<'a> OwnTys<'a> {
 /// Sentinel word used for unused slots in [`EncodedTyNode`].
 pub const ENCODED_TY_NONE: u32 = u32::MAX;
 
-/// Fixed-width little-endian encoded portable type node (40 bytes, zero padding), matching
-/// `blaze_body::code::TyWords` layout word-for-word so mmap'd `BZIR01` records can be read
-/// directly through [`PTysView`] with zero heap allocation and zero `Vec<PNode>` decode.
+/// Fixed-width encoded portable type node (ten 32-bit words with no layout padding).
+/// [`PTysView`] reads these columns in place and decodes each node on demand.
 #[repr(C)]
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub struct EncodedTyNode {
@@ -2270,7 +2269,7 @@ pub struct EncodedTyNode {
     pub tag: u32,
 }
 
-/// Stable tag numbers for [`EncodedTyNode`], 1-for-1 with `blaze_body::code::ty_tag`.
+/// Stable tag numbers for [`EncodedTyNode`].
 pub mod encoded_ty_tag {
     pub const BOOL: u32 = 1;
     pub const CHAR: u32 = 2;
@@ -2608,7 +2607,7 @@ pub fn decode_pnode(r: EncodedTyNode) -> Option<PNode> {
     (encode_pnode(n) == r).then_some(n)
 }
 
-/// Zero-copy read-only view over mmap'd `BZIR01` portable type columns (`EncodedTyNode` / `u32`
+/// Zero-copy read-only view over mapped portable type columns (`EncodedTyNode` / `u32`
 /// slices). Opening and querying a [`PTysView`] performs **0 heap allocations** and **0
 /// `Vec<PNode>` decodes**; individual nodes decode on demand in O(1).
 #[derive(Clone, Copy, Debug)]

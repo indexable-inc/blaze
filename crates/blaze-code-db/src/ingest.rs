@@ -1,6 +1,6 @@
 //! Pure `#![no_std]` `#![blaze::sans_io]` streaming Rust workspace ingest and Git PACK bridge.
 //!
-//! - Reuses [`blaze_zir::file_items::OutlineScratch`] + [`blaze_item_merkle::canonicalize_surface_text`]
+//! - Reuses [`blaze_zir::OutlineScratch`] + [`blaze_item_merkle::canonicalize_surface_text`]
 //!   to decompose Rust source files into `BZMN01` item nodes (with topological [`MerkleEdge`]
 //!   linking), `BZMT01` module trees, `BZMD01` logical module records, and `BZSN01` snapshots.
 //! - Reuses [`blaze_git::pack_write`] (`write_pack_from_store` / `unpack_pack_into_store`),
@@ -14,7 +14,6 @@
 use core::alloc::Allocator;
 
 use blaze_blake3::Hasher;
-use blaze_zir::file_items::OutlineScratch;
 use blaze_git::objects::TreeIter;
 use blaze_git::pack_write::{PackWriteOpts, unpack_pack_into_store, write_pack_from_store};
 use blaze_git::storage::{
@@ -32,7 +31,9 @@ use blaze_own::cap::{CompactString, CompactVec};
 use blaze_own::planted::Planted;
 use blaze_own::{Alloc, BrandedAlloc, DropWith, Erased, LinearGuard, UnmanagedString, UnmanagedVec};
 use blaze_surface::{Edition, ItemDetail, ItemKind as SurfaceItemKind};
+use blaze_zir::{Bodies, OutlineScratch, ParseError, ZirFile, parser_edition};
 use bstd::block::BlockIoExt;
+use bstd::cap::Map;
 
 use crate::format::{
     AttestationDigest, CodeDbError, ModuleDigest, ModuleRecordInput, RecordKind,
@@ -335,10 +336,20 @@ fn parse_rust_file_into<'id, A: Allocator>(
 ) -> Result<ParsedModule, CodeDbError> {
     validate_rel_path(rel_path)?;
 
-        let erased = Erased::new(alloc.alloc());
-        let handle = erased.handle();
+    let erased = Erased::new(alloc.alloc());
+    let handle = erased.handle();
     let mut scratch = OutlineScratch::new_in(handle);
-    let outline = scratch.outline(source, edition, handle);
+    let zir = scratch
+        .outline_auto_extensions(source, parser_edition(edition), Bodies::Skipped, handle)
+        .map_err(|error| match error {
+            ParseError::TooLarge => CodeDbError::LengthOverflow,
+            _ => CodeDbError::SourceOutline { what: "ZIR could not outline the file" },
+        })?;
+    let zir = LinearGuard::new(zir, move |file: ZirFile| file.drop_with(handle));
+    let outline = zir
+        .view()
+        .file_items()
+        .ok_or(CodeDbError::SourceOutline { what: "ZIR omitted the source item directory" })?;
 
     let mut inner_attrs = LinearGuard::new(
         CompactString::new(),
@@ -364,8 +375,15 @@ fn parse_rust_file_into<'id, A: Allocator>(
         CompactVec::new(),
         move |v: CompactVec<usize>| v.drop_with(handle),
     );
+    // Count in source order using Code DB's kind and name. ZIR distinguishes
+    // kinds such as struct and union, and keys impls by their full headers.
+    let mut ordinals = LinearGuard::new(
+        Map::new(),
+        move |map: Map<ItemKey, u32>| map.drop_with(handle),
+    );
 
-    for (_idx, item) in outline.children(None) {
+    for (_, entry) in outline.children(None) {
+        let item = entry.item;
         let full_text = item.range.of(source);
         // Preserve order-sensitive declarations (`use`, `extern crate`, `macro_rules!`,
         // `#[macro_use] mod`, external `mod foo;`, top-level macro calls) in `ordered_prelude`.
@@ -463,32 +481,31 @@ fn parse_rust_file_into<'id, A: Allocator>(
             move |v: CompactVec<u8>| v.drop_with(handle),
         );
 
-        let key = if merkle_kind == ItemKind::Impl && !impl_trait_slice.is_empty() {
-            let mut key_name = LinearGuard::new(
-                CompactString::new(),
-                move |s: CompactString| s.drop_with(handle),
-            );
+        let mut key_name = LinearGuard::new(
+            CompactString::new(),
+            move |s: CompactString| s.drop_with(handle),
+        );
+        let identity_name = if merkle_kind == ItemKind::Impl && !impl_trait_slice.is_empty() {
             with alloc = handle { key_name.try_push_str(impl_trait_slice) }
                 .map_err(|_| CodeDbError::AllocFailure)?;
             with alloc = handle { key_name.try_push_str("::for::") }
                 .map_err(|_| CodeDbError::AllocFailure)?;
             with alloc = handle { key_name.try_push_str(item_name_slice) }
                 .map_err(|_| CodeDbError::AllocFailure)?;
-            derive_item_key(
-                crate_name,
-                rel_path,
-                merkle_kind,
-                key_name.as_str(),
-                item.disambiguator,
-            )
+            key_name.as_str()
         } else {
-            derive_item_key(
-                crate_name,
-                rel_path,
-                merkle_kind,
-                item_name_slice,
-                item.disambiguator,
-            )
+            item_name_slice
+        };
+        let first = derive_item_key(crate_name, rel_path, merkle_kind, identity_name, 0);
+        let next = with alloc = handle { ordinals.try_entry(first) }
+            .map_err(|_| CodeDbError::AllocFailure)?
+            .or_insert(0);
+        let disambiguator = *next;
+        *next = next.checked_add(1).ok_or(CodeDbError::LengthOverflow)?;
+        let key = if disambiguator == 0 {
+            first
+        } else {
+            derive_item_key(crate_name, rel_path, merkle_kind, identity_name, disambiguator)
         };
 
         let s_crate = LinearGuard::new(
@@ -536,7 +553,7 @@ fn parse_rust_file_into<'id, A: Allocator>(
             visibility: LinearGuard::dismiss(s_vis),
             impl_trait: LinearGuard::dismiss(s_trait),
             impl_self_ty: LinearGuard::dismiss(s_self_ty),
-            disambiguator: item.disambiguator,
+            disambiguator,
             surface_bytes: LinearGuard::dismiss(surface_bytes),
             body_bytes: LinearGuard::dismiss(body_bytes),
             raw_full_text: LinearGuard::dismiss(s_raw),

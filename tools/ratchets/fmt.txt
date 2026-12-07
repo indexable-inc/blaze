@@ -19,11 +19,6 @@ blaze-base-tools	10	0	29	28	35
 blaze-base64	2	0	7	5	7
 blaze-bitflags	0	1	0	2	9
 blaze-blake3	1	0	10	40	4
-blaze-body	1	0	85	89	13
-blaze-body-build	1	0	5	19	4
-blaze-body-drops	0	0	18	0	0
-blaze-body-eval	2	0	9	7	7
-blaze-body-lower	0	0	14	0	0
 blaze-borrow	1	0	42	7	3
 blaze-bstd-convert	2	0	49	609	12
 blaze-build	24	1	155	148	98

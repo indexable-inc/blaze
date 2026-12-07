@@ -1,3 +1,5 @@
+#![blaze::spelling_table = "builtin attribute names and repr arguments read directly from tokens"]
+
 use blaze_own::{AVec, Alloc, DropWith, cap::Vec};
 use parser::{LexedStr, OutlineStep, Step, SyntaxKind as K, Tokens, TopEntryPoint};
 
