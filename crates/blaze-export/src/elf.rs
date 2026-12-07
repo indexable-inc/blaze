@@ -1236,12 +1236,23 @@ fn write_image_par<R: ExportRunner>(
     times.write_ns = runner.now_ns().saturating_sub(t_write).saturating_sub(direct_reloc_ns);
 
     let t_uuid = runner.now_ns();
-    let digest = parallel_blake3_seeded(ID_DOMAIN, seed, &out[..], runner);
-    let mut id = [0u8; 16];
-    id.copy_from_slice(&digest[..16]);
-    if let Some(dst) = out.get_mut(id_at..id_at + 16) {
-        dst.copy_from_slice(&id);
-    }
+    let id = refresh_build_id(out, id_at, seed, runner);
     times.uuid_ns = runner.now_ns().saturating_sub(t_uuid);
     Ok(id)
+}
+
+fn refresh_build_id<R: ExportRunner>(image: &mut [u8], at: usize, seed: &[u8; 32], runner: &R) -> [u8; 16] using alloc: Alloc<'_> {
+    image[at..at + 16].fill(0);
+    let digest = parallel_blake3_seeded(ID_DOMAIN, seed, image, runner);
+    let mut id = [0; 16];
+    id.copy_from_slice(&digest[..16]);
+    image[at..at + 16].copy_from_slice(&id);
+    id
+}
+
+#[cfg(unix)]
+pub(crate) fn refresh_incremental_build_id(image: &mut [u8], seed: &[u8; 32], alloc: Alloc<'_>) {
+    with alloc = alloc {
+        refresh_build_id(image, NOTE_AT as usize + 16, seed, &crate::par::SequentialExportRunner);
+    }
 }

@@ -369,7 +369,7 @@ impl Laid<'_, '_> {
 
 /// The target a word or relocation names, if it names one: not the record's own code or relro.
 #[inline]
-fn named(r: &RecordView<'_>, target: u32) -> Option<Target> {
+pub(crate) fn named(r: &RecordView<'_>, target: u32) -> Option<Target> {
     match target {
         OWN_CODE | OWN_RELRO => None,
         index => usize::try_from(index).ok().filter(|&i| i < r.targets()).map(|i| r.target(i)),
@@ -378,7 +378,7 @@ fn named(r: &RecordView<'_>, target: u32) -> Option<Target> {
 
 /// Whether `at` is inside one of `r`'s loop polls (two instructions each). The polls are sorted by
 /// offset (the seal refuses them otherwise): a binary search for the last poll at or before `at`.
-fn in_poll(r: &RecordView<'_>, at: u32) -> bool {
+pub(crate) fn in_poll(r: &RecordView<'_>, at: u32) -> bool {
     let (mut lo, mut hi) = (0usize, r.polls());
     while lo < hi {
         let mid = lo + (hi - lo) / 2;
@@ -425,7 +425,7 @@ fn call_triple(r: &RecordView<'_>, k: usize) -> bool {
 
 /// Whether an x86-64 `RelocKind::Pc32` displacement at `at` belongs to `call rel32` (`0xE8`) or
 /// `jmp rel32` (`0xE9`).
-fn x64_is_pc32_branch(code: &[u8], at: u32) -> bool {
+pub(crate) fn x64_is_pc32_branch(code: &[u8], at: u32) -> bool {
     let Some(prev) = at.checked_sub(1).and_then(|o| usize::try_from(o).ok()) else {
         return false;
     };
@@ -3262,7 +3262,7 @@ const fn space_tag(space: Space) -> u64 {
 }
 
 #[inline]
-fn reloc_kind_tag(kind: RelocKind) -> u64 {
+pub(crate) fn reloc_kind_tag(kind: RelocKind) -> u64 {
     match kind {
         RelocKind::Branch26 => 1,
         RelocKind::Page21 => 2,
@@ -3520,6 +3520,315 @@ fn fold_records_par<R: ExportRunner>(
 /// into the final pre-sized output buffer in parallel without allocating or double-copying an
 /// intermediate `Laid::text` buffer (Rule 11 & Rule 25).
 #[blaze::linear]
+pub(crate) fn function_slot_capacity(len: u64) -> u64 {
+    len.saturating_mul(2).max(64).next_power_of_two()
+}
+
+pub(crate) fn fill_traps(bytes: &mut [u8], is_x86_64: bool) {
+    if is_x86_64 {
+        bytes.fill(0xCC);
+    } else {
+        let trap = 0xD420_0000u32.to_le_bytes();
+        for (i, byte) in bytes.iter_mut().enumerate() {
+            *byte = trap[i % 4];
+        }
+    }
+}
+
+pub(crate) struct RelocationSites<'a> {
+    pub target: &'a dyn Fn(Target) -> Option<u64>,
+    pub got: &'a dyn Fn(Symbol) -> Option<u64>,
+    pub stub: &'a dyn Fn(Symbol) -> Option<u64>,
+    pub tls: &'a dyn Fn(Symbol) -> Option<u64>,
+    pub veneers: &'a [PlacedVeneer],
+    pub is_x86_64: bool,
+}
+
+pub(crate) fn emit_function(
+    symbol: Symbol,
+    r: RecordView<'_>,
+    at_home: u64,
+    own_relro: u64,
+    slice: &mut [u8],
+    sites: &RelocationSites<'_>,
+) -> Result<(), ExportError> {
+    let code = r.code();
+    slice.copy_from_slice(code);
+    let word_of = |sym: Symbol| {
+        (sites.got)(sym).ok_or(ExportError::OutOfReach {
+            from: symbol,
+            target: Target { space: Space::Outside, symbol: sym },
+        })
+    };
+    let address = |reloc: Reloc| -> Result<u64, ExportError> {
+        let base = match reloc.target {
+            OWN_CODE => at_home,
+            OWN_RELRO => own_relro,
+            index => {
+                let t = r.target(to_idx(index));
+                match t.space {
+                    Space::Tls => return Err(ExportError::TlsAddress { from: symbol, at: reloc.at }),
+                    Space::Outside | Space::WeakOutside => {
+                        return Err(ExportError::AddressOfOutside { from: symbol, target: t, at: reloc.at });
+                    }
+                    Space::Func | Space::Static | Space::Vtable => {
+                        match (sites.target)(t) {
+                            Some(to) => to,
+                            None => return Err(ExportError::OutOfReach { from: symbol, target: t }),
+                        }
+                    }
+                }
+            }
+        };
+        Ok(base.wrapping_add_signed(reloc.addend))
+    };
+
+    for k in 0..r.relocs() {
+        let reloc = r.reloc(k);
+        if reloc.kind == RelocKind::Abs64 || in_poll(&r, reloc.at) {
+            continue;
+        }
+        let pc = at_home + u64::from(reloc.at);
+        let x = u64::from(reloc.at);
+        match reloc.kind {
+            RelocKind::Branch26
+            | RelocKind::Page21
+            | RelocKind::PageOff12 { .. }
+            | RelocKind::GotPage21
+            | RelocKind::GotPageOff12
+                if sites.is_x86_64 =>
+            {
+                return Err(ExportError::Place(PlaceError::Site(ImageError::NotInstruction {
+                    symbol,
+                    at: u64::from(reloc.at),
+                    want: "x86-64 relocation (Pc32 or GotPc32; arm64 relocations are refused in an x86-64 export)",
+                })));
+            }
+            RelocKind::Branch26 => {
+                let inst = expect(slice, x, B_OR_BL, symbol, "b or bl")?;
+                let to = match named(&r, reloc.target) {
+                    None if reloc.target == OWN_RELRO => {
+                        return Err(ExportError::CallOfData { from: symbol, at: reloc.at });
+                    }
+                    None => address(reloc)?,
+                    Some(t) => match t.space {
+                        Space::Func => address(reloc)?,
+                        Space::Outside | Space::WeakOutside => match (sites.stub)(t.symbol)
+                        {
+                            Some(at) => at,
+                            None => return Err(ExportError::OutOfReach { from: symbol, target: t }),
+                        },
+                        Space::Static | Space::Vtable | Space::Tls => {
+                            return Err(ExportError::CallOfData { from: symbol, at: reloc.at });
+                        }
+                    },
+                };
+                let branch_to = if branch_in_reach(pc, to) {
+                    to
+                } else if let Some(veneer_at) = find_veneer(sites.veneers, pc, to) {
+                    veneer_at
+                } else {
+                    to
+                };
+                write32(slice, x, branch(inst, pc, branch_to, symbol)?);
+            }
+            RelocKind::Page21 => {
+                let inst = expect(slice, x, ADRP, symbol, "adrp")?;
+                let to = address(reloc)?;
+                write32(slice, x, adrp(inst, pc, to, symbol)?);
+            }
+            RelocKind::PageOff12 { scale } => {
+                let inst = read32(slice, x);
+                let to = address(reloc)?;
+                write32(slice, x, page_offset(inst, scale, to, u64::from(reloc.at), symbol).map_err(ExportError::Place)?);
+            }
+            RelocKind::GotPage21 => {
+                let inst = expect(slice, x, ADRP, symbol, "adrp")?;
+                let t = r.target(to_idx(reloc.target));
+                let triple = call_triple(&r, k);
+                let to = match t.space {
+                    Space::Outside | Space::WeakOutside => word_of(t.symbol)?,
+                    Space::Tls => {
+                        if triple {
+                            return Err(ExportError::CallOfData { from: symbol, at: reloc.at });
+                        }
+                        let Some(word) = (sites.tls)(t.symbol) else {
+                            return Err(ExportError::OutOfReach { from: symbol, target: t });
+                        };
+                        word
+                    }
+                    Space::Func if triple => {
+                        let Some(to) = (sites.target)(t) else {
+                            return Err(ExportError::OutOfReach { from: symbol, target: t });
+                        };
+                        if bl(pc + 8, to, symbol).is_ok() {
+                            write32(slice, x, NOP);
+                        } else {
+                            write32(slice, x, adrp(inst, pc, to, symbol)?);
+                        }
+                        continue;
+                    }
+                    Space::Static | Space::Vtable if triple => {
+                        return Err(ExportError::CallOfData { from: symbol, at: reloc.at });
+                    }
+                    Space::Func | Space::Static | Space::Vtable => {
+                        match (sites.target)(t) {
+                            Some(to) => to,
+                            None => return Err(ExportError::OutOfReach { from: symbol, target: t }),
+                        }
+                    }
+                };
+                write32(slice, x, adrp(inst, pc, to, symbol)?);
+            }
+            RelocKind::GotPageOff12 => {
+                let inst = expect(slice, x, LDR64, symbol, "ldr")?;
+                let t = r.target(to_idx(reloc.target));
+                let call = calls(code, reloc.at);
+                match t.space {
+                    Space::Outside | Space::WeakOutside => write32(slice, x, ldr_lo12(inst, word_of(t.symbol)?)),
+                    Space::Tls => {
+                        if call {
+                            return Err(ExportError::CallOfData { from: symbol, at: reloc.at });
+                        }
+                        let Some(word) = (sites.tls)(t.symbol) else {
+                            return Err(ExportError::OutOfReach { from: symbol, target: t });
+                        };
+                                                write32(slice, x, ldr_lo12(inst, word));
+                    }
+                    Space::Func | Space::Static | Space::Vtable => {
+                        let Some(to) = (sites.target)(t) else {
+                            return Err(ExportError::OutOfReach { from: symbol, target: t });
+                        };
+                        match (call, t.space) {
+                            (true, Space::Func) => {
+                                expect(slice, x + 4, BLR, symbol, "blr")?;
+                                if let Ok(branch_word) = bl(pc + 4, to, symbol) {
+                                    write32(slice, x, NOP);
+                                    write32(slice, x + 4, branch_word);
+                                } else {
+                                    write32(slice, x, add_lo12(inst, to));
+                                }
+                            }
+                            (true, _) => return Err(ExportError::CallOfData { from: symbol, at: reloc.at }),
+                            (false, _) => write32(slice, x, add_lo12(inst, to)),
+                        }
+                    }
+                }
+            }
+            RelocKind::Pc32 => {
+                if !sites.is_x86_64 {
+                    return Err(ExportError::Place(PlaceError::Site(ImageError::NotInstruction {
+                        symbol,
+                        at: u64::from(reloc.at),
+                        want: "arm64 relocation (Pc32 and GotPc32 are x86-64's; an export is for arm64)",
+                    })));
+                }
+                let disp = match named(&r, reloc.target) {
+                    Some(t) if t.space.is_outside() => {
+                        if !x64_is_pc32_branch(code, reloc.at) {
+                            return Err(ExportError::AddressOfOutside { from: symbol, target: t, at: reloc.at });
+                        }
+                        let stub = match (sites.stub)(t.symbol)
+                        {
+                            Some(at) => at,
+                            None => return Err(ExportError::OutOfReach { from: symbol, target: t }),
+                        };
+                        x64_disp32(pc, stub, reloc.addend, symbol)?
+                    }
+                    _ => {
+                        if x64_is_pc32_branch(code, reloc.at)
+                            && (reloc.target == OWN_RELRO
+                                || named(&r, reloc.target)
+                                    .is_some_and(|t| matches!(t.space, Space::Static | Space::Vtable | Space::Tls)))
+                        {
+                            return Err(ExportError::CallOfData { from: symbol, at: reloc.at });
+                        }
+                        let to = address(reloc)?;
+                        x64_disp32(pc, to, 0, symbol)?
+                    }
+                };
+                write32(slice, x, disp);
+            }
+            RelocKind::GotPc32 => {
+                if !sites.is_x86_64 {
+                    return Err(ExportError::Place(PlaceError::Site(ImageError::NotInstruction {
+                        symbol,
+                        at: u64::from(reloc.at),
+                        want: "arm64 relocation (Pc32 and GotPc32 are x86-64's; an export is for arm64)",
+                    })));
+                }
+                let t = r.target(to_idx(reloc.target));
+                let x_idx = usize::try_from(x).map_err(|_| ExportError::TooLarge { what: "x86-64 text offset", len: x })?;
+                match t.space {
+                    Space::Outside | Space::WeakOutside => {
+                        let disp = x64_disp32(pc, word_of(t.symbol)?, reloc.addend, symbol)?;
+                        write32(slice, x, disp);
+                    }
+                    Space::Tls => {
+                        if x64_is_got_branch(code, reloc.at) {
+                            return Err(ExportError::CallOfData { from: symbol, at: reloc.at });
+                        }
+                        let Some(word) = (sites.tls)(t.symbol) else {
+                            return Err(ExportError::OutOfReach { from: symbol, target: t });
+                        };
+                                                let disp = x64_disp32(pc, word, reloc.addend, symbol)?;
+                        write32(slice, x, disp);
+                    }
+                    Space::Func | Space::Static | Space::Vtable => {
+                        let Some(to) = (sites.target)(t) else {
+                            return Err(ExportError::OutOfReach { from: symbol, target: t });
+                        };
+                        if x_idx >= 2 && slice.get(x_idx - 2..x_idx) == Some(&[0xFF, 0x15][..]) {
+                            if t.space != Space::Func {
+                                return Err(ExportError::CallOfData { from: symbol, at: reloc.at });
+                            }
+                            if let Some(patch) = slice.get_mut(x_idx - 2..x_idx) {
+                                patch.copy_from_slice(&[0x90, 0xE8]);
+                            }
+                            let disp = x64_disp32(pc, to, reloc.addend, symbol)?;
+                            write32(slice, x, disp);
+                        } else if x_idx >= 2 && slice.get(x_idx - 2..x_idx) == Some(&[0xFF, 0x25][..]) {
+                            if t.space != Space::Func {
+                                return Err(ExportError::CallOfData { from: symbol, at: reloc.at });
+                            }
+                            if let Some(patch) = slice.get_mut(x_idx - 2..x_idx) {
+                                patch.copy_from_slice(&[0x90, 0xE9]);
+                            }
+                            let disp = x64_disp32(pc, to, reloc.addend, symbol)?;
+                            write32(slice, x, disp);
+                        } else if x_idx >= 3
+                            && slice.get(x_idx - 3).is_some_and(|&rex| (rex & 0xFB) == 0x48)
+                            && slice.get(x_idx - 2) == Some(&0x8B)
+                            && slice.get(x_idx - 1).is_some_and(|&modrm| (modrm & 0xC7) == 0x05)
+                        {
+                            if let Some(op) = slice.get_mut(x_idx - 2) {
+                                *op = 0x8D;
+                            }
+                            let disp = x64_disp32(pc, to, reloc.addend, symbol)?;
+                            write32(slice, x, disp);
+                        } else {
+                            return Err(ExportError::Place(PlaceError::Site(ImageError::NotInstruction {
+                                symbol,
+                                at: u64::from(reloc.at),
+                                want: "x86-64 GOTPCRELX call/jmp/mov [rip + disp32]",
+                            })));
+                        }
+                    }
+                }
+            }
+            RelocKind::Abs64 => continue,
+        }
+    }
+    for p in 0..r.polls() {
+        let px = u64::from(r.poll(p).at);
+        expect(slice, px, ADRP_X16_FORM, symbol, "adrp x16 (a poll's first instruction)")?;
+        expect(slice, px + 4, LDR_XZR_X16_FORM, symbol, "ldr xzr, [x16] (a poll's second instruction)")?;
+        write32(slice, px, NOP);
+        write32(slice, px + 4, NOP);
+    }
+    Ok(())
+} 
+
 pub(crate) struct TextEmitPlan<'id> {
     _brand: core::marker::PhantomData<fn(&'id ()) -> &'id ()>,
     unique_placed: CapVec<(u32, usize)>,
@@ -3534,6 +3843,7 @@ pub(crate) struct TextEmitPlan<'id> {
     fns_text_len: usize,
     total_text_len: usize,
     is_x86_64: bool,
+    padded: bool,
     stub_at: CapVec<u64>,
     veneers: CapVec<PlacedVeneer>,
     indices: FastIndices,
@@ -3557,6 +3867,42 @@ impl<'id> TextEmitPlan<'id> {
     #[inline]
     pub(crate) fn total_text_len(&self) -> usize {
         self.total_text_len
+    }
+
+    #[cfg(unix)]
+    pub(crate) fn incremental_slots(
+        &self,
+        members: &[Member<'_>],
+        mut slot: impl FnMut(&Member<'_>, u64, u64),
+    ) {
+        for &(i, _) in self.unique_placed.iter() {
+            let i = to_idx(i);
+            slot(&members[i], self.home[i], self.relro_at[i]);
+        }
+    }
+
+    #[cfg(unix)]
+    pub(crate) fn incremental_addresses(
+        &self,
+        laid: &Laid<'_, '_>,
+        mut address: impl FnMut(Target, u64),
+        mut stub: impl FnMut(Symbol, u64),
+    ) {
+        for p in laid.placed_data.iter() {
+            address(p.target, p.at);
+        }
+        if let Some((symbol, at)) = self.tls_desc {
+            address(Target { space: Space::Static, symbol }, at);
+        }
+        for (i, &(symbol, _)) in self.tls_targets.iter().enumerate() {
+            address(Target { space: Space::Tls, symbol }, self.tls_indices_at + 8 * usize_to_u64(i));
+        }
+        for (i, imp) in laid.imports.iter().enumerate() {
+            address(Target { space: Space::Outside, symbol: imp.symbol }, self.got_at + 8 * usize_to_u64(i));
+            if self.stub_at[i] != NO_STUB {
+                stub(imp.symbol, self.stub_at[i]);
+            }
+        }
     }
 
     /// Directly copies every unique function's machine code, applies every ARM64/x86-64
@@ -3587,6 +3933,7 @@ impl<'id> TextEmitPlan<'id> {
         let veneers_slice = self.veneers.as_slice();
         let indices_view = self.indices.view();
         let is_x86_64 = self.is_x86_64;
+        let padded = self.padded;
         let fns_text_len = self.fns_text_len;
 
         // Partition `unique_placed` into balanced byte-range slices (~256 KiB each, up to 256
@@ -3642,306 +3989,28 @@ impl<'id> TextEmitPlan<'id> {
                     let (r, symbol) = (m.record, m.symbol);
                     let at_home = home_slice.get(m_idx).copied().unwrap_or(0);
                     let own_relro = relro_slice.get(m_idx).copied().unwrap_or(0);
-                    let code = r.code();
-                    let local_start = rel_off - base_rel;
-                    let local_start_u64 = usize_to_u64(local_start);
-                    let Some(code_dst) = slice.get_mut(local_start..local_start + code.len()) else {
+                    let start = rel_off - base_rel;
+                    let len = r.code().len();
+                    let capacity = if padded { function_slot_capacity(usize_to_u64(len)) as usize } else { len };
+                    let Some(slot) = slice.get_mut(start..start + capacity) else {
                         return Err(ExportError::TooLarge {
-                            what: "partition code slice",
-                            len: usize_to_u64(local_start + code.len()),
+                            what: "partition code slot",
+                            len: usize_to_u64(start + capacity),
                         });
                     };
-                    code_dst.copy_from_slice(code);
-
-                    let word_of = |sym: Symbol| -> Result<u64, ExportError> {
-                        let Some(index) = indices_view.import_of(sym) else {
-                            return Err(ExportError::OutOfReach {
-                                from: symbol,
-                                target: Target { space: Space::Outside, symbol: sym },
-                            });
-                        };
-                        Ok(got_at + 8 * usize_to_u64(index))
+                    let (code, padding) = slot.split_at_mut(len);
+                    let sites = RelocationSites {
+                        target: &|t| indices_view.target_home(home_slice, data_home_slice, tls_desc, t),
+                        got: &|sym| indices_view.import_of(sym).map(|i| got_at + 8 * usize_to_u64(i)),
+                        stub: &|sym| indices_view.import_of(sym)
+                            .and_then(|i| stub_at_slice.get(i).copied()).filter(|&at| at != NO_STUB),
+                        tls: &|sym| tls_targets_slice.binary_search_by_key(&sym, |&(s, _)| s)
+                            .ok().map(|i| tls_indices_at + 8 * usize_to_u64(i)),
+                        veneers: veneers_slice,
+                        is_x86_64,
                     };
-                    let tls_index_of = |sym: Symbol| -> Option<u64> {
-                        tls_targets_slice
-                            .binary_search_by_key(&sym, |&(s, _)| s)
-                            .ok()
-                            .map(usize_to_u64)
-                    };
-                    let address = |reloc: Reloc| -> Result<u64, ExportError> {
-                        let base = match reloc.target {
-                            OWN_CODE => at_home,
-                            OWN_RELRO => own_relro,
-                            index => {
-                                let t = r.target(to_idx(index));
-                                match t.space {
-                                    Space::Tls => return Err(ExportError::TlsAddress { from: symbol, at: reloc.at }),
-                                    Space::Outside | Space::WeakOutside => {
-                                        return Err(ExportError::AddressOfOutside { from: symbol, target: t, at: reloc.at });
-                                    }
-                                    Space::Func | Space::Static | Space::Vtable => {
-                                        match indices_view.target_home(home_slice, data_home_slice, tls_desc, t) {
-                                            Some(to) => to,
-                                            None => return Err(ExportError::OutOfReach { from: symbol, target: t }),
-                                        }
-                                    }
-                                }
-                            }
-                        };
-                        Ok(base.wrapping_add_signed(reloc.addend))
-                    };
-
-                    for k in 0..r.relocs() {
-                        let reloc = r.reloc(k);
-                        if reloc.kind == RelocKind::Abs64 || in_poll(&r, reloc.at) {
-                            continue;
-                        }
-                        let pc = at_home + u64::from(reloc.at);
-                        let x = local_start_u64 + u64::from(reloc.at);
-                        match reloc.kind {
-                            RelocKind::Branch26
-                            | RelocKind::Page21
-                            | RelocKind::PageOff12 { .. }
-                            | RelocKind::GotPage21
-                            | RelocKind::GotPageOff12
-                                if is_x86_64 =>
-                            {
-                                return Err(ExportError::Place(PlaceError::Site(ImageError::NotInstruction {
-                                    symbol,
-                                    at: u64::from(reloc.at),
-                                    want: "x86-64 relocation (Pc32 or GotPc32; arm64 relocations are refused in an x86-64 export)",
-                                })));
-                            }
-                            RelocKind::Branch26 => {
-                                let inst = expect(slice, x, B_OR_BL, symbol, "b or bl")?;
-                                let to = match named(&r, reloc.target) {
-                                    None if reloc.target == OWN_RELRO => {
-                                        return Err(ExportError::CallOfData { from: symbol, at: reloc.at });
-                                    }
-                                    None => address(reloc)?,
-                                    Some(t) => match t.space {
-                                        Space::Func => address(reloc)?,
-                                        Space::Outside | Space::WeakOutside => match indices_view
-                                            .import_of(t.symbol)
-                                            .and_then(|index| stub_at_slice.get(index).copied())
-                                            .filter(|&at| at != NO_STUB)
-                                        {
-                                            Some(at) => at,
-                                            None => return Err(ExportError::OutOfReach { from: symbol, target: t }),
-                                        },
-                                        Space::Static | Space::Vtable | Space::Tls => {
-                                            return Err(ExportError::CallOfData { from: symbol, at: reloc.at });
-                                        }
-                                    },
-                                };
-                                let branch_to = if branch_in_reach(pc, to) {
-                                    to
-                                } else if let Some(veneer_at) = find_veneer(veneers_slice, pc, to) {
-                                    veneer_at
-                                } else {
-                                    to
-                                };
-                                write32(slice, x, branch(inst, pc, branch_to, symbol)?);
-                            }
-                            RelocKind::Page21 => {
-                                let inst = expect(slice, x, ADRP, symbol, "adrp")?;
-                                let to = address(reloc)?;
-                                write32(slice, x, adrp(inst, pc, to, symbol)?);
-                            }
-                            RelocKind::PageOff12 { scale } => {
-                                let inst = read32(slice, x);
-                                let to = address(reloc)?;
-                                write32(slice, x, page_offset(inst, scale, to, u64::from(reloc.at), symbol).map_err(ExportError::Place)?);
-                            }
-                            RelocKind::GotPage21 => {
-                                let inst = expect(slice, x, ADRP, symbol, "adrp")?;
-                                let t = r.target(to_idx(reloc.target));
-                                let triple = call_triple(&r, k);
-                                let to = match t.space {
-                                    Space::Outside | Space::WeakOutside => word_of(t.symbol)?,
-                                    Space::Tls => {
-                                        if triple {
-                                            return Err(ExportError::CallOfData { from: symbol, at: reloc.at });
-                                        }
-                                        let Some(index) = tls_index_of(t.symbol) else {
-                                            return Err(ExportError::OutOfReach { from: symbol, target: t });
-                                        };
-                                        tls_indices_at + 8 * index
-                                    }
-                                    Space::Func if triple => {
-                                        let Some(to) = indices_view.target_home(home_slice, data_home_slice, tls_desc, t) else {
-                                            return Err(ExportError::OutOfReach { from: symbol, target: t });
-                                        };
-                                        if bl(pc + 8, to, symbol).is_ok() {
-                                            write32(slice, x, NOP);
-                                        } else {
-                                            write32(slice, x, adrp(inst, pc, to, symbol)?);
-                                        }
-                                        continue;
-                                    }
-                                    Space::Static | Space::Vtable if triple => {
-                                        return Err(ExportError::CallOfData { from: symbol, at: reloc.at });
-                                    }
-                                    Space::Func | Space::Static | Space::Vtable => {
-                                        match indices_view.target_home(home_slice, data_home_slice, tls_desc, t) {
-                                            Some(to) => to,
-                                            None => return Err(ExportError::OutOfReach { from: symbol, target: t }),
-                                        }
-                                    }
-                                };
-                                write32(slice, x, adrp(inst, pc, to, symbol)?);
-                            }
-                            RelocKind::GotPageOff12 => {
-                                let inst = expect(slice, x, LDR64, symbol, "ldr")?;
-                                let t = r.target(to_idx(reloc.target));
-                                let call = calls(code, reloc.at);
-                                match t.space {
-                                    Space::Outside | Space::WeakOutside => write32(slice, x, ldr_lo12(inst, word_of(t.symbol)?)),
-                                    Space::Tls => {
-                                        if call {
-                                            return Err(ExportError::CallOfData { from: symbol, at: reloc.at });
-                                        }
-                                        let Some(index) = tls_index_of(t.symbol) else {
-                                            return Err(ExportError::OutOfReach { from: symbol, target: t });
-                                        };
-                                        let word = tls_indices_at + 8 * index;
-                                        write32(slice, x, ldr_lo12(inst, word));
-                                    }
-                                    Space::Func | Space::Static | Space::Vtable => {
-                                        let Some(to) = indices_view.target_home(home_slice, data_home_slice, tls_desc, t) else {
-                                            return Err(ExportError::OutOfReach { from: symbol, target: t });
-                                        };
-                                        match (call, t.space) {
-                                            (true, Space::Func) => {
-                                                expect(slice, x + 4, BLR, symbol, "blr")?;
-                                                if let Ok(branch_word) = bl(pc + 4, to, symbol) {
-                                                    write32(slice, x, NOP);
-                                                    write32(slice, x + 4, branch_word);
-                                                } else {
-                                                    write32(slice, x, add_lo12(inst, to));
-                                                }
-                                            }
-                                            (true, _) => return Err(ExportError::CallOfData { from: symbol, at: reloc.at }),
-                                            (false, _) => write32(slice, x, add_lo12(inst, to)),
-                                        }
-                                    }
-                                }
-                            }
-                            RelocKind::Pc32 => {
-                                if !is_x86_64 {
-                                    return Err(ExportError::Place(PlaceError::Site(ImageError::NotInstruction {
-                                        symbol,
-                                        at: u64::from(reloc.at),
-                                        want: "arm64 relocation (Pc32 and GotPc32 are x86-64's; an export is for arm64)",
-                                    })));
-                                }
-                                let disp = match named(&r, reloc.target) {
-                                    Some(t) if t.space.is_outside() => {
-                                        if !x64_is_pc32_branch(code, reloc.at) {
-                                            return Err(ExportError::AddressOfOutside { from: symbol, target: t, at: reloc.at });
-                                        }
-                                        let stub = match indices_view
-                                            .import_of(t.symbol)
-                                            .and_then(|index| stub_at_slice.get(index).copied())
-                                            .filter(|&at| at != NO_STUB)
-                                        {
-                                            Some(at) => at,
-                                            None => return Err(ExportError::OutOfReach { from: symbol, target: t }),
-                                        };
-                                        x64_disp32(pc, stub, reloc.addend, symbol)?
-                                    }
-                                    _ => {
-                                        if x64_is_pc32_branch(code, reloc.at)
-                                            && (reloc.target == OWN_RELRO
-                                                || named(&r, reloc.target)
-                                                    .is_some_and(|t| matches!(t.space, Space::Static | Space::Vtable | Space::Tls)))
-                                        {
-                                            return Err(ExportError::CallOfData { from: symbol, at: reloc.at });
-                                        }
-                                        let to = address(reloc)?;
-                                        x64_disp32(pc, to, 0, symbol)?
-                                    }
-                                };
-                                write32(slice, x, disp);
-                            }
-                            RelocKind::GotPc32 => {
-                                if !is_x86_64 {
-                                    return Err(ExportError::Place(PlaceError::Site(ImageError::NotInstruction {
-                                        symbol,
-                                        at: u64::from(reloc.at),
-                                        want: "arm64 relocation (Pc32 and GotPc32 are x86-64's; an export is for arm64)",
-                                    })));
-                                }
-                                let t = r.target(to_idx(reloc.target));
-                                let x_idx = usize::try_from(x).map_err(|_| ExportError::TooLarge { what: "x86-64 text offset", len: x })?;
-                                match t.space {
-                                    Space::Outside | Space::WeakOutside => {
-                                        let disp = x64_disp32(pc, word_of(t.symbol)?, reloc.addend, symbol)?;
-                                        write32(slice, x, disp);
-                                    }
-                                    Space::Tls => {
-                                        if x64_is_got_branch(code, reloc.at) {
-                                            return Err(ExportError::CallOfData { from: symbol, at: reloc.at });
-                                        }
-                                        let Some(index) = tls_index_of(t.symbol) else {
-                                            return Err(ExportError::OutOfReach { from: symbol, target: t });
-                                        };
-                                        let word = tls_indices_at + 8 * index;
-                                        let disp = x64_disp32(pc, word, reloc.addend, symbol)?;
-                                        write32(slice, x, disp);
-                                    }
-                                    Space::Func | Space::Static | Space::Vtable => {
-                                        let Some(to) = indices_view.target_home(home_slice, data_home_slice, tls_desc, t) else {
-                                            return Err(ExportError::OutOfReach { from: symbol, target: t });
-                                        };
-                                        if x_idx >= 2 && slice.get(x_idx - 2..x_idx) == Some(&[0xFF, 0x15][..]) {
-                                            if t.space != Space::Func {
-                                                return Err(ExportError::CallOfData { from: symbol, at: reloc.at });
-                                            }
-                                            if let Some(patch) = slice.get_mut(x_idx - 2..x_idx) {
-                                                patch.copy_from_slice(&[0x90, 0xE8]);
-                                            }
-                                            let disp = x64_disp32(pc, to, reloc.addend, symbol)?;
-                                            write32(slice, x, disp);
-                                        } else if x_idx >= 2 && slice.get(x_idx - 2..x_idx) == Some(&[0xFF, 0x25][..]) {
-                                            if t.space != Space::Func {
-                                                return Err(ExportError::CallOfData { from: symbol, at: reloc.at });
-                                            }
-                                            if let Some(patch) = slice.get_mut(x_idx - 2..x_idx) {
-                                                patch.copy_from_slice(&[0x90, 0xE9]);
-                                            }
-                                            let disp = x64_disp32(pc, to, reloc.addend, symbol)?;
-                                            write32(slice, x, disp);
-                                        } else if x_idx >= 3
-                                            && slice.get(x_idx - 3).is_some_and(|&rex| (rex & 0xFB) == 0x48)
-                                            && slice.get(x_idx - 2) == Some(&0x8B)
-                                            && slice.get(x_idx - 1).is_some_and(|&modrm| (modrm & 0xC7) == 0x05)
-                                        {
-                                            if let Some(op) = slice.get_mut(x_idx - 2) {
-                                                *op = 0x8D;
-                                            }
-                                            let disp = x64_disp32(pc, to, reloc.addend, symbol)?;
-                                            write32(slice, x, disp);
-                                        } else {
-                                            return Err(ExportError::Place(PlaceError::Site(ImageError::NotInstruction {
-                                                symbol,
-                                                at: u64::from(reloc.at),
-                                                want: "x86-64 GOTPCRELX call/jmp/mov [rip + disp32]",
-                                            })));
-                                        }
-                                    }
-                                }
-                            }
-                            RelocKind::Abs64 => continue,
-                        }
-                    }
-                    for p in 0..r.polls() {
-                        let px = local_start_u64 + u64::from(r.poll(p).at);
-                        expect(slice, px, ADRP_X16_FORM, symbol, "adrp x16 (a poll's first instruction)")?;
-                        expect(slice, px + 4, LDR_XZR_X16_FORM, symbol, "ldr xzr, [x16] (a poll's second instruction)")?;
-                        write32(slice, px, NOP);
-                        write32(slice, px + 4, NOP);
-                    }
+                    emit_function(symbol, r, at_home, own_relro, code, &sites)?;
+                    fill_traps(padding, is_x86_64);
                 }
                 Ok(())
             });
@@ -4018,6 +4087,7 @@ fn plan_a64_veneers(
     imports: &[Import<'_>],
     indices_view: FastIndicesView<'_>,
     text_at: u64,
+    padded: bool,
     veneers_out: &mut CapVec<PlacedVeneer>,
 ) -> Result<u64, ExportError> using alloc: Alloc<'_> {
     let u_len = unique_placed.len();
@@ -4042,7 +4112,7 @@ fn plan_a64_veneers(
     for u_idx in 0..u_len {
         let member_idx = to_idx(unique_placed[u_idx].0);
         let code_len = u64::try_from(members[member_idx].record.code().len()).unwrap_or(u64::MAX);
-        let aligned_len = up(code_len, CODE_ALIGN_BYTES);
+        let aligned_len = if padded { function_slot_capacity(code_len) } else { up(code_len, CODE_ALIGN_BYTES) };
         if chunk_bytes > 0 && chunk_bytes.saturating_add(aligned_len) > A64_VENEER_CHUNK_BYTES {
             chunk_ranges.push((chunk_start, u_idx));
             chunk_start = u_idx;
@@ -4087,7 +4157,7 @@ fn plan_a64_veneers(
                     .map_err(|_| ExportError::TooLarge { what: "the code region", len: aligned })?;
                 *item = (member_idx, aligned_usize);
                 home[to_idx(member_idx)] = at;
-                cursor = aligned + code_len;
+                cursor = aligned + if padded { function_slot_capacity(code_len) } else { code_len };
             }
             let isl = c + 1;
             if island_count[isl] > 0 {
@@ -4251,6 +4321,7 @@ pub(crate) fn lay_out_plan_par<'a, 'r, 'id, R: ExportRunner>(
     tls_plan: Option<TlsPlan>,
     init_plan: InitPlan<'_, 'r>,
     is_x86_64: bool,
+    padded: bool,
     _balloc: &BrandedAlloc<'id, Alloc<'a>>,
     runner: &R,
     times: &mut ExportLinkTimes,
@@ -4284,7 +4355,18 @@ pub(crate) fn lay_out_plan_par<'a, 'r, 'id, R: ExportRunner>(
 
     // Parallel 256-way radix ICF folding (canonical lowest-`pos` representative, verified by `same`).
     let t_fold = runner.now_ns();
-    let rep = LinearGuard::new(fold_records_par(members, order.as_slice(), runner), move |v| v.drop_with(alloc));
+    let rep = LinearGuard::new(
+        if padded {
+            let mut ids = CapVec::with_capacity(n);
+            for i in 0..n {
+                ids.push(to_u32(i));
+            }
+            ids
+        } else {
+            fold_records_par(members, order.as_slice(), runner)
+        },
+        move |v| v.drop_with(alloc),
+    );
     times.fold_ns = runner.now_ns().saturating_sub(t_fold);
 
     // Parallel prefix-sum layout: `offsets[pos] = sum(aligned_size[0..pos])` in O(N/P + P).
@@ -4300,7 +4382,7 @@ pub(crate) fn lay_out_plan_par<'a, 'r, 'id, R: ExportRunner>(
                 && let Some(m) = order_slice.get(pos).and_then(|&idx| members.get(to_idx(idx)))
             {
                 let code_len = usize_to_u64(m.record.code().len());
-                *slot = up(code_len, 16);
+                *slot = if padded { function_slot_capacity(code_len) } else { up(code_len, 16) };
             }
         }
     });
@@ -4368,7 +4450,8 @@ pub(crate) fn lay_out_plan_par<'a, 'r, 'id, R: ExportRunner>(
             let aligned_usize = usize::try_from(aligned)
                 .map_err(|_| ExportError::TooLarge { what: "the code region", len: aligned })?;
             unique_placed.push((i, aligned_usize));
-            text_cursor = aligned + raw_lens.get(pos).copied().unwrap_or(0);
+            let len = raw_lens.get(pos).copied().unwrap_or(0);
+            text_cursor = aligned + if padded { function_slot_capacity(len) } else { len };
         }
     }
     LinearGuard::dismiss(raw_lens).free();
@@ -4488,10 +4571,12 @@ pub(crate) fn lay_out_plan_par<'a, 'r, 'id, R: ExportRunner>(
             imports.as_slice(),
             indices.view(),
             plan.text_at,
+            padded,
             &mut veneers,
         )?;
         fns_text_len = unique_placed.last().map_or(0, |&(i, rel_off)| {
-            rel_off.saturating_add(members[to_idx(i)].record.code().len())
+            let len = members[to_idx(i)].record.code().len();
+            rel_off.saturating_add(if padded { function_slot_capacity(usize_to_u64(len)) as usize } else { len })
         });
     }
     let veneer_count = u32::try_from(veneers.len())
@@ -4602,6 +4687,7 @@ pub(crate) fn lay_out_plan_par<'a, 'r, 'id, R: ExportRunner>(
         fns_text_len,
         total_text_len,
         is_x86_64,
+        padded,
         stub_at: LinearGuard::dismiss(stub_at),
         veneers: LinearGuard::dismiss(veneers),
         indices: LinearGuard::dismiss(indices),
@@ -4629,7 +4715,7 @@ pub(crate) fn lay_out_with_tls_par<'a, 'r, R: ExportRunner>(
     with_brand(|brand| {
         let balloc = BrandedAlloc::new(alloc, brand);
         let (laid, text_plan) = lay_out_plan_par(
-            members, data, entry, profile, plan, tail, tls_plan, init_plan, is_x86_64, &balloc, runner, times,
+            members, data, entry, profile, plan, tail, tls_plan, init_plan, is_x86_64, false, &balloc, runner, times,
         )?;
         let laid = LinearGuard::new(laid, move |v| { with alloc = alloc { v.free(); } });
         let text_plan = LinearGuard::new(text_plan, move |v| { with alloc = alloc { v.free(); } });
