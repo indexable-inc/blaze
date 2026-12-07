@@ -1875,7 +1875,7 @@ fn with_expr_scope_origin_never_points_at_with_keyword() {
     assert_eq!(with_exprs.len(), 1, "expected 1 WITH_EXPR block");
     // Every `ScopeOrigin::Item { open }` must point strictly to a `{` byte so `front2/scope_table`
     // never refuses `ScopeNotScanned` (`statement.item.scope`), and `WITH_EXPR`'s synthetic scope
-    // must keep `ScopeOrigin::Root` (inheriting its enclosing block's module).
+    // must keep `ScopeOrigin::Unwritten` (inheriting its enclosing block's module).
     for i in 0..view.scopes.len() {
         let id = ScopeId(u32::try_from(i).expect("scope idx"));
         if let Ok(crate::scope_origin::ScopeOrigin::Item { open }) = view.scope_origin(id) {
@@ -1890,7 +1890,7 @@ fn with_expr_scope_origin_never_points_at_with_keyword() {
     let Expr::Block { scope, .. } = view.expr(with_exprs[0]).expect("with expr") else {
         panic!("expected Expr::Block for WITH_EXPR");
     };
-    assert_eq!(view.scope_origin(scope).expect("with scope origin"), crate::scope_origin::ScopeOrigin::Root);
+    assert_eq!(view.scope_origin(scope).expect("with scope origin"), crate::scope_origin::ScopeOrigin::Unwritten);
 }
 
 #[test]
