@@ -36,9 +36,8 @@ path = "examples/storm_vessel_120hz.rs"
 
 [dependencies]
 blaze-cad-field.workspace = true
-blaze-cir.workspace = true
+blaze-air.workspace = true
 blaze-gpu-emit.workspace = true
-blaze-hlir.workspace = true
 blaze-hw-probe.workspace = true
 blaze-own.workspace = true
 blaze-silicon.workspace = true

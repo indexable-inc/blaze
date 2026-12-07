@@ -35,7 +35,6 @@ blaze-cas	278
 blaze-cc	17
 blaze-cert	14
 blaze-check	105
-blaze-cir	152
 blaze-cli	786
 blaze-cli-spec	9
 blaze-code	99

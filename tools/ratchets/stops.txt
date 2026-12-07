@@ -42,7 +42,6 @@ blaze-cbor	27
 blaze-cc	8
 blaze-cert	468
 blaze-check	198
-blaze-cir	324
 blaze-cli	1886
 blaze-cli-spec	109
 blaze-code	41

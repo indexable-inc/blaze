@@ -1,8 +1,8 @@
 //! Direct structured RVSDG lowering from checked Rust bodies (`BodyView` + `Checked` + `BodyFacts`)
-//! to verified [`blaze_hlir::HlirModule`].
+//! to verified [`blaze_air::gpu::AirGpuModule`].
 //!
 //! Preserves structured control flow directly without a flat CFG or Relooper:
-//! - `Expr::If` -> [`NodeKind::If`] (threading modified outer locals + linear [`HlirTy::State`])
+//! - `Expr::If` -> [`NodeKind::If`] (threading modified outer locals + linear [`AirGpuTy::State`])
 //! - `Expr::Loop` (`while cond { body }` desugaring & leading-break loops) -> [`NodeKind::While`]
 //! - `Expr::Match` on integer discriminants -> [`NodeKind::Switch`]
 //! - Slice reads (`a[i]`) / writes (`out[i] = v`) -> [`NodeKind::Load`] / [`NodeKind::Store`]
@@ -14,11 +14,11 @@
 
 use core::alloc::Allocator;
 
-use blaze_hlir::{
-    AddrSpace, BinaryOp, EffectMask, GpuBuiltinKind, HlirModule, HlirTy, HlirVerifyError, NodeId,
-    NodeKind, NumericPolicy, RegionId, RegionKind, ScalarTy, SwitchArm, UnaryOp, Uniformity,
-    ValId, VerifiedHlir, verify_module,
+use blaze_air::gpu::{
+    AddrSpace, AirGpuModule, AirGpuTy, BarrierScope, BinaryOp, EffectMask, GpuBuiltinKind, NodeId,
+    NodeKind, NumericPolicy, RegionId, RegionKind, ScalarTy, SwitchArm, UnaryOp, Uniformity, ValId,
 };
+use blaze_gpu_emit::{GpuAirVerifyError, VerifiedGpuAir, verify_module};
 use blaze_own::cap::Vec;
 use blaze_own::{Alloc, BrandedAlloc, Erased, LinearGuard};
 
@@ -30,7 +30,7 @@ use blaze_typeck::{
 
 use crate::{At, BodyFacts};
 
-/// Maximum expression/region nesting depth during structured HLIR lowering.
+/// Maximum expression/region nesting depth during structured GPU AIR lowering.
 const MAX_DEPTH: usize = 64;
 
 // Precomputed stable identifier hashes for GPU & math builtins (`const fn Name::of`).
@@ -62,45 +62,45 @@ const NAME_POW: Name = Name::of("pow");
 const NAME_POWF: Name = Name::of("powf");
 const NAME_ATAN2: Name = Name::of("atan2");
 
-/// Typed error returned by [`lower_to_hlir`].
+/// Typed error returned by [`lower_to_gpu_air`].
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub enum HlirLowerError {
+pub enum GpuAirLowerError {
     /// Checked body or type tables are malformed or missing an expected row.
     Malformed { at: At, what: &'static str },
-    /// Expression, pattern, or control-flow form is not supported by structured HLIR lowering.
+    /// Expression, pattern, or control-flow form is not supported by structured GPU AIR lowering.
     Unsupported { at: At, what: &'static str },
     /// Nesting depth exceeded [`MAX_DEPTH`].
     NestingTooDeep { limit: usize },
     /// Literal value was not supplied by [`BodyFacts`].
     MissingLiteral { expr: ExprId },
-    /// Unsupported scalar, pointer, or parameter type in HLIR.
+    /// Unsupported scalar, pointer, or parameter type in GPU AIR.
     UnsupportedType { at: At, what: &'static str },
     /// Referenced local variable has no SSA binding in scope.
     UnboundLocal { expr: ExprId, pat: PatId },
-    /// Emitted RVSDG failed [`verify_module`] (including [`HlirVerifyError::NonUniformBarrier`]).
-    Verify(HlirVerifyError),
+    /// Emitted RVSDG failed [`verify_module`] (including [`GpuAirVerifyError::NonUniformBarrier`]).
+    Verify(GpuAirVerifyError),
 }
 
-impl HlirLowerError {
+impl GpuAirLowerError {
     /// Static human-readable summary of the lowering failure (zero `core::fmt`).
     pub const fn describe(&self) -> &'static str {
         match *self {
             Self::Malformed { what, .. } => what,
             Self::Unsupported { what, .. } => what,
-            Self::NestingTooDeep { .. } => "HLIR lower nesting exceeded limit",
-            Self::MissingLiteral { .. } => "HLIR lower missing literal value",
+            Self::NestingTooDeep { .. } => "GPU AIR lower nesting exceeded limit",
+            Self::MissingLiteral { .. } => "GPU AIR lower missing literal value",
             Self::UnsupportedType { what, .. } => what,
-            Self::UnboundLocal { .. } => "HLIR lower unbound local",
-            Self::Verify(_) => "HLIR verification failed",
+            Self::UnboundLocal { .. } => "GPU AIR lower unbound local",
+            Self::Verify(_) => "GPU AIR verification failed",
         }
     }
 }
 
-/// Directly lowers a checked Rust function body into a verified RVSDG [`HlirModule`].
+/// Directly lowers a checked Rust function body into a verified RVSDG [`AirGpuModule`].
 ///
 /// Guarantees zero leaked bytes in `alloc` on both `Ok` and `Err` returns (including verification
-/// failures such as [`HlirVerifyError::NonUniformBarrier`]).
-pub fn lower_to_hlir<'id, A: Allocator, F: BodyFacts>(
+/// failures such as [`GpuAirVerifyError::NonUniformBarrier`]).
+pub fn lower_to_gpu_air<'id, A: Allocator, F: BodyFacts>(
     body: &BodyView<'_>,
     ck: &Checked<'_>,
     facts: &F,
@@ -108,49 +108,49 @@ pub fn lower_to_hlir<'id, A: Allocator, F: BodyFacts>(
     is_gpu_kernel: bool,
     workgroup_size: [u32; 3],
     alloc: &BrandedAlloc<'id, A>,
-) -> Result<(HlirModule<'id>, VerifiedHlir), HlirLowerError> {
+) -> Result<(AirGpuModule<'id>, VerifiedGpuAir), GpuAirLowerError> {
     let erased = Erased::new(alloc.alloc());
     let cap_alloc = erased.handle();
     let env = with alloc = cap_alloc {
         guard(Vec::from_elem(None, body.pats.len()), cap_alloc)
     };
 
-    let lower = HlirLower {
+    let lower = GpuAirLower {
         body,
         ck,
         tys: ck.types.view(),
         facts,
         alloc,
         is_gpu_kernel,
-        module: HlirModule::new(),
+        module: AirGpuModule::new(),
         env,
     };
-    let mut guard = LinearGuard::new(lower, |l: HlirLower<'_, '_, '_, '_, 'id, A, F>| l.free());
+    let mut guard = LinearGuard::new(lower, |l: GpuAirLower<'_, '_, '_, '_, 'id, A, F>| l.free());
     with alloc = cap_alloc {
         guard.lower_function(name, workgroup_size)?;
     }
 
     let lower = LinearGuard::dismiss(guard);
     drop(lower.env);
-    let mod_guard = LinearGuard::new(lower.module, |m: HlirModule<'id>| m.free(alloc));
+    let mod_guard = LinearGuard::new(lower.module, |m: AirGpuModule<'id>| m.free(alloc));
 
-    let verified = verify_module(&mod_guard, alloc).map_err(HlirLowerError::Verify)?;
+    let verified = verify_module(&mod_guard, alloc).map_err(GpuAirLowerError::Verify)?;
     Ok((LinearGuard::dismiss(mod_guard), verified))
 }
 
-struct HlirLower<'a, 'b, 'v, 'c, 'id, A: Allocator, F: BodyFacts> {
+struct GpuAirLower<'a, 'b, 'v, 'c, 'id, A: Allocator, F: BodyFacts> {
     body: &'b BodyView<'v>,
     ck: &'b Checked<'c>,
     tys: PTys<'b>,
     facts: &'b F,
     alloc: &'a BrandedAlloc<'id, A>,
     is_gpu_kernel: bool,
-    module: HlirModule<'id>,
+    module: AirGpuModule<'id>,
     /// Current SSA value per binding pattern (`PatId::ix()`).
     env: Guarded<'a, Vec<Option<ValId>>>,
 }
 
-impl<'a, 'b, 'v, 'c, 'id, A: Allocator, F: BodyFacts> HlirLower<'a, 'b, 'v, 'c, 'id, A, F> {
+impl<'a, 'b, 'v, 'c, 'id, A: Allocator, F: BodyFacts> GpuAirLower<'a, 'b, 'v, 'c, 'id, A, F> {
     fn free(self) {
         self.module.free(self.alloc);
     }
@@ -159,9 +159,9 @@ impl<'a, 'b, 'v, 'c, 'id, A: Allocator, F: BodyFacts> HlirLower<'a, 'b, 'v, 'c, 
         &mut self,
         name: &str,
         workgroup_size: [u32; 3],
-    ) -> Result<(), HlirLowerError> using alloc: Alloc<'_> {
+    ) -> Result<(), GpuAirLowerError> using alloc: Alloc<'_> {
         let branded = self.alloc;
-        let mut param_specs = guard(Vec::<(HlirTy, Uniformity, EffectMask)>::new(), alloc);
+        let mut param_specs = guard(Vec::<(AirGpuTy, Uniformity, EffectMask)>::new(), alloc);
         let mut param_pats = guard(Vec::<PatId>::new(), alloc);
 
         for &p in self.body.params {
@@ -169,23 +169,23 @@ impl<'a, 'b, 'v, 'c, 'id, A: Allocator, F: BodyFacts> HlirLower<'a, 'b, 'v, 'c, 
             match pat {
                 Pat::Bind { sub: None, .. } | Pat::Wild => {}
                 _ => {
-                    return Err(HlirLowerError::Unsupported {
+                    return Err(GpuAirLowerError::Unsupported {
                         at: At::Pat(p),
-                        what: "destructuring parameter pattern in HLIR",
+                        what: "destructuring parameter pattern in GPU AIR",
                     });
                 }
             }
             let raw_ty = self.pat_ty(p)?;
-            let Some(hlir_ty) = self.lower_ty(raw_ty, At::Pat(p))? else {
+            let Some(air_ty) = self.lower_ty(raw_ty, At::Pat(p))? else {
                 continue;
             };
-            param_specs.0.push((hlir_ty, Uniformity::Uniform, EffectMask::PURE));
+            param_specs.0.push((air_ty, Uniformity::Uniform, EffectMask::PURE));
             param_pats.0.push(p);
         }
 
         // Append the function's explicit linear RVSDG State token.
         let state_param_idx = param_specs.0.len();
-        param_specs.0.push((HlirTy::State, Uniformity::Uniform, EffectMask::PURE));
+        param_specs.0.push((AirGpuTy::State, Uniformity::Uniform, EffectMask::PURE));
 
         let root_region =
             self.module.create_region(branded, RegionKind::FuncRoot, param_specs.0.as_slice());
@@ -223,48 +223,48 @@ impl<'a, 'b, 'v, 'c, 'id, A: Allocator, F: BodyFacts> HlirLower<'a, 'b, 'v, 'c, 
     // ---- Body/type accessors ----
 
     #[inline]
-    fn expr(&self, e: ExprId) -> Result<Expr, HlirLowerError> {
-        self.body.exprs.get(e.ix()).copied().ok_or(HlirLowerError::Malformed {
+    fn expr(&self, e: ExprId) -> Result<Expr, GpuAirLowerError> {
+        self.body.exprs.get(e.ix()).copied().ok_or(GpuAirLowerError::Malformed {
             at: At::Expr(e),
             what: "expr id out of bounds",
         })
     }
 
     #[inline]
-    fn pat(&self, p: PatId) -> Result<Pat, HlirLowerError> {
-        self.body.pats.get(p.ix()).copied().ok_or(HlirLowerError::Malformed {
+    fn pat(&self, p: PatId) -> Result<Pat, GpuAirLowerError> {
+        self.body.pats.get(p.ix()).copied().ok_or(GpuAirLowerError::Malformed {
             at: At::Pat(p),
             what: "pat id out of bounds",
         })
     }
 
     #[inline]
-    fn stmt(&self, s: StmtId, block: ExprId) -> Result<Stmt, HlirLowerError> {
-        self.body.stmts.get(s.ix()).copied().ok_or(HlirLowerError::Malformed {
+    fn stmt(&self, s: StmtId, block: ExprId) -> Result<Stmt, GpuAirLowerError> {
+        self.body.stmts.get(s.ix()).copied().ok_or(GpuAirLowerError::Malformed {
             at: At::Expr(block),
             what: "stmt id out of bounds",
         })
     }
 
     #[inline]
-    fn expr_ty(&self, e: ExprId) -> Result<PTy, HlirLowerError> {
-        self.ck.expr_ty.get(e.ix()).copied().ok_or(HlirLowerError::Malformed {
+    fn expr_ty(&self, e: ExprId) -> Result<PTy, GpuAirLowerError> {
+        self.ck.expr_ty.get(e.ix()).copied().ok_or(GpuAirLowerError::Malformed {
             at: At::Expr(e),
             what: "expr_ty missing",
         })
     }
 
     #[inline]
-    fn pat_ty(&self, p: PatId) -> Result<PTy, HlirLowerError> {
-        self.ck.pat_ty.get(p.ix()).copied().ok_or(HlirLowerError::Malformed {
+    fn pat_ty(&self, p: PatId) -> Result<PTy, GpuAirLowerError> {
+        self.ck.pat_ty.get(p.ix()).copied().ok_or(GpuAirLowerError::Malformed {
             at: At::Pat(p),
             what: "pat_ty missing",
         })
     }
 
     #[inline]
-    fn node_of(&self, ty: PTy, at: At) -> Result<PNode, HlirLowerError> {
-        self.tys.node(ty).map_err(|_| HlirLowerError::Malformed {
+    fn node_of(&self, ty: PTy, at: At) -> Result<PNode, GpuAirLowerError> {
+        self.tys.node(ty).map_err(|_| GpuAirLowerError::Malformed {
             at,
             what: "type id out of bounds",
         })
@@ -278,30 +278,26 @@ impl<'a, 'b, 'v, 'c, 'id, A: Allocator, F: BodyFacts> HlirLower<'a, 'b, 'v, 'c, 
     }
 
     #[inline]
-    fn lookup_pat(&self, expr: ExprId, p: PatId) -> Result<ValId, HlirLowerError> {
+    fn lookup_pat(&self, expr: ExprId, p: PatId) -> Result<ValId, GpuAirLowerError> {
         self.env.0
             .as_slice()
             .get(p.ix())
             .copied()
             .flatten()
-            .ok_or(HlirLowerError::UnboundLocal { expr, pat: p })
+            .ok_or(GpuAirLowerError::UnboundLocal { expr, pat: p })
     }
 
     #[inline]
     fn val_unif(&self, v: ValId) -> Uniformity {
-        self.module.val_uniformity(v).unwrap_or(Uniformity::ThreadVarying)
+        self.module.val_uniformity(v).unwrap_or(Uniformity::Divergent)
     }
 
     #[inline]
-    fn val_ty(&self, v: ValId, at: At) -> Result<HlirTy, HlirLowerError> {
-        self.module.val_ty(v).ok_or(HlirLowerError::Malformed {
+    fn val_ty(&self, v: ValId, at: At) -> Result<AirGpuTy, GpuAirLowerError> {
+        self.module.val_ty(v).ok_or(GpuAirLowerError::Malformed {
             at,
-            what: "HLIR value id missing",
+            what: "GPU AIR value id missing",
         })
-    }
-
-    fn ptr_space(&self) -> AddrSpace {
-        if self.is_gpu_kernel { AddrSpace::Device } else { AddrSpace::Generic }
     }
 
     fn usize_scalar(&self) -> ScalarTy {
@@ -323,8 +319,8 @@ impl<'a, 'b, 'v, 'c, 'id, A: Allocator, F: BodyFacts> HlirLower<'a, 'b, 'v, 'c, 
     }
 
     #[inline]
-    fn region_param(&self, region: RegionId, idx: usize, at: At) -> Result<ValId, HlirLowerError> {
-        self.module.region_params(region).get(idx).copied().ok_or(HlirLowerError::Malformed {
+    fn region_param(&self, region: RegionId, idx: usize, at: At) -> Result<ValId, GpuAirLowerError> {
+        self.module.region_params(region).get(idx).copied().ok_or(GpuAirLowerError::Malformed {
             at,
             what: "region parameter index out of bounds",
         })
@@ -336,10 +332,10 @@ impl<'a, 'b, 'v, 'c, 'id, A: Allocator, F: BodyFacts> HlirLower<'a, 'b, 'v, 'c, 
         carried_pats: &[PatId],
         val_offset: usize,
         at: At,
-    ) -> Result<(Option<ValId>, ValId), HlirLowerError> {
+    ) -> Result<(Option<ValId>, ValId), GpuAirLowerError> {
         let outs = self.module.node_outputs(nid);
         let ret_val = if val_offset > 0 {
-            Some(outs.first().copied().ok_or(HlirLowerError::Malformed {
+            Some(outs.first().copied().ok_or(GpuAirLowerError::Malformed {
                 at,
                 what: "structured node missing value output",
             })?)
@@ -347,7 +343,7 @@ impl<'a, 'b, 'v, 'c, 'id, A: Allocator, F: BodyFacts> HlirLower<'a, 'b, 'v, 'c, 
             None
         };
         for (i, &p) in carried_pats.iter().enumerate() {
-            let ov = outs.get(val_offset + i).copied().ok_or(HlirLowerError::Malformed {
+            let ov = outs.get(val_offset + i).copied().ok_or(GpuAirLowerError::Malformed {
                 at,
                 what: "structured node missing carried local output",
             })?;
@@ -356,24 +352,24 @@ impl<'a, 'b, 'v, 'c, 'id, A: Allocator, F: BodyFacts> HlirLower<'a, 'b, 'v, 'c, 
             }
         }
         let next_state =
-            outs.get(val_offset + carried_pats.len()).copied().ok_or(HlirLowerError::Malformed {
+            outs.get(val_offset + carried_pats.len()).copied().ok_or(GpuAirLowerError::Malformed {
                 at,
                 what: "structured node missing state output",
             })?;
         Ok((ret_val, next_state))
     }
 
-    fn unwrap_pat_ty(&self, mut ty: PTy, at: At) -> Result<PNode, HlirLowerError> {
+    fn unwrap_pat_ty(&self, mut ty: PTy, at: At) -> Result<PNode, GpuAirLowerError> {
         for _ in 0..MAX_DEPTH {
             match self.node_of(ty, at)? {
                 PNode::Pat(base, _) => ty = base,
                 node => return Ok(node),
             }
         }
-        Err(HlirLowerError::NestingTooDeep { limit: MAX_DEPTH })
+        Err(GpuAirLowerError::NestingTooDeep { limit: MAX_DEPTH })
     }
 
-    fn lower_scalar_ty(&self, ty: PTy, at: At) -> Result<Option<ScalarTy>, HlirLowerError> {
+    fn lower_scalar_ty(&self, ty: PTy, at: At) -> Result<Option<ScalarTy>, GpuAirLowerError> {
         Ok(match self.unwrap_pat_ty(ty, at)? {
             PNode::Bool => Some(ScalarTy::Bool),
             PNode::Int(IntTy::I32) => Some(ScalarTy::I32),
@@ -388,54 +384,54 @@ impl<'a, 'b, 'v, 'c, 'id, A: Allocator, F: BodyFacts> HlirLower<'a, 'b, 'v, 'c, 
         })
     }
 
-    /// Lowers a checked `PTy` to `Option<HlirTy>` (`None` for unit `()` or `!`).
-    fn lower_ty(&self, ty: PTy, at: At) -> Result<Option<HlirTy>, HlirLowerError> {
+    /// Lowers a checked `PTy` to `Option<AirGpuTy>` (`None` for unit `()` or `!`).
+    fn lower_ty(&self, ty: PTy, at: At) -> Result<Option<AirGpuTy>, GpuAirLowerError> {
         match self.unwrap_pat_ty(ty, at)? {
             PNode::Tuple(l) if l.len == 0 => Ok(None),
             PNode::Never => Ok(None),
-            PNode::Bool => Ok(Some(HlirTy::BOOL)),
-            PNode::Int(IntTy::I32) => Ok(Some(HlirTy::I32)),
-            PNode::Uint(UintTy::U32) => Ok(Some(HlirTy::U32)),
-            PNode::Int(IntTy::I64) => Ok(Some(HlirTy::I64)),
-            PNode::Uint(UintTy::U64) => Ok(Some(HlirTy::U64)),
-            PNode::Int(IntTy::Isize) => Ok(Some(HlirTy::Scalar(self.isize_scalar()))),
-            PNode::Uint(UintTy::Usize) => Ok(Some(HlirTy::Scalar(self.usize_scalar()))),
-            PNode::Float(FloatTy::F32) => Ok(Some(HlirTy::F32)),
-            PNode::Float(FloatTy::F64) => Ok(Some(HlirTy::F64)),
+            PNode::Bool => Ok(Some(AirGpuTy::BOOL)),
+            PNode::Int(IntTy::I32) => Ok(Some(AirGpuTy::I32)),
+            PNode::Uint(UintTy::U32) => Ok(Some(AirGpuTy::U32)),
+            PNode::Int(IntTy::I64) => Ok(Some(AirGpuTy::I64)),
+            PNode::Uint(UintTy::U64) => Ok(Some(AirGpuTy::U64)),
+            PNode::Int(IntTy::Isize) => Ok(Some(AirGpuTy::Scalar(self.isize_scalar()))),
+            PNode::Uint(UintTy::Usize) => Ok(Some(AirGpuTy::Scalar(self.usize_scalar()))),
+            PNode::Float(FloatTy::F32) => Ok(Some(AirGpuTy::F32)),
+            PNode::Float(FloatTy::F64) => Ok(Some(AirGpuTy::F64)),
             PNode::Ref(_, inner) | PNode::Ptr(_, inner) | PNode::OutRef(inner) => {
                 match self.unwrap_pat_ty(inner, at)? {
                     PNode::Slice(elem) | PNode::Array(elem, _) => {
                         let Some(s) = self.lower_scalar_ty(elem, at)? else {
-                            return Err(HlirLowerError::UnsupportedType {
+                            return Err(GpuAirLowerError::UnsupportedType {
                                 at,
-                                what: "slice/array element must be scalar in HLIR",
+                                what: "slice/array element must be scalar in GPU AIR",
                             });
                         };
-                        Ok(Some(HlirTy::Ptr { elem: s, space: self.ptr_space() }))
+                        Ok(Some(AirGpuTy::Ptr { elem: s, space: AddrSpace::Global }))
                     }
                     _ => {
                         let Some(s) = self.lower_scalar_ty(inner, at)? else {
-                            return Err(HlirLowerError::UnsupportedType {
+                            return Err(GpuAirLowerError::UnsupportedType {
                                 at,
-                                what: "pointer target must be scalar or slice in HLIR",
+                                what: "pointer target must be scalar or slice in GPU AIR",
                             });
                         };
-                        Ok(Some(HlirTy::Ptr { elem: s, space: self.ptr_space() }))
+                        Ok(Some(AirGpuTy::Ptr { elem: s, space: AddrSpace::Global }))
                     }
                 }
             }
             PNode::Slice(elem) | PNode::Array(elem, _) => {
                 let Some(s) = self.lower_scalar_ty(elem, at)? else {
-                    return Err(HlirLowerError::UnsupportedType {
+                    return Err(GpuAirLowerError::UnsupportedType {
                         at,
-                        what: "slice/array element must be scalar in HLIR",
+                        what: "slice/array element must be scalar in GPU AIR",
                     });
                 };
-                Ok(Some(HlirTy::Ptr { elem: s, space: self.ptr_space() }))
+                Ok(Some(AirGpuTy::Ptr { elem: s, space: AddrSpace::Global }))
             }
-            _ => Err(HlirLowerError::UnsupportedType {
+            _ => Err(GpuAirLowerError::UnsupportedType {
                 at,
-                what: "type is not a supported HLIR scalar, unit, or slice/buffer pointer",
+                what: "type is not a supported GPU AIR scalar, unit, or slice/buffer pointer",
             }),
         }
     }
@@ -446,7 +442,7 @@ impl<'a, 'b, 'v, 'c, 'id, A: Allocator, F: BodyFacts> HlirLower<'a, 'b, 'v, 'c, 
         kind: NodeKind,
         effects: EffectMask,
         uniformity: Uniformity,
-        out_specs: &[(HlirTy, Uniformity, EffectMask)],
+        out_specs: &[(AirGpuTy, Uniformity, EffectMask)],
     ) -> NodeId using alloc: Alloc<'_> {
         let nid = self.module.push_node(
             self.alloc,
@@ -466,7 +462,7 @@ impl<'a, 'b, 'v, 'c, 'id, A: Allocator, F: BodyFacts> HlirLower<'a, 'b, 'v, 'c, 
             NodeKind::ConstBool(b),
             EffectMask::PURE,
             Uniformity::Uniform,
-            &[(HlirTy::BOOL, Uniformity::Uniform, EffectMask::PURE)],
+            &[(AirGpuTy::BOOL, Uniformity::Uniform, EffectMask::PURE)],
         );
         self.module.node_outputs(nid)[0]
     }
@@ -477,7 +473,7 @@ impl<'a, 'b, 'v, 'c, 'id, A: Allocator, F: BodyFacts> HlirLower<'a, 'b, 'v, 'c, 
         scalar: ScalarTy,
         bits: u128,
         at: At,
-    ) -> Result<ValId, HlirLowerError> using alloc: Alloc<'_> {
+    ) -> Result<ValId, GpuAirLowerError> using alloc: Alloc<'_> {
         let [b0, b1, b2, b3, b4, b5, b6, b7, ..] = bits.to_le_bytes();
         match scalar {
             ScalarTy::I32 => {
@@ -486,7 +482,7 @@ impl<'a, 'b, 'v, 'c, 'id, A: Allocator, F: BodyFacts> HlirLower<'a, 'b, 'v, 'c, 
                     NodeKind::ConstI32(i32::from_le_bytes([b0, b1, b2, b3])),
                     EffectMask::PURE,
                     Uniformity::Uniform,
-                    &[(HlirTy::I32, Uniformity::Uniform, EffectMask::PURE)],
+                    &[(AirGpuTy::I32, Uniformity::Uniform, EffectMask::PURE)],
                 );
                 Ok(self.module.node_outputs(nid)[0])
             }
@@ -496,7 +492,7 @@ impl<'a, 'b, 'v, 'c, 'id, A: Allocator, F: BodyFacts> HlirLower<'a, 'b, 'v, 'c, 
                     NodeKind::ConstU32(u32::from_le_bytes([b0, b1, b2, b3])),
                     EffectMask::PURE,
                     Uniformity::Uniform,
-                    &[(HlirTy::U32, Uniformity::Uniform, EffectMask::PURE)],
+                    &[(AirGpuTy::U32, Uniformity::Uniform, EffectMask::PURE)],
                 );
                 Ok(self.module.node_outputs(nid)[0])
             }
@@ -506,7 +502,7 @@ impl<'a, 'b, 'v, 'c, 'id, A: Allocator, F: BodyFacts> HlirLower<'a, 'b, 'v, 'c, 
                     NodeKind::ConstI64(i64::from_le_bytes([b0, b1, b2, b3, b4, b5, b6, b7])),
                     EffectMask::PURE,
                     Uniformity::Uniform,
-                    &[(HlirTy::I64, Uniformity::Uniform, EffectMask::PURE)],
+                    &[(AirGpuTy::I64, Uniformity::Uniform, EffectMask::PURE)],
                 );
                 Ok(self.module.node_outputs(nid)[0])
             }
@@ -516,7 +512,7 @@ impl<'a, 'b, 'v, 'c, 'id, A: Allocator, F: BodyFacts> HlirLower<'a, 'b, 'v, 'c, 
                     NodeKind::ConstI64(i64::from_le_bytes([b0, b1, b2, b3, b4, b5, b6, b7])),
                     EffectMask::PURE,
                     Uniformity::Uniform,
-                    &[(HlirTy::I64, Uniformity::Uniform, EffectMask::PURE)],
+                    &[(AirGpuTy::I64, Uniformity::Uniform, EffectMask::PURE)],
                 );
                 let arg = self.module.node_outputs(c64)[0];
                 let cast = self.emit_node(
@@ -524,11 +520,11 @@ impl<'a, 'b, 'v, 'c, 'id, A: Allocator, F: BodyFacts> HlirLower<'a, 'b, 'v, 'c, 
                     NodeKind::Unary { op: UnaryOp::Cast(ScalarTy::U64), arg },
                     EffectMask::PURE,
                     Uniformity::Uniform,
-                    &[(HlirTy::U64, Uniformity::Uniform, EffectMask::PURE)],
+                    &[(AirGpuTy::U64, Uniformity::Uniform, EffectMask::PURE)],
                 );
                 Ok(self.module.node_outputs(cast)[0])
             }
-            _ => Err(HlirLowerError::UnsupportedType {
+            _ => Err(GpuAirLowerError::UnsupportedType {
                 at,
                 what: "integer literal must have integer scalar type",
             }),
@@ -544,10 +540,10 @@ impl<'a, 'b, 'v, 'c, 'id, A: Allocator, F: BodyFacts> HlirLower<'a, 'b, 'v, 'c, 
         cur_state: &mut ValId,
         eff: &mut EffectMask,
         mut depth: usize,
-    ) -> Result<Option<ValId>, HlirLowerError> using alloc: Alloc<'_> {
+    ) -> Result<Option<ValId>, GpuAirLowerError> using alloc: Alloc<'_> {
         let kind = loop {
             if depth >= MAX_DEPTH {
-                return Err(HlirLowerError::NestingTooDeep { limit: MAX_DEPTH });
+                return Err(GpuAirLowerError::NestingTooDeep { limit: MAX_DEPTH });
             }
             match self.expr(e)? {
                 Expr::Paren(inner) => {
@@ -620,9 +616,9 @@ impl<'a, 'b, 'v, 'c, 'id, A: Allocator, F: BodyFacts> HlirLower<'a, 'b, 'v, 'c, 
                 self.lower_match(e, scrutinee, arms, nodes, cur_state, eff, depth + 1)
             }
 
-            _ => Err(HlirLowerError::Unsupported {
+            _ => Err(GpuAirLowerError::Unsupported {
                 at: At::Expr(e),
-                what: "expression kind not supported by structured HLIR lowering",
+                what: "expression kind not supported by structured GPU AIR lowering",
             }),
         }
     }
@@ -632,14 +628,14 @@ impl<'a, 'b, 'v, 'c, 'id, A: Allocator, F: BodyFacts> HlirLower<'a, 'b, 'v, 'c, 
         e: ExprId,
         lit: Lit,
         nodes: &mut Vec<NodeId>,
-    ) -> Result<Option<ValId>, HlirLowerError> using alloc: Alloc<'_> {
+    ) -> Result<Option<ValId>, GpuAirLowerError> using alloc: Alloc<'_> {
         match lit {
             Lit::Bool(b) => Ok(Some(self.emit_const_bool(nodes, b))),
             Lit::Int(_) => {
-                let bits = self.facts.int_lit(e).ok_or(HlirLowerError::MissingLiteral { expr: e })?;
+                let bits = self.facts.int_lit(e).ok_or(GpuAirLowerError::MissingLiteral { expr: e })?;
                 let ty = self.expr_ty(e)?;
-                let Some(HlirTy::Scalar(scalar)) = self.lower_ty(ty, At::Expr(e))? else {
-                    return Err(HlirLowerError::UnsupportedType {
+                let Some(AirGpuTy::Scalar(scalar)) = self.lower_ty(ty, At::Expr(e))? else {
+                    return Err(GpuAirLowerError::UnsupportedType {
                         at: At::Expr(e),
                         what: "integer literal resolved to non-scalar type",
                     });
@@ -648,10 +644,10 @@ impl<'a, 'b, 'v, 'c, 'id, A: Allocator, F: BodyFacts> HlirLower<'a, 'b, 'v, 'c, 
             }
             Lit::Float(_) => {
                 let bits =
-                    self.facts.float_lit(e).ok_or(HlirLowerError::MissingLiteral { expr: e })?;
+                    self.facts.float_lit(e).ok_or(GpuAirLowerError::MissingLiteral { expr: e })?;
                 let ty = self.expr_ty(e)?;
-                let Some(HlirTy::Scalar(scalar)) = self.lower_ty(ty, At::Expr(e))? else {
-                    return Err(HlirLowerError::UnsupportedType {
+                let Some(AirGpuTy::Scalar(scalar)) = self.lower_ty(ty, At::Expr(e))? else {
+                    return Err(GpuAirLowerError::UnsupportedType {
                         at: At::Expr(e),
                         what: "float literal resolved to non-scalar type",
                     });
@@ -664,19 +660,19 @@ impl<'a, 'b, 'v, 'c, 'id, A: Allocator, F: BodyFacts> HlirLower<'a, 'b, 'v, 'c, 
                             NodeKind::ConstF32(u32::from_le_bytes([b0, b1, b2, b3])),
                             EffectMask::PURE,
                             Uniformity::Uniform,
-                            &[(HlirTy::F32, Uniformity::Uniform, EffectMask::PURE)],
+                            &[(AirGpuTy::F32, Uniformity::Uniform, EffectMask::PURE)],
                         );
                         Ok(Some(self.module.node_outputs(nid)[0]))
                     }
-                    _ => Err(HlirLowerError::UnsupportedType {
+                    _ => Err(GpuAirLowerError::UnsupportedType {
                         at: At::Expr(e),
-                        what: "only f32 float literals are supported in HLIR",
+                        what: "only f32 float literals are supported in GPU AIR",
                     }),
                 }
             }
-            _ => Err(HlirLowerError::Unsupported {
+            _ => Err(GpuAirLowerError::Unsupported {
                 at: At::Expr(e),
-                what: "non-numeric literal in HLIR",
+                what: "non-numeric literal in GPU AIR",
             }),
         }
     }
@@ -690,9 +686,9 @@ impl<'a, 'b, 'v, 'c, 'id, A: Allocator, F: BodyFacts> HlirLower<'a, 'b, 'v, 'c, 
         cur_state: &mut ValId,
         eff: &mut EffectMask,
         depth: usize,
-    ) -> Result<Option<ValId>, HlirLowerError> using alloc: Alloc<'_> {
+    ) -> Result<Option<ValId>, GpuAirLowerError> using alloc: Alloc<'_> {
         let stmt_slice =
-            self.body.stmt_lists.get(stmts.range()).ok_or(HlirLowerError::Malformed {
+            self.body.stmt_lists.get(stmts.range()).ok_or(GpuAirLowerError::Malformed {
                 at: At::Expr(block),
                 what: "stmt_lists range out of bounds",
             })?;
@@ -704,9 +700,9 @@ impl<'a, 'b, 'v, 'c, 'id, A: Allocator, F: BodyFacts> HlirLower<'a, 'b, 'v, 'c, 
                 }
                 Stmt::Let { pat, init, else_, .. } => {
                     if else_.is_some() {
-                        return Err(HlirLowerError::Unsupported {
+                        return Err(GpuAirLowerError::Unsupported {
                             at: At::Pat(pat),
-                            what: "let-else statement in HLIR",
+                            what: "let-else statement in GPU AIR",
                         });
                     }
                     let Some(init_e) = init else {
@@ -721,9 +717,9 @@ impl<'a, 'b, 'v, 'c, 'id, A: Allocator, F: BodyFacts> HlirLower<'a, 'b, 'v, 'c, 
                         }
                         Pat::Wild => {}
                         _ => {
-                            return Err(HlirLowerError::Unsupported {
+                            return Err(GpuAirLowerError::Unsupported {
                                 at: At::Pat(pat),
-                                what: "destructuring let pattern in HLIR",
+                                what: "destructuring let pattern in GPU AIR",
                             });
                         }
                     }
@@ -745,9 +741,9 @@ impl<'a, 'b, 'v, 'c, 'id, A: Allocator, F: BodyFacts> HlirLower<'a, 'b, 'v, 'c, 
         cur_state: &mut ValId,
         eff: &mut EffectMask,
         depth: usize,
-    ) -> Result<Option<ValId>, HlirLowerError> using alloc: Alloc<'_> {
+    ) -> Result<Option<ValId>, GpuAirLowerError> using alloc: Alloc<'_> {
         let Some(arg) = self.lower_expr(operand, nodes, cur_state, eff, depth + 1)? else {
-            return Err(HlirLowerError::Malformed {
+            return Err(GpuAirLowerError::Malformed {
                 at: At::Expr(e),
                 what: "unary operand produced no value",
             });
@@ -776,9 +772,9 @@ impl<'a, 'b, 'v, 'c, 'id, A: Allocator, F: BodyFacts> HlirLower<'a, 'b, 'v, 'c, 
                 Ok(Some(self.module.node_outputs(nid)[0]))
             }
             UnOp::Deref => match arg_ty {
-                HlirTy::Ptr { elem, .. } => {
+                AirGpuTy::Ptr { elem, .. } => {
                     let res_ty = self.lower_ty(self.expr_ty(e)?, At::Expr(e))?;
-                    if matches!(res_ty, Some(HlirTy::Ptr { .. })) {
+                    if matches!(res_ty, Some(AirGpuTy::Ptr { .. })) {
                         // Dereferencing `&[T]` to `[T]` keeps the underlying buffer pointer.
                         return Ok(Some(arg));
                     }
@@ -789,8 +785,8 @@ impl<'a, 'b, 'v, 'c, 'id, A: Allocator, F: BodyFacts> HlirLower<'a, 'b, 'v, 'c, 
                         EffectMask::READ_MEM,
                         arg_u,
                         &[
-                            (HlirTy::Scalar(elem), arg_u, EffectMask::PURE),
-                            (HlirTy::State, Uniformity::Uniform, EffectMask::READ_MEM),
+                            (AirGpuTy::Scalar(elem), arg_u, EffectMask::PURE),
+                            (AirGpuTy::State, Uniformity::Uniform, EffectMask::READ_MEM),
                         ],
                     );
                     let outs = self.module.node_outputs(nid);
@@ -798,9 +794,9 @@ impl<'a, 'b, 'v, 'c, 'id, A: Allocator, F: BodyFacts> HlirLower<'a, 'b, 'v, 'c, 
                     *eff = *eff | EffectMask::READ_MEM;
                     Ok(Some(outs[0]))
                 }
-                _ => Err(HlirLowerError::Unsupported {
+                _ => Err(GpuAirLowerError::Unsupported {
                     at: At::Expr(e),
-                    what: "deref of non-pointer in HLIR",
+                    what: "deref of non-pointer in GPU AIR",
                 }),
             },
         }
@@ -816,34 +812,34 @@ impl<'a, 'b, 'v, 'c, 'id, A: Allocator, F: BodyFacts> HlirLower<'a, 'b, 'v, 'c, 
         cur_state: &mut ValId,
         eff: &mut EffectMask,
         depth: usize,
-    ) -> Result<Option<ValId>, HlirLowerError> using alloc: Alloc<'_> {
+    ) -> Result<Option<ValId>, GpuAirLowerError> using alloc: Alloc<'_> {
         // Short-circuit `&&` and `||` lower to structured `NodeKind::If`.
         if matches!(op, BinOp::And | BinOp::Or) {
             return self.lower_short_circuit(e, op, lhs, rhs, nodes, cur_state, eff, depth + 1);
         }
 
         let Some(lv) = self.lower_expr(lhs, nodes, cur_state, eff, depth + 1)? else {
-            return Err(HlirLowerError::Malformed {
+            return Err(GpuAirLowerError::Malformed {
                 at: At::Expr(e),
                 what: "binary lhs produced no value",
             });
         };
         let Some(rv) = self.lower_expr(rhs, nodes, cur_state, eff, depth + 1)? else {
-            return Err(HlirLowerError::Malformed {
+            return Err(GpuAirLowerError::Malformed {
                 at: At::Expr(e),
                 what: "binary rhs produced no value",
             });
         };
-        let hlir_op = map_binop(op).ok_or(HlirLowerError::Unsupported {
+        let air_op = map_binop(op).ok_or(GpuAirLowerError::Unsupported {
             at: At::Expr(e),
             what: "unsupported binary op",
         })?;
         let lt = self.val_ty(lv, At::Expr(lhs))?;
-        let out_ty = if hlir_op.is_comparison() { HlirTy::BOOL } else { lt };
+        let out_ty = if air_op.is_comparison() { AirGpuTy::BOOL } else { lt };
         let unif = self.val_unif(lv).join(self.val_unif(rv));
         let nid = self.emit_node(
             nodes,
-            NodeKind::Binary { op: hlir_op, lhs: lv, rhs: rv },
+            NodeKind::Binary { op: air_op, lhs: lv, rhs: rv },
             EffectMask::PURE,
             unif,
             &[(out_ty, unif, EffectMask::PURE)],
@@ -861,10 +857,10 @@ impl<'a, 'b, 'v, 'c, 'id, A: Allocator, F: BodyFacts> HlirLower<'a, 'b, 'v, 'c, 
         cur_state: &mut ValId,
         eff: &mut EffectMask,
         depth: usize,
-    ) -> Result<Option<ValId>, HlirLowerError> using alloc: Alloc<'_> {
+    ) -> Result<Option<ValId>, GpuAirLowerError> using alloc: Alloc<'_> {
         let branded = self.alloc;
         let Some(cond_val) = self.lower_expr(lhs, nodes, cur_state, eff, depth + 1)? else {
-            return Err(HlirLowerError::Malformed {
+            return Err(GpuAirLowerError::Malformed {
                 at: At::Expr(e),
                 what: "short-circuit lhs produced no value",
             });
@@ -876,7 +872,7 @@ impl<'a, 'b, 'v, 'c, 'id, A: Allocator, F: BodyFacts> HlirLower<'a, 'b, 'v, 'c, 
         sort_dedup_pats(&mut carried_pats.0);
 
         let mut in_vals = guard(Vec::<ValId>::new(), alloc);
-        let mut param_specs = guard(Vec::<(HlirTy, Uniformity, EffectMask)>::new(), alloc);
+        let mut param_specs = guard(Vec::<(AirGpuTy, Uniformity, EffectMask)>::new(), alloc);
         for &p in carried_pats.0.as_slice() {
             let v = self.lookup_pat(e, p)?;
             in_vals.0.push(v);
@@ -884,7 +880,7 @@ impl<'a, 'b, 'v, 'c, 'id, A: Allocator, F: BodyFacts> HlirLower<'a, 'b, 'v, 'c, 
         }
         let state_slot = in_vals.0.len();
         in_vals.0.push(*cur_state);
-        param_specs.0.push((HlirTy::State, Uniformity::Uniform, EffectMask::PURE));
+        param_specs.0.push((AirGpuTy::State, Uniformity::Uniform, EffectMask::PURE));
 
         let then_region =
             self.module.create_region(branded, RegionKind::IfThen, param_specs.0.as_slice());
@@ -912,7 +908,7 @@ impl<'a, 'b, 'v, 'c, 'id, A: Allocator, F: BodyFacts> HlirLower<'a, 'b, 'v, 'c, 
             let mut r_nodes = guard(Vec::<NodeId>::new(), alloc);
             let Some(rv) = self.lower_expr(rhs, &mut r_nodes.0, &mut st, &mut rhs_eff, depth + 1)?
             else {
-                return Err(HlirLowerError::Malformed {
+                return Err(GpuAirLowerError::Malformed {
                     at: At::Expr(rhs),
                     what: "&& rhs produced no bool value",
                 });
@@ -956,7 +952,7 @@ impl<'a, 'b, 'v, 'c, 'id, A: Allocator, F: BodyFacts> HlirLower<'a, 'b, 'v, 'c, 
             let mut r_nodes = guard(Vec::<NodeId>::new(), alloc);
             let Some(rv) = self.lower_expr(rhs, &mut r_nodes.0, &mut st, &mut rhs_eff, depth + 1)?
             else {
-                return Err(HlirLowerError::Malformed {
+                return Err(GpuAirLowerError::Malformed {
                     at: At::Expr(rhs),
                     what: "|| rhs produced no bool value",
                 });
@@ -977,9 +973,9 @@ impl<'a, 'b, 'v, 'c, 'id, A: Allocator, F: BodyFacts> HlirLower<'a, 'b, 'v, 'c, 
             }
         }
 
-        let mut out_specs = guard(Vec::<(HlirTy, Uniformity, EffectMask)>::new(), alloc);
+        let mut out_specs = guard(Vec::<(AirGpuTy, Uniformity, EffectMask)>::new(), alloc);
         let bool_u = cond_u.join(self.val_unif(then_res_val)).join(self.val_unif(else_res_val));
-        out_specs.0.push((HlirTy::BOOL, bool_u, EffectMask::PURE));
+        out_specs.0.push((AirGpuTy::BOOL, bool_u, EffectMask::PURE));
         for (&tv, &ev) in then_results.0
             .as_slice()
             .iter()
@@ -991,7 +987,7 @@ impl<'a, 'b, 'v, 'c, 'id, A: Allocator, F: BodyFacts> HlirLower<'a, 'b, 'v, 'c, 
             let u = cond_u.join(self.val_unif(tv)).join(self.val_unif(ev));
             out_specs.0.push((ty, u, EffectMask::PURE));
         }
-        out_specs.0.push((HlirTy::State, Uniformity::Uniform, rhs_eff));
+        out_specs.0.push((AirGpuTy::State, Uniformity::Uniform, rhs_eff));
 
         let inputs_range = self.module.push_val_list(branded, in_vals.0.as_slice());
         let if_nid = self.emit_node(
@@ -1016,21 +1012,21 @@ impl<'a, 'b, 'v, 'c, 'id, A: Allocator, F: BodyFacts> HlirLower<'a, 'b, 'v, 'c, 
         cur_state: &mut ValId,
         eff: &mut EffectMask,
         depth: usize,
-    ) -> Result<Option<ValId>, HlirLowerError> using alloc: Alloc<'_> {
+    ) -> Result<Option<ValId>, GpuAirLowerError> using alloc: Alloc<'_> {
         let Some(arg) = self.lower_expr(operand, nodes, cur_state, eff, depth + 1)? else {
-            return Err(HlirLowerError::Malformed {
+            return Err(GpuAirLowerError::Malformed {
                 at: At::Expr(e),
                 what: "cast operand produced no value",
             });
         };
         let src_ty = self.val_ty(arg, At::Expr(operand))?;
-        let Some(HlirTy::Scalar(dst_s)) = self.lower_ty(self.expr_ty(e)?, At::Expr(e))? else {
-            return Err(HlirLowerError::UnsupportedType {
+        let Some(AirGpuTy::Scalar(dst_s)) = self.lower_ty(self.expr_ty(e)?, At::Expr(e))? else {
+            return Err(GpuAirLowerError::UnsupportedType {
                 at: At::Expr(e),
-                what: "cast target must be scalar in HLIR",
+                what: "cast target must be scalar in GPU AIR",
             });
         };
-        if src_ty == HlirTy::Scalar(dst_s) {
+        if src_ty == AirGpuTy::Scalar(dst_s) {
             return Ok(Some(arg));
         }
         let u = self.val_unif(arg);
@@ -1039,7 +1035,7 @@ impl<'a, 'b, 'v, 'c, 'id, A: Allocator, F: BodyFacts> HlirLower<'a, 'b, 'v, 'c, 
             NodeKind::Unary { op: UnaryOp::Cast(dst_s), arg },
             EffectMask::PURE,
             u,
-            &[(HlirTy::Scalar(dst_s), u, EffectMask::PURE)],
+            &[(AirGpuTy::Scalar(dst_s), u, EffectMask::PURE)],
         );
         Ok(Some(self.module.node_outputs(nid)[0]))
     }
@@ -1053,21 +1049,21 @@ impl<'a, 'b, 'v, 'c, 'id, A: Allocator, F: BodyFacts> HlirLower<'a, 'b, 'v, 'c, 
         cur_state: &mut ValId,
         eff: &mut EffectMask,
         depth: usize,
-    ) -> Result<Option<ValId>, HlirLowerError> using alloc: Alloc<'_> {
+    ) -> Result<Option<ValId>, GpuAirLowerError> using alloc: Alloc<'_> {
         let Some(buf) = self.lower_expr(base, nodes, cur_state, eff, depth + 1)? else {
-            return Err(HlirLowerError::Malformed {
+            return Err(GpuAirLowerError::Malformed {
                 at: At::Expr(base),
                 what: "index base produced no pointer",
             });
         };
         let Some(idx) = self.lower_expr(index, nodes, cur_state, eff, depth + 1)? else {
-            return Err(HlirLowerError::Malformed {
+            return Err(GpuAirLowerError::Malformed {
                 at: At::Expr(index),
                 what: "index expr produced no integer",
             });
         };
-        let HlirTy::Ptr { elem, .. } = self.val_ty(buf, At::Expr(base))? else {
-            return Err(HlirLowerError::UnsupportedType {
+        let AirGpuTy::Ptr { elem, .. } = self.val_ty(buf, At::Expr(base))? else {
+            return Err(GpuAirLowerError::UnsupportedType {
                 at: At::Expr(base),
                 what: "index base must be slice/buffer pointer",
             });
@@ -1079,8 +1075,8 @@ impl<'a, 'b, 'v, 'c, 'id, A: Allocator, F: BodyFacts> HlirLower<'a, 'b, 'v, 'c, 
             EffectMask::READ_MEM,
             u,
             &[
-                (HlirTy::Scalar(elem), u, EffectMask::PURE),
-                (HlirTy::State, Uniformity::Uniform, EffectMask::READ_MEM),
+                (AirGpuTy::Scalar(elem), u, EffectMask::PURE),
+                (AirGpuTy::State, Uniformity::Uniform, EffectMask::READ_MEM),
             ],
         );
         let outs = self.module.node_outputs(nid);
@@ -1098,12 +1094,12 @@ impl<'a, 'b, 'v, 'c, 'id, A: Allocator, F: BodyFacts> HlirLower<'a, 'b, 'v, 'c, 
         cur_state: &mut ValId,
         eff: &mut EffectMask,
         depth: usize,
-    ) -> Result<(), HlirLowerError> using alloc: Alloc<'_> {
+    ) -> Result<(), GpuAirLowerError> using alloc: Alloc<'_> {
         let lhs_unwrapped = self.unwrap_parens(lhs)?;
         match self.expr(lhs_unwrapped)? {
             Expr::Local(pat) => {
                 let Some(val) = self.lower_expr(rhs, nodes, cur_state, eff, depth + 1)? else {
-                    return Err(HlirLowerError::Malformed {
+                    return Err(GpuAirLowerError::Malformed {
                         at: At::Expr(rhs),
                         what: "assignment rhs produced no value",
                     });
@@ -1117,19 +1113,19 @@ impl<'a, 'b, 'v, 'c, 'id, A: Allocator, F: BodyFacts> HlirLower<'a, 'b, 'v, 'c, 
             }
             Expr::Index { base, index } => {
                 let Some(val) = self.lower_expr(rhs, nodes, cur_state, eff, depth + 1)? else {
-                    return Err(HlirLowerError::Malformed {
+                    return Err(GpuAirLowerError::Malformed {
                         at: At::Expr(rhs),
                         what: "store rhs produced no value",
                     });
                 };
                 let Some(buf) = self.lower_expr(base, nodes, cur_state, eff, depth + 1)? else {
-                    return Err(HlirLowerError::Malformed {
+                    return Err(GpuAirLowerError::Malformed {
                         at: At::Expr(base),
                         what: "store base produced no pointer",
                     });
                 };
                 let Some(idx) = self.lower_expr(index, nodes, cur_state, eff, depth + 1)? else {
-                    return Err(HlirLowerError::Malformed {
+                    return Err(GpuAirLowerError::Malformed {
                         at: At::Expr(index),
                         what: "store index produced no integer",
                     });
@@ -1140,15 +1136,15 @@ impl<'a, 'b, 'v, 'c, 'id, A: Allocator, F: BodyFacts> HlirLower<'a, 'b, 'v, 'c, 
                     NodeKind::Store { buf, idx, val, state: *cur_state },
                     EffectMask::WRITE_MEM,
                     u,
-                    &[(HlirTy::State, Uniformity::Uniform, EffectMask::WRITE_MEM)],
+                    &[(AirGpuTy::State, Uniformity::Uniform, EffectMask::WRITE_MEM)],
                 );
                 *cur_state = self.module.node_outputs(nid)[0];
                 *eff = *eff | EffectMask::WRITE_MEM;
                 Ok(())
             }
-            _ => Err(HlirLowerError::Unsupported {
+            _ => Err(GpuAirLowerError::Unsupported {
                 at: At::Expr(e),
-                what: "assignment target must be local or slice index in HLIR",
+                what: "assignment target must be local or slice index in GPU AIR",
             }),
         }
     }
@@ -1163,8 +1159,8 @@ impl<'a, 'b, 'v, 'c, 'id, A: Allocator, F: BodyFacts> HlirLower<'a, 'b, 'v, 'c, 
         cur_state: &mut ValId,
         eff: &mut EffectMask,
         depth: usize,
-    ) -> Result<(), HlirLowerError> using alloc: Alloc<'_> {
-        let hlir_op = map_binop(op).ok_or(HlirLowerError::Unsupported {
+    ) -> Result<(), GpuAirLowerError> using alloc: Alloc<'_> {
+        let air_op = map_binop(op).ok_or(GpuAirLowerError::Unsupported {
             at: At::Expr(e),
             what: "unsupported compound assignment operator",
         })?;
@@ -1172,7 +1168,7 @@ impl<'a, 'b, 'v, 'c, 'id, A: Allocator, F: BodyFacts> HlirLower<'a, 'b, 'v, 'c, 
         match self.expr(lhs_unwrapped)? {
             Expr::Local(pat) => {
                 let Some(rv) = self.lower_expr(rhs, nodes, cur_state, eff, depth + 1)? else {
-                    return Err(HlirLowerError::Malformed {
+                    return Err(GpuAirLowerError::Malformed {
                         at: At::Expr(rhs),
                         what: "assign-op rhs produced no value",
                     });
@@ -1182,7 +1178,7 @@ impl<'a, 'b, 'v, 'c, 'id, A: Allocator, F: BodyFacts> HlirLower<'a, 'b, 'v, 'c, 
                 let u = self.val_unif(lv).join(self.val_unif(rv));
                 let nid = self.emit_node(
                     nodes,
-                    NodeKind::Binary { op: hlir_op, lhs: lv, rhs: rv },
+                    NodeKind::Binary { op: air_op, lhs: lv, rhs: rv },
                     EffectMask::PURE,
                     u,
                     &[(ty, u, EffectMask::PURE)],
@@ -1192,25 +1188,25 @@ impl<'a, 'b, 'v, 'c, 'id, A: Allocator, F: BodyFacts> HlirLower<'a, 'b, 'v, 'c, 
             }
             Expr::Index { base, index } => {
                 let Some(rv) = self.lower_expr(rhs, nodes, cur_state, eff, depth + 1)? else {
-                    return Err(HlirLowerError::Malformed {
+                    return Err(GpuAirLowerError::Malformed {
                         at: At::Expr(rhs),
                         what: "assign-op rhs produced no value",
                     });
                 };
                 let Some(buf) = self.lower_expr(base, nodes, cur_state, eff, depth + 1)? else {
-                    return Err(HlirLowerError::Malformed {
+                    return Err(GpuAirLowerError::Malformed {
                         at: At::Expr(base),
                         what: "assign-op base produced no pointer",
                     });
                 };
                 let Some(idx) = self.lower_expr(index, nodes, cur_state, eff, depth + 1)? else {
-                    return Err(HlirLowerError::Malformed {
+                    return Err(GpuAirLowerError::Malformed {
                         at: At::Expr(index),
                         what: "assign-op index produced no integer",
                     });
                 };
-                let HlirTy::Ptr { elem, .. } = self.val_ty(buf, At::Expr(base))? else {
-                    return Err(HlirLowerError::UnsupportedType {
+                let AirGpuTy::Ptr { elem, .. } = self.val_ty(buf, At::Expr(base))? else {
+                    return Err(GpuAirLowerError::UnsupportedType {
                         at: At::Expr(base),
                         what: "assign-op base must be slice/buffer pointer",
                     });
@@ -1222,8 +1218,8 @@ impl<'a, 'b, 'v, 'c, 'id, A: Allocator, F: BodyFacts> HlirLower<'a, 'b, 'v, 'c, 
                     EffectMask::READ_MEM,
                     load_u,
                     &[
-                        (HlirTy::Scalar(elem), load_u, EffectMask::PURE),
-                        (HlirTy::State, Uniformity::Uniform, EffectMask::READ_MEM),
+                        (AirGpuTy::Scalar(elem), load_u, EffectMask::PURE),
+                        (AirGpuTy::State, Uniformity::Uniform, EffectMask::READ_MEM),
                     ],
                 );
                 let old_val = self.module.node_outputs(load_nid)[0];
@@ -1231,10 +1227,10 @@ impl<'a, 'b, 'v, 'c, 'id, A: Allocator, F: BodyFacts> HlirLower<'a, 'b, 'v, 'c, 
                 let bin_u = load_u.join(self.val_unif(rv));
                 let bin_nid = self.emit_node(
                     nodes,
-                    NodeKind::Binary { op: hlir_op, lhs: old_val, rhs: rv },
+                    NodeKind::Binary { op: air_op, lhs: old_val, rhs: rv },
                     EffectMask::PURE,
                     bin_u,
-                    &[(HlirTy::Scalar(elem), bin_u, EffectMask::PURE)],
+                    &[(AirGpuTy::Scalar(elem), bin_u, EffectMask::PURE)],
                 );
                 let new_val = self.module.node_outputs(bin_nid)[0];
                 let store_nid = self.emit_node(
@@ -1242,32 +1238,32 @@ impl<'a, 'b, 'v, 'c, 'id, A: Allocator, F: BodyFacts> HlirLower<'a, 'b, 'v, 'c, 
                     NodeKind::Store { buf, idx, val: new_val, state: s1 },
                     EffectMask::WRITE_MEM,
                     bin_u,
-                    &[(HlirTy::State, Uniformity::Uniform, EffectMask::WRITE_MEM)],
+                    &[(AirGpuTy::State, Uniformity::Uniform, EffectMask::WRITE_MEM)],
                 );
                 *cur_state = self.module.node_outputs(store_nid)[0];
                 *eff = *eff | EffectMask::READ_MEM | EffectMask::WRITE_MEM;
                 Ok(())
             }
-            _ => Err(HlirLowerError::Unsupported {
+            _ => Err(GpuAirLowerError::Unsupported {
                 at: At::Expr(e),
-                what: "compound assignment target must be local or slice index in HLIR",
+                what: "compound assignment target must be local or slice index in GPU AIR",
             }),
         }
     }
 
-    fn callee_name(&self, callee: ExprId) -> Result<Option<Name>, HlirLowerError> {
+    fn callee_name(&self, callee: ExprId) -> Result<Option<Name>, GpuAirLowerError> {
         let c = self.unwrap_parens(callee)?;
         let Expr::Path(path_idx) = self.expr(c)? else {
             return Ok(None);
         };
         let Some(path) = self.body.paths.get(path_idx.ix()) else {
-            return Err(HlirLowerError::Malformed {
+            return Err(GpuAirLowerError::Malformed {
                 at: At::Expr(c),
                 what: "path index out of bounds",
             });
         };
         let Some(segs) = self.body.segments.get(path.segments.range()) else {
-            return Err(HlirLowerError::Malformed {
+            return Err(GpuAirLowerError::Malformed {
                 at: At::Expr(c),
                 what: "segment range out of bounds",
             });
@@ -1284,15 +1280,15 @@ impl<'a, 'b, 'v, 'c, 'id, A: Allocator, F: BodyFacts> HlirLower<'a, 'b, 'v, 'c, 
         cur_state: &mut ValId,
         eff: &mut EffectMask,
         depth: usize,
-    ) -> Result<Option<ValId>, HlirLowerError> using alloc: Alloc<'_> {
+    ) -> Result<Option<ValId>, GpuAirLowerError> using alloc: Alloc<'_> {
         let Some(name) = self.callee_name(callee)? else {
-            return Err(HlirLowerError::Unsupported {
+            return Err(GpuAirLowerError::Unsupported {
                 at: At::Expr(e),
-                what: "indirect or non-builtin call in HLIR",
+                what: "indirect or non-builtin call in GPU AIR",
             });
         };
         let arg_slice =
-            self.body.expr_lists.get(args.range()).ok_or(HlirLowerError::Malformed {
+            self.body.expr_lists.get(args.range()).ok_or(GpuAirLowerError::Malformed {
                 at: At::Expr(e),
                 what: "call args range out of bounds",
             })?;
@@ -1313,7 +1309,7 @@ impl<'a, 'b, 'v, 'c, 'id, A: Allocator, F: BodyFacts> HlirLower<'a, 'b, 'v, 'c, 
                     nodes,
                     GpuBuiltinKind::LocalId,
                     0,
-                    Uniformity::ThreadVarying,
+                    Uniformity::Divergent,
                 )));
             }
             if name == NAME_GPU_LOCAL_ID_Y {
@@ -1321,7 +1317,7 @@ impl<'a, 'b, 'v, 'c, 'id, A: Allocator, F: BodyFacts> HlirLower<'a, 'b, 'v, 'c, 
                     nodes,
                     GpuBuiltinKind::LocalId,
                     1,
-                    Uniformity::ThreadVarying,
+                    Uniformity::Divergent,
                 )));
             }
             if name == NAME_GPU_LOCAL_ID_Z {
@@ -1329,7 +1325,7 @@ impl<'a, 'b, 'v, 'c, 'id, A: Allocator, F: BodyFacts> HlirLower<'a, 'b, 'v, 'c, 
                     nodes,
                     GpuBuiltinKind::LocalId,
                     2,
-                    Uniformity::ThreadVarying,
+                    Uniformity::Divergent,
                 )));
             }
             if name == NAME_GPU_WORKGROUP_ID_X {
@@ -1383,10 +1379,10 @@ impl<'a, 'b, 'v, 'c, 'id, A: Allocator, F: BodyFacts> HlirLower<'a, 'b, 'v, 'c, 
             if name == NAME_WORKGROUP_BARRIER {
                 let nid = self.emit_node(
                     nodes,
-                    NodeKind::Barrier { state: *cur_state },
+                    NodeKind::Barrier { state: *cur_state, scope: BarrierScope::Workgroup },
                     EffectMask::BARRIER,
                     Uniformity::Uniform,
-                    &[(HlirTy::State, Uniformity::Uniform, EffectMask::BARRIER)],
+                    &[(AirGpuTy::State, Uniformity::Uniform, EffectMask::BARRIER)],
                 );
                 *cur_state = self.module.node_outputs(nid)[0];
                 *eff = *eff | EffectMask::BARRIER;
@@ -1399,7 +1395,7 @@ impl<'a, 'b, 'v, 'c, 'id, A: Allocator, F: BodyFacts> HlirLower<'a, 'b, 'v, 'c, 
             && let Some(uop) = match_unary_math(name)
         {
             let Some(arg) = self.lower_expr(arg_slice[0], nodes, cur_state, eff, depth + 1)? else {
-                return Err(HlirLowerError::Malformed {
+                return Err(GpuAirLowerError::Malformed {
                     at: At::Expr(arg_slice[0]),
                     what: "math intrinsic argument produced no value",
                 });
@@ -1421,13 +1417,13 @@ impl<'a, 'b, 'v, 'c, 'id, A: Allocator, F: BodyFacts> HlirLower<'a, 'b, 'v, 'c, 
             && let Some(bop) = match_binary_math(name)
         {
             let Some(lv) = self.lower_expr(arg_slice[0], nodes, cur_state, eff, depth + 1)? else {
-                return Err(HlirLowerError::Malformed {
+                return Err(GpuAirLowerError::Malformed {
                     at: At::Expr(arg_slice[0]),
                     what: "binary math intrinsic lhs produced no value",
                 });
             };
             let Some(rv) = self.lower_expr(arg_slice[1], nodes, cur_state, eff, depth + 1)? else {
-                return Err(HlirLowerError::Malformed {
+                return Err(GpuAirLowerError::Malformed {
                     at: At::Expr(arg_slice[1]),
                     what: "binary math intrinsic rhs produced no value",
                 });
@@ -1444,9 +1440,9 @@ impl<'a, 'b, 'v, 'c, 'id, A: Allocator, F: BodyFacts> HlirLower<'a, 'b, 'v, 'c, 
             return Ok(Some(self.module.node_outputs(nid)[0]));
         }
 
-        Err(HlirLowerError::Unsupported {
+        Err(GpuAirLowerError::Unsupported {
             at: At::Expr(e),
-            what: "unknown function call in HLIR",
+            what: "unknown function call in GPU AIR",
         })
     }
 
@@ -1460,9 +1456,9 @@ impl<'a, 'b, 'v, 'c, 'id, A: Allocator, F: BodyFacts> HlirLower<'a, 'b, 'v, 'c, 
         cur_state: &mut ValId,
         eff: &mut EffectMask,
         depth: usize,
-    ) -> Result<Option<ValId>, HlirLowerError> using alloc: Alloc<'_> {
+    ) -> Result<Option<ValId>, GpuAirLowerError> using alloc: Alloc<'_> {
         let arg_slice =
-            self.body.expr_lists.get(args.range()).ok_or(HlirLowerError::Malformed {
+            self.body.expr_lists.get(args.range()).ok_or(GpuAirLowerError::Malformed {
                 at: At::Expr(e),
                 what: "method args range out of bounds",
             })?;
@@ -1470,7 +1466,7 @@ impl<'a, 'b, 'v, 'c, 'id, A: Allocator, F: BodyFacts> HlirLower<'a, 'b, 'v, 'c, 
             && let Some(uop) = match_unary_math(name)
         {
             let Some(arg) = self.lower_expr(receiver, nodes, cur_state, eff, depth + 1)? else {
-                return Err(HlirLowerError::Malformed {
+                return Err(GpuAirLowerError::Malformed {
                     at: At::Expr(receiver),
                     what: "math method receiver produced no value",
                 });
@@ -1490,13 +1486,13 @@ impl<'a, 'b, 'v, 'c, 'id, A: Allocator, F: BodyFacts> HlirLower<'a, 'b, 'v, 'c, 
             && let Some(bop) = match_binary_math(name)
         {
             let Some(lv) = self.lower_expr(receiver, nodes, cur_state, eff, depth + 1)? else {
-                return Err(HlirLowerError::Malformed {
+                return Err(GpuAirLowerError::Malformed {
                     at: At::Expr(receiver),
                     what: "binary math method receiver produced no value",
                 });
             };
             let Some(rv) = self.lower_expr(arg_slice[0], nodes, cur_state, eff, depth + 1)? else {
-                return Err(HlirLowerError::Malformed {
+                return Err(GpuAirLowerError::Malformed {
                     at: At::Expr(arg_slice[0]),
                     what: "binary math method argument produced no value",
                 });
@@ -1512,9 +1508,9 @@ impl<'a, 'b, 'v, 'c, 'id, A: Allocator, F: BodyFacts> HlirLower<'a, 'b, 'v, 'c, 
             );
             return Ok(Some(self.module.node_outputs(nid)[0]));
         }
-        Err(HlirLowerError::Unsupported {
+        Err(GpuAirLowerError::Unsupported {
             at: At::Expr(e),
-            what: "unsupported method call in HLIR",
+            what: "unsupported method call in GPU AIR",
         })
     }
 
@@ -1523,8 +1519,8 @@ impl<'a, 'b, 'v, 'c, 'id, A: Allocator, F: BodyFacts> HlirLower<'a, 'b, 'v, 'c, 
             nodes,
             NodeKind::GpuThreadId { axis },
             EffectMask::PURE,
-            Uniformity::ThreadVarying,
-            &[(HlirTy::U32, Uniformity::ThreadVarying, EffectMask::PURE)],
+            Uniformity::Divergent,
+            &[(AirGpuTy::U32, Uniformity::Divergent, EffectMask::PURE)],
         );
         self.module.node_outputs(nid)[0]
     }
@@ -1541,7 +1537,7 @@ impl<'a, 'b, 'v, 'c, 'id, A: Allocator, F: BodyFacts> HlirLower<'a, 'b, 'v, 'c, 
             NodeKind::GpuBuiltin { kind, axis },
             EffectMask::PURE,
             unif,
-            &[(HlirTy::U32, unif, EffectMask::PURE)],
+            &[(AirGpuTy::U32, unif, EffectMask::PURE)],
         );
         self.module.node_outputs(nid)[0]
     }
@@ -1558,10 +1554,10 @@ impl<'a, 'b, 'v, 'c, 'id, A: Allocator, F: BodyFacts> HlirLower<'a, 'b, 'v, 'c, 
         cur_state: &mut ValId,
         eff: &mut EffectMask,
         depth: usize,
-    ) -> Result<Option<ValId>, HlirLowerError> using alloc: Alloc<'_> {
+    ) -> Result<Option<ValId>, GpuAirLowerError> using alloc: Alloc<'_> {
         let branded = self.alloc;
         let Some(cond_val) = self.lower_expr(cond, nodes, cur_state, eff, depth + 1)? else {
-            return Err(HlirLowerError::Malformed {
+            return Err(GpuAirLowerError::Malformed {
                 at: At::Expr(cond),
                 what: "if condition produced no bool value",
             });
@@ -1577,7 +1573,7 @@ impl<'a, 'b, 'v, 'c, 'id, A: Allocator, F: BodyFacts> HlirLower<'a, 'b, 'v, 'c, 
         sort_dedup_pats(&mut carried_pats.0);
 
         let mut in_vals = guard(Vec::<ValId>::new(), alloc);
-        let mut param_specs = guard(Vec::<(HlirTy, Uniformity, EffectMask)>::new(), alloc);
+        let mut param_specs = guard(Vec::<(AirGpuTy, Uniformity, EffectMask)>::new(), alloc);
         for &p in carried_pats.0.as_slice() {
             let v = self.lookup_pat(e, p)?;
             in_vals.0.push(v);
@@ -1585,7 +1581,7 @@ impl<'a, 'b, 'v, 'c, 'id, A: Allocator, F: BodyFacts> HlirLower<'a, 'b, 'v, 'c, 
         }
         let state_slot = in_vals.0.len();
         in_vals.0.push(*cur_state);
-        param_specs.0.push((HlirTy::State, Uniformity::Uniform, EffectMask::PURE));
+        param_specs.0.push((AirGpuTy::State, Uniformity::Uniform, EffectMask::PURE));
 
         let then_region =
             self.module.create_region(branded, RegionKind::IfThen, param_specs.0.as_slice());
@@ -1611,7 +1607,7 @@ impl<'a, 'b, 'v, 'c, 'id, A: Allocator, F: BodyFacts> HlirLower<'a, 'b, 'v, 'c, 
         let mut then_results = guard(Vec::<ValId>::new(), alloc);
         if ret_ty.is_some() {
             let Some(tv) = then_val else {
-                return Err(HlirLowerError::Malformed {
+                return Err(GpuAirLowerError::Malformed {
                     at: At::Expr(then_e),
                     what: "value-producing if-then branch produced no value",
                 });
@@ -1641,7 +1637,7 @@ impl<'a, 'b, 'v, 'c, 'id, A: Allocator, F: BodyFacts> HlirLower<'a, 'b, 'v, 'c, 
                 self.lower_expr(ee, &mut else_nodes.0, &mut else_state, &mut else_eff, depth + 1)?;
             if ret_ty.is_some() {
                 let Some(ev) = else_val else {
-                    return Err(HlirLowerError::Malformed {
+                    return Err(GpuAirLowerError::Malformed {
                         at: At::Expr(ee),
                         what: "value-producing if-else branch produced no value",
                     });
@@ -1660,7 +1656,7 @@ impl<'a, 'b, 'v, 'c, 'id, A: Allocator, F: BodyFacts> HlirLower<'a, 'b, 'v, 'c, 
             );
         } else {
             if ret_ty.is_some() {
-                return Err(HlirLowerError::Malformed {
+                return Err(GpuAirLowerError::Malformed {
                     at: At::Expr(e),
                     what: "value-producing if expression missing else branch",
                 });
@@ -1676,7 +1672,7 @@ impl<'a, 'b, 'v, 'c, 'id, A: Allocator, F: BodyFacts> HlirLower<'a, 'b, 'v, 'c, 
 
         let branch_eff = then_eff | else_eff;
         let val_offset = usize::from(ret_ty.is_some());
-        let mut out_specs = guard(Vec::<(HlirTy, Uniformity, EffectMask)>::new(), alloc);
+        let mut out_specs = guard(Vec::<(AirGpuTy, Uniformity, EffectMask)>::new(), alloc);
         if let Some(rt) = ret_ty {
             let u = cond_u
                 .join(self.val_unif(then_results.0.as_slice()[0]))
@@ -1694,7 +1690,7 @@ impl<'a, 'b, 'v, 'c, 'id, A: Allocator, F: BodyFacts> HlirLower<'a, 'b, 'v, 'c, 
             let u = cond_u.join(self.val_unif(tv)).join(self.val_unif(ev));
             out_specs.0.push((ty, u, EffectMask::PURE));
         }
-        out_specs.0.push((HlirTy::State, Uniformity::Uniform, branch_eff));
+        out_specs.0.push((AirGpuTy::State, Uniformity::Uniform, branch_eff));
 
         let inputs_range = self.module.push_val_list(branded, in_vals.0.as_slice());
         let if_nid = self.emit_node(
@@ -1719,11 +1715,11 @@ impl<'a, 'b, 'v, 'c, 'id, A: Allocator, F: BodyFacts> HlirLower<'a, 'b, 'v, 'c, 
         cur_state: &mut ValId,
         eff: &mut EffectMask,
         depth: usize,
-    ) -> Result<(), HlirLowerError> using alloc: Alloc<'_> {
+    ) -> Result<(), GpuAirLowerError> using alloc: Alloc<'_> {
         let Some((cond_expr, while_body, negate_cond)) =
             self.match_structured_while(loop_expr, loop_body)?
         else {
-            return Err(HlirLowerError::Unsupported {
+            return Err(GpuAirLowerError::Unsupported {
                 at: At::Expr(loop_expr),
                 what: "unstructured loop without structured while condition",
             });
@@ -1736,7 +1732,7 @@ impl<'a, 'b, 'v, 'c, 'id, A: Allocator, F: BodyFacts> HlirLower<'a, 'b, 'v, 'c, 
         sort_dedup_pats(&mut carried_pats.0);
 
         let mut init_vals = guard(Vec::<ValId>::new(), alloc);
-        let mut param_specs = guard(Vec::<(HlirTy, Uniformity, EffectMask)>::new(), alloc);
+        let mut param_specs = guard(Vec::<(AirGpuTy, Uniformity, EffectMask)>::new(), alloc);
         for &p in carried_pats.0.as_slice() {
             let v = self.lookup_pat(loop_expr, p)?;
             init_vals.0.push(v);
@@ -1744,7 +1740,7 @@ impl<'a, 'b, 'v, 'c, 'id, A: Allocator, F: BodyFacts> HlirLower<'a, 'b, 'v, 'c, 
         }
         let state_slot = init_vals.0.len();
         init_vals.0.push(*cur_state);
-        param_specs.0.push((HlirTy::State, Uniformity::Uniform, EffectMask::PURE));
+        param_specs.0.push((AirGpuTy::State, Uniformity::Uniform, EffectMask::PURE));
 
         let cond_region =
             self.module.create_region(branded, RegionKind::WhileCond, param_specs.0.as_slice());
@@ -1767,11 +1763,25 @@ impl<'a, 'b, 'v, 'c, 'id, A: Allocator, F: BodyFacts> HlirLower<'a, 'b, 'v, 'c, 
         let Some(raw_cond) =
             self.lower_expr(cond_expr, &mut cond_nodes.0, &mut cond_state, &mut cond_eff, depth + 1)?
         else {
-            return Err(HlirLowerError::Malformed {
+            return Err(GpuAirLowerError::Malformed {
                 at: At::Expr(cond_expr),
                 what: "while condition produced no bool value",
             });
         };
+        if !cond_eff.is_pure() {
+            return Err(GpuAirLowerError::Unsupported {
+                at: At::Expr(cond_expr),
+                what: "GPU AIR while conditions cannot yield an updated state token",
+            });
+        }
+        for (i, &p) in carried_pats.0.as_slice().iter().enumerate() {
+            if self.lookup_pat(cond_expr, p)? != self.region_param(cond_region, i, At::Pat(p))? {
+                return Err(GpuAirLowerError::Unsupported {
+                    at: At::Expr(cond_expr),
+                    what: "GPU AIR while conditions cannot update carried locals",
+                });
+            }
+        }
         let cond_val = if negate_cond {
             let u = self.val_unif(raw_cond);
             let neg = self.emit_node(
@@ -1779,7 +1789,7 @@ impl<'a, 'b, 'v, 'c, 'id, A: Allocator, F: BodyFacts> HlirLower<'a, 'b, 'v, 'c, 
                 NodeKind::Unary { op: UnaryOp::Not, arg: raw_cond },
                 EffectMask::PURE,
                 u,
-                &[(HlirTy::BOOL, u, EffectMask::PURE)],
+                &[(AirGpuTy::BOOL, u, EffectMask::PURE)],
             );
             self.module.node_outputs(neg)[0]
         } else {
@@ -1833,7 +1843,7 @@ impl<'a, 'b, 'v, 'c, 'id, A: Allocator, F: BodyFacts> HlirLower<'a, 'b, 'v, 'c, 
 
         let cond_u = self.val_unif(cond_val);
         let loop_eff = cond_eff | body_eff;
-        let mut out_specs = guard(Vec::<(HlirTy, Uniformity, EffectMask)>::new(), alloc);
+        let mut out_specs = guard(Vec::<(AirGpuTy, Uniformity, EffectMask)>::new(), alloc);
         for (&iv, &rv) in
             init_vals.0.as_slice().iter().zip(body_results.0.as_slice()).take(carried_pats.0.len())
         {
@@ -1841,7 +1851,7 @@ impl<'a, 'b, 'v, 'c, 'id, A: Allocator, F: BodyFacts> HlirLower<'a, 'b, 'v, 'c, 
             let u = cond_u.join(self.val_unif(iv)).join(self.val_unif(rv));
             out_specs.0.push((ty, u, EffectMask::PURE));
         }
-        out_specs.0.push((HlirTy::State, Uniformity::Uniform, loop_eff));
+        out_specs.0.push((AirGpuTy::State, Uniformity::Uniform, loop_eff));
 
         let inits_range = self.module.push_val_list(branded, init_vals.0.as_slice());
         let while_nid = self.emit_node(
@@ -1864,7 +1874,7 @@ impl<'a, 'b, 'v, 'c, 'id, A: Allocator, F: BodyFacts> HlirLower<'a, 'b, 'v, 'c, 
         &self,
         loop_expr: ExprId,
         loop_body: ExprId,
-    ) -> Result<Option<(ExprId, ExprId, bool)>, HlirLowerError> {
+    ) -> Result<Option<(ExprId, ExprId, bool)>, GpuAirLowerError> {
         let inner = self.unwrap_single_expr_block(loop_body)?;
         if let Expr::If { cond, then, else_: Some(else_e) } = self.expr(inner)? {
             if self.is_plain_break(else_e, loop_expr)? {
@@ -1877,7 +1887,7 @@ impl<'a, 'b, 'v, 'c, 'id, A: Allocator, F: BodyFacts> HlirLower<'a, 'b, 'v, 'c, 
         Ok(None)
     }
 
-    fn is_plain_break(&self, e: ExprId, target_loop: ExprId) -> Result<bool, HlirLowerError> {
+    fn is_plain_break(&self, e: ExprId, target_loop: ExprId) -> Result<bool, GpuAirLowerError> {
         let inner = self.unwrap_single_expr_block(e)?;
         Ok(matches!(
             self.expr(inner)?,
@@ -1885,7 +1895,7 @@ impl<'a, 'b, 'v, 'c, 'id, A: Allocator, F: BodyFacts> HlirLower<'a, 'b, 'v, 'c, 
         ))
     }
 
-    fn unwrap_single_expr_block(&self, mut e: ExprId) -> Result<ExprId, HlirLowerError> {
+    fn unwrap_single_expr_block(&self, mut e: ExprId) -> Result<ExprId, GpuAirLowerError> {
         for _ in 0..16 {
             match self.expr(e)? {
                 Expr::Paren(inner) => e = inner,
@@ -1916,25 +1926,25 @@ impl<'a, 'b, 'v, 'c, 'id, A: Allocator, F: BodyFacts> HlirLower<'a, 'b, 'v, 'c, 
         cur_state: &mut ValId,
         eff: &mut EffectMask,
         depth: usize,
-    ) -> Result<Option<ValId>, HlirLowerError> using alloc: Alloc<'_> {
+    ) -> Result<Option<ValId>, GpuAirLowerError> using alloc: Alloc<'_> {
         let branded = self.alloc;
         let Some(sc_val) = self.lower_expr(scrutinee, nodes, cur_state, eff, depth + 1)? else {
-            return Err(HlirLowerError::Malformed {
+            return Err(GpuAirLowerError::Malformed {
                 at: At::Expr(scrutinee),
                 what: "match scrutinee produced no value",
             });
         };
         let sc_ty = self.val_ty(sc_val, At::Expr(scrutinee))?;
         if !sc_ty.scalar().is_some_and(ScalarTy::is_int) {
-            return Err(HlirLowerError::UnsupportedType {
+            return Err(GpuAirLowerError::UnsupportedType {
                 at: At::Expr(scrutinee),
-                what: "HLIR Switch match requires integer scrutinee",
+                what: "GPU AIR Switch match requires integer scrutinee",
             });
         }
         let sc_u = self.val_unif(sc_val);
         let ret_ty = self.lower_ty(self.expr_ty(e)?, At::Expr(e))?;
 
-        let arm_slice = self.body.arms.get(arms_list.range()).ok_or(HlirLowerError::Malformed {
+        let arm_slice = self.body.arms.get(arms_list.range()).ok_or(GpuAirLowerError::Malformed {
             at: At::Expr(e),
             what: "match arms range out of bounds",
         })?;
@@ -1942,9 +1952,9 @@ impl<'a, 'b, 'v, 'c, 'id, A: Allocator, F: BodyFacts> HlirLower<'a, 'b, 'v, 'c, 
         let mut carried_pats = guard(Vec::<PatId>::new(), alloc);
         for arm in arm_slice {
             if arm.guard.is_some() {
-                return Err(HlirLowerError::Unsupported {
+                return Err(GpuAirLowerError::Unsupported {
                     at: At::Expr(arm.body),
-                    what: "match arm guards in HLIR",
+                    what: "match arm guards in GPU AIR",
                 });
             }
             self.collect_assigned_outer_locals(arm.body, &mut carried_pats.0, 0)?;
@@ -1952,7 +1962,7 @@ impl<'a, 'b, 'v, 'c, 'id, A: Allocator, F: BodyFacts> HlirLower<'a, 'b, 'v, 'c, 
         sort_dedup_pats(&mut carried_pats.0);
 
         let mut in_vals = guard(Vec::<ValId>::new(), alloc);
-        let mut param_specs = guard(Vec::<(HlirTy, Uniformity, EffectMask)>::new(), alloc);
+        let mut param_specs = guard(Vec::<(AirGpuTy, Uniformity, EffectMask)>::new(), alloc);
         for &p in carried_pats.0.as_slice() {
             let v = self.lookup_pat(e, p)?;
             in_vals.0.push(v);
@@ -1960,7 +1970,7 @@ impl<'a, 'b, 'v, 'c, 'id, A: Allocator, F: BodyFacts> HlirLower<'a, 'b, 'v, 'c, 
         }
         let state_slot = in_vals.0.len();
         in_vals.0.push(*cur_state);
-        param_specs.0.push((HlirTy::State, Uniformity::Uniform, EffectMask::PURE));
+        param_specs.0.push((AirGpuTy::State, Uniformity::Uniform, EffectMask::PURE));
 
         let mut saved_env = guard(Vec::<Option<ValId>>::new(), alloc);
         for &slot in self.env.0.as_slice() {
@@ -1982,16 +1992,16 @@ impl<'a, 'b, 'v, 'c, 'id, A: Allocator, F: BodyFacts> HlirLower<'a, 'b, 'v, 'c, 
             let arm_val_tag = if is_default {
                 None
             } else if matches!(pat_kind, Pat::Lit(Lit::Int(_)) | Pat::NegLit(Lit::Int(_))) {
-                let bits = self.facts.int_pat(arm.pat).ok_or(HlirLowerError::Unsupported {
+                let bits = self.facts.int_pat(arm.pat).ok_or(GpuAirLowerError::Unsupported {
                     at: At::Pat(arm.pat),
                     what: "missing integer pattern value in BodyFacts",
                 })?;
                 let [b0, b1, b2, b3, b4, b5, b6, b7, ..] = bits.to_le_bytes();
                 Some(u64::from_le_bytes([b0, b1, b2, b3, b4, b5, b6, b7]))
             } else {
-                return Err(HlirLowerError::Unsupported {
+                return Err(GpuAirLowerError::Unsupported {
                     at: At::Pat(arm.pat),
-                    what: "match pattern must be integer literal, binding, or wildcard in HLIR",
+                    what: "match pattern must be integer literal, binding, or wildcard in GPU AIR",
                 });
             };
 
@@ -2013,7 +2023,7 @@ impl<'a, 'b, 'v, 'c, 'id, A: Allocator, F: BodyFacts> HlirLower<'a, 'b, 'v, 'c, 
             let mut arm_results = guard(Vec::<ValId>::new(), alloc);
             if ret_ty.is_some() {
                 let Some(av) = arm_val else {
-                    return Err(HlirLowerError::Malformed {
+                    return Err(GpuAirLowerError::Malformed {
                         at: At::Expr(arm.body),
                         what: "value-producing match arm produced no value",
                     });
@@ -2043,9 +2053,9 @@ impl<'a, 'b, 'v, 'c, 'id, A: Allocator, F: BodyFacts> HlirLower<'a, 'b, 'v, 'c, 
             Some(r) => r,
             None => {
                 if ret_ty.is_some() {
-                    return Err(HlirLowerError::Unsupported {
+                    return Err(GpuAirLowerError::Unsupported {
                         at: At::Expr(e),
-                        what: "value-producing match requires wildcard/default arm in HLIR",
+                        what: "value-producing match requires wildcard/default arm in GPU AIR",
                     });
                 }
                 let r =
@@ -2060,7 +2070,7 @@ impl<'a, 'b, 'v, 'c, 'id, A: Allocator, F: BodyFacts> HlirLower<'a, 'b, 'v, 'c, 
         };
 
         let val_offset = usize::from(ret_ty.is_some());
-        let mut out_specs = guard(Vec::<(HlirTy, Uniformity, EffectMask)>::new(), alloc);
+        let mut out_specs = guard(Vec::<(AirGpuTy, Uniformity, EffectMask)>::new(), alloc);
         if let Some(rt) = ret_ty {
             out_specs.0.push((rt, val_unif, EffectMask::PURE));
         }
@@ -2070,7 +2080,7 @@ impl<'a, 'b, 'v, 'c, 'id, A: Allocator, F: BodyFacts> HlirLower<'a, 'b, 'v, 'c, 
             let ty = self.val_ty(iv, At::Expr(e))?;
             out_specs.0.push((ty, cu, EffectMask::PURE));
         }
-        out_specs.0.push((HlirTy::State, Uniformity::Uniform, all_eff));
+        out_specs.0.push((AirGpuTy::State, Uniformity::Uniform, all_eff));
 
         let inputs_range = self.module.push_val_list(branded, in_vals.0.as_slice());
         let arms_range = self.module.push_switch_arms(branded, switch_arms.0.as_slice());
@@ -2095,7 +2105,7 @@ impl<'a, 'b, 'v, 'c, 'id, A: Allocator, F: BodyFacts> HlirLower<'a, 'b, 'v, 'c, 
 
     // ---- Helpers ----
 
-    fn unwrap_parens(&self, mut e: ExprId) -> Result<ExprId, HlirLowerError> {
+    fn unwrap_parens(&self, mut e: ExprId) -> Result<ExprId, GpuAirLowerError> {
         for _ in 0..16 {
             if let Expr::Paren(inner) = self.expr(e)? {
                 e = inner;
@@ -2113,12 +2123,12 @@ impl<'a, 'b, 'v, 'c, 'id, A: Allocator, F: BodyFacts> HlirLower<'a, 'b, 'v, 'c, 
         root: ExprId,
         out: &mut Vec<PatId>,
         initial_depth: usize,
-    ) -> Result<(), HlirLowerError> using alloc: Alloc<'_> {
+    ) -> Result<(), GpuAirLowerError> using alloc: Alloc<'_> {
         let mut stack = guard(Vec::<(ExprId, usize)>::new(), alloc);
         stack.0.push((root, initial_depth));
         while let Some((e, depth)) = stack.0.pop() {
             if depth >= MAX_DEPTH {
-                return Err(HlirLowerError::NestingTooDeep { limit: MAX_DEPTH });
+                return Err(GpuAirLowerError::NestingTooDeep { limit: MAX_DEPTH });
             }
             let next = depth + 1;
             match self.expr(e)? {
@@ -2211,7 +2221,7 @@ impl<'a, 'b, 'v, 'c, 'id, A: Allocator, F: BodyFacts> HlirLower<'a, 'b, 'v, 'c, 
     }
 
     /// Recomputes node/value uniformities in `region` in topological order after a region param's
-    /// uniformity was promoted (e.g., loop-carried variable becoming `ThreadVarying`).
+    /// uniformity was promoted (e.g., loop-carried variable becoming divergent).
     fn recompute_region_uniformity(&mut self, region: RegionId) {
         let Some(&range) = self.module.region_node_ranges().get(region.index()) else {
             return;
@@ -2230,16 +2240,16 @@ impl<'a, 'b, 'v, 'c, 'id, A: Allocator, F: BodyFacts> HlirLower<'a, 'b, 'v, 'c, 
                     self.val_unif(cond).join(self.val_unif(if_true)).join(self.val_unif(if_false))
                 }
                 NodeKind::Load { buf, idx, .. } => self.val_unif(buf).join(self.val_unif(idx)),
-                NodeKind::GpuThreadId { .. } => Uniformity::ThreadVarying,
+                NodeKind::GpuThreadId { .. } => Uniformity::Divergent,
                 NodeKind::GpuBuiltin { kind: GpuBuiltinKind::LocalId, .. } => {
-                    Uniformity::ThreadVarying
+                    Uniformity::Divergent
                 }
                 _ => self
                     .module
                     .node_uniformities()
                     .get(nid.index())
                     .copied()
-                    .unwrap_or(Uniformity::ThreadVarying),
+                    .unwrap_or(Uniformity::Divergent),
             };
             if let Some(slot) = self.module.nodes.column_mut::<3>().get_mut(nid.index()) {
                 *slot = new_u;

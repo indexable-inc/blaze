@@ -12,9 +12,10 @@
 
 use core::alloc::Allocator;
 
+use blaze_air::gpu::{
+    BoundaryMode, ComputeGraph, ComputeNode, ComputeNodeId, ComputeOp, ElemOp, MonoidOp, Shape,
+};
 use blaze_own::{AVec, Alloc, BrandedAlloc, DropWith, UnmanagedVec, with_brand};
-
-use crate::ir::{ComputeGraph, ComputeNode, ComputeOp, ElemOp, MonoidOp, NodeId, Shape};
 
 /// Hard iteration bound for equality saturation (`bounded-progress`, Rule 18).
 pub const MAX_SATURATION_ROUNDS: usize = 16;
@@ -33,13 +34,13 @@ pub struct RewriteStats {
     pub map_stencil_fused: u32,
     /// Number of attention chains fused into [`ComputeOp::FusedFlashAttention`].
     pub flash_attention_fused: u32,
-    /// Number of candidate online-softmax fusions rejected due to [`crate::ir::NumericPolicy`].
+    /// Number of candidate online-softmax fusions rejected due to [`blaze_air::gpu::NumericPolicy`].
     pub refused_by_numeric_contract: u32,
     /// Total HBM bytes eliminated by fusion + dead intermediate elimination.
     pub hbm_bytes_saved: u64,
 }
 
-/// Compact union-find + cost-selected equivalence classes over CIR nodes.
+/// Compact union-find + cost-selected equivalence classes over compute nodes.
 #[derive(Debug)]
 pub struct EGraph<'a> {
     parent: AVec<'a, u32>,
@@ -47,6 +48,7 @@ pub struct EGraph<'a> {
     best_cost: AVec<'a, u64>,
 }
 
+/// Estimates materialized tensor traffic for an e-node, including candidates outside the graph.
 impl<'a> EGraph<'a> {
     /// Initializes one equivalence class per node in `graph` seeded with its HBM cost.
     pub fn from_graph(graph: &ComputeGraph<'_>, alloc: Alloc<'a>) -> Self {
@@ -58,7 +60,7 @@ impl<'a> EGraph<'a> {
         for (idx, &node) in graph.nodes().iter().enumerate() {
             parent.push(idx as u32);
             best_node.push(node);
-            let cost = if graph.is_dead(NodeId(idx as u32)) {
+            let cost = if graph.is_dead(ComputeNodeId(idx as u32)) {
                 0
             } else {
                 graph.node_hbm_bytes(&node)
@@ -145,7 +147,7 @@ pub fn optimize_graph(graph: &mut ComputeGraph<'_>) -> RewriteStats {
         // Rule 2: Online-Softmax FlashAttention Fusion (checked before map-reduce so optional
         // attention scale/mask maps stay part of the attention chain).
         for idx in 0..n {
-            let id = NodeId(idx as u32);
+            let id = ComputeNodeId(idx as u32);
             if graph.is_dead(id) {
                 continue;
             }
@@ -193,7 +195,7 @@ pub fn optimize_graph(graph: &mut ComputeGraph<'_>) -> RewriteStats {
 
         // Rule 1: Map-Reduce Fusion.
         for idx in 0..n {
-            let id = NodeId(idx as u32);
+            let id = ComputeNodeId(idx as u32);
             if graph.is_dead(id) {
                 continue;
             }
@@ -214,7 +216,7 @@ pub fn optimize_graph(graph: &mut ComputeGraph<'_>) -> RewriteStats {
 
         // Rule 1b: Map-Stencil Fusion (`Stencil2d(Map(x, op)) -> FusedMapStencil(x, op, ...)`).
         for idx in 0..n {
-            let id = NodeId(idx as u32);
+            let id = ComputeNodeId(idx as u32);
             if graph.is_dead(id) {
                 continue;
             }
@@ -253,18 +255,12 @@ enum AttentionMatch {
 }
 
 /// Matches `MatMul(Softmax([optional NegInfMask / Scale](MatMul(Q, K^T))), V)`.
-fn match_flash_attention(graph: &ComputeGraph<'_>, pv_id: NodeId) -> AttentionMatch {
+fn match_flash_attention(graph: &ComputeGraph<'_>, pv_id: ComputeNodeId) -> AttentionMatch {
     let nodes = graph.nodes();
     let pv_node = nodes[pv_id.index()];
 
-    let ComputeOp::MatMul {
-        lhs: p_id,
-        rhs: v_id,
-        m: pv_m,
-        n: pv_n,
-        k: pv_k,
-        transpose_rhs: false,
-    } = pv_node.op
+    let ComputeOp::MatMul { lhs: p_id, rhs: v_id, m: pv_m, n: pv_n, k: pv_k, transpose_rhs: false } =
+        pv_node.op
     else {
         return AttentionMatch::None;
     };
@@ -332,14 +328,8 @@ fn match_flash_attention(graph: &ComputeGraph<'_>, pv_id: NodeId) -> AttentionMa
     let Some(qk_node) = nodes.get(cur_id.index()).copied() else {
         return AttentionMatch::None;
     };
-    let ComputeOp::MatMul {
-        lhs: q_id,
-        rhs: k_id,
-        m: qk_m,
-        n: qk_n,
-        k: qk_k,
-        transpose_rhs: true,
-    } = qk_node.op
+    let ComputeOp::MatMul { lhs: q_id, rhs: k_id, m: qk_m, n: qk_n, k: qk_k, transpose_rhs: true } =
+        qk_node.op
     else {
         return AttentionMatch::None;
     };
@@ -397,15 +387,14 @@ fn choose_sram_tile_k(seq_len: u32, head_dim: u32) -> u32 {
     // K tile + V tile in f32 = 2 * tile_k * head_dim * 4 bytes <= 32 KiB.
     let bytes_per_row = 8u32.saturating_mul(head_dim.max(1));
     let max_sram_tile = (32_768 / bytes_per_row).clamp(1, 64);
-    if seq_len <= max_sram_tile {
-        (seq_len / 2).max(1)
-    } else {
-        max_sram_tile
-    }
+    if seq_len <= max_sram_tile { (seq_len / 2).max(1) } else { max_sram_tile }
 }
 
 /// Matches `Reduce(Map(x, map_op), reduce_op, axis)` for unary or self-binary maps.
-fn match_map_reduce(graph: &ComputeGraph<'_>, red_id: NodeId) -> Option<(ComputeNode, u64, u64)> {
+fn match_map_reduce(
+    graph: &ComputeGraph<'_>,
+    red_id: ComputeNodeId,
+) -> Option<(ComputeNode, u64, u64)> {
     let nodes = graph.nodes();
     let red_node = nodes[red_id.index()];
 
@@ -425,9 +414,8 @@ fn match_map_reduce(graph: &ComputeGraph<'_>, red_id: NodeId) -> Option<(Compute
         return None;
     }
 
-    let unfused_hbm = graph
-        .node_hbm_bytes(&map_node)
-        .saturating_add(graph.node_hbm_bytes(&red_node));
+    let unfused_hbm =
+        graph.node_hbm_bytes(&map_node).saturating_add(graph.node_hbm_bytes(&red_node));
     let fused = ComputeNode {
         op: ComputeOp::FusedMapReduce { input: x_id, map_op, reduce_op, axis },
         shape: red_node.shape,
@@ -441,7 +429,10 @@ fn match_map_reduce(graph: &ComputeGraph<'_>, red_id: NodeId) -> Option<(Compute
 
 /// Matches `Stencil2d(Map(x, map_op), w, h, r, bc)` for unary or self-binary maps,
 /// eliminating the intermediate DRAM spill into [`ComputeOp::FusedMapStencil`].
-fn match_map_stencil(graph: &ComputeGraph<'_>, st_id: NodeId) -> Option<(ComputeNode, u64, u64)> {
+fn match_map_stencil(
+    graph: &ComputeGraph<'_>,
+    st_id: ComputeNodeId,
+) -> Option<(ComputeNode, u64, u64)> {
     let nodes = graph.nodes();
     let st_node = nodes[st_id.index()];
 
@@ -461,9 +452,8 @@ fn match_map_stencil(graph: &ComputeGraph<'_>, st_id: NodeId) -> Option<(Compute
         return None;
     }
 
-    let unfused_hbm = graph
-        .node_hbm_bytes(&map_node)
-        .saturating_add(graph.node_hbm_bytes(&st_node));
+    let unfused_hbm =
+        graph.node_hbm_bytes(&map_node).saturating_add(graph.node_hbm_bytes(&st_node));
     let fused = ComputeNode {
         op: ComputeOp::FusedMapStencil { input: x_id, map_op, width, height, radius, boundary },
         shape: st_node.shape,
@@ -502,7 +492,7 @@ fn eliminate_dead_intermediates(graph: &mut ComputeGraph<'_>) {
     }
 
     for (idx, &is_live) in reachable.iter().enumerate() {
-        graph.set_dead(NodeId(idx as u32), !is_live);
+        graph.set_dead(ComputeNodeId(idx as u32), !is_live);
     }
 }
 
@@ -514,7 +504,7 @@ fn should_run_inline_lax(graph: &ComputeGraph<'_>) -> bool {
         let Ok(raw_id) = u32::try_from(idx) else {
             break;
         };
-        if !graph.is_dead(NodeId(raw_id)) {
+        if !graph.is_dead(ComputeNodeId(raw_id)) {
             max_elems = max_elems.max(node.shape.elem_count());
         }
     }
@@ -616,11 +606,8 @@ impl LaxVal {
             return Self::ZERO;
         }
 
-        let (sig, exp2): (u32, i32) = if exp_bits == 0 {
-            (frac, -149)
-        } else {
-            ((1u32 << 23) | frac, exp_bits - 150)
-        };
+        let (sig, exp2): (u32, i32) =
+            if exp_bits == 0 { (frac, -149) } else { ((1u32 << 23) | frac, exp_bits - 150) };
 
         let p_mod = u16_to_u32(LAX_FIELD_P);
         let q_mod = u16_to_u32(LAX_FIELD_Q);
@@ -783,7 +770,7 @@ impl LaxFieldEval {
 
         for (idx, node) in nodes.iter().enumerate() {
             let raw_id = u32::try_from(idx).map_err(|_| LaxEvalError::InvalidGraph)?;
-            let id = NodeId(raw_id);
+            let id = ComputeNodeId(raw_id);
             if graph.is_dead(id) {
                 values.push(AVec::new_in(alloc));
                 continue;
@@ -897,7 +884,7 @@ impl LaxFieldEval {
     /// algebraic semantics over `Z_227 x Z_113` on `trials` deterministic seeds.
     pub fn verify_candidate_node(
         graph: &ComputeGraph<'_>,
-        target_id: NodeId,
+        target_id: ComputeNodeId,
         candidate: ComputeNode,
         trials: u32,
         base_seed: u64,
@@ -936,7 +923,7 @@ impl LaxFieldEval {
                 let Ok(raw_id) = u32::try_from(idx) else {
                     return LaxVerifyResult::EvalFailed(LaxEvalError::InvalidGraph);
                 };
-                let id = NodeId(raw_id);
+                let id = ComputeNodeId(raw_id);
                 if graph.is_dead(id) {
                     values.push(AVec::new_in(alloc));
                     continue;
@@ -954,12 +941,14 @@ impl LaxFieldEval {
                 continue;
             }
 
-            let orig_val = match eval_lax_node(nodes, &values, &orig_node, slices.as_slice(), alloc) {
+            let orig_val = match eval_lax_node(nodes, &values, &orig_node, slices.as_slice(), alloc)
+            {
                 Ok(v) => v,
                 Err(LaxEvalError::ZeroDenominator) => continue,
                 Err(e) => return LaxVerifyResult::EvalFailed(e),
             };
-            let cand_val = match eval_lax_node(nodes, &values, &candidate, slices.as_slice(), alloc) {
+            let cand_val = match eval_lax_node(nodes, &values, &candidate, slices.as_slice(), alloc)
+            {
                 Ok(v) => v,
                 Err(LaxEvalError::ZeroDenominator) => continue,
                 Err(e) => return LaxVerifyResult::EvalFailed(e),
@@ -1130,7 +1119,10 @@ fn eval_lax_softmax<'a>(
         for c in 0..cols {
             let mut sum_p: u16 = 0;
             for r in 0..rows {
-                let idx = r.checked_mul(cols).and_then(|v| v.checked_add(c)).ok_or(LaxEvalError::InvalidGraph)?;
+                let idx = r
+                    .checked_mul(cols)
+                    .and_then(|v| v.checked_add(c))
+                    .ok_or(LaxEvalError::InvalidGraph)?;
                 let w = lax_get(src, idx)?.exp();
                 lax_set(&mut out, idx, w)?;
                 sum_p = (sum_p + w.p) % LAX_FIELD_P;
@@ -1139,7 +1131,10 @@ fn eval_lax_softmax<'a>(
                 return Err(LaxEvalError::ZeroDenominator);
             }
             for r in 0..rows {
-                let idx = r.checked_mul(cols).and_then(|v| v.checked_add(c)).ok_or(LaxEvalError::InvalidGraph)?;
+                let idx = r
+                    .checked_mul(cols)
+                    .and_then(|v| v.checked_add(c))
+                    .ok_or(LaxEvalError::InvalidGraph)?;
                 let cur = lax_get(&out, idx)?;
                 let norm = cur.div_by_p(sum_p).ok_or(LaxEvalError::ZeroDenominator)?;
                 lax_set(&mut out, idx, norm)?;
@@ -1165,11 +1160,8 @@ fn eval_lax_matmul<'a>(
             let mut acc = LaxVal::ZERO;
             for p in 0..k {
                 let lv = lax_get(vl, i * k + p)?;
-                let rv = if transpose_rhs {
-                    lax_get(vr, j * k + p)?
-                } else {
-                    lax_get(vr, p * n + j)?
-                };
+                let rv =
+                    if transpose_rhs { lax_get(vr, j * k + p)? } else { lax_get(vr, p * n + j)? };
                 acc = acc.add(lv.mul(rv));
             }
             lax_set(&mut out, i * n + j, acc)?;
@@ -1364,12 +1356,10 @@ fn eval_abstract_expr_iter<'a>(
                         }
                         let mut out = AVec::with_capacity_in(r1 * (c1 + c2), alloc);
                         for i in 0..r1 {
-                            let l_row = vl
-                                .get(i * c1..(i + 1) * c1)
-                                .ok_or(LaxEvalError::InvalidGraph)?;
-                            let r_row = vr
-                                .get(i * c2..(i + 1) * c2)
-                                .ok_or(LaxEvalError::InvalidGraph)?;
+                            let l_row =
+                                vl.get(i * c1..(i + 1) * c1).ok_or(LaxEvalError::InvalidGraph)?;
+                            let r_row =
+                                vr.get(i * c2..(i + 1) * c2).ok_or(LaxEvalError::InvalidGraph)?;
                             for &x in l_row {
                                 out.push(x);
                             }
@@ -1446,7 +1436,7 @@ fn build_seeded_lax_inputs_pair<'a>(
     for g in [lhs, rhs] {
         for (idx, node) in g.nodes().iter().enumerate() {
             let raw_id = usize_to_u32(idx)?;
-            if !g.is_dead(NodeId(raw_id))
+            if !g.is_dead(ComputeNodeId(raw_id))
                 && let ComputeOp::Input { slot, .. } = node.op
             {
                 max_slots = max_slots.max(usize::from(slot) + 1);
@@ -1457,7 +1447,7 @@ fn build_seeded_lax_inputs_pair<'a>(
     for g in [lhs, rhs] {
         for (idx, node) in g.nodes().iter().enumerate() {
             let raw_id = usize_to_u32(idx)?;
-            if !g.is_dead(NodeId(raw_id))
+            if !g.is_dead(ComputeNodeId(raw_id))
                 && let ComputeOp::Input { slot, shape, .. } = node.op
             {
                 let s = usize::from(slot);
@@ -1538,14 +1528,7 @@ fn eval_lax_node<'a>(
             eval_lax_reduce(src, in_shape, Some(map_op), reduce_op, axis, alloc)
         }
         ComputeOp::FusedFlashAttention {
-            q,
-            k,
-            v,
-            seq_len,
-            head_dim,
-            causal,
-            scale_bits,
-            ..
+            q, k, v, seq_len, head_dim, causal, scale_bits, ..
         } => {
             let qv = values.get(q.index()).ok_or(LaxEvalError::InvalidGraph)?.as_slice();
             let kv = values.get(k.index()).ok_or(LaxEvalError::InvalidGraph)?.as_slice();
@@ -1690,10 +1673,18 @@ fn eval_lax_reduce<'a>(
                     MonoidOp::Add => acc.add(v),
                     MonoidOp::Mul => acc.mul(v),
                     MonoidOp::Min => {
-                        if v.p < acc.p { v } else { acc }
+                        if v.p < acc.p {
+                            v
+                        } else {
+                            acc
+                        }
                     }
                     MonoidOp::Max => {
-                        if v.p > acc.p { v } else { acc }
+                        if v.p > acc.p {
+                            v
+                        } else {
+                            acc
+                        }
                     }
                 };
             }
@@ -1708,7 +1699,7 @@ fn eval_lax_stencil2d<'a>(
     width: usize,
     height: usize,
     radius: u8,
-    boundary: crate::ir::BoundaryMode,
+    boundary: BoundaryMode,
     fused_map: Option<ElemOp>,
     alloc: Alloc<'a>,
 ) -> Result<AVec<'a, LaxVal>, LaxEvalError> {
@@ -2058,11 +2049,12 @@ impl<'id> AbstractExprPool<'id> {
             let Ok(raw_id) = u32::try_from(idx) else {
                 break;
             };
-            let id = NodeId(raw_id);
+            let id = ComputeNodeId(raw_id);
             if graph.is_dead(id) {
                 continue;
             }
-            let get_mapped = |nid: NodeId| map.as_slice().get(nid.index()).copied().flatten();
+            let get_mapped =
+                |nid: ComputeNodeId| map.as_slice().get(nid.index()).copied().flatten();
             let expr_id = match node.op {
                 ComputeOp::Input { slot, .. } => Some(pool.var(slot, alloc)),
                 ComputeOp::Map { inputs: [a, b], arity, kind, .. } => {
@@ -2073,7 +2065,9 @@ impl<'id> AbstractExprPool<'id> {
                             ElemOp::Add => pool.add(la, rb, alloc),
                             ElemOp::Sub => pool.sub(la, rb, alloc),
                             ElemOp::Mul => pool.mul(la, rb, alloc),
-                            ElemOp::Scale(bits) => pool.intern(AbstractExpr::Scale(la, bits), alloc),
+                            ElemOp::Scale(bits) => {
+                                pool.intern(AbstractExpr::Scale(la, bits), alloc)
+                            }
                             ElemOp::Exp => pool.exp(la, alloc),
                             ElemOp::NegInfMask => pool.intern(AbstractExpr::Mask(la), alloc),
                             ElemOp::Cast => la,
@@ -2093,8 +2087,8 @@ impl<'id> AbstractExprPool<'id> {
                 ComputeOp::Reduce { input, op, axis } => {
                     get_mapped(input).map(|i| pool.reduce(i, op, axis, alloc))
                 }
-                ComputeOp::FusedMapReduce { input, map_op, reduce_op, axis } => {
-                    get_mapped(input).map(|i| {
+                ComputeOp::FusedMapReduce { input, map_op, reduce_op, axis } => get_mapped(input)
+                    .map(|i| {
                         let mapped = match map_op {
                             ElemOp::Add => pool.add(i, i, alloc),
                             ElemOp::Sub => pool.sub(i, i, alloc),
@@ -2105,8 +2099,7 @@ impl<'id> AbstractExprPool<'id> {
                             ElemOp::Cast => i,
                         };
                         pool.reduce(mapped, reduce_op, axis, alloc)
-                    })
-                }
+                    }),
                 ComputeOp::FusedFlashAttention { q, k, v, scale_bits, .. } => {
                     match (get_mapped(q), get_mapped(k), get_mapped(v)) {
                         (Some(eq), Some(ek), Some(ev)) => {
@@ -2128,8 +2121,10 @@ impl<'id> AbstractExprPool<'id> {
             }
         }
 
-        let root =
-            graph.outputs().first().and_then(|&id| map.as_slice().get(id.index()).copied().flatten());
+        let root = graph
+            .outputs()
+            .first()
+            .and_then(|&id| map.as_slice().get(id.index()).copied().flatten());
         map.drop_with(alloc);
         (pool, root)
     }
@@ -2393,12 +2388,9 @@ impl<'id> PrefixPruner<'id> {
         // Allow algebraic rewrite operators known to be equivalent for discovered patterns:
         // e.g. LoRA `W*X + B*(A*X)` may be synthesized via `Concat([W,B]) @ Concat([X, A*X])`.
         if matches!(pattern, Some(FusionPattern::Lora { .. })) {
-            allowed_op_mask |= AbstractExpr::Concat {
-                lhs: AbstractExprId(0),
-                rhs: AbstractExprId(0),
-                axis: 0,
-            }
-            .op_family_bit();
+            allowed_op_mask |=
+                AbstractExpr::Concat { lhs: AbstractExprId(0), rhs: AbstractExprId(0), axis: 0 }
+                    .op_family_bit();
         }
 
         Self { target, required_vars, allowed_op_mask, required_subexprs, pattern }
@@ -2479,11 +2471,8 @@ impl<'id> PrefixPruner<'id> {
         // When synthesizing LoRA via `Concat([W, B]) @ Concat([X, A@X])`, `Add` + `MatMul(W,X)`
         // + `MatMul(B,AX)` collapse into `Concat(X,AX)` + `MatMul`, saving up to 1 op once
         // `Concat(W, B)` is present.
-        let min_needed_usize = if has_lora_concat {
-            raw_missing.saturating_sub(1).max(1)
-        } else {
-            raw_missing
-        };
+        let min_needed_usize =
+            if has_lora_concat { raw_missing.saturating_sub(1).max(1) } else { raw_missing };
         let clamped = min_needed_usize.min(usize::from(u8::MAX));
         let min_ops_needed = if let Ok(v) = u8::try_from(clamped) { v } else { u8::MAX };
 

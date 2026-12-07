@@ -1,5 +1,5 @@
 //! Direct **SPIR-V 1.6 binary** emitter and structural validator over verified RVSDG
-//! [`HlirModule`] — **ZERO Relooper**.
+//! [`AirGpuModule`] — **ZERO Relooper**.
 //!
 //! Walks RVSDG regions iteratively (no recursion, no stored allocators, `#![no_std]`,
 //! `#![forbid(unsafe_code)]`, `#![blaze::sans_io]`):
@@ -21,13 +21,13 @@ use core::alloc::Allocator;
 
 use blaze_own::{BrandedAlloc, DropWith, LinearGuard, UnmanagedVec};
 
-use crate::ir::{
-    AddrSpace, BinaryOp, FusedSink, FusedStage, GpuBuiltinKind, HlirModule, HlirTy, MonoidOp,
-    NodeKind, RangeU32, RegionId, ScalarTy, UnaryOp, ValId, u32_low_u16, u32_to_usize,
-    u64_high_u32, u64_low_u32, usize_to_u32_sat,
-};
 use crate::lower_gpu::{GpuEmitOpts, LowerGpuError};
-use crate::verify::{MAX_REGION_DEPTH, VerifiedHlir};
+use crate::numeric::{u32_low_u16, u32_to_usize, u64_high_u32, u64_low_u32, usize_to_u32_sat};
+use crate::verify::{MAX_REGION_DEPTH, VerifiedGpuAir};
+use blaze_air::gpu::{
+    AddrSpace, AirGpuModule, AirGpuTy, BarrierScope, BinaryOp, FusedSink, FusedStage,
+    GpuBuiltinKind, MonoidOp, NodeKind, RangeU32, RegionId, ScalarTy, UnaryOp, ValId,
+};
 
 #[inline]
 const fn gpu_builtin_slot(kind: GpuBuiltinKind) -> usize {
@@ -99,6 +99,10 @@ const OP_F_DIV: u16 = 136;
 const OP_U_MOD: u16 = 137;
 const OP_S_REM: u16 = 138;
 const OP_F_REM: u16 = 140;
+const OP_LOGICAL_EQUAL: u16 = 164;
+const OP_LOGICAL_NOT_EQUAL: u16 = 165;
+const OP_LOGICAL_OR: u16 = 166;
+const OP_LOGICAL_AND: u16 = 167;
 const OP_LOGICAL_NOT: u16 = 168;
 const OP_SELECT: u16 = 169;
 const OP_I_EQUAL: u16 = 170;
@@ -113,6 +117,7 @@ const OP_U_LESS_THAN_EQUAL: u16 = 178;
 const OP_S_LESS_THAN_EQUAL: u16 = 179;
 const OP_F_ORD_EQUAL: u16 = 180;
 const OP_F_ORD_NOT_EQUAL: u16 = 182;
+const OP_F_UNORD_NOT_EQUAL: u16 = 183;
 const OP_F_ORD_LESS_THAN: u16 = 184;
 const OP_F_ORD_GREATER_THAN: u16 = 186;
 const OP_F_ORD_LESS_THAN_EQUAL: u16 = 188;
@@ -164,7 +169,54 @@ const BUILTIN_GLOBAL_INVOCATION_ID: u32 = 28;
 
 // Workgroup scope (2) & AcquireRelease (0x8) | WorkgroupMemory (0x100) semantics.
 const SCOPE_WORKGROUP: u32 = 2;
+const SCOPE_SUBGROUP: u32 = 3;
 const SEMANTICS_WORKGROUP_ACQ_REL: u32 = 0x108;
+
+fn check_spirv_type(ty: AirGpuTy) -> Result<(), LowerGpuError> {
+    let check_scalar = |elem| match elem {
+        ScalarTy::Bool
+        | ScalarTy::I32
+        | ScalarTy::U32
+        | ScalarTy::I64
+        | ScalarTy::U64
+        | ScalarTy::F32
+        | ScalarTy::F64 => Ok(()),
+        _ => Err(LowerGpuError::UnsupportedType { ty: elem, target: "SPIR-V" }),
+    };
+    match ty {
+        AirGpuTy::Unit | AirGpuTy::State => Ok(()),
+        AirGpuTy::Ptr { space: AddrSpace::Private, .. } => {
+            Err(LowerGpuError::UnsupportedOperation {
+                what: "SPIR-V: private pointer parameters are unsupported",
+            })
+        }
+        AirGpuTy::Scalar(elem)
+        | AirGpuTy::Ptr { elem, .. }
+        | AirGpuTy::Stream { elem, .. }
+        | AirGpuTy::Tile { elem, .. } => check_scalar(elem),
+        AirGpuTy::ZippedStream { lhs, rhs, .. } => {
+            check_scalar(lhs)?;
+            check_scalar(rhs)
+        }
+        AirGpuTy::VecN { .. } | AirGpuTy::Tensor { .. } | AirGpuTy::Tuple { .. } => {
+            Err(LowerGpuError::UnsupportedOperation {
+                what: "SPIR-V: vector, tensor, and tuple values require target-specific lowering",
+            })
+        }
+    }
+}
+
+fn check_spirv_store(module: &AirGpuModule<'_>, buf: ValId) -> Result<(), LowerGpuError> {
+    if matches!(
+        module.val_ty(buf),
+        Some(AirGpuTy::Ptr { space: AddrSpace::Constant | AddrSpace::Uniform, .. })
+    ) {
+        return Err(LowerGpuError::UnsupportedOperation {
+            what: "SPIR-V: stores to constant or uniform memory are unsupported",
+        });
+    }
+    Ok(())
+}
 
 // ---- GLSL.std.450 Extended Instruction Opcodes ----
 const GLSL_FABS: u32 = 4;
@@ -224,23 +276,70 @@ pub struct SpirvStats {
 /// Typed validation error reported by [`validate_spirv`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SpirvValidationError {
-    TooShort { words: usize },
-    BadMagic { got: u32 },
-    BadVersion { got: u32 },
-    NonZeroReserved { got: u32 },
+    TooShort {
+        words: usize,
+    },
+    BadMagic {
+        got: u32,
+    },
+    BadVersion {
+        got: u32,
+    },
+    NonZeroReserved {
+        got: u32,
+    },
     ZeroBound,
-    TruncatedInstruction { word_offset: usize, word_count: u32 },
-    IdOutOfBounds { word_offset: usize, opcode: u16, id: u32, bound: u32 },
-    DuplicateResultId { word_offset: usize, id: u32 },
-    SectionOutOfOrder { word_offset: usize, opcode: u16, prev_section: u8, got_section: u8 },
+    TruncatedInstruction {
+        word_offset: usize,
+        word_count: u32,
+    },
+    IdOutOfBounds {
+        word_offset: usize,
+        opcode: u16,
+        id: u32,
+        bound: u32,
+    },
+    DuplicateResultId {
+        word_offset: usize,
+        id: u32,
+    },
+    SectionOutOfOrder {
+        word_offset: usize,
+        opcode: u16,
+        prev_section: u8,
+        got_section: u8,
+    },
     UnclosedFunction,
-    UnexpectedOpOutsideFunction { word_offset: usize, opcode: u16 },
-    MissingBlockLabel { word_offset: usize, opcode: u16 },
-    UnterminatedBlock { word_offset: usize },
-    FunctionVarNotInEntryBlock { word_offset: usize, id: u32 },
-    MissingStructuredMerge { word_offset: usize, opcode: u16 },
-    InvalidMergeTarget { word_offset: usize, target_id: u32 },
-    DominanceViolation { word_offset: usize, opcode: u16, use_id: u32, use_block: u32, def_block: u32 },
+    UnexpectedOpOutsideFunction {
+        word_offset: usize,
+        opcode: u16,
+    },
+    MissingBlockLabel {
+        word_offset: usize,
+        opcode: u16,
+    },
+    UnterminatedBlock {
+        word_offset: usize,
+    },
+    FunctionVarNotInEntryBlock {
+        word_offset: usize,
+        id: u32,
+    },
+    MissingStructuredMerge {
+        word_offset: usize,
+        opcode: u16,
+    },
+    InvalidMergeTarget {
+        word_offset: usize,
+        target_id: u32,
+    },
+    DominanceViolation {
+        word_offset: usize,
+        opcode: u16,
+        use_id: u32,
+        use_block: u32,
+        def_block: u32,
+    },
 }
 
 impl SpirvValidationError {
@@ -271,9 +370,7 @@ impl SpirvValidationError {
             Self::MissingStructuredMerge { .. } => {
                 "SPIR-V 1.6 validation failed: missing structured merge"
             }
-            Self::InvalidMergeTarget { .. } => {
-                "SPIR-V 1.6 validation failed: invalid merge target"
-            }
+            Self::InvalidMergeTarget { .. } => "SPIR-V 1.6 validation failed: invalid merge target",
             Self::DominanceViolation { .. } => "SPIR-V 1.6 validation failed: dominance violation",
         }
     }
@@ -392,7 +489,7 @@ struct SpvFrame {
 }
 
 struct SpvCtx<'a, 'id> {
-    module: &'a HlirModule<'id>,
+    module: &'a AirGpuModule<'id>,
     next_id: u32,
     glsl_ext_id: u32,
     sec_decor: &'a mut UnmanagedVec<'id, u32>,
@@ -473,8 +570,12 @@ impl<'a, 'id> SpvCtx<'a, 'id> {
     }
 
     #[inline]
-    fn ty_scalar<A: Allocator>(&mut self, s: ScalarTy, alloc: &BrandedAlloc<'id, A>) -> u32 {
-        match s {
+    fn ty_scalar<A: Allocator>(
+        &mut self,
+        s: ScalarTy,
+        alloc: &BrandedAlloc<'id, A>,
+    ) -> Result<u32, LowerGpuError> {
+        Ok(match s {
             ScalarTy::Bool => self.ty_bool(alloc),
             ScalarTy::I32 => self.intern_type(SpvTyKey::Int { width: 32, signed: 1 }, alloc),
             ScalarTy::U32 => self.intern_type(SpvTyKey::Int { width: 32, signed: 0 }, alloc),
@@ -482,7 +583,16 @@ impl<'a, 'id> SpvCtx<'a, 'id> {
             ScalarTy::U64 => self.intern_type(SpvTyKey::Int { width: 64, signed: 0 }, alloc),
             ScalarTy::F32 => self.intern_type(SpvTyKey::Float { width: 32 }, alloc),
             ScalarTy::F64 => self.intern_type(SpvTyKey::Float { width: 64 }, alloc),
-        }
+            ScalarTy::I8
+            | ScalarTy::I16
+            | ScalarTy::U8
+            | ScalarTy::U16
+            | ScalarTy::Fp8
+            | ScalarTy::F16
+            | ScalarTy::Bf16 => {
+                return Err(LowerGpuError::UnsupportedType { ty: s, target: "SPIR-V" });
+            }
+        })
     }
 
     #[inline]
@@ -518,19 +628,19 @@ impl<'a, 'id> SpvCtx<'a, 'id> {
                 cid
             }
             SpvConstKey::U32(v) => {
-                let ty = self.ty_scalar(ScalarTy::U32, alloc);
+                let ty = self.intern_type(SpvTyKey::Int { width: 32, signed: 0 }, alloc);
                 let cid = self.fresh_id();
                 emit_inst(self.sec_types, alloc, OP_CONSTANT, &[ty, cid, v]);
                 cid
             }
             SpvConstKey::I32(v) => {
-                let ty = self.ty_scalar(ScalarTy::I32, alloc);
+                let ty = self.intern_type(SpvTyKey::Int { width: 32, signed: 1 }, alloc);
                 let cid = self.fresh_id();
                 emit_inst(self.sec_types, alloc, OP_CONSTANT, &[ty, cid, v.cast_unsigned()]);
                 cid
             }
             SpvConstKey::U64(v) => {
-                let ty = self.ty_scalar(ScalarTy::U64, alloc);
+                let ty = self.intern_type(SpvTyKey::Int { width: 64, signed: 0 }, alloc);
                 let cid = self.fresh_id();
                 emit_inst(
                     self.sec_types,
@@ -541,7 +651,7 @@ impl<'a, 'id> SpvCtx<'a, 'id> {
                 cid
             }
             SpvConstKey::I64(v) => {
-                let ty = self.ty_scalar(ScalarTy::I64, alloc);
+                let ty = self.intern_type(SpvTyKey::Int { width: 64, signed: 1 }, alloc);
                 let cid = self.fresh_id();
                 let u = v.cast_unsigned();
                 emit_inst(
@@ -553,13 +663,13 @@ impl<'a, 'id> SpvCtx<'a, 'id> {
                 cid
             }
             SpvConstKey::F32(bits) => {
-                let ty = self.ty_scalar(ScalarTy::F32, alloc);
+                let ty = self.intern_type(SpvTyKey::Float { width: 32 }, alloc);
                 let cid = self.fresh_id();
                 emit_inst(self.sec_types, alloc, OP_CONSTANT, &[ty, cid, bits]);
                 cid
             }
             SpvConstKey::F64(bits) => {
-                let ty = self.ty_scalar(ScalarTy::F64, alloc);
+                let ty = self.intern_type(SpvTyKey::Float { width: 64 }, alloc);
                 let cid = self.fresh_id();
                 emit_inst(
                     self.sec_types,
@@ -581,13 +691,17 @@ impl<'a, 'id> SpvCtx<'a, 'id> {
         vid
     }
 
-    fn load_val<A: Allocator>(&mut self, v: ValId, alloc: &BrandedAlloc<'id, A>) -> u32 {
-        let scalar = self.module.val_ty(v).and_then(HlirTy::scalar).unwrap_or(ScalarTy::U32);
-        let ty_id = self.ty_scalar(scalar, alloc);
+    fn load_val<A: Allocator>(
+        &mut self,
+        v: ValId,
+        alloc: &BrandedAlloc<'id, A>,
+    ) -> Result<u32, LowerGpuError> {
+        let scalar = self.module.val_ty(v).and_then(AirGpuTy::scalar).unwrap_or(ScalarTy::U32);
+        let ty_id = self.ty_scalar(scalar, alloc)?;
         let var = self.val_vars.get(v.index()).copied().unwrap_or(0);
         let tmp = self.fresh_id();
         emit_inst(self.sec_body, alloc, OP_LOAD, &[ty_id, tmp, var]);
-        tmp
+        Ok(tmp)
     }
 
     fn store_val<A: Allocator>(&mut self, v: ValId, ssa: u32, alloc: &BrandedAlloc<'id, A>) {
@@ -602,13 +716,14 @@ impl<'a, 'id> SpvCtx<'a, 'id> {
         dsts: &[ValId],
         srcs: &[ValId],
         alloc: &BrandedAlloc<'id, A>,
-    ) {
+    ) -> Result<(), LowerGpuError> {
         for (&d, &s) in dsts.iter().zip(srcs.iter()) {
-            if self.module.val_ty(d).and_then(HlirTy::scalar).is_some() {
-                let val = self.load_val(s, alloc);
+            if self.module.val_ty(d).and_then(AirGpuTy::scalar).is_some() {
+                let val = self.load_val(s, alloc)?;
                 self.store_val(d, val, alloc);
             }
         }
+        Ok(())
     }
 
     fn emit_fuel_guard<A: Allocator>(&mut self, merge_lbl: u32, alloc: &BrandedAlloc<'id, A>) {
@@ -637,9 +752,9 @@ impl<'a, 'id> SpvCtx<'a, 'id> {
         buf: ValId,
         idx_ssa: u32,
         alloc: &BrandedAlloc<'id, A>,
-    ) -> (u32, u32) {
+    ) -> Result<(u32, u32), LowerGpuError> {
         let info = self.buf_infos.get(buf.index()).copied().unwrap_or(BufInfo::EMPTY);
-        let elem_ty = self.ty_scalar(info.elem, alloc);
+        let elem_ty = self.ty_scalar(info.elem, alloc)?;
         let elem_ptr_ty = self.ty_ptr(info.storage, elem_ty, alloc);
         let gep = self.fresh_id();
         if info.wrapped_in_struct {
@@ -658,7 +773,7 @@ impl<'a, 'id> SpvCtx<'a, 'id> {
                 &[elem_ptr_ty, gep, info.var_id, idx_ssa],
             );
         }
-        (elem_ty, gep)
+        Ok((elem_ty, gep))
     }
 
     fn emit_simple_node<A: Allocator>(
@@ -666,7 +781,7 @@ impl<'a, 'id> SpvCtx<'a, 'id> {
         kind: NodeKind,
         outs: &[ValId],
         alloc: &BrandedAlloc<'id, A>,
-    ) {
+    ) -> Result<(), LowerGpuError> {
         match kind {
             NodeKind::ConstI32(v) => {
                 let c = self.intern_const(SpvConstKey::I32(v), alloc);
@@ -694,58 +809,70 @@ impl<'a, 'id> SpvCtx<'a, 'id> {
             NodeKind::GpuBuiltin { kind: bk, axis } => {
                 self.emit_gpu_builtin(bk, axis, outs[0], alloc);
             }
-            NodeKind::Barrier { .. } => {
-                let scope = self.intern_const(SpvConstKey::U32(SCOPE_WORKGROUP), alloc);
+            NodeKind::Barrier { scope, .. } => {
+                let exec_scope = self.intern_const(
+                    SpvConstKey::U32(match scope {
+                        BarrierScope::Workgroup => SCOPE_WORKGROUP,
+                        BarrierScope::Subgroup => SCOPE_SUBGROUP,
+                    }),
+                    alloc,
+                );
+                let mem_scope = self.intern_const(SpvConstKey::U32(SCOPE_WORKGROUP), alloc);
                 let sem = self.intern_const(SpvConstKey::U32(SEMANTICS_WORKGROUP_ACQ_REL), alloc);
-                emit_inst(self.sec_body, alloc, OP_CONTROL_BARRIER, &[scope, scope, sem]);
+                emit_inst(self.sec_body, alloc, OP_CONTROL_BARRIER, &[exec_scope, mem_scope, sem]);
+            }
+            NodeKind::MatMulTile { .. } | NodeKind::AttentionTile { .. } => {
+                return Err(LowerGpuError::UnsupportedOperation {
+                    what: "SPIR-V: tensor tile operations require target-specific lowering",
+                });
             }
             NodeKind::Unary { op, arg } => {
-                let a = self.load_val(arg, alloc);
+                let a = self.load_val(arg, alloc)?;
                 let src_s =
-                    self.module.val_ty(arg).and_then(HlirTy::scalar).unwrap_or(ScalarTy::F32);
-                let dst_s =
-                    self.module.val_ty(outs[0]).and_then(HlirTy::scalar).unwrap_or(src_s);
-                let dst_ty = self.ty_scalar(dst_s, alloc);
-                let res = self.emit_unary_ssa(op, src_s, dst_s, dst_ty, a, alloc);
+                    self.module.val_ty(arg).and_then(AirGpuTy::scalar).unwrap_or(ScalarTy::F32);
+                let dst_s = self.module.val_ty(outs[0]).and_then(AirGpuTy::scalar).unwrap_or(src_s);
+                let dst_ty = self.ty_scalar(dst_s, alloc)?;
+                let res = self.emit_unary_ssa(op, src_s, dst_s, dst_ty, a, alloc)?;
                 self.store_val(outs[0], res, alloc);
             }
             NodeKind::Binary { op, lhs, rhs } => {
-                let l = self.load_val(lhs, alloc);
-                let r = self.load_val(rhs, alloc);
+                let l = self.load_val(lhs, alloc)?;
+                let r = self.load_val(rhs, alloc)?;
                 let lhs_s =
-                    self.module.val_ty(lhs).and_then(HlirTy::scalar).unwrap_or(ScalarTy::I32);
-                let dst_s =
-                    self.module.val_ty(outs[0]).and_then(HlirTy::scalar).unwrap_or(lhs_s);
-                let dst_ty = self.ty_scalar(dst_s, alloc);
-                let res = self.emit_binary_ssa(op, lhs_s, dst_ty, l, r, alloc);
+                    self.module.val_ty(lhs).and_then(AirGpuTy::scalar).unwrap_or(ScalarTy::I32);
+                let dst_s = self.module.val_ty(outs[0]).and_then(AirGpuTy::scalar).unwrap_or(lhs_s);
+                let dst_ty = self.ty_scalar(dst_s, alloc)?;
+                let res = self.emit_binary_ssa(op, lhs_s, dst_ty, l, r, alloc)?;
                 self.store_val(outs[0], res, alloc);
             }
             NodeKind::Select { cond, if_true, if_false } => {
-                let c = self.load_val(cond, alloc);
-                let t = self.load_val(if_true, alloc);
-                let f = self.load_val(if_false, alloc);
+                let c = self.load_val(cond, alloc)?;
+                let t = self.load_val(if_true, alloc)?;
+                let f = self.load_val(if_false, alloc)?;
                 let dst_s =
-                    self.module.val_ty(outs[0]).and_then(HlirTy::scalar).unwrap_or(ScalarTy::F32);
-                let dst_ty = self.ty_scalar(dst_s, alloc);
+                    self.module.val_ty(outs[0]).and_then(AirGpuTy::scalar).unwrap_or(ScalarTy::F32);
+                let dst_ty = self.ty_scalar(dst_s, alloc)?;
                 let res = self.fresh_id();
                 emit_inst(self.sec_body, alloc, OP_SELECT, &[dst_ty, res, c, t, f]);
                 self.store_val(outs[0], res, alloc);
             }
             NodeKind::Load { buf, idx, .. } | NodeKind::SoaField { base: buf, idx, .. } => {
-                let idx_ssa = self.load_val(idx, alloc);
-                let (elem_ty, gep) = self.emit_buf_gep(buf, idx_ssa, alloc);
+                let idx_ssa = self.load_val(idx, alloc)?;
+                let (elem_ty, gep) = self.emit_buf_gep(buf, idx_ssa, alloc)?;
                 let loaded = self.fresh_id();
                 emit_inst(self.sec_body, alloc, OP_LOAD, &[elem_ty, loaded, gep]);
                 self.store_val(outs[0], loaded, alloc);
             }
             NodeKind::Store { buf, idx, val, .. } => {
-                let idx_ssa = self.load_val(idx, alloc);
-                let v_ssa = self.load_val(val, alloc);
-                let (_, gep) = self.emit_buf_gep(buf, idx_ssa, alloc);
+                check_spirv_store(self.module, buf)?;
+                let idx_ssa = self.load_val(idx, alloc)?;
+                let v_ssa = self.load_val(val, alloc)?;
+                let (_, gep) = self.emit_buf_gep(buf, idx_ssa, alloc)?;
                 emit_inst(self.sec_body, alloc, OP_STORE, &[gep, v_ssa]);
             }
             _ => {}
         }
+        Ok(())
     }
 
     fn emit_gpu_builtin<A: Allocator>(
@@ -778,8 +905,8 @@ impl<'a, 'id> SpvCtx<'a, 'id> {
         dst_ty: u32,
         a: u32,
         alloc: &BrandedAlloc<'id, A>,
-    ) -> u32 {
-        match op {
+    ) -> Result<u32, LowerGpuError> {
+        Ok(match op {
             UnaryOp::Neg => {
                 let res = self.fresh_id();
                 let spv_op = if src_s.is_float() { OP_F_NEGATE } else { OP_S_NEGATE };
@@ -822,8 +949,8 @@ impl<'a, 'id> SpvCtx<'a, 'id> {
             UnaryOp::Floor => self.emit_glsl_unary(GLSL_FLOOR, dst_ty, a, alloc),
             UnaryOp::Fract => self.emit_glsl_unary(GLSL_FRACT, dst_ty, a, alloc),
             UnaryOp::Rsqrt => self.emit_glsl_unary(GLSL_INVERSE_SQRT, dst_ty, a, alloc),
-            UnaryOp::Cast(_) => self.emit_cast_ssa(src_s, dst_s, dst_ty, a, alloc),
-        }
+            UnaryOp::Cast(_) => self.emit_cast_ssa(src_s, dst_s, dst_ty, a, alloc)?,
+        })
     }
 
     fn emit_glsl_unary<A: Allocator>(
@@ -845,9 +972,9 @@ impl<'a, 'id> SpvCtx<'a, 'id> {
         dst_ty: u32,
         a: u32,
         alloc: &BrandedAlloc<'id, A>,
-    ) -> u32 {
+    ) -> Result<u32, LowerGpuError> {
         if src_s == dst_s {
-            return a;
+            return Ok(a);
         }
         if src_s == ScalarTy::Bool {
             let (c1, c0) = match dst_s {
@@ -875,11 +1002,20 @@ impl<'a, 'id> SpvCtx<'a, 'id> {
                     self.intern_const(SpvConstKey::F64(1.0_f64.to_bits()), alloc),
                     self.intern_const(SpvConstKey::F64(0.0_f64.to_bits()), alloc),
                 ),
-                ScalarTy::Bool => return a,
+                ScalarTy::Bool => return Ok(a),
+                ScalarTy::I8
+                | ScalarTy::I16
+                | ScalarTy::U8
+                | ScalarTy::U16
+                | ScalarTy::Fp8
+                | ScalarTy::F16
+                | ScalarTy::Bf16 => {
+                    return Err(LowerGpuError::UnsupportedType { ty: dst_s, target: "SPIR-V" });
+                }
             };
             let res = self.fresh_id();
             emit_inst(self.sec_body, alloc, OP_SELECT, &[dst_ty, res, a, c1, c0]);
-            return res;
+            return Ok(res);
         }
         if dst_s == ScalarTy::Bool {
             let zero = match src_s {
@@ -889,12 +1025,24 @@ impl<'a, 'id> SpvCtx<'a, 'id> {
                 ScalarTy::U64 => self.intern_const(SpvConstKey::U64(0), alloc),
                 ScalarTy::F32 => self.intern_const(SpvConstKey::F32(0.0_f32.to_bits()), alloc),
                 ScalarTy::F64 => self.intern_const(SpvConstKey::F64(0.0_f64.to_bits()), alloc),
-                ScalarTy::Bool => return a,
+                ScalarTy::Bool => return Ok(a),
+                ScalarTy::I8
+                | ScalarTy::I16
+                | ScalarTy::U8
+                | ScalarTy::U16
+                | ScalarTy::Fp8
+                | ScalarTy::F16
+                | ScalarTy::Bf16 => {
+                    return Err(LowerGpuError::UnsupportedType {
+                        ty: if src_s == ScalarTy::Bool { dst_s } else { src_s },
+                        target: "SPIR-V",
+                    });
+                }
             };
             let res = self.fresh_id();
-            let op = if src_s.is_float() { OP_F_ORD_NOT_EQUAL } else { OP_I_NOT_EQUAL };
+            let op = if src_s.is_float() { OP_F_UNORD_NOT_EQUAL } else { OP_I_NOT_EQUAL };
             emit_inst(self.sec_body, alloc, op, &[dst_ty, res, a, zero]);
-            return res;
+            return Ok(res);
         }
         let res = self.fresh_id();
         match (src_s.is_float(), dst_s.is_float()) {
@@ -916,7 +1064,7 @@ impl<'a, 'id> SpvCtx<'a, 'id> {
                 }
             }
         }
-        res
+        Ok(res)
     }
 
     fn emit_binary_ssa<A: Allocator>(
@@ -927,9 +1075,22 @@ impl<'a, 'id> SpvCtx<'a, 'id> {
         l: u32,
         r: u32,
         alloc: &BrandedAlloc<'id, A>,
-    ) -> u32 {
+    ) -> Result<u32, LowerGpuError> {
         let res = self.fresh_id();
-        if lhs_s.is_float() {
+        if lhs_s == ScalarTy::Bool {
+            let opcode = match op {
+                BinaryOp::Eq => OP_LOGICAL_EQUAL,
+                BinaryOp::Ne | BinaryOp::Xor => OP_LOGICAL_NOT_EQUAL,
+                BinaryOp::Or => OP_LOGICAL_OR,
+                BinaryOp::And => OP_LOGICAL_AND,
+                _ => {
+                    return Err(LowerGpuError::UnsupportedOperation {
+                        what: "SPIR-V: invalid boolean binary operation",
+                    });
+                }
+            };
+            emit_inst(self.sec_body, alloc, opcode, &[dst_ty, res, l, r]);
+        } else if lhs_s.is_float() {
             match op {
                 BinaryOp::Add => emit_inst(self.sec_body, alloc, OP_F_ADD, &[dst_ty, res, l, r]),
                 BinaryOp::Sub => emit_inst(self.sec_body, alloc, OP_F_SUB, &[dst_ty, res, l, r]),
@@ -964,7 +1125,7 @@ impl<'a, 'id> SpvCtx<'a, 'id> {
                     emit_inst(self.sec_body, alloc, OP_F_ORD_EQUAL, &[dst_ty, res, l, r]);
                 }
                 BinaryOp::Ne => {
-                    emit_inst(self.sec_body, alloc, OP_F_ORD_NOT_EQUAL, &[dst_ty, res, l, r]);
+                    emit_inst(self.sec_body, alloc, OP_F_UNORD_NOT_EQUAL, &[dst_ty, res, l, r]);
                 }
                 BinaryOp::Lt => {
                     emit_inst(self.sec_body, alloc, OP_F_ORD_LESS_THAN, &[dst_ty, res, l, r]);
@@ -984,7 +1145,9 @@ impl<'a, 'id> SpvCtx<'a, 'id> {
                     );
                 }
                 BinaryOp::And | BinaryOp::Or | BinaryOp::Xor | BinaryOp::Shl | BinaryOp::Shr => {
-                    emit_inst(self.sec_body, alloc, OP_F_ADD, &[dst_ty, res, l, r]);
+                    return Err(LowerGpuError::UnsupportedOperation {
+                        what: "SPIR-V: bitwise operations require integer operands",
+                    });
                 }
             }
         } else {
@@ -992,8 +1155,11 @@ impl<'a, 'id> SpvCtx<'a, 'id> {
             match op {
                 BinaryOp::Add => emit_inst(self.sec_body, alloc, OP_I_ADD, &[dst_ty, res, l, r]),
                 BinaryOp::Sub => emit_inst(self.sec_body, alloc, OP_I_SUB, &[dst_ty, res, l, r]),
-                BinaryOp::Mul | BinaryOp::Pow | BinaryOp::Atan2 => {
-                    emit_inst(self.sec_body, alloc, OP_I_MUL, &[dst_ty, res, l, r]);
+                BinaryOp::Mul => emit_inst(self.sec_body, alloc, OP_I_MUL, &[dst_ty, res, l, r]),
+                BinaryOp::Pow | BinaryOp::Atan2 => {
+                    return Err(LowerGpuError::UnsupportedOperation {
+                        what: "SPIR-V: pow and atan2 require floating-point operands",
+                    });
                 }
                 BinaryOp::Div => emit_inst(
                     self.sec_body,
@@ -1081,7 +1247,7 @@ impl<'a, 'id> SpvCtx<'a, 'id> {
                 ),
             }
         }
-        res
+        Ok(res)
     }
 
     fn emit_monoid_ssa<A: Allocator>(
@@ -1092,7 +1258,7 @@ impl<'a, 'id> SpvCtx<'a, 'id> {
         acc: u32,
         val: u32,
         alloc: &BrandedAlloc<'id, A>,
-    ) -> u32 {
+    ) -> Result<u32, LowerGpuError> {
         let bin = match op {
             MonoidOp::Add => BinaryOp::Add,
             MonoidOp::Mul => BinaryOp::Mul,
@@ -1106,12 +1272,13 @@ impl<'a, 'id> SpvCtx<'a, 'id> {
         &mut self,
         region: RegionId,
         alloc: &BrandedAlloc<'id, A>,
-    ) {
+    ) -> Result<(), LowerGpuError> {
         for &nid in self.module.region_nodes(region) {
             let Some(&kind) = self.module.node_kinds().get(nid.index()) else { continue };
             let outs = self.module.node_outputs(nid);
-            self.emit_simple_node(kind, outs, alloc);
+            self.emit_simple_node(kind, outs, alloc)?;
         }
+        Ok(())
     }
 
     fn emit_fused_pipeline<A: Allocator>(
@@ -1124,15 +1291,20 @@ impl<'a, 'id> SpvCtx<'a, 'id> {
         sink: FusedSink,
         outs: &[ValId],
         alloc: &BrandedAlloc<'id, A>,
-    ) {
+    ) -> Result<(), LowerGpuError> {
+        match sink {
+            FusedSink::Scan { out_buf, .. } | FusedSink::Store { out_buf } => {
+                check_spirv_store(self.module, out_buf)?;
+            }
+            FusedSink::Reduce { .. } => {}
+        }
         let acc_val = outs[0];
-        let acc_scalar =
-            self.module.val_ty(acc_val).and_then(HlirTy::scalar).unwrap_or(elem);
+        let acc_scalar = self.module.val_ty(acc_val).and_then(AirGpuTy::scalar).unwrap_or(elem);
 
         // Initialize accumulator before the fused loop.
         match sink {
             FusedSink::Reduce { init, .. } | FusedSink::Scan { init, .. } => {
-                let iv = self.load_val(init, alloc);
+                let iv = self.load_val(init, alloc)?;
                 self.store_val(acc_val, iv, alloc);
             }
             FusedSink::Store { .. } => {
@@ -1165,13 +1337,14 @@ impl<'a, 'id> SpvCtx<'a, 'id> {
         emit_inst(self.sec_body, alloc, OP_BRANCH_CONDITIONAL, &[cmp, body_lbl, merge_lbl]);
 
         emit_inst(self.sec_body, alloc, OP_LABEL, &[body_lbl]);
-        let (src_ty, src_gep) = self.emit_buf_gep(source_buf, cur_i, alloc);
+        self.emit_fuel_guard(merge_lbl, alloc);
+        let (src_ty, src_gep) = self.emit_buf_gep(source_buf, cur_i, alloc)?;
         let mut cur_ssa = self.fresh_id();
         emit_inst(self.sec_body, alloc, OP_LOAD, &[src_ty, cur_ssa, src_gep]);
         let mut cur_scalar = elem;
 
         let rhs_ssa = if let Some(rb) = rhs_buf {
-            let (r_ty, r_gep) = self.emit_buf_gep(rb, cur_i, alloc);
+            let (r_ty, r_gep) = self.emit_buf_gep(rb, cur_i, alloc)?;
             let loaded = self.fresh_id();
             emit_inst(self.sec_body, alloc, OP_LOAD, &[r_ty, loaded, r_gep]);
             Some(loaded)
@@ -1184,10 +1357,10 @@ impl<'a, 'id> SpvCtx<'a, 'id> {
                 FusedStage::Map { region } => {
                     let p0 = self.module.region_params(region)[0];
                     self.store_val(p0, cur_ssa, alloc);
-                    self.emit_pure_region(region, alloc);
+                    self.emit_pure_region(region, alloc)?;
                     let res_v = self.module.region_results(region)[0];
-                    cur_ssa = self.load_val(res_v, alloc);
-                    if let Some(ns) = self.module.val_ty(res_v).and_then(HlirTy::scalar) {
+                    cur_ssa = self.load_val(res_v, alloc)?;
+                    if let Some(ns) = self.module.val_ty(res_v).and_then(AirGpuTy::scalar) {
                         cur_scalar = ns;
                     }
                 }
@@ -1197,19 +1370,19 @@ impl<'a, 'id> SpvCtx<'a, 'id> {
                     if let Some(rs) = rhs_ssa {
                         self.store_val(ps[1], rs, alloc);
                     }
-                    self.emit_pure_region(region, alloc);
+                    self.emit_pure_region(region, alloc)?;
                     let res_v = self.module.region_results(region)[0];
-                    cur_ssa = self.load_val(res_v, alloc);
-                    if let Some(ns) = self.module.val_ty(res_v).and_then(HlirTy::scalar) {
+                    cur_ssa = self.load_val(res_v, alloc)?;
+                    if let Some(ns) = self.module.val_ty(res_v).and_then(AirGpuTy::scalar) {
                         cur_scalar = ns;
                     }
                 }
                 FusedStage::Filter { region } => {
                     let p0 = self.module.region_params(region)[0];
                     self.store_val(p0, cur_ssa, alloc);
-                    self.emit_pure_region(region, alloc);
+                    self.emit_pure_region(region, alloc)?;
                     let pred_v = self.module.region_results(region)[0];
-                    let pred_ssa = self.load_val(pred_v, alloc);
+                    let pred_ssa = self.load_val(pred_v, alloc)?;
                     let pass_lbl = self.fresh_id();
                     emit_inst(self.sec_body, alloc, OP_SELECTION_MERGE, &[pass_lbl, 0]);
                     emit_inst(
@@ -1224,19 +1397,19 @@ impl<'a, 'id> SpvCtx<'a, 'id> {
         }
 
         // Terminal sink update.
-        let acc_ty = self.ty_scalar(acc_scalar, alloc);
+        let acc_ty = self.ty_scalar(acc_scalar, alloc)?;
         match sink {
             FusedSink::Reduce { op, .. } => {
-                let acc_ssa = self.load_val(acc_val, alloc);
+                let acc_ssa = self.load_val(acc_val, alloc)?;
                 let next_acc =
-                    self.emit_monoid_ssa(op, cur_scalar, acc_ty, acc_ssa, cur_ssa, alloc);
+                    self.emit_monoid_ssa(op, cur_scalar, acc_ty, acc_ssa, cur_ssa, alloc)?;
                 self.store_val(acc_val, next_acc, alloc);
             }
             FusedSink::Scan { op, out_buf, inclusive, .. } => {
-                let acc_ssa = self.load_val(acc_val, alloc);
+                let acc_ssa = self.load_val(acc_val, alloc)?;
                 let next_acc =
-                    self.emit_monoid_ssa(op, cur_scalar, acc_ty, acc_ssa, cur_ssa, alloc);
-                let (_, dst_gep) = self.emit_buf_gep(out_buf, cur_i, alloc);
+                    self.emit_monoid_ssa(op, cur_scalar, acc_ty, acc_ssa, cur_ssa, alloc)?;
+                let (_, dst_gep) = self.emit_buf_gep(out_buf, cur_i, alloc)?;
                 emit_inst(
                     self.sec_body,
                     alloc,
@@ -1246,8 +1419,8 @@ impl<'a, 'id> SpvCtx<'a, 'id> {
                 self.store_val(acc_val, next_acc, alloc);
             }
             FusedSink::Store { out_buf } => {
-                let idx_ssa = self.load_val(acc_val, alloc);
-                let (_, dst_gep) = self.emit_buf_gep(out_buf, idx_ssa, alloc);
+                let idx_ssa = self.load_val(acc_val, alloc)?;
+                let (_, dst_gep) = self.emit_buf_gep(out_buf, idx_ssa, alloc)?;
                 emit_inst(self.sec_body, alloc, OP_STORE, &[dst_gep, cur_ssa]);
                 let next_cnt = self.fresh_id();
                 emit_inst(self.sec_body, alloc, OP_I_ADD, &[u32_ty, next_cnt, idx_ssa, c1]);
@@ -1265,17 +1438,21 @@ impl<'a, 'id> SpvCtx<'a, 'id> {
         emit_inst(self.sec_body, alloc, OP_BRANCH, &[hdr_lbl]);
 
         emit_inst(self.sec_body, alloc, OP_LABEL, &[merge_lbl]);
+        Ok(())
     }
 }
 
 /// Emits a valid SPIR-V 1.6 binary directly from verified RVSDG `module` (zero Relooper).
 pub fn emit_spirv<'id, A: Allocator>(
-    module: &HlirModule<'id>,
-    _verified: &VerifiedHlir,
+    module: &AirGpuModule<'id>,
+    verified: &VerifiedGpuAir,
     func_idx: usize,
     opts: GpuEmitOpts<'_>,
     alloc: &BrandedAlloc<'id, A>,
 ) -> Result<SpirvModule<'id>, LowerGpuError> {
+    if !verified.matches_module(module) {
+        return Err(LowerGpuError::ProofMismatch);
+    }
     let Some(&func) = module.funcs.as_slice().get(func_idx) else {
         return Err(LowerGpuError::InvalidFuncIndex {
             index: func_idx,
@@ -1285,7 +1462,7 @@ pub fn emit_spirv<'id, A: Allocator>(
 
     let entry_name = opts.entry_name.unwrap_or_else(|| {
         let n = module.func_name(&func);
-        if n.is_empty() { "hlir_kernel" } else { n }
+        if n.is_empty() { "air_gpu_kernel" } else { n }
     });
     let root = func.root_region;
     let wg = if func.is_gpu_kernel { func.workgroup_size } else { opts.workgroup_size };
@@ -1299,15 +1476,33 @@ pub fn emit_spirv<'id, A: Allocator>(
             LinearGuard::new(UnmanagedVec::new(), |v: UnmanagedVec<'id, RegionId>| v.free(alloc));
         scan_stack.push(alloc, root);
         while let Some(rid) = scan_stack.pop() {
+            for &value in module.region_params(rid).iter().chain(module.region_results(rid)) {
+                if let Some(ty) = module.val_ty(value) {
+                    check_spirv_type(ty)?;
+                }
+            }
             for &p in module.region_params(rid) {
                 note_scalar_caps(module.val_ty(p), &mut uses_i64, &mut uses_f64);
             }
             for &nid in module.region_nodes(rid) {
                 for &ov in module.node_outputs(nid) {
+                    if let Some(ty) = module.val_ty(ov) {
+                        check_spirv_type(ty)?;
+                    }
                     note_scalar_caps(module.val_ty(ov), &mut uses_i64, &mut uses_f64);
                 }
                 let Some(&kind) = module.node_kinds().get(nid.index()) else { continue };
                 match kind {
+                    NodeKind::MatMulTile { .. } | NodeKind::AttentionTile { .. } => {
+                        return Err(LowerGpuError::UnsupportedOperation {
+                            what: "SPIR-V: tensor tile operations require target-specific lowering",
+                        });
+                    }
+                    NodeKind::Tile { cute_tile: Some(_), .. } => {
+                        return Err(LowerGpuError::UnsupportedOperation {
+                            what: "SPIR-V: CuTe tile storage is unsupported",
+                        });
+                    }
                     NodeKind::GpuThreadId { .. } => {
                         used_builtins[0] = true;
                     }
@@ -1357,7 +1552,8 @@ pub fn emit_spirv<'id, A: Allocator>(
         }
     }
 
-    let mut sec_caps = LinearGuard::new(UnmanagedVec::new(), |v: UnmanagedVec<'id, u32>| v.free(alloc));
+    let mut sec_caps =
+        LinearGuard::new(UnmanagedVec::new(), |v: UnmanagedVec<'id, u32>| v.free(alloc));
     let mut sec_ext_import =
         LinearGuard::new(UnmanagedVec::new(), |v: UnmanagedVec<'id, u32>| v.free(alloc));
     let mut sec_entry =
@@ -1370,24 +1566,31 @@ pub fn emit_spirv<'id, A: Allocator>(
         LinearGuard::new(UnmanagedVec::new(), |v: UnmanagedVec<'id, u32>| v.free(alloc));
     let mut sec_func_vars =
         LinearGuard::new(UnmanagedVec::new(), |v: UnmanagedVec<'id, u32>| v.free(alloc));
-    let mut sec_body = LinearGuard::new(UnmanagedVec::new(), |v: UnmanagedVec<'id, u32>| v.free(alloc));
+    let mut sec_body =
+        LinearGuard::new(UnmanagedVec::new(), |v: UnmanagedVec<'id, u32>| v.free(alloc));
 
-    let mut type_cache = LinearGuard::new(
-        UnmanagedVec::new(),
-        |v: UnmanagedVec<'id, (SpvTyKey, u32)>| v.free(alloc),
-    );
-    let mut const_cache = LinearGuard::new(
-        UnmanagedVec::new(),
-        |v: UnmanagedVec<'id, (SpvConstKey, u32)>| v.free(alloc),
-    );
-    let mut val_vars = LinearGuard::new(UnmanagedVec::new(), |v: UnmanagedVec<'id, u32>| v.free(alloc));
+    let mut type_cache =
+        LinearGuard::new(UnmanagedVec::new(), |v: UnmanagedVec<'id, (SpvTyKey, u32)>| {
+            v.free(alloc)
+        });
+    let mut const_cache =
+        LinearGuard::new(UnmanagedVec::new(), |v: UnmanagedVec<'id, (SpvConstKey, u32)>| {
+            v.free(alloc)
+        });
+    let mut val_vars =
+        LinearGuard::new(UnmanagedVec::new(), |v: UnmanagedVec<'id, u32>| v.free(alloc));
     val_vars.resize(alloc, module.val_count(), 0);
     let mut buf_infos =
         LinearGuard::new(UnmanagedVec::new(), |v: UnmanagedVec<'id, BufInfo>| v.free(alloc));
     buf_infos.resize(
         alloc,
         module.val_count(),
-        BufInfo { var_id: 0, elem: ScalarTy::F32, storage: STORAGE_STORAGE_BUFFER, wrapped_in_struct: true },
+        BufInfo {
+            var_id: 0,
+            elem: ScalarTy::F32,
+            storage: STORAGE_STORAGE_BUFFER,
+            wrapped_in_struct: true,
+        },
     );
     let mut iface_vars =
         LinearGuard::new(UnmanagedVec::new(), |v: UnmanagedVec<'id, u32>| v.free(alloc));
@@ -1404,208 +1607,290 @@ pub fn emit_spirv<'id, A: Allocator>(
     emit_inst_str(&mut sec_ext_import, alloc, OP_EXT_INST_IMPORT, &[glsl_ext_id], "GLSL.std.450");
 
     let mut ctx = SpvCtx {
-            module,
-            next_id: 2,
-            glsl_ext_id,
-            sec_decor: &mut sec_decor,
-            sec_types: &mut sec_types,
-            sec_func_vars: &mut sec_func_vars,
-            sec_body: &mut sec_body,
-            type_cache: &mut type_cache,
-            const_cache: &mut const_cache,
-            val_vars: val_vars.as_mut_slice(),
-            buf_infos: buf_infos.as_mut_slice(),
-            builtin_vars: [0; 4],
-            fuel_var: 0,
-        };
+        module,
+        next_id: 2,
+        glsl_ext_id,
+        sec_decor: &mut sec_decor,
+        sec_types: &mut sec_types,
+        sec_func_vars: &mut sec_func_vars,
+        sec_body: &mut sec_body,
+        type_cache: &mut type_cache,
+        const_cache: &mut const_cache,
+        val_vars: val_vars.as_mut_slice(),
+        buf_infos: buf_infos.as_mut_slice(),
+        builtin_vars: [0; 4],
+        fuel_var: 0,
+    };
 
-        // 1. Allocate interface variables for root parameters.
-        let mut binding = 0u32;
-        for &p in module.region_params(root) {
-            match module.val_ty(p) {
-                Some(HlirTy::Ptr { elem, space }) => {
-                    let elem_ty = ctx.ty_scalar(elem, alloc);
-                    let (storage, wrapped, var_id) = if space == AddrSpace::Workgroup {
-                        let c256 = ctx.intern_const(SpvConstKey::U32(256), alloc);
-                        let arr_ty = ctx
-                            .intern_type(SpvTyKey::Array { elem: elem_ty, len_const: c256 }, alloc);
-                        let ptr_ty = ctx.ty_ptr(STORAGE_WORKGROUP, arr_ty, alloc);
-                        let vid = ctx.fresh_id();
-                        emit_inst(
-                            ctx.sec_types,
-                            alloc,
-                            OP_VARIABLE,
-                            &[ptr_ty, vid, STORAGE_WORKGROUP],
-                        );
-                        (STORAGE_WORKGROUP, false, vid)
+    // 1. Allocate interface variables for root parameters.
+    let mut binding = 0u32;
+    for &p in module.region_params(root) {
+        match module.val_ty(p) {
+            Some(AirGpuTy::Ptr { elem, space }) => {
+                let elem_ty = ctx.ty_scalar(elem, alloc)?;
+                let (storage, wrapped, var_id) = if space == AddrSpace::Shared {
+                    let len =
+                        module.shared_tile(p).map_or(256, |t| t.shared_bytes / elem.byte_width());
+                    let len_const = ctx.intern_const(SpvConstKey::U32(len), alloc);
+                    let arr_ty =
+                        ctx.intern_type(SpvTyKey::Array { elem: elem_ty, len_const }, alloc);
+                    let ptr_ty = ctx.ty_ptr(STORAGE_WORKGROUP, arr_ty, alloc);
+                    let vid = ctx.fresh_id();
+                    emit_inst(ctx.sec_types, alloc, OP_VARIABLE, &[ptr_ty, vid, STORAGE_WORKGROUP]);
+                    (STORAGE_WORKGROUP, false, vid)
+                } else {
+                    let sc = if matches!(space, AddrSpace::Uniform | AddrSpace::Constant) {
+                        STORAGE_UNIFORM
                     } else {
-                        let sc = if space == AddrSpace::Uniform {
-                            STORAGE_UNIFORM
-                        } else {
-                            STORAGE_STORAGE_BUFFER
-                        };
-                        let rarr_ty = ctx.intern_type(
-                            SpvTyKey::RuntimeArray { elem: elem_ty, stride: elem.byte_width() },
-                            alloc,
-                        );
-                        let st_ty = ctx.intern_type(SpvTyKey::Struct1 { field: rarr_ty }, alloc);
-                        let ptr_ty = ctx.ty_ptr(sc, st_ty, alloc);
-                        let vid = ctx.fresh_id();
-                        emit_inst(ctx.sec_types, alloc, OP_VARIABLE, &[ptr_ty, vid, sc]);
-                        emit_inst(ctx.sec_decor, alloc, OP_DECORATE, &[vid, DEC_DESCRIPTOR_SET, 0]);
-                        emit_inst(ctx.sec_decor, alloc, OP_DECORATE, &[vid, DEC_BINDING, binding]);
-                        binding += 1;
-                        (sc, true, vid)
+                        STORAGE_STORAGE_BUFFER
                     };
-                    iface_vars.push(alloc, var_id);
-                    if let Some(slot) = ctx.buf_infos.get_mut(p.index()) {
-                        *slot = BufInfo { var_id, elem, storage, wrapped_in_struct: wrapped };
-                    }
-                }
-                Some(HlirTy::Scalar(s)) => {
-                    // Wrap scalar uniform in a Block struct at DescriptorSet 0, Binding `binding`,
-                    // and copy into a Function variable at entry so all scalar reads are uniform.
-                    let s_ty = ctx.ty_scalar(s, alloc);
-                    let st_ty = ctx.intern_type(SpvTyKey::Struct1 { field: s_ty }, alloc);
-                    let ptr_u_st = ctx.ty_ptr(STORAGE_UNIFORM, st_ty, alloc);
-                    let u_var = ctx.fresh_id();
-                    emit_inst(
-                        ctx.sec_types,
+                    let rarr_ty = ctx.intern_type(
+                        SpvTyKey::RuntimeArray { elem: elem_ty, stride: elem.byte_width() },
                         alloc,
-                        OP_VARIABLE,
-                        &[ptr_u_st, u_var, STORAGE_UNIFORM],
                     );
-                    emit_inst(ctx.sec_decor, alloc, OP_DECORATE, &[u_var, DEC_DESCRIPTOR_SET, 0]);
-                    emit_inst(ctx.sec_decor, alloc, OP_DECORATE, &[u_var, DEC_BINDING, binding]);
+                    let st_ty = ctx.intern_type(SpvTyKey::Struct1 { field: rarr_ty }, alloc);
+                    let ptr_ty = ctx.ty_ptr(sc, st_ty, alloc);
+                    let vid = ctx.fresh_id();
+                    emit_inst(ctx.sec_types, alloc, OP_VARIABLE, &[ptr_ty, vid, sc]);
+                    emit_inst(ctx.sec_decor, alloc, OP_DECORATE, &[vid, DEC_DESCRIPTOR_SET, 0]);
+                    emit_inst(ctx.sec_decor, alloc, OP_DECORATE, &[vid, DEC_BINDING, binding]);
                     binding += 1;
-                    iface_vars.push(alloc, u_var);
+                    (sc, true, vid)
+                };
+                iface_vars.push(alloc, var_id);
+                if let Some(slot) = ctx.buf_infos.get_mut(p.index()) {
+                    *slot = BufInfo { var_id, elem, storage, wrapped_in_struct: wrapped };
+                }
+            }
+            Some(AirGpuTy::Scalar(s)) => {
+                // Wrap scalar uniform in a Block struct at DescriptorSet 0, Binding `binding`,
+                // and copy into a Function variable at entry so all scalar reads are uniform.
+                let s_ty = ctx.ty_scalar(s, alloc)?;
+                let st_ty = ctx.intern_type(SpvTyKey::Struct1 { field: s_ty }, alloc);
+                let ptr_u_st = ctx.ty_ptr(STORAGE_UNIFORM, st_ty, alloc);
+                let u_var = ctx.fresh_id();
+                emit_inst(ctx.sec_types, alloc, OP_VARIABLE, &[ptr_u_st, u_var, STORAGE_UNIFORM]);
+                emit_inst(ctx.sec_decor, alloc, OP_DECORATE, &[u_var, DEC_DESCRIPTOR_SET, 0]);
+                emit_inst(ctx.sec_decor, alloc, OP_DECORATE, &[u_var, DEC_BINDING, binding]);
+                binding += 1;
+                iface_vars.push(alloc, u_var);
 
-                    let fn_var = ctx.alloc_fn_var(s_ty, alloc);
-                    if let Some(slot) = ctx.val_vars.get_mut(p.index()) {
-                        *slot = fn_var;
+                let fn_var = ctx.alloc_fn_var(s_ty, alloc);
+                if let Some(slot) = ctx.val_vars.get_mut(p.index()) {
+                    *slot = fn_var;
+                }
+                let c0 = ctx.intern_const(SpvConstKey::U32(0), alloc);
+                let ptr_u_s = ctx.ty_ptr(STORAGE_UNIFORM, s_ty, alloc);
+                let gep = ctx.fresh_id();
+                emit_inst(ctx.sec_body, alloc, OP_ACCESS_CHAIN, &[ptr_u_s, gep, u_var, c0]);
+                let loaded = ctx.fresh_id();
+                emit_inst(ctx.sec_body, alloc, OP_LOAD, &[s_ty, loaded, gep]);
+                emit_inst(ctx.sec_body, alloc, OP_STORE, &[fn_var, loaded]);
+            }
+            _ => {}
+        }
+    }
+
+    // 2. Allocate BuiltIn `Input` variables for any used GPU grid coordinates.
+    let builtin_decs = [
+        BUILTIN_GLOBAL_INVOCATION_ID,
+        BUILTIN_LOCAL_INVOCATION_ID,
+        BUILTIN_WORKGROUP_ID,
+        BUILTIN_NUM_WORKGROUPS,
+    ];
+    for (idx, (&used, &dec)) in used_builtins.iter().zip(builtin_decs.iter()).enumerate() {
+        if !used {
+            continue;
+        }
+        let u32_ty = ctx.ty_u32(alloc);
+        let v3_ty = ctx.intern_type(SpvTyKey::Vec { elem: u32_ty, count: 3 }, alloc);
+        let ptr_ty = ctx.ty_ptr(STORAGE_INPUT, v3_ty, alloc);
+        let vid = ctx.fresh_id();
+        emit_inst(ctx.sec_types, alloc, OP_VARIABLE, &[ptr_ty, vid, STORAGE_INPUT]);
+        emit_inst(ctx.sec_decor, alloc, OP_DECORATE, &[vid, DEC_BUILT_IN, dec]);
+        iface_vars.push(alloc, vid);
+        if let Some(slot) = ctx.builtin_vars.get_mut(idx) {
+            *slot = vid;
+        }
+    }
+
+    // 3. Allocate `Function`-storage variables for all non-root scalar values in the module.
+    for v_idx in 0..module.val_count() {
+        if ctx.val_vars.get(v_idx).copied().unwrap_or(0) != 0 {
+            continue;
+        }
+        if let Some(AirGpuTy::Scalar(s)) = module.val_ty(ValId(usize_to_u32_sat(v_idx))) {
+            let s_ty = ctx.ty_scalar(s, alloc)?;
+            let fv = ctx.alloc_fn_var(s_ty, alloc);
+            if let Some(slot) = ctx.val_vars.get_mut(v_idx) {
+                *slot = fv;
+            }
+        }
+    }
+
+    // Optional loop fuel counter in entry block.
+    if let Some(fuel) = opts.loop_fuel {
+        let u32_ty = ctx.ty_u32(alloc);
+        let fvar = ctx.alloc_fn_var(u32_ty, alloc);
+        let c_fuel = ctx.intern_const(SpvConstKey::U32(fuel), alloc);
+        emit_inst(ctx.sec_body, alloc, OP_STORE, &[fvar, c_fuel]);
+        ctx.fuel_var = fvar;
+    }
+
+    // 4. Function declaration, EntryPoint, and ExecutionMode LocalSize.
+    let void_ty = ctx.ty_void(alloc);
+    let fn_ty = ctx.intern_type(SpvTyKey::FuncVoid { ret: void_ty }, alloc);
+    let fn_id = ctx.fresh_id();
+    emit_entry_point(
+        &mut sec_entry,
+        alloc,
+        EXEC_MODEL_GL_COMPUTE,
+        fn_id,
+        entry_name,
+        iface_vars.as_slice(),
+    );
+    emit_inst(
+        &mut sec_exec_mode,
+        alloc,
+        OP_EXECUTION_MODE,
+        &[fn_id, EXEC_MODE_LOCAL_SIZE, wg[0].max(1), wg[1].max(1), wg[2].max(1)],
+    );
+
+    let entry_lbl = ctx.fresh_id();
+
+    // 5. Iterative RVSDG region lowering into structured SPIR-V blocks (zero Relooper!).
+    let mut stack =
+        LinearGuard::new(UnmanagedVec::new(), |v: UnmanagedVec<'id, SpvFrame>| v.free(alloc));
+    stack.push(alloc, SpvFrame { region: root, next_node: 0, finish: SpvFinish::FuncRoot });
+
+    while let Some(top) = stack.as_mut_slice().last_mut() {
+        let rid = top.region;
+        let nodes = module.region_nodes(rid);
+        if let Some(&nid) = nodes.get(top.next_node) {
+            top.next_node += 1;
+            let Some(&kind) = module.node_kinds().get(nid.index()) else { continue };
+            let outs = module.node_outputs(nid);
+            let out_range =
+                module.node_output_ranges().get(nid.index()).copied().unwrap_or(RangeU32::EMPTY);
+
+            match kind {
+                NodeKind::If { cond, inputs, then_region, else_region } => {
+                    if stack.len() >= MAX_REGION_DEPTH {
+                        return Err(LowerGpuError::NestingTooDeep { limit: MAX_REGION_DEPTH });
                     }
-                    let c0 = ctx.intern_const(SpvConstKey::U32(0), alloc);
-                    let ptr_u_s = ctx.ty_ptr(STORAGE_UNIFORM, s_ty, alloc);
-                    let gep = ctx.fresh_id();
-                    emit_inst(ctx.sec_body, alloc, OP_ACCESS_CHAIN, &[ptr_u_s, gep, u_var, c0]);
-                    let loaded = ctx.fresh_id();
-                    emit_inst(ctx.sec_body, alloc, OP_LOAD, &[s_ty, loaded, gep]);
-                    emit_inst(ctx.sec_body, alloc, OP_STORE, &[fn_var, loaded]);
+                    let cond_ssa = ctx.load_val(cond, alloc)?;
+                    let then_lbl = ctx.fresh_id();
+                    let else_lbl = ctx.fresh_id();
+                    let merge_lbl = ctx.fresh_id();
+
+                    emit_inst(ctx.sec_body, alloc, OP_SELECTION_MERGE, &[merge_lbl, 0]);
+                    emit_inst(
+                        ctx.sec_body,
+                        alloc,
+                        OP_BRANCH_CONDITIONAL,
+                        &[cond_ssa, then_lbl, else_lbl],
+                    );
+                    emit_inst(ctx.sec_body, alloc, OP_LABEL, &[then_lbl]);
+                    ctx.copy_vals(
+                        module.region_params(then_region),
+                        module.val_slice(inputs),
+                        alloc,
+                    )?;
+
+                    stack.push(
+                        alloc,
+                        SpvFrame {
+                            region: then_region,
+                            next_node: 0,
+                            finish: SpvFinish::IfThen {
+                                else_region,
+                                else_lbl,
+                                merge_lbl,
+                                inputs,
+                                node_outputs: out_range,
+                            },
+                        },
+                    );
                 }
-                _ => {}
-            }
-        }
 
-        // 2. Allocate BuiltIn `Input` variables for any used GPU grid coordinates.
-        let builtin_decs = [
-            BUILTIN_GLOBAL_INVOCATION_ID,
-            BUILTIN_LOCAL_INVOCATION_ID,
-            BUILTIN_WORKGROUP_ID,
-            BUILTIN_NUM_WORKGROUPS,
-        ];
-        for (idx, (&used, &dec)) in used_builtins.iter().zip(builtin_decs.iter()).enumerate() {
-            if !used {
-                continue;
-            }
-            let u32_ty = ctx.ty_u32(alloc);
-            let v3_ty = ctx.intern_type(SpvTyKey::Vec { elem: u32_ty, count: 3 }, alloc);
-            let ptr_ty = ctx.ty_ptr(STORAGE_INPUT, v3_ty, alloc);
-            let vid = ctx.fresh_id();
-            emit_inst(ctx.sec_types, alloc, OP_VARIABLE, &[ptr_ty, vid, STORAGE_INPUT]);
-            emit_inst(ctx.sec_decor, alloc, OP_DECORATE, &[vid, DEC_BUILT_IN, dec]);
-            iface_vars.push(alloc, vid);
-            if let Some(slot) = ctx.builtin_vars.get_mut(idx) {
-                *slot = vid;
-            }
-        }
+                NodeKind::Switch { scrutinee, inputs, arms, default_region } => {
+                    if stack.len() >= MAX_REGION_DEPTH {
+                        return Err(LowerGpuError::NestingTooDeep { limit: MAX_REGION_DEPTH });
+                    }
+                    let arm_slice = module.switch_arm_slice(arms);
+                    if arm_slice.len() > MAX_SWITCH_ARMS {
+                        return Err(LowerGpuError::NestingTooDeep { limit: MAX_SWITCH_ARMS });
+                    }
+                    let sc_raw = ctx.load_val(scrutinee, alloc)?;
+                    let sc_ty = module
+                        .val_ty(scrutinee)
+                        .and_then(AirGpuTy::scalar)
+                        .unwrap_or(ScalarTy::U32);
+                    let sc_ssa = if sc_ty.byte_width() > 4 {
+                        let u32_ty = ctx.ty_u32(alloc);
+                        let conv = ctx.fresh_id();
+                        emit_inst(ctx.sec_body, alloc, OP_U_CONVERT, &[u32_ty, conv, sc_raw]);
+                        conv
+                    } else {
+                        sc_raw
+                    };
 
-        // 3. Allocate `Function`-storage variables for all non-root scalar values in the module.
-        for v_idx in 0..module.val_count() {
-            if ctx.val_vars.get(v_idx).copied().unwrap_or(0) != 0 {
-                continue;
-            }
-            if let Some(HlirTy::Scalar(s)) = module.val_ty(ValId(usize_to_u32_sat(v_idx))) {
-                let s_ty = ctx.ty_scalar(s, alloc);
-                let fv = ctx.alloc_fn_var(s_ty, alloc);
-                if let Some(slot) = ctx.val_vars.get_mut(v_idx) {
-                    *slot = fv;
-                }
-            }
-        }
+                    let mut arm_lbls = [0u32; MAX_SWITCH_ARMS];
+                    for slot in arm_lbls.iter_mut().take(arm_slice.len()) {
+                        *slot = ctx.fresh_id();
+                    }
+                    let default_lbl = ctx.fresh_id();
+                    let merge_lbl = ctx.fresh_id();
 
-        // Optional loop fuel counter in entry block.
-        if let Some(fuel) = opts.loop_fuel {
-            let u32_ty = ctx.ty_u32(alloc);
-            let fvar = ctx.alloc_fn_var(u32_ty, alloc);
-            let c_fuel = ctx.intern_const(SpvConstKey::U32(fuel), alloc);
-            emit_inst(ctx.sec_body, alloc, OP_STORE, &[fvar, c_fuel]);
-            ctx.fuel_var = fvar;
-        }
+                    let mut sw_ops =
+                        LinearGuard::new(UnmanagedVec::new(), |v: UnmanagedVec<'id, u32>| {
+                            v.free(alloc)
+                        });
+                    sw_ops.push(alloc, sc_ssa);
+                    sw_ops.push(alloc, default_lbl);
+                    for (arm, &lbl) in arm_slice.iter().zip(arm_lbls.iter()) {
+                        sw_ops.push(alloc, u64_low_u32(arm.value));
+                        sw_ops.push(alloc, lbl);
+                    }
+                    emit_inst(ctx.sec_body, alloc, OP_SELECTION_MERGE, &[merge_lbl, 0]);
+                    emit_inst(ctx.sec_body, alloc, OP_SWITCH, sw_ops.as_slice());
 
-        // 4. Function declaration, EntryPoint, and ExecutionMode LocalSize.
-        let void_ty = ctx.ty_void(alloc);
-        let fn_ty = ctx.intern_type(SpvTyKey::FuncVoid { ret: void_ty }, alloc);
-        let fn_id = ctx.fresh_id();
-        emit_entry_point(
-            &mut sec_entry,
-            alloc,
-            EXEC_MODEL_GL_COMPUTE,
-            fn_id,
-            entry_name,
-            iface_vars.as_slice(),
-        );
-        emit_inst(
-            &mut sec_exec_mode,
-            alloc,
-            OP_EXECUTION_MODE,
-            &[fn_id, EXEC_MODE_LOCAL_SIZE, wg[0].max(1), wg[1].max(1), wg[2].max(1)],
-        );
-
-        let entry_lbl = ctx.fresh_id();
-
-        // 5. Iterative RVSDG region lowering into structured SPIR-V blocks (zero Relooper!).
-        let mut stack =
-            LinearGuard::new(UnmanagedVec::new(), |v: UnmanagedVec<'id, SpvFrame>| v.free(alloc));
-        stack.push(alloc, SpvFrame { region: root, next_node: 0, finish: SpvFinish::FuncRoot });
-
-        while let Some(top) = stack.as_mut_slice().last_mut() {
-            let rid = top.region;
-            let nodes = module.region_nodes(rid);
-            if let Some(&nid) = nodes.get(top.next_node) {
-                top.next_node += 1;
-                let Some(&kind) = module.node_kinds().get(nid.index()) else { continue };
-                let outs = module.node_outputs(nid);
-                let out_range =
-                    module.node_output_ranges().get(nid.index()).copied().unwrap_or(RangeU32::EMPTY);
-
-                match kind {
-                    NodeKind::If { cond, inputs, then_region, else_region } => {
-                        if stack.len() >= MAX_REGION_DEPTH {
-                            return Err(LowerGpuError::NestingTooDeep { limit: MAX_REGION_DEPTH });
-                        }
-                        let cond_ssa = ctx.load_val(cond, alloc);
-                        let then_lbl = ctx.fresh_id();
-                        let else_lbl = ctx.fresh_id();
-                        let merge_lbl = ctx.fresh_id();
-
-                        emit_inst(ctx.sec_body, alloc, OP_SELECTION_MERGE, &[merge_lbl, 0]);
-                        emit_inst(
-                            ctx.sec_body,
+                    if arm_slice.is_empty() {
+                        emit_inst(ctx.sec_body, alloc, OP_LABEL, &[default_lbl]);
+                        ctx.copy_vals(
+                            module.region_params(default_region),
+                            module.val_slice(inputs),
                             alloc,
-                            OP_BRANCH_CONDITIONAL,
-                            &[cond_ssa, then_lbl, else_lbl],
-                        );
-                        emit_inst(ctx.sec_body, alloc, OP_LABEL, &[then_lbl]);
-                        ctx.copy_vals(module.region_params(then_region), module.val_slice(inputs), alloc);
-
+                        )?;
                         stack.push(
                             alloc,
                             SpvFrame {
-                                region: then_region,
+                                region: default_region,
                                 next_node: 0,
-                                finish: SpvFinish::IfThen {
-                                    else_region,
-                                    else_lbl,
+                                finish: SpvFinish::SwitchDefault {
+                                    merge_lbl,
+                                    node_outputs: out_range,
+                                },
+                            },
+                        );
+                    } else {
+                        emit_inst(ctx.sec_body, alloc, OP_LABEL, &[arm_lbls[0]]);
+                        ctx.copy_vals(
+                            module.region_params(arm_slice[0].region),
+                            module.val_slice(inputs),
+                            alloc,
+                        )?;
+                        stack.push(
+                            alloc,
+                            SpvFrame {
+                                region: arm_slice[0].region,
+                                next_node: 0,
+                                finish: SpvFinish::SwitchArm {
+                                    arms,
+                                    next_arm: 1,
+                                    arm_lbls,
+                                    default_region,
+                                    default_lbl,
                                     merge_lbl,
                                     inputs,
                                     node_outputs: out_range,
@@ -1613,428 +1898,339 @@ pub fn emit_spirv<'id, A: Allocator>(
                             },
                         );
                     }
-
-                    NodeKind::Switch { scrutinee, inputs, arms, default_region } => {
-                        if stack.len() >= MAX_REGION_DEPTH {
-                            return Err(LowerGpuError::NestingTooDeep { limit: MAX_REGION_DEPTH });
-                        }
-                        let arm_slice = module.switch_arm_slice(arms);
-                        if arm_slice.len() > MAX_SWITCH_ARMS {
-                            return Err(LowerGpuError::NestingTooDeep { limit: MAX_SWITCH_ARMS });
-                        }
-                        let sc_raw = ctx.load_val(scrutinee, alloc);
-                        let sc_ty =
-                            module.val_ty(scrutinee).and_then(HlirTy::scalar).unwrap_or(ScalarTy::U32);
-                        let sc_ssa = if sc_ty.byte_width() > 4 {
-                            let u32_ty = ctx.ty_u32(alloc);
-                            let conv = ctx.fresh_id();
-                            emit_inst(ctx.sec_body, alloc, OP_U_CONVERT, &[u32_ty, conv, sc_raw]);
-                            conv
-                        } else {
-                            sc_raw
-                        };
-
-                        let mut arm_lbls = [0u32; MAX_SWITCH_ARMS];
-                        for slot in arm_lbls.iter_mut().take(arm_slice.len()) {
-                            *slot = ctx.fresh_id();
-                        }
-                        let default_lbl = ctx.fresh_id();
-                        let merge_lbl = ctx.fresh_id();
-
-                        let mut sw_ops = LinearGuard::new(
-                            UnmanagedVec::new(),
-                            |v: UnmanagedVec<'id, u32>| v.free(alloc),
-                        );
-                        sw_ops.push(alloc, sc_ssa);
-                        sw_ops.push(alloc, default_lbl);
-                        for (arm, &lbl) in arm_slice.iter().zip(arm_lbls.iter()) {
-                            sw_ops.push(alloc, u64_low_u32(arm.value));
-                            sw_ops.push(alloc, lbl);
-                        }
-                        emit_inst(ctx.sec_body, alloc, OP_SELECTION_MERGE, &[merge_lbl, 0]);
-                        emit_inst(ctx.sec_body, alloc, OP_SWITCH, sw_ops.as_slice());
-
-                        if arm_slice.is_empty() {
-                            emit_inst(ctx.sec_body, alloc, OP_LABEL, &[default_lbl]);
-                            ctx.copy_vals(
-                                module.region_params(default_region),
-                                module.val_slice(inputs),
-                                alloc,
-                            );
-                            stack.push(
-                                alloc,
-                                SpvFrame {
-                                    region: default_region,
-                                    next_node: 0,
-                                    finish: SpvFinish::SwitchDefault {
-                                        merge_lbl,
-                                        node_outputs: out_range,
-                                    },
-                                },
-                            );
-                        } else {
-                            emit_inst(ctx.sec_body, alloc, OP_LABEL, &[arm_lbls[0]]);
-                            ctx.copy_vals(
-                                module.region_params(arm_slice[0].region),
-                                module.val_slice(inputs),
-                                alloc,
-                            );
-                            stack.push(
-                                alloc,
-                                SpvFrame {
-                                    region: arm_slice[0].region,
-                                    next_node: 0,
-                                    finish: SpvFinish::SwitchArm {
-                                        arms,
-                                        next_arm: 1,
-                                        arm_lbls,
-                                        default_region,
-                                        default_lbl,
-                                        merge_lbl,
-                                        inputs,
-                                        node_outputs: out_range,
-                                    },
-                                },
-                            );
-                        }
-                    }
-
-                    NodeKind::For { start, end, step, init_vals, body_region, .. } => {
-                        if stack.len() >= MAX_REGION_DEPTH {
-                            return Err(LowerGpuError::NestingTooDeep { limit: MAX_REGION_DEPTH });
-                        }
-                        let inits = module.val_slice(init_vals);
-                        ctx.copy_vals(outs, inits, alloc);
-
-                        let bp = module.region_params(body_region);
-                        let iv_val = bp[0];
-                        let iv_scalar =
-                            module.val_ty(iv_val).and_then(HlirTy::scalar).unwrap_or(ScalarTy::U32);
-                        let start_ssa = ctx.load_val(start, alloc);
-                        ctx.store_val(iv_val, start_ssa, alloc);
-
-                        let hdr_lbl = ctx.fresh_id();
-                        let body_lbl = ctx.fresh_id();
-                        let cont_lbl = ctx.fresh_id();
-                        let merge_lbl = ctx.fresh_id();
-
-                        emit_inst(ctx.sec_body, alloc, OP_BRANCH, &[hdr_lbl]);
-                        emit_inst(ctx.sec_body, alloc, OP_LABEL, &[hdr_lbl]);
-                        let cur_iv = ctx.load_val(iv_val, alloc);
-                        let end_ssa = ctx.load_val(end, alloc);
-                        let bool_ty = ctx.ty_bool(alloc);
-                        let cmp_op =
-                            if iv_scalar.is_signed_int() { OP_S_LESS_THAN } else { OP_U_LESS_THAN };
-                        let cmp = ctx.fresh_id();
-                        emit_inst(ctx.sec_body, alloc, cmp_op, &[bool_ty, cmp, cur_iv, end_ssa]);
-                        emit_inst(ctx.sec_body, alloc, OP_LOOP_MERGE, &[merge_lbl, cont_lbl, 0]);
-                        emit_inst(
-                            ctx.sec_body,
-                            alloc,
-                            OP_BRANCH_CONDITIONAL,
-                            &[cmp, body_lbl, merge_lbl],
-                        );
-                        emit_inst(ctx.sec_body, alloc, OP_LABEL, &[body_lbl]);
-                        ctx.emit_fuel_guard(merge_lbl, alloc);
-                        ctx.copy_vals(&bp[1..], outs, alloc);
-
-                        stack.push(
-                            alloc,
-                            SpvFrame {
-                                region: body_region,
-                                next_node: 0,
-                                finish: SpvFinish::ForBody {
-                                    hdr_lbl,
-                                    cont_lbl,
-                                    merge_lbl,
-                                    iv_val,
-                                    iv_scalar,
-                                    step_val: step,
-                                    node_outputs: out_range,
-                                },
-                            },
-                        );
-                    }
-
-                    NodeKind::While { init_vals, cond_region, body_region } => {
-                        if stack.len() >= MAX_REGION_DEPTH {
-                            return Err(LowerGpuError::NestingTooDeep { limit: MAX_REGION_DEPTH });
-                        }
-                        let inits = module.val_slice(init_vals);
-                        ctx.copy_vals(outs, inits, alloc);
-
-                        let hdr_lbl = ctx.fresh_id();
-                        let cond_lbl = ctx.fresh_id();
-                        let body_lbl = ctx.fresh_id();
-                        let cont_lbl = ctx.fresh_id();
-                        let merge_lbl = ctx.fresh_id();
-
-                        emit_inst(ctx.sec_body, alloc, OP_BRANCH, &[hdr_lbl]);
-                        emit_inst(ctx.sec_body, alloc, OP_LABEL, &[hdr_lbl]);
-                        emit_inst(ctx.sec_body, alloc, OP_LOOP_MERGE, &[merge_lbl, cont_lbl, 0]);
-                        emit_inst(ctx.sec_body, alloc, OP_BRANCH, &[cond_lbl]);
-                        emit_inst(ctx.sec_body, alloc, OP_LABEL, &[cond_lbl]);
-                        ctx.copy_vals(module.region_params(cond_region), outs, alloc);
-
-                        stack.push(
-                            alloc,
-                            SpvFrame {
-                                region: cond_region,
-                                next_node: 0,
-                                finish: SpvFinish::WhileCond {
-                                    body_region,
-                                    hdr_lbl,
-                                    body_lbl,
-                                    cont_lbl,
-                                    merge_lbl,
-                                    node_outputs: out_range,
-                                },
-                            },
-                        );
-                    }
-
-                    NodeKind::Tile { body_region, .. } => {
-                        if stack.len() >= MAX_REGION_DEPTH {
-                            return Err(LowerGpuError::NestingTooDeep { limit: MAX_REGION_DEPTH });
-                        }
-                        stack.push(
-                            alloc,
-                            SpvFrame {
-                                region: body_region,
-                                next_node: 0,
-                                finish: SpvFinish::TileBody,
-                            },
-                        );
-                    }
-
-                    NodeKind::FusedPipeline {
-                        source_buf,
-                        rhs_buf,
-                        len,
-                        elem,
-                        stages,
-                        sink,
-                        ..
-                    } => {
-                        ctx.emit_fused_pipeline(
-                            source_buf, rhs_buf, len, elem, stages, sink, outs, alloc,
-                        );
-                    }
-
-                    NodeKind::Source { .. }
-                    | NodeKind::Map { .. }
-                    | NodeKind::Filter { .. }
-                    | NodeKind::Zip { .. }
-                    | NodeKind::Reduce { .. }
-                    | NodeKind::Scan { .. } => {
-                        return Err(LowerGpuError::UnfusedStreamNode { node: nid });
-                    }
-
-                    _ => {
-                        ctx.emit_simple_node(kind, outs, alloc);
-                    }
                 }
-            } else {
-                let Some(frame) = stack.pop() else {
-                    break;
-                };
-                let results = module.region_results(frame.region);
-                match frame.finish {
-                    SpvFinish::FuncRoot => {
-                        emit_inst(ctx.sec_body, alloc, OP_RETURN, &[]);
-                        emit_inst(ctx.sec_body, alloc, OP_FUNCTION_END, &[]);
+
+                NodeKind::For { start, end, step, init_vals, body_region, .. } => {
+                    if stack.len() >= MAX_REGION_DEPTH {
+                        return Err(LowerGpuError::NestingTooDeep { limit: MAX_REGION_DEPTH });
                     }
-                    SpvFinish::IfThen { else_region, else_lbl, merge_lbl, inputs, node_outputs } => {
-                        ctx.copy_vals(module.val_slice(node_outputs), results, alloc);
-                        emit_inst(ctx.sec_body, alloc, OP_BRANCH, &[merge_lbl]);
-                        emit_inst(ctx.sec_body, alloc, OP_LABEL, &[else_lbl]);
+                    let inits = module.val_slice(init_vals);
+                    ctx.copy_vals(outs, inits, alloc)?;
+
+                    let bp = module.region_params(body_region);
+                    let iv_val = bp[0];
+                    let iv_scalar =
+                        module.val_ty(iv_val).and_then(AirGpuTy::scalar).unwrap_or(ScalarTy::U32);
+                    let start_ssa = ctx.load_val(start, alloc)?;
+                    ctx.store_val(iv_val, start_ssa, alloc);
+
+                    let hdr_lbl = ctx.fresh_id();
+                    let body_lbl = ctx.fresh_id();
+                    let cont_lbl = ctx.fresh_id();
+                    let merge_lbl = ctx.fresh_id();
+
+                    emit_inst(ctx.sec_body, alloc, OP_BRANCH, &[hdr_lbl]);
+                    emit_inst(ctx.sec_body, alloc, OP_LABEL, &[hdr_lbl]);
+                    let cur_iv = ctx.load_val(iv_val, alloc)?;
+                    let end_ssa = ctx.load_val(end, alloc)?;
+                    let bool_ty = ctx.ty_bool(alloc);
+                    let cmp_op =
+                        if iv_scalar.is_signed_int() { OP_S_LESS_THAN } else { OP_U_LESS_THAN };
+                    let cmp = ctx.fresh_id();
+                    emit_inst(ctx.sec_body, alloc, cmp_op, &[bool_ty, cmp, cur_iv, end_ssa]);
+                    emit_inst(ctx.sec_body, alloc, OP_LOOP_MERGE, &[merge_lbl, cont_lbl, 0]);
+                    emit_inst(
+                        ctx.sec_body,
+                        alloc,
+                        OP_BRANCH_CONDITIONAL,
+                        &[cmp, body_lbl, merge_lbl],
+                    );
+                    emit_inst(ctx.sec_body, alloc, OP_LABEL, &[body_lbl]);
+                    ctx.emit_fuel_guard(merge_lbl, alloc);
+                    ctx.copy_vals(&bp[1..], outs, alloc)?;
+
+                    stack.push(
+                        alloc,
+                        SpvFrame {
+                            region: body_region,
+                            next_node: 0,
+                            finish: SpvFinish::ForBody {
+                                hdr_lbl,
+                                cont_lbl,
+                                merge_lbl,
+                                iv_val,
+                                iv_scalar,
+                                step_val: step,
+                                node_outputs: out_range,
+                            },
+                        },
+                    );
+                }
+
+                NodeKind::While { init_vals, cond_region, body_region } => {
+                    if stack.len() >= MAX_REGION_DEPTH {
+                        return Err(LowerGpuError::NestingTooDeep { limit: MAX_REGION_DEPTH });
+                    }
+                    let inits = module.val_slice(init_vals);
+                    ctx.copy_vals(outs, inits, alloc)?;
+
+                    let hdr_lbl = ctx.fresh_id();
+                    let cond_lbl = ctx.fresh_id();
+                    let body_lbl = ctx.fresh_id();
+                    let cont_lbl = ctx.fresh_id();
+                    let merge_lbl = ctx.fresh_id();
+
+                    emit_inst(ctx.sec_body, alloc, OP_BRANCH, &[hdr_lbl]);
+                    emit_inst(ctx.sec_body, alloc, OP_LABEL, &[hdr_lbl]);
+                    emit_inst(ctx.sec_body, alloc, OP_LOOP_MERGE, &[merge_lbl, cont_lbl, 0]);
+                    emit_inst(ctx.sec_body, alloc, OP_BRANCH, &[cond_lbl]);
+                    emit_inst(ctx.sec_body, alloc, OP_LABEL, &[cond_lbl]);
+                    ctx.copy_vals(module.region_params(cond_region), outs, alloc)?;
+
+                    stack.push(
+                        alloc,
+                        SpvFrame {
+                            region: cond_region,
+                            next_node: 0,
+                            finish: SpvFinish::WhileCond {
+                                body_region,
+                                hdr_lbl,
+                                body_lbl,
+                                cont_lbl,
+                                merge_lbl,
+                                node_outputs: out_range,
+                            },
+                        },
+                    );
+                }
+
+                NodeKind::Tile { body_region, .. } => {
+                    if stack.len() >= MAX_REGION_DEPTH {
+                        return Err(LowerGpuError::NestingTooDeep { limit: MAX_REGION_DEPTH });
+                    }
+                    stack.push(
+                        alloc,
+                        SpvFrame { region: body_region, next_node: 0, finish: SpvFinish::TileBody },
+                    );
+                }
+
+                NodeKind::FusedPipeline {
+                    source_buf, rhs_buf, len, elem, stages, sink, ..
+                } => {
+                    ctx.emit_fused_pipeline(
+                        source_buf, rhs_buf, len, elem, stages, sink, outs, alloc,
+                    )?;
+                }
+
+                NodeKind::Source { .. }
+                | NodeKind::Map { .. }
+                | NodeKind::Filter { .. }
+                | NodeKind::Zip { .. }
+                | NodeKind::Reduce { .. }
+                | NodeKind::Scan { .. } => {
+                    return Err(LowerGpuError::UnfusedStreamNode { node: nid });
+                }
+
+                _ => {
+                    ctx.emit_simple_node(kind, outs, alloc)?;
+                }
+            }
+        } else {
+            let Some(frame) = stack.pop() else {
+                break;
+            };
+            let results = module.region_results(frame.region);
+            match frame.finish {
+                SpvFinish::FuncRoot => {
+                    emit_inst(ctx.sec_body, alloc, OP_RETURN, &[]);
+                    emit_inst(ctx.sec_body, alloc, OP_FUNCTION_END, &[]);
+                }
+                SpvFinish::IfThen { else_region, else_lbl, merge_lbl, inputs, node_outputs } => {
+                    ctx.copy_vals(module.val_slice(node_outputs), results, alloc)?;
+                    emit_inst(ctx.sec_body, alloc, OP_BRANCH, &[merge_lbl]);
+                    emit_inst(ctx.sec_body, alloc, OP_LABEL, &[else_lbl]);
+                    ctx.copy_vals(
+                        module.region_params(else_region),
+                        module.val_slice(inputs),
+                        alloc,
+                    )?;
+                    stack.push(
+                        alloc,
+                        SpvFrame {
+                            region: else_region,
+                            next_node: 0,
+                            finish: SpvFinish::IfElse { merge_lbl, node_outputs },
+                        },
+                    );
+                }
+                SpvFinish::IfElse { merge_lbl, node_outputs }
+                | SpvFinish::SwitchDefault { merge_lbl, node_outputs } => {
+                    ctx.copy_vals(module.val_slice(node_outputs), results, alloc)?;
+                    emit_inst(ctx.sec_body, alloc, OP_BRANCH, &[merge_lbl]);
+                    emit_inst(ctx.sec_body, alloc, OP_LABEL, &[merge_lbl]);
+                }
+                SpvFinish::SwitchArm {
+                    arms,
+                    next_arm,
+                    arm_lbls,
+                    default_region,
+                    default_lbl,
+                    merge_lbl,
+                    inputs,
+                    node_outputs,
+                } => {
+                    ctx.copy_vals(module.val_slice(node_outputs), results, alloc)?;
+                    emit_inst(ctx.sec_body, alloc, OP_BRANCH, &[merge_lbl]);
+                    let arm_slice = module.switch_arm_slice(arms);
+                    if let (Some(&arm), Some(&arm_lbl)) =
+                        (arm_slice.get(next_arm), arm_lbls.get(next_arm))
+                    {
+                        emit_inst(ctx.sec_body, alloc, OP_LABEL, &[arm_lbl]);
                         ctx.copy_vals(
-                            module.region_params(else_region),
+                            module.region_params(arm.region),
                             module.val_slice(inputs),
                             alloc,
-                        );
+                        )?;
                         stack.push(
                             alloc,
                             SpvFrame {
-                                region: else_region,
+                                region: arm.region,
                                 next_node: 0,
-                                finish: SpvFinish::IfElse { merge_lbl, node_outputs },
-                            },
-                        );
-                    }
-                    SpvFinish::IfElse { merge_lbl, node_outputs }
-                    | SpvFinish::SwitchDefault { merge_lbl, node_outputs } => {
-                        ctx.copy_vals(module.val_slice(node_outputs), results, alloc);
-                        emit_inst(ctx.sec_body, alloc, OP_BRANCH, &[merge_lbl]);
-                        emit_inst(ctx.sec_body, alloc, OP_LABEL, &[merge_lbl]);
-                    }
-                    SpvFinish::SwitchArm {
-                        arms,
-                        next_arm,
-                        arm_lbls,
-                        default_region,
-                        default_lbl,
-                        merge_lbl,
-                        inputs,
-                        node_outputs,
-                    } => {
-                        ctx.copy_vals(module.val_slice(node_outputs), results, alloc);
-                        emit_inst(ctx.sec_body, alloc, OP_BRANCH, &[merge_lbl]);
-                        let arm_slice = module.switch_arm_slice(arms);
-                        if let (Some(&arm), Some(&arm_lbl)) =
-                            (arm_slice.get(next_arm), arm_lbls.get(next_arm))
-                        {
-                            emit_inst(ctx.sec_body, alloc, OP_LABEL, &[arm_lbl]);
-                            ctx.copy_vals(
-                                module.region_params(arm.region),
-                                module.val_slice(inputs),
-                                alloc,
-                            );
-                            stack.push(
-                                alloc,
-                                SpvFrame {
-                                    region: arm.region,
-                                    next_node: 0,
-                                    finish: SpvFinish::SwitchArm {
-                                        arms,
-                                        next_arm: next_arm + 1,
-                                        arm_lbls,
-                                        default_region,
-                                        default_lbl,
-                                        merge_lbl,
-                                        inputs,
-                                        node_outputs,
-                                    },
-                                },
-                            );
-                        } else {
-                            emit_inst(ctx.sec_body, alloc, OP_LABEL, &[default_lbl]);
-                            ctx.copy_vals(
-                                module.region_params(default_region),
-                                module.val_slice(inputs),
-                                alloc,
-                            );
-                            stack.push(
-                                alloc,
-                                SpvFrame {
-                                    region: default_region,
-                                    next_node: 0,
-                                    finish: SpvFinish::SwitchDefault { merge_lbl, node_outputs },
-                                },
-                            );
-                        }
-                    }
-                    SpvFinish::ForBody {
-                        hdr_lbl,
-                        cont_lbl,
-                        merge_lbl,
-                        iv_val,
-                        iv_scalar,
-                        step_val,
-                        node_outputs,
-                    } => {
-                        ctx.copy_vals(module.val_slice(node_outputs), results, alloc);
-                        emit_inst(ctx.sec_body, alloc, OP_BRANCH, &[cont_lbl]);
-                        emit_inst(ctx.sec_body, alloc, OP_LABEL, &[cont_lbl]);
-                        let cur_iv = ctx.load_val(iv_val, alloc);
-                        let step_ssa = ctx.load_val(step_val, alloc);
-                        let iv_ty = ctx.ty_scalar(iv_scalar, alloc);
-                        let next_iv = ctx.fresh_id();
-                        emit_inst(ctx.sec_body, alloc, OP_I_ADD, &[iv_ty, next_iv, cur_iv, step_ssa]);
-                        ctx.store_val(iv_val, next_iv, alloc);
-                        emit_inst(ctx.sec_body, alloc, OP_BRANCH, &[hdr_lbl]);
-                        emit_inst(ctx.sec_body, alloc, OP_LABEL, &[merge_lbl]);
-                    }
-                    SpvFinish::WhileCond {
-                        body_region,
-                        hdr_lbl,
-                        body_lbl,
-                        cont_lbl,
-                        merge_lbl,
-                        node_outputs,
-                    } => {
-                        let cond_ssa = ctx.load_val(results[0], alloc);
-                        emit_inst(ctx.sec_body, alloc, OP_SELECTION_MERGE, &[body_lbl, 0]);
-                        emit_inst(
-                            ctx.sec_body,
-                            alloc,
-                            OP_BRANCH_CONDITIONAL,
-                            &[cond_ssa, body_lbl, merge_lbl],
-                        );
-                        emit_inst(ctx.sec_body, alloc, OP_LABEL, &[body_lbl]);
-                        ctx.emit_fuel_guard(merge_lbl, alloc);
-                        ctx.copy_vals(
-                            module.region_params(body_region),
-                            module.val_slice(node_outputs),
-                            alloc,
-                        );
-                        stack.push(
-                            alloc,
-                            SpvFrame {
-                                region: body_region,
-                                next_node: 0,
-                                finish: SpvFinish::WhileBody {
-                                    hdr_lbl,
-                                    cont_lbl,
+                                finish: SpvFinish::SwitchArm {
+                                    arms,
+                                    next_arm: next_arm + 1,
+                                    arm_lbls,
+                                    default_region,
+                                    default_lbl,
                                     merge_lbl,
+                                    inputs,
                                     node_outputs,
                                 },
                             },
                         );
+                    } else {
+                        emit_inst(ctx.sec_body, alloc, OP_LABEL, &[default_lbl]);
+                        ctx.copy_vals(
+                            module.region_params(default_region),
+                            module.val_slice(inputs),
+                            alloc,
+                        )?;
+                        stack.push(
+                            alloc,
+                            SpvFrame {
+                                region: default_region,
+                                next_node: 0,
+                                finish: SpvFinish::SwitchDefault { merge_lbl, node_outputs },
+                            },
+                        );
                     }
-                    SpvFinish::WhileBody { hdr_lbl, cont_lbl, merge_lbl, node_outputs } => {
-                        ctx.copy_vals(module.val_slice(node_outputs), results, alloc);
-                        emit_inst(ctx.sec_body, alloc, OP_BRANCH, &[cont_lbl]);
-                        emit_inst(ctx.sec_body, alloc, OP_LABEL, &[cont_lbl]);
-                        emit_inst(ctx.sec_body, alloc, OP_BRANCH, &[hdr_lbl]);
-                        emit_inst(ctx.sec_body, alloc, OP_LABEL, &[merge_lbl]);
-                    }
-                    SpvFinish::TileBody => {}
                 }
+                SpvFinish::ForBody {
+                    hdr_lbl,
+                    cont_lbl,
+                    merge_lbl,
+                    iv_val,
+                    iv_scalar,
+                    step_val,
+                    node_outputs,
+                } => {
+                    ctx.copy_vals(module.val_slice(node_outputs), results, alloc)?;
+                    emit_inst(ctx.sec_body, alloc, OP_BRANCH, &[cont_lbl]);
+                    emit_inst(ctx.sec_body, alloc, OP_LABEL, &[cont_lbl]);
+                    let cur_iv = ctx.load_val(iv_val, alloc)?;
+                    let step_ssa = ctx.load_val(step_val, alloc)?;
+                    let iv_ty = ctx.ty_scalar(iv_scalar, alloc)?;
+                    let next_iv = ctx.fresh_id();
+                    emit_inst(ctx.sec_body, alloc, OP_I_ADD, &[iv_ty, next_iv, cur_iv, step_ssa]);
+                    ctx.store_val(iv_val, next_iv, alloc);
+                    emit_inst(ctx.sec_body, alloc, OP_BRANCH, &[hdr_lbl]);
+                    emit_inst(ctx.sec_body, alloc, OP_LABEL, &[merge_lbl]);
+                }
+                SpvFinish::WhileCond {
+                    body_region,
+                    hdr_lbl,
+                    body_lbl,
+                    cont_lbl,
+                    merge_lbl,
+                    node_outputs,
+                } => {
+                    let cond_ssa = ctx.load_val(results[0], alloc)?;
+                    emit_inst(ctx.sec_body, alloc, OP_SELECTION_MERGE, &[body_lbl, 0]);
+                    emit_inst(
+                        ctx.sec_body,
+                        alloc,
+                        OP_BRANCH_CONDITIONAL,
+                        &[cond_ssa, body_lbl, merge_lbl],
+                    );
+                    emit_inst(ctx.sec_body, alloc, OP_LABEL, &[body_lbl]);
+                    ctx.emit_fuel_guard(merge_lbl, alloc);
+                    ctx.copy_vals(
+                        module.region_params(body_region),
+                        module.val_slice(node_outputs),
+                        alloc,
+                    )?;
+                    stack.push(
+                        alloc,
+                        SpvFrame {
+                            region: body_region,
+                            next_node: 0,
+                            finish: SpvFinish::WhileBody {
+                                hdr_lbl,
+                                cont_lbl,
+                                merge_lbl,
+                                node_outputs,
+                            },
+                        },
+                    );
+                }
+                SpvFinish::WhileBody { hdr_lbl, cont_lbl, merge_lbl, node_outputs } => {
+                    ctx.copy_vals(module.val_slice(node_outputs), results, alloc)?;
+                    emit_inst(ctx.sec_body, alloc, OP_BRANCH, &[cont_lbl]);
+                    emit_inst(ctx.sec_body, alloc, OP_LABEL, &[cont_lbl]);
+                    emit_inst(ctx.sec_body, alloc, OP_BRANCH, &[hdr_lbl]);
+                    emit_inst(ctx.sec_body, alloc, OP_LABEL, &[merge_lbl]);
+                }
+                SpvFinish::TileBody => {}
             }
         }
+    }
 
-        // Prepend OpFunction + entry OpLabel before `sec_func_vars` + `sec_body`.
-        let mut fn_hdr =
-            LinearGuard::new(UnmanagedVec::new(), |v: UnmanagedVec<'id, u32>| v.free(alloc));
-        emit_inst(&mut fn_hdr, alloc, OP_FUNCTION, &[void_ty, fn_id, 0, fn_ty]);
-        emit_inst(&mut fn_hdr, alloc, OP_LABEL, &[entry_lbl]);
+    // Prepend OpFunction + entry OpLabel before `sec_func_vars` + `sec_body`.
+    let mut fn_hdr =
+        LinearGuard::new(UnmanagedVec::new(), |v: UnmanagedVec<'id, u32>| v.free(alloc));
+    emit_inst(&mut fn_hdr, alloc, OP_FUNCTION, &[void_ty, fn_id, 0, fn_ty]);
+    emit_inst(&mut fn_hdr, alloc, OP_LABEL, &[entry_lbl]);
 
-        // Assemble final word stream in exact SPIR-V 1.6 section order.
-        let mut words =
-            LinearGuard::new(UnmanagedVec::new(), |v: UnmanagedVec<'id, u32>| v.free(alloc));
-        let bound = ctx.next_id;
-        words.push(alloc, SPIRV_MAGIC);
-        words.push(alloc, SPIRV_VERSION_1_6);
-        words.push(alloc, BLAZE_GENERATOR_ID);
-        words.push(alloc, bound);
-        words.push(alloc, 0);
+    // Assemble final word stream in exact SPIR-V 1.6 section order.
+    let mut words =
+        LinearGuard::new(UnmanagedVec::new(), |v: UnmanagedVec<'id, u32>| v.free(alloc));
+    let bound = ctx.next_id;
+    words.push(alloc, SPIRV_MAGIC);
+    words.push(alloc, SPIRV_VERSION_1_6);
+    words.push(alloc, BLAZE_GENERATOR_ID);
+    words.push(alloc, bound);
+    words.push(alloc, 0);
 
-        words.extend_from_slice(alloc, sec_caps.as_slice());
-        words.extend_from_slice(alloc, sec_ext_import.as_slice());
-        emit_inst(&mut words, alloc, OP_MEMORY_MODEL, &[0 /* Logical */, 1 /* GLSL450 */]);
-        words.extend_from_slice(alloc, sec_entry.as_slice());
-        words.extend_from_slice(alloc, sec_exec_mode.as_slice());
-        words.extend_from_slice(alloc, ctx.sec_decor.as_slice());
-        words.extend_from_slice(alloc, ctx.sec_types.as_slice());
-        words.extend_from_slice(alloc, fn_hdr.as_slice());
-        words.extend_from_slice(alloc, ctx.sec_func_vars.as_slice());
-        words.extend_from_slice(alloc, ctx.sec_body.as_slice());
+    words.extend_from_slice(alloc, sec_caps.as_slice());
+    words.extend_from_slice(alloc, sec_ext_import.as_slice());
+    emit_inst(&mut words, alloc, OP_MEMORY_MODEL, &[0 /* Logical */, 1 /* GLSL450 */]);
+    words.extend_from_slice(alloc, sec_entry.as_slice());
+    words.extend_from_slice(alloc, sec_exec_mode.as_slice());
+    words.extend_from_slice(alloc, ctx.sec_decor.as_slice());
+    words.extend_from_slice(alloc, ctx.sec_types.as_slice());
+    words.extend_from_slice(alloc, fn_hdr.as_slice());
+    words.extend_from_slice(alloc, ctx.sec_func_vars.as_slice());
+    words.extend_from_slice(alloc, ctx.sec_body.as_slice());
 
     Ok(SpirvModule { words: LinearGuard::dismiss(words) })
 }
 
-fn note_scalar_caps(ty: Option<HlirTy>, uses_i64: &mut bool, uses_f64: &mut bool) {
+fn note_scalar_caps(ty: Option<AirGpuTy>, uses_i64: &mut bool, uses_f64: &mut bool) {
     let check = |s: ScalarTy, i64_f: &mut bool, f64_f: &mut bool| match s {
         ScalarTy::I64 | ScalarTy::U64 => *i64_f = true,
         ScalarTy::F64 => *f64_f = true,
         _ => {}
     };
     match ty {
-        Some(HlirTy::Scalar(s) | HlirTy::Ptr { elem: s, .. } | HlirTy::Stream { elem: s, .. } | HlirTy::Tile { elem: s, .. }) => {
+        Some(
+            AirGpuTy::Scalar(s)
+            | AirGpuTy::Ptr { elem: s, .. }
+            | AirGpuTy::Stream { elem: s, .. }
+            | AirGpuTy::Tile { elem: s, .. },
+        ) => {
             check(s, uses_i64, uses_f64);
         }
-        Some(HlirTy::ZippedStream { lhs, rhs, .. }) => {
+        Some(AirGpuTy::ZippedStream { lhs, rhs, .. }) => {
             check(lhs, uses_i64, uses_f64);
             check(rhs, uses_i64, uses_f64);
         }
@@ -2152,6 +2348,10 @@ fn result_id_slot(opcode: u16) -> Option<usize> {
         | OP_U_MOD
         | OP_S_REM
         | OP_F_REM
+        | OP_LOGICAL_EQUAL
+        | OP_LOGICAL_NOT_EQUAL
+        | OP_LOGICAL_OR
+        | OP_LOGICAL_AND
         | OP_LOGICAL_NOT
         | OP_SELECT
         | OP_I_EQUAL
@@ -2166,6 +2366,7 @@ fn result_id_slot(opcode: u16) -> Option<usize> {
         | OP_S_LESS_THAN_EQUAL
         | OP_F_ORD_EQUAL
         | OP_F_ORD_NOT_EQUAL
+        | OP_F_UNORD_NOT_EQUAL
         | OP_F_ORD_LESS_THAN
         | OP_F_ORD_GREATER_THAN
         | OP_F_ORD_LESS_THAN_EQUAL
@@ -2402,7 +2603,10 @@ pub fn validate_spirv<'id, A: Allocator>(
                 }
             } else if in_function && opcode != OP_FUNCTION && opcode != OP_FUNCTION_PARAMETER {
                 if !in_block {
-                    return Err(SpirvValidationError::MissingBlockLabel { word_offset: at, opcode });
+                    return Err(SpirvValidationError::MissingBlockLabel {
+                        word_offset: at,
+                        opcode,
+                    });
                 }
                 if opcode == OP_VARIABLE {
                     if cur_block != 0 || seen_non_var_in_entry {
@@ -2653,16 +2857,45 @@ pub fn validate_spirv<'id, A: Allocator>(
                                 fn_uses.push(alloc, (at, opcode, inst[3], cur_block, inst_ord));
                             }
                         }
-                        OP_I_ADD | OP_F_ADD | OP_I_SUB | OP_F_SUB | OP_I_MUL | OP_F_MUL
-                        | OP_U_DIV | OP_S_DIV | OP_F_DIV | OP_U_MOD | OP_S_REM | OP_F_REM
-                        | OP_BITWISE_AND | OP_BITWISE_OR | OP_BITWISE_XOR
-                        | OP_SHIFT_LEFT_LOGICAL | OP_SHIFT_RIGHT_LOGICAL
-                        | OP_SHIFT_RIGHT_ARITHMETIC | OP_I_EQUAL | OP_I_NOT_EQUAL
-                        | OP_S_LESS_THAN | OP_S_LESS_THAN_EQUAL | OP_S_GREATER_THAN
-                        | OP_S_GREATER_THAN_EQUAL | OP_U_LESS_THAN | OP_U_LESS_THAN_EQUAL
-                        | OP_U_GREATER_THAN | OP_U_GREATER_THAN_EQUAL | OP_F_ORD_EQUAL
-                        | OP_F_ORD_NOT_EQUAL | OP_F_ORD_LESS_THAN | OP_F_ORD_LESS_THAN_EQUAL
-                        | OP_F_ORD_GREATER_THAN | OP_F_ORD_GREATER_THAN_EQUAL => {
+                        OP_I_ADD
+                        | OP_F_ADD
+                        | OP_I_SUB
+                        | OP_F_SUB
+                        | OP_I_MUL
+                        | OP_F_MUL
+                        | OP_U_DIV
+                        | OP_S_DIV
+                        | OP_F_DIV
+                        | OP_U_MOD
+                        | OP_S_REM
+                        | OP_F_REM
+                        | OP_LOGICAL_EQUAL
+                        | OP_LOGICAL_NOT_EQUAL
+                        | OP_LOGICAL_OR
+                        | OP_LOGICAL_AND
+                        | OP_BITWISE_AND
+                        | OP_BITWISE_OR
+                        | OP_BITWISE_XOR
+                        | OP_SHIFT_LEFT_LOGICAL
+                        | OP_SHIFT_RIGHT_LOGICAL
+                        | OP_SHIFT_RIGHT_ARITHMETIC
+                        | OP_I_EQUAL
+                        | OP_I_NOT_EQUAL
+                        | OP_S_LESS_THAN
+                        | OP_S_LESS_THAN_EQUAL
+                        | OP_S_GREATER_THAN
+                        | OP_S_GREATER_THAN_EQUAL
+                        | OP_U_LESS_THAN
+                        | OP_U_LESS_THAN_EQUAL
+                        | OP_U_GREATER_THAN
+                        | OP_U_GREATER_THAN_EQUAL
+                        | OP_F_ORD_EQUAL
+                        | OP_F_ORD_NOT_EQUAL
+                        | OP_F_UNORD_NOT_EQUAL
+                        | OP_F_ORD_LESS_THAN
+                        | OP_F_ORD_LESS_THAN_EQUAL
+                        | OP_F_ORD_GREATER_THAN
+                        | OP_F_ORD_GREATER_THAN_EQUAL => {
                             if wc >= 5 {
                                 fn_uses.push(alloc, (at, opcode, inst[3], cur_block, inst_ord));
                                 fn_uses.push(alloc, (at, opcode, inst[4], cur_block, inst_ord));

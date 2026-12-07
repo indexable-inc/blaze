@@ -16,7 +16,6 @@ blaze-cad	1
 blaze-cad-field	1
 blaze-cert	58
 blaze-check	1
-blaze-cir	2
 blaze-cli	14
 blaze-cli-spec	1
 blaze-code-db	12

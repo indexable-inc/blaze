@@ -1,23 +1,22 @@
 //! Zero-allocation `#![no_std]` GPU backend emitters for [`ComputeGraph`]:
-//! - **MSL 2.4** ([`emit_cir_msl`]): Aaltonen-style single `const device <Name>Root* root [[buffer(0)]]`
+//! - **MSL 2.4** ([`emit_compute_msl`]): Aaltonen-style single `const device <Name>Root* root [[buffer(0)]]`
 //!   argument struct, synthesized tile/XOR-swizzle constants, and `threadgroup float` shared-memory
 //!   staging for fused FlashAttention, fused Map-Reduce, and tiled MatMul.
-//! - **MSL 4.1 Neural Accelerators** ([`emit_cir_msl_for_target`]): Apple Silicon Metal 4.1
+//! - **MSL 4.1 Neural Accelerators** ([`emit_compute_msl_for_target`]): Apple Silicon Metal 4.1
 //!   `<metal_tensor>` + `mpp::tensor_ops::matmul2d` with L2-cache 2D group swizzling and
 //!   in-register `cooperative_tensor` FlashAttention-3.
-//! - **WGSL** ([`emit_cir_wgsl`]): `@group(0) @binding(0)` uniform/storage bindings, workgroup
+//! - **WGSL** ([`emit_compute_wgsl`]): `@group(0) @binding(0)` uniform/storage bindings, workgroup
 //!   XOR-swizzled shared memory, and `@compute` entry points.
 
 use core::fmt::{self, Write};
 
-type EmitResult = fmt::Result;
-
+use blaze_air::gpu::{
+    BoundaryMode, ComputeGraph, ComputeNode, ComputeNodeId, ComputeOp, ElemOp, IndexSpace,
+    LoopletId, LoopletKind, LoopletProgram, MonoidOp, NumericPolicy, ScalarTy,
+};
 use blaze_hw_probe::SynthesizedSchedule;
 
-use crate::ir::{
-    BoundaryMode, ComputeGraph, ComputeNode, ComputeOp, ElemOp, IndexSpace, LoopletId, LoopletKind,
-    LoopletProgram, MonoidOp, NodeId, NumericPolicy, ScalarTy,
-};
+type EmitResult = fmt::Result;
 
 /// Zero-alloc PascalCase adapter turning snake_case kernel names (`flash_attn`) into struct
 /// prefixes (`FlashAttn`).
@@ -91,10 +90,7 @@ struct GpuTileConfig {
 }
 
 impl GpuTileConfig {
-    fn from_graph_and_schedule(
-        op: ComputeOp,
-        schedule: Option<&SynthesizedSchedule>,
-    ) -> Self {
+    fn from_graph_and_schedule(op: ComputeOp, schedule: Option<&SynthesizedSchedule>) -> Self {
         if let Some(s) = schedule {
             return Self {
                 tile_m: s.tile_m.max(1),
@@ -109,12 +105,8 @@ impl GpuTileConfig {
             ComputeOp::FusedFlashAttention { seq_len, tile_k, .. } => {
                 (seq_len.clamp(1, 16), seq_len.clamp(1, 16), tile_k.max(1))
             }
-            ComputeOp::MatMul { m, n, k, .. } => {
-                (m.clamp(1, 16), n.clamp(1, 16), k.clamp(1, 16))
-            }
-            ComputeOp::Fft2d { width, height, .. } => {
-                (height.clamp(1, 32), width.clamp(1, 32), 1)
-            }
+            ComputeOp::MatMul { m, n, k, .. } => (m.clamp(1, 16), n.clamp(1, 16), k.clamp(1, 16)),
+            ComputeOp::Fft2d { width, height, .. } => (height.clamp(1, 32), width.clamp(1, 32), 1),
             ComputeOp::Stencil2d { width, height, radius, .. }
             | ComputeOp::FusedMapStencil { width, height, radius, .. } => {
                 (height.clamp(1, 16), width.clamp(1, 16), u32::from(radius) * 2 + 1)
@@ -137,10 +129,11 @@ impl GpuTileConfig {
     }
 }
 
-fn count_live_inputs(graph: &ComputeGraph<'_>) -> usize {
+/// Number of input pointer slots, including holes in the slot numbering.
+pub(crate) fn count_live_inputs(graph: &ComputeGraph<'_>) -> usize {
     let mut max_slot_plus_one = 0usize;
     for (idx, node) in graph.nodes().iter().enumerate() {
-        if graph.is_dead(NodeId(idx as u32)) {
+        if graph.is_dead(ComputeNodeId(idx as u32)) {
             continue;
         }
         if let ComputeOp::Input { slot, .. } = node.op {
@@ -150,21 +143,39 @@ fn count_live_inputs(graph: &ComputeGraph<'_>) -> usize {
     max_slot_plus_one
 }
 
-fn input_slot_of(graph: &ComputeGraph<'_>, id: NodeId) -> usize {
-    if let Some(node) = graph.node(id)
-        && let ComputeOp::Input { slot, .. } = node.op
-    {
-        return usize::from(slot);
-    }
-    0
+pub(crate) fn input_slot_of(
+    graph: &ComputeGraph<'_>,
+    id: ComputeNodeId,
+) -> Result<usize, fmt::Error> {
+    let ComputeOp::Input { slot, .. } = graph.node(id).ok_or(fmt::Error)?.op else {
+        return Err(fmt::Error);
+    };
+    Ok(usize::from(slot))
 }
 
-fn primary_output_node<'a>(graph: &'a ComputeGraph<'_>) -> Option<&'a ComputeNode> {
-    let out_id = *graph.outputs().first()?;
+pub(crate) fn primary_output_node<'a>(graph: &'a ComputeGraph<'_>) -> Option<&'a ComputeNode> {
+    let &[out_id] = graph.outputs() else {
+        return None;
+    };
     graph.node(out_id)
 }
 
-fn policy_comment(policy: NumericPolicy) -> &'static str {
+/// Direct emitters launch one kernel over a single output with runtime input operands.
+/// A graph with intermediate operands needs the structured lowering path.
+pub(crate) fn verify_direct_output<'g>(
+    graph: &'g ComputeGraph<'_>,
+) -> Result<&'g ComputeNode, fmt::Error> {
+    graph.verify().map_err(|_| fmt::Error)?;
+    let output = primary_output_node(graph).ok_or(fmt::Error)?;
+    let mut supported = true;
+    output.op.for_each_input(|id| supported &= input_slot_of(graph, id).is_ok());
+    if !supported {
+        return Err(fmt::Error);
+    }
+    Ok(output)
+}
+
+pub(crate) fn policy_comment(policy: NumericPolicy) -> &'static str {
     if policy.allows_online_fusion() {
         "reassociate+online_fusion"
     } else if policy.deterministic {
@@ -178,7 +189,7 @@ fn policy_comment(policy: NumericPolicy) -> &'static str {
 // MSL 2.4 & Metal 4.1 Neural Accelerator Emitters (Aaltonen Single-Root-Pointer)
 // ============================================================================
 
-/// Target Metal Shading Language architecture for [`emit_cir_msl_for_target`].
+/// Target Metal Shading Language architecture for [`emit_compute_msl_for_target`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MslTarget {
     /// Portable Apple Silicon MSL 2.4 (`simdgroup_float8x8` + `simd_sum`).
@@ -192,7 +203,7 @@ pub enum MslTarget {
 /// Element precision / accumulation mode for Metal 4.1 Neural Accelerator emission.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Msl41ElemMode {
-    /// Honor the CIR graph's `ScalarTy` (`F16 -> half`, `Bf16 -> bfloat`, `Fp8 -> metal_fp8_e4m3_format`, `F32 -> float`).
+    /// Honor the graph's `ScalarTy` (`F16 -> half`, `Bf16 -> bfloat`, `Fp8 -> metal_fp8_e4m3_format`, `F32 -> float`).
     FromGraph,
     /// Strict IEEE `float * float -> float` (`64x64, 4sg, sw=8`, ~15.6 TFLOPS on M5 Max).
     Fp32Strict,
@@ -220,8 +231,8 @@ enum ResolvedMsl41Mode {
 
 impl ResolvedMsl41Mode {
     #[inline]
-    const fn resolve(mode: Msl41ElemMode, ty: ScalarTy, policy: NumericPolicy) -> Self {
-        match mode {
+    const fn resolve(mode: Msl41ElemMode, ty: ScalarTy, policy: NumericPolicy) -> Option<Self> {
+        Some(match mode {
             Msl41ElemMode::FromGraph => match ty {
                 ScalarTy::F16 => Self::Fp16,
                 ScalarTy::Bf16 => Self::Bf16ToFp32,
@@ -233,8 +244,11 @@ impl ResolvedMsl41Mode {
                         Self::Fp32Strict
                     }
                 }
-                ScalarTy::I32 => Self::Int8ToInt32,
+                ScalarTy::I8 | ScalarTy::I32 => Self::Int8ToInt32,
                 ScalarTy::F64 | ScalarTy::U32 | ScalarTy::Bool => Self::Fp32Strict,
+                ScalarTy::I16 | ScalarTy::I64 | ScalarTy::U8 | ScalarTy::U16 | ScalarTy::U64 => {
+                    return None;
+                }
             },
             Msl41ElemMode::Fp32Strict => Self::Fp32Strict,
             Msl41ElemMode::Fp32Relaxed => Self::Fp32Relaxed,
@@ -242,7 +256,7 @@ impl ResolvedMsl41Mode {
             Msl41ElemMode::Bf16ToFp32 => Self::Bf16ToFp32,
             Msl41ElemMode::Fp8E4M3 => Self::Fp8E4M3,
             Msl41ElemMode::Int8ToInt32 => Self::Int8ToInt32,
-        }
+        })
     }
 
     /// Element or numeric-format type passed to `tensor<device T, ...>` for inputs.
@@ -380,7 +394,7 @@ const fn zero_sram_fa3_plan(
 }
 
 /// Returns `(threadgroups, threads_per_threadgroup)` matching the exact Metal kernel emitted by
-/// [`emit_cir_msl`] for `graph` and `schedule`.
+/// [`emit_compute_msl`] for `graph` and `schedule`.
 pub fn msl_dispatch_grid(
     graph: &ComputeGraph<'_>,
     schedule: Option<&SynthesizedSchedule>,
@@ -395,7 +409,7 @@ pub fn msl_dispatch_grid(
 }
 
 /// Returns `(threadgroups, threads_per_threadgroup)` matching the exact Metal kernel emitted by
-/// [`emit_cir_msl_for_target`] for `graph`, `schedule`, `target`, `mode`, and multi-head `batch`.
+/// [`emit_compute_msl_for_target`] for `graph`, `schedule`, `target`, `mode`, and multi-head `batch`.
 pub fn msl_dispatch_grid_for_target(
     graph: &ComputeGraph<'_>,
     schedule: Option<&SynthesizedSchedule>,
@@ -408,7 +422,9 @@ pub fn msl_dispatch_grid_for_target(
     };
 
     if target == MslTarget::Msl41NeuralAccelerator {
-        let resolved = ResolvedMsl41Mode::resolve(mode, out_node.ty, out_node.policy);
+        let Some(resolved) = ResolvedMsl41Mode::resolve(mode, out_node.ty, out_node.policy) else {
+            return ([0, 0, 0], [1, 1, 1]);
+        };
         match out_node.op {
             ComputeOp::MatMul { m, n, k, .. } if use_msl41_matmul(m, n, k) => {
                 let (bm, bn, nsg, _swizzle_m, _relaxed) = resolved.matmul_tile(m, n);
@@ -457,8 +473,9 @@ pub fn msl_dispatch_grid_for_target(
             let rows = if axis == 1 && in_shape.rank >= 2 { in_shape.dims[0] as usize } else { 1 };
             ([rows.div_ceil(64), 1, 1], [64, 1, 1])
         }
-        ComputeOp::Softmax { rows, .. } => {
-            ([(rows as usize).div_ceil(64), 1, 1], [64, 1, 1])
+        ComputeOp::Softmax { axis, rows, cols, .. } => {
+            let slices = if out_node.shape.rank == 2 && axis == 0 { cols } else { rows };
+            ([(slices as usize).div_ceil(64), 1, 1], [64, 1, 1])
         }
         ComputeOp::Map { .. } | ComputeOp::Input { .. } | ComputeOp::Worklist { .. } => {
             let elems = usize::try_from(out_node.shape.elem_count()).unwrap_or(usize::MAX);
@@ -487,13 +504,13 @@ pub fn msl_dispatch_grid_for_target(
 /// generates hardware-accelerated Apple Silicon kernels (`simdgroup_float8x8` MMA for aligned
 /// [`ComputeOp::MatMul`], register-resident Q + `simd_sum` cooperative [`ComputeOp::FusedFlashAttention`],
 /// and fused [`ComputeOp::FusedMapReduce`]).
-pub fn emit_cir_msl<W: Write>(
+pub fn emit_compute_msl<W: Write>(
     graph: &ComputeGraph<'_>,
     schedule: Option<&SynthesizedSchedule>,
     name: &str,
     out: &mut W,
 ) -> fmt::Result {
-    emit_cir_msl_for_target(
+    emit_compute_msl_for_target(
         graph,
         schedule,
         name,
@@ -506,7 +523,7 @@ pub fn emit_cir_msl<W: Write>(
 /// Emits a zero-alloc Metal Shading Language compute shader for `graph` targeting either
 /// portable MSL 2.4 ([`MslTarget::Msl24Simdgroup`]) or Apple Silicon Metal 4.1 Neural Accelerators
 /// ([`MslTarget::Msl41NeuralAccelerator`]).
-pub fn emit_cir_msl_for_target<W: Write>(
+pub fn emit_compute_msl_for_target<W: Write>(
     graph: &ComputeGraph<'_>,
     schedule: Option<&SynthesizedSchedule>,
     name: &str,
@@ -514,21 +531,19 @@ pub fn emit_cir_msl_for_target<W: Write>(
     mode: Msl41ElemMode,
     out: &mut W,
 ) -> fmt::Result {
-    if target == MslTarget::Msl41NeuralAccelerator
-        && let Some(out_node) = primary_output_node(graph)
-    {
-        let resolved = ResolvedMsl41Mode::resolve(mode, out_node.ty, out_node.policy);
+    let out_node = verify_direct_output(graph)?;
+    if target == MslTarget::Msl41NeuralAccelerator {
+        let resolved =
+            ResolvedMsl41Mode::resolve(mode, out_node.ty, out_node.policy).ok_or(fmt::Error)?;
         match out_node.op {
-            ComputeOp::MatMul { lhs, rhs, m, n, k, transpose_rhs }
-                if use_msl41_matmul(m, n, k) =>
-            {
-                return emit_cir_msl41_matmul(
+            ComputeOp::MatMul { lhs, rhs, m, n, k, transpose_rhs } if use_msl41_matmul(m, n, k) => {
+                return emit_compute_msl41_matmul(
                     graph,
                     out_node,
                     name,
                     resolved,
-                    input_slot_of(graph, lhs),
-                    input_slot_of(graph, rhs),
+                    input_slot_of(graph, lhs)?,
+                    input_slot_of(graph, rhs)?,
                     m,
                     n,
                     k,
@@ -546,14 +561,14 @@ pub fn emit_cir_msl_for_target<W: Write>(
                 scale_bits,
                 ..
             } if use_msl41_flash_attention(seq_len, head_dim) => {
-                return emit_cir_msl41_flash_attention(
+                return emit_compute_msl41_flash_attention(
                     graph,
                     out_node,
                     name,
                     resolved,
-                    input_slot_of(graph, q),
-                    input_slot_of(graph, k),
-                    input_slot_of(graph, v),
+                    input_slot_of(graph, q)?,
+                    input_slot_of(graph, k)?,
+                    input_slot_of(graph, v)?,
                     seq_len,
                     head_dim,
                     causal,
@@ -565,10 +580,10 @@ pub fn emit_cir_msl_for_target<W: Write>(
         }
     }
 
-    emit_cir_msl24(graph, schedule, name, out)
+    emit_compute_msl24(graph, out_node, schedule, name, out)
 }
 
-fn emit_cir_msl41_matmul<W: Write>(
+fn emit_compute_msl41_matmul<W: Write>(
     graph: &ComputeGraph<'_>,
     out_node: &ComputeNode,
     name: &str,
@@ -590,7 +605,7 @@ fn emit_cir_msl41_matmul<W: Write>(
 
     writeln!(
         out,
-        "// Generated by blaze-cir (MSL 4.1 Neural Accelerator MatMul, policy: {}, mode: {})",
+        "// Generated by blaze-gpu-emit (MSL 4.1 Neural Accelerator MatMul, policy: {}, mode: {})",
         policy_comment(out_node.policy),
         mode.mode_label()
     )?;
@@ -676,8 +691,7 @@ fn emit_cir_msl41_matmul<W: Write>(
     writeln!(out, "}}")
 }
 
-#[allow(clippy::too_many_arguments)]
-fn emit_cir_msl41_zero_sram_flash_attention<W: Write>(
+fn emit_compute_msl41_zero_sram_flash_attention<W: Write>(
     graph: &ComputeGraph<'_>,
     out_node: &ComputeNode,
     name: &str,
@@ -702,9 +716,15 @@ fn emit_cir_msl41_zero_sram_flash_attention<W: Write>(
 
     writeln!(
         out,
-        "// Generated by blaze-cir (MSL 4.1 Zero-SRAM Hardware FlashAttention-3, policy: {}, mode: {})",
+        "// Generated by blaze-gpu-emit (MSL 4.1 Zero-SRAM Hardware FlashAttention-3, policy: {}, mode: {})",
         policy_comment(out_node.policy),
-        if use_fp16 { "fp16" } else if relaxed { "fp32_relaxed" } else { "fp32_strict" }
+        if use_fp16 {
+            "fp16"
+        } else if relaxed {
+            "fp32_relaxed"
+        } else {
+            "fp32_strict"
+        }
     )?;
     writeln!(out, "#include <metal_stdlib>")?;
     writeln!(out, "#include <metal_tensor>")?;
@@ -787,25 +807,58 @@ fn emit_cir_msl41_zero_sram_flash_attention<W: Write>(
     writeln!(out, "    using MKType = decltype(tK.slice<HD, BK>(0, 0));")?;
     writeln!(out, "    using MVType = decltype(tV.slice<HD, BK>(0, 0));")?;
     if plan.preload_q {
-        writeln!(out, "    auto qT = op_qk.get_left_input_cooperative_tensor<ElemTy, ElemTy, ElemTy>();")?;
+        writeln!(
+            out,
+            "    auto qT = op_qk.get_left_input_cooperative_tensor<ElemTy, ElemTy, ElemTy>();"
+        )?;
         writeln!(out, "    qT.load(mQ_dev);")?;
         writeln!(out, "    #pragma clang loop unroll(full)")?;
-        writeln!(out, "    for (auto it = qT.begin(); it != qT.end(); ++it) {{ *it *= s_scale; }}")?;
-        writeln!(out, "    using MQType = decltype(op_qk)::cooperative_tensor_left_input_t<ElemTy, ElemTy, ElemTy>;")?;
+        writeln!(
+            out,
+            "    for (auto it = qT.begin(); it != qT.end(); ++it) {{ *it *= s_scale; }}"
+        )?;
+        writeln!(
+            out,
+            "    using MQType = decltype(op_qk)::cooperative_tensor_left_input_t<ElemTy, ElemTy, ElemTy>;"
+        )?;
     } else {
         writeln!(out, "    using MQType = decltype(mQ_dev);")?;
     }
     let mq_expr = if plan.preload_q { "qT" } else { "mQ_dev" };
     writeln!(out)?;
-    writeln!(out, "    auto sT = op_qk.get_destination_cooperative_tensor<MQType, MKType, ElemTy>();")?;
-    writeln!(out, "    using PTType = decltype(op_pv)::cooperative_tensor_left_input_t<ElemTy, ElemTy, ElemTy>;")?;
-    writeln!(out, "    auto oT = op_pv.get_destination_cooperative_tensor<PTType, MVType, ElemTy>();")?;
+    writeln!(
+        out,
+        "    auto sT = op_qk.get_destination_cooperative_tensor<MQType, MKType, ElemTy>();"
+    )?;
+    writeln!(
+        out,
+        "    using PTType = decltype(op_pv)::cooperative_tensor_left_input_t<ElemTy, ElemTy, ElemTy>;"
+    )?;
+    writeln!(
+        out,
+        "    auto oT = op_pv.get_destination_cooperative_tensor<PTType, MVType, ElemTy>();"
+    )?;
     writeln!(out)?;
-    writeln!(out, "    auto rowMaxT = op_qk.get_row_reduction_destination_cooperative_tensor<MQType, MKType, ElemTy>();")?;
-    writeln!(out, "    auto rowSumT = op_qk.get_row_reduction_destination_cooperative_tensor<MQType, MKType, ElemTy>();")?;
-    writeln!(out, "    auto runMaxT = op_qk.get_row_reduction_destination_cooperative_tensor<MQType, MKType, ElemTy>();")?;
-    writeln!(out, "    auto runSumT = op_qk.get_row_reduction_destination_cooperative_tensor<MQType, MKType, ElemTy>();")?;
-    writeln!(out, "    auto rescaleT = op_qk.get_row_reduction_destination_cooperative_tensor<MQType, MKType, ElemTy>();")?;
+    writeln!(
+        out,
+        "    auto rowMaxT = op_qk.get_row_reduction_destination_cooperative_tensor<MQType, MKType, ElemTy>();"
+    )?;
+    writeln!(
+        out,
+        "    auto rowSumT = op_qk.get_row_reduction_destination_cooperative_tensor<MQType, MKType, ElemTy>();"
+    )?;
+    writeln!(
+        out,
+        "    auto runMaxT = op_qk.get_row_reduction_destination_cooperative_tensor<MQType, MKType, ElemTy>();"
+    )?;
+    writeln!(
+        out,
+        "    auto runSumT = op_qk.get_row_reduction_destination_cooperative_tensor<MQType, MKType, ElemTy>();"
+    )?;
+    writeln!(
+        out,
+        "    auto rescaleT = op_qk.get_row_reduction_destination_cooperative_tensor<MQType, MKType, ElemTy>();"
+    )?;
     writeln!(out)?;
 
     let exp2_fn = if use_fp16 { "metal::exp2" } else { "fast::exp2" };
@@ -820,16 +873,28 @@ fn emit_cir_msl41_zero_sram_flash_attention<W: Write>(
         writeln!(out, "        op_qk.run({mq_expr}, mK0, sT);")?;
         if !plan.preload_q {
             writeln!(out, "        #pragma clang loop unroll(full)")?;
-            writeln!(out, "        for (auto it = sT.begin(); it != sT.end(); ++it) {{ *it *= s_scale; }}")?;
+            writeln!(
+                out,
+                "        for (auto it = sT.begin(); it != sT.end(); ++it) {{ *it *= s_scale; }}"
+            )?;
         }
-        writeln!(out, "        reduce_rows(sT, runMaxT, reduction_operation::max, reduction_operation_identity<ElemTy>::max_identity);")?;
+        writeln!(
+            out,
+            "        reduce_rows(sT, runMaxT, reduction_operation::max, reduction_operation_identity<ElemTy>::max_identity);"
+        )?;
         writeln!(out, "        #pragma clang loop unroll(full)")?;
         writeln!(out, "        for (auto s_it = sT.begin(); s_it != sT.end(); ++s_it) {{")?;
         writeln!(out, "            auto m_it = runMaxT.map_iterator(s_it);")?;
         writeln!(out, "            *s_it = {exp2_fn}(*s_it - *m_it);")?;
         writeln!(out, "        }}")?;
-        writeln!(out, "        reduce_rows(sT, runSumT, reduction_operation::sum, reduction_operation_identity<ElemTy>::sum_identity);")?;
-        writeln!(out, "        auto pT0 = op_pv0.get_left_input_cooperative_tensor<ElemTy, ElemTy, ElemTy>(sT);")?;
+        writeln!(
+            out,
+            "        reduce_rows(sT, runSumT, reduction_operation::sum, reduction_operation_identity<ElemTy>::sum_identity);"
+        )?;
+        writeln!(
+            out,
+            "        auto pT0 = op_pv0.get_left_input_cooperative_tensor<ElemTy, ElemTy, ElemTy>(sT);"
+        )?;
         writeln!(out, "        op_pv0.run(pT0, mV0, oT);")?;
         writeln!(out, "    }}")?;
         writeln!(out)?;
@@ -839,12 +904,21 @@ fn emit_cir_msl41_zero_sram_flash_attention<W: Write>(
         writeln!(out, "        op_qk.run({mq_expr}, mK_cur, sT);")?;
         if !plan.preload_q {
             writeln!(out, "        #pragma clang loop unroll(full)")?;
-            writeln!(out, "        for (auto it = sT.begin(); it != sT.end(); ++it) {{ *it *= s_scale; }}")?;
+            writeln!(
+                out,
+                "        for (auto it = sT.begin(); it != sT.end(); ++it) {{ *it *= s_scale; }}"
+            )?;
         }
-        writeln!(out, "        reduce_rows(sT, rowMaxT, reduction_operation::max, reduction_operation_identity<ElemTy>::max_identity);")?;
+        writeln!(
+            out,
+            "        reduce_rows(sT, rowMaxT, reduction_operation::max, reduction_operation_identity<ElemTy>::max_identity);"
+        )?;
         writeln!(out, "        bool any_changed = false;")?;
         writeln!(out, "        #pragma clang loop unroll(full)")?;
-        writeln!(out, "        for (uint16_t i = 0u; i < uint16_t(runMaxT.get_capacity()); ++i) {{")?;
+        writeln!(
+            out,
+            "        for (uint16_t i = 0u; i < uint16_t(runMaxT.get_capacity()); ++i) {{"
+        )?;
         writeln!(out, "            if (runMaxT.is_valid_element(i)) {{")?;
         writeln!(out, "                float mo = float(runMaxT[i]);")?;
         writeln!(out, "                float tm = float(rowMaxT[i]);")?;
@@ -863,12 +937,21 @@ fn emit_cir_msl41_zero_sram_flash_attention<W: Write>(
         writeln!(out, "            auto m_it = runMaxT.map_iterator(s_it);")?;
         writeln!(out, "            *s_it = {exp2_fn}(*s_it - *m_it);")?;
         writeln!(out, "        }}")?;
-        writeln!(out, "        reduce_rows(sT, rowSumT, reduction_operation::sum, reduction_operation_identity<ElemTy>::sum_identity);")?;
+        writeln!(
+            out,
+            "        reduce_rows(sT, rowSumT, reduction_operation::sum, reduction_operation_identity<ElemTy>::sum_identity);"
+        )?;
         writeln!(out, "        if (simd_any(any_changed)) {{")?;
         writeln!(out, "            #pragma clang loop unroll(full)")?;
-        writeln!(out, "            for (uint16_t i = 0u; i < uint16_t(runSumT.get_capacity()); ++i) {{")?;
+        writeln!(
+            out,
+            "            for (uint16_t i = 0u; i < uint16_t(runSumT.get_capacity()); ++i) {{"
+        )?;
         writeln!(out, "                if (runSumT.is_valid_element(i)) {{")?;
-        writeln!(out, "                    runSumT[i] = ElemTy(float(runSumT[i]) * float(rescaleT[i]) + float(rowSumT[i]));")?;
+        writeln!(
+            out,
+            "                    runSumT[i] = ElemTy(float(runSumT[i]) * float(rescaleT[i]) + float(rowSumT[i]));"
+        )?;
         writeln!(out, "                }}")?;
         writeln!(out, "            }}")?;
         writeln!(out, "            #pragma clang loop unroll(full)")?;
@@ -878,24 +961,39 @@ fn emit_cir_msl41_zero_sram_flash_attention<W: Write>(
         writeln!(out, "            }}")?;
         writeln!(out, "        }} else {{")?;
         writeln!(out, "            #pragma clang loop unroll(full)")?;
-        writeln!(out, "            for (uint16_t i = 0u; i < uint16_t(runSumT.get_capacity()); ++i) {{")?;
+        writeln!(
+            out,
+            "            for (uint16_t i = 0u; i < uint16_t(runSumT.get_capacity()); ++i) {{"
+        )?;
         writeln!(out, "                if (runSumT.is_valid_element(i)) {{")?;
-        writeln!(out, "                    runSumT[i] = ElemTy(float(runSumT[i]) + float(rowSumT[i]));")?;
+        writeln!(
+            out,
+            "                    runSumT[i] = ElemTy(float(runSumT[i]) + float(rowSumT[i]));"
+        )?;
         writeln!(out, "                }}")?;
         writeln!(out, "            }}")?;
         writeln!(out, "        }}")?;
-        writeln!(out, "        auto pT_cur = op_pv.get_left_input_cooperative_tensor<ElemTy, ElemTy, ElemTy>(sT);")?;
+        writeln!(
+            out,
+            "        auto pT_cur = op_pv.get_left_input_cooperative_tensor<ElemTy, ElemTy, ElemTy>(sT);"
+        )?;
         writeln!(out, "        op_pv.run(pT_cur, mV_cur, oT);")?;
         writeln!(out, "    }}")?;
     } else {
         writeln!(out, "    #pragma clang loop unroll(full)")?;
-        writeln!(out, "    for (auto it = oT.begin(); it != oT.end(); ++it) {{ *it = ElemTy(0); }}")?;
+        writeln!(
+            out,
+            "    for (auto it = oT.begin(); it != oT.end(); ++it) {{ *it = ElemTy(0); }}"
+        )?;
         writeln!(out, "    #pragma clang loop unroll(full)")?;
         writeln!(out, "    for (auto it = runMaxT.begin(); it != runMaxT.end(); ++it) {{")?;
         writeln!(out, "        *it = reduction_operation_identity<ElemTy>::max_identity;")?;
         writeln!(out, "    }}")?;
         writeln!(out, "    #pragma clang loop unroll(full)")?;
-        writeln!(out, "    for (auto it = runSumT.begin(); it != runSumT.end(); ++it) {{ *it = ElemTy(0); }}")?;
+        writeln!(
+            out,
+            "    for (auto it = runSumT.begin(); it != runSumT.end(); ++it) {{ *it = ElemTy(0); }}"
+        )?;
         writeln!(out)?;
         writeln!(out, "    for (int kb = 0; kb < SEQ_LEN; kb += BK) {{")?;
         writeln!(out, "        auto mK_cur = tK.slice<HD, BK>(0, kb);")?;
@@ -903,12 +1001,21 @@ fn emit_cir_msl41_zero_sram_flash_attention<W: Write>(
         writeln!(out, "        op_qk.run({mq_expr}, mK_cur, sT);")?;
         if !plan.preload_q {
             writeln!(out, "        #pragma clang loop unroll(full)")?;
-            writeln!(out, "        for (auto it = sT.begin(); it != sT.end(); ++it) {{ *it *= s_scale; }}")?;
+            writeln!(
+                out,
+                "        for (auto it = sT.begin(); it != sT.end(); ++it) {{ *it *= s_scale; }}"
+            )?;
         }
-        writeln!(out, "        reduce_rows(sT, rowMaxT, reduction_operation::max, reduction_operation_identity<ElemTy>::max_identity);")?;
+        writeln!(
+            out,
+            "        reduce_rows(sT, rowMaxT, reduction_operation::max, reduction_operation_identity<ElemTy>::max_identity);"
+        )?;
         writeln!(out, "        bool any_changed = false;")?;
         writeln!(out, "        #pragma clang loop unroll(full)")?;
-        writeln!(out, "        for (uint16_t i = 0u; i < uint16_t(runMaxT.get_capacity()); ++i) {{")?;
+        writeln!(
+            out,
+            "        for (uint16_t i = 0u; i < uint16_t(runMaxT.get_capacity()); ++i) {{"
+        )?;
         writeln!(out, "            if (runMaxT.is_valid_element(i)) {{")?;
         writeln!(out, "                float mo = float(runMaxT[i]);")?;
         writeln!(out, "                float tm = float(rowMaxT[i]);")?;
@@ -916,7 +1023,10 @@ fn emit_cir_msl41_zero_sram_flash_attention<W: Write>(
         writeln!(out, "                if (ch) {{")?;
         writeln!(out, "                    if (kb > 0) {{ any_changed = true; }}")?;
         writeln!(out, "                    runMaxT[i] = ElemTy(tm);")?;
-        writeln!(out, "                    rescaleT[i] = ElemTy((kb == 0) ? 0.0f : fast::exp2(mo - tm));")?;
+        writeln!(
+            out,
+            "                    rescaleT[i] = ElemTy((kb == 0) ? 0.0f : fast::exp2(mo - tm));"
+        )?;
         writeln!(out, "                }} else {{")?;
         writeln!(out, "                    rescaleT[i] = ElemTy(1.0f);")?;
         writeln!(out, "                }}")?;
@@ -927,12 +1037,21 @@ fn emit_cir_msl41_zero_sram_flash_attention<W: Write>(
         writeln!(out, "            auto m_it = runMaxT.map_iterator(s_it);")?;
         writeln!(out, "            *s_it = {exp2_fn}(*s_it - *m_it);")?;
         writeln!(out, "        }}")?;
-        writeln!(out, "        reduce_rows(sT, rowSumT, reduction_operation::sum, reduction_operation_identity<ElemTy>::sum_identity);")?;
+        writeln!(
+            out,
+            "        reduce_rows(sT, rowSumT, reduction_operation::sum, reduction_operation_identity<ElemTy>::sum_identity);"
+        )?;
         writeln!(out, "        if (simd_any(any_changed)) {{")?;
         writeln!(out, "            #pragma clang loop unroll(full)")?;
-        writeln!(out, "            for (uint16_t i = 0u; i < uint16_t(runSumT.get_capacity()); ++i) {{")?;
+        writeln!(
+            out,
+            "            for (uint16_t i = 0u; i < uint16_t(runSumT.get_capacity()); ++i) {{"
+        )?;
         writeln!(out, "                if (runSumT.is_valid_element(i)) {{")?;
-        writeln!(out, "                    runSumT[i] = ElemTy(float(runSumT[i]) * float(rescaleT[i]) + float(rowSumT[i]));")?;
+        writeln!(
+            out,
+            "                    runSumT[i] = ElemTy(float(runSumT[i]) * float(rescaleT[i]) + float(rowSumT[i]));"
+        )?;
         writeln!(out, "                }}")?;
         writeln!(out, "            }}")?;
         writeln!(out, "            #pragma clang loop unroll(full)")?;
@@ -942,13 +1061,22 @@ fn emit_cir_msl41_zero_sram_flash_attention<W: Write>(
         writeln!(out, "            }}")?;
         writeln!(out, "        }} else {{")?;
         writeln!(out, "            #pragma clang loop unroll(full)")?;
-        writeln!(out, "            for (uint16_t i = 0u; i < uint16_t(runSumT.get_capacity()); ++i) {{")?;
+        writeln!(
+            out,
+            "            for (uint16_t i = 0u; i < uint16_t(runSumT.get_capacity()); ++i) {{"
+        )?;
         writeln!(out, "                if (runSumT.is_valid_element(i)) {{")?;
-        writeln!(out, "                    runSumT[i] = ElemTy(float(runSumT[i]) + float(rowSumT[i]));")?;
+        writeln!(
+            out,
+            "                    runSumT[i] = ElemTy(float(runSumT[i]) + float(rowSumT[i]));"
+        )?;
         writeln!(out, "                }}")?;
         writeln!(out, "            }}")?;
         writeln!(out, "        }}")?;
-        writeln!(out, "        auto pT_cur = op_pv.get_left_input_cooperative_tensor<ElemTy, ElemTy, ElemTy>(sT);")?;
+        writeln!(
+            out,
+            "        auto pT_cur = op_pv.get_left_input_cooperative_tensor<ElemTy, ElemTy, ElemTy>(sT);"
+        )?;
         writeln!(out, "        op_pv.run(pT_cur, mV_cur, oT);")?;
         writeln!(out, "    }}")?;
     }
@@ -970,8 +1098,7 @@ fn emit_cir_msl41_zero_sram_flash_attention<W: Write>(
     writeln!(out, "}}")
 }
 
-#[allow(clippy::too_many_arguments)]
-fn emit_cir_msl41_flash_attention<W: Write>(
+fn emit_compute_msl41_flash_attention<W: Write>(
     graph: &ComputeGraph<'_>,
     out_node: &ComputeNode,
     name: &str,
@@ -986,7 +1113,7 @@ fn emit_cir_msl41_flash_attention<W: Write>(
     out: &mut W,
 ) -> fmt::Result {
     if let Some(plan) = zero_sram_fa3_plan(mode, seq_len, head_dim, causal) {
-        return emit_cir_msl41_zero_sram_flash_attention(
+        return emit_compute_msl41_zero_sram_flash_attention(
             graph, out_node, name, mode, plan, q_slot, k_slot, v_slot, seq_len, head_dim, scale,
             out,
         );
@@ -1017,9 +1144,15 @@ fn emit_cir_msl41_flash_attention<W: Write>(
 
     writeln!(
         out,
-        "// Generated by blaze-cir (MSL 4.1 Neural Accelerator FlashAttention-3, policy: {}, mode: {})",
+        "// Generated by blaze-gpu-emit (MSL 4.1 Neural Accelerator FlashAttention-3, policy: {}, mode: {})",
         policy_comment(out_node.policy),
-        if use_fp16 { "fp16" } else if relaxed { "fp32_relaxed" } else { "fp32_strict" }
+        if use_fp16 {
+            "fp16"
+        } else if relaxed {
+            "fp32_relaxed"
+        } else {
+            "fp32_strict"
+        }
     )?;
     writeln!(out, "#include <metal_stdlib>")?;
     writeln!(out, "#include <metal_tensor>")?;
@@ -1233,10 +1366,22 @@ fn emit_cir_msl41_flash_attention<W: Write>(
             } else if seq_len % bk != 0 {
                 writeln!(out, "                int col0 = (c * 32 + int(lane_id)) * 4;")?;
                 writeln!(out, "                if (kb + col0 + 3 >= SEQ_LEN) {{")?;
-                writeln!(out, "                    if (kb + col0 + 0 >= SEQ_LEN) {{ v.x = -3.40282347e+38f; }}")?;
-                writeln!(out, "                    if (kb + col0 + 1 >= SEQ_LEN) {{ v.y = -3.40282347e+38f; }}")?;
-                writeln!(out, "                    if (kb + col0 + 2 >= SEQ_LEN) {{ v.z = -3.40282347e+38f; }}")?;
-                writeln!(out, "                    if (kb + col0 + 3 >= SEQ_LEN) {{ v.w = -3.40282347e+38f; }}")?;
+                writeln!(
+                    out,
+                    "                    if (kb + col0 + 0 >= SEQ_LEN) {{ v.x = -3.40282347e+38f; }}"
+                )?;
+                writeln!(
+                    out,
+                    "                    if (kb + col0 + 1 >= SEQ_LEN) {{ v.y = -3.40282347e+38f; }}"
+                )?;
+                writeln!(
+                    out,
+                    "                    if (kb + col0 + 2 >= SEQ_LEN) {{ v.z = -3.40282347e+38f; }}"
+                )?;
+                writeln!(
+                    out,
+                    "                    if (kb + col0 + 3 >= SEQ_LEN) {{ v.w = -3.40282347e+38f; }}"
+                )?;
                 writeln!(out, "                }}")?;
             }
             writeln!(out, "                sv[c] = v;")?;
@@ -1248,7 +1393,10 @@ fn emit_cir_msl41_flash_attention<W: Write>(
             writeln!(out, "            float tile_max = simd_max(rmax_local);")?;
             writeln!(out, "            float m_old = smem_m[r];")?;
             writeln!(out, "            float m_new = fmax(m_old, tile_max);")?;
-            writeln!(out, "            float rescale = (kb == 0) ? 0.0f : fast::exp2(m_old - m_new);")?;
+            writeln!(
+                out,
+                "            float rescale = (kb == 0) ? 0.0f : fast::exp2(m_old - m_new);"
+            )?;
             writeln!(out, "            float rsum_local = 0.0f;")?;
             writeln!(out, "            #pragma clang loop unroll(full)")?;
             writeln!(out, "            for (int c = 0; c < {iters}; ++c) {{")?;
@@ -1267,11 +1415,23 @@ fn emit_cir_msl41_flash_attention<W: Write>(
         } else {
             writeln!(out, "            int c0 = int(lane_id);")?;
             writeln!(out, "            int c1 = int(lane_id) + 32;")?;
-            writeln!(out, "            float v0 = float(smem_sp[r * uint(BK) + uint(c0)]) * scale_log2e;")?;
-            writeln!(out, "            float v1 = float(smem_sp[r * uint(BK) + uint(c1)]) * scale_log2e;")?;
+            writeln!(
+                out,
+                "            float v0 = float(smem_sp[r * uint(BK) + uint(c0)]) * scale_log2e;"
+            )?;
+            writeln!(
+                out,
+                "            float v1 = float(smem_sp[r * uint(BK) + uint(c1)]) * scale_log2e;"
+            )?;
             if causal {
-                writeln!(out, "            if (kb + c0 > qb + int(r) || kb + c0 >= SEQ_LEN) {{ v0 = -3.40282347e+38f; }}")?;
-                writeln!(out, "            if (kb + c1 > qb + int(r) || kb + c1 >= SEQ_LEN) {{ v1 = -3.40282347e+38f; }}")?;
+                writeln!(
+                    out,
+                    "            if (kb + c0 > qb + int(r) || kb + c0 >= SEQ_LEN) {{ v0 = -3.40282347e+38f; }}"
+                )?;
+                writeln!(
+                    out,
+                    "            if (kb + c1 > qb + int(r) || kb + c1 >= SEQ_LEN) {{ v1 = -3.40282347e+38f; }}"
+                )?;
             } else if seq_len % bk != 0 {
                 writeln!(out, "            if (kb + c0 >= SEQ_LEN) {{ v0 = -3.40282347e+38f; }}")?;
                 writeln!(out, "            if (kb + c1 >= SEQ_LEN) {{ v1 = -3.40282347e+38f; }}")?;
@@ -1279,10 +1439,19 @@ fn emit_cir_msl41_flash_attention<W: Write>(
             writeln!(out, "            float tile_max = simd_max(fmax(v0, v1));")?;
             writeln!(out, "            float m_old = smem_m[r];")?;
             writeln!(out, "            float m_new = fmax(m_old, tile_max);")?;
-            writeln!(out, "            float rescale = (kb == 0) ? 0.0f : fast::exp2(m_old - m_new);")?;
+            writeln!(
+                out,
+                "            float rescale = (kb == 0) ? 0.0f : fast::exp2(m_old - m_new);"
+            )?;
             if needs_mask {
-                writeln!(out, "            float p0 = (v0 > -1.0e37f) ? fast::exp2(v0 - m_new) : 0.0f;")?;
-                writeln!(out, "            float p1 = (v1 > -1.0e37f) ? fast::exp2(v1 - m_new) : 0.0f;")?;
+                writeln!(
+                    out,
+                    "            float p0 = (v0 > -1.0e37f) ? fast::exp2(v0 - m_new) : 0.0f;"
+                )?;
+                writeln!(
+                    out,
+                    "            float p1 = (v1 > -1.0e37f) ? fast::exp2(v1 - m_new) : 0.0f;"
+                )?;
             } else {
                 writeln!(out, "            float p0 = fast::exp2(v0 - m_new);")?;
                 writeln!(out, "            float p1 = fast::exp2(v1 - m_new);")?;
@@ -1332,26 +1501,30 @@ fn emit_cir_msl41_flash_attention<W: Write>(
     writeln!(out, "}}")
 }
 
-fn emit_cir_msl24<W: Write>(
+fn emit_compute_msl24<W: Write>(
     graph: &ComputeGraph<'_>,
+    out_node: &ComputeNode,
     schedule: Option<&SynthesizedSchedule>,
     name: &str,
     out: &mut W,
 ) -> fmt::Result {
-    let Some(out_node) = primary_output_node(graph) else {
-        return writeln!(out, "// empty CIR graph: {name}");
-    };
     let tile = GpuTileConfig::from_graph_and_schedule(out_node.op, schedule);
     let num_inputs = count_live_inputs(graph);
     let root_ty = PascalIdent(name);
 
-    writeln!(out, "// Generated by blaze-cir (MSL 2.4, policy: {})", policy_comment(out_node.policy))?;
+    writeln!(
+        out,
+        "// Generated by blaze-gpu-emit (MSL 2.4, policy: {})",
+        policy_comment(out_node.policy)
+    )?;
     writeln!(out, "#include <metal_stdlib>")?;
     writeln!(out, "#include <metal_simdgroup_matrix>")?;
     writeln!(out, "using namespace metal;")?;
     writeln!(out)?;
 
-    if tile.has_schedule || matches!(out_node.op, ComputeOp::FusedFlashAttention { .. } | ComputeOp::MatMul { .. }) {
+    if tile.has_schedule
+        || matches!(out_node.op, ComputeOp::FusedFlashAttention { .. } | ComputeOp::MatMul { .. })
+    {
         writeln!(out, "constant uint TILE_M = {}u;", tile.tile_m)?;
         writeln!(out, "constant uint TILE_N = {}u;", tile.tile_n)?;
         writeln!(out, "constant uint TILE_K = {}u;", tile.tile_k)?;
@@ -1359,7 +1532,10 @@ fn emit_cir_msl24<W: Write>(
         writeln!(out, "constant uint SWIZZLE_SHIFT = {}u;", tile.swizzle_shift)?;
         writeln!(out)?;
         writeln!(out, "inline uint swizzle_sram_idx(uint row, uint col, uint row_elems) {{")?;
-        writeln!(out, "    if (SWIZZLE_BITS == 0u || row_elems < 8u || (row_elems & (row_elems - 1u)) != 0u) {{")?;
+        writeln!(
+            out,
+            "    if (SWIZZLE_BITS == 0u || row_elems < 8u || (row_elems & (row_elems - 1u)) != 0u) {{"
+        )?;
         writeln!(out, "        return row * row_elems + col;")?;
         writeln!(out, "    }}")?;
         writeln!(out, "    uint shift_elems = 2u;")?;
@@ -1367,7 +1543,10 @@ fn emit_cir_msl24<W: Write>(
         writeln!(out, "    uint clamped_bits = min(SWIZZLE_BITS, 30u);")?;
         writeln!(out, "    uint req_mask = (1u << clamped_bits) - 1u;")?;
         writeln!(out, "    uint mask = min(req_mask, max_mask);")?;
-        writeln!(out, "    uint swizzled_col = (col ^ ((row & mask) << shift_elems)) & (row_elems - 1u);")?;
+        writeln!(
+            out,
+            "    uint swizzled_col = (col ^ ((row & mask) << shift_elems)) & (row_elems - 1u);"
+        )?;
         writeln!(out, "    return row * row_elems + swizzled_col;")?;
         writeln!(out, "}}")?;
         writeln!(out)?;
@@ -1410,9 +1589,9 @@ fn emit_cir_msl24<W: Write>(
                 let eff_tk = (if head_dim <= 64 { 32u32 } else { 16u32 }).min(seq_len.max(1));
                 emit_msl_flash_attention_simd(
                     out,
-                    input_slot_of(graph, q),
-                    input_slot_of(graph, k),
-                    input_slot_of(graph, v),
+                    input_slot_of(graph, q)?,
+                    input_slot_of(graph, k)?,
+                    input_slot_of(graph, v)?,
                     seq_len,
                     head_dim,
                     causal,
@@ -1428,9 +1607,9 @@ fn emit_cir_msl24<W: Write>(
                 let eff_tk = raw_tk.clamp(1, seq_len.max(1)).min(max_tk_for_sram);
                 emit_msl_flash_attention(
                     out,
-                    input_slot_of(graph, q),
-                    input_slot_of(graph, k),
-                    input_slot_of(graph, v),
+                    input_slot_of(graph, q)?,
+                    input_slot_of(graph, k)?,
+                    input_slot_of(graph, v)?,
                     seq_len,
                     head_dim,
                     causal,
@@ -1446,7 +1625,7 @@ fn emit_cir_msl24<W: Write>(
             let cols = in_shape.dim(axis).unwrap_or(1);
             emit_msl_fused_map_reduce(
                 out,
-                input_slot_of(graph, input),
+                input_slot_of(graph, input)?,
                 rows,
                 cols,
                 map_op,
@@ -1457,8 +1636,8 @@ fn emit_cir_msl24<W: Write>(
             if use_simdgroup_matmul(m, n, k) {
                 emit_msl_matmul_simdgroup(
                     out,
-                    input_slot_of(graph, lhs),
-                    input_slot_of(graph, rhs),
+                    input_slot_of(graph, lhs)?,
+                    input_slot_of(graph, rhs)?,
                     m,
                     n,
                     k,
@@ -1467,8 +1646,8 @@ fn emit_cir_msl24<W: Write>(
             } else {
                 emit_msl_matmul(
                     out,
-                    input_slot_of(graph, lhs),
-                    input_slot_of(graph, rhs),
+                    input_slot_of(graph, lhs)?,
+                    input_slot_of(graph, rhs)?,
                     m,
                     n,
                     k,
@@ -1483,22 +1662,28 @@ fn emit_cir_msl24<W: Write>(
             let elems = match space {
                 IndexSpace::Dense { .. } => out_node.shape.elem_count(),
                 IndexSpace::Ragged { .. } | IndexSpace::Sparse { .. } => {
-                    put_looplet_space_comment(out, looplet.kind.kind_name(), looplet.lo, looplet.hi)?;
+                    put_looplet_space_comment(
+                        out,
+                        looplet.kind.kind_name(),
+                        looplet.lo,
+                        looplet.hi,
+                    )?;
                     u64::from(looplet.hi).min(out_node.shape.elem_count())
                 }
             };
             let cols = if out_node.shape.rank >= 2 { out_node.shape.dims[1].max(1) } else { 1 };
             emit_msl_map(
                 out,
-                input_slot_of(graph, a),
-                if arity == 2 { Some(input_slot_of(graph, b)) } else { None },
+                input_slot_of(graph, a)?,
+                if arity == 2 { Some(input_slot_of(graph, b)?) } else { None },
                 elems,
                 cols,
                 kind,
             )?;
         }
-        ComputeOp::Softmax { input, rows, cols, .. } => {
-            emit_msl_softmax(out, input_slot_of(graph, input), rows, cols)?;
+        ComputeOp::Softmax { input, axis, rows, cols } => {
+            let columnwise = out_node.shape.rank == 2 && axis == 0;
+            emit_msl_softmax(out, input_slot_of(graph, input)?, rows, cols, columnwise)?;
         }
         ComputeOp::Reduce { input, op, axis } => {
             let in_shape = graph.node(input).map_or(out_node.shape, |n| n.shape);
@@ -1506,7 +1691,7 @@ fn emit_cir_msl24<W: Write>(
             let cols = in_shape.dim(axis).unwrap_or(1);
             emit_msl_fused_map_reduce(
                 out,
-                input_slot_of(graph, input),
+                input_slot_of(graph, input)?,
                 rows,
                 cols,
                 ElemOp::Cast,
@@ -1517,23 +1702,16 @@ fn emit_cir_msl24<W: Write>(
             emit_msl_copy(out, usize::from(slot), out_node.shape.elem_count())?;
         }
         ComputeOp::Worklist { initial, .. } => {
-            emit_msl_copy(out, input_slot_of(graph, initial), out_node.shape.elem_count())?;
+            emit_msl_copy(out, input_slot_of(graph, initial)?, out_node.shape.elem_count())?;
         }
         ComputeOp::Fft2d { input, width, height, inverse } => {
             let is_complex = out_node.shape.rank == 3 && out_node.shape.dims[2] == 2;
-            emit_msl_fft2d(
-                out,
-                input_slot_of(graph, input),
-                width,
-                height,
-                inverse,
-                is_complex,
-            )?;
+            emit_msl_fft2d(out, input_slot_of(graph, input)?, width, height, inverse, is_complex)?;
         }
         ComputeOp::Stencil2d { input, width, height, radius, boundary } => {
             emit_msl_stencil2d(
                 out,
-                input_slot_of(graph, input),
+                input_slot_of(graph, input)?,
                 width,
                 height,
                 radius,
@@ -1544,7 +1722,7 @@ fn emit_cir_msl24<W: Write>(
         ComputeOp::FusedMapStencil { input, map_op, width, height, radius, boundary } => {
             emit_msl_stencil2d(
                 out,
-                input_slot_of(graph, input),
+                input_slot_of(graph, input)?,
                 width,
                 height,
                 radius,
@@ -1623,18 +1801,27 @@ fn emit_msl_fft2d<W: Write>(
             writeln!(out, "            }}")?;
             writeln!(out, "        }}")?;
             writeln!(out, "        threadgroup_barrier(mem_flags::mem_threadgroup);")?;
-            writeln!(out, "        for (uint stage_len = 2u; stage_len <= W; stage_len <<= 1u) {{")?;
+            writeln!(
+                out,
+                "        for (uint stage_len = 2u; stage_len <= W; stage_len <<= 1u) {{"
+            )?;
             writeln!(out, "            uint half_len = stage_len >> 1u;")?;
             writeln!(out, "            for (uint b = tid.x; b < (W >> 1u); b += tg_threads) {{")?;
             writeln!(out, "                uint grp = b / half_len;")?;
             writeln!(out, "                uint k = b - grp * half_len;")?;
             writeln!(out, "                uint i0 = row_off + grp * stage_len + k;")?;
             writeln!(out, "                uint i1 = i0 + half_len;")?;
-            writeln!(out, "                float angle = SIGN * TWO_PI * float(k) / float(stage_len);")?;
+            writeln!(
+                out,
+                "                float angle = SIGN * TWO_PI * float(k) / float(stage_len);"
+            )?;
             writeln!(out, "                float2 tw = float2(cos(angle), sin(angle));")?;
             writeln!(out, "                float2 u = s_buf[i0];")?;
             writeln!(out, "                float2 v = s_buf[i1];")?;
-            writeln!(out, "                float2 tv = float2(v.x * tw.x - v.y * tw.y, v.x * tw.y + v.y * tw.x);")?;
+            writeln!(
+                out,
+                "                float2 tv = float2(v.x * tw.x - v.y * tw.y, v.x * tw.y + v.y * tw.x);"
+            )?;
             writeln!(out, "                s_buf[i0] = u + tv;")?;
             writeln!(out, "                s_buf[i1] = u - tv;")?;
             writeln!(out, "            }}")?;
@@ -1656,18 +1843,27 @@ fn emit_msl_fft2d<W: Write>(
             writeln!(out, "            }}")?;
             writeln!(out, "        }}")?;
             writeln!(out, "        threadgroup_barrier(mem_flags::mem_threadgroup);")?;
-            writeln!(out, "        for (uint stage_len = 2u; stage_len <= H; stage_len <<= 1u) {{")?;
+            writeln!(
+                out,
+                "        for (uint stage_len = 2u; stage_len <= H; stage_len <<= 1u) {{"
+            )?;
             writeln!(out, "            uint half_len = stage_len >> 1u;")?;
             writeln!(out, "            for (uint b = tid.x; b < (H >> 1u); b += tg_threads) {{")?;
             writeln!(out, "                uint grp = b / half_len;")?;
             writeln!(out, "                uint k = b - grp * half_len;")?;
             writeln!(out, "                uint y0 = grp * stage_len + k;")?;
             writeln!(out, "                uint y1 = y0 + half_len;")?;
-            writeln!(out, "                float angle = SIGN * TWO_PI * float(k) / float(stage_len);")?;
+            writeln!(
+                out,
+                "                float angle = SIGN * TWO_PI * float(k) / float(stage_len);"
+            )?;
             writeln!(out, "                float2 tw = float2(cos(angle), sin(angle));")?;
             writeln!(out, "                float2 u = s_buf[y0 * W + x];")?;
             writeln!(out, "                float2 v = s_buf[y1 * W + x];")?;
-            writeln!(out, "                float2 tv = float2(v.x * tw.x - v.y * tw.y, v.x * tw.y + v.y * tw.x);")?;
+            writeln!(
+                out,
+                "                float2 tv = float2(v.x * tw.x - v.y * tw.y, v.x * tw.y + v.y * tw.x);"
+            )?;
             writeln!(out, "                s_buf[y0 * W + x] = u + tv;")?;
             writeln!(out, "                s_buf[y1 * W + x] = u - tv;")?;
             writeln!(out, "            }}")?;
@@ -1708,25 +1904,40 @@ fn emit_msl_fft2d<W: Write>(
         }
         if is_complex {
             writeln!(out, "            uint g = (row_off + x) * 2u;")?;
-            writeln!(out, "            s_buf[rev] = float2(root->in{in_slot}[g], root->in{in_slot}[g + 1u]);")?;
+            writeln!(
+                out,
+                "            s_buf[rev] = float2(root->in{in_slot}[g], root->in{in_slot}[g + 1u]);"
+            )?;
         } else {
-            writeln!(out, "            s_buf[rev] = float2(root->in{in_slot}[row_off + x], 0.0f);")?;
+            writeln!(
+                out,
+                "            s_buf[rev] = float2(root->in{in_slot}[row_off + x], 0.0f);"
+            )?;
         }
         writeln!(out, "        }}")?;
         writeln!(out, "        threadgroup_barrier(mem_flags::mem_threadgroup);")?;
         if width > 1 {
-            writeln!(out, "        for (uint stage_len = 2u; stage_len <= W; stage_len <<= 1u) {{")?;
+            writeln!(
+                out,
+                "        for (uint stage_len = 2u; stage_len <= W; stage_len <<= 1u) {{"
+            )?;
             writeln!(out, "            uint half_len = stage_len >> 1u;")?;
             writeln!(out, "            for (uint b = tid.x; b < (W >> 1u); b += tg_threads) {{")?;
             writeln!(out, "                uint grp = b / half_len;")?;
             writeln!(out, "                uint k = b - grp * half_len;")?;
             writeln!(out, "                uint i0 = grp * stage_len + k;")?;
             writeln!(out, "                uint i1 = i0 + half_len;")?;
-            writeln!(out, "                float angle = SIGN * TWO_PI * float(k) / float(stage_len);")?;
+            writeln!(
+                out,
+                "                float angle = SIGN * TWO_PI * float(k) / float(stage_len);"
+            )?;
             writeln!(out, "                float2 tw = float2(cos(angle), sin(angle));")?;
             writeln!(out, "                float2 u = s_buf[i0];")?;
             writeln!(out, "                float2 v = s_buf[i1];")?;
-            writeln!(out, "                float2 tv = float2(v.x * tw.x - v.y * tw.y, v.x * tw.y + v.y * tw.x);")?;
+            writeln!(
+                out,
+                "                float2 tv = float2(v.x * tw.x - v.y * tw.y, v.x * tw.y + v.y * tw.x);"
+            )?;
             writeln!(out, "                s_buf[i0] = u + tv;")?;
             writeln!(out, "                s_buf[i1] = u - tv;")?;
             writeln!(out, "            }}")?;
@@ -1759,25 +1970,40 @@ fn emit_msl_fft2d<W: Write>(
         }
         if is_complex {
             writeln!(out, "            uint g = (y * W + col) * 2u;")?;
-            writeln!(out, "            s_buf[rev] = float2(root->in{in_slot}[g], root->in{in_slot}[g + 1u]);")?;
+            writeln!(
+                out,
+                "            s_buf[rev] = float2(root->in{in_slot}[g], root->in{in_slot}[g + 1u]);"
+            )?;
         } else {
-            writeln!(out, "            s_buf[rev] = float2(root->in{in_slot}[y * W + col], 0.0f);")?;
+            writeln!(
+                out,
+                "            s_buf[rev] = float2(root->in{in_slot}[y * W + col], 0.0f);"
+            )?;
         }
         writeln!(out, "        }}")?;
         writeln!(out, "        threadgroup_barrier(mem_flags::mem_threadgroup);")?;
         if height > 1 {
-            writeln!(out, "        for (uint stage_len = 2u; stage_len <= H; stage_len <<= 1u) {{")?;
+            writeln!(
+                out,
+                "        for (uint stage_len = 2u; stage_len <= H; stage_len <<= 1u) {{"
+            )?;
             writeln!(out, "            uint half_len = stage_len >> 1u;")?;
             writeln!(out, "            for (uint b = tid.x; b < (H >> 1u); b += tg_threads) {{")?;
             writeln!(out, "                uint grp = b / half_len;")?;
             writeln!(out, "                uint k = b - grp * half_len;")?;
             writeln!(out, "                uint i0 = grp * stage_len + k;")?;
             writeln!(out, "                uint i1 = i0 + half_len;")?;
-            writeln!(out, "                float angle = SIGN * TWO_PI * float(k) / float(stage_len);")?;
+            writeln!(
+                out,
+                "                float angle = SIGN * TWO_PI * float(k) / float(stage_len);"
+            )?;
             writeln!(out, "                float2 tw = float2(cos(angle), sin(angle));")?;
             writeln!(out, "                float2 u = s_buf[i0];")?;
             writeln!(out, "                float2 v = s_buf[i1];")?;
-            writeln!(out, "                float2 tv = float2(v.x * tw.x - v.y * tw.y, v.x * tw.y + v.y * tw.x);")?;
+            writeln!(
+                out,
+                "                float2 tv = float2(v.x * tw.x - v.y * tw.y, v.x * tw.y + v.y * tw.x);"
+            )?;
             writeln!(out, "                s_buf[i0] = u + tv;")?;
             writeln!(out, "                s_buf[i1] = u - tv;")?;
             writeln!(out, "            }}")?;
@@ -1885,10 +2111,7 @@ fn emit_msl_boundary_resolve<W: Write>(
         }
         BoundaryMode::Neumann => {
             writeln!(out, "            int {dst}_p = int({extent}) * 2;")?;
-            writeln!(
-                out,
-                "            int {dst}_m = (({coord} % {dst}_p) + {dst}_p) % {dst}_p;"
-            )?;
+            writeln!(out, "            int {dst}_m = (({coord} % {dst}_p) + {dst}_p) % {dst}_p;")?;
             writeln!(
                 out,
                 "            uint {dst} = uint(({dst}_m < int({extent})) ? {dst}_m : ({dst}_p - 1 - {dst}_m));"
@@ -1927,7 +2150,10 @@ fn emit_msl_flash_attention_simd<W: Write>(
     writeln!(out, "    float acc_reg[{elems_per_lane}];")?;
     writeln!(out, "    for (uint e = 0u; e < ELEMS_PER_LANE; ++e) {{")?;
     writeln!(out, "        uint d = lane_id + e * 32u;")?;
-    writeln!(out, "        q_reg[e] = (row < SEQ_LEN) ? root->in{q_slot}[ulong(row) * ulong(HEAD_DIM) + ulong(d)] : 0.0f;")?;
+    writeln!(
+        out,
+        "        q_reg[e] = (row < SEQ_LEN) ? root->in{q_slot}[ulong(row) * ulong(HEAD_DIM) + ulong(d)] : 0.0f;"
+    )?;
     writeln!(out, "        acc_reg[e] = 0.0f;")?;
     writeln!(out, "    }}")?;
     writeln!(out, "    float m_i = -3.40282347e+38f;")?;
@@ -1945,8 +2171,14 @@ fn emit_msl_flash_attention_simd<W: Write>(
     writeln!(out, "            uint d = idx - tj * HEAD_DIM;")?;
     writeln!(out, "            uint k_row = kb + tj;")?;
     writeln!(out, "            uint sidx = swizzle_sram_idx(tj, d, HEAD_DIM);")?;
-    writeln!(out, "            smem_k[sidx] = root->in{k_slot}[ulong(k_row) * ulong(HEAD_DIM) + ulong(d)];")?;
-    writeln!(out, "            smem_v[sidx] = root->in{v_slot}[ulong(k_row) * ulong(HEAD_DIM) + ulong(d)];")?;
+    writeln!(
+        out,
+        "            smem_k[sidx] = root->in{k_slot}[ulong(k_row) * ulong(HEAD_DIM) + ulong(d)];"
+    )?;
+    writeln!(
+        out,
+        "            smem_v[sidx] = root->in{v_slot}[ulong(k_row) * ulong(HEAD_DIM) + ulong(d)];"
+    )?;
     writeln!(out, "        }}")?;
     writeln!(out, "        threadgroup_barrier(mem_flags::mem_threadgroup);")?;
     writeln!(out, "        if (row < SEQ_LEN) {{")?;
@@ -1974,7 +2206,10 @@ fn emit_msl_flash_attention_simd<W: Write>(
     writeln!(out, "                    uint d = lane_id + e * 32u;")?;
     writeln!(out, "                    uint sidx = swizzle_sram_idx(tj, d, HEAD_DIM);")?;
     if contract_fma {
-        writeln!(out, "                    acc_reg[e] = fma(p, smem_v[sidx], acc_reg[e] * alpha);")?;
+        writeln!(
+            out,
+            "                    acc_reg[e] = fma(p, smem_v[sidx], acc_reg[e] * alpha);"
+        )?;
     } else {
         writeln!(out, "                    acc_reg[e] = acc_reg[e] * alpha + p * smem_v[sidx];")?;
     }
@@ -1988,7 +2223,10 @@ fn emit_msl_flash_attention_simd<W: Write>(
     writeln!(out, "        float inv_l = (l_i > 0.0f) ? (1.0f / l_i) : 0.0f;")?;
     writeln!(out, "        for (uint e = 0u; e < ELEMS_PER_LANE; ++e) {{")?;
     writeln!(out, "            uint d = lane_id + e * 32u;")?;
-    writeln!(out, "            root->out0[ulong(row) * ulong(HEAD_DIM) + ulong(d)] = acc_reg[e] * inv_l;")?;
+    writeln!(
+        out,
+        "            root->out0[ulong(row) * ulong(HEAD_DIM) + ulong(d)] = acc_reg[e] * inv_l;"
+    )?;
     writeln!(out, "        }}")?;
     writeln!(out, "    }}")?;
     writeln!(out, "    (void)gid; (void)tpg_size;")
@@ -2008,7 +2246,10 @@ fn emit_msl_flash_attention<W: Write>(
 ) -> fmt::Result {
     let smem_elems = tile_k.saturating_mul(head_dim).max(1);
     let use_reg_acc = head_dim <= 128;
-    writeln!(out, "    // Online-softmax FlashAttention (seq_len={seq_len}, head_dim={head_dim}, causal={causal})")?;
+    writeln!(
+        out,
+        "    // Online-softmax FlashAttention (seq_len={seq_len}, head_dim={head_dim}, causal={causal})"
+    )?;
     writeln!(out, "    threadgroup float smem_k[{smem_elems}];")?;
     writeln!(out, "    threadgroup float smem_v[{smem_elems}];")?;
     writeln!(out, "    uint row = gid.x;")?;
@@ -2024,7 +2265,10 @@ fn emit_msl_flash_attention<W: Write>(
         writeln!(out, "    for (uint d = 0u; d < HEAD_DIM; ++d) {{ acc[d] = 0.0f; }}")?;
     } else {
         writeln!(out, "    if (row < SEQ_LEN) {{")?;
-        writeln!(out, "        for (uint d = 0u; d < HEAD_DIM; ++d) {{ root->out0[row * HEAD_DIM + d] = 0.0f; }}")?;
+        writeln!(
+            out,
+            "        for (uint d = 0u; d < HEAD_DIM; ++d) {{ root->out0[row * HEAD_DIM + d] = 0.0f; }}"
+        )?;
         writeln!(out, "    }}")?;
     }
     writeln!(out, "    for (uint kb = 0u; kb < SEQ_LEN; kb += KV_TILE) {{")?;
@@ -2071,9 +2315,15 @@ fn emit_msl_flash_attention<W: Write>(
     } else {
         writeln!(out, "                    float prev = root->out0[row * HEAD_DIM + d];")?;
         if contract_fma {
-            writeln!(out, "                    root->out0[row * HEAD_DIM + d] = fma(p, smem_v[sidx], prev * alpha);")?;
+            writeln!(
+                out,
+                "                    root->out0[row * HEAD_DIM + d] = fma(p, smem_v[sidx], prev * alpha);"
+            )?;
         } else {
-            writeln!(out, "                    root->out0[row * HEAD_DIM + d] = prev * alpha + p * smem_v[sidx];")?;
+            writeln!(
+                out,
+                "                    root->out0[row * HEAD_DIM + d] = prev * alpha + p * smem_v[sidx];"
+            )?;
         }
     }
     writeln!(out, "                }}")?;
@@ -2088,7 +2338,10 @@ fn emit_msl_flash_attention<W: Write>(
     if use_reg_acc {
         writeln!(out, "            root->out0[row * HEAD_DIM + d] = acc[d] * inv_l;")?;
     } else {
-        writeln!(out, "            root->out0[row * HEAD_DIM + d] = root->out0[row * HEAD_DIM + d] * inv_l;")?;
+        writeln!(
+            out,
+            "            root->out0[row * HEAD_DIM + d] = root->out0[row * HEAD_DIM + d] * inv_l;"
+        )?;
     }
     writeln!(out, "        }}")?;
     writeln!(out, "    }}")?;
@@ -2103,7 +2356,10 @@ fn emit_msl_fused_map_reduce<W: Write>(
     map_op: ElemOp,
     reduce_op: MonoidOp,
 ) -> fmt::Result {
-    writeln!(out, "    // Fused Map-Reduce (rows={rows}, cols={cols}, zero intermediate global buffer)")?;
+    writeln!(
+        out,
+        "    // Fused Map-Reduce (rows={rows}, cols={cols}, zero intermediate global buffer)"
+    )?;
     writeln!(out, "    uint row = gid.x;")?;
     writeln!(out, "    if (row >= {rows}u) {{ return; }}")?;
     writeln!(out, "    float acc = {};", MslF32(reduce_op.identity_f32()))?;
@@ -2147,27 +2403,48 @@ fn emit_msl_matmul_simdgroup<W: Write>(
     writeln!(out, "    uint block_col = tg_id.x * 32u;")?;
     writeln!(out, "    uint sg_row = (sg_id >> 1u) * 16u;")?;
     writeln!(out, "    uint sg_col = (sg_id & 1u) * 16u;")?;
-    writeln!(out, "    simdgroup_float8x8 acc00 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);")?;
-    writeln!(out, "    simdgroup_float8x8 acc01 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);")?;
-    writeln!(out, "    simdgroup_float8x8 acc10 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);")?;
-    writeln!(out, "    simdgroup_float8x8 acc11 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);")?;
+    writeln!(
+        out,
+        "    simdgroup_float8x8 acc00 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);"
+    )?;
+    writeln!(
+        out,
+        "    simdgroup_float8x8 acc01 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);"
+    )?;
+    writeln!(
+        out,
+        "    simdgroup_float8x8 acc10 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);"
+    )?;
+    writeln!(
+        out,
+        "    simdgroup_float8x8 acc11 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);"
+    )?;
     writeln!(out, "    for (uint kk = 0u; kk < K; kk += BK) {{")?;
     writeln!(out, "        for (uint idx = tid.x; idx < 32u * BK; idx += 128u) {{")?;
     writeln!(out, "            uint r = idx / BK;")?;
     writeln!(out, "            uint c = idx % BK;")?;
-    writeln!(out, "            smem_a[r * SA + c] = root->in{lhs_slot}[ulong(block_row + r) * ulong(K) + ulong(kk + c)];")?;
+    writeln!(
+        out,
+        "            smem_a[r * SA + c] = root->in{lhs_slot}[ulong(block_row + r) * ulong(K) + ulong(kk + c)];"
+    )?;
     writeln!(out, "        }}")?;
     if transpose_rhs {
         writeln!(out, "        for (uint idx = tid.x; idx < 32u * BK; idx += 128u) {{")?;
         writeln!(out, "            uint c = idx / BK;")?;
         writeln!(out, "            uint r = idx % BK;")?;
-        writeln!(out, "            smem_b[r * SB + c] = root->in{rhs_slot}[ulong(block_col + c) * ulong(K) + ulong(kk + r)];")?;
+        writeln!(
+            out,
+            "            smem_b[r * SB + c] = root->in{rhs_slot}[ulong(block_col + c) * ulong(K) + ulong(kk + r)];"
+        )?;
         writeln!(out, "        }}")?;
     } else {
         writeln!(out, "        for (uint idx = tid.x; idx < BK * 32u; idx += 128u) {{")?;
         writeln!(out, "            uint r = idx / 32u;")?;
         writeln!(out, "            uint c = idx % 32u;")?;
-        writeln!(out, "            smem_b[r * SB + c] = root->in{rhs_slot}[ulong(kk + r) * ulong(N) + ulong(block_col + c)];")?;
+        writeln!(
+            out,
+            "            smem_b[r * SB + c] = root->in{rhs_slot}[ulong(kk + r) * ulong(N) + ulong(block_col + c)];"
+        )?;
         writeln!(out, "        }}")?;
     }
     writeln!(out, "        threadgroup_barrier(mem_flags::mem_threadgroup);")?;
@@ -2184,10 +2461,22 @@ fn emit_msl_matmul_simdgroup<W: Write>(
     writeln!(out, "        }}")?;
     writeln!(out, "        threadgroup_barrier(mem_flags::mem_threadgroup);")?;
     writeln!(out, "    }}")?;
-    writeln!(out, "    simdgroup_store(acc00, root->out0 + ulong(block_row + sg_row + 0u) * ulong(N) + ulong(block_col + sg_col + 0u), ulong(N));")?;
-    writeln!(out, "    simdgroup_store(acc01, root->out0 + ulong(block_row + sg_row + 0u) * ulong(N) + ulong(block_col + sg_col + 8u), ulong(N));")?;
-    writeln!(out, "    simdgroup_store(acc10, root->out0 + ulong(block_row + sg_row + 8u) * ulong(N) + ulong(block_col + sg_col + 0u), ulong(N));")?;
-    writeln!(out, "    simdgroup_store(acc11, root->out0 + ulong(block_row + sg_row + 8u) * ulong(N) + ulong(block_col + sg_col + 8u), ulong(N));")?;
+    writeln!(
+        out,
+        "    simdgroup_store(acc00, root->out0 + ulong(block_row + sg_row + 0u) * ulong(N) + ulong(block_col + sg_col + 0u), ulong(N));"
+    )?;
+    writeln!(
+        out,
+        "    simdgroup_store(acc01, root->out0 + ulong(block_row + sg_row + 0u) * ulong(N) + ulong(block_col + sg_col + 8u), ulong(N));"
+    )?;
+    writeln!(
+        out,
+        "    simdgroup_store(acc10, root->out0 + ulong(block_row + sg_row + 8u) * ulong(N) + ulong(block_col + sg_col + 0u), ulong(N));"
+    )?;
+    writeln!(
+        out,
+        "    simdgroup_store(acc11, root->out0 + ulong(block_row + sg_row + 8u) * ulong(N) + ulong(block_col + sg_col + 8u), ulong(N));"
+    )?;
     writeln!(out, "    (void)gid; (void)tpg_size; (void)lane_id;")
 }
 
@@ -2224,16 +2513,25 @@ fn emit_msl_matmul<W: Write>(
     writeln!(out, "        if (tid.y < MM_TILE_M) {{")?;
     writeln!(out, "            for (uint tk = tid.x; tk < MM_TILE_K; tk += tpg_x) {{")?;
     writeln!(out, "                uint a_idx = swizzle_sram_idx(tid.y, tk, MM_TILE_K);")?;
-    writeln!(out, "                smem_a[a_idx] = (row < {m}u && (kb + tk) < {k}u) ? root->in{lhs_slot}[row * {k}u + kb + tk] : 0.0f;")?;
+    writeln!(
+        out,
+        "                smem_a[a_idx] = (row < {m}u && (kb + tk) < {k}u) ? root->in{lhs_slot}[row * {k}u + kb + tk] : 0.0f;"
+    )?;
     writeln!(out, "            }}")?;
     writeln!(out, "        }}")?;
     writeln!(out, "        if (tid.x < MM_TILE_N) {{")?;
     writeln!(out, "            for (uint tk = tid.y; tk < MM_TILE_K; tk += tpg_y) {{")?;
     writeln!(out, "                uint b_idx = swizzle_sram_idx(tk, tid.x, MM_TILE_N);")?;
     if transpose_rhs {
-        writeln!(out, "                smem_b[b_idx] = (col < {n}u && (kb + tk) < {k}u) ? root->in{rhs_slot}[col * {k}u + kb + tk] : 0.0f;")?;
+        writeln!(
+            out,
+            "                smem_b[b_idx] = (col < {n}u && (kb + tk) < {k}u) ? root->in{rhs_slot}[col * {k}u + kb + tk] : 0.0f;"
+        )?;
     } else {
-        writeln!(out, "                smem_b[b_idx] = ((kb + tk) < {k}u && col < {n}u) ? root->in{rhs_slot}[(kb + tk) * {n}u + col] : 0.0f;")?;
+        writeln!(
+            out,
+            "                smem_b[b_idx] = ((kb + tk) < {k}u && col < {n}u) ? root->in{rhs_slot}[(kb + tk) * {n}u + col] : 0.0f;"
+        )?;
     }
     writeln!(out, "            }}")?;
     writeln!(out, "        }}")?;
@@ -2288,19 +2586,34 @@ fn emit_msl_softmax<W: Write>(
     in_slot: usize,
     rows: u32,
     cols: u32,
+    columnwise: bool,
 ) -> fmt::Result {
-    writeln!(out, "    uint row = gid.x;")?;
-    writeln!(out, "    if (row >= {rows}u) {{ return; }}")?;
+    let (slice_count, slice_len, stride) =
+        if columnwise { (cols, rows, cols) } else { (rows, cols, 1) };
+    writeln!(out, "    uint s = gid.x;")?;
+    writeln!(out, "    if (s >= {slice_count}u) {{ return; }}")?;
+    if columnwise {
+        writeln!(out, "    uint base = s;")?;
+    } else {
+        writeln!(out, "    uint base = s * {cols}u;")?;
+    }
     writeln!(out, "    float row_max = -3.40282347e+38f;")?;
-    writeln!(out, "    for (uint c = 0u; c < {cols}u; ++c) {{ row_max = fmax(row_max, root->in{in_slot}[row * {cols}u + c]); }}")?;
+    writeln!(
+        out,
+        "    for (uint c = 0u; c < {slice_len}u; ++c) {{ row_max = fmax(row_max, root->in{in_slot}[base + c * {stride}u]); }}"
+    )?;
     writeln!(out, "    float sum_exp = 0.0f;")?;
-    writeln!(out, "    for (uint c = 0u; c < {cols}u; ++c) {{")?;
-    writeln!(out, "        float w = exp(root->in{in_slot}[row * {cols}u + c] - row_max);")?;
-    writeln!(out, "        root->out0[row * {cols}u + c] = w;")?;
+    writeln!(out, "    for (uint c = 0u; c < {slice_len}u; ++c) {{")?;
+    writeln!(out, "        uint idx = base + c * {stride}u;")?;
+    writeln!(out, "        float w = exp(root->in{in_slot}[idx] - row_max);")?;
+    writeln!(out, "        root->out0[idx] = w;")?;
     writeln!(out, "        sum_exp += w;")?;
     writeln!(out, "    }}")?;
     writeln!(out, "    float inv_sum = (sum_exp > 0.0f) ? (1.0f / sum_exp) : 0.0f;")?;
-    writeln!(out, "    for (uint c = 0u; c < {cols}u; ++c) {{ root->out0[row * {cols}u + c] *= inv_sum; }}")?;
+    writeln!(
+        out,
+        "    for (uint c = 0u; c < {slice_len}u; ++c) {{ root->out0[base + c * {stride}u] *= inv_sum; }}"
+    )?;
     writeln!(out, "    (void)tg_id; (void)tid; (void)tpg_size; (void)sg_id; (void)lane_id;")
 }
 
@@ -2346,20 +2659,22 @@ fn emit_msl_monoid_update<W: Write>(
 /// Emits clean `@group(0) @binding(0)` parameter/storage structs, synthesized tile and XOR-swizzle
 /// constants with `var<workgroup>` shared-memory staging, and specialized `@compute` kernels for
 /// [`ComputeOp::FusedFlashAttention`], [`ComputeOp::FusedMapReduce`], and [`ComputeOp::MatMul`].
-pub fn emit_cir_wgsl<W: Write>(
+pub fn emit_compute_wgsl<W: Write>(
     graph: &ComputeGraph<'_>,
     schedule: Option<&SynthesizedSchedule>,
     name: &str,
     out: &mut W,
 ) -> fmt::Result {
-    let Some(out_node) = primary_output_node(graph) else {
-        return writeln!(out, "// empty CIR graph: {name}");
-    };
+    let out_node = verify_direct_output(graph)?;
     let tile = GpuTileConfig::from_graph_and_schedule(out_node.op, schedule);
     let num_inputs = count_live_inputs(graph);
     let params_ty = PascalIdent(name);
 
-    writeln!(out, "// Generated by blaze-cir (WGSL, policy: {})", policy_comment(out_node.policy))?;
+    writeln!(
+        out,
+        "// Generated by blaze-gpu-emit (WGSL, policy: {})",
+        policy_comment(out_node.policy)
+    )?;
     writeln!(out, "const TILE_M: u32 = {}u;", tile.tile_m)?;
     writeln!(out, "const TILE_N: u32 = {}u;", tile.tile_n)?;
     writeln!(out, "const TILE_K: u32 = {}u;", tile.tile_k)?;
@@ -2383,9 +2698,14 @@ pub fn emit_cir_wgsl<W: Write>(
     writeln!(out, "@group(0) @binding({out_binding}) var<storage, read_write> out0: array<f32>;")?;
     writeln!(out)?;
 
-    if tile.has_schedule || matches!(out_node.op, ComputeOp::FusedFlashAttention { .. } | ComputeOp::MatMul { .. }) {
+    if tile.has_schedule
+        || matches!(out_node.op, ComputeOp::FusedFlashAttention { .. } | ComputeOp::MatMul { .. })
+    {
         writeln!(out, "fn swizzle_sram_idx(row: u32, col: u32, row_elems: u32) -> u32 {{")?;
-        writeln!(out, "    if (SWIZZLE_BITS == 0u || row_elems < 8u || (row_elems & (row_elems - 1u)) != 0u) {{")?;
+        writeln!(
+            out,
+            "    if (SWIZZLE_BITS == 0u || row_elems < 8u || (row_elems & (row_elems - 1u)) != 0u) {{"
+        )?;
         writeln!(out, "        return row * row_elems + col;")?;
         writeln!(out, "    }}")?;
         writeln!(out, "    let shift_elems: u32 = 2u;")?;
@@ -2393,7 +2713,10 @@ pub fn emit_cir_wgsl<W: Write>(
         writeln!(out, "    let clamped_bits: u32 = min(SWIZZLE_BITS, 30u);")?;
         writeln!(out, "    let req_mask: u32 = (1u << clamped_bits) - 1u;")?;
         writeln!(out, "    let mask: u32 = min(req_mask, max_mask);")?;
-        writeln!(out, "    let swizzled_col: u32 = (col ^ ((row & mask) << shift_elems)) & (row_elems - 1u);")?;
+        writeln!(
+            out,
+            "    let swizzled_col: u32 = (col ^ ((row & mask) << shift_elems)) & (row_elems - 1u);"
+        )?;
         writeln!(out, "    return row * row_elems + swizzled_col;")?;
         writeln!(out, "}}")?;
         writeln!(out)?;
@@ -2425,9 +2748,9 @@ pub fn emit_cir_wgsl<W: Write>(
             )?;
             emit_wgsl_flash_attention(
                 out,
-                input_slot_of(graph, q),
-                input_slot_of(graph, k),
-                input_slot_of(graph, v),
+                input_slot_of(graph, q)?,
+                input_slot_of(graph, k)?,
+                input_slot_of(graph, v)?,
                 seq_len,
                 head_dim,
                 causal,
@@ -2446,7 +2769,7 @@ pub fn emit_cir_wgsl<W: Write>(
             writeln!(out, "fn {name}(@builtin(global_invocation_id) gid: vec3<u32>) {{")?;
             emit_wgsl_fused_map_reduce(
                 out,
-                input_slot_of(graph, input),
+                input_slot_of(graph, input)?,
                 rows,
                 cols,
                 map_op,
@@ -2469,8 +2792,8 @@ pub fn emit_cir_wgsl<W: Write>(
             )?;
             emit_wgsl_matmul(
                 out,
-                input_slot_of(graph, lhs),
-                input_slot_of(graph, rhs),
+                input_slot_of(graph, lhs)?,
+                input_slot_of(graph, rhs)?,
                 m,
                 n,
                 k,
@@ -2501,11 +2824,11 @@ pub fn emit_cir_wgsl<W: Write>(
             out.write_str("u;\n    let col: u32 = idx % ")?;
             put_u32(out, cols)?;
             out.write_str("u;\n    let a: f32 = in")?;
-            put_usize(out, input_slot_of(graph, a))?;
+            put_usize(out, input_slot_of(graph, a)?)?;
             out.write_str("[idx];\n")?;
             if arity == 2 {
                 out.write_str("    let b: f32 = in")?;
-                put_usize(out, input_slot_of(graph, b))?;
+                put_usize(out, input_slot_of(graph, b)?)?;
                 out.write_str("[idx];\n    out0[idx] = ")?;
                 emit_wgsl_elem_expr(out, kind, "a", "b", "row", "col")?;
             } else {
@@ -2514,21 +2837,36 @@ pub fn emit_cir_wgsl<W: Write>(
             }
             out.write_str(";\n}\n")
         }
-        ComputeOp::Softmax { input, rows, cols, .. } => {
-            let in_slot = input_slot_of(graph, input);
+        ComputeOp::Softmax { input, axis, rows, cols } => {
+            let in_slot = input_slot_of(graph, input)?;
+            let columnwise = out_node.shape.rank == 2 && axis == 0;
+            let (slice_count, slice_len, stride) =
+                if columnwise { (cols, rows, cols) } else { (rows, cols, 1) };
             writeln!(out, "@compute @workgroup_size(64, 1, 1)")?;
             writeln!(out, "fn {name}(@builtin(global_invocation_id) gid: vec3<u32>) {{")?;
-            writeln!(out, "    let row: u32 = gid.x;")?;
-            writeln!(out, "    if (row >= {rows}u) {{ return; }}")?;
+            writeln!(out, "    let s: u32 = gid.x;")?;
+            writeln!(out, "    if (s >= {slice_count}u) {{ return; }}")?;
+            if columnwise {
+                writeln!(out, "    let base: u32 = s;")?;
+            } else {
+                writeln!(out, "    let base: u32 = s * {cols}u;")?;
+            }
             writeln!(out, "    var row_max: f32 = -3.40282347e+38;")?;
-            writeln!(out, "    for (var c: u32 = 0u; c < {cols}u; c = c + 1u) {{ row_max = max(row_max, in{in_slot}[row * {cols}u + c]); }}")?;
+            writeln!(
+                out,
+                "    for (var c: u32 = 0u; c < {slice_len}u; c = c + 1u) {{ row_max = max(row_max, in{in_slot}[base + c * {stride}u]); }}"
+            )?;
             writeln!(out, "    var sum_exp: f32 = 0.0;")?;
-            writeln!(out, "    for (var c: u32 = 0u; c < {cols}u; c = c + 1u) {{")?;
-            writeln!(out, "        let w: f32 = exp(in{in_slot}[row * {cols}u + c] - row_max);")?;
-            writeln!(out, "        out0[row * {cols}u + c] = w;")?;
+            writeln!(out, "    for (var c: u32 = 0u; c < {slice_len}u; c = c + 1u) {{")?;
+            writeln!(out, "        let idx: u32 = base + c * {stride}u;")?;
+            writeln!(out, "        let w: f32 = exp(in{in_slot}[idx] - row_max);")?;
+            writeln!(out, "        out0[idx] = w;")?;
             writeln!(out, "        sum_exp = sum_exp + w;")?;
             writeln!(out, "    }}")?;
-            writeln!(out, "    for (var c: u32 = 0u; c < {cols}u; c = c + 1u) {{ out0[row * {cols}u + c] = out0[row * {cols}u + c] / sum_exp; }}")?;
+            writeln!(
+                out,
+                "    if (sum_exp > 0.0) {{ for (var c: u32 = 0u; c < {slice_len}u; c = c + 1u) {{ let idx: u32 = base + c * {stride}u; out0[idx] = out0[idx] / sum_exp; }} }}"
+            )?;
             writeln!(out, "}}")
         }
         ComputeOp::Reduce { input, op, axis } => {
@@ -2539,7 +2877,7 @@ pub fn emit_cir_wgsl<W: Write>(
             writeln!(out, "fn {name}(@builtin(global_invocation_id) gid: vec3<u32>) {{")?;
             emit_wgsl_fused_map_reduce(
                 out,
-                input_slot_of(graph, input),
+                input_slot_of(graph, input)?,
                 rows,
                 cols,
                 ElemOp::Cast,
@@ -2551,14 +2889,14 @@ pub fn emit_cir_wgsl<W: Write>(
             emit_wgsl_copy(out, name, usize::from(slot), out_node.shape.elem_count())
         }
         ComputeOp::Worklist { initial, .. } => {
-            emit_wgsl_copy(out, name, input_slot_of(graph, initial), out_node.shape.elem_count())
+            emit_wgsl_copy(out, name, input_slot_of(graph, initial)?, out_node.shape.elem_count())
         }
         ComputeOp::Fft2d { input, width, height, inverse } => {
             let is_complex = out_node.shape.rank == 3 && out_node.shape.dims[2] == 2;
             emit_wgsl_fft2d(
                 out,
                 name,
-                input_slot_of(graph, input),
+                input_slot_of(graph, input)?,
                 width,
                 height,
                 inverse,
@@ -2568,7 +2906,7 @@ pub fn emit_cir_wgsl<W: Write>(
         ComputeOp::Stencil2d { input, width, height, radius, boundary } => emit_wgsl_stencil2d(
             out,
             name,
-            input_slot_of(graph, input),
+            input_slot_of(graph, input)?,
             width,
             height,
             radius,
@@ -2579,7 +2917,7 @@ pub fn emit_cir_wgsl<W: Write>(
             emit_wgsl_stencil2d(
                 out,
                 name,
-                input_slot_of(graph, input),
+                input_slot_of(graph, input)?,
                 width,
                 height,
                 radius,
@@ -2635,7 +2973,10 @@ fn emit_wgsl_fft2d<W: Write>(
         writeln!(out, "    let _wg: u32 = wg_id.x;")?;
         writeln!(out, "    for (var i: u32 = lid.x; i < {total}u; i = i + WG_X) {{")?;
         if is_complex {
-            writeln!(out, "        s_buf[i] = vec2<f32>(in{in_slot}[i * 2u], in{in_slot}[i * 2u + 1u]);")?;
+            writeln!(
+                out,
+                "        s_buf[i] = vec2<f32>(in{in_slot}[i * 2u], in{in_slot}[i * 2u + 1u]);"
+            )?;
         } else {
             writeln!(out, "        s_buf[i] = vec2<f32>(in{in_slot}[i], 0.0);")?;
         }
@@ -2655,18 +2996,30 @@ fn emit_wgsl_fft2d<W: Write>(
             writeln!(out, "            }}")?;
             writeln!(out, "        }}")?;
             writeln!(out, "        workgroupBarrier();")?;
-            writeln!(out, "        for (var stage_len: u32 = 2u; stage_len <= W; stage_len = stage_len << 1u) {{")?;
+            writeln!(
+                out,
+                "        for (var stage_len: u32 = 2u; stage_len <= W; stage_len = stage_len << 1u) {{"
+            )?;
             writeln!(out, "            let half_len: u32 = stage_len >> 1u;")?;
             writeln!(out, "            for (var b: u32 = lid.x; b < (W >> 1u); b = b + WG_X) {{")?;
             writeln!(out, "                let grp: u32 = b / half_len;")?;
             writeln!(out, "                let k: u32 = b - grp * half_len;")?;
             writeln!(out, "                let i0: u32 = row_off + grp * stage_len + k;")?;
             writeln!(out, "                let i1: u32 = i0 + half_len;")?;
-            writeln!(out, "                let angle: f32 = SIGN * TWO_PI * f32(k) / f32(stage_len);")?;
-            writeln!(out, "                let tw: vec2<f32> = vec2<f32>(cos(angle), sin(angle));")?;
+            writeln!(
+                out,
+                "                let angle: f32 = SIGN * TWO_PI * f32(k) / f32(stage_len);"
+            )?;
+            writeln!(
+                out,
+                "                let tw: vec2<f32> = vec2<f32>(cos(angle), sin(angle));"
+            )?;
             writeln!(out, "                let u: vec2<f32> = s_buf[i0];")?;
             writeln!(out, "                let v: vec2<f32> = s_buf[i1];")?;
-            writeln!(out, "                let tv: vec2<f32> = vec2<f32>(v.x * tw.x - v.y * tw.y, v.x * tw.y + v.y * tw.x);")?;
+            writeln!(
+                out,
+                "                let tv: vec2<f32> = vec2<f32>(v.x * tw.x - v.y * tw.y, v.x * tw.y + v.y * tw.x);"
+            )?;
             writeln!(out, "                s_buf[i0] = u + tv;")?;
             writeln!(out, "                s_buf[i1] = u - tv;")?;
             writeln!(out, "            }}")?;
@@ -2687,18 +3040,30 @@ fn emit_wgsl_fft2d<W: Write>(
             writeln!(out, "            }}")?;
             writeln!(out, "        }}")?;
             writeln!(out, "        workgroupBarrier();")?;
-            writeln!(out, "        for (var stage_len: u32 = 2u; stage_len <= H; stage_len = stage_len << 1u) {{")?;
+            writeln!(
+                out,
+                "        for (var stage_len: u32 = 2u; stage_len <= H; stage_len = stage_len << 1u) {{"
+            )?;
             writeln!(out, "            let half_len: u32 = stage_len >> 1u;")?;
             writeln!(out, "            for (var b: u32 = lid.x; b < (H >> 1u); b = b + WG_X) {{")?;
             writeln!(out, "                let grp: u32 = b / half_len;")?;
             writeln!(out, "                let k: u32 = b - grp * half_len;")?;
             writeln!(out, "                let y0: u32 = grp * stage_len + k;")?;
             writeln!(out, "                let y1: u32 = y0 + half_len;")?;
-            writeln!(out, "                let angle: f32 = SIGN * TWO_PI * f32(k) / f32(stage_len);")?;
-            writeln!(out, "                let tw: vec2<f32> = vec2<f32>(cos(angle), sin(angle));")?;
+            writeln!(
+                out,
+                "                let angle: f32 = SIGN * TWO_PI * f32(k) / f32(stage_len);"
+            )?;
+            writeln!(
+                out,
+                "                let tw: vec2<f32> = vec2<f32>(cos(angle), sin(angle));"
+            )?;
             writeln!(out, "                let u: vec2<f32> = s_buf[y0 * W + x];")?;
             writeln!(out, "                let v: vec2<f32> = s_buf[y1 * W + x];")?;
-            writeln!(out, "                let tv: vec2<f32> = vec2<f32>(v.x * tw.x - v.y * tw.y, v.x * tw.y + v.y * tw.x);")?;
+            writeln!(
+                out,
+                "                let tv: vec2<f32> = vec2<f32>(v.x * tw.x - v.y * tw.y, v.x * tw.y + v.y * tw.x);"
+            )?;
             writeln!(out, "                s_buf[y0 * W + x] = u + tv;")?;
             writeln!(out, "                s_buf[y1 * W + x] = u - tv;")?;
             writeln!(out, "            }}")?;
@@ -2736,25 +3101,40 @@ fn emit_wgsl_fft2d<W: Write>(
         }
         if is_complex {
             writeln!(out, "            let g: u32 = (row_off + x) * 2u;")?;
-            writeln!(out, "            s_buf[rev] = vec2<f32>(in{in_slot}[g], in{in_slot}[g + 1u]);")?;
+            writeln!(
+                out,
+                "            s_buf[rev] = vec2<f32>(in{in_slot}[g], in{in_slot}[g + 1u]);"
+            )?;
         } else {
             writeln!(out, "            s_buf[rev] = vec2<f32>(in{in_slot}[row_off + x], 0.0);")?;
         }
         writeln!(out, "        }}")?;
         writeln!(out, "        workgroupBarrier();")?;
         if width > 1 {
-            writeln!(out, "        for (var stage_len: u32 = 2u; stage_len <= W; stage_len = stage_len << 1u) {{")?;
+            writeln!(
+                out,
+                "        for (var stage_len: u32 = 2u; stage_len <= W; stage_len = stage_len << 1u) {{"
+            )?;
             writeln!(out, "            let half_len: u32 = stage_len >> 1u;")?;
             writeln!(out, "            for (var b: u32 = lid.x; b < (W >> 1u); b = b + WG_X) {{")?;
             writeln!(out, "                let grp: u32 = b / half_len;")?;
             writeln!(out, "                let k: u32 = b - grp * half_len;")?;
             writeln!(out, "                let i0: u32 = grp * stage_len + k;")?;
             writeln!(out, "                let i1: u32 = i0 + half_len;")?;
-            writeln!(out, "                let angle: f32 = SIGN * TWO_PI * f32(k) / f32(stage_len);")?;
-            writeln!(out, "                let tw: vec2<f32> = vec2<f32>(cos(angle), sin(angle));")?;
+            writeln!(
+                out,
+                "                let angle: f32 = SIGN * TWO_PI * f32(k) / f32(stage_len);"
+            )?;
+            writeln!(
+                out,
+                "                let tw: vec2<f32> = vec2<f32>(cos(angle), sin(angle));"
+            )?;
             writeln!(out, "                let u: vec2<f32> = s_buf[i0];")?;
             writeln!(out, "                let v: vec2<f32> = s_buf[i1];")?;
-            writeln!(out, "                let tv: vec2<f32> = vec2<f32>(v.x * tw.x - v.y * tw.y, v.x * tw.y + v.y * tw.x);")?;
+            writeln!(
+                out,
+                "                let tv: vec2<f32> = vec2<f32>(v.x * tw.x - v.y * tw.y, v.x * tw.y + v.y * tw.x);"
+            )?;
             writeln!(out, "                s_buf[i0] = u + tv;")?;
             writeln!(out, "                s_buf[i1] = u - tv;")?;
             writeln!(out, "            }}")?;
@@ -2787,25 +3167,40 @@ fn emit_wgsl_fft2d<W: Write>(
         }
         if is_complex {
             writeln!(out, "            let g: u32 = (y * W + col) * 2u;")?;
-            writeln!(out, "            s_buf[rev] = vec2<f32>(in{in_slot}[g], in{in_slot}[g + 1u]);")?;
+            writeln!(
+                out,
+                "            s_buf[rev] = vec2<f32>(in{in_slot}[g], in{in_slot}[g + 1u]);"
+            )?;
         } else {
             writeln!(out, "            s_buf[rev] = vec2<f32>(in{in_slot}[y * W + col], 0.0);")?;
         }
         writeln!(out, "        }}")?;
         writeln!(out, "        workgroupBarrier();")?;
         if height > 1 {
-            writeln!(out, "        for (var stage_len: u32 = 2u; stage_len <= H; stage_len = stage_len << 1u) {{")?;
+            writeln!(
+                out,
+                "        for (var stage_len: u32 = 2u; stage_len <= H; stage_len = stage_len << 1u) {{"
+            )?;
             writeln!(out, "            let half_len: u32 = stage_len >> 1u;")?;
             writeln!(out, "            for (var b: u32 = lid.x; b < (H >> 1u); b = b + WG_X) {{")?;
             writeln!(out, "                let grp: u32 = b / half_len;")?;
             writeln!(out, "                let k: u32 = b - grp * half_len;")?;
             writeln!(out, "                let i0: u32 = grp * stage_len + k;")?;
             writeln!(out, "                let i1: u32 = i0 + half_len;")?;
-            writeln!(out, "                let angle: f32 = SIGN * TWO_PI * f32(k) / f32(stage_len);")?;
-            writeln!(out, "                let tw: vec2<f32> = vec2<f32>(cos(angle), sin(angle));")?;
+            writeln!(
+                out,
+                "                let angle: f32 = SIGN * TWO_PI * f32(k) / f32(stage_len);"
+            )?;
+            writeln!(
+                out,
+                "                let tw: vec2<f32> = vec2<f32>(cos(angle), sin(angle));"
+            )?;
             writeln!(out, "                let u: vec2<f32> = s_buf[i0];")?;
             writeln!(out, "                let v: vec2<f32> = s_buf[i1];")?;
-            writeln!(out, "                let tv: vec2<f32> = vec2<f32>(v.x * tw.x - v.y * tw.y, v.x * tw.y + v.y * tw.x);")?;
+            writeln!(
+                out,
+                "                let tv: vec2<f32> = vec2<f32>(v.x * tw.x - v.y * tw.y, v.x * tw.y + v.y * tw.x);"
+            )?;
             writeln!(out, "                s_buf[i0] = u + tv;")?;
             writeln!(out, "                s_buf[i1] = u - tv;")?;
             writeln!(out, "            }}")?;
@@ -2833,7 +3228,6 @@ fn emit_wgsl_fft2d<W: Write>(
 
 /// Emits a tiled `var<workgroup>` halo-cached 2D stencil kernel in WGSL (with optional fused
 /// inline elementwise map eliminating the intermediate DRAM spill).
-#[allow(clippy::too_many_arguments)]
 fn emit_wgsl_stencil2d<W: Write>(
     out: &mut W,
     name: &str,
@@ -2906,7 +3300,10 @@ fn emit_wgsl_boundary_resolve<W: Write>(
 ) -> fmt::Result {
     match boundary {
         BoundaryMode::Clamp => {
-            writeln!(out, "            let {dst}: u32 = u32(clamp({coord}, 0i, i32({extent}) - 1i));")
+            writeln!(
+                out,
+                "            let {dst}: u32 = u32(clamp({coord}, 0i, i32({extent}) - 1i));"
+            )
         }
         BoundaryMode::Wrap => {
             writeln!(
@@ -3049,14 +3446,23 @@ fn emit_wgsl_matmul<W: Write>(
     writeln!(out, "    for (var kb: u32 = 0u; kb < {k}u; kb = kb + TILE_K) {{")?;
     writeln!(out, "        for (var tk: u32 = lid.x; tk < TILE_K; tk = tk + TILE_N) {{")?;
     writeln!(out, "            let a_idx: u32 = swizzle_sram_idx(lid.y, tk, TILE_K);")?;
-    writeln!(out, "            smem_a[a_idx] = select(0.0, in{lhs_slot}[row * {k}u + kb + tk], row < {m}u && (kb + tk) < {k}u);")?;
+    writeln!(
+        out,
+        "            smem_a[a_idx] = select(0.0, in{lhs_slot}[row * {k}u + kb + tk], row < {m}u && (kb + tk) < {k}u);"
+    )?;
     writeln!(out, "        }}")?;
     writeln!(out, "        for (var tk: u32 = lid.y; tk < TILE_K; tk = tk + TILE_M) {{")?;
     writeln!(out, "            let b_idx: u32 = swizzle_sram_idx(tk, lid.x, TILE_N);")?;
     if transpose_rhs {
-        writeln!(out, "            smem_b[b_idx] = select(0.0, in{rhs_slot}[col * {k}u + kb + tk], col < {n}u && (kb + tk) < {k}u);")?;
+        writeln!(
+            out,
+            "            smem_b[b_idx] = select(0.0, in{rhs_slot}[col * {k}u + kb + tk], col < {n}u && (kb + tk) < {k}u);"
+        )?;
     } else {
-        writeln!(out, "            smem_b[b_idx] = select(0.0, in{rhs_slot}[(kb + tk) * {n}u + col], (kb + tk) < {k}u && col < {n}u);")?;
+        writeln!(
+            out,
+            "            smem_b[b_idx] = select(0.0, in{rhs_slot}[(kb + tk) * {n}u + col], (kb + tk) < {k}u && col < {n}u);"
+        )?;
     }
     writeln!(out, "        }}")?;
     writeln!(out, "        workgroupBarrier();")?;
@@ -3248,7 +3654,7 @@ pub fn emit_looplet_msl<W: Write>(
     let num_inputs = program.input_slot_count();
 
     out.write_str(
-        "// Generated by blaze-cir (MSL Finch 8-Looplet kernel)\n#include <metal_stdlib>\nusing namespace metal;\n\nstruct ",
+        "// Generated by blaze-gpu-emit (MSL Finch 8-Looplet kernel)\n#include <metal_stdlib>\nusing namespace metal;\n\nstruct ",
     )?;
     put_pascal_ident(out, name)?;
     out.write_str("Root {\n")?;
@@ -3408,7 +3814,9 @@ fn emit_msl_looplet_iter<W: Write>(
                         put_u32(out, pos)?;
                         out.write_str("u; p < ")?;
                         put_u32(out, nnz)?;
-                        out.write_str("u; ++p) {\n            uint c = coords[p];\n            if (c >= ")?;
+                        out.write_str(
+                            "u; ++p) {\n            uint c = coords[p];\n            if (c >= ",
+                        )?;
                         put_u32(out, node.hi)?;
                         out.write_str("u) { break; }\n            if (c >= ")?;
                         put_u32(out, node.lo)?;
@@ -3448,7 +3856,9 @@ fn emit_msl_looplet_iter<W: Write>(
                         put_u32(out, stride)?;
                         out.write_str("u; }\n        for (; p < ")?;
                         put_u32(out, nnz)?;
-                        out.write_str("u; ++p) {\n            uint c = coords[p];\n            if (c >= ")?;
+                        out.write_str(
+                            "u; ++p) {\n            uint c = coords[p];\n            if (c >= ",
+                        )?;
                         put_u32(out, node.hi)?;
                         out.write_str("u) { break; }\n            if (c >= ")?;
                         put_u32(out, node.lo)?;
@@ -3538,7 +3948,9 @@ fn emit_msl_looplet_iter<W: Write>(
                                     put_u32(out, gallop)?;
                                     out.write_str("u] < ca) { pb += ")?;
                                     put_u32(out, gallop)?;
-                                    out.write_str("u; } else { ++pb; }\n            }\n        }\n    }\n")?;
+                                    out.write_str(
+                                        "u; } else { ++pb; }\n            }\n        }\n    }\n",
+                                    )?;
                                     continue;
                                 }
                                 _ => {}
@@ -3608,7 +4020,7 @@ pub fn emit_looplet_wgsl<W: Write>(
     };
     let num_inputs = program.input_slot_count();
 
-    out.write_str("// Generated by blaze-cir (WGSL Finch 8-Looplet kernel)\nstruct ")?;
+    out.write_str("// Generated by blaze-gpu-emit (WGSL Finch 8-Looplet kernel)\nstruct ")?;
     put_pascal_ident(out, name)?;
     out.write_str(
         "Params {\n    lo: u32,\n    hi: u32,\n    pad0: u32,\n    pad1: u32,\n};\n\n@group(0) @binding(0) var<uniform> params: ",
@@ -3626,9 +4038,13 @@ pub fn emit_looplet_wgsl<W: Write>(
     let out_binding = num_inputs + 1;
     out.write_str("@group(0) @binding(")?;
     put_usize(out, out_binding)?;
-    out.write_str(") var<storage, read_write> out0: array<f32>;\n\n@compute @workgroup_size(64, 1, 1)\nfn ")?;
+    out.write_str(
+        ") var<storage, read_write> out0: array<f32>;\n\n@compute @workgroup_size(64, 1, 1)\nfn ",
+    )?;
     out.write_str(name)?;
-    out.write_str("(@builtin(global_invocation_id) gid: vec3<u32>) {\n    let idx: u32 = gid.x;\n")?;
+    out.write_str(
+        "(@builtin(global_invocation_id) gid: vec3<u32>) {\n    let idx: u32 = gid.x;\n",
+    )?;
     emit_wgsl_looplet_iter(program, root_id, out)?;
     out.write_str("}\n")
 }
@@ -3769,7 +4185,9 @@ fn emit_wgsl_looplet_iter<W: Write>(
                         put_u32(out, pos)?;
                         out.write_str("u; p < ")?;
                         put_u32(out, nnz)?;
-                        out.write_str("u; p = p + 1u) {\n            let c: u32 = bitcast<u32>(in")?;
+                        out.write_str(
+                            "u; p = p + 1u) {\n            let c: u32 = bitcast<u32>(in",
+                        )?;
                         put_u16(out, idx_slot)?;
                         out.write_str("[p]);\n            if (c >= ")?;
                         put_u32(out, node.hi)?;
@@ -3809,7 +4227,9 @@ fn emit_wgsl_looplet_iter<W: Write>(
                         put_u32(out, stride)?;
                         out.write_str("u; }\n        for (; p < ")?;
                         put_u32(out, nnz)?;
-                        out.write_str("u; p = p + 1u) {\n            let c: u32 = bitcast<u32>(in")?;
+                        out.write_str(
+                            "u; p = p + 1u) {\n            let c: u32 = bitcast<u32>(in",
+                        )?;
                         put_u16(out, idx_slot)?;
                         out.write_str("[p]);\n            if (c >= ")?;
                         put_u32(out, node.hi)?;

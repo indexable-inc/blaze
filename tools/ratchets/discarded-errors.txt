@@ -39,7 +39,6 @@ blaze-cbor	3
 blaze-cc	20
 blaze-cert	162
 blaze-check	2
-blaze-cir	8
 blaze-cli	2638
 blaze-cli-spec	17
 blaze-code	3

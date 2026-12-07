@@ -393,7 +393,6 @@ blaze-cbor = { path = "crates/blaze-cbor" }
 blaze-cc = { path = "crates/blaze-cc" }
 blaze-cert = { path = "crates/blaze-cert" }
 blaze-check = { path = "crates/blaze-check" }
-blaze-cir = { path = "crates/blaze-cir" }
 blaze-cli = { path = "crates/blaze-cli" }
 blaze-cli-spec = { path = "crates/blaze-cli-spec" }
 blaze-code = { path = "crates/blaze-code" }
@@ -436,7 +435,6 @@ blaze-h2 = { path = "crates/blaze-h2" }
 blaze-hash = { path = "crates/blaze-hash", features = ["shared"] }
 blaze-hashcons = { path = "crates/blaze-hashcons" }
 blaze-hex = { path = "crates/blaze-hex" }
-blaze-hlir = { path = "crates/blaze-hlir" }
 blaze-http = { path = "crates/blaze-http", default-features = false }
 blaze-hw-probe = { path = "crates/blaze-hw-probe" }
 blaze-id = { path = "crates/blaze-id" }

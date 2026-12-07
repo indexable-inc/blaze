@@ -4,9 +4,14 @@
 use core::alloc::Allocator;
 use core::fmt;
 
+use blaze_air::gpu::{
+    BoundaryMode, ComputeGraph, ComputeGraphError, ComputeNode, ComputeNodeId, ComputeOp, ElemOp,
+    IndexSpace, LoopletId, LoopletKind, LoopletNode, LoopletProgram, MonoidOp, NumericPolicy,
+    ScalarTy, Shape,
+};
 use blaze_hw_probe::SynthesizedSchedule;
 use blaze_lir::builder::{BuildError, Builder, Full, MemAttrs, Param, Variadic};
-use blaze_lir::flags::{Flags, IntCond};
+use blaze_lir::flags::{Flags, FloatCond, IntCond};
 use blaze_lir::func::{Block, BlockKind, Conv, Func, SlotKind, Value};
 use blaze_lir::numeric::{
     FloatContractViolation, NumericContractMask, NumericPassStats, apply_numeric_contract,
@@ -16,19 +21,16 @@ use blaze_lir::op::Op;
 use blaze_lir::ty::Ty;
 use blaze_lir::verify::{VerifyError, verify_in};
 
-use crate::ir::{
-    BoundaryMode, CirError, ComputeGraph, ComputeNode, ComputeOp, ElemOp, IndexSpace, LoopletId,
-    LoopletKind, LoopletProgram, MonoidOp, NodeId, NumericPolicy,
-};
+use crate::compute_gpu::count_live_inputs;
 
 /// Maximum supported input + output pointer parameters on one lowered LIR compute kernel.
 const MAX_LIR_PARAMS: usize = 65;
-/// Maximum number of CIR nodes tracked in fixed-capacity stack pointer table during lowering.
+/// Maximum number of compute nodes tracked in the fixed-capacity stack pointer table.
 const MAX_LOWER_NODES: usize = 256;
 
 /// Output of lowering a [`ComputeGraph`] to verified CPU [`blaze_lir::Func`].
 #[derive(Debug)]
-pub struct LirLowerResult<A: Allocator> {
+pub struct ComputeLirResult<A: Allocator> {
     pub func: Func<A>,
     pub numeric_stats: NumericPassStats,
     pub tile_m: u32,
@@ -38,13 +40,19 @@ pub struct LirLowerResult<A: Allocator> {
 
 /// Typed error returned by [`lower_graph_to_lir`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum LirLowerError {
-    /// Input CIR graph failed structural, shape, or policy verification.
-    InvalidGraph(CirError),
+pub enum ComputeLirError {
+    /// Input compute graph failed structural, shape, or policy verification.
+    InvalidGraph(ComputeGraphError),
+    /// The one-output kernel ABI cannot represent this graph's outputs.
+    OutputCount { count: usize },
+    /// The direct CPU lowerer uses f32 storage and arithmetic.
+    UnsupportedScalar { node: ComputeNodeId, ty: ScalarTy },
+    /// Direct CPU LIR lowering has no FFT implementation.
+    UnsupportedFft2d { node: ComputeNodeId },
     /// Graph exceeded fixed parameter or node table capacity.
     CapacityExceeded { kind: &'static str, max: usize },
     /// An intermediate buffer size overflowed 32-bit LIR stack slot size.
-    BufferSizeOverflow { node: NodeId },
+    BufferSizeOverflow { node: ComputeNodeId },
     /// LIR builder failed to construct the function.
     Build(BuildError),
     /// Generated LIR failed structural/type/dominance verification.
@@ -53,28 +61,42 @@ pub enum LirLowerError {
     ContractViolation(FloatContractViolation),
 }
 
-impl fmt::Display for LirLowerError {
+impl fmt::Display for ComputeLirError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match *self {
-            Self::InvalidGraph(err) => write!(f, "CIR->LIR lowering failed: invalid graph: {err}"),
+            Self::InvalidGraph(err) => {
+                write!(f, "compute LIR lowering failed: invalid graph: {err}")
+            }
+            Self::OutputCount { count } => {
+                write!(f, "compute LIR lowering needs exactly one output, got {count}")
+            }
+            Self::UnsupportedScalar { node, ty } => {
+                write!(f, "compute LIR lowering needs f32 storage, got {ty:?} at {node:?}")
+            }
+            Self::UnsupportedFft2d { node } => {
+                write!(f, "compute LIR lowering does not implement FFT at {node:?}")
+            }
             Self::CapacityExceeded { kind, max } => {
-                write!(f, "CIR->LIR lowering failed: exceeded max {max} {kind}")
+                write!(f, "compute LIR lowering failed: exceeded max {max} {kind}")
             }
             Self::BufferSizeOverflow { node } => {
-                write!(f, "CIR->LIR lowering failed: intermediate node {node:?} overflows u32 slot")
+                write!(
+                    f,
+                    "compute LIR lowering failed: intermediate node {node:?} overflows u32 slot"
+                )
             }
-            Self::Build(err) => write!(f, "CIR->LIR lowering failed in LIR builder: {err}"),
-            Self::Verify(err) => write!(f, "CIR->LIR lowering failed LIR verification: {err}"),
+            Self::Build(err) => write!(f, "compute LIR lowering failed in LIR builder: {err}"),
+            Self::Verify(err) => write!(f, "compute LIR lowering failed LIR verification: {err}"),
             Self::ContractViolation(err) => {
-                write!(f, "CIR->LIR lowering failed numeric contract verification: {err}")
+                write!(f, "compute LIR lowering failed numeric contract verification: {err}")
             }
         }
     }
 }
 
-impl core::error::Error for LirLowerError {}
+impl core::error::Error for ComputeLirError {}
 
-/// Translates a CIR [`NumericPolicy`] into LIR's [`NumericContractMask`] fast-math bitmask.
+/// Translates a compute [`NumericPolicy`] into LIR's [`NumericContractMask`] fast-math bitmask.
 ///
 /// Bit mapping:
 /// - `policy.reassociate && !policy.deterministic` -> [`Flags::REASSOC`]
@@ -107,32 +129,38 @@ pub fn lower_graph_to_lir<A: Allocator + Clone>(
     graph: &ComputeGraph<'_>,
     schedule: Option<&SynthesizedSchedule>,
     alloc: A,
-) -> Result<LirLowerResult<A>, LirLowerError> {
-    graph.verify().map_err(LirLowerError::InvalidGraph)?;
+) -> Result<ComputeLirResult<A>, ComputeLirError> {
+    graph.verify().map_err(ComputeLirError::InvalidGraph)?;
 
     let nodes = graph.nodes();
     if nodes.len() > MAX_LOWER_NODES {
-        return Err(LirLowerError::CapacityExceeded { kind: "CIR nodes", max: MAX_LOWER_NODES });
+        return Err(ComputeLirError::CapacityExceeded {
+            kind: "compute nodes",
+            max: MAX_LOWER_NODES,
+        });
     }
 
-    let primary_out = graph.outputs()[0];
+    let &[primary_out] = graph.outputs() else {
+        return Err(ComputeLirError::OutputCount { count: graph.outputs().len() });
+    };
+    for (idx, node) in nodes.iter().enumerate() {
+        let id = ComputeNodeId(idx as u32);
+        if !graph.is_dead(id) && node.ty != ScalarTy::F32 {
+            return Err(ComputeLirError::UnsupportedScalar { node: id, ty: node.ty });
+        }
+    }
     let effective_policy = effective_graph_policy(graph, primary_out);
     let mask = policy_to_lir_contract_mask(effective_policy);
     let (tile_m, tile_n, tile_k) = select_tiles(graph, primary_out, schedule);
 
     // Count input slots needed for the kernel signature.
-    let mut input_slot_count: usize = 0;
-    for (idx, node) in nodes.iter().enumerate() {
-        if graph.is_dead(NodeId(idx as u32)) {
-            continue;
-        }
-        if let ComputeOp::Input { slot, .. } = node.op {
-            input_slot_count = input_slot_count.max(usize::from(slot) + 1);
-        }
-    }
+    let input_slot_count = count_live_inputs(graph);
     let param_count = input_slot_count + 1; // inputs[0..N] + out_ptr
     if param_count > MAX_LIR_PARAMS {
-        return Err(LirLowerError::CapacityExceeded { kind: "kernel params", max: MAX_LIR_PARAMS });
+        return Err(ComputeLirError::CapacityExceeded {
+            kind: "kernel params",
+            max: MAX_LIR_PARAMS,
+        });
     }
 
     let mut params = [Param::of(Ty::PTR); MAX_LIR_PARAMS];
@@ -166,7 +194,7 @@ pub fn lower_graph_to_lir<A: Allocator + Clone>(
     // Assign a dominating buffer pointer in `entry` for every live node.
     let mut node_ptrs = [Value(0); MAX_LOWER_NODES];
     for (idx, node) in nodes.iter().enumerate() {
-        let id = NodeId(idx as u32);
+        let id = ComputeNodeId(idx as u32);
         if graph.is_dead(id) {
             continue;
         }
@@ -176,8 +204,8 @@ pub fn lower_graph_to_lir<A: Allocator + Clone>(
             out_ptr
         } else {
             let bytes = node.shape.elem_count().saturating_mul(4).max(4);
-            let size_u32 =
-                u32::try_from(bytes).map_err(|_| LirLowerError::BufferSizeOverflow { node: id })?;
+            let size_u32 = u32::try_from(bytes)
+                .map_err(|_| ComputeLirError::BufferSizeOverflow { node: id })?;
             let slot = b.slot(size_u32, 2, SlotKind::Temp);
             b.slot_addr(slot)
         };
@@ -185,7 +213,7 @@ pub fn lower_graph_to_lir<A: Allocator + Clone>(
 
     // Lower every live compute node in topological order.
     for (idx, node) in nodes.iter().enumerate() {
-        let id = NodeId(idx as u32);
+        let id = ComputeNodeId(idx as u32);
         if graph.is_dead(id) {
             continue;
         }
@@ -262,13 +290,15 @@ pub fn lower_graph_to_lir<A: Allocator + Clone>(
                     &consts,
                 );
             }
-            ComputeOp::Softmax { input, rows, cols, .. } => {
+            ComputeOp::Softmax { input, axis, rows, cols } => {
+                let columnwise = node.shape.rank == 2 && axis == 0;
                 emit_softmax(
                     &mut b,
                     node_ptrs[input.index()],
                     dst_ptr,
                     rows,
                     cols,
+                    columnwise,
                     contract_fma,
                     &consts,
                 );
@@ -301,27 +331,17 @@ pub fn lower_graph_to_lir<A: Allocator + Clone>(
                     &consts,
                 );
             }
-            ComputeOp::Worklist { initial, max_waves, .. } => {
-                emit_worklist(
+            ComputeOp::Worklist { initial, .. } => {
+                emit_copy_loop(
                     &mut b,
                     node_ptrs[initial.index()],
                     dst_ptr,
                     node.shape.elem_count(),
-                    max_waves,
                     &consts,
                 );
             }
-            ComputeOp::Fft2d { input, width, height, inverse } => {
-                emit_fft2d(
-                    &mut b,
-                    node_ptrs[input.index()],
-                    dst_ptr,
-                    node.shape.elem_count(),
-                    width,
-                    height,
-                    inverse,
-                    &consts,
-                );
+            ComputeOp::Fft2d { .. } => {
+                return Err(ComputeLirError::UnsupportedFft2d { node: id });
             }
             ComputeOp::Stencil2d { input, width, height, radius, boundary } => {
                 emit_stencil2d(
@@ -355,21 +375,21 @@ pub fn lower_graph_to_lir<A: Allocator + Clone>(
     }
 
     b.ret(&[]);
-    let mut func = b.finish().map_err(LirLowerError::Build)?;
+    let mut func = b.finish().map_err(ComputeLirError::Build)?;
     let numeric_stats = apply_numeric_contract(&mut func, mask);
 
-    let _verified = verify_in(func.view(), alloc).map_err(LirLowerError::Verify)?;
-    verify_float_contract(&func.view(), mask).map_err(LirLowerError::ContractViolation)?;
+    let _verified = verify_in(func.view(), alloc).map_err(ComputeLirError::Verify)?;
+    verify_float_contract(&func.view(), mask).map_err(ComputeLirError::ContractViolation)?;
 
-    Ok(LirLowerResult { func, numeric_stats, tile_m, tile_n, tile_k })
+    Ok(ComputeLirResult { func, numeric_stats, tile_m, tile_n, tile_k })
 }
 
 /// Computes the conservative meet of [`NumericPolicy`] across all live compute nodes so fast-math
 /// promises are never granted unless every live compute node permits them.
-fn effective_graph_policy(graph: &ComputeGraph<'_>, primary_out: NodeId) -> NumericPolicy {
+fn effective_graph_policy(graph: &ComputeGraph<'_>, primary_out: ComputeNodeId) -> NumericPolicy {
     let mut acc: Option<NumericPolicy> = None;
     for (idx, node) in graph.nodes().iter().enumerate() {
-        if graph.is_dead(NodeId(idx as u32)) || matches!(node.op, ComputeOp::Input { .. }) {
+        if graph.is_dead(ComputeNodeId(idx as u32)) || matches!(node.op, ComputeOp::Input { .. }) {
             continue;
         }
         acc = Some(match acc {
@@ -383,13 +403,12 @@ fn effective_graph_policy(graph: &ComputeGraph<'_>, primary_out: NodeId) -> Nume
             },
         });
     }
-    acc.or_else(|| graph.node(primary_out).map(|n| n.policy))
-        .unwrap_or(NumericPolicy::STRICT)
+    acc.or_else(|| graph.node(primary_out).map(|n| n.policy)).unwrap_or(NumericPolicy::STRICT)
 }
 
 fn select_tiles(
     graph: &ComputeGraph<'_>,
-    primary_out: NodeId,
+    primary_out: ComputeNodeId,
     schedule: Option<&SynthesizedSchedule>,
 ) -> (u32, u32, u32) {
     if let Some(s) = schedule {
@@ -399,9 +418,7 @@ fn select_tiles(
         Some(ComputeOp::FusedFlashAttention { seq_len, tile_k, .. }) => {
             (seq_len.clamp(1, 16), seq_len.clamp(1, 16), tile_k.max(1))
         }
-        Some(ComputeOp::MatMul { m, n, k, .. }) => {
-            (m.clamp(1, 32), n.clamp(1, 32), k.clamp(1, 32))
-        }
+        Some(ComputeOp::MatMul { m, n, k, .. }) => (m.clamp(1, 32), n.clamp(1, 32), k.clamp(1, 32)),
         Some(ComputeOp::Fft2d { width, height, .. }) => {
             (height.clamp(1, 32), width.clamp(1, 32), 1)
         }
@@ -529,8 +546,7 @@ fn emit_copy_loop<A: Allocator + Clone>(
 
     b.begin(body);
     let v = emit_load_at(b, src_ptr, idx, c);
-    let keep = b.binary(Op::Fadd, Flags::NONE, v, c.f_zero);
-    emit_store_at(b, keep, dst_ptr, idx, c);
+    emit_store_at(b, v, dst_ptr, idx, c);
     let next = b.binary(Op::Add, Flags::NONE, idx, c.i_one);
     b.jump((hdr, &[next]));
 
@@ -586,12 +602,7 @@ fn emit_flash_attention<A: Allocator + Clone>(
     b.begin(zero_hdr);
     let dz = b.param(Ty::I64);
     let dz_cond = b.icmp(IntCond::Ult, dz, c_hd);
-    b.br(
-        Flags::NONE,
-        dz_cond,
-        (zero_body, &[]),
-        (kb_hdr, &[c.i_zero, c.f_neg_inf, c.f_zero]),
-    );
+    b.br(Flags::NONE, dz_cond, (zero_body, &[]), (kb_hdr, &[c.i_zero, c.f_neg_inf, c.f_zero]));
 
     b.begin(zero_body);
     let z_idx = b.binary(Op::Add, Flags::NONE, i_row_base, dz);
@@ -895,10 +906,13 @@ fn emit_softmax<A: Allocator + Clone>(
     dst_ptr: Value,
     rows: u32,
     cols: u32,
+    columnwise: bool,
     contract_fma: bool,
     c: &EntryConsts,
 ) {
-    let c_rows = b.iconst(Ty::I64, u128::from(rows));
+    let (slice_count, slice_len) = if columnwise { (cols, rows) } else { (rows, cols) };
+    let c_slice_count = b.iconst(Ty::I64, u128::from(slice_count));
+    let c_slice_len = b.iconst(Ty::I64, u128::from(slice_len));
     let c_cols = b.iconst(Ty::I64, u128::from(cols));
 
     let r_hdr = b.create_block(BlockKind::Normal);
@@ -915,19 +929,24 @@ fn emit_softmax<A: Allocator + Clone>(
 
     b.begin(r_hdr);
     let r = b.param(Ty::I64);
-    let r_cond = b.icmp(IntCond::Ult, r, c_rows);
-    let row_base = b.binary(Op::Mul, Flags::NONE, r, c_cols);
+    let r_cond = b.icmp(IntCond::Ult, r, c_slice_count);
+    let base = if columnwise { r } else { b.binary(Op::Mul, Flags::NONE, r, c_cols) };
+    let elem_index = |b: &mut Builder<A, Full>, offset| {
+        let offset =
+            if columnwise { b.binary(Op::Mul, Flags::NONE, offset, c_cols) } else { offset };
+        b.binary(Op::Add, Flags::NONE, base, offset)
+    };
     b.br(Flags::NONE, r_cond, (max_hdr, &[c.i_zero, c.f_neg_inf]), (done, &[]));
 
     // Pass 1: row maximum.
     b.begin(max_hdr);
     let cm = b.param(Ty::I64);
     let rmax = b.param(Ty::F32);
-    let cm_cond = b.icmp(IntCond::Ult, cm, c_cols);
+    let cm_cond = b.icmp(IntCond::Ult, cm, c_slice_len);
     b.br(Flags::NONE, cm_cond, (max_body, &[]), (exp_hdr, &[c.i_zero, c.f_zero, rmax]));
 
     b.begin(max_body);
-    let m_idx = b.binary(Op::Add, Flags::NONE, row_base, cm);
+    let m_idx = elem_index(b, cm);
     let mv = emit_load_at(b, src_ptr, m_idx, c);
     let rmax_next = b.binary(Op::FmaxNum, Flags::NONE, rmax, mv);
     let cm_next = b.binary(Op::Add, Flags::NONE, cm, c.i_one);
@@ -938,14 +957,16 @@ fn emit_softmax<A: Allocator + Clone>(
     let ce = b.param(Ty::I64);
     let sum_e = b.param(Ty::F32);
     let row_max_val = b.param(Ty::F32);
-    let ce_cond = b.icmp(IntCond::Ult, ce, c_cols);
+    let ce_cond = b.icmp(IntCond::Ult, ce, c_slice_len);
     b.br(Flags::NONE, ce_cond, (exp_body, &[]), (norm_hdr, &[c.i_zero, sum_e]));
 
     b.begin(exp_body);
-    let e_idx = b.binary(Op::Add, Flags::NONE, row_base, ce);
+    let e_idx = elem_index(b, ce);
     let xv = emit_load_at(b, src_ptr, e_idx, c);
     let shifted = b.binary(Op::Fsub, Flags::NONE, xv, row_max_val);
     let w = emit_rational_exp_neg(b, shifted, contract_fma, c);
+    let all_masked = b.fcmp(FloatCond::Oeq, row_max_val, c.f_neg_inf);
+    let w = b.select(Flags::NONE, all_masked, c.f_zero, w);
     emit_store_at(b, w, dst_ptr, e_idx, c);
     let sum_next = b.binary(Op::Fadd, Flags::NONE, sum_e, w);
     let ce_next = b.binary(Op::Add, Flags::NONE, ce, c.i_one);
@@ -955,14 +976,16 @@ fn emit_softmax<A: Allocator + Clone>(
     b.begin(norm_hdr);
     let cn = b.param(Ty::I64);
     let sum_final = b.param(Ty::F32);
-    let cn_cond = b.icmp(IntCond::Ult, cn, c_cols);
+    let cn_cond = b.icmp(IntCond::Ult, cn, c_slice_len);
     b.br(Flags::NONE, cn_cond, (norm_body, &[]), (r_latch, &[]));
 
     b.begin(norm_body);
-    let n_idx = b.binary(Op::Add, Flags::NONE, row_base, cn);
+    let n_idx = elem_index(b, cn);
     let n_p = emit_elem_ptr(b, dst_ptr, n_idx, c);
     let wv = emit_load_f32(b, n_p);
-    let pv = b.binary(Op::Fdiv, Flags::NONE, wv, sum_final);
+    let empty = b.fcmp(FloatCond::Oeq, sum_final, c.f_zero);
+    let divisor = b.select(Flags::NONE, empty, c.f_one, sum_final);
+    let pv = b.binary(Op::Fdiv, Flags::NONE, wv, divisor);
     emit_store_f32(b, pv, n_p);
     let cn_next = b.binary(Op::Add, Flags::NONE, cn, c.i_one);
     b.jump((norm_hdr, &[cn_next, sum_final]));
@@ -978,7 +1001,7 @@ fn emit_reduce<A: Allocator + Clone>(
     b: &mut Builder<A, Full>,
     src_ptr: Value,
     dst_ptr: Value,
-    in_shape: crate::ir::Shape,
+    in_shape: Shape,
     axis: u8,
     fused_map: Option<ElemOp>,
     reduce_op: MonoidOp,
@@ -1063,89 +1086,6 @@ fn emit_reduce<A: Allocator + Clone>(
     b.begin(done);
 }
 
-fn emit_worklist<A: Allocator + Clone>(
-    b: &mut Builder<A, Full>,
-    src_ptr: Value,
-    dst_ptr: Value,
-    elems: u64,
-    max_waves: u32,
-    c: &EntryConsts,
-) {
-    let c_waves = b.iconst(Ty::I64, u128::from(max_waves));
-    let c_len = b.iconst(Ty::I64, u128::from(elems));
-
-    let w_hdr = b.create_block(BlockKind::Normal);
-    let e_hdr = b.create_block(BlockKind::Normal);
-    let e_body = b.create_block(BlockKind::Normal);
-    let w_latch = b.create_block(BlockKind::Normal);
-    let done = b.create_block(BlockKind::Normal);
-
-    b.jump((w_hdr, &[c.i_zero]));
-
-    b.begin(w_hdr);
-    let w = b.param(Ty::I64);
-    let w_cond = b.icmp(IntCond::Ult, w, c_waves);
-    b.br(Flags::NONE, w_cond, (e_hdr, &[c.i_zero]), (done, &[]));
-
-    b.begin(e_hdr);
-    let idx = b.param(Ty::I64);
-    let e_cond = b.icmp(IntCond::Ult, idx, c_len);
-    b.br(Flags::NONE, e_cond, (e_body, &[]), (w_latch, &[]));
-
-    b.begin(e_body);
-    let v = emit_load_at(b, src_ptr, idx, c);
-    let next_v = b.binary(Op::Fadd, Flags::NONE, v, c.f_zero);
-    emit_store_at(b, next_v, dst_ptr, idx, c);
-    let idx_next = b.binary(Op::Add, Flags::NONE, idx, c.i_one);
-    b.jump((e_hdr, &[idx_next]));
-
-    b.begin(w_latch);
-    let w_next = b.binary(Op::Add, Flags::NONE, w, c.i_one);
-    b.jump((w_hdr, &[w_next]));
-
-    b.begin(done);
-}
-
-#[allow(clippy::too_many_arguments)]
-fn emit_fft2d<A: Allocator + Clone>(
-    b: &mut Builder<A, Full>,
-    src_ptr: Value,
-    dst_ptr: Value,
-    elems: u64,
-    width: u32,
-    height: u32,
-    inverse: bool,
-    c: &EntryConsts,
-) {
-    let c_len = b.iconst(Ty::I64, u128::from(elems));
-    let scale_f32 = if inverse {
-        1.0_f32 / ((width.max(1) as f32) * (height.max(1) as f32))
-    } else {
-        1.0_f32
-    };
-    let c_scale = b.fconst(Ty::F32, u128::from(scale_f32.to_bits()));
-
-    let hdr = b.create_block(BlockKind::Normal);
-    let body = b.create_block(BlockKind::Normal);
-    let done = b.create_block(BlockKind::Normal);
-
-    b.jump((hdr, &[c.i_zero]));
-
-    b.begin(hdr);
-    let idx = b.param(Ty::I64);
-    let cond = b.icmp(IntCond::Ult, idx, c_len);
-    b.br(Flags::NONE, cond, (body, &[]), (done, &[]));
-
-    b.begin(body);
-    let v = emit_load_at(b, src_ptr, idx, c);
-    let scaled = b.binary(Op::Fmul, Flags::NONE, v, c_scale);
-    emit_store_at(b, scaled, dst_ptr, idx, c);
-    let next = b.binary(Op::Add, Flags::NONE, idx, c.i_one);
-    b.jump((hdr, &[next]));
-
-    b.begin(done);
-}
-
 fn emit_boundary_idx<A: Allocator + Clone>(
     b: &mut Builder<A, Full>,
     coord: Value,
@@ -1189,7 +1129,6 @@ fn emit_boundary_idx<A: Allocator + Clone>(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn emit_stencil2d<A: Allocator + Clone>(
     b: &mut Builder<A, Full>,
     src_ptr: Value,
@@ -1294,19 +1233,23 @@ pub fn lower_looplet_program_to_lir<A: Allocator + Copy>(
     program: &LoopletProgram<'_>,
     policy: NumericPolicy,
     alloc: A,
-) -> Result<LirLowerResult<A>, LirLowerError> {
-    let root = program.root().ok_or(LirLowerError::InvalidGraph(CirError::EmptyOutputs))?;
+) -> Result<ComputeLirResult<A>, ComputeLirError> {
+    let root =
+        program.root().ok_or(ComputeLirError::InvalidGraph(ComputeGraphError::EmptyOutputs))?;
     let nodes = program.nodes();
     if nodes.len() > MAX_LOWER_NODES {
-        return Err(LirLowerError::CapacityExceeded { kind: "Looplet nodes", max: MAX_LOWER_NODES });
+        return Err(ComputeLirError::CapacityExceeded {
+            kind: "Looplet nodes",
+            max: MAX_LOWER_NODES,
+        });
     }
     let nodes_len_u32 = u32::try_from(nodes.len()).map_err(|_| {
-        LirLowerError::CapacityExceeded { kind: "Looplet nodes", max: MAX_LOWER_NODES }
+        ComputeLirError::CapacityExceeded { kind: "Looplet nodes", max: MAX_LOWER_NODES }
     })?;
     if root.index() >= nodes.len() {
-        return Err(LirLowerError::InvalidGraph(CirError::InvalidNodeRef {
+        return Err(ComputeLirError::InvalidGraph(ComputeGraphError::InvalidNodeRef {
             consumer: None,
-            target: NodeId(root.0),
+            target: ComputeNodeId(root.0),
             node_count: nodes_len_u32,
         }));
     }
@@ -1314,7 +1257,10 @@ pub fn lower_looplet_program_to_lir<A: Allocator + Copy>(
     let input_slot_count = program.input_slot_count();
     let param_count = input_slot_count + 1; // inputs[0..N] + out_ptr
     if param_count > MAX_LIR_PARAMS {
-        return Err(LirLowerError::CapacityExceeded { kind: "looplet params", max: MAX_LIR_PARAMS });
+        return Err(ComputeLirError::CapacityExceeded {
+            kind: "looplet params",
+            max: MAX_LIR_PARAMS,
+        });
     }
 
     let mut params = [Param::of(Ty::PTR); MAX_LIR_PARAMS];
@@ -1354,8 +1300,9 @@ pub fn lower_looplet_program_to_lir<A: Allocator + Copy>(
     let mut temp_ptrs = [Value(0); MAX_LOWER_NODES];
     let mut has_temp = [false; MAX_LOWER_NODES];
     for (idx, node) in nodes.iter().enumerate() {
-        let idx_u32 = u32::try_from(idx).map_err(|_| {
-            LirLowerError::CapacityExceeded { kind: "Looplet nodes", max: MAX_LOWER_NODES }
+        let idx_u32 = u32::try_from(idx).map_err(|_| ComputeLirError::CapacityExceeded {
+            kind: "Looplet nodes",
+            max: MAX_LOWER_NODES,
         })?;
         if let LoopletKind::Thunk { expr_op, lhs, rhs } = node.kind
             && !is_sparse_coiter_pair(nodes, expr_op, lhs, rhs)
@@ -1368,8 +1315,9 @@ pub fn lower_looplet_program_to_lir<A: Allocator + Copy>(
                 {
                     let len = u64::from(cnode.hi.max(node.hi).max(1));
                     let bytes = len.saturating_mul(4);
-                    let size_u32 = u32::try_from(bytes)
-                        .map_err(|_| LirLowerError::BufferSizeOverflow { node: NodeId(idx_u32) })?;
+                    let size_u32 = u32::try_from(bytes).map_err(|_| {
+                        ComputeLirError::BufferSizeOverflow { node: ComputeNodeId(idx_u32) }
+                    })?;
                     let slot = b.slot(size_u32, 2, SlotKind::Temp);
                     if let Some(tp) = temp_ptrs.get_mut(cid.index()) {
                         *tp = b.slot_addr(slot);
@@ -1390,18 +1338,18 @@ pub fn lower_looplet_program_to_lir<A: Allocator + Copy>(
     emit_looplet_iter(&mut b, &ctx, root, out_ptr, alloc);
 
     b.ret(&[]);
-    let mut func = b.finish().map_err(LirLowerError::Build)?;
+    let mut func = b.finish().map_err(ComputeLirError::Build)?;
     let mask = policy_to_lir_contract_mask(policy);
     let numeric_stats = apply_numeric_contract(&mut func, mask);
 
-    let _verified = verify_in(func.view(), alloc).map_err(LirLowerError::Verify)?;
-    verify_float_contract(&func.view(), mask).map_err(LirLowerError::ContractViolation)?;
+    let _verified = verify_in(func.view(), alloc).map_err(ComputeLirError::Verify)?;
+    verify_float_contract(&func.view(), mask).map_err(ComputeLirError::ContractViolation)?;
 
-    Ok(LirLowerResult { func, numeric_stats, tile_m: 1, tile_n: 1, tile_k: 1 })
+    Ok(ComputeLirResult { func, numeric_stats, tile_m: 1, tile_n: 1, tile_k: 1 })
 }
 
 struct LoopletLowerCtx<'a> {
-    nodes: &'a [crate::ir::LoopletNode],
+    nodes: &'a [LoopletNode],
     input_ptrs: &'a [Value],
     temp_ptrs: &'a [Value],
     contract_fma: bool,
@@ -1410,7 +1358,7 @@ struct LoopletLowerCtx<'a> {
 
 #[inline]
 fn is_sparse_coiter_pair(
-    nodes: &[crate::ir::LoopletNode],
+    nodes: &[LoopletNode],
     expr_op: ElemOp,
     lhs: LoopletId,
     rhs: Option<LoopletId>,
@@ -1601,11 +1549,7 @@ fn emit_looplet_iter<A: Allocator + Copy>(
                             dst_ptr,
                         });
                         if node.hi > node.lo.saturating_add(1) {
-                            stack.push(EmitWork::Visit {
-                                id: body,
-                                dst_ptr,
-                                depth: depth + 1,
-                            });
+                            stack.push(EmitWork::Visit { id: body, dst_ptr, depth: depth + 1 });
                         }
                     }
 
@@ -1630,17 +1574,9 @@ fn emit_looplet_iter<A: Allocator + Copy>(
                         b.begin(then_blk);
 
                         stack.push(EmitWork::FinishSwitch { merge_blk });
-                        stack.push(EmitWork::Visit {
-                            id: else_branch,
-                            dst_ptr,
-                            depth: depth + 1,
-                        });
+                        stack.push(EmitWork::Visit { id: else_branch, dst_ptr, depth: depth + 1 });
                         stack.push(EmitWork::SwitchToElse { else_blk, merge_blk });
-                        stack.push(EmitWork::Visit {
-                            id: then_branch,
-                            dst_ptr,
-                            depth: depth + 1,
-                        });
+                        stack.push(EmitWork::Visit { id: then_branch, dst_ptr, depth: depth + 1 });
                     }
 
                     LoopletKind::Stepper { idx_slot, val_slot, pos, nnz, .. } => {
@@ -1711,11 +1647,7 @@ fn emit_looplet_iter<A: Allocator + Copy>(
                                 depth: depth + 1,
                             });
                         }
-                        stack.push(EmitWork::Visit {
-                            id: lhs,
-                            dst_ptr: lhs_tmp,
-                            depth: depth + 1,
-                        });
+                        stack.push(EmitWork::Visit { id: lhs, dst_ptr: lhs_tmp, depth: depth + 1 });
                     }
                 }
             }
@@ -1723,7 +1655,6 @@ fn emit_looplet_iter<A: Allocator + Copy>(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn emit_looplet_sparse_scan<A: Allocator + Copy>(
     b: &mut Builder<A, Full>,
     idx_ptr: Value,
@@ -1815,12 +1746,16 @@ fn emit_looplet_sparse_coiter_mul<A: Allocator + Copy>(
     };
     let (a_idx_slot, a_val_slot, a_pos, a_nnz) = match lhs_node.kind {
         LoopletKind::Stepper { idx_slot, val_slot, pos, nnz, .. }
-        | LoopletKind::Jumper { idx_slot, val_slot, pos, nnz, .. } => (idx_slot, val_slot, pos, nnz),
+        | LoopletKind::Jumper { idx_slot, val_slot, pos, nnz, .. } => {
+            (idx_slot, val_slot, pos, nnz)
+        }
         _ => return,
     };
     let (b_idx_slot, b_val_slot, b_pos, b_nnz) = match rhs_node.kind {
         LoopletKind::Stepper { idx_slot, val_slot, pos, nnz, .. }
-        | LoopletKind::Jumper { idx_slot, val_slot, pos, nnz, .. } => (idx_slot, val_slot, pos, nnz),
+        | LoopletKind::Jumper { idx_slot, val_slot, pos, nnz, .. } => {
+            (idx_slot, val_slot, pos, nnz)
+        }
         _ => return,
     };
 

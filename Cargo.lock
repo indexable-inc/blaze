@@ -40,6 +40,7 @@ dependencies = [
  "blaze-code",
  "blaze-emit",
  "blaze-format",
+ "blaze-ids",
  "blaze-launch-rt",
  "blaze-lir",
  "blaze-own",
@@ -230,9 +231,10 @@ dependencies = [
 name = "blaze-body-lower"
 version = "0.0.0"
 dependencies = [
+ "blaze-air",
  "blaze-body",
  "blaze-flow-lower",
- "blaze-hlir",
+ "blaze-gpu-emit",
  "blaze-lir",
  "blaze-lower",
  "blaze-own",
@@ -520,17 +522,6 @@ dependencies = [
  "blaze-alloc-count",
  "blaze-rng",
  "blaze-sys",
-]
-
-[[package]]
-name = "blaze-cir"
-version = "0.0.0"
-dependencies = [
- "blaze-hlir",
- "blaze-hw-probe",
- "blaze-ids",
- "blaze-lir",
- "blaze-own",
 ]
 
 [[package]]
@@ -1078,9 +1069,13 @@ dependencies = [
 name = "blaze-gpu-emit"
 version = "0.0.0"
 dependencies = [
+ "blaze-air",
  "blaze-blake3",
- "blaze-hlir",
+ "blaze-hw-probe",
+ "blaze-ids",
+ "blaze-lir",
  "blaze-own",
+ "blaze-sim",
 ]
 
 [[package]]
@@ -1128,15 +1123,6 @@ version = "0.0.0"
 dependencies = [
  "blaze-own",
  "blaze-sim",
-]
-
-[[package]]
-name = "blaze-hlir"
-version = "0.0.0"
-dependencies = [
- "blaze-blake3",
- "blaze-lir",
- "blaze-own",
 ]
 
 [[package]]
@@ -2184,8 +2170,8 @@ dependencies = [
 name = "blaze-tts"
 version = "0.0.0"
 dependencies = [
+ "blaze-air",
  "blaze-gpu-emit",
- "blaze-hlir",
  "blaze-own",
  "blaze-std",
 ]

@@ -19,7 +19,6 @@ blaze-cas	102
 blaze-causal	14
 blaze-cert	3
 blaze-check	7
-blaze-cir	1
 blaze-cli	131
 blaze-codemod	1
 blaze-columns	29

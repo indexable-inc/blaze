@@ -44,7 +44,6 @@ blaze-cbor	2	0	8	2	8
 blaze-cc	0	0	39	0	0
 blaze-cert	8	4	120	42	49
 blaze-check	6	15	29	56	85
-blaze-cir	14	0	50	2065	95
 blaze-cli	275	6	788	3209	1241
 blaze-cli-spec	1	0	17	14	9
 blaze-code	8	0	30	47	31
@@ -94,7 +93,6 @@ blaze-h2	9	1	33	45	35
 blaze-hash	0	28	13	15	138
 blaze-hashcons	1	1	1	1	9
 blaze-hex	3	1	2	4	14
-blaze-hlir	3	0	13	0	9
 blaze-html	0	0	16	0	0
 blaze-http	32	5	80	191	147
 blaze-hw-probe	3	0	16	14	12

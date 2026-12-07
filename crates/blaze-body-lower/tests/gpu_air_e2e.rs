@@ -1,18 +1,19 @@
 //! End-to-end acceptance tests (Rule 102 `failing-e2e-first`) for compiler-native Rust source ->
-//! `blaze-lower` -> `blaze-typeck` -> `blaze-body-lower::hlir` -> `blaze-hlir` ->
+//! `blaze-lower` -> `blaze-typeck` -> `blaze-body-lower::gpu_air` -> `blaze-air` ->
 //! `{MSL + live Metal GPU, WGSL, SPIR-V 1.6, PTX sm_90a, CPU LIR}` with ZERO `gpu-macros` and
-//! ZERO hand-built HLIR.
+//! ZERO hand-built GPU AIR.
 
 #![no_std]
 #![feature(allocator_api)]
 
+use blaze_air::gpu::NodeKind;
 use blaze_body_lower::BodyFacts;
-use blaze_body_lower::hlir::{HlirLowerError, lower_to_hlir};
+use blaze_body_lower::gpu_air::{GpuAirLowerError, lower_to_gpu_air};
 use blaze_flow_lower::{AdtFacts, CalleeFacts, Facts};
-use blaze_hlir::{
-    GpuEmitOpts, GpuSafetyPolicy, HlirVerifyError, NodeKind, PtxEmitOpts, PtxTarget, emit_msl,
-    emit_ptx, emit_spirv, emit_wgsl, fuse_module, lower_func_to_lir, validate_spirv,
-    verify_safe_gpu_hlir,
+use blaze_gpu_emit::{
+    GpuAirVerifyError, GpuEmitOpts, GpuSafetyPolicy, MslTargetVersion, PtxEmitOpts, PtxTarget,
+    emit_msl, emit_ptx, emit_spirv, emit_wgsl, fuse_module, lower_func_to_lir, validate_spirv,
+    verify_safe_gpu_air,
 };
 use blaze_lir::builder::{Builder, Full, MemAttrs, Param, Variadic};
 use blaze_lir::eval::{Bodies, BodyId, Outcome as LirOutcome, Val, run_calls_in};
@@ -25,14 +26,14 @@ use blaze_lower::typeck::{Refused, Types, to_typeck};
 use blaze_lower::{Cfg, CfgAnswer, Edition, NoModule, lower_body};
 use blaze_own::testing::{Counting, TestHeap};
 use blaze_own::{Alloc, BrandedAlloc, DropWith, with_brand};
-use blaze_silicon::metal::MetalDevice;
+use blaze_silicon::metal::{MetalDevice, MetalLanguageVersion};
 use blaze_typeck::fixture::Fx;
 use blaze_typeck::{
     Checked, ExprId, FloatTy, InferCtx, IntTy, ItemKey, Mutbl, Name, Needs, Outcome, PNode, PTy,
     PortableTys, Range, UintTy,
 };
 
-/// Real Rust compute kernel source compiled through `blaze-lower` + `blaze-typeck` -> `blaze-hlir`.
+/// Real Rust compute kernel source compiled through `blaze-lower` + `blaze-typeck` -> `blaze-air`.
 const SAXPY_RELU_SRC: &str = r#"
 fn saxpy_relu_kernel(a: &[f32], b: &[f32], out: &mut [f32], alpha: f32, len: u32) {
     let gid: u32 = gpu_global_id_x();
@@ -113,7 +114,7 @@ impl Types for KernelTypes {
             }
             _ => return Err(bad),
         };
-        Ok(tys.intern(node)?)
+        tys.intern(node).map_err(Refused::from)
     }
 
     fn repeat_len(&mut self, _: &LowerView<'_>, _: LowerExprId) -> Result<u64, Refused> {
@@ -196,7 +197,12 @@ impl Facts for SourceFacts<'_> {
     fn field_lead(&self, _: ItemKey, _: u32, _: u32) -> Option<blaze_flow_lower::FieldLead> {
         None
     }
-    fn field_regions(&self, _: ItemKey, _: u32, _: u32) -> Option<&[blaze_flow_lower::FieldRegion]> {
+    fn field_regions(
+        &self,
+        _: ItemKey,
+        _: u32,
+        _: u32,
+    ) -> Option<&[blaze_flow_lower::FieldRegion]> {
         None
     }
     fn copy_args(&self, _: ItemKey) -> Option<&[bool]> {
@@ -231,14 +237,13 @@ impl BodyFacts for SourceFacts<'_> {
     fn int_lit(&self, e: ExprId) -> Option<u128> {
         let r = *self.expr_ranges.get(e.ix())?;
         let raw = self.src.get(r.start as usize..r.end as usize)?.trim();
-        let digits = raw.trim_end_matches(|c: char| !c.is_ascii_digit());
-        digits.replace('_', "").parse::<u128>().ok()
+        raw.parse().ok()
     }
 
     fn float_lit(&self, e: ExprId) -> Option<u128> {
         let r = *self.expr_ranges.get(e.ix())?;
         let raw = self.src.get(r.start as usize..r.end as usize)?.trim();
-        let cleaned = raw.trim_end_matches("f32").trim_end_matches("f64").replace('_', "");
+        let cleaned = raw.strip_suffix("f32").or_else(|| raw.strip_suffix("f64")).unwrap_or(raw);
         let val: f32 = cleaned.parse().ok()?;
         Some(u128::from(val.to_bits()))
     }
@@ -272,13 +277,8 @@ fn gpu_kernel_world() -> (Fx, ItemKey, ItemKey) {
         unit,
         Default::default(),
     );
-    let div_bar = fx.func(
-        "divergent_barrier_kernel",
-        0,
-        &[mut_slice_f32, u32_ty],
-        unit,
-        Default::default(),
-    );
+    let div_bar =
+        fx.func("divergent_barrier_kernel", 0, &[mut_slice_f32, u32_ty], unit, Default::default());
     fx.finish();
     (fx, saxpy, div_bar)
 }
@@ -315,7 +315,7 @@ fn analytical_saxpy_relu(ai: f32, bi: f32, alpha: f32) -> f32 {
     let mut k: u32 = 0;
     while k < 4 {
         acc = acc + alpha * ai + bi;
-        k = k + 1;
+        k += 1;
     }
     if acc > 0.0 { acc } else { 0.0 }
 }
@@ -378,11 +378,7 @@ fn eval_saxpy_relu_cpu_lir(kernel: &Func<TestHeap>, ai: f32, bi: f32, alpha: f32
     }
 
     impl Bodies for KernelProgram<'_> {
-        fn callee(
-            &self,
-            from: BodyId,
-            reference: RefId,
-        ) -> Option<(BodyId, blaze_lir::View<'_>)> {
+        fn callee(&self, from: BodyId, reference: RefId) -> Option<(BodyId, blaze_lir::View<'_>)> {
             match (from, reference) {
                 (CALLER_ID, RefId(0)) => Some((KERNEL_ID, self.kernel.view())),
                 _ => None,
@@ -412,7 +408,7 @@ fn eval_saxpy_relu_cpu_lir(kernel: &Func<TestHeap>, ai: f32, bi: f32, alpha: f32
 }
 
 #[test]
-fn e2e_rust_source_to_hlir_all_four_gpu_backends_and_cpu_lir_oracle() {
+fn e2e_rust_source_to_gpu_air_all_four_gpu_backends_and_cpu_lir_oracle() {
     let (fx, saxpy_key, _) = gpu_kernel_world();
     let (body, tys, ck) = parse_and_typecheck_rust(&fx, saxpy_key, SAXPY_RELU_SRC);
     let bv = body.view(tys.view());
@@ -422,53 +418,41 @@ fn e2e_rust_source_to_hlir_all_four_gpu_backends_and_cpu_lir_oracle() {
     with_brand(|brand| {
         let alloc = BrandedAlloc::new(&alloc_raw, brand);
 
-        // 1. Real Rust AST -> `blaze-body-lower::hlir::lower_to_hlir` -> verified RVSDG HLIR.
-        let (module, verified) = lower_to_hlir(
-            &bv,
-            &ck,
-            &facts,
-            "saxpy_relu_kernel",
-            true,
-            [64, 1, 1],
-            &alloc,
-        )
-        .unwrap_or_else(|e| {
-            panic!("real Rust saxpy_relu_kernel must lower to verified HLIR: {}", e.describe())
-        });
+        // 1. Real Rust AST -> `blaze-body-lower::gpu_air::lower_to_gpu_air` -> verified RVSDG GPU AIR.
+        let (module, verified) =
+            lower_to_gpu_air(&bv, &ck, &facts, "saxpy_relu_kernel", true, [64, 1, 1], &alloc)
+                .unwrap_or_else(|e| {
+                    panic!(
+                        "real Rust saxpy_relu_kernel must lower to verified GPU AIR: {}",
+                        e.describe()
+                    )
+                });
 
         // Assert structured RVSDG `NodeKind::If` and `NodeKind::While` exist (zero Relooper!).
         assert_eq!(module.func_count(), 1);
-        let if_count = module
-            .node_kinds()
-            .iter()
-            .filter(|k| matches!(k, NodeKind::If { .. }))
-            .count();
-        let while_count = module
-            .node_kinds()
-            .iter()
-            .filter(|k| matches!(k, NodeKind::While { .. }))
-            .count();
+        let if_count =
+            module.node_kinds().iter().filter(|k| matches!(k, NodeKind::If { .. })).count();
+        let while_count =
+            module.node_kinds().iter().filter(|k| matches!(k, NodeKind::While { .. })).count();
         assert!(if_count >= 2, "expected >= 2 structured NodeKind::If regions, got {if_count}");
         assert!(
             while_count >= 1,
             "expected >= 1 structured NodeKind::While region, got {while_count}"
         );
 
-        // 2. Tree-level fusion pass.
+        // 2. Welder traffic-guided tree-level fusion pass over Stage A GPU AIR.
         let (fused, fused_ver, _stats) = fuse_module(&module, &verified, &alloc)
-            .unwrap_or_else(|_| panic!("HLIR fusion must succeed"));
+            .unwrap_or_else(|_| panic!("GPU AIR fusion must succeed"));
 
         // 3. GPU safety verification & certification.
-        let safe_gpu = verify_safe_gpu_hlir(
-            &fused,
-            &fused_ver,
-            0,
-            GpuSafetyPolicy::default(),
-            &alloc,
-        )
-        .unwrap_or_else(|_| panic!("safe GPU HLIR verification must pass"));
+        let safe_gpu =
+            verify_safe_gpu_air(&fused, &fused_ver, 0, GpuSafetyPolicy::default(), &alloc)
+                .unwrap_or_else(|_| panic!("GPU AIR safety verification must pass"));
         let safe_cert = safe_gpu.cert();
-        assert_ne!(safe_cert.digest, [0u8; 32], "safety certificate BLAKE3 digest must be non-zero");
+        assert_ne!(
+            safe_cert.digest, [0u8; 32],
+            "safety certificate BLAKE3 digest must be non-zero"
+        );
         assert!(
             safe_cert.fuel_instrumented_loops >= 1 || safe_cert.statically_bounded_loops >= 1,
             "while loop must be fuel-instrumented or statically bounded (fuel={}, bounded={})",
@@ -478,7 +462,9 @@ fn e2e_rust_source_to_hlir_all_four_gpu_backends_and_cpu_lir_oracle() {
 
         let opts = GpuEmitOpts::new()
             .with_entry_name("saxpy_relu_kernel")
-            .with_workgroup_size(64, 1, 1);
+            .with_workgroup_size(64, 1, 1)
+            .with_loop_fuel(safe_cert.loop_fuel)
+            .with_msl_version(MslTargetVersion::V3_2);
 
         // 4a. Emit structured MSL + live Apple Silicon Metal execution (when Metal GPU available).
         let msl = emit_msl(&fused, &fused_ver, 0, opts, &alloc)
@@ -501,8 +487,10 @@ fn e2e_rust_source_to_hlir_all_four_gpu_backends_and_cpu_lir_oracle() {
 
         if let Ok(dev) = MetalDevice::system_default() {
             let kernel = dev
-                .compile_msl(msl_s, "saxpy_relu_kernel")
-                .unwrap_or_else(|e| panic!("Apple Metal failed to compile emitted MSL: {e}\n{msl_s}"));
+                .compile_msl_with_version(msl_s, "saxpy_relu_kernel", MetalLanguageVersion::V3_2)
+                .unwrap_or_else(|e| {
+                    panic!("Apple Metal failed to compile emitted MSL: {e}\n{msl_s}")
+                });
 
             let a_buf = dev.new_typed_buffer_from_slice(&a_data).expect("alloc a_buf");
             let b_buf = dev.new_typed_buffer_from_slice(&b_data).expect("alloc b_buf");
@@ -574,15 +562,12 @@ fn e2e_rust_source_to_hlir_all_four_gpu_backends_and_cpu_lir_oracle() {
         // 4d. Emit NVIDIA PTX (`sm_90a` Hopper).
         let ptx_opts = PtxEmitOpts::new()
             .with_entry_name("saxpy_relu_kernel")
-            .with_target(PtxTarget::Sm90aHopper)
+            .with_target(PtxTarget::Sm90a)
             .with_workgroup_size(64, 1, 1);
         let ptx = emit_ptx(&fused, &fused_ver, 0, ptx_opts, &alloc)
             .unwrap_or_else(|_| panic!("emit PTX failed"));
         let ptx_s = ptx.as_str();
-        assert!(
-            ptx_s.contains(".version 8.7") || ptx_s.contains(".version 8.4"),
-            "missing PTX .version 8.x in PTX:\n{ptx_s}"
-        );
+        assert!(ptx_s.contains(".version 8.7"), "missing PTX .version 8.7 in PTX:\n{ptx_s}");
         assert!(ptx_s.contains(".target sm_90a"), "missing .target sm_90a in PTX:\n{ptx_s}");
         assert!(
             ptx_s.contains(".entry saxpy_relu_kernel"),
@@ -592,7 +577,7 @@ fn e2e_rust_source_to_hlir_all_four_gpu_backends_and_cpu_lir_oracle() {
 
         // 5. Lower to CPU LIR and verify bit-exact match with analytical oracle for sample indices.
         let lir_func = lower_func_to_lir(&fused, &fused_ver, 0, &alloc, TestHeap)
-            .unwrap_or_else(|_| panic!("fused HLIR must lower to verified CPU LIR"));
+            .unwrap_or_else(|_| panic!("fused GPU AIR must lower to verified CPU LIR"));
         for &idx in &[0usize, 1, 7, 15, 63, 128, 199, 255] {
             let expected = analytical_saxpy_relu(a_data[idx], b_data[idx], alpha);
             let got = eval_saxpy_relu_cpu_lir(&lir_func, a_data[idx], b_data[idx], alpha, 1);
@@ -617,7 +602,7 @@ fn e2e_rust_source_to_hlir_all_four_gpu_backends_and_cpu_lir_oracle() {
 }
 
 #[test]
-fn e2e_divergent_workgroup_barrier_rejected_by_hlir_verifier() {
+fn e2e_divergent_workgroup_barrier_rejected_by_gpu_air_verifier() {
     let (fx, _, div_bar_key) = gpu_kernel_world();
     let (body, tys, ck) = parse_and_typecheck_rust(&fx, div_bar_key, DIVERGENT_BARRIER_SRC);
     let bv = body.view(tys.view());
@@ -626,7 +611,7 @@ fn e2e_divergent_workgroup_barrier_rejected_by_hlir_verifier() {
     let alloc_raw = Counting::new(TestHeap);
     with_brand(|brand| {
         let alloc = BrandedAlloc::new(&alloc_raw, brand);
-        let res = lower_to_hlir(
+        let res = lower_to_gpu_air(
             &bv,
             &ck,
             &facts,
@@ -636,16 +621,16 @@ fn e2e_divergent_workgroup_barrier_rejected_by_hlir_verifier() {
             &alloc,
         );
         match res {
-            Err(HlirLowerError::Verify(HlirVerifyError::NonUniformBarrier { .. })) => {}
+            Err(GpuAirLowerError::Verify(GpuAirVerifyError::NonUniformBarrier { .. })) => {}
             Ok((module, _)) => {
                 module.drop_with(&alloc);
                 panic!(
-                    "divergent workgroup_barrier() inside `if gid < len` MUST fail with HlirVerifyError::NonUniformBarrier"
+                    "divergent workgroup_barrier() inside `if gid < len` MUST fail with GpuAirVerifyError::NonUniformBarrier"
                 );
             }
             Err(other) => {
                 panic!(
-                    "expected HlirLowerError::Verify(HlirVerifyError::NonUniformBarrier), got: {}",
+                    "expected GpuAirLowerError::Verify(GpuAirVerifyError::NonUniformBarrier), got: {}",
                     other.describe()
                 );
             }
@@ -664,35 +649,29 @@ fn e2e_zero_memory_leak_under_counting_allocator() {
     let alloc_raw = Counting::new(TestHeap);
     with_brand(|brand| {
         let alloc = BrandedAlloc::new(&alloc_raw, brand);
-        let (module, verified) = lower_to_hlir(
-            &bv,
-            &ck,
-            &facts,
-            "saxpy_relu_kernel",
-            true,
-            [64, 1, 1],
-            &alloc,
-        )
-        .unwrap_or_else(|e| panic!("lower to HLIR failed: {}", e.describe()));
-        let (fused, fused_ver, _) =
-            fuse_module(&module, &verified, &alloc).unwrap_or_else(|_| panic!("fuse HLIR failed"));
-        let _cert = verify_safe_gpu_hlir(&fused, &fused_ver, 0, GpuSafetyPolicy::default(), &alloc)
-            .unwrap_or_else(|_| panic!("verify safe GPU HLIR failed"));
+        let (module, verified) =
+            lower_to_gpu_air(&bv, &ck, &facts, "saxpy_relu_kernel", true, [64, 1, 1], &alloc)
+                .unwrap_or_else(|e| panic!("lower to GPU AIR failed: {}", e.describe()));
+        let (fused, fused_ver, _) = fuse_module(&module, &verified, &alloc)
+            .unwrap_or_else(|_| panic!("fuse GPU AIR failed"));
+        let safe = verify_safe_gpu_air(&fused, &fused_ver, 0, GpuSafetyPolicy::default(), &alloc)
+            .unwrap_or_else(|_| panic!("GPU AIR safety verification failed"));
 
         let opts = GpuEmitOpts::new()
             .with_entry_name("saxpy_relu_kernel")
-            .with_workgroup_size(64, 1, 1);
+            .with_workgroup_size(64, 1, 1)
+            .with_loop_fuel(safe.cert().loop_fuel);
         let msl =
             emit_msl(&fused, &fused_ver, 0, opts, &alloc).unwrap_or_else(|_| panic!("emit MSL"));
         let wgsl =
             emit_wgsl(&fused, &fused_ver, 0, opts, &alloc).unwrap_or_else(|_| panic!("emit WGSL"));
         let spirv = emit_spirv(&fused, &fused_ver, 0, opts, &alloc)
             .unwrap_or_else(|_| panic!("emit SPIR-V"));
-        let _spv_stats = validate_spirv(spirv.as_words(), &alloc)
-            .unwrap_or_else(|_| panic!("validate SPIR-V"));
+        let _spv_stats =
+            validate_spirv(spirv.as_words(), &alloc).unwrap_or_else(|_| panic!("validate SPIR-V"));
         let ptx_opts = PtxEmitOpts::new()
             .with_entry_name("saxpy_relu_kernel")
-            .with_target(PtxTarget::Sm90aHopper)
+            .with_target(PtxTarget::Sm90a)
             .with_workgroup_size(64, 1, 1);
         let ptx = emit_ptx(&fused, &fused_ver, 0, ptx_opts, &alloc)
             .unwrap_or_else(|_| panic!("emit PTX"));
@@ -709,6 +688,6 @@ fn e2e_zero_memory_leak_under_counting_allocator() {
     assert_eq!(
         alloc_raw.live_bytes(),
         0,
-        "full 4-backend HLIR compile pipeline must leak 0 bytes"
+        "full 4-backend GPU AIR compile pipeline must leak 0 bytes"
     );
 }

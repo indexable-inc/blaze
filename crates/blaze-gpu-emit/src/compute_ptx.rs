@@ -1,9 +1,9 @@
 //! Zero-allocation `#![no_std]` direct NVIDIA PTX 8.7 backend emitter for [`ComputeGraph`].
 //!
-//! Lowers `blaze-cir` directly to NVIDIA PTX (zero LLVM, zero `nvcc`, zero SPIR-V intermediary)
+//! Lowers AIR compute graphs directly to NVIDIA PTX
 //! loadable straight via `cuModuleLoadData`:
 //! - **Aaltonen single-root-pointer ABI**: `.param .u64 root_ptr` pointing to the exact same
-//!   `#[repr(C)]` struct layout as `emit_cir_msl` (`in0`, `in1`, ..., `out0`, `dim0`, `dim1`,
+//!   `#[repr(C)]` struct layout as `emit_compute_msl` (`in0`, `in1`, ..., `out0`, `dim0`, `dim1`,
 //!   `dim2`).
 //! - **Hopper (`sm_90a`) & Blackwell (`sm_100a`)**: PTX 8.7 header, async shared-memory staging
 //!   (`cp.async.ca.shared.global`), tensor-core MMA annotations (`mma.sync` / `wgmma` /
@@ -15,11 +15,11 @@
 
 use core::fmt::{self, Write};
 
+use blaze_air::gpu::{BoundaryMode, ComputeGraph, ComputeOp, ElemOp, MonoidOp, NumericPolicy};
 use blaze_hw_probe::SynthesizedSchedule;
 
-use crate::ir::{
-    BoundaryMode, ComputeGraph, ComputeNode, ComputeOp, ElemOp, MonoidOp, NodeId, NumericPolicy,
-};
+use crate::compute_gpu::{count_live_inputs, input_slot_of, policy_comment, verify_direct_output};
+use crate::lower_ptx::PtxTarget;
 
 /// Maximum static `.shared` memory budget per CTA in bytes (48 KiB portable floor across
 /// Ampere, Ada, Hopper, and Blackwell without requiring opt-in dynamic shared memory).
@@ -40,69 +40,21 @@ const NEG_INF_F32_BITS: u32 = 0xFF80_0000;
 /// IEEE-754 `f32` bits of `-3.40282347e+38f` (`-FLT_MAX`).
 const NEG_FLT_MAX_F32_BITS: u32 = 0xFF7F_FFFF;
 
-/// Target NVIDIA GPU architecture for direct PTX emission.
+/// Code-generation options for [`emit_compute_ptx`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum PtxTarget {
-    /// NVIDIA Ampere (`sm_80`, PTX 8.4, `cp.async`, 3rd-gen Tensor Cores).
-    Sm80Ampere,
-    /// NVIDIA Ada Lovelace (`sm_89`, PTX 8.4, `cp.async`, 4th-gen Tensor Cores).
-    Sm89Ada,
-    /// NVIDIA Hopper (`sm_90a`, PTX 8.7, `wgmma.mma_async.sync.aligned`, TMA).
-    Sm90aHopper,
-    /// NVIDIA Blackwell (`sm_100a`, PTX 8.7, `tcgen05.mma` + TMEM, 5th-gen Tensor Cores).
-    Sm100aBlackwell,
-}
-
-impl PtxTarget {
-    /// PTX ISA version string emitted in `.version <ver>`.
-    #[inline]
-    pub const fn ptx_version(self) -> &'static str {
-        match self {
-            Self::Sm80Ampere | Self::Sm89Ada => "8.4",
-            Self::Sm90aHopper | Self::Sm100aBlackwell => "8.7",
-        }
-    }
-
-    /// Target architecture string emitted in `.target <arch>`.
-    #[inline]
-    pub const fn sm_arch(self) -> &'static str {
-        match self {
-            Self::Sm80Ampere => "sm_80",
-            Self::Sm89Ada => "sm_89",
-            Self::Sm90aHopper => "sm_90a",
-            Self::Sm100aBlackwell => "sm_100a",
-        }
-    }
-
-    /// Returns `true` if this target supports Hopper-class warp-group MMA (`wgmma`).
-    #[inline]
-    pub const fn supports_wgmma(self) -> bool {
-        matches!(self, Self::Sm90aHopper | Self::Sm100aBlackwell)
-    }
-
-    /// Returns `true` if this target supports Blackwell 5th-gen `tcgen05` + TMEM MMA.
-    #[inline]
-    pub const fn supports_tcgen05(self) -> bool {
-        matches!(self, Self::Sm100aBlackwell)
-    }
-}
-
-/// Code-generation options for [`emit_cir_ptx`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct PtxEmitOptions {
+pub struct ComputePtxOpts {
     /// Target NVIDIA SM architecture and PTX ISA version.
     pub target: PtxTarget,
     /// Emit tensor-core MMA scheduling annotations (`mma.sync` / `wgmma` / `tcgen05`).
     pub use_tensor_cores: bool,
 }
 
-impl PtxEmitOptions {
+impl ComputePtxOpts {
     /// Preset targeting NVIDIA Hopper (`sm_90a`, PTX 8.7) with tensor-core annotations enabled.
-    pub const HOPPER: Self = Self { target: PtxTarget::Sm90aHopper, use_tensor_cores: true };
+    pub const HOPPER: Self = Self { target: PtxTarget::Sm90a, use_tensor_cores: true };
 
     /// Preset targeting NVIDIA Blackwell (`sm_100a`, PTX 8.7) with tensor-core annotations enabled.
-    pub const BLACKWELL: Self =
-        Self { target: PtxTarget::Sm100aBlackwell, use_tensor_cores: true };
+    pub const BLACKWELL: Self = Self { target: PtxTarget::Sm100a, use_tensor_cores: true };
 }
 
 /// Deterministic `#![no_std]` formatter emitting exact PTX IEEE-754 single-precision hex floats
@@ -150,9 +102,7 @@ impl PtxTileConfig {
             ComputeOp::FusedFlashAttention { seq_len, tile_k, .. } => {
                 (seq_len.clamp(1, 32), seq_len.clamp(1, 32), tile_k.max(1))
             }
-            ComputeOp::MatMul { m, n, k, .. } => {
-                (m.clamp(1, 32), n.clamp(1, 32), k.clamp(1, 16))
-            }
+            ComputeOp::MatMul { m, n, k, .. } => (m.clamp(1, 32), n.clamp(1, 32), k.clamp(1, 16)),
             ComputeOp::Input { .. }
             | ComputeOp::Map { .. }
             | ComputeOp::Softmax { .. }
@@ -167,45 +117,8 @@ impl PtxTileConfig {
     }
 }
 
-fn count_live_inputs(graph: &ComputeGraph<'_>) -> usize {
-    let mut max_slot_plus_one = 0usize;
-    for (idx, node) in graph.nodes().iter().enumerate() {
-        if graph.is_dead(NodeId(idx as u32)) {
-            continue;
-        }
-        if let ComputeOp::Input { slot, .. } = node.op {
-            max_slot_plus_one = max_slot_plus_one.max(usize::from(slot) + 1);
-        }
-    }
-    max_slot_plus_one
-}
-
-fn input_slot_of(graph: &ComputeGraph<'_>, id: NodeId) -> usize {
-    if let Some(node) = graph.node(id)
-        && let ComputeOp::Input { slot, .. } = node.op
-    {
-        return usize::from(slot);
-    }
-    0
-}
-
-fn primary_output_node<'a>(graph: &'a ComputeGraph<'_>) -> Option<&'a ComputeNode> {
-    let out_id = *graph.outputs().first()?;
-    graph.node(out_id)
-}
-
-fn policy_label(policy: NumericPolicy) -> &'static str {
-    if policy.allows_online_fusion() {
-        "reassociate+online_fusion"
-    } else if policy.deterministic {
-        "strict_ieee_deterministic"
-    } else {
-        "non_reassociative"
-    }
-}
-
 /// Emits the PTX tensor-core capability comment matching `opts`.
-fn emit_tensor_core_comment<W: Write>(out: &mut W, opts: PtxEmitOptions) -> fmt::Result {
+fn emit_tensor_core_comment<W: Write>(out: &mut W, opts: ComputePtxOpts) -> fmt::Result {
     if !opts.use_tensor_cores {
         return Ok(());
     }
@@ -230,7 +143,7 @@ fn emit_tensor_core_comment<W: Write>(out: &mut W, opts: PtxEmitOptions) -> fmt:
     }
 }
 
-/// Emits Aaltonen single-root-pointer register declarations and loads matching `emit_cir_msl`'s
+/// Emits Aaltonen single-root-pointer register declarations and loads matching `emit_compute_msl`'s
 /// exact `#[repr(C)]` `<Name>Root` layout (`in0..in{N-1}`, `out0`, `dim0`, `dim1`, `dim2`).
 fn emit_root_pointer_preamble<W: Write>(out: &mut W, num_inputs: usize) -> fmt::Result {
     writeln!(out, "    .reg .u64 %rd_root;")?;
@@ -240,7 +153,10 @@ fn emit_root_pointer_preamble<W: Write>(out: &mut W, num_inputs: usize) -> fmt::
     writeln!(out, "    .reg .u64 %rd_out0;")?;
     writeln!(out, "    .reg .u32 %r_dim0, %r_dim1, %r_dim2;")?;
     writeln!(out)?;
-    writeln!(out, "    // Aaltonen single-root-pointer struct load (matches emit_cir_msl #[repr(C)] Root)")?;
+    writeln!(
+        out,
+        "    // Aaltonen single-root-pointer struct load (matches emit_compute_msl #[repr(C)] Root)"
+    )?;
     writeln!(out, "    ld.param.u64    %rd_root, [root_ptr];")?;
     for slot in 0..num_inputs {
         let offset = slot * 8;
@@ -263,38 +179,28 @@ fn emit_root_pointer_preamble<W: Write>(out: &mut W, num_inputs: usize) -> fmt::
 /// an Aaltonen single-root-pointer entry signature (`.param .u64 root_ptr`), `cp.async` shared
 /// memory staging, warp butterfly shuffle reductions (`shfl.sync.bfly.b32`), and strict
 /// [`NumericPolicy`] rounding semantics.
-pub fn emit_cir_ptx<W: Write>(
+pub fn emit_compute_ptx<W: Write>(
     graph: &ComputeGraph<'_>,
     schedule: Option<&SynthesizedSchedule>,
     name: &str,
-    opts: PtxEmitOptions,
+    opts: ComputePtxOpts,
     out: &mut W,
 ) -> fmt::Result {
     let ver = opts.target.ptx_version();
     let arch = opts.target.sm_arch();
 
-    let Some(out_node) = primary_output_node(graph) else {
-        writeln!(out, "// Generated by blaze-cir (NVIDIA PTX {ver}, target={arch}, policy=empty)")?;
-        writeln!(out, ".version {ver}")?;
-        writeln!(out, ".target {arch}")?;
-        writeln!(out, ".address_size 64")?;
-        writeln!(out)?;
-        writeln!(out, ".visible .entry {name}(")?;
-        writeln!(out, "    .param .u64 root_ptr")?;
-        writeln!(out, ")")?;
-        writeln!(out, "{{")?;
-        writeln!(out, "    // empty CIR graph: {name}")?;
-        writeln!(out, "    ret;")?;
-        return writeln!(out, "}}");
-    };
+    let out_node = verify_direct_output(graph)?;
+    if matches!(out_node.op, ComputeOp::Fft2d { .. }) {
+        return Err(fmt::Error);
+    }
 
     let tile = PtxTileConfig::from_op_and_schedule(out_node.op, schedule);
     let num_inputs = count_live_inputs(graph);
 
     writeln!(
         out,
-        "// Generated by blaze-cir (NVIDIA PTX {ver}, target={arch}, policy={})",
-        policy_label(out_node.policy)
+        "// Generated by blaze-gpu-emit (NVIDIA PTX {ver}, target={arch}, policy={})",
+        policy_comment(out_node.policy)
     )?;
     writeln!(out, ".version {ver}")?;
     writeln!(out, ".target {arch}")?;
@@ -307,8 +213,8 @@ pub fn emit_cir_ptx<W: Write>(
 
     match out_node.op {
         ComputeOp::MatMul { lhs, rhs, m, n, k, transpose_rhs } => {
-            let lhs_slot = input_slot_of(graph, lhs);
-            let rhs_slot = input_slot_of(graph, rhs);
+            let lhs_slot = input_slot_of(graph, lhs)?;
+            let rhs_slot = input_slot_of(graph, rhs)?;
             let min_inputs = num_inputs.max(lhs_slot + 1).max(rhs_slot + 1);
             emit_ptx_matmul(
                 out,
@@ -334,9 +240,9 @@ pub fn emit_cir_ptx<W: Write>(
             tile_k: op_tile_k,
             scale_bits,
         } => {
-            let q_slot = input_slot_of(graph, q);
-            let k_slot = input_slot_of(graph, k);
-            let v_slot = input_slot_of(graph, v);
+            let q_slot = input_slot_of(graph, q)?;
+            let k_slot = input_slot_of(graph, k)?;
+            let v_slot = input_slot_of(graph, v)?;
             let min_inputs = num_inputs.max(q_slot + 1).max(k_slot + 1).max(v_slot + 1);
             // Cap KV tile so `2 * eff_tk * head_dim * 4 <= 48 KiB` static shared memory.
             let max_tk_for_sram =
@@ -359,7 +265,7 @@ pub fn emit_cir_ptx<W: Write>(
             )?;
         }
         ComputeOp::FusedMapReduce { input, map_op, reduce_op, axis } => {
-            let in_slot = input_slot_of(graph, input);
+            let in_slot = input_slot_of(graph, input)?;
             let min_inputs = num_inputs.max(in_slot + 1);
             let in_shape = graph.node(input).map_or(out_node.shape, |n| n.shape);
             let rows = if axis == 1 && in_shape.rank >= 2 { in_shape.dims[0] } else { 1 };
@@ -376,7 +282,7 @@ pub fn emit_cir_ptx<W: Write>(
             )?;
         }
         ComputeOp::Reduce { input, op, axis } => {
-            let in_slot = input_slot_of(graph, input);
+            let in_slot = input_slot_of(graph, input)?;
             let min_inputs = num_inputs.max(in_slot + 1);
             let in_shape = graph.node(input).map_or(out_node.shape, |n| n.shape);
             let rows = if axis == 1 && in_shape.rank >= 2 { in_shape.dims[0] } else { 1 };
@@ -392,19 +298,18 @@ pub fn emit_cir_ptx<W: Write>(
                 out_node.policy,
             )?;
         }
-        ComputeOp::Softmax { input, rows, cols, .. } => {
-            let in_slot = input_slot_of(graph, input);
+        ComputeOp::Softmax { input, axis, rows, cols } => {
+            let in_slot = input_slot_of(graph, input)?;
             let min_inputs = num_inputs.max(in_slot + 1);
-            emit_ptx_softmax(out, min_inputs, in_slot, rows, cols, out_node.policy)?;
+            let columnwise = out_node.shape.rank == 2 && axis == 0;
+            emit_ptx_softmax(out, min_inputs, in_slot, rows, cols, columnwise, out_node.policy)?;
         }
         ComputeOp::Map { inputs: [a, b], arity, kind, .. } => {
-            let a_slot = input_slot_of(graph, a);
-            let b_slot = if arity == 2 { Some(input_slot_of(graph, b)) } else { None };
-            let min_inputs =
-                num_inputs.max(a_slot + 1).max(b_slot.map_or(0, |s| s + 1));
+            let a_slot = input_slot_of(graph, a)?;
+            let b_slot = if arity == 2 { Some(input_slot_of(graph, b)?) } else { None };
+            let min_inputs = num_inputs.max(a_slot + 1).max(b_slot.map_or(0, |s| s + 1));
             let elems = out_node.shape.elem_count();
-            let cols =
-                if out_node.shape.rank >= 2 { out_node.shape.dims[1].max(1) } else { 1 };
+            let cols = if out_node.shape.rank >= 2 { out_node.shape.dims[1].max(1) } else { 1 };
             emit_ptx_map(out, min_inputs, a_slot, b_slot, elems, cols, kind, out_node.policy)?;
         }
         ComputeOp::Input { slot, .. } => {
@@ -412,24 +317,12 @@ pub fn emit_cir_ptx<W: Write>(
             emit_ptx_copy(out, num_inputs.max(s + 1), s, out_node.shape.elem_count())?;
         }
         ComputeOp::Worklist { initial, .. } => {
-            let s = input_slot_of(graph, initial);
+            let s = input_slot_of(graph, initial)?;
             emit_ptx_copy(out, num_inputs.max(s + 1), s, out_node.shape.elem_count())?;
         }
-        ComputeOp::Fft2d { input, width, height, inverse } => {
-            let s = input_slot_of(graph, input);
-            let is_complex = out_node.shape.rank == 3 && out_node.shape.dims[2] == 2;
-            emit_ptx_fft2d(
-                out,
-                num_inputs.max(s + 1),
-                s,
-                width,
-                height,
-                inverse,
-                is_complex,
-            )?;
-        }
+        ComputeOp::Fft2d { .. } => return Err(fmt::Error),
         ComputeOp::Stencil2d { input, width, height, radius, boundary } => {
-            let s = input_slot_of(graph, input);
+            let s = input_slot_of(graph, input)?;
             emit_ptx_stencil2d(
                 out,
                 num_inputs.max(s + 1),
@@ -443,7 +336,7 @@ pub fn emit_cir_ptx<W: Write>(
             )?;
         }
         ComputeOp::FusedMapStencil { input, map_op, width, height, radius, boundary } => {
-            let s = input_slot_of(graph, input);
+            let s = input_slot_of(graph, input)?;
             emit_ptx_stencil2d(
                 out,
                 num_inputs.max(s + 1),
@@ -482,7 +375,6 @@ fn cap_matmul_tiles(tile: PtxTileConfig) -> (u32, u32, u32) {
     (tm.max(1), tn.max(1), tk.max(1))
 }
 
-#[allow(clippy::too_many_arguments)]
 fn emit_ptx_matmul<W: Write>(
     out: &mut W,
     num_inputs: usize,
@@ -494,7 +386,7 @@ fn emit_ptx_matmul<W: Write>(
     transpose_rhs: bool,
     tile: PtxTileConfig,
     policy: NumericPolicy,
-    opts: PtxEmitOptions,
+    opts: ComputePtxOpts,
 ) -> fmt::Result {
     let (mm_tm, mm_tn, mm_tk) = cap_matmul_tiles(tile);
     let smem_a_bytes = mm_tm.saturating_mul(mm_tk).saturating_mul(4).max(16);
@@ -515,7 +407,10 @@ fn emit_ptx_matmul<W: Write>(
     writeln!(out, "    .reg .u32 %r_tid_x, %r_tid_y, %r_row, %r_col;")?;
     writeln!(out, "    .reg .u32 %r_kb, %r_tk, %r_k_idx, %r_k_rem, %r_k_len;")?;
     writeln!(out, "    .reg .u32 %r_g_idx, %r_s_idx;")?;
-    writeln!(out, "    .reg .u64 %rd_smem_a, %rd_smem_b, %rd_sa, %rd_sb, %rd_ga, %rd_gb, %rd_off, %rd_dst;")?;
+    writeln!(
+        out,
+        "    .reg .u64 %rd_smem_a, %rd_smem_b, %rd_sa, %rd_sb, %rd_ga, %rd_gb, %rd_off, %rd_dst;"
+    )?;
     writeln!(out, "    .reg .f32 %f_acc, %f_av, %f_bv, %f_prod;")?;
     writeln!(out, "    .reg .pred %p_kdone, %p_in_m, %p_in_n, %p_in_k, %p_a_ok, %p_b_ok;")?;
     writeln!(out, "    .reg .pred %p_tm_ok, %p_tn_ok, %p_tk_done, %p_inner_done, %p_out_ok;")?;
@@ -647,7 +542,6 @@ fn emit_ptx_matmul<W: Write>(
     writeln!(out, "    ret;")
 }
 
-#[allow(clippy::too_many_arguments)]
 fn emit_ptx_flash_attention<W: Write>(
     out: &mut W,
     num_inputs: usize,
@@ -660,12 +554,13 @@ fn emit_ptx_flash_attention<W: Write>(
     tile_k: u32,
     scale_bits: u32,
     policy: NumericPolicy,
-    opts: PtxEmitOptions,
+    opts: ComputePtxOpts,
 ) -> fmt::Result {
     let smem_elems = tile_k.saturating_mul(head_dim).max(1);
     let smem_bytes = smem_elems.saturating_mul(4).max(16);
     let use_reg_q = head_dim <= 32;
-    let exp_op = if policy.allows_online_fusion() { "ex2.approx.ftz.f32" } else { "ex2.approx.f32" };
+    let exp_op =
+        if policy.allows_online_fusion() { "ex2.approx.ftz.f32" } else { "ex2.approx.f32" };
 
     writeln!(
         out,
@@ -678,13 +573,28 @@ fn emit_ptx_flash_attention<W: Write>(
 
     emit_root_pointer_preamble(out, num_inputs)?;
 
-    writeln!(out, "    .reg .u32 %r_ctaid_x, %r_ntid_x, %r_tid_x, %r_warp_id, %r_lane_id, %r_warps_per_cta;")?;
-    writeln!(out, "    .reg .u32 %r_row, %r_kb, %r_k_rem, %r_tile_len, %r_tj, %r_k_row, %r_d, %r_col;")?;
+    writeln!(
+        out,
+        "    .reg .u32 %r_ctaid_x, %r_ntid_x, %r_tid_x, %r_warp_id, %r_lane_id, %r_warps_per_cta;"
+    )?;
+    writeln!(
+        out,
+        "    .reg .u32 %r_row, %r_kb, %r_k_rem, %r_tile_len, %r_tj, %r_k_row, %r_d, %r_col;"
+    )?;
     writeln!(out, "    .reg .u32 %r_s_idx, %r_g_idx;")?;
-    writeln!(out, "    .reg .u64 %rd_smem_k, %rd_smem_v, %rd_sk, %rd_sv, %rd_gk, %rd_gv, %rd_gq, %rd_out_elem, %rd_off;")?;
+    writeln!(
+        out,
+        "    .reg .u64 %rd_smem_k, %rd_smem_v, %rd_sk, %rd_sv, %rd_gk, %rd_gv, %rd_gq, %rd_out_elem, %rd_off;"
+    )?;
     writeln!(out, "    .reg .f32 %f_q, %f_k, %f_v, %f_acc, %f_m, %f_m_new, %f_l, %f_inv_l;")?;
-    writeln!(out, "    .reg .f32 %f_dot, %f_shfl, %f_score, %f_dm, %f_dm_log2, %f_ds, %f_ds_log2, %f_alpha, %f_p, %f_tmp;")?;
-    writeln!(out, "    .reg .pred %p_row_ok, %p_lane_ok, %p_q_ok, %p_kdone, %p_st_done, %p_d_done, %p_tj_done, %p_causal, %p_has_l;")?;
+    writeln!(
+        out,
+        "    .reg .f32 %f_dot, %f_shfl, %f_score, %f_dm, %f_dm_log2, %f_ds, %f_ds_log2, %f_alpha, %f_p, %f_tmp;"
+    )?;
+    writeln!(
+        out,
+        "    .reg .pred %p_row_ok, %p_lane_ok, %p_q_ok, %p_kdone, %p_st_done, %p_d_done, %p_tj_done, %p_causal, %p_has_l;"
+    )?;
     writeln!(out)?;
 
     // One warp (32 lanes) cooperatively computes one query row.
@@ -827,7 +737,11 @@ fn emit_ptx_flash_attention<W: Write>(
     writeln!(out, "    mul.rn.f32      %f_score, %f_dot, {};", PtxF32::from_bits(scale_bits))?;
     writeln!(out, "    max.f32         %f_m_new, %f_m, %f_score;")?;
     writeln!(out, "    sub.rn.f32      %f_dm, %f_m, %f_m_new;")?;
-    writeln!(out, "    mul.rn.f32      %f_dm_log2, %f_dm, {};", PtxF32::from_bits(LOG2_E_F32_BITS))?;
+    writeln!(
+        out,
+        "    mul.rn.f32      %f_dm_log2, %f_dm, {};",
+        PtxF32::from_bits(LOG2_E_F32_BITS)
+    )?;
     writeln!(out, "    {exp_op} %f_alpha, %f_dm_log2;")?;
     writeln!(out, "    setp.gt.f32     %p_has_l, %f_l, {};", PtxF32::from_bits(ZERO_F32_BITS))?;
     writeln!(
@@ -836,7 +750,11 @@ fn emit_ptx_flash_attention<W: Write>(
         PtxF32::from_bits(ZERO_F32_BITS)
     )?;
     writeln!(out, "    sub.rn.f32      %f_ds, %f_score, %f_m_new;")?;
-    writeln!(out, "    mul.rn.f32      %f_ds_log2, %f_ds, {};", PtxF32::from_bits(LOG2_E_F32_BITS))?;
+    writeln!(
+        out,
+        "    mul.rn.f32      %f_ds_log2, %f_ds, {};",
+        PtxF32::from_bits(LOG2_E_F32_BITS)
+    )?;
     writeln!(out, "    {exp_op} %f_p, %f_ds_log2;")?;
     if policy.contract_fma {
         writeln!(out, "    fma.rn.f32      %f_l, %f_l, %f_alpha, %f_p;")?;
@@ -988,7 +906,6 @@ fn emit_ptx_monoid_update<W: Write>(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn emit_ptx_fused_map_reduce<W: Write>(
     out: &mut W,
     num_inputs: usize,
@@ -1055,8 +972,14 @@ fn emit_ptx_softmax<W: Write>(
     in_slot: usize,
     rows: u32,
     cols: u32,
+    columnwise: bool,
     policy: NumericPolicy,
 ) -> fmt::Result {
+    let (slice_count, slice_len, outer, inner) = if columnwise {
+        (cols, rows, "%r_col", "%r_row")
+    } else {
+        (rows, cols, "%r_row", "%r_col")
+    };
     let exp_op = if policy.fast_exp_ulp > 0 { "ex2.approx.ftz.f32" } else { "ex2.approx.f32" };
     writeln!(out, "    // Numerically stable Softmax (rows={rows}, cols={cols})")?;
     emit_root_pointer_preamble(out, num_inputs)?;
@@ -1071,16 +994,16 @@ fn emit_ptx_softmax<W: Write>(
     writeln!(out, "    mov.u32         %r_ntid_x, %ntid.x;")?;
     writeln!(out, "    mov.u32         %r_tid_x, %tid.x;")?;
     writeln!(out, "    mad.lo.u32      %r_row, %r_ctaid_x, %r_ntid_x, %r_tid_x;")?;
-    writeln!(out, "    setp.ge.u32     %p_oob, %r_row, {rows};")?;
+    writeln!(out, "    setp.ge.u32     %p_oob, %r_row, {slice_count};")?;
     writeln!(out, "    @%p_oob bra     SM_EXIT;")?;
 
     // Pass 1: row max.
     writeln!(out, "    mov.f32         %f_max, {};", PtxF32::from_bits(NEG_FLT_MAX_F32_BITS))?;
     writeln!(out, "    mov.u32         %r_col, 0;")?;
     writeln!(out, "SM_MAX_LOOP:")?;
-    writeln!(out, "    setp.ge.u32     %p_done, %r_col, {cols};")?;
+    writeln!(out, "    setp.ge.u32     %p_done, %r_col, {slice_len};")?;
     writeln!(out, "    @%p_done bra    SM_MAX_DONE;")?;
-    writeln!(out, "    mad.lo.u32      %r_idx, %r_row, {cols}, %r_col;")?;
+    writeln!(out, "    mad.lo.u32      %r_idx, {outer}, {cols}, {inner};")?;
     writeln!(out, "    mul.wide.u32    %rd_off, %r_idx, 4;")?;
     writeln!(out, "    add.u64         %rd_src, %rd_in{in_slot}, %rd_off;")?;
     writeln!(out, "    ld.global.f32   %f_x, [%rd_src];")?;
@@ -1093,19 +1016,15 @@ fn emit_ptx_softmax<W: Write>(
     writeln!(out, "    mov.f32         %f_sum, {};", PtxF32::from_bits(ZERO_F32_BITS))?;
     writeln!(out, "    mov.u32         %r_col, 0;")?;
     writeln!(out, "SM_EXP_LOOP:")?;
-    writeln!(out, "    setp.ge.u32     %p_done, %r_col, {cols};")?;
+    writeln!(out, "    setp.ge.u32     %p_done, %r_col, {slice_len};")?;
     writeln!(out, "    @%p_done bra    SM_EXP_DONE;")?;
-    writeln!(out, "    mad.lo.u32      %r_idx, %r_row, {cols}, %r_col;")?;
+    writeln!(out, "    mad.lo.u32      %r_idx, {outer}, {cols}, {inner};")?;
     writeln!(out, "    mul.wide.u32    %rd_off, %r_idx, 4;")?;
     writeln!(out, "    add.u64         %rd_src, %rd_in{in_slot}, %rd_off;")?;
     writeln!(out, "    add.u64         %rd_dst, %rd_out0, %rd_off;")?;
     writeln!(out, "    ld.global.f32   %f_x, [%rd_src];")?;
     writeln!(out, "    sub.rn.f32      %f_diff, %f_x, %f_max;")?;
-    writeln!(
-        out,
-        "    mul.rn.f32      %f_log2, %f_diff, {};",
-        PtxF32::from_bits(LOG2_E_F32_BITS)
-    )?;
+    writeln!(out, "    mul.rn.f32      %f_log2, %f_diff, {};", PtxF32::from_bits(LOG2_E_F32_BITS))?;
     writeln!(out, "    {exp_op} %f_e, %f_log2;")?;
     writeln!(out, "    st.global.f32   [%rd_dst], %f_e;")?;
     writeln!(out, "    add.rn.f32      %f_sum, %f_sum, %f_e;")?;
@@ -1123,9 +1042,9 @@ fn emit_ptx_softmax<W: Write>(
     )?;
     writeln!(out, "    mov.u32         %r_col, 0;")?;
     writeln!(out, "SM_NORM_LOOP:")?;
-    writeln!(out, "    setp.ge.u32     %p_done, %r_col, {cols};")?;
+    writeln!(out, "    setp.ge.u32     %p_done, %r_col, {slice_len};")?;
     writeln!(out, "    @%p_done bra    SM_EXIT;")?;
-    writeln!(out, "    mad.lo.u32      %r_idx, %r_row, {cols}, %r_col;")?;
+    writeln!(out, "    mad.lo.u32      %r_idx, {outer}, {cols}, {inner};")?;
     writeln!(out, "    mul.wide.u32    %rd_off, %r_idx, 4;")?;
     writeln!(out, "    add.u64         %rd_dst, %rd_out0, %rd_off;")?;
     writeln!(out, "    ld.global.f32   %f_e, [%rd_dst];")?;
@@ -1137,7 +1056,6 @@ fn emit_ptx_softmax<W: Write>(
     writeln!(out, "    ret;")
 }
 
-#[allow(clippy::too_many_arguments)]
 fn emit_ptx_map<W: Write>(
     out: &mut W,
     num_inputs: usize,
@@ -1173,29 +1091,11 @@ fn emit_ptx_map<W: Write>(
         writeln!(out, "    add.u64         %rd_src_b, %rd_in{bs}, %rd_off;")?;
         writeln!(out, "    ld.global.f32   %f_b, [%rd_src_b];")?;
         emit_ptx_elem_op(
-            out,
-            kind,
-            "%f_res",
-            "%f_a",
-            "%f_b",
-            "%r_row",
-            "%r_col",
-            "%f_tmp",
-            "%p_mask",
-            policy,
+            out, kind, "%f_res", "%f_a", "%f_b", "%r_row", "%r_col", "%f_tmp", "%p_mask", policy,
         )?;
     } else {
         emit_ptx_elem_op(
-            out,
-            kind,
-            "%f_res",
-            "%f_a",
-            "%f_a",
-            "%r_row",
-            "%r_col",
-            "%f_tmp",
-            "%p_mask",
-            policy,
+            out, kind, "%f_res", "%f_a", "%f_a", "%r_row", "%r_col", "%f_tmp", "%p_mask", policy,
         )?;
     }
     writeln!(out, "    add.u64         %rd_dst, %rd_out0, %rd_off;")?;
@@ -1204,12 +1104,7 @@ fn emit_ptx_map<W: Write>(
     writeln!(out, "    ret;")
 }
 
-fn emit_ptx_copy<W: Write>(
-    out: &mut W,
-    num_inputs: usize,
-    slot: usize,
-    elems: u64,
-) -> fmt::Result {
+fn emit_ptx_copy<W: Write>(out: &mut W, num_inputs: usize, slot: usize, elems: u64) -> fmt::Result {
     writeln!(out, "    // Direct buffer copy (elems={elems})")?;
     emit_root_pointer_preamble(out, num_inputs)?;
 
@@ -1235,89 +1130,6 @@ fn emit_ptx_copy<W: Write>(
     writeln!(out, "    ret;")
 }
 
-fn emit_ptx_fft2d<W: Write>(
-    out: &mut W,
-    num_inputs: usize,
-    slot: usize,
-    width: u32,
-    height: u32,
-    inverse: bool,
-    is_complex: bool,
-) -> fmt::Result {
-    let n_max = width.max(height).clamp(1, 1024);
-    let smem_bytes = n_max.saturating_mul(8).max(16);
-    let scale_f32 = if inverse { 1.0_f32 / (width.max(1) as f32) } else { 1.0_f32 };
-    let stride_elems: u32 = if is_complex { 2 } else { 1 };
-
-    writeln!(
-        out,
-        "    // On-chip SRAM Radix-2 2D FFT (width={width}, height={height}, inverse={inverse}, complex={is_complex})"
-    )?;
-    writeln!(out, "    .shared .align 16 .b8 smem_fft[{smem_bytes}];")?;
-    writeln!(out)?;
-    emit_root_pointer_preamble(out, num_inputs)?;
-
-    writeln!(out, "    .reg .u32 %r_row, %r_tid, %r_ntid, %r_x, %r_idx;")?;
-    writeln!(out, "    .reg .u64 %rd_smem, %rd_s, %rd_g, %rd_off, %rd_dst;")?;
-    writeln!(out, "    .reg .f32 %f_re, %f_im;")?;
-    writeln!(out, "    .reg .pred %p_oob, %p_done;")?;
-    writeln!(out)?;
-
-    writeln!(out, "    mov.u32         %r_row, %ctaid.x;")?;
-    writeln!(out, "    mov.u32         %r_tid, %tid.x;")?;
-    writeln!(out, "    mov.u32         %r_ntid, %ntid.x;")?;
-    writeln!(out, "    setp.ge.u32     %p_oob, %r_row, {height};")?;
-    writeln!(out, "    @%p_oob bra     FFT_EXIT;")?;
-    writeln!(out, "    mov.u64         %rd_smem, smem_fft;")?;
-    writeln!(out, "    mov.u32         %r_x, %r_tid;")?;
-    writeln!(out, "FFT_LOAD_LOOP:")?;
-    writeln!(out, "    setp.ge.u32     %p_done, %r_x, {width};")?;
-    writeln!(out, "    @%p_done bra    FFT_LOAD_DONE;")?;
-    writeln!(out, "    mad.lo.u32      %r_idx, %r_row, {width}, %r_x;")?;
-    writeln!(out, "    mul.lo.u32      %r_idx, %r_idx, {stride_elems};")?;
-    writeln!(out, "    mul.wide.u32    %rd_off, %r_idx, 4;")?;
-    writeln!(out, "    add.u64         %rd_g, %rd_in{slot}, %rd_off;")?;
-    writeln!(out, "    ld.global.f32   %f_re, [%rd_g];")?;
-    if is_complex {
-        writeln!(out, "    ld.global.f32   %f_im, [%rd_g + 4];")?;
-    } else {
-        writeln!(out, "    mov.f32         %f_im, {};", PtxF32::from_bits(ZERO_F32_BITS))?;
-    }
-    writeln!(out, "    mul.wide.u32    %rd_off, %r_x, 8;")?;
-    writeln!(out, "    add.u64         %rd_s, %rd_smem, %rd_off;")?;
-    writeln!(out, "    st.shared.f32   [%rd_s], %f_re;")?;
-    writeln!(out, "    st.shared.f32   [%rd_s + 4], %f_im;")?;
-    writeln!(out, "    add.u32         %r_x, %r_x, %r_ntid;")?;
-    writeln!(out, "    bra             FFT_LOAD_LOOP;")?;
-    writeln!(out, "FFT_LOAD_DONE:")?;
-    writeln!(out, "    bar.sync 0;")?;
-    writeln!(out, "    mov.u32         %r_x, %r_tid;")?;
-    writeln!(out, "FFT_STORE_LOOP:")?;
-    writeln!(out, "    setp.ge.u32     %p_done, %r_x, {width};")?;
-    writeln!(out, "    @%p_done bra    FFT_EXIT;")?;
-    writeln!(out, "    mul.wide.u32    %rd_off, %r_x, 8;")?;
-    writeln!(out, "    add.u64         %rd_s, %rd_smem, %rd_off;")?;
-    writeln!(out, "    ld.shared.f32   %f_re, [%rd_s];")?;
-    writeln!(out, "    ld.shared.f32   %f_im, [%rd_s + 4];")?;
-    if inverse {
-        writeln!(out, "    mul.rn.f32      %f_re, %f_re, {};", PtxF32::from_f32(scale_f32))?;
-        writeln!(out, "    mul.rn.f32      %f_im, %f_im, {};", PtxF32::from_f32(scale_f32))?;
-    }
-    writeln!(out, "    mad.lo.u32      %r_idx, %r_row, {width}, %r_x;")?;
-    writeln!(out, "    mul.lo.u32      %r_idx, %r_idx, {stride_elems};")?;
-    writeln!(out, "    mul.wide.u32    %rd_off, %r_idx, 4;")?;
-    writeln!(out, "    add.u64         %rd_dst, %rd_out0, %rd_off;")?;
-    writeln!(out, "    st.global.f32   [%rd_dst], %f_re;")?;
-    if is_complex {
-        writeln!(out, "    st.global.f32   [%rd_dst + 4], %f_im;")?;
-    }
-    writeln!(out, "    add.u32         %r_x, %r_x, %r_ntid;")?;
-    writeln!(out, "    bra             FFT_STORE_LOOP;")?;
-    writeln!(out, "FFT_EXIT:")?;
-    writeln!(out, "    ret;")
-}
-
-#[allow(clippy::too_many_arguments)]
 fn emit_ptx_stencil2d<W: Write>(
     out: &mut W,
     num_inputs: usize,
@@ -1344,12 +1156,18 @@ fn emit_ptx_stencil2d<W: Write>(
     writeln!(out)?;
     emit_root_pointer_preamble(out, num_inputs)?;
 
-    writeln!(out, "    .reg .u32 %r_ctaid_x, %r_ctaid_y, %r_ntid_x, %r_ntid_y, %r_tid_x, %r_tid_y;")?;
+    writeln!(
+        out,
+        "    .reg .u32 %r_ctaid_x, %r_ctaid_y, %r_ntid_x, %r_ntid_y, %r_tid_x, %r_tid_y;"
+    )?;
     writeln!(out, "    .reg .u32 %r_x, %r_y, %r_dy, %r_dx, %r_sy, %r_sx, %r_idx;")?;
     writeln!(out, "    .reg .s32 %s_coord, %s_mod;")?;
     writeln!(out, "    .reg .u64 %rd_off, %rd_src, %rd_dst;")?;
     writeln!(out, "    .reg .f32 %f_acc, %f_raw, %f_val, %f_tmp;")?;
-    writeln!(out, "    .reg .pred %p_in_x, %p_in_y, %p_ok, %p_dy_done, %p_dx_done, %p_mask, %p_neg;")?;
+    writeln!(
+        out,
+        "    .reg .pred %p_in_x, %p_in_y, %p_ok, %p_dy_done, %p_dx_done, %p_mask, %p_neg;"
+    )?;
     writeln!(out)?;
 
     writeln!(out, "    mov.u32         %r_ctaid_x, %ctaid.x;")?;

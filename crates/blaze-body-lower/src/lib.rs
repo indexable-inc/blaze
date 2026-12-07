@@ -33,8 +33,8 @@ mod closure;
 mod control;
 mod coroutine;
 mod expr;
+pub mod gpu_air;
 pub(crate) mod guarded;
-pub mod hlir;
 mod pat;
 mod scope;
 

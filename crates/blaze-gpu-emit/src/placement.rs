@@ -5,7 +5,8 @@
 //! `IOSurface` unified memory) and discrete PCIe GPUs (explicit host↔device transfer latency
 //! over `transfer_bw_gb_s`).
 
-use crate::ir::{ComputeGraph, ComputeOp, IndexSpace, NodeId, ScalarTy};
+use blaze_air::gpu::{ComputeGraph, ComputeOp, IndexSpace, ScalarTy};
+
 use crate::lower_ane::{NpuIneligibleReason, check_npu_eligible};
 
 /// Default sustained active power for CPU execution in milliwatts (12 W).
@@ -186,12 +187,7 @@ pub fn choose_placement(
 /// - `1 GFLOP/s == 1 FLOP/ns`
 /// - `1 GB/s == 1 byte/ns`
 #[inline]
-pub fn estimate_device_ns(
-    flops: u64,
-    hbm_bytes: u64,
-    io_bytes: u64,
-    dev: &DeviceCostModel,
-) -> u64 {
+pub fn estimate_device_ns(flops: u64, hbm_bytes: u64, io_bytes: u64, dev: &DeviceCostModel) -> u64 {
     let compute_ns = if flops == 0 {
         0
     } else if dev.peak_gflops == 0 {
@@ -255,11 +251,7 @@ pub fn estimate_npu_ns(flops: u64, hbm_bytes: u64, io_bytes: u64, npu: &NpuCostM
         hbm_bytes.div_ceil(u64::from(npu.mem_bw_gb_s))
     };
 
-    let transfer_ns = if npu.unified_memory || io_bytes == 0 {
-        0
-    } else {
-        io_bytes.div_ceil(32)
-    };
+    let transfer_ns = if npu.unified_memory || io_bytes == 0 { 0 } else { io_bytes.div_ceil(32) };
 
     let roofline_ns = compute_ns.max(mem_ns);
     npu.launch_overhead_ns.saturating_add(transfer_ns).saturating_add(roofline_ns)
@@ -284,7 +276,7 @@ fn pipelined_npu_ns(flops: u64, hbm_bytes: u64, io_bytes: u64, npu: &NpuCostMode
 
 /// Chooses CPU, GPU, or NPU (Apple Neural Engine) execution for `graph` under `goal`.
 ///
-/// Always checks [`check_npu_eligible`] first: if `graph` contains a dynamic [`crate::ComputeOp::Worklist`],
+/// Always checks [`check_npu_eligible`] first: if `graph` contains a dynamic [`ComputeOp::Worklist`],
 /// ragged/sparse index space, or exceeds `npu.sram_bytes`, `npu_est_ns` is `None`,
 /// `npu_ineligible` carries the exact typed reason, and placement selects cleanly between
 /// [`Placement::Cpu`] and [`Placement::Gpu`].
@@ -297,7 +289,8 @@ pub fn choose_placement_3way(
 ) -> Placement3WayDecision {
     let mut host_caps = [HwKernelCap::Sme2Gemm; 4];
     let mut cap_len = 0usize;
-    if cpu.unified_memory && cpu.peak_gflops >= 256
+    if cpu.unified_memory
+        && cpu.peak_gflops >= 256
         && let Some(slot) = host_caps.get_mut(cap_len)
     {
         *slot = HwKernelCap::Sme2Gemm;
@@ -308,7 +301,8 @@ pub fn choose_placement_3way(
             *slot = HwKernelCap::Metal4CoopMatmul;
             cap_len += 1;
         }
-    } else if !gpu.unified_memory && gpu.peak_gflops >= 20_000
+    } else if !gpu.unified_memory
+        && gpu.peak_gflops >= 20_000
         && let Some(slot) = host_caps.get_mut(cap_len)
     {
         *slot = HwKernelCap::PtxTcgen05;
@@ -322,15 +316,8 @@ pub fn choose_placement_3way(
     }
 
     let caps_slice = host_caps.get(..cap_len).unwrap_or(&[]);
-    let (decision, _) = choose_placement_3way_with_caps(
-        graph,
-        cpu,
-        gpu,
-        npu,
-        caps_slice,
-        None,
-        goal,
-    );
+    let (decision, _) =
+        choose_placement_3way_with_caps(graph, cpu, gpu, npu, caps_slice, None, goal);
     decision
 }
 
@@ -353,13 +340,17 @@ pub fn choose_placement_3way_with_caps(
     // Query Mosaic declarative hardware capabilities to boost eligible targets' effective
     // arithmetic roofline (e.g. SME2 FMOPA on CPU, Metal 4.1 cooperative matmul on Apple GPU,
     // Blackwell tcgen05 on discrete GPU, CoreML MIL 1.3 on ANE).
-    let matched_cap = match_hw_capability_with_sparsity(graph, sparsity, available_caps, goal);
-
+    let npu_eligibility = check_npu_eligible(graph, npu.sram_bytes);
+    let mut matched_cap = None;
     let mut eff_cpu = *cpu;
     let mut eff_gpu = *gpu;
     let mut eff_npu = *npu;
     for &cap in available_caps {
-        if let Some(m) = evaluate_single_hw_cap(graph, sparsity, cap, npu.sram_bytes) {
+        if let Some(m) = evaluate_single_hw_cap(graph, sparsity, cap, npu_eligibility.is_ok()) {
+            if matched_cap.is_none_or(|current| hw_cap_score(m, goal) < hw_cap_score(current, goal))
+            {
+                matched_cap = Some(m);
+            }
             match m.placement {
                 Placement::Cpu => {
                     eff_cpu.peak_gflops = eff_cpu.peak_gflops.max(m.effective_gflops);
@@ -377,7 +368,7 @@ pub fn choose_placement_3way_with_caps(
     let cpu_est_ns = estimate_device_ns(flops, hbm_bytes, io_bytes, &eff_cpu);
     let gpu_est_ns = estimate_device_ns(flops, hbm_bytes, io_bytes, &eff_gpu);
 
-    let (npu_est_ns, npu_ineligible) = match check_npu_eligible(graph, eff_npu.sram_bytes) {
+    let (npu_est_ns, npu_ineligible) = match npu_eligibility {
         Ok(_proof) => (Some(estimate_npu_ns(flops, hbm_bytes, io_bytes, &eff_npu)), None),
         Err(reason) => (None, Some(reason)),
     };
@@ -570,21 +561,21 @@ impl SparsityEstimate {
         Self { nnz_ratio_ppm, block_density_ppm, is_structured }
     }
 
-    /// Derives a [`SparsityEstimate`] directly from a CIR [`IndexSpace`].
+    /// Derives a [`SparsityEstimate`] directly from a compute [`IndexSpace`].
     pub const fn from_index_space(space: IndexSpace) -> Self {
         match space {
             IndexSpace::Dense { len } => {
-                if len == 0 { Self::EMPTY } else { Self::DENSE }
+                if len == 0 {
+                    Self::EMPTY
+                } else {
+                    Self::DENSE
+                }
             }
             IndexSpace::Ragged { rows, max_row_len } => {
                 if rows == 0 || max_row_len == 0 {
                     Self::EMPTY
                 } else {
-                    Self {
-                        nnz_ratio_ppm: 500_000,
-                        block_density_ppm: 750_000,
-                        is_structured: true,
-                    }
+                    Self { nnz_ratio_ppm: 500_000, block_density_ppm: 750_000, is_structured: true }
                 }
             }
             IndexSpace::Sparse { rows, nnz } => {
@@ -606,11 +597,7 @@ impl SparsityEstimate {
         let p = if self.nnz_ratio_ppm > PPM_ONE { m } else { u32_to_u128(self.nnz_ratio_ppm) };
         let prod = u64_to_u128(domain_elems).saturating_mul(p);
         let est = prod.div_ceil(m);
-        if est > u64_to_u128(domain_elems) {
-            domain_elems
-        } else {
-            low_u64_from_u128(est)
-        }
+        if est > u64_to_u128(domain_elems) { domain_elems } else { low_u64_from_u128(est) }
     }
 }
 
@@ -678,7 +665,8 @@ pub const fn estimate_coiter_nnz(
         }
         CoiterCombineMode::Union => {
             let p_out = min_u128((p_a + p_b).saturating_sub((p_a * p_b) / m), m);
-            let block_out = max_u128(min_u128((b_a + b_b).saturating_sub((b_a * b_b) / m), m), p_out);
+            let block_out =
+                max_u128(min_u128((b_a + b_b).saturating_sub((b_a * b_b) / m), m), p_out);
             SparsityEstimate {
                 nnz_ratio_ppm: low_u32_from_u128(p_out),
                 block_density_ppm: low_u32_from_u128(block_out),
@@ -830,44 +818,37 @@ pub fn match_hw_capability_with_sparsity(
     available_caps: &[HwKernelCap],
     goal: PlacementGoal,
 ) -> Option<HwCapMatch> {
-    let mut best: Option<HwCapMatch> = None;
-    for &cap in available_caps {
-        let Some(cand) = evaluate_single_hw_cap(graph, sparsity, cap, APPLE_M4_ANE.sram_bytes) else {
-            continue;
-        };
-        let is_better = match best {
-            None => true,
-            Some(cur) => match goal {
-                PlacementGoal::MinLatency => (cand.est_ns, cand.est_energy_nj) < (cur.est_ns, cur.est_energy_nj),
-                PlacementGoal::MaxThroughput => {
-                    let cand_tp = cand.est_ns.saturating_sub(
-                        cand.cap.descriptor().launch_overhead_ns * 7 / 8,
-                    );
-                    let cur_tp = cur.est_ns.saturating_sub(
-                        cur.cap.descriptor().launch_overhead_ns * 7 / 8,
-                    );
-                    (cand_tp, cand.est_ns) < (cur_tp, cur.est_ns)
-                }
-                PlacementGoal::MinEnergy => {
-                    (cand.est_energy_nj, cand.est_ns) < (cur.est_energy_nj, cur.est_ns)
-                }
-            },
-        };
-        if is_better {
-            best = Some(cand);
+    let ane_eligible = available_caps.contains(&HwKernelCap::AneMil)
+        && check_npu_eligible(graph, APPLE_M4_ANE.sram_bytes).is_ok();
+    available_caps
+        .iter()
+        .filter_map(|&cap| evaluate_single_hw_cap(graph, sparsity, cap, ane_eligible))
+        .min_by_key(|&matched| hw_cap_score(matched, goal))
+}
+
+fn hw_cap_score(matched: HwCapMatch, goal: PlacementGoal) -> (u64, u64) {
+    match goal {
+        PlacementGoal::MinLatency => (matched.est_ns, matched.est_energy_nj),
+        PlacementGoal::MaxThroughput => {
+            let amortized =
+                matched.est_ns.saturating_sub(matched.cap.descriptor().launch_overhead_ns * 7 / 8);
+            (amortized, matched.est_ns)
         }
+        PlacementGoal::MinEnergy => (matched.est_energy_nj, matched.est_ns),
     }
-    best
 }
 
 fn evaluate_single_hw_cap(
     graph: &ComputeGraph<'_>,
     sparsity: Option<SparsityEstimate>,
     cap: HwKernelCap,
-    npu_sram_bytes: u64,
+    ane_eligible: bool,
 ) -> Option<HwCapMatch> {
     let desc = cap.descriptor();
     let out_id = *graph.outputs().first()?;
+    if graph.is_dead(out_id) {
+        return None;
+    }
     let out_node = graph.node(out_id)?;
 
     // Check structural eligibility per Mosaic capability contract.
@@ -875,7 +856,15 @@ fn evaluate_single_hw_cap(
         ScalarTy::F16 | ScalarTy::Bf16 | ScalarTy::Fp8 => desc.peak_gflops_fp16,
         ScalarTy::F32 => desc.peak_gflops_fp32,
         ScalarTy::I32 => desc.peak_gflops_fp16,
-        ScalarTy::F64 | ScalarTy::U32 | ScalarTy::Bool => return None,
+        ScalarTy::Bool
+        | ScalarTy::I8
+        | ScalarTy::I16
+        | ScalarTy::I64
+        | ScalarTy::U8
+        | ScalarTy::U16
+        | ScalarTy::U32
+        | ScalarTy::U64
+        | ScalarTy::F64 => return None,
     };
 
     match cap {
@@ -909,18 +898,11 @@ fn evaluate_single_hw_cap(
             }
             _ => return None,
         },
-        HwKernelCap::AneMil => match check_npu_eligible(graph, npu_sram_bytes) {
-            Ok(_proof) => {}
-            Err(
-                NpuIneligibleReason::ContainsDynamicWorklist { .. }
-                | NpuIneligibleReason::UnsupportedDynamicIndexSpace { .. }
-                | NpuIneligibleReason::ExceedsSramBudget { .. }
-                | NpuIneligibleReason::UnsupportedScalarTy { .. }
-                | NpuIneligibleReason::UnsupportedOp { .. }
-                | NpuIneligibleReason::EmptyGraph
-                | NpuIneligibleReason::UnverifiedGraph,
-            ) => return None,
-        },
+        HwKernelCap::AneMil => {
+            if !ane_eligible {
+                return None;
+            }
+        }
         HwKernelCap::PtxTcgen05 => match out_node.op {
             ComputeOp::MatMul { m, n, k, .. } => {
                 if m < desc.min_m || n < desc.min_n || k < desc.min_k {
@@ -956,22 +938,6 @@ fn evaluate_single_hw_cap(
             let speedup = ((u64::from(PPM_ONE) * 100) / ratio).min(2_000);
             sparsity_speedup_x100 = low_u32_from_u64(speedup);
         }
-    }
-
-    // Reject sparse/ragged graphs on ANE (already rejected by check_npu_eligible above) and check
-    // live non-zero graph presence.
-    let mut has_live = false;
-    for idx in 0..graph.nodes().len() {
-        let Ok(raw_id) = u32::try_from(idx) else {
-            break;
-        };
-        if !graph.is_dead(NodeId(raw_id)) {
-            has_live = true;
-            break;
-        }
-    }
-    if !has_live {
-        return None;
     }
 
     let dev = DeviceCostModel {
