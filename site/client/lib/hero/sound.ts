@@ -179,7 +179,8 @@ export type SoundKind =
 	| 'bandage-pull'
 	| 'sq-chatter'
 	| 'sq-scold'
-	| 'sq-crack';
+	| 'sq-crack'
+	| 'sq-baffle';
 
 const FAMILY_OF: Record<SoundKind, Family> = {
 	'step-stone': 'life',
@@ -243,6 +244,7 @@ const FAMILY_OF: Record<SoundKind, Family> = {
 	'sq-chatter': 'wild',
 	'sq-scold': 'wild',
 	'sq-crack': 'wild',
+	'sq-baffle': 'wild',
 };
 
 /**
@@ -2520,6 +2522,16 @@ export function createHeroSound(o: SoundOpts = {}): HeroSound {
 					actAt(toPeak(x, SQUIRREL_LEVEL.scold), to, t0, g);
 				} else if (kind === 'sq-chatter') actAt(toPeak(squirrelBank.chatter, SQUIRREL_LEVEL.chatter), to, t0, g);
 				else actAt(toPeak(squirrelBank.crack, SQUIRREL_LEVEL.crack), to, t0, g);
+				break;
+			}
+			case 'sq-baffle': {
+				// Dull hollow metal pan knock + brief filtered-noise claw scrapes as the squirrel slips off the dome.
+				const to = placeAt(here, t);
+				knock(to, t0, Math.min(1, k) * 0.9, 680);
+				for (let i = 0; i < 3; i++) {
+					const at = t0 + 0.06 + i * 0.1;
+					hit(to, at, { dur: 0.05, attack: 0.008, hp: 1600, lp: 4200, lpTo: 2400, gain: 0.014 * Math.min(1, k) * (0.85 - 0.15 * i) }, squirrelRand);
+				}
 				break;
 			}
 			case 'bandage-pull':

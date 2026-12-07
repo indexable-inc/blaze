@@ -124,7 +124,6 @@
 			"worst": 0.03931730820806652,
 			"at": "robot pat, 4.80 s",
 			"acts": [
-				"robot idle",
 				"robot nod",
 				"robot pat",
 				"robot pet",

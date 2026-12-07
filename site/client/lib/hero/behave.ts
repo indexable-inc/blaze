@@ -340,7 +340,7 @@ function sideOn(a: Post, b: Post, from: number, to: number, y: number, solids: r
  * its bowed head stays over the fox's turned-away one.
  */
 const THORN_WORK: readonly [number, number] = [0.31, 0.61];
-const THORN_SIDE = 0.12;
+const THORN_SIDE = 0.14;
 const THORN_REACH = 0.6;
 /** A hand's way in to the paw, in the frame of a right hand (mirrored for the left): first out at its side and up, then in front at the paw's height. */
 const THORN_WAY: readonly [V3, V3] = [[0.12, 0.66, 0.58], [0.3, 0.64, 0.34]];
@@ -413,7 +413,7 @@ const THORN_ARMS_AHEAD = 0.9;
  * one line: a little way in of its hand there was half a turn of them, which `Give` eases by, and the hand swung
  * 0.3 m off the paw for a third of a second as it came in (hero-reach-check).
  */
-const THORN_WORK_POLE: V3 = [0, -1, 1];
+const THORN_WORK_POLE: V3 = [0, -0.7, 1];
 /** Whether (x, z) is in a puddle, grown by `by` metres. */
 /**
  * Whether a body standing at (x, z), `r` wide and `h` tall, is in the way of the fire's mirror image. From this
@@ -3420,9 +3420,9 @@ export class Robot extends Walker {
 				if (this.pose) ({ at: this.thornAt, off: this.thornOff } = this.thornHold(ls, this.pose, this.thornAt, this.thornOff));
 				const g = this.thornGrips(body, ls)[this.thornAt];
 				const hold: V3 = [g[0], g[1], g[2] + ls * this.thornOff];
-				let work: V3 = [q[0] - 0.01, q[1] + 0.01, q[2] - ls * (2 * THORN_SIDE - THORN_GRIP * Math.cos(THORN_UNDER))];
-				// (The free hand comes in after the holding one has the paw.)
-				let kw = a === 'pawTake' ? smooth(0.5, D, at) : k;
+				let work: V3 = [q[0] + 0.015, q[1] + 0.015, q[2] - ls * (2 * THORN_SIDE - THORN_GRIP * Math.cos(THORN_UNDER) + 0.02)];
+				// (The free hand comes in after the holding one has the paw, lifting out along `THORN_WAY` before swinging in.)
+				let kw = a === 'pawTake' ? smooth(0.4, 0.85, at) : k;
 				// (How far along the way in each hand is: out of the way at the start of the take, back along it as it lets go.)
 				const go = a === 'pawTake' ? smooth(0.05, D - 0.1, at) : a === 'pawLet' ? 1 - smooth(0, 0.65 * D, at) : 1;
 				const goW = a === 'pawTake' ? smooth(0.5, D, at) : go;
@@ -3434,13 +3434,13 @@ export class Robot extends Walker {
 					const tug = smooth(T.tug, T.tug + 0.1, at) * (1 - smooth(T.tug + 0.15, T.show, at));
 					const show = smooth(T.tug + 0.1, T.show, at) * (1 - smooth(T.flick + 0.2, D, at));
 					const flick = smooth(T.flick, T.flick + 0.08, at) * (1 - smooth(T.flick + 0.25, D, at));
-					work = [work[0] - 0.01 * pinch - 0.05 * tug - 0.03 * show, work[1] + 0.01 * pinch - 0.01 * tug + 0.24 * show + 0.04 * flick, work[2] - ls * (0.02 * tug + 0.2 * show + 0.12 * flick)];
+					work = [work[0] - 0.01 * pinch - 0.03 * tug - 0.03 * show, work[1] + 0.01 * pinch - 0.01 * tug + 0.24 * show + 0.04 * flick, work[2] - ls * (0.05 * tug + 0.2 * show + 0.12 * flick)];
 					eyes = Math.max(eyes, 1 + 0.2 * smooth(0, 0.8, at) + 0.15 * show * (1 - flick));
 				} else if (a === 'bandageWrap') {
-					// (Round and round: down past the paw's far side and up past its near, never nearer the leg than the grip.)
+					// (Round and round the paw's sock: tilted along the bow and eased outward at the bottom so hand and elbow stay clear of the barrel.)
 					const w = Math.max(0, at - THORN.wrap.at) * 7.5;
 					const go = span(at, THORN.wrap.at - 0.2, THORN.wrap.at + THORN.wrap.long + 0.1, 0.2);
-					work = [work[0] + 0.035 * Math.cos(w) * go, work[1] + 0.05 * Math.sin(w) * go, work[2] - ls * (0.012 + 0.012 * Math.cos(w)) * go];
+					work = [work[0] + (0.015 + 0.025 * Math.cos(w) - 0.025 * Math.sin(w)) * go, work[1] + (0.015 + 0.04 * Math.sin(w)) * go, work[2] - ls * (0.015 + 0.01 * Math.cos(w) - 0.015 * Math.sin(w)) * go];
 					eyes = Math.max(eyes, 1.12);
 				} else if (a === 'pawLet') kw = 1 - smooth(0.6 * D, D, at);
 				if (a === 'pawLet') k = 1 - smooth(0.6 * D, D, at);
@@ -4071,7 +4071,7 @@ export class Robot extends Walker {
 		const around: Around = {
 			// (What it builds too, but at a beat of the works, whose hands are on it: turning away after one, a hand
 			// blending out of it is not swept through the post, projects.ts.)
-			solids: near.filter((s) => armGivesTo(s) || (s.name.startsWith('works') && !(this.act in WORKS_ACTS))),
+			solids: near.filter((s) => armGivesTo(s) || (s.name.startsWith('works') && !(this.act in WORKS_ACTS) && !this.sim.works.busy)),
 			// (The fox as it was a step ago: taken a little big, for where it has got to since.)
 			balls: fox ? f.balls.map((b) => ({ p: b.p, r: b.r + 0.02 })).concat(f.tailBalls) : [],
 			posts: [],
@@ -5677,10 +5677,14 @@ export class Fox extends Walker {
 		this.snug = false;
 		if (this.posture !== 'stand') yield* this.settle('stand');
 	}
-	/** Full puddles: it goes round them when it can. */
+	/**
+	 * Full puddles, and what the robot has laid out or stood in the open grass (projects.ts `worksSoft(sim, true)`: the
+	 * spinner's mast once planted and parts laid out, without disturbing the fox's ways round the stone's starting parts;
+	 * the feeder post is already in `SOLIDS`): it goes round them when it can.
+	 */
 	protected soft(): Disc[] {
-		if (this.sim.wx.pool < 0.3) return [];
-		const out: Disc[] = [];
+		const out: Disc[] = worksSoft(this.sim, true);
+		if (this.sim.wx.pool < 0.3) return out;
 		for (const h of POOLS) {
 			const f = Math.sqrt(fillOf(h, this.sim.wx.pool));
 			if (f < 0.3) continue;

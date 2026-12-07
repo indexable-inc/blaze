@@ -40,7 +40,7 @@ import { OPENING, SPOTS, Sim, hidesFire } from '../client/lib/hero/behave';
 import { bodySolids } from '../client/lib/hero/body';
 import { FRAMES, type FrameName, cameraAxes, inFrame } from '../client/lib/hero/frames';
 import { frameView } from '../client/lib/hero/mount';
-import { ARMS, FOOTING, STANDS, worksBalls } from '../client/lib/hero/projects';
+import { AT, ARMS, FOOTING, PARTS, STANDS, worksBalls } from '../client/lib/hero/projects';
 import { RB } from '../client/lib/hero/rig';
 import { FLOOR, SOLIDS, type Solid, WORKS } from '../client/lib/hero/world';
 
@@ -224,22 +224,25 @@ export function placeCheck(stands: readonly Stand[], things: readonly Thing[]): 
 	return out;
 }
 
-/** The works as projects.ts lays them: its stands (not the heap's), and each part where it lies at the start (the post as its two ends and middle). */
+/** The works as projects.ts lays them: its stands (not the heap's), and each part laid out at its stand (a long one, the post or the mast, as its two ends and middle). */
 export function worksPlaces(): { stands: Stand[]; things: Thing[] } {
 	const stands: Stand[] = Object.entries(STANDS)
 		.filter(([name]) => name !== 'heap')
 		.map(([name, s]) => ({ name, ...s }));
 	const things: Thing[] = [];
 	const by = new Map<string, [number, number][]>();
-	for (const b of worksBalls(new Sim(1, SOLIDS, OPENING))) {
+	const sim = new Sim(1, SOLIDS, OPENING);
+	sim.works.at = sim.works.at.map(() => AT.laid);
+	for (const b of worksBalls(sim)) {
 		const l = by.get(b.part) ?? [];
 		l.push([b.p[0], b.p[2]]);
 		by.set(b.part, l);
 	}
 	for (const [name, ps] of by) {
-		const ends = name === 'post' ? [ps[0], ps[Math.floor(ps.length / 2)], ps.at(-1) as [number, number]] : [ps.reduce((a, p) => [a[0] + p[0] / ps.length, a[1] + p[1] / ps.length], [0, 0])];
-		const r = name === 'tray' ? Math.hypot(FEEDER.tray.hx, FEEDER.tray.hz) : name === 'tin' ? FEEDER.tin.r : 0.05;
-		ends.forEach((p, j) => things.push({ name: ends.length > 1 ? `${name}${['A', 'M', 'B'][j]}` : name, x: p[0], z: p[1], h: 0.1, r, of: 'lay' }));
+		const part = PARTS.find((p) => p.name === name);
+		const ends = part?.hands === 2 ? [ps[0], ps[Math.floor(ps.length / 2)], ps.at(-1) as [number, number]] : [ps.reduce((a, p) => [a[0] + p[0] / ps.length, a[1] + p[1] / ps.length], [0, 0])];
+		const r = name === 'tray' ? Math.hypot(FEEDER.tray.hx, FEEDER.tray.hz) : name === 'tin' ? FEEDER.tin.r : name === 'vane' ? WORKS.spinner.vane.r : name === 'baffle' ? WORKS.baffle.r : 0.05;
+		ends.forEach((p, j) => things.push({ name: ends.length > 1 ? `${name}${['A', 'M', 'B'][j]}` : name, x: p[0], z: p[1], h: 0.1, r, of: part?.at ?? null }));
 	}
 	return { stands, things };
 }

@@ -29,8 +29,9 @@ export const BONE = {
 	// The red squirrel (squirrel.ts): its body, head, tail in three, fore legs, haunches, the nut, the crumbs falling.
 	sqBody: 63, sqHead: 64, sqTailA: 65, sqTailB: 66, sqTailC: 67, sqFore: 68, sqHind: 69, sqNut: 70, sqCrumbs: 71,
 	// What the robot builds (projects.ts), each part on its own bone wherever it is (on the scrap heap, in its hands,
-	// laid out at its place, fitted): the bird feeder's post, tray, seed tin and seeds; 76.. the later works.
-	feederPost: 72, feederTray: 73, feederTin: 74, feederSeeds: 75,
+	// laid out at its place, fitted): the bird feeder's post, tray, seed tin and seeds; the wind spinner's mast and vane;
+	// the squirrel baffle's old pan; 79.. the later works.
+	feederPost: 72, feederTray: 73, feederTin: 74, feederSeeds: 75, spinMast: 76, spinVane: 77, bafflePan: 78,
 } as const;
 /** How many bones a frame has (engine.ts uploads them, shaders.wgsl.ts reads them): `BONE`, `WORLD_BONE` and rig.ts `ABONE` all fit under it. */
 export const BONES = 88;
@@ -252,7 +253,82 @@ const HUSKS = { terminal: [3.4, 1.2] as const, cabinet: [5.2, -0.6] as const };
 export const WORKS = {
 	feeder: { x: -1.14, z: 0.44, len: 0.64, r: 0.022, foot: 0.04, tray: { hx: 0.16, hz: 0.11, t: 0.024 }, tin: { r: 0.042, h: 0.085 } },
 	heap: { x: -5.0, z: 0.3, r: 0.3, h: 0.3 },
+	// The wind spinner: a mast stood in the grass left of the stone, by the socket, and on its top three cups on arms
+	// that turn about it in the wind, the same from any side (`r`: a cup's reach from the hub; `cup`: its size).
+	spinner: { x: -3.0, z: 0.2, len: 0.64, r: 0.018, vane: { r: 0.155, cup: 0.05 } },
+	// The squirrel baffle: an old wide metal pan inverted and clamped round the feeder post (`y`: crown height over
+	// FLOOR, `r`: dome rim radius, `h`: dome depth, `collar`: split iron collar depth under its crown).
+	baffle: { y: 0.535, r: 0.145, h: 0.075, collar: 0.04 },
 } as const;
+/**
+ * The scrap heap as drawn, from its foot: a mound of earth, a blob of these radii sat on the ground and pushed out by
+ * `bump`; and in it a pipe end (along its local y from 0), a wheel stood on edge (its axle along its local y; the rim
+ * from `hub` out to `r`, `t` either side), a plank (a box of `size`) and an old tin (its local y up from 0), each
+ * where it lies. worksMesh draws them; `heapDepth` measures a ball against them.
+ */
+const HEAP = {
+	mound: { r: [WORKS.heap.r, WORKS.heap.h * 0.55, WORKS.heap.r * 0.85] as V3, bump: (d: V3) => 1 + 0.12 * noise2(d[0] * 5, d[2] * 5) },
+	pipe: { at: chain(translate(-0.05, 0.12, -0.08), rotY(0.6), rotZ(-1.25)), r: 0.07, len: 0.5 },
+	wheel: { at: chain(translate(0.1, 0.2, 0.05), rotY(-0.4), rotX(Math.PI / 2 - 0.25)), r: 0.17, hub: 0.1, t: 0.03 },
+	plank: { at: chain(translate(-0.12, 0.13, 0.12), rotY(0.3), rotZ(0.35)), size: [0.42, 0.025, 0.1] as V3 },
+	tin: { at: chain(translate(0.16, 0.1, -0.12), rotX(0.4)), r: 0.045, h: 0.09 },
+};
+/** A point in the frame `m` (a turn and a move, no scale) as seen from inside it. */
+const inFrame = (m: Float32Array, p: V3): V3 => {
+	const q: V3 = [p[0] - m[12], p[1] - m[13], p[2] - m[14]];
+	return [m[0] * q[0] + m[1] * q[1] + m[2] * q[2], m[4] * q[0] + m[5] * q[1] + m[6] * q[2], m[8] * q[0] + m[9] * q[1] + m[10] * q[2]];
+};
+/** How far a point is outside a box of half sizes `h` about its middle (negative inside: how far in from its nearest face). */
+const outOfBox = (p: V3, h: V3): number => {
+	const d: V3 = [Math.abs(p[0]) - h[0], Math.abs(p[1]) - h[1], Math.abs(p[2]) - h[2]];
+	return Math.hypot(Math.max(d[0], 0), Math.max(d[1], 0), Math.max(d[2], 0)) + Math.min(Math.max(d[0], d[1], d[2]), 0);
+};
+/** The mound's surface, finely: its smooth shape, which its few-sided mesh lies just inside (made once, when asked). */
+let moundSkin: V3[] | null = null;
+/**
+ * How deep a ball of radius `r` at `p` is in the scrap heap as drawn (positive: in it, by so much; negative: clear of
+ * it by so much): the mound, the pipe, the wheel, the plank and the tin. The heap's solid in `SOLIDS` is a round
+ * about all of it, for walkers to go round; this is the heap itself, for what may lie on it.
+ */
+export function heapDepth(p: V3, r: number): number {
+	const h = WORKS.heap;
+	const q: V3 = [p[0] - h.x, p[1] - heightAt(h.x, h.z), p[2] - h.z];
+	const [rx, ry, rz] = HEAP.mound.r;
+	let worst = -Infinity;
+	// The mound: inside its surface along the way out from its middle, and how far from it (the nearest of its fine skin).
+	if (Math.hypot(q[0], q[2]) < rx + r && q[1] < ry * 1.35 * 1.12 + r) {
+		if (!moundSkin) {
+			moundSkin = [];
+			for (let i = 0; i <= 48; i++)
+				for (let j = 0; j < 96; j++) {
+					const th = (i / 48) * Math.PI;
+					const ph = (j / 96) * TAU;
+					const d: V3 = [Math.sin(th) * Math.cos(ph), Math.cos(th), Math.sin(th) * Math.sin(ph)];
+					const k = HEAP.mound.bump(d);
+					moundSkin.push([d[0] * rx * k, Math.max(d[1] * ry * k, -ry * 0.35) + ry * 0.35, d[2] * rz * k]);
+				}
+		}
+		let near = Infinity;
+		for (const s of moundSkin) near = Math.min(near, Math.hypot(q[0] - s[0], q[1] - s[1], q[2] - s[2]));
+		const n: V3 = [q[0] / rx, Math.max(q[1] - ry * 0.35, -ry * 0.35) / ry, q[2] / rz];
+		const k = Math.hypot(n[0], n[1], n[2]);
+		const inside = k < 1e-9 || k < HEAP.mound.bump([n[0] / k, n[1] / k, n[2] / k]);
+		worst = Math.max(worst, inside ? r + near : r - near);
+	}
+	// The pipe: a tube of its radius along its length.
+	const lp = inFrame(HEAP.pipe.at, q);
+	worst = Math.max(worst, r - Math.hypot(Math.max(Math.hypot(lp[0], lp[2]) - HEAP.pipe.r, 0), Math.max(-lp[1], lp[1] - HEAP.pipe.len, 0)));
+	// The wheel: its rim's cross-section, turned about its axle.
+	const lw = inFrame(HEAP.wheel.at, q);
+	const across = Math.hypot(lw[0], lw[2]);
+	worst = Math.max(worst, r - Math.hypot(Math.max(HEAP.wheel.hub - across, across - HEAP.wheel.r, 0), Math.max(Math.abs(lw[1]) - HEAP.wheel.t, 0)));
+	// The plank and the tin: a box each (the tin's about its middle, half its height up).
+	const s = HEAP.plank.size;
+	worst = Math.max(worst, r - outOfBox(inFrame(HEAP.plank.at, q), [s[0] / 2, s[1] / 2, s[2] / 2]));
+	const lt = inFrame(HEAP.tin.at, q);
+	worst = Math.max(worst, r - Math.hypot(Math.max(Math.hypot(lt[0], lt[2]) - HEAP.tin.r, 0), Math.max(-lt[1], lt[1] - HEAP.tin.h, 0)));
+	return worst;
+}
 /** A signboard fallen off its post, its face blank. */
 const SIGN = { x: -4.9, z: 3.35, yaw: 0.5 };
 /** The wood: x, z, height, crown spread. Nothing tall stands toward the afternoon sun (the lower left). */
@@ -384,7 +460,8 @@ export const SOLIDS: Solid[] = [
 	round('stove', STOVE[0], STOVE[2], 0.25, 0.75),
 	round('post', POST[0], POST[2], 0.22, 3.4),
 	// The robot's works (`WORKS`): the feeder's post by its foot plate (from the first, so no way is ever planned
-	// through where it will stand), and the scrap heap.
+	// through where it will stand), and the scrap heap. (The spinner has none: out on the open grass, the walkers go
+	// round its mast once it stands, as they go round the parts laid out, projects.ts `worksSoft`.)
 	round('works-feeder', WORKS.feeder.x, WORKS.feeder.z, WORKS.feeder.foot, FLOOR + WORKS.feeder.len + WORKS.feeder.tray.t),
 	round('heap', WORKS.heap.x, WORKS.heap.z, WORKS.heap.r, heightAt(WORKS.heap.x, WORKS.heap.z) + WORKS.heap.h),
 	...LOGS.map(([x, z, yaw, len]) => boxed('pipe-lying', x + (Math.cos(yaw) * len) / 2, z - (Math.sin(yaw) * len) / 2, len / 2, 0.18, yaw, 0.34)),
@@ -1745,7 +1822,8 @@ export function buildWorld(mb: Mesh, r: Rng): { crowns: Crown[]; ivy: IvyPlan } 
  * The robot's works as drawn (`WORKS`): the scrap heap where it stands, and each part of what it builds on its own
  * bone, in the part's own frame (projects.ts places the bone; a part not there yet is shrunk to nothing). Few big soft
  * shapes, each detail once: the post a rusted pipe on a foot plate with a flange on top; the tray a plank with one
- * rail along its back; the tin a can with a red band; the seeds a low mound.
+ * rail along its back; the tin a can with a red band; the seeds a low mound; the spinner's mast a rusted rod, its
+ * vane three round pale cups on arms about a rust hub, one of them cream, to see it turn.
  */
 function worksMesh(mb: Mesh) {
 	const f = WORKS.feeder;
@@ -1765,13 +1843,64 @@ function worksMesh(mb: Mesh) {
 	mb.with({ bone: BONE.feederSeeds }, () => {
 		mb.blob([0.07, 0.016, 0.045], (d) => 1 + 0.15 * noise2(d[0] * 9, d[2] * 9), { col: C.beigeDark, sit: true, rings: 4, seg: 10 });
 	});
+	// The spinner: the mast up its own y from its foot; the vane about its hub, which turns about its y, the cups
+	// out along the arms, each open to the side it turns from.
+	const sp = WORKS.spinner;
+	mb.with({ bone: BONE.spinMast }, () => {
+		mb.lathe([[sp.r + 0.004, 0], [sp.r, 0.02], [sp.r, sp.len], [0, sp.len]], 8, { col: C.rust, mat: MAT.iron, param: 150 });
+	});
+	mb.with({ bone: BONE.spinVane }, () => {
+		const v = sp.vane;
+		mb.blob([0.035, 0.03, 0.035], () => 1, { col: C.rust, mat: MAT.iron });
+		for (let i = 0; i < 3; i++)
+			mb.at(rotY((i * 2 * Math.PI) / 3), () => {
+				mb.box([v.r / 2, 0, 0], [v.r, 0.012, 0.012], { col: C.rustDark, mat: MAT.iron });
+				mb.at(translate(v.r, 0, 0), () => mb.blob([v.cup * 0.8, v.cup * 0.8, v.cup], () => 1, { col: i === 0 ? C.cream : C.ironPale, mat: MAT.iron }));
+			});
+	});
+	// The squirrel baffle: an old inverted metal pan (`y = 0` at its rolled rim, rising to its crown at `b.h`) with a
+	// weathered rust rim band, a sawn-off iron handle stub on one side, and a split clamp collar with bolt lug around
+	// the feeder post's bore (`+x` toward the robot at `STANDS.build`).
+	const b = WORKS.baffle;
+	mb.with({ bone: BONE.bafflePan }, () => {
+		const bore = f.r + 0.004;
+		const r = b.r;
+		const h = b.h;
+		mb.lathe(
+			[
+				[r + 0.008, 0.003],
+				[r + 0.008, 0.01],
+				[r, 0.014],
+				[r * 0.93, h * 0.36],
+				[r * 0.77, h * 0.68],
+				[r * 0.5, h * 0.92],
+				[bore + 0.012, h],
+				[bore, h],
+				[bore, 0.016],
+				[r * 0.88, 0.012],
+				[r, 0.002],
+			],
+			16,
+			{ col: C.ironPale, mat: MAT.iron, param: 70 },
+		);
+		mb.lathe([[r + 0.009, 0.004], [r + 0.009, 0.012]], 16, { col: C.rust, mat: MAT.iron, noline: true });
+		// Split clamp collar hugging the post under the crown, and its bolted ear toward +x.
+		mb.lathe([[bore + 0.012, 0.012], [bore + 0.012, 0.012 + b.collar], [bore, 0.012 + b.collar], [bore, 0.012]], 10, { col: C.rustDark, mat: MAT.iron, param: 170 });
+		mb.box([bore + 0.022, 0.028, 0], [0.028, 0.022, 0.016], { col: C.rustDark, mat: MAT.iron });
+		mb.box([bore + 0.028, 0.028, 0.013], [0.012, 0.012, 0.012], { col: C.ironDark, mat: MAT.iron, noline: true });
+		// Short broken pan-handle stub riveted to the side rim.
+		mb.at(chain(translate(0, 0.014, r - 0.004), rotX(-0.18)), () => {
+			mb.box([0, 0, 0.022], [0.022, 0.008, 0.044], { col: C.rustDark, mat: MAT.iron });
+		});
+	});
 	// The heap: a low mound of earth and moss with a pipe end, a wheel stood on edge, a plank and an old tin in it.
 	const h = WORKS.heap;
 	mb.at(translate(h.x, heightAt(h.x, h.z), h.z), () => {
-		mb.blob([h.r, h.h * 0.55, h.r * 0.85], (d) => 1 + 0.12 * noise2(d[0] * 5, d[2] * 5), { col: C.bark, mat: MAT.ground, sit: true });
-		mb.at(chain(translate(-0.05, 0.12, -0.08), rotY(0.6), rotZ(-1.25)), () => mb.lathe([[0.07, 0], [0.07, 0.5], [0.055, 0.5], [0.055, 0]], 10, { col: C.rustDark, mat: MAT.iron, param: 220 }));
-		mb.at(chain(translate(0.1, 0.2, 0.05), rotY(-0.4), rotX(Math.PI / 2 - 0.25)), () => mb.lathe([[0.15, -0.03], [0.17, 0], [0.15, 0.03], [0.1, 0.03], [0.1, -0.03]], 14, { col: C.ironDark, mat: MAT.iron, param: 120 }));
-		mb.at(chain(translate(-0.12, 0.13, 0.12), rotY(0.3), rotZ(0.35)), () => mb.box([0, 0, 0], [0.42, 0.025, 0.1], { col: C.woodDark, mat: MAT.wood }));
-		mb.at(chain(translate(0.16, 0.1, -0.12), rotX(0.4)), () => mb.lathe([[0, 0], [0.045, 0], [0.045, 0.09], [0.04, 0.09], [0.04, 0.01], [0, 0.01]], 10, { col: C.rust, mat: MAT.iron, param: 200 }));
+		mb.blob(HEAP.mound.r, HEAP.mound.bump, { col: C.bark, mat: MAT.ground, sit: true });
+		const { pipe, wheel, plank, tin } = HEAP;
+		mb.at(pipe.at, () => mb.lathe([[pipe.r, 0], [pipe.r, pipe.len], [pipe.r - 0.015, pipe.len], [pipe.r - 0.015, 0]], 10, { col: C.rustDark, mat: MAT.iron, param: 220 }));
+		mb.at(wheel.at, () => mb.lathe([[wheel.r - 0.02, -wheel.t], [wheel.r, 0], [wheel.r - 0.02, wheel.t], [wheel.hub, wheel.t], [wheel.hub, -wheel.t]], 14, { col: C.ironDark, mat: MAT.iron, param: 120 }));
+		mb.at(plank.at, () => mb.box([0, 0, 0], plank.size, { col: C.woodDark, mat: MAT.wood }));
+		mb.at(tin.at, () => mb.lathe([[0, 0], [tin.r, 0], [tin.r, tin.h], [tin.r - 0.005, tin.h], [tin.r - 0.005, 0.01], [0, 0.01]], 10, { col: C.rust, mat: MAT.iron, param: 200 }));
 	});
 }

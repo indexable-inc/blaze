@@ -18,7 +18,7 @@ import { BONE, C, CATWALK, CRATES, FLOOR, PLACES, SOLIDS, WALK, drawnGroundAt, s
 import { type M4, type Rng, type V3, TAU, about, fbm2, add, chain, clamp, cross, dot, hex, len, lerp, mul, mulS, norm, rng, rotAxis, rotY, rotZ, scale, smooth, sub, translate, xform } from './math';
 import type { Mesh } from './mesh';
 import { Grid, type P2, clear } from './nav';
-import { FEEDER, type Works, feederStands } from './projects';
+import { FEEDER, type Works, baffleStands, feederStands } from './projects';
 
 // ---------------------------------------------------------------- the body's parts (its own frame, as built)
 
@@ -206,6 +206,10 @@ const POST = {
 	foot: [FEEDER.x, FEEDER.z + 0.38] as P2,
 	off: [FEEDER.x + 0.24, FEEDER.z + 0.34] as P2,
 	on: [FEEDER.x, FEEDER.top - 0.34, FEEDER.z + 0.045] as V3,
+	/** Under the baffle dome's overhanging rim: angled up toward the slick metal underside so paws/head stop short of it and the tail stays high off the stone. */
+	underBaffle: [FEEDER.x, 0.22, FEEDER.z + 0.19] as V3,
+	slipF: norm([0, 0.78, -0.62]),
+	slipU: norm([0, 0.62, 0.78]),
 	back: [0, 0, 1] as V3,
 	lip: [FEEDER.x + 0.04, FEEDER.platform.y - 0.17, FEEDER.z + FEEDER.platform.hz + 0.045] as V3,
 	sit: [FEEDER.x + 0.075, FEEDER.platform.y, FEEDER.z + 0.03] as V3,
@@ -283,7 +287,7 @@ export const FORAGE: readonly P2[] = (() => {
 // ---------------------------------------------------------------- its legs: what it does, planned ahead
 
 /** What it does on a leg that stays put. */
-export type SqAct = 'pause' | 'sit' | 'forage' | 'dig' | 'bury' | 'unearth' | 'eat' | 'scold' | 'freeze' | 'watch' | 'stuff';
+export type SqAct = 'pause' | 'sit' | 'forage' | 'dig' | 'bury' | 'unearth' | 'eat' | 'scold' | 'freeze' | 'watch' | 'stuff' | 'slip';
 /** Where it is: on the ground, on the catwalk's rail, on the crate stack's top, on the bird feeder, or gone (off the picture). */
 export type SqWhere = 'ground' | 'rail' | 'crate' | 'feeder' | 'gone';
 /**
@@ -367,12 +371,13 @@ export type SqWorld = {
 };
 
 /**
- * What of it is heard (sound.ts plays each from its recordings, static/sound/squirrel.wav), each from where it is:
+ * What of it is heard (sound.ts plays each from its recordings, static/sound/squirrel.wav, or noise for the metal pan), each from where it is:
  *   chatter  a few soft chucks: as it freezes at the robot coming, and now and then as it sits up to look round
  *   scold    a burst of its rattle with each flick of its tail, as it scolds from out of reach (`SCOLD_BEAT`)
  *   crack    the nut's shell cracked between its teeth as it starts to eat, the bits of it crunched after
+ *   baffle   a dull hollow iron knock and claw scrapes as it hits the underside of the baffle pan and slips off
  */
-export type SqSound = 'chatter' | 'scold' | 'crack';
+export type SqSound = 'chatter' | 'scold' | 'crack' | 'baffle';
 export type SqHeard = { kind: 'squirrel'; what: SqSound; x: number; y: number; z: number; time: number; strength: number; dur: number };
 /** The scold's beat: a burst of chatter and a flick of the tail every `every` seconds, each `on` long. */
 const SCOLD_BEAT = { every: 0.55, on: 0.33 } as const;
@@ -387,6 +392,7 @@ function heardOf(l: SqLeg): { what: SqSound; at: number; dur: number }[] {
 	if (l.act === 'scold') for (let at = l.t0; at < end - 0.1; at += SCOLD_BEAT.every) out.push({ what: 'scold', at, dur: SCOLD_BEAT.on });
 	// (The shell cracks as the crumbs begin to fall: `squirrelPose`'s eat.)
 	if (l.act === 'eat') out.push({ what: 'crack', at: l.t0 + 0.08 * (l.t1 - l.t0), dur: 0 });
+	if (l.act === 'slip') out.push({ what: 'baffle', at: l.t0 + 0.04, dur: end - l.t0 });
 	if (l.act === 'freeze' || (l.act === 'sit' && l.seed < SIT_CHATTER)) out.push({ what: 'chatter', at: l.t0 + 0.3, dur: 0 });
 	return out.filter((h) => h.at < end);
 }
@@ -541,7 +547,7 @@ export class Squirrel {
 			const at = this.at(t);
 			if (this.fled && this.goals[0]?.g !== 'do' && at.where !== 'ground' && at.where !== 'gone' && w.fox.awake && Math.hypot(w.fox.mover.x - at.p[0], w.fox.mover.z - at.p[2]) < SQ_SAFE) {
 				this.doing = { g: 'do', act: 'watch', dur: 2 + this.r() * 2 };
-				this.plan(t, this.doing);
+				this.plan(t, this.doing, w);
 				continue;
 			}
 			const next = this.goals.shift();
@@ -549,12 +555,12 @@ export class Squirrel {
 			const out = (g: SqGoal): SqGoal => (g.g === 'exit' && !g.e && w.fox.awake ? { g: 'exit', e: wayOut([at.p[0], at.p[2]], [w.fox.mover.x, w.fox.mover.z]) } : g);
 			if (!next) {
 				this.doing = null;
-				if (!this.gone) this.plan(t, out({ g: 'exit' }));
+				if (!this.gone) this.plan(t, out({ g: 'exit' }), w);
 				break;
 			}
 			const g = out(next);
 			this.doing = g;
-			this.plan(t, g);
+			this.plan(t, g, w);
 		}
 		// Rain sends it home, and the dusk.
 		if ((w.raining || w.storm || (w.isNight && !this.bidden)) && this.doing?.g !== 'exit' && !this.gone) {
@@ -688,6 +694,15 @@ export class Squirrel {
 		}
 		if (kind === 'raid') {
 			const [x, z] = forage();
+			if (baffleStands(w)) {
+				return [
+					{ g: 'to', x, z },
+					{ g: 'do', act: 'forage', dur: 1 + r() },
+					{ g: 'up', to: 'feeder' },
+					{ g: 'do', act: 'scold', dur: 1.5 + r() * 0.6 },
+					{ g: 'exit' },
+				];
+			}
 			return [
 				{ g: 'to', x, z },
 				{ g: 'do', act: 'forage', dur: 1 + r() },
@@ -716,7 +731,7 @@ export class Squirrel {
 
 	// ---- planning a goal into legs, from where the last leg leaves it ----
 
-	private plan(now: number, g: SqGoal) {
+	private plan(now: number, g: SqGoal, w: SqWorld) {
 		const P = new Planner(this, Math.max(now, endOf(this.last as SqLeg)));
 		if (g.g === 'to') {
 			P.down(!!g.bolt);
@@ -741,7 +756,10 @@ export class Squirrel {
 			} else if (g.to === 'feeder') {
 				if (P.where !== 'feeder') {
 					P.dash(POST.foot, !!g.bolt);
-					P.upFeeder();
+					if (baffleStands(w)) {
+						P.hitBaffle();
+						if (this.goals[0]?.g === 'do' && this.goals[0].act === 'stuff') this.goals[0] = { g: 'do', act: 'scold', dur: 1.5 + this.r() * 0.6 };
+					} else P.upFeeder();
 				}
 			} else if (P.where !== 'crate') {
 				P.dash(STACK.ground, !!g.bolt);
@@ -948,6 +966,16 @@ class Planner {
 		this.leap(POST.on, [0, 1, 0], POST.back, 0.05, 0.36, 'feeder');
 		this.leap(POST.lip, [0, 1, 0], POST.back, 0, 0.45, 'feeder', true);
 		this.leap(POST.sit, POST.sitF, UP, 0.1, 0.4, 'feeder');
+	}
+	/**
+	 * Foiled by the baffle: springs up the post into the underside of the slick metal pan, scrambles in place (`slip`),
+	 * and slides back down to the stone (`POST.off`), turning to face the post before scolding and retreating.
+	 */
+	hitBaffle() {
+		this.face(Math.PI / 2);
+		this.leap(POST.underBaffle, POST.slipF, POST.slipU, 0.03, 0.28, 'feeder');
+		this.push({ kind: 'still', t0: this.t, t1: this.t + 0.48, pts: [POST.underBaffle], f: POST.slipF, u: POST.slipU, act: 'slip', where: 'feeder' });
+		this.leap(g3(POST.foot[0], POST.foot[1]), [0, 0, -1], UP, 0.03, 0.34, 'ground');
 	}
 	/** Up the crate stack: onto the lower crate's bare corner, then the upper's top. */
 	upStack() {
@@ -1327,6 +1355,14 @@ export function squirrelPose(legs: readonly SqLeg[], t: number): SqPose {
 			pose.yaw = 0.2 * Math.sin(t * 0.9 + sd);
 			pose.arch = 0.08 * on;
 			pose.tail = [0.25 * on, -0.6 * on, 0.8 * on];
+		} else if (act === 'slip') {
+			// Scrambling against the slick underside of the metal baffle pan, losing grip before dropping back to the stone.
+			const scram = smooth(0, 0.08, tau) * (1 - smooth(T - 0.08, T, tau));
+			pose.fore = 0.35 * scram * Math.sin(tau * 26);
+			pose.hind = -0.3 * scram * Math.sin(tau * 26 + 1.2);
+			pose.arch = 0.14 * scram * Math.sin(tau * 20);
+			pose.pitch = 0.28 * scram + 0.06 * scram * Math.sin(tau * 22);
+			pose.tail = [-0.35 * scram + 0.15 * scram * Math.sin(tau * 24), -0.25 * scram, 0.25 * scram * Math.cos(tau * 24)];
 		}
 	}
 	pose.root = frameAt(p, f, u);
@@ -1424,9 +1460,10 @@ export function squirrelEye(legs: readonly SqLeg[], t: number): V3 | null {
  * The squirrel's visits for the collide check's rehearsal (scripts/hero-collide-check.ts): each asked for at second 1,
  * from a fresh Sim; the raid's with the feeder built and its tray full (`feeder`).
  */
-export const SQ_REHEARSAL: readonly { name: string; kind: SqVisit; secs: number; feeder?: true }[] = [
+export const SQ_REHEARSAL: readonly { name: string; kind: SqVisit; secs: number; feeder?: true; baffle?: true }[] = [
 	{ name: 'squirrel bury', kind: 'bury', secs: 45 },
 	{ name: 'squirrel rail', kind: 'rail', secs: 50 },
 	{ name: 'squirrel dig', kind: 'dig', secs: 45 },
 	{ name: 'squirrel raid', kind: 'raid', secs: 45, feeder: true },
+	{ name: 'squirrel baffle', kind: 'raid', secs: 45, feeder: true, baffle: true },
 ];

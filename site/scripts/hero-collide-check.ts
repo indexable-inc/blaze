@@ -82,10 +82,10 @@ import { type M4, type V3, rng } from '../client/lib/hero/math';
 import { ABONE, foxBones, robotBones } from '../client/lib/hero/rig';
 import { weatherAt } from '../client/lib/hero/sky';
 import { layWorld } from '../client/lib/hero/scene';
-import { BONE, CATWALK, CRATES, FLOOR, SOLIDS, SURFACES, WALK, drawnGroundAt } from '../client/lib/hero/world';
+import { BONE, CATWALK, CRATES, FLOOR, SOLIDS, SURFACES, WALK, drawnGroundAt, heapDepth } from '../client/lib/hero/world';
 import { heavyProcess } from './heavy';
 import { CONTROLS, DEFAULT_JOBS, changedParts, light, readMap, recorder, runPool, servePool } from './part-map';
-import { AT, PARTS, WORKS_ACTS, worksBalls } from '../client/lib/hero/projects';
+import { AT, PARTS, PROJECTS, WORKS_ACTS, worksBalls } from '../client/lib/hero/projects';
 import { type Part, foxHeld, robotActParts, robotHeld, sceneParts, spellPart, worksParts } from './hero-rehearsal';
 import { solidDist3 } from '../client/lib/hero/body';
 
@@ -278,7 +278,9 @@ const actOf = (sim: Sim, who: number) => {
 /** The robot's forearms, its hands at their ends: they hold what it builds (projects.ts). */
 const FORE = new Set<number>([ABONE.robotForeL, ABONE.robotForeR]);
 /** What the robot builds, by part (the `works` breaches' parts). */
-const WORKS_PART = ['post', 'tray', 'tin'];
+const WORKS_PART = PARTS.map((p) => p.name);
+/** The solid standing for each part's project once built (world.ts `works-<project>`, where there is one): the one it may be inside. */
+const WORKS_OWN = PARTS.map((p) => PROJECTS[p.project].own ?? `works-${PROJECTS[p.project].name}`);
 /** The squirrel's hind feet (they stand on what it is on: `float`), and how far off it they may be. */
 const SQ_FEET = pieceIx.get(BONE.sqHind) as number;
 const SQ_FLOAT = 0.02;
@@ -417,7 +419,7 @@ const REHEARSAL: Part[] = [
 	...sceneParts(['pet', 'comfort', 'greet', 'sleep', 'tailFire', 'bird', 'roof']),
 	// The squirrel's visits (squirrel.ts `SQ_REHEARSAL`): asked for from the first second, the two held at the robot's
 	// keys; to the wood's edge again. The feeder's raid with the feeder built and its tray full.
-	...SQ_REHEARSAL.map(({ name, kind, secs, feeder }): Part => ({
+	...SQ_REHEARSAL.map(({ name, kind, secs, feeder, baffle }): Part => ({
 		name,
 		secs,
 		at: OPENING,
@@ -426,7 +428,7 @@ const REHEARSAL: Part[] = [
 			foxHeld(sim);
 			if (feeder) {
 				PARTS.forEach((p, k) => {
-					if (p.project === 0) sim.works.at[k] = AT.fitted;
+					if (p.project === 0 || (baffle && p.name === 'baffle')) sim.works.at[k] = AT.fitted;
 				});
 				sim.works.fill = 1;
 			}
@@ -596,20 +598,24 @@ function run(sim: Sim, drive: Drive) {
 		}
 		// What the robot builds, carried, laid out or fitted (projects.ts `worksBalls`): into no body (but the
 		// robot's forearms, which end in its hands, on a part it holds or in an act of the works, whose script puts
-		// them on what it handles), nor into the world's solids but its own (`works-feeder`), nor into the ground.
+		// them on what it handles), nor into the world's solids but the one standing for its own project once built (a part of the feeder
+		// skips `works-feeder`, its post's round, which what is fitted on the post is inside by design; the spinner has
+		// none), nor into the ground. The scrap heap the parts lie on to be fetched is measured as drawn (world.ts
+		// `heapDepth`: its mound and the scrap in it), not as the round about it that walkers go round.
 		const handling = sim.robot.act in WORKS_ACTS;
 		for (const b of worksBalls(sim)) {
 			const [x, y, z] = b.p;
 			for (let pi = 0; pi < hull.pieces.length; pi++) {
 				const pc = hull.pieces[pi];
+				if (!hull.on[pc.who]) continue;
 				if (pc.who !== WHO_HULL.robot && pc.who !== WHO_HULL.fox && pc.who !== WHO_HULL.squirrel) continue;
 				if (pc.who === WHO_HULL.robot && FORE.has(pc.bone) && (b.held || handling)) continue;
 				const d = hull.depthIn(pi, x, y, z) + b.r;
 				if (d > 0) found.push({ a: -1 - WORKS_PART.indexOf(b.part), into: `${WHO[pc.who]} ${pc.part}`, acts: actOf(sim, WHO_HULL.robot), depth: d, p: b.p });
 			}
 			for (const k of kettleOn ? solids : solidsBare)
-				if (k.name !== 'works-feeder') {
-					const d = b.r - solidDist3(k, b.p);
+				if (k.name !== WORKS_OWN[WORKS_PART.indexOf(b.part)]) {
+					const d = k.name === 'heap' ? heapDepth(b.p, b.r) : b.r - solidDist3(k, b.p);
 					if (d > 0) found.push({ a: -1 - WORKS_PART.indexOf(b.part), into: k.name, acts: actOf(sim, WHO_HULL.robot), depth: d, p: b.p });
 				}
 			const dg = drawnGroundAt(x, z) - (y - b.r);

@@ -24,18 +24,26 @@ import { headingOf, pathLength, turnTo } from './nav';
 import { isSqAsk } from './squirrel';
 import { POLE, type Reach, type RobotPose, elbowAt, robotBody, robotBones } from './rig';
 import { type VisitNo, birdAbout, robotVisitFlight } from './birds';
-import { BONE, FLOOR, WORKS, drawnGroundAt, heightAt } from './world';
+import { BONE, FLOOR, WORKS, drawnGroundAt, heapDepth, heightAt } from './world';
 
 type Run<T = void> = Generator<void, T, void>;
 const F = WORKS.feeder;
 const H = WORKS.heap;
 /** The post's top: where the tray sits. */
 const TOP = FLOOR + F.len;
+const SP = WORKS.spinner;
+/** The ground at the spinner's foot (in the grass, off the stone), and its mast's top, where the vane sits. */
+const SP_FOOT = drawnGroundAt(SP.x, SP.z);
+const SP_TOP = SP_FOOT + SP.len;
+const B = WORKS.baffle;
+/** The squirrel baffle's crown and bottom rim height on the feeder post (above the ground). */
+const BAFFLE_Y = FLOOR + B.y;
+const BAFFLE_RIM = BAFFLE_Y - B.h;
 
 /**
  * The bird feeder as it stands when built, for whoever comes to it (the squirrel's raid, the birds): the post's
- * foot and radius, its top, the platform (half sizes and its top), and `hang`, under the platform's edge on the
- * eye's side, where something hanging off it holds on.
+ * foot and radius, its top, the platform (half sizes and its top), `hang`, under the platform's edge on the
+ * eye's side, where something hanging off it holds on, and the squirrel baffle's rim, crown and radius once clamped.
  */
 export const FEEDER = {
 	x: F.x,
@@ -44,6 +52,9 @@ export const FEEDER = {
 	top: TOP,
 	platform: { hx: F.tray.hx, hz: F.tray.hz, y: TOP + F.tray.t },
 	hang: [F.x + 0.05, TOP - 0.01, F.z + F.tray.hz] as V3,
+	baffleY: BAFFLE_Y,
+	baffleRim: BAFFLE_RIM,
+	baffleR: B.r,
 } as const;
 
 /** Where a walker stands for something: (x, z), facing `face`. */
@@ -60,7 +71,9 @@ const turned = (deg: number): number => -Math.PI / 4 + (deg * Math.PI) / 180;
  * side); `lay`: the same place turned to its left (the post well off its right, so a bow does not put its head or
  * arm into it, nor a hand reaching for the post laid down its forearm), where it lays the parts down, out before it
  * and to its right, left of the terminal and off the ways it comes by; `heap`: behind the heap, from the eye, facing
- * it. Placed with scripts/hero-place-check.ts, which says what each would hide or bump into.
+ * it; `plant`: in the grass left of the spinner's place, turned 20 to its left, the mast half a metre off and just
+ * left of straight ahead, where it lays the spinner's parts and stands them up. Placed with
+ * scripts/hero-place-check.ts, which says what each would hide or bump into.
  */
 const BUILD = standFor(F.x, F.z, turned(-20), Math.sqrt(0.68 * 0.68 - 0.3 * 0.3), 0.3);
 /**
@@ -71,10 +84,14 @@ const BUILD = standFor(F.x, F.z, turned(-20), Math.sqrt(0.68 * 0.68 - 0.3 * 0.3)
  */
 const TURNED = [-40, 25] as const;
 const HEAP_AT = { x: -5.6, z: -0.3 };
+/** The spinner's as the feeder's build stand: its mast ahead and to its right, as far. */
+const PLANT = standFor(SP.x, SP.z, turned(-20), Math.sqrt(0.68 * 0.68 - 0.3 * 0.3), 0.3);
 export const STANDS = {
 	build: BUILD,
 	lay: { x: BUILD.x, z: BUILD.z, face: turned(25) },
 	heap: { ...HEAP_AT, face: headingOf(H.x - HEAP_AT.x, H.z - HEAP_AT.z) },
+	plant: PLANT,
+	plantLay: { x: PLANT.x, z: PLANT.z, face: turned(25) },
 } as const;
 // (A stand moved off `TURNED` would play its acts at a facing nothing checks: refused at load.)
 for (const [name, s] of Object.entries(STANDS)) {
@@ -116,18 +133,70 @@ const upright = (p: V3, h: number, tip = 0): M4 => chain(translate(p[0], p[1], p
  * first (the heap, or laid out at the place already: the opening shows the first project begun). `lay`: where it is
  * laid out at the place, from the stand `at`. `fit`: where it is, built.
  */
-type Part = { name: string; bone: number; project: number; hands: 1 | 2; grips: readonly V3[]; from: M4; onHeap: boolean; lay: M4; at: keyof typeof STANDS; fit: M4 };
+/**
+ * A part: its bone, its project, how many hands carry it (a long one, `len` long, in both), where the hands hold it, where
+ * it begins (`from`: on the heap if `onHeap`, fetched from there), where it is laid out (`lay`, from the stand `at`),
+ * and where it is fitted (`fit`, from the stand `fitAt`).
+ */
+type Part = { name: string; bone: number; project: number; hands: 1 | 2; len: number; grips: readonly V3[]; from: M4; onHeap: boolean; lay: M4; at: keyof typeof STANDS; fitAt: keyof typeof STANDS; fit: M4 };
 const heapY = heightAt(H.x, H.z);
 /** How far before the robot's middle a part may lie by its feet: its barrel and its toes are within this. */
 const TOES = 0.44;
 const onGround = (p: V3, up: number): V3 => [p[0], drawnGroundAt(p[0], p[2]) + up, p[2]];
+/** Highest drawn ground under a round part of radius `r` at `p`, plus a hairline so no rim ball clips a stone's relief. */
+function onRimGround(p: V3, r: number): V3 {
+	let y = drawnGroundAt(p[0], p[2]);
+	for (let i = 0; i < 12; i++) {
+		const a = (i * Math.PI) / 6;
+		y = Math.max(y, drawnGroundAt(p[0] + r * Math.cos(a), p[2] + r * Math.sin(a)));
+	}
+	return [p[0], y + 0.004, p[2]];
+}
 const ahead = (s: Stand, fwd: number, right: number, y: number): V3 => [s.x + fwd * Math.cos(s.face) + right * Math.sin(s.face), y, s.z - fwd * Math.sin(s.face) + right * Math.cos(s.face)];
+/** On the ground just off the heap's near side, toward its stand, `right` of the stand's line to it. */
+const heapSide = (right: number): V3 => ahead(STANDS.heap, Math.hypot(H.x - HEAP_AT.x, H.z - HEAP_AT.z) - H.r - 0.04, right, 0);
+/** A long part lying in the grass from its foot at `p` (its height not read), `len` long and `r` round, turned `h`: as high as the ground is highest under it. */
+function onGrass(p: V3, h: number, len: number, r: number): M4 {
+	const flat0 = lying([p[0], 0, p[2]], h);
+	let y = -Infinity;
+	for (let s = 0; s <= len + 1e-9; s += len / 8) {
+		const q = xform(flat0, [0, s, 0]);
+		y = Math.max(y, drawnGroundAt(q[0], q[2]));
+	}
+	return lying([p[0], y + r, p[2]], h);
+}
+/**
+ * The vane set down as it stands, a cup pointing along heading `h` (laid out: to the right of the robot that takes it up
+ * there, as it carries it (`carried`), so that it turns not at all as it is laid down or taken up).
+ */
+const flat = (p: V3, h: number): M4 => chain(translate(p[0], p[1], p[2]), rotY(h));
+const VANE_UP = SP.vane.cup + 0.005;
+/** The vane as balls in its own frame (`worksBalls`): its hub, and its three cups on their arms. */
+const VANE_BALLS: readonly { p: V3; r: number }[] = [
+	{ p: [0, 0, 0], r: 0.035 },
+	...[0, 1, 2].map((i) => ({ p: [SP.vane.r * Math.cos((i * 2 * Math.PI) / 3), 0, -SP.vane.r * Math.sin((i * 2 * Math.PI) / 3)] as V3, r: SP.vane.cup * 0.8 })),
+];
+/** The baffle pan as balls in its own frame (`worksBalls`): six round its rolled rim, its crown, and its clamp collar. */
+const BAFFLE_BALLS: readonly { p: V3; r: number }[] = [
+	{ p: [0, B.h - 0.018, 0], r: 0.022 },
+	{ p: [0, 0.032, 0], r: F.r + 0.014 },
+	...[0, 1, 2, 3, 4, 5].map((i) => ({ p: [(B.r - 0.015) * Math.cos((i * Math.PI) / 3), 0.018, -(B.r - 0.015) * Math.sin((i * Math.PI) / 3)] as V3, r: 0.018 })),
+];
+/** A part at `p` (its x and z) turned to `h`, let down onto the scrap heap until `balls` rest on it (world.ts `heapDepth`). */
+function onHeapTop(p: V3, h: number, balls: readonly { p: V3; r: number }[] = VANE_BALLS): M4 {
+	for (let y = heapY; y < heapY + 1; y += 0.002) {
+		const m = flat([p[0], y, p[2]], h);
+		if (balls.every((b) => heapDepth(xform(m, b.p), b.r) < -0.002)) return m;
+	}
+	throw new Error(`projects.ts: part finds no rest on the heap at (${p[0].toFixed(2)}, ${p[2].toFixed(2)})`);
+}
 export const PARTS: readonly Part[] = [
 	{
 		name: 'post',
 		bone: BONE.feederPost,
 		project: 0,
 		hands: 2,
+		len: F.len,
 		grips: [[0, 0.08, 0], [0, F.len - 0.08, 0]],
 		// (Fetched from the heap before the page opens and laid out with the others, crosswise before its feet, its foot to
 		// the left hand, as it is carried: lifted without a turn. Clear of its toes, TOES; to its right, where the terminal
@@ -136,6 +205,7 @@ export const PARTS: readonly Part[] = [
 		onHeap: false,
 		lay: lying(ahead(STANDS.lay, TOES + F.r, 0.57 - F.len / 2, FLOOR + F.r), STANDS.lay.face - Math.PI / 2),
 		at: 'lay',
+		fitAt: 'build',
 		fit: upright([F.x, FLOOR, F.z], 0),
 	},
 	{
@@ -143,6 +213,7 @@ export const PARTS: readonly Part[] = [
 		bone: BONE.feederTray,
 		project: 0,
 		hands: 1,
+		len: 0,
 		grips: [[0, -0.068, 0]],
 		// (Out past the post laid down, its long side to it: in the bowed right hand's reach, clear of where the post is
 		// planted.)
@@ -150,6 +221,7 @@ export const PARTS: readonly Part[] = [
 		onHeap: false,
 		lay: upright(ahead(STANDS.lay, 0.75, 0.55, FLOOR), STANDS.lay.face + Math.PI / 2),
 		at: 'lay',
+		fitAt: 'build',
 		fit: upright([F.x, TOP, F.z], 0),
 	},
 	{
@@ -157,18 +229,76 @@ export const PARTS: readonly Part[] = [
 		bone: BONE.feederTin,
 		project: 0,
 		hands: 1,
+		len: 0,
 		grips: [[0, F.tin.h + 0.035, 0]],
 		// (By the post's foot, nearer its middle, still the right hand's.)
 		from: upright(ahead(STANDS.lay, 0.45, 0.1, FLOOR), 0.6),
 		onHeap: false,
 		lay: upright(ahead(STANDS.lay, 0.45, 0.1, FLOOR), 0.6),
 		at: 'lay',
+		fitAt: 'build',
 		fit: upright([F.x - 0.1, TOP + F.tray.t, F.z - 0.045], 0.4),
+	},
+	{
+		name: 'mast',
+		bone: BONE.spinMast,
+		project: 1,
+		hands: 2,
+		len: SP.len,
+		grips: [[0, 0.08, 0], [0, SP.len - 0.08, 0]],
+		// (On the ground by the heap's near side, crosswise to the robot rummaging there; laid out crosswise before its feet at the plant
+		// stand, its middle off to its right, clear of where it is stood up.)
+		from: onGrass(heapSide(-SP.len / 2), STANDS.heap.face - Math.PI / 2, SP.len, SP.r),
+		onHeap: true,
+		lay: onGrass(ahead(STANDS.plantLay, TOES + SP.r, 0.57 - SP.len / 2, 0), STANDS.plantLay.face - Math.PI / 2, SP.len, SP.r),
+		at: 'plantLay',
+		fitAt: 'plant',
+		fit: upright([SP.x, SP_FOOT, SP.z], 0),
+	},
+	{
+		name: 'vane',
+		bone: BONE.spinVane,
+		project: 1,
+		hands: 1,
+		len: 0,
+		// (By the top of its hub, the cups below the wrist and clear of the arm above it.)
+		grips: [[0, 0.035, 0]],
+		// (Sat on the heap's near slope, out of the way of the squirrel foraging on the ground about it, its cups turned
+		// off the wheel stood on edge behind it; laid out past the mast's foot, to its right.)
+		from: onHeapTop(ahead(STANDS.heap, Math.hypot(H.x - HEAP_AT.x, H.z - HEAP_AT.z) - 0.14, 0, 0), STANDS.heap.face - Math.PI / 2 + Math.PI / 3),
+		onHeap: true,
+		lay: flat(onGround(ahead(STANDS.plantLay, 0.45, 0.45, 0), VANE_UP), STANDS.plantLay.face - Math.PI / 2),
+		at: 'plantLay',
+		fitAt: 'plant',
+		fit: upright([SP.x, SP_TOP + 0.03, SP.z], 0),
+	},
+	{
+		name: 'baffle',
+		bone: BONE.bafflePan,
+		project: 2,
+		hands: 1,
+		len: 0,
+		// (By its crown, the inverted dome hanging below the wrist and clear of the forearm.)
+		grips: [[0, B.h + 0.025, 0]],
+		// (Sat on the heap's near-right slope, clear of the vane and the mast; laid out by `lay` where the feeder tray
+		// once rested before it was mounted; clamped round the feeder post with its bolt lug toward `build`.)
+		from: onHeapTop(ahead(STANDS.heap, Math.hypot(H.x - HEAP_AT.x, H.z - HEAP_AT.z) - 0.14, 0.24, 0), STANDS.heap.face, BAFFLE_BALLS),
+		onHeap: true,
+		lay: upright(onRimGround(ahead(STANDS.lay, 0.6, 0.72, 0), B.r), STANDS.lay.face + Math.PI / 2),
+		at: 'lay',
+		fitAt: 'build',
+		fit: upright([F.x, BAFFLE_RIM, F.z], headingOf(STANDS.build.x - F.x, STANDS.build.z - F.z)),
 	},
 ];
 const POST = 0;
 const TRAY = 1;
 const TIN = 2;
+const MAST = 3;
+const VANE = 4;
+const PAN = 5;
+/** The spinner's project, and the squirrel baffle's. */
+const SPINNER = 1;
+const BAFFLE = 2;
 /** Where the seeds lie on the tray, and the tin as it pours them (over the tray, tipped toward them). */
 const SEEDS: V3 = [F.x + 0.03, TOP + F.tray.t, F.z + 0.02];
 const POUR = upright([F.x - 0.02, TOP + 0.13, F.z + 0.04], 0, -1.9);
@@ -187,7 +317,13 @@ type BeatName = 'choose' | 'fetch' | 'assemble' | 'fill';
  * story's gathering, 31 s to spare; the first, from the page's opening, 18 s); on most visits the second morning is
  * rained off, so the feeder stands with seed on it about two and a half minutes in, on the third.
  */
-export const PROJECTS: readonly { name: string; beats: readonly BeatName[] }[] = [{ name: 'feeder', beats: ['choose', 'assemble', 'fill'] }];
+export const PROJECTS: readonly { name: string; beats: readonly BeatName[]; stand: keyof typeof STANDS; site: V3; own?: string }[] = [
+	{ name: 'feeder', beats: ['choose', 'assemble', 'fill'], stand: 'lay', site: [F.x, TOP, F.z] },
+	// The wind spinner: its place chosen, its mast and its vane fetched from the heap a morning each, and stood up.
+	{ name: 'spinner', beats: ['choose', 'fetch', 'fetch', 'assemble'], stand: 'plantLay', site: [SP.x, SP_TOP, SP.z] },
+	// The squirrel baffle: an old pan fetched from the heap and clamped round the feeder post to foil raiding squirrels.
+	{ name: 'baffle', beats: ['choose', 'fetch', 'assemble'], stand: 'lay', site: [F.x, BAFFLE_Y, F.z], own: 'works-feeder' },
+];
 
 /** Where each part is: on the heap (or wherever it began), in the robot's hands, laid out at the place, fitted. */
 export const AT = { start: 0, held: 1, laid: 2, fitted: 3 } as const;
@@ -200,19 +336,23 @@ export const AT = { start: 0, held: 1, laid: 2, fitted: 3 } as const;
  * second from which each bird may next come down to the feeder; `feeding`: until when each is down at it; `no`: why
  * each did not at its last try (`FeedNo`; null before the feeder is ready), for scripts/hero-bird-check.ts.
  */
-export type Works = { at: number[]; lift: number; held: number; hand: number; place: M4 | null; project: number; beat: number; next: number; busy: boolean; fill: number; done: number[]; asked: number; birdNext: number[]; feeding: number[]; no: (FeedNo | null)[] };
+export type Works = { at: number[]; lift: number; held: number; hand: number; place: M4 | null; project: number; beat: number; next: number; busy: boolean; fill: number; done: number[]; asked: number; birdNext: number[]; feeding: number[]; no: (FeedNo | null)[]; vane: { spin: number; v: number; t: number } };
 export function newWorks(): Works {
-	return { at: PARTS.map(() => AT.start), lift: AT.start, held: -1, hand: 1, place: null, project: 0, beat: 0, next: 0, busy: false, fill: 0, done: PROJECTS.map(() => Infinity), asked: Infinity, birdNext: [0, 0], feeding: [-Infinity, -Infinity], no: [null, null] };
+	return { at: PARTS.map(() => AT.start), lift: AT.start, held: -1, hand: 1, place: null, project: 0, beat: 0, next: 0, busy: false, fill: 0, done: PROJECTS.map(() => Infinity), asked: Infinity, birdNext: [0, 0], feeding: [-Infinity, -Infinity], no: [null, null], vane: { spin: 0, v: 0, t: 0 } };
 }
 /** Whether the feeder stands built (its post and tray fitted), for whatever comes to it (the birds, squirrel.ts's raid). */
 export function feederStands(sim: { works: Works }): boolean {
 	const w = sim.works;
 	return w.at[POST] === AT.fitted && w.at[TRAY] === AT.fitted;
 }
+/** Whether the squirrel baffle is clamped round the feeder post (`squirrel.ts`: a raid hits the slick dome and slips off). */
+export function baffleStands(sim: { works: Works }): boolean {
+	return sim.works.at[PAN] === AT.fitted;
+}
 const placeOf = (w: Works, k: number): M4 => {
 	const p = PARTS[k];
 	const a = w.at[k];
-	return a === AT.held && w.held === k && w.place ? w.place : a === AT.laid ? p.lay : a === AT.fitted ? p.fit : p.from;
+	return a === AT.held && w.held === k && w.place ? w.place : a === AT.laid ? p.lay : a === AT.fitted ? (k === VANE ? chain(p.fit, rotY(w.vane.spin)) : p.fit) : p.from;
 };
 
 // ---------------------------------------------------------------- the acts
@@ -225,12 +365,12 @@ const placeOf = (w: Works, k: number): M4 => {
  * and the tin set down on the tray. Each played only at the stands (`STANDS`), at `TURNED`.
  */
 export const WORKS_ACTS = {
-	rummage: { dur: 2.0, hands: 'both', turned: TURNED },
+	rummage: { dur: 2.4, hands: 'both', turned: TURNED },
 	pickUp: { dur: 1.5, hands: 'both', turned: TURNED },
 	layDown: { dur: 1.4, hands: 'both', turned: TURNED },
 	plant: { dur: 2.8, hands: 'both', turned: TURNED },
-	tap: { dur: 1.5, hands: 'right', turned: TURNED },
-	setOn: { dur: 2.0, hands: 'lead', turned: TURNED },
+	tap: { dur: 2.4, hands: 'right', turned: TURNED },
+	setOn: { dur: 2.4, hands: 'lead', turned: TURNED },
 	bolt: { dur: 1.5, hands: 'right', turned: TURNED },
 	fill: { dur: 3.6, hands: 'lead', turned: TURNED },
 } as const satisfies Record<string, { dur: number; hands: 'lead' | 'right' | 'both' | 'none'; turned: readonly [number, number] }>;
@@ -243,9 +383,10 @@ const isWorksAct = (a: string): a is WorksAct => a in WORKS_ACTS;
 /** How a held part is carried, in the body's frame: the post crosswise before it in both hands, the rest out at the hand's side. */
 function carried(k: number, body: M4, side: number): M4 {
 	const p = PARTS[k];
-	if (p.hands === 2) return chain(body, translate(0.4, 0.36, -F.len / 2), rotX(Math.PI / 2));
-	const hand: V3 = k === TRAY ? [0.44, 0.38, side * 0.33] : [0.36, 0.34, side * 0.44];
-	return chain(body, gripAt(chain(rotY(0)), p.grips[0], hand));
+	if (p.hands === 2) return chain(body, translate(0.4, 0.36, -p.len / 2), rotX(Math.PI / 2));
+	const hand: V3 = k === TRAY ? [0.44, 0.38, side * 0.33] : k === PAN ? [0.44, 0.38, side * 0.38] : [0.36, 0.34, side * 0.44];
+	// (The vane with one cup straight out from its side: the other two the least in toward its barrel.)
+	return chain(body, gripAt(rotY(k === VANE ? -side * (Math.PI / 2) : 0), p.grips[0], hand));
 }
 
 /**
@@ -267,8 +408,11 @@ function scripted(w: Works, k: number, a: string, u: number, body: M4, side: num
 			return { place: between(carry, p.lay, smooth(0.05, 0.55, u)), let: smooth(0.52, 0.85, u) };
 		case 'plant':
 			return { place: between(carry, p.fit, smooth(0.1, 0.75, u)), let: smooth(0.72, 0.95, u) };
-		case 'setOn':
-			return { place: between(carry, between(chain(p.fit, translate(0, 0.08, 0)), p.fit, smooth(0.55, 0.8, u)), smooth(0.05, 0.6, u)), let: smooth(0.75, 0.85, u) };
+		case 'setOn': {
+			// (The baffle slides in from the robot's side to clamp round the post beneath the tray; the rest set down from above.)
+			const approach = k === PAN ? chain(translate(0.14 * TO_BUILD[0], 0, 0.14 * TO_BUILD[1]), p.fit) : chain(p.fit, translate(0, 0.08, 0));
+			return { place: between(carry, between(approach, p.fit, smooth(0.4, 0.6, u)), smooth(0.05, 0.46, u)), let: smooth(0.58, 1, u) };
+		}
 		case 'fill':
 			return { place: u < 0.6 ? between(carry, POUR, smooth(0.05, 0.3, u)) : between(POUR, p.fit, smooth(0.65, 0.92, u)), let: smooth(0.88, 0.95, u) };
 		default:
@@ -284,17 +428,21 @@ function scripted(w: Works, k: number, a: string, u: number, body: M4, side: num
 /** From the post toward the stand at it, a unit step; and how far out that way the bolt is twisted (the post's side, and a hand's half). */
 const TO_BUILD = ((dx: number, dz: number) => [dx / Math.hypot(dx, dz), dz / Math.hypot(dx, dz)] as const)(STANDS.build.x - F.x, STANDS.build.z - F.z);
 const BOLT = F.r + 0.11;
+/** From the spinner's mast toward the stand it is planted from, a unit step. */
+const TO_PLANT = ((dx: number, dz: number) => [dx / Math.hypot(dx, dz), dz / Math.hypot(dx, dz)] as const)(STANDS.plant.x - SP.x, STANDS.plant.z - SP.z);
+/** How fast the flick at a cup (the one toward the robot) sets the vane turning, turns a second. */
+const FLICK_TURNS = 0.3;
 /** How far from the post toward the stand the fist taps the tray: inside its near edge. */
 const TAP = 0.07;
 /** How long the works' hands take to come to an act and go from it (s). */
-const EASE = 0.4;
+const EASE = 0.8;
 /**
  * At the heap it crouches less: it stands on the yard's lower ground there, the pad's edge just before it, which a deep
  * crouch would put its barrel into.
  */
 const HEAP_SQUAT = 0.45;
 /** Where it digs in the heap: this far from its middle toward the robot, this high over the ground there, each hand this far to its side. */
-const RUMMAGE = { in: H.r, up: H.h + 0.08, wide: 0.3 } as const;
+const RUMMAGE = { in: H.r + 0.03, up: H.h + 0.1, wide: 0.3 } as const;
 const atHeap = (p: { x: number; z: number }): boolean => Math.hypot(p.x - STANDS.heap.x, p.z - STANDS.heap.z) < 0.3;
 /** Down to a part before its feet: a deep crouch and a deep bow, its short arms (rig.ts `RB.upper`, `RB.fore`) reaching the ground only so. */
 const BOW = { lean: 0.55, squat: 0.5 } as const;
@@ -314,7 +462,8 @@ export function worksArms(r: Robot, a: string, at: number, dur: number): WorksAr
 	};
 	// (Into the act and out of it: the hands come and go over `EASE` seconds each way; quicker, the arm's springs
 	// overshoot on the way back from a reach out before it.)
-	const into = isWorksAct(a) ? smooth(0, EASE, at) * (1 - smooth(dur - EASE, dur, at)) : 1;
+	const ease = Math.min(EASE, dur * 0.45);
+	const into = isWorksAct(a) ? smooth(0, ease, at) * (1 - smooth(dur - ease, dur, at)) : 1;
 	let L: Reach | null = null;
 	let R: Reach | null = null;
 	let lean = 0;
@@ -330,7 +479,7 @@ export function worksArms(r: Robot, a: string, at: number, dur: number): WorksAr
 		const dig = (ph: number, side: number): V3 => {
 			const s = Math.sin(at * 7 + ph);
 			const w = RUMMAGE.wide * side;
-			return [c[0] + w * Math.sin(f) + 0.06 * s, c[1] + 0.05 * Math.max(0, s), c[2] + w * Math.cos(f) + 0.05 * Math.cos(at * 7 + ph)];
+			return [c[0] + w * Math.sin(f) + 0.06 * s * into, c[1] + 0.05 * Math.max(0, s) * into, c[2] + w * Math.cos(f) + 0.05 * Math.cos(at * 7 + ph) * into];
 		};
 		const fw = (s: number): V3 => {
 			const b = xform(body, [0.5, 0, s * RUMMAGE.wide]);
@@ -345,16 +494,25 @@ export function worksArms(r: Robot, a: string, at: number, dur: number): WorksAr
 	} else if (a === 'tap') {
 		// Three taps of the fist on what it has fitted last (the tray if it is on, by its edge toward the robot, so that
 		// the arm comes away clear of it; the post's top if not).
-		const top: V3 = w.at[TRAY] === AT.fitted ? [F.x + TAP * TO_BUILD[0], TOP + F.tray.t + 0.035, F.z + TAP * TO_BUILD[1]] : [F.x, TOP + 0.04, F.z];
-		const beat = u < 0.22 || u > 0.78 ? 0 : Math.abs(Math.sin(((u - 0.22) / 0.56) * 3 * Math.PI));
+		// (On the spinner, the cup toward the robot, flicked to set it turning; on the baffle, its outer dome rim.)
+		const top: V3 =
+			w.project === SPINNER
+				? [SP.x + SP.vane.r * TO_PLANT[0], SP_TOP + 0.03, SP.z + SP.vane.r * TO_PLANT[1]]
+				: w.project === BAFFLE
+					? [F.x + B.r * 0.8 * TO_BUILD[0], BAFFLE_Y + 0.015, F.z + B.r * 0.8 * TO_BUILD[1]]
+					: w.at[TRAY] === AT.fitted
+						? [F.x + TAP * TO_BUILD[0], TOP + F.tray.t + 0.035, F.z + TAP * TO_BUILD[1]]
+						: [F.x, TOP + 0.04, F.z];
+		const beat = u < 0.28 || u > 0.72 ? 0 : Math.abs(Math.sin(((u - 0.28) / 0.44) * 3 * Math.PI));
+		const lift = w.project === BAFFLE ? 0.06 : 0.09;
 		// (Its elbow out and down, as at the bolt: raised, it swings through on the way back to its side.)
-		R = toHand([top[0], top[1] + 0.09 * beat, top[2]], 1, [-0.2, -0.4, 1]);
+		R = toHand([top[0], top[1] + lift * beat, top[2]], 1, [-0.2, -0.4, 1]);
 		lean = 0.18 * into;
 		look = top;
 	} else if (a === 'bolt') {
-		// Under the tray where it meets the post, on its side toward the robot (its forearm short of the post): a hand
-		// twisting the bolt round, a turn and back, twice.
-		const at0: V3 = [F.x + BOLT * TO_BUILD[0], TOP - 0.05, F.z + BOLT * TO_BUILD[1]];
+		// Under the tray (or the baffle's collar) where it meets the post, on its side toward the robot (its forearm short
+		// of the post): a hand twisting the bolt round, a turn and back, twice.
+		const at0: V3 = [F.x + BOLT * TO_BUILD[0], w.project === BAFFLE ? BAFFLE_RIM + 0.025 : TOP - 0.05, F.z + BOLT * TO_BUILD[1]];
 		const tw = Math.sin(u * 4 * Math.PI) * 0.02;
 		R = toHand([at0[0] - tw * TO_BUILD[1], at0[1], at0[2] + tw * TO_BUILD[0]], 1, [-0.2, -0.4, 1]);
 		lean = 0.25 * into;
@@ -370,20 +528,20 @@ export function worksArms(r: Robot, a: string, at: number, dur: number): WorksAr
 			const g1 = xform(s.place, p.grips[1]);
 			// (Planting it, the left hand lets go as it comes upright and the right holds it by its middle.)
 			const plant = a === 'plant' ? smooth(0.3, 0.5, u) : 0;
-			const mid = xform(s.place, [0, F.len * 0.62, 0]);
+			const mid = xform(s.place, [0, p.len * 0.62, 0]);
 			// (Planting, the left lets go and comes down out at its side, wide of its barrel, not back in a step.)
 			L = toHand(lerp3(g0, xform(body, [0.25, 0.12, -0.6]), a === 'plant' ? smooth(0.2, 0.55, u) : 0), -1);
 			// (Its right elbow out and down while it stands the post up: up, the arm is written two ways a step apart.)
 			R = toHand(lerp3(g1, mid, plant), 1, a === 'plant' ? [-0.2, -0.4, 1] : POLE);
 			mix = isWorksAct(a) ? 1 - s.let : 1;
-			if (a === 'plant') look = [F.x, TOP, F.z];
+			if (a === 'plant') look = PROJECTS[p.project].site;
 		} else {
 			const hs = heldSide(r);
 			const hand = toHand(g0, hs);
 			if (hs > 0) R = hand;
 			else L = hand;
 			mix = isWorksAct(a) ? 1 - s.let : 1;
-			if (a === 'setOn' || a === 'fill') look = [F.x, TOP, F.z];
+			if (a === 'setOn' || a === 'fill') look = PROJECTS[p.project].site;
 		}
 		const low = Math.min(g0[1], p.hands === 2 ? xform(s.place, p.grips[1])[1] : Infinity) - pose.ground[0];
 		// (A part low by its feet: it bows and crouches to it; carried, it leans back a little under it as it walks.)
@@ -434,12 +592,12 @@ export function worksHeld(r: Robot, bones: M4[]) {
 	let inHand: M4;
 	if (p.hands === 2) {
 		const plant = a === 'plant' ? smooth(0.3, 0.5, u) : 0;
-		if (plant > 0) inHand = gripAt(s.place, [0, F.len * 0.62, 0], hb.handR);
+		if (plant > 0) inHand = gripAt(s.place, [0, p.len * 0.62, 0], hb.handR);
 		else {
 			const along = sub(hb.handR, hb.handL);
 			const mid = lerp3(hb.handL, hb.handR, 0.5);
 			const y = norm(along);
-			const foot = sub(mid, mulS(y, F.len / 2));
+			const foot = sub(mid, mulS(y, p.len / 2));
 			inHand = frame(axisOf(s.place, 0), y, foot);
 		}
 	} else inHand = gripAt(s.place, p.grips[0], side > 0 ? hb.handR : hb.handL);
@@ -450,7 +608,7 @@ export function worksHeld(r: Robot, bones: M4[]) {
 	const off = a === 'pickUp' ? 1 - smooth(0.88, 1, u) : a === 'layDown' ? Math.max(smooth(0, 0.1, u), s.let) : s.let;
 	// (In its hands where they are about where the script has them; where they lag, its springs behind a quick move,
 	// where the script has it: a part drawn in hands short of their place would go into its body.)
-	const c: V3 = p.hands === 2 ? [0, F.len / 2, 0] : p.grips[0];
+	const c: V3 = p.hands === 2 ? [0, p.len / 2, 0] : p.grips[0];
 	const trust = 1 - smooth(0.04, 0.1, Math.hypot(...sub(xform(inHand, c), xform(s.place, c))));
 	w.place = between(between(s.place, inHand, trust), s.place, off);
 }
@@ -486,13 +644,15 @@ export function estimate(r: Robot, b: BeatName): number {
 	const A = WORKS_ACTS;
 	switch (b) {
 		case 'choose':
-			return walkFor(r, STANDS.lay, KEEN) + 2.8;
+			return walkFor(r, STANDS[PROJECTS[r.sim.works.project].stand], KEEN) + 2.8;
 		case 'fetch': {
 			// (Laid by the others already, cut short by the gathering on the way: nothing left to do.)
 			const k = heapPart(r.sim.works);
 			return k < 0 ? 0 : walkFor(r, STANDS.heap, WALK) + A.rummage.dur + A.pickUp.dur + walkFor(r, STANDS[PARTS[k].at], CARRY, STANDS.heap) + A.layDown.dur;
 		}
 		case 'assemble':
+			if (r.sim.works.project === SPINNER) return (r.sim.works.at[MAST] === AT.fitted ? takeFor(r, VANE) + A.setOn.dur + A.tap.dur + LOOK : takeFor(r, MAST) + A.plant.dur) + SETTLE;
+			if (r.sim.works.project === BAFFLE) return r.sim.works.at[PAN] === AT.fitted ? 0 : takeFor(r, PAN) + A.setOn.dur + A.bolt.dur + A.tap.dur + LOOK + SETTLE;
 			return r.sim.works.at[POST] === AT.fitted ? takeFor(r, TRAY) + A.setOn.dur + A.bolt.dur + A.tap.dur + SETTLE : takeFor(r, POST) + A.plant.dur + SETTLE;
 		case 'fill':
 			return r.sim.works.at[TIN] === AT.fitted ? 0 : takeFor(r, TIN) + A.fill.dur + SETTLE;
@@ -503,7 +663,7 @@ const heapPart = (w: Works): number => PARTS.findIndex((p, k) => p.project === w
 /** How long it takes to walk to laid part `k`, pick it up and carry it to where it is fitted, about. */
 function takeFor(r: Robot, k: number): number {
 	const at = STANDS[PARTS[k].at];
-	return walkFor(r, at, WALK) + WORKS_ACTS.pickUp.dur + walkFor(r, STANDS.build, CARRY, at);
+	return walkFor(r, at, WALK) + WORKS_ACTS.pickUp.dur + walkFor(r, STANDS[PARTS[k].fitAt], CARRY, at);
 }
 /** The look at the filled feeder and the nod (`beatBody` `fill`), when the morning has room. */
 const LOOK = 2.2;
@@ -583,6 +743,11 @@ export function* worksRehearse(r: Robot, n = 0): Run {
 	const w = r.sim.works;
 	r.sim.rehearsing = true;
 	while (w.project < n) {
+		const done = w.project;
+		PARTS.forEach((p, k) => {
+			if (p.project === done) w.at[k] = AT.fitted;
+		});
+		if (done === 0) w.fill = 1;
 		w.done[w.project++] = r.sim.time;
 		w.beat = 0;
 	}
@@ -619,9 +784,10 @@ function wayRound(h0: number, h1: number, avoid: number): number {
 function* go(r: Robot, s: Stand, speed: number): Run<boolean> {
 	const m = r.mover;
 	if (Math.hypot(s.x - m.x, s.z - m.z) < 0.03) {
-		// (Turning where it stands, at the works: round the way away from the feeder, `wayRound`.)
+		// (Turning where it stands, at the works: round the way away from what it builds, `wayRound`.)
+		const site = (PROJECTS[r.sim.works.project] ?? PROJECTS[0]).site;
 		yield* r.rise();
-		m.turn(s.face, wayRound(m.h, s.face, headingOf(F.x - m.x, F.z - m.z)));
+		m.turn(s.face, wayRound(m.h, s.face, headingOf(site[0] - m.x, site[2] - m.z)));
 		while (m.face !== null) yield;
 		return true;
 	}
@@ -672,7 +838,7 @@ function* bring(r: Robot, k: number): Run<boolean> {
 function* take(r: Robot, k: number): Run<boolean> {
 	if (!(yield* go(r, STANDS[PARTS[k].at], WALK))) return false;
 	yield* pickUp(r, k);
-	return yield* go(r, STANDS.build, CARRY);
+	return yield* go(r, STANDS[PARTS[k].fitAt], CARRY);
 }
 
 /** A moment after it fits a part, for its hands to come back from it before it turns away. */
@@ -680,7 +846,8 @@ const SETTLE = 0.5;
 function* beatBody(r: Robot, b: BeatName): Run<boolean> {
 	const sim = r.sim;
 	const w = sim.works;
-	const site: V3 = [F.x, TOP, F.z];
+	const proj = PROJECTS[w.project];
+	const site = proj.site;
 	switch (b) {
 		case 'choose': {
 			// Over to its parts laid out, keen (`KEEN`), an eye on where the feeder will stand as it goes (from where it is,
@@ -689,8 +856,8 @@ function* beatBody(r: Robot, b: BeatName): Run<boolean> {
 			// barrel); and that is the plan: straight on to stand its post up, when the morning has room for it (the
 			// feeder's), else a nod, and the next beat does.
 			r.look(site, 2);
-			if (!(yield* go(r, STANDS.lay, KEEN))) yield* r.wait(2);
-			r.look(posOf(PARTS[POST].lay), 1);
+			if (!(yield* go(r, STANDS[proj.stand], KEEN))) yield* r.wait(2);
+			r.look(w.project === 0 ? posOf(PARTS[POST].lay) : site, 1);
 			yield* r.play('peer', 2);
 			if (PARTS[POST].project === w.project && w.at[POST] !== AT.fitted && room(r, takeFor(r, POST) + WORKS_ACTS.plant.dur + SETTLE) && (yield* take(r, POST))) {
 				yield* fit(r, POST, 'plant');
@@ -711,6 +878,42 @@ function* beatBody(r: Robot, b: BeatName): Run<boolean> {
 			return yield* bring(r, k);
 		}
 		case 'assemble': {
+			if (w.project === BAFFLE) {
+				// The old pan slid round the feeder post, its collar bolted tight, tapped to test it, and a nod.
+				if (w.at[PAN] === AT.fitted) return true;
+				if (!(yield* take(r, PAN))) return false;
+				yield* fit(r, PAN, 'setOn');
+				yield* r.play('bolt', WORKS_ACTS.bolt.dur);
+				yield* r.play('tap', WORKS_ACTS.tap.dur);
+				yield* r.wait(SETTLE);
+				if (!room(r, LOOK)) return true;
+				r.look(site, 2);
+				yield* r.wait(1.2);
+				yield* r.play('nod', 0.8);
+				return true;
+			}
+			if (w.project === SPINNER) {
+				// The mast stood up in the grass; then the vane set on its top and flicked to start it turning, and a look up at
+				// it and a nod (the next morning, if this one has no room left after the mast).
+				if (w.at[MAST] !== AT.fitted) {
+					if (!(yield* take(r, MAST))) return false;
+					yield* fit(r, MAST, 'plant');
+					yield* r.wait(SETTLE);
+					if (!room(r, estimate(r, b))) return false;
+				}
+				if (w.at[VANE] === AT.fitted) return true;
+				if (!(yield* take(r, VANE))) return false;
+				w.vane = { spin: 0, v: 0, t: sim.time };
+				yield* fit(r, VANE, 'setOn');
+				yield* r.play('tap', WORKS_ACTS.tap.dur);
+				w.vane.v = Math.max(w.vane.v, FLICK_TURNS * 2 * Math.PI);
+				yield* r.wait(SETTLE);
+				if (!room(r, LOOK)) return true;
+				r.look(site, 2);
+				yield* r.wait(1.2);
+				yield* r.play('nod', 0.8);
+				return true;
+			}
 			// The post planted; then the tray set on it, bolted and tapped (the next morning, if this one has no room left).
 			if (w.at[POST] !== AT.fitted) {
 				if (!(yield* take(r, POST))) return false;
@@ -774,10 +977,28 @@ const FEED = { near: 1.3, stay: [6, 12] as const, gap: [20, 60] as const } as co
 /** Where each bird stands on the tray: the robin at its left front, the tit at its right; facing the seeds. */
 const PERCH: readonly V3[] = [[F.x - 0.1, TOP + F.tray.t, F.z + 0.05], [F.x + 0.11, TOP + F.tray.t, F.z + 0.05]];
 const frac = (x: number) => x - Math.floor(x);
-/** Each step (`Sim.step`): the tray filling as the tin pours, the birds coming to it and put up from it. */
+/**
+ * The spinner's vane once it stands: its cups turning with the wind's push there (`Sim.windOn`), `per` turns a second
+ * for each unit of it, easing up and down (`ease`, s), and never faster than `cap` turns a second: in a storm's gusts
+ * as in a fair one's, the one cream cup goes round slowly enough to follow (once in two and a half seconds at the
+ * most), never a flicker.
+ */
+export const VANE_TURN = { per: 0.35, cap: 0.4, ease: 0.8 } as const;
+function vaneStep(sim: Sim) {
+	const v = sim.works.vane;
+	// (The step, from the clock: behave.ts imports this file.)
+	const dt = sim.time - v.t;
+	v.t = sim.time;
+	const wind = sim.windOn(SP.x, SP.z);
+	const want = 2 * Math.PI * Math.min(VANE_TURN.cap, VANE_TURN.per * wind.push);
+	v.v = Math.min(2 * Math.PI * VANE_TURN.cap, v.v + (want - v.v) * (1 - Math.exp(-dt / VANE_TURN.ease)));
+	v.spin = (v.spin + v.v * dt) % (2 * Math.PI);
+}
+/** Each step (`Sim.step`): the spinner turning, the tray filling as the tin pours, the birds coming to it and put up from it. */
 export function worksStep(sim: Sim) {
 	const w = sim.works;
 	const r = sim.robot;
+	if (w.at[VANE] === AT.fitted) vaneStep(sim);
 	if (r.act === 'fill' && w.held === TIN) w.fill = Math.max(w.fill, smooth(0.32, 0.62, r.actT / r.actDur));
 	if (!feederStands(sim) || w.fill < 1 || sim.tick % 15 !== 7) return;
 	const f = sim.fox.mover;
@@ -850,13 +1071,16 @@ export function worksBones(sim: Sim, bones: M4[]) {
  */
 export const FOOTING = 0.14;
 export const ARMS = 0.5;
-export function worksSoft(sim: Sim): { x: number; z: number; r: number }[] {
+export const MAST_ARMS = 0.3;
+export function worksSoft(sim: Sim, forFox = false): { x: number; z: number; r: number }[] {
 	const w = sim.works;
 	const out: { x: number; z: number; r: number }[] = [];
-	if (w.at[POST] === AT.fitted) out.push({ x: F.x, z: F.z, r: ARMS });
+	if (!forFox && w.at[POST] === AT.fitted) out.push({ x: F.x, z: F.z, r: ARMS });
+	// (The spinner's vane is up over its arms' height: wide of its mast by less.)
+	if (w.at[MAST] === AT.fitted) out.push({ x: SP.x, z: SP.z, r: MAST_ARMS });
 	for (const b of worksBalls(sim)) {
 		const k = PARTS.findIndex((p) => p.name === b.part);
-		if (PARTS[k].project === w.project && (w.at[k] === AT.laid || (w.at[k] === AT.start && !PARTS[k].onHeap))) out.push({ x: b.p[0], z: b.p[2], r: b.r + FOOTING });
+		if (PARTS[k].project === w.project && (w.at[k] === AT.laid || (!forFox && w.at[k] === AT.start && !PARTS[k].onHeap))) out.push({ x: b.p[0], z: b.p[2], r: b.r + FOOTING });
 	}
 	return out;
 }
@@ -869,6 +1093,9 @@ export function worksBalls(sim: Sim): { part: string; p: V3; r: number; held: bo
 		const held = w.at[k] === AT.held;
 		if (p.name === 'post') for (let y = 0.05; y < F.len; y += 0.06) out.push({ part: p.name, p: xform(m, [0, y, 0]), r: F.r, held });
 		else if (p.name === 'tray') for (const x of [-0.12, 0, 0.12]) for (const z of [-0.07, 0.07]) out.push({ part: p.name, p: xform(m, [x, F.tray.t / 2, z]), r: F.tray.t / 2, held });
+		else if (p.name === 'mast') for (let y = 0.05; y < SP.len; y += 0.06) out.push({ part: p.name, p: xform(m, [0, y, 0]), r: SP.r, held });
+		else if (p.name === 'vane') for (const b of VANE_BALLS) out.push({ part: p.name, p: xform(m, b.p), r: b.r, held });
+		else if (p.name === 'baffle') for (const b of BAFFLE_BALLS) out.push({ part: p.name, p: xform(m, b.p), r: b.r, held });
 		else out.push({ part: p.name, p: xform(m, [0, F.tin.h / 2, 0]), r: Math.min(F.tin.r, F.tin.h / 2), held });
 	});
 	return out;
