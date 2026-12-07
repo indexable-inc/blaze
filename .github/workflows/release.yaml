@@ -839,6 +839,8 @@ jobs:
     permissions:
       contents: write
       actions: read
+      id-token: write
+      attestations: write
     env:
       TAG: ${{ needs.prepare.outputs.tag }}
       VERSION: ${{ needs.prepare.outputs.version }}
@@ -901,6 +903,35 @@ jobs:
           timeout -k 30 120 "$BLAZE_SCRIPTS/library_archive" '{"command": "sums", "dir": "out"}'
           cat out/SHA256SUMS
           cat out/B3SUMS
+      - name: Generate release manifest.json
+        run: |
+          set -euo pipefail
+          channel="canary"
+          if [ "$PROMOTE_STABLE" = "true" ]; then
+            channel="stable"
+          fi
+          timeout -k 30 120 "$BLAZE_SCRIPTS/library_archive" "{\"command\": \"manifest\", \"dir\": \"out\", \"version\": \"$VERSION\", \"channel\": \"$channel\", \"commit\": \"$GITHUB_SHA\"}"
+          cat out/manifest.json
+      - name: Sign release metadata (OpenSSH SSHSIG)
+        env:
+          BLAZE_RELEASE_SIGNING_KEY: ${{ secrets.BLAZE_RELEASE_SIGNING_KEY }}
+        run: |
+          set -euo pipefail
+          if [ -z "${BLAZE_RELEASE_SIGNING_KEY:-}" ]; then
+            echo "::error::BLAZE_RELEASE_SIGNING_KEY secret is missing; configure the Ed25519 signing key matching keys/release-signing.pub (see keys/README.md)" >&2
+            exit 1
+          fi
+          timeout -k 30 120 "$BLAZE_SCRIPTS/library_archive" '{"command": "sign", "dir": "out"}'
+          timeout -k 30 120 "$BLAZE_SCRIPTS/library_archive" '{"command": "verify", "dir": "out"}'
+      - name: Attest build provenance
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: |
+            out/blaze-*.tar.xz
+            out/SHA256SUMS
+            out/B3SUMS
+            out/manifest.json
+            out/library-*.tar.xz
       - name: Upload release assets to R2
         env:
           R2_ENDPOINT: ${{ secrets.R2_ENDPOINT }}
@@ -913,33 +944,38 @@ jobs:
           fi
           aws --version
           timeout -k 30 900 python3 -I .github/scripts/r2.py "{\"kind\": \"release\", \"tag\": \"$TAG\", \"dir\": \"out\", \"run\": true, \"s3\": true}"
-      - name: Create or update GitHub Release
+      - name: Create immutable GitHub Release
         if: env.MAIN_CANARY != 'true'
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
           shopt -s nullglob
-          ASSETS=(out/blaze-*.tar.xz out/blaze-*.tar.xz.sha256 out/SHA256SUMS out/B3SUMS out/library-*.tar.xz)
+          ASSETS=(
+            out/blaze-*.tar.xz
+            out/blaze-*.tar.xz.sha256
+            out/SHA256SUMS
+            out/SHA256SUMS.sig
+            out/B3SUMS
+            out/B3SUMS.sig
+            out/manifest.json
+            out/manifest.json.sig
+            out/library-*.tar.xz
+          )
           [ "${#ASSETS[@]}" -gt 0 ] || { echo "::error::no release assets found in out/" >&2; exit 1; }
           if timeout -k 30 60 gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
-            timeout -k 30 300 gh release upload "$TAG" --repo "$GITHUB_REPOSITORY" --clobber "${ASSETS[@]}"
-            if [ "$PROMOTE_STABLE" = "true" ]; then
-              timeout -k 30 60 gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" --prerelease=false --latest
-            fi
-          else
-            FLAGS=(--title "blaze $TAG" --target "$GITHUB_SHA" --generate-notes)
-            if [ "$PROMOTE_STABLE" = "true" ]; then
-              FLAGS+=(--latest)
-            else
-              FLAGS+=(--prerelease)
-            fi
-            timeout -k 30 300 gh release create "$TAG" --repo "$GITHUB_REPOSITORY" "${FLAGS[@]}" "${ASSETS[@]}"
+            echo "::error::GitHub release $TAG already exists; published releases are immutable — cut a new version tag instead of mutating $TAG" >&2
+            exit 1
           fi
+          FLAGS=(--title "blaze $TAG" --target "$GITHUB_SHA" --generate-notes)
+          if [ "$PROMOTE_STABLE" = "true" ]; then
+            FLAGS+=(--latest)
+          else
+            FLAGS+=(--prerelease)
+          fi
+          timeout -k 30 300 gh release create "$TAG" --repo "$GITHUB_REPOSITORY" "${FLAGS[@]}" "${ASSETS[@]}"
       - if: env.ARM64_ONLY != 'true' && steps.targets.outputs.all_three == 'true'
-        name: Update stable and canary channel pointers
-        env:
-          GH_TOKEN: ${{ github.token }}
+        name: Prepare stable and canary channel pointers
         run: |
           set -euo pipefail
           mkdir -p channels
@@ -950,9 +986,6 @@ jobs:
             stable_ver="$(timeout -k 10 60 curl --proto '=https' --tlsv1.2 -fsSL --retry 3 --max-time 30 https://blaze-releases.ix.dev/channels/stable | tr -d ' \r\n')"
             [ -n "$stable_ver" ] || { echo "::error::empty stable channel pointer from https://blaze-releases.ix.dev/channels/stable" >&2; exit 1; }
             printf '%s\n' "$stable_ver" > channels/stable
-          fi
-          if [ "${MAIN_CANARY:-false}" != "true" ]; then
-            timeout -k 30 120 gh release upload channels --repo "$GITHUB_REPOSITORY" --clobber channels/stable channels/canary
           fi
       - if: env.ARM64_ONLY == 'true'
         name: Write the fast-hop canary pointer

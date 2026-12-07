@@ -15,6 +15,9 @@ blaze-toml.workspace = true
 blaze-script.workspace = true
 blaze-sha256.workspace = true
 blaze-hex.workspace = true
+blaze-base64.workspace = true
+# OpenSSH `SSHSIG` v1 signing & verification for release checksums and `manifest.json`.
+blaze-git.workspace = true
 # `toolchain_cut` & `library_archive`: archive digests and fetch-store packs.
 blaze-fetch.workspace = true
 # A refused pack's reason as words (`Shown`).

@@ -93,16 +93,52 @@ impl AsRef<[u8]> for Held<'_> {
 }
 
 impl<'c, 'f> HomeShelf<'c, 'f> {
-    /// The shelf under `home` (absolute, as the driver gave it), through the effect layer's
+    /// The shelf under `home` (`<home>/.blaze/toolchain`), through the effect layer's
     /// home capability (`Fs::home`): the one way a command reaches a folder outside its root.
+    #[cfg_attr(not(test), expect(dead_code, reason = "convenience wrapper used in tests; production callers use open_root"))]
     pub fn open(cx: &'c Cx, fs: &Fs, home: &str, frame: &'f Frame) -> Result<HomeShelf<'c, 'f>, ShelfError> {
-        let (trimmed, sep, shelf) = shelf_place_parts(home);
-        let mut place = trimmed.to_owned();
-        place.push(sep);
-        place.push_str(shelf);
+        Self::open_root(cx, fs, crate::store::HomeRoot::UserHome(home), frame)
+    }
+
+    /// The shelf under canonical [`crate::store::HomeRoot`] (`$BLAZE_HOME/toolchain` when
+    /// `BLAZE_HOME` is set, else `$HOME/.blaze/toolchain`), through `Fs::home`.
+    pub fn open_root(
+        cx: &'c Cx,
+        fs: &Fs,
+        root: crate::store::HomeRoot<'_>,
+        frame: &'f Frame,
+    ) -> Result<HomeShelf<'c, 'f>, ShelfError> {
+        let place = match root {
+            crate::store::HomeRoot::UserHome(home) => {
+                let (trimmed, sep, shelf) = shelf_place_parts(home);
+                let mut p = trimmed.to_owned();
+                p.push(sep);
+                p.push_str(shelf);
+                p
+            }
+            crate::store::HomeRoot::BlazeHome(bh) => {
+                let trimmed = bh.trim_end_matches(['/', '\\']);
+                let sep = blaze_paths::preferred_sep(trimmed);
+                let mut p = trimmed.to_owned();
+                p.push(sep);
+                p.push_str(blaze_paths::home::names::TOOLCHAIN);
+                p
+            }
+        };
         let failed = |said: String| ShelfError { place: place.clone(), said };
-        let folder = Path::new(SHELF).map_err(|e| failed(format!("{e}")))?;
-        let dir = fs.home(cx, home, &folder).map_err(|e| failed(format!("{e}")))?.read_only();
+        let (parent, rel_folder) = match root {
+            crate::store::HomeRoot::UserHome(home) => {
+                let folder = Path::new(SHELF).map_err(|e| failed(format!("{e}")))?;
+                (home, folder)
+            }
+            crate::store::HomeRoot::BlazeHome(_) => {
+                let (parent, leaf) = root.split_for_fs().map_err(|e| failed(format!("{e}")))?;
+                let joined = bstd::mem::format_in!(frame, "{leaf}/{}", blaze_paths::home::names::TOOLCHAIN);
+                let folder = Path::new(joined.as_str()).map_err(|e| failed(format!("{e}")))?;
+                (parent, folder)
+            }
+        };
+        let dir = fs.home(cx, parent, &rel_folder).map_err(|e| failed(format!("{e}")))?.read_only();
         Ok(HomeShelf { dir, cx, frame })
     }
 
@@ -211,5 +247,22 @@ mod tests {
             assert_eq!(shelf_place_parts("/u/me"), ("/u/me", '/', SHELF));
             assert_eq!(shelf_place_parts("/u/me/"), ("/u/me", '/', SHELF));
         }
+    }
+
+    #[test]
+    fn open_root_honors_blaze_home_directly_without_dot_blaze_nesting() {
+        let io = Io::simulated(SimWorld::new(1, Limits::USUAL));
+        let cx = io.cx(BUDGET, TASK_FRAME).expect("root context");
+        let frame = cx.frame();
+        let fs = io.need_fs().expect("files");
+        let erased = blaze_own::Erased::new(frame);
+        let manifest = record::write(&[], &[], erased.handle()).expect("record");
+        let id = ToolchainView::id_of_bytes(&manifest);
+        let path = Path::new(&format!("opt/blaze/toolchain/{id}")).expect("path");
+        fs.root().publish(&cx, &path, Content::bytes(&manifest), Durable::No).expect("write");
+        let mut shelf = HomeShelf::open_root(&cx, &fs, crate::store::HomeRoot::BlazeHome("/opt/blaze"), frame)
+            .expect("open BLAZE_HOME shelf");
+        let opened = shelf::open_manifest(&mut shelf, id).expect("manifest under BLAZE_HOME");
+        assert_eq!(opened.as_ref(), &manifest[..]);
     }
 }

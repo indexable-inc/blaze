@@ -282,11 +282,16 @@ pub(crate) fn maybe_warn_outdated_blaze(
     {
         return;
     }
+    if let Some(offline) = read_opt_env(env, blaze_paths::env_vars::BLAZE_OFFLINE)
+        && matches!(offline, "1" | "true" | "TRUE" | "yes" | "YES")
+    {
+        return;
+    }
     if args
         .each()
         .skip(2)
         .take_while(|a| *a != "--")
-        .any(|a| matches!(a, "-q" | "--quiet" | "--view=json" | "--json"))
+        .any(|a| matches!(a, "-q" | "--quiet" | "--offline" | "--view=json" | "--json"))
     {
         return;
     }

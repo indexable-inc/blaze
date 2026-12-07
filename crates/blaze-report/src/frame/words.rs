@@ -593,6 +593,17 @@ pub const WORDINGS: &[Wording] = &[
         args: 3,
         kind: Kind::Warning,
     },
+    // A package declaring `package.rust-version` newer than Blaze's bundled pinned Rust release
+    // (blaze-cli units.rs `RUST_VERSION_UNSUPPORTED`).
+    Wording {
+        area: Area::Cli,
+        number: 52,
+        name: "rust-version-unsupported",
+        headline: "package {code:0} requires Rust {code:1}, which is newer than Blaze's bundled Rust {code:2}",
+        label: "lower `package.rust-version` or upgrade Blaze to a release with a newer pinned toolchain",
+        args: 3,
+        kind: Kind::Error,
+    },
     Wording {
         area: Area::Drive,
         number: 0xC0F6,

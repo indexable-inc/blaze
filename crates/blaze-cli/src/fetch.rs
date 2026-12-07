@@ -58,16 +58,27 @@ pub const CANNOT_FETCH: u16 = 13;
 /// unit another already holds. Never under a checkout.
 pub const SOURCES: &str = blaze_paths::home::SOURCES;
 
-/// The sources store ([`SOURCES`] beneath the home main.rs read, rule 75), through the effect
-/// layer's second tree (`Fs::home`). No home is a typed stop, never a folder chosen instead.
-/// Sweeps any stale `.part-<tag>` reservation scratch files left behind by crashed processes
-/// (preserving scratch files whose encoded PID is still alive).
+/// The sources store (`$BLAZE_HOME/sources` when `BLAZE_HOME` is set, else `<home>/.blaze/sources`),
+/// through the effect layer's second tree (`Fs::home`). No home is a typed stop, never a folder
+/// chosen instead. Sweeps any stale `.part-<tag>` reservation scratch files left behind by
+/// crashed processes (preserving scratch files whose encoded PID is still alive).
 pub(crate) fn sources_dir(cx: &Cx, env: &FetchEnv<'_>) -> Result<Dir<ReadWrite>, SourcesDirError> {
-    let Some(home) = env.home else {
+    let Some(home_root) = env.home_root() else {
         return Err(SourcesDirError::NoHome);
     };
-    let folder = Path::new(SOURCES).map_err(SourcesDirError::Path)?;
-    let dir = env.fs.home(cx, home, &folder).map_err(SourcesDirError::Home)?;
+    let (parent, folder) = match home_root {
+        crate::store::HomeRoot::UserHome(home) => {
+            let folder = Path::new(SOURCES).map_err(SourcesDirError::Path)?;
+            (home, folder)
+        }
+        crate::store::HomeRoot::BlazeHome(_) => {
+            let (parent, leaf) = home_root.split_for_fs().map_err(SourcesDirError::Home)?;
+            let joined = bstd::mem::format_in!(cx.frame(), "{leaf}/{}", blaze_paths::home::names::SOURCES);
+            let folder = Path::new(joined.as_str()).map_err(SourcesDirError::Path)?;
+            (parent, folder)
+        }
+    };
+    let dir = env.fs.home(cx, parent, &folder).map_err(SourcesDirError::Home)?;
     let simulated = cx.is_simulated();
     dir.sweep_parts(cx, |_name, tag| {
         let pid = u32::try_from(tag >> 32).unwrap_or(0);
@@ -119,12 +130,11 @@ impl From<SourcesDirError> for CliError {
     }
 }
 
-/// The sources store's folder as the machine names it, `<home>/.blaze/sources`, in `frame`:
-/// for the readers that map a record in place (graph.rs `Mapped`) and the reservations' driver.
-/// `None` when no home is set.
+/// The sources store's folder as the machine names it (`<BLAZE_HOME>/sources` or
+/// `<home>/.blaze/sources`), in `frame`: for the readers that map a record in place
+/// (graph.rs `Mapped`) and the reservations' driver. `None` when neither `BLAZE_HOME` nor `HOME` is set.
 pub(crate) fn sources_native<'f>(env: &FetchEnv<'_>, frame: &'f Frame) -> Option<bstd::mem::String<&'f Frame>> {
-    let home = env.home?;
-    Some(bstd::mem::format_in!(frame, "{}/{SOURCES}", home.trim_end_matches('/')))
+    Some(env.home_root()?.format_subpath(blaze_paths::home::names::SOURCES, frame))
 }
 
 const REFUSED_DOMAIN: &str = "blaze-cli fetch refused 1";
@@ -228,6 +238,9 @@ impl<'f> Lockfile<'f> {
     pub(crate) fn want_ahead(&mut self, subjects: &[ContentId], env: &FetchEnv<'_>) {
         #[cfg(feature = "fetch")]
         {
+            if env.offline {
+                return;
+            }
             let units = self.units;
             let net = match &mut self.net {
                 Some(net) => net,
@@ -263,6 +276,9 @@ pub struct FetchEnv<'f> {
     /// The user's home, read at the edge (rule 75): the shared store is under it (the module
     /// store, macros.rs). `None` when `HOME` is not set.
     pub home: Option<&'f str>,
+    /// Explicit `$BLAZE_HOME` override (when set and non-empty, used directly as the `.blaze` root
+    /// for `toolchain/` and `sources/` without nesting `.blaze/`).
+    pub blaze_home: Option<&'f str>,
     /// Cargo's home, read at the edge (rule 75; D78): `CARGO_HOME`, else `<HOME>/.cargo`; `None`
     /// when neither is set. Its `registry/cache` is the second place a crate's archive comes
     /// from (fetch.md, "Where bytes come from"), adopted only by the lock's pin.
@@ -296,6 +312,9 @@ pub struct FetchEnv<'f> {
     /// Whether on-demand pinned clang shelf fetch may access the network (`--offline` / simulated
     /// worlds set `Offline`, rule 75).
     pub shelf_mode: blaze_proc_macro::clang_shelf::ShelfMode,
+    /// Hard offline enforcement (`--offline` or `BLAZE_OFFLINE=1|true`): forbids all crates.io,
+    /// git HTTP, and LAN UDP fetches, resolving strictly from local `sources` + `$CARGO_HOME`.
+    pub offline: bool,
     /// Runtime compilation target (`--target <TRIPLE>`), defaulting to the host target triple.
     pub(crate) target: crate::graph::TargetTriple,
     /// Whether `--target <TRIPLE>` was passed explicitly on the CLI (affecting cargo's rustflags
@@ -308,6 +327,13 @@ pub struct FetchEnv<'f> {
     /// command keeps beyond a task's frame (the lock, its plan, the fetch machine) and what a
     /// task hands to the store is made on it.
     pub heap: &'static blaze_own::Heap,
+}
+
+impl<'f> FetchEnv<'f> {
+    /// Canonical `.blaze` home root (`$BLAZE_HOME` directly when set and non-empty, else `$HOME/.blaze`).
+    pub(crate) fn home_root(&self) -> Option<crate::store::HomeRoot<'f>> {
+        crate::store::HomeRoot::resolve(self.blaze_home, self.home)
+    }
 }
 
 /// Configuration for optional parallel LAN UDP peer-to-peer `.crate` racing.
@@ -384,7 +410,27 @@ pub(crate) fn run<'b>(
         none => &*none.insert(sources_dir(&cx, env)?),
     };
     #[cfg(feature = "fetch")]
-    let made = {
+    let made = if env.offline {
+        // Hermetic offline mode (`--offline` / `BLAZE_OFFLINE=1`): resolve strictly from the
+        // local sources store + `$CARGO_HOME` cache and hard-refuse all network fetches.
+        match held_record(&cx, root, unit)? {
+            true => fetch_task::Made::Held { out: fetch_task::source(unit), down: 0 },
+            false => {
+                let mut tries = blaze_own::Vec::new_in(env.heap.alloc());
+                tries.push(Try { place: STORE_PLACE, miss: Miss::Absent });
+                match adopt_local(&cx, root, &mut lockfile.cargo, env, unit, &mut tries)? {
+                    true => fetch_task::Made::Held { out: fetch_task::source(unit), down: 0 },
+                    false => {
+                        let mut message = blaze_own::String::new_in(env.heap.alloc());
+                        message
+                            .show(&local::Tried { unit, tries: tries.as_slice() })
+                            .str("; offline mode (--offline / BLAZE_OFFLINE=1) refused network fetch (pre-populate $BLAZE_HOME/sources or $CARGO_HOME/registry/cache, or re-run without --offline)");
+                        fetch_task::Made::Failed { message, lasting: false }
+                    }
+                }
+            }
+        }
+    } else {
         let units = lockfile.units;
         let net = match &mut lockfile.net {
             Some(net) => net,
@@ -1600,6 +1646,9 @@ mod net {
         /// a lock entry nothing reaches is never looked up or fetched.
         pub(super) fn new(units: &'f [Unit<'f, 'static>], env: &FetchEnv<'_>) -> Net<'f> {
             let mut lan = env.lan_peer;
+            if env.offline {
+                lan.enabled = false;
+            }
             #[cfg(test)]
             if !super::NETWORK.get() {
                 lan.enabled = false;
@@ -1609,14 +1658,21 @@ mod net {
             let alloc = env.heap.alloc();
             let machine = Machine::wanting(units, limits, alloc);
             let (to, answers) = blaze_core::chan::unbounded::<FetchEvent>();
-            // The sources store beneath the home (`sources_native`). Empty with no home: then
-            // every reservation fails as the store's, though `run` has stopped the command
-            // first (`sources_dir` refuses no home).
+            // The sources store beneath canonical home (`$BLAZE_HOME/sources` or `<home>/.blaze/sources`).
             let mut sources = std::string::String::new();
-            if let Some(home) = env.home {
-                sources.push_str(home.trim_end_matches('/'));
-                sources.push('/');
-                sources.push_str(SOURCES);
+            if let Some(home_root) = env.home_root() {
+                match home_root {
+                    crate::store::HomeRoot::BlazeHome(bh) => {
+                        sources.push_str(bh.trim_end_matches(['/', '\\']));
+                        sources.push('/');
+                        sources.push_str(blaze_paths::home::names::SOURCES);
+                    }
+                    crate::store::HomeRoot::UserHome(home) => {
+                        sources.push_str(home.trim_end_matches(['/', '\\']));
+                        sources.push('/');
+                        sources.push_str(SOURCES);
+                    }
+                }
             }
             Net {
                 machine,
@@ -1626,6 +1682,7 @@ mod net {
                     to: Some(to),
                     answers,
                     lan,
+                    offline: env.offline,
                     heap: env.heap,
                     last: None,
                     kept: HashMap::new(),
@@ -1766,6 +1823,7 @@ mod net {
         to: Option<blaze_core::chan::Sender<FetchEvent>>,
         answers: blaze_core::chan::Receiver<FetchEvent>,
         lan: LanPeerConfig,
+        offline: bool,
         heap: &'static blaze_own::Heap,
         /// The answer the last wait gave: its unit and body, in the client's allocator (the
         /// driver's thread made it).
@@ -1789,6 +1847,12 @@ mod net {
     impl Io {
         fn ensure_client(&mut self, cx: &Cx) -> Option<&Handle> {
             if self.client.is_none() {
+                if self.offline {
+                    self.client = Some(Err(Untrusted::Driver(std::string::String::from(
+                        "offline mode (--offline / BLAZE_OFFLINE=1) refused network access",
+                    ))));
+                    return None;
+                }
                 let to = self.to.take();
                 let made = match to {
                     Some(events) => client(

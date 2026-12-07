@@ -29,7 +29,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Optional existing GitHub release tag to attach the experimental Windows archive to (leave empty for artifact-only build)"
+        description: "Optional release tag base to publish a separate immutable pre-release `<tag>-windows-experimental` for (leave empty for workflow-artifact-only build)"
         required: false
         default: ""
         type: string
@@ -407,15 +407,26 @@ jobs:
             ${{ runner.temp }}/blaze-${{ steps.meta.outputs.tag }}-x86_64-pc-windows-msvc.zip
             ${{ runner.temp }}/blaze-${{ steps.meta.outputs.tag }}-x86_64-pc-windows-msvc.zip.sha256
           if-no-files-found: error
-      - name: Attach experimental Windows asset to GitHub Release
+      - name: Publish separate immutable Windows experimental pre-release
         if: steps.meta.outputs.attach == 'true'
         shell: pwsh
         timeout-minutes: 5
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ steps.meta.outputs.tag }}
+          SHA: ${{ github.sha }}
         run: |
+          # Never mutate the primary immutable release tag `$TAG` (incompatible with GitHub
+          # Immutable Releases). Publish experimental Windows archives under a dedicated
+          # immutable pre-release tag `<tag>-windows-experimental` instead.
+          $winTag = "$($env:TAG)-windows-experimental"
           $name = "blaze-$($env:TAG)-$($env:TARGET)"
           $zipPath = Join-Path $env:RUNNER_TEMP "$name.zip"
           $shaPath = "$zipPath.sha256"
-          gh release upload $env:TAG $zipPath $shaPath --repo $env:GITHUB_REPOSITORY --clobber
+          gh release view $winTag --repo $env:GITHUB_REPOSITORY 2>$null | Out-Null
+          if ($LASTEXITCODE -eq 0) {
+            Write-Error "Experimental Windows release $winTag already exists (releases are immutable); download the workflow artifact or cut a new tag."
+            exit 1
+          }
+          $notes = "Experimental Windows ($($env:TARGET)) build paired with release $($env:TAG). Published under a separate pre-release tag so primary releases remain immutable."
+          gh release create $winTag $zipPath $shaPath --repo $env:GITHUB_REPOSITORY --target $env:SHA --prerelease --title "blaze $($env:TAG) (experimental Windows)" --notes $notes

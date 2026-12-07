@@ -198,7 +198,8 @@ pub(crate) fn command(
     heap: &'static blaze_own::Heap,
 ) -> Result<Status, CliError> {
     let mut packages = Vec::new_in(cx.frame());
-    let flags = crate::parse_flags(args, |name| packages.push(name))?;
+    let mut flags = crate::parse_flags(args, |name| packages.push(name))?;
+    flags.apply_env(env)?;
     check_export_flags(&flags)?;
     let target = flags.target_triple()?;
     let mode = select_build_mode(target, flags.jit, flags.aot_experimental, flags.release)?;

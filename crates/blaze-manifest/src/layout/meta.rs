@@ -135,6 +135,55 @@ impl<'s> PackageMetaVars<'s> {
     }
 }
 
+/// Outcome of comparing a package's declared `package.rust-version` (MSRV) against Blaze's
+/// bundled Rust release `(major, minor, patch)`.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum RustVersionCheck {
+    /// Manifest did not declare `package.rust-version`.
+    Unstated,
+    /// Declared MSRV is `<=` the bundled Rust release.
+    Supported,
+    /// Declared MSRV is strictly newer than the bundled Rust release.
+    NewerThanSupported { required: (u16, u16, u16), supported: (u16, u16, u16) },
+    /// Declared `rust-version` could not be parsed as `MAJOR.MINOR[.PATCH]`.
+    Invalid,
+}
+
+/// Parses a Cargo `package.rust-version` string (`"MAJOR.MINOR"` or `"MAJOR.MINOR.PATCH"`)
+/// into `(major, minor, patch)`.
+pub fn parse_rust_version(spec: &str) -> Option<(u16, u16, u16)> {
+    let trimmed = spec.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let mut parts = trimmed.split('.');
+    let major = parts.next()?.parse::<u16>().ok()?;
+    let minor = parts.next()?.parse::<u16>().ok()?;
+    let patch = match parts.next() {
+        Some(p) => p.parse::<u16>().ok()?,
+        None => 0,
+    };
+    if parts.next().is_some() {
+        return None;
+    }
+    Some((major, minor, patch))
+}
+
+/// Checks whether a package's declared `rust-version` is supported by `supported` (`(major, minor, patch)`).
+pub fn check_rust_version(spec: &str, supported: (u16, u16, u16)) -> RustVersionCheck {
+    if spec.trim().is_empty() {
+        return RustVersionCheck::Unstated;
+    }
+    let Some(required) = parse_rust_version(spec) else {
+        return RustVersionCheck::Invalid;
+    };
+    if required > supported {
+        RustVersionCheck::NewerThanSupported { required, supported }
+    } else {
+        RustVersionCheck::Supported
+    }
+}
+
 /// The path from the anchor-relative directory `from` to the anchor-relative path `to` (both
 /// normalized, `/`-separated, `""` the anchor): a `..` per component of `from` past their
 /// common prefix, then the rest of `to`. What cargo's `resolve_relative_path` gives an

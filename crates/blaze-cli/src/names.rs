@@ -2532,7 +2532,7 @@ fn make_world<'f>(
 ) -> Result<NamesWorld<'f>, NamesError> {
     let lock: &'f Lock<'f> = lock_whole;
     let heap: Alloc<'static> = env.heap.alloc();
-    let Some(home) = env.home else { return Err(NamesError::NoHome) };
+    let Some(home_root) = env.home_root() else { return Err(NamesError::NoHome) };
     let frame: &'static Frame = std::boxed::Box::leak(std::boxed::Box::new(Frame::with_reserve(NAMES_FRAME, bstd::mem::Tag::Other).map_err(|_| NamesError::Frame)?));
     let frame_alloc: Alloc<'static> = frame.alloc(blaze_own::Erased::new(frame)).handle();
     let opened: &'static Opened = blaze_own::Box::leak_static(blaze_own::Box::new_in(Opened::default(), heap));
@@ -2546,7 +2546,7 @@ fn make_world<'f>(
     let cx: &'static Cx = std::boxed::Box::leak(std::boxed::Box::new(cx.until(cx.deadline())));
     let mut shelf = {
         let _cx = cx.span("names: the toolchain's shelf opened");
-        crate::toolchain::HomeShelf::open(cx, &env.fs, home, frame).map_err(NamesError::Shelf)?
+        crate::toolchain::HomeShelf::open_root(cx, &env.fs, home_root, frame).map_err(NamesError::Shelf)?
     };
     let reader: &'static Reader = std::boxed::Box::leak(std::boxed::Box::new(Reader { cx, root: root.read_only(), frame }));
     let mut by_dir: blaze_own::Vec<(&str, &str), Global> = blaze_own::Vec::with_capacity_in(members.len(), Global);

@@ -143,3 +143,34 @@ fn an_authors_edit_moves_only_the_authors_value() {
     let described = read(&root, &other, "crates/a").unwrap_or_else(|e| panic!("{e}"));
     assert_eq!(vars_of(&described, "a").authors, was.authors, "a description edit leaves the authors' value");
 }
+
+#[test]
+fn rust_version_msrv_parsing_and_comparison() {
+    use super::meta::{RustVersionCheck, check_rust_version, parse_rust_version};
+
+    assert_eq!(parse_rust_version("1.70"), Some((1, 70, 0)));
+    assert_eq!(parse_rust_version("1.101.0"), Some((1, 101, 0)));
+    assert_eq!(parse_rust_version(" 1.85.2 "), Some((1, 85, 2)));
+    assert_eq!(parse_rust_version(""), None);
+    assert_eq!(parse_rust_version("1"), None);
+    assert_eq!(parse_rust_version("1.70.0.1"), None);
+    assert_eq!(parse_rust_version("1.70-nightly"), None);
+
+    assert_eq!(check_rust_version("", (1, 101, 0)), RustVersionCheck::Unstated);
+    assert_eq!(check_rust_version("1.70", (1, 101, 0)), RustVersionCheck::Supported);
+    assert_eq!(check_rust_version("1.101", (1, 101, 0)), RustVersionCheck::Supported);
+    assert_eq!(check_rust_version("1.101.0", (1, 101, 0)), RustVersionCheck::Supported);
+    assert_eq!(
+        check_rust_version("1.101.1", (1, 101, 0)),
+        RustVersionCheck::NewerThanSupported { required: (1, 101, 1), supported: (1, 101, 0) }
+    );
+    assert_eq!(
+        check_rust_version("1.102", (1, 101, 0)),
+        RustVersionCheck::NewerThanSupported { required: (1, 102, 0), supported: (1, 101, 0) }
+    );
+    assert_eq!(
+        check_rust_version("2.0", (1, 101, 0)),
+        RustVersionCheck::NewerThanSupported { required: (2, 0, 0), supported: (1, 101, 0) }
+    );
+    assert_eq!(check_rust_version("not-a-version", (1, 101, 0)), RustVersionCheck::Invalid);
+}

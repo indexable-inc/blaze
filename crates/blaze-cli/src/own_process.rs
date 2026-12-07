@@ -207,7 +207,8 @@ pub(crate) fn with_fleet_origin<T>(
     let Some(signer) = crate::env_var(env, "BLAZE_REMOTE_CACHE_FLEET_KEY")? else {
         return run();
     };
-    let flags = crate::parse_flags_in(args, cx.frame(), |_| {})?;
+    let mut flags = crate::parse_flags_in(args, cx.frame(), |_| {})?;
+    flags.apply_env(env)?;
     if flags.offline {
         return run();
     }

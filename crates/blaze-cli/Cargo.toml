@@ -137,6 +137,8 @@ blaze-build-script.workspace = true
 blaze-world = { workspace = true, features = ["procs-run"] }
 # The toolchain this binary opens (`PINNED`), its manifest and packs read from the shelf.
 blaze-toolchain.workspace = true
+# Compile-time pinned Rust version triple for `package.rust-version` MSRV checks.
+blaze-pins.workspace = true
 # The names step's per-crate entry (names.rs).
 blaze-scope.workspace = true
 # `blaze test`'s plan, head, postings, results and report (test_args.rs, test_loop.rs).

@@ -633,7 +633,7 @@ impl<'f> Scripts<'f> {
         members: Option<&[crate::graph::CheckoutDir]>,
         frame: &'f Frame,
     ) -> Result<Scripts<'f>, SetupError<'f>> {
-        let home = env.home.ok_or(SetupError::NoHome)?;
+        let home_root = env.home_root().ok_or(SetupError::NoHome)?;
         let lock_ref: &'f Lock<'f> = lock.ok_or(SetupError::NoLock)?;
         let listed_members = members.ok_or(SetupError::NoMembers)?;
         let mut held_members = blaze_own::Vec::with_capacity_in(listed_members.len(), frame);
@@ -650,7 +650,7 @@ impl<'f> Scripts<'f> {
         let graph: &'f UnitGraph<'f> = &decoded.graph;
         let mut shelf = {
             let _cx = cx.span("scripts: toolchain shelf opened");
-            crate::toolchain::HomeShelf::open(cx, &env.fs, home, frame).map_err(|e| SetupError::Setting(said(frame, format_args!("toolchain shelf: {e}"))))?
+            crate::toolchain::HomeShelf::open_root(cx, &env.fs, home_root, frame).map_err(|e| SetupError::Setting(said(frame, format_args!("toolchain shelf: {e}"))))?
         };
         let mut packages = MembersOnly { members: member_slice, lock: lock_ref, bump };
         let listed = {
@@ -680,7 +680,7 @@ impl<'f> Scripts<'f> {
         members: Option<&[crate::graph::CheckoutDir]>,
         frame: &'f Frame,
     ) -> Result<Scripts<'f>, SetupError<'f>> {
-        if env.home.is_none() {
+        if env.home_root().is_none() {
             return Err(SetupError::NoHome);
         }
         let lock: &'f Lock<'f> = lock.ok_or(SetupError::NoLock)?;
@@ -2707,6 +2707,7 @@ mod shared_command_probes_dst {
             cert_dir: None,
             rustflags: blaze_manifest::rustflags::RustflagsEnv::default(),
             home: Some("/h"),
+            blaze_home: None,
             cargo_home: None,
             start: None,
             toolchain: blaze_toolchain::PINNED,
@@ -2716,6 +2717,7 @@ mod shared_command_probes_dst {
             exe_dir: Err(crate::fetch::ExeDirWhy::NotRead),
             lan_peer: crate::fetch::LanPeerConfig::DISABLED,
             shelf_mode: blaze_proc_macro::clang_shelf::ShelfMode::Offline,
+            offline: true,
             target: crate::graph::TargetTriple::host().unwrap_or(crate::graph::TargetTriple::Aarch64AppleDarwin),
             target_given: false,
             target_sysroot_env: None,
