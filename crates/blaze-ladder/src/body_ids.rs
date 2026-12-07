@@ -79,7 +79,7 @@ use blaze_own::{AVec, Alloc, Vec};
 use blaze_own::cap::Vec as CapVec;
 pub use blaze_run::parent::Read;
 use blaze_typeck::ItemKey;
-pub use blaze_build::synthetic_item::is_synthetic_item_key;
+pub use blaze_build::synthetic_item::{FIXED_KEYS as SYNTHETIC_FIXED_KEYS, is_synthetic_item_key, witness_byval_foreign_key};
 
 use crate::code_records::reads::{ReadList, Verdict};
 use crate::code_records::statics::{STATIC_ENTRY_MAGIC, StaticEntryView};

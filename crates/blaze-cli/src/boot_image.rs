@@ -23,7 +23,7 @@
 //! - Stored in the command's CAS under [`ReservedTag::Image`] (`Namespace::LOCAL`) via pointer +
 //!   content record and rooted under [`crate::store::roots::WarmBootImage`] (`boot.<id>`).
 //! - Materialized atomically at `<home>/.blaze/run/records/<64hex>.bzbi` for direct read-only
-//!   `mmap` via `BLAZE_LAUNCH_IMAGE`. The filename carries the expected CAS record digest.
+//!   `mmap` via `BLAZE_LAUNCH_IMAGE`, authenticated explicitly via `BLAZE_LAUNCH_IMAGE_DIGEST`.
 
 use core::fmt;
 
@@ -135,7 +135,7 @@ pub(crate) const BIN_KEY_DOMAIN: &str = "blaze-cli test bin warm boot image key 
 pub(crate) const BIN_FRONTIER_PTR_DOMAIN: &str = "blaze-cli test bin warm boot frontier ptr 1";
 pub(crate) const BIN_FRONTIER_REC_DOMAIN: &str = "blaze-cli test bin warm boot frontier rec 1";
 pub(crate) const PTR_DOMAIN: &str = "blaze-cli warm boot image ptr 1";
-pub(crate) const REC_DOMAIN: &str = "blaze-cli warm boot image rec 1";
+pub(crate) const REC_DOMAIN: &str = blaze_launch::WARM_BOOT_IMAGE_RECORD_DOMAIN;
 pub(crate) const ROOT_DOMAIN: &str = "blaze-cli warm boot image root 1";
 
 /// Launcher reservation constants matching `blaze-launch-rt/src/run_mode.rs` (`Layout::of`)
@@ -3063,5 +3063,14 @@ mod tests {
         assert_ne!(closed_b, closed_none);
         assert_ne!(closed_a, closed_b);
         assert_eq!(closed_a, ImageKey::closed_prefix(closed_digest, head, &[], geom, isa, Some(a)));
+    }
+
+    #[test]
+    fn cas_record_digest_matches_launcher_derive_key_formula() {
+        let sample = b"BZBI01\0\0sample-warm-boot-image-bytes";
+        assert_eq!(REC_DOMAIN, blaze_launch::WARM_BOOT_IMAGE_RECORD_DOMAIN);
+        let cas_id = ContentId::of(REC_DOMAIN, sample);
+        let launcher_digest = blaze_blake3::derive_key(blaze_launch::WARM_BOOT_IMAGE_RECORD_DOMAIN, sample);
+        assert_eq!(cas_id.0, launcher_digest);
     }
 }
