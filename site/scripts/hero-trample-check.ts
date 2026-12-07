@@ -9,7 +9,11 @@
  *   pops   let go, how much its bend's change changes from one frame to the next (a jump, or a start with no easing).
  * Runs: `nap`, the fox told to nap in the meadow (it walks through the grass, lies down, curls up, sleeps, gets up
  * and goes: the nest); `meadow`, the page's own frames of the fox exploring the meadow; `robot`, the page's own
- * frames of the robot walking through the grass by the terminal; `robot routes`, `fox routes`: each walks every route
+ * frames of the robot walking through the grass by the terminal; `robot edge`, the robot's routes from the edge
+ * (edge > firebox and on) for 50 s, kept for its planted bugs: a foot on a shut flower head pressed flat (openside)
+ * and blades the solve leaves in a body for the push to put out (nopush; its `covers` line fails when the solve alone
+ * keeps every blade out there, and the push is not exercised); the other runs stopped reaching either as the story
+ * moved, and those two controls passed; `robot routes`, `fox routes`: each walks every route
  * between its places (client/lib/hero/routes.ts `routeLegs`: each ordered pair of places once, the other held still),
  * by construction rather than as the story's random draws happen to send it, in parts of `LEGS_A_RUN` legs (asked
  * for alone: `--runs routes`, about 9 minutes; not yet held, today they fail). Fails (exit 1) past a limit (LIMITS
@@ -20,6 +24,10 @@
  *   bun scripts/hero-trample-check.ts --quick    shorter runs
  *   bun scripts/hero-trample-check.ts --plant nosolve|nopush|stuck|snap|openside   a planted bug in the engine's
  *                                                shaders (trampleprobe.ts TRAMPLE_PLANTS): must FAIL
+ *   bun scripts/hero-trample-check.ts --quick --controls   every planted bug in turn over the same runs, and fails
+ *                                                if any of them passes (a control that cannot fail proves nothing:
+ *                                                site-ship runs it when its range touches one of
+ *                                                scripts/trample-controls.ts's inputs)
  *   bun scripts/hero-trample-check.ts --why      after each run's `in` line, why its deepest plant is in a body
  *                                                (trampleprobe.ts `TrampleWhy`: what the plant is, open or shut, its
  *                                                bend, the worst triangle's corners as bent and as drawn, what the
@@ -32,7 +40,7 @@ import { join } from 'node:path';
 // (engine.ts first: world.ts and shaders.wgsl.ts import each other through it.)
 import '../client/lib/hero/engine';
 import { routeLegs } from '../client/lib/hero/routes';
-import type { TrampleResult, TrampleRun } from '../client/lib/hero/trampleprobe';
+import { TRAMPLE_PLANTS, type TrampleResult, type TrampleRun } from '../client/lib/hero/trampleprobe';
 import { clientDir, inChrome } from './hero-chrome';
 import { heavyProcess } from './heavy';
 
@@ -49,6 +57,7 @@ const quick = process.argv.includes('--quick');
 const json = process.argv.includes('--json');
 const why = process.argv.includes('--why');
 const only = arg('runs')?.split(',');
+const controls = process.argv.includes('--controls');
 const t0 = performance.now();
 
 /**
@@ -59,23 +68,36 @@ const t0 = performance.now();
  * blade flat on the ground, is about a third of it).
  */
 const LIMITS = { skin: 0.004, backS: 1.6, nestHeld: 0.4, nestMin: 20, pop: 0.06 };
+/**
+ * A run kept for its planted bugs (`covers`), and what it must still exercise: 'push', some blade the solve leaves
+ * deeper than the skin in a body for the push to put out (as bent, before the push: `TrampleResult.bentDeep`), or
+ * the planted nopush would pass it unseen. (openside has no such reading: `--controls` is its guard.)
+ */
+type CheckRun = TrampleRun & { covers?: 'push'[] };
 
 /** How many legs of the routes one run walks. */
 const LEGS_A_RUN = 12;
-const runs: TrampleRun[] = (
-	[
-		{ name: 'nap', kind: 'nap', from: 6, seconds: quick ? 28 : 32, nap: 8, plant },
-		{ name: 'meadow', kind: 'page', from: 3, seconds: quick ? 8 : 16, plant },
-		{ name: 'robot', kind: 'page', from: 34, seconds: quick ? 9 : 12, plant },
-		...(['robot', 'fox'] as const).flatMap((who) => {
-			const all = routeLegs(who).length;
-			const n = Math.ceil(all / LEGS_A_RUN);
-			return Array.from({ length: n }, (_, c): TrampleRun => ({ name: `${who} routes ${c + 1}/${n}`, kind: 'routes', who, legs: [c * LEGS_A_RUN, (c + 1) * LEGS_A_RUN], from: 0, seconds: 40 * LEGS_A_RUN, plant }));
-		}),
-	] as TrampleRun[]
-)
-	.filter((r) => (only ? only.includes(r.name) || (only.includes('routes') && r.kind === 'routes') : r.kind !== 'routes'))
-	.map((r) => ({ ...r, why }));
+const edgeLeg = routeLegs('robot').findIndex(([a, b]) => a === 'edge' && b === 'firebox');
+if (edgeLeg < 0) throw new Error("hero-trample-check: routes.ts has no robot leg edge > firebox (the 'robot edge' run starts there)");
+const runsFor = (plant?: string): CheckRun[] =>
+	(
+		[
+			{ name: 'nap', kind: 'nap', from: 6, seconds: quick ? 28 : 32, nap: 8, plant },
+			{ name: 'meadow', kind: 'page', from: 3, seconds: quick ? 8 : 16, plant },
+			{ name: 'robot', kind: 'page', from: 34, seconds: quick ? 9 : 12, plant },
+			{ name: 'robot edge', kind: 'routes', who: 'robot', legs: [edgeLeg, edgeLeg + 6], from: 0, seconds: 50, plant, covers: ['push'] },
+			...(['robot', 'fox'] as const).flatMap((who) => {
+				const all = routeLegs(who).length;
+				const n = Math.ceil(all / LEGS_A_RUN);
+				return Array.from({ length: n }, (_, c): TrampleRun => ({ name: `${who} routes ${c + 1}/${n}`, kind: 'routes', who, legs: [c * LEGS_A_RUN, (c + 1) * LEGS_A_RUN], from: 0, seconds: 40 * LEGS_A_RUN, plant }));
+			}),
+		] as CheckRun[]
+	)
+		.filter((r) => (only ? only.includes(r.name) || (only.includes('routes') && r.kind === 'routes' && !r.covers) : r.kind !== 'routes' || !!r.covers))
+		.map((r) => ({ ...r, why }));
+// (--controls: each planted bug's own runs, named for it.)
+const runs = controls ? Object.keys(TRAMPLE_PLANTS).flatMap((p) => runsFor(p).map((r) => ({ ...r, name: `${p} ${r.name}` }))) : runsFor(plant);
+const caught = new Set<string>();
 
 const entry = `import '${join(src, 'lib/hero/engine.ts')}';
 import { trampleProbe } from '${join(src, 'lib/hero/trampleprobe.ts')}';
@@ -90,10 +112,11 @@ const legAt = (r: TrampleResult | undefined, t: number) => {
 };
 const cm = (m: number) => `${(m * 100).toFixed(2)} cm`;
 const at = (a: { t: number; root: number[]; fox: number[]; why?: object } | null, r?: TrampleResult) => (a ? ` (t ${a.t}${legAt(r, a.t)}, plant at ${a.root.slice(0, 3).join(',')} h ${a.root[3]}, fox at ${a.fox.join(',')}${a.why ? ` ${JSON.stringify(a.why)}` : ''})` : '');
-await inChrome<TrampleRun, TrampleResult>('hero-trample-check', entry, runs, (run, r) => {
+await inChrome<CheckRun, TrampleResult>('hero-trample-check', entry, runs, (run, r) => {
 	all[run.name] = r;
 	const line = (fail: boolean, text: string) => {
 		if (fail) bad++;
+		if (fail && run.plant) caught.add(run.plant);
 		console.log(`${fail ? 'FAIL' : 'ok  '} ${run.name.padEnd(16)} ${text}`);
 	};
 	const ms = Object.entries(r.ms).map(([k, v]) => `${k} ${(v / 1000).toFixed(1)}`).join(', ');
@@ -106,11 +129,20 @@ await inChrome<TrampleRun, TrampleResult>('hero-trample-check', entry, runs, (ru
 	}
 	line(r.slowest > LIMITS.backS, `back: ${r.letGo} let go, ${r.timed} timed: the slowest stood again in ${r.slowest.toFixed(2)} s${at(r.slowestAt, r)}, 95% in ${r.p95.toFixed(2)} s (at most ${LIMITS.backS} s)`);
 	if (run.kind === 'nap') line(r.nests < LIMITS.nestMin || r.nestHeld < LIMITS.nestHeld, `nest: ${r.nests} plants held down ${'≥'} 3 s (the longest ${r.dwell.toFixed(1)} s${at(r.dwellAt, r)}); ${NEST(r)} (at least ${LIMITS.nestMin}, holding ${LIMITS.nestHeld})`);
+	if (run.covers?.includes('push') && !run.plant) {
+		const short = r.bentDeep <= LIMITS.skin;
+		line(short, `covers: as bent, before the push, the deepest any is in a body is ${r.bentDeep > 0 ? cm(r.bentDeep) : `${cm(-r.bentDeep)} clear`} (more than ${cm(LIMITS.skin)}, or the push is not exercised here and --plant nopush passes unseen: pick another stretch)`);
+	}
 	line(r.popFree > LIMITS.pop, `pops: let go, the worst is ${r.popFree.toFixed(4)} rad/frame²${at(r.popFreeAt, r)} (at most ${LIMITS.pop}); held, ${r.popHeld.toFixed(3)} (where the body puts it: not limited)`);
 });
 function NEST(r: TrampleResult) {
 	return r.nestHeld < 0 ? 'none seen 3 s on' : `3 s after the fox got up the least of them still had ${(r.nestHeld * 100).toFixed(0)}% of its bend`;
 }
 if (json) console.log(JSON.stringify(all));
+if (controls) {
+	const blind = Object.keys(TRAMPLE_PLANTS).filter((p) => !caught.has(p));
+	console.log(`hero-trample-check --controls: ${blind.length ? `${blind.join(', ')} PASSED, so the runs no longer reach what ${blind.length > 1 ? 'they break' : 'it breaks'} (a control that cannot fail proves nothing: find a stretch that does)` : `all ${caught.size} planted bugs caught`} (${Math.round((performance.now() - t0) / 1000)} s)`);
+	process.exit(blind.length ? 1 : 0);
+}
 console.log(`hero-trample-check${plant ? ` --plant ${plant}` : ''}: ${bad ? `${bad} over their limits` : 'the grass gives way to every body, is never drawn inside one, and comes back smoothly'} over ${runs.length} runs (${Math.round((performance.now() - t0) / 1000)} s)`);
 process.exit(bad ? 1 : 0);
