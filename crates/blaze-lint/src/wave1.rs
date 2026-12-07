@@ -23,7 +23,7 @@ macro_rules! checks {
         enum Check { $($check),+ }
 
         const CHECKS: &[Check] = &[$(Check::$check),+];
-        const IDS: &[LintId] = &[$(LintId::named($name)),+];
+        pub(super) const IDS: &[LintId] = &[$(LintId::named($name)),+];
         const ANCHORS: &[Anchor] = &[$($anchor),+];
     };
 }
@@ -73,30 +73,21 @@ const fn bit(check: Check) -> u128 {
     1 << check as u8
 }
 
-const _: () = {
-    assert!(IDS.len() <= u128::BITS as usize);
-    let mut i = 0;
-    while i < IDS.len() {
-        let mut j = 0;
-        while j < i {
-            assert!(IDS[j].index() != IDS[i].index());
-            j += 1;
-        }
-        i += 1;
-    }
-};
-
-/// Dense activation bits for the syntax/token recognizers.
+/// Dense activation bits for both waves of the syntax/token recognizers.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct ActiveLintMask(u128);
+pub struct ActiveLintMask(u128, u128);
 
 impl ActiveLintMask {
-    pub const EMPTY: Self = Self(0);
-    pub const ALL: Self = Self((1 << IDS.len()) - 1);
-    pub const LINTS: LintSet = LintSet::of(IDS);
+    pub const EMPTY: Self = Self(0, 0);
+    pub const ALL: Self = Self((1 << IDS.len()) - 1, crate::wave2::ALL);
+    pub const LINTS: LintSet = LintSet::of(&ALL_IDS);
 
     pub const fn is_empty(self) -> bool {
-        self.0 == 0
+        self.0 | self.1 == 0
+    }
+
+    pub(crate) const fn waves(self) -> (bool, bool) {
+        (self.0 != 0, self.1 != 0)
     }
 
     pub fn from_set(set: &LintSet) -> Self {
@@ -111,13 +102,28 @@ impl ActiveLintMask {
                 bits |= 1 << i;
             }
         }
-        Self(bits)
+        Self(bits, crate::wave2::activate(&mut level))
     }
 
     pub fn upstream_defaults() -> Self {
         Self::from_levels(|id| id.lint().default_level)
     }
 }
+
+const ALL_IDS: [LintId; IDS.len() + crate::wave2::IDS.len()] = {
+    let mut ids = [IDS[0]; IDS.len() + crate::wave2::IDS.len()];
+    let mut i = 0;
+    while i < ids.len() {
+        ids[i] = if i < IDS.len() { IDS[i] } else { crate::wave2::IDS[i - IDS.len()] };
+        let mut j = 0;
+        while j < i {
+            assert!(ids[j].index() != ids[i].index());
+            j += 1;
+        }
+        i += 1;
+    }
+    ids
+};
 
 /// Configuration for the opt-in syntax/token walk.
 #[derive(Clone, Copy, Debug, Default)]
@@ -132,7 +138,7 @@ pub struct SyntaxFinding {
     pub range: Span,
 }
 
-/// Lint one unit with Blaze rules and the selected canonical syntax checks in the shared walk.
+/// Lint one unit with Blaze rules and the selected canonical syntax checks from both waves.
 /// Canonical findings use a separate sink so existing Blaze finding records retain their format.
 pub fn lint_with_wave1<'a>(
     rules: &RuleSet,
@@ -148,7 +154,7 @@ pub fn lint_with_wave1<'a>(
         Variants::new_in(alloc)
     };
     let mut scratch = Scratch::new_in(alloc);
-    let mut stream = Stream::new(options.active, syntax);
+    let mut stream = Stream::new(options.active, unit.holes.is_empty(), syntax);
     let done = crate::lint_in_scratch_with_wave1(
         rules, unit, &variants, 0, &mut scratch, out, &mut stream,
     )?;
@@ -163,9 +169,12 @@ pub fn lint_with_wave1<'a>(
 
 pub(crate) const PUNCT_CLASSES: usize = 128;
 pub(crate) const FLOAT_CLASS: usize = PUNCT_CLASSES;
-pub(crate) const WORD_BASE: usize = FLOAT_CLASS + 1;
+pub(crate) const INT_CLASS: usize = FLOAT_CLASS + 1;
+pub(crate) const LIT_CLASS: usize = INT_CLASS + 1;
+pub(crate) const LIFE_CLASS: usize = LIT_CLASS + 1;
+pub(crate) const WORD_BASE: usize = LIFE_CLASS + 1;
 pub(crate) const OTHER_WORD: usize = WORD_BASE + crate::sequences::WORDS.len();
-const OTHER_CLASS: usize = OTHER_WORD + 1;
+pub(crate) const OTHER_CLASS: usize = OTHER_WORD + 1;
 
 pub(crate) const CLASS_LINT_MASK: [u128; OTHER_CLASS + 1] = {
     let mut masks = [0; OTHER_CLASS + 1];
@@ -208,12 +217,15 @@ pub(crate) const CLASS_LINT_MASK: [u128; OTHER_CLASS + 1] = {
     masks
 };
 
-fn class(t: Tok) -> usize {
+pub(crate) fn class(t: Tok) -> usize {
     match t.k {
         K::P(p) if usize::from(p) < PUNCT_CLASSES => usize::from(p),
         K::Ident if t.word() != crate::sequences::NO_WORD => WORD_BASE + usize::from(t.word()),
         K::Ident | K::Raw => OTHER_WORD,
         K::Float => FLOAT_CLASS,
+        K::Int => INT_CLASS,
+        K::Lit => LIT_CLASS,
+        K::Life => LIFE_CLASS,
         _ => OTHER_CLASS,
     }
 }
@@ -226,6 +238,7 @@ enum MacroBody {
 }
 
 pub(crate) struct Stream<'o, 'a> {
+    wave2_state: Option<crate::wave2::State<'a>>,
     pub(crate) active: ActiveLintMask,
     out: Option<&'o mut AVec<'a, SyntaxFinding>>,
     macro_body: MacroBody,
@@ -267,6 +280,7 @@ struct RangeLoop {
 impl<'o, 'a> Stream<'o, 'a> {
     pub(crate) const fn disabled() -> Self {
         Self {
+            wave2_state: None,
             active: ActiveLintMask::EMPTY,
             out: None,
             macro_body: MacroBody::Opaque,
@@ -284,8 +298,13 @@ impl<'o, 'a> Stream<'o, 'a> {
         }
     }
 
-    pub(crate) fn new(active: ActiveLintMask, out: &'o mut AVec<'a, SyntaxFinding>) -> Self {
-        Self { active, out: Some(out), ..Self::disabled() }
+    fn new(active: ActiveLintMask, complete: bool, out: &'o mut AVec<'a, SyntaxFinding>) -> Self {
+        let wave2_state = if complete {
+            crate::wave2::State::new(active.1, *out.allocator())
+        } else {
+            None
+        };
+        Self { active, wave2_state, out: Some(out), ..Self::disabled() }
     }
 
     pub(crate) fn runs_sequences(&self) -> bool {
@@ -298,7 +317,7 @@ impl<'o, 'a> Stream<'o, 'a> {
         }
     }
 
-    pub(crate) fn token(
+    pub(crate) fn token<const WAVE1: bool, const WAVE2: bool>(
         &mut self,
         text: &str,
         toks: &[Tok],
@@ -306,22 +325,35 @@ impl<'o, 'a> Stream<'o, 'a> {
         i: usize,
         in_use: bool,
         function_end: Option<usize>,
+        parent: usize,
     ) {
         let v = Tokens { text, toks, links };
         let t = toks[i];
+        let in_macro = i < self.macro_end;
+        if WAVE2 && !in_use && !in_macro
+            && let (Some(state), Some(out)) = (&mut self.wave2_state, &mut self.out)
+        {
+            state.token(v, i, parent, out);
+        }
         if t.in_attr() {
             return;
         }
-        let allowed = if i < self.macro_end {
+        if WAVE2 && !in_macro && let Some(out) = &mut self.out {
+            crate::wave2::token(self.active.1, class(t), v, i, in_use, function_end, out);
+        }
+        if !in_macro && t.k == K::P(b'!') {
+            self.enter_macro(v, i);
+        }
+        if !WAVE1 {
+            return;
+        }
+        let allowed = if in_macro {
             match self.macro_body {
                 MacroBody::Opaque => 0,
                 MacroBody::Format => bit(Check::FormatString),
                 MacroBody::Debug => bit(Check::DebugMut),
             }
         } else {
-            if t.k == K::P(b'!') {
-                self.enter_macro(v, i);
-            }
             !(bit(Check::FormatString) | bit(Check::DebugMut))
         };
         let mut checks = (crate::sequences::CLASS_LINT_MASK[class(t)] & allowed) & self.active.0;
@@ -364,57 +396,57 @@ impl<'o, 'a> Stream<'o, 'a> {
 pub(crate) const FORMAT_SEQUENCE_MASK: u128 = bit(Check::FormatString);
 
 #[derive(Clone, Copy)]
-struct Tokens<'t> {
-    text: &'t str,
-    toks: &'t [Tok],
-    links: &'t [u32],
+pub(crate) struct Tokens<'t> {
+    pub(crate) text: &'t str,
+    pub(crate) toks: &'t [Tok],
+    pub(crate) links: &'t [u32],
 }
 
 impl<'t> Tokens<'t> {
-    fn at(self, i: usize) -> &'t str {
+    pub(crate) fn at(self, i: usize) -> &'t str {
         self.toks.get(i).filter(|t| t.k != K::Hole)
             .map_or("", |t| Span::new(t.start, t.end).of(self.text))
     }
 
-    fn is(self, i: usize, spelling: &str) -> bool {
+    pub(crate) fn is(self, i: usize, spelling: &str) -> bool {
         self.at(i) == spelling
     }
 
-    fn prev(self, i: usize) -> &'t str {
+    pub(crate) fn prev(self, i: usize) -> &'t str {
         self.at(i.wrapping_sub(1))
     }
 
-    fn is_kind(self, i: usize, kind: K) -> bool {
+    pub(crate) fn is_kind(self, i: usize, kind: K) -> bool {
         self.toks.get(i).is_some_and(|t| t.k == kind)
     }
 
-    fn ident(self, i: usize) -> bool {
+    pub(crate) fn ident(self, i: usize) -> bool {
         self.is_kind(i, K::Ident) || self.is_kind(i, K::Raw)
     }
 
-    fn atom(self, i: usize) -> bool {
+    pub(crate) fn atom(self, i: usize) -> bool {
         self.ident(i) || matches!(self.toks.get(i).map(|t| t.k), Some(K::Int | K::Float | K::Lit))
     }
 
-    fn close(self, open: usize) -> Option<usize> {
+    pub(crate) fn close(self, open: usize) -> Option<usize> {
         let end = *self.links.get(open)?;
         (end != NO_MATCH_POS && end as usize > open).then_some(end as usize)
     }
 
-    fn span(self, first: usize, last: usize) -> Span {
+    pub(crate) fn span(self, first: usize, last: usize) -> Span {
         Span::new(self.toks[first].start, self.toks[last].end)
     }
 
-    fn pair(self, i: usize, a: &str, b: &str) -> bool {
+    pub(crate) fn pair(self, i: usize, a: &str, b: &str) -> bool {
         self.is(i, a) && self.is(i + 1, b) && self.toks[i].end == self.toks[i + 1].start
     }
 
-    fn word_trigger(self, i: usize) -> bool {
+    pub(crate) fn word_trigger(self, i: usize) -> bool {
         let t = self.toks[i];
         t.k == K::Ident && !t.after_dot() && !t.after_colons() && self.prev(i) != "$"
     }
 
-    fn uint(self, i: usize) -> Option<u128> {
+    pub(crate) fn uint(self, i: usize) -> Option<u128> {
         if !self.is_kind(i, K::Int) {
             return None;
         }

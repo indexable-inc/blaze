@@ -69,11 +69,14 @@ mod sequences;
 mod units;
 mod variants;
 mod wave1;
+mod wave2;
 
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
 mod wave1_tests;
+#[cfg(test)]
+mod wave2_tests;
 
 use blaze_own::{AVec, Alloc};
 
