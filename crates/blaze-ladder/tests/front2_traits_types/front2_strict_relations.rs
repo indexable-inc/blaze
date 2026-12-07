@@ -1,4 +1,4 @@
-//! STRICT RELATIONS REFUSE ONLY ON A FINDING (borrows.rs `check_borrows`, blaze-flow-lower
+//! STRICT RELATIONS REFUSE ONLY ON A FINDING (borrows.rs `check_borrows`, blaze-borrow
 //! `Lowered::coarse`). Awaiting a future held in a local (`fut.await`) relates its value to the
 //! future's positions, a relation stricter than Rust's (`AwaitValueUnrelated { why: NotACall }`,
 //! coroutine.rs `await_unrelated`). A body clean under it stands checked; a body with a finding
@@ -90,7 +90,7 @@ fn a_stricter_step_refuses_only_a_body_with_a_region_finding_and_keeps_move_find
     assert_eq!(codes, ["E0382"], "the move finding stands, the region finding is dropped");
     let Some(r @ BorrowRefused::Stricter(step)) = refused else { panic!("refused by the stricter step: {refused:?}") };
     assert!(
-        matches!(step.form, blaze_flow_lower::Form::AwaitValueUnrelated { why: blaze_flow_lower::AwaitUnrelated::NotACall, .. }),
+        matches!(step.form, blaze_borrow::lower::Form::AwaitValueUnrelated { why: blaze_borrow::lower::AwaitUnrelated::NotACall, .. }),
         "the step by name: {step:?}"
     );
     // The class the "refused by cause" line counts by leads the note (blaze-cli engine_bodies.rs

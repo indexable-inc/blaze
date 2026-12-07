@@ -22,6 +22,7 @@ extern crate std;
 mod asks;
 mod asm;
 mod body;
+pub mod borrow_air;
 /// Closure captures as places (RFC 2229): what each closure and async block captures.
 mod capture_places;
 mod columns;
@@ -108,6 +109,7 @@ pub use body::{
     Anchor, Arm, BinOp, BindAnn, BodyPath, BodyView, Capture, ClosureParamRegion, CoroutineKind, Expr, FieldInit, FieldPat,
     FmtTrait, FmtUse, ForIndicesLoop, IntSuffix, Lit, LoopCost, Pat, Segment, Stmt, StructBase, UnOp, WrittenRegion,
 };
+pub use borrow_air::{BorrowAirOutcome, check_with_borrow_air};
 pub use columns::{
     AdjustKind, Adjusts, Callees, CaptureKind, CapturePlaceRows, CaptureProjs, Captures, Checked, Closures,
     ConstArgs, DefaultFields, ExprDefs, Fields, FruFields, PatConstArgs, PatDefs, ResolvedUsingArg, UnionPat,
@@ -151,6 +153,38 @@ pub enum Outcome<'a> {
     /// Every question asked before the stop and the one the world missed. The caller fetches
     /// them and checks again with these as the hints; that run equals one that never stopped.
     Need(Needs<'a>),
+}
+
+impl Checked<'_> {
+    /// Lowers this checked body directly to structural Stage A ownership AIR.
+    pub fn emit_borrow_air<A, F>(
+        &self,
+        body: &BodyView<'_>,
+        facts: &F,
+        alloc: A,
+    ) -> Result<borrow_air::EmittedBorrowAir<A>, blaze_air::borrow::FlowError>
+    where
+        A: core::alloc::Allocator + Copy,
+        F: borrow_air::Facts,
+    {
+        borrow_air::emit_structural_air(body, self, facts, alloc)
+    }
+
+    /// Lowers the checked body and consumes the checked record.
+    pub fn into_borrow_air<A, F>(
+        self,
+        body: &BodyView<'_>,
+        facts: &F,
+        alloc: A,
+    ) -> Result<borrow_air::EmittedBorrowAir<A>, blaze_air::borrow::FlowError>
+    where
+        A: core::alloc::Allocator + Copy,
+        F: borrow_air::Facts,
+    {
+        let emitted = self.emit_borrow_air(body, facts, alloc);
+        drop(self);
+        emitted
+    }
 }
 
 /// Checks one body (typeck.md, "The function").

@@ -44,7 +44,7 @@
 //! 7. An async block borrowing one field of a local, sent. `async { let n = &s.n; tick().await;
 //!    n.len() }` over `S4 { n: String, rc: Rc<u8> }` captures `&s.n: &String`; the `Rc` field
 //!    it does not use is not captured (the Reference, "Async blocks": captures as closures do).
-//!    The exact interior takes the places (blaze-flow-lower coroutine.rs `parts_with`, front2
+//!    The exact interior takes the places (blaze-borrow coroutine.rs `parts_with`, front2
 //!    stalled_goals.rs `storage_tuple`) and the flow's saved locals.
 //!    - `field_borrow_async`: clean, `Send` by the field's type.
 //!    - TWIN `field_borrow_async_rc`: borrowing `s.rc`: E0277.

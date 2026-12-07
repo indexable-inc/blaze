@@ -29,9 +29,9 @@ use super::{PTR_BITS, Repr, V, Walk, malformed};
 use crate::BuildError;
 
 /// One waiting value preserved across a suspend: a runtime value spilled into the flow's saved
-/// slot, a pure compile-time constant aggregate (`At::Const` in `blaze-flow-lower`, so it has no
+/// slot, a pure compile-time constant aggregate (`At::Const` in `blaze_borrow::lower`, so it has no
 /// flow local) re-materialized on the Ready edge, or a scalar loaded directly from a saved state
-/// slot or upvar (`blaze-flow-lower` `settle_operand` skips creating a separate temporary for
+/// slot or upvar (`blaze_borrow::lower`'s `settle_operand` skips creating a separate temporary for
 /// reference-bearing places, keeping the value in its binding or upvar) reloaded on the Ready edge.
 #[derive(Clone, Copy)]
 pub(super) enum Spilled {
@@ -183,7 +183,7 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, '_, A> {
     }
 
     /// Whether waiting value `at` is an unadjusted pure constant aggregate (`At::Const` in
-    /// `blaze-flow-lower`) that the walk materialized into a scratch temp slot and can safely
+    /// `blaze_borrow::lower`) that the walk materialized into a scratch temp slot and can safely
     /// end before the suspend and re-materialize on the Ready edge.
     fn remat_const_for(&mut self, at: usize) -> Result<Option<RematConst>, BuildError> {
         let Some(mut cur) = self.val_expr(at) else { return Ok(None) };
@@ -220,7 +220,7 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, '_, A> {
     /// If `x` is an `Op::Load` directly from a named state slot or the coroutine's `state` upvar
     /// pointer (with optional constant `Op::PtrAdd` offsets), returns the base, total byte offset,
     /// and access alignment so the value can be reloaded on the Ready edge without a second state
-    /// slot (matching `blaze-flow-lower`'s `settle_operand`, which keeps reference-bearing place
+    /// slot (matching `blaze_borrow::lower`'s `settle_operand`, which keeps reference-bearing place
     /// operands in their binding or upvar).
     fn reload_from_state(&self, x: Value) -> Option<(ReloadBase, i32, u8)> {
         let view = self.b.func().view();

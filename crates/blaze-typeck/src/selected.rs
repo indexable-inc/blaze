@@ -2,7 +2,7 @@
 //! and for every trait bound of the callee whose instance may hold a region or a caller's type
 //! parameter: the impl that answers the bound or gives `<T as Tr>::Out` its value there, or why
 //! none does. Kept in the record ([`crate::Checked::selected`]) so the borrow check reads the
-//! selected impl's `type Out = ..;` text at the call (blaze-flow-lower impl_call.rs) instead of
+//! selected impl's `type Out = ..;` text at the call (borrow lowering impl_call.rs) instead of
 //! refusing the call (`Form::CallHiddenInput`) or selecting again itself (rule 77).
 //!
 //! Where a row comes from: lowering a callee's signature at a call (`Lower::Args` with

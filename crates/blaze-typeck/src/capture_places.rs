@@ -1222,7 +1222,7 @@ impl<'b, 'w, 'c, 'a, W: World, C: TypeCtx> Machine<'b, 'w, 'c, 'a, W, C> {
     /// The struct update's taken fields, each `base.f` consumed (`walk_struct_expr`).
     ///
     /// Unlike a pattern scrutinee, `base` is NOT pushed onto `cp.scrutinees`: RFC 2229 captures
-    /// only the taken fields `base.f` (not `base` or its root binding), and `blaze-flow-lower`,
+    /// only the taken fields `base.f` (not `base` or its root binding), and borrow lowering,
     /// `blaze-build`, and `blaze-body-lower` read each taken field directly from the closure's
     /// captured places when `base` itself is `Cover::Above`.
     fn fru(&mut self, cp: &mut CapturePlaces<'a>, expr: ExprId, base: ExprId) -> Result<(), Halt> {

@@ -2534,7 +2534,7 @@ impl FrontEnd for Front2Program<'_> {
         &self,
         owner: ItemKey,
         ordinal: u32,
-    ) -> Option<Result<&blaze_flow_lower::state_recipe::StateRecipe<Global>, blaze_flow_lower::Refusal>> {
+    ) -> Option<Result<&blaze_borrow::lower::state_recipe::StateRecipe<Global>, blaze_borrow::lower::Refusal>> {
         super::coroutine_recipes::find(&self.recipes, owner, ordinal)
     }
 

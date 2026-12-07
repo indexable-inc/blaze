@@ -28,7 +28,7 @@ pub type CheckedBodies = Vec<Option<Checked<'static>>, Global>;
 /// As [`CheckedBodies`]: a constant's or static's data record as the seam hands it.
 pub type SeamData = blaze_build::data::DataRecord<Global>;
 /// As [`CheckedBodies`]: a coroutine's state recipe as the seam hands it.
-pub type SeamRecipe = blaze_flow_lower::state_recipe::StateRecipe<Global>;
+pub type SeamRecipe = blaze_borrow::lower::state_recipe::StateRecipe<Global>;
 
 /// Why [`FrontEnd::source_position`] gave no line and column: one home in blaze-build (rule 30),
 /// where a caller site's [`blaze_build::SiteGap::Placement`] names it too.
@@ -369,7 +369,7 @@ pub trait FrontEnd {
     /// `Pin` struct, the coroutine resume fn). `None`: no such mark; the builder then refuses
     /// the form by name.
     fn lang_named(&self, name: &str) -> Option<ItemKey>;
-    /// The state recipe of `owner`'s async block `ordinal` (blaze-flow-lower state_recipe.rs:
+    /// The state recipe of `owner`'s async block `ordinal` (blaze-borrow state_recipe.rs:
     /// its saved locals as types), made WITH the owner's check (front2 coroutine_recipes.rs):
     /// what run/lay_states.rs lays the state out from. `Some(Err)`: the block's flow was refused
     /// (the refusal); `None`: no such block, or a front end that makes no recipes (the old
@@ -378,7 +378,7 @@ pub trait FrontEnd {
         &self,
         _owner: ItemKey,
         _ordinal: u32,
-    ) -> Option<Result<&blaze_flow_lower::state_recipe::StateRecipe<Global>, blaze_flow_lower::Refusal>>;
+    ) -> Option<Result<&blaze_borrow::lower::state_recipe::StateRecipe<Global>, blaze_borrow::lower::Refusal>>;
     /// The fn whose head made the opaque type `opaque` (an `impl Trait` in its return type, an
     /// `async fn`'s future), and the opaque's index among that fn's. `None`: no head of the
     /// program made it, or a front end that does not answer.

@@ -2,7 +2,7 @@
 //! state laid from types (ASYNC.md P8; main's ruling of 2026-11-16, async-P8-4).
 //!
 //! The flow layer is the ONE owner of which locals cross a suspension and of what each local
-//! stands for (blaze-flow-lower identity.rs). The walk never invents a slot that lives across a
+//! stands for (`blaze_typeck::borrow_air::identity`). The walk never invents a slot that lives across a
 //! suspension: where it makes a slot for something the program names (a binding's home, its
 //! drop flag, a temporary held for its scope, an `.await`'s future and value), it LOOKS UP the
 //! identity in the plan's table ([`crate::coroutine_state::StateNames`]) and, when the flow
@@ -27,13 +27,13 @@
 
 use core::alloc::Allocator;
 
-use blaze_flow_lower::identity::{Identity, Role};
 use blaze_lir::builder::MemAttrs;
 use blaze_lir::coroutine::{CoroutineError, SlotName};
 use blaze_lir::func::{SlotId, SlotKind};
 use blaze_lir::{Flags, Op, Ty, Value};
 use blaze_own::Vec;
 use blaze_typeck::ExprId;
+use blaze_typeck::borrow_air::identity::{Identity, Role};
 
 use super::{Task, Walk, malformed};
 use crate::BuildError;

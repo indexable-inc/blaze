@@ -18,7 +18,7 @@ doctest = false
 # `Vec`: every table, in the allocator the builder is given.
 blaze-own.workspace = true
 # `PTy`, `ItemKey`, `List`, `ExprId`, `PatId`, `Mutbl`: the checked record's portable types and
-# ids, which a body's types and identities are (the handles blaze-flow-lower lowers with).
+# ids, which a body's types and identities are (the handles borrow lowering lowers with).
 blaze-typeck.workspace = true
 # `record!`, `Writer`, `Slice`, `open_as`: the record, on `core` alone. By path, as blaze-lower
 # names it.

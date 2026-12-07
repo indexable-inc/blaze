@@ -432,7 +432,7 @@ pub fn captures<'c>(checked: &'c blaze_typeck::Checked<'_>, e: ExprId) -> impl I
 /// Rust 2021+ closures reading through a borrowed local (e.g. `|(other, _)| id.seq_id ==
 /// other.seq_id` with `id: &'b T`) rely on RFC 2229 place capture (`*id` by shared reference ->
 /// `&'b T`, not `&&'b T` pointing at the enclosing function's stack slot for `id`, which dangles
-/// once the closure is returned). `blaze-flow-lower` and `blaze-body-lower` keep reading
+/// once the closure is returned). `blaze_borrow::lower` and `blaze-body-lower` keep reading
 /// `blaze_typeck::ActiveEnv` until their own stage-2 switches land.
 pub type BuildEnv = blaze_typeck::Places;
 

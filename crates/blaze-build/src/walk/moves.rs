@@ -472,11 +472,11 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, '_, A> {
                 cur = inner;
             }
             let role = if matches!(self.expr(cur), Ok(Expr::Await(_))) {
-                blaze_flow_lower::identity::Role::Result
+                blaze_typeck::borrow_air::identity::Role::Result
             } else {
-                blaze_flow_lower::identity::Role::Value
+                blaze_typeck::borrow_air::identity::Role::Value
             };
-            self.name_rest(slot, blaze_flow_lower::identity::Identity::Temp(cur, role));
+            self.name_rest(slot, blaze_typeck::borrow_air::identity::Identity::Temp(cur, role));
         }
         self.store_mask_words(slot, u64::MAX);
         slot

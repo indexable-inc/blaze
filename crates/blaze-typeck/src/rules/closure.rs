@@ -1137,7 +1137,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                     && self.captures[rows.clone()].iter().all(|&(_, _, mode)| mode != CaptureKind::ByValue);
                 if (owns_environment || borrows_alike) && let Some(suspends) = suspends {
                     // The exact interior's readers take the captures from the PLACES
-                    // (blaze-flow-lower coroutine.rs `parts_with`, blaze-ladder front2
+                    // (borrow lowering coroutine.rs `parts_with`, blaze-ladder front2
                     // stalled_goals.rs `storage_tuple`: `env_fields_by::<Places>`), each typed
                     // by how its field holds it, and only the saved locals from the flow, which
                     // are the same under either layout. A decided owner's places are known, an

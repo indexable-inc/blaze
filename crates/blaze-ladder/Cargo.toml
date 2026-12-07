@@ -53,7 +53,7 @@ blaze-mem.workspace = true
 blaze-build.workspace = true
 # front2/borrows.rs: a checked body lowered to its flow, then the move and borrow checks.
 blaze-flow.workspace = true
-blaze-flow-lower.workspace = true
+blaze-borrow.workspace = true
 # R4 (run.md): the checked body lowered once to blaze-body's form and kept with its table
 # (front2 tables/task.rs `keep_checked`).
 blaze-body.workspace = true
@@ -106,7 +106,6 @@ blaze-paths.workspace = true
 blaze-body-drops.workspace = true
 blaze-body-build.workspace = true
 blaze-body-eval.workspace = true
-blaze-body-flow.workspace = true
 
 [dev-dependencies]
 # Itself with `testing`, so integration tests in `tests/` can construct `Fixture` / `Maker::new` / `walk_records`.

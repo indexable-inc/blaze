@@ -1,6 +1,6 @@
 //! `blaze check`'s BORROWS stage entry (front2/borrows.rs, `ProjectWorld::check_borrows`) on a
 //! copy of the owner's hello world with four more bodies, each checked by the real front end,
-//! lowered to its flow (blaze-flow-lower) and move and borrow checked (blaze-flow).
+//! lowered to its flow (blaze-borrow) and move and borrow checked (blaze-flow).
 //!
 //! - `moved`: the Reference, "Moved and copied types": "When a place expression is evaluated
 //!   in a value expression context ... If the type of that value implements Copy, then the
@@ -14,7 +14,7 @@
 //! - `clean`: a move then a use of the new owner, nothing borrowed across a write: an empty
 //!   verdict, and not refused.
 //! - `with_closure`: a body with a closure: the closure's body is checked as its own flow
-//!   (blaze-flow-lower `lower_closure`, front2 borrows_nested.rs) and the call of it is a
+//!   (blaze-borrow `lower_closure`, front2 borrows_nested.rs) and the call of it is a
 //!   shared use of the closure value: an empty verdict, and not refused.
 //!
 //! Prints, per body, a line `borrows <name>: <findings> refused <refusal>`; the expected ones:
@@ -1916,7 +1916,7 @@ fn dyn_closure_expectation_and_conditional_copy_projection() {
         let stricter_unread = matches!(
             v.refused,
             Some(blaze_ladder::front2::borrows::BorrowRefused::Stricter(r))
-                if r.form == blaze_flow_lower::Form::ClosureObjectSigUnread
+                if r.form == blaze_borrow::lower::Form::ClosureObjectSigUnread
         );
         assert!(
             v.findings.iter().any(|d| d.code == "E0521") || stricter_unread,

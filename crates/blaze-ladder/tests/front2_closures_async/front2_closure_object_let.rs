@@ -17,7 +17,7 @@
 //! type beside its initializer (a `&` the written type does not spell, under an alias, and
 //! `Box::new(..)` as layers, `LetPeel`) and front2 body.rs `written_regions` records the
 //! expected object's input and output regions under `(closure, u32::MAX)` (the fn pointer's
-//! record, one recorder); blaze-flow-lower closure.rs `sig_slots` reads them
+//! record, one recorder); blaze-borrow closure.rs `sig_slots` reads them
 //! (`let_sig_recorded`, `lay_let_sig_part`): `'a` the owner's region, the per-call ones late.
 //!
 //! - CLEAN (checked, no finding, not refused): `named` (alias `&'m mut dyn FnMut`),
@@ -40,7 +40,7 @@
 //!   a finding.
 //! - its `ExProj { name, .. } if name == Name::of("Output")` arm: `output` (and every case,
 //!   since the projection is then refused) not recorded, refused.
-//! - blaze-flow-lower closure.rs `lay_let_sig_part`'s `WrittenRegion::Late(var) =>
+//! - blaze-borrow closure.rs `lay_let_sig_part`'s `WrittenRegion::Late(var) =>
 //!   SigSlot::Late(..)` arm read as the owner's: `elided` and `per_call` check clean, their
 //!   assertions fail (the per-call region is what makes the escape).
 //! - its `WrittenRegion::Named` arm read as `SigSlot::Late(None)`: `named`, `named_direct`,

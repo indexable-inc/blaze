@@ -19,7 +19,7 @@
 //!   above is then the captures' and the bound's, not a check that relates nothing.
 //!
 //! The first two depend on the flow lowering relating an opaque output by its captures (and
-//! its `'static` bound) rather than tying every input into it (blaze-flow-lower lib.rs, the
+//! its `'static` bound) rather than tying every input into it (blaze-borrow lower/mod.rs, the
 //! elision arm's `positions_all_opaque`: "a superset ... for one that captures fewer").
 
 use blaze_ladder::crates::{DirShelf, Inputs, Toolchain, UserCrate};

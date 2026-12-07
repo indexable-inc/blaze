@@ -2714,7 +2714,7 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, '_, A> {
         if let Some(entry) = self.pat_state.slots_mut().get_mut(p.ix()) {
             *entry = Some((home, repr));
         }
-        self.name_at(at, blaze_flow_lower::identity::Identity::Binding(p));
+        self.name_at(at, blaze_typeck::borrow_air::identity::Identity::Binding(p));
         Ok(())
     }
 
@@ -2773,7 +2773,7 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, '_, A> {
         }
         let (size, align) = self.size_align(repr);
         let slot = self.b.slot(size, align, SlotKind::Named);
-        self.name_slot(slot, blaze_flow_lower::identity::Identity::Binding(p));
+        self.name_slot(slot, blaze_typeck::borrow_air::identity::Identity::Binding(p));
         self.pat_state.slots_mut()[p.ix()] = Some((Home::Slot(slot), repr));
         self.track_local_slot(p);
         Ok((Home::Slot(slot), repr))
@@ -3185,7 +3185,7 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, '_, A> {
         }
         let flag = if self.pat_flag(p.ix(), PAT_NEEDS_FLAG).unwrap_or(false) {
             let slot = self.b.slot(1, 0, SlotKind::Named);
-            self.name_flag(slot, blaze_flow_lower::identity::Identity::Binding(p));
+            self.name_flag(slot, blaze_typeck::borrow_air::identity::Identity::Binding(p));
             let at = self.b.slot_addr(slot);
             let v = self.b.iconst(Ty::I8, u128::from(init));
             self.b.store(Flags::NONE, v, at, 0, MemAttrs::aligned(0));
@@ -3195,7 +3195,7 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, '_, A> {
         };
         let rest = if self.pat_flag(p.ix(), PAT_PARTIAL).unwrap_or(false) {
             let slot = self.alloc_mask_slot();
-            self.name_rest(slot, blaze_flow_lower::identity::Identity::Binding(p));
+            self.name_rest(slot, blaze_typeck::borrow_air::identity::Identity::Binding(p));
             self.record_mask_decl_loop(slot);
             Some(slot)
         } else {
@@ -3257,7 +3257,7 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, '_, A> {
                 slot
             }
         };
-        self.name_rest(slot, blaze_flow_lower::identity::Identity::Binding(p));
+        self.name_rest(slot, blaze_typeck::borrow_air::identity::Identity::Binding(p));
         if self.co.is_some() {
             let depth = self.scope_marks.0.len();
             if depth > 0 && !self.scope_slots.0.contains(&(depth, slot, None)) {

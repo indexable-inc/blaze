@@ -31,7 +31,7 @@
 use blaze_lir::Ty;
 use blaze_lir::coroutine::StateLayout;
 use blaze_own::Alloc;
-use blaze_flow_lower::identity::{Identity, Role};
+use blaze_typeck::borrow_air::identity::{Identity, Role};
 use blaze_typeck::{BodyView, CaptureKind, Checked, EnvField, Expr, ExprId, ItemKey, List, Mutbl, PNode, PTy, PTys, PortableTys};
 
 use crate::{BuildError, FnTrait};

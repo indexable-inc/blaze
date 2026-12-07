@@ -14,7 +14,7 @@
 //!
 //! An async block with no suspension stores only its captures. A direct forwarding
 //! await can also prove its complete state from the checked operand. For other
-//! suspensions flow's saved-local analysis decides what is live (blaze-flow-lower
+//! suspensions flow's saved-local analysis decides what is live (borrow lowering
 //! `interior_parts`). Until then the type check uses a provisional superset:
 //! - the type of every expression and every pattern in the body, nested closures and blocks
 //!   included, which covers every local, every temporary, and every value moved in;

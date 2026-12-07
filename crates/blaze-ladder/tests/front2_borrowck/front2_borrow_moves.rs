@@ -3,7 +3,7 @@
 //!
 //! 1. A closure is `Copy` when it captures nothing by mutable reference and every value it
 //!    captures by value is `Copy` (the Reference, "Closure types", "Other traits").
-//!    blaze-flow-lower `is_copy` answered `false` for every closure, so a closure passed by
+//!    blaze-borrow `is_copy` answered `false` for every closure, so a closure passed by
 //!    value twice was a use after move (tempo zones/prover connection.rs:123..151, twelve
 //!    places; alloy rpc/reth_compat.rs:230, :231, :243; zones/checker runtime.rs:416, :435,
 //!    :491, :525).

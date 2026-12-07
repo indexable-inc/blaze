@@ -1,40 +1,45 @@
-//! The emit seam implemented for blaze-flow's builder (the flow the polonius-shaped solver
-//! runs on): `subset(a, b)` is `FlowBuilder::subset(a, b)` (`subset_base` at the Mid of the
-//! statement pushed last, so the caller pushes the call first); `'a: 'static` is a subset into
-//! the body's `'static` origin, which flow-lower makes a placeholder with known edges into
-//! every placeholder (blaze-flow has no static origin of its own); a fresh origin is
-//! `FlowBuilder::origin`.
+//! Emit constraints into BorrowAir at the latest statement or at a specific statement.
+//! An outlives-static constraint is a subset into the body's `'static` origin.
 #![blaze::sans_io]
 
 use core::alloc::Allocator;
 
-use blaze_flow::{FlowBuilder, Origin};
+use blaze_air::borrow::{BorrowAirBuilder, Origin, Stmt};
 
 use crate::relate::{Constraints, Kind};
 
-/// [`Constraints`] into a [`FlowBuilder`].
-pub struct FlowConstraints<'b, A: Allocator + Copy> {
-    b: &'b mut FlowBuilder<A>,
+/// [`Constraints`] into a [`BorrowAirBuilder`].
+pub struct AirConstraints<'b, A: Allocator + Copy> {
+    builder: &'b mut BorrowAirBuilder<A>,
+    stmt: Option<Stmt>,
     static_: Origin,
 }
 
-impl<'b, A: Allocator + Copy> FlowConstraints<'b, A> {
-    /// Emit into `b`; `static_` the body's `'static` origin.
-    pub fn new(b: &'b mut FlowBuilder<A>, static_: Origin) -> FlowConstraints<'b, A> {
-        FlowConstraints { b, static_ }
+impl<'b, A: Allocator + Copy> AirConstraints<'b, A> {
+    /// Emit at the last pushed statement.
+    pub fn new(builder: &'b mut BorrowAirBuilder<A>, static_: Origin) -> Self {
+        Self { builder, stmt: None, static_ }
+    }
+
+    /// Emit at the given statement.
+    pub fn at(builder: &'b mut BorrowAirBuilder<A>, stmt: Stmt, static_: Origin) -> Self {
+        Self { builder, stmt: Some(stmt), static_ }
     }
 }
 
-impl<A: Allocator + Copy> Constraints for FlowConstraints<'_, A> {
+impl<A: Allocator + Copy> Constraints for AirConstraints<'_, A> {
     fn subset(&mut self, a: Origin, b: Origin) {
-        self.b.subset(a, b);
+        match self.stmt {
+            Some(stmt) => self.builder.subset_at(stmt, a, b),
+            None => self.builder.subset(a, b),
+        }
     }
 
     fn outlives_static(&mut self, a: Origin) {
-        self.b.subset(a, self.static_);
+        self.subset(a, self.static_);
     }
 
     fn fresh(&mut self, kind: Kind) -> Origin {
-        self.b.origin(kind == Kind::Placeholder)
+        self.builder.origin(kind == Kind::Placeholder)
     }
 }

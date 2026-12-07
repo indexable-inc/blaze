@@ -20,7 +20,7 @@
 //! counts ONE per such ADT today; `Grain::PerParam` is the end state and one constant away),
 //! one per trait object (its bound), one per opaque or associated type ([`Region::Hidden`]).
 //! A fn pointer has none HERE (the head record's lifetime part). The borrow lowering's count
-//! (crates/blaze-flow-lower/src/sig.rs, lib.rs `npos`) gives a fn pointer its inputs' and
+//! (blaze-borrow `lower` `npos`) gives a fn pointer its inputs' and
 //! output's positions since lane B15, and reads which its binder binds (`Region::Bound` there);
 //! this record does not say a fn pointer's lifetimes, so the two counts differ exactly at fn
 //! pointers holding a reference, an ADT with lifetimes, an opaque or a trait object.

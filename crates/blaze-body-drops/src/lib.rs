@@ -18,15 +18,13 @@
 #![register_tool(blaze)]
 #![deny(blaze::std_use)]
 
-// The tests' own collections and `format!` are Rust's `alloc`; Rust's `std` stays for the test
-// harness.
+// The elaboration tests use Rust's allocations and `format!`.
 #[cfg(test)]
 extern crate alloc;
-#[cfg(test)]
-extern crate std;
 
 pub mod elaborate;
 pub mod facts;
+pub mod project;
 
 #[cfg(test)]
 mod tests;
@@ -37,6 +35,7 @@ pub use facts::{
     InitsDropFacts, MoveInitState, NeedsDrop, Part, PartState, StructuralArm, StructuralDropNode,
     StructuralDropTree, StructuralField, StructuralProj, VariantDrop,
 };
+pub use project::{ProjectError, Projected, project, project_with_out_params};
 
 fn no_drop_with(_: blaze_body::Stmt) -> DropWithPlan {
     DropWithPlan::Normal

@@ -1,5 +1,5 @@
 //! The linearity check's driver (linear.md, errors-must-be-handled.md phase 2): what the check
-//! in blaze-flow-lower linear.rs asks, answered from the head records, and its findings filed
+//! in blaze-borrow linear.rs asks, answered from the head records, and its findings filed
 //! into the body's borrow verdict as `linear` and `must_handle` findings, so a finding refuses
 //! the item exactly as a borrow error does.
 //!
@@ -38,7 +38,7 @@
 
 use core::fmt::Write as _;
 
-use blaze_flow_lower::linear::{
+use blaze_borrow::lower::linear::{
     Callee, DropWithCandidate, HOLDS_LINEAR, HOLDS_MUST_HANDLE, Holds, LinearAdt, LinearFacts,
     LinearFinding, LinearKind, LinearOutcome, Mark, NotChecked, check_linear,
 };

@@ -29,7 +29,6 @@ blaze-deflate	1
 blaze-effects	1
 blaze-emit	3
 blaze-env	3
-blaze-flow-lower	5
 blaze-fmt	37
 blaze-formal	4
 blaze-git	16

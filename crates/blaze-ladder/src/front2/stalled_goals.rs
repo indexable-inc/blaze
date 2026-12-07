@@ -9,14 +9,14 @@
 //! is not `Send` (`r` is held across the `.await`: the library's alloc/src/rc.rs `impl<T:
 //! ?Sized, A: Allocator> !Send for Rc<T, A>`), and with `drop(r)` before the `.await` it is.
 //!
-//! What a value held across an `.await` is, is the flow's answer (blaze-flow-lower `interior`),
+//! What a value held across an `.await` is, is the flow's answer (blaze-borrow `interior`),
 //! and the flow is lowered from the check's own record. So `blaze check`'s path for one body
 //! ([`super::project::ProjectWorld::check_borrows`]) is:
 //!
 //! 1. the type check by `blaze_typeck::check_deferring` ([`Stalls::Decide`]): a goal that fails
 //!    only on the check's superset interior is a `Checked::stalled` row, not the typed gap;
 //! 2. the move and borrow check (front2 borrows.rs `borrows_of`), which, when a goal stalled,
-//!    first lowers each async block's WITNESS ([`AsyncInteriors::witness_all`], blaze-flow-lower
+//!    first lowers each async block's WITNESS ([`AsyncInteriors::witness_all`], blaze-borrow
 //!    `lower_async_witness`: no region related, so no region refusal) for its exact interior,
 //!    then lowers each body for the borrow check (`lower_async`). Two lowerings of a block, only
 //!    when a goal stalled: the witness must exist where the borrow lowering refuses a region
@@ -45,11 +45,11 @@
 use std::alloc::Global;
 use std::vec::Vec;
 
-use blaze_flow_lower::identity::{Identity, Role};
-use blaze_flow_lower::{AsyncWitness, lower_async_witness};
+use blaze_borrow::lower::{AsyncWitness, lower_async_witness};
 use blaze_own::{AString, AVec, Alloc};
 use blaze_own::cap::Vec as CapVec;
 use blaze_typeck as tc;
+use blaze_typeck::borrow_air::identity::{Identity, Role};
 
 use super::body::Body;
 use super::borrows_nested::NestedFacts;
@@ -123,7 +123,7 @@ impl<'a> AsyncInteriors<'a> {
     }
 
     /// Each async block's exact interior, when a goal stalled, from its WITNESS
-    /// (blaze-flow-lower `lower_async_witness`, one_call.rs `Erased`: the borrow lowering's
+    /// (blaze-borrow `lower_async_witness`, one_call.rs `Erased`: the borrow lowering's
     /// statements, loans and saved bits, relating no region). Made before and apart from the
     /// borrow check's lowering, so a region refusal there (or a borrow check stopped before the
     /// block) no longer leaves a stalled goal the gap (typeck.md "Witness records", W1; tempo's
@@ -185,7 +185,7 @@ impl<'a> AsyncInteriors<'a> {
 /// The captured PLACES (the Reference, "Async blocks": captures as closures do; RFC 2229), each
 /// typed by how its field holds it (`T`, `&T`, `&mut T`), then the saved locals, each retaining
 /// its identity for the finding, interned as the sorted, deduplicated tuple the solver takes.
-/// The places are read under `Places` whatever `ActiveEnv` is, as blaze-flow-lower coroutine.rs
+/// The places are read under `Places` whatever `ActiveEnv` is, as blaze-borrow coroutine.rs
 /// `parts_with` reads them: the witness's capture ARGUMENTS are its layout's (whole bindings
 /// before the stage-2 switch) and are not taken; a saved local is a block local under either
 /// layout. An owner the place analysis did not decide gives its whole-binding rows.
@@ -666,7 +666,7 @@ fn main() {}
 "#;
     const PLANTED_WITNESS_REFUSAL: &str = "planted: the async block's witness lowering refused";
 
-    /// WHEN an async block's interior is exact: its witness was lowered (blaze-flow-lower
+    /// WHEN an async block's interior is exact: its witness was lowered (blaze-borrow
     /// `lower_async_witness`) and kept ([`AsyncInteriors::keep`]), or the check's own record is
     /// already complete (`CoroutineWitness::Complete`); another fn's future is exact only by
     /// its record when that record is not `InteriorIs::Superset`. A `Send` goal that stalled on

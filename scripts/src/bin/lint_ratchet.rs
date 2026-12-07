@@ -86,14 +86,13 @@ const RECURSION_NEW_LAYER: [&str; 15] = [
     "blaze-text",
 ];
 
-const COMPILER: [&str; 15] = [
+const COMPILER: &[&str] = &[
     "blaze-lower",
     "blaze-scope",
     "blaze-expand",
     "blaze-typeck",
     "blaze-solve",
     "blaze-borrow",
-    "blaze-flow-lower",
     "blaze-build",
     "blaze-ladder",
     "blaze-emit",

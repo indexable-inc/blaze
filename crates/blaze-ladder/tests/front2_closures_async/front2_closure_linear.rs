@@ -1,5 +1,5 @@
 //! Closures in a body that names a `#[blaze::linear]` or `#[blaze::must_handle]` type
-//! (linear.md rule 8). The linearity check (borrow_linear.rs `check_body`, blaze-flow-lower
+//! (linear.md rule 8). The linearity check (borrow_linear.rs `check_body`, blaze-borrow
 //! linear.rs `check_linear`) lowers the owner's flow again, then each closure naming a marked
 //! value as its own flow (closure.rs `lower_closure_linear`), its parameters and owned captures
 //! live on entry; the re-lowering is made with `NestedFacts` (as coroutine_recipes.rs and

@@ -2620,7 +2620,7 @@ fn the_oracle_catches_sparse_moves_intersect() {
 }
 
 /// Issue #2899 regression test: a 20,000-branch generated function (`if x == i { return i; }`,
-/// both in `blaze-flow-lower`'s exact 5-block-per-branch shape with cross-block condition copies
+/// both in borrow lowering's exact 5-block-per-branch shape with cross-block condition copies
 /// AND a 3-block-per-branch no-`StorageDead` shape) must complete `inits()`, `check_moves()`, and
 /// `check()` quickly and stay far below 32 MiB of frame scratch (down from `> 1 GiB` dense).
 #[test]
@@ -2628,7 +2628,7 @@ fn twenty_thousand_branch_flow_stays_under_32_mib() {
     const N_BRANCHES: usize = 20_000;
     const LIMIT_BYTES: usize = 32 * 1024 * 1024;
 
-    // Shape A: Exact `blaze-flow-lower` lowering of `pub fn f(x: u32) -> u32 { if x == i { return i; } ...; 0 }`:
+    // Shape A: Exact borrow lowering of `pub fn f(x: u32) -> u32 { if x == i { return i; } ...; 0 }`:
     // - 5 blocks per branch (`cond`, `te`, `fe`, `then_ret`, `next`) -> 100,001 blocks total.
     // - 3 locals per branch: 2 block-local inner temps (`lhs`, `rhs`, killed in `cond` -> Class 0)
     //   + 1 cross-block condition copy `c_i` (written in `cond`, `StorageDead(c_i)` in `te` and `fe` -> Class 2,

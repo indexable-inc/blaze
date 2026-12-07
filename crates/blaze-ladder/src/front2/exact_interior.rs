@@ -14,8 +14,8 @@
 //!
 //! ONE HOME (rule 30): which locals a state stores is blaze-flow suspend.rs `saved` (D-A1: maybe
 //! storage-live at a `Suspend` and live by use or maybe borrowed there; a temporary's storage
-//! ends at the end of its enclosing statement, blaze-flow-lower lib.rs `CloseTemps`, so one made
-//! before an `.await` in the `.await`'s own statement is counted). blaze-flow-lower
+//! ends at the end of its enclosing statement, blaze-borrow lower/mod.rs `CloseTemps`, so one made
+//! before an `.await` in the `.await`'s own statement is counted). blaze-borrow
 //! `interior_parts` reads it for the interior, and `state_recipe` reads the same rule over the
 //! same lowering for the layout (run/lay_states.rs). The block is lowered as its WITNESS
 //! (`lower_async_witness` over [`NestedFacts`], the facts gathered by borrows.rs `gather_facts`,
@@ -34,7 +34,7 @@
 //! unsizing site takes as the interior gap (blaze-typeck rules/coerce_interior.rs). Owed: the
 //! row says which it holds, so a plain auto goal resting on a superset `No` is the gap too.
 
-use blaze_flow_lower::{InteriorPart, Refusal, lower_async_witness};
+use blaze_borrow::lower::{InteriorPart, Refusal, lower_async_witness};
 use blaze_own::{AVec, Alloc, cap::Vec};
 use blaze_typeck as tc;
 

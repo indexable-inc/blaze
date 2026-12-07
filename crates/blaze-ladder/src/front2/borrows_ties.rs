@@ -1,5 +1,5 @@
-//! Each fn's trait bounds with lifetime arguments, as blaze-flow-lower's `Facts::ties` asks
-//! them (piece RB8, blaze-flow-lower trait_ties.rs): a callee's tie its trait lifetimes to the
+//! Each fn's trait bounds with lifetime arguments, as `Facts::ties` asks
+//! them (piece RB8): a callee's tie its trait lifetimes to the
 //! caller's regions at a call, the body's own say which of its regions answer them.
 //!
 //! D148 ("Lifetimes are produced once and carried beside the types"): read from what the head
@@ -9,8 +9,7 @@
 //! - each bound's lifetime arguments: its clause's column (`RegionFacts::clauses`, the view
 //!   whose `nth` is the clause's place), whose OWN slots are the trait reference's lifetime
 //!   arguments in the trait's order, in the fn's one numbering (the same its signature's
-//!   column writes). A `for<..>` the clause binds is `Region::Late` there (trait_ties.rs ties
-//!   no such pair);
+//!   column writes). A `for<..>` the clause binds is `Region::Late` there and creates no tie;
 //! - each trait's lifetime count: `RegionFacts::lifetime_params` of the trait. A trait with
 //!   none has no row. A column whose own slots are another count, two clauses for one
 //!   `(param, trait)`, a clause with no column, or a head or trait whose regions are not read:
@@ -28,11 +27,11 @@
 //! (`FactKind::BorrowHead`, detail [`DETAIL`], keyed by the fn), and each trait's lifetime
 //! count one more (detail [`TRAIT_DETAIL`], keyed by the trait).
 
-use blaze_flow_lower::{Tie, Ties};
 use blaze_own::Alloc;
 use blaze_own::cap::Vec;
 use blaze_typeck as tc;
 use blaze_typeck::StableHasher;
+use blaze_typeck::borrow_air::{Tie, Ties};
 use blaze_typeck::region_facts::{RegionFacts, UnreadWhy};
 use blaze_typeck::regions::Region;
 

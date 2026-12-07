@@ -218,11 +218,11 @@ fn form_name(r: &BorrowRefused, a: Alloc<'static>) -> AString<'static> {
     let word = |debug: AString<'static>| format_in!(a, "{}", first_word(debug.as_str()));
     match r {
         BorrowRefused::Lower(x) => match x.form {
-            blaze_flow_lower::Form::OneRule { why, .. } => match why {
-                blaze_flow_lower::OneRuleWhy::Unselected { why: u, .. } => format_in!(a, "OneRule Unselected/{u:?}"),
-                blaze_flow_lower::OneRuleWhy::Count { why: c, at, .. } => format_in!(a, "OneRule Count/{at:?}/{c:?}"),
-                blaze_flow_lower::OneRuleWhy::Malformed { why: m, .. } => format_in!(a, "OneRule Malformed/{m:?}"),
-                blaze_flow_lower::OneRuleWhy::Shape { why: s, .. } => format_in!(a, "OneRule Shape/{}", first_word(format_in!(a, "{s:?}").as_str())),
+            blaze_borrow::lower::Form::OneRule { why, .. } => match why {
+                blaze_borrow::lower::OneRuleWhy::Unselected { why: u, .. } => format_in!(a, "OneRule Unselected/{u:?}"),
+                blaze_borrow::lower::OneRuleWhy::Count { why: c, at, .. } => format_in!(a, "OneRule Count/{at:?}/{c:?}"),
+                blaze_borrow::lower::OneRuleWhy::Malformed { why: m, .. } => format_in!(a, "OneRule Malformed/{m:?}"),
+                blaze_borrow::lower::OneRuleWhy::Shape { why: s, .. } => format_in!(a, "OneRule Shape/{}", first_word(format_in!(a, "{s:?}").as_str())),
                 other => format_in!(a, "OneRule {}", word(format_in!(a, "{other:?}"))),
             },
             _ => word(format_in!(a, "{:?}", x.form)),

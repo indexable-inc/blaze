@@ -209,7 +209,6 @@ blaze-impls.opt-level = 2
 blaze-body.opt-level = 2
 blaze-body-lower.opt-level = 2
 blaze-flow.opt-level = 2
-blaze-flow-lower.opt-level = 2
 blaze-borrow.opt-level = 2
 blaze-consteval.opt-level = 2
 blaze-build.opt-level = 2
@@ -221,7 +220,7 @@ blaze-bzip2.opt-level = 2
 blaze-deflate.opt-level = 2
 blaze-zstd.opt-level = 2
 # Generic front-end and engine crates (`blaze-ladder` monomorphizes `blaze-typeck`/`blaze-solve`/
-# `blaze-flow-lower`/`blaze-build`; `blaze-cli` monomorphizes `blaze-scope::resolve_crate_verified`
+# `blaze-borrow`/`blaze-build`; `blaze-cli` monomorphizes `blaze-scope::resolve_crate_verified`
 # over `JobTexts`/`FilePar`): without opt-level = 2 here, those generic instantiations compile at
 # opt-level = 0, causing 40s+ `crate scope` tasks, 120s-600s front2 tests, and 20 KiB/frame stack
 # overflows on Linux ARM64 debug runs.
@@ -366,7 +365,6 @@ blaze-body = { path = "crates/blaze-body" }
 blaze-body-build = { path = "crates/blaze-body-build" }
 blaze-body-drops = { path = "crates/blaze-body-drops" }
 blaze-body-eval = { path = "crates/blaze-body-eval" }
-blaze-body-flow = { path = "crates/blaze-body-flow" }
 blaze-body-lower = { path = "crates/blaze-body-lower" }
 blaze-borrow = { path = "crates/blaze-borrow" }
 blaze-build = { path = "crates/blaze-build" }
@@ -418,7 +416,6 @@ blaze-fetch = { path = "crates/blaze-fetch" }
 blaze-file-items = { path = "crates/blaze-file-items" }
 blaze-fixed = { path = "crates/blaze-fixed" }
 blaze-flow = { path = "crates/blaze-flow" }
-blaze-flow-lower = { path = "crates/blaze-flow-lower" }
 blaze-formal = { path = "crates/blaze-formal" }
 blaze-format = { path = "crates/blaze-format" }
 blaze-format-core = { path = "crates/blaze-format-core" }

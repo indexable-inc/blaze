@@ -757,7 +757,7 @@ impl<'n, S: PositionSource<'n>> FrontEnd for LazyProgram<'n, S> {
 
     /// The recipe made with the owner's check (fill.rs `check_one_key`), as
     /// `Front2Program::coroutine_recipe`. `None`: the owner was not checked, or has no such block.
-    fn coroutine_recipe(&self, owner: ItemKey, ordinal: u32) -> Option<Result<&blaze_flow_lower::state_recipe::StateRecipe<Global>, blaze_flow_lower::Refusal>> {
+    fn coroutine_recipe(&self, owner: ItemKey, ordinal: u32) -> Option<Result<&blaze_borrow::lower::state_recipe::StateRecipe<Global>, blaze_borrow::lower::Refusal>> {
         crate::front2::coroutine_recipes::find(&self.recipes, owner, ordinal)
     }
 

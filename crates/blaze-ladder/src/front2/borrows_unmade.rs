@@ -9,7 +9,7 @@
 //! body the lowering refuses for an unknown ADT is refused as [`AdtUnmade`] of that ADT.
 //!
 //! Where the facts come from (the question the piece asked): there is NO second ADT table. The
-//! lowering's `Facts::adt` (blaze-flow-lower lib.rs `adt_facts`, `self.facts.adt(k)`) reads
+//! lowering's `Facts::adt` (blaze-borrow lower/mod.rs `adt_facts`, `self.facts.adt(k)`) reads
 //! [`super::borrows::BorrowFacts`], which `gather_facts` fills from `r.store.adts`, the SAME
 //! store over the SAME `Records` the body's type check read: the owner's readers, whose crates
 //! are the check scope's (blaze-world check_scope.rs, taken by blaze-cli body_types.rs

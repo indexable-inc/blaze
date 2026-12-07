@@ -2,7 +2,7 @@
 //! (`docs/plan/design/drop-with.md`, section 1).
 //!
 //! One home (Rule 30) shared by:
-//! - the linearity check (`front2/borrow_linear.rs` + `blaze_flow_lower::linear`), and
+//! - the linearity check (`front2/borrow_linear.rs` + `blaze_borrow::lower::linear`), and
 //! - drop elaboration (`front2/tables/task.rs` `FlowDropFacts`, `run/make_one.rs`, `run.rs`).
 //!
 //! Zero stored allocators; every pattern struct is `Copy` and all transient buffers live in the
@@ -1520,7 +1520,7 @@ pub fn compute_body_drop_with_plans<'a, P: crate::seam::FrontEnd, A: core::alloc
     fn_index: usize,
     body: bd::Verified<'_>,
     tys: tc::PTys<'_>,
-    proj: &blaze_body_flow::Projected<A>,
+    proj: &blaze_body_drops::Projected<A>,
     body_params: &[tc::PatId],
     local_region_owners: &[(tc::PatId, tc::PatId)],
     alloc: Alloc<'a>,
@@ -1544,7 +1544,7 @@ fn compute_body_drop_with_plans_inner<'a, P: crate::seam::FrontEnd, A: core::all
     fn_index: usize,
     body: bd::Verified<'_>,
     tys: tc::PTys<'_>,
-    proj: &blaze_body_flow::Projected<A>,
+    proj: &blaze_body_drops::Projected<A>,
     body_params: &[tc::PatId],
     local_region_owners: &[(tc::PatId, tc::PatId)],
     is_closure: bool,
@@ -1561,7 +1561,7 @@ fn compute_plans<'a, P: crate::seam::FrontEnd, A: core::alloc::Allocator + Copy>
     fn_index: usize,
     body: bd::Verified<'_>,
     tys: tc::PTys<'_>,
-    proj: &blaze_body_flow::Projected<A>,
+    proj: &blaze_body_drops::Projected<A>,
     body_params: &[tc::PatId],
     local_region_owners: &[(tc::PatId, tc::PatId)],
     is_closure: bool,
@@ -1589,7 +1589,7 @@ using alloc: Alloc<'a>
     }
 
     // For non-closure function bodies, read `#[blaze::consumes]` on the function or individual
-    // parameters (matching `blaze-flow-lower/src/linear.rs`: consumed by-value parameters are not
+    // parameters (matching `blaze-borrow/src/lower/linear.rs`: consumed by-value parameters are not
     // linear inside the body and must not auto-elaborate into `DropWith::drop_with`).
     let (owner_consumes, consumes_params) = if is_closure {
         (false, 0u64)
@@ -3662,7 +3662,7 @@ enum PreDropState {
 }
 
 /// Full [`blaze_body_drops::DropFacts`] adapter for [`build_drop_with_body_if_needed`] over
-/// `blaze_body_flow::Projected` + `blaze_flow::moves::inits` + [`BodyDropWithPlans`].
+/// `blaze_body_drops::Projected` + `blaze_flow::moves::inits` + [`BodyDropWithPlans`].
 struct DropWithBodyFacts<'a, F> {
     body: bd::Verified<'a>,
     tys: tc::PTys<'a>,
@@ -3943,7 +3943,7 @@ using alloc: Alloc<'a>
 
 /// If `view` / `done` (a normal fn body when `closure_ordinal` is `None`, or a closure body when
 /// `Some(ordinal)`) has any automatic `DropWith<C>` elaboration plans, lowers and elaborates it
-/// through `blaze-body-lower` -> `blaze-body-flow` -> `blaze-body-drops` -> `blaze-body-build`
+/// through `blaze-body-lower` -> `blaze-body-drops` -> `blaze-body-build`
 /// and returns `Ok(Some(built))`.
 ///
 /// Returns `Ok(None)` immediately if the body has no `DropWith<C>` drops (so the caller proceeds
@@ -3988,8 +3988,8 @@ pub fn build_drop_with_body_if_needed<P: crate::seam::FrontEnd, A: core::alloc::
 
     let verified = bd::verify(&raw)
         .map_err(|_| blaze_build::BuildError::Malformed { what: "blaze-body verify refused DropWith body" })?;
-    let proj = blaze_body_flow::project(verified, scratch)
-        .map_err(|_| blaze_build::BuildError::Malformed { what: "blaze-body-flow project refused DropWith body" })?;
+    let proj = blaze_body_drops::project(verified, scratch)
+        .map_err(|_| blaze_build::BuildError::Malformed { what: "blaze-body-drops project refused DropWith body" })?;
     let tys = done.types.view();
     let dw_plans = compute_body_drop_with_plans_inner(
         program,

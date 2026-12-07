@@ -1,6 +1,6 @@
 //! A struct whose drop observes none of its lifetimes keeps no borrow live to its drop at its
 //! scope's end, however many ADTs its fields reach (front2 borrow_fields.rs `drop_facts_of`,
-//! read by blaze-flow-lower's drop positions as `Facts::drop_lifetimes`).
+//! read by blaze-borrow's drop positions as `Facts::drop_lifetimes`).
 //!
 //! The rule: the Reference, "Destructors" (a struct with no `Drop` impl is dropped by dropping
 //! each field) and NLL's liveness (RFC 2094, "Liveness" and "Drop-live"): a variable that is

@@ -66,11 +66,11 @@ impl Solving {
 
     /// The borrow check's answer: bivariant is answered invariant (the lowering has no `Bi`;
     /// invariance relates both ways, which bivariance allows).
-    pub const fn answer(self) -> blaze_flow_lower::Variance {
+    pub const fn answer(self) -> blaze_typeck::borrow_air::Variance {
         match self {
-            Solving::Co => blaze_flow_lower::Variance::Co,
-            Solving::Contra => blaze_flow_lower::Variance::Contra,
-            Solving::Bi | Solving::In => blaze_flow_lower::Variance::In,
+            Solving::Co => blaze_typeck::borrow_air::Variance::Co,
+            Solving::Contra => blaze_typeck::borrow_air::Variance::Contra,
+            Solving::Bi | Solving::In => blaze_typeck::borrow_air::Variance::In,
         }
     }
 

@@ -862,7 +862,7 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, '_, A> {
                 } else {
                     let (size, align) = self.size_align(repr);
                     let slot = self.b.slot(size, align, SlotKind::Named);
-                    self.name_slot(slot, blaze_flow_lower::identity::Identity::Binding(p));
+                    self.name_slot(slot, blaze_typeck::borrow_air::identity::Identity::Binding(p));
                     Home::Slot(slot)
                 };
                 self.pat_state.slots_mut()[p.ix()] = Some((home, repr));

@@ -1822,7 +1822,7 @@ impl Out<'_, '_, '_, '_> {
         self.byte(u8::from(marks.fundamental) | (u8::from(marks.incoherent) << 1));
     }
     fn field_regions(&mut self, row: &AdtRow) -> Result<(), E> {
-        use blaze_flow_lower::FieldRegion;
+        use blaze_typeck::borrow_air::FieldRegion;
 
         let regions = &row.field_regions;
         if regions.at.len() != row.fields.len() {
@@ -3141,8 +3141,8 @@ impl<'r> In<'r, '_, '_, '_> {
         }
         Ok(CoherenceMarks { fundamental: byte & 1 != 0, incoherent: byte & 2 != 0 })
     }
-    fn field_region(&mut self, lifetimes: u32, generics: u32) -> Result<blaze_flow_lower::FieldRegion, E> {
-        use blaze_flow_lower::FieldRegion;
+    fn field_region(&mut self, lifetimes: u32, generics: u32) -> Result<blaze_typeck::borrow_air::FieldRegion, E> {
+        use blaze_typeck::borrow_air::FieldRegion;
 
         Ok(match self.u8("a field region's kind")? {
             0 => FieldRegion::Static,

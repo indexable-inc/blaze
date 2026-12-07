@@ -191,7 +191,9 @@ dependencies = [
 name = "blaze-body-drops"
 version = "0.0.0"
 dependencies = [
+ "blaze-air",
  "blaze-body",
+ "blaze-flow",
  "blaze-own",
 ]
 
@@ -208,30 +210,10 @@ dependencies = [
 ]
 
 [[package]]
-name = "blaze-body-flow"
-version = "0.0.0"
-dependencies = [
- "blaze-algebra",
- "blaze-body",
- "blaze-body-build",
- "blaze-body-lower",
- "blaze-build",
- "blaze-emit",
- "blaze-flow",
- "blaze-flow-lower",
- "blaze-lir",
- "blaze-math",
- "blaze-own",
- "blaze-sim",
- "blaze-typeck",
-]
-
-[[package]]
 name = "blaze-body-lower"
 version = "0.0.0"
 dependencies = [
  "blaze-body",
- "blaze-flow-lower",
  "blaze-own",
  "blaze-typeck",
 ]
@@ -240,6 +222,7 @@ dependencies = [
 name = "blaze-borrow"
 version = "0.0.0"
 dependencies = [
+ "blaze-air",
  "blaze-flow",
  "blaze-own",
  "blaze-query",
@@ -251,9 +234,9 @@ name = "blaze-build"
 version = "0.0.0"
 dependencies = [
  "blaze-body",
+ "blaze-borrow",
  "blaze-code",
  "blaze-emit",
- "blaze-flow-lower",
  "blaze-format-core",
  "blaze-ids",
  "blaze-launch-rt",
@@ -960,19 +943,9 @@ version = "0.0.0"
 name = "blaze-flow"
 version = "0.0.0"
 dependencies = [
+ "blaze-air",
  "blaze-own",
  "blaze-sim",
-]
-
-[[package]]
-name = "blaze-flow-lower"
-version = "0.0.0"
-dependencies = [
- "blaze-borrow",
- "blaze-flow",
- "blaze-own",
- "blaze-query",
- "blaze-typeck",
 ]
 
 [[package]]
@@ -1246,8 +1219,8 @@ dependencies = [
  "blaze-body-build",
  "blaze-body-drops",
  "blaze-body-eval",
- "blaze-body-flow",
  "blaze-body-lower",
+ "blaze-borrow",
  "blaze-build",
  "blaze-build-script",
  "blaze-cas",
@@ -1263,7 +1236,6 @@ dependencies = [
  "blaze-fetch",
  "blaze-file-items",
  "blaze-flow",
- "blaze-flow-lower",
  "blaze-hash",
  "blaze-hex",
  "blaze-id",
@@ -2168,6 +2140,7 @@ dependencies = [
 name = "blaze-typeck"
 version = "0.0.0"
 dependencies = [
+ "blaze-air",
  "blaze-code-db",
  "blaze-formal",
  "blaze-format-core",

@@ -11,7 +11,6 @@ blaze-body	0	0	51
 blaze-body-build	0	0	51
 blaze-body-drops	0	0	51
 blaze-body-eval	0	0	51
-blaze-body-flow	0	0	51
 blaze-body-lower	0	0	51
 blaze-borrow	0	0	51
 blaze-build	0	0	51
@@ -21,7 +20,6 @@ blaze-code-db	0	0	51
 blaze-consteval	0	0	51
 blaze-deflate	0	1	0
 blaze-effects	0	0	51
-blaze-flow-lower	0	0	51
 blaze-hash	0	1	0
 blaze-http	3	0	38
 blaze-ladder	0	0	51

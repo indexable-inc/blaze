@@ -2139,7 +2139,7 @@ fn drop_with_structural_array_loop_512_lifo_with_unwind_cleanup() {
     assert!(saw_resume, "expected cleanup loop to terminate at Resume");
 }
 
-/// Cleanup-block drops are omitted from `blaze-body-flow::Projected::drop_kinds`, so `InitsDropFacts`
+/// Cleanup-block drops are omitted from `Projected::drop_kinds`, so `InitsDropFacts`
 /// conservatively reports `DropState::Maybe` for them. Exact CFG may-init analysis must prove a
 /// cleanup `Drop(lin)` is uninitialized when `lin` was either never written yet (constructor unwound
 /// before writing `dest`) or already moved into a consuming call before unwinding — avoiding spurious

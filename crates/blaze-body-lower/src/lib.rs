@@ -2,7 +2,7 @@
 //! (`BodyView` and its `Checked` record) to a [`blaze_body::Body`].
 //!
 //! - Generic: every type is the checker's [`PTy`], never substituted.
-//! - Complete: where blaze-flow-lower abstracts a value away, the body holds the row
+//! - Complete: where borrow analysis abstracts a value away, the body holds the row
 //!   blaze-build's walk writes (a constant, an operand, a callee, an aggregate, a cast).
 //! - Unwind from the start: every call, drop and assert names its unwind edge, and the unwind
 //!   path is cleanup blocks of plain `Drop` rows ending in `resume` ([`scope`]).
@@ -44,18 +44,17 @@ use core::alloc::Allocator;
 use core::cell::Cell;
 
 use blaze_body::{Block, BlockKind, Body, BodyBuilder, BuildError, FmtTemplateRow, Local, LocalDecl, LocalKind, Loan, NONE, Place, Proj, Span, StmtKind};
-use blaze_flow_lower::{
-    AdtCopyArgs, ClosureCopy, ClosureDrop, CopyWalk, CopyWalkError, DropWalk, DropWalkError, Facts,
+use blaze_own::{Alloc, Erased, Vec};
+use blaze_typeck::borrow_air::{
+    AdtCopyArgs, AdtFacts, ClosureCopy, ClosureDrop, CopyWalk, CopyWalkError, DropWalk, DropWalkError, Facts,
     pty_is_copy, pty_needs_drop,
 };
-use blaze_own::{Alloc, Erased, Vec};
-
-use guarded::Scratch;
 use blaze_typeck::env_fields::EnvField;
 use blaze_typeck::{
     AdjustKind, BodyView, Checked, Def, Expr, ExprId, IntTy, ItemKey, List, Mutbl, PNode, PTy, PTys, Pat, PatId, Range,
     UintTy,
 };
+use guarded::Scratch;
 
 pub use bundle::{BundleKeys, DefaultKeys, UnifiedBundle, lower_bundle};
 pub use closure::lower_closure;
@@ -191,9 +190,9 @@ pub struct Discr {
     pub bits: u128,
 }
 
-/// The facts the checked record does not hold and the full body needs, beside blaze-flow-lower's
-/// [`Facts`]: literal values (as blaze-build's `Adts` gives them), discriminants and the target's
-/// pointer width. `None` is "not known": the construct is refused by name, never guessed.
+/// Extends borrow analysis [`Facts`] with facts the full body needs that the checked record
+/// does not hold: literal values (as blaze-build's `Adts` gives them), discriminants and the
+/// target's pointer width. `None` means the construct is refused by name.
 pub trait BodyFacts: Facts {
     /// The value of integer literal `e`, its bits masked to its type's width.
     fn int_lit(&self, _e: ExprId) -> Option<u128> {
@@ -753,7 +752,7 @@ impl<'a, 'b, 'v, 'c, F: BodyFacts, A: Allocator + Copy> Lower<'a, 'b, 'v, 'c, F,
         }
     }
 
-    pub(crate) fn adt_facts(&self, k: ItemKey, at: At) -> Result<blaze_flow_lower::AdtFacts, LowerError> {
+    pub(crate) fn adt_facts(&self, k: ItemKey, at: At) -> Result<AdtFacts, LowerError> {
         match self.facts.adt(k) {
             Some(f) => Ok(f),
             None => self.refuse_at(Construct::Malformed, at),

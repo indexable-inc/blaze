@@ -22,8 +22,8 @@ blaze-body.workspace = true
 blaze-lir.workspace = true
 # `Alloc`: the allocator `Checked` is in.
 blaze-own.workspace = true
-# `Identity`: the flow layer's table of identities a coroutine's state is keyed by (ASYNC.md P8).
-blaze-flow-lower.workspace = true
+# `Refusal`: a borrow AIR lowering error when building a coroutine's state recipe.
+blaze-borrow.workspace = true
 # `ContentId` and `Hasher`: an instance's key.
 blaze-ids.workspace = true
 # Shared `SCHEMA_DOMAIN` ("blaze v2 schema 1") for `#[blaze::hot_state]` schema hashes.

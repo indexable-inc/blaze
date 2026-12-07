@@ -164,7 +164,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
     ///
     /// Nothing after the checker asks again: the builder stores the one value `N` times
     /// bitwise (blaze-build walk.rs `repeat`) and the borrow lowering moves it once
-    /// (blaze-flow-lower `Expr::Repeat`), so a `[String::new(); 2]` admitted here frees one
+    /// (borrow lowering `Expr::Repeat`), so a `[String::new(); 2]` admitted here frees one
     /// buffer twice.
     pub(crate) fn check_repeat_exprs(&mut self) -> Result<(), Stop> {
         let body = self.body;
@@ -887,7 +887,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
     /// `fru_field_types`: after the base of `S { a: x, ..base }` unified with `S<args>`, one
     /// row per field the update takes from the base (every field not written), in declaration
     /// order, with its declared type at `args`. The flow lowering moves or copies each
-    /// `base.f` by that type (blaze-flow-lower, `Expr::Struct`), so a place base is moved out
+    /// `base.f` by that type (borrow lowering, `Expr::Struct`), so a place base is moved out
     /// of field by field, as `let x = base.f;` is. The Reference, "Struct expressions",
     /// "Functional update syntax": the base must be a struct type, so a union or an enum
     /// variant is refused by name (rustc's E0436, for which the checker has no code).

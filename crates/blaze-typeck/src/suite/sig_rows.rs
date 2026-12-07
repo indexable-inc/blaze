@@ -1,6 +1,6 @@
 //! The body's OWN signature files its projections as `Checked::selected` rows at the body's
 //! root (machine.rs `sig_rows`), so the borrow check can map `<Wrap<'a> as Tr>::A` through
-//! the selected impl's associated type (blaze-flow-lower `Lower::lay_through_impl`, design B).
+//! the selected impl's associated type (borrow lowering `Lower::lay_through_impl`, design B).
 //! Before, rows were filed only for a callee's signature at a call (`Lower::Args`), and the
 //! body's signature, lowered with `Lower::Body`, gave none.
 //!

@@ -1,7 +1,7 @@
 //! Piece L5 (D148, docs/plan/design/flow.md "Lifetimes are produced once and carried beside
 //! the types"): a closure's signature regions come from the clause that expected it
 //! (`Checked::closures` column 4, `SigFrom`), read from the head record's clause column by the
-//! flow (blaze-flow-lower closure.rs `sig_slots`). A slot the clause's binder binds is a
+//! flow (blaze-borrow closure.rs `sig_slots`). A slot the clause's binder binds is a
 //! universal region of the closure body; every other is the owner's, a position of the closure
 //! value after its captures, whose relations are owner constraints (`Need::Sig`).
 //!
