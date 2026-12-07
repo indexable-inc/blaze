@@ -5,19 +5,19 @@
 //! Collapses multi-stage functional stream pipelines into a single zero-allocation
 //! [`NodeKind::FusedPipeline`] loop whenever fusion strictly reduces memory traffic and fits
 //! target register / TMEM / shared-memory capacity, eliminates intermediate stream nodes,
-//! preserves linear RVSDG state edges and Cypress [`crate::ir::EventArray`] edges, and
+//! preserves linear RVSDG state edges and Cypress [`blaze_air::gpu::EventArray`] edges, and
 //! re-verifies the resulting module.
 
 use core::alloc::Allocator;
 
 use blaze_own::{BrandedAlloc, LinearGuard, UnmanagedVec};
 
-use crate::ir::{
-    EffectMask, EventOp, FusedSink, FusedStage, HlirModule, HlirTy, NodeId, NodeKind,
-    NumericPolicy, RangeU32, RegionId, ScalarTy, Uniformity, ValDef, ValId, u32_to_usize,
-    u64_from_u32, usize_to_u32_sat,
+use crate::numeric::{u32_to_usize, u64_from_u32, usize_to_u32_sat};
+use crate::verify::{GpuAirVerifyError, VerifiedGpuAir, verify_module};
+use blaze_air::gpu::{
+    AirGpuModule, AirGpuTy, EffectMask, EventOp, FusedSink, FusedStage, NodeId, NodeKind,
+    NumericPolicy, RangeU32, RegionId, ScalarTy, Uniformity, ValDef, ValId,
 };
-use crate::verify::{HlirVerifyError, VerifiedHlir, verify_module};
 
 #[inline]
 const fn u64_from_u8(v: u8) -> u64 {
@@ -567,8 +567,8 @@ pub struct FusionStats {
 /// Typed error returned by [`fuse_module`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FuseError {
-    /// Post-fusion module failed RVSDG verification.
-    Verify(HlirVerifyError),
+    /// Input proof mismatch or post-fusion RVSDG verification failure.
+    Verify(GpuAirVerifyError),
 }
 
 impl FuseError {
@@ -608,13 +608,13 @@ struct FusibleChain {
 }
 
 /// Performs tree-level combinator fusion across every region of `module` using the default
-/// [`TargetMemHierarchy::apple_m4`] cost model, returning a freshly verified fused [`HlirModule`]
-/// alongside its [`VerifiedHlir`] proof token and [`FusionStats`].
+/// [`TargetMemHierarchy::apple_m4`] cost model, returning a freshly verified fused [`AirGpuModule`]
+/// alongside its [`VerifiedGpuAir`] proof token and [`FusionStats`].
 pub fn fuse_module<'id, A: Allocator>(
-    module: &HlirModule<'id>,
-    verified: &VerifiedHlir,
+    module: &AirGpuModule<'id>,
+    verified: &VerifiedGpuAir,
     alloc: &BrandedAlloc<'id, A>,
-) -> Result<(HlirModule<'id>, VerifiedHlir, FusionStats), FuseError> {
+) -> Result<(AirGpuModule<'id>, VerifiedGpuAir, FusionStats), FuseError> {
     fuse_module_for_target(module, verified, &TargetMemHierarchy::apple_m4(), alloc)
 }
 
@@ -624,13 +624,17 @@ pub fn fuse_module<'id, A: Allocator>(
 /// Only fuses producer-consumer chains whose [`TileTrafficPlan`] fits `target`'s register / TMEM /
 /// SMEM capacity bounds and strictly reduces memory traffic.
 pub fn fuse_module_for_target<'id, A: Allocator>(
-    module: &HlirModule<'id>,
-    _verified: &VerifiedHlir,
+    module: &AirGpuModule<'id>,
+    verified: &VerifiedGpuAir,
     target: &TargetMemHierarchy,
     alloc: &BrandedAlloc<'id, A>,
-) -> Result<(HlirModule<'id>, VerifiedHlir, FusionStats), FuseError> {
+) -> Result<(AirGpuModule<'id>, VerifiedGpuAir, FusionStats), FuseError> {
+    if !verified.matches_module(module) {
+        return Err(FuseError::Verify(GpuAirVerifyError::ProofMismatch));
+    }
     // Clone the existing module tables into a fresh mutable module (zero stored allocators).
-    let mut out = LinearGuard::new(clone_module(module, alloc), |m: HlirModule<'id>| m.free(alloc));
+    let mut out =
+        LinearGuard::new(clone_module(module, alloc), |m: AirGpuModule<'id>| m.free(alloc));
     let mut stats = FusionStats::default();
 
     let n_count = out.node_count();
@@ -651,11 +655,7 @@ pub fn fuse_module_for_target<'id, A: Allocator>(
         if let NodeKind::Tile { tile_m, tile_n, tile_k, body_region, .. } = kind
             && let Some(slot) = region_tiles.as_mut_slice().get_mut(body_region.index())
         {
-            *slot = [
-                u32::from(tile_m).max(1),
-                u32::from(tile_n).max(1),
-                u32::from(tile_k).max(1),
-            ];
+            *slot = [u32::from(tile_m).max(1), u32::from(tile_n).max(1), u32::from(tile_k).max(1)];
         }
     }
 
@@ -685,7 +685,9 @@ pub fn fuse_module_for_target<'id, A: Allocator>(
         // First scan: detect fusible chains terminating at `Reduce` or `Scan` inside `rid`,
         // and gate each chain with Welder's `SetConnect`/`Propagate` tile-traffic cost model.
         let mut chains =
-            LinearGuard::new(UnmanagedVec::new(), |v: UnmanagedVec<'id, FusibleChain>| v.free(alloc));
+            LinearGuard::new(UnmanagedVec::new(), |v: UnmanagedVec<'id, FusibleChain>| {
+                v.free(alloc)
+            });
         let node_start = u32_to_usize(region_nodes_range.start);
         let node_len = u32_to_usize(region_nodes_range.len);
         for pos in 0..node_len {
@@ -702,7 +704,8 @@ pub fn fuse_module_for_target<'id, A: Allocator>(
                 let mut plan = build_chain_traffic_plan(&chain, region_tile);
                 let (selected_level, score) = select_best_mem_level(&mut plan, target);
                 if selected_level == MemLevel::Hbm || !score.profitable {
-                    stats.fusions_rejected_by_cost = stats.fusions_rejected_by_cost.saturating_add(1);
+                    stats.fusions_rejected_by_cost =
+                        stats.fusions_rejected_by_cost.saturating_add(1);
                     continue;
                 }
                 chain.selected_level = selected_level;
@@ -736,7 +739,7 @@ pub fn fuse_module_for_target<'id, A: Allocator>(
                 let stage_slice = chain.stages.get(..chain.stage_count).unwrap_or(&[]);
                 let stage_range = out.push_fused_stages(alloc, stage_slice);
                 let old_sink_out = out.node_outputs(nid)[0];
-                let out_ty = out.val_ty(old_sink_out).unwrap_or(HlirTy::F32);
+                let out_ty = out.val_ty(old_sink_out).unwrap_or(AirGpuTy::F32);
                 let out_unif = out.val_uniformity(old_sink_out).unwrap_or(Uniformity::Uniform);
                 let sink_policy =
                     out.node_policies().get(nid.index()).copied().unwrap_or(NumericPolicy::STRICT);
@@ -762,7 +765,7 @@ pub fn fuse_module_for_target<'id, A: Allocator>(
                     sink_policy,
                     &[
                         (out_ty, out_unif, EffectMask::PURE),
-                        (HlirTy::State, Uniformity::Uniform, effects),
+                        (AirGpuTy::State, Uniformity::Uniform, effects),
                     ],
                 );
                 let fused_outs = out.node_outputs(fused_nid);
@@ -845,7 +848,7 @@ fn build_chain_traffic_plan(chain: &FusibleChain, region_tile: [u32; 3]) -> Tile
 
 /// Returns `true` if any Cypress [`EventOp`] connects two nodes that both lie inside `chain`
 /// (preserving explicit cross-engine async synchronization boundaries).
-fn chain_crosses_internal_event(module: &HlirModule<'_>, chain: &FusibleChain) -> bool {
+fn chain_crosses_internal_event(module: &AirGpuModule<'_>, chain: &FusibleChain) -> bool {
     let ops = module.events.as_slice();
     if ops.is_empty() {
         return false;
@@ -871,7 +874,7 @@ fn chain_crosses_internal_event(module: &HlirModule<'_>, chain: &FusibleChain) -
 }
 
 fn try_match_chain(
-    module: &HlirModule<'_>,
+    module: &AirGpuModule<'_>,
     region: RegionId,
     sink_pos: usize,
     sink_node: NodeId,
@@ -913,15 +916,15 @@ fn try_match_chain(
         let prod_pos = region_nodes.get(..sink_pos)?.iter().position(|&n| n == prod_nid)?;
         let prod_kind = module.node_kind(prod_nid)?;
         let stream_elem_bytes = match module.val_ty(cur_stream) {
-            Some(HlirTy::Stream { elem, .. }) => elem.byte_width(),
-            Some(HlirTy::ZippedStream { lhs, rhs, .. }) => lhs.byte_width() + rhs.byte_width(),
+            Some(AirGpuTy::Stream { elem, .. }) => elem.byte_width(),
+            Some(AirGpuTy::ZippedStream { lhs, rhs, .. }) => lhs.byte_width() + rhs.byte_width(),
             _ => 4,
         };
 
         match prod_kind {
             NodeKind::Map { input, body_region } => {
                 // Check if `input` is a `Zip` of two `Source`s!
-                let is_zip = matches!(module.val_ty(input), Some(HlirTy::ZippedStream { .. }));
+                let is_zip = matches!(module.val_ty(input), Some(AirGpuTy::ZippedStream { .. }));
                 let st_slot = rev_stages.get_mut(rev_count)?;
                 *st_slot = if is_zip {
                     FusedStage::ZipMap { region: body_region }
@@ -990,8 +993,13 @@ fn try_match_chain(
                     return None;
                 };
                 // Ensure `out_state_old` is not consumed by any intervening node before `sink_pos`.
-                if state_used_between(module, region_nodes, last_src_pos + 1, sink_pos, out_state_old)
-                {
+                if state_used_between(
+                    module,
+                    region_nodes,
+                    last_src_pos + 1,
+                    sink_pos,
+                    out_state_old,
+                ) {
                     return None;
                 }
                 *dead_nodes.get_mut(dead_count)? = prod_nid;
@@ -1089,7 +1097,7 @@ fn try_match_chain(
 
 /// Returns `true` if any node in `region_nodes[from..to]` references `state`.
 fn state_used_between(
-    module: &HlirModule<'_>,
+    module: &AirGpuModule<'_>,
     region_nodes: &[NodeId],
     from: usize,
     to: usize,
@@ -1114,7 +1122,7 @@ fn state_used_between(
     false
 }
 
-fn count_value_uses(module: &HlirModule<'_>, counts: &mut [u32]) {
+fn count_value_uses(module: &AirGpuModule<'_>, counts: &mut [u32]) {
     for &kind in module.node_kinds() {
         module.for_each_node_val(kind, |v| {
             if let Some(c) = counts.get_mut(v.index()) {
@@ -1145,7 +1153,7 @@ fn resolve_val(remap: &[ValId], mut v: ValId) -> ValId {
     v
 }
 
-fn apply_val_remaps(module: &mut HlirModule<'_>, remap: &[ValId]) {
+fn apply_val_remaps(module: &mut AirGpuModule<'_>, remap: &[ValId]) {
     // Remap all node operands.
     for kind in module.nodes.column_mut::<0>() {
         match kind {
@@ -1178,7 +1186,16 @@ fn apply_val_remaps(module: &mut HlirModule<'_>, remap: &[ValId]) {
                 *val = resolve_val(remap, *val);
                 *state = resolve_val(remap, *state);
             }
-            NodeKind::Barrier { state } => *state = resolve_val(remap, *state),
+            NodeKind::Barrier { state, .. } => *state = resolve_val(remap, *state),
+            NodeKind::MatMulTile { lhs, rhs, .. } => {
+                *lhs = resolve_val(remap, *lhs);
+                *rhs = resolve_val(remap, *rhs);
+            }
+            NodeKind::AttentionTile { q, k, v, .. } => {
+                *q = resolve_val(remap, *q);
+                *k = resolve_val(remap, *k);
+                *v = resolve_val(remap, *v);
+            }
             NodeKind::If { cond, .. } => *cond = resolve_val(remap, *cond),
             NodeKind::Switch { scrutinee, .. } => *scrutinee = resolve_val(remap, *scrutinee),
             NodeKind::For { start, end, step, .. } => {
@@ -1272,7 +1289,7 @@ fn resolve_node(remap: &[NodeId], mut n: NodeId) -> NodeId {
     n
 }
 
-fn apply_event_node_remaps(module: &mut HlirModule<'_>, remap: &[NodeId]) {
+fn apply_event_node_remaps(module: &mut AirGpuModule<'_>, remap: &[NodeId]) {
     for op in module.events.as_mut_slice() {
         match op {
             EventOp::Signal { producer_node, .. } => {
@@ -1286,13 +1303,14 @@ fn apply_event_node_remaps(module: &mut HlirModule<'_>, remap: &[NodeId]) {
 }
 
 fn clone_module<'id, A: Allocator>(
-    src: &HlirModule<'id>,
+    src: &AirGpuModule<'id>,
     alloc: &BrandedAlloc<'id, A>,
-) -> HlirModule<'id> {
-    let mut dst = LinearGuard::new(HlirModule::new(), |m: HlirModule<'id>| m.free(alloc));
+) -> AirGpuModule<'id> {
+    let mut dst = LinearGuard::new(AirGpuModule::new(), |m: AirGpuModule<'id>| m.free(alloc));
     for &f in src.funcs.as_slice() {
         dst.funcs.push(alloc, f);
     }
+    dst.shared_tiles.extend_from_slice(alloc, src.shared_tiles.as_slice());
     dst.names.push_str(alloc, src.names.as_str());
     for (&ty, &unif, &eff, &def) in src.vals.iter() {
         dst.vals.push(alloc, (ty, unif, eff, def));
@@ -1305,6 +1323,9 @@ fn clone_module<'id, A: Allocator>(
     }
     for &v in src.val_pool.as_slice() {
         dst.val_pool.push(alloc, v);
+    }
+    for &ty in src.type_pool.as_slice() {
+        dst.type_pool.push(alloc, ty);
     }
     for &n in src.node_pool.as_slice() {
         dst.node_pool.push(alloc, n);

@@ -38,7 +38,6 @@ blaze-causal	1
 blaze-cbor	3
 blaze-cert	162
 blaze-check	2
-blaze-cir	8
 blaze-cli	2655
 blaze-cli-spec	17
 blaze-code	3

@@ -42,7 +42,6 @@ blaze-causal	51
 blaze-cbor	27
 blaze-cert	468
 blaze-check	198
-blaze-cir	311
 blaze-cli	1923
 blaze-cli-spec	109
 blaze-code	41

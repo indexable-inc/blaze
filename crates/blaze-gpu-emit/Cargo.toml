@@ -1,6 +1,6 @@
 [package]
 name = "blaze-gpu-emit"
-description = "Blaze-native SOTA GPU hot-reload delta producer & direct HLIR backend facade (MSL, WGSL, SPIR-V 1.6, PTX 8.4/8.7) with zero Relooper"
+description = "Structured AIR GPU emission (MSL, WGSL, SPIR-V 1.6, PTX 8.4/8.7) and shader hot reload"
 publish = false
 
 version.workspace = true
@@ -16,12 +16,16 @@ doctest = false
 [dependencies]
 # Deterministic `#![no_std]` zero-alloc BLAKE3 hashing for `ShaderId`/`ShaderContentHash`/`UniformSchemaHash` (`hot_gpu`).
 blaze-blake3.workspace = true
-# Unified RVSDG structured HLIR, GPU safety verification (`verify_safe_gpu_hlir`), and zero-Relooper MSL/WGSL/SPIR-V/PTX emitters.
-blaze-hlir.workspace = true
+blaze-air.workspace = true
+blaze-hw-probe.workspace = true
+blaze-ids.workspace = true
+blaze-lir.workspace = true
 # Zero-stored-allocator branded collections (`BrandedAlloc`, `DropWith`, `UnmanagedVec`, `UnmanagedString`, `LinearGuard`).
 blaze-own.workspace = true
 
 [dev-dependencies]
+blaze-lir = { workspace = true, features = ["eval"] }
+blaze-sim.workspace = true
 # Leak-counting allocator (`Counting`) and `TestHeap` for zero-leak proofs.
 blaze-own = { workspace = true, features = ["std", "testing"] }
 

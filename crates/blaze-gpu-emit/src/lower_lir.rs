@@ -1,6 +1,6 @@
-//! Direct CPU lowering from verified RVSDG [`HlirModule`] into verified [`blaze_lir::Func`].
+//! Direct CPU lowering from verified RVSDG [`AirGpuModule`] into verified [`blaze_lir::Func`].
 //!
-//! - Erases RVSDG [`HlirTy::State`] tokens into sequential block/instruction order.
+//! - Erases RVSDG [`AirGpuTy::State`] tokens into sequential block/instruction order.
 //! - Lowers structured [`NodeKind::If`], [`NodeKind::Switch`], [`NodeKind::For`],
 //!   [`NodeKind::While`], and zero-allocation [`NodeKind::FusedPipeline`] loops directly via an
 //!   explicit iterative work stack (zero recursion, zero stored allocators).
@@ -16,11 +16,11 @@ use blaze_lir::ty::Ty;
 use blaze_lir::verify::{VerifyError, verify_in};
 use blaze_own::{BrandedAlloc, LinearGuard, UnmanagedVec};
 
-use crate::ir::{
-    BinaryOp, FusedSink, FusedStage, HlirModule, HlirTy, MonoidOp, NodeId, NodeKind, NumericPolicy,
-    RangeU32, RegionId, ScalarTy, UnaryOp, ValId,
+use crate::verify::{MAX_REGION_DEPTH, VerifiedGpuAir};
+use blaze_air::gpu::{
+    AirGpuModule, AirGpuTy, BinaryOp, FusedSink, FusedStage, MonoidOp, NodeId, NodeKind,
+    NumericPolicy, RangeU32, RegionId, ScalarTy, UnaryOp, ValId,
 };
-use crate::verify::{MAX_REGION_DEPTH, VerifiedHlir};
 
 /// Maximum parameters, returns, or carried values on one lowered LIR function/block.
 const MAX_PORTS: usize = 64;
@@ -30,6 +30,8 @@ const MAX_SWITCH_ARMS: usize = 32;
 /// Typed error returned by [`lower_func_to_lir`].
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum LowerLirError {
+    /// Verification proof belongs to different AIR module contents.
+    ProofMismatch,
     /// Function index is out of bounds.
     InvalidFuncIndex { index: usize, count: usize },
     /// An unfused stream node reached CPU LIR lowering (run [`crate::fuse::fuse_module`] first).
@@ -38,6 +40,10 @@ pub enum LowerLirError {
     LimitExceeded { what: &'static str },
     /// Missing SSA value mapping during lowering.
     MissingValue { val: ValId },
+    /// AIR value type has no representation in CPU LIR lowering.
+    UnsupportedType { ty: AirGpuTy },
+    /// AIR operation requires a target-specific lowering that is not implemented.
+    UnsupportedFeature { what: &'static str },
     /// LIR builder returned an error.
     Build(BuildError),
     /// Generated LIR failed structural/type/dominance verification.
@@ -49,39 +55,54 @@ impl LowerLirError {
     #[inline]
     pub const fn describe(&self) -> &'static str {
         match *self {
-            Self::InvalidFuncIndex { .. } => "HLIR->LIR: invalid function index",
+            Self::ProofMismatch => "GPU AIR proof does not match module contents",
+            Self::InvalidFuncIndex { .. } => "GPU AIR->LIR: invalid function index",
             Self::UnfusedStreamNode { .. } => {
-                "HLIR->LIR: unfused stream node must be fused before LIR lowering"
+                "GPU AIR->LIR: unfused stream node must be fused before LIR lowering"
             }
             Self::LimitExceeded { what } => what,
-            Self::MissingValue { .. } => "HLIR->LIR: missing LIR value",
-            Self::Build(_) => "HLIR->LIR builder error",
-            Self::Verify(_) => "HLIR->LIR verification failed",
+            Self::MissingValue { .. } => "GPU AIR->LIR: missing LIR value",
+            Self::UnsupportedType { .. } => "GPU AIR->LIR: unsupported value type",
+            Self::UnsupportedFeature { what } => what,
+            Self::Build(_) => "GPU AIR->LIR builder error",
+            Self::Verify(_) => "GPU AIR->LIR verification failed",
         }
     }
 }
 
 #[inline]
-fn scalar_to_lir_ty(s: ScalarTy) -> Ty {
-    match s {
+fn scalar_to_lir_ty(s: ScalarTy) -> Result<Ty, LowerLirError> {
+    Ok(match s {
         ScalarTy::Bool => Ty::I1,
+        ScalarTy::I8 | ScalarTy::U8 => Ty::I8,
+        ScalarTy::I16 | ScalarTy::U16 => Ty::I16,
         ScalarTy::I32 | ScalarTy::U32 => Ty::I32,
         ScalarTy::I64 | ScalarTy::U64 => Ty::I64,
         ScalarTy::F32 => Ty::F32,
         ScalarTy::F64 => Ty::F64,
-    }
+        ScalarTy::Fp8 | ScalarTy::F16 | ScalarTy::Bf16 => {
+            return Err(LowerLirError::UnsupportedType { ty: AirGpuTy::Scalar(s) });
+        }
+    })
 }
 
 #[inline]
-fn hlir_to_lir_ty(ty: HlirTy) -> Option<Ty> {
-    match ty {
-        HlirTy::Scalar(s) => Some(scalar_to_lir_ty(s)),
-        HlirTy::Ptr { .. } => Some(Ty::PTR),
-        HlirTy::State
-        | HlirTy::Stream { .. }
-        | HlirTy::ZippedStream { .. }
-        | HlirTy::Tile { .. } => None,
-    }
+fn air_gpu_to_lir_ty(ty: AirGpuTy) -> Result<Option<Ty>, LowerLirError> {
+    Ok(match ty {
+        AirGpuTy::Scalar(s) => Some(scalar_to_lir_ty(s)?),
+        AirGpuTy::Ptr { elem, .. } => {
+            scalar_to_lir_ty(elem)?;
+            Some(Ty::PTR)
+        }
+        AirGpuTy::Unit
+        | AirGpuTy::State
+        | AirGpuTy::Stream { .. }
+        | AirGpuTy::ZippedStream { .. }
+        | AirGpuTy::Tile { .. } => None,
+        AirGpuTy::VecN { .. } | AirGpuTy::Tensor { .. } | AirGpuTy::Tuple { .. } => {
+            return Err(LowerLirError::UnsupportedType { ty });
+        }
+    })
 }
 
 /// Continuation action executed when a lowered RVSDG region finishes its node list.
@@ -92,26 +113,26 @@ enum RegionFinish {
         else_region: RegionId,
         else_bb: Block,
         merge_bb: Block,
-        inputs: crate::ir::RangeU32,
-        node_outputs: crate::ir::RangeU32,
+        inputs: blaze_air::gpu::RangeU32,
+        node_outputs: blaze_air::gpu::RangeU32,
     },
     IfElse {
         merge_bb: Block,
-        node_outputs: crate::ir::RangeU32,
+        node_outputs: blaze_air::gpu::RangeU32,
     },
     SwitchArm {
-        arms: crate::ir::RangeU32,
+        arms: blaze_air::gpu::RangeU32,
         next_arm: usize,
         arm_blocks: [Block; MAX_SWITCH_ARMS],
         default_region: RegionId,
         default_bb: Block,
         merge_bb: Block,
-        inputs: crate::ir::RangeU32,
-        node_outputs: crate::ir::RangeU32,
+        inputs: blaze_air::gpu::RangeU32,
+        node_outputs: blaze_air::gpu::RangeU32,
     },
     SwitchDefault {
         merge_bb: Block,
-        node_outputs: crate::ir::RangeU32,
+        node_outputs: blaze_air::gpu::RangeU32,
     },
     ForBody {
         hdr_bb: Block,
@@ -120,7 +141,7 @@ enum RegionFinish {
         step_lir: Value,
         carried_hdr: [Value; MAX_PORTS],
         carried_count: usize,
-        node_outputs: crate::ir::RangeU32,
+        node_outputs: blaze_air::gpu::RangeU32,
     },
     WhileCond {
         body_region: RegionId,
@@ -129,14 +150,14 @@ enum RegionFinish {
         exit_bb: Block,
         carried_hdr: [Value; MAX_PORTS],
         carried_count: usize,
-        node_outputs: crate::ir::RangeU32,
+        node_outputs: blaze_air::gpu::RangeU32,
     },
     WhileBody {
         cond_bb: Block,
         exit_bb: Block,
         carried_hdr: [Value; MAX_PORTS],
         carried_count: usize,
-        node_outputs: crate::ir::RangeU32,
+        node_outputs: blaze_air::gpu::RangeU32,
     },
     TileBody,
 }
@@ -150,12 +171,15 @@ struct LowerFrame {
 
 /// Lowers function `func_idx` of verified `module` into a verified CPU [`blaze_lir::Func`].
 pub fn lower_func_to_lir<'id, A: Allocator, B: Allocator + Copy>(
-    module: &HlirModule<'id>,
-    _verified: &VerifiedHlir,
+    module: &AirGpuModule<'id>,
+    verified: &VerifiedGpuAir,
     func_idx: usize,
     branded: &BrandedAlloc<'id, A>,
     lir_alloc: B,
 ) -> Result<Func<B>, LowerLirError> {
+    if !verified.matches_module(module) {
+        return Err(LowerLirError::ProofMismatch);
+    }
     let Some(&func) = module.funcs.as_slice().get(func_idx) else {
         return Err(LowerLirError::InvalidFuncIndex {
             index: func_idx,
@@ -171,7 +195,7 @@ pub fn lower_func_to_lir<'id, A: Allocator, B: Allocator + Copy>(
     let mut sig_params = [Param::of(Ty::I32); MAX_PORTS];
     let mut sp_len = 0usize;
     for &p in root_params {
-        if let Some(lty) = module.val_ty(p).and_then(hlir_to_lir_ty) {
+        if let Some(lty) = module.val_ty(p).map(air_gpu_to_lir_ty).transpose()?.flatten() {
             let Some(slot) = sig_params.get_mut(sp_len) else {
                 return Err(LowerLirError::LimitExceeded { what: "function params" });
             };
@@ -183,7 +207,7 @@ pub fn lower_func_to_lir<'id, A: Allocator, B: Allocator + Copy>(
     let mut sig_rets = [Param::of(Ty::I32); MAX_PORTS];
     let mut sr_len = 0usize;
     for &r in root_results {
-        if let Some(lty) = module.val_ty(r).and_then(hlir_to_lir_ty) {
+        if let Some(lty) = module.val_ty(r).map(air_gpu_to_lir_ty).transpose()?.flatten() {
             let Some(slot) = sig_rets.get_mut(sr_len) else {
                 return Err(LowerLirError::LimitExceeded { what: "function returns" });
             };
@@ -204,21 +228,21 @@ pub fn lower_func_to_lir<'id, A: Allocator, B: Allocator + Copy>(
     let entry = b.create_block(BlockKind::Normal);
     b.begin(entry);
 
-    let mut val_map = LinearGuard::new(UnmanagedVec::new(), |v: UnmanagedVec<'id, Value>| v.free(branded));
+    let mut val_map =
+        LinearGuard::new(UnmanagedVec::new(), |v: UnmanagedVec<'id, Value>| v.free(branded));
     val_map.resize(branded, module.val_count(), Value(u32::MAX));
 
     for &p in root_params {
-        if let Some(lty) = module.val_ty(p).and_then(hlir_to_lir_ty) {
+        if let Some(lty) = module.val_ty(p).map(air_gpu_to_lir_ty).transpose()?.flatten() {
             let lv = b.param(lty);
             set_val(val_map.as_mut_slice(), p, lv);
         }
     }
 
-    let mut stack = LinearGuard::new(UnmanagedVec::new(), |v: UnmanagedVec<'id, LowerFrame>| v.free(branded));
-    stack.push(
-        branded,
-        LowerFrame { region: root, next_node: 0, finish: RegionFinish::FuncReturn },
-    );
+    let mut stack =
+        LinearGuard::new(UnmanagedVec::new(), |v: UnmanagedVec<'id, LowerFrame>| v.free(branded));
+    stack
+        .push(branded, LowerFrame { region: root, next_node: 0, finish: RegionFinish::FuncReturn });
 
     while let Some(top) = stack.as_mut_slice().last_mut() {
         let rid = top.region;
@@ -230,6 +254,11 @@ pub fn lower_func_to_lir<'id, A: Allocator, B: Allocator + Copy>(
             let policy =
                 module.node_policies().get(nid.index()).copied().unwrap_or(NumericPolicy::STRICT);
             let outputs = module.node_outputs(nid);
+            for &value in outputs {
+                if let Some(ty) = module.val_ty(value) {
+                    air_gpu_to_lir_ty(ty)?;
+                }
+            }
             let out_range =
                 module.node_output_ranges().get(nid.index()).copied().unwrap_or(RangeU32::EMPTY);
 
@@ -333,8 +362,8 @@ pub fn lower_func_to_lir<'id, A: Allocator, B: Allocator + Copy>(
                     let end_v = lookup_val(val_map.as_slice(), end)?;
                     let step_v = lookup_val(val_map.as_slice(), step)?;
                     let iv_scalar =
-                        module.val_ty(start).and_then(HlirTy::scalar).unwrap_or(ScalarTy::U32);
-                    let iv_ty = scalar_to_lir_ty(iv_scalar);
+                        module.val_ty(start).and_then(AirGpuTy::scalar).unwrap_or(ScalarTy::U32);
+                    let iv_ty = scalar_to_lir_ty(iv_scalar)?;
 
                     let inits = module.val_slice(init_vals);
                     let mut jump_args = [Value(0); MAX_PORTS + 1];
@@ -344,11 +373,12 @@ pub fn lower_func_to_lir<'id, A: Allocator, B: Allocator + Copy>(
                     let mut carried_tys = [Ty::I32; MAX_PORTS];
                     let mut carried_count = 0usize;
                     for &iv in inits {
-                        if let Some(lty) = module.val_ty(iv).and_then(hlir_to_lir_ty) {
-                            let (Some(ja), Some(ct)) = (
-                                jump_args.get_mut(arg_len),
-                                carried_tys.get_mut(carried_count),
-                            ) else {
+                        if let Some(lty) =
+                            module.val_ty(iv).map(air_gpu_to_lir_ty).transpose()?.flatten()
+                        {
+                            let (Some(ja), Some(ct)) =
+                                (jump_args.get_mut(arg_len), carried_tys.get_mut(carried_count))
+                            else {
                                 return Err(LowerLirError::LimitExceeded {
                                     what: "For carried values",
                                 });
@@ -373,7 +403,8 @@ pub fn lower_func_to_lir<'id, A: Allocator, B: Allocator + Copy>(
                     {
                         *dst = b.param(lty);
                     }
-                    let cmp_cond = if iv_scalar.is_signed_int() { IntCond::Slt } else { IntCond::Ult };
+                    let cmp_cond =
+                        if iv_scalar.is_signed_int() { IntCond::Slt } else { IntCond::Ult };
                     let loop_cond = b.icmp(cmp_cond, iv_lir, end_v);
                     b.br(Flags::NONE, loop_cond, (body_bb, &[]), (exit_bb, &[]));
 
@@ -383,7 +414,12 @@ pub fn lower_func_to_lir<'id, A: Allocator, B: Allocator + Copy>(
                         set_val(val_map.as_mut_slice(), iv_param, iv_lir);
                         let mut ci = 0usize;
                         for &p in rest_params {
-                            if module.val_ty(p).and_then(hlir_to_lir_ty).is_some()
+                            if module
+                                .val_ty(p)
+                                .map(air_gpu_to_lir_ty)
+                                .transpose()?
+                                .flatten()
+                                .is_some()
                                 && let Some(&hv) = carried_hdr.get(ci)
                             {
                                 set_val(val_map.as_mut_slice(), p, hv);
@@ -419,7 +455,9 @@ pub fn lower_func_to_lir<'id, A: Allocator, B: Allocator + Copy>(
                     let mut carried_tys = [Ty::I32; MAX_PORTS];
                     let mut carried_count = 0usize;
                     for &iv in inits {
-                        if let Some(lty) = module.val_ty(iv).and_then(hlir_to_lir_ty) {
+                        if let Some(lty) =
+                            module.val_ty(iv).map(air_gpu_to_lir_ty).transpose()?.flatten()
+                        {
                             let (Some(ja), Some(ct)) = (
                                 jump_args.get_mut(carried_count),
                                 carried_tys.get_mut(carried_count),
@@ -449,7 +487,7 @@ pub fn lower_func_to_lir<'id, A: Allocator, B: Allocator + Copy>(
                     let cp = module.region_params(cond_region);
                     let mut ci = 0usize;
                     for &p in cp {
-                        if module.val_ty(p).and_then(hlir_to_lir_ty).is_some()
+                        if module.val_ty(p).map(air_gpu_to_lir_ty).transpose()?.flatten().is_some()
                             && let Some(&hv) = carried_hdr.get(ci)
                         {
                             set_val(val_map.as_mut_slice(), p, hv);
@@ -478,6 +516,11 @@ pub fn lower_func_to_lir<'id, A: Allocator, B: Allocator + Copy>(
                     );
                 }
 
+                NodeKind::Tile { cute_tile: Some(_), .. } => {
+                    return Err(LowerLirError::UnsupportedFeature {
+                        what: "GPU AIR->LIR: CuTe tile storage is unsupported",
+                    });
+                }
                 NodeKind::Tile { body_region, .. } => {
                     if stack.len() >= MAX_REGION_DEPTH {
                         return Err(LowerLirError::LimitExceeded { what: "region nesting" });
@@ -493,13 +536,7 @@ pub fn lower_func_to_lir<'id, A: Allocator, B: Allocator + Copy>(
                 }
 
                 NodeKind::FusedPipeline {
-                    source_buf,
-                    rhs_buf,
-                    len,
-                    elem,
-                    stages,
-                    sink,
-                    ..
+                    source_buf, rhs_buf, len, elem, stages, sink, ..
                 } => {
                     lower_fused_pipeline(
                         module,
@@ -526,7 +563,14 @@ pub fn lower_func_to_lir<'id, A: Allocator, B: Allocator + Copy>(
                 }
 
                 _ => {
-                    lower_simple_node(module, &mut b, val_map.as_mut_slice(), kind, policy, outputs)?;
+                    lower_simple_node(
+                        module,
+                        &mut b,
+                        val_map.as_mut_slice(),
+                        kind,
+                        policy,
+                        outputs,
+                    )?;
                 }
             }
         } else {
@@ -539,7 +583,8 @@ pub fn lower_func_to_lir<'id, A: Allocator, B: Allocator + Copy>(
                     let mut rets = [Value(0); MAX_PORTS];
                     let mut rc = 0usize;
                     for &rv in results {
-                        if module.val_ty(rv).and_then(hlir_to_lir_ty).is_some() {
+                        if module.val_ty(rv).map(air_gpu_to_lir_ty).transpose()?.flatten().is_some()
+                        {
                             let Some(slot) = rets.get_mut(rc) else {
                                 return Err(LowerLirError::LimitExceeded {
                                     what: "function returns",
@@ -554,7 +599,12 @@ pub fn lower_func_to_lir<'id, A: Allocator, B: Allocator + Copy>(
 
                 RegionFinish::IfThen { else_region, else_bb, merge_bb, inputs, node_outputs } => {
                     let mut edge_vals = [Value(0); MAX_PORTS];
-                    let ec = collect_non_state_vals(module, results, val_map.as_slice(), &mut edge_vals)?;
+                    let ec = collect_non_state_vals(
+                        module,
+                        results,
+                        val_map.as_slice(),
+                        &mut edge_vals,
+                    )?;
                     b.jump((merge_bb, edge_vals.get(..ec).unwrap_or(&[])));
 
                     b.begin(else_bb);
@@ -572,12 +622,19 @@ pub fn lower_func_to_lir<'id, A: Allocator, B: Allocator + Copy>(
                 RegionFinish::IfElse { merge_bb, node_outputs }
                 | RegionFinish::SwitchDefault { merge_bb, node_outputs } => {
                     let mut edge_vals = [Value(0); MAX_PORTS];
-                    let ec = collect_non_state_vals(module, results, val_map.as_slice(), &mut edge_vals)?;
+                    let ec = collect_non_state_vals(
+                        module,
+                        results,
+                        val_map.as_slice(),
+                        &mut edge_vals,
+                    )?;
                     b.jump((merge_bb, edge_vals.get(..ec).unwrap_or(&[])));
 
                     b.begin(merge_bb);
                     for &ov in module.val_slice(node_outputs) {
-                        if let Some(lty) = module.val_ty(ov).and_then(hlir_to_lir_ty) {
+                        if let Some(lty) =
+                            module.val_ty(ov).map(air_gpu_to_lir_ty).transpose()?.flatten()
+                        {
                             let pv = b.param(lty);
                             set_val(val_map.as_mut_slice(), ov, pv);
                         }
@@ -595,7 +652,12 @@ pub fn lower_func_to_lir<'id, A: Allocator, B: Allocator + Copy>(
                     node_outputs,
                 } => {
                     let mut edge_vals = [Value(0); MAX_PORTS];
-                    let ec = collect_non_state_vals(module, results, val_map.as_slice(), &mut edge_vals)?;
+                    let ec = collect_non_state_vals(
+                        module,
+                        results,
+                        val_map.as_slice(),
+                        &mut edge_vals,
+                    )?;
                     b.jump((merge_bb, edge_vals.get(..ec).unwrap_or(&[])));
 
                     let arm_slice = module.switch_arm_slice(arms);
@@ -658,7 +720,7 @@ pub fn lower_func_to_lir<'id, A: Allocator, B: Allocator + Copy>(
                     b.begin(exit_bb);
                     let mut ci = 0usize;
                     for &ov in module.val_slice(node_outputs) {
-                        if module.val_ty(ov).and_then(hlir_to_lir_ty).is_some()
+                        if module.val_ty(ov).map(air_gpu_to_lir_ty).transpose()?.flatten().is_some()
                             && ci < carried_count
                             && let Some(&hv) = carried_hdr.get(ci)
                         {
@@ -684,7 +746,7 @@ pub fn lower_func_to_lir<'id, A: Allocator, B: Allocator + Copy>(
                     let bp = module.region_params(body_region);
                     let mut ci = 0usize;
                     for &p in bp {
-                        if module.val_ty(p).and_then(hlir_to_lir_ty).is_some()
+                        if module.val_ty(p).map(air_gpu_to_lir_ty).transpose()?.flatten().is_some()
                             && ci < carried_count
                             && let Some(&hv) = carried_hdr.get(ci)
                         {
@@ -716,14 +778,18 @@ pub fn lower_func_to_lir<'id, A: Allocator, B: Allocator + Copy>(
                     node_outputs,
                 } => {
                     let mut back_args = [Value(0); MAX_PORTS];
-                    let ec =
-                        collect_non_state_vals(module, results, val_map.as_slice(), &mut back_args)?;
+                    let ec = collect_non_state_vals(
+                        module,
+                        results,
+                        val_map.as_slice(),
+                        &mut back_args,
+                    )?;
                     b.jump((cond_bb, back_args.get(..ec).unwrap_or(&[])));
 
                     b.begin(exit_bb);
                     let mut ci = 0usize;
                     for &ov in module.val_slice(node_outputs) {
-                        if module.val_ty(ov).and_then(hlir_to_lir_ty).is_some()
+                        if module.val_ty(ov).map(air_gpu_to_lir_ty).transpose()?.flatten().is_some()
                             && ci < carried_count
                             && let Some(&hv) = carried_hdr.get(ci)
                         {
@@ -757,15 +823,15 @@ fn lookup_val(val_map: &[Value], v: ValId) -> Result<Value, LowerLirError> {
 }
 
 fn bind_region_inputs(
-    module: &HlirModule<'_>,
+    module: &AirGpuModule<'_>,
     region: RegionId,
-    inputs: crate::ir::RangeU32,
+    inputs: blaze_air::gpu::RangeU32,
     val_map: &mut [Value],
 ) -> Result<(), LowerLirError> {
     let params = module.region_params(region);
     let in_vals = module.val_slice(inputs);
     for (p, &iv) in params.iter().zip(in_vals.iter()) {
-        if module.val_ty(*p).and_then(hlir_to_lir_ty).is_some() {
+        if module.val_ty(*p).map(air_gpu_to_lir_ty).transpose()?.flatten().is_some() {
             let lv = lookup_val(val_map, iv)?;
             set_val(val_map, *p, lv);
         }
@@ -774,14 +840,14 @@ fn bind_region_inputs(
 }
 
 fn collect_non_state_vals(
-    module: &HlirModule<'_>,
+    module: &AirGpuModule<'_>,
     vals: &[ValId],
     val_map: &[Value],
     out: &mut [Value],
 ) -> Result<usize, LowerLirError> {
     let mut n = 0usize;
     for &v in vals {
-        if module.val_ty(v).and_then(hlir_to_lir_ty).is_some() {
+        if module.val_ty(v).map(air_gpu_to_lir_ty).transpose()?.flatten().is_some() {
             let Some(slot) = out.get_mut(n) else {
                 return Err(LowerLirError::LimitExceeded { what: "region edge arguments" });
             };
@@ -793,14 +859,14 @@ fn collect_non_state_vals(
 }
 
 fn lower_fused_pipeline<A: Allocator + Copy>(
-    module: &HlirModule<'_>,
+    module: &AirGpuModule<'_>,
     b: &mut Builder<A, Full>,
     val_map: &mut [Value],
     source_buf: ValId,
     rhs_buf: Option<ValId>,
     len: u32,
     elem: ScalarTy,
-    stages: crate::ir::RangeU32,
+    stages: blaze_air::gpu::RangeU32,
     sink: FusedSink,
     policy: NumericPolicy,
     outputs: &[ValId],
@@ -821,8 +887,10 @@ fn lower_fused_pipeline<A: Allocator + Copy>(
             let iv = lookup_val(val_map, init)?;
             let ty = module
                 .val_ty(init)
-                .and_then(hlir_to_lir_ty)
-                .unwrap_or_else(|| scalar_to_lir_ty(elem));
+                .map(air_gpu_to_lir_ty)
+                .transpose()?
+                .flatten()
+                .unwrap_or(scalar_to_lir_ty(elem)?);
             (iv, ty)
         }
         FusedSink::Store { .. } => (b.iconst(Ty::I32, 0), Ty::I32),
@@ -844,15 +912,20 @@ fn lower_fused_pipeline<A: Allocator + Copy>(
     b.begin(body_bb);
     let byte_off = b.binary(Op::Mul, Flags::NONE, idx, c_stride);
     let elem_ptr = b.ptr_add(Flags::NONE, src_ptr, byte_off);
-    let mut cur_val =
-        b.load(scalar_to_lir_ty(elem), Flags::NONE, elem_ptr, 0, MemAttrs::aligned(elem.align_log2()));
+    let mut cur_val = b.load(
+        scalar_to_lir_ty(elem)?,
+        Flags::NONE,
+        elem_ptr,
+        0,
+        MemAttrs::aligned(elem.align_log2()),
+    );
     let mut cur_scalar = elem;
 
     let rhs_val = if let Some(rp) = rhs_ptr {
         let rp_elem = rhs_buf
             .and_then(|v| module.val_ty(v))
             .and_then(|t| match t {
-                HlirTy::Ptr { elem: re, .. } => Some(re),
+                AirGpuTy::Ptr { elem: re, .. } => Some(re),
                 _ => None,
             })
             .unwrap_or(elem);
@@ -860,7 +933,7 @@ fn lower_fused_pipeline<A: Allocator + Copy>(
         let r_off = b.binary(Op::Mul, Flags::NONE, idx, r_stride);
         let r_ptr = b.ptr_add(Flags::NONE, rp, r_off);
         Some(b.load(
-            scalar_to_lir_ty(rp_elem),
+            scalar_to_lir_ty(rp_elem)?,
             Flags::NONE,
             r_ptr,
             0,
@@ -881,7 +954,7 @@ fn lower_fused_pipeline<A: Allocator + Copy>(
                 lower_pure_inline_region(module, b, val_map, region)?;
                 let res_v = module.region_results(region)[0];
                 cur_val = lookup_val(val_map, res_v)?;
-                if let Some(s) = module.val_ty(res_v).and_then(HlirTy::scalar) {
+                if let Some(s) = module.val_ty(res_v).and_then(AirGpuTy::scalar) {
                     cur_scalar = s;
                 }
             }
@@ -896,7 +969,7 @@ fn lower_fused_pipeline<A: Allocator + Copy>(
                 lower_pure_inline_region(module, b, val_map, region)?;
                 let res_v = module.region_results(region)[0];
                 cur_val = lookup_val(val_map, res_v)?;
-                if let Some(s) = module.val_ty(res_v).and_then(HlirTy::scalar) {
+                if let Some(s) = module.val_ty(res_v).and_then(AirGpuTy::scalar) {
                     cur_scalar = s;
                 }
             }
@@ -915,7 +988,9 @@ fn lower_fused_pipeline<A: Allocator + Copy>(
     }
 
     let next_acc = match sink {
-        FusedSink::Reduce { op, .. } => emit_monoid_combine(b, op, cur_scalar, policy, acc, cur_val),
+        FusedSink::Reduce { op, .. } => {
+            emit_monoid_combine(b, op, cur_scalar, policy, acc, cur_val)
+        }
         FusedSink::Scan { op, out_buf, inclusive, .. } => {
             let combined = emit_monoid_combine(b, op, cur_scalar, policy, acc, cur_val);
             let out_ptr = lookup_val(val_map, out_buf)?;
@@ -952,7 +1027,7 @@ fn lower_fused_pipeline<A: Allocator + Copy>(
 }
 
 fn lower_pure_inline_region<A: Allocator + Copy>(
-    module: &HlirModule<'_>,
+    module: &AirGpuModule<'_>,
     b: &mut Builder<A, Full>,
     val_map: &mut [Value],
     region: RegionId,
@@ -1015,13 +1090,18 @@ fn emit_monoid_combine<A: Allocator + Copy>(
 }
 
 fn lower_simple_node<A: Allocator + Copy>(
-    module: &HlirModule<'_>,
+    module: &AirGpuModule<'_>,
     b: &mut Builder<A, Full>,
     val_map: &mut [Value],
     kind: NodeKind,
     policy: NumericPolicy,
     outputs: &[ValId],
 ) -> Result<(), LowerLirError> {
+    for &value in outputs {
+        if let Some(ty) = module.val_ty(value) {
+            air_gpu_to_lir_ty(ty)?;
+        }
+    }
     let ff = float_flags(policy);
     let out_v = match kind {
         NodeKind::ConstI32(v) => Some(b.iconst(Ty::I32, u128::from(v.cast_unsigned()))),
@@ -1031,17 +1111,15 @@ fn lower_simple_node<A: Allocator + Copy>(
         NodeKind::ConstBool(v) => Some(b.iconst(Ty::I1, u128::from(u8::from(v)))),
         NodeKind::GpuThreadId { .. } | NodeKind::GpuBuiltin { .. } => Some(b.iconst(Ty::I32, 0)),
         NodeKind::Barrier { .. } => None,
+        NodeKind::MatMulTile { .. } | NodeKind::AttentionTile { .. } => {
+            return Err(LowerLirError::UnsupportedFeature {
+                what: "GPU AIR->LIR: tensor tile lowering is unsupported",
+            });
+        }
 
         NodeKind::Unary { op, arg } => {
             let av = lookup_val(val_map, arg)?;
-            let src_s = module.val_ty(arg).and_then(HlirTy::scalar).unwrap_or(ScalarTy::F32);
-            let f_const = |builder: &mut Builder<A, Full>, x64: f64, x32: f32| -> Value {
-                if src_s == ScalarTy::F64 {
-                    builder.fconst(Ty::F64, u128::from(x64.to_bits()))
-                } else {
-                    builder.fconst(Ty::F32, u128::from(x32.to_bits()))
-                }
-            };
+            let src_s = module.val_ty(arg).and_then(AirGpuTy::scalar).unwrap_or(ScalarTy::F32);
             let res = match op {
                 UnaryOp::Neg => {
                     if src_s.is_float() {
@@ -1054,38 +1132,20 @@ fn lower_simple_node<A: Allocator + Copy>(
                 UnaryOp::Abs => {
                     if src_s.is_float() {
                         b.unary(Op::Fabs, ff, av)
-                    } else {
+                    } else if src_s.is_signed_int() {
                         let neg = b.unary(Op::Neg, Flags::NONE, av);
-                        let zero = b.iconst(scalar_to_lir_ty(src_s), 0);
+                        let zero = b.iconst(scalar_to_lir_ty(src_s)?, 0);
                         let is_neg = b.icmp(IntCond::Slt, av, zero);
                         b.select(Flags::NONE, is_neg, neg, av)
+                    } else {
+                        av
                     }
                 }
                 UnaryOp::Sqrt => b.unary(Op::Sqrt, ff, av),
-                UnaryOp::Exp => {
-                    // Polynomial approximation `1 + x + 0.5*x^2` for pure LIR evaluation.
-                    let one = f_const(b, 1.0, 1.0);
-                    let half = f_const(b, 0.5, 0.5);
-                    let x2 = b.binary(Op::Fmul, ff, av, av);
-                    let hx2 = b.binary(Op::Fmul, ff, half, x2);
-                    let t1 = b.binary(Op::Fadd, ff, one, av);
-                    b.binary(Op::Fadd, ff, t1, hx2)
-                }
-                UnaryOp::Sin => {
-                    // Cubic Taylor approximation `x - x^3 / 6` for pure LIR evaluation.
-                    let inv6 = f_const(b, 1.0 / 6.0, 1.0 / 6.0);
-                    let x2 = b.binary(Op::Fmul, ff, av, av);
-                    let x3 = b.binary(Op::Fmul, ff, x2, av);
-                    let term = b.binary(Op::Fmul, ff, x3, inv6);
-                    b.binary(Op::Fsub, ff, av, term)
-                }
-                UnaryOp::Cos => {
-                    // Quadratic Taylor approximation `1 - 0.5 * x^2` for pure LIR evaluation.
-                    let one = f_const(b, 1.0, 1.0);
-                    let half = f_const(b, 0.5, 0.5);
-                    let x2 = b.binary(Op::Fmul, ff, av, av);
-                    let term = b.binary(Op::Fmul, ff, half, x2);
-                    b.binary(Op::Fsub, ff, one, term)
+                UnaryOp::Exp | UnaryOp::Sin | UnaryOp::Cos => {
+                    return Err(LowerLirError::UnsupportedFeature {
+                        what: "GPU AIR->LIR: exp, sin, and cos require a math lowering",
+                    });
                 }
                 UnaryOp::Floor => b.unary(Op::Floor, ff, av),
                 UnaryOp::Fract => {
@@ -1093,11 +1153,14 @@ fn lower_simple_node<A: Allocator + Copy>(
                     b.binary(Op::Fsub, ff, av, fl)
                 }
                 UnaryOp::Rsqrt => {
-                    let one = f_const(b, 1.0, 1.0);
+                    let one = match src_s {
+                        ScalarTy::F64 => b.fconst(Ty::F64, u128::from(1.0_f64.to_bits())),
+                        _ => b.fconst(Ty::F32, u128::from(1.0_f32.to_bits())),
+                    };
                     let sq = b.unary(Op::Sqrt, ff, av);
                     b.binary(Op::Fdiv, ff, one, sq)
                 }
-                UnaryOp::Cast(dst) => emit_scalar_cast(b, src_s, dst, av),
+                UnaryOp::Cast(dst) => emit_scalar_cast(b, src_s, dst, av)?,
             };
             Some(res)
         }
@@ -1105,7 +1168,7 @@ fn lower_simple_node<A: Allocator + Copy>(
         NodeKind::Binary { op, lhs, rhs } => {
             let lv = lookup_val(val_map, lhs)?;
             let rv = lookup_val(val_map, rhs)?;
-            let s = module.val_ty(lhs).and_then(HlirTy::scalar).unwrap_or(ScalarTy::I32);
+            let s = module.val_ty(lhs).and_then(AirGpuTy::scalar).unwrap_or(ScalarTy::I32);
             let res = if s.is_float() {
                 match op {
                     BinaryOp::Add => b.binary(Op::Fadd, ff, lv, rv),
@@ -1115,36 +1178,25 @@ fn lower_simple_node<A: Allocator + Copy>(
                     BinaryOp::Rem => b.binary(Op::Frem, ff, lv, rv),
                     BinaryOp::Min => b.binary(Op::FminNum, ff, lv, rv),
                     BinaryOp::Max => b.binary(Op::FmaxNum, ff, lv, rv),
-                    BinaryOp::Pow => {
-                        let one = if s == ScalarTy::F64 {
-                            b.fconst(Ty::F64, u128::from(1.0_f64.to_bits()))
-                        } else {
-                            b.fconst(Ty::F32, u128::from(1.0_f32.to_bits()))
-                        };
-                        let diff = b.binary(Op::Fsub, ff, lv, one);
-                        let prod = b.binary(Op::Fmul, ff, rv, diff);
-                        b.binary(Op::Fadd, ff, one, prod)
-                    }
-                    BinaryOp::Atan2 => {
-                        let eps = if s == ScalarTy::F64 {
-                            b.fconst(Ty::F64, u128::from(1e-6_f64.to_bits()))
-                        } else {
-                            b.fconst(Ty::F32, u128::from(1e-6_f32.to_bits()))
-                        };
-                        let ay = b.unary(Op::Fabs, ff, lv);
-                        let ax = b.unary(Op::Fabs, ff, rv);
-                        let sum = b.binary(Op::Fadd, ff, ax, ay);
-                        let den = b.binary(Op::Fadd, ff, sum, eps);
-                        b.binary(Op::Fdiv, ff, lv, den)
+                    BinaryOp::Pow | BinaryOp::Atan2 => {
+                        return Err(LowerLirError::UnsupportedFeature {
+                            what: "GPU AIR->LIR: pow and atan2 require a math lowering",
+                        });
                     }
                     BinaryOp::Eq => b.fcmp(FloatCond::Oeq, lv, rv),
-                    BinaryOp::Ne => b.fcmp(FloatCond::One, lv, rv),
+                    BinaryOp::Ne => b.fcmp(FloatCond::Une, lv, rv),
                     BinaryOp::Lt => b.fcmp(FloatCond::Olt, lv, rv),
                     BinaryOp::Le => b.fcmp(FloatCond::Ole, lv, rv),
                     BinaryOp::Gt => b.fcmp(FloatCond::Ogt, lv, rv),
                     BinaryOp::Ge => b.fcmp(FloatCond::Oge, lv, rv),
-                    BinaryOp::And | BinaryOp::Or | BinaryOp::Xor | BinaryOp::Shl | BinaryOp::Shr => {
-                        b.binary(Op::Fadd, ff, lv, rv)
+                    BinaryOp::And
+                    | BinaryOp::Or
+                    | BinaryOp::Xor
+                    | BinaryOp::Shl
+                    | BinaryOp::Shr => {
+                        return Err(LowerLirError::UnsupportedFeature {
+                            what: "GPU AIR->LIR: bitwise operations require integer operands",
+                        });
                     }
                 }
             } else {
@@ -1152,8 +1204,11 @@ fn lower_simple_node<A: Allocator + Copy>(
                 match op {
                     BinaryOp::Add => b.binary(Op::Add, Flags::NONE, lv, rv),
                     BinaryOp::Sub => b.binary(Op::Sub, Flags::NONE, lv, rv),
-                    BinaryOp::Mul | BinaryOp::Pow | BinaryOp::Atan2 => {
-                        b.binary(Op::Mul, Flags::NONE, lv, rv)
+                    BinaryOp::Mul => b.binary(Op::Mul, Flags::NONE, lv, rv),
+                    BinaryOp::Pow | BinaryOp::Atan2 => {
+                        return Err(LowerLirError::UnsupportedFeature {
+                            what: "GPU AIR->LIR: pow and atan2 require floating-point operands",
+                        });
                     }
                     BinaryOp::Div => {
                         b.binary(if signed { Op::Sdiv } else { Op::Udiv }, Flags::NONE, lv, rv)
@@ -1176,10 +1231,18 @@ fn lower_simple_node<A: Allocator + Copy>(
                     }
                     BinaryOp::Eq => b.icmp(IntCond::Eq, lv, rv),
                     BinaryOp::Ne => b.icmp(IntCond::Ne, lv, rv),
-                    BinaryOp::Lt => b.icmp(if signed { IntCond::Slt } else { IntCond::Ult }, lv, rv),
-                    BinaryOp::Le => b.icmp(if signed { IntCond::Sle } else { IntCond::Ule }, lv, rv),
-                    BinaryOp::Gt => b.icmp(if signed { IntCond::Sgt } else { IntCond::Ugt }, lv, rv),
-                    BinaryOp::Ge => b.icmp(if signed { IntCond::Sge } else { IntCond::Uge }, lv, rv),
+                    BinaryOp::Lt => {
+                        b.icmp(if signed { IntCond::Slt } else { IntCond::Ult }, lv, rv)
+                    }
+                    BinaryOp::Le => {
+                        b.icmp(if signed { IntCond::Sle } else { IntCond::Ule }, lv, rv)
+                    }
+                    BinaryOp::Gt => {
+                        b.icmp(if signed { IntCond::Sgt } else { IntCond::Ugt }, lv, rv)
+                    }
+                    BinaryOp::Ge => {
+                        b.icmp(if signed { IntCond::Sge } else { IntCond::Uge }, lv, rv)
+                    }
                 }
             };
             Some(res)
@@ -1196,16 +1259,16 @@ fn lower_simple_node<A: Allocator + Copy>(
             let ptr = lookup_val(val_map, buf)?;
             let iv = lookup_val(val_map, idx)?;
             let elem = match module.val_ty(buf) {
-                Some(HlirTy::Ptr { elem, .. }) => elem,
+                Some(AirGpuTy::Ptr { elem, .. }) => elem,
                 _ => ScalarTy::F32,
             };
-            let idx_s = module.val_ty(idx).and_then(HlirTy::scalar).unwrap_or(ScalarTy::U32);
+            let idx_s = module.val_ty(idx).and_then(AirGpuTy::scalar).unwrap_or(ScalarTy::U32);
             let idx64 = widen_idx_to_i64(b, idx_s, iv);
             let stride = b.iconst(Ty::I64, u128::from(elem.byte_width()));
             let off = b.binary(Op::Mul, Flags::NONE, idx64, stride);
             let addr = b.ptr_add(Flags::NONE, ptr, off);
             Some(b.load(
-                scalar_to_lir_ty(elem),
+                scalar_to_lir_ty(elem)?,
                 Flags::NONE,
                 addr,
                 0,
@@ -1218,10 +1281,10 @@ fn lower_simple_node<A: Allocator + Copy>(
             let iv = lookup_val(val_map, idx)?;
             let vv = lookup_val(val_map, val)?;
             let elem = match module.val_ty(buf) {
-                Some(HlirTy::Ptr { elem, .. }) => elem,
+                Some(AirGpuTy::Ptr { elem, .. }) => elem,
                 _ => ScalarTy::F32,
             };
-            let idx_s = module.val_ty(idx).and_then(HlirTy::scalar).unwrap_or(ScalarTy::U32);
+            let idx_s = module.val_ty(idx).and_then(AirGpuTy::scalar).unwrap_or(ScalarTy::U32);
             let idx64 = widen_idx_to_i64(b, idx_s, iv);
             let stride = b.iconst(Ty::I64, u128::from(elem.byte_width()));
             let off = b.binary(Op::Mul, Flags::NONE, idx64, stride);
@@ -1246,9 +1309,15 @@ fn widen_idx_to_i64<A: Allocator + Copy>(
 ) -> Value {
     match src {
         ScalarTy::I64 | ScalarTy::U64 => v,
-        ScalarTy::I32 => b.convert(Op::Sext, Flags::NONE, Ty::I64, v),
-        ScalarTy::U32 | ScalarTy::Bool => b.convert(Op::Zext, Flags::NONE, Ty::I64, v),
-        ScalarTy::F32 | ScalarTy::F64 => b.convert(Op::FptoUi, Flags::NONE, Ty::I64, v),
+        ScalarTy::I8 | ScalarTy::I16 | ScalarTy::I32 => {
+            b.convert(Op::Sext, Flags::NONE, Ty::I64, v)
+        }
+        ScalarTy::U8 | ScalarTy::U16 | ScalarTy::U32 | ScalarTy::Bool => {
+            b.convert(Op::Zext, Flags::NONE, Ty::I64, v)
+        }
+        ScalarTy::Fp8 | ScalarTy::F16 | ScalarTy::Bf16 | ScalarTy::F32 | ScalarTy::F64 => {
+            b.convert(Op::FptoUi, Flags::NONE, Ty::I64, v)
+        }
     }
 }
 
@@ -1257,12 +1326,21 @@ fn emit_scalar_cast<A: Allocator + Copy>(
     src: ScalarTy,
     dst: ScalarTy,
     v: Value,
-) -> Value {
-    let dst_ty = scalar_to_lir_ty(dst);
-    if scalar_to_lir_ty(src) == dst_ty {
-        return v;
+) -> Result<Value, LowerLirError> {
+    let dst_ty = scalar_to_lir_ty(dst)?;
+    if scalar_to_lir_ty(src)? == dst_ty {
+        return Ok(v);
     }
-    match (src.is_float(), dst.is_float()) {
+    if dst == ScalarTy::Bool {
+        return Ok(if src.is_float() {
+            let zero = b.fconst(scalar_to_lir_ty(src)?, 0);
+            b.fcmp(FloatCond::Une, v, zero)
+        } else {
+            let zero = b.iconst(scalar_to_lir_ty(src)?, 0);
+            b.icmp(IntCond::Ne, v, zero)
+        });
+    }
+    Ok(match (src.is_float(), dst.is_float()) {
         (true, true) => {
             if src == ScalarTy::F32 {
                 b.convert(Op::Fpext, Flags::NONE, dst_ty, v)
@@ -1279,12 +1357,12 @@ fn emit_scalar_cast<A: Allocator + Copy>(
             b.convert(op, Flags::NONE, dst_ty, v)
         }
         (false, false) => {
-            if dst.byte_width() > src.byte_width() {
+            if dst.byte_width() > src.byte_width() || src == ScalarTy::Bool {
                 let op = if src.is_signed_int() { Op::Sext } else { Op::Zext };
                 b.convert(op, Flags::NONE, dst_ty, v)
             } else {
                 b.convert(Op::Trunc, Flags::NONE, dst_ty, v)
             }
         }
-    }
+    })
 }

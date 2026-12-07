@@ -35,9 +35,9 @@
 //!   [`spmd::Varying`]) matching `blaze-typeck`'s 3-level join-semilattice.
 //! - [`diff`]: zero-allocation forward-mode JVP and reverse-mode AD (`bwd_diff`, [`Accum`],
 //!   [`PrimalTape`]) over [`emit::IrFn`] shaders.
-//! - [`emit_lir`]: real [`BoundKernel`] → structured RVSDG `blaze_hlir::HlirModule` →
+//! - [`emit_lir`]: real [`BoundKernel`] → structured RVSDG `blaze_air::gpu::AirGpuModule` →
 //!   `blaze-gpu-emit` verified Metal 4 / MSL, WGSL, SPIR-V 1.6, and NVIDIA PTX 8.4/8.7 lowering
-//!   bridge carrying [`blaze_gpu_emit::HlirGpuSafetyCert`] (zero Relooper).
+//!   bridge carrying [`blaze_gpu_emit::AirGpuSafetyCert`] (zero Relooper).
 //! - [`worklist`]: algebraic [`Monoid`] tree reductions ([`reduce_tree`], [`reduce_seq`]), bounded
 //!   `#![no_std]` persistent wavefront [`Worklist`]s ([`run_worklist`]), and fused online-softmax
 //!   [`flash_attention_f32`] vs [`naive_attention_f32`].
@@ -51,7 +51,7 @@
 //!   single-root-pointer ABI ([`abi`]).
 
 #![cfg_attr(not(test), no_std)]
-#![feature(core_float_math)]
+#![feature(allocator_api, core_float_math)]
 
 // The macros write `::gpu::...`, which this lets the crate's own shaders and tests use too.
 extern crate self as gpu;
@@ -78,10 +78,11 @@ pub mod vessel_blueprint;
 pub mod worklist;
 
 pub use abi::{
-    BarrierCmd, BlendFactor, BlendOp, BlendState, CmdError, CompareOp, CullMode, DepthFormat, DepthStencilState,
-    DescriptorHeap, DynamicDrawState, FrameAllocError, GpuAddr, GpuFrameAlloc, HazardFlags, HazardTracker,
-    HeapOutOfBounds, PipelineKey, PixelFormat, RasterState, RootPtr, ScissorRect, StageFlags, StageReadKind,
-    StageWriteKind, TexDesc256, TexId, ThinRasterDesc, TimelineSignal, UnifiedCmd, UnifiedCmdBuf, Viewport,
+    BarrierCmd, BlendFactor, BlendOp, BlendState, CmdError, CompareOp, CullMode, DepthFormat,
+    DepthStencilState, DescriptorHeap, DynamicDrawState, FrameAllocError, GpuAddr, GpuFrameAlloc,
+    HazardFlags, HazardTracker, HeapOutOfBounds, PipelineKey, PixelFormat, RasterState, RootPtr,
+    ScissorRect, StageFlags, StageReadKind, StageWriteKind, TexDesc256, TexId, ThinRasterDesc,
+    TimelineSignal, UnifiedCmd, UnifiedCmdBuf, Viewport,
 };
 pub use compute::{
     Chunks, DpsOut, Grid, IndexSet, IxSlice, LaunchError, LaunchProof, ProdIx, RangeIx, SharedMem,
@@ -95,11 +96,12 @@ pub use diff::{
     emit_wgsl_symbolic_grad, emit_wgsl_symbolic_jvp, eval_bwd_diff_fn, eval_symbolic_grad_fn,
 };
 pub use emit_abi::{
-    RootField, RootFieldTy, UnifiedKernelDesc, UnifiedKernelKind, emit_unified_msl, emit_unified_wgsl,
+    RootField, RootFieldTy, UnifiedKernelDesc, UnifiedKernelKind, emit_unified_msl,
+    emit_unified_wgsl,
 };
 pub use emit_lir::{
     CompiledGpuKernel, GpuBackendTarget, LowerGpuError, compile_bound_kernel_verified,
-    lower_bound_kernel_to_hlir,
+    lower_bound_kernel_to_gpu_air,
 };
 pub use entry::{
     AddressMode, Code, Entries, Entry, EntryDesc, Field, FieldKind, Filter, Flat, HostTexture2d,
@@ -119,7 +121,9 @@ pub use layout::{
     make_tv_layout, start_async_copy,
 };
 pub use mat::{Mat2, Mat3, Mat4};
-pub use ray::{Candidate, Hit, HostTlas, ProceduralAabb, Ray, RayFlags, RayQuery, RtHit, Tlas, Triangle};
+pub use ray::{
+    Candidate, Hit, HostTlas, ProceduralAabb, Ray, RayFlags, RayQuery, RtHit, Tlas, Triangle,
+};
 pub use schedule::{
     AxisBinding, BoundKernel, ConfigSpace, FlattenVersion, FlattenedKernelSet, LateConfig,
     LoopAxis, LoopCursor, LoopNest, MAX_BUFFERS as MAX_SCHEDULE_BUFFERS, MAX_CONFIG_CANDIDATES,
@@ -150,11 +154,14 @@ pub mod prelude {
     };
     pub use crate::mat::{Mat2, Mat3, Mat4};
     pub use crate::math::{
-        abs, asfloat, asint, asuint, at, atan2, ceil, cos, cross, distance, dot, exp, exp2, f16tof32, f32tof16,
-        faceforward, floor, fma, frac, fract, length, lerp, ln, log2, mix, normalize, pow, reflect, refract, round,
-        rsqrt, saturate, select, sign, sin, smoothstep, sqrt, step, tan, to_f32, to_u32, trunc,
+        abs, asfloat, asint, asuint, at, atan2, ceil, cos, cross, distance, dot, exp, exp2,
+        f16tof32, f32tof16, faceforward, floor, fma, frac, fract, length, lerp, ln, log2, mix,
+        normalize, pow, reflect, refract, round, rsqrt, saturate, select, sign, sin, smoothstep,
+        sqrt, step, tan, to_f32, to_u32, trunc,
     };
-    pub use crate::ray::{Candidate, Hit, ProceduralAabb, Ray, RayFlags, RayQuery, RtHit, Tlas, Triangle};
+    pub use crate::ray::{
+        Candidate, Hit, ProceduralAabb, Ray, RayFlags, RayQuery, RtHit, Tlas, Triangle,
+    };
     pub use crate::schedule::{
         AxisBinding, BoundKernel, ConfigSpace, FlattenVersion, FlattenedKernelSet, LateConfig,
         LoopAxis, LoopCursor, LoopNest, OptGoal, Schedule, TargetModel, Vendor, VerifiedSchedule,
@@ -162,8 +169,8 @@ pub mod prelude {
     };
     pub use crate::spmd::{SubgroupUniform, Uniform, Varying as SpmdVarying};
     pub use crate::vec::{
-        IVec2, IVec3, IVec4, UVec2, UVec3, UVec4, Vec2, Vec3, Vec4, ivec2, ivec3, ivec4, uvec2, uvec3, uvec4, vec2,
-        vec3, vec4,
+        IVec2, IVec3, IVec4, UVec2, UVec3, UVec4, Vec2, Vec3, Vec4, ivec2, ivec3, ivec4, uvec2,
+        uvec3, uvec4, vec2, vec3, vec4,
     };
     pub use crate::worklist::{AddF32, AddU32, MaxF32, MinF32, Monoid, Worklist, WorklistStats};
 }

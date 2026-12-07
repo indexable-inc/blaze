@@ -1,45 +1,49 @@
 //! Deterministic `#![no_std]` reference evaluator (`eval_f32`) for [`ComputeGraph`].
 //!
 //! Uses explicit caller-supplied [`Alloc`] buffers and a pure IEEE-754 deterministic `exp_f32`
-//! implementation (zero `libm` / `std` dependency) so pre-fusion and post-fusion CIR graphs can
+//! implementation (zero `libm` / `std` dependency) so pre-fusion and post-fusion compute graphs can
 //! be differentially verified bit-for-bit (`Map -> Reduce`) and within `1e-5` (online-softmax
 //! `FusedFlashAttention`).
 
 use core::fmt;
 
-use blaze_own::{AVec, Alloc};
-
-use crate::ir::{
-    BoundaryMode, CirError, ComputeGraph, ComputeOp, ElemOp, MonoidOp, NodeId, ScalarTy,
-    VerifiedGraph,
+use blaze_air::gpu::{
+    BoundaryMode, ComputeGraph, ComputeGraphError, ComputeNodeId, ComputeOp, ElemOp, MonoidOp,
+    ScalarTy, Shape, VerifiedGraph,
 };
+use blaze_own::{AVec, Alloc};
 
 /// Typed error returned by [`eval_f32`] and [`eval_f32_verified`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum EvalError {
-    /// Graph failed CIR verification prior to evaluation.
-    InvalidGraph(CirError),
+    /// Graph failed compute verification prior to evaluation.
+    InvalidGraph(ComputeGraphError),
+    /// Proof belongs to different graph contents.
+    ProofGraphMismatch,
     /// A graph `Input` slot was not supplied in the `inputs` slice.
     MissingInput { slot: u16, provided: usize },
     /// An input slice length did not match the declared tensor element count.
     InputLenMismatch { slot: u16, expected: usize, actual: usize },
     /// Tensor element count exceeded `usize::MAX`.
-    SizeOverflow { node: NodeId },
+    SizeOverflow { node: ComputeNodeId },
 }
 
 impl fmt::Display for EvalError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match *self {
-            Self::InvalidGraph(err) => write!(f, "invalid CIR graph: {err}"),
+            Self::InvalidGraph(err) => write!(f, "invalid compute graph: {err}"),
+            Self::ProofGraphMismatch => {
+                f.write_str("compute graph does not match its evaluation proof")
+            }
             Self::MissingInput { slot, provided } => {
-                write!(f, "missing CIR input slot {slot} (only {provided} inputs provided)")
+                write!(f, "missing compute input slot {slot} (only {provided} inputs provided)")
             }
             Self::InputLenMismatch { slot, expected, actual } => write!(
                 f,
-                "CIR input slot {slot} length mismatch: expected {expected}, got {actual}"
+                "compute input slot {slot} length mismatch: expected {expected}, got {actual}"
             ),
             Self::SizeOverflow { node } => {
-                write!(f, "CIR node {node:?} element count overflows usize")
+                write!(f, "compute node {node:?} element count overflows usize")
             }
         }
     }
@@ -77,15 +81,26 @@ pub fn eval_f32<'a>(
     inputs: &[&[f32]],
     alloc: Alloc<'a>,
 ) -> Result<EvalOutputs<'a>, EvalError> {
-    let proof = graph.verify().map_err(EvalError::InvalidGraph)?;
-    eval_f32_verified(graph, &proof, inputs, alloc)
+    graph.verify().map_err(EvalError::InvalidGraph)?;
+    eval_graph(graph, inputs, alloc)
 }
 
 /// Evaluates an already-verified [`ComputeGraph`] deterministically in `f32` (`verify-once`,
 /// Rule 74).
 pub fn eval_f32_verified<'a>(
     graph: &ComputeGraph<'_>,
-    _proof: &VerifiedGraph,
+    proof: &VerifiedGraph,
+    inputs: &[&[f32]],
+    alloc: Alloc<'a>,
+) -> Result<EvalOutputs<'a>, EvalError> {
+    if proof.digest() != graph.content_id() {
+        return Err(EvalError::ProofGraphMismatch);
+    }
+    eval_graph(graph, inputs, alloc)
+}
+
+fn eval_graph<'a>(
+    graph: &ComputeGraph<'_>,
     inputs: &[&[f32]],
     alloc: Alloc<'a>,
 ) -> Result<EvalOutputs<'a>, EvalError> {
@@ -93,7 +108,7 @@ pub fn eval_f32_verified<'a>(
     let mut values: AVec<'a, AVec<'a, f32>> = AVec::with_capacity_in(nodes.len(), alloc);
 
     for (idx, node) in nodes.iter().enumerate() {
-        let id = NodeId(idx as u32);
+        let id = ComputeNodeId(idx as u32);
         if graph.is_dead(id) {
             values.push(AVec::new_in(alloc));
             continue;
@@ -131,6 +146,7 @@ pub fn eval_f32_verified<'a>(
             ),
             ComputeOp::Softmax { input, axis, rows, cols } => eval_softmax(
                 values[input.index()].as_slice(),
+                node.shape.rank,
                 axis,
                 rows as usize,
                 cols as usize,
@@ -303,13 +319,14 @@ fn eval_matmul<'a>(
 
 fn eval_softmax<'a>(
     input: &[f32],
+    rank: u8,
     axis: u8,
     rows: usize,
     cols: usize,
     alloc: Alloc<'a>,
 ) -> AVec<'a, f32> {
     let mut out = AVec::from_elem_in(0.0_f32, input.len(), alloc);
-    if rows == 1 || axis == 1 {
+    if rank == 1 || axis == 1 {
         for r in 0..rows {
             let base = r * cols;
             let row_in = &input[base..base + cols];
@@ -367,7 +384,7 @@ fn eval_softmax<'a>(
     out
 }
 
-fn reduce_strides(shape: crate::ir::Shape, axis: u8) -> (usize, usize, usize) {
+fn reduce_strides(shape: Shape, axis: u8) -> (usize, usize, usize) {
     let rank = (shape.rank as usize).min(4);
     let ax = axis as usize;
     let mut outer = 1usize;
@@ -384,7 +401,7 @@ fn reduce_strides(shape: crate::ir::Shape, axis: u8) -> (usize, usize, usize) {
 
 fn eval_reduce<'a>(
     input: &[f32],
-    in_shape: crate::ir::Shape,
+    in_shape: Shape,
     op: MonoidOp,
     axis: u8,
     alloc: Alloc<'a>,
@@ -407,7 +424,7 @@ fn eval_reduce<'a>(
 
 fn eval_fused_map_reduce<'a>(
     input: &[f32],
-    in_shape: crate::ir::Shape,
+    in_shape: Shape,
     map_op: ElemOp,
     reduce_op: MonoidOp,
     axis: u8,
@@ -540,8 +557,14 @@ fn eval_flash_attention<'a>(p: FlashEval<'_>, alloc: Alloc<'a>) -> AVec<'a, f32>
 fn cast_f32(x: f32, target: ScalarTy) -> f32 {
     match target {
         ScalarTy::F16 | ScalarTy::Bf16 | ScalarTy::Fp8 | ScalarTy::F32 | ScalarTy::F64 => x,
-        ScalarTy::I32 => (x as i32) as f32,
-        ScalarTy::U32 => (if x < 0.0 { 0.0 } else { x } as u32) as f32,
+        ScalarTy::I8 => x as i8 as f32,
+        ScalarTy::I16 => x as i16 as f32,
+        ScalarTy::I32 => x as i32 as f32,
+        ScalarTy::I64 => x as i64 as f32,
+        ScalarTy::U8 => x as u8 as f32,
+        ScalarTy::U16 => x as u16 as f32,
+        ScalarTy::U32 => x as u32 as f32,
+        ScalarTy::U64 => x as u64 as f32,
         ScalarTy::Bool => {
             if x != 0.0 {
                 1.0
@@ -559,10 +582,12 @@ pub fn exp_f32(x: f32) -> f32 {
     if x.is_nan() {
         return f32::NAN;
     }
-    if x <= -88.722_84 {
+    // Outside this interval the rounded f32 result is already zero or infinity.
+    // Inside it the final cast also handles the subnormal range.
+    if x <= -104.0 {
         return 0.0;
     }
-    if x >= 88.722_84 {
+    if x >= 89.0 {
         return f32::INFINITY;
     }
 
@@ -576,17 +601,17 @@ pub fn exp_f32(x: f32) -> f32 {
     let kf = f64::from(k);
     let r = (xd - kf * LN2_HI) - kf * LN2_LO;
 
-    let p = 1.0
-        + r * (1.0
-            + r * (0.5
-                + r * (1.0 / 6.0
-                    + r * (1.0 / 24.0
-                        + r * (1.0 / 120.0
-                            + r * (1.0 / 720.0
-                                + r * (1.0 / 5_040.0
-                                    + r * (1.0 / 40_320.0 + r * (1.0 / 362_880.0)))))))));
+    let p = 1.0 / 40_320.0 + r * (1.0 / 362_880.0);
+    let p = 1.0 / 5_040.0 + r * p;
+    let p = 1.0 / 720.0 + r * p;
+    let p = 1.0 / 120.0 + r * p;
+    let p = 1.0 / 24.0 + r * p;
+    let p = 1.0 / 6.0 + r * p;
+    let p = 0.5 + r * p;
+    let p = 1.0 + r * p;
+    let p = 1.0 + r * p;
 
-    // `k` lies in [-128, 128], so `k + 1023` is always a normal `f64` exponent.
+    // The reduced exponent is always in the normal f64 range.
     let pow2 = f64::from_bits(((i64::from(k) + 1023) as u64) << 52);
     (p * pow2) as f32
 }
@@ -599,27 +624,22 @@ fn sin_cos_f64(theta: f64) -> (f64, f64) {
     const INV_HALF_PI: f64 = 0.636_619_772_367_581_343_075_535_053_490_06;
 
     let q_float = theta * INV_HALF_PI;
-    let q_i64 = if q_float >= 0.0 {
-        (q_float + 0.5) as i64
-    } else {
-        (q_float - 0.5) as i64
-    };
+    let q_i64 = if q_float >= 0.0 { (q_float + 0.5) as i64 } else { (q_float - 0.5) as i64 };
     let r = theta - (q_i64 as f64) * HALF_PI;
 
     let r2 = r * r;
-    let s = r
-        * (1.0
-            + r2 * (-1.0 / 6.0
-                + r2 * (1.0 / 120.0
-                    + r2 * (-1.0 / 5_040.0
-                        + r2 * (1.0 / 362_880.0
-                            + r2 * (-1.0 / 39_916_800.0 + r2 * (1.0 / 6_227_020_800.0)))))));
-    let c = 1.0
-        + r2 * (-0.5
-            + r2 * (1.0 / 24.0
-                + r2 * (-1.0 / 720.0
-                    + r2 * (1.0 / 40_320.0
-                        + r2 * (-1.0 / 3_628_800.0 + r2 * (1.0 / 479_001_600.0))))));
+    let s = -1.0 / 39_916_800.0 + r2 * (1.0 / 6_227_020_800.0);
+    let s = 1.0 / 362_880.0 + r2 * s;
+    let s = -1.0 / 5_040.0 + r2 * s;
+    let s = 1.0 / 120.0 + r2 * s;
+    let s = -1.0 / 6.0 + r2 * s;
+    let s = r * (1.0 + r2 * s);
+    let c = -1.0 / 3_628_800.0 + r2 * (1.0 / 479_001_600.0);
+    let c = 1.0 / 40_320.0 + r2 * c;
+    let c = -1.0 / 720.0 + r2 * c;
+    let c = 1.0 / 24.0 + r2 * c;
+    let c = -0.5 + r2 * c;
+    let c = 1.0 + r2 * c;
 
     match q_i64.rem_euclid(4) {
         0 => (s, c),
@@ -682,7 +702,7 @@ fn fft_1d_inplace(re: &mut [f64], im: &mut [f64], inverse: bool) {
 /// `[height, width, 2]` (interleaved complex `(re, im)`).
 fn eval_fft2d<'a>(
     input: &[f32],
-    shape: crate::ir::Shape,
+    shape: Shape,
     width: usize,
     height: usize,
     inverse: bool,
@@ -742,7 +762,13 @@ fn eval_fft2d<'a>(
 }
 
 #[inline]
-fn apply_unary_elem_f32(x: f32, map_op: ElemOp, row: usize, col: usize, target_ty: ScalarTy) -> f32 {
+fn apply_unary_elem_f32(
+    x: f32,
+    map_op: ElemOp,
+    row: usize,
+    col: usize,
+    target_ty: ScalarTy,
+) -> f32 {
     match map_op {
         ElemOp::Add => x + x,
         ElemOp::Sub => x - x,

@@ -1,7 +1,7 @@
 //! Symbolic Reverse-Mode (VJP) and Forward-Mode (JVP) Automatic Differentiation on
 //! [`ComputeGraph`].
 //!
-//! Both [`differentiate_reverse`] and [`differentiate_forward`] operate purely on structured CIR
+//! Both [`differentiate_reverse`] and [`differentiate_forward`] operate purely on structured compute
 //! nodes (`#![no_std]`, `#![forbid(unsafe_code)]`, explicit [`Alloc`]) and return a self-contained,
 //! verified [`ComputeGraph`] with algebraic simplification (`0 * x -> 0`, `1 * x -> x`,
 //! `x + 0 -> x`, `x - x -> 0`, scale constant folding).
@@ -9,17 +9,17 @@
 //! Because every differentiated graph is itself a valid [`ComputeGraph`], higher-order symbolic
 //! differentiation (e.g. reverse-over-reverse 2nd derivatives and forward-over-reverse exact
 //! Hessian-vector products) composes directly, evaluates via [`crate::eval::eval_f32`], and lowers
-//! directly to Metal MSL / WGSL via [`crate::lower_gpu::emit_cir_msl`].
+//! directly to Metal MSL / WGSL via [`crate::compute_gpu::emit_compute_msl`].
 
 use core::fmt;
 
+use blaze_air::gpu::{
+    BoundaryMode, ComputeGraph, ComputeGraphError, ComputeNode, ComputeNodeId, ComputeOp, ElemOp,
+    MonoidOp, NumericPolicy, ScalarTy, Shape, VerifiedGraph,
+};
 use blaze_own::{AVec, Alloc};
 
 use crate::eval::{EvalError, EvalOutputs, eval_f32_verified};
-use crate::ir::{
-    BoundaryMode, CirError, ComputeGraph, ComputeNode, ComputeOp, ElemOp, MonoidOp, NodeId,
-    NumericPolicy, ScalarTy, Shape, VerifiedGraph,
-};
 
 /// Symbolic differentiation direction on [`ComputeGraph`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -42,18 +42,18 @@ pub enum DiffError {
     ShapeMismatch,
     /// Input graph has no live nodes or no registered outputs.
     EmptyGraph,
-    /// Valid CIR operation whose exact symbolic derivative requires an op not yet in `ComputeOp`.
+    /// Valid compute operation whose exact symbolic derivative requires an op not yet in `ComputeOp`.
     UnsupportedOp(&'static str),
 }
 
 impl fmt::Display for DiffError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match *self {
-            Self::InvalidNode => f.write_str("CIR diff: invalid or dead node reference"),
-            Self::NonDifferentiableOp => f.write_str("CIR diff: non-differentiable operation"),
-            Self::ShapeMismatch => f.write_str("CIR diff: shape mismatch"),
-            Self::EmptyGraph => f.write_str("CIR diff: empty graph or no outputs"),
-            Self::UnsupportedOp(msg) => write!(f, "CIR diff: unsupported operation ({msg})"),
+            Self::InvalidNode => f.write_str("compute diff: invalid or dead node reference"),
+            Self::NonDifferentiableOp => f.write_str("compute diff: non-differentiable operation"),
+            Self::ShapeMismatch => f.write_str("compute diff: shape mismatch"),
+            Self::EmptyGraph => f.write_str("compute diff: empty graph or no outputs"),
+            Self::UnsupportedOp(msg) => write!(f, "compute diff: unsupported operation ({msg})"),
         }
     }
 }
@@ -69,7 +69,7 @@ pub enum CotangentSeed {
     ExplicitInput,
 }
 
-/// Constant auxiliary matrix kind bound as an extra input slot when a differentiated CIR graph
+/// Constant auxiliary matrix kind bound as an extra input slot when a differentiated compute graph
 /// needs matrix transposition (`I_k @ A^T = A^T`) or non-square row-sum broadcasting
 /// (`W @ 1_{c x c}`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -116,18 +116,18 @@ pub fn fill_aux_matrix<'a>(kind: AuxInputKind, alloc: Alloc<'a>) -> AVec<'a, f32
     }
 }
 
-/// Mapping from a primal graph input [`NodeId`] to its symbolic gradient [`NodeId`] inside a
+/// Mapping from a primal graph input [`ComputeNodeId`] to its symbolic gradient [`ComputeNodeId`] inside a
 /// [`ReverseDiffResult`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct GradEntry {
-    /// Original [`NodeId`] in the input primal graph.
-    pub primal_input: NodeId,
-    /// Cloned primal [`NodeId`] inside [`ReverseDiffResult::graph`].
-    pub cloned_input: NodeId,
+    /// Original [`ComputeNodeId`] in the input primal graph.
+    pub primal_input: ComputeNodeId,
+    /// Cloned primal [`ComputeNodeId`] inside [`ReverseDiffResult::graph`].
+    pub cloned_input: ComputeNodeId,
     /// Runtime input slot number of this primal input.
     pub primal_slot: u16,
-    /// Symbolic gradient [`NodeId`] inside [`ReverseDiffResult::graph`].
-    pub grad_node: NodeId,
+    /// Symbolic gradient [`ComputeNodeId`] inside [`ReverseDiffResult::graph`].
+    pub grad_node: ComputeNodeId,
     /// Index into `graph.outputs()` corresponding to `grad_node`.
     pub output_index: usize,
 }
@@ -135,16 +135,16 @@ pub struct GradEntry {
 /// Result of reverse-mode symbolic differentiation ([`differentiate_reverse`]).
 #[derive(Debug)]
 pub struct ReverseDiffResult<'a> {
-    /// Self-contained, verified CIR graph computing symbolic gradients for every primal input.
+    /// Self-contained, verified compute graph computing symbolic gradients for every primal input.
     /// `graph.outputs()` is ordered identically to `input_grads`.
     pub graph: ComputeGraph<'a>,
     /// Verification proof token for `self.graph`.
     pub verified: VerifiedGraph,
-    /// Primal output [`NodeId`] inside `self.graph`.
-    pub primal_output: NodeId,
+    /// Primal output [`ComputeNodeId`] inside `self.graph`.
+    pub primal_output: ComputeNodeId,
     /// Optional runtime input slot for the explicit upstream cotangent `d_out`.
     pub cotangent_slot: Option<u16>,
-    /// Mapping from each primal input to its symbolic gradient [`NodeId`].
+    /// Mapping from each primal input to its symbolic gradient [`ComputeNodeId`].
     pub input_grads: AVec<'a, GradEntry>,
     /// Constant auxiliary matrix inputs (if any) required by `self.graph`.
     pub aux_inputs: AVec<'a, AuxInput>,
@@ -153,22 +153,16 @@ pub struct ReverseDiffResult<'a> {
 }
 
 impl<'a> ReverseDiffResult<'a> {
-    /// Returns the symbolic gradient [`NodeId`] for original primal input `primal_input`.
+    /// Returns the symbolic gradient [`ComputeNodeId`] for original primal input `primal_input`.
     #[inline]
-    pub fn grad_of(&self, primal_input: NodeId) -> Option<NodeId> {
-        self.input_grads
-            .iter()
-            .find(|e| e.primal_input == primal_input)
-            .map(|e| e.grad_node)
+    pub fn grad_of(&self, primal_input: ComputeNodeId) -> Option<ComputeNodeId> {
+        self.input_grads.iter().find(|e| e.primal_input == primal_input).map(|e| e.grad_node)
     }
 
-    /// Returns the symbolic gradient [`NodeId`] for primal input slot `slot`.
+    /// Returns the symbolic gradient [`ComputeNodeId`] for primal input slot `slot`.
     #[inline]
-    pub fn grad_of_slot(&self, slot: u16) -> Option<NodeId> {
-        self.input_grads
-            .iter()
-            .find(|e| e.primal_slot == slot)
-            .map(|e| e.grad_node)
+    pub fn grad_of_slot(&self, slot: u16) -> Option<ComputeNodeId> {
+        self.input_grads.iter().find(|e| e.primal_slot == slot).map(|e| e.grad_node)
     }
 
     /// Evaluates the reverse-mode gradient graph on `primal_inputs`, automatically filling any
@@ -187,10 +181,8 @@ impl<'a> ReverseDiffResult<'a> {
             aux_bufs.push(fill_aux_matrix(aux.kind, alloc));
         }
 
-        let out_elems = self
-            .graph
-            .node(self.primal_output)
-            .map_or(0usize, |n| n.shape.elem_count() as usize);
+        let out_elems =
+            self.graph.node(self.primal_output).map_or(0usize, |n| n.shape.elem_count() as usize);
         let unit_cotangent: AVec<'b, f32> = if self.cotangent_slot.is_some() && cotangent.is_none()
         {
             AVec::from_elem_in(1.0_f32, out_elems, alloc)
@@ -224,20 +216,20 @@ impl<'a> ReverseDiffResult<'a> {
 /// Mapping from a primal input to its paired tangent input slot in [`ForwardDiffResult`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct TangentInputEntry {
-    pub primal_input: NodeId,
-    pub cloned_input: NodeId,
+    pub primal_input: ComputeNodeId,
+    pub cloned_input: ComputeNodeId,
     pub primal_slot: u16,
-    pub tangent_node: NodeId,
+    pub tangent_node: ComputeNodeId,
     pub tangent_slot: u16,
 }
 
-/// Mapping from an original primal output to its primal and tangent [`NodeId`]s in
+/// Mapping from an original primal output to its primal and tangent [`ComputeNodeId`]s in
 /// [`ForwardDiffResult`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ForwardOutputEntry {
-    pub original_output: NodeId,
-    pub primal_node: NodeId,
-    pub tangent_node: NodeId,
+    pub original_output: ComputeNodeId,
+    pub primal_node: ComputeNodeId,
+    pub tangent_node: ComputeNodeId,
     pub primal_output_index: usize,
     pub tangent_output_index: usize,
 }
@@ -245,14 +237,14 @@ pub struct ForwardOutputEntry {
 /// Result of forward-mode symbolic differentiation ([`differentiate_forward`]).
 #[derive(Debug)]
 pub struct ForwardDiffResult<'a> {
-    /// Self-contained, verified CIR graph computing both primal and tangent outputs.
+    /// Self-contained, verified compute graph computing both primal and tangent outputs.
     /// `graph.outputs()` stores `[primal_0, tangent_0, primal_1, tangent_1, ...]`.
     pub graph: ComputeGraph<'a>,
     /// Verification proof token for `self.graph`.
     pub verified: VerifiedGraph,
     /// Primal input -> tangent input slot bindings.
     pub tangent_inputs: AVec<'a, TangentInputEntry>,
-    /// Primal & tangent output [`NodeId`] pairs.
+    /// Primal & tangent output [`ComputeNodeId`] pairs.
     pub outputs: AVec<'a, ForwardOutputEntry>,
     /// Constant auxiliary matrix inputs (if any) required by `self.graph`.
     pub aux_inputs: AVec<'a, AuxInput>,
@@ -264,10 +256,7 @@ impl<'a> ForwardDiffResult<'a> {
     /// Returns the tangent input slot paired with primal input slot `primal_slot`.
     #[inline]
     pub fn tangent_slot_of(&self, primal_slot: u16) -> Option<u16> {
-        self.tangent_inputs
-            .iter()
-            .find(|e| e.primal_slot == primal_slot)
-            .map(|e| e.tangent_slot)
+        self.tangent_inputs.iter().find(|e| e.primal_slot == primal_slot).map(|e| e.tangent_slot)
     }
 
     /// Evaluates the forward-mode JVP graph given `primal_inputs` and `tangent_inputs` (indexed
@@ -315,7 +304,7 @@ impl<'a> ForwardDiffResult<'a> {
 fn max_input_slot_plus_one(graph: &ComputeGraph<'_>) -> usize {
     let mut max_plus_one = 0usize;
     for (idx, node) in graph.nodes().iter().enumerate() {
-        if graph.is_dead(NodeId(idx as u32)) {
+        if graph.is_dead(ComputeNodeId(idx as u32)) {
             continue;
         }
         if let ComputeOp::Input { slot, .. } = node.op {
@@ -325,16 +314,22 @@ fn max_input_slot_plus_one(graph: &ComputeGraph<'_>) -> usize {
     max_plus_one
 }
 
-fn map_cir_err(err: CirError) -> DiffError {
+fn map_graph_error(err: ComputeGraphError) -> DiffError {
     match err {
-        CirError::EmptyOutputs => DiffError::EmptyGraph,
-        CirError::InvalidNodeRef { .. } | CirError::DeadNodeRef { .. } => DiffError::InvalidNode,
-        CirError::ShapeMismatch { .. }
-        | CirError::InvalidRank { .. }
-        | CirError::InvalidAxis { .. } => DiffError::ShapeMismatch,
-        CirError::InvalidArity { .. }
-        | CirError::PolicyViolation { .. }
-        | CirError::InvalidBound { .. } => DiffError::UnsupportedOp("invalid CIR node semantics"),
+        ComputeGraphError::EmptyOutputs => DiffError::EmptyGraph,
+        ComputeGraphError::InvalidNodeRef { .. } | ComputeGraphError::DeadNodeRef { .. } => {
+            DiffError::InvalidNode
+        }
+        ComputeGraphError::ShapeMismatch { .. }
+        | ComputeGraphError::InvalidRank { .. }
+        | ComputeGraphError::InvalidAxis { .. } => DiffError::ShapeMismatch,
+        ComputeGraphError::InvalidArity { .. }
+        | ComputeGraphError::InputTypeMismatch { .. }
+        | ComputeGraphError::InvalidTileRank { .. }
+        | ComputeGraphError::PolicyViolation { .. }
+        | ComputeGraphError::InvalidBound { .. } => {
+            DiffError::UnsupportedOp("invalid compute node semantics")
+        }
     }
 }
 
@@ -344,13 +339,13 @@ fn map_cir_err(err: CirError) -> DiffError {
 
 #[derive(Clone, Copy, Debug)]
 enum SymVal {
-    /// Exact algebraic zero of the given shape/type (no CIR node emitted until forced).
+    /// Exact algebraic zero of the given shape/type (no compute node emitted until forced).
     Zero { shape: Shape, ty: ScalarTy, policy: NumericPolicy },
     /// Uniform constant tensor holding `val` at every element (free rank/axis broadcast;
     /// materialized on demand via `scale(exp(scale(anchor, 0.0)), val)`).
     Uniform { val: f32, shape: Shape, ty: ScalarTy, policy: NumericPolicy },
-    /// Materialized CIR node inside the builder's `ComputeGraph`.
-    Node(NodeId),
+    /// Materialized compute node inside the builder's `ComputeGraph`.
+    Node(ComputeNodeId),
 }
 
 impl SymVal {
@@ -377,7 +372,7 @@ impl SymVal {
 struct SymBuilder<'a> {
     graph: ComputeGraph<'a>,
     aux_inputs: AVec<'a, AuxInput>,
-    aux_nodes: AVec<'a, NodeId>,
+    aux_nodes: AVec<'a, ComputeNodeId>,
     next_slot: u16,
     simplifications: u32,
 }
@@ -395,10 +390,8 @@ impl<'a> SymBuilder<'a> {
 
     fn alloc_slot(&mut self) -> Result<u16, DiffError> {
         let slot = self.next_slot;
-        self.next_slot = self
-            .next_slot
-            .checked_add(1)
-            .ok_or(DiffError::UnsupportedOp("input slot overflow"))?;
+        self.next_slot =
+            self.next_slot.checked_add(1).ok_or(DiffError::UnsupportedOp("input slot overflow"))?;
         Ok(slot)
     }
 
@@ -416,19 +409,20 @@ impl<'a> SymBuilder<'a> {
 
     /// Extracts `(scale_factor, base_node)` if `id` is `ElemOp::Scale(s)` applied to `base_node`,
     /// otherwise `(1.0, id)`.
-    fn decompose_scale(&self, id: NodeId) -> (f32, NodeId) {
+    fn decompose_scale(&self, id: ComputeNodeId) -> (f32, ComputeNodeId) {
         if let Some(node) = self.graph.node(id)
-            && let ComputeOp::Map { inputs: [inner, _], arity: 1, kind: ElemOp::Scale(bits), .. } =
-                node.op
+            && let ComputeOp::Map {
+                inputs: [inner, _], arity: 1, kind: ElemOp::Scale(bits), ..
+            } = node.op
         {
             return (f32::from_bits(bits), inner);
         }
         (1.0, id)
     }
 
-    /// Materializes any [`SymVal`] as a concrete [`NodeId`] in `self.graph`, using `anchor`
+    /// Materializes any [`SymVal`] as a concrete [`ComputeNodeId`] in `self.graph`, using `anchor`
     /// (which MUST have the same `Shape`) to derive zero/ones tensors without extra input slots.
-    fn materialize(&mut self, v: SymVal, anchor: NodeId) -> NodeId {
+    fn materialize(&mut self, v: SymVal, anchor: ComputeNodeId) -> ComputeNodeId {
         match v {
             SymVal::Node(id) => id,
             SymVal::Zero { ty, policy, .. } => {
@@ -456,7 +450,7 @@ impl<'a> SymBuilder<'a> {
         kind: AuxInputKind,
         ty: ScalarTy,
         policy: NumericPolicy,
-    ) -> Result<NodeId, DiffError> {
+    ) -> Result<ComputeNodeId, DiffError> {
         for (idx, aux) in self.aux_inputs.iter().enumerate() {
             if aux.kind == kind {
                 let node_id = self.aux_nodes[idx];
@@ -526,10 +520,7 @@ impl<'a> SymBuilder<'a> {
                 self.simplifications += 1;
                 other
             }
-            (
-                SymVal::Uniform { val: va, shape, ty, .. },
-                SymVal::Uniform { val: vb, .. },
-            ) => {
+            (SymVal::Uniform { val: va, shape, ty, .. }, SymVal::Uniform { val: vb, .. }) => {
                 self.simplifications += 1;
                 SymVal::uniform(va + vb, shape, ty, policy)
             }
@@ -565,10 +556,7 @@ impl<'a> SymBuilder<'a> {
                 self.simplifications += 1;
                 self.neg(other, policy)
             }
-            (
-                SymVal::Uniform { val: va, shape, ty, .. },
-                SymVal::Uniform { val: vb, .. },
-            ) => {
+            (SymVal::Uniform { val: va, shape, ty, .. }, SymVal::Uniform { val: vb, .. }) => {
                 self.simplifications += 1;
                 SymVal::uniform(va - vb, shape, ty, policy)
             }
@@ -620,14 +608,13 @@ impl<'a> SymBuilder<'a> {
     }
 
     /// Symbolic matrix multiplication (`Zero @ B -> Zero`, `A @ Zero -> Zero`).
-    #[allow(clippy::too_many_arguments)]
     fn matmul(
         &mut self,
         lhs: SymVal,
         rhs: SymVal,
         transpose_rhs: bool,
-        lhs_anchor: NodeId,
-        rhs_anchor: NodeId,
+        lhs_anchor: ComputeNodeId,
+        rhs_anchor: ComputeNodeId,
         out_shape: Shape,
         ty: ScalarTy,
         policy: NumericPolicy,
@@ -642,8 +629,8 @@ impl<'a> SymBuilder<'a> {
     }
 
     /// Exact `{0.0, 1.0}` lower-triangular mask (`col <= row => 1.0`, `col > row => 0.0`) built
-    /// purely from existing CIR ops: `exp(causal_mask(scale(anchor, 0.0)))`.
-    fn lower_tri_mask(&mut self, anchor: NodeId, policy: NumericPolicy) -> NodeId {
+    /// purely from existing compute ops: `exp(causal_mask(scale(anchor, 0.0)))`.
+    fn lower_tri_mask(&mut self, anchor: ComputeNodeId, policy: NumericPolicy) -> ComputeNodeId {
         let zeros = self.graph.scale(anchor, 0.0, policy);
         let masked = self.graph.causal_mask(zeros, policy);
         self.graph.exp(masked, policy)
@@ -655,7 +642,7 @@ impl<'a> SymBuilder<'a> {
     fn transpose_2d(
         &mut self,
         x: SymVal,
-        x_anchor: NodeId,
+        x_anchor: ComputeNodeId,
         rows: u32,
         cols: u32,
         ty: ScalarTy,
@@ -679,7 +666,7 @@ impl<'a> SymBuilder<'a> {
     /// - For rectangular `[rows, cols]` tensors, uses a cached `AuxInputKind::Ones` matrix.
     fn softmax_deriv_2d(
         &mut self,
-        y: NodeId,
+        y: ComputeNodeId,
         v: SymVal,
         axis: u8,
         rows: u32,
@@ -733,11 +720,11 @@ impl<'a> SymBuilder<'a> {
 
 /// Clones a single live primal node into `builder.graph`, remapping its operands through
 /// `primal_map`. For `FusedFlashAttention`, unrolls its exact attention equation into primal
-/// CIR nodes so both forward and reverse differentiation have direct access to `P` and `S`.
+/// compute nodes so both forward and reverse differentiation have direct access to `P` and `S`.
 struct UnrolledFlash {
-    s_scaled: NodeId,
-    p: NodeId,
-    o: NodeId,
+    s_scaled: ComputeNodeId,
+    p: ComputeNodeId,
+    o: ComputeNodeId,
     scale: f32,
     causal: bool,
 }
@@ -745,9 +732,9 @@ struct UnrolledFlash {
 fn clone_primal_node(
     builder: &mut SymBuilder<'_>,
     node: &ComputeNode,
-    primal_map: &[Option<NodeId>],
-) -> Result<(NodeId, Option<UnrolledFlash>), DiffError> {
-    let remap = |id: NodeId| -> Result<NodeId, DiffError> {
+    primal_map: &[Option<ComputeNodeId>],
+) -> Result<(ComputeNodeId, Option<UnrolledFlash>), DiffError> {
+    let remap = |id: ComputeNodeId| -> Result<ComputeNodeId, DiffError> {
         primal_map.get(id.index()).and_then(|&m| m).ok_or(DiffError::InvalidNode)
     };
 
@@ -796,11 +783,8 @@ fn clone_primal_node(
             let scale = f32::from_bits(scale_bits);
             let s = builder.graph.matmul(mq, mk, true, node.policy);
             let s_scaled = builder.graph.scale(s, scale, node.policy);
-            let logits = if causal {
-                builder.graph.causal_mask(s_scaled, node.policy)
-            } else {
-                s_scaled
-            };
+            let logits =
+                if causal { builder.graph.causal_mask(s_scaled, node.policy) } else { s_scaled };
             let p = builder.graph.softmax(logits, 1, node.policy);
             let o = builder.graph.matmul(p, mv, false, node.policy);
             Ok((o, Some(UnrolledFlash { s_scaled, p, o, scale, causal })))
@@ -862,14 +846,14 @@ fn clone_primal_node(
 ///   [`ReverseDiffResult::cotangent_slot`].
 pub fn differentiate_reverse<'a>(
     graph: &ComputeGraph<'_>,
-    output: NodeId,
+    output: ComputeNodeId,
     seed: CotangentSeed,
     alloc: Alloc<'a>,
 ) -> Result<ReverseDiffResult<'a>, DiffError> {
     if graph.nodes().is_empty() {
         return Err(DiffError::EmptyGraph);
     }
-    graph.verify().map_err(map_cir_err)?;
+    graph.verify().map_err(map_graph_error)?;
     if output.index() >= graph.nodes().len() || graph.is_dead(output) {
         return Err(DiffError::InvalidNode);
     }
@@ -895,15 +879,16 @@ pub fn differentiate_reverse<'a>(
     let mut builder = SymBuilder::new(next_slot, alloc);
 
     // 1. Forward pass: clone all live primal inputs and active primal nodes.
-    let mut primal_map: AVec<'a, Option<NodeId>> = AVec::from_elem_in(None, num_nodes, alloc);
+    let mut primal_map: AVec<'a, Option<ComputeNodeId>> =
+        AVec::from_elem_in(None, num_nodes, alloc);
     let mut flash_map: AVec<'a, Option<UnrolledFlash>> = AVec::with_capacity_in(num_nodes, alloc);
     for _ in 0..num_nodes {
         flash_map.push(None);
     }
-    let mut primal_inputs: AVec<'a, (NodeId, NodeId, u16)> = AVec::new_in(alloc);
+    let mut primal_inputs: AVec<'a, (ComputeNodeId, ComputeNodeId, u16)> = AVec::new_in(alloc);
 
     for (idx, node) in graph.nodes().iter().enumerate() {
-        let orig_id = NodeId(idx as u32);
+        let orig_id = ComputeNodeId(idx as u32);
         if graph.is_dead(orig_id) {
             continue;
         }
@@ -1041,16 +1026,7 @@ pub fn differentiate_reverse<'a>(
 
                     // `dB = A^T [k, m] @ dC [m, n]` where `A^T = I_k @ A^T`.
                     let at = builder.transpose_2d(SymVal::Node(pa), pa, m, k, a_ty, policy)?;
-                    let db = builder.matmul(
-                        at,
-                        dy,
-                        false,
-                        pa,
-                        cloned_y,
-                        b_shape,
-                        b_ty,
-                        policy,
-                    );
+                    let db = builder.matmul(at, dy, false, pa, cloned_y, b_shape, b_ty, policy);
                     adjoints[rhs.index()] = builder.add(adjoints[rhs.index()], db, policy);
                 } else {
                     // `C = A [m, k] @ B^T [k, n]` where `B` is `[n, k]`:
@@ -1083,7 +1059,8 @@ pub fn differentiate_reverse<'a>(
                 }
             }
             ComputeOp::Softmax { input, axis, rows, cols } => {
-                let dx = builder.softmax_deriv_2d(cloned_y, dy, axis, rows, cols, node.ty, policy)?;
+                let dx =
+                    builder.softmax_deriv_2d(cloned_y, dy, axis, rows, cols, node.ty, policy)?;
                 adjoints[input.index()] = builder.add(adjoints[input.index()], dx, policy);
             }
             ComputeOp::Reduce { input, op, .. } => {
@@ -1171,18 +1148,15 @@ pub fn differentiate_reverse<'a>(
                     node.ty,
                     policy,
                 );
-                let pt =
-                    builder.transpose_2d(SymVal::Node(flash.p), flash.p, seq_len, seq_len, node.ty, policy)?;
-                let dv = builder.matmul(
-                    pt,
-                    dy,
-                    false,
+                let pt = builder.transpose_2d(
+                    SymVal::Node(flash.p),
                     flash.p,
-                    flash.o,
-                    nd_shape,
+                    seq_len,
+                    seq_len,
                     node.ty,
                     policy,
-                );
+                )?;
+                let dv = builder.matmul(pt, dy, false, flash.p, flash.o, nd_shape, node.ty, policy);
                 adjoints[v.index()] = builder.add(adjoints[v.index()], dv, policy);
 
                 // `P = softmax(logits)` -> `d_logits = P * (dP - rowsum(P * dP))`.
@@ -1214,7 +1188,8 @@ pub fn differentiate_reverse<'a>(
                 );
                 adjoints[q.index()] = builder.add(adjoints[q.index()], dq, policy);
 
-                let dst = builder.transpose_2d(ds, flash.s_scaled, seq_len, seq_len, node.ty, policy)?;
+                let dst =
+                    builder.transpose_2d(ds, flash.s_scaled, seq_len, seq_len, node.ty, policy)?;
                 let dk = builder.matmul(
                     dst,
                     SymVal::Node(pq),
@@ -1322,7 +1297,7 @@ pub fn differentiate_reverse<'a>(
         return Err(DiffError::EmptyGraph);
     }
 
-    let verified = builder.graph.verify().map_err(map_cir_err)?;
+    let verified = builder.graph.verify().map_err(map_graph_error)?;
     Ok(ReverseDiffResult {
         graph: builder.graph,
         verified,
@@ -1351,14 +1326,15 @@ pub fn differentiate_forward<'a>(
     if graph.nodes().is_empty() || graph.outputs().is_empty() {
         return Err(DiffError::EmptyGraph);
     }
-    graph.verify().map_err(map_cir_err)?;
+    graph.verify().map_err(map_graph_error)?;
 
     let num_nodes = graph.nodes().len();
     let next_slot = u16::try_from(max_input_slot_plus_one(graph))
         .map_err(|_| DiffError::UnsupportedOp("too many input slots"))?;
     let mut builder = SymBuilder::new(next_slot, alloc);
 
-    let mut primal_map: AVec<'a, Option<NodeId>> = AVec::from_elem_in(None, num_nodes, alloc);
+    let mut primal_map: AVec<'a, Option<ComputeNodeId>> =
+        AVec::from_elem_in(None, num_nodes, alloc);
     let mut tangents: AVec<'a, SymVal> = AVec::with_capacity_in(num_nodes, alloc);
     for node in graph.nodes() {
         tangents.push(SymVal::zero(node.shape, node.ty, node.policy));
@@ -1366,7 +1342,7 @@ pub fn differentiate_forward<'a>(
     let mut tangent_inputs: AVec<'a, TangentInputEntry> = AVec::new_in(alloc);
 
     for (idx, node) in graph.nodes().iter().enumerate() {
-        let orig_id = NodeId(idx as u32);
+        let orig_id = ComputeNodeId(idx as u32);
         if graph.is_dead(orig_id) {
             continue;
         }
@@ -1472,10 +1448,8 @@ pub fn differentiate_forward<'a>(
                             builder.simplifications += 1;
                             SymVal::zero(node.shape, node.ty, policy)
                         } else if let SymVal::Uniform { val, .. } = dx {
-                            let axis_len = graph.nodes()[input.index()]
-                                .shape
-                                .dim(axis)
-                                .unwrap_or(1) as f32;
+                            let axis_len =
+                                graph.nodes()[input.index()].shape.dim(axis).unwrap_or(1) as f32;
                             builder.simplifications += 1;
                             SymVal::uniform(val * axis_len, node.shape, node.ty, policy)
                         } else {
@@ -1505,7 +1479,9 @@ pub fn differentiate_forward<'a>(
                 let px = primal_map[input.index()].ok_or(DiffError::InvalidNode)?;
                 let mapped_tangent = match map_op {
                     ElemOp::Add => builder.scale(dx, 2.0, policy),
-                    ElemOp::Sub => SymVal::zero(graph.nodes()[input.index()].shape, node.ty, policy),
+                    ElemOp::Sub => {
+                        SymVal::zero(graph.nodes()[input.index()].shape, node.ty, policy)
+                    }
                     ElemOp::Mul => {
                         let x_dx = builder.mul(SymVal::Node(px), dx, policy);
                         builder.scale(x_dx, 2.0, policy)
@@ -1546,8 +1522,10 @@ pub fn differentiate_forward<'a>(
                 let nd_shape = Shape::d2(seq_len, head_dim);
 
                 // `dS = dQ @ K^T + Q @ dK^T`
-                let ds1 = builder.matmul(dq, SymVal::Node(pk), true, pq, pk, nn_shape, node.ty, policy);
-                let ds2 = builder.matmul(SymVal::Node(pq), dk, true, pq, pk, nn_shape, node.ty, policy);
+                let ds1 =
+                    builder.matmul(dq, SymVal::Node(pk), true, pq, pk, nn_shape, node.ty, policy);
+                let ds2 =
+                    builder.matmul(SymVal::Node(pq), dk, true, pq, pk, nn_shape, node.ty, policy);
                 let ds = builder.add(ds1, ds2, policy);
                 let ds_scaled = builder.scale(ds, flash.scale, policy);
                 let d_logits = if flash.causal {
@@ -1558,8 +1536,8 @@ pub fn differentiate_forward<'a>(
                 };
 
                 // `dP = softmax_jvp(P, d_logits)`
-                let dp =
-                    builder.softmax_deriv_2d(flash.p, d_logits, 1, seq_len, seq_len, node.ty, policy)?;
+                let dp = builder
+                    .softmax_deriv_2d(flash.p, d_logits, 1, seq_len, seq_len, node.ty, policy)?;
 
                 // `dO = dP @ V + P @ dV`
                 let do1 = builder.matmul(
@@ -1623,7 +1601,9 @@ pub fn differentiate_forward<'a>(
                 let px = primal_map[input.index()].ok_or(DiffError::InvalidNode)?;
                 let mapped_tangent = match map_op {
                     ElemOp::Add => builder.scale(dx, 2.0, policy),
-                    ElemOp::Sub => SymVal::zero(graph.nodes()[input.index()].shape, node.ty, policy),
+                    ElemOp::Sub => {
+                        SymVal::zero(graph.nodes()[input.index()].shape, node.ty, policy)
+                    }
                     ElemOp::Mul => {
                         let x_dx = builder.mul(SymVal::Node(px), dx, policy);
                         builder.scale(x_dx, 2.0, policy)
@@ -1681,7 +1661,7 @@ pub fn differentiate_forward<'a>(
         });
     }
 
-    let verified = builder.graph.verify().map_err(map_cir_err)?;
+    let verified = builder.graph.verify().map_err(map_graph_error)?;
     Ok(ForwardDiffResult {
         graph: builder.graph,
         verified,

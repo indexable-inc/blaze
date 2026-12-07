@@ -1,46 +1,43 @@
-//! Zero-allocation `#![no_std]` Apple Neural Engine (ANE / NPU) backend for [`ComputeGraph`]:
-//! - Static eligibility verification ([`check_npu_eligible`]) returning a zero-sized [`NpuProof`]
-//!   token (`verify-once`, Rule 74) and refusing dynamic worklists, ragged/sparse index spaces,
-//!   unsupported `f64` tensors, or SRAM-budget overflows with typed [`NpuIneligibleReason`] errors
-//!   (no silent fallback).
-//! - 64-byte row-aligned 4D `NCHW` (`[1, C, 1, S]`) `IOSurface` layout synthesis
-//!   ([`IoSurfaceSpec`], [`iosurface_nchw64_for`]) for zero-copy CPU/GPU/ANE unified memory.
-//! - Live-executable Apple CoreML MIL 1.3 emitter ([`emit_cir_mil`]) targeting `<ios18>` on Apple
-//!   Silicon ANE (`h17g` / M-series):
-//!   - Emits strict MIL 1.3 starting directly at `program(1.3)` with `const()`-bound op attributes
-//!     and zero comments, using row-major contiguous 4D `[1, 1, rows, cols]` fp16 `IOSurface`
-//!     tensors so 2D matrices execute with zero transpose overhead.
-//!   - Lowers [`ComputeOp::MatMul`] to dynamic MIL `matmul` (accepting runtime `IOSurface` inputs).
-//!   - Lowers non-causal default-scale [`ComputeOp::FusedFlashAttention`] directly to Apple's
-//!     native hardware `scaled_dot_product_attention`, and causal / custom-scale variants to the
-//!     verified `matmul -> mul -> [causal mask] -> softmax -> matmul` sequence.
-//!   - Lowers `Softmax`, `Reduce`, `Map`, and `FusedMapReduce` directly to MIL 1.3 primitives.
-//!   - ANE executes IEEE `fp16` on `IOSurface` buffers: `F16`/`Bf16`/`Fp8`/`F32` lower to `fp16`
-//!     tensors in MIL, while `F64` is rejected up front by [`check_npu_eligible`].
+//! Apple Neural Engine eligibility, FP16 IOSurface geometry, and CoreML MIL 1.3 emission.
+//!
+//! The graph proof binds eligibility to the exact graph contents. Tensor arguments and graph
+//! results use the same row-major NCHW geometry as runtime IOSurface buffers.
 
 use core::fmt::{self, Write};
 
-use crate::ir::{
-    ComputeGraph, ComputeNode, ComputeOp, ElemOp, IndexSpace, MonoidOp, NodeId, ScalarTy, Shape,
+use blaze_ids::ContentId;
+
+use blaze_air::gpu::{
+    ComputeGraph, ComputeNode, ComputeNodeId, ComputeOp, ElemOp, IndexSpace, MonoidOp, ScalarTy,
+    Shape,
 };
 
 /// Mandatory `IOSurface` row alignment in bytes for Apple Neural Engine (ANE) unified memory.
 pub const ANE_IOSURFACE_ROW_ALIGN: u32 = 64;
 
+/// Width in bytes of the IEEE FP16 elements used by ANE IOSurfaces.
+pub const ANE_FP16_BYTES: u32 = 2;
+
 /// Typed reason why a [`ComputeGraph`] cannot execute on an NPU / Apple Neural Engine.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum NpuIneligibleReason {
     /// Graph contains a dynamic wave-front [`ComputeOp::Worklist`] unsupported by static NPU graphs.
-    ContainsDynamicWorklist { node: NodeId },
+    ContainsDynamicWorklist { node: ComputeNodeId },
     /// Graph contains a ragged or sparse [`IndexSpace`] unsupported by static dense NPU execution.
-    UnsupportedDynamicIndexSpace { node: NodeId, space: IndexSpace },
+    UnsupportedDynamicIndexSpace { node: ComputeNodeId, space: IndexSpace },
     /// Graph working set exceeds the target NPU's on-chip SRAM capacity.
     ExceedsSramBudget { required: u64, available: u64 },
     /// Graph contains a scalar type (such as `f64`) unsupported by Apple Neural Engine hardware.
-    UnsupportedScalarTy { node: NodeId, ty: ScalarTy },
+    UnsupportedScalarTy { node: ComputeNodeId, ty: ScalarTy },
     /// Graph contains a spectral or stencil op (`Fft2d`, `Stencil2d`, `FusedMapStencil`)
     /// unsupported on static Apple Neural Engine MIL graphs.
-    UnsupportedOp { node: NodeId, op: &'static str },
+    UnsupportedOp { node: ComputeNodeId, op: &'static str },
+    /// ANE cannot bind a zero-extent tensor.
+    EmptyTensor { node: ComputeNodeId },
+    /// A tensor layout or the combined working set exceeds its integer representation.
+    AbiOverflow,
+    /// Two live inputs use the same graph slot and would share a MIL argument name.
+    DuplicateInputSlot { slot: u16 },
     /// Graph has no live nodes or no declared outputs.
     EmptyGraph,
     /// Graph failed structural, shape, or numeric-contract verification.
@@ -54,10 +51,9 @@ impl fmt::Display for NpuIneligibleReason {
                 f,
                 "NPU ineligible: node {node:?} is a dynamic Worklist unsupported on static ANE graphs"
             ),
-            Self::UnsupportedDynamicIndexSpace { node, space } => write!(
-                f,
-                "NPU ineligible: node {node:?} uses dynamic index space {space:?}"
-            ),
+            Self::UnsupportedDynamicIndexSpace { node, space } => {
+                write!(f, "NPU ineligible: node {node:?} uses dynamic index space {space:?}")
+            }
             Self::ExceedsSramBudget { required, available } => write!(
                 f,
                 "NPU ineligible: working set ({required} bytes) exceeds on-chip SRAM budget ({available} bytes)"
@@ -70,9 +66,18 @@ impl fmt::Display for NpuIneligibleReason {
                 f,
                 "NPU ineligible: node {node:?} op `{op}` is unsupported on static ANE graphs"
             ),
+            Self::EmptyTensor { node } => {
+                write!(f, "NPU ineligible: node {node:?} has a zero-extent tensor")
+            }
+            Self::AbiOverflow => {
+                f.write_str("NPU ineligible: FP16 tensor ABI or working set overflows")
+            }
+            Self::DuplicateInputSlot { slot } => {
+                write!(f, "NPU ineligible: duplicate input slot {slot}")
+            }
             Self::EmptyGraph => f.write_str("NPU ineligible: graph has no live nodes or outputs"),
             Self::UnverifiedGraph => {
-                f.write_str("NPU ineligible: graph failed CIR structural verification")
+                f.write_str("NPU ineligible: graph failed compute graph structural verification")
             }
         }
     }
@@ -80,27 +85,46 @@ impl fmt::Display for NpuIneligibleReason {
 
 impl core::error::Error for NpuIneligibleReason {}
 
-/// Zero-sized proof token returned by [`check_npu_eligible`] witnessing that a [`ComputeGraph`]
-/// is verified, static, dense, non-empty, and within the target NPU's on-chip SRAM budget.
+/// Eligibility proof for one exact compute graph and its verified SRAM footprint.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct NpuProof {
-    _private: (),
+    graph_id: ContentId,
+    required_sram_bytes: u64,
 }
 
-/// 4D `NCHW` (`[1, C, 1, S]`) 64-byte channel-row-aligned `IOSurface` geometry for zero-copy
-/// unified-memory sharing between CPU, Metal GPU, and Apple Neural Engine.
+impl NpuProof {
+    pub const fn graph_id(&self) -> ContentId {
+        self.graph_id
+    }
+
+    pub const fn required_sram_bytes(&self) -> u64 {
+        self.required_sram_bytes
+    }
+
+    pub fn matches_graph(&self, graph: &ComputeGraph<'_>) -> bool {
+        self.graph_id == graph.content_id()
+    }
+}
+
+/// Row-major NCHW FP16 geometry shared by MIL and IOSurface bindings.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub struct IoSurfaceSpec {
+pub struct AneTensorAbi {
     pub slot: u16,
     pub n: u32,
     pub c: u32,
     pub h: u32,
     pub w: u32,
+    pub elem_count: usize,
+    pub packed_fp16_bytes: u64,
     pub row_stride_bytes: u32,
     pub total_bytes: u64,
 }
 
-impl IoSurfaceSpec {
+impl AneTensorAbi {
+    const fn dims(self) -> [u32; 4] {
+        [self.n, self.c, self.h, self.w]
+    }
+
     /// Returns a copy of this `IOSurface` spec bound to runtime buffer `slot`.
     #[inline]
     pub const fn with_slot(mut self, slot: u16) -> Self {
@@ -109,11 +133,15 @@ impl IoSurfaceSpec {
     }
 }
 
-/// Typed error returned by [`emit_cir_mil`].
+/// Typed error returned by [`emit_ane_mil`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AneEmitError {
     /// Graph is not eligible for static NPU/ANE execution.
     Ineligible(NpuIneligibleReason),
+    /// The graph contents differ from the eligibility proof.
+    ProofGraphMismatch,
+    /// The requested input or output slot is absent.
+    UnknownSlot { slot: u16 },
     /// Formatting into the caller-supplied [`Write`] sink failed.
     Fmt,
 }
@@ -129,6 +157,8 @@ impl fmt::Display for AneEmitError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match *self {
             Self::Ineligible(reason) => write!(f, "ANE MIL emission refused: {reason}"),
+            Self::ProofGraphMismatch => f.write_str("ANE proof does not match the compute graph"),
+            Self::UnknownSlot { slot } => write!(f, "ANE tensor slot {slot} does not exist"),
             Self::Fmt => f.write_str("ANE MIL emission failed: output formatter error"),
         }
     }
@@ -136,73 +166,39 @@ impl fmt::Display for AneEmitError {
 
 impl core::error::Error for AneEmitError {}
 
-/// Rounds `bytes` up to the next multiple of [`ANE_IOSURFACE_ROW_ALIGN`] (`64` bytes).
-#[inline]
-const fn align_up_64_u64(bytes: u64) -> u64 {
-    const ALIGN: u64 = 64;
-    let rem = bytes % ALIGN;
-    if rem == 0 { bytes } else { bytes.saturating_add(ALIGN - rem) }
-}
-
-/// Maps a [`ScalarTy`] byte width to `u32`.
-#[inline]
-const fn scalar_elem_bytes(ty: ScalarTy) -> u32 {
-    match ty {
-        ScalarTy::Fp8 | ScalarTy::Bool => 1,
-        ScalarTy::F16 | ScalarTy::Bf16 => 2,
-        ScalarTy::F32 | ScalarTy::I32 | ScalarTy::U32 => 4,
-        ScalarTy::F64 => 8,
+/// Derives NCHW geometry and the 64-byte-aligned row stride from a logical shape.
+///
+/// Shapes are right-aligned in NCHW. A scalar is `[1, 1, 1, 1]`, a vector is
+/// `[1, 1, 1, w]`, and a matrix is `[1, 1, rows, cols]`.
+/// Layout fields saturate on overflow. Eligibility rejects any unrepresentable layout.
+pub fn ane_tensor_abi_for(shape: Shape) -> AneTensorAbi {
+    let [d0, d1, d2, d3] = shape.dims;
+    let [n, c, h, w] = match shape.rank {
+        0 => [1, 1, 1, 1],
+        1 => [1, 1, 1, d0],
+        2 => [1, 1, d0, d1],
+        3 => [1, d0, d1, d2],
+        _ => [d0, d1, d2, d3],
+    };
+    let rows = u64::from(n).saturating_mul(u64::from(c)).saturating_mul(u64::from(h));
+    let elems = rows.saturating_mul(u64::from(w));
+    let fp16_bytes = u64::from(ANE_FP16_BYTES);
+    let align = u64::from(ANE_IOSURFACE_ROW_ALIGN);
+    let stride = (u64::from(w) * fp16_bytes).div_ceil(align) * align;
+    AneTensorAbi {
+        slot: 0,
+        n,
+        c,
+        h,
+        w,
+        elem_count: usize::try_from(elems).unwrap_or(usize::MAX),
+        packed_fp16_bytes: elems.saturating_mul(fp16_bytes),
+        row_stride_bytes: u32::try_from(stride).unwrap_or(u32::MAX),
+        total_bytes: rows.saturating_mul(stride),
     }
 }
 
-/// Computes the exact 64-byte channel-row-aligned 4D `NCHW` (`[1, C, 1, S]`) `IOSurface` layout
-/// for `shape` and element width `elem_bytes`.
-///
-/// Mapping by tensor rank:
-/// - Rank 0 (scalar): `[1, 1, 1, 1]`
-/// - Rank 1 (`[S]`): `[1, 1, 1, S]`
-/// - Rank 2 (`[S, C]`, e.g. `[seq_len, head_dim]` or `[M, K]`): `[1, C, 1, S]`
-/// - Rank 3 (`[H, C, S]`): `[1, C, H, S]`
-/// - Rank 4 (`[N, C, H, W]`): `[N, C, H, W]`
-///
-/// Each channel row of `W` elements is padded up to a multiple of 64 bytes (`row_stride_bytes`),
-/// and `total_bytes = N * C * H * row_stride_bytes`.
-pub fn iosurface_nchw64_for(shape: Shape, elem_bytes: u32) -> IoSurfaceSpec {
-    let (n, c, h, w) = match shape.rank {
-        0 => (1, 1, 1, 1),
-        1 => (1, 1, 1, shape.dims[0].max(1)),
-        2 => (1, shape.dims[1].max(1), 1, shape.dims[0].max(1)),
-        3 => (1, shape.dims[1].max(1), shape.dims[0].max(1), shape.dims[2].max(1)),
-        _ => (
-            shape.dims[0].max(1),
-            shape.dims[1].max(1),
-            shape.dims[2].max(1),
-            shape.dims[3].max(1),
-        ),
-    };
-    let elem = elem_bytes.max(1);
-    let raw_row = u64::from(w).saturating_mul(u64::from(elem));
-    let aligned_row = align_up_64_u64(raw_row);
-    let row_stride_bytes = u32::try_from(aligned_row).unwrap_or(u32::MAX);
-    let total_bytes = u64::from(n)
-        .saturating_mul(u64::from(c))
-        .saturating_mul(u64::from(h))
-        .saturating_mul(aligned_row);
-
-    IoSurfaceSpec { slot: 0, n, c, h, w, row_stride_bytes, total_bytes }
-}
-
-/// Verifies that `graph` is eligible for static Apple Neural Engine / NPU execution within
-/// `sram_bytes` of on-chip SRAM, returning a zero-sized [`NpuProof`] token on success.
-///
-/// Refuses:
-/// - Empty graphs ([`NpuIneligibleReason::EmptyGraph`])
-/// - Unverified / malformed graphs ([`NpuIneligibleReason::UnverifiedGraph`])
-/// - Dynamic [`ComputeOp::Worklist`] nodes ([`NpuIneligibleReason::ContainsDynamicWorklist`])
-/// - Ragged/sparse [`IndexSpace`] nodes ([`NpuIneligibleReason::UnsupportedDynamicIndexSpace`])
-/// - `ScalarTy::F64` nodes ([`NpuIneligibleReason::UnsupportedScalarTy`]) — ANE executes IEEE `fp16`
-/// - Graphs whose 64-byte-aligned `IOSurface` live working set exceeds `sram_bytes`
-///   ([`NpuIneligibleReason::ExceedsSramBudget`]).
+/// Verifies a static dense graph and accounts for every live tensor in its FP16 footprint.
 pub fn check_npu_eligible(
     graph: &ComputeGraph<'_>,
     sram_bytes: u64,
@@ -210,20 +206,32 @@ pub fn check_npu_eligible(
     if graph.outputs().is_empty() || graph.live_node_count() == 0 {
         return Err(NpuIneligibleReason::EmptyGraph);
     }
-    if graph.verify().is_err() {
-        return Err(NpuIneligibleReason::UnverifiedGraph);
+    let verified = graph.verify().map_err(|_| NpuIneligibleReason::UnverifiedGraph)?;
+    if u16::try_from(graph.outputs().len() - 1).is_err() {
+        return Err(NpuIneligibleReason::AbiOverflow);
     }
 
     let mut required_sram: u64 = 0;
+    const SLOT_WORDS: usize = (u16::MAX as usize + 1) / u64::BITS as usize;
+    let mut input_slots = [0u64; SLOT_WORDS];
     for (idx, node) in graph.nodes().iter().enumerate() {
-        let id = NodeId(u32::try_from(idx).unwrap_or(u32::MAX));
+        let id = ComputeNodeId(u32::try_from(idx).unwrap_or(u32::MAX));
         if graph.is_dead(id) {
             continue;
         }
-        if node.ty == ScalarTy::F64 {
+        if !node.ty.is_ane_supported() {
             return Err(NpuIneligibleReason::UnsupportedScalarTy { node: id, ty: node.ty });
         }
         match node.op {
+            ComputeOp::Input { slot, .. } => {
+                let slot_index = usize::from(slot);
+                let word = &mut input_slots[slot_index / u64::BITS as usize];
+                let bit = 1u64 << (slot_index % u64::BITS as usize);
+                if *word & bit != 0 {
+                    return Err(NpuIneligibleReason::DuplicateInputSlot { slot });
+                }
+                *word |= bit;
+            }
             ComputeOp::Worklist { .. } => {
                 return Err(NpuIneligibleReason::ContainsDynamicWorklist { node: id });
             }
@@ -242,8 +250,7 @@ pub fn check_npu_eligible(
             ComputeOp::FusedMapStencil { .. } => {
                 return Err(NpuIneligibleReason::UnsupportedOp { node: id, op: "FusedMapStencil" });
             }
-            ComputeOp::Input { .. }
-            | ComputeOp::Map { space: IndexSpace::Dense { .. }, .. }
+            ComputeOp::Map { space: IndexSpace::Dense { .. }, .. }
             | ComputeOp::MatMul { .. }
             | ComputeOp::Softmax { .. }
             | ComputeOp::Reduce { .. }
@@ -251,8 +258,22 @@ pub fn check_npu_eligible(
             | ComputeOp::FusedMapReduce { .. } => {}
         }
 
-        let spec = iosurface_nchw64_for(node.shape, scalar_elem_bytes(node.ty));
-        required_sram = required_sram.saturating_add(spec.total_bytes);
+        let abi = ane_tensor_abi_for(node.shape);
+        let dims = abi.dims();
+        if dims.contains(&0) {
+            return Err(NpuIneligibleReason::EmptyTensor { node: id });
+        }
+        let packed_elems = abi.packed_fp16_bytes / u64::from(ANE_FP16_BYTES);
+        if dims.into_iter().any(|dim| i32::try_from(dim).is_err())
+            || abi.packed_fp16_bytes == u64::MAX
+            || u64::try_from(abi.elem_count).ok() != Some(packed_elems)
+            || abi.row_stride_bytes == u32::MAX
+            || abi.total_bytes == u64::MAX
+        {
+            return Err(NpuIneligibleReason::AbiOverflow);
+        }
+        required_sram =
+            required_sram.checked_add(abi.total_bytes).ok_or(NpuIneligibleReason::AbiOverflow)?;
     }
 
     if required_sram > sram_bytes {
@@ -262,7 +283,7 @@ pub fn check_npu_eligible(
         });
     }
 
-    Ok(NpuProof { _private: () })
+    Ok(NpuProof { graph_id: verified.digest(), required_sram_bytes: required_sram })
 }
 
 // ============================================================================
@@ -272,7 +293,7 @@ pub fn check_npu_eligible(
 /// Zero-alloc SSA variable name formatter (`in<slot>` for inputs, `v<id>` for computed nodes).
 struct MilVar<'g, 'a> {
     graph: &'g ComputeGraph<'a>,
-    id: NodeId,
+    id: ComputeNodeId,
 }
 
 impl fmt::Display for MilVar<'_, '_> {
@@ -327,20 +348,6 @@ fn inv_sqrt_u32(n: u32) -> f32 {
     y
 }
 
-/// Maps a CIR [`ScalarTy`] to its Apple Neural Engine MIL 1.3 tensor element type.
-///
-/// Apple Neural Engine hardware (`h17g` / M-series) executes IEEE `fp16` natively on `IOSurface`
-/// buffers for `matmul` and `scaled_dot_product_attention`, so `F16`, `Bf16`, `Fp8`, and `F32`
-/// lower to `fp16` in MIL (`F64` is rejected up front by [`check_npu_eligible`]).
-#[inline]
-const fn mil_scalar_ty(ty: ScalarTy) -> &'static str {
-    match ty {
-        ScalarTy::F16 | ScalarTy::Bf16 | ScalarTy::Fp8 | ScalarTy::F32 | ScalarTy::F64 => "fp16",
-        ScalarTy::I32 | ScalarTy::U32 => "int32",
-        ScalarTy::Bool => "bool",
-    }
-}
-
 #[inline]
 const fn mil_reduce_op(op: MonoidOp) -> &'static str {
     match op {
@@ -351,34 +358,7 @@ const fn mil_reduce_op(op: MonoidOp) -> &'static str {
     }
 }
 
-/// Maps a CIR [`Shape`] to row-major contiguous 4D MIL tensor dimensions:
-/// - Rank 0 (scalar): `[1, 1, 1, 1]`
-/// - Rank 1 (`[len]`): `[1, 1, 1, len]`
-/// - Rank 2 (`[rows, cols]`): `[1, 1, rows, cols]` (directly row-major contiguous in `IOSurface`)
-/// - Rank 3 (`[d0, d1, d2]`): `[1, d0, d1, d2]`
-/// - Rank 4 (`[d0, d1, d2, d3]`): `[d0, d1, d2, d3]`
-#[inline]
-const fn nz_u32(v: u32) -> u32 {
-    if v == 0 { 1 } else { v }
-}
-
-#[inline]
-const fn mil_shape_4d(shape: Shape) -> [u32; 4] {
-    match shape.rank {
-        0 => [1, 1, 1, 1],
-        1 => [1, 1, 1, nz_u32(shape.dims[0])],
-        2 => [1, 1, nz_u32(shape.dims[0]), nz_u32(shape.dims[1])],
-        3 => [1, nz_u32(shape.dims[0]), nz_u32(shape.dims[1]), nz_u32(shape.dims[2])],
-        _ => [
-            nz_u32(shape.dims[0]),
-            nz_u32(shape.dims[1]),
-            nz_u32(shape.dims[2]),
-            nz_u32(shape.dims[3]),
-        ],
-    }
-}
-
-/// Maps a logical CIR axis into the corresponding 4D MIL axis for [`mil_shape_4d`].
+/// Maps a logical tensor axis to its right-aligned MIL axis.
 #[inline]
 const fn mil_axis_4d(in_shape: Shape, axis: u8) -> i32 {
     match in_shape.rank {
@@ -408,21 +388,16 @@ const fn mil_axis_4d(in_shape: Shape, axis: u8) -> i32 {
 /// into `out`.
 ///
 /// The emitted MIL starts directly with `program(1.3)` (no comments), binds all op attributes as
-/// `const()` SSA values, and uses row-major contiguous 4D `[1, 1, rows, cols]` `fp16` tensors so
-/// Apple's live ANE compiler (`_ANEInMemoryModelDescriptor::modelWithMILText:weights:optionsPlist:`)
-/// compiles and loads it with zero post-processing.
+/// `const()` SSA values, and uses row-major FP16 tensors. Matrix arguments use
+/// `[1, 1, rows, cols]` in both the MIL signature and the IOSurface binding.
 ///
-/// Calls [`check_npu_eligible`] first and refuses any dynamic [`ComputeOp::Worklist`],
-/// ragged/sparse [`IndexSpace`], `f64` tensor, unverified graph, or SRAM-exceeding graph with a
-/// typed [`AneEmitError::Ineligible`] error (never falling back silently).
-pub fn emit_cir_mil<W: Write>(
+/// The proof must come from eligibility checking the same graph.
+pub fn emit_ane_mil<W: Write>(
     graph: &ComputeGraph<'_>,
-    name: &str,
-    sram_bytes: u64,
+    proof: &NpuProof,
     out: &mut W,
-) -> Result<NpuProof, AneEmitError> {
-    let _ = name;
-    let proof = check_npu_eligible(graph, sram_bytes).map_err(AneEmitError::Ineligible)?;
+) -> Result<(), AneEmitError> {
+    require_matching_graph(graph, proof)?;
 
     writeln!(out, "program(1.3)")?;
     writeln!(
@@ -433,30 +408,18 @@ pub fn emit_cir_mil<W: Write>(
 
     // Function signature: `func main<ios18>(tensor<fp16, [d0, d1, d2, d3]> in0, ...) {`
     write!(out, "    func main<ios18>(")?;
-    let mut first_param = true;
-    for (idx, node) in graph.nodes().iter().enumerate() {
-        let id = NodeId(u32::try_from(idx).unwrap_or(u32::MAX));
-        if graph.is_dead(id) {
-            continue;
+    for (index, (slot, shape)) in live_inputs(graph).enumerate() {
+        if index != 0 {
+            write!(out, ", ")?;
         }
-        if let ComputeOp::Input { slot, shape, ty } = node.op {
-            if !first_param {
-                write!(out, ", ")?;
-            }
-            first_param = false;
-            let [d0, d1, d2, d3] = mil_shape_4d(shape);
-            write!(
-                out,
-                "tensor<{}, [{d0}, {d1}, {d2}, {d3}]> in{slot}",
-                mil_scalar_ty(ty),
-            )?;
-        }
+        let [d0, d1, d2, d3] = ane_tensor_abi_for(shape).dims();
+        write!(out, "tensor<fp16, [{d0}, {d1}, {d2}, {d3}]> in{slot}")?;
     }
     writeln!(out, ") {{")?;
 
     // Emit every live compute node in topological order.
     for (idx, node) in graph.nodes().iter().enumerate() {
-        let id = NodeId(u32::try_from(idx).unwrap_or(u32::MAX));
+        let id = ComputeNodeId(u32::try_from(idx).unwrap_or(u32::MAX));
         if graph.is_dead(id) {
             continue;
         }
@@ -475,23 +438,67 @@ pub fn emit_cir_mil<W: Write>(
     writeln!(out, ");")?;
     writeln!(out, "}}")?;
 
-    Ok(proof)
+    Ok(())
+}
+
+fn require_matching_graph(graph: &ComputeGraph<'_>, proof: &NpuProof) -> Result<(), AneEmitError> {
+    if proof.matches_graph(graph) { Ok(()) } else { Err(AneEmitError::ProofGraphMismatch) }
+}
+
+/// Returns the IOSurface ABI for a live graph input. The returned `slot` is the input's
+/// position in the emitted MIL signature, which the ANE runtime uses for binding.
+pub fn ane_input_abi(
+    graph: &ComputeGraph<'_>,
+    proof: &NpuProof,
+    graph_slot: u16,
+) -> Result<AneTensorAbi, AneEmitError> {
+    require_matching_graph(graph, proof)?;
+    for (index, (input, shape)) in live_inputs(graph).enumerate() {
+        if input == graph_slot {
+            let slot = u16::try_from(index)
+                .map_err(|_| AneEmitError::Ineligible(NpuIneligibleReason::AbiOverflow))?;
+            return Ok(ane_tensor_abi_for(shape).with_slot(slot));
+        }
+    }
+    Err(AneEmitError::UnknownSlot { slot: graph_slot })
+}
+
+fn live_inputs<'g>(graph: &'g ComputeGraph<'_>) -> impl Iterator<Item = (u16, Shape)> + 'g {
+    graph.nodes().iter().zip(graph.dead_flags()).filter_map(|(node, &dead)| match node.op {
+        ComputeOp::Input { slot, .. } if !dead => Some((slot, node.shape)),
+        _ => None,
+    })
+}
+
+/// Returns the IOSurface ABI for a result by its position in the MIL return tuple.
+pub fn ane_output_abi(
+    graph: &ComputeGraph<'_>,
+    proof: &NpuProof,
+    slot: u16,
+) -> Result<AneTensorAbi, AneEmitError> {
+    require_matching_graph(graph, proof)?;
+    let node = graph
+        .outputs()
+        .get(usize::from(slot))
+        .and_then(|&id| graph.node(id))
+        .ok_or(AneEmitError::UnknownSlot { slot })?;
+    Ok(ane_tensor_abi_for(node.shape).with_slot(slot))
 }
 
 fn emit_mil_node<W: Write>(
     graph: &ComputeGraph<'_>,
-    id: NodeId,
+    id: ComputeNodeId,
     node: &ComputeNode,
     out: &mut W,
 ) -> Result<(), AneEmitError> {
-    let ty = mil_scalar_ty(node.ty);
-    let out_dims = mil_shape_4d(node.shape);
+    let ty = "fp16";
+    let out_dims @ [o0, o1, o2, o3] = ane_tensor_abi_for(node.shape).dims();
     let v = id.0;
 
     match node.op {
         ComputeOp::Input { .. } => Ok(()),
 
-        ComputeOp::MatMul { lhs, rhs, m, n, k: _, transpose_rhs } => {
+        ComputeOp::MatMul { lhs, rhs, transpose_rhs, .. } => {
             let lhs_v = MilVar { graph, id: lhs };
             let rhs_v = MilVar { graph, id: rhs };
             let ty_val = if transpose_rhs { "true" } else { "false" };
@@ -505,7 +512,7 @@ fn emit_mil_node<W: Write>(
             )?;
             writeln!(
                 out,
-                "        tensor<{ty}, [1, 1, {m}, {n}]> v{v} = matmul(transpose_x=v{v}_tx, transpose_y=v{v}_ty, x={lhs_v}, y={rhs_v})[name=string(\"v{v}\")];"
+                "        tensor<{ty}, [{o0}, {o1}, {o2}, {o3}]> v{v} = matmul(transpose_x=v{v}_tx, transpose_y=v{v}_ty, x={lhs_v}, y={rhs_v})[name=string(\"v{v}\")];"
             )?;
             Ok(())
         }
@@ -535,11 +542,13 @@ fn emit_mil_node<W: Write>(
             if !causal && is_default_scale {
                 writeln!(
                     out,
-                    "        tensor<{ty}, [1, 1, {seq_len}, {head_dim}]> v{v} = scaled_dot_product_attention(query={q_v}, key={k_v}, value={v_v})[name=string(\"v{v}\")];"
+                    "        tensor<{ty}, [{o0}, {o1}, {o2}, {o3}]> v{v} = scaled_dot_product_attention(query={q_v}, key={k_v}, value={v_v})[name=string(\"v{v}\")];"
                 )?;
                 return Ok(());
             }
 
+            let logits_dims @ [l0, l1, l2, l3] =
+                ane_tensor_abi_for(Shape::d2(seq_len, seq_len)).dims();
             let scale = MilF32(scale_f32);
             writeln!(
                 out,
@@ -551,7 +560,7 @@ fn emit_mil_node<W: Write>(
             )?;
             writeln!(
                 out,
-                "        tensor<{ty}, [1, 1, {seq_len}, {seq_len}]> v{v}_qk = matmul(transpose_x=v{v}_qk_tx, transpose_y=v{v}_qk_ty, x={q_v}, y={k_v})[name=string(\"v{v}_qk\")];"
+                "        tensor<{ty}, [{l0}, {l1}, {l2}, {l3}]> v{v}_qk = matmul(transpose_x=v{v}_qk_tx, transpose_y=v{v}_qk_ty, x={q_v}, y={k_v})[name=string(\"v{v}_qk\")];"
             )?;
             writeln!(
                 out,
@@ -559,19 +568,12 @@ fn emit_mil_node<W: Write>(
             )?;
             writeln!(
                 out,
-                "        tensor<{ty}, [1, 1, {seq_len}, {seq_len}]> v{v}_scaled = mul(x=v{v}_qk, y=v{v}_scale)[name=string(\"v{v}_scaled\")];"
+                "        tensor<{ty}, [{l0}, {l1}, {l2}, {l3}]> v{v}_scaled = mul(x=v{v}_qk, y=v{v}_scale)[name=string(\"v{v}_scaled\")];"
             )?;
 
             let logits_suffix = if causal {
                 let scaled_var = SuffixedVar(v, "_scaled");
-                emit_mil_causal_mask_add(
-                    ty,
-                    [1, 1, seq_len, seq_len],
-                    v,
-                    &scaled_var,
-                    "_logits",
-                    out,
-                )?;
+                emit_mil_causal_mask_add(ty, logits_dims, v, &scaled_var, "_logits", out)?;
                 "_logits"
             } else {
                 "_scaled"
@@ -583,7 +585,7 @@ fn emit_mil_node<W: Write>(
             )?;
             writeln!(
                 out,
-                "        tensor<{ty}, [1, 1, {seq_len}, {seq_len}]> v{v}_probs = softmax(axis=v{v}_smax, x=v{v}{logits_suffix})[name=string(\"v{v}_probs\")];"
+                "        tensor<{ty}, [{l0}, {l1}, {l2}, {l3}]> v{v}_probs = softmax(axis=v{v}_smax, x=v{v}{logits_suffix})[name=string(\"v{v}_probs\")];"
             )?;
             writeln!(
                 out,
@@ -595,7 +597,7 @@ fn emit_mil_node<W: Write>(
             )?;
             writeln!(
                 out,
-                "        tensor<{ty}, [1, 1, {seq_len}, {head_dim}]> v{v} = matmul(transpose_x=v{v}_pv_tx, transpose_y=v{v}_pv_ty, x=v{v}_probs, y={v_v})[name=string(\"v{v}\")];"
+                "        tensor<{ty}, [{o0}, {o1}, {o2}, {o3}]> v{v} = matmul(transpose_x=v{v}_pv_tx, transpose_y=v{v}_pv_ty, x=v{v}_probs, y={v_v})[name=string(\"v{v}\")];"
             )?;
             Ok(())
         }
@@ -635,7 +637,7 @@ fn emit_mil_node<W: Write>(
         ComputeOp::FusedMapReduce { input, map_op, reduce_op, axis } => {
             let in_v = MilVar { graph, id: input };
             let in_shape = graph.node(input).map_or(node.shape, |n| n.shape);
-            let in_dims = mil_shape_4d(in_shape);
+            let in_dims = ane_tensor_abi_for(in_shape).dims();
             emit_mil_elem_op(map_op, ty, in_dims, &in_v, &in_v, v, "_mapped", out)?;
             let mapped_name = SuffixedVar(v, "_mapped");
             emit_mil_reduce(ty, in_shape, out_dims, axis, reduce_op, &mapped_name, v, out)
@@ -683,7 +685,7 @@ fn emit_mil_reduce<W: Write, X: fmt::Display>(
     v: u32,
     out: &mut W,
 ) -> Result<(), AneEmitError> {
-    let in_dims = mil_shape_4d(in_shape);
+    let in_dims = ane_tensor_abi_for(in_shape).dims();
     let mil_axis = mil_axis_4d(in_shape, axis);
     let dim_idx = if mil_axis < 0 { 3usize } else { mil_axis as usize };
     let mut red_dims = in_dims;
@@ -694,10 +696,7 @@ fn emit_mil_reduce<W: Write, X: fmt::Display>(
         out,
         "        tensor<int32, [1]> v{v}_ax = const()[name=string(\"v{v}_ax\"), val=tensor<int32, [1]>([{mil_axis}])];"
     )?;
-    writeln!(
-        out,
-        "        bool v{v}_kd = const()[name=string(\"v{v}_kd\"), val=bool(true)];"
-    )?;
+    writeln!(out, "        bool v{v}_kd = const()[name=string(\"v{v}_kd\"), val=bool(true)];")?;
     let [r0, r1, r2, r3] = red_dims;
     if red_dims == out_dims {
         writeln!(

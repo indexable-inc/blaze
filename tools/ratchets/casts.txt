@@ -34,7 +34,6 @@ blaze-cad-picture	103
 blaze-cas	367
 blaze-cert	14
 blaze-check	105
-blaze-cir	152
 blaze-cli	815
 blaze-cli-spec	9
 blaze-code	99

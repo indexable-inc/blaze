@@ -1,6 +1,8 @@
 //! Rung 1 AIR: typed columns, an allocation-preserving stage transition, and a
 //! check-once interpreter. Unsupported source constructs are explicit errors.
 #![no_std]
+#![feature(allocator_api, custom_inner_attributes, register_tool)]
+#![register_tool(blaze)]
 #![deny(unsafe_code)]
 
 extern crate alloc;
@@ -12,6 +14,7 @@ use core::marker::PhantomData;
 #[path = "compile/mod.rs"]
 mod compiler;
 pub mod borrow;
+pub mod gpu;
 pub mod native;
 mod record;
 mod sink;

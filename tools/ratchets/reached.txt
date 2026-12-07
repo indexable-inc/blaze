@@ -5,7 +5,7 @@
 # by scripts/src/bin/thirdparty.rs (`{"command": "write"}`), and its `check` refuses a
 # list that is not as `write` writes it; read by the ambient tool's no_std check (D173).
 # crate	third_party	depends_on
-crates/blaze-air	0	crates/blaze-code,crates/blaze-emit,crates/blaze-format,crates/blaze-launch-rt,crates/blaze-lir,crates/blaze-own,crates/blaze-tier,crates/blaze-zir
+crates/blaze-air	0	crates/blaze-code,crates/blaze-emit,crates/blaze-format,crates/blaze-ids,crates/blaze-launch-rt,crates/blaze-lir,crates/blaze-own,crates/blaze-tier,crates/blaze-zir
 crates/blaze-algebra	0	crates/blaze-hash,crates/blaze-math,crates/blaze-own
 crates/blaze-alloc-count	0	-
 crates/blaze-answer	0	crates/blaze-drive,crates/blaze-id,crates/blaze-own

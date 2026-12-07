@@ -1,551 +1,26 @@
-//! Structured Compute IR (`blaze-cir`): graph nodes, index spaces, shapes, scalar types,
-//! algebraic reduction monoids, numeric contracts, verification, and static cost estimation.
+//! Structured GPU/ANE compute graphs and Finch looplets for Stage A AIR.
+//!
+//! Scalar types, shapes, policies, and operators have their canonical home in the parent module.
 
 use core::alloc::Allocator;
 use core::fmt;
-use core::ops::{BitAnd, BitOr};
 
 use blaze_ids::{ContentId, Hasher};
-use blaze_own::{AVec, Alloc, BrandedAlloc, DropWith, UnmanagedVec};
+use blaze_own::{AVec, Alloc, BrandedAlloc, DropWith, LinearGuard, UnmanagedVec};
 
-/// Structured iteration domain for elementwise and sparse/ragged compute operations.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum IndexSpace {
-    /// Contiguous 1D..ND dense iteration space of `len` logical elements.
-    Dense { len: u32 },
-    /// Variable-length row iteration space (e.g. ragged token batches / varlen attention).
-    Ragged { rows: u32, max_row_len: u32 },
-    /// Compressed sparse iteration space (CSR/CSC) with `rows` rows and `nnz` non-zeros.
-    Sparse { rows: u32, nnz: u32 },
-}
-
-impl IndexSpace {
-    /// Upper bound on logical elements visited by this index space.
-    #[inline]
-    pub const fn elem_bound(self) -> u64 {
-        match self {
-            Self::Dense { len } => len as u64,
-            Self::Ragged { rows, max_row_len } => (rows as u64) * (max_row_len as u64),
-            Self::Sparse { nnz, .. } => nnz as u64,
-        }
-    }
-
-    /// Lossless bridge from legacy [`IndexSpace`] into Finch's 8-Looplet algebra ([`LoopletNode`]).
-    ///
-    /// - `Dense { len }` -> contiguous unit-stride [`LoopletKind::Lookup`] over `[0, len)`.
-    /// - `Ragged { rows, max_row_len }` -> sequential [`LoopletKind::Stepper`] with row-stride hint.
-    /// - `Sparse { rows, nnz }` -> galloping [`LoopletKind::Jumper`] with average gap stride hint.
-    #[inline]
-    pub const fn to_looplet(self) -> LoopletNode {
-        match self {
-            Self::Dense { len } => LoopletNode {
-                lo: 0,
-                hi: len,
-                kind: LoopletKind::Lookup { buf_slot: 0, stride: 1, offset: 0 },
-            },
-            Self::Ragged { rows, max_row_len } => {
-                let bound = rows.saturating_mul(max_row_len);
-                let stride_hint = if max_row_len == 0 { 1 } else { max_row_len };
-                LoopletNode {
-                    lo: 0,
-                    hi: bound,
-                    kind: LoopletKind::Stepper {
-                        idx_slot: 1,
-                        val_slot: 0,
-                        pos: 0,
-                        nnz: bound,
-                        stride_hint,
-                    },
-                }
-            }
-            Self::Sparse { rows, nnz } => {
-                let stride_hint = if nnz == 0 {
-                    if rows == 0 { 1 } else { rows }
-                } else {
-                    let q = rows / nnz;
-                    if q == 0 { 1 } else { q }
-                };
-                LoopletNode {
-                    lo: 0,
-                    hi: rows,
-                    kind: LoopletKind::Jumper {
-                        idx_slot: 1,
-                        val_slot: 0,
-                        pos: 0,
-                        nnz,
-                        stride_hint,
-                    },
-                }
-            }
-        }
-    }
-
-    /// Materializes a standalone [`LoopletProgram`] for this [`IndexSpace`] bound to `val_slot`
-    /// and (for ragged/sparse spaces) coordinate index slot `idx_slot`.
-    pub fn to_looplet_program<'id, A: Allocator>(
-        self,
-        val_slot: u16,
-        idx_slot: u16,
-        alloc: &BrandedAlloc<'id, A>,
-    ) -> LoopletProgram<'id> {
-        let mut prog = LoopletProgram::new();
-        let mut node = self.to_looplet();
-        match &mut node.kind {
-            LoopletKind::Lookup { buf_slot, .. } => *buf_slot = val_slot,
-            LoopletKind::Stepper { idx_slot: i, val_slot: v, .. }
-            | LoopletKind::Jumper { idx_slot: i, val_slot: v, .. } => {
-                *i = idx_slot;
-                *v = val_slot;
-            }
-            _ => {}
-        }
-        let root = prog.push(node, alloc);
-        prog.set_root(root);
-        prog
-    }
-
-    #[inline]
-    fn hash_into(self, h: &mut Hasher) {
-        match self {
-            Self::Dense { len } => {
-                h.update(&[0]).update(&len.to_le_bytes());
-            }
-            Self::Ragged { rows, max_row_len } => {
-                h.update(&[1]).update(&rows.to_le_bytes()).update(&max_row_len.to_le_bytes());
-            }
-            Self::Sparse { rows, nnz } => {
-                h.update(&[2]).update(&rows.to_le_bytes()).update(&nnz.to_le_bytes());
-            }
-        }
-    }
-}
-
-/// Static tensor shape of rank 0..=4.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub struct Shape {
-    pub dims: [u32; 4],
-    pub rank: u8,
-}
-
-impl Shape {
-    /// Rank-0 scalar shape (`elem_count() == 1`).
-    #[inline]
-    pub const fn scalar() -> Self {
-        Self { dims: [1, 1, 1, 1], rank: 0 }
-    }
-
-    /// Rank-1 vector shape `[d0]`.
-    #[inline]
-    pub const fn d1(d0: u32) -> Self {
-        Self { dims: [d0, 1, 1, 1], rank: 1 }
-    }
-
-    /// Rank-2 matrix shape `[d0, d1]`.
-    #[inline]
-    pub const fn d2(d0: u32, d1: u32) -> Self {
-        Self { dims: [d0, d1, 1, 1], rank: 2 }
-    }
-
-    /// Rank-3 tensor shape `[d0, d1, d2]`.
-    #[inline]
-    pub const fn d3(d0: u32, d1: u32, d2: u32) -> Self {
-        Self { dims: [d0, d1, d2, 1], rank: 3 }
-    }
-
-    /// Rank-4 tensor shape `[d0, d1, d2, d3]`.
-    #[inline]
-    pub const fn d4(d0: u32, d1: u32, d2: u32, d3: u32) -> Self {
-        Self { dims: [d0, d1, d2, d3], rank: 4 }
-    }
-
-    /// Total number of elements in this shape (1 for a scalar).
-    #[inline]
-    pub const fn elem_count(self) -> u64 {
-        let rank = if self.rank <= 4 { self.rank as usize } else { 4 };
-        let mut total: u64 = 1;
-        let mut i = 0;
-        while i < rank {
-            total = total.saturating_mul(self.dims[i] as u64);
-            i += 1;
-        }
-        total
-    }
-
-    /// Extent along `axis`, or `None` if `axis >= self.rank`.
-    #[inline]
-    pub const fn dim(self, axis: u8) -> Option<u32> {
-        if axis < self.rank && axis < 4 {
-            Some(self.dims[axis as usize])
-        } else {
-            None
-        }
-    }
-
-    /// Returns the shape obtained by reducing away `axis`, or `None` if `axis >= self.rank`.
-    #[inline]
-    pub const fn reduce_axis(self, axis: u8) -> Option<Self> {
-        if axis >= self.rank || self.rank > 4 {
-            return None;
-        }
-        let mut out_dims = [1u32; 4];
-        let mut dst = 0usize;
-        let mut src = 0usize;
-        while src < self.rank as usize {
-            if src != axis as usize {
-                out_dims[dst] = self.dims[src];
-                dst += 1;
-            }
-            src += 1;
-        }
-        Some(Self { dims: out_dims, rank: self.rank - 1 })
-    }
-
-    #[inline]
-    fn hash_into(self, h: &mut Hasher) {
-        h.update(&[self.rank]);
-        let r = if self.rank <= 4 { self.rank as usize } else { 4 };
-        for &d in &self.dims[..r] {
-            h.update(&d.to_le_bytes());
-        }
-    }
-}
-
-/// Scalar element type for CIR tensors and accumulators.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-#[repr(u8)]
-pub enum ScalarTy {
-    F16 = 0,
-    Bf16 = 1,
-    Fp8 = 2,
-    F32 = 3,
-    F64 = 4,
-    I32 = 5,
-    U32 = 6,
-    Bool = 7,
-}
-
-impl ScalarTy {
-    /// Storage width in bytes for one scalar element.
-    #[inline]
-    pub const fn byte_width(self) -> u64 {
-        match self {
-            Self::Fp8 | Self::Bool => 1,
-            Self::F16 | Self::Bf16 => 2,
-            Self::F32 | Self::I32 | Self::U32 => 4,
-            Self::F64 => 8,
-        }
-    }
-
-    /// Returns `true` for floating-point scalar types.
-    #[inline]
-    pub const fn is_float(self) -> bool {
-        matches!(self, Self::F16 | Self::Bf16 | Self::Fp8 | Self::F32 | Self::F64)
-    }
-
-    /// Returns `true` if `self` is at least IEEE-754 single precision (`f32` or `f64`).
-    #[inline]
-    pub const fn is_at_least_f32(self) -> bool {
-        matches!(self, Self::F32 | Self::F64)
-    }
-}
-
-/// Associative reduction monoid operation.
-///
-/// Discriminants (`0..=3`) match `blaze_ty::numeric_contract::MonoidKind` for zero-cost bridging.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-#[repr(u8)]
-pub enum MonoidOp {
-    Add = 0,
-    Mul = 1,
-    Min = 2,
-    Max = 3,
-}
-
-impl MonoidOp {
-    /// Identity element for this monoid in `f32`.
-    #[inline]
-    pub const fn identity_f32(self) -> f32 {
-        match self {
-            Self::Add => 0.0,
-            Self::Mul => 1.0,
-            Self::Min => f32::INFINITY,
-            Self::Max => f32::NEG_INFINITY,
-        }
-    }
-
-    /// Applies the monoid binary operation to two `f32` values deterministically.
-    #[inline]
-    pub fn combine_f32(self, a: f32, b: f32) -> f32 {
-        match self {
-            Self::Add => a + b,
-            Self::Mul => a * b,
-            Self::Min => {
-                if a.is_nan() || b.is_nan() {
-                    f32::NAN
-                } else if a < b {
-                    a
-                } else {
-                    b
-                }
-            }
-            Self::Max => {
-                if a.is_nan() || b.is_nan() {
-                    f32::NAN
-                } else if a > b {
-                    a
-                } else {
-                    b
-                }
-            }
-        }
-    }
-}
-
-/// Compact hardware capability bitset matching Blaze's compute target contracts.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
-#[repr(transparent)]
-pub struct DeviceCap(pub u32);
-
-impl DeviceCap {
-    pub const NONE: Self = Self(0);
-    pub const CPU: Self = Self(1 << 0);
-    pub const GPU: Self = Self(1 << 1);
-    pub const UNIFIED_MEM: Self = Self(1 << 2);
-    pub const TENSOR_CORES: Self = Self(1 << 3);
-    pub const SHARED_MEM: Self = Self(1 << 4);
-    pub const SUBGROUP_SHUFFLE: Self = Self(1 << 5);
-    pub const FP8: Self = Self(1 << 6);
-    pub const BF16: Self = Self(1 << 7);
-    pub const F16: Self = Self(1 << 8);
-    pub const F64: Self = Self(1 << 9);
-
-    #[inline]
-    pub const fn contains(self, required: Self) -> bool {
-        (self.0 & required.0) == required.0
-    }
-
-    #[inline]
-    pub const fn union(self, other: Self) -> Self {
-        Self(self.0 | other.0)
-    }
-
-    #[inline]
-    pub const fn is_empty(self) -> bool {
-        self.0 == 0
-    }
-}
-
-impl BitOr for DeviceCap {
-    type Output = Self;
-
-    #[inline]
-    fn bitor(self, rhs: Self) -> Self {
-        Self(self.0 | rhs.0)
-    }
-}
-
-impl BitAnd for DeviceCap {
-    type Output = Self;
-
-    #[inline]
-    fn bitand(self, rhs: Self) -> Self {
-        Self(self.0 & rhs.0)
-    }
-}
-
-/// First-class numeric contract attached to every CIR compute node.
-///
-/// Controls whether algebraic rewrites that reorder floating-point reductions (such as online
-/// softmax / FlashAttention tiling) are legally permitted.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub struct NumericPolicy {
-    /// Permit floating-point reassociation (`(a + b) + c == a + (b + c)`).
-    pub reassociate: bool,
-    /// Permit contracting multiply-add chains into single-rounding FMA.
-    pub contract_fma: bool,
-    /// Maximum tolerated ULP error on fast `exp`/`log` approximations (`0` = correctly rounded).
-    pub fast_exp_ulp: u8,
-    /// Require bit-identical evaluation order across runs and tile sizes.
-    pub deterministic: bool,
-    /// Minimum accumulator scalar type for reductions and dot products.
-    pub accum: ScalarTy,
-}
-
-impl NumericPolicy {
-    /// Strict IEEE-754 contract: no reassociation, no FMA contraction, deterministic order.
-    pub const STRICT: Self = Self {
-        reassociate: false,
-        contract_fma: false,
-        fast_exp_ulp: 0,
-        deterministic: true,
-        accum: ScalarTy::F32,
-    };
-
-    /// FlashAttention `f32`-accumulation contract: permits tiled online-softmax reassociation,
-    /// FMA contraction, and up to 2 ULP fast `exp` error.
-    pub const FLASH_F32: Self = Self {
-        reassociate: true,
-        contract_fma: true,
-        fast_exp_ulp: 2,
-        deterministic: false,
-        accum: ScalarTy::F32,
-    };
-
-    /// Returns `true` iff this numeric contract legally permits online-softmax / tiled
-    /// FlashAttention fusion (requires reassociation, non-deterministic reduction order, and at
-    /// least `f32` accumulation).
-    #[inline]
-    pub const fn allows_online_fusion(self) -> bool {
-        self.reassociate && !self.deterministic && self.accum.is_at_least_f32()
-    }
-
-    /// Returns `true` iff this numeric contract permits relaxed-precision matrix multiplication
-    /// (e.g. Metal 4.1 Neural Accelerator FP32 matmul with `relaxed_precision = true`).
-    #[inline]
-    pub const fn allows_relaxed_matmul(self) -> bool {
-        self.reassociate && self.contract_fma && self.fast_exp_ulp >= 2
-    }
-
-    /// Encodes boolean flags into a compact bitmask whose bit positions match
-    /// `blaze_ty::numeric_contract::NumericFlags` (`REASSOCIATE = 1<<0`, `CONTRACT_FMA = 1<<1`,
-    /// `DETERMINISTIC = 1<<7`).
-    #[inline]
-    pub const fn to_flags_bits(self) -> u16 {
-        let mut bits = 0u16;
-        if self.reassociate {
-            bits |= 1 << 0;
-        }
-        if self.contract_fma {
-            bits |= 1 << 1;
-        }
-        if self.deterministic {
-            bits |= 1 << 7;
-        }
-        bits
-    }
-
-    #[inline]
-    fn hash_into(self, h: &mut Hasher) {
-        h.update(&self.to_flags_bits().to_le_bytes())
-            .update(&[self.fast_exp_ulp, self.accum as u8]);
-    }
-}
+use super::{
+    BoundaryMode, CuteTileAnnotation, ElemOp, IndexSpace, MonoidOp, NumericPolicy, ScalarTy, Shape,
+};
 
 /// Dense typed handle to a node inside a [`ComputeGraph`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[repr(transparent)]
-pub struct NodeId(pub u32);
+pub struct ComputeNodeId(pub u32);
 
-impl NodeId {
+impl ComputeNodeId {
     #[inline]
     pub const fn index(self) -> usize {
         self.0 as usize
-    }
-}
-
-/// Elementwise operator executed by [`ComputeOp::Map`] and [`ComputeOp::FusedMapReduce`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum ElemOp {
-    /// Binary elementwise addition (`a + b`; or `a + a` when fused as self-binary).
-    Add,
-    /// Binary elementwise subtraction (`a - b`).
-    Sub,
-    /// Binary elementwise multiplication (`a * b`; or `a * a` when fused as self-binary).
-    Mul,
-    /// Unary scaling by `f32::from_bits(scale_bits)`.
-    Scale(u32),
-    /// Unary exponential `exp(x)`.
-    Exp,
-    /// Unary 2D causal upper-triangular mask (`col > row => -inf`, else `x`).
-    NegInfMask,
-    /// Unary cast to the enclosing node's `ComputeNode::ty`.
-    Cast,
-}
-
-impl ElemOp {
-    /// Constructs [`ElemOp::Scale`] from an `f32` factor.
-    #[inline]
-    pub const fn scale(factor: f32) -> Self {
-        Self::Scale(factor.to_bits())
-    }
-
-    /// Expected operand arity (`1` for unary ops, `2` for binary ops).
-    #[inline]
-    pub const fn expected_arity(self) -> u8 {
-        match self {
-            Self::Add | Self::Sub | Self::Mul => 2,
-            Self::Scale(_) | Self::Exp | Self::NegInfMask | Self::Cast => 1,
-        }
-    }
-
-    #[inline]
-    fn hash_into(self, h: &mut Hasher) {
-        match self {
-            Self::Add => {
-                h.update(&[0]);
-            }
-            Self::Sub => {
-                h.update(&[1]);
-            }
-            Self::Mul => {
-                h.update(&[2]);
-            }
-            Self::Scale(bits) => {
-                h.update(&[3]).update(&bits.to_le_bytes());
-            }
-            Self::Exp => {
-                h.update(&[4]);
-            }
-            Self::NegInfMask => {
-                h.update(&[5]);
-            }
-            Self::Cast => {
-                h.update(&[6]);
-            }
-        }
-    }
-}
-
-/// Boundary condition for 2D structured stencil operations ([`ComputeOp::Stencil2d`] and
-/// [`ComputeOp::FusedMapStencil`]).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-#[repr(u8)]
-pub enum BoundaryMode {
-    /// Clamp out-of-bounds indices to the nearest edge cell (`[0, extent - 1]`).
-    Clamp = 0,
-    /// Periodic wrap-around (`rem_euclid(extent)`), exact for spectral/toroidal domains.
-    Wrap = 1,
-    /// Zero-derivative half-sample reflection across the domain boundary (`-1 -> 0`, `-2 -> 1`,
-    /// `n -> n - 1`), preserving exact symmetric operator adjointness `S^T = S` for all radii.
-    Neumann = 2,
-}
-
-impl BoundaryMode {
-    /// Resolves a signed 1D stencil coordinate `idx` into `[0, extent)` according to `self`.
-    #[inline]
-    pub const fn resolve_index(self, idx: i32, extent: u32) -> usize {
-        let n = extent as i32;
-        if n <= 1 {
-            return 0;
-        }
-        match self {
-            Self::Clamp => {
-                if idx < 0 {
-                    0
-                } else if idx >= n {
-                    (n - 1) as usize
-                } else {
-                    idx as usize
-                }
-            }
-            Self::Wrap => idx.rem_euclid(n) as usize,
-            Self::Neumann => {
-                let period = 2 * n;
-                let m = idx.rem_euclid(period);
-                let reflected = if m < n { m } else { period - 1 - m };
-                reflected as usize
-            }
-        }
     }
 }
 
@@ -555,20 +30,20 @@ pub enum ComputeOp {
     /// External tensor parameter bound at runtime slot `slot`.
     Input { slot: u16, shape: Shape, ty: ScalarTy },
     /// Elementwise map over a structured [`IndexSpace`].
-    Map { inputs: [NodeId; 2], arity: u8, kind: ElemOp, space: IndexSpace },
+    Map { inputs: [ComputeNodeId; 2], arity: u8, kind: ElemOp, space: IndexSpace },
     /// Dense 2D matrix multiplication `[m, k] x [k, n]` (or `[m, k] x [n, k]^T` when
     /// `transpose_rhs == true`).
-    MatMul { lhs: NodeId, rhs: NodeId, m: u32, n: u32, k: u32, transpose_rhs: bool },
+    MatMul { lhs: ComputeNodeId, rhs: ComputeNodeId, m: u32, n: u32, k: u32, transpose_rhs: bool },
     /// Numerically stable softmax along `axis` over `[rows, cols]`.
-    Softmax { input: NodeId, axis: u8, rows: u32, cols: u32 },
+    Softmax { input: ComputeNodeId, axis: u8, rows: u32, cols: u32 },
     /// Algebraic monoid reduction along `axis`.
-    Reduce { input: NodeId, op: MonoidOp, axis: u8 },
+    Reduce { input: ComputeNodeId, op: MonoidOp, axis: u8 },
     /// Fused SRAM-streaming online-softmax FlashAttention node produced ONLY by algebraic
     /// e-graph rewriting when [`NumericPolicy::allows_online_fusion`] holds.
     FusedFlashAttention {
-        q: NodeId,
-        k: NodeId,
-        v: NodeId,
+        q: ComputeNodeId,
+        k: ComputeNodeId,
+        v: ComputeNodeId,
         seq_len: u32,
         head_dim: u32,
         causal: bool,
@@ -578,19 +53,19 @@ pub enum ComputeOp {
     },
     /// Fused elementwise map streamed directly into an algebraic monoid reduction with zero
     /// intermediate HBM allocation.
-    FusedMapReduce { input: NodeId, map_op: ElemOp, reduce_op: MonoidOp, axis: u8 },
+    FusedMapReduce { input: ComputeNodeId, map_op: ElemOp, reduce_op: MonoidOp, axis: u8 },
     /// Bounded wave-front / worklist expansion kernel (e.g. sparse BFS / BVH traversal).
-    Worklist { initial: NodeId, max_waves: u32, capacity: u32 },
+    Worklist { initial: ComputeNodeId, max_waves: u32, capacity: u32 },
     /// Power-of-two 2D complex/real spectral transform over `[height, width]` or
     /// `[height, width, 2]` (`width, height <= 1024`, both powers of two).
-    Fft2d { input: NodeId, width: u32, height: u32, inverse: bool },
+    Fft2d { input: ComputeNodeId, width: u32, height: u32, inverse: bool },
     /// Symmetric 2D `(2*radius + 1) x (2*radius + 1)` structured stencil (`radius in 1..=4`)
     /// over `[height, width]` with explicit [`BoundaryMode`].
-    Stencil2d { input: NodeId, width: u32, height: u32, radius: u8, boundary: BoundaryMode },
+    Stencil2d { input: ComputeNodeId, width: u32, height: u32, radius: u8, boundary: BoundaryMode },
     /// Fused elementwise map streamed directly into a halo-cached 2D stencil with zero
     /// intermediate DRAM spill (produced by e-graph rewriting of `Stencil2d(Map(x, op))`).
     FusedMapStencil {
-        input: NodeId,
+        input: ComputeNodeId,
         map_op: ElemOp,
         width: u32,
         height: u32,
@@ -600,9 +75,9 @@ pub enum ComputeOp {
 }
 
 impl ComputeOp {
-    /// Calls `f` for each distinct `NodeId` operand referenced by this operation.
+    /// Calls `f` for each distinct `ComputeNodeId` operand referenced by this operation.
     #[inline]
-    pub fn for_each_input(self, mut f: impl FnMut(NodeId)) {
+    pub fn for_each_input(self, mut f: impl FnMut(ComputeNodeId)) {
         match self {
             Self::Input { .. } => {}
             Self::Map { inputs, arity, .. } => {
@@ -667,7 +142,16 @@ impl ComputeOp {
             Self::Reduce { input, op, axis } => {
                 h.update(&[4, op as u8, axis]).update(&input.0.to_le_bytes());
             }
-            Self::FusedFlashAttention { q, k, v, seq_len, head_dim, causal, tile_k, scale_bits } => {
+            Self::FusedFlashAttention {
+                q,
+                k,
+                v,
+                seq_len,
+                head_dim,
+                causal,
+                tile_k,
+                scale_bits,
+            } => {
                 h.update(&[5, u8::from(causal)])
                     .update(&q.0.to_le_bytes())
                     .update(&k.0.to_le_bytes())
@@ -721,57 +205,76 @@ pub struct ComputeNode {
 
 /// Typed verification error returned by [`ComputeGraph::verify`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum CirError {
-    /// A node or output references an out-of-bounds or non-topological [`NodeId`].
-    InvalidNodeRef { consumer: Option<NodeId>, target: NodeId, node_count: u32 },
+pub enum ComputeGraphError {
+    /// A node or output references an out-of-bounds or non-topological [`ComputeNodeId`].
+    InvalidNodeRef { consumer: Option<ComputeNodeId>, target: ComputeNodeId, node_count: u32 },
     /// A live node or graph output references a node marked dead.
-    DeadNodeRef { consumer: Option<NodeId>, target: NodeId },
+    DeadNodeRef { consumer: Option<ComputeNodeId>, target: ComputeNodeId },
     /// A shape has rank > 4.
-    InvalidRank { node: NodeId, rank: u8 },
+    InvalidRank { node: ComputeNodeId, rank: u8 },
+    /// A CuTe tile layout has rank > 4.
+    InvalidTileRank { node: ComputeNodeId, rank: u8 },
     /// A node's operand arity does not match its operator.
-    InvalidArity { node: NodeId, expected: u8, actual: u8 },
+    InvalidArity { node: ComputeNodeId, expected: u8, actual: u8 },
     /// Shape mismatch between producer and consumer.
-    ShapeMismatch { node: NodeId, expected: Shape, actual: Shape },
+    ShapeMismatch { node: ComputeNodeId, expected: Shape, actual: Shape },
+    /// Input operation and node record disagree about their scalar type.
+    InputTypeMismatch { node: ComputeNodeId, expected: ScalarTy, actual: ScalarTy },
     /// Reduction or softmax axis is out of range for the input rank.
-    InvalidAxis { node: NodeId, axis: u8, rank: u8 },
+    InvalidAxis { node: ComputeNodeId, axis: u8, rank: u8 },
     /// A fused node violates its own [`NumericPolicy`] contract (e.g. `FusedFlashAttention`
     /// under `STRICT` policy).
-    PolicyViolation { node: NodeId },
+    PolicyViolation { node: ComputeNodeId },
     /// Invalid tiling or worklist bound (`0` tile size, waves, or capacity).
-    InvalidBound { node: NodeId },
+    InvalidBound { node: ComputeNodeId },
     /// Graph has no outputs registered.
     EmptyOutputs,
 }
 
-impl fmt::Display for CirError {
+impl fmt::Display for ComputeGraphError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match *self {
             Self::InvalidNodeRef { consumer, target, node_count } => write!(
                 f,
-                "CIR invalid node ref {target:?} (consumer {consumer:?}, node_count {node_count})"
+                "AIR compute invalid node ref {target:?} (consumer {consumer:?}, node_count {node_count})"
             ),
             Self::DeadNodeRef { consumer, target } => {
-                write!(f, "CIR live consumer {consumer:?} references dead node {target:?}")
+                write!(f, "AIR compute live consumer {consumer:?} references dead node {target:?}")
             }
             Self::InvalidRank { node, rank } => {
-                write!(f, "CIR node {node:?} has invalid rank {rank} (max 4)")
+                write!(f, "AIR compute node {node:?} has invalid rank {rank} (max 4)")
+            }
+            Self::InvalidTileRank { node, rank } => {
+                write!(f, "AIR compute node {node:?} has invalid tile rank {rank} (max 4)")
             }
             Self::InvalidArity { node, expected, actual } => {
-                write!(f, "CIR node {node:?} expected arity {expected}, got {actual}")
+                write!(f, "AIR compute node {node:?} expected arity {expected}, got {actual}")
             }
             Self::ShapeMismatch { node, expected, actual } => {
-                write!(f, "CIR node {node:?} shape mismatch: expected {expected:?}, got {actual:?}")
+                write!(
+                    f,
+                    "AIR compute node {node:?} shape mismatch: expected {expected:?}, got {actual:?}"
+                )
+            }
+            Self::InputTypeMismatch { node, expected, actual } => {
+                write!(
+                    f,
+                    "AIR compute input {node:?} type mismatch: expected {expected:?}, got {actual:?}"
+                )
             }
             Self::InvalidAxis { node, axis, rank } => {
-                write!(f, "CIR node {node:?} axis {axis} out of range for rank {rank}")
+                write!(f, "AIR compute node {node:?} axis {axis} out of range for rank {rank}")
             }
             Self::PolicyViolation { node } => {
-                write!(f, "CIR node {node:?} violates its NumericPolicy contract")
+                write!(f, "AIR compute node {node:?} violates its NumericPolicy contract")
             }
             Self::InvalidBound { node } => {
-                write!(f, "CIR node {node:?} has invalid tile, worklist, FFT, or stencil bound")
+                write!(
+                    f,
+                    "AIR compute node {node:?} has invalid tile, worklist, FFT, or stencil bound"
+                )
             }
-            Self::EmptyOutputs => f.write_str("CIR graph has no outputs"),
+            Self::EmptyOutputs => f.write_str("AIR compute graph has no outputs"),
         }
     }
 }
@@ -813,8 +316,9 @@ impl VerifiedGraph {
 #[derive(Debug)]
 pub struct ComputeGraph<'a> {
     nodes: AVec<'a, ComputeNode>,
-    outputs: AVec<'a, NodeId>,
+    outputs: AVec<'a, ComputeNodeId>,
     dead: AVec<'a, bool>,
+    tiles: AVec<'a, (ComputeNodeId, CuteTileAnnotation)>,
     alloc: Alloc<'a>,
 }
 
@@ -826,6 +330,7 @@ impl<'a> ComputeGraph<'a> {
             nodes: AVec::new_in(alloc),
             outputs: AVec::new_in(alloc),
             dead: AVec::new_in(alloc),
+            tiles: AVec::new_in(alloc),
             alloc,
         }
     }
@@ -844,7 +349,7 @@ impl<'a> ComputeGraph<'a> {
 
     /// Registered graph output node IDs.
     #[inline]
-    pub fn outputs(&self) -> &[NodeId] {
+    pub fn outputs(&self) -> &[ComputeNodeId] {
         &self.outputs
     }
 
@@ -856,14 +361,36 @@ impl<'a> ComputeGraph<'a> {
 
     /// Returns `true` if `id` is out-of-bounds or marked dead.
     #[inline]
-    pub fn is_dead(&self, id: NodeId) -> bool {
+    pub fn is_dead(&self, id: ComputeNodeId) -> bool {
         self.dead.get(id.index()).copied().unwrap_or(true)
     }
 
-    /// Fetches a node by [`NodeId`], if in bounds.
+    /// Fetches a node by [`ComputeNodeId`], if in bounds.
     #[inline]
-    pub fn node(&self, id: NodeId) -> Option<&ComputeNode> {
+    pub fn node(&self, id: ComputeNodeId) -> Option<&ComputeNode> {
         self.nodes.get(id.index())
+    }
+
+    /// Fetches the optional CuTe storage annotation for a node.
+    pub fn tile(&self, id: ComputeNodeId) -> Option<CuteTileAnnotation> {
+        let index = self.tiles.binary_search_by_key(&id, |entry| entry.0).ok()?;
+        Some(self.tiles[index].1)
+    }
+
+    /// Updates the CuTe storage annotation. Returns false if the node ID is out of bounds.
+    pub fn set_tile(&mut self, id: ComputeNodeId, tile: Option<CuteTileAnnotation>) -> bool {
+        if self.node(id).is_none() {
+            return false;
+        }
+        match (self.tiles.binary_search_by_key(&id, |entry| entry.0), tile) {
+            (Ok(index), Some(tile)) => self.tiles[index].1 = tile,
+            (Ok(index), None) => {
+                self.tiles.remove_shift(index);
+            }
+            (Err(index), Some(tile)) => self.tiles.insert_shift(index, (id, tile)),
+            (Err(_), None) => {}
+        }
+        true
     }
 
     /// Number of currently live (non-dead) nodes.
@@ -871,37 +398,43 @@ impl<'a> ComputeGraph<'a> {
         self.dead.iter().filter(|&&d| !d).count()
     }
 
-    /// Appends a raw [`ComputeNode`] and returns its [`NodeId`].
-    pub fn push_node(&mut self, node: ComputeNode) -> NodeId {
-        let id = NodeId(self.nodes.len() as u32);
+    /// Appends a raw [`ComputeNode`] and returns its [`ComputeNodeId`].
+    pub fn push_node(&mut self, node: ComputeNode) -> ComputeNodeId {
+        let id = ComputeNodeId(self.nodes.len() as u32);
         self.nodes.push(node);
         self.dead.push(false);
         id
     }
 
     /// Marks `id` as a graph output.
-    pub fn add_output(&mut self, id: NodeId) {
+    pub fn add_output(&mut self, id: ComputeNodeId) {
         self.outputs.push(id);
     }
 
     /// Replaces the graph's output list with a single `id`.
-    pub fn set_output(&mut self, id: NodeId) {
+    pub fn set_output(&mut self, id: ComputeNodeId) {
         self.outputs.clear();
         self.outputs.push(id);
     }
 
     /// Adds a typed tensor input parameter node.
-    pub fn input(&mut self, slot: u16, shape: Shape, ty: ScalarTy, policy: NumericPolicy) -> NodeId {
-        self.push_node(ComputeNode {
-            op: ComputeOp::Input { slot, shape, ty },
-            shape,
-            ty,
-            policy,
-        })
+    pub fn input(
+        &mut self,
+        slot: u16,
+        shape: Shape,
+        ty: ScalarTy,
+        policy: NumericPolicy,
+    ) -> ComputeNodeId {
+        self.push_node(ComputeNode { op: ComputeOp::Input { slot, shape, ty }, shape, ty, policy })
     }
 
     /// Adds a unary elementwise map over `input`'s dense shape.
-    pub fn map_unary(&mut self, input: NodeId, kind: ElemOp, policy: NumericPolicy) -> NodeId {
+    pub fn map_unary(
+        &mut self,
+        input: ComputeNodeId,
+        kind: ElemOp,
+        policy: NumericPolicy,
+    ) -> ComputeNodeId {
         let (shape, ty) = self.node_shape_ty(input);
         let space = IndexSpace::Dense { len: shape.elem_count() as u32 };
         self.push_node(ComputeNode {
@@ -913,22 +446,32 @@ impl<'a> ComputeGraph<'a> {
     }
 
     /// Adds a unary scaling node (`input * factor`).
-    pub fn scale(&mut self, input: NodeId, factor: f32, policy: NumericPolicy) -> NodeId {
+    pub fn scale(
+        &mut self,
+        input: ComputeNodeId,
+        factor: f32,
+        policy: NumericPolicy,
+    ) -> ComputeNodeId {
         self.map_unary(input, ElemOp::scale(factor), policy)
     }
 
     /// Adds a unary exponential node (`exp(input)`).
-    pub fn exp(&mut self, input: NodeId, policy: NumericPolicy) -> NodeId {
+    pub fn exp(&mut self, input: ComputeNodeId, policy: NumericPolicy) -> ComputeNodeId {
         self.map_unary(input, ElemOp::Exp, policy)
     }
 
     /// Adds a 2D causal upper-triangular `-inf` mask node.
-    pub fn causal_mask(&mut self, input: NodeId, policy: NumericPolicy) -> NodeId {
+    pub fn causal_mask(&mut self, input: ComputeNodeId, policy: NumericPolicy) -> ComputeNodeId {
         self.map_unary(input, ElemOp::NegInfMask, policy)
     }
 
     /// Adds a unary scalar cast node converting `input` to `target_ty`.
-    pub fn cast(&mut self, input: NodeId, target_ty: ScalarTy, policy: NumericPolicy) -> NodeId {
+    pub fn cast(
+        &mut self,
+        input: ComputeNodeId,
+        target_ty: ScalarTy,
+        policy: NumericPolicy,
+    ) -> ComputeNodeId {
         let (shape, _) = self.node_shape_ty(input);
         let space = IndexSpace::Dense { len: shape.elem_count() as u32 };
         self.push_node(ComputeNode {
@@ -942,11 +485,11 @@ impl<'a> ComputeGraph<'a> {
     /// Adds a binary elementwise map (`Add`, `Sub`, `Mul`) over `lhs` and `rhs`.
     pub fn map_binary(
         &mut self,
-        lhs: NodeId,
-        rhs: NodeId,
+        lhs: ComputeNodeId,
+        rhs: ComputeNodeId,
         kind: ElemOp,
         policy: NumericPolicy,
-    ) -> NodeId {
+    ) -> ComputeNodeId {
         let (shape, ty) = self.node_shape_ty(lhs);
         let space = IndexSpace::Dense { len: shape.elem_count() as u32 };
         self.push_node(ComputeNode {
@@ -960,11 +503,11 @@ impl<'a> ComputeGraph<'a> {
     /// Adds a dense 2D matrix multiplication (`lhs * rhs` or `lhs * rhs^T`).
     pub fn matmul(
         &mut self,
-        lhs: NodeId,
-        rhs: NodeId,
+        lhs: ComputeNodeId,
+        rhs: ComputeNodeId,
         transpose_rhs: bool,
         policy: NumericPolicy,
-    ) -> NodeId {
+    ) -> ComputeNodeId {
         let (lhs_shape, ty) = self.node_shape_ty(lhs);
         let (rhs_shape, _) = self.node_shape_ty(rhs);
         let m = lhs_shape.dims[0];
@@ -979,13 +522,15 @@ impl<'a> ComputeGraph<'a> {
     }
 
     /// Adds a numerically stable softmax along `axis`.
-    pub fn softmax(&mut self, input: NodeId, axis: u8, policy: NumericPolicy) -> NodeId {
+    pub fn softmax(
+        &mut self,
+        input: ComputeNodeId,
+        axis: u8,
+        policy: NumericPolicy,
+    ) -> ComputeNodeId {
         let (shape, ty) = self.node_shape_ty(input);
-        let (rows, cols) = if shape.rank == 2 {
-            (shape.dims[0], shape.dims[1])
-        } else {
-            (1, shape.dims[0])
-        };
+        let (rows, cols) =
+            if shape.rank == 2 { (shape.dims[0], shape.dims[1]) } else { (1, shape.dims[0]) };
         self.push_node(ComputeNode {
             op: ComputeOp::Softmax { input, axis, rows, cols },
             shape,
@@ -997,11 +542,11 @@ impl<'a> ComputeGraph<'a> {
     /// Adds an algebraic monoid reduction along `axis`.
     pub fn reduce(
         &mut self,
-        input: NodeId,
+        input: ComputeNodeId,
         op: MonoidOp,
         axis: u8,
         policy: NumericPolicy,
-    ) -> NodeId {
+    ) -> ComputeNodeId {
         let (in_shape, ty) = self.node_shape_ty(input);
         let out_shape = in_shape.reduce_axis(axis).unwrap_or_else(Shape::scalar);
         self.push_node(ComputeNode {
@@ -1015,11 +560,11 @@ impl<'a> ComputeGraph<'a> {
     /// Adds a bounded worklist expansion node.
     pub fn worklist(
         &mut self,
-        initial: NodeId,
+        initial: ComputeNodeId,
         max_waves: u32,
         capacity: u32,
         policy: NumericPolicy,
-    ) -> NodeId {
+    ) -> ComputeNodeId {
         let (shape, ty) = self.node_shape_ty(initial);
         self.push_node(ComputeNode {
             op: ComputeOp::Worklist { initial, max_waves, capacity },
@@ -1031,7 +576,12 @@ impl<'a> ComputeGraph<'a> {
 
     /// Adds a power-of-two 2D complex/real FFT or inverse FFT over `[height, width]` or
     /// `[height, width, 2]`.
-    pub fn fft2d(&mut self, input: NodeId, inverse: bool, policy: NumericPolicy) -> NodeId {
+    pub fn fft2d(
+        &mut self,
+        input: ComputeNodeId,
+        inverse: bool,
+        policy: NumericPolicy,
+    ) -> ComputeNodeId {
         let (shape, ty) = self.node_shape_ty(input);
         let height = shape.dims[0];
         let width = shape.dims[1];
@@ -1046,11 +596,11 @@ impl<'a> ComputeGraph<'a> {
     /// Adds a symmetric 2D structured stencil (`radius in 1..=4`) over `[height, width]`.
     pub fn stencil2d(
         &mut self,
-        input: NodeId,
+        input: ComputeNodeId,
         radius: u8,
         boundary: BoundaryMode,
         policy: NumericPolicy,
-    ) -> NodeId {
+    ) -> ComputeNodeId {
         let (shape, ty) = self.node_shape_ty(input);
         let height = shape.dims[0];
         let width = shape.dims[1];
@@ -1062,56 +612,56 @@ impl<'a> ComputeGraph<'a> {
         })
     }
 
-    /// Internal mutation helper for e-graph passes replacing a node in-place.
-    pub(crate) fn replace_node(&mut self, id: NodeId, node: ComputeNode) {
+    /// Replaces a node in place for e-graph rewrites and clears its previous tile annotation.
+    pub fn replace_node(&mut self, id: ComputeNodeId, node: ComputeNode) {
         self.nodes[id.index()] = node;
+        self.set_tile(id, None);
     }
 
-    /// Internal mutation helper for dead intermediate elimination.
-    pub(crate) fn set_dead(&mut self, id: NodeId, is_dead: bool) {
+    /// Sets the dead flag for a node while retaining its ID.
+    pub fn set_dead(&mut self, id: ComputeNodeId, is_dead: bool) {
         self.dead[id.index()] = is_dead;
     }
 
     #[inline]
-    fn node_shape_ty(&self, id: NodeId) -> (Shape, ScalarTy) {
-        self.nodes
-            .get(id.index())
-            .map_or((Shape::scalar(), ScalarTy::F32), |n| (n.shape, n.ty))
+    fn node_shape_ty(&self, id: ComputeNodeId) -> (Shape, ScalarTy) {
+        self.nodes.get(id.index()).map_or((Shape::scalar(), ScalarTy::F32), |n| (n.shape, n.ty))
     }
 
     /// Verifies structural invariants, acyclicity, shapes, and numeric contracts once,
     /// returning a [`VerifiedGraph`] proof token.
-    pub fn verify(&self) -> Result<VerifiedGraph, CirError> {
+    pub fn verify(&self) -> Result<VerifiedGraph, ComputeGraphError> {
         if self.outputs.is_empty() {
-            return Err(CirError::EmptyOutputs);
+            return Err(ComputeGraphError::EmptyOutputs);
         }
         let node_count = self.nodes.len() as u32;
         let mut live_nodes = 0u32;
 
         for (idx, node) in self.nodes.iter().enumerate() {
-            let id = NodeId(idx as u32);
+            let id = ComputeNodeId(idx as u32);
             if self.dead[idx] {
                 continue;
             }
             live_nodes += 1;
 
             if node.shape.rank > 4 {
-                return Err(CirError::InvalidRank { node: id, rank: node.shape.rank });
+                return Err(ComputeGraphError::InvalidRank { node: id, rank: node.shape.rank });
             }
 
-            let mut ref_err: Option<CirError> = None;
+            let mut ref_err: Option<ComputeGraphError> = None;
             node.op.for_each_input(|dep| {
                 if ref_err.is_some() {
                     return;
                 }
                 if dep.0 >= id.0 || dep.0 >= node_count {
-                    ref_err = Some(CirError::InvalidNodeRef {
+                    ref_err = Some(ComputeGraphError::InvalidNodeRef {
                         consumer: Some(id),
                         target: dep,
                         node_count,
                     });
                 } else if self.dead[dep.index()] {
-                    ref_err = Some(CirError::DeadNodeRef { consumer: Some(id), target: dep });
+                    ref_err =
+                        Some(ComputeGraphError::DeadNodeRef { consumer: Some(id), target: dep });
                 }
             });
             if let Some(err) = ref_err {
@@ -1121,16 +671,22 @@ impl<'a> ComputeGraph<'a> {
             self.verify_node_semantics(id, node)?;
         }
 
+        for &(node, tile) in &self.tiles {
+            if !self.is_dead(node) && tile.layout.rank > 4 {
+                return Err(ComputeGraphError::InvalidTileRank { node, rank: tile.layout.rank });
+            }
+        }
+
         for &out in &self.outputs {
             if out.0 >= node_count {
-                return Err(CirError::InvalidNodeRef {
+                return Err(ComputeGraphError::InvalidNodeRef {
                     consumer: None,
                     target: out,
                     node_count,
                 });
             }
             if self.dead[out.index()] {
-                return Err(CirError::DeadNodeRef { consumer: None, target: out });
+                return Err(ComputeGraphError::DeadNodeRef { consumer: None, target: out });
             }
         }
 
@@ -1142,25 +698,40 @@ impl<'a> ComputeGraph<'a> {
         })
     }
 
-    fn verify_node_semantics(&self, id: NodeId, node: &ComputeNode) -> Result<(), CirError> {
+    fn verify_node_semantics(
+        &self,
+        id: ComputeNodeId,
+        node: &ComputeNode,
+    ) -> Result<(), ComputeGraphError> {
         match node.op {
-            ComputeOp::Input { shape, .. } => {
+            ComputeOp::Input { shape, ty, .. } => {
                 if shape != node.shape {
-                    return Err(CirError::ShapeMismatch {
+                    return Err(ComputeGraphError::ShapeMismatch {
                         node: id,
                         expected: shape,
                         actual: node.shape,
+                    });
+                }
+                if ty != node.ty {
+                    return Err(ComputeGraphError::InputTypeMismatch {
+                        node: id,
+                        expected: ty,
+                        actual: node.ty,
                     });
                 }
             }
             ComputeOp::Map { inputs, arity, kind, .. } => {
                 let expected = kind.expected_arity();
                 if arity != expected {
-                    return Err(CirError::InvalidArity { node: id, expected, actual: arity });
+                    return Err(ComputeGraphError::InvalidArity {
+                        node: id,
+                        expected,
+                        actual: arity,
+                    });
                 }
                 let s0 = self.nodes[inputs[0].index()].shape;
                 if s0 != node.shape {
-                    return Err(CirError::ShapeMismatch {
+                    return Err(ComputeGraphError::ShapeMismatch {
                         node: id,
                         expected: s0,
                         actual: node.shape,
@@ -1169,7 +740,7 @@ impl<'a> ComputeGraph<'a> {
                 if arity == 2 {
                     let s1 = self.nodes[inputs[1].index()].shape;
                     if s1 != s0 {
-                        return Err(CirError::ShapeMismatch {
+                        return Err(ComputeGraphError::ShapeMismatch {
                             node: id,
                             expected: s0,
                             actual: s1,
@@ -1177,7 +748,7 @@ impl<'a> ComputeGraph<'a> {
                     }
                 }
                 if matches!(kind, ElemOp::NegInfMask) && node.shape.rank != 2 {
-                    return Err(CirError::InvalidRank { node: id, rank: node.shape.rank });
+                    return Err(ComputeGraphError::InvalidRank { node: id, rank: node.shape.rank });
                 }
             }
             ComputeOp::MatMul { lhs, rhs, m, n, k, transpose_rhs } => {
@@ -1185,15 +756,23 @@ impl<'a> ComputeGraph<'a> {
                 let rs = self.nodes[rhs.index()].shape;
                 let exp_l = Shape::d2(m, k);
                 if ls != exp_l {
-                    return Err(CirError::ShapeMismatch { node: id, expected: exp_l, actual: ls });
+                    return Err(ComputeGraphError::ShapeMismatch {
+                        node: id,
+                        expected: exp_l,
+                        actual: ls,
+                    });
                 }
                 let exp_r = if transpose_rhs { Shape::d2(n, k) } else { Shape::d2(k, n) };
                 if rs != exp_r {
-                    return Err(CirError::ShapeMismatch { node: id, expected: exp_r, actual: rs });
+                    return Err(ComputeGraphError::ShapeMismatch {
+                        node: id,
+                        expected: exp_r,
+                        actual: rs,
+                    });
                 }
                 let exp_o = Shape::d2(m, n);
                 if node.shape != exp_o {
-                    return Err(CirError::ShapeMismatch {
+                    return Err(ComputeGraphError::ShapeMismatch {
                         node: id,
                         expected: exp_o,
                         actual: node.shape,
@@ -1203,14 +782,21 @@ impl<'a> ComputeGraph<'a> {
             ComputeOp::Softmax { input, axis, rows, cols } => {
                 let ins = self.nodes[input.index()].shape;
                 if axis >= ins.rank {
-                    return Err(CirError::InvalidAxis { node: id, axis, rank: ins.rank });
+                    return Err(ComputeGraphError::InvalidAxis { node: id, axis, rank: ins.rank });
                 }
                 let exp = if ins.rank == 2 { Shape::d2(rows, cols) } else { Shape::d1(cols) };
+                if ins.rank == 1 && rows != 1 {
+                    return Err(ComputeGraphError::InvalidBound { node: id });
+                }
                 if ins != exp {
-                    return Err(CirError::ShapeMismatch { node: id, expected: exp, actual: ins });
+                    return Err(ComputeGraphError::ShapeMismatch {
+                        node: id,
+                        expected: exp,
+                        actual: ins,
+                    });
                 }
                 if node.shape != ins {
-                    return Err(CirError::ShapeMismatch {
+                    return Err(ComputeGraphError::ShapeMismatch {
                         node: id,
                         expected: ins,
                         actual: node.shape,
@@ -1221,10 +807,10 @@ impl<'a> ComputeGraph<'a> {
             | ComputeOp::FusedMapReduce { input, axis, .. } => {
                 let ins = self.nodes[input.index()].shape;
                 let Some(exp) = ins.reduce_axis(axis) else {
-                    return Err(CirError::InvalidAxis { node: id, axis, rank: ins.rank });
+                    return Err(ComputeGraphError::InvalidAxis { node: id, axis, rank: ins.rank });
                 };
                 if node.shape != exp {
-                    return Err(CirError::ShapeMismatch {
+                    return Err(ComputeGraphError::ShapeMismatch {
                         node: id,
                         expected: exp,
                         actual: node.shape,
@@ -1233,16 +819,16 @@ impl<'a> ComputeGraph<'a> {
             }
             ComputeOp::FusedFlashAttention { q, k, v, seq_len, head_dim, tile_k, .. } => {
                 if !node.policy.allows_online_fusion() {
-                    return Err(CirError::PolicyViolation { node: id });
+                    return Err(ComputeGraphError::PolicyViolation { node: id });
                 }
                 if tile_k == 0 {
-                    return Err(CirError::InvalidBound { node: id });
+                    return Err(ComputeGraphError::InvalidBound { node: id });
                 }
                 let exp = Shape::d2(seq_len, head_dim);
                 for dep in [q, k, v] {
                     let s = self.nodes[dep.index()].shape;
                     if s != exp {
-                        return Err(CirError::ShapeMismatch {
+                        return Err(ComputeGraphError::ShapeMismatch {
                             node: id,
                             expected: exp,
                             actual: s,
@@ -1250,16 +836,24 @@ impl<'a> ComputeGraph<'a> {
                     }
                 }
                 if node.shape != exp {
-                    return Err(CirError::ShapeMismatch {
+                    return Err(ComputeGraphError::ShapeMismatch {
                         node: id,
                         expected: exp,
                         actual: node.shape,
                     });
                 }
             }
-            ComputeOp::Worklist { max_waves, capacity, .. } => {
+            ComputeOp::Worklist { initial, max_waves, capacity } => {
                 if max_waves == 0 || capacity == 0 {
-                    return Err(CirError::InvalidBound { node: id });
+                    return Err(ComputeGraphError::InvalidBound { node: id });
+                }
+                let expected = self.nodes[initial.index()].shape;
+                if node.shape != expected {
+                    return Err(ComputeGraphError::ShapeMismatch {
+                        node: id,
+                        expected,
+                        actual: node.shape,
+                    });
                 }
             }
             ComputeOp::Fft2d { input, width, height, .. } => {
@@ -1268,20 +862,20 @@ impl<'a> ComputeGraph<'a> {
                     || width > 1024
                     || height > 1024
                 {
-                    return Err(CirError::InvalidBound { node: id });
+                    return Err(ComputeGraphError::InvalidBound { node: id });
                 }
                 let ins = self.nodes[input.index()].shape;
                 let valid_in =
                     ins == Shape::d2(height, width) || ins == Shape::d3(height, width, 2);
                 if !valid_in {
-                    return Err(CirError::ShapeMismatch {
+                    return Err(ComputeGraphError::ShapeMismatch {
                         node: id,
                         expected: Shape::d2(height, width),
                         actual: ins,
                     });
                 }
                 if node.shape != ins {
-                    return Err(CirError::ShapeMismatch {
+                    return Err(ComputeGraphError::ShapeMismatch {
                         node: id,
                         expected: ins,
                         actual: node.shape,
@@ -1291,15 +885,19 @@ impl<'a> ComputeGraph<'a> {
             ComputeOp::Stencil2d { input, width, height, radius, .. }
             | ComputeOp::FusedMapStencil { input, width, height, radius, .. } => {
                 if radius < 1 || radius > 4 || width == 0 || height == 0 {
-                    return Err(CirError::InvalidBound { node: id });
+                    return Err(ComputeGraphError::InvalidBound { node: id });
                 }
                 let ins = self.nodes[input.index()].shape;
                 let exp = Shape::d2(height, width);
                 if ins != exp {
-                    return Err(CirError::ShapeMismatch { node: id, expected: exp, actual: ins });
+                    return Err(ComputeGraphError::ShapeMismatch {
+                        node: id,
+                        expected: exp,
+                        actual: ins,
+                    });
                 }
                 if node.shape != exp {
-                    return Err(CirError::ShapeMismatch {
+                    return Err(ComputeGraphError::ShapeMismatch {
                         node: id,
                         expected: exp,
                         actual: node.shape,
@@ -1312,7 +910,7 @@ impl<'a> ComputeGraph<'a> {
 
     /// Computes a deterministic BLAKE3 [`ContentId`] over all live nodes and outputs.
     pub fn content_id(&self) -> ContentId {
-        let mut h = Hasher::new("blaze cir graph 1");
+        let mut h = Hasher::new("blaze air compute graph 1");
         h.update(&(self.nodes.len() as u32).to_le_bytes());
         for (idx, node) in self.nodes.iter().enumerate() {
             if self.dead[idx] {
@@ -1329,15 +927,19 @@ impl<'a> ComputeGraph<'a> {
         for &out in &self.outputs {
             h.update(&out.0.to_le_bytes());
         }
+        for &(id, tile) in &self.tiles {
+            if !self.is_dead(id) {
+                h.update(&id.0.to_le_bytes());
+                tile.hash_into(&mut h);
+            }
+        }
         h.finish()
     }
 
     /// Tensor footprint in bytes for `id`.
     #[inline]
-    pub fn tensor_bytes(&self, id: NodeId) -> u64 {
-        self.nodes
-            .get(id.index())
-            .map_or(0, |n| n.shape.elem_count().saturating_mul(n.ty.byte_width()))
+    pub fn tensor_bytes(&self, id: ComputeNodeId) -> u64 {
+        self.nodes.get(id.index()).map_or(0, |n| n.shape.elem_count().saturating_mul(n.ty.bytes()))
     }
 
     /// Estimated total floating-point / arithmetic operations across all live nodes.
@@ -1369,7 +971,7 @@ impl<'a> ComputeGraph<'a> {
         let mut total = 0u64;
         for (idx, node) in self.nodes.iter().enumerate() {
             if !self.dead[idx] && matches!(node.op, ComputeOp::Input { .. }) {
-                total = total.saturating_add(self.tensor_bytes(NodeId(idx as u32)));
+                total = total.saturating_add(self.tensor_bytes(ComputeNodeId(idx as u32)));
             }
         }
         for &out in &self.outputs {
@@ -1452,8 +1054,8 @@ impl<'a> ComputeGraph<'a> {
     }
 
     /// Estimated HBM traffic (read + write bytes) for one node.
-    pub(crate) fn node_hbm_bytes(&self, node: &ComputeNode) -> u64 {
-        let out_bytes = node.shape.elem_count().saturating_mul(node.ty.byte_width());
+    pub fn node_hbm_bytes(&self, node: &ComputeNode) -> u64 {
+        let out_bytes = node.shape.elem_count().saturating_mul(node.ty.bytes());
         match node.op {
             ComputeOp::Input { .. } => 0,
             ComputeOp::Map { inputs, arity, .. } => {
@@ -1701,7 +1303,7 @@ pub struct LoopletProgram<'id> {
 impl<'id, A: Allocator> DropWith<&BrandedAlloc<'id, A>> for LoopletProgram<'id> {
     #[inline]
     fn drop_with(self, alloc: &BrandedAlloc<'id, A>) {
-        self.nodes.drop_with(alloc);
+        self.free(alloc);
     }
 }
 
@@ -1713,6 +1315,11 @@ impl<'id> Default for LoopletProgram<'id> {
 }
 
 impl<'id> LoopletProgram<'id> {
+    /// Frees the node buffer in its original branded allocator.
+    pub fn free<A: Allocator>(self, alloc: &BrandedAlloc<'id, A>) {
+        self.nodes.free(alloc);
+    }
+
     /// Creates an empty [`LoopletProgram`] (zero allocation until nodes are pushed).
     #[inline]
     pub const fn new() -> Self {
@@ -1819,7 +1426,6 @@ impl<'id> LoopletProgram<'id> {
     }
 
     /// Adds a runtime conditional [`LoopletKind::Switch`] over `[lo, hi)`.
-    #[allow(clippy::too_many_arguments)]
     pub fn switch<A: Allocator>(
         &mut self,
         lo: u32,
@@ -1888,7 +1494,6 @@ impl<'id> LoopletProgram<'id> {
     }
 
     /// Adds a sequential sparse [`LoopletKind::Stepper`] over `[lo, hi)`.
-    #[allow(clippy::too_many_arguments)]
     pub fn stepper<A: Allocator>(
         &mut self,
         lo: u32,
@@ -1917,7 +1522,6 @@ impl<'id> LoopletProgram<'id> {
     }
 
     /// Adds a galloping sparse [`LoopletKind::Jumper`] over `[lo, hi)`.
-    #[allow(clippy::too_many_arguments)]
     pub fn jumper<A: Allocator>(
         &mut self,
         lo: u32,
@@ -1946,7 +1550,10 @@ impl<'id> LoopletProgram<'id> {
     }
 
     /// Simplifies the program's root node (if set) and updates `self.root` to the canonical result.
-    pub fn simplify_root<A: Allocator>(&mut self, alloc: &BrandedAlloc<'id, A>) -> Option<LoopletId> {
+    pub fn simplify_root<A: Allocator>(
+        &mut self,
+        alloc: &BrandedAlloc<'id, A>,
+    ) -> Option<LoopletId> {
         let root = self.root?;
         let simplified = self.simplify(root, alloc);
         self.root = Some(simplified);
@@ -2127,7 +1734,8 @@ impl<'id> LoopletProgram<'id> {
                     let out = if let (Some(fn_), Some(sn_)) = (
                         self.nodes.as_slice().get(sf.index()).copied(),
                         self.nodes.as_slice().get(ss.index()).copied(),
-                    ) && let (Some(cf), Some(cs)) = (fn_.kind.run_value(), sn_.kind.run_value())
+                    ) && let (Some(cf), Some(cs)) =
+                        (fn_.kind.run_value(), sn_.kind.run_value())
                         && cf.to_bits() == cs.to_bits()
                     {
                         self.stats.run_folds += 1;
@@ -2148,7 +1756,8 @@ impl<'id> LoopletProgram<'id> {
                     } else if let (Some(tn), Some(en)) = (
                         self.nodes.as_slice().get(st.index()).copied(),
                         self.nodes.as_slice().get(se.index()).copied(),
-                    ) && let (Some(ct), Some(ce)) = (tn.kind.run_value(), en.kind.run_value())
+                    ) && let (Some(ct), Some(ce)) =
+                        (tn.kind.run_value(), en.kind.run_value())
                         && ct.to_bits() == ce.to_bits()
                     {
                         self.stats.run_folds += 1;
@@ -2232,8 +1841,12 @@ impl<'id> LoopletProgram<'id> {
                                 simplified_out = Some(sl);
                             } else if let Some(lc) = l_node.and_then(|n| n.kind.run_value()) {
                                 self.stats.run_folds += 1;
-                                simplified_out =
-                                    Some(self.run(node.lo, node.hi, lc * f32::from_bits(bits), alloc));
+                                simplified_out = Some(self.run(
+                                    node.lo,
+                                    node.hi,
+                                    lc * f32::from_bits(bits),
+                                    alloc,
+                                ));
                             }
                         }
                         ElemOp::Cast => {
@@ -2283,7 +1896,9 @@ impl<'id> LoopletProgram<'id> {
     ) -> Option<f32> {
         let simplified = self.simplify(id, alloc);
         let mut total = 0.0_f32;
-        let mut stack: UnmanagedVec<'id, (LoopletId, usize)> = UnmanagedVec::new();
+        let mut stack = LinearGuard::new(UnmanagedVec::<'id, (LoopletId, usize)>::new(), |stack| {
+            stack.free(alloc)
+        });
         stack.push(alloc, (simplified, 0));
         let mut ok = true;
 
@@ -2308,7 +1923,8 @@ impl<'id> LoopletProgram<'id> {
                     let tail = f32::from_bits(tail_bits);
                     total += tail;
                     if node.hi > node.lo.saturating_add(1) {
-                        let Some(body_node) = self.nodes.as_slice().get(body.index()).copied() else {
+                        let Some(body_node) = self.nodes.as_slice().get(body.index()).copied()
+                        else {
                             ok = false;
                             break;
                         };
@@ -2335,7 +1951,6 @@ impl<'id> LoopletProgram<'id> {
             }
         }
 
-        stack.drop_with(alloc);
         ok.then_some(total)
     }
 
@@ -2386,8 +2001,7 @@ impl<'id> LoopletProgram<'id> {
                     }
 
                     // Fast algebraic short-circuits before structural splitting.
-                    if combine_op == ElemOp::Mul
-                        && (na.kind.is_zero_run() || nb.kind.is_zero_run())
+                    if combine_op == ElemOp::Mul && (na.kind.is_zero_run() || nb.kind.is_zero_run())
                     {
                         self.stats.zero_collapses += 1;
                         let z = self.run(lo, hi, 0.0, alloc);
@@ -2432,7 +2046,10 @@ impl<'id> LoopletProgram<'id> {
                             let b_left = self.clamp_interval(sb, lo, split, alloc);
                             let b_right = self.clamp_interval(sb, split, hi, alloc);
                             work.push(alloc, Work::FinishSequence { lo, hi, split });
-                            work.push(alloc, Work::Visit { a: second, b: b_right, depth: depth + 1 });
+                            work.push(
+                                alloc,
+                                Work::Visit { a: second, b: b_right, depth: depth + 1 },
+                            );
                             work.push(alloc, Work::Visit { a: first, b: b_left, depth: depth + 1 });
                             continue;
                         }
@@ -2443,7 +2060,10 @@ impl<'id> LoopletProgram<'id> {
                             let a_left = self.clamp_interval(sa, lo, split, alloc);
                             let a_right = self.clamp_interval(sa, split, hi, alloc);
                             work.push(alloc, Work::FinishSequence { lo, hi, split });
-                            work.push(alloc, Work::Visit { a: a_right, b: second, depth: depth + 1 });
+                            work.push(
+                                alloc,
+                                Work::Visit { a: a_right, b: second, depth: depth + 1 },
+                            );
                             work.push(alloc, Work::Visit { a: a_left, b: first, depth: depth + 1 });
                             continue;
                         }
@@ -2457,7 +2077,10 @@ impl<'id> LoopletProgram<'id> {
                             let b_tail = self.clamp_interval(sb, split, hi, alloc);
                             let a_tail = self.run(split, hi, f32::from_bits(tail_bits), alloc);
                             work.push(alloc, Work::FinishSequence { lo, hi, split });
-                            work.push(alloc, Work::Visit { a: a_tail, b: b_tail, depth: depth + 1 });
+                            work.push(
+                                alloc,
+                                Work::Visit { a: a_tail, b: b_tail, depth: depth + 1 },
+                            );
                             work.push(alloc, Work::Visit { a: body, b: b_body, depth: depth + 1 });
                             continue;
                         }
@@ -2564,7 +2187,7 @@ impl<'id> LoopletProgram<'id> {
 
     /// Deterministic BLAKE3 [`ContentId`] over this [`LoopletProgram`].
     pub fn content_id(&self) -> ContentId {
-        let mut h = Hasher::new("blaze cir looplet 1");
+        let mut h = Hasher::new("blaze air compute looplet 1");
         let len_u32 = if let Ok(v) = u32::try_from(self.nodes.len()) { v } else { u32::MAX };
         h.update(&len_u32.to_le_bytes());
         for &node in self.nodes.as_slice() {

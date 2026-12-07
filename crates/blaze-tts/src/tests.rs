@@ -9,8 +9,8 @@
 //!    formant peaks for vowels `/a/` (`AA`) vs `/i/` (`IY`) vs `/u/` (`UW`).
 //! 4. Real `bstd::gpu` + `blaze-gpu-emit` neural vocoder compute pipeline (`Conv1D`, `LayerNorm`,
 //!    `GELU`, `HarmonicOscillatorBank`, `OverlapAddIstft`):
-//!    - Verifies all 5 kernels via `blaze_gpu_emit::verify_and_harden_gpu_kernel` (non-zero
-//!      `GpuSafetyCert` digests) AND emits hardened WGSL & Metal 4 (MSL 4.1) shader code.
+//!    - Verifies all 5 Stage A AIR kernels via `blaze_gpu_emit::verify_safe_gpu_air` (non-zero
+//!      `AirGpuSafetyCert` digests) and emits verified structured WGSL & MSL shader code.
 //!    - Executes the 5-stage `bstd::gpu` dispatch graph (`Gpu`, `GpuBuf`, `DispatchEncoder`,
 //!      `GpuSubmission`, `GpuDispatchNeed`, `GpuDispatchOutcome`) and proves **bit-exact**
 //!      (`to_bits()` identical!) parity against `run_vocoder_cpu_reference`.
@@ -37,8 +37,8 @@ use bstd::{
 
 use crate::{
     BoundaryTone, Phoneme, ProsodyOpts, QuantizedWeightTable, SAMPLE_RATE_HZ, SynthOpts,
-    VocoderComputeBackend, VocoderConfig, VocoderKernelBundle, VocoderStage, WAV_HEADER_BYTES,
-    WavEncodeOpts, WavFormat, WavHeader, emit_verified_stage_shaders, encode_wav, normalize_text,
+    VocoderComputeBackend, VocoderConfig, VocoderKernelBundle, WAV_HEADER_BYTES, WavEncodeOpts,
+    WavFormat, WavHeader, emit_verified_stage_shaders, encode_wav, normalize_text,
     num::{TAU_F32, u32_to_f32, usize_to_f32},
     plan_utterance, run_vocoder_cpu_reference, run_vocoder_gpu, synthesize_klatt,
     synthesize_sustained_phoneme, synthesize_text_to_wav,
@@ -86,12 +86,8 @@ fn frontend_normalizes_numbers_abbreviations_and_plans_prosody() {
         let alloc = BrandedAlloc::new(&counting, brand);
 
         // 1. Prompt showcase sentence
-        let plan = plan_utterance(
-            "Blaze 2040 runs on GPU at 24 kHz!",
-            ProsodyOpts { .. },
-            &alloc,
-        )
-        .expect("plan Blaze 2040 sentence");
+        let plan = plan_utterance("Blaze 2040 runs on GPU at 24 kHz!", ProsodyOpts { .. }, &alloc)
+            .expect("plan Blaze 2040 sentence");
         assert_eq!(
             plan.normalized_str(),
             "blaze two thousand forty runs on gee pee you at twenty four kilohertz!"
@@ -100,19 +96,12 @@ fn frontend_normalizes_numbers_abbreviations_and_plans_prosody() {
         assert!(plan.frames().len() >= 150);
         assert!(plan.duration_ms() >= 1500);
         // Must contain exclamation boundary tone on phrase phonemes
-        assert!(
-            plan.phonemes()
-                .iter()
-                .any(|p| p.tone == BoundaryTone::ExclamationPeak)
-        );
+        assert!(plan.phonemes().iter().any(|p| p.tone == BoundaryTone::ExclamationPeak));
         plan.free(&alloc);
 
         // 2. Decimals & tech abbreviations
-        let norm_dec = normalize_text(
-            "API CPU TTS latency is 26.3 ms at 24kHz.",
-            &alloc,
-        )
-        .expect("normalize decimals & tech abbreviations");
+        let norm_dec = normalize_text("API CPU TTS latency is 26.3 ms at 24kHz.", &alloc)
+            .expect("normalize decimals & tech abbreviations");
         assert_eq!(
             norm_dec.as_str(),
             "ay pee eye see pee you tee tee ess latency is twenty six point three milliseconds at twenty four kilohertz."
@@ -120,10 +109,10 @@ fn frontend_normalizes_numbers_abbreviations_and_plans_prosody() {
         norm_dec.free(&alloc);
 
         // 3. Intonation contour comparison: statement fall (`.`) vs question rise (`?`)
-        let stmt = plan_utterance("Blaze is ready.", ProsodyOpts { .. }, &alloc)
-            .expect("plan statement");
-        let ques = plan_utterance("Blaze is ready?", ProsodyOpts { .. }, &alloc)
-            .expect("plan question");
+        let stmt =
+            plan_utterance("Blaze is ready.", ProsodyOpts { .. }, &alloc).expect("plan statement");
+        let ques =
+            plan_utterance("Blaze is ready?", ProsodyOpts { .. }, &alloc).expect("plan question");
 
         let last_voiced_f0 = |p: &crate::UtterancePlan<'_>| -> f32 {
             p.phonemes()
@@ -151,12 +140,9 @@ fn klatt_synthesizes_clean_audio_and_valid_wav_pcm16_and_float32() {
     with_brand(|brand| {
         let alloc = BrandedAlloc::new(&counting, brand);
 
-        let plan = plan_utterance(
-            "Hello from Blaze GPU text to speech.",
-            ProsodyOpts { .. },
-            &alloc,
-        )
-        .expect("plan showcase speech");
+        let plan =
+            plan_utterance("Hello from Blaze GPU text to speech.", ProsodyOpts { .. }, &alloc)
+                .expect("plan showcase speech");
         let track = synthesize_klatt(&plan, SynthOpts { .. }, &alloc).expect("synthesize Klatt");
 
         assert_eq!(track.sample_rate_hz, SAMPLE_RATE_HZ);
@@ -224,12 +210,15 @@ fn distinct_spectral_formant_peaks_for_vowels_a_i_u() {
         let alloc = BrandedAlloc::new(&counting, brand);
 
         // Synthesize 250 ms (25 frames) of steady /a/ (AA), /i/ (IY), /u/ (UW) at 120 Hz.
-        let track_a = synthesize_sustained_phoneme(Phoneme::AA, 120.0, 25, SynthOpts { .. }, &alloc)
-            .expect("synth /a/");
-        let track_i = synthesize_sustained_phoneme(Phoneme::IY, 120.0, 25, SynthOpts { .. }, &alloc)
-            .expect("synth /i/");
-        let track_u = synthesize_sustained_phoneme(Phoneme::UW, 120.0, 25, SynthOpts { .. }, &alloc)
-            .expect("synth /u/");
+        let track_a =
+            synthesize_sustained_phoneme(Phoneme::AA, 120.0, 25, SynthOpts { .. }, &alloc)
+                .expect("synth /a/");
+        let track_i =
+            synthesize_sustained_phoneme(Phoneme::IY, 120.0, 25, SynthOpts { .. }, &alloc)
+                .expect("synth /i/");
+        let track_u =
+            synthesize_sustained_phoneme(Phoneme::UW, 120.0, 25, SynthOpts { .. }, &alloc)
+                .expect("synth /u/");
 
         // Skip initial 40 ms transient (960 samples) to inspect steady-state vowel spectrum.
         let steady_a = &track_a.samples()[960..];
@@ -279,22 +268,17 @@ fn gpu_vocoder_pipeline_verifies_kernels_and_matches_cpu_bit_exact() {
     with_brand(|brand| {
         let alloc = BrandedAlloc::new(&counting, brand);
 
-        // 1. Compile & verify all 5 neural TTS vocoder kernels through `blaze-hlir`!
+        // 1. Build all 5 neural TTS vocoder kernels in Stage A AIR and verify via `blaze-gpu-emit`.
         let kernels = VocoderKernelBundle::compile_and_verify(&alloc, 100_000)
             .expect("verify all 5 vocoder GPU kernels");
 
-        // Every kernel has a real non-zero BLAKE3 HlirGpuSafetyCert digest & distinct ShaderId.
-        let stage_kernels = [
-            kernels.conv1d,
-            kernels.layer_norm,
-            kernels.gelu,
-            kernels.harmonic_osc,
-            kernels.istft,
-        ];
+        // Every kernel has a real non-zero BLAKE3 AirGpuSafetyCert digest & distinct ShaderId.
+        let stage_kernels =
+            [kernels.conv1d, kernels.layer_norm, kernels.gelu, kernels.harmonic_osc, kernels.istft];
         for sk in stage_kernels {
             assert!(
                 sk.safety_cert.digest.iter().any(|&b| b != 0),
-                "expected non-zero HlirGpuSafetyCert digest"
+                "expected non-zero AirGpuSafetyCert digest"
             );
             assert_eq!(sk.safety_cert.statically_bounded_loops, 1);
             assert_eq!(sk.safety_cert.fuel_instrumented_loops, 0);
@@ -304,9 +288,12 @@ fn gpu_vocoder_pipeline_verifies_kernels_and_matches_cpu_bit_exact() {
         }
 
         // Emit real structured WGSL & MSL shaders for Conv1D and OverlapAddIstft (zero Relooper).
-        for stage in [VocoderStage::Conv1D, VocoderStage::OverlapAddIstft] {
-            let emitted = emit_verified_stage_shaders(stage, &alloc)
-                .expect("emit verified structured WGSL & MSL");
+        for verified in [kernels.conv1d, kernels.istft] {
+            let stage = verified.stage;
+            let emitted =
+                emit_verified_stage_shaders(stage, &alloc, verified.kernel_ref.max_gpu_fuel())
+                    .expect("emit verified structured WGSL & MSL");
+            assert_eq!(emitted.safety_cert, verified.safety_cert);
             assert!(
                 emitted.wgsl.as_str().contains("@compute"),
                 "expected @compute in WGSL:\n{}",
@@ -316,6 +303,7 @@ fn gpu_vocoder_pipeline_verifies_kernels_and_matches_cpu_bit_exact() {
                 emitted.wgsl.as_str().contains(stage.entry_name()),
                 "expected entry name in WGSL"
             );
+            assert!(emitted.wgsl.as_str().contains("var<uniform> v4: u32;"));
             assert!(
                 emitted.wgsl.as_str().contains("for ("),
                 "expected structured for loop in WGSL:\n{}",
@@ -370,19 +358,12 @@ fn gpu_vocoder_pipeline_verifies_kernels_and_matches_cpu_bit_exact() {
         assert_eq!(backend.in_flight_dma(), 0);
         assert!(gpu_res.total_gpu_fuel > 0);
         assert!(gpu_res.total_vram_bytes_ms > 0);
-        for (i, (need, outcome)) in gpu_res
-            .dispatch_needs
-            .iter()
-            .zip(gpu_res.outcomes.iter())
-            .enumerate()
+        for (i, (need, outcome)) in
+            gpu_res.dispatch_needs.iter().zip(gpu_res.outcomes.iter()).enumerate()
         {
             assert_eq!(need.kind, GpuDispatchKind::Compute);
             assert!(need.validate(&limits).is_ok());
-            assert_eq!(
-                outcome.status,
-                GpuDispatchStatus::Completed,
-                "stage {i} did not complete"
-            );
+            assert_eq!(outcome.status, GpuDispatchStatus::Completed, "stage {i} did not complete");
             assert!(outcome.gpu_fuel_used > 0);
         }
 
@@ -413,12 +394,8 @@ fn gpu_vocoder_pipeline_verifies_kernels_and_matches_cpu_bit_exact() {
         assert!(!cpu_samples.is_empty());
 
         let mut max_abs = 0.0_f32;
-        for (idx, (&g, &c)) in gpu_res
-            .samples
-            .as_slice()
-            .iter()
-            .zip(cpu_samples.as_slice().iter())
-            .enumerate()
+        for (idx, (&g, &c)) in
+            gpu_res.samples.as_slice().iter().zip(cpu_samples.as_slice().iter()).enumerate()
         {
             assert!(g.is_finite(), "non-finite GPU sample at {idx}");
             assert!(g >= -1.0 && g <= 1.0, "out-of-range GPU sample {g} at {idx}");
@@ -485,12 +462,8 @@ fn oov_g2p_stereo_wav_and_typed_refusals() {
         let alloc = BrandedAlloc::new(&counting, brand);
 
         // 1. Out-of-vocabulary English G2P rules (digraphs, -tion, -igh, silent-e, negative numbers, commas).
-        let plan = plan_utterance(
-            "Bright action, -42, coding!",
-            ProsodyOpts { .. },
-            &alloc,
-        )
-        .expect("plan OOV sentence");
+        let plan = plan_utterance("Bright action, -42, coding!", ProsodyOpts { .. }, &alloc)
+            .expect("plan OOV sentence");
         assert_eq!(plan.normalized_str(), "bright action, minus forty two, coding!");
         let syms = plan.phonemes();
         // "bright" -> B R AY T; "action" -> AE K SH AH N
@@ -498,10 +471,7 @@ fn oov_g2p_stereo_wav_and_typed_refusals() {
         assert!(syms.iter().any(|p| p.phoneme == Phoneme::SH));
         assert!(syms.iter().any(|p| p.phoneme == Phoneme::NG));
         // Comma pause present (14 frames @ 1.0x rate)
-        assert!(
-            syms.iter()
-                .any(|p| p.phoneme == Phoneme::Sil && p.duration_frames >= 14)
-        );
+        assert!(syms.iter().any(|p| p.phoneme == Phoneme::Sil && p.duration_frames >= 14));
         plan.free(&alloc);
 
         // 2. Stereo WAV encoding round-trip (channels = 2, exact byte count & header fields).
