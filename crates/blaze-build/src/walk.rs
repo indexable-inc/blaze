@@ -2237,7 +2237,7 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, '_, A> {
             self.br(non_zero, (do_copy, &[]), (done, &[]));
             self.begin(do_copy);
             let (src, dst) = (self.address(from), self.address(to));
-            self.b.bulk(Op::Memcpy, Flags::NONE, dst, src, size, MemAttrs::aligned(0));
+            self.b.bulk(Op::Memmove, Flags::NONE, dst, src, size, MemAttrs::aligned(0));
             self.jump(done, &[]);
             self.begin(done);
             return;
@@ -7205,7 +7205,20 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, '_, A> {
         let rrepr = self.repr_at(e, rt)?;
         // Only `needs_drop` asks: answered before the call, by the walk's drop rules.
         let answer = match (which, generics.0.first()) {
-            (Which::NeedsDrop, Some(&GenericArg::Ty(t0))) => self.needs_drop(t0).map_err(|error| Self::ty_err(e, error))?,
+            (Which::NeedsDrop, Some(&GenericArg::Ty(t0))) => {
+                // Prevent-by-construction: `core::mem::needs_drop::<T>()` is a compile-time
+                // boolean constant that depends on concrete `T` and MUST NEVER silently fold to
+                // `true` on an erased `WitnessByVal` foreign placeholder.
+                if matches!(
+                    self.ground_node(t0).map_err(|error| Self::ty_err(e, error))?,
+                    PNode::Foreign(key) if crate::vtable::witness_byval_param_index(key).is_some()
+                ) {
+                    return Err(BuildError::Malformed {
+                        what: "`core::mem::needs_drop::<T>()` requires concrete `T`, not `WitnessByVal`",
+                    });
+                }
+                self.needs_drop(t0).map_err(|error| Self::ty_err(e, error))?
+            }
             _ => false,
         };
         let needs_drop = move |_: PTy| answer;

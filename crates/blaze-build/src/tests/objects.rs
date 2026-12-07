@@ -789,7 +789,7 @@ fn records(w: &World, obj: ItemKey, method: &str) -> Records {
     let key = crate::vtable::vtable_key(gu64, obj, &[], facts.shape, &mut ground, alloc).expect("the key");
     let adts = FxAdts { w, lits: &[] };
     let shape = crate::vtable::Shape::of(obj, |t| w.object_trait(t), alloc).expect("the shape");
-    let table = crate::vtable::Vtable::build(&shape, gu64, &[], 8, 8, None, &mut ground, &adts, alloc, Global).expect("the table");
+    let table = crate::vtable::Vtable::build(&shape, gu64, &[], 8, 8, None, None, &mut ground, &adts, alloc, Global).expect("the table");
     Records { main: blaze_lir::print(main.func.view()), main_key, key, bytes: table.bytes.to_vec(), relocs: table.relocs.to_vec() }
 }
 

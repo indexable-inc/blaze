@@ -1084,7 +1084,7 @@ impl<'w, 'l, 'g, 't, 'wk, 'a, W: ConstWorld, L: Layout, K: Allocator + Copy> Mac
                             };
                             let key = self.vtable_key_of(from, principal, args)?;
                             let k = u32::try_from(code.vtables.len()).map_err(|_| malformed("more trait-object vtables than fit u32"))?;
-                            code.vtables.push(ConstVtable { key, vtable: blaze_build::vtable::VtableRef { concrete: from, principal, args } });
+                            code.vtables.push(ConstVtable { key, vtable: blaze_build::vtable::VtableRef { concrete: from, principal, args, slot_mask: None } });
                             let dst = self.reg(cc, Kind::V);
                             self.emit(code, cc, Op::UnsizeDyn { dst, src, k });
                             dst

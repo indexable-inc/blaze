@@ -1489,16 +1489,22 @@ pub(crate) fn vpabsb_xmm<A: Allocator>(buf: &mut Vec<u8, A>, dst: XReg, src: XRe
     buf.extend_from_slice(&[0x1c, modrm(3, dst, src)]);
 }
 
+/// AVX2 `vpmov[sz]x*` (`VEX.{128,256}.66.0F38.WIG opc /r`):
+/// - `0x20..=0x25`: sign-extend (`bw`, `bd`, `bq`, `wd`, `wq`, `dq`)
+/// - `0x30..=0x35`: zero-extend (`bw`, `bd`, `bq`, `wd`, `wq`, `dq`)
+pub(crate) fn vpmovx_rr<A: Allocator>(buf: &mut Vec<u8, A>, l256: bool, opc: u8, dst: XReg, src: XReg) {
+    emit_vex3(buf, false, dst, 0, src, 2, 0, l256, 1);
+    buf.extend_from_slice(&[opc, modrm(3, dst, src)]);
+}
+
 /// AVX2 `vpmovsxbw ymm_dst, xmm_src` (`VEX.256.66.0F38.WIG 20 /r`): sign-extends 16x `i8` -> 16x `i16`.
 pub(crate) fn vpmovsxbw_ymm<A: Allocator>(buf: &mut Vec<u8, A>, dst: XReg, src: XReg) {
-    emit_vex3(buf, false, dst, 0, src, 2, 0, true, 1);
-    buf.extend_from_slice(&[0x20, modrm(3, dst, src)]);
+    vpmovx_rr(buf, true, 0x20, dst, src);
 }
 
 /// AVX2 `vpmovzxbw ymm_dst, xmm_src` (`VEX.256.66.0F38.WIG 30 /r`): zero-extends 16x `u8` -> 16x `i16`.
 pub(crate) fn vpmovzxbw_ymm<A: Allocator>(buf: &mut Vec<u8, A>, dst: XReg, src: XReg) {
-    emit_vex3(buf, false, dst, 0, src, 2, 0, true, 1);
-    buf.extend_from_slice(&[0x30, modrm(3, dst, src)]);
+    vpmovx_rr(buf, true, 0x30, dst, src);
 }
 
 /// AVX2 `vphaddd xmm_dst, xmm_src1, xmm_src2` (`VEX.128.66.0F38.WIG 02 /r`): horizontal `i32` pair sum.

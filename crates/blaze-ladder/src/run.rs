@@ -2006,7 +2006,7 @@ fn build_vtable_in_tables<P: FrontEnd>(
         let glue_item = glue.map(|g| g.item);
         let args = ground.view().list(t.args).map_err(|_| full())?;
         let targs = guard(with alloc = alloc { CapVec::from_slice(args) }, alloc);
-        let table = Vtable::build(&shape, t.concrete, &targs.0, size, align, glue, ground, adts, alloc, Global)
+        let table = Vtable::build(&shape, t.concrete, &targs.0, size, align, glue, t.slot_mask, ground, adts, alloc, Global)
             .map_err(|e| fail(VtableFail::Build(e)))?;
         let mut pushed_super = false;
         for &(_, to) in table.relocs.iter() {

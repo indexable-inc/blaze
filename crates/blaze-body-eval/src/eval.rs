@@ -2309,7 +2309,7 @@ impl<'w, 'g, 't, 'a, W: BodyWorld, L: Layout> Machine<'w, 'g, 't, 'a, W, L> {
                             } else {
                                 let concrete = old.vtable.concrete;
                                 let key = self.vtable_key_of(concrete, principal, args)?;
-                                let named = ConstVtable { key, vtable: VtableRef { concrete, principal, args } };
+                                let named = ConstVtable { key, vtable: VtableRef { concrete, principal, args, slot_mask: None } };
                                 let vt_id = self.vtable_alloc(key, Some(named))?;
                                 Pointer { alloc: vt_id, offset: 0 }
                             };
@@ -2322,7 +2322,7 @@ impl<'w, 'g, 't, 'a, W: BodyWorld, L: Layout> Machine<'w, 'g, 't, 'a, W, L> {
                                 return Err(unsupported("an unsizing to a trait object of auto traits alone (no principal trait)").into());
                             };
                             let key = self.vtable_key_of(from, principal, args)?;
-                            let named = ConstVtable { key, vtable: VtableRef { concrete: from, principal, args } };
+                            let named = ConstVtable { key, vtable: VtableRef { concrete: from, principal, args, slot_mask: None } };
                             let vt_id = self.vtable_alloc(key, Some(named))?;
                             self.copy_out(Opnd { src, ty }, dst, PTR)?;
                             self.mem_write(dst.at(PTR), PTR, Scalar::Ptr(Pointer { alloc: vt_id, offset: 0 }))?;

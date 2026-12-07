@@ -1255,7 +1255,7 @@ impl<'n> Consts<'n> {
         let concrete = *ground.view().list(concrete_list).ok()?.first()?;
         let args = from.list(vtable.args).ok()?;
         let args = super::const_at::copy_ground(from, args, ground, scratch).ok()?;
-        Some(blaze_build::vtable::VtableRef { concrete, principal: vtable.principal, args })
+        Some(blaze_build::vtable::VtableRef { concrete, principal: vtable.principal, args, slot_mask: vtable.slot_mask })
     }
 
     /// `args` (types of `from`, all ground) copied into this evaluator's own type table, as

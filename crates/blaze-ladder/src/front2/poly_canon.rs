@@ -86,6 +86,16 @@ pub const WITNESS_FN_DOMAIN: &str = "blaze-ladder poly-witness fn instance symbo
 ///   silently miscompiling.
 pub const OPAQUE_THIN_FOREIGN_KEY: ItemKey = ItemKey(0xB1A2_E000_504F_4C59_0000_0000_0000_0001);
 
+/// True if `key` is a synthetic polymorphization foreign type marker (`OPAQUE_THIN_FOREIGN_KEY`
+/// or any Phase-3 `witness_byval_foreign_key(param_index)`) with no defining user crate.
+///
+/// One canonical predicate (Rule 30) used by `body_ids::each_item` so synthetic polymorphization
+/// markers are never mistaken for missing crate facts under Rule 21.
+#[inline]
+pub const fn is_synthetic_poly_foreign_key(key: ItemKey) -> bool {
+    key.0 == OPAQUE_THIN_FOREIGN_KEY.0 || blaze_build::vtable::witness_byval_param_index(key).is_some()
+}
+
 /// Maximum distinct type nodes visited in one iterative type walk (Rule 18).
 pub const MAX_TYPE_WALK_NODES: usize = 1 << 16;
 
@@ -2437,7 +2447,7 @@ impl<'e> BodyWalkCx<'_, '_, '_, '_, 'e> {
                     }
                     IntrinsicClass::LayoutOnly => {
                         let layout_flag = match which {
-                            Which::NeedsDrop => ParamUse::DROP_GLUE,
+                            Which::NeedsDrop => ParamUse::DROP_GLUE | ParamUse::SIZE_ALIGN,
                             Which::SizeOf | Which::AlignOf | Which::SizeOfVal | Which::AlignOfVal => {
                                 ParamUse::SIZE_ALIGN
                             }
@@ -7736,7 +7746,7 @@ impl<'e> CheckedWalkCx<'_, '_, '_, 'e> {
                 }
                 IntrinsicClass::LayoutOnly => {
                     let layout_flag = match which {
-                        Which::NeedsDrop => ParamUse::DROP_GLUE,
+                        Which::NeedsDrop => ParamUse::DROP_GLUE | ParamUse::SIZE_ALIGN,
                         Which::SizeOf | Which::AlignOf | Which::SizeOfVal | Which::AlignOfVal => ParamUse::SIZE_ALIGN,
                         _ => ParamUse::SIZE_ALIGN | ParamUse::BY_VALUE,
                     };
@@ -8134,6 +8144,10 @@ pub struct WitnessBoundSpec {
     pub args_start: u32,
     /// Number of trait arguments after `Self` (`0` for non-generic traits).
     pub args_len: u32,
+    /// Bitmask of `Shape::words` method slots actually invoked by this generic body (`slot < 64`).
+    /// Witness vtable materialization uses this mask so dead trait methods & supertraits are never
+    /// resolved, declared reachable, or compiled as unbuilt stubs.
+    pub slot_mask: u64,
 }
 
 /// Deterministic Phase 2 witness-passing plan for one generic function body.
@@ -8456,6 +8470,9 @@ pub fn analyze_witness_plan<'a>(
             }
             mark_compound_embedded_params(checked_tys, ty, facts, local_use.as_mut_slice(), &mut embed_stack)?;
         }
+        for &ty in checked.adjusts.column::<2>().iter() {
+            mark_compound_embedded_params(checked_tys, ty, facts, local_use.as_mut_slice(), &mut embed_stack)?;
+        }
         let mut cx = CheckedWalkCx {
             tys: checked_tys,
             facts,
@@ -8675,19 +8692,22 @@ pub fn analyze_witness_plan<'a>(
                         }
                         if tail_ground
                             && let Ok(shape) = blaze_build::vtable::Shape::of(trait_key, |t| facts.object_trait(t), alloc)
-                            && let Some((_, false)) = shape.slot_info(callee_item)
+                            && let Some((slot, false)) = shape.slot_info(callee_item)
+                            && slot < 64
                         {
+                            let slot_bit = 1u64 << slot;
                             if !consulted_traits.contains(&trait_key) {
                                 consulted_traits.push(trait_key);
                             }
                             let tail = &items[1..];
-                            let already = raw_bounds.iter().any(|b| {
+                            if let Some(existing) = raw_bounds.iter_mut().find(|b| {
                                 b.param_index == p
                                     && b.trait_ == trait_key
                                     && b.args_len as usize == tail.len()
                                     && &bound_arg_tys[b.args_start as usize..(b.args_start + b.args_len) as usize] == tail
-                            });
-                            if !already {
+                            }) {
+                                existing.slot_mask |= slot_bit;
+                            } else {
                                 let start = bound_arg_tys.len() as u32;
                                 bound_arg_tys.extend_from_slice(tail);
                                 raw_bounds.push(WitnessBoundSpec {
@@ -8695,6 +8715,7 @@ pub fn analyze_witness_plan<'a>(
                                     trait_: trait_key,
                                     args_start: start,
                                     args_len: tail.len() as u32,
+                                    slot_mask: slot_bit,
                                 });
                             }
                             cx.mark_param(p, ParamUse::WITNESS_REF)?;
