@@ -1,8 +1,8 @@
 //! corpus: pure-Blaze `tmpfs`-isolated crates.io corpus runner with resumable JSONL checkpointing,
 //! bounded `tmpfs` budget enforcement, and Pareto failure-cluster reporting.
 //!
-//! Runs strictly under a `/tmp/...` (or `/dev/shm/...`) `tmpfs` root so zero downloaded crates,
-//! unpacked sources, `BLAZE_HOME` records, or temp logs ever touch `vda` / `/home/`.
+//! Workspaces and logs live under a dedicated scratch root. Named suites share the host Blaze
+//! store by default, while isolated runs keep their store inside tmpfs.
 //!
 //!     blaze run -q -p scripts --bin corpus -- '{"source": "harness", "blaze": "/tmp/inst/bin/blaze"}'
 //!     blaze run -q -p scripts --bin corpus -- --source top --limit 100 --jobs 8 --timeout-secs 60
@@ -14,10 +14,11 @@
 #![register_tool(blaze)]
 #![forbid(unsafe_code)]
 
-const DOC: &str = r#"corpus: pure-Blaze tmpfs crates.io corpus runner with Pareto failure clustering.
+const DOC: &str = r#"corpus: Blaze ecosystem compatibility and blast-radius reports.
 
     corpus '<json>'
     corpus --source harness|top|local-cache|list [options]
+    corpus --suite flagship|crater|rustc-suites [options]
     corpus selftest
 
 Typed JSON fields (rule 42, unknown fields refused) / equivalent CLI flags:
@@ -30,7 +31,7 @@ Typed JSON fields (rule 42, unknown fields refused) / equivalent CLI flags:
     kind            "check" | "test" (default "check"; CLI: --kind)
     mode            "auto" | "wrapper" | "unpack" (default "auto"; CLI: --mode)
     blaze           path to blaze binary (default "blaze"; CLI: --blaze)
-    root            tmpfs root strictly under /tmp/ or /dev/shm/ (default "/tmp/blaze-corpus-run"; CLI: --root)
+    root            scratch root strictly under /tmp/ or /dev/shm/ (default "/tmp/blaze-corpus-run"; CLI: --root)
     jobs            concurrent crate workers 1..=64 (default 8; CLI: --jobs)
     blaze_workers   --workers per blaze subprocess 1..=64 (default 2; CLI: --blaze-workers)
     timeout_secs    hard per-crate timeout in seconds 1..=3600 (default 60; CLI: --timeout-secs)
@@ -39,6 +40,15 @@ Typed JSON fields (rule 42, unknown fields refused) / equivalent CLI flags:
     report          optional Markdown Pareto report output path (CLI: --report)
     offline         pass --offline to blaze (default false; CLI: --offline)
     warm_toolchain  run `blaze warm-toolchain` once before fanning out (default true; CLI: --no-warm)
+    suite           optional "flagship" | "crater" | "rustc-suites" (CLI: --suite)
+    shared_store    default true for named suites, false otherwise (CLI: --shared-store | --isolated-store)
+    blaze_home      optional shared store home (default $BLAZE_HOME or $HOME/.blaze; CLI: --blaze-home)
+    flagship_manifest path to pinned repos (default "tools/corpus-flagship.txt"; CLI: --flagship-manifest)
+    fuel_limit      BLAZE_FUEL_LIMIT for child binaries that support it (default 1000000; CLI: --fuel)
+    json_report     optional structured report path (CLI: --json-report)
+    baseline        optional previous JSON report to diff and use for scheduling (CLI: --baseline)
+    rustc_repos_dir optional checkout directory (default "<root>/rustc-suites"; CLI: --rustc-repos-dir)
+    only            array of names or exact name@version selectors (CLI: repeat --only)
 "#;
 
 use std::{
@@ -82,6 +92,9 @@ const MAX_TIMEOUT_SECS: u64 = 3600;
 const DEFAULT_MAX_TMPFS_GIB: u64 = 32;
 const MAX_TMPFS_GIB: u64 = 120;
 const DEFAULT_TOP_LIMIT: usize = 100;
+const DEFAULT_FUEL_LIMIT: u64 = 1_000_000;
+const MAX_FUEL_LIMIT: u64 = 1_000_000_000;
+const DEFAULT_FLAGSHIP_MANIFEST: &str = "tools/corpus-flagship.txt";
 const GIB_BYTES: u64 = 1024 * 1024 * 1024;
 const MIB_BYTES: u64 = 1024 * 1024;
 const TMPFS_CHECK_INTERVAL_CRATES: usize = 4;
@@ -230,6 +243,15 @@ impl Status {
 /// Canonical typed configuration shared by both the JSON ADT front end and thin CLI flag adapter.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Args {
+    suite: Option<Suite>,
+    shared_store: bool,
+    blaze_home: Option<PathBuf>,
+    flagship_manifest: PathBuf,
+    fuel_limit: u64,
+    json_report: Option<PathBuf>,
+    baseline: Option<PathBuf>,
+    rustc_repos_dir: Option<PathBuf>,
+    only: Vec<String>,
     source: Source,
     limit: Option<usize>,
     list: Option<PathBuf>,
@@ -252,6 +274,15 @@ struct Args {
 impl Default for Args {
     fn default() -> Args {
         Args {
+            suite: None,
+            shared_store: false,
+            blaze_home: None,
+            flagship_manifest: PathBuf::from(DEFAULT_FLAGSHIP_MANIFEST),
+            fuel_limit: DEFAULT_FUEL_LIMIT,
+            json_report: None,
+            baseline: None,
+            rustc_repos_dir: None,
+            only: Vec::new(),
             source: Source::Harness,
             limit: None,
             list: None,
@@ -274,23 +305,43 @@ impl Default for Args {
 }
 
 impl Args {
+    fn selects(&self, name: &str, version: &str) -> bool {
+        self.only.is_empty()
+            || self.only.iter().any(|selector| match selector.rsplit_once('@') {
+                Some((target, revision)) => target == name && revision == version,
+                None => selector == name,
+            })
+    }
+
     fn effective_limit(&self) -> Option<usize> {
         match (self.limit, self.source) {
             (Some(n), _) => Some(n),
             (None, Source::Top | Source::LocalCache) => Some(DEFAULT_TOP_LIMIT),
-            (None, Source::Harness | Source::List) => None,
+            (None, Source::Harness | Source::List) => {
+                (self.suite == Some(Suite::Crater)).then_some(DEFAULT_TOP_LIMIT)
+            }
         }
     }
 
     fn checkpoint_path(&self, validated_root: &Path) -> PathBuf {
-        self.checkpoint
-            .clone()
-            .unwrap_or_else(|| validated_root.join("checkpoint.jsonl"))
+        self.checkpoint.clone().unwrap_or_else(|| match self.suite {
+            Some(suite) => validated_root.join(format!("checkpoint-{}.jsonl", suite.as_str())),
+            None => validated_root.join("checkpoint.jsonl"),
+        })
     }
 }
 
 impl Input for Args {
     const FIELDS: &'static [&'static str] = &[
+        "suite",
+        "shared_store",
+        "blaze_home",
+        "flagship_manifest",
+        "fuel_limit",
+        "json_report",
+        "baseline",
+        "rustc_repos_dir",
+        "only",
         "source",
         "limit",
         "list",
@@ -311,13 +362,12 @@ impl Input for Args {
     ];
 
     fn parse(f: &Fields<'_>) -> Result<Args, InputError> {
+        let suite =
+            f.str_or_null("suite")?.map(|s| Suite::parse(&s).map_err(InputError)).transpose()?;
         let list_raw = f.str_or_null("list")?;
-        let default_source = if list_raw.is_some() { "list" } else { "harness" };
-        let source_raw = f.one_of(
-            "source",
-            &["harness", "top", "local-cache", "list"],
-            Some(default_source),
-        )?;
+        let default_source = default_source(suite, list_raw.is_some()).as_str();
+        let source_raw =
+            f.one_of("source", &["harness", "top", "local-cache", "list"], Some(default_source))?;
         let source = Source::parse(&source_raw)
             .ok_or_else(|| InputError(format!("{} is invalid: {source_raw}", f.at("source"))))?;
 
@@ -326,10 +376,7 @@ impl Input for Args {
             Some(_) => {
                 let raw = f.int("limit", None)?;
                 if raw <= 0 {
-                    return Err(InputError(format!(
-                        "{} must be >= 1, not {raw}",
-                        f.at("limit")
-                    )));
+                    return Err(InputError(format!("{} must be >= 1, not {raw}", f.at("limit"))));
                 }
                 let n = usize::try_from(raw)
                     .map_err(|_| InputError(format!("{} out of range: {raw}", f.at("limit"))))?;
@@ -347,9 +394,7 @@ impl Input for Args {
             })
             .transpose()?;
         if source == Source::List && list.is_none() {
-            return Err(InputError(
-                "field list is required when source is \"list\"".to_owned(),
-            ));
+            return Err(InputError("field list is required when source is \"list\"".to_owned()));
         }
 
         let harness_path = PathBuf::from(f.str("harness_path", Some(DEFAULT_HARNESS_PATH))?);
@@ -367,7 +412,7 @@ impl Input for Args {
         let root_str = f.str("root", Some(DEFAULT_ROOT))?;
         let root = validate_tmpfs_root(Path::new(&root_str)).map_err(InputError)?;
 
-        let jobs = parse_bounded_usize(f, "jobs", DEFAULT_JOBS, 1, MAX_JOBS)?;
+        let jobs = parse_bounded_usize(f, "jobs", suite_jobs(suite), 1, MAX_JOBS)?;
         let blaze_workers =
             parse_bounded_usize(f, "blaze_workers", DEFAULT_BLAZE_WORKERS, 1, MAX_BLAZE_WORKERS)?;
         let timeout_secs =
@@ -399,6 +444,24 @@ impl Input for Args {
         let warm_toolchain = f.bool("warm_toolchain", Some(true))?;
 
         Ok(Args {
+            suite,
+            shared_store: f.bool("shared_store", Some(suite.is_some()))?,
+            blaze_home: optional_input_path(f, "blaze_home")?,
+            flagship_manifest: input_path(
+                f.str("flagship_manifest", Some(DEFAULT_FLAGSHIP_MANIFEST))?,
+                "flagship_manifest",
+            )
+            .map_err(InputError)?,
+            fuel_limit: parse_bounded_u64(f, "fuel_limit", DEFAULT_FUEL_LIMIT, 1, MAX_FUEL_LIMIT)?,
+            json_report: optional_input_path(f, "json_report")?,
+            baseline: optional_input_path(f, "baseline")?,
+            rustc_repos_dir: optional_input_path(f, "rustc_repos_dir")?,
+            only: f
+                .strs("only")?
+                .into_iter()
+                .map(validate_selector)
+                .collect::<Result<_, _>>()
+                .map_err(InputError)?,
             source,
             limit,
             list,
@@ -420,6 +483,69 @@ impl Input for Args {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Suite {
+    Flagship,
+    Crater,
+    RustcSuites,
+}
+
+impl Suite {
+    fn parse(value: &str) -> Result<Self, String> {
+        match value {
+            "flagship" => Ok(Self::Flagship),
+            "crater" => Ok(Self::Crater),
+            "rustc-suites" => Ok(Self::RustcSuites),
+            _ => Err(format!("suite must be flagship|crater|rustc-suites, got {value:?}")),
+        }
+    }
+
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Flagship => "flagship",
+            Self::Crater => "crater",
+            Self::RustcSuites => "rustc-suites",
+        }
+    }
+}
+
+fn default_source(suite: Option<Suite>, has_list: bool) -> Source {
+    if has_list {
+        Source::List
+    } else if suite == Some(Suite::Crater) {
+        Source::Top
+    } else {
+        Source::Harness
+    }
+}
+
+fn suite_jobs(suite: Option<Suite>) -> usize {
+    match suite {
+        None => DEFAULT_JOBS,
+        Some(Suite::Flagship) => host_cores().clamp(1, 10),
+        Some(_) => host_cores().clamp(1, MAX_JOBS),
+    }
+}
+
+fn input_path(value: String, field: &str) -> Result<PathBuf, String> {
+    if value.trim().is_empty() {
+        return Err(format!("{field} must not be empty"));
+    }
+    Ok(PathBuf::from(value))
+}
+
+fn optional_input_path(f: &Fields<'_>, field: &str) -> Result<Option<PathBuf>, InputError> {
+    f.str_or_null(field)?.map(|value| input_path(value, field).map_err(InputError)).transpose()
+}
+
+fn validate_selector(value: String) -> Result<String, String> {
+    match value.rsplit_once('@') {
+        Some((name, version)) if !name.trim().is_empty() && !version.trim().is_empty() => Ok(value),
+        None if !value.trim().is_empty() => Ok(value),
+        _ => Err(format!("invalid only selector {value:?}; use a name or name@version")),
+    }
+}
+
 fn parse_bounded_usize(
     f: &Fields<'_>,
     name: &str,
@@ -432,10 +558,7 @@ fn parse_bounded_usize(
     let val = usize::try_from(raw)
         .map_err(|_| InputError(format!("{} must be in {min}..={max}, not {raw}", f.at(name))))?;
     if !(min..=max).contains(&val) {
-        return Err(InputError(format!(
-            "{} must be in {min}..={max}, not {val}",
-            f.at(name)
-        )));
+        return Err(InputError(format!("{} must be in {min}..={max}, not {val}", f.at(name))));
     }
     Ok(val)
 }
@@ -452,10 +575,7 @@ fn parse_bounded_u64(
     let val = u64::try_from(raw)
         .map_err(|_| InputError(format!("{} must be in {min}..={max}, not {raw}", f.at(name))))?;
     if !(min..=max).contains(&val) {
-        return Err(InputError(format!(
-            "{} must be in {min}..={max}, not {val}",
-            f.at(name)
-        )));
+        return Err(InputError(format!("{} must be in {min}..={max}, not {val}", f.at(name))));
     }
     Ok(val)
 }
@@ -464,16 +584,36 @@ fn parse_bounded_u64(
 fn parse_cli_flags(argv: &[String]) -> Result<Args, String> {
     let mut args = Args::default();
     let mut source_set = false;
+    let mut jobs_set = false;
+    let mut shared_store = None;
     let mut i = 0usize;
     while i < argv.len() {
         let flag = argv[i].as_str();
         let next_val = |idx: &mut usize, name: &str| -> Result<String, String> {
             *idx += 1;
-            argv.get(*idx)
-                .cloned()
-                .ok_or_else(|| format!("missing value for {name}"))
+            argv.get(*idx).cloned().ok_or_else(|| format!("missing value for {name}"))
         };
         match flag {
+            "--suite" => args.suite = Some(Suite::parse(&next_val(&mut i, flag)?)?),
+            "--shared-store" => shared_store = Some(true),
+            "--isolated-store" => shared_store = Some(false),
+            "--blaze-home" => args.blaze_home = Some(input_path(next_val(&mut i, flag)?, flag)?),
+            "--flagship-manifest" => {
+                args.flagship_manifest = input_path(next_val(&mut i, flag)?, flag)?
+            }
+            "--json-report" => args.json_report = Some(input_path(next_val(&mut i, flag)?, flag)?),
+            "--baseline" => args.baseline = Some(input_path(next_val(&mut i, flag)?, flag)?),
+            "--rustc-repos-dir" => {
+                args.rustc_repos_dir = Some(input_path(next_val(&mut i, flag)?, flag)?)
+            }
+            "--only" => args.only.push(validate_selector(next_val(&mut i, flag)?)?),
+            "--fuel" => {
+                args.fuel_limit = next_val(&mut i, flag)?
+                    .parse::<u64>()
+                    .ok()
+                    .filter(|fuel| (1..=MAX_FUEL_LIMIT).contains(fuel))
+                    .ok_or_else(|| format!("{flag} must be an integer in 1..={MAX_FUEL_LIMIT}"))?;
+            }
             "--source" => {
                 let v = next_val(&mut i, "--source")?;
                 args.source = Source::parse(&v).ok_or_else(|| {
@@ -530,13 +670,14 @@ fn parse_cli_flags(argv: &[String]) -> Result<Args, String> {
             }
             "--jobs" => {
                 let v = next_val(&mut i, "--jobs")?;
-                let n: usize = v
-                    .parse()
-                    .map_err(|_| format!("--jobs must be an integer in 1..={MAX_JOBS}, not {v:?}"))?;
+                let n: usize = v.parse().map_err(|_| {
+                    format!("--jobs must be an integer in 1..={MAX_JOBS}, not {v:?}")
+                })?;
                 if !(1..=MAX_JOBS).contains(&n) {
                     return Err(format!("--jobs must be in 1..={MAX_JOBS}, not {n}"));
                 }
                 args.jobs = n;
+                jobs_set = true;
             }
             "--blaze-workers" => {
                 let v = next_val(&mut i, "--blaze-workers")?;
@@ -569,14 +710,10 @@ fn parse_cli_flags(argv: &[String]) -> Result<Args, String> {
             "--max-tmpfs-gib" => {
                 let v = next_val(&mut i, "--max-tmpfs-gib")?;
                 let n: u64 = v.parse().map_err(|_| {
-                    format!(
-                        "--max-tmpfs-gib must be an integer in 1..={MAX_TMPFS_GIB}, not {v:?}"
-                    )
+                    format!("--max-tmpfs-gib must be an integer in 1..={MAX_TMPFS_GIB}, not {v:?}")
                 })?;
                 if !(1..=MAX_TMPFS_GIB).contains(&n) {
-                    return Err(format!(
-                        "--max-tmpfs-gib must be in 1..={MAX_TMPFS_GIB}, not {n}"
-                    ));
+                    return Err(format!("--max-tmpfs-gib must be in 1..={MAX_TMPFS_GIB}, not {n}"));
                 }
                 args.max_tmpfs_gib = n;
             }
@@ -606,6 +743,13 @@ fn parse_cli_flags(argv: &[String]) -> Result<Args, String> {
         }
         i += 1;
     }
+    if !source_set {
+        args.source = default_source(args.suite, args.list.is_some());
+    }
+    if !jobs_set {
+        args.jobs = suite_jobs(args.suite);
+    }
+    args.shared_store = shared_store.unwrap_or(args.suite.is_some());
     args.root = validate_tmpfs_root(&args.root)?;
     if args.source == Source::List && args.list.is_none() {
         return Err("--list <path> is required when --source list is selected".to_owned());
@@ -662,16 +806,29 @@ fn validate_tmpfs_root(path: &Path) -> Result<PathBuf, String> {
     Ok(normalized)
 }
 
-/// On Linux, verifies via `/proc/mounts` that the chosen `/tmp` or `/dev/shm` mount is actually `tmpfs`.
-fn check_linux_tmpfs_mount(root: &Path) -> Result<(), String> {
+/// On Linux, checks the scratch mount before writing any corpus data.
+fn check_linux_tmpfs_mount(root: &Path, shared_store: bool) -> Result<(), String> {
     if !cfg!(target_os = "linux") {
         return Ok(());
     }
-    let Ok(mounts) = std::fs::read_to_string("/proc/mounts") else {
-        return Ok(());
-    };
+    let mounts =
+        std::fs::read_to_string("/proc/mounts").map_err(|e| format!("read /proc/mounts: {e}"))?;
     let mut best_mount = "";
     let mut best_fstype = "";
+    for ancestor in root.ancestors() {
+        match std::fs::canonicalize(ancestor) {
+            Ok(resolved) if resolved == ancestor => break,
+            Ok(resolved) => {
+                return Err(format!(
+                    "scratch path {} resolves to {}",
+                    ancestor.display(),
+                    resolved.display()
+                ));
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(format!("resolve {}: {e}", ancestor.display())),
+        }
+    }
     let root_str = root.to_string_lossy();
     for line in mounts.lines() {
         let mut parts = line.split_whitespace();
@@ -687,7 +844,8 @@ fn check_linux_tmpfs_mount(root: &Path) -> Result<(), String> {
             best_fstype = fstype;
         }
     }
-    if !best_fstype.is_empty() && best_fstype != "tmpfs" {
+    // Shared runs can use disk-backed scratch under /tmp when /dev/shm is unavailable.
+    if best_fstype != "tmpfs" && !(shared_store && root.starts_with(ALLOWED_TMPFS_PREFIXES[0])) {
         return Err(format!(
             "refusing root {}: mount {best_mount} has filesystem type `{best_fstype}`, expected `tmpfs`",
             root.display()
@@ -702,6 +860,138 @@ struct CrateSpec {
     name: String,
     version: String,
     tarball: Option<PathBuf>,
+    estimated_weight: u64,
+    project: Option<Project>,
+}
+
+impl CrateSpec {
+    fn registry(name: String, version: String, tarball: Option<PathBuf>) -> Self {
+        Self {
+            estimated_weight: estimate_crate_weight(&name),
+            name,
+            version,
+            tarball,
+            project: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct FlagshipRepo {
+    name: String,
+    repo: String,
+    tag: String,
+    rev: String,
+    weight: u64,
+    check_args: Vec<String>,
+    env: Vec<(String, OsString)>,
+}
+
+fn valid_registry_token(value: &str) -> bool {
+    !value.is_empty()
+        && value != "."
+        && value != ".."
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'+'))
+}
+
+fn valid_crate_name(name: &str) -> bool {
+    name.as_bytes().first().is_some_and(u8::is_ascii_alphanumeric)
+        && name.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+}
+
+fn parse_flagship_manifest(text: &str) -> Result<Vec<FlagshipRepo>, String> {
+    let mut repos = Vec::new();
+    let mut names = BTreeSet::new();
+    for (index, line) in text.lines().enumerate() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let invalid =
+            |field: &str| format!("flagship manifest line {}: invalid {field}", index + 1);
+        let columns: Vec<_> = line.split('|').map(str::trim).collect();
+        let [name, repo, tag, rev, weight, check_args, env] = columns.as_slice() else {
+            return Err(invalid("column count (expected seven)"));
+        };
+        if !valid_crate_name(name) || !names.insert(*name) {
+            return Err(invalid("name (must be a unique path component)"));
+        }
+        if !repo
+            .split_once('/')
+            .is_some_and(|(owner, name)| valid_registry_token(owner) && valid_registry_token(name))
+        {
+            return Err(invalid("repo (expected GitHub owner/repository)"));
+        }
+        if tag.is_empty() {
+            return Err(invalid("tag"));
+        }
+        if rev.len() != 40 || !rev.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(invalid("rev (expected 40 hexadecimal digits)"));
+        }
+        let weight =
+            weight.parse::<u64>().ok().filter(|n| *n > 0).ok_or_else(|| invalid("weight"))?;
+        let check_args = if *check_args == "-" {
+            Vec::new()
+        } else {
+            check_args.split_whitespace().map(str::to_owned).collect()
+        };
+        let mut extra_env = Vec::new();
+        if *env != "-" {
+            let mut keys = BTreeSet::new();
+            for entry in env.split(',') {
+                let (key, value) = entry
+                    .trim()
+                    .split_once('=')
+                    .ok_or_else(|| invalid("env (expected KEY=VALUE)"))?;
+                let valid =
+                    key.as_bytes().first().is_some_and(|b| b.is_ascii_alphabetic() || *b == b'_')
+                        && key.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_');
+                if !valid || value.contains('\0') || !keys.insert(key) {
+                    return Err(invalid("env key/value"));
+                }
+                extra_env.push((key.to_owned(), OsString::from(value)));
+            }
+        }
+        repos.push(FlagshipRepo {
+            name: (*name).to_owned(),
+            repo: (*repo).to_owned(),
+            tag: (*tag).to_owned(),
+            rev: rev.to_ascii_lowercase(),
+            weight,
+            check_args,
+            env: extra_env,
+        });
+    }
+    Ok(repos)
+}
+
+fn load_flagship_manifest(path: &Path) -> Result<Vec<FlagshipRepo>, String> {
+    let text =
+        std::fs::read_to_string(path).map_err(|e| format!("read {}: {e}", path.display()))?;
+    parse_flagship_manifest(&text).map_err(|e| format!("{}: {e}", path.display()))
+}
+
+fn schedule_lpt<T, W, K>(items: &mut [T], weight_of: W, tie_key: K)
+where
+    W: Fn(&T) -> u64,
+    K: Fn(&T) -> (&str, &str),
+{
+    items.sort_by(|a, b| weight_of(b).cmp(&weight_of(a)).then_with(|| tie_key(a).cmp(&tie_key(b))));
+}
+
+fn estimate_crate_weight(name: &str) -> u64 {
+    match name {
+        "reth" => 1000,
+        "bevy" | "polars" | "wasmtime" | "rust-analyzer" => 950,
+        "helix" | "freya" | "arrow" | "wgpu" => 700,
+        "tokio" | "diesel" | "sqlx" | "nalgebra" => 500,
+        "hyper" | "tonic" | "axum" | "clap" | "regex-automata" => 350,
+        "syn" | "serde" | "regex" => 200,
+        name if name.starts_with("aws-sdk-") || name.starts_with("cranelift-") => 600,
+        _ => 100,
+    }
 }
 
 /// One completed crate checkpoint row.
@@ -712,6 +1002,7 @@ struct CrateResult {
     status: Status,
     exit_code: i32,
     wall_ms: u64,
+    warm_ms: Option<u64>,
     rss_bytes: u64,
     first_error: String,
     signature: String,
@@ -719,22 +1010,33 @@ struct CrateResult {
 
 impl CrateResult {
     fn to_json_line(&self) -> String {
+        json::to_string(&self.to_json_value())
+    }
+
+    fn to_json_value(&self) -> Value {
         let mut obj = json::map();
         obj.put("name", json::text(&self.name));
         obj.put("version", json::text(&self.version));
         obj.put("status", json::text(self.status.as_str()));
         obj.put("exit_code", json::of(&self.exit_code));
         obj.put("wall_ms", json::of(&self.wall_ms));
+        if let Some(warm_ms) = self.warm_ms {
+            obj.put("warm_ms", json::of(&warm_ms));
+        }
         obj.put("rss_bytes", json::of(&self.rss_bytes));
         obj.put("first_error", json::text(&self.first_error));
         obj.put("signature", json::text(&self.signature));
-        json::to_string(&Value::Map(obj))
+        Value::Map(obj)
     }
 
     fn from_json_line(line: &str) -> Result<CrateResult, String> {
         let val = json::parse(line).map_err(|e| format!("invalid JSON: {e}"))?;
-        let Some(obj) = val.into_map() else {
-            return Err("checkpoint row must be a JSON object".to_owned());
+        Self::from_json_value(&val)
+    }
+
+    fn from_json_value(value: &Value) -> Result<CrateResult, String> {
+        let Value::Map(obj) = value else {
+            return Err("result row must be a JSON object".to_owned());
         };
         let req_str = |k: &str| -> Result<String, String> {
             obj.get(k)
@@ -745,41 +1047,34 @@ impl CrateResult {
         let name = req_str("name")?;
         let version = req_str("version")?;
         let status_raw = req_str("status")?;
-        let status = Status::parse(&status_raw)
-            .ok_or_else(|| format!("unknown status `{status_raw}`"))?;
+        let status =
+            Status::parse(&status_raw).ok_or_else(|| format!("unknown status `{status_raw}`"))?;
         let exit_code_i64 = obj
             .get("exit_code")
             .and_then(Value::as_i64)
             .ok_or_else(|| "missing or non-int field `exit_code`".to_owned())?;
         let exit_code = i32::try_from(exit_code_i64)
             .map_err(|_| format!("exit_code out of range: {exit_code_i64}"))?;
-        let wall_ms_i64 = obj
+        let wall_ms = obj
             .get("wall_ms")
-            .and_then(Value::as_i64)
-            .ok_or_else(|| "missing or non-int field `wall_ms`".to_owned())?;
-        let wall_ms = u64::try_from(wall_ms_i64)
-            .map_err(|_| format!("wall_ms out of range: {wall_ms_i64}"))?;
-        let rss_bytes = obj
-            .get("rss_bytes")
-            .and_then(Value::as_i64)
-            .and_then(|v| u64::try_from(v).ok())
-            .unwrap_or(0);
-        let first_error = obj
-            .get("first_error")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .to_owned();
-        let signature = obj
-            .get("signature")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .to_owned();
+            .and_then(Value::as_u64)
+            .ok_or_else(|| "missing or non-unsigned field `wall_ms`".to_owned())?;
+        let warm_ms = match obj.get("warm_ms") {
+            None | Some(Value::Null) => None,
+            Some(value) => {
+                Some(value.as_u64().ok_or_else(|| "non-unsigned field `warm_ms`".to_owned())?)
+            }
+        };
+        let rss_bytes = obj.get("rss_bytes").and_then(Value::as_u64).unwrap_or(0);
+        let first_error = obj.get("first_error").and_then(Value::as_str).unwrap_or("").to_owned();
+        let signature = obj.get("signature").and_then(Value::as_str).unwrap_or("").to_owned();
         Ok(CrateResult {
             name,
             version,
             status,
             exit_code,
             wall_ms,
+            warm_ms,
             rss_bytes,
             first_error,
             signature,
@@ -790,6 +1085,7 @@ impl CrateResult {
 /// Captured host environment variables read once at startup.
 struct HostEnv {
     user_home: PathBuf,
+    blaze_home: Option<PathBuf>,
     path: OsString,
     sdkroot: Option<OsString>,
 }
@@ -797,7 +1093,7 @@ struct HostEnv {
 impl HostEnv {
     #[expect(
         clippy::disallowed_methods,
-        reason = "corpus reads HOME, PATH and SDKROOT once at startup to locate the read-only toolchain shelf and construct minimal isolated child environments"
+        reason = "corpus captures host home, store, executable path and SDK once to construct explicit child environments"
     )]
     fn capture() -> Result<HostEnv, String> {
         let user_home = std::env::var_os("HOME")
@@ -808,19 +1104,30 @@ impl HostEnv {
             .filter(|v| !v.is_empty())
             .ok_or_else(|| "PATH must be set".to_owned())?;
         let sdkroot = std::env::var_os("SDKROOT").filter(|v| !v.is_empty());
-        Ok(HostEnv { user_home, path, sdkroot })
+        let blaze_home =
+            std::env::var_os("BLAZE_HOME").filter(|v| !v.is_empty()).map(PathBuf::from);
+        Ok(HostEnv { user_home, blaze_home, path, sdkroot })
     }
 
-    fn child_env(&self, isolated_home: &Path, cargo_home: &Path) -> Vec<(&'static str, OsString)> {
-        let blaze_home = isolated_home.join(blaze_paths::ROOT);
-        let mut env = Vec::with_capacity(9);
-        env.push(("HOME", isolated_home.as_os_str().to_os_string()));
+    fn child_env_for_store(
+        &self,
+        shared_blaze_home: Option<&Path>,
+        isolated_home: &Path,
+        cargo_home: &Path,
+        fuel_limit: u64,
+    ) -> Vec<(&'static str, OsString)> {
+        let blaze_home = shared_blaze_home
+            .map_or_else(|| isolated_home.join(blaze_paths::ROOT), Path::to_path_buf);
+        let home = if shared_blaze_home.is_some() { &self.user_home } else { isolated_home };
+        let mut env = Vec::with_capacity(10);
+        env.push(("HOME", home.as_os_str().to_os_string()));
         env.push((blaze_paths::env_vars::BLAZE_HOME, blaze_home.into_os_string()));
         env.push(("CARGO_HOME", cargo_home.as_os_str().to_os_string()));
         env.push(("PATH", self.path.clone()));
         env.push(("TERM", OsString::from("dumb")));
         env.push(("LANG", OsString::from("C.UTF-8")));
         env.push(("BLAZE_NO_DAEMON", OsString::from("1")));
+        env.push(("BLAZE_FUEL_LIMIT", OsString::from(fuel_limit.to_string())));
         env.push(("RUST_BACKTRACE", OsString::from("1")));
         if let Some(sdkroot) = &self.sdkroot {
             env.push(("SDKROOT", sdkroot.clone()));
@@ -872,7 +1179,11 @@ fn remove_tree_writable(path: &Path) -> std::io::Result<()> {
             Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied && !chmod_done => {
                 chmod_done = true;
                 if let Some(p_str) = path.to_str()
-                    && let Err(_) = run_within(&["/bin/chmod", "-R", "u+w", p_str], Path::new("/"), Duration::from_secs(15))
+                    && let Err(_) = run_within(
+                        &["/bin/chmod", "-R", "u+w", p_str],
+                        Path::new("/"),
+                        Duration::from_secs(15),
+                    )
                 {
                     // Proceed to retry remove_dir_all and surface original error if still denied.
                 }
@@ -921,10 +1232,9 @@ fn copy_tree_no_symlinks(src: &Path, dst: &Path, depth: usize) -> Result<(), Str
     if depth > MAX_COPY_DEPTH {
         return Err(format!("copy depth exceeded {MAX_COPY_DEPTH} at {}", src.display()));
     }
-    std::fs::create_dir_all(dst)
-        .map_err(|e| format!("failed to create {}: {e}", dst.display()))?;
-    let entries = std::fs::read_dir(src)
-        .map_err(|e| format!("failed to read {}: {e}", src.display()))?;
+    std::fs::create_dir_all(dst).map_err(|e| format!("failed to create {}: {e}", dst.display()))?;
+    let entries =
+        std::fs::read_dir(src).map_err(|e| format!("failed to read {}: {e}", src.display()))?;
     for entry in entries {
         let entry = entry.map_err(|e| format!("dir entry error in {}: {e}", src.display()))?;
         let sp = entry.path();
@@ -968,11 +1278,8 @@ fn seed_tmpfs_blaze_home(
     {
         candidates.push(prefix_dir.join(blaze_paths::home::names::TOOLCHAIN));
     }
-    candidates.push(
-        host.user_home
-            .join(blaze_paths::ROOT)
-            .join(blaze_paths::home::names::TOOLCHAIN),
-    );
+    candidates
+        .push(host.user_home.join(blaze_paths::ROOT).join(blaze_paths::home::names::TOOLCHAIN));
 
     let mut seeded = false;
     for src in candidates {
@@ -1029,7 +1336,7 @@ fn load_harness_crates(path: &Path, limit: Option<usize>) -> Result<Vec<CrateSpe
 fn parse_crates_json(text: &str, limit: Option<usize>) -> Result<Vec<CrateSpec>, String> {
     let val = json::parse(text).map_err(|e| format!("invalid crates JSON: {e}"))?;
     let list = match &val {
-        Value::List(items) => items,
+        Value::List(items) => items.as_slice(),
         Value::Map(map) => map
             .get("crates")
             .and_then(Value::as_list)
@@ -1062,12 +1369,14 @@ fn parse_crates_json(text: &str, limit: Option<usize>) -> Result<Vec<CrateSpec>,
         if name.is_empty() || version.is_empty() {
             continue;
         }
+        if !valid_crate_name(name)
+            || !valid_registry_token(version)
+            || SemVer::parse(version).is_none()
+        {
+            return Err(format!("crates[{idx}] has an invalid crate name or version"));
+        }
         if seen.insert(name.to_owned()) {
-            out.push(CrateSpec {
-                name: name.to_owned(),
-                version: version.to_owned(),
-                tarball: None,
-            });
+            out.push(CrateSpec::registry(name.to_owned(), version.to_owned(), None));
             if limit.is_some_and(|max| out.len() >= max) {
                 break;
             }
@@ -1109,12 +1418,14 @@ fn load_list_file(path: &Path, limit: Option<usize>) -> Result<Vec<CrateSpec>, S
                 idx + 1
             ));
         };
-        if !name.is_empty() && !version.is_empty() && seen.insert(name.to_owned()) {
-            out.push(CrateSpec {
-                name: name.to_owned(),
-                version: version.to_owned(),
-                tarball: None,
-            });
+        if !valid_crate_name(name)
+            || !valid_registry_token(version)
+            || SemVer::parse(version).is_none()
+        {
+            return Err(format!("{}:{}: invalid crate name or version", path.display(), idx + 1));
+        }
+        if seen.insert(name.to_owned()) {
+            out.push(CrateSpec::registry(name.to_owned(), version.to_owned(), None));
             if limit.is_some_and(|max| out.len() >= max) {
                 break;
             }
@@ -1153,15 +1464,7 @@ fn load_top_crates(limit: usize, cache_list: Option<&Path>) -> Result<Vec<CrateS
             "https://crates.io/api/v1/crates?page={page}&per_page={CRATES_IO_PAGE_SIZE}&sort=downloads"
         );
         let ran = run_within(
-            &[
-                "curl",
-                "-fsSL",
-                "--max-time",
-                "30",
-                "-A",
-                USER_AGENT,
-                &url,
-            ],
+            &["curl", "-fsSL", "--max-time", "30", "-A", USER_AGENT, &url],
             Path::new("/"),
             CURL_TIMEOUT,
         )?
@@ -1223,7 +1526,10 @@ fn parse_crate_tarball_filename(filename: &str) -> Option<(String, String)> {
         {
             let name = &stem[..idx];
             let version = &stem[idx + 1..];
-            if !name.is_empty() && version.contains('.') {
+            if valid_crate_name(name)
+                && valid_registry_token(version)
+                && SemVer::parse(version).is_some()
+            {
                 return Some((name.to_owned(), version.to_owned()));
             }
         }
@@ -1246,7 +1552,11 @@ fn semver_sort_key(ver: &str) -> (u64, u64, u64, bool, String) {
 }
 
 /// Scans `/home/ix/.cargo/registry/cache` read-only for `*.crate` tarballs.
-fn load_local_cache_crates(cache_dir: &Path, limit: Option<usize>) -> Result<Vec<CrateSpec>, String> {
+fn load_local_cache_crates(
+    cache_dir: &Path,
+    limit: Option<usize>,
+    args: &Args,
+) -> Result<Vec<CrateSpec>, String> {
     if !cache_dir.is_dir() {
         return Err(format!("local cache directory does not exist: {}", cache_dir.display()));
     }
@@ -1269,10 +1579,14 @@ fn load_local_cache_crates(cache_dir: &Path, limit: Option<usize>) -> Result<Vec
             } else if meta.is_file()
                 && let Some(fname) = path.file_name().and_then(|s| s.to_str())
                 && let Some((name, version)) = parse_crate_tarball_filename(fname)
+                && args.selects(&name, &version)
             {
                 let replace = match best.get(&name) {
                     None => true,
-                    Some((cur_ver, _)) => semver_sort_key(&version) > semver_sort_key(cur_ver),
+                    Some((cur_ver, cur_path)) => semver_sort_key(&version)
+                        .cmp(&semver_sort_key(cur_ver))
+                        .then_with(|| cur_path.cmp(&path))
+                        .is_gt(),
                 };
                 if replace {
                     best.insert(name, (version, path));
@@ -1282,11 +1596,7 @@ fn load_local_cache_crates(cache_dir: &Path, limit: Option<usize>) -> Result<Vec
     }
     let mut out: Vec<CrateSpec> = best
         .into_iter()
-        .map(|(name, (version, tarball))| CrateSpec {
-            name,
-            version,
-            tarball: Some(tarball),
-        })
+        .map(|(name, (version, tarball))| CrateSpec::registry(name, version, Some(tarball)))
         .collect();
     if let Some(max) = limit {
         out.truncate(max);
@@ -1420,14 +1730,18 @@ fn is_generic_summary_error(line: &str) -> bool {
         || (t.contains("errors: blaze ") && !t.starts_with("error["))
 }
 
+fn is_fuel_exhaustion(lower: &str) -> bool {
+    lower.contains("fuel exhausted")
+}
+
 /// Extracts the highest-signal single error line from combined `stderr` + `stdout`.
 fn extract_first_error(combined: &str) -> String {
     let clean = strip_ansi(combined);
-    let lines: Vec<&str> = clean
-        .lines()
-        .map(str::trim)
-        .filter(|l| !l.is_empty())
-        .collect();
+    let lines: Vec<&str> = clean.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
+
+    if let Some(line) = lines.iter().find(|line| is_fuel_exhaustion(&line.to_ascii_lowercase())) {
+        return truncate_chars(&collapse_whitespace(line), MAX_FIRST_ERROR_CHARS);
+    }
 
     // Priority 1: panics, ICEs, fatal aborts.
     for (idx, line) in lines.iter().enumerate() {
@@ -1466,6 +1780,9 @@ fn extract_first_error(combined: &str) -> String {
             || lower.contains("not implemented")
             || lower.contains("refused")
             || lower.contains("failed to ")
+            || lower.contains("has no names record this command")
+            || lower.contains("the names record of crate")
+            || lower.contains("check scope could not be made")
             || lower.contains("cannot ")
             || lower.contains(" error:")
             || lower.starts_with("test result: failed")
@@ -1495,11 +1812,19 @@ fn classify_status(ended: Ended, combined: &str, first_error: &str) -> (Status, 
     match ended {
         Ended::TimedOut { .. } => (Status::Timeout, -124),
         Ended::Exited(m) => {
+            let clean = strip_ansi(combined);
             if m.status == 0 {
-                return (Status::Ok, 0);
+                return if clean.lines().any(is_panic_or_crash_line) {
+                    (Status::CrashSignal, 0)
+                } else {
+                    (Status::Ok, 0)
+                };
             }
-            let lower_all = strip_ansi(combined).to_ascii_lowercase();
+            let lower_all = clean.to_ascii_lowercase();
             let lower_first = first_error.to_ascii_lowercase();
+            if is_fuel_exhaustion(&lower_all) {
+                return (Status::Timeout, m.status);
+            }
             if m.status < 0
                 || m.status >= 128
                 || is_panic_or_crash_line(first_error)
@@ -1560,7 +1885,52 @@ fn is_platform_skip(lower_first: &str, lower_all: &str) -> bool {
 /// identifiers so identical failure modes across distinct crates collapse into one crisp Pareto cluster.
 fn normalize_error_text(raw: &str) -> String {
     let clean = collapse_whitespace(&strip_ansi(raw));
-    let clean = normalize_panic_thread_name(&clean);
+    let lower = clean.to_ascii_lowercase();
+    if is_fuel_exhaustion(&lower) {
+        return "fuel exhausted".to_owned();
+    }
+    if let Some((_, cause)) = lower.split_once("has no names record this command") {
+        let cause = if cause.contains("`cratescope` task failed") {
+            "crate scope task failed"
+        } else if cause.contains("no `names` task") {
+            "no names task"
+        } else if cause.contains("`names` task failed") {
+            "names task failed"
+        } else {
+            "missing names record"
+        };
+        return format!("ScopeRefusal: {cause}");
+    }
+    let scope = lower
+        .find("the names record of crate")
+        .and_then(|start| {
+            lower[start..].find("could not be read:").map(|offset| {
+                (
+                    "ScopeRefusal: names record could not be read",
+                    start + offset + "could not be read:".len(),
+                )
+            })
+        })
+        .or_else(|| {
+            lower.find("check scope could not be made:").map(|start| {
+                (
+                    "ScopeRefusal: check scope could not be made",
+                    start + "check scope could not be made:".len(),
+                )
+            })
+        });
+    if let Some((label, cause_start)) = scope {
+        let cause = clean[cause_start..].split(" (engine_bodies.rs").next().unwrap_or("").trim();
+        return truncate_chars(
+            &format!("{label}: {}", normalize_diagnostic(cause)),
+            MAX_SIGNATURE_CHARS,
+        );
+    }
+    normalize_diagnostic(&clean)
+}
+
+fn normalize_diagnostic(clean: &str) -> String {
+    let clean = normalize_panic_thread_name(clean);
     let clean = strip_blaze_diag_noise(&clean);
     // Replace backticked segments (`foo::bar`) with ``<id>`` unless they are short keywords/syntax
     // or standard compiler error codes.
@@ -1578,7 +1948,12 @@ fn normalize_error_text(raw: &str) -> String {
                 inner.push(c);
             }
             if closed {
-                if inner.len() <= 3 && inner.chars().all(|c| !c.is_alphanumeric()) {
+                let normalized = normalize_token(&inner);
+                if normalized != inner {
+                    backtick_norm.push('`');
+                    backtick_norm.push_str(&normalized);
+                    backtick_norm.push('`');
+                } else if inner.len() <= 3 && inner.chars().all(|c| !c.is_alphanumeric()) {
                     backtick_norm.push('`');
                     backtick_norm.push_str(&inner);
                     backtick_norm.push('`');
@@ -1624,7 +1999,9 @@ fn strip_blaze_diag_noise(s: &str) -> String {
     let mut i = 0usize;
     while i < bytes.len() {
         let mut matched = false;
-        for tag in ["PTy(", "PExpr(", "PPat(", "PStmt(", "PItem(", "Local(", "Block("] {
+        for tag in [
+            "PTy(", "PExpr(", "PPat(", "PStmt(", "PItem(", "Local(", "Block(", "ItemKey(", "DefId(",
+        ] {
             if cur[i..].starts_with(tag) {
                 let num_start = i + tag.len();
                 let mut num_end = num_start;
@@ -1669,49 +2046,79 @@ fn normalize_panic_thread_name(s: &str) -> String {
 }
 
 fn normalize_token(tok: &str) -> String {
-    // Strip trailing punctuation to inspect the core token, then re-attach.
-    let trimmed = tok.trim_end_matches([',', ';', ')', ']', ':']);
-    let suffix = &tok[trimmed.len()..];
-
-    // Preserve panic source locations like `crates/blaze-typeck/src/foo.rs:123:45` as `crates/blaze-typeck/src/foo.rs:<line>`
-    // while collapsing temp workspace paths `/tmp/blaze-corpus-...` to `<tmp>`.
-    if trimmed.starts_with("/tmp/") || trimmed.starts_with("/dev/shm/") || trimmed.starts_with("/home/") {
-        return format!("<path>{suffix}");
-    }
-    if trimmed.contains(".rs:") {
-        if let Some((file, _rest)) = trimmed.split_once(".rs:") {
-            let file_tail = if file.contains("crates/blaze-") {
-                if let Some(pos) = file.find("crates/blaze-") {
-                    &file[pos..]
-                } else {
-                    file
-                }
-            } else {
-                "<src>"
-            };
-            return format!("{file_tail}.rs:<line>{suffix}");
+    let start = tok.trim_start_matches(['(', '[', '"', '\'', '=']);
+    let prefix = &tok[..tok.len() - start.len()];
+    let trimmed = start.trim_end_matches([',', ';', ')', ']', ':', '"', '\'']);
+    let suffix = &start[trimmed.len()..];
+    let absolute = (trimmed.starts_with('/') && trimmed.len() > 1)
+        || matches!(trimmed.as_bytes(), [drive, b':', b'\\' | b'/', ..] if drive.is_ascii_alphabetic());
+    if let Some((file, location)) = trimmed.split_once(".rs:")
+        && !location.is_empty()
+        && location
+            .split(':')
+            .all(|number| !number.is_empty() && number.bytes().all(|b| b.is_ascii_digit()))
+    {
+        let path = file.replace('\\', "/");
+        if let Some(file_tail) =
+            path.find("crates/blaze-").map(|pos| &path[pos..]).filter(|file| file.contains("/src/"))
+        {
+            return format!("{prefix}{file_tail}.rs:<line>{suffix}");
         }
+        return format!("{prefix}<src>.rs:<line>{suffix}");
+    }
+    if absolute || trimmed.starts_with("src/") || trimmed.starts_with("src\\") {
+        return format!("{prefix}<path>{suffix}");
+    }
+    let mut location = trimmed.rsplitn(3, ':');
+    if let (Some(column), Some(line), Some(label)) =
+        (location.next(), location.next(), location.next())
+        && !column.is_empty()
+        && column.bytes().all(|b| b.is_ascii_digit())
+        && !line.is_empty()
+        && line.bytes().all(|b| b.is_ascii_digit())
+    {
+        return format!("{prefix}{label}:<line>{suffix}");
     }
     if trimmed.starts_with("0x")
         && trimmed.len() >= 6
         && trimmed[2..].bytes().all(|b| b.is_ascii_hexdigit())
     {
-        return format!("0x<hex>{suffix}");
+        return format!("{prefix}0x<hex>{suffix}");
     }
-    if trimmed.len() == 64 && trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
-        return format!("<hash>{suffix}");
+    if matches!(trimmed.len(), 32 | 40 | 64) && trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return format!("{prefix}<hash>{suffix}");
+    }
+    if trimmed.match_indices(['@', '-']).any(|(i, _)| {
+        let (name, version) = trimmed.split_at(i);
+        !name.is_empty()
+            && name.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+            && version[1..].split_once('.').is_some_and(|(major, rest)| {
+                !major.is_empty()
+                    && major.bytes().all(|b| b.is_ascii_digit())
+                    && rest.as_bytes().first().is_some_and(u8::is_ascii_digit)
+            })
+    }) {
+        return format!("{prefix}<crate>@<version>{suffix}");
     }
     // Pure integers > 1 digit (counts, line numbers, offsets) -> `<n>` (keep small codes like 0/1/2).
     if trimmed.len() >= 2 && trimmed.bytes().all(|b| b.is_ascii_digit()) {
-        return format!("<n>{suffix}");
+        return format!("{prefix}<n>{suffix}");
     }
     tok.to_owned()
 }
 
 /// Computes the canonical Pareto cluster key for one crate result.
-fn normalize_signature(status: Status, exit_code: i32, first_error: &str, timeout_secs: u64) -> String {
+fn normalize_signature(
+    status: Status,
+    exit_code: i32,
+    first_error: &str,
+    timeout_secs: u64,
+) -> String {
     match status {
         Status::Ok => "ok".to_owned(),
+        Status::Timeout if is_fuel_exhaustion(&first_error.to_ascii_lowercase()) => {
+            "timeout: fuel exhausted".to_owned()
+        }
         Status::Timeout => format!("timeout: exceeded {timeout_secs}s"),
         Status::CrashSignal => {
             let norm = normalize_error_text(first_error);
@@ -1779,13 +2186,7 @@ impl SemVer {
     }
 
     fn cmp_tuple(&self) -> (u64, u64, u64, bool, &str) {
-        (
-            self.major,
-            self.minor,
-            self.patch,
-            self.pre.is_none(),
-            self.pre.as_deref().unwrap_or(""),
-        )
+        (self.major, self.minor, self.patch, self.pre.is_none(), self.pre.as_deref().unwrap_or(""))
     }
 
     fn cmp_ver(&self, other: &SemVer) -> std::cmp::Ordering {
@@ -1846,23 +2247,14 @@ fn comparator_matches(raw: &str, ver: &SemVer) -> bool {
     let nums: Vec<&str> = core.split('.').collect();
     let parse_num = |idx: usize| -> Option<u64> {
         let tok = *nums.get(idx)?;
-        if tok == "*" || tok == "x" || tok == "X" {
-            None
-        } else {
-            tok.parse::<u64>().ok()
-        }
+        if tok == "*" || tok == "x" || tok == "X" { None } else { tok.parse::<u64>().ok() }
     };
     let Some(major) = parse_num(0) else {
         return true;
     };
     let minor = parse_num(1);
     let patch = parse_num(2);
-    let target = SemVer {
-        major,
-        minor: minor.unwrap_or(0),
-        patch: patch.unwrap_or(0),
-        pre,
-    };
+    let target = SemVer { major, minor: minor.unwrap_or(0), patch: patch.unwrap_or(0), pre };
 
     match op {
         ">=" => ver.cmp_ver(&target) != std::cmp::Ordering::Less,
@@ -1965,11 +2357,7 @@ fn parse_sparse_index_ndjson(text: &str) -> Vec<IndexVersion> {
         let Some(semver) = SemVer::parse(vers) else {
             continue;
         };
-        let cksum = obj
-            .get("cksum")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .to_owned();
+        let cksum = obj.get("cksum").and_then(Value::as_str).unwrap_or("").to_owned();
         let yanked = obj.get("yanked").and_then(Value::as_bool).unwrap_or(false);
 
         let mut deps = Vec::new();
@@ -1987,21 +2375,11 @@ fn parse_sparse_index_ndjson(text: &str) -> Vec<IndexVersion> {
                     .filter(|s| !s.is_empty())
                     .unwrap_or(alias)
                     .to_owned();
-                let req = dm
-                    .get("req")
-                    .and_then(Value::as_str)
-                    .unwrap_or("*")
-                    .to_owned();
+                let req = dm.get("req").and_then(Value::as_str).unwrap_or("*").to_owned();
                 let optional = dm.get("optional").and_then(Value::as_bool).unwrap_or(false);
-                let default_features = dm
-                    .get("default_features")
-                    .and_then(Value::as_bool)
-                    .unwrap_or(true);
-                let kind = dm
-                    .get("kind")
-                    .and_then(Value::as_str)
-                    .unwrap_or("normal")
-                    .to_owned();
+                let default_features =
+                    dm.get("default_features").and_then(Value::as_bool).unwrap_or(true);
+                let kind = dm.get("kind").and_then(Value::as_str).unwrap_or("normal").to_owned();
                 let mut features = Vec::new();
                 if let Some(flist) = dm.get("features").and_then(Value::as_list) {
                     for f in flist {
@@ -2060,20 +2438,13 @@ struct SparseIndexCache {
 
 impl SparseIndexCache {
     fn new(dir: PathBuf, offline: bool) -> SparseIndexCache {
-        SparseIndexCache {
-            dir,
-            offline,
-            mem: Mutex::new(BTreeMap::new()),
-        }
+        SparseIndexCache { dir, offline, mem: Mutex::new(BTreeMap::new()) }
     }
 
     fn get(&self, crate_name: &str) -> Result<Vec<IndexVersion>, String> {
         let lower = crate_name.to_ascii_lowercase();
         {
-            let guard = self
-                .mem
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let guard = self.mem.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
             if let Some(cached) = guard.get(&lower) {
                 return Ok(cached.clone());
             }
@@ -2081,13 +2452,12 @@ impl SparseIndexCache {
 
         let cache_file = self.dir.join(format!("{lower}.ndjson"));
         let text = if cache_file.is_file() {
-            std::fs::read_to_string(&cache_file)
-                .map_err(|e| format!("failed to read sparse index cache {}: {e}", cache_file.display()))?
+            std::fs::read_to_string(&cache_file).map_err(|e| {
+                format!("failed to read sparse index cache {}: {e}", cache_file.display())
+            })?
         } else {
             if self.offline {
-                return Err(format!(
-                    "offline mode: sparse index entry missing for `{crate_name}`"
-                ));
+                return Err(format!("offline mode: sparse index entry missing for `{crate_name}`"));
             }
             let rel = sparse_index_relpath(&lower);
             let url = format!("https://index.crates.io/{rel}");
@@ -2106,11 +2476,8 @@ impl SparseIndexCache {
             }
             let body = ran.out();
             // Atomic temp+rename write into tmpfs cache so concurrent workers never read partial files.
-            let tmp_name = format!(
-                "{lower}.{}.{:?}.tmp",
-                std::process::id(),
-                std::thread::current().id()
-            );
+            let tmp_name =
+                format!("{lower}.{}.{:?}.tmp", std::process::id(), std::thread::current().id());
             let tmp_path = self.dir.join(tmp_name.replace(['(', ')', ' '], "_"));
             if std::fs::write(&tmp_path, &body).is_ok()
                 && std::fs::rename(&tmp_path, &cache_file).is_err()
@@ -2124,15 +2491,10 @@ impl SparseIndexCache {
 
         let parsed = parse_sparse_index_ndjson(&text);
         if parsed.is_empty() {
-            return Err(format!(
-                "sparse index returned no valid versions for `{crate_name}`"
-            ));
+            return Err(format!("sparse index returned no valid versions for `{crate_name}`"));
         }
         {
-            let mut guard = self
-                .mem
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut guard = self.mem.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
             guard.insert(lower, parsed.clone());
         }
         Ok(parsed)
@@ -2145,12 +2507,8 @@ fn expand_active_features(
     use_default: bool,
     extra_features: &[String],
 ) -> (BTreeSet<String>, BTreeMap<String, Vec<String>>) {
-    let optional_aliases: BTreeSet<&str> = ver
-        .deps
-        .iter()
-        .filter(|d| d.optional)
-        .map(|d| d.alias.as_str())
-        .collect();
+    let optional_aliases: BTreeSet<&str> =
+        ver.deps.iter().filter(|d| d.optional).map(|d| d.alias.as_str()).collect();
     let mut enabled_feats: BTreeSet<String> = BTreeSet::new();
     let mut queue: Vec<String> = Vec::new();
     if use_default && ver.features.contains_key("default") {
@@ -2202,10 +2560,7 @@ fn expand_active_features(
 
     for (dep_name, feats) in weak_dep_feats {
         if enabled_opt_deps.contains(&dep_name)
-            || ver
-                .deps
-                .iter()
-                .any(|d| !d.optional && d.alias == dep_name)
+            || ver.deps.iter().any(|d| !d.optional && d.alias == dep_name)
         {
             dep_extra_feats.entry(dep_name).or_default().extend(feats);
         }
@@ -2222,15 +2577,9 @@ fn resolve_cargo_lock(
     index: &SparseIndexCache,
 ) -> Result<String, String> {
     let root_versions = index.get(&spec.name)?;
-    let root_rec = root_versions
-        .iter()
-        .find(|v| v.vers == spec.version)
-        .cloned()
-        .ok_or_else(|| {
-            format!(
-                "sparse index: exact version {}@{} not found",
-                spec.name, spec.version
-            )
+    let root_rec =
+        root_versions.iter().find(|v| v.vers == spec.version).cloned().ok_or_else(|| {
+            format!("sparse index: exact version {}@{} not found", spec.name, spec.version)
         })?;
 
     // Map `(name, vers)` -> (IndexVersion, resolved dep `(name, vers)` edges).
@@ -2242,10 +2591,7 @@ fn resolve_cargo_lock(
     let mut expanded_states: BTreeSet<(String, String, bool, Vec<String>)> = BTreeSet::new();
 
     let root_key = (root_rec.name.clone(), root_rec.vers.clone());
-    selected_by_name
-        .entry(root_rec.name.clone())
-        .or_default()
-        .push(root_rec.clone());
+    selected_by_name.entry(root_rec.name.clone()).or_default().push(root_rec.clone());
     pkgs.insert(root_key.clone(), (root_rec.clone(), BTreeSet::new()));
 
     let mut queue: Vec<(IndexVersion, bool, bool, Vec<String>)> =
@@ -2276,15 +2622,13 @@ fn resolve_cargo_lock(
             }
 
             // Pick an already-selected matching version if available, else highest non-yanked matching in index.
-            let chosen = selected_by_name
-                .get(&dep.package)
-                .and_then(|existing| {
-                    existing
-                        .iter()
-                        .filter(|v| semver_matches(&dep.req, &v.semver))
-                        .max_by(|a, b| a.semver.cmp_ver(&b.semver))
-                        .cloned()
-                });
+            let chosen = selected_by_name.get(&dep.package).and_then(|existing| {
+                existing
+                    .iter()
+                    .filter(|v| semver_matches(&dep.req, &v.semver))
+                    .max_by(|a, b| a.semver.cmp_ver(&b.semver))
+                    .cloned()
+            });
             let chosen = match chosen {
                 Some(v) => v,
                 None => {
@@ -2306,10 +2650,7 @@ fn resolve_cargo_lock(
                                 dep.package, dep.req, pkg.name, pkg.vers
                             )
                         })?;
-                    selected_by_name
-                        .entry(picked.name.clone())
-                        .or_default()
-                        .push(picked.clone());
+                    selected_by_name.entry(picked.name.clone()).or_default().push(picked.clone());
                     picked
                 }
             };
@@ -2349,22 +2690,21 @@ fn resolve_cargo_lock(
         }
     };
 
-    let mut lock = String::from("# Generated by blaze scripts/corpus (sparse-index resolver)\nversion = 3\n");
+    let mut lock =
+        String::from("# Generated by blaze scripts/corpus (sparse-index resolver)\nversion = 3\n");
     if let Some(wrapper) = wrapper_root_name {
         push_line(&mut lock, format_args!(""));
         push_line(&mut lock, format_args!("[[package]]"));
         push_line(&mut lock, format_args!("name = \"{wrapper}\""));
         push_line(&mut lock, format_args!("version = \"0.0.0\""));
         push_line(&mut lock, format_args!("dependencies = ["));
-        push_line(
-            &mut lock,
-            format_args!(" \"{}\",", format_dep_ref(&spec.name, &spec.version)),
-        );
+        push_line(&mut lock, format_args!(" \"{}\",", format_dep_ref(&spec.name, &spec.version)));
         push_line(&mut lock, format_args!("]"));
     }
 
     for ((name, vers), (rec, edges)) in &pkgs {
-        let is_unpacked_root = wrapper_root_name.is_none() && name == &spec.name && vers == &spec.version;
+        let is_unpacked_root =
+            wrapper_root_name.is_none() && name == &spec.name && vers == &spec.version;
         push_line(&mut lock, format_args!(""));
         push_line(&mut lock, format_args!("[[package]]"));
         push_line(&mut lock, format_args!("name = \"{name}\""));
@@ -2379,10 +2719,8 @@ fn resolve_cargo_lock(
             }
         }
         if !edges.is_empty() {
-            let mut dep_lines: Vec<String> = edges
-                .iter()
-                .map(|(dn, dv)| format_dep_ref(dn, dv))
-                .collect();
+            let mut dep_lines: Vec<String> =
+                edges.iter().map(|(dn, dv)| format_dep_ref(dn, dv)).collect();
             dep_lines.sort();
             dep_lines.dedup();
             push_line(&mut lock, format_args!("dependencies = ["));
@@ -2405,15 +2743,8 @@ fn strip_dev_and_extra_targets_from_toml(toml_text: &str) -> String {
     for raw_line in toml_text.lines() {
         let trimmed = raw_line.trim();
         if trimmed.starts_with('[') && !trimmed.starts_with("[#") {
-            let header = trimmed
-                .split('#')
-                .next()
-                .unwrap_or(trimmed)
-                .trim();
-            let inner = header
-                .trim_start_matches('[')
-                .trim_end_matches(']')
-                .trim();
+            let header = trimmed.split('#').next().unwrap_or(trimmed).trim();
+            let inner = header.trim_start_matches('[').trim_end_matches(']').trim();
             let is_array = header.starts_with("[[");
             skip_section = (is_array && matches!(inner, "bench" | "test" | "example"))
                 || inner == "dev-dependencies"
@@ -2475,7 +2806,8 @@ fn prepare_crate_workspace(
         }
         Mode::Unpack | Mode::Auto => {
             let tarball_path = match &spec.tarball {
-                Some(cached) => cached.clone(),
+                Some(cached) => std::path::absolute(cached)
+                    .map_err(|e| format!("resolve cached tarball {}: {e}", cached.display()))?,
                 None => {
                     if offline {
                         return Err(format!(
@@ -2517,12 +2849,10 @@ fn prepare_crate_workspace(
             };
             let tb_str = tarball_path.to_string_lossy().into_owned();
             let wd_str = work_dir.to_string_lossy().into_owned();
-            let ran = run_within(
-                &["tar", "-xzf", &tb_str, "-C", &wd_str],
-                work_dir,
-                TAR_TIMEOUT,
-            )?
-            .ok_or_else(|| format!("tar extraction timed out for {}", tarball_path.display()))?;
+            let ran = run_within(&["tar", "-xzf", &tb_str, "-C", &wd_str], work_dir, TAR_TIMEOUT)?
+                .ok_or_else(|| {
+                    format!("tar extraction timed out for {}", tarball_path.display())
+                })?;
             if ran.status != 0 {
                 return Err(format!(
                     "tar extraction failed for {} (exit {}): {}",
@@ -2554,11 +2884,472 @@ fn prepare_crate_workspace(
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Project {
+    Flagship(FlagshipRepo),
+    Ui(PathBuf),
+    Glacier(PathBuf),
+    Perf(PathBuf),
+}
+
+const GIT_TIMEOUT: Duration = Duration::from_secs(180);
+
+fn run_corpus_git(
+    args: &[&str],
+    cwd: &Path,
+    env: &[(&str, OsString)],
+    log: &Path,
+) -> Result<String, String> {
+    let argv: Vec<String> = ["git", "-c", "core.hooksPath=/dev/null", "-c", "gc.auto=0"]
+        .into_iter()
+        .chain(args.iter().copied())
+        .map(str::to_owned)
+        .collect();
+    let mut env = env.to_vec();
+    env.push(("GIT_TERMINAL_PROMPT", OsString::from("0")));
+    let ended = child::run_logged(&argv, cwd, &env, log, GIT_TIMEOUT);
+    let stdout = log.with_extension("out");
+    let stderr = log.with_extension("err");
+    let result = match ended {
+        Ok(Ended::Exited(m)) if m.status == 0 => {
+            read_text_lossy(&stdout).map_err(|e| format!("read {}: {e}", stdout.display()))
+        }
+        Ok(Ended::Exited(m)) => {
+            let detail = read_text_lossy(&stderr).unwrap_or_default();
+            Err(format!(
+                "git {} in {} exited {}: {}",
+                args.join(" "),
+                cwd.display(),
+                m.status,
+                detail.trim()
+            ))
+        }
+        Ok(Ended::TimedOut { .. }) => {
+            Err(format!("git {} timed out in {}", args.join(" "), cwd.display()))
+        }
+        Err(e) => Err(e),
+    };
+    for path in [stdout, stderr] {
+        if let Err(e) = std::fs::remove_file(&path)
+            && e.kind() != std::io::ErrorKind::NotFound
+        {
+            write_stderr(&format!("{SCRIPT}: warning: remove {}: {e}\n", path.display()));
+        }
+    }
+    result
+}
+
+struct RustcUpstream {
+    directory: &'static str,
+    url: &'static str,
+    sparse: Option<&'static str>,
+}
+
+const RUST_UI: RustcUpstream = RustcUpstream {
+    directory: "rust",
+    url: "https://github.com/rust-lang/rust.git",
+    sparse: Some("tests/ui"),
+};
+const GLACIER: RustcUpstream = RustcUpstream {
+    directory: "glacier",
+    url: "https://github.com/rust-lang/glacier.git",
+    sparse: None,
+};
+const RUSTC_PERF: RustcUpstream = RustcUpstream {
+    directory: "rustc-perf",
+    url: "https://github.com/rust-lang/rustc-perf.git",
+    sparse: Some("collector/compile-benchmarks"),
+};
+
+fn ensure_rustc_checkout(
+    upstream: &RustcUpstream,
+    parent: &Path,
+    requested_rev: Option<&str>,
+    offline: bool,
+    env: &[(&str, OsString)],
+    log: &Path,
+) -> Result<(PathBuf, String), String> {
+    let standard_dir = parent.join(upstream.directory);
+    if let Some(rev) = requested_rev {
+        let matches = if rev == "local" {
+            standard_dir.is_dir() && !standard_dir.join(".git").exists()
+        } else {
+            standard_dir.join(".git").exists()
+                && run_corpus_git(&["rev-parse", "HEAD"], &standard_dir, env, log)
+                    .is_ok_and(|head| head.trim() == rev)
+        };
+        if matches {
+            return Ok((standard_dir, rev.to_owned()));
+        }
+        if rev == "local" {
+            return Err(format!("exact local reproduction needs {}", standard_dir.display()));
+        }
+    }
+    let dir = requested_rev
+        .map_or(standard_dir, |rev| parent.join(format!("{}-{rev}", upstream.directory)));
+    if !dir.is_dir() {
+        if offline {
+            return Err(format!("offline mode needs the checkout at {}", dir.display()));
+        }
+        let staging_name = format!(".{}-{}", upstream.directory, std::process::id());
+        let staging = parent.join(&staging_name);
+        std::fs::create_dir(&staging).map_err(|e| format!("create {}: {e}", staging.display()))?;
+        let clone = || -> Result<(), String> {
+            let revision = if let Some(rev) = requested_rev {
+                run_corpus_git(&["init"], &staging, env, log)?;
+                run_corpus_git(
+                    &["fetch", "--depth=1", "--no-tags", upstream.url, rev],
+                    &staging,
+                    env,
+                    log,
+                )?;
+                rev
+            } else {
+                let mut clone_args = vec!["clone", "--depth=1"];
+                if upstream.sparse.is_some() {
+                    clone_args.extend(["--filter=blob:none", "--no-checkout"]);
+                }
+                clone_args.extend([upstream.url, &staging_name]);
+                run_corpus_git(&clone_args, parent, env, log)?;
+                "HEAD"
+            };
+            if let Some(sparse) = upstream.sparse {
+                run_corpus_git(&["sparse-checkout", "set", sparse], &staging, env, log)?;
+            }
+            if requested_rev.is_some() || upstream.sparse.is_some() {
+                run_corpus_git(&["checkout", "--detach", revision], &staging, env, log)?;
+            }
+            std::fs::rename(&staging, &dir)
+                .map_err(|e| format!("install checkout {}: {e}", dir.display()))
+        };
+        if let Err(error) = clone() {
+            if let Err(e) = remove_tree_writable(&staging) {
+                write_stderr(&format!("{SCRIPT}: warning: remove {}: {e}\n", staging.display()));
+            }
+            return Err(error);
+        }
+    }
+    let revision = if dir.join(".git").exists() {
+        run_corpus_git(&["rev-parse", "HEAD"], &dir, env, log)?.trim().to_owned()
+    } else {
+        "local".to_owned()
+    };
+    if requested_rev.is_some_and(|expected| expected != revision) {
+        return Err(format!("checkout {} has unexpected revision {revision}", dir.display()));
+    }
+    Ok((dir, revision))
+}
+
+fn discover_rustc_inputs(directory: &Path, benchmark: bool) -> Result<Vec<PathBuf>, String> {
+    let mut pending = vec![directory.to_path_buf()];
+    let mut found = Vec::new();
+    while let Some(dir) = pending.pop() {
+        if benchmark && dir != directory && dir.join("Cargo.toml").is_file() {
+            found.push(dir);
+            continue;
+        }
+        let entries =
+            std::fs::read_dir(&dir).map_err(|e| format!("read {}: {e}", dir.display()))?;
+        for entry in entries {
+            let entry = entry.map_err(|e| format!("read entry in {}: {e}", dir.display()))?;
+            let ty =
+                entry.file_type().map_err(|e| format!("stat {}: {e}", entry.path().display()))?;
+            let path = entry.path();
+            if ty.is_dir() && entry.file_name() != "auxiliary" {
+                pending.push(path);
+            } else if !benchmark && ty.is_file() && path.extension().is_some_and(|ext| ext == "rs")
+            {
+                found.push(path);
+            }
+        }
+    }
+    found.sort_unstable();
+    Ok(found)
+}
+
+fn load_rustc_suites(
+    args: &Args,
+    root: &Path,
+    env: &[(&str, OsString)],
+) -> Result<Vec<CrateSpec>, String> {
+    let default_parent = root.join("rustc-suites");
+    let parent = args.rustc_repos_dir.as_deref().unwrap_or(&default_parent);
+    if !args.offline {
+        std::fs::create_dir_all(parent).map_err(|e| format!("create {}: {e}", parent.display()))?;
+    }
+    let mut specs = Vec::new();
+    for (upstream, prefix, project, default_limit, weight) in [
+        (&RUST_UI, "rust-ui", Project::Ui as fn(PathBuf) -> Project, 200, 1),
+        (&GLACIER, "glacier", Project::Glacier, 200, 1),
+        (&RUSTC_PERF, "rustc-perf", Project::Perf, usize::MAX, 300),
+    ] {
+        if !args.only.is_empty()
+            && !args.only.iter().any(|name| name.starts_with(&format!("{prefix}/")))
+        {
+            continue;
+        }
+        let log = root.join("logs").join(format!("git-{prefix}"));
+        let revisions: BTreeSet<_> = args
+            .only
+            .iter()
+            .filter(|name| name.strip_prefix(prefix).is_some_and(|rest| rest.starts_with('/')))
+            .filter_map(|name| name.rsplit_once('@').map(|(_, rev)| rev))
+            .collect();
+        if revisions.len() > 1 {
+            return Err(format!("select one revision of {prefix} per run"));
+        }
+        let revision = revisions.first().copied();
+        if revision.is_some_and(|rev| {
+            rev != "local" && (rev.len() != 40 || !rev.bytes().all(|b| b.is_ascii_hexdigit()))
+        }) {
+            return Err(format!("{prefix} selector needs a 40-digit commit or @local"));
+        }
+        let (checkout, revision) =
+            ensure_rustc_checkout(upstream, parent, revision, args.offline, env, &log)?;
+        let directory = if let Some(sparse) = upstream.sparse {
+            checkout.join(sparse)
+        } else if checkout.join("ices").is_dir() {
+            checkout.join("ices")
+        } else {
+            checkout.join("fixed")
+        };
+        let paths = discover_rustc_inputs(&directory, prefix == "rustc-perf")?;
+        let tests = paths.into_iter().filter_map(|path| {
+            let relative = path.strip_prefix(&directory).ok()?.to_str()?;
+            let name = format!("{prefix}/{relative}");
+            if !args.selects(&name, &revision) {
+                return None;
+            }
+            Some(CrateSpec {
+                name,
+                version: revision.clone(),
+                tarball: None,
+                project: Some(project(path)),
+                estimated_weight: weight,
+            })
+        });
+        specs.extend(tests.take(args.limit.unwrap_or(default_limit)));
+    }
+    Ok(specs)
+}
+
+#[derive(Debug)]
+struct UiDirectives {
+    expect_pass: bool,
+    error_patterns: Vec<String>,
+    skip: bool,
+    edition: &'static str,
+}
+
+fn ui_host_matches(tag: &str) -> bool {
+    tag == std::env::consts::OS
+        || tag == std::env::consts::ARCH
+        || match tag {
+            "all" => true,
+            "unix" => cfg!(unix),
+            "windows" => cfg!(windows),
+            "32bit" => cfg!(target_pointer_width = "32"),
+            "64bit" => cfg!(target_pointer_width = "64"),
+            "gnu" => cfg!(target_env = "gnu"),
+            "musl" => cfg!(target_env = "musl"),
+            "msvc" => cfg!(target_env = "msvc"),
+            "apple" | "darwin" => cfg!(target_vendor = "apple"),
+            _ => {
+                tag.split_once('-').is_some_and(|(first, _)| first == std::env::consts::OS)
+                    || tag.split('-').any(|part| part == std::env::consts::ARCH)
+                        && tag.split('-').any(|part| part == std::env::consts::OS)
+            }
+        }
+}
+
+fn parse_ui_directives(src: &str) -> UiDirectives {
+    let mut directives = UiDirectives {
+        expect_pass: false,
+        error_patterns: Vec::new(),
+        skip: false,
+        edition: "2015",
+    };
+    for directive in src.lines().filter_map(|line| line.trim_start().strip_prefix("//@")) {
+        let directive = directive.trim();
+        let (key, value) = directive.split_once(':').unwrap_or((directive, ""));
+        let key = key.trim();
+        let value = value.trim();
+        match key {
+            "check-pass" | "build-pass" | "run-pass" => directives.expect_pass = true,
+            "check-fail" | "build-fail" => directives.expect_pass = false,
+            "error-pattern" if !value.is_empty() => {
+                directives.error_patterns.push(value.to_owned());
+            }
+            "aux-build" | "aux-crate" | "revisions" | "compile-flags" => directives.skip = true,
+            "edition" => match value {
+                "2015" => directives.edition = "2015",
+                "2018" => directives.edition = "2018",
+                "2021" => directives.edition = "2021",
+                "2024" => directives.edition = "2024",
+                _ => directives.skip = true,
+            },
+            _ => {
+                let selector = key.split_whitespace().next().unwrap_or("");
+                if let Some(tag) = selector.strip_prefix("ignore-") {
+                    directives.skip |= ui_host_matches(tag);
+                } else if let Some(tag) = selector.strip_prefix("only-") {
+                    directives.skip |= !ui_host_matches(tag);
+                }
+            }
+        }
+    }
+    directives
+}
+
+fn prepare_rustc_project(
+    project: &Project,
+    work: &Path,
+) -> Result<(PathBuf, Option<UiDirectives>), String> {
+    let (path, ui) = match project {
+        Project::Ui(path) => (path, true),
+        Project::Glacier(path) => (path, false),
+        Project::Perf(dir) => {
+            copy_tree_no_symlinks(dir, work, 0)?;
+            return Ok((work.to_path_buf(), None));
+        }
+        Project::Flagship(_) => return Err("flagship checkout is not a rustc suite".to_owned()),
+    };
+    let src = std::fs::read_to_string(path).map_err(|e| format!("read {}: {e}", path.display()))?;
+    let directives = ui.then(|| parse_ui_directives(&src));
+    if directives.as_ref().is_some_and(|ui| ui.skip) {
+        return Ok((work.to_path_buf(), directives));
+    }
+    let edition = directives.as_ref().map_or("2021", |ui| ui.edition);
+    let mut tokens =
+        src.split(|c: char| !c.is_alphanumeric() && c != '_').filter(|s| !s.is_empty());
+    let has_main =
+        core::iter::from_fn(|| tokens.find(|token| *token == "fn").and_then(|_| tokens.next()))
+            .any(|name| name == "main");
+    let file = if has_main { "main.rs" } else { "lib.rs" };
+    let source_dir = work.join("src");
+    std::fs::create_dir_all(&source_dir)
+        .map_err(|e| format!("create {}: {e}", source_dir.display()))?;
+    for (path, contents) in [
+        (
+            work.join("Cargo.toml"),
+            format!(
+                "[package]\nname = \"corpus-standalone\"\nversion = \"0.0.0\"\nedition = \"{edition}\"\n"
+            ),
+        ),
+        (source_dir.join(file), src),
+    ] {
+        std::fs::write(&path, contents).map_err(|e| format!("write {}: {e}", path.display()))?;
+    }
+    Ok((work.to_path_buf(), directives))
+}
+
+fn evaluate_ui_outcome(directives: &UiDirectives, ended: Ended, combined: &str) -> (Status, i32) {
+    if directives.skip {
+        return (Status::SkippedPlatform, 0);
+    }
+    let first_error = extract_first_error(combined);
+    let (status, code) = classify_status(ended, combined, &first_error);
+    match (directives.expect_pass, status) {
+        (false, Status::Ok) => (Status::CompileErr, code),
+        (false, Status::CompileErr) => {
+            let output = strip_ansi(combined);
+            if directives.error_patterns.iter().all(|pattern| output.contains(pattern)) {
+                (Status::Ok, code)
+            } else {
+                (status, code)
+            }
+        }
+        _ => (status, code),
+    }
+}
+
+fn evaluate_glacier_outcome(ended: Ended, combined: &str, first_error: &str) -> (Status, i32) {
+    let (status, code) = classify_status(ended, combined, first_error);
+    if matches!(status, Status::CompileErr | Status::SkippedPlatform) {
+        (Status::Ok, code)
+    } else {
+        (status, code)
+    }
+}
+
+fn rustc_suites_selftest() {
+    let ended =
+        |status| Ended::Exited(child::Measured { status, wall_ns: 0, rss_bytes: 0, cpu_ns: 0 });
+    let pass = parse_ui_directives("//@ run-pass\n//@ edition: 2024");
+    expect(
+        SCRIPT,
+        pass.expect_pass && pass.edition == "2024" && !pass.skip,
+        "UI pass and edition directives",
+    );
+    expect(SCRIPT, evaluate_ui_outcome(&pass, ended(0), "") == (Status::Ok, 0), "UI expected pass");
+    let fail = parse_ui_directives("//@ build-fail\n//@ error-pattern: unresolved");
+    expect(
+        SCRIPT,
+        evaluate_ui_outcome(&fail, ended(1), "error: unresolved import") == (Status::Ok, 1),
+        "UI expected error",
+    );
+    expect(
+        SCRIPT,
+        evaluate_ui_outcome(&fail, ended(1), "error: wrong error") == (Status::CompileErr, 1),
+        "UI mismatched error pattern",
+    );
+    expect(
+        SCRIPT,
+        evaluate_ui_outcome(&fail, ended(0), "") == (Status::CompileErr, 0),
+        "UI unexpected pass",
+    );
+    let skipped = parse_ui_directives("//@ check-pass\n//@ aux-build: helper.rs");
+    expect(
+        SCRIPT,
+        evaluate_ui_outcome(&skipped, ended(0), "") == (Status::SkippedPlatform, 0),
+        "UI skips auxiliary builds",
+    );
+    let ignored =
+        parse_ui_directives(&format!("//@ ignore-{}: host-only skip", std::env::consts::OS));
+    expect(SCRIPT, ignored.skip, "UI respects host ignore directive");
+    let ignored_other_host = parse_ui_directives("//@ ignore-corpus-fictitious-host");
+    expect(
+        SCRIPT,
+        !ignored_other_host.skip,
+        "UI only applies host-specific ignores on matching hosts",
+    );
+    expect(
+        SCRIPT,
+        evaluate_glacier_outcome(ended(1), "error: type mismatch", "error: type mismatch")
+            == (Status::Ok, 1),
+        "Glacier accepts a clean compile error",
+    );
+    expect(
+        SCRIPT,
+        evaluate_glacier_outcome(ended(101), "thread 'main' panicked at x", "")
+            == (Status::CrashSignal, 101),
+        "Glacier reports panics as failures",
+    );
+    expect(
+        SCRIPT,
+        evaluate_glacier_outcome(ended(0), "internal compiler error: broken", "")
+            == (Status::CrashSignal, 0),
+        "Glacier detects ICE output even after successful process exit",
+    );
+    expect(
+        SCRIPT,
+        evaluate_glacier_outcome(ended(-1), "", "") == (Status::CrashSignal, -1),
+        "Glacier reports signaled processes as failures",
+    );
+    expect(
+        SCRIPT,
+        evaluate_glacier_outcome(Ended::TimedOut { after: Duration::from_secs(1) }, "", "")
+            == (Status::Timeout, -124),
+        "Glacier keeps timeout classification",
+    );
+}
+
 /// Shared state tracking tmpfs budget, peak usage, GC runs, and checkpoint appending.
 struct RunnerState {
     checkpoint_path: PathBuf,
     root: PathBuf,
     max_tmpfs_bytes: u64,
+    shared_store: bool,
     peak_tmpfs_bytes: u64,
     gc_runs: u32,
     completed_since_check: usize,
@@ -2574,9 +3365,7 @@ fn check_tmpfs_budget(
     logs_dir: &Path,
     force: bool,
 ) {
-    let mut guard = state
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut guard = state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     guard.completed_since_check += 1;
     if !force && guard.completed_since_check < TMPFS_CHECK_INTERVAL_CRATES {
         return;
@@ -2587,6 +3376,18 @@ fn check_tmpfs_budget(
         guard.peak_tmpfs_bytes = used;
     }
     if used < guard.max_tmpfs_bytes {
+        return;
+    }
+
+    if guard.shared_store {
+        let msg = format!(
+            "tmpfs budget exceeded: {} >= {}",
+            format_mib_gib(used),
+            format_mib_gib(guard.max_tmpfs_bytes)
+        );
+        write_stderr(&format!("{SCRIPT}: halting run: {msg}\n"));
+        guard.halted_reason = Some(msg);
+        halted.store(true, Ordering::Relaxed);
         return;
     }
 
@@ -2628,13 +3429,18 @@ fn format_mib_gib(bytes: u64) -> String {
     }
 }
 
-fn format_pct1(num: usize, den: usize) -> String {
+fn pct_tenths(num: usize, den: usize) -> i32 {
     if den == 0 {
-        return "0.0%".to_owned();
+        return 0;
     }
     let scaled = (u128::try_from(num).unwrap_or(0) * 1000 + u128::try_from(den).unwrap_or(1) / 2)
         / u128::try_from(den).unwrap_or(1);
-    format!("{}.{}%", scaled / 10, scaled % 10)
+    i32::try_from(scaled).unwrap_or(i32::MAX)
+}
+
+fn format_pct1(num: usize, den: usize) -> String {
+    let tenths = pct_tenths(num, den);
+    format!("{}.{}%", tenths / 10, tenths % 10)
 }
 
 fn format_mib_per_crate(peak_bytes: u64, crates: usize) -> String {
@@ -2646,8 +3452,7 @@ fn format_mib_per_crate(peak_bytes: u64, crates: usize) -> String {
     format!("{}.{:02} MiB/crate", scaled / 100, scaled % 100)
 }
 
-/// Runs one crate inside `<root>/work/<name>-<version>`, records its result, and removes its
-/// temp workspace and log files immediately.
+/// Runs one crate using scratch space under `<root>`, then removes its transient files.
 fn run_one_crate(
     spec: &CrateSpec,
     args: &Args,
@@ -2655,94 +3460,122 @@ fn run_one_crate(
     logs_dir: &Path,
     child_env: &[(&str, OsString)],
     index: &SparseIndexCache,
+    slot: usize,
+    repos_dir: &Path,
 ) -> CrateResult {
-    let safe_dir_name = format!(
-        "{}-{}",
-        spec.name.replace('/', "_"),
-        spec.version.replace('/', "_")
-    );
+    let safe_dir_name = format!("item-{slot}");
     let crate_work = work_root.join(&safe_dir_name);
     let log_stem = logs_dir.join(&safe_dir_name);
     let started = Instant::now();
 
-    let project_dir =
-        match prepare_crate_workspace(spec, &crate_work, args.kind, args.mode, args.offline, index) {
-            Ok(dir) => dir,
-            Err(err) => {
-                if let Err(rm_err) = remove_tree_writable(&crate_work) {
-                    write_stderr(&format!(
-                        "{SCRIPT}: warning: failed to remove {}: {rm_err}\n",
-                        crate_work.display()
-                    ));
-                }
-                let wall_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
-                let first_error = truncate_chars(&collapse_whitespace(&err), MAX_FIRST_ERROR_CHARS);
-                let status = if is_fetch_error(&first_error.to_ascii_lowercase()) {
-                    Status::FetchErr
-                } else {
-                    Status::CompileErr
-                };
-                let signature = normalize_signature(status, -1, &first_error, args.timeout_secs);
-                return CrateResult {
-                    name: spec.name.clone(),
-                    version: spec.version.clone(),
-                    status,
-                    exit_code: -1,
-                    wall_ms,
-                    rss_bytes: 0,
-                    first_error,
-                    signature,
-                };
-            }
+    let prepared = match &spec.project {
+        Some(Project::Flagship(repo)) => {
+            prepare_flagship(repo, repos_dir, child_env, &log_stem, args.offline)
+                .map(|dir| (dir, None))
+        }
+        Some(project) => prepare_rustc_project(project, &crate_work),
+        None => {
+            prepare_crate_workspace(spec, &crate_work, args.kind, args.mode, args.offline, index)
+                .map(|dir| (dir, None))
+        }
+    };
+    let (project_dir, directives) = match prepared {
+        Ok(project) => project,
+        Err(err) => {
+            cleanup_crate_workspace(&crate_work);
+            let wall_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+            let first_error = truncate_chars(&collapse_whitespace(&err), MAX_FIRST_ERROR_CHARS);
+            let status = if matches!(&spec.project, Some(Project::Flagship(_)))
+                || is_fetch_error(&first_error.to_ascii_lowercase())
+            {
+                Status::FetchErr
+            } else {
+                Status::CompileErr
+            };
+            let signature = normalize_signature(status, -1, &first_error, args.timeout_secs);
+            return CrateResult {
+                name: spec.name.clone(),
+                version: spec.version.clone(),
+                status,
+                exit_code: -1,
+                wall_ms,
+                warm_ms: None,
+                rss_bytes: 0,
+                first_error,
+                signature,
+            };
+        }
+    };
+
+    if directives.as_ref().is_some_and(|ui| ui.skip) {
+        cleanup_crate_workspace(&crate_work);
+        return CrateResult {
+            name: spec.name.clone(),
+            version: spec.version.clone(),
+            status: Status::SkippedPlatform,
+            exit_code: 0,
+            wall_ms: 0,
+            warm_ms: None,
+            rss_bytes: 0,
+            first_error: String::new(),
+            signature: String::new(),
         };
+    }
 
     let mut argv = vec![
         args.blaze.clone(),
-        args.kind.as_str().to_owned(),
+        if args.suite == Some(Suite::RustcSuites) { Kind::Check } else { args.kind }
+            .as_str()
+            .to_owned(),
         "--workers".to_owned(),
         args.blaze_workers.to_string(),
     ];
     if args.offline {
         argv.push("--offline".to_owned());
     }
+    let mut env = child_env.to_vec();
+    if let Some(Project::Flagship(repo)) = &spec.project {
+        argv.extend(repo.check_args.iter().cloned());
+        env.extend(
+            repo.env
+                .iter()
+                .filter(|(key, _)| !child_env.iter().any(|(existing, _)| *existing == key.as_str()))
+                .map(|(key, value)| (key.as_str(), value.clone())),
+        );
+    }
     let limit = Duration::from_secs(args.timeout_secs);
-    let ended = child::run_logged(&argv, &project_dir, child_env, &log_stem, limit);
+    let (ended, combined) = run_crate_check(&argv, &project_dir, &env, &log_stem, limit);
+    let mut warm_ms = None;
+    let mut warm_failure = None;
+    if matches!(&spec.project, Some(Project::Perf(_)))
+        && matches!(ended, Ok(Ended::Exited(m)) if m.status == 0)
+    {
+        let (warm, diagnostics) = run_crate_check(&argv, &project_dir, &env, &log_stem, limit);
+        match warm {
+            Ok(warm) => {
+                warm_ms = Some(ended_wall_ms(warm, args.timeout_secs));
+                let error = extract_first_error(&diagnostics);
+                let (status, code) = classify_status(warm, &diagnostics, &error);
+                if status != Status::Ok {
+                    warm_failure = Some((status, code, error));
+                }
+            }
+            Err(error) => warm_failure = Some((Status::CrashSignal, -1, error)),
+        }
+    }
 
-    let out_path = log_stem.with_extension("out");
-    let err_path = log_stem.with_extension("err");
-    let stderr_text = read_text_lossy(&err_path).unwrap_or_default();
-    let stdout_text = read_text_lossy(&out_path).unwrap_or_default();
-
-    // Immediately clean up the crate's workspace and temp log files (bounded tmpfs!).
-    if let Err(rm_err) = remove_tree_writable(&crate_work) {
-        write_stderr(&format!(
-            "{SCRIPT}: warning: failed to remove {}: {rm_err}\n",
-            crate_work.display()
-        ));
-    }
-    if out_path.exists() && std::fs::remove_file(&out_path).is_err() {
-        // Best-effort temp log cleanup.
-    }
-    if err_path.exists() && std::fs::remove_file(&err_path).is_err() {
-        // Best-effort temp log cleanup.
-    }
+    cleanup_crate_workspace(&crate_work);
 
     match ended {
         Ok(outcome) => {
-            let (wall_ms, rss_bytes) = match outcome {
-                Ended::Exited(m) => (m.wall_ns / 1_000_000, m.rss_bytes),
-                Ended::TimedOut { after } => {
-                    (u64::try_from(after.as_millis()).unwrap_or(args.timeout_secs * 1000), 0)
-                }
+            let wall_ms = ended_wall_ms(outcome, args.timeout_secs);
+            let rss_bytes = match outcome {
+                Ended::Exited(m) => m.rss_bytes,
+                Ended::TimedOut { .. } => 0,
             };
-            let mut combined = String::with_capacity(stderr_text.len() + stdout_text.len() + 2);
-            combined.push_str(&stderr_text);
-            if !combined.ends_with('\n') && !combined.is_empty() {
-                combined.push('\n');
-            }
-            combined.push_str(&stdout_text);
-
-            let first_error = if matches!(outcome, Ended::Exited(m) if m.status == 0) {
+            let mut first_error = if matches!(outcome, Ended::Exited(m) if m.status == 0)
+                && !combined.lines().any(is_panic_or_crash_line)
+            {
                 String::new()
             } else if matches!(outcome, Ended::TimedOut { .. }) {
                 let tail = extract_first_error(&combined);
@@ -2757,7 +3590,22 @@ fn run_one_crate(
             } else {
                 extract_first_error(&combined)
             };
-            let (status, exit_code) = classify_status(outcome, &combined, &first_error);
+            let (mut status, mut exit_code) = if let Some(ui) = &directives {
+                evaluate_ui_outcome(ui, outcome, &combined)
+            } else if matches!(&spec.project, Some(Project::Glacier(_))) {
+                evaluate_glacier_outcome(outcome, &combined, &first_error)
+            } else {
+                classify_status(outcome, &combined, &first_error)
+            };
+            if let Some((warm_status, warm_code, error)) = warm_failure {
+                status = warm_status;
+                exit_code = warm_code;
+                first_error = error;
+            } else if status == Status::CompileErr && exit_code == 0 && directives.is_some() {
+                first_error = "expected a compilation error, but check succeeded".to_owned();
+            } else if status == Status::Ok {
+                first_error.clear();
+            }
             let signature = normalize_signature(status, exit_code, &first_error, args.timeout_secs);
             CrateResult {
                 name: spec.name.clone(),
@@ -2765,6 +3613,7 @@ fn run_one_crate(
                 status,
                 exit_code,
                 wall_ms,
+                warm_ms,
                 rss_bytes,
                 first_error,
                 signature,
@@ -2772,14 +3621,17 @@ fn run_one_crate(
         }
         Err(spawn_err) => {
             let wall_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
-            let first_error = truncate_chars(&collapse_whitespace(&spawn_err), MAX_FIRST_ERROR_CHARS);
-            let signature = normalize_signature(Status::CrashSignal, -1, &first_error, args.timeout_secs);
+            let first_error =
+                truncate_chars(&collapse_whitespace(&spawn_err), MAX_FIRST_ERROR_CHARS);
+            let signature =
+                normalize_signature(Status::CrashSignal, -1, &first_error, args.timeout_secs);
             CrateResult {
                 name: spec.name.clone(),
                 version: spec.version.clone(),
                 status: Status::CrashSignal,
                 exit_code: -1,
                 wall_ms,
+                warm_ms: None,
                 rss_bytes: 0,
                 first_error,
                 signature,
@@ -2788,42 +3640,262 @@ fn run_one_crate(
     }
 }
 
+fn cleanup_crate_workspace(path: &Path) {
+    if path.exists()
+        && let Err(e) = remove_tree_writable(path)
+    {
+        write_stderr(&format!("{SCRIPT}: warning: failed to remove {}: {e}\n", path.display()));
+    }
+}
+
+fn ended_wall_ms(ended: Ended, timeout_secs: u64) -> u64 {
+    match ended {
+        Ended::Exited(m) => m.wall_ns / 1_000_000,
+        Ended::TimedOut { after } => {
+            u64::try_from(after.as_millis()).unwrap_or(timeout_secs * 1000)
+        }
+    }
+}
+
+fn run_crate_check(
+    argv: &[String],
+    cwd: &Path,
+    env: &[(&str, OsString)],
+    log: &Path,
+    limit: Duration,
+) -> (Result<Ended, String>, String) {
+    let ended = child::run_logged(argv, cwd, env, log, limit);
+    let mut combined = String::new();
+    for extension in ["err", "out"] {
+        let path = log.with_extension(extension);
+        if let Ok(text) = read_text_lossy(&path) {
+            combined.push_str(&text);
+            if !combined.ends_with('\n') {
+                combined.push('\n');
+            }
+        }
+        if let Err(e) = std::fs::remove_file(&path)
+            && e.kind() != std::io::ErrorKind::NotFound
+        {
+            write_stderr(&format!("{SCRIPT}: warning: failed to remove {}: {e}\n", path.display()));
+        }
+    }
+    (ended, combined)
+}
+
+fn prepare_flagship(
+    repo: &FlagshipRepo,
+    repos_dir: &Path,
+    env: &[(&str, OsString)],
+    log: &Path,
+    offline: bool,
+) -> Result<PathBuf, String> {
+    let dir = repos_dir.join(&repo.name);
+    if dir.join(".git").is_dir()
+        && run_corpus_git(&["rev-parse", "HEAD"], &dir, env, log)
+            .is_ok_and(|head| head.trim() == repo.rev)
+    {
+        return Ok(dir);
+    }
+    if offline {
+        return Err(format!("offline mode: missing checkout of {} at {}", repo.repo, repo.rev));
+    }
+    std::fs::create_dir_all(&dir).map_err(|e| format!("create {}: {e}", dir.display()))?;
+    if !dir.join(".git").is_dir() {
+        run_corpus_git(&["init"], &dir, env, log)?;
+    }
+    let url = format!("https://github.com/{}.git", repo.repo);
+    run_corpus_git(&["fetch", "--depth=1", "--no-tags", &url, &repo.rev], &dir, env, log)?;
+    run_corpus_git(&["checkout", "--detach", "--force", &repo.rev], &dir, env, log)?;
+    Ok(dir)
+}
+
 /// One aggregated Pareto failure cluster.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct FailureCluster {
+    rank: usize,
     signature: String,
     status: Status,
-    count: usize,
+    impacted_crates: usize,
     examples: Vec<String>,
+    repro_cmd: String,
     sample_error: String,
 }
 
-fn build_pareto_clusters(results: &[CrateResult]) -> Vec<FailureCluster> {
-    let mut grouped: BTreeMap<String, FailureCluster> = BTreeMap::new();
-    for r in results {
-        if !r.status.is_failure() {
-            continue;
-        }
-        let key = r.signature.clone();
-        let entry = grouped.entry(key).or_insert_with(|| FailureCluster {
-            signature: r.signature.clone(),
-            status: r.status,
-            count: 0,
-            examples: Vec::new(),
-            sample_error: r.first_error.clone(),
-        });
-        entry.count += 1;
-        if entry.examples.len() < 5 {
-            entry.examples.push(format!("{}@{}", r.name, r.version));
+fn failure_groups(results: &[CrateResult]) -> Vec<(&str, Vec<&CrateResult>)> {
+    let mut grouped: BTreeMap<&str, Vec<&CrateResult>> = BTreeMap::new();
+    for row in results.iter().filter(|row| row.status.is_failure()) {
+        grouped.entry(row.signature.as_str()).or_default().push(row);
+    }
+    let mut groups: Vec<_> = grouped.into_iter().collect();
+    groups.sort_by(|(a, members_a), (b, members_b)| {
+        members_b.len().cmp(&members_a.len()).then_with(|| a.cmp(b))
+    });
+    groups
+}
+
+fn build_pareto_clusters(results: &[CrateResult], args: &Args) -> Vec<FailureCluster> {
+    failure_groups(results)
+        .into_iter()
+        .enumerate()
+        .filter_map(|(idx, (signature, mut members))| {
+            members.sort_by(|a, b| {
+                (a.wall_ms, a.name.len(), &a.name, &a.version).cmp(&(
+                    b.wall_ms,
+                    b.name.len(),
+                    &b.name,
+                    &b.version,
+                ))
+            });
+            let first = members.first()?;
+            Some(FailureCluster {
+                rank: idx + 1,
+                signature: signature.to_owned(),
+                status: first.status,
+                impacted_crates: members.len(),
+                examples: members
+                    .iter()
+                    .take(3)
+                    .map(|row| format!("{}@{}", row.name, row.version))
+                    .collect(),
+                repro_cmd: repro_command(first, args),
+                sample_error: first.first_error.clone(),
+            })
+        })
+        .collect()
+}
+
+fn shell_arg(arg: &str) -> String {
+    if !arg.is_empty() && arg.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_.@/:".contains(&b)) {
+        return arg.to_owned();
+    }
+    format!("'{}'", arg.replace('\'', "'\\''"))
+}
+
+fn repro_command(row: &CrateResult, args: &Args) -> String {
+    let mut cmd = vec!["blaze run -q -p scripts --bin corpus --".to_owned()];
+    if let Some(suite) = args.suite {
+        cmd.extend(["--suite".to_owned(), suite.as_str().to_owned()]);
+    }
+    for (flag, value) in [
+        ("--only", format!("{}@{}", row.name, row.version)),
+        ("--source", args.source.as_str().to_owned()),
+        ("--kind", args.kind.as_str().to_owned()),
+        ("--mode", args.mode.as_str().to_owned()),
+        ("--blaze", args.blaze.clone()),
+        ("--blaze-workers", args.blaze_workers.to_string()),
+        ("--timeout-secs", args.timeout_secs.to_string()),
+        ("--fuel", args.fuel_limit.to_string()),
+        ("--max-tmpfs-gib", args.max_tmpfs_gib.to_string()),
+    ] {
+        cmd.extend([flag.to_owned(), shell_arg(&value)]);
+    }
+    for (flag, path) in [
+        ("--root", Some(args.root.as_path())),
+        ("--harness", (args.source == Source::Harness).then_some(args.harness_path.as_path())),
+        (
+            "--local-cache",
+            matches!(args.source, Source::LocalCache | Source::Top)
+                .then_some(args.local_cache.as_path()),
+        ),
+        ("--list", args.list.as_deref()),
+        (
+            "--flagship-manifest",
+            (args.suite == Some(Suite::Flagship)).then_some(args.flagship_manifest.as_path()),
+        ),
+        ("--blaze-home", args.blaze_home.as_deref()),
+        ("--rustc-repos-dir", args.rustc_repos_dir.as_deref()),
+    ] {
+        if let Some(path) = path {
+            cmd.extend([flag.to_owned(), shell_arg(&path.to_string_lossy())]);
         }
     }
-    let mut clusters: Vec<FailureCluster> = grouped.into_values().collect();
-    clusters.sort_by(|a, b| b.count.cmp(&a.count).then_with(|| a.signature.cmp(&b.signature)));
-    clusters
+    cmd.push(if args.shared_store { "--shared-store" } else { "--isolated-store" }.to_owned());
+    if args.offline {
+        cmd.push("--offline".to_owned());
+    }
+    if !args.warm_toolchain {
+        cmd.push("--no-warm".to_owned());
+    }
+    cmd.join(" ")
+}
+
+struct ClusterDelta {
+    signature: String,
+    impacted_crates: usize,
+}
+
+struct ReportDiff {
+    regressions: Vec<CrateResult>,
+    fixes: Vec<CrateResult>,
+    new_clusters: Vec<ClusterDelta>,
+    resolved_clusters: Vec<ClusterDelta>,
+    baseline_pass_rate_tenths: i32,
+    current_pass_rate_tenths: i32,
+    pass_rate_delta_tenths: i32,
+}
+
+fn diff_reports(baseline: &[CrateResult], current: &[CrateResult]) -> ReportDiff {
+    let baseline_items: BTreeMap<_, _> =
+        baseline.iter().map(|r| ((r.name.as_str(), r.version.as_str()), r)).collect();
+    let mut regressions = Vec::new();
+    let mut fixes = Vec::new();
+    for row in current {
+        if let Some(previous) = baseline_items.get(&(row.name.as_str(), row.version.as_str())) {
+            if previous.status == Status::Ok && row.status.is_failure() {
+                regressions.push(row.clone());
+            } else if previous.status.is_failure() && row.status == Status::Ok {
+                fixes.push(row.clone());
+            }
+        }
+    }
+    for rows in [&mut regressions, &mut fixes] {
+        rows.sort_by(|a, b| (&a.name, &a.version).cmp(&(&b.name, &b.version)));
+    }
+    let baseline_groups = failure_groups(baseline);
+    let current_groups = failure_groups(current);
+    let cluster_changes = |groups: &[(&str, Vec<&CrateResult>)],
+                           previous: &[(&str, Vec<&CrateResult>)]| {
+        let signatures: BTreeSet<_> = previous.iter().map(|(signature, _)| *signature).collect();
+        groups
+            .iter()
+            .filter(|(signature, _)| !signatures.contains(signature))
+            .map(|(signature, members)| ClusterDelta {
+                signature: (*signature).to_owned(),
+                impacted_crates: members.len(),
+            })
+            .collect()
+    };
+    let pass_rate = |rows: &[CrateResult]| {
+        pct_tenths(
+            rows.iter().filter(|row| row.status == Status::Ok).count(),
+            rows.iter().filter(|row| row.status != Status::SkippedPlatform).count(),
+        )
+    };
+    let baseline_pass_rate_tenths = pass_rate(baseline);
+    let current_pass_rate_tenths = pass_rate(current);
+    ReportDiff {
+        regressions,
+        fixes,
+        new_clusters: cluster_changes(&current_groups, &baseline_groups),
+        resolved_clusters: cluster_changes(&baseline_groups, &current_groups),
+        baseline_pass_rate_tenths,
+        current_pass_rate_tenths,
+        pass_rate_delta_tenths: current_pass_rate_tenths - baseline_pass_rate_tenths,
+    }
 }
 
 fn escape_md_cell(s: &str) -> String {
     s.replace('|', "\\|").replace('\n', " ").replace('\r', "")
+}
+
+fn md_code(text: &str) -> String {
+    let fence = "`".repeat(text.split(|c| c != '`').map(str::len).max().unwrap_or(0) + 1);
+    if fence.len() == 1 {
+        format!("{fence}{text}{fence}")
+    } else {
+        format!("{fence} {text} {fence}")
+    }
 }
 
 /// Summary metadata for the Pareto Markdown report.
@@ -2843,45 +3915,59 @@ struct ReportMeta {
     halted_reason: Option<String>,
 }
 
-fn render_pareto_report(results: &[CrateResult], meta: &ReportMeta) -> String {
+const REPORT_STATUSES: [Status; 6] = [
+    Status::Ok,
+    Status::CompileErr,
+    Status::CrashSignal,
+    Status::Timeout,
+    Status::FetchErr,
+    Status::SkippedPlatform,
+];
+
+fn outcome_counts(results: &[CrateResult]) -> [usize; 6] {
+    REPORT_STATUSES.map(|status| results.iter().filter(|r| r.status == status).count())
+}
+
+fn wall_quantiles(results: &[CrateResult]) -> (u64, u64, u64) {
+    let mut walls: Vec<_> = results.iter().map(|r| r.wall_ms).collect();
+    walls.sort_unstable();
+    let median = walls.get(walls.len() / 2).copied().unwrap_or(0);
+    let p95 = walls.get(walls.len() * 95 / 100).copied().unwrap_or(0);
+    let max = walls.last().copied().unwrap_or(0);
+    (median, p95, max)
+}
+
+fn render_pareto_report(
+    results: &[CrateResult],
+    meta: &ReportMeta,
+    args: &Args,
+    diff: Option<&ReportDiff>,
+) -> String {
     let mut out = String::new();
     let total = results.len();
-    let count_of = |st: Status| results.iter().filter(|r| r.status == st).count();
-    let ok = count_of(Status::Ok);
-    let compile_err = count_of(Status::CompileErr);
-    let crash_signal = count_of(Status::CrashSignal);
-    let timeout = count_of(Status::Timeout);
-    let fetch_err = count_of(Status::FetchErr);
-    let skipped_platform = count_of(Status::SkippedPlatform);
-    let total_failures = compile_err + crash_signal + timeout + fetch_err;
-
-    let mut walls: Vec<u64> = results.iter().map(|r| r.wall_ms).collect();
-    walls.sort_unstable();
-    let median_ms = walls.get(walls.len() / 2).copied().unwrap_or(0);
-    let p95_idx = if walls.is_empty() {
-        0
-    } else {
-        (walls.len() * 95) / 100
-    };
-    let p95_ms = walls.get(p95_idx.min(walls.len().saturating_sub(1))).copied().unwrap_or(0);
-    let max_ms = walls.last().copied().unwrap_or(0);
+    let counts = outcome_counts(results);
+    let [ok, _, _, _, _, skipped_platform] = counts;
+    let runnable = total - skipped_platform;
+    let total_failures = runnable - ok;
+    let (median_ms, p95_ms, max_ms) = wall_quantiles(results);
+    let suite = args.suite.map_or("legacy", Suite::as_str);
+    let store = if args.shared_store { "shared host store" } else { "isolated tmpfs store" };
 
     push_line(&mut out, format_args!("# Blaze Crates.io Corpus Report"));
     push_line(&mut out, format_args!(""));
     push_line(
         &mut out,
-        format_args!(
-            "- **Timestamp (UTC):** {}",
-            utc_now()
-        ),
+        format_args!("- **Pass Rate:** {} ({ok} / {runnable})", format_pct1(ok, runnable)),
     );
     push_line(
         &mut out,
         format_args!(
-            "- **Blaze:** `{}`",
-            meta.blaze_version.trim()
+            "- **Suite:** `{suite}` · **Store:** {store} · **Requested Fuel Limit:** {}",
+            args.fuel_limit
         ),
     );
+    push_line(&mut out, format_args!("- **Timestamp (UTC):** {}", utc_now()));
+    push_line(&mut out, format_args!("- **Blaze:** `{}`", meta.blaze_version.trim()));
     push_line(
         &mut out,
         format_args!(
@@ -2920,7 +4006,7 @@ fn render_pareto_report(results: &[CrateResult], meta: &ReportMeta) -> String {
     push_line(
         &mut out,
         format_args!(
-            "- **Peak `tmpfs` Footprint:** {} ({}) · **GC runs:** {}",
+            "- **Peak Scratch Footprint:** {} ({}) · **GC runs:** {}",
             format_mib_gib(meta.peak_tmpfs_bytes),
             format_mib_per_crate(meta.peak_tmpfs_bytes, total),
             meta.gc_runs
@@ -2935,21 +4021,40 @@ fn render_pareto_report(results: &[CrateResult], meta: &ReportMeta) -> String {
     push_line(&mut out, format_args!(""));
     push_line(&mut out, format_args!("| Status | Count | Share |"));
     push_line(&mut out, format_args!("|---|---:|---:|"));
-    for (label, count) in [
-        ("ok", ok),
-        ("compile_err", compile_err),
-        ("crash_signal", crash_signal),
-        ("timeout", timeout),
-        ("fetch_err", fetch_err),
-        ("skipped_platform", skipped_platform),
-    ] {
+    for (status, count) in REPORT_STATUSES.into_iter().zip(counts) {
+        let label = status.as_str();
         push_line(
             &mut out,
             format_args!("| `{label}` | {count} | {} |", format_pct1(count, total)),
         );
     }
 
-    let clusters = build_pareto_clusters(results);
+    if let Some(diff) = diff {
+        render_markdown_diff(&mut out, diff);
+    }
+
+    let clusters = build_pareto_clusters(results, args);
+    push_line(&mut out, format_args!(""));
+    push_line(&mut out, format_args!("## Top-10 Blast-Radius Failure Clusters"));
+    push_line(&mut out, format_args!(""));
+    if clusters.is_empty() {
+        push_line(&mut out, format_args!("No failures recorded."));
+    }
+    for cluster in clusters.iter().take(10) {
+        let examples: Vec<_> = cluster.examples.iter().map(|example| md_code(example)).collect();
+        push_line(
+            &mut out,
+            format_args!(
+                "- **Cluster #{} [{} crates]** (`{}`): {}",
+                cluster.rank,
+                cluster.impacted_crates,
+                cluster.status.as_str(),
+                md_code(&cluster.signature)
+            ),
+        );
+        push_line(&mut out, format_args!("  - Examples: {}", examples.join(", ")));
+        push_line(&mut out, format_args!("  - Repro: {}", md_code(&cluster.repro_cmd)));
+    }
     push_line(&mut out, format_args!(""));
     push_line(
         &mut out,
@@ -2965,29 +4070,44 @@ fn render_pareto_report(results: &[CrateResult], meta: &ReportMeta) -> String {
     } else {
         push_line(
             &mut out,
-            format_args!("| Rank | Crates | % Fails | Cum % | Status | Failure Signature | Example Crates | Sample Exact Error |"),
+            format_args!(
+                "| Rank | Crates | % Fails | Cum % | Status | Failure Signature | Example Crates | Sample Exact Error |"
+            ),
         );
-        push_line(
-            &mut out,
-            format_args!("|---:|---:|---:|---:|---|---|---|---|"),
-        );
+        push_line(&mut out, format_args!("|---:|---:|---:|---:|---|---|---|---|"));
         let mut cum = 0usize;
-        for (idx, cl) in clusters.iter().take(25).enumerate() {
-            cum += cl.count;
+        for cl in clusters.iter().take(25) {
+            cum += cl.impacted_crates;
             push_line(
                 &mut out,
                 format_args!(
-                    "| {} | {} | {} | {} | `{}` | `{}` | {} | `{}` |",
-                    idx + 1,
-                    cl.count,
-                    format_pct1(cl.count, total_failures),
+                    "| {} | {} | {} | {} | `{}` | {} | {} | {} |",
+                    cl.rank,
+                    cl.impacted_crates,
+                    format_pct1(cl.impacted_crates, total_failures),
                     format_pct1(cum, total_failures),
                     cl.status.as_str(),
-                    escape_md_cell(&cl.signature),
+                    md_code(&escape_md_cell(&cl.signature)),
                     escape_md_cell(&cl.examples.join(", ")),
-                    escape_md_cell(&truncate_chars(&cl.sample_error, 120))
+                    md_code(&escape_md_cell(&truncate_chars(&cl.sample_error, 120)))
                 ),
             );
+        }
+    }
+
+    if results.iter().any(|r| r.warm_ms.is_some()) {
+        push_line(&mut out, format_args!(""));
+        push_line(&mut out, format_args!("## rustc-perf Cold vs Warm Incremental"));
+        push_line(&mut out, format_args!(""));
+        push_line(&mut out, format_args!("| Benchmark | Cold (ms) | Warm (ms) |"));
+        push_line(&mut out, format_args!("|---|---:|---:|"));
+        for row in results {
+            if let Some(warm_ms) = row.warm_ms {
+                push_line(
+                    &mut out,
+                    format_args!("| {} | {} | {warm_ms} |", escape_md_cell(&row.name), row.wall_ms),
+                );
+            }
         }
     }
 
@@ -2998,10 +4118,7 @@ fn render_pareto_report(results: &[CrateResult], meta: &ReportMeta) -> String {
         .collect();
     if !passing.is_empty() {
         push_line(&mut out, format_args!(""));
-        push_line(
-            &mut out,
-            format_args!("## Passing Crates ({})", passing.len()),
-        );
+        push_line(&mut out, format_args!("## Passing Crates ({})", passing.len()));
         push_line(&mut out, format_args!(""));
         push_line(&mut out, format_args!("{}", passing.join(", ")));
     }
@@ -3009,26 +4126,225 @@ fn render_pareto_report(results: &[CrateResult], meta: &ReportMeta) -> String {
     out
 }
 
-fn query_blaze_version(blaze_bin: &str) -> String {
+fn render_markdown_diff(out: &mut String, diff: &ReportDiff) {
+    let delta = diff.pass_rate_delta_tenths;
+    let delta_sign = if delta < 0 { "-" } else { "+" };
+    let delta_magnitude = delta.abs();
+    push_line(out, format_args!(""));
+    push_line(out, format_args!("## Baseline Diff"));
+    push_line(out, format_args!(""));
+    push_line(
+        out,
+        format_args!(
+            "- Pass rate changed by {delta_sign}{}.{} percentage points",
+            delta_magnitude / 10,
+            delta_magnitude % 10
+        ),
+    );
+    for (label, rows) in [("Regressions", &diff.regressions), ("Fixes", &diff.fixes)] {
+        push_line(out, format_args!("- **{label} ({})**", rows.len()));
+        for row in rows {
+            push_line(
+                out,
+                format_args!(
+                    "  - {} → `{}`: {}",
+                    md_code(&format!("{}@{}", row.name, row.version)),
+                    row.status.as_str(),
+                    md_code(if row.first_error.is_empty() {
+                        &row.signature
+                    } else {
+                        &row.first_error
+                    })
+                ),
+            );
+        }
+    }
+    for (label, clusters) in
+        [("New Clusters", &diff.new_clusters), ("Resolved Clusters", &diff.resolved_clusters)]
+    {
+        push_line(out, format_args!("- **{label} ({})**", clusters.len()));
+        for cluster in clusters {
+            push_line(
+                out,
+                format_args!(
+                    "  - {} ({} crates)",
+                    md_code(&cluster.signature),
+                    cluster.impacted_crates
+                ),
+            );
+        }
+    }
+}
+
+fn render_json_report(
+    results: &[CrateResult],
+    meta: &ReportMeta,
+    args: &Args,
+    diff: Option<&ReportDiff>,
+) -> String {
+    let counts = outcome_counts(results);
+    let [ok, _, _, _, _, skipped] = counts;
+    let total = results.len();
+    let runnable = total - skipped;
+    let failures = runnable - ok;
+    let mut counts_json = json::map();
+    counts_json.put("total", json::of(&total));
+    for (status, count) in REPORT_STATUSES.into_iter().zip(counts) {
+        counts_json.put(status.as_str(), json::of(&count));
+    }
+
+    let mut cumulative = 0;
+    let clusters = build_pareto_clusters(results, args);
+    let clusters_json = json::list(clusters.iter().map(|cluster| {
+        cumulative += cluster.impacted_crates;
+        json::object([
+            ("rank", json::of(&cluster.rank)),
+            ("impacted_crates", json::of(&cluster.impacted_crates)),
+            (
+                "share_pct",
+                json::of(&(f64::from(pct_tenths(cluster.impacted_crates, failures)) / 10.0)),
+            ),
+            ("cum_pct", json::of(&(f64::from(pct_tenths(cumulative, failures)) / 10.0))),
+            ("status", json::text(cluster.status.as_str())),
+            ("signature", json::text(&cluster.signature)),
+            ("examples", json::list(cluster.examples.iter().map(|example| json::text(example)))),
+            ("repro_cmd", json::text(&cluster.repro_cmd)),
+            ("sample_error", json::text(&cluster.sample_error)),
+        ])
+    }));
+
+    let tenths = pct_tenths(ok, runnable);
+    let (median, p95, max) = wall_quantiles(results);
+    let mut report = json::map();
+    for (field, value) in [
+        ("schema_version", json::of(&1u64)),
+        ("timestamp_utc", json::text(&utc_now())),
+        ("blaze_version", json::text(meta.blaze_version.trim())),
+        ("suite", json::of(&args.suite.map(Suite::as_str))),
+        ("source", json::text(meta.source.as_str())),
+        ("kind", json::text(meta.kind.as_str())),
+        ("mode", json::text(meta.mode.as_str())),
+        ("shared_store", json::of(&args.shared_store)),
+        ("fuel_limit", json::of(&args.fuel_limit)),
+        ("jobs", json::of(&meta.jobs)),
+        ("blaze_workers", json::of(&meta.blaze_workers)),
+        ("timeout_secs", json::of(&meta.timeout_secs)),
+        ("counts", Value::Map(counts_json)),
+        ("pass_rate_pct", json::of(&(f64::from(tenths) / 10.0))),
+        ("pass_rate_tenths", json::of(&tenths)),
+        (
+            "wall_ms",
+            json::object([
+                ("total", json::of(&meta.total_wall_ms)),
+                ("median", json::of(&median)),
+                ("p95", json::of(&p95)),
+                ("max", json::of(&max)),
+            ]),
+        ),
+        ("total_target", json::of(&meta.total_target)),
+        ("resumed_count", json::of(&meta.resumed_count)),
+        ("peak_tmpfs_bytes", json::of(&meta.peak_tmpfs_bytes)),
+        ("gc_runs", json::of(&meta.gc_runs)),
+        ("halted_reason", json::of(&meta.halted_reason.as_deref())),
+        ("clusters", clusters_json),
+        ("results", json::list(results.iter().map(CrateResult::to_json_value))),
+    ] {
+        report.put(field, value);
+    }
+    if let Some(diff) = diff {
+        report.put("diff", report_diff_json(diff));
+    }
+    json::to_string_pretty(&Value::Map(report))
+}
+
+fn report_diff_json(diff: &ReportDiff) -> Value {
+    let rows = |results: &[CrateResult]| {
+        json::list(results.iter().map(|row| {
+            json::object([
+                ("name", json::text(&row.name)),
+                ("version", json::text(&row.version)),
+                ("current_status", json::text(row.status.as_str())),
+                ("signature", json::text(&row.signature)),
+                ("first_error", json::text(&row.first_error)),
+            ])
+        }))
+    };
+    let clusters = |clusters: &[ClusterDelta]| {
+        json::list(clusters.iter().map(|cluster| {
+            json::object([
+                ("signature", json::text(&cluster.signature)),
+                ("impacted_crates", json::of(&cluster.impacted_crates)),
+            ])
+        }))
+    };
+    json::object([
+        ("regressions", rows(&diff.regressions)),
+        ("fixes", rows(&diff.fixes)),
+        ("new_clusters", clusters(&diff.new_clusters)),
+        ("resolved_clusters", clusters(&diff.resolved_clusters)),
+        ("baseline_pass_rate_tenths", json::of(&diff.baseline_pass_rate_tenths)),
+        ("current_pass_rate_tenths", json::of(&diff.current_pass_rate_tenths)),
+        ("pass_rate_delta_tenths", json::of(&diff.pass_rate_delta_tenths)),
+    ])
+}
+
+fn parse_json_report_results(text: &str) -> Result<Vec<CrateResult>, String> {
+    let report = json::parse(text).map_err(|e| format!("invalid JSON report: {e}"))?;
+    let Value::Map(report) = report else {
+        return Err("JSON report must be an object".to_owned());
+    };
+    if report.get("schema_version").and_then(Value::as_u64) != Some(1) {
+        return Err("JSON report must have schema_version 1".to_owned());
+    }
+    let results = report
+        .get("results")
+        .and_then(Value::as_list)
+        .ok_or_else(|| "JSON report must contain a results array".to_owned())?;
+    let mut seen = BTreeSet::new();
+    let mut rows = Vec::with_capacity(results.len());
+    for (idx, value) in results.iter().enumerate() {
+        let row =
+            CrateResult::from_json_value(value).map_err(|e| format!("results[{idx}]: {e}"))?;
+        if !seen.insert((row.name.clone(), row.version.clone())) {
+            return Err(format!("results[{idx}]: duplicate {}@{}", row.name, row.version));
+        }
+        rows.push(row);
+    }
+    Ok(rows)
+}
+
+fn query_blaze_version(blaze_bin: &str) -> Result<String, String> {
     match run_within(&[blaze_bin, "--version"], Path::new("/"), VERSION_TIMEOUT) {
         Ok(Some(ran)) if ran.status == 0 => {
             let line = ran.out().lines().next().unwrap_or("").trim().to_owned();
             if line.is_empty() {
-                blaze_bin.to_owned()
+                Err(format!("{blaze_bin} --version returned no version"))
             } else {
-                line
+                Ok(line)
             }
         }
-        _ => blaze_bin.to_owned(),
+        Ok(Some(ran)) => Err(format!("{blaze_bin} --version exited {}: {}", ran.status, ran.err())),
+        Ok(None) => Err(format!("{blaze_bin} --version timed out")),
+        Err(e) => Err(e),
     }
 }
 
-fn run_corpus(args: &Args) {
+fn run_corpus(mut args: Args) {
+    let run_started = Instant::now();
+    if args.blaze.contains('/') {
+        args.blaze = std::path::absolute(&args.blaze)
+            .unwrap_or_else(|e| fail(SCRIPT, &format!("resolve {}: {e}", args.blaze)))
+            .into_os_string()
+            .into_string()
+            .unwrap_or_else(|_| fail(SCRIPT, "resolved Blaze executable path is not UTF-8"));
+    }
+    let args = &args;
+    let blaze_version = query_blaze_version(&args.blaze).unwrap_or_else(|e| fail(SCRIPT, &e));
     let root = match validate_tmpfs_root(&args.root) {
         Ok(p) => p,
         Err(e) => fail(SCRIPT, &e),
     };
-    if let Err(e) = check_linux_tmpfs_mount(&root) {
+    if let Err(e) = check_linux_tmpfs_mount(&root, args.shared_store) {
         fail(SCRIPT, &e);
     }
 
@@ -3042,6 +4358,7 @@ fn run_corpus(args: &Args) {
     let work_root = root.join("work");
     let logs_dir = root.join("logs");
     let sparse_index_dir = root.join("sparse-index");
+    let repos_dir = root.join("repos");
     for dir in [&root, &isolated_home, &cargo_home, &work_root, &logs_dir, &sparse_index_dir] {
         if let Err(e) = std::fs::create_dir_all(dir) {
             fail(SCRIPT, &format!("failed to create {}: {e}", dir.display()));
@@ -3049,32 +4366,53 @@ fn run_corpus(args: &Args) {
     }
     let sparse_index = SparseIndexCache::new(sparse_index_dir, args.offline);
 
-    if let Err(e) = seed_tmpfs_blaze_home(&args.blaze, &host, &isolated_home) {
+    let shared_blaze_home = args
+        .shared_store
+        .then(|| {
+            args.blaze_home
+                .clone()
+                .or_else(|| host.blaze_home.clone())
+                .unwrap_or_else(|| host.user_home.join(blaze_paths::ROOT))
+        })
+        .map(|path| {
+            std::path::absolute(&path).unwrap_or_else(|e| {
+                fail(SCRIPT, &format!("resolve BLAZE_HOME {}: {e}", path.display()))
+            })
+        });
+    if shared_blaze_home.is_none()
+        && let Err(e) = seed_tmpfs_blaze_home(&args.blaze, &host, &isolated_home)
+    {
         fail(SCRIPT, &e);
     }
+    let offline_cargo_home = host.user_home.join(".cargo");
+    let cargo_for_child =
+        if args.shared_store && args.offline { &offline_cargo_home } else { &cargo_home };
+    let child_env = host.child_env_for_store(
+        shared_blaze_home.as_deref(),
+        &isolated_home,
+        cargo_for_child,
+        args.fuel_limit,
+    );
+    let baseline = args.baseline.as_deref().map(|path| {
+        let text = std::fs::read_to_string(path)
+            .unwrap_or_else(|e| fail(SCRIPT, &format!("read baseline {}: {e}", path.display())));
+        parse_json_report_results(&text)
+            .unwrap_or_else(|e| fail(SCRIPT, &format!("parse baseline {}: {e}", path.display())))
+    });
 
-    let specs = match args.source {
-        Source::Harness => load_harness_crates(&args.harness_path, args.effective_limit()),
-        Source::Top => load_top_crates(
-            args.effective_limit().unwrap_or(DEFAULT_TOP_LIMIT),
-            args.list.as_deref(),
-        ),
-        Source::LocalCache => load_local_cache_crates(&args.local_cache, args.effective_limit()),
-        Source::List => match &args.list {
-            Some(path) => load_list_file(path, args.effective_limit()),
-            None => Err("list path is required when source is list".to_owned()),
-        },
-    };
+    let specs = load_suite_specs(args, &root, &child_env);
     let specs = match specs {
         Ok(s) if !s.is_empty() => s,
-        Ok(_) => fail(SCRIPT, "crate list is empty"),
+        Ok(_) => fail(SCRIPT, "corpus selection is empty"),
         Err(e) => fail(SCRIPT, &e),
     };
 
     let checkpoint_path = args.checkpoint_path(&root);
-    let existing = match load_checkpoint(&checkpoint_path) {
-        Ok(m) => m,
-        Err(e) => fail(SCRIPT, &e),
+    let checkpoint_enabled = args.only.is_empty() || args.checkpoint.is_some();
+    let existing = if checkpoint_enabled {
+        load_checkpoint(&checkpoint_path).unwrap_or_else(|e| fail(SCRIPT, &e))
+    } else {
+        BTreeMap::new()
     };
 
     let mut pending = Vec::new();
@@ -3088,8 +4426,23 @@ fn run_corpus(args: &Args) {
         }
     }
 
-    let blaze_version = query_blaze_version(&args.blaze);
-    let child_env = host.child_env(&isolated_home, &cargo_home);
+    if args.suite.is_some() {
+        let prior: BTreeMap<_, _> = baseline
+            .iter()
+            .flatten()
+            .map(|r| ((r.name.as_str(), r.version.as_str()), r.wall_ms.max(1)))
+            .collect();
+        schedule_lpt(
+            &mut pending,
+            |spec| {
+                prior
+                    .get(&(spec.name.as_str(), spec.version.as_str()))
+                    .copied()
+                    .unwrap_or(spec.estimated_weight)
+            },
+            |spec| (&spec.name, &spec.version),
+        );
+    }
 
     write_stderr(&format!(
         "{SCRIPT}: {blaze_version} · source={} kind={} mode={} · {} total ({} resumed, {} pending) · jobs={}×workers={} · root={}\n",
@@ -3104,18 +4457,14 @@ fn run_corpus(args: &Args) {
         root.display()
     ));
 
-    let run_started = Instant::now();
-
     // Warm stdlib/toolchain records AND native build-script sysroot once sequentially before
     // fanning out N workers by checking a tiny 3-line probe crate with a 1-line `build.rs`.
     // This populates both `core`/`alloc`/`std` Names+Heads and `native-sysroot-v1` once so
     // concurrent crates (including those with `build.rs` like syn/getrandom/libc/serde) never
     // race cold-compiling stdlib or native sysroots under per-crate timeouts.
     if args.warm_toolchain && !pending.is_empty() {
-        let warm_workers = args
-            .jobs
-            .saturating_mul(args.blaze_workers)
-            .clamp(8, host_cores().min(32));
+        let warm_workers =
+            args.jobs.saturating_mul(args.blaze_workers).clamp(1, host_cores().min(32));
         let warm_log = logs_dir.join("warm-toolchain");
         let warm_dir = work_root.join("_warmup");
         let warm_src = warm_dir.join("src");
@@ -3128,14 +4477,17 @@ fn run_corpus(args: &Args) {
             && std::fs::write(warm_dir.join("build.rs"), "fn main() {}\n").is_ok()
             && std::fs::write(warm_src.join("lib.rs"), "pub fn _warm() -> usize { 0 }\n").is_ok();
         if setup_ok {
-            let warm_argv = vec![
+            let mut warm_argv = vec![
                 args.blaze.clone(),
                 "check".to_owned(),
                 "--workers".to_owned(),
                 warm_workers.to_string(),
             ];
+            if args.offline {
+                warm_argv.push("--offline".to_owned());
+            }
             write_stderr(&format!(
-                "{SCRIPT}: warming stdlib + build-script sysroot once in tmpfs (--workers {warm_workers})...\n"
+                "{SCRIPT}: warming stdlib + build-script sysroot (--workers {warm_workers})...\n"
             ));
             match child::run_logged(&warm_argv, &warm_dir, &child_env, &warm_log, WARM_TIMEOUT) {
                 Ok(Ended::Exited(m)) if m.status == 0 => {
@@ -3146,16 +4498,15 @@ fn run_corpus(args: &Args) {
                     ));
                 }
                 Ok(other) => {
-                    let err_tail = read_text_lossy(&warm_log.with_extension("err")).unwrap_or_default();
+                    let err_tail =
+                        read_text_lossy(&warm_log.with_extension("err")).unwrap_or_default();
                     write_stderr(&format!(
                         "{SCRIPT}: warning: warmup ended with {other:?} ({})\n",
                         extract_first_error(&err_tail)
                     ));
                 }
                 Err(e) => {
-                    write_stderr(&format!(
-                        "{SCRIPT}: warning: warmup failed to run: {e}\n"
-                    ));
+                    write_stderr(&format!("{SCRIPT}: warning: warmup failed to run: {e}\n"));
                 }
             }
         }
@@ -3180,6 +4531,7 @@ fn run_corpus(args: &Args) {
         checkpoint_path: checkpoint_path.clone(),
         root: root.clone(),
         max_tmpfs_bytes: args.max_tmpfs_gib.saturating_mul(GIB_BYTES),
+        shared_store: args.shared_store,
         peak_tmpfs_bytes: initial_bytes,
         gc_runs: 0,
         completed_since_check: 0,
@@ -3192,16 +4544,15 @@ fn run_corpus(args: &Args) {
     let next_idx = AtomicUsize::new(0);
     let results_buf: Mutex<Vec<CrateResult>> = Mutex::new(Vec::with_capacity(pending.len()));
     let progress_buf: Mutex<Vec<String>> = Mutex::new(Vec::new());
-    let active_workers = AtomicUsize::new(0);
-
     let worker_count = args.jobs.clamp(1, pending.len().max(1));
     if !pending.is_empty() {
         std::thread::scope(|scope| {
+            let mut workers = Vec::with_capacity(worker_count);
             for worker_id in 0..worker_count {
-                active_workers.fetch_add(1, Ordering::Relaxed);
                 let pending_ref = &pending;
                 let work_root_ref = &work_root;
                 let logs_dir_ref = &logs_dir;
+                let repos_dir_ref = &repos_dir;
                 let child_env_ref = &child_env;
                 let sparse_index_ref = &sparse_index;
                 let state_ref = &state;
@@ -3210,7 +4561,6 @@ fn run_corpus(args: &Args) {
                 let next_idx_ref = &next_idx;
                 let results_buf_ref = &results_buf;
                 let progress_buf_ref = &progress_buf;
-                let active_workers_ref = &active_workers;
 
                 let spawn_res = std::thread::Builder::new()
                     .name(format!("corpus-w{worker_id}"))
@@ -3230,8 +4580,10 @@ fn run_corpus(args: &Args) {
                                 logs_dir_ref,
                                 child_env_ref,
                                 sparse_index_ref,
+                                idx,
+                                repos_dir_ref,
                             );
-                            {
+                            if checkpoint_enabled {
                                 let guard = state_ref
                                     .lock()
                                     .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -3257,11 +4609,7 @@ fn run_corpus(args: &Args) {
                                 res.version,
                                 res.status.as_str(),
                                 res.wall_ms,
-                                if res.status == Status::Ok {
-                                    ""
-                                } else {
-                                    res.signature.as_str()
-                                }
+                                if res.status == Status::Ok { "" } else { res.signature.as_str() }
                             );
                             {
                                 let mut pbuf = progress_buf_ref
@@ -3276,26 +4624,23 @@ fn run_corpus(args: &Args) {
                                 rbuf.push(res);
                             }
                         }
-                        active_workers_ref.fetch_sub(1, Ordering::Release);
                     });
-                if let Err(e) = spawn_res {
-                    active_workers.fetch_sub(1, Ordering::Release);
-                    fail(SCRIPT, &format!("failed to spawn worker {worker_id}: {e}"));
-                }
+                workers.push(spawn_res.unwrap_or_else(|e| {
+                    fail(SCRIPT, &format!("failed to spawn worker {worker_id}: {e}"))
+                }));
             }
 
             // Main thread drains progress lines to stderr so only the main thread locks stderr.
             loop {
                 let drained = {
-                    let mut pbuf = progress_buf
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    let mut pbuf =
+                        progress_buf.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
                     std::mem::take(&mut *pbuf)
                 };
                 for line in drained {
                     write_stderr(&line);
                 }
-                if active_workers.load(Ordering::Acquire) == 0 {
+                if workers.iter().all(std::thread::ScopedJoinHandle::is_finished) {
                     break;
                 }
                 #[expect(
@@ -3305,9 +4650,8 @@ fn run_corpus(args: &Args) {
                 std::thread::sleep(Duration::from_millis(100));
             }
             let remaining = {
-                let mut pbuf = progress_buf
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let mut pbuf =
+                    progress_buf.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
                 std::mem::take(&mut *pbuf)
             };
             for line in remaining {
@@ -3316,17 +4660,13 @@ fn run_corpus(args: &Args) {
         });
     }
 
-    let fresh_results = results_buf
-        .into_inner()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let fresh_results = results_buf.into_inner().unwrap_or_else(std::sync::PoisonError::into_inner);
 
     // Final exact tmpfs peak measurement.
     check_tmpfs_budget(&state, &halted, &args.blaze, &child_env, &logs_dir, true);
 
     let (peak_tmpfs_bytes, gc_runs, halted_reason) = {
-        let guard = state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let guard = state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         (guard.peak_tmpfs_bytes, guard.gc_runs, guard.halted_reason.clone())
     };
 
@@ -3344,7 +4684,7 @@ fn run_corpus(args: &Args) {
     let meta = ReportMeta {
         blaze_version,
         source: args.source,
-        kind: args.kind,
+        kind: if args.suite == Some(Suite::RustcSuites) { Kind::Check } else { args.kind },
         mode: args.mode,
         jobs: args.jobs,
         blaze_workers: args.blaze_workers,
@@ -3357,19 +4697,101 @@ fn run_corpus(args: &Args) {
         halted_reason,
     };
 
-    let report_md = render_pareto_report(&ordered, &meta);
+    let diff = baseline.as_deref().map(|previous| diff_reports(previous, &ordered));
+    let report_md = render_pareto_report(&ordered, &meta, args, diff.as_ref());
     if let Some(report_path) = &args.report {
-        if let Some(parent) = report_path.parent()
-            && !parent.as_os_str().is_empty()
-            && let Err(e) = std::fs::create_dir_all(parent)
-        {
-            fail(SCRIPT, &format!("failed to create report dir {}: {e}", parent.display()));
-        }
-        if let Err(e) = std::fs::write(report_path, &report_md) {
-            fail(SCRIPT, &format!("failed to write report {}: {e}", report_path.display()));
-        }
+        write_report(report_path, &report_md);
+    }
+    if let Some(report_path) = &args.json_report {
+        write_report(report_path, &render_json_report(&ordered, &meta, args, diff.as_ref()));
     }
     write_stdout(&report_md);
+    if let Some(reason) = meta.halted_reason {
+        fail(SCRIPT, &reason);
+    }
+}
+
+fn write_report(path: &Path, text: &str) {
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+        && let Err(e) = std::fs::create_dir_all(parent)
+    {
+        fail(SCRIPT, &format!("create report directory {}: {e}", parent.display()));
+    }
+    if let Err(e) = std::fs::write(path, text) {
+        fail(SCRIPT, &format!("write report {}: {e}", path.display()));
+    }
+}
+
+fn load_suite_specs(
+    args: &Args,
+    root: &Path,
+    env: &[(&str, OsString)],
+) -> Result<Vec<CrateSpec>, String> {
+    match args.suite {
+        Some(Suite::Flagship) => {
+            return Ok(load_flagship_manifest(&args.flagship_manifest)?
+                .into_iter()
+                .filter(|repo| args.selects(&repo.name, &repo.tag))
+                .take(args.limit.unwrap_or(usize::MAX))
+                .map(|repo| CrateSpec {
+                    name: repo.name.clone(),
+                    version: repo.tag.clone(),
+                    estimated_weight: repo.weight,
+                    project: Some(Project::Flagship(repo)),
+                    tarball: None,
+                })
+                .collect());
+        }
+        Some(Suite::RustcSuites) => return load_rustc_suites(args, root, env),
+        Some(Suite::Crater) | None => {}
+    }
+
+    let limit = args.effective_limit();
+    let discovery_limit = if args.only.is_empty() { limit } else { None };
+    if args.source == Source::Top && !args.only.is_empty() {
+        let exact: Option<Vec<_>> = args
+            .only
+            .iter()
+            .map(|selector| {
+                let (name, version) = selector.rsplit_once('@')?;
+                if !valid_crate_name(name)
+                    || !valid_registry_token(version)
+                    || SemVer::parse(version).is_none()
+                {
+                    return None;
+                }
+                let path = args.local_cache.join(format!("{name}-{version}.crate"));
+                let tarball = path.is_file().then_some(path);
+                Some(CrateSpec::registry(name.to_owned(), version.to_owned(), tarball))
+            })
+            .collect();
+        if let Some(mut specs) = exact {
+            let mut seen = BTreeSet::new();
+            specs.retain(|spec| seen.insert((spec.name.clone(), spec.version.clone())));
+            specs.truncate(limit.unwrap_or(usize::MAX));
+            return Ok(specs);
+        }
+    }
+    let mut specs = match args.source {
+        Source::Harness => load_harness_crates(&args.harness_path, discovery_limit),
+        Source::Top if args.offline => {
+            let cache = args
+                .list
+                .as_deref()
+                .ok_or("offline top corpus needs a cached list or exact --only selectors")?;
+            load_list_file(cache, discovery_limit)
+        }
+        Source::Top => load_top_crates(limit.unwrap_or(DEFAULT_TOP_LIMIT), args.list.as_deref()),
+        Source::LocalCache => load_local_cache_crates(&args.local_cache, discovery_limit, args),
+        Source::List => {
+            let path = args.list.as_deref().ok_or("list path is required when source is list")?;
+            load_list_file(path, discovery_limit)
+        }
+    }?;
+    specs.retain(|spec| args.selects(&spec.name, &spec.version));
+    specs.truncate(limit.unwrap_or(usize::MAX));
+    Ok(specs)
 }
 
 fn run_selftest_cases() {
@@ -3389,18 +4811,12 @@ fn run_selftest_cases() {
             validate_tmpfs_root(Path::new("/dev/shm/blaze-corpus-test")).is_ok(),
             "accepts /dev/shm/blaze-corpus-test",
         );
-        check(
-            validate_tmpfs_root(Path::new("/tmp")).is_err(),
-            "refuses bare /tmp",
-        );
+        check(validate_tmpfs_root(Path::new("/tmp")).is_err(), "refuses bare /tmp");
         check(
             validate_tmpfs_root(Path::new("/home/ix/blaze-corpus")).is_err(),
             "refuses /home/ix path",
         );
-        check(
-            validate_tmpfs_root(Path::new("relative/corpus")).is_err(),
-            "refuses relative path",
-        );
+        check(validate_tmpfs_root(Path::new("relative/corpus")).is_err(), "refuses relative path");
         check(
             validate_tmpfs_root(Path::new("/tmp/blaze-corpus/../../home/ix")).is_err(),
             "refuses parent traversal escaping /tmp",
@@ -3417,6 +4833,7 @@ fn run_selftest_cases() {
         status: Status::Ok,
         exit_code: 0,
         wall_ms: 412,
+        warm_ms: None,
         rss_bytes: 24_000_000,
         first_error: String::new(),
         signature: "ok".to_owned(),
@@ -3427,6 +4844,7 @@ fn run_selftest_cases() {
         status: Status::CompileErr,
         exit_code: 1,
         wall_ms: 1500,
+        warm_ms: Some(200),
         rss_bytes: 80_000_000,
         first_error: "error[E0433]: failed to resolve: use of undeclared crate `mio`".to_owned(),
         signature: "error[E0433]: failed to resolve: use of undeclared crate `<id>`".to_owned(),
@@ -3479,6 +4897,7 @@ fn run_selftest_cases() {
             status: Status::CompileErr,
             exit_code: 1,
             wall_ms: 100,
+            warm_ms: None,
             rss_bytes: 0,
             first_error: first_a,
             signature: sig_a.clone(),
@@ -3489,6 +4908,7 @@ fn run_selftest_cases() {
             status: Status::CompileErr,
             exit_code: 1,
             wall_ms: 200,
+            warm_ms: None,
             rss_bytes: 0,
             first_error: first_b,
             signature: sig_b,
@@ -3499,14 +4919,18 @@ fn run_selftest_cases() {
             status: Status::Timeout,
             exit_code: -124,
             wall_ms: 60_000,
+            warm_ms: None,
             rss_bytes: 0,
             first_error: "timed out after 60s".to_owned(),
             signature: "timeout: exceeded 60s".to_owned(),
         },
     ];
-    let clusters = build_pareto_clusters(&cluster_rows);
+    let clusters = build_pareto_clusters(&cluster_rows, &Args::default());
     check(
-        clusters.len() == 2 && clusters[0].count == 2 && clusters[0].signature == sig_a && clusters[1].count == 1,
+        clusters.len() == 2
+            && clusters[0].impacted_crates == 2
+            && clusters[0].signature == sig_a
+            && clusters[1].impacted_crates == 1,
         "Pareto cluster leaderboard ranks largest failure cluster first",
     );
 
@@ -3552,17 +4976,296 @@ fn run_selftest_cases() {
         .unwrap_or_else(|e| fail(SCRIPT, &format!("selftest json parse failed: {e}")));
     let json_args = input::of::<Args>(&json_val, "");
     check(
-        json_args.as_ref().is_ok_and(|a| a.source == Source::Top && a.limit == Some(50) && a.max_tmpfs_gib == 16),
+        json_args
+            .as_ref()
+            .is_ok_and(|a| a.source == Source::Top && a.limit == Some(50) && a.max_tmpfs_gib == 16),
         "strict JSON Input parses into canonical Args",
     );
     let bad_json = json::parse(r#"{"unknown_field": 1}"#)
         .unwrap_or_else(|e| fail(SCRIPT, &format!("selftest bad json parse failed: {e}")));
+    check(input::of::<Args>(&bad_json, "").is_err(), "strict JSON Input refuses unknown fields");
+
+    run_report_selftest_cases();
+    run_suite_selftest_cases();
+    rustc_suites_selftest();
+    drop(tmp);
+}
+
+fn run_suite_selftest_cases() {
+    let check = |holds: bool, what: &str| expect(SCRIPT, holds, what);
+    let mut schedule = ["serde", "tokio", "bevy", "reth", "regex"];
+    schedule_lpt(&mut schedule, |name| estimate_crate_weight(name), |name| (*name, ""));
     check(
-        input::of::<Args>(&bad_json, "").is_err(),
-        "strict JSON Input refuses unknown fields",
+        schedule == ["reth", "bevy", "tokio", "regex", "serde"],
+        "LPT prioritizes heavy work and breaks ties by name",
     );
 
-    drop(tmp);
+    let names =
+        ["reth", "bevy", "helix", "freya", "tokio", "clap", "ripgrep", "just", "syn", "serde"];
+    let mut manifest = String::from("# fixture\n\n");
+    for (index, name) in names.iter().enumerate() {
+        let extra = if *name == "tokio" { "--allow-unsafe | BUILD=1,MODE=fast" } else { "- | -" };
+        push_line(
+            &mut manifest,
+            format_args!("{name} | example/{name} | v1 | {index:040x} | {} | {extra}", index + 1),
+        );
+    }
+    check(
+        parse_flagship_manifest(&manifest).is_ok_and(|repos| {
+            repos.iter().map(|repo| repo.name.as_str()).eq(names)
+                && repos[4].weight == 5
+                && repos[4].check_args == ["--allow-unsafe"]
+                && repos[4].env.len() == 2
+        }),
+        "flagship parses ten records, argument words and environment pairs",
+    );
+    check(
+        parse_flagship_manifest("a | e/a | v1 | abcd | 1 | - | -").is_err(),
+        "flagship rejects abbreviated pins",
+    );
+    let on_disk = Path::new(DEFAULT_FLAGSHIP_MANIFEST);
+    if on_disk.is_file() {
+        check(
+            load_flagship_manifest(on_disk).is_ok_and(|repos| {
+                repos.iter().map(|repo| repo.name.as_str()).eq(names)
+                    && repos[4].check_args.is_empty()
+            }),
+            "checked-in flagship pins match the expected repositories and Tokio uses default flags",
+        );
+    }
+
+    let payload = json::parse(
+        r#"{
+        "suite":"crater","shared_store":false,"fuel_limit":17,"json_report":"current.json",
+        "baseline":"old.json","only":["serde@1.2.3"],"flagship_manifest":"pins.txt",
+        "blaze_home":"host-store","rustc_repos_dir":"checkouts"
+    }"#,
+    )
+    .unwrap_or_else(|e| fail(SCRIPT, &format!("parse suite fixture: {e}")));
+    check(
+        input::of::<Args>(&payload, "").is_ok_and(|args| {
+            args.suite == Some(Suite::Crater)
+                && args.source == Source::Top
+                && !args.shared_store
+                && args.fuel_limit == 17
+                && args.json_report.as_deref() == Some(Path::new("current.json"))
+                && args.baseline.as_deref() == Some(Path::new("old.json"))
+                && args.selects("serde", "1.2.3")
+                && !args.selects("serde", "1.2.4")
+                && args.flagship_manifest == Path::new("pins.txt")
+                && args.blaze_home.as_deref() == Some(Path::new("host-store"))
+                && args.rustc_repos_dir.as_deref() == Some(Path::new("checkouts"))
+        }),
+        "strict JSON accepts every new typed field",
+    );
+    for invalid in [
+        r#"{"suite":"other"}"#,
+        r#"{"fuel_limit":0}"#,
+        r#"{"only":"serde"}"#,
+        r#"{"shared_store":"yes"}"#,
+    ] {
+        let value = json::parse(invalid)
+            .unwrap_or_else(|e| fail(SCRIPT, &format!("parse invalid suite fixture: {e}")));
+        check(
+            input::of::<Args>(&value, "").is_err(),
+            "strict JSON rejects invalid suite configuration",
+        );
+    }
+
+    let cli = ["--suite", "flagship", "--only", "syn", "--fuel", "10"];
+    check(
+        parse_cli_flags(&cli.map(str::to_owned)).is_ok_and(|args| {
+            args.shared_store
+                && args.jobs == host_cores().clamp(1, 10)
+                && args.fuel_limit == 10
+                && args.selects("syn", "v1")
+        }),
+        "suite CLI selects shared store and bounded host parallelism by default",
+    );
+    let host = HostEnv {
+        user_home: PathBuf::from("/home/corpus"),
+        blaze_home: None,
+        path: OsString::from("/bin"),
+        sdkroot: None,
+    };
+    let env = host.child_env_for_store(
+        Some(Path::new("/home/shared-store")),
+        Path::new("scratch/home"),
+        Path::new("scratch/cargo-home"),
+        10,
+    );
+    check(
+        env.iter().any(|(key, value)| {
+            *key == blaze_paths::env_vars::BLAZE_HOME && value == "/home/shared-store"
+        }) && env.iter().any(|(key, value)| *key == "HOME" && value == "/home/corpus"),
+        "shared runs pass through the host home and selected Blaze store",
+    );
+}
+
+fn run_report_selftest_cases() {
+    let check = |holds: bool, what: &str| expect(SCRIPT, holds, what);
+    for (a, b) in [
+        (
+            "error: crate `serde` has no names record this command (its `CrateScope` task failed: /tmp/run-a/anything)",
+            "note: check scope holds `tokio`, which has no names record this command (its `CrateScope` task failed: /Users/run-b/anything)",
+        ),
+        (
+            "error: crate `serde` has no names record this command (it has no `Names` task: engine_names.rs `plan`)",
+            "note: check scope holds `tokio`, which has no names record this command (it has no `Names` task: engine_names.rs `plan`)",
+        ),
+        (
+            "error: the names record of crate `serde` could not be read: bad key aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa at /Users/a/src/lib.rs:18:6",
+            "the names record of crate `tokio` could not be read: bad key bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb at /tmp/b/src/lib.rs:1234:56",
+        ),
+        (
+            "error: its check scope could not be made: bad `serde` key aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa at src/serde.rs:89:1",
+            "its check scope could not be made: bad `tokio` key bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb at src/tokio.rs:10:2",
+        ),
+    ] {
+        let a = normalize_signature(Status::CompileErr, 1, &extract_first_error(a), 60);
+        let b = normalize_signature(Status::CompileErr, 1, &extract_first_error(b), 60);
+        check(
+            a == b && a.starts_with("ScopeRefusal:"),
+            &format!("ScopeRefusals cluster: {a} vs {b}"),
+        );
+    }
+    let diagnostic = "error: rejected serde@1.0.219 ItemKey(42) DefId(99) PTy(5) PExpr(99) 0x7fffe7 C:\\Users\\a\\data";
+    check(
+        normalize_error_text(diagnostic)
+            == "error: rejected <crate>@<version> ItemKey(<n>) DefId(<n>) PTy(<n>) PExpr(<n>) 0x<hex> <path>",
+        "normalization removes crate versions, node indexes, pointers and drive paths",
+    );
+    let ice_a = "thread 'worker' panicked at /private/a/crates/blaze-cli/src/engine.rs:42:1";
+    let ice_b = "thread 'worker' panicked at /Volumes/b/crates/blaze-cli/src/check.rs:42:1";
+    check(
+        normalize_error_text(ice_a) != normalize_error_text(ice_b),
+        "different Blaze compiler files retain distinct ICE signatures",
+    );
+    #[expect(blaze::tmp_path, reason = "normalization fixture includes an absolute scratch path")]
+    let noisy = format!(
+        "error: /dev/shm/work /tmp/work /home/worker /Users/worker /Volumes/data src/main.rs:12:3 {} {} {}",
+        "a".repeat(32),
+        "b".repeat(40),
+        "c".repeat(64),
+    );
+    check(
+        normalize_error_text(&noisy)
+            == "error: <path> <path> <path> <path> <path> <src>.rs:<line> <hash> <hash> <hash>",
+        "normalization removes scratch and host paths, source positions and supported hashes",
+    );
+    let fuel = "error: fuel exhausted after 1_000_000 operations (BLAZE_FUEL_LIMIT)";
+    let ended = Ended::Exited(child::Measured { wall_ns: 10, rss_bytes: 0, cpu_ns: 0, status: 1 });
+    let (status, exit_code) = classify_status(ended, fuel, &extract_first_error(fuel));
+    check(
+        status == Status::Timeout
+            && normalize_signature(status, exit_code, fuel, 60) == "timeout: fuel exhausted",
+        "fuel exhaustion becomes a bounded failure with a stable signature",
+    );
+
+    let row = |name: &str, wall_ms, status: Status, signature: &str| CrateResult {
+        name: name.to_owned(),
+        version: "1.0.0".to_owned(),
+        status,
+        exit_code: i32::from(status.is_failure()),
+        wall_ms,
+        warm_ms: None,
+        rss_bytes: 0,
+        first_error: if status.is_failure() { signature.to_owned() } else { String::new() },
+        signature: signature.to_owned(),
+    };
+    let args = Args {
+        source: Source::Top,
+        suite: Some(Suite::Crater),
+        shared_store: true,
+        ..Args::default()
+    };
+    let examples = [
+        row("slow", 100, Status::CompileErr, "same error"),
+        row("aa", 20, Status::CompileErr, "same error"),
+        row("c", 25, Status::CompileErr, "same error"),
+        row("b", 20, Status::CompileErr, "same error"),
+        row("other", 5, Status::CompileErr, "other error"),
+    ];
+    let clusters = build_pareto_clusters(&examples, &args);
+    check(
+        clusters.len() == 2
+            && clusters[0].rank == 1
+            && clusters[0].impacted_crates == 4
+            && clusters[0].examples == ["b@1.0.0", "aa@1.0.0", "c@1.0.0"]
+            && clusters[0].repro_cmd.contains("--suite crater --only b@1.0.0"),
+        "blast-radius ranking chooses the three smallest repros and pins the quickest example",
+    );
+
+    let serde_ok = row("serde", 20, Status::Ok, "ok");
+    let log_err = row("log", 20, Status::CompileErr, "old error");
+    let mut bench = row("bench", 40, Status::Ok, "ok");
+    bench.warm_ms = Some(8);
+    let skipped = row("target", 10, Status::SkippedPlatform, "skipped");
+    let baseline = [serde_ok, log_err, bench.clone(), skipped.clone()];
+    let current = [
+        row("serde", 20, Status::CompileErr, "new error"),
+        row("log", 20, Status::Ok, "ok"),
+        bench,
+        skipped,
+        row("other", 30, Status::CompileErr, "new error"),
+    ];
+    let diff = diff_reports(&baseline, &current);
+    check(
+        diff.regressions.as_slice() == &current[..1]
+            && diff.fixes.as_slice() == &current[1..2]
+            && diff.new_clusters.len() == 1
+            && diff.new_clusters[0].signature == "new error"
+            && diff.new_clusters[0].impacted_crates == 2
+            && diff.resolved_clusters.len() == 1
+            && diff.resolved_clusters[0].signature == "old error"
+            && diff.baseline_pass_rate_tenths == 667
+            && diff.current_pass_rate_tenths == 500
+            && diff.pass_rate_delta_tenths == -167,
+        "planted regression and fix affect exactly their items, clusters, and runnable pass rates",
+    );
+    let meta = ReportMeta {
+        blaze_version: "blaze selftest".to_owned(),
+        source: Source::Top,
+        kind: Kind::Check,
+        mode: Mode::Auto,
+        jobs: 1,
+        blaze_workers: 1,
+        timeout_secs: 60,
+        total_target: current.len(),
+        resumed_count: 0,
+        total_wall_ms: 100,
+        peak_tmpfs_bytes: 0,
+        gc_runs: 0,
+        halted_reason: None,
+    };
+    let markdown = render_pareto_report(&current, &meta, &args, Some(&diff));
+    check(
+        markdown.contains("**Cluster #1 [2 crates]** (`compile_err`): `new error`")
+            && markdown.contains("**Pass Rate:** 50.0% (2 / 4)")
+            && markdown.contains("| bench | 40 | 8 |"),
+        "Markdown renders blast radius, runnable pass rate, and both benchmark timings",
+    );
+    let rendered = render_json_report(&current, &meta, &args, Some(&diff));
+    let report = json::parse(&rendered)
+        .unwrap_or_else(|e| fail(SCRIPT, &format!("report JSON did not parse: {e}")));
+    let Value::Map(report) = report else {
+        fail(SCRIPT, "report JSON was not an object");
+    };
+    check(
+        report
+            .get("counts")
+            .and_then(Value::as_map)
+            .and_then(|counts| counts.get("ok"))
+            .and_then(Value::as_u64)
+            == Some(2)
+            && report
+                .get("clusters")
+                .and_then(Value::as_list)
+                .is_some_and(|clusters| clusters.len() == 1)
+            && report.get("diff") == Some(&report_diff_json(&diff))
+            && parse_json_report_results(&rendered).is_ok_and(|rows| rows.as_slice() == current),
+        "JSON report round-trips counts, clusters, baseline diff, and exact rows with warm timings",
+    );
 }
 
 fn selftest() {
@@ -3580,10 +5283,10 @@ fn main() {
         }
         [one] if !one.starts_with('-') => {
             let parsed = input::parse::<Args>(one, SCRIPT);
-            run_corpus(&parsed);
+            run_corpus(parsed);
         }
         [first, ..] if first.starts_with('-') => match parse_cli_flags(&args) {
-            Ok(parsed) => run_corpus(&parsed),
+            Ok(parsed) => run_corpus(parsed),
             Err(msg) => fail(SCRIPT, &msg),
         },
         _ => {
@@ -3609,10 +5312,7 @@ mod tests {
         assert!(validate_tmpfs_root(Path::new("work")).is_err());
         assert!(validate_tmpfs_root(Path::new("/tmp/../home/ix/work")).is_err());
         assert!(validate_tmpfs_root(Path::new("/tmp")).is_err());
-        #[expect(
-            blaze::tmp_path,
-            reason = "unit test verifies valid /tmp subdirectory acceptance"
-        )]
+        #[expect(blaze::tmp_path, reason = "unit test verifies valid /tmp subdirectory acceptance")]
         let ok = validate_tmpfs_root(Path::new("/tmp/blaze-corpus-unit"));
         assert!(ok.is_ok());
     }
@@ -3627,6 +5327,7 @@ mod tests {
             status: Status::Ok,
             exit_code: 0,
             wall_ms: 120,
+            warm_ms: None,
             rss_bytes: 10_000_000,
             first_error: String::new(),
             signature: "ok".to_owned(),
@@ -3637,6 +5338,7 @@ mod tests {
             status: Status::Timeout,
             exit_code: -124,
             wall_ms: 60_000,
+            warm_ms: None,
             rss_bytes: 0,
             first_error: "timed out after 60s".to_owned(),
             signature: "timeout: exceeded 60s".to_owned(),
@@ -3673,6 +5375,7 @@ mod tests {
                 status: Status::Ok,
                 exit_code: 0,
                 wall_ms: 300,
+                warm_ms: None,
                 rss_bytes: 20_000_000,
                 first_error: String::new(),
                 signature: "ok".to_owned(),
@@ -3683,6 +5386,7 @@ mod tests {
                 status: Status::CompileErr,
                 exit_code: 1,
                 wall_ms: 500,
+                warm_ms: None,
                 rss_bytes: 25_000_000,
                 first_error: "error: unsupported macro".to_owned(),
                 signature: "error: unsupported macro".to_owned(),
@@ -3703,7 +5407,7 @@ mod tests {
             gc_runs: 0,
             halted_reason: None,
         };
-        let md = render_pareto_report(&rows, &meta);
+        let md = render_pareto_report(&rows, &meta, &Args::default(), None);
         assert!(md.contains("50.00 MiB/crate"));
         assert!(md.contains("error: unsupported macro"));
         assert!(md.contains("itoa@1.0.18"));
@@ -3749,11 +5453,7 @@ mod tests {
         )
         .expect("write beta");
         let cache = SparseIndexCache::new(idx_dir, true);
-        let spec = CrateSpec {
-            name: "alpha".to_owned(),
-            version: "1.0.0".to_owned(),
-            tarball: None,
-        };
+        let spec = CrateSpec::registry("alpha".to_owned(), "1.0.0".to_owned(), None);
         let lock = resolve_cargo_lock(&spec, false, None, &cache).expect("resolve");
         assert!(lock.contains("name = \"alpha\""));
         assert!(lock.contains("name = \"beta\""));
