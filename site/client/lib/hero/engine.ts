@@ -18,6 +18,7 @@ import { type M4, type V3, cross, norm, ortho } from './math';
 import { STRIDE } from './mesh';
 import { COMPOSE, HDR, PRESENT, SCENE, SHADOW, TRAMPLE } from './shaders.wgsl';
 import { TRAMPLE_FLOATS, Trample } from './trample';
+import { TRAMPLE_SAME } from './trample.wgsl';
 import { BONES, PRINTS } from './world';
 import { cameraAxes } from './frames';
 import { BOLT_FAR, type Env, type Weather } from './sky';
@@ -294,7 +295,7 @@ export class Engine {
 		for (let i = 0; i < model.plantInst.length / 12; i++) if (model.plantInst[i * 12 + 7] < 0.5) trN = i + 1;
 		this.trN = trN;
 		this.capsBuf = d.createBuffer({ size: TRAMPLE_FLOATS * 4, usage: B.STORAGE | B.COPY_DST });
-		this.trBuf = d.createBuffer({ size: Math.max(1, trN) * 32, usage: B.STORAGE });
+		this.trBuf = d.createBuffer({ size: Math.max(1, trN) * 32, usage: B.STORAGE | B.COPY_SRC });
 		const airSamp = d.createSampler({ magFilter: 'linear', minFilter: 'linear', addressModeU: 'clamp-to-edge', addressModeV: 'clamp-to-edge' });
 		const g0 = (buffer: GPUBuffer, trample = true) =>
 			d.createBindGroup({
@@ -763,6 +764,7 @@ export class Engine {
 	}
 
 	private probes = new Map<string, GPUComputePipeline>();
+	private trSame?: GPUComputePipeline;
 	/**
 	 * Asks the shader itself where things are: runs `kernel`, a compute entry point `probe` written over the scene's
 	 * own functions (SCENE: COMMON, the wind, the cards' motion), once for each of `frames` with the uniform block
@@ -820,6 +822,22 @@ export class Engine {
 			inBuf = d.createBuffer({ size: Math.max(16, input.byteLength), usage: B.STORAGE | B.COPY_DST });
 			d.queue.writeBuffer(inBuf, 0, input.buffer, input.byteOffset, input.byteLength);
 		}
+		// The trample step twice a frame, the second on a twin of the plants' state (what they were, copied before the
+		// step), and the two answers compared: any plant they differ on fails the probe, naming the GPU and what each
+		// answer did. The step is a function of what it is given; Apple's GPUs once ran it wrong now and then for some
+		// lanes (site/README.md, "trample and Apple's GPUs"), a pop at random in one run in five.
+		const TS = Math.max(1, this.trN) * 32;
+		const was = d.createBuffer({ size: TS, usage: B.STORAGE | B.COPY_DST });
+		const twin = d.createBuffer({ size: TS, usage: B.STORAGE | B.COPY_DST });
+		const sameN = d.createBuffer({ size: 16, usage: B.STORAGE | B.COPY_SRC });
+		const REC = 8 * 7 * 16;
+		const sameRec = d.createBuffer({ size: REC, usage: B.STORAGE | B.COPY_SRC });
+		const sameRead = d.createBuffer({ size: 16 + REC, usage: B.MAP_READ | B.COPY_DST });
+		this.trSame ??= await d.createComputePipelineAsync({ layout: 'auto', compute: { module: d.createShaderModule({ label: 'trample same', code: TRAMPLE_SAME }), entryPoint: 'same' } });
+		const same = this.trSame;
+		const gTwin = d.createBindGroup({ layout: this.pipes.lT, entries: [{ binding: 0, resource: { buffer: this.piBuf } }, { binding: 1, resource: { buffer: twin } }] });
+		const gSame = d.createBindGroup({ layout: same.getBindGroupLayout(0), entries: [was, this.trBuf, twin, sameN, sameRec].map((buffer, binding) => ({ binding, resource: { buffer } })) });
+		const groupsT = Math.ceil(this.trN / 64);
 		let enc = d.createCommandEncoder();
 		for (let i = 0; i < n; i++) {
 			const fr = frames[i];
@@ -838,7 +856,24 @@ export class Engine {
 			// frames asked in a row step what the plants remember, as frames drawn do.)
 			d.queue.writeBuffer(capsStaging, i * CB, this.trample.frame(fr.f.bones, fr.f.time));
 			enc.copyBufferToBuffer(capsStaging, i * CB, this.capsBuf, 0, CB);
+			if (this.trN > 0) {
+				enc.copyBufferToBuffer(this.trBuf, 0, was, 0, TS);
+				enc.copyBufferToBuffer(this.trBuf, 0, twin, 0, TS);
+			}
 			this.trampleStep(enc);
+			if (this.trN > 0) {
+				const tp = enc.beginComputePass();
+				tp.setPipeline(this.pipes.trample);
+				tp.setBindGroup(0, this.g0T);
+				tp.setBindGroup(1, gTwin);
+				tp.dispatchWorkgroups(groupsT);
+				tp.end();
+				const sp = enc.beginComputePass();
+				sp.setPipeline(same);
+				sp.setBindGroup(0, gSame);
+				sp.dispatchWorkgroups(groupsT);
+				sp.end();
+			}
 			const pass = enc.beginComputePass();
 			pass.setPipeline(pipe);
 			pass.setBindGroup(0, this.g0);
@@ -848,12 +883,37 @@ export class Engine {
 			pass.end();
 		}
 		enc.copyBufferToBuffer(outBuf, 0, read, 0, per * 16 * n);
+		enc.copyBufferToBuffer(sameN, 0, sameRead, 0, 16);
+		enc.copyBufferToBuffer(sameRec, 0, sameRead, 16, REC);
 		d.queue.submit([enc.finish()]);
-		await read.mapAsync(GPUMapMode.READ);
+		await Promise.all([read.mapAsync(GPUMapMode.READ), sameRead.mapAsync(GPUMapMode.READ)]);
 		const got = new Float32Array(read.getMappedRange().slice(0));
 		read.unmap();
-		for (const b of [staging, nodeStaging, capsStaging, outBuf, read, inBuf]) b?.destroy();
+		const differ = new Uint32Array(sameRead.getMappedRange(0, 16).slice(0))[0]!;
+		const rec = new Float32Array(sameRead.getMappedRange(16, REC).slice(0));
+		sameRead.unmap();
+		for (const b of [staging, nodeStaging, capsStaging, outBuf, read, inBuf, was, twin, sameN, sameRec, sameRead]) b?.destroy();
+		if (differ) throw new Error(this.trampleDiffers(differ, rec, frames[0]!.f.time, frames[n - 1]!.f.time));
 		return got;
+	}
+
+	/** What the trample twin found (`probe`): the GPU, how many plants, and for the first few what each answer did. */
+	private trampleDiffers(differ: number, rec: Float32Array, t0: number, t1: number): string {
+		const info = (this.device as GPUDevice & { adapterInfo?: GPUAdapterInfo }).adapterInfo;
+		const gpu = info ? [info.vendor, info.architecture, info.device, info.description].filter(Boolean).join(' ') || 'unnamed' : 'unnamed';
+		const v = (o: number) => Array.from(rec.subarray(o, o + 4));
+		// (th is the bend, dn its way, mem.z the time it was last solved: changed this frame, a branch of the solve set it.)
+		const did = (was1: number[], s0: number[], s1: number[], w0: number[]) =>
+			s1[2] === was1[2] ? 'left to its spring (no solve: clear of every body)' : s0[0] === w0[0] && s0[1] === w0[1] ? `solved its own way (held, or pressed further), bend ${s0[2]!.toFixed(3)}` : `solved the body's way (moved), bend ${s0[2]!.toFixed(3)}`;
+		const rows = [];
+		for (let k = 0; k < Math.min(differ, 8); k++) {
+			const o = k * 28;
+			const ix = rec[o]!;
+			const [w0, w1, a0, a1, b0, b1] = [1, 2, 3, 4, 5, 6].map((j) => v(o + j * 4));
+			const kind = (this.model.plantInst[ix * 12 + 11] ?? 1) < 0.7 ? 'fern' : 'blade or stem';
+			rows.push(`  plant ${ix} (${kind}), bend before ${w0![2]!.toFixed(3)}: one run ${did(w1!, a0!, a1!, w0!)}; the other ${did(w1!, b0!, b1!, w0!)}`);
+		}
+		return `trample: the GPU (${gpu}) gave two answers to one step, same state and same bodies, ${differ} times (a plant in a frame) in frames t ${t0.toFixed(2)} to ${t1.toFixed(2)} (trampleStep in trample.wgsl.ts; site/README.md, "trample and Apple's GPUs"):\n${rows.join('\n')}`;
 	}
 
 	/** Draw the selection line off the thing (compose reads the selection two art pixels over): the plant of scripts/hero-select-check.ts, which must fail. */

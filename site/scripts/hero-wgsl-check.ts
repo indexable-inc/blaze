@@ -1,6 +1,7 @@
 // Compiles the five WGSL modules of the home page's picture (client/lib/hero/shaders.wgsl.ts: shadow, scene, compose,
 // present, trample) in headless Chrome and fails with each error's module, line, message, the line itself and where that line
 // is in the source file. A pipeline error from the page only says "invalid due to a previous error"; this says which.
+// Then it fails on any `break;` in a block that sets a variable (wgsl-break.ts: Apple's GPUs ran that shape wrong).
 //
 //   bun scripts/hero-wgsl-check.ts [--dump <dir>]      (also `bun run check:wgsl`, after the film's)
 //
@@ -8,6 +9,7 @@
 import { chromium } from 'playwright-core';
 import { mkdir } from 'node:fs/promises';
 import { join } from 'node:path';
+import { assignThenBreak } from './wgsl-break';
 
 const site = join(import.meta.dir, '..');
 const i = process.argv.indexOf('--dump');
@@ -85,5 +87,8 @@ for (const e of errors) {
 	console.error(`${e.module}:${e.line}:${e.col} ${e.message}`);
 	if (e.code) console.error(`    ${e.code.trim().slice(0, 200)}${home(e.code) ? `    (${home(e.code)})` : ''}`);
 }
-console.log(errors.length ? `hero-wgsl-check: ${errors.length} error(s)` : `hero-wgsl-check: 5 modules compiled (${Math.round(performance.now() - t0)} ms)`);
-process.exit(errors.length ? 1 : 0);
+const breaks = Object.entries(r.sources ?? {}).flatMap(([module, code]) => assignThenBreak(code).map((h) => ({ module, ...h })));
+for (const b of breaks) console.error(`${b.module}:${b.line} sets ${b.assign} in the block it breaks out of (scripts/wgsl-break.ts: a flag, not a break)\n    ${b.code.slice(0, 200)}${home(b.code) ? `    (${home(b.code)})` : ''}`);
+const bad = errors.length + breaks.length;
+console.log(bad ? `hero-wgsl-check: ${errors.length} error(s), ${breaks.length} set-then-break loop(s)` : `hero-wgsl-check: 5 modules compiled, no set-then-break loop (${Math.round(performance.now() - t0)} ms)`);
+process.exit(bad ? 1 : 0);
