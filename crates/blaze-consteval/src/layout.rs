@@ -129,6 +129,10 @@ impl<A: Allocator + Clone> Layout for Layouts<A> {
 
     fn tag_write(&mut self, ty: PTy, variant: u32, cx: &mut LayoutCx<'_, '_>) -> Result<Option<TagWrite>, Stop> {
         let id = self.of(ty, cx).map_err(|e| stop(&e))?;
+        if self.is_tbi_ptr_variant(id, variant) {
+            // Writing the top byte of a pointer would erase its relocation.
+            return Err(Refusal::Unsupported { what: "constructing a packed tagged-pointer enum payload in const evaluation" }.into());
+        }
         Ok(Layouts::tag_write(self, id, variant).map(|w| TagWrite { offset: w.offset, size: w.scalar.prim.size(), value: w.value }))
     }
 
@@ -145,11 +149,12 @@ impl<A: Allocator + Clone> Layout for Layouts<A> {
         let id = self.of(ty, cx).map_err(|e| stop(&e))?;
         Ok(match self.get(id).variants {
             Variants::Single { index } => Tag { at: None, decode: Decode::Single(index) },
-            Variants::Multiple { tag, tag_offset, encoding, .. } => {
+            Variants::Multiple { tag, tag_offset, encoding, count, .. } => {
                 let mask = blaze_build::layout::mask(tag.prim.bits());
                 let decode = match encoding {
                     TagEncoding::Direct => Decode::Direct { mask },
                     TagEncoding::Niche { untagged, first, last, start } => Decode::Niche { untagged, first, last, start, mask },
+                    TagEncoding::TbiTopByte => Decode::TbiTopByte { count },
                 };
                 Tag { at: Some((tag_offset, tag.prim.size())), decode }
             }
@@ -180,6 +185,10 @@ impl Tag {
                 let rel = bits.wrapping_sub(start) & mask;
                 Ok(if rel <= u128::from(last - first) { first + rel as u32 } else { untagged })
             }
+            Decode::TbiTopByte { count } => {
+                let v = ((bits as u64) >> blaze_build::layout::TBI_TAG_SHIFT) as u32;
+                (v < count).then_some(v).ok_or(Refusal::InvalidTag { bits })
+            }
         }
     }
 
@@ -205,6 +214,8 @@ enum Decode {
     /// Variants `first..=last` other than `untagged` are `start + (v - first)`; any other
     /// value is `untagged`.
     Niche { untagged: u32, first: u32, last: u32, start: u128, mask: u128 },
+    /// The top byte encodes the variant index independently of the payload address.
+    TbiTopByte { count: u32 },
 }
 
 /// The size in bytes of an integer type (`isize`/`usize`: `ptr_bytes`).

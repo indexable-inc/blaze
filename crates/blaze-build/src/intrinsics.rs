@@ -43,6 +43,7 @@ use blaze_lir::{AtomicRmw, Builder, Flags, IntCond, Op, Ordering, Sink, Ty, Valu
 use blaze_typeck::{AdtKind, ItemKey, PNode, PTy, PTys};
 
 use crate::layout::{LayoutCx, LayoutError, LayoutFacts, LayoutId, Layouts, Prim, Tail, TagEncoding, Variants};
+use crate::layout::{TBI_ADDR_MASK, TBI_TAG_SHIFT};
 
 /// The trap code of `abort_immediate`: `brk #0xfe00` on AArch64 (one home: blaze-code trap.rs).
 pub const ABORT_TRAP: u32 = blaze_code::trap::ABORT;
@@ -1726,6 +1727,32 @@ pub fn resize_in<LA: Allocator + Clone, S: Sink<LA>>(b: &mut Builder<LA, S>, v: 
     }
 }
 
+fn tbi_addr<LA: Allocator + Clone, S: Sink<LA>>(b: &mut Builder<LA, S>, bits: Value) -> Value {
+    let bits = if b.ty(bits) == Ty::PTR {
+        b.convert(Op::PtrAddr, Flags::NONE, Ty::I64, bits)
+    } else {
+        bits
+    };
+    let mask = b.iconst(Ty::I64, u128::from(TBI_ADDR_MASK));
+    b.binary(Op::And, Flags::NONE, bits, mask)
+}
+
+/// Recover a canonical pointer from an I64 or pointer-width tagged word.
+pub fn strip_tbi_ptr<LA: Allocator + Clone, S: Sink<LA>>(b: &mut Builder<LA, S>, bits: Value) -> Value {
+    let address = tbi_addr(b, bits);
+    b.convert(Op::FromExposed, Flags::NONE, Ty::PTR, address)
+}
+
+/// Encode a pointer payload and variant in one I64 word.
+pub fn pack_tbi_ptr<LA: Allocator + Clone, S: Sink<LA>>(b: &mut Builder<LA, S>, ptr: Value, variant: u32) -> Value {
+    let address = tbi_addr(b, ptr);
+    if variant == 0 {
+        return address;
+    }
+    let tag = b.iconst(Ty::I64, u128::from(variant) << TBI_TAG_SHIFT);
+    b.binary(Op::Or, Flags::NONE, address, tag)
+}
+
 /// The discriminant of the value of layout `id` at `at` (a pointer and a byte offset), as an
 /// integer of LIR type `rty`: its tag read and decoded by the layout's encoding, or a constant
 /// for a layout without a tag (`at` is then not read and may be `None`). The one decoder of a
@@ -1760,6 +1787,11 @@ pub fn read_discriminant<LA: Allocator + Clone, S: Sink<LA>, A: Allocator + Clon
     let variant = match encoding {
         // The tag is the discriminant at the tag's width: extended by the tag's sign.
         TagEncoding::Direct => return Some(resize_in(b, bits, rty, tsigned)),
+        TagEncoding::TbiTopByte => {
+            let shift = b.iconst(Ty::I64, u128::from(TBI_TAG_SHIFT));
+            let index = b.binary(Op::Lshr, Flags::NONE, bits, shift);
+            resize_in(b, index, rty, false)
+        }
         TagEncoding::Niche { untagged, first, last, start } => {
             let start = b.iconst(tty, start);
             let rel = b.binary(Op::Sub, Flags::NONE, bits, start);

@@ -1345,7 +1345,8 @@ impl<'a, A: Allocator + Copy> Cx<'a, '_, '_, A> {
         Ok(())
     }
 
-    /// The address of `dest` when it is memory already (`None`: a value local).
+    /// The address of `dest` when results can be written there directly. Value locals and
+    /// packed payloads require `write` to install the result.
     pub(crate) fn dest_memory(&mut self, dest: Place) -> Result<Option<Value>, BuildError> {
         let row = self.v.place(dest);
         if row.depth == 0 {
@@ -1356,6 +1357,7 @@ impl<'a, A: Allocator + Copy> Cx<'a, '_, '_, A> {
             };
         }
         match self.resolve(dest)?.0 {
+            At::Mem { tbi: Some(_), .. } => Ok(None),
             At::Mem { ptr, off, .. } => Ok(Some(self.addr(ptr, off))),
             At::Val(_) => Err(self.malformed("a projection written through a value local")),
         }
@@ -1444,7 +1446,7 @@ impl<'a, A: Allocator + Copy> Cx<'a, '_, '_, A> {
         if !self.needs_drop_of(g)? {
             return self.goto(target);
         }
-        let At::Mem { ptr, off, meta, .. } = at else {
+        let At::Mem { ptr, off, lay, meta, tbi } = at else {
             return Err(self.malformed("a drop of a value local (the frame holds it in memory)"));
         };
         let (instance, may_unwind) = self.lang_instance("drop_in_place", &[g])?;
@@ -1454,7 +1456,12 @@ impl<'a, A: Allocator + Copy> Cx<'a, '_, '_, A> {
         let pointer = self.subst.ground.intern(PNode::Ptr(Mutbl::Mut, g)).map_err(|_| self.malformed("the ground table is full"))?;
         let plain = self.layout(pointer)?;
         let pass = self.pass_of(pointer)?;
-        let address = self.addr(ptr, off);
+        let address = if tbi.is_some() {
+            let payload = self.read_at(at)?;
+            self.in_memory(payload, lay)?.0
+        } else {
+            self.addr(ptr, off)
+        };
         let x = match meta {
             Some(m) => V::Two(address, m),
             None => V::One(address),

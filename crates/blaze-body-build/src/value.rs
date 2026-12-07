@@ -4,11 +4,11 @@
 use blaze_own::Vec;
 use core::alloc::Allocator;
 
-use blaze_body::{AggregateKind, BinOp, CastKind, Const, ConstKind, Local, Operand, Place, Proj, UnOp, Value as BodyValue};
+use blaze_body::{AggregateKind, BinOp, BorrowKind, CastKind, Const, ConstKind, Local, Operand, Place, Proj, UnOp, Value as BodyValue};
 use blaze_build::data::{DataRecord, DataTarget};
-use blaze_build::intrinsics::{lir, read_discriminant, resize_in};
+use blaze_build::intrinsics::{lir, pack_tbi_ptr, read_discriminant, resize_in, strip_tbi_ptr};
 use blaze_build::layout::{
-    Fields, Layout, LayoutCx, LayoutId, Prim, Scalar as LayoutScalar, Variants, mask as layout_mask,
+    Fields, Layout, LayoutCx, LayoutId, Prim, Scalar as LayoutScalar, TBI_TAG_SHIFT, Variants, mask as layout_mask,
 };
 use blaze_build::vtable::{self, HEADER_WORDS, VtableRef};
 use blaze_build::{FnTrait, Instance, ground, reify_shim_instance};
@@ -25,7 +25,8 @@ pub(crate) enum At {
     Val(V),
     /// `off` bytes past `ptr`, of layout `lay`; `meta` the metadata of the wide pointer it was
     /// reached through, when its type is unsized.
-    Mem { ptr: Value, off: i32, lay: LayoutId, meta: Option<Value> },
+    /// `tbi` identifies the variant whose packed pointer occupies this place.
+    Mem { ptr: Value, off: i32, lay: LayoutId, meta: Option<Value>, tbi: Option<u32> },
 }
 
 /// The offset of a scalar pair's second half.
@@ -655,7 +656,7 @@ impl<A: Allocator + Copy> Cx<'_, '_, '_, A> {
             }
             Held::Slot(_) | Held::At(_) | Held::AtOff(..) => {
                 let (ptr, off) = self.base_at(local)?;
-                At::Mem { ptr, off, lay, meta: None }
+                At::Mem { ptr, off, lay, meta: None, tbi: None }
             }
         };
         let mut behind_ref = false;
@@ -673,7 +674,10 @@ impl<A: Allocator + Copy> Cx<'_, '_, '_, A> {
                     };
                     let foff = self.field_off(field_lay, index)?;
                     at = match at {
-                        At::Mem { ptr, off, meta, .. } => At::Mem { ptr, off: off + base_off + foff, lay: flay, meta },
+                        At::Mem { ptr, off, meta, tbi, .. } => At::Mem {
+                            ptr, off: off + base_off + foff, lay: flay, meta,
+                            tbi: tbi.filter(|_| !self.layouts.get(flay).is_zst()),
+                        },
                         At::Val(x) => At::Val(self.field_of_value(x, field_lay, foff, flay)?),
                     };
                     (g, lay) = (fg, flay);
@@ -686,7 +690,8 @@ impl<A: Allocator + Copy> Cx<'_, '_, '_, A> {
                         Variants::Multiple { .. } => self.layouts.variant(lay, variant).ok_or(self.malformed("a variant past its enum"))?,
                         Variants::Single { .. } => lay,
                     };
-                    at = At::Mem { ptr, off, lay: vlay, meta };
+                    let tbi = self.layouts.is_tbi_ptr_variant(lay, variant).then_some(variant);
+                    at = At::Mem { ptr, off, lay: vlay, meta, tbi };
                     lay = vlay;
                 }
                 Proj::Deref => {
@@ -698,17 +703,14 @@ impl<A: Allocator + Copy> Cx<'_, '_, '_, A> {
                     behind_ref = is_ref;
                     slice_len_assumed = false;
                     let from_val = matches!(at, At::Val(_));
-                    let x = match at {
-                        At::Val(x) => x,
-                        At::Mem { ptr, off, lay: plain, .. } => self.load_at(ptr, off, plain)?,
-                    };
+                    let x = self.read_at(at)?;
                     let plain = self.layout(pointee)?;
                     at = match x {
                         V::One(p) => {
                             if is_ref && from_val {
                                 self.assume_ptr_nonnull(p);
                             }
-                            At::Mem { ptr: p, off: 0, lay: plain, meta: None }
+                            At::Mem { ptr: p, off: 0, lay: plain, meta: None, tbi: None }
                         }
                         V::Two(p, m) => {
                             if is_ref {
@@ -729,7 +731,7 @@ impl<A: Allocator + Copy> Cx<'_, '_, '_, A> {
                                     _ => {}
                                 }
                             }
-                            At::Mem { ptr: p, off: 0, lay: plain, meta: Some(m) }
+                            At::Mem { ptr: p, off: 0, lay: plain, meta: Some(m), tbi: None }
                         }
                         V::None | V::Mem { .. } => return Err(self.malformed("a dereference of a value that is not a pointer")),
                     };
@@ -746,7 +748,7 @@ impl<A: Allocator + Copy> Cx<'_, '_, '_, A> {
                     let bytes = self.b.binary(Op::Mul, Flags::NONE, idx, by);
                     let base = self.addr(ptr, off);
                     let at_elem = self.b.ptr_add(Flags::NONE, base, bytes);
-                    at = At::Mem { ptr: at_elem, off: 0, lay: elem, meta };
+                    at = At::Mem { ptr: at_elem, off: 0, lay: elem, meta, tbi: None };
                     (g, lay) = (elem_g, elem);
                 }
                 Proj::ConstIndex { offset, from_end, .. } => {
@@ -762,7 +764,7 @@ impl<A: Allocator + Copy> Cx<'_, '_, '_, A> {
                         let bytes = self.b.binary(Op::Mul, Flags::NONE, idx, by);
                         let base = self.addr(ptr, off);
                         let at_elem = self.b.ptr_add(Flags::NONE, base, bytes);
-                        at = At::Mem { ptr: at_elem, off: 0, lay: elem, meta: None };
+                        at = At::Mem { ptr: at_elem, off: 0, lay: elem, meta: None, tbi: None };
                     } else {
                         let k = match (from_end, self.layouts.get(lay).fields) {
                             (false, _) => u64::from(offset),
@@ -772,7 +774,7 @@ impl<A: Allocator + Copy> Cx<'_, '_, '_, A> {
                             (true, _) => return Err(self.malformed("a slice index from the end without its length metadata")),
                         };
                         let by = k.checked_mul(stride).and_then(|b| i32::try_from(b).ok()).ok_or(self.malformed("an element past 2 GiB"))?;
-                        at = At::Mem { ptr, off: off + by, lay: elem, meta: None };
+                        at = At::Mem { ptr, off: off + by, lay: elem, meta: None, tbi: None };
                     }
                     (g, lay) = (elem_g, elem);
                 }
@@ -790,14 +792,14 @@ impl<A: Allocator + Copy> Cx<'_, '_, '_, A> {
                     let ptr_lay = self.layout(ptr_ty)?;
                     let x = match at {
                         At::Val(x) => x,
-                        At::Mem { ptr, off, .. } => self.load_at(ptr, off, ptr_lay)?,
+                        At::Mem { ptr, off, tbi, .. } => self.read_memory(ptr, off, ptr_lay, tbi)?,
                     };
                     behind_ref = true;
                     slice_len_assumed = false;
                     at = match x {
                         V::One(p) => {
                             self.assume_ptr_nonnull(p);
-                            At::Mem { ptr: p, off: 0, lay: plain, meta: None }
+                            At::Mem { ptr: p, off: 0, lay: plain, meta: None, tbi: None }
                         }
                         V::Two(p, m) => {
                             self.assume_ptr_nonnull(p);
@@ -814,7 +816,7 @@ impl<A: Allocator + Copy> Cx<'_, '_, '_, A> {
                                 }
                                 _ => {}
                             }
-                            At::Mem { ptr: p, off: 0, lay: plain, meta: Some(m) }
+                            At::Mem { ptr: p, off: 0, lay: plain, meta: Some(m), tbi: None }
                         }
                         V::None | V::Mem { .. } => return Err(self.malformed("a `Box` dereference of a value that is not a pointer")),
                     };
@@ -845,7 +847,7 @@ impl<A: Allocator + Copy> Cx<'_, '_, '_, A> {
                             let sub_g = self.subst.ground.intern(PNode::Array(elem_g, len_val))
                                 .map_err(|_| self.malformed("the ground table is full"))?;
                             let sub_lay = self.layout(sub_g)?;
-                            at = At::Mem { ptr, off: off + start_by, lay: sub_lay, meta: None };
+                            at = At::Mem { ptr, off: off + start_by, lay: sub_lay, meta: None, tbi: None };
                             (g, lay) = (sub_g, sub_lay);
                         }
                         PNode::Slice(_) => {
@@ -858,7 +860,7 @@ impl<A: Allocator + Copy> Cx<'_, '_, '_, A> {
                                     .ok_or(self.malformed("a subslice with `to < from`"))?;
                                 self.b.iconst(Ty::I64, u128::from(sub_len))
                             };
-                            at = At::Mem { ptr, off: off + start_by, lay, meta: Some(new_len) };
+                            at = At::Mem { ptr, off: off + start_by, lay, meta: Some(new_len), tbi: None };
                         }
                         _ => return Err(self.malformed("a subslice of a type that is not an array or slice")),
                     }
@@ -908,11 +910,19 @@ impl<A: Allocator + Copy> Cx<'_, '_, '_, A> {
         Ok((self.scalar(x)?, g))
     }
 
-    fn read_at(&mut self, at: At) -> Result<V, BuildError> {
+    pub(crate) fn read_at(&mut self, at: At) -> Result<V, BuildError> {
         match at {
             At::Val(x) => Ok(x),
-            At::Mem { ptr, off, lay, .. } => self.load_at(ptr, off, lay),
+            At::Mem { ptr, off, lay, tbi, .. } => self.read_memory(ptr, off, lay, tbi),
         }
+    }
+
+    fn read_memory(&mut self, ptr: Value, off: i32, lay: LayoutId, tbi: Option<u32>) -> Result<V, BuildError> {
+        if tbi.is_none() {
+            return self.load_at(ptr, off, lay);
+        }
+        let bits = self.b.load(Ty::I64, Flags::NONE, ptr, off, MemAttrs::aligned(3));
+        Ok(V::One(strip_tbi_ptr(&mut self.b, bits)))
     }
 
     /// Operand `o` and its ground type. A move reads as a copy does: the body's drop
@@ -1153,6 +1163,12 @@ impl<A: Allocator + Copy> Cx<'_, '_, '_, A> {
             return self.put(row.local, x, lay);
         }
         match self.resolve(dest)?.0 {
+            At::Mem { ptr, off, tbi: Some(v), .. } => {
+                let payload = self.scalar(x)?;
+                let bits = pack_tbi_ptr(&mut self.b, payload, v);
+                self.b.store(Flags::NONE, bits, ptr, off, MemAttrs::aligned(3));
+                Ok(())
+            }
             At::Mem { ptr, off, lay, .. } => self.store_v(ptr, off, lay, x),
             At::Val(_) => Err(self.malformed("a projection written through a value local")),
         }
@@ -1211,13 +1227,22 @@ impl<A: Allocator + Copy> Cx<'_, '_, '_, A> {
             };
             return self.put(row.local, x, lay);
         }
-        let (ptr, off) = match self.v.place(dest).depth {
-            0 => (self.base(row.local)?, 0),
+        let (ptr, off, projected_tag) = match self.v.place(dest).depth {
+            0 => (self.base(row.local)?, 0, None),
             _ => match self.resolve(dest)?.0 {
-                At::Mem { ptr, off, .. } => (ptr, off),
+                At::Mem { ptr, off, tbi, .. } => (ptr, off, tbi),
                 At::Val(_) => return Err(self.malformed("a projection written through a value local")),
             },
         };
+        if let Some(v) = projected_tag {
+            return self.write_tbi_payload(ptr, off, v, fields);
+        }
+        if let Some(v) = variant.filter(|_| self.layouts.is_tbi_top_byte(lay)) {
+            if self.layouts.is_tbi_ptr_variant(lay, v) {
+                return self.write_tbi_payload(ptr, off, v, fields);
+            }
+            return self.store_tag(ptr, off, lay, v);
+        }
         let vlay = match (variant, self.layouts.get(lay).variants) {
             (Some(v), Variants::Multiple { .. }) => self.layouts.variant(lay, v).ok_or(self.malformed("a variant past its enum"))?,
             _ => lay,
@@ -1232,10 +1257,33 @@ impl<A: Allocator + Copy> Cx<'_, '_, '_, A> {
         }
     }
 
+    /// The non-ZST field and its tag share one word in a packed pointer variant.
+    fn write_tbi_payload(&mut self, ptr: Value, off: i32, variant: u32, fields: &[(u32, V, LayoutId)]) -> Result<(), BuildError> {
+        let mut payloads = fields.iter().filter(|&&(_, _, l)| !self.layouts.get(l).is_zst());
+        let &(_, x, _) = payloads.next().ok_or(self.malformed("a tagged-pointer variant without its payload"))?;
+        if payloads.next().is_some() {
+            return Err(self.malformed("a tagged-pointer variant with multiple payloads"));
+        }
+        let payload = self.scalar(x)?;
+        let bits = pack_tbi_ptr(&mut self.b, payload, variant);
+        self.b.store(Flags::NONE, bits, ptr, off, MemAttrs::aligned(3));
+        Ok(())
+    }
+
     /// Writes the tag that makes the value of layout `lay` at `ptr + off` variant `v`, by the
     /// layout's one encoding (`Layouts::tag_write`); nothing when the layout has no tag or `v`
     /// is the niche's untagged variant.
     pub(crate) fn store_tag(&mut self, ptr: Value, off: i32, lay: LayoutId, v: u32) -> Result<(), BuildError> {
+        if self.layouts.is_tbi_top_byte(lay) {
+            let bits = if self.layouts.is_tbi_ptr_variant(lay, v) {
+                let payload = self.b.load(Ty::I64, Flags::NONE, ptr, off, MemAttrs::aligned(3));
+                pack_tbi_ptr(&mut self.b, payload, v)
+            } else {
+                self.b.iconst(Ty::I64, u128::from(v) << TBI_TAG_SHIFT)
+            };
+            self.b.store(Flags::NONE, bits, ptr, off, MemAttrs::aligned(3));
+            return Ok(());
+        }
         let Some(tag) = self.layouts.tag_write(lay, v) else {
             return Ok(());
         };
@@ -1265,6 +1313,16 @@ impl<A: Allocator + Copy> Cx<'_, '_, '_, A> {
         let x = match value {
             BodyValue::Use(o) => self.operand(o)?.0,
             BodyValue::Borrow { place, .. } | BodyValue::RawAddr { place, .. } => match self.resolve(place)?.0 {
+                at @ At::Mem { lay, tbi: Some(_), .. } => {
+                    if !matches!(value, BodyValue::Borrow { kind: BorrowKind::Shared | BorrowKind::Shallow, .. }) {
+                        return Err(self.unsupported("taking a mutable or raw address of a packed tagged-pointer enum payload"));
+                    }
+                    // A shared binding of the pointer field needs the address of a
+                    // canonical pointer word, so the tag cannot leak through a load.
+                    let payload = self.read_at(at)?;
+                    let (slot, _) = self.in_memory(payload, lay)?;
+                    V::One(slot)
+                }
                 At::Mem { ptr, off, meta, .. } => {
                     let p = self.addr(ptr, off);
                     match meta {

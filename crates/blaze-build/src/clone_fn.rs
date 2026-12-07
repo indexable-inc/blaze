@@ -394,7 +394,7 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, '_, A> {
                         let field_off_i32 = i32::try_from(field_off).map_err(|_| malformed("a union field offset past `i32`"))?;
                         let dst_at = self.temp(self.ret);
                         self.write_tag(tag, variant, dst_at);
-                        self.store(v, field_repr, (dst_at.0, dst_at.1 + field_off_i32))?;
+                        self.store_variant_field(tag, variant, v, field_repr, (dst_at.0, dst_at.1 + field_off_i32))?;
                         self.ret_value(V::Place(dst_at.0, dst_at.1))?;
                     }
                     _ => return Err(malformed("a multi-member union not held as an aggregate")),

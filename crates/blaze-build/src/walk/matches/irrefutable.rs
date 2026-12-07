@@ -68,7 +68,7 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, '_, A> {
     /// `bind_pattern_at` then follows the references (matches.rs `peel`).
     pub(in crate::walk) fn bind_irrefutable_at(&mut self, root: PatId, v: V, g: PTy) -> Result<(), BuildError> {
         if let V::Unsized(p, off) = v {
-            return self.bind_pattern_at(root, At { at: (p, off), g, by_ref: false, copy: false, no_read: false }, false);
+            return self.bind_pattern_at(root, At { at: (p, off), g, by_ref: false, copy: false, tbi: false, no_read: false }, false);
         }
         let repr = self.repr(g).map_err(|error| Self::pat_ty_err(root, error))?;
         let place = match v {
@@ -81,7 +81,7 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, '_, A> {
                 at
             }
         };
-        self.bind_pattern_at(root, At { at: place, g, by_ref: false, copy: false, no_read: false }, true)
+        self.bind_pattern_at(root, At { at: place, g, by_ref: false, copy: false, tbi: false, no_read: false }, true)
     }
 
     /// Binds irrefutable pattern `root` at `at`, by a work list. `owned`: the place is the
@@ -449,7 +449,7 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, '_, A> {
             self.own_param(m, (base, off), g);
             self.move_arm(m, p, false);
         }
-        let bound = self.bind_tested(p, At { at: (base, off), g, by_ref: false, copy: false, no_read: false });
+        let bound = self.bind_tested(p, At { at: (base, off), g, by_ref: false, copy: false, tbi: false, no_read: false });
         if drops {
             self.move_arm_end();
         }

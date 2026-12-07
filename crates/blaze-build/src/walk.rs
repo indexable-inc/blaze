@@ -1541,6 +1541,10 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, '_, A> {
     /// says (nothing for a struct, an enum of one present variant, or a niche encoding's
     /// untagged variant, whose own fields hold valid values there).
     pub(super) fn write_tag(&mut self, id: Option<LayoutId>, variant: u32, at: (Value, i32)) {
+        if id.is_some_and(|id| self.ls.is_tbi_ptr_variant(id, variant)) {
+            // The payload store initializes the whole word.
+            return;
+        }
         let Some(w) = id.and_then(|id| self.ls.tag_write(id, variant)) else { return };
         let v = match w.scalar.prim {
             // A pointer niche: null, or an address that is no allocation's.
@@ -1553,6 +1557,58 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, '_, A> {
         };
         let attrs = MemAttrs::aligned(w.scalar.prim.align());
         self.b.store(Flags::NONE, v, at.0, at.1 + w.offset as i32, attrs);
+    }
+
+    fn tbi_field(&self, id: Option<LayoutId>, variant: u32, repr: Repr) -> bool {
+        self.size_align(repr).0 != 0 && id.is_some_and(|id| self.ls.is_tbi_ptr_variant(id, variant))
+    }
+
+    fn store_variant_field(
+        &mut self, id: Option<LayoutId>, variant: u32, v: V, repr: Repr, at: (Value, i32),
+    ) -> Result<(), BuildError> {
+        if !self.tbi_field(id, variant, repr) {
+            return self.store(v, repr, at);
+        }
+        let ptr = match repr {
+            Repr::Agg(_) => {
+                let src = self.place(v, repr)?;
+                self.b.load(Ty::I64, Flags::NONE, src.0, src.1, MemAttrs::aligned(3))
+            }
+            _ => self.scalar(v, Ty::PTR)?,
+        };
+        let bits = crate::intrinsics::pack_tbi_ptr(&mut self.b, ptr, variant);
+        self.b.store(Flags::NONE, bits, at.0, at.1, MemAttrs::aligned(3));
+        Ok(())
+    }
+
+    fn load_tbi_field(&mut self, at: (Value, i32)) -> Value {
+        let bits = self.b.load(Ty::I64, Flags::NONE, at.0, at.1, MemAttrs::aligned(3));
+        crate::intrinsics::strip_tbi_ptr(&mut self.b, bits)
+    }
+
+    fn canonical_tbi_field(&mut self, repr: Repr, at: (Value, i32)) -> (Value, i32) {
+        let ptr = self.load_tbi_field(at);
+        let to = self.temp(repr);
+        self.b.store(Flags::NONE, ptr, to.0, to.1, MemAttrs::aligned(3));
+        to
+    }
+
+    fn canonical_variant_field(&mut self, id: Option<LayoutId>, variant: u32, repr: Repr, at: (Value, i32)) -> (Value, i32) {
+        if self.tbi_field(id, variant, repr) { self.canonical_tbi_field(repr, at) } else { at }
+    }
+
+    fn load_variant_field(&mut self, id: Option<LayoutId>, variant: u32, repr: Repr, at: (Value, i32)) -> V {
+        if self.tbi_field(id, variant, repr) {
+            match repr {
+                Repr::Agg(_) => {
+                    let (p, off) = self.canonical_tbi_field(repr, at);
+                    V::Place(p, off)
+                }
+                _ => V::Scalar(self.load_tbi_field(at)),
+            }
+        } else {
+            self.load(repr, at)
+        }
     }
 
     /// The discriminant of the enum of layout `id` at `at`, as an `i64` (the tag decoded by
@@ -3296,6 +3352,7 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, '_, A> {
         self.switch(d, exit, &cases.0);
         for &(block, v, ff, fl) in bodies.0.iter() {
             self.begin(block);
+            let (_, _, tag) = self.variant_rows(l, v)?;
             for j in 0..fl {
                 let (_, _, repr) = self.layout_fields.0[(ff + j) as usize];
                 let Repr::Agg(fr) = repr else { continue };
@@ -3306,6 +3363,7 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, '_, A> {
                 // A field past `REST_BITS` is never moved (`arm` refuses it), so always held.
                 let Some(bit) = self.field_bit(l, v, j)? else {
                     let part = self.variant_field_place(l, ff + j, at)?;
+                    let part = self.canonical_variant_field(tag, v, repr, part);
                     self.drop_at(ft, part)?;
                     continue;
                 };
@@ -3315,6 +3373,7 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, '_, A> {
                 self.br(set, (yes, &[]), (next, &[]));
                 self.begin(yes);
                 let part = self.variant_field_place(l, ff + j, at)?;
+                let part = self.canonical_variant_field(tag, v, repr, part);
                 self.drop_at(ft, part)?;
                 self.jump(next, &[]);
                 self.begin(next);
@@ -3332,7 +3391,7 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, '_, A> {
             let g = self.layouts.0[l as usize].ty;
             return self.drop_at(g, at);
         };
-        let (ff, fl, _) = self.variant_rows(l, v)?;
+        let (ff, fl, tag) = self.variant_rows(l, v)?;
         for j in 0..fl {
             let (_, off, repr) = self.layout_fields.0[(ff + j) as usize];
             let Repr::Agg(fr) = repr else { continue };
@@ -3340,7 +3399,8 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, '_, A> {
             let gone = self.field_bit(l, v, j)?.is_some_and(|bit| moved.contains(bit));
             if self.layouts.0[fr as usize].needs_drop && !gone {
                 let ft = self.layouts.0[fr as usize].ty;
-                self.drop_at(ft, (at.0, at.1 + off as i32))?;
+                let part = self.canonical_variant_field(tag, v, repr, (at.0, at.1 + off as i32));
+                self.drop_at(ft, part)?;
             }
         }
         Ok(())
@@ -6924,7 +6984,10 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, '_, A> {
                 if args.len() != len as usize {
                     return Err(malformed("a ctor call whose arguments are not its variant's fields"));
                 }
-                if self.co.is_some() || self.layouts.0[l as usize].shape.witness_enum() {
+                if self.co.is_some()
+                    || self.layouts.0[l as usize].shape.witness_enum()
+                    || tag.is_some_and(|id| self.ls.is_tbi_top_byte(id))
+                {
                     with alloc = self.cap_alloc {
                         self.work.0.push(Task::BuildAgg { expr: e, l, variant });
                     }
@@ -6998,7 +7061,7 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, '_, A> {
                 }
                 let (first, _, tag) = self.variant_rows(l, variant)?;
                 let first_ix = usize::try_from(first).map_err(|_| malformed("a variant's field index past `usize`"))?;
-                let at = self.temp(repr);
+                let at = self.take_dest(e, repr).unwrap_or_else(|| self.temp(repr));
                 let witness_enum = self.layouts.0[l as usize].shape.witness_enum();
                 if !witness_enum {
                     self.write_tag(tag, variant, at);
@@ -7007,7 +7070,7 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, '_, A> {
                     let row_ix = first_ix.checked_add(i).ok_or(malformed("a ctor field index overflow"))?;
                     let &(_, _, frepr) = self.layout_fields.0.get(row_ix).ok_or(malformed("a ctor field past `layout_fields`"))?;
                     let field = self.variant_field_place(l, row_ix as u32, at)?;
-                    self.store(v, frepr, field)?;
+                    self.store_variant_field(tag, variant, v, frepr, field)?;
                     self.end_temp_val(v);
                 }
                 if witness_enum {
@@ -7033,7 +7096,7 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, '_, A> {
                     return Ok(());
                 }
                 let (first, len, tag) = self.variant_rows(l, variant)?;
-                let at = self.temp(repr);
+                let at = self.take_dest(e, repr).unwrap_or_else(|| self.temp(repr));
                 let witness_enum = self.layouts.0[l as usize].shape.witness_enum();
                 if !witness_enum {
                     self.write_tag(tag, variant, at);
@@ -7045,7 +7108,7 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, '_, A> {
                     let row_ix = usize::try_from(row).map_err(|_| malformed("a field row past `usize`"))?;
                     let &(_, _, frepr) = self.layout_fields.0.get(row_ix).ok_or(malformed("a struct field past `layout_fields`"))?;
                     let field = self.variant_field_place(l, row, at)?;
-                    self.store(v, frepr, field)?;
+                    self.store_variant_field(tag, variant, v, frepr, field)?;
                     self.end_temp_val(v);
                 }
                 if witness_enum {
@@ -7552,7 +7615,7 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, '_, A> {
             PNode::Record(..) => 0,
             _ => return Err(malformed("a struct expression with defaults of a type that is not an ADT or record")),
         };
-        let (first, len, _) = self.variant_rows(l, variant)?;
+        let (first, len, tag) = self.variant_rows(l, variant)?;
         let checked: &'x Checked<'c> = self.checked;
         let adts = self.adts;
         let (idx, keys) = checked.default_fields_of(e);
@@ -7563,7 +7626,7 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, '_, A> {
             let (_, off, frepr) = self.layout_fields.0[(first + i) as usize];
             let record = adts.const_record(key, &args.0[..]).ok_or(BuildError::NoConstValue { expr: e, item: key })?;
             let v = self.const_record_value_as(e, frepr, record)?;
-            self.store(v, frepr, (p, at + off as i32))?;
+            self.store_variant_field(tag, variant, v, frepr, (p, at + off as i32))?;
         }
         Ok(())
     }
@@ -8556,7 +8619,10 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, '_, A> {
                         if inits.len() + taken != named {
                             return Err(malformed("a struct literal that does not name every field, or a union literal not one"));
                         }
-                        if self.co.is_some() || self.layouts.0[l as usize].shape.witness_enum() {
+                        if self.co.is_some()
+                            || self.layouts.0[l as usize].shape.witness_enum()
+                            || tag.is_some_and(|id| self.ls.is_tbi_top_byte(id))
+                        {
                             if defaults {
                                 with alloc = self.cap_alloc {
                                     self.work.0.push(Task::InitDefaults(e));
@@ -9810,7 +9876,7 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, '_, A> {
     /// (a guarded arm, once its guard passed: walk/moves.rs `Pending`).
     fn bind_variant(&mut self, p: PatId, at: (Value, i32), l: u32, by_ref: bool, own: bool) -> Result<moves::FieldBits, BuildError> {
         let variant = Self::def_variant(self.pat_def(p)).ok_or(malformed("a variant pattern the check did not resolve"))?;
-        let (first, len, _) = self.variant_rows(l, variant)?;
+        let (first, len, tag) = self.variant_rows(l, variant)?;
         let n = len as usize;
         // (field row, subpattern) pairs.
         let mut binds = guard(CapVec::new(), self.cap_alloc);
@@ -9851,11 +9917,23 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, '_, A> {
         for &(row, sub) in binds.0.iter() {
             let (_, off, repr) = self.layout_fields.0[row];
             let part = (at.0, at.1 + off as i32);
-            if by_ref {
+            let explicit_ref = match self.pat(sub)? {
+                Pat::Bind { ann, .. } if self.tbi_field(tag, variant, repr) => ann.by_ref,
+                _ => None,
+            };
+            if by_ref || explicit_ref.is_some() {
                 // Through a reference: a binding is `&field` (its address), `_` reads nothing.
                 match self.pat(sub)? {
                     Pat::Wild => {}
                     Pat::Bind { sub: None, .. } => {
+                        let part = if self.tbi_field(tag, variant, repr) {
+                            if explicit_ref == Some(Mutbl::Mut) {
+                                return Err(BuildError::UnsupportedPat { pat: sub, what: "a mutable borrow of a TBI enum payload" });
+                            }
+                            self.canonical_tbi_field(repr, part)
+                        } else {
+                            part
+                        };
                         let a = self.address(part);
                         self.bind_value(sub, V::Scalar(a))?;
                     }
@@ -9887,7 +9965,7 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, '_, A> {
                     }
                 }
             }
-            let v = self.load(repr, part);
+            let v = self.load_variant_field(tag, variant, repr, part);
             // The field's own type: a subpattern that peels a reference field
             // (`Some(Foo { a })` over `Option<&Foo>`) is recorded at the peeled one.
             let g = self.layout_field_tys.0[row];

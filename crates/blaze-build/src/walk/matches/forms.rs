@@ -145,7 +145,7 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, '_, A> {
                             self.begin(mid);
                         }
                         let next_ok = self.create();
-                        let slice_at = At { at: (rt_base, rt_off), g, by_ref: false, copy: false, no_read: false };
+                        let slice_at = At { at: (rt_base, rt_off), g, by_ref: false, copy: false, tbi: false, no_read: false };
                         self.bytes_test(p, slice_at, bytes, (true, true), next_ok, fail)?;
                         self.begin(next_ok);
                         continue;
@@ -192,7 +192,7 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, '_, A> {
                                 self.begin(mid);
                             }
                             let next_ok = self.create();
-                            let slice_at = At { at: (rt_base, rt_off), g, by_ref: false, copy: false, no_read: false };
+                            let slice_at = At { at: (rt_base, rt_off), g, by_ref: false, copy: false, tbi: false, no_read: false };
                             self.bytes_test(p, slice_at, bytes, (true, true), next_ok, fail)?;
                             self.begin(next_ok);
                             continue;
