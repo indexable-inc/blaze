@@ -24,34 +24,24 @@ pub(crate) const RULE: Module = Module {
                   once into `Verified<T>` instead (`#[allow(blaze::manual_wire_codec)]` for \
                   audited crypto/hash cores)",
     }],
-    check,
 };
 
 const MANUAL_WIRE_CODEC: u8 = 0;
 
-pub(crate) fn check(view: &View<'_>, sink: &mut Sink<'_, '_>) {
-    if view.marked(WIRE_CODEC_IMPL) || view.marked(HOST_GLUE) {
-        return;
-    }
-    let len = view.len();
-    let mut i = 0usize;
-    // Bounded: advances `i` strictly up to `len`.
-    while i + 3 < len {
-        if let Some(tok) = view.tok(i)
-            && !tok.in_attr()
-            && !tok.after_dot()
-            && let Some(ty_name) = view.ident(i)
-            && is_wire_int_type(ty_name)
-            && view.colons(i + 1)
-            && let Some(method) = view.ident(i + 3)
-            && matches!(method, "from_le_bytes" | "from_be_bytes")
-            && !is_locally_allowed(view, i, "manual_wire_codec")
-        {
-            sink.report(view.span(i, i + 3), MANUAL_WIRE_CODEC);
-            i += 4;
-            continue;
-        }
-        i += 1;
+pub(crate) fn check_at(view: &View<'_, '_>, sink: &mut Sink<'_, '_>, i: usize) {
+    if !view.marked(WIRE_CODEC_IMPL)
+        && !view.marked(HOST_GLUE)
+        && let Some(tok) = view.tok(i)
+        && !tok.in_attr()
+        && !tok.after_dot()
+        && let Some(ty_name) = view.ident(i)
+        && is_wire_int_type(ty_name)
+        && view.colons(i + 1)
+        && let Some(method) = view.ident(i + 3)
+        && matches!(method, "from_le_bytes" | "from_be_bytes")
+        && !is_locally_allowed(view, i, "manual_wire_codec")
+    {
+        sink.report(view.span(i, i + 3), MANUAL_WIRE_CODEC);
     }
 }
 

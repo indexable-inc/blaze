@@ -31,37 +31,30 @@ pub(crate) const RULE: Module = Module {
                   or `where const { ... }` so checks move to compile time and disappear from hot \
                   loops (`#[allow(blaze::assert_instead_of_refinement)]` to silence)",
     }],
-    check,
 };
 
 const ASSERT_INSTEAD_OF_REFINEMENT: u8 = 0;
 const MAX_PARAMS: usize = 16;
 
-pub(crate) fn check(view: &View<'_>, sink: &mut Sink<'_, '_>) {
-    let len = view.len();
-    let mut i = 0usize;
-    // Bounded: advances `i` by 1 each iteration up to `len`.
-    while i < len {
-        if let Some(tok) = view.tok(i)
-            && !tok.in_attr()
-            && !tok.after_dot()
-            && !tok.after_colons()
-            && view.is_ident(i, "fn")
-            && let Some((params_open, params_close, body_open, body_close)) = find_fn_parts(view, i)
-        {
-            let mut params = [""; MAX_PARAMS];
-            let params_len = collect_param_names(view, params_open + 1, params_close, &mut params);
-            if params_len > 0 {
-                check_leading_asserts(view, sink, body_open + 1, body_close, &params[..params_len]);
-            }
+pub(crate) fn check_at(view: &View<'_, '_>, sink: &mut Sink<'_, '_>, i: usize) {
+    if let Some(tok) = view.tok(i)
+        && !tok.in_attr()
+        && !tok.after_dot()
+        && !tok.after_colons()
+        && view.is_ident(i, "fn")
+        && let Some((params_open, params_close, body_open, body_close)) = find_fn_parts(view, i)
+    {
+        let mut params = [""; MAX_PARAMS];
+        let params_len = collect_param_names(view, params_open + 1, params_close, &mut params);
+        if params_len > 0 {
+            check_leading_asserts(view, sink, body_open + 1, body_close, &params[..params_len]);
         }
-        i += 1;
     }
 }
 
 /// Collects simple parameter identifier names (`name: Type`, `mut name: Type`) from a `fn`
 /// parameter list into `out`, returning the number of names collected.
-fn collect_param_names<'u>(view: &View<'u>, from: usize, to: usize, out: &mut [&'u str; MAX_PARAMS]) -> usize {
+fn collect_param_names<'u>(view: &View<'u, '_>, from: usize, to: usize, out: &mut [&'u str; MAX_PARAMS]) -> usize {
     let mut count = 0usize;
     let mut cur = from;
     // Bounded: advances `cur` strictly past each comma-separated parameter up to `to`.
@@ -118,7 +111,7 @@ fn collect_param_names<'u>(view: &View<'u>, from: usize, to: usize, out: &mut [&
 
 /// Checks consecutive leading `assert!(...);` entry guards at the start of a `fn` body.
 fn check_leading_asserts(
-    view: &View<'_>,
+    view: &View<'_, '_>,
     sink: &mut Sink<'_, '_>,
     from: usize,
     to: usize,
@@ -174,7 +167,7 @@ fn check_leading_asserts(
 /// Returns true when tokens `from..to` inside `assert!(...)` match a simple parameter guard:
 /// `<param> > 0`, `<param> != 0`, `<param> < <bound>`, or `<param> <= <bound>`
 /// (optionally followed by `, <message args>`), with no `&&`, `||`, method calls, or indexing.
-fn is_refinable_guard(view: &View<'_>, from: usize, to: usize, params: &[&str]) -> bool {
+fn is_refinable_guard(view: &View<'_, '_>, from: usize, to: usize, params: &[&str]) -> bool {
     if from >= to {
         return false;
     }
@@ -237,7 +230,7 @@ fn is_refinable_guard(view: &View<'_>, from: usize, to: usize, params: &[&str]) 
 
 /// Simple bound RHS: an integer literal (`64`, `1024usize`) or an identifier / simple path (`N`,
 /// `Self::MAX_LEN`, `limits::CAP`).
-fn is_simple_bound(view: &View<'_>, from: usize, to: usize) -> bool {
+fn is_simple_bound(view: &View<'_, '_>, from: usize, to: usize) -> bool {
     if from >= to {
         return false;
     }
@@ -264,7 +257,7 @@ fn is_simple_bound(view: &View<'_>, from: usize, to: usize) -> bool {
 }
 
 #[inline]
-fn is_zero_int_lit(view: &View<'_>, i: usize) -> bool {
+fn is_zero_int_lit(view: &View<'_, '_>, i: usize) -> bool {
     view.kind(i) == Some(K::Int)
         && matches!(
             view.str_at(i),

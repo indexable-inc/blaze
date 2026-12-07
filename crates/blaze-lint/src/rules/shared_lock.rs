@@ -34,7 +34,6 @@ pub(crate) const RULE: Module = Module {
                   silence genuinely cold OS/init seams with \
                   `#[expect(blaze::shared_lock, reason = \"...\")]`",
     }],
-    check,
 };
 
 const SHARED_LOCK: u8 = 0;
@@ -95,7 +94,7 @@ fn is_non_shared_lock_type(s: &str) -> bool {
 /// Fused single-pass entry point called from `Pass::on_word` on `WC_MOD_SHARED_LOCK` words and
 /// `NO_WORD` identifiers matching [`is_custom_lock_ident`] when `!t.in_attr()`.
 #[inline]
-pub(crate) fn check_at(view: &View<'_>, sink: &mut Sink<'_, '_>, i: usize) {
+pub(crate) fn check_at(view: &View<'_, '_>, sink: &mut Sink<'_, '_>, i: usize) {
     let Some(tok) = view.tok(i) else { return };
     let word = tok.word();
 
@@ -153,43 +152,10 @@ pub(crate) fn check_at(view: &View<'_>, sink: &mut Sink<'_, '_>, i: usize) {
     sink.report(span, SHARED_LOCK);
 }
 
-pub(crate) fn check(view: &View<'_>, sink: &mut Sink<'_, '_>) {
-    let len = view.len();
-    let mut i = 0;
-    // Bounded: one turn per token.
-    while i < len {
-        if let Some(tok) = view.tok(i)
-            && tok.k == K::Ident
-            && !tok.in_attr()
-        {
-            let w = tok.word();
-            let is_known = matches!(
-                w,
-                W_MUTEX
-                    | W_RWLOCK
-                    | W_CONDVAR
-                    | W_LOCK_TYPE
-                    | W_READ_LOCK
-                    | W_RANKED_LOCK
-                    | W_LOCK
-                    | W_TRY_LOCK
-                    | W_READ
-                    | W_TRY_READ
-                    | W_WRITE
-                    | W_TRY_WRITE
-            );
-            if is_known || is_custom_lock_ident(view.str_at(i)) {
-                check_at(view, sink, i);
-            }
-        }
-        i += 1;
-    }
-}
-
 /// Checks `.lock()`, `.try_lock()`, `.read()`, `.try_read()`, `.write()`, `.try_write()` on
 /// unambiguously lock-shaped receivers with zero arguments. Never fires on `io::Read::read(buf)`,
 /// `io::Write::write(buf)`, or `fs::File::lock()` (`file.lock()`).
-fn check_method_at(view: &View<'_>, sink: &mut Sink<'_, '_>, i: usize, word: u16) {
+fn check_method_at(view: &View<'_, '_>, sink: &mut Sink<'_, '_>, i: usize, word: u16) {
     let is_mutex_method = matches!(word, W_LOCK | W_TRY_LOCK);
     let is_rw_method = matches!(word, W_READ | W_TRY_READ | W_WRITE | W_TRY_WRITE);
     if !is_mutex_method && !is_rw_method {
@@ -262,7 +228,7 @@ fn is_rwlock_receiver_name(name: &str) -> bool {
 
 /// True when `Lock` at `i` unambiguously refers to a shared memory lock (`bstd::sync::Lock`,
 /// `blaze_core::lock::Lock`, `Lock::new`, `Lock<T>` without a leading lifetime like `Lock<'io>`).
-fn is_shared_lock_usage(view: &View<'_>, i: usize, is_decl: bool) -> bool {
+fn is_shared_lock_usage(view: &View<'_, '_>, i: usize, is_decl: bool) -> bool {
     if has_sync_or_lock_prefix(view, i) {
         return true;
     }
@@ -295,7 +261,7 @@ fn is_shared_lock_usage(view: &View<'_>, i: usize, is_decl: bool) -> bool {
 
 /// True when token `i` is qualified by `sync::` / `lock::` directly (`bstd::sync::Lock`,
 /// `blaze_core::lock::ReadGuard`) or inside a `use ...::sync::{..., Lock}` / `use ...::lock::{...}` group.
-fn has_sync_or_lock_prefix(view: &View<'_>, i: usize) -> bool {
+fn has_sync_or_lock_prefix(view: &View<'_, '_>, i: usize) -> bool {
     if i >= 3 && view.colons(i - 2) && matches!(view.ident(i - 3), Some("sync" | "lock")) {
         return true;
     }
@@ -323,7 +289,7 @@ fn has_sync_or_lock_prefix(view: &View<'_>, i: usize) -> bool {
 
 /// True when `Mutex`/`RwLock` is a local binding name (`let Mutex = ...` / `let mut Mutex = ...`).
 #[inline]
-fn is_let_binding(view: &View<'_>, i: usize) -> bool {
+fn is_let_binding(view: &View<'_, '_>, i: usize) -> bool {
     (i >= 1 && view.tok(i - 1).is_some_and(|t| t.word() == W_LET))
         || (i >= 2
             && view.tok(i - 2).is_some_and(|t| t.word() == W_LET)
@@ -332,7 +298,7 @@ fn is_let_binding(view: &View<'_>, i: usize) -> bool {
 
 /// Computes one crisp span for a lock type/constructor site at `i` (never double-firing on
 /// `Arc<Mutex<T>>` / `Arc<RwLock<T>>` / `Arc<SpinLock<T>>`).
-fn lock_span(view: &View<'_>, i: usize) -> crate::Span {
+fn lock_span(view: &View<'_, '_>, i: usize) -> crate::Span {
     let start = path_start(view, i);
     // Optional leading `::` in `Arc<::std::sync::Mutex<T>>`.
     let before = if start >= 2 && view.colons(start - 2) { start - 2 } else { start };

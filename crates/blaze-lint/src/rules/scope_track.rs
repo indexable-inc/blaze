@@ -1,14 +1,10 @@
-//! Shared, zero-allocation scope, `#[allow]`/`#[expect]`, and loop-body tracking for module
-//! rules (`shared_lock`, `alloc_in_loop`, `pointer_chasing_collection`, `clone_in_loop`,
-//! `indexed_slice_loop`).
+//! Scope and attribute queries shared by token rules.
 //!
 //! No recursion, no heap allocation, `#![no_std]`, `#![forbid(unsafe_code)]`.
 
 use crate::engine::K;
 use crate::rules::View;
-use crate::sequences::{
-    W_ALLOW, W_AS, W_CONST, W_EXPECT, W_FN, W_FOR, W_IMPL, W_LOOP, W_MOD, W_TRAIT, W_WHILE,
-};
+use crate::sequences::{W_ALLOW, W_EXPECT};
 
 /// Fast O(1)-skipping check for whether token `target_idx` is suppressed by an active
 /// `#![allow/expect(..)]` or `#[allow/expect(..)]` attribute naming `blaze::<lint_name>`,
@@ -18,7 +14,7 @@ use crate::sequences::{
 /// `true`, jumps past every `{ ... }` block closing before `target_idx` in O(1) via
 /// `view.closing`, inspecting only attributes on the direct ancestor chain.
 #[inline]
-pub(crate) fn is_locally_allowed(view: &View<'_>, target_idx: usize, lint_name: &str) -> bool {
+pub(crate) fn is_locally_allowed(view: &View<'_, '_>, target_idx: usize, lint_name: &str) -> bool {
     if !view.saw_allow_attr {
         return false;
     }
@@ -26,7 +22,7 @@ pub(crate) fn is_locally_allowed(view: &View<'_>, target_idx: usize, lint_name: 
 }
 
 #[cold]
-fn is_locally_allowed_slow(view: &View<'_>, target_idx: usize, lint_name: &str) -> bool {
+fn is_locally_allowed_slow(view: &View<'_, '_>, target_idx: usize, lint_name: &str) -> bool {
     let limit = target_idx.min(view.len());
     let mut i = 0usize;
     // Bounded: `i` strictly increases each iteration up to `limit`.
@@ -68,260 +64,9 @@ fn is_locally_allowed_slow(view: &View<'_>, target_idx: usize, lint_name: &str) 
     false
 }
 
-/// Maximum tracked `{` brace nesting depth without heap allocation.
-const MAX_BLOCK_DEPTH: usize = 128;
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum FrameKind {
-    Normal,
-    LoopBody,
-    /// Nested item body (`fn`, `impl`, `trait`, `mod`) resets `loop_depth` so whole-file linting
-    /// matches item-by-item linting with holes (`whole == split`).
-    ItemBoundary { saved_loops: u32 },
-}
-
-#[derive(Clone, Copy)]
-struct BlockFrame {
-    kind: FrameKind,
-    allow_inside: bool,
-}
-
-impl BlockFrame {
-    const EMPTY: BlockFrame = BlockFrame { kind: FrameKind::Normal, allow_inside: false };
-}
-
-/// Result of inspecting a `#` token for `#[allow(...)]` / `#[expect(...)]` / `#![...]`.
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) enum AttrStep {
-    /// Token `i` does not start a valid attribute bracket.
-    NotAttr,
-    /// Unit-level `#![allow(blaze::<lint>)]` suppresses the entire unit.
-    AllowWholeUnit,
-    /// Valid attribute consumed; caller should jump `i` to this next token index.
-    SkipTo(usize),
-}
-
-/// Iterative, fixed-stack tracker for scoped `#[allow]`/`#[expect]` attributes and `for`/`while`/`loop` bodies.
-pub(crate) struct ScopeTrack {
-    stack: [BlockFrame; MAX_BLOCK_DEPTH],
-    depth: usize,
-    loop_depth: u32,
-    allow_block_depth: u32,
-    allow_until_tok: usize,
-    has_allow_until: bool,
-    pending_item: bool,
-    item_group_depth: u32,
-    in_impl_header: bool,
-    impl_group_depth: u32,
-    pending_loop_brace: bool,
-    in_while_cond: bool,
-    loop_group_depth: u32,
-}
-
-impl ScopeTrack {
-    pub(crate) const fn new() -> ScopeTrack {
-        ScopeTrack {
-            stack: [BlockFrame::EMPTY; MAX_BLOCK_DEPTH],
-            depth: 0,
-            loop_depth: 0,
-            allow_block_depth: 0,
-            allow_until_tok: 0,
-            has_allow_until: false,
-            pending_item: false,
-            item_group_depth: 0,
-            in_impl_header: false,
-            impl_group_depth: 0,
-            pending_loop_brace: false,
-            in_while_cond: false,
-            loop_group_depth: 0,
-        }
-    }
-
-    /// True while token `i` is suppressed by an active `#![allow]`/`#[allow]`/`#[expect]`.
-    #[inline]
-    pub(crate) const fn is_allowed(&self, i: usize) -> bool {
-        self.allow_block_depth > 0 || (self.has_allow_until && i <= self.allow_until_tok)
-    }
-
-    /// True while inside a `for`/`while`/`loop` body or a `while` condition.
-    #[inline]
-    pub(crate) const fn in_loop(&self) -> bool {
-        self.loop_depth > 0 || self.in_while_cond
-    }
-
-    /// True while scanning the header of an `impl` block before its `for` / `{`.
-    #[inline]
-    pub(crate) const fn in_impl_header(&self) -> bool {
-        self.in_impl_header && self.impl_group_depth == 0
-    }
-
-    /// Processes an attribute starting at `#` (`i`). Always skips past valid `[...]` brackets so
-    /// attribute contents never false-trigger code rules.
-    pub(crate) fn step_attr(&mut self, view: &View<'_>, i: usize, lint_name: &str) -> AttrStep {
-        if !view.punct(i, b'#') {
-            return AttrStep::NotAttr;
-        }
-        let inner = view.punct(i + 1, b'!');
-        let open_at = if inner { i + 2 } else { i + 1 };
-        if !view.punct(open_at, b'[') {
-            return AttrStep::NotAttr;
-        }
-        let Some(close) = view.closing(open_at) else {
-            return AttrStep::NotAttr;
-        };
-        if attr_allows_lint(view, open_at, close, lint_name) {
-            if inner {
-                if self.depth == 0 {
-                    return AttrStep::AllowWholeUnit;
-                }
-                if let Some(top) = self.depth.checked_sub(1).and_then(|idx| self.stack.get_mut(idx)) {
-                    if !top.allow_inside {
-                        top.allow_inside = true;
-                        self.allow_block_depth = self.allow_block_depth.saturating_add(1);
-                    }
-                }
-            } else {
-                let end = annotated_end(view, close + 1);
-                if !self.has_allow_until || end > self.allow_until_tok {
-                    self.allow_until_tok = end;
-                    self.has_allow_until = true;
-                }
-            }
-        }
-        AttrStep::SkipTo(close + 1)
-    }
-
-    /// Updates block, item, and loop state for token `i` (call once per non-attribute token).
-    pub(crate) fn step_token(&mut self, view: &View<'_>, i: usize) {
-        let Some(tok) = view.tok(i) else { return };
-        match tok.k {
-            K::P(b'(' | b'[') => {
-                if self.pending_item {
-                    self.item_group_depth = self.item_group_depth.saturating_add(1);
-                }
-                if self.in_impl_header {
-                    self.impl_group_depth = self.impl_group_depth.saturating_add(1);
-                }
-                if self.pending_loop_brace {
-                    self.loop_group_depth = self.loop_group_depth.saturating_add(1);
-                }
-            }
-            K::P(b')' | b']') => {
-                if self.pending_item {
-                    self.item_group_depth = self.item_group_depth.saturating_sub(1);
-                }
-                if self.in_impl_header {
-                    self.impl_group_depth = self.impl_group_depth.saturating_sub(1);
-                }
-                if self.pending_loop_brace {
-                    self.loop_group_depth = self.loop_group_depth.saturating_sub(1);
-                }
-            }
-            K::P(b';') => {
-                if self.pending_item && self.item_group_depth == 0 {
-                    self.pending_item = false;
-                }
-                if self.in_impl_header && self.impl_group_depth == 0 {
-                    self.in_impl_header = false;
-                }
-                if self.pending_loop_brace && self.loop_group_depth == 0 {
-                    self.pending_loop_brace = false;
-                    self.in_while_cond = false;
-                }
-            }
-            K::P(b'{') => {
-                let kind = if self.pending_item && self.item_group_depth == 0 {
-                    let saved_loops = self.loop_depth;
-                    self.loop_depth = 0;
-                    self.pending_item = false;
-                    self.in_impl_header = false;
-                    self.pending_loop_brace = false;
-                    self.in_while_cond = false;
-                    FrameKind::ItemBoundary { saved_loops }
-                } else if self.pending_loop_brace && self.loop_group_depth == 0 {
-                    self.pending_loop_brace = false;
-                    self.in_while_cond = false;
-                    self.loop_depth = self.loop_depth.saturating_add(1);
-                    FrameKind::LoopBody
-                } else {
-                    FrameKind::Normal
-                };
-                if let Some(slot) = self.stack.get_mut(self.depth) {
-                    *slot = BlockFrame { kind, allow_inside: false };
-                }
-                self.depth += 1;
-            }
-            K::P(b'}') => {
-                if self.depth > 0 {
-                    self.depth -= 1;
-                    if let Some(&frame) = self.stack.get(self.depth) {
-                        if frame.allow_inside {
-                            self.allow_block_depth = self.allow_block_depth.saturating_sub(1);
-                        }
-                        match frame.kind {
-                            FrameKind::LoopBody => {
-                                self.loop_depth = self.loop_depth.saturating_sub(1);
-                            }
-                            FrameKind::ItemBoundary { saved_loops } => {
-                                self.loop_depth = saved_loops;
-                            }
-                            FrameKind::Normal => {}
-                        }
-                    }
-                }
-            }
-            K::Ident => match tok.word() {
-                W_FN => {
-                    // Only item `fn name`, never `fn(u32)` function pointer types.
-                    if view.ident(i + 1).is_some() {
-                        self.pending_item = true;
-                        self.item_group_depth = 0;
-                    }
-                }
-                W_IMPL => {
-                    self.pending_item = true;
-                    self.item_group_depth = 0;
-                    self.in_impl_header = true;
-                    self.impl_group_depth = 0;
-                }
-                W_TRAIT | W_MOD => {
-                    self.pending_item = true;
-                    self.item_group_depth = 0;
-                }
-                W_FOR => {
-                    if self.in_impl_header && self.impl_group_depth == 0 {
-                        // `impl Trait for Type` is not a loop.
-                        self.in_impl_header = false;
-                    } else if view.punct(i + 1, b'<')
-                        || view.tok(i + 1).is_some_and(|n| n.word() == W_CONST)
-                    {
-                        // `for<'a>` HRTB or `for const` comptime unroll is not a runtime loop.
-                    } else {
-                        self.pending_loop_brace = true;
-                        self.in_while_cond = false;
-                        self.loop_group_depth = 0;
-                    }
-                }
-                W_WHILE => {
-                    self.pending_loop_brace = true;
-                    self.in_while_cond = true;
-                    self.loop_group_depth = 0;
-                }
-                W_LOOP => {
-                    self.pending_loop_brace = true;
-                    self.in_while_cond = false;
-                    self.loop_group_depth = 0;
-                }
-                _ => {}
-            },
-            _ => {}
-        }
-    }
-}
-
 /// True when `view[open_bracket + 1 .. close_bracket]` contains `allow(..)` or `expect(..)` naming
 /// `blaze::<lint_name>`, `<lint_name>`, or `blaze::general` (directly or inside `cfg_attr`).
-fn attr_allows_lint(view: &View<'_>, open_bracket: usize, close_bracket: usize, lint_name: &str) -> bool {
+fn attr_allows_lint(view: &View<'_, '_>, open_bracket: usize, close_bracket: usize, lint_name: &str) -> bool {
     let mut k = open_bracket + 1;
     // Bounded: advances `k` strictly up to `close_bracket`.
     while k < close_bracket {
@@ -355,7 +100,7 @@ fn attr_allows_lint(view: &View<'_>, open_bracket: usize, close_bracket: usize, 
 }
 
 /// Inclusive last token index covered by an outer attribute whose `]` is at `at - 1`.
-pub(crate) fn annotated_end(view: &View<'_>, mut at: usize) -> usize {
+pub(crate) fn annotated_end(view: &View<'_, '_>, mut at: usize) -> usize {
     let len = view.len();
     // 1. Skip chained outer attributes `#[...]`.
     // Bounded: advances `at` strictly past each attribute.
@@ -499,12 +244,12 @@ pub(crate) fn annotated_end(view: &View<'_>, mut at: usize) -> usize {
 
 /// True when token `i` immediately follows a single `.` (not `..`), read in O(1) from `Tok::flags`.
 #[inline]
-pub(crate) fn is_method_at(view: &View<'_>, i: usize) -> bool {
+pub(crate) fn is_method_at(view: &View<'_, '_>, i: usize) -> bool {
     view.tok(i).is_some_and(|t| t.after_dot())
 }
 
 /// Walks backward across `ident::` segments ending at `i`, returning the first token index of the path.
-pub(crate) fn path_start(view: &View<'_>, mut i: usize) -> usize {
+pub(crate) fn path_start(view: &View<'_, '_>, mut i: usize) -> usize {
     // Bounded: `i` strictly decreases by 3 each step.
     while i >= 3 && view.colons(i - 2) && view.ident(i - 3).is_some() {
         i -= 3;
@@ -513,7 +258,7 @@ pub(crate) fn path_start(view: &View<'_>, mut i: usize) -> usize {
 }
 
 /// Finds the matching `>` for `<` at `open`, tracking nested angle brackets and delimited groups.
-pub(crate) fn matching_angle_close(view: &View<'_>, open: usize) -> Option<usize> {
+pub(crate) fn matching_angle_close(view: &View<'_, '_>, open: usize) -> Option<usize> {
     if !view.punct(open, b'<') {
         return None;
     }
@@ -545,7 +290,6 @@ pub(crate) fn matching_angle_close(view: &View<'_>, open: usize) -> Option<usize
 /// True when token `i` is the declared name after `struct`, `enum`, `union`, `trait`, `mod`, `fn`,
 /// `type`, or an alias target after `as` (read in O(1) from `Tok::flags`).
 #[inline]
-pub(crate) fn is_decl_name(view: &View<'_>, i: usize) -> bool {
-    let _ = W_AS;
+pub(crate) fn is_decl_name(view: &View<'_, '_>, i: usize) -> bool {
     view.tok(i).is_some_and(|t| t.is_decl_name())
 }

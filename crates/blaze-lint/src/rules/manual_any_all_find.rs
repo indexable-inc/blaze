@@ -16,8 +16,7 @@
 
 use crate::engine::K;
 use crate::rules::func_scan::{
-    find_for_in_kw, find_stmt_semi, is_for_loop_start, is_indexed_len_loop, parse_let_binding_name,
-    range_has_assignment, range_has_early_exit, range_mentions_ident, skip_let_type_to_eq,
+    Binding, find_stmt_semi, range_has_assignment, range_has_early_exit, range_mentions_ident,
 };
 use crate::rules::scope_track::is_locally_allowed;
 use crate::rules::{Kind, Module, Sink, View, find_loop_body_open};
@@ -50,164 +49,23 @@ pub(crate) const RULE: Module = Module {
                       (`#[allow(blaze::manual_any_all_find)]` to silence)",
         },
     ],
-    check,
 };
 
 const MANUAL_ANY: u8 = 0;
 const MANUAL_ALL: u8 = 1;
 const MANUAL_FIND: u8 = 2;
 
-const MAX_VARS: usize = 32;
-const MAX_FN_DEPTH: usize = 32;
-
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum InitKind {
+pub(super) enum InitKind {
     False,
     True,
     NoneVal,
 }
 
-#[derive(Clone, Copy)]
-struct FlagVar<'u> {
-    name: &'u str,
-    kind: InitKind,
-    let_idx: usize,
-    block_depth: usize,
-    fn_depth: usize,
-}
-
-impl<'u> FlagVar<'u> {
-    const EMPTY: FlagVar<'static> =
-        FlagVar { name: "", kind: InitKind::False, let_idx: 0, block_depth: 0, fn_depth: 0 };
-}
-
-pub(crate) fn check(view: &View<'_>, sink: &mut Sink<'_, '_>) {
-    let len = view.len();
-    let mut vars = [FlagVar::EMPTY; MAX_VARS];
-    let mut vars_len = 0usize;
-    let mut fn_depths = [0usize; MAX_FN_DEPTH];
-    let mut fn_depth = 0usize;
-    let mut block_depth = 0usize;
-    let mut pending_item = false;
-    let mut item_group = 0u32;
-
-    let mut i = 0usize;
-    // Bounded: advances `i` by 1 each iteration up to `len`.
-    while i < len {
-        let Some(tok) = view.tok(i) else { break };
-        if tok.in_attr() {
-            i += 1;
-            continue;
-        }
-        match tok.k {
-            K::P(b'(' | b'[') => {
-                if pending_item {
-                    item_group = item_group.saturating_add(1);
-                }
-            }
-            K::P(b')' | b']') => {
-                if pending_item {
-                    item_group = item_group.saturating_sub(1);
-                }
-            }
-            K::P(b';') => {
-                if pending_item && item_group == 0 {
-                    pending_item = false;
-                }
-            }
-            K::P(b'{') => {
-                if pending_item && item_group == 0 {
-                    if i > 0 && view.is_ident(i - 1, "const") {
-                        block_depth += 1;
-                    } else {
-                        pending_item = false;
-                        block_depth += 1;
-                        if fn_depth < MAX_FN_DEPTH {
-                            fn_depths[fn_depth] = block_depth;
-                            fn_depth += 1;
-                        }
-                    }
-                } else {
-                    block_depth += 1;
-                }
-            }
-            K::P(b'}') => {
-                let mut a = 0;
-                // Bounded: at most `MAX_VARS` entries.
-                while a < vars_len {
-                    if vars[a].block_depth >= block_depth {
-                        vars[a] = vars[vars_len - 1];
-                        vars_len -= 1;
-                    } else {
-                        a += 1;
-                    }
-                }
-                if fn_depth > 0 && fn_depths[fn_depth - 1] == block_depth {
-                    fn_depth -= 1;
-                }
-                block_depth = block_depth.saturating_sub(1);
-            }
-            K::Ident if !tok.after_dot() && !tok.after_colons() => match view.str_at(i) {
-                "fn" if view.ident(i + 1).is_some() => {
-                    pending_item = true;
-                    item_group = 0;
-                }
-                "impl" | "trait" | "mod" => {
-                    pending_item = true;
-                    item_group = 0;
-                }
-                "let" => {
-                    if let Some((name, kind)) = parse_flag_or_none_let(view, i) {
-                        let mut updated = false;
-                        let mut a = 0;
-                        // Bounded: at most `MAX_VARS` entries.
-                        while a < vars_len {
-                            if vars[a].fn_depth == fn_depth && vars[a].name == name {
-                                vars[a] = FlagVar { name, kind, let_idx: i, block_depth, fn_depth };
-                                updated = true;
-                                break;
-                            }
-                            a += 1;
-                        }
-                        if !updated && vars_len < MAX_VARS {
-                            vars[vars_len] = FlagVar { name, kind, let_idx: i, block_depth, fn_depth };
-                            vars_len += 1;
-                        }
-                    } else if let Some(shadowed) = parse_let_binding_name(view, i) {
-                        let mut a = 0;
-                        // Bounded: at most `MAX_VARS` entries.
-                        while a < vars_len {
-                            if vars[a].fn_depth == fn_depth && vars[a].name == shadowed {
-                                vars[a] = vars[vars_len - 1];
-                                vars_len -= 1;
-                            } else {
-                                a += 1;
-                            }
-                        }
-                    }
-                }
-                "for" if is_for_loop_start(view, i) => {
-                    if vars_len > 0
-                        && let Some(body_open) = find_loop_body_open(view, i + 1)
-                        && let Some(body_close) = view.closing(body_open)
-                        && find_for_in_kw(view, i, body_open).is_some()
-                        && !is_indexed_len_loop(view, i, body_open, body_close)
-                    {
-                        check_for_loop(view, sink, &vars[..vars_len], fn_depth, i, body_open, body_close);
-                    }
-                }
-                _ => {}
-            },
-            _ => {}
-        }
-        i += 1;
-    }
-}
-
-fn check_for_loop(
-    view: &View<'_>,
+pub(super) fn check_for_loop(
+    view: &View<'_, '_>,
     sink: &mut Sink<'_, '_>,
-    vars: &[FlagVar<'_>],
+    vars: &[Binding<'_, InitKind>],
     fn_depth: usize,
     for_idx: usize,
     body_open: usize,
@@ -230,7 +88,7 @@ fn check_for_loop(
         {
             continue;
         }
-        if !matches_then_assign_break(view, then_open + 1, then_close, var.name, var.kind) {
+        if !matches_then_assign_break(view, then_open + 1, then_close, var.name, var.data) {
             continue;
         }
         if is_locally_allowed(view, var.let_idx, "manual_any_all_find")
@@ -238,7 +96,7 @@ fn check_for_loop(
         {
             return;
         }
-        let kind = match var.kind {
+        let kind = match var.data {
             InitKind::False => MANUAL_ANY,
             InitKind::True => MANUAL_ALL,
             InitKind::NoneVal => MANUAL_FIND,
@@ -248,32 +106,23 @@ fn check_for_loop(
     }
 }
 
-/// Parses `let mut <name> [: <ty>] = false | true | [Option::]None;`.
-fn parse_flag_or_none_let<'u>(view: &View<'u>, let_idx: usize) -> Option<(&'u str, InitKind)> {
-    if !view.is_ident(let_idx + 1, "mut") {
-        return None;
-    }
-    let name = view.ident(let_idx + 2)?;
-    if name == "_" {
-        return None;
-    }
-    let eq = skip_let_type_to_eq(view, let_idx + 3)?;
-    let val = eq + 1;
+/// Recognizes the complete initializer `false | true | [Option::]None;`.
+pub(super) fn flag_initializer(view: &View<'_, '_>, val: usize) -> Option<InitKind> {
     if view.is_ident(val, "false") && view.punct(val + 1, b';') {
-        return Some((name, InitKind::False));
+        return Some(InitKind::False);
     }
     if view.is_ident(val, "true") && view.punct(val + 1, b';') {
-        return Some((name, InitKind::True));
+        return Some(InitKind::True);
     }
     if view.is_ident(val, "None") && view.punct(val + 1, b';') {
-        return Some((name, InitKind::NoneVal));
+        return Some(InitKind::NoneVal);
     }
     if view.is_ident(val, "Option")
         && view.colons(val + 1)
         && view.is_ident(val + 3, "None")
         && view.punct(val + 4, b';')
     {
-        return Some((name, InitKind::NoneVal));
+        return Some(InitKind::NoneVal);
     }
     None
 }
@@ -281,7 +130,7 @@ fn parse_flag_or_none_let<'u>(view: &View<'u>, let_idx: usize) -> Option<(&'u st
 /// Matches a loop body `from..to` that consists solely of `if <cond> { <then> }` (no `else` branch,
 /// optional trailing `;`). Returns `(check_expr_from, check_expr_to, then_open, then_close)`,
 /// handling both `if <cond>` and `if let <pat> = <expr>`.
-fn match_sole_if_no_else(view: &View<'_>, from: usize, to: usize) -> Option<(usize, usize, usize, usize)> {
+fn match_sole_if_no_else(view: &View<'_, '_>, from: usize, to: usize) -> Option<(usize, usize, usize, usize)> {
     if from >= to || !view.is_ident(from, "if") {
         return None;
     }
@@ -332,7 +181,7 @@ fn match_sole_if_no_else(view: &View<'_>, from: usize, to: usize) -> Option<(usi
 /// Matches `<then_from..then_to>` consisting solely of `<name> = <flipped>; break[;]` (with no
 /// break label or break value).
 fn matches_then_assign_break(
-    view: &View<'_>,
+    view: &View<'_, '_>,
     from: usize,
     to: usize,
     name: &str,
@@ -368,7 +217,7 @@ fn matches_then_assign_break(
 }
 
 /// Matches `Some(<inner>)` or `Option::Some(<inner>)` across `from..to` with pure `<inner>`.
-fn matches_some_value(view: &View<'_>, from: usize, to: usize, var_name: &str) -> bool {
+fn matches_some_value(view: &View<'_, '_>, from: usize, to: usize, var_name: &str) -> bool {
     let mut cur = from;
     if cur + 3 < to && view.is_ident(cur, "Option") && view.colons(cur + 1) {
         cur += 3;

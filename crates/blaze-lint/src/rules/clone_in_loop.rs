@@ -23,7 +23,6 @@ pub(crate) const RULE: Module = Module {
                   iteration: prefer borrowing `&T`, `Copy` handles/IDs, or `Soa<T>` \
                   (`#[allow(blaze::clone_in_loop)]` to silence)",
     }],
-    check,
 };
 
 const CLONE_IN_LOOP: u8 = 0;
@@ -31,7 +30,7 @@ const CLONE_IN_LOOP: u8 = 0;
 /// Fused single-pass entry point called from `Pass::on_word` on `W_CLONE` when
 /// `tok.in_loop() && !tok.in_attr()`.
 #[inline]
-pub(crate) fn check_at(view: &View<'_>, sink: &mut Sink<'_, '_>, i: usize) {
+pub(crate) fn check_at(view: &View<'_, '_>, sink: &mut Sink<'_, '_>, i: usize) {
     let Some(tok) = view.tok(i) else { return };
     if tok.after_dot() && view.punct(i + 1, b'(') && view.punct(i + 2, b')') {
         if !is_locally_allowed(view, i, "clone_in_loop") {
@@ -45,22 +44,6 @@ pub(crate) fn check_at(view: &View<'_>, sink: &mut Sink<'_, '_>, i: usize) {
     {
         let start = path_start(view, i - 3);
         sink.report(view.span(start, i), CLONE_IN_LOOP);
-    }
-}
-
-pub(crate) fn check(view: &View<'_>, sink: &mut Sink<'_, '_>) {
-    let len = view.len();
-    let mut i = 0;
-    // Bounded: one turn per token.
-    while i < len {
-        if let Some(tok) = view.tok(i)
-            && tok.in_loop()
-            && !tok.in_attr()
-            && tok.word() == W_CLONE
-        {
-            check_at(view, sink, i);
-        }
-        i += 1;
     }
 }
 

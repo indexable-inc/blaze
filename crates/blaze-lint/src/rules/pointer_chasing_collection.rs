@@ -37,7 +37,6 @@ pub(crate) const RULE: Module = Module {
                       (`#[allow(blaze::pointer_chasing_collection)]` to silence)",
         },
     ],
-    check,
 };
 
 const LINKED_LIST: u8 = 0;
@@ -56,7 +55,7 @@ const VEC_CONTAINERS: [&str; 8] = [
 
 /// Fused single-pass entry point called from `Pass::on_word` on `W_LINKED_LIST | W_BOX` when `!t.in_attr()`.
 #[inline]
-pub(crate) fn check_at(view: &View<'_>, sink: &mut Sink<'_, '_>, i: usize, word_id: u16) {
+pub(crate) fn check_at(view: &View<'_, '_>, sink: &mut Sink<'_, '_>, i: usize, word_id: u16) {
     let Some(tok) = view.tok(i) else { return };
     if tok.after_dot() || tok.is_decl_name() {
         return;
@@ -73,22 +72,7 @@ pub(crate) fn check_at(view: &View<'_>, sink: &mut Sink<'_, '_>, i: usize, word_
     }
 }
 
-pub(crate) fn check(view: &View<'_>, sink: &mut Sink<'_, '_>) {
-    let len = view.len();
-    let mut i = 0;
-    // Bounded: one turn per token.
-    while i < len {
-        if let Some(tok) = view.tok(i)
-            && !tok.in_attr()
-            && matches!(tok.word(), W_LINKED_LIST | W_BOX)
-        {
-            check_at(view, sink, i, tok.word());
-        }
-        i += 1;
-    }
-}
-
-fn linked_list_span(view: &View<'_>, i: usize) -> crate::Span {
+fn linked_list_span(view: &View<'_, '_>, i: usize) -> crate::Span {
     let start = path_start(view, i);
     if view.colons(i + 1) {
         if view.punct(i + 3, b'<') {
@@ -113,7 +97,7 @@ fn linked_list_span(view: &View<'_>, i: usize) -> crate::Span {
 /// When `Box` at `i` is `Box<dyn ...>` (or `Box<(dyn ...)>`) directly as an element type of a
 /// `Vec`/`AVec`/`VecDeque` (e.g. `Vec<Box<dyn Trait>>` or `AVec<'a, Box<dyn Trait>>`), returns
 /// the span of the enclosing `Vec<Box<dyn ...>>`.
-fn vec_box_dyn_span(view: &View<'_>, i: usize) -> Option<crate::Span> {
+fn vec_box_dyn_span(view: &View<'_, '_>, i: usize) -> Option<crate::Span> {
     if !view.punct(i + 1, b'<') {
         return None;
     }

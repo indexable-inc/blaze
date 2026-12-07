@@ -12,6 +12,8 @@
 //! `#![allow(blaze::dyn_dispatch_in_hot_loop)]`.
 
 use crate::engine::K;
+use blaze_own::{Alloc, DropWith, cap::Vec};
+
 use crate::rules::scope_track::is_locally_allowed;
 use crate::rules::{Kind, Module, Sink, View, find_fn_parts, find_loop_body_open, fn_has_gpu_attr, nested_item_end};
 use crate::{Rule, Template, TestBits};
@@ -39,7 +41,6 @@ pub(crate) const RULE: Module = Module {
                       to silence)",
         },
     ],
-    check,
 };
 
 const DYN_IN_LOOP: u8 = 0;
@@ -75,195 +76,133 @@ impl Reported {
     }
 }
 
-pub(crate) fn check(view: &View<'_>, sink: &mut Sink<'_, '_>) {
-    let len = view.len();
-    let mut reported = Reported::new();
-    let mut i = 0usize;
-    // Bounded: advances `i` by 1 each iteration up to `len`.
-    while i < len {
-        if let Some(tok) = view.tok(i)
-            && !tok.in_attr()
-        {
-            if !tok.after_dot()
-                && !tok.after_colons()
-                && view.is_ident(i, "fn")
-                && let Some((params_open, params_close, body_open, body_close)) = find_fn_parts(view, i)
-            {
-                let is_gpu = fn_has_gpu_attr(view, i, &["kernel", "fragment", "vertex"]);
-                if is_gpu {
-                    check_gpu_fn(view, sink, params_open + 1, body_open, body_close, &mut reported);
-                } else {
-                    check_cpu_fn(view, sink, params_open + 1, params_close, body_open + 1, body_close, &mut reported);
-                }
-            } else if tok.in_loop() && is_dyn_keyword(view, i) {
-                if !is_locally_allowed(view, i, "dyn_dispatch_in_hot_loop") && reported.record(i) {
-                    sink.report(view.span(i, i + 1), DYN_IN_LOOP);
-                }
-            }
-        }
-        i += 1;
-    }
-}
-
-/// Checks a `#[gpu::kernel]` / `#[gpu::fragment]` / `#[gpu::vertex]` signature and body for any
-/// `dyn` trait object.
-fn check_gpu_fn(
-    view: &View<'_>,
-    sink: &mut Sink<'_, '_>,
+struct Frame<'u> {
     sig_from: usize,
-    body_open: usize,
-    body_close: usize,
-    reported: &mut Reported,
-) {
-    // 1. Signature (parameters + return type).
-    let mut k = sig_from;
-    // Bounded: scans `sig_from..body_open`.
-    while k < body_open {
-        if is_dyn_keyword(view, k)
-            && !is_locally_allowed(view, k, "dyn_dispatch_in_hot_loop")
-            && reported.record(k)
-        {
-            sink.report(view.span(k, k + 1), DYN_IN_GPU_SHADER);
-        }
-        k += 1;
-    }
-
-    // 2. Body (skipping nested items for `whole == split`).
-    let mut k = body_open + 1;
-    // Bounded: `k` strictly increases up to `body_close`.
-    while k < body_close {
-        if let Some(end) = nested_item_end(view, k) {
-            k = (end + 1).min(body_close);
-            continue;
-        }
-        if is_dyn_keyword(view, k)
-            && !is_locally_allowed(view, k, "dyn_dispatch_in_hot_loop")
-            && reported.record(k)
-        {
-            sink.report(view.span(k, k + 1), DYN_IN_GPU_SHADER);
-        }
-        k += 1;
-    }
+    open: usize,
+    close: usize,
+    skip_to: usize,
+    gpu: bool,
+    vars: [&'u str; MAX_DYN_VARS],
+    vars_len: usize,
 }
 
-/// Checks a CPU function for `dyn` parameters/locals called inside a runtime loop body, and direct
-/// `dyn` casts/trait objects inside loops.
-fn check_cpu_fn(
-    view: &View<'_>,
-    sink: &mut Sink<'_, '_>,
-    params_from: usize,
-    params_to: usize,
-    body_from: usize,
-    body_to: usize,
-    reported: &mut Reported,
-) {
-    let mut dyn_vars = [""; MAX_DYN_VARS];
-    let mut dyn_len = collect_dyn_params(view, params_from, params_to, &mut dyn_vars);
+struct Iteration<'u> {
+    function: usize,
+    open: usize,
+    close: usize,
+    item: &'u str,
+}
 
-    let mut k = body_from;
-    // Bounded: `k` strictly increases up to `body_to`.
-    while k < body_to {
-        if let Some(end) = nested_item_end(view, k) {
-            k = (end + 1).min(body_to);
-            continue;
+pub(crate) struct Stream<'u> {
+    frames: Vec<Frame<'u>>,
+    loops: Vec<Iteration<'u>>,
+    reported: Reported,
+}
+
+impl<'u> Stream<'u> {
+    pub(crate) fn new() -> Self {
+        Self { frames: Vec::new(), loops: Vec::new(), reported: Reported::new() }
+    }
+
+    pub(crate) fn finish(self, alloc: Alloc<'_>) {
+        self.frames.drop_with(alloc);
+        self.loops.drop_with(alloc);
+    }
+
+    pub(crate) fn token(&mut self, view: &View<'u, '_>, sink: &mut Sink<'_, '_>, i: usize) {
+        while self.frames.last().is_some_and(|frame| i >= frame.close) {
+            self.frames.pop();
         }
-        let Some(tok) = view.tok(k) else { break };
+        while self.loops.last().is_some_and(|entry| i >= entry.close) {
+            self.loops.pop();
+        }
+        let Some(tok) = view.tok(i) else { return };
         if tok.in_attr() {
-            k += 1;
-            continue;
+            return;
         }
-
-        // Track local `let [mut] <v>: ... dyn ... = ...;` bindings.
-        if !tok.after_dot() && !tok.after_colons() && view.is_ident(k, "let") {
-            if let Some(name) = parse_dyn_let_binding(view, k, body_to)
-                && !dyn_vars[..dyn_len].contains(&name)
-                && dyn_len < MAX_DYN_VARS
-            {
-                dyn_vars[dyn_len] = name;
-                dyn_len += 1;
+        let dyn_token = is_dyn_keyword(view, i);
+        let mut kind = (tok.in_loop() && dyn_token).then_some((DYN_IN_LOOP, i + 1));
+        if let Some(frame) = self.frames.last_mut() {
+            if frame.gpu && i >= frame.sig_from && i < frame.open && dyn_token {
+                kind = Some((DYN_IN_GPU_SHADER, i + 1));
+            } else if i > frame.open && i >= frame.skip_to {
+                if let Some(end) = nested_item_end(view, i) {
+                    frame.skip_to = end + 1;
+                } else if frame.gpu && dyn_token {
+                    kind = Some((DYN_IN_GPU_SHADER, i + 1));
+                } else if !frame.gpu {
+                    if !tok.after_dot() && !tok.after_colons() {
+                        if view.is_ident(i, "let")
+                            && let Some(name) = parse_dyn_let_binding(view, i, frame.close)
+                            && frame.vars_len < MAX_DYN_VARS
+                            && !frame.vars[..frame.vars_len].contains(&name)
+                        {
+                            frame.vars[frame.vars_len] = name;
+                            frame.vars_len += 1;
+                        }
+                        if !tok.in_impl_hdr() && view.is_ident(i, "for") && frame.vars_len > 0
+                            && let Some(item) = view.ident(i + 1)
+                            && item != "const" && item != "_"
+                            && view.is_ident(i + 2, "in")
+                            && let Some(open) = find_loop_body_open(view, i + 3)
+                            && open < frame.close
+                            && let Some(close) = view.closing(open)
+                            && iter_uses_dyn_var(view, i + 3, open, &frame.vars[..frame.vars_len])
+                        {
+                            with alloc = sink.alloc {
+                                self.loops.push(Iteration { function: frame.open, open, close: close.min(frame.close), item });
+                            }
+                        }
+                        if !tok.is_decl_name()
+                            && let Some(name) = view.ident(i)
+                        {
+                            let iteration_end = self.loops.iter().find_map(|entry| {
+                                (entry.function == frame.open && i > entry.open && i < entry.close && name == entry.item)
+                                    .then(|| dyn_call_end(view, i, entry.close)).flatten()
+                            });
+                            let end = iteration_end.or_else(|| {
+                                if tok.in_loop() && frame.vars[..frame.vars_len].contains(&name) {
+                                    dyn_call_end(view, i, frame.close)
+                                } else {
+                                    None
+                                }
+                            });
+                            if let Some(end) = end {
+                                kind = Some((DYN_IN_LOOP, end));
+                            }
+                        }
+                    }
+                    if tok.in_loop() && dyn_token {
+                        frame.skip_to = i + 2;
+                        if kind.is_none() {
+                            kind = Some((DYN_IN_LOOP, i + 1));
+                        }
+                    }
+                }
             }
         }
-
-        // Track `for <item> in <dyn_slice>[.iter() | .iter_mut()] { ... }` where `<dyn_slice>` holds `dyn`.
-        if !tok.after_dot()
-            && !tok.after_colons()
-            && !tok.in_impl_hdr()
-            && view.is_ident(k, "for")
-            && dyn_len > 0
-            && let Some(item_name) = view.ident(k + 1)
-            && item_name != "const"
-            && item_name != "_"
-            && view.is_ident(k + 2, "in")
-            && let Some(loop_open) = find_loop_body_open(view, k + 3)
-            && loop_open < body_to
-            && let Some(loop_close) = view.closing(loop_open)
-            && iter_uses_dyn_var(view, k + 3, loop_open, &dyn_vars[..dyn_len])
+        if let Some((kind, end)) = kind
+            && !is_locally_allowed(view, i, "dyn_dispatch_in_hot_loop")
+            && self.reported.record(i)
         {
-            check_dyn_var_calls_in_range(view, sink, loop_open + 1, loop_close.min(body_to), item_name, reported);
+            sink.report(view.span(i, end), kind);
         }
-
-        // Direct `dyn` keyword inside a runtime loop body (`as &dyn Trait`, `Box<dyn Trait>`, ...).
-        if tok.in_loop() && is_dyn_keyword(view, k) {
-            if !is_locally_allowed(view, k, "dyn_dispatch_in_hot_loop") && reported.record(k) {
-                sink.report(view.span(k, k + 1), DYN_IN_LOOP);
-            }
-            k += 2;
-            continue;
-        }
-
-        // Calls on a `dyn` parameter or local inside a runtime loop body.
-        if tok.in_loop()
-            && dyn_len > 0
-            && !tok.after_dot()
-            && !tok.after_colons()
-            && !tok.is_decl_name()
-            && let Some(name) = view.ident(k)
-            && dyn_vars[..dyn_len].contains(&name)
-            && let Some(call_end) = dyn_call_end(view, k, body_to)
+        if !tok.after_dot() && !tok.after_colons() && view.is_ident(i, "fn")
+            && let Some((params_open, params_close, open, close)) = find_fn_parts(view, i)
         {
-            if !is_locally_allowed(view, k, "dyn_dispatch_in_hot_loop") && reported.record(k) {
-                sink.report(view.span(k, call_end), DYN_IN_LOOP);
+            let gpu = fn_has_gpu_attr(view, i, &["kernel", "fragment", "vertex"]);
+            let mut vars = [""; MAX_DYN_VARS];
+            let vars_len = if gpu { 0 } else { collect_dyn_params(view, params_open + 1, params_close, &mut vars) };
+            with alloc = sink.alloc {
+                self.frames.push(Frame { sig_from: params_open + 1, open, close, skip_to: 0, gpu, vars, vars_len });
             }
         }
-
-        k += 1;
-    }
-}
-
-fn check_dyn_var_calls_in_range(
-    view: &View<'_>,
-    sink: &mut Sink<'_, '_>,
-    from: usize,
-    to: usize,
-    var_name: &str,
-    reported: &mut Reported,
-) {
-    let mut k = from;
-    // Bounded: `k` strictly increases up to `to`.
-    while k < to {
-        if let Some(end) = nested_item_end(view, k) {
-            k = (end + 1).min(to);
-            continue;
-        }
-        if let Some(tok) = view.tok(k)
-            && !tok.in_attr()
-            && !tok.after_dot()
-            && !tok.after_colons()
-            && !tok.is_decl_name()
-            && view.is_ident(k, var_name)
-            && let Some(call_end) = dyn_call_end(view, k, to)
-            && !is_locally_allowed(view, k, "dyn_dispatch_in_hot_loop")
-            && reported.record(k)
-        {
-            sink.report(view.span(k, call_end), DYN_IN_LOOP);
-        }
-        k += 1;
     }
 }
 
 /// If `<var>` at `k` is invoked directly (`var(...)`) or via a method (`var.method(...)`),
 /// returns the inclusive end token index of the callee head (`(` or `method`).
-fn dyn_call_end(view: &View<'_>, k: usize, limit: usize) -> Option<usize> {
+fn dyn_call_end(view: &View<'_, '_>, k: usize, limit: usize) -> Option<usize> {
     if k + 1 < limit && view.punct(k + 1, b'(') {
         return Some(k + 1);
     }
@@ -281,7 +220,7 @@ fn dyn_call_end(view: &View<'_>, k: usize, limit: usize) -> Option<usize> {
 /// Collects parameter names whose declared type contains a `dyn` trait object (`&dyn ...`,
 /// `&mut dyn ...`, `&uniq dyn ...`, `Box<dyn ...>`, `&[&dyn ...]`, ...).
 fn collect_dyn_params<'u>(
-    view: &View<'u>,
+    view: &View<'u, '_>,
     from: usize,
     to: usize,
     out: &mut [&'u str; MAX_DYN_VARS],
@@ -348,7 +287,7 @@ fn collect_dyn_params<'u>(
 }
 
 /// Parses `let [mut] <name>: <type with dyn> = ...;` and returns `<name>`.
-fn parse_dyn_let_binding<'u>(view: &View<'u>, let_idx: usize, limit: usize) -> Option<&'u str> {
+fn parse_dyn_let_binding<'u>(view: &View<'u, '_>, let_idx: usize, limit: usize) -> Option<&'u str> {
     let idx = if view.is_ident(let_idx + 1, "mut") { let_idx + 2 } else { let_idx + 1 };
     let name = view.ident(idx)?;
     if name == "_" || !view.punct(idx + 1, b':') || view.colons(idx + 1) {
@@ -375,7 +314,7 @@ fn parse_dyn_let_binding<'u>(view: &View<'u>, let_idx: usize, limit: usize) -> O
     None
 }
 
-fn iter_uses_dyn_var(view: &View<'_>, from: usize, to: usize, dyn_vars: &[&str]) -> bool {
+fn iter_uses_dyn_var(view: &View<'_, '_>, from: usize, to: usize, dyn_vars: &[&str]) -> bool {
     let mut k = from;
     // Bounded: scans `from..to`.
     while k < to {
@@ -392,7 +331,7 @@ fn iter_uses_dyn_var(view: &View<'_>, from: usize, to: usize, dyn_vars: &[&str])
     false
 }
 
-fn range_has_dyn(view: &View<'_>, from: usize, to: usize) -> bool {
+fn range_has_dyn(view: &View<'_, '_>, from: usize, to: usize) -> bool {
     let mut k = from;
     // Bounded: scans `from..to`.
     while k < to {
@@ -406,7 +345,7 @@ fn range_has_dyn(view: &View<'_>, from: usize, to: usize) -> bool {
 
 /// True when token `k` is the `dyn` trait-object keyword (`&dyn T`, `&mut dyn T`, `&uniq dyn T`,
 /// `&'a dyn T`, `Box<dyn T>`, `as &dyn T`, etc.).
-fn is_dyn_keyword(view: &View<'_>, k: usize) -> bool {
+fn is_dyn_keyword(view: &View<'_, '_>, k: usize) -> bool {
     let Some(tok) = view.tok(k) else { return false };
     if tok.in_attr() || tok.after_dot() || tok.after_colons() || tok.is_decl_name() {
         return false;

@@ -58,7 +58,6 @@ pub(crate) const RULE: Module = Module {
                       `.array_windows::<2>()`) (`#[allow(blaze::indexed_slice_loop)]` to silence)",
         },
     ],
-    check,
 };
 
 const INDEXED_SLICE_LOOP: u8 = 0;
@@ -103,7 +102,7 @@ struct LoopMatch<'u> {
 /// Fused single-pass entry point called from `Pass::on_word` on `W_FOR | W_WHILE` when
 /// `(self.saw & SAW_LEN) != 0 && !t.in_attr()`.
 #[inline]
-pub(crate) fn check_at(view: &View<'_>, sink: &mut Sink<'_, '_>, i: usize, word_id: u16) {
+pub(crate) fn check_at(view: &View<'_, '_>, sink: &mut Sink<'_, '_>, i: usize, word_id: u16) {
     let Some(tok) = view.tok(i) else { return };
     let matched = if word_id == W_FOR && !tok.in_impl_hdr() {
         match_for_len_loop(view, i)
@@ -120,25 +119,10 @@ pub(crate) fn check_at(view: &View<'_>, sink: &mut Sink<'_, '_>, i: usize, word_
     }
 }
 
-pub(crate) fn check(view: &View<'_>, sink: &mut Sink<'_, '_>) {
-    let len = view.len();
-    let mut i = 0;
-    // Bounded: one turn per token.
-    while i < len {
-        if let Some(tok) = view.tok(i)
-            && !tok.in_attr()
-            && matches!(tok.word(), W_FOR | W_WHILE)
-        {
-            check_at(view, sink, i, tok.word());
-        }
-        i += 1;
-    }
-}
-
 /// Matches `for <idx> in 0..<bound> { ... }` (or `for <idx> in (0..<bound>) { ... }`)
 /// where `<bound>` ends in `.len()`, `.len() - 1`, `.len().saturating_sub(1)`, or a `.min` of
 /// `.len()` expressions.
-fn match_for_len_loop<'u>(view: &View<'u>, for_at: usize) -> Option<LoopMatch<'u>> {
+fn match_for_len_loop<'u>(view: &View<'u, '_>, for_at: usize) -> Option<LoopMatch<'u>> {
     // Skip `for<'a>`, `for const`, `for mut`, `for _`.
     let idx_name = view.ident(for_at + 1)?;
     if matches!(idx_name, "const" | "mut" | "_") {
@@ -188,7 +172,7 @@ fn match_for_len_loop<'u>(view: &View<'u>, for_at: usize) -> Option<LoopMatch<'u
 }
 
 /// Matches `while <idx> < <bound> { ... }` or `while <idx> < <bound1> && <idx> < <bound2> { ... }`.
-fn match_while_len_loop<'u>(view: &View<'u>, while_at: usize) -> Option<LoopMatch<'u>> {
+fn match_while_len_loop<'u>(view: &View<'u, '_>, while_at: usize) -> Option<LoopMatch<'u>> {
     let idx_name = view.ident(while_at + 1)?;
     if matches!(idx_name, "let" | "const" | "mut" | "_") {
         return None;
@@ -258,7 +242,7 @@ fn match_while_len_loop<'u>(view: &View<'u>, while_at: usize) -> Option<LoopMatc
 }
 
 /// Scans forward from `start` to the `{` opening the loop body, respecting nested `()` and `[]`.
-fn find_loop_body_open(view: &View<'_>, start: usize) -> Option<usize> {
+fn find_loop_body_open(view: &View<'_, '_>, start: usize) -> Option<usize> {
     let len = view.len();
     let mut j = start;
     let mut group = 0u32;
@@ -282,7 +266,7 @@ fn find_loop_body_open(view: &View<'_>, start: usize) -> Option<usize> {
 }
 
 #[inline]
-fn is_strict_lt(view: &View<'_>, i: usize) -> bool {
+fn is_strict_lt(view: &View<'_, '_>, i: usize) -> bool {
     view.punct(i, b'<')
         && !view.pair(i, b'<', b'=')
         && !view.pair(i, b'<', b'<')
@@ -290,12 +274,12 @@ fn is_strict_lt(view: &View<'_>, i: usize) -> bool {
 }
 
 #[inline]
-fn is_zero_int(view: &View<'_>, i: usize) -> bool {
+fn is_zero_int(view: &View<'_, '_>, i: usize) -> bool {
     view.kind(i) == Some(K::Int) && matches!(view.str_at(i), "0" | "0usize" | "0_usize")
 }
 
 #[inline]
-fn is_one_int(view: &View<'_>, i: usize) -> bool {
+fn is_one_int(view: &View<'_, '_>, i: usize) -> bool {
     view.kind(i) == Some(K::Int) && matches!(view.str_at(i), "1" | "1usize" | "1_usize")
 }
 
@@ -305,7 +289,7 @@ fn is_one_int(view: &View<'_>, i: usize) -> bool {
 /// - `<expr>.len().saturating_sub(1)`
 /// - `<a_expr>.len().min(<b_expr>.len())`
 /// - `[path::]min(<a_expr>.len(), <b_expr>.len())`
-fn is_len_bound(view: &View<'_>, mut start: usize, mut end: usize) -> bool {
+fn is_len_bound(view: &View<'_, '_>, mut start: usize, mut end: usize) -> bool {
     // Peel outer matching parens, bounded by token span width.
     while start < end && view.punct(start, b'(') && view.closing(start) == Some(end) {
         start += 1;
@@ -365,7 +349,7 @@ fn is_len_bound(view: &View<'_>, mut start: usize, mut end: usize) -> bool {
 }
 
 /// True if tokens `start..=end` end with `.len()` and contain no top-level `;` or `{` or `..`.
-fn ends_with_dot_len(view: &View<'_>, start: usize, end: usize) -> bool {
+fn ends_with_dot_len(view: &View<'_, '_>, start: usize, end: usize) -> bool {
     if end < start + 4 {
         return false;
     }
@@ -393,7 +377,7 @@ fn ends_with_dot_len(view: &View<'_>, start: usize, end: usize) -> bool {
     true
 }
 
-fn find_top_comma(view: &View<'_>, start: usize, end: usize) -> Option<usize> {
+fn find_top_comma(view: &View<'_, '_>, start: usize, end: usize) -> Option<usize> {
     let mut j = start;
     let mut group = 0u32;
     // Bounded: advances `j` strictly forward up to `end`.
@@ -454,7 +438,7 @@ impl<'u> SliceSet<'u> {
 /// Inspects the loop body `{ body_open + 1 .. body_close }` and returns the finding kind to emit,
 /// or `None` if the loop is non-monotonic, does not index any slice by `idx_name`, or uses a
 /// complex/conflicting indexing pattern.
-fn analyze_body(view: &View<'_>, m: &LoopMatch<'_>) -> Option<u8> {
+fn analyze_body(view: &View<'_, '_>, m: &LoopMatch<'_>) -> Option<u8> {
     let mut indexed = SliceSet::default();
     let mut other_indexed = SliceSet::default();
     let mut structurally_mutated = SliceSet::default();
@@ -633,7 +617,7 @@ enum IdxMut {
 }
 
 /// Checks if token `k` (`<idx>`) is the LHS of an assignment or compound assignment.
-fn check_idx_mutation(view: &View<'_>, k: usize, depth: u32, limit: usize) -> Option<IdxMut> {
+fn check_idx_mutation(view: &View<'_, '_>, k: usize, depth: u32, limit: usize) -> Option<IdxMut> {
     if k + 1 >= limit {
         return None;
     }
@@ -673,7 +657,7 @@ fn check_idx_mutation(view: &View<'_>, k: usize, depth: u32, limit: usize) -> Op
 }
 
 /// True when token `at` starts an assignment or compound assignment (`=`, `+=`, `-=`, ...).
-fn is_assign_op(view: &View<'_>, at: usize) -> bool {
+fn is_assign_op(view: &View<'_, '_>, at: usize) -> bool {
     if view.punct(at, b'=') && !view.pair(at, b'=', b'=') && !view.pair(at, b'=', b'>') {
         return true;
     }
@@ -691,7 +675,7 @@ fn is_assign_op(view: &View<'_>, at: usize) -> bool {
 }
 
 /// True when `k` is a real variable use (not `.field`, `::ident`, or struct field `ident:`).
-fn is_value_ident_use(view: &View<'_>, k: usize) -> bool {
+fn is_value_ident_use(view: &View<'_, '_>, k: usize) -> bool {
     if is_method_at(view, k) {
         return false;
     }
@@ -706,7 +690,7 @@ fn is_value_ident_use(view: &View<'_>, k: usize) -> bool {
 
 /// True when `[` at `k` is an indexing bracket `<expr>[...]` (not an array literal, slice type,
 /// attribute, or macro invocation).
-fn is_index_open(view: &View<'_>, k: usize, floor: usize) -> bool {
+fn is_index_open(view: &View<'_, '_>, k: usize, floor: usize) -> bool {
     if k <= floor {
         return false;
     }
@@ -718,7 +702,7 @@ fn is_index_open(view: &View<'_>, k: usize, floor: usize) -> bool {
 }
 
 /// Extracts the receiver expression slice text ending at `end` (e.g. `xs`, `self.buf`, `a.b.c`).
-fn receiver_key<'u>(view: &View<'u>, end: usize, floor: usize) -> Option<&'u str> {
+fn receiver_key<'u>(view: &View<'u, '_>, end: usize, floor: usize) -> Option<&'u str> {
     let mut cur = end;
     if view.ident(cur).is_none() {
         return None;
@@ -734,12 +718,12 @@ fn receiver_key<'u>(view: &View<'u>, end: usize, floor: usize) -> Option<&'u str
 }
 
 #[inline]
-fn is_direct_idx(view: &View<'_>, start: usize, close: usize, idx_name: &str) -> bool {
+fn is_direct_idx(view: &View<'_, '_>, start: usize, close: usize, idx_name: &str) -> bool {
     close == start + 1 && view.is_ident(start, idx_name)
 }
 
 #[inline]
-fn is_neighbor_idx(view: &View<'_>, start: usize, close: usize, idx_name: &str) -> bool {
+fn is_neighbor_idx(view: &View<'_, '_>, start: usize, close: usize, idx_name: &str) -> bool {
     if close != start + 3 {
         return false;
     }
@@ -755,7 +739,7 @@ fn is_neighbor_idx(view: &View<'_>, start: usize, close: usize, idx_name: &str) 
 /// True if `idx_name` appears inside `[start..close]` outside nested `[...]` brackets
 /// (so `buf[i * 2]`, `buf[i + k]`, `buf[i..]` return `true`, while `b[a[i]]` returns `false`
 /// for the outer bracket so `a[i]` can still be inspected).
-fn top_level_mentions_ident(view: &View<'_>, start: usize, close: usize, idx_name: &str) -> bool {
+fn top_level_mentions_ident(view: &View<'_, '_>, start: usize, close: usize, idx_name: &str) -> bool {
     let mut j = start;
     // Bounded: advances `j` strictly forward up to `close`.
     while j < close {
@@ -776,7 +760,7 @@ fn top_level_mentions_ident(view: &View<'_>, start: usize, close: usize, idx_nam
 
 /// If token `k` begins a nested item (`fn name`, `impl`, `trait`, `mod`), returns the token index
 /// right after its `{ ... }` body (or `;`).
-fn skip_nested_item(view: &View<'_>, k: usize, limit: usize) -> Option<usize> {
+fn skip_nested_item(view: &View<'_, '_>, k: usize, limit: usize) -> Option<usize> {
     let is_item = match view.ident(k) {
         Some("fn") => view.ident(k + 1).is_some(),
         Some("impl" | "trait" | "mod") => true,

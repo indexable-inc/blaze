@@ -5,6 +5,8 @@
 //!
 //! Strictly item-local (`whole == split`), `#![no_std]`, `#![forbid(unsafe_code)]`, zero `as` casts.
 
+use blaze_own::{Alloc, DropWith, cap::Vec};
+
 use crate::engine::K;
 use crate::rules::scope_track::{is_locally_allowed, matching_angle_close};
 use crate::rules::{Kind, Module, Sink, View};
@@ -23,92 +25,84 @@ pub(crate) const RULE: Module = Module {
                   `#![blaze::sans_io]` function: move it into a Blaze `using (alloc: &A)` / \
                   `using (clock: &C)` capability clause instead",
     }],
-    check,
 };
 
 const MANUAL_CAP_THREADING: u8 = 0;
 
-pub(crate) fn check(view: &View<'_>, sink: &mut Sink<'_, '_>) {
-    if !view.scope.sans_io {
-        return;
+pub(crate) struct Stream {
+    signatures: Vec<Params>,
+}
+
+struct Params {
+    start: usize,
+    close: usize,
+    skip_until: usize,
+    angles: u32,
+}
+
+impl Stream {
+    pub(crate) fn new() -> Self {
+        Self { signatures: Vec::new() }
     }
-    let len = view.len();
-    let mut i = 0usize;
-    // Bounded: advances `i` strictly up to `len`.
-    while i < len {
-        if let Some(tok) = view.tok(i)
+
+    pub(crate) fn finish(self, alloc: Alloc<'_>) {
+        self.signatures.drop_with(alloc);
+    }
+
+    pub(crate) fn token(&mut self, view: &View<'_, '_>, sink: &mut Sink<'_, '_>, i: usize) {
+        if !view.scope.sans_io {
+            return;
+        }
+        for params in self.signatures.iter_mut() {
+            if i < params.start || i < params.skip_until || i > params.close {
+                continue;
+            }
+            if i == params.close || (view.punct(i, b',') && params.angles == 0) {
+                if params.start < i {
+                    check_one_param(view, sink, params.start, i);
+                }
+                params.start = i + 1;
+            } else if i == params.start && view.punct(i, b'#') && view.punct(i + 1, b'[') {
+                params.start = view.closing(i + 1).map_or(params.close + 1, |close| close + 1);
+            } else if let Some(close) = view.closing(i) {
+                params.skip_until = close + 1;
+            } else if view.punct(i, b'<') {
+                params.angles = params.angles.saturating_add(1);
+            } else if view.punct(i, b'>') && !(i > 0 && view.pair(i - 1, b'-', b'>')) {
+                params.angles = params.angles.saturating_sub(1);
+            }
+        }
+        while self.signatures.last().is_some_and(|params| params.close <= i) {
+            self.signatures.pop();
+        }
+        if view.is_ident(i, "fn")
+            && let Some(tok) = view.tok(i)
             && !tok.in_attr()
             && !tok.after_dot()
             && !tok.after_colons()
-            && view.is_ident(i, "fn")
             && view.ident(i + 1).is_some()
             && !is_locally_allowed(view, i, "manual_cap_threading")
+            && let Some(open) = params_open(view, i)
+            && let Some(close) = view.closing(open)
         {
-            check_fn_sig_params(view, sink, i);
-        }
-        i += 1;
-    }
-}
-
-fn check_fn_sig_params(view: &View<'_>, sink: &mut Sink<'_, '_>, fn_idx: usize) {
-    let mut cur = fn_idx + 2;
-    if view.punct(cur, b'<') {
-        let Some(close_ang) = matching_angle_close(view, cur) else { return };
-        cur = close_ang + 1;
-    }
-    if !view.punct(cur, b'(') {
-        return;
-    }
-    let Some(params_close) = view.closing(cur) else { return };
-    // Scan each top-level parameter inside `( ... )`.
-    let mut p = cur + 1;
-    while p < params_close {
-        // Skip outer attributes on parameter.
-        while p < params_close && view.punct(p, b'#') && view.punct(p + 1, b'[') {
-            let Some(close) = view.closing(p + 1) else { return };
-            p = close + 1;
-        }
-        if p >= params_close {
-            break;
-        }
-        let param_start = p;
-        // Find top-level comma or end of param list.
-        let param_end = find_param_end(view, p, params_close);
-        check_one_param(view, sink, param_start, param_end);
-        p = if param_end < params_close && view.punct(param_end, b',') {
-            param_end + 1
-        } else {
-            param_end
-        };
-    }
-}
-
-fn find_param_end(view: &View<'_>, from: usize, to: usize) -> usize {
-    let mut cur = from;
-    let mut group = 0u32;
-    let mut angles = 0u32;
-    while cur < to {
-        if view.punct(cur, b'(') || view.punct(cur, b'[') || view.punct(cur, b'{') {
-            group = group.saturating_add(1);
-        } else if view.punct(cur, b')') || view.punct(cur, b']') || view.punct(cur, b'}') {
-            group = group.saturating_sub(1);
-        } else if group == 0 {
-            if view.punct(cur, b'<') {
-                angles = angles.saturating_add(1);
-            } else if view.punct(cur, b'>') && !(cur > 0 && view.pair(cur - 1, b'-', b'>')) {
-                angles = angles.saturating_sub(1);
-            } else if view.punct(cur, b',') && angles == 0 {
-                return cur;
+            with alloc = sink.alloc {
+                self.signatures.push(Params { start: open + 1, close, skip_until: 0, angles: 0 });
             }
         }
-        cur += 1;
     }
-    to
+}
+
+fn params_open(view: &View<'_, '_>, fn_idx: usize) -> Option<usize> {
+    let mut cur = fn_idx + 2;
+    if view.punct(cur, b'<') {
+        cur = matching_angle_close(view, cur)? + 1;
+    }
+    view.punct(cur, b'(').then_some(cur)
 }
 
 /// Checks if a single parameter slice is `alloc: &[mut|uniq] <A|Alloc|BrandedAlloc...>` or
 /// `clock: &[mut|uniq] <C|Clock...>`.
-fn check_one_param(view: &View<'_>, sink: &mut Sink<'_, '_>, from: usize, to: usize) {
+fn check_one_param(view: &View<'_, '_>, sink: &mut Sink<'_, '_>, from: usize, to: usize) {
     let mut cur = from;
     while cur < to && matches!(view.ident(cur), Some("mut" | "ref")) {
         cur += 1;

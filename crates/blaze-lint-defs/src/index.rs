@@ -6,7 +6,6 @@
 //!
 //! Cost: finding a name is one `blaze_phf` lookup (one hash of its bytes, two dependent loads,
 //! one compare); a lint by id, its first group and a store entry by index are one load each.
-//! The two perfect hashes take about 4 KiB together.
 
 use edition::Edition;
 
@@ -14,11 +13,13 @@ use super::{Level, Lint, LintId, lints, names};
 
 /// The lint tables in the order of [`LintId`]s: that order is rustc's registration order, and
 /// is what the groups, the notes and the order of emission see.
-const TABLES: [&[Lint]; 4] = [lints::BUILTIN, lints::BLAZE, lints::INTERNAL, lints::UNREGISTERED];
+const TABLES: [&[Lint]; 5] =
+    [lints::BUILTIN, lints::BLAZE, lints::CLIPPY, lints::INTERNAL, lints::UNREGISTERED];
 
 pub(super) const BUILTIN_END: usize = lints::BUILTIN.len();
 pub(super) const BLAZE_END: usize = BUILTIN_END + lints::BLAZE.len();
-pub(super) const INTERNAL_END: usize = BLAZE_END + lints::INTERNAL.len();
+pub(super) const CLIPPY_END: usize = BLAZE_END + lints::CLIPPY.len();
+pub(super) const INTERNAL_END: usize = CLIPPY_END + lints::INTERNAL.len();
 pub(super) const LINT_COUNT: usize = INTERNAL_END + lints::UNREGISTERED.len();
 
 const _: () = assert!(LINT_COUNT < u16::MAX as usize, "a `LintId` is a `u16` below `u16::MAX`");
@@ -151,9 +152,11 @@ pub(super) fn fcw_groups() -> impl Iterator<Item = (&'static str, usize)> {
     FCW_ORDERED[..FCW_ORDER.1].iter().map(|&it| (FCW_GROUPS[usize::from(it)], usize::from(it)))
 }
 
-/// The groups: the future-incompatible ones, `add_lint_group!`'s, the aliases, then blaze's.
-pub(super) const GROUP_COUNT: usize =
+const CLIPPY_GROUP_START: usize =
     FCW_ORDER.1 + names::GROUPS.len() + names::ALIASES.len() + names::BLAZE_GROUPS.len();
+
+/// The groups: the future-incompatible ones, `add_lint_group!`'s, the aliases, blaze's and Clippy's.
+pub(super) const GROUP_COUNT: usize = CLIPPY_GROUP_START + names::CLIPPY_GROUPS.len();
 
 const _: () = assert!(GROUP_COUNT < u16::MAX as usize);
 
@@ -192,6 +195,13 @@ const OTHERS: ([&str; OTHER_COUNT], [Entry; OTHER_COUNT]) = {
     i = 0;
     while i < names::BLAZE_GROUPS.len() {
         keys[at] = names::BLAZE_GROUPS[i].0;
+        entries[at] = Entry::Group(at as u16);
+        at += 1;
+        i += 1;
+    }
+    i = 0;
+    while i < names::CLIPPY_GROUPS.len() {
+        keys[at] = names::CLIPPY_GROUPS[i].0;
         entries[at] = Entry::Group(at as u16);
         at += 1;
         i += 1;
@@ -356,7 +366,7 @@ const fn tool_len(name: &str) -> Option<usize> {
 const MOST_TOOLS: usize = 8;
 
 /// The tools of the registered lints' names, `tool::`, each once: the [`LintId`] of the first
-/// lint of it (the builtin and blaze's before the internal ones) and the length of its name;
+/// lint of it (the public lints before the internal ones) and the length of its name;
 /// then how many there are.
 const TOOLS: ([(u16, u8); MOST_TOOLS], usize) = {
     let mut tools = [(0u16, 0u8); MOST_TOOLS];
@@ -384,13 +394,12 @@ const TOOLS: ([(u16, u8); MOST_TOOLS], usize) = {
     (tools, count)
 };
 
-/// Whether some lint of the builtin and blaze's tables, or with `internal` of the internal
-/// one, is `tool`'s.
+/// Whether some registered lint is `tool`'s.
 pub(super) fn has_lints_of(tool: &str, internal: bool) -> bool {
     let list = TOOLS.0;
     list[..TOOLS.1].iter().any(|&(first, len)| {
         let first = usize::from(first);
-        (first < BLAZE_END || internal)
+        (first < CLIPPY_END || internal)
             && ALL[first].name.as_bytes()[..usize::from(len)] == *tool.as_bytes()
     })
 }

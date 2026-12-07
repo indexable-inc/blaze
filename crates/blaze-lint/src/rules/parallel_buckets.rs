@@ -28,7 +28,6 @@ pub(crate) const RULE: Module = Module {
         name: "parallel-buckets",
         message: "3 or more vector fields share the same element type: pack into 1 `bstd::brand::UnmanagedBuckets<'id, T, K>` or `bstd::arena::FrameBuckets<'a, T, K>` (1 allocation + `[u32; K]` offsets), or `UnmanagedSoa` when equal-length columns",
     }],
-    check,
 };
 
 const PARALLEL_BUCKETS: u8 = 0;
@@ -37,7 +36,7 @@ const VEC_TYPES: &[&str] = &["Vec", "AVec", "UnmanagedVec", "FrameVec", "SVec"];
 
 /// Fused single-pass entry point called on `struct` when `SAW_BUCKET_VEC` is set.
 #[inline]
-pub(crate) fn check_struct_at(view: &View<'_>, sink: &mut Sink<'_, '_>, i: usize) -> Option<usize> {
+pub(crate) fn check_struct_at(view: &View<'_, '_>, sink: &mut Sink<'_, '_>, i: usize) -> Option<usize> {
     let (span, open, close, braced) = scan_struct_header(view, i)?;
     let mut collector = TypeGroupCollector::new();
     for_each_struct_field_type(view, open, close, braced, |ty_from, ty_to| {
@@ -49,30 +48,6 @@ pub(crate) fn check_struct_at(view: &View<'_>, sink: &mut Sink<'_, '_>, i: usize
         sink.report(span, PARALLEL_BUCKETS);
     }
     Some(close + 1)
-}
-
-fn check(view: &View<'_>, sink: &mut Sink<'_, '_>) {
-    let n = view.len();
-    let mut i = 0;
-    // Bounded: each turn advances `i` strictly forward.
-    while i < n {
-        if view.is_ident(i, "struct")
-            && let Some((span, open, close, braced)) = scan_struct_header(view, i)
-        {
-            let mut collector = TypeGroupCollector::new();
-            for_each_struct_field_type(view, open, close, braced, |ty_from, ty_to| {
-                if let Some(elem) = extract_container_first_type_arg(view, ty_from, ty_to, VEC_TYPES) {
-                    collector.push(view, elem.0, elem.1);
-                }
-            });
-            if collector.has_parallel_group(view, MIN_PARALLEL) {
-                sink.report(span, PARALLEL_BUCKETS);
-            }
-            i = close + 1;
-            continue;
-        }
-        i += 1;
-    }
 }
 
 #[cfg(test)]

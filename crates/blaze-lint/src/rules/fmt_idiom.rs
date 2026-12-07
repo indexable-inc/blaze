@@ -35,7 +35,6 @@ pub(crate) const RULE: Module = Module {
             message: "hand-rolled byte-size or duration formatter: use `blaze_text::Writes::{bytes, duration}` instead",
         },
     ],
-    check,
 };
 
 const HEX_LUT: u8 = 0;
@@ -60,7 +59,7 @@ pub(crate) fn is_magic_number_token(k: K, raw: &str) -> bool {
 
 /// Fused single-pass entry point called on `K::Lit` tokens when `!view.scope.in_fmt_impl`.
 #[inline]
-pub(crate) fn check_hex_lit(view: &View<'_>, sink: &mut Sink<'_, '_>, i: usize) {
+pub(crate) fn check_hex_lit(view: &View<'_, '_>, sink: &mut Sink<'_, '_>, i: usize) {
     if let Some(tok) = view.tok(i)
         && tok.end.saturating_sub(tok.start) >= 18
         && let Some(content) = string_or_bytes_content(view.str_at(i))
@@ -73,7 +72,7 @@ pub(crate) fn check_hex_lit(view: &View<'_>, sink: &mut Sink<'_, '_>, i: usize) 
 /// Fused single-pass entry point called on `fn` when `!in_fmt_impl && SAW_LIT`.
 /// Returns `Some(close + 1)` to skip nested functions inside the checked body.
 #[inline]
-pub(crate) fn check_fn_at(view: &View<'_>, sink: &mut Sink<'_, '_>, j: usize) -> Option<usize> {
+pub(crate) fn check_fn_at(view: &View<'_, '_>, sink: &mut Sink<'_, '_>, j: usize) -> Option<usize> {
     if let Some(open) = find_fn_body_open(view, j + 1)
         && let Some(close) = view.closing(open)
     {
@@ -83,45 +82,9 @@ pub(crate) fn check_fn_at(view: &View<'_>, sink: &mut Sink<'_, '_>, j: usize) ->
     None
 }
 
-fn check(view: &View<'_>, sink: &mut Sink<'_, '_>) {
-    if view.scope.in_fmt_impl {
-        return;
-    }
-    let n = view.len();
-
-    // 1. Hex lookup table literals anywhere in the unit (consts, statics, or fn bodies).
-    let mut i = 0;
-    // Bounded: one turn per token.
-    while i < n {
-        if view.kind(i) == Some(K::Lit)
-            && let Some(content) = string_or_bytes_content(view.str_at(i))
-            && content.eq_ignore_ascii_case("0123456789abcdef")
-        {
-            sink.report(view.span(i, i), HEX_LUT);
-        }
-        i += 1;
-    }
-
-    // 2. Per-function scans for JSON control escapes and byte-size / duration formatters so
-    //    unrelated functions in one file never combine into a false positive.
-    let mut j = 0;
-    // Bounded: each turn advances `j` past one token or skips a whole fn body.
-    while j < n {
-        if view.is_ident(j, "fn")
-            && let Some(open) = find_fn_body_open(view, j + 1)
-            && let Some(close) = view.closing(open)
-        {
-            check_fn_body(view, sink, open + 1, close);
-            j = close + 1;
-            continue;
-        }
-        j += 1;
-    }
-}
-
 /// Finds the opening `{` of a `fn` body starting after the `fn` keyword, stopping on `;` (trait
 /// method declaration or extern fn).
-fn find_fn_body_open(view: &View<'_>, start: usize) -> Option<usize> {
+fn find_fn_body_open(view: &View<'_, '_>, start: usize) -> Option<usize> {
     let n = view.len();
     let mut k = start;
     // Bounded: each turn moves `k` forward (brackets jump to their close).
@@ -142,7 +105,7 @@ fn find_fn_body_open(view: &View<'_>, start: usize) -> Option<usize> {
 
 /// Checks one function body (`from..to`) for hand-rolled JSON control-character escapes and
 /// byte-size / duration unit formatters.
-fn check_fn_body(view: &View<'_>, sink: &mut Sink<'_, '_>, from: usize, to: usize) {
+fn check_fn_body(view: &View<'_, '_>, sink: &mut Sink<'_, '_>, from: usize, to: usize) {
     let mut json_escape_span: Option<Span> = None;
     let mut has_ctrl_check = false;
 

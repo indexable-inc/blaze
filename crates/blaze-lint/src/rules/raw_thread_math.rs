@@ -11,6 +11,8 @@
 //! `#[allow(blaze::raw_thread_math)]` / `#[expect(blaze::raw_thread_math)]` /
 //! `#![allow(blaze::raw_thread_math)]`.
 
+use blaze_own::{Alloc, DropWith, cap::Vec};
+
 use crate::rules::scope_track::{is_locally_allowed, path_start};
 use crate::rules::{Kind, Module, Sink, View, find_fn_parts, fn_has_gpu_attr, nested_item_end};
 use crate::{Rule, Template, TestBits};
@@ -36,37 +38,76 @@ pub(crate) const RULE: Module = Module {
                       (`#[allow(blaze::raw_thread_math)]` to silence)",
         },
     ],
-    check,
 };
 
 const RAW_THREAD_INDEX: u8 = 0;
 const RAW_WORKGROUP_BARRIER: u8 = 1;
 
-pub(crate) fn check(view: &View<'_>, sink: &mut Sink<'_, '_>) {
-    let len = view.len();
-    let mut i = 0usize;
-    // Bounded: advances `i` by 1 each iteration up to `len`.
-    while i < len {
-        if let Some(tok) = view.tok(i)
-            && !tok.in_attr()
-            && !tok.after_dot()
-            && !tok.after_colons()
-            && view.is_ident(i, "fn")
-            && let Some((params_open, params_close, body_open, body_close)) = find_fn_parts(view, i)
+struct Frame {
+    open: usize,
+    close: usize,
+    skip_to: usize,
+}
+
+pub(crate) struct Stream {
+    frames: Vec<Frame>,
+}
+
+impl Stream {
+    pub(crate) fn new() -> Self {
+        Self { frames: Vec::new() }
+    }
+
+    pub(crate) fn finish(self, alloc: Alloc<'_>) {
+        self.frames.drop_with(alloc);
+    }
+
+    pub(crate) fn token(&mut self, view: &View<'_, '_>, sink: &mut Sink<'_, '_>, i: usize) {
+        while self.frames.last().is_some_and(|frame| i >= frame.close) {
+            self.frames.pop();
+        }
+        let Some(tok) = view.tok(i) else { return };
+        if let Some(frame) = self.frames.last_mut()
+            && i > frame.open
+            && i >= frame.skip_to
         {
-            let is_kernel = fn_has_gpu_attr(view, i, &["kernel"])
-                || params_take_thread(view, params_open + 1, params_close);
-            if is_kernel {
-                check_kernel_body(view, sink, body_open + 1, body_close);
+            if let Some(end) = nested_item_end(view, i) {
+                frame.skip_to = end + 1;
+            } else if !tok.in_attr() && !tok.is_decl_name() {
+                let found = match view.ident(i) {
+                    Some("global" | "local") => match_coord_stride(view, i, frame.close)
+                        .map(|end| (i, end, RAW_THREAD_INDEX)),
+                    Some("thread_id") if !tok.after_dot() && !tok.after_colons()
+                        && i + 1 < frame.close && view.punct(i + 1, b'*')
+                        && !view.pair(i + 1, b'*', b'=') => Some((i, i + 1, RAW_THREAD_INDEX)),
+                    Some("workgroup_barrier") if !tok.after_dot()
+                        && i + 2 < frame.close && view.punct(i + 1, b'(')
+                        && view.punct(i + 2, b')') => Some((path_start(view, i), i + 2, RAW_WORKGROUP_BARRIER)),
+                    _ => None,
+                };
+                if let Some((start, end, kind)) = found {
+                    frame.skip_to = end + 1;
+                    if !is_locally_allowed(view, i, "raw_thread_math") {
+                        sink.report(view.span(start, end), kind);
+                    }
+                }
             }
         }
-        i += 1;
+        if !tok.in_attr() && !tok.after_dot() && !tok.after_colons()
+            && view.is_ident(i, "fn")
+            && let Some((params_open, params_close, open, close)) = find_fn_parts(view, i)
+            && (fn_has_gpu_attr(view, i, &["kernel"]) || params_take_thread(view, params_open + 1, params_close))
+        {
+            with alloc = sink.alloc {
+                self.frames.push(Frame { open, close, skip_to: 0 });
+            }
+        }
     }
 }
 
 /// Returns true when any parameter type in `from..to` mentions `Thread` (e.g. `t: Thread`,
 /// `tid: gpu::Thread`, `t: &Thread`).
-fn params_take_thread(view: &View<'_>, from: usize, to: usize) -> bool {
+fn params_take_thread(view: &View<'_, '_>, from: usize, to: usize) -> bool {
     let mut in_type = false;
     let mut group = 0u32;
     let mut k = from;
@@ -91,62 +132,10 @@ fn params_take_thread(view: &View<'_>, from: usize, to: usize) -> bool {
     false
 }
 
-fn check_kernel_body(view: &View<'_>, sink: &mut Sink<'_, '_>, from: usize, to: usize) {
-    let mut k = from;
-    // Bounded: `k` strictly increases up to `to`.
-    while k < to {
-        if let Some(end) = nested_item_end(view, k) {
-            k = (end + 1).min(to);
-            continue;
-        }
-        if let Some(tok) = view.tok(k)
-            && !tok.in_attr()
-            && !tok.is_decl_name()
-            && let Some(word) = view.ident(k)
-        {
-            match word {
-                // `global().x * ... + ...`, `global().y * ... + ...`, `local().x * ... + ...`
-                "global" | "local" => {
-                    if let Some(end) = match_coord_stride(view, k, to) {
-                        if !is_locally_allowed(view, k, "raw_thread_math") {
-                            sink.report(view.span(k, end), RAW_THREAD_INDEX);
-                        }
-                        k = end + 1;
-                        continue;
-                    }
-                }
-                // `thread_id * ...`
-                "thread_id" if !tok.after_dot() && !tok.after_colons() => {
-                    let star = k + 1;
-                    if star < to && view.punct(star, b'*') && !view.pair(star, b'*', b'=') {
-                        if !is_locally_allowed(view, k, "raw_thread_math") {
-                            sink.report(view.span(k, star), RAW_THREAD_INDEX);
-                        }
-                        k = star + 1;
-                        continue;
-                    }
-                }
-                // Raw `workgroup_barrier()` (not a `.barrier()` method on `SharedWrite`).
-                "workgroup_barrier" if !tok.after_dot() => {
-                    if k + 2 < to && view.punct(k + 1, b'(') && view.punct(k + 2, b')') {
-                        if !is_locally_allowed(view, k, "raw_thread_math") {
-                            let start = path_start(view, k);
-                            sink.report(view.span(start, k + 2), RAW_WORKGROUP_BARRIER);
-                        }
-                        k += 3;
-                        continue;
-                    }
-                }
-                _ => {}
-            }
-        }
-        k += 1;
-    }
-}
 
 /// Matches `(global | local)().(x | y | z) * ... + ...` within one statement, returning the token
 /// index of `+`.
-fn match_coord_stride(view: &View<'_>, k: usize, limit: usize) -> Option<usize> {
+fn match_coord_stride(view: &View<'_, '_>, k: usize, limit: usize) -> Option<usize> {
     if k + 6 >= limit {
         return None;
     }

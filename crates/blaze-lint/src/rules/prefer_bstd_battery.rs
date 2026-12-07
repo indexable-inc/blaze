@@ -43,7 +43,6 @@ pub(crate) const RULE: Module = Module {
         name: "prefer-bstd-battery",
         message: "third-party crate can be replaced with an audited built-in `bstd` battery",
     }],
-    check,
 };
 
 const LINT_NAME: &str = "prefer_bstd_battery";
@@ -51,7 +50,7 @@ const LINT_NAME: &str = "prefer_bstd_battery";
 /// Fused single-pass entry point called from `Pass::on_word` on `W_USE` when `!t.in_attr()
 /// && !t.after_dot() && !t.after_colons()`.
 pub(crate) fn check_use_at(
-    view: &View<'_>,
+    view: &View<'_, '_>,
     sink: &mut Sink<'_, '_>,
     use_idx: usize,
     in_test: bool,
@@ -123,7 +122,7 @@ pub(crate) fn check_use_at(
 /// Records battery bindings introduced by `use` at `use_idx` without emitting findings, used
 /// during no-rule parent-unit walks (`RuleSet::only(&[])`) so child `Scope::battery_bound`
 /// matches full-rule walks identically.
-pub(crate) fn record_use_bound_at(view: &View<'_>, use_idx: usize, in_test: bool, bound: &mut u128) {
+pub(crate) fn record_use_bound_at(view: &View<'_, '_>, use_idx: usize, in_test: bool, bound: &mut u128) {
     if in_test {
         return;
     }
@@ -171,7 +170,7 @@ pub(crate) fn record_use_bound_at(view: &View<'_>, use_idx: usize, in_test: bool
 
 /// Fused single-pass entry point called from `Pass::on_word` on `W_EXTERN` when `!t.in_attr()`.
 pub(crate) fn check_extern_crate_at(
-    view: &View<'_>,
+    view: &View<'_, '_>,
     sink: &mut Sink<'_, '_>,
     extern_idx: usize,
     in_test: bool,
@@ -210,7 +209,7 @@ pub(crate) fn check_extern_crate_at(
 /// Records battery bindings introduced by `extern crate` at `extern_idx` without emitting
 /// findings (mirrors [`check_extern_crate_at`] for no-rule parent walks).
 pub(crate) fn record_extern_crate_bound_at(
-    view: &View<'_>,
+    view: &View<'_, '_>,
     extern_idx: usize,
     in_test: bool,
     bound: &mut u128,
@@ -239,7 +238,7 @@ pub(crate) fn record_extern_crate_bound_at(
 /// Records `mod <name>` declarations in `bound` so local modules sharing a battery crate name
 /// (e.g. `mod url;`, `mod tar { ... }`) never false-positive on subsequent `url::...` paths.
 #[inline]
-pub(crate) fn record_mod_at(view: &View<'_>, mod_idx: usize, in_test: bool, bound: &mut u128) {
+pub(crate) fn record_mod_at(view: &View<'_, '_>, mod_idx: usize, in_test: bool, bound: &mut u128) {
     if in_test {
         return;
     }
@@ -254,7 +253,7 @@ pub(crate) fn record_mod_at(view: &View<'_>, mod_idx: usize, in_test: bool, boun
 /// `!prev.after_colons()`, `!prev.after_dot()`, and `!prev.in_attr()`.
 #[inline]
 pub(crate) fn check_qualified_at(
-    view: &View<'_>,
+    view: &View<'_, '_>,
     sink: &mut Sink<'_, '_>,
     crate_idx: usize,
     in_test: bool,
@@ -286,53 +285,6 @@ pub(crate) fn check_qualified_at(
     }
 }
 
-/// Standalone fallback pass (required by [`Module::check`]); mirrors the fused `Pass::walk`
-/// dispatch identically.
-pub(crate) fn check(view: &View<'_>, sink: &mut Sink<'_, '_>) {
-    let len = view.len();
-    let mut reported = 0u128;
-    let mut bound = view.scope.battery_bound;
-    let mut in_use = false;
-    let mut i = 0;
-    // Bounded: one turn per token.
-    while i < len {
-        let Some(tok) = view.tok(i) else { break };
-        match tok.k {
-            K::P(b';') => in_use = false,
-            K::P(b':') if !in_use => {
-                if i >= 1
-                    && i + 2 < len
-                    && view.colons(i)
-                    && let Some(prev) = view.tok(i - 1)
-                    && let Some(rhs) = view.tok(i + 2)
-                    && prev.k == K::Ident
-                    && rhs.k == K::Ident
-                    && !prev.after_colons()
-                    && !prev.after_dot()
-                    && !prev.in_attr()
-                {
-                    check_qualified_at(view, sink, i - 1, false, &mut reported, bound);
-                }
-            }
-            K::Ident if !tok.in_attr() => match tok.word() {
-                W_USE if !tok.after_dot() && !tok.after_colons() => {
-                    in_use = true;
-                    check_use_at(view, sink, i, false, &mut reported, &mut bound);
-                }
-                W_EXTERN => {
-                    check_extern_crate_at(view, sink, i, false, &mut reported, &mut bound);
-                }
-                W_MOD => {
-                    record_mod_at(view, i, false, &mut bound);
-                }
-                _ => {}
-            },
-            _ => {}
-        }
-        i += 1;
-    }
-}
-
 #[inline]
 const fn is_disallowed_prefix_word(word: u16) -> bool {
     matches!(
@@ -352,7 +304,7 @@ const fn is_disallowed_prefix_word(word: u16) -> bool {
 }
 
 #[inline]
-fn is_use_head_continuation(view: &View<'_>, at: usize, limit: usize) -> bool {
+fn is_use_head_continuation(view: &View<'_, '_>, at: usize, limit: usize) -> bool {
     at >= limit
         || view.colons(at)
         || view.punct(at, b';')
@@ -363,7 +315,7 @@ fn is_use_head_continuation(view: &View<'_>, at: usize, limit: usize) -> bool {
 
 /// Token index of the `;` ending a `use` statement starting after `use` (jumping over `{ ... }`
 /// groups in O(1) via `view.closing`).
-fn find_use_end(view: &View<'_>, mut i: usize) -> usize {
+fn find_use_end(view: &View<'_, '_>, mut i: usize) -> usize {
     let len = view.len();
     // Bounded: `i` strictly advances toward `len`.
     while i < len {
@@ -382,7 +334,7 @@ fn find_use_end(view: &View<'_>, mut i: usize) -> usize {
 }
 
 /// Token index of the next top-level `,` inside `cur..limit` (jumping over nested `{ ... }` in O(1)).
-fn next_top_level_comma(view: &View<'_>, mut i: usize, limit: usize) -> usize {
+fn next_top_level_comma(view: &View<'_, '_>, mut i: usize, limit: usize) -> usize {
     // Bounded: `i` strictly advances toward `limit`.
     while i < limit {
         if view.punct(i, b',') {
@@ -402,7 +354,7 @@ fn next_top_level_comma(view: &View<'_>, mut i: usize, limit: usize) -> usize {
 /// Records any leaf identifier imported by a non-battery `use` subtree (`start..end`) whose name
 /// matches a battery crate (e.g. `use bstd::url;`, `use bstd::url::{self, Url};`,
 /// `use my_crate::{tar, hex};`, `use bstd::digest as blake3;`).
-fn record_local_use_leaves(view: &View<'_>, start: usize, end: usize, bound: &mut u128) {
+fn record_local_use_leaves(view: &View<'_, '_>, start: usize, end: usize, bound: &mut u128) {
     let mut k = start;
     // Bounded: `k` strictly advances to `end`.
     while k < end {
@@ -448,7 +400,7 @@ fn record_local_use_leaves(view: &View<'_>, start: usize, end: usize, bound: &mu
 
 /// True when `start..end` (the interior of `{ ... }`) contains a top-level bare `self` entry
 /// (not `self as alias`).
-fn group_has_bare_self(view: &View<'_>, mut i: usize, end: usize) -> bool {
+fn group_has_bare_self(view: &View<'_, '_>, mut i: usize, end: usize) -> bool {
     // Bounded: `i` strictly advances toward `end`.
     while i < end {
         let entry_end = next_top_level_comma(view, i, end);

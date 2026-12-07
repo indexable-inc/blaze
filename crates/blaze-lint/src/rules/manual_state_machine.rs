@@ -31,38 +31,28 @@ pub(crate) const RULE: Module = Module {
                       absorbing states and transitions are statically verified",
         },
     ],
-    check,
 };
 
 const MANUAL_STATE_ENUM: u8 = 0;
 const MANUAL_STATE_MATCH: u8 = 1;
 
-pub(crate) fn check(view: &View<'_>, sink: &mut Sink<'_, '_>) {
-    if !view.scope.sans_io {
+pub(crate) fn check_at(view: &View<'_, '_>, sink: &mut Sink<'_, '_>, i: usize, skip_until: &mut usize) {
+    let Some(tok) = view.tok(i) else { return };
+    if i < *skip_until || !view.scope.sans_io || tok.in_attr() || tok.after_dot() || tok.after_colons() {
         return;
     }
-    let len = view.len();
-    let mut i = 0usize;
-    // Bounded: advances `i` strictly up to `len`.
-    while i < len {
-        let Some(tok) = view.tok(i) else { break };
-        if !tok.in_attr() && !tok.after_dot() && !tok.after_colons() {
-            if view.is_ident(i, "enum")
-                && let Some(name) = view.ident(i + 1)
-                && is_state_enum_name(name)
-                && !is_locally_allowed(view, i, "manual_state_machine")
-            {
-                sink.report(view.span(i, i + 1), MANUAL_STATE_ENUM);
-            } else if view.is_ident(i, "match")
-                && let Some(end) = match_self_state_scrutinee(view, i)
-                && !is_locally_allowed(view, i, "manual_state_machine")
-            {
-                sink.report(view.span(i, end), MANUAL_STATE_MATCH);
-                i = end + 1;
-                continue;
-            }
-        }
-        i += 1;
+    if view.is_ident(i, "enum")
+        && let Some(name) = view.ident(i + 1)
+        && is_state_enum_name(name)
+        && !is_locally_allowed(view, i, "manual_state_machine")
+    {
+        sink.report(view.span(i, i + 1), MANUAL_STATE_ENUM);
+    } else if view.is_ident(i, "match")
+        && let Some(end) = match_self_state_scrutinee(view, i)
+        && !is_locally_allowed(view, i, "manual_state_machine")
+    {
+        sink.report(view.span(i, end), MANUAL_STATE_MATCH);
+        *skip_until = end + 1;
     }
 }
 
@@ -73,7 +63,7 @@ fn is_state_enum_name(name: &str) -> bool {
 
 /// Matches `match self.state {` or `match (self.state, ...) {` (with optional `&` / `&mut` /
 /// `&uniq` prefix before `self.state`). Returns the end token index of the scrutinee.
-fn match_self_state_scrutinee(view: &View<'_>, match_idx: usize) -> Option<usize> {
+fn match_self_state_scrutinee(view: &View<'_, '_>, match_idx: usize) -> Option<usize> {
     let mut cur = match_idx + 1;
     if view.punct(cur, b'(') {
         let close = view.closing(cur)?;
@@ -91,7 +81,7 @@ fn match_self_state_scrutinee(view: &View<'_>, match_idx: usize) -> Option<usize
     None
 }
 
-fn skip_ref_prefix(view: &View<'_>, mut idx: usize, limit: usize) -> usize {
+fn skip_ref_prefix(view: &View<'_, '_>, mut idx: usize, limit: usize) -> usize {
     if idx < limit && view.punct(idx, b'&') {
         idx += 1;
         if idx < limit && matches!(view.ident(idx), Some("mut" | "uniq")) {
@@ -102,7 +92,7 @@ fn skip_ref_prefix(view: &View<'_>, mut idx: usize, limit: usize) -> usize {
 }
 
 #[inline]
-fn is_self_dot_state(view: &View<'_>, idx: usize, limit: usize) -> bool {
+fn is_self_dot_state(view: &View<'_, '_>, idx: usize, limit: usize) -> bool {
     idx + 2 < limit
         && view.is_ident(idx, "self")
         && view.punct(idx + 1, b'.')

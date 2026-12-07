@@ -27,8 +27,11 @@
 //! `Option` inside another wrapper than `Result`. No kind has a mechanical fix: what the need
 //! names (`Q`) is the author's decision.
 
+use blaze_own::cap::Vec;
+
 use super::{Kind, Module, Sink, View};
-use crate::engine::K;
+use crate::engine::{Cand, K};
+use crate::sequences::{W_FN, W_TRAIT};
 use crate::{Rule, Template, TestBits};
 
 pub(crate) const RULE: Module = Module {
@@ -39,7 +42,6 @@ pub(crate) const RULE: Module = Module {
     version: 1,
     exempt: TestBits::NONE,
     kinds: &KINDS,
-    check,
 };
 
 const OPTION: u8 = 0;
@@ -75,70 +77,55 @@ const KINDS: [Kind; 4] = [
 /// on its head only.
 const MOST_RETURN: usize = 256;
 
-/// Fused single-pass entry point for a unit whose `scope.query` is true.
-#[inline]
-pub(crate) fn check_scoped_fn(v: &View<'_>, sink: &mut Sink<'_, '_>) {
-    if let Some(f) = first_fn(v, 0, v.len()) {
-        fact(v, f, sink);
-    }
+enum Trait {
+    Search,
+    Header,
+    Body { close: usize, next: usize },
+    Unclosed,
 }
 
-/// Fused single-pass entry point called from `Pass::on_word` on `trait` when `SAW_QUERY` is set.
-/// Returns `Some(next_i)` to advance past the checked trait body.
-#[inline]
-pub(crate) fn check_trait_at(v: &View<'_>, sink: &mut Sink<'_, '_>, i: usize) -> Option<usize> {
-    if !marks_query(v, i) {
-        return None;
-    }
-    let n = v.len();
-    let Some(open) = (i + 1..n).find(|&j| v.punct(j, b'{')) else { return Some(n) };
-    let Some(close) = v.closing(open) else { return Some(n) };
-    let mut j = open + 1;
-    // Bounded: each turn moves `j` past one member.
-    while j < close {
-        match v.kind(j) {
-            Some(K::P(b'{' | b'(' | b'[')) => j = v.closing(j).map_or(close, |c| c + 1),
-            Some(K::Ident) if v.is_ident(j, "fn") => {
-                fact(v, j, sink);
-                j += 1;
-            }
-            _ => j += 1,
-        }
-    }
-    Some(close + 1)
+pub(crate) struct Stream {
+    marked_trait: Trait,
+    /// The next token at the unit root. A found signature or an unclosed group ends the search.
+    root_next: usize,
 }
 
-fn check(v: &View<'_>, sink: &mut Sink<'_, '_>) {
-    if v.scope.query {
-        // The unit is a fn of a marked trait: its own signature, at depth 0.
-        if let Some(f) = first_fn(v, 0, v.len()) {
-            fact(v, f, sink);
-        }
+impl Stream {
+    pub(crate) const fn new() -> Self {
+        Self { marked_trait: Trait::Search, root_next: 0 }
     }
-    // A marked trait in the unit's own tokens (a test's one unit, or a trait whose fns are not
-    // holes): each fn directly in its braces.
-    let n = v.len();
-    let mut i = 0;
-    // Bounded: one turn per token; a trait's body is passed over once.
-    while i < n {
-        if v.is_ident(i, "trait") && marks_query(v, i) {
-            let Some(open) = (i + 1..n).find(|&j| v.punct(j, b'{')) else { return };
-            let Some(close) = v.closing(open) else { return };
-            let mut j = open + 1;
-            // Bounded: each turn moves `j` past one member.
-            while j < close {
-                match v.kind(j) {
-                    Some(K::P(b'{' | b'(' | b'[')) => j = v.closing(j).map_or(close, |c| c + 1),
-                    Some(K::Ident) if v.is_ident(j, "fn") => {
-                        fact(v, j, sink);
-                        j += 1;
-                    }
-                    _ => j += 1,
+
+    pub(crate) fn token(&mut self, v: &View<'_, '_>, sink: &mut Sink<'_, '_>, cands: &mut Vec<Cand>, i: usize) {
+        let Some(token) = v.tok(i) else { return };
+        if v.scope.query && i >= self.root_next {
+            match token.k {
+                K::P(b'{' | b'(' | b'[') => {
+                    self.root_next = v.closing(i).map_or(usize::MAX, |close| close + 1);
                 }
+                K::Ident if token.word() == W_FN => {
+                    fact(v, i, sink);
+                    self.root_next = usize::MAX;
+                }
+                _ => {}
             }
-            i = close + 1;
-        } else {
-            i += 1;
+        }
+        match &mut self.marked_trait {
+            Trait::Search if token.k == K::Ident && token.word() == W_TRAIT && marks_query(v, i) => {
+                self.marked_trait = Trait::Header;
+            }
+            Trait::Header if token.k == K::P(b'{') => {
+                self.marked_trait = v.closing(i).map_or(Trait::Unclosed, |close| Trait::Body { close, next: i + 1 });
+            }
+            Trait::Body { close, .. } if i == *close => self.marked_trait = Trait::Search,
+            Trait::Body { close, next } if i >= *next => match token.k {
+                K::P(b'{' | b'(' | b'[') => *next = v.closing(i).map_or(*close, |end| end + 1),
+                K::Ident if token.word() == W_FN => {
+                    let mut trait_sink = Sink { cands, template: Template::QueryOption, alloc: sink.alloc };
+                    fact(v, i, &mut trait_sink);
+                }
+                _ => {}
+            },
+            _ => {}
         }
     }
 }
@@ -147,7 +134,7 @@ fn check(v: &View<'_>, sink: &mut Sink<'_, '_>) {
 /// walked back over the item's qualifiers (`pub`, `pub(..)`, `unsafe`, `auto`) and its whole
 /// `#[..]` attributes. What the engine's `hole` reads to set [`crate::Scope::query`] on a
 /// marked trait's children, and this rule on a trait in the unit.
-pub(crate) fn marks_query(v: &View<'_>, at: usize) -> bool {
+pub(crate) fn marks_query(v: &View<'_, '_>, at: usize) -> bool {
     let mut j = at;
     // Bounded: each turn moves `j` back over one qualifier or one attribute.
     loop {
@@ -176,26 +163,12 @@ pub(crate) fn marks_query(v: &View<'_>, at: usize) -> bool {
 }
 
 /// `[blaze::query]` from `open` to `close`.
-fn is_query_attr(v: &View<'_>, open: usize, close: usize) -> bool {
+fn is_query_attr(v: &View<'_, '_>, open: usize, close: usize) -> bool {
     close == open + 5 && v.is_ident(open + 1, "blaze") && v.colons(open + 2) && v.is_ident(open + 4, "query")
 }
 
-/// The first `fn` keyword at bracket depth 0 in `from..to`.
-fn first_fn(v: &View<'_>, from: usize, to: usize) -> Option<usize> {
-    let mut j = from;
-    // Bounded: each turn moves `j` forward.
-    while j < to {
-        match v.kind(j) {
-            Some(K::P(b'{' | b'(' | b'[')) => j = v.closing(j)? + 1,
-            Some(K::Ident) if v.is_ident(j, "fn") => return Some(j),
-            _ => j += 1,
-        }
-    }
-    None
-}
-
 /// The fn whose keyword is at `f`: its return type, reported by its shape.
-fn fact(v: &View<'_>, f: usize, sink: &mut Sink<'_, '_>) {
+fn fact(v: &View<'_, '_>, f: usize, sink: &mut Sink<'_, '_>) {
     let Some((from, to)) = return_type(v, f) else { return };
     let Some(kind) = shape(v, from, to) else { return };
     sink.report(v.span(from, to), kind);
@@ -203,7 +176,7 @@ fn fact(v: &View<'_>, f: usize, sink: &mut Sink<'_, '_>) {
 
 /// The tokens `from..=to` of the return type of the fn at `f` (`fn name<..>(..) -> T`), up to
 /// its body, its `;` or its `where`.
-fn return_type(v: &View<'_>, f: usize) -> Option<(usize, usize)> {
+fn return_type(v: &View<'_, '_>, f: usize) -> Option<(usize, usize)> {
     let mut j = f + 2;
     if v.punct(j, b'<') {
         j = closing_angle(v, j)? + 1;
@@ -239,7 +212,7 @@ fn return_type(v: &View<'_>, f: usize) -> Option<(usize, usize)> {
 }
 
 /// The `>` that closes the `<` at `open`, a `->` inside passed over.
-fn closing_angle(v: &View<'_>, open: usize) -> Option<usize> {
+fn closing_angle(v: &View<'_, '_>, open: usize) -> Option<usize> {
     let mut depth = 0usize;
     let mut j = open;
     // Bounded: each turn moves `j` forward.
@@ -261,7 +234,7 @@ fn closing_angle(v: &View<'_>, open: usize) -> Option<usize> {
 }
 
 /// The kind of the type `from..=to`, if it is one this rule reports.
-fn shape(v: &View<'_>, from: usize, to: usize) -> Option<u8> {
+fn shape(v: &View<'_, '_>, from: usize, to: usize) -> Option<u8> {
     if from == to && v.is_ident(from, "bool") {
         return Some(BOOL);
     }
@@ -284,7 +257,7 @@ fn shape(v: &View<'_>, from: usize, to: usize) -> Option<u8> {
 
 /// The last segment of the path at `at` (`core::option::Option`), when generic arguments
 /// follow it, and the index of their `<`.
-fn path_head<'u>(v: &View<'u>, at: usize) -> Option<(&'u str, usize)> {
+fn path_head<'u>(v: &View<'u, '_>, at: usize) -> Option<(&'u str, usize)> {
     let mut j = at;
     if v.colons(j) {
         j += 2;

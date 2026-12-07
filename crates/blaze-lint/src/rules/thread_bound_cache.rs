@@ -38,7 +38,6 @@ pub(crate) const RULE: Module = Module {
                   `bstd::sync::Memo` (shared, its compute `Immutable`); state that changes per ask belongs to the \
                   asker (its frame or a `&mut` it is handed), not to a struct every asker shares",
     }],
-    check,
 };
 
 const CELL_FIELD: u8 = 0;
@@ -49,7 +48,7 @@ const CELLS: [&str; 3] = ["RefCell", "Cell", "UnsafeCell"];
 /// Fused single-pass entry point called from `Pass::on_word` on `struct` when `SAW_CELL` is set.
 /// Returns `Some(close + 1)` to skip past the checked struct body.
 #[inline]
-pub(crate) fn check_struct_at(view: &View<'_>, sink: &mut Sink<'_, '_>, i: usize) -> Option<usize> {
+pub(crate) fn check_struct_at(view: &View<'_, '_>, sink: &mut Sink<'_, '_>, i: usize) -> Option<usize> {
     if let Some((open, braced)) = body_open(view, i + 1)
         && let Some(close) = view.closing(open)
     {
@@ -59,26 +58,10 @@ pub(crate) fn check_struct_at(view: &View<'_>, sink: &mut Sink<'_, '_>, i: usize
     None
 }
 
-fn check(view: &View<'_>, sink: &mut Sink<'_, '_>) {
-    let n = view.len();
-    let mut i = 0;
-    // Bounded: one turn per token; a struct's body jumps `i` past its close.
-    while i < n {
-        if view.is_ident(i, "struct")
-            && let Some((open, braced)) = body_open(view, i + 1)
-            && let Some(close) = view.closing(open)
-        {
-            fields(view, open, close, braced, sink);
-            i = close;
-        }
-        i += 1;
-    }
-}
-
 /// The `{` or `(` that opens the body of the struct whose name is at or after `from`, and
 /// whether it is braced; none for a unit struct (`struct S;`). After a `where` only a `{` opens
 /// it (`where F: Fn(u32) { .. }`: the parentheses are the bound's).
-fn body_open(view: &View<'_>, from: usize) -> Option<(usize, bool)> {
+fn body_open(view: &View<'_, '_>, from: usize) -> Option<(usize, bool)> {
     let mut k = from;
     let mut after_where = false;
     // Bounded: each turn moves `k` forward.
@@ -101,7 +84,7 @@ fn body_open(view: &View<'_>, from: usize) -> Option<(usize, bool)> {
 }
 
 /// Each field of the body `open..close`: reported when its type is a cell around a container.
-fn fields(view: &View<'_>, open: usize, close: usize, braced: bool, sink: &mut Sink<'_, '_>) {
+fn fields(view: &View<'_, '_>, open: usize, close: usize, braced: bool, sink: &mut Sink<'_, '_>) {
     let mut start = open + 1;
     // Bounded: each turn moves `start` past one field (its next top-level `,`).
     while start < close {
@@ -125,7 +108,7 @@ fn fields(view: &View<'_>, open: usize, close: usize, braced: bool, sink: &mut S
 }
 
 /// The first `,` in `from..to` outside brackets and angle brackets, else `to`.
-fn next_comma(view: &View<'_>, from: usize, to: usize) -> usize {
+fn next_comma(view: &View<'_, '_>, from: usize, to: usize) -> usize {
     let mut k = from;
     let mut angles = 0usize;
     // Bounded: each turn moves `k` forward; a bracket jumps to its close.
@@ -148,7 +131,7 @@ fn next_comma(view: &View<'_>, from: usize, to: usize) -> usize {
 }
 
 /// Past a field's `#[..]` attributes and its `pub`, `pub(crate)`, `pub(in path)`.
-fn skip_attributes_and_visibility(view: &View<'_>, from: usize, to: usize) -> usize {
+fn skip_attributes_and_visibility(view: &View<'_, '_>, from: usize, to: usize) -> usize {
     let mut k = from;
     // Bounded: each turn moves `k` past one attribute, or ends.
     while k < to && view.punct(k, b'#') && view.punct(k + 1, b'[') {
@@ -169,7 +152,7 @@ fn skip_attributes_and_visibility(view: &View<'_>, from: usize, to: usize) -> us
 }
 
 /// Past `a::b::` path segments from `from`: the token of the last segment.
-fn last_segment(view: &View<'_>, from: usize, to: usize) -> usize {
+fn last_segment(view: &View<'_, '_>, from: usize, to: usize) -> usize {
     let mut k = from;
     // Bounded: each turn moves `k` past one `ident ::`.
     while k + 2 < to && view.ident(k).is_some() && view.colons(k + 1) {
@@ -180,7 +163,7 @@ fn last_segment(view: &View<'_>, from: usize, to: usize) -> usize {
 
 /// When the type at `from` is `Cell<..>` (or `RefCell<`, `UnsafeCell<`, a path before it) whose
 /// first argument is a container, that argument's last segment's token.
-fn cell_around_container(view: &View<'_>, from: usize, to: usize) -> Option<usize> {
+fn cell_around_container(view: &View<'_, '_>, from: usize, to: usize) -> Option<usize> {
     let cell = last_segment(view, from, to);
     let word = view.ident(cell)?;
     if !CELLS.contains(&word) || !view.punct(cell + 1, b'<') {
