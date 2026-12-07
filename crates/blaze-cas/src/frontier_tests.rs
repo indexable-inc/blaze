@@ -81,6 +81,43 @@ fn ribbon_size_and_false_positive_rate() {
 }
 
 #[test]
+fn ptrhash_builds_100k_bounded() {
+    let alloc = crate::plain::test_root();
+    let keys: Vec<_> = (0..100_000).map(key).collect();
+    let start = std::time::Instant::now();
+    let hash = PtrHash::build(&keys, &alloc).expect("build PtrHash at 100k");
+    let elapsed = start.elapsed();
+    let view = PtrHashRef::from_bytes(hash.as_bytes()).expect("valid PtrHash");
+    let mut occupied = vec![false; keys.len()];
+    for key in &keys {
+        let at = view.index(key);
+        assert!(!occupied[at]);
+        occupied[at] = true;
+    }
+    assert!(occupied.iter().all(|&used| used));
+    let bits = (hash.as_bytes().len() * 8) as f64 / keys.len() as f64;
+    println!("PtrHash n=100000 build={elapsed:?} bits/key={bits:.4}");
+    assert!(bits <= 3.0);
+}
+
+#[test]
+fn ptrhash_remap_decodes_across_u16_boundary() {
+    for (count, width) in [(65_536u32, 2), (65_537, 3)] {
+        let buckets = (count as usize * 4).div_ceil(13);
+        let remap = 8 + buckets;
+        let mut bytes = vec![0; remap + count as usize / 50 * width];
+        bytes[..4].copy_from_slice(&count.to_le_bytes());
+        bytes[remap..remap + width].copy_from_slice(&(count - 1).to_le_bytes()[..width]);
+        assert!(PtrHashRef::from_bytes(&bytes).is_some());
+        assert!(PtrHashRef::from_bytes(&bytes[..bytes.len() - 1]).is_none());
+        if width == 3 {
+            bytes[remap..remap + width].copy_from_slice(&count.to_le_bytes()[..width]);
+            assert!(PtrHashRef::from_bytes(&bytes).is_none());
+        }
+    }
+}
+
+#[test]
 fn ptrhash_round_trip_is_bijective() {
     let alloc = crate::plain::test_root();
     let keys: Vec<_> = (0..20_000).map(key).collect();
