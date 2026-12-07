@@ -22,6 +22,10 @@ use crate::bits::BitWorklist;
 use crate::flow::{
     BorrowKind, Flow, Loan, Local, Operand, Origin, Place, Proj, Stmt, StmtKind, Value,
 };
+use crate::semiring::{
+    BitMatrixMut, BitMatrixView, alloc_bit_matrix, apply_closure_to_rows,
+    reflexive_transitive_closure,
+};
 
 /// Flat, canonical, self-contained safety certificate for a [`Flow`].
 ///
@@ -1194,6 +1198,16 @@ fn build_candidate_witness<'a, F: Allocator>(
     linear_locals: &[Local],
     alloc: Alloc<'a>,
 ) -> Result<FlowSafetyWitness<'a>, EmitWitnessError> {
+    build_candidate_witness_counted(flow, linear_locals, 4, &mut 0, alloc)
+}
+
+fn build_candidate_witness_counted<'a, F: Allocator>(
+    flow: &Flow<F>,
+    linear_locals: &[Local],
+    min_subset_edges: usize,
+    subset_closures: &mut usize,
+    alloc: Alloc<'a>,
+) -> Result<FlowSafetyWitness<'a>, EmitWitnessError> {
     let num_points = flow.stmts.len();
     let num_places = flow.places.len();
     let num_loans = flow.loans.len();
@@ -1714,21 +1728,41 @@ fn build_candidate_witness<'a, F: Allocator>(
             } else if let StmtKind::Activate(loan) = flow.stmt(s).kind {
                 bit_put(&mut post_act, loan.index(), true);
             }
-            // Close `post_ol` under subsets at `s` via local adjacency + worklist (`O(|s_subs| * lw_loan)`).
+            // Close `post_ol` under subsets at `s`. Each matrix row gathers the origins
+            // that flow into it, so a subset (from, into) sets the entry (into, from).
             let s_subs = &sub_entries[sub_off[si]..sub_off[si + 1]];
-            if !s_subs.is_empty() {
+            for &(from, into) in s_subs {
+                if from.index() < num_origins {
+                    mid_flags[from.index()] |= 1;
+                }
+                if into.index() < num_origins {
+                    mid_flags[into.index()] |= 2;
+                }
+            }
+            if s_subs.len() >= min_subset_edges && (2..=256).contains(&num_origins) {
+                let mut adjacency_data = alloc_bit_matrix(num_origins, num_origins, alloc);
+                let mut adjacency = BitMatrixMut::new(num_origins, num_origins, &mut adjacency_data);
+                for &(from, into) in s_subs {
+                    if from.index() < num_origins && into.index() < num_origins {
+                        adjacency.set(into.index(), from.index());
+                    }
+                }
+                let (closure, stats) = reflexive_transitive_closure(adjacency.as_view(), alloc);
+                debug_assert!(stats.squaring_steps > 0);
+                post_ol = apply_closure_to_rows(
+                    BitMatrixView::new(num_origins, num_origins, &closure),
+                    &post_ol,
+                    lw_loan,
+                    alloc,
+                );
+                *subset_closures += 1;
+            } else if !s_subs.is_empty() {
                 sub_next.clear();
                 sub_next.resize(s_subs.len(), u32::MAX);
                 sub_q.clear();
                 for (ei, &(from, into)) in s_subs.iter().enumerate() {
                     let fi = from.index();
                     let ii = into.index();
-                    if fi < num_origins {
-                        mid_flags[fi] |= 1;
-                    }
-                    if ii < num_origins {
-                        mid_flags[ii] |= 2;
-                    }
                     if from != into && fi < num_origins && ii < num_origins {
                         sub_next[ei] = sub_head[fi];
                         sub_head[fi] = u32::try_from(ei).unwrap_or(u32::MAX);
@@ -2272,6 +2306,63 @@ mod tests {
     use crate::flow::{BorrowKind, FlowBuilder, Local, Operand, Place, Proj, Span, StmtKind};
 
     const S: Span = Span { lo: 0, hi: 0 };
+
+    #[test]
+    fn cyclic_flow_squares_subset_witness_with_kills() {
+        let alloc = crate::test_alloc();
+        let mut b = FlowBuilder::new_in(5, 1, alloc);
+        let first = b.origin(false);
+        let second = b.origin(false);
+        let third = b.origin(false);
+        let fourth = b.origin(false);
+        b.mentions(3, fourth);
+        let reference = b.project(Place(3), Proj::Deref);
+        let entry = b.block();
+        let header = b.block();
+        let latch = b.block();
+        let exit = b.block();
+
+        b.start(entry);
+        b.goto(header, S);
+        b.start(header);
+        b.assign(Place(2), Operand::Const, S);
+        let loan = b.borrow(Place(3), BorrowKind::Shared, Place(2), first, S);
+        b.subset(first, second);
+        b.subset(second, third);
+        b.subset(third, fourth);
+        b.subset(fourth, first);
+        b.goto(latch, S);
+        b.start(latch);
+        let use_stmt = b.assign(Place(0), Operand::Copy(reference), S);
+        b.stmt(StmtKind::StorageDead(Local(3)), S);
+        b.stmt(StmtKind::StorageDead(Local(2)), S);
+        let after_kill = b.assign(Place(4), Operand::Const, S);
+        b.switch(Place(1), &[header, exit], S);
+        b.start(exit);
+        b.ret(S);
+
+        let flow = b.finish().expect("well-formed cyclic flow");
+        let mut closures = 0;
+        let squared = super::build_candidate_witness_counted(&flow, &[], 4, &mut closures, alloc)
+            .expect("squaring witness");
+        assert!(closures > 0, "certificate subset closure must run");
+        let mut reference_closures = 0;
+        let reference = super::build_candidate_witness_counted(
+            &flow, &[], usize::MAX, &mut reference_closures, alloc,
+        )
+        .expect("worklist witness");
+        assert_eq!(reference_closures, 0);
+        assert_eq!(squared.origin_loans_at_point[..], reference.origin_loans_at_point[..]);
+        assert_eq!(squared.live_loans_at_point[..], reference.live_loans_at_point[..]);
+        assert_eq!(squared.active_loans_at_point[..], reference.active_loans_at_point[..]);
+        assert!(squared.is_loan_live(use_stmt, loan));
+        assert!(!squared.is_loan_live(after_kill, loan));
+        let proof = verify_safety_witness(&flow, &squared).expect("cyclic witness verifies");
+        let checked = crate::check(&flow, alloc).expect("cyclic flow checks");
+        assert!(checked.moves.is_empty());
+        assert!(checked.borrows.is_empty());
+        assert_eq!(checked.proof.and_then(crate::Checked::tcb_proof), Some(proof));
+    }
 
     #[test]
     fn certifies_safe_branching_borrow_and_move_flow() {

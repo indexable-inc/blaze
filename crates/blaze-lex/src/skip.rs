@@ -2,11 +2,10 @@
 //! on every input to tokenizing the text (`FrontmatterAllowed::No`) and counting `OpenBrace`
 //! and `CloseBrace` tokens, but without making tokens.
 //!
-//! A structural scan in the manner of simdjson's first stage: each 64-byte block is classified
-//! once into one mask of the bytes that can open or close anything (`{ } " ' / #`), and the scan
-//! jumps from one such byte to the next by `trailing_zeros`. Every other byte is *boring*: ASCII
-//! letters, digits, whitespace, the other punctuation, and non-ASCII characters, none of which
-//! can start a token that swallows a brace.
+//! Clean 16-byte chunks advance the depth with an ordered brace summary. At a hazard or short
+//! tail, a structural scan uses a 64-byte mask of `{ } " ' / #` and jumps between set bits by
+//! `trailing_zeros`. The lexer restart position stays at a resolved token boundary even when
+//! the scan moves past a partial identifier or UTF-8 character.
 //!
 //! At each structural byte `q`:
 //! - `{` and `}` are tokens: the depth moves.
@@ -40,6 +39,7 @@ use blaze_memchr::memchr;
 use crate::Cpu;
 use crate::classify::{Structure, select_at};
 use crate::lexer::{Cursor, Plant, block_comment_end, quoted_end};
+use crate::monoid::advance_brace_chunks;
 
 /// Why there is no closing brace.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -76,7 +76,14 @@ pub(crate) fn skip_body_in(cpu: Cpu, text: &str, plant: Plant) -> Result<usize, 
     // Everything before `pos` is resolved, and `pos` is a token boundary.
     let mut pos = 0;
     loop {
-        let q = scan.next(pos).ok_or(SkipError::Unclosed)?;
+        let mut from = pos;
+        if depth > 0 && plant == Plant::Clean {
+            from = advance_brace_chunks(bytes, &mut pos, &mut depth);
+            if depth == 0 {
+                return Ok(from);
+            }
+        }
+        let q = scan.next(from).ok_or(SkipError::Unclosed)?;
         pos = match bytes[q] {
             b'{' => {
                 depth += 1;
@@ -262,7 +269,7 @@ fn token_start(bytes: &[u8], boundary: usize, q: usize) -> Option<usize> {
 
 /// The last place before `q` lexing may restart: just after the last ASCII whitespace byte
 /// after `boundary`, or `boundary`.
-fn resync(bytes: &[u8], boundary: usize, q: usize) -> usize {
+pub(crate) fn resync(bytes: &[u8], boundary: usize, q: usize) -> usize {
     let mut at = q;
     while at > boundary {
         if matches!(bytes[at - 1], b'\t' | b'\n' | 0x0B | 0x0C | b'\r' | b' ') {

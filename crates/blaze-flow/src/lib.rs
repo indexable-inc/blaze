@@ -7,6 +7,7 @@
 //!   dataflows, the three findings, and the drop kind the builder's drop elaboration reads.
 //! - [`loans`]: the borrow check: accesses and their conflicts, liveness, two-phase activation,
 //!   tier one (location-insensitive) and tier two (the Polonius rules, as stated).
+//! - [`semiring`]: packed relation closure and gen/kill propagation for cyclic dataflow.
 //! - [`record`]: one body's record: findings, and the [`record::Checked`] proof the builder takes.
 //! - [`view_borrows`]: field-level split-borrow view loan checker for partial-borrow views
 //!   (`&mut S.{a, b}` + `&S.{c}`) and `Soa<T>` split-column borrows.
@@ -37,6 +38,7 @@ pub mod flow;
 pub mod loans;
 pub mod moves;
 pub mod record;
+pub mod semiring;
 pub mod soundness_oracle;
 pub mod suspend;
 pub mod view_borrows;
