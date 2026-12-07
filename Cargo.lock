@@ -34,6 +34,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "blaze-air"
+version = "0.0.0"
+dependencies = [
+ "blaze-format",
+ "blaze-sim",
+ "blaze-zir",
+]
+
+[[package]]
 name = "blaze-algebra"
 version = "0.0.0"
 dependencies = [
@@ -2289,6 +2298,16 @@ version = "0.0.0"
 dependencies = [
  "blaze-lex",
  "blaze-own",
+]
+
+[[package]]
+name = "blaze-zir"
+version = "0.0.0"
+dependencies = [
+ "blaze-blake3",
+ "blaze-format",
+ "blaze-own",
+ "parser",
 ]
 
 [[package]]

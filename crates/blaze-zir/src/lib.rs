@@ -1,0 +1,325 @@
+//! Untyped, per-file ZIR. Only source, edition and syntax extensions enter the lowering.
+//! Parser events stream into flat columns; no syntax tree or semantic database is built.
+//! Instruction and item handles are local to a slab. Cold spans never enter item hashes.
+//!
+//! [`ZirFile::parse`] is the eager AIR entry point; [`lower_file`] outlines function bodies
+//! as raw token rows. [`ZirFile::lower_body`] produces a separate immutable body slab on demand.
+//! All growing operations take the caller's allocator capability and store no allocator.
+#![no_std]
+#![feature(register_tool, custom_inner_attributes)]
+#![register_tool(blaze)]
+#![deny(blaze::std_use)]
+
+#[cfg(test)]
+extern crate std;
+
+mod lower;
+mod record;
+#[cfg(test)]
+mod tests;
+
+use blaze_own::cap::Vec;
+pub use blaze_own::{Alloc, DropWith, Heap, LinearGuard};
+pub use parser::{Edition, Extensions};
+pub use record::{MAGIC, ZirRecord, ZirRecordError, ZirView};
+
+/// No instruction, item, hygiene parent or expansion origin.
+pub const NONE: u32 = u32::MAX;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct ZirInst(pub u32);
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct ItemIdx(pub u32);
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct SlabId(pub u32);
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct InstRef {
+    pub slab: SlabId,
+    pub inst: ZirInst,
+}
+
+blaze_format::record! {
+    /// Half-open local instruction, token or string range (according to its column).
+    #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+    pub struct RangeU32: 1 {
+        pub start: u32,
+        pub end: u32,
+    }
+}
+
+impl RangeU32 {
+    pub fn as_range(self) -> core::ops::Range<usize> {
+        self.start as usize..self.end as usize
+    }
+    pub fn is_empty(self) -> bool { self.start == self.end }
+    pub fn len(self) -> u32 { self.end - self.start }
+}
+
+blaze_format::record! {
+    /// Full item-relative byte span. Its instruction is in `span_overflow_inst`.
+    #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+    pub struct ItemSpan: 1 {
+        pub lo: u32,
+        pub hi: u32,
+    }
+}
+blaze_format::record! {
+    /// Structural hygiene: no process-local pointer or address is serialized.
+    #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+    pub struct CtxNode: 1 {
+        pub parent: u32,
+        pub mark: u32,
+        pub transparency: u32,
+        pub reserved: u32,
+    }
+}
+blaze_format::record! {
+    /// One expansion instruction's origin, kept outside semantic columns and hashes.
+    #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+    pub struct Origin: 1 {
+        pub slab: u32,
+        pub inst: u32,
+        pub lo: u32,
+        pub hi: u32,
+    }
+}
+blaze_format::record! {
+    /// A location-sensitive builtin deferred until literal evaluation or presentation.
+    #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+    pub struct Hole: 1 {
+        pub inst: u32,
+        pub kind: u32,
+        pub hygiene_ctx: u32,
+        pub reserved: u32,
+    }
+}
+
+/// Hot tags are exactly one byte. `Syntax` preserves less common parser constructs with
+/// their exact `SyntaxKind` in `data`; consumers never have to reparse them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum ZirTag {
+    Token, Syntax, Item, Mod, Use, Glob, MacroCall, Attr, CfgGate,
+    FnSig, AdtSig, TraitSig, ImplHead, Block, MatchArm, Closure, Async,
+    UsingClause, Refine, Machine, Bind, Name, Literal, Call, Binary, Unary,
+    Return, If, Loop, Match, Borrow, Field, Index, Assign, Await, LazyBody,
+}
+impl ZirTag {
+    pub fn from_byte(tag: u8) -> Option<Self> {
+        Some(match tag {
+            0 => Self::Token, 1 => Self::Syntax, 2 => Self::Item, 3 => Self::Mod,
+            4 => Self::Use, 5 => Self::Glob, 6 => Self::MacroCall, 7 => Self::Attr,
+            8 => Self::CfgGate, 9 => Self::FnSig, 10 => Self::AdtSig, 11 => Self::TraitSig,
+            12 => Self::ImplHead, 13 => Self::Block, 14 => Self::MatchArm,
+            15 => Self::Closure, 16 => Self::Async, 17 => Self::UsingClause,
+            18 => Self::Refine, 19 => Self::Machine, 20 => Self::Bind, 21 => Self::Name,
+            22 => Self::Literal, 23 => Self::Call, 24 => Self::Binary, 25 => Self::Unary,
+            26 => Self::Return, 27 => Self::If, 28 => Self::Loop, 29 => Self::Match,
+            30 => Self::Borrow, 31 => Self::Field, 32 => Self::Index, 33 => Self::Assign,
+            34 => Self::Await, 35 => Self::LazyBody, _ => return None,
+        })
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum ItemKind {
+    Fn, Struct, Enum, Union, Trait, Impl, Mod, Use, Const, Static, Type,
+    MacroDef, MacroCall, ExternBlock, ExternCrate, Variant, Field,
+}
+impl ItemKind {
+    pub fn from_byte(kind: u8) -> Option<Self> {
+        Some(match kind {
+            0 => Self::Fn, 1 => Self::Struct, 2 => Self::Enum, 3 => Self::Union,
+            4 => Self::Trait, 5 => Self::Impl, 6 => Self::Mod, 7 => Self::Use,
+            8 => Self::Const, 9 => Self::Static, 10 => Self::Type, 11 => Self::MacroDef,
+            12 => Self::MacroCall, 13 => Self::ExternBlock, 14 => Self::ExternCrate,
+            15 => Self::Variant, 16 => Self::Field, _ => return None,
+        })
+    }
+}
+
+/// Bits in the item directory. These describe syntax, never evaluated `cfg` or resolution.
+pub mod item_flags {
+    pub const HAS_INNER_ITEMS: u16 = 1;
+    pub const HAS_NON_INERT_ATTR: u16 = 2;
+    pub const HAS_MACRO_CALL: u16 = 4;
+    pub const CFG_GATED: u16 = 8;
+    pub const LAZY_BODY: u16 = 16;
+}
+/// Bits in hot instructions.
+pub mod inst_flags {
+    pub const PUBLIC: u8 = 1;
+    pub const UNSAFE: u8 = 2;
+    pub const CONST: u8 = 4;
+    pub const ASYNC: u8 = 8;
+    pub const PURE: u8 = 16;
+    pub const EXTENSION: u8 = 32;
+    pub const TOKEN: u8 = 64;
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u32)]
+pub enum MacroPlace { Item, Statement, Expression, Pattern, Type, Attribute, Derive }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MacroCallExtra {
+    pub path_inst: ZirInst,
+    pub place: MacroPlace,
+    pub delim: u8,
+    pub tok_start: u32,
+    pub tok_len: u32,
+    pub hygiene_ctx: u32,
+}
+impl MacroCallExtra {
+    pub const WORDS: usize = 6;
+    pub fn decode(extra: &[u32]) -> Option<Self> {
+        let w = extra.get(..Self::WORDS)?;
+        Some(Self {
+            path_inst: ZirInst(w[0]),
+            place: match w[1] {
+                0 => MacroPlace::Item, 1 => MacroPlace::Statement,
+                2 => MacroPlace::Expression, 3 => MacroPlace::Pattern,
+                4 => MacroPlace::Type, 5 => MacroPlace::Attribute,
+                6 => MacroPlace::Derive, _ => return None,
+            },
+            delim: u8::try_from(w[2]).ok()?, tok_start: w[3], tok_len: w[4],
+            hygiene_ctx: w[5],
+        })
+    }
+}
+
+/// Failures are explicit and carry a source byte offset where relevant.
+#[derive(Debug)]
+pub enum ParseError {
+    TooLarge,
+    Utf8(core::str::Utf8Error),
+    Syntax { byte: u32, message: parser::Message },
+    NotBody(ItemIdx),
+    BadExpansion(&'static str),
+}
+
+/// Mutable only while being built. Publication is an immutable [`ZirView`].
+/// The hot footprint is `tags.len() * 10`; all other columns are cold or variable payloads.
+pub struct ZirFile {
+    pub tags: Vec<u8>,
+    pub flags: Vec<u8>,
+    pub data: Vec<u64>,
+    pub extra: Vec<u32>,
+    pub item_kind: Vec<u8>,
+    pub item_flags: Vec<u16>,
+    pub item_parent: Vec<u32>,
+    pub item_name: Vec<u32>,
+    pub item_disambig: Vec<u32>,
+    pub item_sig_range: Vec<RangeU32>,
+    pub item_body_range: Vec<RangeU32>,
+    pub item_sig_hash: Vec<[u8; 32]>,
+    pub item_body_hash: Vec<[u8; 32]>,
+    pub inst_span_delta: Vec<u16>,
+    pub span_overflow: Vec<ItemSpan>,
+    pub span_overflow_inst: Vec<u32>,
+    pub inst_item: Vec<u32>,
+    pub item_file_starts: Vec<u32>,
+    pub line_starts: Vec<u32>,
+    pub strings: Vec<u8>,
+    pub raw_tokens: Vec<u32>,
+    pub token_ranges: Vec<RangeU32>,
+    pub inst_tokens: Vec<RangeU32>,
+    pub item_tokens: Vec<RangeU32>,
+    pub item_sig_tokens: Vec<RangeU32>,
+    pub hygiene: Vec<CtxNode>,
+    pub origin_map: Vec<Origin>,
+    pub holes: Vec<Hole>,
+    pub edition: Edition,
+    pub extensions: Extensions,
+    pub(crate) source_len: u32,
+}
+
+impl ZirFile {
+    /// AIR compatibility entry: only an explicit source argument; allocation is a capability.
+    pub fn parse(text: &str) -> Result<Self, ParseError> using alloc: Alloc<'_> {
+        lower::parse(text, Edition::CURRENT, Extensions::NONE, false, false)
+    }
+
+    pub fn token_text(&self, index: usize) -> &str { self.view().token_text(index) }
+    pub fn item_name_text(&self, index: usize) -> &str { self.view().item_name_text(index) }
+    pub fn item_count(&self) -> usize { self.item_kind.len() }
+    pub fn inst_count(&self) -> usize { self.tags.len() }
+
+    /// Lower only the requested outlined function body. The parent remains byte-identical.
+    /// A body slab has the same record schema as a file or macro expansion slab.
+    pub fn lower_body(&self, item: ItemIdx) -> Result<ZirSlab, ParseError> using alloc: Alloc<'_> {
+        let i = item.0 as usize;
+        let body = *self.item_body_range.get(i).ok_or(ParseError::NotBody(item))?;
+        if body.is_empty() { return Err(ParseError::NotBody(item)); }
+        let tokens = self.inst_tokens[body.start as usize];
+        let end = self.inst_tokens[(body.end - 1) as usize].end;
+        let lo = self.token_ranges[tokens.start as usize].start;
+        let hi = self.token_ranges[(end - 1) as usize].end;
+        let text = core::str::from_utf8(&self.strings[lo as usize..hi as usize]).map_err(ParseError::Utf8)?;
+        let file = lower::parse(text, self.edition, self.extensions, false, true)?;
+        Ok(ZirSlab { file })
+    }
+
+    pub(crate) fn empty(edition: Edition, extensions: Extensions) -> Self {
+        Self {
+            tags: Vec::new(), flags: Vec::new(), data: Vec::new(), extra: Vec::new(),
+            item_kind: Vec::new(), item_flags: Vec::new(), item_parent: Vec::new(),
+            item_name: Vec::new(), item_disambig: Vec::new(), item_sig_range: Vec::new(),
+            item_body_range: Vec::new(), item_sig_hash: Vec::new(), item_body_hash: Vec::new(),
+            inst_span_delta: Vec::new(), span_overflow: Vec::new(), span_overflow_inst: Vec::new(),
+            inst_item: Vec::new(), item_file_starts: Vec::new(), line_starts: Vec::new(),
+            strings: Vec::new(), raw_tokens: Vec::new(), token_ranges: Vec::new(),
+            inst_tokens: Vec::new(), item_tokens: Vec::new(), item_sig_tokens: Vec::new(),
+            hygiene: Vec::new(), origin_map: Vec::new(), holes: Vec::new(),
+            edition, extensions, source_len: 0,
+        }
+    }
+}
+
+impl DropWith<Alloc<'_>> for ZirFile {
+    fn drop_with(self, alloc: Alloc<'_>) {
+        self.tags.drop_with(alloc); self.flags.drop_with(alloc); self.data.drop_with(alloc);
+        self.extra.drop_with(alloc); self.item_kind.drop_with(alloc); self.item_flags.drop_with(alloc);
+        self.item_parent.drop_with(alloc); self.item_name.drop_with(alloc); self.item_disambig.drop_with(alloc);
+        self.item_sig_range.drop_with(alloc); self.item_body_range.drop_with(alloc);
+        self.item_sig_hash.drop_with(alloc); self.item_body_hash.drop_with(alloc);
+        self.inst_span_delta.drop_with(alloc); self.span_overflow.drop_with(alloc);
+        self.span_overflow_inst.drop_with(alloc); self.inst_item.drop_with(alloc);
+        self.item_file_starts.drop_with(alloc); self.line_starts.drop_with(alloc);
+        self.strings.drop_with(alloc); self.raw_tokens.drop_with(alloc); self.token_ranges.drop_with(alloc);
+        self.inst_tokens.drop_with(alloc); self.item_tokens.drop_with(alloc); self.item_sig_tokens.drop_with(alloc);
+        self.hygiene.drop_with(alloc); self.origin_map.drop_with(alloc); self.holes.drop_with(alloc);
+    }
+}
+
+/// The outlining entry point: function bodies stay token slices until requested.
+pub fn lower_file(bytes: &[u8], edition: Edition, ext: Extensions) -> Result<ZirFile, ParseError>
+using alloc: Alloc<'_> {
+    let text = core::str::from_utf8(bytes).map_err(ParseError::Utf8)?;
+    lower::parse(text, edition, ext, true, false)
+}
+
+/// An expansion or deferred body is a side slab, never a splice into the parent.
+pub struct ZirSlab { pub file: ZirFile }
+impl DropWith<Alloc<'_>> for ZirSlab {
+    fn drop_with(self, alloc: Alloc<'_>) { self.file.drop_with(alloc); }
+}
+impl ZirSlab {
+    /// Expansion output is parsed with the ordinary parser and the identical record layout.
+    /// Origins must cover all instructions; hygiene parents must precede their children.
+    pub fn parse_expansion(
+        text: &str, edition: Edition, ext: Extensions, entry: parser::TopEntryPoint,
+        hygiene: &[CtxNode], origin: Origin,
+    ) -> Result<Self, ParseError> using alloc: Alloc<'_> {
+        for (i, ctx) in hygiene.iter().enumerate() {
+            if ctx.parent != NONE && ctx.parent as usize >= i {
+                return Err(ParseError::BadExpansion("hygiene parent must precede child"));
+            }
+        }
+        let mut file = lower::parse_entry(text, edition, ext, entry, false)?;
+        file.hygiene.extend_from_slice(hygiene);
+        file.origin_map.resize(file.inst_count(), origin);
+        Ok(Self { file })
+    }
+    pub fn view(&self) -> ZirView<'_> { self.file.view() }
+}
