@@ -16,7 +16,11 @@
 //!     (`vocab-check`), forwarding optional `base` and `root`.
 //! - Any unknown name exits 1 listing all supported scripts (no silent fallback).
 
-use std::time::Instant;
+use std::{
+    collections::{BTreeMap, BTreeSet, VecDeque},
+    path::Path,
+    time::Instant,
+};
 
 use blaze_script::input::{self, Fields, Input, InputError};
 
@@ -206,10 +210,172 @@ fn parse_batch(script: &str, args: &[String]) -> BatchArgs {
     }
 }
 
+fn collect_bstd_dirs(root: &Path) -> Vec<String> {
+    let crates_root = root.join("crates");
+    let mut stack = vec![(crates_root, String::from("crates"), 0usize)];
+    let mut pkg_dir: BTreeMap<String, String> = BTreeMap::new();
+    let mut deps: BTreeMap<String, Vec<String>> = BTreeMap::new();
+
+    while let Some((dir, rel, depth)) = stack.pop() {
+        let manifest = dir.join("Cargo.toml");
+        if manifest.is_file() {
+            let text = std::fs::read_to_string(&manifest)
+                .unwrap_or_else(|e| blaze_script::fail("toolchain_pin", &format!("{}: {e}", manifest.display())));
+            let doc = blaze_script::toml::parse(&text)
+                .unwrap_or_else(|e| blaze_script::fail("toolchain_pin", &format!("{}: {}", manifest.display(), e.display(&text))));
+            if let Some(pkg_name) = doc
+                .get("package")
+                .and_then(blaze_script::toml::Value::as_map)
+                .and_then(|p| p.get("name"))
+                .and_then(blaze_script::toml::Value::as_str)
+            {
+                pkg_dir.insert(pkg_name.to_owned(), rel.clone());
+                let entry = deps.entry(pkg_name.to_owned()).or_default();
+                let mut push_deps = |table: &blaze_script::toml::Table| {
+                    for (k, v) in table.iter() {
+                        if let Some(m) = v.as_map() {
+                            if m.get("optional").and_then(blaze_script::toml::Value::as_bool) == Some(true) {
+                                continue;
+                            }
+                            let dep_name = m.get("package").and_then(blaze_script::toml::Value::as_str).unwrap_or(k.as_str());
+                            entry.push(dep_name.to_owned());
+                        } else {
+                            entry.push(k.as_str().to_owned());
+                        }
+                    }
+                };
+                if let Some(d) = doc.get("dependencies").and_then(blaze_script::toml::Value::as_map) {
+                    push_deps(d);
+                }
+                if let Some(targets) = doc.get("target").and_then(blaze_script::toml::Value::as_map) {
+                    for (_, cfg_val) in targets.iter() {
+                        if let Some(d) = cfg_val
+                            .as_map()
+                            .and_then(|t| t.get("dependencies"))
+                            .and_then(blaze_script::toml::Value::as_map)
+                        {
+                            push_deps(d);
+                        }
+                    }
+                }
+            }
+            continue;
+        }
+        if depth >= 3 {
+            continue;
+        }
+        let Ok(entries) = std::fs::read_dir(&dir) else { continue };
+        for ent in entries.flatten() {
+            let Ok(ft) = ent.file_type() else { continue };
+            if !ft.is_dir() {
+                continue;
+            }
+            let name = ent.file_name();
+            let Some(name_str) = name.to_str() else { continue };
+            if name_str.starts_with('.') || matches!(name_str, "target" | "tests" | "benches" | "examples" | "vendor") {
+                continue;
+            }
+            stack.push((ent.path(), format!("{rel}/{name_str}"), depth + 1));
+        }
+    }
+
+    let mut seen: BTreeSet<String> = BTreeSet::new();
+    let mut queue: VecDeque<String> = VecDeque::new();
+    let mut dirs: Vec<String> = Vec::new();
+    queue.push_back(String::from("blaze-std"));
+    while let Some(pkg) = queue.pop_front() {
+        if !seen.insert(pkg.clone()) {
+            continue;
+        }
+        if let Some(dir) = pkg_dir.get(&pkg) {
+            dirs.push(dir.clone());
+            if let Some(children) = deps.get(&pkg) {
+                for child in children {
+                    if !seen.contains(child) {
+                        queue.push_back(child.clone());
+                    }
+                }
+            }
+        }
+    }
+    dirs.sort();
+    dirs.dedup();
+    dirs
+}
+
+fn is_toolchain_input(path: &str, bstd_dirs: &[String]) -> bool {
+    if path.split('/').any(|seg| seg.starts_with('.') || seg == "target") {
+        return false;
+    }
+    if path.starts_with("library/") || path == "pins/answers/rustc.json" || path == "pins/answers/own_targets.json" {
+        return true;
+    }
+    bstd_dirs.iter().any(|dir| path.strip_prefix(dir.as_str()).is_some_and(|rest| rest.starts_with('/')))
+}
+
+fn check_toolchain_pin(root_str: &str, base: Option<&str>) {
+    let root = Path::new(root_str);
+    let pin_path = root.join("crates/blaze-toolchain/PINNED");
+    let raw = std::fs::read_to_string(&pin_path)
+        .unwrap_or_else(|e| blaze_script::fail("toolchain_pin", &format!("missing {}: {e}", pin_path.display())));
+    let pinned = raw.trim();
+    if pinned.len() != 64 || !pinned.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
+        blaze_script::fail("toolchain_pin", &format!("crates/blaze-toolchain/PINNED ({pinned:?}) must be 64 lower-case hex digits"));
+    }
+
+    let bstd_dirs = collect_bstd_dirs(root);
+    if bstd_dirs.is_empty() {
+        blaze_script::fail("toolchain_pin", "failed to resolve default blaze-std crate closure");
+    }
+
+    let range = match base {
+        Some(b) => format!("{b}..HEAD"),
+        None => {
+            let log = blaze_script::run(&["git", "log", "-n", "1", "--format=%H", "--", "crates/blaze-toolchain/PINNED"], root)
+                .unwrap_or_else(|e| blaze_script::fail("toolchain_pin", &e));
+            if log.status != 0 {
+                return;
+            }
+            let pin_commit = log.out().trim().to_owned();
+            if pin_commit.is_empty() {
+                return;
+            }
+            format!("{pin_commit}..HEAD")
+        }
+    };
+
+    let diff = blaze_script::run(&["git", "diff", "--name-only", &range], root)
+        .unwrap_or_else(|e| blaze_script::fail("toolchain_pin", &e));
+    if diff.status != 0 {
+        blaze_script::fail("toolchain_pin", &format!("git diff --name-only {range} failed: {}", diff.err().trim()));
+    }
+    let text = diff.out();
+    let changed: Vec<&str> = text.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
+    if base.is_some() && changed.contains(&"crates/blaze-toolchain/PINNED") {
+        return;
+    }
+    let stale: Vec<&str> = changed.into_iter().filter(|p| is_toolchain_input(p, &bstd_dirs)).collect();
+    if !stale.is_empty() {
+        let preview: Vec<&str> = stale.iter().copied().take(20).collect();
+        blaze_script::fail(
+            "toolchain_pin",
+            &format!(
+                "crates/blaze-toolchain/PINNED ({}) is stale: {} toolchain input file(s) changed in {range} without refreshing PINNED:\n  {}\nrefresh via: blaze run -q -p scripts-release --bin toolchain_cut -- '{{\"tree\": \".\", \"targets\": [\"aarch64-apple-darwin\", \"aarch64-unknown-linux-gnu\", \"x86_64-unknown-linux-gnu\", \"wasm64-blaze-wasip1\"], \"shelf\": \"/tmp/tc-shelf\", \"write_pin\": true, \"macro_side\": true, \"fetch\": true}}'",
+                &pinned[..12],
+                stale.len(),
+                preview.join("\n  "),
+            ),
+        );
+    }
+}
+
 fn run_structure(args: &[String]) {
     let it = parse_batch("structure", args);
     let _ = &it.command;
     let start = Instant::now();
+    let t0 = Instant::now();
+    check_toolchain_pin(&it.root, it.base.as_deref());
+    println!("structure: toolchain_pin ok ({:.2} s)", t0.elapsed().as_secs_f64());
     let steps: &[(&str, Entry, String)] = &[
         ("homes", homes::run_cli, json_cmd("all", &it.root, it.base.as_deref())),
         ("thirdparty", thirdparty::run_cli, json_cmd("all", &it.root, it.base.as_deref())),
@@ -220,7 +386,7 @@ fn run_structure(args: &[String]) {
         entry(&[arg.clone()]);
         println!("structure: {name} ok ({:.2} s)", t0.elapsed().as_secs_f64());
     }
-    println!("structure: all {} passed in {:.2} s", steps.len(), start.elapsed().as_secs_f64());
+    println!("structure: all {} passed in {:.2} s", steps.len() + 1, start.elapsed().as_secs_f64());
 }
 
 fn run_ratchets(args: &[String]) {
