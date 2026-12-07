@@ -6,6 +6,8 @@ use blaze_ladder::code_records::{Builder, CodeKey, entry_of, statics};
 use blaze_ladder::run::make_one::NamesRecords;
 use blaze_ladder::run::special::{EntryForm, Roots, Special, make_special};
 use blaze_own::{AVec, Heap, Vec};
+use blaze_text::Writes as _;
+use blaze_text::adapt::PutDisplay as _;
 use bstd::Cx;
 use bstd::fs::Fs;
 use bstd::mem::Frame;
@@ -14,12 +16,13 @@ use crate::boot_image::{DatumInput, Geometry, GroupInput, ImageView, NONE_U32, b
 use crate::code_store::HomeCodeStore;
 use crate::CliError;
 
-use super::error::{ExportCliError, box_err, owned_fmt};
+use super::error::{ExportCliError, box_err};
 use super::walk::WalkState;
 use super::walk_cache::RowOutcome;
 
-fn refused(why: core::fmt::Arguments<'_>, frame: &Frame, heap: &'static Heap) -> CliError {
-    box_err(ExportCliError::JitLauncher { shown: owned_fmt(format_args!("JIT bundle: {why}"), frame, heap.alloc()) }, heap)
+fn refused(why: impl blaze_text::Show, frame: &Frame, heap: &'static Heap) -> CliError {
+    let text = blaze_text::text_in(frame, |out| out.str("JIT bundle: ").show(&why));
+    box_err(ExportCliError::JitLauncher { shown: super::error::owned_str(text.as_str(), heap.alloc()) }, heap)
 }
 
 fn read_entry<'a>(
@@ -30,7 +33,7 @@ fn read_entry<'a>(
     heap: &'static Heap,
 ) -> Result<&'a [u8], CliError> {
     entry_of(store, key)
-        .map_err(|why| refused(format_args!("reading {}: {why}", blaze_hex::Hex(&symbol.0)), frame, heap))?
+        .map_err(|why| refused(blaze_text::show_with(|out| _ = out.str("reading ").hex_bytes(&symbol.0).str(": ").put_display(&why)), frame, heap))?
         .ok_or_else(|| box_err(ExportCliError::MissingEntry { symbol: symbol.0 }, heap))
 }
 
@@ -59,14 +62,14 @@ pub(super) fn boot_image<D: blaze_core::Driver>(
         let entry = match outcome {
             RowOutcome::Keyed(key) => read_entry(&state.codes, *key, symbol, frame, heap)?,
             RowOutcome::Unkeyed(bytes) => bytes.as_slice(),
-            _ => return Err(refused(format_args!("no executable record for {}", blaze_hex::Hex(&symbol.0)), frame, heap)),
+            _ => return Err(refused(blaze_text::show_with(|out| _ = out.str("no executable record for ").hex_bytes(&symbol.0)), frame, heap)),
         };
-        let malformed = |why| refused(format_args!("decoding {}: {why}", blaze_hex::Hex(&symbol.0)), frame, heap);
+        let malformed = |why| refused(blaze_text::show_with(|out| _ = out.str("decoding ").hex_bytes(&symbol.0).str(": ").put_display(&why)), frame, heap);
         let record = statics::entry_record(entry).map_err(malformed)?;
         match state.walk.kind(row) {
             RowKind::Instance => {
                 let view = blaze_tier::record::read(record)
-                    .map_err(|why| refused(format_args!("decoding {}: {why}", blaze_hex::Hex(&symbol.0)), frame, heap))?;
+                    .map_err(|why| refused(blaze_text::show_with(|out| _ = out.str("decoding ").hex_bytes(&symbol.0).str(": ").put_display(&why)), frame, heap))?;
                 has_tls |= (0..view.targets()).any(|i| {
                     let target = view.target(i);
                     target.space == Space::Tls || target.symbol == descriptor || target.symbol == getter
@@ -93,12 +96,12 @@ pub(super) fn boot_image<D: blaze_core::Driver>(
     for special in specials.iter().copied() {
         let name = special.name();
         made.push(make_special(special, builder, &mut special_store, alloc)
-            .map_err(|why| refused(format_args!("generating {name}: {why:?}"), frame, heap))?);
+            .map_err(|why| refused(blaze_text::show_with(|out| _ = out.str("generating ").str(name).str(": ").debug(&why)), frame, heap))?);
     }
     for special in made {
         let entry = read_entry(&special_store, special.key, special.symbol, frame, heap)?;
         let record = statics::entry_record(entry)
-            .map_err(|why| refused(format_args!("decoding generated {}: {why}", blaze_hex::Hex(&special.symbol.0)), frame, heap))?;
+            .map_err(|why| refused(blaze_text::show_with(|out| _ = out.str("decoding generated ").hex_bytes(&special.symbol.0).str(": ").put_display(&why)), frame, heap))?;
         records.push((special.symbol, record));
     }
 
@@ -109,7 +112,7 @@ pub(super) fn boot_image<D: blaze_core::Driver>(
         let needs_personality = crate::run_parent::record_publication(symbol.0, record, head.personality.is_none(), &mut row, || Ok(names))
             .map_err(|why| box_err(ExportCliError::BundleRecord { symbol: symbol.0, why }, heap))?;
         if needs_personality {
-            return Err(refused(format_args!("{} requires a panic personality", blaze_hex::Hex(&symbol.0)), frame, heap));
+            return Err(refused(blaze_text::show_with(|out| _ = out.hex_bytes(&symbol.0).str(" requires a panic personality")), frame, heap));
         }
         values.push(row);
     }
@@ -132,7 +135,7 @@ pub(super) fn boot_image<D: blaze_core::Driver>(
     let image = ImageView::read(out.as_slice()).map_err(image_error)?;
     for slot in (0..image.slot_count()).map(|i| image.slot(i)) {
         if slot.code_off == NONE_U32 {
-            return Err(refused(format_args!("unplaced BZBI01 slot {}", blaze_hex::Hex(&slot.symbol)), frame, heap));
+            return Err(refused(blaze_text::show_with(|out| _ = out.str("unplaced BZBI01 slot ").hex_bytes(&slot.symbol)), frame, heap));
         }
     }
     Ok(())
@@ -147,13 +150,13 @@ pub(super) fn publish(
     frame: &Frame,
     heap: &'static Heap,
 ) -> Result<u64, CliError> {
-    let exe = host.exe().map_err(|why| refused(format_args!("finding blaze executable: {why}"), frame, heap))?;
+    let exe = host.exe().map_err(|why| refused(blaze_text::show_with(|out| _ = out.str("finding blaze executable: ").put_display(&why)), frame, heap))?;
     let path = crate::own_process::launcher_beside(&exe, frame)
         .map_err(|why| box_err(ExportCliError::LauncherBeside(why), heap))?;
     let launcher = crate::launcher_stub::read_file_bytes(path.as_str(), heap.alloc())
-        .map_err(|why| refused(format_args!("reading {path}: {why}"), frame, heap))?;
+        .map_err(|why| refused(blaze_text::show_with(|out| _ = out.str("reading ").str(path.as_str()).str(": ").put_display(&why)), frame, heap))?;
     let bundle = blaze_export::bundle::assemble(launcher.as_slice(), image, heap.alloc())
-        .map_err(|why| refused(format_args!("embedding BZBI01 in {path}: {why}"), frame, heap))?;
+        .map_err(|why| refused(blaze_text::show_with(|out| _ = out.str("embedding BZBI01 in ").str(path.as_str()).str(": ").show(&why)), frame, heap))?;
     super::link::write_executable(cx, fs, output, bundle.as_slice(), heap)?;
-    Ok(bundle.len() as u64)
+    u64::try_from(bundle.len()).map_err(|_| CliError::Usage("JIT bundle length too large"))
 }

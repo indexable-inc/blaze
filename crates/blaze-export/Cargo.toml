@@ -27,6 +27,8 @@ blaze-hex.workspace = true
 blaze-ids.workspace = true
 # The code directory's page hashes (Mach-O's ad-hoc signature is SHA-256 by its format).
 blaze-sha256.workspace = true
+# Bundle diagnostics use the native Show interface.
+blaze-text.workspace = true
 # LEB128 of `.eh_frame`, Mach-O's dyld opcodes and export trie, and wasm: the one home.
 blaze-leb128.workspace = true
 # The `bzcode02` code record (`RecordView`, `read`, `from_v1`) and its placer's two shared rules
