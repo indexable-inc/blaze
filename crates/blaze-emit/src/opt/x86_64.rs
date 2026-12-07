@@ -1629,6 +1629,7 @@ fn check_x64_subset(view: &View<'_>, has_fma: bool, has_avx2: bool, has_avx512: 
                 | Op::Ceil
                 | Op::Ftrunc
                 | Op::Nearest
+                | Op::Fround
                 | Op::Fcopysign
                 | Op::FminNum
                 | Op::FmaxNum
@@ -1850,7 +1851,7 @@ fn check_x64_subset(view: &View<'_>, has_fma: bool, has_avx2: bool, has_avx512: 
                     return Err(TierError::Refused { tier: TIER, inst: Some(u32_of(inst)), what: "unsupported x86-64 fp-to-int" });
                 }
             }
-            Op::Frem | Op::Fneg | Op::Fabs | Op::Sqrt | Op::Floor | Op::Ceil | Op::Ftrunc | Op::Nearest | Op::Fcopysign | Op::FminNum | Op::FmaxNum if vec_ty.is_none() => {
+            Op::Frem | Op::Fneg | Op::Fabs | Op::Sqrt | Op::Floor | Op::Ceil | Op::Ftrunc | Op::Nearest | Op::Fround | Op::Fcopysign | Op::FminNum | Op::FmaxNum if vec_ty.is_none() => {
                 if is_fp_ty(ty).is_none() {
                     return Err(TierError::Refused { tier: TIER, inst: Some(u32_of(inst)), what: "non-scalar x86-64 fp op" });
                 }
@@ -3534,6 +3535,7 @@ fn emit_opt_x64_inner<'a>(
                                 | Op::Ceil
                                 | Op::Ftrunc
                                 | Op::Nearest
+                                | Op::Fround
                                 | Op::Fcopysign
                                 | Op::FminNum
                                 | Op::FmaxNum
@@ -9742,6 +9744,87 @@ fn emit_x64_fp_call_ctrl_inst<'a>(
                         x64::store_fp_disp(&mut code, double, vd, frame_reg, spill_off(spill_base, s));
                     }
                 }
+                Op::Fround => {
+                    // Round half away from zero (`round`/`roundf`; no SSE4.1 rounding mode is it), exact
+                    // on baseline SSE2: t = trunc(x) carrying x's sign (round(-0.3) is -0.0), d = x - t,
+                    // exact as t and x share a sign and |t| <= |x| < 2^52 (2^23 for f32), then
+                    // t + copysign(1, x) when |d| >= 0.5. NaN, +-Inf and |x| >= 2^52 (2^23) are
+                    // integral already (or NaN) and pass through unchanged.
+                    let double = fp_ty.ok_or(TierError::Refused {
+                        tier: TIER,
+                        inst: Some(u32_of(inst)),
+                        what: "non-fp x64 round op",
+                    })?;
+                    let (vd, sp) = dst_xmm(inst)?;
+                    let vs = load_xmm(&mut code, at_u32(view.data, inst), double, XMM14)?;
+                    let abs_mask = if double { 0x7fff_ffff_ffff_ffffu64 } else { 0x7fff_ffffu64 };
+                    let sign_mask = if double { 1u64 << 63 } else { 0x8000_0000u64 };
+                    let int_limit = if double { 0x4330_0000_0000_0000u64 } else { 0x4b00_0000u64 };
+                    let half_bits = if double { 0x3fe0_0000_0000_0000u64 } else { 0x3f00_0000u64 };
+                    let one_bits = if double { 0x3ff0_0000_0000_0000u64 } else { 0x3f80_0000u64 };
+                    if vs != XMM14 {
+                        x64::movfp_rr(&mut code, double, XMM14, vs);
+                    }
+                    // |x| >= the first float with no fraction bits (or NaN/Inf): unchanged.
+                    x64::mov_xmm_to_gpr(&mut code, double, R10, XMM14);
+                    x64::mov_rr(&mut code, true, R11, R10);
+                    if double {
+                        x64::mov_imm64(&mut code, R10, abs_mask);
+                        x64::alu_rr(&mut code, true, 0x21, R11, R10);
+                        x64::mov_imm64(&mut code, R10, int_limit);
+                        x64::alu_rr(&mut code, true, 0x39, R11, R10);
+                    } else {
+                        x64::alu_ri(&mut code, false, 4, R11, 0x7fff_ffff);
+                        x64::alu_ri(&mut code, false, 7, R11, 0x4b00_0000);
+                    }
+                    let to_unchanged = x64::jcc_rel32(&mut code, Cc::Ae);
+                    // XMM15 = trunc(x), with x's sign bit ORed in (keeps -0.0).
+                    x64::cvtts2si(&mut code, double, double, R11, XMM14);
+                    x64::cvtsi2s(&mut code, double, double, XMM15, R11);
+                    x64::mov_xmm_to_gpr(&mut code, double, R10, XMM14);
+                    x64::mov_imm64(&mut code, R11, sign_mask);
+                    x64::alu_rr(&mut code, double, 0x21, R10, R11);
+                    x64::mov_xmm_to_gpr(&mut code, double, R11, XMM15);
+                    x64::alu_rr(&mut code, double, 0x09, R11, R10);
+                    x64::mov_gpr_to_xmm(&mut code, double, XMM15, R11);
+                    // XMM14 = d = x - t; |d| < 0.5 keeps t (finite, so its bits order as its value).
+                    x64::fp_bin(&mut code, double, 0x5c, XMM14, XMM15);
+                    x64::mov_xmm_to_gpr(&mut code, double, R11, XMM14);
+                    if double {
+                        x64::mov_imm64(&mut code, R10, abs_mask);
+                        x64::alu_rr(&mut code, true, 0x21, R11, R10);
+                        x64::mov_imm64(&mut code, R10, half_bits);
+                        x64::alu_rr(&mut code, true, 0x39, R11, R10);
+                    } else {
+                        x64::alu_ri(&mut code, false, 4, R11, 0x7fff_ffff);
+                        x64::alu_ri(&mut code, false, 7, R11, 0x3f00_0000);
+                    }
+                    let skip_adj = x64::jcc_rel32(&mut code, Cc::B);
+                    // t += copysign(1.0, t): t carries x's sign.
+                    x64::mov_xmm_to_gpr(&mut code, double, R10, XMM15);
+                    x64::mov_imm64(&mut code, R11, sign_mask);
+                    x64::alu_rr(&mut code, double, 0x21, R10, R11);
+                    x64::mov_imm64(&mut code, R11, one_bits);
+                    x64::alu_rr(&mut code, double, 0x09, R10, R11);
+                    x64::mov_gpr_to_xmm(&mut code, double, XMM14, R10);
+                    x64::fp_bin(&mut code, double, 0x58, XMM15, XMM14);
+                    let adj_done = code.len();
+                    patch_rel32(&mut code, skip_adj, adj_done);
+                    if vd != XMM15 {
+                        x64::movfp_rr(&mut code, double, vd, XMM15);
+                    }
+                    let to_done = x64::jmp_rel32(&mut code);
+                    let unch_off = code.len();
+                    patch_rel32(&mut code, to_unchanged, unch_off);
+                    if vd != XMM14 {
+                        x64::movfp_rr(&mut code, double, vd, XMM14);
+                    }
+                    let done_off = code.len();
+                    patch_rel32(&mut code, to_done, done_off);
+                    if let Some(s) = sp {
+                        x64::store_fp_disp(&mut code, double, vd, frame_reg, spill_off(spill_base, s));
+                    }
+                }
                 Op::Fcopysign => {
                     let double = fp_ty.ok_or(TierError::Refused {
                         tier: TIER,
@@ -11391,8 +11474,8 @@ mod tests {
             );
         }
 
-        // 2. Unary FP ops: Fneg, Fabs, Sqrt, Floor, Ceil, Ftrunc, Nearest (both baseline SSE2 and SSE4.1!).
-        for op in [Op::Fneg, Op::Fabs, Op::Sqrt, Op::Floor, Op::Ceil, Op::Ftrunc, Op::Nearest] {
+        // 2. Unary FP ops: Fneg, Fabs, Sqrt, Floor, Ceil, Ftrunc, Nearest, Fround (both baseline SSE2 and SSE4.1!).
+        for op in [Op::Fneg, Op::Fabs, Op::Sqrt, Op::Floor, Op::Ceil, Op::Ftrunc, Op::Nearest, Op::Fround] {
             for ty in [Ty::F32, Ty::F64] {
                 let mut b = Builder::<Alloc<'static>, Full>::new_in(64, alloc);
                 let sig = b.sig(Conv::C, Variadic::No, &[Param::of(ty)], &[Param::of(ty)]);

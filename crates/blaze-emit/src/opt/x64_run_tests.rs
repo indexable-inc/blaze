@@ -158,6 +158,58 @@ fn x64_add_runs_on_hardware() {
     assert_eq!(call(&exec, [u64::MAX, 2, 0, 0]), 1);
 }
 
+/// `Op::Fround` (C `round`: half away from zero) run on the hardware against core's `round`,
+/// bit for bit, on baseline SSE2 and on the x86-64 level, across the ties, signed zeros, the
+/// last values with a fraction, the first without one, NaN and the infinities.
+#[test]
+fn x64_fround_matches_core_round_bit_for_bit() {
+    let alloc = test_alloc();
+    let doubles: [f64; 22] = [
+        0.0, -0.0, 0.3, -0.3, 0.5, -0.5, 0.49999999999999994, -0.49999999999999994, 1.5, -1.5, 2.5, -2.5,
+        2.4999999999999996, 1e15 + 0.5, -(1e15 + 0.5), 4503599627370495.5, 4503599627370496.0, 1e300, f64::NAN,
+        f64::INFINITY, f64::NEG_INFINITY, f64::MIN_POSITIVE,
+    ];
+    let floats: [f32; 16] = [
+        0.0, -0.0, 0.3, -0.3, 0.5, -0.5, 0.49999997, -0.49999997, 2.5, -2.5, 8388607.5, -8388607.5, 8388608.0,
+        f32::NAN, f32::INFINITY, f32::NEG_INFINITY,
+    ];
+    for features in [0, Machine::X64_LEVEL] {
+        let machine = Machine { arch: Arch::X86_64, os: Os::Linux, features };
+        for (int_ty, fp_ty) in [(Ty::I64, Ty::F64), (Ty::I32, Ty::F32)] {
+            let mut b = Builder::<Alloc<'static>, Full>::new_in(64, alloc);
+            let sig = b.sig(Conv::C, Variadic::No, &[Param::of(int_ty)], &[Param::of(int_ty)]);
+            b.set_signature(sig);
+            let entry = b.create_block(BlockKind::Normal);
+            b.begin(entry);
+            let bits = b.param(int_ty);
+            let x = b.convert(Op::Bitcast, Flags::NONE, fp_ty, bits);
+            let r = b.unary(Op::Fround, Flags::NONE, x);
+            let out = b.convert(Op::Bitcast, Flags::NONE, int_ty, r);
+            b.ret(&[out]);
+            let f = b.finish_checked().unwrap();
+            let emitted = Optimizer::standalone().emit(verify(f.view()).unwrap(), &NoNames, machine, alloc).expect("emit");
+            let exec = place_x64(&emitted).expect("place");
+            if fp_ty == Ty::F64 {
+                for x in doubles {
+                    let got = f64::from_bits(call(&exec, [x.to_bits(), 0, 0, 0]));
+                    let want = x.round();
+                    let same = got.to_bits() == want.to_bits() || (got.is_nan() && want.is_nan());
+                    assert!(same, "round({x:e}) features {features:#x}: got {got:e} ({:#x}), want {want:e}", got.to_bits());
+                }
+            } else {
+                for x in floats {
+                    // An `i32` result is `eax`: the upper half of `rax` is not the function's.
+                    let low = call(&exec, [u64::from(x.to_bits()), 0, 0, 0]) & 0xffff_ffff;
+                    let got = f32::from_bits(u32::try_from(low).expect("masked to 32 bits"));
+                    let want = x.round();
+                    let same = got.to_bits() == want.to_bits() || (got.is_nan() && want.is_nan());
+                    assert!(same, "roundf({x:e}) features {features:#x}: got {got:e} ({:#x}), want {want:e}", got.to_bits());
+                }
+            }
+        }
+    }
+}
+
 /// `memset`, `memcpy`, `memmove` and `memcmp` of a runtime length (C routine calls) against
 /// the evaluator: two words copied through a stack slot, their xor plus the compare.
 #[test]
