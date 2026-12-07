@@ -1,0 +1,11 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 214 32" width="214" height="32" role="img" aria-label="BACKED BY Y COMBINATOR">
+  <title>BACKED BY Y COMBINATOR</title>
+  <defs><style>.mono { font-family: ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace; }</style></defs>
+  <rect x="0" y="0" width="214" height="32" fill="#4b554a"/>
+  <rect x="2" y="2" width="210" height="28" fill="#1e251d"/>
+  <rect x="2" y="2" width="210" height="2" fill="#2d372b"/>
+  <rect x="2" y="2" width="2" height="28" fill="#2d372b"/>
+  <rect x="2" y="28" width="210" height="2" fill="#101510"/>
+  <rect x="210" y="2" width="2" height="28" fill="#101510"/>
+  <g transform="translate(11, 8) scale(0.0625)"><rect fill="#FB651E" x="0" y="0" width="256" height="256"/><path d="M119.37 144.75L75.43 62.43h20.08l25.85 52.09c.4.93.86 1.89 1.39 2.88.53 1 1 2.02 1.39 3.08.27.4.46.76.6 1.09.13.33.27.63.4.9.66 1.33 1.26 2.62 1.79 3.88.53 1.26.99 2.42 1.39 3.48 1.06-2.25 2.22-4.67 3.48-7.26 1.26-2.58 2.55-5.27 3.88-8.05l26.25-52.09h18.69l-44.34 83.31v53.09h-16.9v-54.08Z" fill="#FFFFFF"/></g><text x="118" y="20" text-anchor="middle" class="mono" font-size="11" font-weight="700" fill="#ebe6d5" letter-spacing="0.5">BACKED BY Y COMBINATOR</text>
+</svg>

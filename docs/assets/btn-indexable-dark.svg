@@ -1,0 +1,11 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 178 30" width="178" height="30" role="img" aria-label="MADE BY INDEXABLE">
+  <title>MADE BY INDEXABLE</title>
+  <defs><style>.mono { font-family: ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace; }</style></defs>
+  <rect x="0" y="0" width="178" height="30" fill="#4b554a"/>
+  <rect x="2" y="2" width="174" height="26" fill="#1e251d"/>
+  <rect x="2" y="2" width="174" height="2" fill="#2d372b"/>
+  <rect x="2" y="2" width="2" height="26" fill="#2d372b"/>
+  <rect x="2" y="26" width="174" height="2" fill="#101510"/>
+  <rect x="174" y="2" width="2" height="26" fill="#101510"/>
+  <g transform="translate(12, 7.5) scale(0.65)" fill="#ebe6d5"><path d="M12 2L2 7l10 5 10-5-10-5zM2 17l10 5 10-5M2 12l10 5 10-5"/></g><text x="100" y="19" text-anchor="middle" class="mono" font-size="10.5" font-weight="700" fill="#ebe6d5" letter-spacing="0.6">MADE BY INDEXABLE</text>
+</svg>

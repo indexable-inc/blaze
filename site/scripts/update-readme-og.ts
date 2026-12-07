@@ -423,17 +423,16 @@ type BtnSpec = {
 	width: number;
 	height: number;
 	variant: 'fire' | 'discord' | 'neutral';
-	icon?: 'arrow' | 'discord' | 'doc' | 'x' | 'shield';
+	icon?: 'arrow' | 'discord' | 'doc' | 'x' | 'yc' | 'indexable';
 };
 
 const BUTTONS: BtnSpec[] = [
 	{ id: 'btn-site', label: 'IX.DEV/BLAZE', width: 176, height: 40, variant: 'fire', icon: 'arrow' },
 	{ id: 'btn-discord', label: 'JOIN DISCORD', width: 176, height: 40, variant: 'discord', icon: 'discord' },
 	{ id: 'btn-paper', label: 'PAPER (PDF)', width: 124, height: 32, variant: 'neutral', icon: 'doc' },
-	{ id: 'btn-charter', label: 'CHARTER', width: 102, height: 32, variant: 'neutral' },
 	{ id: 'btn-x', label: '@ANDREWGAZELKA', width: 158, height: 32, variant: 'neutral', icon: 'x' },
-	{ id: 'btn-license', label: 'APACHE-2.0', width: 112, height: 32, variant: 'neutral', icon: 'shield' },
-	{ id: 'btn-ix', label: 'MADE AT IX', width: 112, height: 28, variant: 'neutral' },
+	{ id: 'btn-yc', label: 'BACKED BY Y COMBINATOR', width: 214, height: 32, variant: 'neutral', icon: 'yc' },
+	{ id: 'btn-indexable', label: 'MADE BY INDEXABLE', width: 178, height: 30, variant: 'neutral', icon: 'indexable' },
 ];
 
 function iconSvg(icon: BtnSpec['icon'], x: number, y: number, color: string): string {
@@ -444,8 +443,10 @@ function iconSvg(icon: BtnSpec['icon'], x: number, y: number, color: string): st
 			return `<g transform="translate(${x}, ${y}) scale(0.56)" fill="${color}"><path d="M18.244 2.25h3.308l-7.227 8.26 8.502 11.24H16.17l-5.214-6.817L4.99 21.75H1.68l7.73-8.835L1.254 2.25H8.08l4.713 6.231zm-1.161 17.52h1.833L7.084 4.126H5.117z"/></g>`;
 		case 'doc':
 			return `<g transform="translate(${x}, ${y})" fill="none" stroke="${color}" stroke-width="1.4"><rect x="1" y="0.5" width="9" height="11"/><line x1="3" y1="4" x2="8" y2="4"/><line x1="3" y1="7" x2="8" y2="7"/></g>`;
-		case 'shield':
-			return `<g transform="translate(${x}, ${y})" fill="none" stroke="${color}" stroke-width="1.4"><path d="M5.5 0.5 L10 2.5 L10 6.2 C10 9 7.8 10.7 5.5 11.5 C3.2 10.7 1 9 1 6.2 L1 2.5 Z"/></g>`;
+		case 'yc':
+			return `<g transform="translate(${x}, ${y}) scale(0.0625)"><rect fill="#FB651E" x="0" y="0" width="256" height="256"/><path d="M119.37 144.75L75.43 62.43h20.08l25.85 52.09c.4.93.86 1.89 1.39 2.88.53 1 1 2.02 1.39 3.08.27.4.46.76.6 1.09.13.33.27.63.4.9.66 1.33 1.26 2.62 1.79 3.88.53 1.26.99 2.42 1.39 3.48 1.06-2.25 2.22-4.67 3.48-7.26 1.26-2.58 2.55-5.27 3.88-8.05l26.25-52.09h18.69l-44.34 83.31v53.09h-16.9v-54.08Z" fill="#FFFFFF"/></g>`;
+		case 'indexable':
+			return `<g transform="translate(${x}, ${y}) scale(0.65)" fill="${color}"><path d="M12 2L2 7l10 5 10-5-10-5zM2 17l10 5 10-5M2 12l10 5 10-5"/></g>`;
 		default:
 			return '';
 	}
@@ -491,8 +492,10 @@ function buildButtonSvg(b: BtnSpec, mode: 'light' | 'dark'): string {
 		inner = `${iconSvg('doc', 14, 10, ink)}<text x="72" y="${cy}" text-anchor="middle" class="mono" font-size="${fs}" font-weight="700" fill="${ink}" letter-spacing="0.7">${esc(b.label)}</text>`;
 	} else if (b.icon === 'x') {
 		inner = `${iconSvg('x', 13, 9, ink)}<text x="89" y="${cy}" text-anchor="middle" class="mono" font-size="${fs}" font-weight="700" fill="${ink}" letter-spacing="0.5">${esc(b.label)}</text>`;
-	} else if (b.icon === 'shield') {
-		inner = `${iconSvg('shield', 12, 10, ink)}<text x="66" y="${cy}" text-anchor="middle" class="mono" font-size="${fs}" font-weight="700" fill="${ink}" letter-spacing="0.7">${esc(b.label)}</text>`;
+	} else if (b.icon === 'yc') {
+		inner = `${iconSvg('yc', 11, 8, ink)}<text x="118" y="${cy}" text-anchor="middle" class="mono" font-size="${fs}" font-weight="700" fill="${ink}" letter-spacing="0.5">${esc(b.label)}</text>`;
+	} else if (b.icon === 'indexable') {
+		inner = `${iconSvg('indexable', 12, 7.5, ink)}<text x="100" y="${cy}" text-anchor="middle" class="mono" font-size="${fs}" font-weight="700" fill="${ink}" letter-spacing="0.6">${esc(b.label)}</text>`;
 	} else {
 		inner = `<text x="${b.width / 2}" y="${cy}" text-anchor="middle" class="mono" font-size="${fs}" font-weight="700" fill="${ink}" letter-spacing="0.8">${esc(b.label)}</text>`;
 	}

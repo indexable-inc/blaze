@@ -16,7 +16,7 @@
 </p>
 
 <p>
-  <a href="docs/paper/blaze.pdf"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/btn-paper-dark.svg"><img alt="Paper (PDF)" src="docs/assets/btn-paper-light.svg" height="32"></picture></a>&nbsp;<a href="https://ix.dev/blaze/charter"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/btn-charter-dark.svg"><img alt="Charter" src="docs/assets/btn-charter-light.svg" height="32"></picture></a>&nbsp;<a href="https://x.com/andrewgazelka"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/btn-x-dark.svg"><img alt="@andrewgazelka" src="docs/assets/btn-x-light.svg" height="32"></picture></a>&nbsp;<a href="LICENSE-APACHE"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/btn-license-dark.svg"><img alt="Apache-2.0" src="docs/assets/btn-license-light.svg" height="32"></picture></a>
+  <a href="docs/paper/blaze.pdf"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/btn-paper-dark.svg"><img alt="Paper (PDF)" src="docs/assets/btn-paper-light.svg" height="32"></picture></a>&nbsp;<a href="https://x.com/andrewgazelka"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/btn-x-dark.svg"><img alt="@andrewgazelka" src="docs/assets/btn-x-light.svg" height="32"></picture></a>&nbsp;<a href="https://www.ycombinator.com"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/btn-yc-dark.svg"><img alt="Backed by Y Combinator" src="docs/assets/btn-yc-light.svg" height="32"></picture></a>
 </p>
 
 </div>
@@ -76,5 +76,5 @@ irm https://raw.githubusercontent.com/indexable-inc/blaze/main/site/install.ps1 
 ---
 
 <div align="center">
-  <a href="https://ix.dev"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/btn-ix-dark.svg"><img alt="Made at ix" src="docs/assets/btn-ix-light.svg" height="28"></picture></a>
+  <a href="https://ix.dev"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/btn-indexable-dark.svg"><img alt="Made by Indexable" src="docs/assets/btn-indexable-light.svg" height="30"></picture></a>
 </div>
