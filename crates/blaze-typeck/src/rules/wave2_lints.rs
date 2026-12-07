@@ -3,7 +3,7 @@
 
 use crate::body::{BinOp, Expr, Lit, Pat, Stmt, StructBase, UnOp};
 use crate::error::Stop;
-use crate::ids::{Edition, ExprId, FloatTy, IntTy, ItemKey, LangItem, List, Mutbl, Name, PatId, Range, Safety, UintTy};
+use crate::ids::{Edition, ExprId, FloatTy, IntTy, ItemKey, LangItem, List, Mutbl, Name, PatId, Range, Safety, StmtId, UintTy};
 use crate::ty::{TyView, TypeCtx};
 use crate::world::{ConstCallStatus, Def, Shape, World};
 
@@ -68,86 +68,123 @@ impl<W: World, C: TypeCtx> Pass<'_, '_, '_, '_, '_, W, C> {
     }
 
     fn while_condition_bindings(&mut self, e: ExprId, check: &mut WhileCondition) -> Result<bool, Stop> {
-        if !check.step() || !matches!(self.view(e),
-            TyView::Bool | TyView::Char | TyView::Int(_) | TyView::Uint(_) | TyView::Float(_))
-        {
-            return Ok(false);
+        let mut pending = [e; WHILE_NODE_BUDGET + 1];
+        let mut len = 1;
+        while len != 0 {
+            len -= 1;
+            let e = pending[len];
+            if !check.step() || !matches!(self.view(e),
+                TyView::Bool | TyView::Char | TyView::Int(_) | TyView::Uint(_) | TyView::Float(_))
+            {
+                return Ok(false);
+            }
+            let children = match self.machine.body.expr(e)? {
+                Expr::Local(pat) => {
+                    check.binding(Some(pat));
+                    continue;
+                }
+                Expr::Path(_) if self.const_paths.get(e.ix()) == Some(&true) => {
+                    check.binding(None);
+                    continue;
+                }
+                Expr::Lit(_) => continue,
+                Expr::Paren(inner) | Expr::Unary { op: UnOp::Not | UnOp::Neg, operand: inner } => [Some(inner), None],
+                Expr::Binary { lhs, rhs, .. } => [Some(rhs), Some(lhs)],
+                _ => return Ok(false),
+            };
+            for child in children.into_iter().flatten() {
+                pending[len] = child;
+                len += 1;
+            }
         }
-        Ok(match self.machine.body.expr(e)? {
-            Expr::Local(pat) => {
-                check.binding(Some(pat));
-                true
-            }
-            Expr::Path(_) if self.const_paths.get(e.ix()) == Some(&true) => {
-                check.binding(None);
-                true
-            }
-            Expr::Lit(_) => true,
-            Expr::Paren(inner) | Expr::Unary { op: UnOp::Not | UnOp::Neg, operand: inner } =>
-                self.while_condition_bindings(inner, check)?,
-            Expr::Binary { lhs, rhs, .. } =>
-                self.while_condition_bindings(lhs, check)? && self.while_condition_bindings(rhs, check)?,
-            _ => false,
-        })
+        Ok(true)
     }
 
     fn while_body_preserves_condition(&self, e: ExprId, check: &mut WhileCondition) -> Result<bool, Stop> {
-        if !check.step() {
-            return Ok(false);
+        #[derive(Clone, Copy)]
+        enum Work<'a> {
+            Expr(ExprId),
+            Stmts(&'a [StmtId]),
+            Args(List),
+            Exprs(&'a [ExprId]),
         }
+
         let body = self.machine.body;
-        Ok(match body.expr(e)? {
-            Expr::Lit(_) | Expr::Local(_) | Expr::Path(_) | Expr::Continue { .. } => true,
-            Expr::Paren(inner) => self.while_body_preserves_condition(inner, check)?,
-            Expr::Binary { lhs, rhs, .. } =>
-                self.while_body_preserves_condition(lhs, check)? && self.while_body_preserves_condition(rhs, check)?,
-            Expr::Assign { lhs, rhs } | Expr::AssignOp { lhs, rhs, .. } =>
-                matches!(body.expr(lhs)?, Expr::Local(pat) if !check.uses(pat))
-                    && self.while_body_preserves_condition(rhs, check)?,
-            Expr::Ref { mutbl: Mutbl::Not, operand } =>
-                self.while_body_preserves_condition(operand, check)?,
-            Expr::If { cond, then, else_ } =>
-                self.while_body_preserves_condition(cond, check)?
-                    && self.while_body_preserves_condition(then, check)?
-                    && self.while_body_optional(else_, check)?,
-            Expr::Block { stmts, tail, .. } => {
-                for &stmt in body.stmt_list(stmts)? {
+        // A budgeted node adds at most two net entries. List work advances
+        // one child at a time, with one extra slot before charging that child.
+        let mut pending = [Work::Expr(e); 2 * WHILE_NODE_BUDGET + 2];
+        let mut len = 1;
+        while len != 0 {
+            len -= 1;
+            let work = pending[len];
+            let mut push = |work| {
+                pending[len] = work;
+                len += 1;
+            };
+            match work {
+                Work::Expr(e) => {
                     if !check.step() {
                         return Ok(false);
                     }
-                    let value = match body.stmt(stmt)? {
+                    match body.expr(e)? {
+                        Expr::Lit(_) | Expr::Local(_) | Expr::Path(_) | Expr::Continue { .. } => {}
+                        Expr::Paren(inner) | Expr::Ref { mutbl: Mutbl::Not, operand: inner } =>
+                            push(Work::Expr(inner)),
+                        Expr::Binary { lhs, rhs, .. } => {
+                            push(Work::Expr(rhs));
+                            push(Work::Expr(lhs));
+                        }
+                        Expr::Assign { lhs, rhs } | Expr::AssignOp { lhs, rhs, .. } => {
+                            if !matches!(body.expr(lhs)?, Expr::Local(pat) if !check.uses(pat)) {
+                                return Ok(false);
+                            }
+                            push(Work::Expr(rhs));
+                        }
+                        Expr::If { cond, then, else_ } => {
+                            if let Some(other) = else_ {
+                                push(Work::Expr(other));
+                            }
+                            push(Work::Expr(then));
+                            push(Work::Expr(cond));
+                        }
+                        Expr::Block { stmts, tail, .. } => {
+                            if let Some(tail) = tail {
+                                push(Work::Expr(tail));
+                            }
+                            push(Work::Stmts(body.stmt_list(stmts)?));
+                        }
+                        Expr::Call { callee, args } => {
+                            push(Work::Args(args));
+                            push(Work::Expr(callee));
+                        }
+                        Expr::Tuple { elems } | Expr::Array { elems } | Expr::FormatArgs { args: elems, .. } =>
+                            push(Work::Args(elems)),
+                        // Exits, mutable borrows, implicit receivers, and unhandled shapes end the proof.
+                        _ => return Ok(false),
+                    }
+                }
+                Work::Stmts([stmt, rest @ ..]) => {
+                    if !check.step() {
+                        return Ok(false);
+                    }
+                    let value = match body.stmt(*stmt)? {
                         Stmt::Expr { expr, .. } => Some(expr),
                         Stmt::Let { pat, init, else_: None, .. }
                             if matches!(body.pat(pat)?, Pat::Wild)
                                 || matches!(body.pat(pat)?, Pat::Bind { ann, sub: None, .. } if ann.by_ref.is_none()) => init,
                         _ => return Ok(false),
                     };
-                    if !self.while_body_optional(value, check)? {
-                        return Ok(false);
+                    push(Work::Stmts(rest));
+                    if let Some(value) = value {
+                        push(Work::Expr(value));
                     }
                 }
-                self.while_body_optional(tail, check)?
-            }
-            Expr::Call { callee, args } => self.while_body_preserves_condition(callee, check)?
-                && self.while_body_args(args, check)?,
-            Expr::Tuple { elems } | Expr::Array { elems } | Expr::FormatArgs { args: elems, .. } =>
-                self.while_body_args(elems, check)?,
-            // Exits, mutable borrows, implicit receivers, and unhandled shapes end the proof.
-            _ => false,
-        })
-    }
-
-    fn while_body_optional(&self, e: Option<ExprId>, check: &mut WhileCondition) -> Result<bool, Stop> {
-        match e {
-            Some(e) => self.while_body_preserves_condition(e, check),
-            None => Ok(true),
-        }
-    }
-
-    fn while_body_args(&self, args: List, check: &mut WhileCondition) -> Result<bool, Stop> {
-        for &arg in self.machine.body.expr_list(args)? {
-            if !self.while_body_preserves_condition(arg, check)? {
-                return Ok(false);
+                Work::Args(args) => push(Work::Exprs(body.expr_list(args)?)),
+                Work::Exprs([expr, rest @ ..]) => {
+                    push(Work::Exprs(rest));
+                    push(Work::Expr(*expr));
+                }
+                Work::Stmts([]) | Work::Exprs([]) => {}
             }
         }
         Ok(true)

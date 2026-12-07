@@ -10,6 +10,7 @@
 use core::fmt;
 
 use blaze_ids::{ContentId, crc32c};
+use blaze_int::{Int, Narrowed};
 use blaze_own::{Alloc, BTreeSet, Heap4, Vec};
 
 /// A BLAKE3 digest.
@@ -191,7 +192,10 @@ impl RandomMapping {
         let last = u128::from(self.last_idx);
         let numerator = (2 * last + 3) * ((1u128 << 63) - s);
         let diff = numerator.div_ceil(2 * s).max(1);
-        let next = u64::try_from(last + diff).ok();
+        let next = match (last + diff).narrow::<u64>() {
+            Ok(next) => Some(next),
+            Err(Narrowed { .. }) => None,
+        };
         self.last_idx = next.unwrap_or(u64::MAX);
         next
     }
@@ -228,9 +232,9 @@ impl<'a> Schedule<'a> {
             }
             cell = cell.combine(self.items[item], subtract)?;
             if let Some(next) = self.mapping[item].advance() {
-                let _ = self.next.push_pop((next, item));
+                self.next.push_pop((next, item));
             } else {
-                let _ = self.next.pop();
+                self.next.pop().ok_or(Error::Corrupt)?;
             }
         }
         Ok(cell)

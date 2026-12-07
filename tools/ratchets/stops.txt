@@ -69,7 +69,7 @@ blaze-env	13
 blaze-expand	471
 blaze-export	254
 blaze-fetch	320
-blaze-file-items	308
+blaze-file-items	314
 blaze-flow	1106
 blaze-flow-lower	425
 blaze-fmt	392
@@ -170,7 +170,7 @@ blaze-toolchain	97
 blaze-trace	56
 blaze-tts	69
 blaze-ty	205
-blaze-typeck	822
+blaze-typeck	826
 blaze-unicode	7
 blaze-unit-graph	54
 blaze-units	7

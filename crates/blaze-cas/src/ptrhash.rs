@@ -3,7 +3,8 @@
 #![deny(blaze::sans_io_core)]
 
 use blaze_ids::ContentId;
-use blaze_own::Vec;
+use blaze_int::{Int, Narrowed};
+use blaze_own::{AllocFailure, Vec};
 use core::alloc::Allocator;
 
 const HEADER: usize = 8;
@@ -64,7 +65,10 @@ fn slot(hash: u64, salt: u64, slots: usize) -> usize {
 }
 
 fn scratch<T: Clone, A: Allocator>(len: usize, value: T, alloc: A) -> Option<Vec<T, A>> {
-    let mut out = Vec::try_with_capacity_in(len, alloc).ok()?;
+    let mut out = match Vec::try_with_capacity_in(len, alloc) {
+        Ok(out) => out,
+        Err(AllocFailure::CapacityOverflow { .. } | AllocFailure::Refused { .. }) => return None,
+    };
     out.resize(len, value);
     Some(out)
 }
@@ -72,7 +76,10 @@ fn scratch<T: Clone, A: Allocator>(len: usize, value: T, alloc: A) -> Option<Vec
 impl<A: Allocator + Clone> PtrHash<A> {
     /// Keys must be distinct. Returns None if allocation or bounded pilot search fails.
     pub fn build(keys: &[[u8; 32]], alloc: A) -> Option<Self> {
-        let n = u32::try_from(keys.len()).ok()?;
+        let n = match keys.len().narrow::<u32>() {
+            Ok(n) => n,
+            Err(Narrowed { .. }) => return None,
+        };
         let (buckets, slots, remap_width) = sizes(n)?;
         let len = HEADER + buckets + (slots - keys.len()) * remap_width;
         let mut bytes = scratch(len, 0u8, alloc.clone())?;
@@ -80,7 +87,10 @@ impl<A: Allocator + Clone> PtrHash<A> {
         if n == 0 {
             return Some(Self { bytes });
         }
-        let mut hashes = Vec::try_with_capacity_in(keys.len(), alloc.clone()).ok()?;
+        let mut hashes = match Vec::try_with_capacity_in(keys.len(), alloc.clone()) {
+            Ok(hashes) => hashes,
+            Err(AllocFailure::CapacityOverflow { .. } | AllocFailure::Refused { .. }) => return None,
+        };
         hashes.extend(keys.iter().map(key_hash));
         hashes.sort_unstable();
         if hashes.windows(2).any(|pair| pair[0] == pair[1]) {
@@ -91,7 +101,10 @@ impl<A: Allocator + Clone> PtrHash<A> {
         let mut order = scratch(buckets, 0usize, alloc.clone())?;
         let mut owner = scratch(slots, EMPTY, alloc.clone())?;
         // A displaced bucket is either queued or placed, never both.
-        let mut pending = Vec::try_with_capacity_in(buckets, alloc).ok()?;
+        let mut pending = match Vec::try_with_capacity_in(buckets, alloc) {
+            Ok(pending) => pending,
+            Err(AllocFailure::CapacityOverflow { .. } | AllocFailure::Refused { .. }) => return None,
+        };
         let salts: [u64; 256] = core::array::from_fn(|i| mix(i as u64));
         for seed in 0..SEEDS {
             let pilots = &mut bytes[HEADER..HEADER + buckets];
@@ -211,8 +224,8 @@ impl<A: Allocator + Clone> PtrHash<A> {
 
 impl<'a> PtrHashRef<'a> {
     fn view(bytes: &'a [u8]) -> Option<Self> {
-        let count = u32::from_le_bytes(bytes.get(..4)?.try_into().ok()?);
-        let seed = u32::from_le_bytes(bytes.get(4..8)?.try_into().ok()?);
+        let count = u32::from_le_bytes(*bytes.first_chunk::<4>()?);
+        let seed = u32::from_le_bytes(*bytes.get(4..)?.first_chunk::<4>()?);
         let (buckets, slots, width) = sizes(count)?;
         let n = count as usize;
         if seed >= SEEDS || bytes.len() != HEADER + buckets + (slots - n) * width {

@@ -8719,9 +8719,8 @@ impl<A: Allocator + Clone> Plain<A> {
                 if let Some((at, entry)) = self.find_in(&[Namespace::LOCAL], &Key(root.key))
                     && reach_of(entry.tag) == TagReach::Indexes
                 {
-                    keys.extend(self.maps[at].payload(&entry).chunks_exact(32).filter_map(|raw| {
-                        <[u8; 32]>::try_from(raw).ok().map(|key| (Namespace::LOCAL, key))
-                    }));
+                    let (chunks, _) = self.maps[at].payload(&entry).as_chunks::<32>();
+                    keys.extend(chunks.iter().map(|&key| (Namespace::LOCAL, key)));
                 }
             }
             keys.sort_unstable();

@@ -429,47 +429,64 @@ impl<'a> BpTreeView<'a> {
         backward: bool,
         visit: &mut impl FnMut(),
     ) -> Option<usize> {
-        visit();
-        let (start, end) = segment.boundaries(self.layout);
-        let lo = start.max(*range.start());
-        let hi = end.min(*range.end());
-        if lo > hi {
-            return None;
-        }
-        let summary = self.summary(segment);
-        if target < base + summary.min || target > base + summary.max {
-            return None;
-        }
-        if segment.blocks == 1 {
-            if backward {
-                let mut excess = base + self.block_excess(start, hi);
-                for at in (lo..=hi).rev() {
-                    if excess == target {
-                        return Some(at);
-                    }
-                    if at > lo {
-                        excess -= step(self.bytes, at - 1);
-                    }
+        // Halving a segment leaves at most one deferred sibling per level.
+        let mut pending = [(segment, base); usize::BITS as usize];
+        let mut len = 1;
+        while len != 0 {
+            len -= 1;
+            let (segment, base) = pending[len];
+            visit();
+            let (start, end) = segment.boundaries(self.layout);
+            let lo = start.max(*range.start());
+            let hi = end.min(*range.end());
+            if lo > hi {
+                continue;
+            }
+            let summary = self.summary(segment);
+            if target < base + summary.min || target > base + summary.max {
+                continue;
+            }
+            if segment.blocks == 1 {
+                if let Some(at) = self.search_block(start, lo, hi, base, target, backward) {
+                    return Some(at);
                 }
-            } else {
-                let mut excess = base + self.block_excess(start, lo);
-                for at in lo..=hi {
-                    if excess == target {
-                        return Some(at);
-                    }
-                    if at < hi {
-                        excess += step(self.bytes, at);
-                    }
+                continue;
+            }
+            let (left, right) = segment.split();
+            let middle = base + self.summary(left).sum;
+            let left = (left, base);
+            let right = (right, middle);
+            let (first, second) = if backward { (right, left) } else { (left, right) };
+            pending[len] = second;
+            pending[len + 1] = first;
+            len += 2;
+        }
+        None
+    }
+
+    fn search_block(self, start: usize, lo: usize, hi: usize, base: i32, target: i32, backward: bool) -> Option<usize> {
+        if backward {
+            let mut excess = base + self.block_excess(start, hi);
+            for at in (lo..=hi).rev() {
+                if excess == target {
+                    return Some(at);
+                }
+                if at > lo {
+                    excess -= step(self.bytes, at - 1);
                 }
             }
-            return None;
+        } else {
+            let mut excess = base + self.block_excess(start, lo);
+            for at in lo..=hi {
+                if excess == target {
+                    return Some(at);
+                }
+                if at < hi {
+                    excess += step(self.bytes, at);
+                }
+            }
         }
-        let (left, right) = segment.split();
-        let middle = base + self.summary(left).sum;
-        let (first, first_base, second, second_base) =
-            if backward { (right, middle, left, base) } else { (left, base, right, middle) };
-        self.search(first, first_base, range, target, backward, visit)
-            .or_else(|| self.search(second, second_base, range, target, backward, visit))
+        None
     }
 
     fn fwd_search(self, start: usize, target: i32, visit: &mut impl FnMut()) -> Option<usize> {
@@ -481,25 +498,34 @@ impl<'a> BpTreeView<'a> {
     }
 
     fn rmq(self, segment: Segment, base: i32, lo: usize, hi: usize) -> i32 {
-        let (start, end) = segment.boundaries(self.layout);
-        if lo <= start && end <= hi {
-            return base + self.summary(segment).min;
+        let mut pending = [(segment, base); usize::BITS as usize];
+        let mut len = 1;
+        let mut minimum = i32::MAX;
+        while len != 0 {
+            len -= 1;
+            let (segment, base) = pending[len];
+            let (start, end) = segment.boundaries(self.layout);
+            if lo <= start && end <= hi {
+                minimum = minimum.min(base + self.summary(segment).min);
+            } else if segment.blocks == 1 {
+                let lo = start.max(lo);
+                let hi = end.min(hi);
+                let excess = base + self.block_excess(start, lo);
+                minimum = minimum.min(excess + summarize(self.bytes, lo, hi).min);
+            } else {
+                let (left, right) = segment.split();
+                let (_, split) = left.boundaries(self.layout);
+                if hi > split {
+                    pending[len] = (right, base + self.summary(left).sum);
+                    len += 1;
+                }
+                if hi <= split || lo < split {
+                    pending[len] = (left, base);
+                    len += 1;
+                }
+            }
         }
-        if segment.blocks == 1 {
-            let lo = start.max(lo);
-            let hi = end.min(hi);
-            return base + self.block_excess(start, lo) + summarize(self.bytes, lo, hi).min;
-        }
-        let (left, right) = segment.split();
-        let (_, split) = left.boundaries(self.layout);
-        if hi <= split {
-            self.rmq(left, base, lo, hi)
-        } else if lo >= split {
-            self.rmq(right, base + self.summary(left).sum, lo, hi)
-        } else {
-            self.rmq(left, base, lo, split)
-                .min(self.rmq(right, base + self.summary(left).sum, split, hi))
-        }
+        minimum
     }
 
     fn close_boundary(self, open: usize, depth: i32) -> usize {
