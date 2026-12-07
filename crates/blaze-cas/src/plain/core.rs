@@ -1392,6 +1392,14 @@ pub(crate) enum Plant {
     /// missing touched keys before entering `carry()`, reproducing spurious `SweptUnder` when a
     /// concurrent tier merge moves a live `ReservedTag::Pointer` record (`enospc_gc_tests` DST).
     SkipCarryProbe,
+    /// Planted bug: disables multi-segment splitting in `lay_out_plan_par` / `lay_out_par` /
+    /// `laid_of_split`, refusing any commit or carry exceeding `segment_most()` with
+    /// `RowRefused::TooLong` instead of rotating across segments (`segment_cap_recovery_tests`).
+    CommitNoSplit,
+    /// Planted bug: poisons GC, reachability, and commits with `RootGone` / `IndexGone` whenever
+    /// an existing manifest root names a missing root or index record, and skips pruning dangling
+    /// roots on segment drop (`segment_cap_recovery_tests`).
+    PoisonOnDanglingRoot,
 }
 
 /// What one slice of the background pass did ([`Plain::scrub_next`]).
@@ -1885,6 +1893,10 @@ const KEEP_TIER_REGULAR: u8 = 3;
 /// sorted last so surviving roots claim shared records first, then pruned proactively even
 /// when under the store byte budget.
 const KEEP_TIER_SUPERSEDED_TOOL_BASE: u8 = 4;
+/// Existing manifest roots (and their entire fate group) whose root record or listed index record
+/// is missing from all surviving segments: evicted first even when under budget so a lost/missing
+/// index segment never poisons GC or unrelated builds.
+const KEEP_TIER_DANGLING: u8 = 5;
 
 /// High bit on a `ReachCache::owner` slot value marking that the key's byte length has already
 /// been added to its owning root's marginal bytes and `total_live`.
@@ -5769,11 +5781,11 @@ impl<A: Allocator + Clone> Plain<A> {
                 },
                 par,
             );
-            let mut entries = self.own_vec_cap(unique_slice.len());
-            let mut kept = self.own_vec_cap(unique_slice.len());
-            let mut payload_bytes: u64 = 0;
+            let most = self.tiers().segment_most();
+            let no_split = self.plant() == Plant::CommitNoSplit;
             let unpadded = self.plant() == Plant::Unpadded;
             let off_by_one = self.plant() == Plant::IndexOffByOne;
+            let mut kept_unique: blaze_own::Vec<(Entry, RecordFrom), &A> = blaze_own::Vec::with_capacity_in(unique_slice.len(), &self.alloc);
             for (&(entry, src), &status) in unique_slice.iter().zip(statuses.iter()) {
                 match status {
                     CommittedCheck::Conflict(mapped, kept_entry) => {
@@ -5783,6 +5795,80 @@ impl<A: Allocator + Clone> Plain<A> {
                     }
                     CommittedCheck::SkipSame => continue,
                     CommittedCheck::Keep => {}
+                }
+                let single_end = header_u64.saturating_add(u64::from(entry.len));
+                if single_end > OFFSET_MOST {
+                    return Err(StoreError::TooLong { tag: entry.tag, key: entry.key, len: single_end });
+                }
+                if !no_split {
+                    let single_padded = if unpadded { single_end } else { aligned(single_end) };
+                    let single_len = single_padded.saturating_add(entry_u64).saturating_add(footer_u64);
+                    if single_len > most {
+                        return Err(StoreError::Shape { namespace, why: RowRefused::TooLong { len: single_len, most } });
+                    }
+                }
+                kept_unique.push((entry, src));
+            }
+            if let Some(err) = first_this_proc_err {
+                return Err(err);
+            }
+            if kept_unique.is_empty() {
+                continue;
+            }
+            let sealed_batches = self.sealed.as_slice();
+            let flush_chunk = |entries: blaze_own::Vec<Entry, A>,
+                               kept: blaze_own::Vec<(RecordFrom, u8), A>,
+                               payload_bytes: u64,
+                               out: &mut blaze_own::Vec<PlannedSegment<A>, A>|
+             -> Result<(), StoreError> {
+                let index_at = header_u64.saturating_add(payload_bytes);
+                let count_u64 = entries.len().widen_to::<u64>();
+                let len = index_at.saturating_add(count_u64.saturating_mul(entry_u64).saturating_add(footer_u64));
+                if len > most {
+                    return Err(StoreError::Shape { namespace, why: RowRefused::TooLong { len, most } });
+                }
+                let kept_slice = kept.as_slice();
+                let sealed = format::seal_entries_par(
+                    namespace,
+                    entries.as_slice(),
+                    index_at,
+                    |idx| {
+                        kept_slice
+                            .get(idx)
+                            .map_or((&[][..], 0), |&(src, pad_len)| (resolve_record(src, sealed_batches, batches, records), pad_len))
+                    },
+                    par,
+                    &self.alloc,
+                );
+                let entries_slice = entries.as_slice();
+                let bloom = BloomBuilder::build_par_from(
+                    entries_slice.len(),
+                    |idx| entries_slice.get(idx).map_or([0u8; 32], |e| e.key.0),
+                    SEGMENT_BLOOM_BITS_PER_KEY,
+                    &sealed.described.digest,
+                    par,
+                    &self.alloc,
+                );
+                out.push(PlannedSegment { sealed, bloom, kept, entries });
+                Ok(())
+            };
+            let mut entries = self.own_vec_cap(kept_unique.len());
+            let mut kept = self.own_vec_cap(kept_unique.len());
+            let mut payload_bytes: u64 = 0;
+            for (idx, (entry, src)) in kept_unique.iter().copied().enumerate() {
+                if !no_split && !entries.is_empty() {
+                    let at = header_u64.saturating_add(payload_bytes);
+                    let end = at.saturating_add(u64::from(entry.len));
+                    let padded = if unpadded { end } else { aligned(end) };
+                    let next_count = entries.len().saturating_add(1).widen_to::<u64>();
+                    let next_len = padded.saturating_add(next_count.saturating_mul(entry_u64)).saturating_add(footer_u64);
+                    if end > OFFSET_MOST || next_len > most || entries.len() == u32::MAX as usize {
+                        let rem = kept_unique.len().saturating_sub(idx);
+                        let done_entries = core::mem::replace(&mut entries, self.own_vec_cap(rem));
+                        let done_kept = core::mem::replace(&mut kept, self.own_vec_cap(rem));
+                        flush_chunk(done_entries, done_kept, payload_bytes, &mut out)?;
+                        payload_bytes = 0;
+                    }
                 }
                 let at = header_u64.saturating_add(payload_bytes);
                 let end = at.saturating_add(u64::from(entry.len));
@@ -5801,43 +5887,9 @@ impl<A: Allocator + Clone> Plain<A> {
                 entries.push(placed);
                 kept.push((src, pad_len));
             }
-            if let Some(err) = first_this_proc_err {
-                return Err(err);
+            if !entries.is_empty() {
+                flush_chunk(entries, kept, payload_bytes, &mut out)?;
             }
-            if entries.is_empty() {
-                continue;
-            }
-            let index_at = header_u64.saturating_add(payload_bytes);
-            let count_u64 = entries.len().widen_to::<u64>();
-            let len = index_at.saturating_add(count_u64.saturating_mul(entry_u64).saturating_add(footer_u64));
-            let most = self.tiers().segment_most();
-            if len > most {
-                return Err(StoreError::Shape { namespace, why: RowRefused::TooLong { len, most } });
-            }
-            let sealed_batches = self.sealed.as_slice();
-            let kept_slice = kept.as_slice();
-            let sealed = format::seal_entries_par(
-                namespace,
-                entries.as_slice(),
-                index_at,
-                |idx| {
-                    kept_slice
-                        .get(idx)
-                        .map_or((&[][..], 0), |&(src, pad_len)| (resolve_record(src, sealed_batches, batches, records), pad_len))
-                },
-                par,
-                &self.alloc,
-            );
-            let entries_slice = entries.as_slice();
-            let bloom = BloomBuilder::build_par_from(
-                entries_slice.len(),
-                |idx| entries_slice.get(idx).map_or([0u8; 32], |e| e.key.0),
-                SEGMENT_BLOOM_BITS_PER_KEY,
-                &sealed.described.digest,
-                par,
-                &self.alloc,
-            );
-            out.push(PlannedSegment { sealed, bloom, kept, entries });
         }
         Ok(out)
     }
@@ -5990,11 +6042,14 @@ impl<A: Allocator + Clone> Plain<A> {
                 },
                 par,
             );
-            let mut entries: EntryVec<'_, A> = EntryVec::with_capacity_in(unique_slice.len(), &self.alloc);
-            let mut kept_payloads: blaze_own::Vec<(&[u8], usize), &A> = blaze_own::Vec::with_capacity_in(unique_slice.len(), &self.alloc);
-            let mut payload_bytes: u64 = 0;
+            let most = self.tiers().segment_most();
+            let no_split = self.plant() == Plant::CommitNoSplit;
             let unpadded = self.plant() == Plant::Unpadded;
             let off_by_one = self.plant() == Plant::IndexOffByOne;
+            let header_u64 = HEADER.widen_to::<u64>();
+            let entry_u64 = ENTRY.widen_to::<u64>();
+            let footer_u64 = FOOTER.widen_to::<u64>();
+            let mut kept_unique: blaze_own::Vec<(Entry, &[u8]), &A> = blaze_own::Vec::with_capacity_in(unique_slice.len(), &self.alloc);
             for (&(entry, payload), &status) in unique_slice.iter().zip(statuses.iter()) {
                 match status {
                     CommittedCheck::Conflict(mapped, kept) => {
@@ -6004,7 +6059,90 @@ impl<A: Allocator + Clone> Plain<A> {
                     CommittedCheck::SkipSame => continue,
                     CommittedCheck::Keep => {}
                 }
-                let at = HEADER.widen_to::<u64>().saturating_add(payload_bytes);
+                let single_end = header_u64.saturating_add(u64::from(entry.len));
+                if single_end > OFFSET_MOST {
+                    return Err(StoreError::TooLong { tag: entry.tag, key: entry.key, len: single_end });
+                }
+                if !no_split {
+                    let single_padded = if unpadded { single_end } else { aligned(single_end) };
+                    let single_len = single_padded.saturating_add(entry_u64).saturating_add(footer_u64);
+                    if single_len > most {
+                        return Err(StoreError::Shape { namespace, why: RowRefused::TooLong { len: single_len, most } });
+                    }
+                }
+                kept_unique.push((entry, payload));
+            }
+            if let Some(err) = first_this_proc_err {
+                return Err(err);
+            }
+            if kept_unique.is_empty() {
+                continue;
+            }
+            let flush_laid = |entries: EntryVec<'_, A>,
+                              kept_payloads: &blaze_own::Vec<(&[u8], usize), &A>,
+                              payload_bytes: u64,
+                              out: &mut LaidVec<A>|
+             -> Result<(), StoreError> {
+                let index_at = header_u64.saturating_add(payload_bytes);
+                let len = index_at.saturating_add(entries.len().widen_to::<u64>().saturating_mul(entry_u64).saturating_add(footer_u64));
+                if len > most {
+                    return Err(StoreError::Shape { namespace, why: RowRefused::TooLong { len, most } });
+                }
+                const COMMIT_PIECE_BYTES: usize = 4 << 20;
+                let mut spans: blaze_own::Vec<(usize, usize, usize), &A> = blaze_own::Vec::new_in(&self.alloc);
+                let mut span_start = 0usize;
+                let mut span_bytes = 0usize;
+                for (idx, (payload, pad_len)) in kept_payloads.iter().enumerate() {
+                    let rec_len = payload.len().saturating_add(*pad_len);
+                    if span_bytes > 0 && span_bytes.saturating_add(rec_len) > COMMIT_PIECE_BYTES {
+                        spans.push((span_start, idx, span_bytes));
+                        span_start = idx;
+                        span_bytes = 0;
+                    }
+                    span_bytes = span_bytes.saturating_add(rec_len);
+                }
+                if span_bytes > 0 {
+                    spans.push((span_start, kept_payloads.len(), span_bytes));
+                }
+                let mut pieces: Vec<(u64, Vec<u8>), A> = Vec::with_capacity_in(spans.len(), self.alloc.clone());
+                let mut piece_at = header_u64;
+                for (from, to, cap) in spans {
+                    let mut bytes: Vec<u8> = Vec::with_capacity_in(cap, Global);
+                    if let Some(slice) = kept_payloads.get(from..to) {
+                        for (payload, pad_len) in slice {
+                            bytes.extend_from_slice(payload);
+                            if *pad_len > 0 {
+                                bytes.resize(bytes.len() + *pad_len, 0);
+                            }
+                        }
+                    }
+                    let written = bytes.len().widen_to::<u64>();
+                    pieces.push((piece_at, bytes));
+                    piece_at = piece_at.saturating_add(written);
+                }
+                let run = format::sorted_run(entries)?;
+                out.push(Laid { pieces, index_at, run, namespace });
+                Ok(())
+            };
+            let mut entries: EntryVec<'_, A> = EntryVec::with_capacity_in(kept_unique.len(), &self.alloc);
+            let mut kept_payloads: blaze_own::Vec<(&[u8], usize), &A> = blaze_own::Vec::with_capacity_in(kept_unique.len(), &self.alloc);
+            let mut payload_bytes: u64 = 0;
+            for (idx, &(entry, payload)) in kept_unique.iter().enumerate() {
+                if !no_split && !entries.is_empty() {
+                    let at = header_u64.saturating_add(payload_bytes);
+                    let end = at.saturating_add(u64::from(entry.len));
+                    let padded = if unpadded { end } else { aligned(end) };
+                    let next_count = entries.len().saturating_add(1).widen_to::<u64>();
+                    let next_len = padded.saturating_add(next_count.saturating_mul(entry_u64)).saturating_add(footer_u64);
+                    if end > OFFSET_MOST || next_len > most || entries.len() == u32::MAX as usize {
+                        let rem = kept_unique.len().saturating_sub(idx);
+                        let done_entries = core::mem::replace(&mut entries, EntryVec::with_capacity_in(rem, &self.alloc));
+                        flush_laid(done_entries, &kept_payloads, payload_bytes, &mut out)?;
+                        kept_payloads.clear();
+                        payload_bytes = 0;
+                    }
+                }
+                let at = header_u64.saturating_add(payload_bytes);
                 let end = at.saturating_add(u64::from(entry.len));
                 if end > OFFSET_MOST {
                     return Err(StoreError::TooLong { tag: entry.tag, key: entry.key, len: end });
@@ -6012,7 +6150,7 @@ impl<A: Allocator + Clone> Plain<A> {
                 let padded = if unpadded { end } else { aligned(end) };
                 // fits: an alignment pad, below ALIGN.
                 let pad_len = padded.saturating_sub(end).narrow_or_stop::<usize>();
-                payload_bytes = padded.saturating_sub(HEADER.widen_to::<u64>());
+                payload_bytes = padded.saturating_sub(header_u64);
                 let mut placed = entry;
                 placed.at = at;
                 if off_by_one {
@@ -6021,60 +6159,9 @@ impl<A: Allocator + Clone> Plain<A> {
                 entries.push(placed);
                 kept_payloads.push((payload, pad_len));
             }
-            if let Some(err) = first_this_proc_err {
-                return Err(err);
+            if !entries.is_empty() {
+                flush_laid(entries, &kept_payloads, payload_bytes, &mut out)?;
             }
-            if entries.is_empty() {
-                continue;
-            }
-            let index_at = HEADER as u64 + payload_bytes;
-            // THE CAP, before a byte is allocated or written: a commit's segment past it would be a row
-            // every later open refuses (`format::Row`), so the commit is refused here, naming
-            // its namespace and the lengths. (Alignment and the index's end are the layout's
-            // own, `seal_parts`; the row's whole check is at the flip, `Manifest::encode`.)
-            let len = index_at.saturating_add(entries.len() as u64 * ENTRY as u64 + FOOTER as u64);
-            let most = self.tiers().segment_most();
-            if len > most {
-                return Err(StoreError::Shape { namespace, why: RowRefused::TooLong { len, most } });
-            }
-            // The payloads from [`HEADER`] on, each at a multiple of [`ALIGN`] of the segment:
-            // split at record boundaries into bounded 4 MiB pieces (exact capacity per piece,
-            // zero doubling reallocs) so large commits avoid 64 MiB contiguous heap spikes,
-            // issue parallel `WriteAt` effects, and release each piece as its write finishes.
-            const COMMIT_PIECE_BYTES: usize = 4 << 20;
-            let mut spans: blaze_own::Vec<(usize, usize, usize), &A> = blaze_own::Vec::new_in(&self.alloc);
-            let mut span_start = 0usize;
-            let mut span_bytes = 0usize;
-            for (idx, (payload, pad_len)) in kept_payloads.iter().enumerate() {
-                let rec_len = payload.len().saturating_add(*pad_len);
-                if span_bytes > 0 && span_bytes.saturating_add(rec_len) > COMMIT_PIECE_BYTES {
-                    spans.push((span_start, idx, span_bytes));
-                    span_start = idx;
-                    span_bytes = 0;
-                }
-                span_bytes = span_bytes.saturating_add(rec_len);
-            }
-            if span_bytes > 0 {
-                spans.push((span_start, kept_payloads.len(), span_bytes));
-            }
-            let mut pieces: Vec<(u64, Vec<u8>), A> = Vec::with_capacity_in(spans.len(), self.alloc.clone());
-            let mut piece_at = HEADER as u64;
-            for (from, to, cap) in spans {
-                let mut bytes: Vec<u8> = Vec::with_capacity_in(cap, Global);
-                if let Some(slice) = kept_payloads.get(from..to) {
-                    for (payload, pad_len) in slice {
-                        bytes.extend_from_slice(payload);
-                        if *pad_len > 0 {
-                            bytes.resize(bytes.len() + *pad_len, 0);
-                        }
-                    }
-                }
-                let written = bytes.len().widen_to::<u64>();
-                pieces.push((piece_at, bytes));
-                piece_at = piece_at.saturating_add(written);
-            }
-            let run = format::sorted_run(entries)?;
-            out.push(Laid { pieces, index_at, run, namespace });
         }
         Ok(out)
     }
@@ -6749,10 +6836,12 @@ impl<A: Allocator + Clone> Plain<A> {
                 }
                 break;
             }
-            if !out.is_empty() && bytes + seg.file_len() > SLICE_BYTES {
+            let next_bytes = bytes.saturating_add(seg.file_len());
+            let next_count = out.len().saturating_add(1).widen_to::<u64>();
+            if !out.is_empty() && (next_bytes > SLICE_BYTES || Tiers::estimate(next_bytes, next_count) > self.tiers().segment_most()) {
                 break;
             }
-            bytes += seg.file_len();
+            bytes = next_bytes;
             out.push(*seg);
         }
         (out, true)
@@ -6846,20 +6935,69 @@ impl<A: Allocator + Clone> Plain<A> {
         let mut order: blaze_own::Vec<(usize, u8, u64), Kept> = blaze_own::Vec::new_in(BLOOM_ALLOC);
         let mut has_foreign_roots = false;
         let check_foreign = self.plant() != Plant::GcIgnoresForeignRoot;
+        let poison_dangling = self.plant() == Plant::PoisonOnDanglingRoot;
+        let follow_indexes = self.plant() != Plant::IndexNotFollowed;
+        let mut idx_ok: Map<[u8; 32], bool, BuildKeyHasher, &A> = Map::new(MapOpts { hasher: BuildKeyHasher::default(), alloc: &self.alloc, capacity: None });
         for (idx, root) in self.manifest.roots.iter().enumerate() {
             if root.expires_ns <= now_ns || (idx == 0 && skip_first) {
                 continue;
             }
-            let foreign = check_foreign
-                && self
-                    .find_in(&[Namespace::LOCAL], &Key(root.key))
-                    .is_some_and(|(_, entry)| !matches!(reach_of(entry.tag), TagReach::RootKeys | TagReach::Indexes));
-            if foreign {
+            let mut dangling = false;
+            let mut foreign = false;
+            match self.find_in(&[Namespace::LOCAL], &Key(root.key)) {
+                None => {
+                    if poison_dangling {
+                        return Err(StoreError::RootGone { generation: self.manifest.generation, key: root.key });
+                    }
+                    dangling = true;
+                }
+                Some((at, entry)) => {
+                    foreign = check_foreign && !matches!(reach_of(entry.tag), TagReach::RootKeys | TagReach::Indexes);
+                    if reach_of(entry.tag) == TagReach::Indexes
+                        && follow_indexes
+                        && let Some(map) = self.maps.get(at)
+                    {
+                        for chunk in map.payload(&entry).chunks_exact(32) {
+                            let Ok(raw) = <[u8; 32]>::try_from(chunk) else { continue };
+                            if let Some(&present) = idx_ok.get(&raw) {
+                                if !present {
+                                    if poison_dangling {
+                                        return Err(StoreError::IndexGone { generation: self.manifest.generation, root: root.key, index: ContentId(raw) });
+                                    }
+                                    dangling = true;
+                                    break;
+                                }
+                                continue;
+                            }
+                            let index = ContentId(raw);
+                            match self.find_in(&[Namespace::LOCAL], &Key(index)) {
+                                None => {
+                                    if poison_dangling {
+                                        return Err(StoreError::IndexGone { generation: self.manifest.generation, root: root.key, index });
+                                    }
+                                    idx_ok.insert(raw, false);
+                                    dangling = true;
+                                    break;
+                                }
+                                Some((_, idx_entry)) => {
+                                    if reach_of(idx_entry.tag) != TagReach::IndexKeys {
+                                        return Err(StoreError::NotAnIndex { root: root.key, key: index, tag: idx_entry.tag });
+                                    }
+                                    idx_ok.insert(raw, true);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if !dangling && foreign {
                 has_foreign_roots = true;
             }
             let touched = self.plant() != Plant::LruEvictsTouched && self.is_touched_root(&root.name);
             let leased = min_other_lease_since.is_some_and(|since| root.generation >= since);
-            let tier = if foreign || root.expires_ns == NEVER || touched || leased {
+            let tier = if dangling {
+                KEEP_TIER_DANGLING
+            } else if foreign || root.expires_ns == NEVER || touched || leased {
                 KEEP_TIER_PROTECTED
             } else if superseded_tool_bases.binary_search(&idx).is_ok() {
                 KEEP_TIER_SUPERSEDED_TOOL_BASE
@@ -6884,6 +7022,9 @@ impl<A: Allocator + Clone> Plain<A> {
         let mut total_live = 0u64;
         let mut uncounted = 0usize;
         for (pos, slot) in order.iter_mut().enumerate() {
+            if slot.1 == KEEP_TIER_DANGLING {
+                continue;
+            }
             // Below SIZED_BIT, as the value past u32 was: a position from 2^31 up is clamped too,
             // where before it ran into the SIZED_BIT it is ORed with.
             let slot_idx = pos.saturate::<u32>().min(u32::MAX & !SIZED_BIT);
@@ -7083,7 +7224,9 @@ impl<A: Allocator + Clone> Plain<A> {
             let head = rows.get(from).map_or(0, |row| row.head);
             let to = rows.get(from..).map_or(rows.len(), |rest| from + rest.iter().take_while(|row| row.head == head).count());
             let run = rows.get(from..to).unwrap_or(&[]);
-            let tier = if run.iter().any(|row| row.tier == KEEP_TIER_PROTECTED) {
+            let tier = if run.iter().any(|row| row.tier == KEEP_TIER_DANGLING) {
+                KEEP_TIER_DANGLING
+            } else if run.iter().any(|row| row.tier == KEEP_TIER_PROTECTED) {
                 KEEP_TIER_PROTECTED
             } else if run.iter().any(|row| row.tier == KEEP_TIER_SUPERSEDED_TOOL_BASE) {
                 KEEP_TIER_SUPERSEDED_TOOL_BASE
@@ -7190,7 +7333,7 @@ impl<A: Allocator + Clone> Plain<A> {
                 if tier == KEEP_TIER_PROTECTED {
                     break;
                 }
-                if tier != KEEP_TIER_SUPERSEDED_TOOL_BASE && (!over_high || remaining <= target) {
+                if tier != KEEP_TIER_DANGLING && tier != KEEP_TIER_SUPERSEDED_TOOL_BASE && (!over_high || remaining <= target) {
                     break;
                 }
                 evicting = Some(fate);
@@ -7411,8 +7554,13 @@ impl<A: Allocator + Clone> Plain<A> {
         // row it skipped. When the picked segment is 100%-dead, bundle only adjacent 100%-dead
         // segments so zero live bytes are rewritten.
         if let Some(tail) = segs.get(from..) {
+            let cap = self.tiers().segment_most();
             for seg in tail.iter().filter(|it| it.local && it.namespace == namespace) {
-                if !self.sweepable(seg, now_ns) || (!out.is_empty() && bytes.saturating_add(seg.file_len()) > SLICE_BYTES) {
+                let next_bytes = bytes.saturating_add(seg.file_len());
+                let next_count = out.len().saturating_add(1).widen_to::<u64>();
+                if !self.sweepable(seg, now_ns)
+                    || (!out.is_empty() && (next_bytes > SLICE_BYTES || Tiers::estimate(next_bytes, next_count) > cap))
+                {
                     break;
                 }
                 if all_dead && !out.is_empty() {
@@ -7421,7 +7569,7 @@ impl<A: Allocator + Clone> Plain<A> {
                         break;
                     }
                 }
-                bytes = bytes.saturating_add(seg.file_len());
+                bytes = next_bytes;
                 out.push(*seg);
             }
         }
@@ -7453,10 +7601,14 @@ impl<A: Allocator + Clone> Plain<A> {
         if self.plant() == Plant::IndexNotFollowed {
             return Ok(());
         }
+        let poison_dangling = self.plant() == Plant::PoisonOnDanglingRoot;
         for &i in indices {
             let Some(root) = self.manifest.roots.get(i) else { continue };
             let Some((at, entry)) = self.find_in(&[Namespace::LOCAL], &Key(root.key)) else {
-                return Err(StoreError::RootGone { generation: self.manifest.generation, key: root.key });
+                if poison_dangling {
+                    return Err(StoreError::RootGone { generation: self.manifest.generation, key: root.key });
+                }
+                continue;
             };
             if reach_of(entry.tag) != TagReach::Indexes {
                 continue;
@@ -7500,6 +7652,7 @@ impl<A: Allocator + Clone> Plain<A> {
         if self.plant() == Plant::IndexNotFollowed {
             return Ok(false);
         }
+        let poison_dangling = self.plant() == Plant::PoisonOnDanglingRoot;
         for &i in roots {
             let Some(root) = self.manifest.roots.get(i) else { continue };
             let bloom_id = root_bloom_digest(&root.key);
@@ -7507,7 +7660,10 @@ impl<A: Allocator + Clone> Plain<A> {
                 continue;
             }
             let Some((at, entry)) = self.find_in(&[Namespace::LOCAL], &Key(root.key)) else {
-                return Err(StoreError::RootGone { generation: self.manifest.generation, key: root.key });
+                if poison_dangling {
+                    return Err(StoreError::RootGone { generation: self.manifest.generation, key: root.key });
+                }
+                continue;
             };
             if reach_of(entry.tag) != TagReach::Indexes {
                 continue;
@@ -7550,8 +7706,12 @@ impl<A: Allocator + Clone> Plain<A> {
                 None => need_root_bloom = true,
             }
         }
+        let poison_dangling = self.plant() == Plant::PoisonOnDanglingRoot;
         let Some((at, entry)) = self.find_in(&[Namespace::LOCAL], &Key(root.key)) else {
-            return Err(StoreError::RootGone { generation: self.manifest.generation, key: root.key });
+            if poison_dangling {
+                return Err(StoreError::RootGone { generation: self.manifest.generation, key: root.key });
+            }
+            return Ok(());
         };
         pending.remove(&root.key.0);
         let Some(map) = self.maps.get(at) else { return Ok(()) };
@@ -7572,11 +7732,16 @@ impl<A: Allocator + Clone> Plain<A> {
             let index_count = payload.len() / 32;
             let mut index_payloads: blaze_own::Vec<([u8; 32], &[u8]), &A> = blaze_own::Vec::with_capacity_in(index_count, &self.alloc);
             let mut total_keys: u64 = 1u64.saturating_add(index_count.widen_to::<u64>());
+            let mut missing_any_index = false;
             for chunk in payload.chunks_exact(32) {
                 let Ok(raw) = <[u8; 32]>::try_from(chunk) else { continue };
                 let index = ContentId(raw);
                 let Some((idx_at, idx_entry)) = self.find_in(&[Namespace::LOCAL], &Key(index)) else {
-                    return Err(StoreError::IndexGone { generation: self.manifest.generation, root: root.key, index });
+                    if poison_dangling {
+                        return Err(StoreError::IndexGone { generation: self.manifest.generation, root: root.key, index });
+                    }
+                    missing_any_index = true;
+                    continue;
                 };
                 if reach_of(idx_entry.tag) != TagReach::IndexKeys {
                     return Err(StoreError::NotAnIndex { root: root.key, key: index, tag: idx_entry.tag });
@@ -7591,6 +7756,9 @@ impl<A: Allocator + Clone> Plain<A> {
                         pending.remove(&key_raw);
                     }
                 }
+            }
+            if missing_any_index {
+                return Ok(());
             }
             let total_usize = total_keys.saturate::<usize>();
             let record = if total_usize >= PAR_BLOOM_MIN_KEYS && par.workers() > 1 {
@@ -7655,7 +7823,10 @@ impl<A: Allocator + Clone> Plain<A> {
             }
             let index = ContentId(raw);
             let Some((idx_at, idx_entry)) = self.find_in(&[Namespace::LOCAL], &Key(index)) else {
-                return Err(StoreError::IndexGone { generation: self.manifest.generation, root: root.key, index });
+                if poison_dangling {
+                    return Err(StoreError::IndexGone { generation: self.manifest.generation, root: root.key, index });
+                }
+                return Ok(false);
             };
             if reach_of(idx_entry.tag) != TagReach::IndexKeys {
                 return Err(StoreError::NotAnIndex { root: root.key, key: index, tag: idx_entry.tag });
@@ -7750,42 +7921,103 @@ impl<A: Allocator + Clone> Plain<A> {
                 direct_holed.push(idx);
             }
         }
+        let out = self.expand_holed_roots(&self.manifest.roots, &direct_holed);
+        out
+    }
+
+    /// Expands `direct_holed` indices in `roots` to full fate groups (`fate_head`) so losing a
+    /// segment reached by a child shard drops the entire answer group atomically.
+    fn expand_holed_roots(&self, roots: &[Root], direct_holed: &[usize]) -> Vec<String, A> {
         let mut out = Vec::new_in(self.alloc.clone());
         if direct_holed.is_empty() {
             return out;
         }
         if self.plant() == Plant::HoledRootsSplitFate {
-            for idx in direct_holed {
-                if let Some(root) = self.manifest.roots.get(idx) {
+            for &idx in direct_holed {
+                if let Some(root) = roots.get(idx) {
                     out.push(root.name.clone());
                 }
             }
             return out;
         }
-        // Expand every holed root to its whole fate group (`fate_head`) so losing a segment
-        // reached by a child shard (e.g. `engine.<x>.reach.03`) drops the entire answer group
-        // atomically rather than leaving its head (`engine.<x>`) pointing to missing records.
-        let mut names: blaze_own::Vec<&str, &A> = blaze_own::Vec::with_capacity_in(self.manifest.roots.len(), &self.alloc);
-        for root in &self.manifest.roots {
+        let mut names: blaze_own::Vec<&str, &A> = blaze_own::Vec::with_capacity_in(roots.len(), &self.alloc);
+        for root in roots {
             names.push(root.name.as_str());
         }
         names.sort_unstable();
         let has_name = |prefix: &str| names.binary_search(&prefix).is_ok();
         let mut bad_heads: blaze_own::Vec<&str, &A> = blaze_own::Vec::with_capacity_in(direct_holed.len(), &self.alloc);
-        for idx in direct_holed {
-            if let Some(root) = self.manifest.roots.get(idx) {
+        for &idx in direct_holed {
+            if let Some(root) = roots.get(idx) {
                 bad_heads.push(fate_head(root.name.as_str(), has_name));
             }
         }
         bad_heads.sort_unstable();
         bad_heads.dedup();
-        for root in &self.manifest.roots {
+        for root in roots {
             let head = fate_head(root.name.as_str(), has_name);
             if bad_heads.binary_search(&head).is_ok() {
                 out.push(root.name.clone());
             }
         }
         out
+    }
+
+    /// Prunes every root (and its fate group) in `m.roots` that references a missing root record,
+    /// missing index record, or missing leaf key after `self.dropped` removed segments from
+    /// `m.segments`. Requires every surviving local segment in `m.segments` to be mapped.
+    fn prune_holed_roots_in(&self, m: &mut Manifest) {
+        let mut surviving: blaze_own::Vec<u64, &A> = blaze_own::Vec::with_capacity_in(m.segments.len(), &self.alloc);
+        for seg in &m.segments {
+            if seg.local {
+                surviving.push(seg.id);
+            }
+        }
+        surviving.sort_unstable();
+        let find_surviving = |spaces: &[Namespace], key: &Key| {
+            self.find_in(spaces, key).filter(|&(at, _)| {
+                self.maps
+                    .get(at)
+                    .is_some_and(|map| surviving.binary_search(&map.seg().id).is_ok())
+            })
+        };
+        let reads: &[Namespace] = &self.cfg.reads;
+        let held = |key: &[u8]| {
+            let Ok(raw) = <[u8; 32]>::try_from(key) else { return false };
+            find_surviving(reads, &Key(ContentId(raw))).is_some()
+        };
+        let mut direct_holed: blaze_own::Vec<usize, &A> = blaze_own::Vec::new_in(&self.alloc);
+        for (idx, root) in m.roots.iter().enumerate() {
+            let whole = match find_surviving(&[Namespace::LOCAL], &Key(root.key)) {
+                None => false,
+                Some((at, entry)) => {
+                    let Some(map) = self.maps.get(at) else { continue };
+                    let named = map.payload(&entry);
+                    match reach_of(entry.tag) {
+                        TagReach::RootKeys => named.chunks_exact(32).all(held),
+                        TagReach::Indexes => named.chunks_exact(32).all(|index| {
+                            let Ok(raw) = <[u8; 32]>::try_from(index) else { return false };
+                            match find_surviving(&[Namespace::LOCAL], &Key(ContentId(raw))) {
+                                Some((idx_at, idx_entry)) if reach_of(idx_entry.tag) == TagReach::IndexKeys => self
+                                    .maps
+                                    .get(idx_at)
+                                    .is_some_and(|idx_map| idx_map.payload(&idx_entry).chunks_exact(32).all(held)),
+                                _ => false,
+                            }
+                        }),
+                        TagReach::Opaque | TagReach::IndexKeys | TagReach::Target => true,
+                    }
+                }
+            };
+            if !whole {
+                direct_holed.push(idx);
+            }
+        }
+        if direct_holed.is_empty() {
+            return;
+        }
+        let drop_names = self.expand_holed_roots(&m.roots, &direct_holed);
+        m.roots.retain(|root| !drop_names.iter().any(|name| name == &root.name));
     }
 
     /// `(live, all)`: the bytes `seg`'s records take (each payload aligned, and its entry),
@@ -8246,7 +8478,7 @@ impl<A: Allocator + Clone> Plain<A> {
         }
         let over = self.over_budget();
         let has_tool_base_prunable = self.has_prunable_tool_base(now_ns);
-        let (evict, kept_count) = if (over || has_tool_base_prunable) && !self.manifest.roots.is_empty() {
+        let (evict, kept_count) = if !self.manifest.roots.is_empty() {
             if let Err(why) = self.ensure_reach(now_ns, over) {
                 return self.stop(why);
             }
@@ -8260,6 +8492,15 @@ impl<A: Allocator + Clone> Plain<A> {
         } else {
             (None, None)
         };
+        // Under budget with only dangling roots to heal (no superseded tool-base pruning): drop
+        // the dangling roots in a fast zero-copy metadata-only flip first so they are healed
+        // immediately without disabling `WINDOW` young-segment protection on unrelated segments.
+        if !over && !has_tool_base_prunable && evict.is_some() {
+            let stats = Sliced { orphans: orphans.len().saturate::<u32>(), ..Sliced::default() };
+            let empty_ids = self.alloc_vec();
+            self.slice_ready(None, empty_ids, orphans, evict, SliceMode::Lossless, stats, effects);
+            return;
+        }
         let foreign_roots = self.has_foreign_live_root(now_ns);
         let over_or_evict = over || evict.is_some();
         // The candidates, whether the copy prunes, and whether it is the tiered merge.
@@ -8527,6 +8768,14 @@ impl<A: Allocator + Clone> Plain<A> {
         for id in &self.dropped {
             m.segments.retain(|it| it.id != *id);
             retire(&mut m, *id, false);
+        }
+        if !self.dropped.is_empty()
+            && !self.keeps_holed_root()
+            && self.plant() != Plant::PoisonOnDanglingRoot
+            && !m.roots.is_empty()
+            && m.segments.iter().all(|it| !it.local || self.by_id.contains_key(&it.id))
+        {
+            self.prune_holed_roots_in(&mut m);
         }
         let current_log = base.slot.map(|it| it.log);
         let empty_orphans = self.alloc_vec();
@@ -9617,10 +9866,20 @@ impl<A: Allocator + Clone> Plain<A> {
     }
 
     fn write_extra_commit_batch(&mut self, out: Batch, segs: SegDoneVec<A>, started_ns: u64, roots: RootEditVec<A>, effects: &mut EffectList) {
-        match laid_of(out, self.alloc.clone()) {
-            Ok(laid) => {
-                let rest = self.alloc_vec();
-                self.write_segment(NextCommit::Laid(laid), Why::Commit { started_ns, roots, rest, done: segs }, &[], &[], effects);
+        let no_split = self.plant() == Plant::CommitNoSplit;
+        match laid_of_split(out, self.tiers().segment_most(), no_split, self.alloc.clone()) {
+            Ok(mut laid) => {
+                if laid.is_empty() {
+                    self.start_flip(Change::Commit { segs, started_ns, roots }, effects);
+                    return;
+                }
+                let first = NextCommit::Laid(laid.remove(0));
+                let mut rest = self.alloc_vec();
+                rest.reserve(laid.len());
+                for it in laid {
+                    rest.push(NextCommit::Laid(it));
+                }
+                self.write_segment(first, Why::Commit { started_ns, roots, rest, done: segs }, &[], &[], effects);
             }
             Err(why) => self.commit_refused(why, roots),
         }
@@ -9648,19 +9907,20 @@ impl<A: Allocator + Clone> Plain<A> {
             let mut merged = blaze_own::Vec::with_capacity_in(u.added.len().saturating_add(16), &self.alloc);
             merged.extend_from_slice(&u.added);
             if let Some(ck) = cur_key {
-                let Some(got) = self.get_mapped_in(&[Namespace::LOCAL], &ck) else {
+                if let Some(got) = self.get_mapped_in(&[Namespace::LOCAL], &ck) {
+                    if reach_of(got.tag) != TagReach::Indexes {
+                        let tag = got.tag;
+                        drop(merged);
+                        return self.commit_refused(StoreError::NotAnIndex { root: ck.0, key: ck.0, tag }, roots);
+                    }
+                    for chunk in got.bytes.chunks_exact(32) {
+                        if let Some(&raw) = chunk.first_chunk::<32>() {
+                            merged.push(Key(ContentId(raw)));
+                        }
+                    }
+                } else if self.plant() == Plant::PoisonOnDanglingRoot {
                     drop(merged);
                     return self.commit_refused(StoreError::RootGone { generation: self.manifest.generation, key: ck.0 }, roots);
-                };
-                if reach_of(got.tag) != TagReach::Indexes {
-                    let tag = got.tag;
-                    drop(merged);
-                    return self.commit_refused(StoreError::NotAnIndex { root: ck.0, key: ck.0, tag }, roots);
-                }
-                for chunk in got.bytes.chunks_exact(32) {
-                    if let Some(&raw) = chunk.first_chunk::<32>() {
-                        merged.push(Key(ContentId(raw)));
-                    }
                 }
             }
             let bytes = sorted_keys(&merged, BLOOM_ALLOC);
@@ -10110,8 +10370,7 @@ impl<A: Allocator + Clone> Plain<A> {
                     stats.more = true;
                 } else {
                     let over = self.over_budget();
-                    let has_tool_base_prunable = self.has_prunable_tool_base(self.now_ns);
-                    let (next_evict, kept_count) = if (over || has_tool_base_prunable) && !self.manifest.roots.is_empty() {
+                    let (next_evict, kept_count) = if !self.manifest.roots.is_empty() {
                         if let Err(why) = self.ensure_reach(self.now_ns, over) {
                             return self.stop(why);
                         }
@@ -11159,21 +11418,86 @@ impl<A: Allocator + Clone> Plain<A> {
     }
 }
 
-/// A batch of copied records (a carry's, bounded by the records its commit's roots reuse; a
-/// slice's copy is streamed instead, [`Plain::stream_segment`]: each payload at a multiple of [`ALIGN`]
-/// of its bytes) as a segment's layout: its entries placed after the [`HEADER`] and sorted.
-/// The list of pieces in `alloc`, the store's.
-fn laid_of<A: Allocator + Clone>(mut out: Batch, alloc: A) -> Result<Laid<A>, StoreError> {
+/// A batch of copied records (a carry's or a union retry's) laid out into one or more sorted
+/// segments each at most `most` bytes: when the batch fits in a single segment, reuses
+/// `out.bytes` with zero extra copy; when it exceeds `most`, deterministically partitions sorted
+/// records across segments so carry commits never hit the 4 GiB segment cap.
+fn laid_of_split<A: Allocator + Clone>(mut out: Batch, most: u64, no_split: bool, alloc: A) -> Result<LaidVec<A>, StoreError> {
     let namespace = out.namespace;
     let mut entries = core::mem::take(&mut out.entries);
-    for entry in entries.iter_mut() {
-        entry.at += HEADER as u64;
+    let mut laid = Vec::new_in(alloc.clone());
+    if entries.is_empty() {
+        return Ok(laid);
     }
-    let run = format::sorted_run(entries)?;
-    let index_at = HEADER as u64 + out.bytes.len() as u64;
-    let mut pieces = Vec::with_capacity_in(1, alloc);
-    pieces.push((HEADER as u64, out.bytes));
-    Ok(Laid { pieces, index_at, run, namespace })
+    let header_u64 = HEADER.widen_to::<u64>();
+    let entry_u64 = ENTRY.widen_to::<u64>();
+    let footer_u64 = FOOTER.widen_to::<u64>();
+    let single_seg_index_at = header_u64.saturating_add(out.bytes.len().widen_to::<u64>());
+    let single_seg_len = single_seg_index_at.saturating_add(entries.len().widen_to::<u64>().saturating_mul(entry_u64).saturating_add(footer_u64));
+    if single_seg_len <= most {
+        for entry in entries.iter_mut() {
+            entry.at += header_u64;
+        }
+        let run = format::sorted_run(entries)?;
+        let mut pieces = Vec::with_capacity_in(1, alloc);
+        pieces.push((header_u64, out.bytes));
+        laid.push(Laid { pieces, index_at: single_seg_index_at, run, namespace });
+        return Ok(laid);
+    }
+    if no_split {
+        return Err(StoreError::Shape { namespace, why: RowRefused::TooLong { len: single_seg_len, most } });
+    }
+    entries.sort_unstable_by(|a, b| a.key.cmp(&b.key));
+    let mut chunk_entries: Vec<Entry, A> = Vec::new_in(alloc.clone());
+    let mut chunk_bytes: Vec<u8> = Vec::new_in(Global);
+    let mut payload_bytes = 0u64;
+    let flush = |chunk_entries: Vec<Entry, A>, chunk_bytes: Vec<u8>, payload_bytes: u64, laid: &mut LaidVec<A>| -> Result<(), StoreError> {
+        let index_at = header_u64.saturating_add(payload_bytes);
+        let len = index_at.saturating_add(chunk_entries.len().widen_to::<u64>().saturating_mul(entry_u64).saturating_add(footer_u64));
+        if len > most {
+            return Err(StoreError::Shape { namespace, why: RowRefused::TooLong { len, most } });
+        }
+        let run = format::sorted_run(chunk_entries)?;
+        let mut pieces = Vec::with_capacity_in(1, alloc.clone());
+        pieces.push((header_u64, chunk_bytes));
+        laid.push(Laid { pieces, index_at, run, namespace });
+        Ok(())
+    };
+    for mut entry in entries {
+        let rec_len = u64::from(entry.len);
+        let padded_rec = aligned(rec_len);
+        let single_len = header_u64.saturating_add(padded_rec).saturating_add(entry_u64).saturating_add(footer_u64);
+        if single_len > most {
+            return Err(StoreError::Shape { namespace, why: RowRefused::TooLong { len: single_len, most } });
+        }
+        if !chunk_entries.is_empty() {
+            let next_payload = payload_bytes.saturating_add(padded_rec);
+            let next_count = chunk_entries.len().saturating_add(1).widen_to::<u64>();
+            let next_len = header_u64.saturating_add(next_payload).saturating_add(next_count.saturating_mul(entry_u64)).saturating_add(footer_u64);
+            if header_u64.saturating_add(payload_bytes).saturating_add(rec_len) > OFFSET_MOST || next_len > most || chunk_entries.len() == u32::MAX as usize {
+                let done_entries = core::mem::replace(&mut chunk_entries, Vec::new_in(alloc.clone()));
+                let done_bytes = core::mem::replace(&mut chunk_bytes, Vec::new_in(Global));
+                flush(done_entries, done_bytes, payload_bytes, &mut laid)?;
+                payload_bytes = 0;
+            }
+        }
+        let src_from = entry.at.narrow_or_stop::<usize>();
+        let src_to = src_from.saturating_add(entry.len.widen_to::<usize>());
+        let payload = out.bytes.get(src_from..src_to).unwrap_or(&[]);
+        let at = header_u64.saturating_add(payload_bytes);
+        chunk_bytes.extend_from_slice(payload);
+        let pad_len = padded_rec.saturating_sub(rec_len).narrow_or_stop::<usize>();
+        if pad_len > 0 {
+            chunk_bytes.resize(chunk_bytes.len().saturating_add(pad_len), 0);
+        }
+        entry.at = at;
+        payload_bytes = payload_bytes.saturating_add(padded_rec);
+        chunk_entries.push(entry);
+    }
+    if !chunk_entries.is_empty() {
+        flush(chunk_entries, chunk_bytes, payload_bytes, &mut laid)?;
+    }
+    Ok(laid)
 }
 
 /// Whether `bytes` (length a multiple of 32) holds strictly ascending, unique 32-byte keys.
