@@ -218,6 +218,8 @@ async function build() {
 	// install.sh for curl (`curl -fsSL https://ix.dev/blaze | sh`).
 	cpSync(path.join(root, 'install.sh'), path.join(dist, 'install.sh'));
 	cpSync(path.join(root, 'install.ps1'), path.join(dist, 'install.ps1'));
+	// <base>/paper.pdf always ships the latest compiled paper from docs/paper/blaze.pdf.
+	cpSync(path.join(repoRoot, 'docs/paper/blaze.pdf'), path.join(dist, 'paper.pdf'));
 
 	write(path.join(gen, 'site.cbor'), snap);
 	write(path.join(gen, 'site.json'), JSON.stringify(at, null, '\t'));

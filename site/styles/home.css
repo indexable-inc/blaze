@@ -1899,9 +1899,15 @@ a:focus-visible, button:focus-visible, [tabindex]:focus-visible {
   .fp-text { padding: 14px 2px 15px; }
   .footer-night { padding: 16px 0 22px; }
 }
-/* Phones: three chips beside the logo, so the chips are closer and the logo a step smaller. */
+@media (max-width: 580px) {
+  .hero { --bar-h: 116px; }
+  .bar { flex-wrap: wrap; row-gap: 8px; box-sizing: border-box; min-height: var(--bar-h); height: auto; padding-block: 8px 12px; }
+  .hero .bar { padding-block: 8px 12px; }
+  .bar-links { flex: 1 0 100%; flex-wrap: wrap; gap: 8px; }
+}
+/* On narrow phones, bring the chips closer and make the hero logo a step smaller. */
 @media (max-width: 440px) {
-  .bar-links { gap: 8px; }
+  .bar-links { gap: 6px; }
   .hud-chip { padding-inline: 10px; }
   .bar .chip-ext { display: none; }
   .hero .logo { gap: 8px; }

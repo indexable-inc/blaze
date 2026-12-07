@@ -5,7 +5,7 @@
  * Files get it through `assetHeaders` (worker/http.ts; a `_headers` file does not apply once every request runs the
  * worker first). Its own module, without the worker's generated imports, so graph/serve.ts sends the same policy.
  */
-export function csp({ wasm = false, localViewer = false } = {}): string {
+export function csp({ wasm = false, localViewer = false, pdf = false } = {}): string {
 	return [
 		"default-src 'self'",
 		wasm ? "script-src 'self' 'wasm-unsafe-eval'" : "script-src 'self'",
@@ -18,6 +18,6 @@ export function csp({ wasm = false, localViewer = false } = {}): string {
 		"form-action 'self'",
 		"frame-ancestors 'none'",
 		"base-uri 'none'",
-		"object-src 'none'",
+		pdf ? "object-src 'self'" : "object-src 'none'",
 	].join('; ');
 }
