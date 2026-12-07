@@ -1,9 +1,4 @@
-//! Sandbox-safe `#![no_std]` unit tests for IEEE-754 FP16 conversion, fixed-capacity
-//! UTF-8 diagnostic messages, and `SiliconError` formatting.
-//!
-//! Live Metal GPU and Apple Neural Engine execution lives in host-level binaries
-//! (`silicon_bench`, `poc_2040_renderer --metal`), keeping unit tests hermetic under macOS
-//! test sandboxing.
+//! Unit tests for Silicon data formats and live tests for Metal and Apple Neural Engine.
 
 use core::fmt::Write as _;
 
@@ -1256,5 +1251,417 @@ kernel void pass3_wave_bias(
             "Pass 2+3 out_buf[{i}] mismatch: got {}, expected {expected_out}",
             final_out[i]
         );
+    }
+}
+
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+mod hardware {
+    use bstd::gpu::{
+        AccelStruct, Backend, DispatchEncoder, Gpu, GpuBackend, GpuBuf, GpuDispatchNeed,
+        GpuDispatchStatus, GpuError, GpuLimits, MemoryKind, SafeKernelDesc, SafeKernelRef,
+    };
+    use bstd::machine::{Handler, Perform};
+    use core::mem::size_of;
+
+    use super::{ErrorMsg, MetalLanguageVersion, MetalPipelineCache};
+    use crate::{MetalBackendConfig, MetalGpuBackend, MetalKernelSpec, SiliconHost, objc};
+
+    const LEN: usize = 4096;
+    const THREADS: u32 = 64;
+    const GRID: [u32; 3] = [LEN as u32 / THREADS, 1, 1];
+    const FUEL_PER_GROUP: u64 = 10;
+    const FUEL: u64 = GRID[0] as u64 * FUEL_PER_GROUP;
+    const BUFFER_BYTES: u64 = (LEN * size_of::<f32>()) as u64;
+    const KERNEL_ID: u128 = 0x0053_4158_5059;
+    const CERT: [u8; 32] = [0xA5; 32];
+    const SCHEMA: u128 = 0xA11C_E001;
+    const X_SLOT: u8 = 7;
+    const Y_SLOT: u8 = 11;
+    const OUT_SLOT: u8 = 2;
+    const SCALE_SLOT: u8 = 13;
+    const SCALE: f32 = 2.5;
+    const SAXPY: &str = r"
+#include <metal_stdlib>
+using namespace metal;
+kernel void silicon_saxpy(
+    const device float* x [[buffer(7)]],
+    const device float* y [[buffer(11)]],
+    device float* out [[buffer(2)]],
+    constant float& scale [[buffer(13)]],
+    uint i [[thread_position_in_grid]]
+) {
+    if (i < 4096) {
+        out[i] = scale * x[i] + y[i];
+    }
+}
+";
+
+    fn config(quota: u64, pipeline_cache: Option<MetalPipelineCache>) -> MetalBackendConfig {
+        MetalBackendConfig {
+            limits: GpuLimits {
+                supports_hw_ray_tracing: true,
+                ..GpuLimits::DEFAULT
+            },
+            vram_quota_bytes: quota,
+            fuel_per_workgroup: FUEL_PER_GROUP,
+            pipeline_cache,
+        }
+    }
+
+    fn gpu(backend: &MetalGpuBackend) -> Gpu {
+        Gpu::grant_for_host(Backend::Metal, MemoryKind::Unified, backend.limits())
+            .expect("grant Metal GPU capability")
+    }
+
+    fn saxpy_spec() -> MetalKernelSpec<'static> {
+        MetalKernelSpec {
+            kernel_ref: SafeKernelRef::from_verified(SafeKernelDesc {
+                kernel_id: KERNEL_ID,
+                safety_cert_digest: CERT,
+                uniform_schema_hash: SCHEMA,
+                workgroup_size: [THREADS, 1, 1],
+                max_gpu_fuel: FUEL as u32,
+            })
+            .expect("seal test kernel"),
+            msl_source: SAXPY,
+            entry_name: "silicon_saxpy",
+            language_version: MetalLanguageVersion::V2_4,
+            uniform_slot: Some(SCALE_SLOT),
+        }
+    }
+
+    fn samples() -> ([f32; LEN], [f32; LEN]) {
+        let x = core::array::from_fn(|i| (i as i32 - 2000) as f32 * 0.125);
+        let y = core::array::from_fn(|i| (i % 31) as f32 - 15.0);
+        (x, y)
+    }
+
+    fn encode<'a>(
+        kernel: &SafeKernelRef,
+        x: &'a GpuBuf<f32>,
+        y: &'a GpuBuf<f32>,
+        out: &'a mut GpuBuf<f32>,
+    ) -> DispatchEncoder<'a> {
+        let mut encoder = DispatchEncoder::new(kernel);
+        encoder.bind_ro(X_SLOT, x).expect("bind x");
+        encoder.bind_ro(Y_SLOT, y).expect("bind y");
+        encoder.bind_rw(OUT_SLOT, out).expect("bind output");
+        encoder.bind_uniform(SCHEMA, &SCALE).expect("bind scale");
+        encoder
+    }
+
+    fn assert_saxpy(x: &[f32; LEN], y: &[f32; LEN], actual: &[f32; LEN]) {
+        for i in 0..LEN {
+            let expected = SCALE * x[i] + y[i];
+            assert_eq!(actual[i].to_bits(), expected.to_bits(), "SAXPY element {i}");
+        }
+    }
+
+    fn assert_idle(backend: &MetalGpuBackend) {
+        assert_eq!(backend.vram_bytes(), 0);
+        assert_eq!(backend.live_buffers(), 0);
+        assert_eq!(backend.live_accel_structs(), 0);
+        assert_eq!(backend.in_flight_dma(), 0);
+    }
+
+    fn run_saxpy(backend: &MetalGpuBackend, kernel: &SafeKernelRef) {
+        let gpu = gpu(backend);
+        let (x, y) = samples();
+        let x_buf = gpu.alloc_buf_from_slice(backend, &x).expect("upload x");
+        let y_buf = gpu.alloc_buf_from_slice(backend, &y).expect("upload y");
+        let mut out_buf = gpu.alloc_buf(backend, LEN).expect("allocate output");
+        let mut actual = [f32::NAN; LEN];
+        out_buf.download(&gpu, backend, &mut actual).expect("read zeroed output");
+        assert_eq!(actual, [0.0; LEN]);
+        assert_eq!(backend.vram_bytes(), 3 * BUFFER_BYTES);
+
+        let out_id = out_buf.id();
+        let sub = encode(kernel, &x_buf, &y_buf, &mut out_buf)
+            .submit(&gpu, backend, GRID, FUEL)
+            .expect("submit Metal SAXPY");
+        assert_eq!(backend.in_flight_dma(), 1);
+        assert!(backend.free_vram(out_id, BUFFER_BYTES).is_err());
+        assert!(backend.read_vram(out_id, &mut [0; BUFFER_BYTES as usize]).is_err());
+        assert!(backend.write_vram(x_buf.id(), &[0; BUFFER_BYTES as usize]).is_err());
+        let outcome = sub.wait(&gpu, backend).expect("wait for Metal SAXPY");
+        assert_eq!(outcome.status, GpuDispatchStatus::Completed, "{:?}", backend.last_error());
+        assert_eq!(outcome.gpu_fuel_used, FUEL);
+        assert_eq!(backend.total_gpu_fuel_used(), FUEL);
+        assert_eq!(backend.total_dispatches(), 1);
+        let timing = backend.last_timing().expect("completed Metal timing");
+        assert!(timing.host_elapsed_ns > 0);
+        assert!(timing.gpu_elapsed_ns > 0);
+        assert_eq!(backend.total_vram_bytes_ms(), outcome.vram_bytes_ms);
+        assert_eq!(backend.in_flight_dma(), 0);
+
+        out_buf.download(&gpu, backend, &mut actual).expect("download SAXPY output");
+        assert_saxpy(&x, &y, &actual);
+        out_buf.free(&gpu, backend).expect("free output");
+        y_buf.free(&gpu, backend).expect("free y");
+        x_buf.free(&gpu, backend).expect("free x");
+        assert_eq!(gpu.used_bytes(), 0);
+        assert_idle(backend);
+    }
+
+    #[test]
+    fn bstd_gpu_metal_saxpy_e2e_live() {
+        let backend = SiliconHost::open_metal(config(3 * BUFFER_BYTES, None))
+            .expect("open Metal GPU");
+        let spec = saxpy_spec();
+        let kernel = spec.kernel_ref;
+        assert!(backend.register_msl_kernel(&spec).expect("register SAXPY").is_none());
+        run_saxpy(&backend, &kernel);
+    }
+
+    struct ArchiveDir {
+        path: Option<ErrorMsg>,
+        archive: Option<ErrorMsg>,
+    }
+
+    impl ArchiveDir {
+        fn create() -> Self {
+            Self {
+                path: Some(objc::test_archive_dir().expect("create private binary archive directory")),
+                archive: None,
+            }
+        }
+
+        fn remove(&mut self) -> Result<(), ErrorMsg> {
+            if let Some(path) = &self.path {
+                objc::remove_test_archive(path.as_str(), self.archive.as_deref())?;
+                self.path = None;
+            }
+            Ok(())
+        }
+    }
+
+    impl Drop for ArchiveDir {
+        fn drop(&mut self) {
+            let _ = self.remove();
+        }
+    }
+
+    #[test]
+    fn bstd_gpu_metal_binary_archive_cold_warm_e2e_live() {
+        let mut dir = ArchiveDir::create();
+        let path = dir.path.as_deref().expect("created archive directory");
+        let cache = MetalPipelineCache::new(path, MetalLanguageVersion::V2_4)
+            .expect("configure binary archive cache");
+        let open = || MetalGpuBackend::open(config(3 * BUFFER_BYTES, Some(cache)))
+            .expect("open Metal GPU");
+        let spec = saxpy_spec();
+        let kernel = spec.kernel_ref;
+        let archive_bytes = {
+            let backend = open();
+            let device = backend.device().info();
+            let path = cache.archive_path(spec.msl_source, spec.entry_name, device.name.as_str())
+                .expect("derive binary archive path");
+            assert!(path.ends_with(".metallib"));
+            dir.archive = Some(path);
+            let stats = backend.register_msl_kernel(&spec).expect("cold pipeline").expect("cache stats");
+            assert!(!stats.cache_hit);
+            assert!(stats.archive_bytes > 0);
+            assert_eq!(backend.archive_misses(), 1);
+            assert_eq!(backend.archive_hits(), 0);
+            run_saxpy(&backend, &kernel);
+            stats.archive_bytes
+        };
+        let archive = dir.archive.as_deref().expect("recorded archive path");
+        assert_eq!(objc::posix_file_size(archive).expect("archive size"), archive_bytes);
+
+        let backend = open();
+        let stats = backend.register_msl_kernel(&spec).expect("strict warm pipeline").expect("cache stats");
+        assert!(stats.cache_hit);
+        assert_eq!(stats.archive_bytes, archive_bytes);
+        assert_eq!(backend.archive_hits(), 1);
+        assert_eq!(backend.archive_misses(), 0);
+        run_saxpy(&backend, &kernel);
+        dir.remove().expect("remove the archive and its now-empty directory");
+    }
+
+    #[test]
+    fn bstd_gpu_metal_validation_and_fuel_refusals_live() {
+        let quota = 3 * BUFFER_BYTES;
+        let mut backend = MetalGpuBackend::open(config(quota, None)).expect("open Metal GPU");
+        let gpu = gpu(&backend);
+        let (x, y) = samples();
+        let x_buf = gpu.alloc_buf_from_slice(&backend, &x).expect("upload x");
+        let y_buf = gpu.alloc_buf_from_slice(&backend, &y).expect("upload y");
+        let mut out_buf = gpu.alloc_buf(&backend, LEN).expect("allocate output");
+        let spec = saxpy_spec();
+        let need = encode(&spec.kernel_ref, &x_buf, &y_buf, &mut out_buf)
+            .into_need(&gpu, GRID, FUEL)
+            .expect("encode validated dispatch");
+
+        assert_eq!(
+            backend.submit_need(need),
+            Err(GpuError::UnverifiedKernel { kernel_id: KERNEL_ID })
+        );
+        assert!(backend.register_msl_kernel(&spec).expect("register SAXPY").is_none());
+        assert_eq!(
+            backend.submit_need(GpuDispatchNeed { safety_cert_digest: [0xFF; 32], ..need }),
+            Err(GpuError::UnverifiedKernel { kernel_id: KERNEL_ID })
+        );
+        assert_eq!(
+            backend.submit_need(GpuDispatchNeed { uniform_schema_hash: SCHEMA + 1, ..need }),
+            Err(GpuError::UniformSchemaMismatch { expected: SCHEMA, actual: SCHEMA + 1 })
+        );
+        assert_eq!(
+            backend.submit_need(GpuDispatchNeed { workgroup_size: [32, 1, 1], ..need }),
+            Err(GpuError::InvalidWorkgroupSize {
+                kernel_id: KERNEL_ID,
+                workgroup_size: [32, 1, 1],
+            })
+        );
+        assert_eq!(
+            backend.submit_need(GpuDispatchNeed { gpu_fuel_budget: FUEL + 1, ..need }),
+            Err(GpuError::InvalidFuelBudget { requested: FUEL + 1, max: FUEL })
+        );
+        assert_eq!(
+            backend.alloc_vram(4, BUFFER_BYTES),
+            Err(GpuError::BufferQuotaExceeded { limit: quota, used: quota, asked: 4 })
+        );
+        assert_eq!(backend.in_flight_dma(), 0);
+
+        let sub = backend
+            .submit_need(GpuDispatchNeed { gpu_fuel_budget: FUEL - 1, ..need })
+            .expect("enqueue fuel refusal");
+        let outcome = backend.complete_submission(sub).expect("complete fuel refusal");
+        assert_eq!(outcome.status, GpuDispatchStatus::FuelExhausted);
+        assert!(backend.last_timing().is_none());
+        let mut actual = [f32::NAN; LEN];
+        out_buf.download(&gpu, &backend, &mut actual).expect("read untouched output");
+        assert_eq!(actual, [0.0; LEN]);
+
+        let answer = backend.perform(need, |answer| answer).expect("handle SAXPY need");
+        let Perform::Answered(outcome) = answer else {
+            panic!("Metal handler stopped unexpectedly");
+        };
+        assert_eq!(outcome.status, GpuDispatchStatus::Completed, "{:?}", backend.last_error());
+        out_buf.download(&gpu, &backend, &mut actual).expect("download SAXPY");
+        assert_saxpy(&x, &y, &actual);
+
+        let stale = x_buf.id();
+        x_buf.free(&gpu, &backend).expect("free x");
+        assert_eq!(backend.read_vram(stale, &mut [0; 4]), Err(GpuError::UnknownBuffer { buf_id: stale }));
+        assert_eq!(backend.submit_need(need), Err(GpuError::UnknownBuffer { buf_id: stale }));
+        out_buf.free(&gpu, &backend).expect("free output");
+        y_buf.free(&gpu, &backend).expect("free y");
+        assert_idle(&backend);
+    }
+
+    #[test]
+    fn bstd_gpu_metal_rt_accel_struct_live() {
+        let backend = MetalGpuBackend::open(config(16 << 20, None)).expect("open Metal GPU");
+        let gpu = gpu(&backend);
+        let geometry = gpu
+            .alloc_buf_from_slice(&backend, &[0.0f32, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0])
+            .expect("upload triangle geometry");
+        if backend.device().supports_raytracing() {
+            let rt = gpu.ray_tracing().expect("grant hardware ray tracing");
+            let accel = AccelStruct::build(rt, &gpu, &backend, &geometry, 1).expect("build Metal BLAS");
+            assert_eq!(accel.primitive_count(), 1);
+            assert!(accel.byte_len() > 0);
+            assert_eq!(backend.live_accel_structs(), 1);
+            assert_eq!(backend.vram_bytes(), geometry.byte_len() + accel.byte_len());
+            accel.free(rt, &backend).expect("free Metal BLAS");
+        } else {
+            assert_eq!(backend.build_accel_struct(geometry.id(), 1, 16 << 20), Err(GpuError::RayTracingUnsupported));
+        }
+        geometry.free(&gpu, &backend).expect("free geometry");
+        assert_idle(&backend);
+    }
+}
+
+mod accelerator {
+    use super::SiliconError;
+    use crate::{
+        AcceleratorStatus, AcceleratorTarget, AneGraphBackend, AneGraphSpec, AneTensorDesc,
+        SiliconHost,
+    };
+
+    // Same MIL 1.3 build metadata and matmul form as silicon_bench's ANE benchmark.
+    const ANE_MATMUL: &str = r#"
+program(1.3)
+[buildInfo = dict<string, string>({{"coremlc-component-MIL", "3510.10.1"}, {"coremlc-version", "3505.4.1"}, {"coremltools-component-milinternal", ""}, {"coremltools-version", "9.0"}})]
+{
+    func main<ios18>(tensor<fp16, [1, 1, 32, 32]> in0, tensor<fp16, [1, 1, 32, 32]> in1) {
+        bool v0_tx = const()[name=string("v0_tx"), val=bool(false)];
+        bool v0_ty = const()[name=string("v0_ty"), val=bool(false)];
+        tensor<fp16, [1, 1, 32, 32]> v0 = matmul(transpose_x=v0_tx, transpose_y=v0_ty, x=in0, y=in1)[name=string("v0")];
+    } -> (v0);
+}
+"#;
+
+    #[test]
+    fn unified_accelerator_discovery_and_ane_live() {
+        use AcceleratorStatus::{Available, CpuInline, DriverNotPresent, Unavailable};
+        use AcceleratorTarget::{AppleAne, CpuSme2, Cuda, ExternalNpu, MetalGpu, Vulkan};
+
+        let host = SiliconHost::discover();
+        assert_eq!(host.status_for(MetalGpu), if host.metal.is_some() { Available } else { Unavailable });
+        for (target, status) in [
+            (CpuSme2, CpuInline), (Cuda, DriverNotPresent), (Vulkan, DriverNotPresent),
+            (ExternalNpu, DriverNotPresent),
+        ] {
+            assert_eq!(host.status_for(target), status);
+            let err = SiliconHost::refuse_unsupported_target(target);
+            assert!(matches!(err, SiliconError::UnsupportedPlatform(_)));
+            assert!(err.message().contains(target.as_str()));
+        }
+
+        if host.ane.is_none() {
+            assert_eq!(host.status_for(AppleAne), Unavailable);
+            assert!(matches!(
+                SiliconHost::open_ane(),
+                Err(SiliconError::AneUnavailable(_) | SiliconError::UnsupportedPlatform(_))
+            ));
+            return;
+        }
+        assert_eq!(host.status_for(AppleAne), Available);
+        let backend = AneGraphBackend::open().expect("open the discovered ANE");
+        let desc = AneTensorDesc::new_nchw(1, 1, 32, 32);
+        let graph = backend.compile_graph(&AneGraphSpec {
+            mil_source: ANE_MATMUL.trim_start(),
+            weights_blob: None,
+            inputs: &[desc, desc],
+            outputs: &[desc],
+        }).expect("compile and load the FP16 ANE graph");
+        const WIDTH: usize = 32;
+        const ELEMS: usize = WIDTH * WIDTH;
+        let lhs: [f32; ELEMS] = core::array::from_fn(|i| (i % 13) as f32 - 6.0);
+        let rhs: [f32; ELEMS] = core::array::from_fn(|i| (i % 7) as f32 - 3.0);
+        let mut a = backend.alloc_tensor_f16(desc).expect("allocate ANE lhs");
+        let mut b = backend.alloc_tensor_f16(desc).expect("allocate ANE rhs");
+        let mut out = backend.alloc_tensor_f16(desc).expect("allocate ANE output");
+        let mut wrong = backend.alloc_tensor_f16(AneTensorDesc::new_nchw(1, 1, 16, 64))
+            .expect("allocate mismatched shape with the same element count");
+        assert!(matches!(a.write_f32(&[0.0; ELEMS + 1]), Err(SiliconError::InvalidArgument(_))));
+        assert!(matches!(out.read_f32(&mut [0.0; ELEMS - 1]), Err(SiliconError::InvalidArgument(_))));
+        a.write_f32(&lhs).expect("upload ANE lhs");
+        b.write_f32(&rhs).expect("upload ANE rhs");
+        assert!(matches!(
+            backend.evaluate(&graph, &[&a, &b], &[&mut wrong]),
+            Err(SiliconError::InvalidArgument(_))
+        ));
+        assert!(matches!(
+            backend.evaluate(&graph, &[&wrong, &b], &[&mut out]),
+            Err(SiliconError::InvalidArgument(_))
+        ));
+        assert!(matches!(
+            backend.evaluate(&graph, &[&a], &[&mut out]),
+            Err(SiliconError::InvalidArgument(_))
+        ));
+        backend.evaluate(&graph, &[&a, &b], &[&mut out]).expect("evaluate ANE matmul");
+        let mut actual = [f32::NAN; ELEMS];
+        out.read_f32(&mut actual).expect("download ANE output");
+        for row in 0..WIDTH {
+            for col in 0..WIDTH {
+                let expected: f32 = (0..WIDTH)
+                    .map(|k| lhs[row * WIDTH + k] * rhs[k * WIDTH + col])
+                    .sum();
+                assert_eq!(actual[row * WIDTH + col], expected, "ANE matmul at ({row}, {col})");
+            }
+        }
     }
 }

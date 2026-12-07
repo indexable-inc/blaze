@@ -1,7 +1,7 @@
 //! Thin macOS Apple Silicon live hardware driver for Metal GPU compute, Apple Neural Engine
 //! (ANE) MIL execution over `IOSurface`, and live microbenchmark hardware calibration.
 //!
-//! - Strictly `#![no_std]` and `#![deny(blaze::std_use)]` with zero external crate dependencies.
+//! - Strictly `#![no_std]` and `#![deny(blaze::std_use)]`.
 //! - Zero silent CPU fallbacks (Rule 3): every unavailable device, MSL compile error, pipeline
 //!   error, IOSurface error, ANE error, or non-macOS host returns a typed [`SiliconError`].
 //! - All `unsafe` FFI is isolated inside `objc`, `metal`, and `ane`, with one unsafe operation
@@ -14,11 +14,7 @@
     unsafe,
     reason = "thin macOS Apple Silicon Metal/ANE/IOSurface FFI driver; every unsafe block states the ObjC/ABI/pointer contract it relies on"
 )]
-#![allow(
-    unsafe_code,
-    reason = "thin macOS Apple Silicon Metal/ANE/IOSurface FFI driver; unsafe is confined to FFI wrappers"
-)]
-#![allow(
+#![expect(
     clippy::result_large_err,
     reason = "no_std zero-allocation ErrorMsg carries full NSError/MSL/ANE diagnostic text inline"
 )]
@@ -26,10 +22,14 @@
 
 pub mod abi;
 pub mod abi_driver;
+#[forbid(unsafe_code)]
+pub mod accelerator;
 pub mod ane;
 pub mod error;
 pub mod fp16;
 pub mod graph;
+#[forbid(unsafe_code)]
+pub mod gpu_backend;
 pub mod metal;
 #[cfg(target_os = "macos")]
 mod objc;
@@ -53,6 +53,10 @@ pub use abi_driver::{
     UnifiedExecConfig, UnifiedExecStats, UnifiedPipeline, UnifiedPipelineMeta, UnifiedPlanSummary,
     barrier_metal_scope, resolve_root_offset, validate_unified_plan,
 };
+pub use accelerator::{
+    AcceleratorStatus, AcceleratorTarget, AneCompiledGraph, AneGraphBackend, AneGraphSpec,
+    AneTensorBuf, AneTensorDesc, MAX_ANE_TENSORS, SiliconHost, SiliconHostInfo,
+};
 pub use ane::{
     ANE_WEIGHT_BLOB_HEADER_BYTES, AneDeviceInfo, AneEvalTiming, AneProgram, IoSurfaceBuf,
     build_fp16_weight_blob_header,
@@ -63,10 +67,15 @@ pub use graph::{
     PassGraph, PingPongTex2d, R32F, ReadbackRing, Rg16F, Rgba8Unorm, Rgba16F, Rgba32F,
     TexFormatMarker, TlasRebuild, TypedTex2d,
 };
+pub use gpu_backend::{
+    MAX_METAL_ACCELS, MAX_METAL_BUFFERS, MAX_METAL_KERNELS, MAX_METAL_SUBMISSIONS,
+    MetalBackendConfig, MetalGpuBackend, MetalKernelSpec,
+};
 pub use metal::{
     MetalBuf, MetalBuffer, MetalDevice, MetalDeviceInfo, MetalDispatchTiming, MetalKernel,
-    MetalLanguageVersion, MetalPipelineCache, MetalPipelineCacheStats, MetalTexFormat,
-    MetalTexture2d, PIPELINE_CACHE_DIR_CAP,
+    MetalLanguageVersion, MetalPipelineCache, MetalPipelineCacheStats,
+    MetalSlotBinding, MetalTexFormat, MetalTexture2d, MetalUniformBinding,
+    MTL_PIPELINE_OPTION_FAIL_ON_BINARY_ARCHIVE_MISS, PIPELINE_CACHE_DIR_CAP,
 };
 #[cfg(target_os = "macos")]
 pub use objc::{AutoreleasePool, monotonic_ns};

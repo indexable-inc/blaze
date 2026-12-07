@@ -1912,7 +1912,9 @@ dependencies = [
 name = "blaze-silicon"
 version = "0.0.0"
 dependencies = [
+ "blaze-core",
  "blaze-hw-probe",
+ "blaze-std",
 ]
 
 [[package]]
