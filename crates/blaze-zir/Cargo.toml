@@ -15,6 +15,7 @@ doctest = false
 [dependencies]
 parser.workspace = true
 blaze-blake3.workspace = true
+blaze-file-items.workspace = true
 blaze-format.workspace = true
 blaze-own = { workspace = true, features = ["std"] }
 
