@@ -11,6 +11,12 @@ on:
   pull_request:
   merge_group:
   workflow_dispatch:
+    inputs:
+      blaze_version:
+        type: string
+        required: false
+        default: ''
+        description: 'Optional exact Blaze release version override for bisects (empty tracks R2 channels/canary floored at .github/blaze-cli-version)'
 
 concurrency:
   group: blaze-${{ github.event_name == 'push' && github.ref || format('{0}-{1}', github.event_name, github.event_name == 'pull_request' && github.ref || github.sha) }}
@@ -77,6 +83,7 @@ jobs:
         if: steps.scope.outputs.mode != 'none'
         uses: ./.github/actions/blaze
         with:
+          version: ${{ github.event_name == 'workflow_dispatch' && inputs.blaze_version || '' }}
           cache-store: ${{ runner.environment != 'self-hosted' && 'true' || 'false' }}
           save-store: ${{ runner.environment != 'self-hosted' && 'true' || 'false' }}
           affected-packages: ${{ steps.scope.outputs.mode == 'scoped' && steps.scope.outputs.packages || '' }}
@@ -84,6 +91,7 @@ jobs:
         uses: ./.github/actions/script
         with:
           job: scripts
+          version: ${{ steps.blaze-setup.outputs.blaze-version || (github.event_name == 'workflow_dispatch' && inputs.blaze_version || '') }}
           # When workspace crates are affected, blaze.yaml already restores and saves ~/.blaze/* once;
           # avoid duplicating hosted/fork ~/.blaze/* store restore/save inside script/action.yml.
           cache-store: ${{ steps.scope.outputs.mode == 'none' && 'true' || 'false' }}
