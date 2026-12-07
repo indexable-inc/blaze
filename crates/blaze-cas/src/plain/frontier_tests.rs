@@ -22,7 +22,7 @@ fn config(process: u64, boot: u64, alloc: Kept) -> PlainConfig<Kept> {
         boot,
         nonce: 500 + process,
         durable: false,
-        machine: Vec::new_in(alloc),
+        machine: PlainConfig::empty_machine(alloc),
         reads: writes.clone(),
         writes,
         liveness: Liveness::Everything,

@@ -206,7 +206,7 @@ pub(crate) fn config(dir: FileName, settings: &Settings, facts: Facts, alloc: St
         nonce: facts.nonce,
         durable: settings.durable,
         // The caller adds the checkout's and the home's spellings ([`PlainPlace::machine`]).
-        machine: Vec::new_in(alloc),
+        machine: PlainConfig::empty_machine(alloc),
         writes: settings.writes(alloc),
         reads: settings.reads(alloc),
         // Reachability GC (`Liveness::Reached`, runtime.md C5): keeps what unexpired roots reach

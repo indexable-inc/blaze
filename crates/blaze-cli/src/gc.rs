@@ -1,7 +1,7 @@
 //! `blaze gc [--max-gb <N> | --max-bytes <N>] [--dry-run] [--all-formats] [--background]`:
 //! bounded disk-space maintenance for the global plain store under `<HOME>/.blaze/store`.
 //!
-//! - Compacts/sweeps segments and runs root-level LRU eviction (down to the 75% low watermark
+//! - Compacts/sweeps segments and runs S3-FIFO root eviction (down to the 75% low watermark
 //!   whenever committed and live bytes exceed the 85% high watermark of the budget, default
 //!   12 GiB; configurable via `BLAZE_STORE_MAX_BYTES`, `BLAZE_STORE_MAX_GB`, or `--max-gb`).
 //! - Removes stale old-format store directories (`f5s2`, legacy format-4 files directly in
@@ -128,6 +128,7 @@ pub(crate) struct GcSummary {
     pub(crate) bytes_after: u64,
     pub(crate) cap_bytes: u64,
     pub(crate) slices: u32,
+    pub(crate) merge_passes: u32,
     pub(crate) evicted_roots: u32,
     pub(crate) files_unlinked: u32,
     pub(crate) other_forms_removed: u32,
@@ -507,6 +508,7 @@ pub(crate) fn run_with(
         summary.bytes_after = lent.total_bytes();
         drop(lent);
         summary.evicted_roots = totals.evicted_roots;
+        summary.merge_passes = totals.merge_passes;
         summary.files_unlinked = totals.removed;
     }
 
@@ -551,12 +553,13 @@ pub(crate) fn run_with(
         out.line(
             cx,
             format_args!(
-                "blaze gc: store ~/.blaze/{STORE_DIR}: {} -> {} ({} freed; budget {}); {} slices, {} roots evicted, {} files unlinked",
+                "blaze gc: store ~/.blaze/{STORE_DIR}: {} -> {} ({} freed; budget {}); {} slices, {} merge passes, {} roots evicted, {} files unlinked",
                 blaze_report::ui::fmt_bytes(summary.bytes_before),
                 blaze_report::ui::fmt_bytes(summary.bytes_after),
                 blaze_report::ui::fmt_bytes(active_freed),
                 budget_label.as_str(),
                 summary.slices,
+                summary.merge_passes,
                 summary.evicted_roots,
                 summary.files_unlinked,
             ),
@@ -618,7 +621,7 @@ fn run_dry(
         let plan = lent.plan_gc().map_err(|error| CliError::Store(StoreFailure::Place(PlaceError::Lent(error))))?;
         summary.bytes_before = plan.total_bytes;
         summary.bytes_after = plan.total_bytes.saturating_sub(plan.reclaimable_bytes);
-        summary.evicted_roots = plan.lru_evict_roots;
+        summary.evicted_roots = plan.evict_roots;
         summary.files_unlinked = plan.retired_ready;
         out.line(
             cx,
@@ -635,8 +638,8 @@ fn run_dry(
         out.line(
             cx,
             format_args!(
-                "blaze gc (dry-run): {} segments, {} roots ({} expired, {} to LRU-evict), {} retired files ready to unlink",
-                plan.segments, plan.total_roots, plan.expired_roots, plan.lru_evict_roots, plan.retired_ready,
+                "blaze gc (dry-run): {} segments, {} roots ({} expired, {} to evict), {} retired files ready to unlink",
+                plan.segments, plan.total_roots, plan.expired_roots, plan.evict_roots, plan.retired_ready,
             ),
         )?;
     } else {

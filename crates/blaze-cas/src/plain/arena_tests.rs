@@ -222,7 +222,7 @@ fn cfg(process: u64, boot: u64, root: &Frame, durable: bool) -> PlainConfig<&Fra
         boot,
         nonce: 1700 + process,
         durable,
-        machine: Vec::new_in(root),
+        machine: PlainConfig::empty_machine(root),
         writes,
         reads,
         liveness: Liveness::Everything,

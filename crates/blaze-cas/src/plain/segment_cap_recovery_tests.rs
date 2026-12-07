@@ -31,18 +31,22 @@ use blaze_core::{
 };
 use blaze_ids::ContentId;
 use blaze_keyed::{
-    kind::{Namespace, Tag, TagReach, reach_of},
+    kind::{Namespace, ReservedTag, Tag, TagReach, reach_of},
     store::{HEADER, RowRefused, StoreError},
 };
 use blaze_mem::Frame;
-use blaze_sim::{Broken, Config as SimConfig, Tape};
+use blaze_own::Share;
+use blaze_sim::{
+    Broken, Config as SimConfig, PointId, SimLimits, StorageFault,
+    StorageFaultPoint, StorageFaultState, StorageFaultSwarm, StorageFaultTarget, Tape, TearGranularity,
+};
 
 use super::{
     core::{
         Batch, INDEX_CHUNK, Liveness, LockStep, MERGE_BUFFER, Plain, PlainConfig, Plant,
         ROOT_LIFE_NS, TAGS, TierPlant, Tiers,
     },
-    test_root,
+    Temperature, test_root,
 };
 use crate::Key;
 
@@ -104,7 +108,7 @@ fn cfg<'f>(d: &str, n: u64, boot: u64, durable: bool, root: &'f Frame) -> PlainC
         boot,
         nonce: 77_000 + n,
         durable,
-        machine: Vec::new_in(root),
+        machine: PlainConfig::empty_machine(root),
         writes,
         reads,
         liveness: Liveness::Reached,
@@ -158,7 +162,10 @@ enum RecoveryBroken {
     HealthyRootLost { step: &'static str, root: String },
     RecordMismatch { step: &'static str, id: u32 },
     ExpectedIndexGone { step: &'static str },
+    MissingLeafPublished,
+    DeadStreamRetained { temperature: Temperature, segments: u32, bytes_out: u64 },
     Stuck(&'static str),
+    BadHistory(&'static str),
 }
 
 impl fmt::Display for RecoveryBroken {
@@ -177,7 +184,14 @@ impl fmt::Display for RecoveryBroken {
             RecoveryBroken::ExpectedIndexGone { step } => {
                 write!(f, "{step}: brand-new broken root commit was not refused with IndexGone")
             }
+            RecoveryBroken::MissingLeafPublished => {
+                write!(f, "recheck published an answer with a missing leaf")
+            }
+            RecoveryBroken::DeadStreamRetained { temperature, segments, bytes_out } => {
+                write!(f, "GC did not drop the dead {temperature:?} segment as a whole ({segments} replaced, {bytes_out} bytes copied)")
+            }
             RecoveryBroken::Stuck(what) => write!(f, "stuck: {what}"),
+            RecoveryBroken::BadHistory(what) => write!(f, "{what}"),
         }
     }
 }
@@ -190,6 +204,476 @@ blaze_sim::plants! {
             ..
         } | RecoveryBroken::DanglingRootStillPresent { .. },
     }
+}
+
+blaze_sim::plants! {
+    enum GcRecoveryPlant breaks RecoveryBroken {
+        None,
+        KeepLostRoot => RecoveryBroken::DanglingRootStillPresent { .. },
+        SkipRetainedChild => RecoveryBroken::RecordMismatch { id: 4, .. },
+    }
+}
+
+blaze_sim::plants! {
+    enum MissingLeafRecheckPlant breaks RecoveryBroken {
+        None,
+        AcceptMissingLeaf => RecoveryBroken::MissingLeafPublished,
+    }
+}
+
+blaze_sim::points! {
+    enum GcRecoveryPoint {
+        Rollover,
+        ConcurrentCommit,
+        PartialCopy,
+        RootEviction,
+        WholeHotDrop,
+        WholeColdDrop,
+    }
+}
+
+const GC_RECOVERY_REACH: &[PointId] = &[
+    GcRecoveryPoint::Rollover.id(),
+    GcRecoveryPoint::ConcurrentCommit.id(),
+    GcRecoveryPoint::PartialCopy.id(),
+    GcRecoveryPoint::RootEviction.id(),
+    GcRecoveryPoint::WholeHotDrop.id(),
+    GcRecoveryPoint::WholeColdDrop.id(),
+    StorageFaultPoint::MissingArtifact.id(),
+    StorageFaultPoint::TornTail.id(),
+    StorageFaultPoint::ReorderedSync.id(),
+    StorageFaultPoint::CrashMidGc.id(),
+    StorageFaultPoint::StaleManifestRoot.id(),
+];
+
+type RecoveryResult<T> = Result<T, Broken<RecoveryBroken>>;
+
+fn recovery_error(doing: &'static str, why: StoreError) -> Broken<RecoveryBroken> {
+    Broken::Oracle(RecoveryBroken::Store { doing, why })
+}
+
+fn bad_history(what: &'static str) -> Broken<RecoveryBroken> {
+    Broken::Oracle(RecoveryBroken::BadHistory(what))
+}
+
+fn recover_gc<'f>(
+    sim: &mut Sim, d: &str, proc: u64, boot: u64, plant: Plant, cap: u64, frame: &'f Frame,
+) -> RecoveryResult<Plain<&'f Frame>> {
+    let tiers = Tiers::capped(128, cap, TierPlant::None);
+    let mut store = Plain::tiered(cfg(d, proc, boot, true, frame), frame, plant, tiers, MERGE_BUFFER, INDEX_CHUNK);
+    let mut fx = Vec::new_in(Global);
+    store.open_whole(&mut fx);
+    settle(sim, &mut store, &mut fx, "GC recover open", recovery_error, bad_history)?;
+    store.handed();
+    Ok(store)
+}
+
+fn run_gc_until(
+    sim: &mut Sim,
+    store: &mut Plain<&Frame>,
+    fx: &mut Vec<Effect>,
+    at: impl Fn(&Effect) -> bool,
+) -> RecoveryResult<()> {
+    let mut done = Vec::new_in(Global);
+    for _ in 0..1024 {
+        if fx.iter().any(&at) {
+            return Ok(());
+        }
+        sim.submit(fx);
+        if let Some(why) = store.broken() {
+            return Err(recovery_error("GC recover step", why.clone()));
+        }
+        if sim.in_flight() == 0 {
+            break;
+        }
+        sim.poll(&mut done, Deadline::after(sim.now(), Duration::from_secs(1)));
+        for completion in done.drain(..) {
+            store.complete(completion, sim.wall_ns(), fx);
+        }
+    }
+    Err(bad_history("storage effect boundary was never reached"))
+}
+
+fn recovery_fault(
+    swarm: StorageFaultSwarm, tape: &Tape, state: StorageFaultState, required: StorageFault,
+) -> StorageFault {
+    swarm.with(required.kind()).draw_fault(tape, state)
+        .filter(|fault| fault.kind() == required.kind())
+        .unwrap_or(required)
+}
+
+enum GcFaultTarget<'a, 'f> {
+    Segment { sim: &'a mut Sim, file: &'a FileName },
+    PausedCommit { sim: &'a mut Sim, later: &'a mut Plain<&'f Frame> },
+    GcFlip { sim: &'a mut Sim, effects: &'a mut Vec<Effect> },
+    Head { sim: &'a mut Sim, file: &'a FileName, prior: &'a [u8] },
+}
+
+impl StorageFaultTarget for GcFaultTarget<'_, '_> {
+    type Error = Broken<RecoveryBroken>;
+
+    fn inject_storage_fault(&mut self, fault: StorageFault) -> RecoveryResult<()> {
+        match (self, fault) {
+            (Self::Segment { sim, file }, StorageFault::MissingArtifact { artifact_slot: 0 }) => {
+                sim.delete(file);
+            }
+            (Self::Segment { sim, file }, StorageFault::TornTail { artifact_slot: 0, keep_bytes, .. }) => {
+                let bytes = sim.contents(file);
+                if keep_bytes >= bytes.len() {
+                    return Err(bad_history("fault did not tear the segment"));
+                }
+                sim.change(file, &bytes[..keep_bytes]);
+            }
+            (Self::PausedCommit { sim, later }, StorageFault::ReorderedSync { promote_slot: 1, defer_slot: 0 }) => {
+                commit_rec(sim, later, "warm commit overtakes hot barrier")?;
+            }
+            (Self::GcFlip { sim, effects }, StorageFault::CrashMidGc { phase }) => {
+                if phase == 1 {
+                    sim.submit(effects);
+                }
+                sim.crash();
+                effects.clear();
+            }
+            (Self::Head { sim, file, prior }, StorageFault::StaleManifestRoot { lag_generations: 1 }) => {
+                sim.change(file, prior);
+            }
+            _ => return Err(bad_history("fault has no such target in the GC history")),
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone)]
+struct GcRecoveryRecord {
+    key: Key,
+    tag: Tag,
+    bytes: std::vec::Vec<u8>,
+    leaf_id: Option<u32>,
+}
+
+/// Expectations come only from the fixture's intended edges and payloads, never from a
+/// store read or its reach planner. Keep the serialization independent of `sorted_keys`.
+#[derive(Clone, Default)]
+struct GcRecoveryOracle {
+    roots: std::vec::Vec<(&'static str, Key)>,
+    records: std::vec::Vec<GcRecoveryRecord>,
+}
+
+impl GcRecoveryOracle {
+    fn leaf(&mut self, id: u32, key: Key, len: usize) {
+        self.records.push(GcRecoveryRecord {
+            key, tag: TAG, bytes: payload_of(id, len), leaf_id: Some(id),
+        });
+    }
+
+    fn edges(&mut self, tag: ReservedTag, keys: &[Key]) -> Key {
+        let mut edges: std::vec::Vec<[u8; 32]> = keys.iter().map(|key| key.0.0).collect();
+        edges.sort_unstable();
+        edges.dedup();
+        let mut bytes = std::vec::Vec::with_capacity(edges.len() * 32);
+        for edge in edges {
+            bytes.extend_from_slice(&edge);
+        }
+        let domain = match tag {
+            ReservedTag::Root => "blaze plain store root 1",
+            ReservedTag::Index => "blaze plain store index 1",
+            ReservedTag::IndexedRoot => "blaze plain store indexed root 1",
+            _ => unreachable!("GC oracle models only roots and indexes"),
+        };
+        let key = Key(ContentId::of(domain, &bytes));
+        self.records.push(GcRecoveryRecord { key, tag: tag.tag(), bytes, leaf_id: None });
+        key
+    }
+
+    fn root(&mut self, name: &'static str, tag: ReservedTag, keys: &[Key]) {
+        let key = self.edges(tag, keys);
+        self.roots.push((name, key));
+    }
+
+    fn check(&self, store: &Plain<&Frame>, step: &'static str) -> RecoveryResult<()> {
+        // Inspect the manifest itself so even an expired damaged/evicted root is rejected.
+        let roots = store.roots();
+        for (name, key) in &roots {
+            let Some((_, expected)) = self.roots.iter().find(|(want, _)| *want == name.as_str()) else {
+                return Err(Broken::Oracle(RecoveryBroken::DanglingRootStillPresent {
+                    step, root: name.clone(),
+                }));
+            };
+            if key != expected {
+                return Err(bad_history("GC recovery root names the wrong record"));
+            }
+        }
+        for (name, key) in &self.roots {
+            if store.root_named(name) != Some(*key) {
+                return Err(Broken::Oracle(RecoveryBroken::HealthyRootLost {
+                    step, root: (*name).to_owned(),
+                }));
+            }
+        }
+        if roots.len() != self.roots.len() {
+            return Err(bad_history("GC recovery manifest has duplicate roots"));
+        }
+        // Check leaves first so the planted edge loss reports the exact missing child.
+        // Extra unrooted records may remain on disk.
+        let records = self.records.iter().filter(|record| record.leaf_id.is_some())
+            .chain(self.records.iter().filter(|record| record.leaf_id.is_none()));
+        for record in records {
+            if !store.get(&record.key).is_some_and(|got| {
+                got.tag == record.tag && got.bytes == record.bytes.as_slice()
+            }) {
+                return Err(match record.leaf_id {
+                    Some(id) => Broken::Oracle(RecoveryBroken::RecordMismatch { step, id }),
+                    None => bad_history("GC recovery root or index missing, mistagged, or corrupt"),
+                });
+            }
+        }
+        Ok(())
+    }
+}
+
+fn run_gc_recovery(tape: &Tape, control: GcRecoveryPlant) -> RecoveryResult<()> {
+    let frame = test_root();
+    let mut sim = Sim::new(tape.next_u64("driver seed"), Faults::default());
+    // At least 2 KiB fits a sparse segment with both live and dead records.
+    let cap = SimLimits::draw_between(tape, SimLimits {
+        segment_bytes: 2048,
+        ..SimLimits::HOSTILE_MIN
+    }, SimLimits::HOSTILE_MAX).segment_bytes;
+    let swarm = StorageFaultSwarm::draw(tape);
+    let d = "gc-recovery";
+    let key = |id| key_of("gc recovery payload", id);
+    let put = |store: &mut Plain<&Frame>, id, len| {
+        store.put(key(id), Namespace::LOCAL, TAG, &payload_of(id, len))
+            .map_err(|why| recovery_error("GC recover put", why.into_store(TAG)))?;
+        Ok::<(), Broken<RecoveryBroken>>(())
+    };
+    let keep = |store: &mut Plain<&Frame>, name, keys: &[Key]| {
+        store.root(name, keys)
+            .map_err(|why| recovery_error("GC recover root", why))?;
+        store.release_lease();
+        Ok::<(), Broken<RecoveryBroken>>(())
+    };
+
+    let mut cold = recover_gc(&mut sim, d, 1, 1, Plant::None, cap, &frame)?;
+    cold.set_temperature(Temperature::Cold);
+    let cold_len = (cap / 2) as usize;
+    for id in 0..4 {
+        put(&mut cold, id, cold_len)?;
+    }
+    keep(&mut cold, "cold", &[key(0), key(1), key(2), key(3)])?;
+    let rolled = commit_rec(&mut sim, &mut cold, "cold rollover")?;
+    if rolled.len() < 2 || cold.named_rows().iter().any(|row| row.file_len() > cap) {
+        return Err(bad_history("cold commit did not roll over at the hostile cap"));
+    }
+    tape.reach(GcRecoveryPoint::Rollover);
+    let head = cold.head_file().share();
+    let early_head = sim.contents(&head);
+    let mut cold_oracle = GcRecoveryOracle::default();
+    for id in 0..4 {
+        cold_oracle.leaf(id, key(id), cold_len);
+    }
+    cold_oracle.root("cold", ReservedTag::Root, &[key(0), key(1), key(2), key(3)]);
+    cold_oracle.check(&cold, "after cold rollover")?;
+
+    let mut retained_oracle = cold_oracle.clone();
+    retained_oracle.leaf(4, key(4), 192);
+    retained_oracle.leaf(6, key(6), 192);
+    // Keep an independent sibling in the sparse Hot segment so the planted edge loss
+    // still reaches the same partial-copy and crash boundaries as the baseline.
+    retained_oracle.leaf(11, key(11), 64);
+    retained_oracle.root("hot", ReservedTag::Root, &[key(0), key(11)]);
+    retained_oracle.root("warm-leaf", ReservedTag::Root, &[key(6)]);
+    let retained_index = retained_oracle.edges(ReservedTag::Index, &[key(0), key(4), key(6)]);
+    let overlapping_index = retained_oracle.edges(ReservedTag::Index, &[key(1), key(2), key(6)]);
+    retained_oracle.root("warm", ReservedTag::IndexedRoot, &[retained_index, overlapping_index]);
+    retained_oracle.root("hot-answer", ReservedTag::IndexedRoot, &[retained_index]);
+    let mut fault_oracle = retained_oracle.clone();
+    fault_oracle.leaf(5, key(5), 1200);
+    fault_oracle.root("evict-me", ReservedTag::Root, &[key(4), key(5)]);
+
+    let mut hot = recover_gc(&mut sim, d, 2, 1, Plant::None, cap, &frame)?;
+    let mut warm = recover_gc(&mut sim, d, 3, 1, Plant::None, cap, &frame)?;
+    hot.set_temperature(Temperature::Hot);
+    warm.set_temperature(Temperature::Warm);
+    let mut order = [4, 5, 6];
+    for pos in 0..2 {
+        let next = pos + tape.below((order.len() - pos) as u64, "put order") as usize;
+        order.swap(pos, next);
+    }
+    for id in order {
+        if id == 6 {
+            put(&mut warm, id, 192)?;
+        } else {
+            put(&mut hot, id, if id == 5 { 1200 } else { 192 })?;
+        }
+    }
+    put(&mut hot, 11, 64)?;
+    keep(&mut hot, "hot", &[key(0), key(11)])?;
+    hot.root_for("evict-me", &[key(4), key(5)], ROOT_LIFE_NS)
+        .map_err(|why| recovery_error("eviction fixture", why))?;
+    keep(&mut warm, "warm-leaf", &[key(6)])?;
+    let mut fx = Vec::new_in(Global);
+    hot.commit(&[], sim.wall_ns(), &mut fx).map_err(|why| recovery_error("hot commit start", why))?;
+    run_gc_until(&mut sim, &mut hot, &mut fx, |e| matches!(e, Effect::Barrier { .. } | Effect::Sync { .. }))?;
+    // The later writer becomes durable while the earlier writer is still awaiting its barrier.
+    let reorder = recovery_fault(swarm, tape,
+        StorageFaultState { pending_syncs: 2, ..StorageFaultState::default() },
+        StorageFault::ReorderedSync { promote_slot: 1, defer_slot: 0 });
+    reorder.apply(&mut GcFaultTarget::PausedCommit { sim: &mut sim, later: &mut warm }, tape)?;
+    settle(&mut sim, &mut hot, &mut fx, "resume hot commit", recovery_error, bad_history)?;
+    match hot.take_committed() {
+        Some(Ok(_)) => {}
+        Some(Err(why)) => return Err(recovery_error("resume hot commit", why)),
+        None => return Err(bad_history("missing concurrent commit outcome")),
+    }
+    tape.reach(GcRecoveryPoint::ConcurrentCommit);
+
+    let mut cross = recover_gc(&mut sim, d, 9, 1, Plant::None, cap, &frame)?;
+    cross.set_temperature(Temperature::Warm);
+    let index = cross.index(&[key(0), key(4), key(6)])
+        .map_err(|why| recovery_error("cross-temperature index", why))?;
+    let other_index = cross.index(&[key(1), key(2), key(6)])
+        .map_err(|why| recovery_error("overlapping cross-temperature index", why))?;
+    cross.root_through("warm", &[index, other_index], u64::MAX)
+        .map_err(|why| recovery_error("cross-temperature root", why))?;
+    cross.root_through("hot-answer", &[index], u64::MAX)
+        .map_err(|why| recovery_error("shared-index answer root", why))?;
+    cross.release_lease();
+    commit_rec(&mut sim, &mut cross, "commit cross-temperature answer roots")?;
+    drop(cross);
+
+    let mut old = recover_gc(&mut sim, d, 4, 1, Plant::None, cap, &frame)?;
+    put(&mut old, 7, 192)?;
+    keep(&mut old, "missing", &[key(7)])?;
+    let missing = commit_rec(&mut sim, &mut old, "commit old artifact")?;
+    let mut tail = recover_gc(&mut sim, d, 5, 1, Plant::None, cap, &frame)?;
+    put(&mut tail, 8, 192)?;
+    keep(&mut tail, "torn", &[key(8)])?;
+    let torn = commit_rec(&mut sim, &mut tail, "commit tail artifact")?;
+    let ([missing], [torn]) = (missing.as_slice(), torn.as_slice()) else {
+        return Err(bad_history("fault targets must be two distinct single-segment writes"));
+    };
+    let missing_file = seg_file(d, *missing);
+    let torn_file = seg_file(d, *torn);
+    let missing_fault = recovery_fault(swarm, tape,
+        StorageFaultState { artifacts: 1, ..StorageFaultState::default() },
+        StorageFault::MissingArtifact { artifact_slot: 0 });
+    missing_fault.apply(&mut GcFaultTarget::Segment { sim: &mut sim, file: &missing_file }, tape)?;
+    let bytes = sim.contents(&torn_file);
+    if bytes.is_empty() {
+        return Err(bad_history("missing tail fixture"));
+    }
+    let torn_fault = recovery_fault(swarm, tape,
+        StorageFaultState { artifacts: 1, unsynced_tail_bytes: bytes.len(), ..StorageFaultState::default() },
+        StorageFault::TornTail { artifact_slot: 0, keep_bytes: HEADER, granularity: TearGranularity::AnyByte });
+    // Materialize the persisted prefix at the simulated disk seam; the next boot verifies it.
+    torn_fault.apply(&mut GcFaultTarget::Segment { sim: &mut sim, file: &torn_file }, tape)?;
+    drop((cold, hot, warm, old, tail));
+
+    let plant = match control {
+        GcRecoveryPlant::None => Plant::None,
+        GcRecoveryPlant::KeepLostRoot => Plant::KeepsHoledRoot,
+        GcRecoveryPlant::SkipRetainedChild => Plant::ReachSkipsIndexLeaf(key(4).0),
+    };
+    let mut gc = recover_gc(&mut sim, d, 6, 2, plant, cap, &frame)?;
+    fault_oracle.check(&gc, "after missing and torn segments")?;
+    assert_no_dangling_roots(&gc, "after missing and torn segments")?;
+    sim.advance(MINUTE);
+    gc.set_cap(1);
+    if !gc.compact(&mut fx) {
+        return Err(bad_history("could not start root eviction"));
+    }
+    settle(&mut sim, &mut gc, &mut fx, "evict root", recovery_error, bad_history)?;
+    let eviction = gc.take_sliced().ok_or_else(|| bad_history("no eviction result"))?;
+    if eviction.evicted_roots != 1 || eviction.segments != 0 || gc.root_named("evict-me").is_some() {
+        return Err(bad_history("S3-FIFO did not remove only the victim root before tracing"));
+    }
+    retained_oracle.check(&gc, "after root eviction")?;
+    tape.reach(GcRecoveryPoint::RootEviction);
+    gc.set_cap(u64::MAX);
+    let written = sim.bytes_written();
+    if !gc.compact(&mut fx) {
+        return Err(bad_history("could not start GC at the crash point"));
+    }
+    run_gc_until(&mut sim, &mut gc, &mut fx, |e| matches!(e, Effect::Lock { .. }))?;
+    if sim.bytes_written() <= written {
+        return Err(bad_history("GC reached flip without streaming its partial copy"));
+    }
+    let crash = recovery_fault(swarm, tape,
+        StorageFaultState { gc_phases: 2, ..StorageFaultState::default() },
+        StorageFault::CrashMidGc { phase: u8::from(tape.coin("crash with flip lock in flight")) });
+    crash.apply(&mut GcFaultTarget::GcFlip { sim: &mut sim, effects: &mut fx }, tape)?;
+    drop(gc);
+
+    let mut recovered = recover_gc(&mut sim, d, 7, 3, plant, cap, &frame)?;
+    retained_oracle.check(&recovered, "after GC crash before restart")?;
+    if !recovered.compact(&mut fx) {
+        return Err(bad_history("could not resume GC after restart"));
+    }
+    settle(&mut sim, &mut recovered, &mut fx, "finish GC after restart", recovery_error, bad_history)?;
+    let sliced = recovered.take_sliced().ok_or_else(|| bad_history("no GC result after restart"))?;
+    if sliced.aborted || sliced.segments == 0 || sliced.bytes_out == 0 || sliced.merge_passes != 1 {
+        return Err(bad_history("recovered GC never completed one partial-copy merge pass"));
+    }
+    tape.reach(GcRecoveryPoint::PartialCopy);
+    retained_oracle.check(&recovered, "after GC crash and retry")?;
+    assert_no_dangling_roots(&recovered, "after GC crash and retry")?;
+    if recovered.get(&key(5)).is_some() {
+        return Err(bad_history("GC preserved the evicted root's exclusive leaf"));
+    }
+
+    // Both lifetime streams can reclaim an entirely dead segment without a copy.
+    // The independently modeled DAG must remain intact after each manifest flip.
+    recovered.release_lease();
+    for (id, temperature, point) in [
+        (9, Temperature::Hot, GcRecoveryPoint::WholeHotDrop),
+        (10, Temperature::Cold, GcRecoveryPoint::WholeColdDrop),
+    ] {
+        recovered.set_temperature(temperature);
+        put(&mut recovered, id, 192)?;
+        let rows = commit_rec(&mut sim, &mut recovered, "commit dead lifetime stream")?;
+        let [row] = rows.as_slice() else {
+            return Err(bad_history("dead lifetime stream did not get a single segment"));
+        };
+        if !recovered.compact(&mut fx) {
+            return Err(bad_history("could not compact the dead lifetime stream"));
+        }
+        settle(&mut sim, &mut recovered, &mut fx, "drop dead lifetime stream", recovery_error, bad_history)?;
+        let drop = recovered.take_sliced().ok_or_else(|| bad_history("no dead lifetime stream result"))?;
+        if drop.aborted || drop.segments == 0 || drop.bytes_out != 0 || recovered.segment(*row).is_some() {
+            return Err(Broken::Oracle(RecoveryBroken::DeadStreamRetained {
+                temperature, segments: drop.segments, bytes_out: drop.bytes_out,
+            }));
+        }
+        if rolled.iter().any(|id| recovered.segment(*id).is_none()) {
+            return Err(bad_history("GC rewrote a live cold segment"));
+        }
+        retained_oracle.check(&recovered, "after dropping a dead lifetime stream")?;
+        tape.reach(point);
+    }
+    // The disk can also keep an older head while later segment files are present.
+    // Rewind both head slots together to the saved committed generation.
+    drop(recovered);
+    let stale_fault = recovery_fault(swarm, tape,
+        StorageFaultState { prior_generations: 1, ..StorageFaultState::default() },
+        StorageFault::StaleManifestRoot { lag_generations: 1 });
+    stale_fault.apply(&mut GcFaultTarget::Head { sim: &mut sim, file: &head, prior: &early_head }, tape)?;
+    let stale = recover_gc(&mut sim, d, 8, 4, Plant::None, cap, &frame)?;
+    cold_oracle.check(&stale, "after stale head")?;
+    assert_no_dangling_roots(&stale, "after stale head")?;
+    Ok(())
+}
+
+#[test]
+fn eof_gc_recovers_after_storage_faults_and_concurrent_commits() {
+    blaze_sim::check(SimConfig::cases(8).must_reach_points(GC_RECOVERY_REACH), |tape| {
+        run_gc_recovery(tape, GcRecoveryPlant::None)
+    });
+}
+
+#[test]
+fn eof_gc_oracle_catches_segment_loss_and_index_following_plants() {
+    blaze_sim::controls(SimConfig::cases(4), run_gc_recovery);
 }
 
 fn settle<E, A: core::alloc::Allocator + Clone>(
@@ -840,7 +1324,7 @@ fn run_recovery_history(tape: &Tape, rec_plant: RecoveryPlant) -> Result<(), Bro
             let plan = gc
                 .plan_gc(wall)
                 .map_err(|why| Broken::Oracle(RecoveryBroken::Store { doing: "plan_gc on poisoned store", why }))?;
-            if plan.lru_evict_roots < 2 {
+            if plan.evict_roots < 2 {
                 return Err(Broken::Oracle(RecoveryBroken::DanglingRootStillPresent {
                     step: "plan_gc did not schedule dangling fate group",
                     root: "poisoned".to_owned(),
@@ -934,4 +1418,123 @@ fn missing_index_segment_recovers_cleanly_without_poisoning_store() {
 #[test]
 fn the_oracle_catches_poison_on_dangling_root_plant() {
     blaze_sim::controls(SimConfig::cases(16), run_recovery_history);
+}
+
+fn run_missing_leaf_recheck(tape: &Tape, control: MissingLeafRecheckPlant) -> RecoveryResult<()> {
+    // Both root representations must reject an absent leaf during recheck. Exercise both ways a
+    // concurrent writer can invalidate the roots used by the first writer's reuse analysis.
+    for indexed in [false, true] {
+        for replace in [false, true] {
+            let frame = test_root();
+            let mut sim = Sim::new(tape.next_u64("missing leaf recheck seed"), Faults::default());
+            let d = "missing-leaf-recheck";
+            let cap = 2048;
+            let present = key_of("recheck leaf", 0);
+            let missing = key_of("recheck leaf", 1);
+            let replacement = key_of("recheck leaf", 2);
+            let bytes = payload_of(0, 192);
+            let replacement_bytes = payload_of(2, 192);
+
+            let mut initial = recover_gc(&mut sim, d, 1, 1, Plant::None, cap, &frame)?;
+            initial.put(present, Namespace::LOCAL, TAG, &bytes)
+                .map_err(|why| recovery_error("put recheck leaf", why.into_store(TAG)))?;
+            let prior = initial.root("prior", &[present])
+                .map_err(|why| recovery_error("root recheck fixture", why))?;
+            initial.release_lease();
+            commit_rec(&mut sim, &mut initial, "commit recheck fixture")?;
+            drop(initial);
+
+            let plant = match control {
+                MissingLeafRecheckPlant::None => Plant::None,
+                MissingLeafRecheckPlant::AcceptMissingLeaf => Plant::RecheckAllowsMissingLeaf,
+            };
+            let mut writer = recover_gc(&mut sim, d, 2, 1, plant, cap, &frame)?;
+            if writer.root_named("prior") != Some(prior) || writer.get(&missing).is_some() {
+                return Err(bad_history("recheck fixture must start with a live prior root and an absent leaf"));
+            }
+            let leaves = [present, missing];
+            let index = if indexed {
+                Some(writer.index(&leaves).map_err(|why| recovery_error("index missing leaf", why))?)
+            } else {
+                None
+            };
+            match index {
+                Some(index) => writer.root_through("answer", &[index], u64::MAX),
+                None => writer.root("answer", &leaves),
+            }.map_err(|why| recovery_error("root missing leaf answer", why))?;
+            writer.release_lease();
+            let mut fx = Vec::new_in(Global);
+            writer.commit(&[], sim.wall_ns(), &mut fx)
+                .map_err(|why| recovery_error("start missing leaf commit", why))?;
+            // Reuse has already been computed against `prior`. Holding the flip lock request
+            // lets the other writer change that exact root before build reads the current head.
+            run_gc_until(&mut sim, &mut writer, &mut fx, |e| matches!(e, Effect::Lock { .. }))?;
+            if sim.in_flight() != 0 {
+                return Err(bad_history("recheck writer still has effects in flight at its flip lock"));
+            }
+            let mut other = recover_gc(&mut sim, d, 3, 1, Plant::None, cap, &frame)?;
+            let current_prior = if replace {
+                other.put(replacement, Namespace::LOCAL, TAG, &replacement_bytes)
+                    .map_err(|why| recovery_error("put replacement leaf", why.into_store(TAG)))?;
+                Some(other.root("prior", &[replacement])
+                    .map_err(|why| recovery_error("replace prior root", why))?)
+            } else {
+                other.unroot("prior");
+                None
+            };
+            other.release_lease();
+            commit_rec(&mut sim, &mut other, "concurrently change prior root")?;
+            if other.root_named("prior") != current_prior || current_prior == Some(prior) {
+                return Err(bad_history("concurrent root change did not force the commit recheck"));
+            }
+            drop(other);
+
+            settle(&mut sim, &mut writer, &mut fx, "recheck with missing leaf", recovery_error, bad_history)?;
+            match writer.take_committed() {
+                Some(Err(StoreError::SweptUnder { key, segment: 0 })) if key == missing.0 => {}
+                Some(Ok(_)) if writer.root_named("answer").is_some() && writer.get(&missing).is_none() => {
+                    return Err(Broken::Oracle(RecoveryBroken::MissingLeafPublished));
+                }
+                Some(Ok(_)) => return Err(bad_history("unexpected successful result of the missing-leaf recheck")),
+                Some(Err(why)) => return Err(recovery_error("recheck with missing leaf", why)),
+                None => return Err(bad_history("missing leaf recheck produced no commit outcome")),
+            }
+            drop(writer);
+            let reader = recover_gc(&mut sim, d, 4, 2, Plant::None, cap, &frame)?;
+            if reader.root_named("answer").is_some() || reader.root_named("prior") != current_prior {
+                return Err(bad_history("recheck published the refused answer or overwrote the concurrent root edit"));
+            }
+            if reader.get(&present).map(|got| got.bytes) != Some(bytes.as_slice()) {
+                return Err(Broken::Oracle(RecoveryBroken::RecordMismatch { step: "missing leaf recheck", id: 0 }));
+            }
+            if reader.get(&missing).is_some() {
+                return Err(bad_history("recheck manufactured an absent leaf"));
+            }
+            if replace && reader.get(&replacement).map(|got| got.bytes) != Some(replacement_bytes.as_slice()) {
+                return Err(Broken::Oracle(RecoveryBroken::RecordMismatch { step: "missing leaf recheck", id: 2 }));
+            }
+            tape.reached(match (indexed, replace) {
+                (false, false) => "missing_direct_leaf_after_root_removal",
+                (false, true) => "missing_direct_leaf_after_root_replacement",
+                (true, false) => "missing_indexed_leaf_after_root_removal",
+                (true, true) => "missing_indexed_leaf_after_root_replacement",
+            });
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn missing_leaf_recheck_refuses_concurrent_root_replacement_and_removal() {
+    blaze_sim::check(SimConfig::cases(4).must_reach(&[
+        "missing_direct_leaf_after_root_removal",
+        "missing_direct_leaf_after_root_replacement",
+        "missing_indexed_leaf_after_root_removal",
+        "missing_indexed_leaf_after_root_replacement",
+    ]), |tape| run_missing_leaf_recheck(tape, MissingLeafRecheckPlant::None));
+}
+
+#[test]
+fn the_oracle_catches_missing_leaf_recheck_falling_through() {
+    blaze_sim::controls(SimConfig::cases(4), run_missing_leaf_recheck);
 }

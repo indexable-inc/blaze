@@ -35,6 +35,7 @@ use blaze_keyed::kind::{Namespace, Tag};
 use blaze_mem::Frame;
 
 use super::{
+    Driven,
     core::{
         DEFAULT_MAX_STORE_BYTES, GRACE_NS, LEASE_NS, Liveness, Plain, PlainConfig, Plant, ROOT_LIFE_NS, TAGS, WATERMARK_HIGH_PCT, WATERMARK_LOW_PCT, watermark_bytes,
     },
@@ -154,6 +155,95 @@ fn compact_until_clean(sim: &mut Sim, store: &mut Plain<&Frame>, max_slices: u32
     (slices, evicted)
 }
 
+#[test]
+fn compaction_maps_merge_candidates_without_mapping_an_unrelated_namespace() {
+    let root = test_root();
+    let mut sim = Sim::new(35, Faults::default());
+    let mut effects = core::default::Default::default();
+    let mut writer_cfg = cfg(0, 1, u64::MAX, false, &root);
+    writer_cfg.liveness = Liveness::Everything;
+    if !writer_cfg.writes.contains(&Namespace::PUBLIC) {
+        writer_cfg.writes.push(Namespace::PUBLIC);
+    }
+    let mut writer = Plain::planted(writer_cfg, &root, Plant::None);
+    writer.open_whole(&mut effects);
+    settle!(&mut sim, &mut writer, &mut effects);
+    writer.handed();
+    writer.put(key(100), Namespace::PUBLIC, TAG, &value(100, 64, &root)).unwrap();
+    commit_ok(&mut sim, &mut writer);
+    let unrelated = writer.named_rows()[0].id;
+    let candidates = (super::core::Tiers::STORE.most() + 1) as u32;
+    for n in 0..candidates {
+        writer.put(key(n), Namespace::LOCAL, TAG, &value(n, 64, &root)).unwrap();
+        commit_ok(&mut sim, &mut writer);
+    }
+
+    let mut gc_cfg = cfg(1, 2, u64::MAX, false, &root);
+    gc_cfg.liveness = Liveness::Everything;
+    let mut gc = Plain::planted(gc_cfg, &root, Plant::None);
+    gc.open(&mut effects);
+    settle!(&mut sim, &mut gc, &mut effects);
+    gc.handed();
+    assert_eq!(gc.mapped_segments(Namespace::LOCAL).count(), 0);
+    assert!(gc.compact(&mut effects));
+    settle!(&mut sim, &mut gc, &mut effects);
+    let slice = gc.take_sliced().expect("GC outcome");
+    assert!(slice.merged);
+    assert_eq!(slice.segments, candidates);
+    assert_eq!(slice.merge_passes, 1);
+    assert!(gc.segment(unrelated).unwrap().1.is_none());
+    assert_eq!(gc.checks().full, u64::from(candidates));
+    for n in 0..candidates {
+        let found = loop {
+            match gc.find(&[Namespace::LOCAL], &key(n), sim.wall_ns(), &mut effects).expect("find merged record") {
+                super::Probe::Hit(found) => break found,
+                super::Probe::Map => settle!(&mut sim, &mut gc, &mut effects),
+                super::Probe::Absent => panic!("merged record {n} was not served from the new segment"),
+            }
+        };
+        assert_eq!(gc.got(found).bytes, value(n, 64, &root).as_slice());
+    }
+}
+
+#[test]
+fn s3_fifo_keeps_reused_roots_through_a_one_hit_flood() {
+    let root = test_root();
+    const CAP: u64 = 28 << 10;
+    let names = ["hot.0", "hot.1", "hot.2", "hot.3"];
+    let run = |plant| {
+        let mut sim = Sim::new(337, Faults::default());
+        for i in 0..16u32 {
+            sim.advance(HOUR);
+            if i == 4 {
+                let mut reader = open_whole(&mut sim, 100, 1, u64::MAX, false, Plant::None, &root);
+                for name in names {
+                    let key = reader.root_named(name).expect("hot root admitted");
+                    for _ in 0..2 {
+                        assert!(reader.get(&key).is_some(), "read before flood");
+                        reader.note_root_hit(name, key);
+                    }
+                }
+                reader.release_lease();
+                commit_ok(&mut sim, &mut reader);
+            }
+            let mut writer = open_whole(&mut sim, u64::from(i + 1), 1, u64::MAX, false, Plant::None, &root);
+            let name = if i < 4 { names[i as usize].to_owned() } else { format!("scan.{i}") };
+            let k = key(i);
+            writer.put(k, Namespace::LOCAL, TAG, &value(i, 3000, &root)).expect("put");
+            writer.root_for(&name, &[k], ROOT_LIFE_NS).expect("admit");
+            writer.release_lease();
+            commit_ok(&mut sim, &mut writer);
+        }
+        let mut gc = open_whole(&mut sim, 200, 1, CAP, false, plant, &root);
+        assert!(compact_until_clean(&mut sim, &mut gc, 32).1 > 0, "the trace must cause cap eviction");
+        let reader = open_whole(&mut sim, 201, 1, CAP, false, Plant::None, &root);
+        names.iter().filter(|name| reader.root_named(name).is_some_and(|key| reader.get(&key).is_some())).count()
+    };
+    let fifo = run(Plant::None);
+    let lru = run(Plant::RootLru);
+    assert_eq!((fifo, lru), (4, 0), "reused-root hit rates {fifo}/4 for S3-FIFO and {lru}/4 for LRU");
+}
+
 /// Verifies that every surviving unexpired root in `store` reads back every key it names
 /// with byte-for-byte equality against `model`.
 fn verify_surviving_roots(store: &Plain<&Frame>, now_ns: u64, model: &Map<[u8; 32], (u32, usize), BuildKeyHasher, &Frame>, root: &Frame) -> u32 {
@@ -257,7 +347,7 @@ fn under_budget_evicts_nothing_and_hysteresis_holds() {
     let mut gc = open_whole(&mut sim, 30, 1, CAP, false, Plant::None, &root);
     assert!(gc.over_budget(), "should be over high watermark: {} vs {high}", gc.bytes());
     let plan = gc.plan_gc(sim.wall_ns()).expect("plan_gc");
-    assert!(plan.lru_evict_roots >= 2, "dry-run plan should report LRU evictions: {plan:?}");
+    assert!(plan.evict_roots >= 2, "dry-run plan should report budget evictions: {plan:?}");
     let (_, evicted) = compact_until_clean(&mut sim, &mut gc, 16);
     assert!(evicted >= 2, "expected oldest roots evicted, got {evicted}");
     assert!(gc.bytes() <= low + 1024, "after eviction + sweep bytes ({}) should be near/below low watermark ({low})", gc.bytes());
@@ -525,7 +615,9 @@ fn concurrent_readers_writers_and_power_cuts_under_budget_lru() {
     }
 
     // Power cuts (`sim.crash()` + next boot) at EVERY completion step of a durable eviction slice!
-    let mut total_cuts = 0u32;
+    let mut before_flip = false;
+    let mut after_flip = false;
+    let mut exhausted = false;
     for cut_at in 0..80u32 {
         let mut branch = Sim::new(4040, Faults::default());
         for (i, name) in names.iter().enumerate() {
@@ -569,16 +661,21 @@ fn concurrent_readers_writers_and_power_cuts_under_budget_lru() {
             }
         }
         if !hit {
+            exhausted = true;
             break;
         }
-        total_cuts += 1;
         drop(gc_cut);
         branch.crash();
         // Next boot opens and checks every surviving root byte-for-byte!
         let recovered = open_whole(&mut branch, 500 + u64::from(cut_at), 2, CAP, true, Plant::None, &root);
         verify_surviving_roots(&recovered, branch.wall_ns(), &model, &root);
+        if recovered.root_named("c0").is_some() {
+            before_flip = true;
+        } else {
+            after_flip = true;
+        }
     }
-    assert!(total_cuts >= 10, "expected power cuts across eviction slice steps, ran {total_cuts}");
+    assert!(exhausted && before_flip && after_flip, "expected to cut every eviction completion and recover both manifest generations");
 }
 
 /// Control for concurrent-eviction carry: planting `CarrySkipped` while a concurrent writer
@@ -1311,4 +1408,82 @@ fn an_evicted_group_goes_whole_and_its_head_never_dangles() {
     assert_eq!((expiry.split, expiry.dangling, expiry.evicted_whole), (0, 0, 0), "the member lives as long as its head: {expiry:?}");
     let control = run_fate_expiry(Plant::FateSplit, &root);
     assert_eq!((control.split, control.dangling), (1, 1), "control FateSplit must expire the member under a live head: {control:?}");
+}
+
+#[test]
+fn interleaved_keys_pack_into_one_segment_per_lifetime_stream() {
+    use super::{Batch, Temperature};
+
+    let frame = test_root();
+    let mut sim = Sim::new(9_104, Faults::default());
+    let mut store = open_whole(&mut sim, 1, 1, u64::MAX, true, Plant::None, &frame);
+    let temperatures = [Temperature::Cold, Temperature::Warm, Temperature::Hot];
+    let mut batches = temperatures.map(|temperature| Batch::new(Namespace::LOCAL).with_temperature(temperature));
+    let mut keys = [key(1), key(2), key(3), key(4), key(5), key(6)];
+    keys.sort_unstable_by_key(|key| key.0);
+    for (i, &key) in keys.iter().enumerate() {
+        batches[i % temperatures.len()].put(key, TAG, &value(i as u32, 64, &frame)).expect("batch input");
+    }
+    let mut effects = core::default::Default::default();
+    store.commit(&[&batches[0], &batches[1], &batches[2]], sim.wall_ns(), &mut effects).expect("commit starts");
+    settle!(&mut sim, &mut store, &mut effects);
+    store.take_committed().expect("commit outcome").expect("commit lands");
+    let rows = store.named_rows();
+    assert_eq!(rows.len(), 3);
+    for (i, key) in keys.iter().enumerate() {
+        let placed = store.locate(key).expect("record committed");
+        let row = rows.iter().find(|row| row.digest == placed.segment).expect("record's segment");
+        assert_eq!(row.temperature, temperatures[i % temperatures.len()]);
+        assert_eq!(row.count, 2);
+    }
+}
+
+#[test]
+fn lifetime_streams_drop_dead_edits_without_copying_cold_records() {
+    use super::{Batch, Sliced, Temperature};
+
+    fn collect(edit_temperature: Temperature) -> (u64, Sliced) {
+        let frame = test_root();
+        let mut sim = Sim::new(9_105, Faults::default());
+        let mut store = open_whole(&mut sim, 1, 1, u64::MAX, true, Plant::None, &frame);
+        store.set_temperature(Temperature::Cold);
+        let payload = value(1, 1024, &frame);
+        let mut cold = Batch::new(Namespace::LOCAL).with_temperature(Temperature::Cold);
+        let mut edits = Batch::new(Namespace::LOCAL).with_temperature(edit_temperature);
+        cold.put(key(1), TAG, &payload).expect("cold input");
+        for n in 2..=9 {
+            edits.put(key(n), TAG, &value(n, 1024, &frame)).expect("edit input");
+        }
+        store.root("toolchain", &[key(1)]).expect("pin cold input");
+        store.release_lease();
+        let mut effects = core::default::Default::default();
+        store.commit(&[&cold, &edits], sim.wall_ns(), &mut effects).expect("commit starts");
+        settle!(&mut sim, &mut store, &mut effects);
+        store.take_committed().expect("commit outcome").expect("commit lands");
+        let cold_id = store.named_rows().iter().find(|seg| seg.temperature == Temperature::Cold).expect("cold segment").id;
+        let initial_segment_bytes = store.named_rows().iter().map(|seg| seg.file_len()).sum();
+        assert_eq!(store.named_rows().len(), if edit_temperature == Temperature::Hot { 2 } else { 1 });
+        assert!(store.compact(&mut effects));
+        settle!(&mut sim, &mut store, &mut effects);
+        let stats = store.take_sliced().expect("GC outcome");
+        assert!(!stats.aborted);
+        assert_eq!((stats.segments, stats.dropped), (1, 8), "{stats:?}");
+        assert_eq!(store.segment(cold_id).is_some(), edit_temperature == Temperature::Hot);
+        assert_eq!(store.get(&key(1)).expect("cold record still reachable").bytes, payload.as_slice());
+        (initial_segment_bytes, stats)
+    }
+
+    let (segregated_initial, segregated) = collect(Temperature::Hot);
+    let (mixed_initial, mixed) = collect(Temperature::Cold);
+    assert_eq!((segregated.kept, segregated.bytes_out), (0, 0), "{segregated:?}");
+    assert_eq!(mixed.kept, 2, "{mixed:?}");
+    assert_eq!(mixed.bytes_out, (super::HEADER + 1024 + 32 + 2 * super::ENTRY + super::FOOTER) as u64);
+    assert_eq!(mixed.merge_passes, 1, "{mixed:?}");
+    // Segment write amplification is (initial bytes + copy bytes) / initial bytes.
+    let framing = (super::HEADER + super::FOOTER) as u64;
+    let input = (9 * 1024 + 32 + 10 * super::ENTRY) as u64;
+    let segregated_written = (segregated_initial + segregated.bytes_out, segregated_initial);
+    let mixed_written = (mixed_initial + mixed.bytes_out, mixed_initial);
+    assert_eq!(segregated_written, (input + 2 * framing, input + 2 * framing));
+    assert_eq!(mixed_written, (input + framing + 1328, input + framing));
 }

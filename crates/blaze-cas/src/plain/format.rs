@@ -35,20 +35,15 @@ use crate::rans;
 /// each lease row from 32 to 48 bytes with the holder's machine boot (`boot: u64`) and OS
 /// process id (`pid: u32`, reserved `u32 = 0`) so same-boot GC can immediately reclaim leases
 /// of provably dead processes without waiting `LEASE_NS`. Format 6 manifests can use a distinct
-/// `BLPC` rANS envelope alongside `BLPM`.
+/// `BLPC` rANS envelope alongside `BLPM`. Format 7 gives the segment flags a lifetime class.
 /// A head or a manifest of another format is refused naming both; the store is rebuilt.
-pub const FORMAT: u32 = 6;
+pub const FORMAT: u32 = 7;
 
 /// The format of a plain segment, which outlives any one store (a published segment is shared
 /// through a bucket): its own number, so a change to the store's own files never changes a
-/// segment's bytes or digest. Format 1 put a kind's byte in an entry's place (bits 56..64);
-/// format 2 puts blaze-keyed's [`Tag`] there (bits 40..56, the u16 little-endian at bytes
-/// 37..39 of the entry); format 3 has the bytes of format 2 and a new meaning of a reserved
-/// tag (blaze-keyed `ReservedTag`): an expansion record has its own (`u16::MAX - 9`), where
-/// format 2 filed it under the index's (`u16::MAX - 6`), which the reach walk follows. A
-/// segment of another format is refused naming both; a home's store of format 2 is another
-/// form's folder, reported and rebuilt (blaze-cli store/forms.rs), never read.
-pub const SEGMENT_FORMAT: u32 = 3;
+/// segment's bytes or digest. Format 4 puts all variable index geometry in the EOF footer.
+/// Another format is refused and uses its own store folder.
+pub const SEGMENT_FORMAT: u32 = 4;
 
 /// EVERY FORM A BLAZE MUST AGREE ON TO READ A STORE'S FOLDER (D160), each with the letter its
 /// number takes in the folder's name: `f` the store's own files ([`FORMAT`]), `s` its segments
@@ -62,7 +57,7 @@ pub const SEGMENT_FORMAT: u32 = 3;
 pub const FORMS: [(u8, u32); 2] = [(b'f', FORMAT), (b's', SEGMENT_FORMAT)];
 
 /// The name of a store's folder of one set of [`FORMS`]: each form's letter and its number in
-/// decimal, in order: `f6s3` for this blaze. Why letters and numbers, not a digest of them: the
+/// decimal, in order: `f7s4` for this blaze. Why letters and numbers, not a digest of them: the
 /// name says to a person (and to the note that lists other folders) which forms a folder holds,
 /// a newer one sorts after an older one of the same width, and the forms are few (a digest would
 /// hide them for nothing: the name is no key, and nothing is shared by it).
@@ -162,7 +157,7 @@ pub(crate) const HEAD_LEN: usize = 4096 + SLOT;
 pub(crate) const OFFSET_MOST: u64 = (1 << 40) * ALIGN;
 
 /// The manifest's fixed part.
-const MANIFEST_HEADER: usize = 32;
+const MANIFEST_HEADER: usize = 40;
 
 /// One segment's row in a manifest.
 const SEGMENT_ROW: usize = 88;
@@ -390,8 +385,46 @@ pub(crate) fn read_head(bytes: &[u8]) -> HeadRead {
 /// What a segment's header starts with.
 pub(crate) const SEGMENT_MAGIC: [u8; 4] = *b"BLPS";
 
-/// What a segment's footer starts with.
-pub(crate) const FOOTER_MAGIC: [u8; 4] = *b"BLPE";
+/// A segment's lifetime class. New segments and compaction outputs belong to exactly one.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug, Default)]
+#[repr(u8)]
+pub enum Temperature {
+    /// Long-lived toolchain and dependency records.
+    Cold = 0,
+    /// Workspace records.
+    #[default]
+    Warm = 1,
+    /// Ephemeral edits.
+    Hot = 2,
+}
+
+impl Temperature {
+    pub(crate) fn for_namespace(namespace: Namespace) -> Self {
+        if namespace == Namespace::LOCAL {
+            Self::Warm
+        } else {
+            Self::Cold
+        }
+    }
+
+    /// Decode the lifetime class stored in a manifest or wire header.
+    pub fn from_code(code: u32) -> Option<Self> {
+        match code {
+            0 => Some(Self::Cold),
+            1 => Some(Self::Warm),
+            2 => Some(Self::Hot),
+            _ => None,
+        }
+    }
+
+    fn footer_magic(self) -> [u8; 4] {
+        match self {
+            Self::Cold => *b"BLE0",
+            Self::Warm => *b"BLE1",
+            Self::Hot => *b"BLE2",
+        }
+    }
+}
 
 /// The BLAKE3 domain of a segment's digest: its name in a bucket, what a signed statement binds.
 pub const SEGMENT_DIGEST: &str = "blaze plain store segment 1";
@@ -411,40 +444,32 @@ pub(crate) fn segment_digest(bytes: &[u8]) -> ContentId {
     ContentId::of(SEGMENT_DIGEST, &bytes[..bytes.len() - 32])
 }
 
-/// A segment's header for `run` (sorted entries) at `index_at` in `namespace`: 0..4 `BLPS`,
-/// 4..8 format, 8..16 namespace, 16..20 entries, 20..24 zero, 24..32 the index's offset, 32..64
-/// the lowest key, 64..96 the highest, 96..128 zero. The payloads follow at [`HEADER`].
-pub(crate) fn header(namespace: Namespace, run: &[u8], index_at: u64) -> [u8; HEADER] {
-    let count = run.len() / ENTRY;
-    // An empty run's keys are zero: the bytes of an all-zero id.
-    let (lowest, highest) = if count == 0 { (ContentId([0; 32]), ContentId([0; 32])) } else { (id_at(run, 0), id_at(run, (count - 1) * ENTRY)) };
-    header_of(namespace, count as u32, lowest, highest, index_at)
-}
-
-/// THE ONE HOME of a segment's header bytes ([`header`]'s layout): `count` entries, the
-/// lowest key `lowest` and the highest `highest` (zero for an empty run), the index at
-/// `index_at`. A streamed copy says these before its run exists (it counted them in its first
-/// walk).
-pub(crate) fn header_of(namespace: Namespace, count: u32, lowest: ContentId, highest: ContentId, index_at: u64) -> [u8; HEADER] {
+/// Static prefix, known before the producer sees its first key. Records start at [`HEADER`].
+pub fn header(namespace: Namespace) -> [u8; HEADER] {
     let mut out = [0u8; HEADER];
     out[0..4].copy_from_slice(&SEGMENT_MAGIC);
     out[4..8].copy_from_slice(&SEGMENT_FORMAT.to_le_bytes());
     out[8..16].copy_from_slice(&namespace.0.to_le_bytes());
-    out[16..20].copy_from_slice(&count.to_le_bytes());
-    out[24..32].copy_from_slice(&index_at.to_le_bytes());
-    out[32..64].copy_from_slice(&lowest.0);
-    out[64..96].copy_from_slice(&highest.0);
     out
 }
 
-/// The footer's first 16 bytes (0..4 `BLPE`, 4..8 entries, 8..16 the index's offset); the
+/// The footer's first 16 bytes (0..4 magic and temperature, 4..8 entries,
+/// 8..16 the index's offset). The
 /// digest of every byte before it follows at 16..48.
-pub(crate) fn footer_head(count: u32, index_at: u64) -> [u8; 16] {
+pub fn footer_head(temperature: Temperature, count: u32, index_at: u64) -> [u8; 16] {
     let mut out = [0u8; 16];
-    out[0..4].copy_from_slice(&FOOTER_MAGIC);
+    out[0..4].copy_from_slice(&temperature.footer_magic());
     out[4..8].copy_from_slice(&count.to_le_bytes());
     out[8..16].copy_from_slice(&index_at.to_le_bytes());
     out
+}
+
+/// Append the digest to the prefix previously included in the hash.
+pub fn footer(head: [u8; 16], digest: ContentId) -> [u8; FOOTER] {
+    let mut bytes = [0; FOOTER];
+    bytes[..16].copy_from_slice(&head);
+    bytes[16..].copy_from_slice(&digest.0);
+    bytes
 }
 
 /// The one writer of a segment's layout: its header, footer and digest, for `run` (sorted
@@ -456,6 +481,7 @@ pub(crate) struct Sealed {
     /// The footer, its digest included.
     pub footer: [u8; FOOTER],
     pub described: Described,
+    pub temperature: Temperature,
     /// The file's length.
     pub len: u64,
 }
@@ -521,10 +547,10 @@ impl BufferedHasher {
     }
 }
 
-pub(crate) fn seal_parts<'p>(namespace: Namespace, run: &[u8], index_at: u64, payloads: impl IntoIterator<Item = &'p [u8]>) -> Sealed {
+pub(crate) fn seal_parts<'p>(namespace: Namespace, temperature: Temperature, run: &[u8], index_at: u64, payloads: impl IntoIterator<Item = &'p [u8]>) -> Sealed {
     let count = (run.len() / ENTRY) as u32;
-    let header = header(namespace, run, index_at);
-    let foot = footer_head(count, index_at);
+    let header = header(namespace);
+    let foot = footer_head(temperature, count, index_at);
     let mut hasher = BufferedHasher::new(SEGMENT_DIGEST);
     hasher.update(&header);
     let mut at = HEADER as u64;
@@ -536,11 +562,9 @@ pub(crate) fn seal_parts<'p>(namespace: Namespace, run: &[u8], index_at: u64, pa
     hasher.update(run);
     hasher.update(&foot);
     let digest: ContentId = hasher.finish();
-    let mut footer = [0u8; FOOTER];
-    footer[..16].copy_from_slice(&foot);
-    footer[16..].copy_from_slice(&digest.0);
+    let footer = footer(foot, digest);
     let len = index_at + run.len() as u64 + FOOTER as u64;
-    Sealed { header, footer, described: Described { namespace, count, index_at, digest }, len }
+    Sealed { header, footer, described: Described { namespace, count, index_at, digest }, temperature, len }
 }
 
 /// Zero-allocation twin of [`seal_parts`] for streamed commits: hashes the segment header,
@@ -549,15 +573,14 @@ pub(crate) fn seal_parts<'p>(namespace: Namespace, run: &[u8], index_at: u64, pa
 /// materializing either payload pieces or the encoded index run upfront.
 pub(crate) fn seal_entries<'p>(
     namespace: Namespace,
+    temperature: Temperature,
     entries: &[Entry],
     index_at: u64,
     payloads: impl IntoIterator<Item = (&'p [u8], u8)>,
 ) -> Sealed {
     let count = entries.len().saturate::<u32>();
-    let lowest = entries.first().map_or(ContentId([0; 32]), |it| it.key);
-    let highest = entries.last().map_or(ContentId([0; 32]), |it| it.key);
-    let header = header_of(namespace, count, lowest, highest, index_at);
-    let foot = footer_head(count, index_at);
+    let header = header(namespace);
+    let foot = footer_head(temperature, count, index_at);
     let mut hasher = BufferedHasher::new(SEGMENT_DIGEST);
     hasher.update(&header);
     let mut at = HEADER.widen_to::<u64>();
@@ -577,12 +600,10 @@ pub(crate) fn seal_entries<'p>(
     }
     hasher.update(&foot);
     let digest: ContentId = hasher.finish();
-    let mut footer = [0u8; FOOTER];
-    footer[..16].copy_from_slice(&foot);
-    footer[16..].copy_from_slice(&digest.0);
+    let footer = footer(foot, digest);
     let entry_bytes = u64::from(count).saturating_mul(ENTRY.widen_to::<u64>());
     let len = index_at.saturating_add(entry_bytes).saturating_add(FOOTER.widen_to::<u64>());
-    Sealed { header, footer, described: Described { namespace, count, index_at, digest }, len }
+    Sealed { header, footer, described: Described { namespace, count, index_at, digest }, temperature, len }
 }
 
 /// Minimum hashed segment byte length (`128 KiB`) before parallel BLAKE3 Merkle striping engages.
@@ -685,6 +706,7 @@ impl BufferedSubtreeHasher {
 /// the subtree chaining values into the exact bit-for-bit same [`Sealed`] digest (Rule 25).
 pub(crate) fn seal_entries_par<'p, P: Par, A: core::alloc::Allocator + Copy>(
     namespace: Namespace,
+    temperature: Temperature,
     entries: &[Entry],
     index_at: u64,
     payload_at: impl Fn(usize) -> (&'p [u8], u8) + Sync,
@@ -703,13 +725,11 @@ pub(crate) fn seal_entries_par<'p, P: Par, A: core::alloc::Allocator + Copy>(
         || digest_len < PAR_HASH_THRESHOLD
         || entries.first().is_some_and(|e| e.at != header_u64)
     {
-        return seal_entries(namespace, entries, index_at, (0..entries.len()).map(&payload_at));
+        return seal_entries(namespace, temperature, entries, index_at, (0..entries.len()).map(&payload_at));
     }
 
-    let lowest = entries.first().map_or(ContentId([0; 32]), |it| it.key);
-    let highest = entries.last().map_or(ContentId([0; 32]), |it| it.key);
-    let header = header_of(namespace, count, lowest, highest, index_at);
-    let foot = footer_head(count, index_at);
+    let header = header(namespace);
+    let foot = footer_head(temperature, count, index_at);
     let chunk_u64 = blaze_ids::b3::CHUNK_LEN.widen_to::<u64>();
     let stripe_chunks = choose_stripe_chunks(digest_len, par.workers());
     let stripe_bytes_u64 = stripe_chunks.saturating_mul(chunk_u64);
@@ -826,7 +846,7 @@ pub(crate) fn seal_entries_par<'p, P: Par, A: core::alloc::Allocator + Copy>(
         dst.copy_from_slice(&digest.0);
     }
     let len = foot_at.saturating_add(footer_u64);
-    Sealed { header, footer, described: Described { namespace, count, index_at, digest }, len }
+    Sealed { header, footer, described: Described { namespace, count, index_at, digest }, temperature, len }
 }
 
 /// A whole segment of `namespace` holding `records` (each its key and tag, and its payload):
@@ -870,7 +890,7 @@ pub fn seal_segment<A: core::alloc::Allocator + Clone>(namespace: Namespace, rec
         entry.encode_into(&mut run);
     }
     let order = laid;
-    let sealed = seal_parts(namespace, &run, index_at, Padded::new(records, &order));
+    let sealed = seal_parts(namespace, Temperature::for_namespace(namespace), &run, index_at, Padded::new(records, &order));
     out.clear();
     out.reserve(sealed.len as usize);
     out.extend_from_slice(&sealed.header);
@@ -925,11 +945,24 @@ impl<'r, 'p> Iterator for Padded<'r, 'p> {
 
 /// The entries a footer says its segment holds, or `None` when the bytes are not a footer.
 pub(crate) fn footer_count(bytes: &[u8]) -> Option<u32> {
-    (bytes.len() == FOOTER && bytes[0..4] == FOOTER_MAGIC).then(|| u32_at(bytes, 4))
+    footer_temperature(bytes).map(|_| u32_at(bytes, 4))
 }
 
-/// Checks a whole segment's bytes before anything maps or reads them: its header and footer
-/// agree, its length is what they say, its digest is the footer's, and every entry is sorted
+/// Decode the lifetime class of an exact-size segment footer, without verifying its digest.
+pub fn footer_temperature(bytes: &[u8]) -> Option<Temperature> {
+    if bytes.len() != FOOTER || bytes[..3] != *b"BLE" {
+        return None;
+    }
+    Temperature::from_code(u32::from(bytes[3].checked_sub(b'0')?))
+}
+
+/// Temperature encoded by the footer of an already checked segment.
+pub(crate) fn temperature(bytes: &[u8]) -> Temperature {
+    footer_temperature(&bytes[bytes.len() - FOOTER..]).expect("checked segment footer")
+}
+
+/// Checks a whole segment's bytes before anything maps or reads them: its length is what the
+/// footer says, its digest is the footer's, and every entry is sorted
 /// (each key once) and inside the payloads. A fetched segment passes this before it is
 /// written; a segment of an earlier boot before it is read. The segment it names is the
 /// footer's digest (what the bytes claim to be); a segment of another format is
@@ -949,10 +982,8 @@ pub fn check_segment(bytes: &[u8]) -> Result<Described, StoreError> {
         return Err(StoreError::Format { what: "a plain store's segment", found: u32_at(bytes, 4), wanted: SEGMENT_FORMAT });
     }
     let foot = &bytes[len - FOOTER..];
-    let (count, index_at) = (u32_at(bytes, 16), u64_at(bytes, 24));
-    if foot[0..4] != FOOTER_MAGIC || u32_at(foot, 4) != count || u64_at(foot, 8) != index_at {
-        return Err(layout("its footer does not say what its header says: it is cut short or torn", (len - FOOTER) as u64));
-    }
+    let count = footer_count(foot).ok_or_else(|| layout("its EOF footer is missing or torn", (len - FOOTER) as u64))?;
+    let index_at = u64_at(foot, 8);
     let end = index_at.checked_add(u64::from(count) * ENTRY as u64).and_then(|it| it.checked_add(FOOTER as u64));
     if index_at < HEADER as u64 || !index_at.is_multiple_of(ALIGN) || end != Some(len as u64) {
         return Err(layout("its index does not start aligned after the header and end at the footer", index_at));
@@ -970,9 +1001,6 @@ pub fn check_segment(bytes: &[u8]) -> Result<Described, StoreError> {
         if i > 0 && run[(i - 1) * ENTRY..(i - 1) * ENTRY + 32] >= run[i * ENTRY..i * ENTRY + 32] {
             return Err(layout("an entry is not after the one before it: the index is not sorted, each key once", at));
         }
-    }
-    if count > 0 && (bytes[32..64] != run[0..32] || bytes[64..96] != run[(count as usize - 1) * ENTRY..(count as usize - 1) * ENTRY + 32]) {
-        return Err(layout("its header's lowest or highest key is not its index's", 32));
     }
     Ok(Described { namespace: Namespace(u64_at(bytes, 8)), count, index_at, digest: claimed.0 })
 }
@@ -1012,16 +1040,9 @@ pub fn check_segment_par<P: Par, A: core::alloc::Allocator + Copy>(
         return Err(StoreError::Format { what: "a plain store's segment", found: found_format, wanted: SEGMENT_FORMAT });
     }
     let foot_start = len.saturating_sub(FOOTER);
-    let Some(foot) = bytes.get(foot_start..) else {
-        return Err(layout("its footer does not say what its header says: it is cut short or torn", foot_start.widen_to::<u64>()));
-    };
-    let count = bytes.get(16..20).and_then(|s| s.first_chunk::<4>().copied()).map_or(0, u32::from_le_bytes);
-    let index_at = bytes.get(24..32).and_then(|s| s.first_chunk::<8>().copied()).map_or(0, u64::from_le_bytes);
-    let foot_count = foot.get(4..8).and_then(|s| s.first_chunk::<4>().copied()).map_or(0, u32::from_le_bytes);
-    let foot_index_at = foot.get(8..16).and_then(|s| s.first_chunk::<8>().copied()).map_or(0, u64::from_le_bytes);
-    if foot.get(0..4) != Some(&FOOTER_MAGIC[..]) || foot_count != count || foot_index_at != index_at {
-        return Err(layout("its footer does not say what its header says: it is cut short or torn", foot_start.widen_to::<u64>()));
-    }
+    let foot = &bytes[foot_start..];
+    let count = footer_count(foot).ok_or_else(|| layout("its EOF footer is missing or torn", foot_start.widen_to::<u64>()))?;
+    let index_at = u64_at(foot, 8);
     let header_u64 = HEADER.widen_to::<u64>();
     let entry_u64 = ENTRY.widen_to::<u64>();
     let footer_u64 = FOOTER.widen_to::<u64>();
@@ -1108,14 +1129,6 @@ pub fn check_segment_par<P: Par, A: core::alloc::Allocator + Copy>(
         return Err(err);
     }
 
-    if count_usize > 0 {
-        let last_off = count_usize.saturating_sub(1).saturating_mul(ENTRY);
-        let first_ok = bytes.get(32..64) == run.get(0..32);
-        let last_ok = bytes.get(64..96) == run.get(last_off..last_off.saturating_add(32));
-        if !first_ok || !last_ok {
-            return Err(layout("its header's lowest or highest key is not its index's", 32));
-        }
-    }
     let ns_raw = bytes.get(8..16).and_then(|s| s.first_chunk::<8>().copied()).map_or(0, u64::from_le_bytes);
     Ok(Described { namespace: Namespace(ns_raw), count, index_at, digest: claimed.0 })
 }
@@ -1125,12 +1138,13 @@ pub fn check_segment_par<P: Par, A: core::alloc::Allocator + Copy>(
 /// plain segment's of this format or disagree. Untrusted until [`check_segment`] passes on the
 /// whole.
 pub fn describe(head: &[u8], foot: &[u8], len: u64) -> Option<Described> {
-    if head.len() != HEADER || foot.len() != FOOTER || head[0..4] != SEGMENT_MAGIC || u32_at(head, 4) != SEGMENT_FORMAT || foot[0..4] != FOOTER_MAGIC {
+    if head.len() != HEADER || head[0..4] != SEGMENT_MAGIC || u32_at(head, 4) != SEGMENT_FORMAT {
         return None;
     }
-    let (count, index_at) = (u32_at(head, 16), u64_at(head, 24));
+    let count = footer_count(foot)?;
+    let index_at = u64_at(foot, 8);
     let end = index_at.checked_add(u64::from(count) * ENTRY as u64)?.checked_add(FOOTER as u64)?;
-    (u32_at(foot, 4) == count && u64_at(foot, 8) == index_at && end == len).then(|| Described {
+    (index_at >= HEADER as u64 && index_at.is_multiple_of(ALIGN) && end == len && len <= SEGMENT_MOST).then(|| Described {
         namespace: Namespace(u64_at(head, 8)),
         count,
         index_at,
@@ -1150,6 +1164,7 @@ pub struct Segment {
     pub index_at: u64,
     pub count: u32,
     pub namespace: Namespace,
+    pub temperature: Temperature,
     /// The generation that added it: compaction prunes only what is older than a window.
     pub generation: u64,
     /// The machine boot it was written in or last checked whole in ([`super::core`]): a
@@ -1185,6 +1200,7 @@ impl Segment {
             index_at: described.index_at,
             count: described.count,
             namespace: described.namespace,
+            temperature: Temperature::Warm,
             generation: 0,
             boot: 0,
             local: true,
@@ -1247,7 +1263,7 @@ impl RowFields {
             len: seg.len,
             index_at: seg.index_at,
             count: seg.count,
-            flags: u32::from(seg.local) | u32::from(seg.published) << 1 | u32::from(seg.sealed) << 2,
+            flags: u32::from(seg.local) | u32::from(seg.published) << 1 | u32::from(seg.sealed) << 2 | u32::from(seg.temperature as u8) << 8,
             namespace: seg.namespace,
             generation: seg.generation,
             boot: seg.boot,
@@ -1277,12 +1293,12 @@ impl RowFields {
 /// ([`Manifest::decode`]), so a manifest its own open would refuse is never written; the flip
 /// that would write one is refused, naming the segment and what is wrong with its row.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub(crate) struct Row(RowFields);
+pub(crate) struct Row(RowFields, Temperature);
 
 impl Row {
     /// `fields` as a row of a manifest of generation `manifest`, in a store whose segments are
     /// at most `most` bytes: its [`shape`], a generation and a touch no newer than the
-    /// manifest's, flags at most 7. Else why not, with the values.
+    /// manifest's, well-formed status and temperature bits. Else why not, with the values.
     pub(crate) fn new(fields: RowFields, manifest: u64, most: u64) -> Result<Row, RowRefused> {
         shape(fields.len, fields.index_at, fields.count, most)?;
         if fields.generation > manifest {
@@ -1291,10 +1307,13 @@ impl Row {
         if fields.touched > manifest {
             return Err(RowRefused::NewerTouch { row: fields.touched, manifest });
         }
-        if fields.flags > 7 {
+        let Some(temperature) = Temperature::from_code(fields.flags >> 8) else {
+            return Err(RowRefused::Flags { flags: fields.flags });
+        };
+        if fields.flags & 0xF8 != 0 {
             return Err(RowRefused::Flags { flags: fields.flags });
         }
-        Ok(Row(fields))
+        Ok(Row(fields, temperature))
     }
 
     /// The segment the row names.
@@ -1310,6 +1329,7 @@ impl Row {
             published: it.flags & 2 != 0,
             sealed: it.flags & 4 != 0,
             namespace: it.namespace,
+            temperature: self.1,
             generation: it.generation,
             boot: it.boot,
             touched: it.touched,
@@ -1473,6 +1493,36 @@ pub(crate) struct Root {
     pub key: ContentId,
     pub generation: u64,
     pub expires_ns: u64,
+    pub fifo: RootFifo,
+}
+
+/// Two access bits and one queue bit. The manifest's root row order is FIFO order
+/// within each resident queue.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub(crate) struct RootFifo(u8);
+
+impl RootFifo {
+    const MAIN: u8 = 4;
+
+    pub(crate) const fn main(hits: u8) -> Self {
+        Self(Self::MAIN | hits)
+    }
+
+    pub(crate) const fn in_main(self) -> bool {
+        self.0 & Self::MAIN != 0
+    }
+
+    pub(crate) const fn hits(self) -> u8 {
+        self.0 & 3
+    }
+
+    pub(crate) const fn bits(self) -> u8 {
+        self.0
+    }
+
+    pub(crate) fn hit(&mut self) {
+        self.0 = (self.0 & Self::MAIN) | (self.hits() + 1).min(3);
+    }
 }
 
 /// No expiry: a root set with no life ([`super::core::Plain::root`]) or a lease never let go.
@@ -1506,6 +1556,8 @@ pub(crate) struct Manifest {
     pub segments: Vec<Segment>,
     segment_hash: crate::lthash::LtHash,
     pub roots: Vec<Root>,
+    /// Oldest first. A ghost stores only the digest of a probationary root's name.
+    pub root_ghosts: Vec<ContentId>,
     pub leases: Vec<Lease>,
     pub retired: Vec<Retired>,
 }
@@ -1554,12 +1606,14 @@ impl Manifest {
     }
 
     /// Bytes 0..4 magic `BLPM`, 4..8 format, 8..16 generation, 16..20 segments `s`, 20..24
-    /// retired `r`, 24..28 roots `t`, 28..32 leases `l`; then `s` x 88 (digest 32, length u64,
-    /// index offset u64, entries u32, flags u32 (1 here, 2 published, 4 sealed), namespace u64,
+    /// retired `r`, 24..28 roots `t`, 28..32 leases `l`, 32..36 ghosts `g`, 36..40
+    /// reserved; then `s` x 88 (digest 32, length u64,
+    /// index offset u64, entries u32, flags u32 (1 here, 2 published, 4 sealed, temperature at bit 8), namespace u64,
     /// generation u64, boot u64, touched u64), `r` x 24 (id u64, 1 for a log u32, the mark u32
     /// ([`LostMark::encode`]: zero for none, never set on a log), since ns u64), `l` x 48
     /// ([`Lease`]: holder, since, opened ns, expires ns, boot each u64; pid u32; zero u32), and
-    /// `t` roots, each 32 key, 8 generation, 8 expiry ns, 2 name length, the name's UTF-8, zeros
+    /// `g` x 32 ghost name digests followed by
+    /// `t` roots, each 32 key, 8 generation, 8 expiry ns, 2 name length, 1 FIFO state, the name's UTF-8, zeros
     /// to a multiple of 8. Little-endian. The compressed form replaces the magic with `BLPC`
     /// and keeps format and generation in place, followed by the uncompressed total length
     /// (u32) and the rANS stream for the bytes after generation. The head CRC covers either
@@ -1570,7 +1624,7 @@ impl Manifest {
     /// refuse is [`StoreError::Row`] here, naming the segment, its row's byte and why, and no
     /// byte of the manifest is handed on.
     pub(crate) fn encode(&self, most: u64) -> Result<Vec<u8>, StoreError> {
-        let mut out = Vec::with_capacity_in(MANIFEST_HEADER + SEGMENT_ROW * self.segments.len() + 24 * self.retired.len() + LEASE_ROW * self.leases.len(), Global);
+        let mut out = Vec::with_capacity_in(MANIFEST_HEADER + SEGMENT_ROW * self.segments.len() + 24 * self.retired.len() + LEASE_ROW * self.leases.len() + 32 * self.root_ghosts.len(), Global);
         out.extend_from_slice(&MANIFEST_MAGIC);
         out.extend_from_slice(&FORMAT.to_le_bytes());
         out.extend_from_slice(&self.generation.to_le_bytes());
@@ -1578,6 +1632,8 @@ impl Manifest {
         out.extend_from_slice(&(self.retired.len() as u32).to_le_bytes());
         out.extend_from_slice(&(self.roots.len() as u32).to_le_bytes());
         out.extend_from_slice(&(self.leases.len() as u32).to_le_bytes());
+        out.extend_from_slice(&(self.root_ghosts.len() as u32).to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes());
         for (i, it) in self.segments.iter().enumerate() {
             let at = (MANIFEST_HEADER + SEGMENT_ROW * i) as u64;
             let row = Row::new(RowFields::of(it), self.generation, most).map_err(|why| StoreError::Row { generation: self.generation, segment: it.id, at, why })?;
@@ -1598,11 +1654,15 @@ impl Manifest {
             out.extend_from_slice(&it.pid.to_le_bytes());
             out.extend_from_slice(&0u32.to_le_bytes());
         }
+        for ghost in &self.root_ghosts {
+            out.extend_from_slice(&ghost.0);
+        }
         for root in &self.roots {
             out.extend_from_slice(&root.key.0);
             out.extend_from_slice(&root.generation.to_le_bytes());
             out.extend_from_slice(&root.expires_ns.to_le_bytes());
             out.extend_from_slice(&(root.name.len() as u16).to_le_bytes());
+            out.push(root.fifo.0);
             out.extend_from_slice(root.name.as_bytes());
             while !out.len().is_multiple_of(8) {
                 out.push(0);
@@ -1665,9 +1725,13 @@ impl Manifest {
         if bytes.len() < MANIFEST_HEADER {
             return Err(short());
         }
-        let (s, r, t, l) = (u32_at(bytes, 16) as usize, u32_at(bytes, 20) as usize, u32_at(bytes, 24) as usize, u32_at(bytes, 28) as usize);
+        let (s, r, t, l, g) = (u32_at(bytes, 16) as usize, u32_at(bytes, 20) as usize, u32_at(bytes, 24) as usize, u32_at(bytes, 28) as usize, u32_at(bytes, 32) as usize);
+        if u32_at(bytes, 36) != 0 {
+            return Err(bad("the manifest has non-zero reserved bits", 36));
+        }
         let rows = MANIFEST_HEADER.saturating_add(SEGMENT_ROW.saturating_mul(s)).saturating_add(24usize.saturating_mul(r));
-        let fixed = rows.saturating_add(LEASE_ROW.saturating_mul(l));
+        let ghost_at = rows.saturating_add(LEASE_ROW.saturating_mul(l));
+        let fixed = ghost_at.saturating_add(32usize.saturating_mul(g));
         // Even a root with an empty name occupies 56 bytes with padding.
         if bytes.len() < fixed || t > (bytes.len() - fixed) / 56 {
             return Err(short());
@@ -1716,22 +1780,27 @@ impl Manifest {
         let mut roots = Vec::with_capacity_in(t, Global);
         let mut at = fixed;
         for _ in 0..t {
-            if bytes.len() < at + 50 {
+            if bytes.len() < at + 51 {
                 return Err(short());
             }
             let key = id_at(bytes, at);
             let generation = u64_at(bytes, at + 32);
             let expires_ns = u64_at(bytes, at + 40);
             let len = u16::from_le_bytes([bytes[at + 48], bytes[at + 49]]) as usize;
-            let Some(name) = bytes.get(at + 50..at + 50 + len) else { return Err(short()) };
-            let name = core::str::from_utf8(name).map_err(|_| bad("a root's name is not UTF-8", at + 50))?.to_owned();
-            roots.push(Root { name, key, generation, expires_ns });
-            at = (at + 50 + len).div_ceil(8) * 8;
+            let fifo = RootFifo(bytes[at + 50]);
+            if fifo.0 > 7 {
+                return Err(bad("a root's FIFO state has non-zero reserved bits", at + 50));
+            }
+            let Some(name) = bytes.get(at + 51..at + 51 + len) else { return Err(short()) };
+            let name = core::str::from_utf8(name).map_err(|_| bad("a root's name is not UTF-8", at + 51))?.to_owned();
+            roots.push(Root { name, key, generation, expires_ns, fifo });
+            at = (at + 51 + len).div_ceil(8) * 8;
         }
         if at != bytes.len() {
             return Err(bad("its fields end before its last byte", at));
         }
         manifest.roots = roots;
+        manifest.root_ghosts = (0..g).map(|i| id_at(bytes, ghost_at + i * 32)).collect();
         manifest.leases = leases;
         manifest.retired = retired;
         Ok(manifest)
@@ -1913,14 +1982,52 @@ mod par_tests {
     use crate::plain::{par::{Serial, ShuffledPar}, test_root};
 
     #[test]
+    fn wire_magic_requires_format_bump() {
+        // Prevent-by-construction guard (Rule 54): incompatible wire magics must bump FORMAT / SEGMENT_FORMAT
+        // so an upgraded binary never writes new magic into an older store folder (`f6s3`).
+        const MIN_FORMAT_FOR_BLPC_AND_TEMPERATURE: u32 = 7;
+        const MIN_SEGMENT_FORMAT_FOR_EOF_FOOTER: u32 = 4;
+        const _: () = assert!(FORMAT >= MIN_FORMAT_FOR_BLPC_AND_TEMPERATURE);
+        const _: () = assert!(SEGMENT_FORMAT >= MIN_SEGMENT_FORMAT_FOR_EOF_FOOTER);
+
+        assert_eq!(PlaceName::THIS.as_str(), "f7s4");
+
+        // Decoding a BLPC manifest stamped with an older pre-7 format must be rejected.
+        let mut manifest = Manifest::default();
+        manifest.generation = 1;
+        manifest.retired.extend((0..256).map(|id| Retired { id, log: false, lost: None, since_ns: 1 }));
+        let mut blpc = manifest.encode(SEGMENT_MOST).unwrap();
+        assert_eq!(&blpc[..4], &COMPRESSED_MANIFEST_MAGIC);
+        blpc[4..8].copy_from_slice(&(MIN_FORMAT_FOR_BLPC_AND_TEMPERATURE - 1).to_le_bytes());
+        assert!(matches!(Manifest::decode(&blpc, SEGMENT_MOST), Err(StoreError::Format { found: 6, wanted: FORMAT, .. })));
+
+        // Every temperature EOF footer magic (`BLE0`/`BLE1`/`BLE2`) must require SEGMENT_FORMAT >= 4.
+        for (temp, expected_magic) in [
+            (Temperature::Cold, *b"BLE0"),
+            (Temperature::Warm, *b"BLE1"),
+            (Temperature::Hot, *b"BLE2"),
+        ] {
+            let sealed = seal_entries(Namespace::LOCAL, temp, &[], HEADER as u64, core::iter::empty::<(&[u8], u8)>());
+            assert_eq!(&sealed.footer[..4], &expected_magic);
+            assert_eq!(u32_at(&sealed.footer, 4), SEGMENT_FORMAT);
+            let mut stale = Vec::new_in(Global);
+            stale.extend_from_slice(&sealed.header);
+            stale.extend_from_slice(&sealed.footer);
+            let fstart = sealed.header.len();
+            stale[fstart + 4..fstart + 8].copy_from_slice(&(MIN_SEGMENT_FORMAT_FOR_EOF_FOOTER - 1).to_le_bytes());
+            assert!(matches!(check_segment(&stale), Err(StoreError::Format { found: 3, wanted: SEGMENT_FORMAT, .. })));
+        }
+    }
+
+    #[test]
     fn rans_manifest_codec_writes_and_reads_a_compressed_record() {
         let mut manifest = Manifest::default();
         manifest.generation = 17;
         manifest.retired.extend((0..256).map(|id| Retired { id, log: false, lost: None, since_ns: 17 }));
         let bytes = manifest.encode(SEGMENT_MOST).unwrap();
         assert_eq!(&bytes[..4], &COMPRESSED_MANIFEST_MAGIC);
-        assert_eq!(u32_at(&bytes, 4), 6);
-        assert_eq!(PlaceName::THIS.as_str(), "f6s3");
+        assert_eq!(u32_at(&bytes, 4), FORMAT);
+        assert_eq!(PlaceName::THIS.as_str(), "f7s4");
         assert!(bytes.len() * 2 < MANIFEST_HEADER + 256 * 24);
         assert_eq!(Manifest::decode(&bytes, SEGMENT_MOST).unwrap(), manifest);
         let mut malformed = bytes;
@@ -2039,12 +2146,14 @@ mod par_tests {
 
             let want = seal_entries(
                 ns,
+                Temperature::Hot,
                 entries.as_slice(),
                 index_at,
                 (0..entries.len()).map(|i| (slice_refs[i], pad_refs[i])),
             );
             let got_serial = seal_entries_par(
                 ns,
+                Temperature::Hot,
                 entries.as_slice(),
                 index_at,
                 |i| (slice_refs[i], pad_refs[i]),
@@ -2054,6 +2163,7 @@ mod par_tests {
             let par = ShuffledPar::from_seed(32, 0xdead_beef + case_idx as u64);
             let got_par = seal_entries_par(
                 ns,
+                Temperature::Hot,
                 entries.as_slice(),
                 index_at,
                 |i| (slice_refs[i], pad_refs[i]),

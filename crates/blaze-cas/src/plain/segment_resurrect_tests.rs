@@ -102,7 +102,7 @@ fn cfg<'f>(d: &str, n: u64, boot: u64, durable: bool, liveness: Liveness, root: 
         boot,
         nonce: 42_000 + n,
         durable,
-        machine: Vec::new_in(root),
+        machine: PlainConfig::empty_machine(root),
         writes,
         reads,
         liveness,

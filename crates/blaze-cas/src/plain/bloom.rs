@@ -997,7 +997,7 @@ mod tests {
             let at = bytes.len();
             bytes.extend_from_slice(&record);
             if i % 2 == 0 {
-                roots.push(Root { name: String::new(), key, generation: 1, expires_ns: u64::MAX });
+                roots.push(Root { name: String::new(), key, generation: 1, expires_ns: u64::MAX, fifo: Default::default() });
                 records.push((digest, at..bytes.len()));
             }
         }
@@ -1096,6 +1096,7 @@ mod tests {
             index_at: 0,
             count: 1,
             namespace: crate::plain::Namespace::LOCAL,
+            temperature: crate::plain::Temperature::Warm,
             generation: 1,
             boot: 1,
             local: true,

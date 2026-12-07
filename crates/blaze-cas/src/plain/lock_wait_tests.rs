@@ -46,7 +46,7 @@ fn cfg(nonce: u64, lock_step: LockStep, root: &Frame) -> PlainConfig<&Frame> {
         boot: 1,
         nonce,
         durable: false,
-        machine: Vec::new_in(root),
+        machine: PlainConfig::empty_machine(root),
         writes,
         reads,
         liveness: super::Liveness::Everything,

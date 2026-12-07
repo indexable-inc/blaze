@@ -36,8 +36,11 @@ fn lthash_incremental_matches_recompute() {
     let keys: [[u8; 32]; 32] = core::array::from_fn(|i| key(i as u64));
     let mut present = [false; 32];
     let tape = Tape::seeded(9128);
-    for _ in 0..10_000 {
-        let at = tape.below(keys.len() as u64, "multiset member") as usize;
+    // Visit the full and empty sets, toggling every key in both directions before the
+    // seeded mixed history. Recomputing a full hash on every step dominates the test cost.
+    let every_key_both_ways = (0..keys.len()).chain((0..keys.len()).rev());
+    let mixed = (0..512).map(|_| tape.below(keys.len() as u64, "multiset member") as usize);
+    for at in every_key_both_ways.chain(mixed) {
         if present[at] {
             left.remove(&keys[at]);
         } else {
