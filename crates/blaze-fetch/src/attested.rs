@@ -62,7 +62,7 @@ const SLSA_PREDICATE_DOMAIN: &[u8] = b"blaze-attested-slsa-v1\0";
 /// Domain separation prefix for local CAS lookup keys.
 const PREBUILT_CAS_DOMAIN: &[u8] = b"blaze-prebuilt-cas-v1\0";
 
-/// Build artifact payload shape produced by `.github/actions/publish-artifact`.
+/// Payload shape of a minimal build artifact attested by GitHub Actions.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum ArtifactKind {
     /// Standalone native executable built with `blaze build --aot-experimental` (`bin/<bin>`).
@@ -1272,7 +1272,7 @@ impl DebugForm for UnattestedReason {
 
 /// Structured warning emitted when `blaze run` refuses an unattested prebuilt artifact or finds no
 /// GitHub Actions attested prebuilt: the facts blaze-cli (`prebuilt_run::render_unattested`) draws
-/// as a warning with a fix box holding the `.github/actions/publish-artifact/action.yml` step.
+/// as a warning with a fix box showing the workflow steps for OIDC SLSA v1 build provenance.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub struct UnattestedWarning {
     pub source: PrebuiltSource,
@@ -1299,8 +1299,8 @@ impl UnattestedWarning {
 }
 
 /// One line for logs and error chains: `<source>: <reason> (package `p`, bin `b`, target `t`)`.
-/// A person's terminal gets blaze-cli's `prebuilt_run::render_unattested` (a coloured warning and a
-/// fix box with the `.github/actions/publish-artifact/action.yml` step), not this.
+/// In the terminal, blaze-cli's `prebuilt_run::render_unattested` draws a coloured warning and a
+/// fix box showing the GitHub Actions OIDC SLSA v1 workflow steps.
 impl Show for UnattestedWarning {
     fn show<P: Put + ?Sized>(&self, out: &mut P) {
         out.show(&self.source)

@@ -381,9 +381,8 @@ where
 
 /// Draws why `blaze run` is not running a prebuilt of `run_target`: a `warning` (building from
 /// source instead) or, when `refused` (`--require-attested`), an `error`; then the reason, and a
-/// green fix box with the copy-paste command and the publish workflow step, whose `with:` keys
-/// are `.github/actions/publish-artifact/action.yml`'s inputs 1-to-1. Colour, box and width come
-/// from `caps`; `Form::Lines` draws the same words with no escapes and no box (blaze-report).
+/// green fix box with the copy-paste command and GitHub Actions OIDC SLSA v1 workflow steps.
+/// Colour, box and width come from `caps`. `Form::Lines` draws the same words with no escapes or box.
 pub(crate) fn render_unattested(out: &mut AString<'_>, warning: &UnattestedWarning, refused: bool, run_target: &str, caps: Caps) {
     let (package, bin, target) = (warning.package.as_str(), warning.bin.as_str(), warning.target.as_str());
     let mut headline = FixedString::<384>::new();
@@ -401,21 +400,24 @@ pub(crate) fn render_unattested(out: &mut AString<'_>, warning: &UnattestedWarni
     let mut command = FixedString::<256>::new();
     let _ = if refused { command.str("blaze run ") } else { command.str("blaze run --from-source ") };
     let _ = command.str(run_target);
-    let (mut package_line, mut bin_line, mut target_line) = (FixedString::<128>::new(), FixedString::<128>::new(), FixedString::<128>::new());
-    let _ = package_line.str("      package: ").str(package);
-    let _ = bin_line.str("      bin: ").str(bin);
-    let _ = target_line.str("      target: ").str(target);
+    let mut package_bin_line = FixedString::<224>::new();
+    let _ = package_bin_line.str("      -p ").str(package).str(" --bin ").str(bin);
+    let mut target_line = FixedString::<128>::new();
+    let _ = target_line.str("      --target ").str(target);
     let workflow = [
         "permissions:",
-        "  contents: write",
+        "  contents: read",
         "  id-token: write",
         "  attestations: write",
         "steps:",
-        "  - uses: indexable-inc/blaze/.github/actions/publish-artifact@main",
-        "    with:",
-        package_line.as_str(),
-        bin_line.as_str(),
+        "  - run: >-",
+        "      blaze build --aot-experimental",
+        package_bin_line.as_str(),
         target_line.as_str(),
+        "      -o blaze-prebuilt",
+        "  - uses: actions/attest-build-provenance@v2",
+        "    with:",
+        "      subject-path: blaze-prebuilt",
     ];
     let options = [
         FixOption {
@@ -425,7 +427,7 @@ pub(crate) fn render_unattested(out: &mut AString<'_>, warning: &UnattestedWarni
             code_lines: &[],
         },
         FixOption {
-            label: "Publish an attested prebuilt (repo owner)",
+            label: "Build and attest a prebuilt (repo owner)",
             file_hint: ".github/workflows/release.yml",
             command: "",
             code_lines: &workflow,
@@ -3698,9 +3700,11 @@ mod tests {
         let text = lines.as_str();
         assert!(!text.contains('\x1b') && !text.contains('╭') && !text.contains('│'), "{text}");
         assert!(text.starts_with("warning: no attested prebuilt of `demo-cli` for "), "{text}");
-        assert!(text.contains("uses: indexable-inc/blaze/.github/actions/publish-artifact@main"), "{text}");
+        assert!(text.contains("uses: actions/attest-build-provenance@v2"), "{text}");
         assert!(text.contains("blaze run --from-source github:indexable-inc/demo-cli"), "{text}");
-        assert!(text.contains("package: demo-cli") && text.contains("bin: demo-cli"), "{text}");
+        assert!(text.contains("blaze build --aot-experimental"), "{text}");
+        assert!(text.contains("-p demo-cli --bin demo-cli"), "{text}");
+        assert!(text.contains("--target ") && text.contains(SAMPLE_TARGET), "{text}");
         // The fix it prints parses: `--from-source` is a `blaze run` flag (main.rs `parse_flags`).
         // `--require-attested`: an error, and the fix drops the flag.
         let mut refused = AString::new_in(heap.alloc());

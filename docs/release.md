@@ -41,15 +41,15 @@ availability, not for content.
 A version is one release for good, and a native archive's name carries its hash (a rebuild gets
 a new name), so the immutable keys never change bytes and are cached at the edge and by clients.
 
-`.github/scripts/r2.py` owns the layout: `release.yaml` invokes it directly with `"run": true, "s3": true`
-to upload release assets and channel pointers via R2's S3-compatible API (`aws s3api put-object`,
-using `R2_ENDPOINT`, `R2_ACCESS_KEY_ID`, and `R2_SECRET_ACCESS_KEY`). Without `"run": true`, it
-prints `wrangler r2 object put` commands for `llvm.yaml` (`cloudflare/wrangler-action`). By hand,
-either with the `R2_*` env vars set or logged in with `wrangler login`, `"run": true` puts them
-itself, which is how a published release gets there:
+`scripts-release/src/bin/r2_put.rs` owns the layout. The `release.yaml` workflow invokes
+`$BLAZE_SCRIPTS/r2_put` through `.github/scripts/release-publish.sh` with `"run": true` to upload
+release assets and channel pointers directly to R2. The uploader signs requests with pure-Rust AWS
+SigV4 and streams uploads through `curl` using `R2_ENDPOINT`, `R2_ACCESS_KEY_ID`, and
+`R2_SECRET_ACCESS_KEY`. A dry run without `"run": true` prints the planned `PUT` list.
+To backfill an existing release, set those variables and run these commands.
 
     gh release download v0.2 -R indexable-inc/blaze -D out
-    python3 -I .github/scripts/r2.py '{"kind": "release", "tag": "v0.2", "dir": "out", "run": true}'
+    blaze run -q -p scripts-release --bin r2_put -- '{"kind": "release", "tag": "v0.2", "dir": "out", "run": true}'
 
 R2 holds every release from v0.20261105.1 on (.1 and .4, the pin on 2026-11-05), v0.20261027.0
 (stable on 2026-11-05) and LLVM 23.1.4 at e152d9fa2bc2. A pin to an older release fails until it

@@ -24,7 +24,7 @@ case "$job" in
     ;;
   release)
     pkg="scripts-release"
-    bins=$(printf '%s\n' library_archive toolchain_cut)
+    bins=$(printf '%s\n' library_archive r2_put toolchain_cut)
     ;;
   scripts)
     pkg="scripts"
@@ -34,6 +34,7 @@ case "$job" in
       {
         echo gate
         echo blaze_scripts
+        echo changed
         sed -nE 's/.*\$BLAZE_SCRIPTS\/([A-Za-z0-9_-]+).*/\1/p' tools/gate.txt
         sed -nE 's/^[[:space:]]*\("([a-z0-9_]+)",[[:space:]]+[a-z0-9_]+::run_cli\),$/\1/p' scripts/src/bin/blaze_scripts.rs
       } | LC_ALL=C sort -u
