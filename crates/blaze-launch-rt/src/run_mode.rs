@@ -88,7 +88,7 @@ use blaze_launch::wire::run::{
 };
 use blaze_launch::wire::tier_up::{TierUpDown, TierUpReady, TierUpRequest, TierUpUp, is_tier_up_frame};
 use blaze_launch::wire::{RecordId, WireError, split};
-use blaze_launch::{Slot, Thread, Tier, Txn};
+use blaze_launch::{MOST_BOOT_IMAGE_BYTES, Slot, Thread, Tier, Txn};
 use blaze_own::{AVec, Alloc, Vec};
 use blaze_own::cap;
 use blaze_run::first_call::{self, Do, FirstCall, Woken};
@@ -3895,12 +3895,7 @@ pub fn run<S: RecordSource + RecordFiles + Sync, B: Bind + Send>(
                 // `atexit` functions and TLS destructors, which are its code and may trigger
                 // demand-compilation through the live control thread.
                 core::mem::forget(me);
-                #[cfg(target_os = "macos")]
-                blaze_sys::posix::signal::exit(status);
-                // SAFETY: ends the process as a C program's return from `main` does; `fd` and
-                // every mapping end with it.
-                #[cfg(target_os = "linux")]
-                unsafe { blaze_sys::posix::signal::exit(status) }
+                exit_guest(status)
             }
             (EntryExit::Unwound, End::Exit) => {
                 // An uncaught guest panic unwound out of the entry (for instance a failing
@@ -4071,6 +4066,59 @@ static THREAD_EVENTS: AtomicU64 = AtomicU64::new(0);
 /// What the control thread hands the first thread: the entry's thunk, the words' owner and the
 /// native library loaded (its initializers are the first thread's to run), or why the program
 /// cannot start.
+/// Reads the entry symbol and calling convention of a verified bundle payload.
+pub fn bundle_start(bytes: &[u8]) -> Result<Start, RunModeError> {
+    let (flags, entry) = boot_image_rt::image_header(bytes)?;
+    let form = match flags & (blaze_launch::BUNDLE_C_MAIN_IMAGE_FLAG | blaze_launch::BUNDLE_HOSTED_IMAGE_FLAG) {
+        0 => EntryForm::Unit,
+        blaze_launch::BUNDLE_C_MAIN_IMAGE_FLAG => EntryForm::CMain,
+        blaze_launch::BUNDLE_HOSTED_IMAGE_FLAG => EntryForm::Hosted,
+        _ => return Err(RunModeError::BootImage { why: "BZBI01 names two bundled entry calling conventions" }),
+    };
+    Ok(Start { entry, form })
+}
+
+/// Installs a complete BZBI01 image and runs its entry on the initial thread.
+///
+/// The caller checks the bundle digest before calling. The only outside symbols are
+/// those available in the process's loaded system libraries or owned by the launcher.
+pub fn run_bundle(
+    bytes: std::vec::Vec<u8>,
+    start: Start,
+    handed: Handed,
+    queue: blaze_own::SharedAlloc<'static>,
+) -> Result<core::convert::Infallible, RunModeError> {
+    let (argc, argv) = match (start.form, handed) {
+        (EntryForm::CMain, Handed::CMain) => process_args(),
+        (EntryForm::Unit, Handed::Unit) | (EntryForm::Hosted, Handed::Hosted(_)) => (0, core::ptr::null()),
+        _ => return Err(RunModeError::BootImage { why: "BZBI01 entry calling convention disagrees with arguments" }),
+    };
+    let unwind = personality::run_registry(queue)?;
+    let alloc = queue.local();
+    let mut memory = NativeMemory::new(LauncherOwn::for_bundle(Dlsym), alloc, queue, unwind)?;
+    let mut mode = RunMode::new(alloc);
+    let mut acts = Vec::new_in(alloc);
+    let slot = mode.start(start.entry, &mut acts)?;
+    boot_image_rt::load_image_bytes(&bytes, start.entry, &mut mode, &mut memory, true)?;
+    drop(bytes);
+    drop(mode);
+    drop(acts);
+
+    match call_entry_with(memory.thunk(slot), handed, argc, argv) {
+        EntryExit::Returned(status) => exit_guest(status),
+        EntryExit::Unwound => crate::observe::abort_process(),
+    }
+}
+
+fn exit_guest(status: i32) -> ! {
+    // Keep every code mapping live while C exit runs the guest's atexit handlers.
+    #[cfg(target_os = "macos")]
+    blaze_sys::posix::signal::exit(status);
+    // SAFETY: Ends the process as a C program's return from main does.
+    #[cfg(target_os = "linux")]
+    unsafe { blaze_sys::posix::signal::exit(status) }
+}
+
 type Ready = Result<(u64, std::sync::Arc<crate::table::Shared>, Option<crate::native_lib::Loaded>), RunModeError>;
 
 /// How long the control thread waits for the parent's `Native` when the start names a library
@@ -5215,7 +5263,6 @@ mod boot_image_rt {
     const SLOT_FLAG_NO_TIERUP: u32 = 1 << 1;
     const SLOT_FLAGS_KNOWN: u32 = SLOT_FLAG_OPT | SLOT_FLAG_NO_TIERUP;
 
-    const MOST_IMAGE_BYTES: usize = 512 << 20;
     const MOST_OUTSIDE_TEXT: usize = 4 << 20;
     const MOST_FIXES: usize = 1 << 22;
     const MOST_UNWIND_SPANS: usize = 1 << 20;
@@ -5270,7 +5317,7 @@ mod boot_image_rt {
             .map_err(|_| err("open failed for BLAZE_LAUNCH_IMAGE"))?;
         let stat = proc::stat_fd(fd.fd()).map_err(|_| err("image file size invalid or past cap"))?;
         let size = usize::try_from(stat.st_size).unwrap_or(0);
-        if size < HEADER_LEN || size > MOST_IMAGE_BYTES {
+        if size < HEADER_LEN || size > MOST_BOOT_IMAGE_BYTES {
             return Err(err("image file size invalid or past cap"));
         }
         // SAFETY: private read-only mapping of an open regular file descriptor; kernel picks
@@ -5303,13 +5350,8 @@ mod boot_image_rt {
         pub(super) unwind_spans: &'b [u8],
     }
 
-    pub(super) fn parse_image<'b>(
-        bytes: &'b [u8],
-        expected_entry: CodeSymbol,
-        page_size: usize,
-        layout: &Layout,
-    ) -> Result<ParsedImage<'b>, RunModeError> {
-        if bytes.len() < HEADER_LEN || bytes.len() > MOST_IMAGE_BYTES {
+    pub(super) fn image_header(bytes: &[u8]) -> Result<(u32, CodeSymbol), RunModeError> {
+        if bytes.len() < HEADER_LEN || bytes.len() > MOST_BOOT_IMAGE_BYTES {
             return Err(err("image length out of bounds"));
         }
         if bytes[..8] != MAGIC {
@@ -5319,10 +5361,23 @@ mod boot_image_rt {
             return Err(err("unsupported BZBI01 version"));
         }
         let flags = read_u32(bytes, 12)?;
-        if flags & !(FLAG_HAS_TLS | FLAG_CLOSED_PREFIX | FLAG_OPT_PROMOTED) != 0 {
+        let bundle_flags = blaze_launch::BUNDLE_C_MAIN_IMAGE_FLAG | blaze_launch::BUNDLE_HOSTED_IMAGE_FLAG;
+        if flags & !(FLAG_HAS_TLS | FLAG_CLOSED_PREFIX | FLAG_OPT_PROMOTED | bundle_flags) != 0 {
             return Err(err("unknown BZBI01 header flags"));
         }
-        if bytes[48..80] != expected_entry.0 {
+        let mut entry = [0; 32];
+        entry.copy_from_slice(&bytes[48..80]);
+        Ok((flags, CodeSymbol(entry)))
+    }
+
+    pub(super) fn parse_image<'b>(
+        bytes: &'b [u8],
+        expected_entry: CodeSymbol,
+        page_size: usize,
+        layout: &Layout,
+    ) -> Result<ParsedImage<'b>, RunModeError> {
+        let (flags, entry) = image_header(bytes)?;
+        if entry != expected_entry {
             return Err(err("entry symbol does not match BLAZE_LAUNCH_ENTRY"));
         }
         let img_page = usize::try_from(read_u32(bytes, 80)?).map_err(|_| err("page_size overflow"))?;
@@ -5477,6 +5532,16 @@ mod boot_image_rt {
         // SAFETY: `guard.ptr..guard.ptr + guard.len` is a valid read-only private mapping alive
         // until `guard` drops at the end of this function.
         let raw = unsafe { core::slice::from_raw_parts(guard.ptr.as_ptr(), guard.len) };
+        load_image_bytes(raw, expected_entry, mode, memory, false)
+    }
+
+    pub(super) fn load_image_bytes<B: Bind>(
+        raw: &[u8],
+        expected_entry: CodeSymbol,
+        mode: &mut RunMode<'_>,
+        memory: &mut NativeMemory<'_, B>,
+        standalone: bool,
+    ) -> Result<(), RunModeError> {
         let page = crate::sys::page().map_err(RunModeError::Sys)?;
         let img = parse_image(raw, expected_entry, page, &memory.layout)?;
 
@@ -5658,6 +5723,9 @@ mod boot_image_rt {
                     ));
                 }
             } else {
+                if standalone {
+                    return Err(err("bundled BZBI01 contains an unplaced function slot"));
+                }
                 if (slot_flags & SLOT_FLAGS_KNOWN) != 0 {
                     return Err(err("slot tier-up flag set on stubbed BZBI01 slot"));
                 }

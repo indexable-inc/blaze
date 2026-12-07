@@ -1633,7 +1633,7 @@ fn write_image_par<R: ExportRunner>(
     }
     bytes::pad(&mut link, 8);
     let strtab_len = u64_of(link.len(), "the Mach-O string table size")? - strtab_at;
-    bytes::pad(&mut link, 16);
+    bytes::pad(&mut link, sign::ALIGNMENT);
     let link_pre_sig = u64_of(link.len(), "__LINKEDIT")?;
     let code_limit = link_off + link_pre_sig;
     let sig_len = sign::len(identifier, code_limit);
@@ -2100,7 +2100,7 @@ fn inspect_macho_for_patch(
     // Validate `LC_CODE_SIGNATURE` (`CS_SuperBlob` + `CS_CodeDirectory` SHA-256 slot table).
     let (sig_off, sig_size) = sig_cmd.ok_or(PatchSkipReason::SignatureMissing)?;
     let sig_end = sig_off.checked_add(sig_size).ok_or(PatchSkipReason::SignatureMissing)?;
-    if !sig_off.is_multiple_of(16) || sig_end != image.len() || text_sect_end > sig_off || cmds_end > sig_off {
+    if !sig_off.is_multiple_of(sign::ALIGNMENT) || sig_end != image.len() || text_sect_end > sig_off || cmds_end > sig_off {
         return Err(PatchSkipReason::SignatureMissing);
     }
     let sig_blob = image.get(sig_off..sig_end).ok_or(PatchSkipReason::SignatureMissing)?;
