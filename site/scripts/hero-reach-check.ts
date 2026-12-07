@@ -62,7 +62,8 @@ const HANDS = ['L', 'R'] as const;
 /** The parts whose acts use the hands: every act of its own, the palm spell, the scenes with hands in them, the works. */
 const PARTS: Part[] = [...robotActParts(), spellPart('palm'), ...sceneParts(['pet', 'comfort', 'greet', 'thorn']), ...worksParts()];
 /** One act's hand over a part: its miss at the middle and at p95, its longest run over `MISS` (seconds), its steps. */
-type Entry = { key: string; p50: number; p95: number; over: number; steps: number; worstAt: string };
+/** An act hand as measured (`note`: in the baseline, why an entry was raised by hand). */
+type Entry = { key: string; p50: number; p95: number; over: number; steps: number; worstAt: string; note?: string };
 type Baseline = { entries: Entry[] };
 
 layWorld();

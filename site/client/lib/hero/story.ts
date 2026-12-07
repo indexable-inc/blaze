@@ -31,7 +31,7 @@ import { THORN } from './foxacts';
 import { flicker, reelsAt } from './motion';
 import { ABONE, foxBones, robotBones } from './rig';
 import { CLEAR, DAY, type Weather, hour, weatherAt } from './sky';
-import { type Fns, headOf, read, write } from './state';
+import { type Fns, type WriteOpts, fits, headOf, read, write } from './state';
 import { BONE, BONES, C, FLOOR, KETTLE_SPOUT, PLACES, SCREEN, STOVE, onDesk } from './world';
 
 export { DAY } from './sky';
@@ -184,26 +184,38 @@ function recordTick(): number {
 /**
  * The opening's record (scripts/pictures.ts `state`, made with the still by scripts/hero-shot.ts): the simulation
  * walked to `recordTick`, as bytes against a reference begun as `restore` begins one; its head is that step and the
- * opening's. `omit` plants a fault (state.ts `WriteOpts.omit`). Two more simulations, one walked and one begun,
- * tell the record what is shared.
+ * opening's. `plant` plants a fault (state.ts `WriteOpts.omit`, `WriteOpts.short`). Two more simulations, one walked
+ * and one begun, tell the record what is shared.
  */
-export function opening(omit?: string): Uint8Array {
+export function opening(plant: Pick<WriteOpts, 'omit' | 'short'> = {}): Uint8Array {
 	const at = recordTick();
 	const drop = "the next step makes both walkers' routines anew (story.ts `recordTick`)";
-	return write(walkedTo(at), { ref: reference(), apart: [walkedTo(at), reference()], fns: SIM_FNS, head: [at, OPENING_TICK], drop, ...(omit ? { omit } : {}) });
+	return write(walkedTo(at), { ref: reference(), apart: [walkedTo(at), reference()], fns: SIM_FNS, head: [at, OPENING_TICK], drop, ...plant });
 }
 /**
  * The page's simulation made the record's (`opening`), from which it is walked on to the opening instead of from the
- * start; false when `time` is not the opening's (the page walks from the start then). Throws when the record is not
- * of this code's opening or does not fit this code (state.ts `read`).
+ * start; false when `time` is not the opening's, and false, saying why on the console, when the record is not of this
+ * code's opening or does not fit this code (state.ts `fits`, checked before any of it is read): the page walks from
+ * the start then, slower and the same. Never throws: a stale record costs the page time, not its picture.
  */
 export function restore(rec: Uint8Array, time: number): boolean {
 	if (Math.max(0, Math.round(time / DT)) !== OPENING_TICK) return false;
-	const [at, to] = headOf(rec);
-	if (to !== OPENING_TICK || !(at! < OPENING_TICK)) throw new Error(`story: a record for step ${to} (from ${at}), and this code's opening is step ${OPENING_TICK}`);
 	const s = reference();
-	read(rec, s);
-	if (s.tick !== at) throw new Error(`story: a record whose simulation is at step ${s.tick}, and its head says ${at}`);
+	const refuse = (why: string) => {
+		console.warn(`hero: the opening's record is refused, the simulation walked from the start: ${why}`);
+		return false;
+	};
+	const why = fits(rec, s);
+	if (why) return refuse(why);
+	const [at, to] = headOf(rec);
+	if (to !== OPENING_TICK || !(at! < OPENING_TICK)) return refuse(`story: a record for step ${to} (from ${at}), and this code's opening is step ${OPENING_TICK}`);
+	try {
+		// (Its layout was held to this code's above; what else does not fit, read names.)
+		read(rec, s, true);
+	} catch (e) {
+		return refuse(e instanceof Error ? e.message : String(e));
+	}
+	if (s.tick !== at) return refuse(`story: a record whose simulation is at step ${s.tick}, and its head says ${at}`);
 	sim = s;
 	rehearsed = '|';
 	return true;
