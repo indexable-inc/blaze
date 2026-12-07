@@ -33,7 +33,7 @@ use crate::pass::{BRK_DIV_OVERFLOW, BRK_DIV_ZERO, BRK_UNREACHABLE};
 use super::CallMode;
 use super::mfunc::{
     AddrMode, DEFAULT_RET_LIVE_GPRS, FpAluOp, LogicalKind, MBlock, MCond, MExt, MFunc, MFuncOpts,
-    MInst, MInstFlags, MNoteKind, MOp, MReg, MemSize, PReg, VReg, VRegClass, mencode_preverified,
+    MInst, MInstFlags, MNoteKind, MOp, MReg, MShift, MemSize, PReg, VReg, VRegClass, mencode_preverified,
     mverify,
 };
 use super::misel::{
@@ -49,12 +49,13 @@ use super::misel::{
     emit_scalar_minmax_raw, emit_scalar_mul_raw, emit_scalar_neg_raw, emit_scalar_not_raw,
     emit_scalar_overflow_raw, emit_scalar_rotate_const_raw, emit_scalar_rotate_var_raw,
     emit_scalar_sat_arith_raw, emit_scalar_shift_const_raw, emit_scalar_shift_var_raw,
-    emit_scalar_store_raw, emit_sign_extend_raw, emit_sp_plus_off_raw, emit_tls_addr_raw,
-    float_cond_to_mcond, insert_prologue_epilogue, int_bits, is_scalar_fp, is_scalar_int_or_ptr,
+    emit_scalar_store_raw, emit_sign_extend_raw, emit_tls_addr_raw,
+    fits_base_off_checked, float_cond_to_mcond, insert_prologue_epilogue, int_bits, is_scalar_fp, is_scalar_int_or_ptr,
     is_supported_scalar, lookup_lir_call_clobbers, map_encode_err, map_mra_err, mem_size_for_ty,
     mverify_refusal, sign_extend_u64, swap_int_cond, vreg_class_for_ty,
 };
-use super::mra::{MRaOpts, MRaStats, allocate_mfunc_fast};
+use super::mra::{MRaOpts, MRaStats};
+use super::mra::mra_fast::{allocate_mfunc_fast_with_traffic, allocate_mfunc_tpde_forward};
 
 const NONE_U32: u32 = u32::MAX;
 const MOST_SLOT_ALIGN: u8 = 12;
@@ -99,6 +100,17 @@ pub struct DirectIselOpts<'a> {
     pub call_clobbers: &'a [(u32, CallClobbers)],
     pub internal_fast: bool,
     pub verify_intermediate: bool,
+    pub ra_mode: DirectRaMode,
+}
+
+/// Register allocation strategy for the direct sink.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum DirectRaMode {
+    #[default]
+    TpdeRefcount,
+    /// Keep local assignments until eviction and retain local spill homes for comparison.
+    TpdeNoLastUseFree,
+    LegacyFast,
 }
 
 impl<'a> DirectIselOpts<'a> {
@@ -111,6 +123,7 @@ impl<'a> DirectIselOpts<'a> {
             call_clobbers: &[],
             internal_fast: false,
             verify_intermediate: cfg!(debug_assertions),
+            ra_mode: DirectRaMode::TpdeRefcount,
         }
     }
 }
@@ -124,6 +137,15 @@ pub struct DirectIselStats {
     /// Always `0`: `DirectFastIselSink` allocates zero LIR op/flag/ty/data/extra/attr/loc `Vec`s.
     pub lir_op_allocs: u32,
     pub slot_fixups_patched: u32,
+    pub spills: u32,
+    pub reloads: u32,
+    pub spill_slots: u32,
+    pub spill_bytes: u32,
+    pub frame_bytes: u32,
+    pub freed_on_last_use: u32,
+    pub recycled_spill_slots: u32,
+    pub folded_addrs: u32,
+    pub folded_imms: u32,
 }
 
 /// Final native AArch64 code record and metadata produced by [`DirectFastIselSink`].
@@ -163,31 +185,70 @@ const CONST_NONE: u8 = 0;
 const CONST_INT: u8 = 1;
 const CONST_FP: u8 = 2;
 
-/// One compact per-`Value` record (`24` bytes) replacing LIR's 9 op columns + `InstSelSoa` +
+/// One compact per-`Value` record replacing LIR's 9 op columns + `InstSelSoa` +
 /// `InstLowerSoa` completely.
 #[derive(Clone, Copy)]
 struct ValEntry {
     ty: Ty,
     const_kind: u8,
+    index_uxtw: bool,
     vreg: u32,
     call_ret_off: u32,
+    deferred: u32,
     const_bits: u64,
 }
 
 impl ValEntry {
     #[inline]
     const fn empty(ty: Ty) -> Self {
-        Self { ty, const_kind: CONST_NONE, vreg: NONE_U32, call_ret_off: NONE_U32, const_bits: 0 }
+        Self {
+            ty,
+            const_kind: CONST_NONE,
+            index_uxtw: false,
+            vreg: NONE_U32,
+            call_ret_off: NONE_U32,
+            deferred: NONE_U32,
+            const_bits: 0,
+        }
     }
 }
 
-/// Symbolic `Op::SlotAddr` instruction patched once final `max_outgoing_args` is known.
+/// A normalized, side-effect-free expression with operands available at its definition.
 #[derive(Clone, Copy)]
-struct SlotFixup {
-    inst: MInst,
+enum AddressRecipe {
+    Slot { slot: SlotId, disp: i64 },
+    BaseDisp { base: MReg, disp: i64 },
+    BaseIdx { base: MReg, idx: ScaledIndex },
+}
+
+#[derive(Clone, Copy)]
+struct ScaledIndex {
+    reg: MReg,
+    shift: u8,
+    uxtw: bool,
+}
+
+#[derive(Clone, Copy)]
+enum DeferredRecipe {
+    Address(AddressRecipe),
+    Shift(ScaledIndex),
+}
+
+#[derive(Clone, Copy)]
+struct DeferredDef {
+    anchor: MInst,
     block: MBlock,
-    dst: VReg,
+    recipe: DeferredRecipe,
+    dst: Option<VReg>,
+}
+
+/// Stack memory instruction patched once final outgoing-argument size is known.
+#[derive(Clone, Copy)]
+struct SlotMemFixup {
+    inst: MInst,
     slot: SlotId,
+    disp: i64,
+    size: MemSize,
 }
 
 /// Deferred critical-edge trampoline (`ParallelCopy` + `B target`) appended after regular blocks.
@@ -206,7 +267,7 @@ struct DeferredSplit {
 /// Deforested streaming AArch64 instruction selector implementing [`blaze_lir::LirSink`].
 ///
 /// Lowers each [`LirSink::push_op_with_tables`] directly into a single frame-arena [`MFunc`],
-/// then runs `allocate_mfunc_fast -> insert_prologue_epilogue -> mverify(PostRa) ->
+/// then runs `allocate_mfunc_tpde_forward -> insert_prologue_epilogue -> mverify(PostRa) ->
 /// mencode_preverified` in [`LirSink::finish`].
 pub struct DirectFastIselSink<'a> {
     names: &'a dyn Names,
@@ -251,7 +312,8 @@ pub struct DirectFastIselSink<'a> {
     slots_cursor: u32,
     most_slot_align: u32,
     max_outgoing_args: u32,
-    slot_fixups: Vec<SlotFixup, Alloc<'a>>,
+    slot_mem_fixups: Vec<SlotMemFixup, Alloc<'a>>,
+    deferred_defs: Vec<DeferredDef, Alloc<'a>>,
 
     // Edge splits & shared trap blocks.
     deferred_splits: Vec<DeferredSplit, Alloc<'a>>,
@@ -265,6 +327,8 @@ pub struct DirectFastIselSink<'a> {
     has_calls: bool,
     uses_fp: bool,
     lir_ops_streamed: u32,
+    folded_addrs: u32,
+    folded_imms: u32,
     error: Option<DirectIselError>,
 }
 
@@ -311,7 +375,8 @@ impl<'a> DirectFastIselSink<'a> {
             slots_cursor: 0,
             most_slot_align: 16,
             max_outgoing_args: 0,
-            slot_fixups: Vec::new_in(alloc),
+            slot_mem_fixups: Vec::new_in(alloc),
+            deferred_defs: Vec::new_in(alloc),
             deferred_splits: Vec::new_in(alloc),
             deferred_split_pairs: Vec::new_in(alloc),
             div_zero_trap: None,
@@ -321,6 +386,8 @@ impl<'a> DirectFastIselSink<'a> {
             has_calls: false,
             uses_fp: false,
             lir_ops_streamed: 0,
+            folded_addrs: 0,
+            folded_imms: 0,
             error: None,
         }
     }
@@ -409,10 +476,98 @@ impl<'a> DirectFastIselSink<'a> {
         self.vals.get(val.index()).and_then(|e| (e.const_kind == CONST_INT).then_some(e.const_bits))
     }
 
+    fn bind_folded_const(&mut self, val: Value, bits: u64) {
+        let entry = &mut self.vals[val.index()];
+        entry.const_kind = CONST_INT;
+        entry.const_bits = bits & bit_mask(int_bits(entry.ty));
+        self.folded_imms += 1;
+    }
+
+    fn fold_binary_consts(&mut self, val: Value, op: Op, a: Value, b: Value) -> bool {
+        let (Some(a), Some(b)) = (self.get_const_u64(a), self.get_const_u64(b)) else {
+            return false;
+        };
+        let result = match op {
+            Op::Add => a.wrapping_add(b),
+            Op::Sub => a.wrapping_sub(b),
+            Op::Mul => a.wrapping_mul(b),
+            Op::And => a & b,
+            Op::Or => a | b,
+            Op::Xor => a ^ b,
+            _ => unreachable!("constant ALU fold"),
+        };
+        self.bind_folded_const(val, result);
+        true
+    }
+
+    fn defer_def(&mut self, val: Value, recipe: DeferredRecipe) {
+        let index = u32_of(self.deferred_defs.len()).unwrap_or(NONE_U32);
+        let anchor = MInst(u32_of(self.mfunc.ops.len()).unwrap_or(NONE_U32));
+        self.deferred_defs.push(DeferredDef { anchor, block: self.cur_mblk, recipe, dst: None });
+        self.vals[val.index()].deferred = index;
+    }
+
+    fn deferred_here(&self, val: Value) -> Option<DeferredRecipe> {
+        let entry = self.vals.get(val.index())?;
+        let def = self.deferred_defs.get(to_idx(entry.deferred))?;
+        (def.block == self.cur_mblk).then_some(def.recipe)
+    }
+
+    fn scaled_index(&mut self, val: Value) -> ScaledIndex {
+        if let Some(DeferredRecipe::Shift(idx)) = self.deferred_here(val) {
+            return idx;
+        }
+        let uxtw = self.vals[val.index()].index_uxtw;
+        ScaledIndex { reg: self.get_val(val, false), shift: 0, uxtw }
+    }
+
+    fn memory_addr(
+        &mut self,
+        ptr: Value,
+        off: i64,
+        size: MemSize,
+    ) -> (AddrMode, Option<(SlotId, i64)>) {
+        let folded = match self.deferred_here(ptr) {
+            Some(DeferredRecipe::Address(AddressRecipe::Slot { slot, disp })) => {
+                disp.checked_add(off).map(|total| (AddrMode::BaseOff { base: MReg::SP, off: 0 }, Some((slot, total))))
+            }
+            Some(DeferredRecipe::Address(AddressRecipe::BaseDisp { base, disp })) => {
+                disp.checked_add(off).and_then(|total| fits_base_off_checked(total, size))
+                    .map(|off| (AddrMode::BaseOff { base, off }, None))
+            }
+            Some(DeferredRecipe::Address(AddressRecipe::BaseIdx { base, idx }))
+                if off == 0 && (idx.shift == 0 || idx.shift == size.scale_shift()) =>
+            {
+                let addr = if idx.uxtw {
+                    AddrMode::UxtwIdx { base, idx: idx.reg, shift: idx.shift }
+                } else {
+                    AddrMode::ScaledIdx { base, idx: idx.reg, shift: idx.shift }
+                };
+                Some((addr, None))
+            }
+            _ => None,
+        };
+        if let Some(addr) = folded {
+            self.folded_addrs += 1;
+            return addr;
+        }
+        let base = self.get_val(ptr, false);
+        (emit_addr_base_off_raw(&mut self.mfunc, base, off, size), None)
+    }
+
     fn get_val(&mut self, val: Value, allow_xzr: bool) -> MReg {
         let entry = self.vals.get(val.index()).copied().unwrap_or(ValEntry::empty(Ty::NONE));
         if entry.vreg != NONE_U32 {
             return MReg::V(VReg(entry.vreg));
+        }
+        if entry.deferred != NONE_U32 {
+            let dst = if let Some(dst) = self.alloc_res_vreg(val, entry.ty) {
+                dst
+            } else {
+                unreachable!("deferred definitions have scalar register types");
+            };
+            self.deferred_defs[to_idx(entry.deferred)].dst = Some(dst);
+            return MReg::V(dst);
         }
         if entry.const_kind == CONST_INT {
             if allow_xzr && entry.const_bits == 0 {
@@ -1029,103 +1184,115 @@ impl<'a> DirectFastIselSink<'a> {
         (v0, v1)
     }
 
-    /// Patches symbolic `Op::SlotAddr` instructions once final `max_outgoing_args` is known.
-    fn resolve_slot_fixups(&mut self) -> Result<u32, DirectIselError> {
-        if self.slot_fixups.is_empty() {
-            return Ok(0);
-        }
-        let base_off = self.max_outgoing_args;
-        let mut need_rebuild = false;
-        let mut patched = 0u32;
-        for i in 0..self.slot_fixups.len() {
-            let fix = self.slot_fixups[i];
-            let rel = self.slot_rel_offs.get(fix.slot.index()).copied().unwrap_or(0);
-            let abs_off = base_off.checked_add(rel).ok_or(DirectIselError::Tier(
-                TierError::TooLarge { tier: TierName::Optimizer, what: "local stack slots" },
-            ))?;
-            match super::FrameOffForm::of(abs_off) {
-                super::FrameOffForm::Low(lo) => {
-                    if let Some(op_slot) = self.mfunc.ops.get_mut(to_idx(fix.inst.0)) {
-                        *op_slot = MOp::AddImm {
-                            dst: MReg::V(fix.dst),
-                            rn: MReg::SP,
-                            imm12: lo,
-                            shift12: false,
-                            wide: true,
-                            sets_flags: false,
-                        };
-                    }
-                    patched += 1;
-                }
-                super::FrameOffForm::High(hi) => {
-                    if let Some(op_slot) = self.mfunc.ops.get_mut(to_idx(fix.inst.0)) {
-                        *op_slot = MOp::AddImm {
-                            dst: MReg::V(fix.dst),
-                            rn: MReg::SP,
-                            imm12: hi,
-                            shift12: true,
-                            wide: true,
-                            sets_flags: false,
-                        };
-                    }
-                    patched += 1;
-                }
-                super::FrameOffForm::HighLow(..) | super::FrameOffForm::Reg(_) => {
-                    need_rebuild = true;
-                }
+    /// Resolve recipes in machine order so every escaped value is defined at its original anchor.
+    fn resolve_deferred_defs(&mut self) -> u32 {
+        if self.deferred_defs.iter().all(|fix| fix.dst.is_none())
+            && self.slot_mem_fixups.iter().all(|fix| {
+                fits_base_off_checked(self.stack_recipe_off(fix.slot, fix.disp), fix.size).is_some()
+            })
+        {
+            for fix in self.slot_mem_fixups.iter() {
+                let off = self.stack_recipe_off(fix.slot, fix.disp);
+                let off = i32::try_from(off).expect("encodable stack memory displacement");
+                let addr = AddrMode::BaseOff { base: MReg::SP, off };
+                Self::patch_mem_addr(&mut self.mfunc.ops[to_idx(fix.inst.0)], addr);
             }
+            return u32_of(self.slot_mem_fixups.len()).unwrap_or(u32::MAX);
         }
-        if !need_rebuild {
-            return Ok(patched);
-        }
-        // Rare path (stack frame >= 4 KiB): expand 2-instruction `FrameOffForm` cleanly.
         let mut rebuilt = MFunc::new(MFuncOpts {
             os: self.mfunc.os,
             is_ssa: true,
             ret_live_gprs: self.mfunc.ret_live_gprs,
             alloc: self.alloc,
         });
-        for &cls in self.mfunc.vreg_class.iter() {
-            rebuilt.vreg_class.push(cls);
-        }
-        for &note in self.mfunc.notes.iter() {
-            rebuilt.notes.push(note);
-        }
-        for &p in self.mfunc.copy_pairs.iter() {
-            rebuilt.copy_pairs.push(p);
-        }
+        rebuilt.vreg_class.extend_from_slice(&self.mfunc.vreg_class);
+        rebuilt.notes.extend_from_slice(&self.mfunc.notes);
+        rebuilt.copy_pairs.extend_from_slice(&self.mfunc.copy_pairs);
         for &align in self.mfunc.block_align16.iter() {
             rebuilt.new_block(align);
         }
+        let mut defs = self.deferred_defs.iter().peekable();
+        let mut accesses = self.slot_mem_fixups.iter().peekable();
+        let mut patched = 0;
         for &blk in self.mfunc.block_order.iter() {
             rebuilt.begin_block(blk);
-            let range = self.mfunc.block_inst_range(blk);
-            for i in range {
-                let mi = MInst(u32_of(i).unwrap_or(0));
-                if let Some(fix) = self.slot_fixups.iter().find(|f| f.inst == mi) {
-                    let rel = self.slot_rel_offs.get(fix.slot.index()).copied().unwrap_or(0);
-                    let abs_off = base_off.saturating_add(rel);
-                    emit_sp_plus_off_raw(&mut rebuilt, MReg::V(fix.dst), abs_off);
-                    patched += 1;
-                    continue;
+            for i in self.mfunc.block_inst_range(blk) {
+                let mi = u32_of(i).unwrap_or(NONE_U32);
+                // Unreachable blocks leave gaps in the original instruction numbering.
+                while defs.peek().is_some_and(|fix| fix.anchor.0 < mi) {
+                    defs.next();
                 }
-                let new_mi = rebuilt.push_inst(self.mfunc.ops[i], self.mfunc.flags[i]);
+                while accesses.peek().is_some_and(|fix| fix.inst.0 < mi) {
+                    accesses.next();
+                }
+                while defs.peek().is_some_and(|fix| fix.anchor.0 == mi) {
+                    if let Some(fix) = defs.next()
+                        && fix.block == blk
+                        && let Some(dst) = fix.dst
+                    {
+                        let dst_reg = MReg::V(dst);
+                        match fix.recipe {
+                            DeferredRecipe::Address(AddressRecipe::Slot { slot, disp }) => {
+                                let off = self.stack_recipe_off(slot, disp);
+                                emit_ptr_add_const_raw(&mut rebuilt, dst_reg, MReg::SP, off);
+                                patched += 1;
+                            }
+                            DeferredRecipe::Address(AddressRecipe::BaseDisp { base, disp }) => {
+                                emit_ptr_add_const_raw(&mut rebuilt, dst_reg, base, disp);
+                            }
+                            DeferredRecipe::Address(AddressRecipe::BaseIdx { base, idx }) => {
+                                rebuilt.push_inst(
+                                    MOp::AddReg {
+                                        dst: dst_reg,
+                                        rn: base,
+                                        rm: idx.reg,
+                                        shift: (idx.shift != 0).then_some(MShift::Lsl(idx.shift)),
+                                        wide: true,
+                                        sets_flags: false,
+                                    },
+                                    MInstFlags::NONE,
+                                );
+                            }
+                            DeferredRecipe::Shift(idx) => {
+                                emit_scalar_shift_const_raw(&mut rebuilt, dst, Op::Shl, idx.reg, u32::from(idx.shift), 64);
+                            }
+                        }
+                    }
+                }
+                let mut op = self.mfunc.ops[i];
+                if accesses.peek().is_some_and(|fix| fix.inst.0 == mi)
+                    && let Some(fix) = accesses.next()
+                {
+                    let off = self.stack_recipe_off(fix.slot, fix.disp);
+                    let addr = emit_addr_base_off_raw(&mut rebuilt, MReg::SP, off, fix.size);
+                    Self::patch_mem_addr(&mut op, addr);
+                    patched += 1;
+                }
+                let new_mi = rebuilt.push_inst(op, self.mfunc.flags[i]);
                 if self.mfunc.vflag_def[i] != super::mfunc::NO_VFLAG {
                     rebuilt.set_vflag_def(new_mi, self.mfunc.vflag_def[i]);
                 }
                 if self.mfunc.vflag_use[i] != super::mfunc::NO_VFLAG {
                     rebuilt.set_vflag_use(new_mi, self.mfunc.vflag_use[i]);
                 }
-                if self.mfunc.note_idx[i] != super::mfunc::NO_NOTE
-                    && let Some(slot) = rebuilt.note_idx.get_mut(to_idx(new_mi.0))
-                {
-                    *slot = self.mfunc.note_idx[i];
-                }
+                rebuilt.note_idx[to_idx(new_mi.0)] = self.mfunc.note_idx[i];
             }
             rebuilt.end_block(blk);
         }
         self.mfunc = rebuilt;
-        Ok(patched)
+        patched
+    }
+
+    fn patch_mem_addr(op: &mut MOp, addr: AddrMode) {
+        match op {
+            MOp::Ldr { addr: operand, .. } | MOp::Str { addr: operand, .. } => *operand = addr,
+            _ => unreachable!("slot memory fixup is anchored to a load or store"),
+        }
+    }
+
+    fn stack_recipe_off(&self, slot: SlotId, disp: i64) -> i64 {
+        // Recipe displacement is a wrapping machine pointer offset.
+        (i64::from(self.max_outgoing_args) + i64::from(self.slot_rel_offs[slot.index()])).wrapping_add(disp)
     }
 
     fn emit_deferred_blocks(&mut self) {
@@ -1572,68 +1739,55 @@ impl<'a, A: Allocator + Clone> LirSink<A> for DirectFastIselSink<'a> {
             }
 
             Op::SlotAddr => {
-                let slot_id = SlotId(data);
-                let Some(dst) = self.alloc_res_vreg(val, Ty::PTR) else {
-                    self.fail_unsupported(op, val, "slot_addr vreg alloc");
-                    return;
-                };
-                // Emit placeholder `AddImm { SP, #0 }`, resolved in `finish()` once final
-                // `max_outgoing_args` is known.
-                let mi = self.mfunc.push_inst(
-                    MOp::AddImm {
-                        dst: MReg::V(dst),
-                        rn: MReg::SP,
-                        imm12: 0,
-                        shift12: false,
-                        wide: true,
-                        sets_flags: false,
-                    },
-                    MInstFlags::REMATERIALIZABLE,
-                );
-                self.slot_fixups.push(SlotFixup { inst: mi, block: self.cur_mblk, dst, slot: slot_id });
+                self.defer_def(val, DeferredRecipe::Address(AddressRecipe::Slot {
+                    slot: SlotId(data),
+                    disp: 0,
+                }));
             }
 
             Op::PtrAdd => {
                 let p = Value(extra.first().copied().unwrap_or(0));
                 let by = Value(extra.get(1).copied().unwrap_or(0));
-                let base = self.get_val(p, false);
-                let by_ty = self.vals.get(by.index()).map_or(Ty::I64, |e| e.ty);
-                let by_bits = int_bits(by_ty);
+                let by_bits = int_bits(self.vals.get(by.index()).map_or(Ty::I64, |entry| entry.ty));
                 if by_bits == 0 {
                     self.fail_unsupported(op, val, "non-scalar ptr_add offset");
                     return;
                 }
                 if let Some(c) = self.get_const_u64(by) {
-                    let signed_off = sign_extend_u64(c, by_bits);
-                    if signed_off == 0 {
-                        self.bind_alias(val, base, Ty::PTR);
-                    } else if let Some(dst) = self.alloc_res_vreg(val, Ty::PTR) {
-                        emit_ptr_add_const_raw(&mut self.mfunc, MReg::V(dst), base, signed_off);
+                    let off = sign_extend_u64(c, by_bits);
+                    let recipe = match self.deferred_here(p) {
+                        Some(DeferredRecipe::Address(AddressRecipe::Slot { slot, disp })) => {
+                            disp.checked_add(off).map(|disp| AddressRecipe::Slot { slot, disp })
+                        }
+                        Some(DeferredRecipe::Address(AddressRecipe::BaseDisp { base, disp })) => {
+                            disp.checked_add(off).map(|disp| AddressRecipe::BaseDisp { base, disp })
+                        }
+                        _ => Some(AddressRecipe::BaseDisp { base: self.get_val(p, false), disp: off }),
+                    };
+                    if let Some(recipe) = recipe {
+                        self.defer_def(val, DeferredRecipe::Address(recipe));
+                    } else {
+                        let base = self.get_val(p, false);
+                        if let Some(dst) = self.alloc_res_vreg(val, Ty::PTR) {
+                            emit_ptr_add_const_raw(&mut self.mfunc, MReg::V(dst), base, off);
+                        }
                     }
                 } else if by_bits == 64 {
-                    let by_r = self.get_val(by, true);
-                    if let Some(dst) = self.alloc_res_vreg(val, Ty::PTR) {
-                        self.mfunc.push_inst(
-                            MOp::AddReg { dst: MReg::V(dst), rn: base, rm: by_r, shift: None, wide: true, sets_flags: false },
-                            MInstFlags::NONE,
-                        );
-                    }
-                } else if by_bits == 32 {
-                    let by_r = self.get_val(by, true);
-                    if let Some(dst) = self.alloc_res_vreg(val, Ty::PTR) {
-                        self.mfunc.push_inst(
-                            MOp::AddExt { dst: MReg::V(dst), rn: base, rm: by_r, ext: MExt::Sxtw, wide: true, sets_flags: false },
-                            MInstFlags::NONE,
-                        );
-                    }
+                    let base = self.get_val(p, false);
+                    let idx = self.scaled_index(by);
+                    self.defer_def(val, DeferredRecipe::Address(AddressRecipe::BaseIdx { base, idx }));
                 } else {
-                    let by_raw = self.get_val(by, false);
-                    let by_s = emit_sign_extend_raw(&mut self.mfunc, by_raw, by_bits, true);
+                    let base = self.get_val(p, false);
+                    let offset = self.get_val(by, by_bits == 32);
                     if let Some(dst) = self.alloc_res_vreg(val, Ty::PTR) {
-                        self.mfunc.push_inst(
-                            MOp::AddReg { dst: MReg::V(dst), rn: base, rm: by_s, shift: None, wide: true, sets_flags: false },
-                            MInstFlags::NONE,
-                        );
+                        let dst = MReg::V(dst);
+                        let add = if by_bits == 32 {
+                            MOp::AddExt { dst, rn: base, rm: offset, ext: MExt::Sxtw, wide: true, sets_flags: false }
+                        } else {
+                            let rm = emit_sign_extend_raw(&mut self.mfunc, offset, by_bits, true);
+                            MOp::AddReg { dst, rn: base, rm, shift: None, wide: true, sets_flags: false }
+                        };
+                        self.mfunc.push_inst(add, MInstFlags::NONE);
                     }
                 }
             }
@@ -1646,6 +1800,17 @@ impl<'a, A: Allocator + Clone> LirSink<A> for DirectFastIselSink<'a> {
                 let mut a = Value(extra.first().copied().unwrap_or(0));
                 let mut b = Value(extra.get(1).copied().unwrap_or(0));
                 let bits = int_bits(ty);
+                if self.fold_binary_consts(val, op, a, b) {
+                    return;
+                }
+                if op == Op::Sub && self.get_const_u64(a).is_some_and(|c| (c & bit_mask(bits)) == 0) {
+                    let br = self.get_val(b, true);
+                    if let Some(dst) = self.alloc_res_vreg(val, ty) {
+                        emit_scalar_neg_raw(&mut self.mfunc, dst, br, bits);
+                    }
+                    self.folded_imms += 1;
+                    return;
+                }
                 if op == Op::Add && self.get_const_u64(a).is_some() && self.get_const_u64(b).is_none() {
                     core::mem::swap(&mut a, &mut b);
                 }
@@ -1655,6 +1820,7 @@ impl<'a, A: Allocator + Clone> LirSink<A> for DirectFastIselSink<'a> {
                 {
                     let ar = self.get_val(a, false);
                     self.bind_alias(val, ar, ty);
+                    self.folded_imms += 1;
                     return;
                 }
                 let ar = self.get_val(a, b_const.is_none());
@@ -1671,6 +1837,7 @@ impl<'a, A: Allocator + Clone> LirSink<A> for DirectFastIselSink<'a> {
                         && super::misel::encode_add_sub_imm12(neg).is_none()
                 });
                 let eff_br = if need_rhs_reg { self.get_val(b, true) } else { br };
+                self.folded_imms += u32::from(b_const.is_some() && !need_rhs_reg);
                 emit_scalar_add_sub_raw(&mut self.mfunc, dst, ar, eff_br, b_const, bits, op == Op::Sub);
             }
 
@@ -1679,8 +1846,31 @@ impl<'a, A: Allocator + Clone> LirSink<A> for DirectFastIselSink<'a> {
                     self.fail_unsupported(op, val, "non-scalar-64 mul");
                     return;
                 }
-                let a = Value(extra.first().copied().unwrap_or(0));
-                let b = Value(extra.get(1).copied().unwrap_or(0));
+                let mut a = Value(extra.first().copied().unwrap_or(0));
+                let mut b = Value(extra.get(1).copied().unwrap_or(0));
+                if self.fold_binary_consts(val, op, a, b) {
+                    return;
+                }
+                if self.get_const_u64(a).is_some() {
+                    core::mem::swap(&mut a, &mut b);
+                }
+                let bits = int_bits(ty);
+                if let Some(c) = self.get_const_u64(b).map(|c| c & bit_mask(bits)) {
+                    if c == 0 {
+                        self.bind_folded_const(val, 0);
+                        return;
+                    }
+                    if c.is_power_of_two() {
+                        let ar = self.get_val(a, true);
+                        if c == 1 {
+                            self.bind_alias(val, ar, ty);
+                        } else if let Some(dst) = self.alloc_res_vreg(val, ty) {
+                            emit_scalar_shift_const_raw(&mut self.mfunc, dst, Op::Shl, ar, c.trailing_zeros(), bits);
+                        }
+                        self.folded_imms += 1;
+                        return;
+                    }
+                }
                 let ar = self.get_val(a, true);
                 let br = self.get_val(b, true);
                 if let Some(dst) = self.alloc_res_vreg(val, ty) {
@@ -1728,15 +1918,23 @@ impl<'a, A: Allocator + Clone> LirSink<A> for DirectFastIselSink<'a> {
                 let mut a = Value(extra.first().copied().unwrap_or(0));
                 let mut b = Value(extra.get(1).copied().unwrap_or(0));
                 let bits = int_bits(ty);
+                if self.fold_binary_consts(val, op, a, b) {
+                    return;
+                }
                 if self.get_const_u64(a).is_some() && self.get_const_u64(b).is_none() {
                     core::mem::swap(&mut a, &mut b);
                 }
                 let b_const = self.get_const_u64(b);
                 if let Some(c) = b_const {
                     let m = c & bit_mask(bits);
+                    if (op == Op::And && m == 0) || (op == Op::Or && m == bit_mask(bits)) {
+                        self.bind_folded_const(val, m);
+                        return;
+                    }
                     if (op == Op::And && m == bit_mask(bits)) || (op != Op::And && m == 0) {
                         let ar = self.get_val(a, false);
                         self.bind_alias(val, ar, ty);
+                        self.folded_imms += 1;
                         return;
                     }
                 }
@@ -1757,6 +1955,7 @@ impl<'a, A: Allocator + Clone> LirSink<A> for DirectFastIselSink<'a> {
                 if let Some(dst) = self.alloc_res_vreg(val, ty) {
                     emit_scalar_logical_raw(&mut self.mfunc, dst, kind, ar, br, b_const, bits);
                 }
+                self.folded_imms += u32::from(handled_by_imm);
             }
 
             Op::Shl | Op::Lshr | Op::Ashr => {
@@ -1774,9 +1973,17 @@ impl<'a, A: Allocator + Clone> LirSink<A> for DirectFastIselSink<'a> {
                 }
                 if let Some(c) = self.get_const_u64(b) {
                     let amt = trunc_u32(c) & (bits - 1);
+                    self.folded_imms += 1;
                     if amt == 0 {
                         let ar = self.get_val(a, false);
                         self.bind_alias(val, ar, ty);
+                        return;
+                    }
+                    if op == Op::Shl && ty == Ty::I64 && amt <= 4 {
+                        let uxtw = self.vals[a.index()].index_uxtw;
+                        let reg = self.get_val(a, false);
+                        let idx = ScaledIndex { reg, shift: u8_of(amt).unwrap_or(0), uxtw };
+                        self.defer_def(val, DeferredRecipe::Shift(idx));
                         return;
                     }
                     let ar = self.get_val(a, true);
@@ -1807,6 +2014,7 @@ impl<'a, A: Allocator + Clone> LirSink<A> for DirectFastIselSink<'a> {
                 }
                 if let Some(c) = self.get_const_u64(b) {
                     let raw_k = trunc_u32(c) & (bits - 1);
+                    self.folded_imms += 1;
                     let rotr_k = if op == Op::Rotr { raw_k } else { (bits - raw_k) & (bits - 1) };
                     if rotr_k == 0 {
                         let ar = self.get_val(a, false);
@@ -2030,6 +2238,7 @@ impl<'a, A: Allocator + Clone> LirSink<A> for DirectFastIselSink<'a> {
                 let ar = self.get_val(a, false);
                 let uses_imm = !(signed && bits < 32)
                     && b_const.is_some_and(|c| super::misel::encode_add_sub_imm12(c & bit_mask(bits)).is_some());
+                self.folded_imms += u32::from(uses_imm);
                 let br = if uses_imm { MReg::XZR } else { self.get_val(b, !(signed && bits < 32)) };
                 let (vf, mc) = emit_scalar_icmp_flags_raw(
                     &mut self.mfunc,
@@ -2148,9 +2357,14 @@ impl<'a, A: Allocator + Clone> LirSink<A> for DirectFastIselSink<'a> {
                     self.fail_unsupported(op, val, "non-scalar-64 zext");
                     return;
                 }
+                if let Some(bits) = self.get_const_u64(a) {
+                    self.bind_folded_const(val, bits & bit_mask(int_bits(src_ty)));
+                    return;
+                }
                 // Narrow SSA values are always zero-extended in registers.
                 let ar = self.get_val(a, false);
                 self.bind_alias(val, ar, ty);
+                self.vals[val.index()].index_uxtw = src_ty == Ty::I32 && ty == Ty::I64;
             }
 
             Op::Sext => {
@@ -2314,13 +2528,16 @@ impl<'a, A: Allocator + Clone> LirSink<A> for DirectFastIselSink<'a> {
                 }
                 let ptr = Value(extra.first().copied().unwrap_or(0));
                 let off = extra.get(1).copied().unwrap_or(0).cast_signed();
-                let base = self.get_val(ptr, false);
                 let size = mem_size_for_ty(ty).unwrap_or(MemSize::X64);
-                let addr = emit_addr_base_off_raw(&mut self.mfunc, base, i64::from(off), size);
+                let (addr, slot) = self.memory_addr(ptr, i64::from(off), size);
                 if is_scalar_fp(ty) {
                     self.uses_fp = true;
                 }
                 if let Some(dst) = self.alloc_res_vreg(val, ty) {
+                    if let Some((slot, disp)) = slot {
+                        let inst = MInst(u32_of(self.mfunc.ops.len()).unwrap_or(NONE_U32));
+                        self.slot_mem_fixups.push(SlotMemFixup { inst, slot, disp, size });
+                    }
                     emit_scalar_load_raw(&mut self.mfunc, dst, addr, ty, flags.contains(Flags::VOLATILE));
                 }
             }
@@ -2335,11 +2552,14 @@ impl<'a, A: Allocator + Clone> LirSink<A> for DirectFastIselSink<'a> {
                     return;
                 }
                 let vr = self.get_val(v, !is_scalar_fp(val_ty));
-                let base = self.get_val(ptr, false);
                 let size = mem_size_for_ty(val_ty).unwrap_or(MemSize::X64);
-                let addr = emit_addr_base_off_raw(&mut self.mfunc, base, i64::from(off), size);
+                let (addr, slot) = self.memory_addr(ptr, i64::from(off), size);
                 if is_scalar_fp(val_ty) {
                     self.uses_fp = true;
+                }
+                if let Some((slot, disp)) = slot {
+                    let inst = MInst(u32_of(self.mfunc.ops.len()).unwrap_or(NONE_U32));
+                    self.slot_mem_fixups.push(SlotMemFixup { inst, slot, disp, size });
                 }
                 emit_scalar_store_raw(&mut self.mfunc, vr, addr, val_ty, flags.contains(Flags::VOLATILE));
             }
@@ -2739,6 +2959,7 @@ impl<'a, A: Allocator + Clone> LirSink<A> for DirectFastIselSink<'a> {
                     };
                     let masked = case_val & bit_mask(bits);
                     let vf = if let Some((imm12, shift12)) = super::misel::encode_add_sub_imm12(masked) {
+                        self.folded_imms += 1;
                         self.push_flag_writer(MOp::CmpImm { rn: sr, imm12, shift12, wide }, MInstFlags::NONE).1
                     } else {
                         let cv = emit_materialize_int_const(&mut self.mfunc, masked, wide);
@@ -2846,14 +3067,10 @@ impl<'a, A: Allocator + Clone> LirSink<A> for DirectFastIselSink<'a> {
             }));
         }
 
-        // 1. Emit deferred edge-split & trap blocks, prune unreachable blocks, and resolve
-        //    symbolic `SlotAddr` offsets now that final `max_outgoing_args` is known.
+        // 1. Finalize blocks and deferred address recipes with the outgoing argument area known.
         self.emit_deferred_blocks();
         self.prune_unreachable_mblocks();
-        let slot_fixups_patched = match self.resolve_slot_fixups() {
-            Ok(n) => n,
-            Err(e) => return Ok(Err(e)),
-        };
+        let slot_fixups_patched = self.resolve_deferred_defs();
         self.mfunc.rebuild_cfg(self.alloc);
 
         let spill_base_off = match self
@@ -2890,7 +3107,18 @@ impl<'a, A: Allocator + Clone> LirSink<A> for DirectFastIselSink<'a> {
         if self.opts.verify_intermediate {
             mverify_runs += 2;
         }
-        let mra_out = match allocate_mfunc_fast(&mut self.mfunc, mra_opts, self.alloc) {
+        let allocation = match self.opts.ra_mode {
+            DirectRaMode::LegacyFast => {
+                allocate_mfunc_fast_with_traffic(&mut self.mfunc, mra_opts, self.alloc)
+            }
+            mode => allocate_mfunc_tpde_forward(
+                &mut self.mfunc,
+                mra_opts,
+                mode == DirectRaMode::TpdeRefcount,
+                self.alloc,
+            ),
+        };
+        let (mra_out, traffic) = match allocation {
             Ok(o) => o,
             Err(e) => return Ok(Err(DirectIselError::Tier(map_mra_err(e, true, None)))),
         };
@@ -2955,6 +3183,15 @@ impl<'a, A: Allocator + Clone> LirSink<A> for DirectFastIselSink<'a> {
                 lir_ops_streamed: self.lir_ops_streamed,
                 lir_op_allocs: 0,
                 slot_fixups_patched,
+                spills: traffic.spills,
+                reloads: traffic.reloads,
+                spill_slots: mra_out.stats.spill_slots_used,
+                spill_bytes: mra_out.spill_bytes,
+                frame_bytes: frame_info.frame_bytes,
+                freed_on_last_use: traffic.freed_on_last_use,
+                recycled_spill_slots: traffic.recycled_spill_slots,
+                folded_addrs: self.folded_addrs,
+                folded_imms: self.folded_imms,
             },
         }))
     }
@@ -3370,6 +3607,383 @@ mod tests {
                 for &x in &[-10, 0, 7, 42, 1000] {
                     assert_eq!(f_dir(callee_ptr, x), f_ref(callee_ptr, x), "call+slot mismatch for x={x}");
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn direct_tpde_uses_native_load_addressing_modes() {
+        let alloc = heap().alloc();
+        let source = [11u64, 22, 33, 44];
+        for (case, expected, mask, encoding) in [
+            (0, 33, 0xffff_fc00, 0xf940_0800),
+            (1, 33, 0xffe0_fc00, 0xf860_6800),
+            (2, 33, 0xffe0_fc00, 0xf860_7800),
+            (3, 33, 0xffe0_fc00, 0xf860_5800),
+        ] {
+            let out = compile_via_direct_sink(|b| {
+                let idx_ty = if case == 3 { Ty::I32 } else { Ty::I64 };
+                let signature = b.sig(
+                    Conv::C,
+                    Variadic::No,
+                    &[Param::of(Ty::PTR), Param::of(idx_ty)],
+                    &[Param::of(Ty::I64)],
+                );
+                b.set_signature(signature);
+                let entry = b.create_block(BlockKind::Normal);
+                b.begin(entry);
+                let base = b.param(Ty::PTR);
+                let index = b.param(idx_ty);
+                let (address, mem_offset) = match case {
+                    0 => {
+                        let disp = b.iconst(Ty::I64, 24);
+                        let first = b.ptr_add(Flags::NONE, base, disp);
+                        let disp = b.iconst(Ty::I64, (-16i64) as u64 as u128);
+                        (b.ptr_add(Flags::NONE, first, disp), 8)
+                    }
+                    1 => (b.ptr_add(Flags::NONE, base, index), 0),
+                    _ => {
+                        let index = if case == 3 {
+                            b.convert(Op::Zext, Flags::NONE, Ty::I64, index)
+                        } else {
+                            index
+                        };
+                        let shift = b.iconst(Ty::I64, 3);
+                        let bytes = b.binary(Op::Shl, Flags::NONE, index, shift);
+                        (b.ptr_add(Flags::NONE, base, bytes), 0)
+                    }
+                };
+                let result = b.load(Ty::I64, Flags::NONE, address, mem_offset, MemAttrs::aligned(3));
+                b.ret(&[result]);
+            }, alloc);
+            assert!(out.stats.mverify_runs >= 1);
+            assert!(out.stats.folded_addrs > 0, "case {case}");
+            let words = out.emitted.code.chunks_exact(4).map(|w| {
+                u32::from_le_bytes([w[0], w[1], w[2], w[3]])
+            });
+            assert!(words.clone().any(|w| w & mask == encoding), "case {case}: missing folded LDR");
+            for word in words {
+                assert_ne!(word & 0x7f00_0000, 0x1100_0000, "case {case}: ADD immediate");
+                assert_ne!(word & 0x7f00_0000, 0x0b00_0000, "case {case}: ADD register");
+                assert_ne!(word & 0x7f80_0000, 0x5300_0000, "case {case}: standalone UBFM/LSL");
+            }
+
+            #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+            #[expect(unsafe_code, reason = "execute a verified C-ABI load with a live input array")]
+            unsafe {
+                let executable = blaze_launch_rt::exec::Executable::new(&out.emitted.code, 0).expect("map code");
+                let got = if case == 3 {
+                    let run: extern "C" fn(*const u64, u32) -> u64 = executable.as_fn();
+                    run(source.as_ptr(), 2)
+                } else {
+                    let run: extern "C" fn(*const u64, u64) -> u64 = executable.as_fn();
+                    run(source.as_ptr(), if case == 1 { 16 } else { 2 })
+                };
+                assert_eq!(got, expected, "case {case}");
+            }
+            #[cfg(not(all(target_arch = "aarch64", target_os = "macos")))]
+            let _ = (source, expected);
+        }
+    }
+
+    #[test]
+    fn direct_tpde_folds_slot_access_and_integer_identities() {
+        let alloc = heap().alloc();
+        let out = compile_via_direct_sink(|b| {
+            let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::I64)], &[Param::of(Ty::I64)]);
+            b.set_signature(sig);
+            let slot = b.slot(24, 3, SlotKind::Named);
+            let entry = b.create_block(BlockKind::Normal);
+            b.begin(entry);
+            let input = b.param(Ty::I64);
+            let base = b.slot_addr(slot);
+            let eight = b.iconst(Ty::I64, 8);
+            let address = b.ptr_add(Flags::NONE, base, eight);
+            let prod = b.binary(Op::Mul, Flags::NONE, eight, input);
+            let zero = b.iconst(Ty::I64, 0);
+            let neg = b.binary(Op::Sub, Flags::NONE, zero, prod);
+            let all = b.iconst(Ty::I64, u64::MAX as u128);
+            let identity = b.binary(Op::And, Flags::NONE, neg, all);
+            b.store(Flags::NONE, identity, address, 8, MemAttrs::aligned(3));
+            let result = b.load(Ty::I64, Flags::NONE, address, 8, MemAttrs::aligned(3));
+            b.ret(&[result]);
+        }, alloc);
+        assert!(out.stats.mverify_runs >= 1);
+        assert!(out.stats.folded_addrs >= 2);
+        assert!(out.stats.folded_imms >= 3);
+        let words = out.emitted.code.chunks_exact(4).map(|w| {
+            u32::from_le_bytes([w[0], w[1], w[2], w[3]])
+        });
+        for encoding in [0xf900_0be0, 0xf940_0be0] {
+            assert!(words.clone().any(|w| w & 0xffff_ffe0 == encoding));
+        }
+        for word in words {
+            if word & 0x7f00_0000 == 0x1100_0000 {
+                assert_eq!(word & 0x3ff, 0x3ff, "only SP restoration should use ADD");
+            }
+        }
+
+        #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+        #[expect(unsafe_code, reason = "execute a verified C-ABI function with a local stack slot")]
+        unsafe {
+            let executable = blaze_launch_rt::exec::Executable::new(&out.emitted.code, 0).expect("map code");
+            let run: extern "C" fn(u64) -> u64 = executable.as_fn();
+            for input in [0u64, 13, u64::MAX] {
+                assert_eq!(run(input), input.wrapping_mul(8).wrapping_neg());
+            }
+        }
+    }
+
+    #[test]
+    fn direct_tpde_recycles_spills_between_pressure_peaks() {
+        use super::DirectRaMode;
+
+        let alloc = heap().alloc();
+        let compile = |mode, keep_first_peak_live| {
+            let mut opts = DirectIselOpts::new(MAC_A64, CallMode::DirectBl);
+            opts.ra_mode = mode;
+            let sink = DirectFastIselSink::new(&TestNames, opts, alloc);
+            let mut b = Builder::with_sink(64, alloc, sink);
+            let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::I64)], &[Param::of(Ty::I64)]);
+            b.set_signature(sig);
+            let entry = b.create_block(BlockKind::Normal);
+            b.begin(entry);
+            let input = b.param(Ty::I64);
+            let mut acc = input;
+            let mut retained = None;
+            for peak in 0..3 {
+                let fp_values: [Value; 40] = core::array::from_fn(|i| {
+                    let k = b.iconst(Ty::I64, (peak * 40 + i + 1) as u128);
+                    let bits = b.binary(Op::Add, Flags::NONE, input, k);
+                    b.convert(Op::Bitcast, Flags::NONE, Ty::F64, bits)
+                });
+                let values: [Value; 40] = core::array::from_fn(|i| {
+                    let k = b.iconst(Ty::I64, (peak * 40 + i + 1) as u128);
+                    b.binary(Op::Add, Flags::NONE, input, k)
+                });
+                if peak == 0 && keep_first_peak_live {
+                    retained = Some(values);
+                }
+                for (value, fp_value) in values.into_iter().zip(fp_values) {
+                    let twice = b.binary(Op::Add, Flags::NONE, value, value);
+                    acc = b.binary(Op::Add, Flags::NONE, acc, twice);
+                    let bits = b.convert(Op::Bitcast, Flags::NONE, Ty::I64, fp_value);
+                    acc = b.binary(Op::Add, Flags::NONE, acc, bits);
+                }
+            }
+            if let Some(values) = retained {
+                for value in values {
+                    acc = b.binary(Op::Add, Flags::NONE, acc, value);
+                }
+            }
+            b.ret(&[acc]);
+            let out = b.finish_sink().expect("valid builder").expect("direct codegen");
+            assert!(out.stats.mverify_runs >= 1);
+            out
+        };
+        let tpde = compile(DirectRaMode::TpdeRefcount, false);
+        let control = compile(DirectRaMode::TpdeNoLastUseFree, false);
+        let legacy = compile(DirectRaMode::LegacyFast, false);
+        let retained = compile(DirectRaMode::TpdeRefcount, true);
+        assert!(tpde.stats.freed_on_last_use > 0);
+        assert!(tpde.stats.recycled_spill_slots > 0);
+        assert_eq!(control.stats.freed_on_last_use, 0);
+        assert!(tpde.stats.spills < control.stats.spills, "{:?} vs {:?}", tpde.stats, control.stats);
+        assert!(tpde.stats.spill_slots < control.stats.spill_slots, "{:?} vs {:?}", tpde.stats, control.stats);
+        assert!(tpde.stats.frame_bytes < control.stats.frame_bytes, "{:?} vs {:?}", tpde.stats, control.stats);
+        assert!(retained.stats.spill_slots > tpde.stats.spill_slots);
+        assert!(retained.stats.recycled_spill_slots > 0);
+
+        #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+        for (out, coefficient, constant) in [
+            (&tpde, 361, 21_780),
+            (&control, 361, 21_780),
+            (&legacy, 361, 21_780),
+            (&retained, 401, 22_600),
+        ] {
+            #[expect(unsafe_code, reason = "execute verified C-ABI AArch64 code in the native test process")]
+            unsafe {
+                let executable = blaze_launch_rt::exec::Executable::new(&out.emitted.code, 0).expect("map code");
+                let run: extern "C" fn(u64) -> u64 = executable.as_fn();
+                for input in [0u64, 13, u64::MAX] {
+                    assert_eq!(run(input), input.wrapping_mul(coefficient).wrapping_add(constant));
+                }
+            }
+        }
+        #[cfg(not(all(target_arch = "aarch64", target_os = "macos")))]
+        let _ = legacy;
+    }
+
+    #[test]
+    fn direct_tpde_pointer_offsets_preserve_signed_and_wrapping_semantics() {
+        let alloc = heap().alloc();
+        let compile = |extend_after_shift| {
+            compile_via_direct_sink(|b| {
+                let sig = b.sig(
+                    Conv::C,
+                    Variadic::No,
+                    &[Param::of(Ty::PTR), Param::of(Ty::I32)],
+                    &[Param::of(Ty::I64)],
+                );
+                b.set_signature(sig);
+                let entry = b.create_block(BlockKind::Normal);
+                b.begin(entry);
+                let base = b.param(Ty::PTR);
+                let idx = b.param(Ty::I32);
+                let offset = if extend_after_shift {
+                    let shift = b.iconst(Ty::I32, 3);
+                    let shifted = b.binary(Op::Shl, Flags::NONE, idx, shift);
+                    b.convert(Op::Zext, Flags::NONE, Ty::I64, shifted)
+                } else {
+                    idx
+                };
+                let ptr = b.ptr_add(Flags::NONE, base, offset);
+                let value = b.load(Ty::I64, Flags::NONE, ptr, 0, MemAttrs::aligned(3));
+                b.ret(&[value]);
+            }, alloc)
+        };
+        let signed = compile(false);
+        let wrapped = compile(true);
+        assert!(signed.stats.mverify_runs >= 1);
+        assert!(wrapped.stats.mverify_runs >= 1);
+
+        #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+        #[expect(unsafe_code, reason = "execute verified C-ABI AArch64 code against a local array")]
+        unsafe {
+            let values = [73u64, 82, 91];
+            let signed_code =
+                blaze_launch_rt::exec::Executable::new(&signed.emitted.code, 0).expect("map code");
+            let wrapped_code =
+                blaze_launch_rt::exec::Executable::new(&wrapped.emitted.code, 0).expect("map code");
+            let signed_run: extern "C" fn(*const u64, i32) -> u64 = signed_code.as_fn();
+            let wrapped_run: extern "C" fn(*const u64, i32) -> u64 = wrapped_code.as_fn();
+            assert_eq!(signed_run(values.as_ptr().wrapping_add(1), -8), 73);
+            assert_eq!(wrapped_run(values.as_ptr(), 0x2000_0001), 82);
+        }
+    }
+
+    #[test]
+    fn direct_tpde_large_pointer_displacement_dominates_both_branches() {
+        let out = compile_via_direct_sink(|b| {
+            let sig = b.sig(
+                Conv::C,
+                Variadic::No,
+                &[Param::of(Ty::PTR), Param::of(Ty::I64)],
+                &[Param::of(Ty::I64)],
+            );
+            b.set_signature(sig);
+            let entry = b.create_block(BlockKind::Normal);
+            let left = b.create_block(BlockKind::Normal);
+            let right = b.create_block(BlockKind::Normal);
+            b.begin(entry);
+            let base = b.param(Ty::PTR);
+            let choice = b.param(Ty::I64);
+            let offset = b.iconst(Ty::I64, 32_768);
+            let ptr = b.ptr_add(Flags::NONE, base, offset);
+            let zero = b.iconst(Ty::I64, 0);
+            let is_zero = b.icmp(IntCond::Eq, choice, zero);
+            b.br(Flags::NONE, is_zero, (left, &[]), (right, &[]));
+            b.begin(left);
+            let a = b.load(Ty::I64, Flags::NONE, ptr, 0, MemAttrs::aligned(3));
+            b.ret(&[a]);
+            b.begin(right);
+            let c = b.load(Ty::I64, Flags::NONE, ptr, 8, MemAttrs::aligned(3));
+            b.ret(&[c]);
+        }, heap().alloc());
+        assert!(out.stats.mverify_runs >= 1);
+        assert_eq!(out.stats.folded_addrs, 0);
+
+        #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+        #[expect(unsafe_code, reason = "execute verified C-ABI AArch64 code against a local array")]
+        unsafe {
+            let mut values = [0u64; 4098];
+            values[4096] = 123;
+            values[4097] = 456;
+            let executable =
+                blaze_launch_rt::exec::Executable::new(&out.emitted.code, 0).expect("map code");
+            let run: extern "C" fn(*const u64, u64) -> u64 = executable.as_fn();
+            assert_eq!(run(values.as_ptr(), 0), 123);
+            assert_eq!(run(values.as_ptr(), 1), 456);
+        }
+    }
+
+    #[test]
+    fn direct_tpde_materializes_unencodable_pointer_displacements() {
+        for (disp, mem_offset) in [(-257i64, 0), (256, 1), (32_768, 0)] {
+            let offset = disp + i64::from(mem_offset);
+            let out = compile_via_direct_sink(|b| {
+                let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::PTR)], &[Param::of(Ty::I64)]);
+                b.set_signature(sig);
+                let entry = b.create_block(BlockKind::Normal);
+                b.begin(entry);
+                let base = b.param(Ty::PTR);
+                let disp = b.iconst(Ty::I64, (disp as u64) as u128);
+                let ptr = b.ptr_add(Flags::NONE, base, disp);
+                let value = b.load(Ty::I64, Flags::NONE, ptr, mem_offset, MemAttrs::aligned(0));
+                b.ret(&[value]);
+            }, heap().alloc());
+            assert!(out.stats.mverify_runs >= 1);
+            assert_eq!(out.stats.folded_addrs, 0, "offset {offset}");
+
+            #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+            #[expect(unsafe_code, reason = "execute verified C-ABI AArch64 code against a local buffer")]
+            unsafe {
+                let mut bytes = [0u8; 33_040];
+                let at = (257 + offset) as usize;
+                let expected = 0x1234_5678_9abc_def0u64;
+                bytes[at..at + 8].copy_from_slice(&expected.to_le_bytes());
+                let executable =
+                    blaze_launch_rt::exec::Executable::new(&out.emitted.code, 0).expect("map code");
+                let run: extern "C" fn(*const u8) -> u64 = executable.as_fn();
+                assert_eq!(run(bytes.as_ptr().wrapping_add(257)), expected);
+            }
+        }
+    }
+
+    #[test]
+    fn direct_tpde_resolves_cyclic_loop_edge_copies() {
+        let out = compile_via_direct_sink(|b| {
+            let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::I64)], &[Param::of(Ty::I64)]);
+            b.set_signature(sig);
+            let slot = b.slot(16, 3, SlotKind::Named);
+            let entry = b.create_block(BlockKind::Normal);
+            let header = b.create_block(BlockKind::Normal);
+            let exit = b.create_block(BlockKind::Normal);
+            b.begin(entry);
+            let count = b.param(Ty::I64);
+            let a = b.iconst(Ty::I64, 21);
+            let c = b.iconst(Ty::I64, 34);
+            let base = b.slot_addr(slot);
+            let eight = b.iconst(Ty::I64, 8);
+            let ptr = b.ptr_add(Flags::NONE, base, eight);
+            b.store(Flags::NONE, c, ptr, 0, MemAttrs::aligned(3));
+            b.jump((header, &[count, a, c]));
+
+            b.begin(header);
+            let count = b.param(Ty::I64);
+            let a = b.param(Ty::I64);
+            let c = b.param(Ty::I64);
+            let one = b.iconst(Ty::I64, 1);
+            let zero = b.iconst(Ty::I64, 0);
+            let more = b.icmp(IntCond::Ne, count, zero);
+            let next = b.binary(Op::Sub, Flags::NONE, count, one);
+            let stored = b.load(Ty::I64, Flags::NONE, ptr, 0, MemAttrs::aligned(3));
+            let result = b.binary(Op::Add, Flags::NONE, a, stored);
+            b.br(Flags::NONE, more, (header, &[next, c, a]), (exit, &[result]));
+
+            b.begin(exit);
+            let result = b.param(Ty::I64);
+            b.ret(&[result]);
+        }, heap().alloc());
+        assert!(out.stats.mverify_runs >= 1);
+
+        #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+        #[expect(unsafe_code, reason = "execute a verified C-ABI loop with parallel copies on its back edge")]
+        unsafe {
+            let executable = blaze_launch_rt::exec::Executable::new(&out.emitted.code, 0).expect("map code");
+            let run: extern "C" fn(u64) -> u64 = executable.as_fn();
+            for count in [0u64, 1, 2, 99, 100] {
+                assert_eq!(run(count), if count & 1 == 0 { 55 } else { 68 });
             }
         }
     }
@@ -3795,7 +4409,7 @@ mod tests {
             b.ret(&[chosen]);
         }
 
-        // 2. Switch + large stack frame (> 4 KiB slot forcing 2-inst `FrameOffForm::HighLow` fixup!)
+        // The far slot is beyond the scaled u12 range of a 64-bit store.
         fn emit_switch_large_frame_fn<A: Allocator + Clone, S: Sink<A>>(b: &mut Builder<A, S>) {
             let sig = b.sig(
                 Conv::C,
@@ -3804,7 +4418,7 @@ mod tests {
                 &[Param::of(Ty::I64)],
             );
             b.set_signature(sig);
-            let _pad = b.slot(4200, 4, SlotKind::Temp);
+            let _pad = b.slot(33_000, 4, SlotKind::Temp);
             let far_slot = b.slot(16, 3, SlotKind::Named);
             let entry = b.create_block(BlockKind::Normal);
             let c0 = b.create_block(BlockKind::Normal);
@@ -3849,6 +4463,7 @@ mod tests {
         let dir_sw = compile_via_direct_sink(emit_switch_large_frame_fn, alloc);
         assert_eq!(dir_sw.stats.lir_op_allocs, 0);
         assert!(dir_sw.stats.slot_fixups_patched >= 1);
+        assert!(dir_sw.stats.frame_bytes > 32_760);
 
         #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
         #[expect(unsafe_code, reason = "native ARM64 JIT verification of emitted machine code")]

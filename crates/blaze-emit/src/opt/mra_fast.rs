@@ -223,11 +223,13 @@ const fn lowest_bit(mask: u64) -> u8 {
 struct Snippet<'a> {
     insts: Vec<RevInst, Alloc<'a>>,
     spill_base_reg: PReg,
+    spills: u32,
+    reloads: u32,
 }
 
 impl<'a> Snippet<'a> {
     fn new(spill_base_reg: PReg, alloc: Alloc<'a>) -> Self {
-        Self { insts: Vec::with_capacity_in(16, alloc), spill_base_reg }
+        Self { insts: Vec::with_capacity_in(16, alloc), spill_base_reg, spills: 0, reloads: 0 }
     }
 
     #[inline]
@@ -301,6 +303,7 @@ impl<'a> Snippet<'a> {
         size: MemSize,
         addr_scratch: PReg,
     ) -> Result<(), MRaError> {
+        self.reloads = self.reloads.saturating_add(1);
         if spill_fits_direct(off, size) {
             let off_i32 = i32_of(off).ok_or(MRaError::InvalidSpillOffset { off })?;
             self.push(
@@ -340,6 +343,7 @@ impl<'a> Snippet<'a> {
         size: MemSize,
         addr_scratch: PReg,
     ) -> Result<(), MRaError> {
+        self.spills = self.spills.saturating_add(1);
         if spill_fits_direct(off, size) {
             let off_i32 = i32_of(off).ok_or(MRaError::InvalidSpillOffset { off })?;
             self.push(
@@ -885,8 +889,16 @@ fn lower_parallel_copy_locs(
     if pending.is_empty() {
         return Ok(());
     }
-    let gpr_cycle_reg = if mentions_x16 { PReg::X17 } else { PReg::X16 };
-    let fp_cycle_reg = if mentions_v30 { PReg::V(31) } else { PReg::V(30) };
+    let gpr_cycle_reg = if mentions_x16 || phys_live_scratch & (1u64 << 16) != 0 {
+        PReg::X17
+    } else {
+        PReg::X16
+    };
+    let fp_cycle_reg = if mentions_v30 || phys_live_scratch & (1u64 << 62) != 0 {
+        PReg::V(31)
+    } else {
+        PReg::V(30)
+    };
 
     let max_iters = pending.len().saturating_mul(2).saturating_add(1);
     for _ in 0..max_iters {
@@ -962,6 +974,40 @@ pub fn allocate_mfunc_fast<'a>(
     opts: MRaOpts<'_>,
     alloc: Alloc<'a>,
 ) -> Result<MRaOut, MRaError> {
+    allocate_mfunc_fast_with_traffic(func, opts, alloc).map(|(out, _)| out)
+}
+
+#[derive(Clone, Copy, Default, Debug)]
+pub struct TpdeRaStats {
+    pub spills: u32,
+    pub reloads: u32,
+    pub freed_on_last_use: u32,
+    pub recycled_spill_slots: u32,
+}
+
+pub fn allocate_mfunc_fast_with_traffic<'a>(
+    func: &mut MFunc<'a>,
+    opts: MRaOpts<'_>,
+    alloc: Alloc<'a>,
+) -> Result<(MRaOut, TpdeRaStats), MRaError> {
+    allocate_fast(func, opts, None, alloc)
+}
+
+pub fn allocate_mfunc_tpde_forward<'a>(
+    func: &mut MFunc<'a>,
+    opts: MRaOpts<'_>,
+    free_on_last_use: bool,
+    alloc: Alloc<'a>,
+) -> Result<(MRaOut, TpdeRaStats), MRaError> {
+    allocate_fast(func, opts, Some(free_on_last_use), alloc)
+}
+
+fn allocate_fast<'a>(
+    func: &mut MFunc<'a>,
+    opts: MRaOpts<'_>,
+    forward: Option<bool>,
+    alloc: Alloc<'a>,
+) -> Result<(MRaOut, TpdeRaStats), MRaError> {
     if !func.is_ssa {
         return Err(MRaError::NotInSsa);
     }
@@ -1002,6 +1048,10 @@ pub fn allocate_mfunc_fast<'a>(
     let mut vreg_ext_use_block: Vec<u32, Alloc<'a>> = Vec::with_capacity_in(n_vregs, alloc);
     let mut vreg_spill_off: Vec<u32, Alloc<'a>> = Vec::with_capacity_in(n_vregs, alloc);
     let mut vreg_to_reg: Vec<u8, Alloc<'a>> = Vec::with_capacity_in(n_vregs, alloc);
+    let mut remaining_uses: Vec<u32, Alloc<'a>> = Vec::new_in(alloc);
+    if forward.is_some() {
+        remaining_uses.resize(n_vregs, 0);
+    }
     for _ in 0..n_vregs {
         vreg_flags.push(0);
         vreg_def_block.push(NONE_U32);
@@ -1047,7 +1097,7 @@ pub fn allocate_mfunc_fast<'a>(
         Vec::new_in(alloc)
     };
 
-    // First flat pass: classify VRegs, calls, FP/LR, and `written_phys`.
+    // First flat pass: classify VRegs, count reads, and collect physical definitions.
     for &blk in func.block_order.iter() {
         let b = to_idx(blk.0);
         if multi_block {
@@ -1078,6 +1128,9 @@ pub fn allocate_mfunc_fast<'a>(
             visit_op_uses(op, &func.copy_pairs, |r| {
                 if let MReg::V(v) = r {
                     let vi = to_idx(v.0);
+                    if let Some(uses) = remaining_uses.get_mut(vi) {
+                        *uses += 1;
+                    }
                     if let Some(f) = vreg_flags.get_mut(vi) {
                         *f |= VF_SEEN_USE;
                         if slice_at(&vreg_def_block, vi, NONE_U32) != blk.0 {
@@ -1100,7 +1153,7 @@ pub fn allocate_mfunc_fast<'a>(
                         let prev = slice_at(&vreg_def_block, vi, NONE_U32);
                         if prev == NONE_U32 {
                             slice_set(&mut vreg_def_block, vi, blk.0);
-                        } else if prev != blk.0 {
+                        } else if prev != blk.0 || forward.is_some() {
                             *f |= VF_GLOBAL | VF_MULTI_DEF_BLK;
                         }
                     }
@@ -1398,6 +1451,9 @@ pub fn allocate_mfunc_fast<'a>(
     let mut body_snip = Snippet::new(opts.spill_base_reg, alloc);
     let mut pc_pending: Vec<(CopyLoc, CopyLoc), Alloc<'a>> = Vec::new_in(alloc);
     let mut pc_dst_locs: Vec<(Option<CopyLoc>, bool), Alloc<'a>> = Vec::new_in(alloc);
+    let mut phys_after = Vec::new_in(alloc);
+    let mut free_slots = [Vec::new_in(alloc), Vec::new_in(alloc)];
+    let mut tpde_stats = TpdeRaStats::default();
 
     let mut stats = MRaStats { fast_ra_hits: 1, ..MRaStats::default() };
     let mut touched_gprs: u32 = 0;
@@ -1420,7 +1476,71 @@ pub fn allocate_mfunc_fast<'a>(
         let block_po = if multi_block { slice_at(&p_live_out, b, 0) } else { 0 };
         st.reset_for_block(block_po);
 
-        let mut orig = to_idx(orig_e);
+        if let Some(free_on_last_use) = forward {
+            let start = to_idx(orig_s);
+            let end = to_idx(orig_e);
+            phys_after.clear();
+            phys_after.resize(end - start, 0);
+            let mut live = block_po;
+            for orig in (start..end).rev() {
+                slice_set(&mut phys_after, orig - start, live);
+                let op = &func.ops[orig];
+                let (mut uses, mut defs) = explicit_phys_masks(op, &func.copy_pairs);
+                if is_call_op(op, func.flags[orig]) {
+                    uses |= call_impl_phys_uses;
+                    defs |= call_clobbers_bound.of(u32_of(orig).ok_or(MRaError::FunctionTooLarge)?).clobbered.0
+                        | (1u64 << 30);
+                } else if matches!(op, MOp::Ret) {
+                    uses |= ret_impl_phys_uses;
+                }
+                live = (live & !defs) | uses;
+            }
+            let mut state = ForwardBlock {
+                regs: &mut st,
+                remaining: &mut remaining_uses,
+                free_slots: &mut free_slots,
+                free_on_last_use,
+                stats: &mut tpde_stats,
+            };
+            for orig in start..end {
+                let inst = MInst(u32_of(orig).ok_or(MRaError::FunctionTooLarge)?);
+                let op = func.ops[orig];
+                let flags = func.flags[orig];
+                let call = is_call_op(&op, flags);
+                let clobber = if call {
+                    call_clobbers_bound.of(inst.0).clobbered.0 | (1u64 << 30)
+                } else {
+                    0
+                };
+                let implicit_uses = if call {
+                    call_impl_phys_uses
+                } else if matches!(op, MOp::Ret) {
+                    ret_impl_phys_uses
+                } else {
+                    0
+                };
+                post_stores.clear();
+                body_snip.clear();
+                let (uses, defs) = explicit_phys_masks(&op, &func.copy_pairs);
+                let live_after = phys_after[orig - start];
+                state.regs.phys_live = (live_after & !(defs | clobber)) | uses | implicit_uses;
+                state.allocate_inst(
+                    RevInst { op, flags, vdef: func.vflag_def[orig], vuse: func.vflag_use[orig], note: func.note_idx[orig] },
+                    inst,
+                    defs,
+                    clobber,
+                    live_after,
+                    &func.copy_pairs,
+                    &mut pc_pending,
+                    &mut body_snip,
+                    &mut post_stores,
+                    &mut stats,
+                )?;
+                rev_block.extend_from_slice(&body_snip.insts);
+                rev_block.extend_from_slice(&post_stores.insts);
+            }
+        }
+        let mut orig = if forward.is_none() { to_idx(orig_e) } else { to_idx(orig_s) };
         while orig > to_idx(orig_s) {
             orig -= 1;
             let Some(&op) = func.ops.get(orig) else {
@@ -1980,7 +2100,7 @@ pub fn allocate_mfunc_fast<'a>(
 
         // Top of block: every `VReg` still live in a register is upward-exposed (global) and
         // reloads once from its canonical home spill slot!
-        if st.occ_mask != 0 {
+        if forward.is_none() && st.occ_mask != 0 {
             body_snip.clear();
             let mut m = st.occ_mask;
             while m != 0 {
@@ -2000,7 +2120,9 @@ pub fn allocate_mfunc_fast<'a>(
         // Flush `rev_block` in reverse into final forward `out_*` SoA columns and accumulate
         // `touched_gprs` / `touched_fps` in the same cache-hot loop (zero extra pass!).
         let new_s = u32_of(out_ops.len()).ok_or(MRaError::FunctionTooLarge)?;
-        while let Some(ri) = rev_block.pop() {
+        let len = rev_block.len();
+        for i in 0..len {
+            let ri = rev_block[if forward.is_some() { i } else { len - i - 1 }];
             if let MOp::RawWord { defs_gpr, defs_fp, .. } = ri.op {
                 touched_gprs |= defs_gpr;
                 touched_fps |= defs_fp;
@@ -2063,13 +2185,380 @@ pub fn allocate_mfunc_fast<'a>(
         mverify(func).map_err(MRaError::OutputMalformed)?;
     }
 
-    Ok(MRaOut {
+    for snippet in [&body_snip, &post_evict, &post_stores] {
+        tpde_stats.spills = tpde_stats.spills.saturating_add(snippet.spills);
+        tpde_stats.reloads = tpde_stats.reloads.saturating_add(snippet.reloads);
+    }
+
+    Ok((MRaOut {
         clobbers,
         used_callee_saved_gprs,
         used_callee_saved_fps,
         spill_bytes,
         stats,
-    })
+    }, tpde_stats))
+}
+
+/// One forward walk owns all cache bindings. Only local homes enter the free lists.
+struct ForwardBlock<'s, 'r, 'a> {
+    regs: &'s mut FastBlockState<'r>,
+    remaining: &'s mut [u32],
+    free_slots: &'s mut [Vec<u32, Alloc<'a>>; 2],
+    free_on_last_use: bool,
+    stats: &'s mut TpdeRaStats,
+}
+
+impl ForwardBlock<'_, '_, '_> {
+    #[inline]
+    fn is_global(&self, v: u32) -> bool {
+        (self.regs.vreg_flags[to_idx(v)] & VF_GLOBAL) != 0
+    }
+
+    #[inline]
+    fn size(&self, v: u32) -> MemSize {
+        class_spill_size(self.regs.vreg_class[to_idx(v)])
+    }
+
+    fn home(&mut self, v: u32) -> Result<(u32, MemSize), MRaError> {
+        let vi = to_idx(v);
+        let size = self.size(v);
+        let mut off = self.regs.vreg_spill_off[vi];
+        if off == NONE_U32 {
+            let bank = usize::from(matches!(size, MemSize::Q128));
+            off = match self.free_slots[bank].pop() {
+                Some(recycled) => recycled,
+                None => self.regs.spills.alloc_slot(size)?,
+            };
+            slice_set(self.regs.vreg_spill_off, vi, off);
+        }
+        Ok((off, size))
+    }
+
+    fn retire(&mut self, v: u32, on_use: bool) -> Option<u8> {
+        let vi = to_idx(v);
+        if self.remaining[vi] != 0 || self.is_global(v) || (on_use && !self.free_on_last_use) {
+            return None;
+        }
+        let off = self.regs.vreg_spill_off[vi];
+        if off != NONE_U32 {
+            let bank = usize::from(matches!(self.size(v), MemSize::Q128));
+            self.free_slots[bank].push(off);
+            slice_set(self.regs.vreg_spill_off, vi, NONE_U32);
+            self.stats.recycled_spill_slots = self.stats.recycled_spill_slots.saturating_add(1);
+        }
+        let bit = self.regs.vreg_to_reg[vi];
+        if bit == NO_REG {
+            return None;
+        }
+        self.regs.free_reg(bit);
+        if on_use {
+            self.stats.freed_on_last_use = self.stats.freed_on_last_use.saturating_add(1);
+        }
+        Some(bit)
+    }
+
+    fn read(&mut self, v: u32) -> bool {
+        let uses = &mut self.remaining[to_idx(v)];
+        *uses -= 1;
+        *uses == 0
+    }
+
+    fn evict(&mut self, bit: u8, scratch_live: u64, out: &mut Snippet<'_>) -> Result<(), MRaError> {
+        let v = self.regs.reg_to_vreg[usize::from(bit)];
+        if self.regs.vreg_spill_off[to_idx(v)] == NONE_U32 {
+            let (off, size) = self.home(v)?;
+            out.emit_spill_store_safe(preg_from_bit(bit), off, size, scratch_live, 0)?;
+            self.regs.mark_spill_written(v);
+        }
+        self.regs.free_reg(bit);
+        Ok(())
+    }
+
+    fn pick(
+        &mut self,
+        v: u32,
+        avoid: u64,
+        hint: Option<u8>,
+        inst: MInst,
+        out: &mut Snippet<'_>,
+    ) -> Result<u8, MRaError> {
+        let is_fp = class_is_fp(self.regs.vreg_class[to_idx(v)]);
+        let bank = self.regs.pools.bank_all(is_fp);
+        let available = bank & !avoid;
+        let free = self.regs.free_mask & available;
+        let bit = if let Some(bit) = hint.filter(|&bit| (free & (1u64 << bit)) != 0) {
+            bit
+        } else if let Some(bit) = self.regs.pools.pick_free(is_fp, free) {
+            bit
+        } else {
+            let mut candidates = self.regs.occ_mask & available;
+            let mut best = None;
+            while candidates != 0 {
+                let bit = lowest_bit(candidates);
+                candidates &= candidates - 1;
+                let vi = to_idx(self.regs.reg_to_vreg[usize::from(bit)]);
+                let key = (self.regs.vreg_spill_off[vi] != NONE_U32, self.remaining[vi]);
+                if best.is_none_or(|(best_key, _)| key > best_key) {
+                    best = Some((key, bit));
+                }
+            }
+            let (_, bit) = best.ok_or(MRaError::SpillScratchExhausted { inst })?;
+            self.evict(bit, self.regs.phys_live, out)?;
+            bit
+        };
+        self.regs.bind_reg(v, bit);
+        Ok(bit)
+    }
+
+    fn location(&mut self, r: MReg) -> Result<CopyLoc, MRaError> {
+        match r {
+            MReg::P(p) => Ok(CopyLoc::Reg(p)),
+            MReg::V(v) => {
+                let bit = self.regs.vreg_to_reg[to_idx(v.0)];
+                if bit != NO_REG {
+                    return Ok(CopyLoc::Reg(preg_from_bit(bit)));
+                }
+                let off = self.regs.vreg_spill_off[to_idx(v.0)];
+                if off == NONE_U32 {
+                    return Err(MRaError::UndefinedVReg { vreg: v });
+                }
+                self.regs.mark_spill_read(v.0);
+                Ok(CopyLoc::Spill { off, size: self.size(v.0) })
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn allocate_inst(
+        &mut self,
+        mut row: RevInst,
+        inst: MInst,
+        phys_defs: u64,
+        call_clobber: u64,
+        live_after: u64,
+        copy_pairs: &[(MReg, MReg)],
+        pending: &mut Vec<(CopyLoc, CopyLoc), Alloc<'_>>,
+        out: &mut Snippet<'_>,
+        stores: &mut Snippet<'_>,
+        stats: &mut MRaStats,
+    ) -> Result<(), MRaError> {
+        let live_before = self.regs.phys_live;
+        let mut conflicts = self.regs.occ_mask & (live_before | phys_defs | call_clobber);
+        if call_clobber != 0 {
+            let mut cached = self.regs.occ_mask & !conflicts;
+            while cached != 0 {
+                let bit = lowest_bit(cached);
+                cached &= cached - 1;
+                let v = self.regs.reg_to_vreg[usize::from(bit)];
+                if self.is_global(v)
+                    || ((1u64 << bit) & VEC128_CALL_FORBID_MASK != 0
+                        && self.regs.vreg_class[to_idx(v)] == VRegClass::Vec128)
+                {
+                    conflicts |= 1u64 << bit;
+                }
+            }
+        }
+        while conflicts != 0 {
+            let bit = lowest_bit(conflicts);
+            conflicts &= conflicts - 1;
+            self.evict(bit, live_before, out)?;
+        }
+
+        if let MOp::ParallelCopy { start, len } = row.op {
+            let start = to_idx(start);
+            let pairs = subslice(copy_pairs, start, start.saturating_add(usize::from(len)));
+            pending.clear();
+            let mut mentions_x16 = false;
+            let mut mentions_v30 = false;
+            // A redefined global's old value participates in the copy through
+            // its canonical home. Drop its cache before choosing destinations.
+            for &(dst, _) in pairs {
+                if let MReg::V(v) = dst && self.is_global(v.0) {
+                    let bit = self.regs.vreg_to_reg[to_idx(v.0)];
+                    if bit != NO_REG {
+                        self.regs.free_reg(bit);
+                    }
+                }
+            }
+            for (i, &(dst, src)) in pairs.iter().enumerate() {
+                let dst_fp = mreg_is_fp(dst, self.regs.vreg_class);
+                if dst_fp.is_none() || dst_fp != mreg_is_fp(src, self.regs.vreg_class)
+                    || pairs[..i].iter().any(|&(other, _)| other == dst)
+                {
+                    return Err(MRaError::InvalidParallelCopy { inst });
+                }
+                let source = self.location(src)?;
+                let destination = match dst {
+                    MReg::P(p) => CopyLoc::Reg(p),
+                    MReg::V(v) => {
+                        if self.is_global(v.0) {
+                            let (off, size) = self.home(v.0)?;
+                            self.regs.mark_spill_written(v.0);
+                            CopyLoc::Spill { off, size }
+                        } else if self.remaining[to_idx(v.0)] == 0 {
+                            continue;
+                        } else if let Some(bit) = self.regs.pools.pick_free(
+                            dst_fp == Some(true),
+                            self.regs.free_mask & !(live_before | live_after | phys_defs),
+                        ) {
+                            self.regs.bind_reg(v.0, bit);
+                            CopyLoc::Reg(preg_from_bit(bit))
+                        } else {
+                            let (off, size) = self.home(v.0)?;
+                            self.regs.mark_spill_written(v.0);
+                            CopyLoc::Spill { off, size }
+                        }
+                    }
+                };
+                if destination == source {
+                    stats.vregs_coalesced = stats.vregs_coalesced.saturating_add(1);
+                    continue;
+                }
+                mentions_x16 |= destination == CopyLoc::Reg(PReg::X16) || source == CopyLoc::Reg(PReg::X16);
+                mentions_v30 |= destination == CopyLoc::Reg(PReg::V(30)) || source == CopyLoc::Reg(PReg::V(30));
+                pending.push((destination, source));
+            }
+            lower_parallel_copy_locs(pending, mentions_x16, mentions_v30, live_before | live_after, out)?;
+            for &(_, src) in pairs {
+                if let MReg::V(v) = src && self.read(v.0) {
+                    self.retire(v.0, true);
+                }
+            }
+            stats.parallel_copies_lowered = stats.parallel_copies_lowered.saturating_add(1);
+            return Ok(());
+        }
+
+        // The machine operands are bounded by the register-richest instruction.
+        // Keep the original read occurrences so e.g. ADD x, x consumes two uses.
+        let mut reads = [NONE_U32; 4];
+        let mut read_count = 0;
+        visit_op_uses(&row.op, &[], |r| {
+            if let MReg::V(v) = r {
+                reads[read_count] = v.0;
+                read_count += 1;
+            }
+        });
+        let reads = &reads[..read_count];
+        let mut pinned = live_before | phys_defs;
+        for &v in reads {
+            let bit = self.regs.vreg_to_reg[to_idx(v)];
+            if bit != NO_REG {
+                pinned |= 1u64 << bit;
+            }
+        }
+        let mut read_regs = [NO_REG; 4];
+        for (index, &v) in reads.iter().enumerate() {
+            let mut bit = self.regs.vreg_to_reg[to_idx(v)];
+            if bit == NO_REG {
+                let off = self.regs.vreg_spill_off[to_idx(v)];
+                if off == NONE_U32 {
+                    return Err(MRaError::UndefinedVReg { vreg: VReg(v) });
+                }
+                bit = self.pick(v, pinned, None, inst, out)?;
+                out.emit_spill_load_safe(preg_from_bit(bit), off, self.size(v), live_before)?;
+                self.regs.mark_spill_read(v);
+            }
+            pinned |= 1u64 << bit;
+            read_regs[index] = bit;
+        }
+
+        let mut defs = [(NONE_U32, false, NO_REG); 3];
+        let mut n_defs = 0;
+        remap_op_regs(row.op, |r| r, |r, tied| {
+            if let MReg::V(v) = r {
+                defs[n_defs] = (v.0, tied, NO_REG);
+                n_defs += 1;
+            }
+            r
+        });
+        let defs = &mut defs[..n_defs];
+        let may_overlap = !matches!(
+            row.op,
+            MOp::Stxr { .. }
+                | MOp::Ldr { addr: AddrMode::PostIdx { .. } | AddrMode::PreIdx { .. }, .. }
+                | MOp::Ldp { .. }
+        );
+        let mut dying = 0u64;
+        for &v in reads {
+            if self.read(v) && may_overlap && !defs.iter().any(|&(d, _, _)| d == v) {
+                if let Some(bit) = self.retire(v, true) {
+                    dying |= 1u64 << bit;
+                }
+            }
+        }
+
+        let mut blocked = (pinned & !dying) | live_after | call_clobber;
+        let mut stores_to_emit = [(PReg::X16, 0, MemSize::X64); 3];
+        let mut n_stores = 0;
+        for (v, tied, assigned) in defs.iter_mut() {
+            let v = *v;
+            let old = self.regs.vreg_to_reg[to_idx(v)];
+            let bit = if *tied {
+                old
+            } else {
+                if old != NO_REG {
+                    self.regs.free_reg(old);
+                }
+                let class = self.regs.vreg_class[to_idx(v)];
+                let hint = reads.iter().zip(read_regs).find_map(|(&read, bit)| {
+                    ((dying & !blocked & (1u64 << bit)) != 0
+                        && self.regs.vreg_class[to_idx(read)] == class).then_some(bit)
+                });
+                self.pick(v, blocked, hint, inst, out)?
+            };
+            *assigned = bit;
+            blocked |= 1u64 << bit;
+            if self.is_global(v) {
+                let (off, size) = self.home(v)?;
+                stores_to_emit[n_stores] = (preg_from_bit(bit), off, size);
+                n_stores += 1;
+                self.regs.mark_spill_written(v);
+            }
+        }
+
+        let mut next_def = defs.iter();
+        row.op = remap_op_regs(row.op, |r| match r {
+            MReg::P(_) => r,
+            MReg::V(v) => {
+                let i = reads.iter().position(|&read| read == v.0).expect("exact machine use visitor");
+                MReg::P(preg_from_bit(read_regs[i]))
+            }
+        }, |r, _| match r {
+            MReg::P(_) => r,
+            MReg::V(_) => {
+                let &(_, _, bit) = next_def.next().expect("exact machine def visitor");
+                MReg::P(preg_from_bit(bit))
+            }
+        });
+        if row.note == NO_NOTE && !row.flags.contains(MInstFlags::PINNED)
+            && matches!(row.op, MOp::Mov { dst, src, wide: true }
+                | MOp::MovSp { dst, src }
+                | MOp::FpAlu { op: FpAluOp::Mov, dst, rn: src, .. }
+                | MOp::VecAlu { op: VecAluOp::Mov, dst, rn: src, .. } if dst == src)
+        {
+            stats.vregs_coalesced = stats.vregs_coalesced.saturating_add(1);
+        } else {
+            out.push(row.op, row.flags, row.vdef, row.vuse, row.note);
+        }
+        emit_def_post_stores(&stores_to_emit[..n_stores], live_after, stores)?;
+        if !may_overlap {
+            for &v in reads {
+                self.retire(v, true);
+            }
+        }
+        for &(v, _, _) in defs.iter() {
+            self.retire(v, false);
+        }
+
+        // A reloaded indirect target is read before the call writes its clobbers.
+        let mut clobbered = self.regs.occ_mask & call_clobber;
+        while clobbered != 0 {
+            let bit = lowest_bit(clobbered);
+            clobbered &= clobbered - 1;
+            self.regs.free_reg(bit);
+        }
+        Ok(())
+    }
 }
 
 #[inline]
@@ -2158,7 +2647,7 @@ mod tests {
         }
     }
 
-    use super::allocate_mfunc_fast;
+    use super::{allocate_mfunc_fast, allocate_mfunc_tpde_forward};
     use super::super::{MRaOpts, MRaOut, allocate_mfunc};
     use crate::opt::mfunc::{
         AddrMode, DEFAULT_RET_LIVE_GPRS, FpAluOp, MCond, MFunc, MFuncOpts, MInstFlags, MOp, MReg,
@@ -2573,13 +3062,17 @@ mod tests {
             },
             MInstFlags::NONE,
         );
-        // Cyclic swap-and-advance `ParallelCopy`: `v_a <- v_b`, `v_b <- v_sum`, `v_i <- v_inext`.
+        // Advance the loop values, then swap through an actual copy cycle.
         func.push_parallel_copy(
             &[
                 (MReg::V(v_a), MReg::V(v_b)),
                 (MReg::V(v_b), MReg::V(v_sum)),
                 (MReg::V(v_i), MReg::V(v_inext)),
             ],
+            MInstFlags::NONE,
+        );
+        func.push_parallel_copy(
+            &[(MReg::V(v_a), MReg::V(v_b)), (MReg::V(v_b), MReg::V(v_a))],
             MInstFlags::NONE,
         );
         let cmp = func.push_inst(
@@ -2708,6 +3201,77 @@ mod tests {
                 let got_fast = fn_fast(n, callee.code_address());
                 let got_opt = fn_opt(n, callee.code_address());
                 assert_eq!(got_fast, got_opt, "fast RA vs opt RA mismatch at n={n}");
+            }
+        }
+    }
+
+    #[test]
+    fn direct_tpde_allocator_preserves_loop_and_call_values() {
+        let alloc = test_alloc();
+        let (orig, calls) = build_complex_loop_calls_spills_fp_simd(alloc);
+        let opts = MRaOpts { call_clobbers: &calls, verify_ir: true, ..MRaOpts::default() };
+        let mut forward = clone_mfunc(&orig, alloc);
+        let mut legacy = clone_mfunc(&orig, alloc);
+        let (out, stats) = allocate_mfunc_tpde_forward(&mut forward, opts, true, alloc).unwrap();
+        let legacy_out = allocate_mfunc_fast(&mut legacy, opts, alloc).unwrap();
+        assert!(stats.spills > 0 && stats.reloads > 0);
+        assert!(stats.freed_on_last_use > 0);
+        assert_eq!(mverify(&forward), Ok(()));
+        assert_eq!(mverify(&legacy), Ok(()));
+        #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+        {
+            let callee = make_clobber_callee(alloc);
+            let forward_exec = compile_framed_exec(&forward, &out, true, alloc);
+            let legacy_exec = compile_framed_exec(&legacy, &legacy_out, true, alloc);
+            // SAFETY: Both functions use the verified fixture's AAPCS64 signature.
+            let forward_fn: extern "C" fn(u64, u64) -> u64 = unsafe { forward_exec.as_fn() };
+            let legacy_fn: extern "C" fn(u64, u64) -> u64 = unsafe { legacy_exec.as_fn() };
+            for n in [0, 1, 2, 5, 12, 25] {
+                assert_eq!(
+                    forward_fn(n, callee.code_address()),
+                    legacy_fn(n, callee.code_address())
+                );
+            }
+        }
+        assert_eq!(out.stats.parallel_copies_lowered, legacy_out.stats.parallel_copies_lowered);
+    }
+
+    #[test]
+    fn direct_tpde_allocator_counts_duplicate_reads_and_keeps_tied_operands() {
+        let alloc = test_alloc();
+        let mut f = new_ssa(Os::MacOs);
+        let b = f.new_block(false);
+        let input = MReg::V(f.alloc_vreg(VRegClass::Gpr64));
+        let doubled = MReg::V(f.alloc_vreg(VRegClass::Gpr64));
+        let tied = MReg::V(f.alloc_vreg(VRegClass::Gpr64));
+        f.begin_block(b);
+        let mut push = |op| f.push_inst(op, MInstFlags::NONE);
+        push(MOp::Mov { dst: input, src: MReg::gpr(0), wide: true });
+        push(MOp::AddReg {
+            dst: doubled, rn: input, rm: input, shift: None, wide: true, sets_flags: false,
+        });
+        push(MOp::MovImm { dst: tied, imm: 0x1234, wide: true });
+        push(MOp::Bfxil { dst: tied, rn: doubled, lsb: 4, width: 4, wide: true });
+        push(MOp::Bfxil { dst: tied, rn: input, lsb: 8, width: 8, wide: true });
+        push(MOp::AddReg {
+            dst: MReg::gpr(0), rn: tied, rm: doubled, shift: None, wide: true, sets_flags: false,
+        });
+        f.push_inst(MOp::Ret, MInstFlags::TERMINATOR);
+        f.end_block(b);
+        f.rebuild_cfg(alloc);
+        let (out, stats) = allocate_mfunc_tpde_forward(
+            &mut f, MRaOpts { verify_ir: true, ..MRaOpts::default() }, true, alloc,
+        ).unwrap();
+        assert!(stats.freed_on_last_use >= 2);
+        assert_eq!(mverify(&f), Ok(()));
+        assert_eq!(out.stats.spill_slots_used, 1, "only the multi-def tied value needs a home");
+        #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+        {
+            let exec = compile_framed_exec(&f, &out, false, alloc);
+            // SAFETY: The verified function takes and returns one AAPCS64 integer.
+            let run: extern "C" fn(u64) -> u64 = unsafe { exec.as_fn() };
+            for x in [0u64, 0x33, 0x3141, u64::MAX] {
+                assert_eq!(run(x), x.wrapping_mul(2).wrapping_add(0x1200 | ((x >> 8) & 0xff)));
             }
         }
     }
