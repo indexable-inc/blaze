@@ -23,14 +23,13 @@ pub(crate) const RULE: Module = Module {
         name: "expect-too-many-args",
         message: "suppressing `too_many_arguments` hides parameter bloat: group parameters into a typed context, `#[blaze::args]` options struct, or SoA struct instead",
     }],
-    check,
 };
 
 const EXPECT_TOO_MANY_ARGS: u8 = 0;
 
 /// Fused single-pass entry point called on `#` when `SAW_TOO_MANY_ARGS` is set.
 #[inline]
-pub(crate) fn check_attr_at(view: &View<'_>, sink: &mut Sink<'_, '_>, i: usize) -> Option<usize> {
+pub(crate) fn check_attr_at(view: &View<'_, '_>, sink: &mut Sink<'_, '_>, i: usize) -> Option<usize> {
     let (inner, bracket) = if view.punct(i + 1, b'!') && view.punct(i + 2, b'[') {
         (true, i + 2)
     } else if view.punct(i + 1, b'[') {
@@ -47,41 +46,9 @@ pub(crate) fn check_attr_at(view: &View<'_>, sink: &mut Sink<'_, '_>, i: usize) 
     Some(close_bracket + 1)
 }
 
-fn check(view: &View<'_>, sink: &mut Sink<'_, '_>) {
-    let n = view.len();
-    let mut i = 0;
-    // Bounded: each turn advances `i` strictly forward.
-    while i < n {
-        if view.punct(i, b'#') {
-            let (inner, bracket) = if view.punct(i + 1, b'!') && view.punct(i + 2, b'[') {
-                (true, i + 2)
-            } else if view.punct(i + 1, b'[') {
-                (false, i + 1)
-            } else {
-                i += 1;
-                continue;
-            };
-            let Some(close_bracket) = view.closing(bracket) else {
-                i += 1;
-                continue;
-            };
-            if attr_suppresses_too_many_args(view, bracket + 1, close_bracket) {
-                // If an outer attribute sits BEFORE `#[test]` or `#[cfg(test)]` on the same item,
-                // engine.rs's test region begins at the later test attribute; skip it here too.
-                if inner || !followed_by_test_attr(view, close_bracket + 1) {
-                    sink.report(view.span(i, close_bracket), EXPECT_TOO_MANY_ARGS);
-                }
-            }
-            i = close_bracket + 1;
-            continue;
-        }
-        i += 1;
-    }
-}
-
 /// Returns `true` if the attribute body `from..to` (inside `[...]`) suppresses
 /// `too_many_arguments` via `expect(...)`, `allow(...)`, or non-test `cfg_attr(..., expect|allow(...))`.
-fn attr_suppresses_too_many_args(view: &View<'_>, from: usize, to: usize) -> bool {
+fn attr_suppresses_too_many_args(view: &View<'_, '_>, from: usize, to: usize) -> bool {
     if from >= to {
         return false;
     }
@@ -122,7 +89,7 @@ fn attr_suppresses_too_many_args(view: &View<'_>, from: usize, to: usize) -> boo
 
 /// Returns `true` if a lint list inside `expect(...)` / `allow(...)` (`from..to`) contains
 /// `clippy::too_many_arguments` or `too_many_arguments`.
-fn list_has_too_many_args(view: &View<'_>, from: usize, to: usize) -> bool {
+fn list_has_too_many_args(view: &View<'_, '_>, from: usize, to: usize) -> bool {
     let mut k = from;
     // Bounded: advances `k` strictly past each comma-separated entry.
     while k < to {
@@ -136,7 +103,7 @@ fn list_has_too_many_args(view: &View<'_>, from: usize, to: usize) -> bool {
 }
 
 /// Matches exactly `too_many_arguments` or `clippy::too_many_arguments` (never `reason = "..."`).
-fn is_too_many_args_entry(view: &View<'_>, from: usize, to: usize) -> bool {
+fn is_too_many_args_entry(view: &View<'_, '_>, from: usize, to: usize) -> bool {
     match to.saturating_sub(from) {
         1 => view.is_ident(from, "too_many_arguments"),
         4 => {
@@ -149,13 +116,13 @@ fn is_too_many_args_entry(view: &View<'_>, from: usize, to: usize) -> bool {
 }
 
 /// Returns `true` if the `cfg_attr` predicate `from..to` is `test`.
-fn pred_is_test(view: &View<'_>, from: usize, to: usize) -> bool {
+fn pred_is_test(view: &View<'_, '_>, from: usize, to: usize) -> bool {
     to == from + 1 && view.is_ident(from, "test")
 }
 
 /// Returns `true` if consecutive outer attributes starting at `from` include `#[test]`,
 /// `#[...::test]`, or `#[cfg(test)]`.
-fn followed_by_test_attr(view: &View<'_>, mut k: usize) -> bool {
+fn followed_by_test_attr(view: &View<'_, '_>, mut k: usize) -> bool {
     let n = view.len();
     // Bounded: advances `k` strictly past each outer attribute.
     while k + 1 < n && view.punct(k, b'#') && view.punct(k + 1, b'[') {
@@ -169,7 +136,7 @@ fn followed_by_test_attr(view: &View<'_>, mut k: usize) -> bool {
 }
 
 /// Checks whether the tokens inside `#[...]` (`from..to`) are `test`, `...::test`, or `cfg(test)`.
-fn is_test_attr_body(view: &View<'_>, from: usize, to: usize) -> bool {
+fn is_test_attr_body(view: &View<'_, '_>, from: usize, to: usize) -> bool {
     if from >= to {
         return false;
     }
@@ -201,7 +168,7 @@ fn is_test_attr_body(view: &View<'_>, from: usize, to: usize) -> bool {
 }
 
 /// First top-level `,` in `from..to` outside balanced brackets.
-fn first_comma(view: &View<'_>, from: usize, to: usize) -> Option<usize> {
+fn first_comma(view: &View<'_, '_>, from: usize, to: usize) -> Option<usize> {
     let mut k = from;
     // Bounded: each turn advances `k` strictly forward.
     while k < to {

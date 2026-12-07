@@ -54,6 +54,60 @@ fn fixture_text(args: Arguments<'_>) -> FixedString<4096> {
 }
 
 #[test]
+fn walk_visits_every_token_once() {
+    let alloc = blaze_own::testing::heap().alloc();
+    let mut scratch = crate::Scratch::new_in(alloc);
+    let mut out = Findings::new_in(alloc);
+    let text = concat!(
+        "use api::{Used, Unused};\n",
+        "mod m {\n",
+        "    use api::{Thing, Missing};\n",
+        "    fn cached_child() {}\n",
+        "    fn demo(io: &Io, thing: Thing) {\n",
+        "        let mut n = 0; bump(&uniq n);\n",
+        "        let a = Vec::new(); let b = Vec::new(); let c = Vec::new();\n",
+        "        for x in thing { if a.contains(x) { handle.send(x); } }\n",
+        "        Used::call();\n",
+        "    }\n",
+        "    fn kernel(t: Thread, w: u32) { let i = t.global().y * w + t.global().x; }\n",
+        "}\n",
+    );
+    let child = "fn cached_child() {}";
+    let start = text.find(child).unwrap() as u32;
+    let holes = [Span::new(start, start + child.len() as u32)];
+    let unit = Unit { text, holes: &holes, scope: FILE };
+    let variants = Variants::new_in(alloc);
+    let item = crate::lint_in_scratch(&RuleSet::ALL, &unit, &variants, 0, &mut scratch, &mut out).unwrap();
+    assert!(item.tokens > 0);
+    assert_eq!(item.walk_visits, item.tokens as usize + holes.len());
+    for rule in [Rule::MutForUniqBorrow, Rule::IoRef, Rule::ParallelVecs, Rule::LinearInLoop, Rule::RawThreadMath] {
+        assert!(out.list.iter().any(|finding| finding.template.rule() == rule), "missing {}", rule.name());
+    }
+
+    let file = with alloc = alloc {
+        crate::engine::run_file_imports(text, FILE, &mut scratch, &mut out).unwrap()
+    };
+    assert!(file.tokens > item.tokens);
+    assert_eq!(file.walk_visits, file.tokens as usize);
+    assert!(out.list[file.findings.from as usize..file.findings.to as usize]
+        .iter().any(|finding| finding.template.rule() == Rule::UnusedImport));
+
+    // Keep both entry points free of the retired full-stream dispatch paths.
+    let engine = include_str!("engine.rs");
+    let rules = include_str!("rules.rs");
+    for retired in [
+        "mut_for_uniq_borrow_pass(",
+        "io_ref_pass(",
+        "unused_import_pass(",
+        "parallel_vecs_pass(",
+        "linear_in_loop_pass(",
+        "run_residual(",
+    ] {
+        assert!(!engine.contains(retired) && !rules.contains(retired), "legacy scan: {retired}");
+    }
+}
+
+#[test]
 fn casts() {
     let rule = Rule::Casts;
     assert_eq!(found(&RuleSet::only(&[rule]), "fn f(x: u64) -> u32 { x as u32 }", FILE), [("cast", "as u32")]);

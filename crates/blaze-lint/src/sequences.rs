@@ -101,8 +101,10 @@ pub(crate) const WORDS: &[&str] = &[
     "RefCell", "Cell", "UnsafeCell",
     // `freestanding_bound`
     "Frame", "SharedBump", "Root", "Duration", "const",
+    "wait_timeout", "timeout", "recv_timeout", "park_timeout",
     // `raw_key_bytes`
     "Hasher", "ContentId", "blake3", "Digest",
+    "update", "part", "to_le_bytes", "to_ne_bytes", "as_bytes", "MAX",
     // `capability_shadowed`
     "Cx", "Fs", "Dir", "Clock", "Env", "Net", "Rng", "Out", "Allocator",
     // `parallel_maps`
@@ -744,6 +746,9 @@ pub(crate) const WORD_CLASS: [u64; WORDS.len()] = {
     table
 };
 
+// Wave 1 uses the same lex-time word IDs, with separate activation bits.
+pub(crate) use crate::wave1::CLASS_LINT_MASK;
+
 /// Compile-time `SAW_*` trigger bitmask for every word in [`WORDS`]. Computed once while lexing
 /// (`self.saw |= WORD_TRIGGERS[w as usize]`) with zero branch chains.
 pub(crate) const WORD_TRIGGERS: [u64; WORDS.len()] = {
@@ -1143,6 +1148,18 @@ pub(crate) const DFA_COMB: usize = DFA_DIMS.comb;
 /// sequence rule, compiled at `const` time via `bstd::automaton::compile_token_dfa`.
 pub(crate) static SEQ_DFA: TokenDfa<SYMS, DFA_CLASSES, DFA_STATES, DFA_INTERIOR, DFA_COMB, N_SEQS> =
     compile_token_dfa(&PATTERNS);
+
+pub(crate) const WAVE1_SEQUENCE_MASK: [u128; N_SEQS] = {
+    let mut masks = [0; N_SEQS];
+    let mut row = 0;
+    while row < N_SEQS {
+        if matches!(SEQS[row].template, Template::FormatMacro) {
+            masks[row] = crate::wave1::FORMAT_SEQUENCE_MASK;
+        }
+        row += 1;
+    }
+    masks
+};
 
 const _: () = assert!(
     core::mem::size_of::<TokenDfa<SYMS, DFA_CLASSES, DFA_STATES, DFA_INTERIOR, DFA_COMB, N_SEQS>>() <= 16_384,

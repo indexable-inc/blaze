@@ -16,7 +16,7 @@
 //!   `#[expect(blaze::impure_combinator_capture)]` / `#![allow(blaze::impure_combinator_capture)]`.
 
 use crate::engine::K;
-use crate::rules::func_scan::parse_let_binding_name;
+use crate::rules::func_scan::{Binding, parse_let_binding_name};
 use crate::rules::scope_track::{is_locally_allowed, matching_angle_close};
 use crate::rules::{Kind, Module, Sink, View, nested_item_end};
 use crate::{Rule, Template, TestBits};
@@ -35,12 +35,11 @@ pub(crate) const RULE: Module = Module {
                   with `.fold()` / `.scan()` or explicit `#[blaze::pure]` \
                   (`#[allow(blaze::impure_combinator_capture)]` to silence)",
     }],
-    check,
 };
 
 const IMPURE_COMBINATOR_CAPTURE: u8 = 0;
 
-const PURE_COMBINATORS: [&str; 6] = ["map", "filter", "filter_map", "any", "all", "find"];
+pub(super) const PURE_COMBINATORS: [&str; 6] = ["map", "filter", "filter_map", "any", "all", "find"];
 const MUTATING_METHODS: [&str; 28] = [
     "push",
     "try_push",
@@ -72,153 +71,13 @@ const MUTATING_METHODS: [&str; 28] = [
     "replace",
 ];
 
-const MAX_MUTS: usize = 64;
-const MAX_FN_DEPTH: usize = 32;
 const MAX_CLOSURE_PARAMS: usize = 16;
 const MAX_CLOSURE_LOCALS: usize = 32;
 
-#[derive(Clone, Copy)]
-struct MutVar<'u> {
-    name: &'u str,
-    let_idx: usize,
-    block_depth: usize,
-    fn_depth: usize,
-}
-
-impl<'u> MutVar<'u> {
-    const EMPTY: MutVar<'static> = MutVar { name: "", let_idx: 0, block_depth: 0, fn_depth: 0 };
-}
-
-pub(crate) fn check(view: &View<'_>, sink: &mut Sink<'_, '_>) {
-    let len = view.len();
-    let mut muts = [MutVar::EMPTY; MAX_MUTS];
-    let mut muts_len = 0usize;
-    let mut fn_depths = [0usize; MAX_FN_DEPTH];
-    let mut fn_depth = 0usize;
-    let mut block_depth = 0usize;
-    let mut pending_item = false;
-    let mut item_group = 0u32;
-
-    let mut i = 0usize;
-    // Bounded: advances `i` by 1 each iteration up to `len`.
-    while i < len {
-        let Some(tok) = view.tok(i) else { break };
-        if tok.in_attr() {
-            i += 1;
-            continue;
-        }
-        match tok.k {
-            K::P(b'(' | b'[') => {
-                if pending_item {
-                    item_group = item_group.saturating_add(1);
-                }
-            }
-            K::P(b')' | b']') => {
-                if pending_item {
-                    item_group = item_group.saturating_sub(1);
-                }
-            }
-            K::P(b';') => {
-                if pending_item && item_group == 0 {
-                    pending_item = false;
-                }
-            }
-            K::P(b'{') => {
-                if pending_item && item_group == 0 {
-                    if i > 0 && view.is_ident(i - 1, "const") {
-                        block_depth += 1;
-                    } else {
-                        pending_item = false;
-                        block_depth += 1;
-                        if fn_depth < MAX_FN_DEPTH {
-                            fn_depths[fn_depth] = block_depth;
-                            fn_depth += 1;
-                        }
-                    }
-                } else {
-                    block_depth += 1;
-                }
-            }
-            K::P(b'}') => {
-                let mut a = 0;
-                // Bounded: at most `MAX_MUTS` entries.
-                while a < muts_len {
-                    if muts[a].block_depth >= block_depth {
-                        muts[a] = muts[muts_len - 1];
-                        muts_len -= 1;
-                    } else {
-                        a += 1;
-                    }
-                }
-                if fn_depth > 0 && fn_depths[fn_depth - 1] == block_depth {
-                    fn_depth -= 1;
-                }
-                block_depth = block_depth.saturating_sub(1);
-            }
-            K::Ident if tok.after_dot() && !tok.after_colons() => {
-                if muts_len > 0
-                    && PURE_COMBINATORS.contains(&view.str_at(i))
-                    && view.punct(i + 1, b'(')
-                    && let Some(call_close) = view.closing(i + 1)
-                {
-                    check_combinator_call(view, sink, &muts[..muts_len], fn_depth, i, i + 1, call_close);
-                }
-            }
-            K::Ident if !tok.after_dot() && !tok.after_colons() => match view.str_at(i) {
-                "fn" if view.ident(i + 1).is_some() => {
-                    pending_item = true;
-                    item_group = 0;
-                }
-                "impl" | "trait" | "mod" => {
-                    pending_item = true;
-                    item_group = 0;
-                }
-                "let" => {
-                    if view.is_ident(i + 1, "mut")
-                        && let Some(name) = view.ident(i + 2)
-                        && name != "_"
-                    {
-                        let mut updated = false;
-                        let mut a = 0;
-                        // Bounded: at most `MAX_MUTS` entries.
-                        while a < muts_len {
-                            if muts[a].fn_depth == fn_depth && muts[a].name == name {
-                                muts[a] = MutVar { name, let_idx: i, block_depth, fn_depth };
-                                updated = true;
-                                break;
-                            }
-                            a += 1;
-                        }
-                        if !updated && muts_len < MAX_MUTS {
-                            muts[muts_len] = MutVar { name, let_idx: i, block_depth, fn_depth };
-                            muts_len += 1;
-                        }
-                    } else if let Some(shadowed) = parse_let_binding_name(view, i) {
-                        // Immutable `let <name>` shadows any outer `let mut <name>`.
-                        let mut a = 0;
-                        // Bounded: at most `MAX_MUTS` entries.
-                        while a < muts_len {
-                            if muts[a].fn_depth == fn_depth && muts[a].name == shadowed {
-                                muts[a] = muts[muts_len - 1];
-                                muts_len -= 1;
-                            } else {
-                                a += 1;
-                            }
-                        }
-                    }
-                }
-                _ => {}
-            },
-            _ => {}
-        }
-        i += 1;
-    }
-}
-
-fn check_combinator_call(
-    view: &View<'_>,
+pub(super) fn check_combinator_call(
+    view: &View<'_, '_>,
     sink: &mut Sink<'_, '_>,
-    muts: &[MutVar<'_>],
+    muts: &[Binding<'_, ()>],
     fn_depth: usize,
     method_idx: usize,
     call_open: usize,
@@ -284,7 +143,7 @@ fn check_combinator_call(
 }
 
 /// Finds the closing `|` of a closure parameter list starting at `pipe_open` within `limit`.
-fn find_closure_pipe_close(view: &View<'_>, pipe_open: usize, limit: usize) -> Option<usize> {
+fn find_closure_pipe_close(view: &View<'_, '_>, pipe_open: usize, limit: usize) -> Option<usize> {
     let mut k = pipe_open + 1;
     // Handle empty closure `||`.
     if k < limit && view.punct(k, b'|') {
@@ -320,7 +179,7 @@ fn find_closure_pipe_close(view: &View<'_>, pipe_open: usize, limit: usize) -> O
 
 /// Collects binding identifiers from a closure parameter list (`|a, (b, mut c): (u32, u32)|`).
 fn collect_closure_params<'u>(
-    view: &View<'u>,
+    view: &View<'u, '_>,
     from: usize,
     to: usize,
     out: &mut [&'u str; MAX_CLOSURE_PARAMS],
@@ -366,14 +225,14 @@ fn collect_closure_params<'u>(
 /// Scans a closure body `from..to` for the first mutation of an active outer `let mut` binding,
 /// respecting closure parameters, closure-local `let` declarations, and nested items.
 fn find_outer_mutation<'u>(
-    view: &View<'u>,
+    view: &View<'u, '_>,
     from: usize,
     to: usize,
-    muts: &[MutVar<'u>],
+    muts: &[Binding<'u, ()>],
     fn_depth: usize,
     method_idx: usize,
     params: &[&str],
-) -> Option<(MutVar<'u>, usize, usize)> {
+) -> Option<(Binding<'u, ()>, usize, usize)> {
     let mut locals = [""; MAX_CLOSURE_LOCALS];
     let mut locals_len = 0usize;
 
@@ -422,7 +281,7 @@ fn find_outer_mutation<'u>(
 /// - `&mut <var>` / `&uniq <var>`,
 /// - `<var>[...][.<field>]* (=|+=|-=|*=|/=|%=||=|&=|^=|<<=|>>=) ...`,
 /// - `<var>.<mut_method>(...)`.
-fn match_mutation_at(view: &View<'_>, k: usize, from: usize, to: usize) -> Option<(usize, usize)> {
+fn match_mutation_at(view: &View<'_, '_>, k: usize, from: usize, to: usize) -> Option<(usize, usize)> {
     // 1. `&mut <var>` or `&uniq <var>`.
     if k >= from + 2
         && view.punct(k - 2, b'&')

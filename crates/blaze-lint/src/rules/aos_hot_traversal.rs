@@ -13,6 +13,8 @@
 //! - test code (`TestBits::ANY`) and `#[allow(blaze::aos_hot_traversal)]` /
 //!   `#[expect(blaze::aos_hot_traversal)]` / `#![allow(blaze::aos_hot_traversal)]`.
 
+use blaze_own::{Alloc, DropWith, cap::Vec};
+
 use crate::rules::scope_track::is_locally_allowed;
 use crate::rules::{Kind, Module, Sink, View, find_loop_body_open, nested_item_end};
 use crate::{Rule, Template, TestBits};
@@ -30,7 +32,6 @@ pub(crate) const RULE: Module = Module {
                   wastes cache lines and breaks GPU coalesced loads): consider `bstd::soa` / \
                   `bstd::rows` columnar storage (`#[allow(blaze::aos_hot_traversal)]` to silence)",
     }],
-    check,
 };
 
 const AOS_HOT_TRAVERSAL: u8 = 0;
@@ -48,30 +49,113 @@ const DEBUG_PRINT_MACROS: [&str; 10] = [
     "error",
 ];
 
-pub(crate) fn check(view: &View<'_>, sink: &mut Sink<'_, '_>) {
-    let len = view.len();
-    let mut i = 0usize;
-    // Bounded: advances `i` by 1 each iteration up to `len`.
-    while i < len {
-        if let Some(tok) = view.tok(i)
-            && !tok.in_attr()
-            && !tok.after_dot()
-            && !tok.after_colons()
-            && !tok.in_impl_hdr()
-            && view.is_ident(i, "for")
-            && let Some((item_name, body_open, body_close)) = match_slice_for_loop(view, i)
-            && is_single_field_traversal(view, body_open + 1, body_close, item_name)
-            && !is_locally_allowed(view, i, "aos_hot_traversal")
-        {
-            sink.report(view.span(i, body_open - 1), AOS_HOT_TRAVERSAL);
+struct Traversal<'u> {
+    at: usize,
+    open: usize,
+    close: usize,
+    next: usize,
+    name: &'u str,
+    field: Option<&'u str>,
+    invalid: bool,
+    saw_debug_print: bool,
+    top_semis: usize,
+    brace_depth: u32,
+}
+
+pub(crate) struct Stream<'u> {
+    loops: Vec<Traversal<'u>>,
+}
+
+impl<'u> Stream<'u> {
+    pub(crate) fn new() -> Self {
+        Self { loops: Vec::new() }
+    }
+
+    pub(crate) fn finish(self, alloc: Alloc<'_>) {
+        self.loops.drop_with(alloc);
+    }
+
+    pub(crate) fn token(&mut self, view: &View<'u, '_>, sink: &mut Sink<'_, '_>, i: usize) {
+        while self.loops.last().is_some_and(|entry| i >= entry.close) {
+            let Some(entry) = self.loops.pop() else { break };
+            if !entry.invalid && entry.field.is_some()
+                && !(entry.saw_debug_print && entry.top_semis <= 1)
+            {
+                sink.report(view.span(entry.at, entry.open - 1), AOS_HOT_TRAVERSAL);
+            }
         }
-        i += 1;
+        let Some(tok) = view.tok(i) else { return };
+        let nested = if self.loops.is_empty() { None } else { nested_item_end(view, i) };
+        if !tok.in_attr() {
+            for entry in self.loops.iter_mut() {
+                if entry.invalid || i < entry.next || i >= entry.close {
+                    continue;
+                }
+                if let Some(end) = nested {
+                    entry.next = end + 1;
+                    continue;
+                }
+                entry.observe(view, i);
+            }
+            if !tok.after_dot() && !tok.after_colons() && !tok.in_impl_hdr()
+                && view.is_ident(i, "for")
+                && let Some((name, open, close)) = match_slice_for_loop(view, i)
+                && !is_locally_allowed(view, i, "aos_hot_traversal")
+            {
+                with alloc = sink.alloc {
+                    self.loops.push(Traversal {
+                        at: i, open, close, next: open + 1, name,
+                        field: None, invalid: false, saw_debug_print: false,
+                        top_semis: 0, brace_depth: 0,
+                    });
+                }
+            }
+        }
+    }
+}
+
+impl<'u> Traversal<'u> {
+    fn observe(&mut self, view: &View<'u, '_>, i: usize) {
+        let Some(tok) = view.tok(i) else { return };
+        if view.punct(i, b'{') {
+            self.brace_depth = self.brace_depth.saturating_add(1);
+        } else if view.punct(i, b'}') {
+            self.brace_depth = self.brace_depth.saturating_sub(1);
+        } else if self.brace_depth == 0 && view.punct(i, b';') {
+            self.top_semis += 1;
+        }
+        if !tok.after_dot() && i + 1 < self.close && view.punct(i + 1, b'!')
+            && let Some(mac) = view.ident(i)
+            && DEBUG_PRINT_MACROS.contains(&mac)
+        {
+            self.saw_debug_print = true;
+        }
+        if tok.after_dot() || tok.after_colons() || tok.is_decl_name() || !view.is_ident(i, self.name) {
+            return;
+        }
+        if (i > self.open + 1 && matches!(view.ident(i - 1), Some("let" | "mut")))
+            || i + 2 >= self.close || !view.punct(i + 1, b'.') || view.pair(i + 1, b'.', b'.')
+            || (i + 3 < self.close && (view.punct(i + 3, b'(') || view.colons(i + 3)))
+        {
+            self.invalid = true;
+            return;
+        }
+        let Some(field) = view.ident(i + 2) else {
+            self.invalid = true;
+            return;
+        };
+        if self.field.is_some_and(|previous| previous != field) {
+            self.invalid = true;
+        } else {
+            self.field = Some(field);
+            self.next = i + 3;
+        }
     }
 }
 
 /// Matches `for <item> in &<slice> { ... }` or `for <item> in <slice>.iter() { ... }`
 /// (including `&mut`, `&uniq`, `.iter_mut()`).
-fn match_slice_for_loop<'u>(view: &View<'u>, for_at: usize) -> Option<(&'u str, usize, usize)> {
+fn match_slice_for_loop<'u>(view: &View<'u, '_>, for_at: usize) -> Option<(&'u str, usize, usize)> {
     let item_name = view.ident(for_at + 1)?;
     if matches!(item_name, "const" | "mut" | "_") {
         return None;
@@ -94,7 +178,7 @@ fn match_slice_for_loop<'u>(view: &View<'u>, for_at: usize) -> Option<(&'u str, 
 
 /// True when `from..=to` is `&<expr>` / `&mut <expr>` / `&uniq <expr>` or `<expr>.iter()` /
 /// `<expr>.iter_mut()`, with no top-level range `..`.
-fn is_slice_iter_expr(view: &View<'_>, from: usize, to: usize) -> bool {
+fn is_slice_iter_expr(view: &View<'_, '_>, from: usize, to: usize) -> bool {
     if from > to {
         return false;
     }
@@ -130,88 +214,6 @@ fn is_slice_iter_expr(view: &View<'_>, from: usize, to: usize) -> bool {
     false
 }
 
-/// Returns true when `body_from..body_to` accesses `item_name` at least once, ONLY through 1
-/// distinct named `.field` (never as a whole struct, deref, method call, or tuple index), and is
-/// not a trivial 1-statement debug/print loop.
-fn is_single_field_traversal(view: &View<'_>, from: usize, to: usize, item_name: &str) -> bool {
-    let mut only_field: Option<&str> = None;
-    let mut field_reads = 0usize;
-    let mut saw_debug_print = false;
-    let mut top_semis = 0usize;
-    let mut brace_depth = 0u32;
-
-    let mut k = from;
-    // Bounded: `k` strictly increases up to `to`.
-    while k < to {
-        if let Some(end) = nested_item_end(view, k) {
-            k = (end + 1).min(to);
-            continue;
-        }
-        let Some(tok) = view.tok(k) else { break };
-        if tok.in_attr() {
-            k += 1;
-            continue;
-        }
-        if view.punct(k, b'{') {
-            brace_depth = brace_depth.saturating_add(1);
-        } else if view.punct(k, b'}') {
-            brace_depth = brace_depth.saturating_sub(1);
-        } else if brace_depth == 0 && view.punct(k, b';') {
-            top_semis += 1;
-        }
-
-        // Detect debug/print/log macros (`println!`, `dbg!`, `info!`, ...).
-        if !tok.after_dot()
-            && k + 1 < to
-            && view.punct(k + 1, b'!')
-            && let Some(mac) = view.ident(k)
-            && DEBUG_PRINT_MACROS.contains(&mac)
-        {
-            saw_debug_print = true;
-        }
-
-        if !tok.after_dot()
-            && !tok.after_colons()
-            && !tok.is_decl_name()
-            && view.is_ident(k, item_name)
-        {
-            // Shadowing (`let item = ...`) or deref (`*item`) or address-of (`&item` without field).
-            if k > from && matches!(view.ident(k - 1), Some("let" | "mut")) {
-                return false;
-            }
-            // Must be immediately followed by `. <field>` (not `..`, not `.0`, not `.method(`).
-            if k + 2 >= to || !view.punct(k + 1, b'.') || view.pair(k + 1, b'.', b'.') {
-                return false;
-            }
-            let Some(field) = view.ident(k + 2) else {
-                // Tuple index (`item.0`) or malformed access: skip.
-                return false;
-            };
-            // Method call (`item.foo(...)` or `item.foo::<...>(...)`) may touch arbitrary fields.
-            if k + 3 < to && (view.punct(k + 3, b'(') || view.colons(k + 3)) {
-                return false;
-            }
-            match only_field {
-                None => only_field = Some(field),
-                Some(prev) if prev != field => return false,
-                Some(_) => {}
-            }
-            field_reads += 1;
-            k += 3;
-            continue;
-        }
-        k += 1;
-    }
-
-    if field_reads == 0 || only_field.is_none() {
-        return false;
-    }
-    // Skip trivial 1-statement debug/print/logging loops.
-    if saw_debug_print && top_semis <= 1 {
-        return false;
-    }
-    true
-}
 
 #[cfg(test)]
 mod tests {

@@ -12,6 +12,8 @@
 //! - test code (`TestBits::ANY`) and `#[allow(blaze::sequential_float_accum)]` /
 //!   `#[expect(blaze::sequential_float_accum)]` / `#![allow(blaze::sequential_float_accum)]`.
 
+use blaze_own::{Alloc, DropWith, cap::Vec};
+
 use crate::engine::K;
 use crate::rules::scope_track::{is_locally_allowed, matching_angle_close};
 use crate::rules::{Kind, Module, Sink, View, find_loop_body_open, nested_item_end};
@@ -31,7 +33,6 @@ pub(crate) const RULE: Module = Module {
                   `bstd::par::reduce` with an explicit `NumericContract` \
                   (`with numeric(reassociate)`; `#[allow(blaze::sequential_float_accum)]` to silence)",
     }],
-    check,
 };
 
 const SEQUENTIAL_FLOAT_ACCUM: u8 = 0;
@@ -55,12 +56,24 @@ impl<'u> FloatAcc<'u> {
     const EMPTY: FloatAcc<'static> = FloatAcc { name: "", let_idx: 0, block_depth: 0, fn_depth: 0 };
 }
 
-struct LoopCheckCtx<'u> {
-    accs: &'u [FloatAcc<'u>],
-    fn_depth: usize,
-    while_cond: Option<(usize, usize)>,
-    body_open: usize,
-    body_close: usize,
+#[derive(Clone, Copy)]
+struct Reduction<'u> {
+    name: &'u str,
+    invalid: bool,
+    hit: Option<usize>,
+}
+
+impl Reduction<'_> {
+    const EMPTY: Self = Self { name: "", invalid: false, hit: None };
+}
+
+struct Loop<'u> {
+    open: usize,
+    close: usize,
+    in_while: bool,
+    skip_to: usize,
+    reductions: [Reduction<'u>; MAX_ACCS],
+    len: usize,
 }
 
 struct Reported {
@@ -93,83 +106,182 @@ impl Reported {
     }
 }
 
-pub(crate) fn check(view: &View<'_>, sink: &mut Sink<'_, '_>) {
-    let len = view.len();
-    let mut accs = [FloatAcc::EMPTY; MAX_ACCS];
-    let mut accs_len = 0usize;
-    let mut fn_depths = [0usize; MAX_FN_DEPTH];
-    let mut fn_depth = 0usize;
-    let mut block_depth = 0usize;
-    let mut pending_item = false;
-    let mut item_group = 0u32;
-    let mut reported = Reported::new();
+pub(crate) struct Stream<'u> {
+    accs: [FloatAcc<'u>; MAX_ACCS],
+    accs_len: usize,
+    fn_depths: [usize; MAX_FN_DEPTH],
+    fn_depth: usize,
+    block_depth: usize,
+    pending_item: bool,
+    item_group: u32,
+    reported: Reported,
+    loops: Vec<Loop<'u>>,
+}
 
-    let mut i = 0usize;
-    // Bounded: `i` advances by at least 1 each iteration up to `len`.
-    while i < len {
-        let Some(tok) = view.tok(i) else { break };
-        if tok.in_attr() {
-            i += 1;
-            continue;
+impl<'u> Stream<'u> {
+    pub(crate) fn new() -> Self {
+        Self {
+            accs: [FloatAcc::EMPTY; MAX_ACCS],
+            accs_len: 0,
+            fn_depths: [0; MAX_FN_DEPTH],
+            fn_depth: 0,
+            block_depth: 0,
+            pending_item: false,
+            item_group: 0,
+            reported: Reported::new(),
+            loops: Vec::new(),
         }
+    }
+
+    pub(crate) fn finish(self, alloc: Alloc<'_>) {
+        self.loops.drop_with(alloc);
+    }
+
+    fn start_loop(&mut self, view: &View<'u, '_>, sink: &mut Sink<'_, '_>, i: usize, in_while: bool) {
+        if self.accs_len == 0 {
+            return;
+        }
+        let Some(open) = find_loop_body_open(view, i + 1) else { return };
+        let Some(close) = view.closing(open) else { return };
+        let mut entry = Loop {
+            open, close, in_while, skip_to: 0,
+            reductions: [Reduction::EMPTY; MAX_ACCS], len: 0,
+        };
+        for acc in &self.accs[..self.accs_len] {
+            if acc.fn_depth == self.fn_depth
+                && !is_locally_allowed(view, acc.let_idx, "sequential_float_accum")
+            {
+                entry.reductions[entry.len] = Reduction { name: acc.name, ..Reduction::EMPTY };
+                entry.len += 1;
+            }
+        }
+        if entry.len > 0 {
+            with alloc = sink.alloc {
+                self.loops.push(entry);
+            }
+        }
+    }
+
+    fn observe_loops(&mut self, view: &View<'u, '_>, sink: &mut Sink<'_, '_>, i: usize) {
+        while self.loops.last().is_some_and(|entry| i >= entry.close) {
+            let Some(entry) = self.loops.pop() else { break };
+            for reduction in &entry.reductions[..entry.len] {
+                if !reduction.invalid && let Some(hit) = reduction.hit
+                    && !self.reported.contains(hit)
+                    && !is_locally_allowed(view, hit, "sequential_float_accum")
+                {
+                    self.reported.push(hit);
+                    sink.report(view.span(hit, hit + 2), SEQUENTIAL_FLOAT_ACCUM);
+                }
+            }
+        }
+        if self.loops.is_empty() || view.ident(i).is_none() {
+            return;
+        }
+        let Some(tok) = view.tok(i) else { return };
+        if tok.after_dot() || tok.after_colons() {
+            return;
+        }
+        let nested = nested_item_end(view, i);
+        for entry in self.loops.iter_mut() {
+            if i >= entry.close {
+                continue;
+            }
+            if i < entry.open {
+                if entry.in_while {
+                    for reduction in &mut entry.reductions[..entry.len] {
+                        reduction.invalid |= view.is_ident(i, reduction.name);
+                    }
+                }
+                continue;
+            }
+            if i == entry.open || i < entry.skip_to {
+                continue;
+            }
+            if let Some(end) = nested {
+                entry.skip_to = end + 1;
+                continue;
+            }
+            for reduction in &mut entry.reductions[..entry.len] {
+                if reduction.invalid || tok.is_decl_name() || !view.is_ident(i, reduction.name) {
+                    continue;
+                }
+                let shadowed = i > entry.open + 1 && matches!(view.ident(i - 1), Some("let" | "mut"));
+                if !shadowed && i + 2 < entry.close && view.pair(i + 1, b'+', b'=') {
+                    if reduction.hit.is_none() {
+                        reduction.hit = Some(i);
+                    }
+                } else {
+                    reduction.invalid = true;
+                }
+            }
+        }
+    }
+
+    pub(crate) fn token(&mut self, view: &View<'u, '_>, sink: &mut Sink<'_, '_>, i: usize) {
+        let Some(tok) = view.tok(i) else { return };
+        if tok.in_attr() {
+            return;
+        }
+        self.observe_loops(view, sink, i);
         match tok.k {
             K::P(b'(' | b'[') => {
-                if pending_item {
-                    item_group = item_group.saturating_add(1);
+                if self.pending_item {
+                    self.item_group = self.item_group.saturating_add(1);
                 }
             }
             K::P(b')' | b']') => {
-                if pending_item {
-                    item_group = item_group.saturating_sub(1);
+                if self.pending_item {
+                    self.item_group = self.item_group.saturating_sub(1);
                 }
             }
             K::P(b';') => {
-                if pending_item && item_group == 0 {
-                    pending_item = false;
+                if self.pending_item && self.item_group == 0 {
+                    self.pending_item = false;
                 }
             }
             K::P(b'{') => {
-                if pending_item && item_group == 0 {
+                if self.pending_item && self.item_group == 0 {
                     // Skip `const { ... }` inside `where const { ... }`.
                     if i > 0 && view.is_ident(i - 1, "const") {
-                        block_depth += 1;
+                        self.block_depth += 1;
                     } else {
-                        pending_item = false;
-                        block_depth += 1;
-                        if fn_depth < MAX_FN_DEPTH {
-                            fn_depths[fn_depth] = block_depth;
-                            fn_depth += 1;
+                        self.pending_item = false;
+                        self.block_depth += 1;
+                        if self.fn_depth < MAX_FN_DEPTH {
+                            self.fn_depths[self.fn_depth] = self.block_depth;
+                            self.fn_depth += 1;
                         }
                     }
                 } else {
-                    block_depth += 1;
+                    self.block_depth += 1;
                 }
             }
             K::P(b'}') => {
                 // Remove accumulators declared in the closing block (order-independent after swap-remove).
                 let mut a = 0;
                 // Bounded: at most `MAX_ACCS` entries.
-                while a < accs_len {
-                    if accs[a].block_depth >= block_depth {
-                        accs[a] = accs[accs_len - 1];
-                        accs_len -= 1;
+                while a < self.accs_len {
+                    if self.accs[a].block_depth >= self.block_depth {
+                        self.accs[a] = self.accs[self.accs_len - 1];
+                        self.accs_len -= 1;
                     } else {
                         a += 1;
                     }
                 }
-                if fn_depth > 0 && fn_depths[fn_depth - 1] == block_depth {
-                    fn_depth -= 1;
+                if self.fn_depth > 0 && self.fn_depths[self.fn_depth - 1] == self.block_depth {
+                    self.fn_depth -= 1;
                 }
-                block_depth = block_depth.saturating_sub(1);
+                self.block_depth = self.block_depth.saturating_sub(1);
             }
             K::Ident if !tok.after_dot() && !tok.after_colons() => match view.str_at(i) {
                 "fn" if view.ident(i + 1).is_some() => {
-                    pending_item = true;
-                    item_group = 0;
+                    self.pending_item = true;
+                    self.item_group = 0;
                 }
                 "impl" | "trait" | "mod" => {
-                    pending_item = true;
-                    item_group = 0;
+                    self.pending_item = true;
+                    self.item_group = 0;
                 }
                 "let" => {
                     if let Some(name) = parse_zero_float_let(view, i) {
@@ -177,26 +289,26 @@ pub(crate) fn check(view: &View<'_>, sink: &mut Sink<'_, '_>) {
                         let mut updated = false;
                         let mut a = 0;
                         // Bounded: at most `MAX_ACCS` entries.
-                        while a < accs_len {
-                            if accs[a].fn_depth == fn_depth && accs[a].name == name {
-                                accs[a] = FloatAcc { name, let_idx: i, block_depth, fn_depth };
+                        while a < self.accs_len {
+                            if self.accs[a].fn_depth == self.fn_depth && self.accs[a].name == name {
+                                self.accs[a] = FloatAcc { name, let_idx: i, block_depth: self.block_depth, fn_depth: self.fn_depth };
                                 updated = true;
                                 break;
                             }
                             a += 1;
                         }
-                        if !updated && accs_len < MAX_ACCS {
-                            accs[accs_len] = FloatAcc { name, let_idx: i, block_depth, fn_depth };
-                            accs_len += 1;
+                        if !updated && self.accs_len < MAX_ACCS {
+                            self.accs[self.accs_len] = FloatAcc { name, let_idx: i, block_depth: self.block_depth, fn_depth: self.fn_depth };
+                            self.accs_len += 1;
                         }
                     } else if let Some(shadowed) = parse_let_binding_name(view, i) {
                         // A non-zero-float rebinding shadows any previous accumulator of the same name.
                         let mut a = 0;
                         // Bounded: at most `MAX_ACCS` entries.
-                        while a < accs_len {
-                            if accs[a].fn_depth == fn_depth && accs[a].name == shadowed {
-                                accs[a] = accs[accs_len - 1];
-                                accs_len -= 1;
+                        while a < self.accs_len {
+                            if self.accs[a].fn_depth == self.fn_depth && self.accs[a].name == shadowed {
+                                self.accs[a] = self.accs[self.accs_len - 1];
+                                self.accs_len -= 1;
                             } else {
                                 a += 1;
                             }
@@ -207,130 +319,19 @@ pub(crate) fn check(view: &View<'_>, sink: &mut Sink<'_, '_>) {
                     && !view.punct(i + 1, b'<')
                     && !view.is_ident(i + 1, "const") =>
                 {
-                    if accs_len > 0
-                        && let Some(body_open) = find_loop_body_open(view, i + 1)
-                        && let Some(body_close) = view.closing(body_open)
-                    {
-                        let ctx = LoopCheckCtx {
-                            accs: &accs[..accs_len],
-                            fn_depth,
-                            while_cond: None,
-                            body_open,
-                            body_close,
-                        };
-                        check_loop(view, sink, &ctx, &mut reported);
-                    }
+                    self.start_loop(view, sink, i, false);
                 }
-                "while" => {
-                    if accs_len > 0
-                        && let Some(body_open) = find_loop_body_open(view, i + 1)
-                        && let Some(body_close) = view.closing(body_open)
-                    {
-                        let ctx = LoopCheckCtx {
-                            accs: &accs[..accs_len],
-                            fn_depth,
-                            while_cond: Some((i + 1, body_open)),
-                            body_open,
-                            body_close,
-                        };
-                        check_loop(view, sink, &ctx, &mut reported);
-                    }
-                }
+                "while" => self.start_loop(view, sink, i, true),
                 _ => {}
             },
             _ => {}
         }
-        i += 1;
     }
 }
 
-/// Checks each active float accumulator at `ctx.fn_depth` against a `for` or `while` loop body.
-fn check_loop(
-    view: &View<'_>,
-    sink: &mut Sink<'_, '_>,
-    ctx: &LoopCheckCtx<'_>,
-    reported: &mut Reported,
-) {
-    for acc in ctx.accs {
-        if acc.fn_depth != ctx.fn_depth {
-            continue;
-        }
-        // If `while` condition reads the accumulator, it is a data-dependent recurrence.
-        if let Some((c_from, c_to)) = ctx.while_cond
-            && mentions_ident(view, c_from, c_to, acc.name)
-        {
-            continue;
-        }
-        let Some(hit_idx) = pure_plus_eq_in_body(view, ctx.body_open + 1, ctx.body_close, acc.name) else {
-            continue;
-        };
-        if reported.contains(hit_idx) {
-            continue;
-        }
-        if is_locally_allowed(view, acc.let_idx, "sequential_float_accum")
-            || is_locally_allowed(view, hit_idx, "sequential_float_accum")
-        {
-            continue;
-        }
-        reported.push(hit_idx);
-        sink.report(view.span(hit_idx, hit_idx + 2), SEQUENTIAL_FLOAT_ACCUM);
-    }
-}
-
-/// Returns `Some(first_plus_eq_idx)` when `acc_name` appears at least once in `from..to` (skipping
-/// nested items and attributes), and EVERY occurrence is `<acc_name> += ...` with no other reads,
-/// mutations, or shadowing of `acc_name`.
-fn pure_plus_eq_in_body(view: &View<'_>, from: usize, to: usize, acc_name: &str) -> Option<usize> {
-    let mut first_hit: Option<usize> = None;
-    let mut k = from;
-    // Bounded: `k` strictly increases up to `to`.
-    while k < to {
-        if let Some(end) = nested_item_end(view, k) {
-            k = (end + 1).min(to);
-            continue;
-        }
-        if let Some(tok) = view.tok(k)
-            && !tok.in_attr()
-            && !tok.after_dot()
-            && !tok.after_colons()
-            && !tok.is_decl_name()
-            && view.is_ident(k, acc_name)
-        {
-            // Shadowing (`let acc = ...`) or non-`+=` use disqualifies pure reduction.
-            let shadowed = k > from && (view.is_ident(k - 1, "let") || view.is_ident(k - 1, "mut"));
-            if !shadowed && k + 2 < to && view.pair(k + 1, b'+', b'=') {
-                if first_hit.is_none() {
-                    first_hit = Some(k);
-                }
-                k += 3;
-                continue;
-            }
-            return None;
-        }
-        k += 1;
-    }
-    first_hit
-}
-
-fn mentions_ident(view: &View<'_>, from: usize, to: usize, name: &str) -> bool {
-    let mut k = from;
-    // Bounded: advances `k` up to `to`.
-    while k < to {
-        if let Some(tok) = view.tok(k)
-            && !tok.in_attr()
-            && !tok.after_dot()
-            && !tok.after_colons()
-            && view.is_ident(k, name)
-        {
-            return true;
-        }
-        k += 1;
-    }
-    false
-}
 
 /// Matches `let mut <name> [: <ty>] = <zero_float>;` and returns `<name>`.
-fn parse_zero_float_let<'u>(view: &View<'u>, let_idx: usize) -> Option<&'u str> {
+fn parse_zero_float_let<'u>(view: &View<'u, '_>, let_idx: usize) -> Option<&'u str> {
     if !view.is_ident(let_idx + 1, "mut") {
         return None;
     }
@@ -380,14 +381,14 @@ fn parse_zero_float_let<'u>(view: &View<'u>, let_idx: usize) -> Option<&'u str> 
 }
 
 /// Extracts `<name>` from a simple `let [mut] <name> ...` binding to detect shadowing.
-fn parse_let_binding_name<'u>(view: &View<'u>, let_idx: usize) -> Option<&'u str> {
+fn parse_let_binding_name<'u>(view: &View<'u, '_>, let_idx: usize) -> Option<&'u str> {
     let idx = if view.is_ident(let_idx + 1, "mut") { let_idx + 2 } else { let_idx + 1 };
     let name = view.ident(idx)?;
     if name == "_" { None } else { Some(name) }
 }
 
 #[inline]
-fn is_zero_float_lit(view: &View<'_>, i: usize) -> bool {
+fn is_zero_float_lit(view: &View<'_, '_>, i: usize) -> bool {
     view.kind(i) == Some(K::Float)
         && matches!(view.str_at(i), "0.0" | "0.0f32" | "0.0f64" | "0.0_f32" | "0.0_f64")
 }

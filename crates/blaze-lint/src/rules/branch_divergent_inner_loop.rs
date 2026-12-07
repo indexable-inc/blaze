@@ -12,6 +12,8 @@
 //!   `#[expect(blaze::branch_divergent_inner_loop)]` /
 //!   `#![allow(blaze::branch_divergent_inner_loop)]`.
 
+use blaze_own::{Alloc, DropWith, cap::Vec};
+
 use crate::rules::scope_track::is_locally_allowed;
 use crate::rules::{Kind, Module, Sink, View, find_fn_parts, find_loop_body_open, fn_has_gpu_attr, nested_item_end};
 use crate::{Rule, Template, TestBits};
@@ -30,86 +32,92 @@ pub(crate) const RULE: Module = Module {
                   `gpu::worklist::Worklist` wave compaction \
                   (`#[allow(blaze::branch_divergent_inner_loop)]` to silence)",
     }],
-    check,
 };
 
 const BRANCH_DIVERGENT_INNER_LOOP: u8 = 0;
 
-pub(crate) fn check(view: &View<'_>, sink: &mut Sink<'_, '_>) {
-    let len = view.len();
-    let mut i = 0usize;
-    // Bounded: advances `i` by 1 each iteration up to `len`.
-    while i < len {
-        if let Some(tok) = view.tok(i)
-            && !tok.in_attr()
-            && !tok.after_dot()
-            && !tok.after_colons()
+struct Frame {
+    open: usize,
+    close: usize,
+    skip_to: usize,
+}
+
+struct WhileHeader {
+    at: usize,
+    end: usize,
+    ray_query: bool,
+}
+
+pub(crate) struct Stream {
+    frames: Vec<Frame>,
+    headers: Vec<WhileHeader>,
+}
+
+impl Stream {
+    pub(crate) fn new() -> Self {
+        Self { frames: Vec::new(), headers: Vec::new() }
+    }
+
+    pub(crate) fn finish(self, alloc: Alloc<'_>) {
+        self.frames.drop_with(alloc);
+        self.headers.drop_with(alloc);
+    }
+
+    pub(crate) fn token(&mut self, view: &View<'_, '_>, sink: &mut Sink<'_, '_>, i: usize) {
+        while self.frames.last().is_some_and(|frame| i >= frame.close) {
+            self.frames.pop();
+        }
+        while self.headers.last().is_some_and(|header| i >= header.end) {
+            let Some(header) = self.headers.pop() else { break };
+            if !header.ray_query {
+                sink.report(view.span(header.at, header.end - 1), BRANCH_DIVERGENT_INNER_LOOP);
+            }
+        }
+        if !self.headers.is_empty() && view.is_ident(i, "proceed") && view.punct(i + 1, b'(')
+            && (view.tok(i).is_some_and(|tok| tok.after_dot())
+                || (i >= 3 && view.colons(i - 2) && view.is_ident(i - 3, "RayQuery")))
+        {
+            for header in self.headers.iter_mut() {
+                if i + 1 < header.end {
+                    header.ray_query = true;
+                }
+            }
+        }
+        let Some(tok) = view.tok(i) else { return };
+        if let Some(frame) = self.frames.last_mut()
+            && i > frame.open
+            && i >= frame.skip_to
+        {
+            if let Some(end) = nested_item_end(view, i) {
+                frame.skip_to = end + 1;
+            } else if !tok.in_attr() && !tok.after_dot() && !tok.after_colons() {
+                match view.ident(i) {
+                    Some("while") if !is_locally_allowed(view, i, "branch_divergent_inner_loop") => {
+                        if let Some(end) = find_loop_body_open(view, i + 1).filter(|&open| open < frame.close) {
+                            with alloc = sink.alloc {
+                                self.headers.push(WhileHeader { at: i, end, ray_query: false });
+                            }
+                        }
+                    }
+                    Some("loop") if i + 1 < frame.close && view.punct(i + 1, b'{')
+                        && !is_locally_allowed(view, i, "branch_divergent_inner_loop") =>
+                    {
+                        sink.report(view.span(i, i), BRANCH_DIVERGENT_INNER_LOOP);
+                    }
+                    _ => {}
+                }
+            }
+        }
+        if !tok.in_attr() && !tok.after_dot() && !tok.after_colons()
             && view.is_ident(i, "fn")
             && fn_has_gpu_attr(view, i, &["kernel", "fragment"])
-            && let Some((_po, _pc, body_open, body_close)) = find_fn_parts(view, i)
+            && let Some((_, _, open, close)) = find_fn_parts(view, i)
         {
-            check_shader_body(view, sink, body_open + 1, body_close);
-        }
-        i += 1;
-    }
-}
-
-fn check_shader_body(view: &View<'_>, sink: &mut Sink<'_, '_>, from: usize, to: usize) {
-    let mut k = from;
-    // Bounded: `k` strictly increases up to `to`.
-    while k < to {
-        if let Some(end) = nested_item_end(view, k) {
-            k = (end + 1).min(to);
-            continue;
-        }
-        if let Some(tok) = view.tok(k)
-            && !tok.in_attr()
-            && !tok.after_dot()
-            && !tok.after_colons()
-            && let Some(word) = view.ident(k)
-        {
-            match word {
-                "while" => {
-                    if let Some(body_open) = find_loop_body_open(view, k + 1)
-                        && body_open < to
-                        && !is_ray_query_proceed(view, k + 1, body_open)
-                        && !is_locally_allowed(view, k, "branch_divergent_inner_loop")
-                    {
-                        sink.report(view.span(k, body_open - 1), BRANCH_DIVERGENT_INNER_LOOP);
-                    }
-                }
-                "loop" => {
-                    if k + 1 < to
-                        && view.punct(k + 1, b'{')
-                        && !is_locally_allowed(view, k, "branch_divergent_inner_loop")
-                    {
-                        sink.report(view.span(k, k), BRANCH_DIVERGENT_INNER_LOOP);
-                    }
-                }
-                _ => {}
+            with alloc = sink.alloc {
+                self.frames.push(Frame { open, close, skip_to: 0 });
             }
         }
-        k += 1;
     }
-}
-
-/// Returns true when a `while` condition (`from..to`) is a `RayQuery::proceed()` traversal loop
-/// (e.g. `while rq.proceed() { ... }` or `while RayQuery::proceed(&mut rq) { ... }`).
-fn is_ray_query_proceed(view: &View<'_>, from: usize, to: usize) -> bool {
-    let mut k = from;
-    // Bounded: scans `from..to` once.
-    while k < to {
-        if view.is_ident(k, "proceed") && k + 1 < to && view.punct(k + 1, b'(') {
-            if view.tok(k).is_some_and(|t| t.after_dot()) {
-                return true;
-            }
-            if k >= 3 && view.colons(k - 2) && view.is_ident(k - 3, "RayQuery") {
-                return true;
-            }
-        }
-        k += 1;
-    }
-    false
 }
 
 #[cfg(test)]

@@ -4,7 +4,12 @@ use super::*;
 
 #[test]
 fn lint_ids_are_dense_and_round_trip() {
-    let all = lints().iter().chain(blaze_lints()).chain(internal_lints()).chain(unregistered());
+    let all = lints()
+        .iter()
+        .chain(blaze_lints())
+        .chain(clippy_lints())
+        .chain(internal_lints())
+        .chain(unregistered());
     let mut count = 0;
     for (at, lint) in all.enumerate() {
         let id = LintId::of(lint);
@@ -21,7 +26,8 @@ fn lint_ids_are_dense_and_round_trip() {
     }
     assert_eq!(count, index::LINT_COUNT);
     // The tables are the declared ones, in their order: only the ids were added.
-    let declared = [lints::BUILTIN, lints::BLAZE, lints::INTERNAL, lints::UNREGISTERED].concat();
+    let declared =
+        [lints::BUILTIN, lints::BLAZE, lints::CLIPPY, lints::INTERNAL, lints::UNREGISTERED].concat();
     for (lint, declared) in ALL.iter().zip(&declared) {
         assert_eq!(Lint { id: LintId::UNNUMBERED, ..*lint }, *declared, "{}", lint.name);
     }
@@ -286,7 +292,11 @@ fn counts_are_rustcs() {
     assert_eq!(internal_lints().len(), 17);
     assert_eq!(internal_group().lints.len(), 15);
     assert_eq!(unregistered().len(), 3);
-    let names: Vec<&str> = groups().iter().map(|it| it.name).collect();
+    let names: Vec<&str> = groups()
+        .iter()
+        .map(|it| it.name)
+        .filter(|name| !name.starts_with("clippy::"))
+        .collect();
     assert_eq!(
         names,
         [
@@ -327,7 +337,7 @@ fn counts_are_rustcs() {
 #[test]
 fn names_are_unique_and_lowercase() {
     let mut seen = std::collections::HashSet::new();
-    for lint in lints().iter().chain(internal_lints()).chain(unregistered()) {
+    for lint in all() {
         assert!(seen.insert(lint.name), "`{}` twice", lint.name);
         assert_eq!(lint.name, lint.name.to_lowercase());
     }
@@ -420,7 +430,12 @@ fn check_lint_name() {
     assert_eq!(store.check("dead_cod", None), Checked::NoLint { suggest: true });
     assert_eq!(store.check("DEAD_CODE", None), Checked::NoLint { suggest: true });
     assert_eq!(store.check("foo", Some("bar")), Checked::NoTool);
-    assert_eq!(store.check("needless_return", Some("clippy")), Checked::MissingTool);
+    let needless_return = LintId::named("clippy::needless_return");
+    assert_eq!(
+        store.check("needless_return", Some("clippy")),
+        Checked::Tool(needless_return.alone(), None)
+    );
+    assert_eq!(store.check("not_a_clippy_lint", Some("clippy")), Checked::NoLint { suggest: true });
     assert_eq!(store.check("anything", Some("rustdoc")), Checked::MissingTool);
     assert_eq!(store.check("internal", Some("rustc")), Checked::MissingTool);
     let store = Store { internal: true, registered_tools: &[] };
@@ -431,6 +446,97 @@ fn check_lint_name() {
     assert!(store.is_lint_group("warnings"));
     assert!(store.is_lint_group("unused"));
     assert!(!store.is_lint_group("dead_code"));
+}
+
+#[test]
+fn clippy_groups_partition_the_registry_at_upstream_levels() {
+    let store = Store::default();
+    let categories = [
+        ("clippy::cargo", Level::Allow, 5),
+        ("clippy::complexity", Level::Warn, 146),
+        ("clippy::correctness", Level::Deny, 67),
+        ("clippy::nursery", Level::Allow, 52),
+        ("clippy::pedantic", Level::Allow, 146),
+        ("clippy::perf", Level::Warn, 39),
+        ("clippy::restriction", Level::Allow, 137),
+        ("clippy::style", Level::Warn, 160),
+        ("clippy::suspicious", Level::Warn, 86),
+    ];
+    let mut partition = LintSet::EMPTY;
+    let mut union = LintSet::EMPTY;
+    for (name, level, count) in categories {
+        let group = group(name).unwrap();
+        let short = name.strip_prefix("clippy::").unwrap();
+        assert_eq!(store.check(short, Some("clippy")), Checked::Tool(group.lints, None));
+        assert_eq!(store.find_lints(name), Some(group.lints));
+        assert_eq!(group.lints.len(), count, "{name}");
+        let in_all = matches!(level, Level::Warn | Level::Deny);
+        let first = if in_all { "clippy::all" } else { name };
+        for lint in group.lints {
+            assert_eq!(lint.default_level, level, "{}", lint.name);
+            assert_eq!(store.group_of(lint), Some(first));
+            assert!(partition.insert(lint.id()), "{}", lint.name);
+        }
+        if in_all {
+            union.union_with(group.members());
+        }
+    }
+
+    let all_group = group("clippy::all").unwrap();
+    assert_eq!(store.check("all", Some("clippy")), Checked::Tool(all_group.lints, None));
+    assert_eq!(store.find_lints("clippy::all"), Some(all_group.lints));
+    assert_eq!(all_group.members(), &union);
+    assert_eq!(all_group.lints.len(), 498);
+    assert_eq!(store.groups().filter(|group| group.name.starts_with("clippy::")).count(), 10);
+
+    let registered = clippy_lints();
+    assert_eq!(registered.len(), 838);
+    assert!(registered.windows(2).all(|pair| pair[0].name < pair[1].name));
+    for lint in registered {
+        let short = lint.name.strip_prefix("clippy::").unwrap();
+        assert_eq!(store.check(short, Some("clippy")), Checked::Tool(lint.id().alone(), None));
+        assert!(lint.is_externally_loaded);
+    }
+    assert!(partition.iter().eq(registered.iter().map(Lint::id)));
+}
+
+#[test]
+fn clippy_cli_and_attributes_resolve_in_order() {
+    const EQ_OP: LintId = LintId::named("clippy::eq_op");
+    const IMPRECISE_FLOPS: LintId = LintId::named("clippy::imprecise_flops");
+    const COGNITIVE_COMPLEXITY: LintId = LintId::named("clippy::cognitive_complexity");
+    const NEEDLESS_RETURN: LintId = LintId::named("clippy::needless_return");
+
+    let store = Store::default();
+    let args = ["-Dclippy::all", "-Wclippy::eq-op"].map(str::to_owned);
+    let cli = LintOptions::parse(&args).unwrap();
+    let mut levels: Vec<Level> = all().iter().map(|lint| lint.default_level).collect();
+    for (name, level) in cli.opts {
+        for lint in store.find_lints(&name).unwrap() {
+            levels[lint.id().index()] = level;
+        }
+    }
+    assert_eq!(levels[EQ_OP.index()], Level::Warn);
+    assert_eq!(levels[NEEDLESS_RETURN.index()], Level::Deny);
+
+    for (attr, name, changed) in [
+        ("allow", "all", NEEDLESS_RETURN),
+        ("warn", "nursery", IMPRECISE_FLOPS),
+        ("deny", "eq_op", EQ_OP),
+        ("expect", "cognitive_complexity", COGNITIVE_COMPLEXITY),
+    ] {
+        let level = Level::of_attr(attr).unwrap();
+        let members = store.lints_named(Some("clippy"), name);
+        assert_eq!(store.check(name, Some("clippy")), Checked::Tool(members, None));
+        assert!(members.iter().any(|lint| lint.id() == changed));
+        for lint in members {
+            levels[lint.id().index()] = level;
+        }
+    }
+    assert_eq!(levels[NEEDLESS_RETURN.index()], Level::Allow);
+    assert_eq!(levels[IMPRECISE_FLOPS.index()], Level::Warn);
+    assert_eq!(levels[EQ_OP.index()], Level::Deny);
+    assert_eq!(levels[COGNITIVE_COMPLEXITY.index()], Level::Expect);
 }
 
 /// The registry's lookups as they were before the perfect hashes: scans of the tables, with
@@ -444,6 +550,9 @@ mod by_scan {
     }
 
     pub(super) fn lint(name: &str) -> Option<&'static Lint> {
+        if name.starts_with("clippy::") {
+            return find(&[clippy_lints()], name);
+        }
         find(&[lints(), blaze_lints()], name)
     }
 
@@ -481,6 +590,14 @@ mod by_scan {
             let lints = members
                 .iter()
                 .map(|member| blaze_lints().iter().find(|it| it.name == *member).unwrap())
+                .collect();
+            groups.push((name, lints, None));
+        }
+        for &(name, category) in names::CLIPPY_GROUPS {
+            let lints = clippy_lints()
+                .iter()
+                .enumerate()
+                .filter_map(|(at, lint)| clippy::is_member(at, category).then_some(lint))
                 .collect();
             groups.push((name, lints, None));
         }
@@ -551,7 +668,10 @@ mod by_scan {
         let of = |table: &[Lint]| {
             table.iter().any(|it| it.name.split_once("::").is_some_and(|(it, _)| it == tool))
         };
-        of(lints()) || of(blaze_lints()) || (store.internal && of(internal_lints()))
+        of(lints())
+            || of(blaze_lints())
+            || of(clippy_lints())
+            || (store.internal && of(internal_lints()))
     }
 
     /// [`Checked`] with its lists by name, to compare two of them.
@@ -639,13 +759,7 @@ mod by_scan {
 /// Every name the store has: of every lint table, every group and alias, `rustc::internal`,
 /// the renamed (old and new), removed and ignored names.
 fn every_name() -> Vec<&'static str> {
-    let mut names: Vec<&'static str> = lints()
-        .iter()
-        .chain(blaze_lints())
-        .chain(internal_lints())
-        .chain(unregistered())
-        .map(|it| it.name)
-        .collect();
+    let mut names: Vec<&'static str> = all().iter().map(|it| it.name).collect();
     names.extend(groups().iter().map(|it| it.name));
     names.push("rustc::internal");
     names.extend(names::RENAMED.iter().flat_map(|&(old, new)| [old, new]));
@@ -754,13 +868,12 @@ fn every_name_is_found_as_by_a_scan() {
 
 #[test]
 fn check_is_as_by_a_scan() {
-    let mut names: Vec<String> = every_name().into_iter().map(str::to_owned).collect();
-    let misses: Vec<String> = every_name().into_iter().flat_map(near_misses).collect();
-    names.extend(misses);
+    let mut names = every_name();
     names.extend(
-        ["", "warnings", "unused", "bad_style", "rustc", "clippy::", "::", "a"].map(str::to_owned),
+        ["", "warnings", "unused", "bad_style", "rustc", "clippy::", "::", "a"],
     );
-    names.push("x".repeat(index::LONGEST + 1));
+    let too_long = "x".repeat(index::LONGEST + 1);
+    names.push(&too_long);
     let tools = [
         None,
         Some("rustc"),
@@ -776,7 +889,7 @@ fn check_is_as_by_a_scan() {
             // The checks of a name's tool part: `tool::name` written as rustc's attribute
             // parser splits it, and as given.
             let mut asked: Vec<(&str, Option<&str>)> =
-                tools.iter().map(|&tool| (name.as_str(), tool)).collect();
+                tools.iter().map(|&tool| (*name, tool)).collect();
             if let Some((tool, rest)) = name.split_once("::") {
                 asked.push((rest, Some(tool)));
             }
@@ -785,6 +898,19 @@ fn check_is_as_by_a_scan() {
                     by_scan::plain(store.check(name, tool)),
                     by_scan::check(&store, name, tool),
                     "{name:?} of {tool:?}, internal: {internal}"
+                );
+            }
+        }
+
+        // The raw lookups already check all near misses. Here also check how
+        // the attribute path reports them with and without a tool qualifier.
+        for miss in every_name().into_iter().flat_map(near_misses) {
+            assert_eq!(by_scan::plain(store.check(&miss, None)), by_scan::check(&store, &miss, None));
+            if let Some((tool, name)) = miss.split_once("::") {
+                assert_eq!(
+                    by_scan::plain(store.check(name, Some(tool))),
+                    by_scan::check(&store, name, Some(tool)),
+                    "{miss}"
                 );
             }
         }
@@ -804,9 +930,8 @@ fn groups_are_as_built_by_name() {
             assert!(std::ptr::eq(*a, *b), "{name}: {} and {}", a.name, b.name);
         }
     }
-    let all = lints().iter().chain(blaze_lints()).chain(internal_lints()).chain(unregistered());
     for group in groups().iter().chain([internal_group()]) {
-        for lint in all.clone() {
+        for lint in all() {
             let listed = group.lints.iter().any(|it| std::ptr::eq(*it, lint));
             assert_eq!(group.has(lint.id()), listed, "{} of {}", lint.name, group.name);
         }

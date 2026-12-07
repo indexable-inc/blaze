@@ -17,13 +17,14 @@
 //! `#![allow(blaze::linear_in_loop)]` / `#![expect(blaze::linear_in_loop)]` attributes.
 
 use blaze_own::Alloc;
+use blaze_own::cap::{BTreeMap, Vec};
 
 use crate::engine::{Cand, K, NO_MATCH_POS, Pass, Plan, Tok};
 use crate::rules::{View, scope_track::is_locally_allowed};
 use crate::sequences::{W_FN, W_FOR, W_LET, W_MUT, W_UNIQ};
 use crate::{Rule, Span, Template};
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum LocalKind {
     LinearSeq,
     MapOrSet,
@@ -62,45 +63,6 @@ fn match_delim(match_pos: &[u32], idx: usize) -> Option<usize> {
     (m != NO_MATCH_POS).then_some(m as usize)
 }
 
-/// Walks backwards from `at`, jumping closed `{...}` blocks in O(1) via `match_pos`, to locate
-/// the enclosing `fn` keyword token index (or `0` at top level).
-fn enclosing_fn_start(toks: &[Tok], match_pos: &[u32], at: usize) -> usize {
-    let mut j = at;
-    // Bounded: `j` strictly decreases each step.
-    while j > 0 {
-        j -= 1;
-        let tok = toks[j];
-        match tok.k {
-            K::P(b'}') => {
-                if let Some(open) = match_delim(match_pos, j) {
-                    j = open;
-                }
-            }
-            K::P(b'{') => {
-                let lo = j.saturating_sub(32);
-                let mut k = j;
-                while k > lo {
-                    k -= 1;
-                    let t = toks[k];
-                    if t.k == K::Ident
-                        && t.word() == W_FN
-                        && !t.after_dot()
-                        && toks.get(k + 1).is_some_and(|n| matches!(n.k, K::Ident | K::Raw))
-                    {
-                        return k;
-                    }
-                    if is_punct(t, b';') || is_punct(t, b'{') || is_punct(t, b'}') {
-                        break;
-                    }
-                }
-            }
-            _ => {}
-        }
-    }
-    0
-}
-
-/// True when an integer literal token denotes `0` (e.g. `0`, `0usize`, `0_usize`, `0_u32`).
 fn is_zero_int_lit(s: &str) -> bool {
     let digits = s
         .strip_suffix("usize")
@@ -296,67 +258,79 @@ fn classify_init_at(text: &str, toks: &[Tok], mut at: usize) -> LocalKind {
     }
 }
 
-/// Classifies local variable `name` by scanning its bindings in `from..to` (the enclosing `fn`).
-/// Returns `Some(kind)` only when at least one binding declares `kind` and no binding disagrees.
-fn classify_local(
-    text: &str,
-    toks: &[Tok],
-    match_pos: &[u32],
-    name: &str,
-    from: usize,
-    to: usize,
-) -> Option<LocalKind> {
-    let name_len = name.len() as u32;
-    let mut agreed: Option<LocalKind> = None;
-    let mut k = from;
-    // Bounded: advances `k` by 1 each iteration up to `to`.
-    while k < to {
-        let Some(&tok) = toks.get(k) else { break };
-        if tok.k == K::Ident && tok.end - tok.start == name_len && tok_str(text, tok) == name {
-            let prev = k.checked_sub(1).and_then(|p| toks.get(p)).copied();
-            let prev2 = k.checked_sub(2).and_then(|p| toks.get(p)).copied();
-            let next = toks.get(k + 1).copied();
-            let typed = next.is_some_and(|c| is_punct(c, b':')) && !is_double_colon(toks, k + 1);
-            let after_let = prev.is_some_and(|p| p.word() == W_LET)
-                || (prev.is_some_and(|p| p.word() == W_MUT) && prev2.is_some_and(|p| p.word() == W_LET));
-            let param_open = |t: Option<Tok>| t.is_some_and(|p| is_punct(p, b'(') || is_punct(p, b','));
-            let param = typed && (param_open(prev) || (prev.is_some_and(|p| p.word() == W_MUT) && param_open(prev2)));
-            let closure = prev.is_some_and(|p| is_punct(p, b'|')) || next.is_some_and(|c| is_punct(c, b'|'));
-            let bound = prev.is_some_and(|p| p.word() == W_FOR)
-                || next.is_some_and(|c| is_punct(c, b'@'))
-                || (prev.is_some_and(|p| is_punct(p, b'('))
-                    && next.is_some_and(|c| is_punct(c, b')'))
-                    && prev2.is_some_and(|p| p.k == K::Ident && tok_str(text, p).bytes().next().is_some_and(|b| b.is_ascii_uppercase())));
+/// Facts about local bindings, ordered by spelling, kind, and token position.
+pub(crate) struct LinearMethods<'u> {
+    functions: Vec<(usize, usize)>,
+    skip_until: usize,
+    evidence: BTreeMap<(&'u str, LocalKind, usize), ()>,
+}
 
-            let says = if after_let {
-                if typed {
-                    Some(classify_type_at(text, toks, match_pos, k + 2))
-                } else if next.is_some_and(|c| is_punct(c, b'=')) {
-                    Some(classify_init_at(text, toks, k + 2))
-                } else {
-                    Some(LocalKind::Other)
-                }
-            } else if param {
-                Some(classify_type_at(text, toks, match_pos, k + 2))
-            } else if closure || bound {
-                Some(LocalKind::Other)
-            } else {
-                None
-            };
-
-            if let Some(kind) = says {
-                if kind == LocalKind::Other {
-                    return None;
-                }
-                if agreed.is_some_and(|a| a != kind) {
-                    return None;
-                }
-                agreed = Some(kind);
-            }
-        }
-        k += 1;
+impl<'u> LinearMethods<'u> {
+    pub(crate) const fn new() -> Self {
+        Self { functions: Vec::new(), skip_until: 0, evidence: BTreeMap::new() }
     }
-    agreed
+
+    pub(crate) fn finish(self) using alloc: Alloc<'_> {
+        self.functions.free();
+        self.evidence.free();
+    }
+
+    fn classify(&self, name: &'u str, before: usize) -> Option<LocalKind> {
+        let start = self.functions.last().map_or(0, |&(start, _)| start);
+        let has = |kind| self.evidence.range((name, kind, start)..(name, kind, before)).next().is_some();
+        if start >= before || has(LocalKind::Other) {
+            return None;
+        }
+        match (has(LocalKind::LinearSeq), has(LocalKind::MapOrSet)) {
+            (true, false) => Some(LocalKind::LinearSeq),
+            (false, true) => Some(LocalKind::MapOrSet),
+            _ => None,
+        }
+    }
+}
+
+/// Recognize a function body with the same bounded header window as the local receiver heuristic.
+fn function_header(toks: &[Tok], open: usize) -> Option<usize> {
+    for i in (open.saturating_sub(32)..open).rev() {
+        let tok = toks[i];
+        if tok.k == K::Ident && tok.word() == W_FN && !tok.after_dot()
+            && toks.get(i + 1).is_some_and(|next| matches!(next.k, K::Ident | K::Raw))
+        {
+            return Some(i);
+        }
+        if matches!(tok.k, K::P(b';' | b'{' | b'}')) {
+            break;
+        }
+    }
+    None
+}
+
+fn binding_kind(text: &str, toks: &[Tok], match_pos: &[u32], k: usize) -> Option<LocalKind> {
+    let prev = k.checked_sub(1).and_then(|p| toks.get(p)).copied();
+    let prev2 = k.checked_sub(2).and_then(|p| toks.get(p)).copied();
+    let next = toks.get(k + 1).copied();
+    let typed = next.is_some_and(|c| is_punct(c, b':')) && !is_double_colon(toks, k + 1);
+    let after_let = prev.is_some_and(|p| p.word() == W_LET)
+        || (prev.is_some_and(|p| p.word() == W_MUT) && prev2.is_some_and(|p| p.word() == W_LET));
+    let param_open = |t: Option<Tok>| t.is_some_and(|p| is_punct(p, b'(') || is_punct(p, b','));
+    let param = typed && (param_open(prev) || (prev.is_some_and(|p| p.word() == W_MUT) && param_open(prev2)));
+    if (after_let && typed) || param {
+        return Some(classify_type_at(text, toks, match_pos, k + 2));
+    }
+    if after_let {
+        return Some(if next.is_some_and(|c| is_punct(c, b'=')) {
+            classify_init_at(text, toks, k + 2)
+        } else {
+            LocalKind::Other
+        });
+    }
+    let closure = prev.is_some_and(|p| is_punct(p, b'|')) || next.is_some_and(|c| is_punct(c, b'|'));
+    let bound = prev.is_some_and(|p| p.word() == W_FOR)
+        || next.is_some_and(|c| is_punct(c, b'@'))
+        || (prev.is_some_and(|p| is_punct(p, b'('))
+            && next.is_some_and(|c| is_punct(c, b')'))
+            && prev2.is_some_and(|p| p.k == K::Ident && tok_str(text, p).bytes().next().is_some_and(|b| b.is_ascii_uppercase())));
+    (closure || bound).then_some(LocalKind::Other)
 }
 
 impl<'u, 's, 'a> Pass<'u, 's, 'a> {
@@ -365,20 +339,29 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
     ///
     /// Uses lex-time `TF_IN_LOOP` / `TF_AFTER_DOT` / `TF_IN_ATTR` flags + O(1) `match_pos` +
     /// shared `is_locally_allowed` so non-method / non-loop tokens take a single bit test.
-    pub(crate) fn linear_in_loop_pass(&mut self) using alloc: Alloc<'_> {
-        let len = self.toks.len();
-        let mut i = 0usize;
-        // Bounded: `i` advances by at least 1 each iteration up to `len`.
-        while i < len {
-            let tok = self.toks[i];
-            if tok.k == K::Ident && tok.in_loop() && tok.after_dot() && !tok.in_attr() {
-                let w = tok_str(self.text, tok);
-                if let Some(advance_to) = self.check_linear_method(i, tok, w) {
-                    i = advance_to;
-                    continue;
+    pub(crate) fn linear_method_event(&mut self, i: usize, tok: Tok, state: &mut LinearMethods<'u>)
+    using alloc: Alloc<'_> {
+        match tok.k {
+            K::P(b'{') => {
+                if let Some(start) = function_header(self.toks, i) {
+                    let close = match_delim(self.match_pos, i).unwrap_or(self.toks.len());
+                    state.functions.push((start, close));
                 }
             }
-            i += 1;
+            K::P(b'}') if state.functions.last().is_some_and(|&(_, close)| close == i) => {
+                state.functions.pop();
+            }
+            K::Ident => {
+                if i >= state.skip_until && tok.in_loop() && tok.after_dot() && !tok.in_attr()
+                    && let Some(next) = self.check_linear_method(i, tok, tok_str(self.text, tok), state)
+                {
+                    state.skip_until = next;
+                }
+                if let Some(kind) = binding_kind(self.text, self.toks, self.match_pos, i) {
+                    let _ = state.evidence.insert((tok_str(self.text, tok), kind, i), ());
+                }
+            }
+            _ => {}
         }
     }
 
@@ -399,7 +382,8 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
 
     /// Checks a method call token `tok` (`w`, preceded by a single `.`) inside a loop.
     /// Returns `Some(next_i)` when a multi-segment chain was matched so the caller skips past it.
-    fn check_linear_method(&mut self, i: usize, tok: Tok, w: &str) -> Option<usize> using alloc: Alloc<'_> {
+    fn check_linear_method(&mut self, i: usize, tok: Tok, w: &str, state: &LinearMethods<'u>)
+    -> Option<usize> using alloc: Alloc<'_> {
         let dot_idx = i.checked_sub(1)?;
         let dot = *self.toks.get(dot_idx)?;
         let next_open = self.toks.get(i + 1).is_some_and(|n| is_punct(*n, b'('));
@@ -424,8 +408,7 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
                 let arg0 = *self.toks.get(i + 2)?;
                 let comma = *self.toks.get(i + 3)?;
                 if arg0.k == K::Int && is_punct(comma, b',') && is_zero_int_lit(tok_str(self.text, arg0)) {
-                    let cur_fn_start = enclosing_fn_start(self.toks, self.match_pos, i);
-                    if self.receiver_is_map_or_set(dot_idx, cur_fn_start) || self.linear_in_loop_allowed(i) {
+                    if self.receiver_is_map_or_set(dot_idx, state) || self.linear_in_loop_allowed(i) {
                         return None;
                     }
                     self.cost.add(Rule::LinearInLoop);
@@ -443,8 +426,7 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
                 let arg0 = *self.toks.get(i + 2)?;
                 let close = *self.toks.get(i + 3)?;
                 if arg0.k == K::Int && is_punct(close, b')') && is_zero_int_lit(tok_str(self.text, arg0)) {
-                    let cur_fn_start = enclosing_fn_start(self.toks, self.match_pos, i);
-                    if self.receiver_is_map_or_set(dot_idx, cur_fn_start) || self.linear_in_loop_allowed(i) {
+                    if self.receiver_is_map_or_set(dot_idx, state) || self.linear_in_loop_allowed(i) {
                         return None;
                     }
                     self.cost.add(Rule::LinearInLoop);
@@ -529,8 +511,7 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
             }
             // `.contains(..)` ONLY when the receiver is provably a local Vec/slice (never Map/Set/unknown).
             "contains" if next_open => {
-                let cur_fn_start = enclosing_fn_start(self.toks, self.match_pos, i);
-                if self.receiver_is_proven_linear_seq(dot_idx, cur_fn_start) && !self.linear_in_loop_allowed(i) {
+                if self.receiver_is_proven_linear_seq(dot_idx, state) && !self.linear_in_loop_allowed(i) {
                     self.cost.add(Rule::LinearInLoop);
                     self.cands.push(Cand {
                         template: Template::LinearScanInLoop,
@@ -547,7 +528,7 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
 
     /// True when the receiver immediately before `dot_idx` is a local binding provably typed or
     /// initialized as a `Vec`/`AVec`/`FixedVec`/`VecDeque` or unsized slice `&[T]`.
-    fn receiver_is_proven_linear_seq(&self, dot_idx: usize, cur_fn_start: usize) -> bool {
+    fn receiver_is_proven_linear_seq(&self, dot_idx: usize, state: &LinearMethods<'u>) -> bool {
         let Some(recv_idx) = dot_idx.checked_sub(1) else { return false };
         let Some(&recv) = self.toks.get(recv_idx) else { return false };
         if recv.k != K::Ident {
@@ -558,12 +539,12 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
             return false;
         }
         let name = tok_str(self.text, recv);
-        classify_local(self.text, self.toks, self.match_pos, name, cur_fn_start, recv_idx) == Some(LocalKind::LinearSeq)
+        state.classify(name, recv_idx) == Some(LocalKind::LinearSeq)
     }
 
     /// True when the receiver immediately before `dot_idx` is a known `Map`/`Set` (by local
     /// type/init or obvious map/set identifier name when not proven to be a linear sequence).
-    fn receiver_is_map_or_set(&self, dot_idx: usize, cur_fn_start: usize) -> bool {
+    fn receiver_is_map_or_set(&self, dot_idx: usize, state: &LinearMethods<'u>) -> bool {
         let Some(recv_idx) = dot_idx.checked_sub(1) else { return false };
         let Some(&recv) = self.toks.get(recv_idx) else { return false };
         if recv.k != K::Ident {
@@ -572,7 +553,7 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
         let name = tok_str(self.text, recv);
         let is_bare_local = !recv.after_dot() && !recv.after_colons();
         if is_bare_local {
-            match classify_local(self.text, self.toks, self.match_pos, name, cur_fn_start, recv_idx) {
+            match state.classify(name, recv_idx) {
                 Some(LocalKind::MapOrSet) => return true,
                 Some(LocalKind::LinearSeq) => return false,
                 _ => {}

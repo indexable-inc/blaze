@@ -23,29 +23,22 @@ pub(crate) const RULE: Module = Module {
                   `#[blaze::consumes]` commit/cancel methods so losing race branches cannot drop \
                   in-flight transfers silently",
     }],
-    check,
 };
 
 const NON_LINEAR_TRANSFER: u8 = 0;
 
-pub(crate) fn check(view: &View<'_>, sink: &mut Sink<'_, '_>) {
-    let len = view.len();
-    let mut i = 0usize;
-    // Bounded: advances `i` strictly up to `len`.
-    while i < len {
-        if let Some(tok) = view.tok(i)
-            && !tok.in_attr()
-            && !tok.after_dot()
-            && !tok.after_colons()
-            && view.is_ident(i, "struct")
-            && let Some(name) = view.ident(i + 1)
-            && is_transfer_handle_name(name)
-            && !struct_has_linear_attr(view, i)
-            && !is_locally_allowed(view, i, "non_linear_transfer")
-        {
-            sink.report(view.span(i, i + 1), NON_LINEAR_TRANSFER);
-        }
-        i += 1;
+pub(crate) fn check_at(view: &View<'_, '_>, sink: &mut Sink<'_, '_>, i: usize) {
+    if let Some(tok) = view.tok(i)
+        && !tok.in_attr()
+        && !tok.after_dot()
+        && !tok.after_colons()
+        && view.is_ident(i, "struct")
+        && let Some(name) = view.ident(i + 1)
+        && is_transfer_handle_name(name)
+        && !struct_has_linear_attr(view, i)
+        && !is_locally_allowed(view, i, "non_linear_transfer")
+    {
+        sink.report(view.span(i, i + 1), NON_LINEAR_TRANSFER);
     }
 }
 
@@ -72,7 +65,7 @@ fn is_transfer_handle_name(name: &str) -> bool {
 
 /// Returns `true` if the `struct` at `struct_idx` carries `#[blaze::linear]` or `#[linear]`
 /// among its contiguous outer attributes.
-fn struct_has_linear_attr(view: &View<'_>, struct_idx: usize) -> bool {
+fn struct_has_linear_attr(view: &View<'_, '_>, struct_idx: usize) -> bool {
     let mut p = struct_idx;
     // Walk back past visibility (`pub`, `pub(...)`).
     if p > 0 {

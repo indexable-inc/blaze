@@ -35,7 +35,6 @@ pub(crate) const RULE: Module = Module {
             message: "3 or more map/set parameters share the same key type: consolidate into 1 `UnmanagedMap<'id, K, u32>` index + 1 `UnmanagedSoa<'id, Cols>` (and `bstd::packed_flags!` for boolean sets)",
         },
     ],
-    check,
 };
 
 const STRUCT_FIELDS: u8 = 0;
@@ -81,7 +80,7 @@ const TRANSPARENT_WRAPPERS: &[&str] = &[
 
 /// Fused single-pass entry point called on `struct` when `SAW_MAP_SET` is set.
 #[inline]
-pub(crate) fn check_struct_at(view: &View<'_>, sink: &mut Sink<'_, '_>, i: usize) -> Option<usize> {
+pub(crate) fn check_struct_at(view: &View<'_, '_>, sink: &mut Sink<'_, '_>, i: usize) -> Option<usize> {
     let (span, open, close, braced) = scan_struct_header(view, i)?;
     let mut collector = TypeGroupCollector::new();
     for_each_struct_field_type(view, open, close, braced, |ty_from, ty_to| {
@@ -97,7 +96,7 @@ pub(crate) fn check_struct_at(view: &View<'_>, sink: &mut Sink<'_, '_>, i: usize
 
 /// Fused single-pass entry point called on `fn` when `SAW_MAP_SET` is set.
 #[inline]
-pub(crate) fn check_fn_at(view: &View<'_>, sink: &mut Sink<'_, '_>, i: usize) -> Option<usize> {
+pub(crate) fn check_fn_at(view: &View<'_, '_>, sink: &mut Sink<'_, '_>, i: usize) -> Option<usize> {
     let (span, open, close) = scan_fn_params_header(view, i)?;
     let mut collector = TypeGroupCollector::new();
     for_each_fn_param_type(view, open, close, |ty_from, ty_to| {
@@ -111,53 +110,9 @@ pub(crate) fn check_fn_at(view: &View<'_>, sink: &mut Sink<'_, '_>, i: usize) ->
     Some(close + 1)
 }
 
-fn check(view: &View<'_>, sink: &mut Sink<'_, '_>) {
-    let n = view.len();
-    let mut i = 0;
-    // Bounded: each turn advances `i` strictly forward.
-    while i < n {
-        if let Some(word) = view.ident(i) {
-            match word {
-                "struct" => {
-                    if let Some((span, open, close, braced)) = scan_struct_header(view, i) {
-                        let mut collector = TypeGroupCollector::new();
-                        for_each_struct_field_type(view, open, close, braced, |ty_from, ty_to| {
-                            if let Some(key) = extract_container_first_type_arg(view, ty_from, ty_to, MAP_SET_TYPES) {
-                                collector.push(view, key.0, key.1);
-                            }
-                        });
-                        if collector.has_parallel_group(view, MIN_PARALLEL) {
-                            sink.report(span, STRUCT_FIELDS);
-                        }
-                        i = close + 1;
-                        continue;
-                    }
-                }
-                "fn" => {
-                    if let Some((span, open, close)) = scan_fn_params_header(view, i) {
-                        let mut collector = TypeGroupCollector::new();
-                        for_each_fn_param_type(view, open, close, |ty_from, ty_to| {
-                            if let Some(key) = extract_container_first_type_arg(view, ty_from, ty_to, MAP_SET_TYPES) {
-                                collector.push(view, key.0, key.1);
-                            }
-                        });
-                        if collector.has_parallel_group(view, MIN_PARALLEL) {
-                            sink.report(span, FN_PARAMS);
-                        }
-                        i = close + 1;
-                        continue;
-                    }
-                }
-                _ => {}
-            }
-        }
-        i += 1;
-    }
-}
-
 /// Scans a `struct Name<...> ... { ... }` or tuple `struct Name<...>(...)` starting at `struct_kw`.
 /// Returns `(span_of_struct_and_name, open_delim, close_delim, is_braced)`.
-pub(crate) fn scan_struct_header(view: &View<'_>, struct_kw: usize) -> Option<(Span, usize, usize, bool)> {
+pub(crate) fn scan_struct_header(view: &View<'_, '_>, struct_kw: usize) -> Option<(Span, usize, usize, bool)> {
     let name_at = struct_kw + 1;
     view.ident(name_at)?;
     let n = view.len();
@@ -194,7 +149,7 @@ pub(crate) fn scan_struct_header(view: &View<'_>, struct_kw: usize) -> Option<(S
 
 /// Scans a `fn name<...>(...)` declaration starting at `fn_kw`.
 /// Ignores `fn(...)` function-pointer types (which have no identifier after `fn`).
-fn scan_fn_params_header(view: &View<'_>, fn_kw: usize) -> Option<(Span, usize, usize)> {
+fn scan_fn_params_header(view: &View<'_, '_>, fn_kw: usize) -> Option<(Span, usize, usize)> {
     let name_at = fn_kw + 1;
     view.ident(name_at)?;
     let n = view.len();
@@ -211,7 +166,7 @@ fn scan_fn_params_header(view: &View<'_>, fn_kw: usize) -> Option<(Span, usize, 
 
 /// Invokes `f(ty_from, ty_to)` for each field type in a braced `{ ... }` or tuple `( ... )` struct.
 pub(crate) fn for_each_struct_field_type(
-    view: &View<'_>,
+    view: &View<'_, '_>,
     open: usize,
     close: usize,
     braced: bool,
@@ -246,7 +201,7 @@ pub(crate) fn for_each_struct_field_type(
 }
 
 /// Invokes `f(ty_from, ty_to)` for each typed parameter in a `fn` parameter list `( ... )`.
-fn for_each_fn_param_type(view: &View<'_>, open: usize, close: usize, mut f: impl FnMut(usize, usize)) {
+fn for_each_fn_param_type(view: &View<'_, '_>, open: usize, close: usize, mut f: impl FnMut(usize, usize)) {
     let mut k = open + 1;
     // Bounded: each turn advances `k` strictly past one parameter.
     while k < close {
@@ -265,7 +220,7 @@ fn for_each_fn_param_type(view: &View<'_>, open: usize, close: usize, mut f: imp
 /// Extracts the first non-lifetime generic argument `(arg_from, arg_to)` if the type at `from..to`
 /// (unwrapping references, raw pointers, and `TRANSPARENT_WRAPPERS`) is one of `containers`.
 pub(crate) fn extract_container_first_type_arg(
-    view: &View<'_>,
+    view: &View<'_, '_>,
     mut from: usize,
     mut to: usize,
     containers: &[&str],
@@ -300,7 +255,7 @@ pub(crate) fn extract_container_first_type_arg(
 }
 
 /// Strips leading `&`, `&'a`, `&mut`, `&uniq`, `*const`, `*mut` tokens from a type range.
-fn strip_ref_and_ptr_prefixes(view: &View<'_>, mut k: usize, to: usize) -> usize {
+fn strip_ref_and_ptr_prefixes(view: &View<'_, '_>, mut k: usize, to: usize) -> usize {
     // Bounded: each turn strictly advances `k`.
     while k < to {
         if view.punct(k, b'&') {
@@ -326,7 +281,7 @@ fn strip_ref_and_ptr_prefixes(view: &View<'_>, mut k: usize, to: usize) -> usize
 }
 
 /// Parses a path `::a::b::Ident` at `from..to`, returning `(last_ident, next_token_index)`.
-fn parse_type_path<'u>(view: &View<'u>, mut k: usize, to: usize) -> Option<(&'u str, usize)> {
+fn parse_type_path<'u>(view: &View<'u, '_>, mut k: usize, to: usize) -> Option<(&'u str, usize)> {
     if k + 1 < to && view.colons(k) {
         k += 2;
     }
@@ -347,7 +302,7 @@ fn parse_type_path<'u>(view: &View<'u>, mut k: usize, to: usize) -> Option<(&'u 
 
 /// Returns the first generic argument in `from..to` (inside `<...>`) that is not a bare lifetime
 /// (`'a`, `'id`, `'_`, `'static`).
-fn first_non_lifetime_generic_arg(view: &View<'_>, from: usize, to: usize) -> Option<(usize, usize)> {
+fn first_non_lifetime_generic_arg(view: &View<'_, '_>, from: usize, to: usize) -> Option<(usize, usize)> {
     let mut k = from;
     // Bounded: each turn advances `k` strictly past one generic argument.
     while k < to {
@@ -364,7 +319,7 @@ fn first_non_lifetime_generic_arg(view: &View<'_>, from: usize, to: usize) -> Op
 }
 
 /// Skips consecutive `#[...]` outer attributes in `from..to`.
-fn skip_outer_attrs(view: &View<'_>, mut k: usize, to: usize) -> usize {
+fn skip_outer_attrs(view: &View<'_, '_>, mut k: usize, to: usize) -> usize {
     // Bounded: each turn advances `k` past one attribute.
     while k + 1 < to && view.punct(k, b'#') && view.punct(k + 1, b'[') {
         let Some(close) = view.closing(k + 1) else { break };
@@ -377,7 +332,7 @@ fn skip_outer_attrs(view: &View<'_>, mut k: usize, to: usize) -> usize {
 }
 
 /// Skips `pub` or `pub(...)` visibility prefix in `from..to`.
-fn skip_visibility(view: &View<'_>, mut k: usize, to: usize) -> usize {
+fn skip_visibility(view: &View<'_, '_>, mut k: usize, to: usize) -> usize {
     if k < to && view.is_ident(k, "pub") {
         k += 1;
         if k < to && view.punct(k, b'(') {
@@ -390,13 +345,13 @@ fn skip_visibility(view: &View<'_>, mut k: usize, to: usize) -> usize {
 }
 
 /// Skips a balanced `<...>` group starting at `open` within `open..limit`, returning `close + 1`.
-fn skip_angle_group(view: &View<'_>, open: usize, limit: usize) -> Option<usize> {
+fn skip_angle_group(view: &View<'_, '_>, open: usize, limit: usize) -> Option<usize> {
     find_matching_angle(view, open, limit).map(|close| close + 1)
 }
 
 /// Finds the matching `>` for `<` at `open` within `open..limit`, ignoring `->` and `=>` arrows
 /// and jumping over balanced `()`, `[]`, `{}`.
-fn find_matching_angle(view: &View<'_>, open: usize, limit: usize) -> Option<usize> {
+fn find_matching_angle(view: &View<'_, '_>, open: usize, limit: usize) -> Option<usize> {
     let mut depth = 0usize;
     let mut k = open;
     // Bounded: each turn moves `k` strictly forward.
@@ -421,7 +376,7 @@ fn find_matching_angle(view: &View<'_>, open: usize, limit: usize) -> Option<usi
 }
 
 /// Finds the first `,` in `from..to` outside balanced `()`, `[]`, `{}`, and `<>`.
-fn find_top_level_comma(view: &View<'_>, from: usize, to: usize) -> Option<usize> {
+fn find_top_level_comma(view: &View<'_, '_>, from: usize, to: usize) -> Option<usize> {
     let mut angle = 0usize;
     let mut k = from;
     // Bounded: each turn moves `k` strictly forward.
@@ -446,7 +401,7 @@ fn find_top_level_comma(view: &View<'_>, from: usize, to: usize) -> Option<usize
 }
 
 /// Finds the first single `:` (not `::`) in `from..to` outside balanced `()`, `[]`, `{}`, and `<>`.
-fn find_top_level_single_colon(view: &View<'_>, from: usize, to: usize) -> Option<usize> {
+fn find_top_level_single_colon(view: &View<'_, '_>, from: usize, to: usize) -> Option<usize> {
     let mut angle = 0usize;
     let mut k = from;
     // Bounded: each turn moves `k` strictly forward.
@@ -476,7 +431,7 @@ fn find_top_level_single_colon(view: &View<'_>, from: usize, to: usize) -> Optio
 
 /// Returns `true` if the `>` at `k` is the second half of `->` or `=>`.
 #[inline]
-fn is_arrow_gt(view: &View<'_>, k: usize) -> bool {
+fn is_arrow_gt(view: &View<'_, '_>, k: usize) -> bool {
     k > 0 && (view.pair(k - 1, b'-', b'>') || view.pair(k - 1, b'=', b'>'))
 }
 
@@ -501,7 +456,7 @@ impl TypeGroupCollector {
     }
 
     /// Records the normalized type slice `from..to`.
-    pub(crate) fn push(&mut self, view: &View<'_>, from: usize, to: usize) {
+    pub(crate) fn push(&mut self, view: &View<'_, '_>, from: usize, to: usize) {
         if self.len >= MAX_ENTRIES || from >= to {
             return;
         }
@@ -511,7 +466,7 @@ impl TypeGroupCollector {
     }
 
     /// Returns `true` if at least `min_group` collected entries share an exact normalized type.
-    pub(crate) fn has_parallel_group(&self, view: &View<'_>, min_group: usize) -> bool {
+    pub(crate) fn has_parallel_group(&self, view: &View<'_, '_>, min_group: usize) -> bool {
         if self.len < min_group {
             return false;
         }
@@ -562,15 +517,15 @@ enum NormTok<'u> {
 /// - drops lifetimes immediately following `&` (`&'a str` == `&'b str` == `&str`)
 /// - normalizes remaining lifetimes (`Foo<'a>` == `Foo<'b>`)
 /// - normalizes `&uniq` to `&mut` right after `&`
-struct NormIter<'v, 'u> {
-    view: &'v View<'u>,
+struct NormIter<'v, 'u, 't> {
+    view: &'v View<'u, 't>,
     cur: usize,
     to: usize,
     after_amp: bool,
 }
 
-impl<'v, 'u> NormIter<'v, 'u> {
-    fn new(view: &'v View<'u>, mut from: usize, to: usize) -> Self {
+impl<'v, 'u, 't> NormIter<'v, 'u, 't> {
+    fn new(view: &'v View<'u, 't>, mut from: usize, to: usize) -> Self {
         if from + 1 < to && view.colons(from) {
             from += 2;
         }
@@ -609,7 +564,7 @@ impl<'v, 'u> NormIter<'v, 'u> {
     }
 }
 
-fn hash_normalized_type(view: &View<'_>, from: usize, to: usize) -> u64 {
+fn hash_normalized_type(view: &View<'_, '_>, from: usize, to: usize) -> u64 {
     let mut h = Fnv1a64::from_state(FNV64_OFFSET);
     let mut it = NormIter::new(view, from, to);
     while let Some(tok) = it.next_tok() {
@@ -625,7 +580,7 @@ fn hash_normalized_type(view: &View<'_>, from: usize, to: usize) -> u64 {
     h.get()
 }
 
-fn normalized_types_eq(view: &View<'_>, a: (usize, usize), b: (usize, usize)) -> bool {
+fn normalized_types_eq(view: &View<'_, '_>, a: (usize, usize), b: (usize, usize)) -> bool {
     let mut ia = NormIter::new(view, a.0, a.1);
     let mut ib = NormIter::new(view, b.0, b.1);
     loop {

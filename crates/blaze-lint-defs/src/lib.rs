@@ -1,4 +1,4 @@
-//! Every lint rustc knows, as its `LintStore` holds them: the builtin lints in the order rustc
+//! The rustc, Blaze and Clippy lint registry. It holds the builtin lints in the order rustc
 //! registers them, their groups (those `register_builtins` adds, and `future_incompatible` and
 //! the edition groups rustc builds from the lints), the renamed, removed and ignored names, the
 //! internal `rustc::` lints of `-Z unstable-options`, rustc's check of a lint name, and the lint
@@ -13,7 +13,7 @@
 //! `compiler/rustc_lint/src/lib.rs` (`register_builtins`, `register_internals`),
 //! `compiler/rustc_lint/src/context.rs` (`LintStore::register_lints`, `check_lint_name`,
 //! `check_tool_name_for_backwards_compat`), `compiler/rustc_session/src/config.rs`
-//! (`get_cmd_lint_options`), of rust-lang/rust ad3d0bc141a02cf446e384136d250a1f6950fed5 (MIT
+//! (`get_cmd_lint_options`), of rust-lang/rust 16d1ffac17ad8b739e32483ac2e65fe7e1804977 (MIT
 //! or Apache-2.0); the pinned nightly is `nightly-2026-10-27`.
 //!
 //! Every lint knows its [`LintId`], and every name is found by a perfect hash built as blaze
@@ -30,6 +30,7 @@
 // bstd wave (amendment 1: the unmanaged containers).
 extern crate alloc;
 pub mod batteries;
+mod clippy;
 mod index;
 mod lints;
 mod names;
@@ -47,8 +48,8 @@ use blaze_swiss::sync::Once as OnceLock;
 use edition::Edition;
 
 use self::index::{
-    ALL, BLAZE_END, BUILTIN_END, Entry, FIRST_GROUP, GROUP_COUNT, INTERNAL_END, INTERNAL_GROUP,
-    Joined, KNOWN_TOOLS, LINTS_BY_NAME, NO_GROUP, OTHER_KEYS, REFS, other,
+    ALL, BLAZE_END, BUILTIN_END, CLIPPY_END, Entry, FIRST_GROUP, GROUP_COUNT, INTERNAL_END,
+    INTERNAL_GROUP, Joined, KNOWN_TOOLS, LINTS_BY_NAME, NO_GROUP, OTHER_KEYS, REFS, other,
 };
 pub use self::{
     options::{Args, LintOptions, OptionsError},
@@ -416,7 +417,7 @@ pub fn lints() -> &'static [Lint] {
 
 /// The internal lints rustc registers under `-Z unstable-options`: `rustc::`.
 pub fn internal_lints() -> &'static [Lint] {
-    &ALL[BLAZE_END..INTERNAL_END]
+    &ALL[CLIPPY_END..INTERNAL_END]
 }
 
 /// The tool of blaze's own lints, which every crate has, as rustc has `rustc` and `rustdoc`.
@@ -427,8 +428,12 @@ pub fn blaze_lints() -> &'static [Lint] {
     &ALL[BUILTIN_END..BLAZE_END]
 }
 
-/// A lint as a `u16`: its index in the builtin lints, then blaze's, the internal ones and the
-/// unregistered ones. Comparing or hashing one is comparing two bytes, not a name.
+/// Clippy's canonical lints, sorted by name.
+pub fn clippy_lints() -> &'static [Lint] {
+    &ALL[BLAZE_END..CLIPPY_END]
+}
+
+/// A lint as a `u16`: its index in the builtin, Blaze, Clippy, internal and unregistered lints.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct LintId(u16);
 
@@ -450,12 +455,11 @@ impl LintId {
     pub const MISSING_DOCS: LintId = LintId::named("missing_docs");
     pub const LONG_RUNNING_CONST_EVAL: LintId = LintId::named("long_running_const_eval");
 
-    /// The builtin lint named `name`, found at compile time when it is a `const`: a name that
-    /// is no builtin lint's fails to compile.
+    /// The registered builtin, Blaze or Clippy lint named `name`, usable in constants.
     pub const fn named(name: &str) -> LintId {
-        match index::scan(name, BUILTIN_END) {
+        match index::scan(name, CLIPPY_END) {
             Some(at) => LintId(at as u16),
-            None => panic!("a named `LintId` names no builtin lint"),
+            None => panic!("a named `LintId` names no registered lint"),
         }
     }
 
@@ -498,11 +502,10 @@ const _: [LintId; 10] = [
     LintId::LONG_RUNNING_CONST_EVAL,
 ];
 
-/// The builtin lint, or blaze's, named `name`, lowercase, as the store has it: one perfect
-/// hash of the name.
+/// The registered builtin, Blaze or Clippy lint named `name`, by one perfect hash.
 pub fn lint(name: &str) -> Option<&'static Lint> {
     let at = LINTS_BY_NAME.get(name)?;
-    (at < BLAZE_END).then(|| &ALL[at])
+    (at < CLIPPY_END).then(|| &ALL[at])
 }
 
 /// The lints rustc declares and does not register; their names are unknown to attributes.
@@ -510,8 +513,7 @@ pub fn unregistered() -> &'static [Lint] {
     &ALL[INTERNAL_END..]
 }
 
-/// Every lint of the tables, by [`LintId`]: the builtin ones, blaze's, the internal ones and
-/// the unregistered ones.
+/// Every lint by [`LintId`]: builtin, Blaze, Clippy, internal and unregistered.
 pub fn all() -> &'static [Lint] {
     &ALL
 }
@@ -522,7 +524,7 @@ pub fn declared(name: &str) -> Option<&'static Lint> {
     LINTS_BY_NAME.get(name).map(|at| &ALL[at])
 }
 
-/// The builtin lint group named `name`, aliases included.
+/// The registered lint group named `name`, aliases included.
 pub fn group(name: &str) -> Option<&'static Group> {
     match other(name.as_bytes()) {
         Some(Entry::Group(at)) => Some(&groups()[usize::from(at)]),
@@ -531,8 +533,8 @@ pub fn group(name: &str) -> Option<&'static Group> {
 }
 
 /// rustc's lint groups, in the order it adds them: those it makes of the future-incompatible
-/// lints as it registers them, those of `register_builtins`, then the alias `bad_style`; after
-/// them blaze's, `blaze::hot`.
+/// lints as it registers them, those of `register_builtins`, then the alias `bad_style`;
+/// Blaze and Clippy groups follow.
 pub fn groups() -> &'static [Group] {
     &built_groups().all
 }
@@ -574,13 +576,13 @@ pub fn renamed_to(name: &str) -> Option<&'static str> {
     }
 }
 
-/// How many lints the groups' tables ([`members`]) can hold: each builtin lint is of at most one
-/// future-incompatible group, then the members `add_lint_group!`'s groups and blaze's name, and
-/// the internal lints (an alias shares its group's range).
+/// Capacity for future-incompatible group members, the explicitly registered groups,
+/// and the internal lints. An alias shares its group's range.
 const MEMBER_ROOM: usize = BUILTIN_END
     + members_named(names::GROUPS)
     + members_named(names::BLAZE_GROUPS)
-    + (INTERNAL_END - BLAZE_END);
+    + clippy::MEMBER_COUNT
+    + (INTERNAL_END - CLIPPY_END);
 
 /// How many members `groups` name, all told.
 const fn members_named(groups: &[(&str, &[&str])]) -> usize {
@@ -688,13 +690,22 @@ fn build_members() -> Members {
         }
         put_head(&mut heads, (name, start..lints.len(), None));
     }
+    for &(name, category) in names::CLIPPY_GROUPS {
+        let start = lints.len();
+        for (index, lint) in clippy_lints().iter().enumerate() {
+            if clippy::is_member(index, category) {
+                put(&mut lints, lint);
+            }
+        }
+        put_head(&mut heads, (name, start..lints.len(), None));
+    }
     for (at, (name, _, _)) in heads.iter().enumerate() {
         assert_eq!(OTHER_KEYS[at], *name, "the groups are where the perfect hash has them");
     }
     let start = lints.len();
     for name in names::INTERNAL_GROUP {
         match LINTS_BY_NAME.get(name) {
-            Some(at) if (BLAZE_END..INTERNAL_END).contains(&at) => put(&mut lints, &ALL[at]),
+            Some(at) if (CLIPPY_END..INTERNAL_END).contains(&at) => put(&mut lints, &ALL[at]),
             _ => panic!("no internal lint `{name}`"),
         }
     }
@@ -767,7 +778,7 @@ pub struct Store<'t> {
 impl Store<'_> {
     /// The lints registered, in rustc's order.
     pub fn lints(&self) -> impl Iterator<Item = &'static Lint> {
-        let end = if self.internal { INTERNAL_END } else { BLAZE_END };
+        let end = if self.internal { INTERNAL_END } else { CLIPPY_END };
         ALL[..end].iter()
     }
 
@@ -785,7 +796,7 @@ impl Store<'_> {
     /// The lint registered of the name `name`: one perfect hash.
     fn by_name(&self, name: &[u8]) -> Option<&'static Lint> {
         let at = LINTS_BY_NAME.index(name)?;
-        (at < BLAZE_END || (self.internal && at < INTERNAL_END)).then(|| &ALL[at])
+        (at < CLIPPY_END || (self.internal && at < INTERNAL_END)).then(|| &ALL[at])
     }
 
     fn group(&self, name: &[u8]) -> Option<&'static Group> {
@@ -894,7 +905,7 @@ impl Store<'_> {
     }
 
     /// rustc's `check_tool_name_for_backwards_compat`: a name of clippy's written without
-    /// `clippy::`, which rustc knows when clippy is loaded and this store never is.
+    /// `clippy::`.
     fn backwards_compat<'n>(&self, name: &'n str, tool: &'static str) -> Checked<'n> {
         let joined = Joined::new(tool, name);
         let complete = joined.bytes();
@@ -912,10 +923,13 @@ impl Store<'_> {
         }
     }
 
-    /// The first group, aliases left out, that has `lint`: what rustc's note of a default
-    /// level names it part of.
+    /// The first group containing the lint, with aliases left out.
     pub fn group_of(&self, lint: &'static Lint) -> Option<&'static str> {
-        match FIRST_GROUP.get(usize::from(lint.id.0)) {
+        let at = lint.id().index();
+        if (BLAZE_END..CLIPPY_END).contains(&at) {
+            return clippy::first_group(at - BLAZE_END);
+        }
+        match FIRST_GROUP.get(at) {
             Some(&first) => (first != NO_GROUP).then(|| OTHER_KEYS[usize::from(first)]),
             None => (self.internal && internal_group().has(lint.id)).then_some(INTERNAL_GROUP),
         }

@@ -3,6 +3,7 @@
 //! groups and renames, written here. `const`s, which the registry's perfect hash of names is
 //! built from.
 
+pub(super) use super::clippy::CLIPPY_GROUPS;
 use super::rustc;
 pub(super) use super::rustc::{ALIASES, GROUPS, IGNORED, INTERNAL_GROUP};
 

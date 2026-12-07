@@ -19,7 +19,7 @@ impl BitIndex for LintId {
     }
 }
 
-/// A set of lints: 8 bytes for every 64 lints (40 for rustc's 270 and blaze's); a test, an
+/// A set of lints: 8 bytes for every block of 64 registered or declared lints. A test, an
 /// insert or a removal is one load and one bit operation. Its own type, not a [`BitArray`],
 /// for a `Debug` that names its lints.
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]

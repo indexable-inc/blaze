@@ -6,17 +6,302 @@
 //! Strictly `#![no_std]`, `#![forbid(unsafe_code)]`, zero heap allocation, zero `as` casts,
 //! bounded scans only, `whole == split` safe.
 
+use blaze_own::Alloc;
+
+use super::{
+    StreamFindings, impure_combinator_capture as capture, manual_any_all_find as any_all_find,
+    manual_fold_reduce as fold, manual_map_filter_push as map_push,
+    manual_option_result_combinator as option_result, temp_vec_between_loops as temp_vec,
+};
 use crate::engine::K;
 use crate::rules::scope_track::matching_angle_close;
-use crate::rules::{View, find_loop_body_open, nested_item_end};
+use crate::rules::{View, find_fn_parts, find_loop_body_open, nested_item_end};
+use crate::sequences::{W_FN, W_FOR, W_IMPL, W_LET, W_MOD, W_TRAIT};
+use crate::{Rule, RuleSet, Template};
 
 const VEC_TYPES: [&str; 5] = ["Vec", "AVec", "FrameVec", "UnmanagedVec", "SVec"];
 const VEC_CTORS: [&str; 4] = ["new", "new_in", "with_capacity", "with_capacity_in"];
 
+const LOOP_RULES: u128 = Rule::ManualAnyAllFind.bit()
+    | Rule::ManualMapFilterPush.bit()
+    | Rule::ManualFoldReduce.bit()
+    | Rule::TempVecBetweenLoops.bit();
+const BINDING_RULES: u128 = LOOP_RULES | Rule::ImpureCombinatorCapture.bit();
+const RULES: u128 = BINDING_RULES | Rule::ManualOptionResultCombinator.bit();
+const VEC_RULES: u128 = Rule::ManualMapFilterPush.bit() | Rule::TempVecBetweenLoops.bit();
+const MAX_FN_DEPTH: usize = 32;
+const MAX_BLOCK_DEPTH: usize = 128;
+
+#[derive(Clone, Copy)]
+pub(super) struct Binding<'u, D> {
+    pub(super) name: &'u str,
+    pub(super) let_idx: usize,
+    pub(super) block_depth: usize,
+    pub(super) fn_depth: usize,
+    pub(super) data: D,
+}
+
+struct Bindings<'u, D, const N: usize> {
+    rows: [Binding<'u, D>; N],
+    len: usize,
+}
+
+impl<'u, D: Copy, const N: usize> Bindings<'u, D, N> {
+    const fn new(data: D) -> Self {
+        Self { rows: [Binding { name: "", let_idx: 0, block_depth: 0, fn_depth: 0, data }; N], len: 0 }
+    }
+
+    fn rows(&self) -> &[Binding<'u, D>] {
+        &self.rows[..self.len]
+    }
+
+    fn bind(&mut self, name: &'u str, let_idx: usize, block_depth: usize, fn_depth: usize, data: Option<D>) {
+        let position = self.rows().iter().position(|row| row.fn_depth == fn_depth && row.name == name);
+        if let Some(data) = data {
+            let row = Binding { name, let_idx, block_depth, fn_depth, data };
+            if let Some(at) = position {
+                self.rows[at] = row;
+            } else if self.len < N {
+                self.rows[self.len] = row;
+                self.len += 1;
+            }
+        } else if let Some(at) = position {
+            self.remove(at);
+        }
+    }
+
+    fn close(&mut self, depth: usize) {
+        let mut at = 0;
+        // Bounded: at most N live bindings.
+        while at < self.len {
+            if self.rows[at].block_depth >= depth {
+                self.remove(at);
+            } else {
+                at += 1;
+            }
+        }
+    }
+
+    fn remove(&mut self, at: usize) {
+        self.len -= 1;
+        self.rows[at] = self.rows[self.len];
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct VecInitializer {
+    pub(super) semi: usize,
+    pub(super) block_close: usize,
+}
+
+/// Shared binding and lexical state for the functional rules. Only candidate statements and
+/// expressions go to the rule-specific recognizers.
+pub(crate) struct Stream<'u> {
+    flags: Bindings<'u, any_all_find::InitKind, 32>,
+    vecs: Bindings<'u, VecInitializer, 32>,
+    accs: Bindings<'u, (), 32>,
+    muts: Bindings<'u, (), 64>,
+    float_params: [fold::FloatParam<'u>; fold::MAX_FLOAT_PARAMS],
+    float_params_len: usize,
+    fn_depths: [usize; MAX_FN_DEPTH],
+    fn_depth: usize,
+    block_closes: [Option<usize>; MAX_BLOCK_DEPTH],
+    block_depth: usize,
+    pending_item: bool,
+    item_group: u32,
+    const_context: option_result::ConstContext,
+}
+
+impl<'u> Stream<'u> {
+    pub(crate) const fn new() -> Self {
+        Self {
+            flags: Bindings::new(any_all_find::InitKind::False),
+            vecs: Bindings::new(VecInitializer { semi: 0, block_close: 0 }),
+            accs: Bindings::new(()),
+            muts: Bindings::new(()),
+            float_params: [fold::FloatParam::EMPTY; fold::MAX_FLOAT_PARAMS],
+            float_params_len: 0,
+            fn_depths: [0; MAX_FN_DEPTH],
+            fn_depth: 0,
+            block_closes: [None; MAX_BLOCK_DEPTH],
+            block_depth: 0,
+            pending_item: false,
+            item_group: 0,
+            const_context: option_result::ConstContext::new(),
+        }
+    }
+
+    pub(crate) fn token(
+        &mut self,
+        view: &View<'u, '_>,
+        i: usize,
+        rules: &RuleSet,
+        cands: &mut StreamFindings,
+        alloc: Alloc<'_>,
+    ) {
+        if !rules.runs_any(RULES) {
+            return;
+        }
+        let Some(tok) = view.tok(i) else { return };
+        if tok.in_attr() {
+            return;
+        }
+        let bare_word = !tok.after_dot() && !tok.after_colons();
+        if rules.runs(Rule::ManualOptionResultCombinator) {
+            let mut sink = cands.sink(Template::ManualOptionResultCombinator, alloc);
+            self.const_context.token(view, &mut sink, i, tok, bare_word);
+        }
+        if !rules.runs_any(BINDING_RULES) {
+            return;
+        }
+        match tok.k {
+            K::P(b'(' | b'[') if self.pending_item => self.item_group = self.item_group.saturating_add(1),
+            K::P(b')' | b']') if self.pending_item => self.item_group = self.item_group.saturating_sub(1),
+            K::P(b';') if self.item_group == 0 => self.pending_item = false,
+            K::P(b'{') => {
+                self.block_depth += 1;
+                if self.pending_item && self.item_group == 0 && !(i > 0 && view.is_ident(i - 1, "const")) {
+                    self.pending_item = false;
+                    if self.fn_depth < MAX_FN_DEPTH {
+                        self.fn_depths[self.fn_depth] = self.block_depth;
+                        self.fn_depth += 1;
+                    }
+                }
+                if self.block_depth < MAX_BLOCK_DEPTH {
+                    self.block_closes[self.block_depth] = view.closing(i);
+                }
+            }
+            K::P(b'}') => self.close_block(),
+            K::Ident if bare_word => match tok.word() {
+                W_FN if view.ident(i + 1).is_some() => {
+                    self.pending_item = true;
+                    self.item_group = 0;
+                    if rules.runs(Rule::ManualFoldReduce)
+                        && let Some((params_open, params_close, _, _)) = find_fn_parts(view, i)
+                    {
+                        fold::collect_float_params(
+                            view, params_open + 1, params_close, self.fn_depth + 1,
+                            &mut self.float_params, &mut self.float_params_len,
+                        );
+                    }
+                }
+                W_IMPL | W_TRAIT | W_MOD => {
+                    self.pending_item = true;
+                    self.item_group = 0;
+                }
+                W_LET => self.on_let(view, i, rules),
+                W_FOR if rules.runs_any(LOOP_RULES) && is_for_loop_start(view, i) => {
+                    self.on_for(view, i, rules, cands, alloc);
+                }
+                _ => {}
+            },
+            K::Ident if tok.after_dot() && !tok.after_colons() => {
+                if !self.muts.rows().is_empty()
+                    && capture::PURE_COMBINATORS.contains(&view.str_at(i))
+                    && let Some(close) = view.closing(i + 1).filter(|_| view.punct(i + 1, b'('))
+                {
+                    let mut sink = cands.sink(Template::ImpureCombinatorCapture, alloc);
+                    capture::check_combinator_call(view, &mut sink, self.muts.rows(), self.fn_depth, i, i + 1, close);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn close_block(&mut self) {
+        self.flags.close(self.block_depth);
+        self.vecs.close(self.block_depth);
+        self.accs.close(self.block_depth);
+        self.muts.close(self.block_depth);
+        if self.fn_depth > 0 && self.fn_depths[self.fn_depth - 1] == self.block_depth {
+            let mut at = 0;
+            // Bounded: at most MAX_FLOAT_PARAMS live bindings.
+            while at < self.float_params_len {
+                if self.float_params[at].fn_depth >= self.fn_depth {
+                    self.float_params_len -= 1;
+                    self.float_params[at] = self.float_params[self.float_params_len];
+                } else {
+                    at += 1;
+                }
+            }
+            self.fn_depth -= 1;
+        }
+        self.block_depth = self.block_depth.saturating_sub(1);
+    }
+
+    fn on_let(&mut self, view: &View<'u, '_>, i: usize, rules: &RuleSet) {
+        let Some(name) = parse_let_binding_name(view, i) else { return };
+        let depth = self.block_depth;
+        let f = self.fn_depth;
+        let mutable = view.is_ident(i + 1, "mut");
+        let eq = if mutable && rules.runs_any(LOOP_RULES) { skip_let_type_to_eq(view, i + 3) } else { None };
+        if rules.runs(Rule::ManualAnyAllFind) {
+            let kind = eq.and_then(|eq| any_all_find::flag_initializer(view, eq + 1));
+            self.flags.bind(name, i, depth, f, kind);
+        }
+        if rules.runs_any(VEC_RULES) {
+            let block_close = self.block_closes.get(depth).copied().flatten().unwrap_or(view.len());
+            let init = if let Some(eq) = eq
+                && let Some(semi) = find_stmt_semi(view, eq + 1, block_close)
+                && is_vec_ctor_expr(view, eq + 1, semi)
+            {
+                Some(VecInitializer { semi, block_close })
+            } else {
+                None
+            };
+            self.vecs.bind(name, i, depth, f, init);
+        }
+        if rules.runs(Rule::ManualFoldReduce) {
+            let acc = eq.is_some_and(|eq| {
+                fold::is_non_float_scalar_initializer(view, i + 3, eq, &self.float_params[..self.float_params_len], f)
+            });
+            self.accs.bind(name, i, depth, f, acc.then_some(()));
+        }
+        if rules.runs(Rule::ImpureCombinatorCapture) {
+            self.muts.bind(name, i, depth, f, mutable.then_some(()));
+        }
+    }
+
+    fn on_for(&self, view: &View<'u, '_>, i: usize, rules: &RuleSet, cands: &mut StreamFindings, alloc: Alloc<'_>) {
+        let flags = self.flags.rows();
+        let vecs = self.vecs.rows();
+        let accs = self.accs.rows();
+        if flags.is_empty() && vecs.is_empty() && accs.is_empty() {
+            return;
+        }
+        let Some(open) = find_loop_body_open(view, i + 1) else { return };
+        let Some(close) = view.closing(open) else { return };
+        if find_for_in_kw(view, i, open).is_none() {
+            return;
+        }
+        if !vecs.is_empty() && rules.runs(Rule::TempVecBetweenLoops) {
+            let mut sink = cands.sink(Template::TempVecBetweenLoops, alloc);
+            temp_vec::check_first_loop(view, &mut sink, vecs, self.block_depth, self.fn_depth, i, open, close);
+        }
+        if (flags.is_empty() && accs.is_empty() && !rules.runs(Rule::ManualMapFilterPush))
+            || is_indexed_len_loop(view, i, open, close)
+        {
+            return;
+        }
+        if !flags.is_empty() {
+            let mut sink = cands.sink(Template::ManualAnyAllFind, alloc);
+            any_all_find::check_for_loop(view, &mut sink, flags, self.fn_depth, i, open, close);
+        }
+        if !vecs.is_empty() && rules.runs(Rule::ManualMapFilterPush) {
+            let mut sink = cands.sink(Template::ManualMapFilterPush, alloc);
+            map_push::check_for_loop(view, &mut sink, vecs, self.block_depth, self.fn_depth, i, open, close);
+        }
+        if !accs.is_empty() {
+            let mut sink = cands.sink(Template::ManualFoldReduce, alloc);
+            fold::check_for_loop(view, &mut sink, accs, self.fn_depth, i, open, close);
+        }
+    }
+}
+
 /// True when token `i` starts a runtime `for` loop (`for <pat> in <iter> { ... }`), excluding
 /// attributes, `.for`, `::for`, `impl ... for`, `for<'a>`, and `for const`.
 #[inline]
-pub(crate) fn is_for_loop_start(view: &View<'_>, i: usize) -> bool {
+pub(crate) fn is_for_loop_start(view: &View<'_, '_>, i: usize) -> bool {
     let Some(tok) = view.tok(i) else { return false };
     !tok.in_attr()
         && !tok.after_dot()
@@ -29,7 +314,7 @@ pub(crate) fn is_for_loop_start(view: &View<'_>, i: usize) -> bool {
 
 /// Extracts `<name>` from a simple `let [mut] <name> ...` binding (ignoring `_`).
 #[inline]
-pub(crate) fn parse_let_binding_name<'u>(view: &View<'u>, let_idx: usize) -> Option<&'u str> {
+pub(crate) fn parse_let_binding_name<'u>(view: &View<'u, '_>, let_idx: usize) -> Option<&'u str> {
     let idx = if view.is_ident(let_idx + 1, "mut") { let_idx + 2 } else { let_idx + 1 };
     let name = view.ident(idx)?;
     if name == "_" { None } else { Some(name) }
@@ -37,7 +322,7 @@ pub(crate) fn parse_let_binding_name<'u>(view: &View<'u>, let_idx: usize) -> Opt
 
 /// Given the token index immediately after `let mut <name>` (`let_idx + 3`), skips an optional
 /// `: <ty>` annotation and returns the token index of the single `=` initializer operator.
-pub(crate) fn skip_let_type_to_eq(view: &View<'_>, start: usize) -> Option<usize> {
+pub(crate) fn skip_let_type_to_eq(view: &View<'_, '_>, start: usize) -> Option<usize> {
     let mut cur = start;
     if view.punct(cur, b':') && !view.colons(cur) {
         cur += 1;
@@ -76,7 +361,7 @@ pub(crate) fn skip_let_type_to_eq(view: &View<'_>, start: usize) -> Option<usize
 
 /// Finds the first `;` at delimiter depth 0 in `start..limit`, jumping over balanced `()`/`[]`/`{}`
 /// groups in O(1). Returns `None` if an unmatched `}` or `limit` is reached first.
-pub(crate) fn find_stmt_semi(view: &View<'_>, start: usize, limit: usize) -> Option<usize> {
+pub(crate) fn find_stmt_semi(view: &View<'_, '_>, start: usize, limit: usize) -> Option<usize> {
     let end = limit.min(view.len());
     let mut cur = start;
     // Bounded: advances `cur` strictly forward up to `end`.
@@ -101,7 +386,7 @@ pub(crate) fn find_stmt_semi(view: &View<'_>, start: usize, limit: usize) -> Opt
 }
 
 /// Finds the top-level `in` keyword in a `for <pat> in <iter>` header before `body_open`.
-pub(crate) fn find_for_in_kw(view: &View<'_>, for_idx: usize, body_open: usize) -> Option<usize> {
+pub(crate) fn find_for_in_kw(view: &View<'_, '_>, for_idx: usize, body_open: usize) -> Option<usize> {
     let mut cur = for_idx + 1;
     // Bounded: advances `cur` strictly forward up to `body_open`.
     while cur < body_open {
@@ -128,7 +413,7 @@ pub(crate) fn find_for_in_kw(view: &View<'_>, for_idx: usize, body_open: usize) 
 /// True when `for_idx` is a manual indexed slice loop (`for <idx> in 0..<s >.len() { ... [<idx>] ... }`)
 /// already covered by `blaze::indexed_slice_loop`, ensuring zero duplicate findings.
 pub(crate) fn is_indexed_len_loop(
-    view: &View<'_>,
+    view: &View<'_, '_>,
     for_idx: usize,
     body_open: usize,
     body_close: usize,
@@ -180,7 +465,7 @@ pub(crate) fn is_indexed_len_loop(
 /// True when `from..to` is a fresh empty Vec-like constructor:
 /// `Vec::new()`, `Vec::with_capacity(..)`, `AVec::new_in(..)`, `FrameVec::new_in(..)`,
 /// `UnmanagedVec::new()`, `SVec::new_in(..)`, or `vec![]` (with optional path prefix and turbofish).
-pub(crate) fn is_vec_ctor_expr(view: &View<'_>, from: usize, to: usize) -> bool {
+pub(crate) fn is_vec_ctor_expr(view: &View<'_, '_>, from: usize, to: usize) -> bool {
     if from >= to {
         return false;
     }
@@ -247,7 +532,7 @@ pub(crate) fn is_vec_ctor_expr(view: &View<'_>, from: usize, to: usize) -> bool 
     false
 }
 
-fn is_simple_path_prefix(view: &View<'_>, from: usize, end: usize) -> bool {
+fn is_simple_path_prefix(view: &View<'_, '_>, from: usize, end: usize) -> bool {
     let mut k = from;
     // Bounded: advances `k` strictly forward up to `end`.
     while k < end {
@@ -261,7 +546,7 @@ fn is_simple_path_prefix(view: &View<'_>, from: usize, end: usize) -> bool {
 
 /// True when `from..to` (skipping nested items and attributes) contains early control flow:
 /// `return`, `break`, `continue`, `yield`, `?`, or `.await`.
-pub(crate) fn range_has_early_exit(view: &View<'_>, from: usize, to: usize) -> bool {
+pub(crate) fn range_has_early_exit(view: &View<'_, '_>, from: usize, to: usize) -> bool {
     let mut k = from;
     // Bounded: advances `k` strictly forward up to `to`.
     while k < to {
@@ -295,7 +580,7 @@ pub(crate) fn range_has_early_exit(view: &View<'_>, from: usize, to: usize) -> b
 
 /// True when `from..to` (skipping nested items and attributes) contains a diverging panic macro
 /// (`panic!`, `unreachable!`, `todo!`, `unimplemented!`).
-pub(crate) fn range_has_diverge_macro(view: &View<'_>, from: usize, to: usize) -> bool {
+pub(crate) fn range_has_diverge_macro(view: &View<'_, '_>, from: usize, to: usize) -> bool {
     let mut k = from;
     // Bounded: advances `k` strictly forward up to `to`.
     while k < to {
@@ -321,7 +606,7 @@ pub(crate) fn range_has_diverge_macro(view: &View<'_>, from: usize, to: usize) -
 /// True when `from..to` (skipping nested items and attributes) contains any assignment operator
 /// (`=`, `+=`, `-=`, `*=`, `/=`, `%=`, `|=`, `&=`, `^=`, `<<=`, `>>=`), excluding `==`, `!=`,
 /// `<=`, `>=`, and `=>`.
-pub(crate) fn range_has_assignment(view: &View<'_>, from: usize, to: usize) -> bool {
+pub(crate) fn range_has_assignment(view: &View<'_, '_>, from: usize, to: usize) -> bool {
     let mut k = from;
     // Bounded: advances `k` strictly forward up to `to`.
     while k < to {
@@ -352,7 +637,7 @@ pub(crate) fn range_has_assignment(view: &View<'_>, from: usize, to: usize) -> b
 
 /// True when `from..to` (skipping nested items and attributes) references `name` as a variable
 /// (not `.field`, not `::path`, not declaration name).
-pub(crate) fn range_mentions_ident(view: &View<'_>, from: usize, to: usize, name: &str) -> bool {
+pub(crate) fn range_mentions_ident(view: &View<'_, '_>, from: usize, to: usize, name: &str) -> bool {
     let mut k = from;
     // Bounded: advances `k` strictly forward up to `to`.
     while k < to {
@@ -377,7 +662,7 @@ pub(crate) fn range_mentions_ident(view: &View<'_>, from: usize, to: usize, name
 /// Like [`range_mentions_ident`], but stops scanning at top-level shadowing `let [mut] <name> = <rhs>;`
 /// (still checking `<rhs>` for reads of `<name>` before the shadow takes effect).
 pub(crate) fn range_mentions_ident_before_shadow(
-    view: &View<'_>,
+    view: &View<'_, '_>,
     from: usize,
     to: usize,
     name: &str,
@@ -425,7 +710,7 @@ pub(crate) fn range_mentions_ident_before_shadow(
 
 /// True when `from..to` (the iterator expression of a `for` loop) directly iterates over `buf`:
 /// `buf`, `&buf`, `&mut buf`, `&uniq buf`, `buf.iter()`, `buf.iter_mut()`, or `buf.into_iter()`.
-pub(crate) fn iter_expr_consumes_buf(view: &View<'_>, from: usize, to: usize, buf: &str) -> bool {
+pub(crate) fn iter_expr_consumes_buf(view: &View<'_, '_>, from: usize, to: usize, buf: &str) -> bool {
     if from >= to {
         return false;
     }
@@ -461,7 +746,7 @@ pub(crate) fn iter_expr_consumes_buf(view: &View<'_>, from: usize, to: usize, bu
 /// True when `from..to` (loop 1 body) populates `buf` at least once, and EVERY occurrence of
 /// `buf` is a `.push(...)`, `.try_push(...)`, or `.extend(...)` call (no `.sort()`, `.len()`,
 /// indexing, passing `buf` to a function, or shadowing).
-pub(crate) fn is_pure_vec_populate_loop(view: &View<'_>, from: usize, to: usize, buf: &str) -> bool {
+pub(crate) fn is_pure_vec_populate_loop(view: &View<'_, '_>, from: usize, to: usize, buf: &str) -> bool {
     let mut pushes = 0usize;
     let mut k = from;
     // Bounded: advances `k` strictly forward up to `to`.
@@ -510,7 +795,7 @@ pub(crate) fn is_pure_vec_populate_loop(view: &View<'_>, from: usize, to: usize,
 /// Shared by `temp_vec_between_loops` (which reports it) and `manual_map_filter_push` (which
 /// defers to `temp_vec_between_loops` so users never receive contradictory advice).
 pub(crate) fn matches_temp_vec_second_loop(
-    view: &View<'_>,
+    view: &View<'_, '_>,
     buf: &str,
     loop1_close: usize,
     block_close: usize,
@@ -542,7 +827,7 @@ pub(crate) fn matches_temp_vec_second_loop(
 
 /// Walks backward from `start`, jumping O(1) over balanced `()`/`[]`/`{}` groups, to find the
 /// enclosing `{` block and return its matching `}` index.
-pub(crate) fn find_enclosing_block_close(view: &View<'_>, start: usize) -> Option<usize> {
+pub(crate) fn find_enclosing_block_close(view: &View<'_, '_>, start: usize) -> Option<usize> {
     let mut p = start;
     // Bounded: `p` strictly decreases down to 0.
     while p > 0 {
@@ -560,7 +845,7 @@ pub(crate) fn find_enclosing_block_close(view: &View<'_>, start: usize) -> Optio
 }
 
 /// True when `target` lies inside the body of a `move |...| ...` closure declared in `from..target`.
-pub(crate) fn is_inside_move_closure(view: &View<'_>, from: usize, target: usize) -> bool {
+pub(crate) fn is_inside_move_closure(view: &View<'_, '_>, from: usize, target: usize) -> bool {
     let len = view.len();
     let mut k = from;
     // Bounded: advances `k` strictly forward up to `target`.

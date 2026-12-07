@@ -40,6 +40,11 @@ pub(crate) mod control;
 pub(crate) mod coroutine;
 pub(crate) mod cost;
 pub(crate) mod do_expr;
+pub(crate) mod dispatch;
+#[cfg(test)]
+mod dispatch_tests;
+mod clippy_lints;
+mod rustc_lints;
 pub mod drop_with;
 pub(crate) mod expect_inputs;
 pub(crate) mod fallback;

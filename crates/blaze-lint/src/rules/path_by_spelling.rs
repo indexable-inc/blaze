@@ -46,7 +46,6 @@ pub(crate) const RULE: Module = Module {
         Kind { name: "method", message: "a name's text tested for a prefix, suffix or part decides what it is by spelling: decide by what it resolves to" },
         Kind { name: "table", message: "a table of identifier spellings decides names by spelling: it belongs in a file marked `#![blaze::spelling_table = \"<why>\"]`, or the names it holds are resolved instead" },
     ],
-    check,
 };
 
 const EQ: u8 = 0;
@@ -79,13 +78,13 @@ const KEYWORDS: [&str; 58] = [
 
 /// Fused single-pass entry point for `==` / `!=` comparisons.
 #[inline]
-pub(crate) fn check_eq(view: &View<'_>, sink: &mut Sink<'_, '_>, i: usize) {
+pub(crate) fn check_eq(view: &View<'_, '_>, sink: &mut Sink<'_, '_>, i: usize) {
     comparison(view, sink, i);
 }
 
 /// Fused single-pass entry point for spelling keywords and string-test methods.
 #[inline]
-pub(crate) fn check_word(view: &View<'_>, sink: &mut Sink<'_, '_>, i: usize, word_id: u16, class: u64) {
+pub(crate) fn check_word(view: &View<'_, '_>, sink: &mut Sink<'_, '_>, i: usize, word_id: u16, class: u64) {
     match word_id {
         W_MATCHES if view.punct(i + 1, b'!') && view.punct(i + 2, b'(') => matches_call(view, sink, i + 2),
         W_MATCH => match_arms(view, sink, i),
@@ -95,31 +94,8 @@ pub(crate) fn check_word(view: &View<'_>, sink: &mut Sink<'_, '_>, i: usize, wor
     }
 }
 
-fn check(view: &View<'_>, sink: &mut Sink<'_, '_>) {
-    if view.marked(SPELLING_TABLE) {
-        return;
-    }
-    let n = view.len();
-    let mut i = 0;
-    // Bounded: one turn per token.
-    while i < n {
-        if view.pair(i, b'=', b'=') || view.pair(i, b'!', b'=') {
-            comparison(view, sink, i);
-        } else if let Some(word) = view.ident(i) {
-            match word {
-                "matches" if view.punct(i + 1, b'!') && view.punct(i + 2, b'(') => matches_call(view, sink, i + 2),
-                "match" => match_arms(view, sink, i),
-                "const" | "static" => table(view, sink, i),
-                _ if view.punct(i.wrapping_sub(1), b'.') && METHODS.contains(&word) => method(view, sink, i),
-                _ => {}
-            }
-        }
-        i += 1;
-    }
-}
-
 /// `a == b` / `a != b` with the operator's first token at `op`.
-fn comparison(view: &View<'_>, sink: &mut Sink<'_, '_>, op: usize) {
+fn comparison(view: &View<'_, '_>, sink: &mut Sink<'_, '_>, op: usize) {
     // Not the tail of a longer operator (`<==` is no Rust; a `=` before is another operator).
     if op > 0 && view.touching(op - 1) && matches!(view.kind(op - 1), Some(crate::engine::K::P(b'=' | b'!' | b'<' | b'>'))) {
         return;
@@ -138,7 +114,7 @@ fn comparison(view: &View<'_>, sink: &mut Sink<'_, '_>, op: usize) {
 }
 
 /// `matches!(<expr>, <patterns>)`, `open` its `(`.
-fn matches_call(view: &View<'_>, sink: &mut Sink<'_, '_>, open: usize) {
+fn matches_call(view: &View<'_, '_>, sink: &mut Sink<'_, '_>, open: usize) {
     let Some(close) = view.closing(open) else { return };
     let Some(comma) = top_level(view, open + 1, close, b',') else { return };
     if comma == 0 || !names_a_name(view, comma - 1, open + 1) {
@@ -148,7 +124,7 @@ fn matches_call(view: &View<'_>, sink: &mut Sink<'_, '_>, open: usize) {
 }
 
 /// `match <scrutinee> { arms }`, `at` the word `match`.
-fn match_arms(view: &View<'_>, sink: &mut Sink<'_, '_>, at: usize) {
+fn match_arms(view: &View<'_, '_>, sink: &mut Sink<'_, '_>, at: usize) {
     // The scrutinee ends at the first `{` outside brackets.
     let mut j = at + 1;
     let n = view.len();
@@ -192,7 +168,7 @@ fn match_arms(view: &View<'_>, sink: &mut Sink<'_, '_>, at: usize) {
 }
 
 /// Each literal pattern among `from..to` (a `matches!`'s patterns), at the top level.
-fn literal_patterns(view: &View<'_>, sink: &mut Sink<'_, '_>, from: usize, to: usize) {
+fn literal_patterns(view: &View<'_, '_>, sink: &mut Sink<'_, '_>, from: usize, to: usize) {
     let mut k = from;
     // Bounded: each turn moves `k` forward; a bracket jumps to its close.
     while k < to {
@@ -211,7 +187,7 @@ fn literal_patterns(view: &View<'_>, sink: &mut Sink<'_, '_>, from: usize, to: u
 }
 
 /// What may follow a literal pattern: `=>`, `|` (not `||`), `if`, `,`, `)`.
-fn pattern_end(view: &View<'_>, at: usize) -> bool {
+fn pattern_end(view: &View<'_, '_>, at: usize) -> bool {
     view.pair(at, b'=', b'>')
         || (view.punct(at, b'|') && !view.pair(at, b'|', b'|'))
         || view.is_ident(at, "if")
@@ -220,7 +196,7 @@ fn pattern_end(view: &View<'_>, at: usize) -> bool {
 }
 
 /// `.<method>("lit")`, `at` the method's name.
-fn method(view: &View<'_>, sink: &mut Sink<'_, '_>, at: usize) {
+fn method(view: &View<'_, '_>, sink: &mut Sink<'_, '_>, at: usize) {
     if !view.punct(at + 1, b'(') || !spelled(view, at + 2) || !view.punct(at + 3, b')') {
         return;
     }
@@ -233,7 +209,7 @@ fn method(view: &View<'_>, sink: &mut Sink<'_, '_>, at: usize) {
 
 /// `const NAME: <type with [ and str> = <init>;` holding an identifier-like literal, `at` the
 /// `const` or `static`.
-fn table(view: &View<'_>, sink: &mut Sink<'_, '_>, at: usize) {
+fn table(view: &View<'_, '_>, sink: &mut Sink<'_, '_>, at: usize) {
     let name = at + 1;
     if view.ident(name).is_none() || !view.punct(name + 1, b':') || view.punct(name + 2, b':') {
         return;
@@ -268,7 +244,7 @@ fn table(view: &View<'_>, sink: &mut Sink<'_, '_>, at: usize) {
 }
 
 /// The first `byte` punctuation in `from..to` outside brackets.
-fn top_level(view: &View<'_>, from: usize, to: usize, byte: u8) -> Option<usize> {
+fn top_level(view: &View<'_, '_>, from: usize, to: usize, byte: u8) -> Option<usize> {
     let mut k = from;
     // Bounded: each turn moves `k` forward; a bracket jumps to its close.
     while k < to {
@@ -284,7 +260,7 @@ fn top_level(view: &View<'_>, from: usize, to: usize, byte: u8) -> Option<usize>
 }
 
 /// The literal at `at` spells an identifier or a `::` path, and is not a keyword.
-fn spelled(view: &View<'_>, at: usize) -> bool {
+fn spelled(view: &View<'_, '_>, at: usize) -> bool {
     view.plain_string(at).is_some_and(identifier_like)
 }
 
@@ -307,7 +283,7 @@ fn name_word(word: &str) -> bool {
 
 /// The operand that ends at token `end` (back to `floor` at most) is a path or method chain
 /// with a name word in it: `seg.ident.as_str()`, `item.name()`, `self.krate`, `path`.
-fn names_a_name(view: &View<'_>, end: usize, floor: usize) -> bool {
+fn names_a_name(view: &View<'_, '_>, end: usize, floor: usize) -> bool {
     let mut j = end;
     // Bounded: each turn moves `j` back past one link of the chain, to `floor` at most.
     loop {
@@ -351,7 +327,7 @@ fn names_a_name(view: &View<'_>, end: usize, floor: usize) -> bool {
 
 /// The operand that starts at token `start` is a path or method chain with a name word in it
 /// (the mirrored order, `"core" == seg.ident.as_str()`).
-fn chain_forward_names(view: &View<'_>, start: usize) -> bool {
+fn chain_forward_names(view: &View<'_, '_>, start: usize) -> bool {
     let mut j = start;
     let n = view.len();
     // Bounded: each turn moves `j` forward past one link of the chain.

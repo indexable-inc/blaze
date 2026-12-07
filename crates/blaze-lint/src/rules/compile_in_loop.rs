@@ -28,7 +28,6 @@ pub(crate) const RULE: Module = Module {
                   iteration: hoist pattern compilation outside the loop (or use a compile-time \
                   `bstd::automaton` DFA; `#[allow(blaze::compile_in_loop)]` to silence)",
     }],
-    check,
 };
 
 const COMPILE_IN_LOOP: u8 = 0;
@@ -36,7 +35,7 @@ const COMPILE_IN_LOOP: u8 = 0;
 /// Fused single-pass entry point called from `Pass::on_word` on `WC_MOD_COMPILE_PAT` when
 /// `tok.in_loop() && !tok.in_attr()`.
 #[inline]
-pub(crate) fn check_at(view: &View<'_>, sink: &mut Sink<'_, '_>, i: usize) {
+pub(crate) fn check_at(view: &View<'_, '_>, sink: &mut Sink<'_, '_>, i: usize) {
     let Some(tok) = view.tok(i) else { return };
     if tok.after_dot() || tok.is_decl_name() {
         return;
@@ -51,28 +50,10 @@ pub(crate) fn check_at(view: &View<'_>, sink: &mut Sink<'_, '_>, i: usize) {
     sink.report(view.span(start, method_idx), COMPILE_IN_LOOP);
 }
 
-pub(crate) fn check(view: &View<'_>, sink: &mut Sink<'_, '_>) {
-    let len = view.len();
-    let mut i = 0;
-    // Bounded: one turn per token.
-    while i < len {
-        if let Some(tok) = view.tok(i)
-            && tok.in_loop()
-            && !tok.in_attr()
-        {
-            let w = tok.word();
-            if w != crate::sequences::NO_WORD && (WORD_CLASS[w as usize] & WC_MOD_COMPILE_PAT) != 0 {
-                check_at(view, sink, i);
-            }
-        }
-        i += 1;
-    }
-}
-
 /// If token `i` (`Pattern`, `Regex`, `RegexSet`, `Glob`, `Finder`, `AhoCorasick`) is followed by
 /// `::new(` or `::new_in(` (with optional turbofish `::<...>::new(` / `::new_in(`), returns the
 /// token index of `new`/`new_in`.
-fn ctor_call_end(view: &View<'_>, i: usize) -> Option<usize> {
+fn ctor_call_end(view: &View<'_, '_>, i: usize) -> Option<usize> {
     if !view.colons(i + 1) {
         return None;
     }

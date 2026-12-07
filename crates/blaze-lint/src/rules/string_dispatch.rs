@@ -26,7 +26,6 @@ pub(crate) const RULE: Module = Module {
         name: "string-dispatch",
         message: "string-literal dispatch table (>= 5 arms): replace with an enum via `bstd::reflect::{EnumMeta, FromKebabStr, FromSnakeStr}` or `bstd::vocab!`",
     }],
-    check,
 };
 
 const STRING_DISPATCH: u8 = 0;
@@ -37,7 +36,7 @@ const MIN_STRING_ARMS: u32 = 5;
 /// Fused single-pass entry point called from `Pass::on_word` on `impl` / `fn` / `match` when
 /// `SAW_MATCH && SAW_LIT && !SPELLING_TABLE`. Returns `Some(close + 1)` to skip exempt bodies.
 #[inline]
-pub(crate) fn check_word(view: &View<'_>, sink: &mut Sink<'_, '_>, i: usize, word_id: u16) -> Option<usize> {
+pub(crate) fn check_word(view: &View<'_, '_>, sink: &mut Sink<'_, '_>, i: usize, word_id: u16) -> Option<usize> {
     match word_id {
         W_IMPL => {
             if let Some((open, exempt)) = scan_impl_header(view, i + 1)
@@ -64,45 +63,6 @@ pub(crate) fn check_word(view: &View<'_>, sink: &mut Sink<'_, '_>, i: usize, wor
     None
 }
 
-fn check(view: &View<'_>, sink: &mut Sink<'_, '_>) {
-    if view.marked(SPELLING_TABLE) {
-        return;
-    }
-    let n = view.len();
-    let mut i = 0;
-    // Bounded: each turn advances `i` past one token or skips an exempt `impl` / `fn` body.
-    while i < n {
-        if let Some(word) = view.ident(i) {
-            match word {
-                "impl" => {
-                    if let Some((open, exempt)) = scan_impl_header(view, i + 1)
-                        && exempt
-                        && let Some(close) = view.closing(open)
-                    {
-                        i = close + 1;
-                        continue;
-                    }
-                }
-                "fn" => {
-                    if let Some(fn_name) = view.ident(i + 1)
-                        && is_exempt_parser_fn_name(fn_name)
-                        && let Some(open) = find_body_open(view, i + 2)
-                        && let Some(close) = view.closing(open)
-                    {
-                        i = close + 1;
-                        continue;
-                    }
-                }
-                "match" => {
-                    check_match(view, sink, i);
-                }
-                _ => {}
-            }
-        }
-        i += 1;
-    }
-}
-
 /// Exempt parser function names (`fn from_*str`, `fn parse`, `fn parse_*`).
 fn is_exempt_parser_fn_name(name: &str) -> bool {
     name == "parse"
@@ -112,7 +72,7 @@ fn is_exempt_parser_fn_name(name: &str) -> bool {
 
 /// Scans an `impl ... {` header starting right after `impl`, returning `(open_brace, exempt)`
 /// where `exempt` is `true` for `impl ... FromStr for ...` and `impl ... Parse for ...`.
-fn scan_impl_header(view: &View<'_>, start: usize) -> Option<(usize, bool)> {
+fn scan_impl_header(view: &View<'_, '_>, start: usize) -> Option<(usize, bool)> {
     let n = view.len();
     let mut k = start;
     // Skip optional `impl<...>` generics.
@@ -149,7 +109,7 @@ fn scan_impl_header(view: &View<'_>, start: usize) -> Option<(usize, bool)> {
 
 /// Skips a balanced `<...>` generic argument/parameter list starting at `open`, returning the
 /// index immediately after the matching `>`.
-fn skip_angle_group(view: &View<'_>, open: usize) -> Option<usize> {
+fn skip_angle_group(view: &View<'_, '_>, open: usize) -> Option<usize> {
     let n = view.len();
     let mut depth = 0usize;
     let mut k = open;
@@ -171,7 +131,7 @@ fn skip_angle_group(view: &View<'_>, open: usize) -> Option<usize> {
 }
 
 /// Finds the opening `{` of a `fn` body, returning `None` if `;` ends a signature.
-fn find_body_open(view: &View<'_>, start: usize) -> Option<usize> {
+fn find_body_open(view: &View<'_, '_>, start: usize) -> Option<usize> {
     let n = view.len();
     let mut k = start;
     // Bounded: each turn moves `k` forward.
@@ -191,7 +151,7 @@ fn find_body_open(view: &View<'_>, start: usize) -> Option<usize> {
 }
 
 /// Inspects `match <expr> { ... }` with `match` at `at`.
-fn check_match(view: &View<'_>, sink: &mut Sink<'_, '_>, at: usize) {
+fn check_match(view: &View<'_, '_>, sink: &mut Sink<'_, '_>, at: usize) {
     let n = view.len();
     let mut open = at + 1;
     // Bounded: each turn moves `open` forward (brackets jump to their close).
@@ -275,7 +235,7 @@ fn check_match(view: &View<'_>, sink: &mut Sink<'_, '_>, at: usize) {
 }
 
 /// Finds the first top-level `=>` in `from..to`, skipping balanced brackets.
-fn find_top_level_arrow(view: &View<'_>, from: usize, to: usize) -> Option<usize> {
+fn find_top_level_arrow(view: &View<'_, '_>, from: usize, to: usize) -> Option<usize> {
     let mut k = from;
     // Bounded: each turn moves `k` forward (brackets jump to their close).
     while k < to {
@@ -299,7 +259,7 @@ enum ArmPat {
 
 /// Classifies the pattern tokens in `from..arrow` (stopping at any top-level `if` guard).
 /// Matches single or `|`-alternated string / byte-string literals (e.g. `"a" | "b"`).
-fn classify_arm_pattern(view: &View<'_>, from: usize, arrow: usize) -> ArmPat {
+fn classify_arm_pattern(view: &View<'_, '_>, from: usize, arrow: usize) -> ArmPat {
     let mut k = from;
     // Skip any outer attributes `#[...]` on the match arm.
     while k < arrow && view.punct(k, b'#') && view.punct(k + 1, b'[') {

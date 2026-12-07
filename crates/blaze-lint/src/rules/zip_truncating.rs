@@ -30,7 +30,6 @@ pub(crate) const RULE: Module = Module {
                   (single upfront length check, zero silent truncation; \
                   `#[allow(blaze::zip_truncating)]` to silence)",
     }],
-    check,
 };
 
 const ZIP_TRUNCATING: u8 = 0;
@@ -72,7 +71,7 @@ const OPTION_PRODUCERS: [&str; 8] = ["get", "get_mut", "ok", "first", "last", "n
 /// Fused single-pass entry point called from `Pass::on_word` on `W_ZIP` when
 /// `tok.after_dot() && !tok.in_attr()`.
 #[inline]
-pub(crate) fn check_at(view: &View<'_>, sink: &mut Sink<'_, '_>, i: usize) {
+pub(crate) fn check_at(view: &View<'_, '_>, sink: &mut Sink<'_, '_>, i: usize) {
     if i == 0 || !view.punct(i + 1, b'(') {
         return;
     }
@@ -114,25 +113,9 @@ pub(crate) fn check_at(view: &View<'_>, sink: &mut Sink<'_, '_>, i: usize) {
     sink.report(view.span(dot, close_paren), ZIP_TRUNCATING);
 }
 
-pub(crate) fn check(view: &View<'_>, sink: &mut Sink<'_, '_>) {
-    let len = view.len();
-    let mut i = 0;
-    // Bounded: one turn per token.
-    while i < len {
-        if let Some(tok) = view.tok(i)
-            && tok.after_dot()
-            && !tok.in_attr()
-            && tok.word() == W_ZIP
-        {
-            check_at(view, sink, i);
-        }
-        i += 1;
-    }
-}
-
 /// True when the expression ending at `dot - 1` is an iterator producer (`.iter()`, `.iter_mut()`,
 /// `.into_iter()`, `.bytes()`, `.chars()`, ...) or a slice expression (`xs[..]` / `&xs[..]`).
-fn receiver_is_iter(view: &View<'_>, dot: usize) -> bool {
+fn receiver_is_iter(view: &View<'_, '_>, dot: usize) -> bool {
     if dot == 0 {
         return false;
     }
@@ -150,7 +133,7 @@ fn receiver_is_iter(view: &View<'_>, dot: usize) -> bool {
 
 /// True when the expression ending at `dot - 1` is an `Option`-returning call or `repeat(...)`
 /// / open-ended range `(0..)`.
-fn receiver_looks_like_option_or_infinite(view: &View<'_>, dot: usize) -> bool {
+fn receiver_looks_like_option_or_infinite(view: &View<'_, '_>, dot: usize) -> bool {
     if dot == 0 {
         return true;
     }
@@ -176,7 +159,7 @@ fn receiver_looks_like_option_or_infinite(view: &View<'_>, dot: usize) -> bool {
 }
 
 /// True when the receiver chain ends in `.take(...)` or slices with `.min(`.
-fn receiver_truncates(view: &View<'_>, dot: usize) -> bool {
+fn receiver_truncates(view: &View<'_, '_>, dot: usize) -> bool {
     if dot == 0 {
         return false;
     }
@@ -194,7 +177,7 @@ fn receiver_truncates(view: &View<'_>, dot: usize) -> bool {
 
 /// True when the `.zip(arg)` argument ends with `.iter()`, `.iter_mut()`, `.into_iter()`,
 /// `.bytes()`, or `.chars()`.
-fn arg_is_iter(view: &View<'_>, start: usize, close_paren: usize) -> bool {
+fn arg_is_iter(view: &View<'_, '_>, start: usize, close_paren: usize) -> bool {
     if close_paren <= start {
         return false;
     }
@@ -217,7 +200,7 @@ fn arg_is_iter(view: &View<'_>, start: usize, close_paren: usize) -> bool {
 
 /// True when the `.zip(arg)` argument is an open-ended range (`0..`, `1..`), `repeat(..)` /
 /// `repeat_with(..)`, `.take(..)`, or contains `.min(`.
-fn arg_is_infinite_or_truncating(view: &View<'_>, start: usize, close_paren: usize) -> bool {
+fn arg_is_infinite_or_truncating(view: &View<'_, '_>, start: usize, close_paren: usize) -> bool {
     if close_paren <= start {
         return true;
     }
@@ -254,7 +237,7 @@ fn arg_is_infinite_or_truncating(view: &View<'_>, start: usize, close_paren: usi
 
 /// True when the enclosing expression or the statement immediately preceding `.zip(` explicitly
 /// computes a minimum length via `.min(` or `min(a.len(), b.len())`.
-fn statement_has_min_truncation(view: &View<'_>, zip_at: usize) -> bool {
+fn statement_has_min_truncation(view: &View<'_, '_>, zip_at: usize) -> bool {
     // Walk back at most 48 tokens (stopping at `{` or second `;`) looking for `.min(` / `min(`.
     let floor = zip_at.saturating_sub(48);
     let mut semis = 0u8;

@@ -21,12 +21,13 @@
 //! - test code (`TestBits::ANY`) and `#[allow(blaze::manual_option_result_combinator)]` /
 //!   `#[expect(blaze::manual_option_result_combinator)]` / `#![allow(blaze::manual_option_result_combinator)]`.
 
-use crate::engine::K;
+use crate::engine::{K, Tok};
 use crate::rules::func_scan::{
     find_stmt_semi, range_has_assignment, range_has_diverge_macro, range_has_early_exit,
 };
 use crate::rules::scope_track::is_locally_allowed;
 use crate::rules::{Kind, Module, Sink, View, find_loop_body_open};
+use crate::sequences::{W_CONST, W_FN, W_IMPL, W_MATCH, W_MOD, W_STATIC, W_TRAIT};
 use crate::{Rule, Template, TestBits};
 
 pub(crate) const RULE: Module = Module {
@@ -58,7 +59,6 @@ pub(crate) const RULE: Module = Module {
                       for concise declarative flow (`#[allow(blaze::manual_option_result_combinator)]` to silence)",
         },
     ],
-    check,
 };
 
 const MANUAL_OPTION_MAP: u8 = 0;
@@ -80,111 +80,118 @@ impl Arm {
     const EMPTY: Arm = Arm { pat_from: 0, pat_to: 0, body_from: 0, body_to: 0 };
 }
 
-pub(crate) fn check(view: &View<'_>, sink: &mut Sink<'_, '_>) {
-    let len = view.len();
-    // Track whether the current lexical scope is a `const` / `static` context, preserving
-    // `whole == split` when a non-const `fn` is nested inside a `const` item or vice versa.
-    let mut const_stack = [false; MAX_BLOCK_DEPTH];
-    let mut block_depth = 0usize;
-    let mut in_const = false;
-    let mut in_const_item_init = false;
-    let mut const_item_depth = 0usize;
-    let mut pending_fn = false;
-    let mut pending_fn_const = false;
-    let mut pending_item = false;
-    let mut item_group = 0u32;
+/// Const context for the match rule. A nested function can reset the enclosing const context.
+pub(super) struct ConstContext {
+    const_stack: [bool; MAX_BLOCK_DEPTH],
+    block_depth: usize,
+    in_const: bool,
+    in_const_item_init: bool,
+    const_item_depth: usize,
+    pending_fn: bool,
+    pending_fn_const: bool,
+    pending_item: bool,
+    item_group: u32,
+}
 
-    let mut i = 0usize;
-    // Bounded: advances `i` by 1 each iteration up to `len`.
-    while i < len {
-        let Some(tok) = view.tok(i) else { break };
-        if tok.in_attr() {
-            i += 1;
-            continue;
+impl ConstContext {
+    pub(super) const fn new() -> Self {
+        Self {
+            const_stack: [false; MAX_BLOCK_DEPTH],
+            block_depth: 0,
+            in_const: false,
+            in_const_item_init: false,
+            const_item_depth: 0,
+            pending_fn: false,
+            pending_fn_const: false,
+            pending_item: false,
+            item_group: 0,
         }
+    }
+
+    pub(super) fn token(&mut self, view: &View<'_, '_>, sink: &mut Sink<'_, '_>, i: usize, tok: Tok, bare_word: bool) {
         match tok.k {
             K::P(b'(' | b'[') => {
-                if pending_item || pending_fn {
-                    item_group = item_group.saturating_add(1);
+                if self.pending_item || self.pending_fn {
+                    self.item_group = self.item_group.saturating_add(1);
                 }
             }
             K::P(b')' | b']') => {
-                if pending_item || pending_fn {
-                    item_group = item_group.saturating_sub(1);
+                if self.pending_item || self.pending_fn {
+                    self.item_group = self.item_group.saturating_sub(1);
                 }
             }
             K::P(b';') => {
-                if item_group == 0 {
-                    pending_fn = false;
-                    pending_fn_const = false;
-                    pending_item = false;
+                if self.item_group == 0 {
+                    self.pending_fn = false;
+                    self.pending_fn_const = false;
+                    self.pending_item = false;
                 }
-                if in_const_item_init && block_depth == const_item_depth {
-                    in_const_item_init = false;
-                    in_const = if block_depth > 0 && block_depth <= MAX_BLOCK_DEPTH {
-                        const_stack[block_depth - 1]
+                if self.in_const_item_init && self.block_depth == self.const_item_depth {
+                    self.in_const_item_init = false;
+                    self.in_const = if self.block_depth > 0 && self.block_depth <= MAX_BLOCK_DEPTH {
+                        self.const_stack[self.block_depth - 1]
                     } else {
                         false
                     };
                 }
             }
             K::P(b'{') => {
-                let next_const = if pending_fn && item_group == 0 {
-                    pending_fn = false;
-                    let c = pending_fn_const;
-                    pending_fn_const = false;
+                let next_const = if self.pending_fn && self.item_group == 0 {
+                    self.pending_fn = false;
+                    let c = self.pending_fn_const;
+                    self.pending_fn_const = false;
                     c
-                } else if pending_item && item_group == 0 {
-                    pending_item = false;
+                } else if self.pending_item && self.item_group == 0 {
+                    self.pending_item = false;
                     false
                 } else if i > 0 && view.is_ident(i - 1, "const") {
                     true
                 } else {
-                    in_const
+                    self.in_const
                 };
-                if block_depth < MAX_BLOCK_DEPTH {
-                    const_stack[block_depth] = in_const;
+                if self.block_depth < MAX_BLOCK_DEPTH {
+                    self.const_stack[self.block_depth] = self.in_const;
                 }
-                block_depth += 1;
-                in_const = next_const;
+                self.block_depth += 1;
+                self.in_const = next_const;
             }
             K::P(b'}') => {
-                block_depth = block_depth.saturating_sub(1);
-                in_const = if block_depth < MAX_BLOCK_DEPTH { const_stack[block_depth] } else { false };
+                self.block_depth = self.block_depth.saturating_sub(1);
+                self.in_const = if self.block_depth < MAX_BLOCK_DEPTH { self.const_stack[self.block_depth] } else { false };
             }
-            K::Ident if !tok.after_dot() && !tok.after_colons() => match view.str_at(i) {
-                "const" => {
+            K::Ident if bare_word => match tok.word() {
+                W_CONST => {
                     if is_const_fn_prefix(view, i) {
-                        pending_fn_const = true;
+                        self.pending_fn_const = true;
                     } else if !view.punct(i + 1, b'{') && view.ident(i + 1).is_some() {
                         // `const NAME: Ty = ...;` (not `const { ... }`, not `for const`).
                         let is_for_const = i > 0 && view.is_ident(i - 1, "for");
                         if !is_for_const {
-                            in_const_item_init = true;
-                            const_item_depth = block_depth;
-                            in_const = true;
+                            self.in_const_item_init = true;
+                            self.const_item_depth = self.block_depth;
+                            self.in_const = true;
                         }
                     }
                 }
-                "static" => {
+                W_STATIC => {
                     // `static [mut] NAME: Ty = ...;` (exclude `'static`, which has `K::Life`).
                     if view.ident(i + 1).is_some() {
-                        in_const_item_init = true;
-                        const_item_depth = block_depth;
-                        in_const = true;
+                        self.in_const_item_init = true;
+                        self.const_item_depth = self.block_depth;
+                        self.in_const = true;
                     }
                 }
-                "fn" if view.ident(i + 1).is_some() => {
-                    pending_fn = true;
-                    item_group = 0;
+                W_FN if view.ident(i + 1).is_some() => {
+                    self.pending_fn = true;
+                    self.item_group = 0;
                 }
-                "impl" | "trait" | "mod" => {
-                    pending_item = true;
-                    pending_fn = false;
-                    pending_fn_const = false;
-                    item_group = 0;
+                W_IMPL | W_TRAIT | W_MOD => {
+                    self.pending_item = true;
+                    self.pending_fn = false;
+                    self.pending_fn_const = false;
+                    self.item_group = 0;
                 }
-                "match" if !in_const => {
+                W_MATCH if !self.in_const => {
                     if let Some(open) = find_loop_body_open(view, i + 1)
                         && open > i + 1
                         && let Some(close) = view.closing(open)
@@ -198,12 +205,11 @@ pub(crate) fn check(view: &View<'_>, sink: &mut Sink<'_, '_>) {
             },
             _ => {}
         }
-        i += 1;
     }
 }
 
 /// True when `const` at `i` introduces a `const [unsafe] [extern ["ABI"]] fn <name>`.
-fn is_const_fn_prefix(view: &View<'_>, i: usize) -> bool {
+fn is_const_fn_prefix(view: &View<'_, '_>, i: usize) -> bool {
     let mut k = i + 1;
     if view.is_ident(k, "unsafe") {
         k += 1;
@@ -219,7 +225,7 @@ fn is_const_fn_prefix(view: &View<'_>, i: usize) -> bool {
 
 /// Parses `from..to` as an exact 2-arm `match` body and classifies trivial `Option` / `Result`
 /// combinator rewrites.
-fn classify_trivial_match(view: &View<'_>, from: usize, to: usize) -> Option<u8> {
+fn classify_trivial_match(view: &View<'_, '_>, from: usize, to: usize) -> Option<u8> {
     let [arm0, arm1] = parse_exact_two_arms(view, from, to)?;
 
     // Try Option pair (either order).
@@ -231,7 +237,7 @@ fn classify_trivial_match(view: &View<'_>, from: usize, to: usize) -> Option<u8>
 }
 
 /// Splits `from..to` into exactly two guard-free, attribute-free match arms.
-fn parse_exact_two_arms(view: &View<'_>, from: usize, to: usize) -> Option<[Arm; 2]> {
+fn parse_exact_two_arms(view: &View<'_, '_>, from: usize, to: usize) -> Option<[Arm; 2]> {
     let mut arms = [Arm::EMPTY; 2];
     let mut count = 0usize;
     let mut cur = from;
@@ -319,7 +325,7 @@ fn parse_exact_two_arms(view: &View<'_>, from: usize, to: usize) -> Option<[Arm;
     if count == 2 { Some(arms) } else { None }
 }
 
-fn scan_arm_expr_end(view: &View<'_>, start: usize, to: usize) -> Option<usize> {
+fn scan_arm_expr_end(view: &View<'_, '_>, start: usize, to: usize) -> Option<usize> {
     let mut k = start;
     // Bounded: advances `k` strictly forward up to `to`.
     while k < to {
@@ -342,7 +348,7 @@ fn scan_arm_expr_end(view: &View<'_>, start: usize, to: usize) -> Option<usize> 
 }
 
 /// Unwraps a single-expression `{ <expr> }` block (rejecting multi-statement blocks with `;`).
-fn unwrap_single_expr_body(view: &View<'_>, from: usize, to: usize) -> Option<(usize, usize)> {
+fn unwrap_single_expr_body(view: &View<'_, '_>, from: usize, to: usize) -> Option<(usize, usize)> {
     if from >= to {
         return None;
     }
@@ -361,7 +367,7 @@ fn unwrap_single_expr_body(view: &View<'_>, from: usize, to: usize) -> Option<(u
     }
 }
 
-fn check_option_pair(view: &View<'_>, some_arm: Arm, none_arm: Arm) -> Option<u8> {
+fn check_option_pair(view: &View<'_, '_>, some_arm: Arm, none_arm: Arm) -> Option<u8> {
     if !is_none_path(view, none_arm.pat_from, none_arm.pat_to) {
         return None;
     }
@@ -383,7 +389,7 @@ fn check_option_pair(view: &View<'_>, some_arm: Arm, none_arm: Arm) -> Option<u8
     }
 }
 
-fn check_result_pair(view: &View<'_>, ok_arm: Arm, err_arm: Arm) -> Option<u8> {
+fn check_result_pair(view: &View<'_, '_>, ok_arm: Arm, err_arm: Arm) -> Option<u8> {
     let err_name = parse_variant_single_binding(view, err_arm.pat_from, err_arm.pat_to, "Result", "Err", false)?;
     let (e_from, e_to) = unwrap_single_expr_body(view, err_arm.body_from, err_arm.body_to)?;
     if !is_variant_forwarding_ident(view, e_from, e_to, "Result", "Err", err_name) {
@@ -403,7 +409,7 @@ fn check_result_pair(view: &View<'_>, ok_arm: Arm, err_arm: Arm) -> Option<u8> {
     }
 }
 
-fn is_pure_single_expr(view: &View<'_>, from: usize, to: usize) -> bool {
+fn is_pure_single_expr(view: &View<'_, '_>, from: usize, to: usize) -> bool {
     if from >= to {
         return false;
     }
@@ -417,7 +423,7 @@ fn is_pure_single_expr(view: &View<'_>, from: usize, to: usize) -> bool {
 
 /// Skips optional `[core::(option|result)::][<EnumName>::]` prefix and returns the index of the
 /// variant identifier.
-fn skip_enum_prefix(view: &View<'_>, from: usize, to: usize, enum_name: &str) -> usize {
+fn skip_enum_prefix(view: &View<'_, '_>, from: usize, to: usize, enum_name: &str) -> usize {
     let mut cur = from;
     if cur + 6 < to
         && view.is_ident(cur, "core")
@@ -433,14 +439,14 @@ fn skip_enum_prefix(view: &View<'_>, from: usize, to: usize, enum_name: &str) ->
     cur
 }
 
-fn is_none_path(view: &View<'_>, from: usize, to: usize) -> bool {
+fn is_none_path(view: &View<'_, '_>, from: usize, to: usize) -> bool {
     let cur = skip_enum_prefix(view, from, to, "Option");
     cur + 1 == to && view.is_ident(cur, "None")
 }
 
 /// Matches `[prefix]<Variant>([ref] [mut] <ident>)` and returns `<ident>`.
 fn parse_variant_single_binding<'u>(
-    view: &View<'u>,
+    view: &View<'u, '_>,
     from: usize,
     to: usize,
     enum_name: &str,
@@ -473,7 +479,7 @@ fn parse_variant_single_binding<'u>(
 }
 
 /// Matches `[prefix]<Variant>(<non_empty_expr>)` covering the entire `from..to`.
-fn is_variant_call(view: &View<'_>, from: usize, to: usize, enum_name: &str, variant: &str) -> bool {
+fn is_variant_call(view: &View<'_, '_>, from: usize, to: usize, enum_name: &str, variant: &str) -> bool {
     let cur = skip_enum_prefix(view, from, to, enum_name);
     if cur + 2 >= to || !view.is_ident(cur, variant) || !view.punct(cur + 1, b'(') {
         return false;
@@ -486,7 +492,7 @@ fn is_variant_call(view: &View<'_>, from: usize, to: usize, enum_name: &str, var
 
 /// Matches `[prefix]<Variant>(<ident>)` where `<ident>` equals `expected_name`.
 fn is_variant_forwarding_ident(
-    view: &View<'_>,
+    view: &View<'_, '_>,
     from: usize,
     to: usize,
     enum_name: &str,

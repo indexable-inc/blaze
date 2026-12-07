@@ -1,10 +1,13 @@
 //! The lint tables: rustc's (`rustc.rs`, generated from its source at the pinned commit by
-//! scripts/src/bin/lint_table.rs), and blaze's own lints, written here.
+//! scripts/src/bin/lint_table.rs), blaze's own lints, and Clippy's canonical registry.
 //!
 //! These are `const`s so that the registry numbers and indexes them as blaze is built; the
 //! lints with their ids are `index::ALL`'s, which is where every `&'static Lint` points.
 
-pub(super) use super::rustc::{BUILTIN, INTERNAL, UNREGISTERED};
+pub(super) use super::{
+    clippy::CLIPPY,
+    rustc::{BUILTIN, INTERNAL, UNREGISTERED},
+};
 use super::{
     Level::{Allow, Deny, Warn},
     Lint, ready,

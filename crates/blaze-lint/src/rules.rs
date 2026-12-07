@@ -2,13 +2,12 @@
 //! uses, so that rules added at the same time by different people touch different files.
 //!
 //! A module rule is one [`Module`] value: its [`Rule`] and [`Template`] (each one line in
-//! lib.rs's enums), its names, version, the test code it skips, its kinds of finding with their
-//! messages, and `check`, a function of one unit's [`View`] (the tokens of the one lex, the
-//! unit's [`Scope`]) that reports through a [`Sink`]. [`MODULES`] lists them; everything else
+//! lib.rs's enums), its names, version, the test code it skips, and its kinds of finding with
+//! their messages. [`MODULES`] lists them; everything else
 //! (`Rule::ALL`, `Rule::name`, `Rule::lint`, `Rule::version`, `Rule::exempt`,
 //! `Template::rule`, `Template::kind`, the message, the test filter, the cost count) reads the
-//! row. A module rule runs after the walk and the other post-passes of [`crate::engine`], over
-//! the same tokens: it adds a scan of a unit's tokens when it runs and nothing when it does not.
+//! row. The engine dispatches token events to the rule during its walk. Rules read the unit's
+//! [`View`] and report through a [`Sink`].
 //!
 //! # Adding one (the whole registration)
 //!
@@ -29,7 +28,8 @@
 use blaze_own::{Alloc, cap::Vec};
 
 use crate::engine::{Cand, K, Plan, Tok};
-use crate::{Arg, Rule, Scope, Span, Template, TestBits};
+use crate::sequences::{SAW_DIGEST, SAW_DURATION, SAW_QUERY, W_ENUM, W_FN, W_MATCH, W_STRUCT};
+use crate::{Arg, Rule, RuleSet, Scope, Span, Template, TestBits};
 
 pub(crate) mod alloc_in_loop;
 pub(crate) mod aos_hot_traversal;
@@ -158,8 +158,6 @@ pub(crate) struct Module {
     pub(crate) exempt: TestBits,
     /// Its kinds, by the index [`Sink::report`] is given.
     pub(crate) kinds: &'static [Kind],
-    /// One unit's findings.
-    pub(crate) check: fn(&View<'_>, &mut Sink<'_, '_>),
 }
 
 /// The module rule of `rule`, if it is one.
@@ -262,15 +260,16 @@ impl FileMarks {
 /// What a module rule reads of one unit: the tokens of the one lex (whitespace and comments
 /// left out; a child item is one [`K::Hole`] token), the precomputed O(1) delimiter match table,
 /// whether any `allow`/`expect` attribute occurred in the unit, and the unit's scope.
-pub(crate) struct View<'u> {
+/// Rules can retain names from the source without retaining a borrow of the token buffers.
+pub(crate) struct View<'u, 't> {
     pub(crate) text: &'u str,
-    pub(crate) toks: &'u [Tok],
-    pub(crate) match_pos: &'u [u32],
+    pub(crate) toks: &'t [Tok],
+    pub(crate) match_pos: &'t [u32],
     pub(crate) saw_allow_attr: bool,
     pub(crate) scope: Scope,
 }
 
-impl<'u> View<'u> {
+impl<'u, 't> View<'u, 't> {
     #[inline]
     pub(crate) fn len(&self) -> usize {
         self.toks.len()
@@ -418,114 +417,193 @@ impl Sink<'_, '_> {
     }
 }
 
-/// Runs only the rare residual module rules not fused into `Pass::walk` (`query-option` when
-/// `scope.query`, `raw-key-bytes` when `SAW_DIGEST`, `freestanding-bound` waits when
-/// `SAW_DURATION`) and records one cost entry per enabled module rule via O(popcnt) bitset scan.
-pub(crate) fn run_residual(
-    rules: &crate::RuleSet,
-    saw: u64,
-    view: &View<'_>,
-    cands: &mut Vec<Cand>,
-    cost: &mut crate::Cost,
-) using alloc: Alloc<'_> {
-    let mut enabled_mods = rules.enabled_bits() & MODULE_RULES_MASK;
-    // Bounded: one turn per enabled module rule (0 turns when none enabled).
-    while enabled_mods != 0 {
-        let bit = enabled_mods.trailing_zeros() as usize;
+/// Charge each enabled module rule once per unit, independently of token events.
+pub(crate) fn record_cost(rules: &RuleSet, cost: &mut crate::Cost) {
+    let mut enabled = rules.enabled_bits() & MODULE_RULES_MASK;
+    while enabled != 0 {
+        let bit = enabled.trailing_zeros() as usize;
         cost.0[bit - 1] = cost.0[bit - 1].saturating_add(1);
-        enabled_mods &= enabled_mods - 1;
+        enabled &= enabled - 1;
     }
-    if view.scope.query && rules.runs(Rule::QueryOption) {
-        let mut sink = Sink { cands, alloc, template: Template::QueryOption };
-        query_option::check_scoped_fn(view, &mut sink);
+}
+
+const STREAM_TEMPLATES: [Template; 21] = [
+    Template::QueryOption,
+    Template::RawKeyBytes,
+    Template::FreestandingBound,
+    Template::SequentialFloatAccum,
+    Template::AssertInsteadOfRefinement,
+    Template::RawThreadMath,
+    Template::BranchDivergentInnerLoop,
+    Template::DynDispatchInHotLoop,
+    Template::AosHotTraversal,
+    Template::VerifiedByConstruction,
+    Template::ManualWireCodec,
+    Template::ManualStateMachine,
+    Template::ManualCapThreading,
+    Template::NonLinearTransfer,
+    Template::ManualAnyAllFind,
+    Template::ManualMapFilterPush,
+    Template::ManualFoldReduce,
+    Template::TempVecBetweenLoops,
+    Template::ImpureCombinatorCapture,
+    Template::ManualOptionResultCombinator,
+    Template::PreferExpectOverAllow,
+];
+
+const STREAM_MASK: u128 = {
+    let mut mask = 0;
+    let mut i = 0;
+    while i < STREAM_TEMPLATES.len() {
+        mask |= STREAM_TEMPLATES[i].rule().bit();
+        i += 1;
     }
-    if (saw & crate::sequences::SAW_DIGEST) != 0 && rules.runs(Rule::RawKeyBytes) {
-        let mut sink = Sink { cands, alloc, template: Template::RawKeyBytes };
-        raw_key_bytes::check(view, &mut sink);
+    mask
+};
+
+/// Retains the rules' emission order while their token events interleave.
+pub(crate) struct StreamFindings {
+    by_rule: Vec<Vec<Cand>>,
+}
+
+impl StreamFindings {
+    fn new(enabled: bool) -> Self using alloc: Alloc<'_> {
+        let count = if enabled { STREAM_TEMPLATES.len() } else { 0 };
+        let mut by_rule = Vec::with_capacity(count);
+        for _ in 0..count {
+            by_rule.push(Vec::new());
+        }
+        Self { by_rule }
     }
-    if (saw & crate::sequences::SAW_DURATION) != 0 && rules.runs(Rule::FreestandingBound) {
-        let mut sink = Sink { cands, alloc, template: Template::FreestandingBound };
-        freestanding_bound::check_waits(view, &mut sink);
+
+    #[inline]
+    pub(crate) fn sink<'a>(&mut self, template: Template, alloc: Alloc<'a>) -> Sink<'_, 'a> {
+        let index = STREAM_TEMPLATES.iter().position(|&ty| ty == template).expect("streaming rule template");
+        // Store buckets in reverse order so finishing can pop each owned buffer.
+        Sink { cands: &mut self.by_rule[STREAM_TEMPLATES.len() - 1 - index], alloc, template }
     }
-    if rules.runs(Rule::SequentialFloatAccum) {
-        let mut sink = Sink { cands, alloc, template: Template::SequentialFloatAccum };
-        sequential_float_accum::check(view, &mut sink);
+
+    fn finish(mut self, cands: &mut Vec<Cand>) using alloc: Alloc<'_> {
+        while let Some(findings) = self.by_rule.pop() {
+            cands.extend_from_slice(&findings);
+            findings.free();
+        }
+        self.by_rule.free();
     }
-    if rules.runs(Rule::AssertInsteadOfRefinement) {
-        let mut sink = Sink { cands, alloc, template: Template::AssertInsteadOfRefinement };
-        assert_instead_of_refinement::check(view, &mut sink);
+}
+
+pub(crate) struct Stream<'u> {
+    saw: u64,
+    findings: StreamFindings,
+    query: query_option::Stream,
+    keys: raw_key_bytes::Stream,
+    waits: freestanding_bound::Stream,
+    float_accum: sequential_float_accum::Stream<'u>,
+    thread_math: raw_thread_math::Stream,
+    branches: branch_divergent_inner_loop::Stream,
+    dynamic: dyn_dispatch_in_hot_loop::Stream<'u>,
+    aos: aos_hot_traversal::Stream<'u>,
+    verification: verified_by_construction::Stream,
+    capabilities: manual_cap_threading::Stream,
+    functional: func_scan::Stream<'u>,
+    state_skip_until: usize,
+    attr_skip_until: usize,
+}
+
+impl<'u> Stream<'u> {
+    pub(crate) const fn enabled(rules: &RuleSet) -> bool {
+        rules.runs_any(STREAM_MASK)
     }
-    if rules.runs(Rule::RawThreadMath) {
-        let mut sink = Sink { cands, alloc, template: Template::RawThreadMath };
-        raw_thread_math::check(view, &mut sink);
+
+    pub(crate) fn new(saw: u64, enabled: bool) -> Self using alloc: Alloc<'_> {
+        Self {
+            saw,
+            findings: StreamFindings::new(enabled),
+            query: query_option::Stream::new(),
+            keys: raw_key_bytes::Stream::new(),
+            waits: freestanding_bound::Stream::new(),
+            float_accum: sequential_float_accum::Stream::new(),
+            thread_math: raw_thread_math::Stream::new(),
+            branches: branch_divergent_inner_loop::Stream::new(),
+            dynamic: dyn_dispatch_in_hot_loop::Stream::new(),
+            aos: aos_hot_traversal::Stream::new(),
+            verification: verified_by_construction::Stream::new(),
+            capabilities: manual_cap_threading::Stream::new(),
+            functional: func_scan::Stream::new(),
+            state_skip_until: 0,
+            attr_skip_until: 0,
+        }
     }
-    if rules.runs(Rule::BranchDivergentInnerLoop) {
-        let mut sink = Sink { cands, alloc, template: Template::BranchDivergentInnerLoop };
-        branch_divergent_inner_loop::check(view, &mut sink);
+
+    pub(crate) fn token(&mut self, rules: &RuleSet, view: &View<'u, '_>, cands: &mut Vec<Cand>, i: usize)
+    using alloc: Alloc<'_> {
+        let Some(tok) = view.tok(i) else { return };
+        let word = tok.word();
+        if (view.scope.query || self.saw & SAW_QUERY != 0) && rules.runs(Rule::QueryOption) {
+            self.query.token(view, &mut self.findings.sink(Template::QueryOption, alloc), cands, i);
+        }
+        if self.saw & SAW_DIGEST != 0 && rules.runs(Rule::RawKeyBytes) {
+            self.keys.token(view, &mut self.findings.sink(Template::RawKeyBytes, alloc), i);
+        }
+        if self.saw & SAW_DURATION != 0 && rules.runs(Rule::FreestandingBound) {
+            self.waits.token(view, &mut self.findings.sink(Template::FreestandingBound, alloc), i);
+        }
+        if rules.runs(Rule::SequentialFloatAccum) {
+            self.float_accum.token(view, &mut self.findings.sink(Template::SequentialFloatAccum, alloc), i);
+        }
+        if tok.k == K::Ident && word == W_FN && rules.runs(Rule::AssertInsteadOfRefinement) {
+            assert_instead_of_refinement::check_at(view, &mut self.findings.sink(Template::AssertInsteadOfRefinement, alloc), i);
+        }
+        if rules.runs(Rule::RawThreadMath) {
+            self.thread_math.token(view, &mut self.findings.sink(Template::RawThreadMath, alloc), i);
+        }
+        if rules.runs(Rule::BranchDivergentInnerLoop) {
+            self.branches.token(view, &mut self.findings.sink(Template::BranchDivergentInnerLoop, alloc), i);
+        }
+        if rules.runs(Rule::DynDispatchInHotLoop) {
+            self.dynamic.token(view, &mut self.findings.sink(Template::DynDispatchInHotLoop, alloc), i);
+        }
+        if rules.runs(Rule::AosHotTraversal) {
+            self.aos.token(view, &mut self.findings.sink(Template::AosHotTraversal, alloc), i);
+        }
+        if rules.runs(Rule::VerifiedByConstruction) {
+            self.verification.token(view, &mut self.findings.sink(Template::VerifiedByConstruction, alloc), i);
+        }
+        if tok.k == K::Ident {
+            if rules.runs(Rule::ManualWireCodec) && view.colons(i + 1) {
+                manual_wire_codec::check_at(view, &mut self.findings.sink(Template::ManualWireCodec, alloc), i);
+            }
+            if matches!(word, W_ENUM | W_MATCH) && rules.runs(Rule::ManualStateMachine) {
+                manual_state_machine::check_at(view, &mut self.findings.sink(Template::ManualStateMachine, alloc), i, &mut self.state_skip_until);
+            }
+            if word == W_STRUCT && rules.runs(Rule::NonLinearTransfer) {
+                non_linear_transfer::check_at(view, &mut self.findings.sink(Template::NonLinearTransfer, alloc), i);
+            }
+        }
+        if view.scope.sans_io && rules.runs(Rule::ManualCapThreading) {
+            self.capabilities.token(view, &mut self.findings.sink(Template::ManualCapThreading, alloc), i);
+        }
+        self.functional.token(view, i, rules, &mut self.findings, alloc);
+        if tok.k == K::P(b'#') && view.saw_allow_attr && rules.runs(Rule::PreferExpectOverAllow) {
+            prefer_expect_over_allow::check_at(view, &mut self.findings.sink(Template::PreferExpectOverAllow, alloc), i, &mut self.attr_skip_until);
+        }
     }
-    if rules.runs(Rule::DynDispatchInHotLoop) {
-        let mut sink = Sink { cands, alloc, template: Template::DynDispatchInHotLoop };
-        dyn_dispatch_in_hot_loop::check(view, &mut sink);
-    }
-    if rules.runs(Rule::AosHotTraversal) {
-        let mut sink = Sink { cands, alloc, template: Template::AosHotTraversal };
-        aos_hot_traversal::check(view, &mut sink);
-    }
-    if rules.runs(Rule::VerifiedByConstruction) {
-        let mut sink = Sink { cands, alloc, template: Template::VerifiedByConstruction };
-        verified_by_construction::check(view, &mut sink);
-    }
-    if rules.runs(Rule::ManualWireCodec) {
-        let mut sink = Sink { cands, alloc, template: Template::ManualWireCodec };
-        manual_wire_codec::check(view, &mut sink);
-    }
-    if rules.runs(Rule::ManualStateMachine) {
-        let mut sink = Sink { cands, alloc, template: Template::ManualStateMachine };
-        manual_state_machine::check(view, &mut sink);
-    }
-    if rules.runs(Rule::ManualCapThreading) {
-        let mut sink = Sink { cands, alloc, template: Template::ManualCapThreading };
-        manual_cap_threading::check(view, &mut sink);
-    }
-    if rules.runs(Rule::NonLinearTransfer) {
-        let mut sink = Sink { cands, alloc, template: Template::NonLinearTransfer };
-        non_linear_transfer::check(view, &mut sink);
-    }
-    let has_mut_and_loop = (saw & (crate::sequences::SAW_MUT | crate::sequences::SAW_LOOP))
-        == (crate::sequences::SAW_MUT | crate::sequences::SAW_LOOP);
-    if has_mut_and_loop && rules.runs(Rule::ManualAnyAllFind) {
-        let mut sink = Sink { cands, alloc, template: Template::ManualAnyAllFind };
-        manual_any_all_find::check(view, &mut sink);
-    }
-    if has_mut_and_loop && rules.runs(Rule::ManualMapFilterPush) {
-        let mut sink = Sink { cands, alloc, template: Template::ManualMapFilterPush };
-        manual_map_filter_push::check(view, &mut sink);
-    }
-    if has_mut_and_loop && rules.runs(Rule::ManualFoldReduce) {
-        let mut sink = Sink { cands, alloc, template: Template::ManualFoldReduce };
-        manual_fold_reduce::check(view, &mut sink);
-    }
-    if has_mut_and_loop && rules.runs(Rule::TempVecBetweenLoops) {
-        let mut sink = Sink { cands, alloc, template: Template::TempVecBetweenLoops };
-        temp_vec_between_loops::check(view, &mut sink);
-    }
-    if (saw & crate::sequences::SAW_MUT) != 0 && rules.runs(Rule::ImpureCombinatorCapture) {
-        let mut sink = Sink { cands, alloc, template: Template::ImpureCombinatorCapture };
-        impure_combinator_capture::check(view, &mut sink);
-    }
-    if (saw & crate::sequences::SAW_MATCH) != 0 && rules.runs(Rule::ManualOptionResultCombinator) {
-        let mut sink = Sink { cands, alloc, template: Template::ManualOptionResultCombinator };
-        manual_option_result_combinator::check(view, &mut sink);
-    }
-    if view.saw_allow_attr && rules.runs(Rule::PreferExpectOverAllow) {
-        let mut sink = Sink { cands, alloc, template: Template::PreferExpectOverAllow };
-        prefer_expect_over_allow::check(view, &mut sink);
+
+    pub(crate) fn finish(self, cands: &mut Vec<Cand>) using alloc: Alloc<'_> {
+        self.float_accum.finish(alloc);
+        self.thread_math.finish(alloc);
+        self.branches.finish(alloc);
+        self.dynamic.finish(alloc);
+        self.aos.finish(alloc);
+        self.verification.finish(alloc);
+        self.capabilities.finish(alloc);
+        self.findings.finish(cands);
     }
 }
 
 /// True when the `fn` at `fn_idx` carries an outer attribute matching `#[gpu::<name>]`
 /// (or `#[blaze::gpu::<name>]`, with optional `(...)` arguments) for any `name` in `attr_names`.
-pub(crate) fn fn_has_gpu_attr(view: &View<'_>, fn_idx: usize, attr_names: &[&str]) -> bool {
+pub(crate) fn fn_has_gpu_attr(view: &View<'_, '_>, fn_idx: usize, attr_names: &[&str]) -> bool {
     let mut p = fn_idx;
     // 1. Walk backward past function qualifiers (`pub`, `pub(...)`, `const`, `async`, `unsafe`,
     //    `default`, `extern`, `extern "ABI"`).
@@ -573,7 +651,7 @@ pub(crate) fn fn_has_gpu_attr(view: &View<'_>, fn_idx: usize, attr_names: &[&str
     false
 }
 
-fn attr_is_gpu(view: &View<'_>, open: usize, close: usize, attr_names: &[&str]) -> bool {
+fn attr_is_gpu(view: &View<'_, '_>, open: usize, close: usize, attr_names: &[&str]) -> bool {
     let mut k = open + 1;
     if k + 2 < close && view.is_ident(k, "blaze") && view.colons(k + 1) {
         k += 3;
@@ -593,7 +671,7 @@ fn attr_is_gpu(view: &View<'_>, open: usize, close: usize, attr_names: &[&str]) 
 /// For a `fn <name>` declaration at `fn_idx` with a body, returns
 /// `(params_open, params_close, body_open, body_close)`. Returns `None` for function pointer types
 /// (`fn(u32)`), trait/extern declarations ending in `;`, or malformed tokens.
-pub(crate) fn find_fn_parts(view: &View<'_>, fn_idx: usize) -> Option<(usize, usize, usize, usize)> {
+pub(crate) fn find_fn_parts(view: &View<'_, '_>, fn_idx: usize) -> Option<(usize, usize, usize, usize)> {
     if view.ident(fn_idx + 1).is_none() {
         return None;
     }
@@ -637,7 +715,7 @@ pub(crate) fn find_fn_parts(view: &View<'_>, fn_idx: usize) -> Option<(usize, us
 
 /// Scans forward from `start` to the `{` opening a `for`/`while` loop body, respecting nested
 /// `()` and `[]` groups.
-pub(crate) fn find_loop_body_open(view: &View<'_>, start: usize) -> Option<usize> {
+pub(crate) fn find_loop_body_open(view: &View<'_, '_>, start: usize) -> Option<usize> {
     let len = view.len();
     let mut j = start;
     let mut group = 0u32;
@@ -663,7 +741,7 @@ pub(crate) fn find_loop_body_open(view: &View<'_>, start: usize) -> Option<usize
 /// If token `i` starts a nested item (`fn <name>`, `impl`, `trait`, `mod`), returns the closing
 /// token index (`}` or `;`) of that item so callers scanning an enclosing body skip over it
 /// (`whole == split` parity).
-pub(crate) fn nested_item_end(view: &View<'_>, i: usize) -> Option<usize> {
+pub(crate) fn nested_item_end(view: &View<'_, '_>, i: usize) -> Option<usize> {
     let tok = view.tok(i)?;
     if tok.in_attr() || tok.after_dot() || tok.after_colons() {
         return None;

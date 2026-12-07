@@ -34,47 +34,31 @@ pub(crate) const RULE: Module = Module {
                       this suppression is required so it can be audited and removed when obsolete",
         },
     ],
-    check,
 };
 
 const USE_EXPECT: u8 = 0;
 const EXPECT_WITHOUT_REASON: u8 = 1;
 
-pub(crate) fn check(view: &View<'_>, sink: &mut Sink<'_, '_>) {
-    if !view.saw_allow_attr {
+pub(crate) fn check_at(view: &View<'_, '_>, sink: &mut Sink<'_, '_>, i: usize, skip_until: &mut usize) {
+    if i < *skip_until || !view.saw_allow_attr {
         return;
     }
-    let len = view.len();
-    let mut i = 0usize;
-    // Bounded: advances `i` strictly forward up to `len`.
-    while i < len {
-        if view.punct(i, b'#') {
-            let bracket = if view.punct(i + 1, b'!') && view.punct(i + 2, b'[') {
-                Some(i + 2)
-            } else if view.punct(i + 1, b'[') {
-                Some(i + 1)
-            } else {
-                None
-            };
-            if let Some(open) = bracket
-                && let Some(close) = view.closing(open)
-            {
-                if let Some(kind) = classify_attr(view, open + 1, close)
-                    && !is_self_expected_with_reason(view, i)
-                {
-                    sink.report(view.span(i, close), kind);
-                }
-                i = close + 1;
-                continue;
-            }
+    let open = if view.punct(i + 1, b'!') { i + 2 } else { i + 1 };
+    if view.punct(open, b'[')
+        && let Some(close) = view.closing(open)
+    {
+        *skip_until = close + 1;
+        if let Some(kind) = classify_attr(view, open + 1, close)
+            && !is_self_expected_with_reason(view, i)
+        {
+            sink.report(view.span(i, close), kind);
         }
-        i += 1;
     }
 }
 
 /// Classifies an attribute body (`open + 1 .. close`) as `USE_EXPECT` (`allow(...)`),
 /// `EXPECT_WITHOUT_REASON` (`expect(...)` missing non-empty `reason = "..."`), or `None` (clean).
-fn classify_attr(view: &View<'_>, from: usize, to: usize) -> Option<u8> {
+fn classify_attr(view: &View<'_, '_>, from: usize, to: usize) -> Option<u8> {
     if from >= to {
         return None;
     }
@@ -102,7 +86,7 @@ fn classify_attr(view: &View<'_>, from: usize, to: usize) -> Option<u8> {
 }
 
 /// Inspects the meta items after the first top-level comma inside `cfg_attr(pred, item1, ...)`.
-fn classify_cfg_attr_items(view: &View<'_>, from: usize, to: usize) -> Option<u8> {
+fn classify_cfg_attr_items(view: &View<'_, '_>, from: usize, to: usize) -> Option<u8> {
     // 1. Skip the cfg predicate up to the first depth-0 comma.
     let mut k = from;
     let mut depth = 0u32;
@@ -148,7 +132,7 @@ fn classify_cfg_attr_items(view: &View<'_>, from: usize, to: usize) -> Option<u8
 }
 
 /// True when `from..to` (inside `expect(...)`) contains a top-level `reason = "<non-empty>"`.
-fn has_non_empty_reason(view: &View<'_>, from: usize, to: usize) -> bool {
+fn has_non_empty_reason(view: &View<'_, '_>, from: usize, to: usize) -> bool {
     let mut k = from;
     // Bounded: advances `k` strictly forward up to `to`.
     while k < to {
@@ -178,7 +162,7 @@ fn has_non_empty_reason(view: &View<'_>, from: usize, to: usize) -> bool {
 /// True iff an enclosing/preceding `#[expect(blaze::prefer_expect_over_allow, reason = "...")]`
 /// (or `#![expect(...)]` with a non-empty reason) covers `target_idx`. Plain `#[allow(...)]`
 /// intentionally NEVER suppresses this lint.
-fn is_self_expected_with_reason(view: &View<'_>, target_idx: usize) -> bool {
+fn is_self_expected_with_reason(view: &View<'_, '_>, target_idx: usize) -> bool {
     let limit = target_idx.min(view.len());
     let mut i = 0usize;
     // Bounded: advances `i` strictly forward up to `limit`.
@@ -218,7 +202,7 @@ fn is_self_expected_with_reason(view: &View<'_>, target_idx: usize) -> bool {
     false
 }
 
-fn attr_expects_self_with_reason(view: &View<'_>, from: usize, to: usize) -> bool {
+fn attr_expects_self_with_reason(view: &View<'_, '_>, from: usize, to: usize) -> bool {
     if from + 1 >= to {
         return false;
     }

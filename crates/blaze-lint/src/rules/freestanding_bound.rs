@@ -28,7 +28,7 @@
 
 use crate::engine::K;
 use crate::rules::{Kind, Module, Sink, View};
-use crate::sequences::{W_CONST, W_FRAME, W_ROOT, W_SHARED_BUMP};
+use crate::sequences::{W_CONST, W_FN, W_FRAME, W_ROOT, W_SHARED_BUMP, W_WAIT, word};
 use crate::{Rule, Template, TestBits};
 
 pub(crate) const RULE: Module = Module {
@@ -44,7 +44,6 @@ pub(crate) const RULE: Module = Module {
         Kind { name: "underived-bound", message: "a bound whose doc does not say what it is `derived` from (the measured size, the parent or the other bound it follows)" },
         Kind { name: "literal-wait", message: "a wait bounded by a literal `Duration`: take the `Deadline` its `Cx` carries (`cx.deadline()`), whose bound the caller chose" },
     ],
-    check,
 };
 
 const ROOT_CONSTRUCTOR: u8 = 0;
@@ -56,14 +55,15 @@ const LITERAL_WAIT: u8 = 3;
 const BOUND_NAMES: [&str; 5] = ["FRAME", "RESERVE", "SCRATCH", "ARENA", "BOUND"];
 
 /// The calls a literal `Duration` must not bound.
-const WAITS: [&str; 6] = ["sleep", "wait", "wait_timeout", "timeout", "recv_timeout", "park_timeout"];
+const WAITS: [u16; 6] = [word("sleep"), W_WAIT, word("wait_timeout"), word("timeout"), word("recv_timeout"), word("park_timeout")];
+const DURATION: u16 = word("Duration");
 
 /// `Duration`'s constructors from a count.
 const DURATIONS: [&str; 4] = ["from_secs", "from_millis", "from_micros", "from_nanos"];
 
 /// Fused single-pass entry point for `Frame`/`SharedBump`/`Root` constructors and `const` bounds.
 #[inline]
-pub(crate) fn check_word(view: &View<'_>, sink: &mut Sink<'_, '_>, i: usize, word_id: u16, root_allowed: bool) {
+pub(crate) fn check_word(view: &View<'_, '_>, sink: &mut Sink<'_, '_>, i: usize, word_id: u16, root_allowed: bool) {
     match word_id {
         W_FRAME => constructor(view, sink, i, "Frame", root_allowed),
         W_SHARED_BUMP => constructor(view, sink, i, "SharedBump", root_allowed),
@@ -73,40 +73,60 @@ pub(crate) fn check_word(view: &View<'_>, sink: &mut Sink<'_, '_>, i: usize, wor
     }
 }
 
-/// Rare pass run ONLY when `SAW_DURATION` was observed in the unit: checks literal `Duration` waits.
-pub(crate) fn check_waits(view: &View<'_>, sink: &mut Sink<'_, '_>) {
-    for i in 0..view.len() {
-        let Some(word) = view.ident(i) else { continue };
-        if WAITS.contains(&word) {
-            wait(view, sink, i);
-        }
-    }
+pub(crate) struct Stream {
+    open_waits: usize,
 }
 
-fn check(view: &View<'_>, sink: &mut Sink<'_, '_>) {
-    let root_allowed = view.scope.bin_root || view.marked(crate::rules::BOUND_ROOT);
-    for i in 0..view.len() {
-        let Some(word) = view.ident(i) else { continue };
-        match word {
-            "Frame" | "SharedBump" | "Root" => constructor(view, sink, i, word, root_allowed),
-            "const" => bound_const(view, sink, i),
-            _ if WAITS.contains(&word) => wait(view, sink, i),
+impl Stream {
+    pub(crate) const fn new() -> Self {
+        Self { open_waits: 0 }
+    }
+
+    /// Matched parentheses delimit the wait, so nesting needs only a count. Each enclosing
+    /// wait contributes a finding, including when a wait is itself an argument of another.
+    pub(crate) fn token(&mut self, view: &View<'_, '_>, sink: &mut Sink<'_, '_>, i: usize) {
+        let Some(token) = view.tok(i) else { return };
+        match token.k {
+            K::P(b'(') if wait_opener(view, i) && view.closing(i).is_some() => self.open_waits += 1,
+            K::P(b')') if self.open_waits != 0 && view.opening(i).is_some_and(|open| wait_opener(view, open)) => {
+                self.open_waits -= 1;
+            }
+            K::Ident if self.open_waits != 0 && token.word() == DURATION && literal_duration(view, i) => {
+                let range = view.span(i, i + 6);
+                for _ in 0..self.open_waits {
+                    sink.report(range, LITERAL_WAIT);
+                }
+            }
             _ => {}
         }
     }
 }
 
+fn wait_opener(view: &View<'_, '_>, open: usize) -> bool {
+    let Some(name) = open.checked_sub(1) else { return false };
+    view.tok(name).is_some_and(|token| WAITS.contains(&token.word()))
+        && !name.checked_sub(1).and_then(|at| view.tok(at)).is_some_and(|token| token.word() == W_FN)
+}
+
+fn literal_duration(view: &View<'_, '_>, i: usize) -> bool {
+    view.colons(i + 1)
+        && view.ident(i + 3).is_some_and(|ctor| DURATIONS.contains(&ctor))
+        && view.punct(i + 4, b'(')
+        && view.kind(i + 5) == Some(K::Int)
+        && view.punct(i + 6, b')')
+}
+
 /// `Type :: name (` at `i`: the open paren's index.
-fn call_of(view: &View<'_>, i: usize, name: &str) -> Option<usize> {
+fn call_of(view: &View<'_, '_>, i: usize, name: &str) -> Option<usize> {
     (view.colons(i + 1) && view.is_ident(i + 3, name) && view.punct(i + 4, b'(')).then_some(i + 4)
 }
 
 /// Any token from `open` to its closing bracket is the identifier `word`.
-fn mentions(view: &View<'_>, open: usize, close: usize, word: &str) -> bool {
+fn mentions(view: &View<'_, '_>, open: usize, close: usize, word: &str) -> bool {
     (open..close).any(|j| view.is_ident(j, word))
 }
 
-fn constructor(view: &View<'_>, sink: &mut Sink<'_, '_>, i: usize, ty: &str, root_allowed: bool) {
+fn constructor(view: &View<'_, '_>, sink: &mut Sink<'_, '_>, i: usize, ty: &str, root_allowed: bool) {
     // Not a path's last segment but its type: `blaze_mem::Frame::with_reserve` is read at
     // `Frame`, and `HeadFrame` is another identifier.
     let (open, sized) = match ty {
@@ -143,7 +163,7 @@ fn constructor(view: &View<'_>, sink: &mut Sink<'_, '_>, i: usize, ty: &str, roo
 
 /// The last token of the first argument from `from` when it is a literal expression: integers
 /// joined by `<<`, `*`, `+`, `-` and parentheses, at least one integer.
-fn literal_arg(view: &View<'_>, from: usize, close: usize) -> Option<usize> {
+fn literal_arg(view: &View<'_, '_>, from: usize, close: usize) -> Option<usize> {
     let mut j = from;
     let mut ints = 0usize;
     let mut depth = 0usize;
@@ -162,7 +182,7 @@ fn literal_arg(view: &View<'_>, from: usize, close: usize) -> Option<usize> {
     (ints > 0 && j > from).then_some(j - 1)
 }
 
-fn bound_const(view: &View<'_>, sink: &mut Sink<'_, '_>, i: usize) {
+fn bound_const(view: &View<'_, '_>, sink: &mut Sink<'_, '_>, i: usize) {
     // `const NAME : usize =`, never `const fn` nor `const _`.
     let Some(name) = view.ident(i + 1) else { return };
     if !(view.punct(i + 2, b':') && view.is_ident(i + 3, "usize") && view.punct(i + 4, b'=')) {
@@ -179,7 +199,7 @@ fn bound_const(view: &View<'_>, sink: &mut Sink<'_, '_>, i: usize) {
 
 /// The first token of the item whose `const` is at `at`: back over its visibility
 /// (`pub`, `pub(crate)`, `pub(in path)`) and its attributes (`#[..]`).
-fn item_start(view: &View<'_>, at: usize) -> usize {
+fn item_start(view: &View<'_, '_>, at: usize) -> usize {
     let mut start = at;
     // Bounded: each turn moves `start` back by at least one token.
     loop {
@@ -198,29 +218,10 @@ fn item_start(view: &View<'_>, at: usize) -> usize {
 
 /// The text between token `at` and the token before it (or the unit's start): where a doc
 /// comment of the item at `at` is.
-fn doc_before<'u>(view: &View<'u>, at: usize) -> &'u str {
+fn doc_before<'u>(view: &View<'u, '_>, at: usize) -> &'u str {
     let to = view.tok(at).map_or(view.text.len(), |t| t.start as usize);
     let from = at.checked_sub(1).and_then(|before| view.tok(before)).map_or(0, |t| t.end as usize);
     view.text.get(from..to).unwrap_or("")
-}
-
-fn wait(view: &View<'_>, sink: &mut Sink<'_, '_>, i: usize) {
-    // A call: `.sleep(` or `::sleep(` or `sleep(`, not a definition (`fn sleep(`).
-    if !view.punct(i + 1, b'(') || (i > 0 && view.is_ident(i - 1, "fn")) {
-        return;
-    }
-    let Some(close) = view.closing(i + 1) else { return };
-    for j in i + 2..close {
-        let literal = view.is_ident(j, "Duration")
-            && view.colons(j + 1)
-            && view.ident(j + 3).is_some_and(|ctor| DURATIONS.contains(&ctor))
-            && view.punct(j + 4, b'(')
-            && view.kind(j + 5) == Some(K::Int)
-            && view.punct(j + 6, b')');
-        if literal {
-            sink.report(view.span(j, j + 6), LITERAL_WAIT);
-        }
-    }
 }
 
 #[cfg(test)]
@@ -270,6 +271,10 @@ mod tests {
     fn a_wait_takes_a_deadline_not_a_literal() {
         assert_eq!(found(R, "fn f() { std::thread::sleep(Duration::from_millis(50)); }", FILE), [("literal-wait", "Duration::from_millis(50)")]);
         assert_eq!(found(R, "fn f() { rx.recv_timeout(core::time::Duration::from_secs(5)); }", FILE), [("literal-wait", "Duration::from_secs(5)")]);
+        assert_eq!(
+            found(R, "fn f() { wait(timeout(Duration::from_secs(5))); }", FILE),
+            [("literal-wait", "Duration::from_secs(5)"), ("literal-wait", "Duration::from_secs(5)")],
+        );
         none(R, &[
             "fn f(cx: &Cx) { clock.sleep_until(cx, cx.deadline().at); }",
             "fn f(wait: Duration) { rx.recv_timeout(wait); }",

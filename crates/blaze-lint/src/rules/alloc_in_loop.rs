@@ -59,7 +59,6 @@ pub(crate) const RULE: Module = Module {
                       (`#[expect(blaze::alloc_in_loop, reason = \"...\")]` to silence)",
         },
     ],
-    check,
 };
 
 const ALLOC_CTOR: u8 = 0;
@@ -86,7 +85,7 @@ const BORROWING_MACROS: [&str; 13] = [
 /// Fused single-pass entry point called from `Pass::on_word` on `WC_MOD_ALLOC_LOOP` when
 /// `tok.in_loop() && !tok.in_attr()`.
 #[inline]
-pub(crate) fn check_at(view: &View<'_>, sink: &mut Sink<'_, '_>, i: usize, word_id: u16) {
+pub(crate) fn check_at(view: &View<'_, '_>, sink: &mut Sink<'_, '_>, i: usize, word_id: u16) {
     let Some(tok) = view.tok(i) else { return };
     if tok.after_dot() {
         if matches!(word_id, W_TO_STRING | W_TO_OWNED | W_TO_VEC)
@@ -129,29 +128,11 @@ pub(crate) fn check_at(view: &View<'_>, sink: &mut Sink<'_, '_>, i: usize, word_
     }
 }
 
-pub(crate) fn check(view: &View<'_>, sink: &mut Sink<'_, '_>) {
-    let len = view.len();
-    let mut i = 0;
-    // Bounded: one turn per token.
-    while i < len {
-        if let Some(tok) = view.tok(i)
-            && tok.in_loop()
-            && !tok.in_attr()
-        {
-            let w = tok.word();
-            if w != crate::sequences::NO_WORD && (WORD_CLASS[w as usize] & WC_MOD_ALLOC_LOOP) != 0 {
-                check_at(view, sink, i, w);
-            }
-        }
-        i += 1;
-    }
-}
-
 /// Conservative loop-escape check for an allocation expression spanning `expr_start..=expr_end`.
 /// Returns `true` when the allocated value may escape the current loop iteration (returned, pushed
 /// into an outer collection, stored in a struct/enum, assigned to an outer variable, or moved into
 /// a closure), suppressing false positives.
-fn escapes_loop(view: &View<'_>, expr_start: usize, expr_end: usize) -> bool {
+fn escapes_loop(view: &View<'_, '_>, expr_start: usize, expr_end: usize) -> bool {
     // Case 1: direct RHS of `let [mut] <name> [: <ty>] = <alloc_expr>;`.
     if view.punct(expr_end + 1, b';')
         && let Some((let_idx, name)) = direct_let_binding(view, expr_start)
@@ -208,7 +189,7 @@ fn escapes_loop(view: &View<'_>, expr_start: usize, expr_end: usize) -> bool {
 
 /// Checks whether `expr_start` is immediately preceded by `let [mut] <name> [: <ty>] =`.
 /// Returns `(let_idx, name)` (including `"_"` for `let _ = ...`).
-fn direct_let_binding<'u>(view: &View<'u>, expr_start: usize) -> Option<(usize, &'u str)> {
+fn direct_let_binding<'u>(view: &View<'u, '_>, expr_start: usize) -> Option<(usize, &'u str)> {
     let eq = expr_start.checked_sub(1)?;
     if !is_bare_eq(view, eq) {
         return None;
@@ -245,7 +226,7 @@ fn direct_let_binding<'u>(view: &View<'u>, expr_start: usize) -> Option<(usize, 
 
 /// Scans `from..block_close` (stopping at a top-level shadow of `name`, skipping nested items and
 /// attributes) and returns `true` if ANY occurrence of `name` may escape the loop iteration.
-fn binding_escapes_block(view: &View<'_>, from: usize, block_close: usize, name: &str) -> bool {
+fn binding_escapes_block(view: &View<'_, '_>, from: usize, block_close: usize, name: &str) -> bool {
     let mut k = from;
     let mut brace_depth = 0u32;
     // Bounded: advances `k` strictly forward up to `block_close`.
@@ -301,7 +282,7 @@ fn binding_escapes_block(view: &View<'_>, from: usize, block_close: usize, name:
 }
 
 /// True when the variable occurrence at `k` moves or transfers `name` out of local scope.
-fn var_use_escapes(view: &View<'_>, scan_start: usize, k: usize) -> bool {
+fn var_use_escapes(view: &View<'_, '_>, scan_start: usize, k: usize) -> bool {
     // 1. Captured inside a `move |...|` closure (even if referenced as `&v` inside the closure).
     if is_inside_move_closure(view, scan_start, k) {
         return true;
@@ -349,7 +330,7 @@ fn var_use_escapes(view: &View<'_>, scan_start: usize, k: usize) -> bool {
 
 /// Walks backward from `dot` (before `.to_string()`/`.to_owned()`/`.to_vec()`) to the start of
 /// its receiver expression (`x`, `a.b`, `xs[i]`, `foo(a)`).
-fn receiver_expr_start(view: &View<'_>, dot: usize) -> usize {
+fn receiver_expr_start(view: &View<'_, '_>, dot: usize) -> usize {
     let mut p = dot;
     // Bounded: `p` strictly decreases down to 0.
     while p > 0 {
@@ -406,7 +387,7 @@ fn receiver_expr_start(view: &View<'_>, dot: usize) -> usize {
 }
 
 #[inline]
-fn is_immediately_borrowed(view: &View<'_>, start: usize) -> bool {
+fn is_immediately_borrowed(view: &View<'_, '_>, start: usize) -> bool {
     if start == 0 {
         return false;
     }
@@ -417,7 +398,7 @@ fn is_immediately_borrowed(view: &View<'_>, start: usize) -> bool {
 }
 
 #[inline]
-fn is_bare_eq(view: &View<'_>, idx: usize) -> bool {
+fn is_bare_eq(view: &View<'_, '_>, idx: usize) -> bool {
     if !view.punct(idx, b'=') {
         return false;
     }
@@ -433,7 +414,7 @@ fn is_bare_eq(view: &View<'_>, idx: usize) -> bool {
 }
 
 #[inline]
-fn is_adjacent_comparison(view: &View<'_>, start: usize, end: usize) -> bool {
+fn is_adjacent_comparison(view: &View<'_, '_>, start: usize, end: usize) -> bool {
     let left_cmp = start >= 2
         && (view.pair(start - 2, b'=', b'=')
             || view.pair(start - 2, b'!', b'=')
@@ -448,7 +429,7 @@ fn is_adjacent_comparison(view: &View<'_>, start: usize, end: usize) -> bool {
 
 /// True when `pos` is a direct argument to a borrowing formatting/assertion macro
 /// (`println!`, `eprintln!`, `write!`, `assert_eq!`, ...).
-fn is_in_borrowing_macro_arg(view: &View<'_>, pos: usize) -> bool {
+fn is_in_borrowing_macro_arg(view: &View<'_, '_>, pos: usize) -> bool {
     let mut p = pos;
     // Bounded: `p` strictly decreases down to 0.
     while p > 0 {
@@ -474,7 +455,7 @@ fn is_in_borrowing_macro_arg(view: &View<'_>, pos: usize) -> bool {
 /// If token `i` (`Vec`, `String`, `HashMap`, `BTreeMap`, ...) is followed by `::new(` /
 /// `::with_capacity(` (or `::<...>::new(` / `::<...>::with_capacity(`), returns the token index of
 /// `new`/`with_capacity`.
-fn ctor_call_end(view: &View<'_>, i: usize) -> Option<usize> {
+fn ctor_call_end(view: &View<'_, '_>, i: usize) -> Option<usize> {
     if !view.colons(i + 1) {
         return None;
     }

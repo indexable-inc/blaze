@@ -34,7 +34,6 @@ pub(crate) const RULE: Module = Module {
         Kind { name: "cfg-macro", message: "the host's target decides a fact of the program: read it from the `Machine` the build is for, or mark a file that selects blaze's own host system calls `#![blaze::host_glue]`" },
         Kind { name: "cfg-attr", message: "the host's target decides which item the program gets: read it from the `Machine` the build is for, or mark a file that selects blaze's own host system calls `#![blaze::host_glue]`" },
     ],
-    check,
 };
 
 const MACRO: u8 = 0;
@@ -42,7 +41,7 @@ const ATTR: u8 = 1;
 
 /// Fused single-pass entry point called from `Pass::on_word` for `cfg` / `cfg_attr`.
 #[inline]
-pub(crate) fn check_word(view: &View<'_>, sink: &mut Sink<'_, '_>, i: usize, word_id: u16) {
+pub(crate) fn check_word(view: &View<'_, '_>, sink: &mut Sink<'_, '_>, i: usize, word_id: u16) {
     if word_id == W_CFG && view.punct(i + 1, b'!') && view.punct(i + 2, b'(') {
         if let Some(close) = view.closing(i + 2)
             && names_target(view, i + 3, close)
@@ -66,26 +65,8 @@ pub(crate) fn check_word(view: &View<'_>, sink: &mut Sink<'_, '_>, i: usize, wor
     }
 }
 
-fn check(view: &View<'_>, sink: &mut Sink<'_, '_>) {
-    if view.marked(HOST_GLUE) {
-        return;
-    }
-    let n = view.len();
-    let mut i = 0;
-    // Bounded: one turn per token.
-    while i < n {
-        if let Some(tok) = view.tok(i)
-            && tok.k == crate::engine::K::Ident
-            && (tok.word() == W_CFG || tok.word() == W_CFG_ATTR)
-        {
-            check_word(view, sink, i, tok.word());
-        }
-        i += 1;
-    }
-}
-
 /// The `#` that starts the attribute whose name is at `name`: `#[name` or `#![name`.
-fn attribute_start(view: &View<'_>, name: usize) -> Option<usize> {
+fn attribute_start(view: &View<'_, '_>, name: usize) -> Option<usize> {
     if name < 2 || !view.punct(name - 1, b'[') {
         return None;
     }
@@ -99,7 +80,7 @@ fn attribute_start(view: &View<'_>, name: usize) -> Option<usize> {
 }
 
 /// The first `,` in `from..to` outside brackets.
-fn first_comma(view: &View<'_>, from: usize, to: usize) -> Option<usize> {
+fn first_comma(view: &View<'_, '_>, from: usize, to: usize) -> Option<usize> {
     let mut k = from;
     // Bounded: each turn moves `k` forward; a bracket jumps to its close.
     while k < to {
@@ -115,7 +96,7 @@ fn first_comma(view: &View<'_>, from: usize, to: usize) -> Option<usize> {
 }
 
 /// The predicate among `from..to` names a target key.
-fn names_target(view: &View<'_>, from: usize, to: usize) -> bool {
+fn names_target(view: &View<'_, '_>, from: usize, to: usize) -> bool {
     (from..to).any(|k| match view.ident(k) {
         Some(word) => target_key(word),
         None => false,

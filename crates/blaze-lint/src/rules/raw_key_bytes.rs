@@ -20,6 +20,7 @@
 
 use super::{Kind, Module, Sink, View};
 use crate::engine::K;
+use crate::sequences::{W_FN, word};
 use crate::{Rule, Template, TestBits};
 
 pub(crate) const RULE: Module = Module {
@@ -39,11 +40,21 @@ pub(crate) const RULE: Module = Module {
             message: "an integer's MAX beside a key digest is a sentinel that one real value shares: write the index as blaze_ids::key::Ordinal (its MAX cannot be made) and \"none\" as Option, through blaze_ids::key::KeyWriter",
         },
     ],
-    check,
 };
 
 const RAW_BYTES: u8 = 0;
 const SENTINEL: u8 = 1;
+
+const HASHER: u16 = word("Hasher");
+const CONTENT_ID: u16 = word("ContentId");
+const BLAKE3: u16 = word("blake3");
+const DIGEST: u16 = word("Digest");
+const UPDATE: u16 = word("update");
+const PART: u16 = word("part");
+const TO_LE_BYTES: u16 = word("to_le_bytes");
+const TO_NE_BYTES: u16 = word("to_ne_bytes");
+const AS_BYTES: u16 = word("as_bytes");
+const MAX: u16 = word("MAX");
 
 /// The deepest nesting of functions followed in one unit (rule 18); a deeper one is read as
 /// part of its parent.
@@ -65,82 +76,97 @@ struct Call {
     raw: bool,
 }
 
-pub(crate) fn check(v: &View<'_>, sink: &mut Sink<'_, '_>) {
-    let mut frames = [Frame { depth: 0, digest: false }; FRAMES];
-    let mut frames_len = 0usize;
-    let mut depth = 0u32;
-    let mut parens = 0u32;
+pub(crate) struct Stream {
+    frames: [Frame; FRAMES],
+    frames_len: usize,
+    depth: u32,
+    parens: u32,
     // A `fn` read whose body has not opened yet, and whether its signature named a digest.
-    let mut fn_pending = false;
-    let mut sig_digest = false;
+    fn_pending: bool,
+    sig_digest: bool,
     // A `.update`/`.part` read; its `(` is next.
-    let mut call_pending: Option<usize> = None;
-    let mut call: Option<Call> = None;
-    // Bounded: one turn per token.
-    for i in 0..v.len() {
-        let Some(tok) = v.tok(i) else { break };
-        if tok.k != K::P(b'(') {
-            call_pending = None;
+    call_pending: Option<usize>,
+    call: Option<Call>,
+}
+
+impl Stream {
+    pub(crate) const fn new() -> Self {
+        Self {
+            frames: [Frame { depth: 0, digest: false }; FRAMES],
+            frames_len: 0,
+            depth: 0,
+            parens: 0,
+            fn_pending: false,
+            sig_digest: false,
+            call_pending: None,
+            call: None,
         }
-        let top = frames_len.checked_sub(1);
-        let in_digest = top.is_some_and(|at| frames[at].digest);
+    }
+
+    pub(crate) fn token(&mut self, v: &View<'_, '_>, sink: &mut Sink<'_, '_>, i: usize) {
+        let Some(tok) = v.tok(i) else { return };
+        if tok.k != K::P(b'(') {
+            self.call_pending = None;
+        }
+        let top = self.frames_len.checked_sub(1);
+        let in_digest = top.is_some_and(|at| self.frames[at].digest);
         match tok.k {
-            K::P(b';') => fn_pending = false,
+            K::P(b';') => self.fn_pending = false,
             K::P(b'{') => {
-                depth += 1;
-                if fn_pending {
-                    fn_pending = false;
-                    if frames_len < FRAMES {
-                        frames[frames_len] = Frame { depth, digest: sig_digest };
-                        frames_len += 1;
+                self.depth += 1;
+                if self.fn_pending {
+                    self.fn_pending = false;
+                    if self.frames_len < FRAMES {
+                        self.frames[self.frames_len] = Frame { depth: self.depth, digest: self.sig_digest };
+                        self.frames_len += 1;
                     }
                 }
             }
             K::P(b'}') => {
-                if top.is_some_and(|at| frames[at].depth == depth) {
-                    frames_len -= 1;
+                if top.is_some_and(|at| self.frames[at].depth == self.depth) {
+                    self.frames_len -= 1;
                 }
-                depth = depth.saturating_sub(1);
+                self.depth = self.depth.saturating_sub(1);
             }
             K::P(b'(') => {
-                parens += 1;
-                if let Some(dot) = call_pending.take()
-                    && call.is_none()
+                self.parens += 1;
+                if let Some(dot) = self.call_pending.take()
+                    && self.call.is_none()
                 {
-                    call = Some(Call { dot, parens, raw: false });
+                    self.call = Some(Call { dot, parens: self.parens, raw: false });
                 }
             }
             K::P(b')') => {
-                if let Some(open) = call
-                    && open.parens == parens
+                if let Some(open) = self.call
+                    && open.parens == self.parens
                 {
-                    call = None;
+                    self.call = None;
                     if open.raw && in_digest {
                         sink.report(v.span(open.dot, i), RAW_BYTES);
                     }
                 }
-                parens = parens.saturating_sub(1);
+                self.parens = self.parens.saturating_sub(1);
             }
-            K::Ident | K::Raw => match v.str_at(i) {
-                "fn" => {
-                    fn_pending = true;
-                    sig_digest = false;
+            K::Ident => match tok.word() {
+                W_FN => {
+                    self.fn_pending = true;
+                    self.sig_digest = false;
                 }
                 // In a signature (`-> ContentId`), the function about to open names it.
-                "Hasher" | "ContentId" | "blake3" | "Digest" => {
-                    if fn_pending {
-                        sig_digest = true;
+                HASHER | CONTENT_ID | BLAKE3 | DIGEST => {
+                    if self.fn_pending {
+                        self.sig_digest = true;
                     } else if let Some(at) = top {
-                        frames[at].digest = true;
+                        self.frames[at].digest = true;
                     }
                 }
-                "update" | "part" if i > 0 && v.punct(i - 1, b'.') => call_pending = Some(i - 1),
-                "to_le_bytes" | "to_ne_bytes" | "as_bytes" => {
-                    if let Some(open) = call.as_mut() {
+                UPDATE | PART if i > 0 && v.punct(i - 1, b'.') => self.call_pending = Some(i - 1),
+                TO_LE_BYTES | TO_NE_BYTES | AS_BYTES => {
+                    if let Some(open) = self.call.as_mut() {
                         open.raw = true;
                     }
                 }
-                "MAX" if i >= 3 && in_digest && v.colons(i - 2) && matches!(v.ident(i - 3), Some("u32" | "u64" | "usize")) => {
+                MAX if i >= 3 && in_digest && v.colons(i - 2) && matches!(v.ident(i - 3), Some("u32" | "u64" | "usize")) => {
                     sink.report(v.span(i - 3, i), SENTINEL);
                 }
                 _ => {}

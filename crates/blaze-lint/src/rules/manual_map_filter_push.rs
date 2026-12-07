@@ -17,9 +17,8 @@
 
 use crate::engine::K;
 use crate::rules::func_scan::{
-    find_for_in_kw, find_stmt_semi, is_for_loop_start, is_indexed_len_loop, is_vec_ctor_expr,
-    matches_temp_vec_second_loop, parse_let_binding_name, range_has_assignment,
-    range_has_early_exit, range_mentions_ident, skip_let_type_to_eq,
+    Binding, VecInitializer, matches_temp_vec_second_loop, range_has_assignment,
+    range_has_early_exit, range_mentions_ident,
 };
 use crate::rules::scope_track::is_locally_allowed;
 use crate::rules::{Kind, Module, Sink, View, find_loop_body_open};
@@ -46,163 +45,15 @@ pub(crate) const RULE: Module = Module {
                       (`#[allow(blaze::manual_map_filter_push)]` to silence)",
         },
     ],
-    check,
 };
 
 const MANUAL_MAP_PUSH: u8 = 0;
 const MANUAL_FILTER_MAP_PUSH: u8 = 1;
 
-const MAX_VECS: usize = 32;
-const MAX_FN_DEPTH: usize = 32;
-const MAX_BLOCK_DEPTH: usize = 128;
-
-#[derive(Clone, Copy)]
-struct VecVar<'u> {
-    name: &'u str,
-    let_idx: usize,
-    block_depth: usize,
-    fn_depth: usize,
-    block_close: usize,
-}
-
-impl<'u> VecVar<'u> {
-    const EMPTY: VecVar<'static> =
-        VecVar { name: "", let_idx: 0, block_depth: 0, fn_depth: 0, block_close: 0 };
-}
-
-pub(crate) fn check(view: &View<'_>, sink: &mut Sink<'_, '_>) {
-    let len = view.len();
-    let mut vecs = [VecVar::EMPTY; MAX_VECS];
-    let mut vecs_len = 0usize;
-    let mut fn_depths = [0usize; MAX_FN_DEPTH];
-    let mut fn_depth = 0usize;
-    let mut block_closes = [len; MAX_BLOCK_DEPTH];
-    let mut block_depth = 0usize;
-    let mut pending_item = false;
-    let mut item_group = 0u32;
-
-    let mut i = 0usize;
-    // Bounded: advances `i` by 1 each iteration up to `len`.
-    while i < len {
-        let Some(tok) = view.tok(i) else { break };
-        if tok.in_attr() {
-            i += 1;
-            continue;
-        }
-        match tok.k {
-            K::P(b'(' | b'[') => {
-                if pending_item {
-                    item_group = item_group.saturating_add(1);
-                }
-            }
-            K::P(b')' | b']') => {
-                if pending_item {
-                    item_group = item_group.saturating_sub(1);
-                }
-            }
-            K::P(b';') => {
-                if pending_item && item_group == 0 {
-                    pending_item = false;
-                }
-            }
-            K::P(b'{') => {
-                let close = view.closing(i).unwrap_or(len);
-                if pending_item && item_group == 0 {
-                    if i > 0 && view.is_ident(i - 1, "const") {
-                        block_depth += 1;
-                    } else {
-                        pending_item = false;
-                        block_depth += 1;
-                        if fn_depth < MAX_FN_DEPTH {
-                            fn_depths[fn_depth] = block_depth;
-                            fn_depth += 1;
-                        }
-                    }
-                } else {
-                    block_depth += 1;
-                }
-                if block_depth < MAX_BLOCK_DEPTH {
-                    block_closes[block_depth] = close;
-                }
-            }
-            K::P(b'}') => {
-                let mut a = 0;
-                // Bounded: at most `MAX_VECS` entries.
-                while a < vecs_len {
-                    if vecs[a].block_depth >= block_depth {
-                        vecs[a] = vecs[vecs_len - 1];
-                        vecs_len -= 1;
-                    } else {
-                        a += 1;
-                    }
-                }
-                if fn_depth > 0 && fn_depths[fn_depth - 1] == block_depth {
-                    fn_depth -= 1;
-                }
-                block_depth = block_depth.saturating_sub(1);
-            }
-            K::Ident if !tok.after_dot() && !tok.after_colons() => match view.str_at(i) {
-                "fn" if view.ident(i + 1).is_some() => {
-                    pending_item = true;
-                    item_group = 0;
-                }
-                "impl" | "trait" | "mod" => {
-                    pending_item = true;
-                    item_group = 0;
-                }
-                "let" => {
-                    let cur_close = if block_depth < MAX_BLOCK_DEPTH { block_closes[block_depth] } else { len };
-                    if let Some(name) = parse_vec_let(view, i, cur_close) {
-                        let mut updated = false;
-                        let mut a = 0;
-                        // Bounded: at most `MAX_VECS` entries.
-                        while a < vecs_len {
-                            if vecs[a].fn_depth == fn_depth && vecs[a].name == name {
-                                vecs[a] = VecVar { name, let_idx: i, block_depth, fn_depth, block_close: cur_close };
-                                updated = true;
-                                break;
-                            }
-                            a += 1;
-                        }
-                        if !updated && vecs_len < MAX_VECS {
-                            vecs[vecs_len] = VecVar { name, let_idx: i, block_depth, fn_depth, block_close: cur_close };
-                            vecs_len += 1;
-                        }
-                    } else if let Some(shadowed) = parse_let_binding_name(view, i) {
-                        let mut a = 0;
-                        // Bounded: at most `MAX_VECS` entries.
-                        while a < vecs_len {
-                            if vecs[a].fn_depth == fn_depth && vecs[a].name == shadowed {
-                                vecs[a] = vecs[vecs_len - 1];
-                                vecs_len -= 1;
-                            } else {
-                                a += 1;
-                            }
-                        }
-                    }
-                }
-                "for" if is_for_loop_start(view, i) => {
-                    if vecs_len > 0
-                        && let Some(body_open) = find_loop_body_open(view, i + 1)
-                        && let Some(body_close) = view.closing(body_open)
-                        && find_for_in_kw(view, i, body_open).is_some()
-                        && !is_indexed_len_loop(view, i, body_open, body_close)
-                    {
-                        check_for_loop(view, sink, &vecs[..vecs_len], block_depth, fn_depth, i, body_open, body_close);
-                    }
-                }
-                _ => {}
-            },
-            _ => {}
-        }
-        i += 1;
-    }
-}
-
-fn check_for_loop(
-    view: &View<'_>,
+pub(super) fn check_for_loop(
+    view: &View<'_, '_>,
     sink: &mut Sink<'_, '_>,
-    vecs: &[VecVar<'_>],
+    vecs: &[Binding<'_, VecInitializer>],
     block_depth: usize,
     fn_depth: usize,
     for_idx: usize,
@@ -213,9 +64,6 @@ fn check_for_loop(
         if v.fn_depth != fn_depth {
             continue;
         }
-        if range_mentions_ident(view, for_idx + 1, body_open, v.name) {
-            continue;
-        }
         let kind = if matches_sole_push(view, body_open + 1, body_close, v.name) {
             MANUAL_MAP_PUSH
         } else if matches_sole_if_push(view, body_open + 1, body_close, v.name) {
@@ -223,10 +71,13 @@ fn check_for_loop(
         } else {
             continue;
         };
+        if range_mentions_ident(view, for_idx + 1, body_open, v.name) {
+            continue;
+        }
         // Defer to `temp_vec_between_loops` when the very next statement is a `for` loop
         // linearly consuming `v.name` and `v.name` is never used afterward.
         if v.block_depth == block_depth
-            && matches_temp_vec_second_loop(view, v.name, body_close, v.block_close).is_some()
+            && matches_temp_vec_second_loop(view, v.name, body_close, v.data.block_close).is_some()
         {
             return;
         }
@@ -240,21 +91,8 @@ fn check_for_loop(
     }
 }
 
-fn parse_vec_let<'u>(view: &View<'u>, let_idx: usize, limit: usize) -> Option<&'u str> {
-    if !view.is_ident(let_idx + 1, "mut") {
-        return None;
-    }
-    let name = view.ident(let_idx + 2)?;
-    if name == "_" {
-        return None;
-    }
-    let eq = skip_let_type_to_eq(view, let_idx + 3)?;
-    let semi = find_stmt_semi(view, eq + 1, limit)?;
-    if is_vec_ctor_expr(view, eq + 1, semi) { Some(name) } else { None }
-}
-
 /// Matches `from..to` consisting solely of `<name>.push(<pure_expr>)[;]`.
-fn matches_sole_push(view: &View<'_>, from: usize, to: usize, name: &str) -> bool {
+fn matches_sole_push(view: &View<'_, '_>, from: usize, to: usize, name: &str) -> bool {
     if from + 4 >= to
         || !view.is_ident(from, name)
         || !view.punct(from + 1, b'.')
@@ -283,7 +121,7 @@ fn matches_sole_push(view: &View<'_>, from: usize, to: usize, name: &str) -> boo
 
 /// Matches `from..to` consisting solely of `if <pure_cond> { <name>.push(<pure_expr>)[;] }[;]`
 /// (no `else` branch; supports both `if <cond>` and `if let <pat> = <expr>`).
-fn matches_sole_if_push(view: &View<'_>, from: usize, to: usize, name: &str) -> bool {
+fn matches_sole_if_push(view: &View<'_, '_>, from: usize, to: usize, name: &str) -> bool {
     if from >= to || !view.is_ident(from, "if") {
         return false;
     }

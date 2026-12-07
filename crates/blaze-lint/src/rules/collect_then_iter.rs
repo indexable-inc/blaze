@@ -55,7 +55,6 @@ pub(crate) const RULE: Module = Module {
                       (`#[expect(blaze::collect_then_iter, reason = \"...\")]` to silence)",
         },
     ],
-    check,
 };
 
 const COLLECT_THEN_ITER: u8 = 0;
@@ -132,7 +131,7 @@ const TERMINAL_ITER_METHODS: [&str; 13] = [
 /// Fused single-pass entry point called from `Pass::on_word` on `W_COLLECT` when
 /// `tok.after_dot() && !tok.in_attr()`.
 #[inline]
-pub(crate) fn check_at(view: &View<'_>, sink: &mut Sink<'_, '_>, i: usize) {
+pub(crate) fn check_at(view: &View<'_, '_>, sink: &mut Sink<'_, '_>, i: usize) {
     if i == 0 {
         return;
     }
@@ -191,26 +190,10 @@ pub(crate) fn check_at(view: &View<'_>, sink: &mut Sink<'_, '_>, i: usize) {
     }
 }
 
-pub(crate) fn check(view: &View<'_>, sink: &mut Sink<'_, '_>) {
-    let len = view.len();
-    let mut i = 0;
-    // Bounded: one turn per token.
-    while i < len {
-        if let Some(tok) = view.tok(i)
-            && tok.after_dot()
-            && !tok.in_attr()
-            && tok.word() == W_COLLECT
-        {
-            check_at(view, sink, i);
-        }
-        i += 1;
-    }
-}
-
 /// Inspects a statement ending in `.collect[::<...>]();` to detect a single-use intermediate
 /// `Vec` binding whose sole subsequent use in its enclosing block is linear iteration.
 fn check_let_binding(
-    view: &View<'_>,
+    view: &View<'_, '_>,
     sink: &mut Sink<'_, '_>,
     dot: usize,
     turbo_range: Option<(usize, usize)>,
@@ -303,7 +286,7 @@ fn check_let_binding(
 
 /// Walks backward from `dot` (before `collect`) at expression depth 0 to find a directly enclosing
 /// `let [mut] <name> [: <ty>] = <rhs>.collect();`, returning `(let_idx, eq_idx)`.
-fn find_enclosing_let(view: &View<'_>, dot: usize) -> Option<(usize, usize)> {
+fn find_enclosing_let(view: &View<'_, '_>, dot: usize) -> Option<(usize, usize)> {
     // 1. Walk backward over the RHS to find the depth-0 `=`.
     let mut p = dot;
     let mut eq_idx: Option<usize> = None;
@@ -373,7 +356,7 @@ fn find_enclosing_let(view: &View<'_>, dot: usize) -> Option<(usize, usize)> {
 
 /// Returns the token index of `name` if and only if `name` is referenced EXACTLY ONCE in
 /// `from..to` (stopping at a top-level shadow of `name`, skipping nested items and attributes).
-fn find_sole_use(view: &View<'_>, from: usize, to: usize, name: &str) -> Option<usize> {
+fn find_sole_use(view: &View<'_, '_>, from: usize, to: usize, name: &str) -> Option<usize> {
     let mut found_idx: Option<usize> = None;
     let mut k = from;
     let mut brace_depth = 0u32;
@@ -437,7 +420,7 @@ fn find_sole_use(view: &View<'_>, from: usize, to: usize, name: &str) -> Option<
 /// Checks if the sole use at `use_idx` is the linear iterator expression of a `for` loop
 /// (`for x in tmp`, `for x in &tmp`, `for x in tmp.iter()`, `for x in tmp.into_iter()`, ...).
 fn match_sole_for_consumer(
-    view: &View<'_>,
+    view: &View<'_, '_>,
     after_let: usize,
     block_close: usize,
     use_idx: usize,
@@ -498,7 +481,7 @@ fn match_sole_for_consumer(
 /// `tmp.into_iter().<adapter>...` / `tmp.iter().<adapter>...` / `tmp.iter_mut().<adapter>...`.
 /// Returns the end token index of the consuming statement/chain.
 fn match_sole_pipeline_consumer(
-    view: &View<'_>,
+    view: &View<'_, '_>,
     after_let: usize,
     block_close: usize,
     use_idx: usize,
@@ -568,7 +551,7 @@ fn match_sole_pipeline_consumer(
 /// True when the expression `use_idx..chain_end` is part of a `return ...` statement or is the
 /// trailing expression of the enclosing block ending at `block_close`.
 fn is_return_or_tail(
-    view: &View<'_>,
+    view: &View<'_, '_>,
     after_let: usize,
     block_close: usize,
     use_idx: usize,
@@ -603,7 +586,7 @@ fn is_return_or_tail(
 
 /// Extracts the leading receiver identifier of `<expr>.collect()` (e.g. `map` in
 /// `map.keys().copied().collect()`, `self` in `self.entries.iter().collect()`).
-fn extract_source_root<'u>(view: &View<'u>, from: usize, to: usize) -> Option<&'u str> {
+fn extract_source_root<'u>(view: &View<'u, '_>, from: usize, to: usize) -> Option<&'u str> {
     let mut k = from;
     // Bounded: skips leading unary `&`, `mut`, `uniq`, `*`, `(`.
     while k < to {
@@ -626,7 +609,7 @@ fn extract_source_root<'u>(view: &View<'u>, from: usize, to: usize) -> Option<&'
 }
 
 /// True when `from..to` (skipping nested items) contains `.await`.
-fn range_has_await(view: &View<'_>, from: usize, to: usize) -> bool {
+fn range_has_await(view: &View<'_, '_>, from: usize, to: usize) -> bool {
     let mut k = from;
     // Bounded: advances `k` strictly forward up to `to`.
     while k < to {
@@ -647,7 +630,7 @@ fn range_has_await(view: &View<'_>, from: usize, to: usize) -> bool {
 }
 
 /// Checks the outermost type name inside `::<...>` (stopping before nested `<...>`).
-fn turbofish_is_semantic(view: &View<'_>, from: usize, gt: usize) -> bool {
+fn turbofish_is_semantic(view: &View<'_, '_>, from: usize, gt: usize) -> bool {
     let mut k = from;
     // Bounded: advances `k` up to `gt` or nested `<`.
     while k < gt {
@@ -666,7 +649,7 @@ fn turbofish_is_semantic(view: &View<'_>, from: usize, gt: usize) -> bool {
 
 /// True when the outermost type name in `from..to` (ignoring module path segments `std::vec::`)
 /// is a known sequential Vec-like buffer (`VEC_LIKE_COLLECT_TYPES`).
-fn outermost_type_is_vec_like(view: &View<'_>, from: usize, to: usize) -> bool {
+fn outermost_type_is_vec_like(view: &View<'_, '_>, from: usize, to: usize) -> bool {
     let mut last_ident: Option<&str> = None;
     let mut k = from;
     // Bounded: advances `k` up to `to` or nested `<`/`(`/ `[`.

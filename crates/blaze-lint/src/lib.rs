@@ -68,9 +68,12 @@ pub mod scan;
 mod sequences;
 mod units;
 mod variants;
+mod wave1;
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod wave1_tests;
 
 use blaze_own::{AVec, Alloc};
 
@@ -86,6 +89,7 @@ pub use rules::prefer_bstd_battery::{module_battery_bound, top_level_battery_bou
 pub use rules::{FileMarks, TEMPLATE_BASE, kind_of};
 pub use units::{ChildHoles, HOLE_MARK, HOLE_MARK_LEN, OwnUnit, UnitLinted, UnitPlan, Units, holes_in, own_place, own_text, real_place, real_range};
 pub use variants::{Geometry, Variants, VariantsView};
+pub use wave1::{ActiveLintMask, SyntaxFinding, Wave1Options, lint_with_wave1};
 
 /// A byte range of an item's text, relative to the item's first byte (rule 71).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
@@ -2211,13 +2215,42 @@ pub(crate) fn lint_in_scratch<'a>(
     let mut done = with alloc = alloc {
         engine::run_with(rules, unit, scratch, out)?
     };
+    finish_scratch(rules, unit, variants, base, out, &mut done)?;
+    Ok(done)
+}
+
+pub(crate) fn lint_in_scratch_with_wave1<'a>(
+    rules: &RuleSet,
+    unit: &Unit<'_>,
+    variants: &Variants<'_>,
+    base: u32,
+    scratch: &mut Scratch<'a>,
+    out: &mut Findings<'a>,
+    wave1: &mut wave1::Stream<'_, '_>,
+) -> Result<engine::PassDone, LintError> {
+    let alloc = scratch.alloc;
+    let mut done = with alloc = alloc {
+        engine::run_with_wave1(rules, unit, scratch, out, wave1)?
+    };
+    finish_scratch(rules, unit, variants, base, out, &mut done)?;
+    Ok(done)
+}
+
+fn finish_scratch(
+    rules: &RuleSet,
+    unit: &Unit<'_>,
+    variants: &Variants<'_>,
+    base: u32,
+    out: &mut Findings<'_>,
+    done: &mut engine::PassDone,
+) -> Result<(), LintError> {
     if rules.runs(Rule::VariantCount) {
         // One probe of the file's fact a unit.
         done.cost.add(Rule::VariantCount);
         variants.find(unit, base, out)?;
         done.findings.to = count(out.list.len())?;
     }
-    Ok(done)
+    Ok(())
 }
 
 fn copy_children<'a>(scratch: &Scratch<'a>) -> AVec<'a, Scope> {
