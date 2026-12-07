@@ -8,6 +8,7 @@
 //! IEEE-754 libm call lowering run before inlining ([`prepare_built_lir_in_place`]), static
 //! loop-heat scoring for hot-body ranking, and the non-seed keep/expand filters.
 
+use core::alloc::Allocator;
 use core::fmt;
 
 use blaze_code::record::{Subject, Symbol, Target as CodeTarget, TrapKind, TrapSource};
@@ -589,10 +590,23 @@ pub trait ExportLtoCache {
     }
 }
 
-/// Magic + format version for cached pre-LTO [`BuiltLir`] payloads (v2 persists `declared`
-/// instance `(ItemKey, name_bytes)` rows so cache hits never drop walk declarations across
-/// binaries or incremental rebuilds).
-pub const BUILT_LIR_CACHE_MAGIC: &[u8; 8] = b"BLZLIR02";
+/// Magic + format version for cached pre-LTO [`BuiltLir`] payloads (v3 uses a 16-byte-aligned
+/// 10-section table via `blaze_lir::persist::SectionTableView` so [`BuiltLirView::open`] reads
+/// `blaze_lir::View` and all 9 metadata sections directly from `mmap` with zero `Vec` allocs).
+pub const BUILT_LIR_CACHE_MAGIC: &[u8; 8] = b"BLZLIR03";
+
+/// Number of 16-byte-aligned sections in a `BLZLIR03` record.
+pub const BUILT_LIR_SECTIONS: usize = 10;
+const SEC_FUNC: usize = 0;
+const SEC_FUNCS: usize = 1;
+const SEC_STATICS: usize = 2;
+const SEC_C_STATICS: usize = 3;
+const SEC_VTABLES: usize = 4;
+const SEC_VTABLE_DATA: usize = 5;
+const SEC_TLS: usize = 6;
+const SEC_TRAPS: usize = 7;
+const SEC_C_TEXT: usize = 8;
+const SEC_DECLARED: usize = 9;
 pub use all_crates::LTO_SCC_CACHE_MAGIC;
 /// Hash domain for canonical [`LtoProducerId`] derivation (Rule 21, Rule 54).
 const LTO_ID_DOMAIN: &str = "blaze v2 lto producer id 1";
@@ -865,13 +879,157 @@ pub(crate) fn prepare_and_encode_built_lir(
     encode_built_lir(built, declared, shared)
 }
 
-pub fn encode_built_lir(
-    built: &BuiltLir<SharedAlloc<'static>>,
-    declared: &[DeclaredRow],
-    alloc: SharedAlloc<'static>,
-) -> Option<Vec<u8, SharedAlloc<'static>>> {
-    let func_bytes = blaze_lir::persist::to_bytes_in(&built.func.view(), alloc);
-    let est = 64usize
+/// Zero-copy verified view over a 16-byte-aligned `BLZLIR03` mapped record (zero `Vec` allocs).
+#[derive(Clone, Copy, Debug)]
+pub struct BuiltLirView<'m> {
+    table: blaze_lir::persist::SectionTableView<'m, BUILT_LIR_SECTIONS>,
+}
+
+impl<'m> BuiltLirView<'m> {
+    /// Opens and strictly verifies the `BLZLIR03` 16-byte-aligned section table header in O(1)
+    /// with zero heap allocations.
+    pub fn open(bytes: &'m [u8]) -> Result<Self, BuiltLirDecodeError> {
+        let table = blaze_lir::persist::SectionTableView::<BUILT_LIR_SECTIONS>::open(
+            bytes,
+            BUILT_LIR_CACHE_MAGIC,
+        )
+        .map_err(|err| match err {
+            blaze_lir::persist::SectionTableError::BadMagic => BuiltLirDecodeError::BadMagic,
+            blaze_lir::persist::SectionTableError::Short { at, len } => BuiltLirDecodeError::Framing { at, len },
+            blaze_lir::persist::SectionTableError::BadHeader { .. } => BuiltLirDecodeError::Framing { at: 8, len: bytes.len() },
+            blaze_lir::persist::SectionTableError::Misaligned { offset, .. } => {
+                BuiltLirDecodeError::Framing { at: usize::try_from(offset).unwrap_or(bytes.len()).min(bytes.len()), len: bytes.len() }
+            }
+            blaze_lir::persist::SectionTableError::OutOfBounds { end, len, .. } => {
+                BuiltLirDecodeError::Framing { at: usize::try_from(end).unwrap_or(len).min(len), len }
+            }
+            blaze_lir::persist::SectionTableError::Trailing { end, len } => {
+                BuiltLirDecodeError::Framing { at: usize::try_from(end).unwrap_or(len).min(len), len }
+            }
+        })?;
+        Ok(Self { table })
+    }
+
+    #[inline]
+    pub fn func_bytes(&self) -> &'m [u8] {
+        self.table.section(SEC_FUNC)
+    }
+
+    /// Opens the persisted `blaze_lir::View<'m>` directly in place over 16-byte-aligned `mmap`
+    /// bytes (zero copy, zero `Vec` allocations).
+    #[inline]
+    pub fn func_view(&self) -> Result<blaze_lir::View<'m>, BuiltLirDecodeError> {
+        blaze_lir::persist::read(self.func_bytes()).map_err(BuiltLirDecodeError::Func)
+    }
+
+    #[inline]
+    pub fn funcs_bytes(&self) -> &'m [u8] {
+        self.table.section(SEC_FUNCS)
+    }
+
+    #[inline]
+    pub fn statics_bytes(&self) -> &'m [u8] {
+        self.table.section(SEC_STATICS)
+    }
+
+    #[inline]
+    pub fn c_statics_bytes(&self) -> &'m [u8] {
+        self.table.section(SEC_C_STATICS)
+    }
+
+    #[inline]
+    pub fn vtables_bytes(&self) -> &'m [u8] {
+        self.table.section(SEC_VTABLES)
+    }
+
+    #[inline]
+    pub fn vtable_data_bytes(&self) -> &'m [u8] {
+        self.table.section(SEC_VTABLE_DATA)
+    }
+
+    #[inline]
+    pub fn tls_bytes(&self) -> &'m [u8] {
+        self.table.section(SEC_TLS)
+    }
+
+    #[inline]
+    pub fn traps_bytes(&self) -> &'m [u8] {
+        self.table.section(SEC_TRAPS)
+    }
+
+    #[inline]
+    pub fn c_text_bytes(&self) -> &'m [u8] {
+        self.table.section(SEC_C_TEXT)
+    }
+
+    #[inline]
+    pub fn declared_bytes(&self) -> &'m [u8] {
+        self.table.section(SEC_DECLARED)
+    }
+
+    /// Zero-copy scan of direct `BuiltCallee::Symbol` targets in `SEC_FUNCS` without touching
+    /// `func_bytes` or allocating any intermediate `Vec`.
+    pub fn scan_direct_callees(&self, limit: usize, mut push: impl FnMut(Symbol)) {
+        if limit == 0 {
+            return;
+        }
+        let mut r = ByteReader::new(self.funcs_bytes());
+        let Some(funcs_len) = r.len() else { return };
+        let mut count = 0usize;
+        for _ in 0..funcs_len {
+            let Some(tag) = r.u8() else { return };
+            match tag {
+                0 => {
+                    let Some(sym) = r.sym() else { return };
+                    push(sym);
+                    count += 1;
+                    if count >= limit {
+                        return;
+                    }
+                }
+                1 => {
+                    if r.u32().is_none() || r.u32().is_none() {
+                        return;
+                    }
+                }
+                _ => return,
+            }
+        }
+    }
+}
+
+/// Canonical `BLZLIR03` encoder writing all 10 sections 16-byte-aligned into `out` (Rule 30:
+/// the single home shared by `export_lto`, `code_pool`, and `run_parent`).
+pub fn encode_built_lir_with_declared_into<'d, A: Allocator, B: Allocator>(
+    built: &BuiltLir<A>,
+    declared_len: usize,
+    mut declared_row: impl FnMut(usize) -> (ItemKey, &'d [u8]),
+    scratch: Alloc<'_>,
+    out: &mut Vec<u8, B>,
+) -> Option<()> {
+    #[inline]
+    fn put_u32<B: Allocator>(buf: &mut Vec<u8, B>, v: u32) {
+        buf.extend_from_slice(&v.to_le_bytes());
+    }
+    #[inline]
+    fn put_u64<B: Allocator>(buf: &mut Vec<u8, B>, v: u64) {
+        buf.extend_from_slice(&v.to_le_bytes());
+    }
+    #[inline]
+    fn put_u128<B: Allocator>(buf: &mut Vec<u8, B>, v: u128) {
+        buf.extend_from_slice(&v.to_le_bytes());
+    }
+    #[inline]
+    fn put_len<B: Allocator>(buf: &mut Vec<u8, B>, len: usize) -> Option<()> {
+        let len_u32 = u32::try_from(len).ok()?;
+        buf.extend_from_slice(&len_u32.to_le_bytes());
+        Some(())
+    }
+
+    out.clear();
+    let func_bytes = blaze_lir::persist::to_bytes_in(&built.func.view(), scratch);
+    let est = blaze_lir::persist::section_header_len(BUILT_LIR_SECTIONS)
+        .saturating_add(160)
         .saturating_add(func_bytes.len())
         .saturating_add(built.funcs.len().saturating_mul(33))
         .saturating_add(built.statics.len().saturating_mul(16))
@@ -880,14 +1038,22 @@ pub fn encode_built_lir(
         .saturating_add(built.tls.len().saturating_mul(16))
         .saturating_add(built.traps.len().saturating_mul(112))
         .saturating_add(built.c_text.len())
-        .saturating_add(declared.len().saturating_mul(48));
-    let mut out: Vec<u8, SharedAlloc<'static>> = Vec::with_capacity_in(est, alloc);
-    out.extend_from_slice(BUILT_LIR_CACHE_MAGIC);
-    // 8-byte length after 8-byte magic places `func_bytes` at offset 16 (matching `blaze_format::ALIGN`).
-    push_u64(&mut out, u64::try_from(func_bytes.len()).ok()?);
-    out.extend_from_slice(func_bytes.as_slice());
+        .saturating_add(declared_len.saturating_mul(48));
+    out.reserve(est);
 
-    push_len(&mut out, built.funcs.len())?;
+    let mut w = blaze_lir::persist::SectionTableWriter::<BUILT_LIR_SECTIONS>::begin(
+        out,
+        BUILT_LIR_CACHE_MAGIC,
+    )?;
+
+    // Section 0: persisted LIR function (`blaze_lir::persist` — 16B aligned).
+    w.start_section(out, SEC_FUNC)?;
+    out.extend_from_slice(func_bytes.as_slice());
+    w.end_section(out, SEC_FUNC)?;
+
+    // Section 1: funcs table.
+    w.start_section(out, SEC_FUNCS)?;
+    put_len(out, built.funcs.len())?;
     for f in built.funcs.iter() {
         match *f {
             BuiltCallee::Symbol(sym) => {
@@ -896,76 +1062,119 @@ pub fn encode_built_lir(
             }
             BuiltCallee::C { start, len } => {
                 out.push(1);
-                push_u32(&mut out, start);
-                push_u32(&mut out, len);
+                put_u32(out, start);
+                put_u32(out, len);
             }
         }
     }
+    w.end_section(out, SEC_FUNCS)?;
 
-    push_len(&mut out, built.statics.len())?;
+    // Section 2: statics table.
+    w.start_section(out, SEC_STATICS)?;
+    put_len(out, built.statics.len())?;
     for &item in built.statics.iter() {
-        push_u128(&mut out, item.0);
+        put_u128(out, item.0);
     }
+    w.end_section(out, SEC_STATICS)?;
 
-    push_len(&mut out, built.c_statics.len())?;
+    // Section 3: c_statics table.
+    w.start_section(out, SEC_C_STATICS)?;
+    put_len(out, built.c_statics.len())?;
     for cs in built.c_statics.iter() {
-        push_u128(&mut out, cs.item.0);
-        push_u32(&mut out, cs.start);
-        push_u32(&mut out, cs.len);
+        put_u128(out, cs.item.0);
+        put_u32(out, cs.start);
+        put_u32(out, cs.len);
         out.push(u8::from(cs.weak));
     }
+    w.end_section(out, SEC_C_STATICS)?;
 
-    push_len(&mut out, built.vtables.len())?;
+    // Section 4: vtables table.
+    w.start_section(out, SEC_VTABLES)?;
+    put_len(out, built.vtables.len())?;
     for &vsym in built.vtables.iter() {
         out.extend_from_slice(&vsym.0);
     }
+    w.end_section(out, SEC_VTABLES)?;
 
-    push_len(&mut out, built.vtable_data.len())?;
+    // Section 5: vtable_data table.
+    w.start_section(out, SEC_VTABLE_DATA)?;
+    put_len(out, built.vtable_data.len())?;
     for (vsym, bytes) in built.vtable_data.iter() {
         out.extend_from_slice(&vsym.0);
-        push_len(&mut out, bytes.len())?;
+        put_len(out, bytes.len())?;
         out.extend_from_slice(bytes.as_slice());
     }
+    w.end_section(out, SEC_VTABLE_DATA)?;
 
-    push_len(&mut out, built.tls.len())?;
+    // Section 6: tls table.
+    w.start_section(out, SEC_TLS)?;
+    put_len(out, built.tls.len())?;
     for &item in built.tls.iter() {
-        push_u128(&mut out, item.0);
+        put_u128(out, item.0);
     }
+    w.end_section(out, SEC_TLS)?;
 
-    push_len(&mut out, built.traps.len())?;
+    // Section 7: traps table.
+    w.start_section(out, SEC_TRAPS)?;
+    put_len(out, built.traps.len())?;
     for t in built.traps.iter() {
-        push_u32(&mut out, t.ordinal);
+        put_u32(out, t.ordinal);
         out.push(trap_kind_to_byte(t.kind));
         match t.site {
             Some((item, at)) => {
                 out.push(1);
-                push_u128(&mut out, item);
-                push_u32(&mut out, at);
+                put_u128(out, item);
+                put_u32(out, at);
             }
             None => out.push(0),
         }
         match t.subject {
             Some(subj) => {
                 out.push(1);
-                push_u128(&mut out, subj.item);
-                push_u32(&mut out, subj.count);
+                put_u128(out, subj.item);
+                put_u32(out, subj.count);
                 for &d in subj.discriminants.iter() {
-                    push_u64(&mut out, d);
+                    put_u64(out, d);
                 }
             }
             None => out.push(0),
         }
     }
+    w.end_section(out, SEC_TRAPS)?;
 
-    push_len(&mut out, built.c_text.len())?;
+    // Section 8: c_text raw bytes (no extra length prefix; section descriptor carries exact len).
+    w.start_section(out, SEC_C_TEXT)?;
     out.extend_from_slice(built.c_text.as_slice());
+    w.end_section(out, SEC_C_TEXT)?;
 
-    push_len(&mut out, declared.len())?;
-    for (item, name) in declared.iter() {
-        push_u128(&mut out, item.0);
-        push_len(&mut out, name.len())?;
-        out.extend_from_slice(name.as_slice());
+    // Section 9: declared rows.
+    w.start_section(out, SEC_DECLARED)?;
+    put_len(out, declared_len)?;
+    for i in 0..declared_len {
+        let (item, name) = declared_row(i);
+        put_u128(out, item.0);
+        put_len(out, name.len())?;
+        out.extend_from_slice(name);
     }
+    w.end_section(out, SEC_DECLARED)?;
+
+    w.finish(out);
+    Some(())
+}
+
+pub fn encode_built_lir(
+    built: &BuiltLir<SharedAlloc<'static>>,
+    declared: &[DeclaredRow],
+    alloc: SharedAlloc<'static>,
+) -> Option<Vec<u8, SharedAlloc<'static>>> {
+    let mut out: Vec<u8, SharedAlloc<'static>> = Vec::new_in(alloc);
+    encode_built_lir_with_declared_into(
+        built,
+        declared.len(),
+        |i| (declared[i].0, declared[i].1.as_slice()),
+        alloc.local(),
+        &mut out,
+    )?;
     Some(out)
 }
 
@@ -991,30 +1200,16 @@ impl fmt::Display for BuiltLirDecodeError {
     }
 }
 
-pub fn decode_built_lir(
-    bytes: &[u8],
-    alloc: SharedAlloc<'static>,
-) -> Result<(BuiltLir<SharedAlloc<'static>>, Vec<DeclaredRow, SharedAlloc<'static>>), BuiltLirDecodeError> {
-    let mut r = ByteReader::new(bytes);
-    let framing = |r: &ByteReader<'_>| BuiltLirDecodeError::Framing { at: r.at, len: bytes.len() };
-    if r.take(8).ok_or(BuiltLirDecodeError::BadMagic)? != BUILT_LIR_CACHE_MAGIC {
-        return Err(BuiltLirDecodeError::BadMagic);
-    }
-    let func_len = r.u64().and_then(|len| usize::try_from(len).ok()).ok_or_else(|| framing(&r))?;
-    let func_bytes = r.take(func_len).ok_or_else(|| framing(&r))?;
-    let func = blaze_lir::persist::read_to_func_in(func_bytes, alloc).map_err(BuiltLirDecodeError::Func)?;
-    decode_built_lir_rest(&mut r, func, alloc).ok_or_else(|| framing(&r))
-}
+fn decode_built_lir_sections_in<A: Allocator + Copy>(
+    view: BuiltLirView<'_>,
+    alloc: A,
+    decode_declared: bool,
+) -> Option<(BuiltLir<A>, Vec<(ItemKey, Vec<u8, A>), A>)> {
+    let func = blaze_lir::persist::read_to_func_in(view.func_bytes(), alloc).ok()?;
 
-/// [`decode_built_lir`] after the function: the framed tables, `None` where the framing breaks
-/// (the caller names the byte it stopped at).
-fn decode_built_lir_rest(
-    r: &mut ByteReader<'_>,
-    func: blaze_lir::Func<SharedAlloc<'static>>,
-    alloc: SharedAlloc<'static>,
-) -> Option<(BuiltLir<SharedAlloc<'static>>, Vec<DeclaredRow, SharedAlloc<'static>>)> {
+    let mut r = ByteReader::new(view.funcs_bytes());
     let funcs_len = r.len()?;
-    let mut funcs: Vec<BuiltCallee, SharedAlloc<'static>> = Vec::with_capacity_in(funcs_len, alloc);
+    let mut funcs: Vec<BuiltCallee, A> = if funcs_len > 0 { Vec::with_capacity_in(funcs_len, alloc) } else { Vec::new_in(alloc) };
     for _ in 0..funcs_len {
         match r.u8()? {
             0 => funcs.push(BuiltCallee::Symbol(r.sym()?)),
@@ -1026,16 +1221,24 @@ fn decode_built_lir_rest(
             _ => return None,
         }
     }
+    if !r.at_end() {
+        return None;
+    }
 
+    let mut r = ByteReader::new(view.statics_bytes());
     let statics_len = r.len()?;
-    let mut statics: Vec<ItemKey, SharedAlloc<'static>> = Vec::with_capacity_in(statics_len, alloc);
+    let mut statics: Vec<ItemKey, A> = if statics_len > 0 { Vec::with_capacity_in(statics_len, alloc) } else { Vec::new_in(alloc) };
     for _ in 0..statics_len {
         statics.push(ItemKey(r.u128()?));
     }
+    if !r.at_end() {
+        return None;
+    }
 
+    let mut r = ByteReader::new(view.c_statics_bytes());
     let c_statics_len = r.len()?;
-    let mut c_statics: Vec<BuiltForeignStatic, SharedAlloc<'static>> =
-        Vec::with_capacity_in(c_statics_len, alloc);
+    let mut c_statics: Vec<BuiltForeignStatic, A> =
+        if c_statics_len > 0 { Vec::with_capacity_in(c_statics_len, alloc) } else { Vec::new_in(alloc) };
     for _ in 0..c_statics_len {
         let item = ItemKey(r.u128()?);
         let start = r.u32()?;
@@ -1047,33 +1250,49 @@ fn decode_built_lir_rest(
         };
         c_statics.push(BuiltForeignStatic { item, start, len, weak });
     }
+    if !r.at_end() {
+        return None;
+    }
 
+    let mut r = ByteReader::new(view.vtables_bytes());
     let vtables_len = r.len()?;
-    let mut vtables: Vec<Symbol, SharedAlloc<'static>> = Vec::with_capacity_in(vtables_len, alloc);
+    let mut vtables: Vec<Symbol, A> = if vtables_len > 0 { Vec::with_capacity_in(vtables_len, alloc) } else { Vec::new_in(alloc) };
     for _ in 0..vtables_len {
         vtables.push(r.sym()?);
     }
+    if !r.at_end() {
+        return None;
+    }
 
+    let mut r = ByteReader::new(view.vtable_data_bytes());
     let vtable_data_len = r.len()?;
-    let mut vtable_data: Vec<(Symbol, Vec<u8, SharedAlloc<'static>>), SharedAlloc<'static>> =
-        Vec::with_capacity_in(vtable_data_len, alloc);
+    let mut vtable_data: Vec<(Symbol, Vec<u8, A>), A> =
+        if vtable_data_len > 0 { Vec::with_capacity_in(vtable_data_len, alloc) } else { Vec::new_in(alloc) };
     for _ in 0..vtable_data_len {
         let vsym = r.sym()?;
         let dlen = r.len()?;
         let dbytes = r.take(dlen)?;
-        let mut copy: Vec<u8, SharedAlloc<'static>> = Vec::with_capacity_in(dlen, alloc);
+        let mut copy: Vec<u8, A> = if dlen > 0 { Vec::with_capacity_in(dlen, alloc) } else { Vec::new_in(alloc) };
         copy.extend_from_slice(dbytes);
         vtable_data.push((vsym, copy));
     }
+    if !r.at_end() {
+        return None;
+    }
 
+    let mut r = ByteReader::new(view.tls_bytes());
     let tls_len = r.len()?;
-    let mut tls: Vec<ItemKey, SharedAlloc<'static>> = Vec::with_capacity_in(tls_len, alloc);
+    let mut tls: Vec<ItemKey, A> = if tls_len > 0 { Vec::with_capacity_in(tls_len, alloc) } else { Vec::new_in(alloc) };
     for _ in 0..tls_len {
         tls.push(ItemKey(r.u128()?));
     }
+    if !r.at_end() {
+        return None;
+    }
 
+    let mut r = ByteReader::new(view.traps_bytes());
     let traps_len = r.len()?;
-    let mut traps: Vec<TrapSource, SharedAlloc<'static>> = Vec::with_capacity_in(traps_len, alloc);
+    let mut traps: Vec<TrapSource, A> = if traps_len > 0 { Vec::with_capacity_in(traps_len, alloc) } else { Vec::new_in(alloc) };
     for _ in 0..traps_len {
         let ordinal = r.u32()?;
         let kind = trap_kind_from_byte(r.u8()?)?;
@@ -1097,27 +1316,53 @@ fn decode_built_lir_rest(
         };
         traps.push(TrapSource { ordinal, kind, site, subject });
     }
+    if !r.at_end() {
+        return None;
+    }
 
-    let c_text_len = r.len()?;
-    let c_text_slice = r.take(c_text_len)?;
-    let mut c_text: Vec<u8, SharedAlloc<'static>> = Vec::with_capacity_in(c_text_len, alloc);
+    let c_text_slice = view.c_text_bytes();
+    let mut c_text: Vec<u8, A> = if !c_text_slice.is_empty() { Vec::with_capacity_in(c_text_slice.len(), alloc) } else { Vec::new_in(alloc) };
     c_text.extend_from_slice(c_text_slice);
 
+    let mut r = ByteReader::new(view.declared_bytes());
     let declared_len = r.len()?;
-    let mut declared: Vec<DeclaredRow, SharedAlloc<'static>> = Vec::with_capacity_in(declared_len, alloc);
+    let mut declared: Vec<(ItemKey, Vec<u8, A>), A> =
+        if decode_declared && declared_len > 0 { Vec::with_capacity_in(declared_len, alloc) } else { Vec::new_in(alloc) };
     for _ in 0..declared_len {
         let item = ItemKey(r.u128()?);
         let nlen = r.len()?;
         let nslice = r.take(nlen)?;
-        let mut name: Vec<u8, SharedAlloc<'static>> = Vec::with_capacity_in(nlen, alloc);
-        name.extend_from_slice(nslice);
-        declared.push((item, name));
+        if decode_declared {
+            let mut name: Vec<u8, A> = if nlen > 0 { Vec::with_capacity_in(nlen, alloc) } else { Vec::new_in(alloc) };
+            name.extend_from_slice(nslice);
+            declared.push((item, name));
+        }
     }
     if !r.at_end() {
         return None;
     }
 
     Some((BuiltLir { func, funcs, statics, c_statics, vtables, vtable_data, tls, traps, c_text }, declared))
+}
+
+/// Decodes a `BLZLIR03` cached LIR payload (skipping `declared` allocations) into any allocator `A`.
+pub fn decode_built_lir_body_in<A: Allocator + Copy>(
+    bytes: &[u8],
+    alloc: A,
+) -> Option<BuiltLir<A>> {
+    let view = BuiltLirView::open(bytes).ok()?;
+    decode_built_lir_sections_in(view, alloc, false).map(|(built, _)| built)
+}
+
+pub fn decode_built_lir(
+    bytes: &[u8],
+    alloc: SharedAlloc<'static>,
+) -> Result<(BuiltLir<SharedAlloc<'static>>, Vec<DeclaredRow, SharedAlloc<'static>>), BuiltLirDecodeError> {
+    let view = BuiltLirView::open(bytes)?;
+    // Verify `func` first so malformed LIR reports `BuiltLirDecodeError::Func` explicitly.
+    let _ = blaze_lir::persist::read_to_func_in(view.func_bytes(), alloc).map_err(BuiltLirDecodeError::Func)?;
+    decode_built_lir_sections_in(view, alloc, true)
+        .ok_or(BuiltLirDecodeError::Framing { at: bytes.len(), len: bytes.len() })
 }
 
 /// Hash domain for canonical pre-emit LIR content-hash dedup (Unlock #1 Phase 1).
@@ -1300,8 +1545,8 @@ pub(super) fn hash_built_lir_for_dedup(
 }
 
 /// Zero-copy, zero-`BuiltLir`-decode canonical BLAKE3 pre-emit dedup hash directly over raw
-/// `BLZLIR02` mmap bytes (bit-identical to [`hash_built_lir_for_dedup`]).
-#[expect(clippy::too_many_arguments, reason = "zero-copy BLZLIR02 pre-emit content hash over raw mmap slice, flags, self symbol, adj callees, optional Pass-2 alias map, and bump scratch")]
+/// `BLZLIR03` 16-byte-aligned mmap section slices (bit-identical to [`hash_built_lir_for_dedup`]).
+#[expect(clippy::too_many_arguments, reason = "zero-copy BLZLIR03 pre-emit content hash over raw mmap slice, flags, self symbol, adj callees, optional Pass-2 alias map, and bump scratch")]
 pub(super) fn hash_blzlir02_bytes_for_dedup(
     bytes: &[u8],
     self_sym: Symbol,
@@ -1311,72 +1556,10 @@ pub(super) fn hash_blzlir02_bytes_for_dedup(
     alias_map: Option<&Map<[u8; 32], Symbol, FixedState, SharedAlloc<'static>>>,
     scratch: Alloc<'_>,
 ) -> Option<PreEmitLirHash> {
-    let mut r = ByteReader::new(bytes);
-    if r.take(8)? != BUILT_LIR_CACHE_MAGIC {
-        return None;
-    }
-    let func_len_u64 = r.u64()?;
-    let func_len = usize::try_from(func_len_u64).ok()?;
-    let func_bytes = r.take(func_len)?;
-
-    let funcs_start = r.at;
-    let funcs_len = r.len()?;
-    for _ in 0..funcs_len {
-        match r.u8()? {
-            0 => {
-                let _ = r.take(32)?;
-            }
-            1 => {
-                let _ = r.take(8)?;
-            }
-            _ => return None,
-        }
-    }
-
-    let statics_start = r.at;
-    let statics_len = r.len()?;
-    let _ = r.take(statics_len.checked_mul(16)?)?;
-    let statics_end = r.at;
-
-    let c_statics_start = r.at;
-    let c_statics_len = r.len()?;
-    let _ = r.take(c_statics_len.checked_mul(25)?)?;
-
-    // `vtables`, `vtable_data`, `tls`, and `traps` are already in exact canonical wire order!
-    let vtables_to_traps_start = r.at;
-    let vtables_len = r.len()?;
-    let _ = r.take(vtables_len.checked_mul(32)?)?;
-    let vtable_data_len = r.len()?;
-    for _ in 0..vtable_data_len {
-        let _ = r.take(32)?;
-        let dlen = r.len()?;
-        let _ = r.take(dlen)?;
-    }
-    let tls_len = r.len()?;
-    let _ = r.take(tls_len.checked_mul(16)?)?;
-    let traps_len = r.len()?;
-    for _ in 0..traps_len {
-        let _ = r.take(4)?; // ordinal
-        let _ = trap_kind_from_byte(r.u8()?)?; // kind
-        match r.u8()? {
-            0 => {}
-            1 => {
-                let _ = r.take(20)?; // item: u128 + at: u32
-            }
-            _ => return None,
-        }
-        match r.u8()? {
-            0 => {}
-            1 => {
-                let _ = r.take(16 + 4 + 64)?; // item + count + 8*u64
-            }
-            _ => return None,
-        }
-    }
-    let vtables_to_traps_end = r.at;
-
-    let c_text_len = r.len()?;
-    let c_text = r.take(c_text_len)?;
+    let view = BuiltLirView::open(bytes).ok()?;
+    let func_bytes = view.func_bytes();
+    let func_len_u64 = u64::try_from(func_bytes.len()).ok()?;
+    let c_text = view.c_text_bytes();
 
     let mut h = blaze_ids::Hasher::new(PRE_EMIT_LIR_DEDUP_DOMAIN);
     h.update(&[u8::from(is_workspace), u8::from(is_lir_only)]);
@@ -1386,8 +1569,9 @@ pub(super) fn hash_blzlir02_bytes_for_dedup(
     let mut is_self_recursive = false;
     let mut used_alias = false;
 
-    let mut fr = ByteReader::new(bytes.get(funcs_start..statics_start)?);
+    let mut fr = ByteReader::new(view.funcs_bytes());
     let flen_u32 = fr.u32()?;
+    let funcs_len = usize::try_from(flen_u32).ok()?;
     h.update(&flen_u32.to_le_bytes());
     for _ in 0..funcs_len {
         match fr.u8()? {
@@ -1422,11 +1606,15 @@ pub(super) fn hash_blzlir02_bytes_for_dedup(
             _ => return None,
         }
     }
+    if !fr.at_end() {
+        return None;
+    }
 
-    h.update(bytes.get(statics_start..statics_end)?);
+    h.update(view.statics_bytes());
 
-    let mut csr = ByteReader::new(bytes.get(c_statics_start..vtables_to_traps_start)?);
+    let mut csr = ByteReader::new(view.c_statics_bytes());
     let cslen_u32 = csr.u32()?;
+    let c_statics_len = usize::try_from(cslen_u32).ok()?;
     h.update(&cslen_u32.to_le_bytes());
     for _ in 0..c_statics_len {
         let item_bytes = csr.take(16)?;
@@ -1440,8 +1628,15 @@ pub(super) fn hash_blzlir02_bytes_for_dedup(
         h.update(text);
         h.update(&[weak]);
     }
+    if !csr.at_end() {
+        return None;
+    }
 
-    h.update(bytes.get(vtables_to_traps_start..vtables_to_traps_end)?);
+    // `vtables`, `vtable_data`, `tls`, and `traps` are already in exact canonical wire order!
+    h.update(view.vtables_bytes());
+    h.update(view.vtable_data_bytes());
+    h.update(view.tls_bytes());
+    h.update(view.traps_bytes());
 
     let adj_used_alias = with alloc = scratch {
         hash_adj_callees_into(&mut h, self_sym, adj_callee_syms, alias_map)
@@ -2950,6 +3145,10 @@ mod tests {
         assert_eq!(dec_declared[0].0, declared[0].0);
         assert_eq!(dec_declared[0].1.as_slice(), declared[0].1.as_slice());
 
+        // Verify zero-copy `BuiltLirView::open` directly over the 16-byte-aligned sections.
+        let view = BuiltLirView::open(encoded.as_slice()).expect("BuiltLirView::open succeeds");
+        assert_eq!(view.c_text_bytes(), built.c_text.as_slice());
+
         // Rule 3: truncated or corrupted payloads are refused with their cause named.
         let short = encoded.len() - 1;
         assert!(matches!(
@@ -2962,7 +3161,7 @@ mod tests {
         // The function's own refusal is kept: its record's first header byte flipped reads as
         // `Func` (blaze-format's `open_as` refuses it), not as framing.
         let mut bad_func = encoded.as_slice().to_vec();
-        bad_func[16] ^= 0xFF;
+        bad_func[blaze_lir::persist::section_header_len(BUILT_LIR_SECTIONS)] ^= 0xFF;
         assert!(matches!(decode_built_lir(&bad_func, shared), Err(BuiltLirDecodeError::Func(_))));
     }
 }

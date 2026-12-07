@@ -1500,6 +1500,32 @@ impl<'a> PortableTys<'a> {
         }
     }
 
+    /// An empty table pre-sized for decoding a verified `CheckedRecord`, avoiding repeated
+    /// reallocations and rehashes when `nodes`/`lists`/`list_rows` are non-empty.
+    pub(crate) fn with_capacity_in(nodes: usize, lists: usize, list_rows: usize, alloc: Alloc<'a>) -> PortableTys<'a> {
+        let mut node_index = HashMap::new_in(alloc);
+        if nodes > 0 {
+            node_index.reserve(nodes);
+        }
+        PortableTys {
+            base: None,
+            alloc,
+            own: Own::Owned {
+                nodes: if nodes > 0 { Vec::with_capacity_in(nodes, alloc) } else { Vec::new_in(alloc) },
+                lists: if lists > 0 { Vec::with_capacity_in(lists, alloc) } else { Vec::new_in(alloc) },
+                record_schemas: Vec::new_in(alloc),
+                record_names: Vec::new_in(alloc),
+                record_defaults: Vec::new_in(alloc),
+                index: OwnIndex {
+                    node_index,
+                    record_defaults_index: HashMap::new_in(alloc),
+                    list_index: ListIndex::new_in(alloc),
+                    list_rows: if list_rows > 0 { Vec::with_capacity_in(list_rows, alloc) } else { Vec::new_in(alloc) },
+                },
+            },
+        }
+    }
+
     /// An empty table over the caller's [`Stable`] columns (empty when handed in), interned
     /// through `&self` too ([`PortableTys::intern_shared`]); its index in `alloc`.
     pub fn new_stable(

@@ -1696,6 +1696,96 @@ enum Held<'a> {
     Paged { shelf: &'a ImplShelf, source: &'a dyn ShelfSource, opened: RefCell<AVec<'a, FramedView<'a>>> },
 }
 
+/// Group-shared, immutable, lock-free (`Send + Sync`) inverted index over all linked crates'
+/// `NoImplsOf` records, built ONCE per member group across all worker threads instead of
+/// rebuilding `AnyFilterCache` 32× per stretch (Rule 100).
+pub struct SharedAnyFilter {
+    linked: Vec<(CrateItemKey, usize), blaze_own::SharedAlloc<'static>>,
+    krate_ids: Vec<(u128, [u8; 16]), blaze_own::SharedAlloc<'static>>,
+    all_unread_reads: Vec<BucketRead, blaze_own::SharedAlloc<'static>>,
+    unread_positions: Vec<usize, blaze_own::SharedAlloc<'static>>,
+    by_trait_mark: blaze_hash::Map<u64, Vec<usize, blaze_own::SharedAlloc<'static>>, blaze_hash::FixedState, blaze_own::SharedAlloc<'static>>,
+    by_bucket_mark: blaze_hash::Map<u64, Vec<usize, blaze_own::SharedAlloc<'static>>, blaze_hash::FixedState, blaze_own::SharedAlloc<'static>>,
+}
+
+impl SharedAnyFilter {
+    /// Builds one immutable `SharedAnyFilter` over `linked` crates from `shelf` (and optional
+    /// paging `source`) in `alloc`.
+    pub fn build(
+        shelf: &ImplShelf,
+        source: Option<&dyn ShelfSource>,
+        linked: &[(CrateItemKey, usize)],
+        alloc: blaze_own::SharedAlloc<'static>,
+    ) -> Result<Self, TablesReadError> {
+        let local = alloc.local();
+        let tables = match source {
+            Some(src) => TableSet::paged(shelf, src, local),
+            None => TableSet::lent(shelf, local),
+        };
+        let mut linked_copy: Vec<(CrateItemKey, usize), blaze_own::SharedAlloc<'static>> =
+            Vec::with_capacity_in(linked.len(), alloc);
+        linked_copy.extend_from_slice(linked);
+        let mut krate_ids: Vec<(u128, [u8; 16]), blaze_own::SharedAlloc<'static>> =
+            Vec::with_capacity_in(linked.len(), alloc);
+        let mut all_unread_reads: Vec<BucketRead, blaze_own::SharedAlloc<'static>> =
+            Vec::with_capacity_in(linked.len(), alloc);
+        let mut unread_positions: Vec<usize, blaze_own::SharedAlloc<'static>> = Vec::new_in(alloc);
+        let mut by_trait_mark: blaze_hash::Map<
+            u64,
+            Vec<usize, blaze_own::SharedAlloc<'static>>,
+            blaze_hash::FixedState,
+            blaze_own::SharedAlloc<'static>,
+        > = blaze_hash::Map::new(blaze_hash::MapOpts { hasher: blaze_hash::FixedState, alloc, capacity: None });
+        let mut by_bucket_mark: blaze_hash::Map<
+            u64,
+            Vec<usize, blaze_own::SharedAlloc<'static>>,
+            blaze_hash::FixedState,
+            blaze_own::SharedAlloc<'static>,
+        > = blaze_hash::Map::new(blaze_hash::MapOpts { hasher: blaze_hash::FixedState, alloc, capacity: None });
+
+        for (pos, &(key, _)) in linked.iter().enumerate() {
+            let filter = read_no_impls_of(&tables, key)?;
+            let krate_id = first16(key.0);
+            krate_ids.push((krate_id, krate_id.to_be_bytes()));
+            let has_unread = filter.has_unread();
+            all_unread_reads.push(BucketRead {
+                krate: krate_id,
+                bucket: ProbeName::UNREAD.fact,
+                answer: u64::from(has_unread),
+            });
+            if has_unread {
+                unread_positions.push(pos);
+            } else {
+                for &mark in filter.trait_marks() {
+                    by_trait_mark
+                        .entry(mark)
+                        .or_insert_with(|| Vec::new_in(alloc))
+                        .push(pos);
+                }
+            }
+            for &bmark in filter.bucket_marks() {
+                by_bucket_mark
+                    .entry(bmark)
+                    .or_insert_with(|| Vec::new_in(alloc))
+                    .push(pos);
+            }
+        }
+        Ok(Self {
+            linked: linked_copy,
+            krate_ids,
+            all_unread_reads,
+            unread_positions,
+            by_trait_mark,
+            by_bucket_mark,
+        })
+    }
+
+    #[inline]
+    pub fn linked(&self) -> &[(CrateItemKey, usize)] {
+        self.linked.as_slice()
+    }
+}
+
 /// Stretch-level inverted index over linked crates' `NoImplsOf` records, shared across every
 /// body checked through one [`TableSet`]. Decodes each crate's `NoImplsOfView` once per stretch
 /// (invalidated on [`TableSet::put`]) and caches per-trait and per-bucket-mark holder lists.
@@ -1726,6 +1816,8 @@ pub struct TableSet<'a> {
     probes: RefCell<Covariant<'a, Map<ProbeKey, ProbeName>>>,
     probe_derivations: Cell<usize>,
     any_cache: RefCell<Option<AnyFilterCache<'a>>>,
+    shared_any: Option<&'a SharedAnyFilter>,
+    shared_traits: RefCell<Covariant<'a, Map<LibKey, CachedTraitAny<'a>>>>,
     alloc: Alloc<'a>,
 }
 
@@ -1811,6 +1903,13 @@ impl<'a> TableSet<'a> {
         Ok((one.directory(), one.no_impls_of(), found))
     }
 
+    /// Attaches a group-shared immutable [`SharedAnyFilter`] so this worker's `TableSet` skips
+    /// per-stretch `NoImplsOf` decoding and inverted-index construction completely.
+    pub fn with_shared_any(mut self, shared: &'a SharedAnyFilter) -> Self {
+        self.shared_any = Some(shared);
+        self
+    }
+
     fn reader(held: Held<'a>, alloc: Alloc<'a>) -> Self {
         Self {
             held,
@@ -1819,6 +1918,8 @@ impl<'a> TableSet<'a> {
             probes: RefCell::new(Covariant::new(Map::new(), alloc)),
             probe_derivations: Cell::new(0),
             any_cache: RefCell::new(None),
+            shared_any: None,
+            shared_traits: RefCell::new(Covariant::new(Map::new(), alloc)),
             alloc,
         }
     }
@@ -1886,12 +1987,27 @@ impl<'a> TableSet<'a> {
         out_holders: &mut AVec<'_, (CrateItemKey, usize)>,
         out_reads: &mut AVec<'_, TableRead>,
     ) -> Result<(), TablesReadError> {
+        let cell = bucket_cell(hash);
+        if let Some(shared) = self.shared_any
+            && shared.linked.as_slice() == linked
+        {
+            for &(_, krate_bytes) in shared.krate_ids.iter() {
+                out_reads.push(TableRead::Impls { krate: krate_bytes, bucket: cell });
+            }
+            if let Some(positions) = shared.by_bucket_mark.get(&hash.mark()) {
+                for &pos in positions.iter() {
+                    if let Some(&pair) = shared.linked.as_slice().get(pos) {
+                        out_holders.push(pair);
+                    }
+                }
+            }
+            return Ok(());
+        }
         self.ensure_any_cache(linked)?;
         let guard = self.any_cache.borrow();
         let Some(cache) = guard.as_ref() else {
             return Err(TablesReadError::NoCrateKey { krate: 0 });
         };
-        let cell = bucket_cell(hash);
         for &(_, krate_bytes) in cache.krate_ids.iter() {
             out_reads.push(TableRead::Impls { krate: krate_bytes, bucket: cell });
         }
@@ -1910,6 +2026,11 @@ impl<'a> TableSet<'a> {
         linked: &[(CrateItemKey, usize)],
         f: impl FnOnce(&[(u128, [u8; 16])], &[BucketRead]) -> R,
     ) -> Result<R, TablesReadError> {
+        if let Some(shared) = self.shared_any
+            && shared.linked.as_slice() == linked
+        {
+            return Ok(f(shared.krate_ids.as_slice(), shared.all_unread_reads.as_slice()));
+        }
         self.ensure_any_cache(linked)?;
         let guard = self.any_cache.borrow();
         let Some(cache) = guard.as_ref() else {
@@ -1924,6 +2045,51 @@ impl<'a> TableSet<'a> {
         lib_trait: LibKey,
         f: impl FnOnce(&[(u128, [u8; 16])], ProbeName, &[CrateItemKey], &[usize], &[BucketRead]) -> R,
     ) -> Result<R, TablesReadError> {
+        if let Some(shared) = self.shared_any
+            && shared.linked.as_slice() == linked
+        {
+            let need_build = !self.shared_traits.borrow().contains_key(&lib_trait);
+            if need_build {
+                let name = self.probe(Probe::Trait(lib_trait));
+                let mark = blaze_impls::trait_mark(lib_trait);
+                let alloc = self.alloc;
+                let mut reads = with alloc = alloc { Covariant::new(CapVec::with_capacity(shared.linked.len()), alloc) };
+                for &(krate_id, _) in shared.krate_ids.iter() {
+                    with alloc = alloc { reads.push(BucketRead { krate: krate_id, bucket: name.fact, answer: 0 }); }
+                }
+                let marked: &[usize] = shared.by_trait_mark.get(&mark).map_or(&[], |v| v.as_slice());
+                let unread: &[usize] = shared.unread_positions.as_slice();
+                let mut crates = with alloc = alloc { Covariant::new(CapVec::with_capacity(unread.len() + marked.len()), alloc) };
+                let mut indexes = with alloc = alloc { Covariant::new(CapVec::with_capacity(unread.len() + marked.len()), alloc) };
+                let (mut ui, mut mi) = (0usize, 0usize);
+                while ui < unread.len() || mi < marked.len() {
+                    let pos = match (unread.get(ui), marked.get(mi)) {
+                        (Some(&u), Some(&m)) if u < m => { ui += 1; u }
+                        (Some(&u), Some(&m)) if m < u => { mi += 1; m }
+                        (Some(&u), Some(_)) => { ui += 1; mi += 1; u }
+                        (Some(&u), None) => { ui += 1; u }
+                        (None, Some(&m)) => { mi += 1; m }
+                        (None, None) => break,
+                    };
+                    if let Some(row) = reads.as_mut_slice().get_mut(pos) {
+                        row.answer = 1;
+                    }
+                    if let Some(&(key, krate)) = shared.linked.as_slice().get(pos) {
+                        with alloc = alloc { crates.push(key); }
+                        with alloc = alloc { indexes.push(krate); }
+                    }
+                }
+                let mut guard = self.shared_traits.borrow_mut();
+                with alloc = alloc {
+                    guard.insert(lib_trait, CachedTraitAny { name, crates, indexes, reads });
+                }
+            }
+            let guard = self.shared_traits.borrow();
+            let Some(entry) = guard.get().0.get(&lib_trait) else {
+                return Err(TablesReadError::NoCrateKey { krate: 0 });
+            };
+            return Ok(f(shared.krate_ids.as_slice(), entry.name, &entry.crates, &entry.indexes, &entry.reads));
+        }
         self.ensure_any_cache(linked)?;
         let need_build = self.any_cache.borrow().as_ref().is_some_and(|c| !c.traits.contains_key(&lib_trait));
         if need_build {
@@ -2121,19 +2287,28 @@ fn first_read<A: core::alloc::Allocator>(words: &mut Vec<u64, A>, ProbeId(id): P
     first
 }
 
-/// A union for one list of reads, with one bit per dense name in each crate.
-/// A lookup supplies the crate's index. A consumer of portable rows interns the crate
-/// half as well, including the graph-wide incoherence fact.
+/// A compact bitset union for one list of impl reads, with a flat 1-word-per-crate fast path
+/// (~1 ns/probe, zero nested `Vec` allocs for the first 64 distinct bucket probes) and lazy
+/// overflow for mega-bodies past 64 distinct probes.
 pub struct BucketReadUnion<A: core::alloc::Allocator + Copy> {
     cells: blaze_hash::IndexSet<u128, A>,
     crate_keys: blaze_hash::IndexSet<u128, A>,
-    words: Vec<Vec<u64, A>, A>,
+    /// Inline 64-bit mask per crate index for probe IDs `0..64` (1 array load, ~1 ns/probe).
+    fast_words: Vec<u64, A>,
+    /// Lazy overflow words per crate for probe IDs `>= 64` (empty for 99%+ of bodies).
+    overflow: Vec<Vec<u64, A>, A>,
     alloc: A,
 }
 
 impl<A: core::alloc::Allocator + Copy> BucketReadUnion<A> {
     pub fn new(alloc: A) -> Self {
-        Self { cells: blaze_hash::IndexSet::new_in(alloc), crate_keys: blaze_hash::IndexSet::new_in(alloc), words: Vec::new_in(alloc), alloc }
+        Self {
+            cells: blaze_hash::IndexSet::new_in(alloc),
+            crate_keys: blaze_hash::IndexSet::new_in(alloc),
+            fast_words: Vec::new_in(alloc),
+            overflow: Vec::new_in(alloc),
+            alloc,
+        }
     }
 
     /// Keep each impl dependency once for the group. Other read kinds pass through.
@@ -2158,12 +2333,23 @@ impl<A: core::alloc::Allocator + Copy> BucketReadUnion<A> {
         ProbeId(self.cells.insert_full(cell).0)
     }
 
+    #[inline]
     fn mark(&mut self, krate: usize, id: ProbeId) -> bool {
-        if self.words.len() <= krate {
-            let alloc = self.alloc;
-            self.words.resize_with(krate + 1, || Vec::new_in(alloc));
+        if id.0 < 64 {
+            if self.fast_words.len() <= krate {
+                self.fast_words.resize(krate + 1, 0u64);
+            }
+            let bit = 1u64 << id.0;
+            let word = &mut self.fast_words[krate];
+            let first = (*word & bit) == 0;
+            *word |= bit;
+            return first;
         }
-        first_read(&mut self.words[krate], id)
+        if self.overflow.len() <= krate {
+            let alloc = self.alloc;
+            self.overflow.resize_with(krate + 1, || Vec::new_in(alloc));
+        }
+        first_read(&mut self.overflow[krate], ProbeId(id.0 - 64))
     }
 }
 

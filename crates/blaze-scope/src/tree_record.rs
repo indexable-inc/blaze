@@ -26,7 +26,8 @@ use blaze_own::{AVec, Alloc};
 use crate::task::{Variant, WalkRow};
 
 const MAGIC: [u8; 4] = *b"BZMT";
-const VERSION: u32 = 5;
+const VERSION: u32 = 6;
+const ALIGN: usize = 16;
 const NONE: u32 = u32::MAX;
 
 /// One module of the tree, root first, each after its parent (the walk's order).
@@ -175,6 +176,8 @@ impl<'r> TreeRecord<'r> {
             out.str(t, "tool")?;
         }
         out.u32(self.crate_root.len(), "crate root")?;
+        let pad = out.bytes.len().next_multiple_of(ALIGN) - out.bytes.len();
+        out.bytes.resize(out.bytes.len() + pad, 0);
         out.bytes.extend_from_slice(self.crate_root);
         out.u32(self.modules.len(), "modules")?;
         for m in self.modules.iter() {
@@ -244,6 +247,10 @@ impl<'r> TreeRecord<'r> {
             tools.push(text(&mut r)?);
         }
         let len = count(&mut r)?;
+        let pad = r.at().next_multiple_of(ALIGN) - r.at();
+        if r.take(pad).map_err(TreeRecordError::Short)?.iter().any(|&b| b != 0) {
+            return Err(TreeRecordError::Malformed { what: "crate root alignment pad" });
+        }
         let crate_root = r.take(len).map_err(TreeRecordError::Short)?;
         let n = count(&mut r)?;
         // Each module takes more than 32 bytes: a count past that is a short record, not memory.

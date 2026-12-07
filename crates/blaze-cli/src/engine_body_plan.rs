@@ -1464,6 +1464,9 @@ pub(crate) struct OpenedHeldBodies<'a> {
 }
 
 impl<'a> OpenedHeldBodies<'a> {
+    pub(crate) fn clone_view(&self) -> Self {
+        Self { parts: self.parts, held_bodies: self.held_bodies, tree_bytes: self.tree_bytes }
+    }
     /// Opens a verified [`OpenedHeldBodies`] directly from `parts` and `snapshot` in O(1)
     /// (Rule 74: checks `BZHB` v1 header/alignment/bounds once without faulting row pages).
     pub(crate) fn open_from_parts(
@@ -1524,7 +1527,6 @@ impl<'a> OpenedHeldBodies<'a> {
         self.parts
     }
 
-    #[allow(dead_code, reason = "accessor for aligned BZMT v5 tree record bytes")]
     pub(crate) fn tree_bytes(&self) -> &'a [u8] {
         self.tree_bytes
     }
@@ -1537,7 +1539,6 @@ impl<'a> OpenedHeldBodies<'a> {
     /// Solves one held body's `BodyScope` directly from persisted records (`RecordHost` +
     /// `HeldBodiesRecord`) via [`blaze_scope::body_scope::body_scope_from_records`].
     /// Returns `Ok(None)` when `body` is not a held body of this crate.
-    #[allow(dead_code, reason = "wired through RecordBodyScopes and D189 body-scope resolution")]
     #[expect(clippy::too_many_arguments, reason = "record-backed BodyScope inputs, each named")]
     pub(crate) fn solve_body_scope<S: blaze_scope::resolve::SourceTexts<'a>>(
         &self,

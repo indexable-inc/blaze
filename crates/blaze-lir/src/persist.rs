@@ -159,3 +159,165 @@ impl<A: core::alloc::Allocator + Send + Sync + 'static> Persist for Func<A> {
         Ok(view)
     }
 }
+
+// ---- 16-byte-aligned zero-copy section table container (`BLZLIR03`) --------------------------
+
+/// Required alignment of every section in a persisted LIR container (`blaze_format::ALIGN` = 16).
+pub const SECTION_ALIGN: usize = blaze_format::ALIGN;
+
+/// Header size in bytes for a container with `N` sections:
+/// `magic (8B) | section_count (u32) | flags (u32) | N × (offset: u64, len: u64)`.
+pub const fn section_header_len(sections: usize) -> usize {
+    16 + sections * 16
+}
+
+/// Why a 16-byte-aligned LIR section table refused to open (Rule 3, Rule 74).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum SectionTableError {
+    /// Input shorter than the 16-byte fixed prefix or the section table header.
+    Short { at: usize, len: usize },
+    /// Leading 8-byte magic did not match the expected magic.
+    BadMagic,
+    /// Header section count did not match `N`, or reserved `flags` was non-zero.
+    BadHeader { sections: u32, flags: u32 },
+    /// Section `index` did not start at `prev_end.next_multiple_of(16)` or had non-zero pad bytes.
+    Misaligned { index: usize, offset: u64, expected: u64 },
+    /// Section `index` exceeded the buffer length.
+    OutOfBounds { index: usize, end: u64, len: usize },
+    /// Unexpected bytes after the last section.
+    Trailing { end: u64, len: usize },
+}
+
+impl core::fmt::Display for SectionTableError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match *self {
+            Self::Short { at, len } => write!(f, "section table truncated at byte {at} of {len}"),
+            Self::BadMagic => write!(f, "section table magic mismatch"),
+            Self::BadHeader { sections, flags } => write!(f, "section table header invalid (sections={sections}, flags={flags})"),
+            Self::Misaligned { index, offset, expected } => write!(f, "section {index} at {offset} (expected 16B-aligned {expected} with zero padding)"),
+            Self::OutOfBounds { index, end, len } => write!(f, "section {index} ends at {end} past buffer len {len}"),
+            Self::Trailing { end, len } => write!(f, "section table has trailing bytes after {end} (len {len})"),
+        }
+    }
+}
+
+impl core::error::Error for SectionTableError {}
+
+/// Zero-copy verified view over an `N`-section 16-byte-aligned container (zero heap allocations).
+#[derive(Clone, Copy, Debug)]
+pub struct SectionTableView<'a, const N: usize> {
+    bytes: &'a [u8],
+    ranges: [(usize, usize); N],
+}
+
+impl<'a, const N: usize> SectionTableView<'a, N> {
+    /// Opens and strictly verifies all `N` section descriptors, 16-byte alignment, zero padding,
+    /// and exact buffer length in O(N) with zero heap allocations.
+    pub fn open(bytes: &'a [u8], magic: &[u8; 8]) -> Result<Self, SectionTableError> {
+        let hdr_len = section_header_len(N);
+        if bytes.len() < 8 {
+            return Err(SectionTableError::Short { at: 0, len: bytes.len() });
+        }
+        if &bytes[..8] != magic {
+            return Err(SectionTableError::BadMagic);
+        }
+        if bytes.len() < hdr_len {
+            return Err(SectionTableError::Short { at: hdr_len, len: bytes.len() });
+        }
+        let section_count = u32::from_le_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]);
+        let flags = u32::from_le_bytes([bytes[12], bytes[13], bytes[14], bytes[15]]);
+        if section_count as usize != N || flags != 0 {
+            return Err(SectionTableError::BadHeader { sections: section_count, flags });
+        }
+        let mut ranges = [(0usize, 0usize); N];
+        let mut prev_end = hdr_len as u64;
+        for (i, slot) in ranges.iter_mut().enumerate() {
+            let desc = 16 + i * 16;
+            let off = u64::from_le_bytes([
+                bytes[desc], bytes[desc + 1], bytes[desc + 2], bytes[desc + 3],
+                bytes[desc + 4], bytes[desc + 5], bytes[desc + 6], bytes[desc + 7],
+            ]);
+            let len = u64::from_le_bytes([
+                bytes[desc + 8], bytes[desc + 9], bytes[desc + 10], bytes[desc + 11],
+                bytes[desc + 12], bytes[desc + 13], bytes[desc + 14], bytes[desc + 15],
+            ]);
+            let expected = prev_end.next_multiple_of(SECTION_ALIGN as u64);
+            if off != expected {
+                return Err(SectionTableError::Misaligned { index: i, offset: off, expected });
+            }
+            let Some(end) = off.checked_add(len) else {
+                return Err(SectionTableError::OutOfBounds { index: i, end: u64::MAX, len: bytes.len() });
+            };
+            if end > bytes.len() as u64 {
+                return Err(SectionTableError::OutOfBounds { index: i, end, len: bytes.len() });
+            }
+            let pad_start = usize::try_from(prev_end).map_err(|_| SectionTableError::OutOfBounds { index: i, end: prev_end, len: bytes.len() })?;
+            let start_u = usize::try_from(off).map_err(|_| SectionTableError::OutOfBounds { index: i, end: off, len: bytes.len() })?;
+            let end_u = usize::try_from(end).map_err(|_| SectionTableError::OutOfBounds { index: i, end, len: bytes.len() })?;
+            if bytes[pad_start..start_u].iter().any(|&b| b != 0) {
+                return Err(SectionTableError::Misaligned { index: i, offset: off, expected });
+            }
+            *slot = (start_u, end_u);
+            prev_end = end;
+        }
+        if prev_end != bytes.len() as u64 {
+            return Err(SectionTableError::Trailing { end: prev_end, len: bytes.len() });
+        }
+        Ok(Self { bytes, ranges })
+    }
+
+    /// Direct zero-copy slice of section `index` inside the mapped buffer.
+    #[inline]
+    pub fn section(&self, index: usize) -> &'a [u8] {
+        let (start, end) = self.ranges[index];
+        &self.bytes[start..end]
+    }
+}
+
+/// In-place builder for an `N`-section 16-byte-aligned container header.
+pub struct SectionTableWriter<const N: usize> {
+    base: usize,
+    ranges: [(u64, u64); N],
+}
+
+impl<const N: usize> SectionTableWriter<N> {
+    /// Reserves the 16-byte-aligned header (`magic + count + flags + N descriptors`) in `out`.
+    pub fn begin<A: core::alloc::Allocator>(out: &mut blaze_own::Vec<u8, A>, magic: &[u8; 8]) -> Option<Self> {
+        let base = out.len();
+        let count_u32 = u32::try_from(N).ok()?;
+        let hdr_len = section_header_len(N);
+        out.reserve(hdr_len);
+        out.extend_from_slice(magic);
+        out.extend_from_slice(&count_u32.to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.resize(base.checked_add(hdr_len)?, 0);
+        Some(Self { base, ranges: [(0, 0); N] })
+    }
+
+    /// Pads `out` (relative to `begin`) to a 16-byte boundary and records section `index`'s start.
+    #[inline]
+    pub fn start_section<A: core::alloc::Allocator>(&mut self, out: &mut blaze_own::Vec<u8, A>, index: usize) -> Option<usize> {
+        let rel = out.len().checked_sub(self.base)?;
+        let aligned = rel.next_multiple_of(SECTION_ALIGN);
+        out.resize(self.base.checked_add(aligned)?, 0);
+        self.ranges[index].0 = u64::try_from(aligned).ok()?;
+        Some(out.len())
+    }
+
+    /// Records section `index`'s exact byte length after writing its payload.
+    #[inline]
+    pub fn end_section<A: core::alloc::Allocator>(&mut self, out: &blaze_own::Vec<u8, A>, index: usize) -> Option<()> {
+        let rel = u64::try_from(out.len().checked_sub(self.base)?).ok()?;
+        self.ranges[index].1 = rel.checked_sub(self.ranges[index].0)?;
+        Some(())
+    }
+
+    /// Patches the `(offset, len)` descriptors into the header reserved at `begin`.
+    pub fn finish<A: core::alloc::Allocator>(self, out: &mut blaze_own::Vec<u8, A>) {
+        for (i, (off, len)) in self.ranges.into_iter().enumerate() {
+            let desc = self.base + 16 + i * 16;
+            out[desc..desc + 8].copy_from_slice(&off.to_le_bytes());
+            out[desc + 8..desc + 16].copy_from_slice(&len.to_le_bytes());
+        }
+    }
+}

@@ -1890,6 +1890,354 @@ pub fn emit_safety_witness_with_linear<'a, F: Allocator>(
     }
 }
 
+/// Zero-allocation O(S) linear fast-path move + borrow + TCB certificate verifier for trivial
+/// acyclic straight-line bodies (no loops, no branches/joins, no subset/reborrow edges, no
+/// placeholder outlives constraints, single-assignment loan owners).
+///
+/// Returns `Some(FlowSafetyProof)` ONLY when the body is mathematically proven move-safe and
+/// borrow-safe under exact point-by-point initialization and NLL loan liveness. Any non-trivial
+/// CFG, subset/reborrow flow, placeholder, `&out`, or candidate move/borrow violation returns
+/// `None` so the caller runs the full `moves` + `loans` (tier one / Polonius tier two) +
+/// `certify_flow` pipeline with identical diagnostics and `LoanParts` (Rule 4).
+pub(crate) fn try_certify_linear_flow<F: Allocator>(flow: &Flow<F>) -> Option<FlowSafetyProof> {
+    const MAX_BLOCKS: usize = 64;
+    const MAX_STMTS: usize = 256;
+    const MAX_LOCALS: usize = 64;
+    const MAX_PLACES: usize = 64;
+    const MAX_LOANS: usize = 32;
+
+    let num_blocks = flow.blocks.len();
+    let num_points = flow.stmts.len();
+    let num_places = flow.places.len();
+    let num_loans = flow.loans.len();
+    let num_locals = usize::try_from(flow.locals).ok()?;
+    let num_origins = usize::try_from(flow.origins).ok()?;
+
+    if num_blocks == 0
+        || num_points == 0
+        || num_blocks > MAX_BLOCKS
+        || num_points > MAX_STMTS
+        || num_locals > MAX_LOCALS
+        || num_places > MAX_PLACES
+        || num_loans > MAX_LOANS
+        || flow.placeholder.len() != num_origins
+        || !flow.subsets.is_empty()
+        || !flow.known.is_empty()
+        || !flow.out_params.is_empty()
+        || flow.placeholder.iter().any(|&p| p)
+        || flow.loans.iter().any(|l| {
+            l.kind == BorrowKind::Out
+                || l.origin.index() >= num_origins
+                || l.place.index() >= num_places
+        })
+        || flow.places.iter().any(|p| p.local.index() >= num_locals)
+        || flow
+            .local_origins
+            .iter()
+            .any(|&(l, o)| l.index() >= num_locals || o.index() >= num_origins)
+    {
+        return None;
+    }
+
+    // 1. Walk the CFG linearly from `flow.entry()`'s block. Reject any branch, suspend, cycle,
+    //    or unreachable block so every statement has a unique linear execution order `0..n`.
+    let entry_stmt = flow.entry();
+    let entry_block = *flow.stmt_block.get(entry_stmt.index())?;
+    let mut visited_blocks = 0u64;
+    let mut order = [Stmt(0); MAX_STMTS];
+    let mut stmt_pos = [u16::MAX; MAX_STMTS];
+    let mut n = 0usize;
+    let mut cur_block = entry_block;
+    loop {
+        let bi = cur_block.index();
+        if bi >= num_blocks || ((visited_blocks >> bi) & 1) != 0 {
+            return None;
+        }
+        visited_blocks |= 1u64 << bi;
+        let range = flow.blocks[bi];
+        if range.start >= range.end || range.end as usize > num_points {
+            return None;
+        }
+        for s_raw in range.start..range.end {
+            if n >= MAX_STMTS {
+                return None;
+            }
+            let pos_u16 = u16::try_from(n).ok()?;
+            order[n] = Stmt(s_raw);
+            stmt_pos[s_raw as usize] = pos_u16;
+            n += 1;
+        }
+        let term = flow.stmt(Stmt(range.end - 1)).kind;
+        match term {
+            StmtKind::Goto(next) => cur_block = next,
+            StmtKind::Return | StmtKind::Unreachable => break,
+            StmtKind::Switch { .. } | StmtKind::Suspend { .. } => return None,
+            _ => return None,
+        }
+    }
+    if usize::try_from(visited_blocks.count_ones()).ok()? != num_blocks || n != num_points {
+        return None;
+    }
+
+    // 2. Build per-local place bitmasks and verify single-owner / single-assignment loan discipline.
+    let mut local_places = [0u64; MAX_LOCALS];
+    for (pi, row) in flow.places.iter().enumerate() {
+        local_places[row.local.index()] |= 1u64 << pi;
+    }
+
+    let mut loan_issue_pos = [u16::MAX; MAX_LOANS];
+    let mut loan_owner = [Local(0); MAX_LOANS];
+    let mut loan_owner_mask = 0u64;
+    for (li, row) in flow.loans.iter().enumerate() {
+        let pos = *stmt_pos.get(row.at.index())?;
+        if pos == u16::MAX {
+            return None;
+        }
+        let StmtKind::Assign { dest, value: Value::Borrow { loan, .. } } = flow.stmt(row.at).kind
+        else {
+            return None;
+        };
+        if loan.index() != li || flow.place(dest).depth != 0 {
+            return None;
+        }
+        let owner = flow.place(dest).local;
+        // Every `(local, origin)` entry mentioning `row.origin` must belong solely to `owner`
+        // (no other local can hold or keep `row.origin` live).
+        for &(loc, orig) in flow.local_origins.iter() {
+            if orig == row.origin && loc != owner {
+                return None;
+            }
+        }
+        loan_issue_pos[li] = pos;
+        loan_owner[li] = owner;
+        loan_owner_mask |= 1u64 << owner.index();
+    }
+
+    // Verify single-assignment & non-escaping discipline for loan-owning locals:
+    // a loan owner may only be assigned at its issuing Borrow statement (never reassigned) and
+    // must not be copied/moved whole into another `Assign`/`Aggregate` (preventing untracked
+    // reference copies even on hand-built flows without subset edges).
+    if loan_owner_mask != 0 {
+        let mut owner_assigns = [0u8; MAX_LOCALS];
+        for &stmt in &order[..n] {
+            match flow.stmt(stmt).kind {
+                StmtKind::Assign { dest, value } => {
+                    let dl = flow.place(dest).local.index();
+                    if ((loan_owner_mask >> dl) & 1) != 0 {
+                        if flow.place(dest).depth != 0
+                            || !matches!(value, Value::Borrow { .. })
+                            || owner_assigns[dl] != 0
+                        {
+                            return None;
+                        }
+                        owner_assigns[dl] = 1;
+                    }
+                    let mut bad_escape = false;
+                    crate::moves::for_each_operand(flow, value, |op| {
+                        if let Operand::Copy(p) | Operand::Move(p) = op
+                            && flow.place(p).depth == 0
+                            && ((loan_owner_mask >> flow.place(p).local.index()) & 1) != 0
+                        {
+                            bad_escape = true;
+                        }
+                    });
+                    if bad_escape {
+                        return None;
+                    }
+                }
+                StmtKind::Call { dest, .. } => {
+                    let dl = flow.place(dest).local.index();
+                    if ((loan_owner_mask >> dl) & 1) != 0 {
+                        return None;
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    // 3. Single reverse scan: exact `last_use[local]` over the linear execution order.
+    let local_origins_sorted = flow.local_origins.windows(2).all(|w| w[0] <= w[1]);
+    let mut last_use = [u16::MAX; MAX_LOCALS];
+    for pos in (0..n).rev() {
+        let pos_u16 = u16::try_from(pos).ok()?;
+        for_each_stmt_use(flow, order[pos], local_origins_sorted, |loc| {
+            let li = loc.index();
+            if li < MAX_LOCALS && last_use[li] == u16::MAX {
+                last_use[li] = pos_u16;
+            }
+        });
+    }
+
+    // 4. Single forward scan: check live-loan conflicts and exact point-by-point initialization.
+    let mut uninit = 0u64;
+    for (pi, row) in flow.places.iter().enumerate() {
+        let is_param = row.local.0 >= 1 && row.local.0 <= flow.args;
+        if !is_param {
+            uninit |= 1u64 << pi;
+        }
+    }
+
+    let overlaps_uninit = |uninit_bits: u64, q: Place| -> bool {
+        let mut bits = uninit_bits & local_places[flow.place(q).local.index()];
+        while bits != 0 {
+            let pi = bits.trailing_zeros();
+            bits &= bits - 1;
+            if places_overlap(flow, Place(pi), false, q, false) {
+                return true;
+            }
+        }
+        false
+    };
+
+    let mark_subtree_uninit = |uninit_bits: &mut u64, p: Place| {
+        let p_depth = flow.place(p).depth;
+        if p_depth == 0 {
+            *uninit_bits |= local_places[flow.place(p).local.index()];
+            return;
+        }
+        let mut candidates = local_places[flow.place(p).local.index()];
+        while candidates != 0 {
+            let qi = candidates.trailing_zeros();
+            candidates &= candidates - 1;
+            let q = Place(qi);
+            if q == p
+                || (flow.place(q).depth > p_depth && flow.ancestor(q, p_depth) == p)
+            {
+                *uninit_bits |= 1u64 << qi;
+            }
+        }
+    };
+
+    let mut active_loans = 0u32;
+    let mut loans_checked = 0usize;
+    let mut witness_hash = 0xcbf2_9ce4_8422_2325u64;
+    for dim in [num_points, num_locals, num_places, num_loans, num_origins] {
+        witness_hash = hash_word(witness_hash, u64::try_from(dim).unwrap_or(u64::MAX));
+    }
+
+    for pos in 0..n {
+        let pos_u16 = u16::try_from(pos).ok()?;
+        let stmt = order[pos];
+
+        // 4a. Compute live loans at `Start(stmt)` and check every access for conflict.
+        if num_loans > 0 {
+            let mut live_loans = 0u32;
+            for li in 0..num_loans {
+                let owner_last = last_use[loan_owner[li].index()];
+                if pos_u16 > loan_issue_pos[li] && owner_last != u16::MAX && pos_u16 <= owner_last {
+                    live_loans |= 1u32 << li;
+                }
+            }
+            if live_loans != 0 {
+                let mut conflict_found = false;
+                crate::loans::for_each_access(flow, stmt, |access| {
+                    if conflict_found {
+                        return;
+                    }
+                    let mut bits = live_loans;
+                    while bits != 0 {
+                        let li = bits.trailing_zeros();
+                        bits &= bits - 1;
+                        loans_checked = loans_checked.saturating_add(1);
+                        let is_active = ((active_loans >> li) & 1) != 0;
+                        if crate::loans::conflicts(flow, Loan(li), access, is_active) {
+                            conflict_found = true;
+                            return;
+                        }
+                    }
+                });
+                if conflict_found {
+                    return None;
+                }
+            }
+        }
+
+        // 4b. Check move/init obligations in exact operand order and update `uninit`.
+        let check_op = |op: Operand, uninit_bits: &mut u64| -> bool {
+            match op {
+                Operand::Const => true,
+                Operand::Copy(p) => !overlaps_uninit(*uninit_bits, p),
+                Operand::Move(p) => {
+                    if crate::moves::move_out(flow, p).is_some()
+                        || overlaps_uninit(*uninit_bits, p)
+                    {
+                        return false;
+                    }
+                    mark_subtree_uninit(uninit_bits, p);
+                    true
+                }
+            }
+        };
+
+        match flow.stmt(stmt).kind {
+            StmtKind::Assign { dest, value } => {
+                let mut ok = true;
+                crate::moves::for_each_operand(flow, value, |op| {
+                    if ok && !check_op(op, &mut uninit) {
+                        ok = false;
+                    }
+                });
+                if !ok {
+                    return None;
+                }
+                if let Value::Borrow { place, .. } = value
+                    && overlaps_uninit(uninit, place)
+                {
+                    return None;
+                }
+                if flow.place(dest).depth == 0 {
+                    uninit &= !local_places[flow.place(dest).local.index()];
+                } else if (uninit & local_places[flow.place(dest).local.index()]) != 0 {
+                    // Partial field re-initialization or assign through uninit local: defer to full moves.rs.
+                    return None;
+                }
+            }
+            StmtKind::Call { args, dest } => {
+                for &op in flow.ops(args) {
+                    if !check_op(op, &mut uninit) {
+                        return None;
+                    }
+                }
+                if flow.place(dest).depth == 0 {
+                    uninit &= !local_places[flow.place(dest).local.index()];
+                } else if (uninit & local_places[flow.place(dest).local.index()]) != 0 {
+                    return None;
+                }
+            }
+            StmtKind::StorageLive(l) | StmtKind::StorageDead(l) => {
+                uninit |= local_places[l.index()];
+            }
+            StmtKind::Drop(p) => {
+                if flow.place(p).depth == 0 {
+                    uninit |= local_places[flow.place(p).local.index()];
+                } else {
+                    return None;
+                }
+            }
+            StmtKind::Activate(l) => {
+                active_loans |= 1u32 << l.index();
+            }
+            StmtKind::Mention(_) | StmtKind::Goto(_) | StmtKind::Unreachable => {}
+            StmtKind::Return => {
+                if flow.locals > 0 && overlaps_uninit(uninit, flow.local_place(Local(0))) {
+                    return None;
+                }
+            }
+            StmtKind::Switch { .. } | StmtKind::Suspend { .. } => return None,
+        }
+
+        witness_hash = hash_word(witness_hash, uninit ^ (u64::from(active_loans) << 32) ^ u64::from(stmt.0));
+    }
+
+    Some(FlowSafetyProof {
+        points_checked: n,
+        edges_checked: n.saturating_sub(1),
+        loans_checked,
+        witness_hash,
+    })
+}
+
 /// Emits a witness for `flow` and certifies it with the independent zero-search TCB verifier.
 pub fn certify_flow<'a, F: Allocator>(
     flow: &Flow<F>,

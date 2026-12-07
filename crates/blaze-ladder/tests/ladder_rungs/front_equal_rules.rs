@@ -446,7 +446,7 @@ fn compare_binding(provider: &'static str, plant: bool) {
             source: ABSENT, file: Name::new(Kind::FileItems, ABSENT),
         };
         let body = BodyFrame { frame, alloc: a, plant_drop: None, cost: None, needs: blaze_ladder::front2::heads::NeedsMet::All,
-        heads: None, sources: None, goals: None, prepared: None, front: None };
+        heads: None, sources: None, goals: None, prepared: None, front: None, body_scopes: None };
         let filed = check_body(view, &Task { planned, key: Key(ABSENT) }, &body, kept, blaze_own::testing::heap().shared())
             .expect("the caller's BodyCheck read list");
         let reads = recorder.finish().expect("binding reads");
@@ -1093,7 +1093,7 @@ mod inner {
         };
         let body = BodyFrame {
             frame: &frame, alloc: a, plant_drop: None, cost: None, needs: blaze_ladder::front2::heads::NeedsMet::All,
-            heads: None, sources: None, goals: None, prepared: None, front: None,
+            heads: None, sources: None, goals: None, prepared: None, front: None, body_scopes: None,
         };
         let filed = check_body(view, &Task { planned, key: Key(ABSENT) }, &body, kept, blaze_own::testing::heap().shared())
             .expect("caller BodyCheck read list");

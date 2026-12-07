@@ -5717,42 +5717,11 @@ pub struct HeadView<'m> {
 }
 
 impl<'m> HeadView<'m> {
-    /// Opens either an extended `BZHV` record or a plain `BZHD` record in place with zero heap
-    /// allocations.
+    /// Opens an extended zero-copy `BZHV` head record in place with zero heap allocations
+    /// (Rule 24: legacy `BZHD` fallback deleted; all `HeadView` records use `BZHV`).
+    #[inline]
     pub fn open(bytes: &'m [u8]) -> Result<HeadView<'m>, HeadRecordError> {
-        let head = bytes.get(..4).ok_or(E::Short { what: "head view magic", at: 0 })?;
-        if head == EXTENDED_HEAD_MAGIC.as_slice() {
-            HeadView::open_extended(bytes)
-        } else if head == MAGIC.as_slice() {
-            HeadView::open_bzhd(bytes)
-        } else {
-            Err(E::NotThisRecord)
-        }
-    }
-
-    /// Opens a plain `BZHD` record header zero-copy (verifies magic, version, kind tag).
-    pub fn open_bzhd(bytes: &'m [u8]) -> Result<HeadView<'m>, HeadRecordError> {
-        let hdr = bytes.get(..13).ok_or(E::Short { what: "BZHD header", at: 0 })?;
-        if &hdr[..4] != MAGIC.as_slice() {
-            return Err(E::NotThisRecord);
-        }
-        let found = u32::from_le_bytes([hdr[4], hdr[5], hdr[6], hdr[7]]);
-        if found != VERSION {
-            return Err(E::Version { found });
-        }
-        let kind = head_view_kind_of_bzhd(hdr[8])?;
-        Ok(HeadView {
-            bytes,
-            key: ItemKey(0),
-            kind,
-            origin: None,
-            fn_facts: None,
-            export_symbol: None,
-            link_symbol: None,
-            object_trait: None,
-            adt: None,
-            raw_bzhd: bytes,
-        })
+        HeadView::open_extended(bytes)
     }
 
     /// Opens and strictly verifies an extended `BZHV` v1 record in place with zero heap

@@ -993,9 +993,15 @@ impl<'n> Locals<'n> {
         }
         let names_of_blocks = match self.body_scopes {
             None => super::scope_table::BlockNames::Modules,
-            Some(s) => match scope_body.ok_or(NoBodyScope::NoLibraryBody).and_then(|body| s.of(body)) {
-                Ok(view) => super::scope_table::BlockNames::Bodies(view),
-                Err(why) => return Err(bad(Why::Unsupported(why.form(), whole))),
+            Some(s) => match scope_body {
+                Some(body) => match s.of(body) {
+                    Ok(view) => super::scope_table::BlockNames::Bodies(view),
+                    // Non-held bodies (no block items/macros) and dependency bodies outside this
+                    // crate's `BZHB` table cleanly use `BlockNames::Modules`.
+                    Err(NoBodyScope::NotHeld) => super::scope_table::BlockNames::Modules,
+                    Err(why) => return Err(bad(Why::Unsupported(why.form(), whole))),
+                },
+                None => super::scope_table::BlockNames::Modules,
             },
         };
         with alloc = self.arena.alloc {
