@@ -460,6 +460,41 @@ fn written_types_through_block_imports_check_over_records() {
     assert_eq!(failed, 0, "rows whose walk was not clean (each printed above with its refusal)");
 }
 
+/// Looking up either scalar constant must make progress while both array heads are pending.
+#[test]
+fn associated_const_array_length() {
+    let frame: &'static Frame = Box::leak(Box::new(Frame::new(blaze_mem::tag::Tag::Infer).expect("the test's frame")));
+    let erased: &'static Erased<&'static Frame> = frame.alloc(Erased::new(frame));
+    let a = erased.handle();
+    let text = [HEAD, "
+enum Row { First, Second }
+impl Row {
+    const COUNT: usize = 2;
+    const ALL: [Row; Row::COUNT] = [Row::First, Row::Second];
+    const SUBSET_COUNT: usize = 1;
+    const SUBSET: [Row; Row::SUBSET_COUNT] = [Row::Second];
+}
+const ALL: [Row; 2] = Row::ALL;
+const SUBSET: [Row; 1] = Row::SUBSET;
+
+fn f() -> i32 {
+    let _: [Row; 2] = ALL;
+    let _: [Row; 1] = SUBSET;
+    0
+}
+", MAIN].concat();
+    let fixture = fixture(frame, a, &text);
+    let names = reader(frame, a, &fixture);
+    let main = fn_named(names.records, "main");
+    let builder = builder();
+    let mut store = MemoryStore::new_in(a);
+    let mut maker = Maker::new(names, Some(main), &builder, a);
+    walk_records(main, &EveryItem, &mut store, &builder, &producer(), &mut maker, a)
+        .unwrap_or_else(|e| panic!("the record walk failed: {e}"));
+    let errors = names.records.errors();
+    assert!(errors.is_empty(), "the record walk logged errors: {errors:?}");
+}
+
 /// [`NOT_IMPORTED`] walked as the rows are: not clean, and the refusal (or the records' log)
 /// names the type that names nothing. The control that the row above passes by the block's
 /// import, not by reading every name somewhere.
