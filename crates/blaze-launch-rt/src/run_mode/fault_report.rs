@@ -272,7 +272,7 @@ extern "C" fn on_signal(sig: c_int, info: *mut SignalInfo, ctx: *mut c_void) {
     // run_fault.rs). The child's own line is written only when the parent could not be told:
     // a signal the frame does not carry, no socket, or a failed write (then with why).
     if let Err(why) = tell_parent_struck(struck, state, placed) {
-        write_fallback(struck, placed, why);
+        write_fallback(struck, state, placed, why);
     }
     hand_on(sig, info.cast(), ctx);
 }
@@ -280,13 +280,13 @@ extern "C" fn on_signal(sig: c_int, info: *mut SignalInfo, ctx: *mut c_void) {
 /// Fallback stderr report when the parent could not be told. Marked `#[inline(never)]` so
 /// `Line` (648 bytes) never sits in `on_signal`'s hot stack frame on a 16 KiB signal stack.
 #[inline(never)]
-fn write_fallback(struck: Struck, placed: &[Row], why: &'static str) {
+fn write_fallback(struck: Struck, state: Option<Regs>, placed: &[Row], why: &'static str) {
     let mut edges = [0u64; REGION_NAMES.len() + 1];
     for (i, edge) in EDGES.iter().enumerate() {
         edges[i] = edge.load(Ordering::Relaxed);
     }
     let mut line = Line::new();
-    report(&mut line, struck, placed, &Regions { edges }, DROPPED.load(Ordering::Relaxed));
+    report_with_regs(&mut line, struck, state, placed, &Regions { edges }, DROPPED.load(Ordering::Relaxed));
     let _ = io::write(Fd::STDERR, &line.bytes[..line.at]);
     line.at = 0;
     line.put(b"blaze run: (the parent was not told where: ");
@@ -765,6 +765,12 @@ pub struct Struck {
 
 /// The report's one line, into `line`: pure, so it is tested without a signal.
 pub fn report(line: &mut Line, struck: Struck, rows: &[Row], regions: &Regions, dropped: usize) {
+    report_with_regs(line, struck, None, rows, regions, dropped);
+}
+
+/// Like [`report`], also appending `x0`, `lr` (`x30`), `sp`, and `si_addr` when `pc < 0x1000`
+/// (e.g. a jump through a null or near-null function pointer).
+pub fn report_with_regs(line: &mut Line, struck: Struck, state: Option<Regs>, rows: &[Row], regions: &Regions, dropped: usize) {
     let Struck { sig, pc, address, write } = struck;
     line.put(b"blaze run: the program was killed by ");
     line.put(signal_name(sig));
@@ -776,6 +782,33 @@ pub fn report(line: &mut Line, struck: Struck, rows: &[Row], regions: &Regions, 
             describe(line, pc, rows, regions);
         }
         None => line.put(b"unknown"),
+    }
+    if pc.is_some_and(|pc| pc < 0x1000) {
+        match state {
+            Some(Regs::Arm64(a)) => {
+                line.put(b" (x0=");
+                line.hex(a.x[0]);
+                line.put(b" lr=");
+                line.hex(a.x[30]);
+                line.put(b" sp=");
+                line.hex(a.sp);
+                line.put(b" si_addr=");
+                line.hex(address);
+                line.put(b")");
+            }
+            Some(Regs::X86_64(x)) => {
+                line.put(b" (rax=");
+                line.hex(x.gpr[0]);
+                line.put(b" rsp=");
+                line.hex(x.gpr[4]);
+                line.put(b" rbp=");
+                line.hex(x.gpr[5]);
+                line.put(b" si_addr=");
+                line.hex(address);
+                line.put(b")");
+            }
+            None => {}
+        }
     }
     let access: &[u8] = match write {
         Some(true) => b"; it wrote ",
@@ -945,6 +978,14 @@ mod tests {
         assert!(stub.contains("the address 0x7000003008, which is in the statics' words (+0x8)"), "{stub}");
         let outside = said(os::SIGILL, None, BASE + 0x9000, Some(false), &[]);
         assert!(outside.contains("SIGILL: pc unknown; it read 0x7000009000, which is outside the run's reservation"), "{outside}");
+        let mut x = [0u64; 31];
+        x[0] = 0x11;
+        x[30] = 0x70_0000_6120;
+        let low_regs = Regs::Arm64(blaze_launch::wire::fault::Arm64 { x, sp: 0x1_6fd0_0000, pc: 0x0, pstate: 0 });
+        let mut low_line = Line::new();
+        report_with_regs(&mut low_line, Struck { sig: os::SIGSEGV, pc: Some(0x0), address: 0x0, write: None }, Some(low_regs), &[], &regions(), 0);
+        let low_text = std::string::String::from_utf8(low_line.text().to_vec()).expect("valid utf8");
+        assert!(low_text.contains("(x0=0x11 lr=0x7000006120 sp=0x16fd00000 si_addr=0x0)"), "{low_text}");
         std::println!("{}", line.trim_end());
     }
 

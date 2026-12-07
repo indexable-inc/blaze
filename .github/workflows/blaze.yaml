@@ -137,8 +137,50 @@ jobs:
           run_gate >"$gate_log" 2>&1 &
           gate_pid=$!
 
+          crash_marker="$RUNNER_TEMP/blaze-test-start.marker"
+          touch "$crash_marker"
+          ulimit -c unlimited 2>/dev/null || true
+
           test_rc=0
           "${test_cmd[@]}" || test_rc=$?
+
+          if [ "$test_rc" -ge 128 ]; then
+            sig=$((test_rc - 128))
+            echo "::group::blaze test fatal signal diagnostics (exit=$test_rc, signal=$sig)"
+            echo "arch=$(uname -m) ulimit_c=$(ulimit -c 2>/dev/null || echo unknown) core_pattern=$(cat /proc/sys/kernel/core_pattern 2>/dev/null || echo unknown)"
+            blaze_bin="$(command -v blaze || true)"
+            core_file="$(find . -maxdepth 1 -name 'core*' -type f -newer "$crash_marker" -printf '%T@ %p\n' 2>/dev/null | sort -nr | head -n 1 | cut -d' ' -f2- || true)"
+            core_tmp=""
+            if [ -z "$core_file" ] && command -v coredumpctl >/dev/null 2>&1; then
+              core_tmp="$RUNNER_TEMP/blaze-crash.core"
+              if timeout -k 5 30 coredumpctl dump --output "$core_tmp" >/dev/null 2>&1 && [ -s "$core_tmp" ]; then
+                core_file="$core_tmp"
+              else
+                rm -f "$core_tmp"
+                core_tmp=""
+              fi
+            fi
+            if [ -n "$core_file" ] && [ -n "$blaze_bin" ] && command -v gdb >/dev/null 2>&1; then
+              echo "Inspecting core file: $core_file (binary: $blaze_bin)"
+              if [ "$(uname -m)" = "aarch64" ]; then
+                reg_cmd="info registers x0 x29 x30 sp pc"
+              else
+                reg_cmd="info registers rax rbp rsp rip"
+              fi
+              timeout -k 5 30 gdb -batch \
+                -ex "x/i \$pc" \
+                -ex "$reg_cmd" \
+                -ex "bt 25" \
+                "$blaze_bin" "$core_file" || true
+            elif command -v coredumpctl >/dev/null 2>&1; then
+              timeout -k 5 15 coredumpctl info --no-pager || true
+            else
+              echo "No core file / gdb / coredumpctl available (core_file=${core_file:-none}, gdb=$(command -v gdb || echo missing))"
+            fi
+            [ -n "$core_tmp" ] && rm -f "$core_tmp"
+            find . -maxdepth 1 -name 'core*' -type f -newer "$crash_marker" -delete 2>/dev/null || true
+            echo "::endgroup::"
+          fi
 
           gate_rc=0
           wait "$gate_pid" || gate_rc=$?

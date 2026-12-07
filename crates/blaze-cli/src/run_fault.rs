@@ -263,7 +263,24 @@ impl fmt::Display for Report {
                 place(f, spot, named)?;
             }
             _ => match self.fault.pc {
-                Some(pc) => write!(f, "its pc {pc:#x} is in no placed function")?,
+                Some(pc) => {
+                    write!(f, "its pc {pc:#x} is in no placed function")?;
+                    if pc < 0x1000 {
+                        match &self.fault.regs {
+                            Some(Regs::Arm64(a)) => write!(
+                                f,
+                                " (x0={:#x}, lr={:#x}, sp={:#x}, si_addr={:#x})",
+                                a.x[0], a.x[30], a.sp, self.fault.address
+                            )?,
+                            Some(Regs::X86_64(x)) => write!(
+                                f,
+                                " (rax={:#x}, rsp={:#x}, rbp={:#x}, si_addr={:#x})",
+                                x.gpr[0], x.gpr[4], x.gpr[5], self.fault.address
+                            )?,
+                            None => write!(f, " (si_addr={:#x})", self.fault.address)?,
+                        }
+                    }
+                }
                 None => f.write_str("its pc is not read on this host")?,
             },
         }
