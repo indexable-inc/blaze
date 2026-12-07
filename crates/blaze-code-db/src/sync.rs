@@ -1624,9 +1624,9 @@ pub fn merge_snapshots<'id, B: BlockIoExt, P: Planted<CodeDbPlant>, A: Allocator
     let mut auto_merged_items = 0u32;
 
     for &rel_path in mod_paths.as_slice() {
-        let bm = bv.and_then(|s| s.modules().find(|m| m.rel_path == rel_path));
-        let om = ov.modules().find(|m| m.rel_path == rel_path);
-        let tm = tv.modules().find(|m| m.rel_path == rel_path);
+        let bm = bv.and_then(|s| s.module_at_path(rel_path));
+        let om = ov.module_at_path(rel_path);
+        let tm = tv.module_at_path(rel_path);
 
         let b_dig = bm.map(|m| m.module_digest);
         let o_dig = om.map(|m| m.module_digest);
@@ -1916,9 +1916,9 @@ pub fn merge_snapshots<'id, B: BlockIoExt, P: Planted<CodeDbPlant>, A: Allocator
         move |v: CompactVec<MergedAssetRow<'_>>| v.drop_with(handle),
     );
     for &rel_path in asset_paths.as_slice() {
-        let ba = bv.and_then(|s| s.assets().find(|a| a.rel_path == rel_path));
-        let oa = ov.assets().find(|a| a.rel_path == rel_path);
-        let ta = tv.assets().find(|a| a.rel_path == rel_path);
+        let ba = bv.and_then(|s| s.asset_at_path(rel_path));
+        let oa = ov.asset_at_path(rel_path);
+        let ta = tv.asset_at_path(rel_path);
 
         let bc = ba.map(|a| a.content_id);
         let oc = oa.map(|a| a.content_id);

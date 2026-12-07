@@ -23,6 +23,7 @@ use blaze_keyed::{
 };
 
 use super::par::Par;
+use crate::rans;
 
 /// The format of a plain store's own files: its head slots and its manifests. Formats 1 and 2
 /// shared their number with the segments'; format 3 gives each retired row a mark, "lost, not
@@ -33,8 +34,9 @@ use super::par::Par;
 /// zero), and a segment row's touch ([`Segment::touched`], a u64 at its end); format 6 extends
 /// each lease row from 32 to 48 bytes with the holder's machine boot (`boot: u64`) and OS
 /// process id (`pid: u32`, reserved `u32 = 0`) so same-boot GC can immediately reclaim leases
-/// of provably dead processes without waiting `LEASE_NS`. A head or a manifest of another format
-/// is refused naming both; there is no migration: the store is rebuilt from what made it.
+/// of provably dead processes without waiting `LEASE_NS`. Format 6 manifests can use a distinct
+/// `BLPC` rANS envelope alongside `BLPM`.
+/// A head or a manifest of another format is refused naming both; the store is rebuilt.
 pub const FORMAT: u32 = 6;
 
 /// The format of a plain segment, which outlives any one store (a published segment is shared
@@ -140,6 +142,11 @@ pub(crate) const HEAD_MAGIC: [u8; 4] = *b"BLPH";
 
 /// What a manifest starts with.
 pub(crate) const MANIFEST_MAGIC: [u8; 4] = *b"BLPM";
+const COMPRESSED_MANIFEST_MAGIC: [u8; 4] = *b"BLPC";
+const MANIFEST_PREFIX: usize = 16;
+const MANIFEST_COMPRESSED_HEADER: usize = MANIFEST_PREFIX + 4;
+const MANIFEST_COMPRESS_MIN: usize = 4096;
+const MANIFEST_COMPRESS_MAX: usize = 1 << 20;
 
 /// One head slot's bytes.
 pub(crate) const SLOT: usize = 64;
@@ -1553,7 +1560,10 @@ impl Manifest {
     /// ([`LostMark::encode`]: zero for none, never set on a log), since ns u64), `l` x 48
     /// ([`Lease`]: holder, since, opened ns, expires ns, boot each u64; pid u32; zero u32), and
     /// `t` roots, each 32 key, 8 generation, 8 expiry ns, 2 name length, the name's UTF-8, zeros
-    /// to a multiple of 8. Little-endian.
+    /// to a multiple of 8. Little-endian. The compressed form replaces the magic with `BLPC`
+    /// and keeps format and generation in place, followed by the uncompressed total length
+    /// (u32) and the rANS stream for the bytes after generation. The head CRC covers either
+    /// representation as stored.
     ///
     /// Each segment row is written through [`Row::new`], the check [`Manifest::decode`] reads
     /// it through, in a store whose segments are at most `most` bytes: a row the open would
@@ -1598,6 +1608,18 @@ impl Manifest {
                 out.push(0);
             }
         }
+        if (MANIFEST_COMPRESS_MIN..=MANIFEST_COMPRESS_MAX).contains(&out.len()) {
+            let compressed = rans::encode(&out[MANIFEST_PREFIX..], Global).map_err(|error| {
+                StoreError::Manifest { generation: self.generation, what: rans_why(error), at: MANIFEST_PREFIX as u64 }
+            })?;
+            if MANIFEST_COMPRESSED_HEADER + compressed.len() < out.len() {
+                let len = out.len() as u32;
+                out.truncate(MANIFEST_PREFIX);
+                out[..4].copy_from_slice(&COMPRESSED_MANIFEST_MAGIC);
+                out.extend_from_slice(&len.to_le_bytes());
+                out.extend_from_slice(&compressed);
+            }
+        }
         Ok(out)
     }
 
@@ -1607,22 +1629,47 @@ impl Manifest {
     /// segment, the row's byte and why with its values, else [`StoreError::Manifest`] naming
     /// what is wrong and the byte it is at.
     pub(crate) fn decode(bytes: &[u8], most: u64) -> Result<Manifest, StoreError> {
-        let generation = if bytes.len() >= 16 { u64_at(bytes, 8) } else { 0 };
+        let generation = if bytes.len() >= MANIFEST_PREFIX { u64_at(bytes, 8) } else { 0 };
         let bad = |what: &'static str, at: usize| StoreError::Manifest { generation, what, at: at as u64 };
         let short = || bad("it is cut short", bytes.len());
-        if bytes.len() < MANIFEST_HEADER {
+        if bytes.len() < MANIFEST_PREFIX {
             return Err(short());
         }
-        if bytes[0..4] != MANIFEST_MAGIC {
-            return Err(bad("it does not start with `BLPM`: not a plain manifest", 0));
+        let compressed = bytes[0..4] == COMPRESSED_MANIFEST_MAGIC;
+        if !compressed && bytes[0..4] != MANIFEST_MAGIC {
+            return Err(bad("it does not start with `BLPM` or `BLPC`: not a plain manifest", 0));
         }
         if u32_at(bytes, 4) != FORMAT {
             return Err(StoreError::Format { what: "a plain store's manifest", found: u32_at(bytes, 4), wanted: FORMAT });
         }
+        let mut decoded;
+        let bytes = if compressed {
+            if bytes.len() < MANIFEST_COMPRESSED_HEADER {
+                return Err(short());
+            }
+            let len = u32_at(bytes, MANIFEST_PREFIX) as usize;
+            if !(MANIFEST_COMPRESS_MIN..=MANIFEST_COMPRESS_MAX).contains(&len) || len <= bytes.len() {
+                return Err(bad("the decoded manifest length is outside the compressed format's bounds", MANIFEST_PREFIX));
+            }
+            decoded = Vec::new_in(Global);
+            decoded.try_reserve_exact(len)
+                .map_err(|_| bad("could not allocate the decoded manifest buffer", MANIFEST_PREFIX))?;
+            decoded.extend_from_slice(&bytes[..MANIFEST_PREFIX]);
+            decoded.resize(len, 0);
+            rans::decode(&bytes[MANIFEST_COMPRESSED_HEADER..], &mut decoded[MANIFEST_PREFIX..])
+                .map_err(|error| bad(rans_why(error), MANIFEST_COMPRESSED_HEADER))?;
+            decoded.as_slice()
+        } else {
+            bytes
+        };
+        if bytes.len() < MANIFEST_HEADER {
+            return Err(short());
+        }
         let (s, r, t, l) = (u32_at(bytes, 16) as usize, u32_at(bytes, 20) as usize, u32_at(bytes, 24) as usize, u32_at(bytes, 28) as usize);
         let rows = MANIFEST_HEADER.saturating_add(SEGMENT_ROW.saturating_mul(s)).saturating_add(24usize.saturating_mul(r));
         let fixed = rows.saturating_add(LEASE_ROW.saturating_mul(l));
-        if bytes.len() < fixed {
+        // Even a root with an empty name occupies 56 bytes with padding.
+        if bytes.len() < fixed || t > (bytes.len() - fixed) / 56 {
             return Err(short());
         }
         let mut manifest = Manifest { generation, segments: Vec::with_capacity_in(s, Global), ..Manifest::default() };
@@ -1693,6 +1740,15 @@ impl Manifest {
     /// The bytes its segments hold.
     pub(crate) fn bytes(&self) -> u64 {
         self.segments.iter().map(Segment::file_len).sum()
+    }
+}
+
+fn rans_why(error: rans::Error) -> &'static str {
+    match error {
+        rans::Error::Allocation => "could not allocate the manifest compression buffer",
+        rans::Error::Model => "the manifest's rANS frequency table is invalid",
+        rans::Error::State => "the manifest's rANS state is invalid",
+        rans::Error::Length => "the manifest's rANS stream has the wrong length",
     }
 }
 
@@ -1855,6 +1911,24 @@ mod par_tests {
 
     use super::*;
     use crate::plain::{par::{Serial, ShuffledPar}, test_root};
+
+    #[test]
+    fn rans_manifest_codec_writes_and_reads_a_compressed_record() {
+        let mut manifest = Manifest::default();
+        manifest.generation = 17;
+        manifest.retired.extend((0..256).map(|id| Retired { id, log: false, lost: None, since_ns: 17 }));
+        let bytes = manifest.encode(SEGMENT_MOST).unwrap();
+        assert_eq!(&bytes[..4], &COMPRESSED_MANIFEST_MAGIC);
+        assert_eq!(u32_at(&bytes, 4), 6);
+        assert_eq!(PlaceName::THIS.as_str(), "f6s3");
+        assert!(bytes.len() * 2 < MANIFEST_HEADER + 256 * 24);
+        assert_eq!(Manifest::decode(&bytes, SEGMENT_MOST).unwrap(), manifest);
+        let mut malformed = bytes;
+        let last = malformed.len() - 1;
+        assert!(matches!(Manifest::decode(&malformed[..last], SEGMENT_MOST), Err(StoreError::Manifest { .. })));
+        malformed[MANIFEST_PREFIX..MANIFEST_COMPRESSED_HEADER].copy_from_slice(&u32::MAX.to_le_bytes());
+        assert!(matches!(Manifest::decode(&malformed, SEGMENT_MOST), Err(StoreError::Manifest { .. })));
+    }
 
     fn build_test_segment<'a, A: core::alloc::Allocator + Copy>(
         record_lens: &[usize],

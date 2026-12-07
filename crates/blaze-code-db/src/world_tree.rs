@@ -14,12 +14,12 @@ use blaze_own::cap::{CompactString, CompactVec};
 use blaze_own::planted::Planted;
 use blaze_own::{
     Alloc, Brand, BrandedAlloc, DropWith, Erased, LinearGuard, UnmanagedString, UnmanagedVec,
-    replace_linear,
 };
 use blaze_world::Tree;
 use bstd::block::BlockIoExt;
 
 use crate::format::{CodeDbError, RecordKind, SnapshotDigest, VerifiedSnapshot};
+use crate::fst::{FstView, build_fst};
 use crate::ingest::render_module_source;
 use crate::plant::CodeDbPlant;
 use crate::store::{CodeDb, CodeDbTx, with_asset_payload};
@@ -53,13 +53,13 @@ impl<'a> DropWith<Alloc<'a>> for VirtualFileEntry {
 /// Virtual workspace file tree implementing [`blaze_world::Tree`] over either a committed
 /// [`SnapshotDigest`] or an uncommitted in-memory [`CodeDbTx`] overlay.
 ///
-/// Stores **no allocator** (`64` bytes on 64-bit) and answers [`Tree::file`] in `O(log N)`
-/// binary search with zero allocations per lookup.
+/// Stores no allocator and answers [`Tree::file`] through a compact relative-path FST.
 #[blaze::linear]
 pub struct CodeDbTree<'id> {
     snapshot: SnapshotDigest,
     entries: CompactVec<VirtualFileEntry>,
     arena: CompactVec<u8>,
+    path_index: CompactVec<u8>,
     _brand: PhantomData<Brand<'id>>,
 }
 
@@ -101,10 +101,13 @@ impl<'id> CodeDbTree<'id> {
         alloc: &BrandedAlloc<'id, A>,
     ) -> Result<CodeDbTree<'id>, CodeDbError> {
         if snapshot.is_empty() {
+            let erased = Erased::new(alloc.alloc());
+            let path_index = with alloc = erased.handle() { build_fst(core::iter::empty()) }?;
             return Ok(CodeDbTree {
                 snapshot,
                 entries: CompactVec::new(),
                 arena: CompactVec::new(),
+                path_index,
                 _brand: PhantomData,
             });
         }
@@ -125,30 +128,51 @@ impl<'id> CodeDbTree<'id> {
             move |v: CompactVec<u8>| v.drop_with(alloc_cap),
         );
 
-        for m in sv.modules() {
-            let rendered = LinearGuard::new(
-                render_module_source(db, tx, m.module_digest, alloc)?,
-                move |s: UnmanagedString<'id>| s.free(alloc),
-            );
-            with alloc = alloc_cap {
-                push_virtual_file(&mut entries, &mut arena, m.rel_path, rendered.as_bytes())?;
+        let mut modules = sv.modules_with_prefix("").peekable();
+        let mut assets = sv.assets().peekable();
+        while let Some(module) = modules.peek() {
+            if let Some(asset) = assets.next_if(|asset| asset.rel_path < module.rel_path) {
+                with_asset_payload(db, tx, asset.content_id, alloc, |content| {
+                    with alloc = alloc_cap {
+                        push_virtual_file(&mut entries, &mut arena, asset.rel_path, content)
+                    }
+                })?;
+            } else {
+                let rendered = LinearGuard::new(
+                    render_module_source(db, tx, module.module_digest, alloc)?,
+                    move |s: UnmanagedString<'id>| s.free(alloc),
+                );
+                with alloc = alloc_cap {
+                    push_virtual_file(&mut entries, &mut arena, module.rel_path, rendered.as_bytes())?;
+                }
+                let _ = modules.next();
             }
         }
-
-        for a in sv.assets() {
-            with_asset_payload(db, tx, a.content_id, alloc, |content| {
+        for asset in assets {
+            with_asset_payload(db, tx, asset.content_id, alloc, |content| {
                 with alloc = alloc_cap {
-                    push_virtual_file(&mut entries, &mut arena, a.rel_path, content)
+                    push_virtual_file(&mut entries, &mut arena, asset.rel_path, content)
                 }
             })?;
         }
 
-        sort_entries(&mut entries, alloc_cap);
+        let rows = entries.as_slice();
+        let paths = rows.iter().enumerate().filter_map(|(idx, entry)| {
+            let path = entry.path.as_bytes();
+            // Module/asset collisions retain both rows and resolve to the last row,
+            // as in the previous binary search over the sorted entries.
+            if rows.get(idx + 1).is_some_and(|next| next.path.as_bytes() == path) {
+                return None;
+            }
+            Some((path, idx as u64))
+        });
+        let path_index = with alloc = alloc_cap { build_fst(paths) }?;
 
         Ok(CodeDbTree {
             snapshot,
             entries: LinearGuard::dismiss(entries),
             arena: LinearGuard::dismiss(arena),
+            path_index,
             _brand: PhantomData,
         })
     }
@@ -174,25 +198,23 @@ impl<'id> CodeDbTree<'id> {
         Some((e.path.as_str(), data))
     }
 
-    /// Looks up a normalized relative path in `O(log N)` binary search.
+    /// Looks up a normalized relative path without allocating.
     pub fn lookup(&self, path: &str) -> Option<&[u8]> {
         let normalized = path.strip_prefix("./").unwrap_or(path);
-        let slice = self.entries.as_slice();
-        let idx = slice.binary_search_by(|e| e.path.as_str().cmp(normalized)).ok()?;
-        let e = slice.get(idx)?;
-        let start = e.offset as usize;
-        let end = start.checked_add(e.len as usize)?;
-        self.arena.as_slice().get(start..end)
+        let index = FstView::from_built_bytes(self.path_index.as_slice()).ok()?;
+        let idx = usize::try_from(index.get(normalized.as_bytes())?).ok()?;
+        self.entry(idx).map(|(_, bytes)| bytes)
     }
 
     /// Frees all owned buffers in `alloc`.
     #[inline]
     #[blaze::consumes]
     pub fn free<A: Allocator>(self, alloc: &BrandedAlloc<'id, A>) {
-        let CodeDbTree { entries, arena, .. } = self;
+        let CodeDbTree { entries, arena, path_index, .. } = self;
         let erased = Erased::new(alloc.alloc());
         let alloc_cap = erased.handle();
         let _arena = LinearGuard::new(arena, move |v| v.drop_with(alloc_cap));
+        path_index.drop_with(alloc_cap);
         entries.drop_with_alloc_elems(alloc_cap);
     }
 }
@@ -231,18 +253,3 @@ fn push_virtual_file(
     Ok(())
 }
 
-fn sort_entries(entries: &mut CompactVec<VirtualFileEntry>, alloc: Alloc<'_>) {
-    // Simple insertion sort on linear values (preserves zero-unsafe linear ownership without Drop).
-    let n = entries.len();
-    for i in 1..n {
-        let mut j = i;
-        while j > 0 && entries[j - 1].path.as_str() > entries[j].path.as_str() {
-            let dummy = VirtualFileEntry { path: CompactString::new(), offset: 0, len: 0 };
-            let right = replace_linear(&mut entries[j], dummy);
-            let left = replace_linear(&mut entries[j - 1], right);
-            let old_dummy = replace_linear(&mut entries[j], left);
-            old_dummy.drop_with(alloc);
-            j -= 1;
-        }
-    }
-}

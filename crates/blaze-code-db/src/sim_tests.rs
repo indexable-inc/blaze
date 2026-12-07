@@ -131,9 +131,9 @@ fn zero_stored_allocators_struct_sizes_and_zero_leaks() {
         assert_eq!(mem::size_of::<StagedAsset<'_>>(), 56);
         assert_eq!(mem::size_of::<StagedItemOp<'_>>(), 80);
         assert_eq!(mem::size_of::<CodeDbTx<'_>>(), 144);
-        assert_eq!(mem::size_of::<CodeDbTree<'_>>(), 64);
+        assert_eq!(mem::size_of::<CodeDbTree<'_>>(), 80);
         // Packed-slice `TypedSnapshot` (adds modules/assets/origins in 1 table + 1 arena, 0 stored allocators!)
-        assert_eq!(mem::size_of::<TypedSnapshot<'_>>(), 248);
+        assert_eq!(mem::size_of::<TypedSnapshot<'_>>(), 296);
         // SoA packed-slice `TypedSemanticDiff`: down from 192B / 7 Vecs -> 136B / 1-2 Vecs!
         assert_eq!(mem::size_of::<TypedSemanticDiff<'_>>(), 136);
         assert_eq!(mem::size_of::<BlastRadius<'_>>(), 56);

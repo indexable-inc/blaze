@@ -34,6 +34,7 @@ use crate::format::{
     AttestationDigest, CodeDbError, CommandVerdict, ModuleDigest, RecordKind, SandboxPolicy,
     SnapshotDigest, VerifiedModuleRecord, VerifiedSnapshot, alloc_vec,
 };
+use crate::fst::{FstBuilder, FstView, build_fst};
 use crate::ingest::{ItemMeta, push_hex32};
 use crate::plant::CodeDbPlant;
 use crate::store::{CodeDb, CodeDbTx, read_asset_bytes};
@@ -114,6 +115,9 @@ pub struct TypedSnapshot<'id> {
     extra_bounds: [u32; 4],
     /// Single contiguous arena backing `BZMD01` bytes, asset paths/bytes, and origin bytes.
     extra_arena: CompactVec<u8>,
+    origin_paths: CompactVec<u8>,
+    symbol_names: CompactVec<u8>,
+    symbol_items: CompactVec<u32>,
 }
 
 impl core::fmt::Debug for TypedSnapshot<'_> {
@@ -699,6 +703,41 @@ impl<'id> TypedSnapshot<'id> {
         });
         dedup_graph_edges(&mut rev_edges);
 
+        let origins = &extra_entries.as_slice()[extra_bounds[2] as usize..extra_bounds[3] as usize];
+        let origin_paths = LinearGuard::new(
+            build_fst(origins.iter().enumerate().map(|(idx, meta)| {
+                let start = meta.path_off as usize;
+                let end = start + meta.path_len as usize;
+                (&extra_arena.as_slice()[start..end], idx as u64)
+            }))?,
+            move |v: CompactVec<u8>| v.drop_with(alloc),
+        );
+        let mut names = LinearGuard::new(
+            CompactVec::new(),
+            move |v: CompactVec<(&str, u32)>| v.drop_with(alloc),
+        );
+        for (idx, item) in items.as_slice().iter().enumerate() {
+            if let Some(meta) = indexed_item_meta(item, nodes_arena.as_slice()) {
+                names.try_push((meta.item_name, idx as u32)).map_err(|_| CodeDbError::AllocFailure)?;
+            }
+        }
+        names.as_mut_slice().sort_unstable();
+        let mut symbols = LinearGuard::new(FstBuilder::new()?, move |v: FstBuilder| v.drop_with(alloc));
+        let mut symbol_items = LinearGuard::new(
+            CompactVec::new(),
+            move |v: CompactVec<u32>| v.drop_with(alloc),
+        );
+        for group in names.as_slice().chunk_by(|a, b| a.0 == b.0) {
+            let start = symbol_items.len() as u64;
+            for &(_, idx) in group {
+                symbol_items.try_push(idx).map_err(|_| CodeDbError::AllocFailure)?;
+            }
+            let end = symbol_items.len() as u64;
+            symbols.push(group[0].0.as_bytes(), (start << 32) | end)?;
+        }
+        let symbol_names = LinearGuard::dismiss(symbols).finish()?;
+        drop(names);
+
         Ok(TypedSnapshot {
             snapshot_digest: snapshot,
             attestation_digest,
@@ -713,6 +752,9 @@ impl<'id> TypedSnapshot<'id> {
             extra_entries: LinearGuard::dismiss(extra_entries),
             extra_bounds,
             extra_arena: LinearGuard::dismiss(extra_arena),
+            origin_paths: LinearGuard::dismiss(origin_paths),
+            symbol_names,
+            symbol_items: LinearGuard::dismiss(symbol_items),
         })
     }
 
@@ -801,19 +843,12 @@ impl<'id> TypedSnapshot<'id> {
         self.extra_entries.as_slice().get(s..e).unwrap_or(&[])
     }
 
-    /// Looks up the verbatim original bytes for an untouched `rel_path` (O(log N) binary search).
+    /// Looks up the verbatim original bytes for an untouched `rel_path`.
     pub fn origin_bytes_for(&self, rel_path: &str) -> Option<&[u8]> {
-        let origins = self.origin_entries();
+        let paths = FstView::from_built_bytes(self.origin_paths.as_slice()).ok()?;
+        let idx = usize::try_from(paths.get(rel_path.as_bytes())?).ok()?;
         let arena = self.extra_arena.as_slice();
-        let idx = origins
-            .binary_search_by(|meta| {
-                let pstart = meta.path_off as usize;
-                let pend = pstart + meta.path_len as usize;
-                let p = arena.get(pstart..pend).and_then(|b| core::str::from_utf8(b).ok()).unwrap_or("");
-                p.cmp(rel_path)
-            })
-            .ok()?;
-        let meta = origins.get(idx)?;
+        let meta = self.origin_entries().get(idx)?;
         let dstart = meta.data_off as usize;
         let dend = dstart.checked_add(meta.data_len as usize)?;
         arena.get(dstart..dend)
@@ -890,17 +925,26 @@ impl<'id> TypedSnapshot<'id> {
         self.items.as_slice().binary_search_by(|it| it.key.cmp(&key)).ok()
     }
 
-    /// Finds an item's [`ItemKey`] by `(module_path, item_name)` (helper for callers & tests).
+    /// Finds an item's [`ItemKey`] by name, optionally restricting it to one module.
     pub fn find_key_by_name(&self, module_path: Option<&str>, item_name: &str) -> Option<ItemKey> {
-        for idx in 0..self.items.len() {
-            if let Some(meta) = self.item_meta(idx)
-                && meta.item_name == item_name
-                && module_path.is_none_or(|mp| meta.module_path == mp)
-            {
-                return Some(self.items[idx].key);
-            }
-        }
-        None
+        self.symbol_indices(item_name).iter().find_map(|&idx| {
+            let idx = idx as usize;
+            let item = self.items.as_slice().get(idx)?;
+            module_path.is_none_or(|path| self.item_meta(idx).is_some_and(|meta| meta.module_path == path))
+                .then_some(item.key)
+        })
+    }
+
+    fn symbol_indices(&self, item_name: &str) -> &[u32] {
+        self.symbol_range(item_name).unwrap_or(&[])
+    }
+
+    fn symbol_range(&self, item_name: &str) -> Option<&[u32]> {
+        let names = FstView::from_built_bytes(self.symbol_names.as_slice()).ok()?;
+        let range = names.get(item_name.as_bytes())?;
+        let start = (range >> 32) as usize;
+        let end = (range as u32) as usize;
+        self.symbol_items.as_slice().get(start..end)
     }
 
     /// Opens the verified `BZMN01` view for item `idx`.
@@ -923,8 +967,7 @@ impl<'id> TypedSnapshot<'id> {
 
     /// Zero-copy [`ItemMeta`] for item `idx`.
     pub fn item_meta(&self, idx: usize) -> Option<ItemMeta<'_>> {
-        let nv = self.verified_node(idx)?;
-        ItemMeta::decode(nv.bindings_bytes())
+        indexed_item_meta(self.items.as_slice().get(idx)?, self.nodes_arena.as_slice())
     }
 
     /// Canonical surface text slice for item `idx`.
@@ -1464,9 +1507,15 @@ impl<'id> TypedSnapshot<'id> {
             extra_entries,
             extra_bounds: _,
             extra_arena,
+            origin_paths,
+            symbol_names,
+            symbol_items,
         } = self;
         let erased = Erased::new(alloc.alloc());
         let alloc_cap = erased.handle();
+        origin_paths.drop_with(alloc_cap);
+        symbol_names.drop_with(alloc_cap);
+        symbol_items.drop_with(alloc_cap);
         let _g0a = LinearGuard::new(extra_arena, move |v| v.drop_with(alloc_cap));
         let _g0b = LinearGuard::new(extra_entries, move |v| v.drop_with(alloc_cap));
         let _g1 = LinearGuard::new(att_arena, move |v| v.drop_with(alloc_cap));
@@ -1478,6 +1527,13 @@ impl<'id> TypedSnapshot<'id> {
         let _g7 = LinearGuard::new(node_to_item, move |v| v.drop_with(alloc_cap));
         items.drop_with(alloc_cap);
     }
+}
+
+fn indexed_item_meta<'a>(item: &IndexedItem, nodes: &'a [u8]) -> Option<ItemMeta<'a>> {
+    let start = item.node_offset as usize;
+    let end = start.checked_add(item.node_len as usize)?;
+    let node = VerifiedItemNode::open(nodes.get(start..end)?).ok()?;
+    ItemMeta::decode(node.bindings_bytes())
 }
 
 impl<'a, 'id, A: Allocator> DropWith<&'a BrandedAlloc<'id, A>> for TypedSnapshot<'id> {
@@ -1610,15 +1666,16 @@ fn semantic_diff_in<'id, A: Allocator>(
         let Some(oidx) = old.index_of_key(old_key) else { continue };
         let oit = old.items[oidx];
         let Some(ometa) = old.item_meta(oidx) else { continue };
-        for (ai, &new_key) in merkle_diff.added.as_slice().iter().enumerate() {
+        for &nidx in new.symbol_indices(ometa.item_name) {
+            let nidx = nidx as usize;
+            let nit = new.items[nidx];
+            let new_key = nit.key;
+            let Ok(ai) = merkle_diff.added.as_slice().binary_search(&new_key) else { continue };
             if matched_added[ai] {
                 continue;
             }
-            let Some(nidx) = new.index_of_key(new_key) else { continue };
-            let nit = new.items[nidx];
             let Some(nmeta) = new.item_meta(nidx) else { continue };
             if oit.kind == nit.kind
-                && ometa.item_name == nmeta.item_name
                 && ometa.module_path != nmeta.module_path
                 && oit.surface_digest == nit.surface_digest
             {

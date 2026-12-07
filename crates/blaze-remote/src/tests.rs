@@ -755,7 +755,7 @@ fn a_stale_key_list_is_refused() {
 /// The invariant: a bundle pulled ahead is every segment it names, each checked once, equal
 /// to what was pushed; the store's seam serves those bytes and statements unchanged.
 #[test]
-fn iblt_bundle_is_pulled_whole_and_checked_once() {
+fn rlnc_iblt_bundle_is_pulled_whole_and_checked_once() {
     let alloc = alloc();
     let w = World::new(1);
     let recs = records(&Tape::seeded(13), 60, alloc);
@@ -818,9 +818,21 @@ fn iblt_bundle_is_pulled_whole_and_checked_once() {
     };
     flip_sketch_byte();
     let before = bucket_requests(&remote);
+    let (_, recovered) = remote.bundle_ahead(Namespace::PUBLIC, &id).expect("repair an erased systematic packet");
+    assert_eq!(recovered, wanted);
+    assert_eq!(bucket_requests(&remote) - before, 2);
+    assert_eq!(remote.reconciliation_metrics().expect("reconciled after repair").symbols_exchanged, 1);
+
+    let repair_checksum = crate::bundle_sketch::frame_len(1).expect("first coded frame") - 1;
+    let flip_repair_byte = || {
+        store.borrow_mut().objects.get_mut(sketch.as_str()).expect("published sketch").bytes[repair_checksum] ^= 1;
+    };
+    flip_repair_byte();
+    let before = bucket_requests(&remote);
     assert!(matches!(remote.bundle_ahead(Namespace::PUBLIC, &id), Err(Failure::Refused(_))));
     assert_eq!(bucket_requests(&remote) - before, 2);
     assert!(remote.reconciliation_metrics().is_none());
+    flip_repair_byte();
     flip_sketch_byte();
 
     let first = wanted[0];
@@ -839,8 +851,10 @@ fn iblt_bundle_is_pulled_whole_and_checked_once() {
         .collect_in(alloc);
     let mut encoder = blaze_cas::iblt::Encoder::new(&remaining, alloc).expect("held segment encoder");
     let fabricated = encoder.next_symbol().expect("first symbol");
+    let mut batch = Vec::new_in(alloc);
+    blaze_cas::iblt::encode_batch(&[fabricated], &mut batch).expect("well-formed forged IBLT batch");
     let mut frame = Vec::new_in(alloc);
-    blaze_cas::iblt::encode_batch(&[fabricated], &mut frame).expect("well-formed forged frame");
+    crate::bundle_sketch::encode_frame(&batch, &mut frame).expect("well-formed forged RLNC frame");
     let original = {
         let mut store = store.borrow_mut();
         let bytes = &mut store.objects.get_mut(sketch.as_str()).expect("published sketch").bytes;

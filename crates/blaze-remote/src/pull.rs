@@ -31,7 +31,7 @@
 use core::ops::Range;
 
 use blaze_cas::{
-    iblt::{Batch, Metrics, Reconciler, batch_len},
+    iblt::{Batch, Metrics, Reconciler},
     plain::{Namespace, Source},
 };
 use blaze_keyed::{
@@ -43,7 +43,7 @@ use blaze_own::{Alloc, BTreeMap, BTreeSet, CollectIn, Vec, VecDeque};
 use crate::{
     bucket::{Asks, Bucket, Counts, Failure, Machine, Misuse, Op, Pending, Replies, Reply, Step, drive::drive, failed},
     bundle::{self, Bundle, BundleId},
-    bundle_sketch::{frame_symbols, symbol_limit},
+    bundle_sketch::{decode_frame, frame_len, frame_symbols, symbol_limit},
     find::{Answer, Cache, Find, Finding},
     name::{self, ObjectName},
     segment::{self, SegmentId, SegmentRef},
@@ -489,12 +489,13 @@ impl<'b, 'a> Remote<'b, 'a> {
         let (mut offset, mut at) = (0, 0);
         while at < symbol_limit(bundle.segments.len()) && !receiver.is_complete() {
             let count = frame_symbols(at);
-            let len = batch_len(count).map_err(invalid)? as u64;
+            let len = frame_len(count).map_err(invalid)? as u64;
             let bytes = self.get(Op::Get { name: object, range: Some((offset, len)), most: len }, object)?;
-            let batch = Batch::decode(&bytes, count).map_err(invalid)?;
             if bytes.len() as u64 != len {
                 return Err(mismatch().into());
             }
+            let decoded = decode_frame(&bytes, count, alloc).map_err(invalid)?;
+            let batch = Batch::decode(&decoded, count).map_err(invalid)?;
             for symbol in batch.symbols() {
                 receiver.push(symbol).map_err(invalid)?;
             }

@@ -16,11 +16,13 @@
 // errors-must-be-handled.md: the proof crate; a new discard is an error here.
 #![deny(blaze::discarded_error)]
 
+pub mod elias_fano;
 pub mod iblt;
 pub mod lthash;
 pub mod machine;
 pub mod plain;
 pub mod ptrhash;
+pub mod rans;
 pub mod ribbon;
 
 #[cfg(test)]
