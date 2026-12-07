@@ -834,6 +834,7 @@ dependencies = [
  "blaze-own",
  "blaze-sfi-verify",
  "blaze-sim",
+ "blaze-sys",
  "blaze-tier",
 ]
 

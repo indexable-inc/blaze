@@ -5,8 +5,7 @@
 //! - zero heap allocation,
 //! - zero `core::fmt`,
 //! - zero `as` casts,
-//! - Rule-74 private-field proof token [`VerifiedAarch64Blob`] constructible solely by
-//!   [`verify_aarch64_blob`].
+//! - Rule-74 private-field proof token [`VerifiedAarch64Blob`] constructible only by the verifier.
 //!
 //! Mirrors `lean/BlazeAarch64/BinaryVerifier.lean` (`verifyAarch64Blob` and master soundness
 //! theorem `verifyAarch64Blob_sound`) bit-for-bit over constants generated directly from
@@ -70,7 +69,7 @@ pub enum SfiVerifyPolicy {
     AndMaskPht,
 }
 
-/// Rule-74 private-field proof token returned exclusively by [`verify_aarch64_blob`].
+/// Rule-74 private-field proof token returned by the AArch64 verifier.
 ///
 /// Downstream loaders accept `VerifiedAarch64Blob<'_>` so verification runs once and cannot be
 /// bypassed or duplicated.
@@ -78,6 +77,7 @@ pub enum SfiVerifyPolicy {
 pub struct VerifiedAarch64Blob<'a> {
     words: &'a [u32],
     policy: SfiVerifyPolicy,
+    instruction_metered: bool,
     hostcall_count: u32,
     fuel_check_count: u32,
     tenant_mem_count: u32,
@@ -102,7 +102,13 @@ impl<'a> VerifiedAarch64Blob<'a> {
         self.hostcall_count
     }
 
-    /// Number of verified `x27` fuel-decrement guards (`subs x27, x27, #w; b.le brk`).
+    /// Whether this proof includes exact instruction charges.
+    #[inline]
+    pub const fn is_instruction_metered(&self) -> bool {
+        self.instruction_metered
+    }
+
+    /// Number of verified `x27` fuel-decrement guards.
     #[inline]
     pub const fn fuel_check_count(&self) -> u32 {
         self.fuel_check_count
@@ -134,6 +140,8 @@ pub enum SfiVerifyError {
     /// Entry word 1 is not `MSR SSBS, #0` (`0xD503_403F`) under `Strict` (also catches privileged
     /// `MSR SPSel, #0` = `0xD500_40BF`).
     MissingEntryMsrSsbs0 { word: u32 },
+    /// Hardened metered entry lacks the `SB` at the end of its hardening prefix.
+    MissingEntrySb { index: usize, word: u32 },
     /// Forbidden Armv8-A `SVC #imm16` supervisor syscall word.
     ForbiddenSvc { index: usize, word: u32 },
     /// Forbidden Armv8-A `MRS Xt, <sysreg>` read (e.g. `CNTVCT_EL0` raw hardware timer).
@@ -149,7 +157,7 @@ pub enum SfiVerifyError {
     DisallowedMemoryBase { index: usize, word: u32 },
     /// Instruction writes an immutable pinned sandbox ABI register (`x23, x24, x25, x26, x30`).
     PinnedAbiRegModified { index: usize, word: u32, reg: u8 },
-    /// Instruction writes the pinned fuel counter `x27` outside a verified `subs x27, x27, #w; b.le brk`.
+    /// Instruction writes the pinned fuel counter `x27` outside a verified fuel decrement.
     UncheckedFuelRegWrite { index: usize, word: u32 },
     /// Tenant slice register-offset load/store on `x26` lacks an immediate `and rm, _, x25` or
     /// 4-word SLH (`cmp rm, x24; b.hs; csel rm, rm, xzr, lo; csdb`) guard, or uses a reserved offset reg.
@@ -163,6 +171,16 @@ pub enum SfiVerifyError {
     BranchIntoGuardInterior { index: usize, word: u32, target: usize },
     /// Backward branch (`delta <= 0`) is not immediately preceded by a verified `x27` fuel check.
     UnmeteredBackwardBranch { index: usize, word: u32 },
+    /// The entry or a block beginning lacks the required instruction charge.
+    MissingFuelCharge { index: usize, word: u32 },
+    /// A metered branch targets an instruction that is not a block entry.
+    BranchIntoMeteredPayload { index: usize, word: u32, target: usize },
+    /// The total immediate charge differs from the payload instruction count.
+    WrongFuelCharge { index: usize, word: u32, charged: usize, actual: usize },
+    /// A reserved out-of-fuel trap appears inside the charged payload.
+    UnexpectedFuelTrap { index: usize, word: u32 },
+    /// The final instruction can fall through the end of the metered blob.
+    UnterminatedMeteredBlock { index: usize, word: u32 },
 }
 
 impl SfiVerifyError {
@@ -173,6 +191,7 @@ impl SfiVerifyError {
             Self::BlobTooLarge { .. } => "AArch64 code blob exceeds addressability bound",
             Self::MissingEntryBtiC { .. } => "entry word 0 must be BTI c (0xD503_245F)",
             Self::MissingEntryMsrSsbs0 { .. } => "entry word 1 must be MSR SSBS, #0 (0xD503_403F)",
+            Self::MissingEntrySb { .. } => "hardened metered entry must end its prefix with SB",
             Self::ForbiddenSvc { .. } => "forbidden SVC supervisor syscall instruction",
             Self::ForbiddenMrs { .. } => "forbidden MRS system-register/timer read instruction",
             Self::UnknownInstruction { .. } => "instruction outside Lean-4 verified AArch64 subset",
@@ -189,7 +208,7 @@ impl SfiVerifyError {
                 "modification of immutable pinned ABI register (x23/x24/x25/x26/x30)"
             }
             Self::UncheckedFuelRegWrite { .. } => {
-                "modification of fuel register x27 outside verified subs+b.le+brk guard"
+                "modification of fuel register x27 outside a verified decrement and trap guard"
             }
             Self::UnprotectedTenantMemory { .. } => {
                 "tenant slice memory access lacks mask (and x25) or SLH (cmp+b.hs+csel+csdb) guard"
@@ -204,6 +223,11 @@ impl SfiVerifyError {
             Self::UnmeteredBackwardBranch { .. } => {
                 "backward branch lacks preceding subs x27, x27, #w + b.le brk fuel guard"
             }
+            Self::MissingFuelCharge { .. } => "metered block lacks a verified fuel charge",
+            Self::BranchIntoMeteredPayload { .. } => "branch bypasses the start of a fuel charge",
+            Self::WrongFuelCharge { .. } => "fuel charge differs from the number of payload instructions",
+            Self::UnexpectedFuelTrap { .. } => "out-of-fuel trap occurs inside charged payload",
+            Self::UnterminatedMeteredBlock { .. } => "metered block falls through the end of the blob",
         }
     }
 
@@ -212,7 +236,8 @@ impl SfiVerifyError {
         match *self {
             Self::EmptyBlob | Self::BlobTooLarge { .. } | Self::MissingEntryBtiC { .. } => 0,
             Self::MissingEntryMsrSsbs0 { .. } => 1,
-            Self::ForbiddenSvc { index, .. }
+            Self::MissingEntrySb { index, .. }
+            | Self::ForbiddenSvc { index, .. }
             | Self::ForbiddenMrs { index, .. }
             | Self::UnknownInstruction { index, .. }
             | Self::ForbiddenIndirectTransfer { index, .. }
@@ -224,7 +249,12 @@ impl SfiVerifyError {
             | Self::InvalidUxtwExtension { index, .. }
             | Self::BranchOutOfBounds { index, .. }
             | Self::BranchIntoGuardInterior { index, .. }
-            | Self::UnmeteredBackwardBranch { index, .. } => index,
+            | Self::UnmeteredBackwardBranch { index, .. }
+            | Self::MissingFuelCharge { index, .. }
+            | Self::BranchIntoMeteredPayload { index, .. }
+            | Self::WrongFuelCharge { index, .. }
+            | Self::UnexpectedFuelTrap { index, .. }
+            | Self::UnterminatedMeteredBlock { index, .. } => index,
         }
     }
 
@@ -234,6 +264,7 @@ impl SfiVerifyError {
             Self::EmptyBlob | Self::BlobTooLarge { .. } => 0,
             Self::MissingEntryBtiC { word }
             | Self::MissingEntryMsrSsbs0 { word }
+            | Self::MissingEntrySb { word, .. }
             | Self::ForbiddenSvc { word, .. }
             | Self::ForbiddenMrs { word, .. }
             | Self::UnknownInstruction { word, .. }
@@ -246,7 +277,12 @@ impl SfiVerifyError {
             | Self::InvalidUxtwExtension { word, .. }
             | Self::BranchOutOfBounds { word, .. }
             | Self::BranchIntoGuardInterior { word, .. }
-            | Self::UnmeteredBackwardBranch { word, .. } => word,
+            | Self::UnmeteredBackwardBranch { word, .. }
+            | Self::MissingFuelCharge { word, .. }
+            | Self::BranchIntoMeteredPayload { word, .. }
+            | Self::WrongFuelCharge { word, .. }
+            | Self::UnexpectedFuelTrap { word, .. }
+            | Self::UnterminatedMeteredBlock { word, .. } => word,
         }
     }
 }
@@ -290,6 +326,9 @@ const fn sign_extend_i64(val: u32, width: u32) -> i64 {
 const COND_HS: u8 = 0b0010;
 const COND_LO: u8 = 0b0011;
 const COND_LE: u8 = 0b1101;
+
+const OUT_OF_FUEL_BRK: u32 = AARCH64_BRK_BITS | (0xfe12 << 5);
+const SFI_BOUNDS_BRK: u32 = AARCH64_BRK_BITS | (0xff02 << 5);
 
 /// AArch64 register-offset load/store extension `option` field (bits `15:13`).
 const EXT_OPT_UXTW: u8 = 0b010;
@@ -625,47 +664,32 @@ const fn branch_delta(inst: ArmInst) -> Option<i64> {
 }
 
 #[inline]
-const fn is_fuel_dec_inst(inst: ArmInst) -> bool {
-    matches!(
-        inst,
-        ArmInst::SubsImm { rd, rn, imm12, lsl12: false }
-            if rd == FUEL_REG && rn == FUEL_REG && imm12 >= 1
-    )
-}
-
-fn is_fuel_trap_branch_at(words: &[u32], i: usize) -> bool {
-    let Some(&w) = words.get(i) else {
-        return false;
-    };
-    let Some(ArmInst::BCond { cond: COND_LE, delta }) = decode(w) else {
-        return false;
-    };
-    let Ok(i_i64) = i64::try_from(i) else {
-        return false;
-    };
-    let Some(tgt_i64) = i_i64.checked_add(delta) else {
-        return false;
-    };
-    let Ok(tgt) = usize::try_from(tgt_i64) else {
-        return false;
-    };
-    match words.get(tgt) {
-        Some(&tw) => matches!(decode(tw), Some(ArmInst::Brk)),
-        None => false,
+const fn fuel_decrement(inst: ArmInst) -> Option<u16> {
+    match inst {
+        ArmInst::SubsImm { rd: FUEL_REG, rn: FUEL_REG, imm12, lsl12: false } if imm12 != 0 => {
+            Some(imm12)
+        }
+        _ => None,
     }
 }
 
-fn is_fuel_check_start(words: &[u32], i: usize) -> bool {
-    let Some(&w) = words.get(i) else {
-        return false;
+fn branch_target(i: usize, delta: i64) -> Option<i64> {
+    i64::try_from(i).ok()?.checked_add(delta)
+}
+
+fn fuel_check_cost(words: &[u32], i: usize, instruction_metered: bool) -> Option<u16> {
+    let cost = fuel_decrement(decode(*words.get(i)?)?)?;
+    let next = i.checked_add(1)?;
+    let ArmInst::BCond { cond, delta } = decode(*words.get(next)?)? else {
+        return None;
     };
-    let Some(inst) = decode(w) else {
-        return false;
-    };
-    let Some(next) = i.checked_add(1) else {
-        return false;
-    };
-    is_fuel_dec_inst(inst) && is_fuel_trap_branch_at(words, next)
+    let target = usize::try_from(branch_target(next, delta)?).ok()?;
+    let word = *words.get(target)?;
+    if instruction_metered {
+        (cond == COND_LO && word == OUT_OF_FUEL_BRK).then_some(cost)
+    } else {
+        (cond == COND_LE && matches!(decode(word), Some(ArmInst::Brk))).then_some(cost)
+    }
 }
 
 fn is_backward_branch_at(words: &[u32], i: usize) -> bool {
@@ -758,13 +782,13 @@ const fn is_guarded_tenant_mem(inst: ArmInst, policy: SfiVerifyPolicy) -> bool {
     }
 }
 
-fn is_guard_interior(words: &[u32], j: usize, policy: SfiVerifyPolicy) -> bool {
+fn is_guard_interior(words: &[u32], j: usize, policy: SfiVerifyPolicy, instruction_metered: bool) -> bool {
     if let Some(prev) = j.checked_sub(1)
-        && is_fuel_check_start(words, prev)
+        && fuel_check_cost(words, prev, instruction_metered).is_some()
     {
         return true;
     }
-    if is_backward_branch_at(words, j) {
+    if !instruction_metered && is_backward_branch_at(words, j) {
         return true;
     }
     if is_verified_hostcall_blr_at(words, j) {
@@ -889,6 +913,110 @@ const fn written_gprs(inst: ArmInst) -> WrittenGprs {
     }
 }
 
+struct MeteredBlock {
+    start: usize,
+    charged: usize,
+    actual: usize,
+}
+
+impl MeteredBlock {
+    fn check_cost(&self, words: &[u32]) -> Result<(), SfiVerifyError> {
+        if self.actual != self.charged {
+            return Err(SfiVerifyError::WrongFuelCharge {
+                index: self.start,
+                word: words[self.start],
+                charged: self.charged,
+                actual: self.actual,
+            });
+        }
+        Ok(())
+    }
+}
+
+struct MeteredScan {
+    entry: usize,
+    block: Option<MeteredBlock>,
+}
+
+impl MeteredScan {
+    fn check(
+        &mut self,
+        words: &[u32],
+        i: usize,
+        inst: ArmInst,
+        cost: Option<u16>,
+        target: Option<usize>,
+    ) -> Result<(), SfiVerifyError> {
+        if i < self.entry {
+            return Ok(());
+        }
+        let word = words[i];
+        if let Some(cost) = cost {
+            if let Some(prev) = i.checked_sub(2)
+                && fuel_check_cost(words, prev, true).is_some()
+                && let Some(block) = &mut self.block
+            {
+                block.charged = block.charged.saturating_add(usize::from(cost));
+                return Ok(());
+            }
+            if let Some(block) = &self.block {
+                block.check_cost(words)?;
+            }
+            self.block = Some(MeteredBlock {
+                start: i,
+                charged: usize::from(cost),
+                actual: if i == self.entry { self.entry } else { 0 },
+            });
+            return Ok(());
+        }
+        if let Some(prev) = i.checked_sub(1)
+            && fuel_check_cost(words, prev, true).is_some()
+        {
+            return Ok(());
+        }
+        let Some(block) = &mut self.block else {
+            if i != self.entry && matches!(word, OUT_OF_FUEL_BRK | SFI_BOUNDS_BRK) {
+                return Ok(());
+            }
+            return Err(SfiVerifyError::MissingFuelCharge { index: i, word });
+        };
+        if word == OUT_OF_FUEL_BRK {
+            return Err(SfiVerifyError::UnexpectedFuelTrap { index: i, word });
+        }
+        block.actual += 1;
+        if block.actual > block.charged {
+            return block.check_cost(words);
+        }
+
+        if let Some(target) = target {
+            // The SLH branch can only leave the prepaid block by trapping. Its fallthrough
+            // consumes the comparison flags, so no fuel guard may intervene before CSEL.
+            if words[target] == SFI_BOUNDS_BRK && is_slh_tenant_mem_at(words, i + 3) {
+                return Ok(());
+            }
+            let continuation = target.checked_sub(2)
+                .is_some_and(|prev| fuel_check_cost(words, prev, true).is_some());
+            if target != 0
+                && (target <= self.entry || continuation || fuel_check_cost(words, target, true).is_none())
+            {
+                return Err(SfiVerifyError::BranchIntoMeteredPayload { index: i, word, target });
+            }
+        }
+
+        if matches!(inst, ArmInst::BCond { .. } | ArmInst::Cbz { .. } | ArmInst::Cbnz { .. } | ArmInst::Blr { .. })
+            && fuel_check_cost(words, i + 1, true).is_none()
+        {
+            let index = i + 1;
+            return Err(SfiVerifyError::MissingFuelCharge { index, word: words.get(index).copied().unwrap_or(0) });
+        }
+        if target.is_some() || matches!(inst, ArmInst::Ret { .. } | ArmInst::Brk | ArmInst::Blr { .. }) {
+            block.check_cost(words)?;
+            self.block = None;
+        }
+        Ok(())
+    }
+}
+
 /// Zero-TCB Lean-4-verified AArch64 binary verifier.
 ///
 /// Inspects raw 32-bit AArch64 instruction words directly (trusting zero compiler metadata!) and
@@ -905,6 +1033,28 @@ const fn written_gprs(inst: ArmInst) -> WrittenGprs {
 pub fn verify_aarch64_blob(
     words: &[u32],
     policy: SfiVerifyPolicy,
+) -> Result<VerifiedAarch64Blob<'_>, SfiVerifyError> {
+    verify_blob(words, policy, false)
+}
+
+/// Verifies DeCl-style instruction metering in addition to Tier-1 SFI isolation.
+///
+/// Every directed entry to a block passes through a positive `x27` charge with a
+/// `B.LO` to `BRK #0xfe12`. The cost counts the whole block's ordinary instructions,
+/// including transfers and the entry hardening prefix. Guard instructions and
+/// dedicated failure traps are outside this cost. The host initializes unsigned
+/// fuel in `x27` and trusted hostcalls preserve it.
+pub fn verify_aarch64_metered_blob(
+    words: &[u32],
+    policy: SfiVerifyPolicy,
+) -> Result<VerifiedAarch64Blob<'_>, SfiVerifyError> {
+    verify_blob(words, policy, true)
+}
+
+fn verify_blob(
+    words: &[u32],
+    policy: SfiVerifyPolicy,
+    instruction_metered: bool,
 ) -> Result<VerifiedAarch64Blob<'_>, SfiVerifyError> {
     if words.is_empty() {
         return Err(SfiVerifyError::EmptyBlob);
@@ -938,6 +1088,26 @@ pub fn verify_aarch64_blob(
             }
         }
     }
+
+    let mut metering = if instruction_metered {
+        let entry: usize = match policy {
+            SfiVerifyPolicy::Basic | SfiVerifyPolicy::Uxtw4GiB | SfiVerifyPolicy::AndMaskPht => 0,
+            SfiVerifyPolicy::Slh => 2,
+            SfiVerifyPolicy::Strict => 3,
+        };
+        if let Some(index) = entry.checked_sub(1) {
+            let word = words.get(index).copied().unwrap_or(0);
+            if word != AARCH64_SB {
+                return Err(SfiVerifyError::MissingEntrySb { index, word });
+            }
+        }
+        if words.get(entry).is_none() {
+            return Err(SfiVerifyError::MissingFuelCharge { index: entry, word: 0 });
+        }
+        Some(MeteredScan { entry, block: None })
+    } else {
+        None
+    };
 
     // 2. Per-instruction verification (`checkAllIndices` / `checkInstAt`).
     let len_i64 = i64::try_from(words.len()).unwrap_or(i64::MAX);
@@ -990,12 +1160,12 @@ pub fn verify_aarch64_blob(
         }
 
         // Fuel register (`x27`) write check.
-        let fuel_start = is_fuel_check_start(words, i);
-        if fuel_start {
+        let fuel_cost = fuel_check_cost(words, i, instruction_metered);
+        if fuel_cost.is_some() {
             fuel_check_count = fuel_check_count.saturating_add(1);
         }
         for &r in writes.as_slice() {
-            if r == FUEL_REG && !fuel_start {
+            if r == FUEL_REG && fuel_cost.is_none() {
                 return Err(SfiVerifyError::UncheckedFuelRegWrite { index: i, word: w });
             }
         }
@@ -1098,9 +1268,8 @@ pub fn verify_aarch64_blob(
         }
 
         // Branch target bounds, guard-interior non-bypass, and backedge fuel metering.
-        if let Some(delta) = branch_delta(inst) {
-            let i_i64 = i64::try_from(i).unwrap_or(i64::MAX);
-            let Some(tgt_i64) = i_i64.checked_add(delta) else {
+        let target = if let Some(delta) = branch_delta(inst) {
+            let Some(tgt_i64) = branch_target(i, delta) else {
                 return Err(SfiVerifyError::BranchOutOfBounds { index: i, word: w, target: i64::MAX });
             };
             if tgt_i64 < 0 || tgt_i64 >= len_i64 {
@@ -1109,24 +1278,35 @@ pub fn verify_aarch64_blob(
             let Ok(tgt) = usize::try_from(tgt_i64) else {
                 return Err(SfiVerifyError::BranchOutOfBounds { index: i, word: w, target: tgt_i64 });
             };
-            if is_guard_interior(words, tgt, policy) {
+            if is_guard_interior(words, tgt, policy, instruction_metered) {
                 return Err(SfiVerifyError::BranchIntoGuardInterior { index: i, word: w, target: tgt });
             }
-            if delta <= 0 {
+            if !instruction_metered && delta <= 0 {
                 let metered = match i.checked_sub(2) {
-                    Some(start) => is_fuel_check_start(words, start),
+                    Some(start) => fuel_check_cost(words, start, false).is_some(),
                     None => false,
                 };
                 if !metered {
                     return Err(SfiVerifyError::UnmeteredBackwardBranch { index: i, word: w });
                 }
             }
+            Some(tgt)
+        } else {
+            None
+        };
+        if let Some(metering) = &mut metering {
+            metering.check(words, i, inst, fuel_cost, target)?;
         }
+    }
+    if let Some(MeteredScan { block: Some(_), .. }) = metering {
+        let index = words.len() - 1;
+        return Err(SfiVerifyError::UnterminatedMeteredBlock { index, word: words[index] });
     }
 
     Ok(VerifiedAarch64Blob {
         words,
         policy,
+        instruction_metered,
         hostcall_count,
         fuel_check_count,
         tenant_mem_count,
@@ -1342,6 +1522,55 @@ mod tests {
             AARCH64_RET,                                            // 15: ret x30
             enc_brk(0xFE12),                                        // 16: brk #0xfe12
         ]
+    }
+
+    #[test]
+    fn instruction_meter_accepts_a_charged_loop_and_rejects_an_uncharged_loop() {
+        let loop_words = [
+            enc_subs_imm(FUEL_REG, FUEL_REG, 1),
+            enc_b_cond(COND_LO, 2),
+            enc_b(-2),
+            OUT_OF_FUEL_BRK,
+        ];
+        let policy = SfiVerifyPolicy::Basic;
+        assert!(verify_aarch64_metered_blob(&loop_words, policy)
+            .is_ok_and(|proof| proof.is_instruction_metered() && proof.fuel_check_count() == 1));
+        assert!(matches!(
+            verify_aarch64_metered_blob(&[enc_b(0)], policy),
+            Err(SfiVerifyError::MissingFuelCharge { index: 0, .. })
+        ));
+    }
+
+    #[test]
+    fn instruction_meter_property_checks_cost_tampering_and_backedge_targets() {
+        let policy = SfiVerifyPolicy::Basic;
+        for payload_len in 1usize..=256 {
+            let mut words = [AARCH64_NOP; 259];
+            let words = &mut words[..payload_len + 3];
+            let backedge = payload_len + 1;
+            let cost = u16::try_from(payload_len).unwrap();
+            words[0] = enc_subs_imm(FUEL_REG, FUEL_REG, cost);
+            words[1] = enc_b_cond(COND_LO, i32::from(cost) + 1);
+            words[backedge] = enc_b(-i32::from(cost) - 1);
+            words[backedge + 1] = OUT_OF_FUEL_BRK;
+            assert!(verify_aarch64_metered_blob(words, policy).is_ok(), "cost {cost}");
+            words[0] = enc_subs_imm(FUEL_REG, FUEL_REG, cost + 1);
+            assert!(matches!(
+                verify_aarch64_metered_blob(words, policy),
+                Err(SfiVerifyError::WrongFuelCharge { .. })
+            ));
+            words[0] = enc_add_imm(FUEL_REG, FUEL_REG, cost);
+            assert!(matches!(
+                verify_aarch64_metered_blob(words, policy),
+                Err(SfiVerifyError::UncheckedFuelRegWrite { .. })
+            ));
+            words[0] = enc_subs_imm(FUEL_REG, FUEL_REG, cost);
+            words[backedge] = enc_b(1 - i32::from(cost));
+            assert!(matches!(
+                verify_aarch64_metered_blob(words, policy),
+                Err(SfiVerifyError::BranchIntoMeteredPayload { .. })
+            ));
+        }
     }
 
     #[test]

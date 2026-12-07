@@ -2689,6 +2689,8 @@ pub enum MEncodeError {
     RelaxationDidNotConverge,
     /// Emitted code exceeds `u32` byte-offset addressing limit.
     CodeTooLarge,
+    /// An encoded function cannot preserve the deterministic SFI meter invariants.
+    SfiMetering { word: u32, what: &'static str },
 }
 
 impl fmt::Display for MEncodeError {
@@ -2775,6 +2777,14 @@ pub fn mencode<'a>(func: &MFunc<'a>, alloc: Alloc<'a>) -> Result<EncodedMFunc<'a
 /// verification walk right before binary encoding.
 pub(crate) fn mencode_preverified<'a>(
     func: &MFunc<'a>,
+    alloc: Alloc<'a>,
+) -> Result<EncodedMFunc<'a>, MEncodeError> {
+    mencode_preverified_with_metering(func, None, alloc)
+}
+
+pub(super) fn mencode_preverified_with_metering<'a>(
+    func: &MFunc<'a>,
+    metering: Option<super::sfi_meter::Metering>,
     alloc: Alloc<'a>,
 ) -> Result<EncodedMFunc<'a>, MEncodeError> {
     if func.is_ssa {
@@ -3036,7 +3046,7 @@ pub(crate) fn mencode_preverified<'a>(
         }
     }
 
-    Ok(EncodedMFunc {
+    let mut encoded = EncodedMFunc {
         words,
         block_word_off,
         reloc_byte_offs,
@@ -3044,7 +3054,11 @@ pub(crate) fn mencode_preverified<'a>(
         unwind_byte_offs,
         table_adr_word_idxs,
         relaxed_branches,
-    })
+    };
+    if let Some(metering) = metering {
+        super::sfi_meter::insert(&mut encoded, &func.ops, inst_word_off, metering, alloc)?;
+    }
+    Ok(encoded)
 }
 
 fn req_gpr_or_zr(inst: MInst, reg: MReg) -> Result<u32, MEncodeError> {

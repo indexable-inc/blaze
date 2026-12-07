@@ -25,6 +25,8 @@ blaze-own.workspace = true
 blaze-tier.workspace = true
 # `opt/bolt.rs`: BOLT basic-block hashers.
 blaze-blake3.workspace = true
+# Validates the final bytes of deterministic Tier-1 SFI emission.
+blaze-sfi-verify.workspace = true
 
 [dev-dependencies]
 # `Alloc::global()`, the handle the record tests hand `emit_record`.
@@ -36,8 +38,9 @@ blaze-lir = { workspace = true, features = ["eval", "random"] }
 blaze-sim.workspace = true
 # `Executable`: emitted code made executable in the test process and called.
 blaze-launch-rt.workspace = true
-# Lean-4-verified AArch64 SFI binary checker for end-to-end SFI emission tests.
-blaze-sfi-verify.workspace = true
+
+[target.'cfg(all(target_arch = "aarch64", target_os = "macos"))'.dev-dependencies]
+blaze-sys.workspace = true
 
 [lints]
 workspace = true

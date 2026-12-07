@@ -245,6 +245,8 @@ pub use record_check::{AddressWord, emit_record_measured, no_address_word};
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod instruction_meter_tests;
 
 #[cfg(all(test, target_arch = "aarch64"))]
 mod record_tests;

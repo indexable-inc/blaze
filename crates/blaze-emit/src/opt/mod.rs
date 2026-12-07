@@ -46,6 +46,7 @@ pub mod mopt;
 pub mod mra;
 pub mod msched;
 mod release_opts;
+mod sfi_meter;
 pub mod sme2;
 mod x86_64;
 
@@ -242,6 +243,7 @@ pub struct SfiEmitConfig {
     pub slice_len_reg: u8,
     /// Pinned deterministic fuel counter register (default: `x27`).
     pub fuel_reg: u8,
+    instruction_metering: bool,
 }
 
 impl Default for SfiEmitConfig {
@@ -267,6 +269,7 @@ impl SfiEmitConfig {
             slice_mask_reg: 25,
             slice_len_reg: 24,
             fuel_reg: 27,
+            instruction_metering: false,
         }
     }
 
@@ -293,6 +296,7 @@ impl SfiEmitConfig {
             slice_mask_reg: 25,
             slice_len_reg: 24,
             fuel_reg: 27,
+            instruction_metering: false,
         }
     }
 
@@ -308,7 +312,15 @@ impl SfiEmitConfig {
             slice_mask_reg: 25,
             slice_len_reg: 24,
             fuel_reg: 27,
+            instruction_metering: false,
         }
+    }
+
+    /// Precharge each hardened machine-code basic block using the shared unsigned `x27` budget.
+    /// The caller sets `x27` before entering tenant code. Trusted AAPCS64 hostcalls preserve it.
+    pub const fn with_instruction_metering(mut self) -> Self {
+        self.instruction_metering = true;
+        self
     }
 
     /// Returns `true` when tenant memory accesses require the 4-word `cmp/b.hs/csel/csdb` SLH
@@ -332,7 +344,8 @@ impl SfiEmitConfig {
 /// Emits one verified LIR function through `opt::misel` in Lean-4-verified AArch64 SFI mode:
 /// reserves `sfi.hostcall_reg..sfi.fuel_reg`, emits entry/exit Spectre barriers, SFI-masked
 /// (and SLH `CSEL`/`CSDB`-hardened) memory accesses, verified `x23` hostcall trampolines, and
-/// `x27` fuel-metered backward branches.
+/// `x27` fuel metering. Use [`SfiEmitConfig::with_instruction_metering`] to precharge emitted
+/// instruction counts at entry and on both paths of conditional branches.
 pub fn emit_sota_sfi_a64<'a>(
     func: Verified<'_>,
     names: &dyn Names,
