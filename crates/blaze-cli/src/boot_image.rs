@@ -688,8 +688,10 @@ impl<'b> ImageView<'b> {
             return Err(BootImageError::BadVersion { found: version });
         }
         let flags = read_u32(bytes, 12);
-        if flags & !(FLAG_HAS_TLS | FLAG_CLOSED_PREFIX | FLAG_OPT_PROMOTED
-            | blaze_launch::BUNDLE_C_MAIN_IMAGE_FLAG | blaze_launch::BUNDLE_HOSTED_IMAGE_FLAG) != 0 {
+        let bundle_flags = blaze_launch::BUNDLE_C_MAIN_IMAGE_FLAG | blaze_launch::BUNDLE_HOSTED_IMAGE_FLAG;
+        if flags & !(FLAG_HAS_TLS | FLAG_CLOSED_PREFIX | FLAG_OPT_PROMOTED | bundle_flags) != 0
+            || flags & bundle_flags == bundle_flags
+        {
             return Err(BootImageError::BadFlags { found: flags });
         }
         let mut content_digest = [0u8; 32];
@@ -1663,12 +1665,7 @@ pub(crate) fn build_image(
     let start_pos = out.len();
     let flags = (if has_tls { FLAG_HAS_TLS } else { 0 })
         | (if closed_prefix { FLAG_CLOSED_PREFIX } else { 0 })
-        | (if has_opt_slots { FLAG_OPT_PROMOTED } else { 0 })
-        | match head.line.form {
-            EntryForm::CMain => blaze_launch::BUNDLE_C_MAIN_IMAGE_FLAG,
-            EntryForm::Hosted => blaze_launch::BUNDLE_HOSTED_IMAGE_FLAG,
-            EntryForm::Unit | EntryForm::Comptime => 0,
-        };
+        | (if has_opt_slots { FLAG_OPT_PROMOTED } else { 0 });
 
     let to_u32 = |v: usize, what: &'static str| u32::try_from(v).map_err(|_| BootImageError::Overflow { what });
     let header_words = [
@@ -2521,6 +2518,19 @@ pub(crate) fn find_and_materialize<'m, D: Driver>(
     };
     materialize_file(cx, records_dir, key, bytes)?;
     Ok(Some((ptr, rec, view)))
+}
+
+/// Annotate a newly built image with the entry ABI for the standalone launcher.
+pub(crate) fn set_bundle_entry_form(bytes: &mut [u8], form: EntryForm) {
+    let entry_flag = match form {
+        EntryForm::CMain => blaze_launch::BUNDLE_C_MAIN_IMAGE_FLAG,
+        EntryForm::Hosted => blaze_launch::BUNDLE_HOSTED_IMAGE_FLAG,
+        EntryForm::Unit | EntryForm::Comptime => 0,
+    };
+    // The flags precede the image's content digest range and are covered by
+    // the outer bundle digest.
+    let flags = read_u32(bytes, 12) | entry_flag;
+    bytes[12..16].copy_from_slice(&flags.to_le_bytes());
 }
 
 fn read_u32(bytes: &[u8], at: usize) -> u32 {

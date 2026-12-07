@@ -520,6 +520,7 @@ pub extern "C" fn main(argc: i32, argv: *const *const u8) -> i32 {
     let built = run_with_deadline(build, "blaze build --bundle", secs(120));
     let stderr = utf8(&built.stderr);
     assert!(built.status.code() == Some(0), "expected exit code 0, got {:?}; stderr: {stderr}", built.status.code());
+    assert!(utf8(&built.stdout).contains("(JIT bundle,"), "{}", utf8(&built.stdout));
     assert!(!stderr.contains("link phases:"), "{stderr}");
     cleanup(&dir);
     cleanup(&base.join("home"));

@@ -1065,45 +1065,16 @@ fn retain_libm() {
 #[used]
 static BUNDLE_CAPABILITY: [u8; 32] = blaze_export::bundle::BUNDLE_LAUNCHER_MARKER;
 
-/// Owns the executable mapping; payload borrows cannot outlive its unmap.
-struct BundleImage {
-    ptr: core::ptr::NonNull<u8>,
-    len: usize,
-    payload: core::ops::Range<usize>,
-}
-
-impl BundleImage {
-    fn bytes(&self) -> &[u8] {
-        // SAFETY: this guard owns a read-only private mapping of the executable, whose
-        // nonzero length fits isize. The executable must remain unmodified while mapped;
-        // replacing its path leaves this mapping's inode alive. Drop unmaps after borrows end.
-        unsafe { core::slice::from_raw_parts(self.ptr.as_ptr(), self.len) }
-    }
-
-    fn payload(&self) -> Option<&[u8]> {
-        self.bytes().get(self.payload.start..self.payload.end)
-    }
-}
-
-impl Drop for BundleImage {
-    fn drop(&mut self) {
-        // SAFETY: this guard uniquely owns the mapping and no borrowed bytes outlive it.
-        if unsafe { blaze_sys::posix::io::munmap(self.ptr, self.len) }.is_err() {
-            say(&[b"blaze: could not unmap bundle executable\n"]);
-        }
-    }
-}
-
 enum BundleReadError {
     Path(Errno),
     Open(Errno),
     Stat(Errno),
     ExecutableSize,
-    Map(Errno),
+    Read(Errno),
+    NotRegular,
     ReadRange,
     Format(blaze_export::bundle::BundleError),
     PayloadSize,
-    PayloadRange,
 }
 
 fn write_errno<P: Put + ?Sized>(out: &mut P, operation: &str, errno: Errno) {
@@ -1123,12 +1094,15 @@ impl Show for BundleReadError {
             Self::Path(errno) => write_errno(out, "prepare executable path", errno),
             Self::Open(errno) => write_errno(out, "open executable", errno),
             Self::Stat(errno) => write_errno(out, "read executable metadata", errno),
-            Self::Map(errno) => write_errno(out, "map executable", errno),
+            Self::Read(errno) => write_errno(out, "read executable", errno),
+            Self::NotRegular => {
+                out.str("bundle executable path does not name a regular file");
+            }
             Self::ExecutableSize => {
                 out.str("bundle executable size is invalid");
             }
             Self::ReadRange => {
-                out.str("bundle trailer read exceeds the executable mapping");
+                out.str("unexpected end of bundle executable");
             }
             Self::Format(ref why) => {
                 why.show(out);
@@ -1136,14 +1110,26 @@ impl Show for BundleReadError {
             Self::PayloadSize => {
                 out.str("bundle payload exceeds the boot image size limit");
             }
-            Self::PayloadRange => {
-                out.str("bundle payload range exceeds the executable mapping");
-            }
         }
     }
 }
 
-fn read_bundle(exe: &Path) -> Result<Option<BundleImage>, BundleReadError> {
+fn read_bundle_at(fd: Fd, mut at: u64, mut out: &mut [core::mem::MaybeUninit<u8>]) -> Result<(), BundleReadError> {
+    while !out.is_empty() {
+        match blaze_sys::posix::io::pread_uninit(fd, out, at) {
+            Ok(0) => return Err(BundleReadError::ReadRange),
+            Ok(n) => {
+                at += n as u64;
+                out = &mut out[n..];
+            }
+            Err(Errno::Intr) => continue,
+            Err(why) => return Err(BundleReadError::Read(why)),
+        }
+    }
+    Ok(())
+}
+
+fn read_bundle<'a>(exe: &Path, alloc: blaze_own::Alloc<'a>) -> Result<Option<blaze_own::AVec<'a, u8>>, BundleReadError> {
     use blaze_sys::posix::{io, proc};
 
     // SAFETY: this byte is inside the static. Read the value patched into the
@@ -1156,27 +1142,19 @@ fn read_bundle(exe: &Path) -> Result<Option<BundleImage>, BundleReadError> {
     let mut path = [0u8; 4096];
     let path = blaze_sys::Path::in_buffer(exe.as_os_str().as_bytes(), &mut path)
         .map_err(BundleReadError::Path)?;
-    let file = io::open(path, io::OpenFlags::READ.with(io::OpenFlags::CLOSE_ON_EXEC), 0)
-        .map_err(BundleReadError::Open)?;
+    let flags = io::OpenFlags::READ.with(io::OpenFlags::CLOSE_ON_EXEC).with(io::OpenFlags::NONBLOCK);
+    let file = io::open(path, flags, 0).map_err(BundleReadError::Open)?;
     let status = proc::stat_fd(file.fd()).map_err(BundleReadError::Stat)?;
-    let len = usize::try_from(status.st_size)
-        .map_err(|_| BundleReadError::ExecutableSize)?;
-    if len == 0 || isize::try_from(len).is_err() {
-        return Err(BundleReadError::ExecutableSize);
+    if status.st_mode & proc::S_IFMT != proc::S_IFREG {
+        return Err(BundleReadError::NotRegular);
     }
-    let file_len = u64::try_from(len).map_err(|_| BundleReadError::ExecutableSize)?;
-    // SAFETY: a private read-only file mapping with no fixed address replaces no live
-    // memory. The executable's contents must remain unchanged while the guard owns it.
-    let ptr = unsafe { io::mmap(None, len, io::Prot::READ, io::MapFlags::PRIVATE, Some(file.fd()), 0) }
-        .map_err(BundleReadError::Map)?;
-    let mut image = BundleImage { ptr, len, payload: 0..0 };
-    let bytes = image.bytes();
+    let file_len = u64::try_from(status.st_size)
+        .map_err(|_| BundleReadError::ExecutableSize)?;
     let Some(trailer) = blaze_export::bundle::locate(file_len, true, |at, out| {
-        let start = usize::try_from(at).map_err(|_| BundleReadError::ReadRange)?;
-        let end = start.checked_add(out.len()).ok_or(BundleReadError::ReadRange)?;
-        let source = bytes.get(start..end).ok_or(BundleReadError::ReadRange)?;
-        out.copy_from_slice(source);
-        Ok::<(), BundleReadError>(())
+        // SAFETY: MaybeUninit<u8> has the same layout as u8. Every bit pattern
+        // written by pread is valid for u8 and the slice is exclusively borrowed.
+        let out = unsafe { core::slice::from_raw_parts_mut(out.as_mut_ptr().cast(), out.len()) };
+        read_bundle_at(file.fd(), at, out)
     })
         .map_err(|why| match why {
             blaze_export::bundle::LocateError::Read(why) => why,
@@ -1190,16 +1168,18 @@ fn read_bundle(exe: &Path) -> Result<Option<BundleImage>, BundleReadError> {
     if payload_len > blaze_launch::MOST_BOOT_IMAGE_BYTES {
         return Err(BundleReadError::PayloadSize);
     }
-    let start = usize::try_from(trailer.payload_offset).map_err(|_| BundleReadError::PayloadRange)?;
-    let end = start.checked_add(payload_len).ok_or(BundleReadError::PayloadRange)?;
-    let payload = bytes.get(start..end).ok_or(BundleReadError::PayloadRange)?;
-    trailer.verify(payload).map_err(BundleReadError::Format)?;
-    image.payload = start..end;
-    Ok(Some(image))
+    // Keep an owned snapshot so file writes and truncation cannot change the
+    // bytes between digest verification and boot image loading.
+    let mut payload = blaze_own::AVec::with_capacity_in(payload_len, alloc);
+    read_bundle_at(file.fd(), trailer.payload_offset, &mut payload.spare_capacity_mut()[..payload_len])?;
+    // SAFETY: a successful read initialized every byte in the requested range.
+    unsafe { payload.set_len(payload_len) };
+    trailer.verify(&payload).map_err(BundleReadError::Format)?;
+    Ok(Some(payload))
 }
 
 fn start_bundle(
-    payload: &[u8],
+    payload: blaze_own::AVec<'_, u8>,
     exe: &Path,
     os: &'static blaze_core::Os,
     shared: blaze_own::SharedAlloc<'static>,
@@ -1224,7 +1204,7 @@ fn start_bundle(
             Err(blaze_own::Overflow { .. }) => stop(CANNOT_RUN, "JIT bundle startup diagnostic exceeds the text limit"),
         }
     };
-    let start = match run_mode::bundle_start(payload) {
+    let start = match run_mode::bundle_start(&payload) {
         Ok(start) => start,
         Err(why) => failed(why),
     };
@@ -1276,11 +1256,8 @@ pub(crate) fn main() {
         Ok(exe) => exe,
         Err(why) => stop(CANNOT_RUN, &format!("this process's own path does not read: {why}")),
     };
-    match read_bundle(&exe) {
-        Ok(Some(image)) => match image.payload() {
-            Some(payload) => start_bundle(payload, &exe, os, shared),
-            None => stop(CANNOT_RUN, "verified bundle payload range exceeds its executable mapping"),
-        },
+    match read_bundle(&exe, shared.local()) {
+        Ok(Some(payload)) => start_bundle(payload, &exe, os, shared),
         Ok(None) => {}
         Err(why) => {
             let mut text = blaze_own::FixedString::<8192>::new();

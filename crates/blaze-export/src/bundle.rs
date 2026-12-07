@@ -141,6 +141,21 @@ struct MachoLayout {
     signature: Option<Signature>,
 }
 
+impl MachoLayout {
+    fn signed_segments(&self, signature: Signature, file_len: u64) -> Result<(Segment, Segment), BundleError> {
+        let text = self.text.ok_or(BundleError::MachoSignature)?;
+        let linkedit = self.linkedit.ok_or(BundleError::MachoSignature)?;
+        if text.offset != 0 || text.size < self.commands_end || text.size > linkedit.offset
+            || signature.offset < linkedit.offset || !signature.offset.is_multiple_of(sign::ALIGNMENT as u64)
+            || signature.size == 0 || signature.offset + signature.size != file_len
+            || linkedit.offset.checked_add(linkedit.size) != Some(file_len)
+        {
+            return Err(BundleError::MachoSignature);
+        }
+        Ok((text, linkedit))
+    }
+}
+
 /// Read the fixed header and bounded windows of load commands, even when the
 /// executable or payload is too large to read into memory at startup.
 fn macho_layout<E>(
@@ -242,7 +257,7 @@ pub fn locate<E>(
     }
     let layout = macho_layout(file_len, &mut read_at)?;
     let mut trailer_at = |end: u64| {
-        let Some(offset) = end.checked_sub(32) else {
+        let Some(offset) = end.checked_sub(TRAILER_LEN as u64) else {
             return Ok(None);
         };
         let mut bytes = [0; TRAILER_LEN];
@@ -254,9 +269,7 @@ pub fn locate<E>(
         Ok(Some(trailer))
     };
     if let Some(signature) = layout.signature {
-        if signature.offset < layout.commands_end || signature.offset + signature.size > file_len {
-            return Err(LocateError::Format(BundleError::MachoSignature));
-        }
+        layout.signed_segments(signature, file_len).map_err(LocateError::Format)?;
         if let Some(trailer) = trailer_at(signature.offset)? {
             return Ok(Some(trailer));
         }
@@ -290,20 +303,11 @@ pub fn assemble<'a>(
     };
     let payload_end = payload_offset.checked_add(trailer.payload_len).ok_or(BundleError::TooLarge)?;
     trailer.payload_range(payload_end)?;
-    let mut code_limit = payload_end.checked_add(32).ok_or(BundleError::TooLarge)?;
-    let signature_alignment = u64::try_from(sign::ALIGNMENT).map_err(|_| BundleError::TooLarge)?;
+    let mut code_limit = payload_end.checked_add(TRAILER_LEN as u64).ok_or(BundleError::TooLarge)?;
 
     let signature = if let Some(signature) = layout.signature {
-        let text = layout.text.ok_or(BundleError::MachoSignature)?;
-        let linkedit = layout.linkedit.ok_or(BundleError::MachoSignature)?;
-        if text.offset != 0 || text.size < layout.commands_end || text.size > linkedit.offset
-            || signature.offset < linkedit.offset || !signature.offset.is_multiple_of(signature_alignment)
-            || signature.size == 0 || signature.offset + signature.size != file_len
-            || linkedit.offset.checked_add(linkedit.size) != Some(file_len)
-        {
-            return Err(BundleError::MachoSignature);
-        }
-        code_limit = code_limit.checked_next_multiple_of(signature_alignment).ok_or(BundleError::TooLarge)?;
+        let (text, linkedit) = layout.signed_segments(signature, file_len)?;
+        code_limit = code_limit.checked_next_multiple_of(sign::ALIGNMENT as u64).ok_or(BundleError::TooLarge)?;
         let dataoff = u32::try_from(code_limit).map_err(|_| BundleError::TooLarge)?;
         let datasize = u32::try_from(sign::len(SIGNATURE_ID, code_limit)).map_err(|_| BundleError::TooLarge)?;
         let file_end = dataoff.checked_add(datasize).ok_or(BundleError::TooLarge)?;
@@ -490,6 +494,9 @@ mod tests {
             assert_eq!(&directory[at..at + sign::HASH], &sign::page_digest(page));
         }
 
+        file.push(0);
+        assert!(matches!(locate_bytes(&file, true), Err(LocateError::Format(BundleError::MachoSignature))));
+        file.pop();
         bytes::set64(&mut file, trailer_at + 16, u64::MAX);
         assert!(matches!(locate_bytes(&file, true), Err(LocateError::Format(BundleError::Bounds))));
     }

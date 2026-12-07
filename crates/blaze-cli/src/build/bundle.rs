@@ -132,6 +132,7 @@ pub(super) fn boot_image<D: blaze_core::Driver>(
     let image_error = |why| box_err(ExportCliError::BundleImage(why), heap);
     let geometry = Geometry::for_host().map_err(image_error)?;
     build_image(head, groups.as_slice(), geometry, false, alloc, out).map_err(image_error)?;
+    crate::boot_image::set_bundle_entry_form(out, roots.form);
     let image = ImageView::read(out.as_slice()).map_err(image_error)?;
     for slot in (0..image.slot_count()).map(|i| image.slot(i)) {
         if slot.code_off == NONE_U32 {

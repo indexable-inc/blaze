@@ -4063,9 +4063,6 @@ fn call_entry_with(thunk: u64, handed: Handed, argc: core::ffi::c_int, argv: *co
 /// nothing before tiers, piece 14), so a hang's report can say how many there were.
 static THREAD_EVENTS: AtomicU64 = AtomicU64::new(0);
 
-/// What the control thread hands the first thread: the entry's thunk, the words' owner and the
-/// native library loaded (its initializers are the first thread's to run), or why the program
-/// cannot start.
 /// Reads the entry symbol and calling convention of a verified bundle payload.
 pub fn bundle_start(bytes: &[u8]) -> Result<Start, RunModeError> {
     let (flags, entry) = boot_image_rt::image_header(bytes)?;
@@ -4083,7 +4080,7 @@ pub fn bundle_start(bytes: &[u8]) -> Result<Start, RunModeError> {
 /// The caller checks the bundle digest before calling. The only outside symbols are
 /// those available in the process's loaded system libraries or owned by the launcher.
 pub fn run_bundle(
-    bytes: &[u8],
+    bytes: AVec<'_, u8>,
     start: Start,
     handed: Handed,
     queue: blaze_own::SharedAlloc<'static>,
@@ -4099,7 +4096,8 @@ pub fn run_bundle(
     let mut mode = RunMode::new(alloc);
     let mut acts = Vec::new_in(alloc);
     let slot = mode.start(start.entry, &mut acts)?;
-    boot_image_rt::load_image_bytes(bytes, start.entry, &mut mode, &mut memory, true)?;
+    boot_image_rt::load_image_bytes(&bytes, start.entry, &mut mode, &mut memory, true)?;
+    drop(bytes);
     drop(mode);
     drop(acts);
 
@@ -4118,6 +4116,9 @@ fn exit_guest(status: i32) -> ! {
     unsafe { blaze_sys::posix::signal::exit(status) }
 }
 
+/// What the control thread hands the first thread: the entry's thunk, the words' owner and the
+/// native library loaded (its initializers are the first thread's to run), or why the program
+/// cannot start.
 type Ready = Result<(u64, std::sync::Arc<crate::table::Shared>, Option<crate::native_lib::Loaded>), RunModeError>;
 
 /// How long the control thread waits for the parent's `Native` when the start names a library
@@ -5679,6 +5680,13 @@ mod boot_image_rt {
             if code_off != NONE_U32 {
                 let code_off_usize = usize::try_from(code_off).map_err(|_| err("code_off"))?;
                 let code_len_usize = usize::try_from(code_len).map_err(|_| err("code_len"))?;
+                if standalone && code_len_usize == 0 {
+                    return Err(err("bundled BZBI01 contains an empty function body"));
+                }
+                #[cfg(target_arch = "aarch64")]
+                if standalone && (!code_off_usize.is_multiple_of(4) || !code_len_usize.is_multiple_of(4)) {
+                    return Err(err("bundled BZBI01 function body is not instruction-aligned"));
+                }
                 if code_off_usize.checked_add(code_len_usize).is_none_or(|end| end > img.code_exec_len) {
                     return Err(err("slot code range past code_exec_len"));
                 }
