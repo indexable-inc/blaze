@@ -2753,16 +2753,24 @@ impl<'a> FactCache<'a> {
         #[cfg(not(test))]
         let first_only = false;
         let goal_fp = prefilter::fingerprint_goal(terms, goal_args);
+        // A wide bucket needs fingerprints even if fulfillment never asked for it.
+        // Populate the same stretch-owned columns the solver uses, with their read log.
+        if self.reuse_mode && !first_only && bucket.len() > crate::machine::NAME_HASH_THRESHOLD
+            && let Some(s) = sshape(shape)
+        {
+            self.fill(SQ::Impls(SDef(trait_.0), s), reads)?;
+        }
         if !first_only
             && let Some(ss) = sshape(shape)
             && let Some(r) = self.impls.get(&(trait_.0, ss))
             && let Some(&(at, stride)) = self.impl_cols.get(&(trait_.0, ss))
-            && r.span.len as usize == bucket.len()
+            && r.span.get(&self.impl_defs).iter().map(|d| d.0).eq(bucket.iter().map(|k| k.0))
         {
             let impls = r.span.get(&self.impl_defs);
             let at_usize = usize::try_from(at).unwrap_or(usize::MAX);
             let col_len = prefilter::WIDTH.saturating_mul(usize::try_from(stride).unwrap_or(usize::MAX));
             if let Some(bytes) = self.impl_columns.get(at_usize..at_usize.saturating_add(col_len)) {
+                self.touch_row(&r.touched_gen, r.reads);
                 let len = u32::try_from(impls.len()).unwrap_or(u32::MAX);
                 self.survivor_scratch.clear();
                 prefilter::filter(&goal_fp, Columns { bytes, stride, len }, &mut self.survivor_scratch);

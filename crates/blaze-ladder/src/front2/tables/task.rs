@@ -106,9 +106,9 @@ pub struct BodyFrame<'n> {
     /// (project.rs `set_body_sources`). `None`: each body `env!`, include and proc macro is
     /// refused by name.
     pub sources: Option<&'n dyn super::super::body_host::BodySources>,
-    /// The request's table of shared trait goals (goals.rs [`GoalTable`](super::goals::GoalTable),
-    /// one for the request's workers): each root goal the body asks is looked up there first.
-    /// `None`: every goal is solved in the body.
+    /// The group's shared canonical goal answers, including ground projection bindings.
+    /// The same table serves every body in a stretch and survives stretch store rollover.
+    /// When absent, the body's solver keeps its own answers.
     pub goals: Option<&'n dyn blaze_solve::share::GoalShare>,
     /// Stretch-scoped declarative macro preparation table shared across bodies in a stretch so
     /// each body allocates 0 bytes in `frame` for `Prepares`. `None`: `ProjectWorld::over`
@@ -2092,6 +2092,8 @@ fn body_world<'v, 'n, 'w, 's>(
         world.set_needs(frame.needs);
         world.set_asks(asks).map_err(|why| TaskError::Asks { body: name, why })?;
         world.set_seeds(frame.heads);
+        // GoalShare carries portable responses and read digests between bodies. Only
+        // FactCache is moved into the next InferCtx, whose terms and bindings are local.
         world.set_goal_share(frame.goals);
         if let Some(sources) = frame.sources {
             world.set_body_sources(sources);

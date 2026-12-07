@@ -943,6 +943,16 @@ impl<'a> Responses<'a> {
         &pool.words[row.start as usize..(row.start + row.len) as usize]
     }
 
+    /// The encoded binding of a certain, single-output answer with no residual goals.
+    pub(crate) fn single_value(&self, r: RespId) -> Option<&[u32]> {
+        if self.certainty(r) != Certainty::Yes {
+            return None;
+        }
+        let [1, len, tail @ ..] = self.words_of(r) else { return None };
+        let (value, [0]) = tail.split_at_checked(*len as usize)? else { return None };
+        Some(value)
+    }
+
     pub fn certainty(&self, r: RespId) -> Certainty {
         self.row(r).certainty
     }
