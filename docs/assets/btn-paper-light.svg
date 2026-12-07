@@ -1,0 +1,11 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 124 32" width="124" height="32" role="img" aria-label="PAPER (PDF)">
+  <title>PAPER (PDF)</title>
+  <defs><style>.mono { font-family: ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace; }</style></defs>
+  <rect x="0" y="0" width="124" height="32" fill="#20241f"/>
+  <rect x="2" y="2" width="120" height="28" fill="#f0ebdd"/>
+  <rect x="2" y="2" width="120" height="2" fill="#fffdf6"/>
+  <rect x="2" y="2" width="2" height="28" fill="#fffdf6"/>
+  <rect x="2" y="28" width="120" height="2" fill="#c5baa0"/>
+  <rect x="120" y="2" width="2" height="28" fill="#c5baa0"/>
+  <g transform="translate(14, 10)" fill="none" stroke="#20241f" stroke-width="1.4"><rect x="1" y="0.5" width="9" height="11"/><line x1="3" y1="4" x2="8" y2="4"/><line x1="3" y1="7" x2="8" y2="7"/></g><text x="72" y="20" text-anchor="middle" class="mono" font-size="11" font-weight="700" fill="#20241f" letter-spacing="0.7">PAPER (PDF)</text>
+</svg>

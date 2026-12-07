@@ -1,0 +1,11 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 102 32" width="102" height="32" role="img" aria-label="CHARTER">
+  <title>CHARTER</title>
+  <defs><style>.mono { font-family: ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace; }</style></defs>
+  <rect x="0" y="0" width="102" height="32" fill="#4b554a"/>
+  <rect x="2" y="2" width="98" height="28" fill="#1e251d"/>
+  <rect x="2" y="2" width="98" height="2" fill="#2d372b"/>
+  <rect x="2" y="2" width="2" height="28" fill="#2d372b"/>
+  <rect x="2" y="28" width="98" height="2" fill="#101510"/>
+  <rect x="98" y="2" width="2" height="28" fill="#101510"/>
+  <text x="51" y="20" text-anchor="middle" class="mono" font-size="11" font-weight="700" fill="#ebe6d5" letter-spacing="0.8">CHARTER</text>
+</svg>

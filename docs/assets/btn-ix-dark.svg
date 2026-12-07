@@ -1,0 +1,11 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 112 28" width="112" height="28" role="img" aria-label="MADE AT IX">
+  <title>MADE AT IX</title>
+  <defs><style>.mono { font-family: ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace; }</style></defs>
+  <rect x="0" y="0" width="112" height="28" fill="#4b554a"/>
+  <rect x="2" y="2" width="108" height="24" fill="#1e251d"/>
+  <rect x="2" y="2" width="108" height="2" fill="#2d372b"/>
+  <rect x="2" y="2" width="2" height="24" fill="#2d372b"/>
+  <rect x="2" y="24" width="108" height="2" fill="#101510"/>
+  <rect x="108" y="2" width="2" height="24" fill="#101510"/>
+  <text x="56" y="18" text-anchor="middle" class="mono" font-size="10.5" font-weight="700" fill="#ebe6d5" letter-spacing="0.8">MADE AT IX</text>
+</svg>

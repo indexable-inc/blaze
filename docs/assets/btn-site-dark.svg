@@ -1,0 +1,11 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 176 40" width="176" height="40" role="img" aria-label="IX.DEV/BLAZE">
+  <title>IX.DEV/BLAZE</title>
+  <defs><style>.mono { font-family: ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace; }</style></defs>
+  <rect x="0" y="0" width="176" height="40" fill="#0b0f0c"/>
+  <rect x="2" y="2" width="172" height="36" fill="#d6401c"/>
+  <rect x="2" y="2" width="172" height="2" fill="#f27850"/>
+  <rect x="2" y="2" width="2" height="36" fill="#f27850"/>
+  <rect x="2" y="36" width="172" height="2" fill="#9e280d"/>
+  <rect x="172" y="2" width="2" height="36" fill="#9e280d"/>
+  <text x="88" y="24" text-anchor="middle" class="mono" font-size="12.5" font-weight="800" fill="#fff8ea" letter-spacing="0.9">IX.DEV/BLAZE &#8599;</text>
+</svg>

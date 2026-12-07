@@ -1,0 +1,234 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 658" width="960" height="658" role="img" aria-label="blaze rebuild times: 19x to 83x faster than cargo">
+  <title>19× to 83× faster rebuilds than cargo</title>
+  <defs>
+    <style>
+      .sans { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif; }
+      .mono { font-family: ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace; }
+    </style>
+    <pattern id="crt-scan" width="4" height="3" patternUnits="userSpaceOnUse">
+      <rect width="4" height="1" fill="#ffffff" fill-opacity="0.032"/>
+    </pattern>
+  </defs>
+
+  <!-- Eyebrow tag -->
+  <rect x="12" y="10" width="76" height="22" fill="#20241f"/>
+  <text x="50" y="25" text-anchor="middle" class="mono" font-size="11" font-weight="700" fill="#ebe6d5" letter-spacing="1">INSTANT</text>
+
+  <!-- Big website-matched claim -->
+  <text x="12" y="80" class="mono" font-size="44" font-weight="800" fill="#c03616" letter-spacing="-1.5">19× <tspan font-size="26" font-weight="500" fill="#595f55" letter-spacing="0">to</tspan> 83×</text>
+  <text x="272" y="78" class="sans" font-size="31" font-weight="800" fill="#20241f" letter-spacing="-0.8">faster rebuilds than cargo.</text>
+  <text x="12" y="106" class="sans" font-size="14.5" fill="#444a42">The same one-function edit in six open-source projects.</text>
+
+  <!-- Hard pixel drop shadow behind CRT bezel -->
+  <rect x="17" y="127" width="936" height="522" fill="#040605" fill-opacity="0.22"/>
+
+  <!-- Outer night border + cream vintage bezel + inner night border + CRT screen -->
+  <rect x="12" y="122" width="936" height="522" fill="#121713"/>
+  <rect x="15" y="125" width="930" height="516" fill="#e3dbc6"/>
+  <rect x="20" y="130" width="920" height="506" fill="#121713"/>
+  <rect x="22" y="132" width="916" height="502" fill="#141915"/>
+  <rect x="22" y="132" width="916" height="502" fill="url(#crt-scan)"/>
+
+  <!-- Board top bar -->
+  <text x="40" y="160" class="mono" font-size="11.5" font-weight="600" fill="#98a391" letter-spacing="1.2"># REBUILD AFTER ONE EDIT</text>
+
+  <!-- Legend -->
+  <rect x="780" y="150" width="10" height="10" fill="#7189a3" stroke="#ebe6d5" stroke-width="0.8"/>
+  <text x="796" y="159" class="mono" font-size="11" fill="#98a391" letter-spacing="0.8">CARGO</text>
+  <rect x="858" y="150" width="10" height="10" fill="#ec5a2c" stroke="#ebe6d5" stroke-width="0.8"/>
+  <text x="874" y="159" class="mono" font-size="11" fill="#98a391" letter-spacing="0.8">BLAZE</text>
+
+  <!-- Dashed divider -->
+  <line x1="22" y1="174" x2="938" y2="174" stroke="#4b554a" stroke-width="2" stroke-dasharray="6 6"/>
+
+  <!-- Column headers -->
+  <text x="58" y="198" class="mono" font-size="10.5" fill="#98a391" letter-spacing="1">PROJECT</text>
+  <text x="216" y="198" class="mono" font-size="10.5" fill="#98a391" letter-spacing="1">ONE SCALE: THE TRACK IS 22.8 S</text>
+  <text x="716" y="198" text-anchor="end" class="mono" font-size="10.5" fill="#98a391" letter-spacing="1">CARGO</text>
+  <text x="842" y="198" text-anchor="end" class="mono" font-size="10.5" fill="#98a391" letter-spacing="1">BLAZE</text>
+  <text x="922" y="198" text-anchor="end" class="mono" font-size="10.5" fill="#98a391" letter-spacing="1">FASTER</text>
+
+  <!-- Measured rows -->
+  
+  <g>
+    
+    <line x1="22" y1="212" x2="938" y2="212" stroke="#ebe6d5" stroke-opacity="0.12" stroke-width="1"/>
+    
+
+    <text x="58" y="236" class="sans" font-size="15.5" font-weight="600" fill="#ebe6d5">bevy</text>
+    <text x="58" y="254" class="sans" font-size="12" fill="#98a391">3D game engine</text>
+
+    <!-- Cargo bar trough + two-tone pixel bar -->
+    <rect x="216" y="227" width="420" height="10" fill="#ebe6d5" fill-opacity="0.07"/>
+    <rect x="216" y="227" width="420.0" height="7" fill="#7189a3"/>
+    <rect x="216" y="234" width="420.0" height="3" fill="#55697f"/>
+
+    <!-- Blaze bar trough + two-tone pixel bar -->
+    <rect x="216" y="242" width="420" height="10" fill="#ebe6d5" fill-opacity="0.07"/>
+    <rect x="216" y="242" width="16.3" height="7" fill="#ec5a2c"/>
+    <rect x="216" y="249" width="16.3" height="3" fill="#c4381a"/>
+
+    <!-- Cargo duration -->
+    <text x="716" y="244" text-anchor="end" class="mono" font-size="13.5" fill="#9db4cc">22.8 s</text>
+
+    <!-- Blaze duration (hero CRT figure) -->
+    <text x="842" y="246" text-anchor="end" class="mono" font-size="22" font-weight="700" fill="#ff9d5c">884 ms</text>
+
+    <!-- Multiple -->
+    <text x="922" y="245" text-anchor="end" class="mono" font-size="17" font-weight="700" fill="#f6c55a">26×</text>
+  </g>
+  <g>
+    
+    <line x1="22" y1="266" x2="938" y2="266" stroke="#ebe6d5" stroke-opacity="0.12" stroke-width="1"/>
+    
+
+    <text x="58" y="290" class="sans" font-size="15.5" font-weight="600" fill="#ebe6d5">bun</text>
+    <text x="58" y="308" class="sans" font-size="12" fill="#98a391">JS runtime</text>
+
+    <!-- Cargo bar trough + two-tone pixel bar -->
+    <rect x="216" y="281" width="420" height="10" fill="#ebe6d5" fill-opacity="0.07"/>
+    <rect x="216" y="281" width="195.7" height="7" fill="#7189a3"/>
+    <rect x="216" y="288" width="195.7" height="3" fill="#55697f"/>
+
+    <!-- Blaze bar trough + two-tone pixel bar -->
+    <rect x="216" y="296" width="420" height="10" fill="#ebe6d5" fill-opacity="0.07"/>
+    <rect x="216" y="296" width="8.9" height="7" fill="#ec5a2c"/>
+    <rect x="216" y="303" width="8.9" height="3" fill="#c4381a"/>
+
+    <!-- Cargo duration -->
+    <text x="716" y="298" text-anchor="end" class="mono" font-size="13.5" fill="#9db4cc">10.6 s</text>
+
+    <!-- Blaze duration (hero CRT figure) -->
+    <text x="842" y="300" text-anchor="end" class="mono" font-size="22" font-weight="700" fill="#ff9d5c">486 ms</text>
+
+    <!-- Multiple -->
+    <text x="922" y="299" text-anchor="end" class="mono" font-size="17" font-weight="700" fill="#f6c55a">22×</text>
+  </g>
+  <g>
+    <rect x="22" y="320" width="916" height="54" fill="#f6c55a" fill-opacity="0.11"/>
+    <line x1="22" y1="320" x2="938" y2="320" stroke="#ebe6d5" stroke-opacity="0.12" stroke-width="1"/>
+    <polygon points="38,341 46,347 38,353" fill="#f6c55a"/>
+
+    <text x="58" y="344" class="sans" font-size="15.5" font-weight="600" fill="#ebe6d5">helix</text>
+    <text x="58" y="362" class="sans" font-size="12" fill="#98a391">Code editor</text>
+
+    <!-- Cargo bar trough + two-tone pixel bar -->
+    <rect x="216" y="335" width="420" height="10" fill="#ebe6d5" fill-opacity="0.07"/>
+    <rect x="216" y="335" width="125.9" height="7" fill="#7189a3"/>
+    <rect x="216" y="342" width="125.9" height="3" fill="#55697f"/>
+
+    <!-- Blaze bar trough + two-tone pixel bar -->
+    <rect x="216" y="350" width="420" height="10" fill="#ebe6d5" fill-opacity="0.07"/>
+    <rect x="216" y="350" width="3.0" height="7" fill="#ec5a2c"/>
+    <rect x="216" y="357" width="3.0" height="3" fill="#c4381a"/>
+
+    <!-- Cargo duration -->
+    <text x="716" y="352" text-anchor="end" class="mono" font-size="13.5" fill="#9db4cc">6.84 s</text>
+
+    <!-- Blaze duration (hero CRT figure) -->
+    <text x="842" y="354" text-anchor="end" class="mono" font-size="22" font-weight="700" fill="#ff9d5c">82 ms</text>
+
+    <!-- Multiple -->
+    <text x="922" y="353" text-anchor="end" class="mono" font-size="17" font-weight="700" fill="#f6c55a">83×</text>
+  </g>
+  <g>
+    
+    <line x1="22" y1="374" x2="938" y2="374" stroke="#ebe6d5" stroke-opacity="0.12" stroke-width="1"/>
+    
+
+    <text x="58" y="398" class="sans" font-size="15.5" font-weight="600" fill="#ebe6d5">nushell</text>
+    <text x="58" y="416" class="sans" font-size="12" fill="#98a391">Shell</text>
+
+    <!-- Cargo bar trough + two-tone pixel bar -->
+    <rect x="216" y="389" width="420" height="10" fill="#ebe6d5" fill-opacity="0.07"/>
+    <rect x="216" y="389" width="132.6" height="7" fill="#7189a3"/>
+    <rect x="216" y="396" width="132.6" height="3" fill="#55697f"/>
+
+    <!-- Blaze bar trough + two-tone pixel bar -->
+    <rect x="216" y="404" width="420" height="10" fill="#ebe6d5" fill-opacity="0.07"/>
+    <rect x="216" y="404" width="5.9" height="7" fill="#ec5a2c"/>
+    <rect x="216" y="411" width="5.9" height="3" fill="#c4381a"/>
+
+    <!-- Cargo duration -->
+    <text x="716" y="406" text-anchor="end" class="mono" font-size="13.5" fill="#9db4cc">7.20 s</text>
+
+    <!-- Blaze duration (hero CRT figure) -->
+    <text x="842" y="408" text-anchor="end" class="mono" font-size="22" font-weight="700" fill="#ff9d5c">323 ms</text>
+
+    <!-- Multiple -->
+    <text x="922" y="407" text-anchor="end" class="mono" font-size="17" font-weight="700" fill="#f6c55a">22×</text>
+  </g>
+  <g>
+    
+    <line x1="22" y1="428" x2="938" y2="428" stroke="#ebe6d5" stroke-opacity="0.12" stroke-width="1"/>
+    
+
+    <text x="58" y="452" class="sans" font-size="15.5" font-weight="600" fill="#ebe6d5">just</text>
+    <text x="58" y="470" class="sans" font-size="12" fill="#98a391">Task runner</text>
+
+    <!-- Cargo bar trough + two-tone pixel bar -->
+    <rect x="216" y="443" width="420" height="10" fill="#ebe6d5" fill-opacity="0.07"/>
+    <rect x="216" y="443" width="27.8" height="7" fill="#7189a3"/>
+    <rect x="216" y="450" width="27.8" height="3" fill="#55697f"/>
+
+    <!-- Blaze bar trough + two-tone pixel bar -->
+    <rect x="216" y="458" width="420" height="10" fill="#ebe6d5" fill-opacity="0.07"/>
+    <rect x="216" y="458" width="3.0" height="7" fill="#ec5a2c"/>
+    <rect x="216" y="465" width="3.0" height="3" fill="#c4381a"/>
+
+    <!-- Cargo duration -->
+    <text x="716" y="460" text-anchor="end" class="mono" font-size="13.5" fill="#9db4cc">1.51 s</text>
+
+    <!-- Blaze duration (hero CRT figure) -->
+    <text x="842" y="462" text-anchor="end" class="mono" font-size="22" font-weight="700" fill="#ff9d5c">43 ms</text>
+
+    <!-- Multiple -->
+    <text x="922" y="461" text-anchor="end" class="mono" font-size="17" font-weight="700" fill="#f6c55a">35×</text>
+  </g>
+  <g>
+    
+    <line x1="22" y1="482" x2="938" y2="482" stroke="#ebe6d5" stroke-opacity="0.12" stroke-width="1"/>
+    
+
+    <text x="58" y="506" class="sans" font-size="15.5" font-weight="600" fill="#ebe6d5">ripgrep</text>
+    <text x="58" y="524" class="sans" font-size="12" fill="#98a391">Text search</text>
+
+    <!-- Cargo bar trough + two-tone pixel bar -->
+    <rect x="216" y="497" width="420" height="10" fill="#ebe6d5" fill-opacity="0.07"/>
+    <rect x="216" y="497" width="21.7" height="7" fill="#7189a3"/>
+    <rect x="216" y="504" width="21.7" height="3" fill="#55697f"/>
+
+    <!-- Blaze bar trough + two-tone pixel bar -->
+    <rect x="216" y="512" width="420" height="10" fill="#ebe6d5" fill-opacity="0.07"/>
+    <rect x="216" y="512" width="3.0" height="7" fill="#ec5a2c"/>
+    <rect x="216" y="519" width="3.0" height="3" fill="#c4381a"/>
+
+    <!-- Cargo duration -->
+    <text x="716" y="514" text-anchor="end" class="mono" font-size="13.5" fill="#9db4cc">1.18 s</text>
+
+    <!-- Blaze duration (hero CRT figure) -->
+    <text x="842" y="516" text-anchor="end" class="mono" font-size="22" font-weight="700" fill="#ff9d5c">62 ms</text>
+
+    <!-- Multiple -->
+    <text x="922" y="515" text-anchor="end" class="mono" font-size="17" font-weight="700" fill="#f6c55a">19×</text>
+  </g>
+
+  <!-- Dashed divider above RUN IT strip -->
+  <line x1="22" y1="540" x2="938" y2="540" stroke="#4b554a" stroke-width="2" stroke-dasharray="6 6"/>
+
+  <!-- Bevelled gold RUN IT button (links straight to interactive replay on ix.dev/blaze) -->
+  <g transform="translate(40, 551)">
+    <rect x="0" y="0" width="112" height="38" fill="#f6c55a"/>
+    <rect x="0" y="0" width="112" height="3" fill="#fde49a"/>
+    <rect x="0" y="0" width="3" height="38" fill="#fde49a"/>
+    <rect x="0" y="35" width="112" height="3" fill="#d99b2b"/>
+    <rect x="109" y="0" width="3" height="38" fill="#d99b2b"/>
+    <polygon points="18,13 26,19 18,25" fill="#20241f"/>
+    <text x="35" y="23" class="mono" font-size="11.5" font-weight="800" fill="#20241f" letter-spacing="1">RUN IT</text>
+  </g>
+  <text x="168" y="574" class="sans" font-size="13" fill="#98a391">Click to replay every rebuild live at measured durations on ix.dev/blaze &#8599;</text>
+
+  <!-- Dashed divider above methodology note -->
+  <line x1="22" y1="602" x2="938" y2="602" stroke="#4b554a" stroke-width="2" stroke-dasharray="6 6"/>
+  <text x="40" y="627" class="sans" font-size="12" fill="#98a391">Open-source projects at pinned commits. Linux aarch64, 16 cores, both warm, same linker, median of 5 edits. blaze v1, October 2026.</text>
+</svg>
