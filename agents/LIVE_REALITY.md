@@ -4,9 +4,9 @@
 Code-generated ground truth (strictly <= 60 lines; verify with `blaze run -q -p scripts --bin reality -- '{"command": "check"}'`).
 
 ## Workspace Inventory & Roles
-- **Members (260):** W1 `Cargo.toml` (Stage-0 compiler) 174 · W2 `apps/Cargo.toml` 86
-- **Roles:** `crates/*` 211 · `crates/harness/*` 40 · `tools/astlog/*` 6 · `site/*` 1 · `scripts` 2
-- **`std` hygiene (`Cargo.toml` + `apps/Cargo.toml`):** `bstd`-clean 159 · `std-allow-rust` 100 · `std-vendored-upstream` 1
+- **Members (262):** W1 `Cargo.toml` (Stage-0 compiler) 176 · W2 `apps/Cargo.toml` 86
+- **Roles:** `crates/*` 213 · `crates/harness/*` 40 · `tools/astlog/*` 6 · `site/*` 1 · `scripts` 2
+- **`std` hygiene (`Cargo.toml` + `apps/Cargo.toml`):** `bstd`-clean 160 · `std-allow-rust` 101 · `std-vendored-upstream` 1
 - **Governance ledgers:** `tools/homes.txt` 38 concepts · `tools/switches.txt` 21 active switches · `tools/ratchets/orphans.txt` 19 orphans
 
 ## Codegen Tiers (`TierName` × `impl Tier` × CLI-Wired)
@@ -35,4 +35,4 @@ Code-generated ground truth (strictly <= 60 lines; verify with `blaze run -q -p 
 - **Unwired tiers:** 1/3 (`Reference`)
 - **Pending JSON pins:** 3/3 (`pins/cef.json`, `pins/cfront.json`, `pins/base-tools.json`)
 - **Active replacement switches (`tools/switches.txt`):** 21
-- **Docs front matter (`docs/`):** `current` 40 · `plan` 118 (8 with `unbuilt:`) · `record` 4 · `superseded` 0
+- **Docs front matter (`docs/`):** `current` 41 · `plan` 116 (7 with `unbuilt:`) · `record` 4 · `superseded` 0

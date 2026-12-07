@@ -1810,12 +1810,14 @@ mod tests {
                     } else {
                         panic!("unknown source sha {sha_hex}");
                     };
-                    let rel = super::placeholder_filename(s, alloc).as_str().to_owned();
+                    let filename = with alloc = alloc { super::placeholder_filename(s) };
+                    let rel = filename.0.as_str().to_owned();
                     let sha = blaze_sha256::digest(bytes);
                     spawned_args.push(format!("{out_dir}/{rel}"));
                     file_map.push((rel, sha, bytes));
                 } else if s.starts_with(c_tasks_probe::OUTPUT) {
-                    let rel = super::placeholder_filename(s, alloc);
+                    let filename = with alloc = alloc { super::placeholder_filename(s) };
+                    let rel = filename.0.as_str();
                     spawned_args.push(format!("{out_dir}/{rel}"));
                 } else {
                     spawned_args.push(s.to_owned());

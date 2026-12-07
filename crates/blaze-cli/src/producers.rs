@@ -17,7 +17,7 @@
 use blaze_ids::Hasher;
 use blaze_ids::producer::{Producers, Row};
 
-const BUILD_PRODUCER_DOMAIN: &str = "blaze-cli build producer 2";
+const BUILD_CFG_DOMAIN: &str = "blaze-cli build producer 2";
 const IMAGE_IDENTITY_DOMAIN: &str = "blaze-cli image identity 1";
 const PACK_FILE_ITEMS_CFG_DOMAIN: &str = "blaze-cli pack-file-items cfg 2";
 const LTO_DRIVER_CFG_DOMAIN: &str = "blaze-cli lto-driver cfg 2";
@@ -52,7 +52,7 @@ pub(crate) fn image_identity() -> [u8; 32] {
 /// The table: all 12 producer rows derived deterministically from `build_id` + build cfg
 /// (zero `build.rs`, 100% Rule 21 cache-key sound across every compiler or driver edit).
 pub fn table(build_id: &[u8]) -> Producers {
-    let seed = mix_build_cfg(BUILD_PRODUCER_DOMAIN, build_id);
+    let seed = mix_build_cfg(BUILD_CFG_DOMAIN, build_id);
     Producers::of_build(&seed)
 }
 
