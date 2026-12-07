@@ -42,8 +42,8 @@ builder, linter, runtime, unikernels): one path on 128-core Linux, Macs, Windows
 
 ## Communication
 
-- **Answer first, in plain English.** Lead with the outcome, not internal file names, compiler
-  passes, or git plumbing. Only go low-level when asked or when debugging a specific bug.
+- **Short and high-level by default (3–6 lines).** Answer first in plain English with the outcome,
+  real bottleneck, or root cause; skip status walls, checklists, and internal plumbing unless asked.
 - **Separate facts from guesses naturally.** State clearly what was directly verified vs. what is a
   guess, in normal English (no emoji or forced percentage tags).
 - **Use human numbers.** Round times and counts (`~10 minutes`, `~700 files`) and leave out commit
