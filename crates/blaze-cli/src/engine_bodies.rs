@@ -2969,6 +2969,1174 @@ fn run_member_setup_worker<'f, 'r, 'snap>(
     }
 }
 
+/// Deduplicated cell list covering the unit graph and each crate's `WHOLE` cell through `grains`.
+fn scope_cells_of<'f>(
+    graph_name: Name,
+    grains: &ReadGrains<'_>,
+    crates: &[Name],
+    frame: &'f Frame,
+    g: blaze_own::Alloc<'static>,
+) -> &'f [CellId] {
+    let mut ids: Vec<CellId, blaze_own::Alloc<'static>> = Vec::new_in(g);
+    ids.push(CellId { of: graph_name, cell: WHOLE });
+    for one in crates.iter() {
+        ids.push(grains.place(CellId { of: *one, cell: WHOLE }, false));
+    }
+    ids.sort_unstable();
+    ids.dedup();
+    frame.alloc_slice_copy(&ids)
+}
+
+/// A held file's listing facts today, by its outline's name: a file with a head alone
+/// (engine_member_rows.rs `FileHead::Head`, the part its row key reads), else none.
+fn held_entries_now(outlined: &[Outlined<'_>], deferral: Deferral, slot: Name) -> Option<ContentId> {
+    let at = outlined.binary_search_by(|one| one.name.cmp(&slot)).ok()?;
+    let one = &outlined[at];
+    match (deferral, crate::engine_member_rows::FileHead::of(one)) {
+        (Deferral::ByText, _) => Some(one.outline_source),
+        (_, crate::engine_member_rows::FileHead::Head(_)) => Some(crate::engine_listing_record::entries_of(one)),
+        (_, crate::engine_member_rows::FileHead::Text(_) | crate::engine_member_rows::FileHead::NotOutlined) => None,
+    }
+}
+
+/// Common member metadata shared between `DeferredMemberOut::Ready` and `DeferredMemberOut::FromJob`.
+struct DeferredMemberRecord<'h> {
+    place: u32,
+    unit_val: crate::engine_body_plan::Unit,
+    own_input: Input,
+    row_key: Key,
+    all_outlined: bool,
+    whole: bool,
+    cut_missing: Option<(Name, bool)>,
+    held_kept: Vec<crate::engine_members_record::Held<'h>, blaze_own::Alloc<'static>>,
+    not_held_kept: Vec<Name, blaze_own::Alloc<'static>>,
+    reach: Vec<Name, blaze_own::Alloc<'static>>,
+}
+
+/// Deferred `first_turn` member actions replayed in exact ascending member order after
+/// Stage 2 workers finish, guaranteeing byte-identical `BLZMEMB`, `member_rows`, and
+/// `uncovered_named` output (rule 25).
+enum DeferredMemberOut<'h> {
+    Stood {
+        place: u32,
+    },
+    Refused {
+        place: u32,
+        unit_val: crate::engine_body_plan::Unit,
+        why: crate::engine_members_record::RefusedWhy,
+        reach: Vec<Name, blaze_own::Alloc<'static>>,
+    },
+    Ready {
+        record: DeferredMemberRecord<'h>,
+        kept: bool,
+        has_row: bool,
+        uncovered: u32,
+        named: Vec<blaze_own::String<SharedAlloc<'static>>, SharedAlloc<'static>>,
+    },
+    FromJob {
+        job_idx: usize,
+        record: DeferredMemberRecord<'h>,
+    },
+}
+
+/// Read-only inputs shared across Stage 1 of [`BodiesStage::groups`].
+struct GroupsStage1Ctx<'a, 'h, 'e, 'n, 'o, 'f, 'snap> {
+    handles: &'a Handles<'h, 'e, 'n, 'o>,
+    graph: Input,
+    names: NamesInputs<'h, 'n>,
+    list: &'a blaze_world::crate_list::CrateList<'static>,
+    grains: &'a ReadGrains<'static>,
+    today: crate::engine_members_record::Header,
+    stood_view: Option<&'a crate::engine_members_record::View<'static>>,
+    moved: &'a [Name],
+    stand_ctx: &'a StandContext<'a, 'h, 'n>,
+    rows_index: &'a RowsIndex,
+    plan_reach: Option<&'a Reach>,
+    owed: &'a [u32],
+    owed_slots: &'a [(Name, u32)],
+    listings: &'a crate::engine_heads::Listings,
+    frame: &'f Frame,
+    snapshot: &'snap StoreSnapshot,
+    heap: &'static blaze_own::Heap,
+    g: blaze_own::Alloc<'static>,
+    #[cfg(test)]
+    all_dependencies_settled: bool,
+    deferral: Deferral,
+    drop_standing_heads: bool,
+    row_key_unit_only: bool,
+    planted_unreadable: Option<&'static str>,
+    unread: Option<&'a [Name]>,
+    grains_entered: &'a [Name],
+    pipelined_partial: bool,
+    needed_units: &'a [Name],
+}
+
+/// Mutable accumulators built by Stage 1 and consumed by Stages 2 and 3 of [`BodiesStage::groups`].
+struct GroupsStage1State<'f, 'r, 'h, 'snap> {
+    groups: Vec<Group<'f, 'r>, Global>,
+    member_files: Vec<FileClaim<'f>, Global>,
+    units: Vec<crate::engine_body_plan::Unit, Global>,
+    members: Vec<Name, Global>,
+    member_cells: Vec<CellId, Global>,
+    heads: SVec<'f, crate::engine_heads::Subject>,
+    needed: Vec<u32, blaze_own::Alloc<'static>>,
+    deferred_out: Vec<DeferredMemberOut<'h>, blaze_own::Alloc<'static>>,
+    jobs: Vec<MemberJob<'f, 'r, 'snap>, blaze_own::Alloc<'static>>,
+    tally: OwedListing,
+}
+
+/// Lazy caches local to Stage 1's member scan loop.
+struct Stage1Scratch<'h, 'o> {
+    plan_cuts: Option<crate::engine_plan_cfg::PlanCuts<'h, 'o, 'static>>,
+    outlined_by_path: Option<Vec<(&'h [u8], usize), blaze_own::Alloc<'static>>>,
+}
+
+/// Copyable identity and timing anchor for one member iteration in Stage 1.
+#[derive(Clone, Copy)]
+struct Stage1Member<'f> {
+    member: usize,
+    place: u32,
+    unit: u32,
+    again: Option<u32>,
+    own_name: Name,
+    unit_val: crate::engine_body_plan::Unit,
+    own_cells: &'f [CellId],
+    started: bstd::clock::Instant,
+}
+
+/// Output of scanning a visited member's files and probing its cached listing row.
+struct ProbedMemberFiles<'snap> {
+    files: Vec<(u32, u32), blaze_own::Alloc<'static>>,
+    file_heads: Vec<crate::engine_member_rows::FileHead, blaze_own::Alloc<'static>>,
+    owed_files: Vec<(u32, u32), SharedAlloc<'static>>,
+    row_key: Key,
+    probed_raw: Option<&'snap [u8]>,
+    probed_open: Option<Result<crate::engine_member_rows::MemberRow<'snap, 'static>, crate::engine_member_rows::RowRefused>>,
+    probed_ok: bool,
+}
+
+/// Output of building a visited member's [`Group`] from its opened check scope.
+struct BuiltMemberGroup<'f, 'r> {
+    whole: bool,
+    cut_words: Option<&'static str>,
+    cut_missing: Option<(Name, bool)>,
+    scope_cells: &'f [CellId],
+    group: Option<Group<'f, 'r>>,
+}
+
+/// Owned per-member results passed from [`visit_stage1_member`] into [`queue_or_complete_stage1_member`].
+struct VisitedMember<'f, 'r, 'snap> {
+    slot: Stage1Member<'f>,
+    own: Input,
+    items_proof: blaze_scope::items_record::VerifiedItems<'r>,
+    env_refused: Option<&'static str>,
+    built: BuiltMemberGroup<'f, 'r>,
+    probed: ProbedMemberFiles<'snap>,
+    reach: Vec<Name, blaze_own::Alloc<'static>>,
+    member_mark: bstd::clock::Instant,
+}
+
+/// Read-only inputs shared across Stage 3 of [`BodiesStage::groups`].
+struct GroupsStage3Ctx<'a, 'b, 'f> {
+    list: &'a blaze_world::crate_list::CrateList<'static>,
+    board: &'a crate::engine_status::Board<'b>,
+    frame: &'f Frame,
+    graph_name: Name,
+    grains: &'a ReadGrains<'static>,
+    stood_view: Option<&'a crate::engine_members_record::View<'static>>,
+    g: blaze_own::Alloc<'static>,
+}
+
+/// Materialized Stage 3 outputs handed back to [`BodiesStage::groups`] for finalization.
+struct Stage3Done<'f> {
+    took: Vec<Took<'f>, blaze_own::Alloc<'static>>,
+    uncovered: u32,
+    uncovered_named: Vec<&'static str, blaze_own::Alloc<'static>>,
+}
+
+fn push_refused_member_files<'f>(
+    member_files: &mut Vec<FileClaim<'f>, Global>,
+    unit: u32,
+    kept_below: Option<(&crate::engine_members_record::HeldMember<'_>, &[Name])>,
+    files: &[Name],
+    why: &'static str,
+    reads: &'f [CellId],
+) {
+    if let Some((held, not_held)) = kept_below {
+        member_files.extend(held.held.iter().map(|h| FileClaim { file: h.slot, unit, is: FileIs::Refused(why), reads }));
+        member_files.extend(not_held.iter().map(|&file| FileClaim { file, unit, is: FileIs::Refused(why), reads }));
+    } else {
+        member_files.extend(files.iter().map(|file| FileClaim { file: *file, unit, is: FileIs::Refused(why), reads }));
+    }
+}
+
+/// Attempts to take `slot.member` from the last request's members record (whole or below its heads).
+/// Returns `true` if the member stood (or was deferred to `below`) so Stage 1 skips visiting it.
+fn try_stand_member<'f, 'h>(
+    ctx: &GroupsStage1Ctx<'_, 'h, '_, '_, '_, 'f, '_>,
+    state: &mut GroupsStage1State<'f, '_, 'h, '_>,
+    below: &mut Vec<(usize, u32), blaze_own::Alloc<'static>>,
+    slot: &Stage1Member<'f>,
+) -> bool {
+    use crate::engine_members_record as rec;
+    let standing = match (slot.again, ctx.stood_view) {
+        (None, Some(view)) => match stands(view, slot.member, &ctx.today, ctx.moved, &slot.unit_val, ctx.stand_ctx) {
+            Some(kept) => Some((kept, false)),
+            None => stands_below(view, slot.member, &ctx.today, ctx.moved, &slot.unit_val, ctx.stand_ctx, |file| {
+                held_entries_now(ctx.handles.outlined, ctx.deferral, file)
+            })
+            .map(|kept| (kept, true)),
+        },
+        _ => None,
+    };
+    let Some((kept, below_heads)) = standing else {
+        return false;
+    };
+    let mut member_mark = slot.started;
+    match &kept.state {
+        rec::MemberState::Held(held) => {
+            if below_heads {
+                below.push((slot.member, slot.unit));
+            } else {
+                state.tally.members_stood = state.tally.members_stood.saturating_add(1);
+            }
+            state.members.push(held.names);
+            if !ctx.drop_standing_heads {
+                state.heads.extend(held.held.iter().map(|h| h.subject_lazy(kept.unit.prefix)));
+            }
+            state.member_files.extend(kept.not_held.iter().map(|file| FileClaim { file: *file, unit: slot.unit, is: FileIs::NotHeld, reads: slot.own_cells }));
+            state.tally.files = state.tally.files.saturating_add(u32::try_from(held.held.len()).unwrap_or(u32::MAX));
+            state.deferred_out.push(DeferredMemberOut::Stood { place: slot.place });
+            state.tally.parts.stood_ns = state.tally.parts.stood_ns.saturating_add(lap(ctx.handles.clock, &mut member_mark));
+            true
+        }
+        rec::MemberState::CutScope(cut) => {
+            state.tally.members_stood = state.tally.members_stood.saturating_add(1);
+            state.members.push(cut.names);
+            if !ctx.drop_standing_heads {
+                state.heads.extend(cut.held.iter().map(|h| h.subject_lazy(kept.unit.prefix)));
+            }
+            state.member_files.extend(kept.not_held.iter().map(|file| FileClaim { file: *file, unit: slot.unit, is: FileIs::NotHeld, reads: slot.own_cells }));
+            state.tally.files = state.tally.files.saturating_add(u32::try_from(cut.held.len()).unwrap_or(u32::MAX));
+            state.deferred_out.push(DeferredMemberOut::Stood { place: slot.place });
+            state.tally.parts.stood_ns = state.tally.parts.stood_ns.saturating_add(lap(ctx.handles.clock, &mut member_mark));
+            true
+        }
+        rec::MemberState::Refused(why) => {
+            if let Some(words) = why.words() {
+                state.tally.members_stood = state.tally.members_stood.saturating_add(1);
+                state.member_files.extend(kept.not_held.iter().map(|file| FileClaim { file: *file, unit: slot.unit, is: FileIs::Refused(words), reads: slot.own_cells }));
+                state.deferred_out.push(DeferredMemberOut::Stood { place: slot.place });
+                state.tally.parts.stood_ns = state.tally.parts.stood_ns.saturating_add(lap(ctx.handles.clock, &mut member_mark));
+                true
+            } else {
+                false
+            }
+        }
+    }
+}
+
+/// Computes a visited member's reached files (verifying moved files are outlined when `kept_below`
+/// reuses the prior members record, else walking `reached_under` and checking against `plan_reach`).
+fn resolve_member_reach<'h, 'o>(
+    ctx: &GroupsStage1Ctx<'_, 'h, '_, '_, 'o, '_, '_>,
+    slot: &Stage1Member<'_>,
+    kept_below: Option<(&crate::engine_members_record::HeldMember<'_>, &[Name])>,
+    found: &[crate::engine_body_plan::FoundEdge],
+    plan_cuts: &mut Option<crate::engine_plan_cfg::PlanCuts<'h, 'o, 'static>>,
+) -> Result<Vec<Name, blaze_own::Alloc<'static>>, CliError> {
+    if let Some((held, not_held)) = kept_below {
+        let root = crate::engine_body_plan::root_file(ctx.list, slot.member);
+        for h in held.held.iter() {
+            if ctx.moved.binary_search(&h.slot).is_ok()
+                && ctx.handles.outlined.binary_search_by(|one| one.name.cmp(&h.slot)).is_err()
+            {
+                return Err(EngineCheckError::Unoutlined(crate::engine_body_plan::Unoutlined { file: h.slot, root }).into());
+            }
+        }
+        for &file in not_held.iter() {
+            if ctx.moved.binary_search(&file).is_ok()
+                && ctx.handles.outlined.binary_search_by(|one| one.name.cmp(&file)).is_err()
+            {
+                return Err(EngineCheckError::Unoutlined(crate::engine_body_plan::Unoutlined { file, root }).into());
+            }
+        }
+        Ok(Vec::new_in(ctx.g))
+    } else {
+        let cuts = plan_cuts.get_or_insert_with(|| crate::engine_plan_cfg::PlanCuts::of(ctx.handles.outlined, ctx.g));
+        let reach = crate::engine_body_plan::reached_under(
+            ctx.handles.outlined,
+            cuts,
+            crate::engine_body_plan::root_file(ctx.list, slot.member),
+            crate::engine_plan_cfg::test_atom(ctx.list, slot.member),
+            found,
+            ctx.g,
+        )
+        .map_err(EngineCheckError::Unoutlined)?;
+        if let Some(file) = ctx.plan_reach.and_then(|plan| plan.disagrees(slot.own_name, &reach)) {
+            return Err(EngineCheckError::ReadyHost {
+                task: file,
+                what: "a member's module tree reaches this file, or no longer reaches it, unlike the reach the plan named its body rows from (a `mod` moved since the reach was read: engine_body_plan.rs `Reach`)",
+            }
+            .into());
+        }
+        Ok(reach)
+    }
+}
+
+/// Scans a visited member's files (or reuses `kept_below`), builds its `row_key`, and probes its
+/// cached `MemberRow` from `ctx.snapshot`.
+fn scan_member_files_and_probe_row<'f, 'h, 'snap, S: SetupInputs>(
+    ctx: &GroupsStage1Ctx<'_, 'h, '_, '_, '_, 'f, 'snap>,
+    slot: &Stage1Member<'f>,
+    own: Input,
+    items: &ItemsRecord<'_>,
+    kept_below: Option<(&crate::engine_members_record::HeldMember<'_>, &[Name])>,
+    reach: &[Name],
+    scratch: (&mut Option<Vec<(&'h [u8], usize), blaze_own::Alloc<'static>>>, &mut SVec<'f, crate::engine_heads::Subject>),
+) -> Result<Result<ProbedMemberFiles<'snap>, Stop<'f>>, CliError> {
+    let (outlined_by_path, heads) = scratch;
+    let g = ctx.g;
+    let mut files: Vec<(u32, u32), blaze_own::Alloc<'static>> = Vec::new_in(g);
+    let mut file_heads: Vec<crate::engine_member_rows::FileHead, blaze_own::Alloc<'static>> = Vec::new_in(g);
+    let mut owed_files: Vec<(u32, u32), SharedAlloc<'static>> = Vec::new_in(ctx.heap.shared());
+    let row_key = if let Some((held, _)) = kept_below {
+        for h in held.held.iter() {
+            if let Ok(idx) = ctx.owed_slots.binary_search_by_key(&h.slot, |&(slot, _)| slot)
+                && let Some(&(_, outline_at)) = ctx.owed_slots.get(idx)
+            {
+                owed_files.push((h.file, outline_at));
+            }
+        }
+        held.row
+    } else {
+        let by_path = if ctx.handles.outlined.len() > 16 {
+            Some(outlined_by_path.get_or_insert_with(|| build_outlined_by_path(ctx.handles.outlined, g)).as_slice())
+        } else {
+            None
+        };
+        file_heads.reserve(items.files());
+        for file in 0..u32::try_from(items.files()).unwrap_or(u32::MAX) {
+            if (file & 15) == 0 && ctx.handles.board.stopping().is_some() {
+                return Ok(Err(("stopped by signal", &[])));
+            }
+            let head = 'head: {
+                let Ok(Some(row)) = items.file_surface(file) else { break 'head crate::engine_member_rows::FileHead::NotOutlined };
+                let Some(path) = row.path.in_package(ctx.list.shown_from(slot.member), g) else { break 'head crate::engine_member_rows::FileHead::NotOutlined };
+                let Some(path) = path.strip_prefix("/0/") else { break 'head crate::engine_member_rows::FileHead::NotOutlined };
+                let found_at = match by_path {
+                    Some(index) => outline_at_path_indexed(ctx.handles.outlined, index, path.as_bytes(), reach),
+                    None => crate::engine_body_plan::outline_at_path(ctx.handles.outlined, path.as_bytes(), reach),
+                };
+                let Some(at) = found_at else {
+                    if S::STANDING
+                        && let Some(unread) = ctx.unread
+                        && let Some(file) = slot_names(path, g).into_iter().flatten().find(|name| unread.binary_search(name).is_ok())
+                    {
+                        let root = Name::file(ctx.list.root(slot.member).strip_prefix("/0/").unwrap_or(ctx.list.root(slot.member)).as_bytes());
+                        return Err(EngineCheckError::Unoutlined(crate::engine_body_plan::Unoutlined { file, root }).into());
+                    }
+                    break 'head crate::engine_member_rows::FileHead::NotOutlined
+                };
+                files.push((file, u32::try_from(at).unwrap_or(u32::MAX)));
+                if slot.again.is_none()
+                    && let Some(one) = ctx.handles.outlined.get(at)
+                {
+                    heads.push(crate::engine_heads::Subject::new(ctx.list.key(slot.member).prefix(), file, one));
+                }
+                match ctx.handles.outlined.get(at) {
+                    Some(one) => crate::engine_member_rows::FileHead::of(one),
+                    None => crate::engine_member_rows::FileHead::NotOutlined,
+                }
+            };
+            file_heads.push(head);
+        }
+        owed_files.extend(files.iter().copied().filter(|(_, outline)| ctx.owed.binary_search(outline).is_ok()));
+        if ctx.row_key_unit_only {
+            crate::engine_member_rows::row_key(&crate::engine_member_rows::RowKey { unit: slot.own_name, names: Input { out: blaze_drive::key::ABSENT, ..own }, files: &[], tool: ctx.handles.tool })
+        } else {
+            crate::engine_member_rows::row_key(&crate::engine_member_rows::RowKey { unit: slot.own_name, names: own, files: &file_heads, tool: ctx.handles.tool })
+        }
+    };
+    // The committed snapshot's own refusal: a fault of the machine's store, named with the
+    // member, never read as absent (rule 3); returned here, before the member's scope is
+    // made, so no snapshot error is held past this line (each later exit dropped it).
+    let krate = CrateGraph::name(ctx.list, slot.member);
+    let probed_raw = match ctx.snapshot.get(row_key) {
+        Ok(got) => got,
+        Err(why) => {
+            return Err(CliError::Store(crate::store::StoreFailure::SnapshotRead {
+                reading: "member listing row (engine_member_rows.rs)",
+                of: krate,
+                key: row_key,
+                why,
+            }));
+        }
+    };
+    // When `owed_files` is non-empty, `needs_scope` is already true and the Stage 2 worker
+    // opens the stored row in parallel; decode here only when `owed_files` is empty so we
+    // know whether `needs_scope` / `open_records` can be skipped cleanly.
+    let (probed_open, probed_ok) = if owed_files.is_empty() {
+        match probed_raw {
+            Some(bytes) => match crate::engine_member_rows::open(bytes, g) {
+                Ok(row) => (Some(Ok(row)), true),
+                Err(err) => (Some(Err(err)), false),
+            },
+            None => (None, false),
+        }
+    } else {
+        (None, false)
+    };
+    Ok(Ok(ProbedMemberFiles { files, file_heads, owed_files, row_key, probed_raw, probed_open, probed_ok }))
+}
+
+/// Builds the [`Group`] and cut-scope metadata for one visited member from its opened scope.
+fn build_member_group<'f, 'r>(
+    ctx: &GroupsStage1Ctx<'_, '_, '_, '_, '_, 'f, '_>,
+    slot: &Stage1Member<'f>,
+    own: Input,
+    env: Option<EnvLent<'f, 'f>>,
+    script: Option<Name>,
+    whole_scope: Option<MadeScope<'r>>,
+) -> BuiltMemberGroup<'f, 'r> {
+    let Some((mut scope, unopened, whole)) = whole_scope else {
+        return BuiltMemberGroup { whole: true, cut_words: None, cut_missing: None, scope_cells: slot.own_cells, group: None };
+    };
+    let cut_words = scope.cut_cause(ctx.list).map(|cause| crate::engine_head_notes::leak(ctx.heap.alloc(), format_args!("its member's {cause}")));
+    let cut_missing = match scope.cut {
+        Some((at, CutWhy::NoNamesRecord { failed })) => Some((blaze_drive::key::crate_scope_name(&ctx.list.key(at)), failed)),
+        _ => None,
+    };
+    let mut cut_reads: Vec<Name, Global> = Vec::new_in(Global);
+    cut_reads.push(slot.own_name);
+    cut_reads.extend(scope.scope.iter().copied());
+    cut_reads.extend(scope.cut_name(ctx.list));
+    let scope_cells = scope_cells_of(ctx.graph.name, ctx.grains, &cut_reads, ctx.frame, ctx.g);
+    for name in &mut scope.scope {
+        #[cfg(test)]
+        if ctx.all_dependencies_settled && *name != own.name {
+            *name = ctx.graph.name;
+            continue;
+        }
+        *name = ctx.grains.place(CellId { of: *name, cell: WHOLE }, false).of;
+    }
+    scope.scope.sort_unstable();
+    scope.scope.dedup();
+    if let Some(ref rest) = unopened {
+        for one in rest.iter() {
+            ctx.listings.record_scope_key(one.key, one.input.at);
+        }
+    } else {
+        for one in scope.crates.iter() {
+            if let Some(inp) = ctx.names.input_of(blaze_drive::key::crate_scope_name(&ctx.list.key(one.world_at))) {
+                ctx.listings.record_scope_key(one.records.key, inp.at);
+            }
+        }
+    }
+    let crates = match (unopened, scope.crates.first().copied()) {
+        (None, _) => Some(GroupCrates::Opened(scope.crates)),
+        (Some(rest), Some(own)) => Some(GroupCrates::ByNeed { own, rest }),
+        (Some(_), None) => None,
+    };
+    let d189_parts = match ctx.snapshot.get(own.at) {
+        Ok(Some(bytes)) => match blaze_drive::record::open(bytes) {
+            Ok(blaze_drive::record::Stored::Whole(whole)) => crate::engine_body_plan::d189_parts_of(own.name, &whole),
+            _ => None,
+        },
+        Ok(None) => None,
+        Err(why) => {
+            bstd::error::ignored(why, Ignore::D189Snapshot);
+            None
+        }
+    };
+    let group = crates.map(|crates| Group {
+        list: *ctx.list,
+        own: own.name,
+        tool: ctx.handles.tool,
+        crates,
+        env,
+        script,
+        lang: scope.lang,
+        scope: scope.scope,
+        front: bstd::sync::Once::new("bodies group front"),
+        bodies: 0,
+        goals: bstd::sync::Once::new("bodies group goals"),
+        own_module_cache: bstd::sync::PublishOnce::new(),
+        d189_parts,
+    });
+    BuiltMemberGroup { whole, cut_words, cut_missing, scope_cells, group }
+}
+
+/// Finalizes one visited member in Stage 1: records `not_held`/`held_kept`, computes refusal
+/// state, and either completes serially (cached row / refused) or queues a Stage 2 [`MemberJob`].
+fn queue_or_complete_stage1_member<'f, 'r, 'h, 'snap>(
+    ctx: &GroupsStage1Ctx<'_, 'h, '_, '_, '_, 'f, 'snap>,
+    state: &mut GroupsStage1State<'f, 'r, 'h, 'snap>,
+    visited: VisitedMember<'f, 'r, 'snap>,
+) {
+    use crate::engine_members_record as rec;
+    let g = ctx.g;
+    let VisitedMember {
+        slot,
+        own,
+        items_proof,
+        env_refused,
+        built: BuiltMemberGroup { whole, cut_words, cut_missing, scope_cells, group },
+        probed: ProbedMemberFiles { files, file_heads, owed_files, row_key, probed_raw, probed_open, probed_ok },
+        reach,
+        mut member_mark,
+    } = visited;
+    let mut held_kept: Vec<rec::Held<'h>, blaze_own::Alloc<'static>> = Vec::new_in(g);
+    let mut not_held_kept: Vec<Name, blaze_own::Alloc<'static>> = Vec::new_in(g);
+    for file in reach.iter().filter(|file| slot.again.is_none() && !files.iter().any(|(_, outline)| ctx.handles.outlined[*outline as usize].name == **file)) {
+        state.member_files.push(FileClaim { file: *file, unit: slot.unit, is: FileIs::NotHeld, reads: slot.own_cells });
+        not_held_kept.push(*file);
+    }
+    if slot.again.is_none() {
+        held_kept.extend(files.iter().filter_map(|&(file, at)| {
+            let one = usize::try_from(at).ok().and_then(|idx| ctx.handles.outlined.get(idx))?;
+            Some(rec::Held { file, slot: one.name, path: one.path.as_slice(), entries: crate::engine_listing_record::entries_of(one) })
+        }));
+        state.tally.files = state.tally.files.saturating_add(u32::try_from(files.len()).unwrap_or(u32::MAX));
+    }
+    state.tally.files_owed = state.tally.files_owed.saturating_add(u32::try_from(owed_files.len()).unwrap_or(u32::MAX));
+    state.tally.members_owed = state.tally.members_owed.saturating_add(u32::from(!owed_files.is_empty()));
+    let group_at = group.map(|group| {
+        let at = u32::try_from(state.groups.len()).unwrap_or(u32::MAX);
+        state.groups.push(group);
+        at
+    });
+    let empty: &'f [CellId] = &[];
+    let refused = match (whole, env_refused) {
+        (false, _) => Some((
+            cut_words.unwrap_or("its member's check scope was cut and `scope_of` kept no cut (engine_bodies.rs `scope_of`)"),
+            scope_cells,
+        )),
+        (true, Some(why)) => {
+            let mut env_reads: Vec<Name, Global> = Vec::new_in(Global);
+            env_reads.push(slot.own_name);
+            env_reads.extend(ctx.list.script(slot.member).and_then(crate::native_image::script_name));
+            Some((why, scope_cells_of(ctx.graph.name, ctx.grains, &env_reads, ctx.frame, g)))
+        }
+        (true, None) => None,
+    };
+    let stored_bytes = match refused {
+        Some(_) => None,
+        None => probed_raw,
+    };
+    let all_outlined = !file_heads.iter().any(|head| matches!(head, crate::engine_member_rows::FileHead::NotOutlined));
+    let open_records = refused.is_none() && (!owed_files.is_empty() || !probed_ok);
+    let record = DeferredMemberRecord {
+        place: slot.place,
+        unit_val: slot.unit_val,
+        own_input: own,
+        row_key,
+        all_outlined,
+        whole,
+        cut_missing,
+        held_kept,
+        not_held_kept,
+        reach,
+    };
+    if !open_records {
+        // Fast serial completion: either refused before records, or zero owed files with a
+        // valid cached MemberRow already opened above.
+        let (kept, has_row, row_uncovered, row_named) = match (refused, probed_open) {
+            (None, Some(Ok(row))) => {
+                state.tally.rows.read = state.tally.rows.read.saturating_add(1);
+                let mut named = Vec::with_capacity_in(row.named.len(), ctx.heap.shared());
+                for label in row.named.iter() {
+                    named.push(blaze_own::String::from_str_in(label, ctx.heap.shared()));
+                }
+                (true, true, row.uncovered, named)
+            }
+            _ => (false, false, 0, Vec::new_in(ctx.heap.shared())),
+        };
+        state.tally.parts.opened_ns = state.tally.parts.opened_ns.saturating_add(lap(ctx.handles.clock, &mut member_mark));
+        if slot.again.is_none() {
+            state.deferred_out.push(DeferredMemberOut::Ready {
+                record,
+                kept,
+                has_row,
+                uncovered: row_uncovered,
+                named: row_named,
+            });
+        }
+        if !owed_files.is_empty() {
+            let (why, reads) = refused.unwrap_or((RULE, empty));
+            for &(_, outline_at) in owed_files.iter() {
+                let file_name = ctx.handles.outlined[outline_at as usize].name;
+                state.member_files.push(FileClaim { file: file_name, unit: slot.unit, is: FileIs::Refused(why), reads });
+            }
+        }
+        state.tally.parts.listing_ns = state.tally.parts.listing_ns.saturating_add(lap(ctx.handles.clock, &mut member_mark));
+        return;
+    }
+    let job_idx = state.jobs.len();
+    let own_rank = ctx.plan_reach.and_then(|plan| plan.rank_of(slot.own_name));
+    state.jobs.push(MemberJob {
+        member: slot.member,
+        unit: slot.unit,
+        group_at,
+        own_name: slot.own_name,
+        items_proof,
+        own_cells: slot.own_cells,
+        own_rank,
+        row_key,
+        stored_bytes,
+        probed_damaged: matches!(probed_open, Some(Err(_))),
+        owed_files,
+    });
+    if slot.again.is_none() {
+        state.deferred_out.push(DeferredMemberOut::FromJob { job_idx, record });
+    }
+}
+
+/// Visits one non-standing member in Stage 1: resolves reach, opens own records and env, scans
+/// files/row probe, opens scope if needed, builds its [`Group`], and queues or completes it.
+fn visit_stage1_member<'f, 'r, 'h, 'o, 'snap, O: OpenWorld, S: SetupInputs>(
+    ctx: &GroupsStage1Ctx<'_, 'h, '_, '_, 'o, 'f, 'snap>,
+    cx: &Cx,
+    store: &mut dyn crate::store::Store<'r>,
+    read: &mut EngineRecords<'r>,
+    state: &mut GroupsStage1State<'f, 'r, 'h, 'snap>,
+    scratch: &mut Stage1Scratch<'h, 'o>,
+    slot: Stage1Member<'f>,
+) -> Result<Result<(), Stop<'f>>, CliError> {
+    use crate::engine_members_record as rec;
+    let g = ctx.g;
+    let mut member_mark = slot.started;
+    // Its found files beside its root (engine_body_plan.rs `FoundEdge`), as the plan's walk took them.
+    let found = ctx.plan_reach.map_or(&[][..], |plan| plan.found_of(slot.own_name));
+    let kept_below = match (slot.again.is_some() && !ctx.row_key_unit_only, ctx.stood_view.and_then(|view| view.member(slot.place))) {
+        (true, Some(kept)) => match &kept.state {
+            rec::MemberState::Held(held)
+                if found.iter().all(|edge| held.held.iter().any(|h| h.slot == edge.file) || kept.not_held.iter().any(|file| *file == edge.file)) =>
+            {
+                Some((held, kept.not_held.as_slice()))
+            }
+            _ => None,
+        },
+        _ => None,
+    };
+    let reach = resolve_member_reach(ctx, &slot, kept_below, found, &mut scratch.plan_cuts)?;
+    let Some(own) = ctx.names.input_of(blaze_drive::key::crate_scope_name(&ctx.list.key(slot.member))) else {
+        let why = if ctx.names.failed(slot.own_name) { rec::RefusedWhy::ScopeFailed } else { rec::RefusedWhy::NoNamesTask };
+        push_refused_member_files(
+            &mut state.member_files,
+            slot.unit,
+            kept_below,
+            &reach,
+            why.words().unwrap_or("its crate has no `Names` task this command (engine_names.rs `plan`)"),
+            slot.own_cells,
+        );
+        if slot.again.is_none() {
+            state.deferred_out.push(DeferredMemberOut::Refused { place: slot.place, unit_val: slot.unit_val, why, reach });
+        }
+        return Ok(Ok(()));
+    };
+    ctx.listings.record_scope_key(ctx.list.key(slot.member), own.at);
+    if slot.again.is_none() {
+        state.members.push(own.name);
+    }
+    let krate = CrateGraph::name(ctx.list, slot.member);
+    let mut whole_scope: Option<MadeScope<'r>> = None;
+    let own_records = if O::BY_NEED {
+        match read.scope_records(cx, store, &own, ctx.list.key(slot.member), krate, g) {
+            Ok(records) => records,
+            Err(error) => {
+                let cause = ScopeRefusal::Records { krate, at: slot.member, error };
+                push_refused_member_files(
+                    &mut state.member_files,
+                    slot.unit,
+                    kept_below,
+                    &reach,
+                    crate::engine_head_notes::leak(ctx.heap.alloc(), format_args!("its crate's check scope was not read: {cause}")),
+                    slot.own_cells,
+                );
+                bstd::error::ignored(cause, Ignore::SaidInRefusal);
+                if slot.again.is_none() {
+                    state.deferred_out.push(DeferredMemberOut::Refused { place: slot.place, unit_val: slot.unit_val, why: rec::RefusedWhy::Unstood, reach });
+                }
+                return Ok(Ok(()));
+            }
+        }
+    } else {
+        match scope_of(read, cx, store, ctx.names, ctx.list, slot.member, ctx.heap) {
+            Ok((scope, whole)) => {
+                let own_records = scope.own_records;
+                whole_scope = Some((scope, None, whole));
+                own_records
+            }
+            Err(cause) => {
+                push_refused_member_files(
+                    &mut state.member_files,
+                    slot.unit,
+                    kept_below,
+                    &reach,
+                    crate::engine_head_notes::leak(ctx.heap.alloc(), format_args!("its crate's check scope was not read: {cause}")),
+                    slot.own_cells,
+                );
+                bstd::error::ignored(cause, Ignore::SaidInRefusal);
+                if slot.again.is_none() {
+                    state.deferred_out.push(DeferredMemberOut::Refused { place: slot.place, unit_val: slot.unit_val, why: rec::RefusedWhy::Unstood, reach });
+                }
+                return Ok(Ok(()));
+            }
+        }
+    };
+    state.tally.parts.own_records_ns = state.tally.parts.own_records_ns.saturating_add(lap(ctx.handles.clock, &mut member_mark));
+    let env = crate::body_types::owner_env_by(cx, store, &|script| ctx.names.input_of(script), ctx.list, slot.member, ctx.handles.env.home, ctx.frame)?;
+    let (env, script, env_refused) = match env {
+        Ok((env, script)) => (env, script.map(|(name, _)| name), None),
+        Err(why) => (None, None, Some(why)),
+    };
+    state.tally.parts.env_ns = state.tally.parts.env_ns.saturating_add(lap(ctx.handles.clock, &mut member_mark));
+    let heads_at = state.heads.len();
+    let items = ItemsRecord::from_verified(own_records.items_proof, g);
+    let probed = match scan_member_files_and_probe_row::<S>(
+        ctx,
+        &slot,
+        own,
+        &items,
+        kept_below,
+        &reach,
+        (&mut scratch.outlined_by_path, &mut state.heads),
+    )? {
+        Ok(probed) => probed,
+        Err(stop) => return Ok(Err(stop)),
+    };
+    state.tally.parts.files_ns = state.tally.parts.files_ns.saturating_add(lap(ctx.handles.clock, &mut member_mark));
+    let stood_in_record = slot.again.is_some()
+        || ctx.stood_view.and_then(|view| view.member(slot.place)).is_some_and(|m| matches!(m.state, rec::MemberState::Held(_)));
+    let defer_scope_inputs = stood_in_record
+        && ctx.names.stood_on().is_some()
+        && ctx.names.stage().results.is_empty()
+        && ctx.grains_entered.iter().all(|name| name.kind != Kind::CrateScope)
+        && ctx.planted_unreadable.is_none();
+    let defer_present = ctx.planted_unreadable.is_none();
+    let needs_scope = !O::BY_NEED
+        || !probed.owed_files.is_empty()
+        || !probed.probed_ok
+        || (!defer_scope_inputs && !scope_inputs_whole(ctx.names, ctx.list, slot.member, &own_records, g));
+    state.tally.scopes_needed = state.tally.scopes_needed.saturating_add(u32::from(needs_scope));
+    if needs_scope && whole_scope.is_none() {
+        match scope_by_need(ctx.names, ctx.list, slot.member, own_records, ctx.snapshot, ctx.planted_unreadable, (defer_scope_inputs, defer_present), ctx.heap)? {
+            Ok(made) => whole_scope = Some(made),
+            Err(cause) => {
+                state.heads.truncate(heads_at);
+                push_refused_member_files(
+                    &mut state.member_files,
+                    slot.unit,
+                    kept_below,
+                    &reach,
+                    crate::engine_head_notes::leak(ctx.heap.alloc(), format_args!("its crate's check scope was not read: {cause}")),
+                    slot.own_cells,
+                );
+                bstd::error::ignored(cause, Ignore::SaidInRefusal);
+                if slot.again.is_none() {
+                    state.deferred_out.push(DeferredMemberOut::Refused { place: slot.place, unit_val: slot.unit_val, why: rec::RefusedWhy::Unstood, reach });
+                }
+                return Ok(Ok(()));
+            }
+        }
+    }
+    state.tally.scopes_opened = state.tally.scopes_opened.saturating_add(u32::from(whole_scope.is_some()));
+    state.tally.parts.scope_ns = state.tally.parts.scope_ns.saturating_add(lap(ctx.handles.clock, &mut member_mark));
+    let built = build_member_group(ctx, &slot, own, env, script, whole_scope);
+    queue_or_complete_stage1_member(
+        ctx,
+        state,
+        VisitedMember {
+            slot,
+            own,
+            items_proof: own_records.items_proof,
+            env_refused,
+            built,
+            probed,
+            reach,
+            member_mark,
+        },
+    );
+    Ok(Ok(()))
+}
+
+/// STAGE 1 (serial): classify standing vs visited members, open each visited member's own
+/// names record, environment, file map, and check scope, and queue Stage 2 jobs for members
+/// that need `open_stretch_records`, `MemberRow::make`, or owed-file listing.
+fn groups_stage1_collect<'f, 'r, 'h, 'o, 'snap, O: OpenWorld, S: SetupInputs>(
+    ctx: &GroupsStage1Ctx<'_, 'h, '_, '_, 'o, 'f, 'snap>,
+    cx: &Cx,
+    store: &mut dyn crate::store::Store<'r>,
+    read: &mut EngineRecords<'r>,
+    state: &mut GroupsStage1State<'f, 'r, 'h, 'snap>,
+) -> Result<Result<(), Stop<'f>>, CliError> {
+    let g = ctx.g;
+    let world = ctx.names.stage().names.as_ref();
+    let is_test = |name: Name| world.is_some_and(|names| names.crate_at(name.subject).is_some_and(|at| names.list().test(at)));
+    let pipelined_filter = ctx.pipelined_partial && ctx.plan_reach.is_some();
+    let mut first_turn = (0..CrateGraph::len(ctx.list)).filter(|&at| {
+        ctx.list.member(at)
+            && ctx.handles.scoped.is_none_or(|s| s.allows(at))
+            && (!pipelined_filter
+                || ctx.needed_units
+                    .binary_search(&blaze_drive::key::crate_scope_name(&ctx.list.key(at)))
+                    .is_ok())
+    });
+    let mut scratch = Stage1Scratch { plan_cuts: None, outlined_by_path: None };
+    let mut below: Vec<(usize, u32), blaze_own::Alloc<'static>> = Vec::new_in(g);
+    let mut below_at = 0usize;
+
+    loop {
+        if ctx.handles.board.stopping().is_some() {
+            return Ok(Err(("stopped by signal", &[])));
+        }
+        let (member, again) = match first_turn.next() {
+            Some(member) => (member, None),
+            None => {
+                let Some(&(member, unit)) = below.get(below_at) else { break };
+                below_at += 1;
+                let kept = ctx.stood_view.and_then(|view| view.member(u32::try_from(member).unwrap_or(u32::MAX)));
+                let rank = ctx.plan_reach.and_then(|reach| reach.rank_of(state.units[unit as usize].name));
+                let visit = ctx.deferral != Deferral::NeverVisited && kept.is_none_or(|kept| own_row_entered(kept, ctx.rows_index, rank));
+                if !visit {
+                    state.tally.members_stood = state.tally.members_stood.saturating_add(1);
+                    state.tally.members_below = state.tally.members_below.saturating_add(1);
+                    continue;
+                }
+                state.tally.members_needed = state.tally.members_needed.saturating_add(1);
+                state.needed.push(unit);
+                (member, Some(unit))
+            }
+        };
+        let started = ctx.handles.clock.now();
+        let own_name = blaze_drive::key::crate_scope_name(&ctx.list.key(member));
+        let unit_val = crate::engine_body_plan::Unit { name: own_name, prefix: ctx.list.key(member).prefix(), test: is_test(own_name) };
+        let unit = match again {
+            Some(unit) => unit,
+            None => {
+                state.tally.members = state.tally.members.saturating_add(1);
+                let unit = u32::try_from(state.units.len()).unwrap_or(u32::MAX);
+                state.units.push(unit_val);
+                state.member_cells.push(CellId { of: own_name, cell: WHOLE });
+                unit
+            }
+        };
+        let own_cells = scope_cells_of(ctx.graph.name, ctx.grains, &[own_name], ctx.frame, g);
+        let place = u32::try_from(member).unwrap_or(u32::MAX);
+        let slot = Stage1Member { member, place, unit, again, own_name, unit_val, own_cells, started };
+        if try_stand_member(ctx, state, &mut below, &slot) {
+            continue;
+        }
+        if let Err(stop) = visit_stage1_member::<O, S>(ctx, cx, store, read, state, &mut scratch, slot)? {
+            return Ok(Err(stop));
+        }
+    }
+    Ok(Ok(()))
+}
+
+/// STAGE 2 (parallel when `jobs.len() >= 2 && workers > 1`, inline otherwise): open each
+/// visited member's stretch records, open/make its `MemberRow`, list its owed files, and
+/// match all entered entries into flat per-member scratch buffers (zero `.leak_static()`).
+fn run_member_setup_stage2<'f, 'r, 'snap>(
+    cx: &Cx,
+    ctx: &MemberSetupCtx<'_, 'f, 'r, 'snap>,
+    jobs: &[MemberJob<'f, 'r, 'snap>],
+    workers: NonZeroU32,
+    tally: &mut OwedListing,
+) -> Result<Vec<Option<MemberJobOut<'f>>, blaze_own::Alloc<'static>>, CliError> {
+    let g = ctx.heap.alloc();
+    let mut results: Vec<Option<MemberJobOut<'f>>, blaze_own::Alloc<'static>> = Vec::with_capacity_in(jobs.len(), g);
+    results.resize_with(jobs.len(), || None);
+    let workers_usize = usize::try_from(workers.get()).unwrap_or(1).max(1);
+    let worker_count = workers_usize.min(jobs.len());
+    let mut parallel_mark = ctx.clock.now();
+    if worker_count <= 1 {
+        let mut member_frame = Frame::with_reserve(SETUP_MEMBER_FRAME, bstd::mem::Tag::Infer)
+            .map_err(|_| CliError::Text { what: "the frame of a member's setup could not be reserved (engine_bodies.rs `SETUP_MEMBER_FRAME`)" })?;
+        for (job_idx, job) in jobs.iter().enumerate() {
+            member_frame.reset();
+            if member_frame.committed() > STRETCH_KEEP {
+                member_frame.trim(STRETCH_KEEP);
+            }
+            let out = match work::unwinding(|| execute_member_job(cx, ctx, job, &member_frame)) {
+                Ok(out) => out,
+                Err(work::Panicked) => MemberJobOut::empty(MemberJobStatus::Panicked, ctx.heap.shared()),
+            };
+            results[job_idx] = Some(out);
+        }
+    } else {
+        let mut owed_counts: Vec<usize, blaze_own::Alloc<'static>> = Vec::with_capacity_in(jobs.len(), g);
+        owed_counts.extend(jobs.iter().map(|job| job.owed_files.len()));
+        let work_order = member_setup_work_order(&owed_counts, g);
+        let cursor = AtomicUsize::new(0);
+        let mut worker_outs: Vec<CachePadded<Vec<(usize, MemberJobOut<'f>), SharedAlloc<'static>>>, blaze_own::Alloc<'static>> =
+            Vec::with_capacity_in(worker_count, g);
+        for _ in 0..worker_count {
+            worker_outs.push(CachePadded::new(Vec::new_in(ctx.heap.shared())));
+        }
+        {
+            let work_order_slice = work_order.as_slice();
+            let setup_cx = cx.span("engine: parallel members setup");
+            let scope = setup_cx.scope();
+            let narrow = NonZeroU32::new(u32::try_from(worker_count).unwrap_or(1)).unwrap_or(workers);
+            scope.narrow_workers(narrow, Class::Foreground);
+            let mut running = Vec::with_capacity_in(worker_count, g);
+            for worker_out in worker_outs.iter_mut() {
+                let cursor = &cursor;
+                running.push(scope.may_overlap("engine members setup worker", 4 << 20, move |cx: &Cx| {
+                    run_member_setup_worker(cx, ctx, jobs, work_order_slice, cursor, worker_out);
+                    Ok::<(), Infallible>(())
+                }));
+            }
+            let mut failed = None;
+            for handle in running.into_iter() {
+                if let Err(error) = handle.join(&setup_cx) {
+                    failed.get_or_insert(error);
+                }
+            }
+            scope.join(&setup_cx).map_err(CliError::Pool)?;
+            if let Some(error) = failed {
+                return Err(CliError::Pool(error));
+            }
+        }
+        for worker_out in worker_outs.into_iter() {
+            for (job_idx, out) in worker_out.into_inner().into_iter() {
+                if let Some(slot) = results.get_mut(job_idx) {
+                    *slot = Some(out);
+                }
+            }
+        }
+    }
+    let parallel_wall_ns = lap(ctx.clock, &mut parallel_mark);
+    let mut cpu_opened = 0u64;
+    let mut cpu_listing = 0u64;
+    let mut cpu_list = 0u64;
+    let mut cpu_chains = 0u64;
+    for out in results.iter().flatten() {
+        cpu_opened = cpu_opened.saturating_add(out.opened_ns);
+        cpu_listing = cpu_listing.saturating_add(out.listing_ns);
+        cpu_list = cpu_list.saturating_add(out.listing_list_ns);
+        cpu_chains = cpu_chains.saturating_add(out.listing_chains_ns);
+    }
+    if worker_count <= 1 {
+        tally.parts.opened_ns = tally.parts.opened_ns.saturating_add(cpu_opened);
+        tally.parts.listing_ns = tally.parts.listing_ns.saturating_add(cpu_listing);
+        tally.parts.listing_list_ns = tally.parts.listing_list_ns.saturating_add(cpu_list);
+        tally.parts.listing_chains_ns = tally.parts.listing_chains_ns.saturating_add(cpu_chains);
+    } else {
+        let cpu_total = cpu_opened.saturating_add(cpu_listing);
+        if cpu_total > 0 {
+            let wall_opened = u64::try_from(u128::from(parallel_wall_ns).saturating_mul(u128::from(cpu_opened)) / u128::from(cpu_total)).unwrap_or(parallel_wall_ns);
+            let wall_listing = parallel_wall_ns.saturating_sub(wall_opened);
+            let wall_list = if cpu_listing > 0 {
+                u64::try_from(u128::from(wall_listing).saturating_mul(u128::from(cpu_list)) / u128::from(cpu_listing)).unwrap_or(0)
+            } else {
+                0
+            };
+            let wall_chains = if cpu_listing > 0 {
+                u64::try_from(u128::from(wall_listing).saturating_mul(u128::from(cpu_chains)) / u128::from(cpu_listing)).unwrap_or(0)
+            } else {
+                0
+            };
+            tally.parts.opened_ns = tally.parts.opened_ns.saturating_add(wall_opened);
+            tally.parts.listing_ns = tally.parts.listing_ns.saturating_add(wall_listing);
+            tally.parts.listing_list_ns = tally.parts.listing_list_ns.saturating_add(wall_list);
+            tally.parts.listing_chains_ns = tally.parts.listing_chains_ns.saturating_add(wall_chains);
+        } else {
+            tally.parts.opened_ns = tally.parts.opened_ns.saturating_add(parallel_wall_ns);
+        }
+    }
+    Ok(results)
+}
+
+/// Emits one visited member's `BLZMEMB` entry, pins its row key when kept, and records its
+/// uncovered body count and labels (shared by `DeferredMemberOut::Ready` and `FromJob`).
+fn emit_deferred_member_record<'h>(
+    record: DeferredMemberRecord<'h>,
+    row_state: (bool, bool, u32, &[blaze_own::String<SharedAlloc<'static>>]),
+    member_rows: &mut Option<Vec<Key, blaze_own::Alloc<'static>>>,
+    members_out: &mut MembersOut<'_, '_>,
+    uncovered: &mut u32,
+    uncovered_named: &mut Vec<&'static str, blaze_own::Alloc<'static>>,
+    g: blaze_own::Alloc<'static>,
+) {
+    use crate::engine_members_record as rec;
+    let (kept, has_row, row_uncovered, row_named) = row_state;
+    if kept {
+        member_rows.get_or_insert_with(|| Vec::new_in(g)).push(record.row_key);
+    }
+    if kept && has_row && record.all_outlined {
+        let mut named: Vec<&str, blaze_own::Alloc<'static>> = Vec::with_capacity_in(row_named.len(), g);
+        named.extend(row_named.iter().map(blaze_own::String::as_str));
+        members_out.member(&rec::Member {
+            at: record.place,
+            unit: record.unit_val,
+            state: rec::MemberState::Held(rec::HeldMember {
+                names: record.own_input.name,
+                names_out: record.own_input.out,
+                row: record.row_key,
+                uncovered: row_uncovered,
+                named,
+                held: record.held_kept,
+            }),
+            not_held: record.not_held_kept,
+        });
+    } else if !record.whole
+        && record.all_outlined
+        && let Some((missing, missing_failed)) = record.cut_missing
+    {
+        members_out.member(&rec::Member {
+            at: record.place,
+            unit: record.unit_val,
+            state: rec::MemberState::CutScope(rec::CutScopeMember {
+                names: record.own_input.name,
+                names_out: record.own_input.out,
+                missing,
+                missing_failed,
+                held: record.held_kept,
+            }),
+            not_held: record.not_held_kept,
+        });
+    } else {
+        members_out.member(&rec::Member {
+            at: record.place,
+            unit: record.unit_val,
+            state: rec::MemberState::Refused(rec::RefusedWhy::Unstood),
+            not_held: record.reach,
+        });
+    }
+    if has_row {
+        *uncovered = uncovered.saturating_add(row_uncovered);
+        for label in row_named.iter() {
+            if uncovered_named.len() < MOST_UNCOVERED_NAMED {
+                uncovered_named.push(crate::engine_head_notes::leak(g, format_args!("{}", label.as_str())));
+            }
+        }
+    }
+}
+
+/// STAGE 3 (serial, deterministic ascending order — rule 25): surface any stop/error, put
+/// newly made member rows, emit `members_out` & `uncovered_named` in exact `first_turn`
+/// order, append `member_files`, and batch-materialize `took` into `frame`.
+fn apply_member_setup_stage3<'f, 'r, 'h, 'snap, 'a, 'v>(
+    ctx: &GroupsStage3Ctx<'_, '_, 'f>,
+    cx: &Cx,
+    store: &mut dyn crate::store::Store<'r>,
+    member_rows: &mut Option<Vec<Key, blaze_own::Alloc<'static>>>,
+    members_out: &mut MembersOut<'a, 'v>,
+    stage1: &mut GroupsStage1State<'f, 'r, 'h, 'snap>,
+    mut results: Vec<Option<MemberJobOut<'f>>, blaze_own::Alloc<'static>>,
+) -> Result<Result<Stage3Done<'f>, Stop<'f>>, CliError> {
+    use crate::engine_members_record as rec;
+    let g = ctx.g;
+    if ctx.board.stopping().is_some() {
+        return Ok(Err(("stopped by signal", &[])));
+    }
+    for (job, slot) in stage1.jobs.iter().zip(results.iter_mut()) {
+        let Some(out) = slot.as_mut() else {
+            return Err(CliError::Text { what: "a member setup worker did not return its member result (engine_bodies.rs `groups`)" });
+        };
+        match out.status {
+            MemberJobStatus::Ok => {}
+            MemberJobStatus::Stopped => return Ok(Err(("stopped by signal", &[]))),
+            MemberJobStatus::RowOpenFailed(why) => {
+                return Err(CliError::Text {
+                    what: crate::engine_head_notes::leak(g, format_args!("`{}`: its member listing row as made does not open: {why} (engine_member_rows.rs)", ctx.list.root(job.member))),
+                });
+            }
+            MemberJobStatus::FrameReserveFailed => {
+                return Err(CliError::Text { what: "the frame of a member's setup could not be reserved (engine_bodies.rs `SETUP_MEMBER_FRAME`)" });
+            }
+            MemberJobStatus::Panicked => {
+                return Err(CliError::Text {
+                    what: crate::engine_head_notes::leak(g, format_args!("`{}`: its member setup worker panicked (engine_bodies.rs `groups`)", ctx.list.root(job.member))),
+                });
+            }
+        }
+        if let Some(bytes) = out.put_row_bytes.take() {
+            store.put(cx, job.row_key, &bytes)?;
+        }
+        stage1.tally.members_opened = stage1.tally.members_opened.saturating_add(out.members_opened);
+        stage1.tally.files_listed = stage1.tally.files_listed.saturating_add(out.files_listed);
+        stage1.tally.entries_keyed = stage1.tally.entries_keyed.saturating_add(out.entries_keyed);
+        stage1.tally.rows.add(out.rows);
+    }
+    let mut uncovered = 0u32;
+    let mut uncovered_named: Vec<&'static str, blaze_own::Alloc<'static>> = Vec::new_in(g);
+    let mut took: Vec<Took<'f>, blaze_own::Alloc<'static>> = Vec::new_in(g);
+    for action in core::mem::replace(&mut stage1.deferred_out, Vec::new_in(g)).into_iter() {
+        match action {
+            DeferredMemberOut::Stood { place } => {
+                if let Some(kept) = ctx.stood_view.and_then(|view| view.member(place)) {
+                    if let rec::MemberState::Held(held) = &kept.state {
+                        member_rows.get_or_insert_with(|| Vec::new_in(g)).push(held.row);
+                        uncovered = uncovered.saturating_add(held.uncovered);
+                        for label in held.named.iter() {
+                            if uncovered_named.len() < MOST_UNCOVERED_NAMED {
+                                uncovered_named.push(crate::engine_head_notes::leak(g, format_args!("{label}")));
+                            }
+                        }
+                    }
+                    members_out.stood(kept);
+                }
+            }
+            DeferredMemberOut::Refused { place, unit_val, why, reach } => {
+                members_out.member(&rec::Member { at: place, unit: unit_val, state: rec::MemberState::Refused(why), not_held: reach });
+            }
+            DeferredMemberOut::Ready { record, kept, has_row, uncovered: row_uncovered, named: row_named } => {
+                emit_deferred_member_record(
+                    record,
+                    (kept, has_row, row_uncovered, row_named.as_slice()),
+                    member_rows,
+                    members_out,
+                    &mut uncovered,
+                    &mut uncovered_named,
+                    g,
+                );
+            }
+            DeferredMemberOut::FromJob { job_idx, record } => {
+                if let Some(out) = results.get(job_idx).and_then(Option::as_ref) {
+                    emit_deferred_member_record(
+                        record,
+                        (out.kept, out.has_row, out.uncovered, out.named.as_slice()),
+                        member_rows,
+                        members_out,
+                        &mut uncovered,
+                        &mut uncovered_named,
+                        g,
+                    );
+                }
+            }
+        }
+    }
+    for (job, slot) in stage1.jobs.iter().zip(results.iter()) {
+        if let Some(out) = slot.as_ref() {
+            for claim in out.file_claims.iter() {
+                let reads = if claim.needs_file_cells {
+                    scope_cells_of(ctx.graph_name, ctx.grains, &[job.own_name, claim.file], ctx.frame, g)
+                } else {
+                    claim.reads
+                };
+                stage1.member_files.push(FileClaim { file: claim.file, unit: claim.unit, is: claim.is, reads });
+            }
+            out.took_buf.materialize_into_frame(ctx.frame, &mut took)?;
+        }
+    }
+    // A member visited at need (piece A) was taken from the record first: its records must
+    // read as the record says, or the record stood a member they refuse. Its claims would then
+    // not be a whole visit's (its entry and head subjects were the record's), so the setup
+    // stops, naming the file (rule 3), never a body decided over the mix.
+    if let Some(claim) = stage1.member_files.iter().find(|claim| matches!(claim.is, FileIs::Refused(_)) && stage1.needed.contains(&claim.unit)) {
+        return Err(EngineCheckError::ReadyHost {
+            task: claim.file,
+            what: "a member taken from the members record below its heads was visited for an entered body no unit ranked before it holds, and its records refused this file: the record stood a member its records do not read (engine_bodies.rs `groups`, piece A)",
+        }
+        .into());
+    }
+    Ok(Ok(Stage3Done { took, uncovered, uncovered_named }))
+}
+
 /// PIECE A under D191: whether a member stood below its heads (`kept`, its members record
 /// entry; its unit at `rank` in the plan's reach) must be visited: an entered task is ITS row
 /// (`rows`: pre-grouped by `(rank, file)` in [`RowsIndex`]) in a file it holds. Its claims are
@@ -3939,18 +5107,18 @@ type CachedMembers = (
 
 /// Lazy `BLZMEMB` writer that skips encoding, BLAKE3 hashing, and `store.put` when every member
 /// stands unchanged from an already content-stable stored members record (`CONTENT_STABLE_SERIAL`).
-struct MembersOut<'r> {
+struct MembersOut<'a, 'r> {
     header: crate::engine_members_record::Header,
-    prior: Option<(Key, &'r crate::engine_members_record::View<'r>)>,
+    prior: Option<(Key, &'a crate::engine_members_record::View<'r>)>,
     pending_stood: Vec<u32, blaze_own::Alloc<'static>>,
     writer: Option<crate::engine_members_record::Writer<'static>>,
     alloc: blaze_own::Alloc<'static>,
 }
 
-impl<'r> MembersOut<'r> {
+impl<'a, 'r> MembersOut<'a, 'r> {
     fn new(
         header: crate::engine_members_record::Header,
-        prior: Option<(Key, &'r crate::engine_members_record::View<'r>)>,
+        prior: Option<(Key, &'a crate::engine_members_record::View<'r>)>,
         alloc: blaze_own::Alloc<'static>,
     ) -> Self {
         let prior = prior.filter(|(_, view)| view.header == header);
@@ -7504,59 +8672,16 @@ impl<'f> BodiesStage<'f> {
             moved.sort_unstable();
             moved.dedup();
         }
-        // The planted control (engine_ready_edit.rs `CommitPlant::StandingDropsHeads`).
-        let drop_standing_heads = self.standing_drops_heads;
-        // The planted control of the members' row key (`CommitPlant::RowKeyUnitOnly`).
-        let row_key_unit_only = self.row_key_unit_only;
         // This request's record, content-stable (`CONTENT_STABLE_SERIAL`): unchanged body edits
         // reuse the prior `BLZMEMB` key with zero bytes encoded, hashed, or put (rule 77).
         let out_header = rec::Header { made_at: rec::CONTENT_STABLE_SERIAL, ..today };
         let prior_members = self.members_last.and_then(|(k, _)| k).zip(stood_view.as_deref());
         let mut members_out = MembersOut::new(out_header, prior_members, g);
-        let mut groups: Vec<Group<'f, 'r>, Global> = Vec::new_in(Global);
-        let mut took: Vec<Took<'f>, blaze_own::Alloc<'static>> = Vec::new_in(g);
-        // Each member unit's word on each file its module tree reaches, and the units in the
-        // crate list's order (engine_body_plan.rs: who checks each body is decided from these).
-        let mut member_files: Vec<FileClaim<'f>, Global> = Vec::new_in(Global);
-        let mut units: Vec<crate::engine_body_plan::Unit, Global> = Vec::new_in(Global);
-        // A unit whose cfg holds `test` (the crate list's `TEST` flag, written from the world
-        // crate's cfg: crate_list.rs `cfg_test`): ranked after the others.
-        let world = names.stage().names.as_ref();
-        let is_test = |name: Name| world.is_some_and(|names| names.crate_at(name.subject).is_some_and(|at| names.list().test(at)));
-        let mut members: Vec<Name, Global> = Vec::new_in(Global);
         // Every member's names cell, with a `Names` task or without: what "no member crate's
         // records could be read" reads.
         let mut member_cells: Vec<CellId, Global> = Vec::new_in(Global);
         member_cells.push(graph_cell[0]);
-        let mut uncovered = 0u32;
-        // The first of them by label (at most [`MOST_UNCOVERED_NAMED`]), in the request's heap.
-        let mut uncovered_named: Vec<&'static str, blaze_own::Alloc<'static>> = Vec::new_in(g);
-        let mut heads = SVec::new_in(heap.shared());
         let procs = names.stage().names.as_ref().and_then(|names| names.procs());
-        let input_at = |at: usize| names.input_of(blaze_drive::key::crate_scope_name(&list.key(at)));
-        // The cells a refusal is a function of, in the request's heap with the bodies' labels:
-        // each crate's names cell (`WHOLE`: its `Names` task defines it, or none does and it is
-        // read ABSENT, so the task that comes, or the record that changes, moves it) and the
-        // graph's, which the crate list and each check scope are made from (rule 21).
-        let cells_of = |crates: &[Name]| -> &'f [CellId] {
-            let mut ids: Vec<CellId, blaze_own::Alloc<'static>> = Vec::new_in(g);
-            ids.push(CellId { of: graph.name, cell: WHOLE });
-            for one in crates.iter() {
-                ids.push(grains.place(CellId { of: *one, cell: WHOLE }, false));
-            }
-            ids.sort_unstable();
-            ids.dedup();
-            frame.alloc_slice_copy(&ids)
-        };
-        // PIECE A, THE MEMBERS STOOD BELOW THEIR HEADS ([`stands_below`]): a member a moved file
-        // is in, each such file's listing facts unmoved (a body edit), is taken from the record
-        // as a standing member is, in the list's order, and kept here with its unit. Once every
-        // member is taken or visited, each of them is visited only when an entered task is its
-        // own row of a file it holds ([`own_row_entered`], D191): a row is decided from its own
-        // unit's claims alone, so a file two units hold (a lib and its test harness) is listed by
-        // each unit whose row is entered, and by no other. A visit then adds the member's claims
-        // alone: its entry, row, head subjects and uncovered bodies are the record's, taken
-        // already (`again`: its unit, made at its first turn).
         let mut needed_units: Vec<Name, blaze_own::Alloc<'static>> = Vec::new_in(g);
         if self.pipelined_partial
             && let Some(reach) = plan_reach
@@ -7569,15 +8694,6 @@ impl<'f> BodiesStage<'f> {
             needed_units.sort_unstable();
             needed_units.dedup();
         }
-        let pipelined_filter = self.pipelined_partial && plan_reach.is_some();
-        let mut first_turn = (0..CrateGraph::len(&list)).filter(|&at| {
-            list.member(at)
-                && handles.scoped.is_none_or(|s| s.allows(at))
-                && (!pipelined_filter
-                    || needed_units
-                        .binary_search(&blaze_drive::key::crate_scope_name(&list.key(at)))
-                        .is_ok())
-        });
         // Pre-group entered rows once (`O(R log R)`) so per-file matching and `own_row_entered`
         // run in `O(log R)` instead of scanning all `rows` for every owed file (`O(F * R)`).
         let rows_index = RowsIndex::build(rows, tasks, plan_reach.is_some(), heap.shared());
@@ -7586,28 +8702,6 @@ impl<'f> BodiesStage<'f> {
         let mut entered: Vec<Name, SharedAlloc<'static>> = Vec::with_capacity_in(tasks.len(), heap.shared());
         entered.extend(tasks.iter().map(|task| task.planned.name));
         entered.sort_unstable();
-        // Each outline's cfg cuts (engine_plan_cfg.rs `PlanCuts`), computed lazily per file on
-        // first ask so unvisited files' outlines are never parsed or lexed.
-        let mut plan_cuts: Option<crate::engine_plan_cfg::PlanCuts<'_, '_, 'static>> = None;
-        // Pre-indexed non-data outlines by `(path, index)` built lazily once when `outlined.len()
-        // > 16` so file-row matching runs in `O(log O)` instead of `O(F_total * O)`.
-        let mut outlined_by_path: Option<Vec<(&[u8], usize), blaze_own::Alloc<'static>>> = None;
-        let mut below: Vec<(usize, u32), blaze_own::Alloc<'static>> = Vec::new_in(g);
-        let mut below_at = 0usize;
-        // The units visited at need, to check their claims once every member is done.
-        let mut needed: Vec<u32, blaze_own::Alloc<'static>> = Vec::new_in(g);
-        let deferral = self.deferral;
-        // A held file's listing facts today, by its outline's name: a file with a head alone
-        // (engine_member_rows.rs `FileHead::Head`, the part its row key reads), else none.
-        let entries_now = |slot: Name| -> Option<ContentId> {
-            let at = handles.outlined.binary_search_by(|one| one.name.cmp(&slot)).ok()?;
-            let one = &handles.outlined[at];
-            match (deferral, crate::engine_member_rows::FileHead::of(one)) {
-                (Deferral::ByText, _) => Some(one.outline_source),
-                (_, crate::engine_member_rows::FileHead::Head(_)) => Some(crate::engine_listing_record::entries_of(one)),
-                (_, crate::engine_member_rows::FileHead::Text(_) | crate::engine_member_rows::FileHead::NotOutlined) => None,
-            }
-        };
         // Precomputed `(slot, outline_at)` pairs for the owed files, sorted by `slot`, so a
         // member stood below its heads (`kept_below`) intersects its recorded held files with
         // `owed` in O(held * log(owed)) without scanning `items.files()`.
@@ -7623,558 +8717,76 @@ impl<'f> BodiesStage<'f> {
         let unread_digests_arc = self.unread_digests.as_ref().map(blaze_own::Share::share);
         let unread_digests = unread_digests_arc.as_deref().map(blaze_own::Vec::as_slice);
         let silent_absent = planted_silent_absent();
-
-        // Deferred `first_turn` member actions replayed in exact ascending member order after
-        // Stage 2 workers finish, guaranteeing byte-identical `BLZMEMB`, `member_rows`, and
-        // `uncovered_named` output (rule 25).
-        enum DeferredMemberOut<'o> {
-            Stood {
-                place: u32,
-            },
-            Refused {
-                place: u32,
-                unit_val: crate::engine_body_plan::Unit,
-                why: rec::RefusedWhy,
-                reach: Vec<Name, blaze_own::Alloc<'static>>,
-            },
-            Ready {
-                place: u32,
-                unit_val: crate::engine_body_plan::Unit,
-                own_input: Input,
-                row_key: Key,
-                kept: bool,
-                has_row: bool,
-                uncovered: u32,
-                named: Vec<blaze_own::String<SharedAlloc<'static>>, SharedAlloc<'static>>,
-                all_outlined: bool,
-                whole: bool,
-                cut_missing: Option<(Name, bool)>,
-                held_kept: Vec<rec::Held<'o>, blaze_own::Alloc<'static>>,
-                not_held_kept: Vec<Name, blaze_own::Alloc<'static>>,
-                reach: Vec<Name, blaze_own::Alloc<'static>>,
-            },
-            FromJob {
-                job_idx: usize,
-                place: u32,
-                unit_val: crate::engine_body_plan::Unit,
-                own_input: Input,
-                row_key: Key,
-                all_outlined: bool,
-                whole: bool,
-                cut_missing: Option<(Name, bool)>,
-                held_kept: Vec<rec::Held<'o>, blaze_own::Alloc<'static>>,
-                not_held_kept: Vec<Name, blaze_own::Alloc<'static>>,
-                reach: Vec<Name, blaze_own::Alloc<'static>>,
-            },
-        }
         let stand_ctx = StandContext::new(&list, names, g);
-        let mut deferred_out: Vec<DeferredMemberOut<'_>, blaze_own::Alloc<'static>> = Vec::new_in(g);
-        let mut jobs: Vec<MemberJob<'f, 'r, '_>, blaze_own::Alloc<'static>> = Vec::new_in(g);
-
-        // STAGE 1 (serial): classify standing vs visited members, open each visited member's own
-        // names record, environment, file map, and check scope, and queue Stage 2 jobs for members
-        // that need `open_stretch_records`, `MemberRow::make`, or owed-file listing.
-        loop {
-            if handles.board.stopping().is_some() {
-                return Ok(Err(("stopped by signal", &[])));
-            }
-            let (member, again) = match first_turn.next() {
-                Some(member) => (member, None),
-                None => {
-                    let Some(&(member, unit)) = below.get(below_at) else { break };
-                    below_at += 1;
-                    let kept = stood_view.as_deref().and_then(|view| view.member(u32::try_from(member).unwrap_or(u32::MAX)));
-                    let rank = plan_reach.and_then(|reach| reach.rank_of(units[unit as usize].name));
-                    let visit = deferral != Deferral::NeverVisited && kept.is_none_or(|kept| own_row_entered(kept, &rows_index, rank));
-                    if !visit {
-                        tally.members_stood = tally.members_stood.saturating_add(1);
-                        tally.members_below = tally.members_below.saturating_add(1);
-                        continue;
-                    }
-                    tally.members_needed = tally.members_needed.saturating_add(1);
-                    needed.push(unit);
-                    (member, Some(unit))
-                }
+        let mut stage1 = GroupsStage1State {
+            groups: Vec::new_in(Global),
+            member_files: Vec::new_in(Global),
+            units: Vec::new_in(Global),
+            members: Vec::new_in(Global),
+            member_cells,
+            heads: SVec::new_in(heap.shared()),
+            needed: Vec::new_in(g),
+            deferred_out: Vec::new_in(g),
+            jobs: Vec::new_in(g),
+            tally,
+        };
+        {
+            let stage1_ctx = GroupsStage1Ctx {
+                handles,
+                graph,
+                names,
+                list: &list,
+                grains: &grains,
+                today,
+                stood_view: stood_view.as_deref(),
+                moved: &moved,
+                stand_ctx: &stand_ctx,
+                rows_index: &rows_index,
+                plan_reach,
+                owed,
+                owed_slots: &owed_slots,
+                listings,
+                frame,
+                snapshot,
+                heap,
+                g,
+                #[cfg(test)]
+                all_dependencies_settled: _plants.all_dependencies_settled,
+                deferral: self.deferral,
+                drop_standing_heads: self.standing_drops_heads,
+                row_key_unit_only: self.row_key_unit_only,
+                planted_unreadable,
+                unread: self.unread.as_deref(),
+                grains_entered: self.grains_entered.as_deref().unwrap_or(&[]),
+                pipelined_partial: self.pipelined_partial,
+                needed_units: &needed_units,
             };
-            // This member's laps ([`SetupParts`]): stood, or each part of its visit.
-            let mut member_mark = handles.clock.now();
-            let own_name = blaze_drive::key::crate_scope_name(&list.key(member));
-            let unit_val = crate::engine_body_plan::Unit { name: own_name, prefix: list.key(member).prefix(), test: is_test(own_name) };
-            let unit = match again {
-                Some(unit) => unit,
-                None => {
-                    tally.members = tally.members.saturating_add(1);
-                    let unit = u32::try_from(units.len()).unwrap_or(u32::MAX);
-                    units.push(unit_val);
-                    member_cells.push(CellId { of: own_name, cell: WHOLE });
-                    unit
-                }
-            };
-            let own_cells = cells_of(&[own_name]);
-            let place = u32::try_from(member).unwrap_or(u32::MAX);
-            // Stood whole, or below its heads (piece A: kept in `below`, counted at its turn).
-            let standing = match (again, stood_view.as_deref()) {
-                (None, Some(view)) => match stands(view, member, &today, &moved, &unit_val, &stand_ctx) {
-                    Some(kept) => Some((kept, false)),
-                    None => stands_below(view, member, &today, &moved, &unit_val, &stand_ctx, &entries_now).map(|kept| (kept, true)),
-                },
-                _ => None,
-            };
-            if let Some((kept, below_heads)) = standing {
-                match &kept.state {
-                    rec::MemberState::Held(held) => {
-                        if below_heads {
-                            below.push((member, unit));
-                        } else {
-                            tally.members_stood = tally.members_stood.saturating_add(1);
-                        }
-                        members.push(held.names);
-                        if !drop_standing_heads {
-                            heads.extend(held.held.iter().map(|h| h.subject_lazy(kept.unit.prefix)));
-                        }
-                        member_files.extend(kept.not_held.iter().map(|file| FileClaim { file: *file, unit, is: FileIs::NotHeld, reads: own_cells }));
-                        tally.files = tally.files.saturating_add(u32::try_from(held.held.len()).unwrap_or(u32::MAX));
-                        deferred_out.push(DeferredMemberOut::Stood { place });
-                        tally.parts.stood_ns = tally.parts.stood_ns.saturating_add(lap(handles.clock, &mut member_mark));
-                        continue;
-                    }
-                    rec::MemberState::CutScope(cut) => {
-                        tally.members_stood = tally.members_stood.saturating_add(1);
-                        members.push(cut.names);
-                        if !drop_standing_heads {
-                            heads.extend(cut.held.iter().map(|h| h.subject_lazy(kept.unit.prefix)));
-                        }
-                        member_files.extend(kept.not_held.iter().map(|file| FileClaim { file: *file, unit, is: FileIs::NotHeld, reads: own_cells }));
-                        tally.files = tally.files.saturating_add(u32::try_from(cut.held.len()).unwrap_or(u32::MAX));
-                        deferred_out.push(DeferredMemberOut::Stood { place });
-                        tally.parts.stood_ns = tally.parts.stood_ns.saturating_add(lap(handles.clock, &mut member_mark));
-                        continue;
-                    }
-                    rec::MemberState::Refused(why) => {
-                        if let Some(words) = why.words() {
-                            tally.members_stood = tally.members_stood.saturating_add(1);
-                            member_files.extend(kept.not_held.iter().map(|file| FileClaim { file: *file, unit, is: FileIs::Refused(words), reads: own_cells }));
-                            deferred_out.push(DeferredMemberOut::Stood { place });
-                            tally.parts.stood_ns = tally.parts.stood_ns.saturating_add(lap(handles.clock, &mut member_mark));
-                            continue;
-                        }
-                    }
-                }
-            }
-            // Its found files beside its root (engine_body_plan.rs `FoundEdge`), as the plan's walk took them.
-            let found = plan_reach.map_or(&[][..], |plan| plan.found_of(own_name));
-            let kept_below = match (again.is_some() && !row_key_unit_only, stood_view.as_deref().and_then(|view| view.member(place))) {
-                (true, Some(kept)) => match &kept.state {
-                    rec::MemberState::Held(held)
-                        if found.iter().all(|edge| held.held.iter().any(|h| h.slot == edge.file) || kept.not_held.iter().any(|slot| *slot == edge.file)) =>
-                    {
-                        Some((held, kept.not_held.as_slice()))
-                    }
-                    _ => None,
-                },
-                _ => None,
-            };
-            let reach = if let Some((held, not_held)) = kept_below {
-                let root = crate::engine_body_plan::root_file(&list, member);
-                for h in held.held.iter() {
-                    if moved.binary_search(&h.slot).is_ok()
-                        && handles.outlined.binary_search_by(|one| one.name.cmp(&h.slot)).is_err()
-                    {
-                        return Err(EngineCheckError::Unoutlined(crate::engine_body_plan::Unoutlined { file: h.slot, root }).into());
-                    }
-                }
-                for &slot in not_held.iter() {
-                    if moved.binary_search(&slot).is_ok()
-                        && handles.outlined.binary_search_by(|one| one.name.cmp(&slot)).is_err()
-                    {
-                        return Err(EngineCheckError::Unoutlined(crate::engine_body_plan::Unoutlined { file: slot, root }).into());
-                    }
-                }
-                Vec::new_in(g)
-            } else {
-                let cuts = plan_cuts.get_or_insert_with(|| crate::engine_plan_cfg::PlanCuts::of(handles.outlined, g));
-                let reach = crate::engine_body_plan::reached_under(handles.outlined, cuts, crate::engine_body_plan::root_file(&list, member), crate::engine_plan_cfg::test_atom(&list, member), found, g).map_err(EngineCheckError::Unoutlined)?;
-                if let Some(file) = plan_reach.and_then(|plan| plan.disagrees(own_name, &reach)) {
-                    return Err(EngineCheckError::ReadyHost {
-                        task: file,
-                        what: "a member's module tree reaches this file, or no longer reaches it, unlike the reach the plan named its body rows from (a `mod` moved since the reach was read: engine_body_plan.rs `Reach`)",
-                    }
-                    .into());
-                }
-                reach
-            };
-            let mut held_kept: Vec<rec::Held<'_>, blaze_own::Alloc<'static>> = Vec::new_in(g);
-            let mut not_held_kept: Vec<Name, blaze_own::Alloc<'static>> = Vec::new_in(g);
-            let mut refuse_all = |kept_below: Option<(&rec::HeldMember<'_>, &[Name])>, files: &[Name], why: &'static str, reads: &'f [CellId]| {
-                if let Some((held, not_held)) = kept_below {
-                    member_files.extend(held.held.iter().map(|h| FileClaim { file: h.slot, unit, is: FileIs::Refused(why), reads }));
-                    member_files.extend(not_held.iter().map(|&file| FileClaim { file, unit, is: FileIs::Refused(why), reads }));
-                } else {
-                    member_files.extend(files.iter().map(|file| FileClaim { file: *file, unit, is: FileIs::Refused(why), reads }));
-                }
-            };
-            let Some(own) = input_at(member) else {
-                let why = if names.failed(own_name) { rec::RefusedWhy::ScopeFailed } else { rec::RefusedWhy::NoNamesTask };
-                refuse_all(kept_below, &reach, why.words().unwrap_or("its crate has no `Names` task this command (engine_names.rs `plan`)"), own_cells);
-                if again.is_none() {
-                    deferred_out.push(DeferredMemberOut::Refused { place, unit_val, why, reach });
-                }
-                continue;
-            };
-            listings.record_scope_key(list.key(member), own.at);
-            if again.is_none() {
-                members.push(own.name);
-            }
-            let krate = CrateGraph::name(&list, member);
-            let mut whole_scope: Option<MadeScope<'r>> = None;
-            let own_records = if O::BY_NEED {
-                match read.scope_records(cx, store, &own, list.key(member), krate, g) {
-                    Ok(records) => records,
-                    Err(error) => {
-                        let cause = ScopeRefusal::Records { krate, at: member, error };
-                        refuse_all(kept_below, &reach, crate::engine_head_notes::leak(heap.alloc(), format_args!("its crate's check scope was not read: {cause}")), own_cells);
-                        bstd::error::ignored(cause, Ignore::SaidInRefusal);
-                        if again.is_none() {
-                            deferred_out.push(DeferredMemberOut::Refused { place, unit_val, why: rec::RefusedWhy::Unstood, reach });
-                        }
-                        continue;
-                    }
-                }
-            } else {
-                match scope_of(read, cx, store, names, &list, member, heap) {
-                    Ok((scope, whole)) => {
-                        let own_records = scope.own_records;
-                        whole_scope = Some((scope, None, whole));
-                        own_records
-                    }
-                    Err(cause) => {
-                        refuse_all(kept_below, &reach, crate::engine_head_notes::leak(heap.alloc(), format_args!("its crate's check scope was not read: {cause}")), own_cells);
-                        bstd::error::ignored(cause, Ignore::SaidInRefusal);
-                        if again.is_none() {
-                            deferred_out.push(DeferredMemberOut::Refused { place, unit_val, why: rec::RefusedWhy::Unstood, reach });
-                        }
-                        continue;
-                    }
-                }
-            };
-            tally.parts.own_records_ns = tally.parts.own_records_ns.saturating_add(lap(handles.clock, &mut member_mark));
-            let env = crate::body_types::owner_env_by(cx, store, &|script| names.input_of(script), &list, member, handles.env.home, frame)?;
-            let (env, script, env_refused) = match env {
-                Ok((env, script)) => (env, script.map(|(name, _)| name), None),
-                Err(why) => (None, None, Some(why)),
-            };
-            tally.parts.env_ns = tally.parts.env_ns.saturating_add(lap(handles.clock, &mut member_mark));
-            let heads_at = heads.len();
-            let items = ItemsRecord::from_verified(own_records.items_proof, g);
-            let mut files: Vec<(u32, u32), blaze_own::Alloc<'static>> = Vec::new_in(g);
-            let mut file_heads: Vec<crate::engine_member_rows::FileHead, blaze_own::Alloc<'static>> = Vec::new_in(g);
-            let mut owed_files: Vec<(u32, u32), SharedAlloc<'static>> = Vec::new_in(heap.shared());
-            let row_key = if let Some((held, _)) = kept_below {
-                for h in held.held.iter() {
-                    if let Ok(idx) = owed_slots.binary_search_by_key(&h.slot, |&(slot, _)| slot)
-                        && let Some(&(_, outline_at)) = owed_slots.get(idx)
-                    {
-                        owed_files.push((h.file, outline_at));
-                    }
-                }
-                held.row
-            } else {
-                let by_path = if handles.outlined.len() > 16 {
-                    Some(outlined_by_path.get_or_insert_with(|| build_outlined_by_path(handles.outlined, g)).as_slice())
-                } else {
-                    None
-                };
-                file_heads.reserve(items.files());
-                for file in 0..u32::try_from(items.files()).unwrap_or(u32::MAX) {
-                    if (file & 15) == 0 && handles.board.stopping().is_some() {
-                        return Ok(Err(("stopped by signal", &[])));
-                    }
-                    let head = 'head: {
-                        let Ok(Some(row)) = items.file_surface(file) else { break 'head crate::engine_member_rows::FileHead::NotOutlined };
-                        let Some(path) = row.path.in_package(list.shown_from(member), g) else { break 'head crate::engine_member_rows::FileHead::NotOutlined };
-                        let Some(path) = path.strip_prefix("/0/") else { break 'head crate::engine_member_rows::FileHead::NotOutlined };
-                        let found_at = match by_path {
-                            Some(index) => outline_at_path_indexed(handles.outlined, index, path.as_bytes(), &reach),
-                            None => crate::engine_body_plan::outline_at_path(handles.outlined, path.as_bytes(), &reach),
-                        };
-                        let Some(at) = found_at else {
-                            if S::STANDING
-                                && let Some(unread) = self.unread.as_ref()
-                                && let Some(file) = slot_names(path, g).into_iter().flatten().find(|name| unread.binary_search(name).is_ok())
-                            {
-                                let root = Name::file(list.root(member).strip_prefix("/0/").unwrap_or(list.root(member)).as_bytes());
-                                return Err(EngineCheckError::Unoutlined(crate::engine_body_plan::Unoutlined { file, root }).into());
-                            }
-                            break 'head crate::engine_member_rows::FileHead::NotOutlined
-                        };
-                        files.push((file, u32::try_from(at).unwrap_or(u32::MAX)));
-                        if again.is_none()
-                            && let Some(one) = handles.outlined.get(at)
-                        {
-                            heads.push(crate::engine_heads::Subject::new(list.key(member).prefix(), file, one));
-                        }
-                        match handles.outlined.get(at) {
-                            Some(one) => crate::engine_member_rows::FileHead::of(one),
-                            None => crate::engine_member_rows::FileHead::NotOutlined,
-                        }
-                    };
-                    file_heads.push(head);
-                }
-                owed_files.extend(files.iter().copied().filter(|(_, outline)| owed.binary_search(outline).is_ok()));
-                if row_key_unit_only {
-                    crate::engine_member_rows::row_key(&crate::engine_member_rows::RowKey { unit: own_name, names: Input { out: blaze_drive::key::ABSENT, ..own }, files: &[], tool: handles.tool })
-                } else {
-                    crate::engine_member_rows::row_key(&crate::engine_member_rows::RowKey { unit: own_name, names: own, files: &file_heads, tool: handles.tool })
-                }
-            };
-            // The committed snapshot's own refusal: a fault of the machine's store, named with the
-            // member, never read as absent (rule 3); returned here, before the member's scope is
-            // made, so no snapshot error is held past this line (each later exit dropped it).
-            let probed_raw = match snapshot.get(row_key) {
-                Ok(got) => got,
-                Err(why) => {
-                    return Err(CliError::Store(crate::store::StoreFailure::SnapshotRead {
-                        reading: "member listing row (engine_member_rows.rs)",
-                        of: krate,
-                        key: row_key,
-                        why,
-                    }));
-                }
-            };
-            // When `owed_files` is non-empty, `needs_scope` is already true and the Stage 2 worker
-            // opens the stored row in parallel; decode here only when `owed_files` is empty so we
-            // know whether `needs_scope` / `open_records` can be skipped cleanly.
-            let (probed_open, probed_ok) = if owed_files.is_empty() {
-                match probed_raw {
-                    Some(bytes) => match crate::engine_member_rows::open(bytes, g) {
-                        Ok(row) => (Some(Ok(row)), true),
-                        Err(err) => (Some(Err(err)), false),
-                    },
-                    None => (None, false),
-                }
-            } else {
-                (None, false)
-            };
-            tally.parts.files_ns = tally.parts.files_ns.saturating_add(lap(handles.clock, &mut member_mark));
-            let stood_in_record = again.is_some() || stood_view.as_deref().and_then(|view| view.member(place)).is_some_and(|m| matches!(m.state, rec::MemberState::Held(_)));
-            let defer_scope_inputs = stood_in_record
-                && names.stood_on().is_some()
-                && names.stage().results.is_empty()
-                && self.grains_entered.as_deref().unwrap_or(&[]).iter().all(|name| name.kind != Kind::CrateScope)
-                && planted_unreadable.is_none();
-            let defer_present = planted_unreadable.is_none();
-            let needs_scope = !O::BY_NEED
-                || !owed_files.is_empty()
-                || !probed_ok
-                || (!defer_scope_inputs && !scope_inputs_whole(names, &list, member, &own_records, g));
-            tally.scopes_needed = tally.scopes_needed.saturating_add(u32::from(needs_scope));
-            if needs_scope && whole_scope.is_none() {
-                match scope_by_need(names, &list, member, own_records, snapshot, planted_unreadable, (defer_scope_inputs, defer_present), heap)? {
-                    Ok(made) => whole_scope = Some(made),
-                    Err(cause) => {
-                        heads.truncate(heads_at);
-                        refuse_all(kept_below, &reach, crate::engine_head_notes::leak(heap.alloc(), format_args!("its crate's check scope was not read: {cause}")), own_cells);
-                        bstd::error::ignored(cause, Ignore::SaidInRefusal);
-                        if again.is_none() {
-                            deferred_out.push(DeferredMemberOut::Refused { place, unit_val, why: rec::RefusedWhy::Unstood, reach });
-                        }
-                        continue;
-                    }
-                }
-            }
-            tally.scopes_opened = tally.scopes_opened.saturating_add(u32::from(whole_scope.is_some()));
-            tally.parts.scope_ns = tally.parts.scope_ns.saturating_add(lap(handles.clock, &mut member_mark));
-            let (whole, cut_words, cut_missing, scope_cells, group) = match whole_scope {
-                Some((mut scope, unopened, whole)) => {
-                    let cut_words = scope.cut_cause(&list).map(|cause| crate::engine_head_notes::leak(heap.alloc(), format_args!("its member's {cause}")));
-                    let cut_missing = match scope.cut {
-                        Some((at, CutWhy::NoNamesRecord { failed })) => Some((blaze_drive::key::crate_scope_name(&list.key(at)), failed)),
-                        _ => None,
-                    };
-                    let mut cut_reads: Vec<Name, Global> = Vec::new_in(Global);
-                    cut_reads.push(own_name);
-                    cut_reads.extend(scope.scope.iter().copied());
-                    cut_reads.extend(scope.cut_name(&list));
-                    let scope_cells = cells_of(&cut_reads);
-                    for name in &mut scope.scope {
-                        #[cfg(test)]
-                        if _plants.all_dependencies_settled && *name != own.name {
-                            *name = graph.name;
-                            continue;
-                        }
-                        *name = grains.place(CellId { of: *name, cell: WHOLE }, false).of;
-                    }
-                    scope.scope.sort_unstable();
-                    scope.scope.dedup();
-                    if let Some(ref rest) = unopened {
-                        for one in rest.iter() {
-                            listings.record_scope_key(one.key, one.input.at);
-                        }
-                    } else {
-                        for one in scope.crates.iter() {
-                            if let Some(inp) = input_at(one.world_at) {
-                                listings.record_scope_key(one.records.key, inp.at);
-                            }
-                        }
-                    }
-                    let crates = match (unopened, scope.crates.first().copied()) {
-                        (None, _) => Some(GroupCrates::Opened(scope.crates)),
-                        (Some(rest), Some(own)) => Some(GroupCrates::ByNeed { own, rest }),
-                        (Some(_), None) => None,
-                    };
-                    let d189_parts = match snapshot.get(own.at) {
-                        Ok(Some(bytes)) => match blaze_drive::record::open(bytes) {
-                            Ok(blaze_drive::record::Stored::Whole(whole)) => crate::engine_body_plan::d189_parts_of(own.name, &whole),
-                            _ => None,
-                        },
-                        Ok(None) => None,
-                        Err(why) => {
-                            bstd::error::ignored(why, Ignore::D189Snapshot);
-                            None
-                        }
-                    };
-                    (whole, cut_words, cut_missing, scope_cells, crates.map(|crates| Group { list, own: own.name, tool: handles.tool, crates, env, script, lang: scope.lang, scope: scope.scope, front: bstd::sync::Once::new("bodies group front"), bodies: 0, goals: bstd::sync::Once::new("bodies group goals"), own_module_cache: bstd::sync::PublishOnce::new(), d189_parts }))
-                }
-                None => (true, None, None, own_cells, None),
-            };
-            for file in reach.iter().filter(|file| again.is_none() && !files.iter().any(|(_, outline)| handles.outlined[*outline as usize].name == **file)) {
-                member_files.push(FileClaim { file: *file, unit, is: FileIs::NotHeld, reads: own_cells });
-                not_held_kept.push(*file);
-            }
-            if again.is_none() {
-                held_kept.extend(files.iter().filter_map(|&(file, at)| {
-                    let one = usize::try_from(at).ok().and_then(|idx| handles.outlined.get(idx))?;
-                    Some(rec::Held { file, slot: one.name, path: one.path.as_slice(), entries: crate::engine_listing_record::entries_of(one) })
-                }));
-                tally.files = tally.files.saturating_add(u32::try_from(files.len()).unwrap_or(u32::MAX));
-            }
-            tally.files_owed = tally.files_owed.saturating_add(u32::try_from(owed_files.len()).unwrap_or(u32::MAX));
-            tally.members_owed = tally.members_owed.saturating_add(u32::from(!owed_files.is_empty()));
-            let group_at = group.map(|group| {
-                let at = u32::try_from(groups.len()).unwrap_or(u32::MAX);
-                groups.push(group);
-                at
-            });
-            let empty: &'f [CellId] = &[];
-            let refused = match (whole, env_refused) {
-                (false, _) => Some((
-                    cut_words.unwrap_or("its member's check scope was cut and `scope_of` kept no cut (engine_bodies.rs `scope_of`)"),
-                    scope_cells,
-                )),
-                (true, Some(why)) => {
-                    let mut env_reads: Vec<Name, Global> = Vec::new_in(Global);
-                    env_reads.push(own_name);
-                    env_reads.extend(list.script(member).and_then(crate::native_image::script_name));
-                    Some((why, cells_of(&env_reads)))
-                }
-                (true, None) => None,
-            };
-            let stored_bytes = match refused {
-                Some(_) => None,
-                None => probed_raw,
-            };
-            let all_outlined = !file_heads.iter().any(|head| matches!(head, crate::engine_member_rows::FileHead::NotOutlined));
-            let open_records = refused.is_none() && (!owed_files.is_empty() || !probed_ok);
-
-            if !open_records {
-                // Fast serial completion: either refused before records, or zero owed files with a
-                // valid cached MemberRow already opened above.
-                let (kept, has_row, row_uncovered, row_named) = match (refused, probed_open) {
-                    (None, Some(Ok(row))) => {
-                        tally.rows.read = tally.rows.read.saturating_add(1);
-                        let mut named = Vec::with_capacity_in(row.named.len(), heap.shared());
-                        for label in row.named.iter() {
-                            named.push(blaze_own::String::from_str_in(label, heap.shared()));
-                        }
-                        (true, true, row.uncovered, named)
-                    }
-                    _ => (false, false, 0, Vec::new_in(heap.shared())),
-                };
-                tally.parts.opened_ns = tally.parts.opened_ns.saturating_add(lap(handles.clock, &mut member_mark));
-                if again.is_none() {
-                    deferred_out.push(DeferredMemberOut::Ready {
-                        place,
-                        unit_val,
-                        own_input: own,
-                        row_key,
-                        kept,
-                        has_row,
-                        uncovered: row_uncovered,
-                        named: row_named,
-                        all_outlined,
-                        whole,
-                        cut_missing,
-                        held_kept,
-                        not_held_kept,
-                        reach,
-                    });
-                }
-                if !owed_files.is_empty() {
-                    let (why, reads) = refused.unwrap_or((RULE, empty));
-                    for &(_, outline_at) in owed_files.iter() {
-                        let file_name = handles.outlined[outline_at as usize].name;
-                        member_files.push(FileClaim { file: file_name, unit, is: FileIs::Refused(why), reads });
-                    }
-                }
-                tally.parts.listing_ns = tally.parts.listing_ns.saturating_add(lap(handles.clock, &mut member_mark));
-                continue;
-            }
-
-            let job_idx = jobs.len();
-            let own_rank = plan_reach.and_then(|plan| plan.rank_of(own_name));
-            jobs.push(MemberJob {
-                member,
-                unit,
-                group_at,
-                own_name,
-                items_proof: own_records.items_proof,
-                own_cells,
-                own_rank,
-                row_key,
-                stored_bytes,
-                probed_damaged: matches!(probed_open, Some(Err(_))),
-                owed_files,
-            });
-            if again.is_none() {
-                deferred_out.push(DeferredMemberOut::FromJob {
-                    job_idx,
-                    place,
-                    unit_val,
-                    own_input: own,
-                    row_key,
-                    all_outlined,
-                    whole,
-                    cut_missing,
-                    held_kept,
-                    not_held_kept,
-                    reach,
-                });
+            if let Err(stop) = groups_stage1_collect::<O, S>(&stage1_ctx, cx, store, read, &mut stage1)? {
+                return Ok(Err(stop));
             }
         }
 
         // STAGE 2 (parallel when `jobs.len() >= 2 && workers > 1`, inline otherwise): open each
         // visited member's stretch records, open/make its `MemberRow`, list its owed files, and
         // match all entered entries into flat per-member scratch buffers (zero `.leak_static()`).
-        let mut results: Vec<Option<MemberJobOut<'f>>, blaze_own::Alloc<'static>> = Vec::with_capacity_in(jobs.len(), g);
-        results.resize_with(jobs.len(), || None);
-        if !jobs.is_empty() {
+        let results = if !stage1.jobs.is_empty() {
             if handles.board.stopping().is_some() {
                 return Ok(Err(("stopped by signal", &[])));
             }
             let owed_reach = match plan_reach {
-                Some(reach) if jobs.iter().any(|job| !job.owed_files.is_empty()) => {
+                Some(reach) if stage1.jobs.iter().any(|job| !job.owed_files.is_empty()) => {
                     Some(SyncOwedReach::build(reach, handles.outlined, owed, heap.shared()))
                 }
                 _ => None,
             };
-            let ctx = MemberSetupCtx {
+            let setup_ctx = MemberSetupCtx {
                 root: handles.root,
                 fs: &handles.env.fs,
                 packs,
                 corrected,
                 procs,
                 list: &list,
-                groups: &groups,
+                groups: &stage1.groups,
                 outlined: handles.outlined,
                 has_unread_outlines,
                 unread_digests,
@@ -8190,324 +8802,30 @@ impl<'f> BodiesStage<'f> {
                 owed_reach: owed_reach.as_ref(),
                 silent_absent,
             };
-            let workers = usize::try_from(handles.workers.get()).unwrap_or(1).max(1);
-            let worker_count = workers.min(jobs.len());
-            let mut parallel_mark = handles.clock.now();
-            if worker_count <= 1 {
-                let mut member_frame = Frame::with_reserve(SETUP_MEMBER_FRAME, bstd::mem::Tag::Infer)
-                    .map_err(|_| CliError::Text { what: "the frame of a member's setup could not be reserved (engine_bodies.rs `SETUP_MEMBER_FRAME`)" })?;
-                for (job_idx, job) in jobs.iter().enumerate() {
-                    member_frame.reset();
-                    if member_frame.committed() > STRETCH_KEEP {
-                        member_frame.trim(STRETCH_KEEP);
-                    }
-                    let out = match work::unwinding(|| execute_member_job(cx, &ctx, job, &member_frame)) {
-                        Ok(out) => out,
-                        Err(work::Panicked) => MemberJobOut::empty(MemberJobStatus::Panicked, heap.shared()),
-                    };
-                    results[job_idx] = Some(out);
-                }
-            } else {
-                let mut owed_counts: Vec<usize, blaze_own::Alloc<'static>> = Vec::with_capacity_in(jobs.len(), g);
-                owed_counts.extend(jobs.iter().map(|job| job.owed_files.len()));
-                let work_order = member_setup_work_order(&owed_counts, g);
-                let cursor = AtomicUsize::new(0);
-                let mut worker_outs: Vec<CachePadded<Vec<(usize, MemberJobOut<'f>), SharedAlloc<'static>>>, blaze_own::Alloc<'static>> =
-                    Vec::with_capacity_in(worker_count, g);
-                for _ in 0..worker_count {
-                    worker_outs.push(CachePadded::new(Vec::new_in(heap.shared())));
-                }
-                {
-                    let jobs_slice = jobs.as_slice();
-                    let work_order_slice = work_order.as_slice();
-                    let setup_cx = cx.span("engine: parallel members setup");
-                    let scope = setup_cx.scope();
-                    let narrow = NonZeroU32::new(u32::try_from(worker_count).unwrap_or(1)).unwrap_or(handles.workers);
-                    scope.narrow_workers(narrow, Class::Foreground);
-                    let mut running = Vec::with_capacity_in(worker_count, g);
-                    for worker_out in worker_outs.iter_mut() {
-                        let ctx = &ctx;
-                        let cursor = &cursor;
-                        running.push(scope.may_overlap("engine members setup worker", 4 << 20, move |cx: &Cx| {
-                            run_member_setup_worker(cx, ctx, jobs_slice, work_order_slice, cursor, worker_out);
-                            Ok::<(), Infallible>(())
-                        }));
-                    }
-                    let mut failed = None;
-                    for handle in running.into_iter() {
-                        if let Err(error) = handle.join(&setup_cx) {
-                            failed.get_or_insert(error);
-                        }
-                    }
-                    scope.join(&setup_cx).map_err(CliError::Pool)?;
-                    if let Some(error) = failed {
-                        return Err(CliError::Pool(error));
-                    }
-                }
-                for worker_out in worker_outs.into_iter() {
-                    for (job_idx, out) in worker_out.into_inner().into_iter() {
-                        if let Some(slot) = results.get_mut(job_idx) {
-                            *slot = Some(out);
-                        }
-                    }
-                }
-            }
-            let parallel_wall_ns = lap(handles.clock, &mut parallel_mark);
-            let mut cpu_opened = 0u64;
-            let mut cpu_listing = 0u64;
-            let mut cpu_list = 0u64;
-            let mut cpu_chains = 0u64;
-            for out in results.iter().flatten() {
-                cpu_opened = cpu_opened.saturating_add(out.opened_ns);
-                cpu_listing = cpu_listing.saturating_add(out.listing_ns);
-                cpu_list = cpu_list.saturating_add(out.listing_list_ns);
-                cpu_chains = cpu_chains.saturating_add(out.listing_chains_ns);
-            }
-            if worker_count <= 1 {
-                tally.parts.opened_ns = tally.parts.opened_ns.saturating_add(cpu_opened);
-                tally.parts.listing_ns = tally.parts.listing_ns.saturating_add(cpu_listing);
-                tally.parts.listing_list_ns = tally.parts.listing_list_ns.saturating_add(cpu_list);
-                tally.parts.listing_chains_ns = tally.parts.listing_chains_ns.saturating_add(cpu_chains);
-            } else {
-                let cpu_total = cpu_opened.saturating_add(cpu_listing);
-                if cpu_total > 0 {
-                    let wall_opened = u64::try_from(u128::from(parallel_wall_ns).saturating_mul(u128::from(cpu_opened)) / u128::from(cpu_total)).unwrap_or(parallel_wall_ns);
-                    let wall_listing = parallel_wall_ns.saturating_sub(wall_opened);
-                    let wall_list = if cpu_listing > 0 {
-                        u64::try_from(u128::from(wall_listing).saturating_mul(u128::from(cpu_list)) / u128::from(cpu_listing)).unwrap_or(0)
-                    } else {
-                        0
-                    };
-                    let wall_chains = if cpu_listing > 0 {
-                        u64::try_from(u128::from(wall_listing).saturating_mul(u128::from(cpu_chains)) / u128::from(cpu_listing)).unwrap_or(0)
-                    } else {
-                        0
-                    };
-                    tally.parts.opened_ns = tally.parts.opened_ns.saturating_add(wall_opened);
-                    tally.parts.listing_ns = tally.parts.listing_ns.saturating_add(wall_listing);
-                    tally.parts.listing_list_ns = tally.parts.listing_list_ns.saturating_add(wall_list);
-                    tally.parts.listing_chains_ns = tally.parts.listing_chains_ns.saturating_add(wall_chains);
-                } else {
-                    tally.parts.opened_ns = tally.parts.opened_ns.saturating_add(parallel_wall_ns);
-                }
-            }
-        }
+            run_member_setup_stage2(cx, &setup_ctx, &stage1.jobs, handles.workers, &mut stage1.tally)?
+        } else {
+            Vec::new_in(g)
+        };
 
         // STAGE 3 (serial, deterministic ascending order — rule 25): surface any stop/error, put
         // newly made member rows, emit `members_out` & `uncovered_named` in exact `first_turn`
         // order, append `member_files`, and batch-materialize `took` into `frame`.
-        if handles.board.stopping().is_some() {
-            return Ok(Err(("stopped by signal", &[])));
-        }
-        for (job, slot) in jobs.iter().zip(results.iter_mut()) {
-            let Some(out) = slot.as_mut() else {
-                return Err(CliError::Text { what: "a member setup worker did not return its member result (engine_bodies.rs `groups`)" });
+        let Stage3Done { took, uncovered, uncovered_named } = {
+            let stage3_ctx = GroupsStage3Ctx {
+                list: &list,
+                board: handles.board,
+                frame,
+                graph_name: graph.name,
+                grains: &grains,
+                stood_view: stood_view.as_deref(),
+                g,
             };
-            match out.status {
-                MemberJobStatus::Ok => {}
-                MemberJobStatus::Stopped => return Ok(Err(("stopped by signal", &[]))),
-                MemberJobStatus::RowOpenFailed(why) => {
-                    return Err(CliError::Text {
-                        what: crate::engine_head_notes::leak(g, format_args!("`{}`: its member listing row as made does not open: {why} (engine_member_rows.rs)", list.root(job.member))),
-                    });
-                }
-                MemberJobStatus::FrameReserveFailed => {
-                    return Err(CliError::Text { what: "the frame of a member's setup could not be reserved (engine_bodies.rs `SETUP_MEMBER_FRAME`)" });
-                }
-                MemberJobStatus::Panicked => {
-                    return Err(CliError::Text {
-                        what: crate::engine_head_notes::leak(g, format_args!("`{}`: its member setup worker panicked (engine_bodies.rs `groups`)", list.root(job.member))),
-                    });
-                }
+            match apply_member_setup_stage3(&stage3_ctx, cx, store, &mut self.member_rows, &mut members_out, &mut stage1, results)? {
+                Ok(done) => done,
+                Err(stop) => return Ok(Err(stop)),
             }
-            if let Some(bytes) = out.put_row_bytes.take() {
-                store.put(cx, job.row_key, &bytes)?;
-            }
-            tally.members_opened = tally.members_opened.saturating_add(out.members_opened);
-            tally.files_listed = tally.files_listed.saturating_add(out.files_listed);
-            tally.entries_keyed = tally.entries_keyed.saturating_add(out.entries_keyed);
-            tally.rows.add(out.rows);
-        }
-        for action in deferred_out.into_iter() {
-            match action {
-                DeferredMemberOut::Stood { place } => {
-                    if let Some(kept) = stood_view.as_deref().and_then(|view| view.member(place)) {
-                        if let rec::MemberState::Held(held) = &kept.state {
-                            self.member_rows.get_or_insert_with(|| Vec::new_in(g)).push(held.row);
-                            uncovered = uncovered.saturating_add(held.uncovered);
-                            for label in held.named.iter() {
-                                if uncovered_named.len() < MOST_UNCOVERED_NAMED {
-                                    uncovered_named.push(crate::engine_head_notes::leak(g, format_args!("{label}")));
-                                }
-                            }
-                        }
-                        members_out.stood(kept);
-                    }
-                }
-                DeferredMemberOut::Refused { place, unit_val, why, reach } => {
-                    members_out.member(&rec::Member { at: place, unit: unit_val, state: rec::MemberState::Refused(why), not_held: reach });
-                }
-                DeferredMemberOut::Ready {
-                    place,
-                    unit_val,
-                    own_input,
-                    row_key,
-                    kept,
-                    has_row,
-                    uncovered: row_uncovered,
-                    named: row_named,
-                    all_outlined,
-                    whole,
-                    cut_missing,
-                    held_kept,
-                    not_held_kept,
-                    reach,
-                } => {
-                    if kept {
-                        self.member_rows.get_or_insert_with(|| Vec::new_in(g)).push(row_key);
-                    }
-                    if kept && has_row && all_outlined {
-                        let mut named: Vec<&str, blaze_own::Alloc<'static>> = Vec::with_capacity_in(row_named.len(), g);
-                        named.extend(row_named.iter().map(blaze_own::String::as_str));
-                        members_out.member(&rec::Member {
-                            at: place,
-                            unit: unit_val,
-                            state: rec::MemberState::Held(rec::HeldMember {
-                                names: own_input.name,
-                                names_out: own_input.out,
-                                row: row_key,
-                                uncovered: row_uncovered,
-                                named,
-                                held: held_kept,
-                            }),
-                            not_held: not_held_kept,
-                        });
-                    } else if !whole
-                        && all_outlined
-                        && let Some((missing, missing_failed)) = cut_missing
-                    {
-                        members_out.member(&rec::Member {
-                            at: place,
-                            unit: unit_val,
-                            state: rec::MemberState::CutScope(rec::CutScopeMember {
-                                names: own_input.name,
-                                names_out: own_input.out,
-                                missing,
-                                missing_failed,
-                                held: held_kept,
-                            }),
-                            not_held: not_held_kept,
-                        });
-                    } else {
-                        members_out.member(&rec::Member {
-                            at: place,
-                            unit: unit_val,
-                            state: rec::MemberState::Refused(rec::RefusedWhy::Unstood),
-                            not_held: reach,
-                        });
-                    }
-                    if has_row {
-                        uncovered = uncovered.saturating_add(row_uncovered);
-                        for label in row_named.iter() {
-                            if uncovered_named.len() < MOST_UNCOVERED_NAMED {
-                                uncovered_named.push(crate::engine_head_notes::leak(g, format_args!("{}", label.as_str())));
-                            }
-                        }
-                    }
-                }
-                DeferredMemberOut::FromJob {
-                    job_idx,
-                    place,
-                    unit_val,
-                    own_input,
-                    row_key,
-                    all_outlined,
-                    whole,
-                    cut_missing,
-                    held_kept,
-                    not_held_kept,
-                    reach,
-                } => {
-                    if let Some(out) = results.get(job_idx).and_then(Option::as_ref) {
-                        if out.kept {
-                            self.member_rows.get_or_insert_with(|| Vec::new_in(g)).push(row_key);
-                        }
-                        if out.kept && out.has_row && all_outlined {
-                            let mut named: Vec<&str, blaze_own::Alloc<'static>> = Vec::with_capacity_in(out.named.len(), g);
-                            named.extend(out.named.iter().map(blaze_own::String::as_str));
-                            members_out.member(&rec::Member {
-                                at: place,
-                                unit: unit_val,
-                                state: rec::MemberState::Held(rec::HeldMember {
-                                    names: own_input.name,
-                                    names_out: own_input.out,
-                                    row: row_key,
-                                    uncovered: out.uncovered,
-                                    named,
-                                    held: held_kept,
-                                }),
-                                not_held: not_held_kept,
-                            });
-                        } else if !whole
-                            && all_outlined
-                            && let Some((missing, missing_failed)) = cut_missing
-                        {
-                            members_out.member(&rec::Member {
-                                at: place,
-                                unit: unit_val,
-                                state: rec::MemberState::CutScope(rec::CutScopeMember {
-                                    names: own_input.name,
-                                    names_out: own_input.out,
-                                    missing,
-                                    missing_failed,
-                                    held: held_kept,
-                                }),
-                                not_held: not_held_kept,
-                            });
-                        } else {
-                            members_out.member(&rec::Member {
-                                at: place,
-                                unit: unit_val,
-                                state: rec::MemberState::Refused(rec::RefusedWhy::Unstood),
-                                not_held: reach,
-                            });
-                        }
-                        if out.has_row {
-                            uncovered = uncovered.saturating_add(out.uncovered);
-                            for label in out.named.iter() {
-                                if uncovered_named.len() < MOST_UNCOVERED_NAMED {
-                                    uncovered_named.push(crate::engine_head_notes::leak(g, format_args!("{}", label.as_str())));
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        for (job, slot) in jobs.iter().zip(results.iter()) {
-            if let Some(out) = slot.as_ref() {
-                for claim in out.file_claims.iter() {
-                    let reads = if claim.needs_file_cells {
-                        cells_of(&[job.own_name, claim.file])
-                    } else {
-                        claim.reads
-                    };
-                    member_files.push(FileClaim { file: claim.file, unit: claim.unit, is: claim.is, reads });
-                }
-                out.took_buf.materialize_into_frame(frame, &mut took)?;
-            }
-        }
-        // A member visited at need (piece A) was taken from the record first: its records must
-        // read as the record says, or the record stood a member they refuse. Its claims would then
-        // not be a whole visit's (its entry and head subjects were the record's), so the setup
-        // stops, naming the file (rule 3), never a body decided over the mix.
-        if let Some(claim) = member_files.iter().find(|claim| matches!(claim.is, FileIs::Refused(_)) && needed.contains(&claim.unit)) {
-            return Err(EngineCheckError::ReadyHost {
-                task: claim.file,
-                what: "a member taken from the members record below its heads was visited for an entered body no unit ranked before it holds, and its records refused this file: the record stood a member its records do not read (engine_bodies.rs `groups`, piece A)",
-            }
-            .into());
-        }
+        };
+        let GroupsStage1State { groups, member_files, units, members, mut member_cells, mut heads, mut tally, .. } = stage1;
         // Each unit's word on each body it found (its base name): a row is decided from its own
         // unit's word alone (engine_body_plan.rs `Holders::decide`, D191); what no unit holds is
         // no unit's.

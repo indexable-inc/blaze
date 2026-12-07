@@ -1749,6 +1749,32 @@ pub fn gather_facts_planted<'n, 'a, S: NamesSource<'n>>(
     }
 }
 
+#[derive(Clone, Copy)]
+struct GatherCtx<'b, 'c> {
+    owner: tc::ItemKey,
+    c: &'c tc::Checked<'b>,
+    langs: BorrowLangs,
+    plant: FactsPlant,
+}
+
+struct GatherWork<'a> {
+    items: Covariant<'a, Vec<u128>>,
+    opaques: Covariant<'a, Vec<u128>>,
+    traits: Covariant<'a, Vec<u128>>,
+    selected: Covariant<'a, Vec<(u128, Option<tc::Name>)>>,
+}
+
+impl<'a> GatherWork<'a> {
+    fn new_in(alloc: Alloc<'a>) -> Self {
+        Self {
+            items: Covariant::new(Vec::new(), alloc),
+            opaques: Covariant::new(Vec::new(), alloc),
+            traits: Covariant::new(Vec::new(), alloc),
+            selected: Covariant::new(Vec::new(), alloc),
+        }
+    }
+}
+
 fn gather_facts_in<'n, 'a, S: NamesSource<'n>>(
     r: &mut Records<'_, 'n, S>,
     owner: tc::ItemKey,
@@ -1756,6 +1782,7 @@ fn gather_facts_in<'n, 'a, S: NamesSource<'n>>(
     langs: BorrowLangs,
     plant: FactsPlant,
 ) -> BorrowFacts<'a> using alloc: Alloc<'a> {
+    let ctx = GatherCtx { owner, c, langs, plant };
     let mut g = BorrowFacts::new_in(alloc);
     g.fn_binders = plant != FactsPlant::FnBindersFree;
     g.relates_nothing = langs.relates_nothing;
@@ -1776,17 +1803,81 @@ fn gather_facts_in<'n, 'a, S: NamesSource<'n>>(
                 | super::by_origin::KeyKind::Anon { .. }
         )
     );
-    // The owner's `T: Copy` and transitive supertrait `T: 'r` clauses (own and inherited),
-    // including transitive supertraits (`T: Tr` where `trait Tr: Copy` or `trait Tr: 'static`,
-    // e.g. `Planted<P>: Copy`, `Relation: 'static`, `Prefab: 'static`, or parameterized
-    // `L: LoadItems<'a>` where `trait LoadItems<'a>: 'a` implies `L: 'a`). Each inspected
-    // trait's direct `Self` supertraits and `Self: 'r` outlives bounds are filed as a
-    // `BorrowHead` read row (rule 21).
-    let mut param_outlives = Covariant::new(Vec::<(u32, tc::regions::Region)>::new(), alloc);
+    let param_outlives = gather_owner_param_bounds(r, owner, langs, &mut g);
+    let mut work = GatherWork::new_in(alloc);
+    gather_callees_and_seeds(r, ctx, &mut g, &mut work);
+    gather_selected_impls_and_traits(r, ctx, &mut g, &mut work);
+    gather_transitive_trait_heads(r, owner, &mut g, &mut work);
+    if let Some(copy_tr) = langs.copy {
+        gather_alias_copy(r, ctx, copy_tr, &mut g);
+    }
+    gather_rpitit_metadata(r, &mut g, &mut work);
+    let adts = collect_body_adts(r, c, &g, &work);
+    // The types the owner assumes well-formed (RFC 1214): its signature's and its impl's
+    // header's, laid now; the ADTs they name join the roots of the ADT facts.
+    let implied_in = owner_implied_input(r, owner, alloc);
+    let mut roots = Covariant::new(Vec::with_capacity(adts.len()), alloc);
+    roots.extend_from_slice(&adts);
+    roots.extend_from_iter(implied_in.adts());
+    roots.sort_unstable();
+    dedup_sorted(&mut roots);
+    // The variance of every parameter of every ADT of the body's types, and of the ADTs their
+    // fields name, and their outlives requirements (adt_facts.rs, D190 point 2): one fixed
+    // point per group, before the rows below take each answer. Each ADT it read is a row of
+    // the body's read list (rule 21).
+    let adt_facts = match plant {
+        FactsPlant::NoVariances => None,
+        _ => Some(adt_facts_of(r, &roots)),
+    };
+    if let Some(t) = &adt_facts {
+        for (k, input) in t.reads() {
+            g.reads.push(Read {
+                fact: super::reads::Fact { kind: super::reads::FactKind::BorrowAdt, key: k, detail: super::adt_facts::ADT_FACTS_DETAIL },
+                answer: Some(input),
+            });
+        }
+        // The owner's implied bounds, from the same table; what it read of the owner and its
+        // impl is a row each.
+        g.implied_state = Some(implied_in.solve(t, &mut g.implied));
+        for (k, digest) in implied_in.reads() {
+            g.reads.push(Read {
+                fact: super::reads::Fact { kind: super::reads::FactKind::BorrowHead, key: k, detail: super::adt_facts::IMPLIED_DETAIL },
+                answer: Some(digest),
+            });
+        }
+    }
+    gather_adt_rows(r, ctx, &adts, adt_facts.as_ref(), &mut g);
+    gather_inst_drop_and_copy(r, ctx, adt_facts.as_ref(), &mut g);
+    ensure_deref_selected_impls(r, &mut g, &mut work.selected);
+    // From here the records are only read. Each head's regions (D148) are its head record's,
+    // read in place through ONE reader (head_record.rs `RegionReader` over `Store::regions`):
+    // no fn's text is read here, and a head whose regions were not made (no record, the head
+    // refused, an old form) is named by the lowering at the call that needs them
+    // (`Form::RegionsUnread`), never related under a guess.
     {
-        let mut lt_pool = Covariant::new(Vec::<Option<tc::regions::Region>>::new(), alloc);
-        let mut param_traits = Covariant::new(Vec::<(u32, tc::ItemKey, usize, usize)>::new(), alloc);
-        {
+        let regions = r.store.regions.reader(alloc);
+        gather_head_reads_and_shapes(r, ctx, &param_outlives, &work, &regions, &mut g);
+        gather_trait_and_alias_counts(r, ctx, &work, &roots, &regions, &mut g);
+    }
+    resolve_rpitit_alias_counts(r, &mut g);
+    g.items = work.items;
+    g
+}
+
+// The owner's `T: Copy` and transitive supertrait `T: 'r` clauses (own and inherited),
+// including transitive supertraits (`T: Tr` where `trait Tr: Copy` or `trait Tr: 'static`,
+// e.g. `Planted<P>: Copy`, `Relation: 'static`, `Prefab: 'static`, or parameterized
+// `L: LoadItems<'a>` where `trait LoadItems<'a>: 'a` implies `L: 'a`). Each inspected
+// trait's direct `Self` supertraits and `Self: 'r` outlives bounds are filed as a
+// `BorrowHead` read row (rule 21).
+fn collect_owner_param_traits<'n, 'a, S: NamesSource<'n>>(
+    r: &Records<'_, 'n, S>,
+    owner: tc::ItemKey,
+    langs: BorrowLangs,
+    g: &mut BorrowFacts<'a>,
+    lt_pool: &mut Vec<Option<tc::regions::Region>>,
+    param_traits: &mut Vec<(u32, tc::ItemKey, usize, usize)>,
+) using alloc: Alloc<'a> {
             let owner_regions = r.store.regions.reader(r.store.work_alloc());
             // Kept as read: an error is the body's refusal where a clause's lifetimes are needed
             // (before, `.ok()` and the clause taken with no lifetimes).
@@ -1853,7 +1944,18 @@ fn gather_facts_in<'n, 'a, S: NamesSource<'n>>(
             if read_owner_clauses {
                 g.reads.push(clauses_read(owner.0, &owner_regions, r.store.tys.view(), alloc));
             }
-        }
+}
+
+fn gather_owner_param_bounds<'n, 'a, S: NamesSource<'n>>(
+    r: &mut Records<'_, 'n, S>,
+    owner: tc::ItemKey,
+    langs: BorrowLangs,
+    g: &mut BorrowFacts<'a>,
+) -> Covariant<'a, Vec<(u32, tc::regions::Region)>> using alloc: Alloc<'a> {
+    let mut param_outlives = Covariant::new(Vec::<(u32, tc::regions::Region)>::new(), alloc);
+    let mut lt_pool = Covariant::new(Vec::<Option<tc::regions::Region>>::new(), alloc);
+    let mut param_traits = Covariant::new(Vec::<(u32, tc::ItemKey, usize, usize)>::new(), alloc);
+    collect_owner_param_traits(r, owner, langs, g, &mut lt_pool, &mut param_traits);
         if !param_traits.is_empty() {
             let mut visited = Covariant::new(Vec::<(tc::ItemKey, usize, usize)>::new(), alloc);
             let mut stack = Covariant::new(Vec::<(tc::ItemKey, usize, usize)>::new(), alloc);
@@ -1985,11 +2087,22 @@ fn gather_facts_in<'n, 'a, S: NamesSource<'n>>(
         dedup_sorted(&mut g.param_copy);
         param_outlives.sort_unstable();
         dedup_sorted(&mut param_outlives);
-    }
-    // Ensure callees, FnDef value items, selected impls, and supertrait heads BEFORE collecting
-    // ADTs so every ADT named inside a signature, selected impl header/assoc value, or supertrait
-    // clause gets its `AdtFacts` and variances (preventing `Count/Contract/AdtLifetimes`).
-    let mut items = Covariant::new(Vec::<u128>::new(), alloc);
+    param_outlives
+}
+
+// Ensure callees, FnDef value items, selected impls, and supertrait heads BEFORE collecting
+// ADTs so every ADT named inside a signature, selected impl header/assoc value, or supertrait
+// clause gets its `AdtFacts` and variances (preventing `Count/Contract/AdtLifetimes`).
+fn gather_callees_and_seeds<'n, 'a, S: NamesSource<'n>>(
+    r: &mut Records<'_, 'n, S>,
+    ctx: GatherCtx<'_, '_>,
+    g: &mut BorrowFacts<'a>,
+    work: &mut GatherWork<'a>,
+) using alloc: Alloc<'a> {
+    let GatherCtx { owner, c, .. } = ctx;
+    let items: &mut Vec<u128> = &mut work.items;
+    let opaques: &mut Vec<u128> = &mut work.opaques;
+    let traits: &mut Vec<u128> = &mut work.traits;
     for k in c.callees.column::<1>().iter() {
         items.push(k.0);
     }
@@ -2001,8 +2114,6 @@ fn gather_facts_in<'n, 'a, S: NamesSource<'n>>(
             }
         }
     }
-    let mut opaques = Covariant::new(Vec::<u128>::new(), alloc);
-    let mut traits = Covariant::new(Vec::<u128>::new(), alloc);
     for n in c.types.view().nodes() {
         match n {
             tc::PNode::FnDef(k, _) => items.push(k.0),
@@ -2013,9 +2124,9 @@ fn gather_facts_in<'n, 'a, S: NamesSource<'n>>(
     }
     items.push(owner.0);
     items.sort_unstable();
-    dedup_sorted(&mut items);
+    dedup_sorted(items);
     opaques.sort_unstable();
-    dedup_sorted(&mut opaques);
+    dedup_sorted(opaques);
     for &k in items.iter() {
         let key = tc::ItemKey(k);
         // A callee's, value's or container's head not made is the body's refusal (before, each
@@ -2074,8 +2185,19 @@ fn gather_facts_in<'n, 'a, S: NamesSource<'n>>(
             g.reads.push(head_read(k, HeadAnswer::NotMade));
         }
     }
-    view_infer::gather_callee_param_views(r, owner, &items, &mut g.callee_param_views, alloc);
-    let mut selected = Covariant::new(Vec::<(u128, Option<tc::Name>)>::new(), alloc);
+    view_infer::gather_callee_param_views(r, owner, items.as_slice(), &mut g.callee_param_views, alloc);
+}
+
+fn gather_selected_impls_and_traits<'n, 'a, S: NamesSource<'n>>(
+    r: &mut Records<'_, 'n, S>,
+    ctx: GatherCtx<'_, '_>,
+    g: &mut BorrowFacts<'a>,
+    work: &mut GatherWork<'a>,
+) using alloc: Alloc<'a> {
+    let GatherCtx { owner, c, .. } = ctx;
+    let items: &[u128] = &work.items;
+    let traits: &mut Vec<u128> = &mut work.traits;
+    let selected: &mut Vec<(u128, Option<tc::Name>)> = &mut work.selected;
     if let Some(Origin::Member { container, .. }) = r.keys.origin(owner).cloned()
         && let Some(ih) = r.store.impls.get(&container)
         && let Some(tr) = ih.trait_
@@ -2169,7 +2291,7 @@ fn gather_facts_in<'n, 'a, S: NamesSource<'n>>(
         }
     }
     selected.sort_unstable_by_key(|&(k, n)| (k, n.is_some(), n.map_or(0, |n| n.0)));
-    dedup_sorted(&mut selected);
+    dedup_sorted(selected);
     let mut last_impl = None;
     for &(k, _) in selected.iter() {
         if last_impl == Some(k) {
@@ -2200,10 +2322,19 @@ fn gather_facts_in<'n, 'a, S: NamesSource<'n>>(
             }
         }
     }
-    // Ensure trait heads transitively through supertraits, trait where-clauses, associated-type
-    // item bounds, and nested alias traits so `regions.clauses` and `assoc_items` are loaded for
-    // supertrait elaboration in `blaze-borrow`.
-    {
+}
+
+// Ensure trait heads transitively through supertraits, trait where-clauses, associated-type
+// item bounds, and nested alias traits so `regions.clauses` and `assoc_items` are loaded for
+// supertrait elaboration in `blaze-borrow`.
+fn gather_transitive_trait_heads<'n, 'a, S: NamesSource<'n>>(
+    r: &mut Records<'_, 'n, S>,
+    owner: tc::ItemKey,
+    g: &mut BorrowFacts<'a>,
+    work: &mut GatherWork<'a>,
+) using alloc: Alloc<'a> {
+    let traits: &mut Vec<u128> = &mut work.traits;
+    let opaques: &mut Vec<u128> = &mut work.opaques;
         fn push_clause_traits(
             stys: tc::PTys<'_>,
             cl: &tc::PClause,
@@ -2288,7 +2419,7 @@ fn gather_facts_in<'n, 'a, S: NamesSource<'n>>(
             let stys = r.store.tys.view();
             for cl in p.clauses.iter() {
                 if matches!(cl, tc::PClause::TypeOutlives { .. }) {
-                    push_clause_traits(stys, cl, &mut clause_st, &mut clause_seen, &mut traits, &mut opaques);
+                    push_clause_traits(stys, cl, &mut clause_st, &mut clause_seen, traits, opaques);
                 }
             }
         }
@@ -2298,12 +2429,12 @@ fn gather_facts_in<'n, 'a, S: NamesSource<'n>>(
         if let Some(f) = r.store.fns.get(&owner) {
             let stys = r.store.tys.view();
             let out_cl = tc::PClause::TypeOutlives { ty: f.output, region: tc::regions::Region::Static };
-            push_clause_traits(stys, &out_cl, &mut clause_st, &mut clause_seen, &mut traits, &mut opaques);
+            push_clause_traits(stys, &out_cl, &mut clause_st, &mut clause_seen, traits, opaques);
         }
 
         let mut ti = 0usize;
         traits.sort_unstable();
-        dedup_sorted(&mut traits);
+        dedup_sorted(traits);
         while ti < traits.len() && traits.len() < 1024 {
             let tk = tc::ItemKey(traits[ti]);
             ti += 1;
@@ -2316,34 +2447,41 @@ fn gather_facts_in<'n, 'a, S: NamesSource<'n>>(
             let stys = r.store.tys.view();
             if let Some(p) = r.store.preds.get(&tk) {
                 for cl in p.clauses.iter() {
-                    push_clause_traits(stys, cl, &mut clause_st, &mut clause_seen, &mut traits, &mut opaques);
+                    push_clause_traits(stys, cl, &mut clause_st, &mut clause_seen, traits, opaques);
                 }
             }
             if let Some(def) = r.store.trait_defs.probe(tk).loaded() {
                 for sc in def.supertraits.iter() {
-                    push_clause_traits(stys, sc, &mut clause_st, &mut clause_seen, &mut traits, &mut opaques);
+                    push_clause_traits(stys, sc, &mut clause_st, &mut clause_seen, traits, opaques);
                 }
                 for a in def.assoc.iter() {
                     g.assoc_items.push((tk.0, a.name, a.item));
                     if let Some(ap) = r.store.preds.get(&a.item) {
                         for ac in ap.clauses.iter() {
-                            push_clause_traits(stys, ac, &mut clause_st, &mut clause_seen, &mut traits, &mut opaques);
+                            push_clause_traits(stys, ac, &mut clause_st, &mut clause_seen, traits, opaques);
                         }
                     }
                 }
             }
         }
         opaques.sort_unstable();
-        dedup_sorted(&mut opaques);
+        dedup_sorted(opaques);
         traits.sort_unstable();
-        dedup_sorted(&mut traits);
+        dedup_sorted(traits);
         g.assoc_items.sort_unstable_by_key(|&(k, n, _)| (k, n));
         dedup_sorted_by_key(&mut g.assoc_items, |&(k, n, _)| (k, n));
-    }
-    // Check which `PNode::Alias` types in this body are bounded by `Copy` (either via their
-    // associated type item's own trait bounds `type At<'a>: Copy` / supertrait of `Copy`, or
-    // via the body owner's `where` clauses `M::At<'_>: Copy`).
-    if let Some(copy_tr) = langs.copy {
+}
+
+// Check which `PNode::Alias` types in this body are bounded by `Copy` (either via their
+// associated type item's own trait bounds `type At<'a>: Copy` / supertrait of `Copy`, or
+// via the body owner's `where` clauses `M::At<'_>: Copy`).
+fn gather_alias_copy<'n, 'a, S: NamesSource<'n>>(
+    r: &mut Records<'_, 'n, S>,
+    ctx: GatherCtx<'_, '_>,
+    copy_tr: tc::ItemKey,
+    g: &mut BorrowFacts<'a>,
+) using alloc: Alloc<'a> {
+    let GatherCtx { owner, c, .. } = ctx;
         let mut visited = Covariant::new(Vec::<tc::ItemKey>::new(), alloc);
         let mut stack = Covariant::new(Vec::<tc::ItemKey>::new(), alloc);
         let mut direct = Covariant::new(Vec::<u128>::new(), alloc);
@@ -2494,11 +2632,20 @@ fn gather_facts_in<'n, 'a, S: NamesSource<'n>>(
         }
         g.alias_copy.sort_unstable();
         dedup_sorted(&mut g.alias_copy);
-    }
-    // Gather RPITIT synthetic metadata (`rpitit_opaques`, overriding `impl_fns`, and `Twin`
-    // default opaque regions) before ADT/read collection so every overriding impl fn and Twin
-    // opaque participates in ADT variance/outlives, read tracking (Rule 21), and signature facts.
-    {
+}
+
+// Gather RPITIT synthetic metadata (`rpitit_opaques`, overriding `impl_fns`, and `Twin`
+// default opaque regions) before ADT/read collection so every overriding impl fn and Twin
+// opaque participates in ADT variance/outlives, read tracking (Rule 21), and signature facts.
+fn gather_rpitit_metadata<'n, 'a, S: NamesSource<'n>>(
+    r: &mut Records<'_, 'n, S>,
+    g: &mut BorrowFacts<'a>,
+    work: &mut GatherWork<'a>,
+) using alloc: Alloc<'a> {
+    let items: &mut Vec<u128> = &mut work.items;
+    let opaques: &mut Vec<u128> = &mut work.opaques;
+    let traits: &[u128] = &work.traits;
+    let selected: &[(u128, Option<tc::Name>)] = &work.selected;
         let mut extra_opaques = Covariant::new(Vec::<u128>::new(), alloc);
         for &ok_u128 in opaques.iter() {
             if let Some(twin) = r.store.rpitit_defaults.get(&tc::ItemKey(ok_u128)) {
@@ -2592,9 +2739,9 @@ fn gather_facts_in<'n, 'a, S: NamesSource<'n>>(
         }
         opaques.extend_from_slice(&extra_opaques);
         opaques.sort_unstable();
-        dedup_sorted(&mut opaques);
+        dedup_sorted(opaques);
         items.sort_unstable();
-        dedup_sorted(&mut items);
+        dedup_sorted(items);
         g.callees.sort_unstable_by_key(|&(k, _)| k);
         dedup_sorted_by_key(&mut g.callees, |&(k, _)| k);
         g.rpitit_opaques.sort_unstable_by_key(|&(k, _)| k);
@@ -2607,7 +2754,18 @@ fn gather_facts_in<'n, 'a, S: NamesSource<'n>>(
                 ensure_twin_opaque_regions(r, ok, &mut g.unread);
             }
         }
-    }
+}
+
+fn collect_body_adts<'n, 'a, S: NamesSource<'n>>(
+    r: &Records<'_, 'n, S>,
+    c: &tc::Checked<'_>,
+    g: &BorrowFacts<'a>,
+    work: &GatherWork<'a>,
+) -> Covariant<'a, Vec<u128>> using alloc: Alloc<'a> {
+    let items: &[u128] = &work.items;
+    let opaques: &[u128] = &work.opaques;
+    let traits: &[u128] = &work.traits;
+    let selected: &[(u128, Option<tc::Name>)] = &work.selected;
     let mut adts = Covariant::new(Vec::<u128>::new(), alloc);
     for n in c.types.view().nodes() {
         if let tc::PNode::Adt(k, _) = n {
@@ -2704,41 +2862,57 @@ fn gather_facts_in<'n, 'a, S: NamesSource<'n>>(
     }
     adts.sort_unstable();
     dedup_sorted(&mut adts);
-    // The types the owner assumes well-formed (RFC 1214): its signature's and its impl's
-    // header's, laid now; the ADTs they name join the roots of the ADT facts.
-    let implied_in = owner_implied_input(r, owner, alloc);
-    let mut roots = Covariant::new(Vec::with_capacity(adts.len()), alloc);
-    roots.extend_from_slice(&adts);
-    roots.extend_from_iter(implied_in.adts());
-    roots.sort_unstable();
-    dedup_sorted(&mut roots);
-    // The variance of every parameter of every ADT of the body's types, and of the ADTs their
-    // fields name, and their outlives requirements (adt_facts.rs, D190 point 2): one fixed
-    // point per group, before the rows below take each answer. Each ADT it read is a row of
-    // the body's read list (rule 21).
-    let adt_facts = match plant {
-        FactsPlant::NoVariances => None,
-        _ => Some(adt_facts_of(r, &roots)),
-    };
-    if let Some(t) = &adt_facts {
-        for (k, input) in t.reads() {
-            g.reads.push(Read {
-                fact: super::reads::Fact { kind: super::reads::FactKind::BorrowAdt, key: k, detail: super::adt_facts::ADT_FACTS_DETAIL },
-                answer: Some(input),
-            });
-        }
-        // The owner's implied bounds, from the same table; what it read of the owner and its
-        // impl is a row each.
-        g.implied_state = Some(implied_in.solve(t, &mut g.implied));
-        for (k, digest) in implied_in.reads() {
-            g.reads.push(Read {
-                fact: super::reads::Fact { kind: super::reads::FactKind::BorrowHead, key: k, detail: super::adt_facts::IMPLIED_DETAIL },
-                answer: Some(digest),
-            });
-        }
-    }
+    adts
+}
+
+fn gather_adt_rows<'n, 'a, S: NamesSource<'n>>(
+    r: &mut Records<'_, 'n, S>,
+    ctx: GatherCtx<'_, '_>,
+    adts: &[u128],
+    adt_facts: Option<&super::adt_facts::AdtFactsTable<'a>>,
+    g: &mut BorrowFacts<'a>,
+) using alloc: Alloc<'a> {
     let mut alias_guard: Option<fields::FieldAliasGuard<'a>> = None;
     for &k in adts.iter() {
+        gather_one_adt(r, ctx, k, adt_facts, &mut alias_guard, g);
+    }
+    if let Some(guard) = alias_guard {
+        guard.push_reads(&mut g.reads);
+        if let Some(why) = guard.unread() {
+            note_unread(&mut g.unread, why);
+        }
+    }
+}
+
+struct AdtReadInput {
+    k: u128,
+    key: tc::ItemKey,
+    variants_from: usize,
+    fields_from: usize,
+    field_count: usize,
+    variant_count: usize,
+    regions: AdtFieldRegions,
+    has_alias_field: bool,
+    copy: Option<bool>,
+    drop_impl: Option<bool>,
+    facts: AdtFacts,
+    copy_need: Option<(u32, u32)>,
+    drop_need: Option<(u32, u32)>,
+    drop_strict_span: Option<(u32, u32)>,
+    drop_lt_span: Option<(u32, u32)>,
+    deref_impl: Option<u128>,
+    variances: Option<(u32, u32)>,
+}
+
+fn gather_one_adt<'n, 'a, S: NamesSource<'n>>(
+    r: &mut Records<'_, 'n, S>,
+    ctx: GatherCtx<'_, '_>,
+    k: u128,
+    adt_facts: Option<&super::adt_facts::AdtFactsTable<'a>>,
+    alias_guard: &mut Option<fields::FieldAliasGuard<'a>>,
+    g: &mut BorrowFacts<'a>,
+) using alloc: Alloc<'a> {
+    let GatherCtx { langs, plant, .. } = ctx;
         let key = tc::ItemKey(k);
         // The store holds only the ADTs something asked for: ask. One that cannot be made stays
         // unknown here, and the lowering refuses its body by name (`UnknownAdt`).
@@ -2758,7 +2932,7 @@ fn gather_facts_in<'n, 'a, S: NamesSource<'n>>(
         let Some(row) = BodyHeadFacts::new(&*r.store, r.names).adt(key) else {
             g.unmade.push((k, unmade));
             g.reads.push(adt_read(k, AdtAnswer::NotMade));
-            continue;
+            return;
         };
         let kind = row.kind;
         let lifetimes = row.lifetimes;
@@ -2850,7 +3024,7 @@ fn gather_facts_in<'n, 'a, S: NamesSource<'n>>(
         // The variance of each lifetime parameter (blaze-flow-lower `Facts::adt_variances`);
         // ADTs are taken in key order, so `variance_at` stays sorted. What was taken is this
         // ADT's row too (rule 21).
-        let variances = match &adt_facts {
+        let variances = match adt_facts {
             None => None,
             Some(t) => adt_variances_in(t, k, &mut g.variance_list),
         };
@@ -2908,6 +3082,60 @@ fn gather_facts_in<'n, 'a, S: NamesSource<'n>>(
             is_box: Some(key) == langs.owned_box,
         };
         g.adts.push((k, facts));
+        record_adt_read_and_regions(
+            r,
+            ctx,
+            AdtReadInput {
+                k,
+                key,
+                variants_from,
+                fields_from,
+                field_count,
+                variant_count,
+                regions,
+                has_alias_field,
+                copy,
+                drop_impl,
+                facts,
+                copy_need,
+                drop_need,
+                drop_strict_span,
+                drop_lt_span,
+                deref_impl,
+                variances,
+            },
+            alias_guard,
+            g,
+        );
+}
+
+fn record_adt_read_and_regions<'n, 'a, S: NamesSource<'n>>(
+    r: &mut Records<'_, 'n, S>,
+    ctx: GatherCtx<'_, '_>,
+    input: AdtReadInput,
+    alias_guard: &mut Option<fields::FieldAliasGuard<'a>>,
+    g: &mut BorrowFacts<'a>,
+) using alloc: Alloc<'a> {
+    let GatherCtx { owner, c, plant, .. } = ctx;
+    let AdtReadInput {
+        k,
+        key,
+        variants_from,
+        fields_from,
+        field_count,
+        variant_count,
+        regions,
+        has_alias_field,
+        copy,
+        drop_impl,
+        facts,
+        copy_need,
+        drop_need,
+        drop_strict_span,
+        drop_lt_span,
+        deref_impl,
+        variances,
+    } = input;
         // The row of what was taken (rule 21): the answers as asked, unknown included.
         let mut variant_lens = Covariant::new(Vec::<u32>::new(), alloc);
         for &(_, _, _, count) in g.variants[variants_from..].iter() {
@@ -2988,17 +3216,18 @@ fn gather_facts_in<'n, 'a, S: NamesSource<'n>>(
                 RegionFields { first_variant: variants_from, variant_count, first_field: fields_from, regions, suppressed },
             );
         }
-    }
-    if let Some(guard) = alias_guard {
-        guard.push_reads(&mut g.reads);
-        if let Some(why) = guard.unread() {
-            note_unread(&mut g.unread, why);
-        }
-    }
-    // Evaluate instantiated structural drop glue (when `needs_drop && !drop_impl`) and
-    // instantiated conditional `Copy` impls (when `copy && copy_args.is_none()`, e.g.
-    // `impl<T: ?Sized, I: Invariants<Aliasing = Shared>> Copy for Ptr<'_, T, I>`).
-    {
+}
+
+// Evaluate instantiated structural drop glue (when `needs_drop && !drop_impl`) and
+// instantiated conditional `Copy` impls (when `copy && copy_args.is_none()`, e.g.
+// `impl<T: ?Sized, I: Invariants<Aliasing = Shared>> Copy for Ptr<'_, T, I>`).
+fn gather_inst_drop_and_copy<'n, 'a, S: NamesSource<'n>>(
+    r: &mut Records<'_, 'n, S>,
+    ctx: GatherCtx<'_, '_>,
+    adt_facts: Option<&super::adt_facts::AdtFactsTable<'a>>,
+    g: &mut BorrowFacts<'a>,
+) using alloc: Alloc<'a> {
+    let GatherCtx { owner, c, langs, plant } = ctx;
         let body_tys = c.types.view();
         let mut eval: Option<fields::InstDropEval<'a, '_>> = None;
         for (idx, node) in body_tys.nodes().enumerate() {
@@ -3007,7 +3236,7 @@ fn gather_facts_in<'n, 'a, S: NamesSource<'n>>(
             let af = g.adts[at].1;
             let Ok(pty_id) = u32::try_from(idx) else { continue };
             if af.needs_drop && !af.drop_impl {
-                let ev = eval.get_or_insert_with(|| fields::InstDropEval::new_in(adt_facts.as_ref(), alloc));
+                let ev = eval.get_or_insert_with(|| fields::InstDropEval::new_in(adt_facts, alloc));
                 if let Some(needs) = ev.eval_body_ty(r, langs, owner, body_tys, tc::PTy(pty_id)) {
                     g.inst_drop.push((pty_id, needs));
                 }
@@ -3016,7 +3245,7 @@ fn gather_facts_in<'n, 'a, S: NamesSource<'n>>(
                 && plant != FactsPlant::NoCopyArgs
                 && g.copy_args.binary_search_by_key(&k.0, |&(ak, _, _)| ak).is_err()
             {
-                let ev = eval.get_or_insert_with(|| fields::InstDropEval::new_in(adt_facts.as_ref(), alloc));
+                let ev = eval.get_or_insert_with(|| fields::InstDropEval::new_in(adt_facts, alloc));
                 if let Some(ans) = ev.eval_body_copy(r, langs, owner, body_tys, tc::PTy(pty_id)) {
                     let entry = match ans {
                         fields::InstCopyOwned::Yes => InstCopyEntry::Yes,
@@ -3043,7 +3272,13 @@ fn gather_facts_in<'n, 'a, S: NamesSource<'n>>(
         }
         g.inst_drop.sort_unstable_by_key(|&(k, _)| k);
         g.inst_copy.sort_unstable_by_key(|&(k, _)| k);
-    }
+}
+
+fn ensure_deref_selected_impls<'n, 'a, S: NamesSource<'n>>(
+    r: &mut Records<'_, 'n, S>,
+    g: &mut BorrowFacts<'a>,
+    selected: &mut Vec<(u128, Option<tc::Name>)>,
+) using alloc: Alloc<'a> {
     let target_name = tc::Name::of("Target");
     let prev_selected_len = selected.len();
     for &(_, imp) in g.deref_impls.iter() {
@@ -3051,7 +3286,7 @@ fn gather_facts_in<'n, 'a, S: NamesSource<'n>>(
     }
     if selected.len() != prev_selected_len {
         selected.sort_unstable_by_key(|&(k, n)| (k, n.is_some(), n.map_or(0, |n| n.0)));
-        dedup_sorted(&mut selected);
+        dedup_sorted(selected);
         let mut last_impl = None;
         for &(k, _) in selected.iter() {
             if last_impl == Some(k) {
@@ -3065,13 +3300,21 @@ fn gather_facts_in<'n, 'a, S: NamesSource<'n>>(
             }
         }
     }
-    // From here the records are only read. Each head's regions (D148) are its head record's,
-    // read in place through ONE reader (head_record.rs `RegionReader` over `Store::regions`):
-    // no fn's text is read here, and a head whose regions were not made (no record, the head
-    // refused, an old form) is named by the lowering at the call that needs them
-    // (`Form::RegionsUnread`), never related under a guess.
-    {
-        let regions = r.store.regions.reader(alloc);
+}
+
+fn gather_head_reads_and_shapes<'n, 'a, S: NamesSource<'n>>(
+    r: &Records<'_, 'n, S>,
+    ctx: GatherCtx<'_, '_>,
+    param_outlives: &[(u32, tc::regions::Region)],
+    work: &GatherWork<'a>,
+    regions: &dyn RegionFacts,
+    g: &mut BorrowFacts<'a>,
+) using alloc: Alloc<'a> {
+    let GatherCtx { owner, c, .. } = ctx;
+    let items: &[u128] = &work.items;
+    let opaques: &[u128] = &work.opaques;
+    let traits: &[u128] = &work.traits;
+    let selected: &[(u128, Option<tc::Name>)] = &work.selected;
         // Each head's row (rule 21): its callee facts and its signature column as read, or
         // why it was not, so a lifetime-only edit of a callee's signature moves the body's
         // read list (the regions digest moves with it: head_record.rs `regions_digest`).
@@ -3101,17 +3344,17 @@ fn gather_facts_in<'n, 'a, S: NamesSource<'n>>(
                 }
                 names.sort_unstable_by_key(|n| n.0);
             }
-            g.reads.push(impl_read(imp, &names, &regions));
+            g.reads.push(impl_read(imp, &names, regions));
         }
         let stys = r.store.tys.view();
         for &k in traits.iter() {
-            g.reads.push(clauses_read(k, &regions, stys, alloc));
+            g.reads.push(clauses_read(k, regions, stys, alloc));
         }
         for &k in opaques.iter() {
-            g.reads.push(clauses_read(k, &regions, stys, alloc));
+            g.reads.push(clauses_read(k, regions, stys, alloc));
         }
         for &(_, _, a_item) in g.assoc_items.iter() {
-            g.reads.push(clauses_read(a_item.0, &regions, stys, alloc));
+            g.reads.push(clauses_read(a_item.0, regions, stys, alloc));
         }
         // The generic shape of each head whose signature regions are filed: where its type
         // parameters stand among its positions (blaze-flow-lower generic_call.rs), counted by
@@ -3131,7 +3374,7 @@ fn gather_facts_in<'n, 'a, S: NamesSource<'n>>(
             // the names' (D155: no ADT head is imported to count it), an opaque's captures as
             // the head record filed them (the signature column's own count, head_record.rs
             // `RegionReader::opaque_captures`), never the in-process maps ([`ShapeArity`]).
-            let arity = ShapeArity { declared: super::types::HeadsArity { heads: &r.store.maps, opaques: &[], names: r.names }, regions: &regions };
+            let arity = ShapeArity { declared: super::types::HeadsArity { heads: &r.store.maps, opaques: &[], names: r.names }, regions };
             let mut shape = blaze_flow_lower::ShapeBuf::new_in(alloc);
             let out = r.store.fn_output(key).unwrap_or(f.output);
             match blaze_flow_lower::read_shape(r.store.tys.view(), &f.inputs[..], out, &arity, &mut shape, alloc) {
@@ -3147,9 +3390,9 @@ fn gather_facts_in<'n, 'a, S: NamesSource<'n>>(
             let key = tc::ItemKey(k);
             let head = r.store.fns.get(&key);
             let clauses = r.store.preds.get(&key).map(|p| &p.clauses[..]);
-            let extra_outlives: &[(u32, tc::regions::Region)] = if k == owner.0 { &param_outlives } else { &[] };
-            g.calls.gather(k, head, clauses, r.store.tys.view(), &regions, future, extra_outlives, alloc);
-            g.ties.gather(k, head, clauses, r.store.tys.view(), &regions);
+            let extra_outlives: &[(u32, tc::regions::Region)] = if k == owner.0 { param_outlives } else { &[] };
+            g.calls.gather(k, head, clauses, r.store.tys.view(), regions, future, extra_outlives, alloc);
+            g.ties.gather(k, head, clauses, r.store.tys.view(), regions);
         }
         // Each trait object's principal: whether it declares a lifetime decides how an unsized
         // coercion to it is related (blaze-flow-lower `Lower::unsize_to_object`). Its count is
@@ -3163,24 +3406,35 @@ fn gather_facts_in<'n, 'a, S: NamesSource<'n>>(
         g.object_traits.sort_unstable_by_key(|&(k, _)| k);
         dedup_sorted_by_key(&mut g.object_traits, |&(k, _)| k);
         for o in g.object_traits.iter_mut() {
-            o.1 = g.ties.trait_count(tc::ItemKey(o.0), &regions).map(|n| n > 0);
+            o.1 = g.ties.trait_count(tc::ItemKey(o.0), regions).map(|n| n > 0);
         }
-        // Each trait reference and alias of the body's types and the heads' columns, counted
-        // by the one region counter (D148, D155) for the one call rule (blaze-flow-lower
-        // one_call.rs): unknown is `None`, which that rule refuses by `Count`, never 0.
-        // An alias's trait is asked too (one_call.rs `impl_at` reads `trait_lifetimes` beside
-        // `alias_lifetimes`), and so is every row the type check selected: a trait need not
-        // stand as a trait reference in any table (`<I as IntoIterator>::IntoIter` and
-        // `<I as Iterator>::Item` of a `for` loop name `IntoIterator` and `Iterator` only as
-        // an alias's trait), and an uncounted trait made every such call `HeadUnread`.
-        // A projection bound (`ExProj`: `F: Future<Output = T>`, `I: IntoIterator<Item = X>`,
-        // in a clause column or a `dyn`) is counted as its alias (blaze-typeck regions.rs
-        // `region_arity`: `alias_lifetimes(trait_, name)`), so it is filed as one; and every
-        // projection and trait clause of the owner's and each gathered head's where-clauses
-        // (`Preds::clauses`: the contract the one rule lays as `ExTrait`/`ExProj` nodes,
-        // blaze-flow-lower one_call.rs `clause_of`), whether or not such a node was interned
-        // yet. The census (wave-1119): 54,907 `Count` refusals named an alias's lifetimes "not
-        // filed". The count itself is the one read below (rule 21).
+}
+
+// Each trait reference and alias of the body's types and the heads' columns, counted
+// by the one region counter (D148, D155) for the one call rule (blaze-flow-lower
+// one_call.rs): unknown is `None`, which that rule refuses by `Count`, never 0.
+// An alias's trait is asked too (one_call.rs `impl_at` reads `trait_lifetimes` beside
+// `alias_lifetimes`), and so is every row the type check selected: a trait need not
+// stand as a trait reference in any table (`<I as IntoIterator>::IntoIter` and
+// `<I as Iterator>::Item` of a `for` loop name `IntoIterator` and `Iterator` only as
+// an alias's trait), and an uncounted trait made every such call `HeadUnread`.
+// A projection bound (`ExProj`: `F: Future<Output = T>`, `I: IntoIterator<Item = X>`,
+// in a clause column or a `dyn`) is counted as its alias (blaze-typeck regions.rs
+// `region_arity`: `alias_lifetimes(trait_, name)`), so it is filed as one; and every
+// projection and trait clause of the owner's and each gathered head's where-clauses
+// (`Preds::clauses`: the contract the one rule lays as `ExTrait`/`ExProj` nodes,
+// blaze-flow-lower one_call.rs `clause_of`), whether or not such a node was interned
+// yet. The census (wave-1119): 54,907 `Count` refusals named an alias's lifetimes "not
+// filed". The count itself is the one read below (rule 21).
+fn gather_trait_and_alias_counts<'n, 'a, S: NamesSource<'n>>(
+    r: &Records<'_, 'n, S>,
+    ctx: GatherCtx<'_, '_>,
+    work: &GatherWork<'a>,
+    roots: &[u128],
+    regions: &dyn RegionFacts,
+    g: &mut BorrowFacts<'a>,
+) using alloc: Alloc<'a> {
+    let GatherCtx { owner, c, plant, .. } = ctx;
         for n in c.types.view().nodes() {
             match n {
                 tc::PNode::ExTrait(t, _) => g.trait_counts.push((t.0, None)),
@@ -3191,10 +3445,61 @@ fn gather_facts_in<'n, 'a, S: NamesSource<'n>>(
                 _ => {}
             }
         }
-        // Walk only the `PTy`s in `r.store.tys` reachable from this body's gathered heads
-        // (`items`, `owner`'s container impl, `selected`, `opaques`, `traits`, `assoc_items`,
-        // and `roots` ADTs), never scanning unrelated heads in `r.store.tys`.
+        walk_store_trait_and_alias_counts(r, owner, work, roots, regions, g);
+        for p in c.selected.iter() {
+            g.trait_counts.push((p.trait_.0, None));
+            if let Some(name) = p.name {
+                g.alias_counts.push((p.trait_.0, name, None));
+            }
+        }
+        // The control: nothing filed, so every count is unknown (rule 23).
+        if plant == FactsPlant::NoTraitCounts {
+            g.trait_counts.clear();
+            g.alias_counts.clear();
+        }
+        g.trait_counts.sort_unstable_by_key(|&(k, _)| k);
+        dedup_sorted_by_key(&mut g.trait_counts, |&(k, _)| k);
+        g.alias_counts.sort_unstable_by_key(|&(k, n, _)| (k, n));
+        dedup_sorted_by_key(&mut g.alias_counts, |&(k, n, _)| (k, n));
         {
+            let arity = super::types::HeadsArity { heads: &r.store.maps, opaques: &[], names: r.names };
+            let count = |got: tc::regions::Count| match got {
+                tc::regions::Count::Known(n) => Some(n),
+                tc::regions::Count::NotKnown => None,
+            };
+            for t in g.trait_counts.iter_mut() {
+                t.1 = count(tc::regions::Arity::trait_lifetimes(&arity, tc::ItemKey(t.0)));
+                if r.keys
+                    .library_in(r.names, tc::ItemKey(t.0))
+                    .and_then(|lib| r.store.maps.traits.get(&lib))
+                    .is_some_and(|td| td.flags.has(tc::TraitFlags::AUTO))
+                {
+                    g.auto_traits.push(t.0);
+                }
+            }
+            g.auto_traits.sort_unstable();
+            dedup_sorted(&mut g.auto_traits);
+            for a in g.alias_counts.iter_mut() {
+                a.2 = count(tc::regions::Arity::alias_lifetimes(&arity, tc::ItemKey(a.0), a.1));
+            }
+        }
+}
+
+// Walk only the `PTy`s in `r.store.tys` reachable from this body's gathered heads
+// (`items`, `owner`'s container impl, `selected`, `opaques`, `traits`, `assoc_items`,
+// and `roots` ADTs), never scanning unrelated heads in `r.store.tys`.
+fn walk_store_trait_and_alias_counts<'n, 'a, S: NamesSource<'n>>(
+    r: &Records<'_, 'n, S>,
+    owner: tc::ItemKey,
+    work: &GatherWork<'a>,
+    roots: &[u128],
+    regions: &dyn RegionFacts,
+    g: &mut BorrowFacts<'a>,
+) using alloc: Alloc<'a> {
+    let items: &[u128] = &work.items;
+    let opaques: &[u128] = &work.opaques;
+    let traits: &[u128] = &work.traits;
+    let selected: &[(u128, Option<tc::Name>)] = &work.selected;
             struct TyWalk<'a, 't> {
                 stys: tc::PTys<'t>,
                 seen: Covariant<'a, Set<u32>>,
@@ -3403,48 +3708,15 @@ fn gather_facts_in<'n, 'a, S: NamesSource<'n>>(
                     }
                 }
             }
-        }
-        for p in c.selected.iter() {
-            g.trait_counts.push((p.trait_.0, None));
-            if let Some(name) = p.name {
-                g.alias_counts.push((p.trait_.0, name, None));
-            }
-        }
-        // The control: nothing filed, so every count is unknown (rule 23).
-        if plant == FactsPlant::NoTraitCounts {
-            g.trait_counts.clear();
-            g.alias_counts.clear();
-        }
-        g.trait_counts.sort_unstable_by_key(|&(k, _)| k);
-        dedup_sorted_by_key(&mut g.trait_counts, |&(k, _)| k);
-        g.alias_counts.sort_unstable_by_key(|&(k, n, _)| (k, n));
-        dedup_sorted_by_key(&mut g.alias_counts, |&(k, n, _)| (k, n));
-        {
-            let arity = super::types::HeadsArity { heads: &r.store.maps, opaques: &[], names: r.names };
-            let count = |got: tc::regions::Count| match got {
-                tc::regions::Count::Known(n) => Some(n),
-                tc::regions::Count::NotKnown => None,
-            };
-            for t in g.trait_counts.iter_mut() {
-                t.1 = count(tc::regions::Arity::trait_lifetimes(&arity, tc::ItemKey(t.0)));
-                if r.keys
-                    .library_in(r.names, tc::ItemKey(t.0))
-                    .and_then(|lib| r.store.maps.traits.get(&lib))
-                    .is_some_and(|td| td.flags.has(tc::TraitFlags::AUTO))
-                {
-                    g.auto_traits.push(t.0);
-                }
-            }
-            g.auto_traits.sort_unstable();
-            dedup_sorted(&mut g.auto_traits);
-            for a in g.alias_counts.iter_mut() {
-                a.2 = count(tc::regions::Arity::alias_lifetimes(&arity, tc::ItemKey(a.0), a.1));
-            }
-        }
-        // Synthetic RPITIT associated types (`async fn` / `-> impl Trait` in traits) are not
-        // written as `type ...;` members in the trait text, so `NamesSource::assoc_lifetimes`
-        // answers `None`; their lifetime count is the corresponding RPITIT opaque's captures.
-        drop(regions);
+}
+
+// Synthetic RPITIT associated types (`async fn` / `-> impl Trait` in traits) are not
+// written as `type ...;` members in the trait text, so `NamesSource::assoc_lifetimes`
+// answers `None`; their lifetime count is the corresponding RPITIT opaque's captures.
+fn resolve_rpitit_alias_counts<'n, S: NamesSource<'n>>(
+    r: &mut Records<'_, 'n, S>,
+    g: &mut BorrowFacts<'_>,
+) {
         for a in g.alias_counts.iter_mut() {
             if a.2.is_some() {
                 continue;
@@ -3455,9 +3727,6 @@ fn gather_facts_in<'n, 'a, S: NamesSource<'n>>(
                 a.2 = r.store.regions.made(opaque).and_then(|f| f.regions().opaque_captures).or_else(|| r.store.maps.opaque_lifetimes.get(&opaque).copied());
             }
         }
-    }
-    g.items = items;
-    g
 }
 
 struct TwinArity<'a> {
