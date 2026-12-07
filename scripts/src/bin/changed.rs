@@ -16,6 +16,7 @@ in an hour.
 
     blaze run -q -p scripts --bin changed -- '{"base": "origin/main"}'
     blaze run -q -p scripts --bin changed -- '{"base": "HEAD~3", "print": "args", "dependents": false}'
+    blaze run -q -p scripts --bin changed -- '{"files_stdin": true, "print": "github-output", "threshold_pct": 50}'
     blaze run -q -p scripts --bin changed -- selftest
 
 The rule it serves: code is checked as it is written, a commit at a time, on the packages it
@@ -27,6 +28,7 @@ The input is one JSON object:
 
     base         the ref the change is measured from: every file that differs between its merge
                  base with HEAD and the working tree (committed or not, untracked too) is the change
+                 (empty; provide base, files_stdin, or force_full)
     direct       measure from `base` itself, not from its merge base with HEAD: for a shallow
                  checkout, which has no merge base to find (false)
     root         the checkout (".")
@@ -34,7 +36,13 @@ The input is one JSON object:
                  normal, build or dev dependencies (true)
     print        `json` (the default): one object, `{"changed", "dependents", "order", "all",
                  "why_all", "args", "elsewhere"}`; `packages`: `order`, a name a line; `args`:
-                 `-p <name>` for each of `order` on one line, or `--workspace` when `all`
+                 `-p <name>` for each of `order` on one line, or `--workspace` when `all`;
+                 `github-output`: CI selection as seven key=value lines, in order: mode, reason,
+                 args, packages, direct, affected_count, total_count
+    files_stdin  read sorted, unique changed paths from stdin instead of git (false);
+                 accepts NUL-delimited paths or trimmed newline-delimited paths
+    threshold_pct  CI promotes to full above this percentage, an integer in 0..=100 (25)
+    force_full   CI full-selection reason; when nonempty, read neither git nor stdin (empty)
 
 `changed` is the packages a changed file is in (the member directory that holds it), `dependents`
 those that depend on one, and `order` both with every package after the packages it depends on
@@ -44,12 +52,25 @@ root manifest, the lock file, the lints' and the formatter's configuration, the 
 makes it all of them: `all` is true and `why_all` names the file. `elsewhere` counts the changed
 files in no package (docs, harness scripts, workflows).
 
+The root manifest's package is a member at `.` unless excluded; a deeper member owns its files.
+Only CI filters root-owned documentation and repository metadata (keeping documentation whose
+basename occurs in a Rust file under root src/). CI triggers on Cargo.toml, Cargo.lock,
+.rustfmt.toml, rust-toolchain, rust-toolchain.toml, .github/blaze-cli-version,
+.github/workflows/blaze.yaml, scripts/src/bin/changed.rs, and paths under pins/, .cargo/,
+library/, vendor/, or .github/actions/blaze/. An override or trigger selects full; otherwise
+all members or more than threshold_pct selects full, a positive count at or below it selects
+scoped, and zero selects none. CI packages are in dependency order and direct lists the owners;
+counts and packages describe the measured change even for full mode. Only scoped emits -p
+arguments; full and none emit empty args. An override measures an empty file list. CR and LF
+in the reason become spaces so the output always has exactly seven lines.
+
 A `print` of `args` that would name no package prints nothing and exits 0: there is nothing to
 check. A base that is no ref, or a checkout that is no workspace, stops naming it.
 "#;
 
 use std::{
     collections::{BTreeMap, BTreeSet},
+    io::Read,
     path::{Path, PathBuf},
 };
 
@@ -60,7 +81,7 @@ use blaze_script::{
     os_error,
     pyfmt::{repr_str, repr_strs},
     pyjson::dumps_indent,
-    pypath::{glob, join, normpath, relpath},
+    pypath::{fnmatch, glob, join, normpath, relpath},
     run,
     toml::{Table, Value as Toml},
 };
@@ -76,19 +97,31 @@ struct Args {
     root: String,
     dependents: bool,
     print: String,
+    files_stdin: bool,
+    threshold_pct: i64,
+    force_full: String,
 }
 
 impl Input for Args {
-    const FIELDS: &'static [&'static str] = &["base", "direct", "root", "dependents", "print"];
+    const FIELDS: &'static [&'static str] = &[
+        "base", "direct", "root", "dependents", "print", "files_stdin", "threshold_pct", "force_full",
+    ];
 
     fn parse(f: &Fields<'_>) -> Result<Args, InputError> {
-        Ok(Args {
-            base: f.str("base", None)?,
+        let args = Args {
+            base: f.str("base", Some(""))?,
             direct: f.bool("direct", Some(false))?,
             root: f.str("root", Some("."))?,
             dependents: f.bool("dependents", Some(true))?,
-            print: f.one_of("print", &["json", "packages", "args"], Some("json"))?,
-        })
+            print: f.one_of("print", &["json", "packages", "args", "github-output"], Some("json"))?,
+            files_stdin: f.bool("files_stdin", Some(false))?,
+            threshold_pct: f.int("threshold_pct", Some(25))?,
+            force_full: f.str("force_full", Some(""))?,
+        };
+        if !(0..=100).contains(&args.threshold_pct) {
+            return Err(InputError(format!("{} must be in 0..=100", f.at("threshold_pct"))));
+        }
+        Ok(args)
     }
 }
 
@@ -151,14 +184,20 @@ fn member<'f>(
 /// `[workspace.dependencies]` entry of that name.
 fn workspace(root: &Path) -> Result<Vec<Package>, String> {
     let top = read_toml(&root.join("Cargo.toml"))?;
+    let root_name = top.get("package").and_then(|it| it.get("name")).and_then(Toml::as_str);
     let ws = match top.get("workspace") {
-        Some(Toml::Map(ws)) if !ws.is_empty() => ws,
+        Some(Toml::Map(ws)) if !ws.is_empty() || root_name.is_some() => ws,
         _ => return Err(format!("{} has no [workspace]", root.join("Cargo.toml").display())),
     };
     let root_s = root.to_string_lossy().into_owned();
     let excluded: BTreeSet<String> = strs(ws.get("exclude")).into_iter().map(normpath).collect();
     // A dict of Python's: the first insertion of a directory fixes its place.
     let mut found: Vec<(String, (String, Table))> = Vec::new();
+    if !excluded.contains(".")
+        && let Some(name) = root_name
+    {
+        found.push((".".to_owned(), (name.to_owned(), top.clone())));
+    }
     for pattern in strs(ws.get("members")) {
         let mut paths = glob(&join(&root_s, pattern));
         paths.sort();
@@ -201,13 +240,19 @@ fn workspace(root: &Path) -> Result<Vec<Package>, String> {
 
 /// The package whose directory holds `file` (the deepest, where one is inside another).
 fn owner<'p>(packages: &'p [Package], file: &str) -> Option<&'p str> {
+    owning_package(packages, file).map(|it| it.name.as_str())
+}
+
+fn owning_package<'p>(packages: &'p [Package], file: &str) -> Option<&'p Package> {
     let mut best: Option<&Package> = None;
     for it in packages {
-        if file.starts_with(&format!("{}/", it.dir)) && best.is_none_or(|b| it.dir.len() > b.dir.len()) {
+        if (it.dir == "." || file == it.dir || file.strip_prefix(it.dir.as_str()).is_some_and(|tail| tail.starts_with('/')))
+            && best.is_none_or(|b| b.dir == "." || (it.dir != "." && it.dir.len() > b.dir.len()))
+        {
             best = Some(it);
         }
     }
-    best.map(|it| it.name.as_str())
+    best
 }
 
 fn everything(file: &str) -> bool {
@@ -280,8 +325,12 @@ impl Found {
 
 /// What the change of `files` (paths from the root, `/` between parts) asks to be checked.
 fn affected(packages: &[Package], files: &[&str], dependents: bool) -> Result<Found, String> {
-    let names: BTreeSet<String> = packages.iter().map(|it| it.name.clone()).collect();
     let whole = files.iter().find(|file| everything(file)).copied().unwrap_or("");
+    affected_with_whole(packages, files, dependents, whole)
+}
+
+fn affected_with_whole(packages: &[Package], files: &[&str], dependents: bool, whole: &str) -> Result<Found, String> {
+    let names: BTreeSet<String> = packages.iter().map(|it| it.name.clone()).collect();
     let owners: Vec<Option<&str>> = files.iter().map(|file| owner(packages, file)).collect();
     let changed: BTreeSet<String> =
         if whole.is_empty() { owners.iter().flatten().map(|it| (*it).to_owned()).collect() } else { names };
@@ -331,22 +380,149 @@ fn changed_files(root: &Path, base: &str, direct: bool) -> Result<Vec<String>, S
     } else {
         git(root, &["merge-base", base, "HEAD"])?
     };
-    let differing = git(root, &["diff", "--name-only", "-z", fork.trim()])?;
+    let differing = git(root, &["diff", "--no-renames", "--name-only", "-z", fork.trim()])?;
     let untracked = git(root, &["ls-files", "--others", "--exclude-standard", "-z"])?;
     let all: BTreeSet<&str> = differing.split('\0').chain(untracked.split('\0')).filter(|it| !it.is_empty()).collect();
     Ok(all.into_iter().map(str::to_owned).collect())
 }
 
+fn normalized_files(files: impl IntoIterator<Item = String>) -> Vec<String> {
+    files
+        .into_iter()
+        .map(|file| file.trim_start_matches("./").to_owned())
+        .filter(|file| !file.is_empty())
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect()
+}
+
+fn input_files(root: &Path, args: &Args) -> Result<Vec<String>, String> {
+    let files = if !args.force_full.is_empty() {
+        Vec::new()
+    } else if args.files_stdin {
+        let mut text = String::new();
+        std::io::stdin().read_to_string(&mut text).map_err(|e| format!("reading changed files from stdin: {e}"))?;
+        if text.contains('\0') {
+            text.split_terminator('\0').map(str::to_owned).collect()
+        } else {
+            text.lines().map(|line| line.trim().to_owned()).collect()
+        }
+    } else {
+        changed_files(root, &args.base, args.direct)?
+    };
+    Ok(normalized_files(files))
+}
+
+/// A CI trigger changes selection, not the measured owners or reverse-dependency closure.
+fn ci_trigger(file: &str) -> Option<String> {
+    const EXACT: [&str; 8] = [
+        "Cargo.toml", "Cargo.lock", ".rustfmt.toml", "rust-toolchain", "rust-toolchain.toml",
+        ".github/blaze-cli-version", ".github/workflows/blaze.yaml", "scripts/src/bin/changed.rs",
+    ];
+    const PREFIXES: [&str; 5] = ["pins/", ".cargo/", "library/", "vendor/", ".github/actions/blaze/"];
+    if EXACT.contains(&file) {
+        Some(format!("core/manifest file changed: {file}"))
+    } else if PREFIXES.iter().any(|prefix| file.starts_with(prefix)) {
+        Some(format!("core/manifest path changed: {file}"))
+    } else {
+        None
+    }
+}
+
+/// Only Rust files under the root src/ can retain documentation by basename.
+fn rust_mentions(dir: &Path, basename: &str) -> bool {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return false;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Ok(kind) = entry.file_type() else {
+            continue;
+        };
+        if kind.is_dir() {
+            if rust_mentions(&path, basename) {
+                return true;
+            }
+        } else if kind.is_file()
+            && path.extension().is_some_and(|ext| ext == "rs")
+            && std::fs::read_to_string(&path).is_ok_and(|text| text.contains(basename))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_root_non_code_file(rel: &str, root: &Path) -> bool {
+    const PATTERNS: &[&str] = &[
+        "docs/*", "doc/*", ".github/ISSUE_TEMPLATE/*", ".github/PULL_REQUEST_TEMPLATE*",
+        ".github/FUNDING.yml", ".github/CODEOWNERS", ".github/dependabot.yml", ".github/SECURITY.md",
+        ".github/CONTRIBUTING.md", ".vscode/*", ".idea/*", "LICENSE", "LICENSE-*", "LICENSE.*",
+        "COPYING", "COPYING.*", "NOTICE", "AUTHORS", "CHANGELOG", "CHANGELOG.*", "CONTRIBUTING",
+        "CONTRIBUTING.*", "CODE_OF_CONDUCT", "CODE_OF_CONDUCT.*", "SECURITY", "SECURITY.*",
+        ".gitignore", ".gitattributes", ".editorconfig", ".prettierrc*", ".markdownlint*",
+        ".yamllint*", "cliff.toml", "typos.toml",
+    ];
+    if PATTERNS.iter().any(|pattern| fnmatch(rel, pattern)) {
+        return true;
+    }
+    [".md", ".markdown", ".rst", ".adoc"].into_iter().any(|ext| rel.ends_with(ext))
+        && !rust_mentions(&root.join("src"), rel.rsplit('/').next().unwrap_or(rel))
+}
+
+/// The shell selector's seven CI output rows, with ordinary affected counts even when full.
+fn ci_output(root: &Path, packages: &[Package], files: &[&str], args: &Args) -> Result<String, String> {
+    let files = if args.force_full.is_empty() { files } else { &[] };
+    let trigger = files.iter().find_map(|file| ci_trigger(file));
+    let mut code = Vec::new();
+    for file in files {
+        if owning_package(packages, file).is_some_and(|package| package.dir == ".") && is_root_non_code_file(file, root) {
+            continue;
+        }
+        code.push(*file);
+    }
+    let found = affected_with_whole(packages, &code, args.dependents, "")?;
+    let count = found.order.len();
+    let total = packages.len();
+    let (mode, reason) = if !args.force_full.is_empty() {
+        ("full", args.force_full.clone())
+    } else if let Some(reason) = trigger {
+        ("full", reason)
+    } else if count == 0 {
+        ("none", format!("0/{total} workspace crates affected"))
+    } else if total <= 1 || count >= total {
+        ("full", format!("{count}/{total} workspace crates affected (all members)"))
+    } else if (count as u128) * 100 > (total as u128) * (args.threshold_pct as u128) {
+        ("full", format!("{count}/{total} workspace crates affected (>{}% threshold)", args.threshold_pct))
+    } else {
+        ("scoped", format!("{count}/{total} workspace crates affected (<={}% threshold)", args.threshold_pct))
+    };
+    let selected_args = if mode == "scoped" {
+        found.args().join(" ")
+    } else {
+        String::new()
+    };
+    Ok(format!(
+        "mode={mode}\nreason={}\nargs={selected_args}\npackages={}\ndirect={}\naffected_count={count}\ntotal_count={total}\n",
+        reason.replace(['\r', '\n'], " "), found.order.join(" "), found.changed.join(" ")
+    ))
+}
+
 fn main_with(args: &Args) {
+    if args.base.is_empty() && !args.files_stdin && args.force_full.is_empty() {
+        fail(SCRIPT, "provide `base`, `files_stdin: true`, or `force_full`");
+    }
     // `Path(root).resolve()`: a root that is not there is found out when it is read.
     let root: PathBuf = std::fs::canonicalize(&args.root)
         .unwrap_or_else(|_| std::env::current_dir().unwrap_or_default().join(&args.root));
-    let found = workspace(&root).and_then(|packages| {
-        let files = changed_files(&root, &args.base, args.direct)?;
-        let files: Vec<&str> = files.iter().map(String::as_str).collect();
-        affected(&packages, &files, args.dependents)
-    });
-    let found = found.unwrap_or_else(|e| fail(SCRIPT, &e));
+    let packages = workspace(&root).unwrap_or_else(|e| fail(SCRIPT, &e));
+    let files = input_files(&root, args).unwrap_or_else(|e| fail(SCRIPT, &e));
+    let files: Vec<&str> = files.iter().map(String::as_str).collect();
+    if args.print == "github-output" {
+        print!("{}", ci_output(&root, &packages, &files, args).unwrap_or_else(|e| fail(SCRIPT, &e)));
+        return;
+    }
+    let found = affected(&packages, &files, args.dependents).unwrap_or_else(|e| fail(SCRIPT, &e));
     match args.print.as_str() {
         "packages" => {
             for name in &found.order {
@@ -384,6 +560,97 @@ fn expect(holds: bool, what: &str) {
 
 fn affected_or_fail(packages: &[Package], files: &[&str], dependents: bool) -> Found {
     affected(packages, files, dependents).unwrap_or_else(|e| fail(SCRIPT, &e))
+}
+
+fn selftest_ci(packages: &[Package]) -> Result<(), String> {
+    let mut args: Args = input::read(r#"{"files_stdin": true, "print": "github-output", "threshold_pct": 50}"#)
+        .and_then(|it| input::of(&it, ""))
+        .map_err(|e| e.0)?;
+    let root = Path::new(".");
+    let scoped = ci_output(root, packages, &["crates/lone/src/lib.rs"], &args)?;
+    expect(
+        scoped == "mode=scoped\nreason=1/7 workspace crates affected (<=50% threshold)\nargs=-p lone\npackages=lone\ndirect=lone\naffected_count=1\ntotal_count=7\n",
+        "scoped CI output has the exact seven rows",
+    );
+    let files = ["crates/ids/src/keyed.rs", "crates/link/src/lib.rs", "crates/codegen/src/delta.rs"];
+    let promoted = ci_output(root, packages, &files, &args)?;
+    expect(
+        promoted.starts_with("mode=full\nreason=6/7 workspace crates affected (>50% threshold)\nargs=\n"),
+        "six affected crates exceed the 50% threshold",
+    );
+    args.threshold_pct = 100;
+    let ordered = ci_output(root, packages, &files, &args)?;
+    expect(
+        ordered.contains(
+            "\nargs=-p hash -p ids -p lint-cli -p codegen -p link -p cargo-front\npackages=hash ids lint-cli codegen link cargo-front\n",
+        ),
+        "CI arguments and packages follow dependency order",
+    );
+    let all = ci_output(root, packages, &["crates/ids/src/keyed.rs", "crates/lone/src/lib.rs"], &args)?;
+    expect(all.starts_with("mode=full\nreason=7/7 workspace crates affected (all members)\nargs=\n"), "all members");
+    let none = ci_output(root, packages, &["docs/usage.md"], &args)?;
+    expect(
+        none == "mode=none\nreason=0/7 workspace crates affected\nargs=\npackages=\ndirect=\naffected_count=0\ntotal_count=7\n",
+        "CI reports no affected crate",
+    );
+    for (file, kind) in [
+        ("library/core/src/lib.rs", "path"),
+        (".github/actions/blaze/action.yml", "path"),
+        ("scripts/src/bin/changed.rs", "file"),
+    ] {
+        let out = ci_output(root, packages, &[file, "crates/lone/src/lib.rs"], &args)?;
+        expect(
+            out == format!(
+                "mode=full\nreason=core/manifest {kind} changed: {file}\nargs=\npackages=lone\ndirect=lone\naffected_count=1\ntotal_count=7\n"
+            ),
+            "a CI trigger selects full and reports measured packages",
+        );
+    }
+    args.force_full = "forced\r\nsecond line".to_owned();
+    expect(input_files(root, &args)?.is_empty(), "force_full skips file input");
+    let forced = ci_output(root, packages, &["library/DIGEST"], &args)?;
+    expect(
+        forced == "mode=full\nreason=forced  second line\nargs=\npackages=\ndirect=\naffected_count=0\ntotal_count=7\n",
+        "force_full takes precedence and removes line breaks",
+    );
+    expect(
+        normalized_files(["./z", "", "./", "./b", "b", "a"].into_iter().map(str::to_owned)) == ["a", "b", "z"],
+        "changed paths are normalized, sorted, and deduplicated",
+    );
+    for threshold in [-1, 101] {
+        let bad = input::read(&format!(r#"{{"files_stdin":true,"threshold_pct":{threshold}}}"#))
+            .and_then(|it| input::of::<Args>(&it, ""));
+        expect(bad.is_err_and(|e| e.0.contains("threshold_pct")), "reject an out-of-range threshold");
+    }
+
+    let tmp = TempDir::new("bz-changed-root-").map_err(|e| e.to_string())?;
+    let root = tmp.path();
+    for (relative, text) in [
+        ("Cargo.toml", "[package]\nname = \"root\"\n[workspace]\nmembers = [\"m\"]\n"),
+        ("m/Cargo.toml", "[package]\nname = \"member\"\n"),
+        ("src/lib.rs", "const TEXT: &str = include_str!(\"../embedded.md\");\n"),
+    ] {
+        let path = root.join(relative);
+        path.parent()
+            .map_or(Ok(()), std::fs::create_dir_all)
+            .and_then(|()| std::fs::write(&path, text))
+            .map_err(|e| os_error(&e, &path.display().to_string()))?;
+    }
+    let packages = workspace(root)?;
+    expect(packages.len() == 2 && owner(&packages, "m/src/lib.rs") == Some("member"), "deepest member wins over root");
+    expect(owner(&packages, "src/lib.rs") == Some("root"), "root owns files outside members");
+    args.force_full.clear();
+    args.threshold_pct = 50;
+    let docs = ci_output(root, &packages, &["README.md", "docs/start.md", ".github/CODEOWNERS"], &args)?;
+    expect(docs.starts_with("mode=none\nreason=0/2 workspace crates affected\n"), "ignore root docs and metadata");
+    let embedded = ci_output(root, &packages, &["embedded.md"], &args)?;
+    expect(
+        embedded.starts_with("mode=scoped\nreason=1/2 workspace crates affected (<=50% threshold)\nargs=-p root\n"),
+        "an embedded root doc is code and the threshold is inclusive",
+    );
+    let member_docs = ci_output(root, &packages, &["m/README.md"], &args)?;
+    expect(member_docs.contains("\npackages=member\ndirect=member\n"), "root documentation filter respects member ownership");
+    Ok(())
 }
 
 fn selftest() {
@@ -513,6 +780,7 @@ fn selftest() {
     };
     let want = "{\n \"changed\": [\n  \"a\"\n ],\n \"dependents\": [],\n \"order\": [\n  \"a\"\n ],\n \"all\": false,\n \"why_all\": \"\",\n \"args\": [\n  \"-p\",\n  \"a\"\n ],\n \"elsewhere\": 2\n}";
     expect(shown(&small) == want, &format!("the printed JSON is its bytes: {:?}", shown(&small)));
+    selftest_ci(&packages).unwrap_or_else(|e| fail(SCRIPT, &e));
     println!("{SCRIPT} selftest: ok");
 }
 

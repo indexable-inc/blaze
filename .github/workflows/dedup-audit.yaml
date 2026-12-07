@@ -246,7 +246,10 @@ jobs:
             .github/blaze-version \
             .github/workflows/fmt.yaml \
             .github/actionlint.yaml \
+            .github/scripts/affected-crates.sh \
+            .github/scripts/r2.py \
             .github/actions/ci \
+            .github/actions/publish-artifact \
             justfile \
             crates/blaze-boot; do
             if [ -e "$forbidden" ]; then
