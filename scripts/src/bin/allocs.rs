@@ -288,7 +288,8 @@ fn scan_sites(p: &Patterns, text: &str, emit: &mut dyn FnMut(usize, Kind)) {
         while signatures.next_if(|it| **it == at + 1).is_some() {
             signed += 1;
         }
-        for (is, kind) in [(keeps(line), Kind::Comment), (p.allowed.is_match(line), Kind::Expect), (names_global, Kind::Global)] {
+        let is_allowed = line.contains("implicit_allocator") && p.allowed.is_match(line);
+        for (is, kind) in [(keeps(line), Kind::Comment), (is_allowed, Kind::Expect), (names_global, Kind::Global)] {
             if is {
                 emit(at + 1, kind);
             }

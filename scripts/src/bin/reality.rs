@@ -456,7 +456,7 @@ fn scan_tier_impls(root: &Path, tests: &Tests) -> Result<BTreeMap<String, Vec<St
     let mut found: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
     for rel in files {
         let text = read_utf8(root, &rel)?;
-        if !text.contains("Tier") {
+        if !text.contains("Tier") || !text.contains("impl") || !text.contains("for") {
             continue;
         }
         let file_tests = tests.of(&text);

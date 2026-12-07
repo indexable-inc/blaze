@@ -9,6 +9,7 @@
  *   bun scripts/site-ship.ts --smoke-only         # check the live page, change nothing
  *   bun scripts/site-ship.ts --land-only          # land on main only (after a run whose deploy passed and landing failed)
  *   bun scripts/site-ship.ts --pictures-only      # steps 1 and 2 only: bring the commit's pictures up to date, commit them
+ *   bun scripts/site-ship.ts --controls-only      # step 3's trample controls only: run or skip them as a ship would
  *
  * It ships a commit, never the working tree, so builders' unfinished edits in the tree cannot go out. Steps:
  *   1. `git archive <commit> site` into a scratch folder, mirrored into the preview checkout (SITE_PREVIEW, default
@@ -21,7 +22,10 @@
  *      commit is what ships from here on (archived and mirrored again), so the deploy is a committed tree whose
  *      pictures are of its own scene. (Re-rendering at deploy time instead, without a commit, would ship a tree that
  *      is no commit, and main would land stale pictures.) refs/site-ship/shipped keeps it reachable.
- *   3. There: install, build, `check`, `check:wgsl`, `check:hero` (which fails on a stale picture), versions-check,
+ *   3. There: install, build, `check`, `check:wgsl`, `check:hero` (which fails on a stale picture), the trample
+ *      controls when the range shipped (the last ship's rev, as step 5 finds it, to the commit) touches one of their
+ *      inputs (scripts/trample-controls.ts: the story, routes, solids, trample code; `hero-trample-check --quick
+ *      --controls`, which fails if a planted bug passes; the log says it ran or why it skipped), versions-check,
  *      preview-check (what link previews get: og:video, the range answers, install.sh for a shell, Apple's
  *      LinkPresentation; the built site in `wrangler dev`).
  *   4. Notes blaze-site's live version, `wrangler deploy`, then the smoke check (below) on the live default. A
@@ -43,6 +47,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { chromium } from "playwright-core";
 import { exclusiveProcess, heavy, treeLock } from "./heavy";
+import { controlsTouched } from "./trample-controls";
 
 const SITE = join(import.meta.dir, "..");
 const REPO = join(SITE, "..");
@@ -233,6 +238,47 @@ async function mirror(rev: string): Promise<string> {
   return tree;
 }
 
+let shippedRev: Promise<string> | undefined;
+/** The commit main last took from this branch: --base, else main's last "Shipped by site/scripts/site-ship.ts from <rev>". */
+function shippedFrom(): Promise<string> {
+  shippedRev ??= (async () => {
+    const base = arg("base");
+    if (base) return base;
+    await run(["git", "fetch", "-q", "origin", "main"], LAND, 120_000);
+    const last = (
+      await run(["git", "log", "-1", "--format=%B", "--grep", "Shipped by site/scripts/site-ship.ts from", "origin/main"], LAND)
+    ).trim();
+    const from = /Shipped by site\/scripts\/site-ship\.ts from (\w+)/.exec(last)?.[1];
+    if (!from)
+      throw new Error(
+        'main has no commit "Shipped by site/scripts/site-ship.ts from <rev>": name the commit main last took from this branch with --base <rev>',
+      );
+    return from;
+  })();
+  return shippedRev;
+}
+
+/**
+ * Step 3's trample controls (scripts/trample-controls.ts): runs `hero-trample-check --quick --controls` in the
+ * preview checkout when the range shipped touches one of their inputs, else skips; says which, and why. Throws when a
+ * control passes (a planted bug the quick runs no longer reach).
+ */
+async function trampleControls(c: string): Promise<void> {
+  const from = await shippedFrom();
+  const paths = (await git(["diff", "--name-only", from, c, "--", "site"]))
+    .split("\n")
+    .filter(Boolean)
+    .map((f) => f.replace(/^site\//, ""));
+  const touched = controlsTouched(paths);
+  if (!touched.length) {
+    say(`trample controls skipped: ${from}..${c} changes ${paths.length} file(s) in site/, none of their inputs (scripts/trample-controls.ts)`);
+    return;
+  }
+  say(`trample controls: ${from}..${c} touches ${touched.slice(0, 6).join(", ")}${touched.length > 6 ? ` and ${touched.length - 6} more` : ""}; running hero-trample-check --quick --controls`);
+  const out = await run(["bun", "scripts/hero-trample-check.ts", "--quick", "--controls"], PREVIEW, 900_000);
+  say(`trample controls ran: ${out.trim().split("\n").at(-1)?.replace(/^hero-trample-check --controls: /, "")}`);
+}
+
 type Picture = { name: string; file: string; why: string[] };
 /** Git, through a private index when `index` is given. Missing revs give "" with --verify. */
 const git = (args: string[], index?: string) =>
@@ -331,6 +377,12 @@ async function freshenPictures(c: string): Promise<string> {
 try {
   let tree = await mirror(commit);
 
+  if (has("controls-only")) {
+    await run(["bun", "install", "--frozen-lockfile"], PREVIEW, 180_000);
+    await heavy(`site-ship ${commit}: trample controls`, () => trampleControls(commit));
+    process.exit(0);
+  }
+
   // 2. The pictures from the scene, fresh for this commit (they ship as their own commit on it).
   if (!has("land-only")) {
     await run(["bun", "install", "--frozen-lockfile"], PREVIEW, 180_000);
@@ -350,6 +402,7 @@ try {
         await run(["bun", "run", script], PREVIEW, 600_000);
         say(`${script} passes`);
       }
+      await trampleControls(commit);
       await run(["bun", "scripts/versions-check.ts"], PREVIEW, 60_000);
       await run(["bun", "scripts/preview-check.ts"], PREVIEW, 300_000);
       say("preview-check passes");
@@ -395,27 +448,7 @@ try {
     const branch = `site-ship-${commit}`;
     await run(["git", "fetch", "-q", "origin", "main"], LAND, 120_000);
     await run(["git", "checkout", "-q", "-B", branch, "origin/main"], LAND);
-    const last = (
-      await run(
-        [
-          "git",
-          "log",
-          "-1",
-          "--format=%B",
-          "--grep",
-          "Shipped by site/scripts/site-ship.ts from",
-          "origin/main",
-        ],
-        LAND,
-      )
-    ).trim();
-    const from =
-      arg("base") ??
-      /Shipped by site\/scripts\/site-ship\.ts from (\w+)/.exec(last)?.[1];
-    if (!from)
-      throw new Error(
-        'main has no commit "Shipped by site/scripts/site-ship.ts from <rev>": name the commit main last took from this branch with --base <rev>',
-      );
+    const from = await shippedFrom();
     const patch = join(scratch, "land.patch");
     await run(
       [

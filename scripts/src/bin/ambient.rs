@@ -220,6 +220,7 @@ impl Input for Args {
                 "command",
                 &[
                     "check",
+                    "check-all",
                     "write",
                     "findings",
                     "tests-check",
@@ -485,6 +486,8 @@ struct Scanned {
     test_producers: Vec<(usize, ProducerUse)>,
     /// Its text says `#![no_std]` (read for a test target's root).
     no_std: bool,
+    /// Its text mentions `sans_io` (avoids re-reading files without it in `sansio`).
+    has_sans_io_attr: bool,
 }
 
 /// One `mod <name>;` a file declares out of line.
@@ -571,6 +574,7 @@ fn scan_file_with(tests: &Tests, text: &str) -> Scanned {
     (out.test_producers, out.producers) =
         producers::producer_uses(text).into_iter().partition(|(line, _)| whole || test[line - 1]);
     out.no_std = declares_no_std(text);
+    out.has_sans_io_attr = text.contains("sans_io");
     out
 }
 
@@ -1002,7 +1006,12 @@ struct Walked {
 /// Each crate's sites outside test code, in file and line order, its root's `is_std` first; a
 /// crate with none is absent.
 fn count(root: &Path) -> Result<BTreeMap<String, Vec<Site>>, TreeError> {
-    let Walked { scanned, skipped, packages, .. } = walk(root)?;
+    let walked = walk(root)?;
+    count_from(root, &walked)
+}
+
+fn count_from(root: &Path, walked: &Walked) -> Result<BTreeMap<String, Vec<Site>>, TreeError> {
+    let Walked { scanned, skipped, packages, .. } = walked;
     let mut out: BTreeMap<String, Vec<Site>> = BTreeMap::new();
     // A package under a `tests` or `benches` directory is a test's fixture, not a crate.
     for parts in packages.iter().filter(|it| !test_path(it)) {
@@ -1019,7 +1028,7 @@ fn count(root: &Path) -> Result<BTreeMap<String, Vec<Site>>, TreeError> {
         if found.sites.is_empty() || skipped.contains(&path) {
             continue;
         }
-        let krate = crate_of(root, &parts, &mut manifests);
+        let krate = crate_of(root, parts, &mut manifests);
         out.entry(krate)
             .or_default()
             .extend(found.sites.iter().map(|(line, kind)| Site { path: path.clone(), line: *line, what: *kind }));
@@ -1029,21 +1038,54 @@ fn count(root: &Path) -> Result<BTreeMap<String, Vec<Site>>, TreeError> {
 
 /// The tree's files scanned, and which are test code (see [`Walked`]).
 fn walk(root: &Path) -> Result<Walked, TreeError> {
-    let tests = Tests::new(SCRIPT);
     let (files, packages) = tree_files(root)?;
+    let n = files.len();
+    let workers = std::thread::available_parallelism().map_or(4, |p| p.get()).clamp(1, 4).min(n.max(1));
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let mut raw_scanned: Vec<Option<Result<Scanned, TreeError>>> = (0..n).map(|_| None).collect();
+    let slots = std::sync::Mutex::new(&mut raw_scanned);
+    std::thread::scope(|scope| {
+        for _ in 0..workers {
+            let files_ref = &files;
+            let next_ref = &next;
+            let slots_ref = &slots;
+            scope.spawn(move || {
+                let tests = Tests::new(SCRIPT);
+                let mut local: Vec<(usize, Result<Scanned, TreeError>)> = Vec::new();
+                loop {
+                    let idx = next_ref.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    if idx >= n {
+                        break;
+                    }
+                    let parts = &files_ref[idx];
+                    let path = parts.join("/");
+                    let full = parts.iter().fold(root.to_path_buf(), |p, part| p.join(part));
+                    let res = std::fs::read(&full)
+                        .map_err(|e| TreeError::Unreadable { path, why: e.to_string() })
+                        .map(|bytes| {
+                            let text = universal_newlines(String::from_utf8_lossy(&bytes).into_owned());
+                            scan_file_with(&tests, &text)
+                        });
+                    local.push((idx, res));
+                }
+                if let Ok(mut guard) = slots_ref.lock() {
+                    for (idx, res) in local {
+                        guard[idx] = Some(res);
+                    }
+                }
+            });
+        }
+    });
+
     let known: BTreeSet<String> = files.iter().map(|it| it.join("/")).collect();
-    let mut scanned: Vec<(Vec<String>, Scanned)> = Vec::new();
+    let mut scanned: Vec<(Vec<String>, Scanned)> = Vec::with_capacity(n);
     // The files not counted: test code, and the modules it declares.
     let mut skipped: BTreeSet<String> = BTreeSet::new();
     let mut testing: BTreeSet<String> = BTreeSet::new();
     let mut children: BTreeMap<String, Vec<String>> = BTreeMap::new();
-    for parts in files {
+    for (parts, item) in files.into_iter().zip(raw_scanned.into_iter()) {
+        let found = item.expect("every file index scanned")?;
         let path = parts.join("/");
-        let full = parts.iter().fold(root.to_path_buf(), |path, part| path.join(part));
-        // What is not UTF-8 becomes U+FFFD, as untyped.rs reads it.
-        let bytes = std::fs::read(&full).map_err(|e| TreeError::Unreadable { path: path.clone(), why: e.to_string() })?;
-        let text = universal_newlines(String::from_utf8_lossy(&bytes).into_owned());
-        let found = scan_file_with(&tests, &text);
         if test_path(&parts) || found.test {
             skipped.insert(path.clone());
         }
@@ -1051,11 +1093,11 @@ fn walk(root: &Path) -> Result<Walked, TreeError> {
             testing.insert(path.clone());
         }
         for decl in &found.mods {
-            let files = match &decl.path {
+            let mod_files = match &decl.path {
                 Some(named) => vec![path_file(&parts, named)],
                 None => module_files(&parts, &decl.name).into(),
             };
-            for file in files {
+            for file in mod_files {
                 if !known.contains(&file) {
                     continue;
                 }
@@ -1330,6 +1372,33 @@ fn main_with(it: &Args) {
     if !root.join("crates").is_dir() {
         fail(SCRIPT, &format!("{} has no crates/ directory", root.display()));
     }
+    if it.command == "check-all" {
+        let walked = walk(&root).unwrap_or_else(|e| fail(SCRIPT, &e.to_string()));
+        let base = it.base.as_deref();
+        let mut failed: Vec<&'static str> = Vec::new();
+        if !check_std_alloc(&root, base, &walked) {
+            failed.push("std and alloc");
+        }
+        if !sansio::check_with_walked(&root, base, &walked) {
+            failed.push("sans-io and bare");
+        }
+        if !in_tests::check_with_walked(&root, base, &walked) {
+            failed.push("std and alloc in tests");
+        }
+        if !heap::check_with_walked(&root, base, &walked) {
+            failed.push("heap from nowhere");
+        }
+        if !reach::check_with_walked(&root, base, &walked) {
+            failed.push("ambient reach");
+        }
+        if !producers::check_with_walked(&root, base, &walked) {
+            failed.push("producer strings");
+        }
+        if !failed.is_empty() {
+            fail(SCRIPT, &format!("{} check(s) failed: {}", failed.len(), failed.join(", ")));
+        }
+        return;
+    }
     if it.command.starts_with("tests-") {
         in_tests::main_with(&it.command, it.base.as_deref(), &root);
         return;
@@ -1348,6 +1417,13 @@ fn main_with(it: &Args) {
     }
     if it.command.starts_with("sansio-") {
         sansio::main_with(&it.command, it.base.as_deref(), &root);
+        return;
+    }
+    if it.command == "check" {
+        let walked = walk(&root).unwrap_or_else(|e| fail(SCRIPT, &e.to_string()));
+        if !check_std_alloc(&root, it.base.as_deref(), &walked) {
+            std::process::exit(1);
+        }
         return;
     }
     let counts = count(&root).unwrap_or_else(|e| fail(SCRIPT, &e.to_string()));
@@ -1378,15 +1454,19 @@ fn main_with(it: &Args) {
         }
         return;
     }
+}
+
+fn check_std_alloc(root: &Path, base: Option<&str>, walked: &Walked) -> bool {
+    let counts = count_from(root, walked).unwrap_or_else(|e| fail(SCRIPT, &e.to_string()));
     let Some(listed) = read_text(&root.join(LIST)) else {
         fail(SCRIPT, &format!("{LIST} could not be read: every crate is held to its row there (command `write` makes it)"))
     };
     let rows = parse_rows(&listed).unwrap_or_else(|e| fail(SCRIPT, &e.to_string()));
-    let (base_rows, since, moves) = match &it.base {
+    let (base_rows, since, moves) = match base {
         Some(base) => {
-            let (rows, since) = at_base(&root, base).unwrap_or_else(|e| fail(SCRIPT, &e.to_string()));
+            let (rows, since) = at_base(root, base).unwrap_or_else(|e| fail(SCRIPT, &e.to_string()));
             let moves = match rows {
-                Some(_) => ratchet::moves_since(&root, base, &since, &ratchet::by_file(&counts, |it| it.column()), |at| {
+                Some(_) => ratchet::moves_since(root, base, &since, &ratchet::by_file(&counts, |it| it.column()), |at| {
                     ratchet::by_file(&count(at).unwrap_or_else(|e| fail(SCRIPT, &format!("at the base {base}: {e}"))), |it| it.column())
                 })
                 .unwrap_or_else(|e| fail(SCRIPT, &e.to_string())),
@@ -1408,9 +1488,10 @@ fn main_with(it: &Args) {
     if !wrong.is_empty() {
         let lines: Vec<String> = wrong.iter().map(|w| format!("{SCRIPT}: {w}")).collect();
         eprintln!("{}", lines.join("\n"));
-        std::process::exit(1);
+        return false;
     }
     println!("{SCRIPT}: {}, each crate at its row in {LIST}", summary(&counts));
+    true
 }
 
 fn expect(holds: bool, what: &str) {

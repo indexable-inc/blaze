@@ -45,7 +45,7 @@ blaze-launcher	3	0	0	5
 blaze-lex	0	0	0	1
 blaze-lint	4	0	0	0
 blaze-lint-defs	2	0	0	2
-blaze-lir	9	0	7	4
+blaze-lir	9	0	10	4
 blaze-lower	0	0	0	2
 blaze-manifest	0	0	0	1
 blaze-mem	2	0	0	1

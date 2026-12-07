@@ -89,20 +89,29 @@ impl Tests {
         // The byte where line `at` starts.
         let mut start = 0;
         for (at, line) in lines.iter().enumerate() {
-            if self.inner_cfg_test.is_match(line) {
+            let trimmed = line.trim_start();
+            if trimmed.starts_with("#![cfg(") && trimmed.contains("test") && self.inner_cfg_test.is_match(line) {
                 out.whole = true;
             }
-            if let Some(found) = self.cfg_test.find(line).or_else(|| self.test_fn.as_ref().and_then(|re| re.find(line))) {
-                // The item runs from after the attribute to its `}` or `;`, on the line of that byte.
-                let last = match item_end(text, start + found.end()) {
-                    Some(end) => at + text[start..end - 1].matches('\n').count(),
-                    None => at,
-                };
-                for it in &mut out.test[at..=last] {
-                    *it = true;
+            if trimmed.starts_with("#[") && trimmed.contains("test") {
+                let found = if trimmed.starts_with("#[cfg(") { self.cfg_test.find(line) } else { None }
+                    .or_else(|| self.test_fn.as_ref().and_then(|re| re.find(line)));
+                if let Some(found) = found {
+                    // The item runs from after the attribute to its `}` or `;`, on the line of that byte.
+                    let last = match item_end(text, start + found.end()) {
+                        Some(end) => at + text[start..end - 1].matches('\n').count(),
+                        None => at,
+                    };
+                    for it in &mut out.test[at..=last] {
+                        *it = true;
+                    }
                 }
             }
-            if let Some(found) = self.module.captures(line) {
+            if (trimmed.starts_with("mod") || trimmed.starts_with("pub") || trimmed.starts_with("#["))
+                && trimmed.contains("mod")
+                && trimmed.contains(';')
+                && let Some(found) = self.module.captures(line)
+            {
                 out.mods.push((found[1].to_owned(), out.test[at]));
             }
             start += line.len() + 1;
