@@ -47,8 +47,9 @@ Rules 21 (keys-cover-every-input), 55 (own-the-language) and 75 (nothing-ambient
     both sides by reflection with no `Debug` bound. `expect_err` / `expect_ok` replace
     `unwrap_err` / `unwrap`.
   - `crates/harness/harness-learn` is ported, and its test-only `Debug` derives are gone.
-- **Ratchets.** One per-crate list per lint in tools/ratchets (`path-by-spelling.txt`,
-  `host-target-fact.txt`, `capability-shadowed.txt`, `core-assert-eq.txt`). They only fall,
+- **Ratchets & hard-zero gates.** `host-target-fact` is held at hard zero (no ratchet file); the
+  remaining per-crate lists live in `tools/ratchets/` (`path-by-spelling.txt`,
+  `capability-shadowed.txt`, `core-assert-eq.txt`). They only fall,
   and a crate with no row is held to 0.
   - The script spelling.rs (in scripts' bin) counts the findings. The first two lists cover
     the compiler crates outside tests (and blaze-cli's `engine*.rs` for host facts). The last

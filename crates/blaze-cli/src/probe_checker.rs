@@ -61,8 +61,8 @@ use bstd::clock::Clock;
 use bstd::cx::{Cx, CxSpawn};
 use bstd::fs::Fs;
 
-const PROBE_CHECKER_FRONT_DOMAIN: &str = "blaze-cli probe checker front end 1";
-const PROBE_CHECKER_TARGETS_DOMAIN: &str = "blaze-cli probe checker targets 1";
+const PROBE_FRONT_DOMAIN: &str = "blaze-cli probe checker front end 1";
+const PROBE_TARGETS_DOMAIN: &str = "blaze-cli probe checker targets 1";
 const PROBE_CRATE_KEY_DOMAIN: &str = "blaze-cli probe crate key 1";
 
 const PROBE_ROOT_PATH: &str = "/virtual/probe/src/lib.rs";
@@ -931,7 +931,7 @@ impl ProbeChecker for BlazeProbeChecker {
 }
 
 fn make_checker_id(producers: &Producers, tc_id: ToolchainId) -> CheckerId {
-    let mut front = Hasher::new(PROBE_CHECKER_FRONT_DOMAIN);
+    let mut front = Hasher::new(PROBE_FRONT_DOMAIN);
     front.id(producers.get::<blaze_ids::producer::Names>().id());
     front.id(producers.get::<blaze_ids::producer::Expander>().id());
     front.id(producers.get::<blaze_ids::producer::Lowering>().id());
@@ -940,7 +940,7 @@ fn make_checker_id(producers: &Producers, tc_id: ToolchainId) -> CheckerId {
     front.id(producers.get::<blaze_ids::producer::Whole>().id());
     let front_id = front.finish();
 
-    let mut targets = Hasher::new(PROBE_CHECKER_TARGETS_DOMAIN);
+    let mut targets = Hasher::new(PROBE_TARGETS_DOMAIN);
     targets.part(&tc_id.0);
     let targets_id = targets.finish();
 

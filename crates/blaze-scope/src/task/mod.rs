@@ -7,6 +7,7 @@ mod attr_value;
 pub use attr_value::{AttrCall, AttrValueRefusal, attr_string, read_call};
 mod exports;
 mod fill;
+mod host_target;
 mod lower;
 #[cfg(test)]
 mod tool_attr_spaced;

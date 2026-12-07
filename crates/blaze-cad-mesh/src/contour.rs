@@ -953,7 +953,7 @@ fn hash_zone_into(h: &mut Hasher, z: &FeatureZone, zf: u32, zl: u32) {
 /// The `around` of piece `p` (BLAKE3 of its 26 neighbours' piece digests, zeros where the walk
 /// kept no piece, in `z`, `y`, `x` order) together with the indices of the kept neighbours.
 fn around_and_neighbours(cells: &[[i64; 3]], digests: &[Digest], p: [i64; 3]) -> (Digest, [usize; 26], usize) {
-    let mut h = Hasher::new_derive_key("blaze-cad-mesh 2026-11-21 contour piece neighbours");
+    let mut h = Hasher::new_derive_key("blaze-cad-mesh contour piece neighbours 1");
     let mut nbs = [0usize; 26];
     let mut count = 0usize;
     for dz in -1..=1i64 {

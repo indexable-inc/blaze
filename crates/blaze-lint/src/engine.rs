@@ -6554,7 +6554,6 @@ fn is_ignorable_gap(bytes: &[u8], skip_line_comments: bool) -> bool {
     let mut i = 0usize;
     // Bounded: each turn advances `i` by 1..=8 bytes (or past a full `//` line comment).
     while i < len {
-        #[cfg(target_endian = "little")]
         while i + 8 <= len {
             let chunk: [u8; 8] = [
                 bytes[i],

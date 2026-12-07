@@ -43,6 +43,8 @@
 //!    in a deterministic environment, under one deadline ([`TREE_DEADLINE`]) with capped output
 //!    and the process group killed past either; its files are stored files of the built record.
 
+#![blaze::host_glue]
+
 use core::fmt;
 use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use core::time::Duration;

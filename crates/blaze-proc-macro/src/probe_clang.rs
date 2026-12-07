@@ -21,6 +21,8 @@
 //!   clang_sha256, sdk_digest)` and the cached canonical answer without hashing any table into
 //!   every script's base key.
 
+#![blaze::host_glue]
+
 use core::fmt;
 #[cfg(target_os = "linux")]
 use core::num::NonZeroUsize;

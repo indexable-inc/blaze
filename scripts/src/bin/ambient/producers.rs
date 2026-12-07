@@ -1,10 +1,8 @@
-//! The producer-string ratchet (decision D105, docs/plan/design/producer-id.md "The gate"):
+//! The producer-string hard-zero gate (decision D105, docs/plan/design/producer-id.md "The gate"):
 //! the heap's and the reach's sibling. A producer's identity is handed down from the entry
 //! (`blaze_ids::producer::Producers`, a `ProducerId<P>` per producer); a version string a person
-//! types and bumps ("blaze body checker 2026-11-16.8") is the class it replaces. It counts each
-//! crate's typed-in producer strings in key code, outside test code (the ONE definition of test
-//! code: `walk`, `scan_file`, as the count of `std` reads it), and holds each crate to its row of
-//! tools/ratchets/producer-strings.txt, which only falls.
+//! types and bumps ("blaze body checker 2026-11-16.8") is the class it replaces. Every crate is
+//! held at hard zero outside test code (no ratchet file exists).
 //!
 //!     blaze run -q -p scripts --bin ambient -- '{"command": "producers-check", "base": "HEAD"}'
 //!     blaze run -q -p scripts --bin ambient -- '{"command": "producers-write"}'
@@ -40,20 +38,17 @@
 //! forms log their layout changes the same way, so a rule on it would count every form. That
 //! class is closed by the type (a result key takes a `ProducerId<P>`, decision D105), not here.
 
-use super::heap::{
-    ColumnSpec, RatchetCounts, RatchetSite, TableListError, TablePolicy, check_table_problems, load_table_rows, table_base,
-    parse_table_rows, render_table, report_problems, report_problems_ok, write_table,
-};
+use super::heap::{RatchetCounts, RatchetSite, report_problems, report_problems_ok};
 use super::*;
 
-/// What ambient.rs's `DOC` says of the producer-string ratchet, appended to it in the usage error.
+/// What ambient.rs's `DOC` says of the producer-string gate, appended to it in the usage error.
 pub(super) const PRODUCERS_DOC: &str = r#"
-The producer-string ratchet (decision D105, docs/plan/design/producer-id.md): a producer's
+The producer-string gate (decision D105, docs/plan/design/producer-id.md): a producer's
 identity is a `blaze_ids::producer::ProducerId<P>` from the table the entry makes, never a
-version string a person bumps. Its own list tools/ratchets/producer-strings.txt, rows
-`<crate><TAB><count>`, each the typed-in producer strings in key code outside test code: a hash
-call's literal domain or a domain constant (one passed to `Hasher::new`, `ContentId::of`,
-`digest`, `derive_key`, `new_derive_key` or `producer` in its file, or named `*DOMAIN*`) that is
+version string a person bumps. Held at hard zero outside test code across all crates (no ratchet
+file): a hash call's literal domain or a domain constant (one passed to `Hasher::new`,
+`ContentId::of`, `digest`, `derive_key`, `new_derive_key` or `producer` in its file, or named
+`*DOMAIN*`) that is
   callee     a literal passed to `producer(..)` (a query's producer version)
   date       a date in its text ("blaze body checker 2026-11-16.8")
   numbers    two or more whole-word numbers ("blaze v2 lower body 10, parser 1")
@@ -61,23 +56,9 @@ call's literal domain or a domain constant (one passed to `Hasher::new`, `Conten
              `BUILDER` as one of its `_` words) in a file that hashes
 A domain separator (a kind of key and at most one layout number: "blaze-drive task key 1") and an
 integer FORMAT constant are never counted.
-  producers-check  each crate at or under its row; with "base", an over names the added lines
-  producers-write  rewrite the list from the tree (refused when a crate rose: it only falls; given
-                   "base", a crate files moved into whole is first held at what they held there,
-                   and a moved file that grew is refused, by the check too)
+  producers-check  verify 0 typed-in producer strings outside tests across all crates
   producers-sites  every counted string outside tests, `crate<TAB>path:line<TAB>why<TAB>text`
 "#;
-
-/// The list, from the root.
-pub(super) const PRODUCERS_LIST: &str = "tools/ratchets/producer-strings.txt";
-
-const PRODUCERS_HEADER: &str = "# The typed-in producer strings in key code (decision D105), outside test code, by crate (its\n\
-                                # directory under crates/): a hash domain with a date, two or more numbers, a name for\n\
-                                # code, or a literal passed to `producer(..)`. Only falls; a crate with no row is held to 0, except by a file moved in whole from another crate, counted as it stood at the base.\n\
-                                # The way down: the producer's id from the entry's table (`blaze_ids::producer`).\n\
-                                # Written by scripts/src/bin/ambient.rs (`{\"command\": \"producers-write\"}`), checked by\n\
-                                # `{\"command\": \"producers-check\"}`.\n\
-                                # crate\tcount\n";
 
 /// What a refusal tells the writer to do instead.
 const INSTEAD: &str = "take the producer's id from the table the entry hands down (`blaze_ids::producer::ProducerId`, \
@@ -355,54 +336,29 @@ fn count_producers_from(root: &Path, walked: &Walked) -> Result<ProducerCounts, 
     Ok(out)
 }
 
-/// The list as `producers-write` writes it: the header, then a row for each crate with a
-/// producer string outside test code, sorted.
-fn render_producers(counts: &ProducerCounts) -> String {
-    render_table(PRODUCERS_HEADER, counts, |sites| [sites.len()])
+/// Every crate is held at hard zero outside tests: any site is a refusal.
+fn producer_problems(counts: &ProducerCounts) -> Vec<String> {
+    let mut over = Vec::new();
+    for (krate, (outside, _)) in counts {
+        if outside.is_empty() {
+            continue;
+        }
+        let preview = outside
+            .iter()
+            .take(5)
+            .map(|it| format!("{}:{} {}", it.path, it.line, it.what.shown()))
+            .collect::<Vec<_>>()
+            .join(", ");
+        over.push(format!(
+            "`{krate}` has {} typed-in producer strings outside tests, held at hard zero ({preview}): {INSTEAD} (decision D105)",
+            outside.len()
+        ));
+    }
+    over
 }
 
-static PRODUCERS_POLICY: TablePolicy<1> = TablePolicy {
-    list: PRODUCERS_LIST,
-    scope: "outside tests",
-    moved_noun: "string",
-    rule: "decision D105",
-    write_cmd: "producers-write",
-    columns: [ColumnSpec { name: "count", what: "typed-in producer strings", instead: INSTEAD }],
-};
-
-fn parse_producer_rows(text: &str) -> Result<BTreeMap<String, usize>, TableListError> {
-    parse_table_rows(&PRODUCERS_POLICY, text).map(|rows| rows.into_iter().map(|(k, [n])| (k, n)).collect())
-}
-
-fn producer_problems_rows(
-    counts: &ProducerCounts,
-    rows: &BTreeMap<String, [usize; 1]>,
-    added: Option<&BTreeMap<String, BTreeSet<usize>>>,
-) -> (Vec<String>, Vec<String>) {
-    check_table_problems(
-        &PRODUCERS_POLICY,
-        counts,
-        rows,
-        added,
-        |_| 0,
-        |it| format!("{}:{} {}", it.path, it.line, it.what.shown()),
-    )
-}
-
-/// What is over its row (each a refusal, the line `producers-check` prints after `ambient: `) and
-/// what is under it (each a note).
-fn producer_problems(
-    counts: &ProducerCounts,
-    rows: &BTreeMap<String, usize>,
-    added: Option<&BTreeMap<String, BTreeSet<usize>>>,
-) -> (Vec<String>, Vec<String>) {
-    let rows: BTreeMap<String, [usize; 1]> = rows.iter().map(|(k, n)| (k.clone(), [*n])).collect();
-    producer_problems_rows(counts, &rows, added)
-}
-
-pub(super) fn main_with(command: &str, base: Option<&str>, root: &Path) {
+pub(super) fn main_with(command: &str, _base: Option<&str>, root: &Path) {
     let counts = count_producers(root).unwrap_or_else(|e| fail(SCRIPT, &e.to_string()));
-    let total: usize = counts.values().map(|(outside, _)| outside.len()).sum();
     let in_tests: usize = counts.values().map(|(_, inside)| inside.len()).sum();
     if command == "producers-sites" {
         for (krate, (outside, _)) in &counts {
@@ -412,53 +368,24 @@ pub(super) fn main_with(command: &str, base: Option<&str>, root: &Path) {
         }
         return;
     }
-    let (listed, mut rows) = load_table_rows(&PRODUCERS_POLICY, root, command == "producers-write");
-    let at_base = base.map(|base| table_base(&PRODUCERS_POLICY, root, base, &counts, |_: &ProducerUse| 0, count_producers));
-    let grown = || at_base.as_ref().map_or(Vec::new(), |at| at.moves.grown(PRODUCERS_LIST, &[], PRODUCERS_POLICY.rule));
-    if command == "producers-write" {
-        // The first write takes the tree as it stands; after it, rows only fall, but for a crate
-        // files moved into whole, given `base` (`TableBase::raise`).
-        if let Some(at) = &at_base {
-            at.raise(&mut rows);
-        }
-        let over = if listed.is_some() { [producer_problems_rows(&counts, &rows, None).0, grown()].concat() } else { Vec::new() };
-        write_table(PRODUCERS_LIST, root, &over, &render_producers(&counts));
-        println!("{SCRIPT}: wrote {PRODUCERS_LIST}: {total} producer strings outside tests ({in_tests} in tests, not held)");
-        return;
-    }
-    let (mut over, under) = producer_problems_rows(&counts, &rows, at_base.as_ref().map(|it| &it.since.added));
-    over.extend(grown());
-    report_problems(&over, &under);
-    println!("{SCRIPT}: {total} producer strings outside tests, each crate at or under its row in {PRODUCERS_LIST}");
+    let over = producer_problems(&counts);
+    report_problems(&over, &[]);
+    println!("{SCRIPT}: 0 producer strings outside tests, held at hard zero ({in_tests} in tests, not held)");
 }
 
-pub(super) fn check_with_walked(root: &Path, base: Option<&str>, walked: &Walked) -> bool {
+pub(super) fn check_with_walked(root: &Path, _base: Option<&str>, walked: &Walked) -> bool {
     let counts = count_producers_from(root, walked).unwrap_or_else(|e| fail(SCRIPT, &e.to_string()));
-    let total: usize = counts.values().map(|(outside, _)| outside.len()).sum();
-    let (_, rows) = load_table_rows(&PRODUCERS_POLICY, root, false);
-    let at_base = base.map(|base| table_base(&PRODUCERS_POLICY, root, base, &counts, |_: &ProducerUse| 0, count_producers));
-    let (mut over, under) = producer_problems_rows(&counts, &rows, at_base.as_ref().map(|it| &it.since.added));
-    if let Some(at) = &at_base {
-        over.extend(at.moves.grown(PRODUCERS_LIST, &[], PRODUCERS_POLICY.rule));
-    }
-    if !report_problems_ok(&over, &under) {
+    let over = producer_problems(&counts);
+    if !report_problems_ok(&over, &[]) {
         return false;
     }
-    println!("{SCRIPT}: {total} producer strings outside tests, each crate at or under its row in {PRODUCERS_LIST}");
+    println!("{SCRIPT}: 0 producer strings outside tests, held at hard zero");
     true
 }
 
-/// The cases of the producer-string count, for the script's selftest: each of today's forms
-/// counted, each domain separator and FORMAT number not; then the tool on a tree, a planted
-/// checker string caught with the one line `producers-check` prints for it (after `ambient: `):
-///
-///     `a` has 1 typed-in producer strings outside tests, over its row 0 in
-///     tools/ratchets/producer-strings.txt (new: crates/a/src/plant.rs:2 "blaze body checker
-///     2026-11-16.8" (a date)): take the producer's id ... (decision D105)
-///
-/// and, the plant taken out again, no line.
+/// The cases of the producer-string hard-zero gate, for the script's selftest.
 pub(super) fn selftest() {
-    let at =|line: usize, why: Why, text: &str| (line, ProducerUse { why, text: text.to_owned() });
+    let at = |line: usize, why: Why, text: &str| (line, ProducerUse { why, text: text.to_owned() });
 
     // The words of the rule.
     expect(dated("blaze body checker 2026-11-16.8") && !dated("blaze v2 1-2-3"), "a date is `dddd-dd-dd`");
@@ -500,26 +427,7 @@ pub(super) fn selftest() {
     let found = producer_uses(dwarf);
     expect(found.is_empty(), &format!("no hashing, no key code: {found:?}"));
 
-    // The list: over is refused naming the added line; under is a note; it reads back.
-    let site = |line| ProducerSite { path: "crates/a/src/lib.rs".to_owned(), line, what: at(0, Why::Dated, "x 2026-01-01").1 };
-    let counts: ProducerCounts = BTreeMap::from([("a".to_owned(), (vec![site(3), site(9)], Vec::new()))]);
-    let added = BTreeMap::from([("crates/a/src/lib.rs".to_owned(), BTreeSet::from([9]))]);
-    let (over, under) = producer_problems(&counts, &BTreeMap::from([("a".to_owned(), 1)]), Some(&added));
-    expect(
-        over.len() == 1 && over[0].contains("(new: crates/a/src/lib.rs:9 \"x 2026-01-01\" (a date))") && under.is_empty(),
-        &format!("one over its row, named: {over:?}"),
-    );
-    let (over, under) = producer_problems(&counts, &BTreeMap::from([("a".to_owned(), 3)]), None);
-    expect(over.is_empty() && under.len() == 1, &format!("under its row is a note: {over:?} {under:?}"));
-    expect(parse_producer_rows(&render_producers(&counts)) == Ok(BTreeMap::from([("a".to_owned(), 2)])), "the list reads back");
-    expect(
-        parse_producer_rows("a\n").is_err() && parse_producer_rows("a\t1\na\t1\n").is_err() && parse_producer_rows("a\tx\n").is_err(),
-        "a bad row is refused",
-    );
-
-    // The tool itself, on a tree: a crate whose list holds it passes (its domain separator and
-    // its test's dated string are not held); a planted checker string is caught with the one line
-    // below; the plant removed, it passes again.
+    // Hard-zero tree test: clean tree passes, planted producer string is caught, removed passes.
     let tmp = TempDir::new("ambient-producers-selftest-").unwrap_or_else(|e| failed(&e));
     let put = |path: &str, text: &str| {
         let full = tmp.path().join(path);
@@ -536,25 +444,23 @@ pub(super) fn selftest() {
     let tree = count_producers(tmp.path()).unwrap_or_else(|e| failed(&e));
     let rows = tree.get("a").map(|(outside, inside)| (outside.len(), inside.len()));
     expect(rows == Some((0, 1)), &format!("the tree's rows (the test's string not held): {rows:?}"));
-    let held = parse_producer_rows(&render_producers(&tree)).unwrap_or_else(|e| failed(&e));
-    let (over, _) = producer_problems(&tree, &held, None);
-    expect(over.is_empty(), &format!("the tree at its rows: {over:?}"));
+    let over = producer_problems(&tree);
+    expect(over.is_empty(), &format!("clean tree passes at hard zero: {over:?}"));
     put(
         "crates/a/src/plant.rs",
         "pub fn checker_tool(id: &[u8]) -> ContentId {\n    const CHECKER: &str = \"blaze body checker 2026-11-16.8\";\n    ContentId::of(CHECKER, id)\n}\n",
     );
     let planted = count_producers(tmp.path()).unwrap_or_else(|e| failed(&e));
-    let added = BTreeMap::from([("crates/a/src/plant.rs".to_owned(), BTreeSet::from([1, 2, 3, 4]))]);
-    let (over, _) = producer_problems(&planted, &held, Some(&added));
+    let over = producer_problems(&planted);
     let want = format!(
-        "`a` has 1 typed-in producer strings outside tests, over its row 0 in tools/ratchets/producer-strings.txt \
-         (new: crates/a/src/plant.rs:2 \"blaze body checker 2026-11-16.8\" (a date)): {INSTEAD} (decision D105)"
+        "`a` has 1 typed-in producer strings outside tests, held at hard zero \
+         (crates/a/src/plant.rs:2 \"blaze body checker 2026-11-16.8\" (a date)): {INSTEAD} (decision D105)"
     );
     expect(over == vec![want], &format!("the plant is caught with its line: {over:?}"));
     if let Err(e) = std::fs::remove_file(tmp.path().join("crates/a/src/plant.rs")) {
         failed(&format!("the plant is not removed: {e}"));
     }
     let unplanted = count_producers(tmp.path()).unwrap_or_else(|e| failed(&e));
-    let (over, _) = producer_problems(&unplanted, &held, Some(&added));
+    let over = producer_problems(&unplanted);
     expect(over.is_empty(), &format!("the plant removed, nothing is over: {over:?}"));
 }

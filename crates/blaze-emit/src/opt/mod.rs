@@ -444,7 +444,7 @@ impl Optimizer {
         &self,
         func: Verified<'_>,
         names: &dyn Names,
-        features: u64,
+        machine: Machine,
         call_clobbers: impl Fn(usize) -> CallClobbers,
         alloc: Alloc<'a>,
     ) -> Result<(Emitted<'a>, CallClobbers), TierError> {
@@ -460,15 +460,6 @@ impl Optimizer {
                 misel_call_clobs.push((inst_u32, call_clobbers(inst)));
             }
         }
-        let machine = Machine {
-            arch: Arch::Arm64,
-            os: if cfg!(target_os = "macos") {
-                blaze_tier::Os::MacOs
-            } else {
-                blaze_tier::Os::Linux
-            },
-            features,
-        };
         let opts = misel::MIseOpts {
             machine,
             call_mode: self.call_mode,

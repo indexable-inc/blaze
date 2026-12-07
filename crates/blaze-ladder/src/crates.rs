@@ -31,18 +31,9 @@ pub mod library;
 pub(crate) const AARCH64_DARWIN: &str = "aarch64-apple-darwin";
 pub(crate) const AARCH64_LINUX: &str = "aarch64-unknown-linux-gnu";
 pub(crate) const X86_64_LINUX: &str = "x86_64-unknown-linux-gnu";
-#[cfg(all(target_os = "windows", target_arch = "x86_64"))]
-pub(crate) const X86_64_WINDOWS: &str = "x86_64-pc-windows-msvc";
 
 /// The host target the ladder runs on.
-#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-pub const TRIPLE: &str = AARCH64_DARWIN;
-#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-pub const TRIPLE: &str = AARCH64_LINUX;
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-pub const TRIPLE: &str = X86_64_LINUX;
-#[cfg(all(target_os = "windows", target_arch = "x86_64"))]
-pub const TRIPLE: &str = X86_64_WINDOWS;
+pub const TRIPLE: &str = blaze_sys::host::TRIPLE;
 
 /// The profile's atoms, beside the target's: the ladder builds as `dev`.
 const PROFILE: &[(&str, Option<&str>)] = &[("debug_assertions", None)];

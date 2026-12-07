@@ -14,6 +14,8 @@
 //!   tree (by `..` or a link) stops the run with [`ProcLimit::Paths`], naming the path.
 //! - Standard output and error are dropped.
 
+#![blaze::host_glue]
+
 #[cfg(unix)]
 use std::os::unix::ffi::OsStrExt;
 use std::{

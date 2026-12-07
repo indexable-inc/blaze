@@ -2551,8 +2551,8 @@ fn ensure_build_script_unit(
         let _ = writeln!(id_text, "build-deps {hex}");
     }
     let _ = writeln!(id_text, "toolchain {}", blaze_toolchain::PINNED);
-    let _ = writeln!(id_text, "{}{}", script_unit::PRODUCER_LINE_PREFIX, producer_id.as_str());
-    let _ = writeln!(id_text, "{}", script_unit::NATIVE_SELF_BUILDER_LINE);
+    let _ = writeln!(id_text, "{}{}", script_unit::PRODUCED_ID_PREFIX, producer_id.as_str());
+    let _ = writeln!(id_text, "{}", script_unit::NATIVE_SELF_LINE);
 
     let key = sha256_hex(id_text.as_bytes());
     let bin_sha256 = sha256_hex(&built.bytes);
@@ -6947,8 +6947,8 @@ mod tests {
                 "{}\nname serde\nversion 1.0.219\nfeatures default\ntarget {host}\ntoolchain {}\n{}{producer}\n{}\n",
                 script_unit::NATIVE_BOOTSTRAP_HEADER,
                 blaze_toolchain::PINNED,
-                script_unit::PRODUCER_LINE_PREFIX,
-                script_unit::NATIVE_SELF_BUILDER_LINE,
+                script_unit::PRODUCED_ID_PREFIX,
+                script_unit::NATIVE_SELF_LINE,
             )
         };
         let id_old = make_id_text(prod_old.as_str());

@@ -231,30 +231,6 @@ impl Target<'static> {
         atomic_widths: &["8", "16", "32", "64", "128", "ptr"],
         target_features: &["neon"],
     };
-
-    /// The host's own target.
-    pub const fn host() -> Target<'static> {
-        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-        {
-            Self::AARCH64_APPLE_DARWIN
-        }
-        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-        {
-            Self::AARCH64_UNKNOWN_LINUX_GNU
-        }
-        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-        {
-            Self::X86_64_UNKNOWN_LINUX_GNU
-        }
-        #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
-        {
-            Self::X86_64_PC_WINDOWS_MSVC
-        }
-        #[cfg(all(target_os = "windows", target_arch = "aarch64"))]
-        {
-            Self::AARCH64_PC_WINDOWS_MSVC
-        }
-    }
 }
 
 impl fmt::Display for Target<'_> {

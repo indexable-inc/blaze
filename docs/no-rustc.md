@@ -68,14 +68,13 @@ below still finds is the list after it.
 
 ## What is left
 
-`scripts/src/bin/lint_ratchet.rs` (`suite: "rustcsites"`, the gate's `rustc sites` row) counts, per file under `crates/`,
-the places that start rustc, rustdoc, cargo or rustup or read which one to start, and holds them
-to the counts in `harness/norustc/sites.json`: one more in a file fails, and a place that goes
-lowers the count (`{"command": "write", "suite": "rustcsites"}`). It holds three places in two files: `crates/blaze-bstd-convert/src/tests.rs`
-2 and `crates/blaze-std/tests/refusals.rs` 1. `crates/blaze-proc-macro`
-holds none: its host proc-macro route (`native_bridge.rs`, the toolchain's
-`rust-analyzer-proc-macro-srv` found by `rustc --print sysroot`) is deleted, a native build script
-is granted no rustc, and a proc-macro crate with no wasm64 module is refused by name (step J).
+`scripts/src/bin/lint_ratchet.rs` (`suite: "rustcsites"`, the gate's `rustc sites` row) scans every file under `crates/`
+for places that start rustc, rustdoc, cargo or rustup or read which one to start, and holds them
+at **hard zero** (no ratchet file exists; any place fails). Zero places remain under `crates/`:
+`crates/blaze-bstd-convert/src/tests.rs` and `crates/blaze-std/tests/refusals.rs` now invoke `blaze`,
+and `crates/blaze-proc-macro` holds none (its host proc-macro route `native_bridge.rs` is deleted,
+a native build script is granted no rustc, and a proc-macro crate with no wasm64 module is refused
+by name, step J).
 
 Outside `crates/`, which the counter does not read, cargo or rustc still run in:
 

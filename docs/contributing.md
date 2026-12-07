@@ -134,9 +134,9 @@ per-crate lists. Against the base, a crate's row may rise only by what files mov
 other crates held at the base, and must fall by what files moved out held there; a moved file may
 not hold more than it held at the base. A move is what git finds a rename (`git diff -M`), never
 declared by hand, so the tree's sum never rises, and a file that is only alike gets no credit. A
-crate held at 0 whatever its row (`tools/ratchets/sans-io-done.txt`) stays there. The rule has one
+crate held at 0 whatever its row stays there. The rule has one
 home, `blaze_script::ratchet::Moves`. After a split, run each list's write command; the lists
-whose write never raises a row (`heap-write`, `reach-write`, `producers-write`, `sansio-write`)
+whose write never raises a row (`heap-write`, `reach-write`, `sansio-write`)
 take `base` too (`{"command": "sansio-write", "base": "<rev>"}`), and then hold the receiving
 crate at what moved in. A split's new crate
 root is a new file, so it must already be `#![no_std]` and pass the per-crate checks, or the list

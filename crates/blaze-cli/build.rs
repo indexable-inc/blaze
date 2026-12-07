@@ -25,11 +25,11 @@ use blaze_ids::Hasher;
 use blaze_ids::producer::Row;
 use blaze_producers::{Digest, Entry, Step, Walk};
 
-const EXPANDER_CFG_DOMAIN: &str = "blaze-cli expander cfg 1";
-const LOWERING_CFG_DOMAIN: &str = "blaze-cli lowering cfg 1";
-const BODY_CHECKER_CFG_DOMAIN: &str = "blaze-cli body-checker cfg 1";
+const EXPAND_CFG_DOMAIN: &str = "blaze-cli expander cfg 1";
+const LOWER_CFG_DOMAIN: &str = "blaze-cli lowering cfg 1";
+const BODY_CFG_DOMAIN: &str = "blaze-cli body-checker cfg 1";
 const NAMES_CFG_DOMAIN: &str = "blaze-cli names cfg 1";
-const CODE_BUILDER_CFG_DOMAIN: &str = "blaze-cli code-builder cfg 1";
+const CODE_CFG_DOMAIN: &str = "blaze-cli code-builder cfg 1";
 const FILE_ITEMS_CFG_DOMAIN: &str = "blaze-cli file-items cfg 1";
 const HEADS_CFG_DOMAIN: &str = "blaze-cli heads cfg 1";
 const UNITS_CFG_DOMAIN: &str = "blaze-cli units cfg 1";
@@ -148,11 +148,11 @@ const LTO_DRIVER_CLI_FILES: [&str; 8] = [
 
 const fn row_cfg_domain(row: Row) -> &'static str {
     match row {
-        Row::Expander => EXPANDER_CFG_DOMAIN,
-        Row::Lowering => LOWERING_CFG_DOMAIN,
-        Row::BodyChecker => BODY_CHECKER_CFG_DOMAIN,
+        Row::Expander => EXPAND_CFG_DOMAIN,
+        Row::Lowering => LOWER_CFG_DOMAIN,
+        Row::BodyChecker => BODY_CFG_DOMAIN,
         Row::Names => NAMES_CFG_DOMAIN,
-        Row::CodeBuilder => CODE_BUILDER_CFG_DOMAIN,
+        Row::CodeBuilder => CODE_CFG_DOMAIN,
         Row::Whole => "blaze-cli whole cfg 1",
         Row::FileItems => FILE_ITEMS_CFG_DOMAIN,
         Row::Heads => HEADS_CFG_DOMAIN,

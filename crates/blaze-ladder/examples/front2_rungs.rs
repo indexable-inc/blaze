@@ -39,6 +39,9 @@
 //! capability starts a program (spawn and exec), and a fork that keeps the parent's memory is
 //! what this tool is for. A tool, not blaze's runtime.
 
+#![feature(register_tool, custom_inner_attributes)]
+#![register_tool(blaze)]
+#![blaze::host_glue]
 #![cfg_attr(test, allow(dead_code, reason = "under the test harness `main` and what only it calls are not called"))]
 
 #[path = "../tests/rungs/mod.rs"]

@@ -20,6 +20,8 @@
 //! one vector compare (`Simd<u8, N>::simd_eq`), ANDed across the goal's set positions, and the
 //! survivors read off the bitmask.
 
+#![blaze::host_glue]
+
 use core::simd::cmp::SimdPartialEq;
 use core::simd::Simd;
 

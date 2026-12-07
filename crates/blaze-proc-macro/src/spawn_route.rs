@@ -12,6 +12,8 @@
 //! file and listing cells. Written files land in the in-memory `OUT_DIR` through the script's
 //! ordinary write limits.
 
+#![blaze::host_glue]
+
 use std::sync::Arc;
 
 use blaze_build_script::c_tasks_probe;

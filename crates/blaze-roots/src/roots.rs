@@ -148,7 +148,7 @@ impl<'g> Roots<'g> {
     /// The roots' identity, for a key: each root's place, name, kind, tree digest and globs, in
     /// order. No host path is in it (a mount's spelling is not).
     pub fn digest(&self) -> Digest {
-        let mut h = blaze_blake3::Hasher::new_derive_key("blaze-roots 2026-12-06 roots");
+        let mut h = blaze_blake3::Hasher::new_derive_key("blaze-roots roots 1");
         h.update(&wide(self.roots.len()).to_le_bytes());
         for root in self.roots {
             part(&mut h, root.name.as_bytes());
@@ -199,7 +199,7 @@ pub struct NotSorted {
 /// The digest of a directory's names, which must come sorted bytewise and once each (the order
 /// is the listing's identity, never the file system's: rule 25).
 pub fn listing_digest<'n>(names: impl IntoIterator<Item = &'n str>) -> Result<Digest, NotSorted> {
-    let mut h = blaze_blake3::Hasher::new_derive_key("blaze-roots 2026-11-20 listing");
+    let mut h = blaze_blake3::Hasher::new_derive_key("blaze-roots listing 1");
     let mut before: Option<&str> = None;
     for (at, name) in names.into_iter().enumerate() {
         if before.is_some_and(|before| before.as_bytes() >= name.as_bytes()) {

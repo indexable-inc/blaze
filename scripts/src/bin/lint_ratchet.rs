@@ -141,6 +141,8 @@ struct LintSpec {
     read_marks: bool,
     /// When `true` (`clones`), a crate with no row in the list starts at its count instead of 0.
     new_crate_at_count: bool,
+    /// When `true`, this rule is burned to 0: no ratchet file exists and any finding is a refusal.
+    hard_zero: bool,
     policy: Policy<'static>,
     header: &'static str,
 }
@@ -152,6 +154,7 @@ const SPECS: [LintSpec; 9] = [
         held: Held::MembersNonTest,
         read_marks: false,
         new_crate_at_count: false,
+        hard_zero: false,
         policy: Policy {
             list: "tools/ratchets/discarded-errors.txt",
             noun: "errors dropped silently",
@@ -174,6 +177,7 @@ const SPECS: [LintSpec; 9] = [
         held: Held::Compiler,
         read_marks: true,
         new_crate_at_count: false,
+        hard_zero: false,
         policy: Policy {
             list: "tools/ratchets/path-by-spelling.txt",
             noun: "names decided by spelling",
@@ -193,6 +197,7 @@ const SPECS: [LintSpec; 9] = [
         held: Held::CompilerAndEngine,
         read_marks: true,
         new_crate_at_count: false,
+        hard_zero: true,
         policy: Policy {
             list: "tools/ratchets/host-target-fact.txt",
             noun: "program facts read from the host",
@@ -212,6 +217,7 @@ const SPECS: [LintSpec; 9] = [
         held: Held::Everywhere,
         read_marks: true,
         new_crate_at_count: false,
+        hard_zero: false,
         policy: Policy {
             list: "tools/ratchets/capability-shadowed.txt",
             noun: "capabilities hidden by a binding",
@@ -231,6 +237,7 @@ const SPECS: [LintSpec; 9] = [
         held: Held::OnBstd,
         read_marks: true,
         new_crate_at_count: false,
+        hard_zero: false,
         policy: Policy {
             list: "tools/ratchets/core-assert-eq.txt",
             noun: "core asserts",
@@ -250,6 +257,7 @@ const SPECS: [LintSpec; 9] = [
         held: Held::AllDirsNonTest,
         read_marks: false,
         new_crate_at_count: false,
+        hard_zero: false,
         policy: Policy {
             list: "tools/ratchets/casts.txt",
             noun: "integer `as` casts",
@@ -273,6 +281,7 @@ const SPECS: [LintSpec; 9] = [
         held: Held::AllDirsNonTest,
         read_marks: false,
         new_crate_at_count: true,
+        hard_zero: false,
         policy: Policy {
             list: "tools/ratchets/clones.txt",
             noun: "`.clone()` calls",
@@ -296,6 +305,7 @@ const SPECS: [LintSpec; 9] = [
         held: Held::MembersNonTest,
         read_marks: false,
         new_crate_at_count: false,
+        hard_zero: false,
         policy: Policy {
             list: "tools/ratchets/stops.txt",
             noun: "places that can stop the program (`.unwrap()`, `.expect`, `panic!`-likes, unchecked indexes)",
@@ -319,6 +329,7 @@ const SPECS: [LintSpec; 9] = [
         held: Held::MembersNonTest,
         read_marks: false,
         new_crate_at_count: false,
+        hard_zero: false,
         policy: Policy {
             list: "tools/ratchets/recursion.txt",
             noun: "functions that call themselves directly",
@@ -363,6 +374,9 @@ impl Input for Args {
                     "fmt",
                     "magic",
                     "rustcsites",
+                    "host-target-fact",
+                    "path-by-spelling",
+                    "capability-shadowed",
                 ],
                 Some("all"),
             )?,
@@ -689,34 +703,63 @@ fn emit_findings(suite: &str, root: &Path, tests: &Tests, alloc: Alloc<'_>) {
                 mechanical: false,
             }],
         ),
-        other => fail(SCRIPT, &format!("`findings` does not support suite {other:?} (use discarded|casts|clones|stops|recursion)")),
+        "path-by-spelling" => (
+            "path-by-spelling",
+            1,
+            vec![finding::Kind {
+                name: "path-by-spelling",
+                label: "names decided by spelling",
+                rule: "identity-not-spelling.md",
+                instead: "decide by DefId/lang item/built-in id, or mark `#![blaze::spelling_table = \"...\"]`",
+                mechanical: false,
+            }],
+        ),
+        "host-target-fact" => (
+            "host-target-fact",
+            2,
+            vec![finding::Kind {
+                name: "host-target-fact",
+                label: "program facts read from the host",
+                rule: "identity-not-spelling.md",
+                instead: "read from `Machine`, or mark host syscall glue `#![blaze::host_glue]`",
+                mechanical: false,
+            }],
+        ),
+        "capability-shadowed" => (
+            "capability-shadowed",
+            3,
+            vec![finding::Kind {
+                name: "capability-shadowed",
+                label: "capabilities hidden by a binding",
+                rule: "identity-not-spelling.md",
+                instead: "name the binding apart from the capability",
+                mechanical: false,
+            }],
+        ),
+        other => fail(SCRIPT, &format!("`findings` does not support suite {other:?} (use discarded|casts|clones|stops|recursion|path-by-spelling|host-target-fact|capability-shadowed)")),
     };
-    struct RichHit {
-        kind: &'static str,
-        detail: String,
-    }
     let spec = &SPECS[spec_idx];
-    let scope = match spec.held {
-        Held::AllDirsNonTest => CrateScope::AllDirs,
-        _ => CrateScope::Members,
+    let raw_counts = count(spec, root, tests, alloc);
+    let fixed_kind = match suite {
+        "recursion" => Some("direct"),
+        "path-by-spelling" => Some("path-by-spelling"),
+        "host-target-fact" => Some("host-target-fact"),
+        "capability-shadowed" => Some("capability-shadowed"),
+        _ => None,
     };
-    let is_rec = suite == "recursion";
-    let counts: BTreeMap<String, Vec<Hit<RichHit>>> =
-        ratchet::walk_with(SCRIPT, root, scope, tests, |_| false, |file, emit| {
-            for (line, kind, detail) in sites_rich(spec.rule, file.text, spec.read_marks, alloc) {
-                let kind = if is_rec { "direct" } else { kind };
-                emit(line, RichHit { kind, detail });
-            }
-        });
     let mut found = Vec::new();
-    for (krate, hits) in &counts {
+    for (krate, hits) in &raw_counts {
         for h in hits {
+            let kind = fixed_kind.unwrap_or_else(|| {
+                h.what.split_whitespace().next().unwrap_or(suite)
+            });
+            let kind_static: &'static str = kinds.iter().find(|k| k.name == kind).map_or(kinds[0].name, |k| k.name);
             found.push(Finding {
                 krate: krate.clone(),
                 file: h.path.clone(),
                 line: h.line,
-                kind: h.what.kind,
-                detail: Some(h.what.detail.clone()),
+                kind: kind_static,
+                detail: Some(h.what.clone()),
             });
         }
     }
@@ -1074,54 +1117,20 @@ fn scan_rustcsites_text(text: &str, place: &Regex) -> (Vec<usize>, Vec<usize>) {
     (lines, asked)
 }
 
-fn check_rustcsites_results(root: &Path, write: bool, found: &[(String, Vec<usize>)], asks: &[(String, Vec<usize>)]) -> bool {
-    let sites_path = root.join("harness/norustc/sites.json");
+fn check_rustcsites_results(_root: &Path, _write: bool, found: &[(String, Vec<usize>)], asks: &[(String, Vec<usize>)]) -> bool {
     let joined = |ls: &[usize]| ls.iter().map(usize::to_string).collect::<Vec<_>>().join(", ");
     for (path, lines) in asks {
         println!("{path}: {} place(s) ask blaze as `rustc`, not rustc (lines {})", lines.len(), joined(lines));
     }
     let total: usize = found.iter().map(|(_, ls)| ls.len()).sum();
-    if write {
-        let mut sorted: Vec<&(String, Vec<usize>)> = found.iter().collect();
-        sorted.sort_by(|a, b| a.0.cmp(&b.0));
-        let counts = json::object(sorted.iter().map(|(p, ls)| (p.as_str(), json::of(&ls.len()))));
-        let body = dumps_indent(&counts, 1) + "\n";
-        if let Err(e) = std::fs::write(&sites_path, body) {
-            fail(SCRIPT, &blaze_script::os_error(&e, &sites_path.to_string_lossy()));
+    if total > 0 {
+        for (path, lines) in found {
+            println!("NEW: {path}: {} places, held at hard zero (lines {})", lines.len(), joined(lines));
         }
-        println!("recorded {total} places in {} files", found.len());
-        return true;
-    }
-    let recorded: Map = match std::fs::read_to_string(&sites_path).map(|it| json::parse(&it).map(Value::into_map)) {
-        Ok(Ok(Some(m))) => m,
-        Ok(Ok(None)) => fail(SCRIPT, &format!("{} is not a JSON object", sites_path.display())),
-        Ok(Err(e)) => fail(SCRIPT, &format!("{} is not a JSON object: {e}", sites_path.display())),
-        Err(e) => fail(SCRIPT, &blaze_script::os_error(&e, &sites_path.to_string_lossy())),
-    };
-    let was_of = |path: &str| recorded.get(path).and_then(Value::as_i64).unwrap_or(0);
-    let mut more = Vec::new();
-    for (path, lines) in found {
-        let was = was_of(path);
-        let now = i64::try_from(lines.len()).unwrap_or(i64::MAX);
-        if now > was {
-            more.push(format!("{path}: {now} places, {was} recorded (lines {})", joined(lines)));
-        } else if now < was {
-            println!("{path}: {now} places, {was} recorded; `lint_ratchet '{{\"command\": \"write\", \"suite\": \"rustcsites\"}}'` lowers it");
-        }
-    }
-    for (path, was) in recorded.iter() {
-        if !found.iter().any(|(it, _)| it == path) {
-            println!("{path}: no place, {} recorded; `lint_ratchet '{{\"command\": \"write\", \"suite\": \"rustcsites\"}}'` lowers it", json::to_string(was));
-        }
-    }
-    for line in &more {
-        println!("NEW: {line}");
-    }
-    if !more.is_empty() {
-        println!("a new place starts rustc, rustdoc, cargo or rustup: docs/no-rustc.md says why that is refused");
+        println!("a place starts rustc, rustdoc, cargo or rustup: docs/no-rustc.md says why that is refused (held at hard zero)");
         return false;
     }
-    println!("{total} places start rustc, rustdoc, cargo or rustup, none new");
+    println!("0 places start rustc, rustdoc, cargo or rustup, held at hard zero");
     true
 }
 
@@ -1565,6 +1574,24 @@ fn check_spec_counts(
 ) -> bool {
     let total: usize = counts.values().map(Vec::len).sum();
     let summary = format!("{total} {} ({}), in {} crates", spec.policy.noun, spec.rule.name(), counts.len());
+    if spec.hard_zero {
+        if total == 0 {
+            println!("{SCRIPT}: 0 {} ({}), held at hard zero", spec.policy.noun, spec.rule.name());
+            return true;
+        }
+        for (krate, sites) in counts {
+            let preview = sites.iter().take(5).map(named).collect::<Vec<_>>().join(", ");
+            eprintln!(
+                "{SCRIPT}: `{krate}` has {} {} ({}), held at hard zero (e.g. {preview}): {} ({})",
+                sites.len(),
+                spec.policy.noun,
+                spec.rule.name(),
+                spec.policy.instead,
+                spec.policy.rule
+            );
+        }
+        return false;
+    }
     let text = ratchet::render(spec.header, counts, spec.policy.at_zero);
     if write {
         if let Err(e) = std::fs::write(root.join(spec.policy.list), &text) {

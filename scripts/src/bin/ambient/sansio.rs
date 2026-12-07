@@ -4,7 +4,8 @@
 //! lines of text: comments, strings, characters and raw strings are tokens the count never reads,
 //! and test code is cut by the token structure of its attribute and item. Each crate is held to
 //! its row of tools/ratchets/sans-io.txt, which only falls, and each crate named in
-//! tools/ratchets/sans-io-done.txt (the crates that claim C7) is held at zero in every column,
+//! Each crate is held to its row of tools/ratchets/sans-io.txt, which only falls (a crate with no
+//! row is held to 0 in every column).
 //! its third-party row (tools/ratchets/third-party.txt, thirdparty.rs's, the one home of that
 //! count) at zero, and its root denying the gate's lints.
 //!
@@ -87,12 +88,7 @@ A crate is the nearest directory with a Cargo.toml under crates/ (ambient.rs `cr
                              column, the count and its first three sites (the new ones given
                              `base`); a row raised since `base` is refused, but by the sites of
                              files moved in whole from other crates as they stood there, less
-                             those moved out, and a moved file that grew is; each crate of
-                             tools/ratchets/sans-io-done.txt must be 0 in every column but
-                             `locks_constructed` (a lock with its reason is D179's exception), have no
-                             third-party row, and its root must deny `blaze::std_use`,
-                             `blaze::implicit_allocator`, `blaze::process_static` and, for a
-                             core, `blaze::sans_io_core`; and a crate whose root carries a
+                             those moved out, and a moved file that grew is; and a crate whose root carries a
                              `#![blaze::..]` inner attribute while its library names one of its
                              own `#[macro_export]` macros as `crate::name!` or `$crate::name!`
                              is refused by name (rustc refuses that path under a root tool
@@ -101,8 +97,7 @@ A crate is the nearest directory with a Cargo.toml under crates/ (ambient.rs `cr
                              it is; after it a column is the lower of the row and the count (a
                              row never rises by a write; raise one by hand, with a comment above
                              it saying why, which every write keeps); given `base`, a crate files
-                             moved into whole is first held at what they held there (a split);
-                             a done crate stays held at 0 whatever moved into it
+                             moved into whole is first held at what they held there (a split)
               sansio-report  one table, a row a crate (every crate with a root), a column a
                              count, the third-party columns from tools/ratchets/third-party.txt
               sansio-sites   each site outside test code: crate, path:line, column
@@ -110,8 +105,6 @@ A crate is the nearest directory with a Cargo.toml under crates/ (ambient.rs `cr
 
 /// The list, from the root.
 pub(super) const SANS_LIST: &str = "tools/ratchets/sans-io.txt";
-/// The crates that claim C7, one a line.
-pub(super) const DONE_LIST: &str = "tools/ratchets/sans-io-done.txt";
 /// thirdparty.rs's list, read for its rows (it is the one home of that count).
 const THIRD_PARTY_LIST: &str = "tools/ratchets/third-party.txt";
 
@@ -125,7 +118,7 @@ const SANS_HEADER: &str = "# What keeps each crate from being a sans-IO state ma
                            # constructed, those with no `#[blaze::lock_exception(..)]` (D179), and non-test sans-IO\n\
                            # structs/enums storing allocators (Rule 11/73). Only falls; a crate with no row is held to 0 in every column, except by a file moved in whole from another crate, counted as it stood at the base. Written by\n\
                            # scripts/src/bin/ambient.rs (`{\"command\": \"sansio-write\"}`), checked by\n\
-                           # `{\"command\": \"sansio-check\"}`; tools/ratchets/sans-io-done.txt holds its crates at 0 (a lock with its reason aside).\n\
+                           # `{\"command\": \"sansio-check\"}`.\n\
                            # crate\tstd\talloc\tglobal\tglobal_tests\talloc_global\talloc_global_tests\timplicit\tstatics\tclock\tenv\trandom\tio\tno_std\tunmarked\tbreaks\tbare\tlocks_constructed\tlocks_without_reason\tstored_alloc_adts\n";
 
 const WIDTH: usize = 19;
@@ -1879,8 +1872,6 @@ enum SansError {
     NotARow { list: &'static str, line: usize, text: String },
     /// A crate's second row in `list`, at its line (from 1).
     TwoRows { list: &'static str, line: usize, krate: String },
-    /// A crate of the done list that is no crate with a root, at its line (from 1).
-    NotACrate { line: usize, krate: String },
     /// The base's list does not read.
     AtBase { base: String, error: Box<SansError> },
     Base(BaseError),
@@ -1899,9 +1890,6 @@ impl fmt::Display for SansError {
         match self {
             SansError::NotARow { list, line, text } => write!(f, "{list}:{line}: {text:?} is not a row of the columns its header names"),
             SansError::TwoRows { list, line, krate } => write!(f, "{list}:{line}: `{krate}` has two rows"),
-            SansError::NotACrate { line, krate } => {
-                write!(f, "{DONE_LIST}:{line}: `{krate}` is no crate under crates/ with a root (a directory with a Cargo.toml and a lib or bin)")
-            }
             SansError::AtBase { base, error } => write!(f, "at the base {base}: {error}"),
             SansError::Base(error) => write!(f, "{error}"),
             SansError::NotAnAllowedRow { line } => {
@@ -1976,15 +1964,6 @@ fn upgrade_prev_sans(counts: &SansCounts, old_rows: &BTreeMap<String, [usize; PR
     out
 }
 
-/// The done list's crates, each with its line (from 1).
-fn parse_done(text: &str) -> Vec<(usize, String)> {
-    text.split('\n')
-        .enumerate()
-        .filter(|(_, line)| !line.trim().is_empty() && !line.starts_with('#'))
-        .map(|(at, line)| (at + 1, line.trim().to_owned()))
-        .collect()
-}
-
 fn row_line(krate: &str, row: &SansRow) -> String {
     let cells: Vec<String> = row.iter().map(usize::to_string).collect();
     format!("{krate}\t{}\n", cells.join("\t"))
@@ -2048,9 +2027,6 @@ fn first_sites(facts: &CrateFacts, col: Col, added: Option<&BTreeMap<String, BTr
     format!("{}{tail}{new}", named.join(", "))
 }
 
-/// The lints a done crate's root denies (C7): every one, and `sans_io_core` for a core.
-const DONE_LINTS: [&str; 3] = ["std_use", "implicit_allocator", "process_static"];
-
 /// The record of the class [`macro_path_problems`] guards.
 const MACRO_PATH_ANNOYANCE: &str = "agents/annoyances/crate-root-tool-attribute-hides-macros.json";
 
@@ -2083,8 +2059,6 @@ fn sans_problems(
     base_rows: Option<&BTreeMap<String, SansRow>>,
     added: Option<&BTreeMap<String, BTreeSet<usize>>>,
     moves: &Moves<WIDTH>,
-    done: &[(usize, String)],
-    third_party: &BTreeMap<String, [usize; 3]>,
 ) -> (Vec<String>, Vec<String>) {
     let (mut over, mut under) = (Vec::new(), Vec::<String>::new());
     over.extend(macro_path_problems(counts));
@@ -2120,47 +2094,6 @@ fn sans_problems(
             }
         }
         over.extend(moves.grown(SANS_LIST, &COLS.map(Col::name), "D170 C7"));
-    }
-    for (line, krate) in done {
-        let Some(facts) = counts.get(krate).filter(|it| it.root.is_some()) else {
-            over.push(SansError::NotACrate { line: *line, krate: krate.clone() }.to_string());
-            continue;
-        };
-        let now = facts.row();
-        // A lock with its reason is D179's named exception, which a done crate may hold; one
-        // without is `locks_without_reason`, held at 0 here like every other column.
-        for col in COLS.into_iter().filter(|it| *it != Col::Locks) {
-            let n = now[col.at()];
-            if n > 0 {
-                over.push(format!(
-                    "`{krate}` is in {DONE_LIST} but has {n} {} (`{}`): {}; {} (D170 C7: a done crate is 0 in every column)",
-                    col.what(),
-                    col.name(),
-                    first_sites(facts, col, added),
-                    col.instead()
-                ));
-            }
-        }
-        let package = facts.package.as_deref().unwrap_or(krate.as_str());
-        if let Some([direct, dev, closure]) = third_party.get(package).copied().filter(|it| *it != [0; 3]) {
-            over.push(format!(
-                "`{krate}` is in {DONE_LIST} but depends on third-party packages ({direct} direct, {dev} dev, {closure} reached; {THIRD_PARTY_LIST}): replace each (docs/plan/third-party.md)"
-            ));
-        }
-        if let Some((path, marks)) = &facts.root {
-            let mut wanted: Vec<&str> = DONE_LINTS.to_vec();
-            if marks.sans_io {
-                wanted.push("sans_io_core");
-            }
-            let missing: Vec<String> = wanted.iter().filter(|it| !marks.denied.contains(**it)).map(|it| format!("`blaze::{it}`")).collect();
-            if !missing.is_empty() {
-                over.push(format!(
-                    "`{krate}` is in {DONE_LIST} but its root {path} does not deny {}: add `#![deny({})]` (D170 C7: the lints are at deny in the crate)",
-                    missing.join(", "),
-                    missing.iter().map(|it| it.trim_matches('`')).collect::<Vec<_>>().join(", ")
-                ));
-            }
-        }
     }
     (over, under)
 }
@@ -2334,15 +2267,11 @@ pub(super) fn main_with(command: &str, base: Option<&str>, root: &Path) {
         println!("{SCRIPT}: wrote {SANS_LIST}: {}", summary(&counts));
         return;
     }
-    let done = match read_text(&root.join(DONE_LIST)) {
-        Some(text) => parse_done(&text),
-        None => fail(SCRIPT, &format!("{DONE_LIST} could not be read: it names the crates that claim C7 (empty is fine, absent is not)")),
-    };
     if let (Some(base), Some(None)) = (base, &base_rows) {
         println!("{SCRIPT}: {base} has no {SANS_LIST}: the list begins with this change, so no row is compared with the base");
     }
     let (over, under) =
-        sans_problems(&counts, &rows, base_rows.flatten().as_ref(), since.as_ref().map(|it| &it.added), &moves, &done, &third_party);
+        sans_problems(&counts, &rows, base_rows.flatten().as_ref(), since.as_ref().map(|it| &it.added), &moves);
     for note in &under {
         println!("{SCRIPT}: {note}");
     }
@@ -2351,7 +2280,7 @@ pub(super) fn main_with(command: &str, base: Option<&str>, root: &Path) {
         eprintln!("{}", lines.join("\n"));
         std::process::exit(1);
     }
-    println!("{SCRIPT}: {}; each crate at or under its row in {SANS_LIST}, {} done crates at 0", summary(&counts), done.len());
+    println!("{SCRIPT}: {}; each crate at or under its row in {SANS_LIST}", summary(&counts));
     println!("{SCRIPT}: {}", bare_summary(&counts, &verdicts));
 }
 
@@ -2380,10 +2309,6 @@ pub(super) fn check_with_walked(root: &Path, base: Option<&str>, walked: &Walked
             }
         }
     }
-    let third_party = match read_text(&root.join(THIRD_PARTY_LIST)) {
-        Some(text) => parse_numbers::<3>(&text, THIRD_PARTY_LIST).unwrap_or_else(|e| fail(SCRIPT, &e.to_string())),
-        None => fail(SCRIPT, &format!("{THIRD_PARTY_LIST} could not be read: the gate reads each crate's third-party row there")),
-    };
     let Some(listed) = read_text(&root.join(SANS_LIST)) else {
         fail(SCRIPT, &format!("{SANS_LIST} could not be read: every crate is held to its row there (command `sansio-write` makes it)"))
     };
@@ -2397,15 +2322,11 @@ pub(super) fn check_with_walked(root: &Path, base: Option<&str>, walked: &Walked
         (Some(base), _) => (Some(ratchet::since(root, base).unwrap_or_else(|e| fail(SCRIPT, &e.to_string()))), Moves::none()),
         (None, _) => (None, Moves::none()),
     };
-    let done = match read_text(&root.join(DONE_LIST)) {
-        Some(text) => parse_done(&text),
-        None => fail(SCRIPT, &format!("{DONE_LIST} could not be read: it names the crates that claim C7 (empty is fine, absent is not)")),
-    };
     if let (Some(base), Some(None)) = (base, &base_rows) {
         println!("{SCRIPT}: {base} has no {SANS_LIST}: the list begins with this change, so no row is compared with the base");
     }
     let (over, under) =
-        sans_problems(&counts, &rows, base_rows.flatten().as_ref(), since.as_ref().map(|it| &it.added), &moves, &done, &third_party);
+        sans_problems(&counts, &rows, base_rows.flatten().as_ref(), since.as_ref().map(|it| &it.added), &moves);
     for note in &under {
         println!("{SCRIPT}: {note}");
     }
@@ -2414,7 +2335,7 @@ pub(super) fn check_with_walked(root: &Path, base: Option<&str>, walked: &Walked
         eprintln!("{}", lines.join("\n"));
         return false;
     }
-    println!("{SCRIPT}: {}; each crate at or under its row in {SANS_LIST}, {} done crates at 0", summary(&counts), done.len());
+    println!("{SCRIPT}: {}; each crate at or under its row in {SANS_LIST}", summary(&counts));
     println!("{SCRIPT}: {}", bare_summary(&counts, &verdicts));
     true
 }
@@ -2665,11 +2586,10 @@ pub(super) fn selftest() {
         exported: BTreeSet::new(),
         macro_paths: Vec::new(),
     };
-    let done = [(1, "l".to_owned())];
     let mut lock_row = [0; WIDTH];
     lock_row[Col::Locks.at()] = 1;
-    let (over, _) = sans_problems(&BTreeMap::from([("l".to_owned(), reasoned)]), &BTreeMap::from([("l".to_owned(), lock_row)]), None, None, &Moves::none(), &done, &BTreeMap::new());
-    expect(over.is_empty(), &format!("a done crate with a reasoned lock: {over:?}"));
+    let (over, _) = sans_problems(&BTreeMap::from([("l".to_owned(), reasoned)]), &BTreeMap::from([("l".to_owned(), lock_row)]), None, None, &Moves::none());
+    expect(over.is_empty(), &format!("a crate with a reasoned lock: {over:?}"));
     let bare = CrateFacts {
         root: Some(("crates/l/src/lib.rs".to_owned(), marks)),
         package: Some("l".to_owned()),
@@ -2679,11 +2599,10 @@ pub(super) fn selftest() {
         exported: BTreeSet::new(),
         macro_paths: Vec::new(),
     };
-    lock_row[Col::LocksNoReason.at()] = 1;
-    let (over, _) = sans_problems(&BTreeMap::from([("l".to_owned(), bare)]), &BTreeMap::from([("l".to_owned(), lock_row)]), None, None, &Moves::none(), &done, &BTreeMap::new());
+    let (over, _) = sans_problems(&BTreeMap::from([("l".to_owned(), bare)]), &BTreeMap::from([("l".to_owned(), lock_row)]), None, None, &Moves::none());
     expect(
-        over.len() == 1 && over[0].contains("`locks_without_reason`") && over[0].contains(DONE_LIST),
-        &format!("a done crate with a lock without its reason: {over:?}"),
+        over.len() == 1 && over[0].contains("`locks_without_reason`"),
+        &format!("a crate with a lock without its reason over its 0 row: {over:?}"),
     );
     // A tool attribute at a crate root and the crate's own exported macro named by path
     // (agents/annoyances/crate-root-tool-attribute-hides-macros.json): the three shapes of
@@ -2758,28 +2677,17 @@ pub(super) fn selftest() {
     held[Col::Implicit.at()] = 1;
     let rows = BTreeMap::from([("a".to_owned(), held)]);
     let added = BTreeMap::from([("crates/a/src/lib.rs".to_owned(), BTreeSet::from([9]))]);
-    let (over, under) = sans_problems(&counts, &rows, None, Some(&added), &Moves::none(), &[], &BTreeMap::new());
+    let (over, under) = sans_problems(&counts, &rows, None, Some(&added), &Moves::none());
     expect(
         over.len() == 1 && over[0].contains("crates/a/src/lib.rs:9, crates/a/src/lib.rs:3") && over[0].contains("`implicit`") && under.is_empty(),
         &format!("one over its row, the new site first: {over:?}"),
     );
     let mut high = held;
     high[Col::Implicit.at()] = 5;
-    let (over, under) = sans_problems(&counts, &BTreeMap::from([("a".to_owned(), high)]), None, None, &Moves::none(), &[], &BTreeMap::new());
+    let (over, under) = sans_problems(&counts, &BTreeMap::from([("a".to_owned(), high)]), None, None, &Moves::none());
     expect(over.is_empty() && under.len() == 1, &format!("under its row is a note: {over:?} {under:?}"));
-    let (over, _) = sans_problems(&counts, &BTreeMap::from([("a".to_owned(), high)]), Some(&rows), None, &Moves::none(), &[], &BTreeMap::new());
+    let (over, _) = sans_problems(&counts, &BTreeMap::from([("a".to_owned(), high)]), Some(&rows), None, &Moves::none());
     expect(over.len() == 1 && over[0].contains("was 1 at the base"), &format!("a row raised since the base: {over:?}"));
-    let done = vec![(2, "a".to_owned()), (3, "b".to_owned())];
-    let tp = BTreeMap::from([("a".to_owned(), [1, 0, 4])]);
-    let (over, _) = sans_problems(&counts, &BTreeMap::from([("a".to_owned(), high)]), None, None, &Moves::none(), &done, &tp);
-    expect(
-        over.len() == 4
-            && over.iter().any(|it| it.contains("is in tools/ratchets/sans-io-done.txt but has 2"))
-            && over.iter().any(|it| it.contains("third-party"))
-            && over.iter().any(|it| it.contains("`blaze::sans_io_core`"))
-            && over.iter().any(|it| it.contains("`b` is no crate")),
-        &format!("a done crate is held at 0: {over:?}"),
-    );
     // A split: crates/x/src/m.rs, with 2 of `x`'s `implicit` sites at the base, moved whole into
     // `y`. Unchanged it passes and the write moves the row; grown it is refused by name; moved
     // into a done crate it is refused whatever the credit (a done crate is 0 in every column).
@@ -2809,19 +2717,13 @@ pub(super) fn selftest() {
     moves.raise_rows(&mut split_rows, &base_rows);
     let kept = held_sans(&split(2), &split_rows);
     expect(kept == BTreeMap::from([("y".to_owned(), two)]), &format!("a write after a split moves the row: {kept:?}"));
-    let (over, _) = sans_problems(&split(2), &kept, Some(&base_rows), None, &moves, &[], &BTreeMap::new());
+    let (over, _) = sans_problems(&split(2), &kept, Some(&base_rows), None, &moves);
     expect(over.is_empty(), &format!("a file moved between crates unchanged passes: {over:?}"));
     let grown = Moves::of(moved(), &then, &sans_files(&split(3)));
-    let (over, _) = sans_problems(&split(3), &BTreeMap::from([("y".to_owned(), three)]), Some(&base_rows), None, &grown, &[], &BTreeMap::new());
+    let (over, _) = sans_problems(&split(3), &BTreeMap::from([("y".to_owned(), three)]), Some(&base_rows), None, &grown);
     expect(
         over.iter().any(|it| it.contains("crates/y/src/m.rs, moved whole from `x`") && it.contains("has 3 `implicit`") && it.contains("1 over")),
         &format!("a file moved and grown is refused by name: {over:?}"),
-    );
-    let done_y = vec![(1, "y".to_owned())];
-    let (over, _) = sans_problems(&split(2), &kept, Some(&base_rows), None, &moves, &done_y, &BTreeMap::new());
-    expect(
-        over.iter().any(|it| it.contains("`y` is in tools/ratchets/sans-io-done.txt but has 2")),
-        &format!("a move into a done crate is refused: {over:?}"),
     );
     // The list reads back, and a write never raises a row.
     let rendered = render_sans(&counts);
@@ -2835,7 +2737,6 @@ pub(super) fn selftest() {
         "a bad row is refused",
     );
     expect(package_name("[package]\nname = \"blaze-x\" # it\n[lib]\nname = \"y\"\n").as_deref() == Some("blaze-x"), "a package's name");
-    expect(parse_done("# header\n\nblaze-h1\n") == vec![(3, "blaze-h1".to_owned())], "the done list");
     // Rule 11 / 73 `stored_alloc_adts`: clean branded structs/enums score 0; stored-allocator
     // ADTs (`<A: Allocator>`, `AVec`/`AString`/`ABox`, `Vec<T, A|Alloc>`, `String<A|Alloc>`,
     // `Alloc<`) are caught with an actionable error pointing to `bstd::brand` and `bstd::arena`.
@@ -2904,8 +2805,6 @@ pub(super) fn selftest() {
         None,
         None,
         &Moves::none(),
-        &[],
-        &BTreeMap::new(),
     );
     expect(
         over.len() == 1

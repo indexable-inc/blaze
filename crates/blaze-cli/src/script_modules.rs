@@ -308,7 +308,7 @@ pub(crate) fn asked_lines(
         lines.push(std::format!("deps {hex}"));
     }
     if let Some(hex) = producer {
-        lines.push(std::format!("{}{hex}", blaze_proc_macro::script_unit::PRODUCER_LINE_PREFIX));
+        lines.push(std::format!("{}{hex}", blaze_proc_macro::script_unit::PRODUCED_ID_PREFIX));
     }
     match ran_as {
         RanAs::Native => {
@@ -411,7 +411,7 @@ mod tests {
         use blaze_ids::ContentId;
         use blaze_ids::producer::{Producers, Scripts};
         use blaze_proc_macro::script_unit::{
-            NATIVE_BOOTSTRAP_HEADER, NATIVE_SELF_BUILDER_LINE, PRODUCER_LINE_PREFIX,
+            NATIVE_BOOTSTRAP_HEADER, NATIVE_SELF_LINE, PRODUCED_ID_PREFIX,
         };
         use bstd::io::{Io, Limits, SimWorld};
 
@@ -435,7 +435,7 @@ mod tests {
         std::fs::write(
             stale.join("identity"),
             std::format!(
-                "{NATIVE_BOOTSTRAP_HEADER}\nname demo\nversion 0.1.0\nfeatures default\ntarget {host}\n{NATIVE_SELF_BUILDER_LINE}\n"
+                "{NATIVE_BOOTSTRAP_HEADER}\nname demo\nversion 0.1.0\nfeatures default\ntarget {host}\n{NATIVE_SELF_LINE}\n"
             ),
         )
         .expect("stale identity");
@@ -446,7 +446,7 @@ mod tests {
         std::fs::write(
             dir_a.join("identity"),
             std::format!(
-                "{NATIVE_BOOTSTRAP_HEADER}\nname demo\nversion 0.1.0\nfeatures default\ntarget {host}\n{PRODUCER_LINE_PREFIX}{hex_a}\n{NATIVE_SELF_BUILDER_LINE}\n"
+                "{NATIVE_BOOTSTRAP_HEADER}\nname demo\nversion 0.1.0\nfeatures default\ntarget {host}\n{PRODUCED_ID_PREFIX}{hex_a}\n{NATIVE_SELF_LINE}\n"
             ),
         )
         .expect("dir_a identity");

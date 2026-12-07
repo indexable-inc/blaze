@@ -164,9 +164,9 @@ Merkle graph), and the over-approximations above go.
 ## The gate
 
 1. The type: a result key cannot be made without a `ProducerId<P>` of the right `P`.
-2. The ratchet (`scripts/src/bin/ambient/producers.rs`, rows in
-   tools/ratchets/producer-strings.txt, only falls): it counts, outside test code, each typed-in
-   producer string in key code. Key code is a string literal passed first to a hash call
+2. The hard-zero gate (`scripts/src/bin/ambient/producers.rs`, held at 0 with no ratchet file): it
+   refuses, outside test code, every typed-in producer string in key code. Key code is a string
+   literal passed first to a hash call
    (`Hasher::new`, `ContentId::of`, `digest`, `derive_key`, `new_derive_key`, `producer`) and a
    string constant that is a domain (passed first to such a call in its file, or named `*DOMAIN*`);
    one lexer pass skips comments, strings that hold a call's text, and `fn` definitions. A

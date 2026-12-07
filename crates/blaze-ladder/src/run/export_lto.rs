@@ -595,7 +595,7 @@ pub trait ExportLtoCache {
 pub const BUILT_LIR_CACHE_MAGIC: &[u8; 8] = b"BLZLIR02";
 pub use all_crates::LTO_SCC_CACHE_MAGIC;
 /// Hash domain for canonical [`LtoProducerId`] derivation (Rule 21, Rule 54).
-const LTO_PRODUCER_ID_DOMAIN: &str = "blaze v2 lto producer id 1";
+const LTO_ID_DOMAIN: &str = "blaze v2 lto producer id 1";
 /// Hash domain for cached pre-LTO [`BuiltLir`] keys (Rule 21, Rule 54; v2 binds strongly-typed
 /// [`LtoProducerId`] and `blaze_tier::record::MAGIC` so cross-version `HomeLtoCache` records can
 /// never collide).
@@ -645,7 +645,7 @@ impl LtoProducerId {
         driver_identity: &[u8],
         compiler_version: &[u8],
     ) -> Self {
-        let mut h = blaze_ids::Hasher::new(LTO_PRODUCER_ID_DOMAIN);
+        let mut h = blaze_ids::Hasher::new(LTO_ID_DOMAIN);
         h.part(&builder_digest);
         h.part(&blaze_tier::record::MAGIC);
         h.part(BUILT_LIR_CACHE_MAGIC);

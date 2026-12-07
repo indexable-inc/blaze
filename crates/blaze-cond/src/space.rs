@@ -22,9 +22,8 @@ use crate::bdd::{Cond, PlantedBdd, Var};
 use crate::error::{CondError, SpaceError};
 use crate::plant::CondPlant;
 
-/// The derivation context of a variable's key; a change of it is a change of every stored
-/// condition, so it is dated.
-const KEY_CONTEXT: &str = "blaze-cond 2026-11-15 cfg variable key";
+/// The derivation context of a variable's key.
+const KEY_CONTEXT: &str = "blaze-cond cfg variable key 1";
 
 /// A variable's stable identity: the first 64 bits of BLAKE3's key derivation of its name. What
 /// a portable condition names a variable by.

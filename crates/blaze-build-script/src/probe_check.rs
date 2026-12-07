@@ -43,7 +43,7 @@ use crate::guarded::{Scratch, dedup_sorted, guard};
 use crate::probe_ask::{self, Ask, Compile, Snippet, classify};
 
 const QUESTION_DOMAIN: &str = "blaze build-script probe question";
-const CHECKER_DOMAIN: &str = "blaze build-script probe checker";
+const PROBE_CHECK_DOMAIN: &str = "blaze build-script probe checker";
 
 /// The most names in quotes a snippet may hold (the variables its key holds): a table's cap
 /// (rule 18). Past it the line is [`Why::Names`].
@@ -487,7 +487,7 @@ pub struct CheckerId(pub ContentId);
 /// unstable one it lacks is a rejection, the answer the script can act on); `targets`, the
 /// identity of blaze's target definitions (a target's cfgs and its sysroot's records).
 pub fn checker_id(front_end: &ContentId, implemented: &[&str], targets: &ContentId) -> CheckerId {
-    let mut h = Hasher::new(CHECKER_DOMAIN);
+    let mut h = Hasher::new(PROBE_CHECK_DOMAIN);
     h.id(front_end).id(targets).update(&(implemented.len() as u64).to_le_bytes());
     for name in implemented {
         h.part(name.as_bytes());

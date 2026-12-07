@@ -279,7 +279,7 @@ row sums k0a+k1b then +k2c then +k3; boxbound max over x y z of |p-c|-h";
 
 /// The schema's digest.
 pub fn schema_digest() -> Digest {
-    let mut h = Hasher::new_derive_key("blaze-cad-field 2026-11-20 tape schema");
+    let mut h = Hasher::new_derive_key("blaze-cad-field tape schema 1");
     h.update(SCHEMA.as_bytes());
     h.finalize()
 }
@@ -713,7 +713,7 @@ pub(crate) fn finish<'a>(
         digest: [0; 32],
         limits,
     };
-    let mut h = Hasher::new_derive_key("blaze-cad-field 2026-11-20 tape");
+    let mut h = Hasher::new_derive_key("blaze-cad-field tape 1");
     let skip = plant.has(CadPlant::TapeDigestSkipsConsts);
     tape.write(&mut h, Writes { aabb: false, pool: !skip, pool_as_f32: false });
     tape.digest = h.finalize();
