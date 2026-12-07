@@ -15,13 +15,14 @@
 //! | `--list` | the tests the filters let through are listed, none runs |
 //! | `--format json`, `--format pretty` | one JSON object a line, or lines (the default) |
 //! | `--test-threads N` | at most N tests at once (the default: the machine's cores) |
-//! | `--nocapture`, `--no-capture` | one test at a time, its output not captured |
+//! | `--nocapture`, `--no-capture` | one test at a time, showing its output |
+//! | `--show-output` | show output from passing and cached tests |
 //! | `--benches` | blaze's: each `#[bench]` runs once as a test |
 //! | `--run-all` | blaze's: every test let through runs; no kept result is used |
 //! | `--deadline D` | blaze's: each test's bound from its start: `30`, `30s` or `500ms` (default 60 s) |
 //!
 //! Every other word that starts with `-` is refused BY NAME, with its text: libtest's
-//! `--shuffle`, `--show-output`, `-q`, `--format terse`, `--bench`, `--logfile`, `--color` (a
+//! `--shuffle`, `-q`, `--format terse`, `--bench`, `--logfile`, `--color` (a
 //! flag of blaze's before `--`), `-Z ..` and any other; nothing is ignored (rule 3). A
 //! `harness = false` target is given the same words as its own arguments ([`TestArgs::passed`]),
 //! which are in its result's key.
@@ -97,7 +98,15 @@ impl<'w> TestTargetFilter<'w> {
 }
 
 /// The words the design takes, for the refusal's text.
-const TAKEN: &str = "FILTER, --exact, --skip, --ignored, --include-ignored, --list, --format json|pretty, --test-threads, --nocapture, --benches, --run-all, --deadline, --fail-fast, --no-fail-fast";
+const TAKEN: &str = "FILTER, --exact, --skip, --ignored, --include-ignored, --list, --format json|pretty, --test-threads, --nocapture, --show-output, --benches, --run-all, --no-cache, --deadline, --fail-fast, --no-fail-fast";
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[repr(u8)]
+pub(crate) enum OutputMode {
+    Quiet,
+    Show,
+    NoCapture,
+}
 
 /// `blaze test`'s arguments, parsed. Borrows the words (`'w`); the skip list is in `'a`.
 pub(crate) struct TestArgs<'w, 'a> {
@@ -110,8 +119,10 @@ pub(crate) struct TestArgs<'w, 'a> {
     pub format: Format,
     /// `--test-threads`: at most this many at once.
     pub threads: Option<u32>,
-    /// `--nocapture`: one at a time, output straight through.
+    /// `--nocapture`: one at a time, showing output.
     pub nocapture: bool,
+    /// `--show-output`: show output from passing and cached tests.
+    pub show_output: bool,
     pub deadline: Nanos,
     /// Whether `--deadline` was explicitly given on the command line (overrides `BLAZE_TEST_TIMEOUT`).
     pub deadline_explicit: bool,
@@ -127,6 +138,14 @@ pub(crate) struct TestArgs<'w, 'a> {
 }
 
 impl TestArgs<'_, '_> {
+    pub(crate) fn output_mode(&self) -> OutputMode {
+        match (self.nocapture, self.show_output) {
+            (true, _) => OutputMode::NoCapture,
+            (false, true) => OutputMode::Show,
+            (false, false) => OutputMode::Quiet,
+        }
+    }
+
     /// The width asked for: `--nocapture` or `BLAZE_TEST_PROCESSES=one` asks for one at a time,
     /// `--test-threads N` for `N`, else nothing (`parse` / `apply_env` refuse conflicting settings).
     pub(crate) fn asked_width(&self) -> Option<u32> {
@@ -256,6 +275,7 @@ pub(crate) fn parse<'w, 'a>(words: &'w [&'w str], alloc: Alloc<'a>) -> Result<Te
     let (mut only_ignored, mut include_ignored) = (false, false);
     let (mut fail_fast, mut no_fail_fast) = (false, false);
     let (mut benches, mut run_all, mut list, mut nocapture) = (false, false, false, false);
+    let mut show_output = false;
     let mut format: Option<Format> = None;
     let mut threads: Option<u32> = None;
     let mut bound: Option<Nanos> = None;
@@ -270,8 +290,9 @@ pub(crate) fn parse<'w, 'a>(words: &'w [&'w str], alloc: Alloc<'a>) -> Result<Te
             "--no-fail-fast" => no_fail_fast = true,
             "--list" => list = true,
             "--nocapture" | "--no-capture" => nocapture = true,
+            "--show-output" => show_output = true,
             "--benches" => benches = true,
-            "--run-all" => run_all = true,
+            "--run-all" | "--no-cache" => run_all = true,
             _ if !word.starts_with('-') => match filter {
                 Some(first) => return Err(TestArgsError::TwoFilters { first, second: word }),
                 None => filter = Some(word),
@@ -338,6 +359,7 @@ pub(crate) fn parse<'w, 'a>(words: &'w [&'w str], alloc: Alloc<'a>) -> Result<Te
         format: format.unwrap_or(Format::Text),
         threads,
         nocapture,
+        show_output,
         deadline: bound.unwrap_or(DEFAULT_DEADLINE),
         deadline_explicit: bound.is_some(),
         fail_fast: fail_fast_explicit.unwrap_or(FailFast::Off),
@@ -400,7 +422,7 @@ mod tests {
     use blaze_run::report::Format;
     use blaze_run::zygote::ProcessMode;
 
-    use super::{DEFAULT_DEADLINE, TestArgsError, apply_env, parse};
+    use super::{DEFAULT_DEADLINE, OutputMode, TestArgsError, apply_env, parse};
 
     /// What one argument list must give: the settings that matter, or the refusal.
     struct Row {
@@ -417,6 +439,7 @@ mod tests {
         run_all: bool,
         list: bool,
         format: Format,
+        output: OutputMode,
         /// The plan's width on an 8-core machine.
         width: u32,
         deadline: Nanos,
@@ -431,6 +454,7 @@ mod tests {
         run_all: false,
         list: false,
         format: Format::Text,
+        output: OutputMode::Quiet,
         width: 8,
         deadline: DEFAULT_DEADLINE,
         fail_fast: FailFast::Off,
@@ -463,10 +487,12 @@ mod tests {
             Row { words: &["--format=pretty"], want: Ok(PLAIN) },
             Row { words: &["--test-threads", "3"], want: Ok(Want { width: 3, ..PLAIN }) },
             Row { words: &["--test-threads=1"], want: Ok(Want { width: 1, ..PLAIN }) },
-            Row { words: &["--nocapture"], want: Ok(Want { width: 1, ..PLAIN }) },
-            Row { words: &["--no-capture", "--test-threads", "1"], want: Ok(Want { width: 1, ..PLAIN }) },
+            Row { words: &["--nocapture"], want: Ok(Want { width: 1, output: OutputMode::NoCapture, ..PLAIN }) },
+            Row { words: &["--show-output"], want: Ok(Want { output: OutputMode::Show, ..PLAIN }) },
+            Row { words: &["--no-capture", "--test-threads", "1"], want: Ok(Want { width: 1, output: OutputMode::NoCapture, ..PLAIN }) },
             Row { words: &["--benches"], want: Ok(Want { benches: true, ..PLAIN }) },
             Row { words: &["--run-all"], want: Ok(Want { run_all: true, ..PLAIN }) },
+            Row { words: &["--no-cache"], want: Ok(Want { run_all: true, ..PLAIN }) },
             Row { words: &["--deadline", "5"], want: Ok(Want { deadline: Nanos(5_000_000_000), ..PLAIN }) },
             Row { words: &["--deadline=2s"], want: Ok(Want { deadline: Nanos(2_000_000_000), ..PLAIN }) },
             Row { words: &["--deadline", "250ms"], want: Ok(Want { deadline: Nanos(250_000_000), ..PLAIN }) },
@@ -474,7 +500,6 @@ mod tests {
             Row { words: &["--no-fail-fast"], want: Ok(Want { fail_fast: FailFast::Off, ..PLAIN }) },
             // Refused by name, each with its own text.
             Row { words: &["--shuffle"], want: Err(TestArgsError::NotTaken { flag: "--shuffle" }) },
-            Row { words: &["--show-output"], want: Err(TestArgsError::NotTaken { flag: "--show-output" }) },
             Row { words: &["-q"], want: Err(TestArgsError::NotTaken { flag: "-q" }) },
             Row { words: &["--color", "never"], want: Err(TestArgsError::NotTaken { flag: "--color" }) },
             Row { words: &["-Zunstable-options"], want: Err(TestArgsError::NotTaken { flag: "-Zunstable-options" }) },
@@ -516,6 +541,7 @@ mod tests {
                     run_all: config.run_all,
                     list: args.list,
                     format: args.format,
+                    output: args.output_mode(),
                     width: config.width,
                     deadline: config.deadline,
                     fail_fast: config.fail_fast,

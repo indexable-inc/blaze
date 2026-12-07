@@ -54,7 +54,7 @@ use core::fmt::{self, Write};
 use blaze_own::{AVec, Alloc, Vec};
 
 use crate::plan::{Basis, Failure, Missed, NotKept, Outcome};
-use crate::result::{Ended, Failed, Finding, NotKeptWords, Refusal, Why};
+use crate::result::{Captured, Ended, Failed, Finding, NotKeptWords, Refusal, Why};
 use crate::{Hex, TestId};
 
 /// The step trace of a timed-out or failed end-to-end test (test.md C, piece 18's formatter).
@@ -831,6 +831,38 @@ fn json_str(out: &mut dyn Write, text: &str) -> fmt::Result {
     out.write_char('"')?;
     escape(out, text)?;
     out.write_char('"')
+}
+
+/// Reports the retained output of a passing test in the selected command format.
+pub fn passed_output(out: &mut dyn Write, format: Format, path: &str, output: Captured<'_>) -> fmt::Result {
+    if output.total == 0 {
+        return Ok(());
+    }
+    match format {
+        Format::Text => {
+            writeln!(out, "---- {path} output ----")?;
+            if output.cut() != 0 {
+                writeln!(out, "[{} earlier bytes omitted]", output.cut())?;
+            }
+            for chunk in output.tail.utf8_chunks() {
+                out.write_str(chunk.valid())?;
+                if !chunk.invalid().is_empty() {
+                    out.write_char('\u{FFFD}')?;
+                }
+            }
+            if !output.tail.ends_with(b"\n") {
+                out.write_char('\n')?;
+            }
+            Ok(())
+        }
+        Format::Json => {
+            out.write_str("{\"event\":\"output\",\"path\":")?;
+            json_str(out, path)?;
+            write!(out, ",\"omitted_bytes\":{},\"output\":", output.cut())?;
+            json_bytes(out, output.tail)?;
+            out.write_str("}\n")
+        }
+    }
 }
 
 fn json_bytes(out: &mut dyn Write, bytes: &[u8]) -> fmt::Result {

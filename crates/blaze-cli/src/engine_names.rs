@@ -3097,7 +3097,8 @@ fn finish<'a>(task: &EngineTask, krate: &str, shown_from: &str, implicit_entry_r
     // of the implicit `#[::std::main]` call (`blaze-scope` task/lower.rs), whose expansion is
     // stored in this `CrateScope` record. `Outline::surface()` omits plain fn bodies because
     // `blaze-file-items` does not know `Implicit::entry`, so record `definition_cell` for every
-    // top-level `fn main` in the crate root file.
+    // top-level `fn main` in the crate root file in this mode. Plain Rust binaries use the
+    // surface's declaration and body structure, which already track the entry root.
     if let Some(root_path) = implicit_entry_root {
         let root_file = Name::file(root_path.as_bytes());
         if let Some((root_outlined, root_record)) =

@@ -5090,6 +5090,7 @@ impl<'a> RunIds<'a> {
     }
 
     /// Every workspace body row as the [`WorkspaceBody`] it was made from, sorted by `item`, in `alloc`.
+    #[cfg(test)]
     pub(crate) fn workspace_rows<'b>(&self, alloc: Alloc<'b>) -> AVec<'b, WorkspaceBody> {
         let mut rows: AVec<'b, WorkspaceBody> = Vec::with_capacity_in(self.total_bodies as usize, alloc);
         self.for_each_body_row(|row| {
@@ -5097,6 +5098,36 @@ impl<'a> RunIds<'a> {
         });
         rows.sort_unstable_by_key(|r| r.item);
         rows
+    }
+
+    /// Only mount shards whose rows or check proofs may differ from the other table.
+    pub(crate) fn workspace_delta_rows<'b>(
+        &self,
+        other: &RunIds<'_>,
+        oracle: &dyn ReuseOracle,
+        alloc: Alloc<'b>,
+    ) -> Result<AVec<'b, WorkspaceBody>, TableError> {
+        let changed = oracle.changed_page_mask().filter(|(bits, _)| self.page_bits == *bits && other.page_bits == *bits);
+        let mut rows = Vec::new_in(alloc);
+        for (slot, dir) in self.shards.dir().iter().enumerate() {
+            if let Some((_, changed)) = changed
+                && other.shards.dir_row(dir.bucket).is_some_and(|prior| prior.key == dir.key)
+                && dir.page_mask.iter().zip(changed).all(|(&pages, edited)| pages & edited == 0)
+            {
+                continue;
+            }
+            let shard = self.shards.mount_slot(slot)?;
+            for bytes in shard.bodies.chunks_exact(BODY_ROW) {
+                let row = body_row_verified(bytes);
+                rows.push(WorkspaceBody { item: row.item, check: row.check, text: row.text, file: row.file });
+            }
+        }
+        rows.sort_unstable_by_key(|row| row.item.0);
+        Ok(rows)
+    }
+
+    pub(crate) fn workspace_body_key(&self, item: ItemKey) -> Option<ContentId> {
+        self.body(item).map(|row| row.key)
     }
 
     /// Every workspace body row with its key and verdict, sorted by `item`, in `alloc`.

@@ -56,10 +56,14 @@ fn fn_text_prefix_stops_at_the_definition_block() {
     for (text, detail) in [
         ("fn f();", ItemDetail::Fn { body_holds_items: false }),
         ("const X: u8 = { 1 };", ItemDetail::Const { body_holds_items: false }),
-        ("static X: u8 = { 1 };", ItemDetail::Static { body_holds_items: false }),
     ] {
         assert_eq!(signature(text).view().fn_text_prefix(detail), Ok(None), "{text}");
     }
+    let text = "static X: u8 /* = */ = { 1 };";
+    assert_eq!(
+        signature(text).view().fn_text_prefix(ItemDetail::Static { body_holds_items: false }),
+        Ok(Some("static X: u8 /* = */ ".len() as u32)),
+    );
 }
 
 fn dump_of(l: &Lowered<'_, '_>) -> String {

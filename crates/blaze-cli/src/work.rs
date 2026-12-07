@@ -25,7 +25,7 @@ pub const SYNTAX: u16 = 1;
 /// E0761). Its arguments are the two paths.
 pub const MODULE_AT_BOTH: u16 = 4;
 
-const OUT_DOMAIN: &str = "blaze-cli parts out 1";
+const OUT_DOMAIN: &str = "blaze-cli parts out 2";
 pub(crate) const FILE_SURFACE_PHYSICAL_DOMAIN: &str = "blaze-cli file surface with physical path 1";
 
 /// The finding number of a task's typed failure, filed as its answer: its one argument is the
@@ -1344,11 +1344,11 @@ impl From<bstd::fs::FsError> for Unread {
     }
 }
 
-/// What a reader of a parts list sees: the parts' names, how each is found and where.
+/// The parts' names and how each is found. The record carries their current display positions.
 pub(crate) fn parts_out(parts: &[Part]) -> ContentId {
     let mut h = blaze_ids::Hasher::new(OUT_DOMAIN);
     for part in parts {
-        h.update(&[u8::try_from(part.name.kind.index()).unwrap_or(u8::MAX)]).update(&part.name.subject.0).update(&part.place.to_le_bytes());
+        h.update(&[u8::try_from(part.name.kind.index()).unwrap_or(u8::MAX)]).update(&part.name.subject.0);
         match part.locate {
             Locate::Source(id) => h.update(&[0]).update(&id.0),
             Locate::File { edition } => h.update(&[1, edition]),

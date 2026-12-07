@@ -7,8 +7,6 @@
 //! `test sim::result::every_result_round_trips ... ok`,
 //! `test sim::result::every_cut_of_a_record_is_refused ... ok`,
 //! `test sim::result::a_failure_beside_a_pass_is_one_flaky_finding ... ok`.
-
-
 use super::key;
 use crate::plan::{Address, Failure, NotKept};
 use crate::postings::FnName;
@@ -29,7 +27,7 @@ const fn key_const(n: u8) -> [u8; 32] {
 }
 
 fn pass(run: u64, kept: Result<(), NotKept>) -> Passed {
-    Passed { run: CheckoutKey(key(run)), micros: 1_234, kept }
+    Passed { run: CheckoutKey(key(run)), micros: 1_234, kept, output: None }
 }
 
 fn failed<'r>(run: u64, ended: Ended<'r>, output: Captured<'r>) -> Verdict<'r> {
@@ -40,6 +38,7 @@ fn failed<'r>(run: u64, ended: Ended<'r>, output: Captured<'r>) -> Verdict<'r> {
 /// with no output, a short output and an output over the cap.
 fn table<'r>(short: &'r [u8], long: &'r [u8], refused: &'r str) -> Vec<Verdict<'r>> {
     let mut out = vec![Verdict::Pass(pass(1, Ok(())))];
+    out.push(Verdict::Pass(Passed { output: Some(key(5)), ..pass(1, Ok(())) }));
     for why in [
         NotKept::Clock,
         NotKept::Network,
@@ -77,12 +76,11 @@ fn table<'r>(short: &'r [u8], long: &'r [u8], refused: &'r str) -> Vec<Verdict<'
     out
 }
 
-/// A record is read back as the value written (canonical machine-free 16-byte `BZTR` v2 for
-/// `Slot::Pass`, full local metadata for `Slot::Failure`), and writes the same bytes again
-/// (rule 26).
+/// A pass keeps its optional capture and a failure keeps its local metadata. Reopening and
+/// writing either record again gives the same bytes (rule 26).
 #[test]
 fn every_result_round_trips() {
-    assert_eq!(VERSION, 2);
+    assert_eq!(VERSION, 3);
     assert_eq!(PASS_LEN, 16);
     let long = vec![b'y'; OUTPUT_CAP + 1_000];
     let refused = "/Users/someone/.ssh/known_hosts";
@@ -91,8 +89,10 @@ fn every_result_round_trips() {
         let opened = open(bytes.as_slice()).expect("written bytes open");
         match value {
             Verdict::Pass(p) => {
-                assert_eq!(bytes.len(), PASS_LEN);
-                assert_eq!(opened, Verdict::Pass(Passed::canonical(p.kept)));
+                if p.output.is_none() {
+                    assert_eq!(bytes.len(), PASS_LEN);
+                }
+                assert_eq!(opened, Verdict::Pass(Passed { output: p.output, ..Passed::canonical(p.kept) }));
             }
             Verdict::Fail(_) => {
                 assert_eq!(opened, value);
@@ -114,8 +114,8 @@ fn every_result_round_trips() {
     assert_eq!(crate::result::capped(&huge).len(), TEXT_CAP);
 }
 
-/// Every prefix of every record is refused as too short or of the wrong length, never read as
-/// another value; a byte its form does not allow is refused by its place.
+/// Every prefix and suffix extension of every record is refused, and a byte its form does
+/// not allow is refused by its place.
 #[test]
 fn every_cut_of_a_record_is_refused() {
     let long = vec![b'y'; OUTPUT_CAP + 10];
@@ -130,18 +130,16 @@ fn every_cut_of_a_record_is_refused() {
                 bytes.len()
             );
         }
-        // One more byte is the wrong length too.
         let mut more = bytes.to_vec();
         more.push(0);
         assert!(matches!(open(&more), Err(ResultError::Length { .. })));
     }
-    // Canonical 16-byte BZTR v2 pass: padding bytes (10..16) that are not zero, an unknown kind
-    // (byte 8), an unknown kept reason (byte 9): each named by its byte.
+    // Unknown kind, kept reason, or output tag, and nonzero padding are named by byte.
     let pass = Verdict::Pass(pass(1, Ok(()))).encode(blaze_own::testing::heap().alloc()).expect("a pass encodes");
     assert_eq!(pass.len(), PASS_LEN);
     let mut bad = pass.as_slice().to_vec();
-    bad[10] = 1;
-    assert_eq!(open(&bad), Err(ResultError::NotZero { at: 10 }));
+    bad[10] = 2;
+    assert_eq!(open(&bad), Err(ResultError::Tag { at: 10, byte: 2 }));
     let mut bad = pass.as_slice().to_vec();
     bad[15] = 1;
     assert_eq!(open(&bad), Err(ResultError::NotZero { at: 15 }));

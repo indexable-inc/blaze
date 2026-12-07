@@ -482,6 +482,7 @@ fn config(width: u32) -> LoopConfig<'static> {
     LoopConfig {
         plan: Config { width, deadline: BUDGET, run_all: false, ignored: Ignored::Skip, benches: false, filter: Filter::All, skip: &[], fail_fast: blaze_run::plan::FailFast::Off },
         style: Style::text(80, false),
+        output: crate::test_args::OutputMode::Quiet,
         list: false,
         run: CheckoutKey([1; 32]),
         suites: 1,

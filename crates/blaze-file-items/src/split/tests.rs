@@ -158,16 +158,18 @@ fn join_equals_split_from_any_starts() {
 /// On every file of library/, join from `chunk_starts` at 2, 7 and 18 chunks is the split.
 #[test]
 fn join_equals_split_on_library() {
-    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../library");
+    let workspace = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).ancestors().nth(2).unwrap();
+    let root = workspace.join("library");
     let mut stack = StdVec::from([root.clone()]);
     let mut files = 0usize;
     while let Some(dir) = stack.pop() {
-        for entry in std::fs::read_dir(&dir).unwrap_or_else(|e| panic!("{}: {e}", dir.display())).flatten() {
+        for entry in std::fs::read_dir(&dir).unwrap_or_else(|e| panic!("{}: {e}", dir.display())) {
+            let entry = entry.unwrap_or_else(|e| panic!("{}: {e}", dir.display()));
             let path = entry.path();
-            if path.is_dir() {
+            if entry.file_type().unwrap_or_else(|e| panic!("{}: {e}", path.display())).is_dir() {
                 stack.push(path);
             } else if path.extension().is_some_and(|it| it == "rs") {
-                let Ok(text) = std::fs::read_to_string(&path) else { continue };
+                let text = std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
                 for chunks in [2, 7, 18] {
                     let starts = super::chunk_starts(&text, chunks, blaze_own::testing::heap().alloc());
                     joined_equals_split(&text, &starts).unwrap_or_else(|why| panic!("{}: {why}", path.display()));

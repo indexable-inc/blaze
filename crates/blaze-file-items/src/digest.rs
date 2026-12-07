@@ -76,8 +76,9 @@ pub trait Feed {
 
 /// Tokens, but where a macro may read the layout (crate docs, "Identity", rule 21): an entry whose
 /// own tokens call a macro or carry an attribute that is no inert built-in one
-/// ([`ItemFlags::MACRO_CALL`]) is fed by its bytes, since `stringify!`, `line!`, a proc macro's
-/// `Span::source_text` and its spans' lines read what tokens leave out.
+/// ([`ItemFlags::MACRO_CALL`]) is fed by its bytes. The expander tracks adjacency beyond the
+/// parser's punctuation joints: for example, `stringify!(a+b)` and `stringify!(a + b)` can print
+/// differently. Eager position macros can also observe a change in trivia before a call.
 pub struct ByTokens;
 
 /// Every entry by its bytes: the planted control (tests/outline/token_keys.rs), the keys as they were

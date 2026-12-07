@@ -22,9 +22,8 @@ use crate::work::{self, Record};
 pub(crate) const WHOLE: Cell = Cell([0; 16]);
 
 /// An outline's second cell: its file's surface (blaze-file-items `Outline::surface`, the
-/// outline record's `Surface` part), what name resolution reads of the file. A comment or a
-/// body's statement moves the outline's [`WHOLE`] cell and leaves this one, so a crate's names,
-/// which read only this, are not entered for it.
+/// outline record's `Surface` part), what name resolution reads of the file. Comments and
+/// ordinary body statements leave this cell unchanged.
 pub(crate) const SURFACE: Cell = Cell([1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
 
 /// An outline's third cell: its file's heads, every `Signature` part of its record (signature.rs:
@@ -152,11 +151,8 @@ pub(crate) const CELLS: Cell = Cell([3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0
 /// so no downstream `Names` task re-enters.
 pub(crate) const EXPORTS: Cell = Cell([4, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
 
-/// An outline's raw-bytes cell (`data_include::data_out(bytes)`, from `FileItemsView::file`): what
-/// a data-include reader (`include_str!`, `include_bytes!`, body `include!`) reads when its target
-/// file is ALSO outlined as a Rust source module. A comment or whitespace edit leaves [`WHOLE`],
-/// [`SURFACE`] and [`HEADS`] unchanged while moving [`DATA`], so data-include readers re-enter
-/// without unnecessarily invalidating Rust-module readers.
+/// An outline's raw-bytes cell (`data_include::data_out(bytes)`, from `FileItemsView::file`):
+/// what position-aware macros and data includes read when their target is a Rust source file.
 pub(crate) const DATA: Cell = Cell([5, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
 
 /// The surface digest an outline record lists (its `Surface` part's source), or `None` for a

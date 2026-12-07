@@ -247,9 +247,9 @@ pub(crate) fn source_read<'n>(records: &'n Records<'n>, subjects: &Subjects, rea
     }
 }
 
-/// The whole physical file (`Kind::FileItems`, `WHOLE`) for a crate/file whose raw text was read
+/// The physical file's raw bytes (`Kind::FileItems`, `DATA`) for a crate/file whose text was read
 /// (e.g. to compute `line!()`/`column!()` coordinates in a head or body). Moving a line in that
-/// file moves its `FileItems` `WHOLE` cell and invalidates every cached head or body that observed
+/// file moves its `DATA` cell and invalidates every cached head or body that observed
 /// its line/column positions, even when the file's surface digest (`Section::Items`) is unchanged.
 fn file_cell<'n>(records: &'n Records<'n>, subjects: &Subjects, prefix: [u8; 8], file: u32) -> Result<Option<CellId>, Unplaced> {
     if prefix == blaze_scope::BUILTIN_PREFIX {
@@ -264,7 +264,7 @@ fn file_cell<'n>(records: &'n Records<'n>, subjects: &Subjects, prefix: [u8; 8],
                 bytes[..8].copy_from_slice(&prefix);
                 Unplaced { key: LibKey(blaze_ids::ContentId(bytes)), why: UnplacedWhy::NoOutline { file } }
             })?;
-        return Ok(subjects.get(row).map(|subject| CellId { of: subject.slot, cell: WHOLE }));
+        return Ok(subjects.get(row).map(|subject| CellId { of: subject.slot, cell: crate::engine_tasks::DATA }));
     }
     let mut bytes = [0u8; 32];
     bytes[..8].copy_from_slice(&prefix);

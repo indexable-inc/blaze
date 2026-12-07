@@ -220,6 +220,7 @@ fn request(tape: &Tape, world: &mut World, plant: Plant) -> Result<Seen, Broke> 
     let config = LoopConfig {
         plan: Config { width, deadline: DEADLINE, run_all: false, ignored: Ignored::Skip, benches: false, filter: Filter::All, skip: &skip, fail_fast: blaze_run::plan::FailFast::Off },
         style: Style::text(80, false),
+        output: crate::test_args::OutputMode::Quiet,
         list: false,
         run: CheckoutKey([world.requests; 32]),
         suites: 1,

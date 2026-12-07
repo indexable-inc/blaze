@@ -124,6 +124,21 @@ fn an_entry_that_calls_a_macro_keeps_its_bytes() {
     println!("token keys: a comment in a macro's fn moved it alone");
 }
 
+#[test]
+fn macro_input_spacing_and_tokens_move_its_key() {
+    use parser::token_key::{adjacency_digest, token_digest};
+
+    let original = "emit!(a+b);";
+    let spaced = "emit!(a + b);";
+    let edited = "emit!(a+c);";
+    let edition = parser::Edition::Edition2024;
+    assert_eq!(token_digest(original, edition).unwrap(), token_digest(spaced, edition).unwrap());
+    assert_ne!(adjacency_digest(original, edition).unwrap(), adjacency_digest(spaced, edition).unwrap());
+    let digest = |text| parse(text).items()[0].hash;
+    assert_ne!(digest(original), digest(spaced));
+    assert_ne!(digest(original), digest(edited));
+}
+
 /// TWINS BY ORDINAL: two `impl S` blocks are told apart by their ordinal, no offset. An `impl S`
 /// inserted before the second moves the second's ordinal from 1 to 2, and with it its member's
 /// chain; the first keeps both. CONTROL: an `impl U` inserted there (another head) moves neither.

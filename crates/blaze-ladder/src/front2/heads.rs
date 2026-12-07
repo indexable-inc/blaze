@@ -1775,7 +1775,7 @@ fn const_unstable_of_view(v: &View<'_>) -> Result<Option<Unstable>, Why> {
 pub struct FnHead<'n> {
     pub lib: LibKey,
     pub text: &'n str,
-    /// Bytes before the body's opening brace, or `None` when the head checks the whole item.
+    /// Bytes before the function body or static initializer delimiter, or `None` for the whole item.
     pub text_prefix: Option<u32>,
     /// True when `text` is synthesized by the front end (e.g. RFC 3681 field defaults `const _: T = v;`)
     /// rather than borrowed from a source item in `names`, so the head record embeds the text inline.
