@@ -606,6 +606,7 @@ function renderBar(href: (p: string) => string, ycSvg: string, here: 'home' | 'c
       </span>
     </div>
     <nav class="bar-links" aria-label="Primary">
+      <a class="lnk hud-chip" href="${esc(href('/paper.pdf'))}">Paper</a>
       ${charter}
       <a class="lnk hud-chip" href="https://github.com/indexable-inc/blaze" target="_blank" rel="noopener noreferrer">GitHub<span class="chip-ext" aria-hidden="true">↗</span></a>${here === 'home' ? `\n      ${soundKey('hud-chip bar-sound')}` : ''}
       ${pianoKey('hud-chip bar-piano', here === 'home' ? 'data-tip' : 'title')}
@@ -1011,6 +1012,7 @@ ${renderDefs()}
     <div class="footer-in">
       <a class="logo foot-logo lnk" href="#top" aria-label="blaze: back to the top">${flame(2, 'logo-flame')}<span class="logo-word" aria-hidden="true">blaze</span></a>
       <span class="footer-links">
+        <a class="lnk" href="${esc(href('/paper.pdf'))}">Paper</a>
         <a class="lnk" href="${esc(href('/charter'))}">Charter</a>
         <a class="lnk" href="https://github.com/indexable-inc/blaze" target="_blank" rel="noopener noreferrer">GitHub</a>
       </span>
@@ -1116,6 +1118,7 @@ ${renderDefs()}
     ${dither('dither-foot')}
     <span class="footer-links">
       <a class="lnk" href="${esc(href('/'))}">← blaze</a>
+      <a class="lnk" href="${esc(href('/paper.pdf'))}">Paper</a>
     </span>
     <span class="footer-copy">&copy; 2026 Indexable, Inc.</span>
   </footer>

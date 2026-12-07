@@ -26,7 +26,7 @@ export const ASSETS = buildJson.assets;
 export function assetHeaders(res: Response, path = ''): Response {
 	const out = new Response(res.body, res);
 	out.headers.set(ASSETS_HEADER, ASSETS);
-	out.headers.set('content-security-policy', csp({ wasm: path === GRAPH, localViewer: path === EXPLORE }));
+	out.headers.set('content-security-policy', csp({ wasm: path === GRAPH, localViewer: path === EXPLORE, pdf: path.endsWith('.pdf') }));
 	out.headers.set('x-content-type-options', 'nosniff');
 	out.headers.set('referrer-policy', 'strict-origin-when-cross-origin');
 	// PowerShell `irm https://ix.dev/blaze/install.ps1 | iex` and browsers both expect UTF-8 plain text.
