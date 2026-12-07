@@ -38,12 +38,12 @@ import { BEG, BIRD_CREEP, CHASE, DIG, EXCITED, HAPPY, HOPEFUL, JUMP, LEAN, NUDGE
 import { type BirdMove, MOVES_S, TRUST, birdAbout, birdEvents, birdEye, birdFid, birdLeaving, birdLegs, birdPose, groundBirds, robotVisitClear, robotVisitFlight } from './birds';
 import { Hull, WHO_HULL, boneBalls, boneSupport, floorUnder } from './hull';
 import { SQ_ASKS, type SqAsk, type SqSound, Squirrel, isSqAsk } from './squirrel';
-import { WORKS_ACTS, WORKS_ASK, type Works, type WorksAsk, newWorks, worksArms, worksBeat, worksCarry, worksDue, worksHeld, worksSoft, worksStep, worksUnderWay } from './projects';
+import { WORKS_ACTS, WORKS_ASK, type Works, type WorksAsk, newWorks, roofStands, worksArms, worksBeat, worksCarry, worksDue, worksHeld, worksSoft, worksStep, worksUnderWay } from './projects';
 import { airSolids } from './flow';
 import { PITCH, inFrame } from './frames';
 import { type Collider, colliderDist } from './ivy';
 import { ARM_BALLS, ARM_RS, type Around, BARREL_R, type Ball, FOX_FEET, FOX_SPINE, Give, HEAD_AT, HEAD_HALF, HEAD_RS, SELF_GAP, armClear, armRoom, barrelDist, bodySolids, foxRoom, pushOut, selfPush, solidDist3, toLocal } from './body';
-import { DESK, DESK_YAW, FINDS, FLOOR, FOX, FOX_PRINT, type FindName, M, PLACES, POOLS, PRINTS, ROBOT, SCREEN, SOLIDS, STOVE, SURFACES, TOP_DEPTH, type Leap, type Level, type PerchSpot, type Solid, drawnGroundAt, groundAt, grows, heightAt, hopRoute, hopsFrom, levelOf, ivySolids, onDesk, pathAt, printTake, slabAt, topAt, wireAt } from './world';
+import { DESK, DESK_YAW, FINDS, FLOOR, FOX, FOX_PRINT, type FindName, M, PLACES, POOLS, PRINTS, ROBOT, SCREEN, SOLIDS, STOVE, SURFACES, TOP_DEPTH, type Leap, type Level, type PerchSpot, type Solid, drawnGroundAt, groundAt, grows, heightAt, hopRoute, hopsFrom, levelOf, ivySolids, onDesk, pathAt, printTake, slabAt, topAt, underNestRoof, wireAt } from './world';
 
 export const DT = 1 / 60;
 /** The fire story's beats, in seconds of its own clock. */
@@ -9010,7 +9010,8 @@ export class Sim {
 	 */
 	windOn(x: number, z: number): { dir: readonly [number, number]; push: number; gust: number } {
 		const w = windHere(x, z, this.time, this.wx.wind, this.wx.windDir);
-		return { dir: w.dir, push: w.push, gust: clamp((w.push - 0.25) * 0.35) };
+		const push = roofStands(this) && underNestRoof(x, FLOOR + 0.4, z) ? w.push * 0.35 : w.push;
+		return { dir: w.dir, push, gust: clamp((push - 0.25) * 0.35) };
 	}
 	flashAt = -1e9;
 	private flashed = false;
@@ -10113,7 +10114,9 @@ export class Sim {
 	 * when first asked (the crowns are laid with the world).
 	 */
 	dryPlace(who: 'robot' | 'fox'): Spot | null {
-		if (!this.dry) {
+		const roof = roofStands(this);
+		if (!this.dry || this.dryRoof !== roof) {
+			this.dryRoof = roof;
 			const find = (w: Walker, r: number, h: number, face: number, by: Spot | null): Spot | null => {
 				let best: Spot | null = null;
 				let bs = 0.4;
@@ -10123,7 +10126,7 @@ export class Sim {
 						// (A little for being near the middle of the pad: of two places as dry, the one that is seen.)
 						// (And on the stone: past the pad's near edge the grass would hide them.)
 						// The second of them keeps by the first.
-						const score = shelterAt(x, h, z) - 0.04 * Math.hypot(x + 0.6, z - 2.4) - 0.6 * Math.max(0, z - 3.45) - (by ? 0.2 * Math.hypot(x - by.x, z - by.z) : 0);
+						const score = shelterAt(x, h, z, roof) - 0.04 * Math.hypot(x + 0.6, z - 2.4) - 0.6 * Math.max(0, z - 3.45) - (by ? 0.2 * Math.hypot(x - by.x, z - by.z) : 0);
 						if (score <= bs || !w.grid.open(x, z) || !clear(x, z, r + 0.06, this.solids)) continue;
 						if (inWater(x, z, 1) || inWater(x + r, z, 1) || inWater(x - r, z, 1) || inWater(x, z + r, 1) || inWater(x, z - r, 1) || hidesFire(x, z, r, h)) continue;
 						if (by && Math.hypot(x - by.x, z - by.z) < 0.85) continue;
@@ -10139,6 +10142,7 @@ export class Sim {
 		return this.dry[who];
 	}
 	private dry: { robot: Spot | null; fox: Spot | null } | null = null;
+	private dryRoof = false;
 	/** A free place to nose about: anywhere open that is not too near the robot. */
 	somewhere(w: Walker): P2 | null {
 		for (let i = 0; i < 24; i++) {

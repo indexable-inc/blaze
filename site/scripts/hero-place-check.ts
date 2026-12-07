@@ -126,7 +126,7 @@ function seen(x: number, z: number, half: number, y0: number, y1: number) {
 		let hid = 0;
 		let by = '';
 		for (const s of solids) {
-			if (s.x + s.z <= x + z || s.name === 'works-feeder') continue;
+			if (s.x + s.z <= x + z || s.name === 'works-feeder' || s.name === 'works-roof') continue;
 			const a = area(meet(box, rectOf(project[i], solidPts(s)))) / Math.max(1e-9, area(box));
 			if (a > hid) [hid, by] = [a, s.name];
 		}
@@ -240,8 +240,21 @@ export function worksPlaces(): { stands: Stand[]; things: Thing[] } {
 	}
 	for (const [name, ps] of by) {
 		const part = PARTS.find((p) => p.name === name);
-		const ends = part?.hands === 2 ? [ps[0], ps[Math.floor(ps.length / 2)], ps.at(-1) as [number, number]] : [ps.reduce((a, p) => [a[0] + p[0] / ps.length, a[1] + p[1] / ps.length], [0, 0])];
-		const r = name === 'tray' ? Math.hypot(FEEDER.tray.hx, FEEDER.tray.hz) : name === 'tin' ? FEEDER.tin.r : name === 'vane' ? WORKS.spinner.vane.r : name === 'baffle' ? WORKS.baffle.r : 0.05;
+		const ends = part?.hands === 2 && part.len > 0 ? [ps[0], ps[Math.floor(ps.length / 2)], ps.at(-1) as [number, number]] : [ps.reduce((a, p) => [a[0] + p[0] / ps.length, a[1] + p[1] / ps.length], [0, 0])];
+		const r =
+			name === 'tray'
+				? Math.hypot(FEEDER.tray.hx, FEEDER.tray.hz)
+				: name === 'tin'
+					? FEEDER.tin.r
+					: name === 'vane'
+						? WORKS.spinner.vane.r
+						: name === 'baffle'
+							? WORKS.baffle.r
+							: name === 'roofBrace'
+								? 0.14
+								: name === 'roofSheet'
+									? 0.28
+									: 0.05;
 		ends.forEach((p, j) => things.push({ name: ends.length > 1 ? `${name}${['A', 'M', 'B'][j]}` : name, x: p[0], z: p[1], h: 0.1, r, of: part?.at ?? null }));
 	}
 	return { stands, things };

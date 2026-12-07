@@ -30,8 +30,8 @@ export const BONE = {
 	sqBody: 63, sqHead: 64, sqTailA: 65, sqTailB: 66, sqTailC: 67, sqFore: 68, sqHind: 69, sqNut: 70, sqCrumbs: 71,
 	// What the robot builds (projects.ts), each part on its own bone wherever it is (on the scrap heap, in its hands,
 	// laid out at its place, fitted): the bird feeder's post, tray, seed tin and seeds; the wind spinner's mast and vane;
-	// the squirrel baffle's old pan; 79.. the later works.
-	feederPost: 72, feederTray: 73, feederTin: 74, feederSeeds: 75, spinMast: 76, spinVane: 77, bafflePan: 78,
+	// the squirrel baffle's old pan; the nest roof's post, bracket arm and pitched awning sheet; 82.. the later works.
+	feederPost: 72, feederTray: 73, feederTin: 74, feederSeeds: 75, spinMast: 76, spinVane: 77, bafflePan: 78, roofPost: 79, roofBrace: 80, roofSheet: 81,
 } as const;
 /** How many bones a frame has (engine.ts uploads them, shaders.wgsl.ts reads them): `BONE`, `WORLD_BONE` and rig.ts `ABONE` all fit under it. */
 export const BONES = 88;
@@ -259,7 +259,30 @@ export const WORKS = {
 	// The squirrel baffle: an old wide metal pan inverted and clamped round the feeder post (`y`: crown height over
 	// FLOOR, `r`: dome rim radius, `h`: dome depth, `collar`: split iron collar depth under its crown).
 	baffle: { y: 0.535, r: 0.145, h: 0.075, collar: 0.04 },
+	// The nest roof: a flanged iron post planted on the stone beside the fox's nest (clear of the kettle stand and the
+	// fox's ways), a forged cantilever bracket bolted to its top, and a pitched corrugated-tin and timber-batten roof
+	// awning reaching out along `yaw` over the nest, high enough for the fox to sit under and open to the eye.
+	roof: { x: -1.4, z: 2.08, len: 0.88, r: 0.024, foot: 0.044, yaw: -2.063, pitch: 0.14, brace: { len: 0.46, drop: 0.22 }, sheet: { x0: -0.04, x1: 0.88, z0: -0.38, z1: 0.2, t: 0.024 } },
 } as const;
+/** Height of the fitted nest roof's underside at (x, z), or null outside its awning footprint (projects.ts `roofStands`). */
+export function nestRoofTop(x: number, z: number): number | null {
+	const r = WORKS.roof;
+	const s = r.sheet;
+	const c = Math.cos(r.yaw);
+	const sn = Math.sin(r.yaw);
+	const dx = x - r.x;
+	const dz = z - r.z;
+	const lx = dx * c - dz * sn;
+	const lz = dx * sn + dz * c;
+	const cosP = Math.cos(r.pitch);
+	if (lx < s.x0 * cosP || lx > s.x1 * cosP || lz < s.z0 || lz > s.z1) return null;
+	return FLOOR + r.len + lx * Math.tan(r.pitch);
+}
+/** Whether (x, y, z) lies under the fitted nest roof's awning. */
+export function underNestRoof(x: number, y: number, z: number): boolean {
+	const top = nestRoofTop(x, z);
+	return top !== null && y < top;
+}
 /**
  * The scrap heap as drawn, from its foot: a mound of earth, a blob of these radii sat on the ground and pushed out by
  * `bump`; and in it a pipe end (along its local y from 0), a wheel stood on edge (its axle along its local y; the rim
@@ -459,10 +482,11 @@ export const SOLIDS: Solid[] = [
 	...DRUMS.map((d) => (d.tilt > 1 ? boxed('drum-lying', d.x - 0.46, d.z, 0.48, 0.33, 0, 0.64) : round('drum', d.x, d.z, 0.33, 0.92))),
 	round('stove', STOVE[0], STOVE[2], 0.25, 0.75),
 	round('post', POST[0], POST[2], 0.22, 3.4),
-	// The robot's works (`WORKS`): the feeder's post by its foot plate (from the first, so no way is ever planned
-	// through where it will stand), and the scrap heap. (The spinner has none: out on the open grass, the walkers go
-	// round its mast once it stands, as they go round the parts laid out, projects.ts `worksSoft`.)
+	// The robot's works (`WORKS`): the feeder's post and the nest roof's post by their foot plates (from the first, so
+	// no way is ever planned through where they will stand), and the scrap heap. (The spinner has none: out on the open
+	// grass, the walkers go round its mast once it stands, as they go round the parts laid out, projects.ts `worksSoft`.)
 	round('works-feeder', WORKS.feeder.x, WORKS.feeder.z, WORKS.feeder.foot, FLOOR + WORKS.feeder.len + WORKS.feeder.tray.t),
+	round('works-roof', WORKS.roof.x, WORKS.roof.z, WORKS.roof.foot, FLOOR + WORKS.roof.len),
 	round('heap', WORKS.heap.x, WORKS.heap.z, WORKS.heap.r, heightAt(WORKS.heap.x, WORKS.heap.z) + WORKS.heap.h),
 	...LOGS.map(([x, z, yaw, len]) => boxed('pipe-lying', x + (Math.cos(yaw) * len) / 2, z - (Math.sin(yaw) * len) / 2, len / 2, 0.18, yaw, 0.34)),
 	round('husk-terminal', HUSKS.terminal[0], HUSKS.terminal[1], 0.5, 0.7),
@@ -1892,6 +1916,36 @@ function worksMesh(mb: Mesh) {
 		mb.at(chain(translate(0, 0.014, r - 0.004), rotX(-0.18)), () => {
 			mb.box([0, 0, 0.022], [0.022, 0.008, 0.044], { col: C.rustDark, mat: MAT.iron });
 		});
+	});
+	// The nest roof: a flanged iron post, a forged cantilever bracket bolted to its top, and a pitched corrugated-tin
+	// and timber-batten roof awning reaching out over the fox's nest.
+	const rf = WORKS.roof;
+	mb.with({ bone: BONE.roofPost }, () => {
+		mb.lathe([[rf.foot, 0], [rf.foot, 0.014], [rf.r + 0.008, 0.024], [rf.r, 0.036], [rf.r, rf.len - 0.014], [rf.r + 0.015, rf.len - 0.012], [rf.r + 0.015, rf.len], [0, rf.len]], 10, { col: C.rust, mat: MAT.iron, param: 170 });
+	});
+	mb.with({ bone: BONE.roofBrace }, () => {
+		const b = rf.brace;
+		const tipY = b.len * Math.tan(rf.pitch) - 0.014;
+		mb.lathe([[rf.r + 0.016, -0.025], [rf.r + 0.016, 0.01], [0, 0.01], [0, -0.025]], 10, { col: C.ironDark, mat: MAT.iron, param: 140 });
+		mb.tube([[0, -0.012, 0], [b.len, tipY, 0]], 0.015, 6, { col: C.rustDark, mat: MAT.iron });
+		mb.tube([[0, -b.drop, 0], [b.len * 0.84, tipY * 0.84 - 0.004, 0]], 0.013, 6, { col: C.rust, mat: MAT.iron });
+		mb.box([b.len * 0.45, tipY * 0.45 - 0.006, 0], [0.024, 0.018, 0.24], { col: C.woodDark, mat: MAT.wood });
+	});
+	mb.with({ bone: BONE.roofSheet }, () => {
+		const s = rf.sheet;
+		const len = s.x1 - s.x0;
+		const wid = s.z1 - s.z0;
+		const cx = (s.x0 + s.x1) / 2;
+		const cz = (s.z0 + s.z1) / 2;
+		// Two timber battens underneath, a salvaged corrugated iron sheet across them, and rusted trim along the eaves.
+		for (const bx of [s.x0 + 0.12, s.x1 - 0.14]) mb.box([bx, 0.008, cz], [0.036, 0.016, wid - 0.04], { col: C.wood, mat: MAT.wood });
+		mb.box([cx, 0.018, cz], [len, 0.012, wid], { col: C.ironPale, mat: MAT.iron, param: 90 });
+		for (let i = 0; i < 6; i++) {
+			const rz = s.z0 + 0.05 + (i / 5) * (wid - 0.1);
+			mb.box([cx, 0.025, rz], [len - 0.01, 0.007, 0.022], { col: i % 2 === 0 ? C.rust : C.iron, mat: MAT.iron, param: 140 });
+		}
+		mb.box([s.x0 + 0.01, 0.019, cz], [0.022, 0.018, wid + 0.01], { col: C.rustDark, mat: MAT.iron });
+		mb.box([s.x1 - 0.01, 0.019, cz], [0.022, 0.018, wid + 0.01], { col: C.rustDark, mat: MAT.iron });
 	});
 	// The heap: a low mound of earth and moss with a pipe end, a wheel stood on edge, a plank and an old tin in it.
 	const h = WORKS.heap;
