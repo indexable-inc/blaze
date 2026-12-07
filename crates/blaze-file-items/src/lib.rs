@@ -188,6 +188,7 @@ extern crate std;
 
 // D189's surface pass: a body call's path and input, a block `use`'s bindings, by tokens.
 pub mod body_paths;
+mod bp_tree;
 mod chain;
 mod digest;
 mod flags;
@@ -206,6 +207,7 @@ use blaze_surface::{
 };
 
 pub use blaze_ids::ContentId;
+pub use bp_tree::{BpTree, BpTreeBuilder, BpTreeError, BpTreeView};
 pub use chain::{CHAIN_DOMAIN, chain_at, head_of, item_chain};
 pub use header::{GenericsError, HeaderError, ImplHeader, declared_lifetimes, impl_header, impl_may_dangle_params};
 pub use walk::Bodies;
@@ -536,6 +538,8 @@ pub fn syntax_kind(syntax: u16) -> SyntaxKind {
 /// `FileItems` record ([`Outline::to_file_items`]).
 pub struct Outline<'a> {
     items: AVec<'a, Item>,
+    /// Preorder topology. The parser's in-progress scratch outline has no topology yet.
+    topology: Option<BpTree<'a>>,
     attrs: AVec<'a, Attr>,
     file_attrs: AttrSpan,
     errors: AVec<'a, SyntaxError>,
@@ -571,6 +575,10 @@ impl Outline<'_> {
         }
         Outline {
             items: exact(&self.items, alloc),
+            topology: Some(match &self.topology {
+                Some(topology) => topology.copy_in(alloc),
+                None => BpTree::from_items(&self.items, alloc),
+            }),
             attrs: exact(&self.attrs, alloc),
             file_attrs: self.file_attrs,
             errors: exact(&self.errors, alloc),
@@ -665,13 +673,52 @@ impl Outline<'_> {
         &self.items[at.at()]
     }
 
+    /// The compressed topology of the outline, indexed in the order of its items.
+    pub fn topology(&self) -> BpTreeView<'_> {
+        self.topology.as_ref().expect("a finished outline has topology").view()
+    }
+
+    /// The enclosing item, if any.
+    pub fn parent(&self, item: ItemIndex) -> Option<ItemIndex> {
+        self.topology().parent(item.0).map(ItemIndex)
+    }
+
+    /// The first item directly inside this item, if any.
+    pub fn first_child(&self, item: ItemIndex) -> Option<ItemIndex> {
+        self.topology().first_child(item.0).map(ItemIndex)
+    }
+
+    /// The next sibling, including adjacent file-level items.
+    pub fn next_sibling(&self, item: ItemIndex) -> Option<ItemIndex> {
+        self.topology().next_sibling(item.0).map(ItemIndex)
+    }
+
+    /// The number of items in the subtree, including this item.
+    pub fn subtree_size(&self, item: ItemIndex) -> u32 {
+        self.topology().subtree_size(item.0)
+    }
+
+    /// The number of enclosing items. A file-level item has depth zero.
+    pub fn depth(&self, item: ItemIndex) -> u32 {
+        self.topology().depth(item.0)
+    }
+
+    /// The lowest common ancestor, including either input if it encloses the other.
+    pub fn lca(&self, left: ItemIndex, right: ItemIndex) -> Option<ItemIndex> {
+        self.topology().lca(left.0, right.0).map(ItemIndex)
+    }
+
     /// The entries written directly in `parent` (in the file itself, for `None`), in order.
     pub fn children(&self, parent: Option<ItemIndex>) -> Children<'_> {
-        let (at, end) = match parent {
-            None => (0, self.items.len()),
-            Some(parent) => (parent.at() + 1, self.item(parent).end.at()),
+        let topology = self.topology();
+        let next = match parent {
+            None => (!topology.is_empty()).then_some(0),
+            Some(parent) => {
+                assert!(parent.0 < topology.len(), "the parent is an item of the outline");
+                topology.first_child(parent.0)
+            }
         };
-        Children { items: &self.items, at, end }
+        Children { items: &self.items, topology, next }
     }
 
     /// The attributes and doc comments of `item`.
@@ -703,22 +750,17 @@ impl Outline<'_> {
 /// The entries written directly in one entry or in the file ([`Outline::children`]).
 pub struct Children<'o> {
     items: &'o [Item],
-    at: usize,
-    end: usize,
+    topology: BpTreeView<'o>,
+    next: Option<u32>,
 }
 
 impl<'o> Iterator for Children<'o> {
     type Item = (ItemIndex, &'o Item);
 
     fn next(&mut self) -> Option<Self::Item> {
-        if self.at >= self.end {
-            return None;
-        }
-        let item = &self.items[self.at];
-        let index = ItemIndex(u32::try_from(self.at).expect("an outline's entries are counted in u32"));
-        // A child's descendants follow it: the next child is past them.
-        self.at = item.end.at();
-        Some((index, item))
+        let index = ItemIndex(self.next?);
+        self.next = self.topology.next_sibling(index.0);
+        Some((index, &self.items[index.at()]))
     }
 }
 

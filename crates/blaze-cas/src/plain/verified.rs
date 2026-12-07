@@ -40,6 +40,7 @@ use super::format::{self, Entry, Segment, record_crc};
 use super::par::{Par, Serial};
 use crate::{Corrupt, CorruptWhy, Key};
 use crate::ptrhash::PtrHash;
+use crate::re_pgm::RePgm;
 use crate::ribbon::{RibbonFilter, Width};
 
 /// What a read returns as its segment's proof ([`blaze_keyed::store::SegmentProof`]): the
@@ -125,6 +126,7 @@ pub(crate) struct Verified {
     map: Mapping,
     boot: Boot,
     index: OnceLock<Option<SealedIndex>>,
+    learned: OnceLock<Option<RePgm<blaze_mem::Kept>>>,
 }
 
 struct SealedIndex {
@@ -135,6 +137,7 @@ struct SealedIndex {
 
 pub(crate) enum IndexProbe {
     Sorted(Option<usize>),
+    Learned(Option<usize>),
     RibbonRejected,
     Perfect(Option<usize>),
 }
@@ -177,7 +180,10 @@ pub struct Checks {
 
 impl Verified {
     fn from_proof(it: Unverified, boot: Boot) -> Self {
-        Self { seg: it.seg, file: it.file, map: it.map, boot, index: OnceLock::new() }
+        Self {
+            seg: it.seg, file: it.file, map: it.map, boot,
+            index: OnceLock::new(), learned: OnceLock::new(),
+        }
     }
 
     /// The manifest row says `boot` holds it whole (see the module's docs); its length is
@@ -285,7 +291,8 @@ impl Verified {
 
     pub(crate) fn find(&self, key: &Key) -> IndexProbe {
         let run = self.run();
-        if self.seg.sealed && run.len() / ENTRY >= SealedIndex::MIN_ENTRIES
+        let count = run.len() / ENTRY;
+        if self.seg.sealed && count >= SealedIndex::MIN_ENTRIES
             && let Some(index) = self.index.get_or_init(|| SealedIndex::build(run))
         {
             if !index.filter.as_ref().may_contain(&key.0.0) {
@@ -293,6 +300,17 @@ impl Verified {
             }
             let row = index.rows[index.hash.as_ref().index(&key.0.0)] as usize;
             return IndexProbe::Perfect((format::key_at(run, row) == key.0).then_some(row));
+        }
+        // A short sealed run can use the learned directory without paying to
+        // build a hash table. Equal prefixes stay on the digest-sorted path.
+        if self.seg.sealed && count >= 64
+            && let Some(index) = self.learned.get_or_init(|| {
+                RePgm::build_by(count, |i| digest_prefix(&format::key_at(run, i).0), 8, BLOOM_ALLOC).ok()
+            })
+        {
+            let window = index.as_view().predict_range(digest_prefix(&key.0.0));
+            let rows = &run[window.start * ENTRY..window.end * ENTRY];
+            return IndexProbe::Learned(format::find(rows, &key.0).map(|row| row + window.start));
         }
         IndexProbe::Sorted(format::find(run, &key.0))
     }
@@ -343,4 +361,8 @@ impl Verified {
             });
         }
     }
+}
+
+fn digest_prefix(key: &[u8; 32]) -> u64 {
+    u64::from_be_bytes(key[..8].try_into().expect("eight-byte digest prefix"))
 }

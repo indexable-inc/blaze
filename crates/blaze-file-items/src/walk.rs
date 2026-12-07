@@ -58,6 +58,7 @@ impl<'s> OutlineScratch<'s> {
         OutlineScratch {
             out: Outline {
                 items: Vec::new_in(alloc),
+                topology: None,
                 attrs: Vec::new_in(alloc),
                 file_attrs: AttrSpan::default(),
                 errors: Vec::new_in(alloc),
@@ -77,7 +78,8 @@ impl<'s> OutlineScratch<'s> {
     /// by the next outline, each as it starts.
     pub(crate) fn empty(&mut self) {
         let OutlineScratch { out, working } = self;
-        let Outline { items, attrs, file_attrs, errors, messages, keys, names, file_names, own_flags, flags, extensions } = out;
+        let Outline { items, topology, attrs, file_attrs, errors, messages, keys, names, file_names, own_flags, flags, extensions } = out;
+        *topology = None;
         items.clear();
         attrs.clear();
         errors.clear();
