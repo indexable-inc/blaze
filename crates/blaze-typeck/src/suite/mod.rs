@@ -76,6 +76,7 @@ mod fn_lub_gates;
 mod fn_traits;
 mod fru_capture;
 mod gat;
+mod hmac_sha2_method;
 mod holes;
 mod impl_const_params;
 mod impl_sig;

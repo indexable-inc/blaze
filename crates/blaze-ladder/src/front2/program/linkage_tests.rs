@@ -210,3 +210,47 @@ fn compiler_builtins_weak_linkage_is_accepted_while_other_linkages_still_refuse(
         Ok(_) => panic!("expected LinkOnceOdr refusal in compiler_builtins, got Ok"),
     }
 }
+
+#[test]
+fn macro_and_cfg_attr_extern_weak_linkage_preserve_key_value_meta() {
+    let names = solved(
+        "#![feature(decl_macro, linkage)]\n\
+         macro_rules! weak_lit {\n\
+             ($name:ident) => {\n\
+                 unsafe extern \"C\" {\n\
+                     #[linkage = \"extern_weak\"]\n\
+                     static $name: *const u8;\n\
+                 }\n\
+             };\n\
+         }\n\
+         macro_rules! weak_meta_lit {\n\
+             ($name:ident, $l:literal) => {\n\
+                 unsafe extern \"C\" {\n\
+                     #[linkage = $l]\n\
+                     static $name: *const u8;\n\
+                 }\n\
+             };\n\
+         }\n\
+         pub(crate) macro weak_decl($name:ident) {\n\
+             unsafe extern \"C\" {\n\
+                 #[linkage = \"extern_weak\"]\n\
+                 static $name: *const u8;\n\
+             }\n\
+         }\n\
+         weak_lit!(from_macro_rules_lit);\n\
+         weak_meta_lit!(from_macro_rules_meta, \"extern_weak\");\n\
+         weak_decl!(from_decl_macro);\n\
+         unsafe extern \"C\" {\n\
+             #[cfg_attr(all(), linkage = \"extern_weak\")]\n\
+             static from_cfg_attr_on: *const u8;\n\
+             #[cfg_attr(any(), linkage = \"private\")]\n\
+             static from_cfg_attr_off: *const u8;\n\
+         }\n",
+    );
+    for name in ["from_macro_rules_lit", "from_macro_rules_meta", "from_decl_macro", "from_cfg_attr_on"] {
+        let sym = symbols(names, name).unwrap_or_else(|e| panic!("`{name}` should parse `#[linkage = \"extern_weak\"]`: {e:?}"));
+        assert!(sym.extern_weak, "`{name}` must carry extern_weak linkage");
+    }
+    let off = symbols(names, "from_cfg_attr_off").unwrap_or_else(|e| panic!("`from_cfg_attr_off`: {e:?}"));
+    assert!(!off.extern_weak, "cfg-disabled linkage must not set extern_weak");
+}

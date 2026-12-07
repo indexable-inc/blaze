@@ -1950,7 +1950,7 @@ impl<'a, E: Emit> Solver<'a, E> {
     /// (`enter_forall`), and computes the path kind of its nested steps.
     fn start<T: Tys, F: Facts>(&mut self, tys: &mut T, facts: &F, top: usize) -> Result<(), Stop> {
         let input = self.frames[top].input;
-        if self.why_on {
+        if self.scratch.why_no {
             self.why.framed(input);
         }
         let (mode, goal) = {
@@ -2164,7 +2164,7 @@ impl<'a, E: Emit> Solver<'a, E> {
     ) -> Result<(), Stop> {
         // The trace's two counters before the step (witness.rs `Refusal`), only when tracing
         // or under `why_no`; and the negative impls `why_no` counts.
-        let at = (self.trace.is_some() || self.why_on).then_some((self.scratch.stats.impl_prematch_rejected, self.scratch.stats.impl_header_mismatch));
+        let at = (self.trace.is_some() || self.scratch.why_no).then_some((self.scratch.stats.impl_prematch_rejected, self.scratch.stats.impl_header_mismatch));
         let polarity_at = self.scratch.stats.impl_polarity_refused;
         let (r, cand) = self.pull(tys, src, top, |s, tys, facts| {
             let mut cand = s.frames[top].cand;
@@ -2195,7 +2195,7 @@ impl<'a, E: Emit> Solver<'a, E> {
             self.trace_cand(top, cand, Fate::Refused(why));
             let negative = now.impl_polarity_refused > polarity_at;
             let input = self.frames[top].input;
-            if self.why_on {
+            if self.scratch.why_no {
                 self.why.refused(input, Choice::of(&cand), why, negative);
             }
         }
@@ -2346,7 +2346,7 @@ impl<'a, E: Emit> Solver<'a, E> {
         let f = self.frames[top];
         // Under `why_no`: the goal that failed (`receive` leaves `nested.i` at it), by its
         // canonical input, and how the candidate (none: the frame itself) reached it.
-        if self.why_on
+        if self.scratch.why_no
             && let Some(g) = self.goals.get(f.nested.i as usize).copied()
         {
             let child = self.input_of(&*tys, f.mode, Goal { env: f.goal.env, pred: g.pred, bound: g.bound })?;
@@ -2504,6 +2504,32 @@ impl<'a, E: Emit> Solver<'a, E> {
         p
     }
 
+    /// Whether a nested global cache entry `e` for `input` can be reused directly during
+    /// `why_no` or `why_maybe` without losing any explanation step.
+    ///
+    /// - Under `why_no`: `NoLog::walk` only descends into nested goals that answered `No`
+    ///   (`ans.is_none()`), and keeps only the first failure per failing input. Any cached
+    ///   `Yes`/`Maybe` subgoal (`e.ans.is_some()`), or any failing subgoal already recorded in
+    ///   `self.why` (or once `self.why` is full), never needs re-framing.
+    /// - Under `why_maybe`: `MaybeLog::walk` only descends into nested goals that stayed
+    ///   ambiguous (`ans == Some(r)` with `certainty(r) != Certainty::Yes`). Any cached `Yes`
+    ///   or `No` subgoal, or any non-overflow ambiguous subgoal already recorded in `self.maybe`
+    ///   (or once `self.maybe` is full), never needs re-framing.
+    fn why_can_use_cache(&self, input: u32, e: &crate::search::Entry) -> bool {
+        if !self.why_on {
+            return true;
+        }
+        if self.maybe_on {
+            let decided = match e.ans {
+                None => true,
+                Some(r) => self.resps.certainty(r) == Certainty::Yes,
+            };
+            decided || (!e.overflow && self.maybe.has_row(input)) || self.maybe.is_full()
+        } else {
+            e.ans.is_some() || self.why.has_row(input) || self.why.is_full()
+        }
+    }
+
     /// Starts evaluating the pending goal `g` of the top frame: an answer now (a cycle, a
     /// cache hit, overflow), or a pushed frame.
     fn start_goal<T: Tys>(
@@ -2565,9 +2591,12 @@ impl<'a, E: Emit> Solver<'a, E> {
         }
         // The global cache.
         let avail = f.depth.saturating_sub(1);
-        // `why_no` frames every goal under its root (why_no.rs): no global cache.
-        if !self.why_on
-            && let Some(e) = self.inputs.lookup(input, avail, false)
+        // Under `why_no` / `why_maybe`, reuse cached subgoals that can never appear on the walk
+        // (decided `Yes`/`Maybe` under `why_no`; decided `Yes`/`No` under `why_maybe`) or whose
+        // explanation row is already recorded in this walk (preventing exponential re-solving of
+        // shared `typenum`/`CoreWrapper`/`NormalizesTo` sub-DAGs).
+        if let Some(e) = self.inputs.lookup(input, avail, false)
+            && self.why_can_use_cache(input, &e)
         {
             self.scratch.stats.cache_hits += 1;
             self.reads.seg.extend(f.reads_lo, self.inputs.reads_of(&e))?;
@@ -2777,6 +2806,9 @@ impl<'a, E: Emit> Solver<'a, E> {
         let rl = f.reads_lo as usize;
         let nl = f.nested_lo as usize;
         if is_scc_root {
+            if self.scratch.why_no && ans.is_some() {
+                self.why.discard(f.input);
+            }
             self.inputs.drop_provisional(top as u32);
             self.inputs.drop_seeds(top as u32);
             let (inputs, nested, reads) = (&mut self.inputs, self.nested_ids.from(nl), self.reads.seg.from(rl));
