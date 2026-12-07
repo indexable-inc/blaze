@@ -65,7 +65,7 @@ const CONTROLS: Control[] = [
 
 type Result = { name: string; ok: boolean; detail: string };
 
-for (const f of ['index.html', 'og.mp4', 'og.png']) {
+for (const f of ['index.html', 'og.mp4', 'og.png', 'install.sh', 'install.ps1']) {
 	if (!existsSync(path.join(DIST, f))) throw new Error(`preview-check: dist/${f} is missing: build first (bun gen/build.ts)`);
 }
 const mp4 = readFileSync(path.join(DIST, 'og.mp4'));
@@ -180,6 +180,26 @@ async function checks(base: string): Promise<Result[]> {
 		add(`shell:${name}`, res.status === 200 && body.startsWith('#!/bin/sh') ? null : `${res.status} ${res.headers.get('content-type')}: ${body.slice(0, 30).replace(/\n/g, ' ')}`, 'install.sh');
 	}
 	{
+		const res = await get(`${base}/install.ps1`, {
+			'user-agent': 'Mozilla/5.0 (Windows NT; Windows NT 10.0; en-US) WindowsPowerShell/5.1.19041.1',
+			accept: '*/*',
+		});
+		const body = await res.text();
+		const type = res.headers.get('content-type') ?? '';
+		const want = readFileSync(path.join(SITE, 'install.ps1'), 'utf8');
+		const wrong =
+			res.status !== 200
+				? `HTTP ${res.status} ${type}`
+				: !type.startsWith('text/plain')
+					? `unexpected content-type ${type}`
+					: !body.startsWith('#Requires -Version 5.1')
+						? `unexpected body: ${body.slice(0, 40).replace(/\n/g, ' ')}`
+						: body !== want
+							? `body differs from site/install.ps1 (${body.length} vs ${want.length} bytes)`
+							: null;
+		add('installer:ps1', wrong, `200 ${type}, ${body.length} bytes`);
+	}
+	{
 		const url = `${base}/og.mp4?v=${v}`;
 		const whole = await get(url, {});
 		const wholeBytes = new Uint8Array(await whole.arrayBuffer());
@@ -225,25 +245,56 @@ async function checkBrowserHome(base: string): Promise<Result> {
 		});
 		await page.goto(`${base}/`, { waitUntil: 'domcontentloaded', timeout: 20_000 });
 		// Verify no install command text overlaps or clips into its Copy button (on both hero and ending blocks)
-		// at both standard 1280px and wide 1920px (`--cmd-size: 22px`) desktop viewports.
+		// at both standard 1280px and wide 1920px (`--cmd-size: 22px`) desktop viewports, for BOTH macOS / Linux
+		// (default) and Windows PowerShell tabs, and that Copy writes whichever command is active.
+		await page.evaluate(() => {
+			const copied: string[] = [];
+			(window as unknown as { __copied: string[] }).__copied = copied;
+			Object.defineProperty(navigator, 'clipboard', {
+				configurable: true,
+				value: { writeText: async (text: string) => { copied.push(text); } },
+			});
+		});
 		await page.evaluate(() => document.fonts.ready);
-		for (const vp of [{ width: 1280, height: 800 }, { width: 1920, height: 1080 }] as const) {
-			await page.setViewportSize(vp);
-			const cmdOverlaps = await page.evaluate((w) => {
-				const issues: string[] = [];
-				for (const cmd of document.querySelectorAll<HTMLElement>('.install .cmd')) {
-					const text = cmd.querySelector<HTMLElement>('.cmd-text');
-					const hint = cmd.querySelector<HTMLElement>('.cmd-hint');
-					if (!text || !hint || hint.hidden) continue;
-					const tr = text.getBoundingClientRect();
-					const hr = hint.getBoundingClientRect();
-					if (tr.width === 0 || hr.width === 0) continue;
-					if (tr.right > hr.left - 4) issues.push(`@${w}px cmd-text overlaps cmd-hint (${tr.right.toFixed(1)} > ${(hr.left - 4).toFixed(1)})`);
-					if (text.scrollWidth > text.clientWidth + 1) issues.push(`@${w}px cmd-text clipped (${text.scrollWidth} > ${text.clientWidth})`);
-				}
-				return issues;
-			}, vp.width);
-			for (const issue of cmdOverlaps) failures.push(issue);
+		const checkCmdBoxes = async (osLabel: string, wantCmd: string) => {
+			for (const vp of [{ width: 1280, height: 800 }, { width: 1920, height: 1080 }] as const) {
+				await page.setViewportSize(vp);
+				const issues = await page.evaluate(
+					({ w, os, expected }) => {
+						const bad: string[] = [];
+						const cmds = [...document.querySelectorAll<HTMLElement>('.install .cmd')];
+						if (cmds.length < 2) bad.push(`@${w}px [${os}] expected >=2 install blocks, got ${cmds.length}`);
+						for (const cmd of cmds) {
+							const gotCopy = cmd.dataset.copy ?? '';
+							if (gotCopy !== expected) bad.push(`@${w}px [${os}] data-copy=${JSON.stringify(gotCopy)}, want ${JSON.stringify(expected)}`);
+							const text = cmd.querySelector<HTMLElement>('.cmd-text');
+							const hint = cmd.querySelector<HTMLElement>('.cmd-hint');
+							if (!text || !hint || hint.hidden) continue;
+							const tr = text.getBoundingClientRect();
+							const hr = hint.getBoundingClientRect();
+							if (tr.width === 0 || hr.width === 0) continue;
+							if (tr.right > hr.left - 4) bad.push(`@${w}px [${os}] cmd-text overlaps cmd-hint (${tr.right.toFixed(1)} > ${(hr.left - 4).toFixed(1)})`);
+							if (text.scrollWidth > text.clientWidth + 1) bad.push(`@${w}px [${os}] cmd-text clipped (${text.scrollWidth} > ${text.clientWidth})`);
+						}
+						return bad;
+					},
+					{ w: vp.width, os: osLabel, expected: wantCmd },
+				);
+				for (const issue of issues) failures.push(issue);
+			}
+		};
+		const UNIX_CMD = 'curl -fsSL https://ix.dev/blaze | sh';
+		const WIN_CMD = 'irm https://ix.dev/blaze/install.ps1 | iex';
+		await checkCmdBoxes('unix', UNIX_CMD);
+		await page.click('.hero .install .cmd', { force: true });
+		await page.click('.hero .os-tab[data-os-pick="windows"]', { force: true });
+		await checkCmdBoxes('windows', WIN_CMD);
+		await page.click('.hero .install .cmd', { force: true });
+		await page.click('.hero .os-tab[data-os-pick="unix"]', { force: true });
+		await checkCmdBoxes('unix-back', UNIX_CMD);
+		const copied = await page.evaluate(() => (window as unknown as { __copied: string[] }).__copied);
+		if (copied[0] !== UNIX_CMD || copied[1] !== WIN_CMD) {
+			failures.push(`install copy mismatch: got ${JSON.stringify(copied)}, want ${JSON.stringify([UNIX_CMD, WIN_CMD])}`);
 		}
 		await page.setViewportSize({ width: 1280, height: 800 });
 		const pianoUrl = await page.$eval('[data-piano]', (el) => el.getAttribute('data-piano')).catch(() => null);

@@ -14,8 +14,8 @@
  *
  *    and, for renderer/serve (the wasi:http demo), site.cbor, the snapshot.
  *
- *    and dist/sitemap.xml, every page but the 404 at its full URL (origin + base + path), dist/install.sh, the
- *    repo's installer, and dist/search.json, what the sidebar's search (client/side.ts) looks through.
+ *    and dist/sitemap.xml, every page but the 404 at its full URL (origin + base + path), dist/install.sh and
+ *    dist/install.ps1, the repo's installers, and dist/search.json, what the sidebar's search (client/side.ts) looks through.
  *
  * SITE_WASM_DIR names another directory holding site.wasm and site-snapshot.wasm (default renderer/target/site/).
  *
@@ -214,9 +214,10 @@ async function build() {
 	await buildGraphPage(dist);
 	// The live explore page, at <base>/explore, standalone (site/explore/).
 	await buildExplorePage(dist);
-	// The installer, at <base>/install.sh, from site/; the worker also answers <base>/ with it for curl
-	// (`curl -fsSL https://ix.dev/blaze | sh`).
+	// The installers, at <base>/install.sh and <base>/install.ps1, from site/; the worker also answers <base>/ with
+	// install.sh for curl (`curl -fsSL https://ix.dev/blaze | sh`).
 	cpSync(path.join(root, 'install.sh'), path.join(dist, 'install.sh'));
+	cpSync(path.join(root, 'install.ps1'), path.join(dist, 'install.ps1'));
 
 	write(path.join(gen, 'site.cbor'), snap);
 	write(path.join(gen, 'site.json'), JSON.stringify(at, null, '\t'));

@@ -452,8 +452,8 @@ a:focus-visible, button:focus-visible, [tabindex]:focus-visible {
 .ending { --scene-light: 0.86; --scene-warm: 0.7; }
 .hero {
   --bar-h: 96px;
-  /* The column is as wide as the headline's longer line (124 title pixels), and never narrower than the install line + Copy hint. */
-  --col: max(548px, calc(var(--title-px) * 124), calc(var(--cmd-size) * 32 + 64px));
+  /* The column is as wide as the headline's longer line (124 title pixels), and never narrower than the longest install line (Windows PowerShell) + Copy hint. */
+  --col: max(548px, calc(var(--title-px) * 124), calc(var(--cmd-size) * 32 + 76px));
   --foot: clamp(36px, 6.5vh, 64px);
   position: relative;
   isolation: isolate;
@@ -618,6 +618,54 @@ a:focus-visible, button:focus-visible, [tabindex]:focus-visible {
   .hero, .ending { --cmd-size: calc(var(--art) * 11); }
 }
 .install { position: relative; }
+/* Minimal HUD platform tabs sitting flush above the install plate (macOS / Linux default, Windows PowerShell experimental). */
+.install-os {
+  display: inline-flex;
+  align-items: stretch;
+  gap: var(--px);
+  margin: 0 var(--cmd-m) var(--px);
+}
+.os-tab {
+  appearance: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  min-height: 28px;
+  padding: 5px 11px 4px;
+  border: 0;
+  border-radius: 0;
+  background: rgba(18, 23, 19, 0.72);
+  box-shadow: 0 var(--npx) 0 var(--night), var(--npx) 0 0 var(--night), var(--px) 0 0 var(--night);
+  font: 400 11px / 1 var(--pixel);
+  font-variant-ligatures: none;
+  letter-spacing: 0.04em;
+  color: #a9ad9c;
+  cursor: pointer;
+  -webkit-font-smoothing: none;
+}
+.os-tab:hover {
+  background: rgba(10, 13, 11, 0.9);
+  color: var(--hud-ink);
+}
+.os-tab[aria-selected="true"] {
+  background: rgba(10, 13, 11, 0.92);
+  box-shadow: 0 var(--npx) 0 var(--night), var(--npx) 0 0 var(--night), var(--px) 0 0 var(--night), inset 0 2px 0 var(--flame);
+  color: var(--flame);
+}
+.os-tab:focus-visible {
+  outline: var(--px) solid var(--flame);
+  outline-offset: 2px;
+  position: relative;
+  z-index: 1;
+}
+.os-note {
+  color: var(--crt-dim);
+  opacity: 0.85;
+}
+.os-tab[aria-selected="true"] .os-note {
+  color: #cfcbb9;
+  opacity: 1;
+}
 .cmd {
   position: relative;
   display: flex;
@@ -1480,7 +1528,7 @@ a:focus-visible, button:focus-visible, [tabindex]:focus-visible {
    same install line, and the founder's note as a dialog box. A machine: the same in both themes. The paper falls into it
    in a dither (light); in the dark theme the page is already the night. */
 .ending {
-  --col: max(548px, calc(var(--cmd-size) * 32 + 64px));
+  --col: max(548px, calc(var(--cmd-size) * 32 + 76px));
   position: relative;
   isolation: isolate;
   display: grid;
@@ -1690,7 +1738,7 @@ a:focus-visible, button:focus-visible, [tabindex]:focus-visible {
 @media (min-width: 1680px) {
   /* The title one art pixel larger to the title pixel. */
   .hero, .ending { --k: 3; --text-face: 'Jersey 10'; --text-size: calc(var(--art) * 56 / 3); --text-o: var(--art); }
-  .ending { --col: max(680px, calc(var(--cmd-size) * 30 + 64px)); }
+  .ending { --col: max(680px, calc(var(--cmd-size) * 32 + 76px)); }
   .path { min-height: 46px; }
 }
 @media (min-width: 1680px) and (min-resolution: 1.25dppx) {
@@ -1793,6 +1841,11 @@ a:focus-visible, button:focus-visible, [tabindex]:focus-visible {
     --cmd-pad: var(--gutter);
     --cmd-size: clamp(11px, (100vw - 2 * var(--gutter) - 32px) * 11 / 266, calc(44px / 3));
   }
+  .install[data-os="windows"] {
+    --cmd-size: clamp(10px, (100vw - 2 * var(--gutter) - 32px) * 11 / 308, calc(44px / 3));
+  }
+  .install-os { margin: 0 0 var(--px); }
+  .os-tab { min-height: 32px; padding: 5px 9px 4px; }
   .cmd { gap: 12px; min-height: 48px; }
   .cmd-label { display: none; }
   .cmd-mark { width: 16px; height: 18px; }
