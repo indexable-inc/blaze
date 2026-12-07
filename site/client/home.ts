@@ -259,42 +259,52 @@ window.addEventListener(
 // `home.js` stays lean on slow mobile networks without changing the ~10 s delayed start or click behavior.
 const pianoButtons = [...document.querySelectorAll<HTMLButtonElement>('button.piano-toggle')];
 const pianoTipTpl = document.querySelector<HTMLTemplateElement>('template[data-tip-key="piano"]');
-const pianoUrl = new URL('./piano.js', import.meta.url).href;
+const pianoAttr = document.querySelector<HTMLElement>('[data-piano]')?.dataset.piano;
+const pianoUrl = pianoAttr ? new URL(pianoAttr, location.href).href : null;
 let pianoInst: AmbientPiano | null = null;
 let pianoPaused = false;
-let pianoPromise: Promise<AmbientPiano> | null = null;
-const loadPiano = (): Promise<AmbientPiano> =>
-	(pianoPromise ??= (import(pianoUrl) as Promise<{ mountAmbientPiano(opts: MountOptions): AmbientPiano }>).then(({ mountAmbientPiano }) => {
-		const inst = mountAmbientPiano({
-			buttons: pianoButtons,
-			delayMs: Math.max(0, 10_000 - performance.now()),
-			onState: (state) => {
-				const label =
-					state === 'playing'
-						? 'Ambient felt piano · Click to mute'
-						: state === 'muted'
-							? 'Ambient felt piano (muted) · Click to play'
-							: 'Ambient felt piano · Click to play';
-				for (const b of pianoButtons) b.setAttribute('aria-label', label);
-				if (pianoTipTpl) {
-					const div = pianoTipTpl.content.firstElementChild;
-					if (div) div.textContent = label;
-				}
-				if (activeTip && pianoButtons.includes(activeTip as HTMLButtonElement) && pop && !pop.hidden) {
-					showTip(activeTip);
-				}
-			},
-		});
-		pianoInst = inst;
-		if (pianoPaused) inst.setExternalPause(true);
-		return inst;
-	}));
+let pianoPromise: Promise<AmbientPiano | null> | null = null;
 let pianoClicked = false;
+const loadPiano = (): Promise<AmbientPiano | null> => {
+	if (!pianoUrl) return Promise.resolve(null);
+	return (pianoPromise ??= (import(pianoUrl) as Promise<{ mountAmbientPiano(opts: MountOptions): AmbientPiano }>)
+		.then(({ mountAmbientPiano }) => {
+			const inst = mountAmbientPiano({
+				buttons: pianoButtons,
+				delayMs: Math.max(0, 10_000 - performance.now()),
+				onState: (state) => {
+					const label =
+						state === 'playing'
+							? 'Ambient felt piano · Click to mute'
+							: state === 'muted'
+								? 'Ambient felt piano (muted) · Click to play'
+								: 'Ambient felt piano · Click to play';
+					for (const b of pianoButtons) b.setAttribute('aria-label', label);
+					if (pianoTipTpl) {
+						const div = pianoTipTpl.content.firstElementChild;
+						if (div) div.textContent = label;
+					}
+					if (activeTip && pianoButtons.includes(activeTip as HTMLButtonElement) && pop && !pop.hidden) {
+						showTip(activeTip);
+					}
+				},
+			});
+			pianoInst = inst;
+			if (pianoPaused) inst.setExternalPause(true);
+			return inst;
+		})
+		.catch((e: unknown) => {
+			pianoPromise = null;
+			pianoClicked = false;
+			console.warn('blaze: ambient piano failed to load:', e);
+			return null;
+		}));
+};
 for (const b of pianoButtons) {
 	b.addEventListener('click', () => {
 		if (!pianoInst && !pianoClicked) {
 			pianoClicked = true;
-			void loadPiano().then((p) => p.toggle());
+			void loadPiano().then((p) => p?.toggle());
 		}
 	});
 }

@@ -136,6 +136,17 @@ const xmlEsc = (s: string) => s.replace(/&/g, '&amp;').replace(/</g, '&lt;').rep
 function immutable(p: string): string {
 	const built = path.join(dist, p);
 	const bytes = readFileSync(existsSync(built) ? built : path.join(root, 'static', p));
+	if (path.extname(p) === '.js') {
+		const text = bytes.toString('utf8');
+		const badRelative = /\bimport\.meta\.url\b/.test(text)
+			? 'import.meta.url'
+			: /\bimport\(\s*["']\.\.?\//.exec(text)?.[0] ?? /\bfrom\s*["']\.\.?\//.exec(text)?.[0];
+		if (badRelative) {
+			throw new Error(
+				`${p}: hashed immutable JS assets are served under /_/<hash>.js, so relative reference \`${badRelative}\` will 404 in production; pass sibling asset URLs via data-* attributes using opening(...) instead.`,
+			);
+		}
+	}
 	const named = `/_/${createHash('sha256').update(bytes).digest('hex').slice(0, 16)}${path.extname(p)}`;
 	write(path.join(dist, named), bytes);
 	return named;

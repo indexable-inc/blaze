@@ -884,7 +884,7 @@ ${headAssets(href, true)}
 </head>
 <body class="home">
 ${renderDefs()}
-<main class="page-home" data-events="${esc(href('/e'))}">
+<main class="page-home" data-events="${esc(href('/e'))}" data-piano="${esc(opening('/js/piano.js'))}">
   <nav class="rail-toc" aria-label="On this page">${rail}</nav>
 
   <section class="hero machine" id="top">
