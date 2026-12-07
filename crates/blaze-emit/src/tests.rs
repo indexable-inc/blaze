@@ -27,7 +27,8 @@ pub(crate) const ISA: Isa = Isa { arch: crate::Arch::Arm64, lse: true, os: HOST_
 fn tbi_aarch64_zero_mask_deref_lsr56_and_canonical_cmp() {
     use blaze_launch_rt::exec::Executable;
     use blaze_own::Alloc;
-    use blaze_tier::{Machine, Named, Names, Outside, RoutinePlaces, Tier};
+    use blaze_tier::{Machine, Named, Names, Outside, RoutinePlaces};
+    use crate::{EmitProfile, emit_opt_record_with_profile};
 
     struct Nameless;
     impl Names for Nameless {
@@ -94,23 +95,22 @@ fn tbi_aarch64_zero_mask_deref_lsr56_and_canonical_cmp() {
     };
     let deref = blaze_lir::verify(deref.view()).unwrap();
     let compare = blaze_lir::verify(compare.view()).unwrap();
+    let profiled = |func, profile| {
+        emit_opt_record_with_profile(func, &Nameless, &RoutinePlaces::NONE, machine, profile, &[], alloc).unwrap().0
+    };
+    let tpde = |func| {
+        crate::opt::misel::emit_tpde_stream_a64(func, &Nameless, machine, crate::CallMode::GotSlot, alloc).unwrap().0
+    };
+    let cell = |func| crate::emit_record(func, &Nameless, &RoutinePlaces::NONE, ISA, alloc).unwrap().0;
     for (tier, deref, compare) in [
-        (
-            "Fast",
-            crate::FastTier.emit(deref, &Nameless, machine, alloc).unwrap(),
-            crate::FastTier.emit(compare, &Nameless, machine, alloc).unwrap(),
-        ),
-        (
-            "Opt",
-            crate::Optimizer::standalone().emit(deref, &Nameless, machine, alloc).unwrap(),
-            crate::Optimizer::standalone().emit(compare, &Nameless, machine, alloc).unwrap(),
-        ),
-        (
-            "Reference",
-            crate::Reference.emit(deref, &Nameless, machine, alloc).unwrap(),
-            crate::Reference.emit(compare, &Nameless, machine, alloc).unwrap(),
-        ),
+        ("TPDE", tpde(deref), tpde(compare)),
+        ("Fast", profiled(deref, EmitProfile::Fast), profiled(compare, EmitProfile::Fast)),
+        ("Opt", profiled(deref, EmitProfile::Opt), profiled(compare, EmitProfile::Opt)),
+        ("Cell", cell(deref), cell(compare)),
     ] {
+        for record in [&deref, &compare] {
+            assert!(record.relocs.is_empty() && record.words.is_empty() && record.relro.is_empty(), "{tier}");
+        }
         assert_eq!(count(&deref.code, enc::lsr_imm(0, 0, 56)), 1, "{tier} LSR");
         assert_eq!(count(&deref.code, enc::and_imm(0, 0, 1, 0, 55)), 0, "{tier} dereference mask");
         assert_eq!(count(&compare.code, enc::and_imm(0, 0, 1, 0, 55)), 1, "{tier} comparison mask");

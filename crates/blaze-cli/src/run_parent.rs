@@ -553,7 +553,7 @@ pub(crate) fn isa() -> Result<Isa, ParentError> {
 /// STRATEGY: `panic`, the program's one panic strategy, the profile's `panic` (UNWIND.md 3.1),
 /// passed in by the caller; it enters the code key here, and the maker reads it from there
 /// (make_one.rs `Maker::new`). `overflow` is the profile's `overflow-checks` (D101). The tier is
-/// [`TierName::Fast`] (matching `make_entry_with_vtables` -> `EmitProfile::Fast` / `FastTier`
+/// [`TierName::Fast`] (matching `make_entry_with_vtables` -> `EmitProfile::Fast`
 /// cold JIT emission; PGO-hot tier-up and AOT export opt into `EmitProfile::Opt` /
 /// `TierName::Optimizer`), the toolchain the pinned one, `producer` the code builder's identity
 /// (D105), `edition` the program package's as its manifest writes it.

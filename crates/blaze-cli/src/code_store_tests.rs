@@ -142,7 +142,7 @@ fn entries_reach_the_next_process_and_are_read_in_place() {
 }
 
 /// `RecordRun`'s walk over the two program parts made from no text (the thread-local getter and
-/// ender, each emitted by `make_entry` through `emit_record_measured`): the second process over
+/// ender, each emitted by `make_entry`): the second process over
 /// the home's store makes nothing and finds both, and what it finds equals a fresh emission
 /// (rule 25). The control: a `MemoryStore` made fresh in each process,
 /// which makes both again.
