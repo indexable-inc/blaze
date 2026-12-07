@@ -166,15 +166,270 @@ pub const fn body_offset(kind: Kind) -> usize {
 /// The bytes of a count stub (x86-64), including its trailing body-word `.quad`.
 #[cfg(target_arch = "x86_64")]
 pub const COUNT_STUB: usize = 48;
+/// The bytes of a hook stub (x86-64): `lea r11, [rip - 7]; jmp [rip + 3]; int3 x3; .quad
+/// hook_entry; .quad slot; .quad body` ([`tagged_stub`]).
+#[cfg(target_arch = "x86_64")]
+pub const HOOK_STUB: usize = 40;
+/// The bytes of a span stub (x86-64): a [`tagged_stub`] to [`span_entry`].
+#[cfg(target_arch = "x86_64")]
+pub const SPAN_STUB: usize = 40;
+/// The bytes of a Rust global-allocator stub (x86-64): a [`tagged_stub`] to [`alloc_entry`].
+#[cfg(target_arch = "x86_64")]
+pub const ALLOC_STUB: usize = 40;
 
-/// The byte offset of the body-word `.quad` in a stub of each kind: x86-64 makes count stubs
-/// only.
+/// The byte offset of the body-word `.quad` in a stub of each kind: x86-64 makes no mark stub.
 #[cfg(target_arch = "x86_64")]
 pub const fn body_offset(kind: Kind) -> usize {
     match kind {
         Kind::Count => 40,
-        Kind::Mark | Kind::Hook | Kind::Span | Kind::Alloc => panic!("x86-64 makes count stubs only"),
+        Kind::Hook | Kind::Span | Kind::Alloc => TAGGED_BODY,
+        Kind::Mark => panic!("x86-64 makes no mark stub"),
     }
+}
+
+/// Where a hook, span or alloc stub keeps its tag (a slot id, or an alloc kind) and its body
+/// word: the entries and the Rust routines they call read both from the stub's address.
+#[cfg(target_arch = "aarch64")]
+const TAGGED_TAG: usize = 8;
+#[cfg(target_arch = "aarch64")]
+const TAGGED_BODY: usize = 16;
+#[cfg(all(unix, target_arch = "x86_64"))]
+const TAGGED_TAG: usize = 24;
+#[cfg(all(unix, target_arch = "x86_64"))]
+const TAGGED_BODY: usize = 32;
+
+/// A hook, span or alloc stub at `at` (x86-64): `r11` = the stub's own address, then a jump to
+/// `entry` through the word at 16 (absolute: no reach limit, so no veneer), with `tag` at 24
+/// and `body` at 32. Writes r11 alone (no flags): r11 is no argument register.
+#[cfg(all(unix, target_arch = "x86_64"))]
+pub fn tagged_stub(entry: u64, tag: u32, body: u64) -> [u8; HOOK_STUB] {
+    let mut bytes = [0xcc; HOOK_STUB];
+    //  0: lea r11, [rip - 7]  ; this instruction's own address, the stub's
+    bytes[0..7].copy_from_slice(&[0x4c, 0x8d, 0x1d, 0xf9, 0xff, 0xff, 0xff]);
+    //  7: jmp qword ptr [rip + 3]  ; the entry word at 16
+    bytes[7..13].copy_from_slice(&[0xff, 0x25, 3, 0, 0, 0]);
+    bytes[16..24].copy_from_slice(&entry.to_le_bytes());
+    bytes[TAGGED_TAG..TAGGED_TAG + 8].copy_from_slice(&u64::from(tag).to_le_bytes());
+    bytes[TAGGED_BODY..TAGGED_BODY + 8].copy_from_slice(&body.to_le_bytes());
+    bytes
+}
+
+/// A hook stub at `at` (x86-64) carrying its `slot` id: a [`tagged_stub`] to `entry`
+/// ([`hook_entry`]). `at` is unused (the stub is position-independent); it keeps the AArch64
+/// signature, whose branch is relative.
+#[cfg(all(unix, target_arch = "x86_64"))]
+pub fn hook_stub_slot(_at: u64, entry: u64, slot: u32, body: u64) -> Result<[u8; HOOK_STUB], OutOfReach> {
+    Ok(tagged_stub(entry, slot, body))
+}
+
+/// An entry+exit span stub at `at` (x86-64) carrying its `slot` id: a [`tagged_stub`] to
+/// `entry` ([`span_entry`]).
+#[cfg(all(unix, target_arch = "x86_64"))]
+pub fn span_stub(_at: u64, entry: u64, slot: u32, body: u64) -> Result<[u8; SPAN_STUB], OutOfReach> {
+    Ok(tagged_stub(entry, slot, body))
+}
+
+/// A Rust global-allocator slot stub at `at` (x86-64) carrying its
+/// [`blaze_launch::telemetry::AllocHookKind`]: a [`tagged_stub`] to `entry` ([`alloc_entry`]).
+#[cfg(all(unix, target_arch = "x86_64"))]
+pub fn alloc_stub(
+    _at: u64,
+    entry: u64,
+    kind: blaze_launch::telemetry::AllocHookKind,
+    body: u64,
+) -> Result<[u8; ALLOC_STUB], OutOfReach> {
+    Ok(tagged_stub(entry, kind as u32, body))
+}
+
+/// Where a hook stub jumps (x86-64): r11 is the stub's address and `[rsp]` the caller's return
+/// address. Saves every register an argument can be in (rdi, rsi, rdx, rcx, r8, r9, rax the
+/// vector-register count of a variadic call, r10 the static chain, xmm0 to xmm7) and r11 on a
+/// 16-aligned frame, calls [`hook_resolve`] with the stub and the return address, restores
+/// them and jumps to the stub's body word, so the body sees every register but r11 and the
+/// flags as its caller left them. blaze's x86-64 code passes no argument in a ymm or zmm
+/// register (`check_x64_sig`: scalars and i128 only), so xmm0 to xmm7 are whole.
+///
+/// # Safety
+///
+/// Reached only by the jump of a [`tagged_stub`]: r11 is the stub's address and the stack is as
+/// the call into the stub left it. It does not follow the C convention on entry or exit.
+#[cfg(all(unix, target_arch = "x86_64"))]
+#[unsafe(naked)]
+pub unsafe extern "C" fn hook_entry() {
+    core::arch::naked_asm!(
+        "push rbp",
+        "mov rbp, rsp",
+        "and rsp, -16",
+        "sub rsp, 208",
+        "movdqu [rsp], xmm0",
+        "movdqu [rsp + 16], xmm1",
+        "movdqu [rsp + 32], xmm2",
+        "movdqu [rsp + 48], xmm3",
+        "movdqu [rsp + 64], xmm4",
+        "movdqu [rsp + 80], xmm5",
+        "movdqu [rsp + 96], xmm6",
+        "movdqu [rsp + 112], xmm7",
+        "mov [rsp + 128], rdi",
+        "mov [rsp + 136], rsi",
+        "mov [rsp + 144], rdx",
+        "mov [rsp + 152], rcx",
+        "mov [rsp + 160], r8",
+        "mov [rsp + 168], r9",
+        "mov [rsp + 176], rax",
+        "mov [rsp + 184], r10",
+        "mov [rsp + 192], r11",
+        "mov rdi, r11",       // the stub: hook_resolve reads its slot from it
+        "mov rsi, [rbp + 8]", // the caller's return address
+        "call {resolve}",
+        "mov r11, [rsp + 192]",
+        "mov r10, [rsp + 184]",
+        "mov rax, [rsp + 176]",
+        "mov r9, [rsp + 168]",
+        "mov r8, [rsp + 160]",
+        "mov rcx, [rsp + 152]",
+        "mov rdx, [rsp + 144]",
+        "mov rsi, [rsp + 136]",
+        "mov rdi, [rsp + 128]",
+        "movdqu xmm7, [rsp + 112]",
+        "movdqu xmm6, [rsp + 96]",
+        "movdqu xmm5, [rsp + 80]",
+        "movdqu xmm4, [rsp + 64]",
+        "movdqu xmm3, [rsp + 48]",
+        "movdqu xmm2, [rsp + 32]",
+        "movdqu xmm1, [rsp + 16]",
+        "movdqu xmm0, [rsp]",
+        "mov rsp, rbp",
+        "pop rbp",
+        "jmp qword ptr [r11 + {body}]",
+        resolve = sym hook_resolve,
+        body = const TAGGED_BODY,
+    )
+}
+
+/// Where a span stub jumps (x86-64): as [`hook_entry`], but calls [`span_enter`] with the
+/// stub, the caller's return address and the caller's stack pointer after the body returns
+/// (`rsp` + 8 at the stub), and when it answers an exit trampoline ([`span_exit`]) puts that in
+/// the return-address slot, so the body returns through it.
+///
+/// # Safety
+///
+/// Reached only by the jump of a [`tagged_stub`] made by [`span_stub`]: r11 is the stub's
+/// address and `[rsp]` the caller's return address.
+#[cfg(all(unix, target_arch = "x86_64"))]
+#[unsafe(naked)]
+pub unsafe extern "C" fn span_entry() {
+    core::arch::naked_asm!(
+        "push rbp",
+        "mov rbp, rsp",
+        "and rsp, -16",
+        "sub rsp, 208",
+        "movdqu [rsp], xmm0",
+        "movdqu [rsp + 16], xmm1",
+        "movdqu [rsp + 32], xmm2",
+        "movdqu [rsp + 48], xmm3",
+        "movdqu [rsp + 64], xmm4",
+        "movdqu [rsp + 80], xmm5",
+        "movdqu [rsp + 96], xmm6",
+        "movdqu [rsp + 112], xmm7",
+        "mov [rsp + 128], rdi",
+        "mov [rsp + 136], rsi",
+        "mov [rsp + 144], rdx",
+        "mov [rsp + 152], rcx",
+        "mov [rsp + 160], r8",
+        "mov [rsp + 168], r9",
+        "mov [rsp + 176], rax",
+        "mov [rsp + 184], r10",
+        "mov [rsp + 192], r11",
+        "mov rdi, r11",
+        "mov rsi, [rbp + 8]",  // the real return address
+        "lea rdx, [rbp + 16]", // the caller's rsp once the body has returned
+        "call {enter}",
+        "test rax, rax",
+        "jz 2f",
+        "mov [rbp + 8], rax", // the body returns to span_exit
+        "2:",
+        "mov r11, [rsp + 192]",
+        "mov r10, [rsp + 184]",
+        "mov rax, [rsp + 176]",
+        "mov r9, [rsp + 168]",
+        "mov r8, [rsp + 160]",
+        "mov rcx, [rsp + 152]",
+        "mov rdx, [rsp + 144]",
+        "mov rsi, [rsp + 136]",
+        "mov rdi, [rsp + 128]",
+        "movdqu xmm7, [rsp + 112]",
+        "movdqu xmm6, [rsp + 96]",
+        "movdqu xmm5, [rsp + 80]",
+        "movdqu xmm4, [rsp + 64]",
+        "movdqu xmm3, [rsp + 48]",
+        "movdqu xmm2, [rsp + 32]",
+        "movdqu xmm1, [rsp + 16]",
+        "movdqu xmm0, [rsp]",
+        "mov rsp, rbp",
+        "pop rbp",
+        "jmp qword ptr [r11 + {body}]",
+        enter = sym span_enter,
+        body = const TAGGED_BODY,
+    )
+}
+
+/// Where a body a [`span_entry`] hooked returns (x86-64): `rsp` is the caller's stack pointer
+/// the entry recorded. Keeps every return register (rax, rdx, xmm0, xmm1), asks
+/// [`span_leave`] for the real return address, writes it into the slot the `ret` popped
+/// (`rsp` - 8) and returns there, `rsp` as the caller expects it.
+///
+/// # Safety
+///
+/// Reached only as the return address [`span_entry`] put in place of a caller's.
+#[cfg(all(unix, target_arch = "x86_64"))]
+#[unsafe(naked)]
+pub unsafe extern "C" fn span_exit() {
+    core::arch::naked_asm!(
+        "sub rsp, 8", // the return-address slot again: the real one goes here
+        "push rbp",
+        "mov rbp, rsp",
+        "and rsp, -16",
+        "sub rsp, 48",
+        "mov [rsp], rax",
+        "mov [rsp + 8], rdx",
+        "movdqu [rsp + 16], xmm0",
+        "movdqu [rsp + 32], xmm1",
+        "lea rdi, [rbp + 16]", // the caller's rsp, as span_entry recorded it
+        "call {leave}",
+        "mov [rbp + 8], rax",
+        "movdqu xmm1, [rsp + 32]",
+        "movdqu xmm0, [rsp + 16]",
+        "mov rdx, [rsp + 8]",
+        "mov rax, [rsp]",
+        "mov rsp, rbp",
+        "pop rbp",
+        "ret",
+        leave = sym span_leave,
+    )
+}
+
+/// Where an alloc stub jumps (x86-64): keeps a frame record (rbp) so a frame-pointer walk
+/// reaches the allocator's caller, passes the allocator's arguments (rdi, rsi, rdx, rcx) and
+/// the stub (r11, as the fifth) to [`alloc_dispatch`] and returns its result in rax.
+///
+/// # Safety
+///
+/// Reached only by the jump of a [`tagged_stub`] made by [`alloc_stub`], from a call to a Rust
+/// global-allocator function.
+#[cfg(all(unix, target_arch = "x86_64"))]
+#[unsafe(naked)]
+pub unsafe extern "C" fn alloc_entry() {
+    core::arch::naked_asm!(
+        "push rbp",
+        "mov rbp, rsp",
+        "and rsp, -16",
+        "mov r8, r11",
+        "call {dispatch}",
+        "mov rsp, rbp",
+        "pop rbp",
+        "ret",
+        dispatch = sym alloc_dispatch,
+    )
 }
 
 /// A count stub at `at` (x86-64), counting down the 16-byte [`Counter`] at `counter`. `body`
@@ -470,14 +725,14 @@ pub unsafe extern "C" fn alloc_entry() {
     );
 }
 
-#[cfg(all(unix, target_arch = "aarch64"))]
+#[cfg(all(unix, any(target_arch = "aarch64", target_arch = "x86_64")))]
 extern "C" fn alloc_dispatch(a0: usize, a1: usize, a2: usize, a3: usize, stub: usize) -> usize {
     use blaze_launch::telemetry::{AllocHookKind, AllocOp, Event};
     use core::sync::atomic::{AtomicU64, Ordering};
 
     // SAFETY: `stub` is an 8-aligned live `ALLOC_STUB` with `kind` at +8 and atomic `body` at +16.
-    let kind_raw = unsafe { *((stub + 8) as *const u64) } as u8;
-    let body = unsafe { &*((stub + 16) as *const AtomicU64) }.load(Ordering::Acquire) as usize;
+    let kind_raw = unsafe { *((stub + TAGGED_TAG) as *const u64) } as u8;
+    let body = unsafe { &*((stub + TAGGED_BODY) as *const AtomicU64) }.load(Ordering::Acquire) as usize;
     let Some(kind) = AllocHookKind::from_raw(kind_raw) else {
         return 0;
     };
@@ -612,16 +867,16 @@ pub unsafe extern "C" fn hook_entry() {
 }
 
 /// How many times [`hook_resolve`] ran, for the tests.
-#[cfg(all(test, unix, target_arch = "aarch64"))]
+#[cfg(all(test, unix, any(target_arch = "aarch64", target_arch = "x86_64")))]
 static HOOKED: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
 
 /// What a hook stub calls: `stub` is the stub's address, `retaddr` the caller's return address.
 /// Reads the embedded slot id from `[stub + 8]` and pushes a [`crate::telemetry::EventKind::HookHit`]
 /// into the active shared-memory telemetry ring. Stores no slot word.
-#[cfg(all(unix, target_arch = "aarch64"))]
+#[cfg(all(unix, any(target_arch = "aarch64", target_arch = "x86_64")))]
 extern "C" fn hook_resolve(stub: usize, retaddr: usize) {
     // SAFETY: `stub` is a live 24-byte `hook_stub_slot` whose bytes `8..16` hold `u64::from(slot)`.
-    let slot = unsafe { ((stub + 8) as *const u64).read() } as u32;
+    let slot = unsafe { ((stub + TAGGED_TAG) as *const u64).read() } as u32;
     let tid = crate::telemetry::current_thread_id();
     let ts = crate::telemetry::now_ns();
     crate::telemetry::emit_lossy(crate::telemetry::Event::hook_hit(
@@ -733,15 +988,15 @@ pub unsafe extern "C" fn span_exit() {
 /// The thread's shadow stack of spans: the language's thread-local (no destructor: a
 /// `ShadowStack` is plain words, so it is reachable to the thread's last instruction, as the
 /// `std::thread_local!` with a const initializer it replaces was).
-#[cfg(all(unix, target_arch = "aarch64"))]
+#[cfg(all(unix, any(target_arch = "aarch64", target_arch = "x86_64")))]
 #[thread_local]
 static SHADOW: core::cell::RefCell<blaze_launch::telemetry::ShadowStack> =
     core::cell::RefCell::new(blaze_launch::telemetry::ShadowStack::new());
 
-#[cfg(all(unix, target_arch = "aarch64"))]
+#[cfg(all(unix, any(target_arch = "aarch64", target_arch = "x86_64")))]
 extern "C" fn span_enter(stub: usize, real_lr: usize, caller_sp: usize) -> usize {
     // SAFETY: `stub` is a live 24-byte `span_stub` whose bytes `8..16` hold `u64::from(slot)`.
-    let slot = blaze_launch::Slot(unsafe { ((stub + 8) as *const u64).read() } as u32);
+    let slot = blaze_launch::Slot(unsafe { ((stub + TAGGED_TAG) as *const u64).read() } as u32);
     let tid = crate::telemetry::current_thread_id();
     let ts = crate::telemetry::now_ns();
     let outcome = {
@@ -777,7 +1032,7 @@ extern "C" fn span_enter(stub: usize, real_lr: usize, caller_sp: usize) -> usize
     }
 }
 
-#[cfg(all(unix, target_arch = "aarch64"))]
+#[cfg(all(unix, any(target_arch = "aarch64", target_arch = "x86_64")))]
 extern "C" fn span_leave(current_sp: usize) -> usize {
     let tid = crate::telemetry::current_thread_id();
     let ts = crate::telemetry::now_ns();
@@ -823,6 +1078,57 @@ pub(crate) fn abort_process() -> ! {
     {
         blaze_sys::windows::threading::abort()
     }
+}
+
+/// Puts back the real return address of every span the thread is inside (x86-64), emitting
+/// [`crate::telemetry::EventKind::SpanUnwound`] for each. On x86-64 the slot [`span_entry`]
+/// replaced is exactly the shadow entry's `caller_sp - 8` (the word the body's `ret` pops), so
+/// no frame-pointer walk is needed: each slot still naming [`span_exit`] gets its `real_lr`.
+/// Called right before `_Unwind_RaiseException` so libunwind walks real return addresses.
+#[cfg(all(unix, target_arch = "x86_64"))]
+pub fn restore_unwind_frames() -> usize {
+    let exit_addr = span_exit as *const () as usize as u64;
+    let tid = crate::telemetry::current_thread_id();
+    let ts = crate::telemetry::now_ns();
+    // (real return address, its slot), drained top to bottom into a stack buffer (no heap).
+    let mut drained = [(0u64, 0u64); blaze_launch::telemetry::SHADOW_DEPTH];
+    let mut drained_len = 0usize;
+    let mut stack = SHADOW.borrow_mut();
+    stack.unwind_all(ts, |u| {
+        if drained_len < drained.len() {
+            drained[drained_len] = (u.real_lr, u.caller_sp.wrapping_sub(8));
+            drained_len += 1;
+        }
+        crate::telemetry::record_unwound_span();
+        crate::telemetry::emit_lossy(crate::telemetry::Event::span_unwound(
+            tid,
+            u.slot,
+            ts,
+            u.duration_ns,
+            u.span,
+            u.parent,
+        ));
+    });
+    drop(stack);
+    let Ok((low, high)) = crate::sys::stack() else {
+        return 0;
+    };
+    let mut restored = 0usize;
+    for &(real_lr, slot) in &drained[..drained_len] {
+        let Ok(at) = usize::try_from(slot) else { continue };
+        if at % 8 != 0 || at < low || at.saturating_add(8) > high {
+            continue;
+        }
+        let slot_ptr = at as *mut u64;
+        // SAFETY: `at` is an 8-aligned word inside this thread's own live stack: the return
+        // slot `span_entry` wrote, below a frame still live as unwinding has not begun.
+        if unsafe { slot_ptr.read() } == exit_addr {
+            // SAFETY: as above; the slot is this thread's and only this thread writes it.
+            unsafe { slot_ptr.write(real_lr) };
+            restored += 1;
+        }
+    }
+    restored
 }
 
 /// Restores every `[fp + 8] == span_exit` saved return address on the current thread's AArch64
@@ -906,7 +1212,7 @@ pub fn restore_unwind_frames() -> usize {
 /// # Safety
 ///
 /// Called with the standard Itanium ABI `_Unwind_Exception` pointer.
-#[cfg(all(unix, target_arch = "aarch64"))]
+#[cfg(all(unix, any(target_arch = "aarch64", target_arch = "x86_64")))]
 pub unsafe extern "C" fn unwind_raise_exception(exception: *mut core::ffi::c_void) -> core::ffi::c_int {
     let _ = restore_unwind_frames();
     // SAFETY: `RTLD_DEFAULT` searches loaded images for the system's `_Unwind_RaiseException`.
@@ -2300,5 +2606,334 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&root);
         let _ = std::fs::remove_dir_all(&temp);
+    }
+}
+
+/// The x86-64 hook, span and alloc stubs, run on the hardware: every register an argument can
+/// be in and the stack arguments reach the body, a struct returned through the hidden pointer
+/// arrives whole, spans nest, overflow and unwind, and an allocator call keeps its arguments and
+/// its result.
+#[cfg(all(test, unix, target_arch = "x86_64"))]
+mod x64_tests {
+    use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+
+    use super::*;
+    use crate::sys::Code;
+
+    fn quad(bytes: &[u8], at: usize) -> u64 {
+        u64::from_le_bytes(bytes[at..at + 8].try_into().unwrap())
+    }
+
+    /// The stubs, mapped at the front of one page; `at(i)` is the address of the `i`th.
+    struct Stubs {
+        code: Code,
+    }
+
+    impl Stubs {
+        fn new() -> Stubs {
+            Stubs { code: Code::map(crate::sys::page().expect("a page")).expect("a mapping") }
+        }
+
+        /// Writes `bytes` as stub `i` (64 bytes apart) and returns its address.
+        fn put(&mut self, i: usize, bytes: &[u8]) -> u64 {
+            self.code.write(64 * i, bytes).expect("stub written");
+            (self.code.base() + 64 * i) as u64
+        }
+    }
+
+    fn hook(stubs: &mut Stubs, i: usize, slot: u32, body: u64) -> u64 {
+        let bytes = hook_stub_slot(0, hook_entry as *const () as usize as u64, slot, body).expect("no reach limit");
+        stubs.put(i, &bytes)
+    }
+
+    fn span(stubs: &mut Stubs, i: usize, slot: u32, body: u64) -> u64 {
+        let bytes = span_stub(0, span_entry as *const () as usize as u64, slot, body).expect("no reach limit");
+        stubs.put(i, &bytes)
+    }
+
+    #[test]
+    fn a_tagged_stub_encodes_to_known_bytes() {
+        let bytes = tagged_stub(0x1122_3344_5566_7788, 42, 0xbeef);
+        assert_eq!(&bytes[0..7], &[0x4c, 0x8d, 0x1d, 0xf9, 0xff, 0xff, 0xff], "lea r11, [rip - 7]");
+        assert_eq!(&bytes[7..13], &[0xff, 0x25, 3, 0, 0, 0], "jmp qword ptr [rip + 3]");
+        assert_eq!(quad(&bytes, 16), 0x1122_3344_5566_7788, "the entry word");
+        assert_eq!(quad(&bytes, TAGGED_TAG), 42, "the tag");
+        for kind in [Kind::Hook, Kind::Span, Kind::Alloc] {
+            assert_eq!(quad(&bytes, body_offset(kind)), 0xbeef, "the {kind:?} body word");
+            assert_eq!(body_offset(kind) % 8, 0, "a body word is one aligned store");
+        }
+    }
+
+    /// Eight integer arguments (six in registers, two on the stack) and eight in xmm0 to xmm7,
+    /// folded so that any one changed or two swapped changes the sum.
+    #[expect(clippy::too_many_arguments, reason = "every argument register is the point")]
+    extern "C" fn sixteen(
+        a: u64,
+        b: u64,
+        c: u64,
+        d: u64,
+        e: u64,
+        f: u64,
+        g: u64,
+        h: u64,
+        p: f64,
+        q: f64,
+        r: f64,
+        s: f64,
+        t: f64,
+        u: f64,
+        v: f64,
+        w: f64,
+    ) -> u64 {
+        let mut sum = 0u64;
+        for x in [a, b, c, d, e, f, g, h] {
+            sum = sum.wrapping_mul(31).wrapping_add(x);
+        }
+        for x in [p, q, r, s, t, u, v, w] {
+            sum = sum.wrapping_mul(31).wrapping_add(x.to_bits());
+        }
+        sum
+    }
+
+    type Sixteen = extern "C" fn(u64, u64, u64, u64, u64, u64, u64, u64, f64, f64, f64, f64, f64, f64, f64, f64) -> u64;
+
+    /// Returned in memory: larger than 16 bytes, so its address is the hidden first argument
+    /// (rdi) and comes back in rax.
+    #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+    #[repr(C)]
+    struct Wide {
+        words: [u64; 6],
+    }
+
+    extern "C" fn wide(a: u64, b: u64, c: u64, d: u64, e: u64, p: f64) -> Wide {
+        Wide { words: [a ^ e, b ^ d, c, p.to_bits(), a.wrapping_add(e), b.wrapping_mul(3)] }
+    }
+
+    type WideFn = extern "C" fn(u64, u64, u64, u64, u64, f64) -> Wide;
+
+    /// rax ^ r10: what a body sees in the variadic count and the static chain.
+    #[unsafe(naked)]
+    extern "C" fn xor_rax_r10() {
+        core::arch::naked_asm!("xor rax, r10", "ret")
+    }
+
+    fn sixteen_args() -> (u64, u64, u64, u64, u64, u64, u64, u64, f64, f64, f64, f64, f64, f64, f64, f64) {
+        (1, 2, 3, 4, 5, 6, 7, 8, 1.5, 2.5, 3.5, 4.5, 5.5, 6.5, 7.5, 8.5)
+    }
+
+    /// Through the stub at `at`: sixteen arguments, a struct returned by pointer, and rax and
+    /// r10 as the caller left them.
+    fn every_argument_through(at_sixteen: u64, at_wide: u64, at_xor: u64, kind: Kind) {
+        let a = sixteen_args();
+        let direct = sixteen(a.0, a.1, a.2, a.3, a.4, a.5, a.6, a.7, a.8, a.9, a.10, a.11, a.12, a.13, a.14, a.15);
+        // SAFETY: a stub in front of `sixteen`, which it forwards every argument to.
+        let call: Sixteen = unsafe { core::mem::transmute::<usize, Sixteen>(at_sixteen as usize) };
+        let through = call(a.0, a.1, a.2, a.3, a.4, a.5, a.6, a.7, a.8, a.9, a.10, a.11, a.12, a.13, a.14, a.15);
+        assert_eq!(through, direct, "sixteen arguments through the {kind:?} stub");
+
+        // SAFETY: a stub in front of `wide`; the hidden result pointer is rdi.
+        let call: WideFn = unsafe { core::mem::transmute::<usize, WideFn>(at_wide as usize) };
+        assert_eq!(call(1, 2, 3, 4, 5, 9.5), wide(1, 2, 3, 4, 5, 9.5), "a struct by pointer through the {kind:?} stub");
+
+        let (rax, r10) = (0x0123_4567_89ab_cdefu64, 0x5a5a_0000_1234_5678u64);
+        let got: u64;
+        // SAFETY: a stub in front of `xor_rax_r10`, which reads rax and r10 and returns in rax;
+        // the C convention's clobbers cover what the stub and its entry write.
+        unsafe {
+            core::arch::asm!(
+                "call {f}",
+                f = in(reg) at_xor,
+                inout("rax") rax => got,
+                in("r10") r10,
+                clobber_abi("C"),
+            );
+        }
+        assert_eq!(got, rax ^ r10, "rax and r10 through the {kind:?} stub");
+    }
+
+    #[test]
+    fn the_hook_stub_passes_every_argument_register_and_runs_the_hook() {
+        let mut stubs = Stubs::new();
+        let s = hook(&mut stubs, 0, 1, sixteen as *const () as usize as u64);
+        let w = hook(&mut stubs, 1, 2, wide as *const () as usize as u64);
+        let x = hook(&mut stubs, 2, 3, xor_rax_r10 as *const () as usize as u64);
+        let hooked = HOOKED.load(Ordering::Relaxed);
+        every_argument_through(s, w, x, Kind::Hook);
+        assert!(HOOKED.load(Ordering::Relaxed) >= hooked + 3, "the hook ran on each call");
+    }
+
+    #[test]
+    fn the_span_stub_passes_every_argument_register_and_returns_through_span_exit() {
+        let mut stubs = Stubs::new();
+        let s = span(&mut stubs, 0, 1, sixteen as *const () as usize as u64);
+        let w = span(&mut stubs, 1, 2, wide as *const () as usize as u64);
+        let x = span(&mut stubs, 2, 3, xor_rax_r10 as *const () as usize as u64);
+        every_argument_through(s, w, x, Kind::Span);
+    }
+
+    /// Twelve integer arguments: six in registers and six on the caller's stack, which the
+    /// span entry must leave where they are.
+    #[expect(clippy::too_many_arguments, reason = "stack-passed arguments are the point")]
+    extern "C" fn twelve(
+        a: u64,
+        b: u64,
+        c: u64,
+        d: u64,
+        e: u64,
+        f: u64,
+        s0: u64,
+        s1: u64,
+        s2: u64,
+        s3: u64,
+        s4: u64,
+        s5: u64,
+    ) -> u64 {
+        let mut sum = 0u64;
+        for (k, x) in [a, b, c, d, e, f, s0, s1, s2, s3, s4, s5].into_iter().enumerate() {
+            sum = sum.wrapping_add(x.wrapping_mul(2 * k as u64 + 3));
+        }
+        sum
+    }
+
+    type Twelve = extern "C" fn(u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64) -> u64;
+
+    static INNER: AtomicUsize = AtomicUsize::new(0);
+    static RECURSE: AtomicUsize = AtomicUsize::new(0);
+
+    extern "C" fn inner_fn(x: u64) -> u64 {
+        x.wrapping_mul(3).wrapping_add(1)
+    }
+
+    extern "C" fn outer_fn(x: u64) -> u64 {
+        // SAFETY: INNER is the address of a span stub in front of `inner_fn`.
+        let f: extern "C" fn(u64) -> u64 = unsafe { core::mem::transmute(INNER.load(Ordering::Acquire)) };
+        f(x) + 10
+    }
+
+    extern "C" fn recurse(n: u64) -> u64 {
+        if n == 0 {
+            return 0;
+        }
+        // SAFETY: RECURSE is the address of a span stub in front of `recurse`.
+        let f: extern "C" fn(u64) -> u64 = unsafe { core::mem::transmute(RECURSE.load(Ordering::Acquire)) };
+        1 + f(n - 1)
+    }
+
+    extern "C-unwind" fn panicking(trigger: u64) -> u64 {
+        if trigger != 0 {
+            assert!(restore_unwind_frames() >= 1, "the span_exit return slot is put back");
+            panic!("intentional panic through a span stub");
+        }
+        99
+    }
+
+    #[test]
+    fn spans_keep_stack_arguments_nest_overflow_and_unwind() {
+        let _guard = crate::telemetry::TEST_GLOBAL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let cap = 512u32;
+        let bytes = crate::telemetry::Telemetry::bytes_for(cap).expect("bytes");
+        let layout = core::alloc::Layout::from_size_align(bytes, 128).expect("layout");
+        // SAFETY: a nonzero layout; freed at the end of the test.
+        let raw = unsafe { std::alloc::alloc_zeroed(layout) };
+        let base = core::ptr::NonNull::new(raw).expect("nonnull");
+        // SAFETY: `base` is `bytes` zeroed bytes aligned to 128, live until freed below.
+        let ring = unsafe { crate::telemetry::Telemetry::init(base, bytes, cap) }.expect("init");
+        crate::telemetry::install_global(base, bytes).expect("install");
+        let me = crate::telemetry::current_thread_id();
+        let mut stubs = Stubs::new();
+
+        // 1. Six stack arguments survive the entry and the exit.
+        let at = span(&mut stubs, 0, 77, twelve as *const () as usize as u64);
+        // SAFETY: a span stub in front of `twelve`.
+        let call: Twelve = unsafe { core::mem::transmute::<usize, Twelve>(at as usize) };
+        let args = (1, 2, 3, 4, 5, 6, 100, 200, 300, 400, 500, 600);
+        let direct = twelve(args.0, args.1, args.2, args.3, args.4, args.5, args.6, args.7, args.8, args.9, args.10, args.11);
+        assert_eq!(call(args.0, args.1, args.2, args.3, args.4, args.5, args.6, args.7, args.8, args.9, args.10, args.11), direct);
+        let mut events = Vec::new();
+        ring.drain(64, |e| {
+            if e.thread == me {
+                events.push(e);
+            }
+        });
+        assert_eq!(events.len(), 2, "one SpanEnter and one SpanExit: {events:?}");
+        assert_eq!(events[0].event_kind(), Some(crate::telemetry::EventKind::SpanEnter));
+        assert_eq!(events[1].event_kind(), Some(crate::telemetry::EventKind::SpanExit));
+        assert_eq!(events[0].slot_or_op, 77);
+        assert_eq!(events[0].b, events[1].b, "the same SpanId enters and exits");
+
+        // 2. outer (slot 10) calls inner (slot 20), each through its span stub.
+        let outer = span(&mut stubs, 1, 10, outer_fn as *const () as usize as u64);
+        let inner = span(&mut stubs, 2, 20, inner_fn as *const () as usize as u64);
+        INNER.store(inner as usize, Ordering::Release);
+        // SAFETY: a span stub in front of `outer_fn`.
+        let call: extern "C" fn(u64) -> u64 = unsafe { core::mem::transmute(outer as usize) };
+        assert_eq!(call(5), 26);
+        events.clear();
+        ring.drain(64, |e| {
+            if e.thread == me {
+                events.push(e);
+            }
+        });
+        let kinds: Vec<_> = events.iter().map(|e| (e.event_kind(), e.slot_or_op)).collect();
+        use crate::telemetry::EventKind::{SpanEnter, SpanExit};
+        assert_eq!(kinds, [(Some(SpanEnter), 10), (Some(SpanEnter), 20), (Some(SpanExit), 20), (Some(SpanExit), 10)]);
+        assert_eq!(events[1].c, events[0].b, "inner's parent is outer");
+
+        // 3. Recursion past the shadow stack's depth computes the same and counts overflows.
+        let rec = span(&mut stubs, 3, 30, recurse as *const () as usize as u64);
+        RECURSE.store(rec as usize, Ordering::Release);
+        // SAFETY: a span stub in front of `recurse`.
+        let call: extern "C" fn(u64) -> u64 = unsafe { core::mem::transmute(rec as usize) };
+        let depth = blaze_launch::telemetry::SHADOW_DEPTH as u64 + 20;
+        assert_eq!(call(depth), depth);
+        assert!(ring.stats().shadow_overflows >= 20, "overflows are counted");
+
+        // 4. A panic through a span is caught once its return slot is put back.
+        let at = span(&mut stubs, 4, 40, panicking as *const () as usize as u64);
+        // SAFETY: a span stub in front of `panicking`.
+        let call: extern "C-unwind" fn(u64) -> u64 = unsafe { core::mem::transmute(at as usize) };
+        assert!(std::panic::catch_unwind(|| call(1)).is_err(), "caught through the span");
+        assert!(ring.stats().unwound_spans >= 1, "the unwound span is counted");
+        assert_eq!(call(0), 99, "the span stub works after the caught panic");
+
+        crate::telemetry::clear_global();
+        // SAFETY: allocated above with `layout`; the ring is no longer installed.
+        unsafe { std::alloc::dealloc(raw, layout) };
+    }
+
+    static SEEN: [AtomicU64; 4] = [AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)];
+
+    extern "C" fn fake_alloc(size: usize, align: usize) -> *mut u8 {
+        SEEN[0].store(size as u64, Ordering::Relaxed);
+        SEEN[1].store(align as u64, Ordering::Relaxed);
+        0x7000_0000_1000usize as *mut u8
+    }
+
+    extern "C" fn fake_realloc(ptr: *mut u8, old: usize, align: usize, new: usize) -> *mut u8 {
+        for (i, v) in [ptr as usize, old, align, new].into_iter().enumerate() {
+            SEEN[i].store(v as u64, Ordering::Relaxed);
+        }
+        0x7000_0000_2000usize as *mut u8
+    }
+
+    #[test]
+    fn the_alloc_stub_keeps_the_allocators_arguments_and_result() {
+        use blaze_launch::telemetry::AllocHookKind;
+        let mut stubs = Stubs::new();
+        let entry = alloc_entry as *const () as usize as u64;
+        let bytes = alloc_stub(0, entry, AllocHookKind::Alloc, fake_alloc as *const () as usize as u64).expect("stub");
+        let at = stubs.put(0, &bytes);
+        // SAFETY: an alloc stub in front of `fake_alloc`, `__rust_alloc`'s signature.
+        let call: extern "C" fn(usize, usize) -> *mut u8 = unsafe { core::mem::transmute(at as usize) };
+        assert_eq!(call(48, 16) as usize, 0x7000_0000_1000);
+        assert_eq!((SEEN[0].load(Ordering::Relaxed), SEEN[1].load(Ordering::Relaxed)), (48, 16));
+
+        let bytes = alloc_stub(0, entry, AllocHookKind::Realloc, fake_realloc as *const () as usize as u64).expect("stub");
+        let at = stubs.put(1, &bytes);
+        // SAFETY: an alloc stub in front of `fake_realloc`, `__rust_realloc`'s signature.
+        let call: extern "C" fn(*mut u8, usize, usize, usize) -> *mut u8 = unsafe { core::mem::transmute(at as usize) };
+        assert_eq!(call(0x1234usize as *mut u8, 8, 8, 64) as usize, 0x7000_0000_2000);
+        let seen: Vec<u64> = SEEN.iter().map(|s| s.load(Ordering::Relaxed)).collect();
+        assert_eq!(seen, [0x1234, 8, 8, 64]);
     }
 }

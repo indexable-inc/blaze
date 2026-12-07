@@ -737,20 +737,25 @@ pub fn should_sample_alloc(bytes: usize) -> bool {
     }
 }
 
-/// Captures up to 3 return-address frames by walking the AArch64 `x29` frame-pointer chain
+/// Captures up to 3 return-address frames by walking the frame-pointer chain (AArch64 `x29`,
+/// x86-64 `rbp`: both keep `[fp]` = the caller's fp and `[fp + 8]` = the return address)
 /// strictly within this thread's stack bounds (zero allocation, bounded to 3 frames).
 /// Skips `skip` immediate frames (e.g. wrapper + trampoline).
 #[inline(never)]
 pub fn capture_caller_frames(skip: usize) -> [u64; 3] {
     let mut out = [0u64; 3];
-    #[cfg(target_arch = "aarch64")]
+    #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
     {
         let Ok((low, high)) = crate::sys::stack() else {
             return out;
         };
         let mut fp: usize;
-        // SAFETY: reading the current frame pointer register `x29` is read-only.
+        // SAFETY: reading the current frame pointer register is read-only.
+        #[cfg(target_arch = "aarch64")]
         unsafe { core::arch::asm!("mov {}, x29", out(reg) fp, options(nomem, nostack, preserves_flags)) };
+        // SAFETY: as above (`rbp`); a frame that keeps none fails the bounds checks below.
+        #[cfg(target_arch = "x86_64")]
+        unsafe { core::arch::asm!("mov {}, rbp", out(reg) fp, options(nomem, nostack, preserves_flags)) };
         let mut idx = 0usize;
         let mut skipped = 0usize;
         for _ in 0..(skip + 4) {
@@ -774,7 +779,7 @@ pub fn capture_caller_frames(skip: usize) -> [u64; 3] {
             fp = next_fp;
         }
     }
-    #[cfg(not(target_arch = "aarch64"))]
+    #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
     {
         let _ = skip;
     }

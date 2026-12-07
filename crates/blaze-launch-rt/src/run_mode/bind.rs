@@ -172,7 +172,7 @@ impl<B: Bind> Bind for LauncherOwn<B> {
             "__dso_handle" => u64::try_from((&raw const crate::native_lib::GUEST_DSO_HANDLE).addr()).ok(),
             #[cfg(unix)]
             "pthread_create" if !self.standalone => Some(crate::threads::create as *const () as u64),
-            #[cfg(all(unix, target_arch = "aarch64"))]
+            #[cfg(all(unix, any(target_arch = "aarch64", target_arch = "x86_64")))]
             "_Unwind_RaiseException" => Some(crate::observe::unwind_raise_exception as *const () as u64),
             #[cfg(target_os = "linux")]
             "dl_iterate_phdr" => Some(crate::symbols::iterate as *const () as u64),

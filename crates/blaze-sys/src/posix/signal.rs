@@ -863,6 +863,16 @@ pub const REG_RAX: c_int = 13;
 /// replaces libc::REG_RIP
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 pub const REG_RIP: c_int = 16;
+/// `REG_EFL`: `rflags`' index in `gregs`, 17.
+/// replaces libc::REG_EFL
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+pub const REG_EFL: c_int = 17;
+/// The `gregs` index of each of the sixteen general registers in their encoding order (`rax,
+/// rcx, rdx, rbx, rsp, rbp, rsi, rdi, r8..r15`): glibc's `REG_RAX` 13, `REG_RCX` 14, `REG_RDX`
+/// 12, `REG_RBX` 11, `REG_RSP` 15, `REG_RBP` 10, `REG_RSI` 9, `REG_RDI` 8, `REG_R8` 0 to `REG_R15` 7.
+/// replaces libc::REG_RAX ... libc::REG_R15
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+pub const GREGS_BY_ENCODING: [c_int; 16] = [13, 14, 12, 11, 15, REG_RBP, 9, 8, 0, 1, 2, 3, 4, 5, 6, 7];
 
 /// Linux x86-64's machine context: the kernel's `struct sigcontext`
 /// (arch/x86/include/uapi/asm/sigcontext.h) as glibc's sys/ucontext.h declares it: 23 general
@@ -1768,7 +1778,32 @@ mod tests {
             ("REG_RAX", REG_RAX, libc::REG_RAX),
             #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
             ("REG_RIP", REG_RIP, libc::REG_RIP),
+            #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+            ("REG_EFL", REG_EFL, libc::REG_EFL),
         ];
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        assert_eq!(
+            GREGS_BY_ENCODING,
+            [
+                libc::REG_RAX,
+                libc::REG_RCX,
+                libc::REG_RDX,
+                libc::REG_RBX,
+                libc::REG_RSP,
+                libc::REG_RBP,
+                libc::REG_RSI,
+                libc::REG_RDI,
+                libc::REG_R8,
+                libc::REG_R9,
+                libc::REG_R10,
+                libc::REG_R11,
+                libc::REG_R12,
+                libc::REG_R13,
+                libc::REG_R14,
+                libc::REG_R15,
+            ],
+            "gregs indices in the encoding order"
+        );
         for (name, ours, theirs) in ours {
             assert_eq!(ours, theirs, "{name}");
         }
