@@ -79,6 +79,10 @@ enum Ignore {
     /// The snapshot's refusal of a page's key, returned as `PagesError::PageRecord` naming the
     /// page and key: `PagesError` is blaze-engine's `Copy` error and holds no store error.
     SaidAsPageRecord,
+    /// The optional toolchain answer lost a carried payload during publication.
+    ToolchainSaveSkipped,
+    /// An unusable row is excluded from the optional toolchain base.
+    ToolchainRowExcluded,
 }
 
 impl bstd::error::Why for Ignore {
@@ -86,6 +90,8 @@ impl bstd::error::Why for Ignore {
         match self {
             Ignore::SaidAsReach => "said-as-reach: the store's RootNamesUnheld for a carried page's index is returned as PagesError::Reach naming the same key and owner",
             Ignore::SaidAsPageRecord => "said-as-page-record: the snapshot refused a page's key; the read fails as PagesError::PageRecord naming the page and the key (blaze-engine's Copy PagesError carries no store error)",
+            Ignore::ToolchainSaveSkipped => "toolchain-save-skipped: the optional toolchain answer lost a carried payload",
+            Ignore::ToolchainRowExcluded => "toolchain-row-excluded: the optional toolchain base cannot keep this row's payload",
         }
     }
 }
@@ -1693,14 +1699,16 @@ impl<'a> Stored<'a> {
                         && let Some(rec) = page.record_with_tasks(scope_name, tasks)
                     {
                         cas_buf.clear();
-                        crate::engine_answer_rows::verify_scope_record_owned(lent, rec, &mut cas_buf).map_err(reach_error)?;
+                        crate::engine_answer_rows::verify_scope_record_owned(lent, rec, &mut cas_buf)
+                            .map_err(|why| payload_error(scope_name, rec, why))?;
                     }
                 }
             } else {
                 for (scope_name, rec) in page.records() {
                     if scope_name.kind == blaze_drive::Kind::CrateScope && !is_changed(scope_name) {
                         cas_buf.clear();
-                        crate::engine_answer_rows::verify_scope_record_owned(lent, rec, &mut cas_buf).map_err(reach_error)?;
+                        crate::engine_answer_rows::verify_scope_record_owned(lent, rec, &mut cas_buf)
+                            .map_err(|why| payload_error(scope_name, rec, why))?;
                     }
                 }
             }
@@ -2751,10 +2759,9 @@ fn put_local_answer_one<'m, D: Driver, S: Sharing>(
 }
 
 /// Enforces strict bottom-up Merkle visibility before writing any answer page, radix shard,
-/// header shard, lines record, or sealed pointer: verifies that every `CrateScope` record listed
-/// on any encoded page AND every expansion and D189 sidecar child record it owns is present in
-/// `lent`.
-fn verify_encoded_scope_records<D: Driver>(
+/// header shard, lines record, or sealed pointer. Verify each encoded page's names and heads
+/// using the same payload list that supplies the page's reach index.
+fn verify_encoded_records<D: Driver>(
     lent: &blaze_cas::plain::Lent<D, crate::store::StoreAlloc>,
     encoded: &pages::Encoded<'_>,
     alloc: SharedAlloc<'_>,
@@ -2762,13 +2769,16 @@ fn verify_encoded_scope_records<D: Driver>(
     let mut cas_buf: blaze_own::Vec<blaze_cas::Key, SharedAlloc<'_>> = blaze_own::Vec::new_in(alloc);
     for (_, rows) in encoded.page_records() {
         for &(name, record) in rows {
-            if name.kind == blaze_drive::Kind::CrateScope {
-                cas_buf.clear();
-                crate::engine_answer_rows::verify_scope_record_owned(lent, record, &mut cas_buf).map_err(reach_error)?;
-            }
+            crate::engine_answer_rows::verify_page_record(lent, name, record, &mut cas_buf)
+                .map_err(|why| payload_error(name, record, why))?;
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+std::thread_local! {
+    static OMIT_PAGE_PAYLOAD: core::cell::Cell<Option<Key>> = const { core::cell::Cell::new(None) };
 }
 
 /// Prepares and publishes CAS reach indexes beside every newly written answer page in parallel:
@@ -2810,6 +2820,11 @@ fn publish_page_reach_par<'a, 'm, D: Driver, S: Sharing>(
     for (page, rows) in encoded.page_records() {
         all_recs.push((page, rows));
     }
+    #[cfg(test)]
+    let omit_payload = OMIT_PAGE_PAYLOAD.get();
+    #[cfg(not(test))]
+    let omit_payload = None;
+    let admit_payload = |&(_, record): &(Name, Key)| omit_payload != Some(record);
     let index_tag = blaze_keyed::kind::ReservedTag::Index.tag();
     let prepared = run_jobs_par_framed(cx, workers, PAGE_PAR_MIN, span, &all_recs, alloc, None, |&(page, rows), scratch| {
         let cas_page = blaze_cas::Key(page.0);
@@ -2829,7 +2844,7 @@ fn publish_page_reach_par<'a, 'm, D: Driver, S: Sharing>(
             blaze_own::Vec::with_capacity_in(rows.len().saturating_add(1), scratch);
         let mut scopes: blaze_own::Vec<(Name, Key), SharedAlloc<'a>> = blaze_own::Vec::new_in(alloc);
         keys.push(cas_page);
-        for &(name, record) in rows {
+        for &(name, record) in rows.iter().filter(|row| admit_payload(row)) {
             keys.push(blaze_cas::Key(record.0));
             if name.kind == blaze_drive::Kind::CrateScope {
                 scopes.push((name, record));
@@ -2911,10 +2926,17 @@ fn publish_page_reach_par<'a, 'm, D: Driver, S: Sharing>(
             records.clear();
             records.reserve(rows.len().saturating_add(1));
             records.push(item.page);
-            for &(_, record) in rows {
+            for &(_, record) in rows.iter().filter(|row| admit_payload(row)) {
                 records.push(record);
             }
-            let beside = sink.index_rows_into(item.page, &records, &item.scopes, &mut cas_buf).map_err(reach_error)?;
+            let beside = sink.index_rows_into(item.page, &records, &item.scopes, &mut cas_buf).map_err(|error| {
+                if let PublishError::ScopeRecord { record, .. } = &error
+                    && let Some(&(name, record)) = item.scopes.iter().find(|(_, key)| key == record)
+                {
+                    return payload_error(name, record, error);
+                }
+                reach_error(error)
+            })?;
             indexed_beside.insert(item.page.0.0, beside);
         }
     }
@@ -3155,11 +3177,8 @@ fn save<'m, D: Driver, S: Sharing>(
         }
     };
     drop(encode_cx);
-    // Strict bottom-up Merkle commit order: verify every referenced `CrateScope` record and all
-    // of its owned expansion and D189 sidecar child records are present in `lent` BEFORE putting
-    // any answer page, radix shard, root, header shard, lines record, or sealed pointer (even an
-    // uncommitted put that might flush at `ANSWER_BATCH_COMMIT_BYTES`).
-    verify_encoded_scope_records(lent, &encoded, alloc)?;
+    let verified_generation = lent.generation();
+    verify_encoded_records(lent, &encoded, alloc)?;
     // The encoder's puts are task pages first (`..task_puts`), then radix/directory sub-records,
     // then the top root last (durable order: children before parent).
     let task_puts = usize::try_from(encoded.task_puts).unwrap_or(0);
@@ -3369,6 +3388,10 @@ fn save<'m, D: Driver, S: Sharing>(
     // A page and the payloads of *every* row on it share one immutable reach index.
     // StoreSink also includes each names payload's expansion index and its children.
     // The store follows exactly one index level from an indexed root.
+    // A large save can commit page batches and adopt a newer manifest before the root flip.
+    if lent.generation() != verified_generation {
+        verify_encoded_records(lent, &encoded, alloc)?;
+    }
     let mut toolchain_records = blaze_own::Vec::new_in(alloc);
     let (indexed_beside, reach_puts) = publish_page_reach_par(
         &reach_cx,
@@ -4434,17 +4457,14 @@ fn keep_toolchain_base<'m, D: Driver, S: Sharing>(
     let mut scope_check_buf: blaze_own::Vec<blaze_cas::Key, SharedAlloc<'_>> = blaze_own::Vec::new_in(alloc);
     let mut verified_fresh: blaze_own::Vec<Name, &Frame> = blaze_own::Vec::with_capacity_in(fresh_names.len(), frame);
     for &name in fresh_names.iter() {
-        if name.kind != blaze_drive::Kind::CrateScope {
-            verified_fresh.push(name);
-            continue;
-        }
         let Some(&record) = kept.records.get(&name) else {
             continue;
         };
-        scope_check_buf.clear();
-        match crate::engine_answer_rows::verify_scope_record_owned(lent, record, &mut scope_check_buf) {
-            Ok(_) => verified_fresh.push(name),
-            Err(crate::engine_answer_rows::PublishError::ScopeRecord { .. }) => {}
+        match crate::engine_answer_rows::verify_page_record(lent, name, record, &mut scope_check_buf) {
+            Ok(()) => verified_fresh.push(name),
+            Err(error @ (crate::engine_answer_rows::PublishError::ScopeRecord { .. } | crate::engine_answer_rows::PublishError::MissingSignature { .. })) => {
+                bstd::error::ignored(error, Ignore::ToolchainRowExcluded);
+            }
             Err(error) => return Err(reach_error(error)),
         }
     }
@@ -4530,13 +4550,13 @@ fn keep_toolchain_base<'m, D: Driver, S: Sharing>(
                     Some(existing) => {
                         let mut prev_ok = true;
                         for (&name, &record) in existing.records.iter() {
-                            if name.kind != blaze_drive::Kind::CrateScope || verified_names.binary_search(&name).is_ok() {
+                            if verified_names.binary_search(&name).is_ok() {
                                 continue;
                             }
-                            scope_check_buf.clear();
-                            match crate::engine_answer_rows::verify_scope_record_owned(lent, record, &mut scope_check_buf) {
-                                Ok(_) => {}
-                                Err(crate::engine_answer_rows::PublishError::ScopeRecord { .. }) => {
+                            match crate::engine_answer_rows::verify_page_record(lent, name, record, &mut scope_check_buf) {
+                                Ok(()) => {}
+                                Err(error @ (crate::engine_answer_rows::PublishError::ScopeRecord { .. } | crate::engine_answer_rows::PublishError::MissingSignature { .. })) => {
+                                    bstd::error::ignored(error, Ignore::ToolchainRowExcluded);
                                     prev_ok = false;
                                     break;
                                 }
@@ -4629,7 +4649,16 @@ fn keep_toolchain_base<'m, D: Driver, S: Sharing>(
         return Err(error);
     }
     let encoded = tc_out.encoded;
-    verify_encoded_scope_records(lent, &encoded, alloc)?;
+    let verified_generation = lent.generation();
+    match verify_encoded_records(lent, &encoded, alloc) {
+        Ok(()) => {}
+        // This cache is optional and its previous rows may have been collected during save.
+        Err(error @ CliError::EngineCheck(crate::engine_check::EngineCheckError::MissingAnswerPayload { .. })) => {
+            bstd::error::ignored(error, Ignore::ToolchainSaveSkipped);
+            return Ok(());
+        }
+        Err(error) => return Err(error),
+    }
     let tc_page_crcs = tc_out.page_crcs;
     let tc_batch_par = crate::store::CxPar::new(cx);
     if !encoded.puts.is_empty() {
@@ -4718,18 +4747,20 @@ fn keep_toolchain_base<'m, D: Driver, S: Sharing>(
     let sealed = seal::seal(&pointer, &leaves, frame)?;
     let ptr_key = Key(ContentId::of(POINTER_DOMAIN, &sealed));
     put_local_answer_one(cx, store, lent, ptr_key, &sealed, &tc_batch_par)?;
-    let (indexed_beside, _) = publish_page_reach_par(
-        cx,
-        store,
-        lent,
-        toolchain,
-        &encoded,
-        workers,
-        "toolchain base reach",
-        &tc_batch_par,
-        None,
-        alloc,
-    )?;
+    let mut publish_reach = || {
+        if lent.generation() != verified_generation {
+            verify_encoded_records(lent, &encoded, alloc)?;
+        }
+        publish_page_reach_par(cx, store, lent, toolchain, &encoded, workers, "toolchain base reach", &tc_batch_par, None, alloc)
+    };
+    let (indexed_beside, _) = match publish_reach() {
+        Ok(indexed) => indexed,
+        Err(error @ CliError::EngineCheck(crate::engine_check::EngineCheckError::MissingAnswerPayload { .. })) => {
+            bstd::error::ignored(error, Ignore::ToolchainSaveSkipped);
+            return Ok(());
+        }
+        Err(error) => return Err(error),
+    };
     let index_of = |p: Key| {
         indexed_beside
             .get(&p.0.0)
@@ -5338,11 +5369,23 @@ pub(crate) fn push_reach_shards<'f, D: Driver, S: Sharing>(
     Ok(())
 }
 
+pub(crate) fn payload_error(name: Name, record: Key, error: crate::engine_answer_rows::PublishError) -> CliError {
+    use crate::engine_answer_rows::{PublishError, ScopeRecordWhy};
+    let key = match error {
+        PublishError::ScopeRecord { record, why: ScopeRecordWhy::Missing } => record,
+        PublishError::ScopeRecord { why: ScopeRecordWhy::MissingChild { child }, .. } => child,
+        other => return reach_error(other),
+    };
+    crate::engine_check::EngineCheckError::MissingAnswerPayload { name, record, key }.into()
+}
+
 pub(crate) fn reach_error(error: crate::engine_answer_rows::PublishError) -> CliError {
     use crate::engine_answer_rows::PublishError;
     match error {
         PublishError::Command(error) => error,
         PublishError::Cas(error) => crate::store::PlaceError::from(error).into(),
+        PublishError::MissingSignature { name, record } =>
+            crate::engine_check::EngineCheckError::MissingAnswerPayload { name, record, key: record }.into(),
         PublishError::ScopeRecord { record, why } => {
             let index = match &why {
                 crate::engine_answer_rows::ScopeRecordWhy::MissingChild { child } => *child,
@@ -5364,6 +5407,10 @@ mod page_edit;
 #[cfg(test)]
 #[path = "tests/engine_bases_tests.rs"]
 mod bases_tests;
+
+#[cfg(test)]
+#[path = "tests/engine_answer_gc_tests.rs"]
+mod gc_tests;
 
 #[cfg(test)]
 mod reach_shard_tests {
@@ -6910,7 +6957,7 @@ mod reach_shard_tests {
 
     /// Minimal valid `CrateScope` whole drive record listing `expansions` in its expansion
     /// directory (for bottom-up Merkle and stale `tool-base` DST tests).
-    fn test_scope_record<'a>(krate: Name, expansions: &[Key], alloc: SharedAlloc<'a>) -> blaze_own::Vec<u8, SharedAlloc<'a>> {
+    pub(super) fn test_scope_record<'a>(krate: Name, expansions: &[Key], alloc: SharedAlloc<'a>) -> blaze_own::Vec<u8, SharedAlloc<'a>> {
         use blaze_scope::expansion_records::{DIRECTORY_FORM, DIRECTORY_ROW};
         let count = u32::try_from(expansions.len()).expect("a u32 of calls");
         let mut dir = blaze_own::Vec::new_in(alloc);
@@ -6938,7 +6985,7 @@ mod reach_shard_tests {
 
     /// Strict bottom-up Merkle commit order in `save_edit`: when a `CrateScope` record (Case 1) or
     /// one of its expansion child records (Case 2) is absent from `lent`, `save_edit` fails with
-    /// `PagesError::Reach` BEFORE putting ANY answer page, header shard, lines, or sealed pointer
+    /// `MissingAnswerPayload` BEFORE putting ANY answer page, header shard, lines, or sealed pointer
     /// into `lent` (zero orphan puts, zero roots queued).
     #[test]
     fn save_edit_enforces_bottom_up_merkle_order_without_orphan_puts() {
@@ -7003,13 +7050,10 @@ mod reach_shard_tests {
         assert_eq!(lent.uncommitted_bytes(), before_bytes, "bottom-up check must write 0 orphan page/pointer bytes on missing CrateScope");
         assert!(!lent.has_pending_roots(), "no root may be queued on missing CrateScope");
         match err1 {
-            CliError::EngineCheck(crate::engine_check::EngineCheckError::Engine(blaze_engine::EngineError::Last {
-                error: blaze_engine::last::LastError::Pages(PagesError::Reach { owner, index, .. }),
-            })) => {
-                assert_eq!(owner, missing_scope);
-                assert_eq!(index, missing_scope);
+            CliError::EngineCheck(crate::engine_check::EngineCheckError::MissingAnswerPayload { name, record, key }) => {
+                assert_eq!((name, record, key), (krate, missing_scope, missing_scope));
             }
-            other => panic!("expected PagesError::Reach for missing CrateScope, got: {other}"),
+            other => panic!("expected a missing CrateScope payload, got: {other}"),
         }
 
         // Case 2: CrateScope record exists, but its expansion child is absent -> refused BEFORE
@@ -7029,13 +7073,10 @@ mod reach_shard_tests {
         assert_eq!(lent.uncommitted_bytes(), before_case2, "bottom-up check must write 0 orphan bytes on missing child");
         assert!(!lent.has_pending_roots(), "no root may be queued on missing child");
         match err2 {
-            CliError::EngineCheck(crate::engine_check::EngineCheckError::Engine(blaze_engine::EngineError::Last {
-                error: blaze_engine::last::LastError::Pages(PagesError::Reach { owner, index, .. }),
-            })) => {
-                assert_eq!(owner, scope_with_missing_exp);
-                assert_eq!(index, missing_exp);
+            CliError::EngineCheck(crate::engine_check::EngineCheckError::MissingAnswerPayload { name, record, key }) => {
+                assert_eq!((name, record, key), (krate, scope_with_missing_exp, missing_exp));
             }
-            other => panic!("expected PagesError::Reach naming missing child, got: {other}"),
+            other => panic!("expected a missing scope child, got: {other}"),
         }
     }
 

@@ -423,25 +423,13 @@ impl<'b> StaticEntryView<'b> {
 /// of that kind in the datum of a vtable the entry carries (a supertrait's table): the
 /// child binds a vtable to its datum, sent as a static's is (form 6/9, [`each_vtable_datum`]).
 pub fn each_static_named(entry: &[u8], mut each: impl FnMut(Symbol)) -> Result<(), EntryError> {
-    let sent = |space| matches!(space, Space::Static | Space::Tls | Space::Vtable);
     match entry.get(..8) {
         Some(magic) if magic == STATIC_ENTRY_MAGIC => {
             let view = StaticEntryView::read(entry)?;
-            let datum = view.datum;
-            for i in 0..datum.targets() {
-                let target = datum.target(i);
-                if sent(target.space) {
-                    each(target.symbol);
-                }
-            }
+            each_datum_static_named(&view.datum, &mut each);
             view.each_vtable(
                 |_, datum| {
-                    for i in 0..datum.targets() {
-                        let target = datum.target(i);
-                        if sent(target.space) {
-                            each(target.symbol);
-                        }
-                    }
+                    each_datum_static_named(&datum, &mut each);
                     Ok(())
                 },
                 |why| why,
@@ -449,21 +437,10 @@ pub fn each_static_named(entry: &[u8], mut each: impl FnMut(Symbol)) -> Result<(
         }
         _ => {
             let view = super::EntryView::read(entry)?;
-            let record = view.record;
-            for i in 0..record.targets() {
-                let target = record.target(i);
-                if sent(target.space) {
-                    each(target.symbol);
-                }
-            }
+            each_code_static_named(&view.record, &mut each);
             view.each_vtable(
                 |_, datum| {
-                    for i in 0..datum.targets() {
-                        let target = datum.target(i);
-                        if sent(target.space) {
-                            each(target.symbol);
-                        }
-                    }
+                    each_datum_static_named(&datum, &mut each);
                     Ok(())
                 },
                 |why| why,
@@ -471,6 +448,24 @@ pub fn each_static_named(entry: &[u8], mut each: impl FnMut(Symbol)) -> Result<(
         }
     }
     Ok(())
+}
+
+/// Visits the data targets a sealed code record needs placed before publication.
+pub fn each_code_static_named(record: &blaze_tier::record::RecordView<'_>, each: impl FnMut(Symbol)) {
+    each_placed_target((0..record.targets()).map(|i| record.target(i)), each);
+}
+
+/// Visits the data targets a datum needs placed before its relocations are applied.
+pub fn each_datum_static_named(datum: &DatumView<'_>, each: impl FnMut(Symbol)) {
+    each_placed_target((0..datum.targets()).map(|i| datum.target(i)), each);
+}
+
+fn each_placed_target(targets: impl Iterator<Item = Target>, mut each: impl FnMut(Symbol)) {
+    for target in targets {
+        if matches!(target.space, Space::Static | Space::Tls | Space::Vtable) {
+            each(target.symbol);
+        }
+    }
 }
 
 /// Each vtable an entry carries (code entry form 6, static entry form 9): its symbol and its

@@ -723,6 +723,10 @@ pub(crate) trait Resolve {
     fn last_start_list_values(&self) -> &[u8] {
         &[]
     }
+    /// Canonical dependencies when the last publication sent different code from the start-list row.
+    fn last_start_list_named(&self) -> Option<&[Symbol]> {
+        None
+    }
     /// Explicit monotonic clock handed down from the command edge (rule 75) for timing `Needs::serve`.
     fn clock(&self) -> Option<blaze_core::wait::Monotonic> {
         None
@@ -900,6 +904,9 @@ pub(crate) trait Front: Publication {
     fn opt_record_for(&mut self, _symbol: Symbol, _base_key: CodeKey, _out: &mut AVec<'_, u8>) -> bool {
         false
     }
+    /// Marks a cached opt record selected for publication after its dependencies are checked.
+    fn opt_selected(&self, _symbol: Symbol) {}
+
     /// Reads an opt-upgraded `CodeRecord` previously served by [`Self::opt_record_for`] for
     /// crash-report trap decoding (`Lazy::read_record`). Returns `true` when copied into `into`.
     fn read_opt_record(&self, _record: &RecordId, _into: &mut bstd::mem::Bytes<'_>) -> bool {
@@ -2396,6 +2403,7 @@ pub(crate) struct Lazy<'r, 'a, F: Front, D: Folder> {
     /// Canonical `-O0` source-position values matching `last_start_record` when `publication`
     /// served a positioned opt `CodeRecord` directly from CAS.
     last_start_values: AVec<'a, u8>,
+    last_start_named: AVec<'a, Symbol>,
     /// Bounded top-N per-function compilation timings collected from `maker.take_last_make()`
     /// (plus background prefetch workers) for `blaze run --stats`.
     top_compile: Option<crate::compile_stats::CompileTopStats>,
@@ -2705,6 +2713,7 @@ impl<'r, 'a, F: Front, D: Folder> Lazy<'r, 'a, F, D> {
             opt_buf: Vec::new_in(alloc),
             last_start_record: None,
             last_start_values: Vec::new_in(alloc),
+            last_start_named: Vec::new_in(alloc),
             top_compile: None,
             last_served_row: None,
             speculative_begun: 0,
@@ -4967,6 +4976,24 @@ fn stored(served: &Served<'_>) -> Option<CodeKey> {
     }
 }
 
+/// A cached optimized record can use data that inlining added, but cannot bring new data of
+/// its own. Return the exact targets checked by the wire writer, only if they can all stand.
+fn opt_publication<'b>(
+    bytes: &'b [u8],
+    mut placed: impl FnMut(Symbol) -> bool,
+    mut named: impl FnMut(Symbol),
+) -> Option<blaze_tier::record::RecordView<'b>> {
+    let view = blaze_tier::record::read(bytes).ok()?;
+    let descriptor = blaze_ladder::symbols::tls_desc_symbol().0;
+    let mut ready = true;
+    blaze_ladder::code_records::statics::each_code_static_named(&view, |target| {
+        let symbol = Symbol(target.0);
+        ready = ready && (symbol.0 == descriptor || placed(symbol));
+        named(symbol);
+    });
+    ready.then_some(view)
+}
+
 impl<F: Front, D: Folder> Resolve for Lazy<'_, '_, F, D> {
     #[cfg(test)]
     fn resolve(&mut self, symbol: &Symbol) -> Result<Resolved<'_>, ParentError> {
@@ -4977,9 +5004,10 @@ impl<F: Front, D: Folder> Resolve for Lazy<'_, '_, F, D> {
     }
 
     fn publication(&mut self, symbol: &Symbol, values: &mut AVec<'_, u8>) -> Result<Resolved<'_>, ParentError> {
-        let Lazy { cx, front, folder, store, builder, alloc, started, placed, declares, ahead, told, data, statics, named, tally, built, codes, in_flight, next_flight_seq, unknown_probes, settled_unknown, last_asked, held_errors, walked, readying, opt_buf, last_start_record, last_start_values, top_compile, last_served_row, speculative_begun: _, executed_speculative: _ } = self;
+        let Lazy { cx, front, folder, store, builder, alloc, started, placed, declares, ahead, told, data, statics, named, tally, built, codes, in_flight, next_flight_seq, unknown_probes, settled_unknown, last_asked, held_errors, walked, readying, opt_buf, last_start_record, last_start_values, last_start_named, top_compile, last_served_row, speculative_begun: _, executed_speculative: _ } = self;
         *last_start_record = None;
         last_start_values.clear();
+        last_start_named.clear();
         *last_served_row = None;
         let codes = *codes;
         // What the last answer queued and the one writer did not take is not on the wire.
@@ -5124,60 +5152,40 @@ impl<F: Front, D: Folder> Resolve for Lazy<'_, '_, F, D> {
         // A row stepped ahead is served once, from what its step answered; any other row that is
         // not waiting was served already.
         let served = serve(cx, front, started, &mut **store, &builder, codes, ahead, top_compile, row, || ParentError::ResolvedTwice { symbol: symbol.0 })?;
+        count(tally, &served);
         let entry = entry_of(&served, &**store, &started.scratch, symbol.0)?;
-        let record = front.record_of(entry).map_err(|why| ParentError::Entry { symbol: symbol.0, why })?;
         let under = stored(&served);
         // An unkeyed instance's row in the next list: its entry's content key.
         let key = listed_key(&served, entry);
-        // Check CAS for an opt-compiled CodeRecord BEFORE serving the -O0 baseline entry.
-        // Positioned opt records resolve their own late-bound `core::panic::Location` values via
-        // `prepare_publication`, while canonical `-O0` `RecordId` + values stay recorded in
-        // `start_list` (`last_start_record` / `last_start_values`) so `start_list` matches `store`.
         opt_buf.clear();
-        let (record_to_send, opt_hit) = if front.opt_record_for(*symbol, key, opt_buf) {
-            (opt_buf.as_slice(), true)
-        } else {
-            (record, false)
-        };
-        prepare_publication(&mut *front, started.start.head().personality, Some(started.walk.tabled(row)), symbol.0, record_to_send, values)?;
-        let id = if opt_hit {
-            let o0_id = RecordId(blaze_blake3::hash(record));
-            *last_start_record = Some(o0_id);
-            let opt_id = folder.file(record_to_send)?;
-            if opt_id != o0_id
-                && blaze_tier::record::read(record).is_ok_and(|view| view.position_slots() != 0)
-            {
-                let _ = front.for_publication(symbol.0, record, false, last_start_values)?;
-            }
-            opt_id
-        } else {
-            folder.file_keyed(under, record_to_send)?
-        };
+        let opt_candidate = front.opt_record_for(*symbol, key, opt_buf);
         front.statics_named(entry, named).map_err(|why| ParentError::Entry { symbol: symbol.0, why })?;
         callees(&started.walk, row, declares, told, statics);
-        // The vtables the record names: each a datum the entry carries, filed and sent in this
-        // record's `Data` unless this run told it already (its method words' instances are
-        // among the entry's declared rows, so their slots go in the `Declare` before it).
-        let vtables = data.len();
         front.each_vtable(symbol.0, entry, &mut |vtable, datum| {
             if told.insert(vtable.0) {
                 data.push(Datum { symbol: vtable, record: folder.file(datum)? });
+                if opt_candidate {
+                    let view = blaze_code::datum::DatumView::read(datum)
+                        .map_err(|why| ParentError::Entry { symbol: symbol.0, why: EntryError::VtableDatum(why) })?;
+                    blaze_ladder::code_records::statics::each_datum_static_named(&view, |target| last_start_named.push(Symbol(target.0)));
+                }
             }
             Ok(())
         })?;
-        // Where the record and its vtables' data are kept: the entry, when it was put.
-        if opt_hit {
-            folder.kept(id, Kept::Unkept, &mut **store)?;
-        } else {
-            folder.kept(id, Kept::Code(key), &mut **store)?;
-        }
-        for datum in &data[vtables..] {
+        // The datum walk reuses scratch. A keyed entry can be read by key after it; only an
+        // unkeyed entry made into scratch must be saved.
+        let served = match served {
+            Served::MadeNow(Made::Put(key)) if !statics.is_empty() => Served::Found(key),
+            Served::MadeNow(made) if !statics.is_empty() => Served::MadeAhead(made, Vec::from_slice_in(entry, *alloc)),
+            served => served,
+        };
+        for datum in data.iter() {
             folder.kept(datum.record, under.map_or(Kept::Unkept, |under| Kept::Vtable { under }), &mut **store)?;
         }
-        count(tally, &served);
         // The statics the record reaches and this run has not told, each served once and its
         // datum filed; their own callees after them (a static's value names statics, and fns
         // from step 2 on: those are declared like the record's own).
+        let datum_names = named.len();
         let mut next = 0;
         while next < statics.len() {
             let at = statics[next];
@@ -5203,6 +5211,39 @@ impl<F: Front, D: Folder> Resolve for Lazy<'_, '_, F, D> {
                 folder.kept(vdatum.record, sunder.map_or(Kept::Unkept, |under| Kept::Vtable { under }), &mut **store)?;
             }
             count(tally, &served);
+        }
+        let entry = entry_of(&served, &**store, &started.scratch, symbol.0)?;
+        let baseline = front.record_of(entry).map_err(|why| ParentError::Entry { symbol: symbol.0, why })?;
+        // The entire baseline data batch is now filed. An optimized record can use any of it
+        // or previously sent data. Keep exact names for the wire, and baseline names for replay.
+        let opt_hit = opt_candidate
+            && opt_publication(opt_buf.as_slice(), |target| told.contains(&target.0), |target| last_start_named.push(target)).is_some();
+        let record_to_send = if opt_hit {
+            last_start_named.extend_from_slice(&named[datum_names..]);
+            core::mem::swap(named, last_start_named);
+            last_start_named.sort_unstable();
+            last_start_named.dedup();
+            opt_buf.as_slice()
+        } else {
+            baseline
+        };
+        prepare_publication(&mut *front, started.start.head().personality, Some(started.walk.tabled(row)), symbol.0, record_to_send, values)?;
+        let id = if opt_hit {
+            let o0_id = RecordId(blaze_blake3::hash(baseline));
+            *last_start_record = Some(o0_id);
+            let opt_id = folder.file(record_to_send)?;
+            if opt_id != o0_id
+                && blaze_tier::record::read(baseline).is_ok_and(|view| view.position_slots() != 0)
+            {
+                let _ = front.for_publication(symbol.0, baseline, false, last_start_values)?;
+            }
+            opt_id
+        } else {
+            folder.file_keyed(under, record_to_send)?
+        };
+        folder.kept(id, if opt_hit { Kept::Unkept } else { Kept::Code(key) }, &mut **store)?;
+        if opt_hit {
+            front.opt_selected(*symbol);
         }
         named.sort_unstable();
         named.dedup();
@@ -5352,6 +5393,10 @@ impl<F: Front, D: Folder> Resolve for Lazy<'_, '_, F, D> {
         self.last_start_values.as_slice()
     }
 
+    fn last_start_list_named(&self) -> Option<&[Symbol]> {
+        self.last_start_record.map(|_| self.last_start_named.as_slice())
+    }
+
     fn clock(&self) -> Option<blaze_core::wait::Monotonic> {
         self.front.clock()
     }
@@ -5422,6 +5467,12 @@ pub(crate) fn ahead_of_closed<'b, F: Front, D: Folder, A: Allocator>(
     Ok(head)
 }
 
+struct OptOverride<'a> {
+    record: RecordId,
+    values: AVec<'a, u8>,
+    named: AVec<'a, Symbol>,
+}
+
 fn place_groups<'b, F: Front, D: Folder, A: Allocator>(
     groups: impl Iterator<Item = TodayGroup<'b>>,
     lazy: &mut Lazy<'_, '_, F, D>,
@@ -5432,20 +5483,22 @@ fn place_groups<'b, F: Front, D: Folder, A: Allocator>(
     let descriptor = blaze_ladder::symbols::tls_desc_symbol().0;
     // The statics the groups kept so far send.
     let mut on: Set<[u8; 32], BuildKeyHasher, Alloc<'_>> = Set::new(SetOpts { hasher: BuildKeyHasher::default(), alloc: lazy.alloc, capacity: None });
-    // Optional opt `(RecordId, values)` overrides aligned 1:1 with `kept` for groups whose
+    // Optional opt overrides aligned 1:1 with `kept` for groups whose
     // opt `CodeRecord` hits CAS (`Front::opt_record_for`), matching `Lazy::publication`.
     let alloc = lazy.alloc;
     let mut record_overrides = with alloc = alloc {
         let mut overrides = CapScratch::with_capacity(kept.len());
-        overrides.resize(kept.len(), None);
+        for _ in 0..kept.len() {
+            overrides.push(None);
+        }
         overrides
     };
     for group in groups {
         let view = group.view();
         // Its names first: a group that does not stand is left out before any of its bytes
         // is looked for.
-        let stands = |symbol: &Symbol| symbol.0 == descriptor || on.contains(&symbol.0) || view.data().any(|datum| datum.symbol == *symbol);
-        if !view.named().all(|symbol| stands(&symbol)) {
+        let stands = |symbol: Symbol| symbol.0 == descriptor || needs.sent.contains(&symbol.0) || on.contains(&symbol.0) || view.data().any(|datum| datum.symbol == symbol);
+        if !view.named().all(stands) {
             continue;
         }
         // A positioned group's values are invariant (either today's certificate or closed
@@ -5459,12 +5512,18 @@ fn place_groups<'b, F: Front, D: Folder, A: Allocator>(
         for datum in view.data() {
             whole = whole && folder.ahead(datum.symbol, &datum.record, None, &*front, &**store)?;
         }
-        let mut opt_override: Option<(RecordId, AVec<'_, u8>)> = None;
+        let mut opt_override = None;
         if whole {
             let code = group.code();
             opt_buf.clear();
-            if front.opt_record_for(code.symbol, code.key, opt_buf) && !opt_buf.is_empty() {
-                if let Ok(opt_view) = blaze_tier::record::read(opt_buf.as_slice()) {
+            if front.opt_record_for(code.symbol, code.key, opt_buf) {
+                let mut named = Vec::new_in(alloc);
+                if let Some(opt_view) = opt_publication(opt_buf.as_slice(), stands, |target| named.push(target)) {
+                    // The certified canonical names already verify the data batch. Preserve its
+                    // descriptor setup even when the opt record itself does not use it.
+                    if view.named().any(|target| target.0 == descriptor) {
+                        named.push(Symbol(descriptor));
+                    }
                     let mut opt_vals: AVec<'_, u8> = Vec::new_in(alloc);
                     let want = opt_view.position_slots().checked_mul(4);
                     let vals_ok = if opt_view.position_slots() == 0 {
@@ -5481,7 +5540,8 @@ fn place_groups<'b, F: Front, D: Folder, A: Allocator>(
                     if vals_ok {
                         let id = folder.file(opt_buf.as_slice())?;
                         folder.kept(id, Kept::Unkept, &mut **store)?;
-                        opt_override = Some((id, opt_vals));
+                        front.opt_selected(code.symbol);
+                        opt_override = Some(OptOverride { record: id, values: opt_vals, named });
                     }
                 }
             }
@@ -6174,13 +6234,13 @@ impl<'a> Needs<'a> {
     fn place_ahead_with_records<A: Allocator>(
         &mut self,
         groups: &[TodayGroup<'_>],
-        record_overrides: &[Option<(RecordId, AVec<'_, u8>)>],
+        record_overrides: &[Option<OptOverride<'_>>],
         out: &mut std::vec::Vec<u8, A>,
     ) -> Result<(), ParentError> {
         self.group_slots.clear();
         for (i, group) in groups.iter().enumerate() {
             let row = group.code();
-            let publish_record = record_overrides.get(i).and_then(|o| o.as_ref().map(|(id, _)| *id)).unwrap_or(row.record);
+            let publish_record = record_overrides.get(i).and_then(Option::as_ref).map_or(row.record, |opt| opt.record);
             let slot = self.slot_of(row.symbol)?;
             self.enter(row.symbol, Met::Published { slot, record: publish_record, key: Some(row.key) })?;
             self.group_slots.push(slot);
@@ -6190,7 +6250,7 @@ impl<'a> Needs<'a> {
         for (i, (group, slot)) in groups.iter().zip(slots.iter().copied()).enumerate() {
             let (view, row) = (group.view(), group.code());
             let override_entry = record_overrides.get(i).and_then(Option::as_ref);
-            let record = override_entry.map_or(row.record, |(id, _)| *id);
+            let record = override_entry.map_or(row.record, |opt| opt.record);
             self.group_data.clear();
             self.group_data.extend(view.data());
             self.group_named.clear();
@@ -6207,16 +6267,17 @@ impl<'a> Needs<'a> {
                     self.placed_positioned += 1;
                 }
             }
-            if let Some((opt_id, opt_vals)) = override_entry
-                && !opt_vals.is_empty()
+            if let Some(opt) = override_entry
+                && !opt.values.is_empty()
             {
-                self.positioned.insert(opt_id.0, Vec::from_slice_in(opt_vals.as_slice(), self.alloc));
+                self.positioned.insert(opt.record.0, Vec::from_slice_in(opt.values.as_slice(), self.alloc));
                 self.placed_positioned += 1;
             }
             // The group's two lists out of `self` while the one writer borrows it, then back.
             let data = core::mem::replace(&mut self.group_data, Vec::new_in(self.alloc));
             let named = core::mem::replace(&mut self.group_named, Vec::new_in(self.alloc));
-            let placed = self.publish(slot, record, Stands::Answered { named: named.as_slice(), data: data.as_slice() }, out).and_then(|()| self.first_answer(row, named.as_slice()));
+            let wire_named = override_entry.map_or(named.as_slice(), |opt| opt.named.as_slice());
+            let placed = self.publish(slot, record, Stands::Answered { named: wire_named, data: data.as_slice() }, out).and_then(|()| self.first_answer(row, named.as_slice()));
             self.placed += 1;
             self.placed_data += data.len();
             self.group_data = data;
@@ -6409,7 +6470,12 @@ impl<'a> Needs<'a> {
                                 Vec::from_slice_in(resolve.last_start_list_values(), self.alloc),
                             );
                         }
-                        self.record_first_answer_named(Row { symbol, key, record: list_record }).map(|()| true)
+                        let row = Row { symbol, key, record: list_record };
+                        if let Some(named) = resolve.last_start_list_named() {
+                            self.first_answer(row, named).map(|()| true)
+                        } else {
+                            self.record_first_answer_named(row).map(|()| true)
+                        }
                     }
                 }
             }
@@ -6457,16 +6523,17 @@ impl<'a> Needs<'a> {
                                 Vec::from_slice_in(resolve.last_start_list_values(), self.alloc),
                             );
                         }
+                        let list_named = resolve.last_start_list_named().unwrap_or(self.group_named.as_slice());
                         if !self.batch.is_empty() {
                             let batch_idx = self.spec_batches.len();
                             let batch_data = Vec::from_slice_in(self.batch.as_slice(), self.alloc);
-                            let batch_named = Vec::from_slice_in(self.group_named.as_slice(), self.alloc);
+                            let batch_named = Vec::from_slice_in(list_named, self.alloc);
                             for &datum in batch_data.iter() {
                                 self.spec_datum_batch.insert(datum.symbol.0, batch_idx);
                             }
                             self.spec_batches.push(SpecBatch { data: batch_data, named: batch_named });
                         }
-                        let spec_named = Vec::from_slice_in(self.group_named.as_slice(), self.alloc);
+                        let spec_named = Vec::from_slice_in(list_named, self.alloc);
                         self.speculated.insert(
                             symbol.0,
                             SpecGroup { row: Row { symbol, key, record: list_record }, named: spec_named },

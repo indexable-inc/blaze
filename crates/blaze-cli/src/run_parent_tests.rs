@@ -13,6 +13,7 @@ use core::cell::{Cell, RefCell};
 use std::collections::BTreeSet;
 
 use blaze_cas::plain::{Liveness, Settings as StoreSettings};
+use blaze_code::record::{Space, Target};
 use blaze_core::FileName;
 use blaze_core::sim::{Faults, Sim};
 use blaze_ladder::body_ids::{BodyId, DeclaredList, Make, Read, RowKind};
@@ -20,6 +21,7 @@ use blaze_ladder::code_records::MemoryStore;
 use blaze_ladder::run::special::EntryForm as LineForm;
 use blaze_ladder::run::special::EntryLine;
 use blaze_own::Vec;
+use blaze_tier::record::{self, BasicDeclares, Emitted, Reloc, RelocKind};
 use bstd::io::{Io, Limits, SimWorld};
 use bstd::mem::TASK_FRAME;
 use bstd::test::BUDGET;
@@ -1051,11 +1053,16 @@ pub(super) fn statics_before_publish(bytes: &[u8], folder: &ToyFolder) -> Result
             Down::Publish { record, .. } | Down::Positioned { record, .. } => {
                 let entry = folder.bytes.get(&record.0).ok_or_else(|| format!("record {:02x?} published and never filed", &record.0[..6]))?;
                 let mut breach = None;
-                for_each_toy_named(entry, |static_| {
+                let mut check = |static_: Symbol| {
                     if breach.is_none() && !sent.contains(&static_.0) {
                         breach = Some(format!("record {:02x?} published before a `Data` sent static {:02x?}", &record.0[..6], &static_.0[..6]));
                     }
-                });
+                };
+                if let Ok(code) = blaze_tier::record::read(entry) {
+                    blaze_ladder::code_records::statics::each_code_static_named(&code, |static_| check(Symbol(static_.0)));
+                } else {
+                    for_each_toy_named(entry, check);
+                }
                 if let Some(err) = breach {
                     return Err(err);
                 }
@@ -2951,6 +2958,78 @@ impl<'t> Front for OptFront<'t> {
             false
         }
     }
+}
+
+#[test]
+fn cached_opt_records_wait_for_static_data_on_demand_and_replay() {
+    let io = Io::simulated(SimWorld::new(37, Limits::USUAL));
+    let cx = io.cx(BUDGET, TASK_FRAME).expect("cx");
+    let frame = bstd::mem::Frame::with_reserve(1 << 20, bstd::mem::Tag::Other).expect("frame");
+    let erased = blaze_own::Erased::new(&frame);
+    let alloc = erased.handle();
+    let mut store = MemoryStore::new_in(alloc);
+    let mut folder = ToyFolder::default();
+    let (calls, starts) = (Cell::new(0), Cell::new(0));
+
+    let mut opt = Emitted::new_in(alloc);
+    opt.code.extend_from_slice(&0xd65f_03c0u32.to_le_bytes()); // ret
+    opt.relro.extend_from_slice(&[0; 8]);
+    let target = opt.target(Target { space: Space::Static, symbol: blaze_ladder::symbols::static_symbol(ItemKey(T)) });
+    opt.relocs.push(Reloc { at: 0, in_relro: true, kind: RelocKind::Abs64, target, addend: 0 });
+    record::declare(&mut opt, &BasicDeclares).expect("declare opt static");
+    let mut opt_bytes = Vec::new_in(alloc);
+    record::encode(&record::seal(opt).expect("seal opt static"), &mut opt_bytes);
+    let opt_id = RecordId(blaze_blake3::hash(opt_bytes.as_slice()));
+
+    let front = || OptFront {
+        inner: ToyFront { calls: &calls, starts: &starts, clean: true, root: HUB },
+        opt_map: [HUB, ECHO, LEAF].into_iter().map(|item| (symbol_of(item).0, opt_bytes.as_slice().to_vec())).collect(),
+        opt_values: std::collections::BTreeMap::new(),
+        hits: Cell::new(0),
+        probed: RefCell::new(std::vec::Vec::new()),
+    };
+    let mut out = wire_out(alloc);
+    let lines = {
+        let mut lazy = Lazy::new(&cx, front(), &mut folder, &mut store, builder(), alloc);
+        let mut needs = Needs::new(alloc);
+        for item in [HUB, ECHO, LEAF] {
+            assert!(needs.answer(Needed::Symbol(symbol_of(item)), &mut lazy, &mut out).expect("answer"));
+        }
+        assert_eq!(lazy.image_sources().0.hits.get(), 3);
+        first_lines(&needs)
+    };
+    let rows: std::vec::Vec<Row> = lines.iter().copied().filter_map(|line| line.code()).collect();
+    assert_eq!(rows.len(), 3);
+    assert!(rows.iter().all(|row| row.record != opt_id));
+    let published = |bytes: &[u8]| {
+        let mut records = std::vec::Vec::new();
+        let mut at = 0;
+        while let Some((frame, len)) = split(&bytes[at..]).expect("wire frame") {
+            if let (_, Down::Publish { record, .. }) = Down::decode(frame).expect("down frame") {
+                records.push(record);
+            }
+            at += len;
+        }
+        records
+    };
+    // HUB cannot bring T. ECHO brings S and its dependency T in one batch. LEAF finds T placed.
+    let expected = [rows[0].record, opt_id, opt_id];
+    assert_eq!(published(&out), expected);
+    assert_eq!(statics_before_publish(&out, &folder), Ok(3));
+
+    let mut list = Vec::new_in(alloc);
+    listed(&lines, &mut list);
+    let mut replay = wire_out(alloc);
+    {
+        let mut lazy = Lazy::new(&cx, front(), &mut folder, &mut store, builder(), alloc);
+        let mut needs = Needs::new(alloc);
+        let mut kept = with alloc = alloc { CapScratch::new() };
+        ahead_of(Some(today_rows(&list, alloc)), &mut lazy, &mut needs, &mut kept, &mut replay).expect("replay");
+        assert_eq!(lazy.image_sources().0.hits.get(), 3);
+        assert_eq!(first_lines(&needs), lines);
+    }
+    assert_eq!(published(&replay), expected);
+    assert_eq!(statics_before_publish(&replay, &folder), Ok(3));
 }
 
 #[test]

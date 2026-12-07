@@ -1091,6 +1091,7 @@ pub(crate) enum PublishError {
     Cas(blaze_cas::plain::LentError),
     /// A `CrateScope` record a page lists whose expansion records could not be read from it.
     ScopeRecord { record: Key, why: ScopeRecordWhy },
+    MissingSignature { name: Name, record: Key },
     RowsIndex { segment: Key, index: Key },
     RowsReach { segment: Key, cap: usize },
 }
@@ -1145,6 +1146,7 @@ impl fmt::Display for PublishError {
             Self::Command(why) => write!(f, "{why}"),
             Self::Cas(why) => write!(f, "answer publication: {why}"),
             Self::ScopeRecord { record, why } => write!(f, "names record {record:?}: {why} (engine_answer_rows.rs `index_rows_into`)"),
+            Self::MissingSignature { record, .. } => write!(f, "signature record {record:?} is missing from the store"),
             Self::RowsIndex { segment, index } => write!(f, "rows segment {segment:?} is missing its admitted local payload index {index:?}"),
             Self::RowsReach { segment, cap } => write!(f, "rows segment {segment:?} reaches more than {cap} record keys"),
         }
@@ -1212,6 +1214,27 @@ pub(crate) fn verify_scope_record_owned<D: Driver, A: core::alloc::Allocator>(
         }
     }
     Ok(owned_from)
+}
+
+/// Verify the payloads with mandatory pre-publication checks. Every row payload, including
+/// signatures, is independently included in the reach index by the encoder's page records.
+pub(crate) fn verify_page_record<D: Driver, A: core::alloc::Allocator>(
+    lent: &blaze_cas::plain::Lent<D, crate::store::StoreAlloc>,
+    name: Name,
+    record: Key,
+    scratch: &mut Vec<blaze_cas::Key, A>,
+) -> Result<(), PublishError> {
+    match name.kind {
+        blaze_drive::Kind::CrateScope => {
+            scratch.clear();
+            verify_scope_record_owned(lent, record, scratch)?;
+        }
+        blaze_drive::Kind::Signature if lent.tag_of(&blaze_cas::Key(record.0)).map_err(PublishError::Cas)?.is_none() => {
+            return Err(PublishError::MissingSignature { name, record });
+        }
+        _ => {}
+    }
+    Ok(())
 }
 
 impl<D: Driver, S: Sharing> StoreSink<'_, '_, '_, '_, D, S> {
