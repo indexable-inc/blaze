@@ -8,5 +8,6 @@ mod broke;
 mod limits;
 mod observe;
 mod search;
+mod storage;
 mod tape;
 mod text;

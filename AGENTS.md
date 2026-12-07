@@ -77,7 +77,7 @@ builder, linter, runtime, unikernels): one path on 128-core Linux, Macs, Windows
 
 ### Testing and proof (skill `testing`)
 - **23. test-the-cause**: Test causal & cache claims directly (assert fast-path hits > 0, never just output equality).
-- **43. dst-not-review**: Concurrent, durable, recovering, billing and deleting code is proven by a DST, never by review.
+- **43. dst-not-review**: Concurrent/durable/recovering/deleting code: DST with tiny hostile caps + storage faults + plants.
 - **102. failing-e2e-first**: No unit-tested islands: live caller (blaze::test_only), no dropped sessions/stubs; red->green E2E.
 
 ### Speed and tracing (skill `perf-and-tracing`)
@@ -102,7 +102,7 @@ builder, linter, runtime, unikernels): one path on 128-core Linux, Macs, Windows
 ### Building, lanes and machines (skill `build-and-test`)
 - **2. blaze-builds-blaze**: blaze builds/checks/tests/smokes blaze (no cargo/rustc); JIT+PGO, --compile-all, --aot-experimental.
 - **34. work-on-the-mac**: Run agent work on Mac (no VM/AWS); cross-compile all OS targets on 1 fast CI runner (--target).
-- **48. agents-are-a-cost**: Root: ONLY subagents; queue in agents/tasks.json, pop disjoint waves, stage, ONE warm merge-train.
+- **48. agents-are-a-cost**: Root: ONLY subagents; write parallel disjoint lanes, build once on ONE warm builder/merge-train.
 - **69. every-command-has-a-timeout**: Timeout every command; skeptical pre-mortem before/during >2m loops; a hang is a bug to report.
 
 ### Landing (skill `landing`)

@@ -295,3 +295,81 @@ fn search_refuses_enforce_by_name() {
     let said = payload.downcast_ref::<&str>().map(|said| (*said).to_owned()).unwrap_or_default();
     assert!(said.contains("`ObserveMode::Enforce` is judged by the driver"), "{said}");
 }
+
+/// `tiny_cap` biases hard to tiny boundaries (`min`, `min + 1`, `2x`, `4x`, log-scale steps, `max`)
+/// with calm equal to `min`, so byte caps like `64..=4096` cross rollovers on every seed.
+#[test]
+fn tiny_cap_biases_to_hostile_boundaries_and_log_scales() {
+    assert_eq!(crate::tiny_cap(&Tape::calm(), 64u64, 4096, "seg"), 64, "calm is min");
+    assert_eq!(Tape::seeded(9).tiny_cap(128u64, 128, "fixed"), 128, "fixed range draws nothing");
+
+    let mut hit_min = 0usize;
+    let mut hit_min_plus_one = 0usize;
+    let mut hit_2x = 0usize;
+    let mut hit_4x = 0usize;
+    let mut hit_mid = 0usize;
+    let mut hit_max = 0usize;
+    for seed in 0..256 {
+        let cap = Tape::seeded(seed).tiny_cap(64u64, 4096, "seg");
+        assert!((64..=4096).contains(&cap), "seed {seed} drew {cap}");
+        match cap {
+            64 => hit_min += 1,
+            65 => hit_min_plus_one += 1,
+            128 => hit_2x += 1,
+            256 => hit_4x += 1,
+            4096 => hit_max += 1,
+            512..=3072 => hit_mid += 1,
+            _ => {}
+        }
+    }
+    assert!(
+        hit_min > 30 && hit_min_plus_one > 10 && hit_2x > 5 && hit_4x > 5 && hit_mid > 5 && hit_max > 1,
+        "expected hostile boundaries + mid log scales + max: min={hit_min} +1={hit_min_plus_one} 2x={hit_2x} 4x={hit_4x} mid={hit_mid} max={hit_max}"
+    );
+}
+
+/// `tiny_cap_or_shipped` keeps >75% of seeds inside the hostile tiny range (`64..=4096`) even for
+/// a 4 GiB shipped cap, while still hitting `shipped` on a slice of seeds.
+#[test]
+fn tiny_cap_or_shipped_hammers_hostile_range_for_4gib_cap() {
+    const FOUR_GIB: u64 = 4 * 1024 * 1024 * 1024;
+    assert_eq!(Tape::calm().tiny_cap_or_shipped(FOUR_GIB, 64, 4096, "seg"), 64);
+
+    let mut hostile = 0usize;
+    let mut shipped = 0usize;
+    for seed in 0..256 {
+        let cap = Tape::seeded(seed).tiny_cap_or_shipped(FOUR_GIB, 64, 4096, "seg");
+        if (64..=4096).contains(&cap) {
+            hostile += 1;
+        } else if cap == FOUR_GIB {
+            shipped += 1;
+        } else {
+            panic!("seed {seed} drew unexpected cap {cap}");
+        }
+    }
+    assert!(hostile >= 200 && shipped >= 10, "hostile={hostile} shipped={shipped}");
+}
+
+/// `SimLimits::draw_hostile` stays strictly inside `HOSTILE_MIN..=HOSTILE_MAX`, and
+/// `Tape::limits::<SimLimits>()` covers both hostile tiny limits and `SimLimits::SHIPPED`.
+#[test]
+fn sim_limits_draws_hostile_and_shipped_ranges() {
+    let calm = crate::SimLimits::draw_hostile(&Tape::calm());
+    assert_eq!(calm, crate::SimLimits::HOSTILE_MIN);
+
+    let mut saw_shipped_seg = false;
+    for seed in 0..256 {
+        let tape = Tape::seeded(seed);
+        let hostile = crate::SimLimits::draw_hostile(&tape);
+        assert!((64..=4096).contains(&hostile.segment_bytes));
+        assert!((1..=4).contains(&hostile.max_segments));
+        assert!((1..=4).contains(&hostile.batch_items));
+        assert!((1..=4).contains(&hostile.cache_slots));
+
+        let mixed: crate::SimLimits = Tape::seeded(seed).limits();
+        if mixed.segment_bytes == crate::SimLimits::SHIPPED.segment_bytes {
+            saw_shipped_seg = true;
+        }
+    }
+    assert!(saw_shipped_seg, "SimLimits::draw never exercised SHIPPED.segment_bytes");
+}
