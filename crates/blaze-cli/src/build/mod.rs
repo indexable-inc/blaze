@@ -23,6 +23,7 @@
 //! ```
 
 mod assemble;
+mod completeness;
 mod error;
 mod jit;
 mod link;
@@ -47,6 +48,7 @@ use blaze_ladder::run::make_one::EmitMode;
 use blaze_ladder::run::make_one::export_lto::ExportLtoTimes;
 use blaze_ladder::run::special::run_roots;
 use blaze_own::{AVec, Erased, SharedAlloc, String, Vec};
+use blaze_text::{PutDisplay as _, Writes as _, show_with};
 use bstd::Cx;
 use bstd::entry::Status;
 use bstd::fs::Fs;
@@ -62,6 +64,7 @@ use crate::engine_records::EngineRecords;
 use crate::engine_start::{RunProcs, StartError, body_ids, end_procs, start_facts, write_start_profile};
 use crate::guarded::format_into;
 use crate::graph::TargetTriple;
+use crate::job_texts::ProcsByNeed as _;
 use crate::phases::Phases;
 use crate::{CliError, run_names, run_package};
 
@@ -235,7 +238,11 @@ pub(crate) fn command(
         watch.see(blaze_screen::Step::Target(init_target.as_str()));
         watch.see(blaze_screen::Step::Began(blaze_screen::Stage::Checking));
         let bg_live = if status_every.is_none() && bg.paths() { Some(bg) } else { None };
-        check_for_start(cx, Some(args), fs, env, net, host, rng, err, err, phases, heap, &flags, true, crate::engine_check::StartScope::Bin(select), bg_live, |standing, phases, _rng| {
+        let scope = match mode {
+            BuildMode::JitOnCall => crate::engine_check::StartScope::Bin(select),
+            BuildMode::StandaloneAot => crate::engine_check::StartScope::Export(select),
+        };
+        check_for_start(cx, Some(args), fs, env, net, host, rng, err, err, phases, heap, &flags, true, scope, bg_live, |standing, phases, _rng| {
             let (root, frame) = (standing.checkout, standing.frame);
             if let Some(status) = crate::engine_check::check_blocks_start(standing.errors, standing.failures, standing.status, true) {
                 write_start_profile(cx, root, phases, frame)?;
@@ -370,6 +377,8 @@ struct ExportSummary<'f> {
     delta_report: DeltaLinkReport,
     phase_times: ExportPhaseTimes,
     shared_front_stats: SharedLazyFrontStats,
+    completeness: completeness::Stats,
+    eager_target_bodies_skipped: usize,
     unified_stats: crate::run_parent::UnifiedFastPathStats,
 }
 
@@ -440,6 +449,106 @@ fn load_export_pgo<D: blaze_core::Driver>(
         copied.extend_from_slice(pgo_bytes);
         copied
     }))
+}
+
+/// Runs Lane A (whole-program reachability walk + codegen) and Lane B (target-package
+/// completeness drain) concurrently over one shared `SharedLazyFront` singleflight cache,
+/// joining Lane B before returning so no target type/borrow error can slip past linking.
+fn run_walk_and_completeness<'r, 'f, 'p, 'n, 's, 'a, 'm, 'uh, 'ut, D: blaze_core::Driver>(
+    walk_inputs: &WalkInputs<'r, 'f, 'p, 'n, 's>,
+    walk_state: &mut WalkState<'a, 'm, 'n, 'uh, 'ut, D>,
+    package: &'r str,
+    defer_target_bodies: bool,
+    err: &'r Out,
+) -> Result<(completeness::Stats, u64), CliError> {
+    let cx = walk_inputs.cx;
+    let heap = walk_inputs.heap;
+    let completeness_error = |shown| box_err(ExportCliError::Completeness { shown }, heap);
+    let drain = completeness::Drain {
+        root: walk_inputs.root,
+        crates: walk_inputs.crates,
+        package,
+        shared: walk_inputs.shared_front,
+        impl_shelf: walk_inputs.impl_shelf,
+        err,
+        heap,
+    };
+    let overlap = defer_target_bodies && cx.workers() > 1;
+    // The runner is coordinator-owned. Resolve it only for a graph with proc macros,
+    // then lend the same answer to the walk and the drain.
+    let runner = if defer_target_bodies {
+        walk_inputs.list.macros().next().map(|_| walk_inputs.maker_procs.procs())
+    } else {
+        None
+    };
+    let (completeness, walk_result) = if overlap {
+        let scope = cx.scope();
+        let drain_ref = &drain;
+        let drain_task = scope.may_overlap("export: check all target bodies", 256 << 20, move |wcx| {
+            match runner {
+                Some(runner) => {
+                    let supplied = crate::job_texts::MadeOnce::new(|| runner);
+                    drain_ref.run(wcx, crate::job_texts::Procs::ByNeed(&supplied))
+                }
+                None => drain_ref.run(wcx, crate::job_texts::Procs::None),
+            }
+        });
+        let walk_result = run_export_walk_phase(walk_inputs, walk_state);
+        let task_error = |why| {
+            let shown = error::ErrorText::show(show_with(|out| _ = out.put_display(&why)), cx.frame(), heap.alloc());
+            bstd::error::ignored(why, Ignore::KeptAsWords);
+            completeness_error(shown)
+        };
+        let completeness = drain_task.join(cx).map_err(task_error);
+        let completeness = match (completeness, scope.join(cx)) {
+            (Ok(checked), Ok(())) => Ok(checked),
+            (Ok(_), Err(why)) => Err(task_error(why)),
+            (Err(why), settled) => {
+                if let Err(scope_why) = settled {
+                    bstd::error::ignored(scope_why, Ignore::AfterFailure);
+                }
+                Err(why)
+            }
+        };
+        (completeness, walk_result)
+    } else {
+        let walk_result = run_export_walk_phase(walk_inputs, walk_state);
+        let completeness = if defer_target_bodies {
+            let drained = match runner {
+                Some(runner) => {
+                    let supplied = crate::job_texts::MadeOnce::new(|| runner);
+                    drain.run(cx, crate::job_texts::Procs::ByNeed(&supplied))
+                }
+                None => drain.run(cx, crate::job_texts::Procs::None),
+            };
+            drained.map_err(completeness_error)
+        } else {
+            Ok(completeness::Stats::default())
+        };
+        (completeness, walk_result)
+    };
+    let completeness = completeness.and_then(|checked| {
+        if checked.errors != 0 {
+            return Err(completeness_error(error::ErrorText::show(
+                show_with(|out| _ = out.int(checked.errors).str(" target bodies failed type or borrow checking")),
+                cx.frame(),
+                heap.alloc(),
+            )));
+        }
+        Ok(checked)
+    });
+    match (completeness, walk_result) {
+        (Ok(checked), walk) => Ok((checked, walk?)),
+        (Err(why), walk) => {
+            if let Err(walk_why) = walk {
+                if let Err(write_err) = err.line(cx, show_with(|out| _ = out.put_display(&walk_why))) {
+                    bstd::error::ignored(write_err, Ignore::AfterFailure);
+                }
+                bstd::error::ignored(walk_why, Ignore::AfterFailure);
+            }
+            Err(why)
+        }
+    }
 }
 
 /// Core whole-program reachability closure + `blaze_export::export` + atomic write.
@@ -735,7 +844,7 @@ fn export_program<'f>(
         top_stats: Some(top_stats),
         row_scratch,
     };
-    let walk_ns = {
+    let (completeness, walk_ns) = {
         let walk_inputs = WalkInputs {
             cx,
             clock: &env.clock,
@@ -765,7 +874,13 @@ fn export_program<'f>(
             frame,
             heap,
         };
-        run_export_walk_phase(&walk_inputs, &mut walk_state)?
+        run_walk_and_completeness(
+            &walk_inputs,
+            &mut walk_state,
+            picked.package,
+            standing.defer_target_bodies,
+            standing.err,
+        )?
     };
     let WalkState {
         mut walk,
@@ -1133,6 +1248,8 @@ fn export_program<'f>(
         delta_report: linked.delta_report,
         phase_times,
         shared_front_stats: shared_front.stats(),
+        completeness,
+        eager_target_bodies_skipped: standing.eager_target_bodies_skipped as usize,
         unified_stats: lto_phase.unified_stats,
     })
 }
@@ -1309,6 +1426,17 @@ fn print_summary(
             }
         }
         let sf = summary.shared_front_stats;
+        let checked = &summary.completeness;
+        if checked.target_bodies_total != 0 {
+            err.line_with(cx, |out| out
+                .str("build target completeness: eager_target_bodies_skipped=").int(summary.eager_target_bodies_skipped)
+                .str(" target_bodies_total=").int(checked.target_bodies_total)
+                .str(" lane_b_claimed_and_typed=").int(checked.claimed_and_typed)
+                .str(" lane_b_reused_from_lane_a=").int(checked.reused)
+                .str(" lane_b_timed_out=").int(checked.timed_out)
+                .str(" lane_b_errors=").int(checked.errors)
+            )?;
+        }
         if sf.head_hits
             + sf.head_misses
             + sf.pure_const_hits

@@ -3381,3 +3381,145 @@ fn emit_tls_specials_if_row_present_skips_store_reads_and_x64_tls_is_detected() 
     encode_record(&seal_x86_64_record(desc_x64).expect("seal desc x64"), &mut desc_bytes);
     assert!(code_touches_tls(&read_record(desc_bytes.as_slice()).expect("view"), getter, desc));
 }
+#[test]
+fn export_target_completeness_reuses_typing_and_checks_dead_bodies() {
+    let output = export_completeness_fixture("fn unreachable() -> u32 { 99 }", true);
+    assert!(!output.is_empty(), "export did not publish an executable");
+
+    #[cfg(unix)]
+    {
+        use bstd::procs::{ParentDeath, RunSpec, Streams};
+        let dir = blaze_core::temp::TempDir::for_test("blaze-completeness-");
+        let io = bstd::test::native(dir.path()).expect("native executable test world");
+        let cx = io.cx(bstd::test::BUDGET, bstd::mem::TASK_FRAME).expect("execution cx");
+        let fs = io.need_fs().expect("execution fs");
+        let at = Path::new("app").expect("executable path");
+        fs.root().publish(&cx, &at, Content::bytes(&output), Durable::No).expect("write linked executable");
+        fs.root().set_mode(&cx, &at, bstd::fs::FileMode::EXECUTABLE, Durable::No).expect("mark executable");
+        let program = dir.join("app");
+        let started = io.need_host().expect("execution host").spawner().expect("spawner").start(&cx, &RunSpec {
+            program: program.to_str().expect("executable path UTF-8"),
+            arg0: None,
+            args: &[],
+            env: &[],
+            dir: dir.path().to_str().expect("test directory UTF-8"),
+            streams: Streams::INHERIT,
+            own_group: true,
+            parent_death: ParentDeath::STRONGEST,
+        }).expect("execute linked binary");
+        match started.child.wait(cx.deadline()).expect("wait for linked binary") {
+            bstd::procs::Waited::Ended(exit) => assert_eq!(exit, bstd::procs::Exit::Exited(37)),
+            bstd::procs::Waited::Running(child) => {
+                drop(child);
+                panic!("linked executable exceeded the test deadline");
+            }
+        }
+    }
+
+    for bad_body in [
+        "fn bad_type() { let _: u32 = \"nope\"; }",
+        "struct Owned(u32); fn bad_borrow() { let s = Owned(0); let a = s; let b = s; let _ = (a, b); }",
+        "fn outer() { fn bad_type() { let _: u32 = \"nope\"; } }",
+        "const BAD: u32 = \"nope\";",
+    ] {
+        assert!(export_completeness_fixture(bad_body, false).is_empty());
+    }
+}
+
+fn export_completeness_fixture(extra: &str, succeeds: bool) -> bstd::test::List<u8> {
+    use bstd::fs::{Content, Durable};
+    use bstd::io::{Io, Limits, SimWorld};
+    use bstd::mem::{Bytes, TASK_FRAME};
+    use bstd::path::Path;
+    use bstd::test::BUDGET;
+
+    // Supply the SDK identity through Standing's existing seam: the host SDK resolver
+    // reads real files, while this export's stubs belong to the simulated filesystem.
+    let sdk = blaze_apple_sdk::resolve(
+        Some("/sdk"),
+        || -> Result<&'static str, blaze_apple_sdk::XcrunFailed<'static>> { panic!("fixture supplies SDKROOT") },
+        |_| -> Result<&'static str, blaze_apple_sdk::Unread<'static>> { Ok(r#"{"Version": "15.2"}"#) },
+        |_| -> Result<&'static str, blaze_apple_sdk::Unread<'static>> {
+            Ok("<plist><dict><key>ProductBuildVersion</key><string>24C101</string></dict></plist>")
+        },
+    ).expect("fixture SDK identity");
+    let tbd = b"--- !tapi-tbd\ntbd-version: 4\ntargets: [ arm64-macos, x86_64-macos ]\ninstall-name: '/usr/lib/libSystem.B.dylib'\n...\n";
+    let mut world = SimWorld::new(89, Limits::USUAL);
+    world.env.push(("HOME".into(), "/h".into()));
+    world.env.push(("SDKROOT".into(), "/sdk".into()));
+    let io = Io::simulated(world);
+    let heap = blaze_own::testing::heap();
+    let cx = io.cx(BUDGET, TASK_FRAME).expect("cx");
+    let fs = io.need_fs().expect("fs");
+    const CFG: &[(&str, Option<&str>)] = if cfg!(target_os = "macos") {
+        &[("panic", Some("abort")), ("target_os", Some("macos")), ("unix", None)]
+    } else if cfg!(target_os = "windows") {
+        &[("panic", Some("abort")), ("target_os", Some("windows")), ("windows", None)]
+    } else {
+        &[("panic", Some("abort")), ("target_os", Some("linux")), ("unix", None)]
+    };
+    let (toolchain, shelf) = blaze_world::fixture::shelf(
+        crate::graph::TRIPLE, blaze_world::fixture::STD, CFG, heap.alloc(),
+    );
+    let write = |path: &str, bytes: &[u8]| {
+        fs.root().publish(&cx, &Path::new(path).expect("path"), Content::bytes(bytes), Durable::No).expect("publish fixture");
+    };
+    for name in ["libSystem.tbd", "libSystem.B.tbd", "libc.tbd", "libm.tbd", "libiconv.tbd"] {
+        write(&bstd::test::text!("sdk/usr/lib/", name), tbd);
+    }
+    for (name, bytes) in shelf {
+        write(&bstd::test::text!("h/", crate::toolchain::SHELF, "/", name.as_str()), &bytes);
+    }
+    write("ws/Cargo.toml", b"[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2024\"\n[profile.release]\npanic = \"abort\"\n");
+    write("ws/Cargo.lock", b"version = 4\n\n[[package]]\nname = \"app\"\nversion = \"0.1.0\"\n");
+    let source = bstd::test::text!("#![no_main]\n#[unsafe(no_mangle)] pub extern \"C\" fn main() -> i32 { reached() }\nfn reached() -> i32 { 37 }\n", extra, "\n");
+    write("ws/src/main.rs", source.as_bytes());
+    let mut rng = io.need_rng().expect("rng");
+    let out = io.need_out().expect("out");
+    let err = io.need_err().expect("err");
+    let host = io.need_host().expect("host");
+    let env = io.env();
+    let mut phases = crate::phases::Phases::new(io.need_clock().expect("clock"));
+    let mut flags = crate::Flags::empty();
+    flags.dir = Some("ws");
+    flags.offline = true;
+    let started = phases.now();
+    let result = crate::engine_check::with_test_toolchain(toolchain, || {
+        check_for_start(
+            &cx, None, &fs, env.as_ref(), None, &host, &mut rng, &out, &err,
+            &mut phases, heap, &flags, true, crate::engine_check::StartScope::Export(flags.select), None,
+            |mut standing, phases, _| {
+                assert!(standing.defer_target_bodies);
+                assert!(standing.eager_target_bodies_skipped > 0);
+                assert_eq!(standing.errors, 0);
+                assert_eq!(standing.failures, 0);
+                let picked = standing.picked.expect("export target");
+                standing.place.sdk = Ok(sdk);
+                let summary = export_program(
+                    &cx, standing, &picked, &fs, Some("export-app"), TargetTriple::host().expect("supported host"),
+                    false, None, started, phases, &blaze_screen::Unwatched,
+                )?;
+                assert_eq!(summary.completeness.target_bodies_total, 3);
+                assert_eq!(summary.completeness.errors, 0);
+                assert_eq!(summary.completeness.timed_out, 0);
+                assert_eq!(summary.completeness.claimed_and_typed + summary.completeness.reused, 3);
+                assert!(summary.shared_front_stats.typed_hits > 0);
+                Ok(())
+            },
+        )
+    });
+    let mut bytes = Bytes::new_in(cx.frame(), "linked executable");
+    let read = fs.root().read_all(&cx, &Path::new("export-app").expect("output path"), &mut bytes);
+    if succeeds {
+        result.expect("export succeeded");
+        read.expect("published binary");
+    } else {
+        let why = result.expect_err("bad unreachable body must fail export");
+        let text = bstd::test::text!(bstd::test::Disp(&why));
+        bstd::error::ignored(why, super::error::Ignore::KeptAsWords);
+        assert!(text.contains("target completeness check failed"), "{text}");
+        let read_err = read.expect_err("failed export published a binary");
+        bstd::error::ignored(read_err, super::error::Ignore::KeptAsWords);
+    }
+    bstd::test::collect(bytes.as_slice().iter().copied())
+}

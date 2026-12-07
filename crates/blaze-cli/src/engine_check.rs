@@ -1649,6 +1649,8 @@ pub(crate) struct Standing<'r, 'm> {
     /// those non-target workspace deps as `Place::CheckoutDep` (demand-driven via `SharedTyping`
     /// + CAS-cached `dep_typed_key`).
     pub(crate) lazy_dep_bodies: bool,
+    pub(crate) defer_target_bodies: bool,
+    pub(crate) eager_target_bodies_skipped: u32,
 }
 
 /// Borrowed lazy macOS SDK handle handed to start-time proc-macro runners (`RunProcs`) so
@@ -1793,6 +1795,8 @@ pub(crate) enum CheckScope<'f> {
     Test { packages: &'f [&'f str], bin: Option<&'f str>, bin_roots: &'f [&'f str] },
     /// Only the selected binary target and its transitive dependency closure (`blaze run` / `blaze export`).
     Bin { package: &'f str, root: &'f str },
+    /// Standalone export checks heads and checks bodies in the export command.
+    Export { package: &'f str, root: &'f str },
 }
 
 impl CheckScope<'_> {
@@ -1811,7 +1815,7 @@ impl CheckScope<'_> {
 /// eager across all checked crates.
 #[inline]
 pub(crate) fn is_lazy_dep_bodies(scope: CheckScope<'_>, skip_lints: bool) -> bool {
-    skip_lints && matches!(scope, CheckScope::Bin { .. })
+    skip_lints && matches!(scope, CheckScope::Bin { .. } | CheckScope::Export { .. })
 }
 
 /// How a start command (`blaze run`, `blaze test`, `blaze export`) asks [`check_for_start`] to
@@ -1819,6 +1823,7 @@ pub(crate) fn is_lazy_dep_bodies(scope: CheckScope<'_>, skip_lints: bool) -> boo
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum StartScope<'a> {
     Bin(crate::run_package::Select<'a>),
+    Export(crate::run_package::Select<'a>),
     Test(crate::run_package::Select<'a>),
 }
 
@@ -1839,7 +1844,7 @@ impl ScopedUnits {
         let mut stack: blaze_own::Vec<usize, blaze_own::Alloc<'static>> = blaze_own::Vec::new_in(alloc);
         match scope {
             CheckScope::Whole => return None,
-            CheckScope::Bin { package, root } => {
+            CheckScope::Bin { package, root } | CheckScope::Export { package, root } => {
                 for at in 0..n {
                     if list.member(at)
                         && list.package(at) == package
@@ -1927,8 +1932,10 @@ impl ScopedUnits {
         alloc: blaze_own::Alloc<'static>,
     ) -> Option<ScopedUnits> {
         use blaze_world::crate_list::CrateGraph as _;
-        let CheckScope::Bin { package, .. } = scope else {
-            return None;
+        let package = match scope {
+            CheckScope::Bin { package, .. } => package,
+            CheckScope::Export { .. } => return Some(Self { allowed: blaze_own::Vec::new_in(alloc) }),
+            _ => return None,
         };
         let scoped = scoped?;
         let n = list.len();
@@ -3559,6 +3566,8 @@ pub(crate) fn open_pinned_standing<R>(
         target: place.target,
         is_remote: false,
         lazy_dep_bodies: matches!(scope, CheckScope::Bin { .. }),
+        defer_target_bodies: false,
+        eager_target_bodies_skipped: 0,
     };
     let started = start(standing, phases, rng);
     if let Some(fault) = impl_shelf.fault() {
@@ -4633,7 +4642,7 @@ fn check_and_open<R>(
         // (eliminating the second `open_for_command` on every `blaze run`/`test`/`ci`/`export`).
         let mut reused_store: Option<crate::store::Opened> = None;
         let (require_graph, check_scope, picked, mut selected_packages, defer_all_packages) = match mode {
-            OpenMode::Start { quiet_when_clean, scope: StartScope::Bin(sel) } => {
+            OpenMode::Start { quiet_when_clean, scope: StartScope::Bin(sel) | StartScope::Export(sel) } => {
                 shown.quiet_when_clean = quiet_when_clean;
                 let raw_select = crate::run_package::Select { member, ..sel };
                 let (select, _) = expand_select(cx, root, raw_select, frame, heap.alloc())?;
@@ -4649,7 +4658,12 @@ fn check_and_open<R>(
                     None => crate::run_package::pick(cx, root, select, frame)?,
                 };
                 phases.mark_cx(cx, "package selected", frame);
-                (true, CheckScope::Bin { package: picked.package, root: picked.root }, Some(picked), None, false)
+                let scope = if matches!(mode, OpenMode::Start { scope: StartScope::Export(_), .. }) {
+                    CheckScope::Export { package: picked.package, root: picked.root }
+                } else {
+                    CheckScope::Bin { package: picked.package, root: picked.root }
+                };
+                (true, scope, Some(picked), None, false)
             }
             OpenMode::Start { quiet_when_clean, scope: StartScope::Test(sel) } => {
                 shown.quiet_when_clean = quiet_when_clean;
@@ -4873,7 +4887,7 @@ fn check_and_open<R>(
             },
         },
                     member,
-                    scope: check_scope,
+                    scope: if checked.used_whole_root && matches!(check_scope, CheckScope::Export { .. }) { CheckScope::Whole } else { check_scope },
                     picked,
                     test_packages: selected_packages,
                     sdk_resolver: &sdk_resolver,
@@ -4885,6 +4899,8 @@ fn check_and_open<R>(
                     target: place.target,
                     is_remote,
                     lazy_dep_bodies: is_lazy_dep_bodies(check_scope, skip_lints) && !checked.used_whole_root,
+                    defer_target_bodies: matches!(check_scope, CheckScope::Export { .. }) && !checked.used_whole_root,
+                    eager_target_bodies_skipped: checked.eager_target_bodies_skipped,
                 })
             }
             _ => None,
@@ -5161,6 +5177,7 @@ pub(crate) struct Checked {
     /// Number of non-target transitive workspace dependency `Stage::Bodies` tasks skipped by
     /// demand-driven dependency body checking (`is_lazy_dep_bodies`, Rule 23 causal counter).
     pub(crate) eager_dep_bodies_skipped: u32,
+    pub(crate) eager_target_bodies_skipped: u32,
     /// The `Lint` tasks entered this request and their findings (engine_lints.rs `seen`).
     pub(crate) lints: crate::engine_lints::LintsSeen,
     /// The bodies in files no member crate's module tree reaches (engine_bodies.rs
@@ -5746,6 +5763,7 @@ struct CheckedSetup<'f, 'h> {
     scoped: Option<ScopedUnits>,
     eager_bodies: Option<ScopedUnits>,
     eager_dep_bodies_skipped: u32,
+    eager_target_bodies_skipped: u32,
     lint_texts: SVec<'h, InHandLintText>,
     resplit_sidecars: SVec<'h, ResplitSidecarEntry<'h>>,
 }
@@ -6807,7 +6825,8 @@ fn checking<'f, 's: 'f>(
             let eager_bodies = lazy_dep_bodies
                 .then(|| plan_list.and_then(|list| ScopedUnits::of_target_package(check_scope, list, scoped.as_ref(), heap.alloc())))
                 .flatten();
-            let eager_dep_bodies_skipped = prune_lazy_dep_body_tasks(&mut planned, plan_list, reach, eager_bodies.as_ref(), frame);
+            let (eager_dep_bodies_skipped, eager_target_bodies_skipped) =
+                prune_start_bodies(&mut planned, check_scope, plan_list, reach, scoped.as_ref(), eager_bodies.as_ref(), frame, heap);
             if unsafe_policy.forbids_non_blessed() {
                 for one in planned.iter_mut() {
                     if one.name.kind == Kind::BodyCheck {
@@ -6873,6 +6892,7 @@ fn checking<'f, 's: 'f>(
                     scoped,
                     eager_bodies,
                     eager_dep_bodies_skipped,
+                    eager_target_bodies_skipped,
                     lint_texts,
                     resplit_sidecars,
                 },
@@ -7285,7 +7305,8 @@ fn checking<'f, 's: 'f>(
             let eager_bodies = lazy_dep_bodies
                 .then(|| plan_list.and_then(|list| ScopedUnits::of_target_package(check_scope, list, scoped.as_ref(), heap.alloc())))
                 .flatten();
-            let eager_dep_bodies_skipped = prune_lazy_dep_body_tasks(&mut planned, plan_list, reach, eager_bodies.as_ref(), frame);
+            let (eager_dep_bodies_skipped, eager_target_bodies_skipped) =
+                prune_start_bodies(&mut planned, check_scope, plan_list, reach, scoped.as_ref(), eager_bodies.as_ref(), frame, heap);
             if unsafe_policy.forbids_non_blessed() {
                 for one in planned.iter_mut() {
                     if one.name.kind == Kind::BodyCheck {
@@ -7319,6 +7340,7 @@ fn checking<'f, 's: 'f>(
                     scoped,
                     eager_bodies,
                     eager_dep_bodies_skipped,
+                    eager_target_bodies_skipped,
                     lint_texts,
                     resplit_sidecars,
                 },
@@ -7345,6 +7367,7 @@ fn checking<'f, 's: 'f>(
     let scoped = setup.scoped.as_ref();
     let eager_bodies = setup.eager_bodies.as_ref();
     let eager_dep_bodies_skipped = setup.eager_dep_bodies_skipped;
+    let eager_target_bodies_skipped = setup.eager_target_bodies_skipped;
     let resplit_sidecars = &setup.resplit_sidecars;
     let mut lints = made_boxed(heap, || crate::engine_lints::LintsStage::new(linting.rules, tools.0[blaze_drive::Kind::Lint.index()].0));
     if skip_lints {
@@ -8329,6 +8352,7 @@ fn checking<'f, 's: 'f>(
             store_mapped_all: _store_mapped_all,
             signatures_entered,
             eager_dep_bodies_skipped,
+            eager_target_bodies_skipped,
             lints: lints.seen(&outlined),
             ownerless: (bodies.ownerless, bodies.ownerless_paths(&outlined)),
             files: *file_counts,
@@ -9002,6 +9026,7 @@ fn certificate_checked(
         store_mapped_all: false,
         signatures_entered: 0,
         eager_dep_bodies_skipped: 0,
+        eager_target_bodies_skipped: 0,
         lints: crate::engine_lints::LintsSeen::default(),
         ownerless: (0, std::vec::Vec::new_in(std::alloc::Global)),
         files: Files::default(),
@@ -9127,6 +9152,28 @@ struct ServeFound<'d, 'r> {
 /// immediately, while non-target workspace dependency crates retain their `Outlines`, `Scripts`,
 /// `Names`, and `Heads` (`ImplBucket` + `Signature`) tasks and defer body checking to demand-driven
 /// `SharedTyping` during `walk`.
+fn prune_start_bodies(
+    planned: &mut SVec<'_, Planned>,
+    scope: CheckScope<'_>,
+    list: Option<&blaze_world::crate_list::CrateList<'_>>,
+    reach: Option<&crate::engine_body_plan::Reach>,
+    scoped: Option<&ScopedUnits>,
+    eager_bodies: Option<&ScopedUnits>,
+    frame: &Frame,
+    heap: &'static blaze_own::Heap,
+) -> (u32, u32) {
+    if let CheckScope::Export { package, root } = scope {
+        let target = list.and_then(|list| ScopedUnits::of_target_package(
+            CheckScope::Bin { package, root }, list, scoped, heap.alloc(),
+        ));
+        let deps = prune_lazy_dep_body_tasks(planned, list, reach, target.as_ref(), frame);
+        let targets = prune_lazy_dep_body_tasks(planned, list, reach, eager_bodies, frame);
+        (deps, targets)
+    } else {
+        (prune_lazy_dep_body_tasks(planned, list, reach, eager_bodies, frame), 0)
+    }
+}
+
 fn prune_lazy_dep_body_tasks(
     planned: &mut SVec<'_, Planned>,
     list: Option<&blaze_world::crate_list::CrateList<'_>>,
@@ -9135,6 +9182,11 @@ fn prune_lazy_dep_body_tasks(
     frame: &Frame,
 ) -> u32 {
     use blaze_world::crate_list::CrateGraph as _;
+    if eager_bodies.is_some_and(|eager| eager.allowed.is_empty()) {
+        let before = planned.len();
+        planned.retain(|one| one.name.kind != Kind::BodyCheck);
+        return u32::try_from(before - planned.len()).unwrap_or(u32::MAX);
+    }
     let (Some(list), Some(reach), Some(eager_bodies)) = (list, reach, eager_bodies) else {
         return 0;
     };
@@ -17009,8 +17061,7 @@ mod r4_tests {
         assert!(layout_opens_since(&io, cold_mark) >= 1, "cold check must open units::lay");
 
         // Advance simulated clock so file stamps settle, then edit 1 body in `app/src/lib.rs`.
-        let cx = io.cx(BUDGET, TASK_FRAME).expect("cx");
-        let _ = io.need_clock().expect("clock").sleep(&cx, core::time::Duration::from_secs(2));
+        io.with_sim(|sim| sim.advance(core::time::Duration::from_secs(2))).expect("advance simulated clock");
         write_file(&io, "app/src/lib.rs", "pub fn answer() -> u32 { ext::base() + 2 }\n");
         let edit_mark = trace_mark(&io);
         let (err1, edit) = run_check(&io, toolchain, CheckScope::Whole);
@@ -17022,7 +17073,7 @@ mod r4_tests {
         assert!(prof1.contains("layout (standing read-back)"), "expected standing read-back in profile:\n{prof1}");
 
         // Scoped `-p app` edit also hits standing read-back without falling back to `units::lay`.
-        let _ = io.need_clock().expect("clock").sleep(&cx, core::time::Duration::from_secs(2));
+        io.with_sim(|sim| sim.advance(core::time::Duration::from_secs(2))).expect("advance simulated clock");
         write_file(&io, "app/src/lib.rs", "pub fn answer() -> u32 { ext::base() + 3 }\n");
         let scoped_mark = trace_mark(&io);
         let (err_scoped, scoped_edit) = run_check(
@@ -17039,7 +17090,7 @@ mod r4_tests {
 
         // Rule 21 invalidation control: editing `vendor/ext/Cargo.toml` must invalidate `stood`
         // and force full `units::lay`.
-        let _ = io.need_clock().expect("clock").sleep(&cx, core::time::Duration::from_secs(2));
+        io.with_sim(|sim| sim.advance(core::time::Duration::from_secs(2))).expect("advance simulated clock");
         write_file(
             &io,
             "vendor/ext/Cargo.toml",
@@ -17072,7 +17123,6 @@ mod r4_tests {
     fn demand_driven_dep_bodies_skips_dep_stage_bodies_catches_target_errors_and_preserves_blaze_check() {
         let io = Io::simulated(SimWorld::new(77, Limits::USUAL));
         let toolchain = install_test_shelf(&io);
-        let cx = io.cx(BUDGET, TASK_FRAME).expect("cx");
 
         let dep_clean = "\
 pub fn used() -> u32 { 42 }
@@ -17154,7 +17204,7 @@ fn main() { let _ = dep_lib::used(); }
         );
 
         // 4. Target-package Rule 4 parity (type error in unused `app` fn caught eagerly).
-        let _ = io.need_clock().expect("clock").sleep(&cx, core::time::Duration::from_secs(2));
+        io.with_sim(|sim| sim.advance(core::time::Duration::from_secs(2))).expect("advance simulated clock");
         write_file(
             &io,
             "app/src/main.rs",
@@ -17168,7 +17218,7 @@ fn main() { let _ = dep_lib::used(); }
         );
 
         // 5. Target-package Rule 4 parity (borrow error in unused `app` fn caught eagerly).
-        let _ = io.need_clock().expect("clock").sleep(&cx, core::time::Duration::from_secs(2));
+        io.with_sim(|sim| sim.advance(core::time::Duration::from_secs(2))).expect("advance simulated clock");
         write_file(
             &io,
             "app/src/main.rs",
@@ -17184,7 +17234,7 @@ fn main() { let _ = dep_lib::used(); }
         // 6. Causal control: restore clean `app`, plant a type error inside UNUSED `dep_lib::dead_0`.
         //    `check_for_start` (`Bin` + `skip_lints`) skips `dep_lib` bodies (`eager_dep_bodies_skipped == 11`,
         //    0 errors in `check_for_start`), while `blaze check` (`Whole`) still catches `dead_0`'s error!
-        let _ = io.need_clock().expect("clock").sleep(&cx, core::time::Duration::from_secs(2));
+        io.with_sim(|sim| sim.advance(core::time::Duration::from_secs(2))).expect("advance simulated clock");
         write_file(&io, "app/src/main.rs", app_clean);
         write_file(
             &io,
@@ -17225,7 +17275,6 @@ fn main() { let _ = dep_lib::used(); }
     fn scoped_test_on_shared_store_never_emits_false_positive_unused_dependency() {
         let io = Io::simulated(SimWorld::new(88, Limits::USUAL));
         let toolchain = install_test_shelf(&io);
-        let cx = io.cx(BUDGET, TASK_FRAME).expect("cx");
 
         let seed_ws = |dir: &str| {
             write_file_in(&io, dir, "Cargo.toml", "[workspace]\nmembers = [\"util\", \"dep\"]\nresolver = \"2\"\n");
@@ -17272,7 +17321,7 @@ fn main() { let _ = dep_lib::used(); }
 
         // 2. Same-checkout scoped test after editing `dep/tests/it.rs` (forces Phases with
         //    `preserve_standing_sibling_names` over `wt_a`'s standing `own_whole` answer!).
-        let _ = io.need_clock().expect("clock").sleep(&cx, core::time::Duration::from_secs(2));
+        io.with_sim(|sim| sim.advance(core::time::Duration::from_secs(2))).expect("advance simulated clock");
         write_file_in(
             &io,
             "wt_a",
@@ -17303,7 +17352,7 @@ fn main() { let _ = dep_lib::used(); }
 
         // 4. Causal control: removing `util::magic()` from `dep/src/lib.rs` makes `util` genuinely
         //    unused, which `CheckScope::Whole` MUST still catch and deny!
-        let _ = io.need_clock().expect("clock").sleep(&cx, core::time::Duration::from_secs(2));
+        io.with_sim(|sim| sim.advance(core::time::Duration::from_secs(2))).expect("advance simulated clock");
         write_file_in(
             &io,
             "wt_a",
@@ -17332,7 +17381,6 @@ fn main() { let _ = dep_lib::used(); }
     fn cross_worktree_shared_store_achieves_100pct_reuse_across_whole_test_and_bin_scopes() {
         let io = Io::simulated(SimWorld::new(99, Limits::USUAL));
         let toolchain = install_test_shelf(&io);
-        let cx = io.cx(BUDGET, TASK_FRAME).expect("cx");
 
         let seed_ws = |dir: &str| {
             write_file_in(&io, dir, "Cargo.toml", "[workspace]\nmembers = [\"dep\", \"app\"]\nresolver = \"2\"\n");
@@ -17385,7 +17433,7 @@ fn main() { let _ = dep_lib::used(); }
         assert_eq!(b_whole.entered, 0);
 
         // 5. 1-file body edit in `wt_b`: only that file's tasks enter (>90% cache reuse).
-        let _ = io.need_clock().expect("clock").sleep(&cx, core::time::Duration::from_secs(2));
+        io.with_sim(|sim| sim.advance(core::time::Duration::from_secs(2))).expect("advance simulated clock");
         write_file_in(&io, "wt_b", "app/src/main.rs", "fn main() { let _ = dep::value() + 1; }\n");
         let (errs_b_edit, b_edit) = run_check_in(&io, "wt_b", toolchain, CheckScope::Whole, false, None);
         assert_eq!((errs_b_edit, b_edit.failures), (0, 0));
@@ -17711,49 +17759,43 @@ mod pipelined_dag_tests {
             bodies_wave.insert(b);
             bodies_unsettled.insert(b);
         }
-        // Warm up JIT-on-first-call slots (including `BTreeSet::iter`, `lookup_sorted_cursor`,
-        // `prepare_heads_core`, and `prepare_bodies_core`) before timing so the assertion measures
-        // algorithmic `O(V + E + S)` runtime rather than one-time baseline JIT compilation.
-        {
-            let mut h_warm = dag.prepare_heads_core(&|n| heads_unsettled.contains(&n), true, &frame);
-            for &task_name in heads_wave.iter().take(4) {
-                let _ = dag.head_ready_from(task_name, &mut h_warm);
-            }
-            let _ = dag.head_ready_from(sigs[0].0, &mut h_warm);
-            let mut b_warm = dag.prepare_bodies_core(&|n| bodies_unsettled.contains(&n), true, &frame);
-            for &body in bodies_wave.iter().take(4) {
-                let _ = dag.body_ready_from(body, &mut b_warm);
-            }
-        }
-        frame.reset();
-
-        // Timed full `Heads` pass (300 ImplBuckets + 6,000 Signatures) + `Bodies` pass (6,000 BodyChecks).
-        let began_heads = std::time::Instant::now();
-        let mut heads_snap = dag.prepare_heads_core(&|n| heads_unsettled.contains(&n), true, &frame);
-        let mut ready_impls = 0usize;
-        let mut ready_sigs = 0usize;
-        for &task_name in heads_wave.iter() {
-            if dag.head_ready_from(task_name, &mut heads_snap) {
-                match task_name.kind {
-                    Kind::ImplBucket => ready_impls += 1,
-                    Kind::Signature => ready_sigs += 1,
-                    _ => {}
+        // Reuse the complete pass, including the same callback closure types and timing calls,
+        // so lazy JIT compilation of a new callback or an unvisited lookup path stays outside
+        // the measured pass. Sampling a few lookups with separate closures does not warm it.
+        let run_pass = |frame: &Frame| {
+            // 300 ImplBuckets + 6,000 Signatures, then 6,000 BodyChecks.
+            let began_heads = std::time::Instant::now();
+            let mut heads_snap = dag.prepare_heads_core(&|n| heads_unsettled.contains(&n), true, frame);
+            let mut ready_impls = 0usize;
+            let mut ready_sigs = 0usize;
+            for &task_name in heads_wave.iter() {
+                if dag.head_ready_from(task_name, &mut heads_snap) {
+                    match task_name.kind {
+                        Kind::ImplBucket => ready_impls += 1,
+                        Kind::Signature => ready_sigs += 1,
+                        _ => {}
+                    }
                 }
             }
-        }
-        let heads_elapsed = began_heads.elapsed();
+            let heads_elapsed = began_heads.elapsed();
 
-        let began_bodies = std::time::Instant::now();
-        let mut bodies_snap = dag.prepare_bodies_core(&|n| bodies_unsettled.contains(&n), true, &frame);
-        let mut ready_bodies = 0usize;
-        for &body in bodies_wave.iter() {
-            if dag.body_ready_from(body, &mut bodies_snap) {
-                ready_bodies += 1;
+            let began_bodies = std::time::Instant::now();
+            let mut bodies_snap = dag.prepare_bodies_core(&|n| bodies_unsettled.contains(&n), true, frame);
+            let mut ready_bodies = 0usize;
+            for &body in bodies_wave.iter() {
+                if dag.body_ready_from(body, &mut bodies_snap) {
+                    ready_bodies += 1;
+                }
             }
-        }
-        let bodies_elapsed = began_bodies.elapsed();
+            let bodies_elapsed = began_bodies.elapsed();
+            ((ready_impls, ready_sigs, ready_bodies), heads_elapsed, bodies_elapsed)
+        };
+        let (warm_counts, _, _) = run_pass(&frame);
+        frame.reset();
+        let ((ready_impls, ready_sigs, ready_bodies), heads_elapsed, bodies_elapsed) = run_pass(&frame);
         let elapsed = heads_elapsed + bodies_elapsed;
 
+        assert_eq!(warm_counts, (ready_impls, ready_sigs, ready_bodies), "warm and measured passes must admit the same tasks");
         assert_eq!(ready_impls, CRATES - 1, "all 299 settled crates' ImplBuckets must be ready");
         assert_eq!(
             ready_sigs,

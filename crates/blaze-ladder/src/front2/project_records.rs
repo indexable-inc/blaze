@@ -133,7 +133,12 @@ pub fn list_bodies<'n, 'a, S: BodySource<'n>>(names: S, alloc: Alloc<'a>) -> AVe
 
 /// [`list_bodies`] holding what `listing` names.
 pub fn list_with<'n, 'a, S: BodySource<'n>>(names: S, listing: Listing, alloc: Alloc<'a>) -> AVec<'a, Listed<'n>> {
-    list_in(names, listing, None, alloc)
+    list_crate_with(names, 0, listing, alloc)
+}
+
+/// Lists a crate's bodies in a shared names world.
+pub fn list_crate_with<'n, 'a, S: BodySource<'n>>(names: S, krate: usize, listing: Listing, alloc: Alloc<'a>) -> AVec<'a, Listed<'n>> {
+    list_in(names, krate, listing, None, alloc)
 }
 
 /// [`list_with`] of the items written in the files `files` alone (indexes of the program's own
@@ -147,11 +152,11 @@ pub fn list_with<'n, 'a, S: BodySource<'n>>(names: S, listing: Listing, alloc: A
 /// file, and is not listed here (blaze-cli engine_member_rows.rs keeps what a check asks of
 /// those bodies, by the crate's records).
 pub fn list_files_with<'n, 'a, S: BodySource<'n>>(names: S, listing: Listing, files: &[u32], alloc: Alloc<'a>) -> AVec<'a, Listed<'n>> {
-    list_in(names, listing, Some(files), alloc)
+    list_in(names, 0, listing, Some(files), alloc)
 }
 
 /// The one listing of [`list_with`] and [`list_files_with`]: `files` `None` lists every item.
-fn list_in<'n, 'a, S: BodySource<'n>>(names: S, listing: Listing, files: Option<&[u32]>, alloc: Alloc<'a>) -> AVec<'a, Listed<'n>> {
+fn list_in<'n, 'a, S: BodySource<'n>>(names: S, krate: usize, listing: Listing, files: Option<&[u32]>, alloc: Alloc<'a>) -> AVec<'a, Listed<'n>> {
     let initializers = listing == Listing::FnsAndInitializers;
     // Whether the item `key` is listed by `files`: asked only of an item with text (a fn,
     // initializer or container), whose row has a place, so no row without one is asked.
@@ -160,14 +165,14 @@ fn list_in<'n, 'a, S: BodySource<'n>>(names: S, listing: Listing, files: Option<
         Some(files) => matches!(names.written_in(key), Some(At::File(file)) if files.contains(&file)),
     };
     let mut items = Covariant::new(Vec::new(), alloc);
-    names.each_item(0, &mut |key, _module| with alloc = alloc { items.push(key) });
+    names.each_item(krate, &mut |key, _module| with alloc = alloc { items.push(key) });
     // Each file's text, asked once: a body's start is its text's offset in it.
     let mut files = Covariant::new(Vec::new(), alloc);
     let mut start_in = |file: u32, text: &str| -> Option<u32> {
         let base = match files.iter().find(|(f, _)| *f == file) {
             Some((_, base)) => *base,
             None => {
-                let base = names.own_file(file);
+                let base = if krate == 0 { names.own_file(file) } else { names.file_text(krate, file) };
                 with alloc = alloc { files.push((file, base)); }
                 base
             }

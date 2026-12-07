@@ -592,6 +592,15 @@ impl<'n, S: BodySource<'n>> ProjectWorld<'n, S> {
         self.store.locals.head(key).map(|head| head.enclosing)
     }
 
+    /// The body's checker key, including a member's filed key rather than its container's.
+    /// A member returns `None` until its container has filed that member; this does no work.
+    pub fn body_key(&self, body: BodyRef<'n>) -> Option<blaze_typeck::ItemKey> {
+        match body {
+            BodyRef::Free(lib) => Some(checker_of(lib)),
+            BodyRef::Member { container, kind, name, .. } => self.front.keys.filed_member(checker_of(container), kind, name),
+        }
+    }
+
     /// The body index made with `chain` as the chain function, not kept: the seam
     /// [`ProjectWorld::chains`] fills with `blaze_file_items::item_chain`, and a test with a
     /// planted bug.
@@ -878,6 +887,89 @@ impl<'n, S: BodySource<'n>> ProjectWorld<'n, S> {
         }
         verdict.diagnostics.sort_by_key(|d| (d.start, d.end, d.code));
         verdict
+    }
+
+    /// Rebuilds the lowering and the store facts a clean checked record's consumers need,
+    /// without running the root body's type check. The caller has verified the record's
+    /// identity and type-read certificate against this world's inputs.
+    pub(super) fn check_from_checked_then<'a, F>(&mut self, body: BodyRef<'n>, checked: &blaze_typeck::Checked<'_>, alloc: Alloc<'a>, then: F) -> Option<BodyVerdict<'a>>
+    where
+        F: FnOnce(&mut Records<'_, 'n, S>, &Body<'n>, &blaze_typeck::Checked<'_>),
+    {
+        self.store.goal_hits.clear();
+        // Use the canonical encoder's cleanliness gate, including `why`, stalled goals and
+        // undecided safety checks. A saved type record alone is no proof of safety effects.
+        let typed = blaze_typeck::checked_record::encode(checked, alloc).ok()?;
+        let prepared = self.prepared;
+        let mut r = Records {
+            names: self.front.names,
+            keys: &mut self.front.keys,
+            index: &self.front.index,
+            store: &mut self.store,
+            buckets: &mut self.buckets,
+            order: BuildOrder::AsAsked,
+            consts: Some((&mut self.consts, prepared)),
+        };
+        let lowering = Cost::enter(r.store.cost, Part::Lower);
+        // Lower through the ordinary path: it files owner/container head regions, local
+        // items and record defaults even when the root type check is reused.
+        let lowered = lower_boxed(&mut r, prepared, body, alloc).ok()?;
+        drop(lowering);
+        // These forms are rewritten by type checking. Their saved expression/type indices
+        // do not describe the original lowering, even if its table lengths happen to match.
+        if !lowered.typeck.inline_fors.is_empty()
+            || !lowered.typeck.const_gaps.is_empty()
+            || !lowered.type_misses.is_empty()
+            || r.store.type_misses.contains_key(&lowered.owner)
+            || checked.expr_ty.len() != lowered.typeck.exprs.len()
+            || checked.pat_ty.len() != lowered.typeck.pats.len()
+            || checked.local_ty.len() != lowered.typeck.pats.len()
+        {
+            return None;
+        }
+        let view = lowered.lowered.view();
+        let _spell = Spelling::of(&view).ok()?;
+        // Canonical records omit `inferred_output`. A fresh store with a return-type hole
+        // must check the body to fill it; a live Checked can still supply the missing fact.
+        if let Some(output) = checked.inferred_output {
+            r.store.file_inferred_output(lowered.owner, checked.types.view(), output)?;
+        } else if r.store.has_unresolved_inferred_output(lowered.owner) {
+            return None;
+        }
+        // Type checking normally materializes callee heads. The effect driver's early
+        // exit inspects their parameter bounds, so an absent head must never look unmarked.
+        for &callee in checked.callees.column::<1>() {
+            if !r.store.fns.contains_key(&callee) && !r.store.ctors.contains_key(&callee) {
+                ensure_effect_item(&mut r, callee);
+                if !r.store.fns.contains_key(&callee) && !r.store.ctors.contains_key(&callee) {
+                    return None;
+                }
+            }
+        }
+        // Match check_body_filed_as's post-check filing, so subsequent bodies see this
+        // owner's opaque definitions, coroutine interiors and foreign closure signatures.
+        super::opaque_auto::file(&mut r, &lowered, checked).ok()?;
+        let store = &mut *r.store;
+        store.closures.file(&lowered.typeck.view(blaze_typeck::PTys::EMPTY), checked, &mut store.tys);
+        let mut verdict = BodyVerdict {
+            diagnostics: AVec::new_in(alloc),
+            findings: AVec::new_in(alloc),
+            undecided: AVec::new_in(alloc),
+            gaps: AVec::new_in(alloc),
+            refused: None,
+            reads: None,
+            // The canonical record omits the type check's reads. The borrow reads will be
+            // filed here, but cannot certify the body alone: the caller keeps its type facts.
+            facts: Ok(BodyReads::not_checked(alloc)),
+            typed: Some(Ok(typed)),
+        };
+        for finding in checked.findings.iter() {
+            verdict.findings.push(lint_finding(&r, finding, alloc));
+        }
+        run_effect_check(&mut r, prepared, &lowered, checked, &mut verdict.diagnostics, alloc);
+        then(&mut r, &lowered, checked);
+        verdict.diagnostics.sort_by_key(|d| (d.start, d.end, d.code));
+        Some(verdict)
     }
 }
 
