@@ -578,7 +578,8 @@ and a throttled phone, cold and warm), holds budgets, the causes and the swap's 
     tree's shelter, with the same shiver and wipe now and then.
   - The page's Copy button dispatches `hero-copy` on the figure (`mount.ts`): `SimInput.copied` starts the fire story
     as a press on the terminal does; with a story running or the fire burning the fire flickers up (`Sim.stoked`)
-    and the robot looks toward the reader and nods (`ack`).
+    and the robot looks toward the reader and nods (`ack`), where it was when called, unless no stand would be
+    chosen there (`Walker.open`: crossing the fire's image), which it leaves first (`clearMirror`).
   - Scenes (`SceneName`: `pet`, `comfort`, `greet`, `sleep`, `tailFire`): small acted moments the two play
     together, chosen by `Sim.direct` from mood, time of day and weather, never the same twice running, between their
     routines and never across the story (`SCENE_ROOM`: one starts only with room for it, and for the robot's walk back
@@ -833,7 +834,9 @@ may pass over a low thing, not through a tall one). What keeps the parts out, in
   place astride a slab's edge would come down is home, and so is one standing level no nearer the edge than that (the
   landing place swaps sides with the side it is stepped from: judged by it alone, the fox stepped over a slab's edge
   and back twice a second); the body sinks to its planted paws
-  (`rig.ts` `foxBones`).
+  (`rig.ts` `foxBones`). A paw held out to the robot (the thorn's) is let down out of the robot's arms and barrel
+  once the robot no longer has it in hand (it walking off swept an elbow through it), and a tail in a leap down off
+  something keeps out of what it lands beside as well as what it leaves (`Fox.fitTail`: the drum it jumped off).
 - A body going one way at speed pulls up before it goes another (`Mover.step`), and steps backward or sideways at no
   more than a careful pace: nobody runs backward.
 - The robot carries a hanging arm forward where it would be pinched between its barrel and a crate or a fox pressed
