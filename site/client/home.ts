@@ -8,7 +8,6 @@
  * - The scoreboard: its six projects as a picker, and "Run it", a replay of one rebuild at the measured times
  * - The opening video plays while visible when motion is allowed
  */
-import type { AmbientPiano, MountOptions } from './lib/ambient-piano';
 import type { FilmOpts, FilmPreview, FilmScript } from './lib/film-player';
 import { startTracking, track } from './lib/track';
 
@@ -261,7 +260,7 @@ for (const el of document.querySelectorAll<HTMLElement>('[data-tip]')) {
 	el.addEventListener('focus', () => showTip(el));
 	el.addEventListener('mouseleave', hideTip);
 	el.addEventListener('blur', hideTip);
-	if (el.tagName === 'BUTTON' && !el.classList.contains('piano-toggle')) {
+	if (el.tagName === 'BUTTON') {
 		el.addEventListener('click', (e) => {
 			e.stopPropagation();
 			if (activeTip === el && pop && !pop.hidden) hideTip();
@@ -282,65 +281,6 @@ window.addEventListener(
 	},
 	{ passive: true },
 );
-
-// Ambient felt-piano background music. Load piano.js on the first button press.
-const pianoButtons = [...document.querySelectorAll<HTMLButtonElement>('button.piano-toggle')];
-const pianoTipTpl = document.querySelector<HTMLTemplateElement>('template[data-tip-key="piano"]');
-const pianoAttr = document.querySelector<HTMLElement>('[data-piano]')?.dataset.piano;
-const pianoUrl = pianoAttr ? new URL(pianoAttr, location.href).href : null;
-let pianoInst: AmbientPiano | null = null;
-let pianoPaused = false;
-let pianoPromise: Promise<AmbientPiano | null> | null = null;
-let pianoClicked = false;
-const loadPiano = (): Promise<AmbientPiano | null> => {
-	if (!pianoUrl) return Promise.resolve(null);
-	return (pianoPromise ??= (import(pianoUrl) as Promise<{ mountAmbientPiano(opts: MountOptions): AmbientPiano }>)
-		.then(({ mountAmbientPiano }) => {
-			const inst = mountAmbientPiano({
-				buttons: pianoButtons,
-				autoStart: false,
-				onState: (state) => {
-					const label =
-						state === 'playing'
-							? 'Ambient felt piano · Click to mute'
-							: state === 'muted'
-								? 'Ambient felt piano (muted) · Click to play'
-								: 'Ambient felt piano · Click to play';
-					for (const b of pianoButtons) b.setAttribute('aria-label', label);
-					if (pianoTipTpl) {
-						const div = pianoTipTpl.content.firstElementChild;
-						if (div) div.textContent = label;
-					}
-					if (activeTip && pianoButtons.includes(activeTip as HTMLButtonElement) && pop && !pop.hidden) {
-						showTip(activeTip);
-					}
-				},
-			});
-			pianoInst = inst;
-			if (pianoPaused) inst.setExternalPause(true);
-			return inst;
-		})
-		.catch((e: unknown) => {
-			pianoPromise = null;
-			pianoClicked = false;
-			console.warn('blaze: ambient piano failed to load:', e);
-			return null;
-		}));
-};
-for (const b of pianoButtons) {
-	b.addEventListener('click', () => {
-		if (!pianoInst && !pianoClicked) {
-			pianoClicked = true;
-			void loadPiano().then((p) => p?.toggle());
-		}
-	});
-}
-const piano = {
-	setExternalPause(paused: boolean) {
-		pianoPaused = paused;
-		pianoInst?.setExternalPause(paused);
-	},
-};
 
 // The page's small motions. Without this class nothing waits to be seen: every rule and bar is simply there.
 if (!calm.matches && 'IntersectionObserver' in window) {
@@ -783,7 +723,6 @@ function playVideo(button: HTMLButtonElement, why: 'no-webgpu' | 'failed'): void
 	root.append(video, top);
 	document.body.append(root);
 	document.documentElement.classList.add('film-open');
-	piano.setExternalPause(true);
 	requestAnimationFrame(() => root.classList.add('film-in'));
 	video.focus();
 	track('film.video', { why });
@@ -792,7 +731,6 @@ function playVideo(button: HTMLButtonElement, why: 'no-webgpu' | 'failed'): void
 		track('film.video_close', { seconds: Math.round(video.currentTime), ended: video.ended });
 		video.pause();
 		document.documentElement.classList.remove('film-open');
-		piano.setExternalPause(false);
 		root.remove();
 		button.focus({ preventScroll: true });
 	};
@@ -967,7 +905,6 @@ if (filmWrap && poster && scriptEl) {
 		const play = async (at = 0) => {
 			if (playing) return;
 			playing = true;
-			piano.setExternalPause(true);
 			poster.classList.add('fp-loading');
 			try {
 				const m = await load();
@@ -987,7 +924,6 @@ if (filmWrap && poster && scriptEl) {
 					video: poster.dataset.video ? () => playVideo(poster, 'failed') : undefined,
 					onClose: () => {
 						playing = false;
-						piano.setExternalPause(false);
 						sync();
 					},
 				});
@@ -1000,7 +936,6 @@ if (filmWrap && poster && scriptEl) {
 				await opening;
 			} catch (e) {
 				playing = false;
-				piano.setExternalPause(false);
 				throw e;
 			} finally {
 				poster.classList.remove('fp-loading');
