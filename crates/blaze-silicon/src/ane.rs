@@ -203,6 +203,11 @@ impl IoSurfaceBuf {
                 "IOSurface allocation size overflow after 64-byte alignment",
             )));
         };
+        if alloc_bytes > isize::MAX as usize {
+            return Err(SiliconError::InvalidArgument(ErrorMsg::from_str_trunc(
+                "IOSurface is too large for a Rust slice",
+            )));
+        }
 
         let _pool = AutoreleasePool::new();
         let props = ns_mutable_dict();
@@ -285,10 +290,10 @@ impl IoSurfaceBuf {
                 "write_f32_as_f16 byte length overflow",
             )));
         };
-        if byte_len > self.alloc_bytes {
+        if data.len() > self.logical_elems {
             return Err(SiliconError::IoSurfaceFailed(ErrorMsg::from_fmt(format_args!(
-                "write_f32_as_f16 needs {byte_len} bytes but IOSurface holds {}",
-                self.alloc_bytes
+                "write_f32_as_f16 has {} elements but IOSurface holds {} logical elements",
+                data.len(), self.logical_elems
             ))));
         }
 
@@ -311,7 +316,7 @@ impl IoSurfaceBuf {
         }
 
         // SAFETY: `base` is non-null, locked for exclusive CPU write via `&mut self`, and valid
-        // for `byte_len <= self.alloc_bytes` bytes.
+        // for `byte_len` bytes within the logical FP16 length and slice size limit.
         let dst = unsafe { core::slice::from_raw_parts_mut(base.cast::<u8>(), byte_len) };
         for (chunk, &val) in dst.chunks_exact_mut(2).zip(data.iter()) {
             chunk.copy_from_slice(&fp16::f32_to_f16(val).to_le_bytes());
@@ -343,10 +348,10 @@ impl IoSurfaceBuf {
                 "read_f16_as_f32 byte length overflow",
             )));
         };
-        if byte_len > self.alloc_bytes {
+        if out.len() > self.logical_elems {
             return Err(SiliconError::IoSurfaceFailed(ErrorMsg::from_fmt(format_args!(
-                "read_f16_as_f32 needs {byte_len} bytes but IOSurface holds {}",
-                self.alloc_bytes
+                "read_f16_as_f32 has {} elements but IOSurface holds {} logical elements",
+                out.len(), self.logical_elems
             ))));
         }
 
@@ -376,7 +381,8 @@ impl IoSurfaceBuf {
             )));
         }
 
-        // SAFETY: `base` is non-null, locked read-only, and valid for `byte_len <= self.alloc_bytes`.
+        // SAFETY: `base` is non-null, locked read-only, and valid for `byte_len` bytes within the
+        // logical FP16 length and slice size limit.
         let src = unsafe { core::slice::from_raw_parts(base.cast::<u8>(), byte_len) };
         for (chunk, dst) in src.chunks_exact(2).zip(out.iter_mut()) {
             let bits = u16::from_le_bytes([chunk[0], chunk[1]]);
@@ -728,13 +734,22 @@ impl AneProgram {
 
     /// Evaluates the loaded ANE program synchronously against the given `IOSurface` inputs and
     /// outputs.
-    #[cfg(target_os = "macos")]
     pub fn evaluate(
         &self,
         inputs: &[&IoSurfaceBuf],
         outputs: &[&mut IoSurfaceBuf],
     ) -> Result<AneEvalTiming, SiliconError> {
-        if inputs.is_empty() || outputs.is_empty() {
+        self.evaluate_surfaces(inputs.iter().copied(), outputs.iter().map(|buf| &**buf))
+    }
+
+    /// Evaluates from borrowed surfaces. Callers hold exclusive borrows of output surfaces.
+    #[cfg(target_os = "macos")]
+    pub(crate) fn evaluate_surfaces<'a>(
+        &self,
+        inputs: impl ExactSizeIterator<Item = &'a IoSurfaceBuf>,
+        outputs: impl ExactSizeIterator<Item = &'a IoSurfaceBuf>,
+    ) -> Result<AneEvalTiming, SiliconError> {
+        if inputs.len() == 0 || outputs.len() == 0 {
             return Err(SiliconError::InvalidArgument(ErrorMsg::from_str_trunc(
                 "AneProgram::evaluate requires at least one input and one output IOSurface",
             )));
@@ -759,7 +774,7 @@ impl AneProgram {
             )));
         }
 
-        for (i, buf) in inputs.iter().enumerate() {
+        for (i, buf) in inputs.enumerate() {
             // SAFETY: `_ANEIOSurfaceObject` responds to `+objectWithIOSurface:` taking `IOSurfaceRef`.
             let obj: Id = unsafe { msg1(surf_cls, sel(c"objectWithIOSurface:"), buf.surface) };
             if obj.is_null() {
@@ -774,7 +789,7 @@ impl AneProgram {
             unsafe { array_add_object(in_idx, idx_num) };
         }
 
-        for (i, buf) in outputs.iter().enumerate() {
+        for (i, buf) in outputs.enumerate() {
             // SAFETY: `_ANEIOSurfaceObject` responds to `+objectWithIOSurface:` taking `IOSurfaceRef`.
             let obj: Id = unsafe { msg1(surf_cls, sel(c"objectWithIOSurface:"), buf.surface) };
             if obj.is_null() {
@@ -834,12 +849,11 @@ impl AneProgram {
         Ok(AneEvalTiming { elapsed_ns })
     }
 
-    /// Refuses cleanly on non-macOS hosts.
     #[cfg(not(target_os = "macos"))]
-    pub fn evaluate(
+    pub(crate) fn evaluate_surfaces<'a>(
         &self,
-        _inputs: &[&IoSurfaceBuf],
-        _outputs: &[&mut IoSurfaceBuf],
+        _inputs: impl ExactSizeIterator<Item = &'a IoSurfaceBuf>,
+        _outputs: impl ExactSizeIterator<Item = &'a IoSurfaceBuf>,
     ) -> Result<AneEvalTiming, SiliconError> {
         Err(SiliconError::UnsupportedPlatform(ErrorMsg::from_str_trunc(
             "Apple Neural Engine evaluation requires macOS",

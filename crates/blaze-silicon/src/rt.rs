@@ -94,6 +94,11 @@ pub struct MetalAccelStruct {
     scratch_bytes: usize,
 }
 
+// SAFETY: The handle owns a retained Metal acceleration structure. Moving the handle transfers
+// that ownership, and Metal permits releasing the object on the receiving thread.
+#[cfg(target_os = "macos")]
+unsafe impl Send for MetalAccelStruct {}
+
 impl MetalAccelStruct {
     /// Size in bytes of the hardware BVH acceleration structure in GPU memory.
     #[inline]
@@ -149,6 +154,43 @@ impl MetalDevice {
         false
     }
 
+    /// Returns the BVH and scratch allocation sizes for tightly packed indexed triangles.
+    #[cfg(target_os = "macos")]
+    pub(crate) fn triangle_blas_sizes(
+        &self,
+        primitive_count: u32,
+    ) -> Result<(usize, usize), SiliconError> {
+        if !self.supports_raytracing() {
+            return Err(SiliconError::UnsupportedPlatform(ErrorMsg::from_str_trunc(
+                "Metal GPU reports supportsRaytracing == false",
+            )));
+        }
+        if primitive_count == 0 {
+            return Err(SiliconError::InvalidArgument(ErrorMsg::from_str_trunc(
+                "triangle_blas_sizes requires a nonzero primitive count",
+            )));
+        }
+        let _pool = AutoreleasePool::new();
+        // Metal sizes the build from the triangle descriptor without reading geometry buffers.
+        let desc = Self::make_triangle_blas_descriptor(
+            core::ptr::null_mut(),
+            12,
+            core::ptr::null_mut(),
+            primitive_count as usize,
+        )?;
+        self.blas_sizes(desc)
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    pub(crate) fn triangle_blas_sizes(
+        &self,
+        _primitive_count: u32,
+    ) -> Result<(usize, usize), SiliconError> {
+        Err(SiliconError::UnsupportedPlatform(ErrorMsg::from_str_trunc(
+            "Metal hardware ray tracing requires macOS",
+        )))
+    }
+
     /// Builds a hardware bottom-level acceleration structure (BLAS) from an indexed triangle mesh
     /// (`float3` positions at `vertex_stride` bytes, `u32` triangle indices).
     #[cfg(target_os = "macos")]
@@ -171,10 +213,10 @@ impl MetalDevice {
         }
 
         let _pool = AutoreleasePool::new();
-        let desc = self.make_triangle_blas_descriptor(
-            vertex_buf,
+        let desc = Self::make_triangle_blas_descriptor(
+            vertex_buf.raw_buffer(),
             vertex_stride,
-            index_buf,
+            index_buf.raw_buffer(),
             triangle_count,
         )?;
         self.build_accel_from_descriptor(desc)
@@ -218,10 +260,10 @@ impl MetalDevice {
         }
 
         let _pool = AutoreleasePool::new();
-        let desc = self.make_triangle_blas_descriptor(
-            vertex_buf,
+        let desc = Self::make_triangle_blas_descriptor(
+            vertex_buf.raw_buffer(),
             vertex_stride,
-            index_buf,
+            index_buf.raw_buffer(),
             triangle_count,
         )?;
         // SAFETY: `desc` is a valid autoreleased `MTLPrimitiveAccelerationStructureDescriptor*`;
@@ -394,10 +436,9 @@ impl MetalDevice {
 
     #[cfg(target_os = "macos")]
     fn make_triangle_blas_descriptor(
-        &self,
-        vertex_buf: &MetalBuffer,
+        vertex_buf: Id,
         vertex_stride: usize,
-        index_buf: &MetalBuffer,
+        index_buf: Id,
         triangle_count: usize,
     ) -> Result<Id, SiliconError> {
         let geom_cls = cls(c"MTLAccelerationStructureTriangleGeometryDescriptor");
@@ -416,18 +457,24 @@ impl MetalDevice {
             )));
         }
 
-        // SAFETY: Configuring valid properties on the triangle geometry descriptor.
-        unsafe {
-            msg1::<Id, ()>(geom, sel(c"setVertexBuffer:"), vertex_buf.raw_buffer());
-            msg1::<usize, ()>(geom, sel(c"setVertexBufferOffset:"), 0);
-            msg1::<usize, ()>(geom, sel(c"setVertexStride:"), vertex_stride);
-            msg1::<usize, ()>(geom, sel(c"setVertexFormat:"), MTL_ATTRIBUTE_FORMAT_FLOAT3);
-            msg1::<Id, ()>(geom, sel(c"setIndexBuffer:"), index_buf.raw_buffer());
-            msg1::<usize, ()>(geom, sel(c"setIndexBufferOffset:"), 0);
-            msg1::<usize, ()>(geom, sel(c"setIndexType:"), MTL_INDEX_TYPE_UINT32);
-            msg1::<usize, ()>(geom, sel(c"setTriangleCount:"), triangle_count);
-            msg1::<u8, ()>(geom, sel(c"setOpaque:"), 1);
-        }
+        // SAFETY: The triangle descriptor accepts a live Metal vertex buffer or nil for sizing.
+        unsafe { msg1::<Id, ()>(geom, sel(c"setVertexBuffer:"), vertex_buf) };
+        // SAFETY: The triangle descriptor takes the vertex offset as an NSUInteger.
+        unsafe { msg1::<usize, ()>(geom, sel(c"setVertexBufferOffset:"), 0) };
+        // SAFETY: The triangle descriptor takes the vertex stride as an NSUInteger.
+        unsafe { msg1::<usize, ()>(geom, sel(c"setVertexStride:"), vertex_stride) };
+        // SAFETY: Float3 is a valid MTLAttributeFormat for the triangle descriptor.
+        unsafe { msg1::<usize, ()>(geom, sel(c"setVertexFormat:"), MTL_ATTRIBUTE_FORMAT_FLOAT3) };
+        // SAFETY: The triangle descriptor accepts a live Metal index buffer or nil for sizing.
+        unsafe { msg1::<Id, ()>(geom, sel(c"setIndexBuffer:"), index_buf) };
+        // SAFETY: The triangle descriptor takes the index offset as an NSUInteger.
+        unsafe { msg1::<usize, ()>(geom, sel(c"setIndexBufferOffset:"), 0) };
+        // SAFETY: UInt32 is a valid MTLIndexType for the triangle descriptor.
+        unsafe { msg1::<usize, ()>(geom, sel(c"setIndexType:"), MTL_INDEX_TYPE_UINT32) };
+        // SAFETY: The triangle descriptor takes the triangle count as an NSUInteger.
+        unsafe { msg1::<usize, ()>(geom, sel(c"setTriangleCount:"), triangle_count) };
+        // SAFETY: The triangle descriptor's opaque setter takes an Objective-C BOOL.
+        unsafe { msg1::<u8, ()>(geom, sel(c"setOpaque:"), 1) };
 
         // SAFETY: `+descriptor` returns an autoreleased `MTLPrimitiveAccelerationStructureDescriptor*`.
         let desc: Id = unsafe { msg0(prim_cls, sel(c"descriptor")) };
@@ -550,8 +597,9 @@ impl MetalDevice {
                 scratch.raw_buffer(),
                 0,
             );
-            msg0::<()>(enc, sel(c"endEncoding"));
         }
+        // SAFETY: `enc` is live and has finished encoding the TLAS build.
+        unsafe { msg0::<()>(enc, sel(c"endEncoding")) };
         Ok(())
     }
 
@@ -585,19 +633,21 @@ impl MetalDevice {
             // SAFETY: `arr` is a valid `NSMutableArray` and `blas.raw` is a live `MTLAccelerationStructure`.
             unsafe { array_add_object(arr, blas.raw) };
         }
-        // SAFETY: Setting valid properties on the instance acceleration structure descriptor.
-        unsafe {
-            msg1::<Id, ()>(desc, sel(c"setInstancedAccelerationStructures:"), arr);
-            msg1::<Id, ()>(desc, sel(c"setInstanceDescriptorBuffer:"), instance_buf.raw_buffer());
-            msg1::<usize, ()>(desc, sel(c"setInstanceDescriptorBufferOffset:"), 0);
-            msg1::<usize, ()>(desc, sel(c"setInstanceCount:"), instance_count);
-            msg1::<usize, ()>(desc, sel(c"setUsage:"), MTL_ACCEL_USAGE_PREFER_FAST_BUILD);
-        }
+        // SAFETY: `arr` is a live array of the Metal acceleration structures for `desc`.
+        unsafe { msg1::<Id, ()>(desc, sel(c"setInstancedAccelerationStructures:"), arr) };
+        // SAFETY: `instance_buf` is the live Metal buffer containing the instance descriptors.
+        unsafe { msg1::<Id, ()>(desc, sel(c"setInstanceDescriptorBuffer:"), instance_buf.raw_buffer()) };
+        // SAFETY: The instance descriptor starts at byte zero in `instance_buf`.
+        unsafe { msg1::<usize, ()>(desc, sel(c"setInstanceDescriptorBufferOffset:"), 0) };
+        // SAFETY: The instance descriptor takes the instance count as an NSUInteger.
+        unsafe { msg1::<usize, ()>(desc, sel(c"setInstanceCount:"), instance_count) };
+        // SAFETY: PreferFastBuild is a valid usage option for this descriptor.
+        unsafe { msg1::<usize, ()>(desc, sel(c"setUsage:"), MTL_ACCEL_USAGE_PREFER_FAST_BUILD) };
         Ok(desc)
     }
 
     #[cfg(target_os = "macos")]
-    fn build_accel_from_descriptor(&self, desc: Id) -> Result<MetalAccelStruct, SiliconError> {
+    fn blas_sizes(&self, desc: Id) -> Result<(usize, usize), SiliconError> {
         // SAFETY: `-accelerationStructureSizesWithDescriptor:` returns `MTLAccelerationStructureSizes`.
         let sizes: MtlAccelSizes = unsafe {
             msg1(self.raw_device(), sel(c"accelerationStructureSizesWithDescriptor:"), desc)
@@ -607,12 +657,18 @@ impl MetalDevice {
                 "BLAS accelerationStructureSizesWithDescriptor returned size 0",
             )));
         }
+        Ok((sizes.acceleration_structure_size, sizes.build_scratch_buffer_size.max(64)))
+    }
+
+    #[cfg(target_os = "macos")]
+    fn build_accel_from_descriptor(&self, desc: Id) -> Result<MetalAccelStruct, SiliconError> {
+        let (size_bytes, scratch_bytes) = self.blas_sizes(desc)?;
         // SAFETY: `-newAccelerationStructureWithSize:` returns an owned (+1) `id<MTLAccelerationStructure>`.
         let raw: Id = unsafe {
             msg1(
                 self.raw_device(),
                 sel(c"newAccelerationStructureWithSize:"),
-                sizes.acceleration_structure_size,
+                size_bytes,
             )
         };
         if raw.is_null() {
@@ -620,13 +676,12 @@ impl MetalDevice {
                 "newAccelerationStructureWithSize(BLAS) returned nil",
             )));
         }
-        let scratch_len = sizes.build_scratch_buffer_size.max(64);
-        let scratch = self.new_buffer_shared(scratch_len)?;
         let accel = MetalAccelStruct {
             raw,
-            size_bytes: sizes.acceleration_structure_size,
-            scratch_bytes: scratch_len,
+            size_bytes,
+            scratch_bytes,
         };
+        let scratch = self.new_buffer_shared(scratch_bytes)?;
         self.encode_and_wait_accel_build(accel.raw, desc, &scratch)?;
         Ok(accel)
     }
@@ -662,10 +717,13 @@ impl MetalDevice {
                 scratch.raw_buffer(),
                 0,
             );
-            msg0::<()>(enc, sel(c"endEncoding"));
-            msg0::<()>(cmd_buf, sel(c"commit"));
-            msg0::<()>(cmd_buf, sel(c"waitUntilCompleted"));
         }
+        // SAFETY: `enc` is live and has finished encoding the acceleration structure build.
+        unsafe { msg0::<()>(enc, sel(c"endEncoding")) };
+        // SAFETY: The encoder has ended and `cmd_buf` is live and ready to submit.
+        unsafe { msg0::<()>(cmd_buf, sel(c"commit")) };
+        // SAFETY: `cmd_buf` is live and has been committed.
+        unsafe { msg0::<()>(cmd_buf, sel(c"waitUntilCompleted")) };
         // SAFETY: `-status` returns `MTLCommandBufferStatus` (`4` == Completed).
         let status: usize = unsafe { msg0(cmd_buf, sel(c"status")) };
         if status != 4 {
