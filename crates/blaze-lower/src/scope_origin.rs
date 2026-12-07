@@ -16,16 +16,16 @@
 //! `d` = the `{`'s offset in the text that wrote it (item-relative for the item's own text;
 //! relative to the start of the expansion's text for an expansion's: rule 71), `e` = the
 //! expansion's index ([`crate::View::expansion_calls`] order) or [`NONE`] for the item's own
-//! text. A scope with `d` [`NONE`] is the body's outermost scope (its parameters'), which no
-//! `{` opens.
+//! text. A scope with `d` [`NONE`] has no opening brace, as with the body's parameter scope or
+//! the synthetic scope holding a `with` expression's binding initializers.
 
 use crate::form::{NONE, Node};
 
 /// Where a block scope's `{` was written.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ScopeOrigin {
-    /// The body's outermost scope (its parameters' and its module's): no block opens it.
-    Root,
+    /// A scope without a source brace. It introduces no statement-item module.
+    Unwritten,
     /// A block of the enclosing item's own text; `open` is its `{`, item-relative.
     Item { open: u32 },
     /// A block an expansion wrote: the expansion's index (the order of
@@ -39,7 +39,7 @@ impl ScopeOrigin {
     /// leaves [`NONE`]).
     pub(crate) fn write(self, row: &mut Node) {
         let (d, e) = match self {
-            ScopeOrigin::Root => (NONE, NONE),
+            ScopeOrigin::Unwritten => (NONE, NONE),
             ScopeOrigin::Item { open } => (open, NONE),
             ScopeOrigin::Expansion { expansion, open } => (open, expansion),
         };
@@ -50,7 +50,7 @@ impl ScopeOrigin {
     /// Read from a scope's row.
     pub(crate) fn read(row: &Node) -> ScopeOrigin {
         match (row.d, row.e) {
-            (NONE, _) => ScopeOrigin::Root,
+            (NONE, _) => ScopeOrigin::Unwritten,
             (open, NONE) => ScopeOrigin::Item { open },
             (open, expansion) => ScopeOrigin::Expansion { expansion, open },
         }
@@ -70,16 +70,15 @@ pub enum CallAt {
 mod tests {
     use super::{NONE, Node, ScopeOrigin};
 
-    /// Each origin is read back from the row it is written into, and an untouched row (the
-    /// outermost scope's, `Node::of`) reads as the root. Prints nothing.
+    /// Each origin is read back from its row. An untouched row has no source brace.
     #[test]
     fn a_scope_origin_round_trips_through_its_row() {
-        for origin in [ScopeOrigin::Root, ScopeOrigin::Item { open: 0 }, ScopeOrigin::Item { open: 41 }, ScopeOrigin::Expansion { expansion: 0, open: 1 }, ScopeOrigin::Expansion { expansion: 7, open: 0 }] {
+        for origin in [ScopeOrigin::Unwritten, ScopeOrigin::Item { open: 0 }, ScopeOrigin::Item { open: 41 }, ScopeOrigin::Expansion { expansion: 0, open: 1 }, ScopeOrigin::Expansion { expansion: 7, open: 0 }] {
             let mut row = Node::of(0);
             origin.write(&mut row);
             assert_eq!(ScopeOrigin::read(&row), origin);
         }
-        assert_eq!(ScopeOrigin::read(&Node::of(0)), ScopeOrigin::Root);
+        assert_eq!(ScopeOrigin::read(&Node::of(0)), ScopeOrigin::Unwritten);
         assert_eq!(NONE, u32::MAX);
     }
 }

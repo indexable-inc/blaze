@@ -2563,10 +2563,8 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
             }
             WITH_EXPR => {
                 let scope = ScopeId(self.buffers.0.scopes.last().copied().unwrap_or(0));
-                let origin = self.origin_of_block(r.start);
-                if let Some(s) = self.out.buffers.0.scopes.get_mut(scope.0 as usize) {
-                    origin.write(s);
-                }
+                // This scope holds the binding initializers and has no opening brace.
+                // The child STMT_LIST records the source block's own brace and items.
                 let mut ids = LinearGuard::new(cap::Vec::new(), move |v: cap::Vec<u32>| with alloc = alloc { v.free() });
                 let mut tail = None;
                 for v in &self.vals.0[f.base as usize..] {

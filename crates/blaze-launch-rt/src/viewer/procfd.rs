@@ -129,24 +129,31 @@ mod macos_procfd {
 use macos_procfd::gather_os;
 
 #[cfg(target_os = "linux")]
+use core::fmt::Write as _;
+#[cfg(target_os = "linux")]
+use std::{fs, io, os::unix::ffi::OsStrExt};
+
+#[cfg(target_os = "linux")]
+use blaze_own::{AVec, FixedString, cap::Vec};
+
+#[cfg(target_os = "linux")]
+use crate::guarded::guard;
+
+#[cfg(target_os = "linux")]
+use super::resources::{FdLink, Proto, fd_link, proc_net_sockets};
+
+/// The most bytes of one /proc/net table read (a table line is 150 bytes: 27k sockets).
+#[cfg(target_os = "linux")]
+const MOST_TABLE_BYTES: usize = 4 << 20;
+
+#[cfg(target_os = "linux")]
+fn io_refused(call: &'static str, pid: u32, error: &io::Error) -> ResourcesError {
+    let errno = error.raw_os_error().and_then(|raw| u16::try_from(raw).ok()).map_or(Errno::Inval, Errno::from_raw);
+    refused(call, pid, errno)
+}
+
+#[cfg(target_os = "linux")]
 fn gather_os<'a>(raw: i32, facts: &mut Resources<'a>, alloc: Alloc<'a>) -> Result<(), ResourcesError> {
-    use core::fmt::Write as _;
-    use std::{fs, io, os::unix::ffi::OsStrExt};
-
-    use blaze_own::{AVec, FixedString, cap::Vec};
-
-    use crate::guarded::guard;
-
-    use super::resources::{FdLink, Proto, fd_link, proc_net_sockets};
-
-    /// The most bytes of one /proc/net table read (a table line is 150 bytes: 27k sockets).
-    const MOST_TABLE_BYTES: usize = 4 << 20;
-
-    fn io_refused(call: &'static str, pid: u32, error: &io::Error) -> ResourcesError {
-        let errno = error.raw_os_error().and_then(|raw| u16::try_from(raw).ok()).map_or(Errno::Inval, Errno::from_raw);
-        refused(call, pid, errno)
-    }
-
     with alloc = alloc {
         let pid = facts.pid;
         // A decimal i32 and the longest table name fit in this path.
