@@ -806,6 +806,7 @@ pub(crate) trait Front: Publication {
     /// The maker over the roots `start`, made after the body ids `ids` (whose view a typing
     /// that reads the check's records reads through: [`RunMaker`]).
     fn maker(&mut self, start: &Self::Start, ids: &Self::Ids) -> Result<Self::Maker, ParentError>;
+    fn set_witness_specializations(&mut self, _builder: Builder, _selected: &[blaze_ladder::run::make_one::CallContextKey]) {}
     /// How an entry says what it declares: the run path's entry form.
     fn form(&self) -> &dyn Form {
         &body_ids::EntryForm
@@ -1555,6 +1556,9 @@ impl<'h> VerifiedRunMaker<'h> {
     /// Attempts to lower `(tabled, name)` directly from zero-copy mmap'd `BZIR01` bytes via
     /// `UnifiedCatalog` + `MonoWorker::build_mono_code_record` before touching legacy `Maker`.
     fn try_make_unified(&mut self, tabled: ItemKey, name: &[u8], entry: &mut AVec<'_, u8>) -> bool {
+        if self.prefetch.as_ref().is_some_and(|p| p.shared_front.profiles_witness_calls()) {
+            return false;
+        }
         let lent = self.typed.lent;
         try_make_unified_with(
             self.ids.lookup(),
@@ -1736,6 +1740,18 @@ impl<'h, 'r> Front for CommandFront<'h, '_, 'r> {
     type Start = Roots<'r>;
     type Ids = ReadableRunIds<'h>;
     type Maker = VerifiedRunMaker<'h>;
+
+    fn set_witness_specializations(&mut self, builder: Builder, selected: &[blaze_ladder::run::make_one::CallContextKey]) {
+        let shared = self.heap.shared();
+        self.builder = builder;
+        self.shared_front = Some(std::sync::Arc::new_in(
+            blaze_ladder::front2::program::lazy::SharedLazyFront::new_in(shared)
+                .with_backing_heads(self.backing_heads.clone())
+                .with_witness_profiling()
+                .with_witness_specializations(selected),
+            shared,
+        ));
+    }
 
     fn start(&mut self) -> Result<Roots<'r>, ParentError> {
         let names = self.names()?;
@@ -4191,6 +4207,13 @@ impl<'r, 'a, F: Front, D: Folder> Lazy<'r, 'a, F, D> {
                 started.walk.key(at),
             );
         }
+    }
+
+    /// The observed slot's attributable generic context.
+    pub(crate) fn witness_call_context(&self, symbol: [u8; 32]) -> Option<blaze_ladder::symbols::CallContextKey> {
+        let started = self.started.as_ref()?;
+        let row = started.walk.row_of(&CodeSymbol(symbol))?;
+        blaze_ladder::symbols::witness_call_context(started.walk.name(row)).map(|(context, _)| context)
     }
 
     /// What names `symbol` in a crash report (run_fault.rs): the walk's row for it is the

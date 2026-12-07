@@ -1634,7 +1634,9 @@ fn command(
         "engine-keys" => engine_dry::run(cx, args, fs, env, host, rng, out, err, phases, heap, engine_dry::Mode::Keys),
         // `run` and `test` start from the engine's answer (engine_start.rs, D147): the engine's
         // check, then the program or the tests over what it stored.
-        "run" => engine_start::command(cx, args, fs, env, net, host, &clock, rng, out, err, phases, heap, Command::Run),
+        "run" => own_process::with_fleet_origin(cx, args, fs, env, net, heap, || {
+            engine_start::command(cx, args, fs, env, net, host, &clock, rng, out, err, phases, heap, Command::Run)
+        }),
         "test" => engine_start::command(cx, args, fs, env, net, host, &clock, rng, out, err, phases, heap, Command::Test),
         // The commands are `check`, `build`, `run` and `test` (1:1 with Cargo).
         "build" => build::command(cx, args, fs, env, net, host, &clock, rng, out, err, phases, heap),

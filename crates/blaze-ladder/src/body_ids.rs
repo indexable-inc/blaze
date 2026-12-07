@@ -1021,6 +1021,7 @@ pub fn is_synthetic_shim_item(item: ItemKey) -> bool {
 }
 
 pub fn each_item(name: &[u8], mut each: impl FnMut(ItemKey)) -> Result<(), NameError> {
+    let name = crate::symbols::instance_without_context(name);
     let key_at = |at: usize| -> Result<ItemKey, NameError> {
         let bytes = name.get(at..at + 16).ok_or(NameError::Truncated { at })?;
         let mut wide = [0u8; 16];

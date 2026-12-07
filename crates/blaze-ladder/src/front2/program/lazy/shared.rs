@@ -1078,6 +1078,8 @@ pub struct SharedAdtParamUse {
 /// workers and across worker epoch resets (module docs).
 pub struct SharedLazyFront {
     alloc: SharedAlloc<'static>,
+    profile_witness_calls: bool,
+    witness_specializations: OwnVec<crate::run::make_one::CallContextKey, SharedAlloc<'static>>,
     backing_heads: Option<BackingHeadsHandle>,
     heads: ShardedMap<[u8; WANT_BYTES], SharedBytes>,
     heads_flight: ShardedSingleflight<[u8; WANT_BYTES]>,
@@ -1131,6 +1133,8 @@ impl SharedLazyFront {
     ) -> Self {
         Self {
             alloc,
+            profile_witness_calls: false,
+            witness_specializations: OwnVec::new_in(alloc),
             backing_heads: None,
             heads: ShardedMap::new_in("lazy.shared.heads", max_heads, alloc),
             heads_flight: ShardedSingleflight::new_in("lazy.shared.heads.flight", "lazy.shared.heads.wait", alloc),
@@ -1170,6 +1174,26 @@ impl SharedLazyFront {
     pub fn with_backing_heads(mut self, backing: impl Into<Option<BackingHeadsHandle>>) -> Self {
         self.backing_heads = backing.into();
         self
+    }
+
+    /// Supplies the approved call contexts for this command's code builder.
+    pub fn with_witness_specializations(mut self, selected: &[crate::run::make_one::CallContextKey]) -> Self {
+        self.witness_specializations.extend_from_slice(selected);
+        self.witness_specializations.sort_unstable();
+        self
+    }
+
+    pub fn witness_specializations(&self) -> &[crate::run::make_one::CallContextKey] {
+        self.witness_specializations.as_slice()
+    }
+
+    pub fn with_witness_profiling(mut self) -> Self {
+        self.profile_witness_calls = true;
+        self
+    }
+
+    pub fn profiles_witness_calls(&self) -> bool {
+        self.profile_witness_calls
     }
 
     /// Snapshot of hit/miss/put telemetry across all shared tables.

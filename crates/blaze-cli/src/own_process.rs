@@ -115,6 +115,7 @@ use crate::store::plain_place::StoreAlloc;
 /// Why own_process.rs drops an error on purpose ([`bstd::error::ignored`]): one variant per reason.
 #[derive(Clone, Copy)]
 enum Ignore {
+    FleetStoreErrorTranslated,
     /// A record for the next run (the verified cache, the PGO profile, the start list, the
     /// program's or the toolchain's root) not kept after the program ended, said on stderr.
     KeptAfterRun,
@@ -135,6 +136,7 @@ enum Ignore {
 impl bstd::error::Why for Ignore {
     fn id(self) -> &'static str {
         match self {
+            Ignore::FleetStoreErrorTranslated => "fleet-store-error-translated: the fleet cache operation returns its own error",
             Ignore::KeptAfterRun => "kept-after-run: the program has ended and its status is the answer; the failure is said on stderr by name, and the next run builds or verifies what was not kept (the module doc: the list is a hint)",
             Ignore::Unsaid => "unsaid: a line to stderr failed while the run's own outcome was still to be returned; the run's error, or the first failed line when the run did not fail, is returned instead",
             Ignore::WarmBootImageOptional => "warm-boot-image-optional: building, loading, or materializing the optional BZBI01 warm-boot slab failed; the run proceeds via the standard lazy start-list path",
@@ -186,6 +188,249 @@ pub(crate) const PROGRAM_SPAN: &str = "blaze run: the program to exit (no deadli
 /// The launcher's file name, beside this binary (crates/blaze-launcher, `[[bin]] name`).
 pub(crate) const LAUNCHER: &str = blaze_paths::LAUNCHER_BIN;
 
+std::thread_local! {
+    static FLEET_ORIGIN: core::cell::RefCell<Option<crate::store::NamedOrigin>> = const {
+        core::cell::RefCell::new(None)
+    };
+}
+
+/// Carries the command's signed origin to its synchronous program start.
+pub(crate) fn with_fleet_origin<T>(
+    cx: &Cx,
+    args: &bstd::args::Args,
+    fs: &bstd::fs::Fs,
+    env: Option<&bstd::env::Env>,
+    net: Option<&bstd::net::Net>,
+    heap: &'static blaze_own::Heap,
+    run: impl FnOnce() -> Result<T, crate::CliError>,
+) -> Result<T, crate::CliError> {
+    let Some(signer) = crate::env_var(env, "BLAZE_REMOTE_CACHE_FLEET_KEY")? else {
+        return run();
+    };
+    let flags = crate::parse_flags_in(args, cx.frame(), |_| {})?;
+    if flags.offline {
+        return run();
+    }
+    let endpoint = crate::env_var(env, "BLAZE_REMOTE_CACHE_FLEET_ORIGIN")?
+        .or(flags.remote_cache)
+        .or(crate::env_var(env, "BLAZE_REMOTE_CACHE")?);
+    let Some(endpoint) = endpoint else {
+        return run();
+    };
+    let origin = crate::store::NamedOrigin::of(cx, fs, net, Some(endpoint), Some(signer), heap)?;
+    let previous = FLEET_ORIGIN.with(|slot| slot.replace(origin));
+    struct RestoreOrigin(Option<crate::store::NamedOrigin>);
+    impl Drop for RestoreOrigin {
+        fn drop(&mut self) {
+            FLEET_ORIGIN.with(|slot| drop(slot.replace(self.0.take())));
+        }
+    }
+    let _restore = RestoreOrigin(previous);
+    run()
+}
+
+#[derive(Default)]
+struct FleetJumpStartStats {
+    jump_start_hits: u32,
+    pgo_hits: u32,
+    code_record_hits: u32,
+    rejected_untrusted: u32,
+}
+
+impl fmt::Display for FleetJumpStartStats {
+    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            out,
+            "jump_start_hits={} pgo_hits={} code_record_hits={} rejected_untrusted={}",
+            self.jump_start_hits, self.pgo_hits, self.code_record_hits, self.rejected_untrusted,
+        )
+    }
+}
+
+impl FleetJumpStartStats {
+    fn count_used(&mut self, warmed: &[CasKey], first: &[(CasKey, CasKey)], later: &[(CasKey, CasKey)]) {
+        self.jump_start_hits = u32::try_from(warmed.iter().filter(|&&key| {
+            first.iter().chain(later).any(|&(ptr, _)| ptr == key)
+        }).count()).unwrap_or(u32::MAX);
+    }
+}
+
+fn fleet_snapshot_key(program: CasKey, isa: Isa, features: u64) -> ContentId {
+    let mut hash = Hasher::new("blaze-cli fleet tier1 snapshot 1");
+    hash.id(&program.0).part(&opt_ptr_key([0; 32], [0; 32], isa, features).0.0);
+    hash.finish()
+}
+
+/// The signed index authenticates the program and machine lookup key. The snapshot then binds
+/// each CodeRecord to its semantic compiler key and its independent content address.
+fn hydrate_fleet_pgo<D: Driver>(
+    lent: &Lent<D, StoreAlloc>,
+    program: CasKey,
+    isa: Isa,
+    bytes: &[u8],
+    alloc: Alloc<'_>,
+    stats: &mut FleetJumpStartStats,
+    warmed: &mut Vec<CasKey, Alloc<'_>>,
+) -> Result<(), &'static str> {
+    let mut records = with alloc = alloc { Scratch::new() };
+    let verified = (|| {
+        // Header followed by one BPG3 payload and up to 4096 pointer/address/CodeRecord rows.
+        let header = bytes.first_chunk::<48>().ok_or("fleet snapshot header is truncated")?;
+        if &header[..8] != b"BZFLPG01" || bytes.len() > (16 << 20) {
+            return Err("fleet snapshot magic or length is invalid");
+        }
+        let pgo_len = u32::from_le_bytes(header[8..12].try_into().unwrap()) as usize;
+        let count = u32::from_le_bytes(header[12..16].try_into().unwrap());
+        if count == 0 || count > 4096 {
+            return Err("fleet snapshot code record count is invalid");
+        }
+        let pgo_rec = CasKey(ContentId(header[16..48].try_into().unwrap()));
+        let (pgo, mut rest) = bytes[48..].split_at_checked(pgo_len).ok_or("fleet PGO is truncated")?;
+        crate::pgo_store::verify_pgo_record(pgo_rec, pgo, alloc).map_err(|_| "fleet BPG3 record failed verification")?;
+        let mut previous = None;
+        for _ in 0..count {
+            let row = rest.first_chunk::<68>().ok_or("fleet code record header is truncated")?;
+            let ptr = CasKey(ContentId(row[..32].try_into().unwrap()));
+            let rec = CasKey(ContentId(row[32..64].try_into().unwrap()));
+            let len = u32::from_le_bytes(row[64..68].try_into().unwrap()) as usize;
+            let (code, tail) = rest[68..].split_at_checked(len).ok_or("fleet code record is truncated")?;
+            let Ok(view) = read_record(code) else {
+                return Err("fleet Tier-1 record failed verification");
+            };
+            if previous.is_some_and(|prior| prior >= ptr.0)
+                || rec != CasKey(ContentId::of(OPT_CODE_REC_DOMAIN, code))
+                || view.is_x86_64() != (isa.arch == blaze_emit::Arch::X86_64)
+            {
+                return Err("fleet Tier-1 record failed verification");
+            }
+            previous = Some(ptr.0);
+            with alloc = alloc { records.push((ptr, rec, code)); }
+            rest = tail;
+        }
+        if !rest.is_empty() {
+            return Err("fleet snapshot contains trailing bytes");
+        }
+        Ok((pgo_rec, pgo))
+    })();
+    let (pgo_rec, pgo) = match verified {
+        Ok(found) => found,
+        Err(why) => {
+            stats.rejected_untrusted += 1;
+            return Err(why);
+        }
+    };
+    let store_error = |err: LentError| {
+        bstd::error::ignored(err, Ignore::FleetStoreErrorTranslated);
+        "fleet cache could not persist a verified record"
+    };
+    for &(ptr, rec, code) in records.iter() {
+        let tag = ReservedTag::Code.tag();
+        let absent = match lent.tag_of(&ptr) {
+            Ok(None) => true,
+            Ok(Some(_)) => false,
+            Err(LentError::PointerTag { .. }) => match lent.pointed(tag, &ptr) {
+                Ok(Some(_)) => false,
+                Ok(None) | Err(LentError::TargetGone { .. }) => true,
+                Err(err) => return Err(store_error(err)),
+            },
+            Err(err) => {
+                bstd::error::ignored(err, Ignore::FleetStoreErrorTranslated);
+                return Err("fleet cache could not inspect an optimized record key");
+            }
+        };
+        if absent {
+            lent.put(&rec, Namespace::LOCAL, tag, code).map_err(store_error)?;
+            lent.point(tag, &ptr, &rec).map_err(store_error)?;
+            warmed.push(ptr);
+            stats.code_record_hits += 1;
+        }
+    }
+    let tag = ReservedTag::Drive.tag();
+    lent.put(&pgo_rec, Namespace::LOCAL, tag, pgo).map_err(store_error)?;
+    lent.point(tag, &program, &pgo_rec).map_err(store_error)?;
+    stats.pgo_hits += 1;
+    Ok(())
+}
+
+#[cfg(any(test, feature = "publish"))]
+fn seal_fleet_pgo<'a, D: Driver>(
+    signer: &blaze_remote::Signer,
+    lent: &Lent<D, StoreAlloc>,
+    snapshot: ContentId,
+    pgo_rec: CasKey,
+    pairs: &[(CasKey, CasKey)],
+    alloc: Alloc<'a>,
+) -> Result<Vec<blaze_remote::read::Sealed<'a>, Alloc<'a>>, &'static str> {
+    let lookup_error = |err: LentError| {
+        bstd::error::ignored(err, Ignore::FleetStoreErrorTranslated);
+        "fleet publication record lookup failed"
+    };
+    let pgo = lent.get(&pgo_rec).map_err(lookup_error)?
+        .ok_or("fleet PGO record disappeared")?.bytes;
+    crate::pgo_store::verify_pgo_record(pgo_rec, pgo, alloc).map_err(|_| "fleet PGO failed verification")?;
+    let mut keys = Vec::new_in(alloc);
+    keys.extend_from_slice(pairs);
+    keys.sort_unstable_by_key(|&(ptr, _)| ptr.0);
+    keys.dedup_by_key(|(ptr, _)| ptr.0);
+    let mut body = Vec::new_in(alloc);
+    body.extend_from_slice(b"BZFLPG01");
+    body.extend_from_slice(&u32::try_from(pgo.len()).map_err(|_| "fleet PGO is too large")?.to_le_bytes());
+    body.extend_from_slice(&0u32.to_le_bytes());
+    body.extend_from_slice(&pgo_rec.0.0);
+    body.extend_from_slice(pgo);
+    let mut count = 0u32;
+    for (ptr, key) in keys {
+        let Some(record) = lent.get(&key).map_err(lookup_error)? else { continue; };
+        if record.tag != ReservedTag::Code.tag() || read_record(record.bytes).is_err() {
+            continue;
+        }
+        let len = record.bytes.len();
+        if count == 4096 || body.len() + 68 + len > (16 << 20) {
+            break;
+        }
+        body.extend_from_slice(&ptr.0.0);
+        body.extend_from_slice(&ContentId::of(OPT_CODE_REC_DOMAIN, record.bytes).0);
+        body.extend_from_slice(&(len as u32).to_le_bytes());
+        body.extend_from_slice(record.bytes);
+        count += 1;
+    }
+    if count == 0 {
+        return Ok(Vec::new_in(alloc));
+    }
+    body[12..16].copy_from_slice(&count.to_le_bytes());
+    let reference = blaze_keyed::exec::RecordRef { key: snapshot, tag: ReservedTag::Drive.tag() };
+    let segment = blaze_remote::segment::make(Namespace::PUBLIC, &[(reference, body.as_slice())], alloc)
+        .map_err(|_| "fleet publication segment could not be sealed")?;
+    blaze_remote::read::publish(Namespace::PUBLIC, lent.wall_ns(), signer, &[segment.as_slice()], 64, alloc)
+        .map_err(|_| "fleet publication could not be signed")
+}
+
+#[cfg(feature = "publish")]
+fn publish_fleet_pgo<D: Driver>(
+    cx: &Cx,
+    output: &bstd::fs::Dir<bstd::fs::ReadWrite>,
+    signer: &blaze_remote::Signer,
+    lent: &Lent<D, StoreAlloc>,
+    snapshot: ContentId,
+    pgo_rec: CasKey,
+    pairs: &[(CasKey, CasKey)],
+    alloc: Alloc<'_>,
+) -> Result<(), &'static str> {
+    use blaze_remote::read::Object;
+
+    let objects = seal_fleet_pgo(signer, lent, snapshot, pgo_rec, pairs, alloc)?;
+    // Publish the discovery objects last, after all of the content they reference is present.
+    for object in objects.iter().filter(|it| !matches!(it.object, Object::Head | Object::Prefix))
+        .chain(objects.iter().filter(|it| matches!(it.object, Object::Head | Object::Prefix)))
+    {
+        let name = object.object.name();
+        let path = Path::new(name.as_str()).map_err(|_| "fleet publication object name was refused")?;
+        output.publish(cx, &path, bstd::fs::Content::bytes(&object.bytes), bstd::fs::Durable::No)
+            .map_err(|_| "fleet publication write failed")?;
+    }
+    Ok(())
+}
+
 /// The program's working directory: the command's own (`.` as the start resolves it in this
 /// process), as `cargo run` and every shell give a program.
 const WORKING_DIR: &str = ".";
@@ -216,6 +461,7 @@ pub enum OwnError {
     StartList(crate::start_list::ListError),
     /// The persisted `BPG1` PGO profile could not be read or failed integrity verification (Rule 3).
     Pgo(crate::pgo_store::PgoStoreError),
+    FleetJumpStart(&'static str),
     /// `--open` was passed, but live telemetry is unavailable for this run.
     OpenWithoutTelemetry { why: &'static str },
     /// A line on the command's error stream.
@@ -238,6 +484,7 @@ impl fmt::Display for OwnError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let rule = "`blaze run` did not start the program (run.md piece 6)";
         match self {
+            OwnError::FleetJumpStart(error) => f.write_str(error),
             OwnError::Parent(error) => write!(f, "{error}"),
             OwnError::Loop(error) => write!(f, "{error}"),
             OwnError::Missing(missing) => write!(f, "{rule}: {missing}"),
@@ -816,12 +1063,12 @@ pub(crate) fn run_own<'h, F: Front<Maker = crate::run_parent::VerifiedRunMaker<'
     cx: &Cx,
     launch: &Launch<'_>,
     package: &str,
-    builder: Builder,
-    front: F,
+    mut builder: Builder,
+    mut front: F,
     procs: crate::job_texts::Procs<'_>,
     native: Option<crate::engine_native::NativeSend<'_>>,
     lent: &crate::store::CommandLent,
-    today: start_list::Today,
+    mut today: start_list::Today,
     overrides: OwnOverrides<'_>,
     grants_wire: Option<&str>,
     run_verified_id: blaze_ids::ContentId,
@@ -863,6 +1110,59 @@ pub(crate) fn run_own<'h, F: Front<Maker = crate::run_parent::VerifiedRunMaker<'
         } else {
             export_machine(builder.isa)
         };
+        let mut fleet_stats = FleetJumpStartStats::default();
+        let mut fleet_warmed = Vec::new_in(alloc);
+        if let Some(program) = overrides.pgo_key
+            && crate::pgo_store::load_pgo(lent, &program).map_err(OwnError::Pgo)?.is_none()
+        {
+            let pulled = FLEET_ORIGIN.with(|slot| {
+                let origin = slot.borrow();
+                let Some(origin) = origin.as_ref() else { return Ok(false); };
+                let mut pull = |features| {
+                    let key = fleet_snapshot_key(program, builder.isa, features);
+                    origin.read_verified(cx, launch.clock, key, alloc, |tag, bytes| {
+                        if tag != ReservedTag::Drive.tag() {
+                            return Err("fleet snapshot has the wrong record tag");
+                        }
+                        hydrate_fleet_pgo(lent, program, builder.isa, bytes, alloc, &mut fleet_stats, &mut fleet_warmed)
+                    })
+                };
+                let portable = portable_opt_machine(builder.isa).features;
+                let exact = pull(machine.features)?;
+                if !exact && portable != machine.features {
+                    return pull(portable);
+                }
+                Ok(exact)
+            });
+            if let Err(why) = pulled {
+                fleet_stats.rejected_untrusted = fleet_stats.rejected_untrusted.max(1);
+                err.line(cx, format_args!("blaze run fleet PGO: {why} ({fleet_stats})")).map_err(OwnError::Out)?;
+                return Err(OwnError::FleetJumpStart(why));
+            }
+        }
+        if let Some(key) = overrides.pgo_key {
+            let record = crate::pgo_store::load_pgo_record(lent, &key).map_err(OwnError::Pgo)?;
+            let plan = crate::pgo_store::WitnessSpecializationPlanner::new(
+                record.as_ref().map(|(_, record)| record), crate::pgo_store::PGO_OPT_PROMOTE_THRESHOLD, 64, alloc,
+            );
+            {
+                let mut digest = blaze_ids::Hasher::new("blaze witness profiling plan 3");
+                digest.id(builder.producer.id());
+                for context in plan.selected() {
+                    digest.id(&context.caller_body_digest);
+                    digest.id(&context.callee_body_digest);
+                    digest.id(&context.type_arg_shape_digest);
+                }
+                let digest = digest.finish();
+                use blaze_ids::producer::{Producers, Row};
+                builder.producer = Producers::of_code(&[], &[(Row::CodeBuilder, digest.0)]).get();
+                let mut start = blaze_ids::Hasher::new("blaze witness specialization start list 1");
+                start.id(&today.name.id());
+                start.id(&digest);
+                today.name = start_list::ListName::of(&start.finish());
+                front.set_witness_specializations(builder, plan.selected());
+            }
+        }
         let producer_id = crate::producers::lto_producer_id(&builder);
         let tier_arena = Arena::new(bstd::mem::Tag::Other);
         let front = TierUpFront::new(front, lent, builder.isa, machine, producer_id, alloc);
@@ -2275,6 +2575,14 @@ pub(crate) fn run_own<'h, F: Front<Maker = crate::run_parent::VerifiedRunMaker<'
             hot_opt_symbols.push(sym);
         }
     });
+    let mut call_contexts = Vec::new_in(alloc);
+    if overrides.pgo_key.is_some() {
+        tier_table.for_each_counted_slot(|sym, calls| {
+            if let Some(context) = lazy.witness_call_context(sym) {
+                call_contexts.push((context, u64::from(calls)));
+            }
+        });
+    }
     // The walk is over: what the code store served and made is final (the program root's half).
     drop(lazy);
     // A stderr line that fails before the run's own outcome is read is kept, not `?`-returned
@@ -2297,6 +2605,10 @@ pub(crate) fn run_own<'h, F: Front<Maker = crate::run_parent::VerifiedRunMaker<'
     for &(ptr, rec) in opt_cas_keys.iter() {
         walked.push(ptr);
         walked.push(rec);
+    }
+    if fleet_stats.pgo_hits != 0 {
+        fleet_stats.count_used(&fleet_warmed, &pre_opt_cas_keys, &opt_cas_keys);
+        err.line(cx, format_args!("blaze run fleet PGO: {fleet_stats}")).map_err(OwnError::Out)?;
     }
     for &key in blzlir_cas_keys.iter() {
         walked.push(key);
@@ -2408,11 +2720,8 @@ pub(crate) fn run_own<'h, F: Front<Maker = crate::run_parent::VerifiedRunMaker<'
     // A clean run stays quiet on stderr so its output is the program's alone (`run_output.rs`);
     // the profile always records `{tally}`.
     let _ = tally;
-    // Persist cross-run weighted `BPG1` PGO profile from real observed per-slot call counts
-    // (`observed_heat`) and opt-promoted / hot bodies (`JIT_HOT_BODY_WEIGHT`), rooting both the
-    // pointer and the record under the program's CAS root.
-    // On a 100% warm hit with an existing `BPG1` record and no newly hot symbols, skip rewriting
-    // `BPG1` while keeping both keys rooted under `walked`.
+    // Keep observed slot counts and attributable witness contexts in BPG3.
+    // A fully warm run with no new observations can keep the previous profile.
     let mut final_pgo_rec = existing_pgo_rec;
     let mut final_home_blzpgo_digest = home_blzpgo_digest;
     if let Some(pgo_key) = overrides.pgo_key {
@@ -2421,6 +2730,7 @@ pub(crate) fn run_own<'h, F: Front<Maker = crate::run_parent::VerifiedRunMaker<'
         let has_external_blzpgo = overrides.external_blzpgo.is_some();
         if warm_boot_unchanged
             && !observed_new_hot
+            && call_contexts.is_empty()
             && !has_external_blzpgo
             && let Some(rec_key) = existing_pgo_rec
         {
@@ -2433,11 +2743,12 @@ pub(crate) fn run_own<'h, F: Front<Maker = crate::run_parent::VerifiedRunMaker<'
                     call_counts.push((sym, calls));
                 }
             });
-            match crate::pgo_store::record_jit_pgo_call_counts(
+            match crate::pgo_store::record_jit_pgo_observations(
                 lent,
                 &pgo_key,
                 call_counts.as_slice(),
                 hot_opt_symbols.as_slice(),
+                call_contexts.as_slice(),
                 alloc,
             ) {
                 Ok(Some((ptr_key, rec_key))) => {
@@ -2561,6 +2872,24 @@ pub(crate) fn run_own<'h, F: Front<Maker = crate::run_parent::VerifiedRunMaker<'
     // The program's code and its list, named by the program root (per program, request shape
     // and user, store/roots.rs) for the next run from any checkout: the start list's keys and
     // the walk's, one index, one root.
+    #[cfg(feature = "publish")]
+    if ran.status == 0
+        // The pre-run profile selected the code's contexts and therefore its producer key.
+        && let (Some(program), Some(profile)) = (overrides.pgo_key, existing_pgo_rec)
+        && let Some(path) = own_var(env, "BLAZE_REMOTE_CACHE_FLEET_OUTPUT")?
+    {
+        let seed = own_var(env, "BLAZE_CACHE_SIGNING_SEED")?
+            .ok_or(OwnError::FleetJumpStart("fleet publication requires BLAZE_CACHE_SIGNING_SEED"))?;
+        let signer = blaze_remote::Signer::from_hex("the fleet signing seed", seed)
+            .map_err(|_| OwnError::FleetJumpStart("fleet signing seed is invalid"))?;
+        let path = Path::new(path).map_err(|_| OwnError::FleetJumpStart("fleet publication path is invalid"))?;
+        let output = fs.open_dir(cx, &path).map_err(|_| OwnError::FleetJumpStart("fleet publication folder could not be opened"))?;
+        let mut pairs = Vec::new_in(alloc);
+        pairs.extend_from_slice(&pre_opt_cas_keys);
+        pairs.extend_from_slice(&opt_cas_keys);
+        publish_fleet_pgo(cx, &output, &signer, lent, fleet_snapshot_key(program, builder.isa, machine.features), profile, &pairs, alloc)
+            .map_err(OwnError::FleetJumpStart)?;
+    }
     match crate::store::roots::keep_program(lent, &today, list, &walked) {
         Ok((_rooted, kept)) if kept.stale_rows > 0 => {
             err.line(cx, format_args!("blaze run: {} start-list rows name code the store no longer holds; the next run builds them again", kept.stale_rows)).map_err(OwnError::Out)?;
@@ -3142,6 +3471,7 @@ bstd::soa::soa! {
         tier: TierName => tiers / tiers_mut,
         pgo_weight: u64 => pgo_weights / pgo_weights_mut,
         observed_heat: u32 => observed_heats / observed_heats_mut,
+        counted_calls: u32 => counted_calls / counted_calls_mut,
         promoted_idx: u32 => promoted_indices / promoted_indices_mut,
     }
 }
@@ -3199,6 +3529,7 @@ impl<'id, 't> SymbolTierTable<'id, 't> {
                 tier: TierName::Fast,
                 pgo_weight: 0,
                 observed_heat: 0,
+                counted_calls: 0,
                 promoted_idx: PROMOTED_NONE,
             },
         );
@@ -3353,6 +3684,19 @@ impl<'id, 't> SymbolTierTable<'id, 't> {
         }
     }
 
+    fn record_call_count<A: Allocator>(
+        &mut self,
+        alloc: &BrandedAlloc<'id, A>,
+        sym: [u8; 32],
+        calls: u32,
+    ) {
+        self.record_heat(alloc, sym, calls);
+        if let Some(row) = self.row_of(&sym) {
+            let count = &mut self.cols.counted_calls_mut()[row];
+            *count = (*count).max(calls);
+        }
+    }
+
     #[cfg(test)]
     #[inline]
     fn observed_heat(&self, sym: &[u8; 32]) -> u32 {
@@ -3416,6 +3760,14 @@ impl<'id, 't> SymbolTierTable<'id, 't> {
         for i in 0..self.cols.len() {
             if heats[i] > 0 {
                 f(syms[i], heats[i]);
+            }
+        }
+    }
+
+    fn for_each_counted_slot(&self, mut f: impl FnMut([u8; 32], u32)) {
+        for (&symbol, &calls) in self.cols.symbols().iter().zip(self.cols.counted_calls()) {
+            if calls > 0 {
+                f(symbol, calls);
             }
         }
     }
@@ -6328,7 +6680,7 @@ where
                                                         &mut new_cached_ready,
                                                     );
                                                 }
-                                                tier_table.record_heat(brand_alloc, sym.0, calls);
+                                                tier_table.record_call_count(brand_alloc, sym.0, calls);
                                             }
                                         }
                                     }
@@ -8128,6 +8480,177 @@ mod tests {
             assert_eq!(received, JOBS);
             assert_eq!(sum, (0..JOBS).sum::<u64>(), "every job 0..1000 must complete exactly once");
         });
+    }
+
+    fn fleet_test_code_record(alloc: Alloc<'_>) -> Vec<u8, Alloc<'_>> {
+        use blaze_tier::record::{Emitted, Reloc, RelocKind, encode, seal};
+
+        let mut emitted = Emitted::new_in(alloc);
+        emitted.code.extend_from_slice(&0x1400_0000u32.to_le_bytes()); // b
+        emitted.code.extend_from_slice(&0xd65f_03c0u32.to_le_bytes()); // ret
+        emitted.relocs.push(Reloc {
+            at: 0,
+            in_relro: false,
+            kind: RelocKind::Branch26,
+            target: blaze_code::record::OWN_CODE,
+            addend: 4,
+        });
+        let mut code = Vec::new_in(alloc);
+        encode(&seal(emitted).expect("seal relocatable code"), &mut code);
+        code
+    }
+
+    #[test]
+    fn fleet_pgo_signed_round_trip_is_visible_to_the_first_optimized_lookup() {
+        use blaze_cas::plain::{Liveness, Settings as StoreSettings};
+        use blaze_core::FileName;
+        use blaze_core::sim::{Faults, Sim};
+        use blaze_remote::read::{Ed25519Keys, Limits, Object, Origin, OriginError, Reader, Sealed, fetch};
+        use crate::pgo_store::{CallContextKey, WitnessSpecializationPlanner};
+        use crate::store::plain_place::{Facts, config, open};
+
+        struct Publication<'a>(&'a [Sealed<'a>]);
+
+        impl Origin for Publication<'_> {
+            fn read(&mut self, object: &Object, at: u64, into: &mut [u8], _: u64) -> Result<usize, OriginError> {
+                let entry = self.0.iter().find(|entry| &entry.object == object).ok_or(OriginError::Missing)?;
+                let start = (at as usize).min(entry.bytes.len());
+                let end = start + into.len().min(entry.bytes.len() - start);
+                into[..end - start].copy_from_slice(&entry.bytes[start..end]);
+                Ok(end - start)
+            }
+        }
+
+        let alloc = blaze_own::testing::heap().alloc();
+        let store = |seed| {
+            let mut cfg = config(
+                FileName::new("store").expect("dir"),
+                &StoreSettings { trusted_writer: crate::store::TRUSTED_BUILDER, ..StoreSettings::default() },
+                Facts { boot: Some(1), nonce: seed },
+                alloc,
+            );
+            cfg.liveness = Liveness::Reached;
+            open(Sim::new(seed, Faults::default()), cfg, alloc).expect("open fleet store")
+        };
+        let source = store(317);
+        let target = store(319);
+        let program = CasKey(ContentId([1; 32]));
+        let context = CallContextKey {
+            caller_body_digest: ContentId([6; 32]),
+            callee_body_digest: ContentId([2; 32]),
+            type_arg_shape_digest: ContentId([7; 32]),
+        };
+        let (_, profile) = crate::pgo_store::record_jit_pgo_observations(
+            &source, &program, &[([2; 32], 12)], &[], &[(context, 800)], alloc,
+        ).expect("write profile").expect("profile produced");
+        let isa = Isa { arch: blaze_emit::Arch::Arm64, os: Os::MacOs, lse: true };
+        let ptr = opt_ptr_key([2; 32], [3; 32], isa, 1);
+        let code = fleet_test_code_record(alloc);
+        let pair = save_opt_cas(&source, ptr, &code).expect("save optimized code");
+        let snapshot = fleet_snapshot_key(program, isa, 1);
+        let signer = blaze_remote::Signer::from_seed(&[4; 32]);
+        let objects = seal_fleet_pgo(&signer, &source, snapshot, profile, &[pair], alloc)
+            .expect("seal fleet publication");
+        let wrong_ledger = blaze_remote::trust::Ledger::new(alloc);
+        let wrong_keys = [blaze_remote::Signer::from_seed(&[5; 32]).public()];
+        let wrong_check = Ed25519Keys { namespace: Namespace::PUBLIC, keys: &wrong_keys, ledger: &wrong_ledger };
+        let mut refused = Reader::new_in(Namespace::PUBLIC, &wrong_check, Limits::PUBLISHED, alloc);
+        fetch(&mut refused, &mut Publication(&objects), &mut || 0, &[snapshot], alloc)
+            .expect("read publication with a mismatched trust key");
+        assert!(refused.found(0).is_none());
+        assert!(matches!(
+            refused.answer(0),
+            blaze_remote::read::Answer::Unfetched(blaze_remote::read::Unfetched::Refused(
+                blaze_remote::read::Refused::Signature { .. },
+            )),
+        ));
+
+        let ledger = blaze_remote::trust::Ledger::new(alloc);
+        let keys = [signer.public()];
+        let check = Ed25519Keys { namespace: Namespace::PUBLIC, keys: &keys, ledger: &ledger };
+        let mut reader = Reader::new_in(Namespace::PUBLIC, &check, Limits::PUBLISHED, alloc);
+        fetch(&mut reader, &mut Publication(&objects), &mut || 0, &[snapshot], alloc)
+            .expect("fetch signed fleet publication");
+        assert!(load_opt_cas(&target, ptr).expect("cold lookup").is_none());
+        assert!(crate::pgo_store::load_pgo(&target, &program).expect("cold PGO").is_none());
+
+        let mut stats = FleetJumpStartStats::default();
+        let mut warmed = Vec::new_in(alloc);
+        hydrate_fleet_pgo(
+            &target, program, isa, reader.found(0).expect("verified publication"), alloc, &mut stats, &mut warmed,
+        ).expect("hydrate fleet publication");
+        let (used_ptr, used_rec, used) = load_opt_cas_for_machine(&target, [2; 32], [3; 32], isa, 1)
+            .expect("first lookup").expect("Tier-1 hit");
+        assert_eq!(used, code.as_slice());
+        assert_eq!(read_record(used).expect("relocatable Tier-1 record").relocs(), 1);
+        stats.count_used(&warmed, &[(used_ptr, used_rec)], &[(used_ptr, used_rec)]);
+        assert_eq!(stats.jump_start_hits, 1);
+        assert_eq!(stats.pgo_hits, 1);
+        let (imported_key, imported) = crate::pgo_store::load_pgo_record(&target, &program)
+            .expect("warm PGO").expect("profile");
+        assert_eq!(imported_key, profile);
+        assert_eq!(WitnessSpecializationPlanner::new(Some(&imported), 800, 1, alloc).selected(), &[context]);
+    }
+
+    #[test]
+    fn fleet_pgo_rejects_tampered_payloads_before_persisting_any_record() {
+        use blaze_cas::plain::{Liveness, Settings as StoreSettings};
+        use blaze_core::FileName;
+        use blaze_core::sim::{Faults, Sim};
+        use crate::store::plain_place::{Facts, config, open};
+
+        let alloc = blaze_own::testing::heap().alloc();
+        let store = |seed| {
+            let mut cfg = config(
+                FileName::new("store").expect("dir"),
+                &StoreSettings::default(),
+                Facts { boot: Some(1), nonce: seed },
+                alloc,
+            );
+            cfg.liveness = Liveness::Reached;
+            open(Sim::new(seed, Faults::default()), cfg, alloc).expect("open fleet store")
+        };
+        let source = store(315);
+        let target = store(316);
+        let program = CasKey(ContentId([1; 32]));
+        let (_, profile) = crate::pgo_store::record_jit_pgo_call_counts(
+            &source, &program, &[([3; 32], 12)], &[], alloc,
+        ).expect("write profile").expect("profile produced");
+        let pgo = source.get(&profile).expect("read profile").expect("profile exists").bytes;
+        let ptr = CasKey(ContentId([4; 32]));
+        let code = fleet_test_code_record(alloc);
+        let isa = Isa { arch: blaze_emit::Arch::Arm64, os: Os::MacOs, lse: true };
+        let code_address = CasKey(ContentId::of(OPT_CODE_REC_DOMAIN, code.as_slice()));
+        let mut snapshot = Vec::new_in(alloc);
+        snapshot.extend_from_slice(b"BZFLPG01");
+        snapshot.extend_from_slice(&(pgo.len() as u32).to_le_bytes());
+        snapshot.extend_from_slice(&1u32.to_le_bytes());
+        snapshot.extend_from_slice(&profile.0.0);
+        snapshot.extend_from_slice(pgo);
+        snapshot.extend_from_slice(&ptr.0.0);
+        snapshot.extend_from_slice(&code_address.0.0);
+        snapshot.extend_from_slice(&(code.len() as u32).to_le_bytes());
+        snapshot.extend_from_slice(code.as_slice());
+
+        let mut stats = FleetJumpStartStats::default();
+        let mut warmed = Vec::new_in(alloc);
+        for (byte, error) in [
+            (48 + pgo.len() + 68, "fleet Tier-1 record failed verification"),
+            (48, "fleet BPG3 record failed verification"),
+        ] {
+            snapshot[byte] ^= 1;
+            assert_eq!(
+                hydrate_fleet_pgo(&target, program, isa, &snapshot, alloc, &mut stats, &mut warmed),
+                Err(error),
+            );
+            assert!(target.tag_of(&program).expect("read profile pointer").is_none());
+            assert!(target.tag_of(&ptr).expect("read code pointer").is_none());
+            assert!(target.get(&profile).expect("read profile payload").is_none());
+            assert!(target.get(&code_address).expect("read code payload").is_none());
+            snapshot[byte] ^= 1;
+        }
+        assert!(warmed.is_empty());
+        assert_eq!(stats.rejected_untrusted, 2);
     }
 
     /// Verifies `load_pgo_weights_in` treats absent profiles cleanly as `Ok(None)`, decodes

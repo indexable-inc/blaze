@@ -2065,6 +2065,34 @@ impl HeadCheck for OneKey {
 }
 
 impl NamedOrigin {
+    /// Reads a signed index entry without writing it into the command store.
+    /// The caller checks the record's domain format before it can persist the bytes.
+    pub(crate) fn read_verified(
+        &self,
+        cx: &Cx,
+        clock: &Clock,
+        key: ContentId,
+        alloc: Alloc<'_>,
+        accept: impl FnOnce(blaze_keyed::kind::Tag, &[u8]) -> Result<(), &'static str>,
+    ) -> Result<bool, &'static str> {
+        let mut reader = Reader::new_in(Namespace::PUBLIC, &self.check, Limits::PUBLISHED, alloc);
+        let mut now = || u64::try_from(clock.now().since_start().as_nanos()).unwrap_or(u64::MAX);
+        match &self.at {
+            OriginAt::Folder(folder) => fetch(&mut reader, &mut FolderOrigin { cx, folder }, &mut now, &[key], alloc),
+            OriginAt::Http(at) => fetch(&mut reader, &mut HttpOrigin::new(cx, at, clock), &mut now, &[key], alloc),
+        }
+        .map_err(|_| "fleet cache batch failed")?;
+        match reader.answer(0) {
+            Answer::Found { tag, .. } => {
+                let bytes = reader.found(0).ok_or("fleet cache response lost its verified bytes")?;
+                accept(tag, bytes)?;
+                Ok(true)
+            }
+            Answer::Absent | Answer::Unfetched(Unfetched::Origin { object: Object::Head | Object::Prefix, error: OriginError::Missing }) => Ok(false),
+            _ => Err("fleet cache refused the signed record"),
+        }
+    }
+
     /// The origin the arguments name (main.rs reads them): `--origin` and `--origin-key`
     /// together or neither. What it keeps for the command (its ledger, an `https://` origin's
     /// client) is on `heap`, the process's heap `main` was handed.

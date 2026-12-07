@@ -52,7 +52,7 @@ use super::*;
 use blaze_build::vtable::{MAX_WITNESS_BOUNDS, PolyWitnessBound};
 use blaze_hash::cap::{Map as CapMap, Set as CapSet};
 use blaze_own::cap::{CompactVec, String as CapString, Vec as CapVec};
-use crate::front2::poly_canon::{CanonLevel, OPAQUE_THIN_FOREIGN_KEY, ParamKind, analyze_witness_plan};
+use crate::front2::poly_canon::analyze_witness_plan;
 use crate::guarded::{Covariant, dedup_sorted, format_into, guard};
 
 #[cfg(any(test, feature = "testing"))]
@@ -70,7 +70,8 @@ use crate::front2::const_at::{ConstNeed, ConstTable, Needs};
 use crate::front2::coroutines::Coroutines;
 use crate::front2::program::lazy::LazyRefusal;
 use super::lay_states::{LaidOnly, Lay, forget_laid_in, lay_and_build_one, lay_only, roots_of_instance, unchecked_owner};
-use crate::symbols::{decode_instance, encode_instance, fn_symbol_of_name, vtable_symbol};
+use crate::symbols::{append_witness_context, decode_instance, encode_instance, fn_symbol_of_name, vtable_symbol, witness_specialization_context};
+pub use crate::symbols::CallContextKey;
 use blaze_core::wait::Clock as _;
 use crate::front2::poly_canon::{
     AdtDefInput, AdtParamUse, AnalysisFacts, ArgInfo, CanonLevel, FnAnalysis, NoFacts,
@@ -82,7 +83,6 @@ use crate::front2::program::lazy::shared::{SharedKeyOrigin, SharedPolyItem};
 
 /// The most closure owners one ensure follows (rule 18).
 const MOST_OWNERS: usize = 4096;
-
 
 /// Whole-program demand-driven cross-function LIR inlining and LTO for `blaze export`.
 #[path = "export_lto.rs"]
@@ -1700,8 +1700,13 @@ fn run_instance_loop<'a, 'f, P: FrontEnd, T: Typing<P>, A: core::alloc::Allocato
         BuildSink::Entry { lir_capture: Some(EntryLirCapture { mode: EmitMode::Full, .. }), .. } => PolySink::Entry(1),
         BuildSink::Entry { lir_capture: Some(EntryLirCapture { mode: EmitMode::LirOnly, .. }), .. } => PolySink::Entry(2),
     };
-    let poly_plan = prepare_poly_instance_reuse(program, typing, core, checks, i, tabled, instance, poly_sink, fn_alloc)?;
-    let witness_trampoline = if matches!(poly_sink, PolySink::Entry(0 | 1))
+    let concrete = witness_specialization_context(name).is_some();
+    let poly_plan = if concrete {
+        PolyReusePlan::Direct { count_unique: true }
+    } else {
+        prepare_poly_instance_reuse(program, typing, core, checks, i, tabled, instance, poly_sink, fn_alloc)?
+    };
+    let witness_trampoline = if !concrete && matches!(poly_sink, PolySink::Entry(0 | 1))
         && matches!(poly_plan, PolyReusePlan::Direct { .. })
     {
         prepare_witness_trampoline_plan(program, core, i, tabled, instance, fn_alloc)?
@@ -4627,6 +4632,10 @@ impl<'a> Reach<'a> {
     fn declare(&mut self, tabled: ItemKey, callee: Instance, ground: &PortableTys<'_>, alloc: Alloc<'_>) -> Result<blaze_code::record::Symbol, crate::symbols::SymbolError> {
         self.scratch.clear();
         encode_instance(callee.item, callee.args, ground.view(), alloc, &mut self.scratch)?;
+        Ok(self.declare_encoded(tabled))
+    }
+
+    fn declare_encoded(&mut self, tabled: ItemKey) -> blaze_code::record::Symbol {
         let symbol = fn_symbol_of_name(&self.scratch);
         with alloc = *self.scratch.allocator() {
             if self.seen.insert((tabled, symbol.0)) {
@@ -4635,7 +4644,7 @@ impl<'a> Reach<'a> {
                 self.rows.push((tabled, at, self.scratch.len() as u32));
             }
         }
-        Ok(symbol)
+        symbol
     }
 }
 
@@ -4775,6 +4784,35 @@ fn name_ref<'p, 'f, P: FrontEnd>(
         return Ok(Named1::C(target.symbol));
     }
     if bodied(program, asking.checked(), c) {
+        if callee.args != List::EMPTY && !is_ctor && matches!(target.kind, FnKind::Free | FnKind::Impl(_))
+            && let Some(shared) = program.shared_front()
+            && (shared.profiles_witness_calls() || !shared.witness_specializations().is_empty())
+            && let (Some(caller), Some(target_text)) = (program.item_text(i), program.item_text(c))
+        {
+            let caller_body_digest = crate::code_records::body_digest(caller, None);
+            let selected = shared.witness_specializations();
+            let first = selected.partition_point(|context| context.caller_body_digest < caller_body_digest);
+            if shared.profiles_witness_calls()
+                || selected.get(first).is_some_and(|context| context.caller_body_digest == caller_body_digest)
+            {
+                reach.scratch.clear();
+                encode_instance(callee.item, callee.args, ground.view(), alloc, &mut reach.scratch)
+                    .map_err(|e| named(e, callee, &*ground))?;
+                let context = CallContextKey {
+                    caller_body_digest,
+                    callee_body_digest: crate::code_records::body_digest(target_text, None),
+                    type_arg_shape_digest: ContentId::of("blaze witness type argument shape 1", &reach.scratch[16..]),
+                };
+                let specialized = selected.binary_search(&context).is_ok();
+                if (specialized || shared.profiles_witness_calls())
+                    && matches!(cached_witness_free_poly_plan(program, asking.front.cache, callee.item, c, alloc, &name)?,
+                        WitnessFreePlan::Usage { shared_witness_eligible: true, .. })
+                {
+                    append_witness_context(&mut reach.scratch, context, specialized);
+                    return Ok(Named1::Instance(reach.declare_encoded(target.key)));
+                }
+            }
+        }
         let callee = match canonicalize_callee(
             program,
             asking,
