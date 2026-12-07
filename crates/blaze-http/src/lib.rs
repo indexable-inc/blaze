@@ -111,6 +111,8 @@ pub mod roots;
 mod tls;
 
 #[cfg(test)]
+mod test_cert;
+#[cfg(test)]
 mod tests;
 
 pub use blaze_h1::Range;

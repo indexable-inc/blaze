@@ -38,3 +38,15 @@ unused binding, the code is tidied (`Err(_)`, `let _ =` on qlog's emit, a plain 
 Why: blaze drops `tracing` (docs/plan/observe/no-tracing.md); blaze does not record
 third-party logs, so the sites go rather than move to `blaze-trace`. A disabled `tracing` site
 evaluates nothing, so deleting one is the behaviour blaze had with no subscriber.
+
+### 0002-blaze-pqc-no-thiserror
+
+What: adds `blaze-pqc` and `rustls-blaze-pqc` features (`src/crypto/blaze_pqc.rs`) implementing
+`HmacKey`, `HandshakeTokenKey`, `AeadKey`, and RFC 9001 Retry Integrity Tag AES-128-GCM over pure
+Rust `blaze-pqc` with zero `ring` dependency; drops `thiserror` (replacing the 11 derives with
+manual `Display` + `Error` impls) and unused `wasm32` target dependencies (`ring`, `web-time`,
+`getrandom/wasm_js`, `rustls-pki-types/web`).
+
+Why: eliminates `ring`, `thiserror`/`thiserror-impl`, `syn`, `quote`, `proc-macro2`, and
+`wasm-bindgen` from the workspace `Cargo.lock` so QUIC builds with zero C/asm crypto and zero
+proc-macros.

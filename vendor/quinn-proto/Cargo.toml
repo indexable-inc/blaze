@@ -51,8 +51,9 @@ aws-lc-rs-fips = [
     "aws-lc-rs?/fips",
 ]
 bloom = ["dep:fastbloom"]
+blaze-pqc = ["dep:blaze-pqc"]
 default = [
-    "rustls-ring",
+    "rustls-blaze-pqc",
     "log",
     "bloom",
 ]
@@ -69,6 +70,11 @@ rustls-aws-lc-rs = [
 rustls-aws-lc-rs-fips = [
     "rustls-aws-lc-rs",
     "aws-lc-rs-fips",
+]
+rustls-blaze-pqc = [
+    "dep:rustls",
+    "rustls?/blaze-pqc",
+    "blaze-pqc",
 ]
 rustls-log = ["rustls?/logging"]
 rustls-ring = [
@@ -90,6 +96,10 @@ optional = true
 version = "1.9"
 optional = true
 default-features = false
+
+[dependencies.blaze-pqc]
+path = "../../crates/blaze-pqc"
+optional = true
 
 [dependencies.bytes]
 version = "1"
@@ -132,9 +142,6 @@ optional = true
 [dependencies.slab]
 version = "0.4.6"
 
-[dependencies.thiserror]
-version = "2.0.3"
-
 [dependencies.tinyvec]
 version = "1.1"
 features = [
@@ -156,22 +163,6 @@ version = "0.14"
 
 [dev-dependencies.wasm-bindgen-test]
 version = "0.3.45"
-
-[target.'cfg(all(target_family = "wasm", target_os = "unknown"))'.dependencies.getrandom]
-version = "0.4"
-features = ["wasm_js"]
-default-features = false
-
-[target.'cfg(all(target_family = "wasm", target_os = "unknown"))'.dependencies.ring]
-version = "0.17"
-features = ["wasm32_unknown_unknown_js"]
-
-[target.'cfg(all(target_family = "wasm", target_os = "unknown"))'.dependencies.rustls-pki-types]
-version = "1.7"
-features = ["web"]
-
-[target.'cfg(all(target_family = "wasm", target_os = "unknown"))'.dependencies.web-time]
-version = "1"
 
 [lints.rust.unexpected_cfgs]
 level = "warn"

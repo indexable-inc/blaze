@@ -536,9 +536,7 @@ objc2-core-video = { version = "0.3.2", default-features = false, features = ["s
 objc2-video-toolbox = { version = "0.3.2", default-features = false, features = ["std", "objc2", "VTBase", "VTErrors", "VTSession", "VTCompressionSession", "VTCompressionProperties", "objc2-core-media", "objc2-core-video"] }
 parser = { path = "crates/parser", version = "0.0.0" }
 paths = { path = "crates/paths", version = "0.0.0" }
-quinn-proto = { version = "0.11.19", default-features = false, features = ["rustls-ring"] }
-rcgen = { version = "0.14.10", default-features = false, features = ["ring"] }
-ring = "0.17"
+quinn-proto = { version = "0.11.19", default-features = false, features = ["rustls-blaze-pqc"] }
 rustc_lexer = { path = "crates/rustc_lexer" }
 rustls = { version = "0.23", default-features = false, features = ["std", "tls12", "blaze-pqc"] }
 scripts = { path = "scripts" }
