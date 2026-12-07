@@ -29,7 +29,7 @@ prepare_inputs() {
   bounded 300 "$BLAZE_SCRIPTS/library_archive" "{\"command\": \"archive\", \"out\": \"$library\"}" \
     >"$RUNNER_TEMP/library_archive.log" 2>&1 &
   local lib_pid=$!
-  bounded 300 "$BLAZE_SCRIPTS/toolchain_cut" "{\"tree\": \".\", \"targets\": [\"aarch64-apple-darwin\", \"aarch64-unknown-linux-gnu\", \"x86_64-unknown-linux-gnu\", \"wasm64-blaze-wasip1\"], \"registry\": \"$RUNNER_TEMP/crate-cache\", \"sources\": \"$HOME/.blaze/sources\", \"shelf\": \"$shelf\", \"write_pin\": false, \"check\": false, \"macro_side\": true, \"fetch\": true}" \
+  bounded 300 "$BLAZE_SCRIPTS/toolchain_cut" "{\"tree\": \".\", \"registry\": \"$RUNNER_TEMP/crate-cache\", \"sources\": \"$HOME/.blaze/sources\", \"shelf\": \"$shelf\", \"fetch\": true}" \
     >"$RUNNER_TEMP/toolchain_cut.log" 2>&1 &
   local shelf_pid=$!
   wait "$lib_pid" || lib_rc=$?

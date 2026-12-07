@@ -313,6 +313,34 @@ fn is_toolchain_input(path: &str, bstd_dirs: &[String]) -> bool {
     bstd_dirs.iter().any(|dir| path.strip_prefix(dir.as_str()).is_some_and(|rest| rest.starts_with('/')))
 }
 
+fn pin_refresh_range(root: &Path) -> Option<String> {
+    let log = blaze_script::run(
+        &["git", "log", "-n", "1", "--format=%H", "--", "crates/blaze-toolchain/PINNED"],
+        root,
+    )
+    .unwrap_or_else(|e| blaze_script::fail("toolchain_pin", &e));
+    if log.status != 0 {
+        return None;
+    }
+    let pin_commit = log.out().trim();
+    if pin_commit.is_empty() {
+        return None;
+    }
+    Some(format!("{pin_commit}..HEAD"))
+}
+
+fn diff_changed_paths(root: &Path, range: &str) -> Vec<String> {
+    let diff = blaze_script::run(&["git", "diff", "--name-only", range], root)
+        .unwrap_or_else(|e| blaze_script::fail("toolchain_pin", &e));
+    if diff.status != 0 {
+        blaze_script::fail(
+            "toolchain_pin",
+            &format!("git diff --name-only {range} failed: {}", diff.err().trim()),
+        );
+    }
+    diff.out().lines().map(str::trim).filter(|l| !l.is_empty()).map(str::to_owned).collect()
+}
+
 fn check_toolchain_pin(root_str: &str, base: Option<&str>) {
     let root = Path::new(root_str);
     let pin_path = root.join("crates/blaze-toolchain/PINNED");
@@ -323,44 +351,35 @@ fn check_toolchain_pin(root_str: &str, base: Option<&str>) {
         blaze_script::fail("toolchain_pin", &format!("crates/blaze-toolchain/PINNED ({pinned:?}) must be 64 lower-case hex digits"));
     }
 
+    let mut range = match base {
+        Some(b) => format!("{b}..HEAD"),
+        None => match pin_refresh_range(root) {
+            Some(r) => r,
+            None => return,
+        },
+    };
+
+    let mut changed = diff_changed_paths(root, &range);
+    if base.is_some() && changed.iter().any(|p| p == "crates/blaze-toolchain/PINNED") {
+        // A refresh covers changes through its commit. Check for input changes after it.
+        let Some(after_pin) = pin_refresh_range(root) else {
+            return;
+        };
+        range = after_pin;
+        changed = diff_changed_paths(root, &range);
+    }
     let bstd_dirs = collect_bstd_dirs(root);
     if bstd_dirs.is_empty() {
         blaze_script::fail("toolchain_pin", "failed to resolve default blaze-std crate closure");
     }
-
-    let range = match base {
-        Some(b) => format!("{b}..HEAD"),
-        None => {
-            let log = blaze_script::run(&["git", "log", "-n", "1", "--format=%H", "--", "crates/blaze-toolchain/PINNED"], root)
-                .unwrap_or_else(|e| blaze_script::fail("toolchain_pin", &e));
-            if log.status != 0 {
-                return;
-            }
-            let pin_commit = log.out().trim().to_owned();
-            if pin_commit.is_empty() {
-                return;
-            }
-            format!("{pin_commit}..HEAD")
-        }
-    };
-
-    let diff = blaze_script::run(&["git", "diff", "--name-only", &range], root)
-        .unwrap_or_else(|e| blaze_script::fail("toolchain_pin", &e));
-    if diff.status != 0 {
-        blaze_script::fail("toolchain_pin", &format!("git diff --name-only {range} failed: {}", diff.err().trim()));
-    }
-    let text = diff.out();
-    let changed: Vec<&str> = text.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
-    if base.is_some() && changed.contains(&"crates/blaze-toolchain/PINNED") {
-        return;
-    }
-    let stale: Vec<&str> = changed.into_iter().filter(|p| is_toolchain_input(p, &bstd_dirs)).collect();
+    let stale: Vec<&str> =
+        changed.iter().map(String::as_str).filter(|p| is_toolchain_input(p, &bstd_dirs)).collect();
     if !stale.is_empty() {
         let preview: Vec<&str> = stale.iter().copied().take(20).collect();
         blaze_script::fail(
             "toolchain_pin",
             &format!(
-                "crates/blaze-toolchain/PINNED ({}) is stale: {} toolchain input file(s) changed in {range} without refreshing PINNED:\n  {}\nrefresh via: blaze run -q -p scripts-release --bin toolchain_cut -- '{{\"tree\": \".\", \"targets\": [\"aarch64-apple-darwin\", \"aarch64-unknown-linux-gnu\", \"x86_64-unknown-linux-gnu\", \"wasm64-blaze-wasip1\"], \"shelf\": \"/tmp/tc-shelf\", \"write_pin\": true, \"macro_side\": true, \"fetch\": true}}'",
+                "crates/blaze-toolchain/PINNED ({}) is stale: {} toolchain input file(s) changed in {range} without refreshing PINNED:\n  {}\nrefresh via: blaze run -q -p scripts-release --bin toolchain_cut -- '{{\"tree\": \".\", \"shelf\": \"/tmp/tc-shelf\", \"registry\": \"/tmp/tc-registry\", \"write_pin\": true, \"fetch\": true}}'",
                 &pinned[..12],
                 stale.len(),
                 preview.join("\n  "),
