@@ -778,8 +778,7 @@ fn own_heads<'n>(toks: &[Tok<'_>], names: &[&'n str]) -> BTreeSet<&'n str> {
                     || (sep_at(toks, at + 1) && word_at(toks, at + 3).is_some_and(|w| matches!(w, "std" | "core" | "alloc")));
                 let end = (at + 1..toks.len()).find(|n| toks[*n].kind == TokenKind::Semi).unwrap_or(toks.len());
                 for n in at + 1..end {
-                    let leaf = matches!(kind_at(toks, n + 1), Some(TokenKind::Comma | TokenKind::CloseBrace | TokenKind::Semi))
-                        || word_at(toks, n + 1) == Some("as");
+                    let leaf = matches!(kind_at(toks, n + 1), Some(TokenKind::Comma | TokenKind::CloseBrace | TokenKind::Semi));
                     if !from_std
                         && leaf
                         && let Some(name) = word_at(toks, n).and_then(|w| names.iter().find(|m| **m == w))
@@ -1313,6 +1312,7 @@ fn adt_stores_allocator(toks: &[Tok<'_>], at: usize, kind_word: &str) -> bool {
 /// Each site of the marked tokens `toks`, in a crate whose allowed statics are `allowed`.
 fn sites_of(toks: &[Tok<'_>], allowed: &BTreeSet<String>) -> Vec<FileSite> {
     let own = own_heads(toks, &["fs"]);
+    let own_types = own_heads(toks, &["Vec", "Box", "String"]);
     let allows = |name: Option<&str>| name.is_some_and(|it| allowed.contains(it));
     let locks = lock_spans(toks);
     let mut out = Vec::new();
@@ -1395,7 +1395,23 @@ fn sites_of(toks: &[Tok<'_>], allowed: &BTreeSet<String>) -> Vec<FileSite> {
             }
         }
         if next_open && prev_word.is_some_and(|p| IMPLICIT_CALLS.contains(&(p, word))) {
-            push(What::Implicit);
+            let p = prev_word.unwrap_or("");
+            // Skip unified `using alloc` containers (`blaze_own::cap::Vec::new()`, or bare `Vec::new()`
+            // when `Vec` is imported from non-`std`/`alloc`/`core` like `blaze_own::cap::Vec`).
+            let qualified = at >= 5 && sep_at(toks, at - 5);
+            let is_own_cap = if qualified {
+                // Walk back through `::` segments to the path head.
+                let mut head_idx = at - 3;
+                while head_idx >= 3 && sep_at(toks, head_idx - 2) {
+                    head_idx -= 3;
+                }
+                word_at(toks, head_idx).is_some_and(|h| !matches!(h, "std" | "alloc" | "core"))
+            } else {
+                own_types.contains(p)
+            };
+            if !is_own_cap {
+                push(What::Implicit);
+            }
         }
         if macro_call && !after_dot && !after_def && IMPLICIT_MACROS.contains(&word) {
             push(What::Implicit);
@@ -2489,6 +2505,18 @@ pub(super) fn selftest() {
         let sites = shipped(&scan_tokens(text, false, false));
         let got = sites.iter().filter(|it| it.1 == What::Io).count();
         expect(got == io, &format!("{text:?}: {got} IO sites, wanted {io}"));
+    }
+    // Unified `using alloc` containers (`blaze_own::cap::{Vec, String, Box}`) are not `What::Implicit`,
+    // while bare unimported `Vec::new()` and `std::vec::Vec::new()` still are.
+    for (text, implicit) in [
+        ("use blaze_own::cap::{Vec, String, Box};\nfn f() { let _ = (Vec::new(), String::new(), Box::new(1)); }\n", 0),
+        ("fn f() { let _ = blaze_own::cap::Vec::new(); }\n", 0),
+        ("use blaze_own::cap::Vec;\nfn f() { let _ = std::vec::Vec::new(); }\n", 1),
+        ("use blaze_own::cap::Vec as CapVec;\nfn f() { let _ = Vec::new(); }\n", 1),
+    ] {
+        let sites = shipped(&scan_tokens(text, false, false));
+        let got = sites.iter().filter(|it| it.1 == What::Implicit).count();
+        expect(got == implicit, &format!("{text:?}: {got} implicit sites, wanted {implicit}"));
     }
     // Test code by its attribute and item, by tokens: the item under `#[cfg(test)]` and a
     // `#[test]` fn are the tests'; the item after is not; `Global` in a test is its own column.

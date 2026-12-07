@@ -23,7 +23,8 @@ const DOC: &str = r#"deps: the third-party packages each workspace crate depends
     blaze run -q -p scripts --bin thirdparty-- '{"command": "write"}'
     blaze run -q -p scripts --bin thirdparty-- selftest
 
-    command   check   each count of every workspace crate, and of `(all)`, equals its row's in
+    command   all     runs `check` (with optional `base`) and `manifests-check` in one pass
+              check   each count of every workspace crate, and of `(all)`, equals its row's in
                       the list: one over its row is refused, naming each package that is new
                       since `base` and the manifest line it came in by (without `base`, a
                       `direct` or `dev` count over its row names all its packages); one under
@@ -134,7 +135,7 @@ impl Input for Args {
         Ok(Args {
             command: f.one_of(
                 "command",
-                &["check", "write", "manifests-check", "manifests-report", "reach-check", "reach-write", "reach-report"],
+                &["all", "check", "write", "manifests-check", "manifests-report", "reach-check", "reach-write", "reach-report"],
                 None,
             )?,
             root: f.str("root", Some("."))?,
@@ -1386,6 +1387,15 @@ fn main_with(it: &Args) {
         }
         print!("{SCRIPT}: manifests hold: {}", manifests::report(&shape).lines().last().map_or(String::new(), |it| format!("{it}\n")));
         return;
+    }
+    if it.command == "all" {
+        let shape = manifests::shape(&Disk { root: root.clone() }).unwrap_or_else(|e| fail(SCRIPT, &e.to_string()));
+        if !shape.problems.is_empty() {
+            let lines: Vec<String> = shape.problems.iter().map(|w| format!("{SCRIPT}: {w}")).collect();
+            eprintln!("{}\n{SCRIPT}: {} manifest problems", lines.join("\n"), shape.problems.len());
+            std::process::exit(1);
+        }
+        print!("{SCRIPT}: manifests hold: {}", manifests::report(&shape).lines().last().map_or(String::new(), |it| format!("{it}\n")));
     }
     let now = census(&Disk { root: root.clone() }).unwrap_or_else(|e| fail(SCRIPT, &e.to_string()));
     let text = render(&now);

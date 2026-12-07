@@ -164,7 +164,7 @@ const SCRIPT: &str = "ambient";
 const LIST: &str = "tools/ratchets/std-alloc.txt";
 const TEST_DIRS: [&str; 2] = ["tests", "benches"];
 /// The crates whose collections are blaze's own: a name imported from one is not `std`'s.
-const OWN: [&str; 4] = ["blaze_own", "own", "blaze_mem", "blaze_hash"];
+const OWN: [&str; 5] = ["blaze_own", "bstd", "own", "blaze_mem", "blaze_hash"];
 /// The first segments of a path inside the crate: a name imported by one is the crate's.
 const LOCAL: [&str; 3] = ["crate", "self", "super"];
 /// The first segments under which a collection is `std`'s or `alloc`'s.

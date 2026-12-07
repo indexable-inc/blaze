@@ -403,8 +403,6 @@ fn naive_flatten_b3_tree<'a>(
     }
 }
 
-/// The refinement: `MerkleVfs::diff_trees(A, B)` equals the naive full-tree flatten diff over
-/// arbitrary random edits, mode flips, deletes, renames, and file<->dir swaps.
 const PATHS: [&str; 9] = [
     "a",
     "a-b",
@@ -417,6 +415,8 @@ const PATHS: [&str; 9] = [
     "sym",
 ];
 
+/// The refinement: `MerkleVfs::diff_trees(A, B)` equals the naive full-tree flatten diff over
+/// arbitrary random edits, mode flips, deletes, renames, and file<->dir swaps.
 fn run_merkle_diff_oracle<P: Planted<GitEnginePlant>>(plant: P) {
     let alloc = test_alloc();
     check(Config::cases(80), |tape| {
@@ -815,12 +815,12 @@ fn verify_reachable_tree<'a, P: Planted<GitEnginePlant>>(
     }
 }
 
+const FILES: [&str; 5] = ["src/a.rs", "src/b.rs", "Cargo.toml", "notes/x.md", "bin/run.sh"];
+
 /// The invariant: crashing and tearing unsynced bytes at any boundary between `BGWL` v1 WAL
 /// appends, `BGWS` v1 atomic superblock flips, and `BGOB` v2 / `BGIX` v2 compactions ALWAYS
 /// recovers cleanly to either the exact pre-op or post-op state with zero corrupt/missing objects,
 /// and any single-bit corruption inside a committed WAL record is refused by CRC-32.
-const FILES: [&str; 5] = ["src/a.rs", "src/b.rs", "Cargo.toml", "notes/x.md", "bin/run.sh"];
-
 fn run_wal_crash_recovery_dst<P: Planted<GitEnginePlant>>(plant: P) {
     let alloc = test_alloc();
 

@@ -15,8 +15,8 @@ blaze-cli	0	1	0	1	0
 blaze-core	0	2	0	0	0
 blaze-deflate	0	0	1	0	0
 blaze-file-items	2	0	0	0	0
-blaze-ladder	11	0	0	0	6
-blaze-launch-rt	0	2	0	0	0
+blaze-ladder	34	0	0	0	6
+blaze-launch-rt	0	3	0	0	0
 blaze-launcher	0	1	0	0	0
 blaze-mem	0	0	0	0	1
 blaze-proc-macro	4	2	0	6	0
