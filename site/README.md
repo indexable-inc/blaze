@@ -581,7 +581,9 @@ and a throttled phone, cold and warm), holds budgets, the causes and the swap's 
     their places after every give, so a raised arm goes up and out, never through the head. An act of the hands is
     done toward the eye: the barrel turns on its feet up to 40 degrees (the shorter way with both hands, the way that
     brings the acting hand round with one), and with both hands up it turns its feet first, to no more than 43 degrees
-    from the eye. The typing is a typist's (`typedKey`): words at six to eight keys a second, a pause at each space,
+    from the eye; thinking with its back to the eye, its hand goes to its head's side rather than its chin, which
+    the head hides from behind (`ARM_TEMPLE`). The typing is a typist's
+    (`typedKey`): words at six to eight keys a second, a pause at each space,
     a longer one after each line's Enter, the odd hesitation; the hands' taps and the key sounds read the same
     schedule. The fox's eyes are warm brown with an amber lower rim and one pale catchlight; it blinks every 3 to 7
     s (a slow blink when settled), shuts them asleep, half shuts them in rain and in a hard gust, and softens them

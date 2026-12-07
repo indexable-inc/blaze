@@ -17,7 +17,7 @@
 			"client/lib/film-voices.ts": "ed9e24945e7b4479b610c17c4e2e676125aebf69cfa85bdd05a00adbf882893e",
 			"client/lib/hero/actors.ts": "16168a58b3d9dc671132821bebd5f1e9244580b19752ca03c5a43a5e2d154507",
 			"client/lib/hero/atlas.ts": "b419eea34e9fffebe90c4a1160f34889ab03cea80bc80793333bd5a0432488f1",
-			"client/lib/hero/behave.ts": "2dcdfd0528f93af6f83d66f6472382624da3faba5f0a5229f91bb29ca81a8841",
+			"client/lib/hero/behave.ts": "7164d0c73d90018dd5f852e56e27d9c6cce2c72c838fa093e9d8e8196c9af196",
 			"client/lib/hero/birds.ts": "891ad1b4c215974ed6a7c0f68a1490c7210394982e4471fb8d5f074893aa5284",
 			"client/lib/hero/body.ts": "82f2356a77cac9464b2627e3f2ee58e786eb0a73617902f48cd0dc55f0fb547d",
 			"client/lib/hero/dmath.ts": "abeab1f4cf13d102f870830510c82351fe0f0d40ec2db39896f82f8a8d874d98",
@@ -55,7 +55,7 @@
 			"client/lib/hero/worms.ts": "82f2b04d65c09546c9e7483cbc99abac10f555f190b617333541d96671e1e221",
 			"scripts/hero-shot.ts": "ab50e0948bbd676df520ad463a80d054700ba9bde183617dd35b60f1b9b39867"
 		},
-		"digest": "8761cf83137fe51ff410f1064ce733d73c84935391a1721bb5e9b4baf61c3582",
+		"digest": "30562fb802cdbb62986906a90ddf53f4bacd2fb6820b0512530baee171962f3e",
 		"sha256": "439c148f71928eb4944328056d610f5c542fe46a8bfccaf308b6387917778c8b",
 		"bytes": 250200
 	},
@@ -78,7 +78,7 @@
 			"client/lib/film-voices.ts": "ed9e24945e7b4479b610c17c4e2e676125aebf69cfa85bdd05a00adbf882893e",
 			"client/lib/hero/actors.ts": "16168a58b3d9dc671132821bebd5f1e9244580b19752ca03c5a43a5e2d154507",
 			"client/lib/hero/atlas.ts": "b419eea34e9fffebe90c4a1160f34889ab03cea80bc80793333bd5a0432488f1",
-			"client/lib/hero/behave.ts": "2dcdfd0528f93af6f83d66f6472382624da3faba5f0a5229f91bb29ca81a8841",
+			"client/lib/hero/behave.ts": "7164d0c73d90018dd5f852e56e27d9c6cce2c72c838fa093e9d8e8196c9af196",
 			"client/lib/hero/birds.ts": "891ad1b4c215974ed6a7c0f68a1490c7210394982e4471fb8d5f074893aa5284",
 			"client/lib/hero/body.ts": "82f2356a77cac9464b2627e3f2ee58e786eb0a73617902f48cd0dc55f0fb547d",
 			"client/lib/hero/dmath.ts": "abeab1f4cf13d102f870830510c82351fe0f0d40ec2db39896f82f8a8d874d98",
@@ -116,7 +116,7 @@
 			"client/lib/hero/worms.ts": "82f2b04d65c09546c9e7483cbc99abac10f555f190b617333541d96671e1e221",
 			"scripts/hero-shot.ts": "ab50e0948bbd676df520ad463a80d054700ba9bde183617dd35b60f1b9b39867"
 		},
-		"digest": "2d89a2b50ce3d7ffaa89aa1b95fbdac626feaf1988aa21d38f2b6599d1f478af",
+		"digest": "3cdcbc184d75095daed2a07c09ba0ac4ae46187ba7f0438522fb86561480487a",
 		"sha256": "6fbf7441383ee5495bd6546a02cd58d224ef6c45fa3f8108d21df8b0ebd01b64",
 		"bytes": 80844
 	},
@@ -140,7 +140,7 @@
 			"client/lib/film-voices.ts": "ed9e24945e7b4479b610c17c4e2e676125aebf69cfa85bdd05a00adbf882893e",
 			"client/lib/hero/actors.ts": "16168a58b3d9dc671132821bebd5f1e9244580b19752ca03c5a43a5e2d154507",
 			"client/lib/hero/atlas.ts": "b419eea34e9fffebe90c4a1160f34889ab03cea80bc80793333bd5a0432488f1",
-			"client/lib/hero/behave.ts": "2dcdfd0528f93af6f83d66f6472382624da3faba5f0a5229f91bb29ca81a8841",
+			"client/lib/hero/behave.ts": "7164d0c73d90018dd5f852e56e27d9c6cce2c72c838fa093e9d8e8196c9af196",
 			"client/lib/hero/birds.ts": "891ad1b4c215974ed6a7c0f68a1490c7210394982e4471fb8d5f074893aa5284",
 			"client/lib/hero/body.ts": "82f2356a77cac9464b2627e3f2ee58e786eb0a73617902f48cd0dc55f0fb547d",
 			"client/lib/hero/dmath.ts": "abeab1f4cf13d102f870830510c82351fe0f0d40ec2db39896f82f8a8d874d98",
@@ -178,7 +178,7 @@
 			"client/lib/hero/worms.ts": "82f2b04d65c09546c9e7483cbc99abac10f555f190b617333541d96671e1e221",
 			"scripts/hero-shot.ts": "ab50e0948bbd676df520ad463a80d054700ba9bde183617dd35b60f1b9b39867"
 		},
-		"digest": "ad3b9ef6ba1591dccce0e938f83e6c52fd35c3cf354a87f5f5e48fd4c75bdae0",
+		"digest": "0cb135d952650b6dbda427c596927f6fbc70e4ac98b8dc20266a8279f259cb32",
 		"sha256": "75d8c72887c243df5567a2f307c4acc098d7de4b6c12aca14099235a21e1e115",
 		"bytes": 262662
 	},
@@ -204,7 +204,7 @@
 			"client/lib/film-voices.ts": "ed9e24945e7b4479b610c17c4e2e676125aebf69cfa85bdd05a00adbf882893e",
 			"client/lib/hero/actors.ts": "16168a58b3d9dc671132821bebd5f1e9244580b19752ca03c5a43a5e2d154507",
 			"client/lib/hero/atlas.ts": "b419eea34e9fffebe90c4a1160f34889ab03cea80bc80793333bd5a0432488f1",
-			"client/lib/hero/behave.ts": "2dcdfd0528f93af6f83d66f6472382624da3faba5f0a5229f91bb29ca81a8841",
+			"client/lib/hero/behave.ts": "7164d0c73d90018dd5f852e56e27d9c6cce2c72c838fa093e9d8e8196c9af196",
 			"client/lib/hero/birds.ts": "891ad1b4c215974ed6a7c0f68a1490c7210394982e4471fb8d5f074893aa5284",
 			"client/lib/hero/body.ts": "82f2356a77cac9464b2627e3f2ee58e786eb0a73617902f48cd0dc55f0fb547d",
 			"client/lib/hero/dmath.ts": "abeab1f4cf13d102f870830510c82351fe0f0d40ec2db39896f82f8a8d874d98",
@@ -242,7 +242,7 @@
 			"client/lib/hero/worms.ts": "82f2b04d65c09546c9e7483cbc99abac10f555f190b617333541d96671e1e221",
 			"scripts/hero-shot.ts": "ab50e0948bbd676df520ad463a80d054700ba9bde183617dd35b60f1b9b39867"
 		},
-		"digest": "f813282f991b5f7524aac7dfe716d8636351b6793cfedaf4dea7354f16d5d158",
+		"digest": "45916a4c24eb483f6b0549522458662e0f0a42a4495d12117d8151b97e5a4c3c",
 		"sha256": "0252ce6dcdb1ce7a8204dccb52b4f60c0768d21f4770815a38047b66ca141cdc",
 		"bytes": 88794
 	},
@@ -259,7 +259,7 @@
 			"client/lib/film-voices.ts": "ed9e24945e7b4479b610c17c4e2e676125aebf69cfa85bdd05a00adbf882893e",
 			"client/lib/hero/actors.ts": "16168a58b3d9dc671132821bebd5f1e9244580b19752ca03c5a43a5e2d154507",
 			"client/lib/hero/atlas.ts": "b419eea34e9fffebe90c4a1160f34889ab03cea80bc80793333bd5a0432488f1",
-			"client/lib/hero/behave.ts": "2dcdfd0528f93af6f83d66f6472382624da3faba5f0a5229f91bb29ca81a8841",
+			"client/lib/hero/behave.ts": "7164d0c73d90018dd5f852e56e27d9c6cce2c72c838fa093e9d8e8196c9af196",
 			"client/lib/hero/birds.ts": "891ad1b4c215974ed6a7c0f68a1490c7210394982e4471fb8d5f074893aa5284",
 			"client/lib/hero/body.ts": "82f2356a77cac9464b2627e3f2ee58e786eb0a73617902f48cd0dc55f0fb547d",
 			"client/lib/hero/dmath.ts": "abeab1f4cf13d102f870830510c82351fe0f0d40ec2db39896f82f8a8d874d98",
@@ -297,9 +297,9 @@
 			"client/lib/hero/worms.ts": "82f2b04d65c09546c9e7483cbc99abac10f555f190b617333541d96671e1e221",
 			"scripts/hero-shot.ts": "ab50e0948bbd676df520ad463a80d054700ba9bde183617dd35b60f1b9b39867"
 		},
-		"digest": "098bb260169a83c6794e5566f9799204fed729e2f43560ba03b4e470b5098338",
-		"sha256": "62bb522f24a5bc41628f2324e6a499aaa5a9ca1504b31045d28dd289007bc371",
-		"bytes": 69083
+		"digest": "6c9463861801018c427022194e378fd4bfcea3436aae3a7b6d0650958202d337",
+		"sha256": "20da5eb63a6d7022fae88aaf0c770c69e072e9e11f733b8670b3a6ac760638d0",
+		"bytes": 69091
 	},
 	"tapes-day": {
 		"file": "static/brand/world/tapes-day.webp",
@@ -328,7 +328,7 @@
 			"client/lib/film-voices.ts": "ed9e24945e7b4479b610c17c4e2e676125aebf69cfa85bdd05a00adbf882893e",
 			"client/lib/hero/actors.ts": "16168a58b3d9dc671132821bebd5f1e9244580b19752ca03c5a43a5e2d154507",
 			"client/lib/hero/atlas.ts": "b419eea34e9fffebe90c4a1160f34889ab03cea80bc80793333bd5a0432488f1",
-			"client/lib/hero/behave.ts": "2dcdfd0528f93af6f83d66f6472382624da3faba5f0a5229f91bb29ca81a8841",
+			"client/lib/hero/behave.ts": "7164d0c73d90018dd5f852e56e27d9c6cce2c72c838fa093e9d8e8196c9af196",
 			"client/lib/hero/birds.ts": "891ad1b4c215974ed6a7c0f68a1490c7210394982e4471fb8d5f074893aa5284",
 			"client/lib/hero/body.ts": "82f2356a77cac9464b2627e3f2ee58e786eb0a73617902f48cd0dc55f0fb547d",
 			"client/lib/hero/dmath.ts": "abeab1f4cf13d102f870830510c82351fe0f0d40ec2db39896f82f8a8d874d98",
@@ -367,7 +367,7 @@
 			"scripts/hero-shot.ts": "ab50e0948bbd676df520ad463a80d054700ba9bde183617dd35b60f1b9b39867",
 			"scripts/world-art.ts": "9908eca9a809d90a04d4121db72aca92f28c19bf954f2d141460b3a12b99e426"
 		},
-		"digest": "b15c18752bc198dd3c0af986197ac44fa81c6f11724b10ea3fa5103fbe7891ad",
+		"digest": "4a168b88c76b96b18aa0134449cdec28cb7ed7e1ec93fc9ef860e4161bfbd6f4",
 		"sha256": "dccee3d350d60f264e94df226c8f3523c5209dbc74ce4c1890eb13a54744f920",
 		"bytes": 164466
 	},
@@ -398,7 +398,7 @@
 			"client/lib/film-voices.ts": "ed9e24945e7b4479b610c17c4e2e676125aebf69cfa85bdd05a00adbf882893e",
 			"client/lib/hero/actors.ts": "16168a58b3d9dc671132821bebd5f1e9244580b19752ca03c5a43a5e2d154507",
 			"client/lib/hero/atlas.ts": "b419eea34e9fffebe90c4a1160f34889ab03cea80bc80793333bd5a0432488f1",
-			"client/lib/hero/behave.ts": "2dcdfd0528f93af6f83d66f6472382624da3faba5f0a5229f91bb29ca81a8841",
+			"client/lib/hero/behave.ts": "7164d0c73d90018dd5f852e56e27d9c6cce2c72c838fa093e9d8e8196c9af196",
 			"client/lib/hero/birds.ts": "891ad1b4c215974ed6a7c0f68a1490c7210394982e4471fb8d5f074893aa5284",
 			"client/lib/hero/body.ts": "82f2356a77cac9464b2627e3f2ee58e786eb0a73617902f48cd0dc55f0fb547d",
 			"client/lib/hero/dmath.ts": "abeab1f4cf13d102f870830510c82351fe0f0d40ec2db39896f82f8a8d874d98",
@@ -437,7 +437,7 @@
 			"scripts/hero-shot.ts": "ab50e0948bbd676df520ad463a80d054700ba9bde183617dd35b60f1b9b39867",
 			"scripts/world-art.ts": "9908eca9a809d90a04d4121db72aca92f28c19bf954f2d141460b3a12b99e426"
 		},
-		"digest": "d7dc8d12ea1e88a8901dc12b7b633dcb63cbbeefe927720c90c8e0737be48b9f",
+		"digest": "2e6becad333e0b49906997a1bba894e9e533e58c3a9324d974d1d0dd1a911f66",
 		"sha256": "e87235288eeae56b214a33b0968264f8cdf59ff6de7e5c536f35551ee172b42a",
 		"bytes": 134436
 	},
@@ -468,7 +468,7 @@
 			"client/lib/film-voices.ts": "ed9e24945e7b4479b610c17c4e2e676125aebf69cfa85bdd05a00adbf882893e",
 			"client/lib/hero/actors.ts": "16168a58b3d9dc671132821bebd5f1e9244580b19752ca03c5a43a5e2d154507",
 			"client/lib/hero/atlas.ts": "b419eea34e9fffebe90c4a1160f34889ab03cea80bc80793333bd5a0432488f1",
-			"client/lib/hero/behave.ts": "2dcdfd0528f93af6f83d66f6472382624da3faba5f0a5229f91bb29ca81a8841",
+			"client/lib/hero/behave.ts": "7164d0c73d90018dd5f852e56e27d9c6cce2c72c838fa093e9d8e8196c9af196",
 			"client/lib/hero/birds.ts": "891ad1b4c215974ed6a7c0f68a1490c7210394982e4471fb8d5f074893aa5284",
 			"client/lib/hero/body.ts": "82f2356a77cac9464b2627e3f2ee58e786eb0a73617902f48cd0dc55f0fb547d",
 			"client/lib/hero/dmath.ts": "abeab1f4cf13d102f870830510c82351fe0f0d40ec2db39896f82f8a8d874d98",
@@ -507,7 +507,7 @@
 			"scripts/hero-shot.ts": "ab50e0948bbd676df520ad463a80d054700ba9bde183617dd35b60f1b9b39867",
 			"scripts/world-art.ts": "9908eca9a809d90a04d4121db72aca92f28c19bf954f2d141460b3a12b99e426"
 		},
-		"digest": "7e88a57e96afbbe8ee031eec3a447e31f06259e6be8e663eedd23308252ff417",
+		"digest": "04d5594cc3f0e05dfdd5d86cc9231a662d5e44e2c6c0dfd4a2e9c0b7c9c0c347",
 		"sha256": "76ad40a73b941832c2a10b7bff1270b05ece14d6ff9faaba8a61bf96528895ca",
 		"bytes": 180130
 	},
@@ -538,7 +538,7 @@
 			"client/lib/film-voices.ts": "ed9e24945e7b4479b610c17c4e2e676125aebf69cfa85bdd05a00adbf882893e",
 			"client/lib/hero/actors.ts": "16168a58b3d9dc671132821bebd5f1e9244580b19752ca03c5a43a5e2d154507",
 			"client/lib/hero/atlas.ts": "b419eea34e9fffebe90c4a1160f34889ab03cea80bc80793333bd5a0432488f1",
-			"client/lib/hero/behave.ts": "2dcdfd0528f93af6f83d66f6472382624da3faba5f0a5229f91bb29ca81a8841",
+			"client/lib/hero/behave.ts": "7164d0c73d90018dd5f852e56e27d9c6cce2c72c838fa093e9d8e8196c9af196",
 			"client/lib/hero/birds.ts": "891ad1b4c215974ed6a7c0f68a1490c7210394982e4471fb8d5f074893aa5284",
 			"client/lib/hero/body.ts": "82f2356a77cac9464b2627e3f2ee58e786eb0a73617902f48cd0dc55f0fb547d",
 			"client/lib/hero/dmath.ts": "abeab1f4cf13d102f870830510c82351fe0f0d40ec2db39896f82f8a8d874d98",
@@ -577,7 +577,7 @@
 			"scripts/hero-shot.ts": "ab50e0948bbd676df520ad463a80d054700ba9bde183617dd35b60f1b9b39867",
 			"scripts/world-art.ts": "9908eca9a809d90a04d4121db72aca92f28c19bf954f2d141460b3a12b99e426"
 		},
-		"digest": "4a85e2878c03cb04b26596cc598ccf7eb8597a7c856058eda5ef5fa281fcc71b",
+		"digest": "6ce50fca2b0471e5ffa7948181eca408c5b685f7542c9215131c3d07cdc049da",
 		"sha256": "8a8a4a6c14c89d512eb55c6f447e1a1efbb8b66f9eb23e54822b9c0b63975876",
 		"bytes": 210276
 	},
@@ -608,7 +608,7 @@
 			"client/lib/film-voices.ts": "ed9e24945e7b4479b610c17c4e2e676125aebf69cfa85bdd05a00adbf882893e",
 			"client/lib/hero/actors.ts": "16168a58b3d9dc671132821bebd5f1e9244580b19752ca03c5a43a5e2d154507",
 			"client/lib/hero/atlas.ts": "b419eea34e9fffebe90c4a1160f34889ab03cea80bc80793333bd5a0432488f1",
-			"client/lib/hero/behave.ts": "2dcdfd0528f93af6f83d66f6472382624da3faba5f0a5229f91bb29ca81a8841",
+			"client/lib/hero/behave.ts": "7164d0c73d90018dd5f852e56e27d9c6cce2c72c838fa093e9d8e8196c9af196",
 			"client/lib/hero/birds.ts": "891ad1b4c215974ed6a7c0f68a1490c7210394982e4471fb8d5f074893aa5284",
 			"client/lib/hero/body.ts": "82f2356a77cac9464b2627e3f2ee58e786eb0a73617902f48cd0dc55f0fb547d",
 			"client/lib/hero/dmath.ts": "abeab1f4cf13d102f870830510c82351fe0f0d40ec2db39896f82f8a8d874d98",
@@ -647,7 +647,7 @@
 			"scripts/hero-shot.ts": "ab50e0948bbd676df520ad463a80d054700ba9bde183617dd35b60f1b9b39867",
 			"scripts/world-art.ts": "9908eca9a809d90a04d4121db72aca92f28c19bf954f2d141460b3a12b99e426"
 		},
-		"digest": "1cfc8fc2b0ae301eb0c2cb46e2c858651fa0858324679d2e5fb22fbd3dfb8f9e",
+		"digest": "787ea63c1f67d81023ccf84a65558d7643f3cb2588e9ef31527593fc870dc284",
 		"sha256": "9f2a72207823958186e4fc51513c17d1cb88798fe8d2c921383e19bfe47ba01f",
 		"bytes": 190990
 	},
@@ -678,7 +678,7 @@
 			"client/lib/film-voices.ts": "ed9e24945e7b4479b610c17c4e2e676125aebf69cfa85bdd05a00adbf882893e",
 			"client/lib/hero/actors.ts": "16168a58b3d9dc671132821bebd5f1e9244580b19752ca03c5a43a5e2d154507",
 			"client/lib/hero/atlas.ts": "b419eea34e9fffebe90c4a1160f34889ab03cea80bc80793333bd5a0432488f1",
-			"client/lib/hero/behave.ts": "2dcdfd0528f93af6f83d66f6472382624da3faba5f0a5229f91bb29ca81a8841",
+			"client/lib/hero/behave.ts": "7164d0c73d90018dd5f852e56e27d9c6cce2c72c838fa093e9d8e8196c9af196",
 			"client/lib/hero/birds.ts": "891ad1b4c215974ed6a7c0f68a1490c7210394982e4471fb8d5f074893aa5284",
 			"client/lib/hero/body.ts": "82f2356a77cac9464b2627e3f2ee58e786eb0a73617902f48cd0dc55f0fb547d",
 			"client/lib/hero/dmath.ts": "abeab1f4cf13d102f870830510c82351fe0f0d40ec2db39896f82f8a8d874d98",
@@ -717,7 +717,7 @@
 			"scripts/hero-shot.ts": "ab50e0948bbd676df520ad463a80d054700ba9bde183617dd35b60f1b9b39867",
 			"scripts/world-art.ts": "9908eca9a809d90a04d4121db72aca92f28c19bf954f2d141460b3a12b99e426"
 		},
-		"digest": "3a2201dea7b0dc238f5229ce34eec6618e16db50c6700c729fbf70467d339cf3",
+		"digest": "385acf27fd7c715124b5db66f69d78fc2945012e51131362c855bd5ed49fda41",
 		"sha256": "f3eef39b85ee066693ace2c05396121496e60b52ca600b3fb01c955ab7b3b038",
 		"bytes": 126206
 	},
@@ -748,7 +748,7 @@
 			"client/lib/film-voices.ts": "ed9e24945e7b4479b610c17c4e2e676125aebf69cfa85bdd05a00adbf882893e",
 			"client/lib/hero/actors.ts": "16168a58b3d9dc671132821bebd5f1e9244580b19752ca03c5a43a5e2d154507",
 			"client/lib/hero/atlas.ts": "b419eea34e9fffebe90c4a1160f34889ab03cea80bc80793333bd5a0432488f1",
-			"client/lib/hero/behave.ts": "2dcdfd0528f93af6f83d66f6472382624da3faba5f0a5229f91bb29ca81a8841",
+			"client/lib/hero/behave.ts": "7164d0c73d90018dd5f852e56e27d9c6cce2c72c838fa093e9d8e8196c9af196",
 			"client/lib/hero/birds.ts": "891ad1b4c215974ed6a7c0f68a1490c7210394982e4471fb8d5f074893aa5284",
 			"client/lib/hero/body.ts": "82f2356a77cac9464b2627e3f2ee58e786eb0a73617902f48cd0dc55f0fb547d",
 			"client/lib/hero/dmath.ts": "abeab1f4cf13d102f870830510c82351fe0f0d40ec2db39896f82f8a8d874d98",
@@ -787,7 +787,7 @@
 			"scripts/hero-shot.ts": "ab50e0948bbd676df520ad463a80d054700ba9bde183617dd35b60f1b9b39867",
 			"scripts/world-art.ts": "9908eca9a809d90a04d4121db72aca92f28c19bf954f2d141460b3a12b99e426"
 		},
-		"digest": "9eadec9f9863a29ea5d344d777008b073dc6db23fdcf137f516c8af090e767da",
+		"digest": "044eefcdfad4f44b5583271a3620c285b6036b5afd4db01680926e335fc35cb4",
 		"sha256": "39f4e0c9de97b30f16d7babad23e904c63a4306a02873f4fbd3bca431217fda8",
 		"bytes": 179304
 	},
@@ -818,7 +818,7 @@
 			"client/lib/film-voices.ts": "ed9e24945e7b4479b610c17c4e2e676125aebf69cfa85bdd05a00adbf882893e",
 			"client/lib/hero/actors.ts": "16168a58b3d9dc671132821bebd5f1e9244580b19752ca03c5a43a5e2d154507",
 			"client/lib/hero/atlas.ts": "b419eea34e9fffebe90c4a1160f34889ab03cea80bc80793333bd5a0432488f1",
-			"client/lib/hero/behave.ts": "2dcdfd0528f93af6f83d66f6472382624da3faba5f0a5229f91bb29ca81a8841",
+			"client/lib/hero/behave.ts": "7164d0c73d90018dd5f852e56e27d9c6cce2c72c838fa093e9d8e8196c9af196",
 			"client/lib/hero/birds.ts": "891ad1b4c215974ed6a7c0f68a1490c7210394982e4471fb8d5f074893aa5284",
 			"client/lib/hero/body.ts": "82f2356a77cac9464b2627e3f2ee58e786eb0a73617902f48cd0dc55f0fb547d",
 			"client/lib/hero/dmath.ts": "abeab1f4cf13d102f870830510c82351fe0f0d40ec2db39896f82f8a8d874d98",
@@ -857,7 +857,7 @@
 			"scripts/hero-shot.ts": "ab50e0948bbd676df520ad463a80d054700ba9bde183617dd35b60f1b9b39867",
 			"scripts/world-art.ts": "9908eca9a809d90a04d4121db72aca92f28c19bf954f2d141460b3a12b99e426"
 		},
-		"digest": "345f8f4b771d24d6e7b8c71b2f362957326f9a43f4b68e5a2312481051972a0d",
+		"digest": "48b4f4549dce5e8d1aacdd13d971c87485f2e37d6143af660eb150e504bab001",
 		"sha256": "25216b146a03c7faf773c09264fcc461d15509be2befc65af3f5c7eb68eb8eff",
 		"bytes": 173202
 	},
@@ -888,7 +888,7 @@
 			"client/lib/film-voices.ts": "ed9e24945e7b4479b610c17c4e2e676125aebf69cfa85bdd05a00adbf882893e",
 			"client/lib/hero/actors.ts": "16168a58b3d9dc671132821bebd5f1e9244580b19752ca03c5a43a5e2d154507",
 			"client/lib/hero/atlas.ts": "b419eea34e9fffebe90c4a1160f34889ab03cea80bc80793333bd5a0432488f1",
-			"client/lib/hero/behave.ts": "2dcdfd0528f93af6f83d66f6472382624da3faba5f0a5229f91bb29ca81a8841",
+			"client/lib/hero/behave.ts": "7164d0c73d90018dd5f852e56e27d9c6cce2c72c838fa093e9d8e8196c9af196",
 			"client/lib/hero/birds.ts": "891ad1b4c215974ed6a7c0f68a1490c7210394982e4471fb8d5f074893aa5284",
 			"client/lib/hero/body.ts": "82f2356a77cac9464b2627e3f2ee58e786eb0a73617902f48cd0dc55f0fb547d",
 			"client/lib/hero/dmath.ts": "abeab1f4cf13d102f870830510c82351fe0f0d40ec2db39896f82f8a8d874d98",
@@ -927,7 +927,7 @@
 			"scripts/hero-shot.ts": "ab50e0948bbd676df520ad463a80d054700ba9bde183617dd35b60f1b9b39867",
 			"scripts/world-art.ts": "9908eca9a809d90a04d4121db72aca92f28c19bf954f2d141460b3a12b99e426"
 		},
-		"digest": "1a335ca6583afb875611dc960282dd9fffcd459d44933a53791add88b8c2f156",
+		"digest": "b00226a9126ef1a0c4b69779d8df61045546ed18d42aa141cb0859f6057c1d44",
 		"sha256": "c5d9ff9780e01ded9c28a63009774fb598f5960429608617d1aa8eeaced5df0d",
 		"bytes": 168182
 	},
@@ -958,7 +958,7 @@
 			"client/lib/film-voices.ts": "ed9e24945e7b4479b610c17c4e2e676125aebf69cfa85bdd05a00adbf882893e",
 			"client/lib/hero/actors.ts": "16168a58b3d9dc671132821bebd5f1e9244580b19752ca03c5a43a5e2d154507",
 			"client/lib/hero/atlas.ts": "b419eea34e9fffebe90c4a1160f34889ab03cea80bc80793333bd5a0432488f1",
-			"client/lib/hero/behave.ts": "2dcdfd0528f93af6f83d66f6472382624da3faba5f0a5229f91bb29ca81a8841",
+			"client/lib/hero/behave.ts": "7164d0c73d90018dd5f852e56e27d9c6cce2c72c838fa093e9d8e8196c9af196",
 			"client/lib/hero/birds.ts": "891ad1b4c215974ed6a7c0f68a1490c7210394982e4471fb8d5f074893aa5284",
 			"client/lib/hero/body.ts": "82f2356a77cac9464b2627e3f2ee58e786eb0a73617902f48cd0dc55f0fb547d",
 			"client/lib/hero/dmath.ts": "abeab1f4cf13d102f870830510c82351fe0f0d40ec2db39896f82f8a8d874d98",
@@ -997,7 +997,7 @@
 			"scripts/hero-shot.ts": "ab50e0948bbd676df520ad463a80d054700ba9bde183617dd35b60f1b9b39867",
 			"scripts/world-art.ts": "9908eca9a809d90a04d4121db72aca92f28c19bf954f2d141460b3a12b99e426"
 		},
-		"digest": "f8984d3ac3e04313f7f0525075168dc69fe1c6f6f5ea32e1b9200a5c72bd47f9",
+		"digest": "a8f8eee66500e856b29259b804ad03472168a7981f97a759bb388175603c7307",
 		"sha256": "ac39589117ca0360783b4c84f0fd0f4681c48c18fc82e082bb87e2f745f4238e",
 		"bytes": 162498
 	},
@@ -1028,7 +1028,7 @@
 			"client/lib/film-voices.ts": "ed9e24945e7b4479b610c17c4e2e676125aebf69cfa85bdd05a00adbf882893e",
 			"client/lib/hero/actors.ts": "16168a58b3d9dc671132821bebd5f1e9244580b19752ca03c5a43a5e2d154507",
 			"client/lib/hero/atlas.ts": "b419eea34e9fffebe90c4a1160f34889ab03cea80bc80793333bd5a0432488f1",
-			"client/lib/hero/behave.ts": "2dcdfd0528f93af6f83d66f6472382624da3faba5f0a5229f91bb29ca81a8841",
+			"client/lib/hero/behave.ts": "7164d0c73d90018dd5f852e56e27d9c6cce2c72c838fa093e9d8e8196c9af196",
 			"client/lib/hero/birds.ts": "891ad1b4c215974ed6a7c0f68a1490c7210394982e4471fb8d5f074893aa5284",
 			"client/lib/hero/body.ts": "82f2356a77cac9464b2627e3f2ee58e786eb0a73617902f48cd0dc55f0fb547d",
 			"client/lib/hero/dmath.ts": "abeab1f4cf13d102f870830510c82351fe0f0d40ec2db39896f82f8a8d874d98",
@@ -1067,7 +1067,7 @@
 			"scripts/hero-shot.ts": "ab50e0948bbd676df520ad463a80d054700ba9bde183617dd35b60f1b9b39867",
 			"scripts/world-art.ts": "9908eca9a809d90a04d4121db72aca92f28c19bf954f2d141460b3a12b99e426"
 		},
-		"digest": "325c2d73ab877ed28300d5e47f39a70cb3d224c68765adc988a77d6c1adbc922",
+		"digest": "5e310d9df0484f47b9e43333c811a5a59a3ca894203c55d14fe93d0b466fbdab",
 		"sha256": "f24d90b02f2db61a1c2d3c144ed91113c7d2df98bff82720e972ee4de6828b8d",
 		"bytes": 199862
 	},
@@ -1098,7 +1098,7 @@
 			"client/lib/film-voices.ts": "ed9e24945e7b4479b610c17c4e2e676125aebf69cfa85bdd05a00adbf882893e",
 			"client/lib/hero/actors.ts": "16168a58b3d9dc671132821bebd5f1e9244580b19752ca03c5a43a5e2d154507",
 			"client/lib/hero/atlas.ts": "b419eea34e9fffebe90c4a1160f34889ab03cea80bc80793333bd5a0432488f1",
-			"client/lib/hero/behave.ts": "2dcdfd0528f93af6f83d66f6472382624da3faba5f0a5229f91bb29ca81a8841",
+			"client/lib/hero/behave.ts": "7164d0c73d90018dd5f852e56e27d9c6cce2c72c838fa093e9d8e8196c9af196",
 			"client/lib/hero/birds.ts": "891ad1b4c215974ed6a7c0f68a1490c7210394982e4471fb8d5f074893aa5284",
 			"client/lib/hero/body.ts": "82f2356a77cac9464b2627e3f2ee58e786eb0a73617902f48cd0dc55f0fb547d",
 			"client/lib/hero/dmath.ts": "abeab1f4cf13d102f870830510c82351fe0f0d40ec2db39896f82f8a8d874d98",
@@ -1137,7 +1137,7 @@
 			"scripts/hero-shot.ts": "ab50e0948bbd676df520ad463a80d054700ba9bde183617dd35b60f1b9b39867",
 			"scripts/world-art.ts": "9908eca9a809d90a04d4121db72aca92f28c19bf954f2d141460b3a12b99e426"
 		},
-		"digest": "e8f452ee51a499580dd26418852ea29f3ab0fea165cc874c04b4f3e360a922dc",
+		"digest": "4cdf88d55f062417dfa14613f5cfff69684212858bdfe24c22147e51e759bcea",
 		"sha256": "177d9428740047764aebd2040931cd593c83019de8d915c8994a9f06abea90ba",
 		"bytes": 181362
 	},
@@ -1219,7 +1219,7 @@
 			"client/lib/film-voices.ts": "ed9e24945e7b4479b610c17c4e2e676125aebf69cfa85bdd05a00adbf882893e",
 			"client/lib/hero/actors.ts": "16168a58b3d9dc671132821bebd5f1e9244580b19752ca03c5a43a5e2d154507",
 			"client/lib/hero/atlas.ts": "b419eea34e9fffebe90c4a1160f34889ab03cea80bc80793333bd5a0432488f1",
-			"client/lib/hero/behave.ts": "2dcdfd0528f93af6f83d66f6472382624da3faba5f0a5229f91bb29ca81a8841",
+			"client/lib/hero/behave.ts": "7164d0c73d90018dd5f852e56e27d9c6cce2c72c838fa093e9d8e8196c9af196",
 			"client/lib/hero/birds.ts": "891ad1b4c215974ed6a7c0f68a1490c7210394982e4471fb8d5f074893aa5284",
 			"client/lib/hero/body.ts": "82f2356a77cac9464b2627e3f2ee58e786eb0a73617902f48cd0dc55f0fb547d",
 			"client/lib/hero/dmath.ts": "abeab1f4cf13d102f870830510c82351fe0f0d40ec2db39896f82f8a8d874d98",
@@ -1263,7 +1263,7 @@
 			"static/fonts/Jersey10-Regular-subset.woff2": "fb9a73fb30e2bab7a5627512f0235cecc97e0e09b798802c35807a9a49caf42e",
 			"gen/home.ts#flameSvg()": "50a621c8015cf7e08c10efad0fd39f36ede2632c7ebd0f4aaf39f27d92bd5bac"
 		},
-		"digest": "674871880375286a67dd886387a15f763c3e9029ae42dc728e675b95ba6f6ffb",
+		"digest": "b0e0d395b0f6a699d5883c0f2802bfe45f10f79669aac924f82c58d0cd628d71",
 		"sha256": "bd1694fb95217b7a02645bef23f122f0818ba0108a83ee59c8a581922f306ae8",
 		"bytes": 1591724
 	}

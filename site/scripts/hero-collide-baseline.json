@@ -5,12 +5,14 @@
 			"who": "fox",
 			"part": "tail",
 			"into": "",
-			"worst": 0.08316897015747966,
-			"at": "fox routes 14/26: warm > log > warm > clover > warm > spanner > hearthDry, 41.53 s",
+			"worst": 0.07481084677507087,
+			"at": "fox routes 8/26: mark > clover > mark > spanner > markOut > warm > markOut, 16.35 s",
 			"acts": [
 				"fox curl idle",
 				"fox curl sad",
 				"fox curl sigh",
+				"fox lie idle",
+				"fox lie press",
 				"fox sit content",
 				"fox sit idle",
 				"fox sit sad",
@@ -19,7 +21,6 @@
 				"fox stand fret",
 				"fox stand gather",
 				"fox stand idle",
-				"fox stand jump",
 				"fox stand leap",
 				"fox stand sad",
 				"fox stand shake",
@@ -94,11 +95,13 @@
 				"fox stand walking mark > warm",
 				"fox stand walking mark > watch",
 				"fox stand walking markOut > burrow",
+				"fox stand walking markOut > clover",
 				"fox stand walking markOut > hearth",
 				"fox stand walking markOut > hearthDry",
 				"fox stand walking markOut > mark",
 				"fox stand walking markOut > nest",
 				"fox stand walking markOut > pool",
+				"fox stand walking markOut > spanner",
 				"fox stand walking markOut > warm",
 				"fox stand walking nest > beside",
 				"fox stand walking nest > burrow",
@@ -140,7 +143,6 @@
 				"fox stand walking watch > hearthDry",
 				"fox stand walking watch > log",
 				"fox stand walking watch > mark",
-				"fox stand walking watch > markOut",
 				"fox stand walking watch > nest",
 				"fox stand walking watch > pool",
 				"fox stand walking watch > spanner"
@@ -190,10 +192,11 @@
 				"robot walking back > kettle",
 				"robot walking edge > firebox",
 				"robot walking firebox > kettle",
-				"robot walking gauge > back",
+				"robot walking firebox > terminal",
 				"robot walking gauge > edge",
-				"robot walking gauge > terminal",
 				"robot walking kettle > firebox",
+				"robot walking puddle > terminal",
+				"robot walking terminal > firebox",
 				"robot walking terminal > gauge"
 			]
 		},
@@ -202,17 +205,17 @@
 			"who": "robot",
 			"part": "hand L",
 			"into": "",
-			"worst": 0.02524623082704104,
-			"at": "robot routes 2/7: terminal > edge > terminal > firebox > terminal > back > gauge, 51.55 s",
+			"worst": 0.022328089801464442,
+			"at": "robot routes 1/7: terminal > gauge > terminal > kettle > terminal > puddle > terminal, 46.97 s",
 			"acts": [
 				"robot nod",
 				"robot stretch",
 				"robot walking",
 				"robot walking back > firebox",
+				"robot walking back > gauge",
 				"robot walking edge > firebox",
 				"robot walking edge > gauge",
 				"robot walking firebox > terminal",
-				"robot walking gauge > back",
 				"robot walking gauge > edge",
 				"robot walking gauge > terminal",
 				"robot walking kettle > firebox",
@@ -220,7 +223,8 @@
 				"robot walking kettle > terminal",
 				"robot walking puddle > gauge",
 				"robot walking puddle > kettle",
-				"robot walking puddle > terminal"
+				"robot walking puddle > terminal",
+				"robot walking terminal > firebox"
 			]
 		},
 		{
@@ -253,7 +257,8 @@
 			"worst": 0.012035602204157596,
 			"at": "robot routes 3/7: gauge > kettle > gauge > puddle > gauge > edge > gauge, 1.12 s",
 			"acts": [
-				"robot walking gauge > kettle"
+				"robot walking gauge > kettle",
+				"robot walking gauge > terminal"
 			]
 		},
 		{
@@ -280,9 +285,12 @@
 				"fox stand walking burrow > nest",
 				"fox stand walking burrow > warm",
 				"fox stand walking burrow > watch",
+				"fox stand walking clover > markOut",
 				"fox stand walking clover > nest",
 				"fox stand walking clover > pool",
+				"fox stand walking hearth > beside",
 				"fox stand walking hearth > mark",
+				"fox stand walking hearth > pool",
 				"fox stand walking hearthDry > beside",
 				"fox stand walking hearthDry > log",
 				"fox stand walking hearthDry > markOut",
@@ -294,7 +302,6 @@
 				"fox stand walking mark > clover",
 				"fox stand walking mark > hearth",
 				"fox stand walking markOut > burrow",
-				"fox stand walking markOut > clover",
 				"fox stand walking markOut > hearthDry",
 				"fox stand walking markOut > log",
 				"fox stand walking markOut > nest",
@@ -304,26 +311,17 @@
 				"fox stand walking pool > hearthDry",
 				"fox stand walking pool > mark",
 				"fox stand walking pool > watch",
+				"fox stand walking spanner > burrow",
 				"fox stand walking spanner > pool",
 				"fox stand walking spanner > watch",
 				"fox stand walking warm > burrow",
 				"fox stand walking warm > clover",
 				"fox stand walking watch > burrow",
+				"fox stand walking watch > hearth",
 				"fox stand walking watch > hearthDry",
 				"fox stand walking watch > pool"
 			],
 			"note": "Raised from 29.3 mm (scene greet, 9.77 s) by hand: that was the head fit's last point, the right ear's tip since the ears joined the fit, read as the nose. The nose is now read by name (behave.ts HEAD_FIT_NOSE); on the same tree it pops 49.5 mm at a fox route's start, as it did before, unmeasured. The fox lane's: bring it back to 29.3 mm or under."
-		},
-		{
-			"kind": "into",
-			"who": "robot",
-			"part": "robotForeR",
-			"into": "fox foxHead",
-			"worst": 0.006382661941457979,
-			"at": "(0.34, 0.64, 2.04), scene greet, 9.58 s",
-			"acts": [
-				"robot pat; fox stand wiggle"
-			]
 		},
 		{
 			"kind": "into",
@@ -345,8 +343,8 @@
 			"who": "robot",
 			"part": "robotKey",
 			"into": "fox foxHead",
-			"worst": 0.0592852589975706,
-			"at": "(-2.86, 0.56, -0.40), scene roof, 51.22 s",
+			"worst": 0.05738275706100515,
+			"at": "(-2.24, 0.57, 0.24), scene roof, 50.02 s",
 			"acts": [
 				"robot idle; fox stand idle",
 				"robot walking; fox sit idle",
@@ -359,21 +357,10 @@
 			"who": "fox",
 			"part": "foxHead",
 			"into": "robot robotKey",
-			"worst": 0.04160371462844449,
-			"at": "(-1.31, 0.57, 1.00), scene roof, 46.53 s",
+			"worst": 0.038846270456241117,
+			"at": "(-0.01, 0.53, 2.22), scene greet, 15.20 s",
 			"acts": [
 				"robot walking; fox sit idle",
-				"robot walking; fox stand walking"
-			]
-		},
-		{
-			"kind": "into",
-			"who": "fox",
-			"part": "foxJaw",
-			"into": "robot robotKey",
-			"worst": 0.04008927534602993,
-			"at": "(-1.58, 0.60, 0.73), scene roof, 47.28 s",
-			"acts": [
 				"robot walking; fox stand walking"
 			]
 		}
