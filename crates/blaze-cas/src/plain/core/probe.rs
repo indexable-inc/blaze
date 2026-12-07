@@ -159,6 +159,11 @@ impl<A: Allocator + Clone> Plain<A> {
     pub(super) fn order_view(&mut self) {
         let segs = &self.manifest.segments;
         let dropped = &self.dropped;
+        for segment in segs {
+            if let Some(&at) = self.by_id.get(&segment.id) {
+                self.maps[at].update_seal(segment);
+            }
+        }
         self.view.clear();
         self.view.extend((0..segs.len()).filter(|&row| segs[row].local && !dropped.contains(&segs[row].id)));
         self.view.sort_unstable_by(|&a, &b| segs[b].count.cmp(&segs[a].count).then(b.cmp(&a)));

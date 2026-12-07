@@ -1497,6 +1497,7 @@ pub(crate) struct Lease {
 pub(crate) struct Manifest {
     pub generation: u64,
     pub segments: Vec<Segment>,
+    segment_hash: crate::lthash::LtHash,
     pub roots: Vec<Root>,
     pub leases: Vec<Lease>,
     pub retired: Vec<Retired>,
@@ -1506,6 +1507,45 @@ pub(crate) struct Manifest {
 const LEASE_ROW: usize = 48;
 
 impl Manifest {
+    pub(crate) fn segment_set_checksum(&self) -> [u8; 32] {
+        self.segment_hash.checksum()
+    }
+
+    pub(crate) fn copy_segments_from(&mut self, src: &Self) {
+        self.segments.clone_from(&src.segments);
+        self.segment_hash.clone_from(&src.segment_hash);
+    }
+
+    pub(crate) fn replace_segment(&mut self, at: usize, segment: Segment) {
+        let old = &mut self.segments[at];
+        if old.digest != segment.digest {
+            self.segment_hash.remove(&old.digest.0);
+            self.segment_hash.add(&segment.digest.0);
+        }
+        *old = segment;
+    }
+
+    pub(crate) fn push_segment(&mut self, segment: Segment) {
+        self.segment_hash.add(&segment.digest.0);
+        self.segments.push(segment);
+    }
+
+    pub(crate) fn insert_segment(&mut self, at: usize, segment: Segment) {
+        self.segment_hash.add(&segment.digest.0);
+        self.segments.insert(at, segment);
+    }
+
+    pub(crate) fn retain_segments(&mut self, mut keep: impl FnMut(&Segment) -> bool) {
+        let hash = &mut self.segment_hash;
+        self.segments.retain(|segment| {
+            let kept = keep(segment);
+            if !kept {
+                hash.remove(&segment.digest.0);
+            }
+            kept
+        });
+    }
+
     /// Bytes 0..4 magic `BLPM`, 4..8 format, 8..16 generation, 16..20 segments `s`, 20..24
     /// retired `r`, 24..28 roots `t`, 28..32 leases `l`; then `s` x 88 (digest 32, length u64,
     /// index offset u64, entries u32, flags u32 (1 here, 2 published, 4 sealed), namespace u64,
@@ -1585,13 +1625,13 @@ impl Manifest {
         if bytes.len() < fixed {
             return Err(short());
         }
-        let mut segments = Vec::with_capacity_in(s, Global);
+        let mut manifest = Manifest { generation, segments: Vec::with_capacity_in(s, Global), ..Manifest::default() };
         for i in 0..s {
             let at = MANIFEST_HEADER + SEGMENT_ROW * i;
             let fields = RowFields::read(bytes, at);
             let segment = u64::from_le_bytes(fields.digest.0[0..8].try_into().expect("8 bytes"));
             let row = Row::new(fields, generation, most).map_err(|why| StoreError::Row { generation, segment, at: at as u64, why })?;
-            segments.push(row.segment());
+            manifest.push_segment(row.segment());
         }
         let mut retired = Vec::with_capacity_in(r, Global);
         for i in 0..r {
@@ -1644,7 +1684,10 @@ impl Manifest {
         if at != bytes.len() {
             return Err(bad("its fields end before its last byte", at));
         }
-        Ok(Manifest { generation, segments, roots, leases, retired })
+        manifest.roots = roots;
+        manifest.leases = leases;
+        manifest.retired = retired;
+        Ok(manifest)
     }
 
     /// The bytes its segments hold.

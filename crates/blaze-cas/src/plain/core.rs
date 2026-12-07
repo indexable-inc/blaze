@@ -461,7 +461,6 @@ pub(crate) struct TierRow {
 /// What the tier policy merges: the rows (indices into the list it was given, in its order),
 /// the output's length if nothing is dropped, and whether a tier would still be over `K` after
 /// it (another slice has work: [`Sliced::more`]). The store reads the rows; the simulation all.
-#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) struct TierMerge<A: Allocator> {
     pub rows: Vec<usize, A>,
     pub out_len: u64,
@@ -469,7 +468,6 @@ pub(crate) struct TierMerge<A: Allocator> {
 }
 
 /// The planted bug of the tier policy's control (`super::tests`): outside tests, none.
-#[cfg_attr(not(test), allow(dead_code))]
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum TierPlant {
     None,
@@ -607,7 +605,6 @@ impl Tiers {
     }
 
     /// `K`.
-    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) const fn most(self) -> usize {
         self.most
     }
@@ -904,7 +901,7 @@ pub struct PlainConfig<A: Allocator + Clone> {
 }
 
 impl<A: Allocator + Clone> PlainConfig<A> {
-    #[cfg_attr(not(test), allow(dead_code))]
+    #[cfg(test)]
     pub(crate) fn empty_machine(alloc: A) -> Vec<Vec<u8, A>, A> { Vec::new_in(alloc) }
 }
 
@@ -1205,7 +1202,6 @@ pub const CLEANUP_SLICES_MOST: u32 = 8;
 
 /// A bug planted for the oracle's controls (`super::tests`): each removes one safeguard.
 /// Outside tests a store is always [`Plant::None`].
-#[cfg_attr(not(test), allow(dead_code))]
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum Plant {
     None,
@@ -2530,6 +2526,7 @@ pub struct Plain<A: Allocator + Clone> {
     boot: Boot,
     /// Full checks made by this process, and reads (the per-read count stays zero).
     checks: core::cell::Cell<Checks>,
+    sealed_index_probes: core::cell::Cell<SealedIndexProbes>,
     /// Each segment this process checked in full, in order: for the oracle, which fails on a
     /// segment checked twice in one boot.
     checked_ids: Vec<u64, A>,
@@ -2692,6 +2689,13 @@ pub struct Plain<A: Allocator + Clone> {
     named: Named,
     /// What this process's commits did on the disk side of the put path ([`Plain::put_path`]).
     put_path: PutPath,
+}
+
+/// Outcomes of the sealed-segment accelerator on this store's lookup path.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SealedIndexProbes {
+    pub ribbon_rejects: u64,
+    pub ptrhash_hits: u64,
 }
 
 /// The roots one process set and the keys they name: the command's cleanup line.
@@ -3000,6 +3004,15 @@ impl<A: Allocator + Clone> Plain<A> {
         &self.manifest.segments
     }
 
+    /// Order-independent checksum of the segment digests named by this committed generation.
+    pub fn segment_set_checksum(&self) -> [u8; 32] {
+        self.manifest.segment_set_checksum()
+    }
+
+    pub fn sealed_index_probes(&self) -> SealedIndexProbes {
+        self.sealed_index_probes.get()
+    }
+
     /// The store `cfg` names, what it keeps in `alloc` (the caller's: rule 75).
     pub fn new(cfg: PlainConfig<A>, alloc: A) -> Plain<A> {
         assert!(cfg.writes.contains(&Namespace::LOCAL), "a plain store writes the local namespace: its roots live there");
@@ -3024,6 +3037,7 @@ impl<A: Allocator + Clone> Plain<A> {
             hint_gen: None,
             boot: Boot(cfg.boot),
             checks: core::cell::Cell::new(Checks::default()),
+            sealed_index_probes: core::cell::Cell::new(SealedIndexProbes::default()),
             checked_ids: Vec::new_in(a()),
             sealed_ids: Vec::new_in(a()),
             scrubbing: None,
@@ -3896,8 +3910,28 @@ impl<A: Allocator + Clone> Plain<A> {
     }
 
     fn probe(&self, at: usize, key: &Key) -> Option<(usize, Entry)> {
-        let run = self.maps[at].run();
-        format::find(run, &key.0).map(|i| (at, Entry::read(&run[i * ENTRY..(i + 1) * ENTRY])))
+        use super::verified::IndexProbe;
+        let mapped = &self.maps[at];
+        debug_assert_eq!(mapped.boot(), self.boot);
+        let row = match mapped.find(key) {
+            IndexProbe::Sorted(row) => row,
+            IndexProbe::RibbonRejected => {
+                let mut counts = self.sealed_index_probes.get();
+                counts.ribbon_rejects += 1;
+                self.sealed_index_probes.set(counts);
+                None
+            }
+            IndexProbe::Perfect(row) => {
+                if row.is_some() {
+                    let mut counts = self.sealed_index_probes.get();
+                    counts.ptrhash_hits += 1;
+                    self.sealed_index_probes.set(counts);
+                }
+                row
+            }
+        }?;
+        let run = mapped.run();
+        Some((at, Entry::read(&run[row * ENTRY..(row + 1) * ENTRY])))
     }
 
     /// [`Plain::get`] in `spaces` alone, asked in their order (the caller's, never more): for
@@ -8773,7 +8807,7 @@ impl<A: Allocator + Clone> Plain<A> {
             }
         }
         for id in &self.dropped {
-            m.segments.retain(|it| it.id != *id);
+            m.retain_segments(|it| it.id != *id);
             retire(&mut m, *id, false);
         }
         if !self.dropped.is_empty()
@@ -8867,7 +8901,7 @@ impl<A: Allocator + Clone> Plain<A> {
             // value is its newest, so no later row holds it) gives way to the copy at the run's
             // place.
             if let Some(copy) = copy {
-                m.segments.retain(|it| it.published || it.id != copy || candidates.contains(&it.id));
+                m.retain_segments(|it| it.published || it.id != copy || candidates.contains(&it.id));
             }
             // The copy takes the NEWEST candidate's place: a tiered merge's candidates need not
             // be contiguous, and a row it skipped must stay on its side of every pointer's
@@ -8882,7 +8916,7 @@ impl<A: Allocator + Clone> Plain<A> {
                 it.local = false;
                 it.sealed = false;
             }
-            m.segments.retain(|it| it.published || !candidates.contains(&it.id));
+            m.retain_segments(|it| it.published || !candidates.contains(&it.id));
             if let Some((seg, _)) = seg {
                 m.retired.retain(|it| !(it.id == seg.id && !it.log));
                 // When any merged candidate is covered by a live lease in `m`, preserve the
@@ -8900,7 +8934,7 @@ impl<A: Allocator + Clone> Plain<A> {
                     .max();
                 let oldest = own_segments.iter().filter(|it| candidates.contains(&it.id)).map(|it| it.generation).min();
                 seg.generation = leased_max.or(oldest).unwrap_or(generation);
-                m.segments.insert(place.unwrap_or(0).min(m.segments.len()), *seg);
+                m.insert_segment(place.unwrap_or(0).min(m.segments.len()), *seg);
             }
             for id in candidates.iter().filter(|id| copy != Some(**id)) {
                 retire(m, *id, false);
@@ -9197,15 +9231,15 @@ impl<A: Allocator + Clone> Plain<A> {
                             // to a value an older row holds writes that row's bytes again), and
                             // generations stay in row order for pruning's oldest-first slices.
                             Some(at) => {
-                                let mut named = m.segments.remove(at);
+                                let named = &mut m.segments[at];
                                 if !named.local {
                                     named.sealed = false;
                                 }
                                 named.generation = generation;
                                 named.local = true;
-                                m.segments.push(named);
+                                m.segments[at..].rotate_left(1);
                             }
-                            None => m.segments.push(*seg),
+                            None => m.push_segment(*seg),
                         }
                     }
                     for edit in roots.iter() {
@@ -9281,16 +9315,18 @@ impl<A: Allocator + Clone> Plain<A> {
                     seg.boot = self.cfg.boot;
                     seg.local = true;
                     seg.published = true;
-                    match m.segments.iter_mut().find(|it| it.id == seg.id) {
+                    match m.segments.iter().position(|it| it.id == seg.id) {
                         // A file fetched again where none was is unsealed and named anew (see
                         // the commit's); one that was here keeps its row's seal.
-                        Some(named) => {
-                            *named = match named.local {
-                                true => Segment { generation: named.generation, sealed: named.sealed, ..seg },
-                                false => seg,
+                        Some(at) => {
+                            let named = &m.segments[at];
+                            if named.local && named.digest == seg.digest {
+                                seg.generation = named.generation;
+                                seg.sealed = named.sealed;
                             }
+                            m.replace_segment(at, seg);
                         }
-                        None => m.segments.push(seg),
+                        None => m.push_segment(seg),
                     }
                 }
             }
@@ -11355,7 +11391,8 @@ impl<A: Allocator + Clone> Plain<A> {
         // Neither generation survived: everything is lost, said by name below, and the next
         // generation follows the newest number so its slot is right.
         let newest = slots[0].expect("read");
-        let manifest = Manifest { generation: newest.generation, ..Manifest::default() };
+        let mut manifest = Manifest::default();
+        manifest.generation = newest.generation;
         // The newest slot's number is followed; its log, which gave nothing back, is not.
         self.log_lost = true;
         self.resolved(ctx, Base { slot: Some(newest), manifest }, false, true, now_ns, effects)
@@ -11560,7 +11597,7 @@ fn sorted_keys<A: Allocator>(keys: &[Key], alloc: A) -> Vec<u8, A> {
 fn copy_manifest(src: &Manifest) -> Manifest {
     let mut out = Manifest::default();
     out.generation = src.generation;
-    out.segments.extend_from_slice(&src.segments);
+    out.copy_segments_from(src);
     out.leases.extend_from_slice(&src.leases);
     out.retired.extend_from_slice(&src.retired);
     out.roots.reserve(src.roots.len());
