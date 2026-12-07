@@ -1027,7 +1027,7 @@ impl<'c, 'f, 't, 'b> WorkerSource for RunCratesSource<'c, 'f, 't, 'b> {
         entry: &mut AVec<'_, u8>,
         scratch: &mut UnifiedScratch,
     ) -> UnifiedMakeOutcome {
-        if !self.enable_unified {
+        if !self.enable_unified || shared_front.profiles_witness_calls() {
             return UnifiedMakeOutcome::Fallback;
         }
         let (lto_machine, emit_mode) = match self.lto_lir_mode {

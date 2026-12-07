@@ -18,6 +18,8 @@
 //!    `T: Measurable + Bonus` share 1× witness bodies natively; editing `score` to introduce
 //!    reflection invalidates cached trampolines via `ReadKind::PolyBodyText`.
 
+#![feature(allocator_ext)]
+
 use std::collections::HashMap;
 
 use blaze_emit::{Isa, Os};
@@ -835,6 +837,107 @@ pub fn main() -> u64 {
     assert_eq!(placed.mode.tier_state(slot_c), TierState::Opt);
     let c_val: u64 = 7;
     assert_eq!(fn_c(&c_val as *const u64), 7 + 99 + 1000, "proactive PGO score::<C> mismatch");
+}
+
+#[test]
+fn pgo_witness_specialization_changes_only_the_hot_callers_lowered_callee() {
+    use blaze_ladder::code_records::body_digest;
+    use blaze_ladder::front2::program::lazy::SharedLazyFront;
+    use blaze_ladder::run::make_one::CallContextKey;
+    use blaze_ladder::symbols::witness_specialization_context;
+
+    let f = fixture(r#"#![feature(no_core, lang_items)]
+#![no_core]
+#![no_main]
+#[lang = "sized"] trait Sized {}
+#[lang = "copy"] trait Copy {}
+trait Measure { fn measure(&self) -> u64; }
+struct A(u64);
+impl Measure for A { fn measure(&self) -> u64 { self.0 + 1 } }
+#[inline(never)] fn score<T: Measure>(x: &T) -> u64 { x.measure() + 100 }
+#[inline(never)] fn caller_a(x: &A) -> u64 { score(x) }
+#[inline(never)] fn caller_b(x: &A) -> u64 { score(x) + 1 }
+#[no_mangle] pub fn main() -> u64 { caller_a(&A(10)) + caller_b(&A(20)) }
+"#);
+    let ids = ids_of(&f);
+    let caller_a = fn_named(&f, "caller_a");
+    let caller_b = fn_named(&f, "caller_b");
+    let score = fn_named(&f, "score");
+    let records = reader(&f).records;
+    let digest = |item| {
+        let mut digest = None;
+        assert!(records.each_item(0, &mut |key, _| {
+            if checker_of(key) == item {
+                digest = records.text_of(key).map(|text| body_digest(text.text, None));
+            }
+        }));
+        digest.expect("fixture item body digest")
+    };
+
+    let walk_calls = |selected: &[CallContextKey], profile: bool| {
+        let b = builder_fast();
+        let mut store = MemoryStore::new_in(alloc());
+        let mut maker = Maker::new(reader(&f), Some(ids.entry), &b, alloc());
+        let shared_alloc = blaze_own::testing::heap().shared();
+        let shared = SharedLazyFront::new_in(shared_alloc).with_witness_specializations(selected);
+        let shared = if profile { shared.with_witness_profiling() } else { shared };
+        maker.share_front(std::sync::Arc::new_in(shared, shared_alloc));
+        let (walk, _) = walk_records(ids.entry, &ids, &mut store, &b, &producer(), &mut maker, alloc())
+            .expect("walk lowered PGO fixture");
+        let callees = |row: usize| {
+            let key = walk.key(row).expect("walk row key");
+            let bytes = store.get(key).expect("entry lookup").expect("kept entry");
+            let entry = EntryView::read(bytes).expect("entry view");
+            let mut names = Vec::new();
+            entry.each_declared(|decl| {
+                if decl.tabled == score {
+                    names.push(decl.name.to_vec());
+                }
+                Ok(())
+            }, |error| error).expect("entry declarations");
+            names
+        };
+        let caller_target = |caller| {
+            let row = (0..walk.len()).find(|&row| walk.tabled(row) == caller).expect("lowered caller");
+            let mut calls = callees(row);
+            assert_eq!(calls.len(), 1, "caller must declare one score target");
+            calls.pop().unwrap()
+        };
+        let hot_target = caller_target(caller_a);
+        let cold_target = caller_target(caller_b);
+        let uses_shared_witness = |target: &[u8]| {
+            let row = (0..walk.len()).find(|&row| walk.name(row) == target).expect("lowered score target");
+            callees(row).iter().any(|name| name.starts_with(&blaze_build::WITNESS_BODY_ITEM.0.to_le_bytes()))
+        };
+        let hot_uses_witness = uses_shared_witness(&hot_target);
+        let cold_uses_witness = uses_shared_witness(&cold_target);
+        (hot_target, cold_target, hot_uses_witness, cold_uses_witness)
+    };
+
+    let (control_a, control_b, a_shared, b_shared) = walk_calls(&[], false);
+    assert_eq!(control_a, control_b);
+    assert!(a_shared && b_shared, "without context heat both callers must use the shared witness");
+    let hot_caller = digest(caller_a);
+    assert_ne!(hot_caller, digest(caller_b));
+    let selected = CallContextKey {
+        caller_body_digest: hot_caller,
+        callee_body_digest: digest(score),
+        type_arg_shape_digest: ContentId::of("blaze witness type argument shape 1", &control_a[16..]),
+    };
+    let (observed_a, observed_b, a_shared, b_shared) = walk_calls(&[], true);
+    let observed_context = blaze_ladder::symbols::witness_call_context;
+    assert_eq!(observed_context(&observed_a), Some((selected, false)));
+    assert_eq!(observed_context(&observed_b), Some((CallContextKey {
+        caller_body_digest: digest(caller_b), ..selected
+    }, false)));
+    assert!(a_shared && b_shared, "profiling must preserve shared witness dispatch");
+    let (hot, cold, hot_shared, cold_shared) = walk_calls(&[selected], true);
+    assert_ne!(hot, control_a, "the hot caller must select a separate score instance");
+    assert!(witness_specialization_context(&hot) == Some(selected));
+    assert!(witness_specialization_context(&cold).is_none());
+    assert!(!hot_shared, "the specialized instance must bypass the shared witness");
+    assert_eq!(cold, observed_b);
+    assert!(cold_shared, "the cold caller must still reach the shared witness");
 }
 
 /// Test 3 (Soundness Negative Controls + `&mut T` / Multi-Trait Witness + Rule 21 Domain & Invalidation):

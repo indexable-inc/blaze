@@ -106,6 +106,55 @@ pub const NAME_MOST_NODES: u32 = 1 << 24;
 /// so one name past this would cost gigabytes before anything is built.
 pub const NAME_MOST_BYTES: usize = 1 << 28;
 
+const WITNESS_SPECIALIZATION_TAG: &[u8] = b"BLZWITNESS02";
+const WITNESS_OBSERVATION_TAG: &[u8] = b"BLZWITNESS01";
+const WITNESS_SPECIALIZATION_LEN: usize = WITNESS_SPECIALIZATION_TAG.len() + 96;
+
+/// Checkout-independent identity of a generic call context.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct CallContextKey {
+    pub caller_body_digest: ContentId,
+    pub callee_body_digest: ContentId,
+    pub type_arg_shape_digest: ContentId,
+}
+
+pub(crate) fn append_witness_context(name: &mut AVec<'_, u8>, context: CallContextKey, specialized: bool) {
+    name.extend_from_slice(if specialized { WITNESS_SPECIALIZATION_TAG } else { WITNESS_OBSERVATION_TAG });
+    name.extend_from_slice(&context.caller_body_digest.0);
+    name.extend_from_slice(&context.callee_body_digest.0);
+    name.extend_from_slice(&context.type_arg_shape_digest.0);
+}
+
+/// The attributed context of a specialized slot's declared instance name.
+pub fn witness_specialization_context(name: &[u8]) -> Option<CallContextKey> {
+    let (context, specialized) = witness_call_context(name)?;
+    specialized.then_some(context)
+}
+
+/// The attributed context of a profiled witness call, including calls still using a trampoline.
+pub fn witness_call_context(name: &[u8]) -> Option<(CallContextKey, bool)> {
+    let start = name.len().checked_sub(WITNESS_SPECIALIZATION_LEN)?;
+    let shape = name.get(16..start)?;
+    let (suffix, specialized) = match name[start..].strip_prefix(WITNESS_SPECIALIZATION_TAG) {
+        Some(suffix) => (suffix, true),
+        None => (name[start..].strip_prefix(WITNESS_OBSERVATION_TAG)?, false),
+    };
+    let context = CallContextKey {
+        caller_body_digest: ContentId(suffix[..32].try_into().ok()?),
+        callee_body_digest: ContentId(suffix[32..64].try_into().ok()?),
+        type_arg_shape_digest: ContentId(suffix[64..].try_into().ok()?),
+    };
+    (context.type_arg_shape_digest == ContentId::of("blaze witness type argument shape 1", shape)).then_some((context, specialized))
+}
+
+pub(crate) fn instance_without_context(name: &[u8]) -> &[u8] {
+    if witness_call_context(name).is_some() {
+        &name[..name.len() - WITNESS_SPECIALIZATION_LEN]
+    } else {
+        name
+    }
+}
+
 /// Why an instance has no name, or a name does not decode.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum SymbolError {
@@ -562,6 +611,7 @@ struct Open {
 /// its children already interned (each reference is to a node before it), so no stack and no
 /// recursion.
 pub fn decode_instance(name: &[u8], ground: &mut PortableTys<'_>, scratch: Alloc<'_>) -> Result<(ItemKey, List), SymbolError> {
+    let name = instance_without_context(name);
     let mut r = Reader { bytes: name, at: 0 };
     let item = ItemKey(r.u128()?);
     let list = with alloc = scratch { decode_forest(&mut r, ground) }?;

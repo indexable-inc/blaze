@@ -1,13 +1,13 @@
-//! Persisted cross-run `BPG1` PGO profile storage in the CAS store (Rule 86, Rule 30).
+//! Persisted cross-run PGO profile storage in the CAS store (Rule 86, Rule 30).
 //!
 //! Unifies primary slot-based JIT + persisted PGO execution (`blaze run`, `blaze test`, and
 //! `blaze build --jit`) with opt-in experimental standalone AOT export (`blaze build --aot-experimental`):
-//! - Every JIT run merges its executed function symbols into a content-addressed `BPG1` record
+//! - Every JIT run merges its executed function symbols into a content-addressed `BPG3` record
 //!   under `pgo_ptr_key(program_shape)` using exponential decay (`7/8`), keeping both the pointer
 //!   and record rooted under the program's CAS root.
-//! - `blaze build --aot-experimental` loads the persisted `BPG1` record under that same
-//!   checkout-path-free key and hands it to `export_lto::optimize_export_all_par_with_calls` (as
-//!   `ExportLtoOpts::pgo_bytes`).
+//! - `blaze build --aot-experimental` loads the BPG1 table embedded in the persisted BPG3 record
+//!   under that checkout-path-free key and hands it to `export_lto::optimize_export_all_par_with_calls`
+//!   (as `ExportLtoOpts::pgo_bytes`).
 
 use core::alloc::Allocator;
 use core::fmt;
@@ -21,6 +21,7 @@ use blaze_hash::cap::Map;
 use crate::guarded::{Scratch, guard};
 use blaze_ids::ContentId;
 use blaze_keyed::kind::ReservedTag;
+pub(crate) use blaze_ladder::run::make_one::CallContextKey;
 use blaze_lir::body::BodyId;
 use blaze_lir::pgo::{
     BodyIdentity, BodyWeight, PgoRecordError, PgoSiteTable, StaleMatchPolicy, StaleMatchStats,
@@ -40,10 +41,135 @@ use bstd::path::{Path, PathError as BstdPathError};
 
 use crate::store::plain_place::StoreAlloc;
 
-const PGO_PTR_DOMAIN: &str = "blaze-cli pgo profile ptr 4";
-const PGO_REC_DOMAIN: &str = "blaze-cli pgo profile rec 4";
+const PGO_PTR_DOMAIN: &str = "blaze-cli bpg3 profile ptr 1";
+const PGO_REC_DOMAIN: &str = "blaze-cli bpg3 profile rec 1";
 const BPG2_PTR_DOMAIN: &str = "blaze-cli bpg2 profile ptr 1";
 const BPG2_REC_DOMAIN: &str = "blaze-cli bpg2 profile rec 1";
+const MAX_CALL_CONTEXTS: usize = 1 << 20;
+const MAX_FLAT_PROFILE_BYTES: usize = 256 << 20;
+const CONTEXT_BYTES: usize = 104;
+const PGO_HEADER_BYTES: usize = 12;
+
+/// Decision made for one witness-generic call context.  Contexts are keyed by the
+/// complete caller/callee/type-shape tuple, so a hot caller can be specialized while
+/// another caller of the same callee keeps using the shared witness body.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg(test)]
+pub(crate) enum WitnessSpecialization {
+    Specialize,
+    KeepSharedWitness,
+}
+
+/// Selects the highest-weight witness contexts within the specialization budget.
+pub(crate) struct WitnessSpecializationPlanner<'a> {
+    selected: AVec<'a, CallContextKey>,
+}
+
+impl<'a> WitnessSpecializationPlanner<'a> {
+    pub(crate) fn new(
+        profile: Option<&PgoRecord<'_>>,
+        threshold: u64,
+        budget: usize,
+        alloc: Alloc<'a>,
+    ) -> Self {
+        let mut selected = Vec::new_in(alloc);
+        if budget != 0 && let Some(profile) = profile {
+            let mut candidates = Vec::new_in(alloc);
+            candidates.extend(profile.contexts().filter(|&(_, weight)| weight >= threshold));
+            let rank = |a: &(CallContextKey, u64), b: &(CallContextKey, u64)| {
+                b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0))
+            };
+            if budget < candidates.len() {
+                candidates.as_mut_slice().select_nth_unstable_by(budget, rank);
+                candidates.truncate(budget);
+            }
+            selected.extend(candidates.iter().map(|&(key, _)| key));
+            selected.sort_unstable();
+        }
+        Self { selected }
+    }
+
+    pub(crate) fn selected(&self) -> &[CallContextKey] {
+        self.selected.as_slice()
+    }
+
+    #[must_use]
+    #[cfg(test)]
+    pub(crate) fn decide(&self, key: CallContextKey) -> WitnessSpecialization {
+        if self.selected().binary_search(&key).is_ok() {
+            WitnessSpecialization::Specialize
+        } else {
+            WitnessSpecialization::KeepSharedWitness
+        }
+    }
+}
+
+/// A BPG3 envelope with canonical, sorted context weights and an embedded BPG1 table.
+pub(crate) struct PgoRecord<'a> {
+    flat: &'a [u8],
+    contexts: &'a [u8],
+}
+
+impl<'a> PgoRecord<'a> {
+    fn verify(key: CasKey, bytes: &'a [u8]) -> Result<Self, PgoRecordError> {
+        let Some(header) = bytes.first_chunk::<PGO_HEADER_BYTES>() else {
+            return Err(PgoRecordError::TooShort);
+        };
+        if &header[..4] != b"BPG3" {
+            return Err(PgoRecordError::BadMagic);
+        }
+        let flat_len = u32::from_le_bytes(header[4..8].try_into().unwrap()) as usize;
+        let count = u32::from_le_bytes(header[8..12].try_into().unwrap()) as usize;
+        if count > MAX_CALL_CONTEXTS || flat_len > MAX_FLAT_PROFILE_BYTES {
+            return Err(PgoRecordError::LimitExceeded);
+        }
+        if bytes.len() != PGO_HEADER_BYTES + flat_len + count * CONTEXT_BYTES {
+            return Err(PgoRecordError::LengthMismatch);
+        }
+        if key != CasKey(ContentId::of(PGO_REC_DOMAIN, bytes)) {
+            return Err(PgoRecordError::BadDigest);
+        }
+        let (flat, contexts) = bytes[PGO_HEADER_BYTES..].split_at(flat_len);
+        let record = Self { flat, contexts };
+        let mut previous = None;
+        for (context, weight) in record.contexts() {
+            if weight == 0 || previous.is_some_and(|prior| prior >= context) {
+                return Err(PgoRecordError::MalformedEntry);
+            }
+            previous = Some(context);
+        }
+        Ok(record)
+    }
+
+    fn contexts(&self) -> impl Iterator<Item = (CallContextKey, u64)> + '_ {
+        self.contexts.chunks_exact(CONTEXT_BYTES).map(Self::context_row)
+    }
+
+    fn context_row(row: &[u8]) -> (CallContextKey, u64) {
+        let key = CallContextKey {
+            caller_body_digest: ContentId(row[..32].try_into().unwrap()),
+            callee_body_digest: ContentId(row[32..64].try_into().unwrap()),
+            type_arg_shape_digest: ContentId(row[64..96].try_into().unwrap()),
+        };
+        (key, u64::from_le_bytes(row[96..].try_into().unwrap()))
+    }
+
+    #[cfg(test)]
+    fn context_weight(&self, key: CallContextKey) -> u64 {
+        self.contexts().find(|&(context, _)| context == key).map_or(0, |(_, weight)| weight)
+    }
+}
+
+/// Verify the address and both profile formats before admitting a remote BPG3 record.
+pub(crate) fn verify_pgo_record(
+    key: CasKey,
+    bytes: &[u8],
+    alloc: Alloc<'_>,
+) -> Result<(), PgoRecordError> {
+    let profile = PgoRecord::verify(key, bytes)?;
+    PgoSiteTable::decode(profile.flat, alloc)?;
+    Ok(())
+}
 
 /// Maximum per-run body weight awarded to a cold function whose observed call count stayed below
 /// `TIER_UP_CALL_THRESHOLD`: its `7/8` exponential-decay steady-state fixed point
@@ -83,7 +209,7 @@ pub(crate) fn weight_for_calls(calls: u32) -> u64 {
 const PGO_DECAY_NUM: u64 = 7;
 const PGO_DECAY_DEN: u64 = 8;
 
-/// Checkout-path-free CAS pointer key for a program's persisted `BPG1` PGO profile.
+/// Checkout-path-free CAS pointer key for a program's persisted `BPG3` PGO profile.
 pub(crate) fn pgo_ptr_key(program_shape: ContentId) -> CasKey {
     let mut h = blaze_ids::Hasher::new(PGO_PTR_DOMAIN);
     h.id(&program_shape);
@@ -130,7 +256,7 @@ impl fmt::Display for PgoStoreError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             PgoStoreError::Store(why) => write!(f, "persisted PGO profile store error: {why}"),
-            PgoStoreError::Decode(why) => write!(f, "persisted BPG1 PGO record refused: {why}"),
+            PgoStoreError::Decode(why) => write!(f, "persisted PGO record refused: {why}"),
             PgoStoreError::Bpg2(why) => write!(f, "persisted BPG2 PGO sidecar refused: {why}"),
             PgoStoreError::Portable(label) => f.write_str(label),
             PgoStoreError::Fs(_) => f.write_str("portable PGO file IO error"),
@@ -140,12 +266,18 @@ impl fmt::Display for PgoStoreError {
 
 impl core::error::Error for PgoStoreError {}
 
-/// Loads the persisted `BPG1` PGO record bytes (and its record key, for GC rooting) pointed to by
-/// `ptr_key`, returning `Ok(None)` when no profile has been recorded yet or its target expired.
+/// Projects the embedded BPG1 bytes for flat-profile consumers and returns the BPG3 CAS root key.
 pub(crate) fn load_pgo<'m, D: Driver>(
     lent: &'m Lent<D, StoreAlloc>,
     ptr_key: &CasKey,
 ) -> Result<Option<(CasKey, &'m [u8])>, PgoStoreError> {
+    Ok(load_pgo_record(lent, ptr_key)?.map(|(key, profile)| (key, profile.flat)))
+}
+
+pub(crate) fn load_pgo_record<'m, D: Driver>(
+    lent: &'m Lent<D, StoreAlloc>,
+    ptr_key: &CasKey,
+) -> Result<Option<(CasKey, PgoRecord<'m>)>, PgoStoreError> {
     let tag = ReservedTag::Drive.tag();
     let rec_key = match lent.pointed(tag, ptr_key) {
         Ok(Some(key)) => key,
@@ -155,7 +287,8 @@ pub(crate) fn load_pgo<'m, D: Driver>(
     let Some(held) = lent.get(&rec_key).map_err(PgoStoreError::Store)? else {
         return Ok(None);
     };
-    Ok(Some((rec_key, held.bytes)))
+    let profile = PgoRecord::verify(rec_key, held.bytes).map_err(PgoStoreError::Decode)?;
+    Ok(Some((rec_key, profile)))
 }
 
 /// Loads and strictly validates a persisted `BPG2` branch-entropy / value-specialization sidecar
@@ -352,8 +485,9 @@ pub(crate) fn hot_symbols_in<'a>(
 }
 
 /// Records real observed per-slot call counts (`call_counts`) and hot/opt-promoted symbols
-/// (`JIT_HOT_BODY_WEIGHT`) from a finished JIT run into the program's persisted `BPG1` CAS
+/// (`JIT_HOT_BODY_WEIGHT`) from a finished JIT run into the program's persisted `BPG3` CAS
 /// profile, returning `Some((ptr_key, rec_key))` so the caller roots both under `keep_program`.
+#[cfg(test)]
 pub(crate) fn record_jit_pgo_call_counts<D: Driver>(
     lent: &Lent<D, StoreAlloc>,
     ptr_key: &CasKey,
@@ -361,12 +495,28 @@ pub(crate) fn record_jit_pgo_call_counts<D: Driver>(
     hot_symbols: &[[u8; 32]],
     alloc: Alloc<'_>,
 ) -> Result<Option<(CasKey, CasKey)>, PgoStoreError> {
+    record_jit_pgo_observations(lent, ptr_key, call_counts, hot_symbols, &[], alloc)
+}
+
+pub(crate) fn record_jit_pgo_observations<D: Driver>(
+    lent: &Lent<D, StoreAlloc>,
+    ptr_key: &CasKey,
+    call_counts: &[([u8; 32], u32)],
+    hot_symbols: &[[u8; 32]],
+    call_contexts: &[(CallContextKey, u64)],
+    alloc: Alloc<'_>,
+) -> Result<Option<(CasKey, CasKey)>, PgoStoreError> {
+    if call_contexts.len() > MAX_CALL_CONTEXTS {
+        return Err(PgoStoreError::Decode(PgoRecordError::LimitExceeded));
+    }
     let any_positive = call_counts.iter().any(|&(_, calls)| calls > 0);
-    if !any_positive && hot_symbols.is_empty() {
+    if !any_positive && hot_symbols.is_empty() && !call_contexts.iter().any(|&(_, weight)| weight > 0) {
         return Ok(None);
     }
-    let existing = load_pgo(lent, ptr_key)?.map(|(_, bytes)| bytes);
-    let encoded = merge_jit_call_counts(existing, call_counts, hot_symbols, alloc)
+    let existing = load_pgo_record(lent, ptr_key)?.map(|(_, profile)| profile);
+    let flat = merge_jit_call_counts(existing.as_ref().map(|p| p.flat), call_counts, hot_symbols, alloc)
+        .map_err(PgoStoreError::Decode)?;
+    let encoded = encode_pgo_record(flat.as_slice(), existing.as_ref(), call_contexts, alloc)
         .map_err(PgoStoreError::Decode)?;
     let rec_key = CasKey(ContentId::of(PGO_REC_DOMAIN, encoded.as_slice()));
     let tag = ReservedTag::Drive.tag();
@@ -382,6 +532,48 @@ pub(crate) fn record_jit_pgo_call_counts<D: Driver>(
         lent.point(tag, ptr_key, &rec_key).map_err(PgoStoreError::Store)?;
     }
     Ok(Some((*ptr_key, rec_key)))
+}
+
+fn encode_pgo_record<'a>(
+    flat: &[u8],
+    prior: Option<&PgoRecord<'_>>,
+    fresh: &[(CallContextKey, u64)],
+    alloc: Alloc<'a>,
+) -> Result<AVec<'a, u8>, PgoRecordError> {
+    if flat.len() > MAX_FLAT_PROFILE_BYTES {
+        return Err(PgoRecordError::LimitExceeded);
+    }
+    let mut contexts = Vec::new_in(alloc);
+    contexts.extend_from_slice(fresh);
+    if let Some(prior) = prior {
+        for (key, weight) in prior.contexts() {
+            contexts.push((key, weight - weight.div_ceil(PGO_DECAY_DEN)));
+        }
+    }
+    contexts.sort_unstable_by_key(|&(key, _)| key);
+    let mut encoded = Vec::new_in(alloc);
+    encoded.extend_from_slice(b"BPG3");
+    encoded.extend_from_slice(&(flat.len() as u32).to_le_bytes());
+    encoded.extend_from_slice(&0u32.to_le_bytes());
+    encoded.extend_from_slice(flat);
+    let mut count = 0u32;
+    for rows in contexts.as_slice().chunk_by(|a, b| a.0 == b.0) {
+        let weight = rows.iter().fold(0u64, |sum, &(_, weight)| sum.saturating_add(weight));
+        if weight == 0 {
+            continue;
+        }
+        count += 1;
+        if count as usize > MAX_CALL_CONTEXTS {
+            return Err(PgoRecordError::LimitExceeded);
+        }
+        let key = rows[0].0;
+        encoded.extend_from_slice(&key.caller_body_digest.0);
+        encoded.extend_from_slice(&key.callee_body_digest.0);
+        encoded.extend_from_slice(&key.type_arg_shape_digest.0);
+        encoded.extend_from_slice(&weight.to_le_bytes());
+    }
+    encoded[8..12].copy_from_slice(&count.to_le_bytes());
+    Ok(encoded)
 }
 
 /// Portable body key for a JIT symbol digest and target/program CFG shape digest.
@@ -768,6 +960,93 @@ mod tests {
                 Err(_) => panic!("{}", $msg),
             }
         };
+    }
+
+    #[test]
+    fn pgo_witness_specialization_requires_context_heat_and_budget() {
+        use WitnessSpecialization::{KeepSharedWitness, Specialize};
+
+        let alloc = blaze_own::testing::heap().alloc();
+        let sim = Sim::new(45, Faults::default());
+        let mut cfg = config(FileName::new("store").expect("dir"), &StoreSettings::default(), Facts { boot: Some(1), nonce: 1 }, alloc);
+        cfg.liveness = Liveness::Reached;
+        let lent = must_ok!(open(sim, cfg, alloc), "open store");
+        let profiled = pgo_ptr_key(ContentId::of("pgo witness test", b"profiled"));
+        let control = pgo_ptr_key(ContentId::of("pgo witness test", b"control"));
+        let hot = CallContextKey {
+            caller_body_digest: ContentId([1; 32]),
+            callee_body_digest: ContentId([2; 32]),
+            type_arg_shape_digest: ContentId([3; 32]),
+        };
+        let cold = CallContextKey { caller_body_digest: ContentId([4; 32]), ..hot };
+        let also_hot = CallContextKey { type_arg_shape_digest: ContentId([5; 32]), ..hot };
+        let counts = [([2; 32], 25)];
+        let hot_symbols = [[2; 32]];
+        must_ok!(record_jit_pgo_observations(
+            &lent, &profiled, &counts, &hot_symbols, &[(hot, 800), (cold, 1), (also_hot, 700)], alloc,
+        ), "record context weights").expect("profile record");
+        must_ok!(record_jit_pgo_call_counts(&lent, &control, &counts, &hot_symbols, alloc), "record control").expect("control record");
+        let (_, profile) = must_ok!(load_pgo_record(&lent, &profiled), "load profile").expect("profile");
+        let (_, control_profile) = must_ok!(load_pgo_record(&lent, &control), "load control").expect("control profile");
+        assert_eq!(profile.flat, control_profile.flat);
+
+        let planner = WitnessSpecializationPlanner::new(Some(&profile), 400, 1, alloc);
+        assert_eq!(planner.decide(cold), KeepSharedWitness);
+        assert_eq!(planner.decide(also_hot), KeepSharedWitness);
+        assert_eq!(planner.decide(hot), Specialize);
+
+        let planner = WitnessSpecializationPlanner::new(Some(&control_profile), 400, 1, alloc);
+        assert_eq!(planner.decide(hot), KeepSharedWitness);
+    }
+
+    #[test]
+    fn pgo_store_preserves_call_contexts_and_checks_record_address() {
+        let alloc = blaze_own::testing::heap().alloc();
+        let sim = Sim::new(44, Faults::default());
+        let mut cfg = config(FileName::new("store").expect("dir"), &StoreSettings::default(), Facts { boot: Some(1), nonce: 1 }, alloc);
+        cfg.liveness = Liveness::Reached;
+        let lent = must_ok!(open(sim, cfg, alloc), "open store");
+        let ptr = pgo_ptr_key(ContentId::of("pgo context test", b"program"));
+        let key = CallContextKey {
+            caller_body_digest: ContentId([1; 32]),
+            callee_body_digest: ContentId([2; 32]),
+            type_arg_shape_digest: ContentId([3; 32]),
+        };
+        let other_caller = CallContextKey { caller_body_digest: ContentId([4; 32]), ..key };
+        let (_, record) = must_ok!(
+            record_jit_pgo_observations(&lent, &ptr, &[([2; 32], 25)], &[], &[(key, 800)], alloc),
+            "persist observations"
+        ).expect("record");
+        let (_, profile) = must_ok!(load_pgo_record(&lent, &ptr), "load profile").expect("present");
+        assert_eq!(profile.context_weight(key), 800);
+        assert_eq!(profile.context_weight(other_caller), 0);
+        let flat = PgoSiteTable::decode(profile.flat, alloc).expect("flat profile");
+        assert_eq!(flat.body_weight(BodyId([2; 32])), 25);
+
+        let (_, next) = must_ok!(
+            record_jit_pgo_call_counts(&lent, &ptr, &[([2; 32], 1)], &[], alloc),
+            "decay observations"
+        ).expect("record");
+        assert_ne!(record, next);
+        let (_, profile) = must_ok!(load_pgo_record(&lent, &ptr), "load decayed").expect("present");
+        assert_eq!(profile.context_weight(key), 700);
+        let bytes = must_ok!(lent.get(&next), "read record").expect("present").bytes;
+        assert!(verify_pgo_record(next, bytes, alloc).is_ok());
+        assert!(PgoRecord::verify(record, bytes).is_err());
+        assert!(PgoRecord::verify(next, &bytes[..bytes.len() - 1]).is_err());
+
+        let mut malformed_flat = Vec::from_slice_in(bytes, alloc);
+        malformed_flat[PGO_HEADER_BYTES] ^= 0x80;
+        let malformed_flat_key = CasKey(ContentId::of(PGO_REC_DOMAIN, malformed_flat.as_slice()));
+        assert!(matches!(verify_pgo_record(malformed_flat_key, malformed_flat.as_slice(), alloc), Err(PgoRecordError::BadMagic)));
+
+        let mut tampered = Vec::from_slice_in(bytes, alloc);
+        let last = tampered.len() - 1;
+        tampered[last] ^= 0x80;
+        assert!(matches!(PgoRecord::verify(next, tampered.as_slice()), Err(PgoRecordError::BadDigest)));
+        tampered[last + 1 - 8..].fill(0);
+        let malformed = CasKey(ContentId::of(PGO_REC_DOMAIN, tampered.as_slice()));
+        assert!(matches!(PgoRecord::verify(malformed, tampered.as_slice()), Err(PgoRecordError::MalformedEntry)));
     }
 
     #[test]
