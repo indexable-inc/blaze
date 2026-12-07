@@ -5,15 +5,18 @@ name: release
 # Linux x86-64, and macOS ARM64 on ONE fast `ix-cpu-32` ARM64 runner using `--target` cross-compilation
 # (plus a ~30s native x86-64 execution smoke check of the packaged tarball; zero `macos-*` runners
 # and zero `ubuntu-*` compiler build jobs).
-# Uploads all release assets + SHA256SUMS + B3SUMS + library archive to Cloudflare R2
-# (`blaze-releases`, served at https://blaze-releases.ix.dev) and GitHub Releases, and updates
-# the `canary` (and optionally `stable`) channel pointers.
+# Uploads release assets, checksums, and the library archive to Cloudflare R2. Main pushes
+# update the R2 canary channel. Tags and manual releases also publish to GitHub Releases.
 on:
   push:
+    branches: [main]
+    paths:
+      - 'crates/**'
+      - 'library/**'
+      - 'vendor/**'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
     tags: ["v[0-9]*"]
-  schedule:
-    # Daily bleeding-edge canary build (v0.YYYYMMDD.N, promote_stable=false) so releases never go stale.
-    - cron: "0 8 * * *"
   workflow_dispatch:
     inputs:
       tag:
@@ -37,8 +40,9 @@ on:
         type: string
 
 concurrency:
-  group: release-${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref }}
-  cancel-in-progress: false
+  # A main push cancels any in-progress run in its group, including a dispatch that shares it.
+  group: canary-release-${{ github.event_name == 'workflow_dispatch' && format('manual-{0}', inputs.tag) || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
 
 permissions:
   contents: read
@@ -231,7 +235,6 @@ jobs:
       - id: meta
         env:
           EVENT_NAME: ${{ github.event_name }}
-          GH_TOKEN: ${{ github.token }}
           INPUT_TAG: ${{ inputs.tag }}
           INPUT_STABLE: ${{ inputs.promote_stable }}
           INPUT_BLAZE_VERSION: ${{ inputs.blaze_version }}
@@ -242,20 +245,8 @@ jobs:
           if [ "$REF_TYPE" = "tag" ]; then
             TAG="$REF_NAME"
             PROMOTE="true"
-          elif [ "$EVENT_NAME" = "schedule" ]; then
-            today="$(date -u +%Y%m%d)"
-            TAG=""
-            for n in 0 1 2 3 4 5 6 7 8 9; do
-              cand="v0.${today}.${n}"
-              if ! gh release view "$cand" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
-                TAG="$cand"
-                break
-              fi
-            done
-            if [ -z "$TAG" ]; then
-              echo "::error::exhausted daily canary tags v0.${today}.0..9" >&2
-              exit 1
-            fi
+          elif [ "$EVENT_NAME" = "push" ] && [ "$GITHUB_REF" = "refs/heads/main" ]; then
+            TAG="v0.$(date -u +%Y%m%d).${GITHUB_RUN_NUMBER}"
             PROMOTE="false"
           else
             TAG="$INPUT_TAG"
@@ -824,6 +815,7 @@ jobs:
       TAG: ${{ needs.prepare.outputs.tag }}
       VERSION: ${{ needs.prepare.outputs.version }}
       PROMOTE_STABLE: ${{ needs.prepare.outputs.promote_stable }}
+      MAIN_CANARY: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
     steps:
       - uses: actions/checkout@v7
       - uses: ./.github/actions/script
@@ -864,6 +856,10 @@ jobs:
               all_three=false
             fi
           done
+          if [ "$MAIN_CANARY" = "true" ] && [ "$all_three" != "true" ]; then
+            echo "::error::main canary requires all three release targets" >&2
+            exit 1
+          fi
           echo "all_three=$all_three" >> "$GITHUB_OUTPUT"
           echo "All 3 targets present: $all_three"
       - name: Generate SHA256SUMS and B3SUMS
@@ -885,6 +881,7 @@ jobs:
           aws --version
           timeout -k 30 900 python3 -I .github/scripts/r2.py "{\"kind\": \"release\", \"tag\": \"$TAG\", \"dir\": \"out\", \"run\": true, \"s3\": true}"
       - name: Create or update GitHub Release
+        if: env.MAIN_CANARY != 'true'
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -921,7 +918,9 @@ jobs:
             [ -n "$stable_ver" ] || { echo "::error::empty stable channel pointer from https://blaze-releases.ix.dev/channels/stable" >&2; exit 1; }
             printf '%s\n' "$stable_ver" > channels/stable
           fi
-          timeout -k 30 120 gh release upload channels --repo "$GITHUB_REPOSITORY" --clobber channels/stable channels/canary
+          if [ "${MAIN_CANARY:-false}" != "true" ]; then
+            timeout -k 30 120 gh release upload channels --repo "$GITHUB_REPOSITORY" --clobber channels/stable channels/canary
+          fi
       - if: steps.targets.outputs.all_three == 'true'
         name: Upload channel pointers to R2
         env:
@@ -931,3 +930,62 @@ jobs:
         run: |
           set -euo pipefail
           timeout -k 30 180 python3 -I .github/scripts/r2.py '{"kind": "channels", "dir": "channels", "run": true, "s3": true}'
+
+  bump-cli-version:
+    name: roll forward the CI Blaze pin
+    needs: [prepare, smoke-x86_64, publish]
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main' && needs.prepare.outputs.promote_stable == 'false'
+    runs-on: ubuntu-26.04-arm
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: main
+          fetch-depth: 0
+      - name: Commit and push the published canary pin
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
+        run: |
+          set -euo pipefail
+          pin=.github/blaze-cli-version
+          message="chore(ci): bump blaze-cli-version to $VERSION [skip ci]"
+          printf '%s\n' "$VERSION" > "$pin"
+          if git diff --quiet -- "$pin"; then
+            exit 0
+          fi
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git add -- "$pin"
+          git commit -m "$message"
+          for attempt in 1 2 3 4 5; do
+            if [ "$attempt" -gt 1 ]; then
+              sleep 2
+              if ! timeout -k 5 20 git fetch origin main; then
+                continue
+              fi
+              if ! timeout -k 5 20 git rebase origin/main; then
+                conflicts="$(git diff --name-only --diff-filter=U)"
+                if [ -d "$(git rev-parse --git-path rebase-merge)" ] ||
+                   [ -d "$(git rev-parse --git-path rebase-apply)" ]; then
+                  git rebase --abort
+                fi
+                if [ "$conflicts" != "$pin" ]; then
+                  continue
+                fi
+                git reset --hard origin/main
+                printf '%s\n' "$VERSION" > "$pin"
+                if git diff --quiet -- "$pin"; then
+                  exit 0
+                fi
+                git add -- "$pin"
+                git commit -m "$message"
+              fi
+            fi
+            if timeout -k 5 20 git push origin main; then
+              exit 0
+            fi
+          done
+          echo "::error::could not push the Blaze CLI pin to main after five attempts" >&2
+          exit 1
