@@ -105,25 +105,26 @@ target component's measured share (Amdahl bound).
 **Fail-Fast by Cost Order (Cheapest Falsifier First) & Tightest Loop (`µs/ms -> ms -> s -> min`):**
 In every pipeline — compiler phases, CI/release workflows, network/storage protocols, test suites,
 and agent edit-verify loops — order checks strictly by ascending cost (**µs/ms
-graph/hash/schema/version/pin/flag invariants -> ms syntax/signatures/wire framing -> s targeted
-unit/DST/check -> min full build/release/real-project run**) so cheap invariants fail at millisecond
-0. **Never hide a cheap check behind an expensive stage** (e.g. never wait for a full `std` compile,
-workspace build, or multi-minute release job to discover a broken dependency graph, mismatched
-pin/hash/schema, bad CLI flag, unwired caller, or syntax/signature error that a µs/ms check catches
-up front). Never pay for a huge loop (compiling all of `std`, checking the full workspace, or
-building a standalone AOT/release binary) when a smaller loop (`#![no_std]` fixture, single-crate
-test, or filtered unit/DST/E2E check) proves the exact seam in milliseconds or seconds; escalate to
-the large loop only *after* cheaper falsifiers and the tight loop are green. Always optimize the
-edit-verify feedback loop before iterating on a bug, feature, or perf target: if verifying a single
-change takes minutes (e.g. a full AOT self-rebuild, cache-busting recompiles, or an end-to-end suite
-that fails only at the very end), STOP immediately and build a faster loop first — an isolated
-`#![no_std]`/unit/DST repro (ms), targeted single-crate test or `--jit` execution (seconds),
-fail-fast stage diagnostics, or fixing the cache-busting/architectural bottleneck — **even when
-doing so requires a substantial rearchitecture up front**. Never accept multi-minute blind loops
-when a smaller interval or rearchitecture can make verification fast. Reach for `blaze query`
-(`sigs`/`fields`/`item`/`callers`/`deps`/`rdeps`/`tests`), `blaze inspect`, `blaze codemod`, and
-`blaze prof` before grepping or paging large files; emit local Mach-O/ELF `N_SECT` function symbols
-so `sample`, `nm`, `objdump`, and `lldb` work out of the box, write clean textual IR dumpers
+graph/hash/schema/version/pin/flag invariants -> ms syntax/signatures/wire framing -> fast
+`gpt-6.2-sol -c model_reasoning_effort=low` pre-test diff review -> s targeted unit/DST/check -> min
+full build/release/real-project run**) so cheap invariants fail at millisecond 0. **Never hide a
+cheap check behind an expensive stage** (e.g. never wait for a full `std` compile, workspace build,
+or multi-minute release job to discover a broken dependency graph, mismatched pin/hash/schema, bad
+CLI flag, unwired caller, or obvious bug/missing edge case/compile error that a µs/ms check or fast
+pre-test diff review catches up front). Never pay for a huge loop (compiling all of `std`, checking
+the full workspace, or building a standalone AOT/release binary) when a smaller loop (`#![no_std]`
+fixture, single-crate test, or filtered unit/DST/E2E check) proves the exact seam in milliseconds or
+seconds; escalate to the large loop only *after* cheaper falsifiers and the tight loop are green.
+Always optimize the edit-verify feedback loop before iterating on a bug, feature, or perf target: if
+verifying a single change takes minutes (e.g. a full AOT self-rebuild, cache-busting recompiles, or
+an end-to-end suite that fails only at the very end), STOP immediately and build a faster loop first
+— an isolated `#![no_std]`/unit/DST repro (ms), targeted single-crate test or `--jit` execution
+(seconds), fail-fast stage diagnostics, or fixing the cache-busting/architectural bottleneck —
+**even when doing so requires a substantial rearchitecture up front**. Never accept multi-minute
+blind loops when a smaller interval or rearchitecture can make verification fast. Reach for `blaze
+query` (`sigs`/`fields`/`item`/`callers`/`deps`/`rdeps`/`tests`), `blaze inspect`, `blaze codemod`,
+and `blaze prof` before grepping or paging large files; emit local Mach-O/ELF `N_SECT` function
+symbols so `sample`, `nm`, `objdump`, and `lldb` work out of the box, write clean textual IR dumpers
 (`mfmt`), and wire single-function diff/regression harnesses before grinding. Sharpening the loop
 pays for itself on iteration two and compounds across every agent that touches the tree.
 
@@ -139,26 +140,31 @@ repo, exit status, unchecked item count, and root cause upfront.
 
 ## codex-for-big-refactors (rule 104)
 
-**Default `codex` `gpt-6.2-sol` worker for exploration, diagnosis & big edits (`blaze codemod` ->
-code-only `codex` `gpt-6.2-sol` -> our `inherit` workers):** Default to `bunx @openai/codex@latest
---yolo -m gpt-6.2-sol -c model_reasoning_effort=low` (code-only, fast mode; `low` is the lowest
-valid reasoning level for `gpt-6.2-sol` — escalate to `medium`/`high` only when stuck on a hard bug)
-for **heavy codebase exploration, bug diagnosis, and big/mechanical code edits** (paired with `blaze
-codemod` where syntax-driven), while our own workers (using the default `inherit` model)
-**orchestrate, verify, and land**: (1) **Deterministic sweep first (where syntax-driven):** run
-`blaze codemod` (or `astlog` / `ast-grep`) for mechanical token-pattern, path-rename, and AST
-rewrites (`edit-rust-by-syntax`). (2) **Code-only `codex` `gpt-6.2-sol` worker for exploration,
-diagnosis & edits:** invoke `bunx @openai/codex@latest --yolo -m gpt-6.2-sol -c
+**Default `codex` `gpt-6.2-sol` worker for exploration, diagnosis, big edits & pre-test diff review
+(`blaze codemod` -> code-only `codex` `gpt-6.2-sol` -> fast pre-test diff review -> our `inherit`
+workers):** Default to `bunx @openai/codex@latest --yolo -m gpt-6.2-sol -c
+model_reasoning_effort=low` (code-only, fast mode; `low` is the lowest valid reasoning level for
+`gpt-6.2-sol` — escalate to `medium`/`high` only when stuck on a hard bug) for **heavy codebase
+exploration, bug diagnosis, big/mechanical code edits** (paired with `blaze codemod` where
+syntax-driven), and **fast pre-test/pre-build diff review**, while our own workers (using the
+default `inherit` model) **orchestrate, verify, and land**: (1) **Deterministic sweep first (where
+syntax-driven):** run `blaze codemod` (or `astlog` / `ast-grep`) for mechanical token-pattern,
+path-rename, and AST rewrites (`edit-rust-by-syntax`). (2) **Code-only `codex` `gpt-6.2-sol` worker
+for exploration, diagnosis & edits:** invoke `bunx @openai/codex@latest --yolo -m gpt-6.2-sol -c
 model_reasoning_effort=low` by default for heavy codebase exploration, root-cause bug diagnosis,
 simple well-scoped tasks, and big/mechanical multi-file edits (running edits inside a dedicated
 isolated git worktree; bump to `-c model_reasoning_effort=medium` or `high` only if stuck on a hard
 bug). **Strict boundary — code and read-only analysis ONLY:** external `codex` workers MUST NOT run
 any git remote, release, or ops actions — zero `git push`, zero `git merge`, zero PR
 creation/merging (`gh pr`), zero CI triggers, zero Cloudflare commands, and zero deploy/publish
-actions. (3) **Our `inherit`-model workers own orchestration, verification & landing:** our own
-subagents/workers (using the default `inherit` model) scope briefs and orchestrate lanes, inspect
-the diagnosis or worktree diff, run `blaze check` / `blaze test` (and exact-tree Rule-68 smoke),
-open and merge the PR, and clean up the worktree.
+actions. (3) **Fast pre-test / pre-build diff review before burning build/test time:** before
+running builds or tests on a change, run a fast read-only `bunx @openai/codex@latest --yolo -m
+gpt-6.2-sol -c model_reasoning_effort=low` review of the diff (`git diff`) to catch obvious bugs,
+missing edge cases, unwired seams, or compile errors up front (`sharpen-your-tools`), and fix any
+findings before spending build/test time. (4) **Our `inherit`-model workers own orchestration,
+verification & landing:** our own subagents/workers (using the default `inherit` model) scope briefs
+and orchestrate lanes, inspect the diagnosis or worktree diff, run `blaze check` / `blaze test` (and
+exact-tree Rule-68 smoke), open and merge the PR, and clean up the worktree.
 
 <!-- End of the generated rules. Hand-written notes follow. -->
 

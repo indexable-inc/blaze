@@ -1,6 +1,6 @@
 ---
 name: build-and-test
-description: "How blaze is built, checked, tested and measured, and how a lane runs: `blaze` itself builds, checks, tests, and smokes everything — including Blaze (`blaze-cli`, `blaze-launcher`, `scripts`), user projects, demos, `bstd`, and extension crates — with zero `cargo` or `rustc` in normal dev, testing, or landing (default `blaze build` is lazy JIT+PGO with zero stubs, `--compile-all` eagerly compiles all reachable `CodeRecord`s in parallel with zero AOT linking, and `--aot-experimental` is standalone Mach-O/ELF/PE export; the pinned-toolchain bootstrap seed is strictly for fresh-machine seeding or broken-binary recovery), fail-fast by cost order (cheapest falsifier first across compiler, CI/release, protocol, test, and agent loops: µs/ms graph/hash/schema -> ms syntax/sigs -> s unit/check -> min build/release; never hide a cheap check behind an expensive stage), all agent work on the Mac (no VM, no AWS host), single-runner cross-compile invariant in CI (never spin up slow OS-specific `macos-*`/`windows-*` build matrices when `--target` + `Sysroot::Pinned` cross-compiles every target in parallel on ONE fast `ix-cpu-32` runner; reserve OS runners strictly for native kernel execution checks), a timeout on every command and a skeptical pre-mortem auditing every seam before launching and while waiting on any >2 min slow loop (CI, releases, full builds, deploys, long benchmarks), preferring all lanes writing and committing in one directory (allowing at most one temporary parallel worktree removed immediately on merge when the primary checkout is locked by an active integration/smoke/merge pass), while the root coordinator delegates purely to subagents (defaulting to code-only `bunx @openai/codex@latest --yolo -m gpt-6.2-sol -c model_reasoning_effort=low` workers for heavy codebase exploration, bug diagnosis, and big/mechanical code edits in an isolated git worktree — escalating to `medium`/`high` only when stuck on a hard bug, with zero git push/merge/PR/CI/Cloudflare/deploy actions, while our own `inherit`-model workers orchestrate, verify, build once, admit each piece onto the last green head, and land). How tests are written (property tests, deterministic simulation, testing a causal claim) is the `testing` skill; the smoke run before a merge is the `landing` skill. Load before any build, check, test run, CI/release/deploy/benchmark slow loop, bisect or measurement, before running any command that can hang, before splitting work across subagents, and when starting or ending a lane."
+description: "How blaze is built, checked, tested and measured, and how a lane runs: `blaze` itself builds, checks, tests, and smokes everything — including Blaze (`blaze-cli`, `blaze-launcher`, `scripts`), user projects, demos, `bstd`, and extension crates — with zero `cargo` or `rustc` in normal dev, testing, or landing (default `blaze build` is lazy JIT+PGO with zero stubs, `--compile-all` eagerly compiles all reachable `CodeRecord`s in parallel with zero AOT linking, and `--aot-experimental` is standalone Mach-O/ELF/PE export; the pinned-toolchain bootstrap seed is strictly for fresh-machine seeding or broken-binary recovery), fail-fast by cost order (cheapest falsifier first across compiler, CI/release, protocol, test, and agent loops: µs/ms graph/hash/schema -> ms syntax/sigs -> fast `gpt-6.2-sol -c model_reasoning_effort=low` pre-test diff review -> s unit/check -> min build/release; never hide a cheap check behind an expensive stage), all agent work on the Mac (no VM, no AWS host), single-runner cross-compile invariant in CI (never spin up slow OS-specific `macos-*`/`windows-*` build matrices when `--target` + `Sysroot::Pinned` cross-compiles every target in parallel on ONE fast `ix-cpu-32` runner; reserve OS runners strictly for native kernel execution checks), a timeout on every command and a skeptical pre-mortem auditing every seam before launching and while waiting on any >2 min slow loop (CI, releases, full builds, deploys, long benchmarks), preferring all lanes writing and committing in one directory (allowing at most one temporary parallel worktree removed immediately on merge when the primary checkout is locked by an active integration/smoke/merge pass), while the root coordinator delegates purely to subagents (defaulting to code-only `bunx @openai/codex@latest --yolo -m gpt-6.2-sol -c model_reasoning_effort=low` workers for heavy codebase exploration, bug diagnosis, big/mechanical code edits in an isolated git worktree, and a fast pre-test/pre-build diff review to catch obvious bugs, missing edge cases, or compile errors before burning test/build time — escalating to `medium`/`high` only when stuck on a hard bug, with zero git push/merge/PR/CI/Cloudflare/deploy actions, while our own `inherit`-model workers orchestrate, verify, build once, admit each piece onto the last green head, and land). How tests are written (property tests, deterministic simulation, testing a causal claim) is the `testing` skill; the smoke run before a merge is the `landing` skill. Load before any build, check, test run, CI/release/deploy/benchmark slow loop, bisect or measurement, before running any command that can hang, before splitting work across subagents, and when starting or ending a lane."
 ---
 
 # Building, testing and measuring blaze
@@ -269,25 +269,26 @@ case in one run (key every crate of std, check every item), then fix what it lis
 **Fail-Fast by Cost Order (Cheapest Falsifier First) & Tightest Loop (`µs/ms -> ms -> s -> min`):**
 In every pipeline — compiler phases, CI/release workflows, network/storage protocols, test suites,
 and agent edit-verify loops — order checks strictly by ascending cost (**µs/ms
-graph/hash/schema/version/pin/flag invariants -> ms syntax/signatures/wire framing -> s targeted
-unit/DST/check -> min full build/release/real-project run**) so cheap invariants fail at millisecond
-0. **Never hide a cheap check behind an expensive stage** (e.g. never wait for a full `std` compile,
-workspace build, or multi-minute release job to discover a broken dependency graph, mismatched
-pin/hash/schema, bad CLI flag, unwired caller, or syntax/signature error that a µs/ms check catches
-up front). Never pay for a huge loop (compiling all of `std`, checking the full workspace, or
-building a standalone AOT/release binary) when a smaller loop (`#![no_std]` fixture, single-crate
-test, or filtered unit/DST/E2E check) proves the exact seam in milliseconds or seconds; escalate to
-the large loop only *after* cheaper falsifiers and the tight loop are green. Always optimize the
-edit-verify feedback loop before iterating on a bug, feature, or perf target: if verifying a single
-change takes minutes (e.g. a full AOT self-rebuild, cache-busting recompiles, or an end-to-end suite
-that fails only at the very end), STOP immediately and build a faster loop first — an isolated
-`#![no_std]`/unit/DST repro (ms), targeted single-crate test or `--jit` execution (seconds),
-fail-fast stage diagnostics, or fixing the cache-busting/architectural bottleneck — **even when
-doing so requires a substantial rearchitecture up front**. Never accept multi-minute blind loops
-when a smaller interval or rearchitecture can make verification fast. Reach for `blaze query`
-(`sigs`/`fields`/`item`/`callers`/`deps`/`rdeps`/`tests`), `blaze inspect`, `blaze codemod`, and
-`blaze prof` before grepping or paging large files; emit local Mach-O/ELF `N_SECT` function symbols
-so `sample`, `nm`, `objdump`, and `lldb` work out of the box, write clean textual IR dumpers
+graph/hash/schema/version/pin/flag invariants -> ms syntax/signatures/wire framing -> fast
+`gpt-6.2-sol -c model_reasoning_effort=low` pre-test diff review -> s targeted unit/DST/check -> min
+full build/release/real-project run**) so cheap invariants fail at millisecond 0. **Never hide a
+cheap check behind an expensive stage** (e.g. never wait for a full `std` compile, workspace build,
+or multi-minute release job to discover a broken dependency graph, mismatched pin/hash/schema, bad
+CLI flag, unwired caller, or obvious bug/missing edge case/compile error that a µs/ms check or fast
+pre-test diff review catches up front). Never pay for a huge loop (compiling all of `std`, checking
+the full workspace, or building a standalone AOT/release binary) when a smaller loop (`#![no_std]`
+fixture, single-crate test, or filtered unit/DST/E2E check) proves the exact seam in milliseconds or
+seconds; escalate to the large loop only *after* cheaper falsifiers and the tight loop are green.
+Always optimize the edit-verify feedback loop before iterating on a bug, feature, or perf target: if
+verifying a single change takes minutes (e.g. a full AOT self-rebuild, cache-busting recompiles, or
+an end-to-end suite that fails only at the very end), STOP immediately and build a faster loop first
+— an isolated `#![no_std]`/unit/DST repro (ms), targeted single-crate test or `--jit` execution
+(seconds), fail-fast stage diagnostics, or fixing the cache-busting/architectural bottleneck —
+**even when doing so requires a substantial rearchitecture up front**. Never accept multi-minute
+blind loops when a smaller interval or rearchitecture can make verification fast. Reach for `blaze
+query` (`sigs`/`fields`/`item`/`callers`/`deps`/`rdeps`/`tests`), `blaze inspect`, `blaze codemod`,
+and `blaze prof` before grepping or paging large files; emit local Mach-O/ELF `N_SECT` function
+symbols so `sample`, `nm`, `objdump`, and `lldb` work out of the box, write clean textual IR dumpers
 (`mfmt`), and wire single-function diff/regression harnesses before grinding. Sharpening the loop
 pays for itself on iteration two and compounds across every agent that touches the tree.
 
@@ -350,26 +351,31 @@ test passes end-to-end through the real new path and any replaced legacy path is
 
 ## codex-for-big-refactors (rule 104)
 
-**Default `codex` `gpt-6.2-sol` worker for exploration, diagnosis & big edits (`blaze codemod` ->
-code-only `codex` `gpt-6.2-sol` -> our `inherit` workers):** Default to `bunx @openai/codex@latest
---yolo -m gpt-6.2-sol -c model_reasoning_effort=low` (code-only, fast mode; `low` is the lowest
-valid reasoning level for `gpt-6.2-sol` — escalate to `medium`/`high` only when stuck on a hard bug)
-for **heavy codebase exploration, bug diagnosis, and big/mechanical code edits** (paired with `blaze
-codemod` where syntax-driven), while our own workers (using the default `inherit` model)
-**orchestrate, verify, and land**: (1) **Deterministic sweep first (where syntax-driven):** run
-`blaze codemod` (or `astlog` / `ast-grep`) for mechanical token-pattern, path-rename, and AST
-rewrites (`edit-rust-by-syntax`). (2) **Code-only `codex` `gpt-6.2-sol` worker for exploration,
-diagnosis & edits:** invoke `bunx @openai/codex@latest --yolo -m gpt-6.2-sol -c
+**Default `codex` `gpt-6.2-sol` worker for exploration, diagnosis, big edits & pre-test diff review
+(`blaze codemod` -> code-only `codex` `gpt-6.2-sol` -> fast pre-test diff review -> our `inherit`
+workers):** Default to `bunx @openai/codex@latest --yolo -m gpt-6.2-sol -c
+model_reasoning_effort=low` (code-only, fast mode; `low` is the lowest valid reasoning level for
+`gpt-6.2-sol` — escalate to `medium`/`high` only when stuck on a hard bug) for **heavy codebase
+exploration, bug diagnosis, big/mechanical code edits** (paired with `blaze codemod` where
+syntax-driven), and **fast pre-test/pre-build diff review**, while our own workers (using the
+default `inherit` model) **orchestrate, verify, and land**: (1) **Deterministic sweep first (where
+syntax-driven):** run `blaze codemod` (or `astlog` / `ast-grep`) for mechanical token-pattern,
+path-rename, and AST rewrites (`edit-rust-by-syntax`). (2) **Code-only `codex` `gpt-6.2-sol` worker
+for exploration, diagnosis & edits:** invoke `bunx @openai/codex@latest --yolo -m gpt-6.2-sol -c
 model_reasoning_effort=low` by default for heavy codebase exploration, root-cause bug diagnosis,
 simple well-scoped tasks, and big/mechanical multi-file edits (running edits inside a dedicated
 isolated git worktree; bump to `-c model_reasoning_effort=medium` or `high` only if stuck on a hard
 bug). **Strict boundary — code and read-only analysis ONLY:** external `codex` workers MUST NOT run
 any git remote, release, or ops actions — zero `git push`, zero `git merge`, zero PR
 creation/merging (`gh pr`), zero CI triggers, zero Cloudflare commands, and zero deploy/publish
-actions. (3) **Our `inherit`-model workers own orchestration, verification & landing:** our own
-subagents/workers (using the default `inherit` model) scope briefs and orchestrate lanes, inspect
-the diagnosis or worktree diff, run `blaze check` / `blaze test` (and exact-tree Rule-68 smoke),
-open and merge the PR, and clean up the worktree.
+actions. (3) **Fast pre-test / pre-build diff review before burning build/test time:** before
+running builds or tests on a change, run a fast read-only `bunx @openai/codex@latest --yolo -m
+gpt-6.2-sol -c model_reasoning_effort=low` review of the diff (`git diff`) to catch obvious bugs,
+missing edge cases, unwired seams, or compile errors up front (`sharpen-your-tools`), and fix any
+findings before spending build/test time. (4) **Our `inherit`-model workers own orchestration,
+verification & landing:** our own subagents/workers (using the default `inherit` model) scope briefs
+and orchestrate lanes, inspect the diagnosis or worktree diff, run `blaze check` / `blaze test` (and
+exact-tree Rule-68 smoke), open and merge the PR, and clean up the worktree.
 
 <!-- End of the generated rules. Hand-written notes follow. -->
 
@@ -420,10 +426,10 @@ From [docs/contributing.md#working-in-parallel](../../../docs/contributing.md#wo
 - Done (`clean-up-lane`): any blaze process the lane left running, any home it made, and its
   merged branch (`git branch -D <branch>`).
 
-## 3-layer exploration, diagnosis & big-edit pyramid
+## 3-layer exploration, diagnosis, big-edit & pre-test review pyramid
 
-For heavy codebase exploration, bug diagnosis, and big/mechanical code edits:
+For heavy codebase exploration, bug diagnosis, big/mechanical code edits, and pre-test diff review:
 
 1. **Deterministic `blaze codemod` first (where syntax-driven):** handle mechanical token-pattern, path-rename, and AST rewrites with `blaze codemod` (or `astlog` / `ast-grep`).
-2. **Code-only `codex` (`gpt-6.2-sol`) by default:** delegate heavy codebase exploration, bug diagnosis, and big/mechanical multi-file edits to `bunx @openai/codex@latest --yolo -m gpt-6.2-sol -c model_reasoning_effort=low` (running edits inside an isolated git worktree; escalate to `medium`/`high` only when stuck on a hard bug). **Strict boundary — code and read-only analysis ONLY:** external `codex` workers must NEVER run `git push`, `git merge`, `gh pr`, CI, Cloudflare, or deploy/release actions.
+2. **Code-only `codex` (`gpt-6.2-sol`) by default:** delegate heavy codebase exploration, bug diagnosis, big/mechanical multi-file edits (inside an isolated git worktree; escalate to `medium`/`high` only when stuck on a hard bug), and a **fast pre-test/pre-build diff review** (`git diff`) before running builds or tests to catch obvious bugs, missing edge cases, unwired seams, or compile errors up front, via `bunx @openai/codex@latest --yolo -m gpt-6.2-sol -c model_reasoning_effort=low`. **Strict boundary — code and read-only analysis ONLY:** external `codex` workers must NEVER run `git push`, `git merge`, `gh pr`, CI, Cloudflare, or deploy/release actions.
 3. **Our `inherit`-model workers own orchestration, verification & landing:** our own workers (using the default `inherit` model) orchestrate lanes, review the diagnosis or worktree diff, run `blaze check` / `blaze test` (and exact-tree Rule-68 smoke), open/merge the PR, and clean up the worktree.
