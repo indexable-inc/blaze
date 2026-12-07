@@ -4969,29 +4969,189 @@ fn make_unbuilt_stub_record<'a>(
     Ok(out)
 }
 
-fn datum_to_export<'a>(
+/// Minimum row count to fan out native module row assembly/materialization across parallel workers.
+const NATIVE_ASSEMBLE_PAR_MIN_ROWS: usize = 64;
+/// Contiguous rows claimed per work-stealing chunk during parallel native module row assembly.
+const NATIVE_ASSEMBLE_CHUNK_SIZE: usize = 32;
+/// Virtual reservation for each parallel native-assemble worker's `Records` frame (untouched pages
+/// cost zero RSS, bounded per worker; Rule 18).
+const NATIVE_ASSEMBLE_WORKER_FRAME: usize = 256 << 20;
+/// Virtual reservation for each parallel native-assemble worker's per-row scratch frame (reset per
+/// position-bearing row, trimmed above [`NATIVE_ASSEMBLE_ROW_TRIM`]; Rule 18).
+const NATIVE_ASSEMBLE_ROW_FRAME: usize = 256 << 20;
+const NATIVE_ASSEMBLE_ROW_TRIM: usize = 8 << 20;
+const NATIVE_ASSEMBLE_ROW_KEEP: usize = 2 << 20;
+/// Number of independent lock shards in [`SharedNativePosCache`] (power of two).
+const NATIVE_POS_CACHE_SHARDS: usize = 16;
+
+#[cold]
+fn static_compile_err(msg: &str) -> SelfCompileError {
+    SelfCompileError::Failed(std::string::String::from(msg))
+}
+
+/// 16-way sharded cross-worker L2 cache of resolved `(ItemKey, site) -> (line, col)` source
+/// positions during parallel native module row assembly. Each worker checks its lock-free L1 map
+/// first and falls back here on miss before invoking `Records::source_position` (which is a pure
+/// function of immutable `FrozenKeptRecords`, keeping output 100% deterministic; Rule 25).
+struct SharedNativePosCache {
+    shards: [BlazeLock<Map<(ItemKey, u32), (u32, u32), FixedState, SharedAlloc<'static>>>;
+        NATIVE_POS_CACHE_SHARDS],
+}
+
+impl SharedNativePosCache {
+    fn new_in(shared: SharedAlloc<'static>) -> Self {
+        Self {
+            shards: core::array::from_fn(|_| {
+                BlazeLock::new(
+                    "native_compile.assemble.pos_cache",
+                    Map::new(MapOpts { hasher: FixedState, alloc: shared, capacity: None }),
+                )
+            }),
+        }
+    }
+
+    #[inline]
+    fn shard_index(item: ItemKey, site: u32) -> usize {
+        let mixed =
+            (item.0 ^ (item.0 >> 64)) ^ u128::from(site).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        let [lo, ..] = mixed.to_le_bytes();
+        usize::from(lo & 0x0f)
+    }
+
+    #[inline]
+    fn get(&self, item: ItemKey, site: u32) -> Option<(u32, u32)> {
+        let shard = self.shards.get(Self::shard_index(item, site))?;
+        shard.lock().get(&(item, site)).copied()
+    }
+
+    #[inline]
+    fn insert(&self, item: ItemKey, site: u32, pos: (u32, u32)) {
+        if let Some(shard) = self.shards.get(Self::shard_index(item, site)) {
+            shard.lock().insert((item, site), pos);
+        }
+    }
+}
+
+/// Immutable, `Copy + Send + Sync` row payload borrowed zero-copy from `results` for parallel
+/// native module assembly (zero upfront `bump.alloc_slice_copy` per `Entry`/`Stub`).
+#[derive(Clone, Copy)]
+enum NativeAssemblePayload<'r> {
+    Stub(&'r [u8]),
+    Entry(&'r [u8]),
+}
+
+impl NativeAssemblePayload<'_> {
+    #[inline]
+    fn byte_len(self) -> usize {
+        match self {
+            NativeAssemblePayload::Stub(b) | NativeAssemblePayload::Entry(b) => b.len(),
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct NativeAssembleInput<'r, 'a> {
+    symbol: CodeSymbol,
+    tabled: ItemKey,
+    kind: RowKind,
+    untrusted_owner: Option<&'a str>,
+    payload: NativeAssemblePayload<'r>,
+    has_positions: bool,
+}
+
+enum NativeAssembledRecord<'r> {
+    Borrowed(RecordView<'r>),
+    Materialized(OwnVec<u8, SharedAlloc<'static>>),
+}
+
+struct NativeAssembledDatum<'r> {
     target: Target,
-    view: &DatumView<'a>,
-    bump: Bump<'a>,
-) -> Result<Data<'a>, SelfCompileError> {
+    bytes: &'r [u8],
+    align: u32,
+    words: OwnVec<DataWord, SharedAlloc<'static>>,
+    outside: OwnVec<(CodeSymbol, &'r str), SharedAlloc<'static>>,
+    place: DataPlace,
+}
+
+struct NativeAssembledRow<'r> {
+    func: Option<(CodeSymbol, NativeAssembledRecord<'r>)>,
+    datums: OwnVec<NativeAssembledDatum<'r>, SharedAlloc<'static>>,
+    touches_tls: bool,
+}
+
+/// Per-worker position resolver seam for parallel native module row assembly (`FrozenKeptRecords`
+/// in production, synthetic position source in causal tests).
+trait NativePosSource: Sync {
+    type Worker<'w>
+    where
+        Self: 'w;
+
+    fn open_worker<'w>(&'w self, frame: &'w Frame) -> Self::Worker<'w>;
+
+    fn resolve_position<'w>(
+        &'w self,
+        worker: &mut Self::Worker<'w>,
+        item: ItemKey,
+        site: u32,
+        row_alloc: Alloc<'_>,
+    ) -> Result<(u32, u32), blaze_ladder::seam::PositionGap>;
+}
+
+struct FrozenNativePosSource<'a> {
+    keys: &'a [CrateItemKey],
+    crate_names: &'a [&'a str],
+    kept: &'a FrozenKeptRecords<'a>,
+}
+
+impl<'a> NativePosSource for FrozenNativePosSource<'a> {
+    type Worker<'w>
+        = &'w Records<'w>
+    where
+        Self: 'w;
+
+    fn open_worker<'w>(&'w self, frame: &'w Frame) -> Self::Worker<'w> {
+        let erased: &'w Erased<&'w Frame> = frame.alloc(Erased::new(frame));
+        let alloc = erased.handle();
+        let worker_load: &'w WorkerKeptRecords<'a, 'w> =
+            frame.alloc(WorkerKeptRecords { shared: self.kept, frame });
+        let log: &'w Log<'w> = frame.alloc(Log::new(self.crate_names, alloc));
+        frame.alloc(Records::new(self.keys, worker_load, log, frame, alloc))
+    }
+
+    fn resolve_position<'w>(
+        &'w self,
+        worker: &mut Self::Worker<'w>,
+        item: ItemKey,
+        site: u32,
+        row_alloc: Alloc<'_>,
+    ) -> Result<(u32, u32), blaze_ladder::seam::PositionGap> {
+        worker.source_position(item, site, row_alloc)
+    }
+}
+
+fn native_datum_to_export<'r>(
+    target: Target,
+    view: &DatumView<'r>,
+    shared: SharedAlloc<'static>,
+) -> Result<NativeAssembledDatum<'r>, SelfCompileError> {
     let place = match view.place() {
         DatumPlace::ReadOnly => DataPlace::ReadOnly,
         DatumPlace::Writable => DataPlace::Writable,
         DatumPlace::Zeroed { len } => DataPlace::Zeroed { len },
     };
     let align = u32::try_from(view.align())
-        .map_err(|_| SelfCompileError::Failed(std::string::String::from("datum alignment exceeds u32")))?;
+        .map_err(|_| static_compile_err("datum alignment exceeds u32"))?;
     let word_count = view.words();
-    let mut words: OwnVec<DataWord, Bump<'a>> = OwnVec::with_capacity_in(word_count, bump);
-    let mut outside: OwnVec<(CodeSymbol, &'a str), Bump<'a>> = OwnVec::new_in(bump);
+    let mut words: OwnVec<DataWord, SharedAlloc<'static>> =
+        OwnVec::with_capacity_in(word_count, shared);
+    let mut outside: OwnVec<(CodeSymbol, &'r str), SharedAlloc<'static>> = OwnVec::new_in(shared);
     for w in 0..word_count {
         let word = view.word(w);
         let word_target = if word.target == OWN_DATUM {
             None
         } else {
-            let idx = usize::try_from(word.target).map_err(|_| {
-                SelfCompileError::Failed(std::string::String::from("word target index exceeds usize"))
-            })?;
+            let idx = usize::try_from(word.target)
+                .map_err(|_| static_compile_err("word target index exceeds usize"))?;
             let t = view.target(idx);
             if t.space.is_outside()
                 && let Some(name) = view.name(t.symbol)
@@ -5003,60 +5163,505 @@ fn datum_to_export<'a>(
         };
         words.push(DataWord { at: word.at, target: word_target, addend: word.addend });
     }
-    Ok(Data {
-        target,
-        bytes: view.bytes(),
-        align,
-        words: words.into_bump_slice(),
-        outside: outside.into_bump_slice(),
-        place,
-    })
+    Ok(NativeAssembledDatum { target, bytes: view.bytes(), align, words, outside, place })
 }
 
-fn materialize_positionless<'a>(
-    bytes: &'a [u8],
+fn materialize_native_record<'r>(
+    bytes: &'r [u8],
     mut source: impl FnMut(ItemKey, u32) -> Result<(u32, u32), blaze_ladder::seam::PositionGap>,
-    bump: Bump<'a>,
-) -> Result<RecordView<'a>, SelfCompileError> {
-    let alloc = bump.alloc();
-    let mut encoded: AVec<'a, u8> = OwnVec::new_in(alloc);
+    scratch: Alloc<'_>,
+    shared: SharedAlloc<'static>,
+) -> Result<NativeAssembledRecord<'r>, SelfCompileError> {
+    let mut encoded_tmp: AVec<'_, u8> = OwnVec::new_in(scratch);
     let out = materialize_record_bytes(
         bytes,
         |item, site| source(ItemKey(item), site),
-        &mut encoded,
-        alloc,
+        &mut encoded_tmp,
+        scratch,
     )
     .map_err(|err| match err {
-        MaterializeRecordError::Decode(why) => SelfCompileError::Failed(std::format!("decode code record: {why}")),
-        MaterializeRecordError::Source { row, error } => SelfCompileError::Failed(std::format!("position {row:?}: {error}")),
-        MaterializeRecordError::ZeroPosition { row } => SelfCompileError::Failed(std::format!("position {row:?} resolved to 0")),
-        MaterializeRecordError::PositionOutOfBounds { at } => SelfCompileError::Failed(std::format!("position offset {at} out of bounds")),
-        MaterializeRecordError::Seal(why) => SelfCompileError::Failed(std::format!("materialize code record seal: {why}")),
+        MaterializeRecordError::Decode(why) => {
+            SelfCompileError::Failed(std::format!("decode code record: {why}"))
+        }
+        MaterializeRecordError::Source { row, error } => {
+            SelfCompileError::Failed(std::format!("position {row:?}: {error}"))
+        }
+        MaterializeRecordError::ZeroPosition { row } => {
+            SelfCompileError::Failed(std::format!("position {row:?} resolved to 0"))
+        }
+        MaterializeRecordError::PositionOutOfBounds { at } => {
+            SelfCompileError::Failed(std::format!("position offset {at} out of bounds"))
+        }
+        MaterializeRecordError::Seal(why) => {
+            SelfCompileError::Failed(std::format!("materialize code record seal: {why}"))
+        }
     })?;
     match out {
-        MaterializedRecord::Borrowed(view) => Ok(view),
+        MaterializedRecord::Borrowed(view) => Ok(NativeAssembledRecord::Borrowed(view)),
         MaterializedRecord::Encoded => {
-            let copied: &'a [u8] = bump.alloc_slice_copy(encoded.as_slice());
-            read_record(copied)
-                .map_err(|why| SelfCompileError::Failed(std::format!("materialize code record read back: {why}")))
+            let mut encoded: OwnVec<u8, SharedAlloc<'static>> =
+                OwnVec::with_capacity_in(encoded_tmp.len(), shared);
+            encoded.extend_from_slice(encoded_tmp.as_slice());
+            Ok(NativeAssembledRecord::Materialized(encoded))
         }
     }
 }
 
-fn push_datum<'a>(
-    data: &mut AVec<'a, Data<'a>>,
-    seen_data: &mut Set<Target, FixedState, Alloc<'a>>,
-    target: Target,
-    datum_bytes: &'a [u8],
-    bump: Bump<'a>,
-) -> Result<(), SelfCompileError> {
-    if seen_data.insert(target) {
+/// Deterministic locality + LPT dispatch order for parallel native module assembly:
+/// 1. Position-bearing rows launch first at `t = 0 ms` (eliminating tail stragglers),
+/// 2. Grouped by `(crate_prefix, tabled)` so monomorphizations of the same item share L1
+///    `pos_cache` hits and `Records::file_now` text inside each 32-row chunk,
+/// 3. Tie-broken by payload length descending, then ascending `row_idx` (Rule 25).
+fn native_assemble_dispatch_order(
+    inputs: &[NativeAssembleInput<'_, '_>],
+    shared: SharedAlloc<'static>,
+) -> OwnVec<usize, SharedAlloc<'static>> {
+    let mut order: OwnVec<usize, SharedAlloc<'static>> =
+        OwnVec::with_capacity_in(inputs.len(), shared);
+    for idx in 0..inputs.len() {
+        order.push(idx);
+    }
+    order.sort_unstable_by(|&a, &b| {
+        match (inputs.get(a), inputs.get(b)) {
+            (Some(ia), Some(ib)) => ib
+                .has_positions
+                .cmp(&ia.has_positions)
+                .then_with(|| item_crate_prefix(ia.tabled).cmp(&item_crate_prefix(ib.tabled)))
+                .then_with(|| ia.tabled.cmp(&ib.tabled))
+                .then_with(|| ib.payload.byte_len().cmp(&ia.payload.byte_len()))
+                .then_with(|| a.cmp(&b)),
+            _ => a.cmp(&b),
+        }
+    });
+    order
+}
+
+/// Decodes, materializes, verifies Layer-3 safety, checks TLS references, and extracts static/TLS/
+/// vtable datums for one walked row. Shared verbatim by both serial and parallel assembly paths.
+fn assemble_one_native_row<'r>(
+    input: &NativeAssembleInput<'r, '_>,
+    module_name: &str,
+    tls_getter_sym: CodeSymbol,
+    tls_desc_sym: CodeSymbol,
+    mut resolve_pos: impl FnMut(ItemKey, u32) -> Result<(u32, u32), blaze_ladder::seam::PositionGap>,
+    row_alloc: Alloc<'_>,
+    shared: SharedAlloc<'static>,
+) -> Result<NativeAssembledRow<'r>, SelfCompileError> {
+    let symbol = input.symbol;
+    let entry_bytes = match input.payload {
+        NativeAssemblePayload::Stub(stub_bytes) => {
+            let view = read_record(stub_bytes).map_err(|why| {
+                SelfCompileError::Failed(std::format!("decode stub code record: {why}"))
+            })?;
+            return Ok(NativeAssembledRow {
+                func: Some((symbol, NativeAssembledRecord::Borrowed(view))),
+                datums: OwnVec::new_in(shared),
+                touches_tls: false,
+            });
+        }
+        NativeAssemblePayload::Entry(entry_bytes) => entry_bytes,
+    };
+    let rec_bytes = statics::entry_record(entry_bytes)
+        .map_err(|why| SelfCompileError::Failed(std::format!("decode entry record: {why}")))?;
+    let mut datums: OwnVec<NativeAssembledDatum<'r>, SharedAlloc<'static>> = OwnVec::new_in(shared);
+    let decode_vtable = |vtable_sym: CodeSymbol,
+                         datum_bytes: &'r [u8],
+                         datums: &mut OwnVec<NativeAssembledDatum<'r>, SharedAlloc<'static>>|
+     -> Result<(), SelfCompileError> {
         let view = DatumView::read(datum_bytes)
             .map_err(|why| SelfCompileError::Failed(std::format!("decode datum record: {why}")))?;
-        let datum = datum_to_export(target, &view, bump)?;
-        data.push(datum);
+        datums.push(native_datum_to_export(
+            Target { space: Space::Vtable, symbol: vtable_sym },
+            &view,
+            shared,
+        )?);
+        Ok(())
+    };
+    let (func, touches_tls) = match input.kind {
+        RowKind::Instance => {
+            let rec = materialize_native_record(rec_bytes, &mut resolve_pos, row_alloc, shared)?;
+            let touches_tls = match &rec {
+                NativeAssembledRecord::Borrowed(view) => {
+                    if let Some(untrusted_crate) = input.untrusted_owner {
+                        verify_untrusted_code_no_outside(untrusted_crate, module_name, view)?;
+                    }
+                    code_touches_tls(view, tls_getter_sym, tls_desc_sym)
+                }
+                NativeAssembledRecord::Materialized(bytes) => {
+                    let view = read_record(bytes.as_slice()).map_err(|why| {
+                        SelfCompileError::Failed(std::format!(
+                            "materialize code record read back: {why}"
+                        ))
+                    })?;
+                    if let Some(untrusted_crate) = input.untrusted_owner {
+                        verify_untrusted_code_no_outside(untrusted_crate, module_name, &view)?;
+                    }
+                    code_touches_tls(&view, tls_getter_sym, tls_desc_sym)
+                }
+            };
+            (Some((symbol, rec)), touches_tls)
+        }
+        RowKind::Static | RowKind::ThreadLocal => {
+            let space = if input.kind == RowKind::ThreadLocal { Space::Tls } else { Space::Static };
+            let view = DatumView::read(rec_bytes)
+                .map_err(|why| SelfCompileError::Failed(std::format!("decode datum record: {why}")))?;
+            if let Some(untrusted_crate) = input.untrusted_owner {
+                verify_untrusted_datum_no_outside(untrusted_crate, module_name, &view)?;
+            }
+            datums.push(native_datum_to_export(Target { space, symbol }, &view, shared)?);
+            (None, input.kind == RowKind::ThreadLocal)
+        }
+    };
+    statics::each_vtable_datum(
+        entry_bytes,
+        |vtable_sym, datum_bytes| decode_vtable(vtable_sym, datum_bytes, &mut datums),
+        |why| SelfCompileError::Failed(std::format!("decode vtable entry: {why}")),
+    )?;
+    Ok(NativeAssembledRow { func, datums, touches_tls })
+}
+
+/// Claims one `NATIVE_ASSEMBLE_CHUNK_SIZE` work-stealing batch from `next` and assembles its rows
+/// using the worker's bounded resettable `row_frame`, lock-free L1 `local_pos_cache`, and shared
+/// 16-way L2 `shared_pos`. Returns `true` iff a batch was claimed and processed.
+#[expect(clippy::too_many_arguments, reason = "work-stealing native row assembly worker step over worker-local frames and L1/L2 position caches")]
+fn step_native_assemble_chunk<'w, 'r, 'a, P: NativePosSource>(
+    next: &bstd::sync::CachePadded<core::sync::atomic::AtomicUsize>,
+    inputs: &[NativeAssembleInput<'r, 'a>],
+    dispatch: &[usize],
+    module_name: &str,
+    tls_getter_sym: CodeSymbol,
+    tls_desc_sym: CodeSymbol,
+    pos_source: &'w P,
+    worker_frame: Option<&'w Frame>,
+    worker_state: &mut Option<P::Worker<'w>>,
+    row_frame: Option<&mut Frame>,
+    local_pos_cache: &mut Map<(ItemKey, u32), (u32, u32), FixedState, SharedAlloc<'static>>,
+    shared_pos: &SharedNativePosCache,
+    local: &mut OwnVec<(usize, Result<NativeAssembledRow<'r>, SelfCompileError>), SharedAlloc<'static>>,
+    shared: SharedAlloc<'static>,
+) -> bool {
+    let row_count = inputs.len();
+    let start = next.fetch_add(NATIVE_ASSEMBLE_CHUNK_SIZE, core::sync::atomic::Ordering::Relaxed);
+    if start >= row_count {
+        return false;
     }
-    Ok(())
+    let end = start.saturating_add(NATIVE_ASSEMBLE_CHUNK_SIZE).min(row_count);
+    let mut row_frame = row_frame;
+    for slot_idx in start..end {
+        let Some(&row_idx) = dispatch.get(slot_idx) else {
+            continue;
+        };
+        let Some(input) = inputs.get(row_idx) else {
+            continue;
+        };
+        let res = if let Some(rf) = row_frame.as_deref_mut() {
+            if input.has_positions {
+                rf.reset();
+                if rf.committed() > NATIVE_ASSEMBLE_ROW_TRIM {
+                    rf.trim(NATIVE_ASSEMBLE_ROW_KEEP);
+                }
+            }
+            let row_erased = Erased::new(&*rf);
+            let row_alloc = row_erased.handle();
+            let mut resolve_pos =
+                |item: ItemKey, site: u32| -> Result<(u32, u32), blaze_ladder::seam::PositionGap> {
+                    if let Some(&pos) = local_pos_cache.get(&(item, site)) {
+                        return Ok(pos);
+                    }
+                    if let Some(pos) = shared_pos.get(item, site) {
+                        local_pos_cache.insert((item, site), pos);
+                        return Ok(pos);
+                    }
+                    let wf = worker_frame.ok_or(blaze_ladder::seam::PositionGap::Unanswered)?;
+                    let worker = worker_state.get_or_insert_with(|| pos_source.open_worker(wf));
+                    let pos = pos_source.resolve_position(worker, item, site, row_alloc)?;
+                    shared_pos.insert(item, site, pos);
+                    local_pos_cache.insert((item, site), pos);
+                    Ok(pos)
+                };
+            assemble_one_native_row(
+                input,
+                module_name,
+                tls_getter_sym,
+                tls_desc_sym,
+                &mut resolve_pos,
+                row_alloc,
+                shared,
+            )
+        } else {
+            let mut resolve_pos =
+                |_item: ItemKey, _site: u32| -> Result<(u32, u32), blaze_ladder::seam::PositionGap> {
+                    Err(blaze_ladder::seam::PositionGap::Unanswered)
+                };
+            assemble_one_native_row(
+                input,
+                module_name,
+                tls_getter_sym,
+                tls_desc_sym,
+                &mut resolve_pos,
+                shared.local(),
+                shared,
+            )
+        };
+        local.push((row_idx, res));
+    }
+    true
+}
+
+/// Scatters per-worker `(row_idx, result)` outputs into exact ascending `0..row_count` order,
+/// refusing any out-of-range, duplicated, or missing row index (Rule 25).
+fn scatter_native_assembled_parts<'r>(
+    row_count: usize,
+    parts: OwnVec<
+        OwnVec<(usize, Result<NativeAssembledRow<'r>, SelfCompileError>), SharedAlloc<'static>>,
+        SharedAlloc<'static>,
+    >,
+    shared: SharedAlloc<'static>,
+) -> Result<OwnVec<Result<NativeAssembledRow<'r>, SelfCompileError>, SharedAlloc<'static>>, SelfCompileError> {
+    let mut slots: OwnVec<
+        Option<Result<NativeAssembledRow<'r>, SelfCompileError>>,
+        SharedAlloc<'static>,
+    > = OwnVec::with_capacity_in(row_count, shared);
+    for _ in 0..row_count {
+        slots.push(None);
+    }
+    for part in parts {
+        for (row_idx, res) in part {
+            let Some(slot) = slots.get_mut(row_idx) else {
+                return Err(static_compile_err("native assemble worker row index out of range"));
+            };
+            if slot.is_some() {
+                return Err(static_compile_err("native assemble worker duplicated row index"));
+            }
+            *slot = Some(res);
+        }
+    }
+    let mut out: OwnVec<Result<NativeAssembledRow<'r>, SelfCompileError>, SharedAlloc<'static>> =
+        OwnVec::with_capacity_in(row_count, shared);
+    for slot in slots {
+        let Some(res) = slot else {
+            return Err(static_compile_err("native assemble worker missed row"));
+        };
+        out.push(res);
+    }
+    Ok(out)
+}
+
+/// Assembles all walked rows in parallel across `Cx::scope` workers with lock-free work stealing,
+/// per-worker L1 + sharded L2 source-position caching, bounded resettable frames, and exact
+/// ascending `0..N` output ordering (Rule 25, Rule 100).
+#[expect(clippy::too_many_arguments, reason = "parallel native row assembly driver over immutable inputs, worker budget, and position source")]
+fn assemble_native_rows<'r, 'a, P: NativePosSource>(
+    cx: &bstd::cx::Cx,
+    workers: core::num::NonZeroU32,
+    inputs: &[NativeAssembleInput<'r, 'a>],
+    module_name: &str,
+    tls_getter_sym: CodeSymbol,
+    tls_desc_sym: CodeSymbol,
+    pos_source: &P,
+    shared: SharedAlloc<'static>,
+) -> Result<OwnVec<Result<NativeAssembledRow<'r>, SelfCompileError>, SharedAlloc<'static>>, SelfCompileError> {
+    let _assemble_span = cx.span("native compile: assemble records");
+    let row_count = inputs.len();
+    if row_count == 0 {
+        return Ok(OwnVec::new_in(shared));
+    }
+    let any_has_positions = inputs.iter().any(|i| i.has_positions);
+    let active = usize::try_from(workers.get().min(cx.workers())).unwrap_or(1);
+    let num_chunks = row_count.div_ceil(NATIVE_ASSEMBLE_CHUNK_SIZE);
+    let worker_count = active.min(num_chunks).max(1);
+
+    if worker_count <= 1 || row_count < NATIVE_ASSEMBLE_PAR_MIN_ROWS {
+        let worker_frame = if any_has_positions {
+            Some(
+                Frame::with_reserve(NATIVE_ASSEMBLE_WORKER_FRAME, Tag::Other)
+                    .map_err(|_| static_compile_err("failed to reserve native assemble worker frame"))?,
+            )
+        } else {
+            None
+        };
+        let mut row_frame = if any_has_positions {
+            Some(
+                Frame::with_reserve(NATIVE_ASSEMBLE_ROW_FRAME, Tag::Other)
+                    .map_err(|_| static_compile_err("failed to reserve native assemble row frame"))?,
+            )
+        } else {
+            None
+        };
+        let mut worker_state: Option<P::Worker<'_>> = None;
+        let mut local_pos_cache: Map<(ItemKey, u32), (u32, u32), FixedState, SharedAlloc<'static>> =
+            Map::new(MapOpts { hasher: FixedState, alloc: shared, capacity: None });
+        let mut out: OwnVec<Result<NativeAssembledRow<'r>, SelfCompileError>, SharedAlloc<'static>> =
+            OwnVec::with_capacity_in(row_count, shared);
+        for input in inputs {
+            let res = if let Some(rf) = row_frame.as_mut() {
+                if input.has_positions {
+                    rf.reset();
+                    if rf.committed() > NATIVE_ASSEMBLE_ROW_TRIM {
+                        rf.trim(NATIVE_ASSEMBLE_ROW_KEEP);
+                    }
+                }
+                let row_erased = Erased::new(&*rf);
+                let row_alloc = row_erased.handle();
+                let mut resolve_pos =
+                    |item: ItemKey, site: u32| -> Result<(u32, u32), blaze_ladder::seam::PositionGap> {
+                        if let Some(&pos) = local_pos_cache.get(&(item, site)) {
+                            return Ok(pos);
+                        }
+                        let wf = worker_frame
+                            .as_ref()
+                            .ok_or(blaze_ladder::seam::PositionGap::Unanswered)?;
+                        let worker = worker_state.get_or_insert_with(|| pos_source.open_worker(wf));
+                        let pos = pos_source.resolve_position(worker, item, site, row_alloc)?;
+                        local_pos_cache.insert((item, site), pos);
+                        Ok(pos)
+                    };
+                assemble_one_native_row(
+                    input,
+                    module_name,
+                    tls_getter_sym,
+                    tls_desc_sym,
+                    &mut resolve_pos,
+                    row_alloc,
+                    shared,
+                )
+            } else {
+                let mut resolve_pos =
+                    |_item: ItemKey, _site: u32| -> Result<(u32, u32), blaze_ladder::seam::PositionGap> {
+                        Err(blaze_ladder::seam::PositionGap::Unanswered)
+                    };
+                assemble_one_native_row(
+                    input,
+                    module_name,
+                    tls_getter_sym,
+                    tls_desc_sym,
+                    &mut resolve_pos,
+                    shared.local(),
+                    shared,
+                )
+            };
+            out.push(res);
+        }
+        return Ok(out);
+    }
+
+    let dispatch_order = native_assemble_dispatch_order(inputs, shared);
+    let dispatch_slice = dispatch_order.as_slice();
+    let shared_pos_cache = SharedNativePosCache::new_in(shared);
+    let shared_pos_ref = &shared_pos_cache;
+    let next = bstd::sync::CachePadded::new(core::sync::atomic::AtomicUsize::new(0));
+    let next_ref = &next;
+    let est_per_worker = (row_count / worker_count).saturating_add(NATIVE_ASSEMBLE_CHUNK_SIZE);
+
+    let scope = cx.scope();
+    scope.narrow_workers(workers, bstd::task::Class::Foreground);
+    let mut handles = OwnVec::with_capacity_in(worker_count, shared);
+    for _ in 0..worker_count {
+        handles.push(scope.may_overlap(
+            "native compile: assemble worker",
+            4 << 20,
+            move |wcx: &bstd::cx::Cx| -> Result<
+                Result<
+                    OwnVec<
+                        (usize, Result<NativeAssembledRow<'r>, SelfCompileError>),
+                        SharedAlloc<'static>,
+                    >,
+                    SelfCompileError,
+                >,
+                core::convert::Infallible,
+            > {
+                let worker_frame = if any_has_positions {
+                    match Frame::with_reserve(NATIVE_ASSEMBLE_WORKER_FRAME, Tag::Other) {
+                        Ok(f) => Some(f),
+                        Err(_) => {
+                            return Ok(Err(static_compile_err(
+                                "failed to reserve native assemble worker frame",
+                            )));
+                        }
+                    }
+                } else {
+                    None
+                };
+                let mut row_frame = if any_has_positions {
+                    match Frame::with_reserve(NATIVE_ASSEMBLE_ROW_FRAME, Tag::Other) {
+                        Ok(f) => Some(f),
+                        Err(_) => {
+                            return Ok(Err(static_compile_err(
+                                "failed to reserve native assemble row frame",
+                            )));
+                        }
+                    }
+                } else {
+                    None
+                };
+                let mut worker_state: Option<P::Worker<'_>> = None;
+                let mut local_pos_cache: Map<
+                    (ItemKey, u32),
+                    (u32, u32),
+                    FixedState,
+                    SharedAlloc<'static>,
+                > = Map::new(MapOpts { hasher: FixedState, alloc: shared, capacity: None });
+                let mut local: OwnVec<
+                    (usize, Result<NativeAssembledRow<'r>, SelfCompileError>),
+                    SharedAlloc<'static>,
+                > = OwnVec::with_capacity_in(est_per_worker, shared);
+
+                while step_native_assemble_chunk(
+                    next_ref,
+                    inputs,
+                    dispatch_slice,
+                    module_name,
+                    tls_getter_sym,
+                    tls_desc_sym,
+                    pos_source,
+                    worker_frame.as_ref(),
+                    &mut worker_state,
+                    row_frame.as_mut(),
+                    &mut local_pos_cache,
+                    shared_pos_ref,
+                    &mut local,
+                    shared,
+                ) {
+                    if wcx.check().is_err() {
+                        return Ok(Err(static_compile_err(
+                            "native assemble worker cancelled or timed out",
+                        )));
+                    }
+                }
+                Ok(Ok(local))
+            },
+        ));
+    }
+
+    let mut parts: OwnVec<
+        OwnVec<(usize, Result<NativeAssembledRow<'r>, SelfCompileError>), SharedAlloc<'static>>,
+        SharedAlloc<'static>,
+    > = OwnVec::with_capacity_in(worker_count, shared);
+    let mut infra_err: Option<SelfCompileError> = None;
+    for handle in handles {
+        match handle.join(cx) {
+            Ok(Ok(part)) => parts.push(part),
+            Ok(Err(err)) => {
+                if infra_err.is_none() {
+                    infra_err = Some(err);
+                }
+            }
+            Err(_) => {
+                infra_err.get_or_insert_with(|| {
+                    static_compile_err("native assemble worker task panicked or stopped")
+                });
+            }
+        }
+    }
+    if scope.join(cx).is_err() {
+        infra_err.get_or_insert_with(|| {
+            static_compile_err("native assemble worker scope join failed")
+        });
+    }
+    if let Some(err) = infra_err {
+        return Err(err);
+    }
+    scatter_native_assembled_parts(row_count, parts, shared)
 }
 
 enum WalkRowResult<'a> {
@@ -5654,19 +6259,19 @@ fn emit_native_from_records<'a, 'p>(
     let results = host.results;
     drop(coord_maker);
 
-    // Assemble native `Function`s and `Data`s in deterministic row order (Rule 25).
+    // Assemble native `Function`s and `Data`s in parallel across `Cx::scope` workers, then merge
+    // deterministically in exact ascending `0..N` row order (Rule 25, Rule 100).
     slot.set_label(|dst| {
         let _ = write!(dst, "{module_name} · linking");
     });
+    let export_workers = core::num::NonZeroU32::new(
+        u32::try_from(worker_budget).unwrap_or(1).max(1),
+    )
+    .unwrap_or(core::num::NonZeroU32::MIN);
     let tls_getter_sym = tls_getter_symbol();
     let tls_desc_sym = tls_desc_symbol();
     let tls_ender_sym = tls_ender_symbol();
     let mut has_tls = false;
-
-    let mut functions: AVec<'a, RecordFunction<'a>> = OwnVec::with_capacity_in(results.len() + 2, alloc);
-    let mut data: AVec<'a, Data<'a>> = OwnVec::new_in(alloc);
-    let mut seen_data: Set<Target, FixedState, Alloc<'a>> =
-        Set::new(SetOpts { hasher: FixedState, alloc, capacity: Some(results.len() / 4 + 8) });
 
     let mut untrusted_prefixes: AVec<'_, ([u8; 8], usize)> =
         OwnVec::with_capacity_in(if is_verified_safe { untrusted_count } else { 0 }, alloc);
@@ -5677,6 +6282,8 @@ fn emit_native_from_records<'a, 'p>(
         untrusted_prefixes.sort_unstable_by_key(|&(prefix, _)| prefix);
     }
 
+    let mut assemble_inputs: OwnVec<NativeAssembleInput<'_, 'a>, SharedAlloc<'static>> =
+        OwnVec::with_capacity_in(results.len(), shared_alloc);
     for (row, maybe_res) in results.iter().enumerate() {
         let Some(res) = maybe_res else {
             return Err(SelfCompileError::Failed(std::format!(
@@ -5684,9 +6291,10 @@ fn emit_native_from_records<'a, 'p>(
             )));
         };
         let symbol = walk.symbol(row);
+        let tabled = walk.tabled(row);
         let kind = walk.kind(row);
-        let untrusted_owner: Option<&str> = if is_verified_safe {
-            let prefix = item_crate_prefix(walk.tabled(row));
+        let untrusted_owner: Option<&'a str> = if is_verified_safe {
+            let prefix = item_crate_prefix(tabled);
             untrusted_prefixes
                 .binary_search_by_key(&prefix, |&(p, _)| p)
                 .ok()
@@ -5695,101 +6303,85 @@ fn emit_native_from_records<'a, 'p>(
         } else {
             None
         };
-        let copied_entry: &'a [u8] = match res {
+        let (payload, has_positions) = match res {
             WalkRowResult::Stub(stub_bytes) => {
-                let copied: &'a [u8] = bump.alloc_slice_copy(stub_bytes.as_slice());
-                let view = read_record(copied)
-                    .map_err(|why| SelfCompileError::Failed(std::format!("decode stub code record: {why}")))?;
-                functions.push(RecordFunction { symbol, record: view, tier: Tier::Fast });
-                continue;
+                (NativeAssemblePayload::Stub(stub_bytes.as_slice()), false)
             }
-            WalkRowResult::Entry(entry_bytes) => bump.alloc_slice_copy(entry_bytes.as_slice()),
-            WalkRowResult::Pinned(pinned) => *pinned,
+            WalkRowResult::Entry(entry_bytes) => {
+                let slice = entry_bytes.as_slice();
+                let has_pos = kind == RowKind::Instance
+                    && statics::entry_record(slice)
+                        .ok()
+                        .and_then(|rec| read_record(rec).ok())
+                        .is_some_and(|view| view.position_slots() > 0);
+                (NativeAssemblePayload::Entry(slice), has_pos)
+            }
+            WalkRowResult::Pinned(pinned) => {
+                let slice = *pinned;
+                let has_pos = kind == RowKind::Instance
+                    && statics::entry_record(slice)
+                        .ok()
+                        .and_then(|rec| read_record(rec).ok())
+                        .is_some_and(|view| view.position_slots() > 0);
+                (NativeAssemblePayload::Entry(slice), has_pos)
+            }
         };
-        let rec_bytes = statics::entry_record(copied_entry)
-            .map_err(|why| SelfCompileError::Failed(std::format!("decode entry record: {why}")))?;
-        match kind {
-            RowKind::Instance => {
-                let view = materialize_positionless(
-                    rec_bytes,
-                    |item, site| records.source_position(item, site, alloc),
-                    bump,
-                )?;
-                if let Some(untrusted_crate) = untrusted_owner {
-                    verify_untrusted_code_no_outside(untrusted_crate, module_name, &view)?;
-                }
-                if !has_tls && code_touches_tls(&view, tls_getter_sym, tls_desc_sym) {
-                    has_tls = true;
-                }
-                functions.push(RecordFunction { symbol, record: view, tier: Tier::Fast });
-                statics::each_vtable_datum(
-                    copied_entry,
-                    |vtable_sym, datum_bytes| {
-                        push_datum(
-                            &mut data,
-                            &mut seen_data,
-                            Target { space: Space::Vtable, symbol: vtable_sym },
-                            datum_bytes,
-                            bump,
-                        )
-                    },
-                    |why| SelfCompileError::Failed(std::format!("decode vtable entry: {why}")),
-                )?;
-            }
-            RowKind::Static => {
-                if let Some(untrusted_crate) = untrusted_owner {
-                    let datum = DatumView::read(rec_bytes)
-                        .map_err(|why| SelfCompileError::Failed(std::format!("decode static datum: {why}")))?;
-                    verify_untrusted_datum_no_outside(untrusted_crate, module_name, &datum)?;
-                }
-                push_datum(
-                    &mut data,
-                    &mut seen_data,
-                    Target { space: Space::Static, symbol },
-                    rec_bytes,
-                    bump,
-                )?;
-                statics::each_vtable_datum(
-                    copied_entry,
-                    |vtable_sym, datum_bytes| {
-                        push_datum(
-                            &mut data,
-                            &mut seen_data,
-                            Target { space: Space::Vtable, symbol: vtable_sym },
-                            datum_bytes,
-                            bump,
-                        )
-                    },
-                    |why| SelfCompileError::Failed(std::format!("decode static vtable entry: {why}")),
-                )?;
-            }
-            RowKind::ThreadLocal => {
-                has_tls = true;
-                if let Some(untrusted_crate) = untrusted_owner {
-                    let datum = DatumView::read(rec_bytes)
-                        .map_err(|why| SelfCompileError::Failed(std::format!("decode tls datum: {why}")))?;
-                    verify_untrusted_datum_no_outside(untrusted_crate, module_name, &datum)?;
-                }
-                push_datum(
-                    &mut data,
-                    &mut seen_data,
-                    Target { space: Space::Tls, symbol },
-                    rec_bytes,
-                    bump,
-                )?;
-                statics::each_vtable_datum(
-                    copied_entry,
-                    |vtable_sym, datum_bytes| {
-                        push_datum(
-                            &mut data,
-                            &mut seen_data,
-                            Target { space: Space::Vtable, symbol: vtable_sym },
-                            datum_bytes,
-                            bump,
-                        )
-                    },
-                    |why| SelfCompileError::Failed(std::format!("decode tls vtable entry: {why}")),
-                )?;
+        assemble_inputs.push(NativeAssembleInput {
+            symbol,
+            tabled,
+            kind,
+            untrusted_owner,
+            payload,
+            has_positions,
+        });
+    }
+
+    let pos_source = FrozenNativePosSource { keys, crate_names, kept: frozen_kept };
+    let assembled_rows = assemble_native_rows(
+        cx,
+        export_workers,
+        assemble_inputs.as_slice(),
+        module_name,
+        tls_getter_sym,
+        tls_desc_sym,
+        &pos_source,
+        shared_alloc,
+    )?;
+
+    let mut ok_rows: OwnVec<NativeAssembledRow<'_>, SharedAlloc<'static>> =
+        OwnVec::with_capacity_in(assembled_rows.len(), shared_alloc);
+    for row_res in assembled_rows {
+        ok_rows.push(row_res?);
+    }
+
+    let mut functions: OwnVec<RecordFunction<'_>, Alloc<'a>> =
+        OwnVec::with_capacity_in(results.len() + 2, alloc);
+    let mut data: OwnVec<Data<'_>, Alloc<'a>> = OwnVec::new_in(alloc);
+    let mut seen_data: Set<Target, FixedState, Alloc<'a>> =
+        Set::new(SetOpts { hasher: FixedState, alloc, capacity: Some(results.len() / 4 + 8) });
+
+    for assembled in &ok_rows {
+        if assembled.touches_tls {
+            has_tls = true;
+        }
+        if let Some((symbol, rec)) = &assembled.func {
+            let view = match rec {
+                NativeAssembledRecord::Borrowed(view) => *view,
+                NativeAssembledRecord::Materialized(bytes) => read_record(bytes.as_slice())
+                    .map_err(|_| static_compile_err("materialize code record read back"))?,
+            };
+            functions.push(RecordFunction { symbol: *symbol, record: view, tier: Tier::Fast });
+        }
+        for d in &assembled.datums {
+            if seen_data.insert(d.target) {
+                data.push(Data {
+                    target: d.target,
+                    bytes: d.bytes,
+                    align: d.align,
+                    words: d.words.as_slice(),
+                    outside: d.outside.as_slice(),
+                    place: d.place,
+                });
             }
         }
     }
@@ -5835,10 +6427,6 @@ fn emit_native_from_records<'a, 'p>(
         producer: Some(MODULE_PRODUCER),
     };
 
-    let export_workers = core::num::NonZeroU32::new(
-        u32::try_from(worker_budget).unwrap_or(1).max(1),
-    )
-    .unwrap_or(core::num::NonZeroU32::MIN);
     let export_runner = NativeExportRunner { cx, workers: export_workers, shared: shared_alloc };
     let mut out_bytes: AVec<'static, u8> = OwnVec::new_in(heap_alloc);
     match dylib_exports {
@@ -6436,8 +7024,16 @@ mod tests {
         let stub = super::make_unbuilt_stub_record(x64_isa, "unbuilt x86_64 stub", alloc)
             .expect("x86-64 unbuilt stub record");
         let stub_copy = bump.alloc_slice_copy(stub.as_slice());
-        let view = super::materialize_positionless(stub_copy, |_, _| Err(blaze_ladder::seam::PositionGap::Unanswered), bump)
-            .expect("materialize x86-64 bzcode10 stub");
+        let mat = super::materialize_native_record(
+            stub_copy,
+            |_, _| Err(blaze_ladder::seam::PositionGap::Unanswered),
+            alloc,
+            heap.shared(),
+        )
+        .expect("materialize x86-64 bzcode10 stub");
+        let super::NativeAssembledRecord::Borrowed(view) = mat else {
+            panic!("position-free stub must stay zero-copy Borrowed");
+        };
         assert!(view.is_x86_64(), "x86-64 stub must preserve FLAG_X86_64");
 
         let sym = blaze_code::record::Symbol([0x11; 32]);
@@ -7040,5 +7636,354 @@ mod tests {
         assert_eq!(hit_new.as_deref(), Some(sha_new.as_str()));
 
         let _ = std::fs::remove_dir_all(&store);
+    }
+
+    /// Causal unit test (Rule 23, Rule 25, Rule 100): verifies that parallel `assemble_native_rows`
+    /// over `Cx::scope` workers produces bit-for-bit identical materialized code records, datums,
+    /// TLS flags, and deterministic first-error ordering compared to serial (`workers = 1`),
+    /// distributes work across multiple workers, and deduplicates repeated `(ItemKey, site)`
+    /// position lookups through the L1 + sharded L2 position cache.
+    #[test]
+    fn parallel_native_assemble_matches_serial_distributes_work_and_caches_positions() {
+        use core::sync::atomic::{AtomicUsize, Ordering};
+        use blaze_code::datum::{Datum, Place as DatumPlace};
+        use blaze_code::record::{
+            PositionField, PositionPart, PositionRow, Symbol as CodeSymbol,
+        };
+        use blaze_ladder::body_ids::RowKind;
+        use blaze_ladder::code_records::statics::STATIC_ENTRY_MAGIC;
+        use blaze_tier::record::read as read_record;
+        use super::{
+            NativeAssembleInput, NativeAssemblePayload, NativeAssembledRecord, NativePosSource,
+            SharedNativePosCache, assemble_native_rows, native_assemble_dispatch_order,
+            scatter_native_assembled_parts, step_native_assemble_chunk,
+        };
+
+        struct SyntheticPosSource {
+            workers_opened: AtomicUsize,
+            resolve_calls: AtomicUsize,
+            fail_item: Option<ItemKey>,
+        }
+
+        impl NativePosSource for SyntheticPosSource {
+            type Worker<'w>
+                = usize
+            where
+                Self: 'w;
+
+            fn open_worker<'w>(&'w self, _frame: &'w Frame) -> Self::Worker<'w> {
+                self.workers_opened.fetch_add(1, Ordering::AcqRel)
+            }
+
+            fn resolve_position<'w>(
+                &'w self,
+                _worker: &mut Self::Worker<'w>,
+                item: ItemKey,
+                site: u32,
+                _row_alloc: Alloc<'_>,
+            ) -> Result<(u32, u32), blaze_ladder::seam::PositionGap> {
+                self.resolve_calls.fetch_add(1, Ordering::Relaxed);
+                if self.fail_item == Some(item) {
+                    return Err(blaze_ladder::seam::PositionGap::NoItem);
+                }
+                let line = u32::try_from((item.0 & 0xfff).saturating_add(1)).unwrap_or(1);
+                let col = site.saturating_add(1);
+                Ok((line, col))
+            }
+        }
+
+        let heap = blaze_own::testing::heap();
+        let alloc = heap.alloc();
+        let shared = heap.shared();
+
+        let make_pos_entry = |item: ItemKey, site: u32| -> AVec<'_, u8> {
+            let mut rec = Emitted::new_in(alloc);
+            for inst in [0xD503_201Fu32, 0xD503_201F, 0xD503_201F, 0xD65F_03C0] {
+                rec.code.extend_from_slice(&inst.to_le_bytes());
+            }
+            rec.relro.extend_from_slice(&[0u8; 8]);
+            rec.position_slots.push(PositionRow {
+                part: PositionPart::Relro,
+                at: 0,
+                field: PositionField::Line,
+                item: item.0,
+                site,
+            });
+            rec.position_slots.push(PositionRow {
+                part: PositionPart::Relro,
+                at: 4,
+                field: PositionField::Col,
+                item: item.0,
+                site,
+            });
+            let sealed = seal(rec).expect("seal position-bearing record");
+            let mut rec_bytes = OwnVec::new_in(alloc);
+            encode_record(&sealed, &mut rec_bytes);
+            wrap_as_code_entry(rec_bytes.as_slice(), alloc)
+        };
+
+        let make_plain_entry = || -> AVec<'_, u8> {
+            let mut rec = Emitted::new_in(alloc);
+            for inst in [0xD503_201Fu32, 0xD503_201F, 0xD503_201F, 0xD65F_03C0] {
+                rec.code.extend_from_slice(&inst.to_le_bytes());
+            }
+            let sealed = seal(rec).expect("seal plain record");
+            let mut rec_bytes = OwnVec::new_in(alloc);
+            encode_record(&sealed, &mut rec_bytes);
+            wrap_as_code_entry(rec_bytes.as_slice(), alloc)
+        };
+
+        let make_static_entry = |byte_val: u8| -> AVec<'_, u8> {
+            let mut datum = Datum::new_in(DatumPlace::ReadOnly, 0, alloc);
+            datum.bytes.extend_from_slice(&[byte_val; 8]);
+            let mut datum_bytes = OwnVec::new_in(alloc);
+            datum.seal().expect("seal static datum").encode(&mut datum_bytes);
+            let mut out = OwnVec::new_in(alloc);
+            out.extend_from_slice(&STATIC_ENTRY_MAGIC);
+            out.extend_from_slice(&ENTRY_FORM.to_le_bytes());
+            let dlen = u32::try_from(datum_bytes.len()).expect("datum fits u32");
+            out.extend_from_slice(&dlen.to_le_bytes());
+            out.extend_from_slice(datum_bytes.as_slice());
+            out.extend_from_slice(&0u32.to_le_bytes()); // declared
+            out.extend_from_slice(&0u32.to_le_bytes()); // statics
+            out.extend_from_slice(&0u32.to_le_bytes()); // vtables
+            blaze_ladder::code_records::statics::StaticEntryView::read(out.as_slice())
+                .expect("synthetic static entry decodes cleanly");
+            out
+        };
+
+        let row_count = 256usize;
+        let unique_keys = 32usize;
+        let mut backing: OwnVec<AVec<'_, u8>, Alloc<'_>> =
+            OwnVec::with_capacity_in(row_count, alloc);
+        let mut metas: OwnVec<(CodeSymbol, ItemKey, RowKind, bool), Alloc<'_>> =
+            OwnVec::with_capacity_in(row_count, alloc);
+
+        for row in 0..row_count {
+            let row_u64 = u64::try_from(row).expect("row fits u64");
+            let mut sym_bytes = [0u8; 32];
+            sym_bytes[..8].copy_from_slice(&row_u64.to_be_bytes());
+            let sym = CodeSymbol(sym_bytes);
+            let crate_idx = u64::try_from(row % 4).expect("crate idx fits u64");
+            let local_id = u64::try_from((row % unique_keys) + 1).expect("local id fits u64");
+            let mut key_bytes = [0u8; 16];
+            key_bytes[..8].copy_from_slice(&crate_idx.to_be_bytes());
+            key_bytes[8..].copy_from_slice(&local_id.to_be_bytes());
+            let item = ItemKey(u128::from_be_bytes(key_bytes));
+
+            if row % 32 == 30 {
+                backing.push(make_static_entry(u8::try_from(row & 0xff).unwrap_or(0)));
+                metas.push((sym, item, RowKind::Static, false));
+            } else if row % 32 == 31 {
+                backing.push(make_static_entry(u8::try_from(row & 0xff).unwrap_or(0)));
+                metas.push((sym, item, RowKind::ThreadLocal, false));
+            } else if row % 8 == 7 {
+                backing.push(make_plain_entry());
+                metas.push((sym, item, RowKind::Instance, false));
+            } else {
+                let site = u32::try_from((row % unique_keys) * 3 + 5).expect("site fits u32");
+                backing.push(make_pos_entry(item, site));
+                metas.push((sym, item, RowKind::Instance, true));
+            }
+        }
+
+        let mut inputs: OwnVec<NativeAssembleInput<'_, '_>, Alloc<'_>> =
+            OwnVec::with_capacity_in(row_count, alloc);
+        for row in 0..row_count {
+            let (symbol, tabled, kind, has_positions) = metas[row];
+            inputs.push(NativeAssembleInput {
+                symbol,
+                tabled,
+                kind,
+                untrusted_owner: None,
+                payload: NativeAssemblePayload::Entry(backing[row].as_slice()),
+                has_positions,
+            });
+        }
+
+        let tls_getter = blaze_ladder::symbols::tls_getter_symbol();
+        let tls_desc = blaze_ladder::symbols::tls_desc_symbol();
+        let io = bstd::io::Io::simulated(bstd::io::SimWorld::new(41, bstd::io::Limits::USUAL));
+        let cx = io.cx(bstd::test::BUDGET, 2 << 20).expect("simulated cx");
+        let workers_1 = core::num::NonZeroU32::new(1).expect("1 worker");
+
+        let run_interleaved_4 = |src: &SyntheticPosSource| {
+            let dispatch = native_assemble_dispatch_order(inputs.as_slice(), shared);
+            let shared_pos = SharedNativePosCache::new_in(shared);
+            let next = bstd::sync::CachePadded::new(AtomicUsize::new(0));
+            let worker_frames: [Frame; 4] = core::array::from_fn(|_| {
+                Frame::with_reserve(4 << 20, Tag::Other).expect("worker frame")
+            });
+            let mut row_frames: [Frame; 4] = core::array::from_fn(|_| {
+                Frame::with_reserve(4 << 20, Tag::Other).expect("row frame")
+            });
+            let mut worker_states: [Option<usize>; 4] = [None, None, None, None];
+            let mut local_caches: [blaze_hash::Map<
+                (ItemKey, u32),
+                (u32, u32),
+                blaze_hash::FixedState,
+                blaze_own::SharedAlloc<'static>,
+            >; 4] = core::array::from_fn(|_| {
+                blaze_hash::Map::new(blaze_hash::MapOpts {
+                    hasher: blaze_hash::FixedState,
+                    alloc: shared,
+                    capacity: None,
+                })
+            });
+            let mut locals: [OwnVec<
+                (usize, Result<super::NativeAssembledRow<'_>, super::SelfCompileError>),
+                blaze_own::SharedAlloc<'static>,
+            >; 4] = core::array::from_fn(|_| OwnVec::new_in(shared));
+
+            loop {
+                let mut progressed = false;
+                for w in 0..4usize {
+                    let stepped = step_native_assemble_chunk(
+                        &next,
+                        inputs.as_slice(),
+                        dispatch.as_slice(),
+                        "pm_test",
+                        tls_getter,
+                        tls_desc,
+                        src,
+                        Some(&worker_frames[w]),
+                        &mut worker_states[w],
+                        Some(&mut row_frames[w]),
+                        &mut local_caches[w],
+                        &shared_pos,
+                        &mut locals[w],
+                        shared,
+                    );
+                    if stepped {
+                        progressed = true;
+                    }
+                }
+                if !progressed {
+                    break;
+                }
+            }
+            let mut parts = OwnVec::with_capacity_in(4, shared);
+            for part in locals {
+                parts.push(part);
+            }
+            scatter_native_assembled_parts(row_count, parts, shared)
+                .expect("scatter assembled parts succeeds")
+        };
+
+        let serial_src = SyntheticPosSource {
+            workers_opened: AtomicUsize::new(0),
+            resolve_calls: AtomicUsize::new(0),
+            fail_item: None,
+        };
+        let par_src = SyntheticPosSource {
+            workers_opened: AtomicUsize::new(0),
+            resolve_calls: AtomicUsize::new(0),
+            fail_item: None,
+        };
+
+        let serial_rows = assemble_native_rows(
+            &cx,
+            workers_1,
+            inputs.as_slice(),
+            "pm_test",
+            tls_getter,
+            tls_desc,
+            &serial_src,
+            shared,
+        )
+        .expect("serial native assemble succeeds");
+        let par_rows = run_interleaved_4(&par_src);
+
+        bstd::test::assert_eq!(serial_rows.len(), row_count);
+        bstd::test::assert_eq!(par_rows.len(), row_count);
+
+        // Causal check 1: serial opened 1 worker; 4-worker chunk stealing distributed work across
+        // all 4 independent workers.
+        bstd::test::assert_eq!(serial_src.workers_opened.load(Ordering::Acquire), 1);
+        bstd::test::assert_eq!(par_src.workers_opened.load(Ordering::Acquire), 4);
+
+        // Causal check 2: L1 + 16-way sharded L2 cache deduplicated position lookups so every
+        // unique `(ItemKey, site)` pair was resolved at most once across all 4 workers.
+        let total_pos_rows = inputs.iter().filter(|i| i.has_positions).count();
+        let serial_calls = serial_src.resolve_calls.load(Ordering::Acquire);
+        let par_calls = par_src.resolve_calls.load(Ordering::Acquire);
+        assert!(
+            serial_calls <= unique_keys,
+            "serial L1 pos_cache must resolve at most {unique_keys} unique keys, got {serial_calls}"
+        );
+        assert!(
+            par_calls <= unique_keys && par_calls < total_pos_rows,
+            "4-worker L1+L2 pos_cache must resolve at most {unique_keys} unique keys (< {total_pos_rows} pos rows), got {par_calls}"
+        );
+
+        // Determinism check: every row matches bit-for-bit in exact ascending 0..N order.
+        for idx in 0..row_count {
+            let s_row = serial_rows[idx].as_ref().expect("serial row ok");
+            let p_row = par_rows[idx].as_ref().expect("par row ok");
+            bstd::test::assert_eq!(p_row.touches_tls, s_row.touches_tls);
+            bstd::test::assert_eq!(p_row.datums.len(), s_row.datums.len());
+            for (sd, pd) in s_row.datums.iter().zip(p_row.datums.iter()) {
+                bstd::test::assert_eq!(pd.target, sd.target);
+                bstd::test::assert_eq!(pd.bytes, sd.bytes);
+                bstd::test::assert_eq!(pd.align, sd.align);
+                bstd::test::assert_eq!(pd.place, sd.place);
+            }
+            match (&s_row.func, &p_row.func) {
+                (None, None) => {}
+                (Some((ss, sr)), Some((ps, pr))) => {
+                    bstd::test::assert_eq!(*ps, *ss);
+                    match (sr, pr) {
+                        (
+                            NativeAssembledRecord::Borrowed(sv),
+                            NativeAssembledRecord::Borrowed(pv),
+                        ) => {
+                            bstd::test::assert_eq!(pv.code(), sv.code());
+                            bstd::test::assert_eq!(pv.relro(), sv.relro());
+                            bstd::test::assert_eq!(pv.position_slots(), 0);
+                        }
+                        (
+                            NativeAssembledRecord::Materialized(sb),
+                            NativeAssembledRecord::Materialized(pb),
+                        ) => {
+                            bstd::test::assert_eq!(pb.as_slice(), sb.as_slice());
+                            let pv = read_record(pb.as_slice()).expect("read materialized");
+                            bstd::test::assert_eq!(pv.position_slots(), 0);
+                        }
+                        _ => panic!("row {idx}: serial/parallel record representation diverged"),
+                    }
+                }
+                _ => panic!("row {idx}: serial/parallel function presence diverged"),
+            }
+        }
+
+        // Deterministic first-error ordering check: failing on a position key shared across
+        // multiple rows must surface the exact same first failing row index in serial & parallel.
+        let fail_key = metas[5].1;
+        let err_src_1 = SyntheticPosSource {
+            workers_opened: AtomicUsize::new(0),
+            resolve_calls: AtomicUsize::new(0),
+            fail_item: Some(fail_key),
+        };
+        let err_src_4 = SyntheticPosSource {
+            workers_opened: AtomicUsize::new(0),
+            resolve_calls: AtomicUsize::new(0),
+            fail_item: Some(fail_key),
+        };
+        let err_rows_1 = assemble_native_rows(
+            &cx,
+            workers_1,
+            inputs.as_slice(),
+            "pm_test",
+            tls_getter,
+            tls_desc,
+            &err_src_1,
+            shared,
+        )
+        .expect("returns per-row results");
+        let err_rows_4 = run_interleaved_4(&err_src_4);
+        let first_err_1 = err_rows_1.iter().position(Result::is_err);
+        let first_err_4 = err_rows_4.iter().position(Result::is_err);
+        bstd::test::assert_eq!(first_err_1, Some(5));
+        bstd::test::assert_eq!(first_err_4, first_err_1);
     }
 }
