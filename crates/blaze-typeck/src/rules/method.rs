@@ -102,6 +102,42 @@ enum Pass {
     Nothing,
 }
 
+#[cfg(test)]
+#[test]
+fn picking_a_method_only_evaluates_each_matched_candidate_once() {
+    use crate::fixture::{Bb, Fx};
+
+    let alloc = blaze_own::testing::heap().alloc();
+    let mut fx = Fx::new();
+    let p0 = fx.param(0);
+    let byte = fx.u8();
+    let missing = fx.tr("Missing", 1, std::vec![], &[]);
+    let bad = fx.tr("Bad", 1, std::vec![], &[]);
+    let good = fx.tr("Good", 1, std::vec![], &[]);
+    let bad_item = fx.trait_fn(bad, "pick", true, &[p0], byte);
+    let good_item = fx.trait_fn(good, "pick", true, &[p0], byte);
+    let clause = fx.bound(missing, &[byte]);
+    fx.imp("Bad for u8", 0, byte, Some((bad, &[])), &[], std::vec![clause]);
+    fx.imp("Good for u8", 0, byte, Some((good, &[])), &[], std::vec![]);
+    fx.use_trait(bad);
+    fx.use_trait(good);
+    fx.finish();
+
+    let mut body = Bb::new();
+    let root = body.bool();
+    let mut cx = crate::InferCtx::analysis_in(alloc);
+    let reads = crate::world::Reads::new_in(&fx, alloc);
+    let mut machine = Machine::new_in(body.view(ItemKey(42), root), reads, &mut cx, crate::machine::Plant::None, alloc).unwrap();
+    let recv = machine.common.u8_;
+    let pick = machine.probe_method(recv, Name::of("pick"), ScopeId(0)).unwrap();
+    assert!(matches!(pick, Ok(pick) if pick.cand.item == good_item && pick.cand.item != bad_item));
+    let mut solve = crate::asks::Solve::default();
+    machine.ty.add_solver_counts(&mut solve);
+    // The failed trait and the applicable trait each get one root evaluation.
+    // Either an eager why_no or a second hidden-stall evaluation increases this count.
+    assert_eq!(solve.stats.evaluations, 2);
+}
+
 /// The probe's answer.
 struct Pick<'a> {
     cand: Cand,
@@ -215,7 +251,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         ext: &[Cand],
         stable_only: bool,
         not_method: &mut bool,
-        first_unmet: &mut Option<(Cand, Ty)>,
+        mut first_unmet: Option<&mut Option<(Cand, Ty)>>,
     ) -> Result<Pass, Stop> {
         for i in 0..steps.len() {
             let step = steps[i];
@@ -235,7 +271,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                         }
                         // Why a candidate was dropped is asked until the first one says (a
                         // trait candidate's costs a walk of the solver).
-                        let ask = first_unmet.is_none();
+                        let ask = first_unmet.as_ref().is_some_and(|first| first.is_none());
                         let mut unmet = false;
                         if self.probe(|m| m.instantiate_method(c, adjusted, None, if ask { Some(&mut unmet) } else { None }))?.is_some() {
                             if stable_only && c.denied {
@@ -245,8 +281,8 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                             if found.is_none() {
                                 found = Some(c);
                             }
-                        } else if unmet && first_unmet.is_none() {
-                            *first_unmet = Some((c, adjusted));
+                        } else if unmet && let Some(first) = first_unmet.as_deref_mut() {
+                            *first = Some((c, adjusted));
                         }
                     }
                     if count > 1 {
@@ -327,7 +363,6 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         let mut bounds: Vec<ItemKey, Alloc<'a>> = Vec::new_in(self.alloc);
         let mut inh_buf: Vec<crate::world::AssocItem, Alloc<'a>> = Vec::new_in(self.alloc);
         // The first inherent candidate dropped only by its impl's where-clause ([`Miss`]).
-        let mut first_unmet: Option<(Cand, Ty)> = None;
         for i in 0..steps.len() {
             let step = steps[i];
             if let Some(shape) = self.shape(step.ty) {
@@ -386,9 +421,9 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         // `#[unstable(feature = "map_try_insert")]` inherent `try_insert` is left out, and the
         // in-scope `TursoHashMapExt::try_insert` is the pick.
         let any_denied = inh.iter().any(|c| c.denied);
-        let mut pass = self.pick_pass(&steps, unsize_at, &inh, &ext, any_denied, &mut not_method, &mut first_unmet)?;
+        let mut pass = self.pick_pass(&steps, unsize_at, &inh, &ext, any_denied, &mut not_method, None)?;
         if any_denied && matches!(pass, Pass::Nothing) {
-            pass = self.pick_pass(&steps, unsize_at, &inh, &ext, false, &mut not_method, &mut None)?;
+            pass = self.pick_pass(&steps, unsize_at, &inh, &ext, false, &mut not_method, None)?;
         }
         match pass {
             Pass::Picked { cand, step, autoref, unsize } => return Ok(Ok(Pick { cand, steps, step, autoref, unsize })),
@@ -414,6 +449,10 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         } else if limit {
             Miss { code: DiagCode::RecursionLimit, unmet: None }
         } else {
+            // Replay the stable pass's rejection order only for E0599. The diagnostic
+            // probe ignores failed trait refs that have no explainable impl clause.
+            let mut first_unmet = None;
+            self.pick_pass(&steps, unsize_at, &inh, &ext, any_denied, &mut not_method, Some(&mut first_unmet))?;
             Miss { code: DiagCode::NoMethod, unmet: first_unmet }
         }))
     }
@@ -471,17 +510,11 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         // inferred) keeps it, as rustc's `predicate_may_hold` does.
         if let Some(tr) = c.trait_ {
             let goal = Goal::Trait { trait_: tr, args: parent };
-            if !self.ty.may_hold(goal, &mut self.reads)? {
+            if !self.method_goal_may_hold(goal)? {
                 if let Some(unmet) = unmet {
                     *unmet = self.failed_impl_clause(tr, parent)?.is_some();
                 }
                 return Ok(None);
-            }
-            // If `may_hold` stayed undecided solely because an auto-trait goal stalled on an
-            // unrevealed opaque type (`impl Trait`), surface `OpaqueHiddenUnknown` so the driver
-            // reveals the defining body and retries before picking a method candidate.
-            if let Some(gap) = self.hidden_stall(goal)? {
-                return Err(gap.into());
             }
         } else if !self.impl_clauses_may_hold(c.container, parent, cause)? {
             if let Some(unmet) = unmet {
@@ -543,11 +576,8 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         let wc = self.reads.predicates(imp)?;
         for &clause in wc.clauses.iter() {
             let Some(goal) = self.clause_goal(wc.types, clause, args, cause)? else { continue };
-            if !self.ty.may_hold(goal, &mut self.reads)? {
+            if !self.method_goal_may_hold(goal)? {
                 return Ok(false);
-            }
-            if let Some(gap) = self.hidden_stall(goal)? {
-                return Err(gap.into());
             }
         }
         Ok(true)

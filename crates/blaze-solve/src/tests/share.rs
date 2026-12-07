@@ -14,7 +14,7 @@ use crate::assembly::{Clause, Goal, Via};
 use crate::eval::{Answer, Solver, Stats};
 use crate::facts::{Question, Read, Source};
 use crate::share::{AuditMiss, GoalKey, GoalShare, ShareError, ShareOpts, ShareRefused, SharedAns, SharedGoal};
-use crate::term::{Certainty, TypingMode};
+use crate::term::{Certainty, Pred, TyKind, TypingMode};
 use crate::testing::parse::{CheckA, DeclA, parse_file};
 use crate::testing::run::PRELUDE;
 use crate::testing::tys::TestTys;
@@ -109,6 +109,7 @@ struct Out {
     reads: Vec<Read>,
     stats: Stats,
     hits: usize,
+    projection_output: Option<TyKind>,
 }
 
 fn world_of(text: &str) -> Result<(World, crate::testing::parse::FileA), String> {
@@ -163,10 +164,14 @@ fn bodies(world: &World, f: &crate::testing::parse::FileA, table: Option<&Table>
         let answer = solver
             .evaluate_from(&mut tys, &mut src, TypingMode::Analysis, Goal { env, pred: c.pred, bound: c.bound }, &mut reads)
             .map_err(|s| format!("line {}: the solver stopped: {s:?}", g.line))?;
+        let projection_output = match c.pred {
+            Pred::Projection { term, .. } => Some(tys.kind(tys.shallow_resolve(term))),
+            _ => None,
+        };
         let mut rs: Vec<Read> = reads.iter().copied().collect();
         rs.sort_unstable();
         rs.dedup();
-        outs.push(Out { line: g.line, answer, reads: rs, stats: solver.stats(), hits: solver.goal_hits().len() });
+        outs.push(Out { line: g.line, answer, reads: rs, stats: solver.stats(), hits: solver.goal_hits().len(), projection_output });
     }
     outs.sort_by_key(|o| o.line);
     Ok(outs)
@@ -191,6 +196,61 @@ fn assert_same(name: &str, plain: &[Out], got: &[Out]) {
 }
 
 const TWO_BODIES: &str = "case two = shared (share.rs)\ngoal Vec<u8>: Clone => yes\ngoal Vec<u8>: Clone => yes\n";
+
+#[test]
+fn share_projection_binds_the_output_and_replays_its_reads() {
+    let text = "case projection = shared (share.rs)\ngoal <Vec<u32> as Iterator>::Item == ?0 => yes ?0 = u32\n";
+    let plain = run(text, None, false);
+    for replay in [crate::share::ReplayMode::Standard, crate::share::ReplayMode::SameScope] {
+        let table = Table::new(ShareOpts { replay, ..ShareOpts::default() });
+        let first = run(text, Some(&table), false);
+        let second = run(text, Some(&table), false);
+        assert_same("projection put", &plain, &first);
+        assert_same("projection hit", &plain, &second);
+        assert_eq!(first[0].answer, Answer::Yes);
+        assert_eq!(first[0].projection_output, plain[0].projection_output);
+        assert_eq!(first[0].stats.shared_hits, 0);
+        assert_eq!(second[0].stats.shared_hits, 1);
+        assert_eq!(second[0].stats.frames, 0);
+        assert_eq!(second[0].projection_output, Some(TyKind::Uint(crate::term::UintTy::U32)));
+        assert!(second[0].reads.iter().any(|r| matches!(r.question, Question::ImplHeader(_))));
+    }
+}
+
+#[test]
+fn share_projection_checks_the_associated_value_in_the_receiving_body() {
+    let first = "trait Project { type Output; }\nimpl Project for u8 { type Output = u16; }\ncase projection = shared (share.rs)\ngoal <u8 as Project>::Output == ?0 => yes ?0 = u16\n";
+    let changed = "trait Project { type Output; }\nimpl Project for u8 { type Output = u32; }\ncase projection = shared (share.rs)\ngoal <u8 as Project>::Output == ?0 => yes ?0 = u32\n";
+    for replay in [crate::share::ReplayMode::Standard, crate::share::ReplayMode::SameScope] {
+        let table = Table::new(ShareOpts { replay, ..ShareOpts::default() });
+        run(first, Some(&table), false);
+        let out = run(changed, Some(&table), false);
+        assert_same("changed associated value", &run(changed, None, false), &out);
+        assert_eq!(out[0].stats.shared_hits, 0);
+        assert_eq!(out[0].stats.shared_refused_scope, 1);
+        assert_eq!(out[0].projection_output, Some(TyKind::Uint(crate::term::UintTy::U32)));
+    }
+}
+
+#[test]
+fn share_refuses_projection_with_a_nonground_environment() {
+    let text = "case projection = shared (share.rs)\nparams T\nenv T: Clone\ngoal <Vec<u32> as Iterator>::Item == ?0 => yes ?0 = u32\n";
+    let table = Table::new(ShareOpts::default());
+    run(text, Some(&table), false);
+    let second = run(text, Some(&table), false);
+    assert_eq!(second[0].stats.shared_hits, 0);
+    assert!(second[0].stats.shared_refused_local > 0);
+}
+
+#[test]
+fn share_refuses_projection_with_an_input_variable() {
+    let text = "case projection = shared (share.rs)\ngoal <Vec<?0> as Iterator>::Item == u32 => yes ?0 = u32\n";
+    let table = Table::new(ShareOpts::default());
+    run(text, Some(&table), false);
+    let second = run(text, Some(&table), false);
+    assert_eq!(second[0].stats.shared_hits, 0);
+    assert!(second[0].stats.shared_refused_vars > 0);
+}
 
 /// (a) Two bodies asking `Vec<u8>: Clone`: solved once, hit once, answers and read sets those
 /// of the bodies alone.

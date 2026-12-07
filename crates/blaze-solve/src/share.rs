@@ -16,7 +16,10 @@
 //! WHAT IS SHARED (the exact condition, eval.rs `share_refusal`): a goal finished with no cycle
 //! head below it (the search graph's final results, the ones its own global cache keeps: a
 //! non-root member of a cycle is provisional and never put), whose canonical input has NO
-//! canonical variable (`vars == 0`: nothing of the body's own inference context is in it), no
+//! canonical variable, except a projection with a ground alias and environment and one
+//! type variable in the output slot. Its response must carry one self-contained ground value
+//! and no deferred goals. Applying the canonical response binds the hit's own output variable.
+//! Other shared inputs contain no
 //! placeholder (its universe numbers are the solver's state), no closure and no coroutine (the
 //! body's own items, whose facts are the body's), no error and no canonical term; a nested
 //! goal's overflow result (valid only at the depth it met) and a goal that read a `where const`
@@ -54,7 +57,7 @@ use crate::term::Certainty;
 
 /// The solver's code id in every shared key: bumped with any change to what a goal answers or
 /// to the key's layout, so a table never serves an answer of other rules (rule 52).
-pub const SOLVER_CODE_ID: u32 = 1;
+pub const SOLVER_CODE_ID: u32 = 2;
 
 /// The most words a shared key holds (rule 18): an environment and a goal of
 /// `canon::MAX_WORDS` each.

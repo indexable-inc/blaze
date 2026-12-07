@@ -280,6 +280,18 @@ pub trait TypeCtx {
 
     /// Adds a where-clause of the body's item to the param env.
     fn assume(&mut self, clause: Goal) -> Result<(), CheckError>;
+
+    #[doc(hidden)]
+    #[allow(private_interfaces)]
+    fn select_writeback_impl<W: World>(
+        &mut self,
+        reads: &mut Reads<'_, '_, W>,
+        own: crate::instance::OwnClosures<'_>,
+        trait_: ItemKey,
+        args: &[crate::portable::PTy],
+        types: &mut crate::portable::PortableTys<'_>,
+        with_owner_env: bool,
+    ) -> Result<Option<(ItemKey, crate::ids::List)>, crate::instance::ResolveError>;
     /// Registers an obligation to be proved.
     fn register(&mut self, ob: Obligation) -> Result<(), CheckError>;
     /// Proves what can be proved now; failures go to `next_error`, ambiguous ones stay.
@@ -341,7 +353,16 @@ pub trait TypeCtx {
         goal: Goal,
         skip: &dyn Fn(ItemKey) -> bool,
         reads: &mut Reads<'_, '_, W>,
-    ) -> Result<Option<ItemKey>, Stop>;
+    ) -> Result<Option<ItemKey>, Stop> {
+        Ok(self.probe_answer(goal, skip, reads)?.1)
+    }
+
+    fn probe_answer<W: World>(
+        &mut self,
+        goal: Goal,
+        skip: &dyn Fn(ItemKey) -> bool,
+        reads: &mut Reads<'_, '_, W>,
+    ) -> Result<(blaze_solve::Answer, Option<ItemKey>), Stop>;
     /// The goal [`TypeCtx::why_chain`] ends at, where the chain has a step under `goal` and that
     /// step's goal is kept: the where-clause a person fixes (`Rc<u8>: Send` under
     /// `spawn(async { .. })`'s `F: Send`). `None` otherwise: the goal itself is what to fix.

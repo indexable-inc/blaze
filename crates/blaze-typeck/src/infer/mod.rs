@@ -91,6 +91,8 @@ pub struct InferCtxIn<'a, 'f> {
     env: Option<EnvId>,
     /// Obligations, in columns.
     obs: Vec<Obligation, Alloc<'a>>,
+    /// Writeback probes fulfill only the obligations they register.
+    obs_floor: usize,
     preds: Vec<Pred, Alloc<'a>>,
     state: Vec<State, Alloc<'a>>,
     /// Stack-maintained index of 2-arg `Trait`/`Projection` obligations by trait, for `closure_hint`.
@@ -754,6 +756,7 @@ impl<'a, 'f> InferCtxIn<'a, 'f> {
             env_clauses: Vec::new_in(alloc),
             env: None,
             obs: Vec::new_in(alloc),
+            obs_floor: 0,
             preds: Vec::new_in(alloc),
             state: Vec::new_in(alloc),
             obs_2arg_by_trait: Map::new(MapOpts { hasher: FixedState, alloc, capacity: None }),
@@ -801,7 +804,7 @@ impl<'a, 'f> InferCtxIn<'a, 'f> {
     /// takes the first impl of its bucket whose header unifies.
     #[cfg(test)]
     fn settle_by_order<W: World>(&mut self, reads: &mut Reads<'_, '_, W>) -> Result<(), Stop> {
-        for i in 0..self.obs.len() {
+        for i in self.obs_floor..self.obs.len() {
             if self.state[i] != State::Pending {
                 continue;
             }
@@ -1622,15 +1625,15 @@ impl<'a, 'f> InferCtxIn<'a, 'f> {
         made.iter().all(|&t| self.adopt(Ty(t.0)).is_ok())
     }
 
-    /// [`TypeCtx::hidden_unknown`]: one ordinary evaluation of `goal` in a probe (its answer
+    /// [`TypeCtx::probe_answer`]: one ordinary evaluation of `goal` in a probe (its answer
     /// from the global cache when it was asked before), and, when undecided, the opaque its
     /// read list met with no hidden type (blaze-solve `Ask::first_hidden_unknown`).
-    fn hidden_unknown_in<W: World>(
+    fn probe_answer<W: World>(
         &mut self,
         goal: Goal,
         skip: &dyn Fn(ItemKey) -> bool,
         reads: &mut Reads<'_, '_, W>,
-    ) -> Result<Option<ItemKey>, Stop> {
+    ) -> Result<(Answer, Option<ItemKey>), Stop> {
         let env = self.env(reads)?;
         let pred = self.pred(goal);
         let s = self.snapshot();
@@ -1639,12 +1642,13 @@ impl<'a, 'f> InferCtxIn<'a, 'f> {
         for _ in 0..MAX_FILLS {
             let g = SGoal { env, pred, bound: 0 };
             let got = self.pulled(reads, |solver, terms, src, sr| {
-                let answer = solver.evaluate_from(&mut *terms, &mut *src, mode, g, &mut *sr)?;
+                let answer = solver.evaluate_from_with_stall_reads(terms, src, mode, g, sr)?;
                 if !matches!(answer, Answer::Maybe(_)) {
-                    return Ok(None);
+                    return Ok((answer, None));
                 }
                 let facts = blaze_solve::Source::facts(&*src);
-                Ok(blaze_solve::facts::Ask::new(facts).first_hidden_unknown(&sr[..], |d| skip(ItemKey(d.0))))
+                let opaque = blaze_solve::facts::Ask::new(facts).first_hidden_unknown(&sr[..], |d| skip(ItemKey(d.0)));
+                Ok((answer, opaque.map(|d| ItemKey(d.0))))
             });
             match got {
                 Err(e) => {
@@ -1652,7 +1656,7 @@ impl<'a, 'f> InferCtxIn<'a, 'f> {
                     break;
                 }
                 Ok(Ok(found)) => {
-                    r = Ok(found.map(|d| ItemKey(d.0)));
+                    r = Ok(found);
                     break;
                 }
                 Ok(Err(blaze_solve::Stop::Need(q))) => {
@@ -1663,7 +1667,7 @@ impl<'a, 'f> InferCtxIn<'a, 'f> {
                     self.need_rounds += 1;
                 }
                 Ok(Err(e)) => {
-                    r = solve_err(e).map(|()| None).map_err(Stop::from);
+                    r = solve_err(e).map(|()| (Answer::No, None)).map_err(Stop::from);
                     break;
                 }
             }
@@ -1829,7 +1833,7 @@ impl<'a, 'f> InferCtxIn<'a, 'f> {
                 self.fulfill_dirty = false;
             }
             let reg_res = (|| -> Result<(), Stop> {
-                for i in self.fulfill_registered..self.obs.len() {
+                for i in self.fulfill_registered.max(self.obs_floor)..self.obs.len() {
                     if self.state[i] == State::Pending {
                         f.register(SGoal { env, pred: self.preds[i], bound: 0 }).map_err(CheckError::Solve)?;
                         self.fulfill_obs.push(i);
@@ -2385,6 +2389,43 @@ impl<'a, 'f> TypeCtx for InferCtxIn<'a, 'f> {
         Ok(())
     }
 
+    #[allow(private_interfaces)]
+    fn select_writeback_impl<W: World>(
+        &mut self,
+        reads: &mut Reads<'_, '_, W>,
+        own: crate::instance::OwnClosures<'_>,
+        trait_: ItemKey,
+        args: &[crate::portable::PTy],
+        types: &mut crate::portable::PortableTys<'_>,
+        with_owner_env: bool,
+    ) -> Result<Option<(ItemKey, crate::ids::List)>, crate::instance::ResolveError> {
+        // Keep the terms, fact cache and solver warm. The old selection context had no
+        // body obligations or assumptions. Reimport owner clauses only for generic rows.
+        let clauses = core::mem::replace(&mut self.env_clauses, Vec::new_in(self.alloc));
+        let env = self.env.take();
+        let s = self.snapshot();
+        let floor = core::mem::replace(&mut self.obs_floor, s.obs);
+        self.error_at = self.errors.len();
+        self.invalidate_fulfill();
+        let foreign = self.rows.foreign.len();
+        let coroutines = self.rows.foreign_coroutines.len();
+        let malformed = self.rows.malformed.get();
+        let result = if with_owner_env {
+            crate::instance::select_owning_owner(self, reads, own.owner, Some(own), trait_, args, types)
+        } else {
+            crate::instance::select_owning(self, reads, Some(own), trait_, args, types)
+        };
+        self.rollback_to(s);
+        self.rows.foreign.truncate(foreign);
+        self.rows.foreign_coroutines.truncate(coroutines);
+        self.rows.malformed.set(malformed);
+        self.env_clauses = clauses;
+        self.env = env;
+        self.obs_floor = floor;
+        self.invalidate_fulfill();
+        result
+    }
+
     fn register(&mut self, ob: Obligation) -> Result<(), CheckError> {
         let p = self.pred(ob.goal);
         self.push_ob(ob, p);
@@ -2402,7 +2443,7 @@ impl<'a, 'f> TypeCtx for InferCtxIn<'a, 'f> {
             self.settle_by_order(reads)?;
             self.select(reads)?;
         }
-        for i in 0..self.obs.len() {
+        for i in self.obs_floor..self.obs.len() {
             if matches!(self.state[i], State::Pending | State::Overflow) {
                 self.errors.push(FulfillError { obligation: self.obs[i], kind: FulfillErrorKind::Ambiguous, because: None });
                 self.set_state(i, State::Fails);
@@ -2459,13 +2500,13 @@ impl<'a, 'f> TypeCtx for InferCtxIn<'a, 'f> {
         self.why_maybe_walk(goal, steps, reads)
     }
 
-    fn hidden_unknown<W: World>(
+    fn probe_answer<W: World>(
         &mut self,
         goal: Goal,
         skip: &dyn Fn(ItemKey) -> bool,
         reads: &mut Reads<'_, '_, W>,
-    ) -> Result<Option<ItemKey>, Stop> {
-        self.hidden_unknown_in(goal, skip, reads)
+    ) -> Result<(Answer, Option<ItemKey>), Stop> {
+        InferCtxIn::probe_answer(self, goal, skip, reads)
     }
 
     fn why_leaf<W: World>(&mut self, goal: Goal, reads: &mut Reads<'_, '_, W>) -> Result<Option<(ItemKey, TyList)>, Stop> {
