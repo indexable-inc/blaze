@@ -1420,8 +1420,8 @@ fn exports_digest(bytes: &[u8]) -> ContentId {
     ContentId::of(EXPORTS_DOMAIN, bytes)
 }
 
-/// CAS content domain for D189 `HeldBodiesRecord` (`BZHB` v1) sidecars persisted beside `CrateScope`.
-pub(crate) const HELD_BODIES_DOMAIN: &str = "blaze-cli engine-names held-bodies bzhb 1";
+/// CAS content domain for D189 `HeldBodiesRecord` (`BZHB` v2) sidecars persisted beside `CrateScope`.
+pub(crate) const HELD_BODIES_DOMAIN: &str = "blaze-cli engine-names held-bodies bzhb 2";
 /// CAS content domain for D189 `TreeRecord` (`BZMT` v5) sidecars persisted beside `CrateScope`.
 pub(crate) const TREE_RECORD_DOMAIN: &str = "blaze-cli engine-names tree-record bzmt 1";
 /// CAS content domain for D189 `MacroEffect`-enriched `ItemsRecord` sidecars persisted beside `CrateScope`.
@@ -1450,7 +1450,7 @@ pub(crate) fn d189_effect_items_cell() -> Cell {
     Cell(cell)
 }
 
-/// Deterministic `Part` name on a `CrateScope` record carrying its CAS `HeldBodiesRecord` (`BZHB` v1) key.
+/// Deterministic `Part` name on a `CrateScope` record carrying its CAS `HeldBodiesRecord` (`BZHB` v2) key.
 pub(crate) fn held_bodies_part_name(crate_scope: Name) -> Name {
     Name::new(Kind::CrateScope, ContentId::of(HELD_BODIES_DOMAIN, &crate_scope.subject.0))
 }
@@ -1483,7 +1483,7 @@ impl blaze_scope::task::Par for D189BodiesPar {
     }
 }
 
-/// Persisted D189 artifacts built from a `BlockScopes::Bodies` solve: `HeldBodiesRecord` (`BZHB` v1),
+/// Persisted D189 artifacts built from a `BlockScopes::Bodies` solve: `HeldBodiesRecord` (`BZHB` v2),
 /// `TreeRecord` (`BZMT` v5), and `MacroEffect`-enriched `ItemsRecord`, ready to be stored in CAS via
 /// `made.extras.records` (`index_beside`) and referenced from `record.parts` + `done.defines`.
 pub(crate) struct D189Sidecar {
@@ -1498,7 +1498,7 @@ pub(crate) struct D189Sidecar {
     pub(crate) held_count: u32,
 }
 
-/// Encodes D189 `HeldBodiesRecord` (`BZHB` v1), `TreeRecord` (`BZMT` v5), and `MacroEffect`-enriched
+/// Encodes D189 `HeldBodiesRecord` (`BZHB` v2), `TreeRecord` (`BZMT` v5), and `MacroEffect`-enriched
 /// `ItemsRecord` (`items_record::encode_with_effects`) from a solved `CrateNames`.
 pub(crate) fn encode_d189_sidecar<'a>(
     names: &blaze_scope::resolve::CrateNames<'_>,
@@ -2588,7 +2588,7 @@ struct Finished<R> {
     oracle: Option<OracleCrate>,
     /// What its names said of the files found (D161).
     found: FoundBy,
-    /// D189 CAS sidecar blobs (`HeldBodiesRecord` `BZHB` v1, `TreeRecord` `BZMT` v5, and
+    /// D189 CAS sidecar blobs (`HeldBodiesRecord` `BZHB` v2, `TreeRecord` `BZMT` v5, and
     /// `MacroEffect`-enriched `ItemsRecord`) merged into `made.extras.records` so `engine_store`
     /// persists and `index_beside`-pins them atomically alongside `CrateScope`.
     d189_extras: Vec<(ContentId, Vec<u8, std::alloc::Global>), std::alloc::Global>,
@@ -2878,7 +2878,7 @@ impl Job<'_, '_> {
         let implicit_entry_root = input.implicit.entry.then(|| input.root.strip_prefix("/0/")).flatten();
         // Single-pass D189 (`BlockScopes::Bodies`): safe pure-Rust workspace member crates solve
         // directly with `BlockScopes::Bodies` in `names/scope.rs` and emit `HeldBodiesRecord`
-        // (`BZHB` v1), `TreeRecord` (`BZMT` v5), and `ItemsRecord` v21 with `MacroEffect`s from
+        // (`BZHB` v2), `TreeRecord` (`BZMT` v5), and `ItemsRecord` v21 with `MacroEffect`s from
         // that pass without a redundant second resolve pass.
         let block_scopes = if krate.member
             && self.procs.is_none()
@@ -4905,7 +4905,7 @@ mod proc_macro_reads_tests {
 
     /// Pillar #4 + D189: `cells_of` emits `InterfaceCell::{ModNames, ModExports, CrateMeta}`
     /// digests alongside `NameCell` rows in sorted, deduplicated order, and `encode_d189_sidecar`
-    /// persists verified `BZHB` v1 `HeldBodiesRecord`, `BZMT` v5 `TreeRecord`, and
+    /// persists verified `BZHB` v2 `HeldBodiesRecord`, `BZMT` v5 `TreeRecord`, and
     /// `MacroEffect`-enriched `ItemsRecord` blobs under deterministic CAS keys.
     #[test]
     fn cells_of_emits_interface_cells_and_d189_sidecar_roundtrips() {
@@ -4962,7 +4962,7 @@ mod proc_macro_reads_tests {
         let sidecar = encode_d189_sidecar(scope.names, alloc).expect("encode D189 sidecar");
         assert!(sidecar.held_count >= 1, "outer() with block-local struct Local must be held");
         let hb_aligned = blaze_scope::resolve::aligned(&sidecar.held_bodies_bytes, bump);
-        let verified_hb = VerifiedHeldBodies::check(hb_aligned).expect("valid BZHB v1");
+        let verified_hb = VerifiedHeldBodies::check(hb_aligned).expect("valid BZHB v2");
         let hb_rec = HeldBodiesRecord::open(verified_hb);
         assert_eq!(hb_rec.len(), usize::try_from(sidecar.held_count).unwrap_or(0));
         let tree_rec = TreeRecord::read(&sidecar.tree_record_bytes, alloc).expect("valid BZMT v5");

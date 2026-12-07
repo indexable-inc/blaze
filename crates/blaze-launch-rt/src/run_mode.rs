@@ -449,6 +449,8 @@ pub enum RunModeError {
     /// The parent declared `slot` for `symbol`, which runs through another slot already, or
     /// declared one slot twice for two symbols.
     Redeclared { slot: Slot, symbol: WireSymbol },
+    /// A tier-up message named a symbol that does not match the slot's declaration.
+    TierUpSlotMismatch { message: &'static str, slot: Slot, symbol: WireSymbol },
     /// A slot number past what the run's reservation holds.
     SlotPast { slot: Slot, most: u32 },
     /// The parent failed a need nobody asked.
@@ -572,9 +574,15 @@ impl fmt::Display for RunModeError {
             }
             RunModeError::Redeclared { slot, symbol } => write!(
                 f,
-                "the parent declared slot {} for function {}, and one of them already runs through another (a slot is fixed for the run)",
+                "declare_pair: the parent declared slot {} for function {}, but the slot or function already has a different binding",
                 slot.0,
                 Short(&symbol.0)
+            ),
+            RunModeError::TierUpSlotMismatch { message, slot, symbol } => write!(
+                f,
+                "tier-up {message}: function {} does not match the declaration for slot {}",
+                Short(&symbol.0),
+                slot.0,
             ),
             RunModeError::SlotPast { slot, most } => {
                 write!(f, "slot {} is past the {most} slots the run's reservation holds (run.md, \"Slot table\")", slot.0)
@@ -1301,7 +1309,7 @@ impl<'a> RunMode<'a> {
             TierUpDown::Ready(TierUpReady { slot, symbol, record, code_record, values }) => {
                 let local = self.slots.local(slot)?;
                 if self.slots.symbol(local).0 != symbol.0 {
-                    return Err(RunModeError::Redeclared { slot, symbol });
+                    return Err(RunModeError::TierUpSlotMismatch { message: "Ready", slot, symbol });
                 }
                 let state = self.slots.first.state(local)?;
                 // Accept both `Bound` and `Publishing`: when the parent sends `Publish` and a
@@ -1319,7 +1327,7 @@ impl<'a> RunMode<'a> {
             TierUpDown::Skip { slot, symbol } => {
                 let local = self.slots.local(slot)?;
                 if self.slots.symbol(local).0 != symbol.0 {
-                    return Err(RunModeError::Redeclared { slot, symbol });
+                    return Err(RunModeError::TierUpSlotMismatch { message: "OsrReady", slot, symbol });
                 }
                 let _ = self.tier_up.mark_skipped(local);
                 Ok(())
@@ -1327,7 +1335,7 @@ impl<'a> RunMode<'a> {
             TierUpDown::OsrReady { slot, symbol, header, record, code_record, values } => {
                 let local = self.slots.local(slot)?;
                 if self.slots.symbol(local).0 != symbol.0 {
-                    return Err(RunModeError::Redeclared { slot, symbol });
+                    return Err(RunModeError::TierUpSlotMismatch { message: "OsrReady", slot, symbol });
                 }
                 self.tier_up_records.insert_verified(record, code_record)?;
                 self.queue_placement(Act::InstallOsr { slot: local, header, record }, values, out);
@@ -5464,19 +5472,32 @@ mod boot_image_rt {
         })
     }
 
-    /// Maps `path`, copies executable/read-only/writable slabs in 1 memcpy each, binds deduplicated
-    /// external C symbols, applies compact flat rebase fixes in 1 pass, populates runtime tables in
-    /// O(N), issues <=3 batched `flush_range` calls, and registers pre-sorted unwind spans in O(N).
+    // Keep this domain in sync with blaze-cli's boot_image::REC_DOMAIN. The CAS record
+    // digest covers the entire image, including its embedded BZBI01 checksum.
+    pub(super) const RECORD_DOMAIN: &str = "blaze-cli warm boot image rec 1";
+
+    /// Maps the image and verifies the digest named in `path`. Copies executable/read-only/writable
+    /// slabs in 1 memcpy each, binds deduplicated external C symbols, applies rebase fixes in 1 pass,
+    /// populates runtime tables in O(N), issues <=3 batched `flush_range` calls, and registers
+    /// pre-sorted unwind spans in O(N).
     pub(super) fn load_boot_image<B: Bind>(
         path: &[u8],
         expected_entry: CodeSymbol,
         mode: &mut RunMode<'_>,
         memory: &mut NativeMemory<'_, B>,
     ) -> Result<(), RunModeError> {
+        let file_name = path.rsplit(|&byte| byte == b'/').next().unwrap_or_default();
+        let expected_digest = file_name
+            .strip_suffix(b".bzbi")
+            .and_then(|hex| blaze_hex::decode_array::<32>(hex).ok())
+            .ok_or_else(|| err("BLAZE_LAUNCH_IMAGE filename must be <64-hex CAS digest>.bzbi"))?;
         let guard = map_file(path)?;
         // SAFETY: `guard.ptr..guard.ptr + guard.len` is a valid read-only private mapping alive
         // until `guard` drops at the end of this function.
         let raw = unsafe { core::slice::from_raw_parts(guard.ptr.as_ptr(), guard.len) };
+        if blaze_blake3::derive_key(RECORD_DOMAIN, raw) != expected_digest {
+            return Err(err("mapped bytes do not match BLAZE_LAUNCH_IMAGE's CAS digest"));
+        }
         let page = crate::sys::page().map_err(RunModeError::Sys)?;
         let img = parse_image(raw, expected_entry, page, &memory.layout)?;
 
@@ -6500,6 +6521,42 @@ mod boot_image_native_tests {
     }
 
     #[test]
+    fn boot_image_digest_mismatch_precedes_slot_installation() {
+        let heap = blaze_own::testing::heap();
+        let page = crate::sys::page().expect("page size");
+        let layout = Layout::of(page).expect("layout");
+        let image = build_bzbi(ENTRY_SYM.0, page, &layout);
+        let other = build_bzbi([0x77; 32], page, &layout);
+        let expected = blaze_blake3::derive_key(boot_image_rt::RECORD_DOMAIN, &other);
+        let folder = std::env::temp_dir().join(format!("blaze-bzbi-mismatch-{}", std::process::id()));
+        std::fs::create_dir_all(&folder).expect("create test directory");
+        let path = folder.join(format!("{}.bzbi", blaze_hex::Hex(&expected)));
+        std::fs::write(&path, &image).expect("write mismatched image");
+        let mut memory = make_memory(heap.shared());
+        let next = memory.next;
+        let data_next = memory.data_next;
+        let mut mode = RunMode::new(heap.alloc());
+        let mut acts = Vec::new_in(heap.alloc());
+        mode.start(ENTRY_SYM, &mut acts).expect("start");
+        let result = boot_image_rt::load_boot_image(
+            path.as_os_str().as_encoded_bytes(),
+            ENTRY_SYM,
+            &mut mode,
+            &mut memory,
+        );
+        std::fs::remove_file(&path).expect("remove test image");
+        std::fs::remove_dir(&folder).expect("remove test directory");
+        assert!(matches!(
+            result,
+            Err(RunModeError::BootImage { why: "mapped bytes do not match BLAZE_LAUNCH_IMAGE's CAS digest" })
+        ), "{result:?}");
+        assert_eq!(memory.next, next);
+        assert_eq!(memory.data_next, data_next);
+        assert!(mode.slots.to_local.get().0.is_empty());
+        assert!(mode.slots.declared(ENTRY_SYM).is_none());
+    }
+
+    #[test]
     fn bzbi01_with_eager_and_lazy_native_empty_and_nonempty_words() {
         let heap = blaze_own::testing::heap();
         let alloc = heap.alloc();
@@ -6510,8 +6567,10 @@ mod boot_image_native_tests {
 
         let folder = std::env::temp_dir().join(format!("blaze-bzbi-native-{}", std::process::id()));
         std::fs::create_dir_all(&folder).unwrap_or_else(|e| panic!("mkdir {}: {e}", folder.display()));
-        let bzbi_path = folder.join("boot.bzbi");
-        std::fs::write(&bzbi_path, build_bzbi(ENTRY_SYM.0, page, &layout))
+        let image = build_bzbi(ENTRY_SYM.0, page, &layout);
+        let digest = blaze_blake3::derive_key(boot_image_rt::RECORD_DOMAIN, &image);
+        let bzbi_path = folder.join(format!("{}.bzbi", blaze_hex::Hex(&digest)));
+        std::fs::write(&bzbi_path, &image)
             .unwrap_or_else(|e| panic!("write {}: {e}", bzbi_path.display()));
         let bzbi_bytes = bzbi_path.as_os_str().as_encoded_bytes();
         let source = Folder::new(folder.as_os_str().as_encoded_bytes());

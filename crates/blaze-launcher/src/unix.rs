@@ -1140,6 +1140,8 @@ pub(crate) fn main() {
                     &format!("{} could not identify bin {bin} to {}: {why}", exe.display(), socket.display()),
                 );
             }
+            // The test-bin parent supplies the digest in the image filename. Forward the path
+            // unchanged so run_mode can verify that the mapped image matches that digest.
             // SAFETY: single-threaded before `run_mode::run` spawns the control thread or runs
             // guest code; `run_mode::run` reads and immediately `unsetenv`s `BLAZE_LAUNCH_IMAGE`.
             unsafe {

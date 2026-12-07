@@ -1204,7 +1204,7 @@ pub(crate) fn run_own<'h, F: Front<Maker = crate::run_parent::VerifiedRunMaker<'
                 None
             }
         };
-        let mut boot_image_path: Option<bstd::mem::String<&Frame>> = None;
+        let mut boot_image_record: Option<CasKey> = None;
         let mut boot_image_reused = false;
         let mut boot_image_keys: Vec<(blaze_ids::ContentId, blaze_cas::Key, blaze_cas::Key), _> = Vec::new_in(alloc);
         let mut tier_table = LinearGuard::new(SymbolTierTable::new(), |t: SymbolTierTable<'_, '_>| {
@@ -1307,49 +1307,47 @@ pub(crate) fn run_own<'h, F: Front<Maker = crate::run_parent::VerifiedRunMaker<'
                         pgo_digest: active_pgo_digest,
                         sota_tier_epoch: sota_epoch.0,
                     };
-                    let name_buf = img_key.file_name();
-                    if let Ok(name) = core::str::from_utf8(&name_buf) {
-                        with alloc = alloc {
-                            placed.extend_from_iter(rows.groups());
+                    with alloc = alloc {
+                        placed.extend_from_iter(rows.groups());
+                    }
+                    // Rule 74 `verify-once`: `find_and_materialize` validates the `BZBI01` slab
+                    // once and returns its proof-carrying `ImageView` for all subsequent checks.
+                    let existing = match crate::boot_image::find_and_materialize(cx, &folder, lent, img_key) {
+                        Ok(found) => found,
+                        Err(why) => {
+                            bstd::error::ignored(why, Ignore::WarmBootImageOptional);
+                            None
                         }
-                        // Rule 74 `verify-once`: `find_and_materialize` validates the `BZBI01` slab
-                        // once and returns its proof-carrying `ImageView` for all subsequent checks.
-                        let existing = match crate::boot_image::find_and_materialize(cx, &folder, lent, img_key) {
-                            Ok(found) => found,
-                            Err(why) => {
-                                bstd::error::ignored(why, Ignore::WarmBootImageOptional);
-                                None
-                            }
-                        };
-                        let existing_view = existing.as_ref().and_then(|(_, _, view)| {
-                            (view.header.entry_symbol == today_head.line.symbol.0 && view.header.geometry == geom)
-                                .then_some(view)
-                        });
-                        // Consult `blaze_run::warm_reuse::plan_warm_launch` using `SotaScanEpoch`
-                        // and `WarmImageIdentity`: on `DirectMmap`, skip SOTA CAS rescan and
-                        // `.bzbi` rewrite EVEN WHEN `opt_slot_count == 0`!
-                        let warm_decision = decide_today_warm_launch(
+                    };
+                    let existing_view = existing.as_ref().and_then(|(_, _, view)| {
+                        (view.header.entry_symbol == today_head.line.symbol.0 && view.header.geometry == geom)
+                            .then_some(view)
+                    });
+                    // Consult `blaze_run::warm_reuse::plan_warm_launch` using `SotaScanEpoch`
+                    // and `WarmImageIdentity`: on `DirectMmap`, skip SOTA CAS rescan and
+                    // `.bzbi` rewrite EVEN WHEN `opt_slot_count == 0`!
+                    let warm_decision = decide_today_warm_launch(
+                        lent,
+                        img_key,
+                        existing_view.is_some(),
+                        current_identity,
+                        &brand_alloc,
+                    );
+                    let mut should_scan_opt = !warm_decision.skip_sota_cas_rescan;
+                    if !should_scan_opt
+                        && let Some(view) = existing_view
+                        && view.header.opt_slot_count > 0
+                    {
+                        should_scan_opt = boot_image_needs_opt_rescan(
+                            view,
+                            placed.as_slice(),
+                            &tier_table,
                             lent,
-                            img_key,
-                            existing_view.is_some(),
-                            current_identity,
-                            &brand_alloc,
+                            builder.isa,
+                            machine.features,
+                            alloc,
                         );
-                        let mut should_scan_opt = !warm_decision.skip_sota_cas_rescan;
-                        if !should_scan_opt
-                            && let Some(view) = existing_view
-                            && view.header.opt_slot_count > 0
-                        {
-                            should_scan_opt = boot_image_needs_opt_rescan(
-                                view,
-                                placed.as_slice(),
-                                &tier_table,
-                                lent,
-                                builder.isa,
-                                machine.features,
-                                alloc,
-                            );
-                        }
+                    }
                     if should_scan_opt {
                         let mut base_keys: ByHash<[u8; 32], [u8; 32], Alloc<'_>> =
                             ByHash::with_capacity_in(placed.len(), alloc);
@@ -1428,7 +1426,7 @@ pub(crate) fn run_own<'h, F: Front<Maker = crate::run_parent::VerifiedRunMaker<'
                                     {
                                         let saved: Result<(CasKey, CasKey), crate::boot_image::BootImageError> = (|| {
                                             let (ptr, rec) = crate::boot_image::save_cas(lent, img_key, img_buf.as_slice())?;
-                                            crate::boot_image::materialize_file_replace(cx, &folder, img_key, img_buf.as_slice())?;
+                                            crate::boot_image::materialize_record(cx, &folder, rec, img_buf.as_slice())?;
                                             Ok((ptr, rec))
                                         })();
                                         match saved {
@@ -1448,7 +1446,7 @@ pub(crate) fn run_own<'h, F: Front<Maker = crate::run_parent::VerifiedRunMaker<'
                                                     boot_image_keys.push((img_key.root_id(), mp, mr));
                                                 }
                                                 today_warm_key = Some(img_key);
-                                                boot_image_path = Some(bstd::mem::format_in!(frame, "{}/{name}", store.as_str()));
+                                                boot_image_record = Some(rec);
                                                 hit = true;
                                             }
                                             Err(why) => bstd::error::ignored(why, Ignore::WarmBootImageOptional),
@@ -1486,25 +1484,24 @@ pub(crate) fn run_own<'h, F: Front<Maker = crate::run_parent::VerifiedRunMaker<'
                         lazy.note_boot_image_loaded(placed.as_slice());
                         boot_image_keys.push((img_key.root_id(), ptr, rec));
                         today_warm_key = Some(img_key);
-                        boot_image_path = Some(bstd::mem::format_in!(frame, "{}/{name}", store.as_str()));
+                        boot_image_record = Some(rec);
                         boot_image_reused = true;
                         hit = true;
                     }
                 }
-            }
-            if hit {
-                if let Some(send) = native {
-                    needs.tell_native_lazy(send.library, send.words, &mut ahead).map_err(OwnError::Parent)?;
+                if hit {
+                    if let Some(send) = native {
+                        needs.tell_native_lazy(send.library, send.words, &mut ahead).map_err(OwnError::Parent)?;
+                    }
+                    today_head
+                } else {
+                    placed.clear();
+                    if let Some(send) = native {
+                        needs.tell_native(send.library, send.words, &mut ahead).map_err(OwnError::Parent)?;
+                    }
+                    run_parent::ahead_of(Some(rows), &mut lazy, &mut needs, &mut placed, &mut ahead).map_err(OwnError::Parent)?
                 }
-                today_head
-            } else {
-                placed.clear();
-                if let Some(send) = native {
-                    needs.tell_native(send.library, send.words, &mut ahead).map_err(OwnError::Parent)?;
-                }
-                run_parent::ahead_of(Some(rows), &mut lazy, &mut needs, &mut placed, &mut ahead).map_err(OwnError::Parent)?
             }
-        }
         // Another certificate's list: derive today's fresh `StartHead` from `lazy.head()`, collect
         // proven closed groups PLUS unchanged workspace functions hitting CAS (so a 1-line
         // workspace edit keeps ~99% of the program in the instant-load opt-first `BZBI01` slab),
@@ -1621,7 +1618,6 @@ pub(crate) fn run_own<'h, F: Front<Maker = crate::run_parent::VerifiedRunMaker<'
                             }
                         }
                         let opt_arg = (!pre_opt.is_empty()).then_some(&pre_opt);
-                        let name_buf = overlay_key.file_name();
                         let (img_front, img_store) = lazy.image_sources();
                         let mut img_buf = Vec::new_in(alloc);
                         let mut combined_groups = Vec::with_capacity_in(combined_owned.len() + unchanged_ws.len(), alloc);
@@ -1631,60 +1627,58 @@ pub(crate) fn run_own<'h, F: Front<Maker = crate::run_parent::VerifiedRunMaker<'
                         for (og, _) in unchanged_ws.iter() {
                             combined_groups.push(og.as_group());
                         }
-                        if let Ok(name) = core::str::from_utf8(&name_buf) {
-                            match crate::boot_image::build_from_groups_with_opt(
-                                fresh_head,
-                                combined_groups.iter().copied(),
-                                img_front,
-                                img_store,
-                                opt_arg,
-                                None,
-                                geom,
-                                true,
-                                alloc,
-                                &mut img_buf,
-                            ) {
-                                Ok(true) => match crate::boot_image::ImageView::read(img_buf.as_slice()) {
-                                    Ok(view)
-                                        if view.header.entry_symbol == fresh_head.line.symbol.0
-                                            && view.header.geometry == geom =>
-                                    {
-                                        let saved: Result<(CasKey, CasKey), crate::boot_image::BootImageError> = (|| {
-                                            let (ptr, rec) = crate::boot_image::save_cas(lent, overlay_key, img_buf.as_slice())?;
-                                            crate::boot_image::materialize_file_replace(cx, &folder, overlay_key, img_buf.as_slice())?;
-                                            Ok((ptr, rec))
-                                        })();
-                                        match saved {
-                                            Ok((ptr, rec)) => {
-                                                record_loaded_slot_flags(&view, &mut tier_table, &brand_alloc);
-                                                needs.load_boot_image_groups(&view, combined_groups.iter().copied()).map_err(OwnError::Parent)?;
-                                                with alloc = alloc {
-                                                    placed.extend_from_slice(closed_groups.as_slice());
-                                                }
-                                                lazy.note_boot_image_loaded(placed.as_slice());
-                                                lazy.note_boot_image_overlay_loaded(unchanged_ws.as_slice());
-                                                boot_image_keys.push((overlay_key.root_id(), ptr, rec));
-                                                boot_image_path = Some(bstd::mem::format_in!(frame, "{}/{name}", store.as_str()));
-                                                let _ = lazy.prewarm_pgo_frontier(
-                                                    Some(symbols),
-                                                    placed.as_slice(),
-                                                    tier_table.has_pgo_weights().then_some(&*tier_table as &dyn PgoWeights),
-                                                    spec_limit,
-                                                    shared,
-                                                    &mut startup_spec_jobs,
-                                                    &mut startup_ready_cached,
-                                                );
-                                                hit_head = Some(fresh_head);
+                        match crate::boot_image::build_from_groups_with_opt(
+                            fresh_head,
+                            combined_groups.iter().copied(),
+                            img_front,
+                            img_store,
+                            opt_arg,
+                            None,
+                            geom,
+                            true,
+                            alloc,
+                            &mut img_buf,
+                        ) {
+                            Ok(true) => match crate::boot_image::ImageView::read(img_buf.as_slice()) {
+                                Ok(view)
+                                    if view.header.entry_symbol == fresh_head.line.symbol.0
+                                        && view.header.geometry == geom =>
+                                {
+                                    let saved: Result<(CasKey, CasKey), crate::boot_image::BootImageError> = (|| {
+                                        let (ptr, rec) = crate::boot_image::save_cas(lent, overlay_key, img_buf.as_slice())?;
+                                        crate::boot_image::materialize_record(cx, &folder, rec, img_buf.as_slice())?;
+                                        Ok((ptr, rec))
+                                    })();
+                                    match saved {
+                                        Ok((ptr, rec)) => {
+                                            record_loaded_slot_flags(&view, &mut tier_table, &brand_alloc);
+                                            needs.load_boot_image_groups(&view, combined_groups.iter().copied()).map_err(OwnError::Parent)?;
+                                            with alloc = alloc {
+                                                placed.extend_from_slice(closed_groups.as_slice());
                                             }
-                                            Err(why) => bstd::error::ignored(why, Ignore::WarmBootImageOptional),
+                                            lazy.note_boot_image_loaded(placed.as_slice());
+                                            lazy.note_boot_image_overlay_loaded(unchanged_ws.as_slice());
+                                            boot_image_keys.push((overlay_key.root_id(), ptr, rec));
+                                            boot_image_record = Some(rec);
+                                            let _ = lazy.prewarm_pgo_frontier(
+                                                Some(symbols),
+                                                placed.as_slice(),
+                                                tier_table.has_pgo_weights().then_some(&*tier_table as &dyn PgoWeights),
+                                                spec_limit,
+                                                shared,
+                                                &mut startup_spec_jobs,
+                                                &mut startup_ready_cached,
+                                            );
+                                            hit_head = Some(fresh_head);
                                         }
+                                        Err(why) => bstd::error::ignored(why, Ignore::WarmBootImageOptional),
                                     }
-                                    Ok(_) => {}
-                                    Err(why) => bstd::error::ignored(why, Ignore::WarmBootImageOptional),
-                                },
-                                Ok(false) => {}
+                                }
+                                Ok(_) => {}
                                 Err(why) => bstd::error::ignored(why, Ignore::WarmBootImageOptional),
-                            }
+                            },
+                            Ok(false) => {}
+                            Err(why) => bstd::error::ignored(why, Ignore::WarmBootImageOptional),
                         }
                     }
 
@@ -1699,175 +1693,172 @@ pub(crate) fn run_own<'h, F: Front<Maker = crate::run_parent::VerifiedRunMaker<'
                             builder.isa,
                             native_library,
                         );
-                        let name_buf = closed_key.file_name();
-                        if let Ok(name) = core::str::from_utf8(&name_buf) {
-                            let existing = match crate::boot_image::find_and_materialize(cx, &folder, lent, closed_key) {
-                                Ok(found) => found,
-                                Err(why) => {
-                                    bstd::error::ignored(why, Ignore::WarmBootImageOptional);
-                                    None
+                        let existing = match crate::boot_image::find_and_materialize(cx, &folder, lent, closed_key) {
+                            Ok(found) => found,
+                            Err(why) => {
+                                bstd::error::ignored(why, Ignore::WarmBootImageOptional);
+                                None
+                            }
+                        };
+                        let existing_view = existing.as_ref().and_then(|(_, _, view)| {
+                            (view.header.entry_symbol == fresh_head.line.symbol.0 && view.header.geometry == geom)
+                                .then_some(view)
+                        });
+                        let mut should_scan_closed = existing_view.is_none()
+                            || existing_view.is_some_and(|v| v.header.opt_slot_count == 0);
+                        if !should_scan_closed
+                            && let Some(view) = existing_view
+                        {
+                            should_scan_closed = boot_image_needs_opt_rescan(
+                                view,
+                                closed_groups.as_slice(),
+                                &tier_table,
+                                lent,
+                                builder.isa,
+                                machine.features,
+                                alloc,
+                            );
+                        }
+                        if should_scan_closed {
+                            let mut base_keys: ByHash<[u8; 32], [u8; 32], Alloc<'_>> =
+                                ByHash::with_capacity_in(closed_groups.len(), alloc);
+                            for g in closed_groups.iter() {
+                                let row = g.code();
+                                base_keys.insert(row.symbol.0, row.key.0.0);
+                            }
+                            let mut pre_opt: ByHash<[u8; 32], OptOverride<'_>, Alloc<'_>> = ByHash::new_in(alloc);
+                            let mut opt_sig_entries = with alloc = alloc { Scratch::new() };
+                            let mut val_scratch: AVec<'_, u8> = Vec::new_in(alloc);
+                            for g in closed_groups.iter() {
+                                let row = g.code();
+                                if pre_opt.contains_key(&row.symbol.0) {
+                                    continue;
                                 }
-                            };
-                            let existing_view = existing.as_ref().and_then(|(_, _, view)| {
-                                (view.header.entry_symbol == fresh_head.line.symbol.0 && view.header.geometry == geom)
-                                    .then_some(view)
-                            });
-                            let mut should_scan_closed = existing_view.is_none()
-                                || existing_view.is_some_and(|v| v.header.opt_slot_count == 0);
-                            if !should_scan_closed
-                                && let Some(view) = existing_view
-                            {
-                                should_scan_closed = boot_image_needs_opt_rescan(
-                                    view,
-                                    closed_groups.as_slice(),
-                                    &tier_table,
+                                match load_opt_cas_for_machine_with_deps(
                                     lent,
+                                    row.symbol.0,
+                                    row.key.0.0,
                                     builder.isa,
                                     machine.features,
+                                    |s| base_keys.get(s).copied(),
+                                    &mut pre_opt_cas_keys,
                                     alloc,
-                                );
-                            }
-                            if should_scan_closed {
-                                let mut base_keys: ByHash<[u8; 32], [u8; 32], Alloc<'_>> =
-                                    ByHash::with_capacity_in(closed_groups.len(), alloc);
-                                for g in closed_groups.iter() {
-                                    let row = g.code();
-                                    base_keys.insert(row.symbol.0, row.key.0.0);
-                                }
-                                let mut pre_opt: ByHash<[u8; 32], OptOverride<'_>, Alloc<'_>> = ByHash::new_in(alloc);
-                                let mut opt_sig_entries = with alloc = alloc { Scratch::new() };
-                                let mut val_scratch: AVec<'_, u8> = Vec::new_in(alloc);
-                                for g in closed_groups.iter() {
-                                    let row = g.code();
-                                    if pre_opt.contains_key(&row.symbol.0) {
-                                        continue;
-                                    }
-                                    match load_opt_cas_for_machine_with_deps(
-                                        lent,
-                                        row.symbol.0,
-                                        row.key.0.0,
-                                        builder.isa,
-                                        machine.features,
-                                        |s| base_keys.get(s).copied(),
-                                        &mut pre_opt_cas_keys,
-                                        alloc,
-                                    ) {
-                                        Ok(Some((p, r, opt_bytes))) => {
-                                            if let Some(values) = resolve_opt_values_slice(
-                                                &mut lazy,
+                                ) {
+                                    Ok(Some((p, r, opt_bytes))) => {
+                                        if let Some(values) = resolve_opt_values_slice(
+                                            &mut lazy,
+                                            row.symbol.0,
+                                            opt_bytes,
+                                            frame,
+                                            &mut val_scratch,
+                                        ) {
+                                            let rec_id = blaze_blake3::hash(opt_bytes);
+                                            pre_opt_cas_keys.push((p, r));
+                                            with alloc = alloc {
+                                                opt_sig_entries.push((row.symbol.0, rec_id));
+                                            }
+                                            pre_opt.insert(
                                                 row.symbol.0,
-                                                opt_bytes,
-                                                frame,
-                                                &mut val_scratch,
-                                            ) {
-                                                let rec_id = blaze_blake3::hash(opt_bytes);
-                                                pre_opt_cas_keys.push((p, r));
-                                                with alloc = alloc {
-                                                    opt_sig_entries.push((row.symbol.0, rec_id));
+                                                OptOverride {
+                                                    record_id: rec_id,
+                                                    code_bytes: opt_bytes,
+                                                    values,
+                                                },
+                                            );
+                                        }
+                                    }
+                                    Ok(None) => {}
+                                    Err(why) => bstd::error::ignored(why, Ignore::OptionalOptCas),
+                                }
+                            }
+                            let new_opt_count = u32::try_from(opt_sig_entries.len()).unwrap_or(u32::MAX);
+                            let new_opt_digest = opt_digest_of(&mut opt_sig_entries);
+                            let opt_changed = existing_view.is_none_or(|v| {
+                                new_opt_count > 0
+                                    && (v.header.opt_slot_count != new_opt_count
+                                        || v.header.opt_digest != new_opt_digest)
+                            });
+                            if existing_view.is_none() || opt_changed {
+                                let (img_front, img_store) = lazy.image_sources();
+                                let opt_arg = (!pre_opt.is_empty()).then_some(&pre_opt);
+                                let mut img_buf = Vec::new_in(alloc);
+                                match crate::boot_image::build_from_today_groups_with_opt(
+                                    fresh_head,
+                                    closed_groups.as_slice(),
+                                    img_front,
+                                    img_store,
+                                    opt_arg,
+                                    None,
+                                    geom,
+                                    true,
+                                    alloc,
+                                    &mut img_buf,
+                                ) {
+                                    Ok(true) => match crate::boot_image::ImageView::read(img_buf.as_slice()) {
+                                        Ok(view)
+                                            if view.header.entry_symbol == fresh_head.line.symbol.0
+                                                && view.header.geometry == geom =>
+                                        {
+                                            let saved: Result<(CasKey, CasKey), crate::boot_image::BootImageError> = (|| {
+                                                let (ptr, rec) = crate::boot_image::save_cas(lent, closed_key, img_buf.as_slice())?;
+                                                crate::boot_image::materialize_record(cx, &folder, rec, img_buf.as_slice())?;
+                                                Ok((ptr, rec))
+                                            })();
+                                            match saved {
+                                                Ok((ptr, rec)) => {
+                                                    record_loaded_slot_flags(&view, &mut tier_table, &brand_alloc);
+                                                    needs.load_boot_image(&view, closed_groups.as_slice()).map_err(OwnError::Parent)?;
+                                                    with alloc = alloc {
+                                                        placed.extend_from_slice(closed_groups.as_slice());
+                                                    }
+                                                    lazy.note_boot_image_loaded(placed.as_slice());
+                                                    boot_image_keys.push((closed_key.root_id(), ptr, rec));
+                                                    boot_image_record = Some(rec);
+                                                    let _ = lazy.prewarm_pgo_frontier(
+                                                Some(symbols),
+                                                placed.as_slice(),
+                                                tier_table.has_pgo_weights().then_some(&*tier_table as &dyn PgoWeights),
+                                                spec_limit,
+                                                shared,
+                                                &mut startup_spec_jobs,
+                                                &mut startup_ready_cached,
+                                            );
+                                                    hit_head = Some(fresh_head);
                                                 }
-                                                pre_opt.insert(
-                                                    row.symbol.0,
-                                                    OptOverride {
-                                                        record_id: rec_id,
-                                                        code_bytes: opt_bytes,
-                                                        values,
-                                                    },
-                                                );
+                                                Err(why) => bstd::error::ignored(why, Ignore::WarmBootImageOptional),
                                             }
                                         }
-                                        Ok(None) => {}
-                                        Err(why) => bstd::error::ignored(why, Ignore::OptionalOptCas),
-                                    }
-                                }
-                                let new_opt_count = u32::try_from(opt_sig_entries.len()).unwrap_or(u32::MAX);
-                                let new_opt_digest = opt_digest_of(&mut opt_sig_entries);
-                                let opt_changed = existing_view.is_none_or(|v| {
-                                    new_opt_count > 0
-                                        && (v.header.opt_slot_count != new_opt_count
-                                            || v.header.opt_digest != new_opt_digest)
-                                });
-                                if existing_view.is_none() || opt_changed {
-                                    let (img_front, img_store) = lazy.image_sources();
-                                    let opt_arg = (!pre_opt.is_empty()).then_some(&pre_opt);
-                                    let mut img_buf = Vec::new_in(alloc);
-                                    match crate::boot_image::build_from_today_groups_with_opt(
-                                        fresh_head,
-                                        closed_groups.as_slice(),
-                                        img_front,
-                                        img_store,
-                                        opt_arg,
-                                        None,
-                                        geom,
-                                        true,
-                                        alloc,
-                                        &mut img_buf,
-                                    ) {
-                                        Ok(true) => match crate::boot_image::ImageView::read(img_buf.as_slice()) {
-                                            Ok(view)
-                                                if view.header.entry_symbol == fresh_head.line.symbol.0
-                                                    && view.header.geometry == geom =>
-                                            {
-                                                let saved: Result<(CasKey, CasKey), crate::boot_image::BootImageError> = (|| {
-                                                    let (ptr, rec) = crate::boot_image::save_cas(lent, closed_key, img_buf.as_slice())?;
-                                                    crate::boot_image::materialize_file_replace(cx, &folder, closed_key, img_buf.as_slice())?;
-                                                    Ok((ptr, rec))
-                                                })();
-                                                match saved {
-                                                    Ok((ptr, rec)) => {
-                                                        record_loaded_slot_flags(&view, &mut tier_table, &brand_alloc);
-                                                        needs.load_boot_image(&view, closed_groups.as_slice()).map_err(OwnError::Parent)?;
-                                                        with alloc = alloc {
-                                                            placed.extend_from_slice(closed_groups.as_slice());
-                                                        }
-                                                        lazy.note_boot_image_loaded(placed.as_slice());
-                                                        boot_image_keys.push((closed_key.root_id(), ptr, rec));
-                                                        boot_image_path = Some(bstd::mem::format_in!(frame, "{}/{name}", store.as_str()));
-                                                        let _ = lazy.prewarm_pgo_frontier(
-                                                    Some(symbols),
-                                                    placed.as_slice(),
-                                                    tier_table.has_pgo_weights().then_some(&*tier_table as &dyn PgoWeights),
-                                                    spec_limit,
-                                                    shared,
-                                                    &mut startup_spec_jobs,
-                                                    &mut startup_ready_cached,
-                                                );
-                                                        hit_head = Some(fresh_head);
-                                                    }
-                                                    Err(why) => bstd::error::ignored(why, Ignore::WarmBootImageOptional),
-                                                }
-                                            }
-                                            Ok(_) => {}
-                                            Err(why) => bstd::error::ignored(why, Ignore::WarmBootImageOptional),
-                                        },
-                                        Ok(false) => {}
+                                        Ok(_) => {}
                                         Err(why) => bstd::error::ignored(why, Ignore::WarmBootImageOptional),
-                                    }
+                                    },
+                                    Ok(false) => {}
+                                    Err(why) => bstd::error::ignored(why, Ignore::WarmBootImageOptional),
                                 }
                             }
-                            if hit_head.is_none()
-                                && let Some((ptr, rec, view)) = existing
-                                && view.header.entry_symbol == fresh_head.line.symbol.0
-                                && view.header.geometry == geom
-                            {
-                                record_loaded_slot_flags(&view, &mut tier_table, &brand_alloc);
-                                needs.load_boot_image(&view, closed_groups.as_slice()).map_err(OwnError::Parent)?;
-                                with alloc = alloc {
-                                    placed.extend_from_slice(closed_groups.as_slice());
-                                }
-                                lazy.note_boot_image_loaded(placed.as_slice());
-                                boot_image_keys.push((closed_key.root_id(), ptr, rec));
-                                boot_image_path = Some(bstd::mem::format_in!(frame, "{}/{name}", store.as_str()));
-                                let _ = lazy.prewarm_pgo_frontier(
-                                    Some(symbols),
-                                    placed.as_slice(),
-                                    tier_table.has_pgo_weights().then_some(&*tier_table as &dyn PgoWeights),
-                                    spec_limit,
-                                    shared,
-                                    &mut startup_spec_jobs,
-                                    &mut startup_ready_cached,
-                                );
-                                hit_head = Some(fresh_head);
+                        }
+                        if hit_head.is_none()
+                            && let Some((ptr, rec, view)) = existing
+                            && view.header.entry_symbol == fresh_head.line.symbol.0
+                            && view.header.geometry == geom
+                        {
+                            record_loaded_slot_flags(&view, &mut tier_table, &brand_alloc);
+                            needs.load_boot_image(&view, closed_groups.as_slice()).map_err(OwnError::Parent)?;
+                            with alloc = alloc {
+                                placed.extend_from_slice(closed_groups.as_slice());
                             }
+                            lazy.note_boot_image_loaded(placed.as_slice());
+                            boot_image_keys.push((closed_key.root_id(), ptr, rec));
+                            boot_image_record = Some(rec);
+                            let _ = lazy.prewarm_pgo_frontier(
+                                Some(symbols),
+                                placed.as_slice(),
+                                tier_table.has_pgo_weights().then_some(&*tier_table as &dyn PgoWeights),
+                                spec_limit,
+                                shared,
+                                &mut startup_spec_jobs,
+                                &mut startup_ready_cached,
+                            );
+                            hit_head = Some(fresh_head);
                         }
                     }
                 }
@@ -1976,6 +1967,11 @@ pub(crate) fn run_own<'h, F: Front<Maker = crate::run_parent::VerifiedRunMaker<'
     if let Some(send) = native {
         vars.push(("BLAZE_LAUNCH_NATIVE", send.hex));
     }
+    let boot_image_path = boot_image_record.map(|record| {
+        let name_buf = crate::boot_image::record_file_name(record);
+        let name = core::str::from_utf8(&name_buf).expect("ASCII boot image filename");
+        bstd::mem::format_in!(frame, "{}/{name}", store.as_str())
+    });
     if let Some(ref path) = boot_image_path {
         vars.push(("BLAZE_LAUNCH_IMAGE", path.as_str()));
     }
@@ -2376,7 +2372,7 @@ pub(crate) fn run_own<'h, F: Front<Maker = crate::run_parent::VerifiedRunMaker<'
                             return Ok(None);
                         }
                         let (new_ptr, new_rec) = crate::boot_image::save_cas(lent, full_key, img_buf.as_slice())?;
-                        crate::boot_image::materialize_file_replace(cx, &folder, full_key, img_buf.as_slice())?;
+                        crate::boot_image::materialize_record(cx, &folder, new_rec, img_buf.as_slice())?;
                         Ok(Some((new_ptr, new_rec)))
                     })();
                     let replaced = match upgraded {
@@ -2391,13 +2387,13 @@ pub(crate) fn run_own<'h, F: Front<Maker = crate::run_parent::VerifiedRunMaker<'
                         }
                     };
                     if !replaced {
-                        match crate::boot_image::materialize_file(cx, &folder, full_key, existing) {
+                        match crate::boot_image::materialize_record(cx, &folder, rec, existing) {
                             Ok(()) => boot_image_keys.push((full_key.root_id(), ptr, rec)),
                             Err(why) => bstd::error::ignored(why, Ignore::KeptAfterRun),
                         }
                     }
                 } else {
-                    match crate::boot_image::materialize_file(cx, &folder, full_key, existing) {
+                    match crate::boot_image::materialize_record(cx, &folder, rec, existing) {
                         Ok(()) => boot_image_keys.push((full_key.root_id(), ptr, rec)),
                         Err(why) => bstd::error::ignored(why, Ignore::KeptAfterRun),
                     }
@@ -2421,7 +2417,7 @@ pub(crate) fn run_own<'h, F: Front<Maker = crate::run_parent::VerifiedRunMaker<'
                         return Ok(None);
                     }
                     let (ptr, rec) = crate::boot_image::save_cas(lent, full_key, img_buf.as_slice())?;
-                    crate::boot_image::materialize_file(cx, &folder, full_key, img_buf.as_slice())?;
+                    crate::boot_image::materialize_record(cx, &folder, rec, img_buf.as_slice())?;
                     Ok(Some((ptr, rec)))
                 })();
                 match built {
@@ -2494,7 +2490,7 @@ pub(crate) fn run_own<'h, F: Front<Maker = crate::run_parent::VerifiedRunMaker<'
                                         return Ok(None);
                                     }
                                     let (new_ptr, new_rec) = crate::boot_image::save_cas(lent, closed_key, img_buf.as_slice())?;
-                                    crate::boot_image::materialize_file_replace(cx, &folder, closed_key, img_buf.as_slice())?;
+                                    crate::boot_image::materialize_record(cx, &folder, new_rec, img_buf.as_slice())?;
                                     Ok(Some((new_ptr, new_rec)))
                                 })();
                                 let replaced = match upgraded {
@@ -2509,13 +2505,13 @@ pub(crate) fn run_own<'h, F: Front<Maker = crate::run_parent::VerifiedRunMaker<'
                                     }
                                 };
                                 if !replaced {
-                                    match crate::boot_image::materialize_file(cx, &folder, closed_key, existing) {
+                                    match crate::boot_image::materialize_record(cx, &folder, rec, existing) {
                                         Ok(()) => boot_image_keys.push((closed_key.root_id(), ptr, rec)),
                                         Err(why) => bstd::error::ignored(why, Ignore::KeptAfterRun),
                                     }
                                 }
                             } else {
-                                match crate::boot_image::materialize_file(cx, &folder, closed_key, existing) {
+                                match crate::boot_image::materialize_record(cx, &folder, rec, existing) {
                                     Ok(()) => boot_image_keys.push((closed_key.root_id(), ptr, rec)),
                                     Err(why) => bstd::error::ignored(why, Ignore::KeptAfterRun),
                                 }
@@ -2539,7 +2535,7 @@ pub(crate) fn run_own<'h, F: Front<Maker = crate::run_parent::VerifiedRunMaker<'
                                     return Ok(None);
                                 }
                                 let (ptr, rec) = crate::boot_image::save_cas(lent, closed_key, img_buf.as_slice())?;
-                                crate::boot_image::materialize_file(cx, &folder, closed_key, img_buf.as_slice())?;
+                                crate::boot_image::materialize_record(cx, &folder, rec, img_buf.as_slice())?;
                                 Ok(Some((ptr, rec)))
                             })();
                             match built {

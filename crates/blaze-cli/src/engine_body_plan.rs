@@ -1387,7 +1387,7 @@ impl fmt::Display for Named<'_> {
 }
 
 /// D189 CAS sidecar keys carried on a `CrateScope` drive record's `WholeView::parts()`:
-/// `HeldBodiesRecord` (`BZHB` v1), `TreeRecord` (`BZMT` v5), and optional `MacroEffect`-enriched
+/// `HeldBodiesRecord` (`BZHB` v2), `TreeRecord` (`BZMT` v5), and optional `MacroEffect`-enriched
 /// `ItemsRecord` v21.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) struct CrateD189Parts {
@@ -1421,16 +1421,16 @@ pub(crate) fn d189_parts_of(crate_scope: Name, whole: &blaze_drive::record::Whol
     Some(CrateD189Parts { held_bodies, held_count, tree_record, effect_items })
 }
 
-/// Why a crate's D189 `BZHB` v1 + `BZMT` v5 sidecars could not be opened from the store snapshot.
+/// Why a crate's D189 `BZHB` v2 + `BZMT` v5 sidecars could not be opened from the store snapshot.
 #[derive(Debug)]
 pub(crate) enum HeldBodiesLoadError {
     /// Reading a sidecar key from the committed/in-arena store snapshot failed.
     Snapshot { key: blaze_drive::Key, error: blaze_cas::plain::SnapshotError },
-    /// The `HeldBodiesRecord` (`BZHB` v1) key named by `held_bodies_part_name` is missing.
+    /// The `HeldBodiesRecord` (`BZHB` v2) key named by `held_bodies_part_name` is missing.
     MissingHeldBodies(blaze_drive::Key),
     /// The `TreeRecord` (`BZMT` v5) key named by `tree_record_part_name` is missing.
     MissingTreeRecord(blaze_drive::Key),
-    /// The `BZHB` v1 bytes failed header/alignment/bounds verification.
+    /// The `BZHB` v2 bytes failed header/alignment/bounds verification.
     InvalidHeldBodies(blaze_scope::held_bodies_record::HeldBodiesError),
 }
 
@@ -1441,19 +1441,19 @@ impl fmt::Display for HeldBodiesLoadError {
                 write!(f, "D189 sidecar {key:?} could not be read from store snapshot: {error} ({RULE})")
             }
             HeldBodiesLoadError::MissingHeldBodies(key) => {
-                write!(f, "D189 HeldBodiesRecord (BZHB v1) {key:?} is missing from store snapshot ({RULE})")
+                write!(f, "D189 HeldBodiesRecord (BZHB v2) {key:?} is missing from store snapshot ({RULE})")
             }
             HeldBodiesLoadError::MissingTreeRecord(key) => {
                 write!(f, "D189 TreeRecord (BZMT v5) {key:?} is missing from store snapshot ({RULE})")
             }
             HeldBodiesLoadError::InvalidHeldBodies(error) => {
-                write!(f, "D189 HeldBodiesRecord (BZHB v1) verification failed: {error:?} ({RULE})")
+                write!(f, "D189 HeldBodiesRecord (BZHB v2) verification failed: {error:?} ({RULE})")
             }
         }
     }
 }
 
-/// Verified zero-copy view of one crate's D189 `HeldBodiesRecord` (`BZHB` v1) and `TreeRecord`
+/// Verified zero-copy view of one crate's D189 `HeldBodiesRecord` (`BZHB` v2) and `TreeRecord`
 /// (`BZMT` v5) sidecar bytes, ready for O(log H) body-scope lookup and record-backed solving via
 /// [`blaze_scope::body_scope::body_scope_from_records`].
 #[derive(Clone, Copy)]
@@ -1468,7 +1468,7 @@ impl<'a> OpenedHeldBodies<'a> {
         Self { parts: self.parts, held_bodies: self.held_bodies, tree_bytes: self.tree_bytes }
     }
     /// Opens a verified [`OpenedHeldBodies`] directly from `parts` and `snapshot` in O(1)
-    /// (Rule 74: checks `BZHB` v1 header/alignment/bounds once without faulting row pages).
+    /// (Rule 74: checks `BZHB` v2 header/alignment/bounds once without faulting row pages).
     pub(crate) fn open_from_parts(
         parts: CrateD189Parts,
         snapshot: &'a crate::store::StoreSnapshot,
@@ -1498,7 +1498,7 @@ impl<'a> OpenedHeldBodies<'a> {
         Ok(OpenedHeldBodies { parts, held_bodies, tree_bytes: tree_aligned })
     }
 
-    /// Opens [`OpenedHeldBodies`] directly from pre-verified `BZHB` v1 + `BZMT` v5 byte slices.
+    /// Opens [`OpenedHeldBodies`] directly from pre-verified `BZHB` v2 + `BZMT` v5 byte slices.
     #[allow(dead_code, reason = "used by RecordBodyScopes and unit tests")]
     pub(crate) fn open_bytes(
         parts: CrateD189Parts,
@@ -1531,7 +1531,7 @@ impl<'a> OpenedHeldBodies<'a> {
         self.tree_bytes
     }
 
-    /// O(log H) lookup of a held body row in `BZHB` v1.
+    /// O(log H) lookup of a held body row in `BZHB` v2.
     pub(crate) fn held_body(&self, body: blaze_id::ItemKey) -> Option<blaze_scope::held_bodies_record::HeldBodyRow<'a>> {
         self.held_bodies.get(body)
     }
@@ -1545,7 +1545,7 @@ impl<'a> OpenedHeldBodies<'a> {
         host: &blaze_scope::resolve::RecordHost<'a>,
         body: blaze_id::ItemKey,
         deps: &blaze_scope::resolve::BodyDeps<'_, 'a>,
-        input: &blaze_scope::resolve::CrateInput<'a>,
+        input: blaze_scope::resolve::RecordBodyInput<'a>,
         source: usize,
         sources: &S,
         prepares: &'a blaze_scope::prepares::Prepares<'a>,
@@ -1737,7 +1737,7 @@ mod tests {
         let c = names.krate(0);
         assert!(!c.bodies.is_empty(), "outer() must be held under BlockScopes::Bodies");
 
-        let hb_bytes = write_held_bodies(c, alloc).expect("write BZHB v1");
+        let hb_bytes = write_held_bodies(c, alloc).expect("write BZHB v2");
         let hb_key = ContentId::of("d189-test-hb", &hb_bytes);
         let tree_key = ContentId::of("d189-test-tree", c.tree_record);
         let fx_key = ContentId::of("d189-test-fx", b"fx");
@@ -1779,24 +1779,22 @@ mod tests {
             },
         )
         .expect("open ItemsRecord");
-        let items_ref = bump.alloc_val(items_rec);
-        let exp_ref = bump.alloc_val(blaze_hash::HashMap::new_in(alloc));
         let files_slice = bump.alloc_slice_copy(c.files.as_slice());
-        let host = RecordHost::new(names_rec, items_ref, opened.tree_bytes(), exp_ref, files_slice, bump).expect("RecordHost::new");
+        let host = RecordHost::new(names_rec, items_rec, opened.tree_bytes(), c, files_slice, bump).expect("RecordHost::new");
         let deps = BodyDeps::of_names(&names, 0, alloc);
         let prepares = Prepares::new_in(bump);
 
         let held_key = c.bodies[0].src.key;
         assert!(opened.held_body(held_key).is_some());
         let solved = opened
-            .solve_body_scope(&host, held_key, &deps, &input, 0, &texts, prepares, &blaze_scope::task::Scratch::kept, bump)
+            .solve_body_scope(&host, held_key, &deps, input.into(), 0, &texts, prepares, &blaze_scope::task::Scratch::kept, bump)
             .expect("solve_body_scope")
             .expect("held body solved");
         assert!(!solved.blocks.is_empty(), "block scope must be solved from BZHB + BZMT records");
         let absent = blaze_id::ItemKey(ContentId([0xEE; 32]));
         assert!(
             opened
-                .solve_body_scope(&host, absent, &deps, &input, 0, &texts, prepares, &blaze_scope::task::Scratch::kept, bump)
+                .solve_body_scope(&host, absent, &deps, input.into(), 0, &texts, prepares, &blaze_scope::task::Scratch::kept, bump)
                 .expect("absent returns Ok(None)")
                 .is_none()
         );

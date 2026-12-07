@@ -2971,7 +2971,8 @@ impl<'a> ItemsRecord<'a> {
         Ok(Some(FileRow { path: row.path, shown: row.shown, id: file.view.file(), len: u32_of(file.text.len(), "a file's length")? }))
     }
 
-    fn current_file(&self, index: u32) -> Result<CurrentFile<'a>, ItemsRecordError> {
+    /// Returns the checked file snapshot without consulting the expansion memo.
+    pub fn current_file(&self, index: u32) -> Result<CurrentFile<'a>, ItemsRecordError> {
         if let Some(file) = self.current.borrow().get(&index) {
             return file.clone();
         }
@@ -3401,6 +3402,21 @@ impl<'a> ItemsRecord<'a> {
             MacroBodyAt::BuiltinDerive { helpers } => MacroBody::BuiltinDerive { helpers },
         };
         Ok(Some(MacroSrc { name: row.name, body, module: row.module, export: row.export, local_inner: row.local_inner, dollar_crate: row.dollar_crate }))
+    }
+
+    /// Whether a definition can shadow this builtin name, without opening any macro bodies.
+    pub(crate) fn has_shadowing_macro(&self, name: &str) -> Result<bool, ItemsRecordError> {
+        let b = self.bytes;
+        for i in 0..self.counts[T_MACROS] {
+            let r = self.row(T_MACROS, i);
+            if self.str_at("a macro's name", le32(b, r + 36), le32(b, r + 40))? == name
+                && (b[r + 64] != BODY_BUILTIN_FN
+                    || self.str_at("a builtin macro's name", le32(b, r + 56), le32(b, r + 60))? != name)
+            {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     /// How many module rows the record has (listed or not).

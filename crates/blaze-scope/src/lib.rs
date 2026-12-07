@@ -39,7 +39,7 @@ pub mod crate_scope;
 pub mod expansions;
 mod facts;
 pub mod failed_call;
-// D189 Step 1: held bodies record (`BZHB` v1) isolating function body scopes from CrateScope.
+// D189 Step 1: held bodies record (`BZHB` v2) isolating function body scopes from CrateScope.
 pub mod held_bodies_record;
 pub mod main_call;
 pub mod macro_effect;

@@ -51,6 +51,7 @@ pub(crate) struct RecordVersions {
     pub(crate) names_record: u32,
     pub(crate) scope_record: u32,
     pub(crate) body_scope: u32,
+    pub(crate) held_bodies: u32,
     pub(crate) head_record: u32,
     pub(crate) extended_head_record: u32,
     pub(crate) tables_head: u32,
@@ -63,6 +64,7 @@ impl RecordVersions {
         names_record: blaze_scope::names_record::VERSION,
         scope_record: blaze_scope::scope_record::VERSION,
         body_scope: blaze_scope::body_scope::BODY_SCOPE_VERSION,
+        held_bodies: blaze_scope::held_bodies_record::VERSION,
         head_record: blaze_ladder::front2::head_record::VERSION,
         extended_head_record: blaze_ladder::front2::head_record::EXTENDED_HEAD_VERSION,
         tables_head: blaze_ladder::front2::tables::head::VERSION,
@@ -79,7 +81,8 @@ impl RecordVersions {
                 h.update(&self.items_record.to_le_bytes())
                     .update(&self.names_record.to_le_bytes())
                     .update(&self.scope_record.to_le_bytes())
-                    .update(&self.body_scope.to_le_bytes());
+                    .update(&self.body_scope.to_le_bytes())
+                    .update(&self.held_bodies.to_le_bytes());
             }
             Kind::Signature | Kind::ImplBucket => {
                 h.update(&self.head_record.to_le_bytes())
@@ -92,7 +95,8 @@ impl RecordVersions {
                     .update(&self.extended_head_record.to_le_bytes())
                     .update(&self.tables_head.to_le_bytes())
                     .update(&self.items_record.to_le_bytes())
-                    .update(&self.body_scope.to_le_bytes());
+                    .update(&self.body_scope.to_le_bytes())
+                    .update(&self.held_bodies.to_le_bytes());
             }
             _ => return base,
         }
@@ -311,5 +315,14 @@ mod tests {
         );
         assert_ne!(base[Kind::CrateScope.index()], bumped_body_scope[Kind::CrateScope.index()]);
         assert_ne!(base[Kind::BodyCheck.index()], bumped_body_scope[Kind::BodyCheck.index()]);
+
+        let bumped_held_bodies = tools_with_versions(
+            &producers,
+            rules,
+            RecordVersions { held_bodies: RecordVersions::CURRENT.held_bodies + 1, ..RecordVersions::CURRENT },
+        );
+        for kind in [Kind::CrateScope, Kind::ModuleScope, Kind::Group, Kind::BodyCheck] {
+            assert_ne!(base[kind.index()], bumped_held_bodies[kind.index()]);
+        }
     }
 }
