@@ -1835,7 +1835,7 @@ fn a_previous_layout_is_refused_by_name() {
     };
     let old = refused(b"BLZHEAD\x03 a content-addressed store's head".to_vec());
     assert_eq!(old, StoreError::Head { what: format::HEAD_FOREIGN, at: format::SLOT_AT[0] });
-    for (format, at) in [(5u32, 0usize), (5, 1), (4, 0), (4, 1), (3, 0), (3, 1), (2, 0), (2, 1), (1, 0), (1, 1), (0, 0)] {
+    for (format, at) in [(6u32, 0usize), (6, 1), (5, 0), (5, 1), (4, 0), (4, 1), (3, 0), (3, 1), (2, 0), (2, 1), (1, 0), (1, 1), (0, 0)] {
         let slot = Slot { generation: 2 + at as u64, log: 7, manifest_at: 0, manifest_len: 64, manifest_crc: 0 }.encode_as(format);
         let mut head = vec![0u8; format::HEAD_LEN];
         let start = format::SLOT_AT[at] as usize;
@@ -1843,10 +1843,8 @@ fn a_previous_layout_is_refused_by_name() {
         assert_eq!(refused(head), StoreError::Format { what: format::HEAD_SLOT, found: format, wanted: FORMAT }, "slot {at} of format {format}");
     }
 
-    // Manifests of formats 2, 3, 4 and 5 (3: before the sealed flag; 4: before root expiry and
-    // leases; 5: before lease boot/pid fields): this format's bytes with only the format word
-    // changed.
-    for old in [2u32, 3, 4, 5] {
+    // Older format numbers on an otherwise valid empty manifest must be refused.
+    for old in [2u32, 3, 4, 5, 6] {
         let mut manifest = format::Manifest::default().encode(SEGMENT_MOST).expect("an empty manifest encodes");
         manifest[4..8].copy_from_slice(&old.to_le_bytes());
         assert_eq!(format::Manifest::decode(&manifest, SEGMENT_MOST), Err(StoreError::Format { what: "a plain store's manifest", found: old, wanted: FORMAT }));

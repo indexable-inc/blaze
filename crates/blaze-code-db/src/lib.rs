@@ -36,6 +36,7 @@
 
 pub mod datalog;
 pub mod format;
+pub mod fst;
 pub mod ingest;
 pub mod nbe;
 pub mod plant;

@@ -28,12 +28,9 @@
 //!   when another magic stands where a slot begins. A torn slot is reported, and what no whole
 //!   generation names is read from the segments' footers and reported.
 //! - `manifests-<id:016x>`: manifests appended at 16-byte-aligned offsets, a new log past
-//!   4 MiB (the old one retired). A manifest: 0..4 `BLPM`, 4..8 format, 8..16 generation,
-//!   16..20 segments `s`, 20..24 retired `r`, 24..28 roots `t`, 28..32 zero; `s` rows of 80
-//!   (32 digest, 8 file length, 8 index offset, 4 entries, 4 flags: bit 0 held here, bit 1
-//!   published, bit 2 sealed; 8 namespace, 8 generation added, 8 boot written or checked); `r` rows of 24
-//!   (8 id, 4 one for a log, 4 zero, 8 retired at, wall ns); `t` roots (32 key, 8 generation,
-//!   2 name length, name, zeros to 8). A segment's id is the first 8 bytes of its digest.
+//!   4 MiB (the old one retired). A manifest begins with `BLPM` for raw rows or `BLPC` for
+//!   rANS-coded rows, followed by its format and generation. See `format::Manifest::encode`
+//!   for the row layout. A segment's id is the first 8 bytes of its digest.
 //! - `seg-<id:016x>`, written once, never changed, and the wire format of the shared cache as
 //!   it lies (nothing of the machine in it): a 128-byte header (`BLPS`, format u32, namespace
 //!   u64, count u32, zero u32, index offset u64, lowest key, highest key, 32 zero); payloads

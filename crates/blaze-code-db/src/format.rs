@@ -35,6 +35,7 @@ use blaze_own::{Alloc, BrandedAlloc, DropWith, Erased, LinearGuard, UnmanagedVec
 use bstd::block::{BlockError, WalWatermark};
 use bstd::crypto::ed25519;
 
+use crate::fst::{FstBuilder, FstError, FstView};
 use crate::plant::CodeDbPlant;
 
 /// Magic header for `CodeDb` alternating superblock slots (`BZDB01`).
@@ -54,7 +55,7 @@ pub const MODULE_HEADER_SIZE: usize = 136;
 /// Magic header for immutable workspace snapshot records (`BZSN01`).
 pub const SNAPSHOT_MAGIC: [u8; 8] = *b"BZSN01\0\0";
 /// Format version of `BZSN01`.
-pub const SNAPSHOT_VERSION: u32 = 1;
+pub const SNAPSHOT_VERSION: u32 = 2;
 /// Fixed 8-byte-aligned header size of `BZSN01` (`192` bytes = `24 * 8`).
 pub const SNAPSHOT_HEADER_SIZE: usize = 192;
 
@@ -344,6 +345,8 @@ pub enum CodeDbError {
     MissingRef,
     /// Invalid branch, ref, or relative path (empty, leading `/`, or `..` traversal).
     InvalidName { what: &'static str },
+    /// Path or symbol transducer construction or verification failed.
+    Fst(FstError),
     /// Git PACK encode/decode failure.
     GitPack { what: &'static str },
     /// Refactoring input or codemod rewrite error.
@@ -358,6 +361,16 @@ pub enum CodeDbError {
     Sync { what: &'static str },
     /// Datalog query engine error (unstratifiable cycle or bounded budget exceeded).
     Datalog { what: &'static str },
+}
+
+impl From<FstError> for CodeDbError {
+    fn from(err: FstError) -> Self {
+        match err {
+            FstError::Allocation => Self::AllocFailure,
+            FstError::TooLarge => Self::LengthOverflow,
+            _ => Self::Fst(err),
+        }
+    }
 }
 
 impl From<BlockError> for CodeDbError {
@@ -432,6 +445,7 @@ impl fmt::Display for CodeDbError {
             }
             CodeDbError::Sync { what } => write!(f, "blaze-code-db sync error: {what}"),
             CodeDbError::Datalog { what } => write!(f, "blaze-code-db datalog error: {what}"),
+            CodeDbError::Fst(err) => write!(f, "blaze-code-db FST error: {err:?}"),
         }
     }
 }
@@ -1101,6 +1115,9 @@ pub fn encode_snapshot_record<'id, A: Allocator>(
         move |v: CompactVec<u8>| v.drop_with(alloc_cap),
     );
     with alloc = alloc_cap {
+        let mut module_paths = LinearGuard::new(FstBuilder::new()?, move |v: FstBuilder| v.drop_with(alloc_cap));
+        let mut asset_paths = LinearGuard::new(FstBuilder::new()?, move |v: FstBuilder| v.drop_with(alloc_cap));
+        let mut origin_paths = LinearGuard::new(FstBuilder::new()?, move |v: FstBuilder| v.drop_with(alloc_cap));
         for p in parents.as_slice() {
             push_cap_bytes(&mut body, p.as_bytes())?;
         }
@@ -1115,6 +1132,7 @@ pub fn encode_snapshot_record<'id, A: Allocator>(
         }
         for &idx in modules.as_slice() {
             let m = input.modules[idx];
+            module_paths.push(m.rel_path.as_bytes(), (SNAPSHOT_HEADER_SIZE + body.len()) as u64)?;
             let path_len = u32::try_from(m.rel_path.len()).map_err(|_| CodeDbError::LengthOverflow)?;
             push_cap_bytes(&mut body, &path_len.to_le_bytes())?;
             push_cap_bytes(&mut body, &0u32.to_le_bytes())?;
@@ -1124,6 +1142,7 @@ pub fn encode_snapshot_record<'id, A: Allocator>(
         }
         for &idx in assets.as_slice() {
             let a = input.assets[idx];
+            asset_paths.push(a.rel_path.as_bytes(), (SNAPSHOT_HEADER_SIZE + body.len()) as u64)?;
             let path_len = u32::try_from(a.rel_path.len()).map_err(|_| CodeDbError::LengthOverflow)?;
             push_cap_bytes(&mut body, &path_len.to_le_bytes())?;
             push_cap_bytes(&mut body, &0u32.to_le_bytes())?;
@@ -1133,12 +1152,16 @@ pub fn encode_snapshot_record<'id, A: Allocator>(
         }
         for &idx in origins.as_slice() {
             let o = input.origin_map[idx];
+            origin_paths.push(o.rel_path.as_bytes(), (SNAPSHOT_HEADER_SIZE + body.len()) as u64)?;
             let path_len = u32::try_from(o.rel_path.len()).map_err(|_| CodeDbError::LengthOverflow)?;
             push_cap_bytes(&mut body, &path_len.to_le_bytes())?;
             push_cap_bytes(&mut body, &0u32.to_le_bytes())?;
             push_cap_bytes(&mut body, &o.original_bytes_id.0)?;
             push_cap_padded_8(&mut body, o.rel_path.as_bytes())?;
         }
+        append_snapshot_index(&mut body, LinearGuard::dismiss(module_paths))?;
+        append_snapshot_index(&mut body, LinearGuard::dismiss(asset_paths))?;
+        append_snapshot_index(&mut body, LinearGuard::dismiss(origin_paths))?;
     }
 
     let parent_count = u32::try_from(parents.len()).map_err(|_| CodeDbError::LengthOverflow)?;
@@ -1199,6 +1222,60 @@ pub fn encode_snapshot_record<'id, A: Allocator>(
     Ok((snapshot_digest, LinearGuard::dismiss(out)))
 }
 
+fn append_snapshot_index(
+    body: &mut CompactVec<u8>,
+    builder: FstBuilder,
+) -> Result<(), CodeDbError> using alloc: Alloc<'_> {
+    let index = LinearGuard::new(builder.finish()?, move |v: CompactVec<u8>| v.drop_with(alloc));
+    let len = u32::try_from(index.len()).map_err(|_| CodeDbError::LengthOverflow)?;
+    push_cap_bytes(body, &len.to_le_bytes())?;
+    // Length and reserved word keep the FST payload and next section aligned.
+    push_cap_bytes(body, &0u32.to_le_bytes())?;
+    push_cap_padded_8(body, index.as_slice())
+}
+
+fn open_snapshot_index<'a>(
+    bytes: &'a [u8],
+    cur: &mut usize,
+    mut row: usize,
+    row_header: usize,
+    count: usize,
+) -> Result<FstView<'a>, CodeDbError> {
+    let len = read_u32_le(bytes, *cur)? as usize;
+    if read_u32_le(bytes, *cur + 4)? != 0 {
+        return Err(CodeDbError::NonZeroReserved);
+    }
+    let start = cur.checked_add(8).ok_or(CodeDbError::LengthOverflow)?;
+    let end = start.checked_add(len).ok_or(CodeDbError::LengthOverflow)?;
+    let padded_end = align_up_8(end)?;
+    let view = FstView::from_bytes(bytes.get(start..end).ok_or(CodeDbError::Truncated)?)?;
+    check_zero_bytes(
+        bytes.get(end..padded_end).ok_or(CodeDbError::Truncated)?,
+        CodeDbError::NonZeroPadding,
+    )?;
+    if view.len() != count {
+        return Err(FstError::Malformed.into());
+    }
+    // Cross-check every index key and offset against the verified table. This also
+    // rules out a valid transducer pointing into a different section or row.
+    let mut entries = view.prefix_iter(b"");
+    for _ in 0..count {
+        let len = read_u32_le(bytes, row)? as usize;
+        let path_start = row + row_header;
+        let path_end = path_start + len;
+        let path = bytes.get(path_start..path_end).ok_or(CodeDbError::Truncated)?;
+        if entries.next() != Some((path, row as u64)) {
+            return Err(FstError::Malformed.into());
+        }
+        row = align_up_8(path_end)?;
+    }
+    if entries.next().is_some() {
+        return Err(FstError::Malformed.into());
+    }
+    *cur = padded_end;
+    Ok(view)
+}
+
 /// Proof-carrying zero-copy view over a verified `BZSN01` workspace snapshot record (Rule 74).
 #[derive(Clone, Copy, Debug)]
 pub struct VerifiedSnapshot<'b> {
@@ -1216,6 +1293,9 @@ pub struct VerifiedSnapshot<'b> {
     modules_offset: usize,
     assets_offset: usize,
     origins_offset: usize,
+    module_paths: FstView<'b>,
+    asset_paths: FstView<'b>,
+    origin_paths: FstView<'b>,
 }
 
 impl<'b> VerifiedSnapshot<'b> {
@@ -1402,6 +1482,9 @@ impl<'b> VerifiedSnapshot<'b> {
             cur = padded_end;
         }
 
+        let module_paths = open_snapshot_index(bytes, &mut cur, modules_offset, 72, module_count)?;
+        let asset_paths = open_snapshot_index(bytes, &mut cur, assets_offset, 48, asset_count)?;
+        let origin_paths = open_snapshot_index(bytes, &mut cur, origins_offset, 40, origin_count)?;
         if cur != bytes.len() {
             return Err(CodeDbError::LengthMismatch { declared: cur as u64, actual: bytes.len() });
         }
@@ -1439,6 +1522,9 @@ impl<'b> VerifiedSnapshot<'b> {
             modules_offset,
             assets_offset,
             origins_offset,
+            module_paths,
+            asset_paths,
+            origin_paths,
         })
     }
 
@@ -1531,6 +1617,35 @@ impl<'b> VerifiedSnapshot<'b> {
             cursor: self.origins_offset,
             remaining: self.origin_count,
         }
+    }
+
+    /// Finds a Rust module by its normalized relative path.
+    pub fn module_at_path(&self, path: &str) -> Option<SnapshotModuleRow<'b>> {
+        let cursor = usize::try_from(self.module_paths.get(path.as_bytes())?).ok()?;
+        SnapshotModulesIter { bytes: self.bytes, cursor, remaining: 1 }.next()
+    }
+
+    /// Finds an asset by its normalized relative path.
+    pub fn asset_at_path(&self, path: &str) -> Option<SnapshotAssetRow<'b>> {
+        let cursor = usize::try_from(self.asset_paths.get(path.as_bytes())?).ok()?;
+        SnapshotAssetsIter { bytes: self.bytes, cursor, remaining: 1 }.next()
+    }
+
+    /// Finds an origin blob by its normalized relative path.
+    pub fn origin_at_path(&self, path: &str) -> Option<SnapshotOriginRow<'b>> {
+        let cursor = usize::try_from(self.origin_paths.get(path.as_bytes())?).ok()?;
+        SnapshotOriginsIter { bytes: self.bytes, cursor, remaining: 1 }.next()
+    }
+
+    /// Iterates over modules whose relative paths begin with `prefix`.
+    pub fn modules_with_prefix(&self, prefix: &str) -> impl Iterator<Item = SnapshotModuleRow<'b>> + use<'b> {
+        let bytes = self.bytes;
+        let mut paths = self.module_paths.prefix_iter(prefix.as_bytes());
+        core::iter::from_fn(move || {
+            let (_, offset) = paths.next()?;
+            let cursor = usize::try_from(offset).ok()?;
+            SnapshotModulesIter { bytes, cursor, remaining: 1 }.next()
+        })
     }
 
     #[inline]

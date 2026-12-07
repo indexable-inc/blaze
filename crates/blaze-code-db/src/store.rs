@@ -824,7 +824,7 @@ impl<'id, B: BlockIoExt, P: Planted<CodeDbPlant>> CodeDb<'id, B, P> {
                 StagedItemOp::Put { module_path, .. }
                 | StagedItemOp::Remove { module_path, .. } => module_path.as_str() == rel_path,
             });
-            let base_mod_row = base_view.and_then(|bv| bv.modules().find(|m| m.rel_path == rel_path));
+            let base_mod_row = base_view.and_then(|bv| bv.module_at_path(rel_path));
 
             if !touched {
                 if let Some(bm) = base_mod_row {

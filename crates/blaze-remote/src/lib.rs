@@ -141,6 +141,7 @@ pub mod pull;
 #[cfg(feature = "sign")]
 pub mod push;
 pub mod read;
+pub mod rlnc;
 #[cfg(feature = "sign")]
 pub mod s3;
 pub mod segment;

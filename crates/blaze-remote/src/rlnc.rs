@@ -1,0 +1,645 @@
+//! Systematic random linear network coding over GF(2^8).
+//!
+//! A generation's exact shape and identity are supplied by the enclosing protocol. Peers
+//! must use the same ordered sources for a generation. Coding provides erasure recovery.
+//! The enclosing protocol authenticates the recovered bytes.
+
+#![blaze::sans_io]
+#![deny(blaze::sans_io_core)]
+
+use core::fmt;
+
+use blaze_ids::b3;
+use blaze_own::{Alloc, Vec};
+
+const SYSTEMATIC_HEADER: usize = 3;
+const SEEDED_HEADER: usize = 17;
+
+/// Multiply modulo x^8 + x^4 + x^3 + x^2 + 1.
+#[inline]
+pub fn multiply(left: u8, right: u8) -> u8 {
+    let mut product = 0u8;
+    for bit in (0..8).rev() {
+        product = (product << 1) ^ (0x1d & 0u8.wrapping_sub(product >> 7));
+        product ^= left & 0u8.wrapping_sub((right >> bit) & 1);
+    }
+    product
+}
+
+pub fn inverse(value: u8) -> Option<u8> {
+    if value == 0 {
+        return None;
+    }
+    let mut square = value;
+    let mut power = 1;
+    // a^254 = a^(2+4+8+16+32+64+128).
+    for _ in 0..7 {
+        square = multiply(square, square);
+        power = multiply(power, square);
+    }
+    Some(power)
+}
+
+fn multiply_add(dst: &mut [u8], src: &[u8], factor: u8) {
+    match factor {
+        0 => {}
+        1 => dst.iter_mut().zip(src).for_each(|(dst, &src)| *dst ^= src),
+        _ => dst.iter_mut().zip(src).for_each(|(dst, &src)| *dst ^= multiply(src, factor)),
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Error {
+    Shape,
+    Wire,
+    Capacity,
+    Inconsistent,
+}
+
+impl fmt::Display for Error {
+    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
+        out.write_str(match self {
+            Self::Shape => "RLNC generation shape mismatch",
+            Self::Wire => "invalid RLNC packet",
+            Self::Capacity => "RLNC allocation capacity exceeded",
+            Self::Inconsistent => "inconsistent RLNC equations",
+        })
+    }
+}
+
+impl core::error::Error for Error {}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Shape {
+    sources: usize,
+    width: usize,
+}
+
+impl Shape {
+    pub fn new(sources: u16, width: u16) -> Result<Self, Error> {
+        if sources == 0 || width == 0 {
+            return Err(Error::Shape);
+        }
+        Ok(Self { sources: usize::from(sources), width: usize::from(width) })
+    }
+
+    pub(crate) fn systematic_wire_len(self) -> usize {
+        SYSTEMATIC_HEADER + self.width
+    }
+
+    pub(crate) fn recoded_wire_len(self) -> usize {
+        1 + self.sources + self.width
+    }
+}
+
+/// Use different seeds across peers. IDs 0 through K-1 name the systematic prefix.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Sequence {
+    pub seed: u64,
+    pub packet_id: u64,
+}
+
+impl Sequence {
+    fn expand(self, out: &mut [u8]) {
+        let mut hash = b3::Hasher::new_derive_key("blaze remote RLNC coefficients 1");
+        hash.update(&self.seed.to_le_bytes());
+        hash.update(&self.packet_id.to_le_bytes());
+        hash.finalize_xof().fill(out);
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Coefficients<'a> {
+    Systematic(u16),
+    Seeded(Sequence),
+    Dense(&'a [u8]),
+}
+
+impl Coefficients<'_> {
+    fn expand(self, out: &mut [u8]) {
+        match self {
+            Self::Systematic(index) => {
+                out.fill(0);
+                out[usize::from(index)] = 1;
+            }
+            Self::Seeded(sequence) => sequence.expand(out),
+            Self::Dense(row) => out.copy_from_slice(row),
+        }
+    }
+
+    fn wire_len(self) -> usize {
+        match self {
+            Self::Systematic(_) => SYSTEMATIC_HEADER,
+            Self::Seeded(_) => SEEDED_HEADER,
+            Self::Dense(row) => 1 + row.len(),
+        }
+    }
+}
+
+/// One equation and its coded payload. The wire carries a tag, the coefficient descriptor,
+/// then the fixed-width payload. Systematic and seeded descriptors omit the expanded row.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Packet<'a> {
+    shape: Shape,
+    coefficients: Coefficients<'a>,
+    payload: &'a [u8],
+}
+
+impl<'a> Packet<'a> {
+    pub fn wire_len(self) -> usize {
+        self.coefficients.wire_len() + self.shape.width
+    }
+
+    pub fn encode(self, out: &mut [u8]) -> Result<(), Error> {
+        if out.len() != self.wire_len() {
+            return Err(Error::Wire);
+        }
+        let (header, payload) = out.split_at_mut(self.coefficients.wire_len());
+        match self.coefficients {
+            Coefficients::Systematic(index) => {
+                header[0] = 0;
+                header[1..].copy_from_slice(&index.to_le_bytes());
+            }
+            Coefficients::Seeded(sequence) => {
+                header[0] = 1;
+                header[1..9].copy_from_slice(&sequence.seed.to_le_bytes());
+                header[9..].copy_from_slice(&sequence.packet_id.to_le_bytes());
+            }
+            Coefficients::Dense(row) => {
+                header[0] = 2;
+                header[1..].copy_from_slice(row);
+            }
+        }
+        payload.copy_from_slice(self.payload);
+        Ok(())
+    }
+
+    pub fn decode(shape: Shape, bytes: &'a [u8]) -> Result<Self, Error> {
+        let header_len = bytes.len().checked_sub(shape.width).ok_or(Error::Wire)?;
+        let (header, payload) = bytes.split_at(header_len);
+        let coefficients = match header {
+            [0, lo, hi] => {
+                let index = u16::from_le_bytes([*lo, *hi]);
+                if usize::from(index) >= shape.sources {
+                    return Err(Error::Wire);
+                }
+                Coefficients::Systematic(index)
+            }
+            [1, seed @ ..] if seed.len() == SEEDED_HEADER - 1 => {
+                let (seed, packet_id) = seed.split_at(8);
+                let sequence = Sequence {
+                    seed: u64::from_le_bytes(seed.try_into().map_err(|_| Error::Wire)?),
+                    packet_id: u64::from_le_bytes(packet_id.try_into().map_err(|_| Error::Wire)?),
+                };
+                if sequence.packet_id < shape.sources as u64 {
+                    return Err(Error::Wire);
+                }
+                Coefficients::Seeded(sequence)
+            }
+            [2, row @ ..] if row.len() == shape.sources => Coefficients::Dense(row),
+            _ => return Err(Error::Wire),
+        };
+        Ok(Self { shape, coefficients, payload })
+    }
+}
+
+pub struct Encoder<'a> {
+    shape: Shape,
+    sources: &'a [u8],
+}
+
+impl<'a> Encoder<'a> {
+    /// Sources are concatenated in generation order, each exactly one packet wide.
+    pub fn new(shape: Shape, sources: &'a [u8]) -> Result<Self, Error> {
+        if shape.sources.checked_mul(shape.width) != Some(sources.len()) {
+            return Err(Error::Shape);
+        }
+        Ok(Self { shape, sources })
+    }
+
+    pub fn systematic(&self, index: u16) -> Result<Packet<'a>, Error> {
+        let offset = usize::from(index) * self.shape.width;
+        if usize::from(index) >= self.shape.sources {
+            return Err(Error::Shape);
+        }
+        Ok(Packet {
+            shape: self.shape,
+            coefficients: Coefficients::Systematic(index),
+            payload: &self.sources[offset..offset + self.shape.width],
+        })
+    }
+
+    /// Scratch is needed only for repairs. The first K IDs borrow the original bytes.
+    pub fn packet<'b>(&'b self, sequence: Sequence, scratch: PacketBuffer<'b>) -> Result<Packet<'b>, Error> {
+        if sequence.packet_id < self.shape.sources as u64 {
+            return self.systematic(sequence.packet_id as u16);
+        }
+        let PacketBuffer { row, payload } = scratch;
+        if row.len() != self.shape.sources || payload.len() != self.shape.width {
+            return Err(Error::Shape);
+        }
+        sequence.expand(row);
+        payload.fill(0);
+        for (&weight, source) in row.iter().zip(self.sources.chunks_exact(self.shape.width)) {
+            multiply_add(payload, source, weight);
+        }
+        Ok(Packet { shape: self.shape, coefficients: Coefficients::Seeded(sequence), payload })
+    }
+}
+
+pub struct PacketBuffer<'a> {
+    pub row: &'a mut [u8],
+    pub payload: &'a mut [u8],
+}
+
+/// Form a weighted equation from packets already available, without recovering their sources.
+pub fn recode<'a, 'p>(
+    shape: Shape,
+    packets: impl IntoIterator<Item = (u8, Packet<'p>)>,
+    mix: RecodeBuffer<'a, '_>,
+) -> Result<Packet<'a>, Error> {
+    let RecodeBuffer { output: PacketBuffer { row, payload }, expanded } = mix;
+    if row.len() != shape.sources || payload.len() != shape.width || expanded.len() != shape.sources {
+        return Err(Error::Shape);
+    }
+    row.fill(0);
+    payload.fill(0);
+    for (weight, packet) in packets {
+        if packet.shape != shape {
+            return Err(Error::Shape);
+        }
+        match packet.coefficients {
+            Coefficients::Systematic(index) => row[usize::from(index)] ^= weight,
+            Coefficients::Dense(source) => multiply_add(row, source, weight),
+            Coefficients::Seeded(sequence) => {
+                sequence.expand(expanded);
+                multiply_add(row, expanded, weight);
+            }
+        }
+        multiply_add(payload, packet.payload, weight);
+    }
+    Ok(Packet { shape, coefficients: Coefficients::Dense(row), payload })
+}
+
+pub struct RecodeBuffer<'a, 's> {
+    pub output: PacketBuffer<'a>,
+    pub expanded: &'s mut [u8],
+}
+
+#[must_use]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Progress {
+    Independent,
+    Dependent,
+    Complete,
+}
+
+pub struct Decoder<'a> {
+    shape: Shape,
+    rank: usize,
+    mixed: bool,
+    rows: Vec<u8, Alloc<'a>>,
+    data: Vec<u8, Alloc<'a>>,
+    scratch: Vec<u8, Alloc<'a>>,
+}
+
+fn zeroed(len: usize, alloc: Alloc<'_>) -> Result<Vec<u8, Alloc<'_>>, Error> {
+    let mut out = Vec::try_with_capacity_in(len, alloc).map_err(|_| Error::Capacity)?;
+    out.resize(len, 0);
+    Ok(out)
+}
+
+impl<'a> Decoder<'a> {
+    pub fn new(shape: Shape, alloc: Alloc<'a>) -> Result<Self, Error> {
+        let rows = shape.sources.checked_mul(shape.sources).ok_or(Error::Capacity)?;
+        let data = shape.sources.checked_mul(shape.width).ok_or(Error::Capacity)?;
+        Ok(Self {
+            shape,
+            rank: 0,
+            mixed: false,
+            rows: zeroed(rows, alloc)?,
+            data: zeroed(data, alloc)?,
+            scratch: zeroed(shape.sources + shape.width, alloc)?,
+        })
+    }
+
+    pub fn rank(&self) -> usize {
+        self.rank
+    }
+
+    pub fn recovered(&self) -> Option<&[u8]> {
+        (self.rank == self.shape.sources).then_some(self.data.as_slice())
+    }
+
+    pub fn push(&mut self, packet: Packet<'_>) -> Result<Progress, Error> {
+        if packet.shape != self.shape {
+            return Err(Error::Shape);
+        }
+        let Shape { sources, width } = self.shape;
+        if !self.mixed && let Coefficients::Systematic(index) = packet.coefficients {
+            let pivot = usize::from(index);
+            let diagonal = pivot * sources + pivot;
+            let data = &mut self.data[pivot * width..][..width];
+            if self.rows[diagonal] != 0 {
+                return if data == packet.payload { Ok(Progress::Dependent) } else { Err(Error::Inconsistent) };
+            }
+            self.rows[diagonal] = 1;
+            data.copy_from_slice(packet.payload);
+            return Ok(self.advance());
+        }
+
+        let (row, payload) = self.scratch.split_at_mut(sources);
+        packet.coefficients.expand(row);
+        payload.copy_from_slice(packet.payload);
+        for (pivot, (stored, data)) in self.rows.chunks_exact_mut(sources).zip(self.data.chunks_exact_mut(width)).enumerate() {
+            let factor = row[pivot];
+            if factor == 0 {
+                continue;
+            }
+            if stored[pivot] != 0 {
+                multiply_add(&mut row[pivot..], &stored[pivot..], factor);
+                multiply_add(payload, data, factor);
+                continue;
+            }
+            let reciprocal = inverse(factor).expect("nonzero pivot");
+            multiply_add(&mut stored[pivot..], &row[pivot..], reciprocal);
+            multiply_add(data, payload, reciprocal);
+            self.mixed = true;
+            return Ok(self.advance());
+        }
+        if payload.iter().any(|&byte| byte != 0) {
+            return Err(Error::Inconsistent);
+        }
+        Ok(Progress::Dependent)
+    }
+
+    fn advance(&mut self) -> Progress {
+        self.rank += 1;
+        let Shape { sources, width } = self.shape;
+        if self.rank < sources {
+            return Progress::Independent;
+        }
+        if self.mixed {
+            for pivot in (0..sources).rev() {
+                let (_, tail) = self.rows.split_at_mut(pivot * sources);
+                let row = &mut tail[..sources];
+                let (_, tail_data) = self.data.split_at_mut(pivot * width);
+                let (data, later) = tail_data.split_at_mut(width);
+                for (factor, source) in row[pivot + 1..].iter_mut().zip(later.chunks_exact(width)) {
+                    multiply_add(data, source, *factor);
+                    *factor = 0;
+                }
+            }
+        }
+        Progress::Complete
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Coefficients, Decoder, Encoder, Error, Packet, PacketBuffer, Progress, RecodeBuffer, Sequence, Shape, inverse, multiply, recode};
+    use blaze_ids::b3;
+    use blaze_own::Alloc;
+
+    fn alloc() -> Alloc<'static> {
+        blaze_own::testing::heap().alloc()
+    }
+
+    fn source_bytes(out: &mut [u8], seed: u64) {
+        let mut hash = b3::Hasher::new_derive_key("blaze remote RLNC test data");
+        hash.update(&seed.to_le_bytes());
+        hash.finalize_xof().fill(out);
+    }
+
+    fn polynomial_product(left: u8, right: u8) -> u8 {
+        let mut product = 0u16;
+        for bit in 0..8 {
+            if right & (1 << bit) != 0 {
+                product ^= u16::from(left) << bit;
+            }
+        }
+        for bit in (8..15).rev() {
+            if product & (1 << bit) != 0 {
+                product ^= 0x11d << (bit - 8);
+            }
+        }
+        product as u8
+    }
+
+    #[test]
+    fn rlnc_gf256_laws_and_every_inverse() {
+        assert_eq!(inverse(0), None);
+        for a in 0u8..=255 {
+            assert_eq!(multiply(a, 0), 0);
+            assert_eq!(multiply(a, 1), a);
+            if let Some(reciprocal) = inverse(a) {
+                assert_ne!(a, 0);
+                assert_eq!(multiply(a, reciprocal), 1);
+            } else {
+                assert_eq!(a, 0);
+            }
+            for b in 0u8..=255 {
+                let c = a.rotate_left(3) ^ b.wrapping_mul(123);
+                let ab = multiply(a, b);
+                assert_eq!(ab, polynomial_product(a, b));
+                assert_eq!(ab, multiply(b, a));
+                assert_eq!(multiply(ab, c), multiply(a, multiply(b, c)));
+                assert_eq!(multiply(a, b ^ c), ab ^ multiply(a, c));
+            }
+        }
+    }
+
+    #[test]
+    fn rlnc_systematic_path_needs_no_repair_or_encoder_scratch() {
+        let shape = Shape::new(4, 17).unwrap();
+        let mut original = [0; 68];
+        source_bytes(&mut original, 42);
+        let encoder = Encoder::new(shape, &original).unwrap();
+        let mut decoder = Decoder::new(shape, alloc()).unwrap();
+
+        for (arrived, index) in [3, 0, 2, 1].into_iter().enumerate() {
+            let packet = encoder.packet(Sequence { seed: 42, packet_id: index }, PacketBuffer {
+                row: &mut [], payload: &mut [],
+            }).unwrap();
+            let offset = index as usize * shape.width;
+            assert_eq!(packet.payload.as_ptr(), original[offset..].as_ptr());
+            assert_eq!(packet.coefficients, Coefficients::Systematic(index as u16));
+            assert_eq!(decoder.push(packet).unwrap(), if arrived == 3 { Progress::Complete } else { Progress::Independent });
+            assert_eq!(decoder.rank(), arrived + 1);
+            assert_eq!(decoder.push(packet).unwrap(), Progress::Dependent);
+            assert_eq!(decoder.rank(), arrived + 1);
+        }
+        assert!(!decoder.mixed);
+        assert_eq!(decoder.recovered(), Some(original.as_slice()));
+    }
+
+    #[test]
+    fn rlnc_recovers_every_byte_under_thirty_percent_loss() {
+        const WIDTH: usize = 71;
+        for k in [1, 2, 4, 9, 16, 33, 64] {
+            let shape = Shape::new(k, WIDTH as u16).unwrap();
+            for seed in 0..24 {
+                let mut original = [0; 64 * WIDTH];
+                let original = &mut original[..usize::from(k) * WIDTH];
+                source_bytes(original, seed);
+                let encoder = Encoder::new(shape, original).unwrap();
+                let mut decoder = Decoder::new(shape, alloc()).unwrap();
+                let mut row = [0; 64];
+                let mut payload = [0; WIDTH];
+
+                // Every ten sends lose exactly three, with the positions varying by trial
+                // and window. Keep a fixed surplus so the trial also detects stalled rank.
+                let budget = (u64::from(k) + 8).div_ceil(7) * 10;
+                let mut received = 0;
+                let mut complete = false;
+                for id in 0..budget {
+                    if (7 * id + seed + id / 10) % 10 < 3 {
+                        continue;
+                    }
+                    received += 1;
+                    if complete {
+                        continue;
+                    }
+                    let packet = encoder.packet(Sequence { seed, packet_id: id }, PacketBuffer {
+                        row: &mut row[..usize::from(k)], payload: &mut payload,
+                    }).unwrap();
+                    complete = decoder.push(packet).unwrap() == Progress::Complete;
+                }
+                assert_eq!(received, budget * 7 / 10);
+                assert!(complete, "k={k}, seed={seed}");
+                assert_eq!(decoder.rank(), usize::from(k), "k={k}, seed={seed}");
+                assert_eq!(decoder.recovered(), Some(&*original), "k={k}, seed={seed}");
+            }
+        }
+    }
+
+    #[test]
+    fn rlnc_uncoordinated_peers_and_recoding_track_innovative_rank() {
+        let shape = Shape::new(6, 19).unwrap();
+        let mut original = [0; 114];
+        source_bytes(&mut original, 2026);
+        let peers = [Encoder::new(shape, &original).unwrap(), Encoder::new(shape, &original).unwrap()];
+        let mut decoder = Decoder::new(shape, alloc()).unwrap();
+        assert_eq!(decoder.push(peers[0].systematic(3).unwrap()).unwrap(), Progress::Independent);
+        assert_eq!(decoder.push(peers[1].systematic(3).unwrap()).unwrap(), Progress::Dependent);
+        assert_eq!(decoder.rank(), 1);
+
+        let mut rows = [[0; 6]; 2];
+        let mut payloads = [[0; 19]; 2];
+        let mut mix_row = [0; 6];
+        let mut mix_payload = [0; 19];
+        let mut expanded = [0; 6];
+        for (peer, (encoder, (row, payload))) in peers.iter().zip(rows.iter_mut().zip(&mut payloads)).enumerate() {
+            let rank = decoder.rank();
+            for id in 6..22 {
+                let repair = encoder.packet(Sequence { seed: 13 + peer as u64, packet_id: id }, PacketBuffer {
+                    row, payload,
+                }).unwrap();
+                let systematic = encoder.systematic(3).unwrap();
+                let mixed = recode(shape, [(7, repair), (9, systematic)], RecodeBuffer {
+                    output: PacketBuffer { row: &mut mix_row, payload: &mut mix_payload },
+                    expanded: &mut expanded,
+                }).unwrap();
+                if decoder.push(repair).unwrap() == Progress::Independent {
+                    assert_eq!(decoder.push(mixed).unwrap(), Progress::Dependent);
+                    break;
+                }
+            }
+            assert_eq!(decoder.rank(), rank + 1);
+        }
+        assert!(decoder.recovered().is_none());
+        for index in [5, 0, 4, 1, 2] {
+            let mixed = recode(
+                shape,
+                [(17, peers[0].systematic(3).unwrap()), (31, peers[1].systematic(index).unwrap())],
+                RecodeBuffer {
+                    output: PacketBuffer { row: &mut mix_row, payload: &mut mix_payload },
+                    expanded: &mut expanded,
+                },
+            ).unwrap();
+            if decoder.push(mixed).unwrap() == Progress::Independent {
+                assert_eq!(decoder.push(peers[1].systematic(index).unwrap()).unwrap(), Progress::Dependent);
+                break;
+            }
+        }
+        assert_eq!(decoder.rank(), 4);
+        for index in [5, 0, 4, 1, 2] {
+            if decoder.push(peers[1].systematic(index).unwrap()).unwrap() == Progress::Complete {
+                break;
+            }
+        }
+        assert_eq!(decoder.rank(), 6);
+        assert_eq!(decoder.recovered(), Some(original.as_slice()));
+    }
+
+    #[test]
+    fn rlnc_wire_round_trips_and_rejects_malformed_input() {
+        let shape = Shape::new(3, 5).unwrap();
+        let original = [4; 15];
+        let encoder = Encoder::new(shape, &original).unwrap();
+        let systematic = encoder.systematic(2).unwrap();
+        let mut row = [0; 3];
+        let mut payload = [0; 5];
+        let repair = encoder.packet(Sequence { seed: 9, packet_id: 3 }, PacketBuffer {
+            row: &mut row, payload: &mut payload,
+        }).unwrap();
+        let mut mix_row = [0; 3];
+        let mut mix_payload = [0; 5];
+        let recoded = recode(shape, [(17, systematic), (31, repair)], RecodeBuffer {
+            output: PacketBuffer { row: &mut mix_row, payload: &mut mix_payload },
+            expanded: &mut [0; 3],
+        }).unwrap();
+        for packet in [systematic, repair, recoded] {
+            let mut wire = [0; 32];
+            let len = packet.wire_len();
+            assert_eq!(packet.encode(&mut wire), Err(Error::Wire));
+            packet.encode(&mut wire[..len]).unwrap();
+            assert_eq!(Packet::decode(shape, &wire[..len]), Ok(packet));
+            assert_eq!(Packet::decode(shape, &wire[..len - 1]), Err(Error::Wire));
+            assert_eq!(Packet::decode(shape, &wire[..len + 1]), Err(Error::Wire));
+            wire[0] = 255;
+            assert_eq!(Packet::decode(shape, &wire[..len]), Err(Error::Wire));
+        }
+        assert_eq!(Packet::decode(shape, &[0, 3, 0, 0, 0, 0, 0, 0]), Err(Error::Wire));
+        let mut bad_seed = [0; 22];
+        bad_seed[0] = 1;
+        assert_eq!(Packet::decode(shape, &bad_seed), Err(Error::Wire));
+        let mut decoder = Decoder::new(shape, alloc()).unwrap();
+        assert_eq!(decoder.push(systematic).unwrap(), Progress::Independent);
+        let conflicting = Packet::decode(shape, &[0, 2, 0, 0, 0, 0, 0, 0]).unwrap();
+        assert_eq!(decoder.push(conflicting), Err(Error::Inconsistent));
+        assert_eq!(decoder.rank(), 1);
+        assert_eq!(Shape::new(0, 5), Err(Error::Shape));
+        assert_eq!(Shape::new(3, 0), Err(Error::Shape));
+    }
+
+    #[cfg(feature = "sign")]
+    #[test]
+    fn rlnc_bundle_frame_repairs_a_middle_packet_and_checks_the_tail() {
+        use blaze_cas::iblt::{Batch, Encoder as IbltEncoder, batch_len, encode_batch};
+        use blaze_own::Vec;
+
+        use crate::bundle_sketch::{decode_frame, encode_frame, frame_len};
+
+        let alloc = alloc();
+        let mut iblt = IbltEncoder::new(&[[42; 32]], alloc).unwrap();
+        let symbols = 256;
+        let mut source = Vec::new_in(alloc);
+        for _ in 0..symbols {
+            source.push(iblt.next_symbol().unwrap());
+        }
+        let mut batch = Vec::new_in(alloc);
+        encode_batch(&source, &mut batch).unwrap();
+        assert_eq!(batch.len(), batch_len(symbols).unwrap());
+        let mut encoded = Vec::new_in(alloc);
+        encode_frame(&batch, &mut encoded).unwrap();
+        assert_eq!(encoded.len(), frame_len(symbols).unwrap());
+        // This frame spans multiple generations. Damage an interior packet of the first.
+        let damaged = encoded.len() / 4;
+        encoded[damaged] ^= 1;
+        let repaired = decode_frame(&encoded, symbols, alloc).unwrap();
+        assert_eq!(repaired, batch);
+        assert!(Batch::decode(&repaired, symbols).unwrap().symbols().eq(source.iter().copied()));
+        assert!(decode_frame(&encoded[..encoded.len() - 1], symbols, alloc).is_err());
+    }
+}
