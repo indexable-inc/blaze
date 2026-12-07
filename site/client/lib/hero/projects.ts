@@ -18,13 +18,14 @@
  */
 import { Math } from './dmath';
 import type { Robot, Sim } from './behave';
-import { toLocal } from './body';
+import { bodySolids, toLocal } from './body';
 import { type M4, type V3, clamp, cross, dot, lerp3, mulS, norm, rotX, rotY, rotZ, scale, smooth, sub, translate, xform, chain } from './math';
 import { headingOf, pathLength, turnTo } from './nav';
+import { ARM_REACH, type Stand, TOES, TURNED, ahead, assertTurned, deriveLaySlots, deriveStand, turned } from './place';
 import { isSqAsk } from './squirrel';
 import { POLE, type Reach, type RobotPose, elbowAt, robotBody, robotBones } from './rig';
 import { type VisitNo, birdAbout, robotVisitFlight } from './birds';
-import { BONE, FLOOR, WORKS, drawnGroundAt, heapDepth, heightAt } from './world';
+import { BONE, FLOOR, SOLIDS, WORKS, WORKS_ROOF_SOLID, drawnGroundAt, heapDepth, heightAt } from './world';
 
 type Run<T = void> = Generator<void, T, void>;
 const F = WORKS.feeder;
@@ -39,6 +40,9 @@ const B = WORKS.baffle;
 /** The squirrel baffle's crown and bottom rim height on the feeder post (above the ground). */
 const BAFFLE_Y = FLOOR + B.y;
 const BAFFLE_RIM = BAFFLE_Y - B.h;
+const RF = WORKS.roof;
+/** The nest roof's post top: where its cantilever bracket and awning sit. */
+const RF_TOP = FLOOR + RF.len;
 
 /**
  * The bird feeder as it stands when built, for whoever comes to it (the squirrel's raid, the birds): the post's
@@ -57,47 +61,46 @@ export const FEEDER = {
 	baffleR: B.r,
 } as const;
 
-/** Where a walker stands for something: (x, z), facing `face`. */
-export type Stand = { x: number; z: number; face: number };
-/** The stand from which a thing at (x, z) is `fwd` ahead and `right` to the right, facing `h`. */
-const standFor = (x: number, z: number, h: number, fwd: number, right: number): Stand => ({ x: x - fwd * Math.cos(h) - right * Math.sin(h), z: z + fwd * Math.sin(h) - right * Math.cos(h), face: h });
-/** Turned `deg` degrees to its left from facing the eye: the facing (behave.ts `Mover.h`). */
-const turned = (deg: number): number => -Math.PI / 4 + (deg * Math.PI) / 180;
+export type { Stand };
+const PLACE_SOLIDS = [...bodySolids(SOLIDS), WORKS_ROOF_SOLID];
 /**
- * Where the robot stands at the works: at each, turned toward the eye (`TURNED`), so that both its hands show as they
- * work (scripts/hero-nav-check.ts); out of the fire's image in the pool (`hidesFire`), clear of the post by the
- * walkers' room, and left of the terminal from the eye, which would hide it. `build`: on the open stone before the
- * cabinets, the post ahead and to its right, where its right hand works (`worksArms` keeps each hand on its own
- * side); `lay`: the same place turned to its left (the post well off its right, so a bow does not put its head or
- * arm into it, nor a hand reaching for the post laid down its forearm), where it lays the parts down, out before it
- * and to its right, left of the terminal and off the ways it comes by; `heap`: behind the heap, from the eye, facing
- * it; `plant`: in the grass left of the spinner's place, turned 20 to its left, the mast half a metre off and just
- * left of straight ahead, where it lays the spinner's parts and stands them up. Placed with
- * scripts/hero-place-check.ts, which says what each would hide or bump into.
+ * Where the robot stands at the works, derived from each work site's geometry and the shared placement constraints
+ * (`place.ts`: `TURNED`, `hidesFire`, solid clearance, `BOW_SPEC`, `BACK_SPEC`) once at module load (< 1 ms):
+ * - `build` / `lay`: at the bird feeder, right hand at the post (`ARM_REACH.ideal`, `ARM_REACH.right`) and `lay` turned
+ *   +25 deg clear of bowing into the feeder;
+ * - `heap`: behind the scrap heap facing it square to the eye;
+ * - `plant` / `plantLay`: at the wind spinner in the grass, same reach as the feeder;
+ * - `roofBuild` / `roofLay`: at the nest roof post, derived out of the fire's mirror image and clear of stove/lumps;
+ * - `roofFit`: square to the awning's near edge to lift and seat it in both hands.
  */
-const BUILD = standFor(F.x, F.z, turned(-20), Math.sqrt(0.68 * 0.68 - 0.3 * 0.3), 0.3);
-/**
- * The turns from facing the eye at which the robot stands at the works (behave.ts `ROBOT_ACTS` `turned`, in degrees):
- * about 20 to its right at the post, 25 to its left laying parts down, square to it at the heap. The acts are played
- * at these stands only, so this is all scripts/hero-nav-check.ts plays them at (its 45-degree grid: square to the
- * eye; at -45 a hand reaching for the post from where the post is not hides behind the barrel, which no stand does).
- */
-const TURNED = [-40, 25] as const;
-const HEAP_AT = { x: -5.6, z: -0.3 };
-/** The spinner's as the feeder's build stand: its mast ahead and to its right, as far. */
-const PLANT = standFor(SP.x, SP.z, turned(-20), Math.sqrt(0.68 * 0.68 - 0.3 * 0.3), 0.3);
+const BUILD = deriveStand({ name: 'build', site: [F.x, F.z], dist: [ARM_REACH.min, ARM_REACH.max], right: ARM_REACH.right, turn: [-20, 10], preferTurn: -20, preferDist: ARM_REACH.ideal, layTurn: 25 }, PLACE_SOLIDS);
+const PLANT = deriveStand({ name: 'plant', site: [SP.x, SP.z], dist: [ARM_REACH.min, ARM_REACH.max], right: ARM_REACH.right, turn: [-20, 10], preferTurn: -20, preferDist: ARM_REACH.ideal, layTurn: 25 }, PLACE_SOLIDS);
+const HEAP_STAND = deriveStand({ name: 'heap', site: [H.x, H.z], dist: 0.6 * Math.SQRT2, right: 0, turn: 0 }, PLACE_SOLIDS);
+const ROOF_BUILD = deriveStand({ name: 'roofBuild', site: [RF.x, RF.z], dist: [0.68, 0.72], right: [0.24, 0.3], turn: [-20, 15], preferTurn: 5, preferDist: 0.717, preferRight: 0.243, layTurn: 25 }, PLACE_SOLIDS);
+const ROOF_FIT = deriveStand(
+	{
+		name: 'roofFit',
+		site: [RF.x + 0.26 * Math.cos(RF.yaw) + 0.22 * Math.sin(RF.yaw), RF.z - 0.26 * Math.sin(RF.yaw) + 0.22 * Math.cos(RF.yaw)],
+		dist: [0.42, 0.5],
+		right: 0,
+		turn: [-10, 20],
+		preferTurn: 10,
+		preferDist: 0.44,
+	},
+	PLACE_SOLIDS,
+);
 export const STANDS = {
 	build: BUILD,
 	lay: { x: BUILD.x, z: BUILD.z, face: turned(25) },
-	heap: { ...HEAP_AT, face: headingOf(H.x - HEAP_AT.x, H.z - HEAP_AT.z) },
+	heap: HEAP_STAND,
 	plant: PLANT,
 	plantLay: { x: PLANT.x, z: PLANT.z, face: turned(25) },
+	roofBuild: ROOF_BUILD,
+	roofFit: ROOF_FIT,
+	roofLay: { x: ROOF_BUILD.x, z: ROOF_BUILD.z, face: turned(25) },
 } as const;
 // (A stand moved off `TURNED` would play its acts at a facing nothing checks: refused at load.)
-for (const [name, s] of Object.entries(STANDS)) {
-	const deg = ((((s.face + Math.PI / 4) * 180) / Math.PI + 540) % 360) - 180;
-	if (deg < TURNED[0] || deg > TURNED[1]) throw new Error(`projects.ts: the ${name} stand faces ${deg.toFixed(1)} degrees from the eye, outside TURNED [${TURNED.join(', ')}]`);
-}
+for (const [name, s] of Object.entries(STANDS)) assertTurned(name, s, 'projects.ts');
 
 /** A frame from its x and y axes (made square to y) and its origin. */
 function frame(x: V3, y: V3, p: V3): M4 {
@@ -140,8 +143,6 @@ const upright = (p: V3, h: number, tip = 0): M4 => chain(translate(p[0], p[1], p
  */
 type Part = { name: string; bone: number; project: number; hands: 1 | 2; len: number; grips: readonly V3[]; from: M4; onHeap: boolean; lay: M4; at: keyof typeof STANDS; fitAt: keyof typeof STANDS; fit: M4 };
 const heapY = heightAt(H.x, H.z);
-/** How far before the robot's middle a part may lie by its feet: its barrel and its toes are within this. */
-const TOES = 0.44;
 const onGround = (p: V3, up: number): V3 => [p[0], drawnGroundAt(p[0], p[2]) + up, p[2]];
 /** Highest drawn ground under a round part of radius `r` at `p`, plus a hairline so no rim ball clips a stone's relief. */
 function onRimGround(p: V3, r: number): V3 {
@@ -152,9 +153,10 @@ function onRimGround(p: V3, r: number): V3 {
 	}
 	return [p[0], y + 0.004, p[2]];
 }
-const ahead = (s: Stand, fwd: number, right: number, y: number): V3 => [s.x + fwd * Math.cos(s.face) + right * Math.sin(s.face), y, s.z - fwd * Math.sin(s.face) + right * Math.cos(s.face)];
+/** Where the heap sits from its stand (`STANDS.heap`), flat. */
+const HEAP_D = Math.hypot(H.x - STANDS.heap.x, H.z - STANDS.heap.z);
 /** On the ground just off the heap's near side, toward its stand, `right` of the stand's line to it. */
-const heapSide = (right: number): V3 => ahead(STANDS.heap, Math.hypot(H.x - HEAP_AT.x, H.z - HEAP_AT.z) - H.r - 0.04, right, 0);
+const heapSide = (right: number): V3 => ahead(STANDS.heap, HEAP_D - H.r - 0.04, right, 0);
 /** A long part lying in the grass from its foot at `p` (its height not read), `len` long and `r` round, turned `h`: as high as the ground is highest under it. */
 function onGrass(p: V3, h: number, len: number, r: number): M4 {
 	const flat0 = lying([p[0], 0, p[2]], h);
@@ -190,6 +192,85 @@ function onHeapTop(p: V3, h: number, balls: readonly { p: V3; r: number }[] = VA
 	}
 	throw new Error(`projects.ts: part finds no rest on the heap at (${p[0].toFixed(2)}, ${p[2].toFixed(2)})`);
 }
+/** The nest roof's bracket as balls in its own frame (`worksBalls`): collar, rafter arm and diagonal gusset. */
+const BRACE_BALLS: readonly { p: V3; r: number }[] = (() => {
+	const b = RF.brace;
+	const tipY = b.len * Math.tan(RF.pitch) - 0.014;
+	const out: { p: V3; r: number }[] = [{ p: [0, -0.008, 0], r: RF.r + 0.016 }];
+	for (let t = 0.2; t <= 1.001; t += 0.2) out.push({ p: [t * b.len, -0.012 + (tipY + 0.012) * t, 0], r: 0.016 });
+	for (let t = 0; t <= 0.85; t += 0.21) out.push({ p: [t * b.len, -b.drop + (tipY + b.drop) * t, 0], r: 0.014 });
+	return out;
+})();
+/** The nest roof's awning sheet as balls in its own frame (`worksBalls`): a grid over its pitched sheet. */
+const SHEET_BALLS: readonly { p: V3; r: number }[] = (() => {
+	const s = RF.sheet;
+	const out: { p: V3; r: number }[] = [];
+	for (let ix = 0; ix < 5; ix++)
+		for (let iz = 0; iz < 3; iz++)
+			out.push({ p: [s.x0 + 0.06 + (ix / 4) * (s.x1 - s.x0 - 0.12), s.t / 2, s.z0 + 0.06 + (iz / 2) * (s.z1 - s.z0 - 0.12)], r: s.t / 2 });
+	return out;
+})();
+/** A flat sheet lying on the ground at `p` turned `h`, high enough to clear the grass/ground under every ball. */
+function sheetOnGround(p: V3, h: number): M4 {
+	const flat0 = flat([p[0], 0, p[2]], h);
+	let y = -Infinity;
+	for (const b of SHEET_BALLS) {
+		const q = xform(flat0, b.p);
+		y = Math.max(y, drawnGroundAt(q[0], q[2]) + b.r - b.p[1] + 0.004);
+	}
+	return flat([p[0], y, p[2]], h);
+}
+/** The awning sheet resting on the heap's crown at `p` turned `h`, raised until every ball clears both heap and ground. */
+function sheetOnHeap(p: V3, h: number): M4 {
+	const base = drawnGroundAt(p[0], p[2]) + 0.04;
+	for (let y = base; y < base + 1.0; y += 0.004) {
+		const m = chain(translate(p[0], y, p[2]), rotY(h), rotX(0.14));
+		if (SHEET_BALLS.every((b) => { const w = xform(m, b.p); return w[1] - b.r >= drawnGroundAt(w[0], w[2]) + 0.004 && heapDepth(w, b.r) < -0.004; })) return m;
+	}
+	return sheetOnGround(p, h);
+}
+/** The bracket at `p` (x, z) turned `h`, let down onto the heap or grass until every ball clears both. */
+function braceAtRest(p: V3, h: number): M4 {
+	const base = drawnGroundAt(p[0], p[2]) + RF.brace.drop + 0.016;
+	for (let y = base; y < base + 0.6; y += 0.004) {
+		const m = flat([p[0], y, p[2]], h);
+		if (BRACE_BALLS.every((b) => { const w = xform(m, b.p); return w[1] - b.r >= drawnGroundAt(w[0], w[2]) + 0.001 && heapDepth(w, b.r) < -0.002; })) return m;
+	}
+	return flat([p[0], base, p[2]], h);
+}
+/** Constraint-derived lay slots before each project's lay stand (clear of solids, toes and sibling parts). */
+const FEEDER_LAY = deriveLaySlots(
+	STANDS.lay,
+	[
+		{ name: 'post', fwd: TOES + F.r, right: 0.57, r: F.r, len: F.len },
+		{ name: 'tray', fwd: 0.75, right: 0.55, r: Math.hypot(F.tray.hx, F.tray.hz) },
+		{ name: 'tin', fwd: 0.45, right: 0.1, r: F.tin.r, minFwd: 0.45 },
+	] as const,
+	PLACE_SOLIDS,
+	FLOOR,
+);
+const SPINNER_LAY = deriveLaySlots(
+	STANDS.plantLay,
+	[
+		{ name: 'mast', fwd: TOES + SP.r, right: 0.57, r: SP.r, len: SP.len },
+		// (The vane's hub lies beside the mast's right half, its three arms straddling clear of it.)
+		{ name: 'vane', fwd: 0.45, right: 0.45, r: 0.04, minFwd: 0.45 },
+	] as const,
+	PLACE_SOLIDS,
+	0,
+);
+const BAFFLE_LAY = deriveLaySlots(STANDS.lay, [{ name: 'baffle', fwd: 0.6, right: 0.72, r: B.r }] as const, PLACE_SOLIDS, 0);
+const ROOF_LAY = deriveLaySlots(
+	STANDS.roofLay,
+	[
+		{ name: 'roofPost', fwd: TOES + RF.foot, right: -0.22, r: RF.foot, len: RF.len },
+		// (The bracket collar sits clear behind the post; the flat sheet lies further past both.)
+		{ name: 'roofBrace', fwd: 0.58, right: -0.32, r: 0.04 },
+		{ name: 'roofSheet', fwd: 0.72, right: -0.58, r: 0.14 },
+	] as const,
+	PLACE_SOLIDS,
+	FLOOR,
+);
 export const PARTS: readonly Part[] = [
 	{
 		name: 'post',
@@ -201,9 +282,9 @@ export const PARTS: readonly Part[] = [
 		// (Fetched from the heap before the page opens and laid out with the others, crosswise before its feet, its foot to
 		// the left hand, as it is carried: lifted without a turn. Clear of its toes, TOES; to its right, where the terminal
 		// does not hide it.)
-		from: lying(ahead(STANDS.lay, TOES + F.r, 0.57 - F.len / 2, FLOOR + F.r), STANDS.lay.face - Math.PI / 2),
+		from: lying(ahead(STANDS.lay, FEEDER_LAY.post.fwd, FEEDER_LAY.post.right - F.len / 2, FLOOR + F.r), STANDS.lay.face - Math.PI / 2),
 		onHeap: false,
-		lay: lying(ahead(STANDS.lay, TOES + F.r, 0.57 - F.len / 2, FLOOR + F.r), STANDS.lay.face - Math.PI / 2),
+		lay: lying(ahead(STANDS.lay, FEEDER_LAY.post.fwd, FEEDER_LAY.post.right - F.len / 2, FLOOR + F.r), STANDS.lay.face - Math.PI / 2),
 		at: 'lay',
 		fitAt: 'build',
 		fit: upright([F.x, FLOOR, F.z], 0),
@@ -217,9 +298,9 @@ export const PARTS: readonly Part[] = [
 		grips: [[0, -0.068, 0]],
 		// (Out past the post laid down, its long side to it: in the bowed right hand's reach, clear of where the post is
 		// planted.)
-		from: upright(ahead(STANDS.lay, 0.75, 0.55, FLOOR), STANDS.lay.face + Math.PI / 2),
+		from: upright(FEEDER_LAY.tray.pos, STANDS.lay.face + Math.PI / 2),
 		onHeap: false,
-		lay: upright(ahead(STANDS.lay, 0.75, 0.55, FLOOR), STANDS.lay.face + Math.PI / 2),
+		lay: upright(FEEDER_LAY.tray.pos, STANDS.lay.face + Math.PI / 2),
 		at: 'lay',
 		fitAt: 'build',
 		fit: upright([F.x, TOP, F.z], 0),
@@ -232,9 +313,9 @@ export const PARTS: readonly Part[] = [
 		len: 0,
 		grips: [[0, F.tin.h + 0.035, 0]],
 		// (By the post's foot, nearer its middle, still the right hand's.)
-		from: upright(ahead(STANDS.lay, 0.45, 0.1, FLOOR), 0.6),
+		from: upright(FEEDER_LAY.tin.pos, 0.6),
 		onHeap: false,
-		lay: upright(ahead(STANDS.lay, 0.45, 0.1, FLOOR), 0.6),
+		lay: upright(FEEDER_LAY.tin.pos, 0.6),
 		at: 'lay',
 		fitAt: 'build',
 		fit: upright([F.x - 0.1, TOP + F.tray.t, F.z - 0.045], 0.4),
@@ -250,7 +331,7 @@ export const PARTS: readonly Part[] = [
 		// stand, its middle off to its right, clear of where it is stood up.)
 		from: onGrass(heapSide(-SP.len / 2), STANDS.heap.face - Math.PI / 2, SP.len, SP.r),
 		onHeap: true,
-		lay: onGrass(ahead(STANDS.plantLay, TOES + SP.r, 0.57 - SP.len / 2, 0), STANDS.plantLay.face - Math.PI / 2, SP.len, SP.r),
+		lay: onGrass(ahead(STANDS.plantLay, SPINNER_LAY.mast.fwd, SPINNER_LAY.mast.right - SP.len / 2, 0), STANDS.plantLay.face - Math.PI / 2, SP.len, SP.r),
 		at: 'plantLay',
 		fitAt: 'plant',
 		fit: upright([SP.x, SP_FOOT, SP.z], 0),
@@ -265,9 +346,9 @@ export const PARTS: readonly Part[] = [
 		grips: [[0, 0.035, 0]],
 		// (Sat on the heap's near slope, out of the way of the squirrel foraging on the ground about it, its cups turned
 		// off the wheel stood on edge behind it; laid out past the mast's foot, to its right.)
-		from: onHeapTop(ahead(STANDS.heap, Math.hypot(H.x - HEAP_AT.x, H.z - HEAP_AT.z) - 0.14, 0, 0), STANDS.heap.face - Math.PI / 2 + Math.PI / 3),
+		from: onHeapTop(ahead(STANDS.heap, HEAP_D - 0.14, 0, 0), STANDS.heap.face - Math.PI / 2 + Math.PI / 3),
 		onHeap: true,
-		lay: flat(onGround(ahead(STANDS.plantLay, 0.45, 0.45, 0), VANE_UP), STANDS.plantLay.face - Math.PI / 2),
+		lay: flat(onGround(SPINNER_LAY.vane.pos, VANE_UP), STANDS.plantLay.face - Math.PI / 2),
 		at: 'plantLay',
 		fitAt: 'plant',
 		fit: upright([SP.x, SP_TOP + 0.03, SP.z], 0),
@@ -282,12 +363,58 @@ export const PARTS: readonly Part[] = [
 		grips: [[0, B.h + 0.025, 0]],
 		// (Sat on the heap's near-right slope, clear of the vane and the mast; laid out by `lay` where the feeder tray
 		// once rested before it was mounted; clamped round the feeder post with its bolt lug toward `build`.)
-		from: onHeapTop(ahead(STANDS.heap, Math.hypot(H.x - HEAP_AT.x, H.z - HEAP_AT.z) - 0.14, 0.24, 0), STANDS.heap.face, BAFFLE_BALLS),
+		from: onHeapTop(ahead(STANDS.heap, HEAP_D - 0.14, 0.24, 0), STANDS.heap.face, BAFFLE_BALLS),
 		onHeap: true,
-		lay: upright(onRimGround(ahead(STANDS.lay, 0.6, 0.72, 0), B.r), STANDS.lay.face + Math.PI / 2),
+		lay: upright(onRimGround(BAFFLE_LAY.baffle.pos, B.r), STANDS.lay.face + Math.PI / 2),
 		at: 'lay',
 		fitAt: 'build',
 		fit: upright([F.x, BAFFLE_RIM, F.z], headingOf(STANDS.build.x - F.x, STANDS.build.z - F.z)),
+	},
+	{
+		name: 'roofPost',
+		bone: BONE.roofPost,
+		project: 3,
+		hands: 2,
+		len: RF.len,
+		grips: [[0, 0.16, 0], [0, RF.len - 0.16, 0]],
+		// (On the grass at the heap's near edge, clear of the spinner's mast and the robot's stride; laid out crosswise before its feet at roofLay.)
+		from: onGrass(ahead(STANDS.heap, HEAP_D - H.r - 0.095, 0.08 - RF.len / 2, 0), STANDS.heap.face - Math.PI / 2, RF.len, RF.foot),
+		onHeap: true,
+		lay: lying(ahead(STANDS.roofLay, ROOF_LAY.roofPost.fwd, ROOF_LAY.roofPost.right - RF.len / 2, FLOOR + RF.foot), STANDS.roofLay.face - Math.PI / 2),
+		at: 'roofLay',
+		fitAt: 'roofBuild',
+		fit: upright([RF.x, FLOOR, RF.z], 0),
+	},
+	{
+		name: 'roofBrace',
+		bone: BONE.roofBrace,
+		project: 3,
+		hands: 1,
+		len: 0,
+		grips: [[0, 0.012, 0]],
+		// (Resting on the heap's far-right slope clear of the vane and baffle; laid out beside the post at roofLay.)
+		from: braceAtRest(ahead(STANDS.heap, HEAP_D - 0.16, 0.34, 0), STANDS.heap.face + 0.2),
+		onHeap: true,
+		lay: braceAtRest(ROOF_LAY.roofBrace.pos, STANDS.roofLay.face + 0.3),
+		at: 'roofLay',
+		fitAt: 'roofBuild',
+		fit: upright([RF.x, RF_TOP, RF.z], RF.yaw),
+	},
+	{
+		name: 'roofSheet',
+		bone: BONE.roofSheet,
+		project: 3,
+		hands: 2,
+		len: 0,
+		// (Both hands on the near edge, spaced 0.48 m apart: carried upright in front of the chest and pitched onto the post and bracket.)
+		grips: [[0.16, 0.014, 0.18], [0.64, 0.014, 0.18]],
+		// (Resting high on the heap's crown clear of the robot's feet and the foraging squirrel; laid flat past the post at roofLay.)
+		from: sheetOnHeap(ahead(STANDS.heap, 0.8, -0.4, 0), STANDS.heap.face - Math.PI / 2),
+		onHeap: true,
+		lay: sheetOnGround(ROOF_LAY.roofSheet.pos, STANDS.roofLay.face - Math.PI / 2),
+		at: 'roofLay',
+		fitAt: 'roofFit',
+		fit: chain(translate(RF.x, RF_TOP, RF.z), rotY(RF.yaw), rotZ(RF.pitch)),
 	},
 ];
 const POST = 0;
@@ -296,9 +423,13 @@ const TIN = 2;
 const MAST = 3;
 const VANE = 4;
 const PAN = 5;
-/** The spinner's project, and the squirrel baffle's. */
+const ROOF_POST = 6;
+const ROOF_BRACE = 7;
+const ROOF_SHEET = 8;
+/** The spinner's, squirrel baffle's, and nest roof's project indices. */
 const SPINNER = 1;
 const BAFFLE = 2;
+const ROOF = 3;
 /** Where the seeds lie on the tray, and the tin as it pours them (over the tray, tipped toward them). */
 const SEEDS: V3 = [F.x + 0.03, TOP + F.tray.t, F.z + 0.02];
 const POUR = upright([F.x - 0.02, TOP + 0.13, F.z + 0.04], 0, -1.9);
@@ -323,6 +454,8 @@ export const PROJECTS: readonly { name: string; beats: readonly BeatName[]; stan
 	{ name: 'spinner', beats: ['choose', 'fetch', 'fetch', 'assemble'], stand: 'plantLay', site: [SP.x, SP_TOP, SP.z] },
 	// The squirrel baffle: an old pan fetched from the heap and clamped round the feeder post to foil raiding squirrels.
 	{ name: 'baffle', beats: ['choose', 'fetch', 'assemble'], stand: 'lay', site: [F.x, BAFFLE_Y, F.z], own: 'works-feeder' },
+	// The nest roof: its place beside the fox's nest chosen, its post, cantilever bracket and awning sheet fetched from the heap and fitted.
+	{ name: 'roof', beats: ['choose', 'fetch', 'fetch', 'fetch', 'assemble'], stand: 'roofLay', site: [RF.x, RF_TOP, RF.z] },
 ];
 
 /** Where each part is: on the heap (or wherever it began), in the robot's hands, laid out at the place, fitted. */
@@ -348,6 +481,11 @@ export function feederStands(sim: { works: Works }): boolean {
 /** Whether the squirrel baffle is clamped round the feeder post (`squirrel.ts`: a raid hits the slick dome and slips off). */
 export function baffleStands(sim: { works: Works }): boolean {
 	return sim.works.at[PAN] === AT.fitted;
+}
+/** Whether the nest roof stands built (its post and awning sheet fitted), sheltering the fox's nest from rain and wind. */
+export function roofStands(sim: { works: Works }): boolean {
+	const w = sim.works;
+	return w.at[ROOF_POST] === AT.fitted && w.at[ROOF_SHEET] === AT.fitted;
 }
 const placeOf = (w: Works, k: number): M4 => {
 	const p = PARTS[k];
@@ -380,13 +518,20 @@ export const WORKS_ASK = 'build';
 export type WorksAsk = typeof WORKS_ASK;
 const isWorksAct = (a: string): a is WorksAct => a in WORKS_ACTS;
 
-/** How a held part is carried, in the body's frame: the post crosswise before it in both hands, the rest out at the hand's side. */
+/** How a held part is carried, in the body's frame: a rod crosswise before it in both hands, a sheet upright before its chest in both hands, a small part out at the hand's side. */
 function carried(k: number, body: M4, side: number): M4 {
 	const p = PARTS[k];
-	if (p.hands === 2) return chain(body, translate(0.4, 0.36, -p.len / 2), rotX(Math.PI / 2));
-	const hand: V3 = k === TRAY ? [0.44, 0.38, side * 0.33] : k === PAN ? [0.44, 0.38, side * 0.38] : [0.36, 0.34, side * 0.44];
-	// (The vane with one cup straight out from its side: the other two the least in toward its barrel.)
-	return chain(body, gripAt(rotY(k === VANE ? -side * (Math.PI / 2) : 0), p.grips[0], hand));
+	if (p.hands === 2 && p.len > 0) return chain(body, translate(0.4, 0.36, -p.len / 2), rotX(Math.PI / 2));
+	if (p.hands === 2) {
+		// Flat roof sheet carried upright in front of the hands, tilted forward at the top to stay clear of the head.
+		const mid = lerp3(p.grips[0], p.grips[1], 0.5);
+		const orient = chain(rotY(-Math.PI / 2), rotX(Math.PI / 2 - 0.34));
+		return chain(body, gripAt(orient, mid, [0.48, 0.32, 0]));
+	}
+	const hand: V3 = k === TRAY ? [0.44, 0.38, side * 0.33] : k === PAN ? [0.38, 0.38, side * 0.4] : [0.36, 0.34, side * 0.44];
+	// (The vane with one cup straight out from its side; the roof bracket angled out-and-forward clear of the barrel.)
+	const yaw = k === VANE ? -side * (Math.PI / 2) : k === ROOF_BRACE ? -side * 0.35 : 0;
+	return chain(body, gripAt(rotY(yaw), p.grips[0], hand));
 }
 
 /**
@@ -430,6 +575,8 @@ const TO_BUILD = ((dx: number, dz: number) => [dx / Math.hypot(dx, dz), dz / Mat
 const BOLT = F.r + 0.11;
 /** From the spinner's mast toward the stand it is planted from, a unit step. */
 const TO_PLANT = ((dx: number, dz: number) => [dx / Math.hypot(dx, dz), dz / Math.hypot(dx, dz)] as const)(STANDS.plant.x - SP.x, STANDS.plant.z - SP.z);
+/** From the nest roof's post toward the stand it is built from, a unit step. */
+const TO_ROOF = ((dx: number, dz: number) => [dx / Math.hypot(dx, dz), dz / Math.hypot(dx, dz)] as const)(STANDS.roofBuild.x - RF.x, STANDS.roofBuild.z - RF.z);
 /** How fast the flick at a cup (the one toward the robot) sets the vane turning, turns a second. */
 const FLICK_TURNS = 0.3;
 /** How far from the post toward the stand the fist taps the tray: inside its near edge. */
@@ -494,15 +641,17 @@ export function worksArms(r: Robot, a: string, at: number, dur: number): WorksAr
 	} else if (a === 'tap') {
 		// Three taps of the fist on what it has fitted last (the tray if it is on, by its edge toward the robot, so that
 		// the arm comes away clear of it; the post's top if not).
-		// (On the spinner, the cup toward the robot, flicked to set it turning; on the baffle, its outer dome rim.)
+		// (On the spinner, the cup toward the robot, flicked to set it turning; on the baffle, its outer dome rim; on the nest roof, the awning's near edge.)
 		const top: V3 =
 			w.project === SPINNER
 				? [SP.x + SP.vane.r * TO_PLANT[0], SP_TOP + 0.03, SP.z + SP.vane.r * TO_PLANT[1]]
 				: w.project === BAFFLE
 					? [F.x + B.r * 0.8 * TO_BUILD[0], BAFFLE_Y + 0.015, F.z + B.r * 0.8 * TO_BUILD[1]]
-					: w.at[TRAY] === AT.fitted
-						? [F.x + TAP * TO_BUILD[0], TOP + F.tray.t + 0.035, F.z + TAP * TO_BUILD[1]]
-						: [F.x, TOP + 0.04, F.z];
+					: w.project === ROOF
+						? [RF.x + TAP * TO_ROOF[0], RF_TOP + RF.sheet.t + 0.03, RF.z + TAP * TO_ROOF[1]]
+						: w.at[TRAY] === AT.fitted
+							? [F.x + TAP * TO_BUILD[0], TOP + F.tray.t + 0.035, F.z + TAP * TO_BUILD[1]]
+							: [F.x, TOP + 0.04, F.z];
 		const beat = u < 0.28 || u > 0.72 ? 0 : Math.abs(Math.sin(((u - 0.28) / 0.44) * 3 * Math.PI));
 		const lift = w.project === BAFFLE ? 0.06 : 0.09;
 		// (Its elbow out and down, as at the bolt: raised, it swings through on the way back to its side.)
@@ -510,13 +659,17 @@ export function worksArms(r: Robot, a: string, at: number, dur: number): WorksAr
 		lean = 0.18 * into;
 		look = top;
 	} else if (a === 'bolt') {
-		// Under the tray (or the baffle's collar) where it meets the post, on its side toward the robot (its forearm short
+		// Under the tray (or the baffle's collar, or the nest roof's bracket) where it meets the post, on its side toward the robot (its forearm short
 		// of the post): a hand twisting the bolt round, a turn and back, twice.
-		const at0: V3 = [F.x + BOLT * TO_BUILD[0], w.project === BAFFLE ? BAFFLE_RIM + 0.025 : TOP - 0.05, F.z + BOLT * TO_BUILD[1]];
+		const to = w.project === ROOF ? TO_ROOF : TO_BUILD;
+		const at0: V3 =
+			w.project === ROOF
+				? [RF.x + (RF.r + 0.11) * to[0], RF_TOP - 0.05, RF.z + (RF.r + 0.11) * to[1]]
+				: [F.x + BOLT * to[0], w.project === BAFFLE ? BAFFLE_RIM + 0.025 : TOP - 0.05, F.z + BOLT * to[1]];
 		const tw = Math.sin(u * 4 * Math.PI) * 0.02;
-		R = toHand([at0[0] - tw * TO_BUILD[1], at0[1], at0[2] + tw * TO_BUILD[0]], 1, [-0.2, -0.4, 1]);
+		R = toHand([at0[0] - tw * to[1], at0[1], at0[2] + tw * to[0]], 1, [-0.2, -0.4, 1]);
 		lean = 0.25 * into;
-		squat = 0.3 * into;
+		squat = (w.project === ROOF ? 0.1 : 0.3) * into;
 		look = at0;
 	}
 	if (k >= 0) {
@@ -524,7 +677,7 @@ export function worksArms(r: Robot, a: string, at: number, dur: number): WorksAr
 		const s = scripted(w, k, isWorksAct(a) ? a : '', u, body, w.held >= 0 && p.hands === 1 ? heldSide(r) : side);
 		// (The hands on its grips as the script has it; let go by `let`, out of the act's last fifth back to their own.)
 		const g0 = xform(s.place, p.grips[0]);
-		if (p.hands === 2) {
+		if (p.hands === 2 && p.len > 0) {
 			const g1 = xform(s.place, p.grips[1]);
 			// (Planting it, the left hand lets go as it comes upright and the right holds it by its middle.)
 			const plant = a === 'plant' ? smooth(0.3, 0.5, u) : 0;
@@ -535,6 +688,12 @@ export function worksArms(r: Robot, a: string, at: number, dur: number): WorksAr
 			R = toHand(lerp3(g1, mid, plant), 1, a === 'plant' ? [-0.2, -0.4, 1] : POLE);
 			mix = isWorksAct(a) ? 1 - s.let : 1;
 			if (a === 'plant') look = PROJECTS[p.project].site;
+		} else if (p.hands === 2) {
+			const g1 = xform(s.place, p.grips[1]);
+			L = toHand(g0, -1);
+			R = toHand(g1, 1);
+			mix = isWorksAct(a) ? 1 - s.let : 1;
+			if (a === 'setOn') look = PROJECTS[p.project].site;
 		} else {
 			const hs = heldSide(r);
 			const hand = toHand(g0, hs);
@@ -590,7 +749,7 @@ export function worksHeld(r: Robot, bones: M4[]) {
 	const s = scripted(w, k, a, u, body, side);
 	const hb = robotBones(pose, bones);
 	let inHand: M4;
-	if (p.hands === 2) {
+	if (p.hands === 2 && p.len > 0) {
 		const plant = a === 'plant' ? smooth(0.3, 0.5, u) : 0;
 		if (plant > 0) inHand = gripAt(s.place, [0, p.len * 0.62, 0], hb.handR);
 		else {
@@ -600,6 +759,8 @@ export function worksHeld(r: Robot, bones: M4[]) {
 			const foot = sub(mid, mulS(y, p.len / 2));
 			inHand = frame(axisOf(s.place, 0), y, foot);
 		}
+	} else if (p.hands === 2) {
+		inHand = gripAt(s.place, lerp3(p.grips[0], p.grips[1], 0.5), lerp3(hb.handL, hb.handR, 0.5));
 	} else inHand = gripAt(s.place, p.grips[0], side > 0 ? hb.handR : hb.handL);
 	// (Taken up or laid down, it goes where the script puts it, all the way between the carry and the ground, and the
 	// hands go to it as far as they reach: its short arms do not reach the ground without a bow deeper than its barrel
@@ -608,7 +769,7 @@ export function worksHeld(r: Robot, bones: M4[]) {
 	const off = a === 'pickUp' ? 1 - smooth(0.88, 1, u) : a === 'layDown' ? Math.max(smooth(0, 0.1, u), s.let) : s.let;
 	// (In its hands where they are about where the script has them; where they lag, its springs behind a quick move,
 	// where the script has it: a part drawn in hands short of their place would go into its body.)
-	const c: V3 = p.hands === 2 ? [0, p.len / 2, 0] : p.grips[0];
+	const c: V3 = p.hands === 2 && p.len > 0 ? [0, p.len / 2, 0] : p.hands === 2 ? lerp3(p.grips[0], p.grips[1], 0.5) : p.grips[0];
 	const trust = 1 - smooth(0.04, 0.1, Math.hypot(...sub(xform(inHand, c), xform(s.place, c))));
 	w.place = between(between(s.place, inHand, trust), s.place, off);
 }
@@ -653,6 +814,11 @@ export function estimate(r: Robot, b: BeatName): number {
 		case 'assemble':
 			if (r.sim.works.project === SPINNER) return (r.sim.works.at[MAST] === AT.fitted ? takeFor(r, VANE) + A.setOn.dur + A.tap.dur + LOOK : takeFor(r, MAST) + A.plant.dur) + SETTLE;
 			if (r.sim.works.project === BAFFLE) return r.sim.works.at[PAN] === AT.fitted ? 0 : takeFor(r, PAN) + A.setOn.dur + A.bolt.dur + A.tap.dur + LOOK + SETTLE;
+			if (r.sim.works.project === ROOF) {
+				if (r.sim.works.at[ROOF_POST] !== AT.fitted) return takeFor(r, ROOF_POST) + A.plant.dur + SETTLE;
+				if (r.sim.works.at[ROOF_BRACE] !== AT.fitted) return takeFor(r, ROOF_BRACE) + A.setOn.dur + A.bolt.dur + SETTLE;
+				return takeFor(r, ROOF_SHEET) + A.setOn.dur + A.tap.dur + LOOK + SETTLE;
+			}
 			return r.sim.works.at[POST] === AT.fitted ? takeFor(r, TRAY) + A.setOn.dur + A.bolt.dur + A.tap.dur + SETTLE : takeFor(r, POST) + A.plant.dur + SETTLE;
 		case 'fill':
 			return r.sim.works.at[TIN] === AT.fitted ? 0 : takeFor(r, TIN) + A.fill.dur + SETTLE;
@@ -878,6 +1044,33 @@ function* beatBody(r: Robot, b: BeatName): Run<boolean> {
 			return yield* bring(r, k);
 		}
 		case 'assemble': {
+			if (w.project === ROOF) {
+				// The nest roof's post planted beside the nest; then the forged cantilever bracket set on and bolted; then the
+				// pitched awning sheet lifted onto them, tapped home, and checked with a nod.
+				if (w.at[ROOF_POST] !== AT.fitted) {
+					if (!(yield* take(r, ROOF_POST))) return false;
+					yield* fit(r, ROOF_POST, 'plant');
+					yield* r.wait(SETTLE);
+					if (!room(r, estimate(r, b))) return false;
+				}
+				if (w.at[ROOF_BRACE] !== AT.fitted) {
+					if (!(yield* take(r, ROOF_BRACE))) return false;
+					yield* fit(r, ROOF_BRACE, 'setOn');
+					yield* r.play('bolt', WORKS_ACTS.bolt.dur);
+					yield* r.wait(SETTLE);
+					if (!room(r, estimate(r, b))) return false;
+				}
+				if (w.at[ROOF_SHEET] === AT.fitted) return true;
+				if (!(yield* take(r, ROOF_SHEET))) return false;
+				yield* fit(r, ROOF_SHEET, 'setOn');
+				if (yield* go(r, STANDS.roofBuild, WALK)) yield* r.play('tap', WORKS_ACTS.tap.dur);
+				yield* r.wait(SETTLE);
+				if (!room(r, LOOK)) return true;
+				r.look(site, 2);
+				yield* r.wait(1.2);
+				yield* r.play('nod', 0.8);
+				return true;
+			}
 			if (w.project === BAFFLE) {
 				// The old pan slid round the feeder post, its collar bolted tight, tapped to test it, and a nod.
 				if (w.at[PAN] === AT.fitted) return true;
@@ -1076,11 +1269,72 @@ export function worksSoft(sim: Sim, forFox = false): { x: number; z: number; r: 
 	const w = sim.works;
 	const out: { x: number; z: number; r: number }[] = [];
 	if (!forFox && w.at[POST] === AT.fitted) out.push({ x: F.x, z: F.z, r: ARMS });
-	// (The spinner's vane is up over its arms' height: wide of its mast by less.)
-	if (w.at[MAST] === AT.fitted) out.push({ x: SP.x, z: SP.z, r: MAST_ARMS });
+	// (The spinner's vane sits at robot arm/barrel height, so once fitted the robot clears its cup reach while the fox passes under it; the nest roof's post keeps MAST_ARMS.)
+	if (w.at[MAST] === AT.fitted) out.push({ x: SP.x, z: SP.z, r: forFox ? MAST_ARMS : ARMS + (w.at[VANE] === AT.fitted ? SP.vane.r : 0) });
+	if (!forFox && w.at[ROOF_POST] === AT.fitted) out.push({ x: RF.x, z: RF.z, r: MAST_ARMS });
 	for (const b of worksBalls(sim)) {
 		const k = PARTS.findIndex((p) => p.name === b.part);
-		if (PARTS[k].project === w.project && (w.at[k] === AT.laid || (!forFox && w.at[k] === AT.start && !PARTS[k].onHeap))) out.push({ x: b.p[0], z: b.p[2], r: b.r + FOOTING });
+		if (!forFox && k === TRAY && w.at[k] === AT.fitted) out.push({ x: b.p[0], z: b.p[2], r: b.r + 0.46 });
+		if (!forFox && k === ROOF_SHEET && w.at[k] === AT.fitted) out.push({ x: b.p[0], z: b.p[2], r: b.r + 0.38 });
+		if (PARTS[k].project === w.project && (w.at[k] === AT.laid || (w.at[k] === AT.start && !PARTS[k].onHeap))) out.push({ x: b.p[0], z: b.p[2], r: b.r + (forFox ? 0.36 : FOOTING) });
+	}
+	return out;
+}
+/** Low laid-out parts lying on the stone as 2D circles for `Fox.free` (`FOX_FEET`), so the fox's paws never tread on them. */
+export function worksLaidPosts(sim: Sim): { x: number; z: number; r: number; top: number }[] {
+	const w = sim.works;
+	const out: { x: number; z: number; r: number; top: number }[] = [];
+	for (let k = 0; k < PARTS.length; k++) {
+		const p = PARTS[k];
+		if (p.project !== w.project || !(w.at[k] === AT.laid || (w.at[k] === AT.start && !p.onHeap))) continue;
+		const m = placeOf(w, k);
+		if (p.name === 'post') {
+			for (let y = 0.05; y < F.len; y += 0.06) {
+				const q = xform(m, [0, y, 0]);
+				out.push({ x: q[0], z: q[2], r: F.r + 0.04, top: q[1] + F.r + 0.1 });
+			}
+		} else if (p.name === 'tray') {
+			const r = F.tray.t / 2;
+			for (const x of [-0.12, 0, 0.12])
+				for (const z of [-0.07, 0.07]) {
+					const q = xform(m, [x, r, z]);
+					out.push({ x: q[0], z: q[2], r: r + 0.04, top: q[1] + r + 0.1 });
+				}
+		} else if (p.name === 'mast') {
+			for (let y = 0.05; y < SP.len; y += 0.06) {
+				const q = xform(m, [0, y, 0]);
+				out.push({ x: q[0], z: q[2], r: SP.r + 0.04, top: q[1] + SP.r + 0.1 });
+			}
+		} else if (p.name === 'vane') {
+			for (const b of VANE_BALLS) {
+				const q = xform(m, b.p);
+				out.push({ x: q[0], z: q[2], r: b.r + 0.04, top: q[1] + b.r + 0.1 });
+			}
+		} else if (p.name === 'baffle') {
+			for (const b of BAFFLE_BALLS) {
+				const q = xform(m, b.p);
+				out.push({ x: q[0], z: q[2], r: b.r + 0.04, top: q[1] + b.r + 0.1 });
+			}
+		} else if (p.name === 'roofPost') {
+			for (let y = 0.06; y < RF.len; y += 0.07) {
+				const q = xform(m, [0, y, 0]);
+				out.push({ x: q[0], z: q[2], r: RF.r + 0.04, top: q[1] + RF.r + 0.1 });
+			}
+		} else if (p.name === 'roofBrace') {
+			for (const b of BRACE_BALLS) {
+				const q = xform(m, b.p);
+				out.push({ x: q[0], z: q[2], r: b.r + 0.04, top: q[1] + b.r + 0.1 });
+			}
+		} else if (p.name === 'roofSheet') {
+			for (const b of SHEET_BALLS) {
+				const q = xform(m, b.p);
+				out.push({ x: q[0], z: q[2], r: b.r + 0.04, top: q[1] + b.r + 0.1 });
+			}
+		} else {
+			const r = Math.min(F.tin.r, F.tin.h / 2);
+			const q = xform(m, [0, F.tin.h / 2, 0]);
+			out.push({ x: q[0], z: q[2], r: r + 0.04, top: q[1] + r + 0.1 });
+		}
 	}
 	return out;
 }
@@ -1096,6 +1350,9 @@ export function worksBalls(sim: Sim): { part: string; p: V3; r: number; held: bo
 		else if (p.name === 'mast') for (let y = 0.05; y < SP.len; y += 0.06) out.push({ part: p.name, p: xform(m, [0, y, 0]), r: SP.r, held });
 		else if (p.name === 'vane') for (const b of VANE_BALLS) out.push({ part: p.name, p: xform(m, b.p), r: b.r, held });
 		else if (p.name === 'baffle') for (const b of BAFFLE_BALLS) out.push({ part: p.name, p: xform(m, b.p), r: b.r, held });
+		else if (p.name === 'roofPost') for (let y = 0.06; y < RF.len; y += 0.07) out.push({ part: p.name, p: xform(m, [0, y, 0]), r: RF.r, held });
+		else if (p.name === 'roofBrace') for (const b of BRACE_BALLS) out.push({ part: p.name, p: xform(m, b.p), r: b.r, held });
+		else if (p.name === 'roofSheet') for (const b of SHEET_BALLS) out.push({ part: p.name, p: xform(m, b.p), r: b.r, held });
 		else out.push({ part: p.name, p: xform(m, [0, F.tin.h / 2, 0]), r: Math.min(F.tin.r, F.tin.h / 2), held });
 	});
 	return out;

@@ -7,7 +7,7 @@
 
 import { Math } from './dmath';
 import type { Weather } from './sky';
-import { CATWALK, FLOOR, M, POOLS, SPILLS, type Crown, type Hollow, heightAt, slabAt, solidAt } from './world';
+import { CATWALK, FLOOR, M, POOLS, SPILLS, type Crown, type Hollow, heightAt, nestRoofTop, slabAt, solidAt, underNestRoof } from './world';
 
 const clamp = (v: number, lo = 0, hi = 1) => Math.max(lo, Math.min(hi, v));
 
@@ -59,9 +59,10 @@ export function setCanopy(crowns: Crown[]) {
  * body all of it, under a tree's crown most of it, more under two. A leaf in a crown is sheltered by the part of the
  * crown above it, so the top of the canopy is in the open and its underside is not.
  */
-export function shelterAt(x: number, y: number, z: number): number {
+export function shelterAt(x: number, y: number, z: number, roofBuilt = false): number {
 	if (x > CATWALK.x0 && x < CATWALK.x1 && z > CATWALK.z0 && z < CATWALK.z1 && y < CATWALK.y) return 1;
 	if (x > M.x0 && x < M.x1 && z > M.z0 && z < M.z1 && y < 2) return 1;
+	if (roofBuilt && underNestRoof(x, y, z)) return 1;
 	let open = 1;
 	for (const c of canopy) {
 		const dx = (x - c.c[0]) / c.r[0];
@@ -79,9 +80,9 @@ export function shelterAt(x: number, y: number, z: number): number {
  * The rain falling on a point, 0..1: the weather's rain less what shelter keeps off, and, under leaves, the drips
  * that come late and go on after the shower (they follow how wet the leaves are, not the sky).
  */
-export function rainAt(x: number, y: number, z: number, w: Weather): number {
-	const sh = shelterAt(x, y, z);
-	const under = x > CATWALK.x0 && x < CATWALK.x1 && z > CATWALK.z0 && z < CATWALK.z1 && y < CATWALK.y;
+export function rainAt(x: number, y: number, z: number, w: Weather, roofBuilt = false): number {
+	const sh = shelterAt(x, y, z, roofBuilt);
+	const under = (x > CATWALK.x0 && x < CATWALK.x1 && z > CATWALK.z0 && z < CATWALK.z1 && y < CATWALK.y) || (roofBuilt && underNestRoof(x, y, z));
 	const drips = under || (x > M.x0 && x < M.x1 && z > M.z0 && z < M.z1) ? 0 : sh * 0.35 * clamp(w.wet * 1.5 - 0.3);
 	return clamp(w.rain * (1 - sh) + drips);
 }
@@ -90,8 +91,12 @@ export function rainAt(x: number, y: number, z: number, w: Weather): number {
  * What a drop let go at (x, y, z) lands on: the height of the first thing under it (the catwalk's deck, a cabinet, a
  * crate, the stone, the ground) and whether that is one of the pad's hollows, where water stands in rain.
  */
-export function landAt(x: number, y: number, z: number): { y: number; water: boolean } {
+export function landAt(x: number, y: number, z: number, roofBuilt = false): { y: number; water: boolean } {
 	if (x > CATWALK.x0 && x < CATWALK.x1 && z > CATWALK.z0 && z < CATWALK.z1 && y > CATWALK.y + 0.1) return { y: CATWALK.y + 0.06, water: false };
+	if (roofBuilt) {
+		const rt = nestRoofTop(x, z);
+		if (rt !== null && y > rt + 0.05) return { y: rt + 0.024, water: false };
+	}
 	const slab = slabAt(x, z, 0);
 	const ground = slab ? FLOOR : heightAt(x, z);
 	const s = solidAt(x, z);

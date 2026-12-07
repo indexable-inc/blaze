@@ -452,8 +452,8 @@ a:focus-visible, button:focus-visible, [tabindex]:focus-visible {
 .ending { --scene-light: 0.86; --scene-warm: 0.7; }
 .hero {
   --bar-h: 96px;
-  /* The column is as wide as the headline's longer line (124 title pixels), and never narrower than the install line. */
-  --col: max(548px, calc(var(--title-px) * 124));
+  /* The column is as wide as the headline's longer line (124 title pixels), and never narrower than the install line + Copy hint. */
+  --col: max(548px, calc(var(--title-px) * 124), calc(var(--cmd-size) * 32 + 64px));
   --foot: clamp(36px, 6.5vh, 64px);
   position: relative;
   isolation: isolate;
@@ -634,13 +634,14 @@ a:focus-visible, button:focus-visible, [tabindex]:focus-visible {
   color: var(--hud-ink);
   -webkit-font-smoothing: none;
 }
-.cmd-text { min-width: 0; white-space: nowrap; }
+.cmd-text { flex: 1 1 auto; min-width: 0; white-space: nowrap; overflow-x: auto; scrollbar-width: none; }
+.cmd-text::-webkit-scrollbar { display: none; }
 .cmd-prompt { color: var(--flame); user-select: none; -webkit-user-select: none; }
 .cmd-hint {
   display: inline-flex;
   align-items: center;
   gap: 8px;
-  flex: none;
+  flex: 0 0 auto;
   margin-left: auto;
   color: #a9ad9c;
   user-select: none;
@@ -1479,7 +1480,7 @@ a:focus-visible, button:focus-visible, [tabindex]:focus-visible {
    same install line, and the founder's note as a dialog box. A machine: the same in both themes. The paper falls into it
    in a dither (light); in the dark theme the page is already the night. */
 .ending {
-  --col: 548px;
+  --col: max(548px, calc(var(--cmd-size) * 32 + 64px));
   position: relative;
   isolation: isolate;
   display: grid;
@@ -1689,7 +1690,7 @@ a:focus-visible, button:focus-visible, [tabindex]:focus-visible {
 @media (min-width: 1680px) {
   /* The title one art pixel larger to the title pixel. */
   .hero, .ending { --k: 3; --text-face: 'Jersey 10'; --text-size: calc(var(--art) * 56 / 3); --text-o: var(--art); }
-  .ending { --col: 640px; }
+  .ending { --col: max(680px, calc(var(--cmd-size) * 30 + 64px)); }
   .path { min-height: 46px; }
 }
 @media (min-width: 1680px) and (min-resolution: 1.25dppx) {
@@ -2086,8 +2087,9 @@ html.film-open, html.film-open body { overflow: hidden; }
 .print-sound[aria-pressed="true"] .print-sound-cross { display: none; }
 @media (min-width: 1180px) {
   body:has(.print[data-live]) .rail-sound { display: grid; place-items: center; width: 40px; height: 34px; }
+  .rail-sound .rail-no { background: var(--panel); box-shadow: 0 0 0 2px var(--hair); color: var(--ink-soft); }
   .rail-sound .print-sound-icon { width: 12px; height: 10px; }
-  .rail-sound:hover .rail-no { background: var(--flame); color: var(--on-flame); }
+  .rail-sound:hover .rail-no { background: var(--flame); box-shadow: 0 0 0 2px var(--flame); color: var(--on-flame); }
   .rail-sound[aria-pressed="true"] .rail-no, .rail-sound[aria-pressed="true"]:hover .rail-no { background: var(--chip); box-shadow: 0 0 0 2px var(--chip); color: var(--flame); }
   .rail-sound:focus-visible { outline-offset: -2px; }
 }
@@ -2113,8 +2115,9 @@ html.film-open, html.film-open body { overflow: hidden; }
 }
 @media (min-width: 1180px) {
   .home .rail-piano { display: grid; place-items: center; width: 40px; height: 34px; }
+  .rail-piano .rail-no { background: var(--panel); box-shadow: 0 0 0 2px var(--hair); color: var(--ink-soft); }
   .rail-piano .piano-icon { width: 12px; height: 10px; }
-  .rail-piano:hover .rail-no { background: var(--flame); color: var(--on-flame); }
+  .rail-piano:hover .rail-no { background: var(--flame); box-shadow: 0 0 0 2px var(--flame); color: var(--on-flame); }
   .rail-piano[aria-pressed="true"] .rail-no, .rail-piano[aria-pressed="true"]:hover .rail-no { background: var(--chip); box-shadow: 0 0 0 2px var(--chip); color: var(--flame); }
   .rail-piano:focus-visible { outline-offset: -2px; }
 }

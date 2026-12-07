@@ -470,10 +470,10 @@ export type Control = { name: string; file: string; anchor: RegExp; must?: strin
 /** The controls of each check: an edit to the fox's trunk on the ground must reach every lying fox; one to an act of the robot's alone must reach its part and none of the fox's routes (collide), nor a scene (reach). */
 export const CONTROLS: Record<'collide' | 'reach', Control[]> = {
 	collide: [
-		{ name: 'fitBody', file: 'client/lib/hero/behave.ts', anchor: /^\s*private fitBody\(/, must: 'fox lie at' },
-		{ name: 'gaugeTap', file: 'client/lib/hero/behave.ts', anchor: /^\s*case 'gaugeTap': \{/, must: 'robot gaugeTap', mustNot: 'fox routes' },
+		{ name: 'fitBody', file: 'client/lib/hero/fox.ts', anchor: /^\s*private fitBody\(/, must: 'fox lie at' },
+		{ name: 'gaugeTap', file: 'client/lib/hero/robot.ts', anchor: /^\s*case 'gaugeTap': \{/, must: 'robot gaugeTap', mustNot: 'fox routes' },
 	],
-	reach: [{ name: 'gaugeTap', file: 'client/lib/hero/behave.ts', anchor: /^\s*case 'gaugeTap': \{/, must: 'robot gaugeTap', mustNot: 'scene pet' }],
+	reach: [{ name: 'gaugeTap', file: 'client/lib/hero/robot.ts', anchor: /^\s*case 'gaugeTap': \{/, must: 'robot gaugeTap', mustNot: 'scene pet' }],
 };
 function planted(c: Control): string {
 	const lines = readFileSync(join(SITE, c.file), 'utf8').split('\n');

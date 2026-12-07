@@ -485,6 +485,11 @@ export function mount(figure: HTMLElement, off: ModelOff): Handle {
 		let last = 0;
 		let live = false;
 		let step = -1;
+		// First-storm ambient piano cue: fires once after 10 continuous seconds of active rainfall (`rain >= 0.15`)
+		// during the visit's first rain/storm only (home.ts listens for `hero-first-storm`).
+		let firstStormDone = false;
+		let firstRainStarted = false;
+		let firstRainSecs = 0;
 		// The scene's light, told to the page: `--scene-light` (0..1: how bright the sky's and sun's light is; low at
 		// night and in a storm, up for a moment in a flash) and `--scene-warm` (0..1: how much firelight there is), on
 		// the nearest `.hero` (or the figure). Written a few times a second and only on a step one can see; a flash
@@ -532,6 +537,19 @@ export function mount(figure: HTMLElement, off: ModelOff): Handle {
 			calm.ease(frame, dt);
 			frame.time = clock;
 			const weather = weatherAt(clock, spell);
+			if (!firstStormDone) {
+				if (weather.rain >= 0.15) {
+					firstRainStarted = true;
+					firstRainSecs += dt;
+					if (firstRainSecs >= 10) {
+						firstStormDone = true;
+						figure.dispatchEvent(new CustomEvent('hero-first-storm'));
+					}
+				} else {
+					if (firstRainStarted && weather.rain < 0.05) firstStormDone = true;
+					firstRainSecs = 0;
+				}
+			}
 			ambient(frame, clock, weather);
 			wade(frame, clock, weather.pool);
 			frame.weather = weather;

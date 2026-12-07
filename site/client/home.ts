@@ -254,9 +254,9 @@ window.addEventListener(
 	{ passive: true },
 );
 
-// Ambient felt-piano background music (~10 s gentle delayed start, autoplay fallback, persisted mute).
-// Lazy-loaded as its own chunk (`piano.js`) after initial page startup or immediately on button click so
-// `home.js` stays lean on slow mobile networks without changing the ~10 s delayed start or click behavior.
+// Ambient felt-piano background music (one-shot 2-pass piece, triggered once 10 s into the hero's first rain/storm
+// or immediately on button click). Lazy-loaded as its own chunk (`piano.js`) only when needed so `home.js` stays lean
+// and dry page loads never start music unprompted.
 const pianoButtons = [...document.querySelectorAll<HTMLButtonElement>('button.piano-toggle')];
 const pianoTipTpl = document.querySelector<HTMLTemplateElement>('template[data-tip-key="piano"]');
 const pianoAttr = document.querySelector<HTMLElement>('[data-piano]')?.dataset.piano;
@@ -271,7 +271,7 @@ const loadPiano = (): Promise<AmbientPiano | null> => {
 		.then(({ mountAmbientPiano }) => {
 			const inst = mountAmbientPiano({
 				buttons: pianoButtons,
-				delayMs: Math.max(0, 10_000 - performance.now()),
+				autoStart: false,
 				onState: (state) => {
 					const label =
 						state === 'playing'
@@ -308,7 +308,16 @@ for (const b of pianoButtons) {
 		}
 	});
 }
-setTimeout(() => void loadPiano(), 7_500);
+sceneFigure?.addEventListener(
+	'hero-first-storm',
+	() => {
+		if (pianoClicked) return;
+		void loadPiano().then((p) => {
+			if (!pianoClicked) p?.trigger();
+		});
+	},
+	{ once: true },
+);
 const piano = {
 	setExternalPause(paused: boolean) {
 		pianoPaused = paused;
