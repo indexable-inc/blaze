@@ -1012,7 +1012,7 @@ fn opt_data_addr_func_addr_call_indirect_and_code_record_seal_on_hardware() {
 }
 
 #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
-mod std_readiness_tests {
+pub(super) mod std_readiness_tests {
     use super::*;
     use blaze_code::record::{PositionField, PositionPart};
     use blaze_code::unwind::Action;
@@ -1170,7 +1170,7 @@ mod std_readiness_tests {
         }
     }
 
-    fn load_exec_with_syms(mut emitted: Emitted<'static>, extra: &[(Symbol, u64)]) -> (Executable, ()) {
+    pub(in crate::opt) fn load_exec_with_syms(mut emitted: Emitted<'static>, extra: &[(Symbol, u64)]) -> (Executable, ()) {
         struct BoundDeclares;
         impl blaze_tier::record::Declares for BoundDeclares {
             fn declared(&self, t: Target) -> Option<blaze_tier::record::Declare<'_>> {

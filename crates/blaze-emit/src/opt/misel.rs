@@ -4665,6 +4665,42 @@ pub(super) fn emit_direct_call_site_raw(
     sink.last_inst.unwrap_or(MInst(0))
 }
 
+/// Emits the terminating branch after its argument parallel copy. X9 survives frame teardown,
+/// which can use X16 for large stack adjustments.
+pub(super) fn emit_tail_call_site_raw(
+    mfunc: &mut MFunc<'_>,
+    call_mode: CallMode,
+    direct_target: Option<u32>,
+    clobbers: CallClobbers,
+) {
+    let flags = MInstFlags::TERMINATOR.union(MInstFlags::CALL).union(MInstFlags::PINNED);
+    let target_reg = MReg::p(PReg::X9);
+    let branch = match (direct_target, call_mode) {
+        (Some(target), CallMode::DirectBl) => {
+            let branch = mfunc.push_inst(MOp::BExt, flags);
+            mfunc.attach_note(branch, MNoteKind::Reloc { kind: RelocKind::Branch26, target, addend: 0 });
+            branch
+        }
+        (Some(target), CallMode::GotSlot) => {
+            let page = mfunc.push_inst(MOp::Adrp { dst: target_reg }, MInstFlags::PINNED);
+            mfunc.attach_note(page, MNoteKind::Reloc { kind: RelocKind::GotPage21, target, addend: 0 });
+            let load = mfunc.push_inst(
+                MOp::Ldr {
+                    dst: target_reg,
+                    addr: AddrMode::BaseOff { base: target_reg, off: 0 },
+                    size: MemSize::X64,
+                    signed: false,
+                },
+                MInstFlags::MEM_READ.union(MInstFlags::PINNED),
+            );
+            mfunc.attach_note(load, MNoteKind::Reloc { kind: RelocKind::GotPageOff12, target, addend: 0 });
+            mfunc.push_inst(MOp::Br { target: target_reg }, flags)
+        }
+        (None, _) => mfunc.push_inst(MOp::Br { target: target_reg }, flags),
+    };
+    mfunc.attach_note(branch, MNoteKind::CallClobbers { mask: clobbers.clobbered.0 });
+}
+
 /// Shared scalar integer `Add`/`Sub` (with optional RHS immediate `imm12` / negated `imm12`
 /// and narrow-width zero-extension mask) over any [`MInstSink`].
 #[expect(
@@ -4810,6 +4846,18 @@ fn emit_scalar_umulhi_smulhi_sink<'a, S: MInstSink<'a>>(
             &[],
         )
     }
+}
+
+/// Shared scalar integer `Umulhi`/`Smulhi` (with narrow-width sign/zero extension).
+pub(super) fn emit_scalar_umulhi_smulhi_raw(
+    mfunc: &mut MFunc<'_>,
+    dst: VReg,
+    signed: bool,
+    lhs: MReg,
+    rhs: MReg,
+    bits: u32,
+) {
+    let Ok(()) = emit_scalar_umulhi_smulhi_sink(&mut MFuncRefSink::new(mfunc), dst, signed, lhs, rhs, bits);
 }
 
 /// Shared scalar integer `Neg` (`0 - src` with narrow-width mask) over any [`MInstSink`].
@@ -5989,6 +6037,548 @@ fn emit_scalar_load_sink<'a, S: MInstSink<'a>>(
     } else {
         sink.emit_inst(MOp::Ldr { dst: MReg::V(dst), addr, size, signed: false }, mflags, vol_notes)
     }
+}
+
+/// Extracts the little-endian scalar halves of a Q register.
+pub(super) fn emit_i128_unpack_raw(mfunc: &mut MFunc<'_>, (lo, hi): (VReg, VReg), q: MReg) {
+    for (lane, dst) in [(0, lo), (1, hi)] {
+        mfunc.push_inst(
+            MOp::VecAlu { op: VecAluOp::UmovLane { lane }, dst: MReg::V(dst), rn: q, rm: None, elem_size: 3 },
+            MInstFlags::NONE,
+        );
+    }
+}
+
+/// Packs a scalar pair into a Q register for memory and bitcast consumers.
+pub(super) fn emit_i128_pack_raw(mfunc: &mut MFunc<'_>, dst: VReg, (lo, hi): (MReg, MReg)) {
+    mfunc.push_inst(
+        MOp::VecAlu { op: VecAluOp::DupGen, dst: MReg::V(dst), rn: lo, rm: None, elem_size: 3 },
+        MInstFlags::NONE,
+    );
+    mfunc.push_inst(
+        MOp::VecAlu { op: VecAluOp::InsGpr { lane: 1 }, dst: MReg::V(dst), rn: hi, rm: None, elem_size: 3 },
+        MInstFlags::NONE,
+    );
+}
+
+/// Shared pair ALU and modulo-128 shifts for both instruction selectors.
+pub(super) fn emit_i128_alu_raw(
+    mfunc: &mut MFunc<'_>,
+    next_vflag: &mut u32,
+    (dst_lo, dst_hi): (VReg, VReg),
+    op: Op,
+    (a_lo, a_hi): (MReg, MReg),
+    (b_lo, b_hi): (MReg, MReg),
+    const_k: Option<u64>,
+) {
+        match op {
+            Op::Add | Op::Sub => {
+                let is_sub = op == Op::Sub;
+                let lo_op = if is_sub {
+                    MOp::SubReg {
+                        dst: MReg::V(dst_lo),
+                        rn: a_lo,
+                        rm: b_lo,
+                        shift: None,
+                        wide: true,
+                        sets_flags: true,
+                    }
+                } else {
+                    MOp::AddReg {
+                        dst: MReg::V(dst_lo),
+                        rn: a_lo,
+                        rm: b_lo,
+                        shift: None,
+                        wide: true,
+                        sets_flags: true,
+                    }
+                };
+                let (_, vf) = push_i128_flag_writer(mfunc, next_vflag,lo_op, MInstFlags::NONE);
+                let mi_hi = mfunc.push_inst(
+                    MOp::CarryAddSub {
+                        dst: MReg::V(dst_hi),
+                        rn: a_hi,
+                        rm: b_hi,
+                        is_sub,
+                        sets_flags: false,
+                    },
+                    MInstFlags::NONE,
+                );
+                mfunc.set_vflag_use(mi_hi, vf);
+            }
+            Op::Neg => {
+                let (_, vf) = push_i128_flag_writer(mfunc, next_vflag,
+                    MOp::SubReg {
+                        dst: MReg::V(dst_lo),
+                        rn: MReg::XZR,
+                        rm: a_lo,
+                        shift: None,
+                        wide: true,
+                        sets_flags: true,
+                    },
+                    MInstFlags::NONE,
+                );
+                let mi_hi = mfunc.push_inst(
+                    MOp::CarryAddSub {
+                        dst: MReg::V(dst_hi),
+                        rn: MReg::XZR,
+                        rm: a_hi,
+                        is_sub: true,
+                        sets_flags: false,
+                    },
+                    MInstFlags::NONE,
+                );
+                mfunc.set_vflag_use(mi_hi, vf);
+            }
+            Op::And | Op::Or | Op::Xor => {
+                let kind = match op {
+                    Op::And => LogicalKind::And,
+                    Op::Or => LogicalKind::Orr,
+                    _ => LogicalKind::Eor,
+                };
+                mfunc.push_inst(
+                    MOp::LogicalReg {
+                        dst: MReg::V(dst_lo),
+                        rn: a_lo,
+                        rm: b_lo,
+                        shift: None,
+                        invert_rm: false,
+                        kind,
+                        wide: true,
+                    },
+                    MInstFlags::NONE,
+                );
+                mfunc.push_inst(
+                    MOp::LogicalReg {
+                        dst: MReg::V(dst_hi),
+                        rn: a_hi,
+                        rm: b_hi,
+                        shift: None,
+                        invert_rm: false,
+                        kind,
+                        wide: true,
+                    },
+                    MInstFlags::NONE,
+                );
+            }
+            Op::Not => {
+                mfunc.push_inst(
+                    MOp::Mvn { dst: MReg::V(dst_lo), rm: a_lo, shift: None, wide: true },
+                    MInstFlags::NONE,
+                );
+                mfunc.push_inst(
+                    MOp::Mvn { dst: MReg::V(dst_hi), rm: a_hi, shift: None, wide: true },
+                    MInstFlags::NONE,
+                );
+            }
+            Op::Mul => {
+                mfunc.push_inst(
+                    MOp::Mul { dst: MReg::V(dst_lo), rn: a_lo, rm: b_lo, wide: true },
+                    MInstFlags::NONE,
+                );
+                let hi0 = mfunc.alloc_vreg(VRegClass::Gpr64);
+                mfunc.push_inst(
+                    MOp::Umulh { dst: MReg::V(hi0), rn: a_lo, rm: b_lo },
+                    MInstFlags::NONE,
+                );
+                let hi1 = mfunc.alloc_vreg(VRegClass::Gpr64);
+                mfunc.push_inst(
+                    MOp::Madd {
+                        dst: MReg::V(hi1),
+                        rn: a_lo,
+                        rm: b_hi,
+                        ra: MReg::V(hi0),
+                        wide: true,
+                    },
+                    MInstFlags::NONE,
+                );
+                mfunc.push_inst(
+                    MOp::Madd {
+                        dst: MReg::V(dst_hi),
+                        rn: a_hi,
+                        rm: b_lo,
+                        ra: MReg::V(hi1),
+                        wide: true,
+                    },
+                    MInstFlags::NONE,
+                );
+            }
+            Op::Shl | Op::Lshr | Op::Ashr => {
+                if let Some(k) = const_k {
+                    let k_u8 = u8::try_from(k).unwrap_or(0);
+                    if k_u8 == 0 {
+                        mfunc.push_inst(
+                            MOp::Mov { dst: MReg::V(dst_lo), src: a_lo, wide: true },
+                            MInstFlags::NONE,
+                        );
+                        mfunc.push_inst(
+                            MOp::Mov { dst: MReg::V(dst_hi), src: a_hi, wide: true },
+                            MInstFlags::NONE,
+                        );
+                    } else if op == Op::Shl {
+                        if k_u8 < 64 {
+                            mfunc.push_inst(
+                                MOp::Ubfm {
+                                    dst: MReg::V(dst_lo),
+                                    rn: a_lo,
+                                    immr: 64 - k_u8,
+                                    imms: 63 - k_u8,
+                                    wide: true,
+                                },
+                                MInstFlags::NONE,
+                            );
+                            mfunc.push_inst(
+                                MOp::Extr {
+                                    dst: MReg::V(dst_hi),
+                                    rn: a_hi,
+                                    rm: a_lo,
+                                    lsb: 64 - k_u8,
+                                    wide: true,
+                                },
+                                MInstFlags::NONE,
+                            );
+                        } else {
+                            mfunc.push_inst(
+                                MOp::MovImm { dst: MReg::V(dst_lo), imm: 0, wide: true },
+                                MInstFlags::REMATERIALIZABLE,
+                            );
+                            let rem = k_u8 - 64;
+                            if rem == 0 {
+                                mfunc.push_inst(
+                                    MOp::Mov { dst: MReg::V(dst_hi), src: a_lo, wide: true },
+                                    MInstFlags::NONE,
+                                );
+                            } else {
+                                mfunc.push_inst(
+                                    MOp::Ubfm {
+                                        dst: MReg::V(dst_hi),
+                                        rn: a_lo,
+                                        immr: 64 - rem,
+                                        imms: 63 - rem,
+                                        wide: true,
+                                    },
+                                    MInstFlags::NONE,
+                                );
+                            }
+                        }
+                    } else {
+                        let is_signed = op == Op::Ashr;
+                        if k_u8 < 64 {
+                            mfunc.push_inst(
+                                MOp::Extr {
+                                    dst: MReg::V(dst_lo),
+                                    rn: a_hi,
+                                    rm: a_lo,
+                                    lsb: k_u8,
+                                    wide: true,
+                                },
+                                MInstFlags::NONE,
+                            );
+                            let hi_op = if is_signed {
+                                MOp::Sbfm { dst: MReg::V(dst_hi), rn: a_hi, immr: k_u8, imms: 63, wide: true }
+                            } else {
+                                MOp::Ubfm { dst: MReg::V(dst_hi), rn: a_hi, immr: k_u8, imms: 63, wide: true }
+                            };
+                            mfunc.push_inst(hi_op, MInstFlags::NONE);
+                        } else {
+                            let rem = k_u8 - 64;
+                            if rem == 0 {
+                                mfunc.push_inst(
+                                    MOp::Mov { dst: MReg::V(dst_lo), src: a_hi, wide: true },
+                                    MInstFlags::NONE,
+                                );
+                            } else if is_signed {
+                                mfunc.push_inst(
+                                    MOp::Sbfm { dst: MReg::V(dst_lo), rn: a_hi, immr: rem, imms: 63, wide: true },
+                                    MInstFlags::NONE,
+                                );
+                            } else {
+                                mfunc.push_inst(
+                                    MOp::Ubfm { dst: MReg::V(dst_lo), rn: a_hi, immr: rem, imms: 63, wide: true },
+                                    MInstFlags::NONE,
+                                );
+                            }
+                            if is_signed {
+                                mfunc.push_inst(
+                                    MOp::Sbfm { dst: MReg::V(dst_hi), rn: a_hi, immr: 63, imms: 63, wide: true },
+                                    MInstFlags::NONE,
+                                );
+                            } else {
+                                mfunc.push_inst(
+                                    MOp::MovImm { dst: MReg::V(dst_hi), imm: 0, wide: true },
+                                    MInstFlags::REMATERIALIZABLE,
+                                );
+                            }
+                        }
+                    }
+                    return;
+                }
+
+                // Variable 128-bit shift using `inv = ~s` identity (`(x >> 1) >> (~s & 63)` is 0 when s&63 == 0).
+                let sr = b_lo;
+                let inv_s = mfunc.alloc_vreg(VRegClass::Gpr64);
+                mfunc.push_inst(
+                    MOp::Mvn { dst: MReg::V(inv_s), rm: sr, shift: None, wide: true },
+                    MInstFlags::NONE,
+                );
+                if op == Op::Shl {
+                    let lo_small = mfunc.alloc_vreg(VRegClass::Gpr64);
+                    mfunc.push_inst(
+                        MOp::ShiftVar { dst: MReg::V(lo_small), rn: a_lo, rm: sr, kind: ShiftKind::Lsl, wide: true },
+                        MInstFlags::NONE,
+                    );
+                    let hi_sh = mfunc.alloc_vreg(VRegClass::Gpr64);
+                    mfunc.push_inst(
+                        MOp::ShiftVar { dst: MReg::V(hi_sh), rn: a_hi, rm: sr, kind: ShiftKind::Lsl, wide: true },
+                        MInstFlags::NONE,
+                    );
+                    let carry1 = mfunc.alloc_vreg(VRegClass::Gpr64);
+                    mfunc.push_inst(
+                        MOp::Ubfm { dst: MReg::V(carry1), rn: a_lo, immr: 1, imms: 63, wide: true },
+                        MInstFlags::NONE,
+                    );
+                    let carry = mfunc.alloc_vreg(VRegClass::Gpr64);
+                    mfunc.push_inst(
+                        MOp::ShiftVar {
+                            dst: MReg::V(carry),
+                            rn: MReg::V(carry1),
+                            rm: MReg::V(inv_s),
+                            kind: ShiftKind::Lsr,
+                            wide: true,
+                        },
+                        MInstFlags::NONE,
+                    );
+                    let hi_small = mfunc.alloc_vreg(VRegClass::Gpr64);
+                    mfunc.push_inst(
+                        MOp::LogicalReg {
+                            dst: MReg::V(hi_small),
+                            rn: MReg::V(hi_sh),
+                            rm: MReg::V(carry),
+                            shift: None,
+                            invert_rm: false,
+                            kind: LogicalKind::Orr,
+                            wide: true,
+                        },
+                        MInstFlags::NONE,
+                    );
+                    let (_, vf) = push_i128_flag_writer(mfunc, next_vflag,
+                        MOp::TstImm { rn: sr, imm: 64, wide: true },
+                        MInstFlags::NONE,
+                    );
+                    let m0 = mfunc.push_inst(
+                        MOp::Csel {
+                            dst: MReg::V(dst_lo),
+                            rn: MReg::XZR,
+                            rm: MReg::V(lo_small),
+                            cond: MCond::Ne,
+                            wide: true,
+                        },
+                        MInstFlags::NONE,
+                    );
+                    mfunc.set_vflag_use(m0, vf);
+                    let m1 = mfunc.push_inst(
+                        MOp::Csel {
+                            dst: MReg::V(dst_hi),
+                            rn: MReg::V(lo_small),
+                            rm: MReg::V(hi_small),
+                            cond: MCond::Ne,
+                            wide: true,
+                        },
+                        MInstFlags::NONE,
+                    );
+                    mfunc.set_vflag_use(m1, vf);
+                } else {
+                    let is_signed = op == Op::Ashr;
+                    let lo_sh = mfunc.alloc_vreg(VRegClass::Gpr64);
+                    mfunc.push_inst(
+                        MOp::ShiftVar { dst: MReg::V(lo_sh), rn: a_lo, rm: sr, kind: ShiftKind::Lsr, wide: true },
+                        MInstFlags::NONE,
+                    );
+                    let hi_small = mfunc.alloc_vreg(VRegClass::Gpr64);
+                    mfunc.push_inst(
+                        MOp::ShiftVar {
+                            dst: MReg::V(hi_small),
+                            rn: a_hi,
+                            rm: sr,
+                            kind: if is_signed { ShiftKind::Asr } else { ShiftKind::Lsr },
+                            wide: true,
+                        },
+                        MInstFlags::NONE,
+                    );
+                    let carry1 = mfunc.alloc_vreg(VRegClass::Gpr64);
+                    mfunc.push_inst(
+                        MOp::Ubfm { dst: MReg::V(carry1), rn: a_hi, immr: 63, imms: 62, wide: true },
+                        MInstFlags::NONE,
+                    );
+                    let carry = mfunc.alloc_vreg(VRegClass::Gpr64);
+                    mfunc.push_inst(
+                        MOp::ShiftVar {
+                            dst: MReg::V(carry),
+                            rn: MReg::V(carry1),
+                            rm: MReg::V(inv_s),
+                            kind: ShiftKind::Lsl,
+                            wide: true,
+                        },
+                        MInstFlags::NONE,
+                    );
+                    let lo_small = mfunc.alloc_vreg(VRegClass::Gpr64);
+                    mfunc.push_inst(
+                        MOp::LogicalReg {
+                            dst: MReg::V(lo_small),
+                            rn: MReg::V(lo_sh),
+                            rm: MReg::V(carry),
+                            shift: None,
+                            invert_rm: false,
+                            kind: LogicalKind::Orr,
+                            wide: true,
+                        },
+                        MInstFlags::NONE,
+                    );
+                    let hi_big = if is_signed {
+                        let sgn = mfunc.alloc_vreg(VRegClass::Gpr64);
+                        mfunc.push_inst(
+                            MOp::Sbfm { dst: MReg::V(sgn), rn: a_hi, immr: 63, imms: 63, wide: true },
+                            MInstFlags::NONE,
+                        );
+                        MReg::V(sgn)
+                    } else {
+                        MReg::XZR
+                    };
+                    let (_, vf) = push_i128_flag_writer(mfunc, next_vflag,
+                        MOp::TstImm { rn: sr, imm: 64, wide: true },
+                        MInstFlags::NONE,
+                    );
+                    let m0 = mfunc.push_inst(
+                        MOp::Csel {
+                            dst: MReg::V(dst_lo),
+                            rn: MReg::V(hi_small),
+                            rm: MReg::V(lo_small),
+                            cond: MCond::Ne,
+                            wide: true,
+                        },
+                        MInstFlags::NONE,
+                    );
+                    mfunc.set_vflag_use(m0, vf);
+                    let m1 = mfunc.push_inst(
+                        MOp::Csel {
+                            dst: MReg::V(dst_hi),
+                            rn: hi_big,
+                            rm: MReg::V(hi_small),
+                            cond: MCond::Ne,
+                            wide: true,
+                        },
+                        MInstFlags::NONE,
+                    );
+                    mfunc.set_vflag_use(m1, vf);
+                }
+            }
+            _ => unreachable!("shared I128 ALU receives a supported operation")
+        }
+}
+
+fn push_i128_flag_writer(mfunc: &mut MFunc<'_>, next_vflag: &mut u32, op: MOp, flags: MInstFlags) -> (MInst, u32) {
+    let vf = *next_vflag;
+    *next_vflag = next_vflag.saturating_add(1);
+    let mi = mfunc.push_inst(op, flags);
+    mfunc.set_vflag_def(mi, vf);
+    (mi, vf)
+}
+
+/// Shared full-width equality and signed/unsigned ordered comparison.
+pub(super) fn emit_i128_icmp_flags_raw(
+    mfunc: &mut MFunc<'_>,
+    next_vflag: &mut u32,
+    cond: IntCond,
+    (a_lo, a_hi): (MReg, MReg),
+    (b_lo, b_hi): (MReg, MReg),
+) -> (u32, MCond) {
+            if matches!(cond, IntCond::Eq | IntCond::Ne) {
+                let t0 = mfunc.alloc_vreg(VRegClass::Gpr64);
+                mfunc.push_inst(
+                    MOp::LogicalReg {
+                        dst: MReg::V(t0),
+                        rn: a_lo,
+                        rm: b_lo,
+                        shift: None,
+                        invert_rm: false,
+                        kind: LogicalKind::Eor,
+                        wide: true,
+                    },
+                    MInstFlags::NONE,
+                );
+                let t1 = mfunc.alloc_vreg(VRegClass::Gpr64);
+                mfunc.push_inst(
+                    MOp::LogicalReg {
+                        dst: MReg::V(t1),
+                        rn: a_hi,
+                        rm: b_hi,
+                        shift: None,
+                        invert_rm: false,
+                        kind: LogicalKind::Eor,
+                        wide: true,
+                    },
+                    MInstFlags::NONE,
+                );
+                let t2 = mfunc.alloc_vreg(VRegClass::Gpr64);
+                mfunc.push_inst(
+                    MOp::LogicalReg {
+                        dst: MReg::V(t2),
+                        rn: MReg::V(t0),
+                        rm: MReg::V(t1),
+                        shift: None,
+                        invert_rm: false,
+                        kind: LogicalKind::Orr,
+                        wide: true,
+                    },
+                    MInstFlags::NONE,
+                );
+                let (_, vf) = push_i128_flag_writer(mfunc, next_vflag,
+                    MOp::CmpImm { rn: MReg::V(t2), imm12: 0, shift12: false, wide: true },
+                    MInstFlags::NONE,
+                );
+                return (vf, int_cond_to_mcond(cond));
+            }
+            // Ordered 128-bit comparison via `subs xzr, lhs_lo, rhs_lo; sbcs xzr, lhs_hi, rhs_hi`.
+            // Swap operands for `>` / `<=` so we only ever test `<` (`Lo`/`Lt`) or `>=` (`Hs`/`Ge`),
+            // avoiding dependence on `Z` (which only reflects the high 64 bits after `sbcs`).
+            let ((lhs_lo, lhs_hi), (rhs_lo, rhs_hi), mc) = match cond {
+                IntCond::Ult => ((a_lo, a_hi), (b_lo, b_hi), MCond::Lo),
+                IntCond::Uge => ((a_lo, a_hi), (b_lo, b_hi), MCond::Hs),
+                IntCond::Ugt => ((b_lo, b_hi), (a_lo, a_hi), MCond::Lo),
+                IntCond::Ule => ((b_lo, b_hi), (a_lo, a_hi), MCond::Hs),
+                IntCond::Slt => ((a_lo, a_hi), (b_lo, b_hi), MCond::Lt),
+                IntCond::Sge => ((a_lo, a_hi), (b_lo, b_hi), MCond::Ge),
+                IntCond::Sgt => ((b_lo, b_hi), (a_lo, a_hi), MCond::Lt),
+                IntCond::Sle => ((b_lo, b_hi), (a_lo, a_hi), MCond::Ge),
+                IntCond::Eq => ((a_lo, a_hi), (b_lo, b_hi), MCond::Eq),
+                IntCond::Ne => ((a_lo, a_hi), (b_lo, b_hi), MCond::Ne),
+            };
+            let (_, vf1) = push_i128_flag_writer(mfunc, next_vflag,
+                MOp::SubReg {
+                    dst: MReg::XZR,
+                    rn: lhs_lo,
+                    rm: rhs_lo,
+                    shift: None,
+                    wide: true,
+                    sets_flags: true,
+                },
+                MInstFlags::NONE,
+            );
+            let vf2 = *next_vflag;
+            *next_vflag = next_vflag.saturating_add(1);
+            let mi2 = mfunc.push_inst(
+                MOp::CarryAddSub {
+                    dst: MReg::XZR,
+                    rn: lhs_hi,
+                    rm: rhs_hi,
+                    is_sub: true,
+                    sets_flags: true,
+                },
+                MInstFlags::NONE,
+            );
+            mfunc.set_vflag_use(mi2, vf1);
+            mfunc.set_vflag_def(mi2, vf2);
+            (vf2, mc)
 }
 
 /// Shared scalar `Load` (masking `I1` to low bit and attaching `MNoteKind::Volatile`).
@@ -7822,95 +8412,11 @@ impl<'a, 'v, 's, 'id> Selector<'a, 'v, 's, 'id> {
         let mut c = cond;
         let op_ty = self.view.ty(a_val);
         if op_ty == Ty::I128 {
-            let (a_lo, a_hi) = self.get_i128_pair(a_val, true);
-            let (b_lo, b_hi) = self.get_i128_pair(b_val, true);
-            if matches!(c, IntCond::Eq | IntCond::Ne) {
-                let t0 = self.mfunc.alloc_vreg(VRegClass::Gpr64);
-                self.push_op(
-                    MOp::LogicalReg {
-                        dst: MReg::V(t0),
-                        rn: a_lo,
-                        rm: b_lo,
-                        shift: None,
-                        invert_rm: false,
-                        kind: LogicalKind::Eor,
-                        wide: true,
-                    },
-                    MInstFlags::NONE,
-                );
-                let t1 = self.mfunc.alloc_vreg(VRegClass::Gpr64);
-                self.push_op(
-                    MOp::LogicalReg {
-                        dst: MReg::V(t1),
-                        rn: a_hi,
-                        rm: b_hi,
-                        shift: None,
-                        invert_rm: false,
-                        kind: LogicalKind::Eor,
-                        wide: true,
-                    },
-                    MInstFlags::NONE,
-                );
-                let t2 = self.mfunc.alloc_vreg(VRegClass::Gpr64);
-                self.push_op(
-                    MOp::LogicalReg {
-                        dst: MReg::V(t2),
-                        rn: MReg::V(t0),
-                        rm: MReg::V(t1),
-                        shift: None,
-                        invert_rm: false,
-                        kind: LogicalKind::Orr,
-                        wide: true,
-                    },
-                    MInstFlags::NONE,
-                );
-                let (_, vf) = self.push_flag_writer(
-                    MOp::CmpImm { rn: MReg::V(t2), imm12: 0, shift12: false, wide: true },
-                    MInstFlags::NONE,
-                );
-                return (vf, int_cond_to_mcond(c), None);
-            }
-            // Ordered 128-bit comparison via `subs xzr, lhs_lo, rhs_lo; sbcs xzr, lhs_hi, rhs_hi`.
-            // Swap operands for `>` / `<=` so we only ever test `<` (`Lo`/`Lt`) or `>=` (`Hs`/`Ge`),
-            // avoiding dependence on `Z` (which only reflects the high 64 bits after `sbcs`).
-            let ((lhs_lo, lhs_hi), (rhs_lo, rhs_hi), mc) = match c {
-                IntCond::Ult => ((a_lo, a_hi), (b_lo, b_hi), MCond::Lo),
-                IntCond::Uge => ((a_lo, a_hi), (b_lo, b_hi), MCond::Hs),
-                IntCond::Ugt => ((b_lo, b_hi), (a_lo, a_hi), MCond::Lo),
-                IntCond::Ule => ((b_lo, b_hi), (a_lo, a_hi), MCond::Hs),
-                IntCond::Slt => ((a_lo, a_hi), (b_lo, b_hi), MCond::Lt),
-                IntCond::Sge => ((a_lo, a_hi), (b_lo, b_hi), MCond::Ge),
-                IntCond::Sgt => ((b_lo, b_hi), (a_lo, a_hi), MCond::Lt),
-                IntCond::Sle => ((b_lo, b_hi), (a_lo, a_hi), MCond::Ge),
-                IntCond::Eq => ((a_lo, a_hi), (b_lo, b_hi), MCond::Eq),
-                IntCond::Ne => ((a_lo, a_hi), (b_lo, b_hi), MCond::Ne),
-            };
-            let (_, vf1) = self.push_flag_writer(
-                MOp::SubReg {
-                    dst: MReg::XZR,
-                    rn: lhs_lo,
-                    rm: rhs_lo,
-                    shift: None,
-                    wide: true,
-                    sets_flags: true,
-                },
-                MInstFlags::NONE,
-            );
-            let vf2 = self.alloc_vflag();
+            let ar = self.get_i128_pair(a_val, true);
+            let br = self.get_i128_pair(b_val, true);
             self.live_cmp = None;
-            let mi2 = self.push_op(
-                MOp::CarryAddSub {
-                    dst: MReg::XZR,
-                    rn: lhs_hi,
-                    rm: rhs_hi,
-                    is_sub: true,
-                    sets_flags: true,
-                },
-                MInstFlags::NONE,
-            );
-            self.mfunc.set_vflag_use(mi2, vf1);
-            self.mfunc.set_vflag_def(mi2, vf2);
-            return (vf2, mc, None);
+            let (vf, mc) = emit_i128_icmp_flags_raw(&mut self.mfunc, &mut self.next_vflag, c, ar, br);
+            return (vf, mc, None);
         }
 
         let bits = int_bits(op_ty);
@@ -8255,26 +8761,7 @@ impl<'a, 'v, 's, 'id> Selector<'a, 'v, 's, 'id> {
             let q = self.get_val(val, false);
             let lo = self.mfunc.alloc_vreg(VRegClass::Gpr64);
             let hi = self.mfunc.alloc_vreg(VRegClass::Gpr64);
-            self.push_op(
-                MOp::VecAlu {
-                    op: VecAluOp::UmovLane { lane: 0 },
-                    dst: MReg::V(lo),
-                    rn: q,
-                    rm: None,
-                    elem_size: 3,
-                },
-                MInstFlags::NONE,
-            );
-            self.push_op(
-                MOp::VecAlu {
-                    op: VecAluOp::UmovLane { lane: 1 },
-                    dst: MReg::V(hi),
-                    rn: q,
-                    rm: None,
-                    elem_size: 3,
-                },
-                MInstFlags::NONE,
-            );
+            emit_i128_unpack_raw(&mut self.mfunc, (lo, hi), q);
             return (MReg::V(lo), MReg::V(hi));
         }
         let (lo, hi) = self.alloc_i128_pair(idx);
@@ -8283,433 +8770,23 @@ impl<'a, 'v, 's, 'id> Selector<'a, 'v, 's, 'id> {
 
     /// Lowers a `Ty::I128` scalar-pair ALU or shift instruction.
     fn lower_i128_alu(&mut self, inst: usize, op: Op, a: Value, b_opt: Option<Value>) {
-        let (a_lo, a_hi) = self.get_i128_pair(a, true);
-        match op {
-            Op::Add | Op::Sub => {
-                let b = b_opt.unwrap_or(a);
-                let (b_lo, b_hi) = self.get_i128_pair(b, true);
-                let (dst_lo, dst_hi) = self.alloc_i128_pair(inst);
-                let is_sub = op == Op::Sub;
-                let lo_op = if is_sub {
-                    MOp::SubReg {
-                        dst: MReg::V(dst_lo),
-                        rn: a_lo,
-                        rm: b_lo,
-                        shift: None,
-                        wide: true,
-                        sets_flags: true,
-                    }
-                } else {
-                    MOp::AddReg {
-                        dst: MReg::V(dst_lo),
-                        rn: a_lo,
-                        rm: b_lo,
-                        shift: None,
-                        wide: true,
-                        sets_flags: true,
-                    }
-                };
-                let (_, vf) = self.push_flag_writer(lo_op, MInstFlags::NONE);
-                let mi_hi = self.push_op(
-                    MOp::CarryAddSub {
-                        dst: MReg::V(dst_hi),
-                        rn: a_hi,
-                        rm: b_hi,
-                        is_sub,
-                        sets_flags: false,
-                    },
-                    MInstFlags::NONE,
-                );
-                self.mfunc.set_vflag_use(mi_hi, vf);
-            }
-            Op::Neg => {
-                let (dst_lo, dst_hi) = self.alloc_i128_pair(inst);
-                let (_, vf) = self.push_flag_writer(
-                    MOp::SubReg {
-                        dst: MReg::V(dst_lo),
-                        rn: MReg::XZR,
-                        rm: a_lo,
-                        shift: None,
-                        wide: true,
-                        sets_flags: true,
-                    },
-                    MInstFlags::NONE,
-                );
-                let mi_hi = self.push_op(
-                    MOp::CarryAddSub {
-                        dst: MReg::V(dst_hi),
-                        rn: MReg::XZR,
-                        rm: a_hi,
-                        is_sub: true,
-                        sets_flags: false,
-                    },
-                    MInstFlags::NONE,
-                );
-                self.mfunc.set_vflag_use(mi_hi, vf);
-            }
-            Op::And | Op::Or | Op::Xor => {
-                let b = b_opt.unwrap_or(a);
-                let (b_lo, b_hi) = self.get_i128_pair(b, true);
-                let (dst_lo, dst_hi) = self.alloc_i128_pair(inst);
-                let kind = match op {
-                    Op::And => LogicalKind::And,
-                    Op::Or => LogicalKind::Orr,
-                    _ => LogicalKind::Eor,
-                };
-                self.push_op(
-                    MOp::LogicalReg {
-                        dst: MReg::V(dst_lo),
-                        rn: a_lo,
-                        rm: b_lo,
-                        shift: None,
-                        invert_rm: false,
-                        kind,
-                        wide: true,
-                    },
-                    MInstFlags::NONE,
-                );
-                self.push_op(
-                    MOp::LogicalReg {
-                        dst: MReg::V(dst_hi),
-                        rn: a_hi,
-                        rm: b_hi,
-                        shift: None,
-                        invert_rm: false,
-                        kind,
-                        wide: true,
-                    },
-                    MInstFlags::NONE,
-                );
-            }
-            Op::Not => {
-                let (dst_lo, dst_hi) = self.alloc_i128_pair(inst);
-                self.push_op(
-                    MOp::Mvn { dst: MReg::V(dst_lo), rm: a_lo, shift: None, wide: true },
-                    MInstFlags::NONE,
-                );
-                self.push_op(
-                    MOp::Mvn { dst: MReg::V(dst_hi), rm: a_hi, shift: None, wide: true },
-                    MInstFlags::NONE,
-                );
-            }
-            Op::Mul => {
-                let b = b_opt.unwrap_or(a);
-                let (b_lo, b_hi) = self.get_i128_pair(b, true);
-                let (dst_lo, dst_hi) = self.alloc_i128_pair(inst);
-                self.push_op(
-                    MOp::Mul { dst: MReg::V(dst_lo), rn: a_lo, rm: b_lo, wide: true },
-                    MInstFlags::NONE,
-                );
-                let hi0 = self.mfunc.alloc_vreg(VRegClass::Gpr64);
-                self.push_op(
-                    MOp::Umulh { dst: MReg::V(hi0), rn: a_lo, rm: b_lo },
-                    MInstFlags::NONE,
-                );
-                let hi1 = self.mfunc.alloc_vreg(VRegClass::Gpr64);
-                self.push_op(
-                    MOp::Madd {
-                        dst: MReg::V(hi1),
-                        rn: a_lo,
-                        rm: b_hi,
-                        ra: MReg::V(hi0),
-                        wide: true,
-                    },
-                    MInstFlags::NONE,
-                );
-                self.push_op(
-                    MOp::Madd {
-                        dst: MReg::V(dst_hi),
-                        rn: a_hi,
-                        rm: b_lo,
-                        ra: MReg::V(hi1),
-                        wide: true,
-                    },
-                    MInstFlags::NONE,
-                );
-            }
-            Op::Shl | Op::Lshr | Op::Ashr => {
-                let b = b_opt.unwrap_or(a);
-                let const_k = if self.view.ty(b) == Ty::I128 {
-                    self.inst_lower.const_i128s().get(b.index()).copied().flatten().map(|(lo, _)| lo & 127)
-                } else {
-                    self.inst_sel.const_u64s().get(b.index()).copied().flatten().map(|v| v & 127)
-                };
-                if let Some(k) = const_k {
-                    let k_u8 = u8::try_from(k).unwrap_or(0);
-                    let (dst_lo, dst_hi) = self.alloc_i128_pair(inst);
-                    if k_u8 == 0 {
-                        self.push_op(
-                            MOp::Mov { dst: MReg::V(dst_lo), src: a_lo, wide: true },
-                            MInstFlags::NONE,
-                        );
-                        self.push_op(
-                            MOp::Mov { dst: MReg::V(dst_hi), src: a_hi, wide: true },
-                            MInstFlags::NONE,
-                        );
-                    } else if op == Op::Shl {
-                        if k_u8 < 64 {
-                            self.push_op(
-                                MOp::Ubfm {
-                                    dst: MReg::V(dst_lo),
-                                    rn: a_lo,
-                                    immr: 64 - k_u8,
-                                    imms: 63 - k_u8,
-                                    wide: true,
-                                },
-                                MInstFlags::NONE,
-                            );
-                            self.push_op(
-                                MOp::Extr {
-                                    dst: MReg::V(dst_hi),
-                                    rn: a_hi,
-                                    rm: a_lo,
-                                    lsb: 64 - k_u8,
-                                    wide: true,
-                                },
-                                MInstFlags::NONE,
-                            );
-                        } else {
-                            self.push_op(
-                                MOp::MovImm { dst: MReg::V(dst_lo), imm: 0, wide: true },
-                                MInstFlags::REMATERIALIZABLE,
-                            );
-                            let rem = k_u8 - 64;
-                            if rem == 0 {
-                                self.push_op(
-                                    MOp::Mov { dst: MReg::V(dst_hi), src: a_lo, wide: true },
-                                    MInstFlags::NONE,
-                                );
-                            } else {
-                                self.push_op(
-                                    MOp::Ubfm {
-                                        dst: MReg::V(dst_hi),
-                                        rn: a_lo,
-                                        immr: 64 - rem,
-                                        imms: 63 - rem,
-                                        wide: true,
-                                    },
-                                    MInstFlags::NONE,
-                                );
-                            }
-                        }
-                    } else {
-                        let is_signed = op == Op::Ashr;
-                        if k_u8 < 64 {
-                            self.push_op(
-                                MOp::Extr {
-                                    dst: MReg::V(dst_lo),
-                                    rn: a_hi,
-                                    rm: a_lo,
-                                    lsb: k_u8,
-                                    wide: true,
-                                },
-                                MInstFlags::NONE,
-                            );
-                            let hi_op = if is_signed {
-                                MOp::Sbfm { dst: MReg::V(dst_hi), rn: a_hi, immr: k_u8, imms: 63, wide: true }
-                            } else {
-                                MOp::Ubfm { dst: MReg::V(dst_hi), rn: a_hi, immr: k_u8, imms: 63, wide: true }
-                            };
-                            self.push_op(hi_op, MInstFlags::NONE);
-                        } else {
-                            let rem = k_u8 - 64;
-                            if rem == 0 {
-                                self.push_op(
-                                    MOp::Mov { dst: MReg::V(dst_lo), src: a_hi, wide: true },
-                                    MInstFlags::NONE,
-                                );
-                            } else if is_signed {
-                                self.push_op(
-                                    MOp::Sbfm { dst: MReg::V(dst_lo), rn: a_hi, immr: rem, imms: 63, wide: true },
-                                    MInstFlags::NONE,
-                                );
-                            } else {
-                                self.push_op(
-                                    MOp::Ubfm { dst: MReg::V(dst_lo), rn: a_hi, immr: rem, imms: 63, wide: true },
-                                    MInstFlags::NONE,
-                                );
-                            }
-                            if is_signed {
-                                self.push_op(
-                                    MOp::Sbfm { dst: MReg::V(dst_hi), rn: a_hi, immr: 63, imms: 63, wide: true },
-                                    MInstFlags::NONE,
-                                );
-                            } else {
-                                self.push_op(
-                                    MOp::MovImm { dst: MReg::V(dst_hi), imm: 0, wide: true },
-                                    MInstFlags::REMATERIALIZABLE,
-                                );
-                            }
-                        }
-                    }
-                    return;
-                }
-
-                // Variable 128-bit shift using `inv = ~s` identity (`(x >> 1) >> (~s & 63)` is 0 when s&63 == 0).
-                let sr = if self.view.ty(b) == Ty::I128 {
-                    self.get_i128_pair(b, true).0
-                } else {
-                    self.get_val(b, true)
-                };
-                let (dst_lo, dst_hi) = self.alloc_i128_pair(inst);
-                let inv_s = self.mfunc.alloc_vreg(VRegClass::Gpr64);
-                self.push_op(
-                    MOp::Mvn { dst: MReg::V(inv_s), rm: sr, shift: None, wide: true },
-                    MInstFlags::NONE,
-                );
-                if op == Op::Shl {
-                    let lo_small = self.mfunc.alloc_vreg(VRegClass::Gpr64);
-                    self.push_op(
-                        MOp::ShiftVar { dst: MReg::V(lo_small), rn: a_lo, rm: sr, kind: ShiftKind::Lsl, wide: true },
-                        MInstFlags::NONE,
-                    );
-                    let hi_sh = self.mfunc.alloc_vreg(VRegClass::Gpr64);
-                    self.push_op(
-                        MOp::ShiftVar { dst: MReg::V(hi_sh), rn: a_hi, rm: sr, kind: ShiftKind::Lsl, wide: true },
-                        MInstFlags::NONE,
-                    );
-                    let carry1 = self.mfunc.alloc_vreg(VRegClass::Gpr64);
-                    self.push_op(
-                        MOp::Ubfm { dst: MReg::V(carry1), rn: a_lo, immr: 1, imms: 63, wide: true },
-                        MInstFlags::NONE,
-                    );
-                    let carry = self.mfunc.alloc_vreg(VRegClass::Gpr64);
-                    self.push_op(
-                        MOp::ShiftVar {
-                            dst: MReg::V(carry),
-                            rn: MReg::V(carry1),
-                            rm: MReg::V(inv_s),
-                            kind: ShiftKind::Lsr,
-                            wide: true,
-                        },
-                        MInstFlags::NONE,
-                    );
-                    let hi_small = self.mfunc.alloc_vreg(VRegClass::Gpr64);
-                    self.push_op(
-                        MOp::LogicalReg {
-                            dst: MReg::V(hi_small),
-                            rn: MReg::V(hi_sh),
-                            rm: MReg::V(carry),
-                            shift: None,
-                            invert_rm: false,
-                            kind: LogicalKind::Orr,
-                            wide: true,
-                        },
-                        MInstFlags::NONE,
-                    );
-                    let (_, vf) = self.push_flag_writer(
-                        MOp::TstImm { rn: sr, imm: 64, wide: true },
-                        MInstFlags::NONE,
-                    );
-                    let m0 = self.push_op(
-                        MOp::Csel {
-                            dst: MReg::V(dst_lo),
-                            rn: MReg::XZR,
-                            rm: MReg::V(lo_small),
-                            cond: MCond::Ne,
-                            wide: true,
-                        },
-                        MInstFlags::NONE,
-                    );
-                    self.mfunc.set_vflag_use(m0, vf);
-                    let m1 = self.push_op(
-                        MOp::Csel {
-                            dst: MReg::V(dst_hi),
-                            rn: MReg::V(lo_small),
-                            rm: MReg::V(hi_small),
-                            cond: MCond::Ne,
-                            wide: true,
-                        },
-                        MInstFlags::NONE,
-                    );
-                    self.mfunc.set_vflag_use(m1, vf);
-                } else {
-                    let is_signed = op == Op::Ashr;
-                    let lo_sh = self.mfunc.alloc_vreg(VRegClass::Gpr64);
-                    self.push_op(
-                        MOp::ShiftVar { dst: MReg::V(lo_sh), rn: a_lo, rm: sr, kind: ShiftKind::Lsr, wide: true },
-                        MInstFlags::NONE,
-                    );
-                    let hi_small = self.mfunc.alloc_vreg(VRegClass::Gpr64);
-                    self.push_op(
-                        MOp::ShiftVar {
-                            dst: MReg::V(hi_small),
-                            rn: a_hi,
-                            rm: sr,
-                            kind: if is_signed { ShiftKind::Asr } else { ShiftKind::Lsr },
-                            wide: true,
-                        },
-                        MInstFlags::NONE,
-                    );
-                    let carry1 = self.mfunc.alloc_vreg(VRegClass::Gpr64);
-                    self.push_op(
-                        MOp::Ubfm { dst: MReg::V(carry1), rn: a_hi, immr: 63, imms: 62, wide: true },
-                        MInstFlags::NONE,
-                    );
-                    let carry = self.mfunc.alloc_vreg(VRegClass::Gpr64);
-                    self.push_op(
-                        MOp::ShiftVar {
-                            dst: MReg::V(carry),
-                            rn: MReg::V(carry1),
-                            rm: MReg::V(inv_s),
-                            kind: ShiftKind::Lsl,
-                            wide: true,
-                        },
-                        MInstFlags::NONE,
-                    );
-                    let lo_small = self.mfunc.alloc_vreg(VRegClass::Gpr64);
-                    self.push_op(
-                        MOp::LogicalReg {
-                            dst: MReg::V(lo_small),
-                            rn: MReg::V(lo_sh),
-                            rm: MReg::V(carry),
-                            shift: None,
-                            invert_rm: false,
-                            kind: LogicalKind::Orr,
-                            wide: true,
-                        },
-                        MInstFlags::NONE,
-                    );
-                    let hi_big = if is_signed {
-                        let sgn = self.mfunc.alloc_vreg(VRegClass::Gpr64);
-                        self.push_op(
-                            MOp::Sbfm { dst: MReg::V(sgn), rn: a_hi, immr: 63, imms: 63, wide: true },
-                            MInstFlags::NONE,
-                        );
-                        MReg::V(sgn)
-                    } else {
-                        MReg::XZR
-                    };
-                    let (_, vf) = self.push_flag_writer(
-                        MOp::TstImm { rn: sr, imm: 64, wide: true },
-                        MInstFlags::NONE,
-                    );
-                    let m0 = self.push_op(
-                        MOp::Csel {
-                            dst: MReg::V(dst_lo),
-                            rn: MReg::V(hi_small),
-                            rm: MReg::V(lo_small),
-                            cond: MCond::Ne,
-                            wide: true,
-                        },
-                        MInstFlags::NONE,
-                    );
-                    self.mfunc.set_vflag_use(m0, vf);
-                    let m1 = self.push_op(
-                        MOp::Csel {
-                            dst: MReg::V(dst_hi),
-                            rn: hi_big,
-                            rm: MReg::V(hi_small),
-                            cond: MCond::Ne,
-                            wide: true,
-                        },
-                        MInstFlags::NONE,
-                    );
-                    self.mfunc.set_vflag_use(m1, vf);
-                }
-            }
-            _ => {}
-        }
+        let ar = self.get_i128_pair(a, true);
+        let b = b_opt.unwrap_or(a);
+        let const_k = if self.view.ty(b) == Ty::I128 {
+            self.inst_lower.const_i128s().get(b.index()).copied().flatten().map(|(lo, _)| lo & 127)
+        } else {
+            self.inst_sel.const_u64s().get(b.index()).copied().flatten().map(|v| v & 127)
+        };
+        let br = if matches!(op, Op::Neg | Op::Not) || (matches!(op, Op::Shl | Op::Lshr | Op::Ashr) && const_k.is_some()) {
+            (MReg::XZR, MReg::XZR)
+        } else if self.view.ty(b) == Ty::I128 {
+            self.get_i128_pair(b, true)
+        } else {
+            (self.get_val(b, true), MReg::XZR)
+        };
+        let dst = self.alloc_i128_pair(inst);
+        self.live_cmp = None;
+        emit_i128_alu_raw(&mut self.mfunc, &mut self.next_vflag, dst, op, ar, br, const_k);
     }
 
     /// Lowers a `Ty::I128` scalar-pair store as two adjacent 64-bit `Str`s (paired into `Stp` by Pass 3).
@@ -14160,69 +14237,27 @@ impl<'a, 'v, 's, 'id> Selector<'a, 'v, 's, 'id> {
                 }
             }
         }
-        match callee {
+        let (direct_target, clobbers) = match callee {
             CallCallee::Indirect(callee_val) => {
-                let cr = self.get_val(callee_val, false);
-                scratch_pairs.push((MReg::p(PReg::X9), cr));
-                self.mfunc.push_parallel_copy(scratch_pairs, MInstFlags::NONE);
-                self.live_cmp = None;
-                let br_mi = self.push_op(
-                    MOp::Br { target: MReg::p(PReg::X9) },
-                    MInstFlags::TERMINATOR.union(MInstFlags::CALL).union(MInstFlags::PINNED),
-                );
-                self.mfunc.attach_note(
-                    br_mi,
-                    MNoteKind::CallClobbers { mask: CallClobbers::C_ABI_ARM64.clobbered.0 },
-                );
+                let target = self.get_val(callee_val, false);
+                scratch_pairs.push((MReg::p(PReg::X9), target));
+                (None, CallClobbers::C_ABI_ARM64)
             }
             CallCallee::Direct(ref_id) => {
                 let ref_rec = self.view.reference(ref_id);
-                let target_id = self.targets.intern_outside_func(ref_rec.place, self.names)?;
-                if !scratch_pairs.is_empty() {
-                    self.mfunc.push_parallel_copy(scratch_pairs, MInstFlags::NONE);
-                }
-                self.live_cmp = None;
-                let clob = lookup_lir_call_clobbers(
+                let target = self.targets.intern_outside_func(ref_rec.place, self.names)?;
+                let clobbers = lookup_lir_call_clobbers(
                     self.opts.call_clobbers,
                     u32_of(inst).unwrap_or(NONE_U32),
                 );
-                if self.opts.call_mode == CallMode::DirectBl {
-                    let b_mi = self.push_op(
-                        MOp::BExt,
-                        MInstFlags::TERMINATOR.union(MInstFlags::CALL).union(MInstFlags::PINNED),
-                    );
-                    self.mfunc.attach_note(
-                        b_mi,
-                        MNoteKind::Reloc { kind: RelocKind::Branch26, target: target_id, addend: 0 },
-                    );
-                    self.mfunc.attach_note(b_mi, MNoteKind::CallClobbers { mask: clob.clobbered.0 });
-                } else {
-                    let adrp = self.push_op(MOp::Adrp { dst: MReg::p(PReg::X9) }, MInstFlags::PINNED);
-                    self.mfunc.attach_note(
-                        adrp,
-                        MNoteKind::Reloc { kind: RelocKind::GotPage21, target: target_id, addend: 0 },
-                    );
-                    let ldr = self.push_op(
-                        MOp::Ldr {
-                            dst: MReg::p(PReg::X9),
-                            addr: AddrMode::BaseOff { base: MReg::p(PReg::X9), off: 0 },
-                            size: MemSize::X64,
-                            signed: false,
-                        },
-                        MInstFlags::MEM_READ.union(MInstFlags::PINNED),
-                    );
-                    self.mfunc.attach_note(
-                        ldr,
-                        MNoteKind::Reloc { kind: RelocKind::GotPageOff12, target: target_id, addend: 0 },
-                    );
-                    let br_mi = self.push_op(
-                        MOp::Br { target: MReg::p(PReg::X9) },
-                        MInstFlags::TERMINATOR.union(MInstFlags::CALL).union(MInstFlags::PINNED),
-                    );
-                    self.mfunc.attach_note(br_mi, MNoteKind::CallClobbers { mask: clob.clobbered.0 });
-                }
+                (Some(target), clobbers)
             }
+        };
+        if !scratch_pairs.is_empty() {
+            self.mfunc.push_parallel_copy(scratch_pairs, MInstFlags::NONE);
         }
+        self.live_cmp = None;
+        emit_tail_call_site_raw(&mut self.mfunc, self.opts.call_mode, direct_target, clobbers);
         Ok(())
     }
 
